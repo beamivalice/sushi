@@ -376,7 +376,7 @@ fn attention(c: *const Config, li: usize, L: u64, p0: u64) u64 {
     const oa_bytes = pool_class.poolBytes(@intCast(L * c.o_groups * c.o_lora * act));
     const mid_bytes = if (c.o_groups > 1) oa_bytes else 0;
     const wo_b_out = pool_class.poolBytes(@intCast(L * c.dim * act));
-    const mxfp8_int8 = c.trunk_dec == null and !fp8_block.reference_route and fp8_int8_nax.takesMxfp8(@intCast(L));
+    const mxfp8_int8 = c.trunk_dec == null and !fp8_block.shared().reference_route and fp8_int8_nax.takesMxfp8(@intCast(L));
     const wq_a_wkv_scratch: u64 = if (mxfp8_int8 and c.dim % 64 == 0 and
         (fp8_int8_nax.takesMxfp8Dims(L, c.dim, c.q_lora) or fp8_int8_nax.takesMxfp8Dims(L, c.dim, hd)))
         fp8_int8_nax.scratchBytes(L, c.dim)
@@ -792,7 +792,7 @@ fn sharedOpsPeak(c: *const Config, L: u64, prefix_bytes: u64, shared_bytes: u64)
     const D: u64 = c.dim;
     const I: u64 = c.moe_inter;
     if (c.trunk_dec == null) {
-        if (fp8_block.reference_route or !fp8_int8_nax.takesMxfp8(@intCast(L))) return shared_bytes;
+        if (fp8_block.shared().reference_route or !fp8_int8_nax.takesMxfp8(@intCast(L))) return shared_bytes;
         const gu_scratch: u64 = if (D % 64 == 0 and fp8_int8_nax.takesMxfp8Dims(L, D, I))
             fp8_int8_nax.scratchBytes(L, D)
         else
@@ -952,20 +952,20 @@ test "dsv41 wide routed prices trunk_dec sharedGemm decoded f16 weight in fusedC
 
 test "dsv41 wide bytes prices mxfp8 INT8 scratch for wq_a/wkv, wq_b, and sharedExpert when trunk_dec is null" {
     const std = @import("std");
-    const prev_ref = fp8_block.reference_route;
-    const prev_ov = fp8_int8_nax.mxfp8_override;
-    const prev_max = fp8_int8_nax.mxfp8_max_m;
-    const prev_wmax = fp8_int8_nax.mxfp8_wide_n_max_m;
+    const prev_ref = fp8_block.shared().reference_route;
+    const prev_ov = fp8_int8_nax.shared().mxfp8_override;
+    const prev_max = fp8_int8_nax.shared().mxfp8_max_m;
+    const prev_wmax = fp8_int8_nax.shared().mxfp8_wide_n_max_m;
     defer {
-        fp8_block.reference_route = prev_ref;
-        fp8_int8_nax.mxfp8_override = prev_ov;
-        fp8_int8_nax.mxfp8_max_m = prev_max;
-        fp8_int8_nax.mxfp8_wide_n_max_m = prev_wmax;
+        fp8_block.shared().reference_route = prev_ref;
+        fp8_int8_nax.shared().mxfp8_override = prev_ov;
+        fp8_int8_nax.shared().mxfp8_max_m = prev_max;
+        fp8_int8_nax.shared().mxfp8_wide_n_max_m = prev_wmax;
     }
-    fp8_block.reference_route = false;
-    fp8_int8_nax.mxfp8_override = null;
-    fp8_int8_nax.mxfp8_max_m = std.math.maxInt(usize);
-    fp8_int8_nax.mxfp8_wide_n_max_m = std.math.maxInt(usize);
+    fp8_block.shared().reference_route = false;
+    fp8_int8_nax.shared().mxfp8_override = null;
+    fp8_int8_nax.shared().mxfp8_max_m = std.math.maxInt(usize);
+    fp8_int8_nax.shared().mxfp8_wide_n_max_m = std.math.maxInt(usize);
 
     var c = try cfg_mod.releaseStqForTest();
     c.trunk_dec = null;
@@ -980,9 +980,9 @@ test "dsv41 wide bytes prices mxfp8 INT8 scratch for wq_a/wkv, wq_b, and sharedE
     try std.testing.expect(down_scratch > 0);
     try std.testing.expectEqual(shared_t.bytes + down_scratch, sharedOpsPeak(&c, L, 0, shared_t.bytes));
     // With `reference_route = true`, INT8 scratch drops back to 0.
-    fp8_block.reference_route = true;
+    fp8_block.shared().reference_route = true;
     try std.testing.expectEqual(shared_t.bytes, sharedOpsPeak(&c, L, 0, shared_t.bytes));
-    fp8_block.reference_route = false;
+    fp8_block.shared().reference_route = false;
 
     // 2. Narrow-head config where `wq_a/wkv` INT8 scratch dominates attention peak.
     var narrow = c;
@@ -994,7 +994,7 @@ test "dsv41 wide bytes prices mxfp8 INT8 scratch for wq_a/wkv, wq_b, and sharedE
     narrow.dim = 4096;
     narrow.ratios = @splat(0);
     const attn_int8 = attention(&narrow, 0, L, 0);
-    fp8_block.reference_route = true;
+    fp8_block.shared().reference_route = true;
     const attn_ref = attention(&narrow, 0, L, 0);
     try std.testing.expect(attn_int8 >= attn_ref);
     const wq_a_peak = pool_class.poolBytes(@intCast(L * narrow.q_lora * act)) +

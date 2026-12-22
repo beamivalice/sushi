@@ -20,7 +20,7 @@ const RowMap = vt.RowMap;
 
 /// The file's tensors as MLX's arrays, on its CPU stream as the tier reads them.
 fn loadMlx(vfs: *Vfs, path: []const u8) !vt.Loaded {
-    const cpu = mlx.mlx_default_cpu_stream_new();
+    const cpu = mlx.engine.stream();
     defer _ = mlx.mlx_stream_free(cpu);
     return vt.loadTensors(vfs, path, cpu);
 }
@@ -129,7 +129,7 @@ const Env = struct {
 };
 
 fn cpuLoad(path: []const u8) !vt.Loaded {
-    const cpu = mlx.mlx_default_cpu_stream_new();
+    const cpu = mlx.engine.stream();
     defer _ = mlx.mlx_stream_free(cpu);
     return st.loadFile(ta, tio, path, cpu);
 }
@@ -295,7 +295,7 @@ const history_segment = [_]TSpec{
     .{ .key = "l0.pooled", .shape = &.{ 1, 2048, 64 }, .dtype = .bfloat16, .rows = .{ .axis = 1, .pos0 = 8192, .per_row = 4 } },
     .{ .key = "l2.pooled", .shape = &.{ 1, 2048, 64 }, .dtype = .float32, .rows = .{ .axis = 1, .pos0 = 8192, .per_row = 4 } },
 };
-// `writeSpecSidecar`: the DFlash KV from its base, the MTP KV and the head's pooled bank from the rows past the
+// `writeSpecSidecar`: the MTP KV and the head's pooled bank from the rows past the
 // segments; the head's ring and marks are fixed.
 const sidecar = kvLayer(0, 600, 2, 16, .bfloat16, .{ .axis = 2, .pos0 = 77 }) ++ kvLayer(1, 600, 2, 16, .bfloat16, .{ .axis = 2, .pos0 = 77 }) ++
     [_]TSpec{
@@ -570,11 +570,9 @@ test "tensor files on the vfs: a refused input stages nothing" {
 
     const f32_arr = makeArray(&.{ 4, 8 }, .float32, 1);
     defer _ = mlx.mlx_array_free(f32_arr);
-    const cpu = mlx.mlx_default_cpu_stream_new();
-    defer _ = mlx.mlx_stream_free(cpu);
-    var f64_arr = mlx.mlx_array_new();
+    const f64_vals: [4 * 8]f64 = @splat(0);
+    const f64_arr = try mlx.newData(&f64_vals, &.{ 4, 8 }, .float64);
     defer _ = mlx.mlx_array_free(f64_arr);
-    try mlx.check(mlx.mlx_astype(&f64_arr, f32_arr, .float64, cpu));
     const good = [_]vt.Tensor{.{ .key = "a", .arr = f32_arr }};
     const wide = [_]vt.Tensor{.{ .key = "a", .arr = f64_arr }};
 
@@ -765,7 +763,7 @@ fn expectProductionChunks(config: kv_quant.KVQuantConfig, dtype: mlx.mlx_dtype) 
     var vfs = try Vfs.open(ta, tio, vroot, .{});
     defer vfs.close();
 
-    const cpu = mlx.mlx_default_cpu_stream_new();
+    const cpu = mlx.engine.stream();
     defer _ = mlx.mlx_stream_free(cpu);
     for (0..2) |idx| {
         const file = try std.fmt.allocPrint(ta, "{s}/e{d}/c{d:0>6}.safetensors", .{ tier.root, tier.entries.items[0].id, idx });

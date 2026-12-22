@@ -2,8 +2,9 @@
 const std = @import("std");
 const mlx = @import("../mlx.zig");
 const plan = @import("../tensor/plan/plan_api.zig");
+const plan_host = @import("../tensor/plan/plan_host.zig");
 const plan_trace = @import("../tensor/plan/plan_trace.zig");
-const encode_media = plan.encode_media;
+const encode_media = plan_host.encode_media;
 const matmul = @import("../tensor/matmul.zig");
 const cfg_mod = @import("dsv41_config.zig");
 const dsv41_vision = @import("dsv41_vision.zig");
@@ -219,7 +220,6 @@ pub fn recordChecked(t: *Dsv41Vision, gpa: std.mem.Allocator, grid: Grid) ![]pla
 
 /// Measures the shared wide region (`scratch`, `host`) across all probe grids up to `max_patches`.
 pub fn need(t: *Dsv41Vision, gpa: std.mem.Allocator, max_patches: u64, alignment: u64, guard: u64) !plan.region.Need {
-    if (!t.own) return error.EngineNotEnabled;
     const grids = try probeGrids(gpa, t.v, t.out_dim, max_patches);
     defer gpa.free(grids);
     return encode_media.need(gpa, grids, alignment, guard, "[dsv41-plan]", t, specOf, encodeInto);

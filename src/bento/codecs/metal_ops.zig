@@ -1,4 +1,4 @@
-//! Direct-Metal numerical primitives for `src/encoder/` (Hessians, trunk Grams, zero-copy mmap):
+//! Direct-Metal numerical primitives for `src/bento/` (Hessians, trunk Grams, zero-copy mmap):
 //! - Exact IEEE-754 FP32 GEMM (`NN`, `TN`, `NT`) via `simdgroup_float8x8` compiled with `MTLMathModeSafe`
 //!   (TF32 truncation is structurally impossible).
 //! - BF16->FP32 GEMM (`NN`) via `simdgroup_bfloat8x8` with FP32 accumulation (for MXFP4->BF16 down projections).
@@ -9,97 +9,14 @@
 //! - Zero-copy `mmap` -> `metal.Device.wrap` (`MappedMatrix`).
 const std = @import("std");
 const metal_ctx = @import("../core/metal_ctx.zig");
+const types = @import("types.zig");
 pub const metal = metal_ctx.metal;
 
-pub const Error = error{
-    OpsBadShape,
-    OpsFileMissing,
-    OpsFileShort,
-    OpsMmapFailed,
-} || metal.Error || std.mem.Allocator.Error;
-
-pub const DType = enum(u8) {
-    f32,
-    bf16,
-
-    pub fn itemsize(self: DType) usize {
-        return switch (self) {
-            .f32 => 4,
-            .bf16 => 2,
-        };
-    }
-};
-
-/// Non-owning view of a row-major 2D matrix `[rows, cols]` inside a unified-memory `metal.Buffer`.
-pub const MatrixView = struct {
-    buf: metal.Buffer,
-    byte_offset: usize = 0,
-    rows: usize,
-    cols: usize,
-    dtype: DType,
-
-    pub fn byteLen(self: MatrixView) usize {
-        return self.rows * self.cols * self.dtype.itemsize();
-    }
-};
-
-/// Pooled unified-memory 2D matrix owned by the caller.
-pub const OwnedMatrix = struct {
-    ctx: *metal_ctx.Ctx,
-    entry: metal_ctx.PoolEntry,
-    rows: usize,
-    cols: usize,
-    dtype: DType,
-
-    pub fn view(self: OwnedMatrix) MatrixView {
-        return .{
-            .buf = self.entry.buf,
-            .byte_offset = 0,
-            .rows = self.rows,
-            .cols = self.cols,
-            .dtype = self.dtype,
-        };
-    }
-
-    pub fn slice(self: OwnedMatrix, comptime T: type) []T {
-        const count = self.rows * self.cols;
-        const raw = self.entry.buf.bytes()[0 .. count * @sizeOf(T)];
-        return std.mem.bytesAsSlice(T, @as([]align(@alignOf(T)) u8, @alignCast(raw)));
-    }
-
-    pub fn deinit(self: *OwnedMatrix) void {
-        self.ctx.releasePooled(self.entry);
-    }
-};
-
-/// Read-only zero-copy `mmap`ped capture matrix wrapped in a `metal.Buffer` (with safe fallback copy
-/// if Metal refuses `newBufferWithBytesNoCopy`).
-pub const MappedMatrix = struct {
-    ctx: *metal_ctx.Ctx,
-    buf: metal.Buffer,
-    mapped: ?[]align(std.heap.page_size_min) u8 = null,
-    tracked_cap: usize = 0,
-    rows: usize,
-    cols: usize,
-    dtype: DType,
-
-    pub fn view(self: MappedMatrix) MatrixView {
-        return .{
-            .buf = self.buf,
-            .byte_offset = 0,
-            .rows = self.rows,
-            .cols = self.cols,
-            .dtype = self.dtype,
-        };
-    }
-
-    pub fn deinit(self: *MappedMatrix) void {
-        // Release (or quarantine on stalled/retired Metal 4 queues) the Metal buffer and commit
-        // residency removal BEFORE unmapping the backing pages.
-        self.ctx.releaseMapped(self.buf, self.tracked_cap, self.mapped);
-        self.mapped = null;
-    }
-};
+pub const Error = types.metal_ops.Error;
+pub const DType = types.metal_ops.DType;
+pub const MatrixView = types.metal_ops.MatrixView;
+pub const OwnedMatrix = types.metal_ops.OwnedMatrix;
+pub const MappedMatrix = types.metal_ops.MappedMatrix;
 
 pub fn uploadF32(ctx: *metal_ctx.Ctx, data: []const f32, rows: usize, cols: usize) Error!OwnedMatrix {
     if (data.len != rows * cols) return error.OpsBadShape;
@@ -168,97 +85,79 @@ pub fn mapFile(a: std.mem.Allocator, ctx: *metal_ctx.Ctx, path: []const u8, rows
 /// Capture rows read asynchronously on a background thread via pure POSIX `mmap(MAP_ANONYMOUS)` +
 /// chunked `pread` (zero Metal calls, no page-fault stalls during GPU kernels), then zero-copy
 /// wrapped into a `MappedMatrix` on the main thread via `intoMappedMatrix`.
-pub const PrefetchedMatrix = struct {
-    mapped: ?[]align(std.heap.page_size_min) u8 = null,
-    need_bytes: usize = 0,
-    rows: usize,
-    cols: usize,
-    dtype: DType,
+pub const PrefetchedMatrix = types.metal_ops.PrefetchedMatrix;
 
-    pub fn read(a: std.mem.Allocator, path: []const u8, rows: usize, cols: usize, dtype: DType) Error!PrefetchedMatrix {
-        const need_bytes = rows * cols * dtype.itemsize();
-        const z = try a.dupeSentinel(u8, path, 0);
-        defer a.free(z);
-        const fd = std.c.open(z.ptr, .{ .ACCMODE = .RDONLY }, @as(std.c.mode_t, 0));
-        if (fd < 0) return error.OpsFileMissing;
-        defer _ = std.c.close(fd);
-        var st: std.c.Stat = undefined;
-        if (std.c.fstat(fd, &st) != 0) return error.OpsFileMissing;
-        if (st.size < 0) return error.OpsFileShort;
-        const file_size: usize = @intCast(st.size);
-        if (file_size < need_bytes) return error.OpsFileShort;
-        if (need_bytes == 0) {
-            return .{ .mapped = null, .need_bytes = 0, .rows = rows, .cols = cols, .dtype = dtype };
-        }
-        const page = std.heap.pageSize();
-        const mapped_len = std.mem.alignForward(usize, need_bytes, page);
-        const mapped_raw = std.c.mmap(null, mapped_len, .{ .READ = true, .WRITE = true }, .{ .TYPE = .PRIVATE, .ANONYMOUS = true }, -1, 0);
-        if (mapped_raw == std.c.MAP_FAILED) return error.OpsMmapFailed;
-        const mapped_ptr: [*]align(std.heap.page_size_min) u8 = @ptrCast(@alignCast(mapped_raw));
-        const mapped_slice = mapped_ptr[0..mapped_len];
-        errdefer _ = std.c.munmap(mapped_slice.ptr, mapped_slice.len);
-
-        var done: usize = 0;
-        const chunk: usize = 16 * 1024 * 1024;
-        while (done < need_bytes) {
-            const req = @min(need_bytes - done, chunk);
-            const got = std.c.pread(fd, mapped_slice[done..].ptr, req, @intCast(done));
-            if (got < 0) {
-                if (std.c._errno().* == @backingInt(std.c.E.INTR)) continue;
-                return error.OpsFileShort;
-            }
-            if (got == 0) return error.OpsFileShort;
-            done += @intCast(got);
-        }
-        return .{ .mapped = mapped_slice, .need_bytes = need_bytes, .rows = rows, .cols = cols, .dtype = dtype };
+pub fn prefetchedRead(a: std.mem.Allocator, path: []const u8, rows: usize, cols: usize, dtype: DType) Error!PrefetchedMatrix {
+    const need_bytes = rows * cols * dtype.itemsize();
+    const z = try a.dupeSentinel(u8, path, 0);
+    defer a.free(z);
+    const fd = std.c.open(z.ptr, .{ .ACCMODE = .RDONLY }, @as(std.c.mode_t, 0));
+    if (fd < 0) return error.OpsFileMissing;
+    defer _ = std.c.close(fd);
+    var st: std.c.Stat = undefined;
+    if (std.c.fstat(fd, &st) != 0) return error.OpsFileMissing;
+    if (st.size < 0) return error.OpsFileShort;
+    const file_size: usize = @intCast(st.size);
+    if (file_size < need_bytes) return error.OpsFileShort;
+    if (need_bytes == 0) {
+        return .{ .mapped = null, .need_bytes = 0, .rows = rows, .cols = cols, .dtype = dtype };
     }
+    const page = std.heap.pageSize();
+    const mapped_len = std.mem.alignForward(usize, need_bytes, page);
+    const mapped_raw = std.c.mmap(null, mapped_len, .{ .READ = true, .WRITE = true }, .{ .TYPE = .PRIVATE, .ANONYMOUS = true }, -1, 0);
+    if (mapped_raw == std.c.MAP_FAILED) return error.OpsMmapFailed;
+    const mapped_ptr: [*]align(std.heap.page_size_min) u8 = @ptrCast(@alignCast(mapped_raw));
+    const mapped_slice = mapped_ptr[0..mapped_len];
+    errdefer _ = std.c.munmap(mapped_slice.ptr, mapped_slice.len);
 
-    pub fn rawBytes(self: *const PrefetchedMatrix) []const u8 {
-        if (self.mapped) |m| return m[0..self.need_bytes];
-        return &.{};
+    var done: usize = 0;
+    const chunk: usize = 16 * 1024 * 1024;
+    while (done < need_bytes) {
+        const req = @min(need_bytes - done, chunk);
+        const got = std.c.pread(fd, mapped_slice[done..].ptr, req, @intCast(done));
+        if (got < 0) {
+            if (std.c._errno().* == @backingInt(std.c.E.INTR)) continue;
+            return error.OpsFileShort;
+        }
+        if (got == 0) return error.OpsFileShort;
+        done += @intCast(got);
     }
+    return .{ .mapped = mapped_slice, .need_bytes = need_bytes, .rows = rows, .cols = cols, .dtype = dtype };
+}
 
-    /// Main-thread Metal wrap; consumes the underlying mapping on every path.
-    pub fn intoMappedMatrix(self: *PrefetchedMatrix, ctx: *metal_ctx.Ctx) Error!MappedMatrix {
-        if (self.need_bytes == 0) {
-            const buf = try ctx.allocTracked(16);
-            return .{ .ctx = ctx, .buf = buf, .mapped = null, .tracked_cap = 16, .rows = self.rows, .cols = self.cols, .dtype = self.dtype };
-        }
-        const mapped_slice = self.mapped orelse return error.OpsFileMissing;
-        self.mapped = null;
-        if (ctx.dev.wrap(mapped_slice.ptr, mapped_slice.len)) |buf| {
-            return .{
-                .ctx = ctx,
-                .buf = buf,
-                .mapped = mapped_slice,
-                .tracked_cap = 0,
-                .rows = self.rows,
-                .cols = self.cols,
-                .dtype = self.dtype,
-            };
-        } else |_| {
-            defer _ = std.c.munmap(mapped_slice.ptr, mapped_slice.len);
-            const buf = try ctx.allocTracked(self.need_bytes);
-            @memcpy(buf.bytes()[0..self.need_bytes], mapped_slice[0..self.need_bytes]);
-            return .{
-                .ctx = ctx,
-                .buf = buf,
-                .mapped = null,
-                .tracked_cap = self.need_bytes,
-                .rows = self.rows,
-                .cols = self.cols,
-                .dtype = self.dtype,
-            };
-        }
+/// Main-thread Metal wrap; consumes the underlying mapping on every path.
+pub fn prefetchedIntoMapped(self: *PrefetchedMatrix, ctx: *metal_ctx.Ctx) Error!MappedMatrix {
+    if (self.need_bytes == 0) {
+        const buf = try ctx.allocTracked(16);
+        return .{ .ctx = ctx, .buf = buf, .mapped = null, .tracked_cap = 16, .rows = self.rows, .cols = self.cols, .dtype = self.dtype };
     }
-
-    pub fn deinit(self: *PrefetchedMatrix) void {
-        if (self.mapped) |m| {
-            _ = std.c.munmap(m.ptr, m.len);
-            self.mapped = null;
-        }
+    const mapped_slice = self.mapped orelse return error.OpsFileMissing;
+    self.mapped = null;
+    if (ctx.dev.wrap(mapped_slice.ptr, mapped_slice.len)) |buf| {
+        return .{
+            .ctx = ctx,
+            .buf = buf,
+            .mapped = mapped_slice,
+            .tracked_cap = 0,
+            .rows = self.rows,
+            .cols = self.cols,
+            .dtype = self.dtype,
+        };
+    } else |_| {
+        defer _ = std.c.munmap(mapped_slice.ptr, mapped_slice.len);
+        const buf = try ctx.allocTracked(self.need_bytes);
+        @memcpy(buf.bytes()[0..self.need_bytes], mapped_slice[0..self.need_bytes]);
+        return .{
+            .ctx = ctx,
+            .buf = buf,
+            .mapped = null,
+            .tracked_cap = self.need_bytes,
+            .rows = self.rows,
+            .cols = self.cols,
+            .dtype = self.dtype,
+        };
     }
-};
+}
 
 // ── Metal shader library (compiled once with MTLMathModeSafe = exact IEEE-754 FP32) ─────────────────
 
@@ -295,23 +194,7 @@ const bf16_fast_entries = [_][:0]const u8{
 };
 var bf16_fast_unavailable: std.atomic.Value(bool) = .init(false);
 
-pub const Pipelines = struct {
-    gather_cast_f32: metal.Pipeline,
-    gather_bf16: metal.Pipeline,
-    fused_swiglu_clamp_f32: metal.Pipeline,
-    syrk_ata_f32: metal.Pipeline,
-    syrk_grouped_ata_f32: metal.Pipeline,
-    syrk_indexed_batched_f32: metal.Pipeline,
-    syrk_batched_ata_f32: metal.Pipeline,
-    gemm_f32_nn: metal.Pipeline,
-    gemm_f32_tn: metal.Pipeline,
-    gemm_f32_nt: metal.Pipeline,
-    gemm_f32_nn_batched_gu: metal.Pipeline,
-    gemm_bf16_to_f32_nn: metal.Pipeline,
-    gemm_bf16_to_f32_nn_batched_gu: metal.Pipeline,
-    sub_f32: metal.Pipeline,
-    dot_partial_f32: metal.Pipeline,
-};
+pub const Pipelines = types.metal_ops.Pipelines;
 
 pub fn pipelines(ctx: *metal_ctx.Ctx) (metal.Error || error{OutOfMemory})!Pipelines {
     return downPipelines(ctx, false);
@@ -362,19 +245,8 @@ pub fn downPipelines(ctx: *metal_ctx.Ctx, prefer_nax: bool) (metal.Error || erro
     };
 }
 
-pub const ExpertSyrkMeta = extern struct {
-    row_off: u32,
-    m: u32,
-    out_idx: u32,
-    scale: f32,
-};
-
-pub const ExpertGemmMeta = extern struct {
-    row_off: u32,
-    m: u32,
-    w_idx: u32,
-    _pad: u32 = 0,
-};
+pub const ExpertSyrkMeta = types.metal_ops.ExpertSyrkMeta;
+pub const ExpertGemmMeta = types.metal_ops.ExpertGemmMeta;
 
 const SyrkIndexedBatchedParams = extern struct {
     src_rows: u32,
@@ -451,11 +323,8 @@ const DotParams = extern struct {
     count: u64,
 };
 
-pub inline fn barrierIfM3(pass: metal.Pass) void {
-    if (!pass.isMetal4()) pass.memoryBarrier();
-}
-
-pub const Trans = enum { nn, tn, nt };
+pub const barrierIfM3 = types.metal_ops.barrierIfM3;
+pub const Trans = types.metal_ops.Trans;
 
 // ── Pass-level encoders (composable inside a single command buffer) ──────────────────────────────────
 

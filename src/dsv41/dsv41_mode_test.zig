@@ -6,9 +6,6 @@ test "adaptive trunk columns match physically split STQ projections on Cooler" {
     const mlx = @import("../mlx.zig");
     const exl3 = @import("sushi_exl3");
     try mlx.requireGpu();
-    const was = mlx.engine.enabled;
-    mlx.engine.enabled = true;
-    defer @import("../test_support.zig").restoreEngine(was);
     if (!mlx.engine.matrixUnits()) return error.SkipZigTest;
     const s = mlx.engine.stream();
     const host = mlx.engine.enter(s);
@@ -194,7 +191,7 @@ fn checkAdaptiveArena(m: *M) !void {
     const Need = @import("../tensor/plan/plan_api.zig").region.Need;
     const Probe = struct {
         fn run(mdl: *M, visits: *u8, fail: bool) !Need {
-            const size = tp.planned_size;
+            const size = tp.shared().planned_size;
             try std.testing.expectEqual(@as(u32, 512) / size, mdl.cfg.moe_inter);
             const plan = @import("../tensor/plan/plan_api.zig");
             var rec = plan.Recorder.begin(std.testing.allocator);
@@ -212,7 +209,7 @@ fn checkAdaptiveArena(m: *M) !void {
             return .{ .scratch = if (size == 2) 123 else 10, .host = if (size == 4) 87 else 12 };
         }
     };
-    const saved = tp.planned_size;
+    const saved = tp.shared().planned_size;
     defer tp.setPlannedSize(saved);
     tp.setPlannedSize(3);
     var visits: u8 = 0;
@@ -220,7 +217,7 @@ fn checkAdaptiveArena(m: *M) !void {
     try std.testing.expectEqual(@as(u8, 7), visits);
     try std.testing.expectEqual(Need{ .scratch = 123, .host = 87 }, need);
     try expectError(error.InjectedProbeFailure, plans.measureModes(m, .{ &visits, true }, Probe.run));
-    try std.testing.expectEqual(@as(u32, 3), tp.planned_size);
+    try std.testing.expectEqual(@as(u32, 3), tp.shared().planned_size);
     try std.testing.expectEqual(@as(u32, 512), m.cfg.moe_inter);
     var mounted: plans.Plans = .{ .gpa = std.testing.allocator, .reach = 32 };
     var recorded: plans.Plans = .{ .gpa = std.testing.allocator, .reach = 32 };
@@ -240,7 +237,7 @@ fn checkAdaptiveArena(m: *M) !void {
     defer core.closePool(gate) catch {};
     var trunk: @import("../trunk.zig").Trunk = undefined;
     trunk.arch_state = .{};
-    trunk.arch_state.dsv41.model = m;
+    @import("dsv41_state.zig").of(&trunk).model = m;
     for ([_]u32{ 2, 4, 1 }) |size| {
         try mode.rebindTpMode(m, 0, size);
         try std.testing.expect(m.plans == &mounted and m.recorded == &recorded);
@@ -255,9 +252,6 @@ fn checkAdaptiveArena(m: *M) !void {
 
 test "adaptive four-layer rebind matches physical pack and pair-major expert shards" {
     try mlx_api.requireGpu();
-    const was = mlx_api.engine.enabled;
-    mlx_api.engine.enabled = true;
-    defer @import("../test_support.zig").restoreEngine(was);
     if (!mlx_api.engine.matrixUnits()) return error.SkipZigTest;
     const s = mlx_api.engine.stream();
     const host = mlx_api.engine.enter(s);
@@ -298,7 +292,6 @@ test "adaptive four-layer rebind matches physical pack and pair-major expert sha
         .gpa = alloc,
         .s = s,
         .cfg = .{ .dim = 128, .hc_mult = 4, .top_k = 1, .heads = 4, .o_groups = 4, .moe_inter = 512, .vocab = 512, .head_dim = 128, .rope_dim = 64, .o_lora = 128, .layers = 4 },
-        .on_engine = true,
         .adaptive_tp = true,
         // 91 covers 2..16, 17..64 projectRowsI8, 65+ dense GEMM, linearGroupedRows, and fires the 32 MiB warmTrunkRows flush on wo_a.
         .joined_rows_cap = 91,
@@ -515,8 +508,8 @@ test "adaptive embedding writes match the projection oracle before hc broadcast"
     const model = @import("dsv41_model.zig");
     const abl = @import("../ablation.zig");
     try mlx.requireGpu();
-    const was = mlx.engine.enabled;
-    mlx.engine.enabled = true;
+    const was = mlx.engine.isEnabled();
+    _ = mlx.engine.setEnabled(true);
     defer @import("../test_support.zig").restoreEngine(was);
     defer @import("dsv41_projection.zig").clearDirCache();
     const host = mlx.engine.enter(mlx.engine.stream());
@@ -553,8 +546,8 @@ test "mixed joined ablation projects only the selected row and preserves comb tr
     const abl = @import("../ablation.zig");
     const scopes = @import("dsv41_scope.zig");
     try mlx.requireGpu();
-    const was = mlx.engine.enabled;
-    mlx.engine.enabled = true;
+    const was = mlx.engine.isEnabled();
+    _ = mlx.engine.setEnabled(true);
     defer @import("../test_support.zig").restoreEngine(was);
     defer proj.clearDirCache();
     const host = mlx.engine.enter(mlx.engine.stream());
@@ -562,9 +555,9 @@ test "mixed joined ablation projects only the selected row and preserves comb tr
     var sc = scopes.Scope.plain(std.testing.allocator, mlx.engine.stream());
     defer sc.deinit();
     const a: abl.Active = .{ .direction = &.{ 0.6, 0.8 }, .strength = 0.5, .hash = 7, .profile_idx = 0 };
-    const saved = proj.spans;
-    proj.spans = &.{ .{ .active = null, .rows = 1 }, .{ .active = a, .rows = 1 } };
-    defer proj.spans = saved;
+    const saved = proj.shared().spans;
+    proj.shared().spans = &.{ .{ .active = null, .rows = 1 }, .{ .active = a, .rows = 1 } };
+    defer proj.shared().spans = saved;
     const values = [4]f32{ 1, 2, 3, 4 };
     var expected = values;
     abl.project(expected[2..], a.direction, a.strength);
@@ -595,12 +588,12 @@ test "mixed joined ablation projects only the selected row and preserves comb tr
     // Defensive bounds checks on projection shape & span invariants.
     const bad_dir: abl.Active = .{ .direction = &.{ 1, 0, 0 }, .strength = 0.5, .hash = 8, .profile_idx = 0 };
     try expectError(error.Dsv41ProjectionShape, proj.project(&sc, emb, bad_dir));
-    proj.spans = &.{.{ .active = a, .rows = 1 }};
+    proj.shared().spans = &.{.{ .active = a, .rows = 1 }};
     try expectError(error.Dsv41ProjectionShape, proj.write(&sc, emb, null));
     var too_many: [@import("dsv41_store.zig").max_joined_slots + 1]proj.Span = @splat(.{ .active = null, .rows = 0 });
-    proj.spans = &too_many;
+    proj.shared().spans = &too_many;
     try expectError(error.Dsv41ProjectionShape, proj.write(&sc, emb, null));
-    proj.spans = saved;
+    proj.shared().spans = saved;
 
     // Fused dsv41_abl_proj kernel parity at release D=5120 (vec4 cached path) across f32/bf16/f16 with one dispatch.
     const core = @import("../tensor/core.zig");
@@ -639,9 +632,9 @@ test "mixed joined ablation projects only the selected row and preserves comb tr
         try core.sync();
         core.resetKernelProfile();
         defer core.resetKernelProfile();
-        proj.spans = &.{ .{ .active = act5120, .rows = 2 }, .{ .active = act5120, .rows = 2 } };
+        proj.shared().spans = &.{ .{ .active = act5120, .rows = 2 }, .{ .active = act5120, .rows = 2 } };
         const abl_out = try proj.write(&sc, x_dt, null);
-        proj.spans = saved;
+        proj.shared().spans = saved;
         const got = try scopes.hostF32(try sc.astype(abl_out, .float32));
         try core.sync();
         var dispatches: u64 = 0;
@@ -672,9 +665,9 @@ test "mixed joined ablation projects only the selected row and preserves comb tr
         defer std.testing.allocator.free(want_pair);
         abl.projectRows(want_pair[0 .. 2 * D], D, pair.a.direction, pair.a.strength);
         abl.projectRows(want_pair[2 * D ..], D, pair.b.direction, pair.b.strength);
-        proj.spans = &.{ .{ .active = pair.a, .rows = 2 }, .{ .active = pair.b, .rows = 2 } };
+        proj.shared().spans = &.{ .{ .active = pair.a, .rows = 2 }, .{ .active = pair.b, .rows = 2 } };
         const got_pair = try scopes.hostF32(try proj.write(&sc, x_f32_5120, null));
-        proj.spans = saved;
+        proj.shared().spans = saved;
         for (want_pair, got_pair) |wv, gv| try std.testing.expectApproxEqAbs(wv, gv, 1e-4);
     }
 
@@ -708,7 +701,7 @@ test "mixed joined ablation projects only the selected row and preserves comb tr
     for (want_e0, got_e0) |wv, gv| try std.testing.expectApproxEqAbs(wv, gv, 1e-4);
 }
 
-test "ablation projection kernel covers cached tail, uncached/non-vec4, 3D, 0-row, and legacy MLX GPU stream" {
+test "ablation projection kernel covers cached tail, uncached/non-vec4, 3D, and 0-row shapes on Cooler" {
     const mlx = @import("../mlx.zig");
     const proj = @import("dsv41_projection.zig");
     const abl = @import("../ablation.zig");
@@ -806,37 +799,9 @@ test "ablation projection kernel covers cached tail, uncached/non-vec4, 3D, 0-ro
             try t.expectEqual(@as(usize, 0), mlx.mlx_array_size(out0));
         }
     }
-
-    // (d) Legacy MLX GPU stream at D = 4, rows = 1 (exercises VEC_LOAD_HEADER / constant address space).
-    {
-        const was = mlx.engine.enabled;
-        mlx.engine.enabled = false;
-        defer @import("../test_support.zig").restoreEngine(was);
-        defer proj.clearDirCache();
-        const s_mlx = mlx.gpuStream();
-        try t.expect(!mlx.engine.isStream(s_mlx));
-        try t.expect(mlx.streamIsGpu(s_mlx));
-        var sc_mlx = scopes.Scope.plain(alloc, s_mlx);
-        defer sc_mlx.deinit();
-
-        const dir4 = [_]f32{ 0.5, -0.5, 0.5, -0.5 };
-        const x4 = [_]f32{ 3.0, -1.0, 2.0, -4.0 };
-        var want4 = x4;
-        const act4: abl.Active = .{ .direction = &dir4, .strength = 0.75, .hash = 0x3300, .profile_idx = 0 };
-        abl.projectRows(&want4, 4, &dir4, act4.strength);
-
-        for ([_]mlx.mlx_dtype{ .float32, .bfloat16, .float16 }) |dt| {
-            const x_dt = try sc_mlx.astype(try sc_mlx.floats(&x4, &.{ 1, 4 }), dt);
-            const out = try proj.project(&sc_mlx, x_dt, act4);
-            try t.expectEqualSlices(c_int, &.{ 1, 4 }, mlx.getShape(out));
-            const got = try scopes.hostF32(try sc_mlx.astype(out, .float32));
-            const tol: f32 = if (dt == .float32) 1e-4 else 5e-2;
-            for (want4, got) |wv, gv| try t.expectApproxEqAbs(wv, gv, tol);
-        }
-    }
 }
 
-test "ablation dir_cache isolates MLX vs Cooler sides and hits read-only under narrow/wide arenas" {
+test "ablation dir_cache warms, drops, and hits read-only under narrow/wide/dry Cooler arenas" {
     const mlx = @import("../mlx.zig");
     const proj = @import("dsv41_projection.zig");
     const abl = @import("../ablation.zig");
@@ -861,25 +826,13 @@ test "ablation dir_cache isolates MLX vs Cooler sides and hits read-only under n
     const act_a: abl.Active = .{ .direction = &dir_a, .strength = 0.5, .hash = 0x4001, .profile_idx = 0 };
     const act_b: abl.Active = .{ .direction = &dir_b, .strength = 0.5, .hash = 0x4002, .profile_idx = 1 };
 
-    // Populate side 0 (MLX) while engine.active is false.
-    {
-        try t.expect(!mlx.engine.active);
-        const s_mlx = mlx.gpuStream();
-        var sc0 = scopes.Scope.plain(alloc, s_mlx);
-        defer sc0.deinit();
-        const d0 = try proj.directionArray(&sc0, act_a);
-        try t.expect(!mlx.engine.isOurs(d0));
-        try t.expectEqual(@as(usize, 1), proj.dirCacheCountForTest(0));
-        try t.expectEqual(@as(usize, 0), proj.dirCacheCountForTest(1));
-    }
-
-    // Populate side 1 (Cooler engine) and verify dropSide(1) never touches side 0 or triggers mlx.rest_breaks.
+    // Populate side 1 (Cooler engine) and verify dropSide(1) clears it cleanly without triggering mlx.rest_breaks.
     const s_eng = mlx.engine.stream();
     {
         const host = mlx.engine.enter(s_eng);
         defer host.end();
         try proj.warmDirection(s_eng, act_a);
-        try t.expectEqual(@as(usize, 1), proj.dirCacheCountForTest(0));
+        try t.expectEqual(@as(usize, 0), proj.dirCacheCountForTest(0));
         try t.expectEqual(@as(usize, 1), proj.dirCacheCountForTest(1));
 
         const was_rest = mlx.engine.mlx_at_rest.on.swap(true, .acq_rel);
@@ -887,21 +840,13 @@ test "ablation dir_cache isolates MLX vs Cooler sides and hits read-only under n
         const breaks0 = mlx.rest_breaks.load(.monotonic);
         proj.dropSide(1);
         try t.expectEqual(breaks0, mlx.rest_breaks.load(.monotonic));
-        try t.expectEqual(@as(usize, 1), proj.dirCacheCountForTest(0));
+        try t.expectEqual(@as(usize, 0), proj.dirCacheCountForTest(0));
         try t.expectEqual(@as(usize, 0), proj.dirCacheCountForTest(1));
-    }
 
-    // Re-populate side 1, then dropSide(0) and verify side 1 stays intact.
-    {
-        const host = mlx.engine.enter(s_eng);
-        defer host.end();
+        // Re-populate side 1 for arena hit/miss/dry tests below.
         try proj.warmDirection(s_eng, act_a);
-        try t.expectEqual(@as(usize, 1), proj.dirCacheCountForTest(0));
         try t.expectEqual(@as(usize, 1), proj.dirCacheCountForTest(1));
     }
-    proj.dropSide(0);
-    try t.expectEqual(@as(usize, 0), proj.dirCacheCountForTest(0));
-    try t.expectEqual(@as(usize, 1), proj.dirCacheCountForTest(1));
 
     // Under live .narrow and .wide arenas: pre-warmed act_a hits read-only (zero arena stores),
     // uncached act_b falls back to arena allocation without inserting into dir_cache (zero PlanEscape).
@@ -1058,7 +1003,6 @@ test "ablation RideSplit with allow_expand=false preserves TP1 decode, joined, a
         .act = .bfloat16,
         .qat_on = false,
         .fused = true,
-        .on_engine = true,
         .attn_f16 = false,
         .attn_nax = true,
         .index_nax = false,
@@ -1268,9 +1212,6 @@ test "ablation RideSplit with allow_expand=false preserves TP1 decode, joined, a
 
 test "adaptive TP shards DSpark stages, STQ experts, and markov_head matching full-width bit-for-bit" {
     try mlx_api.requireGpu();
-    const was = mlx_api.engine.enabled;
-    mlx_api.engine.enabled = true;
-    defer @import("../test_support.zig").restoreEngine(was);
     if (!mlx_api.engine.matrixUnits()) return error.SkipZigTest;
     const s = mlx_api.engine.stream();
     const host = mlx_api.engine.enter(s);
@@ -1360,7 +1301,6 @@ test "adaptive TP shards DSpark stages, STQ experts, and markov_head matching fu
             .n_mtp = 1,
             .dspark = .{ .block = 5, .experts = 2, .top_k = 1, .rank = rank_dim },
         },
-        .on_engine = true,
         .adaptive_tp = true,
         .act = .float16,
         .qat_on = false,
@@ -1428,9 +1368,6 @@ test "adaptive TP shards DSpark stages, STQ experts, and markov_head matching fu
 
 test "adaptive TP shards non-divisible DSpark dims, fused shared+routed output, attention projections, and prewarms DSpark safely" {
     try mlx_api.requireGpu();
-    const was = mlx_api.engine.enabled;
-    mlx_api.engine.enabled = true;
-    defer @import("../test_support.zig").restoreEngine(was);
     if (!mlx_api.engine.matrixUnits()) return error.SkipZigTest;
     const s = mlx_api.engine.stream();
     const host = mlx_api.engine.enter(s);
@@ -1526,7 +1463,6 @@ test "adaptive TP shards non-divisible DSpark dims, fused shared+routed output, 
             .n_mtp = 1,
             .dspark = .{ .block = 5, .experts = 2, .top_k = 1, .rank = rank_dim },
         },
-        .on_engine = true,
         .adaptive_tp = true,
         .joined_rows_cap = 17,
         .act = .bfloat16,
@@ -1638,9 +1574,6 @@ test "adaptive TP shards non-divisible DSpark dims, fused shared+routed output, 
 
 test "adaptive TP prewarm warms DSpark segFfnIn, attnDsparkNax[_ride], and sharded Markov PSOs with zero late compiles" {
     try mlx_api.requireGpu();
-    const was = mlx_api.engine.enabled;
-    mlx_api.engine.enabled = true;
-    defer @import("../test_support.zig").restoreEngine(was);
     if (!mlx_api.engine.matrixUnits()) return error.SkipZigTest;
     const s = mlx_api.engine.stream();
     const host = mlx_api.engine.enter(s);
@@ -1702,7 +1635,6 @@ test "adaptive TP prewarm warms DSpark segFfnIn, attnDsparkNax[_ride], and shard
             .n_mtp = 1,
             .dspark = .{ .block = 5, .experts = experts, .top_k = 1, .rank = rank_dim },
         },
-        .on_engine = true,
         .adaptive_tp = true,
         .act = .bfloat16,
         .qat_on = false,

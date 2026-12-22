@@ -7,11 +7,11 @@ const KVCache = kv_cache.KVCache;
 const SSMCacheEntry = ssm_cache.SSMCacheEntry;
 const trunk = @import("trunk.zig");
 const Trunk = trunk.Trunk;
+const ModelConfig = @import("model.zig").ModelConfig;
 const arch_forward = @import("arch/handle.zig");
 const arch_prefix = @import("arch/prefix.zig");
 const arch_life = @import("arch/handle.zig");
 const arch_request = @import("arch/handle.zig");
-const arch_registry = @import("arch/registry.zig");
 const arch_state = @import("arch/handle.zig");
 
 // ── Forward context ──
@@ -23,9 +23,9 @@ const arch_state = @import("arch/handle.zig");
 // pre-refactor code. Concurrent batching (Phase 1+) constructs one ctx per
 // in-flight request so multiple slots can share a Trunk's weights while
 // owning their own caches.
-/// DFlash capture request: intermediate layer OUTPUTS, `hidden_states[i+1]`
+/// Layer-output capture request: intermediate layer OUTPUTS, `hidden_states[i+1]`
 /// semantics (the residual stream AFTER layer `ids[k]` completes, before the
-/// next layer's input norm). Standard forward path only (v1).
+/// next layer's input norm).
 pub const CaptureLayers = struct {
     /// Trunk layer indices to capture, ascending.
     ids: []const u32,
@@ -54,10 +54,7 @@ pub const ForwardCtx = struct {
     /// position only. Used by the Qwen MTP head, whose committed-history
     /// cache needs the trunk hidden at every verify/prefill position.
     capture_hidden_all: ?*mlx.mlx_array = null,
-    /// DFlash: capture the residual stream at these layer OUTPUTS (all
-    /// positions). Honored by `forwardStandardWith` only — DflashModel.bind
-    /// refuses non-standard-path targets so this can never be silently
-    /// ignored on an engaged path.
+    /// Capture the residual stream at these layer OUTPUTS (all positions).
     capture_layers: ?*CaptureLayers = null,
     /// PLD spec-decode: when true, the GatedDeltaNet trunk records per-position
     /// SSM/conv state during the verify forward (see `SSMCacheEntry.spec_*`),
@@ -212,13 +209,13 @@ pub fn outStream(self: *const Trunk) mlx.mlx_stream {
 }
 
 /// `arch_state.setLayerCapture` on `ctx`, for a caller that reaches the engine only through this file.
-pub fn setLayerCapture(ctx: *ForwardCtx, input: ?mlx.mlx_array, skip_ple: bool) void {
-    arch_state.setLayerCapture(&ctx.arch_ctx, input, skip_ple);
+pub fn setLayerCapture(cfg: *const ModelConfig, ctx: *ForwardCtx, input: ?mlx.mlx_array, skip_ple: bool) void {
+    arch_state.setLayerCapture(cfg, &ctx.arch_ctx, input, skip_ple);
 }
 
 /// Whether this model is single-flight at admission (`slot_admission.modelExclusiveDecode`).
 pub fn ownsModuleDecodeState(self: *const Trunk) bool {
-    return arch_request.ownsModuleDecodeState(arch_registry.handleOf(@constCast(self)));
+    return arch_request.ownsModuleDecodeState(arch_life.handleOf(@constCast(self)));
 }
 
 /// A streamed expert engine is read-only per-model state every slot reads; so may an arch's own state be
@@ -288,31 +285,29 @@ pub fn forwardWith(self: *Trunk, ctx: *ForwardCtx, token_ids: mlx.mlx_array) !ml
         try ctx.cache.growAhead(rows, self.s);
         try arch_prefix.aux.growQsaHistoryAhead(ctx.ssm_entries, rows, self.s);
     }
-    return arch_forward.forward(arch_registry.handleOf(self), ctx, token_ids);
+    return arch_forward.forward(arch_life.handleOf(self), ctx, token_ids);
 }
 
 /// The widest forward `forwardWith` grows the cache ahead of: past a verify block's rows it is a prefill chunk.
 const grow_ahead_rows = 64;
 
 /// Project a hidden state through the trunk's lm_head, dense (no argmax
-/// prune). DFlash draft logits come from the assistant's hidden through
-/// THIS head — the reference applies the bare Linear (no softcap /
-/// output_multiplier; both are monotone, so draft argmax is unaffected).
+/// prune), used for draft-head logits (bare Linear, no softcap / output_multiplier).
 pub fn lmHeadForDraft(self: *const Trunk, x: mlx.mlx_array) !mlx.mlx_array {
-    return arch_forward.lmHeadForDraft(arch_registry.handleOf(@constCast(self)), x);
+    return arch_forward.lmHeadForDraft(arch_life.handleOf(@constCast(self)), x);
 }
 
 /// Frees the model: the arch's own state first, then the trunk's.
 pub fn deinit(self: *Trunk) void {
-    arch_life.deinit(arch_registry.handleOf(self));
+    arch_life.deinit(arch_life.handleOf(self));
 }
 
 /// Empties every cache for a new request.
 pub fn resetCache(self: *Trunk) !void {
-    return arch_life.resetCache(arch_registry.handleOf(self));
+    return arch_life.resetCache(arch_life.handleOf(self));
 }
 
 /// Pre-faults the weights and compiles the first-touch kernels before the first request.
 pub fn warmup(self: *Trunk) !void {
-    return arch_life.warmup(arch_registry.handleOf(self));
+    return arch_life.warmup(arch_life.handleOf(self));
 }

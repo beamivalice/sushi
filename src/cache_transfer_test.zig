@@ -2,6 +2,7 @@ const std = @import("std");
 const transfer = @import("cache_transfer.zig");
 const rdma = @import("cache_rdma.zig");
 const expectError = @import("test_expect.zig").expectError;
+const err_name = @import("err_name.zig");
 const t = std.testing;
 const a = t.allocator;
 
@@ -60,8 +61,27 @@ const Cache = struct {
         from(ctx).reserved -= bytes;
     }
 
+    fn identifyCb(ctx: *anyopaque) err_name.Result(transfer.Identity) {
+        return .from(identify(ctx));
+    }
+    fn identifyExportCb(ctx: *anyopaque) err_name.Result(transfer.Identity) {
+        return .from(identifyExport(ctx));
+    }
+    fn checkCb(ctx: *anyopaque, peak: u64) err_name.Result(void) {
+        return .from(check(ctx, peak));
+    }
+    fn acquireCb(ctx: *anyopaque, bytes: u64) err_name.Result(void) {
+        return .from(acquire(ctx, bytes));
+    }
+    fn captureCb(ctx: *anyopaque, alloc: std.mem.Allocator, session_key: []const u8, deadline: ?u64) err_name.Result(transfer.Snapshot) {
+        return .from(capture(ctx, alloc, session_key, deadline));
+    }
+    fn attachCb(ctx: *anyopaque, session_key: []const u8, decoded: transfer.Decoded, deadline: ?u64) err_name.Result(void) {
+        return .from(attach(ctx, session_key, decoded, deadline));
+    }
+
     fn budget(self: *Cache) transfer.Budget {
-        return .{ .ctx = self, .acquire = acquire, .relinquish = relinquish };
+        return .{ .ctx = self, .acquire = acquireCb, .relinquish = relinquish };
     }
 
     fn identifyExport(ctx: *anyopaque) anyerror!transfer.Identity {
@@ -105,7 +125,7 @@ const Cache = struct {
     }
 
     fn service(self: *Cache) transfer.Service {
-        return .{ .ctx = self, .key = transfer.TransferKey.init(hash("transfer-test-key"), null, null) catch unreachable, .version = "sushi-test", .identity = identify, .export_identity = if (self.parked != null) identifyExport else null, .headroom = check, .export_session = capture, .import_session = attach, .budget = self.budget() };
+        return .{ .ctx = self, .key = transfer.TransferKey.init(hash("transfer-test-key"), null, null) catch unreachable, .version = "sushi-test", .identity = identifyCb, .export_identity = if (self.parked != null) identifyExportCb else null, .headroom = checkCb, .export_session = captureCb, .import_session = attachCb, .budget = self.budget() };
     }
 };
 
@@ -1096,10 +1116,11 @@ test "ParkedExportStore serves HTTP export and RDMA offer while unloaded, fails 
     const BudgetCounter = struct {
         held: u64 = 0,
         peak: u64 = 0,
-        fn acquire(ctx: *anyopaque, n: u64) !void {
+        fn acquire(ctx: *anyopaque, n: u64) err_name.Result(void) {
             const self: *@This() = @ptrCast(@alignCast(ctx));
             self.held += n;
             self.peak = @max(self.peak, self.held);
+            return .of({});
         }
         fn release(ctx: *anyopaque, n: u64) void {
             const self: *@This() = @ptrCast(@alignCast(ctx));

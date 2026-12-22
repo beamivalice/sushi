@@ -1,19 +1,10 @@
-//! Architecture hooks for SSD KV-offload (`src/kv_offload/`), dispatched via `arch/registry.Tag` so
-//! host billing/CLI code carries zero architecture names and never imports `src/<arch>/*`.
-//! 100% MLX-free host tier: this file must NOT import `arch/traits.zig` (which imports `mlx.zig`);
-//! runtime hooks that need tensors live on `RuntimeTraits` instead. `-Darchs=...` safe: only the
-//! enabled `registry.Tag` set is enumerated, and every arch defaults to *unsupported* (empty
-//! `PageGeometry`) until it declares the optional decl below.
-//!
-//! An architecture's `arch.zig` may declare an optional `pub const kv_offload = struct { ... }` with:
-//! - `pub fn pageGeometry(config: *const model.ModelConfig, kv_bits: u8) types.PageGeometry` — the offloadable
-//!   per-layer page geometry at the KV width `kv_bits` (`16` = BF16, else the affine width); `offloaded_layers == 0`
-//!   means "nothing offloadable". An arch re-exports a host-tier `kv_offload` struct from its MLX-free bill file;
-//! - `pub const policy: types.Policy` — the scheduling policy the arch drives (default
-//!   `.host_predictive_exact`).
+//! Architecture hooks for SSD KV-offload (`src/kv_offload/`), dispatched via `arch/vtable.zig` so
+//! host billing/CLI code carries zero architecture names and never imports `src/arch/registry.zig`
+//! or `src/<arch>/*`.
 const std = @import("std");
 const model = @import("../model.zig");
-const registry = @import("registry.zig");
+const meta = @import("meta.zig");
+const vtable = @import("vtable.zig");
 const arch_config = @import("config.zig");
 const types = @import("../kv_offload/types.zig");
 const api = @import("../tensor/api.zig");
@@ -25,44 +16,12 @@ const io_util = @import("../io_util.zig");
 const root_kv = @This();
 const SlabId = kv_offload_mod.SlabId;
 
-const tags = std.enums.values(registry.Tag);
-
-fn hasKvOffload(comptime t: registry.Tag) bool {
-    return @hasDecl(registry.Mod(t), "kv_offload");
-}
-
-fn hasDecl(comptime t: registry.Tag, comptime name: []const u8) bool {
-    return hasKvOffload(t) and @hasDecl(registry.Mod(t).kv_offload, name);
-}
-
-/// Comptime typed per-arch KV-offload traits. Archs without a `kv_offload` decl resolve to the
-/// unsupported default (empty geometry), so adding or dropping an arch never changes this file.
-pub fn KvOffloadTraits(comptime t: registry.Tag) type {
-    return struct {
-        pub const tag = t;
-        pub const declared = hasKvOffload(t);
-        pub const policy: types.Policy = if (hasDecl(t, "policy")) registry.Mod(t).kv_offload.policy else .host_predictive_exact;
-
-        pub fn pageGeometry(config: *const model.ModelConfig, kv_bits: u8) types.PageGeometry {
-            if (comptime hasDecl(t, "pageGeometry")) return registry.Mod(t).kv_offload.pageGeometry(config, kv_bits);
-            return .{};
-        }
-
-        pub fn spillBytesPerRequest(config: *const model.ModelConfig, kv_bits: u8, ctx_tokens: u64) u64 {
-            if (comptime hasDecl(t, "spillBytesPerRequest")) {
-                return registry.Mod(t).kv_offload.spillBytesPerRequest(config, kv_bits, ctx_tokens);
-            }
-            return @This().pageGeometry(config, kv_bits).spillBytesPerRequest(ctx_tokens);
-        }
-    };
-}
-
 /// Exact worst-case `.kvp` bytes for one active request at `ctx_tokens` (0 when arch has no offloadable KV).
 pub fn spillBytesPerRequest(config: *const model.ModelConfig, kv_bits: u8, ctx_tokens: u64) u64 {
     const tag = arch_config.tagOf(config) orelse return 0;
-    return switch (tag) {
-        inline else => |t| KvOffloadTraits(t).spillBytesPerRequest(config, kv_bits, ctx_tokens),
-    };
+    const kv = vtable.get(tag).kv_offload;
+    if (kv.spill_bytes_per_request) |f| return f(config, kv_bits, ctx_tokens);
+    return pageGeometry(config, kv_bits).spillBytesPerRequest(ctx_tokens);
 }
 
 /// Exact worst-case `.kvp` bytes across `max_concurrent` active slots at `ctx_tokens`.
@@ -80,7 +39,7 @@ pub fn bytesPerTokenRate(config: *const model.ModelConfig, kv_bits: u8) u64 {
 }
 
 /// Largest context token count in `[0, window_cap]` whose total `.kvp` footprint across `max_concurrent`
-/// slots fits within `budget_bytes` (exact via binary search for heterogeneous per-layer ratios/MTP).
+/// slots fits within `budget_bytes`.
 pub fn maxContextForSsdBytes(config: *const model.ModelConfig, kv_bits: u8, budget_bytes: u64, max_concurrent: u32, window_cap: u32) u32 {
     if (window_cap == 0) return 0;
     if (spillBytesForContext(config, kv_bits, window_cap, max_concurrent) <= budget_bytes) return window_cap;
@@ -97,8 +56,7 @@ pub fn maxContextForSsdBytes(config: *const model.ModelConfig, kv_bits: u8, budg
     return lo;
 }
 
-/// Evaluates the live SSD spill bill for `config` at `(ctx_tokens, max_concurrent)` against `free_bytes`
-/// (`null` = volume unreadable, so `fits` stays true without spurious refusal).
+/// Evaluates the live SSD spill bill for `config` at `(ctx_tokens, max_concurrent)` against `free_bytes`.
 pub fn ssdSpillBill(config: *const model.ModelConfig, kv_bits: u8, ctx_tokens: u32, max_concurrent: u32, free_bytes: ?u64) types.SsdSpillBill {
     const conc: u32 = @max(max_concurrent, 1);
     const window_cap: u32 = @max(config.contextWindow(), ctx_tokens);
@@ -136,13 +94,12 @@ pub fn loadSpillBill(config: *const model.ModelConfig, kv_bits: u8, target_ctx: 
     return bill;
 }
 
-/// Page geometry for `config`'s architecture; empty (`offloaded_layers == 0`) when the arch is
-/// unknown, disabled in this build, or declares no `kv_offload` support.
+/// Page geometry for `config`'s architecture; empty when unknown, disabled, or undeclared.
 pub fn pageGeometry(config: *const model.ModelConfig, kv_bits: u8) types.PageGeometry {
     const tag = arch_config.tagOf(config) orelse return .{};
-    return switch (tag) {
-        inline else => |t| KvOffloadTraits(t).pageGeometry(config, kv_bits),
-    };
+    const kv = vtable.get(tag).kv_offload;
+    if (kv.page_geometry) |f| return f(config, kv_bits);
+    return .{};
 }
 
 /// Whether `config`'s architecture has anything offloadable to SSD.
@@ -155,17 +112,13 @@ pub fn archDeclared(model_type: []const u8) bool {
     if (model_type.len == 0) return false;
     var probe: model.ModelConfig = .{ .model_type = model_type };
     const tag = arch_config.tagOf(&probe) orelse return false;
-    return switch (tag) {
-        inline else => |t| KvOffloadTraits(t).declared,
-    };
+    return vtable.get(tag).kv_offload.declared;
 }
 
 /// Scheduling policy for `config`'s architecture (`.host_predictive_exact` for unsupported archs).
 pub fn policyOf(config: *const model.ModelConfig) types.Policy {
     const tag = arch_config.tagOf(config) orelse return .host_predictive_exact;
-    return switch (tag) {
-        inline else => |t| KvOffloadTraits(t).policy,
-    };
+    return vtable.get(tag).kv_offload.policy;
 }
 
 /// Static admission floor (`PageGeometry.requiredSlabs * page_bytes`) and page alignment for `config`.
@@ -189,7 +142,7 @@ pub fn planOnConfig(config: *model.ModelConfig, cfg: types.Config, kv_bits: u8, 
     config.kv_offload_active = false;
     config.kv_offload_slab_bytes = 0;
     config.kv_offload_slab_pinned = false;
-    if (cfg.mode != .on or !@import("../cooler_side.zig").onEngine(config)) return;
+    if (cfg.mode != .on or @import("../cooler_side.zig").formatGap(config) != null) return;
     const g = pageGeometry(config, kv_bits);
     if (g.offloaded_layers == 0) return;
     const bytes = types.autoSlabPoolBytes(g, @max(config.max_concurrent, 1), avail_room, override_bytes);
@@ -2365,10 +2318,9 @@ test "arch/kv_offload: every enabled arch defaults to unsupported empty geometry
     const unknown: model.ModelConfig = .{ .model_type = "unknown_dense_test" };
     try testing.expect(!supported(&unknown));
     try testing.expectEqual(@as(u16, 0), pageGeometry(&unknown, 16).offloaded_layers);
-    inline for (tags) |t| {
-        const cfg: model.ModelConfig = .{ .model_type = registry.Mod(t).model_types[0] };
-        const Tr = KvOffloadTraits(t);
-        if (comptime !Tr.declared) {
+    for (vtable.all()) |vt| {
+        const cfg: model.ModelConfig = .{ .model_type = vt.model_types[0] };
+        if (!vt.kv_offload.declared) {
             try testing.expect(!supported(&cfg));
             try testing.expectEqual(types.PageGeometry{}, pageGeometry(&cfg, 8));
             try testing.expectEqual(types.Policy.host_predictive_exact, policyOf(&cfg));
@@ -2384,7 +2336,6 @@ test "arch/kv_offload: planOnConfig clears stale plans, ignores off, and leaves 
     planOnConfig(&cfg, .{ .mode = .off }, 8, 32 << 30, 0);
     try testing.expect(!cfg.kv_offload_active);
     try testing.expectEqual(@as(u64, 0), cfg.kv_offload_slab_bytes);
-    // `on` for an arch with nothing offloadable plans nothing.
     planOnConfig(&cfg, .{ .mode = .on }, 8, 32 << 30, 0);
     try testing.expect(!cfg.kv_offload_active);
     try testing.expectEqual(@as(u64, 0), cfg.kv_offload_slab_bytes);
@@ -2393,20 +2344,18 @@ test "arch/kv_offload: planOnConfig clears stale plans, ignores off, and leaves 
 test "arch/kv_offload: ssdSpillBill distinguishes RAM-pool Direct-LUT, fitting SSD spill, and disk refusal" {
     const testing = std.testing;
     const GiB: u64 = 1 << 30;
-    // Uniform PageGeometry helper check (arch-independent).
     const g: types.PageGeometry = .{ .page_bytes = 16384, .page_tokens = 12, .offloaded_layers = 10 };
     try testing.expectEqual(@as(u64, 0), g.spillBytesPerRequest(0));
     try testing.expectEqual(@as(u64, 4096 + 10 * 16384), g.spillBytesPerRequest(12));
     try testing.expectEqual(@as(u64, 4096 + 10 * 2 * 16384), g.spillBytesPerRequest(13));
 
-    // When Qwen4 is enabled in this build, verify Qwen4 trunk-only spill calculation & binary-search max_fitting_context.
-    if (comptime @hasField(registry.Tag, "qwen4")) {
+    if (comptime @hasField(meta.Tag, "qwen4")) {
         var cfg: model.ModelConfig = .{
             .model_type = "qwen4_exp",
             .num_hidden_layers = 40,
             .num_key_value_heads = 2,
             .head_dim = 256,
-            .full_attention_interval = 4, // 10 full-attention layers
+            .full_attention_interval = 4,
             .indexer_compress_ratio = 4,
             .indexer_budget = 2048,
             .max_position_embeddings = 1_048_576,
@@ -2414,33 +2363,28 @@ test "arch/kv_offload: ssdSpillBill distinguishes RAM-pool Direct-LUT, fitting S
             .kv_offload_active = true,
             .kv_offload_slab_bytes = 1 * GiB,
         };
-        // 16K ctx @ kv8 (trunk-only; MTP stays RAM-only): ~213 MiB <= 1 GiB RAM slab pool -> 0 live spill, fits even on a 5 GiB free disk!
         const small = ssdSpillBill(&cfg, 8, 16_384, 1, 5 * GiB);
         try testing.expect(small.active);
         try testing.expectEqual(@as(u64, 0), small.live_spill_bytes);
         try testing.expect(small.fits);
 
-        // 4 x 1M ctx @ kv8 (10 trunk QSA layers) needs ~50.9 GiB -> refuses on 30 GiB free (26 GiB usable after 4 GiB reserve).
         const big_refused = ssdSpillBill(&cfg, 8, 1_000_000, 4, 30 * GiB);
         try testing.expect(!big_refused.fits);
         try testing.expect(big_refused.live_spill_bytes > 50 * GiB and big_refused.live_spill_bytes < 55 * GiB);
         try testing.expectEqual(@as(u64, 26 * GiB), big_refused.avail_bytes.?);
         try testing.expect(big_refused.max_fitting_context > 500_000 and big_refused.max_fitting_context < 525_000);
-        // Re-evaluating at `max_fitting_context` must fit strictly!
         const at_max = ssdSpillBill(&cfg, 8, big_refused.max_fitting_context, 4, 30 * GiB);
         try testing.expect(at_max.fits);
         try testing.expectEqual(at_max, loadSpillBill(&cfg, 8, 1_000_000, 4, 30 * GiB, true));
         try testing.expectEqual(big_refused, loadSpillBill(&cfg, 8, 1_000_000, 4, 30 * GiB, false));
 
-        // Same 4 x 1M ctx fits when 80 GiB is free (76 GiB usable).
         const big_fits = ssdSpillBill(&cfg, 8, 1_000_000, 4, 80 * GiB);
         try testing.expect(big_fits.fits);
     }
 }
 
-test "arch/kv_offload: opting out of Cooler clears an active plan" {
-    if (comptime !@hasField(registry.Tag, "qwen4")) return error.SkipZigTest;
-    const side = @import("../cooler_side.zig");
+test "arch/kv_offload: unsupported Cooler format clears an active plan" {
+    if (comptime !@hasField(meta.Tag, "qwen4")) return error.SkipZigTest;
     var cfg: model.ModelConfig = .{
         .model_type = "qwen4_exp",
         .num_hidden_layers = 40,
@@ -2451,10 +2395,9 @@ test "arch/kv_offload: opting out of Cooler clears an active plan" {
         .indexer_compress_ratio = 4,
         .max_position_embeddings = 1_048_576,
     };
-    side.forTest(&cfg, true);
     planOnConfig(&cfg, .{ .mode = .on }, 8, 32 << 30, 0);
     try std.testing.expect(cfg.kv_offload_active);
-    side.stamp(&cfg, false, true);
+    cfg.quant_bits = 4;
     planOnConfig(&cfg, .{ .mode = .on }, 8, 32 << 30, 0);
     try std.testing.expect(!cfg.kv_offload_active);
     try std.testing.expectEqual(0, cfg.kv_offload_slab_bytes);

@@ -18,10 +18,10 @@ const http_conn = @import("http_conn.zig");
 const io_util = @import("io_util.zig");
 const log = @import("log.zig");
 const loop_spec = @import("loop_spec.zig");
+const loop_catalog = @import("loop_catalog.zig");
 const model_discovery = @import("model_discovery.zig");
 const model_registry_mod = @import("model_registry.zig");
 const model_settings = @import("model_settings.zig");
-const models_api = @import("models_api.zig");
 const pack_update = @import("pack_update.zig");
 const server_state = @import("server_state.zig");
 const expectError = @import("test_expect.zig").expectError;
@@ -140,7 +140,7 @@ const ProbeCacheEntry = struct {
 
 var mu: std.c.pthread_mutex_t = .{};
 var jobs: std.ArrayList(*Job) = .empty;
-const catalog_slots: usize = @max(1, loop_spec.official_catalog.len);
+const catalog_slots: usize = loop_catalog.max_catalog;
 var upstream_cache: [catalog_slots]UpstreamCacheEntry = @splat(.{});
 var manifest_pids: [catalog_slots]?std.posix.pid_t = @splat(null);
 var manifest_cancels: [catalog_slots]std.atomic.Value(bool) = blk: {
@@ -170,7 +170,7 @@ const RegistryUse = struct {
         defer unlock();
         if (stopping) return null;
         registry_users += 1;
-        return .{ .registry = server_state.global_registry };
+        return .{ .registry = server_state.shared().global_registry };
     }
 
     fn end(_: RegistryUse) void {
@@ -436,8 +436,9 @@ fn fetchRemoteManifest(allocator: Allocator, io: std.Io, catalog_idx: usize, ent
 
 /// Executes one upstream manifest fetch for `idx`. Caller MUST have already claimed `upstream_cache[idx].checking = true`.
 fn checkOneUpstreamBody(io: std.Io, idx: usize) bool {
-    if (comptime loop_spec.official_catalog.len == 0) return false;
-    const entry = &loop_spec.official_catalog[idx];
+    const cat = loop_catalog.officialCatalog();
+    if (idx >= cat.len) return false;
+    const entry = &cat[idx];
     var remote = fetchRemoteManifest(gpa, io, idx, entry) catch null;
     defer if (remote) |*r| r.deinit(gpa);
     const now = io_util.nowMsMonotonic(io);
@@ -461,7 +462,7 @@ fn checkOneUpstreamThread(io: std.Io, idx: usize) void {
 /// Runs an explicit synchronous upstream check for `idx`, coordinating with `stopping` and any
 /// in-flight background/concurrent check so duplicate `curl`s are never spawned and `checking` never races.
 fn checkOneUpstreamSync(io: std.Io, idx: usize) error{ShuttingDown}!bool {
-    if (comptime loop_spec.official_catalog.len == 0) return false;
+    if (idx >= loop_catalog.officialCatalog().len) return false;
     lock();
     if (stopping) {
         unlock();
@@ -489,7 +490,7 @@ fn checkOneUpstreamSync(io: std.Io, idx: usize) error{ShuttingDown}!bool {
 }
 
 fn spawnUpstreamCheckLocked(io: std.Io, idx: usize) void {
-    if (comptime loop_spec.official_catalog.len == 0) return;
+    if (idx >= loop_catalog.officialCatalog().len) return;
     if (stopping or upstream_cache[idx].checking) return;
     upstream_cache[idx].checking = true;
     const t = std.Thread.spawn(.{}, checkOneUpstreamThread, .{ io, idx }) catch {
@@ -504,7 +505,7 @@ fn spawnUpstreamCheckLocked(io: std.Io, idx: usize) void {
 pub fn refreshUpstreamAll(io: std.Io) void {
     lock();
     defer unlock();
-    for (0..loop_spec.official_catalog.len) |idx| {
+    for (0..loop_catalog.officialCatalog().len) |idx| {
         spawnUpstreamCheckLocked(io, idx);
     }
 }
@@ -522,7 +523,7 @@ fn upstreamStale(c: *const UpstreamCacheEntry, now: i64) bool {
 /// `pack_update.autoChecksOn()` is enabled (neither `--no-update-check` nor `pack_update_check: false`),
 /// triggers a non-blocking daily background fetch if the cache entry is missing or stale.
 pub fn latestFor(io: std.Io, entry: *const loop_spec.CatalogEntry, allow_auto_refresh: bool) LatestInfo {
-    const idx = loop_spec.catalogIndexOf(entry) orelse return LatestInfo.init(entry.fingerprint, entry.version, false);
+    const idx = loop_catalog.catalogIndexOf(entry) orelse return LatestInfo.init(entry.fingerprint, entry.version, false);
     const now = io_util.nowMsMonotonic(io);
     const auto_on = allow_auto_refresh and pack_update.autoChecksOn();
 
@@ -703,7 +704,7 @@ fn catalogEntryForPath(
     hidden_size: u32,
     model_path: []const u8,
 ) ?*const loop_spec.CatalogEntry {
-    for (loop_spec.official_catalog, 0..) |*entry, idx| {
+    for (loop_catalog.officialCatalog(), 0..) |*entry, idx| {
         if (!entry.matchesModelType(model_type) or
             entry.num_hidden_layers != num_hidden_layers or
             entry.hidden_size != hidden_size) continue;
@@ -720,7 +721,7 @@ fn catalogEntryForPath(
 pub fn populateLoopProps(
     allocator: Allocator,
     io: std.Io,
-    lp: *models_api.LoopProps,
+    lp: *loop_spec.LoopProps,
     model_type: []const u8,
     num_hidden_layers: u32,
     hidden_size: u32,
@@ -1061,7 +1062,7 @@ fn workerRun(io: std.Io, job: *Job) void {
         };
     }
 
-    loop_spec.installStagedDir(io, job.model_path, job.is_update) catch |err| {
+    loop_catalog.installStagedDir(io, job.model_path, job.is_update) catch |err| {
         var msg_buf: [192]u8 = undefined;
         const msg = std.fmt.bufPrint(&msg_buf, "failed to install loop adapter into /loop ({s})", .{@errorName(err)}) catch "failed to install loop adapter";
         log.warn("[loop-download] {s}: {s}\n", .{ job.model_id, msg });
@@ -1071,7 +1072,7 @@ fn workerRun(io: std.Io, job: *Job) void {
     installed = true;
 
     // Update the in-memory upstream cache with the verified manifest we just pulled so `update_available` clears immediately.
-    if (identity) |id| if (loop_spec.catalogIndexOf(job.entry)) |idx| {
+    if (identity) |id| if (loop_catalog.catalogIndexOf(job.entry)) |idx| {
         const now = io_util.nowMsMonotonic(io);
         lock();
         upstream_cache[idx].checked_at_ms = now;
@@ -1321,7 +1322,7 @@ fn resolveModelForLoop(arena: Allocator, io: std.Io, registry: *ModelRegistry, m
         const spath = registry.settings_path orelse model_settings.defaultPath(&spath_buf);
         var sfile = model_settings.load(arena, io, spath);
         defer sfile.deinit();
-        const probe = models_api.stubProbeConfig(effective_arch, &sm, savedOverride(&sfile, raw_path, model_path));
+        const probe = model_discovery.stubProbeConfig(effective_arch, &sm, savedOverride(&sfile, raw_path, model_path));
         supported = arch_flags.supportsLoop(&probe);
         num_layers = sm.num_hidden_layers;
         hidden_size = sm.hidden_size;
@@ -1348,7 +1349,7 @@ fn savedOverride(sfile: *const model_settings.Settings, raw_path: []const u8, ca
 /// `POST /v1/models/loop/download {"model":"<id>"[, "update":true]}`: starts an atomic, SHA-256-verified
 /// download or rollback-safe update of the official loop adapter for a registered Cooler-eligible model.
 pub fn handleDownload(allocator: Allocator, stream: *http_conn.Conn, body: []const u8) !void {
-    const registry = server_state.global_registry orelse {
+    const registry = server_state.shared().global_registry orelse {
         return http_conn.sendErrorResponse(allocator, stream, "503 Service Unavailable", "internal_error", http.not_ready_message, 503);
     };
     if (download_progress.startRefused(http_conn.peerIsLoopback(stream), server_state.g_api_key != null or server_state.g_admin_key != null)) {
@@ -1445,7 +1446,7 @@ pub fn handleDownload(allocator: Allocator, stream: *http_conn.Conn, body: []con
 /// `POST /v1/models/loop/check` (empty body, `{}`, or `{"model":"<id>"}`): explicitly checks Hugging Face
 /// for the latest loop adapter manifest(s), bypassing the 24h TTL cache.
 pub fn handleCheck(allocator: Allocator, stream: *http_conn.Conn, body: []const u8) !void {
-    const registry = server_state.global_registry orelse {
+    const registry = server_state.shared().global_registry orelse {
         return http_conn.sendErrorResponse(allocator, stream, "503 Service Unavailable", "internal_error", http.not_ready_message, 503);
     };
     if (download_progress.startRefused(http_conn.peerIsLoopback(stream), server_state.g_api_key != null or server_state.g_admin_key != null)) {
@@ -1466,7 +1467,7 @@ pub fn handleCheck(allocator: Allocator, stream: *http_conn.Conn, body: []const 
         const cat_entry = if (rm.supported) catalogEntryForPath(arena, stream.io, rm.arch, rm.num_layers, rm.hidden_size, rm.path) else null;
         if (cat_entry) |entry| {
             var checked_ok = false;
-            if (loop_spec.catalogIndexOf(entry)) |idx| {
+            if (loop_catalog.catalogIndexOf(entry)) |idx| {
                 checked_ok = checkOneUpstreamSync(stream.io, idx) catch |err| switch (err) {
                     error.ShuttingDown => return http_conn.sendErrorResponse(allocator, stream, "503 Service Unavailable", http.shutting_down_type, http.shutting_down_message, 503),
                 };
@@ -1580,7 +1581,7 @@ test "loop_download: populateLoopProps fills catalog, hf_cache block, version fi
     const dir = pbuf[0..try tmp.dir.realPath(io, &pbuf)];
 
     // 1. Fresh model without /loop: download metadata + Tier 1 latest_version/fingerprint, update_available = false.
-    var lp: models_api.LoopProps = .{ .supported = true, .baked_available = false };
+    var lp: loop_spec.LoopProps = .{ .supported = true, .baked_available = false };
     populateLoopProps(a, io, &lp, "qwen4_moe", 40, 2048, dir, false);
     try testing.expectEqualStrings("sliderforthewin/Looped-Qwen4-35B-A3B", lp.download_repo.?);
     try testing.expectEqual(@as(u64, 23_924_759), lp.download_bytes);
@@ -1592,7 +1593,7 @@ test "loop_download: populateLoopProps fills catalog, hf_cache block, version fi
     try testing.expectEqual(loop_spec.DownloadState.idle, lp.download_state);
 
     // 2. Non-1017 DeepSeek-V4.1 checkpoint (e.g. 1214 or missing 1017 weight probe) must NOT receive the 1017 catalog entry.
-    var ds_1214: models_api.LoopProps = .{ .supported = true, .baked_available = false };
+    var ds_1214: loop_spec.LoopProps = .{ .supported = true, .baked_available = false };
     populateLoopProps(a, io, &ds_1214, "deepseek_v41", 40, 5120, dir, false);
     try testing.expect(ds_1214.download_repo == null);
     try testing.expectEqual(@as(u64, 0), ds_1214.download_bytes);
@@ -1613,7 +1614,7 @@ test "loop_download: populateLoopProps fills catalog, hf_cache block, version fi
         \\"source":{"run":"r5a","step":300}}
         ,
     });
-    var ds_old: models_api.LoopProps = .{ .supported = true, .baked_available = true };
+    var ds_old: loop_spec.LoopProps = .{ .supported = true, .baked_available = true };
     populateLoopProps(a, io, &ds_old, "deepseek_v41", 40, 5120, dir, false);
     try testing.expectEqualStrings("r5a-000300", ds_old.installed_version.slice().?);
     try testing.expectEqualStrings("v41-000060", ds_old.latest_version.slice().?);
@@ -1630,7 +1631,7 @@ test "loop_download: populateLoopProps fills catalog, hf_cache block, version fi
         \\"source":{"source":"v41_graft_train/ckpt/step-000060/loop","step":60}}
         ,
     });
-    var ds_cur: models_api.LoopProps = .{ .supported = true, .baked_available = true };
+    var ds_cur: loop_spec.LoopProps = .{ .supported = true, .baked_available = true };
     populateLoopProps(a, io, &ds_cur, "deepseek_v41", 40, 5120, dir, false);
     try testing.expectEqualStrings("v41-000060", ds_cur.installed_version.slice().?);
     try testing.expectEqualStrings("v41-000060", ds_cur.latest_version.slice().?);
@@ -1640,8 +1641,8 @@ test "loop_download: populateLoopProps fills catalog, hf_cache block, version fi
     const saved_auto = pack_update.autoOn();
     defer pack_update.setAuto(saved_auto);
     pack_update.setAuto(false);
-    const cat_ds = loop_spec.catalogEntryFor("deepseek_v41", 40, 5120).?;
-    const ds_idx = loop_spec.catalogIndexOf(cat_ds).?;
+    const cat_ds = loop_catalog.catalogEntryFor("deepseek_v41", 40, 5120).?;
+    const ds_idx = loop_catalog.catalogIndexOf(cat_ds).?;
     _ = latestFor(io, cat_ds, true);
     {
         lock();
@@ -1651,16 +1652,16 @@ test "loop_download: populateLoopProps fills catalog, hf_cache block, version fi
     }
 
     // 4. Read-only HF cache marks download_blocked_reason = "hf_cache".
-    var hf_lp: models_api.LoopProps = .{ .supported = true, .baked_available = false };
+    var hf_lp: loop_spec.LoopProps = .{ .supported = true, .baked_available = false };
     populateLoopProps(a, io, &hf_lp, "qwen4_exp", 48, 2560, dir, true);
     try testing.expectEqualStrings("sliderforthewin/Looped-Qwen3.8-Flash-Next", hf_lp.download_repo.?);
     try testing.expectEqualStrings("hf_cache", hf_lp.download_blocked_reason.?);
 
     // 5. Unsupported model and wrong geometry leave download_repo = null.
-    var unsup: models_api.LoopProps = .{ .supported = false };
+    var unsup: loop_spec.LoopProps = .{ .supported = false };
     populateLoopProps(a, io, &unsup, "qwen4_moe", 40, 2048, dir, false);
     try testing.expect(unsup.download_repo == null);
-    var cut: models_api.LoopProps = .{ .supported = true };
+    var cut: loop_spec.LoopProps = .{ .supported = true };
     populateLoopProps(a, io, &cut, "qwen4_moe", 4, 2048, dir, false);
     try testing.expect(cut.download_repo == null);
 }
@@ -1669,7 +1670,7 @@ extern "c" fn setenv(name: [*:0]const u8, value: [*:0]const u8, overwrite: c_int
 extern "c" fn unsetenv(name: [*:0]const u8) c_int;
 
 test "loop_download: end-to-end loopback download, SHA-256 failure cleanup, .sushi-loop-meta.json compatibility, and rollback-safe update" {
-    const entry = loop_spec.catalogEntryFor("qwen4_moe", 40, 2048) orelse return error.SkipZigTest;
+    const entry = loop_catalog.catalogEntryFor("qwen4_moe", 40, 2048) orelse return error.SkipZigTest;
     resetForTest();
     defer resetForTest();
 
@@ -1859,14 +1860,14 @@ test "loop_download: end-to-end loopback download, SHA-256 failure cleanup, .sus
     const inst_v2 = loop_spec.readInstalledInfo(a, io, model_dir, entry).?;
     try testing.expectEqualSlices(u8, &sha_v2, &inst_v2.fingerprint);
     try testing.expectEqualStrings("v2-test", inst_v2.version());
-    var lp_after: models_api.LoopProps = .{ .supported = true, .baked_available = true };
+    var lp_after: loop_spec.LoopProps = .{ .supported = true, .baked_available = true };
     populateLoopProps(a, io, &lp_after, "qwen4_moe", 40, 2048, model_dir, false);
     try testing.expect(!lp_after.update_available);
     try testing.expectEqualStrings("v2-test", lp_after.installed_version.slice().?);
 
     // 5. Explicit check reports `false` when remote is unreachable even if an earlier cached remote fetch exists,
     // and respects `stopping` (returns ShuttingDown).
-    const idx = loop_spec.catalogIndexOf(entry).?;
+    const idx = loop_catalog.catalogIndexOf(entry).?;
     try testing.expect(try checkOneUpstreamSync(io, idx));
     _ = setenv("SUSHI_HF_ENDPOINT", "http://127.0.0.1:1", 1);
     try testing.expect(!(try checkOneUpstreamSync(io, idx)));
@@ -1892,21 +1893,21 @@ test "loop_download: a Cooler opt-out saved under a symlinked model folder path 
     try testing.expect(!std.mem.eql(u8, canon, link_path));
 
     // Saved under the symlink path, as `/v1/settings` keys it by the registry's path.
-    const by_link = try std.fmt.allocPrint(a, "{{\"{s}\":{{\"qwen_cooler\":false}}}}", .{link_path});
+    const by_link = try std.fmt.allocPrint(a, "{{\"{s}\":{{\"loop\":false}}}}", .{link_path});
     var sfile = try model_settings.parse(testing.allocator, by_link);
     defer sfile.deinit();
-    try testing.expect(sfile.lookup(canon).qwen_cooler == null);
-    try testing.expectEqual(@as(?bool, false), savedOverride(&sfile, link_path, canon).qwen_cooler);
+    try testing.expect(sfile.lookup(canon).loop == null);
+    try testing.expectEqual(@as(?bool, false), savedOverride(&sfile, link_path, canon).loop);
 
     // Saved under the canonical path, it is found as well.
-    const by_canon = try std.fmt.allocPrint(a, "{{\"{s}\":{{\"ds41_cooler\":false}}}}", .{canon});
+    const by_canon = try std.fmt.allocPrint(a, "{{\"{s}\":{{\"loop\":true}}}}", .{canon});
     var cfile = try model_settings.parse(testing.allocator, by_canon);
     defer cfile.deinit();
-    try testing.expectEqual(@as(?bool, false), savedOverride(&cfile, link_path, canon).ds41_cooler);
+    try testing.expectEqual(@as(?bool, true), savedOverride(&cfile, link_path, canon).loop);
 }
 
 test "loop_download: an empty /loop manifest reads as not installed, and a stray manifest of the other format does not shadow the installed one" {
-    const entry = loop_spec.catalogEntryFor("qwen4_moe", 40, 2048) orelse return error.SkipZigTest;
+    const entry = loop_catalog.catalogEntryFor("qwen4_moe", 40, 2048) orelse return error.SkipZigTest;
     if (entry.format != .single_bundle) return error.SkipZigTest;
     resetForTest();
     defer resetForTest();
@@ -1923,7 +1924,7 @@ test "loop_download: an empty /loop manifest reads as not installed, and a stray
     try tmp.dir.createDirPath(io, "loop");
     try tmp.dir.writeFile(io, .{ .sub_path = "loop/loop_adapter_mlx.json", .data = "" });
     try testing.expect(!loop_spec.hasBakedAdapter(io, dir));
-    var empty: models_api.LoopProps = .{ .supported = true, .baked_available = loop_spec.hasBakedAdapter(io, dir) };
+    var empty: loop_spec.LoopProps = .{ .supported = true, .baked_available = loop_spec.hasBakedAdapter(io, dir) };
     populateLoopProps(a, io, &empty, "qwen4_moe", 40, 2048, dir, false);
     try testing.expect(empty.installed_fingerprint.slice() == null);
     try testing.expectEqual(loop_spec.DownloadState.idle, empty.download_state);
@@ -1933,7 +1934,7 @@ test "loop_download: an empty /loop manifest reads as not installed, and a stray
     try tmp.dir.writeFile(io, .{ .sub_path = "loop/loop_adapter_mlx.json", .data = "{\"sha256\":\"" ++ sha ++ "\",\"num_passes\":3}" });
     try tmp.dir.writeFile(io, .{ .sub_path = "loop/loop.json", .data = "{}" });
     try testing.expect(loop_spec.hasBakedAdapter(io, dir));
-    var shadowed: models_api.LoopProps = .{ .supported = true, .baked_available = true };
+    var shadowed: loop_spec.LoopProps = .{ .supported = true, .baked_available = true };
     populateLoopProps(a, io, &shadowed, "qwen4_moe", 40, 2048, dir, false);
     try testing.expectEqualStrings(sha, shadowed.installed_fingerprint.slice().?);
     try testing.expect(shadowed.update_available);
@@ -1968,7 +1969,7 @@ test "loop_download: startDownloadIfListed refuses deleting or retired entries u
     const reg = try ModelRegistry.init(testing.allocator, io, null, 2, 0, null);
     defer reg.deinit();
     const entry = try reg.registerStub("m", model_dir, 100);
-    const cat_entry = &loop_spec.official_catalog[0];
+    const cat_entry = &loop_catalog.officialCatalog()[0];
 
     entry.deleting = true;
     try expectError(error.UnknownModelId, startDownloadIfListed(io, reg, entry, "m", model_dir, cat_entry, false));

@@ -9,6 +9,7 @@ const std = @import("std");
 const log = @import("log.zig");
 const timeline = @import("timeline_trace.zig");
 const io_util = @import("io_util.zig");
+const err_name = @import("err_name.zig");
 const write_stats = @import("disk_write_stats.zig");
 
 /// One staged VFS op, or one part of a multi-part ticket; `path` and the ticket are owned by the queue once accepted.
@@ -78,19 +79,23 @@ pub const MAX_LANDINGS: usize = 1024;
 pub const OpSink = struct {
     ctx: *anyopaque,
     /// Hash the next part of the payload; it holds no lock another thread's file operation waits on.
-    hashBlocks: *const fn (ctx: *anyopaque, ticket: u64) anyerror!void,
+    hashBlocks: *const fn (ctx: *anyopaque, ticket: u64) err_name.Result(void),
     /// Place the hashed blocks the index lacks at the end of the active pack. Returns the pack bytes placed. The
     /// blocks are unreferenced until `journalRecord`, so a stop here leaves no visible file.
-    appendBlocks: *const fn (ctx: *anyopaque, ticket: u64) anyerror!u64,
+    appendBlocks: *const fn (ctx: *anyopaque, ticket: u64) err_name.Result(u64),
     /// Write the placed blocks; it holds no lock another thread's file operation waits on.
-    fillBlocks: *const fn (ctx: *anyopaque, ticket: u64) anyerror!void,
+    fillBlocks: *const fn (ctx: *anyopaque, ticket: u64) err_name.Result(void),
     /// Append the ticket's journal record. Returns the journal bytes appended.
-    journalRecord: *const fn (ctx: *anyopaque, ticket: u64) anyerror!u64,
+    journalRecord: *const fn (ctx: *anyopaque, ticket: u64) err_name.Result(u64),
     /// Make the op visible to `stat`.
     publish: *const fn (ctx: *anyopaque, ticket: u64) void,
     /// Release the ticket without publishing it; blocks already appended are reclaimed as dead.
     abort: *const fn (ctx: *anyopaque, ticket: u64) void,
 };
+
+comptime {
+    err_name.assertNoRawErrors(OpSink);
+}
 
 /// `host_bytes` is what the staged payload holds in RAM (the permit); `logical_bytes` is the safetensors file's size.
 pub const Op = struct { ticket: u64, host_bytes: u64, logical_bytes: u64 };
@@ -112,8 +117,25 @@ pub fn permitForRam(ram: u64) u64 {
 }
 
 /// One op the writer could not land; the tier invalidates the entry it belonged to.
-/// `path` is owned by whoever takes it out of `takeFailures`.
-pub const Failure = struct { path: []u8, err_name: []const u8 };
+/// `path` is owned by whoever takes it out of `takeFailures`; the error name is copied inline
+/// so it never aliases a worker thread's `err_name.last_tls` across later failures or thread exit.
+pub const Failure = struct {
+    path: []u8,
+    err_name_buf: [128]u8 = @splat(0),
+    err_name_len: usize = 0,
+
+    pub fn init(path: []u8, ename: []const u8) Failure {
+        var f: Failure = .{ .path = path };
+        const n = @min(ename.len, f.err_name_buf.len);
+        @memcpy(f.err_name_buf[0..n], ename[0..n]);
+        f.err_name_len = n;
+        return f;
+    }
+
+    pub fn errName(self: *const Failure) []const u8 {
+        return self.err_name_buf[0..self.err_name_len];
+    }
+};
 
 /// Where an injected failure strikes. See `Writer.fail_at`.
 pub const FailAt = enum { write, submit };
@@ -773,13 +795,13 @@ pub const Writer = struct {
     }
 
     /// Count + record one failed op. Caller must NOT hold the mutex.
-    fn noteFailure(self: *Writer, path: []const u8, err_name: []const u8) void {
+    fn noteFailure(self: *Writer, path: []const u8, ename: []const u8) void {
         self.mutex.lockUncancelable(self.io);
         defer self.mutex.unlock(self.io);
-        self.noteFailureLocked(path, err_name);
+        self.noteFailureLocked(path, ename);
     }
 
-    fn noteFailureLocked(self: *Writer, path: []const u8, err_name: []const u8) void {
+    fn noteFailureLocked(self: *Writer, path: []const u8, ename: []const u8) void {
         self.write_errors += 1;
         if (self.failures.items.len >= MAX_RECORDED_FAILURES) {
             self.unattributed_failure = true;
@@ -789,7 +811,7 @@ pub const Writer = struct {
             self.unattributed_failure = true;
             return;
         };
-        self.failures.append(self.allocator, .{ .path = p, .err_name = err_name }) catch {
+        self.failures.append(self.allocator, Failure.init(p, ename)) catch {
             self.allocator.free(p);
             self.unattributed_failure = true;
         };
@@ -868,7 +890,7 @@ pub const Writer = struct {
         // only for the placing and the journal record.
         const tl_on = timeline.enabled();
         const t_hash = if (tl_on) timeline.nowNs() else 0;
-        try op.sink.hashBlocks(op.sink.ctx, op.ticket);
+        try op.sink.hashBlocks(op.sink.ctx, op.ticket).unwrap();
         if (tl_on) {
             const now = timeline.nowNs();
             if (now > t_hash) timeline.recordCpuSpan("cpu.kvp_hash", now - t_hash, -1);
@@ -876,9 +898,9 @@ pub const Writer = struct {
         self.land_mutex.lockUncancelable(self.io);
         const appended = op.sink.appendBlocks(op.sink.ctx, op.ticket);
         self.land_mutex.unlock(self.io);
-        const pack = try appended;
+        const pack = try appended.unwrap();
         const t_fill = if (tl_on) timeline.nowNs() else 0;
-        try op.sink.fillBlocks(op.sink.ctx, op.ticket);
+        try op.sink.fillBlocks(op.sink.ctx, op.ticket).unwrap();
         if (tl_on) {
             const now = timeline.nowNs();
             if (now > t_fill) timeline.recordSsdSpan("ssd.kvp_write", now - t_fill, -1, pack);
@@ -932,8 +954,9 @@ pub const Writer = struct {
                 blob.op = null;
                 if (finish) noteLanding();
             } else |err| {
-                log.warn("  [disk-cache] background write failed: {s} ({s})\n", .{ @errorName(err), blob.path });
-                self.noteFailure(blob.path, @errorName(err));
+                const ename = err_name.format(err);
+                log.warn("  [disk-cache] background write failed: {s} ({s})\n", .{ ename, blob.path });
+                self.noteFailure(blob.path, ename);
                 dropped = true;
             }
 
@@ -993,16 +1016,16 @@ fn shouldWarnFailure(count: u64) bool {
 
 /// Journal then publish: after this the op is visible. Returns the journal bytes.
 fn finishSteps(sink: OpSink, ticket: u64) !u64 {
-    const journal = try sink.journalRecord(sink.ctx, ticket);
+    const journal = try sink.journalRecord(sink.ctx, ticket).unwrap();
     sink.publish(sink.ctx, ticket);
     return journal;
 }
 
 /// All steps of a synchronous op.
 fn landSteps(sink: OpSink, ticket: u64) !u64 {
-    try sink.hashBlocks(sink.ctx, ticket);
-    const pack = try sink.appendBlocks(sink.ctx, ticket);
-    try sink.fillBlocks(sink.ctx, ticket);
+    try sink.hashBlocks(sink.ctx, ticket).unwrap();
+    const pack = try sink.appendBlocks(sink.ctx, ticket).unwrap();
+    try sink.fillBlocks(sink.ctx, ticket).unwrap();
     return pack + try finishSteps(sink, ticket);
 }
 
@@ -1075,10 +1098,12 @@ const FakeSink = struct {
         if (self.in_land.swap(true, .acq_rel)) self.overlapped.store(true, .release);
     }
 
-    fn hashBlocks(_: *anyopaque, _: u64) anyerror!void {}
-    fn fillBlocks(ctx: *anyopaque, ticket: u64) anyerror!void {
+    fn hashBlocks(_: *anyopaque, _: u64) err_name.Result(void) {
+        return .of({});
+    }
+    fn fillBlocks(ctx: *anyopaque, ticket: u64) err_name.Result(void) {
         const self: *FakeSink = @ptrCast(@alignCast(ctx));
-        if (self.fill_ns == 0 and !self.hold.load(.acquire)) return;
+        if (self.fill_ns == 0 and !self.hold.load(.acquire)) return .of({});
         self.filling.store(true, .release);
         while (self.hold.load(.acquire)) std.Io.sleep(self.io, .fromMilliseconds(1), .real) catch {};
         if (self.fill_ns > 0) std.Io.sleep(self.io, .fromNanoseconds(@intCast(self.fill_ns)), .real) catch {};
@@ -1086,30 +1111,33 @@ const FakeSink = struct {
         // Mirror `prefix_vfs.Vfs.fillBlocks`: aborting a ticket while its earlier part fills fails with UnknownTicket.
         self.mu.lockUncancelable(self.io);
         defer self.mu.unlock(self.io);
-        if (std.mem.indexOfScalar(u64, self.aborted.items, ticket) != null) return error.UnknownTicket;
+        if (std.mem.indexOfScalar(u64, self.aborted.items, ticket) != null) return .fail(error.UnknownTicket);
+        return .of({});
     }
 
-    fn appendBlocks(ctx: *anyopaque, ticket: u64) anyerror!u64 {
+    fn appendBlocks(ctx: *anyopaque, ticket: u64) err_name.Result(u64) {
         const self: *FakeSink = @ptrCast(@alignCast(ctx));
         self.enter();
         defer self.in_land.store(false, .release);
         if (self.land_ns > 0) std.Io.sleep(self.io, .fromNanoseconds(@intCast(self.land_ns)), .real) catch {};
-        if (self.fail_append == ticket) return error.InjectedAppend;
+        if (self.fail_append == ticket) return .fail(error.InjectedAppend);
         self.mu.lockUncancelable(self.io);
         defer self.mu.unlock(self.io);
         self.pack_bytes += self.blocks[ticket];
-        return self.blocks[ticket];
+        return .of(self.blocks[ticket]);
     }
 
-    fn journalRecord(ctx: *anyopaque, ticket: u64) anyerror!u64 {
+    fn journalRecord(ctx: *anyopaque, ticket: u64) err_name.Result(u64) {
         const self: *FakeSink = @ptrCast(@alignCast(ctx));
         self.enter();
-        errdefer self.in_land.store(false, .release);
-        if (self.fail_journal == ticket) return error.InjectedJournal;
+        if (self.fail_journal == ticket) {
+            self.in_land.store(false, .release);
+            return .fail(error.InjectedJournal);
+        }
         self.mu.lockUncancelable(self.io);
         defer self.mu.unlock(self.io);
         self.journal_bytes += self.journal;
-        return self.journal;
+        return .of(self.journal);
     }
 
     fn publish(ctx: *anyopaque, ticket: u64) void {
@@ -1559,8 +1587,8 @@ test "kv_disk_writer op: a sink error in either step drops the op, releases the 
         for (fails) |f| testing.allocator.free(f.path);
         testing.allocator.free(fails);
     }
-    try testing.expectEqualStrings("InjectedAppend", fails[0].err_name);
-    try testing.expectEqualStrings("InjectedJournal", fails[1].err_name);
+    try testing.expectEqualStrings("InjectedAppend", fails[0].errName());
+    try testing.expectEqualStrings("InjectedJournal", fails[1].errName());
 }
 
 test "kv_disk_writer op: the permit bounds the host bytes staged ops hold" {
@@ -1982,7 +2010,7 @@ test "kv_disk_writer op: a submit-failed middle part while .first is in flight d
         testing.allocator.free(fails);
     }
     try testing.expectEqual(@as(usize, 1), fails.len);
-    try testing.expectEqualStrings("InjectedSubmitFailure", fails[0].err_name);
+    try testing.expectEqualStrings("InjectedSubmitFailure", fails[0].errName());
     try testing.expectEqualSlices(u64, &.{9}, fake.aborted.items);
 }
 
@@ -2137,11 +2165,13 @@ test "kv_disk_writer: fenceTicket racing in-flight .last part preserves publish-
         abort_count: std.atomic.Value(u32) = .init(0),
         part_calls: std.atomic.Value(u32) = .init(0),
 
-        fn hashBlocks(_: *anyopaque, _: u64) anyerror!void {}
-        fn appendBlocks(_: *anyopaque, _: u64) anyerror!u64 {
-            return 64;
+        fn hashBlocks(_: *anyopaque, _: u64) err_name.Result(void) {
+            return .of({});
         }
-        fn fillBlocks(raw: *anyopaque, ticket: u64) anyerror!void {
+        fn appendBlocks(_: *anyopaque, _: u64) err_name.Result(u64) {
+            return .of(64);
+        }
+        fn fillBlocks(raw: *anyopaque, ticket: u64) err_name.Result(void) {
             const self: *@This() = @ptrCast(@alignCast(raw));
             const call_n = self.part_calls.fetchAdd(1, .acq_rel);
             if (call_n == 1) {
@@ -2152,12 +2182,13 @@ test "kv_disk_writer: fenceTicket racing in-flight .last part preserves publish-
                     const armed = self.writer.abort_inflight_ticket == ticket;
                     self.writer.mutex.unlock(self.io);
                     if (armed) break;
-                    try wait.tick();
+                    wait.tick() catch |e| return .fail(e);
                 }
             }
+            return .of({});
         }
-        fn journalRecord(_: *anyopaque, _: u64) anyerror!u64 {
-            return 32;
+        fn journalRecord(_: *anyopaque, _: u64) err_name.Result(u64) {
+            return .of(32);
         }
         fn publish(raw: *anyopaque, _: u64) void {
             const self: *@This() = @ptrCast(@alignCast(raw));

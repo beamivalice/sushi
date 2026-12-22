@@ -3,7 +3,7 @@
 const std = @import("std");
 const test_note = @import("../test_note.zig");
 const settings_resolve = @import("../settings_resolve.zig");
-const server_state = @import("../server_state.zig");
+const server_state = @import("../runtime_state.zig");
 const arch_flags = @import("../arch/flags.zig");
 const arch_config = @import("../arch/config.zig");
 const arch_packs = @import("../arch/config.zig");
@@ -20,11 +20,10 @@ const bills_policy = @import("../billing/policy.zig");
 const arch_kv_offload = @import("../arch/kv_offload.zig");
 const status = @import("../status.zig");
 const bills_ledger = @import("../billing/ledger_plan.zig");
-const bills_mlx = @import("../billing/legacy_mlx.zig");
 const bills_machine = @import("../billing/machine.zig");
 const bills_refusal = @import("../billing/refusal.zig");
 const streaming_budget_mod = @import("../billing/budget.zig");
-const services_mod = @import("../scheduler/services.zig");
+const services_mod = @import("../arch/sched_types.zig");
 const load_clock = @import("../load_clock.zig");
 const loop_spec = @import("../loop_spec.zig");
 const log = @import("../log.zig");
@@ -59,9 +58,6 @@ pub fn applyModelSettings(config: *ModelConfig, o: model_settings.Override) void
     config.overrides.budget_settings_conflict = o.budget_conflict;
     config.overrides.ssd_prefetch = o.ssd_prefetch;
     applyTableCacheSettings(config, config.engram_flags, o);
-    config.overrides.cooler = arch_flags.coolerSettingOf(config, o);
-    config.cooler.setting_stray = arch_flags.strayCoolerSetting(config, o);
-    config.stampCooler();
     config.overrides.preserve_thinking = o.preserve_thinking;
     config.overrides.vision = o.vision;
     config.overrides.max_tokens = o.max_tokens;
@@ -227,6 +223,7 @@ pub fn contextWindowRefusal(buf: []u8, config: *const ModelConfig, ctx_flag: u32
 pub const LaunchRefusal = struct {
     err: error{
         ArchitectureUnsupported,
+        CoolerRequired,
         GlmKvQuantUnsupported,
         LaunchFlagUnsupported,
         PrefillChunkSettingRefused,
@@ -240,8 +237,9 @@ pub const LaunchRefusal = struct {
 /// (`static_bill.onLedger`); an offline one (`sushi kld`) is on none.
 pub const LoadUse = enum { serves, offline };
 
-/// Why a load of `config` is refused before it reads a weight: its arch, a launch flag or saved kv_quant it cannot act
-/// on, a context above its window. The cold-load pre-check, the load and offline mode ask the same question.
+/// Why a load of `config` is refused before it reads a weight: its arch, unsupported checkpoint format,
+/// a launch flag or saved kv_quant it cannot act on, a context above its window.
+/// The cold-load pre-check, the load and offline mode ask the same question.
 pub fn launchRefusal(buf: []u8, config: *const ModelConfig, kv_quant: ?KVQuantConfig, ctx_flag: u32, mtp_head_kv_quant: bool) ?LaunchRefusal {
     return launchRefusalFor(buf, config, kv_quant, ctx_flag, mtp_head_kv_quant, .serves);
 }
@@ -250,6 +248,10 @@ pub fn launchRefusal(buf: []u8, config: *const ModelConfig, kv_quant: ?KVQuantCo
 pub fn launchRefusalFor(buf: []u8, config: *const ModelConfig, kv_quant: ?KVQuantConfig, ctx_flag: u32, mtp_head_kv_quant: bool, use: LoadUse) ?LaunchRefusal {
     _ = use;
     if (model_mod.archGateLine(buf, config)) |line| return .{ .err = error.ArchitectureUnsupported, .line = line };
+    if (arch_config.coolerGap(config)) |why| {
+        const line = std.fmt.bufPrint(buf, "[load] {s}: unsupported checkpoint format — {s}", .{ config.model_type, why }) catch why;
+        return .{ .err = error.CoolerRequired, .line = line };
+    }
     const launch_kv = KvCacheChoice.resolve(kv_quant, config.overrides.kv_quant);
     if (arch_flags.kvQuantRequestRefusal(config, launch_kv.config)) |why| {
         const line = std.fmt.bufPrint(buf, "[kv-cache] {s}", .{why}) catch why;
@@ -257,14 +259,13 @@ pub fn launchRefusalFor(buf: []u8, config: *const ModelConfig, kv_quant: ?KVQuan
     }
     if (arch_flags.archFlagRefusal(config, .{
         .kv_quant = kv_quant != null,
-        .qwen_gdn_16 = !model_mod.qwen_gdn_f32,
+        .qwen_gdn_16 = !model_mod.shared().qwen_gdn_f32,
         .mtp_head_kv_quant = mtp_head_kv_quant,
         .drop_expert = config.drop_expert != 0,
         .ssd_prefetch = config.ssd_prefetch != null,
-        .drafter = settings_resolve.launch.drafter,
-        .mtp_min_depth = if (depth_bounds.active.min > 1) depth_bounds.active.min else 0,
-        .mtp_max_depth = depth_bounds.active.max,
-        .loop = server_state.loop_flag,
+        .mtp_min_depth = if (depth_bounds.shared().active.min > 1) depth_bounds.shared().active.min else 0,
+        .mtp_max_depth = depth_bounds.shared().active.max,
+        .loop = server_state.shared().loop_flag,
     })) |why| return .{ .err = error.LaunchFlagUnsupported, .line = why };
     switch (bills_ledger.prefillChunkBounds(buf, config)) {
         .refused => |line| return .{ .err = if (settings_resolve.chunkBounds(config).refused.fromFile()) error.PrefillChunkSettingRefused else error.LaunchFlagUnsupported, .line = line },
@@ -309,8 +310,6 @@ pub fn stampLoopAvailability(io: std.Io, config: *ModelConfig, model_dir: []cons
 pub fn logIgnoredSettings(config: *const ModelConfig) void {
     if (arch_flags.settingsSsdPrefetchIgnoredLine(config)) |line| log.info("{s}\n", .{line});
     if (arch_flags.expertCacheBiasIgnoredLine(config)) |line| log.info("{s}\n", .{line});
-    if (arch_flags.settingsCoolerIgnoredLine(config)) |line| log.info("{s}\n", .{line});
-    for (arch_flags.coolerOffIgnoredLines(config)) |line| if (line) |l| log.info("{s}\n", .{l});
     if (arch_flags.settingsKvQuantIgnoredLine(config)) |line| log.info("{s}\n", .{line});
     if (arch_flags.settingsLoopIgnoredLine(config)) |line| log.info("{s}\n", .{line});
 }
@@ -361,7 +360,7 @@ pub fn ssdHoldStride(config: *const ModelConfig, stride: u32) u32 {
 /// too) > the per-model `vision` > on, except off on a streamed load that is not DeepSeek-V4.1
 /// (its tower comes out of the expert cache; DeepSeek-V4.1 always streams and keeps images on).
 pub fn visionChoiceFor(config: *const ModelConfig, streamed: bool) model_settings.VisionChoice {
-    return model_settings.VisionChoice.resolve(model_settings.vision_flag, config.overrides.vision, visionDefaultOn(config, streamed));
+    return model_settings.VisionChoice.resolve(model_settings.shared().vision_flag, config.overrides.vision, visionDefaultOn(config, streamed));
 }
 
 pub fn visionDefaultOn(config: *const ModelConfig, streamed: bool) bool {
@@ -373,29 +372,8 @@ pub fn coldLoadVision(config: *const ModelConfig, streamed: bool) bool {
     return config.has_vision and visionChoiceFor(config, streamed).on;
 }
 
-/// Which drafter directory a COLD load should use.
-///
-/// `--no-drafter` is a policy — it silences every model, including one whose
-/// own dir ships a sidecar `dflash.resolveInDirDrafter` would otherwise find.
-/// `--drafter <path>`, by contrast, names a sidecar for the checkpoint it was
-/// passed beside: handing it to whatever model is swapped in next would load a
-/// mismatched assistant, so it applies only when the entry being loaded IS the
-/// launch model (which happens on a reload after eviction). Every other model
-/// is served by the in-dir probe.
-pub fn coldLoadDrafterDir(
-    no_drafter: bool,
-    primary_model_dir: []const u8,
-    drafter_dir: []const u8,
-    entry_path: []const u8,
-) []const u8 {
-    if (no_drafter) return "";
-    if (drafter_dir.len == 0) return "";
-    if (!std.mem.eql(u8, primary_model_dir, entry_path)) return "";
-    return drafter_dir;
-}
-
 /// Clears `keeps_tower` across the load's live `ModelConfig` copies when `VisionEncoder.init` degrades on
-/// `error.MissingVisionWeights` so ledger planning (`Hy4TowerUnbilled`) and tower billing match `vision_ptr == null`.
+/// `error.MissingVisionWeights` so ledger planning and tower billing match `vision_ptr == null`.
 pub fn clearMissingVisionTower(config: *ModelConfig, trunk_config: *ModelConfig) void {
     config.keeps_tower = false;
     trunk_config.keeps_tower = false;
@@ -409,7 +387,7 @@ pub const PreflightServing = struct { serving: ?services_mod.LoadServingBill, ne
 pub fn preflightServing(config: *const ModelConfig, weights: u64, mtp_on: bool, avail: bills_machine.SushiAvailable, bill_fn: ?services_mod.LoadServingBillFn) PreflightServing {
     const resident = weights;
     const serving = if (bill_fn) |bill| bill(config, if (avail.bytes) |b| b -| resident else 0) else null;
-    return .{ .serving = serving, .needed = bills_mlx.loadRequirementBytes(config, weights, mtp_on, if (serving) |b| b.needed else 0) };
+    return .{ .serving = serving, .needed = bills_ledger.loadRequirementBytes(config, weights, mtp_on, if (serving) |b| b.needed else 0) };
 }
 
 /// Whether the model's family ships a smaller quantized pack than `model_dir`.
@@ -558,23 +536,21 @@ const LaunchPicks = struct {
 
 test "the load's [mtp] line names the arch's own drafter beside the switch, and nothing more for an MTP head or a switch that is off" {
     var buf: [192]u8 = undefined;
-    try testing.expectEqualStrings("[mtp] on (--mtp), drafting with DFly2", mtpLoadLine(&buf, "on", "", "--mtp", .dfly2));
+    try testing.expectEqualStrings("[mtp] on (--mtp), drafting with DSpark", mtpLoadLine(&buf, "on", "", "--mtp", .dspark));
     try testing.expectEqualStrings("[mtp] on (default), drafting with DSpark", mtpLoadLine(&buf, "on", "", "default", .dspark));
     try testing.expectEqualStrings("[mtp] on (default)", mtpLoadLine(&buf, "on", "", "default", null));
     try testing.expectEqualStrings("[mtp] off (streaming; default)", mtpLoadLine(&buf, "off", "streaming; ", "default", null));
     try testing.expectEqualStrings("[mtp] off (--no-mtp)", mtpLoadLine(&buf, "off", "", "--no-mtp", .dspark));
-    try testing.expectEqualStrings("[mtp] off (model settings)", mtpLoadLine(&buf, "off", "", "model settings", .dfly2));
+    try testing.expectEqualStrings("[mtp] off (model settings)", mtpLoadLine(&buf, "off", "", "model settings", .dspark));
 }
 
 test "a drafting head streams beside the experts only for the layouts its arch reads" {
     const rows = [_]struct { model_type: []const u8, exl3: bool, mxfp4_w123: bool }{
         .{ .model_type = "qwen4_exp", .exl3 = true, .mxfp4_w123 = false },
         .{ .model_type = "deepseek_v41", .exl3 = true, .mxfp4_w123 = true },
-        .{ .model_type = "mimo_v2", .exl3 = false, .mxfp4_w123 = false },
-        .{ .model_type = "glm5_next", .exl3 = false, .mxfp4_w123 = false },
     };
     for (rows) |r| {
-        if (@import("../arch/registry.zig").ofModelType(r.model_type) == null) continue;
+        if (@import("../arch/vtable.zig").ofModelType(r.model_type) == null) continue;
         const config = ModelConfig{ .model_type = r.model_type };
         for (std.enums.values(expert_plan.quant.Layout)) |layout| {
             const want = (layout == .exl3_k4 and r.exl3) or (layout == .mxfp4_w123 and r.mxfp4_w123);
@@ -629,20 +605,20 @@ test "the width a load warms its spec verify at is the one it resolved, a file k
     try testing.expectEqual(KVQuantConfig.affine(6), bills_policy.kvCacheForLaunch(&cfg, KVQuantConfig.affine(6)).config);
 }
 
-test "a model-settings kv_quant the MLA latent cannot store is dropped at stamping, never a refused load" {
-    try test_note.needArchs(&.{"glm5"});
-    var glm = ModelConfig{ .model_type = "glm5_next" };
-    applyModelSettings(&glm, .{ .kv_quant = KVQuantConfig.affine(4) });
-    try testing.expect(glm.overrides.kv_quant == null);
-    applyModelSettings(&glm, .{ .kv_quant = KVQuantConfig.affine(6) });
-    try testing.expectEqual(@as(u8, 6), glm.overrides.kv_quant.?.bits);
+test "a model-settings kv_quant an arch cannot store is dropped at stamping, never a refused load" {
+    try test_note.needArchs(&.{ "step5", "qwen4" });
+    var step5 = ModelConfig{ .model_type = "step5_vl" };
+    applyModelSettings(&step5, .{ .kv_quant = .{ .scheme = .affine, .bits = 8, .group_size = 32 } });
+    try testing.expect(step5.overrides.kv_quant == null);
+    applyModelSettings(&step5, .{ .kv_quant = KVQuantConfig.affine(8) });
+    try testing.expectEqual(@as(u8, 8), step5.overrides.kv_quant.?.bits);
     var qwen = ModelConfig{ .model_type = "qwen4_exp" };
     applyModelSettings(&qwen, .{ .kv_quant = KVQuantConfig.affine(4) });
     try testing.expectEqual(@as(u8, 4), qwen.overrides.kv_quant.?.bits);
 }
 
 test "a saved expert_cache_bias auto on a model without cache_bias_auto falls back to medium (or null without cache_bias)" {
-    if (@import("../arch/registry.zig").ofModelType("hy_v4_flash") != null) {
+    if (@import("../arch/meta.zig").ofModelType("hy_v4_flash") != null) {
         var hy = ModelConfig{ .model_type = "hy_v4_flash", .expert_layout = .exl3_k4 };
         applyModelSettings(&hy, .{ .expert_cache_bias = .{ .preset = .auto } });
         try testing.expectEqual(@as(?model_settings.ExpertCacheBias, .{ .preset = .medium }), hy.overrides.expert_cache_bias);
@@ -652,17 +628,17 @@ test "a saved expert_cache_bias auto on a model without cache_bias_auto falls ba
         applyModelSettings(&hy_bf16, .{ .expert_cache_bias = .{ .preset = .auto } });
         try testing.expect(hy_bf16.overrides.expert_cache_bias == null);
     }
-    if (@import("../arch/registry.zig").ofModelType("step5_vl") != null) {
+    if (@import("../arch/meta.zig").ofModelType("step5_vl") != null) {
         var s5 = ModelConfig{ .model_type = "step5_vl", .expert_layout = .exl3_k4 };
         applyModelSettings(&s5, .{ .expert_cache_bias = .{ .preset = .auto } });
         try testing.expectEqual(@as(?model_settings.ExpertCacheBias, .{ .preset = .medium }), s5.overrides.expert_cache_bias);
     }
-    if (@import("../arch/registry.zig").ofModelType("glm5_next") != null) {
+    if (@import("../arch/meta.zig").ofModelType("glm5_next") != null) {
         var glm = ModelConfig{ .model_type = "glm5_next" };
         applyModelSettings(&glm, .{ .expert_cache_bias = .{ .preset = .auto } });
         try testing.expect(glm.overrides.expert_cache_bias == null);
     }
-    if (@import("../arch/registry.zig").ofModelType("qwen4_exp") != null) {
+    if (@import("../arch/meta.zig").ofModelType("qwen4_exp") != null) {
         var qw = ModelConfig{ .model_type = "qwen4_exp", .expert_layout = .exl3_k4 };
         applyModelSettings(&qw, .{ .expert_cache_bias = .{ .preset = .auto } });
         try testing.expectEqual(@as(?model_settings.ExpertCacheBias, .{ .preset = .auto }), qw.overrides.expert_cache_bias);
@@ -670,10 +646,10 @@ test "a saved expert_cache_bias auto on a model without cache_bias_auto falls ba
 }
 
 test "a saved yarn_factor an arch cannot read is ignored with a line naming why; one the parse applied says nothing" {
-    try test_note.needArchs(&.{"glm5"});
-    var glm = ModelConfig{ .model_type = "glm5_next" };
-    try testing.expect(std.mem.indexOf(u8, yarnFactorIgnoredLine(&glm, 4).?, "YaRN") != null);
-    try testing.expect(yarnFactorIgnoredLine(&glm, null) == null);
+    try test_note.needArchs(&.{ "dsv41", "qwen4" });
+    var dsv = ModelConfig{ .model_type = "deepseek_v41" };
+    try testing.expect(std.mem.indexOf(u8, yarnFactorIgnoredLine(&dsv, 4).?, "YaRN") != null);
+    try testing.expect(yarnFactorIgnoredLine(&dsv, null) == null);
     var qwen = ModelConfig{ .model_type = "qwen4_exp", .overrides = .{ .yarn_factor = 4 } };
     try testing.expect(yarnFactorIgnoredLine(&qwen, 4) == null);
 }
@@ -687,28 +663,20 @@ test "an explicit --mtp keeps the head on a streamed load, or refuses when it ca
     try testing.expect(mtpChoiceFor(true, &streamed).on);
 }
 
-test "coldLoadDrafterDir: --no-drafter wins, an explicit --drafter belongs to its OWN model" {
-    try testing.expectEqualStrings("/d", coldLoadDrafterDir(false, "/m", "/d", "/m"));
-    try testing.expectEqualStrings("", coldLoadDrafterDir(false, "/m", "/d", "/other"));
-    try testing.expectEqualStrings("", coldLoadDrafterDir(true, "/m", "/d", "/m"));
-    try testing.expectEqualStrings("", coldLoadDrafterDir(true, "/m", "/d", "/other"));
-    try testing.expectEqualStrings("", coldLoadDrafterDir(false, "/m", "", "/m"));
-}
-
 test "coldLoadVision honors --no-vision, --vision and the per-model vision, resident and streamed" {
-    const saved = model_settings.vision_flag;
-    defer model_settings.vision_flag = saved;
+    const saved = model_settings.shared().vision_flag;
+    defer model_settings.shared().vision_flag = saved;
     var cfg = ModelConfig{ .has_vision = true };
-    model_settings.vision_flag = null;
+    model_settings.shared().vision_flag = null;
     try testing.expect(coldLoadVision(&cfg, false));
     try testing.expect(!coldLoadVision(&cfg, true));
     try testing.expect(!coldLoadVision(&ModelConfig{}, false));
-    model_settings.vision_flag = false;
+    model_settings.shared().vision_flag = false;
     try testing.expect(!coldLoadVision(&cfg, false));
-    model_settings.vision_flag = true;
+    model_settings.shared().vision_flag = true;
     try testing.expect(coldLoadVision(&cfg, true));
     try testing.expect(!coldLoadVision(&ModelConfig{}, true));
-    model_settings.vision_flag = null;
+    model_settings.shared().vision_flag = null;
     cfg.overrides.vision = true;
     try testing.expect(coldLoadVision(&cfg, true));
     cfg.overrides.vision = false;
@@ -799,24 +767,23 @@ test "an explicit --ctx-size above the window is refused by name, under the yarn
 }
 
 test "a prefill chunk min the arch cannot run is a refusal the next load retries when the file names it, fixed when the flag does" {
-    const saved = settings_resolve.launch;
-    defer settings_resolve.launch = saved;
-    var cfg = @import("../billing/fixtures_test.zig").mimoV2BillConfig();
+    try test_note.needArchs(&.{"qwen4"});
+    const saved = settings_resolve.shared().launch;
+    defer settings_resolve.shared().launch = saved;
+    var cfg = ModelConfig{ .model_type = "qwen4_exp", .num_attention_heads = 24, .head_dim = 192 };
     var buf: [512]u8 = undefined;
-    settings_resolve.launch = .{};
+    settings_resolve.shared().launch = .{};
     cfg.overrides.prefill_chunk_min = 8192;
     const file = launchRefusal(&buf, &cfg, null, 0, false) orelse return error.TestExpectedRefusal;
-    var retried = false;
-    for (@import("../model_registry.zig").refusals) |name| retried = retried or std.mem.eql(u8, name, @errorName(file.err));
-    try testing.expect(retried);
+    try testing.expectEqual(error.PrefillChunkSettingRefused, file.err);
     cfg.overrides.prefill_chunk_min = null;
-    settings_resolve.launch = .{ .prefill_chunk_min = 8192 };
+    settings_resolve.shared().launch = .{ .prefill_chunk_min = 8192 };
     const flag = launchRefusal(&buf, &cfg, null, 0, false) orelse return error.TestExpectedRefusal;
     try testing.expectEqual(error.LaunchFlagUnsupported, flag.err);
 }
 
 test "a launch flag or saved kv_quant the arch cannot act on is refused with its line, the same answer for the pre-check and the load" {
-    if (@import("../arch/registry.zig").ofModelType("deepseek_v41") == null) return error.SkipZigTest;
+    if (@import("../arch/vtable.zig").ofModelType("deepseek_v41") == null) return error.SkipZigTest;
     var buf: [384]u8 = undefined;
     const dsv = ModelConfig{ .model_type = "deepseek_v41" };
     const r = launchRefusal(&buf, &dsv, KVQuantConfig.affine(8), 0, false).?;
@@ -833,52 +800,12 @@ test "a model of no served arch is refused as such before any launch flag it can
     try testing.expect(std.mem.startsWith(u8, r.line, "model_type \"mistral\" is not served by this build ("));
 }
 
-test "model settings: Hy4-Flash answers max_concurrent by its load, held to its joined rows where it joins and fixed at 1 where it cannot" {
-    try test_note.needArchs(&.{"hy4flash"});
-    const saved = server_state.max_concurrent_flag;
-    defer server_state.max_concurrent_flag = saved;
+test "model settings: max_concurrent is the launch flag, else the model key, else the saved server key, else 1; a value is held to the batch width" {
+    try test_note.needArchs(&.{"qwen4"});
+    const saved = server_state.shared().max_concurrent_flag;
+    defer server_state.shared().max_concurrent_flag = saved;
     defer server_state.setMaxConcurrentFile(server_state.maxConcurrentFile());
-    server_state.max_concurrent_flag = null;
-    server_state.setMaxConcurrentFile(null);
-
-    var off = ModelConfig{ .model_type = "hy_v4_flash" };
-    try testing.expect(arch_config.exclusiveDecode(&off));
-    applyModelSettings(&off, .{ .max_concurrent = 4 });
-    try testing.expectEqual(@as(u32, 1), off.max_concurrent);
-    try testing.expectEqual(@as(u32, 1), arch_flags.settingsFit(&off).max_concurrent_cap);
-
-    var joins = ModelConfig{ .model_type = "hy_v4_flash" };
-    joins.expert_resident = true;
-    joins.cooler.for_test = true;
-    const scope = @import("sushi_device").forceMatrix(false);
-    defer scope.end();
-    try testing.expect(!arch_config.exclusiveDecode(&joins));
-    try testing.expectEqual(@as(u32, 16), arch_flags.settingsFit(&joins).max_concurrent_cap);
-    // No setting: the default is one request, joined rows or not.
-    applyModelSettings(&joins, .{});
-    try testing.expectEqual(@as(u32, 1), joins.max_concurrent);
-    // A server default of 8 reaches a joining load, held to its rows; a load that cannot join stays at 1.
-    server_state.setMaxConcurrentFile(8);
-    applyModelSettings(&joins, .{});
-    try testing.expectEqual(@as(u32, 8), joins.max_concurrent);
-    applyModelSettings(&off, .{});
-    try testing.expectEqual(@as(u32, 1), off.max_concurrent);
-    server_state.setMaxConcurrentFile(24);
-    applyModelSettings(&joins, .{});
-    try testing.expectEqual(@as(u32, 16), joins.max_concurrent);
-    server_state.setMaxConcurrentFile(null);
-    applyModelSettings(&joins, .{ .max_concurrent = 4 });
-    try testing.expectEqual(@as(u32, 4), joins.max_concurrent);
-    applyModelSettings(&joins, .{ .max_concurrent = 20 });
-    try testing.expectEqual(@as(u32, 16), joins.max_concurrent);
-}
-
-test "model settings: max_concurrent is the launch flag, else the model key, else the saved server key, else 1; a value is held to the batch width, and a never-batching arch is fixed at 1" {
-    try test_note.needArchs(&.{ "qwen4", "hy4flash" });
-    const saved = server_state.max_concurrent_flag;
-    defer server_state.max_concurrent_flag = saved;
-    defer server_state.setMaxConcurrentFile(server_state.maxConcurrentFile());
-    server_state.max_concurrent_flag = null;
+    server_state.shared().max_concurrent_flag = null;
     server_state.setMaxConcurrentFile(null);
 
     var qwen = ModelConfig{ .model_type = "qwen4_exp" };
@@ -897,23 +824,17 @@ test "model settings: max_concurrent is the launch flag, else the model key, els
 
     // A model that owns its state only at runtime is not fixed by the config.
     try testing.expect(!arch_config.exclusiveDecode(&ModelConfig{ .model_type = "deepseek_v41" }));
-    try testing.expect(arch_config.exclusiveDecode(&ModelConfig{ .model_type = "hy_v4_flash" }));
 
     // An explicit launch flag outranks the model's key and the saved server key.
-    server_state.max_concurrent_flag = 4;
+    server_state.shared().max_concurrent_flag = 4;
     applyModelSettings(&qwen, .{ .max_concurrent = 2 });
     try testing.expectEqual(@as(u32, 4), qwen.max_concurrent);
     try testing.expectEqual(model_mod.ConcurrencySource.flag, qwen.max_concurrent_source);
 
-    server_state.max_concurrent_flag = null;
-    var ds = ModelConfig{ .model_type = "deepseek_v41" };
+    server_state.shared().max_concurrent_flag = null;
+    var ds = ModelConfig{ .model_type = "deepseek_v41", .expert_resident = true };
     applyModelSettings(&ds, .{ .max_concurrent = 4 });
     try testing.expectEqual(@as(u32, 4), ds.max_concurrent);
-    var hy4 = ModelConfig{ .model_type = "hy_v4_flash" };
-    applyModelSettings(&hy4, .{ .max_concurrent = 8 });
-    try testing.expectEqual(@as(u32, 1), hy4.max_concurrent);
-    applyModelSettings(&hy4, .{});
-    try testing.expectEqual(@as(u32, 1), hy4.max_concurrent);
 
     // A model runs no more rows than its batched tick carries, whoever asked for more.
     var batched = ModelConfig{ .model_type = "qwen4_exp" };
@@ -924,10 +845,10 @@ test "model settings: max_concurrent is the launch flag, else the model key, els
     server_state.setMaxConcurrentFile(over);
     applyModelSettings(&batched, .{});
     try testing.expectEqual(qcap, batched.max_concurrent);
-    server_state.max_concurrent_flag = over;
+    server_state.shared().max_concurrent_flag = over;
     applyModelSettings(&batched, .{});
     try testing.expectEqual(qcap, batched.max_concurrent);
-    server_state.max_concurrent_flag = null;
+    server_state.shared().max_concurrent_flag = null;
     server_state.setMaxConcurrentFile(null);
 
     // max_kv_tokens is the key alone; unset is no cap.
@@ -938,6 +859,7 @@ test "model settings: max_concurrent is the launch flag, else the model key, els
 }
 
 test "a context above the model's max_kv_tokens is refused by name, from the flag or the saved ctx_size; one under it, an unset cap or an auto context is not" {
+    try test_note.needArchs(&.{"qwen4"});
     var buf: [256]u8 = undefined;
     var c = ModelConfig{ .model_type = "qwen4_exp", .max_position_embeddings = 262144 };
     c.overrides.max_kv_tokens = 4096;
@@ -954,14 +876,14 @@ test "a context above the model's max_kv_tokens is refused by name, from the fla
 }
 
 test "a context above an applied max_kv_tokens is refused as the cap, one above the model's window as the window" {
+    try test_note.needArchs(&.{"qwen4"});
     var buf: [384]u8 = undefined;
     var c = ModelConfig{ .model_type = "qwen4_exp", .max_position_embeddings = 262_144 };
     applyModelSettings(&c, .{ .max_kv_tokens = 4096 });
     try testing.expectEqual(@as(u64, 4096), c.max_kv_tokens);
-    // Both MLX and Sushi Cooler (ledger archs) must refuse a context past max_kv_tokens as ContextSizeAboveKvTokens,
+    // Sushi Cooler (ledger archs) must refuse a context past max_kv_tokens as ContextSizeAboveKvTokens,
     // never hijacked by ledgerWindowRefusal.
-    for ([_]bool{ false, true }) |on_cooler| {
-        c.cooler.for_test = on_cooler;
+    {
         const kv = launchRefusal(&buf, &c, null, 16384, false) orelse return error.TestExpectedRefusal;
         try testing.expectEqual(error.ContextSizeAboveKvTokens, kv.err);
         try testing.expectEqualStrings("--ctx-size 16384 is above this model's max_kv_tokens 4096, the tokens its requests may hold together; lower --ctx-size or raise max_kv_tokens", kv.line);
@@ -970,18 +892,11 @@ test "a context above an applied max_kv_tokens is refused as the cap, one above 
         try testing.expectEqualStrings("--ctx-size 1048576 is above the 262144-token window this model has without yarn_factor; lower --ctx-size or set yarn_factor", win.line);
         try testing.expect(launchRefusal(&buf, &c, null, 4096, false) == null);
     }
-    if (@import("../arch/registry.zig").ofModelType("hy_v4_flash") != null) {
-        var hy = ModelConfig{ .model_type = "hy_v4_flash", .max_position_embeddings = 262_144 };
-        applyModelSettings(&hy, .{ .max_kv_tokens = 4096 });
-        const kv = launchRefusal(&buf, &hy, null, 16384, false) orelse return error.TestExpectedRefusal;
-        try testing.expectEqual(error.ContextSizeAboveKvTokens, kv.err);
-    }
     // With serve_defaults.context < ctx <= max_kv_tokens < contextWindow, explicit --ctx-size / ctx_size
     // within max_kv_tokens and contextWindow is admitted on Sushi Cooler; values above max_kv_tokens still
     // refuse with ContextSizeAboveKvTokens, and values above contextWindow refuse with ContextSizeAboveWindow.
-    if (@import("../arch/registry.zig").ofModelType("qwen4_exp") != null) {
+    if (@import("../arch/vtable.zig").ofModelType("qwen4_exp") != null) {
         var cl = ModelConfig{ .model_type = "qwen4_exp", .max_position_embeddings = 262_144 };
-        cl.cooler.for_test = true;
         cl.serve_defaults.context = 200_000;
         applyModelSettings(&cl, .{ .max_kv_tokens = 220_000 });
         const above_kv = launchRefusal(&buf, &cl, null, 250_000, false) orelse return error.TestExpectedRefusal;
@@ -991,14 +906,13 @@ test "a context above an applied max_kv_tokens is refused as the cap, one above 
 }
 
 test "a fixed context between serve_defaults.context and the model window is admitted on Sushi Cooler, while contexts past the window are refused" {
-    if (@import("../arch/registry.zig").ofModelType("deepseek_v41") == null) return error.SkipZigTest;
+    if (@import("../arch/vtable.zig").ofModelType("deepseek_v41") == null) return error.SkipZigTest;
     var buf: [384]u8 = undefined;
     var c = ModelConfig{
         .model_type = "deepseek_v41",
         .max_position_embeddings = 1_048_576,
         .serve_defaults = arch_config.releaseServeDefaults("dsv41"),
     };
-    c.cooler.for_test = true;
     try testing.expect(bills_ledger.ledgerArch(&c));
     try testing.expectEqual(@as(u32, 1_000_000), c.defaultContext());
     try testing.expectEqual(@as(u32, 1_048_576), c.contextWindow());
@@ -1054,8 +968,8 @@ test "load_clock accounts plan_ns and catalog_ns, avoids nested catalog double-c
     const overflow_sample: load_clock.Phases = .{ .catalog_ns = 40 * ms_ns, .plan_ns = 30 * ms_ns, .total_ns = 50 * ms_ns };
     try testing.expectEqual(@as(u64, 0), overflow_sample.otherNs());
 
-    const saved = load_clock.load;
-    defer load_clock.load = saved;
+    const saved = load_clock.shared().load;
+    defer load_clock.shared().load = saved;
     load_clock.begin();
     {
         const outer = load_clock.beginCatalog();
@@ -1069,21 +983,21 @@ test "load_clock accounts plan_ns and catalog_ns, avoids nested catalog double-c
             std.atomic.spinLoopHint();
         }
         load_clock.catalogDone(nested_t0);
-        try testing.expectEqual(@as(u64, 0), load_clock.load.catalog_ns);
+        try testing.expectEqual(@as(u64, 0), load_clock.shared().load.catalog_ns);
     }
     const plan_t0 = load_clock.now();
     std.atomic.spinLoopHint();
     load_clock.planDone(plan_t0);
     load_clock.end();
-    try testing.expectEqual(@as(u32, 0), load_clock.load.catalog_depth);
-    try testing.expect(load_clock.load.catalog_ns <= load_clock.load.total_ns);
-    try testing.expect(load_clock.load.plan_ns <= load_clock.load.total_ns);
-    try testing.expect(load_clock.load.catalog_ns + load_clock.load.plan_ns <= load_clock.load.total_ns);
+    try testing.expectEqual(@as(u32, 0), load_clock.shared().load.catalog_depth);
+    try testing.expect(load_clock.shared().load.catalog_ns <= load_clock.shared().load.total_ns);
+    try testing.expect(load_clock.shared().load.plan_ns <= load_clock.shared().load.total_ns);
+    try testing.expect(load_clock.shared().load.catalog_ns + load_clock.shared().load.plan_ns <= load_clock.shared().load.total_ns);
 }
 
 test "clearMissingVisionTower clears keeps_tower on both load and trunk configs" {
-    var load_cfg: ModelConfig = .{ .model_type = "hy_v4_flash", .has_vision = true, .keeps_tower = true };
-    var trunk_cfg: ModelConfig = .{ .model_type = "hy_v4_flash", .has_vision = true, .keeps_tower = true };
+    var load_cfg: ModelConfig = .{ .model_type = "step5_vl", .has_vision = true, .keeps_tower = true };
+    var trunk_cfg: ModelConfig = .{ .model_type = "step5_vl", .has_vision = true, .keeps_tower = true };
     clearMissingVisionTower(&load_cfg, &trunk_cfg);
     try testing.expect(!load_cfg.keeps_tower);
     try testing.expect(!trunk_cfg.keeps_tower);
@@ -1113,8 +1027,8 @@ test "ScopedMtpOverride: restores original overrides.mtp on normal exit and on e
 }
 
 test "model_load/settings: loop launch flags refuse non-loop arches end-to-end, and stampLoopAvailability probes loop arches only" {
-    const saved = server_state.loop_flag;
-    defer server_state.loop_flag = saved;
+    const saved = server_state.shared().loop_flag;
+    defer server_state.shared().loop_flag = saved;
     const io = testing.io;
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -1124,30 +1038,30 @@ test "model_load/settings: loop launch flags refuse non-loop arches end-to-end, 
     const root = root_buf[0..try tmp.dir.realPath(io, &root_buf)];
 
     // Non-loop arch: never probes baked adapter, refuses `--loop` via launchRefusal, ignores model-settings loop.
-    if (@import("../arch/registry.zig").ofModelType("glm5_next") != null) {
-        var glm = ModelConfig{ .model_type = "glm5_next" };
-        stampLoopAvailability(io, &glm, root);
-        try testing.expect(!glm.loop.baked_available);
+    if (@import("../arch/vtable.zig").ofModelType("step5_vl") != null) {
+        var non_loop = ModelConfig{ .model_type = "step5_vl" };
+        stampLoopAvailability(io, &non_loop, root);
+        try testing.expect(!non_loop.loop.baked_available);
 
-        server_state.loop_flag = .{ .enabled = true, .loop_flag_given = true };
+        server_state.shared().loop_flag = .{ .enabled = true, .loop_flag_given = true };
         var buf: [384]u8 = undefined;
-        const r = launchRefusal(&buf, &glm, null, 0, false) orelse return error.TestExpectedRefusal;
+        const r = launchRefusal(&buf, &non_loop, null, 0, false) orelse return error.TestExpectedRefusal;
         try testing.expectEqual(error.LaunchFlagUnsupported, r.err);
         try testing.expect(std.mem.indexOf(u8, r.line, "--loop") != null);
 
-        server_state.loop_flag = .{};
-        applyModelSettings(&glm, .{ .loop = true, .loop_depth = 3 });
-        try testing.expect(!glm.loop.spec.isRequested());
-        try testing.expect(arch_flags.settingsLoopIgnoredLine(&glm) != null);
+        server_state.shared().loop_flag = .{};
+        applyModelSettings(&non_loop, .{ .loop = true, .loop_depth = 3 });
+        try testing.expect(!non_loop.loop.spec.isRequested());
+        try testing.expect(arch_flags.settingsLoopIgnoredLine(&non_loop) != null);
     }
 
     // Loop-capable arch: probes baked adapter, stamps resolved LoopSpec from model-settings.json and launch flags.
-    if (@import("../arch/registry.zig").ofModelType("deepseek_v41") != null) {
+    if (@import("../arch/vtable.zig").ofModelType("deepseek_v41") != null) {
         var ds = ModelConfig{ .model_type = "deepseek_v41" };
         stampLoopAvailability(io, &ds, root);
         try testing.expect(ds.loop.baked_available);
 
-        server_state.loop_flag = .{};
+        server_state.shared().loop_flag = .{};
         applyModelSettings(&ds, .{ .loop = true, .loop_depth = 4, .loop_cd_omega = 0.25, .loop_cd_ref = .first });
         try testing.expect(ds.loop.spec.isRequested());
         try testing.expect(ds.loop.spec.dir == null);
@@ -1158,7 +1072,7 @@ test "model_load/settings: loop launch flags refuse non-loop arches end-to-end, 
         try testing.expect(arch_flags.settingsLoopIgnoredLine(&ds) == null);
 
         // Launch `--no-loop` overrides model-settings.json `loop: true`.
-        server_state.loop_flag = .{ .no_loop = true };
+        server_state.shared().loop_flag = .{ .no_loop = true };
         applyModelSettings(&ds, .{ .loop = true, .loop_depth = 4 });
         try testing.expect(!ds.loop.spec.isRequested());
         try testing.expectEqual(model_mod.LoopConfig.Source.flag, ds.loop.source);
@@ -1167,7 +1081,7 @@ test "model_load/settings: loop launch flags refuse non-loop arches end-to-end, 
     }
 
     // Qwen3.8-Flash-Next: Cooler-only (STQ/EXL3 packs and BF16 checkpoints support loop; pure affine/MXFP4 packs and MLX opt-outs do not).
-    if (@import("../arch/registry.zig").ofModelType("qwen4_exp") != null) {
+    if (@import("../arch/vtable.zig").ofModelType("qwen4_exp") != null) {
         var qtmp = testing.tmpDir(.{});
         defer qtmp.cleanup();
         try qtmp.dir.createDirPath(io, "loop");
@@ -1175,7 +1089,8 @@ test "model_load/settings: loop launch flags refuse non-loop arches end-to-end, 
         var qroot_buf: [std.fs.max_path_bytes]u8 = undefined;
         const qroot = qroot_buf[0..try qtmp.dir.realPath(io, &qroot_buf)];
 
-        // Pure affine pack (`expert_layout: .quantized_split`) runs on legacy MLX: never probes `loop/`, ignores saved `loop: true`, refuses `--loop`.
+        // Pure affine pack (`expert_layout: .quantized_split`) and MXFP4 pack (`mxfp4_split`) are refused
+        // at preflight with `error.CoolerRequired`, never probe `loop/`, and ignore saved `loop: true`.
         var affine_only = ModelConfig{
             .model_type = "qwen4_exp",
             .quant_bits = 8,
@@ -1185,27 +1100,33 @@ test "model_load/settings: loop launch flags refuse non-loop arches end-to-end, 
         stampLoopAvailability(io, &affine_only, qroot);
         try testing.expect(!affine_only.loop.baked_available);
 
-        server_state.loop_flag = .{};
+        server_state.shared().loop_flag = .{};
         applyModelSettings(&affine_only, .{ .loop = true, .loop_depth = 2 });
         try testing.expect(!affine_only.loop.spec.isRequested());
         const ignored = arch_flags.settingsLoopIgnoredLine(&affine_only) orelse return error.TestExpectedIgnoredLine;
         try testing.expect(std.mem.indexOf(u8, ignored, "Sushi Cooler") != null);
 
-        server_state.loop_flag = .{ .enabled = true, .loop_flag_given = true };
         var buf: [384]u8 = undefined;
         const ref = launchRefusal(&buf, &affine_only, null, 0, false) orelse return error.TestExpectedRefusal;
-        try testing.expectEqual(error.LaunchFlagUnsupported, ref.err);
+        try testing.expectEqual(error.CoolerRequired, ref.err);
         try testing.expect(std.mem.indexOf(u8, ref.line, "Sushi Cooler") != null);
 
+        const mxfp4_only = ModelConfig{
+            .model_type = "qwen4_exp",
+            .expert_layout = .mxfp4_split,
+        };
+        const mxfp4_ref = launchRefusal(&buf, &mxfp4_only, null, 0, false) orelse return error.TestExpectedRefusal;
+        try testing.expectEqual(error.CoolerRequired, mxfp4_ref.err);
+        try testing.expect(std.mem.indexOf(u8, mxfp4_ref.line, "Sushi Cooler") != null);
+
         // EXL3 pack (`codebook: .mcg` or `.mul1`, affine trunk) runs on Cooler and supports loop.
-        server_state.loop_flag = .{};
+        server_state.shared().loop_flag = .{};
         for ([_]@TypeOf((ModelConfig{}).expert_quant_codebook){ .mcg, .mul1 }) |cb| {
             var exl3_cfg = ModelConfig{
                 .model_type = "qwen4_exp",
                 .quant_bits = 8,
                 .expert_layout = .exl3_k4,
                 .expert_quant_codebook = cb,
-                .cooler = .{ .for_test = true },
             };
             try testing.expect(arch_flags.supportsLoop(&exl3_cfg));
             stampLoopAvailability(io, &exl3_cfg, qroot);
@@ -1215,13 +1136,12 @@ test "model_load/settings: loop launch flags refuse non-loop arches end-to-end, 
             try testing.expect(arch_flags.settingsLoopIgnoredLine(&exl3_cfg) == null);
         }
 
-        // STQ pack supports Cooler + loop when Cooler is on, and disables loop when opted out via `qwen_cooler: false`.
-        server_state.loop_flag = .{};
+        // STQ pack supports Cooler + loop.
+        server_state.shared().loop_flag = .{};
         var stq = ModelConfig{
             .model_type = "qwen4_exp",
             .expert_layout = .exl3_k4,
             .expert_quant_codebook = .spec1,
-            .cooler = .{ .for_test = true },
         };
         try testing.expect(arch_flags.supportsLoop(&stq));
         stampLoopAvailability(io, &stq, qroot);
@@ -1229,20 +1149,14 @@ test "model_load/settings: loop launch flags refuse non-loop arches end-to-end, 
         applyModelSettings(&stq, .{ .loop = true, .loop_depth = 2 });
         try testing.expect(stq.loop.spec.isRequested());
         try testing.expect(arch_flags.settingsLoopIgnoredLine(&stq) == null);
-
-        applyModelSettings(&stq, .{ .qwen_cooler = false, .loop = true, .loop_depth = 2 });
-        try testing.expect(!arch_flags.supportsLoop(&stq));
-        try testing.expect(!stq.loop.spec.isRequested());
-        stampLoopAvailability(io, &stq, qroot);
-        try testing.expect(!stq.loop.baked_available);
-        try testing.expect(arch_flags.settingsLoopIgnoredLine(&stq) != null);
     }
 }
 
 test "replanKvOffloadForHeadroom caps auto slab_pool using post-weights headroom on 32 GB conc=4" {
-    const saved_mode = server_state.kv_offload_flag;
-    defer server_state.kv_offload_flag = saved_mode;
-    server_state.kv_offload_flag = .on;
+    try test_note.needArchs(&.{"qwen4"});
+    const saved_mode = server_state.shared().kv_offload_flag;
+    defer server_state.shared().kv_offload_flag = saved_mode;
+    server_state.shared().kv_offload_flag = .on;
 
     // Representative 32 GB Mac serving Qwen4-35B-A3B: avail_bytes = 25,559 MiB, weights = 19,507 MiB, conc = 4.
     const mib: u64 = 1024 * 1024;
@@ -1257,7 +1171,6 @@ test "replanKvOffloadForHeadroom caps auto slab_pool using post-weights headroom
         .indexer_budget = 2048,
         .indexer_compress_ratio = 4,
         .max_concurrent = 4,
-        .cooler = .{ .for_test = true },
         .kv_offload_active = true,
     };
 
@@ -1283,9 +1196,10 @@ test "replanKvOffloadForHeadroom caps auto slab_pool using post-weights headroom
 }
 
 test "replanKvOffloadForHeadroom accounts for streamed expert_cache + workspace + bounce under 32 GB GPU limit" {
-    const saved_mode = server_state.kv_offload_flag;
-    defer server_state.kv_offload_flag = saved_mode;
-    server_state.kv_offload_flag = .on;
+    try test_note.needArchs(&.{"qwen4"});
+    const saved_mode = server_state.shared().kv_offload_flag;
+    defer server_state.shared().kv_offload_flag = saved_mode;
+    server_state.shared().kv_offload_flag = .on;
 
     const mib: u64 = 1024 * 1024;
     const gpu_limit_32g: u64 = 24_900 * mib;
@@ -1309,7 +1223,6 @@ test "replanKvOffloadForHeadroom accounts for streamed expert_cache + workspace 
         .expert_cache_bytes = expert_cache,
         .expert_workspace_bytes = workspace,
         .expert_bounce_bytes = bounce,
-        .cooler = .{ .for_test = true },
         .kv_offload_active = true,
     };
 

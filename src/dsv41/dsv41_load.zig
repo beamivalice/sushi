@@ -11,7 +11,7 @@ const ModelConfig = model.ModelConfig;
 
 /// The resident trunk, and the vision tower when asked for; the routed experts stream.
 pub fn weights(io: std.Io, allocator: std.mem.Allocator, model_dir: []const u8, config: *const ModelConfig, load_vision: bool) !?model_weights.Weights {
-    const stq = config.dsv41.?.expert_dec != null;
+    const stq = @import("dsv41_config.zig").ofPtr(config).?.expert_dec != null;
     if (config.expert_layout != (if (stq) expert_quant.Layout.exl3_k4 else .mxfp4_w123)) {
         log.err("deepseek_v41: model.safetensors.index.json does not list every routed expert (layout {s}); the download is incomplete\n", .{@tagName(config.expert_layout)});
         return error.ExpertLayoutUnsupported;

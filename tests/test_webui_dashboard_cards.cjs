@@ -531,7 +531,6 @@ function collectElements(root, pred, out = []) {
     },
     speculative: {
       mtp: { requests: 4, rounds: 40, drafted: 120, accepted: 84, plain_rounds: 3 },
-      dflash: { requests: 0, rounds: 0, drafted: 0, accepted: 0, plain_rounds: 0 },
       dspark: { requests: 2, rounds: 20, drafted: 100, accepted: 60, plain_rounds: 5, rows: { 1: 5, 3: 10, 5: 5 } },
     },
     expert_stream: {
@@ -776,7 +775,7 @@ function collectElements(root, pred, out = []) {
     decode_serial: {},
     prefix_cache_tiers: {},
     prefix_cache_writes: { written_bytes: { kv: 0, ssm: 0, qsa: 0, spec: 0, ring: 0, meta: 0 }, failed_bytes: 0 },
-    speculative: { mtp: zeroSpec, dflash: zeroSpec, dspark: zeroSpec },
+    speculative: { mtp: zeroSpec, dspark: zeroSpec },
     expert_stream: { engines: 0, cache_bytes: 0, forwards: 0, forward_ns: 0, routes: 0, hits: 0, fill_bytes: 0, fill_ns: 0, ssd_read_bytes: 0 },
     requests: [],
     sessions: [],

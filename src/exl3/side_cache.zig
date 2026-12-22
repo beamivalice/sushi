@@ -8,22 +8,24 @@ const host_side = @import("host_side.zig");
 const expectError = @import("test_expect.zig").expectError;
 
 const Node = struct {
-    drop: *const fn (*Node, u1) void,
+    drop: ?*const fn (*Node, u1) void = null,
     next: ?*Node = null,
     enrolled: bool = false,
 };
 
-var enrolled: ?*Node = null;
+fn enrolledHead() *?*Node {
+    return @ptrCast(@alignCast(mlx.side_cache_enrolled_cell.get()));
+}
 
 /// Frees side `side`'s arrays in every cache that ever kept one.
 pub fn dropAll(side: u1) void {
-    var at = enrolled;
-    while (at) |node| : (at = node.next) node.drop(node, side);
+    var at = enrolledHead().*;
+    while (at) |node| : (at = node.next) if (node.drop) |d| d(node, side);
 }
 
 fn unenroll(node: *Node) void {
     if (!node.enrolled) return;
-    var at = &enrolled;
+    var at = enrolledHead();
     while (at.*) |n| : (at = &n.next) if (n == node) {
         at.* = node.next;
         node.* = .{ .drop = node.drop };
@@ -41,7 +43,7 @@ pub fn SideCache(comptime K: type, comptime n: usize) type {
         slots: [2][n]Slot = undefined,
         len: [2]usize = .{ 0, 0 },
         tick: u64 = 0,
-        node: Node = .{ .drop = dropNode },
+        node: Node = .{},
 
         pub fn get(self: *Self, side: u1, key: K) ?mlx.mlx_array {
             for (self.slots[side][0..self.len[side]]) |*s| if (std.meta.eql(s.key, key)) {
@@ -62,9 +64,11 @@ pub fn SideCache(comptime K: type, comptime n: usize) type {
             }
             const kept = try host_side.made(arr);
             if (!self.node.enrolled) {
-                self.node.next = enrolled;
+                self.node.drop = dropNode;
+                const head = enrolledHead();
+                self.node.next = head.*;
                 self.node.enrolled = true;
-                enrolled = &self.node;
+                head.* = &self.node;
             }
             self.tick +%= 1;
             const side_slots = &self.slots[side];
@@ -174,7 +178,7 @@ test "a full side never gives up the two arrays a call just took: a kernel holds
 
 fn enrolledCount() usize {
     var n: usize = 0;
-    var at = enrolled;
+    var at = enrolledHead().*;
     while (at) |node| : (at = node.next) n += 1;
     return n;
 }
@@ -190,4 +194,16 @@ test "a cache that goes leaves the enrolled list, so dropAll never reaches a cac
     }
     try testing.expectEqual(before, enrolledCount());
     dropAll(0);
+}
+
+test "exl3 host_side.making() returns 1 outside engine.enter() under zero-MLX so dropAll(1) releases Cooler buffers" {
+    try testing.expectEqual(@as(u1, 1), host_side.making());
+    try testing.expectEqual(@as(u1, 1), host_side.of(mlx.gpuStream()));
+    var c: SideCache(u8, 2) = .{};
+    defer c.deinit();
+    const side = host_side.making();
+    const arr = try c.put(side, 7, mlx.mlx_array_new_int(42));
+    try testing.expect(arr.ctx != null);
+    dropAll(1);
+    try testing.expect(c.get(1, 7) == null);
 }

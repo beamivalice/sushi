@@ -23,7 +23,7 @@ pub fn rebind(t: *Trunk, rank: u32, size: u32) !void {
 
 pub fn stampIdentity(config: *ModelConfig, t: *Trunk, quant: @import("../kv_quant_config.zig").KVQuantConfig) void {
     const m = ds.modelOf(t) orelse return;
-    if (!m.onEngine() or m.loop != null) return;
+    if (m.loop != null) return;
     const sha = config.config_sha256 orelse return;
     const Hash = std.crypto.hash.sha2.Sha256;
     var pack = Hash.init(.{});

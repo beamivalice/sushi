@@ -18,6 +18,7 @@ const prefix_policy = @import("../prefix_policy.zig");
 const kv_quant = @import("../kv_quant_config.zig");
 const log = @import("../log.zig");
 const io_util = @import("../io_util.zig");
+const err_name = @import("../err_name.zig");
 
 // ============================================================================
 // Seat selection & lifecycle primitives (folded from src/arch/seats.zig)
@@ -775,8 +776,8 @@ pub fn EngineBridge(comptime deps: struct {
         pub fn setPendingRestore(
             hc: Cache,
             ctx: *anyopaque,
-            step_fn: *const fn (*anyopaque, u64) anyerror!bool,
-            finish_fn: *const fn (*anyopaque, ?anyerror) ?LookupResult,
+            step_fn: *const fn (*anyopaque, u64) err_name.Result(bool),
+            finish_fn: *const fn (*anyopaque, err_name.Result(void)) ?LookupResult,
         ) void {
             hc.pending_restore = .{ .ctx = ctx, .step = step_fn, .finish = finish_fn };
         }
@@ -1232,14 +1233,14 @@ pub fn Controller(comptime B: type, comptime A: type) type {
             into: A.DiskInto,
             point: B.PointJob,
 
-            fn step(ctx: *anyopaque, max_bytes: u64) anyerror!bool {
+            fn step(ctx: *anyopaque, max_bytes: u64) err_name.Result(bool) {
                 const job: *DiskJob = @ptrCast(@alignCast(ctx));
                 const sw = B.beginTimer(job.d);
                 defer job.ns += B.readTimer(sw);
-                return job.point.step(max_bytes);
+                return .from(job.point.step(max_bytes));
             }
 
-            fn finish(ctx: *anyopaque, failed: ?anyerror) ?B.LookupResult {
+            fn finish(ctx: *anyopaque, failed: err_name.Result(void)) ?B.LookupResult {
                 const job: *DiskJob = @ptrCast(@alignCast(ctx));
                 defer B.cacheAllocator(job.hc).destroy(job);
                 defer if (comptime @hasDecl(A.DiskInto, "deinit")) job.into.deinit();
@@ -1250,7 +1251,8 @@ pub fn Controller(comptime B: type, comptime A: type) type {
                 const latch = B.beginLatch();
                 // Counted from here: a read's error is no memory refusal, whatever other requests were refused meanwhile.
                 const refusals = B.memoryRefusals();
-                const err = failed orelse blk: {
+                const failed_err: ?anyerror = if (failed.ok) null else if (failed.unwrap()) |_| null else |e| e;
+                const err = failed_err orelse blk: {
                     A.installDisk(job.d, job.m, job.target_cache, job.point, &job.into, job.ids) catch |e| break :blk e;
                     return A.onDiskRestored(job.hc, job.m, job.entry_id, job.point.pos, job.ids.len, job.ns + B.readTimer(sw), latch);
                 };
@@ -1688,7 +1690,8 @@ pub fn PointPrefix(comptime Spec: type) type {
         }
 
         fn modelOfTrunk(xfm: *trunk.Trunk) ?State {
-            return @field(xfm.arch_state, arch_field).model;
+            const st = xfm.arch_state.get(Spec.state_mod.State) orelse return null;
+            return st.model;
         }
 
         pub fn restorePointModel(xfm: *trunk.Trunk) bool {
@@ -1936,10 +1939,9 @@ pub fn PointPrefix(comptime Spec: type) type {
             prompt_ids: []const u32,
             has_tools: bool,
             media_limits: kv_disk_cache.MediaLimits,
-            dflash_target: ?pc.DflashTarget,
             s: mlx.mlx_stream,
         ) ?pc.LookupResult {
-            _ = .{ dflash_target, s };
+            _ = s;
             return Ctrl.restoreDisk(hc, d, m, target_cache, ram_eff, prompt_ids, has_tools, media_limits);
         }
 
@@ -1973,7 +1975,7 @@ pub fn PointPrefix(comptime Spec: type) type {
 
             pub fn livesOf(hc: *pc.HotPrefixCache) *Self.Lives {
                 if (comptime !prefix_arch.has(arch_field)) unreachable;
-                return &@field(hc.arch, arch_field);
+                return hc.arch.ensure(@field(@import("meta.zig").Tag, arch_field), Self.Lives, hc.allocator) catch unreachable;
             }
 
             pub fn clearLive(live: *Live, _: *pc.HotPrefixCache, m: State) void {
@@ -2163,8 +2165,8 @@ const TestLookupResult = struct {
 
 const TestPendingRestore = struct {
     ctx: *anyopaque,
-    step: *const fn (*anyopaque, u64) anyerror!bool,
-    finish: *const fn (*anyopaque, ?anyerror) ?TestLookupResult,
+    step: *const fn (*anyopaque, u64) err_name.Result(bool),
+    finish: *const fn (*anyopaque, err_name.Result(void)) ?TestLookupResult,
 };
 
 const TestRamMatch = struct {
@@ -2551,8 +2553,8 @@ const TestBridge = struct {
     pub fn setPendingRestore(
         hc: Cache,
         ctx: *anyopaque,
-        step_fn: *const fn (*anyopaque, u64) anyerror!bool,
-        finish_fn: *const fn (*anyopaque, ?anyerror) ?LookupResult,
+        step_fn: *const fn (*anyopaque, u64) err_name.Result(bool),
+        finish_fn: *const fn (*anyopaque, err_name.Result(void)) ?LookupResult,
     ) void {
         hc.pending_restore = .{ .ctx = ctx, .step = step_fn, .finish = finish_fn };
     }
@@ -3312,9 +3314,9 @@ test "prefix controller SSD restore: whole, stepped DiskJob, cancel without pois
     try testing.expect(planned.pending);
     const pr = hc.pending_restore.?;
     hc.pending_restore = null;
-    try testing.expect(try pr.step(pr.ctx, 4096));
-    try testing.expect(!try pr.step(pr.ctx, 4096));
-    const finished = pr.finish(pr.ctx, null) orelse return error.TestExpectedFinish;
+    try testing.expect(try pr.step(pr.ctx, 4096).unwrap());
+    try testing.expect(!try pr.step(pr.ctx, 4096).unwrap());
+    const finished = pr.finish(pr.ctx, .of({})) orelse return error.TestExpectedFinish;
     try testing.expectEqual(@as(usize, 256), finished.matched);
     try testing.expectEqual(@as(u64, 103), finished.disk_restore.?.id);
     try testing.expectEqual(@as(usize, 2), disk.point_jobs_deinited);
@@ -3326,7 +3328,7 @@ test "prefix controller SSD restore: whole, stepped DiskJob, cancel without pois
     const pr_c = hc.pending_restore.?;
     hc.pending_restore = null;
     const resets_before = m.reset_calls;
-    try testing.expectEqual(@as(?TestLookupResult, null), pr_c.finish(pr_c.ctx, error.Cancelled));
+    try testing.expectEqual(@as(?TestLookupResult, null), pr_c.finish(pr_c.ctx, .fail(error.Cancelled)));
     try testing.expectEqual(@as(usize, 0), disk.poisoned_ids.items.len);
     try testing.expectEqual(resets_before + 1, m.reset_calls);
     try testing.expectEqual(@as(usize, 3), disk.point_jobs_deinited);
@@ -3336,7 +3338,7 @@ test "prefix controller SSD restore: whole, stepped DiskJob, cancel without pois
     try testing.expect(planned_e.pending);
     const pr_e = hc.pending_restore.?;
     hc.pending_restore = null;
-    try testing.expectEqual(@as(?TestLookupResult, null), pr_e.finish(pr_e.ctx, error.ReadCorrupt));
+    try testing.expectEqual(@as(?TestLookupResult, null), pr_e.finish(pr_e.ctx, .fail(error.ReadCorrupt)));
     try testing.expectEqual(@as(usize, 1), disk.poisoned_ids.items.len);
     try testing.expectEqual(@as(u64, 103), disk.poisoned_ids.items[0]);
 

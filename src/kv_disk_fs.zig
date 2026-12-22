@@ -2,6 +2,7 @@
 //! Every call takes an absolute path under the tier root and routes it through `Store`.
 
 const std = @import("std");
+const shared_cell = @import("shared_cell.zig");
 const io_util = @import("io_util.zig");
 const builtin = @import("builtin");
 const mlx = @import("mlx.zig");
@@ -16,11 +17,11 @@ const expectError = @import("test_expect.zig").expectError;
 const Allocator = std.mem.Allocator;
 const Vfs = prefix_vfs.Store;
 
-var delete_failures: std.atomic.Value(u64) = .init(0);
+pub const delete_failures_cell = shared_cell.Shared(std.atomic.Value(u64), "kv_disk_fs_delete_failures", .init(0));
 
 /// Number of VFS `unlink` / `deleteTree` failures (excluding `FileNotFound`).
 pub fn deleteFailures() u64 {
-    return delete_failures.load(.monotonic);
+    return delete_failures_cell.get().load(.monotonic);
 }
 
 /// Rate-limit failure warnings: log on the first failure, powers of two up to 1024, then every 1024th.
@@ -31,7 +32,7 @@ fn shouldWarnFailure(count: u64) bool {
 }
 
 fn recordDeleteFailure(op: []const u8, path: []const u8, err: anyerror) void {
-    const n = delete_failures.fetchAdd(1, .monotonic) + 1;
+    const n = delete_failures_cell.get().fetchAdd(1, .monotonic) + 1;
     if (shouldWarnFailure(n)) {
         log.warn("  [disk-cache] {s} {s} failed ({s}, failures={d})\n", .{ op, path, @errorName(err), n });
     }
@@ -146,14 +147,14 @@ pub const Fs = struct {
 
     /// Physical bytes before a synchronous mutation of the layer; `counted` ends it.
     fn begin(self: *const Fs) u64 {
-        if (self.land) |m| m.lockUncancelable(self.io);
+        if (self.land) |m| m.lockUncancelable(io_util.local(self.io));
         return self.vfs.physicalBytes();
     }
 
     /// Counts the bytes the mutation since `before` added under `kind`.
     fn counted(self: *const Fs, before: u64, kind: write_stats.Kind) void {
         const n = self.vfs.physicalBytes() -| before;
-        if (self.land) |m| m.unlock(self.io);
+        if (self.land) |m| m.unlock(io_util.local(self.io));
         if (self.stats) |st| st.recordStored(kind, n);
     }
 

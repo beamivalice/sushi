@@ -11,23 +11,29 @@ const cli_dispatch = @import("cli_dispatch.zig");
 const completions = @import("completions.zig");
 const stream_pump = @import("stream_pump.zig");
 const generation_stream = @import("generation_stream.zig");
-const scheduler_mod = @import("scheduler.zig");
+const scheduler_mod = @import("scheduler/state.zig");
 const slot_outcome = @import("slot_outcome.zig");
 const server_mod = @import("server.zig");
 const server_state = @import("server_state.zig");
+const runtime_state = @import("runtime_state.zig");
 const model = @import("model.zig");
 const model_parse = @import("model_parse.zig");
 const model_settings = @import("model_settings.zig");
 const cooler_side = @import("cooler_side.zig");
-const registry = @import("arch/registry.zig");
+const registry = @import("arch/meta.zig");
+const arch_vtable = @import("arch/vtable.zig");
+const err_name = @import("err_name.zig");
 const gpu_mem = @import("gpu_mem.zig");
-const bills_mlx = @import("billing/legacy_mlx.zig");
+const bills_ledger = @import("billing/ledger_plan.zig");
 const sampler = @import("sampler.zig");
 const version_mod = @import("version.zig");
 const expectError = @import("test_expect.zig").expectError;
 
 // The dylib's root is `src/exl3`'s host root, as `main.zig` is the binary's.
 pub const mlx = @import("mlx.zig");
+pub const unit_split = @import("unit_split.zig");
+pub const unit_call = @import("unit_call.zig");
+const shared_all = @import("shared_all.zig");
 pub const log = @import("log.zig");
 pub const io_util = @import("io_util.zig");
 pub const std_options = main.std_options;
@@ -61,6 +67,9 @@ var process_ready = false;
 var claimed: std.atomic.Value(bool) = .init(false);
 /// The open engine; the embedded client (`hold`) takes no argument, so it finds its engine here.
 var the: ?*State = null;
+/// Thread-local backing storage for the error name returned in `open()`'s `abi.Verdict.why`
+/// when `serve_thread` fails before loading (outlives `State`, which `start()` frees on error).
+threadlocal var last_open_err_buf: [128]u8 = @splat(0);
 
 fn io() std.Io {
     return threaded.io();
@@ -74,12 +83,30 @@ const State = struct {
     ready: std.Io.Event = .unset,
     loaded: bool = false,
     err: ?anyerror = null,
+    /// Error name formatted on `serve_thread` via `err_name.format(err)` so `open()` never reads
+    /// a stale or empty `err_name.last_tls` from the caller thread.
+    err_name_buf: [128]u8 = @splat(0),
+    err_name_len: usize = 0,
     /// Set by `close` once every request has finished: the held client then ends the serve.
     closing: std.Io.Event = .unset,
     mu: std.Io.Mutex = .init,
     idle: std.Io.Condition = .init,
     shutting: bool = false,
     reqs: std.ArrayList(*Req) = .empty,
+
+    fn recordErr(self: *State, err: anyerror) void {
+        self.err = err;
+        const ename = err_name.format(err);
+        self.err_name_len = @min(ename.len, self.err_name_buf.len);
+        @memcpy(self.err_name_buf[0..self.err_name_len], ename[0..self.err_name_len]);
+    }
+
+    fn copyErrNameTo(self: *const State, dst: []u8) []const u8 {
+        if (self.err_name_len == 0) return "";
+        const n = @min(self.err_name_len, dst.len);
+        @memcpy(dst[0..n], self.err_name_buf[0..n]);
+        return dst[0..n];
+    }
 };
 
 const Req = struct {
@@ -112,8 +139,9 @@ fn probe(model_dir: abi.Str, _: abi.Str, out: *abi.Verdict) callconv(.c) bool {
         return false;
     }
     ensureIo();
+    err_name.clearLast();
     var cfg = model_parse.parseConfig(io(), gpa, dir) catch |err| {
-        out.* = .{ .code = .unsupported, .why = .of(@errorName(err)) };
+        out.* = .{ .code = .unsupported, .why = .of(err_name.format(err)) };
         return false;
     };
     defer cfg.deinit(gpa);
@@ -125,10 +153,10 @@ fn probe(model_dir: abi.Str, _: abi.Str, out: *abi.Verdict) callconv(.c) bool {
 /// Why a host may not route a pack here, or null: its model type is one the registry marks `guest` and it loads on
 /// Sushi Cooler, as the dylib links no MLX.
 fn refusalOf(cfg: *const model.ModelConfig) ?[]const u8 {
-    for (registry.guest_model_types) |m| if (std.mem.eql(u8, m, cfg.model_type)) return switch (cooler_side.sideOf(cfg)) {
-        .engine => null,
-        .mlx_gap => |why| why,
-        else => "this pack loads on MLX only, which the engine dylib does not link",
+    for (registry.guest_model_types) |m| if (std.mem.eql(u8, m, cfg.model_type)) {
+        const tag = registry.ofModelType(m) orelse continue;
+        if (arch_vtable.getOpt(tag) == null) return "this model type is not linked into this engine build";
+        return cooler_side.formatGap(cfg);
     };
     return "sushi's engine serves only the model types its registry routes to a host (registry.guest_model_types)";
 }
@@ -155,6 +183,7 @@ fn open(o: *const abi.Open, info: *abi.Info, out: *abi.Verdict) callconv(.c) ?*a
         return null;
     }
     ensureProcess();
+    err_name.clearLast();
     // Enforce Cooler-only guest eligibility even if the host bypassed `probe`.
     if (model_parse.parseConfig(io(), gpa, dir)) |parsed_cfg| {
         var cfg = parsed_cfg;
@@ -165,18 +194,21 @@ fn open(o: *const abi.Open, info: *abi.Info, out: *abi.Verdict) callconv(.c) ?*a
             return null;
         }
     } else |_| {}
-    const st = start(o) catch |err| {
+    var captured_err: []const u8 = "";
+    const st = start(o, &captured_err) catch |err| {
         claimed.store(false, .release);
         const why = if (err == error.RefusalLogged)
             (if (std.c.getenv("HOME") != null) refusal_logged else refusal_logged_no_file)
+        else if (captured_err.len != 0)
+            captured_err
         else
-            @errorName(err);
+            err_name.format(err);
         out.* = .{ .code = .failed, .why = .of(why) };
         return null;
     };
     describe(st, info) catch |err| {
         close(st);
-        out.* = .{ .code = .failed, .why = .of(@errorName(err)) };
+        out.* = .{ .code = .failed, .why = .of(err_name.format(err)) };
         return null;
     };
     return st;
@@ -188,6 +220,7 @@ const refusal_logged_no_file = "sushi refused the pack (no log file: HOME is uns
 
 /// Initializes the I/O runtime and silences stderr once per process, without touching the GPU (safe for `probe`).
 fn ensureIo() void {
+    shared_all.keep();
     _ = std.c.pthread_mutex_lock(&process_mu);
     defer _ = std.c.pthread_mutex_unlock(&process_mu);
     if (io_ready) return;
@@ -207,13 +240,13 @@ fn ensureProcess() void {
 }
 
 fn resetLaunchGlobals() void {
-    server_state.shutdown_requested.store(false, .release);
-    server_state.max_concurrent = 0;
-    server_state.max_concurrent_flag = null;
-    model_settings.launch_locks = .{};
+    runtime_state.shared().shutdown_requested.store(false, .release);
+    runtime_state.shared().max_concurrent = 0;
+    runtime_state.shared().max_concurrent_flag = null;
+    model_settings.shared().launch_locks = .{};
 }
 
-fn start(o: *const abi.Open) !*State {
+fn start(o: *const abi.Open, captured_err: *[]const u8) !*State {
     const st = try gpa.create(State);
     st.* = .{ .arena = .init(gpa) };
     errdefer {
@@ -229,6 +262,8 @@ fn start(o: *const abi.Open) !*State {
     st.ready.waitUncancelable(io());
     if (!st.loaded) {
         st.serve_thread.join();
+        const copied = st.copyErrNameTo(&last_open_err_buf);
+        captured_err.* = if (copied.len != 0) copied else "ServeEndedBeforeLoad";
         return st.err orelse error.ServeEndedBeforeLoad;
     }
     return st;
@@ -251,7 +286,7 @@ fn serveArgs(a: std.mem.Allocator, o: *const abi.Open) ![]const []const u8 {
 fn serve(st: *State) void {
     var dispatch: cli_dispatch.DispatchState = .{ .args = st.args, .embedded = &hold, .hosted = true };
     main.serveDispatched(gpa, io(), &dispatch) catch |err| {
-        st.err = err;
+        st.recordErr(err);
     };
     st.ready.set(io());
 }
@@ -269,7 +304,7 @@ fn holdOpen(st: *State) void {
 }
 
 fn describe(st: *State, info: *abi.Info) !void {
-    const sch = server_state.global_scheduler orelse return error.NoScheduler;
+    const sch = server_state.shared().global_scheduler orelse return error.NoScheduler;
     const lm = try sch.ensureLoaded("", null);
     defer sch.release(lm);
     const config = lm.config.?;
@@ -279,7 +314,7 @@ fn describe(st: *State, info: *abi.Info) !void {
         .version = .of(version_mod.current),
         .caps = caps,
         .threading = .own_thread,
-        .context_window = bills_mlx.getEffectiveContextLength(config),
+        .context_window = bills_ledger.getEffectiveContextLength(config),
         .max_concurrent = config.max_concurrent,
         .embedding_dims = 0,
         .eos = .of(try a.dupe(u32, config.eosTokenSlice())),
@@ -391,7 +426,7 @@ fn drive(req: *Req) void {
         _ = req.emit(.{ .kind = .finished, .reason = .cancelled });
         return;
     }
-    const sch = server_state.global_scheduler orelse return fail(req, error.NoScheduler, .{ 0, 0 });
+    const sch = server_state.shared().global_scheduler orelse return fail(req, error.NoScheduler, .{ 0, 0 });
     const lm = sch.ensureLoaded("", null) catch |err| return fail(req, err, .{ 0, 0 });
     defer sch.release(lm);
     if (req.cancelled.load(.acquire)) {
@@ -399,7 +434,7 @@ fn drive(req: *Req) void {
         return;
     }
     const job = completions.idsJob(lm, req.prompt, req.max_tokens, req.sampling, req.eos, req.no_drafts) catch |err|
-        return fail(req, err, .{ req.prompt.len, bills_mlx.getEffectiveContextLength(lm.config.?) });
+        return fail(req, err, .{ req.prompt.len, bills_ledger.getEffectiveContextLength(lm.config.?) });
     if (req.cancelled.load(.acquire)) {
         _ = req.emit(.{ .kind = .finished, .reason = .cancelled });
         return;
@@ -465,7 +500,7 @@ fn failed(err: anyerror, figures: [2]u64) abi.Event {
     return .{
         .kind = .finished,
         .reason = .failed,
-        .verdict = .{ .code = .failed, .why = .of(if (err == error.PromptExceedsContext) "PromptPastServedContext" else @errorName(err)) },
+        .verdict = .{ .code = .failed, .why = .of(if (err == error.PromptExceedsContext) "PromptPastServedContext" else err_name.format(err)) },
         .refused_needed = if (quoted) figures[0] else 0,
         .refused_available = if (quoted) figures[1] else 0,
     };
@@ -486,20 +521,19 @@ test "engine dylib: the table is the one mlx-serve reads, under its entry symbol
 }
 
 test "engine dylib: a host is routed only a guest model type that loads on Sushi Cooler" {
-    const stq: model.ModelConfig = .{ .model_type = "qwen4_exp", .expert_layout = .exl3_k4, .expert_quant_codebook = .spec1, .cooler = .{ .for_test = true } };
-    const ds: model.ModelConfig = .{ .model_type = "deepseek_v41", .cooler = .{ .for_test = true } };
-    const hy4: model.ModelConfig = .{ .model_type = "hy_v4_flash", .cooler = .{ .for_test = true } };
-    for ([_]*const model.ModelConfig{ &stq, &ds, &hy4 }) |c| {
+    const stq: model.ModelConfig = .{ .model_type = "qwen4_exp", .expert_layout = .exl3_k4, .expert_quant_codebook = .spec1 };
+    const ds: model.ModelConfig = .{ .model_type = "deepseek_v41" };
+    for ([_]*const model.ModelConfig{ &stq, &ds }) |c| {
         const guest = for (registry.guest_model_types) |m| {
             if (std.mem.eql(u8, m, c.model_type)) break true;
         } else false;
         try testing.expectEqual(guest, refusalOf(c) == null);
     }
-    const m5: model.ModelConfig = .{ .model_type = "mistral5", .cooler = .{ .for_test = true } };
+    const m5: model.ModelConfig = .{ .model_type = "mistral5" };
     try testing.expectEqual(registry.ofModelType("mistral5") != null, refusalOf(&m5) == null);
-    const affine: model.ModelConfig = .{ .model_type = "qwen4_moe", .quant_bits = 8, .cooler = .{ .for_test = true } };
+    const affine: model.ModelConfig = .{ .model_type = "qwen4_moe", .quant_bits = 8 };
     try testing.expect(refusalOf(&affine) != null);
-    for ([_][]const u8{ "glm5_next", "mimo_v2", "step5_vl", "llama" }) |t| {
+    for ([_][]const u8{ "step5_vl", "llama", "not_a_served_arch" }) |t| {
         const c: model.ModelConfig = .{ .model_type = t };
         try testing.expect(refusalOf(&c) != null);
     }
@@ -588,7 +622,7 @@ test "engine dylib: prefilled reports settled cached tokens even when prefill_pr
         .sampling = .{},
         .no_drafts = false,
     };
-    var slot = scheduler_mod.Slot.initForTest(std.testing.io, testing.allocator, scheduler_mod.testSlotModel());
+    var slot = scheduler_mod.Slot.initForTest(std.testing.io, testing.allocator, @import("scheduler/test_harness.zig").testSlotModel());
     slot.prompt_tokens = 128;
     slot.cached_tokens = 96;
     slot.prefill_progress = .{}; // metrics/observe off in hosted mode

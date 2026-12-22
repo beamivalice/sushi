@@ -2,7 +2,7 @@
 
 Prompt-prefix KV reuse across the hot RAM cache, hybrid/whole-state restore points, the content-addressed SSD tier (`FORMAT_VERSION = 2`), SSD-first mode, checkouts/donations, and speculative state riding the cache.
 
-Index: [AGENTS.md](../AGENTS.md#docs-index). Related: [engine-kv-cache](engine-kv-cache.md), [engine-memory-admission](engine-memory-admission.md), [engine-mtp](engine-mtp.md), [mimo2-arch](mimo2-arch.md#sliding-layers-the-ring), [glm5-prefix-cache](glm5-prefix-cache.md).
+Index: [AGENTS.md](../AGENTS.md#docs-index). Related: [engine-kv-cache](engine-kv-cache.md), [engine-memory-admission](engine-memory-admission.md), [engine-mtp](engine-mtp.md).
 
 ## Code map
 
@@ -24,7 +24,7 @@ Index: [AGENTS.md](../AGENTS.md#docs-index). Related: [engine-kv-cache](engine-k
 | `src/prefix_cache_admin.zig` | Namespace listing, queued model clear, stale-root sweep, live `set_cap` |
 | `src/cache_stats.zig`, `src/disk_write_stats.zig` | Process-wide tier hit/eviction/residency atomics and per-kind SSD write/stored byte counters |
 | `src/restore_dump.zig`, `src/restore_tape.zig` | Restore diagnostics (`tests/diff_restore_dump.py`) and JSONL tape (`SUSHI_RESTORE_TAPE`, `tests/diff_restore_tape.py`) |
-| `src/<arch>/<arch>_prefix.zig` | Per-arch prefix adapters: `qwen4`, `mimo2`, `glm5`, `dsv41`, `hy4flash`, `step5`, `mistral5` |
+| `src/<arch>/<arch>_prefix.zig` | Per-arch prefix adapters: `qwen4`, `dsv41`, `step5`, `mistral5` |
 
 <a id="policy-format"></a>
 ## Policy and wire format
@@ -52,11 +52,11 @@ Pure policy (`src/prefix_policy.zig`) and wire format (`src/disk_format.zig`) ar
 - **`State` / `Rows` / `CacheState`**: arch restore target (`Recurrent.arch`), GLM MLA rows (`Entry.rows`), and per-cache live records (`HotPrefixCache.arch.<arch>`).
 - **`arraysOn(config)`**: stream for cached tensors (Cooler `cooler_side.stream` or MLX stream), overriding caller streams so `prefix_vfs_tensors.loadTensors` scatters verified CAS blocks directly into Cooler Metal buffers (`mlx.engine.hostFilled`) or MLX arrays (`mlx.newData`) with zero `mlx_{load,save}_safetensors` calls.
 - **`ramBacking(xfm)`**:
-  - **`.snapshots`** (`qwen4`, `mimo2`, `glm5`, `dsv41`, `mistral5`): detached snapshots in `HotPrefixCache.entries`, bounded by `max_kv_bytes`.
-  - **`.seats`** (served `hy4flash`, `step5` via `prefix_controller.ramBacking`): parks live request state in preallocated seats (`m.seats.len == config.max_concurrent`, per-seat `Lives` table) rather than copying into `HotPrefixCache.entries`. With RAM retention enabled (even with SSD off), `attachPrefixCache` enables `hc.seats_ram_enabled` under clamped `hc.seat_ram_cap`, enforced via `releaseSeats` and reported under `hot_bytes`. With both tiers off, `entry.prefix_cache` is `null` and parked seats reset cold.
+  - **`.snapshots`** (`qwen4`, `dsv41`, `mistral5`): detached snapshots in `HotPrefixCache.entries`, bounded by `max_kv_bytes`.
+  - **`.seats`** (served `step5` via `prefix_controller.ramBacking`): parks live request state in preallocated seats (`m.seats.len == config.max_concurrent`, per-seat `Lives` table) rather than copying into `HotPrefixCache.entries`. With RAM retention enabled (even with SSD off), `attachPrefixCache` enables `hc.seats_ram_enabled` under clamped `hc.seat_ram_cap`, enforced via `releaseSeats` and reported under `hot_bytes`. With both tiers off, `entry.prefix_cache` is `null` and parked seats reset cold.
 - **Seat selection (`src/arch/prefix_controller.zig`)**: `take(views)` picks the free seat continuing the prompt furthest (`Turn.ownFrom`, ties to most recently used), else an unparked seat, else the LRU parked seat (flushed to SSD before reuse). `release(views, spare)` evicts the LRU parked seat, sparing the waiting prompt's continuation seat until last.
 - **Whole-state split-row tiers (`setDiskGrownSpec`, `points_hold_state = true`)**:
-  - `dsv41` (Cooler), `hy4flash`, `step5`: `row_span = 8192` (`g<n>.safetensors` append-only row segments + small per-point `s<pos>.safetensors`).
+  - `dsv41`, `step5`: `row_span = 8192` (`g<n>.safetensors` append-only row segments + small per-point `s<pos>.safetensors`).
   - `mistral5`: `checkpoint_stride = 4096`, `points_hold_state = true`; a prefill holds `checkpointMax = 1` detached point + incoming, a RAM entry up to `entry_checkpoint_cap = 8` with [lean points](#lean-points).
   - When `--kv-offload on` is active, `dsv41`, `step5`, `mistral5`, and `qwen4` set `disk.kvp_required = true`, zeroing offloaded KV row divisors in `g*` (keeping only RAM-resident indexer/state rows in `g*` / `s*`) and requiring a valid v13 `.kvp` sidecar for restore.
 
@@ -72,11 +72,8 @@ Pure policy (`src/prefix_policy.zig`) and wire format (`src/disk_format.zig`) ar
   - Both tiers enforce `MediaRule` (`crossKeyBoundary`) in both directions: a text prompt matching image placeholder ids stops before `media_start`; an image turn appending block `k+1` reuses up to block `k+1` from a block-`k` record.
   - Commits only extend/supersede under an equal `vision_key` (or pre-media text, `commitShares`), while chunk/segment/checkpoint donors (`commitSharesWithChain`, `chunkShareDonor`, `segmentDonor`, `donorShared`) link shared prefixes up to the new image. Whole chunks and row segments below `CommitParams.restored` are also linked directly (`restoredSource`, `restoredSegmentSource`) instead of rewritten.
   - Truncated writes (write-through, budget cut, rollback, cancel) claim only covered blocks via `truncatedMediaKey`. `HotPrefixCache.commit_media_chain` is consumed on commit entry before any early return.
-- **Sliding-window ring checkpoints (`mimo2`)**:
-  - RAM entries keep up to `RING_CHECKPOINT_MAX = 8` ring checkpoints (window + 30 rows) from restore point, prompt end, and up to `RING_MARKS_MAX = 4` `<|im_start|>` message marks (`ringMarkPositions`), thinned span-preserving (`thinRingCps`). With both tiers on, flushed entries keep only the newest `RING_CHECKPOINT_RAM_KEEP = 2` in RAM (`releaseRingCpsToDisk`).
-  - Restores below `RING_RESTORE_MIN_TOKENS = 64` cold-prefill; matches past the ring window return `SlidingRingRewindPastWindow` without disturbing LRU recency. SSD restores ringed entries only from `r{pos}.safetensors` (`RING_DISK_MAX_PER_ENTRY = 8`). Forks inherit donor ring checkpoints below the fork (`bestRingDonor`).
 - **Live rollback & direct-into-state restore**:
-  - `dsv41`, `hy4flash`, `step5` roll live seated state back via `prefix_arch.rollbackLive` before consulting SSD/RAM unless a stored point reaches further. Off-grid live points flush via `live_points.flush` on handover, unload, 300 s idle, or shutdown.
+  - `dsv41`, `step5` roll live seated state back via `prefix_arch.rollbackLive` before consulting SSD/RAM unless a stored point reaches further. Off-grid live points flush via `live_points.flush` on handover, unload, 300 s idle, or shutdown.
   - <a id="restore-in-parts"></a>**Whole vs stepped SSD restore (`DiskTier.beginPoint`, `PointJob.step`, `endPoint`)**: Cooler whole-state archs (`points_hold_state`) skip empty `c*` stubs and scatter point + `g*` segment blocks directly into destination request buffers in [pack order](#pack-order-reads) with zero staging arrays. Under `DiskArm.stepped`, the scheduler advances one bounded read unit per tick ([server-lifecycle](server-lifecycle.md#restore-units)). Files stay pinned (`DiskTier.restoring`) so GC/cuts defer (`budget_deferred`) until `finishRestore`; invalidation or poisoning mid-restore cancels cleanly (`DiskCacheNoCheckpoint`) and re-runs with `DiskArm.off`. `error.Cancelled` never poisons an entry.
 
 <a id="candidate-ranking-and-trimming"></a>
@@ -124,7 +121,6 @@ Both tiers resolve per model at load via `settings_resolve.resolvePrefixCache` (
 - **Fingerprints & namespaces**: hash model path, `config.json` size/mtime + overrides, sorted weight shards size/mtime, `ngram_table.bin` size/mtime (statted through symlinks, never content-hashed), plus arch layout tag:
   - `qwen4`: `gdn-f32-state-v1` (default) or `gdn-gate-f32-v1` (`--qwen-gdn 16`), plus `-loop-v2-t{T}-{digest}`, `-kvoff1`, `-pick`/`-cbias` when non-zero.
   - `dsv41`: includes `--drop-expert` digest, non-zero `-pick`/`-cbias`, drafter state, and kv-offload mode.
-  - `hy4flash`: `hy4-state-v2` + `-cbias` when non-zero.
   - `step5`: `step5-state-v1` (or `step5-state-v1-kvoff1`) + `-cbias` when non-zero.
   - `mistral5`: `mistral5-gdp-dsa[-mtp][-fp8]-v2[-kvoff1]` + `-cbias` when non-zero.
   - KV quant width is matched per manifest entry, not in the namespace.
@@ -194,7 +190,7 @@ Every SSD tier file op runs through `DiskTier.fs` (`src/kv_disk_fs.zig`) onto `s
 
 - **Whole post-response flush**: commits snapshot live state before RAM trim into `pending_disk`; after the response, `appendCommitWhole` stages it in `FLUSH_PIECE_BYTES = 2 GiB` pieces (max `MAX_FLUSH_PIECES = 64`; checkpoints/rings ride outside the piece bound) onto `kv_disk_writer.zig` (FIFO queue, host byte permit = `clamp(RAM/128, 128 MiB..1 GiB)`, files `> permit/2` split into multi-part tickets `Vfs.holdPart`).
 - **Non-blocking inference**: the writer hashes (`hashBlocks`) and fills pack bytes (`fillBlocks`) outside the VFS lock; `Writer.fence(path)` waits only for in-flight ops on `path` (aborting multi-part tickets cleanly after the active part finishes). `tokens.bin` appends new tails; `meta.json` lands last so kills keep the prior valid length.
-- **GLM rows & chunk linking**: GLM shares live MLA rows (`MlaRows.shareLive`) without copying until flush; writer-armed tiers hard-link diverging turns' whole shared chunks (`chunkShareDonor`).
+- **Chunk linking**: writer-armed tiers hard-link diverging turns' whole shared chunks (`chunkShareDonor`).
 
 <a id="spec-state"></a>
 ## Speculative & QSA segmented sidecars
@@ -214,4 +210,4 @@ Every SSD tier file op runs through `DiskTier.fs` (`src/kv_disk_fs.zig`) onto `s
 
 ## Guards
 
-`tests/test_prefix_cache_disabled.sh`, `tests/test_prefix_cache_mem.sh`, `tests/test_prefix_cache_restart.sh`, `tests/test_prefix_cache_ssd_default.sh`, `tests/test_prefix_cache_tiers.sh`, `tests/test_prefix_cache_workloads.sh`, `tests/test_prefix_cache_admin.sh`, `tests/test_prefix_cache_rearm.sh`, `tests/test_prefix_reuse.sh`, `tests/test_vision_prefix_cache.sh`, `tests/mimo2/test_mimo_ring_reuse.sh`, `tests/mimo2/test_mimo_ring_fork_ssd.sh`, `tests/qwen4/test_qwen4_mtp_head_persist.sh`, `tests/qwen4/test_qwen4_decode_end_point.sh`, `tests/glm5/test_glm_prefix_reuse.sh`, `tests/test_restore_tape_diff.sh`, `tests/test_replay_ssd_writes.py`.
+`tests/test_prefix_cache_disabled.sh`, `tests/test_prefix_cache_mem.sh`, `tests/test_prefix_cache_restart.sh`, `tests/test_prefix_cache_ssd_default.sh`, `tests/test_prefix_cache_tiers.sh`, `tests/test_prefix_cache_workloads.sh`, `tests/test_prefix_cache_admin.sh`, `tests/test_prefix_cache_rearm.sh`, `tests/test_prefix_reuse.sh`, `tests/test_vision_prefix_cache.sh`, `tests/qwen4/test_qwen4_mtp_head_persist.sh`, `tests/qwen4/test_qwen4_decode_end_point.sh`, `tests/test_restore_tape_diff.sh`, `tests/test_replay_ssd_writes.py`.

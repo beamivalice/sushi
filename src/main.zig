@@ -1,9 +1,11 @@
 const std = @import("std");
 const pipeline_manifest = @import("pipeline_manifest.zig");
-// pub: src/exl3 reaches mlx, log and io_util through its host root.
+// pub: src/exl3 reaches mlx, log, io_util, unit_split, and unit_call through its host root.
 pub const mlx = @import("mlx.zig");
 const gpu_mem = @import("gpu_mem.zig");
 pub const io_util = @import("io_util.zig");
+pub const unit_split = @import("unit_split.zig");
+pub const unit_call = @import("unit_call.zig");
 const cli_dispatch = @import("cli_dispatch.zig");
 const cli_flags = @import("cli_flags.zig");
 const cli_serve = @import("cli_serve.zig");

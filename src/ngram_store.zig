@@ -2,7 +2,7 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const io_mod = @import("expert_io.zig");
-const engram_store = @import("engram_store.zig");
+const engram_store = @import("engram_store_types.zig");
 const catalog_mod = @import("checkpoint_catalog.zig");
 const expectError = @import("test_expect.zig").expectError;
 const CheckpointCatalog = catalog_mod.CheckpointCatalog;
@@ -277,11 +277,11 @@ test "bf16 ngram store gathers rows across safetensors shards" {
             if (enable) enabled_count += 1 else saw_false = true;
         }
     };
-    const saved_hook = engram_store.test_hooks.on_fcntl_nocache;
-    defer engram_store.test_hooks.on_fcntl_nocache = saved_hook;
+    const saved_hook = engram_store.testHooks().on_fcntl_nocache;
+    defer engram_store.testHooks().on_fcntl_nocache = saved_hook;
     Hook.enabled_count = 0;
     Hook.saw_false = false;
-    engram_store.test_hooks.on_fcntl_nocache = Hook.on;
+    engram_store.testHooks().on_fcntl_nocache = Hook.on;
 
     var store = try Bf16NgramStore.open(t.allocator, path_buf[0..path_len]);
     defer store.deinit();

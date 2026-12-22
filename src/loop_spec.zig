@@ -32,6 +32,36 @@ pub const experimental_warning = "warning: looped reasoning is an experimental f
 /// Download lifecycle state surfaced on `/v1/settings`, `/v1/models`, and `/props` `loop` metadata.
 pub const DownloadState = enum { idle, downloading, verifying, failed };
 
+/// Origin of a model's active loop configuration (launch flag, per-model setting, or default).
+pub const Source = enum { flag, model, default };
+
+/// Arch-neutral looped-decoder metadata exposed in `/props` `settings.loop`, `/v1/models` `meta.loop`, and `/v1/settings`.
+pub const LoopProps = struct {
+    supported: bool = false,
+    exit_supported: bool = false,
+    baked_available: bool = false,
+    active: bool = false,
+    depth: u32 = 1,
+    trained_passes: u32 = 1,
+    default_depth: u32 = 0,
+    cd_omega: f32 = 0,
+    default_cd_omega: f32 = 0,
+    cd_ref: CdRef = .prev,
+    exit_cos: f32 = default_exit_cos,
+    source: Source = .default,
+    download_repo: ?[]const u8 = null,
+    download_bytes: u64 = 0,
+    download_blocked_reason: ?[]const u8 = null,
+    download_state: DownloadState = .idle,
+    download_bytes_done: u64 = 0,
+    download_error: SmallText(256) = .{},
+    installed_version: SmallText(64) = .{},
+    installed_fingerprint: SmallText(64) = .{},
+    latest_version: SmallText(64) = .{},
+    latest_fingerprint: SmallText(64) = .{},
+    update_available: bool = false,
+};
+
 /// Fixed-capacity inline text buffer so `LoopProps` stays a trivially copyable value type with zero heap ownership.
 pub fn SmallText(comptime cap: usize) type {
     return struct {
@@ -155,44 +185,7 @@ pub const CatalogEntry = struct {
     }
 };
 
-/// Static, auditable catalog of official loop adapters declared in `src/arch/registry.zig`.
-pub const official_catalog: []const CatalogEntry = @import("arch/registry.zig").loop_catalog;
-
-/// Returns the matching official loop adapter catalog entry for `(model_type, num_hidden_layers, hidden_size)`,
-/// or null if the architecture or geometry does not match any official adapter.
-pub fn catalogEntryFor(model_type: []const u8, num_hidden_layers: u32, hidden_size: u32) ?*const CatalogEntry {
-    for (official_catalog) |*entry| {
-        if (entry.matchesModelType(model_type) and
-            entry.num_hidden_layers == num_hidden_layers and
-            entry.hidden_size == hidden_size)
-        {
-            return entry;
-        }
-    }
-    return null;
-}
-
-/// Returns the matching official loop adapter catalog entry for a specific model directory on disk,
-/// enforcing any `weight_probe` checkpoint fingerprint declared on the catalog entry.
-pub fn catalogEntryForDir(
-    allocator: std.mem.Allocator,
-    io: std.Io,
-    model_type: []const u8,
-    num_hidden_layers: u32,
-    hidden_size: u32,
-    model_dir: []const u8,
-) ?*const CatalogEntry {
-    for (official_catalog) |*entry| {
-        if (!entry.matchesModelType(model_type) or
-            entry.num_hidden_layers != num_hidden_layers or
-            entry.hidden_size != hidden_size) continue;
-        if (entry.weight_probe) |wp| {
-            if (!matchesWeightProbe(allocator, io, model_dir, wp)) continue;
-        }
-        return entry;
-    }
-    return null;
-}
+// Official catalog lookup lives in `src/loop_catalog.zig` so `loop_spec.zig` stays free of `arch/registry.zig`.
 
 const max_index_json_bytes: usize = 32 << 20;
 
@@ -503,14 +496,6 @@ pub fn findShardInIndex(allocator: std.mem.Allocator, io: std.Io, dir: std.Io.Di
     }
 }
 
-/// Returns the index into `official_catalog` for `entry`, or null if `entry` is not in `official_catalog`.
-pub fn catalogIndexOf(entry: *const CatalogEntry) ?usize {
-    for (official_catalog, 0..) |*e, i| {
-        if (e == entry or std.mem.eql(u8, e.repo, entry.repo)) return i;
-    }
-    return null;
-}
-
 /// LoopCD-Hidden reference pass (`--loopcd-ref first|prev`).
 pub const CdRef = enum { first, prev };
 
@@ -793,7 +778,7 @@ pub fn hasBakedAdapter(io: std.Io, model_dir: []const u8) bool {
     if (!found) return false;
     var buf: [std.fs.max_path_bytes]u8 = undefined;
     const loop_dir = std.fmt.bufPrint(&buf, "{s}/{s}", .{ std.mem.trimEnd(u8, model_dir, "/"), baked_subdir }) catch return true;
-    for (official_catalog) |*entry| {
+    for (@import("loop_catalog.zig").officialCatalog()) |*entry| {
         const wp = entry.weight_probe orelse continue;
         if (wp.incompatible_sha256s.len == 0) continue;
         if (isOfficialAdapterIncompatibleWithModel(std.heap.page_allocator, io, model_dir, loop_dir, entry, true)) {
@@ -1092,7 +1077,7 @@ pub fn describeVerifyError(err: VerifyError) []const u8 {
     };
 }
 
-const max_verify_json_bytes: usize = 1 << 20;
+pub const max_verify_json_bytes: usize = 1 << 20;
 const max_safetensors_hdr_bytes: u64 = 16 << 20;
 
 fn parseHexSha256(val: ?std.json.Value) ?[32]u8 {
@@ -1628,21 +1613,21 @@ pub fn parseRepoCommitHeader(headers: []const u8) ?[]const u8 {
 
 /// Whether every entry of `<root>/loop/` is macOS metadata (`.DS_Store`, `._*`) or a name an official adapter installs
 /// (its files' top-level names, a manifest, the meta sidecar): what a fresh install may replace.
-fn holdsOnlyAdapterFiles(io: std.Io, root: std.Io.Dir) bool {
+fn holdsOnlyAdapterFiles(io: std.Io, root: std.Io.Dir, catalog: []const CatalogEntry) bool {
     var dir = root.openDir(io, baked_subdir, .{ .iterate = true }) catch return false;
     defer dir.close(io);
     var it = dir.iterate();
     while (it.next(io) catch return false) |e| {
-        if (!isAdapterFileName(e.name)) return false;
+        if (!isAdapterFileName(e.name, catalog)) return false;
     }
     return true;
 }
 
-fn isAdapterFileName(name: []const u8) bool {
+fn isAdapterFileName(name: []const u8, catalog: []const CatalogEntry) bool {
     if (std.mem.eql(u8, name, ".DS_Store") or std.mem.startsWith(u8, name, "._")) return true;
     if (std.mem.eql(u8, name, meta_filename)) return true;
     for (baked_manifests) |m| if (std.mem.eql(u8, name, m)) return true;
-    for (official_catalog) |*entry| for (entry.files) |f| {
+    for (catalog) |*entry| for (entry.files) |f| {
         const top = if (std.mem.indexOfScalar(u8, f.local_path, '/')) |i| f.local_path[0..i] else f.local_path;
         if (std.mem.eql(u8, name, top)) return true;
     };
@@ -1650,13 +1635,7 @@ fn isAdapterFileName(name: []const u8) bool {
 }
 
 /// Atomically installs a verified `<model_dir>/.loop-download-tmp` into `<model_dir>/loop`.
-/// - When `allow_replace == false` (fresh install): renames `.loop-download-tmp` -> `loop`,
-///   cleaning up `.loop-download-tmp` on any failure (and succeeding idempotently if `loop` appeared concurrently).
-///   A `loop` that holds no valid adapter and only adapter files or macOS metadata is replaced as an update is.
-/// - When `allow_replace == true` (update): performs a rollback-safe swap:
-///   `loop` -> `.loop-prev`, `.loop-download-tmp` -> `loop`, then removes `.loop-prev`.
-///   If installing `.loop-download-tmp` -> `loop` fails, `.loop-prev` is restored back to `loop`.
-pub fn installStagedDir(io: std.Io, model_dir: []const u8, allow_replace: bool) !void {
+pub fn installStagedDirWithCatalog(io: std.Io, model_dir: []const u8, allow_replace: bool, catalog: []const CatalogEntry) !void {
     if (model_dir.len == 0 or !std.fs.path.isAbsolute(model_dir)) return error.InvalidModelPath;
     var root = try std.Io.Dir.openDirAbsolute(io, model_dir, .{});
     defer root.close(io);
@@ -1670,7 +1649,7 @@ pub fn installStagedDir(io: std.Io, model_dir: []const u8, allow_replace: bool) 
             }
             // A `loop/` with no adapter in it (only `.DS_Store`, or a corrupt manifest beside adapter files) is replaced
             // below; one holding anything else is the person's, and is left alone.
-            if (err != error.DirNotEmpty or !holdsOnlyAdapterFiles(io, root)) return err;
+            if (err != error.DirNotEmpty or !holdsOnlyAdapterFiles(io, root, catalog)) return err;
         }
     }
 
@@ -1926,306 +1905,6 @@ fn sha256Hex(data: []const u8) [64]u8 {
     return std.fmt.bytesToHex(d, .lower);
 }
 
-test "loop spec: official catalog matches exact arch + layer + hidden geometry and rejects mismatches" {
-    if (catalogEntryFor("qwen4_moe", 40, 2048)) |qwen_moe| {
-        try testing.expectEqualStrings("sliderforthewin/Looped-Qwen4-35B-A3B", qwen_moe.repo);
-        try testing.expectEqual(@as(u64, 23_924_759), qwen_moe.approx_bytes);
-        try testing.expectEqual(@as(usize, 3), qwen_moe.files.len);
-        try testing.expect(qwen_moe.files[2].optional);
-        try testing.expectEqualStrings("folded_trunk.safetensors", qwen_moe.files[2].local_path);
-        try testing.expectEqual(qwen_moe, catalogEntryFor("qwen4_moe_text", 40, 2048).?);
-    }
-    if (catalogEntryFor("qwen4_exp", 48, 2560)) |qwen_exp| {
-        try testing.expectEqualStrings("sliderforthewin/Looped-Qwen3.8-Flash-Next", qwen_exp.repo);
-        try testing.expectEqual(@as(u64, 157_095_622), qwen_exp.approx_bytes);
-        try testing.expectEqual(@as(usize, 3), qwen_exp.files.len);
-        try testing.expect(qwen_exp.files[2].optional);
-        try testing.expectEqualStrings("folded_trunk.safetensors", qwen_exp.files[2].local_path);
-        try testing.expectEqual(qwen_exp, catalogEntryFor("qwen4_exp_text", 48, 2560).?);
-    }
-    if (catalogEntryFor("deepseek_v41", 40, 5120)) |dsv41| {
-        try testing.expectEqualStrings("sliderforthewin/Looped-DeepSeek-V4.1-Flash", dsv41.repo);
-        try testing.expectEqual(@as(u64, 125_976_981), dsv41.approx_bytes);
-        try testing.expectEqual(@as(usize, 8), dsv41.files.len);
-        try testing.expect(dsv41.files[6].optional);
-        try testing.expectEqualStrings("folded_trunk.safetensors", dsv41.files[6].local_path);
-        try testing.expect(dsv41.files[7].optional);
-        try testing.expectEqualStrings("folded_dspark.safetensors", dsv41.files[7].local_path);
-        const computed = splitBundleFingerprint(
-            "43b2cfce02f110b6c94ccb67b1bae4610973c45cc4c176c4ae0c6c627c8df251",
-            "c9e819bbc5da53267afc221b971edd38e34d9fa1f6a49cbbb48f27ea54c1facd",
-            "83e16cf07321d0af1a066a51c054f05f4cdd4d52ac6a8dcf9422a08eb7227cd2",
-        );
-        try testing.expectEqualSlices(u8, &computed, &dsv41.fingerprint);
-    }
-
-    // Wrong layer count, wrong hidden size, or unsupported architecture must return null.
-    try testing.expect(catalogEntryFor("qwen4_moe", 48, 2048) == null);
-    try testing.expect(catalogEntryFor("qwen4_moe", 40, 2560) == null);
-    try testing.expect(catalogEntryFor("qwen4_exp", 48, 4096) == null);
-    try testing.expect(catalogEntryFor("qwen4_exp", 40, 2560) == null);
-    try testing.expect(catalogEntryFor("deepseek_v41", 40, 2560) == null);
-    try testing.expect(catalogEntryFor("deepseek_v41", 32, 5120) == null);
-    try testing.expect(catalogEntryFor("glm5_next", 45, 4096) == null);
-    try testing.expect(catalogEntryFor("", 0, 0) == null);
-
-    // Every catalog file path must be safe relative.
-    for (official_catalog) |e| {
-        for (e.files) |f| {
-            try testing.expect(safeRelativePath(f.remote_path));
-            try testing.expect(safeRelativePath(f.local_path));
-        }
-    }
-    try testing.expect(!safeRelativePath(""));
-    try testing.expect(!safeRelativePath("/etc/passwd"));
-    try testing.expect(!safeRelativePath("../escape"));
-    try testing.expect(!safeRelativePath("a/../b"));
-    try testing.expect(!safeRelativePath("a\\b"));
-}
-
-test "loop spec: verifyStagedDir validates qwen4 SHA-256 and geometry, rejects corrupt files, and installStagedDir atomically enables hasBakedAdapter" {
-    const a = testing.allocator;
-    const io = testing.io;
-    const entry = catalogEntryFor("qwen4_moe", 40, 2048) orelse return error.SkipZigTest;
-
-    var tmp = testing.tmpDir(.{});
-    defer tmp.cleanup();
-    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
-    const root = root_buf[0..try tmp.dir.realPath(io, &root_buf)];
-    const staged = try std.fs.path.join(a, &.{ root, staged_subdir });
-    defer a.free(staged);
-
-    const st_bytes = try minimalSafetensors(a, "weights-qwen4");
-    defer a.free(st_bytes);
-    const sha = sha256Hex(st_bytes);
-
-    try tmp.dir.createDirPath(io, staged_subdir);
-    try tmp.dir.writeFile(io, .{ .sub_path = staged_subdir ++ "/loop_adapter_mlx.safetensors", .data = st_bytes });
-    const manifest = try std.fmt.allocPrint(a, "{{\"format\":\"mlx_serve_looped_qwen4_exp_v1\",\"sha256\":\"{s}\",\"num_passes\":3,\"core_start\":12,\"core_end\":28,\"hidden_size\":2048}}", .{&sha});
-    defer a.free(manifest);
-    try tmp.dir.writeFile(io, .{ .sub_path = staged_subdir ++ "/loop_adapter_mlx.json", .data = manifest });
-
-    // Valid staged bundle verifies cleanly, and hasBakedAdapter is still false until atomic install.
-    try verifyStagedDir(a, io, staged, entry);
-    try testing.expect(!hasBakedAdapter(io, root));
-
-    // Corrupt weights fail checksum verification; cleanup removes .loop-download-tmp and leaves hasBakedAdapter false.
-    var corrupt = try a.dupe(u8, st_bytes);
-    defer a.free(corrupt);
-    corrupt[corrupt.len - 1] ^= 0xFF;
-    try tmp.dir.writeFile(io, .{ .sub_path = staged_subdir ++ "/loop_adapter_mlx.safetensors", .data = corrupt });
-    try expectError(error.ChecksumMismatch, verifyStagedDir(a, io, staged, entry));
-
-    // Truncated safetensors fails InvalidSafetensors.
-    try tmp.dir.writeFile(io, .{ .sub_path = staged_subdir ++ "/loop_adapter_mlx.safetensors", .data = "tiny" });
-    try expectError(error.InvalidSafetensors, verifyStagedDir(a, io, staged, entry));
-
-    // Geometry mismatch (wrong hidden_size) fails GeometryMismatch.
-    try tmp.dir.writeFile(io, .{ .sub_path = staged_subdir ++ "/loop_adapter_mlx.safetensors", .data = st_bytes });
-    const bad_geom = try std.fmt.allocPrint(a, "{{\"format\":\"mlx_serve_looped_qwen4_exp_v1\",\"sha256\":\"{s}\",\"num_passes\":3,\"core_start\":12,\"core_end\":28,\"hidden_size\":2560}}", .{&sha});
-    defer a.free(bad_geom);
-    try tmp.dir.writeFile(io, .{ .sub_path = staged_subdir ++ "/loop_adapter_mlx.json", .data = bad_geom });
-    try expectError(error.GeometryMismatch, verifyStagedDir(a, io, staged, entry));
-
-    // Cleanup removes staged dir without touching loop/.
-    removeStagedDir(io, root);
-    try expectError(error.FileNotFound, tmp.dir.openDir(io, staged_subdir, .{}));
-    try testing.expect(!hasBakedAdapter(io, root));
-
-    // Re-stage valid bundle and atomically swap into place: hasBakedAdapter flips false -> true!
-    try tmp.dir.createDirPath(io, staged_subdir);
-    try tmp.dir.writeFile(io, .{ .sub_path = staged_subdir ++ "/loop_adapter_mlx.safetensors", .data = st_bytes });
-    try tmp.dir.writeFile(io, .{ .sub_path = staged_subdir ++ "/loop_adapter_mlx.json", .data = manifest });
-    try verifyStagedDir(a, io, staged, entry);
-    try installStagedDir(io, root, false);
-    try testing.expect(hasBakedAdapter(io, root));
-    try expectError(error.FileNotFound, tmp.dir.openDir(io, staged_subdir, .{}));
-}
-
-test "loop spec: verifyStagedDir validates deepseek_v41 entry_sha256 and core/coda adapter_sha256" {
-    const a = testing.allocator;
-    const io = testing.io;
-    const entry = catalogEntryFor("deepseek_v41", 40, 5120) orelse return error.SkipZigTest;
-
-    var tmp = testing.tmpDir(.{});
-    defer tmp.cleanup();
-    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
-    const root = root_buf[0..try tmp.dir.realPath(io, &root_buf)];
-    const staged = try std.fs.path.join(a, &.{ root, staged_subdir });
-    defer a.free(staged);
-
-    const entry_st = try minimalSafetensors(a, "entry-data");
-    defer a.free(entry_st);
-    const core_st = try minimalSafetensors(a, "core-data");
-    defer a.free(core_st);
-    const coda_st = try minimalSafetensors(a, "coda-data");
-    defer a.free(coda_st);
-    const entry_sha = sha256Hex(entry_st);
-    const core_sha = sha256Hex(core_st);
-    const coda_sha = sha256Hex(coda_st);
-
-    try tmp.dir.createDirPath(io, staged_subdir ++ "/core");
-    try tmp.dir.createDirPath(io, staged_subdir ++ "/coda");
-    try tmp.dir.writeFile(io, .{ .sub_path = staged_subdir ++ "/entry.safetensors", .data = entry_st });
-    try tmp.dir.writeFile(io, .{ .sub_path = staged_subdir ++ "/core/adapter.safetensors", .data = core_st });
-    try tmp.dir.writeFile(io, .{ .sub_path = staged_subdir ++ "/coda/adapter.safetensors", .data = coda_st });
-
-    const loop_json = try std.fmt.allocPrint(a, "{{\"format\":\"sushi-dsv41-loop-v1\",\"core\":[24,32],\"passes\":3,\"hidden\":5120,\"entry_sha256\":\"{s}\",\"adapters\":{{\"core\":{{\"adapter_sha256\":\"{s}\"}},\"coda\":{{\"adapter_sha256\":\"{s}\"}}}}}}", .{ &entry_sha, &core_sha, &coda_sha });
-    defer a.free(loop_json);
-    const core_cfg = try std.fmt.allocPrint(a, "{{\"adapter_sha256\":\"{s}\"}}", .{&core_sha});
-    defer a.free(core_cfg);
-    const coda_cfg = try std.fmt.allocPrint(a, "{{\"adapter_sha256\":\"{s}\"}}", .{&coda_sha});
-    defer a.free(coda_cfg);
-
-    try tmp.dir.writeFile(io, .{ .sub_path = staged_subdir ++ "/loop.json", .data = loop_json });
-    try tmp.dir.writeFile(io, .{ .sub_path = staged_subdir ++ "/core/adapter_config.json", .data = core_cfg });
-    try tmp.dir.writeFile(io, .{ .sub_path = staged_subdir ++ "/coda/adapter_config.json", .data = coda_cfg });
-
-    try verifyStagedDir(a, io, staged, entry);
-
-    // Mid-push HF version skew (loop.json expects a different core adapter_sha256 than core/adapter_config.json) fails ChecksumMismatch.
-    const skew_json = try std.fmt.allocPrint(a, "{{\"format\":\"sushi-dsv41-loop-v1\",\"core\":[24,32],\"passes\":3,\"hidden\":5120,\"entry_sha256\":\"{s}\",\"adapters\":{{\"core\":{{\"adapter_sha256\":\"0000000000000000000000000000000000000000000000000000000000000000\"}},\"coda\":{{\"adapter_sha256\":\"{s}\"}}}}}}", .{ &entry_sha, &coda_sha });
-    defer a.free(skew_json);
-    try tmp.dir.writeFile(io, .{ .sub_path = staged_subdir ++ "/loop.json", .data = skew_json });
-    try expectError(error.ChecksumMismatch, verifyStagedDir(a, io, staged, entry));
-
-    // Malformed adapter_sha256 in loop.json fails InvalidManifest.
-    const bad_hex_json = try std.fmt.allocPrint(a, "{{\"format\":\"sushi-dsv41-loop-v1\",\"core\":[24,32],\"passes\":3,\"hidden\":5120,\"entry_sha256\":\"{s}\",\"adapters\":{{\"core\":{{\"adapter_sha256\":\"not-hex\"}},\"coda\":{{\"adapter_sha256\":\"{s}\"}}}}}}", .{ &entry_sha, &coda_sha });
-    defer a.free(bad_hex_json);
-    try tmp.dir.writeFile(io, .{ .sub_path = staged_subdir ++ "/loop.json", .data = bad_hex_json });
-    try expectError(error.InvalidManifest, verifyStagedDir(a, io, staged, entry));
-
-    // Empty `"adapters": {}` must NOT silently skip downloaded core/coda LoRA files.
-    const empty_adapters_json = try std.fmt.allocPrint(a, "{{\"format\":\"sushi-dsv41-loop-v1\",\"core\":[24,32],\"passes\":3,\"hidden\":5120,\"entry_sha256\":\"{s}\",\"adapters\":{{}}}}", .{&entry_sha});
-    defer a.free(empty_adapters_json);
-    try tmp.dir.writeFile(io, .{ .sub_path = staged_subdir ++ "/loop.json", .data = empty_adapters_json });
-    try expectError(error.InvalidManifest, verifyStagedDir(a, io, staged, entry));
-
-    // Oversized loop.json (> max_verify_json_bytes) maps StreamTooLong -> InvalidManifest (not MissingFile).
-    const huge = try a.alloc(u8, max_verify_json_bytes + 16);
-    defer a.free(huge);
-    @memset(huge, ' ');
-    try tmp.dir.writeFile(io, .{ .sub_path = staged_subdir ++ "/loop.json", .data = huge });
-    try expectError(error.InvalidManifest, verifyStagedDir(a, io, staged, entry));
-
-    // Restore valid loop.json; corrupting coda/adapter.safetensors must fail ChecksumMismatch!
-    try tmp.dir.writeFile(io, .{ .sub_path = staged_subdir ++ "/loop.json", .data = loop_json });
-    var bad_coda = try a.dupe(u8, coda_st);
-    defer a.free(bad_coda);
-    bad_coda[bad_coda.len - 1] ^= 0x55;
-    try tmp.dir.writeFile(io, .{ .sub_path = staged_subdir ++ "/coda/adapter.safetensors", .data = bad_coda });
-    try expectError(error.ChecksumMismatch, verifyStagedDir(a, io, staged, entry));
-
-    // Restoring coda and installing makes hasBakedAdapter flip to true.
-    try tmp.dir.writeFile(io, .{ .sub_path = staged_subdir ++ "/coda/adapter.safetensors", .data = coda_st });
-    try verifyStagedDir(a, io, staged, entry);
-    try installStagedDir(io, root, false);
-    try testing.expect(hasBakedAdapter(io, root));
-}
-
-test "loop spec: fingerprint and version extraction detect older manual /loop installs and support rollback-safe atomic update swaps" {
-    const a = testing.allocator;
-    const io = testing.io;
-    const ds_entry = catalogEntryFor("deepseek_v41", 40, 5120) orelse return error.SkipZigTest;
-    const qwen_entry = catalogEntryFor("qwen4_moe", 40, 2048) orelse return error.SkipZigTest;
-
-    // 1. DSv4.1: pre-existing manual r5a-000300 folder (no .sushi-loop-meta.json) has distinct fingerprint from v41-000060.
-    const old_ds_json =
-        \\{"format":"sushi-dsv41-loop-v1","core":[24,36],"passes":3,"hidden":5120,
-        \\"entry_sha256":"1111111111111111111111111111111111111111111111111111111111111111",
-        \\"adapters":{"core":{"adapter_sha256":"2222222222222222222222222222222222222222222222222222222222222222"},
-        \\"coda":{"adapter_sha256":"3333333333333333333333333333333333333333333333333333333333333333"}},
-        \\"source":{"run":"r5a","step":300}}
-    ;
-    const old_id = manifestIdentityFromJson(a, .split_bundle, old_ds_json, null, null, ds_entry).?;
-    try testing.expectEqualStrings("r5a-000300", old_id.version());
-    try testing.expect(!std.mem.eql(u8, &old_id.fingerprint, &ds_entry.fingerprint));
-
-    // Official v41-000060 manifest matches built-in Tier 1 catalog fingerprint and version.
-    const new_ds_json =
-        \\{"format":"sushi-dsv41-loop-v1","core":[24,36],"passes":3,"hidden":5120,
-        \\"entry_sha256":"43b2cfce02f110b6c94ccb67b1bae4610973c45cc4c176c4ae0c6c627c8df251",
-        \\"adapters":{"core":{"adapter_sha256":"c9e819bbc5da53267afc221b971edd38e34d9fa1f6a49cbbb48f27ea54c1facd"},
-        \\"coda":{"adapter_sha256":"83e16cf07321d0af1a066a51c054f05f4cdd4d52ac6a8dcf9422a08eb7227cd2"}},
-        \\"source":{"source":"v41_graft_train/ckpt/step-000060/loop","step":60}}
-    ;
-    const new_id = manifestIdentityFromJson(a, .split_bundle, new_ds_json, null, null, ds_entry).?;
-    try testing.expectEqualStrings("v41-000060", new_id.version());
-    try testing.expectEqualSlices(u8, &ds_entry.fingerprint, &new_id.fingerprint);
-
-    // 2. Qwen4: matching official sha256 yields built-in version; different sha256 yields distinct fingerprint.
-    const qwen_official =
-        \\{"format":"mlx_serve_looped_qwen4_exp_v1","sha256":"c589e2b94a15703f52f79410dc7d0029502c104d46b4e9c2e6e691ca350ac8fc","num_passes":3,"core_start":12,"core_end":28,"hidden_size":2048}
-    ;
-    const q_id = manifestIdentityFromJson(a, .single_bundle, qwen_official, null, null, qwen_entry).?;
-    try testing.expectEqualStrings("v1.0-t3", q_id.version());
-    try testing.expectEqualSlices(u8, &qwen_entry.fingerprint, &q_id.fingerprint);
-
-    // 3. Local folder with `.sushi-loop-meta.json` + rollback-safe atomic update swap.
-    var tmp = testing.tmpDir(.{});
-    defer tmp.cleanup();
-    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
-    const root = root_buf[0..try tmp.dir.realPath(io, &root_buf)];
-    const loop_dir = try std.fs.path.join(a, &.{ root, baked_subdir });
-    defer a.free(loop_dir);
-    const staged_dir = try std.fs.path.join(a, &.{ root, staged_subdir });
-    defer a.free(staged_dir);
-
-    // Plant old manual /loop (v1)
-    try tmp.dir.createDirPath(io, baked_subdir);
-    const old_st = try minimalSafetensors(a, "old-qwen-weights");
-    defer a.free(old_st);
-    const old_sha = sha256Hex(old_st);
-    const old_m = try std.fmt.allocPrint(a, "{{\"format\":\"mlx_serve_looped_qwen4_exp_v1\",\"sha256\":\"{s}\",\"num_passes\":3,\"core_start\":12,\"core_end\":28,\"hidden_size\":2048}}", .{&old_sha});
-    defer a.free(old_m);
-    try tmp.dir.writeFile(io, .{ .sub_path = baked_subdir ++ "/loop_adapter_mlx.json", .data = old_m });
-    try tmp.dir.writeFile(io, .{ .sub_path = baked_subdir ++ "/loop_adapter_mlx.safetensors", .data = old_st });
-
-    const info_before = readInstalledInfo(a, io, root, qwen_entry).?;
-    try testing.expectEqualSlices(u8, &old_sha, &info_before.fingerprint);
-    try testing.expectEqualStrings(old_sha[0..8], info_before.version());
-
-    // Write matching .sushi-loop-meta.json -> version label comes from sidecar.
-    try writeLoopMeta(a, io, loop_dir, qwen_entry.repo, "deadbeef1234", &old_sha, "v0.9-beta", 1_700_000_000);
-    const info_meta = readInstalledInfo(a, io, root, qwen_entry).?;
-    try testing.expectEqualStrings("v0.9-beta", info_meta.version());
-
-    // Corrupt staged update fails verification; existing /loop stays 100% untouched!
-    try tmp.dir.createDirPath(io, staged_subdir);
-    const new_st = try minimalSafetensors(a, "new-qwen-weights-v2");
-    defer a.free(new_st);
-    const new_sha = sha256Hex(new_st);
-    const new_m = try std.fmt.allocPrint(a, "{{\"format\":\"mlx_serve_looped_qwen4_exp_v1\",\"sha256\":\"{s}\",\"num_passes\":3,\"core_start\":12,\"core_end\":28,\"hidden_size\":2048}}", .{&new_sha});
-    defer a.free(new_m);
-    try tmp.dir.writeFile(io, .{ .sub_path = staged_subdir ++ "/loop_adapter_mlx.json", .data = new_m });
-    try tmp.dir.writeFile(io, .{ .sub_path = staged_subdir ++ "/loop_adapter_mlx.safetensors", .data = old_st }); // wrong bytes!
-    try expectError(error.ChecksumMismatch, verifyStagedDir(a, io, staged_dir, qwen_entry));
-    removeStagedDir(io, root);
-    // Old /loop is still intact with old_sha and v0.9-beta!
-    const still_old = readInstalledInfo(a, io, root, qwen_entry).?;
-    try testing.expectEqualSlices(u8, &old_sha, &still_old.fingerprint);
-    try testing.expectEqualStrings("v0.9-beta", still_old.version());
-
-    // Valid staged update + sidecar + rollback-safe swap replaces /loop cleanly and removes .loop-prev!
-    try tmp.dir.createDirPath(io, staged_subdir);
-    try tmp.dir.writeFile(io, .{ .sub_path = staged_subdir ++ "/loop_adapter_mlx.json", .data = new_m });
-    try tmp.dir.writeFile(io, .{ .sub_path = staged_subdir ++ "/loop_adapter_mlx.safetensors", .data = new_st });
-    try verifyStagedDir(a, io, staged_dir, qwen_entry);
-    try writeLoopMeta(a, io, staged_dir, qwen_entry.repo, "cafebabe9999", &new_sha, "v2.0-t3", 1_700_000_500);
-    try installStagedDir(io, root, true);
-    try testing.expect(hasBakedAdapter(io, root));
-    try expectError(error.FileNotFound, tmp.dir.openDir(io, staged_subdir, .{}));
-    try expectError(error.FileNotFound, tmp.dir.openDir(io, prev_subdir, .{}));
-    const after_swap = readInstalledInfo(a, io, root, qwen_entry).?;
-    try testing.expectEqualSlices(u8, &new_sha, &after_swap.fingerprint);
-    try testing.expectEqualStrings("v2.0-t3", after_swap.version());
-
-    // 4. parseRepoCommitHeader reads X-Repo-Commit from the final HTTP response block.
-    const hdrs = "HTTP/1.1 302 Found\r\nX-Repo-Commit: aaaaaaa\r\n\r\nHTTP/2 200\r\ncontent-type: application/json\r\nx-repo-commit: d5e365f06811171207f852a415678db3db4d2b28\r\n\r\n";
-    try testing.expectEqualStrings("d5e365f06811171207f852a415678db3db4d2b28", parseRepoCommitHeader(hdrs).?);
-    try testing.expect(parseRepoCommitHeader("HTTP/2 200\r\nx-repo-commit: not-hex!\r\n") == null);
-}
-
 test "loop spec: an empty, unparseable or adapter-less loop folder never wedges install, and the catalog's format is read first" {
     const io = testing.io;
     const a = testing.allocator;
@@ -2256,13 +1935,13 @@ test "loop spec: an empty, unparseable or adapter-less loop folder never wedges 
     try tmp.dir.writeFile(io, .{ .sub_path = baked_subdir ++ "/notes.txt", .data = "mine" });
     try tmp.dir.createDirPath(io, staged_subdir);
     try tmp.dir.writeFile(io, .{ .sub_path = staged_subdir ++ "/loop_adapter_mlx.json", .data = valid });
-    try expectError(error.DirNotEmpty, installStagedDir(io, root, false));
+    try expectError(error.DirNotEmpty, installStagedDirWithCatalog(io, root, false, &.{}));
     _ = try tmp.dir.statFile(io, baked_subdir ++ "/notes.txt", .{});
     try expectError(error.FileNotFound, tmp.dir.statFile(io, staged_subdir, .{}));
     try tmp.dir.deleteFile(io, baked_subdir ++ "/notes.txt");
     try tmp.dir.createDirPath(io, staged_subdir);
     try tmp.dir.writeFile(io, .{ .sub_path = staged_subdir ++ "/loop_adapter_mlx.json", .data = valid });
-    try installStagedDir(io, root, false);
+    try installStagedDirWithCatalog(io, root, false, &.{});
     try testing.expect(hasBakedAdapter(io, root));
     try expectError(error.FileNotFound, tmp.dir.statFile(io, baked_subdir ++ "/.DS_Store", .{}));
     try expectError(error.FileNotFound, tmp.dir.statFile(io, staged_subdir, .{}));
@@ -2270,7 +1949,7 @@ test "loop spec: an empty, unparseable or adapter-less loop folder never wedges 
     // A fresh install over an installed adapter keeps it and drops the staged copy.
     try tmp.dir.createDirPath(io, staged_subdir);
     try tmp.dir.writeFile(io, .{ .sub_path = staged_subdir ++ "/loop_adapter_mlx.json", .data = "{\"sha256\":\"" ++ "cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd" ++ "\"}" });
-    try installStagedDir(io, root, false);
+    try installStagedDirWithCatalog(io, root, false, &.{});
     try expectError(error.FileNotFound, tmp.dir.statFile(io, staged_subdir, .{}));
 
     // (c) A stray `loop.json` beside the single-bundle manifest does not shadow it for a single-bundle catalog entry.
@@ -2305,7 +1984,7 @@ test "loop spec: an empty, unparseable or adapter-less loop folder never wedges 
     try testing.expect(!hasBakedAdapter(io, root));
     try tmp.dir.createDirPath(io, staged_subdir);
     try tmp.dir.writeFile(io, .{ .sub_path = staged_subdir ++ "/loop_adapter_mlx.json", .data = valid });
-    try installStagedDir(io, root, false);
+    try installStagedDirWithCatalog(io, root, false, &.{});
     try testing.expect(hasBakedAdapter(io, root));
 
     // A >16 KiB valid JSON object is accepted; >1 MiB is rejected.
@@ -2552,11 +2231,6 @@ test "loop_spec: matchesWeightProbe and catalogEntryForDir gate checkpoints by u
         var pbuf: [std.fs.max_path_bytes]u8 = undefined;
         const dir = pbuf[0..try tmp.dir.realPath(io, &pbuf)];
         try testing.expect(!matchesWeightProbe(a, io, dir, probe));
-        try testing.expect(catalogEntryForDir(a, io, "deepseek_v41", 40, 5120, dir) == null);
-        // Unprobed architectures (e.g. qwen4_moe) still match without weights.
-        if (catalogEntryFor("qwen4_moe", 40, 2048)) |qw| {
-            try testing.expectEqual(qw, catalogEntryForDir(a, io, "qwen4_moe", 40, 2048, dir).?);
-        }
     }
 
     // 2. Fast-shard path (STQ pack `model-trunk-00.safetensors`): matches good bytes, rejects 1214 bytes.

@@ -77,6 +77,29 @@ pub const Ctx = struct {
 pub var joined_ticks_for_test: usize = 0;
 pub var group_ticks_for_test: usize = 0;
 
+const empty_state: State = .{};
+const empty_ctx: Ctx = .{};
+
+pub fn of(t: *@import("../trunk.zig").Trunk) *State {
+    return t.arch_state.ensure(.mistral5, State);
+}
+
+pub fn ofConst(t: *const @import("../trunk.zig").Trunk) *const State {
+    return t.arch_state.get(State) orelse &empty_state;
+}
+
+pub fn ctxOf(c: *@import("../trunk.zig").ForwardCtx) *Ctx {
+    return c.arch_ctx.ensure(.mistral5, Ctx);
+}
+
+pub fn ctxOfConst(c: *const @import("../trunk.zig").ForwardCtx) *const Ctx {
+    return c.arch_ctx.get(Ctx) orelse &empty_ctx;
+}
+
+pub fn requestOf(ctx: *const @import("../trunk.zig").ForwardCtx) ?*model_mod.Request {
+    return if (ctx.arch_ctx.get(Ctx)) |c| c.request else null;
+}
+
 pub const State = struct {
     group_sched: @import("../group_spec_policy.zig").GroupSchedState = .{},
     model: ?*model_mod.Model = null,

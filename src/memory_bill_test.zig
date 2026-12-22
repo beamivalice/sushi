@@ -6,15 +6,12 @@ const std = @import("std");
 const memory_bill = @import("memory_bill.zig");
 const model_parse = @import("model_parse.zig");
 const bills_machine = @import("billing/machine.zig");
-const bills_mlx = @import("billing/legacy_mlx.zig");
-const cooler_side = @import("cooler_side.zig");
 const arch_registry = @import("arch/registry.zig");
 const arch_memory_bill = @import("arch/memory_bill.zig");
 const expert_plan = @import("expert_plan.zig");
-const kv_quant = @import("kv_quant.zig");
 const pipeline_manifest = @import("pipeline_manifest.zig");
 const pool_class = @import("tensor/pool_class.zig");
-const server_state = @import("server_state.zig");
+const server_state = @import("runtime_state.zig");
 const expectError = @import("test_expect.zig").expectError;
 
 const testing = std.testing;
@@ -268,20 +265,16 @@ fn createStreamedMoeFixture(allocator: std.mem.Allocator, io: std.Io, dir: std.I
 
 test "memory-bill: arch-owned CLI flags parse and validate through arch/memory_bill hooks" {
     if (comptime @hasField(arch_registry.Tag, "qwen4")) {
-        const ok16 = memory_bill.parseArgs(&.{ "/tmp/pack", "--qwen-gdn", "16", "--qwen-mlx-engine" }).ok;
-        try testing.expectEqual(@as(?bool, false), ok16.arch.per_arch.qwen4.gdn_f32);
-        try testing.expect(ok16.arch.cooler_off.contains(.qwen4));
+        const QwenBillOpts = arch_registry.Mod(.qwen4).memory_bill.OptionState;
+        const qwen_idx = @intFromEnum(arch_registry.Tag.qwen4);
+        const ok16 = memory_bill.parseArgs(&.{ "/tmp/pack", "--qwen-gdn", "16" }).ok;
+        try testing.expectEqual(@as(?bool, false), ok16.arch.per_arch[qwen_idx].get(QwenBillOpts).?.gdn_f32);
 
         const ok32 = memory_bill.parseArgs(&.{ "/tmp/pack", "--qwen-gdn", "32" }).ok;
-        try testing.expectEqual(@as(?bool, true), ok32.arch.per_arch.qwen4.gdn_f32);
-        try testing.expect(!ok32.arch.cooler_off.contains(.qwen4));
+        try testing.expectEqual(@as(?bool, true), ok32.arch.per_arch[qwen_idx].get(QwenBillOpts).?.gdn_f32);
 
         try testing.expectEqual(error.MissingValue, memory_bill.parseArgs(&.{ "/tmp/pack", "--qwen-gdn" }).err.code);
         try testing.expectEqual(error.BadValue, memory_bill.parseArgs(&.{ "/tmp/pack", "--qwen-gdn", "8" }).err.code);
-    }
-    if (comptime @hasField(arch_registry.Tag, "dsv41")) {
-        const ok = memory_bill.parseArgs(&.{ "/tmp/pack", "--ds41-mlx-engine" }).ok;
-        try testing.expect(ok.arch.cooler_off.contains(.dsv41));
     }
 }
 
@@ -587,144 +580,6 @@ test "memory-bill: streamed MoE bills selected scratch and enforces resident vs 
     try testing.expect(r_ssd.expert_stream_scratch_bytes >= expected_workspace + expected_selected + expert_plan.BOUNCE_BYTES);
 }
 
-test "memory-bill: long-context-gated Cooler opt-out path honors max_fits == 0 without bogus --ctx-size 0" {
-    if (comptime !@hasField(arch_registry.Tag, "qwen4")) return error.SkipZigTest;
-    const a = testing.allocator;
-    const io = testing.io;
-    var tmp_mlx = testing.tmpDir(.{});
-    defer tmp_mlx.cleanup();
-    try createStaticLedgerFixture(a, io, tmp_mlx.dir);
-    var mlx_buf: [std.fs.max_path_bytes]u8 = undefined;
-    const mlx_path = mlx_buf[0..try tmp_mlx.dir.realPath(io, &mlx_buf)];
-
-    const mac_big = MachineProfile.fromSynthetic("applegpu_g17d", 256 * GiB, 240 * GiB, 240 * GiB);
-    const opt_out = arch_memory_bill.Options.withCoolerOff("qwen4");
-
-    var r_mlx_ref = try compute(a, io, mlx_path, .{
-        .pack = mlx_path,
-        .arch = opt_out,
-        .vision_flag = false,
-        .prefill_chunk_max = 512,
-        .memory_budget_tenths = 2400,
-    }, mac_big);
-    defer r_mlx_ref.deinit(a);
-    try testing.expectEqual(EngineKind.mlx, r_mlx_ref.engine);
-    try testing.expect(r_mlx_ref.fits);
-
-    // Ceiling just above `model_bill_bytes` + 4 MiB so `max_fits_exact > 0` while MLX admission (`memoryContextAtChunk`) fits 0 tokens.
-    const tight_mlx_ceil = r_mlx_ref.model_bill_bytes + 4 * MiB;
-    const mac_mlx_tight = MachineProfile.fromSynthetic("applegpu_g13c", 32 * GiB, tight_mlx_ceil, null);
-    var r_mlx_zero = try compute(a, io, mlx_path, .{
-        .pack = mlx_path,
-        .arch = opt_out,
-        .vision_flag = false,
-        .prefill_chunk_max = 512,
-        .memory_budget_tenths = 2400,
-    }, mac_mlx_tight);
-    defer r_mlx_zero.deinit(a);
-    try testing.expect(!r_mlx_zero.fits);
-    try testing.expect(r_mlx_zero.refusal_reason != null);
-    try testing.expect(std.mem.indexOf(u8, r_mlx_zero.refusal_reason.?, "--ctx-size 0") == null);
-}
-
-test "memory-bill: converted non-source hybrid MoE fixture falls back cleanly to indexed catalog split" {
-    if (comptime !@hasField(arch_registry.Tag, "mimo2")) return error.SkipZigTest;
-    const a = testing.allocator;
-    const io = testing.io;
-    var tmp = testing.tmpDir(.{});
-    defer tmp.cleanup();
-
-    const cfg =
-        \\{
-        \\  "model_type": "mimo_v2",
-        \\  "num_hidden_layers": 2,
-        \\  "hidden_size": 128,
-        \\  "num_attention_heads": 4,
-        \\  "num_key_value_heads": 2,
-        \\  "head_dim": 32,
-        \\  "v_head_dim": 32,
-        \\  "swa_head_dim": 32,
-        \\  "swa_v_head_dim": 32,
-        \\  "swa_num_attention_heads": 4,
-        \\  "swa_num_key_value_heads": 2,
-        \\  "hybrid_layer_pattern": [0, 1],
-        \\  "moe_layer_freq": [0, 1],
-        \\  "n_routed_experts": 4,
-        \\  "num_experts_per_tok": 2,
-        \\  "moe_intermediate_size": 128,
-        \\  "max_position_embeddings": 8192,
-        \\  "quantization": { "bits": 4, "group_size": 32, "mode": "mxfp4" }
-        \\}
-    ;
-    try tmp.dir.writeFile(io, .{ .sub_path = "config.json", .data = cfg });
-
-    const trunk_bytes: u64 = 16 * MiB;
-    const sw_w: u64 = 4 * 128 * 16 * 4; // U32 [4, 128, 16] = 32 KiB
-    const sw_s: u64 = 4 * 128 * 4;
-    var off: u64 = 0;
-    const off_t1 = off + trunk_bytes;
-    off = off_t1;
-    const off_g1 = off + sw_w;
-    off = off_g1;
-    const off_gs1 = off + sw_s;
-    off = off_gs1;
-    const off_u1 = off + sw_w;
-    off = off_u1;
-    const off_us1 = off + sw_s;
-    off = off_us1;
-    const off_d1 = off + sw_w;
-    off = off_d1;
-    const off_ds1 = off + sw_s;
-    off = off_ds1;
-
-    const hdr = try std.fmt.allocPrint(
-        a,
-        "{{" ++
-            "\"model.embed_tokens.weight\":{{\"dtype\":\"BF16\",\"shape\":[{d}],\"data_offsets\":[0,{d}]}}," ++
-            "\"model.layers.1.mlp.switch_mlp.gate_proj.weight\":{{\"dtype\":\"U32\",\"shape\":[4,128,16],\"data_offsets\":[{d},{d}]}}," ++
-            "\"model.layers.1.mlp.switch_mlp.gate_proj.scales\":{{\"dtype\":\"U8\",\"shape\":[4,128,4],\"data_offsets\":[{d},{d}]}}," ++
-            "\"model.layers.1.mlp.switch_mlp.up_proj.weight\":{{\"dtype\":\"U32\",\"shape\":[4,128,16],\"data_offsets\":[{d},{d}]}}," ++
-            "\"model.layers.1.mlp.switch_mlp.up_proj.scales\":{{\"dtype\":\"U8\",\"shape\":[4,128,4],\"data_offsets\":[{d},{d}]}}," ++
-            "\"model.layers.1.mlp.switch_mlp.down_proj.weight\":{{\"dtype\":\"U32\",\"shape\":[4,128,16],\"data_offsets\":[{d},{d}]}}," ++
-            "\"model.layers.1.mlp.switch_mlp.down_proj.scales\":{{\"dtype\":\"U8\",\"shape\":[4,128,4],\"data_offsets\":[{d},{d}]}}" ++
-            "}}",
-        .{ trunk_bytes / 2, off_t1, off_t1, off_g1, off_g1, off_gs1, off_gs1, off_u1, off_u1, off_us1, off_us1, off_d1, off_d1, off_ds1 },
-    );
-    defer a.free(hdr);
-    try writeSparseSafetensors(io, tmp.dir, "model-00001-of-00001.safetensors", hdr, off);
-
-    const idx =
-        \\{
-        \\  "weight_map": {
-        \\    "model.embed_tokens.weight": "model-00001-of-00001.safetensors",
-        \\    "model.layers.1.mlp.switch_mlp.gate_proj.weight": "model-00001-of-00001.safetensors",
-        \\    "model.layers.1.mlp.switch_mlp.gate_proj.scales": "model-00001-of-00001.safetensors",
-        \\    "model.layers.1.mlp.switch_mlp.up_proj.weight": "model-00001-of-00001.safetensors",
-        \\    "model.layers.1.mlp.switch_mlp.up_proj.scales": "model-00001-of-00001.safetensors",
-        \\    "model.layers.1.mlp.switch_mlp.down_proj.weight": "model-00001-of-00001.safetensors",
-        \\    "model.layers.1.mlp.switch_mlp.down_proj.scales": "model-00001-of-00001.safetensors"
-        \\  }
-        \\}
-    ;
-    try tmp.dir.writeFile(io, .{ .sub_path = "model.safetensors.index.json", .data = idx });
-
-    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
-    const dir_path = path_buf[0..try tmp.dir.realPath(io, &path_buf)];
-    const mac = MachineProfile.fromSynthetic("applegpu_g17d", 256 * GiB, 240 * GiB, 240 * GiB);
-
-    var rep = try compute(a, io, dir_path, .{ .pack = dir_path }, mac);
-    defer rep.deinit(a);
-    try testing.expect(rep.fits);
-    try testing.expect(rep.resident_experts);
-    try testing.expectEqual(trunk_bytes, rep.weights_trunk_bytes);
-
-    // Explicit `--memory-budget-gb` engages the off-ledger streaming solver without touching the live GPU.
-    var rep_stream = try compute(a, io, dir_path, .{ .pack = dir_path, .memory_budget_tenths = 200 }, mac);
-    defer rep_stream.deinit(a);
-    try testing.expect(rep_stream.fits);
-    try testing.expectEqual(trunk_bytes, rep_stream.weights_trunk_bytes);
-}
-
 test "memory-bill: cached envelope auto-discovery skips visionless envelopes for vision loads and page-aligns arenas" {
     if (comptime !@hasField(arch_registry.Tag, "qwen4")) return error.SkipZigTest;
     const a = testing.allocator;
@@ -834,148 +689,14 @@ test "memory-bill: cached envelope auto-discovery skips visionless envelopes for
     try testing.expect(std.mem.indexOf(u8, txt_vis.written(), "covered by shared wide arena") != null);
 }
 
-test "memory-bill: streamed Hy4 fills slabs in place so analytical wide_arena_bytes matches resident at the same chunk" {
-    if (comptime !@hasField(arch_registry.Tag, "hy4flash")) return error.SkipZigTest;
-    const a = testing.allocator;
-    const io = testing.io;
-    var tmp = testing.tmpDir(.{});
-    defer tmp.cleanup();
-
-    const hy4_cfg_json = @import("hy4flash/hy4_config.zig").release_config;
-    try tmp.dir.writeFile(io, .{ .sub_path = "config.json", .data = hy4_cfg_json });
-
-    const trunk_bytes: u64 = 64 * MiB;
-    const vision_bytes: u64 = 16 * MiB;
-    const dfly_bytes: u64 = 8 * MiB;
-    // BF16 fused routed experts for Hy4 release: 41 MoE layers (1..41), 512 experts, moe_inter=1536, latent=1536.
-    // gate_up_proj: [512, 3072, 1536] BF16, down_proj: [512, 1536, 1536] BF16 -> 14,155,776 B/expert.
-    const gu_bytes: u64 = 512 * 3072 * 1536 * 2;
-    const dn_bytes: u64 = 512 * 1536 * 1536 * 2;
-    const per_expert_bytes: u64 = (gu_bytes + dn_bytes) / 512;
-
-    var hdr: std.Io.Writer.Allocating = .init(a);
-    defer hdr.deinit();
-    var idx: std.Io.Writer.Allocating = .init(a);
-    defer idx.deinit();
-
-    var off: u64 = 0;
-    try hdr.writer.writeAll("{");
-    try idx.writer.writeAll("{\"weight_map\":{");
-    try hdr.writer.print("\"model.embed_tokens.weight\":{{\"dtype\":\"BF16\",\"shape\":[{d}],\"data_offsets\":[{d},{d}]}}", .{ trunk_bytes / 2, off, off + trunk_bytes });
-    try idx.writer.writeAll("\"model.embed_tokens.weight\":\"model-00001-of-00001.safetensors\"");
-    off += trunk_bytes;
-    try hdr.writer.print(",\"vit.embeddings.patch_embedding.weight\":{{\"dtype\":\"BF16\",\"shape\":[{d}],\"data_offsets\":[{d},{d}]}}", .{ vision_bytes / 2, off, off + vision_bytes });
-    try idx.writer.writeAll(",\"vit.embeddings.patch_embedding.weight\":\"model-00001-of-00001.safetensors\"");
-    off += vision_bytes;
-    try hdr.writer.print(",\"model.dfly_layers.0.input_layernorm.weight\":{{\"dtype\":\"BF16\",\"shape\":[{d}],\"data_offsets\":[{d},{d}]}}", .{ dfly_bytes / 2, off, off + dfly_bytes });
-    try idx.writer.writeAll(",\"model.dfly_layers.0.input_layernorm.weight\":\"model-00001-of-00001.safetensors\"");
-    off += dfly_bytes;
-    for (1..42) |layer| {
-        try hdr.writer.print(",\"model.layers.{d}.mlp.experts.gate_up_proj\":{{\"dtype\":\"BF16\",\"shape\":[512,3072,1536],\"data_offsets\":[{d},{d}]}}", .{ layer, off, off + gu_bytes });
-        try idx.writer.print(",\"model.layers.{d}.mlp.experts.gate_up_proj\":\"model-00001-of-00001.safetensors\"", .{layer});
-        off += gu_bytes;
-        try hdr.writer.print(",\"model.layers.{d}.mlp.experts.down_proj\":{{\"dtype\":\"BF16\",\"shape\":[512,1536,1536],\"data_offsets\":[{d},{d}]}}", .{ layer, off, off + dn_bytes });
-        try idx.writer.print(",\"model.layers.{d}.mlp.experts.down_proj\":\"model-00001-of-00001.safetensors\"", .{layer});
-        off += dn_bytes;
-    }
-    try hdr.writer.writeAll("}");
-    try idx.writer.writeAll("}}");
-
-    try writeSparseSafetensors(io, tmp.dir, "model-00001-of-00001.safetensors", hdr.written(), off);
-    try tmp.dir.writeFile(io, .{ .sub_path = "model.safetensors.index.json", .data = idx.written() });
-
-    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
-    const dir_path = path_buf[0..try tmp.dir.realPath(io, &path_buf)];
-    const m_ultra = MachineProfile.fromSynthetic("applegpu_g17d", 256 * GiB, 240 * GiB, 240 * GiB);
-
-    // 1. Streamed text-only (--no-vision) at chunk 512: zero expert_fill_peak_bytes so streamed == resident.
-    var r_stream = try compute(a, io, dir_path, .{
-        .pack = dir_path,
-        .ssd_budget_bytes = 20 * GiB,
-        .prefill_chunk_max = 512,
-        .ctx_size = 4096,
-        .vision_flag = false,
-        .mtp_flag = false,
-    }, m_ultra);
-    defer r_stream.deinit(a);
-    try testing.expect(r_stream.fits);
-    try testing.expect(!r_stream.resident_experts);
-    try testing.expect(r_stream.expert_slots_per_layer >= 20);
-    try testing.expectEqual(ArenaSource.analytical_preload_bound, r_stream.arena_source);
-
-    // Compare against the same Hy4 config's resident warmChunkPeakBytes at chunk 512 (zero expert_fill_peak_bytes).
-    var cfg_res = try model_parse.parseConfigText(io, a, "", hy4_cfg_json);
-    defer cfg_res.deinit(a);
-    cooler_side.forTest(&cfg_res, true);
-    const saved_kv = server_state.configured_kv_quant;
-    defer server_state.configured_kv_quant = saved_kv;
-    server_state.configured_kv_quant = kv_quant.KVQuantConfig.engine_default;
-    const expected_wide = bills_mlx.warmChunkPeakBytes(&cfg_res, 8, 512);
-    try testing.expectEqual(expected_wide, r_stream.wide_arena_bytes);
-    try testing.expectEqual(16 * per_expert_bytes + expert_plan.BOUNCE_BYTES, r_stream.expert_stream_scratch_bytes);
-
-    // 2. Streamed with vision=on at chunk 512: analytical wide_arena_bytes honestly covers the D97 vision encode
-    //    arena (~2.74 GiB measured on release at 9,216 patches) and still matches resident with keeps_tower=true.
-    var r_vis = try compute(a, io, dir_path, .{
-        .pack = dir_path,
-        .ssd_budget_bytes = 20 * GiB,
-        .prefill_chunk_max = 512,
-        .ctx_size = 4096,
-        .vision_flag = true,
-        .mtp_flag = false,
-    }, m_ultra);
-    defer r_vis.deinit(a);
-    try testing.expect(r_vis.fits);
-    try testing.expect(r_vis.vision_on);
-    try testing.expectEqual(ArenaSource.analytical_preload_bound, r_vis.arena_source);
-    try testing.expect(r_vis.wide_arena_bytes >= 2_792 * MiB);
-    try testing.expect(r_vis.wide_arena_bytes < 3_100 * MiB);
-    var cfg_res_vis = cfg_res;
-    cfg_res_vis.keeps_tower = true;
-    try testing.expectEqual(bills_mlx.warmChunkPeakBytes(&cfg_res_vis, 8, 512), r_vis.wide_arena_bytes);
-
-    // 3. Streamed Hy4-Flash: `--max-concurrent 2` must survive `applyStreamingPlan` -> `resolveConcurrency`
-    //    (not get clobbered to 1 by stale/null `server_state.max_concurrent_flag`), and `--max-concurrent 4`
-    //    must clamp to 2 (`streamedRowsCap == 2` at ~125 slots/layer), matching live `sushi serve`.
-    const saved_hy4_flag = server_state.max_concurrent_flag;
-    defer server_state.max_concurrent_flag = saved_hy4_flag;
-    server_state.max_concurrent_flag = 1;
-    var r_conc2 = try compute(a, io, dir_path, .{
-        .pack = dir_path,
-        .ssd_budget_bytes = 70 * GiB,
-        .prefill_chunk_max = 512,
-        .ctx_size = 4096,
-        .max_concurrent = 2,
-        .vision_flag = false,
-        .mtp_flag = false,
-    }, m_ultra);
-    defer r_conc2.deinit(a);
-    try testing.expectEqual(@as(u32, 2), r_conc2.max_concurrent);
-    try testing.expectEqual(2 * r_stream.kv_total_bytes, r_conc2.kv_total_bytes);
-
-    var r_clamped = try compute(a, io, dir_path, .{
-        .pack = dir_path,
-        .ssd_budget_bytes = 70 * GiB,
-        .prefill_chunk_max = 512,
-        .ctx_size = 4096,
-        .max_concurrent = 4,
-        .vision_flag = false,
-        .mtp_flag = false,
-    }, m_ultra);
-    defer r_clamped.deinit(a);
-    try testing.expectEqual(@as(u32, 2), r_clamped.max_concurrent);
-    try testing.expectEqual(2 * r_stream.kv_total_bytes, r_clamped.kv_total_bytes);
-    try testing.expectEqual(@as(?u32, 1), server_state.max_concurrent_flag);
-}
-
 test "memory-bill: --max-concurrent resolves via server_state flag, scales host restore points, and restores globals" {
     if (comptime !@hasField(arch_registry.Tag, "qwen4")) return error.SkipZigTest;
     const a = testing.allocator;
     const io = testing.io;
     const m_ultra = MachineProfile.fromSynthetic("applegpu_g17d", 256 * GiB, 240 * GiB, 240 * GiB);
-    const saved_flag = server_state.max_concurrent_flag;
-    defer server_state.max_concurrent_flag = saved_flag;
-    server_state.max_concurrent_flag = 1;
+    const saved_flag = server_state.shared().max_concurrent_flag;
+    defer server_state.shared().max_concurrent_flag = saved_flag;
+    server_state.shared().max_concurrent_flag = 1;
 
     // 1. Resident Cooler Qwen4 (no forced streaming): `--max-concurrent 4` stays 4 and scales `heldPointsBill` 3x
     //    (9 vs 3 held points) without being clobbered by a prior `server_state.max_concurrent_flag = 1`.
@@ -1068,7 +789,7 @@ test "memory-bill: --max-concurrent resolves via server_state flag, scales host 
     }
 
     // Global flag must be restored after compute().
-    try testing.expectEqual(@as(?u32, 1), server_state.max_concurrent_flag);
+    try testing.expectEqual(@as(?u32, 1), server_state.shared().max_concurrent_flag);
 }
 
 test "memory-bill: --prefix-cache-disk off and --prefix-cache-mem drop host restore points and restore globals" {
@@ -1083,11 +804,11 @@ test "memory-bill: --prefix-cache-disk off and --prefix-cache-mem drop host rest
     var path_buf: [std.fs.max_path_bytes]u8 = undefined;
     const dir_path = path_buf[0..try tmp.dir.realPath(io, &path_buf)];
 
-    const saved_disk = server_state.prefix_cache_disk_flag;
-    const saved_mem = server_state.prefix_cache_mem_flag;
+    const saved_disk = server_state.shared().prefix_cache_disk_flag;
+    const saved_mem = server_state.shared().prefix_cache_mem_flag;
     defer {
-        server_state.prefix_cache_disk_flag = saved_disk;
-        server_state.prefix_cache_mem_flag = saved_mem;
+        server_state.shared().prefix_cache_disk_flag = saved_disk;
+        server_state.shared().prefix_cache_mem_flag = saved_mem;
     }
 
     var r_default = try compute(a, io, dir_path, .{ .pack = dir_path, .vision_flag = false }, m_ultra);
@@ -1112,8 +833,8 @@ test "memory-bill: --prefix-cache-disk off and --prefix-cache-mem drop host rest
     defer r_ram_only.deinit(a);
     try testing.expectEqual(@as(u64, 0), r_ram_only.host_restore_points_bytes);
 
-    try testing.expectEqual(saved_disk, server_state.prefix_cache_disk_flag);
-    try testing.expectEqual(saved_mem, server_state.prefix_cache_mem_flag);
+    try testing.expectEqual(saved_disk, server_state.shared().prefix_cache_disk_flag);
+    try testing.expectEqual(saved_mem, server_state.shared().prefix_cache_mem_flag);
 }
 
 test "memory-bill: ambient serverDiskCacheGb and serverRamCacheTenths do not leak into dry-load compute and are restored" {
@@ -1121,8 +842,6 @@ test "memory-bill: ambient serverDiskCacheGb and serverRamCacheTenths do not lea
     const a = testing.allocator;
     const io = testing.io;
     const m_ultra = MachineProfile.fromSynthetic("applegpu_g17d", 256 * GiB, 240 * GiB, 240 * GiB);
-    const m_mlx_tight = MachineProfile.fromSynthetic("applegpu_g13c", 32 * GiB, 4 * GiB, null);
-    const opt_out = arch_memory_bill.Options.withCoolerOff("qwen4");
 
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -1130,34 +849,25 @@ test "memory-bill: ambient serverDiskCacheGb and serverRamCacheTenths do not lea
     var path_buf: [std.fs.max_path_bytes]u8 = undefined;
     const dir_path = path_buf[0..try tmp.dir.realPath(io, &path_buf)];
 
-    const saved_disk_flag = server_state.prefix_cache_disk_flag;
-    const saved_mem_flag = server_state.prefix_cache_mem_flag;
+    const saved_disk_flag = server_state.shared().prefix_cache_disk_flag;
+    const saved_mem_flag = server_state.shared().prefix_cache_mem_flag;
     const saved_srv_disk = server_state.serverDiskCacheGb();
     const saved_srv_mem = server_state.serverRamCacheTenths();
     defer {
-        server_state.prefix_cache_disk_flag = saved_disk_flag;
-        server_state.prefix_cache_mem_flag = saved_mem_flag;
+        server_state.shared().prefix_cache_disk_flag = saved_disk_flag;
+        server_state.shared().prefix_cache_mem_flag = saved_mem_flag;
         server_state.setServerDiskCacheGb(saved_srv_disk);
         server_state.setServerRamCacheTenths(saved_srv_mem);
     }
 
     // Baselines with clean server globals.
-    server_state.prefix_cache_disk_flag = null;
-    server_state.prefix_cache_mem_flag = null;
+    server_state.shared().prefix_cache_disk_flag = null;
+    server_state.shared().prefix_cache_mem_flag = null;
     server_state.setServerDiskCacheGb(null);
     server_state.setServerRamCacheTenths(null);
     var r_clean = try compute(a, io, dir_path, .{ .pack = dir_path, .vision_flag = false }, m_ultra);
     defer r_clean.deinit(a);
     try testing.expect(r_clean.host_restore_points_bytes > 0);
-
-    var r_mlx_clean = try compute(a, io, dir_path, .{
-        .pack = dir_path,
-        .arch = opt_out,
-        .vision_flag = false,
-        .prefill_chunk_max = 512,
-    }, m_mlx_tight);
-    defer r_mlx_clean.deinit(a);
-    try testing.expect(r_mlx_clean.fits);
 
     // 1. Ambient serverDiskCacheGb=0 must NOT leak into default dry-load compute() and must be restored.
     server_state.setServerDiskCacheGb(0);
@@ -1172,17 +882,12 @@ test "memory-bill: ambient serverDiskCacheGb and serverRamCacheTenths do not lea
     // 2. Ambient serverRamCacheTenths=40 (4.0 GiB) must NOT leak into default dry-load compute() and must be restored.
     server_state.setServerDiskCacheGb(null);
     server_state.setServerRamCacheTenths(40);
-    var r_ram_dirty = try compute(a, io, dir_path, .{
-        .pack = dir_path,
-        .arch = opt_out,
-        .vision_flag = false,
-        .prefill_chunk_max = 512,
-    }, m_mlx_tight);
+    var r_ram_dirty = try compute(a, io, dir_path, .{ .pack = dir_path, .vision_flag = false }, m_ultra);
     defer r_ram_dirty.deinit(a);
-    try testing.expectEqual(r_mlx_clean.fits, r_ram_dirty.fits);
-    try testing.expectEqual(r_mlx_clean.effective_context_tokens, r_ram_dirty.effective_context_tokens);
-    try testing.expectEqual(r_mlx_clean.max_fitting_context_tokens, r_ram_dirty.max_fitting_context_tokens);
-    try testing.expectEqual(r_mlx_clean.model_bill_bytes, r_ram_dirty.model_bill_bytes);
+    try testing.expectEqual(r_clean.fits, r_ram_dirty.fits);
+    try testing.expectEqual(r_clean.effective_context_tokens, r_ram_dirty.effective_context_tokens);
+    try testing.expectEqual(r_clean.max_fitting_context_tokens, r_ram_dirty.max_fitting_context_tokens);
+    try testing.expectEqual(r_clean.model_bill_bytes, r_ram_dirty.model_bill_bytes);
     try testing.expectEqual(@as(?u32, null), server_state.serverDiskCacheGb());
     try testing.expectEqual(@as(?u32, 40), server_state.serverRamCacheTenths());
 }
@@ -1268,180 +973,6 @@ test "R5B-02: resident memory-bill with MTP head bills drafter per-request state
     try testing.expectEqual(@as(u32, 4), r_off.max_concurrent);
 }
 
-test "memory-bill: --memory-budget-gb with --max-concurrent > 1 trims expert cache slots so concurrent slots fit at explicit and auto context and under --prefill-chunk-min" {
-    if (comptime !@hasField(arch_registry.Tag, "hy4flash")) return error.SkipZigTest;
-    const a = testing.allocator;
-    const io = testing.io;
-    var tmp = testing.tmpDir(.{});
-    defer tmp.cleanup();
-
-    const cfg_json = @import("hy4flash/hy4_config.zig").release_config;
-    try tmp.dir.writeFile(io, .{ .sub_path = "config.json", .data = cfg_json });
-
-    const trunk_bytes: u64 = 64 * MiB;
-    const vision_bytes: u64 = 16 * MiB;
-    const dfly_bytes: u64 = 8 * MiB;
-    // 41 MoE layers x 512 experts, 14.16 MiB/expert (~580 MiB/slot/layer across 41 layers).
-    const gu_bytes: u64 = 512 * 3072 * 1536 * 2;
-    const dn_bytes: u64 = 512 * 1536 * 1536 * 2;
-
-    var hdr: std.Io.Writer.Allocating = .init(a);
-    defer hdr.deinit();
-    var idx: std.Io.Writer.Allocating = .init(a);
-    defer idx.deinit();
-
-    var off: u64 = 0;
-    try hdr.writer.writeAll("{");
-    try idx.writer.writeAll("{\"weight_map\":{");
-    try hdr.writer.print("\"model.embed_tokens.weight\":{{\"dtype\":\"BF16\",\"shape\":[{d}],\"data_offsets\":[{d},{d}]}}", .{ trunk_bytes / 2, off, off + trunk_bytes });
-    try idx.writer.writeAll("\"model.embed_tokens.weight\":\"model-00001-of-00001.safetensors\"");
-    off += trunk_bytes;
-    try hdr.writer.print(",\"vit.embeddings.patch_embedding.weight\":{{\"dtype\":\"BF16\",\"shape\":[{d}],\"data_offsets\":[{d},{d}]}}", .{ vision_bytes / 2, off, off + vision_bytes });
-    try idx.writer.writeAll(",\"vit.embeddings.patch_embedding.weight\":\"model-00001-of-00001.safetensors\"");
-    off += vision_bytes;
-    try hdr.writer.print(",\"model.dfly_layers.0.input_layernorm.weight\":{{\"dtype\":\"BF16\",\"shape\":[{d}],\"data_offsets\":[{d},{d}]}}", .{ dfly_bytes / 2, off, off + dfly_bytes });
-    try idx.writer.writeAll(",\"model.dfly_layers.0.input_layernorm.weight\":\"model-00001-of-00001.safetensors\"");
-    off += dfly_bytes;
-    for (1..42) |layer| {
-        try hdr.writer.print(",\"model.layers.{d}.mlp.experts.gate_up_proj\":{{\"dtype\":\"BF16\",\"shape\":[512,3072,1536],\"data_offsets\":[{d},{d}]}}", .{ layer, off, off + gu_bytes });
-        try idx.writer.print(",\"model.layers.{d}.mlp.experts.gate_up_proj\":\"model-00001-of-00001.safetensors\"", .{layer});
-        off += gu_bytes;
-        try hdr.writer.print(",\"model.layers.{d}.mlp.experts.down_proj\":{{\"dtype\":\"BF16\",\"shape\":[512,1536,1536],\"data_offsets\":[{d},{d}]}}", .{ layer, off, off + dn_bytes });
-        try idx.writer.print(",\"model.layers.{d}.mlp.experts.down_proj\":\"model-00001-of-00001.safetensors\"", .{layer});
-        off += dn_bytes;
-    }
-    try hdr.writer.writeAll("}");
-    try idx.writer.writeAll("}}");
-
-    try writeSparseSafetensors(io, tmp.dir, "model-00001-of-00001.safetensors", hdr.written(), off);
-    try tmp.dir.writeFile(io, .{ .sub_path = "model.safetensors.index.json", .data = idx.written() });
-
-    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
-    const dir_path = path_buf[0..try tmp.dir.realPath(io, &path_buf)];
-    const m_128 = MachineProfile.fromSynthetic("applegpu_g17s", 128 * GiB, 121 * GiB, 121 * GiB);
-
-    // 1. Explicit --ctx-size 262144 with --memory-budget-gb 108: both 1 slot and 3 slots must FIT, with 3 slots
-    //    trimming routed expert cache slots so total <= 108 GiB.
-    var r1 = try compute(a, io, dir_path, .{
-        .pack = dir_path,
-        .memory_budget_tenths = 1080,
-        .ctx_size = 262_144,
-        .max_concurrent = 1,
-        .vision_flag = false,
-        .mtp_flag = false,
-    }, m_128);
-    defer r1.deinit(a);
-    try testing.expect(r1.fits);
-    try testing.expectEqual(@as(u32, 1), r1.max_concurrent);
-    try testing.expect(!r1.resident_experts);
-
-    var r3 = try compute(a, io, dir_path, .{
-        .pack = dir_path,
-        .memory_budget_tenths = 1080,
-        .ctx_size = 262_144,
-        .max_concurrent = 3,
-        .vision_flag = false,
-        .mtp_flag = false,
-    }, m_128);
-    defer r3.deinit(a);
-    try testing.expect(r3.fits);
-    try testing.expectEqual(@as(u32, 3), r3.max_concurrent);
-    try testing.expect(r3.expert_slots_per_layer < r1.expert_slots_per_layer);
-    try testing.expect(r3.total_need_bytes <= 108 * GiB);
-    try testing.expect(r3.admitted_chunk_rows >= 512);
-    try testing.expectEqual(@as(u32, 262_144), r3.effective_context_tokens);
-
-    // 2. Auto context (--ctx-size omitted) with --memory-budget-gb 108 --max-concurrent 3: also FITS with >= 65536 ctx
-    //    and admits the reserved wide prefill chunk (>= 2048), matching live `chooseLedgerPrefillChunk` (#1156);
-    //    explicit --prefill-chunk-min 512 opts out to bare floor.
-    var r3_auto = try compute(a, io, dir_path, .{
-        .pack = dir_path,
-        .memory_budget_tenths = 1080,
-        .ctx_size = 0,
-        .max_concurrent = 3,
-        .vision_flag = false,
-        .mtp_flag = false,
-    }, m_128);
-    defer r3_auto.deinit(a);
-    try testing.expect(r3_auto.fits);
-    try testing.expectEqual(@as(u32, 3), r3_auto.max_concurrent);
-    try testing.expect(r3_auto.admitted_chunk_rows >= 2048);
-    try testing.expect(r3_auto.effective_context_tokens >= 65_536);
-    try testing.expect(r3_auto.effective_context_tokens <= r3_auto.max_fitting_context_tokens);
-    try testing.expect(r3_auto.total_need_bytes <= 108 * GiB);
-
-    var r3_auto_512 = try compute(a, io, dir_path, .{
-        .pack = dir_path,
-        .memory_budget_tenths = 1080,
-        .ctx_size = 0,
-        .max_concurrent = 3,
-        .prefill_chunk_min = 512,
-        .vision_flag = false,
-        .mtp_flag = false,
-    }, m_128);
-    defer r3_auto_512.deinit(a);
-    try testing.expect(r3_auto_512.fits);
-    try testing.expectEqual(@as(u32, 512), r3_auto_512.admitted_chunk_rows);
-    try testing.expect(r3_auto_512.expert_slots_per_layer > r3_auto.expert_slots_per_layer);
-
-    // 3. Explicit --prefill-chunk-min 2048 vs 512 with --memory-budget-gb 108 --max-concurrent 3:
-    //    explicit --prefill-chunk-min pins the exact pre-load arena floor (2048 trims slots vs explicit 512),
-    //    while unpinned `r3` already reserves a wide streamed chunk (>= 2048) instead of starving to 512 (#1156).
-    try testing.expect(r3.admitted_chunk_rows >= 2048);
-    var r3_512 = try compute(a, io, dir_path, .{
-        .pack = dir_path,
-        .memory_budget_tenths = 1080,
-        .ctx_size = 262_144,
-        .max_concurrent = 3,
-        .prefill_chunk_min = 512,
-        .vision_flag = false,
-        .mtp_flag = false,
-    }, m_128);
-    defer r3_512.deinit(a);
-    try testing.expect(r3_512.fits);
-    var r3_2048 = try compute(a, io, dir_path, .{
-        .pack = dir_path,
-        .memory_budget_tenths = 1080,
-        .ctx_size = 262_144,
-        .max_concurrent = 3,
-        .prefill_chunk_min = 2048,
-        .vision_flag = false,
-        .mtp_flag = false,
-    }, m_128);
-    defer r3_2048.deinit(a);
-    try testing.expect(r3_2048.fits);
-    try testing.expectEqual(@as(u32, 3), r3_2048.max_concurrent);
-    try testing.expectEqual(@as(u32, 2048), r3_2048.admitted_chunk_rows);
-    try testing.expect(r3_2048.expert_slots_per_layer < r3_512.expert_slots_per_layer);
-    try testing.expect(r3_2048.total_need_bytes <= 108 * GiB);
-
-    // 4. Legacy --ssd-budget-gb compatibility: weights stay fixed while 3 concurrent slots fit under machine ceiling.
-    var r3_ssd = try compute(a, io, dir_path, .{
-        .pack = dir_path,
-        .ssd_budget_bytes = 92 * GiB,
-        .ctx_size = 262_144,
-        .max_concurrent = 3,
-        .vision_flag = false,
-        .mtp_flag = false,
-    }, m_128);
-    defer r3_ssd.deinit(a);
-    try testing.expect(r3_ssd.fits);
-    try testing.expectEqual(@as(u32, 3), r3_ssd.max_concurrent);
-
-    // 5. Budget below minimum refuses cleanly and names min_budget_tenths.
-    var r_tiny = try compute(a, io, dir_path, .{
-        .pack = dir_path,
-        .memory_budget_tenths = 20, // 2.0 GiB
-        .ctx_size = 262_144,
-        .max_concurrent = 3,
-        .vision_flag = false,
-        .mtp_flag = false,
-    }, m_128);
-    defer r_tiny.deinit(a);
-    try testing.expect(!r_tiny.fits);
-    try testing.expect(r_tiny.min_budget_tenths != null);
-}
-
 test "memory-bill: static-bill model with serve_defaults.context below window defaults to serve_defaults, admits explicit --ctx-size up to window, and refuses past window" {
     if (comptime !@hasField(arch_registry.Tag, "dsv41")) return error.SkipZigTest;
     const a = testing.allocator;
@@ -1450,7 +981,35 @@ test "memory-bill: static-bill model with serve_defaults.context below window de
     defer tmp.cleanup();
 
     // Release DeepSeek-V4.1 STQ geometry: max_position_embeddings = 1,048,576, serve_defaults.context = 1,000,000.
-    const base_cfg = @import("dsv41/dsv41_config.zig").release_config;
+    // Inline fixture JSON so `memory_bill_test.zig` stays arch-drop isolated (zero `src/dsv41/` imports).
+    const base_cfg =
+        \\{"architectures": ["DeepseekV41ForCausalLM"], "model_type": "deepseek_v41", "dtype": "bfloat16",
+        \\ "bos_token_id": 0, "eos_token_id": 1, "pad_token_id": 2, "image_token_id": 129264,
+        \\ "quantization_config": {"quant_method": "fp8", "activation_scheme": "dynamic", "weight_block_size": [32, 32], "scale_fmt": "ue8m0", "expert_dtype": "fp4"},
+        \\ "text_config": {"model_type": "deepseek_v41_text", "vocab_size": 129280, "hidden_size": 5120,
+        \\  "moe_intermediate_size": 2304, "num_hidden_layers": 40, "num_attention_heads": 64,
+        \\  "num_key_value_heads": 1, "head_dim": 512, "qk_rope_head_dim": 64, "q_lora_rank": 1280,
+        \\  "o_lora_rank": 1024, "o_groups": 8, "hidden_act": "silu", "swiglu_limit": 10.0,
+        \\  "rms_norm_eps": 1e-20, "attention_bias": false, "tie_word_embeddings": false,
+        \\  "max_position_embeddings": 1048576, "rope_theta": 10000,
+        \\  "rope_scaling": {"rope_type": "yarn", "factor": 16, "beta_fast": 32, "beta_slow": 1, "original_max_position_embeddings": 65536},
+        \\  "n_routed_experts": 384, "n_shared_experts": 1, "num_experts_per_tok": 6,
+        \\  "scoring_func": "sqrtsoftplus", "topk_method": "noaux_tc", "norm_topk_prob": true,
+        \\  "routed_scaling_factor": 1.5, "sliding_window": 128,
+        \\  "compress_ratios": [0, 0, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 0, 0, 0],
+        \\  "compress_rope_theta": 160000, "kv_source_layer_ids": [2, 8, 14, 20],
+        \\  "index_source_layer_ids": [2, 8, 14, 20, 24, 28, 32, 36], "index_n_heads": 32, "index_head_dim": 128,
+        \\  "index_topk": 512, "candidate_source_layer_id": 20, "candidate_topk_blocks": 2048, "candidate_block_size": 8,
+        \\  "hc_mult": 4, "hc_sinkhorn_iters": 20, "hc_eps": 1e-06, "engram_layer_ids": [1, 14],
+        \\  "engram_num_embeddings": [384006168, 384016682], "engram_max_ngram_size": 4, "engram_vocab_size": 16000000,
+        \\  "engram_n_heads": 8, "engram_head_dim": 256, "engram_pad_token_id": 2, "engram_compressed_vocab_size": 99092,
+        \\  "num_nextn_predict_layers": 3, "dspark_block_size": 5, "dspark_noise_token_id": 128799,
+        \\  "dspark_target_layer_ids": [37, 38, 39], "dspark_markov_rank": 256, "dspark_n_routed_experts": 128,
+        \\  "dspark_num_experts_per_tok": 3},
+        \\ "vision_config": {"model_type": "deepseek_v41_vision", "num_hidden_layers": 32, "hidden_size": 1024,
+        \\  "num_attention_heads": 16, "intermediate_size": 2816, "patch_size": 14, "rope_theta": 10000, "downsample_ratio": 3,
+        \\  "max_image_tokens": 1024, "min_pixels": 295936, "max_wh_ratio": null}}
+    ;
     const dsv_cfg = try std.fmt.allocPrint(
         a,
         "{{\"expert_quant\":{{\"format\":\"stq\",\"k\":2.5,\"codebook\":\"pair1\",\"window\":16,\"codebook_table\":\"pair1-w16-v1\",\"codebook_digest\":\"c089b4eb\"}}," ++
@@ -1766,73 +1325,6 @@ test "issue #483: memory_bill parseArgs handles --loop before or after pack with
         try testing.expectEqual(@as(?u32, 3), r_d3.ok.loop.depth);
     }
 }
-
-test "memory-bill: explicit --memory-budget-gb gates host-resident table cache extra bytes identically to runtime" {
-    if (comptime !@hasField(arch_registry.Tag, "hy4flash")) return error.SkipZigTest;
-    const a = testing.allocator;
-    const io = testing.io;
-    var tmp = testing.tmpDir(.{});
-    defer tmp.cleanup();
-
-    const cfg_json = @import("hy4flash/hy4_config.zig").release_config;
-    try tmp.dir.writeFile(io, .{ .sub_path = "config.json", .data = cfg_json });
-
-    const trunk_bytes: u64 = 16 * MiB;
-    const bank_bytes: u64 = 512 * 16 * 16 * 2;
-    var hdr: std.Io.Writer.Allocating = .init(a);
-    defer hdr.deinit();
-    var idx: std.Io.Writer.Allocating = .init(a);
-    defer idx.deinit();
-    var off: u64 = 0;
-    try hdr.writer.writeAll("{");
-    try idx.writer.writeAll("{\"weight_map\":{");
-    try hdr.writer.print("\"model.embed_tokens.weight\":{{\"dtype\":\"BF16\",\"shape\":[{d}],\"data_offsets\":[{d},{d}]}}", .{ trunk_bytes / 2, off, off + trunk_bytes });
-    try idx.writer.writeAll("\"model.embed_tokens.weight\":\"model-00001-of-00001.safetensors\"");
-    off += trunk_bytes;
-    for (1..42) |l| {
-        try hdr.writer.print(",\"model.layers.{d}.mlp.experts.gate_up_proj\":{{\"dtype\":\"BF16\",\"shape\":[512,16,16],\"data_offsets\":[{d},{d}]}}", .{ l, off, off + bank_bytes });
-        try idx.writer.print(",\"model.layers.{d}.mlp.experts.gate_up_proj\":\"model-00001-of-00001.safetensors\"", .{l});
-        off += bank_bytes;
-        try hdr.writer.print(",\"model.layers.{d}.mlp.experts.down_proj\":{{\"dtype\":\"BF16\",\"shape\":[512,16,16],\"data_offsets\":[{d},{d}]}}", .{ l, off, off + bank_bytes });
-        try idx.writer.print(",\"model.layers.{d}.mlp.experts.down_proj\":\"model-00001-of-00001.safetensors\"", .{l});
-        off += bank_bytes;
-    }
-    try hdr.writer.writeAll("}");
-    try idx.writer.writeAll("}}");
-    try writeSparseSafetensors(io, tmp.dir, "model-00001-of-00001.safetensors", hdr.written(), off);
-    try tmp.dir.writeFile(io, .{ .sub_path = "model.safetensors.index.json", .data = idx.written() });
-
-    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
-    const dir_path = path_buf[0..try tmp.dir.realPath(io, &path_buf)];
-
-    const m_256 = MachineProfile.fromSynthetic("applegpu_g17s", 256 * GiB, 240 * GiB, 240 * GiB);
-    const m_128 = MachineProfile.fromSynthetic("applegpu_g17s", 128 * GiB, 121 * GiB, 121 * GiB);
-
-    const owners = 4 * @sizeOf(@import("engram_store.zig").RowCache);
-    // Auto bills four 1M caches including their doorkeepers.
-    var r_256_def = try compute(a, io, dir_path, .{ .pack = dir_path, .vision_flag = false, .mtp_flag = false }, m_256);
-    defer r_256_def.deinit(a);
-    try testing.expectEqual(@as(u64, 802 * MiB) + owners, r_256_def.weights_extra_bytes);
-
-    const forced = memory_bill.parseArgs(&.{ dir_path, "--engram-cache-rows", "8M", "--no-vision", "--no-mtp" }).ok;
-    var r_forced = try compute(a, io, dir_path, forced, m_256);
-    defer r_forced.deinit(a);
-    try testing.expectEqual(@as(u64, 6416 * MiB) + owners, r_forced.weights_extra_bytes);
-
-    // 256 GiB with --memory-budget-gb 32 -> tight budget disables RowCache (0 B, matching runtime).
-    var r_256_32 = try compute(a, io, dir_path, .{ .pack = dir_path, .memory_budget_tenths = 320, .vision_flag = false, .mtp_flag = false }, m_256);
-    defer r_256_32.deinit(a);
-    try testing.expectEqual(@as(u64, 0), r_256_32.weights_extra_bytes);
-
-    var r_128_def = try compute(a, io, dir_path, .{ .pack = dir_path, .vision_flag = false, .mtp_flag = false }, m_128);
-    defer r_128_def.deinit(a);
-    try testing.expectEqual(@as(u64, 802 * MiB) + owners, r_128_def.weights_extra_bytes);
-
-    var r_128_108 = try compute(a, io, dir_path, .{ .pack = dir_path, .memory_budget_tenths = 1080, .vision_flag = false, .mtp_flag = false }, m_128);
-    defer r_128_108.deinit(a);
-    try testing.expectEqual(@as(u64, 802 * MiB) + owners, r_128_108.weights_extra_bytes);
-}
-
 test "memory_bill: dual --memory-budget-gb + --weight-budget-gb parse, validate W <= M, and reject duplicate weight flags" {
     const dual = memory_bill.parseArgs(&.{ "/pack", "--memory-budget-gb", "53", "--weight-budget-gb", "42" });
     try testing.expect(dual == .ok);

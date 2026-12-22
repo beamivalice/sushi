@@ -48,7 +48,7 @@ it.
    - a fix branch before it lands. This found the most per hunt: hunt every fix that is not trivial before landing it;
    - a regression hunt over the cycle's own landings, for holes in the fixes themselves;
    - a cross-feature pass over features that were each hunted alone.
-3. **Launch hunters**, each with its own git worktree at the head (`.zig-toolchain` and `lib/mlx*` linked from the main
+3. **Launch hunters**, each with its own git worktree at the head (`.zig-toolchain` linked from the main
    checkout) and its own temp directory.
 4. **Verify each finding** as it arrives (a hunter sends HIGH ones at once). Reproduce it or read it to its cause; a
    hunter's test can be wrong. A timeout counts only once it reproduces alone, with the box otherwise idle.

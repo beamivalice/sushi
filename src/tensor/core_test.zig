@@ -9,6 +9,7 @@ const matmul = @import("matmul.zig");
 const pool_class = @import("pool_class.zig");
 const storage = @import("storage.zig");
 const pass_mod = @import("pass.zig");
+const err_name = @import("../err_name.zig");
 const core = @import("core.zig");
 const expectError = @import("../test_expect.zig").expectError;
 
@@ -368,7 +369,7 @@ test "what is built with the cap lifted stays, and the cap comes back raised by 
     try expectError(error.PoolOverBudget, core.fresh(.uint8, &.{3 * mb}));
 }
 
-test "a tensor handle carries the tag MLX's handles never have" {
+test "a tensor handle carries the engine tag while empty handles do not" {
     const t = std.testing;
     _ = metal.device() catch return error.SkipZigTest;
     const a = try core.fresh(.int32, &.{4});
@@ -376,9 +377,9 @@ test "a tensor handle carries the tag MLX's handles never have" {
     const h = core.handle(a);
     try t.expect(core.isOurs(h));
     try t.expectEqual(a, core.of(h));
-    const real = mlx.mlx_array_new_float(1);
-    defer _ = mlx.mlx_array_free(real);
-    try t.expect(!core.isOurs(real));
+    const scalar = mlx.mlx_array_new_float(1);
+    defer _ = mlx.mlx_array_free(scalar);
+    try t.expect(core.isOurs(scalar));
     try t.expect(!core.isOurs(mlx.mlx_array_new()));
     try t.expect(core.isStream(core.stream()));
 }
@@ -394,26 +395,6 @@ test "host bytes copied in are the tensor's bytes, and a view shares them" {
     try t.expectEqual(@as(u32, 2), a.store.refs);
     try t.expectEqualSlices(u8, std.mem.sliceAsBytes(&data), try core.hostBytes(v));
     try expectError(error.TensorShape, core.fromHost(std.mem.sliceAsBytes(&data), .float32, &.{ 2, 2 }));
-}
-
-fn mlxFloats(vals: []const f32) mlx.mlx_array {
-    return mlx.raw.mlx_array_new_data(vals.ptr, &[_]c_int{@intCast(vals.len)}, 1, .float32);
-}
-
-test "an MLX array imports fresh each time, and its store can still be written in place" {
-    const t = std.testing;
-    try mlx.requireGpu();
-    const a = mlxFloats(&.{ 1, 2, 3, 4 });
-    const before = core.stats();
-    const x = try core.import(a);
-    defer core.release(x);
-    const y = try core.import(a);
-    try t.expect(x.store != y.store);
-    try t.expectEqual(before.imports + 2, core.stats().imports);
-    // Only x's store holds the array now: MLX's own rule lets a write go into it.
-    core.release(y);
-    _ = mlx.raw.mlx_array_free(a);
-    try t.expect(try core.sole(x.store));
 }
 
 /// A test recording: its recorder and, dry, its driver.
@@ -743,7 +724,6 @@ test "arena: a store alive when its narrow execution ends escapes, and a read of
     try (SmallForward{ .n = 8, .out = &out, .kept = &kept }).go();
     try expectError(error.PlanEscape, core.endNarrow());
     try expectError(error.PlanEscape, core.hostRead(kept.?));
-    try expectError(error.PlanEscape, core.lend(kept.?));
     // A write owed from it to a tensor outside the execution is refused, never bound.
     const ops = @import("ops.zig");
     const zeros: [8]f32 = @splat(0);
@@ -1206,74 +1186,24 @@ test "core: resolveAxis and resolveInsertAxis reject out-of-range positive and n
     try expectError(error.TensorShape, core.resolveInsertAxis(std.math.minInt(c_int), 3));
 }
 
-test "core: lendsOnce rejects sliced or strided mapped views and moveToMapped refuses actively lent stores" {
+test "core: moveToMapped moves a pool store onto mapped storage" {
     const t = std.testing;
     try mlx.requireGpu();
-    const ops_mod = @import("ops.zig");
     const page: usize = @max(std.heap.pageSize(), std.heap.page_size_max);
     const noop = struct {
         fn rel(_: ?*anyopaque) callconv(.c) void {}
     }.rel;
-
-    // 1. Mapped tensor: base view lends once, sliced/transposed views do not.
-    const map1 = std.posix.mmap(null, page, .{ .READ = true, .WRITE = true }, .{ .TYPE = .PRIVATE, .ANONYMOUS = true }, -1, 0) catch return error.OutOfMemory;
-    defer std.posix.munmap(map1);
-    const base = try core.wrapMapped(map1.ptr, .float32, &.{ 4, 4 }, null, noop);
-    defer core.release(base);
-    try t.expect(storage.lendsOnce(base));
-
-    const sliced = try ops_mod.slice(base, &.{ 1, 0 }, &.{ 4, 4 }, &.{ 1, 1 });
-    defer core.release(sliced);
-    try t.expect(sliced.offset != 0);
-    try t.expect(!storage.lendsOnce(sliced));
-
-    const trans = try ops_mod.transpose(base, &.{ 1, 0 });
-    defer core.release(trans);
-    try t.expect(!trans.rowContiguous());
-    try t.expect(!storage.lendsOnce(trans));
-
-    // 2. moveToMapped must refuse a pool store currently lent to MLX, and succeed once MLX drops the lend.
     const map2 = std.posix.mmap(null, page, .{ .READ = true, .WRITE = true }, .{ .TYPE = .PRIVATE, .ANONYMOUS = true }, -1, 0) catch return error.OutOfMemory;
     defer std.posix.munmap(map2);
     const vals = [_]f32{ 1, 2, 3, 4 };
     const pooled = try core.fromHost(std.mem.sliceAsBytes(&vals), .float32, &.{4});
     defer core.release(pooled);
-    const lent = try core.lend(pooled);
-    var holder = mlx.raw.mlx_array_new();
-    try mlx.check(mlx.raw.mlx_array_set(&holder, lent));
-    try expectError(error.TensorUnsupported, core.moveToMapped(pooled, map2.ptr, map2.len, null, noop));
-    _ = mlx.raw.mlx_array_free(holder);
-    // Drop the tensor's own cached twin too so the store's lent count reaches zero.
-    _ = mlx.raw.mlx_array_free(pooled.twin);
-    pooled.twin = .{};
     try core.moveToMapped(pooled, map2.ptr, map2.len, null, noop);
     try t.expectEqual(core.Store.Origin.mapped, std.meta.activeTag(pooled.store.origin));
     try t.expectEqualSlices(f32, &vals, @alignCast(std.mem.bytesAsSlice(f32, try core.hostBytes(pooled))));
 }
 
-test "core: sole drains lend_queue after MLX drops a lent twin" {
-    const t = std.testing;
-    try mlx.requireGpu();
-    const vals = [_]f32{ 1, 2, 3, 4 };
-    const pooled = try core.fromHost(std.mem.sliceAsBytes(&vals), .float32, &.{4});
-    defer core.release(pooled);
-    try t.expect(try core.sole(pooled.store));
-
-    const lent = try core.lend(pooled);
-    {
-        var holder = mlx.raw.mlx_array_new();
-        defer _ = mlx.raw.mlx_array_free(holder);
-        try mlx.check(mlx.raw.mlx_array_set(&holder, lent));
-        try t.expect(!(try core.sole(pooled.store)));
-    }
-    // Dropping both MLX handles queues the store return on `lend_queue` (refs stays 2 until drained).
-    _ = mlx.raw.mlx_array_free(pooled.twin);
-    pooled.twin = .{};
-    // `core.sole` must drain `lend_queue` and observe `refs == 1` immediately without an explicit trim/sync.
-    try t.expect(try core.sole(pooled.store));
-}
-
-test "core: MappedSlab refcounting, wrapMappedSlice bounds/overflow, moveToMappedSlice PR154 guards, and offset lend" {
+test "core: MappedSlab refcounting, wrapMappedSlice bounds/overflow, and moveToMappedSlice PR154 guards" {
     const t = std.testing;
     try mlx.requireGpu();
     const ops_mod = @import("ops.zig");
@@ -1324,28 +1254,14 @@ test "core: MappedSlab refcounting, wrapMappedSlice bounds/overflow, moveToMappe
         core.release(dead);
         try expectError(error.TensorUnsupported, core.moveToMappedSlice(dead, slab, 0, true));
 
-        // Lent pool store refused until MLX drops all holds and twin is cleared.
+        // Pool store moves cleanly onto a sub-allocated slab offset.
         const vals = [_]f32{ 10, 20, 30, 40 };
         const pooled = try core.fromHost(std.mem.sliceAsBytes(&vals), .float32, &.{4});
         var pooled_held = true;
         defer if (pooled_held) core.release(pooled);
-        const lent = try core.lend(pooled);
-        var holder = mlx.raw.mlx_array_new();
-        try mlx.check(mlx.raw.mlx_array_set(&holder, lent));
-        try expectError(error.TensorUnsupported, core.moveToMappedSlice(pooled, slab, 256, true));
-        _ = mlx.raw.mlx_array_free(holder);
-        _ = mlx.raw.mlx_array_free(pooled.twin);
-        pooled.twin = .{};
         try core.moveToMappedSlice(pooled, slab, 256, true);
         try t.expectEqual(@as(usize, 256), pooled.store.at);
         try t.expectEqualSlices(f32, &vals, @alignCast(std.mem.bytesAsSlice(f32, try core.hostRead(pooled))));
-
-        // Lending a sub-allocated slab tensor at non-zero Store.at works cleanly.
-        try t.expect(storage.lendsOnce(pooled));
-        const slab_lent = try core.lend(pooled);
-        try mlx.check(mlx.raw.mlx_array_eval(slab_lent));
-        try t.expectEqualSlices(f32, &vals, mlx.mlx_array_data_float32(slab_lent).?[0..4]);
-        _ = mlx.raw.mlx_array_free(slab_lent);
 
         // already_synced = true must STILL sync if a GPU op produced the tensor after caller's last sync.
         const produced = try ops_mod.unary(.negative, pooled);
@@ -1646,7 +1562,7 @@ test "suspend/resume: mid-wide execution with live scratch and host-ring tensors
             const saved = try core.suspendExecution();
             defer core.resumeExecution(saved);
             try t.expect(core.isSuspended());
-            try t.expectEqual(plan.Mode.off, plan.session.mode);
+            try t.expectEqual(plan.Mode.off, plan.current().mode);
 
             // Run 5 hosted narrow executions on `na_b`, cycling host-ring replicas multiple times.
             for (0..5) |_| {
@@ -1664,7 +1580,7 @@ test "suspend/resume: mid-wide execution with live scratch and host-ring tensors
         }
 
         try t.expect(!core.isSuspended());
-        try t.expectEqual(plan.Mode.wide, plan.session.mode);
+        try t.expectEqual(plan.Mode.wide, plan.current().mode);
         // Resume wide execution: allocate more host + scratch tensors and read back final result.
         const w_host2 = try core.fromHost(std.mem.sliceAsBytes(&vals_a2), .float32, &.{8});
         defer core.release(w_host2);
@@ -2026,9 +1942,10 @@ test "submitForRdma protects D97 arena scratch reuse, hostRead, and host-ring wr
         src: [*]const u8 = undefined,
         dst: [*]u8 = undefined,
         len: usize = 0,
-        fn wait(ptr: *anyopaque, seq: u64) core.Error!void {
+        fn wait(ptr: *anyopaque, seq: u64) err_name.Result(void) {
             const c: *@This() = @ptrCast(@alignCast(ptr));
             while (c.done.load(.acquire) < seq) std.atomic.spinLoopHint();
+            return .of({});
         }
     };
     var ctx: Ctx = .{ .gpu_ptr = gpu_ptr, .rdma_ptr = rdma_ptr };
@@ -2136,9 +2053,10 @@ test "evict and poolStore(for_host) wait for rdma_done_buf even when gpu_waited_
 
     const Ctx = struct {
         done: std.atomic.Value(u64) = .init(0),
-        fn wait(ptr: *anyopaque, seq: u64) core.Error!void {
+        fn wait(ptr: *anyopaque, seq: u64) err_name.Result(void) {
             const c: *@This() = @ptrCast(@alignCast(ptr));
             while (c.done.load(.acquire) < seq) std.atomic.spinLoopHint();
+            return .of({});
         }
     };
     var ctx: Ctx = .{};
@@ -2228,9 +2146,10 @@ test "cross-region beginNarrow -> leaveNarrow -> beginNarrow protects rdma_pendi
 
     const Ctx = struct {
         done: std.atomic.Value(u64) = .init(0),
-        fn wait(ptr: *anyopaque, seq: u64) core.Error!void {
+        fn wait(ptr: *anyopaque, seq: u64) err_name.Result(void) {
             const c: *@This() = @ptrCast(@alignCast(ptr));
             while (c.done.load(.acquire) < seq) std.atomic.spinLoopHint();
+            return .of({});
         }
     };
     var ctx: Ctx = .{};
@@ -2324,10 +2243,11 @@ test "a reformed TP queue reuses narrow rings, pool buffers and live tensors wit
     const Queue = struct {
         done: std.atomic.Value(u64),
         last_wait: u64 = 0,
-        fn wait(ctx: *anyopaque, seq: u64) core.Error!void {
+        fn wait(ctx: *anyopaque, seq: u64) err_name.Result(void) {
             const q: *@This() = @ptrCast(@alignCast(ctx));
             q.last_wait = seq;
-            if (seq > q.done.load(.acquire)) return error.MetalCommand;
+            if (seq > q.done.load(.acquire)) return .fail(error.MetalCommand);
+            return .of({});
         }
     };
     var first: Queue = .{ .done = .init(500) };
@@ -2441,10 +2361,12 @@ test "hostRead and waitWritten flush an open signal pass held by rdma_cb_stride 
     const Ctx = struct {
         waited: u64 = 0,
         pass_closed_when_waited: bool = false,
-        fn waitFn(ctx_p: *anyopaque, seq: u64) core.Error!void {
+        fn waitFn(ctx_p: *anyopaque, seq: u64) err_name.Result(void) {
             const c: *@This() = @ptrCast(@alignCast(ctx_p));
-            c.pass_closed_when_waited = (try core.test_hooks.getState()).sched.pass == null;
+            const st = core.test_hooks.getState() catch |e| return .fail(e);
+            c.pass_closed_when_waited = st.sched.pass == null;
             c.waited = seq;
+            return .of({});
         }
     };
     var ctx = Ctx{};
@@ -2668,19 +2590,19 @@ test "abortNarrow and abortWide with no active arena preserve an active recordin
     try mlx.requireGpu();
     try core.sync();
 
-    // 1. Active dry recording: abortNarrow()/abortWide() with no active arena must leave plan.session intact.
+    // 1. Active dry recording: abortNarrow()/abortWide() with no active arena must leave plan.current().* intact.
     {
         var r: TestRecording = undefined;
         try r.begin(.zeros);
         defer r.deinit();
         defer core.endRecording() catch {};
         try t.expect(core.dryOn());
-        try t.expectEqual(plan.Mode.dry, plan.session.mode);
+        try t.expectEqual(plan.Mode.dry, plan.current().mode);
         core.abortNarrow();
         core.abortWide();
         try t.expect(core.dryOn());
-        try t.expectEqual(plan.Mode.dry, plan.session.mode);
-        try t.expect(plan.session.recorder != null);
+        try t.expectEqual(plan.Mode.dry, plan.current().mode);
+        try t.expect(plan.current().recorder != null);
     }
 
     // 2. Armed `into` outside an arena: abortNarrow()/abortWide() must keep `into` armed.
@@ -2861,7 +2783,9 @@ test "M-25 RdmaState.doneCached and fence epoch rollover stay monotonic past 2^3
     var epoch_base = std.atomic.Value(u64).init(pre_epoch);
 
     const Ctx = struct {
-        fn waitFn(_: *anyopaque, _: u64) core.Error!void {}
+        fn waitFn(_: *anyopaque, _: u64) err_name.Result(void) {
+            return .of({});
+        }
     };
     var ctx: Ctx = .{};
     const rs: core.RdmaSync = .{
@@ -2987,7 +2911,9 @@ test "pass.zig encodes waitForFence before replay/encodeSignal across normal & R
     const gpu_ptr: *std.atomic.Value(u32) = @ptrCast(@alignCast(gbuf.bytes().ptr));
     const rdma_ptr: *std.atomic.Value(u32) = @ptrCast(@alignCast(rbuf.bytes().ptr));
     const Ctx = struct {
-        fn waitFn(_: *anyopaque, _: u64) core.Error!void {}
+        fn waitFn(_: *anyopaque, _: u64) err_name.Result(void) {
+            return .of({});
+        }
     };
     var ctx: Ctx = .{};
     core.setRdmaSync(.{
@@ -3080,15 +3006,16 @@ test "drainRetired defers mapped aliases with pending RDMA under rdma_cb_stride 
         rdma_ptr: *std.atomic.Value(u32),
         wait_calls: usize = 0,
         called_with_open_pass: bool = false,
-        fn waitFn(ptr: *anyopaque, seq: u64) core.Error!void {
+        fn waitFn(ptr: *anyopaque, seq: u64) err_name.Result(void) {
             const c: *@This() = @ptrCast(@alignCast(ptr));
             c.wait_calls += 1;
-            const st = try core.test_hooks.getState();
+            const st = core.test_hooks.getState() catch |e| return .fail(e);
             if (st.sched.pass != null) {
                 c.called_with_open_pass = true;
-                return error.MetalCommand;
+                return .fail(error.MetalCommand);
             }
             c.rdma_ptr.store(@truncate(seq), .release);
+            return .of({});
         }
     };
     var ctx: Ctx = .{ .rdma_ptr = rdma_ptr };
@@ -3194,12 +3121,13 @@ test "GuardCheck.handOut commits open RDMA pass before wait_fn under rdma_cb_str
         rdma_ptr: *std.atomic.Value(u32),
         wait_calls: usize = 0,
         pass_closed_when_waited: bool = false,
-        fn waitFn(ptr: *anyopaque, seq: u64) core.Error!void {
+        fn waitFn(ptr: *anyopaque, seq: u64) err_name.Result(void) {
             const c: *@This() = @ptrCast(@alignCast(ptr));
             c.wait_calls += 1;
-            const st = try core.test_hooks.getState();
+            const st = core.test_hooks.getState() catch |e| return .fail(e);
             c.pass_closed_when_waited = st.sched.pass == null and st.sched.rdma.pass_rdma_ops == 0;
             c.rdma_ptr.store(@truncate(seq), .release);
+            return .of({});
         }
     };
     var ctx: Ctx = .{ .rdma_ptr = rdma_ptr };
@@ -3278,7 +3206,9 @@ test "discardOpenPass advances RDMA fences and restores gpu_waited_rdma after fl
     var epoch_base = std.atomic.Value(u64).init(100);
 
     const Ctx = struct {
-        fn waitFn(_: *anyopaque, _: u64) core.Error!void {}
+        fn waitFn(_: *anyopaque, _: u64) err_name.Result(void) {
+            return .of({});
+        }
     };
     var ctx: Ctx = .{};
     core.setRdmaSync(.{
@@ -3408,15 +3338,16 @@ test "Pool.trimTo waits on minimum in-flight RDMA op for free buffers instead of
         last_wait_seq: u64 = 0,
         wait_calls: usize = 0,
         pass_closed_when_waited: bool = true,
-        fn waitFn(ptr: *anyopaque, seq: u64) core.Error!void {
+        fn waitFn(ptr: *anyopaque, seq: u64) err_name.Result(void) {
             const c: *@This() = @ptrCast(@alignCast(ptr));
             c.wait_calls += 1;
             c.last_wait_seq = seq;
-            const st = try core.test_hooks.getState();
+            const st = core.test_hooks.getState() catch |e| return .fail(e);
             c.pass_closed_when_waited = st.sched.pass == null and st.sched.rdma.pass_rdma_ops == 0;
             const cur = c.rdma_ptr.load(.acquire);
             const next: u32 = @truncate(seq);
             if (next > cur) c.rdma_ptr.store(next, .release);
+            return .of({});
         }
     };
     var ctx: Ctx = .{ .rdma_ptr = rdma_ptr };
@@ -3532,12 +3463,13 @@ test "Pool.poisonHandOut commits open RDMA pass before wait_fn under rdma_cb_str
         rdma_ptr: *std.atomic.Value(u32),
         wait_calls: usize = 0,
         pass_closed_when_waited: bool = false,
-        fn waitFn(ptr: *anyopaque, seq: u64) core.Error!void {
+        fn waitFn(ptr: *anyopaque, seq: u64) err_name.Result(void) {
             const c: *@This() = @ptrCast(@alignCast(ptr));
             c.wait_calls += 1;
-            const st = try core.test_hooks.getState();
+            const st = core.test_hooks.getState() catch |e| return .fail(e);
             c.pass_closed_when_waited = st.sched.pass == null and st.sched.rdma.pass_rdma_ops == 0;
             c.rdma_ptr.store(@truncate(seq), .release);
+            return .of({});
         }
     };
     var ctx: Ctx = .{ .rdma_ptr = rdma_ptr };
@@ -3608,10 +3540,11 @@ test "RDMA coherent staging ring copies aligned and odd-tail GPU writes and fenc
     const Ctx = struct {
         rdma_ptr: *std.atomic.Value(u32),
         done_seq: *std.atomic.Value(u64),
-        fn waitFn(ptr: *anyopaque, seq: u64) core.Error!void {
+        fn waitFn(ptr: *anyopaque, seq: u64) err_name.Result(void) {
             const c: *@This() = @ptrCast(@alignCast(ptr));
             c.rdma_ptr.store(@truncate(seq), .release);
             c.done_seq.store(seq, .release);
+            return .of({});
         }
     };
     var ctx: Ctx = .{ .rdma_ptr = rdma_ptr, .done_seq = &done_seq };
@@ -3737,10 +3670,11 @@ test "RDMA staged submit of a chained collective source fences the prior RDMA wr
     const Ctx = struct {
         rdma_ptr: *std.atomic.Value(u32),
         done_seq: *std.atomic.Value(u64),
-        fn waitFn(ptr: *anyopaque, seq: u64) core.Error!void {
+        fn waitFn(ptr: *anyopaque, seq: u64) err_name.Result(void) {
             const c: *@This() = @ptrCast(@alignCast(ptr));
             c.rdma_ptr.store(@truncate(seq), .release);
             c.done_seq.store(seq, .release);
+            return .of({});
         }
     };
     var ctx: Ctx = .{ .rdma_ptr = rdma_ptr, .done_seq = &done_seq };
@@ -3969,23 +3903,23 @@ test "SideCache.put refuses arena-active modes so D97 arena stores never escape 
     var cache: exl3.side_cache.SideCache(u32, 2) = .{};
     defer cache.deinit();
 
-    const prev = plan.session;
-    defer plan.session = prev;
+    const prev = plan.current().*;
+    defer plan.current().* = prev;
 
     try t.expect(!core.planActive());
     try t.expect(!core.arenaActive());
 
     for ([_]plan.Mode{ .dry, .narrow, .wide }) |m| {
-        plan.session = .{ .mode = m };
+        plan.current().* = .{ .mode = m };
         try t.expect(core.planActive());
         try t.expectEqual(m != .dry, core.arenaActive());
         try expectError(error.CacheFillDry, cache.put(0, 7, mlx.mlx_array_new_int(7)));
     }
-    plan.session = .{ .mode = .real };
+    plan.current().* = .{ .mode = .real };
     try t.expect(core.planActive());
     try t.expect(!core.arenaActive());
 
-    plan.session = .{ .mode = .off };
+    plan.current().* = .{ .mode = .off };
     const kept = try cache.put(0, 7, mlx.mlx_array_new_int(7));
     try t.expect(kept.ctx != null);
     try t.expectEqual(kept.ctx, cache.get(0, 7).?.ctx);
@@ -4149,7 +4083,7 @@ test "core: wrapMappedAliasedFillable borrows bound arena tail MTLBuffer without
     try t.expectEqual(aliased_before, core.aliasedMappedTotal());
 }
 
-test "core: tail-borrowed store handles MLX lend drain on idle sync, misaligned ptr rejection, discardOpenPass, touch, and unbind-before-return-lease" {
+test "core: tail-borrowed store handles misaligned ptr rejection, discardOpenPass, touch, and unbind-before-return-lease" {
     const t = std.testing;
     try mlx.requireGpu();
     const ops = @import("ops.zig");
@@ -4194,7 +4128,7 @@ test "core: tail-borrowed store handles MLX lend drain on idle sync, misaligned 
         try t.expectEqual(@as(u32, 0), ar.tail_borrows);
     }
 
-    // 2. MLX lend -> twinGone -> lend_queue -> core.release -> idle core.sync() must drain lend_queue & release tail_borrows.
+    // 2. Tail-borrowed store keeps residency live via core.touch() and releases borrow on idle sync.
     const f0: [*]f32 = @ptrCast(@alignCast(tail.ptr));
     for (0..16) |i| f0[i] = @floatFromInt(i + 1);
     var rel_lend: Rel = .{};
@@ -4208,19 +4142,6 @@ test "core: tail-borrowed store handles MLX lend drain on idle sync, misaligned 
         try t.expectEqual(touches0 + 1, metal.touchesCount());
     }
 
-    const gpu = mlx.gpuStream();
-    defer _ = mlx.mlx_stream_free(gpu);
-    {
-        const lent_arr = try core.lend(t_lend);
-        defer _ = mlx.raw.mlx_array_free(lent_arr);
-        var out = mlx.raw.mlx_array_new();
-        defer _ = mlx.raw.mlx_array_free(out);
-        try mlx.check(mlx.mlx_add(&out, lent_arr, lent_arr, gpu));
-        try mlx.check(mlx.mlx_array_eval(out));
-        _ = mlx.mlx_synchronize(gpu);
-    }
-    _ = mlx.mlx_synchronize(gpu);
-    // Cooler is idle (`upto <= done`): releasing `t_lend` leaves refs==1 until lend_queue drains.
     core.release(t_lend);
     try core.sync();
     try t.expectEqual(@as(u32, 1), rel_lend.count.load(.acquire));

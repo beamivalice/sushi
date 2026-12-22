@@ -132,11 +132,11 @@ test "cooler contract: a Cooler load refused at a pool buffer where its cleanup 
                 try counted.prepare(C, dir, true);
                 check_serve = !(@import("arch/config.zig").isOf(&counted.config, "dsv41") and counted.config.expert_tile_order == .pair_major);
                 if (check_serve) {
-                    shared.root_hook = tmp.dir;
+                    shared.shared().root_hook = tmp.dir;
                     mlx.engine.pipeline_registry.resetForTest();
                 }
                 defer if (check_serve) {
-                    shared.root_hook = null;
+                    shared.shared().root_hook = null;
                     shared.forget();
                 };
                 const c0 = mlx.engine.fault.count();
@@ -278,8 +278,8 @@ test "cooler contract: a Cooler load failed at the first checked MLX call of any
                     } else if (phase == .serve) {
                         have_manifest = try ManifestCache.seed(dir, tmp.dir);
                         if (!have_manifest) {
-                            shared.root_hook = tmp.dir;
-                            defer shared.root_hook = null;
+                            shared.shared().root_hook = tmp.dir;
+                            defer shared.shared().root_hook = null;
                             defer shared.forget();
                             mlx.engine.pipeline_registry.resetForTest();
                             var warm: Load = undefined;
@@ -306,11 +306,11 @@ test "cooler contract: a Cooler load failed at the first checked MLX call of any
                     };
                     const points = blk: {
                         if (phase == .serve and have_manifest) {
-                            shared.root_hook = tmp.dir;
+                            shared.shared().root_hook = tmp.dir;
                             mlx.engine.pipeline_registry.resetForTest();
                         }
                         defer if (phase == .serve and have_manifest) {
-                            shared.root_hook = null;
+                            shared.shared().root_hook = null;
                             shared.forget();
                         };
                         mlx.fault.sites = .{ .from = .root, .frames = load_sweep_frames.get(phase), .lasts = phase == .load };

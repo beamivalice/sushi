@@ -78,7 +78,6 @@ test "DiskTier: an ssm/spec-only append bills the SPEC sidecar's byte delta" {
         &tokens,
         false,
         null,
-        null,
         .{ .entries = mtp.entries, .step = mtp.step, .config = mtp.config, .base_pos = 0 },
         s,
     );
@@ -352,7 +351,6 @@ test "DiskTier: a manifest scalar that does not fit its field drops the record, 
         &tokens,
         false,
         null,
-        null,
         .{ .entries = mtp.entries, .step = mtp.step, .config = mtp.config, .base_pos = 0 },
         s,
     );
@@ -479,19 +477,19 @@ test "DiskTier write counters: a cold persist counts its kinds, an exact reuse a
     var cache = try KVCache.init(testing.allocator, 2);
     defer cache.deinit();
     try fillCache(&cache, s, 2, 600, 8, 0.0, .float32);
-    var dfl = try KVCache.init(testing.allocator, 2);
-    defer dfl.deinit();
-    try fillCache(&dfl, s, 2, 600, 8, 3.5, .float32);
+    var mtp = try KVCache.init(testing.allocator, 2);
+    defer mtp.deinit();
+    try fillCache(&mtp, s, 2, 600, 8, 3.5, .float32);
     var tokens: [800]u32 = undefined;
     for (&tokens, 0..) |*t, i| t.* = @intCast(i + 7);
-    const dflash: SpecCommit = .{ .entries = dfl.entries, .step = dfl.step, .config = dfl.config, .base_pos = 0 };
+    const mtp_spec: SpecCommit = .{ .entries = mtp.entries, .step = mtp.step, .config = mtp.config, .base_pos = 0 };
 
     var tier = try DiskTier.init(testing.allocator, io, base, "fp-wcount", 0, 128);
     defer tier.deinit();
     tier.enableBackgroundWriter();
     const phys0 = appendedOf(&tier);
     const start = tier.stats.snapshot().totalStored();
-    try testing.expectEqual(PersistOutcome.persisted, try tier.appendCommitWithSpec(cache.entries, cache.step, cache.config, tokens[0..600], false, null, dflash, null, s));
+    try testing.expectEqual(PersistOutcome.persisted, try tier.appendCommitWithSpec(cache.entries, cache.step, cache.config, tokens[0..600], false, null, mtp_spec, s));
     tier.drainWriter();
 
     const meta_path = try std.fmt.allocPrint(testing.allocator, "{s}/e{d}/meta.json", .{ tier.root, tier.entries.items[0].id });
@@ -509,7 +507,7 @@ test "DiskTier write counters: a cold persist counts its kinds, an exact reuse a
     try testing.expectEqual(@as(u64, 0), cold.failed);
 
     // The same commit again persists nothing.
-    try testing.expectEqual(PersistOutcome.persisted, try tier.appendCommitWithSpec(cache.entries, cache.step, cache.config, tokens[0..600], false, null, dflash, null, s));
+    try testing.expectEqual(PersistOutcome.persisted, try tier.appendCommitWithSpec(cache.entries, cache.step, cache.config, tokens[0..600], false, null, mtp_spec, s));
     tier.drainWriter();
     try testing.expectEqual(cold, tier.stats.snapshot());
 
@@ -546,7 +544,7 @@ test "DiskTier write counters: a spec sidecar replaced by an extension counts it
     var tier = try DiskTier.init(testing.allocator, io, base, "fp-wspec", 0, 128);
     defer tier.deinit();
     const first: SpecCommit = .{ .entries = mtp.entries, .step = mtp.step, .config = mtp.config, .base_pos = 0 };
-    _ = try tier.appendCommitWithSpec(cache.entries, cache.step, cache.config, tokens[0..600], false, null, null, first, s);
+    _ = try tier.appendCommitWithSpec(cache.entries, cache.step, cache.config, tokens[0..600], false, null,  first, s);
     const spec_one = tier.entries.items[0].spec_bytes;
     try testing.expect(spec_one > 0);
     try testing.expectEqual(spec_one, wroteKind(&tier, .spec));
@@ -554,7 +552,7 @@ test "DiskTier write counters: a spec sidecar replaced by an extension counts it
     try fillCache(&cache, s, 2, 200, 8, 600.0, .float32);
     try fillCache(&mtp, s, 1, 200, 8, 9.5 + 590 * 8, .float32);
     const second: SpecCommit = .{ .entries = mtp.entries, .step = mtp.step, .config = mtp.config, .base_pos = 0 };
-    _ = try tier.appendCommitWithSpec(cache.entries, cache.step, cache.config, &tokens, false, null, null, second, s);
+    _ = try tier.appendCommitWithSpec(cache.entries, cache.step, cache.config, &tokens, false, null,  second, s);
     const spec_two = tier.entries.items[0].spec_bytes;
     try testing.expect(spec_two > spec_one);
     try testing.expectEqual(spec_one + spec_two, wroteKind(&tier, .spec));
@@ -597,25 +595,20 @@ test "DiskTier row groups: a spec sidecar rewritten with more rows stores only t
         var mtp = try KVCache.init(testing.allocator, 1);
         defer mtp.deinit();
         try fillCache(&mtp, s, 1, 590, 8, 9.5, .float32);
-        var dfl = try KVCache.init(testing.allocator, 2);
-        defer dfl.deinit();
-        try fillCache(&dfl, s, 2, 500, 8, 3.5, .float32);
         var tokens: [800]u32 = undefined;
         for (&tokens, 0..) |*t, i| t.* = @intCast(i + 7);
-        _ = try tier.appendCommitWithSpec(cache.entries, cache.step, cache.config, tokens[0..600], false, null, specOf(&dfl, 100), specOf(&mtp, 0), s);
+        _ = try tier.appendCommitWithSpec(cache.entries, cache.step, cache.config, tokens[0..600], false, null, specOf(&mtp, 0), s);
         tier.drainWriter();
         const before = storedData(&tier, .spec);
 
         try fillCache(&cache, s, 2, 200, 8, 600.0 * 8, .float32);
         try fillCache(&mtp, s, 1, 200, 8, 9.5 + 590 * 8, .float32);
-        try fillCache(&dfl, s, 2, 200, 8, 3.5 + 500 * 8, .float32);
-        _ = try tier.appendCommitWithSpec(cache.entries, cache.step, cache.config, &tokens, false, null, specOf(&dfl, 100), specOf(&mtp, 0), s);
+        _ = try tier.appendCommitWithSpec(cache.entries, cache.step, cache.config, &tokens, false, null, specOf(&mtp, 0), s);
         tier.drainWriter();
         const e = &tier.entries.items[0];
         try testing.expectEqual(@as(u32, 790), e.spec_mtp.?.step);
-        // MTP positions [0, 512) were whole groups of the old sidecar; DFlash positions [100, 512) were too, or the same
-        // rows of its first group.
-        const kept = 512 * cacheRowBytes(&mtp) + 412 * cacheRowBytes(&dfl);
+        // MTP positions [0, 512) were whole groups of the old sidecar.
+        const kept = 512 * cacheRowBytes(&mtp);
         try testing.expectEqual(e.spec_bytes - kept, storedData(&tier, .spec) - before);
         try testing.expectEqual(@as(u64, 0), tier.writeErrors());
     }
@@ -1129,7 +1122,7 @@ test "DiskTier: the bytes of a dense, a hybrid-with-QSA and a head-sidecar recor
         aux_src.qsa_ratio = 4;
         var head_snap = trunk.ssmSnapshot(&aux_src, s);
         defer trunk.ssmSnapshotDeinit(&head_snap);
-        _ = try tier.appendCommitWithSpec(cache.entries, cache.step, cache.config, &tokens, false, null, null, .{
+        _ = try tier.appendCommitWithSpec(cache.entries, cache.step, cache.config, &tokens, false, null,  .{
             .entries = mtp.entries,
             .step = mtp.step,
             .config = mtp.config,
@@ -1636,7 +1629,7 @@ test "DiskTier: loadEntry resets spec_segs_inherited on dropped spec and rejects
     var tier = try DiskTier.init(testing.allocator, io, base, "fp-load-guards", 0, 128);
     defer tier.deinit();
 
-    // e1: spec sidecar with inherited spec_segs but neither dflash nor mtp metadata.
+    // e1: spec sidecar with inherited spec_segs but no mtp metadata.
     const d1 = try std.fmt.allocPrint(testing.allocator, "{s}/e1", .{tier.root});
     defer testing.allocator.free(d1);
     try tier.fs.mkdirExclusive(d1);

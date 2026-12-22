@@ -166,7 +166,7 @@ pub const LayerDebug = struct {
 // ── Primitive Helpers ────────────────────────────────────────────────────────────────────────────
 
 /// `a · b` with each of `a`'s `2..=verify_rows_max` rows computed as its own 1-row `gemv` product,
-/// matching Hy4's `mmByRow` so every verify row matches 1-row decode bit-for-bit instead of switching
+/// matching `mmByRow` so every verify row matches 1-row decode bit-for-bit instead of switching
 /// to `gemv_wide` (BF16) / `steel` (F32) with a different K-reduction order.
 pub fn mmByRow(o: *Ops, a: Arr, b: Arr) !Arr {
     const t = api.getShape(a)[0];

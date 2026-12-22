@@ -6,11 +6,8 @@ Usage: sushi <command> [options]
 Commands:
   run <model>         Download if needed, serve it, and chat right here
                       (a local model name or a HuggingFace "org/repo")
-                      --think <value>: GLM low|high|max (default high);
-                      Hy4 off|high|max;
-                      Step-5 low|medium|high|xhigh|max;
-                      Qwen off|low|medium|xhigh; MiMo off, or any
-                      other level as on.
+                      --think <value>: Step-5 low|medium|high|xhigh|max;
+                      Qwen off|low|medium|xhigh.
                       /think <effort> changes it in the chat;
                       --tool on (or /tool on) lets the model search the
                       web, fetch pages and read files in the current
@@ -27,11 +24,10 @@ Commands:
   pull <model>        Download a Sushi pack from the Hugging Face org
                       beamster into ~/.sushi/models: a short name
                       (qwen3.8-flash-next[:tag], qwen4-35b-a3b[:tag],
-                      glm-5.3-flash[:tag], deepseek-v4.1-flash[:tag],
-                      hy4-flash[:tag]) or beamster/<repo>. Warns when
-                      this Mac has less memory than the pack's
-                      documented tier, then pulls anyway. `sushi pull
-                      --help` for options
+                      deepseek-v4.1-flash[:tag]) or beamster/<repo>.
+                      Warns when this Mac has less memory than the
+                      pack's documented tier, then pulls anyway. `sushi
+                      pull --help` for options
   list                Show the Sushi packs with their size, whether they
                       are downloaded and whether this Mac meets their
                       memory tier (the recommended one marked), then
@@ -144,7 +140,7 @@ Options:
   --vision-bf16       Keep a bf16 vision tower as stored instead of requantizing
                       it to affine 8-bit at load (more memory, exact tower)
   --vision            Load the vision tower on an SSD-streamed load too (off by
-                      default there, except for DeepSeek-V4.1, Hy4-Flash and
+                      default there, except for DeepSeek-V4.1 and
                       Step-5: their weights come out of the expert cache)
   --no-prevent-sleep  Allow Mac idle sleep during inference and model
                       loads. Display sleep is always allowed.
@@ -161,34 +157,17 @@ Options:
                         is being refused. A genuine over-commit can
                         hard-crash the server.
   --no-mtp-lookup     Turn off the prompt-lookup drafts inside MTP
-                        rounds and GLM DFlash2 (default: ON).
-  --no-mtp            Disable the native MTP head. Qwen and MiMo load it
-                        and run it by default; GLM's stays off. On
-                        DeepSeek-V4.1 it turns DSpark off, on Hy4-Flash
-                        DFly2, and on Step-5 MTP-3.
-  --mtp               Force the MTP head ON. Qwen and MiMo run it by
-                        default, GLM does not; an SSD-streamed pack
-                        that cannot stream its head refuses --mtp.
-  --drafter <dir>     Use the DFlash2 assistant stored in <dir>. GLM
-                        finds the pack's own dflash2/ folder or the
-                        released assistant folder beside the weights
-                        by itself; Qwen3.8-Flash-Next decodes with MTP
-                        unless this flag names the assistant.
-  --drafter-min-depth <n> Fewest verifier rows (t1 plus drafts) a DFlash2
-                        round carries, 2..16 (default 2). On
-                        Qwen3.8-Flash-Next the round picks its rows
-                        within --drafter-min-depth..--drafter-max-depth
-                        from the drafter's confidence; equal values
-                        pin one count. GLM only checks it.
-  --drafter-max-depth <n> Most verifier rows a DFlash2 round carries
-                        (default: 8; at most 8 on GLM, and on
-                        Qwen3.8-Flash-Next the assistant's block, at
-                        most 9).
-  --no-drafter        Never load the DFlash2 assistant (saves its memory).
+                        rounds (default: ON).
+  --no-mtp            Disable the native MTP head. Qwen loads it
+                        and runs it by default. On
+                        DeepSeek-V4.1 it turns DSpark off, and on
+                        Step-5 MTP-3.
+  --mtp               Force the MTP head ON. Qwen runs it by default;
+                        an SSD-streamed pack that cannot stream its head
+                        refuses --mtp.
   --mtp-head-kv-quant Quantize the qwen4 MTP head's own KV with
                         --kv-quant (default OFF: the head keeps
-                        dense bf16 KV). No effect on MiMo, whose
-                        heads keep a dense sliding window.
+                        dense bf16 KV).
   --mtp-min-depth <n> Fewest tokens an MTP round drafts, 1..8
                         (default 1). Every depth the planner picks
                         stays inside --mtp-min-depth..--mtp-max-depth;
@@ -246,23 +225,10 @@ Options:
                       is f32 either way). 16 (bf16) halves the state in
                       every cache checkpoint (about 54 MB each on
                       Flash-Next) to save memory on smaller machines.
-                      No effect on GLM or MiMo, which have no GDN arm.
-  --qwen-mlx-engine   Qwen3.8 only: decode on MLX instead of Sushi Cooler,
-                      the engine of our own, on an STQ/EXL3 or BF16 pack. An
-                      opt-out if Sushi Cooler misbehaves; report it at
-                      https://github.com/beamivalice/sushi/issues/new.
-                      Outranks the model's qwen_cooler setting.
-  --ds41-mlx-engine   DeepSeek-V4.1 only: decode on MLX instead of Sushi Cooler,
-                      the engine of our own (the default on an STQ pack
-                      with a matrix-unit GPU). An opt-out if Sushi Cooler
-                      misbehaves; report it at
-                      https://github.com/beamivalice/sushi/issues/new.
-                      Outranks the model's ds41_cooler setting.
   --kv-quant <mode>   KV-cache quantization scheme:
                         8, 6 or 4 — affine group quant; default 8 on
                           every model but DeepSeek-V4.1, which has no
-                          KV cache and refuses the flag (GLM refuses
-                          4). 16 (or `off` / 0)
+                          KV cache and refuses the flag. 16 (or `off` / 0)
                           keeps dense bf16 KV. It outranks a
                           model's model-settings.json `kv_quant`.
                           Per-request override via the `kv_quant`
@@ -270,8 +236,8 @@ Options:
   --prefill-chunk-max <n>
                       The widest prefill chunk any forward of this model runs:
                         512, 1024, 2048, 4096, 8192 or 16384 rows (default: the
-                        width the model's own prefill starts at; Hy4-Flash
-                        and Step-5 fix 4096 at load). Any other value is
+                        width the model's own prefill starts at; Step-5
+                        fixes 4096 at load). Any other value is
                         refused. It outranks the model's prefill_chunk_max
                         setting.
   --prefill-chunk-min <n>
@@ -342,11 +308,11 @@ Options:
                         cache is replaced by the best cached expert the
                         router did not pick, when that expert's probability
                         is at least (1 - n) x the missed one's. 0..0.6;
-                        0.3 is a mild setting. A sigmoid router (MiMo)
+                        0.3 is a mild setting. A sigmoid router
                         compares sigmoid probabilities.
   --expert-cache-bias <level|n>
                       LOSSY, DeepSeek-V4.1, Qwen (3.8 and 35B-A3B),
-                        Hy4-Flash and Step-5 streamed packs only
+                        and Step-5 streamed packs only
                         (default: off = exact routing).
                         Accepts a calibrated preset (off, low, medium, high,
                         max) or a raw router penalty (0..2). At decode widths
@@ -375,7 +341,6 @@ Options:
   --engram-cache-rows <auto|off|0|256K|512K|1M|2M|4M|8M|16M>  Rows per Engram table.
   --engram-resident-scales <auto|on|off>  Keep e8m0 scales in RAM.
                         DeepSeek auto uses 1M rows and disk scales (~0.57 GB).
-                        Hy4 auto uses 1M rows (~0.84 GB), off below 48 GiB.
   --ssd-prefetch <n|auto>  Streamed-expert prefetch read cap (default: 0, off).
                         `auto` starts at 65 and adapts the cap to the
                         prefetch's observed hit/waste/late rate (range 10..100).

@@ -23,7 +23,7 @@ pub const max_rows: usize = depth + 1;
 
 pub fn headOf(xfm: *Trunk, enabled: bool, _: ?*anyopaque) ?Head {
     if (!enabled) return null;
-    const model = xfm.arch_state.mistral5.model orelse return null;
+    const model = @import("mistral5_state.zig").ofConst(xfm).model orelse return null;
     return if (model.mtp_enabled) xfm else null;
 }
 
@@ -66,7 +66,7 @@ pub fn exactLosslessRowsG17(nax_min_rows: usize, top_k: usize) usize {
 }
 
 pub fn exactVerifyRows(xfm: *const Trunk) usize {
-    const c = if (xfm.config.mistral5) |*cfg| cfg else return max_rows;
+    const c = @import("mistral5_config.zig").Config.ofPtr(&xfm.config) orelse return max_rows;
     const is_pair1 = @import("mistral5_bill.zig").isPair1(c);
     const has_g17 = @import("sushi_device").current().has(.matrix_g17);
     var limit = exactVerifyRowsFor(is_pair1, has_g17, c.moe.expert_hidden_dim);

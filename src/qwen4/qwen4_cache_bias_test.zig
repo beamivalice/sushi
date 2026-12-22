@@ -13,6 +13,7 @@ const expert_plan = @import("../expert_plan.zig");
 const expert_stream = @import("../expert_stream.zig");
 const expert_cache = @import("../expert_stream/cache.zig");
 const Slot = @import("qwen4_test_support.zig").Qwen4TestSlot;
+const qwen4_state = @import("qwen4_state.zig");
 const io = std.Io.Threaded.global_single_threaded.io();
 
 const decode_steps = 10;
@@ -152,8 +153,8 @@ test "qwen4 cache bias: bias 0 routes as no flag, a bias favours cached experts 
 
 test "qwen4 pick tolerance: a lossy pick keeps its states out of the exact namespace, and a tolerance and a bias do not share one (QWEN4_STQ_TINY)" {
     const a = testing.allocator;
-    const saved = expert_plan.pick_tolerance;
-    defer expert_plan.pick_tolerance = saved;
+    const saved = expert_plan.shared().pick_tolerance;
+    defer expert_plan.shared().pick_tolerance = saved;
     var xfm = @import("../test_support.zig").testTrunk("qwen4_exp");
     xfm.arch = .qwen4;
     var engine = expert_stream.Engine{
@@ -169,20 +170,20 @@ test "qwen4 pick tolerance: a lossy pick keeps its states out of the exact names
     xfm.expert_stream = &engine;
     const cfg = model_mod.ModelConfig{ .model_type = "qwen4_exp", .expert_layout = .exl3_k4 };
 
-    expert_plan.pick_tolerance = 0;
+    expert_plan.shared().pick_tolerance = 0;
     try testing.expect((try prefix_arch.diskLayoutKey(a, &cfg, "", &xfm)) == null);
 
-    expert_plan.pick_tolerance = 0.3;
+    expert_plan.shared().pick_tolerance = 0.3;
     const picked = (try prefix_arch.diskLayoutKey(a, &cfg, "", &xfm)) orelse return error.TestUnexpectedResult;
     defer a.free(picked);
     engine.cache_bias = 8;
     const both = (try prefix_arch.diskLayoutKey(a, &cfg, "", &xfm)) orelse return error.TestUnexpectedResult;
     defer a.free(both);
-    expert_plan.pick_tolerance = 0.2;
+    expert_plan.shared().pick_tolerance = 0.2;
     engine.cache_bias = 0;
     const other = (try prefix_arch.diskLayoutKey(a, &cfg, "", &xfm)) orelse return error.TestUnexpectedResult;
     defer a.free(other);
-    expert_plan.pick_tolerance = 0;
+    expert_plan.shared().pick_tolerance = 0;
     engine.cache_bias = 8;
     const biased = (try prefix_arch.diskLayoutKey(a, &cfg, "", &xfm)) orelse return error.TestUnexpectedResult;
     defer a.free(biased);
@@ -206,8 +207,8 @@ test "qwen4 plan: cached plan envelope matches cold probe bit-for-bit and runs f
 
             var tmp = testing.tmpDir(.{ .iterate = true });
             defer tmp.cleanup();
-            cooler_pipelines.root_hook = tmp.dir;
-            defer cooler_pipelines.root_hook = null;
+            cooler_pipelines.shared().root_hook = tmp.dir;
+            defer cooler_pipelines.shared().root_hook = null;
             defer cooler_pipelines.forget();
             defer reg.resetForTest();
             cooler_pipelines.plan_envelope_for_test = true;
@@ -223,7 +224,7 @@ test "qwen4 plan: cached plan envelope matches cold probe bit-for-bit and runs f
             defer arch_sched.endRequest(&ld.config);
 
             const xfm = ld.xfm;
-            const qs = &xfm.arch_state.qwen4;
+            const qs = qwen4_state.of(xfm);
             const scope = qwen4_arch.coolerPipelineScope(&ld.config);
             const seed_recipe: manifest.Recipe = .{ .kind = .stock, .function = "rms_loopedbfloat16", .key = "rms_loopedbfloat16" };
             const chunk: u32 = @min(64, @as(u32, @intCast(xfm.config.max_position_embeddings)));

@@ -3,117 +3,21 @@
 
 const std = @import("std");
 const mlx = @import("mlx.zig");
-const dflash = @import("dflash.zig");
+const vt = @import("vision_common_types.zig");
 
 /// Qwen3VLImageProcessor fallbacks (processing_qwen3_vl.py:96-98). Checkpoint
 /// processor metadata overrides these when present.
-pub const FACTOR: u32 = 32; // patch_size(16) * merge_size(2)
-pub const MIN_PIXELS: u32 = 56 * 56; // 3136
-pub const MAX_PIXELS: u32 = 14 * 14 * 4 * 1280; // 1003520
-
-pub const Resized = struct { h: u32, w: u32 };
-
-/// Engine ceiling on the image area, whatever the checkpoint's processor
-/// declares. Qwen3.8 packs ship `longest_edge: 16777216` (16.7 Mpx); the
-/// reference survives that behind flash attention, while our ViT
-/// MATERIALIZES the full bidirectional score matrix per layer — a 5100x3300
-/// photo became 65k patches and an uncatchable Metal OOM (live, 26.8.9).
-/// 1536x1536: ~9.2k patches, ~2.7 GB of bf16 scores per layer at 16 heads;
-/// a 1920x1080 screenshot is barely touched (2.07 -> 2.36 Mpx cap).
-pub const ENGINE_MAX_PIXELS: u32 = 1536 * 1536;
-
-pub const PixelBounds = struct { min: u32, max: u32, clamped: bool };
-
-/// The bounds the resize actually uses: the checkpoint's when sane, the
-/// processor defaults otherwise, and never above ENGINE_MAX_PIXELS.
-pub fn effectivePixelBounds(cfg_min: u32, cfg_max: u32) PixelBounds {
-    const requested_min = if (cfg_min > 0) cfg_min else MIN_PIXELS;
-    const min = @min(requested_min, ENGINE_MAX_PIXELS);
-    const declared = if (cfg_max >= requested_min) cfg_max else @max(MAX_PIXELS, requested_min);
-    const max = @max(min, @min(declared, ENGINE_MAX_PIXELS));
-    return .{ .min = min, .max = max, .clamped = max < declared };
-}
-
-/// Python `round()` is round-half-to-EVEN (banker's rounding); Zig's
-/// `std.math.round` is round-half-away-from-zero. `_smart_resize_image` uses the
-/// Python builtin, so we must match it for byte-faithful grids. Inputs here are
-/// always positive (image dimensions / factor).
-pub fn roundHalfEven(x: f64) f64 {
-    const fl = std.math.floor(x);
-    const frac = x - fl;
-    if (frac < 0.5) return fl;
-    if (frac > 0.5) return fl + 1.0;
-    // Exactly .5 → choose the even neighbour.
-    return if (@mod(fl, 2.0) == 0.0) fl else fl + 1.0;
-}
-
-/// Faithful port of `_smart_resize_image` (processing_qwen3_vl.py:93-116): snap
-/// each side to a multiple of `factor`, then rescale into [min_pixels, max_pixels]
-/// preserving aspect ratio. Returns the resized (H, W) in pixels.
-pub fn smartResizeImage(height: u32, width: u32, factor: u32, min_pixels: u32, max_pixels: u32) Resized {
-    const fh: f64 = @floatFromInt(height);
-    const fw: f64 = @floatFromInt(width);
-    const ff: f64 = @floatFromInt(factor);
-    const fmin: f64 = @floatFromInt(min_pixels);
-    const fmax: f64 = @floatFromInt(max_pixels);
-
-    var h_bar = roundHalfEven(fh / ff) * ff;
-    var w_bar = roundHalfEven(fw / ff) * ff;
-    if (h_bar * w_bar > fmax) {
-        const beta = @sqrt((fh * fw) / fmax);
-        h_bar = @max(ff, std.math.floor(fh / beta / ff) * ff);
-        w_bar = @max(ff, std.math.floor(fw / beta / ff) * ff);
-    } else if (h_bar * w_bar < fmin) {
-        const beta = @sqrt(fmin / (fh * fw));
-        h_bar = std.math.ceil(fh * beta / ff) * ff;
-        w_bar = std.math.ceil(fw * beta / ff) * ff;
-    }
-    return .{ .h = @intFromFloat(h_bar), .w = @intFromFloat(w_bar) };
-}
-
-/// Convenience wrapper using the Qwen3VL processor defaults.
-pub fn smartResizeDefault(height: u32, width: u32) Resized {
-    return smartResizeImage(height, width, FACTOR, MIN_PIXELS, MAX_PIXELS);
-}
-
-/// Resampling kernels, matching Pillow's. Qwen's processor asks for BICUBIC,
-/// the Lanczos arm's.
-pub const Filter = enum {
-    bilinear,
-    bicubic,
-    lanczos,
-
-    fn support(self: Filter) f64 {
-        return switch (self) {
-            .bilinear => 1.0,
-            .bicubic => 2.0,
-            .lanczos => 3.0,
-        };
-    }
-
-    /// Triangle / Keys bicubic (a = -0.5) / Lanczos-3.
-    fn weight(self: Filter, distance: f64) f64 {
-        const x = @abs(distance);
-        switch (self) {
-            .bilinear => return if (x < 1.0) 1.0 - x else 0.0,
-            .bicubic => {
-                if (x <= 1.0) return (1.5 * x - 2.5) * x * x + 1.0;
-                if (x < 2.0) return ((-0.5 * x + 2.5) * x - 4.0) * x + 2.0;
-                return 0.0;
-            },
-            .lanczos => {
-                if (x >= 3.0) return 0.0;
-                return sinc(x) * sinc(x / 3.0);
-            },
-        }
-    }
-};
-
-fn sinc(x: f64) f64 {
-    if (x == 0.0) return 1.0;
-    const t = x * std.math.pi;
-    return @sin(t) / t;
-}
+pub const FACTOR = vt.FACTOR;
+pub const MIN_PIXELS = vt.MIN_PIXELS;
+pub const MAX_PIXELS = vt.MAX_PIXELS;
+pub const Resized = vt.Resized;
+pub const ENGINE_MAX_PIXELS = vt.ENGINE_MAX_PIXELS;
+pub const PixelBounds = vt.PixelBounds;
+pub const effectivePixelBounds = vt.effectivePixelBounds;
+pub const roundHalfEven = vt.roundHalfEven;
+pub const smartResizeImage = vt.smartResizeImage;
+pub const smartResizeDefault = vt.smartResizeDefault;
+pub const Filter = vt.Filter;
 
 const RESAMPLE_PRECISION_BITS: u6 = 22;
 const RESAMPLE_PRECISION_SCALE: f64 = @floatFromInt(@as(i64, 1) << RESAMPLE_PRECISION_BITS);
@@ -514,11 +418,7 @@ pub fn resizeRgbU8(
 }
 
 /// Number of LLM image-pad tokens an image of resized (H,W) expands to.
-pub fn imageTokenCount(resized: Resized, patch: u32, merge: u32) u32 {
-    const gh = resized.h / patch;
-    const gw = resized.w / patch;
-    return (gh / merge) * (gw / merge);
-}
+pub const imageTokenCount = vt.imageTokenCount;
 
 inline fn copyPatchRowFixed(comptime P: comptime_int, dst: *[P]f32, src: *const [P]f32) void {
     if (P == 14) {
@@ -635,7 +535,7 @@ pub fn buildPixelValuesVideo(
 /// The most temporal slots a still image's `pixel_values` can duplicate its
 /// single frame into: the `reps` stack array below is this long, and every
 /// config that reaches `buildPixelValues` bounds `tps` to it.
-pub const MAX_TEMPORAL_PATCH = 8;
+pub const MAX_TEMPORAL_PATCH = vt.MAX_TEMPORAL_PATCH;
 
 /// Build one still IMAGE's `pixel_values` — the `tps` slots the Conv3d-as-Linear
 /// weight expects are filled by duplicating the single frame, per Qwen's own
@@ -1256,51 +1156,54 @@ pub fn rmsRatio(a: mlx.mlx_array, b: mlx.mlx_array, s: mlx.mlx_stream) !f32 {
 
 // ── Towers requantized at load: bf16 matrices become MLX affine 8-bit ──
 
-pub const QUANT_BITS: u32 = 8;
+pub const QUANT_BITS = vt.QUANT_BITS;
+pub const SharedState = vt.SharedState;
+pub const state_cell = vt.state_cell;
+pub const shared = vt.shared;
+pub const quantizedBytes = vt.quantizedBytes;
+pub const quantizedHeldBytes = vt.quantizedHeldBytes;
+pub const AffineLinear = vt.AffineLinear;
 
-/// `--vision-bf16`: a tower stored bf16 stays bf16 at load instead of becoming affine 8-bit codes.
-pub var vision_bf16: bool = false;
-
-/// Bytes a requantized `[out, in]` weight holds: the codes and a bf16 scale and bias per `group`.
-pub fn quantizedBytes(out: u64, in: u64, group: u64) u64 {
-    return out * in * QUANT_BITS / 8 + 2 * 2 * out * (in / group);
-}
-
-/// `quantizedBytes` as a load holds them: on the engine of our own the codes, scales and biases are each a pool
-/// tensor of its size class.
-pub fn quantizedHeldBytes(out: u64, in: u64, group: u64, engine: bool) u64 {
-    if (!engine) return quantizedBytes(out, in, group);
-    const side = 2 * out * (in / group);
-    return mlx.engine.poolBytes(out * in * QUANT_BITS / 8) + 2 * mlx.engine.poolBytes(side);
+pub fn quantizeDense(raw: mlx.mlx_array, bits: u32, group: u32, s: mlx.mlx_stream) !AffineLinear {
+    const scope = mlx.engine.enter(s);
+    defer scope.end();
+    var triple = mlx.mlx_vector_array_new();
+    defer _ = mlx.mlx_vector_array_free(triple);
+    try mlx.check(mlx.mlx_quantize(
+        &triple,
+        raw,
+        mlx.mlx_optional_int.some(@intCast(group)),
+        mlx.mlx_optional_int.some(@intCast(bits)),
+        "affine",
+        .{}, // global_scale
+        s,
+    ));
+    if (mlx.mlx_vector_array_size(triple) != 3) return error.UnexpectedQuantizeOutput;
+    var out = AffineLinear{
+        .w = mlx.mlx_array_new(),
+        .scales = mlx.mlx_array_new(),
+        .biases = mlx.mlx_array_new(),
+        .bits = bits,
+        .group_size = group,
+    };
+    errdefer out.deinit();
+    try mlx.check(mlx.mlx_vector_array_get(&out.w, triple, 0));
+    try mlx.check(mlx.mlx_vector_array_get(&out.scales, triple, 1));
+    try mlx.check(mlx.mlx_vector_array_get(&out.biases, triple, 2));
+    return out;
 }
 
 /// `raw` (a bf16 `[out, in]` matrix) as evaluated affine 8-bit codes of `group`; the caller owns `raw` and the result.
-pub fn requantize(raw: mlx.mlx_array, group: u32, s: mlx.mlx_stream) !dflash.DflashLinear {
-    var q = try dflash.quantizeDense(raw, QUANT_BITS, group, s);
+pub fn requantize(raw: mlx.mlx_array, group: u32, s: mlx.mlx_stream) !AffineLinear {
+    var q = try quantizeDense(raw, QUANT_BITS, group, s);
     errdefer q.deinit();
     for ([_]mlx.mlx_array{ q.w, q.scales, q.biases }) |a| try mlx.check(mlx.mlx_array_eval(a));
     return q;
 }
 
-/// `x` through the transposed codes of `q`.
-pub fn quantizedMatmul(out: *mlx.mlx_array, x: mlx.mlx_array, q: dflash.DflashLinear, s: mlx.mlx_stream) c_int {
-    return mlx.mlx_quantized_matmul(out, x, q.w, q.scales, q.biases, true, mlx.mlx_optional_int.some(@intCast(q.group_size)), mlx.mlx_optional_int.some(@intCast(q.bits)), "affine", s);
-}
-
-/// A safetensors header entry read as a matrix: its dtype and `[out, in]`; null for any other rank or malformed entry.
-pub const HeaderMatrix = struct { bf16: bool, dims: [2]u64 };
-
-pub fn headerMatrix(entry: std.json.ObjectMap) ?HeaderMatrix {
-    const dtype = entry.get("dtype") orelse return null;
-    const shape = entry.get("shape") orelse return null;
-    if (dtype != .string or shape != .array or shape.array.items.len != 2) return null;
-    var dims: [2]u64 = undefined;
-    for (shape.array.items, &dims) |item, *d| {
-        if (item != .integer or item.integer < 0) return null;
-        d.* = @intCast(item.integer);
-    }
-    return .{ .bf16 = std.mem.eql(u8, dtype.string, "BF16"), .dims = dims };
-}
+pub const quantizedMatmul = vt.quantizedMatmul;
+pub const HeaderMatrix = vt.HeaderMatrix;
+pub const headerMatrix = vt.headerMatrix;
 
 // ── Test helpers shared by the requantized-tower checks (compiled only into tests) ──
 
@@ -1316,7 +1219,7 @@ pub fn putRandomBf16(allocator: std.mem.Allocator, map: *std.StringHashMap(mlx.m
     defer _ = mlx.mlx_array_free(f);
     var b = mlx.mlx_array_new();
     errdefer _ = mlx.mlx_array_free(b);
-    const cpu = mlx.mlx_default_cpu_stream_new();
+    const cpu = mlx.engine.stream();
     defer _ = mlx.mlx_stream_free(cpu);
     try mlx.check(mlx.mlx_astype(&b, f, .bfloat16, cpu));
     try mlx.check(mlx.mlx_array_eval(b));
@@ -1324,7 +1227,7 @@ pub fn putRandomBf16(allocator: std.mem.Allocator, map: *std.StringHashMap(mlx.m
     map.putAssumeCapacity(try allocator.dupe(u8, name), b);
 }
 
-pub const Gap = struct { cos: f64, max_abs: f64, rel_rms: f64 };
+pub const Gap = vt.Gap;
 
 /// How far `got` is from `want`: cosine, largest absolute difference and ||got - want|| / ||want||, in f64 on the host.
 pub fn gap(got: mlx.mlx_array, want: mlx.mlx_array, s: mlx.mlx_stream) !Gap {
@@ -1362,7 +1265,7 @@ pub fn median(xs: []f64) f64 {
 }
 
 /// tests/fixtures/house.jpeg as interleaved RGB; SkipZigTest when the file is not found from the working directory.
-pub const House = struct { rgb: []u8, w: u32, h: u32 };
+pub const House = vt.House;
 
 pub fn loadHouse(allocator: std.mem.Allocator, io: std.Io) !House {
     const stb = @import("stb");

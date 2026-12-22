@@ -1,5 +1,5 @@
 //! Suite registry for `litegpu-test`: `shared` + per-`arch` suites.
-//! Adding a new architecture suite (`glm5`, `mimo2`, `step5`, `hy4flash`, ...) requires
+//! Adding a new architecture suite (`step5`, `mistral5`, ...) requires
 //! only adding `suite_<arch>.zig` and appending one entry below.
 const h = @import("harness.zig");
 const suite_shared = @import("suite_shared.zig");

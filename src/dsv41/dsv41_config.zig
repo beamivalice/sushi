@@ -4,7 +4,7 @@ const std = @import("std");
 const log = @import("../log.zig");
 const sushi_exl3 = @import("sushi_exl3");
 const pool_class = @import("../tensor/pool_class.zig");
-const engram = @import("../engram.zig");
+const engram = @import("../engram_store_types.zig");
 const bills_policy = @import("../billing/policy.zig");
 const expectError = @import("../test_expect.zig").expectError;
 
@@ -483,27 +483,9 @@ pub const Config = struct {
         return narrow_rows * ctx * 4 * score_copies +| cap_fixed_bytes;
     }
 
-    /// `forwardCap` of a load on MLX's stream: MLX's graph holds what its evaluation order keeps, which no shape sum
-    /// of ours counts, so a prefill-width forward there keeps the per-row rate measured on it.
-    pub fn mlxForwardCap(self: *const Config, rows: u64, seq: u64) u64 {
-        if (rows <= verify_rows) return self.forwardCap(rows, seq) +| self.rowsGridBytes();
-        return rows *| self.dim *| mlx_row_bytes_per_dim +| self.rowsGridBytes() +| cap_fixed_bytes;
-    }
-
-    /// The most MLX's page grid adds to the row stores (`Rows.pagedCap`): under one grid step of each packed buffer.
-    pub fn rowsGridBytes(self: *const Config) u64 {
-        const pages = @import("../mlx_pages.zig");
-        var sum: u64 = 0;
-        for (0..self.layers) |l| {
-            if (self.isKvSource(l)) sum +|= pages.gridStepBytes(&.{ self.head_dim / 2, self.head_dim / 16 });
-            if (self.isOwner(l)) sum +|= pages.gridStepBytes(&.{ self.index_head_dim / 2, self.index_head_dim / 32 });
-        }
-        return sum;
-    }
-
-    /// `forwardCap` on the side a load runs on: the engine of our own (`engine`) or MLX.
-    pub fn forwardCapOn(self: *const Config, engine: bool, rows: u64, seq: u64) u64 {
-        return if (engine) self.forwardCap(rows, seq) else self.mlxForwardCap(rows, seq);
+    /// `forwardCap` on Sushi Cooler (`engine` parameter retained for external callers).
+    pub fn forwardCapOn(self: *const Config, _: bool, rows: u64, seq: u64) u64 {
+        return self.forwardCap(rows, seq);
     }
 
     /// The rows layer `l`'s row stores hold for a request that ends at token `end`, which they are made at up front
@@ -513,15 +495,14 @@ pub const Config = struct {
     }
 
     /// What a request that ends at token `end` holds in its row stores, made at those rows up front: each store's codes
-    /// and scales a pool buffer of their own on the engine, the rows' exact bytes on MLX (whose page grid `rowsGridBytes`
-    /// adds to the caps).
-    pub fn stateReservedBytes(self: *const Config, engine: bool, end: u64) u64 {
+    /// and scales a pool buffer of their own on Sushi Cooler (`engine` parameter retained for external callers).
+    pub fn stateReservedBytes(self: *const Config, _: bool, end: u64) u64 {
         var bytes: u64 = 0;
         for (0..self.layers) |l| {
             if (!self.isKvSource(l)) continue;
             const rows = self.storeRows(l, end);
-            bytes += storeBytes(engine, rows, self.head_dim, 16);
-            if (self.isOwner(l)) bytes += storeBytes(engine, rows, self.index_head_dim, 32);
+            bytes += packedStoreBytes(rows, self.head_dim, 16);
+            if (self.isOwner(l)) bytes += packedStoreBytes(rows, self.index_head_dim, 32);
         }
         return bytes;
     }
@@ -561,27 +542,18 @@ pub const Config = struct {
     /// `forwardCap` of a joined decode forward, a row per request at `seqs`: each request's scores are its own,
     /// `cap_fixed_bytes` the forward's.
     pub fn joinedCap(self: *const Config, seqs: []const u64) u64 {
-        return self.joinedCapOn(true, seqs);
-    }
-
-    /// `joinedCap` on the side a load runs on (`forwardCapOn`): on MLX each request's row stores take the grid's step.
-    pub fn joinedCapOn(self: *const Config, engine: bool, seqs: []const u64) u64 {
         var sum: u64 = 0;
-        for (seqs) |seq| sum +|= self.forwardCapOn(engine, 1, seq) -| cap_fixed_bytes;
+        for (seqs) |seq| sum +|= self.forwardCap(1, seq) -| cap_fixed_bytes;
         return sum +| cap_fixed_bytes;
     }
 
-    /// `joinedCapOn` for a joined multi-row verify/decode forward where request `i` advances by `rows[i]` tokens to `seqs[i]`.
+    /// `joinedCap` for a joined multi-row verify/decode forward where request `i` advances by `rows[i]` tokens to `seqs[i]`.
     pub fn joinedGroupsCap(self: *const Config, rows: []const u64, seqs: []const u64) u64 {
-        return self.joinedGroupsCapOn(true, rows, seqs);
-    }
-
-    pub fn joinedGroupsCapOn(self: *const Config, engine: bool, rows: []const u64, seqs: []const u64) u64 {
         var sum: u64 = 0;
         var total_rows: u64 = 0;
         var max_seq: u64 = 0;
         for (rows, seqs) |r, seq| {
-            sum +|= self.forwardCapOn(engine, r, seq) -| cap_fixed_bytes;
+            sum +|= self.forwardCap(r, seq) -| cap_fixed_bytes;
             total_rows +|= r;
             max_seq = @max(max_seq, seq);
         }
@@ -590,10 +562,7 @@ pub const Config = struct {
         // ensure transient cap covers wide-MoE + row-32 scratch (note `verify_rows == 17`, so `forwardCap` alone
         // would skip wide sizing at `total_rows == 17`).
         if (total_rows > narrow_rows) {
-            const wide_cap = if (engine)
-                wide_bytes.bytes(self, total_rows, @max(max_seq, 1)) +| bills_policy.BILL_MARGIN_BYTES
-            else
-                self.mlxForwardCap(@max(total_rows, verify_rows + 1), max_seq);
+            const wide_cap = wide_bytes.bytes(self, total_rows, @max(max_seq, 1)) +| bills_policy.BILL_MARGIN_BYTES;
             return @max(per_req, wide_cap);
         }
         return per_req;
@@ -604,7 +573,7 @@ pub const Config = struct {
     pub fn chunkCap(self: *const Config, chunk: u64, seq: u64) u64 {
         const prefill_plan = @import("../prefill_plan.zig");
         const widest = prefill_plan.widestForward(@intCast(seq -| 1), @intCast(@max(chunk, 1)), false);
-        return self.forwardCapOn(true, @max(@min(chunk, @max(seq, 1)), widest), seq);
+        return self.forwardCap(@max(@min(chunk, @max(seq, 1)), widest), seq);
     }
 };
 
@@ -618,11 +587,6 @@ fn compRowBytes(width: u64) u64 {
 /// A packed store of `rows` rows of `width` values: its codes and its scales, each a pool buffer.
 fn packedStoreBytes(rows: u64, width: u64, group: u64) u64 {
     return pool_class.poolBytes(@intCast(rows * (width / 2))) + pool_class.poolBytes(@intCast(rows * (width / group)));
-}
-
-/// `packedStoreBytes` on the engine, else the rows' bytes as they are.
-fn storeBytes(engine: bool, rows: u64, width: u64, group: u64) u64 {
-    return if (engine) packedStoreBytes(rows, width, group) else rows * (width / 2 + width / group);
 }
 
 /// An index key: FP4 codes and one E8M0 scale per 32.
@@ -687,9 +651,6 @@ pub const attn_span: u64 = 256;
 pub const default_hoist_fp4_max_nc: u64 = 131072;
 /// Layers a prefill pass keeps in flight (`Model.pipe_depth`): their output streams stay in use until it waits on them.
 pub const prefill_pipe_depth: usize = 2;
-/// Peak bytes a prefill forward row on MLX's stream holds per hidden channel: measured on the 5120-wide release as 2.3
-/// MiB a row from 256 to 2048 rows (2.8 MiB for one 363-row chunk, its state rows included), rounded up.
-const mlx_row_bytes_per_dim: u64 = 480;
 const wide_bytes = @import("dsv41_wide_bytes.zig");
 /// Keys one pass of a wide span's streamed index top-k scores, as `dsv41_model` runs them.
 pub const index_stream_tile: u64 = 32768;
@@ -811,6 +772,27 @@ fn parseVision(obj: std.json.ObjectMap) !Vision {
     return v;
 }
 
+fn unwrapConfigPtr(c: anytype) @TypeOf(if (@typeInfo(@TypeOf(c)) == .pointer and @typeInfo(@typeInfo(@TypeOf(c)).pointer.child) == .pointer) c.* else c) {
+    return if (@typeInfo(@TypeOf(c)) == .pointer and @typeInfo(@typeInfo(@TypeOf(c)).pointer.child) == .pointer) c.* else c;
+}
+
+pub fn of(c: anytype) ?Config {
+    return if (unwrapConfigPtr(c).ownConfig(Config)) |p| p.* else null;
+}
+
+pub fn ofPtr(c: anytype) ?*const Config {
+    return unwrapConfigPtr(c).ownConfig(Config);
+}
+
+pub fn ofMut(c: anytype) ?*Config {
+    return unwrapConfigPtr(c).ownConfigMut(Config);
+}
+
+pub fn set(c: anytype, v: ?Config) void {
+    const p = unwrapConfigPtr(c);
+    if (v) |val| p.setOwnConfig(val) else p.clearOwnConfig();
+}
+
 /// The DeepSeek part of the parse, onto the shared `ModelConfig` (taken as `anytype`: this file stays free of `model.zig`).
 pub fn parseFamily(config: anytype, root: std.json.ObjectMap, cfg_obj: std.json.ObjectMap) !void {
     var c = try parse(cfg_obj, root);
@@ -839,7 +821,7 @@ pub fn parseFamily(config: anytype, root: std.json.ObjectMap, cfg_obj: std.json.
         config.qv_temporal_patch = 1;
     }
     if (root.get("trunk_quant")) |b| config.trunk_quant_rate = (try sushi_exl3.parseQuantBlock(b)).rate;
-    config.dsv41 = c;
+    config.setOwnConfig(c);
     config.serve_defaults = Config.serveDefaults(@TypeOf(config.serve_defaults));
 }
 
@@ -1054,35 +1036,6 @@ test "dsv41 bills: a token costs its compressed rows" {
     try testing.expectEqual(@as(u64, 40 * 128 * 512 * 2 + 3 * 512 * 4 * 2), c.stateFixedBytes(false));
 }
 
-const gib: u64 = 1 << 30;
-
-fn gibs(x: f64) u64 {
-    return @intFromFloat(x * @as(f64, @floatFromInt(gib)));
-}
-
-test "dsv41 forward cap: on MLX, covers what every measured peak added to the state it started from, with no multiplier" {
-    const c = try parseText(release_config);
-    // Peaks of MLX's own bytes (imported weights left out, state rows in), STQ pack, budget 108, binary 26a28040. The
-    // cap is over the level a forward starts at, which holds the state of `ctx` tokens at least.
-    const peaks = [_]struct { rows: u64, ctx: u64, peak: f64 }{
-        .{ .rows = 1, .ctx = 9_000, .peak = 0.116 },
-        .{ .rows = 1, .ctx = 225_000, .peak = 0.336 },
-        .{ .rows = verify_rows, .ctx = 225_000, .peak = 0.336 },
-        .{ .rows = 2048, .ctx = 2048, .peak = 4.57 },
-        .{ .rows = 2048, .ctx = 225_000, .peak = 4.772 },
-        .{ .rows = 1183, .ctx = 1183, .peak = 2.479 },
-        .{ .rows = 1000, .ctx = 1000, .peak = 2.253 },
-        .{ .rows = 363, .ctx = 363, .peak = 1.02 },
-        .{ .rows = 256, .ctx = 256, .peak = 0.572 },
-        .{ .rows = 42, .ctx = 42, .peak = 0.121 },
-        .{ .rows = 31, .ctx = 225_000, .peak = 0.336 },
-    };
-    for (peaks) |m| {
-        const added = gibs(m.peak) -| m.ctx * c.stateBytesPerToken();
-        try testing.expect(c.mlxForwardCap(m.rows, m.ctx) >= added);
-    }
-}
-
 test "dsv41 forward cap: a wide forward's row term is the shape sum of its widest layer's tensors, for the tiny fixture's geometry and the release's" {
     var tiny = try parseText(stq_tiny_config);
     tiny.rate_groups = 3;
@@ -1206,11 +1159,10 @@ test "dsv41 forward cap: a joined decode forward bills each request's one-row ca
     for ([_]u64{ 1, 4096, 1 << 20 }) |seq| try testing.expectEqual(c.forwardCap(1, seq), c.joinedCap(&.{seq}));
     try testing.expectEqual(c.forwardCap(1, 4096) + c.forwardCap(1, 90_000) - cap_fixed_bytes, c.joinedCap(&.{ 4096, 90_000 }));
     try testing.expectEqual(3 * c.forwardCap(1, 9_000) - 2 * cap_fixed_bytes, c.joinedCap(&.{ 9_000, 9_000, 9_000 }));
-    // Past narrow_rows (16), joinedGroupsCapOn triggers wide-MoE transient sizing starting at total_rows == 17.
+    // Past narrow_rows (16), joinedGroupsCap triggers wide-MoE transient sizing starting at total_rows == 17.
     const rows17 = [_]u64{ 4, 4, 3, 3, 3 };
     const seqs17 = [_]u64{ 4096, 4096, 4096, 4096, 4096 };
     try testing.expect(c.joinedGroupsCap(&rows17, &seqs17) >= wide_bytes.bytes(&c, 17, 4096) +| bills_policy.BILL_MARGIN_BYTES);
-    try testing.expect(c.joinedGroupsCapOn(false, &rows17, &seqs17) >= c.mlxForwardCap(verify_rows + 1, 4096));
     const rows32 = [_]u64{ 4, 4, 4, 4, 4, 4, 4, 4 };
     const seqs32 = [_]u64{ 4096, 4096, 4096, 4096, 4096, 4096, 4096, 4096 };
     try testing.expect(c.joinedGroupsCap(&rows32, &seqs32) >= wide_bytes.bytes(&c, 32, 4096) +| bills_policy.BILL_MARGIN_BYTES);
@@ -1461,25 +1413,25 @@ test "dsv41 bills: DSpark's stage windows and the backbone's verify slack are bi
 
 test "dsv41 config: lookupSpecOn defaults on only for width-exact --no-mtp loads and honors opt-out" {
     const ls = @import("../lookup_spec.zig");
-    const prev = ls.requested_override;
-    defer ls.requested_override = prev;
+    const prev = ls.sharedState().requested_override;
+    defer ls.sharedState().requested_override = prev;
 
     const raw = try parseText(release_config);
     try testing.expect(!raw.widthExactLayout());
     const stq = try releaseStqForTest();
     try testing.expect(stq.widthExactLayout());
 
-    ls.requested_override = null;
+    ls.sharedState().requested_override = null;
     if (std.c.getenv(ls.env_on) == null) {
         try testing.expect(stq.lookupSpecOn(false));
         try testing.expect(!stq.lookupSpecOn(true));
         try testing.expect(!raw.lookupSpecOn(false));
     }
-    ls.requested_override = true;
+    ls.sharedState().requested_override = true;
     try testing.expect(stq.lookupSpecOn(false));
     try testing.expect(!stq.lookupSpecOn(true));
     try testing.expect(!raw.lookupSpecOn(false));
-    ls.requested_override = false;
+    ls.sharedState().requested_override = false;
     try testing.expect(!stq.lookupSpecOn(false));
 }
 

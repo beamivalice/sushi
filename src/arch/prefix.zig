@@ -1,258 +1,85 @@
-//! Prefix-cache dispatch over the arch seam. The hot cache, the SSD tier and the SSM entries keep one code path;
-//! what is an arch's own (its restore target, its per-entry rows, its disk sections) is declared by that arch's
-//! `prefix` module and reached here, `inline else` over the enabled archs. Inference thread only.
-//!
-//! An arch's `prefix` module may declare, each optional:
-//! - `Rows`: per-entry rows that scale with the prompt and ride beside the KV (deinit, bytes, rowBytes, len,
-//!   trimmedCopy, share, releaseHandles; module fns `keepThrough`, `persistRows`);
-//! - `State` (a pointer to the live request state), with `reset`, and the hooks `handover`, `rollbackLive`,
-//!   `restoreDisk` and `restoreEntry`: a lookup restores into it instead of into SSM entries;
-//! - `CacheState`: what the hot cache keeps per cache for this arch (default-initialised, `deinit(allocator)`);
-//! - `diskLayoutKey(allocator, config, model_dir, xfm)`: the SSD namespace key when it names more than the config's tag;
-//! - `checkpointsRequired(config)`, `adoptSpecHead`, `aux` (SSM entry accelerators), `disk` (the QSA-history section).
+//! Prefix-cache dispatch over the arch seam via `arch/vtable.zig` (zero `registry.zig`).
+//! `State` and `CacheState` are type-erased handles (`handles.PrefixState`, `handles.PrefixCacheState`).
 const std = @import("std");
 const mlx = @import("../mlx.zig");
+const mlx_pages = @import("../mlx_pages.zig");
 const model = @import("../model.zig");
-const registry = @import("registry.zig");
+const meta = @import("meta.zig");
+const handles = @import("handles.zig");
+const prefix_aux = @import("prefix_aux_types.zig");
+const traits_mod = @import("traits.zig");
+const vtable = @import("vtable.zig");
 const pc = @import("../prefix_cache.zig");
 const kv_disk_cache = @import("../kv_disk_cache.zig");
 const ssm_cache = @import("../ssm_cache.zig");
 const trunk = @import("../trunk.zig");
 const arch_state = @import("handle.zig");
 
-const Tag = registry.Tag;
-const tags = std.enums.values(Tag);
+pub const Tag = meta.Tag;
 
-fn PT(comptime t: Tag) type {
-    return registry.Mod(t).PrefixTypes;
-}
-
-fn pt(comptime t: Tag) PT(t) {
-    return registry.Mod(t).prefix_traits;
-}
-
-fn P(comptime t: Tag) type {
-    return registry.Mod(t).prefix;
-}
-
-const PayloadKind = enum { state, rows, cache_state };
-
-fn Payload(comptime t: Tag, comptime which: PayloadKind) type {
-    return switch (which) {
-        .state => PT(t).State,
-        .rows => PT(t).Rows,
-        .cache_state => PT(t).CacheState,
-    };
-}
-
-fn ByTag(comptime which: PayloadKind) type {
-    var names: [tags.len][]const u8 = undefined;
-    var types: [tags.len]type = undefined;
-    for (tags, &names, &types) |t, *n, *ty| {
-        n.* = @tagName(t);
-        ty.* = Payload(t, which);
-    }
-    return @Union(.auto, Tag, &names, &types, &@splat(.{}));
-}
-
-fn isVoid(comptime T: type) bool {
-    return T == void;
-}
-
-fn defaultOf(comptime T: type) *const anyopaque {
-    const v: T = if (T == void) {} else .{};
-    return &v;
-}
-
-fn firstWith(comptime name: []const u8) ?type {
-    for (tags) |t| if (@hasDecl(P(t), name)) return @field(P(t), name);
-    return null;
-}
-
-/// Whether the build carries this arch. An arch's own prefix code is compiled in every build that still imports its
-/// folder, so it names its tag through the helpers below, which are unreachable where the arch is left out.
 pub fn has(comptime name: []const u8) bool {
     return @hasField(Tag, name);
 }
 
-/// The restore target of an arch whose state is not SSM entries: one prong per enabled arch, void where it has none.
-pub const State = ByTag(.state);
+/// Type-erased restore target of an arch whose state is not SSM entries.
+pub const State = handles.PrefixState;
 
-const RowsUnion = ByTag(.rows);
-
-/// A lookup target holding the arch's state.
-pub fn recurrent(comptime name: []const u8, state: anytype) pc.Recurrent {
-    if (comptime !has(name)) unreachable;
-    return .{ .arch = @unionInit(State, name, state) };
+/// A lookup target holding the arch's state. Accepts either `Tag`/enum literal or comptime arch name string.
+pub fn recurrent(comptime tag_or_name: anytype, state: anytype) pc.Recurrent {
+    const tag: Tag = switch (@typeInfo(@TypeOf(tag_or_name))) {
+        .@"enum", .enum_literal => @as(Tag, tag_or_name),
+        else => blk: {
+            if (comptime !has(tag_or_name)) unreachable;
+            break :blk @field(Tag, tag_or_name);
+        },
+    };
+    return .{ .arch = State.of(tag, state) };
 }
 
-/// An entry's arch rows, whichever arch owns them.
-pub const Rows = struct {
-    v: RowsUnion,
+/// Type-erased per-`HotPrefixCache` arch state (lazily allocated per owning arch).
+pub const CacheState = handles.PrefixCacheState;
 
-    pub fn ofName(comptime name: []const u8, rows: anytype) Rows {
-        if (comptime !has(name)) unreachable;
-        return .{ .v = @unionInit(RowsUnion, name, rows) };
-    }
+pub const LiveRecord = traits_mod.LiveRecord;
 
-    /// `as` by name, for the code of an arch the build may leave out.
-    pub fn asName(self: anytype, comptime name: []const u8) @TypeOf(&@field(self.v, name)) {
-        return &@field(self.v, name);
-    }
-
-    pub fn deinit(self: *Rows) void {
-        switch (self.v) {
-            inline else => |*r| if (comptime !isVoid(@TypeOf(r.*))) r.deinit(),
-        }
-    }
-
-    pub fn len(self: *const Rows) usize {
-        switch (self.v) {
-            inline else => |r| if (comptime isVoid(@TypeOf(r))) unreachable else return r.len,
-        }
-    }
-
-    pub fn bytes(self: *const Rows) u64 {
-        switch (self.v) {
-            inline else => |r| if (comptime isVoid(@TypeOf(r))) unreachable else return r.bytes(),
-        }
-    }
-
-    pub fn rowBytes(self: *const Rows) u64 {
-        switch (self.v) {
-            inline else => |r| if (comptime isVoid(@TypeOf(r))) unreachable else return r.rowBytes(),
-        }
-    }
-
-    pub fn releaseHandles(self: *Rows) void {
-        switch (self.v) {
-            inline else => |*r| if (comptime !isVoid(@TypeOf(r.*))) r.releaseHandles(),
-        }
-    }
-
-    pub fn share(self: *const Rows) !Rows {
-        switch (self.v) {
-            inline else => |r, t| if (comptime isVoid(@TypeOf(r))) unreachable else return .{ .v = @unionInit(RowsUnion, @tagName(t), try r.share()) },
-        }
-    }
-
-    pub fn trimmedCopy(self: *const Rows, n: usize, s: mlx.mlx_stream) !Rows {
-        switch (self.v) {
-            inline else => |r, t| if (comptime isVoid(@TypeOf(r))) unreachable else return .{ .v = @unionInit(RowsUnion, @tagName(t), try r.trimmedCopy(n, s)) },
-        }
-    }
-
-    /// The checkpoints these rows can restore from: `cps` without those past the rows, the rest freed.
-    pub fn keepCheckpoints(self: *const Rows, allocator: std.mem.Allocator, cps: []trunk.SSMCheckpoint) []trunk.SSMCheckpoint {
-        switch (self.v) {
-            inline else => |r, t| if (comptime isVoid(@TypeOf(r))) unreachable else return pt(t).keep_through.?(allocator, cps, r.len),
-        }
-    }
-
-    /// The entry as the SSD tier stores it: the arch's own layout for these rows.
-    pub fn persist(
-        self: *const Rows,
-        d: *kv_disk_cache.DiskTier,
-        tokens: []const u32,
-        has_tools: bool,
-        media: pc.MediaStamp,
-        cps: ?[]trunk.SSMCheckpoint,
-        dflash: ?kv_disk_cache.SpecCommit,
-        whole: bool,
-        s: mlx.mlx_stream,
-    ) !kv_disk_cache.PersistOutcome {
-        switch (self.v) {
-            inline else => |*r, t| if (comptime isVoid(@TypeOf(r.*))) unreachable else return pt(t).persist_rows.?(d, r, tokens, has_tools, media, cps, dflash, whole, s),
-        }
-    }
-};
-
-/// What the hot cache keeps per cache for each arch: a field per enabled arch, void where it keeps nothing.
-pub const CacheState = blk: {
-    var names: [tags.len][]const u8 = undefined;
-    var types: [tags.len]type = undefined;
-    var attrs: [tags.len]std.lang.Type.Struct.FieldAttributes = undefined;
-    for (tags, &names, &types, &attrs) |t, *n, *ty, *a| {
-        n.* = @tagName(t);
-        ty.* = Payload(t, .cache_state);
-        a.* = .{ .default_value_ptr = defaultOf(ty.*) };
-    }
-    break :blk @Struct(.auto, null, &names, &types, &attrs);
-};
-
-/// A record an arch keeps beside the cache's entries (a live state's): its tokens, readiness, tools flag, KV width,
-/// and media boundary.
-pub const LiveRecord = @import("traits.zig").LiveRecord;
-
-/// The `i`th such record over every enabled arch; null past the last. An arch that keeps none has no `live_record`.
+/// The `i`th live record on `cs`; null past the last.
 pub fn liveRecord(cs: *const CacheState, i: usize) ?LiveRecord {
-    var at = i;
-    inline for (tags) |t| {
-        if (comptime !isVoid(Payload(t, .cache_state))) {
-            if (comptime pt(t).live_record) |f| {
-                var n: usize = 0;
-                while (f(&@field(cs, @tagName(t)), n)) |r| : (n += 1) {
-                    if (n == at) return r;
-                }
-                at -= n;
-            }
-        }
-    }
-    return null;
+    const tag = cs.tag orelse return null;
+    const ptr = cs.ptr orelse return null;
+    const f = vtable.get(tag).prefix.live_record orelse return null;
+    return f(ptr, i);
 }
 
 pub fn deinitCacheState(cs: *CacheState, allocator: std.mem.Allocator) void {
-    inline for (tags) |t| {
-        if (comptime !isVoid(Payload(t, .cache_state))) @field(cs, @tagName(t)).deinit(allocator);
-    }
+    cs.deinit(allocator);
 }
 
 pub fn reset(s: State) void {
-    switch (s) {
-        inline else => |p, t| if (comptime isVoid(@TypeOf(p))) unreachable else pt(t).reset.?(p),
-    }
+    vtable.get(s.tag).prefix.reset.?(s.ptr);
 }
 
-/// Feeds the restored request state into a restore-tape digest; an arch without the hook adds nothing.
 pub fn stateDigest(s: State, h: *std.crypto.hash.sha2.Sha256, st: mlx.mlx_stream) !void {
-    switch (s) {
-        inline else => |p, t| if (comptime isVoid(@TypeOf(p))) unreachable else if (comptime pt(t).state_digest) |f| try f(p, h, st),
-    }
+    if (vtable.get(s.tag).prefix.state_digest) |f| try f(s.ptr, h, st).unwrap();
 }
 
-/// Feeds the in-checkpoint MTP head's restored state into a restore-tape digest; false when the arch keeps none.
 pub fn headDigest(xfm: *trunk.Trunk, h: *std.crypto.hash.sha2.Sha256, st: mlx.mlx_stream) !bool {
-    switch (registry.handleOf(xfm)) {
-        inline else => |m, t| {
-            const f = (comptime pt(t).head_digest) orelse return false;
-            try f(m, h, st);
-            return true;
-        },
-    }
+    const f = vtable.get(xfm.arch).prefix.head_digest orelse return false;
+    try f(xfm, h, st).unwrap();
+    return true;
 }
 
-/// A lookup may read the arch's state: an arch whose state is lent per request refuses one with none lent, before
-/// anything is touched.
 pub fn liveVariant(s: State) bool {
-    switch (s) {
-        inline else => |p, t| return if (comptime pt(t).live_variant) |f| f(p) else false,
-    }
+    if (vtable.get(s.tag).prefix.live_variant) |f| return f(s.ptr);
+    return false;
 }
 
 pub fn checkLent(s: State) !void {
-    switch (s) {
-        inline else => |p, t| if (comptime isVoid(@TypeOf(p))) unreachable else if (comptime pt(t).check_lent) |f| try f(p),
-    }
+    if (vtable.get(s.tag).prefix.check_lent) |f| try f(s.ptr).unwrap();
 }
 
-/// The request's state is about to be replaced: what the arch keeps of the last one reaches SSD first.
 pub fn handover(hc: *pc.HotPrefixCache, s: State, st: mlx.mlx_stream) void {
-    switch (s) {
-        inline else => |p, t| if (comptime isVoid(@TypeOf(p))) unreachable else if (comptime pt(t).handover) |f| f(hc, p, st),
-    }
+    if (vtable.get(s.tag).prefix.handover) |f| f(hc, s.ptr, st);
 }
 
-/// The live state rolled back in place instead of a stored restore; null when nothing live serves the prompt.
 pub fn rollbackLive(
     hc: *pc.HotPrefixCache,
     s: State,
@@ -264,18 +91,10 @@ pub fn rollbackLive(
     media_limits: kv_disk_cache.MediaLimits,
     ram_match: ?pc.RamMatch,
 ) ?pc.LookupResult {
-    switch (s) {
-        inline else => |p, t| {
-            if (comptime isVoid(@TypeOf(p))) unreachable;
-            const f = (comptime pt(t).rollback_live) orelse return null;
-            return f(hc, p, target_cache, target_moe_seq_offset, st, prompt_ids, has_tools, media_limits, ram_match);
-        },
-    }
+    const f = vtable.get(s.tag).prefix.rollback_live orelse return null;
+    return f(hc, s.ptr, target_cache, target_moe_seq_offset, st, prompt_ids, has_tools, media_limits, ram_match);
 }
 
-/// The SSD arm for the arch's restore target. Null falls back to the cold path: an arch with a state never
-/// restores through the dense chunks. `stepped`: an arch that reads a point in place (`plan_disk_restore`) plans the
-/// restore and leaves it pending on `hc`; any other restores whole.
 pub fn restoreDisk(
     hc: *pc.HotPrefixCache,
     d: *kv_disk_cache.DiskTier,
@@ -285,156 +104,109 @@ pub fn restoreDisk(
     prompt_ids: []const u32,
     has_tools: bool,
     media_limits: kv_disk_cache.MediaLimits,
-    dflash_target: ?pc.DflashTarget,
     st: mlx.mlx_stream,
     stepped: bool,
 ) ?pc.LookupResult {
-    switch (s) {
-        inline else => |p, t| {
-            if (comptime isVoid(@TypeOf(p))) unreachable;
-            if (comptime pt(t).plan_disk_restore) |f| {
-                if (stepped) return f(hc, d, p, target_cache, ram_eff, prompt_ids, has_tools, media_limits);
-            }
-            return pt(t).restore_disk.?(hc, d, p, target_cache, ram_eff, prompt_ids, has_tools, media_limits, dflash_target, st);
-        },
+    const pv = vtable.get(s.tag).prefix;
+    if (pv.plan_disk_restore) |f| {
+        if (stepped) return f(hc, d, s.ptr, target_cache, ram_eff, prompt_ids, has_tools, media_limits);
     }
+    return pv.restore_disk.?(hc, d, s.ptr, target_cache, ram_eff, prompt_ids, has_tools, media_limits, st);
 }
 
-/// Installs the arch's state at the highest checkpoint of `e` at or below `restore_cap`; returns the position it
-/// stands at, 0 when nothing could be installed.
 pub fn restoreEntry(hc: *pc.HotPrefixCache, s: State, e: *pc.Entry, restore_cap: usize, prompt_ids: []const u32) !usize {
-    switch (s) {
-        inline else => |p, t| {
-            if (comptime isVoid(@TypeOf(p))) unreachable;
-            return pt(t).restore_entry.?(hc, p, e, restore_cap, prompt_ids);
-        },
-    }
+    return vtable.get(s.tag).prefix.restore_entry.?(hc, s.ptr, e, restore_cap, prompt_ids).unwrap();
 }
 
-/// Whether a config of this arch owns its own recurrent state (`State`), so RAM restores require checkpoints.
 pub fn ownsState(config: *const model.ModelConfig) bool {
-    const tag = registry.ofModelType(config.model_type) orelse return false;
-    switch (tag) {
-        inline else => |t| return comptime !isVoid(Payload(t, .state)),
-    }
+    const tag = meta.ofModelType(config.model_type) orelse return false;
+    const vt = vtable.getOpt(tag) orelse return false;
+    return vt.prefix.owns_state;
 }
 
-/// Whether a config of this arch restores only from checkpoints, so the cache is off without them.
 pub fn checkpointsRequired(config: *const model.ModelConfig) bool {
-    const tag = registry.ofModelType(config.model_type) orelse return false;
-    switch (tag) {
-        inline else => |t| return if (comptime registry.Mod(t).billing_traits.checkpoints_required) |f| f(config) else false,
-    }
+    const tag = meta.ofModelType(config.model_type) orelse return false;
+    const vt = vtable.getOpt(tag) orelse return false;
+    if (vt.billing.checkpoints_required) |f| return f(config);
+    return false;
 }
 
-/// Whether the loaded model's whole request state is checkpointed as restore points rather than SSM entries, and its
-/// prefill reads the next chunk's rows ahead.
 pub fn restorePointModel(xfm: *trunk.Trunk) bool {
-    switch (registry.handleOf(xfm)) {
-        inline else => |m, t| return if (comptime pt(t).restore_point_model) |f| f(m) else false,
-    }
+    if (vtable.get(xfm.arch).prefix.restore_point_model) |f| return f(xfm);
+    return false;
 }
 
-/// How a loaded model's RAM prefix tier holds reusable state:
-/// `.snapshots` = detached copies inside `HotPrefixCache.entries`;
-/// `.seats` = live per-seat request state parked in-place (served Hy4-Flash / Step-5).
-pub const RamBacking = @import("traits.zig").RamBacking;
+pub const RamBacking = traits_mod.RamBacking;
 
-/// How `xfm`'s RAM prefix tier stores reusable state.
 pub fn ramBacking(xfm: *trunk.Trunk) RamBacking {
-    switch (registry.handleOf(xfm)) {
-        inline else => |m, t| return if (comptime pt(t).ram_backing) |f| f(m) else .snapshots,
-    }
+    if (vtable.get(xfm.arch).prefix.ram_backing) |f| return f(xfm);
+    return .snapshots;
 }
 
-/// Resident bytes held by parked seat `seat_idx` on a `.seats`-backed model; null if the seat is
-/// empty, currently held by an active request, or the arch has no seated backing.
 pub fn parkedSeatBytes(xfm: *trunk.Trunk, seat_idx: usize) ?u64 {
-    switch (registry.handleOf(xfm)) {
-        inline else => |m, t| return if (comptime pt(t).parked_seat_bytes) |f| f(m, seat_idx) else null,
-    }
+    if (vtable.get(xfm.arch).prefix.parked_seat_bytes) |f| return f(xfm, seat_idx);
+    return null;
 }
 
-/// A prefill checkpoint of a restore-point model at `pos`; `to_ssd` says a write-through takes it before the next
-/// forward, so the arch may share its rows. Null for a model that checkpoints by other means.
 pub fn captureCheckpoint(allocator: std.mem.Allocator, xfm: *trunk.Trunk, ctx: *const trunk.ForwardCtx, pos: usize, to_ssd: bool) !?trunk.SSMCheckpoint {
-    switch (registry.handleOf(xfm)) {
-        inline else => |m, t| return if (comptime pt(t).capture_checkpoint) |f| try f(allocator, m, ctx, pos, to_ssd) else null,
-    }
+    if (vtable.get(xfm.arch).prefix.capture_checkpoint) |f| return try f(allocator, xfm, ctx, pos, to_ssd).unwrap();
+    return null;
 }
 
-/// The rows each layer's own row stores hold now, into the chunk's room (`trunk.Room.rows`); untouched where the arch
-/// keeps none beside its KV cache.
 pub fn rowCaps(xfm: *trunk.Trunk, ctx: *const trunk.ForwardCtx, into: *@FieldType(trunk.Room, "rows")) !void {
-    switch (registry.handleOf(xfm)) {
-        inline else => |m, t| if (comptime pt(t).row_caps) |f| try f(m, ctx, into),
-    }
+    if (vtable.get(xfm.arch).prefix.row_caps) |f| try f(xfm, ctx, into).unwrap();
 }
 
-/// The request's last row, bound to the arch's own row stores before its first forward (`kv_cache.Hold.end`): they are
-/// made that long now, as the KV cache is made its reservation. No-op where the arch keeps none.
 pub fn bindRows(xfm: *trunk.Trunk, ctx: *const trunk.ForwardCtx, end: usize) !void {
-    switch (registry.handleOf(xfm)) {
-        inline else => |m, t| if (comptime pt(t).bind_rows) |f| try f(m, ctx, end),
-    }
+    if (vtable.get(xfm.arch).prefix.bind_rows) |f| try f(xfm, ctx, end).unwrap();
 }
 
-/// Checkpoints one RAM entry or one prefill keeps in memory, when the arch caps them below the launch value `global`.
 pub fn checkpointMax(config: *const model.ModelConfig, global: u32) u32 {
-    const tag = registry.ofModelType(config.model_type) orelse return global;
-    switch (tag) {
-        inline else => |t| return if (comptime pt(t).checkpoint_max) |f| f(global) else global,
-    }
+    const tag = meta.ofModelType(config.model_type) orelse return global;
+    const vt = vtable.getOpt(tag) orelse return global;
+    if (vt.prefix.checkpoint_max) |f| return f(global);
+    return global;
 }
 
 /// Checkpoints one RAM entry keeps across commits: the arch's entry cap, else `checkpointMax`.
 pub fn entryCheckpointMax(config: *const model.ModelConfig, global: u32) u32 {
-    const tag = registry.ofModelType(config.model_type) orelse return global;
-    switch (tag) {
-        inline else => |t| return if (comptime pt(t).entry_checkpoint_max) |f| f(global) else checkpointMax(config, global),
-    }
+    const tag = meta.ofModelType(config.model_type) orelse return global;
+    const vt = vtable.getOpt(tag) orelse return global;
+    if (vt.prefix.entry_checkpoint_max) |f| return f(global);
+    return checkpointMax(config, global);
 }
 
 pub const LeanPoints = *const fn ([]trunk.SSMCheckpoint) void;
 
 /// How the arch shares an entry's growing rows between its checkpoints, null when each holds its own.
 pub fn leanPoints(config: *const model.ModelConfig) ?LeanPoints {
-    const tag = registry.ofModelType(config.model_type) orelse return null;
-    switch (tag) {
-        inline else => |t| return pt(t).lean_points,
-    }
+    const tag = meta.ofModelType(config.model_type) orelse return null;
+    const vt = vtable.getOpt(tag) orelse return null;
+    return vt.prefix.lean_points;
 }
 
 /// The most restore points one SSD entry keeps, when the arch states a cap.
 pub fn diskCheckpointCap(config: *const model.ModelConfig) ?u32 {
-    const tag = registry.ofModelType(config.model_type) orelse return null;
-    switch (tag) {
-        inline else => |t| return pt(t).disk_checkpoint_cap,
-    }
+    const tag = meta.ofModelType(config.model_type) orelse return null;
+    const vt = vtable.getOpt(tag) orelse return null;
+    return vt.prefix.disk_checkpoint_cap;
 }
 
-/// The stream a prefix cache's arrays live on: a Cooler load's side (`cooler_side`), null for MLX's.
-pub const arraysOn = @import("../cooler_side.zig").stream;
+pub fn arraysOn(_: *const model.ModelConfig) ?mlx.mlx_stream {
+    return mlx.engine.stream();
+}
 
-/// The arch keeps its off-grid restore points (a prompt end, a reply end) in RAM under SSD-first, writing them only
-/// when they would be lost or no newer point extends them (docs/engine-prefix-cache.md#held-points).
 pub fn holdsOffGridPoints(config: *const model.ModelConfig) bool {
-    const tag = registry.ofModelType(config.model_type) orelse return false;
-    return switch (tag) {
-        inline else => |t| registry.Mod(t).billing_traits.holds_off_grid_points,
-    };
+    const tag = meta.ofModelType(config.model_type) orelse return false;
+    const vt = vtable.getOpt(tag) orelse return false;
+    return vt.billing.holds_off_grid_points;
 }
 
-/// Tells the SSD tier how the arch's restore points split into rows that grow with the prompt and fixed arrays.
 pub fn setDiskGrownSpec(allocator: std.mem.Allocator, config: *const model.ModelConfig, tier: *kv_disk_cache.DiskTier) !void {
-    const tag = registry.ofModelType(config.model_type) orelse return;
-    switch (tag) {
-        inline else => |t| if (comptime pt(t).set_disk_grown_spec) |f| try f(allocator, config, tier),
-    }
+    const tag = @import("config.zig").tagOf(config) orelse return;
+    if (vtable.get(tag).prefix.set_disk_grown_spec) |f| try f(allocator, config, tier).unwrap();
 }
 
-/// Snapshots a request's SSD KV-offload pages into `<tier.root>/kvp/e<entry_id>.kvp` + `.kvi` and
-/// registers the sidecar with `DiskTier.adoptSealedKvp`. No-op for archs without `commitKvOffloadSidecar`.
 pub fn commitKvOffloadSidecar(
     handle: arch_state.Handle,
     cache: *trunk.KVCache,
@@ -446,16 +218,13 @@ pub fn commitKvOffloadSidecar(
     s: mlx.mlx_stream,
 ) void {
     const xfm = arch_state.trunk(handle);
-    const tag = registry.ofModelType(xfm.config.model_type) orelse return;
-    switch (tag) {
-        inline else => |t| if (comptime @hasDecl(P(t), "commitKvOffloadSidecar")) {
-            P(t).commitKvOffloadSidecar(xfm, cache, mtp_cache, mtp_pos, tier, entry_id, limit_pos, s);
-        },
+    const tag = meta.ofModelType(xfm.config.model_type) orelse return;
+    const vt = vtable.getOpt(tag) orelse return;
+    if (vt.prefix.commit_kv_offload_sidecar) |f| {
+        f(xfm, cache, mtp_cache, mtp_pos, tier, entry_id, limit_pos, s);
     }
 }
 
-/// Restores a sealed `<tier.root>/kvp/e<entry_id>.kvp` sidecar into a freshly bound offload slot.
-/// Returns `true` if restored, `false` if this arch has no KV-offload sidecar hook.
 pub fn restoreKvOffloadSidecar(
     handle: arch_state.Handle,
     cache: *trunk.KVCache,
@@ -468,16 +237,13 @@ pub fn restoreKvOffloadSidecar(
     s: mlx.mlx_stream,
 ) !bool {
     const xfm = arch_state.trunk(handle);
-    const tag = registry.ofModelType(xfm.config.model_type) orelse return false;
-    return switch (tag) {
-        inline else => |t| if (comptime @hasDecl(P(t), "restoreKvOffloadSidecar"))
-            try P(t).restoreKvOffloadSidecar(xfm, cache, ssm_entries, mtp_cache, tier, entry_id, restored_tokens, mtp_tokens, s)
-        else
-            false,
-    };
+    const tag = @import("config.zig").tagOf(&xfm.config) orelse return false;
+    if (vtable.get(tag).prefix.restore_kv_offload_sidecar) |f| {
+        return try f(xfm, cache, ssm_entries, mtp_cache, tier, entry_id, restored_tokens, mtp_tokens, s).unwrap();
+    }
+    return false;
 }
 
-/// Prefix-cache policy resolved once from an arch's compile-time facts and prefix hooks (`model_load.attachPrefixCache`).
 pub const Traits = struct {
     disk_cp_thin: trunk.ThinPolicy,
     ram_cp_thin: trunk.ThinPolicy,
@@ -487,7 +253,6 @@ pub const Traits = struct {
 };
 
 pub fn traits(config: *const model.ModelConfig, ram_enabled: bool) Traits {
-    assertContracts();
     const arch_config = @import("config.zig");
     const state_beside_kv = arch_config.fact(config, "state_beside_kv");
     const long_ctx = config.longCtxGated();
@@ -505,288 +270,279 @@ pub fn traits(config: *const model.ModelConfig, ram_enabled: bool) Traits {
     };
 }
 
-/// Compile-time check of every enabled arch's `prefix_traits` contract. Called from GPU-tier entrypoints
-/// (`traits`, `registry_test`) rather than a top-level `comptime` block so MLX-free host-tier tests that
-/// only inspect `CacheState` or `checkpointsRequired` do not materialize GPU prefix hooks.
-pub fn assertContracts() void {
-    comptime {
-        const arch_config = @import("config.zig");
-        for (tags) |t| {
-            const Mod = registry.Mod(t);
-            const pref = pt(t);
-            const owns_state = !isVoid(Payload(t, .state));
-            const owns_rows = !isVoid(Payload(t, .rows));
-            const has_grown_spec = pref.set_disk_grown_spec != null;
-            const facts = if (@hasDecl(Mod, "config_facts")) Mod.config_facts else arch_config.Facts{};
+/// Kept as a no-op entry point for tests (`validateContracts` in `vtable_builder.zig` verifies all contracts at comptime).
+pub fn assertContracts() void {}
 
-            if (owns_state) {
-                if (pref.reset == null) @compileError(@tagName(t) ++ " declares prefix_traits State without reset");
-                if (pref.restore_disk == null) @compileError(@tagName(t) ++ " declares prefix_traits State without restore_disk");
-                if (pref.restore_entry == null) @compileError(@tagName(t) ++ " declares prefix_traits State without restore_entry");
-                if (pref.state_digest == null) @compileError(@tagName(t) ++ " declares prefix_traits State without state_digest");
-            }
-            if (owns_rows) {
-                if (pref.keep_through == null) @compileError(@tagName(t) ++ " declares prefix_traits Rows without keep_through");
-                if (pref.persist_rows == null) @compileError(@tagName(t) ++ " declares prefix_traits Rows without persist_rows");
-            }
-            // Every arch with grown-row restore points (`State` + `set_disk_grown_spec`) keeps its state beside KVCache
-            // and needs a >= 64 SSD checkpoint cap for 8192-token grids out to 1M context.
-            if (owns_state and has_grown_spec) {
-                if (!facts.state_beside_kv)
-                    @compileError(@tagName(t) ++ " declares State + set_disk_grown_spec without config_facts.state_beside_kv = true");
-                if (pref.disk_checkpoint_cap == null or pref.disk_checkpoint_cap.? < 64)
-                    @compileError(@tagName(t) ++ " declares State + set_disk_grown_spec without prefix_traits.disk_checkpoint_cap >= 64");
-            }
-            // Any arch declaring custom `ram_backing` must be SSD-first capable or long-context gated.
-            if (pref.ram_backing != null) {
-                if (!(facts.ssd_first_capable or facts.long_ctx_gated))
-                    @compileError(@tagName(t) ++ " declares prefix_traits.ram_backing without ssd_first_capable or long_ctx_gated");
-            }
-        }
-    }
-}
-
-/// The forward context's request when its arch's prefill chunks and checkpoints by it; null otherwise (an arch whose
-/// restore points come from its model, `captureCheckpoint`, keeps its request out of the prefill loop).
 pub fn prefillRequest(ctx: *const trunk.ForwardCtx) ?arch_state.RequestRef {
     const request = arch_state.requestOf(ctx) orelse return null;
-    switch (request.arch()) {
-        inline else => |t| return if (comptime pt(t).capture_request != null) request else null,
-    }
+    return if (vtable.get(request.arch()).prefix.capture_request != null) request else null;
 }
 
-/// A prefill checkpoint of the request at absolute `pos`.
 pub fn captureRequest(allocator: std.mem.Allocator, request: arch_state.RequestRef, pos: usize, s: mlx.mlx_stream) !trunk.SSMCheckpoint {
-    if (comptime arch_state.request_archs.len == 0) unreachable;
-    switch (request.member) {
-        inline else => |r, m| {
-            const t = @field(Tag, @tagName(m));
-            const f = (comptime pt(t).capture_request) orelse unreachable;
-            return f(allocator, r, pos, s);
-        },
-    }
+    const f = vtable.get(request.arch()).prefix.capture_request orelse unreachable;
+    return f(allocator, request.ptr, pos, s).unwrap();
 }
 
-/// Whether a checkpoint may be kept at `pos`: any position without a request, the arch's own boundaries with one.
 pub fn restorableCheckpoint(request: ?arch_state.RequestRef, pos: usize) bool {
     const r = request orelse return true;
-    switch (r.arch()) {
-        inline else => |t| return if (comptime pt(t).restorable_at) |f| f(pos) else true,
-    }
+    if (vtable.get(r.arch()).prefix.restorable_at) |f| return f(pos);
+    return true;
 }
 
 /// The absolute-position grid a request's prefill chunks on, when the request's arch overrides the launch stride.
 pub fn requestCheckpointStride(request: arch_state.RequestRef) ?usize {
-    switch (request.arch()) {
-        inline else => |t| {
-            if (comptime pt(t).request_checkpoint_stride) |f| return f();
-        },
-    }
+    if (vtable.get(request.arch()).prefix.request_checkpoint_stride) |f| return f();
     return null;
 }
 
 /// The grid its checkpoints are kept on, when the request's arch overrides the chunk stride.
 pub fn requestCaptureStride(request: arch_state.RequestRef) ?usize {
-    switch (request.arch()) {
-        inline else => |t| {
-            if (comptime pt(t).request_capture_stride) |f| return f();
-        },
-    }
+    if (vtable.get(request.arch()).prefix.request_capture_stride) |f| return f();
     return null;
 }
 
 /// Tail tokens the chunk loop holds back for the final checkpoint, for a prompt of `prompt_len` starting at `offset`,
 /// as the request's own arch counts them.
 pub fn requestCaptureBackoff(request: arch_state.RequestRef, cap: u32, offset: usize, prompt_len: usize) usize {
-    switch (request.arch()) {
-        inline else => |t| {
-            if (comptime pt(t).request_capture_backoff) |f| return f(cap, offset, prompt_len);
-        },
-    }
+    if (vtable.get(request.arch()).prefix.request_capture_backoff) |f| return f(cap, offset, prompt_len);
     @panic("no arch keeps a slot request");
 }
 
 /// The end of the next prefill chunk, when the request's arch overrides the default chunk grid walk.
 pub fn requestChunkEnd(request: arch_state.RequestRef, pos: usize, prefix_len: usize, default_chunk: usize, grid: usize, offset: usize, adaptive_width: bool) ?usize {
-    switch (request.arch()) {
-        inline else => |t| {
-            if (comptime pt(t).request_chunk_end) |f| return f(pos, prefix_len, default_chunk, grid, offset, adaptive_width);
-        },
-    }
+    if (vtable.get(request.arch()).prefix.request_chunk_end) |f| return f(pos, prefix_len, default_chunk, grid, offset, adaptive_width);
     return null;
 }
 
-/// The stored-state layout the SSD namespace is keyed by, when the loaded arch names more than the config's own tag.
 pub fn diskLayoutKey(allocator: std.mem.Allocator, config: *const model.ModelConfig, model_dir: []const u8, xfm: *trunk.Trunk) !?[]u8 {
-    switch (registry.handleOf(xfm)) {
-        inline else => |_, t| return if (comptime pt(t).disk_layout_key) |f| f(allocator, config, model_dir, xfm) else null,
-    }
+    if (vtable.get(xfm.arch).prefix.disk_layout_key) |f| return f(allocator, config, model_dir, xfm).unwrap();
+    return null;
 }
 
-/// A committed MTP head's snapshot adopted into the loaded model's own head, as `plan` decided. Null leaves the head
-/// blind: an arch with no in-checkpoint head declines every snapshot.
-pub fn adoptSpecHead(xfm: *trunk.Trunk, plan: pc.SpecAdopt, snap: *const pc.DflashSnap, base_pos: *usize) ?usize {
-    switch (registry.handleOf(xfm)) {
-        inline else => |m, t| return if (comptime pt(t).adopt_spec_head) |f| f(m, plan, snap, base_pos) else null,
-    }
+pub fn adoptSpecHead(xfm: *trunk.Trunk, plan: pc.SpecAdopt, snap: *const pc.SpecSnap, base_pos: *usize) ?usize {
+    if (vtable.get(xfm.arch).prefix.adopt_spec_head) |f| return f(xfm, plan, snap, base_pos);
+    return null;
 }
 
-/// SSM entry accelerators (the QSA history buffers, the GDN replay) belong to the arch that carries that state.
-pub const aux = firstWith("aux") orelse struct {
-    const mlx_pages = @import("../mlx_pages.zig");
-    pub const QSA_RING_ROWS: c_int = 32;
-    pub const QSA_MAX_COMPRESS_RATIO: c_int = 8;
-    pub const QSA_HEAD_MARKS_MAX: usize = 0;
-    pub const QsaHeadMark = struct {
-        pos: c_int = 0,
-        rows: mlx.mlx_array = .{ .ctx = null },
-    };
-    pub const QsaHeadMarkSet = struct {
-        pub fn slice(_: *const @This()) []const QsaHeadMark {
-            return &.{};
-        }
-        pub fn share(_: []const QsaHeadMark) @This() {
-            return .{};
-        }
-        pub fn deinit(_: *@This()) void {}
-        pub fn bytes(_: *const @This()) u64 {
-            return 0;
-        }
-        pub fn put(_: *@This(), _: c_int, rows: mlx.mlx_array) void {
-            if (rows.ctx != null) _ = mlx.mlx_array_free(rows);
-        }
-    };
-    pub const ssm_hooks: ?*const ssm_cache.AuxHooks = null;
-    pub const VerifyQsaSaved = struct {};
-    pub fn verifyQsaCapture(_: std.mem.Allocator, _: *const ssm_cache.SSMCacheEntry, _: *ssm_cache.SSMCacheEntrySnapshot, _: mlx.mlx_stream) !VerifyQsaSaved {
+/// Runtime-dispatched SSM entry accelerators (QSA history buffers, GDN replay).
+pub const aux = struct {
+    pub const QSA_RING_ROWS = prefix_aux.QSA_RING_ROWS;
+    pub const QSA_MAX_COMPRESS_RATIO = prefix_aux.QSA_MAX_COMPRESS_RATIO;
+    pub const QSA_HEAD_MARKS_MAX = prefix_aux.QSA_HEAD_MARKS_MAX;
+    pub const QsaHeadMark = prefix_aux.QsaHeadMark;
+    pub const QsaHeadMarkSet = prefix_aux.QsaHeadMarkSet;
+    pub const VerifyQsaSaved = handles.VerifyQsaSavedBox;
+
+    pub fn ssmHooks() ?*const ssm_cache.AuxHooks {
+        return if (vtable.prefixAux()) |a| a.ssm_hooks else null;
+    }
+
+    pub fn verifyQsaCapture(allocator: std.mem.Allocator, e: *const ssm_cache.SSMCacheEntry, snap: *ssm_cache.SSMCacheEntrySnapshot, s: mlx.mlx_stream) !VerifyQsaSaved {
+        if (vtable.prefixAux()) |a| return a.verify_qsa_capture(allocator, e, snap, s).unwrap();
         return .{};
     }
-    pub fn verifyQsaRestore(_: *ssm_cache.SSMCacheEntry, _: *VerifyQsaSaved, _: mlx.mlx_stream) void {}
-    pub fn verifyQsaDeinit(_: *VerifyQsaSaved) void {}
-    pub fn clearQsaReservation(_: *ssm_cache.SSMCacheEntry) void {}
+
+    pub fn verifyQsaRestore(e: *ssm_cache.SSMCacheEntry, saved: *VerifyQsaSaved, s: mlx.mlx_stream) void {
+        if (vtable.prefixAux()) |a| a.verify_qsa_restore(e, saved, s);
+    }
+
+    pub fn verifyQsaDeinit(saved: *VerifyQsaSaved) void {
+        if (vtable.prefixAux()) |a| a.verify_qsa_deinit(saved);
+    }
+
+    pub fn clearQsaReservation(e: *ssm_cache.SSMCacheEntry) void {
+        if (vtable.prefixAux()) |a| a.clear_qsa_reservation(e);
+    }
+
     pub fn keptPooledBlocks(keep_rows: c_int, ratio: c_int) c_int {
+        if (vtable.prefixAux()) |a| return a.kept_pooled_blocks(keep_rows, ratio);
         return @divTrunc(keep_rows, ratio);
     }
-    pub fn truncatePooled(_: *mlx.mlx_array, _: c_int, _: c_int, _: mlx.mlx_stream, _: bool) !void {}
-    pub fn seedCapBuf(_: mlx.mlx_stream, _: mlx.mlx_array, _: usize, _: usize) !mlx_pages.InPlace {
+
+    pub fn truncatePooled(arr: *mlx.mlx_array, keep_blocks: c_int, ratio: c_int, s: mlx.mlx_stream, owned: bool) !void {
+        if (vtable.prefixAux()) |a| try a.truncate_pooled(arr, keep_blocks, ratio, s, owned).unwrap();
+    }
+
+    pub fn seedCapBuf(s: mlx.mlx_stream, arr: mlx.mlx_array, cap: usize, dim: usize) !mlx_pages.InPlace {
+        if (vtable.prefixAux()) |a| return a.seed_cap_buf(s, arr, cap, dim).unwrap();
         return .none;
     }
-    pub fn capBufAppend(_: mlx.mlx_stream, _: *mlx_pages.InPlace, _: *mlx.mlx_array, _: *c_int, _: mlx.mlx_array, _: usize, _: trunk.Hold, _: usize) !void {}
-    pub fn qsaHistoryRows(_: *const ssm_cache.SSMCacheEntry) c_int {
+
+    pub fn capBufAppend(s: mlx.mlx_stream, buf: *mlx_pages.InPlace, arr: *mlx.mlx_array, rows: *c_int, add: mlx.mlx_array, dim: usize, hold: trunk.Hold, block: usize) !void {
+        if (vtable.prefixAux()) |a| try a.cap_buf_append(s, buf, arr, rows, add, dim, hold, block).unwrap();
+    }
+
+    pub fn qsaHistoryRows(e: *const ssm_cache.SSMCacheEntry) c_int {
+        if (vtable.prefixAux()) |a| return a.qsa_history_rows(e);
         return 0;
     }
-    pub fn qsaRawKeyBytes(_: *const ssm_cache.SSMCacheEntry) u64 {
+
+    pub fn qsaRawKeyBytes(e: *const ssm_cache.SSMCacheEntry) u64 {
+        if (vtable.prefixAux()) |a| return a.qsa_raw_key_bytes(e);
         return 0;
     }
-    pub fn ssmAuxIsQsaHistory(_: *const ssm_cache.SSMCacheEntry) bool {
+
+    pub fn ssmAuxIsQsaHistory(e: *const ssm_cache.SSMCacheEntry) bool {
+        if (vtable.prefixAux()) |a| return a.ssm_aux_is_qsa_history(e);
         return false;
     }
-    pub fn ssmFreeQsaState(_: *ssm_cache.SSMCacheEntry) void {}
-    pub fn qsaKeyAppendPlan(rows: usize, cap: usize, add: usize, _: trunk.Hold, _: usize) struct { new_cap: usize, write_at: usize, new_rows: usize } {
+
+    pub fn ssmFreeQsaState(e: *ssm_cache.SSMCacheEntry) void {
+        if (vtable.prefixAux()) |a| a.ssm_free_qsa_state(e);
+    }
+
+    pub fn qsaKeyAppendPlan(rows: usize, cap: usize, add: usize, hold: trunk.Hold, block: usize) vtable.QsaKeyAppendPlan {
+        if (vtable.prefixAux()) |a| return a.qsa_key_append_plan(rows, cap, add, hold, block);
         return .{ .new_cap = @max(cap, rows + add), .write_at = rows, .new_rows = rows + add };
     }
-    pub fn qsaPooledCapacity(_: ?[]const ssm_cache.SSMCacheEntry) usize {
+
+    pub fn qsaPooledCapacity(entries: ?[]const ssm_cache.SSMCacheEntry) usize {
+        if (vtable.prefixAux()) |a| return a.qsa_pooled_capacity(entries);
         return 0;
     }
-    pub fn qsaLeftoverAt(_: mlx.mlx_array, _: c_int, _: c_int, _: c_int, _: mlx.mlx_stream) !mlx.mlx_array {
+
+    pub fn qsaLeftoverAt(arr: mlx.mlx_array, total: c_int, ratio: c_int, pos: c_int, s: mlx.mlx_stream) !mlx.mlx_array {
+        if (vtable.prefixAux()) |a| return a.qsa_leftover_at(arr, total, ratio, pos, s).unwrap();
         return .{ .ctx = null };
     }
-    pub fn qsaResliceToKeep(_: *ssm_cache.SSMCacheEntry, _: c_int, _: mlx.mlx_stream) !bool {
+
+    pub fn qsaResliceToKeep(e: *ssm_cache.SSMCacheEntry, keep: c_int, s: mlx.mlx_stream) !bool {
+        if (vtable.prefixAux()) |a| return a.qsa_reslice_to_keep(e, keep, s).unwrap();
         return false;
     }
-    pub fn applyQsaHistoryAt(_: []ssm_cache.SSMCacheEntry, _: *const ssm_cache.SSMCheckpoint, _: usize, _: mlx.mlx_stream, _: bool) !void {}
-    pub fn attachQsaHistoryToLatest(_: []ssm_cache.SSMCheckpoint, _: []const ssm_cache.SSMCacheEntry, _: mlx.mlx_stream) !void {}
-    pub fn handoffQsaHistoryToLatest(_: []ssm_cache.SSMCheckpoint, _: []const ssm_cache.SSMCacheEntry, _: mlx.mlx_stream) !void {}
-    pub fn lendQsaHistoryToLatest(_: []ssm_cache.SSMCheckpoint, _: []const ssm_cache.SSMCacheEntry, _: mlx.mlx_stream) !void {}
-    pub fn commitQsaHistoryToLatest(_: []ssm_cache.SSMCheckpoint, _: []const ssm_cache.SSMCacheEntry, _: mlx.mlx_stream) !void {}
-    pub fn sliceQsaHistoryOntoCheckpoint(_: *ssm_cache.SSMCheckpoint, _: *const ssm_cache.SSMCheckpoint, _: usize, _: mlx.mlx_stream) !void {}
-    pub fn keepOnlyLatestQsaHistory(_: []ssm_cache.SSMCheckpoint) void {}
-    pub fn dropQsaHistory(_: *ssm_cache.SSMCheckpoint) void {}
-    pub fn reserveQsaHistoryWithHead(_: ?[]ssm_cache.SSMCacheEntry, _: ?*ssm_cache.SSMCacheEntry, _: trunk.Hold) void {}
-    pub fn growQsaHistoryAhead(_: ?[]ssm_cache.SSMCacheEntry, _: usize, _: mlx.mlx_stream) !void {}
-    pub fn checkpointHasQsaPooled(_: *const ssm_cache.SSMCheckpoint) bool {
+
+    pub fn applyQsaHistoryAt(entries: []ssm_cache.SSMCacheEntry, cp: *const ssm_cache.SSMCheckpoint, pos: usize, s: mlx.mlx_stream, strict: bool) !void {
+        if (vtable.prefixAux()) |a| try a.apply_qsa_history_at(entries, cp, pos, s, strict).unwrap();
+    }
+
+    pub fn attachQsaHistoryToLatest(cps: []ssm_cache.SSMCheckpoint, entries: []const ssm_cache.SSMCacheEntry, s: mlx.mlx_stream) !void {
+        if (vtable.prefixAux()) |a| try a.attach_qsa_history_to_latest(cps, entries, s).unwrap();
+    }
+
+    pub fn handoffQsaHistoryToLatest(cps: []ssm_cache.SSMCheckpoint, entries: []const ssm_cache.SSMCacheEntry, s: mlx.mlx_stream) !void {
+        if (vtable.prefixAux()) |a| try a.handoff_qsa_history_to_latest(cps, entries, s).unwrap();
+    }
+
+    pub fn lendQsaHistoryToLatest(cps: []ssm_cache.SSMCheckpoint, entries: []const ssm_cache.SSMCacheEntry, s: mlx.mlx_stream) !void {
+        if (vtable.prefixAux()) |a| try a.lend_qsa_history_to_latest(cps, entries, s).unwrap();
+    }
+
+    pub fn commitQsaHistoryToLatest(cps: []ssm_cache.SSMCheckpoint, entries: []const ssm_cache.SSMCacheEntry, s: mlx.mlx_stream) !void {
+        if (vtable.prefixAux()) |a| try a.commit_qsa_history_to_latest(cps, entries, s).unwrap();
+    }
+
+    pub fn sliceQsaHistoryOntoCheckpoint(dst: *ssm_cache.SSMCheckpoint, src: *const ssm_cache.SSMCheckpoint, pos: usize, s: mlx.mlx_stream) !void {
+        if (vtable.prefixAux()) |a| try a.slice_qsa_history_onto_checkpoint(dst, src, pos, s).unwrap();
+    }
+
+    pub fn keepOnlyLatestQsaHistory(cps: []ssm_cache.SSMCheckpoint) void {
+        if (vtable.prefixAux()) |a| a.keep_only_latest_qsa_history(cps);
+    }
+
+    pub fn dropQsaHistory(cp: *ssm_cache.SSMCheckpoint) void {
+        if (vtable.prefixAux()) |a| a.drop_qsa_history(cp);
+    }
+
+    pub fn reserveQsaHistoryWithHead(entries: ?[]ssm_cache.SSMCacheEntry, head: ?*ssm_cache.SSMCacheEntry, hold: trunk.Hold) void {
+        if (vtable.prefixAux()) |a| a.reserve_qsa_history_with_head(entries, head, hold);
+    }
+
+    pub fn growQsaHistoryAhead(entries: ?[]ssm_cache.SSMCacheEntry, rows: usize, s: mlx.mlx_stream) !void {
+        if (vtable.prefixAux()) |a| try a.grow_qsa_history_ahead(entries, rows, s).unwrap();
+    }
+
+    pub fn checkpointHasQsaPooled(cp: *const ssm_cache.SSMCheckpoint) bool {
+        if (vtable.prefixAux()) |a| return a.checkpoint_has_qsa_pooled(cp);
         return false;
     }
-    pub fn checkpointListHasQsaPooled(_: []const ssm_cache.SSMCheckpoint) bool {
+
+    pub fn checkpointListHasQsaPooled(cps: []const ssm_cache.SSMCheckpoint) bool {
+        if (vtable.prefixAux()) |a| return a.checkpoint_list_has_qsa_pooled(cps);
         return false;
     }
-    pub fn checkpointQsaCoversPos(_: *const ssm_cache.SSMCheckpoint, _: *const ssm_cache.SSMCheckpoint, _: usize) bool {
+
+    pub fn checkpointQsaCoversPos(a_cp: *const ssm_cache.SSMCheckpoint, b_cp: *const ssm_cache.SSMCheckpoint, pos: usize) bool {
+        if (vtable.prefixAux()) |a| return a.checkpoint_qsa_covers_pos(a_cp, b_cp, pos);
         return true;
     }
-    pub fn entriesHaveQsaHistory(_: []const ssm_cache.SSMCacheEntry) bool {
+
+    pub fn entriesHaveQsaHistory(entries: []const ssm_cache.SSMCacheEntry) bool {
+        if (vtable.prefixAux()) |a| return a.entries_have_qsa_history(entries);
         return false;
     }
-    pub fn qsaRestoreSatisfiesForward(_: []const ssm_cache.SSMCacheEntry, _: usize) bool {
+
+    pub fn qsaRestoreSatisfiesForward(entries: []const ssm_cache.SSMCacheEntry, pos: usize) bool {
+        if (vtable.prefixAux()) |a| return a.qsa_restore_satisfies_forward(entries, pos);
         return true;
     }
-    pub fn snapshotHasQsaHistory(_: *const ssm_cache.SSMCacheEntrySnapshot) bool {
+
+    pub fn snapshotHasQsaHistory(snap: *const ssm_cache.SSMCacheEntrySnapshot) bool {
+        if (vtable.prefixAux()) |a| return a.snapshot_has_qsa_history(snap);
         return false;
     }
-    pub fn snapshotHasLoopExtraKv(_: *const ssm_cache.SSMCacheEntrySnapshot) bool {
+
+    pub fn snapshotHasLoopExtraKv(snap: *const ssm_cache.SSMCacheEntrySnapshot) bool {
+        if (vtable.prefixAux()) |a| return a.snapshot_has_loop_extra_kv(snap);
         return false;
     }
-    pub fn slicedLoopExtraKvBytes(_: *const ssm_cache.SSMCacheEntrySnapshot, _: usize, _: usize) u64 {
+
+    pub fn slicedLoopExtraKvBytes(snap: *const ssm_cache.SSMCacheEntrySnapshot, pos: usize, limit: usize) u64 {
+        if (vtable.prefixAux()) |a| return a.sliced_loop_extra_kv_bytes(snap, pos, limit);
         return 0;
     }
 };
 
-/// The QSA-history section of an SSD record: the same arch's, with the sidecar file it writes.
-pub const disk = firstWith("disk") orelse struct {
+/// Runtime-dispatched QSA-history section of an SSD record.
+pub const disk = struct {
     const DiskTier = kv_disk_cache.DiskTier;
-    pub fn qsaHistoryRowsOf(_: *const trunk.SSMCheckpoint) c_int {
+
+    pub fn qsaHistoryRowsOf(cp: *const trunk.SSMCheckpoint) c_int {
+        if (vtable.prefixDisk()) |d| return d.qsa_history_rows_of(cp);
         return 0;
     }
-    pub fn newestQsaCheckpoint(_: []const trunk.SSMCheckpoint) ?*const trunk.SSMCheckpoint {
+
+    pub fn newestQsaCheckpoint(cps: []const trunk.SSMCheckpoint) ?*const trunk.SSMCheckpoint {
+        if (vtable.prefixDisk()) |d| return d.newest_qsa_checkpoint(cps);
         return null;
     }
-    pub fn writeQsaHistoryFile(_: *DiskTier, _: []const u8, _: *const trunk.SSMCheckpoint, _: mlx.mlx_stream) !u64 {
+
+    pub fn writeQsaHistoryFile(tier: *DiskTier, path: []const u8, cp: *const trunk.SSMCheckpoint, s: mlx.mlx_stream) !u64 {
+        if (vtable.prefixDisk()) |d| return d.write_qsa_history_file(tier, path, cp, s).unwrap();
         return 0;
     }
-    pub fn loadQsaHistoryFile(_: *DiskTier, _: u64, _: usize) !trunk.SSMCheckpoint {
+
+    pub fn loadQsaHistoryFile(tier: *DiskTier, id: u64, pos: usize) !trunk.SSMCheckpoint {
+        if (vtable.prefixDisk()) |d| return d.load_qsa_history_file(tier, id, pos).unwrap();
         return error.DiskCacheNoCheckpoint;
     }
+
     pub fn persistQsaHistory(
-        _: *DiskTier,
-        _: []const u8,
-        _: ?[]const trunk.SSMCheckpoint,
+        tier: *DiskTier,
+        path: []const u8,
+        cps: ?[]const trunk.SSMCheckpoint,
         inherited: bool,
         inherited_rows: u32,
         held_bytes: u64,
         held_has_pooled: bool,
-        _: u32,
-        _: mlx.mlx_stream,
-        _: DiskTier.SegPrev,
+        kv_bits: u32,
+        s: mlx.mlx_stream,
+        seg_prev: DiskTier.SegPrev,
     ) !DiskTier.QsaHistoryResult {
+        if (vtable.prefixDisk()) |d| return d.persist_qsa_history(tier, path, cps, inherited, inherited_rows, held_bytes, held_has_pooled, kv_bits, s, seg_prev).unwrap();
         return .{ .inherited = inherited, .rows = inherited_rows, .bytes = if (inherited) 0 else held_bytes, .has_pooled = held_has_pooled };
     }
-    pub fn linkInheritedQsa(_: *DiskTier, _: DiskTier.ChunkDonor, _: u64) bool {
+
+    pub fn linkInheritedQsa(tier: *DiskTier, donor: DiskTier.ChunkDonor, entry_id: u64) bool {
+        if (vtable.prefixDisk()) |d| return d.link_inherited_qsa(tier, donor, entry_id);
         return false;
     }
 };
 
-test "the dispatch unions have one prong per enabled arch, in registry order" {
-    inline for (.{ State, RowsUnion }) |U| {
-        const names = @typeInfo(U).@"union".field_names;
-        try std.testing.expectEqual(tags.len, names.len);
-        inline for (names, tags) |name, t| try std.testing.expectEqualStrings(@tagName(t), name);
-    }
-    const names = @typeInfo(CacheState).@"struct".field_names;
-    try std.testing.expectEqual(tags.len, names.len);
-    inline for (names, tags) |name, t| try std.testing.expectEqualStrings(@tagName(t), name);
-}
-
-test "every enabled arch has a prefix_traits contract, and only the archs with the state declare it" {
-    inline for (tags) |t| {
-        const pref = pt(t);
-        const owns_rows = comptime !isVoid(Payload(t, .rows));
-        const owns_state = comptime !isVoid(Payload(t, .state));
-        try std.testing.expectEqual(owns_rows, comptime @hasDecl(P(t), "Rows"));
-        try std.testing.expectEqual(owns_state, comptime @hasDecl(P(t), "State"));
-        if (owns_state) {
+test "every enabled arch has a valid prefix contract in vtable" {
+    for (vtable.all()) |vt| {
+        const pref = vt.prefix;
+        if (pref.owns_state) {
             try std.testing.expect(pref.reset != null and pref.restore_disk != null and pref.restore_entry != null);
-        }
-        if (owns_rows) {
-            try std.testing.expect(pref.keep_through != null and pref.persist_rows != null);
         }
     }
 }
@@ -794,13 +550,11 @@ test "every enabled arch has a prefix_traits contract, and only the archs with t
 test "only an arch whose request state is a checkpoint requires checkpoints" {
     const rows = [_]struct { model_type: []const u8, want: bool }{
         .{ .model_type = "deepseek_v41", .want = true },
-        .{ .model_type = "glm5_next", .want = false },
         .{ .model_type = "qwen4_exp", .want = false },
-        .{ .model_type = "mimo_v2", .want = false },
         .{ .model_type = "mistral", .want = false },
     };
     for (rows) |r| {
-        if (registry.ofModelType(r.model_type) == null and model.isServedArch(r.model_type)) continue;
+        if (meta.ofModelType(r.model_type) == null and model.isServedArch(r.model_type)) continue;
         var config = model.ModelConfig{ .model_type = r.model_type };
         try std.testing.expectEqual(r.want, checkpointsRequired(&config));
     }

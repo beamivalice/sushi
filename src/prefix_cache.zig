@@ -14,6 +14,7 @@
 //! `HotPrefixCache.shouldUse(config)` returns false for those archs.
 
 const std = @import("std");
+const shared_cell = @import("shared_cell.zig");
 const mlx = @import("mlx.zig");
 const trunk_mod = @import("trunk.zig");
 const model_mod = @import("model.zig");
@@ -64,17 +65,22 @@ pub const Entry = prefix_cache_types.Entry;
 pub const Checkout = prefix_cache_types.Checkout;
 pub const Recurrent = prefix_cache_types.Recurrent;
 pub const RamMatch = prefix_cache_types.RamMatch;
-pub const TierRows = prefix_cache_types.TierRows;
 pub const CHECKPOINT_HOT_KEPT = prefix_cache_types.CHECKPOINT_HOT_KEPT;
 pub const SpecAdopt = prefix_cache_types.SpecAdopt;
 pub const specAdoptPlan = prefix_cache_types.specAdoptPlan;
 
 /// Test seam: forces SSD-first mode off (or on); null = on, armed only where
 /// `ModelConfig.ssdFirstCapable()`.
-pub var ssd_first_override: ?bool = null;
+pub const SharedState = struct {
+    ssd_first_override: ?bool = null,
+};
+pub const state_cell = shared_cell.Shared(SharedState, "prefix_cache_state", .{});
+pub inline fn shared() *SharedState {
+    return state_cell.get();
+}
 
 pub fn ssdFirstEnabled() bool {
-    return ssd_first_override orelse true;
+    return shared().ssd_first_override orelse true;
 }
 
 /// Test seam: forces the refcount share (false) whose first append copies the whole prefix;
@@ -98,7 +104,10 @@ pub fn ssdFirstActive(config: *const model_mod.ModelConfig, has_disk: bool, ram_
 pub var disk_write_through_override: ?bool = null;
 
 pub fn diskWriteThroughEnabled() bool {
-    return disk_write_through_override orelse prefix_policy.diskWriteThroughEnv();
+    if (@import("builtin").is_test) {
+        return disk_write_through_override orelse prefix_policy.diskWriteThroughEnv();
+    }
+    return prefix_policy.diskWriteThroughEnv();
 }
 
 /// True when RAM-backed entries should persist lazily to SSD (on RAM eviction, trim, idle, unload, or shutdown)
@@ -108,9 +117,9 @@ pub fn lazyDiskPersistActive(has_disk: bool, ram_enabled: bool, ssd_first: bool)
 }
 
 pub const PendingDiskFlush = prefix_cache_types.PendingDiskFlush;
-pub const DflashSnap = prefix_cache_types.DflashSnap;
-pub const DflashCommit = prefix_cache_types.DflashCommit;
-pub const DflashTarget = prefix_cache_types.DflashTarget;
+pub const SpecSnap = prefix_cache_types.SpecSnap;
+pub const SpecCommit = prefix_cache_types.SpecCommit;
+pub const SpecTarget = prefix_cache_types.SpecTarget;
 pub const EvictionReport = prefix_cache_types.EvictionReport;
 
 /// One model's hot cache as a connection thread may know it, published by the inference thread
@@ -248,7 +257,7 @@ pub const HotPrefixCache = struct {
     /// working KV; false keeps reusable prefixes only on the SSD tier (or in `.seats` when
     /// `seats_ram_enabled` is true).
     ram_enabled: bool = true,
-    /// True when RAM prefix retention is backed by parked model seats (`.seats`, e.g. served Hy4-Flash)
+    /// True when RAM prefix retention is backed by parked model seats (`.seats`)
     /// rather than detached copies in `entries`. `ram_enabled` stays false so `entries` holds 0 copies.
     seats_ram_enabled: bool = false,
     /// Byte cap enforced over parked seats when `seats_ram_enabled` is true (0 = uncapped).
@@ -473,7 +482,7 @@ pub const HotPrefixCache = struct {
     /// One step of the pending restore's reads (`PendingRestore.step`).
     pub fn stepRestore(self: *HotPrefixCache, max_bytes: u64) !bool {
         const p = self.pending_restore.?;
-        return p.step(p.ctx, max_bytes);
+        return p.step(p.ctx, max_bytes).unwrap();
     }
 
     /// Ends the pending restore (`PendingRestore.finish`): the result a lookup that restored whole would have
@@ -493,7 +502,8 @@ pub const HotPrefixCache = struct {
         self.pending_restore = null;
         // As the lookup that planned it left the record: other requests' commits ran since.
         self.setLastRestored(.{});
-        const res = p.finish(p.ctx, failed) orelse return null;
+        const status: @import("err_name.zig").Result(void) = if (failed) |e| .fail(e) else .of({});
+        const res = p.finish(p.ctx, status) orelse return null;
         target_moe_seq_offset.* = res.matched;
         return res;
     }
@@ -546,7 +556,6 @@ pub const HotPrefixCache = struct {
 
     // ── Lookup, Restore & Digests (prefix_cache_index.zig) ──
     pub const restoreSpecSnap = prefix_cache_index.restoreSpecSnap;
-    pub const restoreDflash = prefix_cache_index.restoreDflash;
     pub const restoreMtp = prefix_cache_index.restoreMtp;
     pub const diskRestoreSpec = prefix_cache_index.diskRestoreSpec;
     pub const highestCheckpointAtOrBelow = prefix_cache_index.highestCheckpointAtOrBelow;
@@ -730,7 +739,7 @@ test "HotPrefixCache: shouldUse gates hybrid by enable_ssm_checkpoints" {
 
 test "HotPrefixCache: spillIdleEntries skips active session_floor entries and spills only past the floor" {
     const io = std.testing.io;
-    const cpu = mlx.mlx_default_cpu_stream_new();
+    const cpu = mlx.engine.stream();
     defer _ = mlx.mlx_stream_free(cpu);
 
     var tokens: [5][600]u32 = undefined;
@@ -779,7 +788,7 @@ test "HotPrefixCache: spillIdleEntries skips active session_floor entries and sp
 
 test "HotPrefixCache: DiskTier prunes superseded diverged reply-tip held points on forked turns without touching siblings" {
     const io = std.testing.io;
-    const cpu = mlx.mlx_default_cpu_stream_new();
+    const cpu = mlx.engine.stream();
     defer _ = mlx.mlx_stream_free(cpu);
 
     var tmp = std.testing.tmpDir(.{ .iterate = true });
@@ -868,7 +877,7 @@ test "HotPrefixCache: DiskTier prunes superseded diverged reply-tip held points 
 }
 
 test "HotPrefixCache: insert path enforces ssm_checkpoint_max and keepNewestCheckpoints skips released placeholders" {
-    const cpu = mlx.mlx_default_cpu_stream_new();
+    const cpu = mlx.engine.stream();
     defer _ = mlx.mlx_stream_free(cpu);
 
     var tokens: [600]u32 = undefined;
@@ -892,7 +901,7 @@ test "HotPrefixCache: insert path enforces ssm_checkpoint_max and keepNewestChec
         for (cps, 0..) |*cp, i| {
             cp.* = try trunk_mod.captureSsmCheckpoint(testing.allocator, &src, 100 + i * 100, cpu);
         }
-        _ = try hc.commitWithSsm(&cache, &tokens, false, cps, null, null);
+        _ = try hc.commitWithSsm(&cache, &tokens, false, cps, null);
         const kept = hc.entries.items[0].ssm_checkpoints.?;
         try testing.expectEqual(@as(usize, 2), kept.len);
         try testing.expectEqual(@as(usize, 100), kept[0].pos);
@@ -924,7 +933,7 @@ test "HotPrefixCache: insert path enforces ssm_checkpoint_max and keepNewestChec
 }
 
 test "HotPrefixCache: commit insert path tracks ssm_checkpoints_cap on OOM compaction" {
-    const cpu = mlx.mlx_default_cpu_stream_new();
+    const cpu = mlx.engine.stream();
     defer _ = mlx.mlx_stream_free(cpu);
 
     var tokens = [_]u32{ 10, 20, 30, 40, 50, 60 };
@@ -945,7 +954,7 @@ test "HotPrefixCache: commit insert path tracks ssm_checkpoints_cap on OOM compa
     // Allow `tokens_owned = dupe(...)` to succeed, then fail `boundCheckpointListCapAlloc`'s
     // scratch list so `commit()` compacts `eff_cps` in place and preserves `ssm_checkpoints_cap`.
     failing.fail_index = failing.alloc_index + 1;
-    const status = try hc.commitWithSsm(&cache, &tokens, false, cps, null, null);
+    const status = try hc.commitWithSsm(&cache, &tokens, false, cps, null);
     try testing.expectEqual(CommitStatus{ .ok = tokens.len }, status);
     try testing.expectEqual(@as(usize, 1), hc.entries.items.len);
     const e = &hc.entries.items[0];
@@ -1000,7 +1009,7 @@ test "kvp budget: stepped restore hands eviction protection to the request pin" 
     d.enforceBudget();
     try testing.expect(d.budget_deferred);
     hc.pending_restore = .{ .ctx = d, .step = undefined, .finish = struct {
-        fn finish(raw: *anyopaque, _: ?anyerror) ?LookupResult {
+        fn finish(raw: *anyopaque, _: @import("err_name.zig").Result(void)) ?LookupResult {
             const disk: *kv_disk_cache.DiskTier = @ptrCast(@alignCast(raw));
             disk.restoring = null;
             return .{ .matched = 128, .full_match = true, .disk_restore = .{ .id = 1, .rows = 128 } };

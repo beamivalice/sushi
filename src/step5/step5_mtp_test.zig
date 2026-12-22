@@ -14,7 +14,6 @@ const trunk_mod = @import("../trunk.zig");
 const KVCache = @import("../kv_cache.zig").KVCache;
 const test_support = @import("../test_support.zig");
 const arch_handle = @import("../arch/handle.zig");
-const arch_sched = @import("../arch/sched.zig");
 const spec_dispatch = @import("../arch/spec_dispatch.zig");
 const contract = @import("../cooler_contract_test.zig");
 const step5_config = @import("step5_config.zig");
@@ -644,7 +643,7 @@ test "step5 mtp: draftBatch matches solo draftBlock across heterogeneous request
 
 test "step5 mtp: missing MTP weights returns null cleanly and billing helpers match geometry" {
     const a = testing.allocator;
-    const cpu = mlx.mlx_default_cpu_stream_new();
+    const cpu = mlx.engine.stream();
     defer _ = mlx.mlx_stream_free(cpu);
 
     const release = try step5_config.parseSlice(a, step5_fixtures.config);
@@ -735,7 +734,7 @@ test "step5 mtp: missing MTP weights returns null cleanly and billing helpers ma
 
     // Verify Step-5 `Ctx.verifyRowsMax` caps `[mtp] depth range` at 3 (not fallback 8) when exposed.
     if (comptime @hasDecl(step5_state.Ctx, "verifyRowsMax")) {
-        var mc: model_mod.ModelConfig = .{ .model_type = "step5_vl", .step5 = release };
+        var mc = (model_mod.ModelConfig{ .model_type = "step5_vl" }).withOwnConfig(release);
         try testing.expectEqual(@as(?usize, 4), @import("../arch/handle.zig").verifyRowsMax(&mc));
         try testing.expectEqual(@as(u32, 3), @import("../mtp_policy.zig").mtpVerifyDraftsMax(&mc));
     }
@@ -754,7 +753,7 @@ test "step5 mtp: step5_drafter slot contract, Rounds instantiation, and rollback
     _ = &step5_drafter.draftBatch;
     _ = &step5_drafter.groupEligible;
 
-    const s = mlx.mlx_default_cpu_stream_new();
+    const s = mlx.engine.stream();
     defer _ = mlx.mlx_stream_free(s);
 
     var m = step5_model.Model{
@@ -774,24 +773,24 @@ test "step5 mtp: step5_drafter slot contract, Rounds instantiation, and rollback
     var xfm = test_support.testTrunk("step5_vl");
     xfm.s = s;
     xfm.expert_stream = null;
-    xfm.arch_state.step5.model = &m;
-    defer xfm.arch_state.step5.model = null;
+    step5_state.of(&xfm).model = &m;
+    defer step5_state.of(&xfm).model = null;
 
     // Without drafter loaded: headOf returns null, headLoaded and specRollsBack are false.
     try testing.expectEqual(@as(?step5_drafter.Head, null), step5_drafter.headOf(&xfm, true, null));
     try testing.expect(!step5_contract.headLoaded(&xfm));
-    try testing.expect(!xfm.arch_state.step5.specRollsBack());
+    try testing.expect(!step5_state.ofConst(&xfm).specRollsBack());
 
     // With a non-null drafter shell: headOf honors mtp_enabled, headLoaded & specRollsBack are true.
-    xfm.arch_state.step5.drafter = .{ .gpa = testing.allocator, .num_layers = 3 };
+    step5_state.of(&xfm).drafter = .{ .gpa = testing.allocator, .num_layers = 3 };
     defer {
-        if (xfm.arch_state.step5.drafter) |*dr| dr.deinit();
-        xfm.arch_state.step5.drafter = null;
+        if (step5_state.of(&xfm).drafter) |*dr| dr.deinit();
+        step5_state.of(&xfm).drafter = null;
     }
     try testing.expectEqual(@as(?step5_drafter.Head, null), step5_drafter.headOf(&xfm, false, null));
     try testing.expectEqual(@as(?step5_drafter.Head, &xfm), step5_drafter.headOf(&xfm, true, null));
     try testing.expect(step5_contract.headLoaded(&xfm));
-    try testing.expect(xfm.arch_state.step5.specRollsBack());
+    try testing.expect(step5_state.ofConst(&xfm).specRollsBack());
     try testing.expectEqual(@as(u32, 3), step5_drafter.Hooks.stageBlock(&xfm));
 
     // Stale mark epoch causes finishGroupVerify -> error.Step5PointMismatch while keeping verify open for abort().
@@ -815,7 +814,7 @@ test "step5 mtp: step5_drafter slot contract, Rounds instantiation, and rollback
         .capture_hidden = null,
         .vision_embeddings = null,
     };
-    ctx.arch_ctx.step5.request = &req;
+    step5_state.ctxOf(&ctx).request = &req;
 
     try expectError(error.Step5PointMismatch, step5_drafter.finishGroupVerify(&xfm, &ctx, 0));
     try testing.expect(req.verify != null);
@@ -849,12 +848,12 @@ test "step5 drafter: widthExact and copyArm stay enabled under --expert-cache-bi
     };
     var xfm = test_support.testTrunk("step5_vl");
     xfm.s = es;
-    xfm.arch_state.step5.model = &m;
-    defer xfm.arch_state.step5.model = null;
-    xfm.arch_state.step5.drafter = .{ .gpa = testing.allocator, .num_layers = 3 };
+    step5_state.of(&xfm).model = &m;
+    defer step5_state.of(&xfm).model = null;
+    step5_state.of(&xfm).drafter = .{ .gpa = testing.allocator, .num_layers = 3 };
     defer {
-        if (xfm.arch_state.step5.drafter) |*dr| dr.deinit();
-        xfm.arch_state.step5.drafter = null;
+        if (step5_state.of(&xfm).drafter) |*dr| dr.deinit();
+        step5_state.of(&xfm).drafter = null;
     }
 
     try testing.expect(step5_drafter.Hooks.widthExact(&xfm));
@@ -907,7 +906,7 @@ test "step5 mtp: 32-row grouped MTP-3 verify (8x4 and 16x2) and 24-row draftBatc
     defer _ = cooler.close();
     stage = "checks";
 
-    const m = cooler.xfm.arch_state.step5.model.?;
+    const m = step5_state.ofConst(cooler.xfm).model.?;
     const joined = @import("step5_plan.zig").joinedRows(&cooler.config);
     const on_nax = @import("sushi_exl3").kernels.gemmNaxOn();
     try testing.expectEqual(@as(usize, if (on_nax) 64 else 16), joined);
@@ -999,7 +998,7 @@ test "step5 mtp: 32-row grouped MTP-3 verify (8x4 and 16x2) and 24-row draftBatc
             }
             // Verify per-request logits_fixed stayed decoupled at verify_rows_max (4), not widened to 32.
             if (s.request) |*req_union| {
-                const r = req_union.as(.step5).?;
+                const r = req_union.as(.step5, step5_model.Request).?;
                 if (r.logits_fixed[0]) |lb| {
                     try testing.expectEqual(fwd.verify_rows_max, mlx.getShape(lb)[0]);
                 }
@@ -1027,8 +1026,8 @@ test "step5 mtp: checkpoint without MTP weights loads cleanly with drafter == nu
     const ld = held.ld;
     stage = "checks";
     try testing.expect(!step5_contract.headLoaded(ld.xfm));
-    try testing.expect(!ld.xfm.arch_state.step5.specRollsBack());
-    const m = ld.xfm.arch_state.step5.model.?;
+    try testing.expect(!step5_state.ofConst(ld.xfm).specRollsBack());
+    const m = step5_state.ofConst(ld.xfm).model.?;
     try testing.expect(!m.keep_hidden);
     try testing.expectEqual(@as(usize, 0), m.mtp_layers);
     try testing.expect(m.plans != null and m.plans.?.drafter == null);
@@ -1282,8 +1281,8 @@ test "step5 mtp: end-to-end Cooler speculative rounds and grouped MTP-3 match se
 
     // Verify full MTP-3 wiring on the Cooler load.
     try testing.expect(step5_contract.headLoaded(cooler.xfm));
-    try testing.expect(cooler.xfm.arch_state.step5.specRollsBack());
-    const m = cooler.xfm.arch_state.step5.model.?;
+    try testing.expect(step5_state.ofConst(cooler.xfm).specRollsBack());
+    const m = step5_state.ofConst(cooler.xfm).model.?;
     try testing.expect(m.keep_hidden);
     try testing.expectEqual(@as(usize, 3), m.mtp_layers);
     try testing.expect(m.plans != null and m.plans.?.drafter != null);
@@ -1308,7 +1307,7 @@ test "step5 mtp: end-to-end Cooler speculative rounds and grouped MTP-3 match se
         stage = "spec_greedy";
         const turn = arch_handle.turnFor(cooler.h, &cooler.config);
         defer turn.end();
-        defer arch_sched.endRequest(&cooler.config);
+        defer arch_handle.endRequest(&cooler.config);
         var spec_greedy = try step5_contract.specTokens(a, cooler.xfm, p1, n_gen);
         defer spec_greedy.deinit(a);
         try testing.expectEqualSlices(u32, serial_greedy.items, spec_greedy.items);
@@ -1453,7 +1452,7 @@ test "step5 mtp: end-to-end Cooler speculative rounds and grouped MTP-3 match se
         stage = "spec_seeded_r1";
         const turn = arch_handle.turnFor(cooler.h, &cooler.config);
         defer turn.end();
-        defer arch_sched.endRequest(&cooler.config);
+        defer arch_handle.endRequest(&cooler.config);
         {
             var tok = @import("../text/tokenizer.zig").Tokenizer.initEmpty(a);
             defer tok.deinit();
@@ -1617,7 +1616,7 @@ test "step5 mtp: primeTailWant and primeTail prime MTP-3 on Cooler with oracle p
     const held = try step5_held.acquire(.bf16_mtp_resident);
     const cooler = held.ld;
 
-    const m = cooler.xfm.arch_state.step5.model.?;
+    const m = step5_state.ofConst(cooler.xfm).model.?;
     try testing.expect(m.plans != null and m.plans.?.drafter != null);
     const h_dim: usize = m.config.hidden_size;
     try testing.expectEqual(prompt_len * h_dim, h_all_f32.len);
@@ -1638,7 +1637,7 @@ test "step5 mtp: primeTailWant and primeTail prime MTP-3 on Cooler with oracle p
 
     const turn = arch_handle.turnFor(cooler.h, &cooler.config);
     defer turn.end();
-    defer arch_sched.endRequest(&cooler.config);
+    defer arch_handle.endRequest(&cooler.config);
 
     const late0 = mlx.engine.latePipelines();
     mlx.engine.late_names.clear();
@@ -1718,7 +1717,7 @@ test "step5 mtp: plain rounds pipeline without hidden save or 3-layer MTP sync, 
     // A. Drafting load in `.plain` gate stretch + `--max-mtp-ctx` `verifyPlain` + plain->retrial handover recovery.
     const mtp_run: Run = blk: {
         const cooler = held.ld;
-        const m = cooler.xfm.arch_state.step5.model.?;
+        const m = step5_state.ofConst(cooler.xfm).model.?;
 
         const late0 = mlx.engine.latePipelines();
         mlx.engine.late_names.clear();
@@ -1732,7 +1731,7 @@ test "step5 mtp: plain rounds pipeline without hidden save or 3-layer MTP sync, 
 
         const turn = arch_handle.turnFor(cooler.h, &cooler.config);
         defer turn.end();
-        defer arch_sched.endRequest(&cooler.config);
+        defer arch_handle.endRequest(&cooler.config);
 
         // A1. Plain stretch pipelines one step in flight with `mtp_state.committed_pos == 0` (no MTP sync!).
         var out_run: Run = undefined;
@@ -1836,7 +1835,7 @@ test "step5 mtp: plain rounds pipeline without hidden save or 3-layer MTP sync, 
         defer _ = ld.close();
         const turn = arch_handle.turnFor(ld.h, &ld.config);
         defer turn.end();
-        defer arch_sched.endRequest(&ld.config);
+        defer arch_handle.endRequest(&ld.config);
         var tok = Tokenizer.initEmpty(a);
         defer tok.deinit();
         try ld.xfm.resetCache();
@@ -1893,7 +1892,7 @@ fn expectWidthExactRow(got: []const f32, want: []const f32) !void {
         if (x > got[ag]) ag = i;
         if (y > want[aw]) aw = i;
     }
-    // Strict Hy4 `1e-5 * peak` bar (backed by `step5_forward.mmByRow` + chronological sliding ring).
+    // Strict `1e-5 * peak` bar (backed by `step5_forward.mmByRow` + chronological sliding ring).
     const tol: f32 = 1e-5;
     if (worst > tol * peak or ag != aw) {
         std.debug.print("step5 stq widthExact row: worst |Δ|={e:.3} peak={e:.3} rel={e:.3} (tol={e:.1}); argmax {d} vs {d}\n", .{ worst, peak, worst / peak, tol, ag, aw });
@@ -1919,7 +1918,7 @@ test "step5 stq widthExact: every verify width 2..4 matches single-row serial de
     stage = "widthExact_flag";
     try testing.expect(step5_drafter.Hooks.widthExact(cooler.xfm));
     try testing.expect(step5_contract.headLoaded(cooler.xfm));
-    const m = cooler.xfm.arch_state.step5.model.?;
+    const m = step5_state.ofConst(cooler.xfm).model.?;
     const vocab: usize = m.config.vocab_size;
 
     // Deterministic 48-token prompt excluding image_token_id so every position crosses sliding_window and DSA sparse threshold.
@@ -1952,7 +1951,7 @@ test "step5 stq widthExact: every verify width 2..4 matches single-row serial de
     {
         const turn = arch_handle.turnFor(cooler.h, &cooler.config);
         defer turn.end();
-        defer arch_sched.endRequest(&cooler.config);
+        defer arch_handle.endRequest(&cooler.config);
 
         // Greedy: rows=4, sweep, adaptive (.off).
         stage = "greedy_r4";
@@ -2019,7 +2018,7 @@ test "step5 stq widthExact: every verify width 2..4 matches single-row serial de
     {
         const turn = arch_handle.turnFor(cooler.h, &cooler.config);
         defer turn.end();
-        defer arch_sched.endRequest(&cooler.config);
+        defer arch_handle.endRequest(&cooler.config);
 
         const max_w: usize = step5_drafter.max_rows;
         const rsize: usize = if (m.config.sparse_config.enabled) m.config.sparse_config.region_block_size else 8;
@@ -2099,7 +2098,6 @@ test "step5 stq widthExact: every verify width 2..4 matches single-row serial de
 test "step5 mtp: resident joinedRows is 64 on NAX and 16 on SIMD while rowCap stays at max_joined_slots" {
     var cfg = @import("../model.zig").ModelConfig{ .model_type = "step5_vl" };
     cfg.expert_resident = true;
-    cfg.cooler.for_test = true;
     {
         const scope = @import("sushi_exl3").device.forceMatrix(false);
         defer scope.end();

@@ -20,6 +20,7 @@ const qwen4_gdn = @import("qwen4_gdn.zig");
 const qwen4_qsa = @import("qwen4_qsa.zig");
 const qwen4_qsa_attn = @import("qwen4_qsa_attn.zig");
 const qwen4_qsa_gather = @import("qwen4_qsa_gather.zig");
+const qwen4_state = @import("qwen4_state.zig");
 
 const Trunk = trunk_mod.Trunk;
 const Linear = linear_mod.Linear;
@@ -90,6 +91,48 @@ pub const AttnVerifyInputs = struct {
     }
 };
 
+/// Per-row `[B * rd]` f32 `[cos|sin] * mscale` table matching `trunk_kernels.ropeAngleRows`
+/// for single-token batched decode/MTP (`batch_rope_offsets` of length `batch`).
+fn ropeAngleBatch(
+    s: mlx.mlx_stream,
+    rd: c_int,
+    base: mlx.mlx_optional_float,
+    freqs: mlx.mlx_array,
+    offsets: mlx.mlx_array,
+    batch: c_int,
+    allocator: std.mem.Allocator,
+    mscale: f32,
+) !mlx.mlx_array {
+    const n: usize = @intCast(rd);
+    const b: usize = @intCast(batch);
+    const buf = try allocator.alloc(f32, n * b);
+    defer allocator.free(buf);
+    for (buf, 0..) |*v, i| v.* = if ((i % n) < n / 2) 1.0 else 0.0;
+    const shape = [_]c_int{ batch, 1, 1, rd };
+    const probe = try mlx.newData(buf.ptr, &shape, .float32);
+    defer _ = mlx.mlx_array_free(probe);
+    var rotated = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(rotated);
+    try mlx.check(mlx.mlx_fast_rope_dynamic(&rotated, probe, rd, false, base, 1.0, offsets, freqs, s));
+    if (mscale == 1.0) {
+        var flat = mlx.mlx_array_new();
+        errdefer _ = mlx.mlx_array_free(flat);
+        const flat_shape = [_]c_int{batch * rd};
+        try mlx.check(mlx.mlx_reshape(&flat, rotated, &flat_shape, 1, s));
+        return flat;
+    }
+    var scaled = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(scaled);
+    const ms = try mlx.newFloat(mscale);
+    defer _ = mlx.mlx_array_free(ms);
+    try mlx.check(mlx.mlx_multiply(&scaled, rotated, ms, s));
+    var flat = mlx.mlx_array_new();
+    errdefer _ = mlx.mlx_array_free(flat);
+    const flat_shape = [_]c_int{batch * rd};
+    try mlx.check(mlx.mlx_reshape(&flat, scaled, &flat_shape, 1, s));
+    return flat;
+}
+
 /// q, k and v of `x` from the stacked trellis bank, or null when the layer has none or `x` is wider than a stacked launch.
 pub fn stackedAttnProjections(self: *Trunk, x: mlx.mlx_array, fa: *const FullAttnWeights) !?AttnVerifyInputs {
     const stack = fa.qkv_stack orelse return null;
@@ -103,8 +146,8 @@ pub var attn_input_prequant_calls: u64 = 0;
 /// Shared `PreQuantPlan` covering every input consumer of a full-attention layer (`q`, `k`, `v`,
 /// and `idx_qk` when QSA is active), or `.none` when any consumer requires a BF16 input.
 pub fn attnInputPreQuantPlan(self: *const Trunk, fa: *const FullAttnWeights, batch: c_int, seq_len: c_int, dt: mlx.mlx_dtype) PreQuantPlan {
-    if (trunk_mod.linear_tap != null or batch <= 0 or seq_len <= 0) return .none;
-    if (self.arch_state.qwen4.active_lora) |l| if (l.hasAttnIn()) return .none;
+    if (trunk_mod.shared().linear_tap != null or batch <= 0 or seq_len <= 0) return .none;
+    if (qwen4_state.ofConst(self).active_lora) |l| if (l.hasAttnIn()) return .none;
     const rows: usize = @as(usize, @intCast(batch)) * @as(usize, @intCast(seq_len));
     const hidden: c_int = @intCast(self.config.hidden_size);
     const lctx = self.linearCtx();
@@ -132,16 +175,16 @@ pub fn qwen4AttnPreQuant(
     is_prefill: bool,
 ) !mlx.mlx_array {
     defer {
-        if (ctx.arch_ctx.qwen4.qsa_mask.ctx != null) _ = mlx.mlx_array_free(ctx.arch_ctx.qwen4.qsa_mask);
-        ctx.arch_ctx.qwen4.qsa_mask = .{ .ctx = null };
-        if (ctx.arch_ctx.qwen4.qsa_blocks.ctx != null) _ = mlx.mlx_array_free(ctx.arch_ctx.qwen4.qsa_blocks);
-        ctx.arch_ctx.qwen4.qsa_blocks = .{ .ctx = null };
+        if (qwen4_state.ctxOf(ctx).qsa_mask.ctx != null) _ = mlx.mlx_array_free(qwen4_state.ctxOf(ctx).qsa_mask);
+        qwen4_state.ctxOf(ctx).qsa_mask = .{ .ctx = null };
+        if (qwen4_state.ctxOf(ctx).qsa_blocks.ctx != null) _ = mlx.mlx_array_free(qwen4_state.ctxOf(ctx).qsa_blocks);
+        qwen4_state.ctxOf(ctx).qsa_blocks = .{ .ctx = null };
         if (ctx.batch_slots) |slots| {
             for (slots) |sc| {
-                if (sc.arch_ctx.qwen4.qsa_mask.ctx != null) _ = mlx.mlx_array_free(sc.arch_ctx.qwen4.qsa_mask);
-                sc.arch_ctx.qwen4.qsa_mask = .{ .ctx = null };
-                if (sc.arch_ctx.qwen4.qsa_blocks.ctx != null) _ = mlx.mlx_array_free(sc.arch_ctx.qwen4.qsa_blocks);
-                sc.arch_ctx.qwen4.qsa_blocks = .{ .ctx = null };
+                if (qwen4_state.ctxOf(sc).qsa_mask.ctx != null) _ = mlx.mlx_array_free(qwen4_state.ctxOf(sc).qsa_mask);
+                qwen4_state.ctxOf(sc).qsa_mask = .{ .ctx = null };
+                if (qwen4_state.ctxOf(sc).qsa_blocks.ctx != null) _ = mlx.mlx_array_free(qwen4_state.ctxOf(sc).qsa_blocks);
+                qwen4_state.ctxOf(sc).qsa_blocks = .{ .ctx = null };
             }
         }
     }
@@ -198,18 +241,18 @@ pub fn qwen4AttnWith(self: *Trunk, ctx: *ForwardCtx, x: mlx.mlx_array, fa: *cons
 }
 
 pub fn qwen4AttnProjected(self: *Trunk, ctx: *ForwardCtx, x: mlx.mlx_array, fa: *const FullAttnWeights, entry: *SSMCacheEntry, layer: u32, cache_len: c_int, pos_base: c_int, batch: c_int, seq_len: c_int, is_prefill: bool, projected: ?*const AttnVerifyInputs, skip_output: bool) !mlx.mlx_array {
-    // Registered above the fallible builders: `qsaMask` can throw with `ctx.arch_ctx.qwen4.qsa_blocks` already written.
+    // Registered above the fallible builders: `qsaMask` can throw with `qwen4_state.ctxOf(ctx).qsa_blocks` already written.
     defer {
-        if (ctx.arch_ctx.qwen4.qsa_mask.ctx != null) _ = mlx.mlx_array_free(ctx.arch_ctx.qwen4.qsa_mask);
-        ctx.arch_ctx.qwen4.qsa_mask = .{ .ctx = null };
-        if (ctx.arch_ctx.qwen4.qsa_blocks.ctx != null) _ = mlx.mlx_array_free(ctx.arch_ctx.qwen4.qsa_blocks);
-        ctx.arch_ctx.qwen4.qsa_blocks = .{ .ctx = null };
+        if (qwen4_state.ctxOf(ctx).qsa_mask.ctx != null) _ = mlx.mlx_array_free(qwen4_state.ctxOf(ctx).qsa_mask);
+        qwen4_state.ctxOf(ctx).qsa_mask = .{ .ctx = null };
+        if (qwen4_state.ctxOf(ctx).qsa_blocks.ctx != null) _ = mlx.mlx_array_free(qwen4_state.ctxOf(ctx).qsa_blocks);
+        qwen4_state.ctxOf(ctx).qsa_blocks = .{ .ctx = null };
         if (ctx.batch_slots) |slots| {
             for (slots) |sc| {
-                if (sc.arch_ctx.qwen4.qsa_mask.ctx != null) _ = mlx.mlx_array_free(sc.arch_ctx.qwen4.qsa_mask);
-                sc.arch_ctx.qwen4.qsa_mask = .{ .ctx = null };
-                if (sc.arch_ctx.qwen4.qsa_blocks.ctx != null) _ = mlx.mlx_array_free(sc.arch_ctx.qwen4.qsa_blocks);
-                sc.arch_ctx.qwen4.qsa_blocks = .{ .ctx = null };
+                if (qwen4_state.ctxOf(sc).qsa_mask.ctx != null) _ = mlx.mlx_array_free(qwen4_state.ctxOf(sc).qsa_mask);
+                qwen4_state.ctxOf(sc).qsa_mask = .{ .ctx = null };
+                if (qwen4_state.ctxOf(sc).qsa_blocks.ctx != null) _ = mlx.mlx_array_free(qwen4_state.ctxOf(sc).qsa_blocks);
+                qwen4_state.ctxOf(sc).qsa_blocks = .{ .ctx = null };
             }
         }
     }
@@ -262,8 +305,8 @@ fn gatedFullAttnImpl(
     const flat_shape = [_]c_int{ batch, seq_len, h_count * hd };
 
     const want_qsa = fa.idx_qk_w.ctx != null and !qwen4Standin().attn_qsa;
-    const offload_rt: ?*OffloadRt = if (want_qsa and hd == 256 and mlx.engine.isStream(self.s))
-        self.arch_state.qwen4.kv_offload
+    const offload_rt: ?*OffloadRt = if (want_qsa and hd == 256)
+        qwen4_state.ofConst(self).kv_offload
     else
         null;
     const offload_on = offload_rt != null;
@@ -306,9 +349,9 @@ fn gatedFullAttnImpl(
     // `qsaMask` BEFORE `stackedAttnProjections` and disable `share_idx_qk`. Wide prefill (`seq_len > 16`)
     // never overlaps `scheduleResolve` behind QKV, so keep NAX shared pre-quantization (`share_idx_qk`).
     const total_rows: usize = if (batch > 0 and seq_len > 0) @as(usize, @intCast(batch)) * @as(usize, @intCast(seq_len)) else 0;
-    const wide_rows = total_rows >= @min(affine_int8.MIN_M, @min(fp8_int8.block_min_m, fp8_int8.mxfp8_min_m));
+    const wide_rows = total_rows >= @min(affine_int8.MIN_M, @min(fp8_int8.shared().block_min_m, fp8_int8.shared().mxfp8_min_m));
     const allow_offload_share_qk = !offload_layer_active or (single_bind != null and ctx.batch_slots == null and seq_len > 16);
-    const fp8_share_plan: PreQuantPlan = if (allow_offload_share_qk and idx_qk_proj == null and want_qsa and projected == null and wide_rows and x.ctx != null and trunk_mod.linear_tap == null) blk_fp: {
+    const fp8_share_plan: PreQuantPlan = if (allow_offload_share_qk and idx_qk_proj == null and want_qsa and projected == null and wide_rows and x.ctx != null and trunk_mod.shared().linear_tap == null) blk_fp: {
         const p = Linear.sharedPreQuantPlan(self.linearCtx(), &.{ &fa.q, &fa.k, &fa.v, &fa.idx_qk }, total_rows, @intCast(cfg.hidden_size), mlx.mlx_array_dtype(x));
         break :blk_fp if (p == .fp8_block_g128 or p == .mxfp8_g32) p else .none;
     } else .none;
@@ -331,7 +374,7 @@ fn gatedFullAttnImpl(
         if (single_bind != null and ctx.batch_slots == null and rt.isDirectLutActive() and
             projected == null and !wide_rows and batch == 1 and seq_len == 1 and
             want_qsa and fa.qkv_idx != .absent and fa.idx_qk_rows > 0 and
-            trunk_mod.linear_tap == null and idx_qk_proj == null)
+            trunk_mod.shared().linear_tap == null and idx_qk_proj == null)
         {
             const bind = single_bind.?;
             const pos0: usize = @intCast(@max(cache_len, 0));
@@ -342,13 +385,13 @@ fn gatedFullAttnImpl(
         }
         if (!direct_lut_deferred_qsa) {
             if (idx_qk_proj) |qk_pre| {
-                ctx.arch_ctx.qwen4.qsa_mask = try qwen4_qsa.qsaMaskWithQk(self, ctx, qk_pre, fa, entry, layer, cache_len, pos_base, batch, seq_len);
+                qwen4_state.ctxOf(ctx).qsa_mask = try qwen4_qsa.qsaMaskWithQk(self, ctx, qk_pre, fa, entry, layer, cache_len, pos_base, batch, seq_len);
                 _ = mlx.mlx_array_free(qk_pre);
                 idx_qk_proj = null;
             } else {
-                ctx.arch_ctx.qwen4.qsa_mask = try qwen4_qsa.qsaMask(self, ctx, x, fa, entry, layer, cache_len, pos_base, batch, seq_len);
+                qwen4_state.ctxOf(ctx).qsa_mask = try qwen4_qsa.qsaMask(self, ctx, x, fa, entry, layer, cache_len, pos_base, batch, seq_len);
             }
-            if (attn_prof) Qwen4AttnProf.lap(if (ctx.arch_ctx.qwen4.qsa_blocks.ctx != null) ctx.arch_ctx.qwen4.qsa_blocks else ctx.arch_ctx.qwen4.qsa_mask, .indexer);
+            if (attn_prof) Qwen4AttnProf.lap(if (qwen4_state.ctxOf(ctx).qsa_blocks.ctx != null) qwen4_state.ctxOf(ctx).qsa_blocks else qwen4_state.ctxOf(ctx).qsa_mask, .indexer);
 
             // Kick off async CPU resolution NOW (before QKV + RoPE) whenever `seq_len <= 16` so
             // `prepareTailBlocks` pins the active tail slab(s) and `scheduleResolve` commits `ev_gpu_step`
@@ -365,9 +408,9 @@ fn gatedFullAttnImpl(
                         try ensureSlabBlocks(self, sc, st.dense_retired, pos0_i, seq_len);
                         if (seq_len > 16) continue;
                         offload_batch_preps[i] = try rt.prepareTailBlocks(bind.req_slot, bind.layer_ord, pos0_i, @intCast(seq_len), self.s);
-                        if (sc.arch_ctx.qwen4.qsa_blocks.ctx != null) {
+                        if (qwen4_state.ctxOf(sc).qsa_blocks.ctx != null) {
                             if (n_reqs >= OffloadRt.joined_reqs_max) return error.OffloadJoinedBatchFull;
-                            const bsh = mlx.getShape(sc.arch_ctx.qwen4.qsa_blocks);
+                            const bsh = mlx.getShape(qwen4_state.ctxOf(sc).qsa_blocks);
                             offload_batch_sparse_idx[i] = @intCast(n_reqs);
                             reqs[n_reqs] = .{
                                 .req_slot = bind.req_slot,
@@ -376,7 +419,7 @@ fn gatedFullAttnImpl(
                                 .rows = @intCast(bsh[1]),
                                 .cols = @intCast(bsh[2]),
                                 .logical_kL = @intCast(pos0_i + @as(usize, @intCast(seq_len))),
-                                .blocks_arr = sc.arch_ctx.qwen4.qsa_blocks,
+                                .blocks_arr = qwen4_state.ctxOf(sc).qsa_blocks,
                             };
                             n_reqs += 1;
                         }
@@ -390,15 +433,15 @@ fn gatedFullAttnImpl(
                 const new_kL: u32 = @intCast(pos0 + @as(usize, @intCast(seq_len)));
                 try ensureSlabBlocks(self, ctx, rt.layerState(bind.req_slot, bind.layer_ord).dense_retired, pos0, seq_len);
                 const single_fits_window = seq_len <= 16 and
-                    (ctx.arch_ctx.qwen4.qsa_blocks.ctx == null or
+                    (qwen4_state.ctxOf(ctx).qsa_blocks.ctx == null or
                         rt.isDirectLutActive() or
-                        @as(usize, @intCast(seq_len)) * @as(usize, @intCast(mlx.getShape(ctx.arch_ctx.qwen4.qsa_blocks)[2])) <= rt.entries_per_window);
+                        @as(usize, @intCast(seq_len)) * @as(usize, @intCast(mlx.getShape(qwen4_state.ctxOf(ctx).qsa_blocks)[2])) <= rt.entries_per_window);
                 if (single_fits_window) {
                     if (offload_prep_single == null) {
                         offload_prep_single = try rt.prepareTailBlocks(bind.req_slot, bind.layer_ord, pos0, @intCast(seq_len), self.s);
                     }
-                    if (ctx.arch_ctx.qwen4.qsa_blocks.ctx != null and !rt.isDirectLutActive()) {
-                        const bsh = mlx.getShape(ctx.arch_ctx.qwen4.qsa_blocks);
+                    if (qwen4_state.ctxOf(ctx).qsa_blocks.ctx != null and !rt.isDirectLutActive()) {
+                        const bsh = mlx.getShape(qwen4_state.ctxOf(ctx).qsa_blocks);
                         const fits_after_prep = @as(usize, @intCast(bsh[1])) * @as(usize, @intCast(bsh[2])) <= rt.entries_per_window;
                         if (fits_after_prep) {
                             const use_tiled = seq_len >= FUSED256_MIN_Q_LEN and
@@ -407,7 +450,7 @@ fn gatedFullAttnImpl(
                                 !(nax_gate.verifyQmmNaxAvailable() and qwen4_qsa_gather.qsaNaxEnabled() and ratio == 4) and
                                 @divTrunc(h_count, kv_h) <= 16 and @rem(32, ratio) == 0;
                             if (use_tiled) {
-                                offload_tile_union = try qwen4_qsa_gather.qsaTileUnion(self.s, ctx.arch_ctx.qwen4.qsa_blocks, @intCast(new_kL), ratio);
+                                offload_tile_union = try qwen4_qsa_gather.qsaTileUnion(self.s, qwen4_state.ctxOf(ctx).qsa_blocks, @intCast(new_kL), ratio);
                                 const tu = &offload_tile_union.?;
                                 const tsh = mlx.getShape(tu.unique_blocks);
                                 offload_resolved = try rt.scheduleResolve(&.{.{
@@ -429,7 +472,7 @@ fn gatedFullAttnImpl(
                                     .rows = @intCast(bsh[1]),
                                     .cols = @intCast(bsh[2]),
                                     .logical_kL = new_kL,
-                                    .blocks_arr = ctx.arch_ctx.qwen4.qsa_blocks,
+                                    .blocks_arr = qwen4_state.ctxOf(ctx).qsa_blocks,
                                     .is_prefill = seq_len >= FUSED256_MIN_Q_LEN,
                                 }});
                             }
@@ -449,18 +492,18 @@ fn gatedFullAttnImpl(
     var owns_qkv = given == null or (stacked == null and owns_projected);
     if (given != null and idx_qk_proj == null) share_idx_qk = false;
 
-    const fused_decode_qkv_idx = given == null and !wide_rows and batch == 1 and seq_len == 1 and fa.qkv_idx != .absent and trunk_mod.linear_tap == null;
+    const fused_decode_qkv_idx = given == null and !wide_rows and batch == 1 and seq_len == 1 and fa.qkv_idx != .absent and trunk_mod.shared().linear_tap == null;
     if ((!offload_layer_active or direct_lut_deferred_qsa) and want_qsa and fused_decode_qkv_idx and fa.idx_qk_rows > 0) {
         share_idx_qk = true;
     }
     if ((!offload_layer_active or direct_lut_deferred_qsa) and want_qsa and !share_idx_qk) {
-        ctx.arch_ctx.qwen4.qsa_mask = try qwen4_qsa.qsaMask(self, ctx, x, fa, entry, layer, cache_len, pos_base, batch, seq_len);
-        if (attn_prof) Qwen4AttnProf.lap(if (ctx.arch_ctx.qwen4.qsa_blocks.ctx != null) ctx.arch_ctx.qwen4.qsa_blocks else ctx.arch_ctx.qwen4.qsa_mask, .indexer);
+        qwen4_state.ctxOf(ctx).qsa_mask = try qwen4_qsa.qsaMask(self, ctx, x, fa, entry, layer, cache_len, pos_base, batch, seq_len);
+        if (attn_prof) Qwen4AttnProf.lap(if (qwen4_state.ctxOf(ctx).qsa_blocks.ctx != null) qwen4_state.ctxOf(ctx).qsa_blocks else qwen4_state.ctxOf(ctx).qsa_mask, .indexer);
         if (layer == 3) if (qwen4_common.qwen4_trace) |tr| {
-            if (ctx.arch_ctx.qwen4.qsa_mask.ctx != null) {
-                Qwen4Trace.set(&tr.qsa_mask, ctx.arch_ctx.qwen4.qsa_mask);
-            } else if (ctx.arch_ctx.qwen4.qsa_blocks.ctx != null) {
-                const m = try qsaMaskFromBlocks(self.s, ctx.arch_ctx.qwen4.qsa_blocks, cache_len + seq_len, @intCast(self.config.indexer_compress_ratio));
+            if (qwen4_state.ctxOf(ctx).qsa_mask.ctx != null) {
+                Qwen4Trace.set(&tr.qsa_mask, qwen4_state.ctxOf(ctx).qsa_mask);
+            } else if (qwen4_state.ctxOf(ctx).qsa_blocks.ctx != null) {
+                const m = try qsaMaskFromBlocks(self.s, qwen4_state.ctxOf(ctx).qsa_blocks, cache_len + seq_len, @intCast(self.config.indexer_compress_ratio));
                 defer _ = mlx.mlx_array_free(m);
                 Qwen4Trace.set(&tr.qsa_mask, m);
             }
@@ -550,7 +593,7 @@ fn gatedFullAttnImpl(
         v_proj = try self.qmatmul(x, &fa.v);
     }
     // Apply stacked QSA input LoRAs (`q + k + v` via ONE `loraDown` on `x`) when unprojected.
-    if (projected == null) if (self.arch_state.qwen4.active_lora) |lora| if (lora.hasAttnIn()) {
+    if (projected == null) if (qwen4_state.ofConst(self).active_lora) |lora| if (lora.hasAttnIn()) {
         if (stacked) |*sv| {
             // Transfer sole ownership out of `stacked` so `loraUpAddInto` can write in-place.
             sv.* = .{};
@@ -563,15 +606,15 @@ fn gatedFullAttnImpl(
         try qwen4_common.applyStackedMidUpInto(self.s, &v_proj.?, mid, lora.attn_v);
     };
     if (share_idx_qk) {
-        ctx.arch_ctx.qwen4.qsa_mask = try qwen4_qsa.qsaMaskWithQk(self, ctx, idx_qk_proj.?, fa, entry, layer, cache_len, pos_base, batch, seq_len);
+        qwen4_state.ctxOf(ctx).qsa_mask = try qwen4_qsa.qsaMaskWithQk(self, ctx, idx_qk_proj.?, fa, entry, layer, cache_len, pos_base, batch, seq_len);
         _ = mlx.mlx_array_free(idx_qk_proj.?);
         idx_qk_proj = null;
-        if (attn_prof) Qwen4AttnProf.lap(if (ctx.arch_ctx.qwen4.qsa_blocks.ctx != null) ctx.arch_ctx.qwen4.qsa_blocks else ctx.arch_ctx.qwen4.qsa_mask, .indexer);
+        if (attn_prof) Qwen4AttnProf.lap(if (qwen4_state.ctxOf(ctx).qsa_blocks.ctx != null) qwen4_state.ctxOf(ctx).qsa_blocks else qwen4_state.ctxOf(ctx).qsa_mask, .indexer);
         if (layer == 3) if (qwen4_common.qwen4_trace) |tr| {
-            if (ctx.arch_ctx.qwen4.qsa_mask.ctx != null) {
-                Qwen4Trace.set(&tr.qsa_mask, ctx.arch_ctx.qwen4.qsa_mask);
-            } else if (ctx.arch_ctx.qwen4.qsa_blocks.ctx != null) {
-                const m = try qsaMaskFromBlocks(self.s, ctx.arch_ctx.qwen4.qsa_blocks, cache_len + seq_len, @intCast(self.config.indexer_compress_ratio));
+            if (qwen4_state.ctxOf(ctx).qsa_mask.ctx != null) {
+                Qwen4Trace.set(&tr.qsa_mask, qwen4_state.ctxOf(ctx).qsa_mask);
+            } else if (qwen4_state.ctxOf(ctx).qsa_blocks.ctx != null) {
+                const m = try qsaMaskFromBlocks(self.s, qwen4_state.ctxOf(ctx).qsa_blocks, cache_len + seq_len, @intCast(self.config.indexer_compress_ratio));
                 defer _ = mlx.mlx_array_free(m);
                 Qwen4Trace.set(&tr.qsa_mask, m);
             }
@@ -688,11 +731,11 @@ fn gatedFullAttnImpl(
         _ = mlx.mlx_array_free(a);
     };
     var fused_qk = false;
-    if (batch == 1 and seq_len == 1 and hd == 128 and ctx.arch_ctx.qwen4.mrope_cos_cur == null and
+    if (batch == 1 and seq_len == 1 and hd == 128 and qwen4_state.ctxOf(ctx).mrope_cos_cur == null and
         fa.q_norm.ctx != null and fa.k_norm.ctx != null and
         self.scalars.rms_eps_arr.ctx != null)
     blk: {
-        const eff_off: c_int = offset + ctx.arch_ctx.qwen4.mropeScalarShift();
+        const eff_off: c_int = offset + qwen4_state.ctxOf(ctx).mropeScalarShift();
         const angles = qkAngleFor(self, rope_family, rope_dims, rope_base, rope_freqs, eff_off, 1.0) catch break :blk;
         defer angles.deinit();
         const ms: ?mlx.mlx_array = if (use_yarn)
@@ -706,24 +749,62 @@ fn gatedFullAttnImpl(
         k_rope = pair[1];
         fused_qk = true;
     }
-    // hd-256 sibling (full-attention layers), at every width: decode, verify and prefill chunks.
-    if (!fused_qk and batch == 1 and hd == 256 and
-        ctx.arch_ctx.qwen4.mrope_cos_cur == null and
+    // hd-256 sibling (full-attention layers), at every width for solo and single-token batched decode/MTP
+    // (`seq_len == 1, batch_rope_offsets != null`): viewing `[B, 1, H, D]` as `[1, B, H, D]` lets the
+    // batched path share solo's fused RMSNorm+RoPE (and YaRN's folded `mscale` single-round arithmetic).
+    if (!fused_qk and hd == 256 and
+        (batch == 1 or (batch > 1 and seq_len == 1 and ctx.batch_rope_offsets != null)) and
+        qwen4_state.ctxOf(ctx).mrope_cos_cur == null and
         fa.q_norm.ctx != null and fa.k_norm.ctx != null and
         self.scalars.rms_eps_arr.ctx != null)
     blk: {
-        const eff_off: c_int = offset + ctx.arch_ctx.qwen4.mropeScalarShift();
-        // The kernel has no mscale slot: YaRN's factor is uniform across the
-        // rotated slice, so folding it into the angle rows scales exactly the
-        // rotation and nothing else (the pass-through dims never appear).
-        const angles = try self.qkAngleRowsFor(rope_family, rope_dims, rope_base, rope_freqs, eff_off, seq_len, rope_mscale);
-        defer angles.deinit();
-        const pair = (try fusedQkNormRope256(self.s, q_gate_r orelse queries.?, k_r.?, fa.q_norm, fa.k_norm, angles.arr, self.scalars.rms_eps_arr, h_count, kv_h, seq_len, rope_dims)) orelse break :blk;
-        _ = mlx.mlx_array_free(q_rope);
-        _ = mlx.mlx_array_free(k_rope.?);
-        q_rope = pair[0];
-        k_rope = pair[1];
-        fused_qk = true;
+        if (batch == 1) {
+            const eff_off: c_int = offset + qwen4_state.ctxOf(ctx).mropeScalarShift();
+            // The kernel has no mscale slot: YaRN's factor is uniform across the
+            // rotated slice, so folding it into the angle rows scales exactly the
+            // rotation and nothing else (the pass-through dims never appear).
+            const angles = try self.qkAngleRowsFor(rope_family, rope_dims, rope_base, rope_freqs, eff_off, seq_len, rope_mscale);
+            defer angles.deinit();
+            const pair = (try fusedQkNormRope256(self.s, q_gate_r orelse queries.?, k_r.?, fa.q_norm, fa.k_norm, angles.arr, self.scalars.rms_eps_arr, h_count, kv_h, seq_len, rope_dims)) orelse break :blk;
+            _ = mlx.mlx_array_free(q_rope);
+            _ = mlx.mlx_array_free(k_rope.?);
+            q_rope = pair[0];
+            k_rope = pair[1];
+            fused_qk = true;
+        } else {
+            const off_arr = ctx.batch_rope_offsets.?;
+            const q_src = q_gate_r orelse queries.?;
+            const q_stride = mlx.getShape(q_src)[3];
+            var q_as_seq = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(q_as_seq);
+            try mlx.check(mlx.mlx_reshape(&q_as_seq, q_src, &[_]c_int{ 1, batch, h_count, q_stride }, 4, self.s));
+            var k_as_seq = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(k_as_seq);
+            try mlx.check(mlx.mlx_reshape(&k_as_seq, k_r.?, &[_]c_int{ 1, batch, kv_h, hd }, 4, self.s));
+            const angles = try ropeAngleBatch(self.s, rope_dims, rope_base, rope_freqs, off_arr, batch, self.allocator, rope_mscale);
+            defer _ = mlx.mlx_array_free(angles);
+            const pair = (try fusedQkNormRope256(self.s, q_as_seq, k_as_seq, fa.q_norm, fa.k_norm, angles, self.scalars.rms_eps_arr, h_count, kv_h, batch, rope_dims)) orelse break :blk;
+            defer _ = mlx.mlx_array_free(pair[0]);
+            defer _ = mlx.mlx_array_free(pair[1]);
+            const bperm = [_]c_int{ 2, 1, 0, 3 };
+            var q_bt = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(q_bt);
+            try mlx.check(mlx.mlx_transpose_axes(&q_bt, pair[0], &bperm, 4, self.s));
+            var k_bt = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(k_bt);
+            try mlx.check(mlx.mlx_transpose_axes(&k_bt, pair[1], &bperm, 4, self.s));
+            var q_out = mlx.mlx_array_new();
+            errdefer _ = mlx.mlx_array_free(q_out);
+            try mlx.check(mlx.mlx_contiguous(&q_out, q_bt, false, self.s));
+            var k_out = mlx.mlx_array_new();
+            errdefer _ = mlx.mlx_array_free(k_out);
+            try mlx.check(mlx.mlx_contiguous(&k_out, k_bt, false, self.s));
+            _ = mlx.mlx_array_free(q_rope);
+            _ = mlx.mlx_array_free(k_rope.?);
+            q_rope = q_out;
+            k_rope = k_out;
+            fused_qk = true;
+        }
     }
     if (!fused_qk) {
         // Q/K norms
@@ -747,8 +828,8 @@ fn gatedFullAttnImpl(
         // text-only). YaRN needs nothing here: the M-RoPE tables are
         // filled from the scaled spectrum + mscale at the one choke point
         // (`mropeCosSinAt`), and the scalar arms take the freqs array below.
-        if (ctx.arch_ctx.qwen4.mrope_cos_cur) |cos| {
-            const sin = ctx.arch_ctx.qwen4.mrope_sin_cur.?;
+        if (qwen4_state.ctxOf(ctx).mrope_cos_cur) |cos| {
+            const sin = qwen4_state.ctxOf(ctx).mrope_sin_cur.?;
             const new_q = try self.applyMrope(q_t, cos, sin, rope_dims);
             errdefer _ = mlx.mlx_array_free(new_q);
             const new_k = try self.applyMrope(k_t, cos, sin, rope_dims);
@@ -764,7 +845,7 @@ fn gatedFullAttnImpl(
             try mlx.check(mlx.mlx_fast_rope_dynamic(&k_rope.?, k_t, rope_dims, false, rope_base, 1.0, off_arr, rope_freqs, self.s));
             if (use_yarn) try yarnScaleQK(self, &q_rope, &k_rope.?);
         } else {
-            const eff_offset: c_int = offset + ctx.arch_ctx.qwen4.mropeScalarShift();
+            const eff_offset: c_int = offset + qwen4_state.ctxOf(ctx).mropeScalarShift();
             try mlx.check(mlx.mlx_fast_rope(&q_rope, q_t, rope_dims, false, rope_base, 1.0, eff_offset, rope_freqs, self.s));
             try mlx.check(mlx.mlx_fast_rope(&k_rope.?, k_t, rope_dims, false, rope_base, 1.0, eff_offset, rope_freqs, self.s));
             if (use_yarn) try yarnScaleQK(self, &q_rope, &k_rope.?);
@@ -797,7 +878,7 @@ fn gatedFullAttnImpl(
     if (ctx.batch_slots) |slots| {
         const batch_has_sparse = blk_sp: {
             for (slots) |sc| {
-                if (sc.arch_ctx.qwen4.qsa_blocks.ctx != null) break :blk_sp true;
+                if (qwen4_state.ctxOf(sc).qsa_blocks.ctx != null) break :blk_sp true;
             }
             break :blk_sp false;
         };
@@ -856,7 +937,7 @@ fn gatedFullAttnImpl(
         {
             var cache_buf: [MAX_BATCH_ROWS]*KVCache = undefined;
             for (slots, 0..) |slot_ctx, i| cache_buf[i] = slot_ctx.cache;
-            const batched = self.arch_state.qwen4.batched_kv_append_override orelse true;
+            const batched = qwen4_state.ofConst(self).batched_kv_append_override orelse true;
             if (!batched or !try qwen4_qsa.scatterDense(self.s, cache_buf[0..slots.len], layer, k_rope.?, v_t.?)) try KVCache.appendFromStacked(
                 k_rope.?,
                 v_t.?,
@@ -878,7 +959,7 @@ fn gatedFullAttnImpl(
                 _ = mlx.mlx_array_free(attn_out_b);
                 attn_out_b = dense;
                 if (self.spec.cost_trace.active) self.spec.cost_trace.attention |= 1;
-            } else if (self.arch_state.qwen4.model != null and ctx.arch_ctx.qwen4.qsa_mask.ctx == null and batchedAttnUsesPerSlot(&self.config, mlx.engine.isStream(self.s), nax_gate.verifyQmmNaxAvailable())) {
+            } else if (qwen4_state.ofConst(self).model != null and qwen4_state.ctxOf(ctx).qsa_mask.ctx == null) {
                 // Cooler has no fused array-mask SDPA kernel for `.vector` rows; when all slots
                 // are below QSA budget (no `qsa_blocks` / `qsa_mask`), run unpadded per-slot
                 // SDPA on each slot's exact KV slice and stack back to `[N, H, S, D]` while
@@ -935,7 +1016,7 @@ fn gatedFullAttnImpl(
                 defer _ = mlx.mlx_array_free(stacked_v);
                 var stacked_mask = try self.buildBatchedDecodeMask(kv_len_buf, kv_max, seq_len);
                 defer _ = mlx.mlx_array_free(stacked_mask);
-                if (ctx.arch_ctx.qwen4.qsa_mask.ctx != null) {
+                if (qwen4_state.ctxOf(ctx).qsa_mask.ctx != null) {
                     // qwen4 QSA: the per-slot block selection (bool, false-
                     // padded to kv_max) narrows the additive pad mask. One
                     // dense-mask call serves the whole group, so it is billed
@@ -945,7 +1026,7 @@ fn gatedFullAttnImpl(
                     const neg_inf = try bf16Scalar(-std.math.inf(f32), self.s);
                     defer _ = mlx.mlx_array_free(neg_inf);
                     var narrowed = mlx.mlx_array_new();
-                    try mlx.check(mlx.mlx_where(&narrowed, ctx.arch_ctx.qwen4.qsa_mask, stacked_mask, neg_inf, self.s));
+                    try mlx.check(mlx.mlx_where(&narrowed, qwen4_state.ctxOf(ctx).qsa_mask, stacked_mask, neg_inf, self.s));
                     _ = mlx.mlx_array_free(stacked_mask);
                     stacked_mask = narrowed;
                 }
@@ -962,7 +1043,7 @@ fn gatedFullAttnImpl(
         const pos0: usize = @intCast(@max(cache_len, 0));
         const retired = rt.layerState(bind.req_slot, bind.layer_ord).dense_retired;
         try ensureSlabBlocks(self, ctx, retired, pos0, seq_len);
-        if (ctx.arch_ctx.qwen4.qsa_blocks.ctx != null and (retired or !qwen4Standin().attn_sdpa)) {
+        if (qwen4_state.ctxOf(ctx).qsa_blocks.ctx != null and (retired or !qwen4Standin().attn_sdpa)) {
             var attn_out_off = try qwen4OffloadDispatchSingle(
                 self,
                 ctx,
@@ -1040,46 +1121,46 @@ fn gatedFullAttnImpl(
         }
         Qwen4AttnProf.lap(q_rope, .proj);
     }
-    if (ctx.arch_ctx.qwen4.qsa_blocks.ctx != null or ctx.arch_ctx.qwen4.qsa_mask.ctx != null) {
+    if (qwen4_state.ctxOf(ctx).qsa_blocks.ctx != null or qwen4_state.ctxOf(ctx).qsa_mask.ctx != null) {
         // qwen4_exp QSA: the indexer already chose the visible blocks
         // (causal folded in). Prefill gathers them by index; decode/
         // verify widths (and a declined gather) run under the bool mask.
         const ratio: c_int = @intCast(self.config.indexer_compress_ratio);
         var gathered: ?mlx.mlx_array = null;
-        const qsa_ok = ctx.arch_ctx.qwen4.qsa_blocks.ctx != null and ctx.arch_ctx.qwen4.qsa_mask.ctx == null and !qwen4Standin().attn_sdpa;
+        const qsa_ok = qwen4_state.ctxOf(ctx).qsa_blocks.ctx != null and qwen4_state.ctxOf(ctx).qsa_mask.ctx == null and !qwen4Standin().attn_sdpa;
         if (qsa_ok and qsaSparseAttnServes(kv_view.has_quant_triple, seq_len)) {
             // One fused dispatch per layer: each row indexes its own selection + tail.
-            // Keep `nsplit` width-invariant when speculative verification (MTP, DFlash2, or
+            // Keep `nsplit` width-invariant when speculative verification (MTP or
             // active verify/capture) is in play so verify blocks stay bit-identical to serial ticks.
-            gathered = try qsaAlignedSparseAttnWith(self.s, q_rope, &kv_view, ctx.arch_ctx.qwen4.qsa_blocks, ratio, attn_scale, @intCast(self.config.indexer_budget), qwen4_qsa.qsaAdaptiveNsplit(self, ctx));
+            gathered = try qsaAlignedSparseAttnWith(self.s, q_rope, &kv_view, qwen4_state.ctxOf(ctx).qsa_blocks, ratio, attn_scale, @intCast(self.config.indexer_budget), qwen4_qsa.qsaAdaptiveNsplit(self, ctx));
             if (self.spec.cost_trace.active and gathered != null) self.spec.cost_trace.attention |= 1;
         }
         if (gathered == null and qsa_ok and seq_len == 1) {
             // Decode width: subset triples (or dense rows) → subset
             // dequant -> dense SDPA over K'<<kv. Declines to the mask arm.
-            gathered = try qsaDecodeGatherAttn(self.s, q_rope, &kv_view, ctx.arch_ctx.qwen4.qsa_blocks, ratio, attn_scale);
+            gathered = try qsaDecodeGatherAttn(self.s, q_rope, &kv_view, qwen4_state.ctxOf(ctx).qsa_blocks, ratio, attn_scale);
             if (self.spec.cost_trace.active and gathered != null) self.spec.cost_trace.attention |= 2;
         }
         if (gathered == null and qsa_ok and seq_len >= 2 and seq_len < FUSED256_MIN_Q_LEN) {
             // Verify widths 2..15: the union of the block's rows' selections + tail. The
             // fused kernel's fallback for any width it declines.
-            gathered = try qsaVerifyGatherAttn(self.s, q_rope, &kv_view, ctx.arch_ctx.qwen4.qsa_blocks, ratio, attn_scale);
+            gathered = try qsaVerifyGatherAttn(self.s, q_rope, &kv_view, qwen4_state.ctxOf(ctx).qsa_blocks, ratio, attn_scale);
             if (self.spec.cost_trace.active and gathered != null) self.spec.cost_trace.attention |= 4;
         }
         // The prefill kernel has no q_len floor of its own; a verify-width
         // selection must never fall into it (it walks the WHOLE cache).
-        if (gathered == null and seq_len >= FUSED256_MIN_Q_LEN and ctx.arch_ctx.qwen4.qsa_blocks.ctx != null and !qwen4Standin().attn_sdpa) {
+        if (gathered == null and seq_len >= FUSED256_MIN_Q_LEN and qwen4_state.ctxOf(ctx).qsa_blocks.ctx != null and !qwen4Standin().attn_sdpa) {
             const prof = diagEnvOnCached(&qwen4_common.qwen4_profile_qsa_env, "QWEN4_PROFILE_QSA");
             var clk: ProfClock = undefined;
             if (prof) {
                 try mlx.check(mlx.mlx_array_eval(q_rope));
                 clk = ProfClock.init();
             }
-            if (kv_view.has_quant_triple and qsaPackedGatherServes(seq_len, kv_len, mlx.getShape(ctx.arch_ctx.qwen4.qsa_blocks)[2], ratio))
-                gathered = try gatherQsa256Packed(self.s, q_rope, &kv_view, attn_scale, ctx.arch_ctx.qwen4.qsa_blocks, ratio);
+            if (kv_view.has_quant_triple and qsaPackedGatherServes(seq_len, kv_len, mlx.getShape(qwen4_state.ctxOf(ctx).qsa_blocks)[2], ratio))
+                gathered = try gatherQsa256Packed(self.s, q_rope, &kv_view, attn_scale, qwen4_state.ctxOf(ctx).qsa_blocks, ratio);
             if (gathered == null) {
                 try kv_view.dense(self.s);
-                gathered = try gatherQsa256(self.s, q_rope, kv_view.k, kv_view.v, attn_scale, ctx.arch_ctx.qwen4.qsa_blocks, ratio);
+                gathered = try gatherQsa256(self.s, q_rope, kv_view.k, kv_view.v, attn_scale, qwen4_state.ctxOf(ctx).qsa_blocks, ratio);
             }
             if (self.spec.cost_trace.active and gathered != null) self.spec.cost_trace.attention |= 8;
             if (prof) if (gathered) |g| {
@@ -1088,26 +1169,26 @@ fn gatedFullAttnImpl(
             };
         }
         if (gathered) |g| {
-            ctx.arch_ctx.qwen4.qsa_arms.noteGather(seq_len);
+            qwen4_state.ctxOf(ctx).qsa_arms.noteGather(seq_len);
             _ = mlx.mlx_array_free(attn_out);
             attn_out = g;
         } else {
             // The dense [S, kv] mask arm reads the whole dequantized range, per layer per forward.
-            ctx.arch_ctx.qwen4.qsa_arms.note(.mask);
+            qwen4_state.ctxOf(ctx).qsa_arms.note(.mask);
             try kv_view.dense(self.s);
             if (self.spec.cost_trace.active) self.spec.cost_trace.attention |= 16;
-            if (ctx.arch_ctx.qwen4.qsa_mask.ctx == null) ctx.arch_ctx.qwen4.qsa_mask = try qsaMaskFromBlocks(self.s, ctx.arch_ctx.qwen4.qsa_blocks, kv_len, ratio);
+            if (qwen4_state.ctxOf(ctx).qsa_mask.ctx == null) qwen4_state.ctxOf(ctx).qsa_mask = try qsaMaskFromBlocks(self.s, qwen4_state.ctxOf(ctx).qsa_blocks, kv_len, ratio);
             if (qwen4Standin().attn_sdpa) {
                 _ = mlx.mlx_array_free(attn_out);
                 attn_out = try standinRef(q_rope);
-            } else if (try fusedSdpa256Masked(self.s, q_rope, kv_view.k, kv_view.v, attn_scale, ctx.arch_ctx.qwen4.qsa_mask)) |fused| {
+            } else if (try fusedSdpa256Masked(self.s, q_rope, kv_view.k, kv_view.v, attn_scale, qwen4_state.ctxOf(ctx).qsa_mask)) |fused| {
                 _ = mlx.mlx_array_free(attn_out);
                 attn_out = fused;
-            } else if (try splitMaskedSdpa256(self.s, q_rope, kv_view.k, kv_view.v, attn_scale, ctx.arch_ctx.qwen4.qsa_mask)) |split_out| {
+            } else if (try splitMaskedSdpa256(self.s, q_rope, kv_view.k, kv_view.v, attn_scale, qwen4_state.ctxOf(ctx).qsa_mask)) |split_out| {
                 _ = mlx.mlx_array_free(attn_out);
                 attn_out = split_out;
             } else {
-                try mlx.check(mlx.mlx_fast_scaled_dot_product_attention(&attn_out, q_rope, kv_view.k, kv_view.v, attn_scale, "array", ctx.arch_ctx.qwen4.qsa_mask, .{ .ctx = null }, false, self.s));
+                try mlx.check(mlx.mlx_fast_scaled_dot_product_attention(&attn_out, q_rope, kv_view.k, kv_view.v, attn_scale, "array", qwen4_state.ctxOf(ctx).qsa_mask, .{ .ctx = null }, false, self.s));
             }
         }
     } else if (if (self.config.head_dim == 256 and seq_len >= 1 and seq_len < FUSED256_MIN_Q_LEN and kv_len >= seq_len and
@@ -1145,7 +1226,7 @@ fn gatedFullAttnImpl(
 
 fn denseStackedAttn(self: *Trunk, ctx: *ForwardCtx, slots: []const *ForwardCtx, q: mlx.mlx_array, layer: u32, width: c_int, scale: f32) !?mlx.mlx_array {
     if (self.config.head_dim != 256 or width < 1 or width >= FUSED256_MIN_Q_LEN or slots.len == 0 or slots.len > MAX_BATCH_ROWS) return null;
-    if (ctx.arch_ctx.qwen4.qsa_mask.ctx != null or qwen4Standin().attn_sdpa or !qwen4_qsa_attn.qsaAttnKernelEnabled() or !mlx.streamIsGpu(self.s)) return null;
+    if (qwen4_state.ctxOf(ctx).qsa_mask.ctx != null or qwen4Standin().attn_sdpa or !qwen4_qsa_attn.qsaAttnKernelEnabled() or !mlx.streamIsGpu(self.s)) return null;
     var adaptive = qwen4_qsa.qsaAdaptiveNsplit(self, ctx);
     const scheme = slots[0].cache.config.scheme;
     if (scheme == .off) {
@@ -1153,7 +1234,7 @@ fn denseStackedAttn(self: *Trunk, ctx: *ForwardCtx, slots: []const *ForwardCtx, 
         if (!qwen4_qsa_attn.bf16SlotsServe(self.config.num_attention_heads, self.config.num_key_value_heads, width)) return null;
     }
     for (slots) |slot| {
-        if (slot.cache.config.scheme != scheme or slot.arch_ctx.qwen4.qsa_blocks.ctx != null or slot.arch_ctx.qwen4.qsa_mask.ctx != null) return null;
+        if (slot.cache.config.scheme != scheme or qwen4_state.ctxOfConst(slot).qsa_blocks.ctx != null or qwen4_state.ctxOfConst(slot).qsa_mask.ctx != null) return null;
         adaptive = adaptive and qwen4_qsa.qsaAdaptiveNsplit(self, slot);
     }
     var views: [MAX_BATCH_ROWS]DenseKVView = undefined;
@@ -1194,11 +1275,11 @@ fn gatedAttnTailWithGatePack(
     skip_output: bool,
     comptime consume_inputs: bool,
 ) !mlx.mlx_array {
-    const has_o_lora = if (self.arch_state.qwen4.active_lora) |l| l.attn_o.present() else false;
+    const has_o_lora = if (qwen4_state.ofConst(self).active_lora) |l| l.attn_o.present() else false;
     // Fused transpose (+ optional sigmoid output gate) -> int8 -> fa.o: eliminates the
     // `[B, S, H*D]` BF16 activation buffer, strided copy, and standalone `quantizeRows`,
     // freeing `attn_out`/`gate`/`q_gate_r` before `fa.o` allocates its output.
-    if (!has_o_lora and !skip_output and trunk_mod.linear_tap == null and attn_out.ctx != null and
+    if (!has_o_lora and !skip_output and trunk_mod.shared().linear_tap == null and attn_out.ctx != null and
         flat_shape[0] > 0 and flat_shape[1] > 0 and flat_shape[2] > 0)
     {
         const rows: usize = @as(usize, @intCast(flat_shape[0])) * @as(usize, @intCast(flat_shape[1]));
@@ -1266,7 +1347,7 @@ fn gatedAttnTailWithGatePack(
 fn applyAttnOutProj(self: *Trunk, x: mlx.mlx_array, fa: *const FullAttnWeights) !mlx.mlx_array {
     var y = try self.qmatmul(x, &fa.o);
     errdefer _ = mlx.mlx_array_free(y);
-    if (self.arch_state.qwen4.active_lora) |lora| if (lora.attn_o.present()) {
+    if (qwen4_state.ofConst(self).active_lora) |lora| if (lora.attn_o.present()) {
         try qwen4_common.applyStandaloneLoraInto(self.s, &y, x, lora.attn_o);
     };
     return y;
@@ -1287,22 +1368,21 @@ fn sparseSlot(self: *const Trunk, ctx: *const ForwardCtx, fa: *const FullAttnWei
 /// can join an equal-width `qsa256_qsplit_slots` (dense/non-offload) or single-launch
 /// `qsa256_qsplit_slab` (sparse offload) sub-batch without touching any GPU state.
 pub fn qwen4AttnSlotBatchEligible(self: *const Trunk, ctx: *const ForwardCtx, fa: *const FullAttnWeights, seq_len: c_int) bool {
-    if (!mlx.streamIsGpu(self.s) or self.arch_state.qwen4.model == null) return false;
+    if (!mlx.streamIsGpu(self.s) or qwen4_state.ofConst(self).model == null) return false;
     const cfg = &self.config;
     if (cfg.head_dim != 256) return false;
     if (qwen4Standin().attn_qsa or qwen4Standin().attn_sdpa or qwen4_common.qwen4_trace != null) return false;
     if (!qwen4_qsa_attn.qsaBatchedSlotsEnabled() or !qwen4_qsa_attn.qsaAttnKernelEnabled()) return false;
     if (fa.q_norm.ctx == null or fa.k_norm.ctx == null or self.scalars.rms_eps_arr.ctx == null) return false;
     const quant = ctx.cache.config.scheme == .affine;
-    const offload_sparse = self.arch_state.qwen4.kv_offload != null and sparseSlot(self, ctx, fa);
+    const offload_sparse = qwen4_state.ofConst(self).kv_offload != null and sparseSlot(self, ctx, fa);
     if (offload_sparse) {
-        if (!mlx.engine.isStream(self.s)) return false;
         if (seq_len < 1 or seq_len > 16 or !qsaSparseAttnServes(quant, seq_len)) return false;
     } else {
         if (!quant and !qwen4_qsa_attn.bf16SlotsServe(cfg.num_attention_heads, cfg.num_key_value_heads, seq_len)) return false;
         if (seq_len < 1 or seq_len >= FUSED256_MIN_Q_LEN or !qsaSparseAttnServes(quant, seq_len)) return false;
     }
-    if (ctx.batch_slots != null or ctx.batch_rope_offsets != null or ctx.arch_ctx.qwen4.mrope_cos_cur != null) return false;
+    if (ctx.batch_slots != null or ctx.batch_rope_offsets != null or qwen4_state.ctxOfConst(ctx).mrope_cos_cur != null) return false;
     if (fa.idx_qk_w.ctx != null) {
         if (cfg.indexer_compress_ratio == 0) return false;
         if (sparseSlot(self, ctx, fa) and !qwen4_qsa_gather.qsaGatherEnabled()) return false;
@@ -1338,7 +1418,7 @@ pub fn qwen4AttnProjectedBatch(
     const n = inputs.len;
     if (n < 2 or n > ATTN_PROJECTED_BATCH_MAX) return false;
     if (ctxs.len != n or entries.len != n or generations.len != n or widths.len != n or offsets.len != n or out_flat.len != n) return false;
-    if (!mlx.streamIsGpu(self.s) or self.arch_state.qwen4.model == null) return false;
+    if (!mlx.streamIsGpu(self.s) or qwen4_state.ofConst(self).model == null) return false;
     const cfg = &self.config;
     const hd: c_int = @intCast(cfg.head_dim);
     const seq_len = widths[0];
@@ -1359,8 +1439,8 @@ pub fn qwen4AttnProjectedBatch(
         if (sparseSlot(self, ctx, fa) != sparse) return false;
     }
 
-    const offload_rt: ?*OffloadRt = if (fa.idx_qk_w.ctx != null and !qwen4Standin().attn_qsa and hd == 256 and mlx.engine.isStream(self.s))
-        self.arch_state.qwen4.kv_offload
+    const offload_rt: ?*OffloadRt = if (fa.idx_qk_w.ctx != null and !qwen4Standin().attn_qsa and hd == 256)
+        qwen4_state.ofConst(self).kv_offload
     else
         null;
     if (offload_rt) |rt| if (sparse) {
@@ -1406,10 +1486,10 @@ pub fn qwen4AttnProjectedBatch(
     };
 
     defer for (ctxs) |ctx| {
-        if (ctx.arch_ctx.qwen4.qsa_mask.ctx != null) _ = mlx.mlx_array_free(ctx.arch_ctx.qwen4.qsa_mask);
-        ctx.arch_ctx.qwen4.qsa_mask = .{ .ctx = null };
-        if (ctx.arch_ctx.qwen4.qsa_blocks.ctx != null) _ = mlx.mlx_array_free(ctx.arch_ctx.qwen4.qsa_blocks);
-        ctx.arch_ctx.qwen4.qsa_blocks = .{ .ctx = null };
+        if (qwen4_state.ctxOf(ctx).qsa_mask.ctx != null) _ = mlx.mlx_array_free(qwen4_state.ctxOf(ctx).qsa_mask);
+        qwen4_state.ctxOf(ctx).qsa_mask = .{ .ctx = null };
+        if (qwen4_state.ctxOf(ctx).qsa_blocks.ctx != null) _ = mlx.mlx_array_free(qwen4_state.ctxOf(ctx).qsa_blocks);
+        qwen4_state.ctxOf(ctx).qsa_blocks = .{ .ctx = null };
     };
 
     const h_count: c_int = @intCast(cfg.num_attention_heads);
@@ -1449,7 +1529,7 @@ pub fn qwen4AttnProjectedBatch(
         const cache_len: c_int = @intCast(ctx.moe_seq_offset.*);
         // Below budget qsaMask records keys for later sparse rows and returns before scoring.
         if (fa.idx_qk_w.ctx != null) {
-            ctx.arch_ctx.qwen4.qsa_mask = try qwen4_qsa.qsaMask(self, ctx, input, fa, entry, layer, cache_len, 0, 1, seq_len);
+            qwen4_state.ctxOf(ctx).qsa_mask = try qwen4_qsa.qsaMask(self, ctx, input, fa, entry, layer, cache_len, 0, 1, seq_len);
         }
 
         var values = try projections.slice(self.s, offsets[i], seq_len);
@@ -1488,7 +1568,7 @@ pub fn qwen4AttnProjectedBatch(
         defer _ = mlx.mlx_array_free(v_t);
         try mlx.check(mlx.mlx_transpose_axes(&v_t, v_r, &perm, 4, self.s));
 
-        const eff_off: c_int = cache_len + (if (ctx.arch_ctx.qwen4.mrope_pos != null) ctx.arch_ctx.qwen4.mrope_delta else 0);
+        const eff_off: c_int = cache_len + (if (qwen4_state.ctxOf(ctx).mrope_pos != null) qwen4_state.ctxOf(ctx).mrope_delta else 0);
         var k_rope = mlx.mlx_array_new();
         defer _ = mlx.mlx_array_free(k_rope);
         const angles = try self.qkAngleRowsFor(rope_family, rope_dims, rope_base, rope_freqs, eff_off, seq_len, rope_mscale);
@@ -1538,8 +1618,8 @@ pub fn qwen4AttnProjectedBatch(
     const quant = ctxs[0].cache.config.scheme == .affine;
     var can_batch = true;
     for (ctxs, 0..) |ctx, i| {
-        const blk = ctx.arch_ctx.qwen4.qsa_blocks;
-        const msk = ctx.arch_ctx.qwen4.qsa_mask;
+        const blk = qwen4_state.ctxOf(ctx).qsa_blocks;
+        const msk = qwen4_state.ctxOf(ctx).qsa_mask;
         const kv_len = kv_views[i].kShape()[2];
         if ((blk.ctx != null) != sparse or msk.ctx != null or kv_views[i].has_quant_triple != quant or (sparse and kv_len - seq_len < budget + ratio - 1)) {
             can_batch = false;
@@ -1560,7 +1640,7 @@ pub fn qwen4AttnProjectedBatch(
         var batched_out = result orelse break;
         defer _ = mlx.mlx_array_free(batched_out);
         if (sparse) {
-            for (ctxs[start..end]) |ctx| ctx.arch_ctx.qwen4.qsa_arms.noteGather(seq_len);
+            for (ctxs[start..end]) |ctx| qwen4_state.ctxOf(ctx).qsa_arms.noteGather(seq_len);
         }
         if (self.spec.cost_trace.active) self.spec.cost_trace.attention |= 1;
 
@@ -1614,38 +1694,38 @@ pub fn qwen4AttnProjectedBatch(
         defer if (attn_out.ctx != null) {
             _ = mlx.mlx_array_free(attn_out);
         };
-        if (ctx.arch_ctx.qwen4.qsa_blocks.ctx != null or ctx.arch_ctx.qwen4.qsa_mask.ctx != null) {
+        if (qwen4_state.ctxOf(ctx).qsa_blocks.ctx != null or qwen4_state.ctxOf(ctx).qsa_mask.ctx != null) {
             var gathered: ?mlx.mlx_array = null;
-            const qsa_ok = ctx.arch_ctx.qwen4.qsa_blocks.ctx != null and ctx.arch_ctx.qwen4.qsa_mask.ctx == null;
+            const qsa_ok = qwen4_state.ctxOf(ctx).qsa_blocks.ctx != null and qwen4_state.ctxOf(ctx).qsa_mask.ctx == null;
             if (qsa_ok and qsaSparseAttnServes(kv_view.has_quant_triple, seq_len)) {
-                gathered = try qsaAlignedSparseAttnWith(self.s, q_ropes[i], kv_view, ctx.arch_ctx.qwen4.qsa_blocks, ratio, attn_scale, budget, adaptive_nsplit);
+                gathered = try qsaAlignedSparseAttnWith(self.s, q_ropes[i], kv_view, qwen4_state.ctxOf(ctx).qsa_blocks, ratio, attn_scale, budget, adaptive_nsplit);
                 if (self.spec.cost_trace.active and gathered != null) self.spec.cost_trace.attention |= 1;
             }
             if (gathered == null and qsa_ok and seq_len == 1) {
-                gathered = try qsaDecodeGatherAttn(self.s, q_ropes[i], kv_view, ctx.arch_ctx.qwen4.qsa_blocks, ratio, attn_scale);
+                gathered = try qsaDecodeGatherAttn(self.s, q_ropes[i], kv_view, qwen4_state.ctxOf(ctx).qsa_blocks, ratio, attn_scale);
                 if (self.spec.cost_trace.active and gathered != null) self.spec.cost_trace.attention |= 2;
             }
             if (gathered == null and qsa_ok and seq_len >= 2 and seq_len < FUSED256_MIN_Q_LEN) {
-                gathered = try qsaVerifyGatherAttn(self.s, q_ropes[i], kv_view, ctx.arch_ctx.qwen4.qsa_blocks, ratio, attn_scale);
+                gathered = try qsaVerifyGatherAttn(self.s, q_ropes[i], kv_view, qwen4_state.ctxOf(ctx).qsa_blocks, ratio, attn_scale);
                 if (self.spec.cost_trace.active and gathered != null) self.spec.cost_trace.attention |= 4;
             }
             if (gathered) |g| {
-                ctx.arch_ctx.qwen4.qsa_arms.noteGather(seq_len);
+                qwen4_state.ctxOf(ctx).qsa_arms.noteGather(seq_len);
                 _ = mlx.mlx_array_free(attn_out);
                 attn_out = g;
             } else {
-                ctx.arch_ctx.qwen4.qsa_arms.note(.mask);
+                qwen4_state.ctxOf(ctx).qsa_arms.note(.mask);
                 try kv_view.dense(self.s);
                 if (self.spec.cost_trace.active) self.spec.cost_trace.attention |= 16;
-                if (ctx.arch_ctx.qwen4.qsa_mask.ctx == null) ctx.arch_ctx.qwen4.qsa_mask = try qsaMaskFromBlocks(self.s, ctx.arch_ctx.qwen4.qsa_blocks, kv_len, ratio);
-                if (try fusedSdpa256Masked(self.s, q_ropes[i], kv_view.k, kv_view.v, attn_scale, ctx.arch_ctx.qwen4.qsa_mask)) |fused| {
+                if (qwen4_state.ctxOf(ctx).qsa_mask.ctx == null) qwen4_state.ctxOf(ctx).qsa_mask = try qsaMaskFromBlocks(self.s, qwen4_state.ctxOf(ctx).qsa_blocks, kv_len, ratio);
+                if (try fusedSdpa256Masked(self.s, q_ropes[i], kv_view.k, kv_view.v, attn_scale, qwen4_state.ctxOf(ctx).qsa_mask)) |fused| {
                     _ = mlx.mlx_array_free(attn_out);
                     attn_out = fused;
-                } else if (try splitMaskedSdpa256(self.s, q_ropes[i], kv_view.k, kv_view.v, attn_scale, ctx.arch_ctx.qwen4.qsa_mask)) |split_out| {
+                } else if (try splitMaskedSdpa256(self.s, q_ropes[i], kv_view.k, kv_view.v, attn_scale, qwen4_state.ctxOf(ctx).qsa_mask)) |split_out| {
                     _ = mlx.mlx_array_free(attn_out);
                     attn_out = split_out;
                 } else {
-                    try mlx.check(mlx.mlx_fast_scaled_dot_product_attention(&attn_out, q_ropes[i], kv_view.k, kv_view.v, attn_scale, "array", ctx.arch_ctx.qwen4.qsa_mask, .{ .ctx = null }, false, self.s));
+                    try mlx.check(mlx.mlx_fast_scaled_dot_product_attention(&attn_out, q_ropes[i], kv_view.k, kv_view.v, attn_scale, "array", qwen4_state.ctxOf(ctx).qsa_mask, .{ .ctx = null }, false, self.s));
                 }
             }
         } else if (try qwen4_qsa_attn.qsaDenseAttnWith(self.s, q_ropes[i], kv_view, attn_scale, adaptive_nsplit)) |out| {
@@ -1787,7 +1867,7 @@ pub fn qwen4AttnProjectedSubBatched(
 /// Loop passes feed these projections back into the router. Keep the dynamic
 /// joined pipeline but use the exact row chunks for unstacked banks too.
 pub fn projectJoinedTrellis(self: *Trunk, x: mlx.mlx_array, lin: *const Linear) !mlx.mlx_array {
-    if (self.arch_state.qwen4.loop) |lp| {
+    if (qwen4_state.ofConst(self).loop) |lp| {
         if (lp.isActive()) return self.qmatmul(x, lin);
     }
     return self.qmatmulJoinedTrellis(x, lin);
@@ -1800,7 +1880,7 @@ pub fn projectJoinedStack(self: *Trunk, comptime kind: VerifyRowsKind, joined: m
     const names = if (kind == .attention) .{ "q", "k", "v" } else .{ "qkv", "z" };
     const dec = self.config.trunk_quant orelse return error.TrunkQuantMissing;
     const shape = mlx.getShape(joined);
-    const loop = self.arch_state.qwen4.loop;
+    const loop = qwen4_state.ofConst(self).loop;
     var outs: [names.len]mlx.mlx_array = undefined;
     if (shape[1] > sushi_exl3.project_rows.ROWS_NAX_BF16_MAX and loop != null and loop.?.isActive()) {
         var flat = mlx.mlx_array_new();
@@ -1903,7 +1983,7 @@ pub fn verifyRowsJoined(
             }, joined, &@field(w, name), widths[0..inputs.len]) orelse return null;
     }
     // Apply stacked input LoRAs across all joined rows in ONE `loraDown` dispatch.
-    if (self.arch_state.qwen4.active_lora) |lora| {
+    if (qwen4_state.ofConst(self).active_lora) |lora| {
         switch (kind) {
             .attention => if (lora.hasAttnIn()) {
                 const mid = try qwen4_common.computeStackedMid(self.s, joined, lora.attn_in_a_t);
@@ -1958,7 +2038,7 @@ pub fn verifyRowsJoined(
     defer if (projected) |value| {
         _ = mlx.mlx_array_free(value);
     };
-    const out_lora: ?qwen4_common.LoraGpuPair = if (self.arch_state.qwen4.active_lora) |l| switch (kind) {
+    const out_lora: ?qwen4_common.LoraGpuPair = if (qwen4_state.ofConst(self).active_lora) |l| switch (kind) {
         .attention => if (l.attn_o.present()) l.attn_o else null,
         .gdn => if (l.gdn_out.present()) l.gdn_out else null,
     } else null;
@@ -2055,39 +2135,9 @@ pub fn gatedDeltaNet(
     return qwen4_gdn.gatedDeltaNetProjected(self, x, la, ssm, layer_idx, batch, seq_len, is_prefill, null, false);
 }
 
-/// Below 1024 KV tokens the stacked arm pads/stacks KV and builds a
-/// per-layer additive mask. On Cooler (`on_engine`), there is no fused
-/// array-mask SDPA kernel for `.vector` rows so per-slot SDPA always wins.
-/// On legacy MLX (`!on_engine`), NAX Macs at `head_dim == 256` (both
-/// `qwen4_exp` and `qwen4_moe` full-attention layers) also beat the stacked
-/// arm even below 1024 KV (mlx-serve #1666); non-NAX and non-256 keep the
-/// stacked arm. The caller keeps the QSA pad-waste cap intact by only taking
-/// this arm when no QSA mask is active.
-pub fn batchedAttnUsesPerSlot(cfg: *const trunk_mod.ModelConfig, on_engine: bool, nax: bool) bool {
-    if (on_engine) return true;
-    const is_qwen4 = std.mem.eql(u8, cfg.model_type, "qwen4_exp") or std.mem.eql(u8, cfg.model_type, "qwen4_moe") or std.mem.eql(u8, cfg.model_type, "qwen4_moe_text");
-    return is_qwen4 and nax and cfg.head_dim == 256;
-}
-
-test "batchedAttnUsesPerSlot: Cooler always uses per-slot; legacy MLX engages per-slot on NAX hd=256 only" {
-    var cfg256 = trunk_mod.ModelConfig{ .model_type = "qwen4_exp", .head_dim = 256 };
-    try testing.expect(batchedAttnUsesPerSlot(&cfg256, true, false));
-    try testing.expect(batchedAttnUsesPerSlot(&cfg256, false, true));
-    try testing.expect(!batchedAttnUsesPerSlot(&cfg256, false, false));
-    cfg256.model_type = "qwen4_moe";
-    try testing.expect(batchedAttnUsesPerSlot(&cfg256, true, false));
-    try testing.expect(batchedAttnUsesPerSlot(&cfg256, false, true));
-    try testing.expect(!batchedAttnUsesPerSlot(&cfg256, false, false));
-    var cfg128 = trunk_mod.ModelConfig{ .model_type = "qwen4_exp", .head_dim = 128 };
-    try testing.expect(batchedAttnUsesPerSlot(&cfg128, true, false));
-    try testing.expect(!batchedAttnUsesPerSlot(&cfg128, false, true));
-    var other = trunk_mod.ModelConfig{ .model_type = "llama", .head_dim = 256 };
-    try testing.expect(!batchedAttnUsesPerSlot(&other, false, true));
-}
-
 // ── SSD KV-Offload Single-Slot & Batched Helpers ─────────────────────────────────────────────────
 
-const OffloadRt = @typeInfo(@typeInfo(@FieldType(@FieldType(@FieldType(Trunk, "arch_state"), "qwen4"), "kv_offload")).optional.child).pointer.child;
+const OffloadRt = @typeInfo(@typeInfo(@FieldType(qwen4_state.State, "kv_offload")).optional.child).pointer.child;
 
 const OffloadBind = struct {
     req_slot: u8 = 0,
@@ -2170,7 +2220,7 @@ fn qwen4OffloadBindSlot(
     if (layer_ord >= rt.offloaded_layers) return null;
     if (api.core_mod.dryOn()) return .{ .req_slot = 0, .layer_ord = layer_ord };
     const req_slot = if (layer == cfg.num_hidden_layers)
-        try rt.bindSlotForMtp(self.arch_state.qwen4.mtpCacheKey(cache))
+        try rt.bindSlotForMtp(qwen4_state.ofConst(self).mtpCacheKey(cache))
     else
         try rt.bindSlotForKey(@intFromPtr(cache));
     acc.bindOffload(@ptrCast(rt), &qwen4_offload_vtable, req_slot, layer_ord);
@@ -2191,8 +2241,8 @@ fn qwen4OffloadMigrateDenseToSlab(
     if (st.pos != 0 or layer >= cache.entries.len) return;
     const ent = &cache.entries[layer];
     if (!ent.initialized or ent.offset == 0) return;
-    const owned_wide = if (mlx.engine.isStream(s)) mlx.engine.widePhase() else null;
-    defer if (owned_wide) |w| w.end();
+    const owned_wide = mlx.engine.widePhase();
+    defer owned_wide.end();
     var dv = try cache.denseView(layer, s);
     defer dv.deinit();
     const kv_len: usize = @intCast(mlx.getShape(dv.k)[2]);
@@ -2300,7 +2350,7 @@ fn qwen4OffloadDispatchSlabAttn(
     defer pool_view.deinit();
     if (tile_union) |tu| {
         if (try qwen4_qsa_gather.gatherQsa256TiledSlab(self.s, q_rope, pool_view.arr, attn_scale, tu, phys_blocks, meta, layout.bits, ratio)) |out| {
-            ctx.arch_ctx.qwen4.qsa_arms.noteGather(seq_len);
+            qwen4_state.ctxOf(ctx).qsa_arms.noteGather(seq_len);
             return out;
         }
         return error.MetalKernelCompileFailed;
@@ -2331,12 +2381,12 @@ fn qwen4OffloadDispatchSlabAttn(
             .dtype = .bfloat16,
         };
         if (try attn_kernels.splitKAttnSlabDispatch(self.s, q_rope, pool_view.arr, phys_blocks, tail_phys, meta, attn_scale, key)) |out| {
-            ctx.arch_ctx.qwen4.qsa_arms.noteGather(seq_len);
+            qwen4_state.ctxOf(ctx).qsa_arms.noteGather(seq_len);
             return out;
         }
     }
     if (try qwen4_qsa_gather.gatherQsa256Slab(self.s, q_rope, pool_view.arr, attn_scale, phys_blocks, tail_phys, meta, layout.bits, ratio)) |out| {
-        ctx.arch_ctx.qwen4.qsa_arms.noteGather(seq_len);
+        qwen4_state.ctxOf(ctx).qsa_arms.noteGather(seq_len);
         return out;
     }
     return error.MetalKernelCompileFailed;
@@ -2415,7 +2465,7 @@ fn qwen4OffloadDispatchSlabAttnBatched(
         attn_scale,
         key,
     )) orelse return null;
-    for (ctxs) |c| c.arch_ctx.qwen4.qsa_arms.noteGather(seq_len);
+    for (ctxs) |c| qwen4_state.ctxOf(c).qsa_arms.noteGather(seq_len);
     return out;
 }
 
@@ -2469,10 +2519,10 @@ fn qwen4AttnProjectedBatchOffloadSparse(
         o.* = .{ .ctx = null };
     };
     defer for (ctxs) |ctx| {
-        if (ctx.arch_ctx.qwen4.qsa_mask.ctx != null) _ = mlx.mlx_array_free(ctx.arch_ctx.qwen4.qsa_mask);
-        ctx.arch_ctx.qwen4.qsa_mask = .{ .ctx = null };
-        if (ctx.arch_ctx.qwen4.qsa_blocks.ctx != null) _ = mlx.mlx_array_free(ctx.arch_ctx.qwen4.qsa_blocks);
-        ctx.arch_ctx.qwen4.qsa_blocks = .{ .ctx = null };
+        if (qwen4_state.ctxOf(ctx).qsa_mask.ctx != null) _ = mlx.mlx_array_free(qwen4_state.ctxOf(ctx).qsa_mask);
+        qwen4_state.ctxOf(ctx).qsa_mask = .{ .ctx = null };
+        if (qwen4_state.ctxOf(ctx).qsa_blocks.ctx != null) _ = mlx.mlx_array_free(qwen4_state.ctxOf(ctx).qsa_blocks);
+        qwen4_state.ctxOf(ctx).qsa_blocks = .{ .ctx = null };
     };
 
     const hd: c_int = @intCast(cfg.head_dim);
@@ -2508,11 +2558,11 @@ fn qwen4AttnProjectedBatchOffloadSparse(
         pos0s[i] = pos0_i;
         kLs[i] = @intCast(pos0_i + @as(usize, @intCast(seq_len)));
         const cache_len: c_int = @intCast(ctx.moe_seq_offset.*);
-        ctx.arch_ctx.qwen4.qsa_mask = try qwen4_qsa.qsaMask(self, ctx, input, fa, entry, layer, cache_len, 0, 1, seq_len);
+        qwen4_state.ctxOf(ctx).qsa_mask = try qwen4_qsa.qsaMask(self, ctx, input, fa, entry, layer, cache_len, 0, 1, seq_len);
         try ensureSlabBlocks(self, ctx, st.dense_retired, pos0_i, seq_len);
         preps[i] = try rt.prepareTailBlocks(bind.req_slot, bind.layer_ord, pos0_i, @intCast(seq_len), self.s);
-        if (ctx.arch_ctx.qwen4.qsa_blocks.ctx != null) {
-            const bsh = mlx.getShape(ctx.arch_ctx.qwen4.qsa_blocks);
+        if (qwen4_state.ctxOf(ctx).qsa_blocks.ctx != null) {
+            const bsh = mlx.getShape(qwen4_state.ctxOf(ctx).qsa_blocks);
             const r_rows: usize = @intCast(bsh[1]);
             const r_cols: usize = @intCast(bsh[2]);
             req_entries += r_rows * r_cols;
@@ -2524,7 +2574,7 @@ fn qwen4AttnProjectedBatchOffloadSparse(
                 .rows = @intCast(r_rows),
                 .cols = @intCast(r_cols),
                 .logical_kL = @intCast(kLs[i]),
-                .blocks_arr = ctx.arch_ctx.qwen4.qsa_blocks,
+                .blocks_arr = qwen4_state.ctxOf(ctx).qsa_blocks,
             };
             n_reqs += 1;
         } else {
@@ -2592,7 +2642,7 @@ fn qwen4AttnProjectedBatchOffloadSparse(
         defer _ = mlx.mlx_array_free(v_t);
         try mlx.check(mlx.mlx_transpose_axes(&v_t, v_r, &perm, 4, self.s));
 
-        const eff_off: c_int = cache_len + (if (ctx.arch_ctx.qwen4.mrope_pos != null) ctx.arch_ctx.qwen4.mrope_delta else 0);
+        const eff_off: c_int = cache_len + (if (qwen4_state.ctxOf(ctx).mrope_pos != null) qwen4_state.ctxOf(ctx).mrope_delta else 0);
         var k_rope = mlx.mlx_array_new();
         defer _ = mlx.mlx_array_free(k_rope);
         const angles = try self.qkAngleRowsFor(rope_family, rope_dims, rope_base, rope_freqs, eff_off, seq_len, rope_mscale);
@@ -2650,7 +2700,7 @@ fn qwen4AttnProjectedBatchOffloadSparse(
             defer lut_view.deinit();
             remaps[i] = try qwen4_qsa_gather.remapSlabLut(
                 self.s,
-                ctx.arch_ctx.qwen4.qsa_blocks,
+                qwen4_state.ctxOf(ctx).qsa_blocks,
                 lut_view.arr,
                 kLs[i],
                 ratio,
@@ -2744,12 +2794,12 @@ fn qwen4AttnProjectedBatchOffloadSparse(
         } else if (rt.isDirectLutActive()) {
             const lut_view = try rt.pageLutForDispatch(bind.req_slot, bind.layer_ord);
             defer lut_view.deinit();
-            slot_remap = try qwen4_qsa_gather.remapSlabLut(self.s, ctx.arch_ctx.qwen4.qsa_blocks, lut_view.arr, kLs[i], ratio, layout.blocks_per_slab, rt.lut_stride, false);
+            slot_remap = try qwen4_qsa_gather.remapSlabLut(self.s, qwen4_state.ctxOf(ctx).qsa_blocks, lut_view.arr, kLs[i], ratio, layout.blocks_per_slab, rt.lut_stride, false);
             p_arr = slot_remap.?.phys;
             t_arr = slot_remap.?.tail;
             rt.recordDirectLutDispatch();
         } else {
-            const bsh = mlx.getShape(ctx.arch_ctx.qwen4.qsa_blocks);
+            const bsh = mlx.getShape(qwen4_state.ctxOf(ctx).qsa_blocks);
             slot_rw = try rt.scheduleResolve(&.{.{
                 .req_slot = bind.req_slot,
                 .layer_ord = bind.layer_ord,
@@ -2757,7 +2807,7 @@ fn qwen4AttnProjectedBatchOffloadSparse(
                 .rows = @intCast(bsh[1]),
                 .cols = @intCast(bsh[2]),
                 .logical_kL = @intCast(kLs[i]),
-                .blocks_arr = ctx.arch_ctx.qwen4.qsa_blocks,
+                .blocks_arr = qwen4_state.ctxOf(ctx).qsa_blocks,
             }});
             try rt.waitReady(slot_rw.?.seq);
             slot_seq = slot_rw.?.seq;
@@ -2817,14 +2867,14 @@ fn fillIdentityBlocks(ids: []i32, cols: usize, pos0: usize, ratio: usize) void {
 // Below the selection threshold every complete block is visible. Slab kernels
 // resolve each row's partial tail separately, including rows before block zero.
 fn ensureSlabBlocks(self: *Trunk, ctx: *ForwardCtx, retired: bool, pos0: usize, rows: c_int) !void {
-    if (!retired or ctx.arch_ctx.qwen4.qsa_blocks.ctx != null) return;
+    if (!retired or qwen4_state.ctxOf(ctx).qsa_blocks.ctx != null) return;
     const ratio: usize = @max(self.config.indexer_compress_ratio, 1);
     const n: usize = @intCast(rows);
     const cols = @max((pos0 + n) / ratio, 1);
     const ids = try self.allocator.alloc(i32, n * cols);
     defer self.allocator.free(ids);
     fillIdentityBlocks(ids, cols, pos0, ratio);
-    ctx.arch_ctx.qwen4.qsa_blocks = try mlx.newData(ids.ptr, &.{ 1, rows, @intCast(cols) }, .int32);
+    qwen4_state.ctxOf(ctx).qsa_blocks = try mlx.newData(ids.ptr, &.{ 1, rows, @intCast(cols) }, .int32);
 }
 
 fn qwen4OffloadDispatchSingle(
@@ -2870,10 +2920,10 @@ fn qwen4OffloadDispatchSingle(
             !qsaSparseAttnServes(layout.isQuant(), seq_len) and
             (try qwen4_qsa_gather.slabGatherPrefersTiled(self.s, q_rope, @intCast(layout.hkv), ratio));
         var remap = if (use_tiled) blk_dl_t: {
-            tile_union_opt.* = try qwen4_qsa_gather.qsaTileUnion(self.s, ctx.arch_ctx.qwen4.qsa_blocks, @intCast(new_kL), ratio);
+            tile_union_opt.* = try qwen4_qsa_gather.qsaTileUnion(self.s, qwen4_state.ctxOf(ctx).qsa_blocks, @intCast(new_kL), ratio);
             const tu = &tile_union_opt.*.?;
             break :blk_dl_t try qwen4_qsa_gather.remapSlabLut(self.s, tu.unique_blocks, lut_view.arr, @intCast(new_kL), ratio, layout.blocks_per_slab, rt.lut_stride, true);
-        } else try qwen4_qsa_gather.remapSlabLut(self.s, ctx.arch_ctx.qwen4.qsa_blocks, lut_view.arr, @intCast(new_kL), ratio, layout.blocks_per_slab, rt.lut_stride, false);
+        } else try qwen4_qsa_gather.remapSlabLut(self.s, qwen4_state.ctxOf(ctx).qsa_blocks, lut_view.arr, @intCast(new_kL), ratio, layout.blocks_per_slab, rt.lut_stride, false);
         defer remap.deinit();
         const tu_ptr: ?*const qwen4_qsa_gather.QsaTileUnionResult = if (tile_union_opt.*) |*tu| tu else null;
         const out = try qwen4OffloadDispatchSlabAttn(self, ctx, rt, bind.layer_ord, q_rope, remap.phys, remap.tail, tu_ptr, @intCast(new_kL), seq_len, attn_scale);
@@ -2895,17 +2945,17 @@ fn qwen4OffloadDispatchSingle(
         const lut_view = try rt.pageLutForDispatch(bind.req_slot, bind.layer_ord);
         defer lut_view.deinit();
         var remap = if (want_tiled) blk_dl_wt: {
-            tile_union_opt.* = try qwen4_qsa_gather.qsaTileUnion(self.s, ctx.arch_ctx.qwen4.qsa_blocks, @intCast(new_kL), ratio);
+            tile_union_opt.* = try qwen4_qsa_gather.qsaTileUnion(self.s, qwen4_state.ctxOf(ctx).qsa_blocks, @intCast(new_kL), ratio);
             const tu = &tile_union_opt.*.?;
             break :blk_dl_wt try qwen4_qsa_gather.remapSlabLut(self.s, tu.unique_blocks, lut_view.arr, @intCast(new_kL), ratio, layout.blocks_per_slab, rt.lut_stride, true);
-        } else try qwen4_qsa_gather.remapSlabLut(self.s, ctx.arch_ctx.qwen4.qsa_blocks, lut_view.arr, @intCast(new_kL), ratio, layout.blocks_per_slab, rt.lut_stride, false);
+        } else try qwen4_qsa_gather.remapSlabLut(self.s, qwen4_state.ctxOf(ctx).qsa_blocks, lut_view.arr, @intCast(new_kL), ratio, layout.blocks_per_slab, rt.lut_stride, false);
         defer remap.deinit();
         const tu_ptr: ?*const qwen4_qsa_gather.QsaTileUnionResult = if (tile_union_opt.*) |*tu| tu else null;
         const out = try qwen4OffloadDispatchSlabAttn(self, ctx, rt, bind.layer_ord, q_rope, remap.phys, remap.tail, tu_ptr, @intCast(new_kL), seq_len, attn_scale);
         rt.recordDirectLutDispatch();
         return out;
     }
-    const bsh_all = mlx.getShape(ctx.arch_ctx.qwen4.qsa_blocks);
+    const bsh_all = mlx.getShape(qwen4_state.ctxOf(ctx).qsa_blocks);
     const kb: usize = @max(@as(usize, @intCast(bsh_all[2])), 1);
     const qsh = mlx.getShape(q_rope);
     const total_pages: usize = (new_kL + layout.page_tokens - 1) / layout.page_tokens;
@@ -2937,7 +2987,7 @@ fn qwen4OffloadDispatchSingle(
     if (seq_len <= max_sub) {
         const use_tiled = want_tiled;
         var local_rw: OffloadRt.Resolved = if (use_tiled) blk_t: {
-            tile_union_opt.* = try qwen4_qsa_gather.qsaTileUnion(self.s, ctx.arch_ctx.qwen4.qsa_blocks, @intCast(new_kL), ratio);
+            tile_union_opt.* = try qwen4_qsa_gather.qsaTileUnion(self.s, qwen4_state.ctxOf(ctx).qsa_blocks, @intCast(new_kL), ratio);
             const tu = &tile_union_opt.*.?;
             const tsh = mlx.getShape(tu.unique_blocks);
             break :blk_t try rt.scheduleResolve(&.{.{
@@ -2959,7 +3009,7 @@ fn qwen4OffloadDispatchSingle(
                 .rows = @intCast(bsh_all[1]),
                 .cols = @intCast(bsh_all[2]),
                 .logical_kL = @intCast(new_kL),
-                .blocks_arr = ctx.arch_ctx.qwen4.qsa_blocks,
+                .blocks_arr = qwen4_state.ctxOf(ctx).qsa_blocks,
                 .is_prefill = is_wide_prefill,
             }});
         };
@@ -2986,7 +3036,7 @@ fn qwen4OffloadDispatchSingle(
         try mlx.check(mlx.mlx_slice(&q_sub, q_rope, &.{ 0, 0, r0, 0 }, 4, &.{ qsh[0], qsh[1], r1, qsh[3] }, 4, &.{ 1, 1, 1, 1 }, 4, self.s));
         var blk_sub = mlx.mlx_array_new();
         defer _ = mlx.mlx_array_free(blk_sub);
-        try mlx.check(mlx.mlx_slice(&blk_sub, ctx.arch_ctx.qwen4.qsa_blocks, &.{ 0, r0, 0 }, 3, &.{ bsh_all[0], r1, bsh_all[2] }, 3, &.{ 1, 1, 1 }, 3, self.s));
+        try mlx.check(mlx.mlx_slice(&blk_sub, qwen4_state.ctxOf(ctx).qsa_blocks, &.{ 0, r0, 0 }, 3, &.{ bsh_all[0], r1, bsh_all[2] }, 3, &.{ 1, 1, 1 }, 3, self.s));
 
         const use_tiled = want_tiled;
         var sub_tu: ?qwen4_qsa_gather.QsaTileUnionResult = null;
@@ -3065,7 +3115,7 @@ fn qwen4OffloadDispatchBatched(
         defer _ = mlx.mlx_array_free(v_i);
         // Wide batches have no joined window. Reuse single-slot chunking for slab rows.
         if (seq_len > 16) {
-            if (sc.arch_ctx.qwen4.qsa_blocks.ctx != null) {
+            if (qwen4_state.ctxOf(sc).qsa_blocks.ctx != null) {
                 const q_i = try KVCache.sliceStackedRow(self.s, q_rope, i);
                 defer _ = mlx.mlx_array_free(q_i);
                 var resolved: ?OffloadRt.Resolved = null;
@@ -3137,7 +3187,7 @@ fn qwen4OffloadDispatchBatched(
                     } else {
                         const lut_view = try rt.pageLutForDispatch(bind.req_slot, bind.layer_ord);
                         defer lut_view.deinit();
-                        sp_remaps[k] = try qwen4_qsa_gather.remapSlabLut(self.s, sc.arch_ctx.qwen4.qsa_blocks, lut_view.arr, sp_kLs[k], ratio, layout.blocks_per_slab, rt.lut_stride, false);
+                        sp_remaps[k] = try qwen4_qsa_gather.remapSlabLut(self.s, qwen4_state.ctxOf(sc).qsa_blocks, lut_view.arr, sp_kLs[k], ratio, layout.blocks_per_slab, rt.lut_stride, false);
                         sp_phys[k] = sp_remaps[k].?.phys;
                         sp_tail[k] = sp_remaps[k].?.tail;
                     }
@@ -3198,7 +3248,7 @@ fn qwen4OffloadDispatchBatched(
                 const layout = rt.layoutFor(bind.layer_ord);
                 const lut_view = try rt.pageLutForDispatch(bind.req_slot, bind.layer_ord);
                 defer lut_view.deinit();
-                var remap = try qwen4_qsa_gather.remapSlabLut(self.s, sc.arch_ctx.qwen4.qsa_blocks, lut_view.arr, @intCast(pos_after[i]), ratio, layout.blocks_per_slab, rt.lut_stride, false);
+                var remap = try qwen4_qsa_gather.remapSlabLut(self.s, qwen4_state.ctxOf(sc).qsa_blocks, lut_view.arr, @intCast(pos_after[i]), ratio, layout.blocks_per_slab, rt.lut_stride, false);
                 defer remap.deinit();
                 parts[i] = try qwen4OffloadDispatchSlabAttn(
                     self,
@@ -3251,7 +3301,7 @@ test "qwen4 kv_offload defers short prompts until budget margin and keeps bound 
     var ctxs: [2]ForwardCtx = undefined;
     for (&ctxs, &entries, &caches) |*ctx, *entry, *cache| {
         ctx.cache = cache;
-        ctx.arch_ctx = .{ .qwen4 = .{ .qsa_entry = entry } };
+        ctx.arch_ctx = qwen4_state.ctxBox(.{ .qsa_entry = entry });
         // Even with a large reserved `end_rows`, short active lengths stay dense until crossing 1920.
         qwen4_qsa.qsaAccel(entry).end_rows = 32768;
         cache.entries[0].initialized = true;
@@ -3284,9 +3334,6 @@ test "qwen4 offload rollback keeps dense crossing rows and reconstructs causal s
 
 test "qwen4 offload rollback retains dense KV until a committed sparse start" {
     try api.requireGpu();
-    const was = mlx.engine.enabled;
-    mlx.engine.enabled = true;
-    defer @import("../test_support.zig").restoreEngine(was);
     var xfm: Trunk = undefined;
     xfm.config = .{ .indexer_budget = 4, .indexer_compress_ratio = 4 };
     xfm.s = api.stream();

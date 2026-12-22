@@ -1,6 +1,6 @@
 //! The EXL3 kernel microbenches `sushi-ubench` runs, never a test: `dsv41.experts` (DeepSeek's PAIR1 rate groups at the
 //! pack's own geometry), the shared decode, grouped-decode, rate-group, MoE-layer, prefill-GEMM and trunk benches, and
-//! `glm5.routed_t1`. Each rung gives the time per call on a chain of dependent calls or a batch of independent ones.
+//! `shared.routed_t1`. Each rung gives the time per call on a chain of dependent calls or a batch of independent ones.
 const std = @import("std");
 const mlx = @import("mlx_host").mlx;
 const report = @import("mlx_host").report;
@@ -158,11 +158,11 @@ const Sample = struct { s: mlx.mlx_stream, x0: mlx.mlx_array, c: Ctx, fused: Ctx
 
 /// Nanoseconds of one call: the chain less the link floor measured beside it.
 fn sampleChain(smp: Sample, arm: usize) anyerror!f64 {
-    rate_groups.group_force = if (arm == 1 or arm == 4) 0 else if (arm == 3 or arm == 5) smp.group else null;
-    rate_groups.prepared_force = if (arm == 2) false else null;
+    rate_groups.setGroupForce(if (arm == 1 or arm == 4) 0 else if (arm == 3 or arm == 5) smp.group else null);
+    rate_groups.setPreparedForce(if (arm == 2) false else null);
     defer {
-        rate_groups.group_force = null;
-        rate_groups.prepared_force = null;
+        rate_groups.setGroupForce(null);
+        rate_groups.setPreparedForce(null);
     }
     var ctx = if (arm >= 3) smp.fused else smp.c;
     var lane: rate_groups.SharedLane = undefined;
@@ -1315,11 +1315,11 @@ fn runGroupedDecode(run: *report.Run) anyerror!void {
                         if (!run.hasArm(name)) continue;
                         const arm = kernels.groupArm(rows, i);
                         kernels.setGroupArm(arm);
-                        kernels.grouped_widest = 0;
+                        kernels.setGroupedWidest(0);
                         const y = try kernels.decodeChain(s, &block.f, block.f.arrays[8]);
                         defer _ = mlx.mlx_array_free(y);
                         try mlx.check(mlx.mlx_array_eval(y));
-                        if (rows > 1 and kernels.grouped_widest != (arm.group orelse 0)) run.invalid("an arm did not engage its member capacity");
+                        if (rows > 1 and kernels.groupedWidest() != (arm.group orelse 0)) run.invalid("an arm did not engage its member capacity");
                     }
                     const label = try std.fmt.allocPrint(run.a, "{s} {s} rows {d} carry {s}", .{ geom.name, rate.name, rows, carry_text });
                     const smp: GroupSample = .{ .s = s, .f = &block.f, .dec = rate.dec, .rows = rows, .steps = run.steps(32) };
@@ -1534,8 +1534,8 @@ const GemmCtx = struct {
 
 /// The reference body is the NAX reference where NAX runs, else the scalar body the simdgroup-matrix body replaced.
 fn setBody(reference: bool, nax: bool) void {
-    kernels.nax_reference_override = reference and nax;
-    kernels.gemm_simdmat_force = if (reference and !nax) false else null;
+    kernels.setNaxReferenceOverride(reference and nax);
+    kernels.setGemmSimdmatForce(if (reference and !nax) false else null);
 }
 
 fn gemmCall(c: GemmCtx, arm: usize) !mlx.mlx_array {
@@ -1600,11 +1600,11 @@ fn runPrefillGemm(run: *report.Run) anyerror!void {
     defer {
         kernels.setDecodeParams(.mul1);
         setBody(false, false);
-        kernels.gemm_nax_failed = false;
+        kernels.setGemmNaxFailed(false);
     }
     if (run.opt("nax")) |v| {
         if (!std.mem.eql(u8, v, "off")) return error.BadOpt;
-        kernels.gemm_nax_failed = true;
+        kernels.setGemmNaxFailed(true);
     }
     const nax = kernels.gemmNaxOn();
     var prng = std.Random.DefaultPrng.init(0x6e33);
@@ -1710,7 +1710,7 @@ const TRUNK_SHAPES = [_]TrunkShape{
     .{ .name = "head_tp4_k6", .out = 32384, .in = 5120, .n = 96 },
     .{ .name = "head_tp2_k6", .out = 64640, .in = 5120, .n = 96 },
     .{ .name = "engram_k5", .out = 25600, .in = 6144, .n = 80 },
-    .{ .name = "hy4_head", .out = 120832, .in = 3072, .n = 96 },
+    .{ .name = "mla_head", .out = 120832, .in = 3072, .n = 96 },
 } ++ qwenTrunkShapes();
 
 /// Flash-Next's trunk projections at the K4 (n64) and K6 (n96) a `--trunk stq` pack may hold them at.
@@ -1816,11 +1816,11 @@ fn trunkStep(t: Trunk, s: mlx.mlx_stream, i: usize, x: mlx.mlx_array) anyerror!m
         0, 1, 2, 6, 7 => {
             const served = t.rows <= @as(usize, @intCast(project_rows.PROJECT_ROWS_MAX));
             const opts: root.linear.Opts = .{ .rows = .{ .exact = t.arm == 1 or t.arm == 7, .wide = t.arm == 1 or t.arm == 7 } };
-            root.linear.force_arm = if (t.arm == 2 and served) .gemv else if (t.arm == 6 and served) .rows else null;
-            project_rows.nax_force = if (t.arm == 6) false else if (t.arm == 7) true else null;
+            root.linear.setForceArm(if (t.arm == 2 and served) .gemv else if (t.arm == 6 and served) .rows else null);
+            project_rows.setNaxForce(if (t.arm == 6) false else if (t.arm == 7) true else null);
             defer {
-                root.linear.force_arm = null;
-                project_rows.nax_force = null;
+                root.linear.setForceArm(null);
+                project_rows.setNaxForce(null);
             }
             if (sh.groups > 1) return root.linear.linearGroupedWith(s, x, t.stq[c], dec, opts);
             var x2 = mlx.mlx_array_new();
@@ -1916,7 +1916,7 @@ fn runTrunkRows(run: *report.Run) anyerror!void {
     const s = mlx.gpuStream();
     defer {
         kernels.setDecodeParams(.mul1);
-        root.linear.force_arm = null;
+        root.linear.setForceArm(null);
     }
     var prng = std.Random.DefaultPrng.init(0x7a);
     const rnd = prng.random();
@@ -1927,14 +1927,14 @@ fn runTrunkRows(run: *report.Run) anyerror!void {
             if (!listed(run.axis("shape"), shape.name)) continue;
             try validateNaxGeomForIn(shape.in, g.kph, g.nsplit);
         }
-        project_rows.nax_geom_force = .{ .kph = g.kph, .nsplit = g.nsplit };
+        project_rows.setNaxGeomForce(.{ .kph = g.kph, .nsplit = g.nsplit });
     }
-    defer project_rows.nax_geom_force = null;
+    defer project_rows.setNaxGeomForce(null);
     const trunk_n: ?u32 = if (run.opt("k")) |v| 16 * (std.fmt.parseInt(u32, v, 10) catch return error.BadOpt) else null;
     for (TRUNK_SHAPES) |shape| {
         if (!listed(run.axis("shape"), shape.name)) continue;
         var sh = shape;
-        if (trunk_n) |n| if (!std.mem.eql(u8, sh.name, "head") and !std.mem.eql(u8, sh.name, "hy4_head")) {
+        if (trunk_n) |n| if (!std.mem.eql(u8, sh.name, "head") and !std.mem.eql(u8, sh.name, "mla_head")) {
             sh.n = n;
         };
         var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
@@ -2077,9 +2077,9 @@ const T1_EXPERTS: usize = 288;
 const T1_PHASES = [_][]const u8{ "link", "pair_prepare", "gate_up", "mid_prepare", "down", "finish" };
 
 pub const routed_t1: report.Bench = .{
-    .name = "glm5.routed_t1",
-    .scope = .glm5,
-    .what = "GLM's one-row routed chain (E288, 4096 -> 2048, top-8, clamp 10, MCG w14) up to each phase, per layer: lane GEMVs against the one-row cooperative ones",
+    .name = "shared.routed_t1",
+    .scope = .shared,
+    .what = "One-row routed chain (E288, 4096 -> 2048, top-8, clamp 10, MCG w14) up to each phase, per layer: lane GEMVs against the one-row cooperative ones",
     .unit = .us,
     .steps = 24,
     .axes = &.{
@@ -2107,14 +2107,14 @@ fn t1Step(c: T1Ctx, s: mlx.mlx_stream, i: usize, x: mlx.mlx_array) anyerror!mlx.
     defer _ = mlx.mlx_array_free(prep[1]);
     if (c.upto == 1) return prep[0];
     defer _ = mlx.mlx_array_free(prep[0]);
-    const gu = (try kernels.lanePairCoopWith(s, prep[0], prep[1], a[0], a[1], slots, !kernels.one_row_coop_off)) orelse return error.LanePairDeclined;
+    const gu = (try kernels.lanePairCoopWith(s, prep[0], prep[1], a[0], a[1], slots, !kernels.isOneRowCoopOff())) orelse return error.LanePairDeclined;
     defer _ = mlx.mlx_array_free(gu[1]);
     if (c.upto == 2) return gu[0];
     defer _ = mlx.mlx_array_free(gu[0]);
     const mid = try kernels.downLanePrepare(s, gu[0], gu[1], a[4], a[4], a[5], slots, T1_INTER, T1_TOPK, 10);
     if (c.upto == 3) return mid;
     defer _ = mlx.mlx_array_free(mid);
-    const down = try kernels.downLaneCoopWith(s, mid, a[2], slots, !kernels.one_row_coop_off);
+    const down = try kernels.downLaneCoopWith(s, mid, a[2], slots, !kernels.isOneRowCoopOff());
     if (c.upto == 4) return down;
     defer _ = mlx.mlx_array_free(down);
     return kernels.downFinishReduceWithShared(s, down, a[6], slots, a[9], T1_HIDDEN, 1, T1_TOPK, .bfloat16, c.shared, null, true);
@@ -2123,7 +2123,7 @@ fn t1Step(c: T1Ctx, s: mlx.mlx_stream, i: usize, x: mlx.mlx_array) anyerror!mlx.
 const T1Sample = struct { s: mlx.mlx_stream, x0: mlx.mlx_array, c: T1Ctx, steps: usize };
 
 fn sampleT1(smp: T1Sample, arm: usize) anyerror!f64 {
-    kernels.one_row_coop_off = arm == 0;
+    kernels.setOneRowCoopOff(arm == 0);
     const ns = try bench.chainNs(smp.s, smp.x0, smp.steps, smp.c, t1Step);
     return @as(f64, @floatFromInt(ns)) / @as(f64, @floatFromInt(smp.steps));
 }
@@ -2143,7 +2143,7 @@ fn t1SameBytes(run: *report.Run, s: mlx.mlx_stream, f: *const kernels.MoeFixture
     const a = f.arrays;
     var want: [3][]const u8 = undefined;
     for ([_]bool{ true, false }, 0..) |off, vi| {
-        kernels.one_row_coop_off = off;
+        kernels.setOneRowCoopOff(off);
         const prep = try kernels.lanePairPrepare(s, x0, a[3], a[3], slots, null, T1_HIDDEN, T1_TOPK, T1_TOPK);
         defer _ = mlx.mlx_array_free(prep[0]);
         defer _ = mlx.mlx_array_free(prep[1]);
@@ -2168,7 +2168,7 @@ fn runRoutedT1(run: *report.Run) anyerror!void {
     kernels.setDecodeParams(dec);
     defer {
         kernels.setDecodeParams(.mul1);
-        kernels.one_row_coop_off = false;
+        kernels.setOneRowCoopOff(false);
     }
     for (run.axis("rate")) |rate_text| {
         const n = try std.fmt.parseInt(u32, rate_text, 10);
@@ -2253,26 +2253,6 @@ fn launchNames(comptime table: []const TrunkLaunch) [table.len][]const u8 {
 
 const flash_next_launch_names = launchNames(&FLASH_NEXT_LAUNCHES);
 
-/// Each decode launch of a Hy4-Flash layer, one linear a launch as `hy4_stq.apply` runs them: a sliding layer's q_a, q_b,
-/// gate and o (64 heads), a sparse layer's q_b, gate and o (32), the latent down and up, the shared expert's gate (its up
-/// is the same shape) and down, the dense layer 0's gate and down, the head.
-const HY4_LAUNCHES = [_]TrunkLaunch{
-    .{ .name = "q_a", .parts = &.{1024}, .in = 3072, .group = 64 },
-    .{ .name = "q_b", .parts = &.{16384}, .in = 1024, .group = 64 },
-    .{ .name = "gate", .parts = &.{16384}, .in = 3072, .group = 64 },
-    .{ .name = "o", .parts = &.{3072}, .in = 16384, .group = 64 },
-    .{ .name = "q_b_sparse", .parts = &.{8192}, .in = 1024, .group = 64 },
-    .{ .name = "gate_sparse", .parts = &.{8192}, .in = 3072, .group = 64 },
-    .{ .name = "o_sparse", .parts = &.{3072}, .in = 8192, .group = 64 },
-    .{ .name = "lat_down", .parts = &.{1536}, .in = 3072, .group = 64 },
-    .{ .name = "lat_up", .parts = &.{3072}, .in = 1536, .group = 64 },
-    .{ .name = "dense_gate", .parts = &.{13824}, .in = 3072, .group = 64 },
-    .{ .name = "dense_down", .parts = &.{3072}, .in = 13824, .group = 64 },
-    .{ .name = "head", .parts = &.{120832}, .in = 3072, .group = 64 },
-};
-
-const hy4_launch_names = launchNames(&HY4_LAUNCHES);
-
 /// `trunkLaunchStep`'s arms, by index: a bench of its steps lists them in this order and adds its own after.
 const trunk_launch_arms = [_][]const u8{ "affine8", "exact", "walk1", "floor", "unr2", "r32", "own" };
 
@@ -2293,23 +2273,6 @@ pub const trunk_launches: report.Bench = .{
     .run = runTrunkLaunches,
 };
 
-pub const trunk_hy4: report.Bench = .{
-    .name = "shared.exl3_trunk_hy4",
-    .scope = .shared,
-    .what = "Hy4-Flash trellis trunk launches (K6 SPEC1, one linear a launch, exact rows) as `hy4_stq.apply` ran them (`hy4`: f32 rows cast to bf16, the launch, cast to f32) and runs them (`thru`: the rounding inside the launch), each also with the f32 rms norm after it (`hy4_norm`: weight cast and norm; `thru_norm`: the norm in the finish where the output fits one threadgroup), against the bare launch and a streaming floor, over distinct banks",
-    .unit = .us,
-    .steps = 64,
-    .axes = &.{
-        .{ .name = "shape", .values = &hy4_launch_names, .numeric = false },
-        .{ .name = "k", .values = &.{"6"} },
-        .{ .name = "rows", .values = &.{ "1", "2", "4", "8" } },
-    },
-    .arms = &(trunk_launch_arms ++ [_][]const u8{ "hy4", "thru", "hy4_norm", "thru_norm" }),
-    .ref = "exact",
-    .opts = &.{.{ .name = "geom", .help = "kph:nsplit forced on the NAX arm at every shape (the tuned table by default)" }},
-    .run = runTrunkHy4,
-};
-
 const TrunkLaunchCtx = struct {
     sh: TrunkLaunch,
     copies: usize,
@@ -2319,7 +2282,7 @@ const TrunkLaunchCtx = struct {
     a8_b: []const []mlx.mlx_array,
     rows: usize,
     n: usize,
-    /// The norm a Hy4 linear's rows take after it (`hy4_norm`, `thru_norm`): a bf16 weight of the output's width.
+    /// The norm a linear's rows take after it (`roundtrip_norm`, `thru_norm`): a bf16 weight of the output's width.
     norm_w: mlx.mlx_array = .{ .ctx = null },
     eps: mlx.mlx_array = .{ .ctx = null },
     arm: usize = 0,
@@ -2399,7 +2362,7 @@ fn trunkLaunchStep(c: TrunkLaunchCtx, s: mlx.mlx_stream, i: usize, x: mlx.mlx_ar
             return 1;
         },
         7 => {
-            // `hy4_stq.apply`: the f32 rows rounded to bf16, the launch, its bf16 rows widened.
+            // f32 rows rounded to bf16, the launch, its bf16 rows widened.
             var xb = mlx.mlx_array_new();
             defer _ = mlx.mlx_array_free(xb);
             try mlx.check(mlx.mlx_astype(&xb, x, .bfloat16, s));
@@ -2415,7 +2378,7 @@ fn trunkLaunchStep(c: TrunkLaunchCtx, s: mlx.mlx_stream, i: usize, x: mlx.mlx_ar
             return 1;
         },
         9 => {
-            // `hy4` and the f32 norm after it as `fwd.norm` ran it: the weight widened, then MLX's rms norm.
+            // `roundtrip` and the f32 norm after it: the weight widened, then MLX's rms norm.
             const n = try trunkLaunchStep(withArm(c, 7), s, i, x, ys);
             const plain = ys[0];
             defer _ = mlx.mlx_array_free(plain);
@@ -2458,7 +2421,7 @@ fn totalOut(sh: TrunkLaunch) usize {
     return t;
 }
 
-/// Arms whose rows enter as f32, as a Hy4 forward's do.
+/// Arms whose rows enter as f32.
 fn f32Rows(arm: usize) bool {
     return arm >= 7;
 }
@@ -2532,10 +2495,6 @@ fn runTrunkLaunches(run: *report.Run) anyerror!void {
     return runLaunchTable(run, &FLASH_NEXT_LAUNCHES);
 }
 
-fn runTrunkHy4(run: *report.Run) anyerror!void {
-    return runLaunchTable(run, &HY4_LAUNCHES);
-}
-
 fn runLaunchTable(run: *report.Run, table: []const TrunkLaunch) anyerror!void {
     const s = mlx.gpuStream();
     defer kernels.setDecodeParams(.mul1);
@@ -2545,9 +2504,9 @@ fn runLaunchTable(run: *report.Run, table: []const TrunkLaunch) anyerror!void {
             if (!listed(run.axis("shape"), sh.name)) continue;
             try validateNaxGeomForIn(sh.in, g.kph, g.nsplit);
         }
-        project_rows.nax_geom_force = .{ .kph = g.kph, .nsplit = g.nsplit };
+        project_rows.setNaxGeomForce(.{ .kph = g.kph, .nsplit = g.nsplit });
     }
-    defer project_rows.nax_geom_force = null;
+    defer project_rows.setNaxGeomForce(null);
     var prng = std.Random.DefaultPrng.init(0x51);
     const rnd = prng.random();
     try kernels.SPEC1_W15.requireTable();
@@ -2647,12 +2606,12 @@ fn runLaunchTable(run: *report.Run, table: []const TrunkLaunch) anyerror!void {
                 const smp = TrunkLaunchSample{ .s = s, .x0 = x0, .x0f = x0f, .c = ctx, .steps = steps, .link_ns = try trunkLaunchLinkNs(s, x0, steps) };
                 if (run.hasArm("exact")) {
                     const want = try trunkLaunchBytes(a, smp, 1);
-                    for ([_][]const u8{ "walk1", "unr2", "r32", "own", "hy4", "thru" }, [_]usize{ 2, 4, 5, 6, 7, 8 }) |name, arm| {
+                    for ([_][]const u8{ "walk1", "unr2", "r32", "own", "roundtrip", "thru" }, [_]usize{ 2, 4, 5, 6, 7, 8 }) |name, arm| {
                         if (run.hasArm(name) and !std.mem.eql(u32, want, try trunkLaunchBytes(a, smp, arm)))
                             run.invalid("a walk arm wrote other bytes than the served launch");
                     }
                 }
-                if (run.hasArm("hy4_norm") and run.hasArm("thru_norm") and !std.mem.eql(u32, try trunkLaunchBytes(a, smp, 9), try trunkLaunchBytes(a, smp, 10)))
+                if (run.hasArm("roundtrip_norm") and run.hasArm("thru_norm") and !std.mem.eql(u32, try trunkLaunchBytes(a, smp, 9), try trunkLaunchBytes(a, smp, 10)))
                     run.invalid("the normed arms wrote other bytes");
                 const label = try std.fmt.allocPrint(run.a, "{s} [{d}x{d}] K{s} rows {d}", .{ sh.name, out, sh.in, k_text, rows });
                 try run.interleave(label, smp, sampleTrunkLaunch);
@@ -2672,7 +2631,7 @@ pub const dense_i8_prefill: report.Bench = .{
     .unit = .us,
     .steps = 4,
     .axes = &.{
-        .{ .name = "shape", .values = &.{ "dsv41_wo_b", "dsv41_wq_b", "dsv41_shared", "qwen_qkv", "hy4_ffn" }, .numeric = false },
+        .{ .name = "shape", .values = &.{ "dsv41_wo_b", "dsv41_wq_b", "dsv41_shared", "qwen_qkv", "narrow_ffn" }, .numeric = false },
         .{ .name = "rows", .values = &.{ "256", "512", "1024", "2048", "4096", "8192" } },
     },
     .arms = &.{ "decoded_mm", "f16_nax", "i8_nax" },
@@ -2686,7 +2645,7 @@ const DENSE_I8_SHAPES = [_]DenseI8Shape{
     .{ .name = "dsv41_wq_b", .in = 1280, .out = 32768, .n = 96 },
     .{ .name = "dsv41_shared", .in = 5120, .out = 2304, .n = 96 },
     .{ .name = "qwen_qkv", .in = 2560, .out = 10240, .n = 96 },
-    .{ .name = "hy4_ffn", .in = 2560, .out = 640, .n = 96 },
+    .{ .name = "narrow_ffn", .in = 2560, .out = 640, .n = 96 },
 };
 
 const DenseI8Ctx = struct {
@@ -2961,7 +2920,7 @@ pub const exl3_row32_i8_bench: report.Bench = .{
     .unit = .us,
     .steps = 10,
     .axes = &.{
-        .{ .name = "shape", .values = &.{ "dsv41_wo_b", "dsv41_wq_b", "dsv41_shared", "qwen_qkv", "hy4_ffn", "lm_head_qwen", "lm_head_dsv41" }, .numeric = false },
+        .{ .name = "shape", .values = &.{ "dsv41_wo_b", "dsv41_wq_b", "dsv41_shared", "qwen_qkv", "narrow_ffn", "lm_head_qwen", "lm_head_dsv41" }, .numeric = false },
         .{ .name = "rate", .values = &.{ "n24", "n32", "n36", "n40", "n48", "n56", "n64" }, .numeric = false },
         .{ .name = "rows", .values = &.{ "16", "20", "24", "32" } },
     },
@@ -2976,7 +2935,7 @@ const ROW32_SHAPES = [_]Row32Shape{
     .{ .name = "dsv41_wq_b", .in = 1280, .out = 32768 },
     .{ .name = "dsv41_shared", .in = 5120, .out = 2304 },
     .{ .name = "qwen_qkv", .in = 2560, .out = 10240 },
-    .{ .name = "hy4_ffn", .in = 2560, .out = 640 },
+    .{ .name = "narrow_ffn", .in = 2560, .out = 640 },
     .{ .name = "lm_head_qwen", .in = 2560, .out = 151936 },
     .{ .name = "lm_head_dsv41", .in = 5120, .out = 129280 },
 };

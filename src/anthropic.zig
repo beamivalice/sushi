@@ -16,7 +16,7 @@ const effort_mod = @import("effort.zig");
 const log = @import("log.zig");
 const responses_mod = @import("responses.zig");
 const tokenize_cache_mod = @import("text/tokenize_cache.zig");
-const scheduler_mod = @import("scheduler.zig");
+const scheduler_mod = @import("scheduler/state.zig");
 const slot_admission = @import("slot_admission.zig");
 const model_registry_mod = @import("model_registry.zig");
 const model_settings = @import("model_settings.zig");
@@ -27,7 +27,7 @@ const request_admission = @import("request_admission.zig");
 const request_ingress = @import("request_ingress.zig");
 const generation_stream = @import("generation_stream.zig");
 const http_conn = @import("http_conn.zig");
-const request_media = @import("request_media.zig");
+const request_media = @import("media_types.zig");
 const request_policy = @import("request_policy.zig");
 const io_util = @import("io_util.zig");
 const reply_mod = @import("reply.zig");
@@ -776,7 +776,7 @@ fn renderAnthropicPrompt(allocator: std.mem.Allocator, stream: *Conn, lm: *Loade
     // sent as text), is refused by name as on the chat route.
     p.continue_final = chat_mod.continuationRequested(messages.items);
     var tokenize_sw = Stopwatch.init(stream.io);
-    const render_config = request_policy.renderConfigFor(chat_config, req.templateKwarg("preserve_thinking"), model_settings.preserve_thinking_flag, config.overrides.preserve_thinking);
+    const render_config = request_policy.renderConfigFor(chat_config, req.templateKwarg("preserve_thinking"), model_settings.shared().preserve_thinking_flag, config.overrides.preserve_thinking);
     request_ingress.renderPromptWithSchema(allocator, stream.io, .{
         .lm = lm,
         .tok = tok,
@@ -968,7 +968,7 @@ fn handleAnthropicNonStreaming(
             timings: []const u8,
         ) (std.Io.Writer.Error || std.mem.Allocator.Error)!void {
             try jw.beginObject();
-            try jw.fieldPrintStr("id", "msg_{d}", .{io_util.nextCompletionId(&server_state.completion_id_counter, io_util.nowMs(io))});
+            try jw.fieldPrintStr("id", "msg_{d}", .{io_util.nextCompletionId(&server_state.shared().completion_id_counter, io_util.nowMs(io))});
             try jw.fieldStr("type", "message");
             try jw.fieldStr("role", "assistant");
             try jw.fieldRaw("content", content_json);
@@ -1170,7 +1170,7 @@ const AnthropicSink = struct {
                 try jw.beginObject();
                 try jw.fieldStr("type", "message_start");
                 try jw.beginObjectField("message");
-                try jw.fieldPrintStr("id", "msg_{d}", .{io_util.nextCompletionId(&server_state.completion_id_counter, io_util.nowMs(io))});
+                try jw.fieldPrintStr("id", "msg_{d}", .{io_util.nextCompletionId(&server_state.shared().completion_id_counter, io_util.nowMs(io))});
                 try jw.fieldStr("type", "message");
                 try jw.fieldStr("role", "assistant");
                 try jw.fieldRaw("content", "[]");
@@ -1571,7 +1571,6 @@ test "a late system turn keeps each turn's prompt a prefix of the next where the
     ;
     const Template = struct { tpl: []const u8, places_late_system: bool, model_type: ?[]const u8 = null };
     const templates = [_]Template{
-        .{ .tpl = @embedFile("fixtures/mimo_v26_chat_template.jinja"), .places_late_system = true },
         // Qwen's own face edits its template so the turn renders in place; without that arch it folds.
         .{ .tpl = @embedFile("fixtures/qwen38_flash_next_chat_template.jinja"), .places_late_system = arch_fx.qwen_model_type != null, .model_type = arch_fx.qwen_model_type },
         .{ .tpl = "{% for m in messages %}{% if m.role == 'system' and not loop.first %}{{ raise_exception('system must be first') }}{% endif %}{{ m.role + ':' + (m.content or '') + ';' }}{% endfor %}", .places_late_system = false },
@@ -1688,7 +1687,6 @@ test "Anthropic usage uses post-respell prompt_tokens so input_tokens does not c
     lm.tokenizer = &tok;
     lm.chat_config = &chat_cfg;
     lm.handle = null;
-    lm.dflash = null;
     lm.drafter_block_size = 0;
     lm.mtp = null;
     lm.mtp_depth = 0;
@@ -1701,9 +1699,9 @@ test "Anthropic usage uses post-respell prompt_tokens so input_tokens does not c
         sch.prefilling.deinit(a);
         sch.decoding.deinit(a);
     }
-    const prev_sch = server_state.global_scheduler;
-    server_state.global_scheduler = &sch;
-    defer server_state.global_scheduler = prev_sch;
+    const prev_sch = server_state.shared().global_scheduler;
+    server_state.shared().global_scheduler = &sch;
+    defer server_state.shared().global_scheduler = prev_sch;
 
     const Driver = struct {
         sch: *scheduler_mod.Scheduler,
@@ -1800,7 +1798,6 @@ pub const CountTokensFixture = struct {
         f.lm.chat_config = &f.chat_cfg;
         f.lm.handle = null;
         f.lm.vision_encoder = null;
-        f.lm.dflash = null;
         f.lm.mtp = null;
         f.lm.tokenize_cache = tokenize_cache_mod.TokenizeCache.init(a, 4);
     }
@@ -2197,11 +2194,11 @@ test "one conversation renders the same prompt on chat, /v1/messages and /v1/res
             ,
         },
     };
-    for ([_]bool{ false, true }) |glm| {
+    {
         var cfg = chat_mod.ChatConfig{
-            .chat_template = if (glm) @embedFile("fixtures/glm53_chat_template.jinja") else @embedFile("fixtures/qwen38_flash_next_chat_template.jinja"),
+            .chat_template = @embedFile("fixtures/qwen38_flash_next_chat_template.jinja"),
             .bos_token = null,
-            .eos_token = if (glm) "<|endoftext|>" else "<|im_end|>",
+            .eos_token = "<|im_end|>",
             .add_bos_token = false,
             .allocator = a,
         };
@@ -2488,7 +2485,6 @@ test "anthropic SSE characterization: message_start, thinking, text, tool_use, m
     lm.tokenizer = &tok;
     lm.chat_config = &chat_cfg;
     lm.handle = null;
-    lm.dflash = null;
     lm.drafter_block_size = 0;
     lm.mtp = null;
     lm.mtp_depth = 0;
@@ -2501,9 +2497,9 @@ test "anthropic SSE characterization: message_start, thinking, text, tool_use, m
         sch.prefilling.deinit(a);
         sch.decoding.deinit(a);
     }
-    const prev_sch = server_state.global_scheduler;
-    server_state.global_scheduler = &sch;
-    defer server_state.global_scheduler = prev_sch;
+    const prev_sch = server_state.shared().global_scheduler;
+    server_state.shared().global_scheduler = &sch;
+    defer server_state.shared().global_scheduler = prev_sch;
 
     const call_json = "{\"name\":\"get_time\",\"arguments\":{}}";
     var seq = std.ArrayList(u32).empty;
@@ -2636,7 +2632,6 @@ test "anthropic stream flushes unstreamed preamble before tool_use blocks (Bug #
     lm.tokenizer = &tok;
     lm.chat_config = &chat_cfg;
     lm.handle = null;
-    lm.dflash = null;
     lm.drafter_block_size = 0;
     lm.mtp = null;
     lm.mtp_depth = 0;
@@ -2649,9 +2644,9 @@ test "anthropic stream flushes unstreamed preamble before tool_use blocks (Bug #
         sch.prefilling.deinit(a);
         sch.decoding.deinit(a);
     }
-    const prev_sch = server_state.global_scheduler;
-    server_state.global_scheduler = &sch;
-    defer server_state.global_scheduler = prev_sch;
+    const prev_sch = server_state.shared().global_scheduler;
+    server_state.shared().global_scheduler = &sch;
+    defer server_state.shared().global_scheduler = prev_sch;
 
     const Driver = struct {
         sch: *scheduler_mod.Scheduler,
@@ -2808,7 +2803,6 @@ test "anthropic stream arms may_continue and single-counts metrics across contin
     lm.tokenizer = &tok;
     lm.chat_config = &chat_cfg;
     lm.handle = null;
-    lm.dflash = null;
     lm.drafter_block_size = 0;
     lm.mtp = null;
     lm.mtp_depth = 0;
@@ -2824,9 +2818,9 @@ test "anthropic stream arms may_continue and single-counts metrics across contin
         sch.prefilling.deinit(a);
         sch.decoding.deinit(a);
     }
-    const prev_sch = server_state.global_scheduler;
-    server_state.global_scheduler = &sch;
-    defer server_state.global_scheduler = prev_sch;
+    const prev_sch = server_state.shared().global_scheduler;
+    server_state.shared().global_scheduler = &sch;
+    defer server_state.shared().global_scheduler = prev_sch;
 
     const saved_cont = server_state.continueAfterThought();
     server_state.setContinueAfterThought(true);
@@ -3047,7 +3041,6 @@ test "anthropic stream emits zero empty thinking blocks on pre-delta budget exha
     lm.tokenizer = &tok;
     lm.chat_config = &chat_cfg;
     lm.handle = null;
-    lm.dflash = null;
     lm.drafter_block_size = 0;
     lm.mtp = null;
     lm.mtp_depth = 0;
@@ -3060,9 +3053,9 @@ test "anthropic stream emits zero empty thinking blocks on pre-delta budget exha
         sch.prefilling.deinit(a);
         sch.decoding.deinit(a);
     }
-    const prev_sch = server_state.global_scheduler;
-    server_state.global_scheduler = &sch;
-    defer server_state.global_scheduler = prev_sch;
+    const prev_sch = server_state.shared().global_scheduler;
+    server_state.shared().global_scheduler = &sch;
+    defer server_state.shared().global_scheduler = prev_sch;
 
     const Driver = struct {
         sch: *scheduler_mod.Scheduler,
@@ -3173,7 +3166,6 @@ test "anthropic non-stream emits zero empty thinking blocks on budget=0" {
     lm.tokenizer = &tok;
     lm.chat_config = &chat_cfg;
     lm.handle = null;
-    lm.dflash = null;
     lm.drafter_block_size = 0;
     lm.mtp = null;
     lm.mtp_depth = 0;
@@ -3186,9 +3178,9 @@ test "anthropic non-stream emits zero empty thinking blocks on budget=0" {
         sch.prefilling.deinit(a);
         sch.decoding.deinit(a);
     }
-    const prev_sch = server_state.global_scheduler;
-    server_state.global_scheduler = &sch;
-    defer server_state.global_scheduler = prev_sch;
+    const prev_sch = server_state.shared().global_scheduler;
+    server_state.shared().global_scheduler = &sch;
+    defer server_state.shared().global_scheduler = prev_sch;
 
     const Driver = struct {
         sch: *scheduler_mod.Scheduler,
@@ -3309,7 +3301,6 @@ test "M-56: handleAnthropicMessages returns 400 when tool_choice forces a tool w
     lm.tokenizer = &tok;
     lm.chat_config = &chat_cfg;
     lm.handle = null;
-    lm.dflash = null;
     lm.drafter_block_size = 0;
     lm.mtp = null;
     lm.mtp_depth = 0;
@@ -3363,7 +3354,6 @@ test "R3A-06: handleAnthropicMessages checkMtpAllowed returns Anthropic error en
     lm.tokenizer = &tok;
     lm.chat_config = &chat_cfg;
     lm.handle = null;
-    lm.dflash = null;
     lm.drafter_block_size = 0;
     lm.mtp = null;
     lm.mtp_depth = 0;

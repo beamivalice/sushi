@@ -6,6 +6,8 @@
 //! widths sum those same bf16 weights on the matrix units (`projectServing`).
 
 const std = @import("std");
+const shared_cell = @import("shared_cell.zig");
+const msl = @import("kernels/msl/fp8_block.zig");
 const mlx = @import("mlx.zig");
 const log = @import("log.zig");
 const nax_gate = @import("nax_gate.zig");
@@ -21,10 +23,14 @@ pub var gemv_direct_max_rows: c_int = 8;
 /// The serving projection's matrix-unit tile covers these widths; 0 disables it.
 pub var tile_min_rows: c_int = 9;
 pub var tile_max_rows: c_int = 128;
-/// Set where the M5-class matrix units exist: the tile kernel must never be built elsewhere.
-pub var tile_nax: bool = false;
-/// `kld capture` sets it: the teacher keeps the dequant route at every width past the GEMV.
-pub var reference_route: bool = false;
+pub const SharedState = struct {
+    tile_nax: bool = false,
+    reference_route: bool = false,
+};
+pub const state_cell = shared_cell.Shared(SharedState, "fp8_block_state", .{});
+pub inline fn shared() *SharedState {
+    return state_cell.get();
+}
 
 /// How a stored weight's rows map onto its outputs. MiMo's QKV stacks `tp`
 /// rank-local slabs of `[q | k | v]` rows and tiles each slab's scales on its
@@ -82,318 +88,58 @@ pub const RowSplit = struct {
 /// order: fp8.h's `(b & 127) << 7` half with the sign as the half sign bit;
 /// IEEE multiply is sign-magnitude symmetric, so `* 256h` is exact for every
 /// code including -0 (0x80).
-pub const E4M3_HEADER =
-    \\static inline float4 sushi_e4m3_decode4(uint w) {
-    \\    uint lo = ((w & 0x007F007Fu) << 7) | ((w & 0x00800080u) << 8);
-    \\    uint hs = w >> 8;
-    \\    uint hi = ((hs & 0x007F007Fu) << 7) | ((hs & 0x00800080u) << 8);
-    \\    half2 h02 = as_type<half2>(lo) * half2((half)256.0f);
-    \\    half2 h13 = as_type<half2>(hi) * half2((half)256.0f);
-    \\    return float4(float(h02.x), float(h13.x), float(h02.y), float(h13.y));
-    \\}
-;
+pub const E4M3_HEADER = msl.E4M3_HEADER;
 
-const GEOMETRY =
-    \\const uint RPR = uint(P0 + P1 + P2);
-    \\const uint NROWS = uint(TP) * RPR;
-    \\const uint KC = uint(K) / 16u;
-    \\const uint KB = uint(K) / 128u;
-    \\
-;
 
-pub const GEMV_DIRECT_CAP =
-    \\#ifdef SUSHI_METALLIB
-    \\constexpr int FP8_M_CAP = 8;
-    \\constexpr int FP8_NR_CAP = 4;
-    \\#else
-    \\constexpr int FP8_M_CAP = M;
-    \\constexpr int FP8_NR_CAP = NR;
-    \\#endif
-    \\
-;
+pub const GEMV_DIRECT_CAP = msl.GEMV_DIRECT_CAP;
 
-pub const GEMV_STAGED_CAP =
-    \\#ifdef SUSHI_METALLIB
-    \\constexpr int FP8_M_CAP = 16;
-    \\constexpr int FP8_NR_CAP = 4;
-    \\#else
-    \\constexpr int FP8_M_CAP = M;
-    \\constexpr int FP8_NR_CAP = NR;
-    \\#endif
-    \\
-;
+pub const GEMV_STAGED_CAP = msl.GEMV_STAGED_CAP;
 
 /// One simdgroup owns NR stored rows for all M input rows.
-pub const GEMV_HEAD = GEOMETRY ++
-    \\uint lane = thread_index_in_simdgroup;
-    \\uint row0 = (threadgroup_position_in_grid.x * uint(SGS) + simdgroup_index_in_threadgroup) * uint(NR);
-    \\const device uint4* wp[FP8_NR_CAP];
-    \\uint srow[FP8_NR_CAP];
-    \\#pragma clang loop unroll(full)
-    \\for (int r = 0; r < FP8_NR_CAP; ++r) {
-    \\  if (r >= NR) break;
-    \\  uint o = metal::min(row0 + uint(r), NROWS - 1u);
-    \\  uint rank = o / RPR;
-    \\  srow[r] = (rank * uint(BPR) + (o - rank * RPR) / 128u) * KB;
-    \\  wp[r] = (const device uint4*)(w + (size_t)o * (size_t)K);
-    \\}
-    \\float acc[FP8_M_CAP][FP8_NR_CAP];
-    \\#pragma clang loop unroll(full)
-    \\for (int m = 0; m < FP8_M_CAP; ++m) {
-    \\  if (m >= M) break;
-    \\  #pragma clang loop unroll(full)
-    \\  for (int r = 0; r < FP8_NR_CAP; ++r) { if (r >= NR) break; acc[m][r] = 0.0f; }
-    \\}
-    \\
-;
+pub const GEMV_HEAD = msl.GEMV_HEAD;
 
 /// Lanes stride each row in 16-byte chunks (a chunk never straddles a tile)
 /// and read x from device memory: the narrow widths.
-pub const GEMV_DIRECT =
-    \\for (uint c = lane; c < KC; c += 32u) {
-    \\  uint4 wr[FP8_NR_CAP];
-    \\  float sc[FP8_NR_CAP];
-    \\  #pragma clang loop unroll(full)
-    \\  for (int r = 0; r < FP8_NR_CAP; ++r) {
-    \\    if (r >= NR) break;
-    \\    wr[r] = wp[r][c];
-    \\    sc[r] = scales[srow[r] + (c >> 3)];
-    \\  }
-    \\  #pragma clang loop unroll(full)
-    \\  for (int i = 0; i < 4; ++i) {
-    \\    float4 wv[FP8_NR_CAP];
-    \\    #pragma clang loop unroll(full)
-    \\    for (int r = 0; r < FP8_NR_CAP; ++r) { if (r >= NR) break; wv[r] = sushi_e4m3_decode4(wr[r][i]) * sc[r]; }
-    \\    #pragma clang loop unroll(full)
-    \\    for (int m = 0; m < FP8_M_CAP; ++m) {
-    \\      if (m >= M) break;
-    \\      float4 xv = float4(*((const device vec<T, 4>*)(x + (size_t)m * (size_t)K + c * 16u + uint(i) * 4u)));
-    \\      #pragma clang loop unroll(full)
-    \\      for (int r = 0; r < FP8_NR_CAP; ++r) { if (r >= NR) break; acc[m][r] += dot(xv, wv[r]); }
-    \\    }
-    \\  }
-    \\}
-    \\
-;
+pub const GEMV_DIRECT = msl.GEMV_DIRECT;
 
 /// x staged per S tiles in threadgroup memory, shared by the SGS*NR rows of
 /// the threadgroup: past a few rows, re-reading x per row outweighs the weight.
-pub const GEMV_STAGED =
-    \\threadgroup float xs[FP8_M_CAP * 128 * S];
-    \\uint tid = simdgroup_index_in_threadgroup * 32u + lane;
-    \\for (uint k0 = 0; k0 < uint(K); k0 += 128u * uint(S)) {
-    \\  for (uint i = tid; i < uint(M) * 128u * uint(S); i += 32u * uint(SGS)) {
-    \\    uint m = i / (128u * uint(S));
-    \\    xs[i] = float(x[(size_t)m * (size_t)K + k0 + (i - m * 128u * uint(S))]);
-    \\  }
-    \\  threadgroup_barrier(mem_flags::mem_threadgroup);
-    \\  #pragma clang loop unroll(full)
-    \\  for (int b = 0; b < S; ++b) {
-    \\    uint col = k0 + uint(b) * 128u + lane * 4u;
-    \\    float4 wv[FP8_NR_CAP];
-    \\    #pragma clang loop unroll(full)
-    \\    for (int r = 0; r < FP8_NR_CAP; ++r) {
-    \\      if (r >= NR) break;
-    \\      wv[r] = sushi_e4m3_decode4(((const device uint*)wp[r])[col >> 2]) * scales[srow[r] + (col >> 7)];
-    \\    }
-    \\    #pragma clang loop unroll(full)
-    \\    for (int m = 0; m < FP8_M_CAP; ++m) {
-    \\      if (m >= M) break;
-    \\      float4 xv = *((threadgroup const float4*)(xs + m * 128 * S + b * 128) + lane);
-    \\      #pragma clang loop unroll(full)
-    \\      for (int r = 0; r < FP8_NR_CAP; ++r) { if (r >= NR) break; acc[m][r] += dot(xv, wv[r]); }
-    \\    }
-    \\  }
-    \\  threadgroup_barrier(mem_flags::mem_threadgroup);
-    \\}
-    \\
-;
+pub const GEMV_STAGED = msl.GEMV_STAGED;
 
-pub const GEMV_TAIL =
-    \\#pragma clang loop unroll(full)
-    \\for (int m = 0; m < FP8_M_CAP; ++m) {
-    \\  if (m >= M) break;
-    \\  #pragma clang loop unroll(full)
-    \\  for (int r = 0; r < FP8_NR_CAP; ++r) {
-    \\    if (r >= NR) break;
-    \\    float total = simd_sum(acc[m][r]);
-    \\    uint o = row0 + uint(r);
-    \\    if (lane == 0u && o < NROWS) {
-    \\      uint rank = o / RPR;
-    \\      uint local = o - rank * RPR;
-    \\
-;
+pub const GEMV_TAIL = msl.GEMV_TAIL;
 
-pub const GEMV_STORE_1 =
-    \\      y[(size_t)m * NROWS + o] = T(total);
-    \\    }
-    \\  }
-    \\}
-;
+pub const GEMV_STORE_1 = msl.GEMV_STORE_1;
 
-pub const GEMV_STORE_3 =
-    \\      if (local < uint(P0)) yq[(size_t)m * (TP * P0) + rank * P0 + local] = T(total);
-    \\      else if (local < uint(P0 + P1)) yk[(size_t)m * (TP * P1) + rank * P1 + (local - P0)] = T(total);
-    \\      else yv[(size_t)m * (TP * P2) + rank * P2 + (local - P0 - P1)] = T(float(T(total)) * as_type<float>(uint(VSB)));
-    \\    }
-    \\  }
-    \\}
-;
+pub const GEMV_STORE_3 = msl.GEMV_STORE_3;
 
 /// One thread per 16-byte chunk: `bf16(code * scale)`, the value the bf16
 /// route stored, written row-major into the output its row belongs to.
-pub const DEQUANT_BODY = GEOMETRY ++
-    \\uint c = thread_position_in_grid.x;
-    \\uint o = thread_position_in_grid.y;
-    \\if (c >= KC || o >= NROWS) return;
-    \\uint rank = o / RPR;
-    \\uint local = o - rank * RPR;
-    \\float sc = scales[(rank * uint(BPR) + local / 128u) * KB + (c >> 3)];
-    \\uint4 wr = ((const device uint4*)(w + (size_t)o * (size_t)K))[c];
-    \\
-;
+pub const DEQUANT_BODY = msl.DEQUANT_BODY;
 
-pub const DEQUANT_DST_1 =
-    \\device T* dst = y + (size_t)o * (size_t)K;
-    \\
-;
+pub const DEQUANT_DST_1 = msl.DEQUANT_DST_1;
 
-pub const DEQUANT_DST_3 =
-    \\device T* dst = local < uint(P0) ? yq + (size_t)(rank * P0 + local) * (size_t)K
-    \\    : local < uint(P0 + P1) ? yk + (size_t)(rank * P1 + local - P0) * (size_t)K
-    \\    : yv + (size_t)(rank * P2 + local - P0 - P1) * (size_t)K;
-    \\
-;
+pub const DEQUANT_DST_3 = msl.DEQUANT_DST_3;
 
-pub const DEQUANT_TAIL =
-    \\#pragma clang loop unroll(full)
-    \\for (int i = 0; i < 4; ++i) {
-    \\  *((device vec<T, 4>*)(dst + c * 16u + uint(i) * 4u)) = vec<T, 4>(sushi_e4m3_decode4(wr[i]) * sc);
-    \\}
-;
+pub const DEQUANT_TAIL = msl.DEQUANT_TAIL;
 
-pub const TILE_HEADER = "#include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>\n" ++ E4M3_HEADER;
+pub const TILE_HEADER = msl.TILE_HEADER;
 
-const TILE_ROW_TILES = 8;
+const TILE_ROW_TILES = msl.TILE_ROW_TILES;
 
 /// 8 simdgroups split K over 32 stored rows; each step one writes the dequant route's own `bf16(code * scale)`
 /// into a 16x32 tile and runs it on the matrix units against its z block's MT 16-row tiles of x (zero-padded),
 /// summing in f32. `$` text repeats once per row tile.
-const TILE_BODY = GEOMETRY ++
-    \\using namespace mpp::tensor_ops;
-    \\constexpr uint NSG = 8u;
-    \\constexpr uint BN = 32u;
-    \\const uint KCH = uint(K) / NSG;
-    \\uint tid = thread_position_in_threadgroup.x;
-    \\uint sg = simdgroup_index_in_threadgroup;
-    \\uint lane = thread_index_in_simdgroup;
-    \\uint n0 = threadgroup_position_in_grid.y * BN;
-    \\threadgroup T b_tile[NSG][16 * BN];
-    \\threadgroup float partial[NSG][16 * BN];
-    \\constexpr auto desc = matmul2d_descriptor(16, 32, 16, false, false, false, matmul2d_descriptor::mode::multiply_accumulate);
-    \\matmul2d<desc, metal::execution_simdgroup> op;
-    \\uint mb = threadgroup_position_in_grid.z * uint(MT) * 16u;
-    \\tensor<device T, dextents<int, 2>, tensor_inline> A((device T*)x + (size_t)mb * (size_t)K, dextents<int, 2>{K, MT * 16}, array<int, 2>{1, K});
-    \\tensor<threadgroup T, dextents<int, 2>, tensor_inline> B(b_tile[sg], dextents<int, 2>{int(BN), 16}, array<int, 2>{1, int(BN)});
-    \\tensor<threadgroup float, dextents<int, 2>, tensor_inline> C(partial[sg], dextents<int, 2>{int(BN), 16}, array<int, 2>{1, int(BN)});
-    \\#define SUSHI_FP8_CT op.template get_destination_cooperative_tensor<tensor<device T, extents<int, 16, 16>, tensor_inline>, tensor<threadgroup T, extents<int, 32, 16>, tensor_inline>, float>()
-    \\
-++ tileRepeat(
-    \\auto c$ = SUSHI_FP8_CT;
-    \\if (MT > $) { for (uint16_t i = 0; i < c$.get_capacity(); ++i) c$[i] = 0.0f; }
-    \\
-) ++
-    \\uint o_read = metal::min(n0 + lane, NROWS - 1u);
-    \\uint rank_read = o_read / RPR;
-    \\const device uint4* wrow = (const device uint4*)(w + (size_t)o_read * (size_t)K);
-    \\auto srow = scales + (rank_read * uint(BPR) + (o_read - rank_read * RPR) / 128u) * KB;
-    \\for (uint k0 = sg * KCH; k0 < (sg + 1u) * KCH; k0 += 16u) {
-    \\  uint4 wr = wrow[k0 >> 4];
-    \\  float sc = srow[k0 >> 7];
-    \\  #pragma clang loop unroll(full)
-    \\  for (int i = 0; i < 4; ++i) {
-    \\    float4 v = sushi_e4m3_decode4(wr[i]) * sc;
-    \\    b_tile[sg][(i * 4 + 0) * BN + lane] = T(v.x);
-    \\    b_tile[sg][(i * 4 + 1) * BN + lane] = T(v.y);
-    \\    b_tile[sg][(i * 4 + 2) * BN + lane] = T(v.z);
-    \\    b_tile[sg][(i * 4 + 3) * BN + lane] = T(v.w);
-    \\  }
-    \\  simdgroup_barrier(mem_flags::mem_threadgroup);
-    \\  auto tb = B.template slice<32, 16>(0, 0);
-    \\
-++ tileRepeat(
-    \\  if (MT > $) { auto ta = A.template slice<16, 16>(int(k0), $ * 16); op.run(ta, tb, c$); }
-    \\
-) ++
-    \\  simdgroup_barrier(mem_flags::mem_threadgroup);
-    \\}
-    \\
-;
 
 /// One 16-row tile's partials, reduced across the simdgroups in a fixed order, stored for
 /// input row `row` and stored row `o`.
-const TILE_REDUCE_HEAD =
-    \\if (MT > $) {
-    \\  c$.store(C.template slice<32, 16>(0, 0));
-    \\  threadgroup_barrier(mem_flags::mem_threadgroup);
-    \\  for (uint off = tid; off < 16u * BN; off += 32u * NSG) {
-    \\    float acc = ((partial[0][off] + partial[1][off]) + (partial[2][off] + partial[3][off])) +
-    \\        ((partial[4][off] + partial[5][off]) + (partial[6][off] + partial[7][off]));
-    \\    uint row = mb + $u * 16u + off / BN;
-    \\    uint o = n0 + off % BN;
-    \\    if (row < uint(M) && o < NROWS) {
-    \\      uint rank = o / RPR;
-    \\      uint local = o - rank * RPR;
-    \\
-;
 
-const TILE_STORE_1 =
-    \\      y[(size_t)row * NROWS + o] = T(acc);
-    \\
-;
 
-const TILE_STORE_3 =
-    \\      if (local < uint(P0)) yq[(size_t)row * (TP * P0) + rank * P0 + local] = T(acc);
-    \\      else if (local < uint(P0 + P1)) yk[(size_t)row * (TP * P1) + rank * P1 + (local - P0)] = T(acc);
-    \\      else yv[(size_t)row * (TP * P2) + rank * P2 + (local - P0 - P1)] = T(float(T(acc)) * as_type<float>(uint(VSB)));
-    \\
-;
 
-const TILE_REDUCE_TAIL =
-    \\    }
-    \\  }
-    \\  threadgroup_barrier(mem_flags::mem_threadgroup);
-    \\}
-    \\
-;
 
 /// `text` once per row tile, each `$` replaced by the tile's index.
-fn tileRepeat(comptime text: []const u8) []const u8 {
-    comptime {
-        @setEvalBranchQuota(100_000);
-        // Split once and join per tile: a comptime loop over every byte costs seconds of Sema.
-        var pieces: []const []const u8 = &.{};
-        var rest = text;
-        while (std.mem.indexOfScalar(u8, rest, '$')) |i| : (rest = rest[i + 1 ..]) pieces = pieces ++ .{rest[0..i]};
-        var out: []const u8 = "";
-        for (0..TILE_ROW_TILES) |t| {
-            for (pieces) |p| out = out ++ p ++ &[_]u8{'0' + t};
-            out = out ++ rest;
-        }
-        return out;
-    }
-}
+const tileRepeat = msl.tileRepeat;
 
-pub fn tileSource(comptime three: bool) [:0]const u8 {
-    comptime {
-        const store = if (three) TILE_STORE_3 else TILE_STORE_1;
-        const text = TILE_BODY ++ tileRepeat(TILE_REDUCE_HEAD ++ store ++ TILE_REDUCE_TAIL);
-        var buf: [text.len:0]u8 = undefined;
-        @memcpy(buf[0..text.len], text);
-        const final = buf;
-        return &final;
-    }
-}
+pub const tileSource = msl.tileSource;
 
 const Kind = enum { gemv, staged, dequant, tile };
 
@@ -607,7 +353,7 @@ pub fn projectServing(
     split: RowSplit,
     out: []mlx.mlx_array,
 ) !void {
-    return projectRoute(s, x, w, scales, split, out, tile_nax and !reference_route, !reference_route);
+    return projectRoute(s, x, w, scales, split, out, shared().tile_nax and !shared().reference_route, !shared().reference_route);
 }
 
 /// `mt` 16-row tiles per threadgroup over `blocks` z blocks, as even as whole tiles allow.
@@ -1169,9 +915,9 @@ fn naxForTest() bool {
 test "fp8 block serving tile stays within bf16 rounding plus an f32 sum over the dequant route's weights" {
     if (!naxForTest()) return error.SkipZigTest;
     const s = mlx.gpuStream();
-    const armed = tile_nax;
-    defer tile_nax = armed;
-    tile_nax = true;
+    const armed = shared().tile_nax;
+    defer shared().tile_nax = armed;
+    shared().tile_nax = true;
     const armed_max = tile_max_rows;
     defer tile_max_rows = armed_max;
     tile_max_rows = 1 << 20;
@@ -1260,11 +1006,11 @@ test "fp8 block serving builds at every width when the scales array is small eno
     if (!naxForTest()) return error.SkipZigTest;
     const fp8_int8_nax = @import("fp8_int8_nax.zig");
     const s = mlx.gpuStream();
-    const armed = tile_nax;
-    defer tile_nax = armed;
-    tile_nax = true;
-    const armed_int8 = fp8_int8_nax.block_override;
-    defer fp8_int8_nax.block_override = armed_int8;
+    const armed = shared().tile_nax;
+    defer shared().tile_nax = armed;
+    shared().tile_nax = true;
+    const armed_int8 = fp8_int8_nax.shared().block_override;
+    defer fp8_int8_nax.shared().block_override = armed_int8;
     const alloc = testing.allocator;
     var prng = std.Random.DefaultPrng.init(0xC0457);
     const rnd = prng.random();
@@ -1298,7 +1044,7 @@ test "fp8 block serving builds at every width when the scales array is small eno
             var xb = mlx.mlx_array_new();
             defer _ = mlx.mlx_array_free(xb);
             try mlx.check(mlx.mlx_slice(&xb, xb_full, &[_]c_int{ 0, 0, 0 }, 3, &[_]c_int{ 1, @intCast(m), @intCast(tw.k) }, 3, &[_]c_int{ 1, 1, 1 }, 3, s));
-            fp8_int8_nax.block_override = false;
+            fp8_int8_nax.shared().block_override = false;
             var out: [3]mlx.mlx_array = .{ .{}, .{}, .{} };
             try projectServing(s, xb, tw.w, tw.sc, tw.split, &out);
             outs_buf[n_outs] = out[0];
@@ -1307,7 +1053,7 @@ test "fp8 block serving builds at every width when the scales array is small eno
             n_outs += 1;
 
             if (m > @as(usize, @intCast(tile_max_rows))) {
-                fp8_int8_nax.block_override = true;
+                fp8_int8_nax.shared().block_override = true;
                 var out_int8: [3]mlx.mlx_array = .{ .{}, .{}, .{} };
                 try projectServing(s, xb, tw.w, tw.sc, tw.split, &out_int8);
                 outs_buf[n_outs] = out_int8[0];
@@ -1330,9 +1076,9 @@ test "fp8 block serving builds at every width when the scales array is small eno
 test "fp8 block serving tile scales V as the composed multiply rounds it" {
     if (!naxForTest()) return error.SkipZigTest;
     const s = mlx.gpuStream();
-    const armed = tile_nax;
-    defer tile_nax = armed;
-    tile_nax = true;
+    const armed = shared().tile_nax;
+    defer shared().tile_nax = armed;
+    shared().tile_nax = true;
     const alloc = testing.allocator;
     var prng = std.Random.DefaultPrng.init(0x7A11E);
     const rnd = prng.random();
@@ -1369,17 +1115,17 @@ test "fp8 block serving widths outside the tile, and every width under the refer
     if (!naxForTest()) return error.SkipZigTest;
     const fp8_int8_nax = @import("fp8_int8_nax.zig");
     const s = mlx.gpuStream();
-    const armed = tile_nax;
-    defer tile_nax = armed;
-    tile_nax = true;
-    const armed_int8 = fp8_int8_nax.block_override;
-    const saved_max_m = fp8_int8_nax.block_max_m;
+    const armed = shared().tile_nax;
+    defer shared().tile_nax = armed;
+    shared().tile_nax = true;
+    const armed_int8 = fp8_int8_nax.shared().block_override;
+    const saved_max_m = fp8_int8_nax.shared().block_max_m;
     defer {
-        fp8_int8_nax.block_override = armed_int8;
-        fp8_int8_nax.block_max_m = saved_max_m;
+        fp8_int8_nax.shared().block_override = armed_int8;
+        fp8_int8_nax.shared().block_max_m = saved_max_m;
     }
-    fp8_int8_nax.block_max_m = 256;
-    defer reference_route = false;
+    fp8_int8_nax.shared().block_max_m = 256;
+    defer shared().reference_route = false;
     const alloc = testing.allocator;
     var prng = std.Random.DefaultPrng.init(0x0EF);
     const rnd = prng.random();
@@ -1395,8 +1141,8 @@ test "fp8 block serving widths outside the tile, and every width under the refer
         .{ .m = @intCast(tile_max_rows + 1), .reference = true },
     };
     for (cases) |c| {
-        reference_route = c.reference;
-        fp8_int8_nax.block_override = c.int8_override;
+        shared().reference_route = c.reference;
+        fp8_int8_nax.shared().block_override = c.int8_override;
         const x = try outlierX(alloc, rnd, c.m, tw.k);
         defer alloc.free(x);
         const xb = try uploadX(s, x, c.m, tw.k, .bfloat16);

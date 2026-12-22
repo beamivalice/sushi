@@ -17,7 +17,7 @@ const model_mod = @import("model.zig");
 const effort_mod = @import("effort.zig");
 const log = @import("log.zig");
 const responses_mod = @import("responses.zig");
-const scheduler_mod = @import("scheduler.zig");
+const scheduler_mod = @import("scheduler/state.zig");
 const model_registry_mod = @import("model_registry.zig");
 const model_settings = @import("model_settings.zig");
 const generation_stream = @import("generation_stream.zig");
@@ -29,14 +29,16 @@ const request_admission = @import("request_admission.zig");
 const request_ingress = @import("request_ingress.zig");
 const reply_stream = @import("reply_stream.zig");
 const stream_pump = @import("stream_pump.zig");
-const request_media = @import("request_media.zig");
+const request_media = @import("media_types.zig");
 const request_policy = @import("request_policy.zig");
 const io_util = @import("io_util.zig");
+const err_name = @import("err_name.zig");
 const trunk = @import("trunk.zig");
 const reply_mod = @import("reply.zig");
 const tool_progress = @import("tool_progress.zig");
 const server_state = @import("server_state.zig");
 const expectError = @import("test_expect.zig").expectError;
+const runtime_state = @import("runtime_state.zig");
 
 const LoadedModel = model_registry_mod.LoadedModel;
 const Conn = http_conn.Conn;
@@ -653,6 +655,15 @@ const ResponsesPrompt = struct {
     }
 };
 
+fn responsesMediaRefusal(pi: *const responses_mod.ParsedInput) ?request_media.MediaFault {
+    if (pi.n_images > chat_mod.MAX_REQUEST_IMAGES) return request_media.imageCountFault(pi.n_images);
+    const f = pi.media_fault orelse return null;
+    return switch (f.kind) {
+        .undecodable_image => request_media.imageDecodeFault(.{ .list = "input", .index = f.item }, f.reason),
+        .unsupported_audio => request_media.MediaFault.init(false, "input[{d}]: input_audio is not supported by this model", .{f.item}),
+    };
+}
+
 fn prepareResponsesPrompt(
     allocator: std.mem.Allocator,
     stream: *Conn,
@@ -694,7 +705,7 @@ fn prepareResponsesPrompt(
     out.pi_init = true;
     chat_mod.orderMessages(config.model_type, out.pi.messages.items);
 
-    if (request_media.responsesMediaRefusal(&out.pi)) |fault| {
+    if (responsesMediaRefusal(&out.pi)) |fault| {
         log.warn("POST /v1/responses -> 400 ({s})\n", .{fault.text()});
         try http_conn.sendErrorResponse(allocator, stream, fault.status(), fault.errorType(), fault.text(), fault.code());
         return false;
@@ -721,7 +732,7 @@ fn prepareResponsesPrompt(
     // Format chat template. Responses sees the same tokenize LRU as chat/messages
     // because they hash the same canonical (messages, tools, flags) tuple.
     var tokenize_sw = Stopwatch.init(stream.io);
-    out.render_config = request_policy.renderConfigFor(chat_config, req.templateKwarg("preserve_thinking"), model_settings.preserve_thinking_flag, config.overrides.preserve_thinking);
+    out.render_config = request_policy.renderConfigFor(chat_config, req.templateKwarg("preserve_thinking"), model_settings.shared().preserve_thinking_flag, config.overrides.preserve_thinking);
     try request_ingress.renderPromptWithSchema(allocator, stream.io, .{
         .lm = lm,
         .tok = tok,
@@ -933,7 +944,7 @@ fn runResponsesGeneration(
         );
     }
 
-    // Non-streaming Responses: `requestSpecModes` (DFlash > MTP) via `stream_pump.runNonStreaming`.
+    // Non-streaming Responses: `requestSpecModes` via `stream_pump.runNonStreaming`.
     return try stream_pump.runNonStreaming(allocator, stream, job, .{ .stops = cfg.stop_sequences.items });
 }
 
@@ -2986,9 +2997,9 @@ test "responses SSE characterization: created, reasoning, message, function_call
         sch.prefilling.deinit(a);
         sch.decoding.deinit(a);
     }
-    const prev_sch = server_state.global_scheduler;
-    server_state.global_scheduler = &sch;
-    defer server_state.global_scheduler = prev_sch;
+    const prev_sch = server_state.shared().global_scheduler;
+    server_state.shared().global_scheduler = &sch;
+    defer server_state.shared().global_scheduler = prev_sch;
 
     const call_json = "{\"name\":\"get_time\",\"arguments\":{}}";
     var seq_tokens = std.ArrayList(u32).empty;
@@ -3101,7 +3112,6 @@ fn initResponsesTestModel(
     lm.chat_config = chat_cfg;
     lm.handle = null;
     lm.vision_encoder = null;
-    lm.dflash = null;
     lm.drafter_block_size = 0;
     lm.mtp = null;
     lm.mtp_depth = 0;
@@ -3267,9 +3277,9 @@ test "responses stream arms may_continue and single-counts metrics across contin
         sch.prefilling.deinit(a);
         sch.decoding.deinit(a);
     }
-    const prev_sch = server_state.global_scheduler;
-    server_state.global_scheduler = &sch;
-    defer server_state.global_scheduler = prev_sch;
+    const prev_sch = server_state.shared().global_scheduler;
+    server_state.shared().global_scheduler = &sch;
+    defer server_state.shared().global_scheduler = prev_sch;
 
     const saved_cont = server_state.continueAfterThought();
     server_state.setContinueAfterThought(true);
@@ -3471,9 +3481,9 @@ test "responses surface_budget enforces stream and non-stream parity without dec
         sch.prefilling.deinit(a);
         sch.decoding.deinit(a);
     }
-    const prev_sch = server_state.global_scheduler;
-    server_state.global_scheduler = &sch;
-    defer server_state.global_scheduler = prev_sch;
+    const prev_sch = server_state.shared().global_scheduler;
+    server_state.shared().global_scheduler = &sch;
+    defer server_state.shared().global_scheduler = prev_sch;
 
     const seq = [_]u32{ open_id, 'a', 'b', 'c', 'd', 'e', close_id, 'o', 'k' };
 
@@ -3682,9 +3692,9 @@ test "responses stream matches non-stream on split opener and re-opened close ta
         sch.prefilling.deinit(a);
         sch.decoding.deinit(a);
     }
-    const prev_sch = server_state.global_scheduler;
-    server_state.global_scheduler = &sch;
-    defer server_state.global_scheduler = prev_sch;
+    const prev_sch = server_state.shared().global_scheduler;
+    server_state.shared().global_scheduler = &sch;
+    defer server_state.shared().global_scheduler = prev_sch;
 
     // Case 1: prompt-opened thought with split `<think>` opener across tokens + single-chunk close + re-opened thought + answer.
     {
@@ -3782,9 +3792,9 @@ test "responses stream orders late reasoning after message without output_index 
         sch.prefilling.deinit(a);
         sch.decoding.deinit(a);
     }
-    const prev_sch = server_state.global_scheduler;
-    server_state.global_scheduler = &sch;
-    defer server_state.global_scheduler = prev_sch;
+    const prev_sch = server_state.shared().global_scheduler;
+    server_state.shared().global_scheduler = &sch;
+    defer server_state.shared().global_scheduler = prev_sch;
 
     // Budget=1 exhausted by leading space before any delta streams, then message streams at 0,
     // and post-loop canonical reasoning ("a") must open at output_index=1 (never colliding at 0).
@@ -3887,9 +3897,9 @@ test "responses stream preserves delivered reasoning on UTF-8 truncation and BPE
         sch.prefilling.deinit(a);
         sch.decoding.deinit(a);
     }
-    const prev_sch = server_state.global_scheduler;
-    server_state.global_scheduler = &sch;
-    defer server_state.global_scheduler = prev_sch;
+    const prev_sch = server_state.shared().global_scheduler;
+    server_state.shared().global_scheduler = &sch;
+    defer server_state.shared().global_scheduler = prev_sch;
 
     // Case 1 (Medium #1 + #2): multi-byte UTF-8 token (€) streamed at budget=1 where tok.encode splits into 3 bytes.
     // Must close rs_ at output_index=0 with "€" and keep msg_ at output_index=1 in output[].
@@ -4159,9 +4169,9 @@ test "responses live_tool_gate: prose -> buffered think -> tool call orders [msg
         sch.prefilling.deinit(a);
         sch.decoding.deinit(a);
     }
-    const prev_sch = server_state.global_scheduler;
-    server_state.global_scheduler = &sch;
-    defer server_state.global_scheduler = prev_sch;
+    const prev_sch = server_state.shared().global_scheduler;
+    server_state.shared().global_scheduler = &sch;
+    defer server_state.shared().global_scheduler = prev_sch;
 
     const req_body =
         \\{"model":"m","input":"hi","stream":true,"store":false,"reasoning":{"effort":"none"},"tools":[{"type":"function","name":"lookup","parameters":{"type":"object","properties":{"id":{"type":"integer"}}}}]}
@@ -4767,6 +4777,8 @@ fn orphanFunctionCallOutputId(input_val: std.json.Value, prev_history: ?[]const 
 
 fn wsBridgeSend(impl: *anyopaque, data: []const u8) anyerror!void {
     const ws_conn: *WsConnT = @ptrCast(@alignCast(impl));
+    const guard = ws_conn.conn.rebindLocalIo();
+    defer guard.restore();
     try ws_conn.writeText(data);
 }
 
@@ -4789,11 +4801,7 @@ fn wsSendEnvelope(allocator: std.mem.Allocator, ws_conn: *WsConnT, envelope: htt
 
 /// How a WebSocket turn gets its model, as its HTTP twin does: `hold` routes and holds the turn's `model`, or sends
 /// the turn's refusal and gives null; `release` ends the hold when the turn ends.
-pub const TurnModels = struct {
-    controller: ?*@import("internal_mode.zig").InternalModeController = null,
-    hold: *const fn (std.mem.Allocator, *Conn, []const u8) anyerror!?*LoadedModel,
-    release: *const fn (*LoadedModel) void,
-};
+pub const TurnModels = @import("server_api_types.zig").TurnModels;
 
 /// How a Responses WebSocket ends: the close frame `handleResponsesWebSocket` sends, none when the peer is gone.
 const WsEnd = struct { code: ?u16, reason: []const u8 = "" };
@@ -4811,7 +4819,7 @@ fn wsEndOf(err: anyerror, message_limit: usize, reason_buf: *[123]u8) WsEnd {
             break :blk .{ .code = 1009, .reason = msg };
         },
         else => blk: {
-            log.warn("WS /v1/responses ended: {s}\n", .{@errorName(err)});
+            log.warn("WS /v1/responses ended: {s}\n", .{err_name.format(err)});
             break :blk .{ .code = 1011, .reason = "internal error" };
         },
     };
@@ -4834,7 +4842,7 @@ pub fn handleResponsesWebSocket(
     stream.length_framed = true;
     log.info("WS /v1/responses connected\n", .{});
 
-    var ws_conn = WsConnT.init(stream, &server_state.max_request_bytes);
+    var ws_conn = WsConnT.init(stream, &server_state.shared().max_request_bytes);
     ws_conn.frame_limit_ms = http_conn.REQUEST_READ_LIMIT_MS;
     defer ws_conn.deinit(allocator);
     var reason_buf: [123]u8 = undefined;
@@ -4848,12 +4856,16 @@ fn wsServeTurns(allocator: std.mem.Allocator, stream: *Conn, ws_conn: *WsConnT, 
     var local_cache: WsLocalCache = .{ .gpa = allocator };
     defer local_cache.deinit();
 
-    var bridge: WsBridge = .{ .impl = ws_conn, .sendTextFn = &wsBridgeSend, .allocator = allocator };
+    var bridge: WsBridge = .{
+        .impl = ws_conn,
+        .sendTextC = WsBridge.cAbiSendText(wsBridgeSend),
+        .allocator = allocator,
+    };
     defer bridge.reset();
 
     while (true) {
-        if (stream.write_state.err != null or stream.peer_gone) return .{ .code = null };
-        if (server_state.shutdown_requested.load(.acquire)) return error.Shutdown;
+        if (stream.write_state.hasError() or stream.peer_gone) return .{ .code = null };
+        if (runtime_state.shared().shutdown_requested.load(.acquire)) return error.Shutdown;
         const msg = try ws_conn.readMessage(allocator);
         defer allocator.free(msg.payload);
 
@@ -4959,8 +4971,8 @@ fn wsServeTurns(allocator: std.mem.Allocator, stream: *Conn, ws_conn: *WsConnT, 
             continue;
         };
         defer if (models.controller) |ctl| ctl.leave();
-        const lm = (try models.hold(allocator, stream, model_id)) orelse continue;
-        defer models.release(lm);
+        const lm = (try models.acquire(allocator, stream, model_id)) orelse continue;
+        defer models.drop(lm);
         var kept: ?*responses_mod.StoredResponse = null;
         const turn_result = handleResponses(allocator, stream, "", lm, .{
             .prev_history = prev_history,
@@ -4970,14 +4982,14 @@ fn wsServeTurns(allocator: std.mem.Allocator, stream: *Conn, ws_conn: *WsConnT, 
         });
         if (kept) |sr| local_cache.put(sr) catch sr.deinit();
         turn_result catch |err| {
-            if (stream.write_state.err != null or stream.peer_gone or err == error.WriteFailed) return .{ .code = null };
-            log.warn("WS handleResponses error: {s}\n", .{@errorName(err)});
+            if (stream.write_state.hasError() or stream.peer_gone or err == error.WriteFailed) return .{ .code = null };
+            log.warn("WS handleResponses error: {s}\n", .{err_name.format(err)});
             wsGenerationErrorTurn(allocator, ws_conn, err) catch |write_err| {
-                if (write_err == error.WriteFailed or stream.write_state.err != null or stream.peer_gone) return .{ .code = null };
+                if (write_err == error.WriteFailed or stream.write_state.hasError() or stream.peer_gone) return .{ .code = null };
             };
             continue;
         };
-        if (stream.write_state.err != null or stream.peer_gone) return .{ .code = null };
+        if (stream.write_state.hasError() or stream.peer_gone) return .{ .code = null };
 
         if (prev_in_local) {
             if (wsTurnShouldEvictPrev(bridge.captured_status)) local_cache.evict(prev_id_owned.?);
@@ -5034,7 +5046,7 @@ test "a generation refusal reaches the client whole: the longest of each kind, i
     var forward: [@typeInfo(@FieldType(forward_refusal.Text, "buf")).array.len]u8 = @splat('f');
     forward[0] = '"';
     forward[1] = '\n';
-    var media: @import("vision_queue.zig").MediaRefusal = .{ .server_error = false };
+    var media: @import("media_state.zig").MediaRefusal = .{ .server_error = false };
     @memset(&media.buf, 'm');
     media.len = media.buf.len;
     const Kind = struct { err: anyerror, context: ?model_registry_mod.MemoryContextRefusal = null, forward: bool = false, media: bool = false };
@@ -5053,12 +5065,12 @@ test "a generation refusal reaches the client whole: the longest of each kind, i
             var conn: Conn = undefined;
             Conn.init(&conn, .{ .socket = .{ .handle = sv[0], .address = undefined } }, t.io);
             conn.sse_headers_sent = streamed;
-            server_state.slot_memory_context_refusal = kind.context;
-            server_state.slot_forward_refusal = if (kind.forward) blk: {
+            server_state.slotRefusals().memory_context = kind.context;
+            server_state.slotRefusals().forward = if (kind.forward) blk: {
                 forward_refusal.record(&forward);
                 break :blk forward_refusal.take();
             } else null;
-            server_state.slot_media_refusal = if (kind.media) media else null;
+            server_state.slotRefusals().media = if (kind.media) media else null;
             if (surface) |s| {
                 try generation_stream.sendGenerationError(a, &conn, kind.err, s);
             } else {
@@ -5355,7 +5367,6 @@ test "M-56: handleResponses returns 400 when tool_choice forces a tool with no t
     lm.tokenizer = &tok;
     lm.chat_config = &chat_cfg;
     lm.handle = null;
-    lm.dflash = null;
     lm.drafter_block_size = 0;
     lm.mtp = null;
     lm.mtp_depth = 0;
@@ -5540,7 +5551,6 @@ test "WS /v1/responses exits immediately with code=null and zero follow-up write
     lm.tokenizer = &tok;
     lm.chat_config = &chat_cfg;
     lm.vision_encoder = null;
-    lm.dflash = null;
     lm.drafter_path = "";
     lm.drafter_block_size = 0;
     lm.mtp = null;
@@ -5639,9 +5649,9 @@ test "WS /v1/responses exits immediately with code=null and zero follow-up write
             sch.prefilling.deinit(a);
             sch.decoding.deinit(a);
         }
-        const prev_sch = server_state.global_scheduler;
-        server_state.global_scheduler = &sch;
-        defer server_state.global_scheduler = prev_sch;
+        const prev_sch = server_state.shared().global_scheduler;
+        server_state.shared().global_scheduler = &sch;
+        defer server_state.shared().global_scheduler = prev_sch;
 
         var sv: [2]std.posix.fd_t = undefined;
         try t.expectEqual(@as(c_int, 0), std.c.socketpair(std.posix.AF.UNIX, std.posix.SOCK.STREAM, 0, &sv));

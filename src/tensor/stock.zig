@@ -10,6 +10,8 @@ const core = @import("core.zig");
 const ops = @import("ops.zig");
 const registry = @import("pipeline_registry.zig");
 const manifest = @import("../pipeline_manifest.zig");
+const split = @import("../unit_split.zig");
+const cooler_call = @import("../cooler_call.zig");
 
 const Tensor = core.Tensor;
 const Dtype = core.Dtype;
@@ -245,6 +247,7 @@ pub fn putFast(key: u64, p: metal.Pipeline) void {
 
 /// This process's `sushi.metallib` (`metallib_path.forThisProcess`). A binary without one beside it says where it looked.
 pub fn metallibPath(buf: []u8) Error![:0]const u8 {
+    if (comptime split.call_cooler_extern) return cooler_call.call("stock_metallibPath", .{buf});
     return metallib_path.forThisProcess(buf) catch {
         log.err("[engine] sushi.metallib is not beside this binary (looked for {s}): reinstall sushi\n", .{metallib_path.searched});
         return error.MetalUnavailable;
@@ -255,6 +258,7 @@ pub fn metallibPath(buf: []u8) Error![:0]const u8 {
 var library_missing = false;
 
 pub fn lib(dev: *const metal.Device) Error!metal.Library {
+    if (comptime split.call_cooler_extern) return cooler_call.call("stock_lib", .{dev});
     if (library) |l| return l;
     if (library_missing) return error.MetalUnavailable;
     var buf: [std.fs.max_path_bytes]u8 = undefined;
@@ -269,6 +273,11 @@ pub fn lib(dev: *const metal.Device) Error!metal.Library {
 /// While set, a stock pipeline neither made nor kept is noted as its recipe and not made: the caller makes the notes on
 /// worker threads (`pipeline_cache`) and then asks again, taking each from the stock.
 pub var noting: ?*Notes = null;
+
+pub fn isNoting() bool {
+    if (comptime split.call_cooler_extern) return cooler_call.call("stock_isNoting", .{});
+    return noting != null;
+}
 
 pub const Notes = struct {
     arena: std.heap.ArenaAllocator = .init(std.heap.c_allocator),
@@ -296,18 +305,21 @@ pub const Notes = struct {
 
 /// Keeps `pipeline`, made ahead from `recipe`, for the first `kernel` or `kernelFlags` that asks for its key.
 pub fn preload(recipe: manifest.Recipe, pipeline: metal.Pipeline) Error!bool {
+    if (comptime split.call_cooler_extern) return cooler_call.call("stock_preload", .{ recipe, pipeline });
     if (pipelines.contains(recipe.key)) return false;
     return registry.putStock(recipe, pipeline) catch error.OutOfMemory;
 }
 
 /// True when `name` is already loaded in `pipelines` or waiting in preloaded stock.
 pub fn has(name: []const u8) bool {
+    if (comptime split.call_cooler_extern) return cooler_call.call("stock_has", .{name});
     return pipelines.contains(name) or registry.inStock(name);
 }
 
 /// Tests only: `kernel` meets `name` next as a new process does, whatever an earlier test built. A holder of the
 /// pipeline keeps it.
 pub fn forget(name: []const u8) void {
+    if (comptime split.call_cooler_extern) return cooler_call.call("stock_forget", .{name});
     _ = pipelines.remove(name);
     fast_pipelines.clearRetainingCapacity();
     registry.forgetStock(name);
@@ -315,6 +327,7 @@ pub fn forget(name: []const u8) void {
 
 /// The pipeline of the stock kernel `name`, built once.
 pub fn kernel(name: []const u8) Error!metal.Pipeline {
+    if (comptime split.call_cooler_extern) return cooler_call.call("stock_kernel", .{name});
     if (core.dryNoPipeline()) return core.dry_pipeline;
     const made = try kernelMade(name);
     return if (core.dryOn()) core.dry_pipeline else made;
@@ -334,6 +347,7 @@ fn installPreloadedInto(map: *std.StringHashMapUnmanaged(metal.Pipeline), alloc:
 
 /// `kernel` for a caller that keeps what it is handed (`kernel.instanceOf`): the pipeline itself, never a dry one.
 pub fn kernelMade(name: []const u8) Error!metal.Pipeline {
+    if (comptime split.call_cooler_extern) return cooler_call.call("stock_kernelMade", .{name});
     if (pipelines.get(name)) |p| return p;
     if (noting) |n| {
         try n.note(.{ .kind = .stock, .function = name, .key = name });
@@ -355,6 +369,7 @@ pub fn kernelMade(name: []const u8) Error!metal.Pipeline {
 
 /// The pipeline of the stock kernel `name` specialized by `flags`, built once per `hash`, MLX's name for the pair.
 pub fn kernelFlags(name: []const u8, hash: []const u8, flags: []const metal.Flag) Error!metal.Pipeline {
+    if (comptime split.call_cooler_extern) return cooler_call.call("stock_kernelFlags", .{ name, hash, flags });
     if (core.dryNoPipeline()) return core.dry_pipeline;
     const made = try kernelFlagsMade(name, hash, flags);
     return if (core.dryOn()) core.dry_pipeline else made;
@@ -383,6 +398,7 @@ fn kernelFlagsMade(name: []const u8, hash: []const u8, flags: []const metal.Flag
 
 /// The pipeline of the stock kernel `name` specialized by boolean and int function constants, built once per `hash`.
 pub fn kernelConstants(name: []const u8, hash: []const u8, flags: []const metal.Flag, ints: []const metal.IntConstant) Error!metal.Pipeline {
+    if (comptime split.call_cooler_extern) return cooler_call.call("stock_kernelConstants", .{ name, hash, flags, ints });
     if (core.dryNoPipeline()) return core.dry_pipeline;
     const made = try kernelConstantsMade(name, hash, flags, ints);
     return if (core.dryOn()) core.dry_pipeline else made;
@@ -390,6 +406,7 @@ pub fn kernelConstants(name: []const u8, hash: []const u8, flags: []const metal.
 
 /// `kernelConstants` for a caller that keeps what it is handed: the pipeline itself, never a dry one.
 pub fn kernelConstantsMade(name: []const u8, hash: []const u8, flags: []const metal.Flag, ints: []const metal.IntConstant) Error!metal.Pipeline {
+    if (comptime split.call_cooler_extern) return cooler_call.call("stock_kernelConstantsMade", .{ name, hash, flags, ints });
     if (pipelines.get(hash)) |p| return p;
     if (noting) |n| {
         try n.note(.{ .kind = .stock_flags, .function = name, .key = hash, .flags = flags, .ints = ints });

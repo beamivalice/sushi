@@ -6,6 +6,7 @@
 //! - `clamped_swiglu`: `min(silu(gate.float()), limit) * clamp(up.float(), -limit, limit)` -> BF16 (post-SiLU!).
 //! - `head_gate`: `attn_out * bf16(sigmoid(g_proj(hidden_normed)))` -> `[T, H * D]` BF16.
 const std = @import("std");
+const arch_msl = @import("msl.zig");
 const api = @import("../tensor/api.zig");
 const Arr = api.Arr;
 
@@ -48,69 +49,7 @@ pub const max_cols: c_int = 4096;
 
 // ── Step5RMSNorm (`sushi_step5_rms`) ─────────────────────────────────────────────────────────────
 
-pub const rms_source: [:0]const u8 =
-    \\constexpr int N_READS = 4;
-    \\constexpr int SIMD_SIZE = 32;
-    \\const uint gid = threadgroup_position_in_grid.x;
-    \\const uint lid = thread_position_in_threadgroup.x;
-    \\const uint simd_lane_id = thread_index_in_simdgroup;
-    \\const uint simd_group_id = simdgroup_index_in_threadgroup;
-    \\const uint axis_size = uint(D);
-    \\threadgroup float local_inv_rms[1];
-    \\threadgroup float local_sums[SIMD_SIZE];
-    \\float acc = 0.0f;
-    \\float thread_x[N_READS];
-    \\const size_t x_row = size_t(gid) * size_t(x_strides[0]);
-    \\#ifndef SUSHI_METALLIB
-    \\const device T* xr = x + x_row;
-    \\#endif
-    \\#pragma clang loop unroll(full)
-    \\for (int i = 0; i < N_READS; ++i) {
-    \\  const uint c = lid * N_READS + uint(i);
-    \\  float v = 0.0f;
-    \\  if (c < axis_size) {
-    \\#ifdef SUSHI_METALLIB
-    \\    v = sushi_fc_ld(x, x_row + size_t(c) * size_t(x_strides[1]), T_DT);
-    \\    if (NARROW_IN) v = sushi_fc_round(v, SUSHI_DT_BF16);
-    \\#else
-    \\    v = static_cast<float>(xr[size_t(c) * size_t(x_strides[1])]);
-    \\    if (NARROW_IN) v = static_cast<float>(static_cast<bfloat16_t>(v));
-    \\#endif
-    \\  }
-    \\  thread_x[i] = v;
-    \\  acc += v * v;
-    \\}
-    \\acc = metal::simd_sum(acc);
-    \\if (simd_group_id == 0u) local_sums[simd_lane_id] = 0.0f;
-    \\threadgroup_barrier(metal::mem_flags::mem_threadgroup);
-    \\if (simd_lane_id == 0u) local_sums[simd_group_id] = acc;
-    \\threadgroup_barrier(metal::mem_flags::mem_threadgroup);
-    \\if (simd_group_id == 0u) {
-    \\  acc = metal::simd_sum(local_sums[simd_lane_id]);
-    \\  if (simd_lane_id == 0u) {
-    \\    local_inv_rms[0] = metal::precise::rsqrt(acc / static_cast<float>(axis_size) + as_type<float>(EPS));
-    \\  }
-    \\}
-    \\threadgroup_barrier(metal::mem_flags::mem_threadgroup);
-    \\const float inv_rms = local_inv_rms[0];
-    \\const float w_bias = as_type<float>(W_BIAS);
-    \\const size_t out_base = size_t(gid) * size_t(axis_size);
-    \\#ifndef SUSHI_METALLIB
-    \\device OT* o = out + out_base;
-    \\#endif
-    \\#pragma clang loop unroll(full)
-    \\for (int i = 0; i < N_READS; ++i) {
-    \\  const uint c = lid * N_READS + uint(i);
-    \\  if (c < axis_size) {
-    \\    const float normed = thread_x[i] * inv_rms;
-    \\#ifdef SUSHI_METALLIB
-    \\    sushi_fc_st(out, out_base + size_t(c), normed * (sushi_fc_ld(w, size_t(c), TW_DT) + w_bias), OT_DT);
-    \\#else
-    \\    o[c] = static_cast<OT>(normed * (static_cast<float>(w[c]) + w_bias));
-    \\#endif
-    \\  }
-    \\}
-;
+pub const rms_source = arch_msl.step5_norm.rms_source;
 
 var rms_kernel: ?api.Kernel = null;
 
@@ -180,76 +119,7 @@ pub fn rms(_: api.Stream, x: Arr, w: Arr, eps: f32, w_bias: f32, narrow_in: bool
 
 /// Fuses `res_out = res + (HAS_B ? (a.float() + b.float()) : a.float())` in FP32 with
 /// `norm_out = Step5RMSNorm(NARROW_IN ? bf16(res_out) : res_out, w, eps)` -> `OT` in one launch.
-pub const add_rms_source: [:0]const u8 =
-    \\constexpr int N_READS = 4;
-    \\constexpr int SIMD_SIZE = 32;
-    \\const uint gid = threadgroup_position_in_grid.x;
-    \\const uint lid = thread_position_in_threadgroup.x;
-    \\const uint simd_lane_id = thread_index_in_simdgroup;
-    \\const uint simd_group_id = simdgroup_index_in_threadgroup;
-    \\const uint axis_size = uint(D);
-    \\threadgroup float local_inv_rms[1];
-    \\threadgroup float local_sums[SIMD_SIZE];
-    \\float acc = 0.0f;
-    \\float thread_x[N_READS];
-    \\const size_t base = size_t(gid) * size_t(axis_size);
-    \\const device float* rr = res + base;
-    \\#ifndef SUSHI_METALLIB
-    \\const device TA* ar = a + base;
-    \\const device TB* br = b + base;
-    \\#endif
-    \\device float* ro = res_out + base;
-    \\#pragma clang loop unroll(full)
-    \\for (int i = 0; i < N_READS; ++i) {
-    \\  const uint c = lid * N_READS + uint(i);
-    \\  float v = 0.0f;
-    \\  if (c < axis_size) {
-    \\#ifdef SUSHI_METALLIB
-    \\    const float delta = HAS_B ? (sushi_fc_ld(a, base + size_t(c), TA_DT) + sushi_fc_ld(b, base + size_t(c), TB_DT)) : sushi_fc_ld(a, base + size_t(c), TA_DT);
-    \\#else
-    \\    const float delta = HAS_B ? (static_cast<float>(ar[c]) + static_cast<float>(br[c])) : static_cast<float>(ar[c]);
-    \\#endif
-    \\    const float r_new = rr[c] + delta;
-    \\    ro[c] = r_new;
-    \\#ifdef SUSHI_METALLIB
-    \\    v = NARROW_IN ? sushi_fc_round(r_new, SUSHI_DT_BF16) : r_new;
-    \\#else
-    \\    v = NARROW_IN ? static_cast<float>(static_cast<bfloat16_t>(r_new)) : r_new;
-    \\#endif
-    \\  }
-    \\  thread_x[i] = v;
-    \\  acc += v * v;
-    \\}
-    \\acc = metal::simd_sum(acc);
-    \\if (simd_group_id == 0u) local_sums[simd_lane_id] = 0.0f;
-    \\threadgroup_barrier(metal::mem_flags::mem_threadgroup);
-    \\if (simd_lane_id == 0u) local_sums[simd_group_id] = acc;
-    \\threadgroup_barrier(metal::mem_flags::mem_threadgroup);
-    \\if (simd_group_id == 0u) {
-    \\  acc = metal::simd_sum(local_sums[simd_lane_id]);
-    \\  if (simd_lane_id == 0u) {
-    \\    local_inv_rms[0] = metal::precise::rsqrt(acc / static_cast<float>(axis_size) + as_type<float>(EPS));
-    \\  }
-    \\}
-    \\threadgroup_barrier(metal::mem_flags::mem_threadgroup);
-    \\const float inv_rms = local_inv_rms[0];
-    \\const float w_bias = as_type<float>(W_BIAS);
-    \\#ifndef SUSHI_METALLIB
-    \\device OT* no = norm_out + base;
-    \\#endif
-    \\#pragma clang loop unroll(full)
-    \\for (int i = 0; i < N_READS; ++i) {
-    \\  const uint c = lid * N_READS + uint(i);
-    \\  if (c < axis_size) {
-    \\    const float normed = thread_x[i] * inv_rms;
-    \\#ifdef SUSHI_METALLIB
-    \\    sushi_fc_st(norm_out, base + size_t(c), normed * (sushi_fc_ld(w, size_t(c), TW_DT) + w_bias), OT_DT);
-    \\#else
-    \\    no[c] = static_cast<OT>(normed * (static_cast<float>(w[c]) + w_bias));
-    \\#endif
-    \\  }
-    \\}
-;
+pub const add_rms_source = arch_msl.step5_norm.add_rms_source;
 
 var add_rms_kernel: ?api.Kernel = null;
 
@@ -336,35 +206,7 @@ pub fn addRms(_: api.Stream, res: Arr, a: Arr, b: ?Arr, w: Arr, eps: f32, w_bias
 
 /// Exact Step-5 post-SiLU clamped SwiGLU (`model.py:1897-1899`, `kernel.py:2574-2586`):
 /// `min(silu(gate.float()), limit) * clamp(up.float(), -limit, limit)` -> `OT`.
-pub const clamped_swiglu_source: [:0]const u8 =
-    \\const uint col0 = thread_position_in_grid.x * 4u;
-    \\const uint row = thread_position_in_grid.y;
-    \\const size_t row_base = size_t(row) * size_t(COLS);
-    \\const float lim = as_type<float>(LIMIT);
-    \\#pragma clang loop unroll(full)
-    \\for (uint i = 0; i < 4u; ++i) {
-    \\  const uint c = col0 + i;
-    \\  if (c < uint(COLS)) {
-    \\    const size_t idx = row_base + size_t(c);
-    \\#ifdef SUSHI_METALLIB
-    \\    const float g = sushi_fc_ld(gate, idx, T_DT);
-    \\    const float u = sushi_fc_ld(up, idx, T_DT);
-    \\#else
-    \\    const float g = static_cast<float>(gate[idx]);
-    \\    const float u = static_cast<float>(up[idx]);
-    \\#endif
-    \\    const float y = 1.0f / (1.0f + metal::precise::exp(metal::abs(g)));
-    \\    const float sig = (g < 0.0f) ? y : (1.0f - y);
-    \\    const float act = metal::min(g * sig, lim);
-    \\    const float bnd = metal::clamp(u, -lim, lim);
-    \\#ifdef SUSHI_METALLIB
-    \\    sushi_fc_st(out, idx, act * bnd, OT_DT);
-    \\#else
-    \\    out[idx] = static_cast<OT>(act * bnd);
-    \\#endif
-    \\  }
-    \\}
-;
+pub const clamped_swiglu_source = arch_msl.step5_norm.clamped_swiglu_source;
 
 var swiglu_kernel: ?api.Kernel = null;
 
@@ -426,21 +268,7 @@ pub fn clampedSwiglu(_: api.Stream, gate: Arr, up: Arr, limit: f32, out_dt: api.
 
 /// Applies Step-5's pre-`o_proj` head-wise sigmoid gate (`model.py:1634-1637`):
 /// `attn [T, H, D]` BF16, `g [T, H]` (BF16 or F32) -> `out [T, H * D]` BF16.
-pub const head_gate_source: [:0]const u8 =
-    \\const uint d = thread_position_in_grid.x;
-    \\const uint h = thread_position_in_grid.y;
-    \\const uint t = thread_position_in_grid.z;
-    \\#ifdef SUSHI_METALLIB
-    \\const float gv = sushi_fc_ld(g, size_t(t) * size_t(H) + size_t(h), TG_DT);
-    \\#else
-    \\const float gv = static_cast<float>(g[size_t(t) * size_t(H) + size_t(h)]);
-    \\#endif
-    \\const float y = 1.0f / (1.0f + metal::precise::exp(metal::abs(gv)));
-    \\const float sig = (gv < 0.0f) ? y : (1.0f - y);
-    \\const float gate_bf = static_cast<float>(static_cast<bfloat16_t>(sig));
-    \\const size_t idx = (size_t(t) * size_t(H) + size_t(h)) * size_t(D) + size_t(d);
-    \\out[idx] = static_cast<bfloat16_t>(static_cast<float>(attn[idx]) * gate_bf);
-;
+pub const head_gate_source = arch_msl.step5_norm.head_gate_source;
 
 var head_gate_kernel: ?api.Kernel = null;
 

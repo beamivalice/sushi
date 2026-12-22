@@ -19,7 +19,7 @@ pub const Head = *Trunk;
 /// The head of a load with DSpark's stages, or of a head-less lookup load (`lookup_spec.zig`): its rounds are the same
 /// verify rounds with lookup drafts only, so the scheduler wires them as it wires DSpark's.
 pub fn headOf(xfm: *Trunk, _: bool, _: ?*anyopaque) ?Head {
-    const m = xfm.arch_state.dsv41.model orelse return null;
+    const m = dsv41_state.modelOf(xfm) orelse return null;
     return if (m.dspark != null or m.lookup_spec) xfm else null;
 }
 
@@ -77,7 +77,7 @@ pub fn testLoopCostPriors() !void {
     m.cfg = .{ .layers = 40 };
     m.head_plan = null;
     m.loop = null;
-    xfm.arch_state.dsv41.model = &m;
+    dsv41_state.of(&xfm).model = &m;
     const stock = soloCostPriors(&xfm).?;
     try std.testing.expectEqual(@as(f32, 14.5), stock.plain_ms);
     var lp: model.Loop = undefined;

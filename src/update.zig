@@ -605,17 +605,7 @@ pub fn isLoopbackHost(host: []const u8) bool {
 }
 
 /// The page's own origin: `http://<bind>:<port>`, with 127.0.0.1 and localhost interchangeable.
-pub fn originMatches(origin: []const u8, host: []const u8, port: u16) bool {
-    var buf: [64]u8 = undefined;
-    const exact = std.fmt.bufPrint(&buf, "http://{s}:{d}", .{ host, port }) catch return false;
-    if (eql(u8, origin, exact)) return true;
-    if (!eql(u8, host, "127.0.0.1") and !eql(u8, host, "localhost")) return false;
-    for ([_][]const u8{ "127.0.0.1", "localhost" }) |h| {
-        const alt = std.fmt.bufPrint(&buf, "http://{s}:{d}", .{ h, port }) catch return false;
-        if (eql(u8, origin, alt)) return true;
-    }
-    return false;
-}
+pub const originMatches = @import("http.zig").originMatches;
 
 /// The first reason `POST /v1/update` is refused; the key is checked from loopback too.
 pub fn guard(a: Ask) ?Refusal {

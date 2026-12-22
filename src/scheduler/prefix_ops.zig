@@ -10,7 +10,6 @@ const std = @import("std");
 const testing = std.testing;
 const arch_handle = @import("../arch/handle.zig");
 const cache_stats = @import("../cache_stats.zig");
-const cooler_side = @import("../cooler_side.zig");
 const generate_mod = @import("../generate.zig");
 const kv_disk_cache = @import("../kv_disk_cache.zig");
 const log = @import("../log.zig");
@@ -34,11 +33,7 @@ pub const WRITE_THROUGH_FLUSH_BOUND_BYTES: u64 = 1;
 pub const FinalizeMode = slot_mod.FinalizeMode;
 
 /// The committed MTP head of an arch whose head rides the trunk's own cache.
-pub const HeadParts = struct {
-    entry: ?*const trunk.SSMCacheEntry = null,
-    pos_base: c_int = 0,
-    marks: []const trunk.QsaHeadMark = &.{},
-};
+pub const HeadParts = @import("../arch/sched_types.zig").HeadParts;
 
 /// Custom commit callback passed by cull/cleanup callers (`ctx`, `sch.raw`, `slot.raw`).
 pub const CommitHook = struct {
@@ -241,19 +236,14 @@ pub const WriteThroughCtx = struct {
     entry_id: ?u64 = null,
 };
 
-pub fn dflashContextCoversPrefix(context_len: usize, prefix_len: usize) bool {
-    return context_len == prefix_len;
-}
-
 /// Only an all-pad generation poisons the prefix; a zero-token one still holds a real prefill.
 pub fn commitDeclinesPadOnly(n_gen: usize, all_pad: bool) bool {
     return n_gen > 0 and all_pad;
 }
 
-/// Whether the slot's model runs on Sushi Cooler, where a request reserved its last row.
+/// Whether the slot carries a loaded Cooler model, where a request reserved its last row.
 pub fn coolerSlot(slot: *const PrefixSlot) bool {
-    const config = slot.model.config orelse return false;
-    return cooler_side.onEngine(config);
+    return slot.model.handle != null and slot.model.config != null;
 }
 
 /// A Sushi Cooler request reserved its last row, and a hot-cache entry bills the capacity of its buffers: the cache is cut
@@ -368,7 +358,7 @@ pub fn noteRestore(slot: *const PrefixSlot, matched: u32, source: cache_stats.So
 /// away is no hit, so hits never exceed the requests that logged `cached_tokens`.
 pub fn recordKeptRestore(slot: *const PrefixSlot) void {
     const tier = slot.takeRestoreTier() orelse return;
-    cache_stats.process.recordHit(tier);
+    cache_stats.shared().process.recordHit(tier);
 }
 
 /// The cold re-prefill of a request whose restore failed its check: nothing it restored stays.
@@ -430,7 +420,7 @@ pub fn settleThoughtPoint(slot: *const PrefixSlot, gen: *Generator) void {
     defer slot.allocator.free(first);
     const tail = tok.decode(slot.allocator, generated[end - 2 .. end]) catch return gen.dropThoughtPoint();
     defer slot.allocator.free(tail);
-    const style: mtp_plan.CloserStyle = if (gen.native_dflash.enabled) .bare_closer else .newline_before_closer;
+    const style: mtp_plan.CloserStyle = .newline_before_closer;
     if (!mtp_plan.thoughtEdgesSurvive(style, first, tail)) {
         log.info("[prefix] no thought restore point: the template re-renders the thought's edges\n", .{});
         gen.dropThoughtPoint();
@@ -470,7 +460,7 @@ pub fn commitCancelledPrefillSlot(slot: *const PrefixSlot, hc: *prefix_cache_mod
     hc.commit_restored = slot.restored_disk.*;
     hc.commit_media_chain = slot.media_chain;
     hc.commit_slot = @intFromPtr(slot.raw);
-    const st = hc.commitWithMediaState(slot.cache, slot.full_prompt[0..len], slot.has_tools, media.key, slot.cache_key, media_start, cps, null, null, len) catch |err| {
+    const st = hc.commitWithMediaState(slot.cache, slot.full_prompt[0..len], slot.has_tools, media.key, slot.cache_key, media_start, cps, null, len) catch |err| {
         log.warn("[hot-cache] cancelled-prefill commit failed: {s}\n", .{mlx.settledErrorName(err)});
         return;
     };
@@ -544,7 +534,7 @@ pub fn commitSlotIfApplicable(host: PrefixHost, slot: *const PrefixSlot) void {
         host.hooks.publish_hot_cache_residency(host.raw);
         return;
     }
-    const mtp_commit: ?prefix_cache_mod.DflashCommit = blk: {
+    const mtp_commit: ?prefix_cache_mod.SpecCommit = blk: {
         const mc = if (gen_ptr.mtp_cache) |*m| m else break :blk null;
         if (gen_ptr.mtp_head_released) break :blk null;
         const committed = gen_ptr.mtpCommittedHistoryLen();
@@ -579,19 +569,12 @@ pub fn commitSlotIfApplicable(host: PrefixHost, slot: *const PrefixSlot) void {
         };
     };
     if (ssm_cps_opt) |cps| host.hooks.handoff_history(slot.raw, cps);
-    const dflash_commit: ?prefix_cache_mod.DflashCommit = if (gen_ptr.dflash_ctx) |*dc|
-        if (dflashContextCoversPrefix(dc.absLen(), total_len))
-            .{ .cache = &dc.cache, .base_pos = dc.base_pos }
-        else
-            null
-    else
-        null;
     const ring_cps = slot.ring_cps.*;
     slot.ring_cps.* = .{};
     hc.commit_restored = slot.restored_disk.*;
     hc.commit_media_chain = slot.media_chain;
     hc.commit_slot = @intFromPtr(slot.raw);
-    const finish_st = hc.commitWithRing(slot.cache, total_tokens, slot.has_tools, slot.vision_key, slot.cache_key, slot.media_start, ssm_cps_opt, dflash_commit, mtp_commit, slot.full_prompt.len, ring_cps) catch |err| {
+    const finish_st = hc.commitWithRing(slot.cache, total_tokens, slot.has_tools, slot.vision_key, slot.cache_key, slot.media_start, ssm_cps_opt, mtp_commit, slot.full_prompt.len, ring_cps) catch |err| {
         log.warn("[hot-cache] commit failed: {s}\n", .{mlx.settledErrorName(err)});
         return;
     };
@@ -801,13 +784,10 @@ test "prefix_ops: cancelled-prefill commit length floor, clamp, and zero" {
     try testing.expect(cancelledPrefillCommitLen(50, 50) == null);
 }
 
-test "prefix_ops: pad-only, dflash-coverage, and write-through gates" {
+test "prefix_ops: pad-only and write-through gates" {
     try testing.expect(!commitDeclinesPadOnly(0, true));
     try testing.expect(!commitDeclinesPadOnly(4, false));
     try testing.expect(commitDeclinesPadOnly(1, true));
-
-    try testing.expect(dflashContextCoversPrefix(128, 128));
-    try testing.expect(!dflashContextCoversPrefix(120, 128));
 
     try testing.expect(writeThroughSpanReached(1024, 1024));
     try testing.expect(!writeThroughSpanReached(1023, 1024));
@@ -830,7 +810,7 @@ test "prefix_ops: noteRestore, discardRestore, and recordKeptRestore track kept 
     var reg = try model_registry_mod.ModelRegistry.init(testing.allocator, testing.io, null, 2, 0, null);
     defer reg.deinit();
     const model = try stubLoadedModel(reg, "nr", null);
-    const before = cache_stats.process.snapshot();
+    const before = cache_stats.shared().process.snapshot();
     var slot = StubSlot{
         .model = model,
         .cache = .{ .entries = &.{}, .step = 0, .allocator = testing.allocator, .config = .dense },
@@ -862,7 +842,7 @@ test "prefix_ops: noteRestore, discardRestore, and recordKeptRestore track kept 
     };
     const cv = cold.view();
     recordKeptRestore(&cv);
-    const after = cache_stats.process.snapshot();
+    const after = cache_stats.shared().process.snapshot();
     try testing.expectEqual(before.hits[0], after.hits[0]);
     try testing.expectEqual(before.hits[1] + 1, after.hits[1]);
 }

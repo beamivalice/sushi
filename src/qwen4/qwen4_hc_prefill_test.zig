@@ -27,11 +27,10 @@ test "hc prefill: pending write, normalized streams, native inject reduction and
     const s = mlx.gpuStream();
     var cache = try KVCache.init(testing.allocator, 0);
     defer cache.deinit();
+    const qwen4_hc = @import("qwen4_hc.zig");
     var xfm = std.mem.zeroInit(Trunk, .{ .s = s, .allocator = testing.allocator, .cache = cache });
     const q4 = qwen4_state.stateOf(&xfm);
-    @import("qwen4_hc.zig").compileQwen4Hc(&xfm);
     defer q4.clearCompiled();
-    try testing.expect(q4.compiled_hc_write != null and q4.compiled_hc_mix != null);
     var prng = std.Random.DefaultPrng.init(0x91831);
     const rnd = prng.random();
     const eps = mlx.mlx_array_new_float(1e-6);
@@ -64,7 +63,7 @@ test "hc prefill: pending write, normalized streams, native inject reduction and
         try mlx.check(mlx.mlx_astype(&f32_w, w, .float32, s));
         try testing.expect((try hp.norm(s, x, f32_w, iw, eps, b, seq, null)) == null);
         try testing.expect((try hp.mix(s, x, x, b, seq + 1)) == null);
-        const written = (try @import("qwen4_common.zig").applyClosure(q4.compiled_hc_write, &.{ x, wo, wi })) orelse return error.MissingCompiledHc;
+        const written = try qwen4_hc.hcWriteChain(&xfm, x, wo, wi);
         defer _ = mlx.mlx_array_free(written);
         for ([_]bool{ false, true }) |pending| {
             const stream = if (pending) written else x;
@@ -88,7 +87,7 @@ test "hc prefill: pending write, normalized streams, native inject reduction and
             defer _ = mlx.mlx_array_free(raw);
             try mlx.check(mlx.mlx_matmul(&raw, flat, iw, s));
             try testing.expectEqual(@as(f32, 0), try attn256MaxDiff(n.raw_inject, raw, s));
-            const expected = (try @import("qwen4_common.zig").applyClosure(q4.compiled_hc_mix, &.{ x, normed })) orelse return error.MissingCompiledHc;
+            const expected = try qwen4_hc.hcMixChain(&xfm, x, normed);
             defer _ = mlx.mlx_array_free(expected);
             const mixed = (try hp.mix(s, x, normed, b, seq)) orelse return error.HcFusedDeclined;
             defer _ = mlx.mlx_array_free(mixed);
@@ -108,16 +107,12 @@ test "hc mix -> int8: bit-exact parity across HC 1..8, affine/fp8/mxfp8, tiny/Na
     const fp8_int8 = @import("../fp8_int8_nax.zig");
     const sushi_exl3 = @import("sushi_exl3");
 
-    const was_engine = mlx.engine.enabled;
-    mlx.engine.enabled = true;
-    defer test_support.restoreEngine(was_engine);
-
-    const streams = [_]mlx.mlx_stream{ mlx.gpuStream(), mlx.engine.stream() };
+    const s = mlx.engine.stream();
     const plans = [_]linear_mod.PreQuantPlan{ .affine_g64, .affine_g128, .fp8_block_g128, .mxfp8_g32 };
     var prng = std.Random.DefaultPrng.init(0x4C18_1007);
     const rnd = prng.random();
 
-    for (streams) |s| {
+    {
         for ([_][4]c_int{ .{ 1, 19, 1, 128 }, .{ 1, 23, 2, 256 }, .{ 2, 17, 4, 256 }, .{ 1, 33, 8, 512 } }) |geo| {
             const batch = geo[0];
             const seq = geo[1];

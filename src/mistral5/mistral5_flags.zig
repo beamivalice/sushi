@@ -6,7 +6,7 @@ const flags = @import("../arch/flags.zig");
 const Trunk = @import("../trunk.zig").Trunk;
 
 // The combined CLI already registers this switch through Qwen.
-const shared_option = @hasField(@import("../arch/registry.zig").Tag, "qwen4");
+const shared_option = @import("../arch/meta.zig").has("qwen4");
 pub const options = if (shared_option) [_]flags.Option{} else [_]flags.Option{
     .{ .name = "--mtp-head-kv-quant", .takes_value = false, .apply = setMtpHeadKvQuant },
 };
@@ -19,7 +19,7 @@ pub const help = [_]flags.HelpChunk{
 };
 
 fn setMtpHeadKvQuant(_: []const u8) bool {
-    Trunk.mtp_head_kv_quant_flag = true;
+    Trunk.mtpHeadKvQuantFlag().* = true;
     return true;
 }
 
@@ -38,7 +38,7 @@ pub fn kvQuantRequestRefusal(kv: KVQuantConfig) ?[]const u8 {
 }
 
 pub fn mtpDepthCap(config: *const ModelConfig) ?flags.MtpDepthCap {
-    const c = config.mistral5 orelse return null;
+    const c = @import("mistral5_config.zig").Config.ofPtr(config) orelse return null;
     const head = c.mtp orelse return null;
     if (head.n_layers == 0 or head.depth == 0) return null;
     return .{ .max_depth = max_verify_drafts, .label = "Mistral 5's MTP head" };
@@ -51,30 +51,32 @@ test "mistral5 flags admit only the engine kv8 setting" {
 }
 
 test "mistral5 flags cap the shared MTP layer at recurrent depth" {
+    const M5Config = @import("mistral5_config.zig").Config;
     var config: ModelConfig = .{};
     try std.testing.expect(mtpDepthCap(&config) == null);
-    config.mistral5 = try @import("mistral5_config.zig").Config.parseParamsJson(std.testing.allocator, @import("mistral5_fixtures.zig").config);
-    defer config.mistral5.?.deinit(std.testing.allocator);
+    M5Config.set(&config, try M5Config.parseParamsJson(std.testing.allocator, @import("mistral5_fixtures.zig").config));
+    defer if (M5Config.ofMut(&config)) |c| c.deinit(std.testing.allocator);
     try std.testing.expectEqual(@import("mistral5_mtp.zig").depth, mtpDepthCap(&config).?.max_depth);
-    config.mistral5.?.mtp.?.depth = 0;
+    M5Config.ofMut(&config).?.mtp.?.depth = 0;
     try std.testing.expect(mtpDepthCap(&config) == null);
-    config.mistral5.?.mtp = null;
+    M5Config.ofMut(&config).?.mtp = null;
     try std.testing.expect(mtpDepthCap(&config) == null);
 }
 
 test "mistral5 accepts --mtp-head-kv-quant for the MTP cache only" {
-    const saved = Trunk.mtp_head_kv_quant_flag;
-    defer Trunk.mtp_head_kv_quant_flag = saved;
-    Trunk.mtp_head_kv_quant_flag = false;
+    const M5Config = @import("mistral5_config.zig").Config;
+    const saved = Trunk.mtpHeadKvQuantFlag().*;
+    defer Trunk.mtpHeadKvQuantFlag().* = saved;
+    Trunk.mtpHeadKvQuantFlag().* = false;
     var i: usize = 0;
     try std.testing.expectEqual(flags.Parsed.applied, flags.parseOption(&.{"--mtp-head-kv-quant"}, &i) orelse return error.UnknownFlag);
     var config: ModelConfig = .{ .model_type = "mistral5" };
-    config.mistral5 = try @import("mistral5_config.zig").Config.parseParamsJson(std.testing.allocator, @import("mistral5_fixtures.zig").config);
-    defer config.mistral5.?.deinit(std.testing.allocator);
-    try std.testing.expect(flags.archFlagRefusal(&config, .{ .mtp_head_kv_quant = Trunk.mtp_head_kv_quant_flag }) == null);
-    const c = &config.mistral5.?;
+    M5Config.set(&config, try M5Config.parseParamsJson(std.testing.allocator, @import("mistral5_fixtures.zig").config));
+    defer if (M5Config.ofMut(&config)) |c| c.deinit(std.testing.allocator);
+    try std.testing.expect(flags.archFlagRefusal(&config, .{ .mtp_head_kv_quant = Trunk.mtpHeadKvQuantFlag().* }) == null);
+    const c = M5Config.ofMut(&config).?;
     c.dsa.fp8_kv_cache = false;
-    c.applyRuntimeFlags(Trunk.mtp_head_kv_quant_flag);
+    c.applyRuntimeFlags(Trunk.mtpHeadKvQuantFlag().*);
     try std.testing.expect(c.mtp.?.dsa.fp8_kv_cache);
     try std.testing.expect(!c.dsa.fp8_kv_cache);
 }

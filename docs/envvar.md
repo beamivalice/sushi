@@ -1,6 +1,6 @@
 # Environment variables
 
-Reference for environment variables read by Sushi `1.11.1` (`src/`, `scripts/test_runner.zig`, `scripts/test_memo.zig`, `build.zig`, `build/deps_check.zig`) across all seven registered architectures (`qwen4`, `mimo2`, `glm5`, `dsv41`, `hy4flash`, `mistral5`, and experimental `step5`), `bento`, `sushibar`, and `litegpu`. Standard OS variables (`HOME`, `TMPDIR`), the variable named by `--api-key-env` / `--admin-key-env`, the `QWEN4_PROFILE_` prefix scan in `round_cost.zig`, and env vars written by `sushi launch` or exported to MCP worker subprocesses (`SUSHI_AGENT_NAME`, `SUSHI_URL`) are omitted.
+Reference for environment variables read by Sushi `1.11.1` (`src/`, `scripts/test_runner.zig`, `scripts/test_memo.zig`, `build.zig`, `build/deps_check.zig`) across all four registered architectures (`qwen4`, `dsv41`, `mistral5`, and experimental `step5`), `bento`, `sushibar`, and `litegpu`. Standard OS variables (`HOME`, `TMPDIR`), the variable named by `--api-key-env` / `--admin-key-env`, the `QWEN4_PROFILE_` prefix scan in `round_cost.zig`, and env vars written by `sushi launch` or exported to MCP worker subprocesses (`SUSHI_AGENT_NAME`, `SUSHI_URL`) are omitted.
 
 A user-facing tradeoff or hardware fit belongs on a CLI flag ([flags](flags.md)), never an env twin ([AGENTS.md](../AGENTS.md)). Temporary A/B knobs leave with their losing arm; what stays is a diagnostic, a correctness-test seam, or a lever under active tuning. Most diagnostic switches read through `diagEnvOn` / `diagEnvOnCached` (`src/io_util.zig`), where unset, empty, and a leading `0` mean off.
 
@@ -54,7 +54,7 @@ Two arms trading speed, memory, exactness, or distributed transport on the servi
 | var | where | default → effect | read |
 |---|---|---|---|
 | `MLX_MAX_OPS_PER_BUFFER`, `MLX_MAX_MB_PER_BUFFER` | MLX (`device.cpp`); mirrored by `src/gpu_mem.zig` (`resolveMlxCadence`) | MLX arch defaults (50 / 50 on Max/Ultra, 40 / 40 on base/Pro). Larger MB per buffer adds `(MB - 50) MiB × 9/8` to the admission bill | once |
-| `MLX_ENABLE_TF32` | `src/tensor/matmul.zig`, `src/qwen4/qwen4_qsa_select.zig`, `src/arch/cooler_pipelines.zig`, `src/{qwen4,dsv41,glm5,hy4flash,step5}/*kld*` | Default on: NAX FP32 matmuls and QSA score GEMMs may use TF32; `0` keeps IEEE FP32. Teacher KLD captures enforce `0` and stamp `tf32` in `baseline.json` | once |
+| `MLX_ENABLE_TF32` | `src/tensor/matmul.zig`, `src/qwen4/qwen4_qsa_select.zig`, `src/arch/cooler_pipelines.zig`, `src/{qwen4,dsv41,step5}/*kld*` | Default on: NAX FP32 matmuls and QSA score GEMMs may use TF32; `0` keeps IEEE FP32. Teacher KLD captures enforce `0` and stamp `tf32` in `baseline.json` | once |
 | `MLX_METAL_GPU_ARCH` | `src/device.zig`, `src/arch/cooler_pipelines.zig` | Overrides the detected GPU architecture name for both MLX and Cooler's device profile gates (keyed in pipeline digest) | once |
 | `SUSHI_METAL4` | `src/metal.zig` (`open`, `parseMetal4Env`) | Default `auto` (uses Metal 4 where supported); `0`/`off`/`false`/`no` forces Metal 3, `1`/`on`/`true`/`yes` forces Metal 4 probe | boot |
 | `SUSHI_METAL4_ERR_FEEDBACK` | `src/metal.zig` (`metal4ErrorFeedbackEnabled`) | Default on: attaches commit error-feedback handler to latch non-hanging GPU faults; `0`/`off`/`false`/`no` disables for A/B overhead checks | once |
@@ -80,11 +80,10 @@ Two arms trading speed, memory, exactness, or distributed transport on the servi
 | `SUSHI_EXL3_M16_F16` | `src/exl3/expert_exl3_kernels.zig` (`m16F16KparForce`), `src/arch/cooler_pipelines.zig` | Default on for `Class.d` PAIR1 `tile_major` `nslots <= 16 * E`: routes sparse prefill to lossless F16 `16×32×32` `KPAR=8/4` (`GEMM_NAX_KPAR_TM_SOURCE`); `0` forces INT8 (keyed in pipeline digest) | once |
 | `SUSHI_EXL3_PAIR_NSG`, `SUSHI_EXL3_DOWN_NSG`, `SUSHI_EXL3_PAIR_NSPLIT` | `src/exl3/rate_groups.zig` (`raggedOverrides`), `src/arch/cooler_pipelines.zig` | Override prepared EXL3 decode `NSG` (`4`/`6`/`8`/`16`) and pair K-split count (default `16`/`6`/`1` on DS4.1 `Class.d` `group <= 2`, `4`/`6`/`2` on `group == 4`, else `4`/`4`/`2`; keyed in pipeline digest) | once |
 | `SUSHI_MOE_NAX_GATHER_MIN_ROWS` | `src/affine_int8_nax.zig` (`parseGatherFloors`) | `<n>` in `1..63` lowers sorted-gather INT8 NAX row floors (`min_total = n`, `min_avg = min(16, max(n/8, 1))`); unset/`0`/`>=64` keeps defaults `(64, 16)` | once |
-| `SUSHI_LMHEAD_FULL` | `src/mimo2/mimo2_shortlist.zig`, `src/mistral5/mistral5_shortlist.zig` | `1` reads the full `lm_head` instead of the greedy top-k shortlist | once |
+| `SUSHI_LMHEAD_FULL` | `src/mistral5/mistral5_shortlist.zig` | `1` reads the full `lm_head` instead of the greedy top-k shortlist | once |
 | `SUSHI_DECODE_ASYNC_LADDER` | `src/trunk.zig`, `src/qwen4/qwen4_state.zig` | Unset: batched Qwen4 decode ladders every 4th layer, other paths serial; `0`/`off` off, `auto` every 8th, `<n>` every `n`-th | load |
-| `SUSHI_DFLASH_QUANT_BITS` | `src/dflash.zig` | Affine bit-width of the DFlash sidecar requant (default `8`; `0`/`off` or unsupported keeps dense BF16) | load |
 | `SUSHI_MTP_ADAPTIVE_SERIAL` | `src/mtp_policy.zig` | Default on; `0` disables the adaptive speculate-vs-serial vote at long KV | once |
-| `SUSHI_MTP_DRAFT_HEAD_BITS` | `src/mtp.zig`, `src/mimo2/mimo_mtp.zig` | Coarse rerank readout width (default `3`, MiMo `2`; `0`/`off` disables); verification is unchanged | load |
+| `SUSHI_MTP_DRAFT_HEAD_BITS` | `src/mtp.zig` | Coarse rerank readout width (default `3`; `0`/`off` disables); verification is unchanged | load |
 | `SUSHI_ROUND_COST_PERSIST` | `src/round_cost.zig` | `1` persists the measured MTP round-cost table across boots (default off) | once |
 | `SUSHI_LOOP_LIVE` | `src/dsv41/dsv41_loop.zig`, `src/qwen4/qwen4_loop.zig` | `1` bypasses folded loop weights (`folded_trunk.safetensors`, and `folded_dspark.safetensors` on DSv4.1) to run live LoRA | load |
 | `SUSHI_LOOP_DSPARK_OFF` | `src/dsv41/dsv41_loop.zig` | `1` disables `folded_dspark.safetensors` on DeepSeek-V4.1 while keeping folded trunk weights | load |
@@ -146,7 +145,6 @@ Off by default (except capture head-row flags and correctness kill switches note
 | `SUSHI_VERIFY_PLAN` | `src/arch/cooler_pipelines.zig` | `1` forces full dry plan probes at Cooler load, bypassing cached `.same` verified plan envelopes | load |
 | `SUSHI_TRANSIENT_PEAK` | `src/transient_peak.zig` | `1` logs `[transient-peak]` per forward phase across architectures (MLX + engine pool high-water, `held_gb`, free bytes, admitted bill) | once |
 | `SUSHI_PREFILL_CHUNK_PEAK` | `src/prefill_job.zig` | With `--log-level debug`, resets MLX and engine pool peaks after each `[prefill-trace] mem` line so every chunk reports its own peak | per prefill |
-| `SUSHI_KERNEL_BUILD_LOG` | `src/mlx_kernel_keys.zig` | `1` logs every first-time custom MLX Metal kernel compile (`[kernel-build]`) | once |
 | `SUSHI_KERNEL_RAW_SOURCE` | `src/mlx.zig` | `1` passes unminified Metal source/headers to MLX so compiler diagnostics keep original line numbers | once |
 | `SUSHI_MLX_CALLS_TRACE` | `src/mlx.zig` | `1` tallies every `mlx-c` entry point, custom kernel, and SDPA call and logs `[mlx-calls]` at debug level after each request | once |
 | `SUSHI_DECODE_PROFILE` | `src/forward_diag.zig` | `1` arms decode sub-block profiling; `=<rows>` also times verify widths | once |
@@ -164,8 +162,6 @@ Off by default (except capture head-row flags and correctness kill switches note
 |---|---|---|---|
 | `SUSHI_SPEC_STAGE_TIMES` | `src/round_meter.zig` | `1` logs per-stage `[spec-stage]` (or arch `meter_tag`) `wall_ns`, `wait_ns`, and dispatches on block-drafter rounds | per request |
 | `SUSHI_MTP_TRACE`, `SUSHI_MTP_TRACE_SYNC` | `src/mtp_policy.zig`, `src/round_cost.zig`, `src/mtp_round.zig` | `1` logs per-round MTP phase timings and disarms round-cost persistence; `_SYNC=1` drains the GPU before verify build while tracing | once |
-| `SUSHI_DFLASH_TRACE` | `src/dflash_round.zig` | `1` logs per-phase DFlash round wall times | once |
-| `SUSHI_LMHEAD_SHORTLIST_AUDIT` | `src/mimo2/mimo2_shortlist.zig` | `1` re-evaluates the full head on every shortlist row and counts disagreements | once |
 | `SUSHI_EXL3_STAGE_PROFILE`, `SUSHI_EXL3_SWIGLU_MAXABS`, `SUSHI_EXL3_UNION_HIST` | `src/exl3/expert_exl3_kernels.zig` | `[exl3-stage]` synced stage timings, SwiGLU activation maxima (`f16` overflow check; keyed in Cooler manifest), and `[exl3-counts]` prefill histograms | once |
 | `SUSHI_TP_OVERLAP_STATS` | `src/tp.zig` | `1` logs `[tp-overlap]` per wide chunk (RDMA jobs, GPU wait ms, wire ms, queue depth) | load |
 | `SUSHI_TP_SUM` | `src/tp.zig`, `src/model.zig` | `off` skips TP layer all-reduce sums (timing-only; output wrong; hashed in TP config digest) | boot |
@@ -173,8 +169,8 @@ Off by default (except capture head-row flags and correctness kill switches note
 | `SUSHI_DSV41_DSPARK_ROWS`, `SUSHI_DSV41_DSPARK_STAGE_TIMES` | `src/dsv41/dsv41_dspark.zig`, `src/dsv41/dsv41_drafter.zig`, `src/dsv41/dsv41_pipelines.zig` | `sweep` (cycles verify width `1..8`), `<n>` (forces width), or `log` (`[drafter-round]`); `_STAGE_TIMES=1` logs `[dspark-stage]` | once / per req |
 | `SUSHI_DSV41_PREFILL_PROFILE`, `SUSHI_DSV41_VERIFY_PROFILE`, `SUSHI_DSV41_ENGRAM_DIAG` | `src/dsv41/dsv41_serving.zig`, `src/dsv41/dsv41_moe.zig`, `src/model.zig` | Synced per-stage `[dsv41-prof]` lines for wide chunks, decode/verify chunks, and Engram sub-stages | load / once |
 | `SUSHI_DSV41_READ_DIAG`, `SUSHI_DSV41_ROUTE_STATS`, `SUSHI_DSV41_REGION_SWEEP` | `src/dsv41/dsv41_serving.zig`, `src/dsv41/dsv41_model.zig`, `src/dsv41/dsv41_plan.zig` | Blocking host read counts per 64 forwards (`[dsv41]`), sync router multiplicity stats (4–32 rows), and `[dsv41-plan] region sweep` worst-start check | load |
-| `SUSHI_HY4_DFLY2_ROWS`, `SUSHI_STEP5_MTP_ROWS`, `SUSHI_MISTRAL5_MTP_ROWS`, `SUSHI_MISTRAL5_MTP_STAGE_TIMES` | `src/hy4flash/hy4_drafter*.zig`, `src/step5/step5_drafter*.zig`, `src/mistral5/mistral5_{mtp,drafter}.zig` | Per-arch drafter diagnostics (`sweep`, `<n>`, or `log`); `SUSHI_MISTRAL5_MTP_STAGE_TIMES=1` logs `[m5-mtp-stage]` | once / per req |
-| `SUSHI_DSV41_HEAD_ROWS`, `SUSHI_DSV41_CAPTURE_LEAN`, `SUSHI_HY4_HEAD_ROWS`, `SUSHI_HY4_CAPTURE_LEAN`, `SUSHI_STEP5_HEAD_ROWS`, `SUSHI_STEP5_CAPTURE_LEAN` | `src/dsv41/kld_capture.zig`, `src/hy4flash/hy4_layer_major.zig`, `src/step5/step5_layer_major.zig`, `src/kld_capture_util.zig` | Layer-major capture mode: `*_HEAD_ROWS` defaults on (`0`/`false`/`off`/`no` or `--no-head-rows` disables); `*_CAPTURE_LEAN=1` writes only tokens/windows/fixture/layout/head rows and skips per-layer activations | once |
+| `SUSHI_STEP5_MTP_ROWS`, `SUSHI_MISTRAL5_MTP_ROWS`, `SUSHI_MISTRAL5_MTP_STAGE_TIMES` | `src/step5/step5_drafter*.zig`, `src/mistral5/mistral5_{mtp,drafter}.zig` | Per-arch drafter diagnostics (`sweep`, `<n>`, or `log`); `SUSHI_MISTRAL5_MTP_STAGE_TIMES=1` logs `[m5-mtp-stage]` | once / per req |
+| `SUSHI_DSV41_HEAD_ROWS`, `SUSHI_DSV41_CAPTURE_LEAN`, `SUSHI_STEP5_HEAD_ROWS`, `SUSHI_STEP5_CAPTURE_LEAN` | `src/dsv41/kld_capture.zig`, `src/step5/step5_layer_major.zig`, `src/kld_capture_util.zig` | Layer-major capture mode: `*_HEAD_ROWS` defaults on (`0`/`false`/`off`/`no` or `--no-head-rows` disables); `*_CAPTURE_LEAN=1` writes only tokens/windows/fixture/layout/head rows and skips per-layer activations | once |
 | `QWEN4_PROFILE_FWD`, `QWEN4_PROFILE_QSA`, `SUSHI_PROFILE_ATTN`, `QWEN4_OPCOUNT` | `src/qwen4/qwen4_{common,forward,exp,hc,attn,qsa}.zig` | Qwen4 synced block timings (`1` for `S=2..16`, `all` for every `S`), QSA laps, attention laps, and FFI op counts | once |
 | `QWEN4_DEBUG_SCORES`, `QWEN4_DUMP_QSA_BLOCKS`, `QWEN4_GDN_CHECK`, `QWEN4_NO_POOLED`, `QWEN4_STANDIN`, `QWEN4_STREAM_F32`, `SUSHI_EXPERT_DEFER_SYNC` | `src/qwen4/qwen4_{qsa,qsa_select,gdn,common,forward,plan}.zig` | QSA score debug/dump, fused-vs-composed GDN check, pooled-key fallback test, block ablation stand-ins, `f32` residual math oracle, and sync expert verification | once |
 
@@ -202,7 +198,7 @@ Public `src/bento/` switches (see [encoder](encoder.md) and [engine-exl3-encoder
 | `SUSHI_ENCODER_SPEC1_PULL`, `SUSHI_ENCODER_SPEC1_WAVA`, `SUSHI_ENCODER_SPEC1_SCALE_FAST` | `src/bento/codecs/metal_search.zig` | SPEC1 search overrides: 1D sorted pull (default on for `n>=96`), FP-WAVA warmup (`8..128` step 8, or `0` off), and fast scale (default on) | per search |
 | `SUSHI_M5_PROFILE`, `SUSHI_M5_FULL_PIN`, `SUSHI_M5_F64_FACTOR` | `src/bento/arch/mistral5_stq_pack.zig` | Mistral 5 STQ pack diagnostics: per-layer timing (`1`), 2-pass `full_pin_pass` search (`1`), and CPU `f64` Cholesky factoring (`1`; last two change `v3` resume key) | per pack |
 | `SUSHI_TUNE_PROFILE` | `src/bento/tune/tune_{dsv41,mistral5,trainer}.zig` | Non-null enables stage timing breakdowns in `bento tune` | per batch |
-| `SUSHI_ENCODER_STQ_LAYERS`, `SUSHI_ENCODER_HY4_LAYERS`, `SUSHI_ENCODER_DSV41_LAYERS`, `SUSHI_ENCODER_STEP5_LAYERS` | `src/bento/cli.zig` | Layer subsets for timing runs (`<N>` first layers for Qwen4 STQ; `<L,L,...>` comma list for Hy4, DSv4.1, Step-5; omits config/index) | once |
+| `SUSHI_ENCODER_STQ_LAYERS`, `SUSHI_ENCODER_DSV41_LAYERS`, `SUSHI_ENCODER_STEP5_LAYERS` | `src/bento/cli.zig` | Layer subsets for timing runs (`<N>` first layers for Qwen4 STQ; `<L,L,...>` comma list for DSv4.1, Step-5; omits config/index) | once |
 
 ## Microbenches
 
@@ -213,9 +209,6 @@ Load-time meters run inside `sushi`; test-gated meters skip when unset.
 | `SUSHI_DECODE_FWD_UBENCH`, `SUSHI_DECODE_FWD_UBENCH_S`, `SUSHI_DECODE_FWD_UBENCH_KV`, `SUSHI_DECODE_FWD_UBENCH_PROFILE`, `SUSHI_DECODE_FWD_GRAPH` | `src/model_load/warmup.zig` | `<n>` decode forwards at load (resets KV after); `_S=<rows>[,...]` verify widths, `_KV=<tokens>` prefill, `_PROFILE=1` extra profiled pass, `_GRAPH=<path>` dumps primitive list | load |
 | `SUSHI_DECODE_TICK_UBENCH` | `src/spec/decode_state.zig`, `src/exl3/expert_exl3_kernels.zig` | `<n>` times `n` end-to-end decode ticks | once |
 | `SUSHI_PREFILL_UBENCH`, `SUSHI_PREFILL_UBENCH_ARMS`, `SUSHI_PREFILL_UBENCH_KV`, `SUSHI_PREFILL_UBENCH_LEVER`, `SUSHI_PREFILL_UBENCH_ROWS`, `SUSHI_PREFILL_UBENCH_TEXT` | `src/model_load.zig`, `src/model_load/warmup.zig` | `<n>` cold one-chunk prefill **iterations** per arm at load (set chunk width via `_ROWS`, default `2025`, capped at admitted chunk; `_KV` prefill prefix; `_LEVER=decoded` keeps sorted GEMM on arm 0; `_TEXT=<file>`) | load |
-| `SUSHI_HY4_DFLY_PROBE`, `SUSHI_HY4_DFLY_PROBE_TEXT` | `src/hy4flash/hy4_load.zig` | `<tokens>[,<every>]` measures DFly2 teacher-forced acceptance at load with `--mtp` (`[dfly-probe]`); `_TEXT=<file>` supplies a custom prompt | load |
-| `SUSHI_GLM_ROUND_UBENCH`, `SUSHI_GLM_ROUND_UBENCH_CTX`, `SUSHI_GLM_ROUND_UBENCH_TEXT` | `src/glm5/glm5_load.zig`, `src/glm5/glm5_rows_tick.zig` | `<n>` greedy DFlash2 rounds per arm at load; `_CTX` token list (default `8192`); `_TEXT=<file>` | load |
-| `SUSHI_GLM_ROWS_UBENCH`, `SUSHI_GLM_ROWS_UBENCH_CTX`, `SUSHI_GLM_ROWS_UBENCH_TEXT` | `src/glm5/glm5_load.zig`, `src/glm5/glm5_rows_tick.zig` | `<n>` plain decode rounds for `B=1..4` plus `1..8`-row verify bit-equality at load; `_CTX` (default `1024`); `_TEXT=<file>` | load |
 | `SUSHI_KV_OFFLOAD_BENCH_HYDRATE_TOKENS` | `src/qwen4/qwen4_forward.zig`, `src/qwen4/qwen4_attn.zig` | `<tokens>` synthetic KV offload hydration target (and lowers Qwen4 offload defer threshold to `256` tokens) | once |
 | `SUSHI_AFFINE_INT8_BENCH` | `src/affine_int8_nax.zig` | Non-null runs the `affine_int8_nax` A/B/B/A microbench test | test |
 | `SUSHI_VISION_Q8_REPORT` | `src/dsv41/dsv41_vision.zig`, `src/dsv41/dsv41_thought_point.zig` | Non-null prints requantized DeepSeek vision tower cosine/timing report | test |
@@ -243,7 +236,6 @@ Load-time meters run inside `sushi`; test-gated meters skip when unset.
 | var | where | default → effect | read |
 |---|---|---|---|
 | `SUSHI_FORCE_BATCHED` | `src/scheduler.zig` | `1` routes single-slot ticks through the batched kernel (`tests/test_batched_equivalence.sh`) | boot |
-| `SUSHI_MLX_FAULT_CHUNK`, `SUSHI_MLX_FAULT_STEP` | `src/mlx.zig` | `<n>` latches a synthetic Metal OOM on the `n`-th prefill chunk / decode step (`tests/test_mlx_error_recovery.sh`) | once |
 | `SUSHI_TEST_CRASH_AFTER_LANDINGS` | `src/kv_disk_writer.zig` | `<k>` sends `SIGKILL` after `k` SSD tier file landings (`tests/replay_ssd_writes.py`) | once |
 | `SUSHI_TEST_LOAD_DELAY_MS` | `src/model_load.zig` | `<ms>` pauses `--model` startup after refusals and before weight load (`tests/test_early_listener.sh`) | load |
 | `SUSHI_HF_ENDPOINT` | `src/hf_pull.zig`, `src/loop_download.zig` | Replaces `https://huggingface.co` for `sushi pull`, `sushi list`, Web UI downloads, pack-update checks, and loop downloads (`tests/test_pull_integrity.sh`, `tests/test_pack_update.sh`, `tests/test_downloads.sh`) | per call |
@@ -268,10 +260,9 @@ All read only in `test` blocks (tests skip when unset).
 | `SUSHI_DSV41_REAL_PACK`, `SUSHI_DSV41_PROBE_AT`, `SUSHI_DSV41_PROBE_WIDTH`, `SUSHI_DSV41_PROBE_TEXT`, `SUSHI_DSV41_PROBE_VERBOSE`, `SUSHI_DSV41_REAL_USAGE` | `src/dsv41/dsv41_generate_test.zig`, `src/dsv41/dsv41_stream.zig` | Real-pack width parity probe (`AT` default `17`, `WIDTH` default `4`, `TEXT` file, `VERBOSE` prints diffs) and expert usage dir |
 | `SUSHI_DSV41_STQ_ROUTER_SCALE`, `SUSHI_DSV41_CED_REPORT`, `SUSHI_DSV41_STQ_REPORT`, `SUSHI_DSV41_CENSUS_TRACE` | `src/dsv41/dsv41_{stream,pipelines,model_test,generate_test}.zig` | Router scale perturbation for near-tie parity tests (keyed in Cooler pipeline scope) and diagnostic test prints |
 | `DSV41_STQ_SRC`, `DSV41_RT_PACK`, `DSV41_RT_SRC`, `DSV41_RT_PLAN`, `DSV41_RT_CAPTURE`, `DSV41_RT_LAYER`, `SUSHI_DSV41_CONVERT_OUT`, `SUSHI_DSV41_RT_REPORT` | `src/bento/arch/dsv41.zig`, `src/dsv41/dsv41_exl3_real_test.zig` | DeepSeek-V4.1 encoder convert/round-trip fixtures, kept output dir, and report toggle |
-| `HY4_BF16_TINY`, `HY4_BF16_TINY_STQ`, `HY4_STQ_TINY`, `SUSHI_HY4_ATTN_TRACE`, `SUSHI_HY4_SSD_TRACE`, `HY4_STQ_DIAG`, `HY4_VISION_DIAG`, `SUSHI_PLAN_AUDIT` | `src/hy4flash/hy4_*.zig`, `src/bento/arch/hy4.zig` | Tiny Hy4-Flash packs, test diagnostics, and TSV plan-audit output (`SUSHI_PLAN_AUDIT=<abs file>`) |
 | `STEP5_BF16_TINY`, `STEP5_BF16_TINY_STQ`, `STEP5_BF16_TINY_MTP`, `STEP5_STQ_TINY`, `STEP5_REAL_SHARDS` | `src/step5/step5_*.zig`, `src/bento/arch/step5.zig`, `src/bento/codecs/vision_affine.zig` | Tiny Step-5 fixtures (`BF16`, 128-grid STQ-geometry, `MTP`, `STQ`) and optional real checkpoint shard dir |
 | `MISTRAL5_TINY`, `SUSHI_MISTRAL5_NANO_REF_DIR`, `SUSHI_MISTRAL5_FLASH_REF_DIR` | `src/mistral5/mistral5_{contract,load}.zig`, `src/cooler_late_test.zig` | Tiny Mistral 5 consolidated checkpoint and optional reference index dirs |
-| `MIMO_V2_MODEL`, `MIMO_V2_SOURCE`, `MIMO_V2_FIXTURE`, `MIMO_VISION_ORACLE`, `MIMO_STREAM_FIXTURE`, `MIMO_SLICED_REAL_FIXTURE`, `MIMO_SLICED_OUTPUT`, `MIMO_PACK_REFERENCE`, `SUSHI_KVQ_PARITY_TRACE`, `SUSHI_MIMO_VISION_DIAG`, `SUSHI_EXL3_PARITY_TRACE` | `src/mimo2/mimo_*.zig`, `src/exl3/trunk_gemm.zig` | MiMo packs, fixtures, and parity/vision test trace prints |
+| `SUSHI_EXL3_PARITY_TRACE`, `SUSHI_PLAN_AUDIT` | `src/exl3/trunk_gemm.zig`, `src/tensor/plan/` | EXL3 parity trace prints and TSV plan-audit output (`SUSHI_PLAN_AUDIT=<abs file>`) |
 | `SUSHI_ENCODER_REAL_MODEL`, `ENCODER_SLICE_OUT`, `ENCODER_SLICE_LAYERS`, `ENCODER_SLICE_EXPERTS`, `SUSHI_ENCODER_STQ_KEEP_DIR`, `SUSHI_TEST_WIKITEXT_DIR`, `SUSHI_ENCODER_BF16_DIFF`, `SUSHI_ENCODER_TEST_LOG` | `src/bento/arch/qwen4_{capture,slice,trunk_stq}.zig`, `src/bento/core/calib.zig` | Encoder real-model test opt-in, slice generator inputs, offline wikitext cache, and test diagnostics |
 | `SUSHI_MEMORY_AUDIT_MODEL`, `SUSHI_TOKENIZER_PARITY_FIXTURE`, `SUSHI_KV_OFFLOAD_FUZZ_ITERS` | `src/billing/bills_test.zig`, `src/model_load/streaming.zig`, `src/text/tokenizer_test.zig`, `src/kv_offload_gpu_test.zig` | Memory-bill audit pack, tokenizer parity fixture, and KV offload GPU fuzz iteration count (default `256`) |
 | `SUSHI_TEMPLATE_DIFF`, `SUSHI_TEMPLATE_DIFF_START`, `SUSHI_TEMPLATE_ORACLE_DUMP` | `src/template/template.zig`, `src/template_oracle_test.zig` | Differential and oracle template corpus capture (`tests/template_differential.py`, `tests/dump_template_oracle.py`) |
@@ -284,15 +275,15 @@ Read by `scripts/` and `tests/` shell/Python harnesses, never by the Sushi binar
 | var | used by | meaning |
 |---|---|---|
 | `SUSHI_BINARY`, `SUSHI_BIN` | `tests/*.sh`, bench scripts | Binary under test (a control binary must sit in `zig-out/bin/` for its rpath) |
-| `SUSHI_MODELS_DIR`, `SUSHI_TEST_PACK_<MODEL>` | `tests/AGENTS.md`, live/pack tests | Pack root (`${SUSHI_MODELS_DIR:-$HOME/.sushi/models}/<pack>`) and per-model pack override (`SUSHI_TEST_PACK_GLM5`, `SUSHI_TEST_PACK_MIMO`, etc.) |
+| `SUSHI_MODELS_DIR`, `SUSHI_TEST_PACK_<MODEL>` | `tests/AGENTS.md`, live/pack tests | Pack root (`${SUSHI_MODELS_DIR:-$HOME/.sushi/models}/<pack>`) and per-model pack override (`SUSHI_TEST_PACK_QWEN4`, `SUSHI_TEST_PACK_DSV41`, etc.) |
 | `SUSHI_FIXTURE_ENVS` | `tests/lib/fixture_envs.sh`, `tests/gate.sh`, `tests/lib/test_keys.py`, `scripts/test_memo.zig` | Space-separated list of tiny-fixture env names hashed into gate keys (also bypasses step memoization when non-empty) |
 | `SUSHI_GATE_DIR`, `SUSHI_GATE_MIN_TESTS`, `SUSHI_GATE_PYTHON` | `tests/gate.sh`, `tests/hermetic_guards.sh` | Gate record dir (default `~/.sushi/runs/gate`), minimum passed-test floor (default `1000`), and `python3` with PyYAML for hermetic guards |
 | `SUSHI_TEST_EXTRA_ARGS` | `tests/test_mtp_equivalence.sh`, `tests/test_soak_24h.sh`, other live tests | Extra server flags appended to every boot |
 | `GPU_LOCK_DIR`, `GPU_LOCK_OWNER`, `GPU_LOCK_POLL_S` | `scripts/gpu-lock.sh` and GPU test scripts | GPU lock directory, holder name, and poll interval |
-| `SUSHI_RUNS_DIR`, `RUNS_DIR`, `BENCH_MODEL`, `BENCH_LABEL`, `QWEN4_MODEL`, `QWEN4_AB_PORT`, `QWEN4_AB_OUT`, `MIMO_SSD_BUDGET_GB`, `DFLASH_ON_REQS` | Bench and live A/B scripts | Run output roots, model overrides, ports, and budgets |
+| `SUSHI_RUNS_DIR`, `RUNS_DIR`, `BENCH_MODEL`, `BENCH_LABEL`, `QWEN4_MODEL`, `QWEN4_AB_PORT`, `QWEN4_AB_OUT` | Bench and live A/B scripts | Run output roots, model overrides, and ports |
 | `MTP_FORCE_ENABLE`, `MTP_EXPECT_AUTO_DEPTH`, `MTP_EXPECT_AUTO_PROFILE`, `MTP_TEST_OUTPUT_DIR`, `SUSHI_PROMPT_MODEL`, `SUSHI_PROMPT_OUTPUT_DIR` | MTP and CLI live tests | Expected profile/depth assertions, live pack opt-in, and output dirs |
-| `SUSHI_QSA_NAX_PRECISION`, `QWEN4_REF_DTYPE`, `QWEN4_TEACHER_FIXTURE`, `MIMO_V2_REF`, `MIMO_V2_FIXTURE_DEBUG`, `HF_HUB_OFFLINE`, `QWEN_PREPROCESS_MIN_PIXELS`, `QWEN_PREPROCESS_MAX_PIXELS` | `tests/dump_*_fixtures.py` and parity scripts | Oracle fixture dumpers and Python precision/preprocessing harnesses |
-| `MLX_SRC`, `MLX_SHA`, `MLXC_SRC`, `MLXC_SHA`, `MLX_DEPLOYMENT_TARGET`, `MLX_STAGE`, `ZIG`, `ZIG_VERSION`, `GH_REPO` | `scripts/build-mlx.sh`, `scripts/fetch-zig.sh`, `release.sh` | Pinned dependency sources, Zig toolchain, and release plumbing |
+| `SUSHI_QSA_NAX_PRECISION`, `QWEN4_REF_DTYPE`, `QWEN4_TEACHER_FIXTURE`, `HF_HUB_OFFLINE`, `QWEN_PREPROCESS_MIN_PIXELS`, `QWEN_PREPROCESS_MAX_PIXELS` | `tests/dump_*_fixtures.py` and parity scripts | Oracle fixture dumpers and Python precision/preprocessing harnesses |
+| `ZIG`, `ZIG_VERSION`, `GH_REPO` | `scripts/fetch-zig.sh`, `release.sh` | Zig toolchain and release plumbing |
 
 ## Notable removed variables
 

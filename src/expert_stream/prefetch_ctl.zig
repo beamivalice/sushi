@@ -383,7 +383,7 @@ pub fn PrefetchCtlFor(comptime Engine: type) type {
         pub fn prefetchPenalty(self: *Engine, layer_index: u16, out: []f32) bool {
             if (!(self.cache_bias > 0) or self.plan.resident or layer_index >= self.layers.len) return false;
             const plan_mod = @import("../expert_plan.zig");
-            if (plan_mod.pick_tolerance > 0) return false;
+            if (plan_mod.shared().pick_tolerance > 0) return false;
             if (self.prefetcher) |pf| {
                 if (pf.isLayerBusy(layer_index)) {
                     const layer = &self.layers[layer_index];

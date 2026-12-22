@@ -1,4 +1,4 @@
-//! What a Step-5 model owns beyond the trunk shell (`Trunk.arch_state.step5`, `arch/arch_state.zig`):
+//! What a Step-5 model owns beyond the trunk shell (`Trunk.arch_state` via `step5_state.of` / `ofConst`):
 //! its composed Cooler model, optional MTP-3 drafter, grouped speculative scheduler state, and the
 //! pack's text tensors moved out of the loader's map so `vision_model.*` and `vit_large_projector.*`
 //! remain in the loader's map for `VisionEncoder`.
@@ -6,7 +6,6 @@ const std = @import("std");
 const api = @import("../tensor/api.zig");
 const model_weights = @import("../model_weights.zig");
 const trunk = @import("../trunk.zig");
-const arch_state = @import("../arch/handle.zig");
 const step5_config = @import("step5_config.zig");
 const step5_model = @import("step5_model.zig");
 const step5_mtp = @import("step5_mtp.zig");
@@ -26,7 +25,7 @@ pub const Ctx = struct {
     request: ?*step5_model.Request = null,
 
     pub fn verifyRowsMax(config: *const @import("../model.zig").ModelConfig) usize {
-        const max_d: usize = if (config.step5) |c|
+        const max_d: usize = if (step5_config.ofPtr(config)) |c|
             (if (c.num_nextn_predict_layers > 0) @min(@as(usize, c.num_nextn_predict_layers), step5_config.max_mtp_layers) else step5_config.max_mtp_layers)
         else
             step5_config.max_mtp_layers;
@@ -34,8 +33,27 @@ pub const Ctx = struct {
     }
 };
 
+const empty_state: State = .{};
+const empty_ctx: Ctx = .{};
+
+pub fn of(t: *trunk.Trunk) *State {
+    return t.arch_state.ensure(.step5, State);
+}
+
+pub fn ofConst(t: *const trunk.Trunk) *const State {
+    return t.arch_state.get(State) orelse &empty_state;
+}
+
+pub fn ctxOf(c: *trunk.ForwardCtx) *Ctx {
+    return c.arch_ctx.ensure(.step5, Ctx);
+}
+
+pub fn ctxOfConst(c: *const trunk.ForwardCtx) *const Ctx {
+    return c.arch_ctx.get(Ctx) orelse &empty_ctx;
+}
+
 pub fn requestOf(ctx: *const trunk.ForwardCtx) ?*step5_model.Request {
-    return if (comptime @hasField(arch_state.Ctx, "step5")) ctx.arch_ctx.step5.request else null;
+    return if (ctx.arch_ctx.get(Ctx)) |c| c.request else null;
 }
 
 pub const State = struct {
@@ -163,7 +181,7 @@ test "step5 request: requestOf reads the bound step5_model.Request from ForwardC
     var ctx: trunk.ForwardCtx = undefined;
     ctx.arch_ctx = .{};
     try testing.expectEqual(@as(?*step5_model.Request, null), requestOf(&ctx));
-    ctx.arch_ctx.step5.request = &req;
+    ctxOf(&ctx).request = &req;
     try testing.expectEqual(@as(?*step5_model.Request, &req), requestOf(&ctx));
     try testing.expectEqual(@as(usize, 0), req.position());
     try testing.expectEqual(@as(u64, 0), req.residentBytes());
@@ -175,9 +193,9 @@ test "step5 state: Ctx.verifyRowsMax reflects num_nextn_predict_layers capped at
     const model_mod = @import("../model.zig");
     var cfg: model_mod.ModelConfig = .{ .model_type = "step5_vl" };
     try testing.expectEqual(@as(usize, 4), Ctx.verifyRowsMax(&cfg));
-    cfg.step5 = .{ .num_nextn_predict_layers = 2 };
+    step5_config.set(&cfg, .{ .num_nextn_predict_layers = 2 });
     try testing.expectEqual(@as(usize, 3), Ctx.verifyRowsMax(&cfg));
-    cfg.step5 = .{ .num_nextn_predict_layers = 0 };
+    step5_config.set(&cfg, .{ .num_nextn_predict_layers = 0 });
     try testing.expectEqual(@as(usize, 4), Ctx.verifyRowsMax(&cfg));
 }
 

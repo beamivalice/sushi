@@ -162,7 +162,7 @@ pub fn loadWhereFromCatalogWithTransientSliced(
         }
     }.lt);
 
-    const own = mlx.engine.own_weights;
+    const own = mlx.engine.ownWeights();
     const floor = model_weights.importFloor(own);
     var arena = model_weights.WeightArena.init(allocator);
     defer arena.deinit();
@@ -241,7 +241,7 @@ pub fn loadWhereFromCatalogWithTransientSliced(
             _ = mlx.mlx_array_free(value);
         };
         // A copied import would put the weight back in MLX's allocator, outside the ledger.
-        if (read.bytes.len >= model.import_min_bytes and read.mapped == null) {
+        if (read.bytes.len >= model.shared().import_min_bytes and read.mapped == null) {
             log.err("[" ++ tag ++ "-mem] {s}: MLX refused the no-copy import of its {d} bytes\n", .{ p.entry.name, read.bytes.len });
             return error.OwnedImportCopied;
         }

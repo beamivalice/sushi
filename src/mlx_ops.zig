@@ -176,7 +176,7 @@ pub const Ops = struct {
         return self.qmmBits(x, w, scales, biases, transposed, try storedAffineBits(w, scales, biases));
     }
 
-    pub fn qmmBits(self: *Ops, x: Arr, w: Arr, scales: Arr, biases: Arr, transposed: bool, bits: c_int) !Arr {
+    fn qmmBits(self: *Ops, x: Arr, w: Arr, scales: Arr, biases: Arr, transposed: bool, bits: c_int) !Arr {
         const out = try self.slot();
         try mlx.check(mlx.mlx_quantized_matmul(out, x, w, scales, biases, transposed, mlx.mlx_optional_int.some(128), mlx.mlx_optional_int.some(bits), "affine", self.s));
         return out.*;
@@ -186,7 +186,7 @@ pub const Ops = struct {
         return self.dequantBits(w, scales, biases, try storedAffineBits(w, scales, biases));
     }
 
-    pub fn dequantBits(self: *Ops, w: Arr, scales: Arr, biases: Arr, bits: c_int) !Arr {
+    fn dequantBits(self: *Ops, w: Arr, scales: Arr, biases: Arr, bits: c_int) !Arr {
         const out = try self.slot();
         try mlx.check(mlx.mlx_dequantize(out, w, scales, biases, mlx.mlx_optional_int.some(128), mlx.mlx_optional_int.some(bits), "affine", .{ .ctx = null }, .{ .value = .bfloat16, .has_value = true }, self.s));
         return out.*;
@@ -213,7 +213,7 @@ pub const Ops = struct {
 
 /// Read affine precision from stored grids, including sliced MLA/embedding tensors.
 /// Supported grids are BF16 scales and biases at group size 128.
-pub fn storedAffineBits(w: Arr, scales: Arr, biases: Arr) !c_int {
+fn storedAffineBits(w: Arr, scales: Arr, biases: Arr) !c_int {
     if (w.ctx == null or scales.ctx == null or biases.ctx == null or mlx.mlx_array_dtype(w) != .uint32 or
         mlx.mlx_array_dtype(scales) != .bfloat16 or mlx.mlx_array_dtype(biases) != .bfloat16) return error.InvalidAffine;
     const ws = mlx.getShape(w);

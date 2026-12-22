@@ -22,7 +22,7 @@ const model_weights = @import("model_weights.zig");
 const expert_quant = @import("expert_quant.zig");
 const tokenizer_mod = @import("text/tokenizer.zig");
 const chat_mod = @import("chat.zig");
-const vision_mod = @import("vision.zig");
+const vision_mod = @import("media_types.zig");
 const prefix_cache_mod = @import("prefix_cache.zig");
 const tokenize_cache_mod = @import("text/tokenize_cache.zig");
 const token_mask_mod = @import("text/token_mask.zig");
@@ -31,10 +31,11 @@ const model_discovery = @import("model_discovery.zig");
 const FolderId = @import("folder_identity.zig").FolderId;
 const model_settings = @import("model_settings.zig");
 const io_util = @import("io_util.zig");
+const err_name = @import("err_name.zig");
 const generate_mod = @import("generate.zig");
 const log = @import("log.zig");
 const pack_state = @import("pack_state.zig");
-const pack_update = @import("pack_update.zig");
+const runtime_state = @import("runtime_state.zig");
 const residency_policy = @import("billing/residency.zig");
 const fast_model_mod = @import("fast_model.zig");
 
@@ -72,7 +73,9 @@ pub fn defaultFastModelEstimateBytes(entry: *const LoadedModel, kv_reserve_bytes
 }
 
 /// Bumped every time a model becomes `.ready`; readers compare against the value they last acted on.
-pub var load_generation = std.atomic.Value(u64).init(0);
+pub inline fn loadGeneration() *std.atomic.Value(u64) {
+    return &runtime_state.shared().model_load_generation;
+}
 
 const arch_handle = @import("arch/handle.zig");
 const Weights = model_weights.Weights;
@@ -80,8 +83,6 @@ pub const ModelConfig = model_mod.ModelConfig;
 pub const Tokenizer = tokenizer_mod.Tokenizer;
 pub const ChatConfig = chat_mod.ChatConfig;
 const VisionEncoder = vision_mod.VisionEncoder;
-const dflash_mod = @import("dflash.zig");
-const DflashModel = dflash_mod.DflashModel;
 const mtp_mod = @import("mtp.zig");
 const HotPrefixCache = prefix_cache_mod.HotPrefixCache;
 const TokenizeCache = tokenize_cache_mod.TokenizeCache;
@@ -302,10 +303,7 @@ pub const LoadedModel = struct {
     /// across model families.
     chat_config: ?*ChatConfig,
     vision_encoder: ?*VisionEncoder,
-    /// DFlash block-drafter sidecar (`drafter_path`/`drafter_block_size` describe it).
-    dflash: ?*DflashModel = null,
-    /// Echoed in `/v1/models` so the Swift app can show the drafter checkpoint
-    /// path; empty when no drafter is loaded. Allocator-owned dupe.
+    /// Echoed in `/v1/models`; empty when no external drafter path is attached. Allocator-owned dupe if non-empty.
     drafter_path: []const u8,
     drafter_block_size: u32,
     /// The model's MTP head, when it has one: a Qwen sidecar / in-checkpoint
@@ -458,16 +456,8 @@ pub const LoadedModel = struct {
     pub fn deinit(self: *LoadedModel) void {
         self.hot_gauge.reset(self.allocator);
         if (self.mtp) |h| {
-            // Only MiMo's heads are a separately allocated object; an
-            // in-trunk head would be owned by the Trunk and freed with
-            // it — destroying it here would double-free the whole model.
             h.destroyHead(self.allocator);
             self.mtp = null;
-        }
-        if (self.dflash) |d| {
-            d.deinit();
-            self.allocator.destroy(d);
-            self.dflash = null;
         }
         if (self.vision_encoder) |v| {
             v.deinit();
@@ -574,16 +564,8 @@ pub const LoadedModel = struct {
         // Nobody holds a model that unloads, so no bill reads its gauge meanwhile.
         self.hot_gauge.reset(self.allocator);
         if (self.mtp) |h| {
-            // Only MiMo's heads are a separately allocated object; an
-            // in-trunk head would be owned by the Trunk and freed with
-            // it — destroying it here would double-free the whole model.
             h.destroyHead(self.allocator);
             self.mtp = null;
-        }
-        if (self.dflash) |d| {
-            d.deinit();
-            self.allocator.destroy(d);
-            self.dflash = null;
         }
         if (self.vision_encoder) |v| {
             v.deinit();
@@ -692,6 +674,7 @@ pub const PreservedLoadError = error{
     PrefillChunkSettingRefused,
     GlmKvQuantUnsupported,
     ArchitectureUnsupported,
+    CoolerRequired,
     ModelFormatUnsupported,
     ExpertCacheDoesNotFit,
     ExpertStreamingRequired,
@@ -769,6 +752,12 @@ pub const FailureName = struct {
     buf: [128]u8 = undefined,
     len: usize = 0,
 
+    pub fn of(name: []const u8) FailureName {
+        var f: FailureName = .{};
+        f.set(name);
+        return f;
+    }
+
     pub fn set(self: *FailureName, name: ?[]const u8) void {
         const n = name orelse return;
         self.len = @min(n.len, self.buf.len);
@@ -799,6 +788,9 @@ pub const LoadAttempt = struct {
     /// Marked `.evicting` by this attempt; once the inference thread takes the load they are its to free.
     victims: []const *LoadedModel = &.{},
     outcome: Outcome = .pending,
+    /// Captured error name from the failing thread (via `err_name.format(err)`) so cross-thread
+    /// handoffs preserve unmapped cross-unit error names even when `err == error.EngineFailed`.
+    failed_name: FailureName = .{},
     /// The caller keeps the claim's reference past `end`: the model it loaded is ready.
     kept: bool = false,
 
@@ -814,16 +806,25 @@ pub const LoadAttempt = struct {
 
         pub fn errorName(self: Outcome) ?[]const u8 {
             return switch (self) {
-                .failed => |err| @errorName(err),
+                .failed => |err| err_name.format(err),
                 .pending, .ok, .shutdown => null,
             };
         }
     };
 
+    pub fn recordFailed(self: *LoadAttempt, err: anyerror, captured_name: ?[]const u8) void {
+        self.outcome = .{ .failed = err };
+        self.failed_name.set(captured_name orelse err_name.format(err));
+    }
+
+    pub fn isRefusalName(name: []const u8) bool {
+        for (refusals) |n| if (std.mem.eql(u8, n, name)) return true;
+        return false;
+    }
+
     /// A refusal a setting or the memory limit decides (`refusals`): not stored, so the next load re-reads the settings.
     pub fn isRefusal(err: anyerror) bool {
-        for (refusals) |n| if (std.mem.eql(u8, n, @errorName(err))) return true;
-        return false;
+        return isRefusalName(err_name.format(err));
     }
 
     /// Claims the entry, the caller holding `mutex`. An explicit retry's stored failure is kept until `posted`.
@@ -867,11 +868,12 @@ pub const LoadAttempt = struct {
             // Stored only when nothing it read has changed since: no setting saved, no other load of the entry (for a
             // files read, which claims nothing), no shutdown asked. Unclaimed, there is nothing to set back.
             .failed => |err| {
+                const ename = self.failed_name.get() orelse err_name.format(err);
                 // Unclaimed, the entry must also be at rest: a claim held now is another load's.
                 const at_rest = self.claimed or entry.state == .unloaded or entry.state == .error_state;
-                const store = !isRefusal(err) and entry.settings_gen == self.settings_gen and entry.claim_gen == self.claim_gen and
+                const store = !isRefusalName(ename) and entry.settings_gen == self.settings_gen and entry.claim_gen == self.claim_gen and
                     at_rest and !reg.shutting_down.load(.acquire);
-                if (store) reg.markErrorLocked(entry, @errorName(err)) else if (self.claimed) reg.markUnloadedLocked(entry);
+                if (store) reg.markErrorLocked(entry, ename) else if (self.claimed) reg.markUnloadedLocked(entry);
             },
         }
         if (self.kept_name) |n| reg.allocator.free(n);
@@ -1009,6 +1011,12 @@ pub const ModelRegistry = struct {
     /// so repeated polls stay silent until residency changes or a different fast model is configured.
     fast_fallback_logged_token: std.atomic.Value(u64) = .init(0),
 
+    /// Rebinds `self.io` onto the caller compile unit's `std.Io.Threaded` vtable under `-Dunits=true`
+    /// so `host.o` and `engine.o` both see their own local I/O error IDs (`FileNotFound`, `NotDir`, ...).
+    inline fn localIo(self: *const ModelRegistry) std.Io {
+        return io_util.local(self.io);
+    }
+
     /// Create the registry. Takes ownership of `discovery` (if non-null)
     /// and pre-populates entries from it.
     ///
@@ -1055,7 +1063,7 @@ pub const ModelRegistry = struct {
                 const disk: DiskPresence = if (m.has_dir)
                     .{ .exists = true, .has_config = m.has_config, .has_safetensors = m.has_safetensors }
                 else
-                    probeDiskPresence(self.io, m.path);
+                    probeDiskPresence(self.localIo(), m.path);
                 const stub = try self.registerStubAt(m.id, m.path, m.folder, m.bytes_on_disk, m.model_type, m.streaming_index_complete, disk);
                 stub.bytes_linked = m.bytes_linked;
                 stub.bytes_total = m.bytes_total;
@@ -1120,8 +1128,8 @@ pub const ModelRegistry = struct {
     }
 
     pub fn registerStubWithMeta(self: *ModelRegistry, id: []const u8, path: []const u8, bytes_on_disk: ?u64, arch_hint: []const u8, streaming_index_complete: bool) !*LoadedModel {
-        const folder = FolderId.of(self.io, path) catch return error.InvalidModelPath;
-        const disk = probeDiskPresence(self.io, path);
+        const folder = FolderId.of(self.localIo(), path) catch return error.InvalidModelPath;
+        const disk = probeDiskPresence(self.localIo(), path);
         return self.registerStubAt(id, path, folder, bytes_on_disk, arch_hint, streaming_index_complete, disk);
     }
 
@@ -1225,10 +1233,10 @@ pub const ModelRegistry = struct {
     /// uses `alias`.
     pub fn registerLaunchFolderWithAlias(self: *ModelRegistry, model_dir: []const u8, alias: ?[]const u8) !*LoadedModel {
         if (alias) |target| if (target.len == 0) return error.InvalidAlias;
-        const folder = FolderId.of(self.io, model_dir) catch return error.InvalidModelPath;
-        const disk = probeDiskPresence(self.io, model_dir);
-        self.mutex.lockUncancelable(self.io);
-        defer self.mutex.unlock(self.io);
+        const folder = FolderId.of(self.localIo(), model_dir) catch return error.InvalidModelPath;
+        const disk = probeDiskPresence(self.localIo(), model_dir);
+        self.mutex.lockUncancelable(self.localIo());
+        defer self.mutex.unlock(self.localIo());
         if (self.peekByPathLocked(&folder)) |existing| {
             const target = alias orelse return existing;
             if (std.mem.eql(u8, existing.id, target)) return existing;
@@ -1278,8 +1286,8 @@ pub const ModelRegistry = struct {
     /// single-threaded boot callers, `/v1/load-model` `"default": true`
     /// re-points this from conn threads while others read it.
     pub fn setDefault(self: *ModelRegistry, id: []const u8) !void {
-        self.mutex.lockUncancelable(self.io);
-        defer self.mutex.unlock(self.io);
+        self.mutex.lockUncancelable(self.localIo());
+        defer self.mutex.unlock(self.localIo());
         const entry = self.entries.get(id) orelse return error.UnknownModelId;
         self.default_id = entry.id;
         self.default_source = .explicit;
@@ -1289,13 +1297,13 @@ pub const ModelRegistry = struct {
     /// folder's, whatever its name. Same read-only contract as `peek`; a request path and a discovery entry's
     /// `org/name` id meet only here.
     pub fn peekByPath(self: *ModelRegistry, path: []const u8) ?*LoadedModel {
-        const folder = FolderId.of(self.io, path) catch return null;
+        const folder = FolderId.of(self.localIo(), path) catch return null;
         return self.peekByFolder(&folder);
     }
 
     pub fn peekByFolder(self: *ModelRegistry, folder: *const FolderId) ?*LoadedModel {
-        self.mutex.lockUncancelable(self.io);
-        defer self.mutex.unlock(self.io);
+        self.mutex.lockUncancelable(self.localIo());
+        defer self.mutex.unlock(self.localIo());
         return self.peekByPathLocked(folder);
     }
 
@@ -1304,7 +1312,7 @@ pub const ModelRegistry = struct {
     pub fn peekByPathLocked(self: *ModelRegistry, folder: *const FolderId) ?*LoadedModel {
         var it = self.entries.valueIterator();
         while (it.next()) |entry_ptr| {
-            const now = entry_ptr.*.folderNow(self.io) catch continue;
+            const now = entry_ptr.*.folderNow(self.localIo()) catch continue;
             if (now.eql(folder)) return entry_ptr.*;
         }
         return null;
@@ -1334,7 +1342,7 @@ pub const ModelRegistry = struct {
             self.refreshFolderFacts(path);
             return added;
         }
-        _ = self.registerByPath(self.io, path) catch return added;
+        _ = self.registerByPath(self.localIo(), path) catch return added;
         return added + 1;
     }
 
@@ -1342,20 +1350,20 @@ pub const ModelRegistry = struct {
     /// list when the folder is no model discovery lists.
     fn refreshFolderFacts(self: *ModelRegistry, path: []const u8) void {
         const e = self.peekByPath(path) orelse return;
-        self.mutex.lockUncancelable(self.io);
+        self.mutex.lockUncancelable(self.localIo());
         const read = self.beginReadLocked();
         const at = e.path;
         const had_st = e.had_safetensors;
         const copy = self.allocator.dupe(u8, at) catch {
-            self.mutex.unlock(self.io);
+            self.mutex.unlock(self.localIo());
             return;
         };
-        self.mutex.unlock(self.io);
+        self.mutex.unlock(self.localIo());
         defer self.allocator.free(copy);
         const verdict = self.probeVerdict(copy, had_st);
-        const folder = FolderId.of(self.io, copy) catch FolderId.unset;
-        self.mutex.lockUncancelable(self.io);
-        defer self.mutex.unlock(self.io);
+        const folder = FolderId.of(self.localIo(), copy) catch FolderId.unset;
+        self.mutex.lockUncancelable(self.localIo());
+        defer self.mutex.unlock(self.localIo());
         switch (verdict) {
             .facts => |probed| self.applyProbedLocked(e, at, read, probed) catch |err|
                 log.warn("[registry] {s}: facts not refreshed: {s}\n", .{ e.id, @errorName(err) }),
@@ -1400,19 +1408,19 @@ pub const ModelRegistry = struct {
 
     /// Reads the folder at `path`, which the caller owns (never the mutex held: a streaming pack's index opens stores).
     fn probeVerdict(self: *ModelRegistry, path: []const u8, had_safetensors: bool) Verdict {
-        const probe = model_discovery.probeModelDir(self.io, self.allocator, path) catch |err| switch (err) {
+        const probe = model_discovery.probeModelDir(self.localIo(), self.allocator, path) catch |err| switch (err) {
             error.ModelDirNotFound, error.UnsupportedArch, error.UnsupportedQuantMode => return if (self.pullWritesAt(path)) .unknown else .not_listable,
             else => return .unknown,
         };
         if (had_safetensors and probe.bytes_on_disk == null) {
-            const disk = probeDiskPresence(self.io, path);
+            const disk = probeDiskPresence(self.localIo(), path);
             if (disk.indeterminate) return .unknown;
             if (!disk.has_safetensors) {
                 return if (self.pullWritesAt(path)) .unknown else .not_listable;
             }
         }
         const streaming = expert_quant.isExpertStreamingArch(probe.model_type) and
-            model_discovery.streamingIndexComplete(self.io, self.allocator, path) != null;
+            model_discovery.streamingIndexComplete(self.localIo(), self.allocator, path) != null;
         return .{ .facts = .{ .model_type = probe.model_type, .bytes_on_disk = probe.bytes_on_disk, .bytes_linked = probe.bytes_linked, .bytes_total = probe.bytes_total, .streaming_index_complete = streaming } };
     }
 
@@ -1423,12 +1431,12 @@ pub const ModelRegistry = struct {
 
     fn hasActiveDownloadFolder(self: *const ModelRegistry, folder: *const FolderId) bool {
         const gate = self.active_download_gate orelse return false;
-        return gate(self.io, folder);
+        return gate(self.localIo(), folder);
     }
 
     fn hasActiveDownloadAt(self: *const ModelRegistry, path: []const u8) bool {
         if (self.active_download_gate == null) return false;
-        const folder = FolderId.of(self.io, path) catch return self.hasAnyActiveDownload();
+        const folder = FolderId.of(self.localIo(), path) catch return self.hasAnyActiveDownload();
         return self.hasActiveDownloadFolder(&folder);
     }
 
@@ -1436,7 +1444,7 @@ pub const ModelRegistry = struct {
     /// currently writing `path` (so a half-written `config.json` must not drop the entry). Never calls
     /// `load_gate` / `pack_state.of`, which rejects trashed/missing/incomplete folders.
     fn pullWritesAt(self: *ModelRegistry, path: []const u8) bool {
-        return self.hasActiveDownloadAt(path) or pack_state.isPulling(self.io, path);
+        return self.hasActiveDownloadAt(path) or pack_state.isPulling(self.localIo(), path);
     }
 
     /// Whether a `not_listable` verdict read from the path string `at`, as of read `read`, still stands for `e`: it is
@@ -1488,12 +1496,12 @@ pub const ModelRegistry = struct {
     pub fn rescanWithSettingsAndHf(self: *ModelRegistry, settings_path: []const u8, hf_root_override: ?[]const u8) !Rescanned {
         const boot_roots = if (self.discovery) |d| d.roots else &.{};
         // The settings file's models directory joins the boot roots, so a changed one is found without a restart.
-        var file = model_settings.load(self.allocator, self.io, settings_path);
+        var file = model_settings.load(self.allocator, self.localIo(), settings_path);
         defer file.deinit();
         const srv = model_settings.server(&file);
         var with_file: [9][]const u8 = undefined;
-        const roots = rootsWithFileDir(&with_file, boot_roots, model_settings.launch_locks.models_dir.set, srv.models_dir);
-        const hf_on = model_settings.hfCache(model_settings.launch_locks.hf_cache.set, srv.hf_cache).value;
+        const roots = rootsWithFileDir(&with_file, boot_roots, model_settings.shared().launch_locks.models_dir.set, srv.models_dir);
+        const hf_on = model_settings.hfCache(model_settings.shared().launch_locks.hf_cache.set, srv.hf_cache).value;
         const hf_root_owned: ?[]u8 = if (hf_on and hf_root_override == null)
             model_discovery.hfHubCacheRoot(self.allocator) catch null
         else
@@ -1501,11 +1509,11 @@ pub const ModelRegistry = struct {
         defer if (hf_root_owned) |p| self.allocator.free(p);
         const hf_root: ?[]const u8 = if (hf_on) (hf_root_override orelse hf_root_owned) else null;
         const read = blk: {
-            self.mutex.lockUncancelable(self.io);
-            defer self.mutex.unlock(self.io);
+            self.mutex.lockUncancelable(self.localIo());
+            defer self.mutex.unlock(self.localIo());
             break :blk self.beginReadLocked();
         };
-        var found: ?model_discovery.DiscoveryResult = if (roots.len == 0 and hf_root == null) null else try model_discovery.discoverModelsWithHf(self.io, self.allocator, roots, hf_root);
+        var found: ?model_discovery.DiscoveryResult = if (roots.len == 0 and hf_root == null) null else try model_discovery.discoverModelsWithHf(self.localIo(), self.allocator, roots, hf_root);
         defer if (found) |*f| f.deinit();
         const walked = if (found) |f| f.models else &.{};
         // The folders no walk found are read here too, outside the mutex and under the walk's number, and reconcile
@@ -1516,8 +1524,8 @@ pub const ModelRegistry = struct {
             candidates.deinit(self.allocator);
         }
         {
-            self.mutex.lockUncancelable(self.io);
-            defer self.mutex.unlock(self.io);
+            self.mutex.lockUncancelable(self.localIo());
+            defer self.mutex.unlock(self.localIo());
             try self.collectUnlistedLocked(walked, &candidates);
         }
         for (candidates.items) |*c| {
@@ -1525,11 +1533,11 @@ pub const ModelRegistry = struct {
             // the walk already found a superseding copy of the same id (a `models_dir` pack or a newer HF snapshot).
             c.verdict = if (c.from_hf_cache and (!hf_on or c.superseded)) .not_listable else self.probeVerdict(c.copy, c.had_safetensors);
             if (c.verdict == .not_listable) {
-                c.folder = FolderId.of(self.io, c.copy) catch .unset;
+                c.folder = FolderId.of(self.localIo(), c.copy) catch .unset;
             }
         }
-        self.mutex.lockUncancelable(self.io);
-        defer self.mutex.unlock(self.io);
+        self.mutex.lockUncancelable(self.localIo());
+        defer self.mutex.unlock(self.localIo());
         return (try self.applyWalkLocked(read, walked, candidates.items)) orelse .{};
     }
 
@@ -1550,7 +1558,7 @@ pub const ModelRegistry = struct {
         entries: while (it.next()) |entry_ptr| {
             const e = entry_ptr.*;
             if (!unheldLocked(e)) continue;
-            if (e.folderNow(self.io)) |now| {
+            if (e.folderNow(self.localIo())) |now| {
                 for (found) |m| if (m.folder.eql(&now)) continue :entries;
             } else |_| {}
             const copy = try self.allocator.dupe(u8, e.path);
@@ -1621,7 +1629,7 @@ pub const ModelRegistry = struct {
         for (candidates) |c| {
             if (c.verdict != .not_listable or !self.mayRetireLocked(c.entry, c.at, read)) continue;
             const busy = if (c.folder.len > 0) self.hasActiveDownloadFolder(&c.folder) else blk: {
-                const f = FolderId.of(self.io, c.at) catch break :blk self.hasAnyActiveDownload();
+                const f = FolderId.of(self.localIo(), c.at) catch break :blk self.hasAnyActiveDownload();
                 break :blk self.hasActiveDownloadFolder(&f);
             };
             if (busy) continue;
@@ -1635,7 +1643,7 @@ pub const ModelRegistry = struct {
         while (it.next()) |entry_ptr| {
             const e = entry_ptr.*;
             if (std.mem.indexOfScalar(*LoadedModel, gone.items[0..dropped], e) != null) continue;
-            try seen.append(self.allocator, .{ .e = e, .folder = e.folderNow(self.io) catch continue });
+            try seen.append(self.allocator, .{ .e = e, .folder = e.folderNow(self.localIo()) catch continue });
         }
         // Held entries first, then by id: the copy that stays does not depend on the map's order.
         std.sort.pdq(Seen, seen.items, {}, struct {
@@ -1706,7 +1714,7 @@ pub const ModelRegistry = struct {
             }
         }
         e.releaseRetiredCpuState();
-        self.state_cond.broadcast(self.io);
+        self.state_cond.broadcast(self.localIo());
         log.info("[registry] {s}: its folder is gone, is no model discovery lists, or another entry holds it; dropped from the model list\n", .{e.id});
     }
 
@@ -1763,19 +1771,20 @@ pub const ModelRegistry = struct {
     };
 
     fn resolveWritableRoots(self: *ModelRegistry, allocator: std.mem.Allocator, settings_path: []const u8) WritableRoots {
+        const io = self.localIo();
         var out: WritableRoots = .{};
         const boot_roots = if (self.discovery) |d| d.roots else &.{};
-        var file = model_settings.load(self.allocator, self.io, settings_path);
+        var file = model_settings.load(self.allocator, io, settings_path);
         defer file.deinit();
         const srv = model_settings.server(&file);
         var with_file: [10][]const u8 = undefined;
-        var roots = rootsWithFileDir(with_file[0..9], boot_roots, model_settings.launch_locks.models_dir.set, srv.models_dir);
+        var roots = rootsWithFileDir(with_file[0..9], boot_roots, model_settings.shared().launch_locks.models_dir.set, srv.models_dir);
         var default_root_buf: [std.fs.max_path_bytes]u8 = undefined;
         if (std.c.getenv("HOME")) |h| {
             const home = std.mem.span(h);
             if (home.len > 0) {
-                out.home_fid = FolderId.of(self.io, home) catch null;
-                if (roots.len == 0 and !model_settings.launch_locks.models_dir.set) {
+                out.home_fid = FolderId.of(io, home) catch null;
+                if (roots.len == 0 and !model_settings.shared().launch_locks.models_dir.set) {
                     if (std.fmt.bufPrint(&default_root_buf, "{s}/.sushi/models", .{home})) |def_root| {
                         with_file[0] = def_root;
                         roots = with_file[0..1];
@@ -1786,19 +1795,19 @@ pub const ModelRegistry = struct {
         const hf_root_owned = model_discovery.hfHubCacheRoot(allocator) catch null;
         defer if (hf_root_owned) |p| allocator.free(p);
         if (hf_root_owned) |hf_root| {
-            if (std.Io.Dir.cwd().openDir(self.io, hf_root, .{})) |hd| {
+            if (std.Io.Dir.cwd().openDir(io, hf_root, .{})) |hd| {
                 var hdir = hd;
-                hdir.close(self.io);
-                out.hf_fid = FolderId.of(self.io, hf_root) catch null;
+                hdir.close(io);
+                out.hf_fid = FolderId.of(io, hf_root) catch null;
             } else |_| {}
         }
 
         // Only existing directories can serve as writable roots, and never `/`, `$HOME`, or the HF Hub cache.
         for (roots) |r| {
             if (r.len == 0 or !std.fs.path.isAbsolute(r)) continue;
-            var rd = std.Io.Dir.cwd().openDir(self.io, r, .{}) catch continue;
-            rd.close(self.io);
-            const rf = FolderId.of(self.io, r) catch continue;
+            var rd = std.Io.Dir.cwd().openDir(io, r, .{}) catch continue;
+            rd.close(io);
+            const rf = FolderId.of(io, r) catch continue;
             if (std.mem.eql(u8, rf.bytes(), "/")) continue;
             if (out.home_fid) |hf| if (rf.eql(&hf)) continue;
             if (out.hf_fid) |hcf| if (rf.eql(&hcf)) continue;
@@ -1825,6 +1834,7 @@ pub const ModelRegistry = struct {
     };
 
     fn validateDeletePath(self: *ModelRegistry, allocator: std.mem.Allocator, wr: *const WritableRoots, target_path: []const u8) DeleteError!ValidatedTarget {
+        const io = self.localIo();
         const clean_target = std.mem.trimEnd(u8, target_path, "/");
         if (clean_target.len == 0 or !std.fs.path.isAbsolute(clean_target)) return error.OutsideModelsDir;
         if (hasHfSnapshotSegment(clean_target)) return error.HfCacheReadOnly;
@@ -1838,11 +1848,11 @@ pub const ModelRegistry = struct {
         errdefer allocator.free(base_name);
 
         var missing_parent = false;
-        const canon_parent = std.Io.Dir.cwd().realPathFileAlloc(self.io, parent_path, allocator) catch |err| switch (err) {
+        const canon_parent = std.Io.Dir.cwd().realPathFileAlloc(io, parent_path, allocator) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             error.FileNotFound => blk: {
                 missing_parent = true;
-                const parent_fid = FolderId.of(self.io, parent_path) catch return error.OutsideModelsDir;
+                const parent_fid = FolderId.of(io, parent_path) catch return error.OutsideModelsDir;
                 break :blk try allocator.dupeSentinel(u8, parent_fid.bytes(), 0);
             },
             else => return error.OutsideModelsDir,
@@ -1852,13 +1862,13 @@ pub const ModelRegistry = struct {
         if (hasHfSnapshotSegment(canon_parent)) return error.HfCacheReadOnly;
         if (wr.hf_fid) |hcf| {
             const hf_slice = [_]FolderId{hcf};
-            if (matchAncestorRoot(self.io, canon_parent, &hf_slice) != null) return error.HfCacheReadOnly;
+            if (matchAncestorRoot(io, canon_parent, &hf_slice) != null) return error.HfCacheReadOnly;
         }
 
         if (missing_parent) {
             // The `<org>` parent was already trashed; verify containment via FolderId walk so we retire cleanly
             // instead of returning 403 OutsideModelsDir.
-            const parent_match = matchAncestorRoot(self.io, canon_parent, wr.slice()) orelse return error.OutsideModelsDir;
+            const parent_match = matchAncestorRoot(io, canon_parent, wr.slice()) orelse return error.OutsideModelsDir;
             if (parent_match.depth == 0) return error.OutsideModelsDir;
             return .{
                 .parent_dir = null,
@@ -1870,23 +1880,23 @@ pub const ModelRegistry = struct {
             };
         }
 
-        var parent_dir = std.Io.Dir.openDirAbsolute(self.io, canon_parent, .{}) catch return error.OutsideModelsDir;
-        errdefer parent_dir.close(self.io);
+        var parent_dir = std.Io.Dir.openDirAbsolute(io, canon_parent, .{}) catch return error.OutsideModelsDir;
+        errdefer parent_dir.close(io);
 
         // Stat without following symlinks so a symlinked pack folder unlinks only the link itself.
-        const target_st: ?std.Io.File.Stat = parent_dir.statFile(self.io, base_name, .{ .follow_symlinks = false }) catch |err| switch (err) {
+        const target_st: ?std.Io.File.Stat = parent_dir.statFile(io, base_name, .{ .follow_symlinks = false }) catch |err| switch (err) {
             error.FileNotFound => null,
             else => return error.DeleteFailed,
         };
         const is_symlink = if (target_st) |st| st.kind == .sym_link else false;
 
         // Verify `canon_parent` lives inside (or equals) an active writable models root.
-        const parent_match = matchAncestorRoot(self.io, canon_parent, wr.slice()) orelse return error.OutsideModelsDir;
+        const parent_match = matchAncestorRoot(io, canon_parent, wr.slice()) orelse return error.OutsideModelsDir;
         var canon_target: ?[:0]u8 = null;
         errdefer if (canon_target) |ct| allocator.free(ct);
         if (target_st != null and !is_symlink) {
             // Resolve through the already-opened `parent_dir` fd so intermediate symlinks cannot diverge.
-            const ct = parent_dir.realPathFileAlloc(self.io, base_name, allocator) catch |err| switch (err) {
+            const ct = parent_dir.realPathFileAlloc(io, base_name, allocator) catch |err| switch (err) {
                 error.OutOfMemory => return error.OutOfMemory,
                 else => return error.OutsideModelsDir,
             };
@@ -1894,14 +1904,14 @@ pub const ModelRegistry = struct {
             if (hasHfSnapshotSegment(ct)) return error.HfCacheReadOnly;
             if (wr.hf_fid) |hcf| {
                 const hf_slice = [_]FolderId{hcf};
-                if (matchAncestorRoot(self.io, ct, &hf_slice) != null) return error.HfCacheReadOnly;
+                if (matchAncestorRoot(io, ct, &hf_slice) != null) return error.HfCacheReadOnly;
             }
             if (std.mem.eql(u8, ct, "/")) return error.OutsideModelsDir;
-            const target_fid = FolderId.of(self.io, ct) catch return error.OutsideModelsDir;
+            const target_fid = FolderId.of(io, ct) catch return error.OutsideModelsDir;
             if (wr.home_fid) |hf| if (target_fid.eql(&hf)) return error.OutsideModelsDir;
             for (wr.slice()) |rf| if (target_fid.eql(&rf)) return error.OutsideModelsDir;
             const target_parent = std.fs.path.dirname(ct) orelse return error.OutsideModelsDir;
-            _ = matchAncestorRoot(self.io, target_parent, wr.slice()) orelse return error.OutsideModelsDir;
+            _ = matchAncestorRoot(io, target_parent, wr.slice()) orelse return error.OutsideModelsDir;
         }
         return .{
             .parent_dir = parent_dir,
@@ -1922,10 +1932,11 @@ pub const ModelRegistry = struct {
     }
 
     pub fn validateDeleteTargetWithSettings(self: *ModelRegistry, allocator: std.mem.Allocator, settings_path: []const u8, id: []const u8) DeleteError!void {
+        const io = self.localIo();
         const wr = self.resolveWritableRoots(allocator, settings_path);
         const path_copy: []u8 = blk: {
-            self.mutex.lockUncancelable(self.io);
-            defer self.mutex.unlock(self.io);
+            self.mutex.lockUncancelable(io);
+            defer self.mutex.unlock(io);
             const e = self.peekLocked(id) orelse return error.UnknownModelId;
             if (e.from_hf_cache) return error.HfCacheReadOnly;
             if (e.deleting or e.state == .loading or e.state == .evicting or e.refcount.load(.acquire) > 0) {
@@ -1936,7 +1947,7 @@ pub const ModelRegistry = struct {
         defer allocator.free(path_copy);
         if (self.hasActiveDownloadAt(path_copy)) return error.DownloadInProgress;
         var validated = try self.validateDeletePath(allocator, &wr, path_copy);
-        validated.deinit(self.io, allocator);
+        validated.deinit(io, allocator);
     }
 
     /// Delete an unloaded model's folder from disk and retire its registry entry (`POST /v1/models/delete`).
@@ -1948,6 +1959,7 @@ pub const ModelRegistry = struct {
     }
 
     pub fn deleteModelWithSettings(self: *ModelRegistry, allocator: std.mem.Allocator, settings_path: []const u8, id: []const u8) DeleteError!DeleteResult {
+        const io = self.localIo();
         const wr = self.resolveWritableRoots(allocator, settings_path);
 
         // Snapshot target identity and verify it is unheld under the registry mutex.
@@ -1960,8 +1972,8 @@ pub const ModelRegistry = struct {
             freed_bytes: u64,
         };
         const snap: Snapshot = blk: {
-            self.mutex.lockUncancelable(self.io);
-            defer self.mutex.unlock(self.io);
+            self.mutex.lockUncancelable(io);
+            defer self.mutex.unlock(io);
             const e = self.peekLocked(id) orelse return error.UnknownModelId;
             if (e.from_hf_cache) return error.HfCacheReadOnly;
             if (!unheldLocked(e)) return error.ModelBusy;
@@ -1983,15 +1995,15 @@ pub const ModelRegistry = struct {
         if (self.hasActiveDownloadAt(snap.path_copy)) return error.DownloadInProgress;
 
         var validated = try self.validateDeletePath(allocator, &wr, snap.path_copy);
-        defer validated.deinit(self.io, allocator);
+        defer validated.deinit(io, allocator);
 
         // Atomically re-verify, reserve retirement capacity, and claim `deleting` under mutex BEFORE touching disk
         // so no load, rescan, download, or duplicate delete can race while `deleteTree` runs, and a disk error
         // rolls back `deleting` without silently dropping an intact entry.
-        const target_folder = FolderId.of(self.io, snap.path_copy) catch FolderId.unset;
+        const target_folder = FolderId.of(io, snap.path_copy) catch FolderId.unset;
         {
-            self.mutex.lockUncancelable(self.io);
-            defer self.mutex.unlock(self.io);
+            self.mutex.lockUncancelable(io);
+            defer self.mutex.unlock(io);
             if (!self.listsLocked(snap.entry) or snap.entry.path.ptr != snap.path_ptr or snap.entry.path.len != snap.path_len) {
                 return error.UnknownModelId;
             }
@@ -2006,26 +2018,26 @@ pub const ModelRegistry = struct {
         }
         var retired_ok = false;
         defer if (!retired_ok) {
-            self.mutex.lockUncancelable(self.io);
-            defer self.mutex.unlock(self.io);
+            self.mutex.lockUncancelable(io);
+            defer self.mutex.unlock(io);
             self.retired_reserved -= 1;
             snap.entry.deleting = false;
-            self.state_cond.broadcast(self.io);
+            self.state_cond.broadcast(io);
         };
 
         var actual_freed: u64 = 0;
         if (validated.target_st != null) {
             if (validated.parent_dir) |*parent_dir| {
-                const cur_st = parent_dir.statFile(self.io, validated.base_name, .{ .follow_symlinks = false }) catch |err| switch (err) {
+                const cur_st = parent_dir.statFile(io, validated.base_name, .{ .follow_symlinks = false }) catch |err| switch (err) {
                     error.FileNotFound => null,
                     else => return error.DeleteFailed,
                 };
                 if (cur_st) |st| {
                     if (st.kind == .sym_link) {
-                        parent_dir.deleteFile(self.io, validated.base_name) catch return error.DeleteFailed;
+                        parent_dir.deleteFile(io, validated.base_name) catch return error.DeleteFailed;
                         actual_freed = 0;
                     } else {
-                        parent_dir.deleteTree(self.io, validated.base_name) catch return error.DeleteFailed;
+                        parent_dir.deleteTree(io, validated.base_name) catch return error.DeleteFailed;
                         actual_freed = snap.freed_bytes;
                     }
                 }
@@ -2033,8 +2045,8 @@ pub const ModelRegistry = struct {
         }
 
         {
-            self.mutex.lockUncancelable(self.io);
-            defer self.mutex.unlock(self.io);
+            self.mutex.lockUncancelable(io);
+            defer self.mutex.unlock(io);
             self.retired_reserved -= 1;
             snap.entry.deleting = false;
             self.retireLockedAssumeCapacity(snap.entry);
@@ -2047,24 +2059,24 @@ pub const ModelRegistry = struct {
             if (std.fs.path.dirname(validated.canon_parent)) |grandparent| {
                 const org_name = std.fs.path.basename(validated.canon_parent);
                 if (org_name.len > 0) {
-                    if (std.Io.Dir.openDirAbsolute(self.io, grandparent, .{})) |gd| {
+                    if (std.Io.Dir.openDirAbsolute(io, grandparent, .{})) |gd| {
                         var gp_dir = gd;
-                        defer gp_dir.close(self.io);
-                        gp_dir.deleteDir(self.io, org_name) catch {};
+                        defer gp_dir.close(io);
+                        gp_dir.deleteDir(io, org_name) catch {};
                     } else |_| {}
                 }
             }
         }
 
         // Clean up any saved per-model override section in model-settings.json (best-effort).
-        _ = model_settings.removeModelSectionIfPresent(self.allocator, self.io, settings_path, snap.path_copy) catch {};
+        _ = model_settings.removeModelSectionIfPresent(self.allocator, io, settings_path, snap.path_copy) catch {};
         if (validated.canon_target) |ct| {
             if (!std.mem.eql(u8, ct, snap.path_copy)) {
-                _ = model_settings.removeModelSectionIfPresent(self.allocator, self.io, settings_path, ct) catch {};
+                _ = model_settings.removeModelSectionIfPresent(self.allocator, io, settings_path, ct) catch {};
             }
         }
 
-        model_discovery.clearStubMetaCache(self.io);
+        model_discovery.clearStubMetaCache(io);
         log.info("[registry] deleted model {s} from disk ({s}, {d} bytes)\n", .{ snap.id_copy, snap.path_copy, actual_freed });
         return .{ .id = snap.id_copy, .freed_bytes = actual_freed, .folder = target_folder };
     }
@@ -2083,20 +2095,21 @@ pub const ModelRegistry = struct {
     /// to one) is present, so moving either the pack folder or its model files to Trash is detected immediately.
     fn probeDiskPresence(io: std.Io, path: []const u8) DiskPresence {
         if (path.len == 0) return .{};
-        var dir = std.Io.Dir.cwd().openDir(io, path, .{ .iterate = true }) catch |err| switch (err) {
+        const local_io = io_util.local(io);
+        var dir = std.Io.Dir.cwd().openDir(local_io, path, .{ .iterate = true }) catch |err| switch (err) {
             error.FileNotFound, error.NotDir => return .{},
             else => return .{ .indeterminate = true },
         };
-        defer dir.close(io);
+        defer dir.close(local_io);
         var cfg_err = false;
         const has_cfg = blk: {
-            if (dir.statFile(io, "config.json", .{})) |st| {
+            if (dir.statFile(local_io, "config.json", .{})) |st| {
                 if (st.kind == .file) break :blk true;
             } else |err| switch (err) {
                 error.FileNotFound, error.NotDir => {},
                 else => cfg_err = true,
             }
-            if (dir.statFile(io, "params.json", .{})) |st| {
+            if (dir.statFile(local_io, "params.json", .{})) |st| {
                 if (st.kind == .file) break :blk true;
             } else |err| switch (err) {
                 error.FileNotFound, error.NotDir => {},
@@ -2108,13 +2121,13 @@ pub const ModelRegistry = struct {
         var st_err = false;
         var it = dir.iterate();
         while (true) {
-            const ent_opt = it.next(io) catch {
+            const ent_opt = it.next(local_io) catch {
                 st_err = true;
                 break;
             };
             const ent = ent_opt orelse break;
             if (!std.mem.endsWith(u8, ent.name, ".safetensors")) continue;
-            const st = dir.statFile(io, ent.name, .{}) catch |err| switch (err) {
+            const st = dir.statFile(local_io, ent.name, .{}) catch |err| switch (err) {
                 error.FileNotFound, error.NotDir => continue,
                 else => {
                     st_err = true;
@@ -2138,7 +2151,8 @@ pub const ModelRegistry = struct {
     /// Rate-limited to at most once per second unless `force` is true, and performs all filesystem I/O outside
     /// `self.mutex`. Never retires loaded/in-flight models, synthetic non-existent stubs, or folders with an active pull.
     pub fn pruneVanishedOnDisk(self: *ModelRegistry, force: bool) u32 {
-        const now_ms = io_util.nowMsMonotonic(self.io);
+        const io = self.localIo();
+        const now_ms = io_util.nowMsMonotonic(io);
         const Cand = struct {
             entry: *LoadedModel,
             at: []const u8,
@@ -2155,8 +2169,8 @@ pub const ModelRegistry = struct {
             cands.deinit(self.allocator);
         }
         const read: u64 = blk: {
-            self.mutex.lockUncancelable(self.io);
-            defer self.mutex.unlock(self.io);
+            self.mutex.lockUncancelable(io);
+            defer self.mutex.unlock(io);
             if (!force and self.last_prune_ms != 0 and now_ms - self.last_prune_ms < 1000) return 0;
             self.last_prune_ms = now_ms;
             const r = self.beginReadLocked();
@@ -2185,10 +2199,10 @@ pub const ModelRegistry = struct {
         var any_vanished = false;
         for (cands.items) |*c| {
             if (self.pullWritesAt(c.path_copy)) continue;
-            const disk = probeDiskPresence(self.io, c.path_copy);
+            const disk = probeDiskPresence(io, c.path_copy);
             if (disk.indeterminate) continue;
             if ((c.had_dir and !disk.exists) or (c.had_config and !disk.has_config) or (c.had_safetensors and !disk.has_safetensors)) {
-                c.folder = FolderId.of(self.io, c.path_copy) catch .unset;
+                c.folder = FolderId.of(io, c.path_copy) catch .unset;
                 c.vanished = true;
                 any_vanished = true;
             }
@@ -2197,8 +2211,8 @@ pub const ModelRegistry = struct {
 
         var removed: u32 = 0;
         {
-            self.mutex.lockUncancelable(self.io);
-            defer self.mutex.unlock(self.io);
+            self.mutex.lockUncancelable(io);
+            defer self.mutex.unlock(io);
             for (cands.items) |c| {
                 if (!c.vanished) continue;
                 if (!self.mayRetireLocked(c.entry, c.at, read)) continue;
@@ -2208,7 +2222,7 @@ pub const ModelRegistry = struct {
             }
             if (removed > 0) self.walk_applied = self.beginReadLocked();
         }
-        if (removed > 0) model_discovery.clearStubMetaCache(self.io);
+        if (removed > 0) model_discovery.clearStubMetaCache(io);
         return removed;
     }
 
@@ -2222,8 +2236,8 @@ pub const ModelRegistry = struct {
     /// `peekLocked` under one unbroken hold — see
     /// `LoadedModel.releaseRetainedCpuState`.
     pub fn peek(self: *ModelRegistry, id: []const u8) ?*LoadedModel {
-        self.mutex.lockUncancelable(self.io);
-        defer self.mutex.unlock(self.io);
+        self.mutex.lockUncancelable(self.localIo());
+        defer self.mutex.unlock(self.localIo());
         return self.peekLocked(id);
     }
 
@@ -2254,13 +2268,13 @@ pub const ModelRegistry = struct {
     /// Why `entry` cannot load now (`load_gate`), or null.
     pub fn loadBlocked(self: *const ModelRegistry, buf: []u8, entry: *const LoadedModel) ?[]const u8 {
         const gate = self.load_gate orelse return null;
-        const folder = entry.folderNow(self.io) catch return std.fmt.bufPrint(buf, "The folder of {s} is not a usable path", .{entry.id}) catch "The folder of this model is not a usable path";
-        return gate(self.io, buf, &folder);
+        const folder = entry.folderNow(self.localIo()) catch return std.fmt.bufPrint(buf, "The folder of {s} is not a usable path", .{entry.id}) catch "The folder of this model is not a usable path";
+        return gate(self.localIo(), buf, &folder);
     }
 
     pub fn resolveEntry(self: *ModelRegistry, id_or_empty: []const u8) !*LoadedModel {
-        self.mutex.lockUncancelable(self.io);
-        defer self.mutex.unlock(self.io);
+        self.mutex.lockUncancelable(self.localIo());
+        defer self.mutex.unlock(self.localIo());
         const id = if (id_or_empty.len == 0 or std.mem.eql(u8, id_or_empty, "sushi"))
             self.default_id
         else
@@ -2290,8 +2304,8 @@ pub const ModelRegistry = struct {
 
     /// `stored` (null: unread) receives the name of the stored failure a request is refused with, in the same hold.
     pub fn ensureLoadedNaming(self: *ModelRegistry, id_or_empty: []const u8, retry_failed: bool, stored: ?*FailureName) !*LoadedModel {
-        self.mutex.lockUncancelable(self.io);
-        defer self.mutex.unlock(self.io);
+        self.mutex.lockUncancelable(self.localIo());
+        defer self.mutex.unlock(self.localIo());
 
         const id = if (id_or_empty.len == 0 or std.mem.eql(u8, id_or_empty, "sushi"))
             self.default_id
@@ -2341,7 +2355,7 @@ pub const ModelRegistry = struct {
         entry.claim_gen +%= 1;
         _ = entry.refcount.fetchAdd(1, .acq_rel);
         entry.memory_context_refusal = null;
-        self.state_cond.broadcast(self.io);
+        self.state_cond.broadcast(self.localIo());
         return true;
     }
 
@@ -2350,8 +2364,8 @@ pub const ModelRegistry = struct {
     /// another model's eviction gate. The caller holds the claim's reference until its boot is done. A folder the load
     /// gate refuses is never claimed (`error.PackDownloading`), as with any other load.
     pub fn claimStartupLoad(self: *ModelRegistry, entry: *LoadedModel, estimated: u64) error{PackDownloading}!bool {
-        self.mutex.lockUncancelable(self.io);
-        defer self.mutex.unlock(self.io);
+        self.mutex.lockUncancelable(self.localIo());
+        defer self.mutex.unlock(self.localIo());
         var why: [512]u8 = undefined;
         if (self.loadBlocked(&why, entry) != null) return error.PackDownloading;
         if (!self.tryBeginLoadLocked(entry)) return false;
@@ -2371,7 +2385,7 @@ pub const ModelRegistry = struct {
         entry.bytes_resident = 0;
         if (entry.error_name) |old| self.allocator.free(old);
         entry.error_name = null;
-        self.state_cond.broadcast(self.io);
+        self.state_cond.broadcast(self.localIo());
     }
 
     /// A claim that never reached the inference thread gives its entry back to the failure it kept, `name` (owned)
@@ -2380,7 +2394,7 @@ pub const ModelRegistry = struct {
         self.releaseReservationLocked(entry);
         entry.error_name = name;
         entry.state = .error_state;
-        self.state_cond.broadcast(self.io);
+        self.state_cond.broadcast(self.localIo());
     }
 
     /// Phase D: begin evicting `entry`. Caller holds `mutex`. Subsequent
@@ -2390,7 +2404,7 @@ pub const ModelRegistry = struct {
     pub fn markEvictingLocked(self: *ModelRegistry, entry: *LoadedModel) void {
         std.debug.assert(entry.state == .ready);
         entry.state = .evicting;
-        self.state_cond.broadcast(self.io);
+        self.state_cond.broadcast(self.localIo());
     }
 
     /// Waits for the next state change, the caller holding `mutex`; `error.Shutdown` once a shutdown was asked, whose
@@ -2399,15 +2413,15 @@ pub const ModelRegistry = struct {
         if (self.shutting_down.load(.acquire)) return error.Shutdown;
         _ = self.state_waiters.fetchAdd(1, .acq_rel);
         defer _ = self.state_waiters.fetchSub(1, .acq_rel);
-        self.state_cond.waitUncancelable(self.io, &self.mutex);
+        self.state_cond.waitUncancelable(self.localIo(), &self.mutex);
     }
 
     /// From here every wait on an entry's state or on its readers ends with `error.Shutdown`; wakes those waiting now.
     pub fn beginShutdown(self: *ModelRegistry) void {
-        self.mutex.lockUncancelable(self.io);
-        defer self.mutex.unlock(self.io);
+        self.mutex.lockUncancelable(self.localIo());
+        defer self.mutex.unlock(self.localIo());
         self.shutting_down.store(true, .release);
-        self.state_cond.broadcast(self.io);
+        self.state_cond.broadcast(self.localIo());
     }
 
     /// Phase D: block until `entry.refcount == 0`. Caller holds `mutex`.
@@ -2415,7 +2429,7 @@ pub const ModelRegistry = struct {
     pub fn waitForRefcountZeroLocked(self: *ModelRegistry, entry: *LoadedModel) error{Shutdown}!void {
         while (entry.refcount.load(.acquire) != 0) {
             if (self.shutting_down.load(.acquire)) return error.Shutdown;
-            self.state_cond.waitUncancelable(self.io, &self.mutex);
+            self.state_cond.waitUncancelable(self.localIo(), &self.mutex);
         }
     }
 
@@ -2423,12 +2437,12 @@ pub const ModelRegistry = struct {
     pub fn waitForRefcountZeroWithinLocked(self: *ModelRegistry, entry: *LoadedModel, ms: i64) error{Shutdown}!bool {
         _ = self.state_waiters.fetchAdd(1, .acq_rel);
         defer _ = self.state_waiters.fetchSub(1, .acq_rel);
-        const deadline = io_util.nowMsMonotonic(self.io) + ms;
+        const deadline = io_util.nowMsMonotonic(self.localIo()) + ms;
         while (entry.refcount.load(.acquire) != 0) {
             if (self.shutting_down.load(.acquire)) return error.Shutdown;
-            const left = deadline - io_util.nowMsMonotonic(self.io);
+            const left = deadline - io_util.nowMsMonotonic(self.localIo());
             if (left <= 0) return false;
-            self.state_cond.waitTimeout(self.io, &self.mutex, .{ .duration = .{ .raw = .fromMilliseconds(left), .clock = .awake } }) catch {};
+            self.state_cond.waitTimeout(self.localIo(), &self.mutex, .{ .duration = .{ .raw = .fromMilliseconds(left), .clock = .awake } }) catch {};
         }
         return true;
     }
@@ -2450,7 +2464,7 @@ pub const ModelRegistry = struct {
         // A default whose model left no longer pins the alias: the next chat-capable load takes it, as on a headless
         // server, so a "sushi" request never loads the unloaded default beside the model the user loaded.
         if (std.mem.eql(u8, self.default_id, entry.id) and self.default_source == .explicit) self.default_source = .explicit_unloaded;
-        self.state_cond.broadcast(self.io);
+        self.state_cond.broadcast(self.localIo());
     }
 
     /// A load of another model than `entry` is in flight. Caller holds `mutex`.
@@ -2470,17 +2484,6 @@ pub const ModelRegistry = struct {
         return n;
     }
 
-    /// Whether a loaded model runs on MLX. Caller holds `mutex`.
-    pub fn anyOnMlxLocked(self: *const ModelRegistry) bool {
-        var it = self.entries.valueIterator();
-        while (@constCast(&it).next()) |entry_ptr| {
-            const entry = entry_ptr.*;
-            if (entry.state != .ready and entry.state != .evicting) continue;
-            if (!arch_handle.onEngine(entry.handle, entry.config)) return true;
-        }
-        return false;
-    }
-
     /// Phase D: subtract `bytes` from the resident accounting. Caller holds
     /// `mutex`. Used after `unloadResident()` to keep `current_resident_bytes`
     /// in sync with the actual GPU footprint.
@@ -2496,11 +2499,11 @@ pub const ModelRegistry = struct {
     /// the refcount and bumps `last_used_ns` so LRU picks an older entry
     /// over this one next. Wakes anyone waiting on eviction.
     pub fn release(self: *ModelRegistry, lm: *LoadedModel) void {
-        self.mutex.lockUncancelable(self.io);
-        defer self.mutex.unlock(self.io);
+        self.mutex.lockUncancelable(self.localIo());
+        defer self.mutex.unlock(self.localIo());
         self.lru_clock += 1;
         lm.last_used_ns = self.lru_clock;
-        lm.last_used_ms.store(io_util.nowMsMonotonic(self.io), .release);
+        lm.last_used_ms.store(io_util.nowMsMonotonic(self.localIo()), .release);
         self.releaseRefLocked(lm);
     }
 
@@ -2510,8 +2513,8 @@ pub const ModelRegistry = struct {
     /// forever and the sweep never fires. The refcount protocol is unchanged,
     /// so the pointer is still protected for as long as the caller holds it.
     pub fn releaseStatus(self: *ModelRegistry, lm: *LoadedModel) void {
-        self.mutex.lockUncancelable(self.io);
-        defer self.mutex.unlock(self.io);
+        self.mutex.lockUncancelable(self.localIo());
+        defer self.mutex.unlock(self.localIo());
         self.releaseRefLocked(lm);
     }
 
@@ -2520,7 +2523,7 @@ pub const ModelRegistry = struct {
         const prev = lm.refcount.fetchSub(1, .acq_rel);
         std.debug.assert(prev > 0);
         // Broadcast so an evictor waiting for refcount == 0 wakes.
-        if (prev == 1) self.state_cond.broadcast(self.io);
+        if (prev == 1) self.state_cond.broadcast(self.localIo());
     }
 
     /// Pick the least-recently-used `.ready` entry whose refcount is 0,
@@ -2692,12 +2695,12 @@ pub const ModelRegistry = struct {
     /// populated weights/transformer/etc on `entry`; this just updates
     /// the bookkeeping + state field.
     pub fn markReadyLocked(self: *ModelRegistry, entry: *LoadedModel, bytes_resident: u64) void {
-        _ = load_generation.fetchAdd(1, .monotonic);
+        _ = loadGeneration().fetchAdd(1, .monotonic);
         _ = self.residency_gen.fetchAdd(1, .monotonic);
         self.releaseReservationLocked(entry); // pending estimate → actual residency
         entry.bytes_resident = bytes_resident;
         entry.state = .ready;
-        pack_update.watch(entry.path);
+        runtime_state.watchPack(entry.path);
         entry.memory_context_refusal = null;
         entry.error_name = null;
         self.lru_clock += 1;
@@ -2705,7 +2708,7 @@ pub const ModelRegistry = struct {
         // A model loaded and never used still has an idle window: without this
         // it would carry last_used_ms == 0 and be evicted on the sweep's first
         // tick, undoing an explicit /v1/load-model the moment it finished.
-        entry.last_used_ms.store(io_util.nowMsMonotonic(self.io), .release);
+        entry.last_used_ms.store(io_util.nowMsMonotonic(self.localIo()), .release);
         self.current_resident_bytes += bytes_resident;
         const on_ledger = if (entry.config) |c| c.static_ledger != null else false;
         self.setEntryOffLedgerResidentLocked(entry, if (on_ledger) 0 else bytes_resident);
@@ -2723,7 +2726,7 @@ pub const ModelRegistry = struct {
             self.default_source = .promoted;
             log.info("[registry] default model -> {s} (latest chat-capable load on a headless server)\n", .{entry.id});
         }
-        self.state_cond.broadcast(self.io);
+        self.state_cond.broadcast(self.localIo());
     }
 
     /// Reserve `estimated` bytes against `reserved_bytes` for an entry that has
@@ -2763,7 +2766,7 @@ pub const ModelRegistry = struct {
     pub fn unmarkEvictingLocked(self: *ModelRegistry, entry: *LoadedModel) void {
         std.debug.assert(entry.state == .evicting);
         entry.state = .ready;
-        self.state_cond.broadcast(self.io);
+        self.state_cond.broadcast(self.localIo());
     }
 
     /// Effective static-bill ceiling under the auto cap (`mem_cap_binds_alone == false`).
@@ -3070,8 +3073,8 @@ pub const ModelRegistry = struct {
 
     /// Public thread-safe wrapper for `canFitBesideLoadedLocked`.
     pub fn canFitBesideLoaded(self: *ModelRegistry, id: []const u8, probe: FastModelProbe) bool {
-        self.mutex.lockUncancelable(self.io);
-        defer self.mutex.unlock(self.io);
+        self.mutex.lockUncancelable(self.localIo());
+        defer self.mutex.unlock(self.localIo());
         const entry = self.entries.get(id) orelse return false;
         const est = probe.estimate_bytes orelse defaultFastModelEstimateBytes(entry, probe.kv_reserve_bytes);
         return self.canFitBesideLoadedLocked(entry, est, probe.on_ledger);
@@ -3105,8 +3108,8 @@ pub const ModelRegistry = struct {
             };
         }
 
-        self.mutex.lockUncancelable(self.io);
-        defer self.mutex.unlock(self.io);
+        self.mutex.lockUncancelable(self.localIo());
+        defer self.mutex.unlock(self.localIo());
 
         const entry = self.entries.get(cfg.?) orelse return .{
             .configured = cfg,
@@ -3199,8 +3202,8 @@ pub const ModelRegistry = struct {
     /// Total bytes ready ledger donors (excluding `exclude_id`) can cede above their seal floors once parked state is
     /// flushed (`cedableAfterParked`). Caller must NOT hold `mutex`.
     pub fn cedableLedgerBytes(self: *ModelRegistry, exclude_id: []const u8) u64 {
-        self.mutex.lockUncancelable(self.io);
-        defer self.mutex.unlock(self.io);
+        self.mutex.lockUncancelable(self.localIo());
+        defer self.mutex.unlock(self.localIo());
         var total: u64 = 0;
         var it = self.entries.valueIterator();
         while (it.next()) |entry_ptr| {
@@ -3218,8 +3221,8 @@ pub const ModelRegistry = struct {
     /// then largest `cedable_now`, then LRU). Inference thread only (so returned `*LoadedModel` pointers remain
     /// `.ready` across the load).
     pub fn collectLedgerDonors(self: *ModelRegistry, exclude_id: []const u8, out: []*LoadedModel) []*LoadedModel {
-        self.mutex.lockUncancelable(self.io);
-        defer self.mutex.unlock(self.io);
+        self.mutex.lockUncancelable(self.localIo());
+        defer self.mutex.unlock(self.localIo());
         if (out.len == 0) return out[0..0];
         var snap: ActiveSnapshot = .{};
         snap.captureLocked(self, exclude_id) catch return out[0..0];
@@ -3244,8 +3247,8 @@ pub const ModelRegistry = struct {
     /// half survived the refactor, the second name did not.
     pub fn loadErrorFromName(name: ?[]const u8) (PreservedLoadError || error{LoadFailed}) {
         if (name) |n| {
-            inline for (comptime @typeInfo(PreservedLoadError).error_set.error_names.?) |err_name| {
-                if (std.mem.eql(u8, n, err_name)) return @field(PreservedLoadError, err_name);
+            inline for (comptime @typeInfo(PreservedLoadError).error_set.error_names.?) |ename| {
+                if (std.mem.eql(u8, n, ename)) return @field(PreservedLoadError, ename);
             }
             inline for (preserved_load_error_aliases) |alias| {
                 if (std.mem.eql(u8, n, alias.name)) return alias.err;
@@ -3264,22 +3267,22 @@ pub const ModelRegistry = struct {
         if (entry.error_name) |old| self.allocator.free(old);
         entry.error_name = self.allocator.dupe(u8, error_name) catch null;
         entry.state = .error_state;
-        self.state_cond.broadcast(self.io);
+        self.state_cond.broadcast(self.localIo());
     }
 
     /// A settings change that reaches loading invalidates the stored failure: the entry goes back to unloaded, so the next
     /// request loads again with the new settings. A loading model's coming failure is not stored either. The settings
     /// are keyed by folder, and a folder has one entry.
     pub fn forgetLoadFailure(self: *ModelRegistry, entry: *LoadedModel) void {
-        self.mutex.lockUncancelable(self.io);
-        defer self.mutex.unlock(self.io);
+        self.mutex.lockUncancelable(self.localIo());
+        defer self.mutex.unlock(self.localIo());
         self.forgetLoadFailureLocked(entry);
     }
 
     /// `forgetLoadFailure` for every model, after a server-wide setting changed.
     pub fn forgetLoadFailures(self: *ModelRegistry) void {
-        self.mutex.lockUncancelable(self.io);
-        defer self.mutex.unlock(self.io);
+        self.mutex.lockUncancelable(self.localIo());
+        defer self.mutex.unlock(self.localIo());
         var it = self.entries.valueIterator();
         while (it.next()) |entry| self.forgetLoadFailureLocked(entry.*);
     }
@@ -3291,8 +3294,8 @@ pub const ModelRegistry = struct {
 
     /// A load of `entry` by the calling request, taking the settings generation before it reads model-settings.json.
     pub fn beginAttempt(self: *ModelRegistry, entry: *LoadedModel) LoadAttempt {
-        self.mutex.lockUncancelable(self.io);
-        defer self.mutex.unlock(self.io);
+        self.mutex.lockUncancelable(self.localIo());
+        defer self.mutex.unlock(self.localIo());
         return .{ .registry = self, .entry = entry, .settings_gen = entry.settings_gen, .claim_gen = entry.claim_gen };
     }
 
@@ -3304,8 +3307,8 @@ pub const ModelRegistry = struct {
     /// under the lock, so caller must finish reading before any
     /// registry-mutating operation).
     pub fn snapshot(self: *ModelRegistry, result_alloc: std.mem.Allocator) ![]ModelStatus {
-        self.mutex.lockUncancelable(self.io);
-        defer self.mutex.unlock(self.io);
+        self.mutex.lockUncancelable(self.localIo());
+        defer self.mutex.unlock(self.localIo());
 
         const out = try result_alloc.alloc(ModelStatus, self.entries.count());
         var idx: usize = 0;
@@ -3342,16 +3345,17 @@ pub const ModelRegistry = struct {
 
 comptime {
     @setEvalBranchQuota(50_000);
-    for (@typeInfo(PreservedLoadError).error_set.error_names.?) |err_name| {
-        const want = @field(PreservedLoadError, err_name);
-        if (ModelRegistry.loadErrorFromName(err_name) != want) {
-            @compileError("PreservedLoadError '" ++ err_name ++ "' did not round-trip through loadErrorFromName");
+    err_name.assertKnown(PreservedLoadError);
+    for (@typeInfo(PreservedLoadError).error_set.error_names.?) |ename| {
+        const want = @field(PreservedLoadError, ename);
+        if (ModelRegistry.loadErrorFromName(ename) != want) {
+            @compileError("PreservedLoadError '" ++ ename ++ "' did not round-trip through loadErrorFromName");
         }
         const narrowed = asPreservedLoadError(want) orelse {
-            @compileError("PreservedLoadError '" ++ err_name ++ "' failed asPreservedLoadError narrowing");
+            @compileError("PreservedLoadError '" ++ ename ++ "' failed asPreservedLoadError narrowing");
         };
         if (narrowed != want) {
-            @compileError("PreservedLoadError '" ++ err_name ++ "' narrowed to wrong error");
+            @compileError("PreservedLoadError '" ++ ename ++ "' narrowed to wrong error");
         }
     }
     for (preserved_load_error_aliases) |alias| {

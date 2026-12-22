@@ -14,6 +14,7 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const expectError = @import("test_expect.zig").expectError;
+const shared_cell = @import("shared_cell.zig");
 
 pub const Level = enum {
     err,
@@ -30,18 +31,32 @@ pub const Level = enum {
     }
 };
 
-var current_level: Level = .info;
+const LogState = struct {
+    current_level: Level = .info,
+    sink_mutex: std.c.pthread_mutex_t = .{},
+    sink_fd: c_int = -1,
+    sink_bytes: u64 = 0,
+    sink_max_bytes: u64 = default_max_bytes,
+    sink_path_buf: [1024]u8 = @splat(0),
+    sink_path_len: usize = 0,
+    sink_active: bool = false,
+    clock_origin_ms: ?u64 = null,
+    sink_line_start: bool = true,
+    sink_scratch: [line_buf_len + 1024]u8 = @splat(0),
+    stderr_enabled: bool = !builtin.is_test,
+};
+pub const state_cell = shared_cell.Shared(LogState, "log_state", .{});
 
 pub fn setLevel(level: Level) void {
-    current_level = level;
+    state_cell.get().current_level = level;
 }
 
 pub fn getLevel() Level {
-    return current_level;
+    return state_cell.get().current_level;
 }
 
 pub fn isDebug() bool {
-    return @backingInt(current_level) >= @backingInt(Level.debug);
+    return @backingInt(state_cell.get().current_level) >= @backingInt(Level.debug);
 }
 
 // ── File sink ──
@@ -58,31 +73,13 @@ pub const default_max_bytes: u64 = 32 * 1024 * 1024;
 const line_buf_len = 16 * 1024;
 const truncation_marker = "…[sushi: log line truncated]\n";
 
-/// A pthread mutex, not `std.Io.Mutex`: locking the latter needs an `Io`
-/// handle, and log calls arrive from threads that don't carry one.
-var sink_mutex: std.c.pthread_mutex_t = .{};
-
-fn lockSink() void {
-    _ = std.c.pthread_mutex_lock(&sink_mutex);
+fn lockSink(st: *LogState) void {
+    _ = std.c.pthread_mutex_lock(&st.sink_mutex);
 }
-fn unlockSink() void {
-    _ = std.c.pthread_mutex_unlock(&sink_mutex);
+fn unlockSink(st: *LogState) void {
+    _ = std.c.pthread_mutex_unlock(&st.sink_mutex);
 }
 
-var sink_fd: c_int = -1;
-var sink_bytes: u64 = 0;
-var sink_max_bytes: u64 = default_max_bytes;
-var sink_path_buf: [1024]u8 = undefined;
-var sink_path_len: usize = 0;
-/// Read outside the mutex on every log call, so keep it atomic. When false the
-/// sink costs one relaxed load and nothing else.
-var sink_active: bool = false;
-/// The monotonic time the process's first sink opened: a file line's stamp counts from it, across reopens.
-var clock_origin_ms: ?u64 = null;
-/// Does the sink's next byte start a line? Under `sink_mutex`.
-var sink_line_start: bool = true;
-/// Scratch buffer for timestamp-prefixed writes; held under `sink_mutex` so `writeToSink` stays off the stack.
-var sink_scratch: [line_buf_len + 1024]u8 = undefined;
 var clock_ms_for_test: ?u64 = null;
 
 fn monotonicMs() u64 {
@@ -138,7 +135,8 @@ fn makeParentDirs(path: []const u8) void {
 /// warn — a failure here is never fatal to the server.
 pub fn openFile(path: []const u8, max_bytes: u64) !void {
     // Leave room for the rotated ".1" suffix and NUL terminator in `rotateLocked`'s 1024-byte stack buffer.
-    if (path.len == 0 or path.len > sink_path_buf.len - 3) return error.InvalidLogPath;
+    const st = state_cell.get();
+    if (path.len == 0 or path.len > st.sink_path_buf.len - 3) return error.InvalidLogPath;
 
     makeParentDirs(path);
 
@@ -149,134 +147,122 @@ pub fn openFile(path: []const u8, max_bytes: u64) !void {
     const fd = openAppend(@ptrCast(&path_z), false);
     if (fd < 0) return error.OpenLogFileFailed;
 
-    lockSink();
-    defer unlockSink();
-    if (sink_fd >= 0) _ = std.c.close(sink_fd);
-    sink_fd = fd;
-    if (clock_origin_ms == null) clock_origin_ms = monotonicMs();
-    sink_line_start = true;
-    sink_max_bytes = max_bytes;
+    lockSink(st);
+    defer unlockSink(st);
+    if (st.sink_fd >= 0) _ = std.c.close(st.sink_fd);
+    st.sink_fd = fd;
+    if (st.clock_origin_ms == null) st.clock_origin_ms = monotonicMs();
+    st.sink_line_start = true;
+    st.sink_max_bytes = max_bytes;
     // Start the rotation counter at the file's current size.
     const end = std.c.lseek(fd, 0, std.c.SEEK.END);
-    sink_bytes = if (end > 0) @intCast(end) else 0;
-    @memcpy(sink_path_buf[0..path.len], path);
-    sink_path_len = path.len;
-    @atomicStore(bool, &sink_active, true, .release);
+    st.sink_bytes = if (end > 0) @intCast(end) else 0;
+    @memcpy(st.sink_path_buf[0..path.len], path);
+    st.sink_path_len = path.len;
+    @atomicStore(bool, &st.sink_active, true, .release);
 }
 
 pub fn closeFile() void {
-    lockSink();
-    defer unlockSink();
-    @atomicStore(bool, &sink_active, false, .release);
-    if (sink_fd >= 0) _ = std.c.close(sink_fd);
-    sink_fd = -1;
-    sink_bytes = 0;
-    sink_path_len = 0;
+    const st = state_cell.get();
+    lockSink(st);
+    defer unlockSink(st);
+    @atomicStore(bool, &st.sink_active, false, .release);
+    if (st.sink_fd >= 0) _ = std.c.close(st.sink_fd);
+    st.sink_fd = -1;
+    st.sink_bytes = 0;
+    st.sink_path_len = 0;
 }
 
 /// Path of the live log file, or null when no sink is open.
 pub fn filePath() ?[]const u8 {
-    if (!@atomicLoad(bool, &sink_active, .acquire)) return null;
-    return sink_path_buf[0..sink_path_len];
+    const st = state_cell.get();
+    if (!@atomicLoad(bool, &st.sink_active, .acquire)) return null;
+    return st.sink_path_buf[0..st.sink_path_len];
 }
 
 /// Caller holds `sink_mutex`.
-fn rotateLocked() void {
+fn rotateLocked(st: *LogState) void {
     var live: [1024]u8 = undefined;
     var prev: [1024]u8 = undefined;
-    if (sink_path_len == 0 or sink_path_len > prev.len - 3) return;
-    @memcpy(live[0..sink_path_len], sink_path_buf[0..sink_path_len]);
-    live[sink_path_len] = 0;
-    @memcpy(prev[0..sink_path_len], sink_path_buf[0..sink_path_len]);
-    @memcpy(prev[sink_path_len..][0..2], ".1");
-    prev[sink_path_len + 2] = 0;
+    if (st.sink_path_len == 0 or st.sink_path_len > prev.len - 3) return;
+    @memcpy(live[0..st.sink_path_len], st.sink_path_buf[0..st.sink_path_len]);
+    live[st.sink_path_len] = 0;
+    @memcpy(prev[0..st.sink_path_len], st.sink_path_buf[0..st.sink_path_len]);
+    @memcpy(prev[st.sink_path_len..][0..2], ".1");
+    prev[st.sink_path_len + 2] = 0;
 
-    if (sink_fd >= 0) _ = std.c.close(sink_fd);
+    if (st.sink_fd >= 0) _ = std.c.close(st.sink_fd);
     _ = std.c.rename(@ptrCast(&live), @ptrCast(&prev));
-    sink_fd = openAppend(@ptrCast(&live), true);
-    sink_bytes = 0;
-    sink_line_start = true;
-    if (sink_fd < 0) @atomicStore(bool, &sink_active, false, .release);
+    st.sink_fd = openAppend(@ptrCast(&live), true);
+    st.sink_bytes = 0;
+    st.sink_line_start = true;
+    if (st.sink_fd < 0) @atomicStore(bool, &st.sink_active, false, .release);
 }
 
 /// Caller holds `sink_mutex`.
-fn appendLocked(bytes: []const u8) void {
-    if (sink_fd < 0) return;
-    if (shouldRotate(sink_bytes, bytes.len, sink_max_bytes)) rotateLocked();
-    if (sink_fd < 0) return;
+fn appendLocked(st: *LogState, bytes: []const u8) void {
+    if (st.sink_fd < 0) return;
+    if (shouldRotate(st.sink_bytes, bytes.len, st.sink_max_bytes)) rotateLocked(st);
+    if (st.sink_fd < 0) return;
 
     var off: usize = 0;
     while (off < bytes.len) {
-        const n = std.c.write(sink_fd, bytes.ptr + off, bytes.len - off);
+        const n = std.c.write(st.sink_fd, bytes.ptr + off, bytes.len - off);
         if (n <= 0) return; // ENOSPC / EIO: drop the line, never kill the server
         off += @intCast(n);
     }
-    sink_bytes += bytes.len;
+    st.sink_bytes += bytes.len;
 }
 
 /// Appends `bytes` to the file, each line led by `S.mmm `: the monotonic time since the sink's clock started. Only
 /// the file is stamped: stderr keeps a line as it was formatted, which tests and tools anchor on.
 fn writeToSink(bytes: []const u8) void {
     if (bytes.len == 0) return;
-    lockSink();
-    defer unlockSink();
-    if (sink_fd < 0) return;
-    const ms = monotonicMs() -| (clock_origin_ms orelse 0);
+    const st = state_cell.get();
+    lockSink(st);
+    defer unlockSink(st);
+    if (st.sink_fd < 0) return;
+    const ms = monotonicMs() -| (st.clock_origin_ms orelse 0);
     var stamp_buf: [32]u8 = undefined;
     const stamp = std.fmt.bufPrint(&stamp_buf, "{d}.{d:0>3} ", .{ ms / std.time.ms_per_s, ms % std.time.ms_per_s }) catch return;
     // Rotate before stamping so a fresh file after a partial line still starts with a timestamp.
     var needed: usize = bytes.len;
-    var at_start = sink_line_start;
+    var at_start = st.sink_line_start;
     for (bytes) |c| {
         if (at_start) needed += stamp.len;
         at_start = c == '\n';
     }
-    if (shouldRotate(sink_bytes, needed, sink_max_bytes)) rotateLocked();
-    if (sink_fd < 0) return;
+    if (shouldRotate(st.sink_bytes, needed, st.sink_max_bytes)) rotateLocked(st);
+    if (st.sink_fd < 0) return;
     // One `write(2)` for a call's lines, so another thread's line cannot land between them.
     var n: usize = 0;
     var rest = bytes;
     while (rest.len > 0) {
         const line = rest[0..if (std.mem.indexOfScalar(u8, rest, '\n')) |i| i + 1 else rest.len];
-        const lead = if (sink_line_start) stamp else "";
-        if (n + lead.len + line.len > sink_scratch.len) {
-            appendLocked(sink_scratch[0..n]);
+        const lead = if (st.sink_line_start) stamp else "";
+        if (n + lead.len + line.len > st.sink_scratch.len) {
+            appendLocked(st, st.sink_scratch[0..n]);
             n = 0;
         }
-        @memcpy(sink_scratch[n..][0..lead.len], lead);
-        @memcpy(sink_scratch[n + lead.len ..][0..line.len], line);
+        @memcpy(st.sink_scratch[n..][0..lead.len], lead);
+        @memcpy(st.sink_scratch[n + lead.len ..][0..line.len], line);
         n += lead.len + line.len;
-        sink_line_start = line[line.len - 1] == '\n';
+        st.sink_line_start = line[line.len - 1] == '\n';
         rest = rest[line.len..];
     }
-    if (n > 0) appendLocked(sink_scratch[0..n]);
+    if (n > 0) appendLocked(st, st.sink_scratch[0..n]);
 }
-
-/// Server builds log to stderr; TEST builds do not.
-///
-/// A unit test that exercises a logging code path (the tool-call parse layer
-/// alone emits hundreds of lines) sprays them into the suite's stderr, where
-/// they do two kinds of damage: they bury the one line that matters when a test
-/// actually fails, and Zig's build runner echoes any test stderr back tagged
-/// with a `failed command: …/test --listen=-` line — which READS AS A FAILURE
-/// even though the build exits 0 and every test passed. That false signal cost
-/// real debugging time on both sides of a genuine CI break (2026-07-14). Test
-/// failures themselves are unaffected: they surface through the test runner and
-/// through each test's own `std.debug.print`, neither of which goes through here.
-///
-/// Flip it locally (see the file-sink test) when a test must assert on logging.
-var stderr_enabled: bool = !builtin.is_test;
 
 /// Env-gated live-test harnesses (generation runs driven through the test
 /// binary) opt back into stderr logging: the phase/step lines ARE the
 /// harness's observable output, and a profile run without them is blind.
 pub fn enableStderr() void {
-    stderr_enabled = true;
+    state_cell.get().stderr_enabled = true;
 }
 
 /// A host process (the engine dylib) keeps its stderr: lines go to the log file only.
 pub fn disableStderr() void {
-    stderr_enabled = false;
+    state_cell.get().stderr_enabled = false;
 }
 
 const no_opt: u16 = std.math.maxInt(u16);
@@ -757,7 +743,8 @@ inline fn emit(comptime fmt: []const u8, args: anytype) void {
 
 /// Format once, fan out to stderr (as `std.debug.print` writes it) and (when open) the file.
 fn emitErased(print: *const fn (*std.Io.Writer, *const anyopaque) std.Io.Writer.Error!void, args: *const anyopaque) void {
-    if (stderr_enabled) {
+    const st = state_cell.get();
+    if (st.stderr_enabled) {
         const io = std.Options.debug_io;
         const prev = io.swapCancelProtection(.blocked);
         defer _ = io.swapCancelProtection(prev);
@@ -766,7 +753,7 @@ fn emitErased(print: *const fn (*std.Io.Writer, *const anyopaque) std.Io.Writer.
         defer std.debug.unlockStderr();
         print(&stderr.file_writer.interface, args) catch {};
     }
-    if (!@atomicLoad(bool, &sink_active, .acquire)) return;
+    if (!@atomicLoad(bool, &st.sink_active, .acquire)) return;
 
     var buf: [line_buf_len]u8 = undefined;
     // Format into everything but the marker's reserved tail, so an overlong
@@ -783,13 +770,13 @@ fn emitErased(print: *const fn (*std.Io.Writer, *const anyopaque) std.Io.Writer.
 }
 
 pub inline fn info(comptime fmt: []const u8, args: anytype) void {
-    if (@backingInt(current_level) >= @backingInt(Level.info)) {
+    if (@backingInt(state_cell.get().current_level) >= @backingInt(Level.info)) {
         emit(fmt, args);
     }
 }
 
 pub inline fn warn(comptime fmt: []const u8, args: anytype) void {
-    if (@backingInt(current_level) >= @backingInt(Level.warn)) {
+    if (@backingInt(state_cell.get().current_level) >= @backingInt(Level.warn)) {
         emit(fmt, args);
     }
 }
@@ -814,7 +801,8 @@ pub fn stderrIsTty() bool {
 /// plain unescaped text when stderr is not a TTY and always plain text in the log file sink.
 pub fn warnYellow(text: []const u8) void {
     if (!enabled(.warn)) return;
-    if (stderr_enabled) {
+    const st = state_cell.get();
+    if (st.stderr_enabled) {
         const io = std.Options.debug_io;
         const prev = io.swapCancelProtection(.blocked);
         defer _ = io.swapCancelProtection(prev);
@@ -827,7 +815,7 @@ pub fn warnYellow(text: []const u8) void {
         if (tty) stderr.file_writer.interface.writeAll(ANSI_RESET) catch {};
         stderr.file_writer.interface.writeAll("\n") catch {};
     }
-    if (!@atomicLoad(bool, &sink_active, .acquire)) return;
+    if (!@atomicLoad(bool, &st.sink_active, .acquire)) return;
     var buf: [line_buf_len]u8 = undefined;
     var w = std.Io.Writer.fixed(buf[0 .. buf.len - truncation_marker.len]);
     if (w.print("{s}\n", .{text})) |_| {
@@ -840,13 +828,13 @@ pub fn warnYellow(text: []const u8) void {
 }
 
 pub inline fn err(comptime fmt: []const u8, args: anytype) void {
-    if (@backingInt(current_level) >= @backingInt(Level.err)) {
+    if (@backingInt(state_cell.get().current_level) >= @backingInt(Level.err)) {
         emit(fmt, args);
     }
 }
 
 pub inline fn debug(comptime fmt: []const u8, args: anytype) void {
-    if (@backingInt(current_level) >= @backingInt(Level.debug)) {
+    if (@backingInt(state_cell.get().current_level) >= @backingInt(Level.debug)) {
         @branchHint(.unlikely);
         emit(fmt, args);
     }
@@ -854,7 +842,7 @@ pub inline fn debug(comptime fmt: []const u8, args: anytype) void {
 
 /// Would a line at `level` be written? Ask first when the arguments are costly to build.
 pub fn enabled(level: Level) bool {
-    return @backingInt(current_level) >= @backingInt(level);
+    return @backingInt(state_cell.get().current_level) >= @backingInt(level);
 }
 
 /// `info`/`debug`/`warn` with the level chosen at runtime.
@@ -914,14 +902,14 @@ test "Level ordering" {
 }
 
 test "setLevel changes current level" {
-    const original = current_level;
+    const original = getLevel();
     defer setLevel(original); // restore
 
     setLevel(.debug);
-    try testing.expectEqual(Level.debug, current_level);
+    try testing.expectEqual(Level.debug, getLevel());
     try testing.expect(isDebug());
     setLevel(.err);
-    try testing.expectEqual(Level.err, current_level);
+    try testing.expectEqual(Level.err, getLevel());
     try testing.expect(!isDebug());
 }
 
@@ -959,12 +947,12 @@ test "file sink: writes lines, honors level, survives reopen, rotates at the cap
         _ = std.c.unlink(path ++ ".1");
     }
 
-    const original = current_level;
+    const original = getLevel();
     defer setLevel(original);
     setLevel(.info);
-    const original_stderr = stderr_enabled;
-    stderr_enabled = false; // this test drives info/debug for real
-    defer stderr_enabled = original_stderr;
+    const original_stderr = state_cell.get().stderr_enabled;
+    state_cell.get().stderr_enabled = false; // this test drives info/debug for real
+    defer state_cell.get().stderr_enabled = original_stderr;
 
     // No sink yet -> nothing on disk, and filePath reports that.
     try testing.expect(filePath() == null);
@@ -1039,18 +1027,18 @@ test "file sink: each line starts with the time since the sink's clock started, 
         closeFile();
         _ = std.c.unlink(path);
     }
-    const original = current_level;
+    const original = getLevel();
     defer setLevel(original);
     setLevel(.info);
-    const original_stderr = stderr_enabled;
-    stderr_enabled = false;
-    defer stderr_enabled = original_stderr;
-    const original_origin = clock_origin_ms;
+    const original_stderr = state_cell.get().stderr_enabled;
+    state_cell.get().stderr_enabled = false;
+    defer state_cell.get().stderr_enabled = original_stderr;
+    const original_origin = state_cell.get().clock_origin_ms;
     defer {
         clock_ms_for_test = null;
-        clock_origin_ms = original_origin;
+        state_cell.get().clock_origin_ms = original_origin;
     }
-    clock_origin_ms = null;
+    state_cell.get().clock_origin_ms = null;
 
     clock_ms_for_test = 5_000;
     try openFile(path, 0);
@@ -1085,18 +1073,18 @@ test "file sink: rotation starts the fresh file with a timestamp and empty write
     const path = try std.fmt.bufPrint(&path_buf, "{s}/rot.log", .{dir});
     defer closeFile();
 
-    const original = current_level;
+    const original = getLevel();
     defer setLevel(original);
     setLevel(.info);
-    const original_stderr = stderr_enabled;
-    stderr_enabled = false;
-    defer stderr_enabled = original_stderr;
-    const original_origin = clock_origin_ms;
+    const original_stderr = state_cell.get().stderr_enabled;
+    state_cell.get().stderr_enabled = false;
+    defer state_cell.get().stderr_enabled = original_stderr;
+    const original_origin = state_cell.get().clock_origin_ms;
     defer {
         clock_ms_for_test = null;
-        clock_origin_ms = original_origin;
+        state_cell.get().clock_origin_ms = original_origin;
     }
-    clock_origin_ms = null;
+    state_cell.get().clock_origin_ms = null;
 
     clock_ms_for_test = 1_000;
     try openFile(path, 16);
@@ -1121,29 +1109,29 @@ fn readFileForTest(path: [*:0]const u8, buf: []u8) usize {
 }
 
 test "enabled/atLevel: the level check a caller can ask BEFORE building its arguments" {
-    const original = current_level;
-    defer current_level = original;
-    const original_stderr = stderr_enabled;
-    stderr_enabled = false; // this test drives atLevel for real
-    defer stderr_enabled = original_stderr;
+    const original = getLevel();
+    defer setLevel(original);
+    const original_stderr = state_cell.get().stderr_enabled;
+    state_cell.get().stderr_enabled = false; // this test drives atLevel for real
+    defer state_cell.get().stderr_enabled = original_stderr;
 
-    current_level = .info;
+    setLevel(.info);
     try testing.expect(enabled(.err));
     try testing.expect(enabled(.warn));
     try testing.expect(enabled(.info));
     try testing.expect(!enabled(.debug));
 
-    current_level = .warn;
+    setLevel(.warn);
     try testing.expect(enabled(.warn));
     try testing.expect(!enabled(.info));
     try testing.expect(!enabled(.debug));
 
-    current_level = .debug;
+    setLevel(.debug);
     inline for (.{ Level.err, Level.warn, Level.info, Level.debug }) |lv| {
         try testing.expect(enabled(lv));
     }
 
-    current_level = .info;
+    setLevel(.info);
     atLevel(.debug, "suppressed {d}\n", .{1});
     atLevel(.info, "written {d}\n", .{2});
 }
@@ -1164,9 +1152,9 @@ test "warnYellow: ANSI yellow on TTY, plain text on non-TTY and in the log file 
         _ = std.c.unlink(path);
     }
     _ = std.c.unlink(path);
-    const original = current_level;
-    defer current_level = original;
-    current_level = .warn;
+    const original = getLevel();
+    defer setLevel(original);
+    setLevel(.warn);
     try openFile(path, 0);
     warnYellow(msg);
     closeFile();
@@ -1180,11 +1168,12 @@ test "warnYellow: ANSI yellow on TTY, plain text on non-TTY and in the log file 
 
 test "openFile rejects empty paths and paths leaving no room for the .1 rotation suffix and NUL" {
     try expectError(error.InvalidLogPath, openFile("", 0));
-    var over: [sink_path_buf.len]u8 = @splat('a');
+    const cap = state_cell.get().sink_path_buf.len;
+    var over: [cap]u8 = @splat('a');
     @memcpy(over[0..10], "/dev/null/");
-    try expectError(error.OpenLogFileFailed, openFile(over[0 .. sink_path_buf.len - 3], 1024));
-    try expectError(error.InvalidLogPath, openFile(over[0 .. sink_path_buf.len - 2], 1024));
-    try expectError(error.InvalidLogPath, openFile(over[0 .. sink_path_buf.len - 1], 1024));
+    try expectError(error.OpenLogFileFailed, openFile(over[0 .. cap - 3], 1024));
+    try expectError(error.InvalidLogPath, openFile(over[0 .. cap - 2], 1024));
+    try expectError(error.InvalidLogPath, openFile(over[0 .. cap - 1], 1024));
     try expectError(error.InvalidLogPath, openFile(&over, 1024));
 }
 
@@ -1372,18 +1361,18 @@ test "erased formatter: exotic specifiers fall back to emitErased and match std.
     const path = try std.fmt.bufPrint(&path_buf, "{s}/fallback.log", .{dir});
     defer closeFile();
 
-    const original = current_level;
+    const original = getLevel();
     defer setLevel(original);
     setLevel(.info);
-    const original_stderr = stderr_enabled;
-    stderr_enabled = false;
-    defer stderr_enabled = original_stderr;
-    const original_origin = clock_origin_ms;
+    const original_stderr = state_cell.get().stderr_enabled;
+    state_cell.get().stderr_enabled = false;
+    defer state_cell.get().stderr_enabled = original_stderr;
+    const original_origin = state_cell.get().clock_origin_ms;
     defer {
         clock_ms_for_test = null;
-        clock_origin_ms = original_origin;
+        state_cell.get().clock_origin_ms = original_origin;
     }
-    clock_origin_ms = null;
+    state_cell.get().clock_origin_ms = null;
     clock_ms_for_test = 1_000;
 
     try openFile(path, 0);

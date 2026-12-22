@@ -16,23 +16,16 @@ const testing = std.testing;
 test "spec_kind: Kind maps cleanly to SpecParadigm, blockDrafter, and log label" {
     try testing.expectEqual(SpecParadigm.autoregressive_mtp, Kind.mtp.paradigm());
     try testing.expectEqual(SpecParadigm.parallel_block, Kind.dspark.paradigm());
-    try testing.expectEqual(SpecParadigm.parallel_block, Kind.dfly2.paradigm());
-    try testing.expectEqual(SpecParadigm.legacy_dflash, Kind.dflash2.paradigm());
 
     try testing.expect(!Kind.mtp.blockDrafter());
     try testing.expect(Kind.dspark.blockDrafter());
-    try testing.expect(Kind.dfly2.blockDrafter());
-    try testing.expect(!Kind.dflash2.blockDrafter());
 
     try testing.expectEqualStrings("the MTP head", Kind.mtp.label());
     try testing.expectEqualStrings("DSpark", Kind.dspark.label());
-    try testing.expectEqualStrings("DFly2", Kind.dfly2.label());
-    try testing.expectEqualStrings("DFlash2", Kind.dflash2.label());
 
     try testing.expectEqualStrings("serial", SpecParadigm.none.logPath());
     try testing.expectEqualStrings("mtp", SpecParadigm.autoregressive_mtp.logPath());
     try testing.expectEqualStrings("drafter", SpecParadigm.parallel_block.logPath());
-    try testing.expectEqualStrings("dflash", SpecParadigm.legacy_dflash.logPath());
 }
 
 test "spec_kind: MtpCostSurface.generic carries default costs and uncalibrated flag" {

@@ -1,7 +1,7 @@
 /* Thinking effort tables (GET/POST /v1/settings `effort`): one per family, edited on the Settings page. */
 const EFFORT_WORDS = ["off", "low", "medium", "high", "xhigh", "max"];
-const EFFORT_FAMILY_LABEL = { qwen4_exp: "Qwen", qwen4_moe: "Qwen4", deepseek_v41: "DeepSeek", glm5_next: "GLM", hy_v4_flash: "Hy4 Flash", step5_vl: "Step-5", mistral5: "Mistral 5" };
-// A word the family has no level for (Qwen high/max, GLM medium/xhigh) that still uses a near one: accepted, served
+const EFFORT_FAMILY_LABEL = { qwen4_exp: "Qwen", qwen4_moe: "Qwen4", deepseek_v41: "DeepSeek", step5_vl: "Step-5", mistral5: "Mistral 5" };
+// A word the family has no level for (Qwen high/max, Qwen4 medium/max) that still uses a near one: accepted, served
 // as that word with a notice. Picking a value or a cap serves the word as itself; unticking refuses it.
 function effortIsFold(row, d) {
   return !!row.builtin.fold_to && d.offered && !d.own && d.sends === "" && d.cap === "";
@@ -9,7 +9,6 @@ function effortIsFold(row, d) {
 // The text the family's chat template renders for a value it receives.
 function effortTemplateText(family, sends) {
   if (family === "deepseek_v41") return `Reasoning Effort: ${sends} (range 1-100, the higher the value, the more thorough the reasoning)`;
-  if (family === "glm5_next") return `Reasoning Effort: ${String(sends).charAt(0).toUpperCase()}${String(sends).slice(1)}`;
   if (family === "qwen4_moe") return `Reasoning effort is set to ${sends}.`;
   if (family === "mistral5") return `[MODEL_SETTINGS]{"reasoning_effort":"${sends}"}[/MODEL_SETTINGS]`;
   if (sends === "low") return "Reasoning effort is set to low. Keep your thinking brief and focused, moving directly to the conclusion without unnecessary elaboration.";
@@ -399,7 +398,7 @@ function downloadConnectionsValue(v, min = 1, max = 16, fallback = 2) {
       "Caps weights + expert cache independently of KV cache and prefill chunks (--weight-budget-gb). Must be ≤ Memory budget when both are set.", "weight & expert cache budget"],
     ssd_budget_gb: ["SSD weight budget (GiB, legacy alias)", "Legacy whole-GiB alias for Weight budget (GiB). Cannot be combined with weight_budget_gb; migrate to Weight budget (GiB) for decimal precision.", "--ssd-budget-gb",
       "Legacy alias for Weight budget (GiB) (--weight-budget-gb). Composes with Memory budget (GiB), but cannot be set alongside weight_budget_gb.", "weight & expert cache budget (legacy alias)"],
-    engram_cache_rows: ["Engram rows per table", "Auto uses 1M rows on DeepSeek (0.57 GB) and Hy4 (0.84 GB, off below 48 GiB). Qwen follows available RAM.", "--engram-cache-rows",
+    engram_cache_rows: ["Engram rows per table", "Auto uses 1M rows on DeepSeek (0.57 GB). Qwen follows available RAM.", "--engram-cache-rows",
       "More rows reduce SSD reads. Mapped tables use the OS cache. Reload to apply.", "Engram row cache"],
     engram_resident_scales: ["Keep Engram scales in RAM", "Auto and Off read scales from SSD. On keeps losslessly compressed scales in RAM.", "--engram-resident-scales",
       "On adds a separate scale buffer and removes inline scales from cached rows. Reload to apply.", "Engram e8m0 scales"],
@@ -409,10 +408,6 @@ function downloadConnectionsValue(v, min = 1, max = 16, fallback = 2) {
       "Can help long, multi-step tasks, but fills the context faster. The default follows the model's own chat format.", ""],
     vision: ["Vision (image input)", "Loads the part of the model that reads images. Off saves its memory.", "--vision",
       "Turn it off if you only chat in text and want the memory back.", ""],
-    ds41_cooler: ["Use Sushi's Cooler Engine instead of MLX", "Generates DeepSeek 4.1 text on Sushi Cooler, the engine built for this Mac, which uses less processor power than MLX. Untick it to go back to MLX if something breaks, and please report the problem.", "--ds41-mlx-engine",
-      "Ticked is the default and the better choice. Untick it only if DeepSeek 4.1 answers wrongly or crashes, then report the issue so it can be fixed. It takes effect the next time the model loads.", "Sushi Cooler engine"],
-    qwen_cooler: ["Use Sushi's Cooler Engine instead of MLX", "Generates Qwen3.8 text on Sushi Cooler, the engine built for this Mac, which uses less processor power than MLX. Untick it to go back to MLX if something breaks, and please report the problem.", "--qwen-mlx-engine",
-      "Ticked is the default and the better choice. Untick it only if Qwen3.8 answers wrongly or crashes, then report the issue so it can be fixed. It takes effect the next time the model loads.", "Sushi Cooler engine"],
     max_tokens: ["Max generated tokens", "The most tokens a request may generate, thinking included, when an app sets no limit of its own. An app's own limit wins.", "--max-tokens",
       "A token is about three quarters of a word. Empty uses the model's default.", ""],
     temperature: ["Temperature", "How much randomness sampling has when an app sets no temperature of its own. 0 is greedy (always the most likely next token); higher is more varied. An app's own value wins, then the --temp launch flag.", "--temp",
@@ -421,7 +416,7 @@ function downloadConnectionsValue(v, min = 1, max = 16, fallback = 2) {
       "0.95 keeps 95% of the probability mass. Lower values cut the long tail and make output steadier. Applies at once.", ""],
     top_k: ["Top-k", "Only the k most likely next tokens are considered, when an app sets no top_k of its own. 0 turns top-k off. An app's own value wins, then the --top-k launch flag.", "--top-k",
       "20–40 is a common cap. 0 (off) leaves the choice to temperature and top-p alone. Applies at once.", ""],
-    expert_cache_bias: ["Expert cache bias", "Approximate routing for faster SSD streaming: biases the MoE router toward experts already cached in RAM instead of reading uncached experts from SSD (DeepSeek, Qwen, Mistral 5, Hy4-Flash, Step-5). On DeepSeek, Qwen, and Mistral 5, Low/Medium/High/Max automatically calibrate per layer from router confidence and reuse the cached ratio profile across brackets, and Auto starts at Medium and walks the target from live decode hit rates. Faster, but routing is not exact and quality may drop. Off is exact (default).", "--expert-cache-bias",
+    expert_cache_bias: ["Expert cache bias", "Approximate routing for faster SSD streaming: biases the MoE router toward experts already cached in RAM instead of reading uncached experts from SSD (DeepSeek, Qwen, Mistral 5, Step-5). On DeepSeek, Qwen, and Mistral 5, Low/Medium/High/Max automatically calibrate per layer from router confidence and reuse the cached ratio profile across brackets, and Auto starts at Medium and walks the target from live decode hit rates. Faster, but routing is not exact and quality may drop. Off is exact (default).", "--expert-cache-bias",
       "Only useful when generation is slow because routed experts stream from SSD. Each active level (Low, Medium, High, Max, Auto) automatically calibrates per layer from router confidence on supported models (DeepSeek, Qwen, Mistral 5); Auto walks the target mean from live decode hit rates, and switching levels reuses the cached ratios instantaneously. Leave Off for exact output or when the model fits in memory. Takes effect the next time the model loads.", "expert cache bias"],
     yarn_factor: ["Context extension", "Stretches the model's context window with YaRN. It can lower quality on short prompts, and a longer context needs more memory.", "",
       "Use it only when you need a conversation longer than the model's own window. Leave it on Model default otherwise, or pick Off (native) to turn off a pack's built-in YaRN.", "YaRN rope scaling"],
@@ -514,8 +509,8 @@ function downloadConnectionsValue(v, min = 1, max = 16, fallback = 2) {
     if (factor) return `RoPE: yarn, factor ${factor}, original ${n(r.native)} · up to ${n(r.native * factor)} tokens`;
     return r.method === "yarn" ? `Model default: yarn, factor ${r.factor}, original ${n(r.native)} · up to ${n(r.window)} tokens` : `Model default: no extension · up to ${n(r.window)} tokens`;
   };
-  const isOff = (flag) => flag === "off" || flag === "false" || flag === "--loop off" || flag === "--loop-depth 1" || flag === "--ds41-mlx-engine" || flag === "--qwen-mlx-engine" || /^--no-/.test(flag);
-  // The server may send a flag's whole spelling ("--qwen-mlx-engine") or just its value ("8").
+  const isOff = (flag) => flag === "off" || flag === "false" || flag === "--loop off" || flag === "--loop-depth 1" || /^--no-/.test(flag);
+  // The server may send a flag's whole spelling ("--loop off") or just its value ("8").
   const flagName = (key) => KEY[key]?.[2] ?? { prefix_cache_disk_gb: "--prefix-cache-disk", port: "--port", mcp_port: "--mcp-port", workspace_root: "--mcp-root", update_check: "--no-update-check", pack_update_check: "--no-update-check", skip_mem_preflight: "--skip-mem-preflight", wired_margin_gib: "--wired-margin-gib", continue_after_thought: "--no-continue-after-thought", hf_cache: "--hf-cache", ban_script: "--ban-script", kv_offload: "--kv-offload" }[key] ?? "";
   // The model-settings.json key beside its launch flag, after any engineering name the plain label replaced.
   const keyTerm = (key, eng = KEY[key]?.[4]) => `${[eng, key].filter(Boolean).join(", ")}${flagName(key) ? ` (${flagName(key)})` : ""}`;
@@ -823,13 +818,11 @@ function downloadConnectionsValue(v, min = 1, max = 16, fallback = 2) {
       const dirty = isDirty(m, sp);
       const reload = needsReload(m, sp);
       const update = hasUpdate(m);
-      const deprecated = Boolean(m.deprecated_in_v2);
-      const depNotice = deprecated ? (m.deprecation_notice || "") : "";
       const pending = modelStore.pending.has(m.id);
       const deleting = A.deleting.has(m.id);
       const evict = evictNote(m, readyIds);
-      rowData.set(m, { dot, meta, dirty, reload, update, deprecated, depNotice, saved, pending, deleting, evict });
-      stateList.push([m.id, dot, meta, m.id === A.sel, reload, update, deprecated, depNotice, saved, m.state, pending, deleting, evict]);
+      rowData.set(m, { dot, meta, dirty, reload, update, saved, pending, deleting, evict });
+      stateList.push([m.id, dot, meta, m.id === A.sel, reload, update, saved, m.state, pending, deleting, evict]);
     }
     const roots = rootsInUse(A.settings?.server.models_dir ?? { boot_roots: [] }).join(", ") || "the models folder";
     const item = (m) => {
@@ -837,11 +830,6 @@ function downloadConnectionsValue(v, min = 1, max = 16, fallback = 2) {
       const canLoad = (m.state === "unloaded" || m.state === "error") && !d.pending && !d.deleting;
       const open = (e) => { if (e.metaKey || e.ctrlKey || e.shiftKey) return; e.preventDefault(); trySelect(m.id); };
       const pills = [];
-      if (d.deprecated) {
-        const depPill = UI.StatusPill.create({ label: "Leaving in 2.0", tone: "warn" }).el;
-        if (d.depNotice) depPill.title = d.depNotice;
-        pills.push(depPill);
-      }
       if (d.reload) pills.push(UI.StatusPill.create({ label: "Reload", tone: "warn" }).el);
       if (d.update) pills.push(UI.StatusPill.create({ label: "Update", tone: "accent" }).el);
       return h("div", { class: `row${m.id === A.sel ? " selected" : ""}`, role: "listitem", "data-id": m.id, onclick: (e) => { if (e.target === e.currentTarget) trySelect(m.id); } },
@@ -1074,7 +1062,7 @@ function downloadConnectionsValue(v, min = 1, max = 16, fallback = 2) {
     return { row, badge: badgeEl, help, ctl, hint, bad };
   }
   // Keys whose bool control is a checkbox, ticked by default, rather than the Default/On/Off segments.
-  const CHECKBOX_KEYS = ["ds41_cooler", "qwen_cooler"];
+  const CHECKBOX_KEYS = [];
   // Keys whose choice control is a horizontal segmented button bar rather than a dropdown.
   const SEGMENTED_KEYS = ["expert_cache_bias"];
   // The page that takes a report of a breaking bug.
@@ -1391,10 +1379,8 @@ function downloadConnectionsValue(v, min = 1, max = 16, fallback = 2) {
     F.update = h("div", { class: "callout ui-banner", "data-ui": "banner", "data-banner": "update", "data-tone": "accent", "data-visible": "false", role: "status", hidden: true },
       F.updateText = h("span"),
       h("button", { class: "btn sm primary", type: "button", text: "View update", onclick: () => { D.pick = F.pick; D.filter = "all"; dlFilterSeg?.setValue("all", { silent: true }); q("modelsTabAvailable").click(); } }));
-    F.deprecatedV2 = h("div", { class: "ui-banner", "data-ui": "banner", "data-banner": "deprecated-v2", "data-tone": "warn", "data-visible": "false", role: "status", hidden: true },
-      F.deprecatedV2Text = h("span"));
     F.saveErr = h("div", { class: "alert err ui-banner", "data-ui": "banner", "data-tone": "err", "data-visible": "false", role: "alert", hidden: true });
-    F.banners = h("div", { class: "model-banners", hidden: true }, F.deprecatedV2, F.preview, F.callout, F.update, F.alert, F.saveErr);
+    F.banners = h("div", { class: "model-banners", hidden: true }, F.preview, F.callout, F.update, F.alert, F.saveErr);
 
     const P = per(F.id);
     F.domainFilterSeg = UI.SegmentedControl.create({
@@ -1851,18 +1837,14 @@ function downloadConnectionsValue(v, min = 1, max = 16, fallback = 2) {
     const stateTone = pend || m.state === "loading" ? "info" : m.state === "ready" ? "ok" : m.state === "error" ? "err" : "neutral";
     const lMeta = loopMeta(m);
     const hasVision = (m.input_modalities ?? []).includes("image");
-    const coolerKey = (m.keys ?? []).includes("ds41_cooler") ? "ds41_cooler" : (m.keys ?? []).includes("qwen_cooler") ? "qwen_cooler" : null;
-    const coolerOn = coolerKey ? SM.effectiveBool(m, coolerKey, P.texts, true) : false;
     const loopReady = Boolean(lMeta?.supported && (lMeta.baked_available || lMeta.active));
     const loopOn = Boolean(loopReady && SM.effectiveBool(m, "loop", P.texts, Boolean(lMeta.active)));
     const loopDepthLabel = SM.effectiveRaw(m, "loop_depth", P.texts) || lMeta?.default_depth || lMeta?.trained_passes || lMeta?.depth || "";
     const capsSpec = [
       [words, stateTone, dotOf(m)],
-      m.deprecated_in_v2 ? ["Leaving in 2.0", "warn", null] : null,
       hasVision ? ["Vision", "info", null] : null,
       streamsExperts(m) ? ["SSD Streaming", "warn", null] : m.streaming ? ["Streaming-capable", "neutral", null] : null,
       loopReady ? [loopOn ? `Looped${loopDepthLabel ? ` · T=${loopDepthLabel}` : ""}` : "Looped-ready", loopOn ? "accent" : "neutral", null] : null,
-      coolerKey ? [coolerOn ? "Sushi Cooler" : "MLX fallback", coolerOn ? "ok" : "warn", null] : null,
     ].filter(Boolean);
     fill(F.caps, JSON.stringify(capsSpec), () => capsSpec.map(([lbl, tone, dot]) => UI.StatusPill.create({ label: lbl, tone, dot }).el));
 
@@ -1943,18 +1925,12 @@ function downloadConnectionsValue(v, min = 1, max = 16, fallback = 2) {
     setHidden(F.callout, !stale);
     UI.patchData(F.callout, "visible", String(stale));
     if (F.calloutReloadBtn) F.calloutReloadBtn.disabled = deleting || savingForm || Boolean(pend) || m.state === "loading";
-    const depNotice = m.deprecated_in_v2
-      ? (m.deprecation_notice || "Leaving in Sushi 2.0. To keep running this model after upgrading, install Sushi 1 side-by-side: brew install beamivalice/tap/sushi@1 (run as sushi1).")
-      : "";
-    setHidden(F.deprecatedV2, !depNotice);
-    UI.patchData(F.deprecatedV2, "visible", String(Boolean(depNotice)));
-    if (depNotice) setText(F.deprecatedV2Text, depNotice);
     const up = m.meta?.pack_update;
     F.pick = up?.repo;
     setHidden(F.update, !up);
     UI.patchData(F.update, "visible", String(Boolean(up)));
     if (up) setText(F.updateText, `A newer version of this model (${up.latest}) is available; you have ${up.current}.`);
-    setHidden(F.banners, !depNotice && !showPreview && !stale && !up && !loadErrMsg && !saveErrMsg);
+    setHidden(F.banners, !showPreview && !stale && !up && !loadErrMsg && !saveErrMsg);
 
     const think = effortSummary(modelStore.list.find((x) => x.id === m.id));
     setHidden(F.think, !think);
@@ -3524,9 +3500,7 @@ function downloadConnectionsValue(v, min = 1, max = 16, fallback = 2) {
     const sig = JSON.stringify([{ ...p, partial_bytes: live ? null : p.partial_bytes }, j && [j.phase, j.message, j.stopping], memory]);
     const old = D.rows.get(p.repo);
     if (old?.sig === sig) return old;
-    const depTip = p.deprecation_notice || "Leaving in Sushi 2.0. To keep running this model after upgrading, install Sushi 1 side-by-side: brew install beamivalice/tap/sushi@1 (run as sushi1).";
     const badges = [
-      p.deprecated_in_v2 ? h("span", { class: "badge flag", tabindex: "0", "data-tip": depTip, text: "Leaving in 2.0" }) : null,
       p.recommended ? h("span", { class: "badge ok", tabindex: "0", "data-tip": tierText(p) + (p.size_bytes != null ? ` ${adminBytes(p.size_bytes)} to download.` : ""), "data-term": tierTerm(p), text: "Recommended for this Mac" }) : null,
       p.installed ? h("span", { class: "badge saved", text: "Downloaded" }) : null,
       p.update ? h("span", { class: "badge flag", text: `Update ${p.update.latest}` }) : null,
@@ -3534,7 +3508,7 @@ function downloadConnectionsValue(v, min = 1, max = 16, fallback = 2) {
     ];
     const meta = [p.size_bytes != null ? `${adminBytes(p.size_bytes)} full weight size` : "size unknown", memory ? `${adminBytes(memory)} in-memory size` : "", p.partial_bytes ? `${adminBytes(p.partial_bytes)} on disk, not complete` : "", p.repo].filter(Boolean).join(" · ");
     const why = j?.phase === "failed" ? `Failed: ${j.message || "the download stopped"}. The downloaded part is kept; Resume tries again.` : j?.phase === "cancelled" ? "Stopped. The downloaded part is kept; Resume continues from it."
-      : [p.deprecated_in_v2 ? depTip : "", p.fits === false ? tierText(p) : ""].filter(Boolean).join(" ");
+      : p.fits === false ? tierText(p) : "";
     const btn = (text, cls, fn, off) => { const b = h("button", { class: `btn sm ${cls}`, type: "button", text, "aria-label": `${text} ${label(p)}${fn === openInstalled ? " in Installed" : ""}`, disabled: !!off }); b.addEventListener("click", () => fn(p, b)); return b; };
     const action = live ? (j.stopping ? btn("Stopping…", "", stopDownload, true) : btn(j.phase === "queued" ? "Remove" : "Stop", "", stopDownload))
       : p.update ? btn("Update", "primary", startDownload)

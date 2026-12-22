@@ -2,8 +2,7 @@
 //! state and live record, then publishes both together on the inference thread.
 const std = @import("std");
 const transfer = @import("../cache_transfer.zig");
-const Loaded = @import("../model_registry.zig").LoadedModel;
-const handle = @import("../arch/handle.zig");
+const Loaded = @import("../arch/sched_types.zig").LoadedView;
 const ds = @import("dsv41_state.zig");
 const model = @import("dsv41_model.zig");
 const prefix = @import("dsv41_prefix.zig");
@@ -25,12 +24,12 @@ fn parked(m: *model.Model, i: usize) ?*?store.State {
     return &m.seats[i].req.state;
 }
 
-fn installPeak(lm: *Loaded, m: *model.Model, n: usize) !u64 {
+fn installPeak(lm: Loaded, m: *model.Model, n: usize) !u64 {
     const terms = @import("dsv41_bill.zig").ledgerTerms(lm.config.?, 0, 1) orelse return error.UnsupportedModel;
     return terms.fixed +| terms.points +| m.cfg.stateReservedBytes(true, n) +| n *| 16;
 }
 
-fn captureSeat(lm: *Loaded, m: *model.Model, base_id: transfer.Identity, live: anytype, st: *const store.State, a: Allocator, budget: transfer.Budget) !transfer.Snapshot {
+fn captureSeat(lm: Loaded, m: *model.Model, base_id: transfer.Identity, live: anytype, st: *const store.State, a: Allocator, budget: transfer.Budget) !transfer.Snapshot {
     if (st.id != live.state_id or st.n == 0 or live.tokens.len != st.n) return error.NotFound;
     if (st.extra_rings.len != 0) return error.UnsupportedModel;
     const media = meta.coveredMedia(live.vision_key, live.media_start, live.media_chain, st.n);
@@ -50,10 +49,10 @@ fn captureSeat(lm: *Loaded, m: *model.Model, base_id: transfer.Identity, live: a
     return .{ .identity = id, .payload = payload, .ids = try a.dupe(u32, live.tokens), .lease = lease, .import_peak = install_peak +| payload.len +| live.tokens.len * 4 +| 256 };
 }
 
-pub fn capture(lm: *Loaded, a: Allocator, session: []const u8, budget: transfer.Budget) !transfer.Snapshot {
-    const m = ds.modelOf(handle.trunk(lm.handle.?)) orelse return error.UnsupportedModel;
+pub fn capture(lm: Loaded, a: Allocator, session: []const u8, budget: transfer.Budget) !transfer.Snapshot {
+    const m = ds.modelOf(lm.trunk orelse return error.UnsupportedModel) orelse return error.UnsupportedModel;
     const id = lm.config.?.cache_identity orelse return error.UnsupportedModel;
-    const hc = if (lm.prefix_cache) |*cache| cache else return error.NotFound;
+    const hc = lm.prefix_cache orelse return error.NotFound;
     const session_tag = tag(session);
     for (prefix.records(hc), 0..) |*live, i| {
         if (!live.ready or !std.mem.eql(u8, &session_tag, &live.session_tag)) continue;
@@ -63,10 +62,10 @@ pub fn capture(lm: *Loaded, a: Allocator, session: []const u8, budget: transfer.
     return error.NotFound;
 }
 
-pub fn parkAll(lm: *Loaded, a: Allocator, io: std.Io, dst: *transfer.ParkedExportStore, budget: transfer.Budget) usize {
-    const m = ds.modelOf(handle.trunk(lm.handle.?)) orelse return 0;
+pub fn parkAll(lm: Loaded, a: Allocator, io: std.Io, dst: *transfer.ParkedExportStore, budget: transfer.Budget) usize {
+    const m = ds.modelOf(lm.trunk orelse return 0) orelse return 0;
     const id = lm.config.?.cache_identity orelse return 0;
-    const hc = if (lm.prefix_cache) |*cache| cache else return 0;
+    const hc = lm.prefix_cache orelse return 0;
     var parked_n: usize = 0;
     for (prefix.records(hc), 0..) |*live, i| {
         if (!live.ready or std.mem.allEqual(u8, &live.session_tag, 0)) continue;
@@ -88,10 +87,10 @@ pub fn parkAll(lm: *Loaded, a: Allocator, io: std.Io, dst: *transfer.ParkedExpor
     return parked_n;
 }
 
-pub fn attach(lm: *Loaded, session: []const u8, view: transfer.Decoded, budget: transfer.Budget, reg: ?*const ablation.Registry) !void {
-    const m = ds.modelOf(handle.trunk(lm.handle.?)) orelse return error.UnsupportedModel;
+pub fn attach(lm: Loaded, session: []const u8, view: transfer.Decoded, budget: transfer.Budget, reg: ?*const ablation.Registry) !void {
+    const m = ds.modelOf(lm.trunk orelse return error.UnsupportedModel) orelse return error.UnsupportedModel;
     var id = lm.config.?.cache_identity orelse return error.UnsupportedModel;
-    const hc = if (lm.prefix_cache) |*cache| cache else return error.CommitDeclined;
+    const hc = lm.prefix_cache orelse return error.CommitDeclined;
     const descriptor = try meta.decode(view.payload);
     const active = try descriptor.active(reg, m.cfg.dim, lm.config.?.config_sha256.?);
     id.ablation_key = ablation.ablationCacheKey(active);

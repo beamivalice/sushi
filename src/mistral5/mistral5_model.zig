@@ -889,7 +889,7 @@ pub fn copyRows(dst: Arr, src: Arr, n: usize) !void {
 }
 
 pub fn of(xfm: *const trunk.Trunk) !*Model {
-    return xfm.arch_state.mistral5.model orelse error.Mistral5ModelMissing;
+    return state.ofConst(xfm).model orelse error.Mistral5ModelMissing;
 }
 
 pub const max_batch = 64;
@@ -965,7 +965,7 @@ pub const Model = struct {
     threadlocal var fail_warmup_for_test = false;
 
     pub fn init(a: Allocator, cfg: *const @import("../model.zig").ModelConfig, w: *trunk.Weights, s: api.Stream) !*Model {
-        var c = cfg.mistral5 orelse return error.Mistral5ConfigMissing;
+        var c = config.Config.of(cfg) orelse return error.Mistral5ConfigMissing;
         if (!cfg.stream_mtp_head) c.mtp = null;
         const streaming = load_mod.isStreamingActive(cfg);
         const m = try a.create(Model);
@@ -1093,7 +1093,7 @@ pub const Model = struct {
     }
 
     pub fn request(self: *Model, ctx: *const trunk.ForwardCtx) *Request {
-        return ctx.arch_ctx.mistral5.request orelse &self.own;
+        return state.requestOf(ctx) orelse &self.own;
     }
 
     pub fn embed(self: *Model, ids: []const u32) !Arr {
@@ -2006,44 +2006,91 @@ test "mistral5 joined decode matches independent slots and resumes solo MTP" {
     const g = @import("mistral5_gdp.zig").Geometry.init(c.gdp.n_v_heads);
     m.weights.blocks[0].attention.gdp.in_proj = try reader.fast6(@intCast(g.projected + g.gate_dim));
     m.weights.blocks[1].attention.dsa.qkv_proj = try reader.fast6(@intCast((c.n_heads + 2) * c.head_dim));
-    const scheduler = @import("../scheduler.zig");
-    const sched = @import("../arch/sched.zig");
+    const m5_sched = @import("mistral5_sched.zig");
+    const sched_types = @import("../arch/sched_types.zig");
     const sampler = @import("../sampler.zig");
     var xfm = @import("../test_support.zig").testTrunk("mistral5");
     xfm.s = m.s;
     xfm.expert_stream = null;
-    xfm.config = .{ .model_type = "mistral5", .mistral5 = c };
-    xfm.arch_state.mistral5.model = &m;
+    xfm.config = .{ .model_type = "mistral5" };
+    config.Config.set(&xfm.config, c);
+    state.of(&xfm).model = &m;
     m.mtp_enabled = false;
     var copies: [max_batch]Request = @splat(.{ .spec = empty.spec, .dim = c.dim, .limit = 32 });
     defer for (&copies) |*copy| copy.deinit();
-    const live = try a.alloc(scheduler.Slot, max_batch);
+    const SlotBox = struct {
+        cache: trunk.KVCache = undefined,
+        moe_seq_offset: usize = 0,
+        request: ?sched_types.NativeRequest = null,
+        ctx: trunk.ForwardCtx = undefined,
+        legacy_gen: ?@import("../generate.zig").Generator = null,
+        error_code: ?[]const u8 = null,
+        cancelled: std.atomic.Value(bool) = .init(false),
+        out_buf: std.ArrayList(u32) = .empty,
+        allocator: Allocator = undefined,
+
+        fn initView(self: *@This(), x: *trunk.Trunk, alloc: Allocator) sched_types.SlotView {
+            self.allocator = alloc;
+            self.cache = .{ .entries = &.{}, .step = 0, .allocator = alloc, .config = .dense };
+            self.ctx = .{
+                .cache = &self.cache,
+                .moe_seq_offset = &self.moe_seq_offset,
+                .ssm_entries = null,
+                .capture_hidden = null,
+                .vision_embeddings = null,
+            };
+            return .{
+                .raw = @ptrCast(self),
+                .model = .{ .config = &x.config, .trunk = x },
+                .cache = &self.cache,
+                .moe_seq_offset = &self.moe_seq_offset,
+                .request = &self.request,
+                .ctx = &self.ctx,
+                .legacy_gen = &self.legacy_gen,
+                .error_code = &self.error_code,
+                .cancelled = &self.cancelled,
+            };
+        }
+    };
+    const boxes = try a.alloc(SlotBox, max_batch);
+    defer a.free(boxes);
+    const live = try a.alloc(sched_types.SlotView, max_batch);
     defer a.free(live);
-    var loaded: @import("../model_registry.zig").LoadedModel = undefined;
-    loaded.config = &xfm.config;
-    var batch: [max_batch]*scheduler.Slot = undefined;
+    var batch: [max_batch]*sched_types.SlotView = undefined;
     var ctxs: [max_batch]*trunk.ForwardCtx = undefined;
-    for (&copies, live, 0..) |*copy, *slot, i| {
+    for (&copies, boxes, live, 0..) |*copy, *box, *slot, i| {
         if (i == 0) {
             try copy.reserve(4);
             api.free(try m.forwardPlain(copy, 4));
         } else copy.cache = try copies[0].cache.clone();
-        slot.* = scheduler.Slot.initForTest(std.testing.io, a, &loaded);
-        slot.cache.step = copy.cache.pos;
-        slot.ctx.cache = &slot.cache;
-        slot.ctx.arch_ctx.mistral5.request = copy;
+        box.* = .{};
+        slot.* = box.initView(&xfm, a);
+        box.cache.step = copy.cache.pos;
+        state.ctxOf(&box.ctx).request = copy;
         batch[i] = slot;
-        ctxs[i] = &slot.ctx;
+        ctxs[i] = &box.ctx;
     }
-    var sch = scheduler.Scheduler.initForTest(std.testing.io, a);
+    defer for (boxes) |*box| box.out_buf.deinit(a);
+    const PublishCb = struct {
+        fn publish(_: *anyopaque, slot_raw: *anyopaque, _: *@import("../generate.zig").Generator, tokens: []const u32) void {
+            const box: *SlotBox = @ptrCast(@alignCast(slot_raw));
+            box.out_buf.appendSlice(box.allocator, tokens) catch {};
+        }
+    };
+    var dummy_sch: u8 = 0;
+    const sch: sched_types.BatchCtx = .{
+        .io = std.testing.io,
+        .sch_raw = @ptrCast(&dummy_sch),
+        .publish_spec_block_fn = PublishCb.publish,
+    };
     var next: [max_batch]u32 = undefined;
     for (&next, 0..) |*id, i| id.* = @intCast(i + 1);
     var params: [max_batch]sampler.SamplingParams = @splat(.{ .temperature = 0 });
     var sampled: [max_batch]i32 = undefined;
     for ([_]usize{ 8, 16 }) |n| {
         var group = batch[0..n];
-        const arm = sched.batchArm(&xfm, ctxs[0..n]).?;
-        const logits = try sched.batchedForward(&sch, a, &xfm, &group, next[0..n], ctxs[0..n], &.{}, arm, null);
+        const arm = m5_sched.batchArm(&xfm, ctxs[0..n]).?;
+        const logits = try m5_sched.batchedForward(sch, a, &xfm, &group, next[0..n], ctxs[0..n], &.{}, arm, null);
         defer a.free(logits);
         defer for (logits) |row| api.free(row);
         try sampler.sampleRows(sampled[0..n], logits, params[0..n], m.s);
@@ -2058,12 +2105,12 @@ test "mistral5 joined decode matches independent slots and resumes solo MTP" {
     m.mtp_enabled = true;
     xfm.config.vocab_size = c.vocab_size;
     const before = state.group_ticks_for_test;
-    for (live[0..3], 0..) |*slot, i| {
-        slot.cache.step = mixed[i].cache.pos;
-        slot.ctx.arch_ctx.mistral5.request = &mixed[i];
+    for (boxes[0..3], live[0..3], 0..) |*box, *slot, i| {
+        box.cache.step = mixed[i].cache.pos;
+        state.ctxOf(&box.ctx).request = &mixed[i];
         slot.max_tokens = 8;
-        slot.state = .decoding;
-        slot.legacy_gen = @import("../generate.zig").Generator.initForTest(&xfm, slot.ctx, &.{}, std.testing.io);
+        slot.is_decoding = true;
+        box.legacy_gen = @import("../generate.zig").Generator.initForTest(&xfm, box.ctx, &.{}, std.testing.io);
         const gen = slot.decodeState().?;
         gen.next_token_id = next[i];
         gen.max_tokens = slot.max_tokens;
@@ -2074,7 +2121,6 @@ test "mistral5 joined decode matches independent slots and resumes solo MTP" {
     }
     defer for (live[0..3]) |*slot| {
         slot.decodeState().?.generated_ids.deinit(a);
-        slot.out_buf.deinit(a);
     };
     const Lines = struct {
         pub fn hasNewline(_: @This(), _: u32) bool {
@@ -2093,8 +2139,8 @@ test "mistral5 joined decode matches independent slots and resumes solo MTP" {
     lookup.mtp_lookup.idx = @import("../mtp_lookup.zig").Index.init(a);
     defer lookup.mtp_lookup.idx.?.deinit();
     try lookup.mtp_lookup.idx.?.extend(&history, Lines{});
-    var active: []*scheduler.Slot = batch[0..3];
-    const result = try sched.batchedForward(&sch, a, &xfm, &active, next[0..3], ctxs[0..3], &.{}, sched.batchArm(&xfm, ctxs[0..3]).?, null);
+    var active: []*sched_types.SlotView = batch[0..3];
+    const result = try m5_sched.batchedForward(sch, a, &xfm, &active, next[0..3], ctxs[0..3], &.{}, m5_sched.batchArm(&xfm, ctxs[0..3]).?, null);
     defer a.free(result);
     defer for (result) |row| api.free(row);
     try std.testing.expectEqual(before + 1, state.group_ticks_for_test);
@@ -2102,10 +2148,10 @@ test "mistral5 joined decode matches independent slots and resumes solo MTP" {
     try std.testing.expectEqual(0, result.len);
     try std.testing.expectEqual(5, lookup.drafter_stats.copy_drafted);
     try std.testing.expectEqual(0, lookup.drafter_stats.draft_ns);
-    for (live[0..3], 0..) |*slot, i| {
+    for (boxes[0..3], live[0..3], 0..) |*box, *slot, i| {
         const gen = slot.decodeState().?;
         try std.testing.expectEqual(1, gen.drafter_stats.rounds);
-        try std.testing.expectEqual(next[i], slot.out_buf.items[0]);
+        try std.testing.expectEqual(next[i], box.out_buf.items[0]);
         try std.testing.expectEqual(mixed[i].cache.pos, slot.cache.step);
         try std.testing.expect(mixed[i].verify == null);
         if (i == 1) try std.testing.expectEqual(gen.completion_tokens, gen.sampling.draw);
@@ -2392,7 +2438,9 @@ test "mistral5 Model.init leaves caller weight map intact on warmup failure" {
 
     Model.fail_warmup_for_test = true;
     defer Model.fail_warmup_for_test = false;
-    try expectError(error.TestWarmupFailed, Model.init(a, &.{ .model_type = "mistral5", .mistral5 = c }, &w, api.nonGpuStream()));
+    var cfg_fail = @import("../model.zig").ModelConfig{ .model_type = "mistral5" };
+    cfg_fail.setOwnConfig(c);
+    try expectError(error.TestWarmupFailed, Model.init(a, &cfg_fail, &w, api.nonGpuStream()));
     try std.testing.expect(w.map.contains(key));
     try std.testing.expectEqual(count, w.map.count());
 }

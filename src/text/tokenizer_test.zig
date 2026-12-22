@@ -982,7 +982,7 @@ test "ignore_merges: an added token's text in client input is text, and the temp
     try testing.expectEqualStrings("/x", decoded);
 }
 
-test "an added token spelled <tag:opensource> (Hy4) answers to and decodes as <tag> where the pack has no <tag>" {
+test "an added token spelled <tag:opensource> answers to and decodes as <tag> where the pack has no <tag>" {
     const a = testing.allocator;
     const content =
         \\{"model": {"type": "BPE", "vocab": {"a": 0, "<": 1, ">": 2}, "merges": []},

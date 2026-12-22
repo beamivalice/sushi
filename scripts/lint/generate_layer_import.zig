@@ -6,14 +6,14 @@
 //!   Rank 2: `src/mtp_plan.zig`, `src/spec_commit.zig`
 //!   Rank 3: `src/generate.zig`
 //!   Rank 4: `src/mtp_policy.zig`
-//!   Rank 5: `src/mtp_round.zig`, `src/drafter_round.zig`, `src/dflash_round.zig`, `src/prefill_job.zig`
+//!   Rank 5: `src/mtp_round.zig`, `src/drafter_round.zig`, `src/prefill_job.zig`
 //!   Rank 6 (upper callers, never imported by ranks 0..5): `src/arch/spec_dispatch.zig`,
 //!           `src/group_sched.zig`, `src/slot_outcome.zig`, `src/mtp_tick.zig`, `src/scheduler.zig`, `src/server.zig`
 //!
 //! Additionally:
 //! - `src/text/decode_constraints.zig` must remain MLX-free (never `@import` GPU/MLX runtime modules).
 //! - `src/arch/drafter.zig` must never `@import` `src/generate.zig`, `src/mtp_policy.zig`,
-//!   `src/mtp_round.zig`, `src/drafter_round.zig`, `src/dflash_round.zig`, `src/group_sched.zig`,
+//!   `src/mtp_round.zig`, `src/drafter_round.zig`, `src/group_sched.zig`,
 //!   `src/prefill_job.zig`, or `src/arch/spec_dispatch.zig` (keeps the arch drafter seam cycle-free).
 //! - `src/generate.zig` must never `@import` `src/arch/registry.zig`, `src/arch/drafter_rounds.zig`,
 //!   or `src/arch/spec_dispatch.zig` (prevents `generate <-> arch/*` cycles).
@@ -36,7 +36,6 @@ const layers = [_]Layer{
     .{ .path = "src/mtp_policy.zig", .rank = 4 },
     .{ .path = "src/mtp_round.zig", .rank = 5 },
     .{ .path = "src/drafter_round.zig", .rank = 5 },
-    .{ .path = "src/dflash_round.zig", .rank = 5 },
     .{ .path = "src/prefill_job.zig", .rank = 5 },
     .{ .path = "src/arch/spec_dispatch.zig", .rank = 6 },
     .{ .path = "src/group_sched.zig", .rank = 6 },
@@ -59,7 +58,6 @@ const drafter_seam_forbidden = [_][]const u8{
     "src/mtp_policy.zig",
     "src/mtp_round.zig",
     "src/drafter_round.zig",
-    "src/dflash_round.zig",
     "src/group_sched.zig",
     "src/prefill_job.zig",
     "src/arch/spec_dispatch.zig",

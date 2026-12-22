@@ -1,6 +1,6 @@
 //! Rank 6 thin speculation lifecycle dispatch seam (replaces `src/arch/drafter_rounds.zig`,
-//! strictly zero `anytype`, strictly keeping autoregressive MTP, parallel block drafters, and
-//! legacy 1.x DFlash2 separate behind `SpecParadigm` and comptime `inline else` per-arch hooks).
+//! strictly zero `anytype`, keeping autoregressive MTP and parallel block drafters
+//! separate behind `SpecParadigm` and comptime `inline else` per-arch hooks).
 //!
 //! Never imported by `generate.zig` (Rank 3) or `src/scheduler/` leaves.
 const std = @import("std");
@@ -9,7 +9,8 @@ const generate = @import("../generate.zig");
 const mtp_plan = @import("../mtp_plan.zig");
 const mtp_policy = @import("../mtp_policy.zig");
 const mtp_round = @import("../mtp_round.zig");
-const registry = @import("registry.zig");
+const meta = @import("meta.zig");
+const vtable = @import("vtable.zig");
 const sched_policy = @import("../sched_policy.zig");
 const spec_kind = @import("../spec_kind.zig");
 const spec_stats = @import("../spec_stats.zig");
@@ -24,54 +25,21 @@ pub const FinishSummary = struct {
     rows: []const u32,
 };
 
-fn roundsOf(comptime t: registry.Tag) @TypeOf(registry.Mod(t).spec_round_traits) {
-    return registry.Mod(t).spec_round_traits;
+fn vtUsesDrafterRounds(vt: *const vtable.ArchVTable) bool {
+    const hk = vt.drafter.head_kind orelse return false;
+    return hk.blockDrafter() or vt.drafter.uses_drafter_rounds;
 }
 
-fn modUsesDrafterRounds(comptime t: registry.Tag) bool {
-    const st = registry.Mod(t).spec_traits;
-    const hk = st.head_kind orelse return false;
-    return hk.blockDrafter() or st.uses_drafter_rounds;
-}
-
-fn verifyDrafterRoundsKind(comptime t: registry.Tag) void {
-    const st = registry.Mod(t).spec_traits;
-    if (!modUsesDrafterRounds(t)) {
-        @compileError(@tagName(t) ++ "'s spec_round_traits declares drafter rounds but spec_traits does not opt in via blockDrafter() or uses_drafter_rounds");
-    }
-    comptime for (st.kinds) |k| {
-        if (k.blockDrafter() or k == .mtp) break;
-    } else @compileError(@tagName(t) ++ "'s spec_round_traits declares drafter rounds with neither block-drafter nor mtp kind");
-}
-
-/// One `drafter_round.Rounds` step (DSpark / DFly2 / Step-5 MTP-3), dispatched at comptime over the loaded arch.
+/// One `drafter_round.Rounds` step (DSpark / Step-5 MTP-3), dispatched via `ArchVTable`.
 pub fn nextDrafterRound(gen: *Generator, allocator: std.mem.Allocator) !?Generator.DrafterStepResult {
-    return switch (gen.xfm.arch) {
-        inline else => |t| if (comptime roundsOf(t).next_drafter_round) |f| blk: {
-            comptime verifyDrafterRoundsKind(t);
-            break :blk f(gen, allocator);
-        } else error.SpecDecodeUnsupported,
-    };
+    const f = vtable.get(gen.xfm.arch).spec_rounds.next_drafter_round orelse return error.SpecDecodeUnsupported;
+    return f(gen, allocator).unwrap();
 }
 
 /// Resumes a `drafter_round.Rounds` slot after a forced commit (e.g. think-bound closer).
 pub fn drafterResumeAfterForced(gen: *Generator, allocator: std.mem.Allocator) !drafter_rows.Resume {
-    return switch (gen.xfm.arch) {
-        inline else => |t| if (comptime roundsOf(t).drafter_resume_after_forced) |f| blk: {
-            comptime verifyDrafterRoundsKind(t);
-            break :blk f(gen, allocator);
-        } else .refused,
-    };
-}
-
-/// One legacy 1.x DFlash2 round (generic or native), dispatched at comptime over the loaded arch.
-pub fn nextDflash(gen: *Generator, allocator: std.mem.Allocator) !?Generator.DrafterStepResult {
-    return switch (gen.xfm.arch) {
-        inline else => |t| if (comptime roundsOf(t).next_dflash) |f|
-            f(gen, allocator)
-        else
-            error.DrafterUnsupported,
-    };
+    const f = vtable.get(gen.xfm.arch).spec_rounds.drafter_resume_after_forced orelse return .refused;
+    return f(gen, allocator).unwrap();
 }
 
 /// One autoregressive MTP round.
@@ -79,18 +47,9 @@ pub fn nextMtp(gen: *Generator, allocator: std.mem.Allocator) !?Generator.Drafte
     return mtp_round.nextMtp(gen, allocator);
 }
 
-/// Emits the `[spec-stats]` breakdown line for native DFlash2 rounds when the arch provides one.
-pub fn logNativeRoundStats(gen: *const Generator, req: u64) void {
-    switch (gen.xfm.arch) {
-        inline else => |t| if (comptime roundsOf(t).log_native_round_stats) |f|
-            f(gen, req),
-    }
-}
-
-/// Logs `[spec-stats]` (including any native DFlash2 round-phase line).
+/// Logs `[spec-stats]`.
 pub fn logSpecStats(gen: *const Generator, req: u64) void {
     gen.logSpecStats(req);
-    if (gen.specMode() == .dflash and gen.native_dflash.enabled) logNativeRoundStats(gen, req);
 }
 
 pub fn thinkBoundFired(gen: *const Generator) bool {
@@ -99,8 +58,7 @@ pub fn thinkBoundFired(gen: *const Generator) bool {
     return tb.fired;
 }
 
-/// A fired thinking bound forces plain decode unless an MTP head or block drafter resumed behind it
-/// (legacy DFlash2 always decodes plain once the bound has fired, never before).
+/// A fired thinking bound forces plain decode unless an MTP head or block drafter resumed behind it.
 pub fn thinkBoundForcesPlain(gen: *const Generator) bool {
     if (!thinkBoundFired(gen)) return false;
     if (gen.spec_disable_reason == .think_bound) return true;
@@ -126,7 +84,6 @@ pub fn capMtpRoundToThinkBound(gen: *Generator) void {
 /// `gen.spec_disabled_runtime` — each paradigm runner handles its runtime-disabled fallback internally.
 pub fn tickParadigm(
     slot_enable_mtp: bool,
-    slot_enable_drafter: bool,
     gen: *const Generator,
     planner_force_plain: bool,
 ) spec_kind.SpecParadigm {
@@ -135,8 +92,6 @@ pub fn tickParadigm(
         slot_enable_mtp,
         gen.mtp != null,
         gen.drafter_on,
-        slot_enable_drafter,
-        gen.dflash != null,
     );
 }
 
@@ -151,7 +106,6 @@ pub fn soloStep(paradigm: spec_kind.SpecParadigm, gen: *Generator, allocator: st
             return mtp_round.nextMtp(gen, allocator);
         },
         .parallel_block => nextDrafterRound(gen, allocator),
-        .legacy_dflash => nextDflash(gen, allocator),
         .none => error.SpecDisabled,
     };
 }
@@ -165,7 +119,7 @@ pub fn resumeAfterForced(gen: *Generator, allocator: std.mem.Allocator) !ResumeO
             .refused => .refused,
         },
         .autoregressive_mtp => if (try mtp_round.mtpResumeAfterForced(gen, allocator)) .{ .resumed = null } else .refused,
-        .legacy_dflash, .none => .refused,
+        .none => .refused,
     };
 }
 
@@ -178,7 +132,7 @@ pub fn observePlainTick(gen: *Generator) void {
 pub fn releasePending(gen: *const Generator) bool {
     return switch (gen.specParadigm()) {
         .autoregressive_mtp => mtp_policy.mtpReleasePending(gen),
-        .parallel_block, .legacy_dflash, .none => false,
+        .parallel_block, .none => false,
     };
 }
 
@@ -207,23 +161,15 @@ pub fn finishSlotMetersOnly(gen: *Generator) void {
 const testing = std.testing;
 
 test "spec_dispatch: every registered arch's spec_round_traits matches its spec_traits kinds" {
-    inline for (comptime std.meta.tags(registry.Tag)) |t| {
-        const st = registry.Mod(t).spec_traits;
-        const rt = roundsOf(t);
-        const has_dflash = comptime blk: {
-            for (st.kinds) |k| if (k == .dflash2) break :blk true;
-            break :blk false;
-        };
-        const has_rounds = comptime modUsesDrafterRounds(t);
-        try testing.expectEqual(has_dflash, rt.next_dflash != null);
-        try testing.expectEqual(has_rounds, rt.next_drafter_round != null);
-        try testing.expectEqual(has_rounds, rt.drafter_resume_after_forced != null);
+    for (vtable.all()) |vt| {
+        const has_rounds = vtUsesDrafterRounds(vt);
+        try testing.expectEqual(has_rounds, vt.spec_rounds.next_drafter_round != null);
+        try testing.expectEqual(has_rounds, vt.spec_rounds.drafter_resume_after_forced != null);
     }
 }
 
-test "spec_dispatch: thinkBoundForcesPlain never forces unfired legacy_dflash and honors think_bound disable" {
+test "spec_dispatch: thinkBoundForcesPlain honors think_bound disable for block drafters" {
     const decode_constraints = @import("../text/decode_constraints.zig");
-    const dflash_mod = @import("../dflash.zig");
     var forced = [_]u32{7};
     var tb = decode_constraints.ThinkBound{
         .budget = 4,
@@ -233,37 +179,28 @@ test "spec_dispatch: thinkBoundForcesPlain never forces unfired legacy_dflash an
         .in_think = true,
         .fired = false,
     };
-    var dummy_dflash: dflash_mod.DflashModel = undefined;
     var gen: Generator = undefined;
     gen.sampling = .{ .think_bound = &tb };
     gen.think_closed_by_loop = false;
     gen.mtp = null;
-    gen.drafter_on = false;
-    gen.dflash = &dummy_dflash;
+    gen.drafter_on = true;
     gen.spec_disabled_runtime = false;
     gen.spec_disable_reason = .none;
 
-    // Unfired think_bound MUST NOT force legacy_dflash to plain.
     try testing.expect(!thinkBoundForcesPlain(&gen));
-    try testing.expectEqual(spec_kind.SpecParadigm.legacy_dflash, tickParadigm(false, true, &gen, false));
+    try testing.expectEqual(spec_kind.SpecParadigm.parallel_block, tickParadigm(true, &gen, false));
 
-    // Once think_bound fires, legacy_dflash switches to plain.
     tb.fired = true;
-    try testing.expect(thinkBoundForcesPlain(&gen));
-    try testing.expectEqual(spec_kind.SpecParadigm.none, tickParadigm(false, true, &gen, false));
-
     // Block drafter stays parallel_block after fired bound unless disable_reason == .think_bound.
-    gen.dflash = null;
-    gen.drafter_on = true;
     try testing.expect(!thinkBoundForcesPlain(&gen));
-    try testing.expectEqual(spec_kind.SpecParadigm.parallel_block, tickParadigm(true, false, &gen, false));
+    try testing.expectEqual(spec_kind.SpecParadigm.parallel_block, tickParadigm(true, &gen, false));
     gen.spec_disable_reason = .think_bound;
     try testing.expect(thinkBoundForcesPlain(&gen));
-    try testing.expectEqual(spec_kind.SpecParadigm.none, tickParadigm(true, false, &gen, false));
+    try testing.expectEqual(spec_kind.SpecParadigm.none, tickParadigm(true, &gen, false));
 }
 
 test "spec_dispatch: soloStep does not reject spec_disabled_runtime with error.SpecDisabled" {
-    // Regression guard: runtime-disabled block/MTP/DFlash requests must route into their runner's
+    // Regression guard: runtime-disabled block/MTP requests must route into their runner's
     // internal disabled fallback rather than failing with error.SpecDisabled.
     const io_util = @import("../io_util.zig");
     var gen: Generator = undefined;
@@ -271,25 +208,22 @@ test "spec_dispatch: soloStep does not reject spec_disabled_runtime with error.S
     gen.sampling = .{};
     gen.timer = io_util.Stopwatch.init(testing.io);
     gen.generated_ids = .empty;
-    gen.dflash_state = .{};
     gen.spec_disabled_runtime = true;
     gen.spec_disable_reason = .max_ctx;
     gen.drafter_on = true;
     gen.mtp = null;
-    gen.dflash = null;
     gen.mtp_group_cap = 0;
     gen.mtp_serial_left = 0;
     var xfm: @import("../trunk.zig").Trunk = undefined;
     xfm.spec = .{};
-    if (registry.ofModelType("deepseek_v41")) |tag| {
+    if (meta.ofModelType("deepseek_v41")) |tag| {
         xfm.arch = tag;
         gen.xfm = &xfm;
         try testing.expectEqual(@as(?Generator.DrafterStepResult, null), try soloStep(.parallel_block, &gen, testing.allocator));
     }
-    if (registry.ofModelType("qwen4_exp")) |tag| {
+    if (meta.ofModelType("qwen4_exp")) |tag| {
         xfm.arch = tag;
         gen.xfm = &xfm;
         try testing.expectEqual(@as(?Generator.DrafterStepResult, null), try soloStep(.autoregressive_mtp, &gen, testing.allocator));
-        try testing.expectEqual(@as(?Generator.DrafterStepResult, null), try soloStep(.legacy_dflash, &gen, testing.allocator));
     }
 }

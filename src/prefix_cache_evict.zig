@@ -24,7 +24,7 @@ const sliceQsaHistoryOntoCheckpoint = prefix_arch.aux.sliceQsaHistoryOntoCheckpo
 
 const Entry = types.Entry;
 const Checkout = types.Checkout;
-const DflashSnap = types.DflashSnap;
+const SpecSnap = types.SpecSnap;
 const EvictionReport = types.EvictionReport;
 const unlimited_entries = types.unlimited_entries;
 const MIN_CANCELLED_COMMIT_TOKENS = types.MIN_CANCELLED_COMMIT_TOKENS;
@@ -52,7 +52,7 @@ pub fn liveCacheBytes(cache: *const KVCache) u64 {
 }
 
 /// Resident bytes of a speculative-side snap: the KV plus an in-checkpoint head's QSA aux half.
-pub fn specSnapBytes(snap: *const DflashSnap) u64 {
+pub fn specSnapBytes(snap: *const SpecSnap) u64 {
     var total = snapshotBytes(&snap.snapshot);
     if (snap.head_aux) |a| {
         // Only the two the head owns: its `conv_state`/`ssm_state` are empty handles.
@@ -524,12 +524,6 @@ pub fn persistEntryToDisk(
     defer if (mlx.engine.isStream(s)) mlx.engine.trim();
     const tokens = e.tokens[0..text_len];
     const media = types.MediaStamp.of(e.vision_key, e.media_start);
-    const dflash_spec: ?kv_disk_cache.SpecCommit = if (e.dflash) |*df| .{
-        .entries = df.snapshot.entries,
-        .step = df.snapshot.step,
-        .config = df.snapshot.config,
-        .base_pos = df.base_pos,
-    } else null;
     const mtp_spec: ?kv_disk_cache.SpecCommit = if (e.mtp) |*mm| .{
         .entries = mm.snapshot.entries,
         .step = mm.snapshot.step,
@@ -543,23 +537,19 @@ pub fn persistEntryToDisk(
         null
     else
         .{ .window = e.snapshot.swa_ring_window, .cps = e.ring_cps orelse &.{} };
-    const outcome = (if (e.rows) |*rows|
-        rows.persist(d, tokens, e.has_tools, media, e.ssm_checkpoints, dflash_spec, whole, s)
-    else
-        d.appendCommitWith(.{
-            .kv_entries = e.snapshot.entries,
-            .step = e.snapshot.step,
-            .config = e.snapshot.config,
-            .tokens = tokens,
-            .has_tools = e.has_tools,
-            .ssm_checkpoints = e.ssm_checkpoints,
-            .dflash_snap = dflash_spec,
-            .mtp_snap = mtp_spec,
-            .ring = ring_commit,
-            .vision_key = media.key,
-            .media_start = media.start,
-            .restored = e.disk_restored,
-        }, s, .{ .whole = whole })) catch |err| {
+    const outcome = d.appendCommitWith(.{
+        .kv_entries = e.snapshot.entries,
+        .step = e.snapshot.step,
+        .config = e.snapshot.config,
+        .tokens = tokens,
+        .has_tools = e.has_tools,
+        .ssm_checkpoints = e.ssm_checkpoints,
+        .mtp_snap = mtp_spec,
+        .ring = ring_commit,
+        .vision_key = media.key,
+        .media_start = media.start,
+        .restored = e.disk_restored,
+    }, s, .{ .whole = whole }) catch |err| {
         log.warn("  [disk-cache] lazy persist failed: {s}\n", .{@errorName(err)});
         return .failed;
     };
@@ -665,16 +655,12 @@ pub fn Ops(comptime HotPrefixCache: type, comptime restoreMoveEnabled: fn () boo
             for (self.entries.items) |*e| {
                 const c = if (e.checkout) |*taken| taken else continue;
                 if (c.slot != slot_id or c.donated != null) continue;
-                c.donated = snapshotBytes(&e.snapshot) + e.rows_bytes;
+                c.donated = snapshotBytes(&e.snapshot);
                 e.snapshot.releaseHandles();
-                if (e.rows) |*rows| rows.releaseHandles();
                 // The slot restored its draft-side history already; nothing reads a checked-out record's copy.
-                const draft = e.dflash_bytes + e.mtp_bytes;
-                if (e.dflash) |*d| d.deinit();
-                e.dflash = null;
+                const draft = e.mtp_bytes;
                 if (e.mtp) |*m| m.deinit();
                 e.mtp = null;
-                e.dflash_bytes = 0;
                 e.mtp_bytes = 0;
                 e.kv_bytes -|= draft;
                 self.current_kv_bytes -|= draft;
@@ -1006,7 +992,7 @@ pub fn Ops(comptime HotPrefixCache: type, comptime restoreMoveEnabled: fn () boo
             const old_snap_bytes = snapshotBytes(&e.snapshot);
             // Only an entry whose whole bill is rows, checkpoints and spec payloads is re-billed here.
             if (e.ring_cps != null or ringedBytes(&e.snapshot) > 0 or
-                e.kv_bytes != old_snap_bytes + e.ssm_bytes + e.dflash_bytes + e.mtp_bytes) return "state this trim does not bill";
+                e.kv_bytes != old_snap_bytes + e.ssm_bytes + e.mtp_bytes) return "state this trim does not bill";
             if (need >= e.kv_bytes) return "needs more than the entry holds";
             const allow = e.kv_bytes - need;
             const row_bytes = snapshotRowBytes(&e.snapshot);
@@ -1075,9 +1061,6 @@ pub fn Ops(comptime HotPrefixCache: type, comptime restoreMoveEnabled: fn () boo
             e.ssm_checkpoints = new_cps;
             e.ssm_checkpoints_cap = new_cps_cap;
             e.ssm_bytes = ssm;
-            if (e.dflash) |*d| d.deinit();
-            e.dflash = null;
-            e.dflash_bytes = 0;
             if (e.mtp) |*m| m.deinit();
             e.mtp = null;
             e.mtp_bytes = 0;
@@ -1095,7 +1078,7 @@ pub fn Ops(comptime HotPrefixCache: type, comptime restoreMoveEnabled: fn () boo
 
         /// An entry dropped for room (a budget, the entry cap, a prefill): a tier-counter eviction, which an SSD-first spill is not.
         pub fn evictForSpace(self: *HotPrefixCache, idx: usize, reason: []const u8) void {
-            cache_stats.process.recordEviction(.hot, self.entries.items[idx].kv_bytes);
+            cache_stats.shared().process.recordEviction(.hot, self.entries.items[idx].kv_bytes);
             evictAt(self, idx, reason);
         }
 
@@ -1251,7 +1234,7 @@ pub fn Ops(comptime HotPrefixCache: type, comptime restoreMoveEnabled: fn () boo
                 const i = lruIndexExcludingIds(self, protect, null) orelse break;
                 const held: u64 = self.entries.items[i].tokens.len;
                 if (defer_spill) {
-                    cache_stats.process.recordEviction(.hot, self.entries.items[i].kv_bytes);
+                    cache_stats.shared().process.recordEviction(.hot, self.entries.items[i].kv_bytes);
                     var evicted = self.entries.swapRemove(i);
                     const tokens_len = evicted.tokens.len;
                     const kv_mb = @as(f64, @floatFromInt(evicted.kv_bytes)) / (1024.0 * 1024.0);

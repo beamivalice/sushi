@@ -4,74 +4,21 @@ const codebook_tables = @import("sushi_exl3").codebook_tables;
 const st = @import("../core/safetensors.zig");
 const pair_search = @import("pair_search.zig");
 const encode_common = @import("encode_common.zig");
+const types = @import("types.zig");
 const expectError = @import("../core/test_expect.zig").expectError;
 
-pub const tile_len = encode_common.tile_len;
-
-pub const Error = error{ RateUnsupported, WindowTooNarrow, WindowUnsupported, ShapeMismatch, CodebookUnsupported, PinPassUnsupported } || std.mem.Allocator.Error;
-
-/// Pass 0 of the tail-biting search only picks the pin, the state entering position 0. It covers `pin_pass` positions
-/// on each side of the wrap; the full 128 is the whole tile. A multiple of 16 keeps both ends on the rate pattern's period.
-pub const full_pin_pass: u32 = tile_len / 2;
-pub const default_pin_pass: u32 = 64;
-
-pub fn validPinPass(pin_pass: u32) bool {
-    return pin_pass >= 16 and pin_pass <= full_pin_pass and pin_pass % 16 == 0;
-}
-
-/// How a codeword decodes in the scalar search: SPEC1 through its table's row for the rate (`HashMask`).
-/// PAIR1's pair codec (`pair_search.zig`) reads two weights from one window, which the scalar trellis does not model.
-pub const Code = union(enum) {
-    hash_mask: format.HashMask,
-
-    pub fn of(dec: format.Decode, rate: format.Rate) ?Code {
-        return switch (dec.codebook) {
-            .spec1 => if (dec.hashMask(rate)) |hm| .{ .hash_mask = hm } else null,
-            .pair1, .mcg, .mul1, .std1, .alpha => null,
-        };
-    }
-
-    /// The weight a codeword decodes to, as F16 bits: the host decoders the engine's kernels are held to.
-    pub fn value(self: Code, cw: u16) u16 {
-        return switch (self) {
-            .hash_mask => |hm| format.decodeHashMask(cw, hm),
-        };
-    }
-};
-
-/// Whether the codebook's pair comes from a named table the pack must carry.
-pub fn needsTable(cb: format.Codebook) bool {
-    return cb == .spec1;
-}
-
-/// A table the scalar search can encode against: SPEC1 only (never PAIR1's pair codec or retired STD1).
-pub fn tableSearchable(t: *const codebook_tables.Table) bool {
-    return t.codebook == .spec1;
-}
-
-/// The rates the GPU search and the shard writer run: `--experts-k`'s range in steps of one eighth of a bit.
-pub fn runnableRate(rate: format.Rate) bool {
-    return rate.n % 2 == 0 and rate.n >= 24 and rate.n <= format.Rate.max_n;
-}
-
-/// The codebooks the encoder searches: SPEC1 at a rate its table has a row for,
-/// and PAIR1 (`pair_search`) at window 16 or at window 18 from K2.75 to K4.
-pub fn searchable(dec: format.Decode, rate: format.Rate) bool {
-    if ((dec.window == .w18 or dec.window == .w16_18) and dec.codebook != .pair1) return false;
-    return Code.of(dec, rate) != null or pairSearchable(dec, rate);
-}
-
-pub fn pairSearchable(policy: format.Decode, rate: format.Rate) bool {
-    const dec = policy.effectiveForRate(rate);
-    if (dec.codebook != .pair1 or (dec.window != .w16 and !(dec.window == .w18 and rate.n >= 44))) return false;
-    if (dec.table) |tid| if (codebook_tables.tableAt(tid, .pair1) == null) return false;
-    return format.pair1Pair(rate) != null;
-}
-
-/// A table the search can encode against: SPEC1 or PAIR1.
-pub fn tableSearchableAny(t: *const codebook_tables.Table) bool {
-    return t.codebook == .spec1 or t.codebook == .pair1;
-}
+pub const tile_len = types.encode.tile_len;
+pub const Error = types.encode.Error;
+pub const full_pin_pass = types.encode.full_pin_pass;
+pub const default_pin_pass = types.encode.default_pin_pass;
+pub const validPinPass = types.encode.validPinPass;
+pub const Code = types.encode.Code;
+pub const needsTable = types.encode.needsTable;
+pub const tableSearchable = types.encode.tableSearchable;
+pub const runnableRate = types.encode.runnableRate;
+pub const searchable = types.encode.searchable;
+pub const pairSearchable = types.encode.pairSearchable;
+pub const tableSearchableAny = types.encode.tableSearchableAny;
 
 pub const Work = struct {
     cost: [2][]f64,

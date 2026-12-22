@@ -711,7 +711,7 @@ fn emitManifestFile(io: std.Io, gpa: std.mem.Allocator, out_path: []const u8) !v
         \\  "gen_metallib": "../bin/gen-metallib",
         \\  "metallib": "sushi.metallib",
         \\  "custom_flags": ["-x", "metal", "-fmetal-math-mode=safe", "-mmacosx-version-min=26.2"],
-        \\  "stock_flags": ["-x", "metal", "-fno-fast-math", "-mmacosx-version-min=26.2", "-Ilib/mlx-src"],
+        \\  "stock_flags": ["-x", "metal", "-fno-fast-math", "-mmacosx-version-min=26.2", "-Isrc/tensor/metallib"],
         \\  "stock_units": [
         \\    "src/tensor/metallib/quantized.metal",
         \\    "src/tensor/metallib/quantized_nax.metal",

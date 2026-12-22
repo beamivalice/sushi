@@ -113,22 +113,19 @@ Index: [AGENTS.md](../AGENTS.md#docs-index). Related: [server-tool-calling](serv
   | `qwen4_exp` (Qwen) | `off`, `low`, `medium`, `xhigh` | `medium` | `low\|medium\|xhigh` | Caps: `low` 2048, `medium` 8192; folds: `high`/`max` → `xhigh`. Under an `off` default (`--think off` or file), silent requests and bare `enable_thinking: true` stay off unless an effort word or budget is passed (`holdOffDefault`). |
   | `qwen4_moe` (Qwen4) | `off`, `low`, `high`, `xhigh` | `high` | `low\|high\|xhigh` | Uncapped; folds: `medium` → `high`, `max` → `xhigh`. |
   | `deepseek_v41` (DeepSeek) | `off`, `low`, `medium`, `high`, `xhigh`, `max` | `high` | Scale `1..100` (`50,62,75,87,100`) | Uncapped; 50/75/100 map to encoder words (`chat.scaleEffortFor`). |
-  | `glm5_next` (GLM) | `low`, `high`, `max` | `high` | `low\|high\|max` | Uncapped; `off` cannot be offered (400); folds: `medium` → `high`, `xhigh` → `max`. |
-  | `hy_v4_flash` (Hy4) | `off`, `low`, `medium`, `high`, `xhigh`, `max` | `high` | `high\|max` (`off` = `no_think`) | Caps: `low` 2048, `medium` 16384 (both send `high`); `xhigh`/`max` send `max`; aliases `minimal` → `low`, `on` → `high`. |
   | `step5_vl` (Step-5) | `low`, `medium`, `high`, `xhigh`, `max` | `high` | `low\|medium\|high\|xhigh\|max` | Uncapped; `off` cannot be offered (400). |
   | `mistral5` (Mistral 5) | `low`, `high`, `max` | `high` | `low\|high\|max` | Uncapped; `off` cannot be offered (400); no built-in folds (`medium`/`xhigh` refused unless configured with `offered: true` + valid `sends`). |
-  | `mimo_v2` (fixed, no table) | `off`, `on` | model default | — | Silent on-fold for any thinking word, uncapped. |
 
 - **Folds**: built-in folds serve at their target, log `[effort]`, and return `X-Sushi-Effort-Notice` + `effort_notice` (unless an operator sets `offered` explicitly on that row). Unoffered `off` refuses all disable spellings (`thinkingOffRefused`). Effort resolves statelessly per turn; `TokenizeCache` keys on both `enable_thinking` and `reasoning_effort`.
 - **Decode-time reasoning budget (`request_arm.armThinkBound`, `scheduler.thinkBoundTick`)**: precedence is explicit request budget > served effort arm cap (omitted effort takes default word's cap; `--think` > file default > built-in). At the budget, commits early-stop line + atomic closer + `chat.answerSeparator` in one forward (`commitForcedTokens`), checked on plain batched ticks too (`tests/test_reasoning_budget_stream.sh`).
-- **`preserve_thinking`** (Qwen, Hy4-Flash): `chat_template_kwargs.preserve_thinking` > `--preserve-thinking` > `model-settings.json` > template default.
+- **`preserve_thinking`** (Qwen): `chat_template_kwargs.preserve_thinking` > `--preserve-thinking` > `model-settings.json` > template default.
 
 <a id="effort-tables"></a>
 ### Effort tables API (`model-settings.json` & `/v1/settings`)
 
-- Stored under `"effort:<family>"` (`qwen4_exp`, `qwen4_moe`, `deepseek_v41`, `glm5_next`, `hy_v4_flash`, `step5_vl`, `mistral5`) holding `default` and per-word diffs `{offered, sends, cap}` (`effort.normalize` strips defaults). `off` refuses `sends`/`cap`; unofferable `off` refuses `offered: true`; `default` must stay offered; under `--think`, the flag's word cannot be unoffered.
+- Stored under `"effort:<family>"` (`qwen4_exp`, `qwen4_moe`, `deepseek_v41`, `step5_vl`, `mistral5`) holding `default` and per-word diffs `{offered, sends, cap}` (`effort.normalize` strips defaults). `off` refuses `sends`/`cap`; unofferable `off` refuses `offered: true`; `default` must stay offered; under `--think`, the flag's word cannot be unoffered.
 - Saves validate atomically under `model_settings.lockWrites` (400 on error) and publish live via spinlocked `effort.publish` (no reload needed; startup parses leniently, logging skipped invalid fields).
-- `GET /v1/settings` exposes `effort: {applies, families}` with `sends` spec, `off_offerable`, `default`, and six `rows` (`builtin`, `file`, `value`). `POST /v1/settings` accepts `{"effort":{"<family>": null | {"default": word|null, "<word>": row|null}}}` (unknown family / `mimo_v2` returns 400 `unknown_setting`; `tests/test_effort_table.sh`).
+- `GET /v1/settings` exposes `effort: {applies, families}` with `sends` spec, `off_offerable`, `default`, and six `rows` (`builtin`, `file`, `value`). `POST /v1/settings` accepts `{"effort":{"<family>": null | {"default": word|null, "<word>": row|null}}}` (unknown family returns 400 `unknown_setting`; `tests/test_effort_table.sh`).
 
 ## Constrained JSON
 
@@ -168,7 +165,7 @@ Index: [AGENTS.md](../AGENTS.md#docs-index). Related: [server-tool-calling](serv
 - **Expert-stream counters (`src/expert_stats.zig`)**: `/metrics.json` `expert_stream`: `{engines, cache_bytes, forwards, forward_ns, routes, hits, fill_bytes, fill_ns, ssd_read_bytes}` (Prometheus `sushi:expert_stream_*`).
 - **`/props`**:
   - `memory`: `total_bytes` (`hw.memsize`), `active_bytes`, `peak_bytes` (`Ledger.peak` on ledger loads), `kv_cache_bytes`, `process_active_bytes`, `process_peak_bytes`, `process_metal_bytes`, `ledger`, `max_safe_context` (same builder with or without a model).
-  - `settings`: `engine` (`sushi-cooler` or `mlx`), `drafter` (`dspark|dfly2|dflash2|dflash|none`), `mtp`, `loop` (`supported`, `exit_supported`, `baked_available`, `active`, `depth`, `trained_passes`, `cd_omega`, `cd_ref`, `exit_cos`, `source`), `prefix_cache` (`ram_enabled`, `mem_bytes`, `disk_bytes`, `disk_used_bytes`, `disk_entries`, `disk_written_bytes`, `volume`), `prefill_decode_share`, `max_concurrent` (1..64), `max_kv_tokens`, `reserved_tokens`, and optional `memory_budget_gb` / `weight_budget_gb` when active.
+  - `settings`: `engine` (`sushi-cooler`), `drafter` (`dspark|none`), `mtp`, `loop` (`supported`, `exit_supported`, `baked_available`, `active`, `depth`, `trained_passes`, `cd_omega`, `cd_ref`, `exit_cos`, `source`), `prefix_cache` (`ram_enabled`, `mem_bytes`, `disk_bytes`, `disk_used_bytes`, `disk_entries`, `disk_written_bytes`, `volume`), `prefill_decode_share`, `max_concurrent` (1..64), `max_kv_tokens`, `reserved_tokens`, and optional `memory_budget_gb` / `weight_budget_gb` when active.
   - Also exposes `total_slots`, `template_fallbacks`, `update`, and adaptive peer metadata (`server_version`, `pack_identity`, `settings_key`, `cache_transfer`).
 
 <a id="ssd-prefix-cache-and-settings-v1prefix-cache-v1settings"></a>

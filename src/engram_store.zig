@@ -17,41 +17,20 @@ const std = @import("std");
 const builtin = @import("builtin");
 const io_util = @import("io_util.zig");
 const status = @import("status.zig");
+const store_types = @import("engram_store_types.zig");
 const expectError = @import("test_expect.zig").expectError;
 
 pub const EngramStore = @This();
 
 /// The most Engram modules a model carries, the longest n-gram and the most hash heads an n-gram size takes.
-pub const max_modules = 4;
-pub const max_ngram = 8;
-pub const max_heads = 16;
-pub const MAX_COLS = (max_ngram - 1) * max_heads;
+pub const max_modules = store_types.max_modules;
+pub const max_ngram = store_types.max_ngram;
+pub const max_heads = store_types.max_heads;
+pub const MAX_COLS = store_types.MAX_COLS;
 
 /// A model's Engram modules: the layer each sits at, the id its hash multipliers are drawn with, its table's rows, and
 /// the hash's shape.
-pub const Geometry = struct {
-    n: u32 = 0,
-    layers: [max_modules]u32 = @splat(0),
-    /// The multipliers of module i are numpy `default_rng(seed + 10007 * hash_ids[i])` draws.
-    hash_ids: [max_modules]u32 = @splat(0),
-    seed: u32 = 0,
-    rows: [max_modules]u64 = @splat(0),
-    max_ngram: u32 = 0,
-    vocab_size: u64 = 0,
-    heads: u32 = 0,
-    head_dim: u32 = 0,
-    pad_id: u32 = 0,
-    compressed_vocab: u32 = 0,
-
-    pub fn cols(self: Geometry) u32 {
-        return (self.max_ngram -| 1) * self.heads;
-    }
-
-    pub fn layerAt(self: Geometry, layer: usize) ?usize {
-        for (self.layers[0..self.n], 0..) |l, i| if (l == layer) return i;
-        return null;
-    }
-};
+pub const Geometry = store_types.Geometry;
 
 /// Immutable after load. Detached prefetch workers retain the same packed sidecar.
 pub const ScaleBuf = struct {
@@ -61,7 +40,7 @@ pub const ScaleBuf = struct {
     rows: usize,
     stride: usize = 0,
     lut: [16]u8 = @splat(0),
-    bits: enum { raw, two, four } = .raw,
+    bits: store_types.ScaleBufBits = .raw,
     flags: []const u8 = &.{},
     exceptions: []const u8 = &.{},
 
@@ -207,128 +186,30 @@ pub const ScaleBuf = struct {
 };
 
 /// Auto keeps 1M rows per table with inline scales. Larger caches are opt-in.
-pub const cache_rows: u64 = 1 << 20;
-pub const expanded_cache_rows: u64 = 4 << 20;
-pub const large_cache_rows: u64 = 8 << 20;
-pub const max_cache_rows: u64 = 16 << 20;
+pub const cache_rows = store_types.cache_rows;
+pub const expanded_cache_rows = store_types.expanded_cache_rows;
+pub const large_cache_rows = store_types.large_cache_rows;
+pub const max_cache_rows = store_types.max_cache_rows;
 /// Reserve the model footprint when checking headroom for whole-table mapping.
-pub const assumed_model_bill_bytes: u64 = 200 << 30;
+pub const assumed_model_bill_bytes = store_types.assumed_model_bill_bytes;
 /// Per-field pins shared by admission and loading. Null selects Auto.
-pub const EnvOverrides = struct {
-    resident_scales: ?bool = null,
-    cache_rows: ?u64 = null,
-};
+pub const EnvOverrides = store_types.EnvOverrides;
 
-pub fn cacheLabel(buf: []u8, rows: u64, bytes: u64) []const u8 {
-    if (bytes == 0) return "off (0 MB)";
-    const unit: u64 = if (rows % (1 << 20) == 0) 1 << 20 else if (rows % 1024 == 0) 1024 else 1;
-    return std.fmt.bufPrint(buf, "{d}{s} rows/table ({d:.0} MB)", .{ rows / unit, if (unit == 1) "" else if (unit == 1024) "K" else "M", @as(f64, @floatFromInt(bytes)) / 1e6 }) catch unreachable;
-}
+pub const cacheLabel = store_types.cacheLabel;
 
 /// Copyable sizing facts for a loaded model or a discovery stub. Keep the
 /// doorkeeper, set rounding and small-table clamp in the same bill as the loader.
-pub const CacheGeometry = struct {
-    rows: [max_modules]u64 = @splat(0),
-    width: u32 = 0,
-    sdim: u32 = 0,
-    scale_bytes: u64 = 0,
-    can_keep_scales: bool = false,
-    auto_rows: u64 = 0,
-    min_rows: u64 = cache_rows,
-    max_rows: u64 = max_cache_rows,
+pub const CacheGeometry = store_types.CacheGeometry;
 
-    pub fn autoScales(self: CacheGeometry, cap: u64) bool {
-        return self.can_keep_scales and std.mem.max(u64, &self.rows) > cap;
-    }
-
-    pub fn bytes(self: CacheGeometry, cap: u64, resident: bool) u64 {
-        var total: u64 = 0;
-        for (self.rows) |n| total +|= RowCache.bytesFor(@min(n, cap), self.width, if (resident) 0 else self.sdim);
-        return total;
-    }
-};
-
-pub const Source = enum { default, env, settings, cli };
-
-pub const Options = struct {
-    pins: EnvOverrides = .{},
-    rows_source: Source = .default,
-    scales_source: Source = .default,
-
-    pub fn resolve(cli: @import("flag_value.zig").TableCacheFlags, saved: EnvOverrides, env: EnvOverrides) Options {
-        return .{
-            .pins = .{
-                .cache_rows = if (cli.rows) |v| v.value() else saved.cache_rows orelse env.cache_rows,
-                .resident_scales = if (cli.scales) |v| v.value() else saved.resident_scales orelse env.resident_scales,
-            },
-            .rows_source = if (cli.rows != null) .cli else if (saved.cache_rows != null) .settings else if (env.cache_rows != null) .env else .default,
-            .scales_source = if (cli.scales != null) .cli else if (saved.resident_scales != null) .settings else if (env.resident_scales != null) .env else .default,
-        };
-    }
-};
-
-pub const HostPolicy = struct {
-    headroom: u64,
-    options: Options,
-
-    pub fn forLoad(self: HostPolicy, e: Geometry, available: u64) HostPlan {
-        return hostPlanForLoadWith(e, self.headroom, available, self.options.pins);
-    }
-};
-
-/// Planned host memory for a model's Engram tables (RowCaches + optional RAM-resident e8m0 scale tables).
-pub const HostPlan = struct {
-    cache_rows_per_table: u64 = cache_rows,
-    resident_scales: bool = false,
-    row_cache_bytes: u64 = 0,
-    scale_bytes: u64 = 0,
-
-    pub fn totalBytes(self: HostPlan) u64 {
-        return self.row_cache_bytes +| self.scale_bytes;
-    }
-
-    /// Scale bytes stored inside each `RowCache` entry (`0` when scales are RAM-resident so `RowCache.s` is omitted).
-    pub fn cacheSdim(self: HostPlan, head_dim: u32) u32 {
-        return if (self.resident_scales) 0 else head_dim / 32;
-    }
-};
+pub const Source = store_types.Source;
+pub const Options = store_types.Options;
+pub const HostPolicy = store_types.HostPolicy;
+pub const HostPlan = store_types.HostPlan;
 
 /// Total host bytes of all e8m0 scale tables across `e`'s modules (0 for tables without scales).
-pub fn scaleBytes(e: Geometry) u64 {
-    const sdim: u64 = e.head_dim / 32;
-    if (sdim == 0) return 0;
-    var total: u64 = 0;
-    for (e.rows[0..e.n]) |rows| total +|= ScaleBuf.maxBilledBytes(rows, sdim);
-    return total;
-}
-
-pub fn parseEnvBool(raw: []const u8) ?bool {
-    if (std.ascii.eqlIgnoreCase(raw, "1") or std.ascii.eqlIgnoreCase(raw, "true") or
-        std.ascii.eqlIgnoreCase(raw, "on") or std.ascii.eqlIgnoreCase(raw, "yes")) return true;
-    if (std.ascii.eqlIgnoreCase(raw, "0") or std.ascii.eqlIgnoreCase(raw, "false") or
-        std.ascii.eqlIgnoreCase(raw, "off") or std.ascii.eqlIgnoreCase(raw, "no")) return false;
-    return null;
-}
-
-pub fn parseEnvRows(raw: []const u8) ?u64 {
-    if (std.mem.eql(u8, raw, "0") or std.mem.eql(u8, raw, "off")) return 0;
-    if (raw.len == 0) return null;
-    var mult: u64 = 1;
-    var digits = raw;
-    const last = raw[raw.len - 1];
-    if (last == 'k' or last == 'K') {
-        mult = 1 << 10;
-        digits = raw[0 .. raw.len - 1];
-    } else if (last == 'm' or last == 'M') {
-        mult = 1 << 20;
-        digits = raw[0 .. raw.len - 1];
-    }
-    if (digits.len == 0) return null;
-    const base = std.fmt.parseInt(u64, digits, 10) catch return null;
-    const rows = std.math.mul(u64, base, mult) catch return null;
-    if (rows < RowCache.WAYS) return null;
-    return rows;
-}
+pub const scaleBytes = store_types.scaleBytes;
+pub const parseEnvBool = store_types.parseEnvBool;
+pub const parseEnvRows = store_types.parseEnvRows;
 
 pub fn envOverrides() EnvOverrides {
     var out: EnvOverrides = .{};
@@ -351,34 +232,11 @@ pub fn defaultHeadroomBytes() u64 {
 }
 
 /// Estimated RAM headroom above a full Engram model's resident bill, honoring an optional `--memory-budget-gb` cap.
-pub fn headroomBytesForBudget(total_mem: u64, budget_bytes: u64) u64 {
-    const effective = if (budget_bytes == 0) total_mem else if (total_mem > 0) @min(total_mem, budget_bytes) else budget_bytes;
-    return effective -| assumed_model_bill_bytes;
-}
-
-fn computeRowCacheBytes(e: Geometry, cap_rows: u64, resident_scales: bool) u64 {
-    const sdim: u32 = if (resident_scales) 0 else e.head_dim / 32;
-    var row_cache_bytes: u64 = 0;
-    for (e.rows[0..e.n]) |rows| {
-        row_cache_bytes +|= RowCache.bytesFor(@min(cap_rows, rows), e.head_dim, sdim);
-    }
-    return row_cache_bytes;
-}
+pub const headroomBytesForBudget = store_types.headroomBytesForBudget;
 
 /// Headroom governs whole-table mapping separately. A resident scale buffer
 /// replaces the inline scale bytes in each cached row.
-pub fn hostPlanWith(e: Geometry, _: u64, env: EnvOverrides) HostPlan {
-    if (e.n == 0) return .{};
-    const chosen_cache_rows = env.cache_rows orelse cache_rows;
-    const s_bytes = if (env.resident_scales orelse false) scaleBytes(e) else 0;
-    const resident_scales = s_bytes != 0;
-    return .{
-        .cache_rows_per_table = chosen_cache_rows,
-        .resident_scales = resident_scales,
-        .row_cache_bytes = computeRowCacheBytes(e, chosen_cache_rows, resident_scales),
-        .scale_bytes = s_bytes,
-    };
-}
+pub const hostPlanWith = store_types.hostPlanWith;
 
 /// Host memory plan for `e` using current environment overrides.
 pub fn hostPlanForHeadroom(e: Geometry, free_above_bill: u64) HostPlan {
@@ -391,9 +249,7 @@ pub fn hostPlan(e: Geometry) HostPlan {
 }
 
 /// Loading uses the same fixed caps as admission, including under memory pressure.
-pub fn hostPlanForLoadWith(e: Geometry, free_above_bill: u64, _: u64, env: EnvOverrides) HostPlan {
-    return hostPlanWith(e, free_above_bill, env);
-}
+pub const hostPlanForLoadWith = store_types.hostPlanForLoadWith;
 
 pub fn hostPlanForLoad(e: Geometry, live_avail: u64) HostPlan {
     return hostPlanForLoadWith(e, defaultHeadroomBytes(), live_avail, envOverrides());
@@ -406,58 +262,26 @@ pub fn cacheBytes(e: Geometry) u64 {
 }
 
 /// One `(min_ram_bytes, cap_rows)` rung for `tieredCacheCapRows`, ordered ascending by `min_ram_bytes`.
-pub const CacheTier = struct {
-    min_ram_bytes: u64,
-    cap_rows: u64,
-};
+pub const CacheTier = store_types.CacheTier;
 
 /// Default headroom-gated row-cache tiers for a single small-row SSD table
 /// (`< 32 GiB`: off, `32..63 GiB`: 256K, `64..127 GiB`: 512K, `>= 128 GiB`: 1M rows).
-pub const default_single_table_tiers = [_]CacheTier{
-    .{ .min_ram_bytes = 32 << 30, .cap_rows = 256 << 10 },
-    .{ .min_ram_bytes = 64 << 30, .cap_rows = 512 << 10 },
-    .{ .min_ram_bytes = 128 << 30, .cap_rows = 1 << 20 },
-};
+pub const default_single_table_tiers = store_types.default_single_table_tiers;
 
 /// Effective host RAM ceiling given total physical RAM and an optional budget in tenths of GiB (`0` = uncapped).
-pub fn effectiveRamBytes(total_mem: u64, budget_tenths_gib: u32) u64 {
-    const budget: u64 = if (budget_tenths_gib > 0) (@as(u64, budget_tenths_gib) * (1 << 30)) / 10 else 0;
-    if (budget == 0) return total_mem;
-    return if (total_mem > 0) @min(total_mem, budget) else budget;
-}
+pub const effectiveRamBytes = store_types.effectiveRamBytes;
 
 /// Selects the highest tier in `tiers` (ordered ascending by `min_ram_bytes`) satisfied by `ram_bytes`,
 /// or `0` when below the first tier.
-pub fn tieredCacheCapRows(ram_bytes: u64, tiers: []const CacheTier) u64 {
-    var cap: u64 = 0;
-    for (tiers) |tier| {
-        if (ram_bytes >= tier.min_ram_bytes) cap = tier.cap_rows else break;
-    }
-    return cap;
-}
+pub const tieredCacheCapRows = store_types.tieredCacheCapRows;
 
 /// Resolves the row-cache capacity for `ram_bytes` against `tiers`, honoring `env.cache_rows`
 /// (`SUSHI_ENGRAM_CACHE_ROWS`) when set.
-pub fn tieredCacheCapRowsWithEnv(ram_bytes: u64, tiers: []const CacheTier, env: EnvOverrides) u64 {
-    return env.cache_rows orelse tieredCacheCapRows(ram_bytes, tiers);
-}
+pub const tieredCacheCapRowsWithEnv = store_types.tieredCacheCapRowsWithEnv;
 
 /// Host bytes billed by a scale-free (`sl == 0`) `RowCache` for a single table of `table_rows` rows of
 /// `row_bytes` bytes each (`row_bytes <= max_row_bytes`), sized from `ram_bytes`, `tiers`, and `env`.
-pub fn singleTableRowCacheBytes(
-    table_rows: u64,
-    row_bytes: u64,
-    max_row_bytes: u64,
-    ram_bytes: u64,
-    tiers: []const CacheTier,
-    env: EnvOverrides,
-) u64 {
-    if (table_rows == 0 or row_bytes == 0 or row_bytes > max_row_bytes) return 0;
-    const wl = std.math.cast(u32, row_bytes) orelse return 0;
-    const cap_rows = tieredCacheCapRowsWithEnv(ram_bytes, tiers, env);
-    if (cap_rows == 0) return 0;
-    return RowCache.bytesFor(@min(cap_rows, table_rows), wl, 0);
-}
+pub const singleTableRowCacheBytes = store_types.singleTableRowCacheBytes;
 
 /// Scan-resistant rows held in RAM by row id: 8-way set-associative LRU with a compact 1-bit
 /// 2-hit Bloom/doorkeeper admission filter.
@@ -485,10 +309,7 @@ pub const RowCache = struct {
     pub const DOORKEEPER_MAX_BITS: u64 = 64 << 20;
     const TRY_LOOKUP_STACK_SLOTS: usize = 4096;
 
-    pub const CachedRaw = struct {
-        w: []align(4) u8,
-        s: []align(4) u8,
-    };
+    pub const CachedRaw = store_types.RowCache.CachedRaw;
 
     comptime {
         std.debug.assert(WAYS == 8);
@@ -1699,29 +1520,14 @@ pub const InFlightDiag = struct {
 };
 
 /// Type-erased callback table for intrusive async prefetch jobs queued onto `PoolCore`.
-pub const PrefetchVTable = struct {
-    run_body: *const fn (node: *PrefetchNode, core: *PoolCore) void,
-    retain: *const fn (node: *PrefetchNode) void,
-    release: *const fn (node: *PrefetchNode) void,
-    mark_ended: *const fn (node: *PrefetchNode) void,
-    request_stop: *const fn (node: *PrefetchNode) void,
-    is_ended: *const fn (node: *const PrefetchNode) bool,
-};
+pub const PrefetchVTable = store_types.PrefetchVTable;
 
 /// Intrusive queue node embedded in `engram.Prefetch` so `PoolCore` stays decoupled and MLX-free.
-pub const PrefetchNode = struct {
-    vtable: *const PrefetchVTable,
-    next: ?*PrefetchNode = null,
-    pool: ?*ReadPool = null,
-    core: ?*PoolCore = null,
-    /// `true`: queued ahead of normal jobs (an imminent span's prefetch); the queue is stable,
-    /// so FIFO holds within each class and results (row bytes) are unchanged either way.
-    priority: bool = false,
-};
+pub const PrefetchNode = store_types.PrefetchNode;
 
 /// Generic per-part worker callback for `PoolCore.runTasks` / `ReadPool.runTasks`.
-pub const TaskFn = *const fn (ctx: *anyopaque, part_idx: usize, parts: usize, slot_idx: usize) bool;
-pub const StopFn = *const fn (ctx: *anyopaque) bool;
+pub const TaskFn = store_types.TaskFn;
+pub const StopFn = store_types.StopFn;
 
 /// Max concurrent prefetch runners per `PoolCore`: enough for an imminent-span job plus a
 /// warm/ahead job to overlap, bounded so stray `part_busy` serialization stays cheap.
@@ -1786,6 +1592,14 @@ pub const PoolCore = struct {
             return if (self.is_stopped) |f| f(self.ctx) else false;
         }
     };
+
+    pub inline fn asHandle(self: *PoolCore) *store_types.PoolCore {
+        return @ptrCast(self);
+    }
+
+    pub inline fn fromHandle(h: *store_types.PoolCore) *PoolCore {
+        return @ptrCast(@alignCast(h));
+    }
 
     pub fn create(gpa: std.mem.Allocator) !*PoolCore {
         const self = try gpa.create(PoolCore);
@@ -1928,7 +1742,7 @@ pub const PoolCore = struct {
         }
         node.vtable.retain(node);
         self.retain();
-        node.core = self;
+        node.core = self.asHandle();
         node.next = null;
         if (self.pf_head == null) {
             self.pf_head = node;
@@ -2017,7 +1831,7 @@ pub const PoolCore = struct {
             self.pf_busy += 1;
             self.pf_mu.unlock(io);
 
-            node.vtable.run_body(node, self);
+            node.vtable.run_body(node, self.asHandle());
 
             self.pf_mu.lockUncancelable(io);
             self.pf_busy -= 1;
@@ -2181,6 +1995,14 @@ pub const ReadPool = struct {
     heartbeat_ns: u64 = default_heartbeat_ns,
     timeout_ns: u64 = default_timeout_ns,
 
+    pub inline fn asHandle(self: *ReadPool) *store_types.ReadPool {
+        return @ptrCast(self);
+    }
+
+    pub inline fn fromHandle(h: *store_types.ReadPool) *ReadPool {
+        return @ptrCast(@alignCast(h));
+    }
+
     pub fn create(gpa: std.mem.Allocator) !*ReadPool {
         const self = try gpa.create(ReadPool);
         errdefer gpa.destroy(self);
@@ -2244,7 +2066,7 @@ pub const ReadPool = struct {
             };
             defer core.release();
             if (comptime builtin.is_test) if (test_hooks.on_before_submit_prefetch) |cb| cb(self, core);
-            node.pool = self;
+            node.pool = self.asHandle();
             switch (core.submitPrefetch(node)) {
                 .submitted => return true,
                 .stopped => {
@@ -2318,19 +2140,12 @@ pub const BatchPool = struct {
     pub const WIDE_INSERT_BATCH: usize = 32;
     const RADIX_SORT_MIN: usize = 512;
 
-    pub const RowRead = struct {
-        row: i64,
-        dst: usize,
-
-        pub fn less(_: void, a: RowRead, b: RowRead) bool {
-            return a.row < b.row;
-        }
-    };
+    pub const RowRead = store_types.BatchPool.RowRead;
 
     /// Reads one `(row_id, region)` payload into `buf`. Returns `false` on out-of-range row or I/O error.
-    pub const ReadSiteFn = *const fn (ctx: *const anyopaque, row_id: i64, region: usize, buf: []u8) bool;
+    pub const ReadSiteFn = store_types.BatchPool.ReadSiteFn;
     /// Emits one raw row payload into every destination index in `refs` (all sharing the same `row`).
-    pub const EmitRowFn = *const fn (ctx: *anyopaque, raw: []const u8, refs: []const RowRead) void;
+    pub const EmitRowFn = store_types.BatchPool.EmitRowFn;
 
     // Worker-updated atomic pread counters isolated at `2 * cache_line` ahead of the
     // `cache_line`-aligned `read_pool` sentinel so parallel `fetchAdd` updates never share
@@ -3889,9 +3704,9 @@ test "ReadPool.submitPrefetch retries on replacement PoolCore when racing with q
         fn fromNode(n: *PrefetchNode) *@This() {
             return @fieldParentPtr("node", n);
         }
-        fn runBody(n: *PrefetchNode, core: *PoolCore) void {
+        fn runBody(n: *PrefetchNode, core: *store_types.PoolCore) void {
             const self = fromNode(n);
-            self.ran_core = core;
+            self.ran_core = PoolCore.fromHandle(core);
             _ = self.ran.fetchAdd(1, .acq_rel);
         }
         fn retain(n: *PrefetchNode) void {
@@ -3902,7 +3717,7 @@ test "ReadPool.submitPrefetch retries on replacement PoolCore when racing with q
             if (self.refs.fetchSub(1, .acq_rel) == 1) {
                 if (self.node.core) |c| {
                     self.node.core = null;
-                    c.release();
+                    PoolCore.fromHandle(c).release();
                 }
             }
         }
@@ -3960,7 +3775,7 @@ test "ReadPool.submitPrefetch retries on replacement PoolCore when racing with q
     try testing.expectEqual(@as(u32, 1), job.ran.load(.acquire));
     try testing.expect(job.ran_core != null);
     try testing.expect(job.ran_core != Hook.quarantined_core);
-    try testing.expect(job.node.core == job.ran_core);
+    try testing.expect(job.node.core == job.ran_core.?.asHandle());
 
     // A non-quarantined stopped core must still mark the node ended and return `true`
     // (never `false`, which would trigger a standalone fallback thread on a stopped pool).
@@ -4722,7 +4537,7 @@ test "PoolCore priority prefetch: priority jobs and multiple runners overlap (c=
         fn fromNode(n: *PrefetchNode) *@This() {
             return @fieldParentPtr("node", n);
         }
-        fn runBody(n: *PrefetchNode, _: *PoolCore) void {
+        fn runBody(n: *PrefetchNode, _: *store_types.PoolCore) void {
             const self = fromNode(n);
             _ = self.ran.fetchAdd(1, .acq_rel);
             while (!self.gate.load(.acquire)) _ = std.c.nanosleep(&.{ .sec = 0, .nsec = std.time.ns_per_ms }, null);
@@ -4736,7 +4551,7 @@ test "PoolCore priority prefetch: priority jobs and multiple runners overlap (c=
             if (self.refs.fetchSub(1, .acq_rel) == 1) {
                 if (self.node.core) |c| {
                     self.node.core = null;
-                    c.release();
+                    PoolCore.fromHandle(c).release();
                 }
             }
         }

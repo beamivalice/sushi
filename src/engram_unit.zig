@@ -1,0 +1,22 @@
+//! Engram & EngramStore compilation unit (`engram.o`) under `-Dunits=true`.
+//!
+//! Compiles in parallel with `host.o`, `engine.o`, `cooler.o`, `exl3.o`, per-arch `.o` units,
+//! and `bento*.o`. Owns `src/engram.zig` and `src/engram_store.zig` (RowCache, ScaleBuf,
+//! ReadPool, PoolCore, BatchPool, Hash, Table, Prefetch, and SSD/mmap small-row offload),
+//! exporting hidden C-ABI `sushi_engram_store_*` and `sushi_engram_*` symbols consumed by
+//! all other units.
+pub const sushi_unit = .engram;
+
+// What `sushi_exl3` (via `expert_io.zig`) and `module_root` read from this unit root.
+pub const mlx = @import("mlx.zig");
+pub const io_util = @import("io_util.zig");
+pub const log = @import("log.zig");
+pub const unit_split = @import("unit_split.zig");
+pub const unit_call = @import("unit_call.zig");
+pub const engram_backend = @import("engram_backend.zig");
+pub const engine_backend = struct {};
+pub const arch_registry_test = struct {};
+
+comptime {
+    @import("engram_exports.zig").exportAll();
+}

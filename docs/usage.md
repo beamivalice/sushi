@@ -18,7 +18,7 @@ Browser downloads are quarantined; clear with `xattr -dr com.apple.quarantine su
 
 ## `sushi pull` and `sushi list`
 
-`sushi pull <model> [--connections <n>]` downloads a pack from `beamster` on Hugging Face into `~/.sushi/models/beamster/<repo>` (`--connections` sets parallel streams per large file, `1..16`, default `2` or `server.download_connections`). `<model>` is a short name (`qwen3.8-flash-next[:tag]`, `qwen4-35b-a3b[:tag]`, `glm-5.3-flash[:tag]`, `deepseek-v4.1-flash[:tag]`, `hy4-flash[:tag]`, `nemochonk-nano[:tag]`, `nemochonk-flash[:tag]`) or `beamster/<repo>`; other orgs are refused. Private repos require `hf auth login` or `HF_TOKEN`.
+`sushi pull <model> [--connections <n>]` downloads a pack from `beamster` on Hugging Face into `~/.sushi/models/beamster/<repo>` (`--connections` sets parallel streams per large file, `1..16`, default `2` or `server.download_connections`). `<model>` is a short name (`qwen3.8-flash-next[:tag]`, `qwen4-35b-a3b[:tag]`, `deepseek-v4.1-flash[:tag]`, `nemochonk-nano[:tag]`, `nemochonk-flash[:tag]`) or `beamster/<repo>`; other orgs are refused. Private repos require `hf auth login` or `HF_TOKEN`.
 
 - **Resumable & content-sealed:** An interrupted pull leaves `.pull-incomplete` and resumes `.partial` files only under a matching `.partial.oid` key (`<oid> <size>`), downloading only missing or changed files. A finished pull writes `.sushi-pull.json` (repo, commit, sizes, SHA-256 / git blob IDs, and inode/mtime) and seals the folder: `sushi` loads without re-hashing, and refuses the folder if a sealed file is modified or removed until `sushi pull` re-verifies it. Hand edits to `config.json`, `generation_config.json`, `tokenizer*.json`, `special_tokens_map.json`, `chat_template*`, `*.jinja`, `.md`, or `.txt` never fail load verification.
 - **Layouts:** `sushi run <name>` uses a local copy without contacting Hugging Face and looks in both `~/.sushi/models/beamster/<repo>` and `~/.sushi/models/<repo>` (flat `hf download --local-dir` layout). `sushi pull` updates whichever layout already holds the repo.
@@ -33,23 +33,17 @@ Browser downloads are quarantined; clear with `xattr -dr com.apple.quarantine su
 | `qwen4-35b-a3b:2.25bpw` | `Qwen4-35B-A3B-Sushi-STQ-2.25bpw` | 24 GB | 16 GB (streamed) |
 | `qwen4-35b-a3b:3bpw` | `Qwen4-35B-A3B-Sushi-STQ-3bpw` | 24 GB | 24 GB |
 | `qwen4-35b-a3b` (`:4bpw`*) | `Qwen4-35B-A3B-Sushi-STQ-4bpw` | 32 GB | 32 GB |
-| `glm-5.3-flash:2bpw` | `GLM-5.3-Flash-Sushi-2bpw` | 96 GB | 96 GB |
-| `glm-5.3-flash` (`:2.4bpw`*) | `GLM-5.3-Flash-Sushi-2.4bpw` | 128 GB | 128 GB |
 | `deepseek-v4.1-flash` (`:1.75bpw`*) | `DeepSeek-V4.1-Flash-1214-Sushi-STQ-1.75bpw` | 64 GB (streamed; resident 192 GB+) | 64 GB |
 | `deepseek-v4.1-flash:2.7bpw` | `DeepSeek-V4.1-Flash-1214-Sushi-STQ-2.7bpw` | 64 GB (streamed; resident 256 GB+) | 256 GB |
-| `hy4-flash:2.25bpw` | `Hy4-Flash-Sushi-STQ-2.25bpw` | 64 GB | 48 GB (streamed) |
-| `hy4-flash` (`:4bpw`*) | `Hy4-Flash-Sushi-STQ-4bpw` | 96 GB | 96 GB |
 | `nemochonk-nano:2bpw` | `NemoChonk-Nano-95B-A7B-Preview-Sushi-STQ-2bpw` | 32 GB (streamed; resident 48 GB+) | 32 GB |
 | `nemochonk-nano:2.75bpw` | `NemoChonk-Nano-95B-A7B-Preview-Sushi-STQ-2.75bpw` | 48 GB (resident w/ wired limit, or streamed) | 48 GB |
 | `nemochonk-nano` (`:lossless`*) | `NemoChonk-Nano-95B-A7B-Preview-Sushi` | 64 GB | 64 GB |
 | `nemochonk-flash:2.4bpw` | `NemoChonk-Flash-422B-A24B-Preview-Sushi-STQ-2.4bpw` | 128 GB (streamed; resident 192 GB+) | 128 GB |
 | `nemochonk-flash` (`:lossless`*) | `NemoChonk-Flash-422B-A24B-Preview-Sushi` | 128 GB (streamed; resident 256 GB+) | 256 GB |
 
-Download sizes include SSD-only tables (Qwen n-gram PLE, DeepSeek's 189 GiB Engram, Hy4-Flash Engram) that stay on disk and are never loaded into GPU RAM. Offline, `sushi list` shows only local models. Step-5 (`step5_vl`) is experimental with no published STQ pack yet ([step5-arch](step5-arch.md)), and MiMo-V2.6-Flash (`mimo_v2`) is unsupported (existing local packs still load, and explicit `sushi pull beamster/<repo>` still works), so neither has pull aliases or recommendations.
+Download sizes include SSD-only tables (Qwen n-gram PLE, DeepSeek's 189 GiB Engram) that stay on disk and are never loaded into GPU RAM. Offline, `sushi list` shows only local models. Step-5 (`step5_vl`) is experimental with no published STQ pack yet ([step5-arch](step5-arch.md)), so it has no pull aliases or recommendations.
 
 **Pack updates:** Packs carry `pack_revision.id` in `config.json` (absent = `1.0`). When Hugging Face publishes a newer revision, `sushi list` prints `update available: <new> (you have <old>) — sushi pull <alias>`. The server checks once after load and daily thereafter (cached in `~/.sushi/pack-update-check.json`), unless `--no-update-check` or Settings disables it.
-
-**Sushi 2.0 deprecation notices:** Retiring architectures (`glm5_next`, `mimo_v2`, `hy_v4_flash`) and MLX-only paths on kept architectures (`--qwen-mlx-engine`, `--ds41-mlx-engine`, `qwen_cooler`/`ds41_cooler: false`, affine/MXFP4 Qwen4 packs, and DFlash2 `--drafter`) surface `brew install beamivalice/tap/sushi@1` (`sushi1`) guidance: `sushi list` tags retiring catalog packs and retiring/MLX-only/drafter local folders `[leaving in 2.0]`, `sushi pull` (and `sushi run` auto-pull) prints a yellow warning before downloading retiring packs (and after direct pulls of retiring/MLX-only/drafter folders), model loads print a yellow warning across all retiring and MLX-only paths, `/v1/downloads` marks retiring catalog packs, and `/v1/models` + the WebUI Models page show an amber **Leaving in 2.0** badge/pill and detail banner.
 
 ### Downloading and managing models in the Web UI
 
@@ -73,7 +67,7 @@ Always raise the GPU wired limit **together with both user-wire limits** to the 
 sudo sysctl iogpu.wired_limit_mb=<N> vm.global_user_wire_limit=<N × 1048576> vm.user_wire_limit=<N × 1048576>
 ```
 
-Standard `N` is `RAM_MB - 4096` (`12288` on 16 GB, `20480` on 24 GB, `28672` on 32 GB, `45056` on 48 GB, `61440` on 64 GB, `94208` on 96 GB, `126976` on 128 GB); headings below use conservative ceilings (or higher DeepSeek/Hy4 ceilings). The dashboard shows current values and a copyable command; restart `sushi` after running `sysctl`.
+Standard `N` is `RAM_MB - 4096` (`12288` on 16 GB, `20480` on 24 GB, `28672` on 32 GB, `45056` on 48 GB, `61440` on 64 GB, `94208` on 96 GB, `126976` on 128 GB); headings below use conservative ceilings (or higher DeepSeek ceilings). The dashboard shows current values and a copyable command; restart `sushi` after running `sysctl`.
 
 ### Qwen4-35B-A3B & Qwen3.8-Flash-Next
 
@@ -136,19 +130,6 @@ sushi serve --model ~/.sushi/models/beamster/Qwen3.8-Flash-Next-Sushi-STQ-4bpw \
   --max-tokens 64000 --prefix-cache-disk 20GB --temp 1
 ```
 
-**DFlash2 on Qwen (opt-in, legacy MLX only):** MTP is the default on Cooler; Cooler refuses `--drafter`. To use Inco.ai's [DFlash2 assistant](https://huggingface.co/incoai/Qwen3.8-Flash-Next-DFlash2) (Apache-2.0, 1.2 GB) in `1.x`, pass `--qwen-mlx-engine --drafter <dir>` (`--drafter-min-depth` default `2`, `--drafter-max-depth` default `8`, up to `9`; see [qwen4-perf](qwen4-perf.md#dflash2)).
-
-### GLM-5.3-Flash
-
-**96 GB Mac (`2bpw`, limit `90000`) / 128 GB Mac (`2.4bpw`, limit `120000`)**
-
-```bash
-sushi pull glm-5.3-flash:2bpw      # or glm-5.3-flash for 2.4bpw
-sushi serve --model ~/.sushi/models/beamster/GLM-5.3-Flash-Sushi-2bpw
-```
-
-Images, video, 8-bit KV, and DFlash2 are on by default (up to `4` concurrent requests; `--no-drafter` disables DFlash2). The pack ships Inco.ai's [DFlash2 assistant](https://huggingface.co/incoai/GLM-5.3-Flash-DFlash2) under CC BY-NC-ND 4.0; keep the local `dflash2/` derivative sushi builds on first load private.
-
 ### Mistral 5 / NemoChonk (Nano-95B & Flash-422B)
 
 Apache-2.0 packs with a FAST6-G1 dense trunk, FAST8/FAST6-G1 embeddings/head, FAST8 30-layer Pixtral vision tower, and either STQ `PAIR1` (`:2bpw` / `:2.75bpw` / `:2.4bpw`) or dead-pruned `MXFP4` (`:lossless`, default tag) experts. All five run on Sushi Cooler with MTP on by default, FP8 DSA KV cache (`--kv-quant 8` only), SSD expert streaming (vision stays on while streaming), and `--kv-offload on`.
@@ -197,25 +178,9 @@ sushi serve --model ~/.sushi/models/beamster/DeepSeek-V4.1-Flash-1214-Sushi-STQ-
 
 DeepSeek defaults to 1,000,000-token context and 256,000 `max_tokens` (override with `--ctx-size` / `--max-tokens`), 332.1 GB on disk (`1.75bpw`, including 189 GiB SSD-only Engram tables), DSpark on (`--no-mtp` disables), thinking `high` (`off`/`low`/`high`/`max`), and vision on (`--no-vision` frees 0.50 GB; `--vision-bf16` keeps bf16). DeepSeek refuses `--kv-quant`, `--qwen-gdn`, and `--mtp-head-kv-quant` ([dsv41-parity](dsv41-parity.md)).
 
-### Hy4-Flash
-
-```bash
-# 48 GB Mac — STQ-2.25bpw streamed (limit 44000; lossy --expert-cache-bias)
-sushi pull hy4-flash:2.25bpw
-sushi serve --model ~/.sushi/models/beamster/Hy4-Flash-Sushi-STQ-2.25bpw \
-  --memory-budget-gb 40 --expert-cache-bias low --ctx-size 200000
-
-# 64 GB Mac — STQ-2.25bpw (limit 60000; resident when 46.2 GB free, else auto-streams; --no-vision --no-mtp fits resident in 44.8 GB)
-sushi serve --model ~/.sushi/models/beamster/Hy4-Flash-Sushi-STQ-2.25bpw --ctx-size 500000
-
-# 96 GB (500K, limit 92000) / 128 GB (1M, limit 125000) — STQ-4bpw
-sushi pull hy4-flash
-sushi serve --model ~/.sushi/models/beamster/Hy4-Flash-Sushi-STQ-4bpw --ctx-size 1048576
-```
-
 ### Streaming, DeepSeek, and Cooler tuning
 
-- **Total RAM budget (`--memory-budget-gb <n[.d]>`, `M`) + optional weight cap (`--weight-budget-gb <n[.d]>`, `W`):** Canonical streaming budgets (`memory_budget_gb` and `weight_budget_gb` in `model-settings.json`, `0.1..512.0` GiB, up to 1 decimal digit). `--memory-budget-gb` caps resident weights, expert cache, scratch, KV, and vision together; pass `--weight-budget-gb` alongside it (`W <= M`, e.g. `--memory-budget-gb 53 --weight-budget-gb 42`) to cap resident weights + expert cache + scratch so `M - W` (`11 GiB`) stays reserved for KV cache, prefill chunks, and concurrency. `--ssd-budget-gb` (`ssd_budget_gb`, whole GiB) is kept as a backwards-compatible alias for `--weight-budget-gb` and cannot be combined with it. Architectures with auto-budgeting (`dsv41`, `hy4flash`, `mistral5`, `step5`) default with no flag to `80` GiB on 96 GB, `96` GiB on 128 GB (`108` at `iogpu.wired_limit_mb >= 120000`), and fully resident where memory holds it on `48, 64, 192, 256, 512` GB (plus `32`/`36` GB for `pair1_w12` packs), stepping down automatically to fit limits and free RAM; other RAM sizes require an explicit budget.
+- **Total RAM budget (`--memory-budget-gb <n[.d]>`, `M`) + optional weight cap (`--weight-budget-gb <n[.d]>`, `W`):** Canonical streaming budgets (`memory_budget_gb` and `weight_budget_gb` in `model-settings.json`, `0.1..512.0` GiB, up to 1 decimal digit). `--memory-budget-gb` caps resident weights, expert cache, scratch, KV, and vision together; pass `--weight-budget-gb` alongside it (`W <= M`, e.g. `--memory-budget-gb 53 --weight-budget-gb 42`) to cap resident weights + expert cache + scratch so `M - W` (`11 GiB`) stays reserved for KV cache, prefill chunks, and concurrency. `--ssd-budget-gb` (`ssd_budget_gb`, whole GiB) is kept as a backwards-compatible alias for `--weight-budget-gb` and cannot be combined with it. Architectures with auto-budgeting (`dsv41`, `mistral5`, `step5`) default with no flag to `80` GiB on 96 GB, `96` GiB on 128 GB (`108` at `iogpu.wired_limit_mb >= 120000`), and fully resident where memory holds it on `48, 64, 192, 256, 512` GB (plus `32`/`36` GB for `pair1_w12` packs), stepping down automatically to fit limits and free RAM; other RAM sizes require an explicit budget.
 
   | Legacy `--ssd-budget-gb` (`1.4.0`, weights-only) | Slots/layer (of 384) | Expert hits (code / prose) | Decode 4k (code / prose) | Decode 128k (code / prose) | Prefill 8k (code / prose) |
   |---|---:|---:|---:|---:|---:|
@@ -225,26 +190,24 @@ sushi serve --model ~/.sushi/models/beamster/Hy4-Flash-Sushi-STQ-4bpw --ctx-size
 
   *One `sushi bench` run each on M5 Max 128 GB (DSpark on, `c=1`); `108` is the [v1.4.0 bench](bench/v1.4.0/DeepSeek-V4.1-Flash-1017-Sushi-STQ-1.75bpw.md).*
 - **Why user-wire limits move with GPU limit:** `vm.global_user_wire_limit` (116.8 GB default on 128 GB) caps wiring independently of `iogpu.wired_limit_mb`; exceeding it slows prefill with no error (7% at budget 111 on 128 GB).
-- **`--expert-cache-bias <off|low|medium|high|max|auto|0..2>`:** Lossy router penalty favoring cached experts on streamed DeepSeek-V4.1, Qwen, Mistral 5, Hy4-Flash, and Step-5 packs (default `off`). Active presets auto-calibrate per layer on DeepSeek-V4.1 STQ, Qwen4, and Mistral 5 (cached under `~/.sushi/cache/bias-auto/`), and `auto` starts at `medium` and adapts the target mean from live decode hit rates. Ignored when `--expert-pick-tolerance` is set.
-- **`--ssd-prefetch <0..100|auto>`:** Default `0` (off); caps total streamed-expert SSD reads (demand + prefetch) to `n%` of the measured SSD rate (`65` is tuned for fast SSDs at mid budgets). `auto` starts at `65` and adapts the percent within `10..100` from the prefetch's observed hit/waste/late outcomes. Supported on DeepSeek-V4.1, Hy4-Flash, and Step-5 (`ssd_prefetch` in `model-settings.json`); refused by other models.
+- **`--expert-cache-bias <off|low|medium|high|max|auto|0..2>`:** Lossy router penalty favoring cached experts on streamed DeepSeek-V4.1, Qwen, Mistral 5, and Step-5 packs (default `off`). Active presets auto-calibrate per layer on DeepSeek-V4.1 STQ, Qwen4, and Mistral 5 (cached under `~/.sushi/cache/bias-auto/`), and `auto` starts at `medium` and adapts the target mean from live decode hit rates. Ignored when `--expert-pick-tolerance` is set.
+- **`--ssd-prefetch <0..100|auto>`:** Default `0` (off); caps total streamed-expert SSD reads (demand + prefetch) to `n%` of the measured SSD rate (`65` is tuned for fast SSDs at mid budgets). `auto` starts at `65` and adapts the percent within `10..100` from the prefetch's observed hit/waste/late outcomes. Supported on DeepSeek-V4.1 and Step-5 (`ssd_prefetch` in `model-settings.json`); refused by other models.
 - **`--drop-expert <n>`:** Multiple of `8`; skips the `n` least-used routed experts per layer from `expert_usage.json` on DeepSeek-V4.1 (~2.1–2.5 GB freed at `8`, ~4.3–5.0 GB at `16`). Lossy — score with `sushi kld compare` ([dsv41-arch](dsv41-arch.md#drop-expert)).
 - **`sushi repack <pack>`:** Converts pack-order STQ packs in place to pair-major layout ([pack-format](pack-format.md#repack)). Stop any server using the pack first; requires free disk of one shard + 1 GiB and resumes on retry. Supports `--pack-revision <id>`, `--shards <glob>`, `--unstamped <shard>`, and `--check` ([pack-format](pack-format.md#pack-revision-writer)).
-- <a id="engram-settings"></a>**Engram settings:** In **Models → Advanced → Memory & SSD Streaming**, set **Engram rows per table** (`--engram-cache-rows auto|off|0|256K|512K|1M|2M|4M|8M|16M`) or **Keep Engram scales in RAM** (`--engram-resident-scales auto|on|off`, also accepts `true`/`false`/`1`/`0`). `off`/`0` disables row caching independently of scales (`K` = 1,024, `M` = 1,048,576). DeepSeek Auto uses [1M rows + disk scales (~0.57 GB)](dsv41-memory.md#engram-host-ram) and is the only arch offering **On (1.5 GB)** for resident scales. Hy4 Auto uses 1M rows (~0.84 GB) at ≥48 GiB RAM (off below 48 GiB) with 2M/4M/8M overrides. Qwen4 with PLE offers 256K–4M ([qwen4-arch](qwen4-arch.md)). Also works with `sushi kld` and `sushi memory-bill`. Precedence: CLI flag (including explicit `auto`) > `model-settings.json` > legacy env > Auto.
-- **Legacy MLX `1.x` opt-outs (removed in `2.0`):** `--ds41-mlx-engine` (`ds41_cooler: false`) and `--qwen-mlx-engine` (`qwen_cooler: false`) fall back to legacy MLX if Sushi Cooler misbehaves (report issues at <https://github.com/beamivalice/sushi/issues/new>). Refused by other models.
+- <a id="engram-settings"></a>**Engram settings:** In **Models → Advanced → Memory & SSD Streaming**, set **Engram rows per table** (`--engram-cache-rows auto|off|0|256K|512K|1M|2M|4M|8M|16M`) or **Keep Engram scales in RAM** (`--engram-resident-scales auto|on|off`, also accepts `true`/`false`/`1`/`0`). `off`/`0` disables row caching independently of scales (`K` = 1,024, `M` = 1,048,576). DeepSeek Auto uses [1M rows + disk scales (~0.57 GB)](dsv41-memory.md#engram-host-ram) and is the only arch offering **On (1.5 GB)** for resident scales. Qwen4 with PLE offers 256K–4M ([qwen4-arch](qwen4-arch.md)). Also works with `sushi kld` and `sushi memory-bill`. Precedence: CLI flag (including explicit `auto`) > `model-settings.json` > legacy env > Auto.
 
 ### Common flags
 
-- **Prefix cache:** `--prefix-cache-disk <size>` (default on, capped at `20GB` via `min(32 × ctx × bytes/tok + 2GB, 20GB, free − 4GB)`, stored in `~/.sushi/kv-cache`; `0`/`off` disables). `--prefix-cache-mem <size>` enables RAM retention (default off). Also configurable via `prefix_cache_disk_gb` / `prefix_cache_mem_gb` (precedence: CLI > per-model > `server` > default) and accepted by `sushi memory-bill`. Restore points are saved every 8,192 tokens (4,096 on Mistral 5) and at prompt end — raise `--prefix-cache-disk` for 1M contexts (~0.9 GB DeepSeek, 7–14 GB points + 16 GB rows Qwen, 24 GB GLM).
+- **Prefix cache:** `--prefix-cache-disk <size>` (default on, capped at `20GB` via `min(32 × ctx × bytes/tok + 2GB, 20GB, free − 4GB)`, stored in `~/.sushi/kv-cache`; `0`/`off` disables). `--prefix-cache-mem <size>` enables RAM retention (default off). Also configurable via `prefix_cache_disk_gb` / `prefix_cache_mem_gb` (precedence: CLI > per-model > `server` > default) and accepted by `sushi memory-bill`. Restore points are saved every 8,192 tokens (4,096 on Mistral 5) and at prompt end — raise `--prefix-cache-disk` for 1M contexts (~0.9 GB DeepSeek, 7–14 GB points + 16 GB rows Qwen).
 - **Concurrency & KV cap:** `--max-concurrent N` (or `max_concurrent` per-model / `server`, default `1`) and `max_kv_tokens` (shared token cap across active and RAM-cached requests; empty = unlimited). Clamped to each architecture's batch ceiling:
-  - **Qwen4 / Qwen3.8:** `64` NAX / `16` SIMD on Cooler (`16` legacy MLX)
-  - **DeepSeek-V4.1:** `64` NAX / `16` SIMD resident on Cooler, or `streamedRowsCap` when streamed (`1` legacy MLX)
+  - **Qwen4 / Qwen3.8:** `64` NAX / `16` SIMD
+  - **DeepSeek-V4.1:** `64` NAX / `16` SIMD resident, or `streamedRowsCap` when streamed
   - **Mistral 5:** `64` NAX / `16` SIMD resident, or `streamedRowsCap` when streamed
-  - **Hy4-Flash & Step-5:** `16` resident, or `streamedRowsCap` when streamed
-  - **GLM-5.3-Flash & MiMo-V2.6-Flash:** `4`
+  - **Step-5:** `16` resident, or `streamedRowsCap` when streamed
   *(On streamed Cooler loads, `streamedRowsCap` budgets `top_k + (3 * top_k * ((experts -| slots) -| top_k)) / experts` cached slots per row to preserve working-set reuse; tight caches stay at `1`.)*
 - **SSD KV offload (experimental):** `--kv-offload on|off` (default `off`; `server.kv_offload`) and `--kv-offload-dir <path>` spill KV pages to SSD on Qwen4, DeepSeek-V4.1, Step-5, and Mistral 5.
 - **Wired pinning:** `--wired auto|on|off` (default `auto`: `mlock` what fits, warn if `vm.user_wire_limit` caps it; `on` refuses on failure) and `--wired-margin-gib <0..32>` (default `0` = auto).
-- **Prefill chunk bounds:** `--prefill-chunk-max` and `--prefill-chunk-min` (`prefill_chunk_max` / `prefill_chunk_min`) each take **`512`, `1024`, `2048`, `4096`, `8192`, or `16384`** rows (any other value refused; removed `--prefill-chunk` is refused by name). Max defaults to `2048` on DeepSeek-V4.1 Cooler (`8192` on `>= 384 GiB` RAM or legacy MLX), `4096` on Qwen4 / Hy4-Flash / Step-5, `8192` on Mistral 5, and `2048` on GLM / MiMo; min defaults to `512`. Static-bill Cooler loads (Qwen4, DeepSeek-V4.1, Hy4-Flash, Step-5) fix one chunk at load; off-ledger models (Mistral 5, GLM, MiMo) step down adaptively when KV tightens. Equal bounds pin the width.
+- **Prefill chunk bounds:** `--prefill-chunk-max` and `--prefill-chunk-min` (`prefill_chunk_max` / `prefill_chunk_min`) each take **`512`, `1024`, `2048`, `4096`, `8192`, or `16384`** rows (any other value refused; removed `--prefill-chunk` is refused by name). Max defaults to `2048` on DeepSeek-V4.1 (`8192` on `>= 384 GiB` RAM), `4096` on Qwen4 / Step-5, and `8192` on Mistral 5; min defaults to `512`. Static-bill Cooler loads (Qwen4, DeepSeek-V4.1, Step-5) fix one chunk at load; Mistral 5 steps down adaptively when KV tightens. Equal bounds pin the width.
 - **Metrics:** `--no-metrics` disables `/metrics`, `/metrics.json`, and dashboard charts (on by default; `--metrics` is accepted as a no-op).
 - **Thinking & effort:** `--preserve-thinking on|off` (`off` keeps only the latest turn's thinking). Per-turn effort (`reasoning_effort` / `chat_template_kwargs.reasoning_effort` on Chat Completions, `reasoning.effort` on Responses, `output_config.effort` on Messages, `generationConfig.thinkingConfig.thinkingLevel` on Gemini) can change mid-conversation while preserving prefix-cache correctness (except `thinking = off` with `LoopCD-Hidden` armed on Qwen4/DeepSeek).
 - **Looped reasoning:** `--loop`, `--no-loop`, `--loop-depth`, `--loopcd-omega`, `--loopcd-ref`, `--loop-exit-cos` run Cooler-native multi-pass reasoning on Qwen4-35B-A3B, Qwen3.8-Flash-Next, and DeepSeek-V4.1-Flash STQ/BF16 packs ([usage-loop](usage-loop.md)).

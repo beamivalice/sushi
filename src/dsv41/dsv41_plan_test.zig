@@ -592,8 +592,8 @@ test "dsv41 plan: cached plan envelope matches cold probe bit-for-bit and runs f
 
     var tmp = testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
-    cooler_pipelines.root_hook = tmp.dir;
-    defer cooler_pipelines.root_hook = null;
+    cooler_pipelines.shared().root_hook = tmp.dir;
+    defer cooler_pipelines.shared().root_hook = null;
     defer cooler_pipelines.forget();
     defer reg.resetForTest();
     cooler_pipelines.plan_envelope_for_test = true;
@@ -912,7 +912,7 @@ test "dsv41 plan: dry probes start zero Engram prefetches on uncached tables, ca
         defer m.decode_engram_ahead = ahead_was;
         m.decode_engram_ahead = true;
 
-        var saved_caches: [engram.max_modules]?*engram.RowCache = @splat(null);
+        var saved_caches: [engram.max_modules]?*@import("../engram_store_types.zig").RowCache = @splat(null);
         var reads = std.atomic.Value(u64).init(0);
         for (m.engrams, 0..) |*e, i| {
             saved_caches[i] = e.table.cache;
@@ -1448,7 +1448,7 @@ test "R5A-02a dsv41 plan: runJoined refuses or handles unprobed p.joined==0 clea
     defer for (out_views) |v| if (v.ctx != null) {
         _ = mlx.mlx_array_free(v);
     };
-    // Expected: clean Dsv41RowsWidth guard (matching hy4_plan/step5_plan.beginJoined), NOT narrow WideFull.
+    // Expected: clean Dsv41RowsWidth guard (matching step5_plan.beginJoined), NOT narrow WideFull.
     try expectError(error.Dsv41RowsWidth, dsv41_plan.runJoined(m, &segs, false, &out_views));
 }
 
@@ -2275,14 +2275,14 @@ test "dsv41 plan: effectiveHoistMaxNc mirrors FP4 hoist eligibility across geome
     const kernels = @import("dsv41_kernels.zig");
     const offload = @import("dsv41_offload.zig");
 
-    const saved_cap = kernels.hoist_fp4_max_nc_override;
-    const saved_qtile = kernels.attn_qtile_override;
+    const saved_cap = kernels.shared().hoist_fp4_max_nc_override;
+    const saved_qtile = kernels.shared().attn_qtile_override;
     defer {
-        kernels.hoist_fp4_max_nc_override = saved_cap;
-        kernels.attn_qtile_override = saved_qtile;
+        kernels.shared().hoist_fp4_max_nc_override = saved_cap;
+        kernels.shared().attn_qtile_override = saved_qtile;
     }
-    kernels.hoist_fp4_max_nc_override = null;
-    kernels.attn_qtile_override = null;
+    kernels.shared().hoist_fp4_max_nc_override = null;
+    kernels.shared().attn_qtile_override = null;
 
     var m: dsv41_model.Model = undefined;
     m.cfg = try cfg_mod.parseText(cfg_mod.release_config);
@@ -2333,11 +2333,11 @@ test "dsv41 plan: effectiveHoistMaxNc mirrors FP4 hoist eligibility across geome
 
     // Non-NAX path with D = 512 still hoists even if attn_qtile_override is false.
     m.attn_nax = false;
-    kernels.attn_qtile_override = false;
+    kernels.shared().attn_qtile_override = false;
     try testing.expectEqual(@as(usize, 65_536), dsv41_plan.effectiveHoistMaxNc(&m, 512));
 
     // Explicit cap = 0 disables hoisting.
-    kernels.hoist_fp4_max_nc_override = 0;
+    kernels.shared().hoist_fp4_max_nc_override = 0;
     try testing.expectEqual(@as(usize, 0), dsv41_plan.effectiveHoistMaxNc(&m, 512));
 }
 

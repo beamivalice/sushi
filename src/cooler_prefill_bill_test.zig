@@ -45,7 +45,7 @@ fn checkpointsTakenAndBilled(ld: *Load, dir: []const u8, ids: []const u32, launc
     const a = testing.allocator;
     const bills_policy = @import("billing/policy.zig");
     const bills_ledger = @import("billing/ledger_plan.zig");
-    const server_state = @import("server_state.zig");
+    const server_state = @import("runtime_state.zig");
     const registry_mod = @import("model_registry.zig");
     const saved_pc = ld.config.prefix_cache;
     defer ld.config.prefix_cache = saved_pc;
@@ -81,8 +81,8 @@ fn checkpointsTakenAndBilled(ld: *Load, dir: []const u8, ids: []const u32, launc
     @import("model_load/prefix_attach.zig").attachPrefixCache(a, io, entry, .{
         .mem_resolver = null,
         .disk_resolver = null,
-        .ssm_checkpoint_stride = bills_policy.effectiveSsmCheckpointStride(server_state.ssm_checkpoint_stride, launch.ram, launch.disk),
-        .ssm_checkpoint_max = server_state.ssm_checkpoint_max,
+        .ssm_checkpoint_stride = bills_policy.effectiveSsmCheckpointStride(server_state.shared().ssm_checkpoint_stride, launch.ram, launch.disk),
+        .ssm_checkpoint_max = server_state.shared().ssm_checkpoint_max,
     }, .load);
 
     const walk = @import("scheduler.zig").walkCheckpointStride(entry);
@@ -96,7 +96,7 @@ fn checkpointsTakenAndBilled(ld: *Load, dir: []const u8, ids: []const u32, launc
     try ld.xfm.resetCache();
     var gen = try @import("prefill_job.zig").initWithOptions(io, a, ld.xfm, &tok, &long, 1, .{ .temperature = 0.0 }, &.{}, .{
         .ssm_checkpoint_stride = walk,
-        .ssm_checkpoint_max = server_state.ssm_checkpoint_max,
+        .ssm_checkpoint_max = server_state.shared().ssm_checkpoint_max,
     });
     defer gen.deinit(a);
     return .{

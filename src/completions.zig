@@ -7,7 +7,7 @@ const tokenizer_mod = @import("text/tokenizer.zig");
 const stop_seq_mod = @import("stop_sequences.zig");
 const model_mod = @import("model.zig");
 const log = @import("log.zig");
-const scheduler_mod = @import("scheduler.zig");
+const scheduler_mod = @import("scheduler/state.zig");
 const generate_mod = @import("generate.zig");
 const model_registry_mod = @import("model_registry.zig");
 const generation_stream = @import("generation_stream.zig");
@@ -17,12 +17,13 @@ const request_arm = @import("request_arm.zig");
 const request_policy = @import("request_policy.zig");
 const request_admission = @import("request_admission.zig");
 const request_ingress = @import("request_ingress.zig");
-const bills_mlx = @import("billing/legacy_mlx.zig");
+const bills_ledger = @import("billing/ledger_plan.zig");
 const bills_policy = @import("billing/policy.zig");
 const io_util = @import("io_util.zig");
 const sampler = @import("sampler.zig");
 const server_state = @import("server_state.zig");
 const expectError = @import("test_expect.zig").expectError;
+const runtime_state = @import("runtime_state.zig");
 
 const Conn = http_conn.Conn;
 const Tokenizer = tokenizer_mod.Tokenizer;
@@ -166,8 +167,8 @@ pub fn handleCompletions(
     const top_logprobs: ?u32 = if (req.whole("logprobs")) |n| @intCast(n) else null;
     if (!try request_ingress.checkMtpAllowed(allocator, stream, config, lm, req.flag("enable_mtp"), false)) return;
     const lookup_only = if (lm.mtp) |head| head.isLookupOnly() else false;
-    const spec_request = requestSpec(config, req, lm.dflash != null, lm.mtp != null, request_admission.nativeMeasuredMoeHead(lm), lookup_only);
-    const enable_drafter = spec_request.drafter and top_logprobs == null;
+    const spec_request = requestSpec(config, req, lm.mtp != null, request_admission.nativeMeasuredMoeHead(lm), lookup_only);
+    const enable_drafter = false;
     const allow_batch_mtp = spec_request.allow_batch_mtp;
     const enable_mtp_req = spec_request.mtp and top_logprobs == null;
 
@@ -260,14 +261,12 @@ fn requestSampling(config: *const model_mod.ModelConfig, req: request_fields.Che
     };
 }
 
-const SpecRequest = struct { drafter: bool, mtp: bool, allow_batch_mtp: bool };
+const SpecRequest = struct { mtp: bool, allow_batch_mtp: bool };
 
 /// The speculative switches a request resolves: its own fields, else what the loaded model defaults to.
-fn requestSpec(config: *const model_mod.ModelConfig, req: request_fields.Checked(.completions), dflash_loaded: bool, mtp_loaded: bool, native_measured: bool, lookup_only: bool) SpecRequest {
-    const drafter = req.flag("enable_drafter") orelse dflash_loaded;
+fn requestSpec(config: *const model_mod.ModelConfig, req: request_fields.Checked(.completions), mtp_loaded: bool, native_measured: bool, lookup_only: bool) SpecRequest {
     const mtp = req.flag("enable_mtp") orelse defaultMtp(config, mtp_loaded, native_measured, lookup_only);
     return .{
-        .drafter = drafter and dflash_loaded,
         .mtp = mtp and mtp_loaded,
         .allow_batch_mtp = req.flag("enable_batch_mtp") orelse true,
     };
@@ -284,7 +283,7 @@ fn defaultMtp(config: *const model_mod.ModelConfig, mtp_loaded: bool, native_mea
 /// The memory admission is the scheduler's, which refuses the same rule the HTTP precheck does.
 pub fn idsJob(lm: *LoadedModel, ids: []const u32, max_tokens: u32, sampling: sampler.SamplingParams, eos: []const u32, no_drafts: bool) !stream_pump.StreamJobParams {
     const config = lm.config.?;
-    const effective_ctx = bills_mlx.getEffectiveContextLength(config);
+    const effective_ctx = bills_ledger.getEffectiveContextLength(config);
     if (ids.len == 0) return error.EmptyPrompt;
     if (ids.len >= effective_ctx) return error.PromptExceedsContext;
     const mtp_loaded = lm.mtp != null;
@@ -297,7 +296,7 @@ pub fn idsJob(lm: *LoadedModel, ids: []const u32, max_tokens: u32, sampling: sam
         .max_tokens = request_policy.clampMaxTokens(max_tokens, true, ids.len, effective_ctx),
         .sampling = sampling,
         .eos_token_ids = eos,
-        .enable_drafter = !no_drafts and lm.dflash != null,
+        .enable_drafter = false,
         .enable_mtp = request_admission.admitMtpForCtx(mtp, ids.len),
         .allow_batch_mtp = true,
         .keep_ids = true,
@@ -322,15 +321,15 @@ pub fn completeIds(allocator: std.mem.Allocator, lm: *LoadedModel, ids: []const 
         .ok => |c| c,
     };
 
-    const effective_ctx = bills_mlx.getEffectiveContextLength(config);
+    const effective_ctx = bills_ledger.getEffectiveContextLength(config);
     if (ids.len >= effective_ctx) return error.PromptExceedsContext;
     const sampling = requestSampling(config, req);
     const lookup_only = if (lm.mtp) |head| head.isLookupOnly() else false;
-    const spec_request = requestSpec(config, req, lm.dflash != null, lm.mtp != null, request_admission.nativeMeasuredMoeHead(lm), lookup_only);
+    const spec_request = requestSpec(config, req, lm.mtp != null, request_admission.nativeMeasuredMoeHead(lm), lookup_only);
     const enable_mtp = request_admission.admitMtpForCtx(spec_request.mtp, ids.len);
-    const spec = request_admission.requestSpecModes(spec_request.drafter, enable_mtp, lm.dflash != null, request_admission.mtpCapable(lm), sampling);
+    const spec = request_admission.requestSpecModes(enable_mtp, request_admission.mtpCapable(lm), sampling);
 
-    return generation_stream.nonStreamingViaScheduler(allocator, server_state.global_scheduler.?, lm, tok, ids, ids, request_policy.clampMaxTokens(max_tokens, true, ids.len, effective_ctx), sampling, requestEosSlice(config, req), 0, false, false, spec.use_drafter, spec.use_mtp, spec_request.allow_batch_mtp, request_admission.getTimeoutNs(), null, &.{}, request_parse.requestCacheKey(root), request_parse.parseKvQuantOverride(root), null, .{ .stops = &.{}, .completion_skip_special = true, .keep_ids = true }, null, null);
+    return generation_stream.nonStreamingViaScheduler(allocator, server_state.shared().global_scheduler.?, lm, tok, ids, ids, request_policy.clampMaxTokens(max_tokens, true, ids.len, effective_ctx), sampling, requestEosSlice(config, req), 0, false, false, spec.use_drafter, spec.use_mtp, spec_request.allow_batch_mtp, request_admission.getTimeoutNs(), null, &.{}, request_parse.requestCacheKey(root), request_parse.parseKvQuantOverride(root), null, .{ .stops = &.{}, .completion_skip_special = true, .keep_ids = true }, null, null);
 }
 
 fn handleNonStreamingCompletion(
@@ -414,7 +413,7 @@ fn handleNonStreamingCompletion(
             timings: []const u8,
         ) (std.Io.Writer.Error || std.mem.Allocator.Error)!void {
             try jw.beginObject();
-            try jw.fieldPrintStr("id", "cmpl-{d}", .{io_util.nextCompletionId(&server_state.completion_id_counter, io_util.nowMs(io))});
+            try jw.fieldPrintStr("id", "cmpl-{d}", .{io_util.nextCompletionId(&server_state.shared().completion_id_counter, io_util.nowMs(io))});
             try jw.fieldStr("object", "text_completion");
             try jw.fieldInt("created", io_util.nowSecs(io));
             try jw.fieldInnerEscaped("model", model_name);
@@ -734,7 +733,7 @@ fn handleStreamingCompletion(
     skip_special: bool,
     include_usage: bool,
 ) !void {
-    const cmpl_id = io_util.nextCompletionId(&server_state.completion_id_counter, io_util.nowMs(stream.io));
+    const cmpl_id = io_util.nextCompletionId(&server_state.shared().completion_id_counter, io_util.nowMs(stream.io));
     const created_ts = io_util.nowSecs(stream.io);
     var timer = Stopwatch.init(stream.io);
 
@@ -1038,10 +1037,10 @@ test "completions sampling: the body outranks the launch flag, which outranks th
     try testing.expectEqual(@as(f32, 0.95), gen.top_p);
     try testing.expectEqual(@as(u32, 20), gen.top_k);
 
-    const saved = server_state.server_config;
-    defer server_state.server_config = saved;
-    server_state.server_config.default_temperature = 0.3;
-    server_state.server_config.default_top_k = 5;
+    const saved = runtime_state.shared().server_config;
+    defer runtime_state.shared().server_config = saved;
+    runtime_state.shared().server_config.default_temperature = 0.3;
+    runtime_state.shared().server_config.default_top_k = 5;
     const flag = requestSampling(&config, try rootOf(a, "{}"));
     try testing.expectEqual(@as(f32, 0.3), flag.temperature);
     try testing.expectEqual(@as(u32, 5), flag.top_k);
@@ -1061,20 +1060,20 @@ test "completions spec: a request's own switches outrank the model's defaults, a
     const a = arena_state.allocator();
     var config = model_mod.ModelConfig{};
     config.model_type = "qwen4_exp";
-    const loaded = requestSpec(&config, try rootOf(a, "{}"), true, true, false, false);
-    try testing.expect(loaded.drafter and loaded.mtp and loaded.allow_batch_mtp);
-    const off = requestSpec(&config, try rootOf(a, "{\"enable_drafter\":false,\"enable_mtp\":false,\"enable_batch_mtp\":false}"), true, true, false, false);
-    try testing.expect(!off.drafter and !off.mtp and !off.allow_batch_mtp);
-    const asked = requestSpec(&config, try rootOf(a, "{\"enable_drafter\":true,\"enable_mtp\":true}"), false, false, false, false);
-    try testing.expect(!asked.drafter and !asked.mtp);
+    const loaded = requestSpec(&config, try rootOf(a, "{}"), true, false, false);
+    try testing.expect(loaded.mtp and loaded.allow_batch_mtp);
+    const off = requestSpec(&config, try rootOf(a, "{\"enable_mtp\":false,\"enable_batch_mtp\":false}"), true, false, false);
+    try testing.expect(!off.mtp and !off.allow_batch_mtp);
+    const asked = requestSpec(&config, try rootOf(a, "{\"enable_mtp\":true}"), false, false, false);
+    try testing.expect(!asked.mtp);
     const unserved = model_mod.ModelConfig{};
-    const other = requestSpec(&unserved, try rootOf(a, "{}"), false, true, false, false);
+    const other = requestSpec(&unserved, try rootOf(a, "{}"), true, false, false);
     try testing.expect(other.mtp);
     var moe = model_mod.ModelConfig{};
     moe.model_type = "unserved_moe";
     moe.num_experts = 8;
-    try testing.expect(!requestSpec(&moe, try rootOf(a, "{}"), false, true, false, false).mtp);
-    try testing.expect(requestSpec(&moe, try rootOf(a, "{}"), false, true, true, false).mtp);
+    try testing.expect(!requestSpec(&moe, try rootOf(a, "{}"), true, false, false).mtp);
+    try testing.expect(requestSpec(&moe, try rootOf(a, "{}"), true, true, false).mtp);
     var streamed_lookup = model_mod.ModelConfig{
         .model_type = "deepseek_v41",
         .expert_streaming = true,
@@ -1084,8 +1083,8 @@ test "completions spec: a request's own switches outrank the model's defaults, a
     try testing.expect(!defaultMtp(&streamed_lookup, true, false, false));
     try testing.expect(defaultMtp(&streamed_lookup, true, false, true));
     try testing.expect(!defaultMtp(&streamed_lookup, false, false, true));
-    // Non-lookup streamed MoE models (e.g. qwen4/mimo2 where handle.isLookupOnly() is false) never leak enable_mtp.
-    for ([_][]const u8{ "qwen4_exp", "mimo_v2_flash" }) |mt| {
+    // Non-lookup streamed MoE models (e.g. qwen4/mistral5 where handle.isLookupOnly() is false) never leak enable_mtp.
+    for ([_][]const u8{ "qwen4_exp", "mistral5" }) |mt| {
         const other_moe = model_mod.ModelConfig{
             .model_type = mt,
             .expert_streaming = true,
@@ -1099,13 +1098,11 @@ test "completions spec: a request's own switches outrank the model's defaults, a
 test "idsJob: a host's token ids refuse an empty or full prompt, clamp max_tokens to the context, and no_drafts keeps every head off" {
     var config: model_mod.ModelConfig = .{ .model_type = "qwen4_exp", .pinned_context = 64 };
     var tok: tokenizer_mod.Tokenizer = undefined;
-    var head: @import("dflash.zig").DflashModel = undefined;
     var lm: LoadedModel = undefined;
     lm.config = &config;
     lm.tokenizer = &tok;
     lm.handle = null;
     lm.mtp = null;
-    lm.dflash = &head;
     const ids: [64]u32 = @splat(7);
     const eos = [_]u32{2};
     try expectError(error.EmptyPrompt, idsJob(&lm, ids[0..0], 8, .{}, &eos, false));
@@ -1113,7 +1110,7 @@ test "idsJob: a host's token ids refuse an empty or full prompt, clamp max_token
     const job = try idsJob(&lm, ids[0..60], 100, .{ .temperature = 0.5 }, &eos, false);
     try testing.expectEqual(@as(u32, 4), job.max_tokens);
     try testing.expectEqual(@as(f32, 0.5), job.sampling.temperature);
-    try testing.expect(job.enable_drafter and job.keep_ids and job.allow_batch_mtp);
+    try testing.expect(!job.enable_drafter and job.keep_ids and job.allow_batch_mtp);
     try testing.expectEqualSlices(u32, &eos, job.eos_token_ids);
     const plain = try idsJob(&lm, ids[0..60], 2, .{}, &eos, true);
     try testing.expectEqual(@as(u32, 2), plain.max_tokens);
@@ -1134,7 +1131,6 @@ test "completions return_progress keeps cache <= processed <= total and stays mo
     lm.path = "";
     lm.config = &cfg;
     lm.handle = null;
-    lm.dflash = null;
     lm.drafter_block_size = 0;
     lm.mtp = null;
     lm.mtp_depth = 0;
@@ -1147,9 +1143,9 @@ test "completions return_progress keeps cache <= processed <= total and stays mo
         sch.prefilling.deinit(a);
         sch.decoding.deinit(a);
     }
-    const prev_sch = server_state.global_scheduler;
-    server_state.global_scheduler = &sch;
-    defer server_state.global_scheduler = prev_sch;
+    const prev_sch = server_state.shared().global_scheduler;
+    server_state.shared().global_scheduler = &sch;
+    defer server_state.shared().global_scheduler = prev_sch;
 
     const Driver = struct {
         sch: *scheduler_mod.Scheduler,
@@ -1506,7 +1502,6 @@ test "POST /v1/completions with a prompt that tokenizes to nothing answers 400 b
     lm.config = &cfg;
     lm.tokenizer = &tok;
     lm.handle = null;
-    lm.dflash = null;
     lm.mtp = null;
 
     var sv: [2]std.posix.fd_t = undefined;
@@ -1619,7 +1614,6 @@ test "handleStreamingCompletion catches WriteFailed mid-stream, cancels slot, an
     lm.path = "";
     lm.config = &cfg;
     lm.handle = null;
-    lm.dflash = null;
     lm.drafter_block_size = 0;
     lm.mtp = null;
     lm.mtp_depth = 0;
@@ -1632,9 +1626,9 @@ test "handleStreamingCompletion catches WriteFailed mid-stream, cancels slot, an
         sch.prefilling.deinit(a);
         sch.decoding.deinit(a);
     }
-    const prev_sch = server_state.global_scheduler;
-    server_state.global_scheduler = &sch;
-    defer server_state.global_scheduler = prev_sch;
+    const prev_sch = server_state.shared().global_scheduler;
+    server_state.shared().global_scheduler = &sch;
+    defer server_state.shared().global_scheduler = prev_sch;
 
     const Driver = struct {
         sch: *scheduler_mod.Scheduler,

@@ -17,7 +17,7 @@ pub const TestProfile = enum { auto, @"32g", @"80g", @"200g", off };
 
 pub const SlotCaps = struct { gpu: u32 = 0, pso: u32 = 0 };
 
-pub const TestModel = enum { qwen4, mimo2, glm5, dsv41, hy4flash, step5, mistral5, exl3, enc };
+pub const TestModel = enum { qwen4, dsv41, step5, mistral5, exl3, enc };
 
 /// Steps with `weight >= long_pole_min_weight` launch in Wave 1 at t=0 (before `lint_step` finishes), so their RSS
 /// claim precedes fast/alone steps under `Maker.zig`'s shuffled graph and LIFO `memory_blocked_steps` stack.
@@ -35,8 +35,7 @@ pub const gib: u64 = 1 << 30;
 /// An arch's `<arch>_bill.zig` is MLX-free and runs in the host tier; the bills test reaches each enabled arch's through the registry.
 pub const arch_bill_suffix = "_bill";
 
-/// Hy4-Flash's and Step-5's tiny GPU cells hold their bytes with f32 products off TF32.
-const hy4_tf32_off: [2][]const u8 = .{ "MLX_ENABLE_TF32", "0" };
+/// Step-5's tiny GPU cells hold their bytes with f32 products off TF32.
 const step5_tf32_off: [2][]const u8 = .{ "MLX_ENABLE_TF32", "0" };
 
 /// A single named test prefix in `src/<file>.zig`, used by `RunStep.tests` / `exclude_tests` to split a heavy test file.
@@ -83,7 +82,7 @@ pub const TestDomain = struct {
     metallib: bool = true,
     needs_version: bool = false,
     needs_webui: bool = false,
-    needs_encoder: bool = false,
+    needs_bento: bool = false,
     env: ?[2][]const u8 = null,
     lane: Lane = .gpu,
     weight: u16 = 10,
@@ -98,6 +97,7 @@ pub const HostBucket = struct {
     needs_webui: bool = false,
     needs_engine_deps: bool = true,
     compile_gib: u64 = 3,
+    run_gib: u64 = host_run_gib,
 };
 
 pub const Exl3Bin = struct {
@@ -126,7 +126,7 @@ pub const PlannedStep = struct {
 };
 
 pub const host_buckets = [_]HostBucket{
-    .{ .name = "test-host-text", .root = "src/tests_host_text.zig", .needs_engine_deps = false, .compile_gib = 3 },
+    .{ .name = "test-host-text", .root = "src/tests_host_text.zig", .needs_engine_deps = false, .compile_gib = 3, .run_gib = 2 },
     .{ .name = "test-host-bills", .root = "src/tests_host_bills.zig", .has_arch_bills = true, .compile_gib = 9 },
     .{ .name = "test-host-core", .root = "src/tests_host_core.zig", .needs_version = true, .needs_webui = true, .compile_gib = 5 },
 };
@@ -139,14 +139,6 @@ const cooler_requests_fault_spec_tests = [_]TestRef{
     .{ .file = "cooler_requests_fault_test", .name = "cooler contract: speculative rows failed at any checked MLX call" },
     .{ .file = "cooler_requests_fault_test", .name = "cooler contract: a Cooler request failed at any of its checked MLX call" },
 };
-
-const kernels_affine_f16_tests = [_]TestRef{
-    .{ .file = "tensor/route_test", .name = "engine affine FC full matrix matches MLX (f16," },
-};
-const kernels_affine_bf16_tests = [_]TestRef{
-    .{ .file = "tensor/route_test", .name = "engine affine FC full matrix matches MLX (bf16," },
-};
-const kernels_affine_all_tests = kernels_affine_f16_tests ++ kernels_affine_bf16_tests;
 
 pub const test_domains = [_]TestDomain{
     .{
@@ -186,7 +178,7 @@ pub const test_domains = [_]TestDomain{
         .scoped_arch = "dsv41",
         .compile_gib = 10,
         .run_gib = 9,
-        .needs_encoder = true,
+        .needs_bento = true,
         .steps = &.{
             .{ .name = "test-dsv41-kv-offload", .files = &.{"dsv41/dsv41_offload_test"}, .holds_cut = false, .run_gib = 2, .lane = .gpu, .weight = 10 },
             .{ .name = "test-deepseek-generate", .group = "test-deepseek-generate", .files = &.{"dsv41/dsv41_generate_test"}, .run_gib = 3, .weight = 62 },
@@ -218,35 +210,6 @@ pub const test_domains = [_]TestDomain{
                 .run_gib = 4,
                 .weight = 32,
             },
-        },
-    },
-    .{
-        .name = "glm",
-        .root = "src/tests_glm.zig",
-        .scoped_arch = "glm5",
-        .compile_gib = 7,
-        .run_gib = 3,
-        .metallib = false,
-        .steps = &.{
-            .{ .name = "test-glm-capture", .files = &.{ "glm5/glm5_kld_capture", "glm5/glm5_regrow_test", "glm5/glm5_shared" }, .weight = 30 },
-            .{ .name = "test-glm-attn", .group = "test-glm-core", .files = &.{ "glm5/glm5_attention", "glm5/glm5_dflash_ffn", "glm5/glm5_kda_prework", "glm5/glm5_kda_value_rows", "glm5/glm5_hc_prefill" }, .weight = 34 },
-            .{ .name = "test-glm-core", .group = "test-glm-core", .rest = true, .weight = 42 },
-        },
-    },
-    .{ .name = "mimo", .root = "src/tests_mimo.zig", .scoped_arch = "mimo2", .run_gib = 3, .metallib = false, .weight = 14 },
-    .{
-        .name = "hy4",
-        .root = "src/tests_hy4.zig",
-        .scoped_arch = "hy4flash",
-        .compile_gib = 9,
-        .run_gib = 3,
-        .needs_encoder = true,
-        .env = hy4_tf32_off,
-        .steps = &.{
-            .{ .name = "test-hy4-stq", .files = &.{ "hy4flash/hy4_stq_test", "hy4flash/hy4_layer_major", "hy4flash/hy4_oracle_test" }, .weight = 28 },
-            .{ .name = "test-hy4-plan", .files = &.{ "hy4flash/hy4_plan_test", "hy4flash/hy4_plan_audit_test" }, .weight = 39 },
-            .{ .name = "test-hy4-request", .files = &.{ "hy4flash/hy4_request_test", "hy4flash/hy4_ledger_test" }, .weight = 34 },
-            .{ .name = "test-hy4-core", .rest = true, .weight = 20 },
         },
     },
     .{
@@ -283,9 +246,7 @@ pub const test_domains = [_]TestDomain{
             .{ .name = "test-kernels-nax", .files = &.{ "affine_int8_nax", "fp8_int8_nax", "verify_moe", "verify_qmm", "nax_gate" }, .run_gib = 4, .weight = 35 },
             .{ .name = "test-kv-offload-gpu", .files = &.{"kv_offload_gpu_test"}, .run_gib = 2, .lane = .gpu, .weight = 10 },
             .{ .name = "test-kernels-core", .rest = true, .run_gib = 4, .weight = 30 },
-            .{ .name = "test-kernels-affine-f16", .files = &.{"tensor/route_test"}, .tests = &kernels_affine_f16_tests, .run_gib = 2, .weight = 16 },
-            .{ .name = "test-kernels-affine-bf16", .files = &.{"tensor/route_test"}, .tests = &kernels_affine_bf16_tests, .run_gib = 2, .weight = 25 },
-            .{ .name = "test-kernels-route", .files = &.{"tensor/route_test"}, .exclude_tests = &kernels_affine_all_tests, .run_gib = 3, .weight = 22 },
+            .{ .name = "test-kernels-route", .files = &.{"tensor/route_test"}, .run_gib = 3, .weight = 22 },
         },
     },
     .{ .name = "generate", .root = "src/tests_generate.zig", .compile_gib = 10, .run_gib = 2, .weight = 14 },
@@ -299,7 +260,6 @@ pub const alone_tests = [_]AloneTest{
     .{ .step = "cooler-late-qwen-cut", .domain = "cooler", .weight = 16, .file = "cooler_late_test", .name = "cooler contract: after a Cooler load's served warm, lengths, widest chunk, restore and bench compile no kernel, on the Qwen cut" },
     .{ .step = "cooler-late-dsv41", .domain = "cooler", .holds_cut = false, .weight = 26, .file = "cooler_late_test", .name = "cooler contract: after a Cooler load's served warm, lengths, restore and bench compile no kernel, on DeepSeek" },
     .{ .step = "cooler-late-dsv41-group-dspark", .domain = "cooler-requests", .holds_cut = false, .weight = 14, .file = "cooler_requests_test", .name = "cooler contract: a warmed DeepSeek load runs grouped DSpark" },
-    .{ .step = "cooler-late-hy4", .domain = "cooler", .holds_cut = false, .weight = 14, .file = "cooler_late_test", .name = "cooler contract: after a Cooler load's served warm, lengths, restore and bench compile no kernel, on Hy4" },
     .{ .step = "cooler-late-step5", .domain = "cooler", .holds_cut = false, .env = step5_tf32_off, .file = "cooler_late_test", .name = "cooler contract: after a Cooler load's served warm, lengths, restore and bench compile no kernel, on Step5" },
     .{ .step = "cooler-late-mistral5", .domain = "cooler", .holds_cut = false, .file = "cooler_late_test", .name = "cooler contract: after a Cooler load's served warm, lengths, restore and bench compile no kernel, on Mistral 5" },
     .{ .step = "cooler-late-lend", .domain = "cooler", .holds_cut = false, .weight = 14, .file = "cooler_late_test", .name = "cooler contract: after a Cooler load's warm, and after one" },
@@ -308,13 +268,6 @@ pub const alone_tests = [_]AloneTest{
     .{ .step = "deepseek-late-stq", .domain = "deepseek", .weight = 12, .file = "dsv41/dsv41_generate_test", .name = "dsv41 engine: STQ load without drafter" },
     .{ .step = "deepseek-late-release-layout", .domain = "deepseek", .weight = 12, .file = "dsv41/dsv41_generate_test", .name = "dsv41 engine: the release's layout (FP8 trunk, MXFP4 experts) on Sushi Cooler with no drafter" },
     .{ .step = "deepseek-late-manifest", .domain = "deepseek", .weight = 2, .file = "dsv41/dsv41_pipelines", .name = "dsv41 pipelines: a load with no manifest writes one" },
-    .{ .step = "hy4-late-bf16-served", .domain = "cooler", .holds_cut = false, .weight = 10, .env = hy4_tf32_off, .file = "hy4flash/hy4_late_test", .name = "hy4 late: after a Cooler load's served warm, a chunk's short last span and an image" },
-    .{ .step = "hy4-late-stq-served", .domain = "cooler", .holds_cut = false, .weight = 16, .env = hy4_tf32_off, .file = "hy4flash/hy4_late_test", .name = "hy4 late: after a Cooler load's served warm, a chunk's short last span, an image splice" },
-    .{ .step = "hy4-late-span-tail-warm", .domain = "cooler", .holds_cut = false, .weight = 4, .env = hy4_tf32_off, .file = "hy4flash/hy4_late_test", .name = "hy4 late: the kernel warm alone makes every pipeline" },
-    .{ .step = "hy4-late-tower-bf16", .domain = "hy4", .weight = 14, .file = "hy4flash/hy4_vision_test", .name = "hy4 vision: a Cooler load's tower warms before the seal, so an image of any grid compiles nothing inside a request, at the release's widths, its matrices BF16" },
-    .{ .step = "hy4-late-tower-affine", .domain = "hy4", .weight = 2, .file = "hy4flash/hy4_vision_test", .name = "hy4 vision: a Cooler load's tower warms before the seal, so an image of any grid compiles nothing inside a request, at the release's widths, its matrices affine 8" },
-    .{ .step = "hy4-late-embed-gather", .domain = "hy4", .weight = 6, .file = "hy4flash/hy4_stq_test", .name = "hy4 stq: after warmKernels a GPU embedding gather" },
-    .{ .step = "hy4-late-vision-image", .domain = "hy4", .weight = 2, .file = "hy4flash/hy4_vision_test", .name = "hy4 vision: after warmKernels an image prompt's prefill" },
     .{ .step = "step5-late-bf16-served", .domain = "cooler", .holds_cut = false, .run_gib = 5, .weight = 5, .env = step5_tf32_off, .file = "step5/step5_late_test", .name = "step5 late: after a Cooler load's served warm" },
     .{ .step = "qwen-late-gdn-captured-verify", .domain = "qwen", .holds_cut = false, .file = "qwen4/gdn_decode", .name = "gdn recur: on the engine before the seal a captured verify" },
     .{ .step = "qwen-late-gdn-final-state", .domain = "qwen", .holds_cut = false, .file = "qwen4/gdn_decode", .name = "gdn recur: on the engine before the seal a verify that keeps only" },
@@ -347,7 +300,7 @@ pub const exl3_test_bins = [_]Exl3Bin{
         },
     },
     .{ .area = "trunk", .compile_gib = 2, .run_gib = 4, .cut = true, .weight = 26, .files = &.{ "linear", "trunk", "trunk_gemm" } },
-    .{ .area = "format", .compile_gib = 2, .run_gib = 2, .metallib = false, .lane = .pso, .weight = 20, .files = &.{ "root", "policy", "kernel_source", "codebook_tables", "side_cache", "layout", "pack", "stq_bank" } },
+    .{ .area = "format", .compile_gib = 2, .run_gib = 2, .metallib = true, .lane = .pso, .weight = 20, .files = &.{ "root", "policy", "kernel_source", "codebook_tables", "side_cache", "layout", "pack", "stq_bank" } },
 };
 
 pub fn resolveSlotCaps(
@@ -733,6 +686,10 @@ pub fn dirMatchesUserFilter(b: *std.Build, rel_dir: []const u8, user: []const []
     return false;
 }
 
+pub fn bentoMatchesUserFilter(b: *std.Build, user: []const []const u8) bool {
+    return dirMatchesUserFilter(b, "src/bento", user);
+}
+
 pub fn encoderMatchesUserFilter(b: *std.Build, user: []const []const u8) bool {
     return dirMatchesUserFilter(b, "src/bento", user);
 }
@@ -1072,12 +1029,6 @@ test "domainScopedArch scopes arch-owned domains only when global -Darchs is uns
             "dsv41"
         else if (std.mem.eql(u8, d.name, "qwen"))
             "qwen4"
-        else if (std.mem.eql(u8, d.name, "glm"))
-            "glm5"
-        else if (std.mem.eql(u8, d.name, "mimo"))
-            "mimo2"
-        else if (std.mem.eql(u8, d.name, "hy4"))
-            "hy4flash"
         else if (std.mem.eql(u8, d.name, "step5"))
             "step5"
         else if (std.mem.eql(u8, d.name, "mistral5"))
@@ -1118,7 +1069,8 @@ test "parseTestHeaderName handles escaped quotes, single-line blocks, comments, 
 }
 
 test "wave-1 long-pole steps balance pso/gpu lanes and fit within the 72 GiB M5 Max budget with -Dfixture-cut=true" {
-    var wave1_gib: u64 = host_buckets.len * host_run_gib;
+    var wave1_gib: u64 = 0;
+    for (host_buckets) |hb| wave1_gib += hb.run_gib;
     var wave1_count: usize = 0;
     var wave1_pso: usize = 0;
     var wave1_gpu: usize = 0;
@@ -1167,10 +1119,10 @@ test "wave-1 long-pole steps balance pso/gpu lanes and fit within the 72 GiB M5 
             }
         }
     }
-    try std.testing.expect(wave1_count >= 10);
+    try std.testing.expect(wave1_count >= 9);
     try std.testing.expect(wave1_gib <= 72);
     try std.testing.expect(wave1_pso >= 4 and wave1_pso <= 6);
-    try std.testing.expect(wave1_gpu >= 4 and wave1_gpu <= 6);
+    try std.testing.expect(wave1_gpu >= 3 and wave1_gpu <= 6);
     try std.testing.expect(wave1_pso + wave1_gpu <= 12);
 }
 

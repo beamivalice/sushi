@@ -252,7 +252,7 @@ pub const Pool = struct {
         const rseq = store.rdma.get().last();
         if (rseq > 0) if (env.rdma_cfg) |rs| {
             try sched.commitOpenRdmaPass(env);
-            try rs.wait_fn(rs.ctx, rseq);
+            try rs.wait(rseq);
         };
         if (store.seq <= sched.done) @memset(store.ptr[0..bytes], b) else skipped.* += 1;
     }
@@ -377,7 +377,7 @@ pub const Pool = struct {
                 // If an open pass still holds uncommitted RDMA fence signals (only possible here
                 // when a dispatch is mid-bind with next_in/next_out != 0), refuse instead of deadlocking.
                 if (sched.rdma.pass_rdma_ops > 0 and sched.pass != null) return false;
-                try rs.wait_fn(rs.ctx, rseq);
+                try rs.wait(rseq);
                 return self.evictFor(bytes, sched, env.rdma_cfg, env.stats, peaks, reuse);
             }
         }
@@ -490,7 +490,7 @@ pub const Pool = struct {
             const rseq = store.rdma.get().last();
             if (rseq > 0) if (env.rdma_cfg) |rs| {
                 sched.commitOpenRdmaPass(env) catch {};
-                rs.wait_fn(rs.ctx, rseq) catch {};
+                rs.wait(rseq) catch {};
             };
             _ = sched.writers.remove(store);
             store.buffer.release();

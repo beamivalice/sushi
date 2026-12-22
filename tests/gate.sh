@@ -10,7 +10,7 @@
 #                             (default auto: derived from the budget: >= 144 GiB -> 200g, >= 64 GiB -> 80g, < 64 -> 32g)
 #   --continue <prior-ref>    reuses a prior gate run's per-test results for every test run step whose key is the
 #                             same (tests/lib/test_keys.py: its binary's code and data, its env, sushi.metallib and
-#                             src/tensor/metallib/*.h when the step uses it, the box, lib/mlx, tracked runtime test
+#                             src/tensor/metallib/*.h when the step uses it, the box, tracked runtime test
 #                             fixtures under src/**/fixtures/**, src/bento/calib/**, tests/fixtures/**, and external
 #                             fixture folders) and that ended whole there; every other step runs, the front-end build
 #                             (install, lint, ubench, test-build, test-plan) and the guards always; the record names the reuse
@@ -28,8 +28,7 @@
 # this gate; one a stopped gate left is removed, and the gate says so.
 # Every zig build keeps its local cache in <gate dir>/zig-cache, so a fresh worktree is not a cold build; after a
 # toolchain or SDK change remove it (configure-time output is cached).
-# The worktree borrows this checkout's .zig-toolchain, lib/mlx (after verifying lib/mlx/.version matches the gated
-# commit's submodule pins), and lib/mlx-src/mlx (symlinks). Inherited SUSHI_TEST_* env vars are scrubbed before running
+# The worktree borrows this checkout's .zig-toolchain (symlink). Inherited SUSHI_TEST_* env vars are scrubbed before running
 # the suite (SUSHI_GATE_* vars are preserved); SUSHI_GATE_MIN_TESTS (default 1000) sets the minimum passed-test floor.
 # SUSHI_GATE_PYTHON names the python3 the hermetic guards run with (default: python3 on PATH); it must have PyYAML,
 # since the guards fail on its skip.
@@ -82,41 +81,11 @@ if [ -n "$CONTINUE" ]; then
   [ -f "$PRIOR_LOGS/step-keys.tsv" ] && [ -f "$PRIOR_LOGS/tests.tsv" ] \
     || die "refused: --continue $PRIOR: $PRIOR_LOGS holds no step keys and per-test log to reuse"
 fi
-for d in .zig-toolchain lib/mlx; do
+for d in .zig-toolchain; do
   [ -e "$ROOT/$d" ] || die "refused: $ROOT/$d is missing; the gate's worktree borrows it"
 done
 MIN_TESTS="${SUSHI_GATE_MIN_TESTS:-1000}"
 [[ "$MIN_TESTS" =~ ^[1-9][0-9]*$ ]] || die "refused: SUSHI_GATE_MIN_TESTS=$MIN_TESTS is not a positive integer"
-
-# Verify the borrowed $ROOT/lib/mlx/.version matches the gated commit's submodule SHAs (git ls-tree)
-# so a gate never runs against a stale lib/mlx stage.
-verify_mlx_version() {
-  local version_file="$ROOT/lib/mlx/.version"
-  local stamp="" pair sub key pin have tok
-  for pair in "lib/mlx-src:mlx" "lib/mlxc-src:mlxc"; do
-    sub="${pair%%:*}"
-    key="${pair#*:}"
-    pin="$(git -C "$ROOT" ls-tree "$SHA" -- "$sub" | awk '$1 == "160000" {print $3}')"
-    [ -n "$pin" ] || continue
-    if [ -z "$stamp" ]; then
-      [ -f "$version_file" ] \
-        || die "refused: $version_file is missing (commit $SHA pins $sub at ${pin:0:12}); rebuild with scripts/build-mlx.sh"
-      stamp="$(cat "$version_file")"
-    fi
-    have=""
-    for tok in $stamp; do
-      case "$tok" in
-        "${key}="*) have="${tok#*=}" ;;
-      esac
-    done
-    [ -n "$have" ] \
-      || die "refused: $version_file has no ${key}= entry (commit $SHA pins $sub at ${pin:0:12}); rebuild with scripts/build-mlx.sh"
-    if ! [[ "$have" =~ ^[0-9a-fA-F]{12,40}$ ]] || [[ "$pin" != "$have"* ]]; then
-      die "refused: $version_file has ${key}=$have, but commit $SHA pins $sub at ${pin:0:12}; rebuild with scripts/build-mlx.sh"
-    fi
-  done
-}
-verify_mlx_version
 
 # Scrub inherited SUSHI_TEST_* env vars (e.g. SUSHI_TEST_SHARD, SUSHI_TEST_FILTER, SUSHI_TEST_SELECT,
 # SUSHI_TEST_NO_GPU) so a caller's test subsetting never turns the gate into a partial run.
@@ -196,13 +165,6 @@ trap cleanup EXIT
 echo $$ > "$WT_PID"
 git -C "$ROOT" worktree add --quiet --detach "$WT" "$SHA"
 ln -s "$(cd "$ROOT/.zig-toolchain" && pwd -P)" "$WT/.zig-toolchain"
-ln -s "$(cd "$ROOT/lib/mlx" && pwd -P)" "$WT/lib/mlx"
-if [ -d "$WT/lib/mlx-src" ] && [ -z "$(ls -A "$WT/lib/mlx-src" 2> /dev/null)" ]; then
-  [ -d "$ROOT/lib/mlx-src/mlx" ] \
-    || die "refused: $ROOT/lib/mlx-src/mlx is missing; the gate's worktree borrows it to build sushi.metallib"
-  # Keep $WT/lib/mlx-src a real directory: replacing a submodule path with a symlink breaks `git status` (exit 128).
-  ln -s "$(cd "$ROOT/lib/mlx-src/mlx" && pwd -P)" "$WT/lib/mlx-src/mlx"
-fi
 cd "$WT"
 
 [ -f tests/lib/fixture_envs.sh ] || die "refused: $SHA has no tests/lib/fixture_envs.sh"
@@ -219,9 +181,6 @@ CUT=()
 [ -z "${QWEN4_TEST_MODEL:-}" ] || CUT=(-Dfixture-cut=true)
 
 ZIG_CACHE="$GATE_DIR/zig-cache"
-# A test binary in <cache>/o/<hash>/ finds libmlxc through its rpath @loader_path/../../../lib/mlx/lib.
-mkdir -p "$GATE_DIR/lib"
-ln -sfn "$(cd "$ROOT/lib/mlx" && pwd -P)" "$GATE_DIR/lib/mlx"
 LOGS="$GATE_DIR/$SHA.logs"
 # A gate continued onto its own commit reads the run it replaces.
 if [ "$PRIOR_LOGS" = "$LOGS" ]; then

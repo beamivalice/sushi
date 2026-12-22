@@ -3,6 +3,8 @@
 //! Leaf module: never imports any sibling module so `kv_quant`, `model_settings`,
 //! `server_state`, `disk_placement`, and `scheduler/services` stay acyclic.
 
+const shared_cell = @import("shared_cell.zig");
+
 /// Where a load's value for one key came from. A request's own field outranks all of them.
 pub const Source = enum { flag, model_settings, default };
 
@@ -38,12 +40,12 @@ pub fn isStaticChunkRung(rows: u64) bool {
 
 /// Launch-time JSON deep-merged into every `config.json` before it is parsed,
 /// set once from `--config-overrides`.
-var config_overrides: ?[]const u8 = null;
+pub const config_overrides_cell = shared_cell.Shared(?[]const u8, "setting_source_config_overrides", null);
 
 pub fn setConfigOverrides(raw: ?[]const u8) void {
-    config_overrides = raw;
+    config_overrides_cell.get().* = raw;
 }
 
 pub fn getConfigOverrides() ?[]const u8 {
-    return config_overrides;
+    return config_overrides_cell.get().*;
 }

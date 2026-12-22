@@ -19,7 +19,9 @@ pub fn ksteps(rate: format.Rate) [8]u8 {
     return out;
 }
 
-pub const Pair1I8Aware = enum { off, blend, pure };
+const types = @import("types.zig");
+
+pub const Pair1I8Aware = types.pair_search.Pair1I8Aware;
 
 /// Bento sets this once before starting workers. Standalone library callers
 /// retain the legacy objective unless they opt in.

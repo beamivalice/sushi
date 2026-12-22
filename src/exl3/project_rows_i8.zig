@@ -1,5 +1,6 @@
 //! EXL3 INT8 and FP16/BF16 NAX multi-row projection dispatch, routing policy, and slot scopes.
 const std = @import("std");
+const exl3_call = @import("call.zig");
 const device = @import("sushi_device");
 const exl3 = @import("expert_exl3.zig");
 const kernel_src = @import("kernel_source.zig");
@@ -157,6 +158,7 @@ pub fn projectRowsI8Serves(x: mlx.mlx_array, trellis: mlx.mlx_array, suh: mlx.ml
 }
 
 pub fn projectRowsI8ServesFor(x: mlx.mlx_array, trellis: mlx.mlx_array, suh: mlx.mlx_array, svh: mlx.mlx_array, mode: Mode, dec: exl3.Decode) bool {
+    if (comptime exl3_call.remote) return exl3_call.call("project_rows_i8_projectRowsI8ServesFor", .{x, trellis, suh, svh, mode, dec});
     const xs = mlx.getShape(x);
     const ts = mlx.getShape(trellis);
     if (xs.len != 2 or !(ts.len == 3 or ts.len == 4)) return false;
@@ -802,7 +804,8 @@ pub fn projectRowsI8(
     suh: mlx.mlx_array,
     svh: mlx.mlx_array,
     nsplit_opt: ?c_int,
-) !mlx.mlx_array {
+) anyerror!mlx.mlx_array {
+    if (comptime exl3_call.remote) return exl3_call.call("project_rows_i8_projectRowsI8", .{s, x, trellis, suh, svh, nsplit_opt});
     return projectRowsI8As(s, x, trellis, suh, svh, nsplit_opt, null);
 }
 
@@ -878,7 +881,8 @@ pub fn projectRowsI8SinglePass(
     suh: mlx.mlx_array,
     svh: mlx.mlx_array,
     nsplit_opt: ?c_int,
-) !mlx.mlx_array {
+) anyerror!mlx.mlx_array {
+    if (comptime exl3_call.remote) return exl3_call.call("project_rows_i8_projectRowsI8SinglePass", .{s, x, trellis, suh, svh, nsplit_opt});
     const xs = mlx.getShape(x);
     const ts = mlx.getShape(trellis);
     if (xs.len != 2 or !(ts.len == 3 or ts.len == 4)) return error.BadExl3Shape;
@@ -941,7 +945,8 @@ pub fn projectRowsNax32(
     suh: mlx.mlx_array,
     svh: mlx.mlx_array,
     nsplit_opt: ?c_int,
-) !mlx.mlx_array {
+) anyerror!mlx.mlx_array {
+    if (comptime exl3_call.remote) return exl3_call.call("project_rows_i8_projectRowsNax32", .{s, x, trellis, suh, svh, nsplit_opt});
     const xs = mlx.getShape(x);
     const ts = mlx.getShape(trellis);
     if (xs.len != 2 or !(ts.len == 3 or ts.len == 4)) return error.BadExl3Shape;
@@ -1001,7 +1006,8 @@ pub fn projectRowsNax32Prepared(
     suh: mlx.mlx_array,
     svh: mlx.mlx_array,
     nsplit_opt: ?c_int,
-) !mlx.mlx_array {
+) anyerror!mlx.mlx_array {
+    if (comptime exl3_call.remote) return exl3_call.call("project_rows_i8_projectRowsNax32Prepared", .{s, x, trellis, suh, svh, nsplit_opt});
     const xs = mlx.getShape(x);
     const ts = mlx.getShape(trellis);
     if (xs.len != 2 or !(ts.len == 3 or ts.len == 4)) return error.BadExl3Shape;

@@ -9,7 +9,7 @@
 
 const std = @import("std");
 const build_options = @import("build_options");
-const registry = @import("arch/registry.zig");
+const registry = @import("arch/metallib_registry.zig");
 const custom = @import("tensor/metallib_custom.zig");
 const shared = @import("tensor/metallib_shared.zig");
 const exl3 = @import("tensor/metallib_exl3.zig");

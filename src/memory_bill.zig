@@ -11,7 +11,6 @@ const model_weights = @import("model_weights.zig");
 const catalog_mod = @import("checkpoint_catalog.zig");
 const bills_policy = @import("billing/policy.zig");
 const bills_ledger = @import("billing/ledger_plan.zig");
-const bills_mlx = @import("billing/legacy_mlx.zig");
 const bills_machine = @import("billing/machine.zig");
 const bills_refusal = @import("billing/refusal.zig");
 const gpu_mem = @import("gpu_mem.zig");
@@ -21,7 +20,6 @@ const expert_store = @import("expert_store.zig");
 const expert_plan = @import("expert_plan.zig");
 const expert_quant = @import("expert_quant.zig");
 const expert_usage = @import("expert_usage.zig");
-const cooler_side = @import("cooler_side.zig");
 const arch_config = @import("arch/config.zig");
 const arch_admission = @import("arch/config.zig");
 const arch_flags = @import("arch/flags.zig");
@@ -37,9 +35,9 @@ const loop_spec = @import("loop_spec.zig");
 const load_settings = @import("model_load/settings.zig");
 const prefix_policy = @import("prefix_policy.zig");
 const settings_resolve = @import("settings_resolve.zig");
-const server_state = @import("server_state.zig");
+const server_state = @import("runtime_state.zig");
 const trunk_mod = @import("trunk.zig");
-const vision_common = @import("vision_common.zig");
+const vision_common = @import("vision_common_types.zig");
 const pipeline_manifest = @import("pipeline_manifest.zig");
 const plan_region = @import("tensor/plan/plan_region.zig");
 const pool_class = @import("tensor/pool_class.zig");
@@ -472,7 +470,7 @@ fn catalogResidentSplit(
     want_vision: bool,
     mtp_on: bool,
 ) !model_weights.ResidentSplit {
-    const engine = cooler_side.onEngine(config);
+    const engine = true;
     if (try arch_memory_bill.catalogResidentSplit(allocator, catalog, config, streaming_layout != null, want_vision, mtp_on, engine)) |split| {
         return split;
     }
@@ -635,49 +633,49 @@ const ScopedGlobals = struct {
 
     fn enter(machine: MachineProfile) ScopedGlobals {
         const saved: ScopedGlobals = .{
-            .ctx = server_state.server_config.max_context_size,
-            .max_conc = server_state.max_concurrent_flag,
-            .kv = server_state.configured_kv_quant,
-            .mtp = server_state.configured_mtp,
-            .chunk_max = settings_resolve.launch.prefill_chunk_max,
-            .chunk_min = settings_resolve.launch.prefill_chunk_min,
-            .mtp_kv = trunk_mod.Trunk.mtp_head_kv_quant_flag,
-            .vision_bf16 = vision_common.vision_bf16,
-            .margin = bills_machine.bill_margin_override.*,
-            .static_ceil = bills_machine.static_ceiling_override.*,
-            .wired_mb = bills_machine.wired_limit_mb_override.*,
+            .ctx = server_state.shared().server_config.max_context_size,
+            .max_conc = server_state.shared().max_concurrent_flag,
+            .kv = server_state.shared().configured_kv_quant,
+            .mtp = server_state.shared().configured_mtp,
+            .chunk_max = settings_resolve.shared().launch.prefill_chunk_max,
+            .chunk_min = settings_resolve.shared().launch.prefill_chunk_min,
+            .mtp_kv = trunk_mod.Trunk.mtpHeadKvQuantFlag().*,
+            .vision_bf16 = vision_common.shared().vision_bf16,
+            .margin = bills_machine.billMarginOverride().*,
+            .static_ceil = bills_machine.staticCeilingOverride().*,
+            .wired_mb = bills_machine.wiredLimitMbOverride().*,
             .wired_logged = bills_machine.wired_floor_logged.load(.monotonic),
-            .total_mem = status.total_mem_override,
-            .gpu_active = gpu_mem.active_bytes_override,
-            .gpu_cache = gpu_mem.cache_bytes_override,
+            .total_mem = status.shared().total_mem_override,
+            .gpu_active = gpu_mem.shared().active_bytes_override,
+            .gpu_cache = gpu_mem.shared().cache_bytes_override,
             .log_level = log.getLevel(),
         };
         log.setLevel(.err);
-        bills_machine.static_ceiling_override.* = machine.working_set_bytes;
-        bills_machine.wired_limit_mb_override.* = if (machine.wired_limit_declared_bytes) |w| w >> 20 else 0;
+        bills_machine.staticCeilingOverride().* = machine.working_set_bytes;
+        bills_machine.wiredLimitMbOverride().* = if (machine.wired_limit_declared_bytes) |w| w >> 20 else 0;
         bills_machine.wired_floor_logged.store(true, .monotonic);
-        if (machine.total_ram_bytes > 0) status.total_mem_override = machine.total_ram_bytes;
-        gpu_mem.active_bytes_override = 0;
-        gpu_mem.cache_bytes_override = 0;
+        if (machine.total_ram_bytes > 0) status.shared().total_mem_override = machine.total_ram_bytes;
+        gpu_mem.shared().active_bytes_override = 0;
+        gpu_mem.shared().cache_bytes_override = 0;
         return saved;
     }
 
     fn restore(self: ScopedGlobals) void {
-        server_state.server_config.max_context_size = self.ctx;
-        server_state.max_concurrent_flag = self.max_conc;
-        server_state.configured_kv_quant = self.kv;
-        server_state.configured_mtp = self.mtp;
-        settings_resolve.launch.prefill_chunk_max = self.chunk_max;
-        settings_resolve.launch.prefill_chunk_min = self.chunk_min;
-        trunk_mod.Trunk.mtp_head_kv_quant_flag = self.mtp_kv;
-        vision_common.vision_bf16 = self.vision_bf16;
-        bills_machine.bill_margin_override.* = self.margin;
-        bills_machine.static_ceiling_override.* = self.static_ceil;
-        bills_machine.wired_limit_mb_override.* = self.wired_mb;
+        server_state.shared().server_config.max_context_size = self.ctx;
+        server_state.shared().max_concurrent_flag = self.max_conc;
+        server_state.shared().configured_kv_quant = self.kv;
+        server_state.shared().configured_mtp = self.mtp;
+        settings_resolve.shared().launch.prefill_chunk_max = self.chunk_max;
+        settings_resolve.shared().launch.prefill_chunk_min = self.chunk_min;
+        trunk_mod.Trunk.mtpHeadKvQuantFlag().* = self.mtp_kv;
+        vision_common.shared().vision_bf16 = self.vision_bf16;
+        bills_machine.billMarginOverride().* = self.margin;
+        bills_machine.staticCeilingOverride().* = self.static_ceil;
+        bills_machine.wiredLimitMbOverride().* = self.wired_mb;
         bills_machine.wired_floor_logged.store(self.wired_logged, .monotonic);
-        status.total_mem_override = self.total_mem;
-        gpu_mem.active_bytes_override = self.gpu_active;
-        gpu_mem.cache_bytes_override = self.gpu_cache;
+        status.shared().total_mem_override = self.total_mem;
+        gpu_mem.shared().active_bytes_override = self.gpu_active;
+        gpu_mem.shared().cache_bytes_override = self.gpu_cache;
         log.setLevel(self.log_level);
     }
 };
@@ -705,18 +703,18 @@ fn applyBillOptions(
     resolve_env: settings_resolve.ResolveEnv,
 ) void {
     bill_env.applyToConfig(config);
-    vision_common.vision_bf16 = opts.vision_bf16;
+    vision_common.shared().vision_bf16 = opts.vision_bf16;
     config.max_concurrent = opts.max_concurrent;
     config.drop_expert = opts.drop_expert;
 
-    server_state.server_config.max_context_size = opts.ctx_size;
-    server_state.max_concurrent_flag = opts.max_concurrent;
-    server_state.configured_kv_quant = opts.kv_quant_flag;
-    server_state.configured_mtp = opts.mtp_flag;
-    settings_resolve.launch.prefill_chunk_max = opts.prefill_chunk_max;
-    settings_resolve.launch.prefill_chunk_min = opts.prefill_chunk_min;
-    trunk_mod.Trunk.mtp_head_kv_quant_flag = opts.mtp_head_kv_quant;
-    bills_machine.bill_margin_override.* = machine.margin.bytes;
+    server_state.shared().server_config.max_context_size = opts.ctx_size;
+    server_state.shared().max_concurrent_flag = opts.max_concurrent;
+    server_state.shared().configured_kv_quant = opts.kv_quant_flag;
+    server_state.shared().configured_mtp = opts.mtp_flag;
+    settings_resolve.shared().launch.prefill_chunk_max = opts.prefill_chunk_max;
+    settings_resolve.shared().launch.prefill_chunk_min = opts.prefill_chunk_min;
+    trunk_mod.Trunk.mtpHeadKvQuantFlag().* = opts.mtp_head_kv_quant;
+    bills_machine.billMarginOverride().* = machine.margin.bytes;
     settings_resolve.resolvePrefixCacheWith(config, resolve_env);
 }
 
@@ -782,7 +780,7 @@ fn handleStreamedMtpFallback(
         },
         .drop_default, .drop_settings, .off => {
             report.mtp_on = false;
-            server_state.configured_mtp = false;
+            server_state.shared().configured_mtp = false;
             config.stream_mtp_head = false;
             arch_memory_bill.disableDrafter(config);
         },
@@ -931,7 +929,7 @@ fn planMemoryBudgetStreaming(
             report.expert_stream_scratch_bytes = ts.floor.scratch_bytes;
             if (mtp_on and !streamed_mtp_supported and mtp_choice.source == .default) {
                 report.mtp_on = false;
-                server_state.configured_mtp = false;
+                server_state.shared().configured_mtp = false;
             }
             if (early_refusal.* == null) {
                 var min_buf: [16]u8 = undefined;
@@ -1111,7 +1109,7 @@ fn arenaBytesForChunk(env: ?*const CachedEnvelope, cfg: *const ModelConfig, kv_b
             return .{ .narrow = e.narrowBytes(), .wide = w, .cached = true };
         }
     }
-    return .{ .narrow = 0, .wide = bills_mlx.warmChunkPeakBytes(cfg, kv_bits, rows), .cached = false };
+    return .{ .narrow = 0, .wide = bills_policy.warmChunkPeakBytes(cfg, kv_bits, rows), .cached = false };
 }
 
 /// Static-bill Cooler admission: closed-form ledger terms + D97 cached envelope or pre-load analytical arena bound.
@@ -1305,12 +1303,12 @@ fn sizeOffLedgerAdmission(
     report.request_points_bytes = 0;
 
     const base_weights = report.weights_and_slots_total_bytes +| report.kv_offload_slab_bytes;
-    const sizer_chunk: u32 = bills_mlx.billedPrefillChunk(
+    const sizer_chunk: u32 = bills_ledger.billedPrefillChunk(
         config,
         kv_bits,
         effective_budget,
         base_weights,
-        bills_mlx.sizerCtxKvBytes(config, kv_bits),
+        bills_ledger.sizerCtxKvBytes(config, kv_bits),
         0,
         0,
     );
@@ -1320,12 +1318,12 @@ fn sizeOffLedgerAdmission(
         .refused => 0,
     };
     const eval_chunk: u32 = if (chosen_chunk > 0) chosen_chunk else chunk_bounds.min;
-    const transient = bills_mlx.prefillTransientReserve(config, kv_bits, eval_chunk);
+    const transient = bills_policy.prefillTransientReserve(config, kv_bits, eval_chunk);
     report.wide_arena_bytes = transient;
     report.arena_total_bytes = transient;
     report.model_bill_bytes = base_weights +| transient;
 
-    const max_fits_raw = bills_mlx.memoryContextAtChunk(config, kv_bits, effective_budget, base_weights, eval_chunk);
+    const max_fits_raw = bills_ledger.memoryContextAtChunk(config, kv_bits, effective_budget, base_weights, eval_chunk);
     const room_for_kv = effective_budget -| report.model_bill_bytes;
     const max_fits_exact: u32 = if (per_tok == 0)
         report.window_tokens
@@ -1448,7 +1446,7 @@ pub fn compute(
     const mtp_on = mtp_choice.on and has_mtp_tensors and !arch_config.fact(&config, "no_mtp_head");
     const streamed_mtp_supported = if (streaming_layout) |lay| arch_admission.streamedMtpHead(&config, lay) else false;
     config.stream_mtp_head = mtp_on and streamed_mtp_supported;
-    if (!mtp_on) server_state.configured_mtp = false;
+    if (!mtp_on) server_state.shared().configured_mtp = false;
 
     const is_ledger = bills_ledger.ledgerArch(&config);
     const wired_margin = opts.wired_margin_bytes orelse if (is_ledger)

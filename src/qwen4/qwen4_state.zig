@@ -55,14 +55,6 @@ pub const State = struct {
     gdn_eps: ?mlx.mlx_array = null,
     gdn_zero_state: ?mlx.mlx_array = null,
     gdn_zero_conv: ?mlx.mlx_array = null,
-    /// exp(-exp(A_log)·softplus(a+dt_bias)) as one kernel.
-    compiled_gdn_gate: ?mlx.mlx_closure = null,
-    /// The hyper-connection elementwise tails, one kernel each: silu(down), mean(σ(up)·normed), 2σ(inject),
-    /// stream + out·inj.
-    compiled_hc_silu: ?mlx.mlx_closure = null,
-    compiled_hc_mix: ?mlx.mlx_closure = null,
-    compiled_hc_inj: ?mlx.mlx_closure = null,
-    compiled_hc_write: ?mlx.mlx_closure = null,
     ssm_group: trunk.PersistentSsmGroup = .{},
     /// The batched decode's async-eval layer stride (0 = off); serial decode uses the trunk's `decode_async_ladder`.
     decode_async_ladder: u32 = 0,
@@ -123,41 +115,37 @@ pub const State = struct {
 
     pub const forwardVerifyRowsGrouped = qwen4_forward.forwardQwen4VerifyRows;
 
-    pub fn compile(t: *Trunk, set: arch_state.CompileSet) void {
-        if (!isLoaded(t)) return;
-        if (t.config.linear_num_key_heads > 0) qwen4_gdn.compileGdnGate(t);
-        if (set == .all) qwen4_hc.compileQwen4Hc(t);
-    }
-
     pub const applyHeadKvQuant = qwen4_mtp.qwen4MtpApplyKvQuant;
     pub const buildDraftRerank = qwen4_mtp.qwen4BuildDraftRerank;
     pub const draftShortlists = qwen4_mtp.qwen4DraftShortlistsBatched;
     pub const markHeadCheckpoint = qwen4_mtp.qwen4MtpMarkQsaLeftover;
 
-    pub fn logHeadCheckpointFailure(e: anyerror) void {
-        log.debug("[qwen4] MTP head leftover mark failed: {s}\n", .{@errorName(e)});
+    pub fn logHeadCheckpointFailure(err_str: []const u8) void {
+        log.debug("[qwen4] MTP head leftover mark failed: {s}\n", .{err_str});
     }
     pub const markTablesStale = qwen4_qsa.markQsaPooledRopeStale;
     pub const resetTables = qwen4_qsa.resetQsaPooledRope;
     pub const releaseGroup = qwen4_ssm_group.ssmGroupRelease;
     pub const dropGroup = qwen4_ssm_group.ssmGroupDrop;
-    pub const flushDeferred = qwen4_hc.flushDeferredPle;
-    pub const flushDeferredGroup = qwen4_hc.flushDeferredPleGroup;
-    pub const discardDeferred = qwen4_hc.discardDeferredPle;
     pub const warmDraftTokens = qwen4_hc.warmDraftPle;
 
     pub fn init(self: *State, args: arch_state.InitArgs) !?Trunk.ExpertStreamParts {
         return load(self, args);
     }
 
-    /// Frees the compiled closures; the forward falls back to the unfused ops until they are compiled again.
-    pub fn clearCompiled(self: *State) void {
-        const closures = .{ &self.compiled_gdn_gate, &self.compiled_hc_silu, &self.compiled_hc_mix, &self.compiled_hc_inj, &self.compiled_hc_write };
-        inline for (closures) |c| {
-            if (c.*) |closure| _ = mlx.mlx_closure_free(closure);
-            c.* = null;
+    pub fn scanAffinePrefill(self: *const State, config: *model.ModelConfig) !void {
+        const hidden = Trunk.dimHint(config.hidden_size);
+        if (self.mixer) |*mx| try Trunk.scanHcLinears(config, mx);
+        if (self.mtp) |*mtp| {
+            try Trunk.recordAffineLinear(config, &mtp.fc_emb, hidden);
+            try Trunk.recordAffineLinear(config, &mtp.fc_hid, hidden);
+            try Trunk.scanHcLinears(config, &mtp.mixer);
+            try Trunk.scanLayerLinears(config, &mtp.layer, config.num_hidden_layers);
         }
     }
+
+    /// No-op on Sushi Cooler (zero MLX JIT closures).
+    pub fn clearCompiled(_: *State) void {}
 
     /// Frees what `init` made and what the forward grew beside it; safe to call twice.
     pub fn deinit(self: *State, allocator: std.mem.Allocator) void {
@@ -200,18 +188,41 @@ pub const State = struct {
     }
 };
 
+const empty_state: State = .{};
+const empty_ctx: Ctx = .{};
+
+/// Flash-Next's state on `t` (lazily initialized on first mutable access).
+pub fn of(t: *Trunk) *State {
+    return t.arch_state.ensure(.qwen4, State);
+}
+
+pub fn ofConst(t: *const Trunk) *const State {
+    return t.arch_state.get(State) orelse &empty_state;
+}
+
 /// Flash-Next's state on `t`.
 pub fn stateOf(t: *Trunk) *State {
-    return &t.arch_state.qwen4;
+    return of(t);
 }
 
 pub fn stateOfConst(t: *const Trunk) *const State {
-    return &t.arch_state.qwen4;
+    return ofConst(t);
 }
 
 /// Flash-Next's part of a forward context.
 pub fn ctxOf(c: *trunk.ForwardCtx) *Ctx {
-    return &c.arch_ctx.qwen4;
+    return c.arch_ctx.ensure(.qwen4, Ctx);
+}
+
+pub fn ctxOfConst(c: *const trunk.ForwardCtx) *const Ctx {
+    return c.arch_ctx.get(Ctx) orelse &empty_ctx;
+}
+
+/// Builds a `CtxBox` initialized with `val` for inline `ForwardCtx` struct literals.
+pub fn ctxBox(val: Ctx) arch_state.Ctx {
+    var box: arch_state.Ctx = .{};
+    box.set(.qwen4, val);
+    return box;
 }
 
 /// Whether `t` holds a loaded Flash-Next model.
@@ -253,9 +264,6 @@ pub const Ctx = struct {
     /// the trunk.
     qsa_entry: ?*trunk.SSMCacheEntry = null,
     qsa_pos_base: c_int = 0,
-    /// The PLE rows a forward over lazy ids (`ForwardCtx.lazy_ids`) left unfilled: `flushDeferredPle` gathers them on
-    /// the host right before the graph is evaluated; a forward evaluated with them pending reads zero rows.
-    ple_pending: ?qwen4_hc.PlePending = null,
     /// Receives the pre-mixer hyper-connection stream `[B, L, hc*hidden]` (all positions), what the MTP head consumes.
     capture_stream_all: ?*mlx.mlx_array = null,
     /// A layer-at-a-time capture: the stream entering the layer, in place of the embedding, and whether the layer
@@ -446,7 +454,7 @@ fn load(self: *State, args: arch_state.InitArgs) !?Trunk.ExpertStreamParts {
                 qwen4_mod.ngramCacheRamBytes(&config),
             );
         }
-        const store = @import("../engram_store.zig");
+        const store = @import("../engram_store_types.zig");
         const rc = st.table.row_cache;
         const bytes = if (rc) |r| store.RowCache.bytesFor(r.keys.len, r.wl, r.sl) else 0;
         var label: [96]u8 = undefined;
@@ -485,9 +493,9 @@ test "Flash-Next state: a speculative verify marks the forward's context, and on
     cfg.model_type = "qwen4_exp"; // arch-scan-exempt: test fixture, not a gate
     var c: arch_state.Ctx = .{};
     arch_state.setVerifyRows(&cfg, &c, true);
-    try std.testing.expect(c.qwen4.verify_rows);
+    try std.testing.expect((c.get(Ctx) orelse &empty_ctx).verify_rows);
     arch_state.setVerifyRows(&cfg, &c, false);
-    try std.testing.expect(!c.qwen4.verify_rows);
+    try std.testing.expect(!(c.get(Ctx) orelse &empty_ctx).verify_rows);
 }
 
 test "Flash-Next state: M-RoPE context propagates mrope_base into PositionContext and scalar shift" {
@@ -508,14 +516,15 @@ test "Flash-Next state: M-RoPE context propagates mrope_base into PositionContex
 
 test "qwen4_state: dense Qwen4 load accepts a disabled indexer with zero compression ratio" {
     const a = std.testing.allocator;
-    const cpu = mlx.mlx_default_cpu_stream_new();
-    defer _ = mlx.mlx_stream_free(cpu);
+    try mlx.requireGpu();
+    const s = mlx.engine.stream();
+    defer _ = mlx.mlx_stream_free(s);
     var weights = @import("../model_weights.zig").Weights.init(a);
     defer weights.deinit();
     inline for (.{ "input_mix_weight_down", "input_mix_weight_up", "hc_norm" }) |part| {
         var w = mlx.mlx_array_new();
         errdefer _ = mlx.mlx_array_free(w);
-        try mlx.check(mlx.mlx_zeros(&w, &[_]c_int{ 1, 1 }, 2, .bfloat16, cpu));
+        try mlx.check(mlx.mlx_zeros(&w, &[_]c_int{ 1, 1 }, 2, .bfloat16, s));
         const name = try a.dupe(u8, "model.hyper_connection_mixer." ++ part ++ ".weight");
         errdefer a.free(name);
         try weights.map.put(name, w);
@@ -534,8 +543,47 @@ test "qwen4_state: dense Qwen4 load accepts a disabled indexer with zero compres
         .weights = &weights,
         .prefix = "model",
         .name_buf = &buf,
-        .s = cpu,
+        .s = s,
         .owned_bf16 = &owned,
     });
     try std.testing.expect(state.model != null);
+}
+
+test "qwen4_state: scanAffinePrefill scans mixer affine linears through StateBox" {
+    try mlx.requireGpu();
+    const s = mlx.engine.stream();
+    defer _ = mlx.mlx_stream_free(s);
+    var w = mlx.mlx_array_new();
+    var sc = mlx.mlx_array_new();
+    var b = mlx.mlx_array_new();
+    defer {
+        _ = mlx.mlx_array_free(w);
+        _ = mlx.mlx_array_free(sc);
+        _ = mlx.mlx_array_free(b);
+    }
+    try mlx.check(mlx.mlx_zeros(&w, &[_]c_int{ 64, 4 }, 2, .uint32, s));
+    try mlx.check(mlx.mlx_zeros(&sc, &[_]c_int{ 64, 1 }, 2, .bfloat16, s));
+    try mlx.check(mlx.mlx_zeros(&b, &[_]c_int{ 64, 1 }, 2, .bfloat16, s));
+
+    var box: arch_state.State = .{};
+    var st: State = .{};
+    var solved: @import("../linear.zig").Affine.Solved = .{ .bits = 2, .group = 64, .mode = .affine };
+    const empty: mlx.mlx_array = .{ .ctx = null };
+    const hc: layer_weights.HcWeights = .{
+        .norm_w = empty,
+        .down_w = w,
+        .down_s = sc,
+        .down_b = b,
+        .up_w = empty,
+        .up_s = empty,
+        .up_b = empty,
+        .down = .{ .affine = .{ .w = w, .s = sc, .b = b, .solved = &solved } },
+    };
+    st.mixer = hc;
+    box.set(.qwen4, st);
+
+    var cfg: model.ModelConfig = .{ .model_type = "qwen4_exp", .hidden_size = 64, .hc_count = 1 };
+    try arch_state.scanAffinePrefill(&box, &cfg);
+    try std.testing.expect(cfg.affine_prefill.has_dq_fallback);
+    try std.testing.expect(cfg.affine_prefill.max_dq_weight_bytes > 0);
 }

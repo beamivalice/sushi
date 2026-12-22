@@ -10,17 +10,19 @@ const Alloc = std.mem.Allocator;
 const Io = std.Io;
 const Bytes = []const u8;
 const plan = @import("mistral5_stq_plan.zig");
+const mt = @import("mistral5_types.zig");
 const api = @import("sushi_exl3");
 const format = api.format;
-const encode = @import("../codecs/encode.zig");
-const gpu_factor = @import("../codecs/gpu_factor.zig");
-const quant = @import("../codecs/quantize.zig");
-const search = @import("../codecs/metal_search.zig");
+const codecs_call = @import("../codecs/call.zig");
+const encode = codecs_call.encode;
+const gpu_factor = codecs_call.gpu_factor;
+const quant = codecs_call.quantize;
+const search = codecs_call.metal_search;
 const stages_mod = @import("../core/stages.zig");
-const pair = @import("../codecs/pair_search.zig");
+const pair = codecs_call.pair_search;
 const hess = @import("../pipeline/hessians.zig");
 const ctx = @import("../core/metal_ctx.zig");
-const ops = @import("../codecs/metal_ops.zig");
+const ops = codecs_call.metal_ops;
 const expectError = @import("../core/test_expect.zig").expectError;
 const decoder = format.Decode{ .codebook = .pair1, .table = api.codebook_tables.indexOf("pair1-w16-v1") };
 const Config = struct { num_experts: usize, num_experts_per_tok: usize, expert_latent_dim: usize, expert_hidden_dim: usize };
@@ -208,7 +210,7 @@ const Rows = struct {
     }
 };
 
-const blas = @import("../codecs/gptq.zig");
+const blas = codecs_call.gptq;
 const Pool = @import("../core/pool.zig").Pool;
 extern "c" fn cblas_ssyrk(order: c_int, uplo: c_int, transpose: c_int, n: c_int, k: c_int, alpha: f32, a: [*]const f32, lda: c_int, beta: f32, c: [*]f32, ldc: c_int) void;
 
@@ -1760,10 +1762,7 @@ fn allocate(pool: *Pool, a: Alloc, src: *const base.Source, c: Config, layers: [
 }
 
 /// 1-based inclusive layer range matching the printed `layer i/N` indices.
-pub const LayerRange = struct {
-    start: usize,
-    end: usize,
-};
+pub const LayerRange = mt.LayerRange;
 
 const QuantRecipe = struct {
     factor_precision: gpu_factor.Precision = .f32,
@@ -1801,7 +1800,7 @@ fn resolveRecipe() QuantRecipe {
     // SUSHI_M5_FULL_PIN=1 or SUSHI_ENCODER_PAIR1_WAVA).
     const wava_warm: ?u32 = blk: {
         if (pin_pass != encode.default_pin_pass) break :blk null;
-        if (search.pair_wava_override) |v| break :blk if (v >= 8 and v <= 64) v else null;
+        if (search.getPairWavaOverride()) |v| break :blk if (v >= 8 and v <= 64) v else null;
         if (!is_test) {
             if (std.c.getenv("SUSHI_ENCODER_PAIR1_WAVA")) |raw| {
                 const s = std.mem.span(raw);
@@ -1816,7 +1815,7 @@ fn resolveRecipe() QuantRecipe {
     const fast_scale = pin_pass == encode.default_pin_pass and search.pairUseFastScale(encode.default_pin_pass);
     const pair_beam = search.activePairBeam(48);
     const pair_beam_cold = search.activePairBeam(40);
-    const pair_fp16 = if (search.pair_fp16_override) |v| v else (!is_test and search.envEnabled("SUSHI_ENCODER_PAIR1_FP16"));
+    const pair_fp16 = if (search.getPairFp16Override()) |v| v else (!is_test and search.envEnabled("SUSHI_ENCODER_PAIR1_FP16"));
     const pair_sphere = search.pairUseSphere(56);
     return .{
         .factor_precision = prec,
@@ -2025,23 +2024,23 @@ pub fn packRange(gpa: Alloc, io: Io, source: Io.Dir, cap: Io.Dir, out: Io.Dir, w
         var iter = out.iterate();
         if (try iter.next(io) != null) return error.OutputNotEmpty;
     }
-    const previous = pair.i8_aware;
-    defer pair.i8_aware = previous;
-    pair.i8_aware = .blend;
-    const prev_wava = search.pair_wava_override;
-    defer search.pair_wava_override = prev_wava;
-    const prev_fast_scale = search.pair_scale_fast_override;
-    defer search.pair_scale_fast_override = prev_fast_scale;
-    const prev_fp16 = search.pair_fp16_override;
-    defer search.pair_fp16_override = prev_fp16;
-    const prev_sphere = search.pair_sphere_override;
-    defer search.pair_sphere_override = prev_sphere;
+    const previous = pair.getI8Aware();
+    defer pair.setI8Aware(previous);
+    pair.setI8Aware(.blend);
+    const prev_wava = search.getPairWavaOverride();
+    defer search.setPairWavaOverride(prev_wava);
+    const prev_fast_scale = search.getPairScaleFastOverride();
+    defer search.setPairScaleFastOverride(prev_fast_scale);
+    const prev_fp16 = search.getPairFp16Override();
+    defer search.setPairFp16Override(prev_fp16);
+    const prev_sphere = search.getPairSphereOverride();
+    defer search.setPairSphereOverride(prev_sphere);
     if (recipe.pin_pass == encode.default_pin_pass) {
-        search.pair_wava_override = recipe.wava_warm orelse 0;
-        search.pair_scale_fast_override = recipe.fast_scale;
+        search.setPairWavaOverride(recipe.wava_warm orelse 0);
+        search.setPairScaleFastOverride(recipe.fast_scale);
     }
-    search.pair_fp16_override = recipe.pair_fp16;
-    search.pair_sphere_override = recipe.pair_sphere;
+    search.setPairFp16Override(recipe.pair_fp16);
+    search.setPairSphereOverride(recipe.pair_sphere);
 
     // Dry-run non-expert layout first (<5 ms) so both partial and full runs obtain
     // exact base_shards & dense_bytes for allocate() and unified portable provenance.

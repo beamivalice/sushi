@@ -4,6 +4,7 @@ const pool_mod = @import("../core/pool.zig");
 const format = @import("sushi_exl3").format;
 const encode = @import("encode.zig");
 const st = @import("../core/safetensors.zig");
+const types = @import("types.zig");
 const expectError = @import("../core/test_expect.zig").expectError;
 
 extern "c" fn dpotrf_(uplo: *u8, n: *c_int, a: [*]f64, lda: *c_int, info: *c_int) c_int;
@@ -21,19 +22,8 @@ const ldlq_buffer_rows = 128;
 const ldlq_feedback_rows = 16;
 pub const max_cholesky_retries = 10;
 
-pub const OutScales = enum { auto, always, never };
-
-pub const Regularized = struct {
-    inner: []f32,
-    suh: []f32,
-    svh: []f32,
-
-    pub fn deinit(self: *Regularized, allocator: std.mem.Allocator) void {
-        allocator.free(self.inner);
-        allocator.free(self.suh);
-        allocator.free(self.svh);
-    }
-};
+pub const OutScales = types.quantize.OutScales;
+pub const Regularized = types.quantize.Regularized;
 
 fn fwht(comptime T: type, v: *[had_dim]T) void {
     var h: usize = 1;
@@ -1186,42 +1176,8 @@ pub fn ldlq(allocator: std.mem.Allocator, enc: *encode.Encoder, inner: []const f
     if (recon) |out| @memcpy(out, rec);
 }
 
-pub const Quantized = struct {
-    packed_out: []u16,
-    suh: []u16,
-    svh: []u16,
-    g: f32,
-
-    pub fn deinit(self: *Quantized, allocator: std.mem.Allocator) void {
-        allocator.free(self.packed_out);
-        allocator.free(self.suh);
-        allocator.free(self.svh);
-    }
-};
-
-/// {-1, +1} vector for one tensor. The stream is splitmix64, seeded by mixing `seed` with every
-/// byte of `name` (each byte is xored in and the state is mixed). Element i is -1 when bit 0 of
-/// the i-th output is set, else +1. The same (seed, name, len) is byte-identical. The name must
-/// include the expert index: two experts passed the same name share one sign vector. `quantizeNamed`
-/// takes the first `in` values as `sign_in` and the next `out` as `sign_out`.
-pub fn signs(allocator: std.mem.Allocator, seed: u64, name: []const u8, len: usize) ![]f32 {
-    var state = seed;
-    for (name) |b| state = splitmix(state ^ b);
-    state = splitmix(state);
-    const out = try allocator.alloc(f32, len);
-    for (out) |*v| {
-        state = splitmix(state);
-        v.* = if (state & 1 == 0) 1 else -1;
-    }
-    return out;
-}
-
-fn splitmix(x: u64) u64 {
-    var z = x +% 0x9E3779B97F4A7C15;
-    z = (z ^ (z >> 30)) *% 0xBF58476D1CE4E5B9;
-    z = (z ^ (z >> 27)) *% 0x94D049BB133111EB;
-    return z ^ (z >> 31);
-}
+pub const Quantized = types.quantize.Quantized;
+pub const signs = types.quantize.signs;
 
 /// `quantizeTensor` with the sign vectors of `(seed, name)`.
 pub fn quantizeNamed(allocator: std.mem.Allocator, w: []const f32, h: []const f32, in: usize, out: usize, seed: u64, name: []const u8, rate: format.Rate, dec: format.Decode, mode: OutScales) !Quantized {

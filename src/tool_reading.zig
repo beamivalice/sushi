@@ -61,7 +61,7 @@ pub const families = [_]Family{
     .{ .openers = &.{FUNCTION_CALLS_TAG}, .closers = &.{"</function_calls>"}, .values = .invoke, .container = true },
     .{ .openers = &.{BARE_INVOKE.invoke}, .closers = &.{BARE_INVOKE.invoke_close}, .reads_as_call = invokeReadsAsCall, .values = .invoke },
     .{ .openers = &.{"<function="}, .closers = &.{"</function>"}, .reads_as_call = functionReadsAsCall, .values = .function_tag },
-    // Hy4-Flash: GLM's calls in a `<tool_calls:opensource>` wrapper, a tag spelled `<tool_call:opensource>` where its pack
+    // `:opensource` wrapper: `arg_key` calls in a `<tool_calls:opensource>` wrapper, or `<tool_call:opensource>` where a pack
     // decodes no plain one. Hermes' `<tool_call` opener gives these up (`not_openers`).
     .{ .openers = &.{ "<tool_calls:opensource>", "<tool_call:opensource>" }, .closers = &.{ "</tool_call:opensource>", "</tool_call>" }, .body_reads = wrapperReadsAsCall, .values = .wrapper, .token_opener = true },
     // Mistral 5 / Tekken v15: `[TOOL_CALLS]NAME([CALL_ID]ID)?[ARGS]{...}` (no closing tag; ends at the balanced JSON object).
@@ -444,7 +444,7 @@ fn callClosedBefore(f: *const Family, text: []const u8, at: usize, max_end: usiz
 
 /// Where the `<arg_key>` call that opens at `at` stops because another call with arguments opens before `limit`,
 /// whether a value is still open there or the call only lost its own close: a call never runs across a call. A call
-/// that spells no `<arg_key>` (`<tool_call>x</tool_call>`) in its value does not end it. Hy4's wrapper ends at its
+/// that spells no `<arg_key>` (`<tool_call>x</tool_call>`) in its value does not end it. The `:opensource` wrapper ends at its
 /// second call: its first stands in its body.
 fn nextArgCallOpener(text: []const u8, at: usize, limit: usize, scan: *Scan) ?usize {
     const body = argKeysBody(text, at) orelse return null;
@@ -457,7 +457,7 @@ fn nextArgCallOpener(text: []const u8, at: usize, limit: usize, scan: *Scan) ?us
     return null;
 }
 
-/// Where the body of the call that opens at `at` starts when it is GLM's `<arg_key>` body or Hy4's wrapper around
+/// Where the body of the call that opens at `at` starts when it is an `<arg_key>` body or `:opensource` wrapper around
 /// calls, not a JSON object or Hermes' function tag.
 fn argKeysBody(text: []const u8, at: usize) ?usize {
     const gt = std.mem.indexOfScalarPos(u8, text, at, '>') orelse return null;

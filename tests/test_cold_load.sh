@@ -4,11 +4,11 @@
 # of the default pack under one `--model-dir` (the clones cost nothing; a second real pack cannot sit beside the first
 # in 128 GB, so every switch unloads first: precedence, not coexistence). Three boots:
 #
-#  Boot 1, `--no-mtp --no-drafter` and a settings file for clone A:
+#  Boot 1, `--no-mtp` and a settings file for clone A:
 #   [1] the file is honoured at boot where no flag was given (ctx, kv, source names) and `--no-mtp` outranks its mtp
 #   [2] /v1/load-model: the response shape, 404 for an unknown id, a chat on the loaded id answers
 #   [3] a COLD load of clone B carries the launch flags (ensureLoaded builds a second LoadRequest; three rounds of
-#       this bug shipped): `--no-drafter` skips the in-dir drafter probe, the settings file does not leak to B
+#       this bug shipped): `--no-mtp` carries over, the settings file does not leak to B
 #   [4] `"default": true` re-points the default; a side-load without it does not; an omitted `model` follows it
 #   [5] an edited file applies on unload + load with no restart; a malformed file never stops a load;
 #       `ssd_budget_gb` in the file streams the load at that budget
@@ -93,8 +93,8 @@ logline() { grep -q -- "$1" "$SUSHI_LOG" && echo 1 || echo 0; }
 cat > "$WORK/settings.json" <<JSON
 { "$A/": { "ctx_size": 4096, "kv_quant": "4", "mtp": true, "mtp_acceptance": "typical", "mtp_greedy_tail": true }, "not-a-model": 1 }
 JSON
-echo "== boot 1: --no-mtp --no-drafter, settings file for clone A"
-SUSHI_BOOT_SETTINGS="$WORK/settings.json" sushi_boot cold-1 "$A" --model-dir "$ROOT" --no-mtp --no-drafter --max-resident-models 4 || exit $?
+echo "== boot 1: --no-mtp, settings file for clone A"
+SUSHI_BOOT_SETTINGS="$WORK/settings.json" sushi_boot cold-1 "$A" --model-dir "$ROOT" --no-mtp --max-resident-models 4 || exit $?
 SETTINGS=$(settings_file)
 
 echo "[1] boot load honours the file where no flag was given"
@@ -122,7 +122,6 @@ CODE=$(load "$B_ID")
 check "cold load of clone B -> 200 (got $CODE)" "$(is "$CODE" 200)"
 check "the response says loaded + ready" "$(python3 -c "import json; m=json.load(open('$WORK/body.json'))['model']; print(int(m['loaded'] and m['state'] == 'ready'))" 2> /dev/null || echo 0)"
 check "clone B reached ready (the silent arm did the work)" "$(logline "model id=$B_ID ready")"
-check "--no-drafter survives a cold load: no DFlash probe line" "$(grep -q DFlash "$SUSHI_LOG" && echo 0 || echo 1)"
 check "B keeps the kv8 default (got $(row "$B" kv))" "$(is "$(row "$B" kv)" 8)"
 check "B kv_cache source default (got $(row "$B" src))" "$(is "$(row "$B" src)" default)"
 check "cold-load log: kv8 default, ctx auto" "$(logline "\[kv-cache\] kv8 (default); ctx auto (default)")"
@@ -171,7 +170,7 @@ cat > "$WORK/settings.json" <<JSON
 { "$A/": { "ctx_size": 4096, "kv_quant": "8", "mtp": false } }
 JSON
 echo "== boot 2: explicit launch flags beside a file that disagrees"
-SUSHI_BOOT_SETTINGS="$WORK/settings.json" sushi_boot cold-2 "$A" --model-dir "$ROOT" --no-drafter --ctx-size 16384 --kv-quant 4 \
+SUSHI_BOOT_SETTINGS="$WORK/settings.json" sushi_boot cold-2 "$A" --model-dir "$ROOT" --ctx-size 16384 --kv-quant 4 \
     --mtp || exit $?
 check "--ctx-size 16384 outranks ctx_size 4096 (got $(row "$A" ctx))" "$(is "$(row "$A" ctx)" 16384)"
 check "--kv-quant 4 outranks kv_quant 8 (got $(row "$A" kv), source $(row "$A" src))" "$([ "$(row "$A" kv)" = 4 ] && [ "$(row "$A" src)" = --kv-quant ] && echo 1 || echo 0)"
@@ -197,7 +196,7 @@ sushi_stop 0
 # ---------------------------------------------------------------- boot 3
 echo "== boot 3: --idle-evict-secs 2"
 # 2 s window: the sweep floors at 1 s, so eviction lands ~3 s after the last request.
-sushi_boot cold-3 "$A" --model-dir "$ROOT" --no-drafter --no-mtp --idle-evict-secs 2 || exit $?
+sushi_boot cold-3 "$A" --model-dir "$ROOT" --no-mtp --idle-evict-secs 2 || exit $?
 A_ID=$(model_id "$A")
 wait_unloaded() { local i; for i in $(seq 1 40); do [ "$(in_flight_count)" = 0 ] && return 0; sleep 0.5; done; return 1; }
 echo "  cycle 1: load, go idle, evict"

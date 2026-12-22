@@ -140,8 +140,8 @@ pub fn BorrowFor(comptime Deps: type) type {
         }
 
         pub fn publishLent(self: *Engine, lent: u64) void {
-            _ = Deps.lent_total.fetchAdd(lent, .monotonic);
-            _ = Deps.lent_total.fetchSub(self.lent_published, .monotonic);
+            _ = Deps.lentTotal().fetchAdd(lent, .monotonic);
+            _ = Deps.lentTotal().fetchSub(self.lent_published, .monotonic);
             self.lent_published = lent;
         }
 

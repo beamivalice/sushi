@@ -18,7 +18,7 @@ const sliceQsaHistoryOntoCheckpoint = qwen4_qsa_state.sliceQsaHistoryOntoCheckpo
 const ssmCheckpointBytes = trunk_mod.ssmCheckpointBytes;
 const testing = std.testing;
 const CommitStatus = pc.CommitStatus;
-const DflashSnap = pc.DflashSnap;
+const SpecSnap = pc.SpecSnap;
 const HotPrefixCache = pc.HotPrefixCache;
 const LookupResult = pc.LookupResult;
 const SpecAdopt = pc.SpecAdopt;
@@ -124,7 +124,7 @@ fn pcQsaSweep(hc: *HotPrefixCache, toks: []const u32, keys: mlx.mlx_array, lo: u
         var target = pcEmptySsm();
         defer pcFreeQsaHybrid(&target);
         var moe_off: usize = 0;
-        const got = hc.lookupAndRestore(&target_cache, &moe_off, &target, s, toks[0..r], false, 0, null, null) catch |err| {
+        const got = hc.lookupAndRestore(&target_cache, &moe_off, &target, s, toks[0..r], false, 0,  null) catch |err| {
             log.warn("qsa value sweep lookup at r={d}: {s}\n", .{ r, @errorName(err) });
             return err;
         };
@@ -274,7 +274,7 @@ test "Qwen SSD-only: a prefill holds at most two checkpoint states, lists every 
 
     // The commit lists every position and the SSD record writes only the states still held.
     const owned = try cps.toOwnedSlice(testing.allocator);
-    try testing.expectEqual(CommitStatus{ .disk_only = 1500 }, try hc.commitWithSsm(&cache, &tokens, false, owned, null, null));
+    try testing.expectEqual(CommitStatus{ .disk_only = 1500 }, try hc.commitWithSsm(&cache, &tokens, false, owned,  null));
     hc.flushPendingDisk(s);
     hc.disk.?.drainWriter();
     try testing.expectEqual(@as(u64, 0), hc.disk.?.writeErrors());
@@ -374,7 +374,7 @@ test "HotPrefixCache: a trim that cannot carry the QSA history over declines ins
 
     var hc = HotPrefixCache.initWithMem(testing.allocator, 4, budget);
     defer hc.deinit();
-    const status = try hc.commitWithSsm(&c1, &toks, false, cps, null, null);
+    const status = try hc.commitWithSsm(&c1, &toks, false, cps,  null);
     try testing.expect(status == .declined);
     try testing.expectEqual(@as(usize, 0), hc.entryCount());
 }
@@ -460,14 +460,14 @@ test "HotPrefixCache: a QSA arch restore with no indexer history is a miss, neve
         const cps = try testing.allocator.alloc(SSMCheckpoint, 1);
         cps[0] = try trunk_mod.captureSsmCheckpoint(testing.allocator, &live, 4, s);
         if (with_history) try qwen4_qsa_state.attachQsaHistoryToLatest(cps, &live, s);
-        _ = try hc.commitWithState(&cache, &tokens, false, 0, cps, null, null);
+        _ = try hc.commitWithState(&cache, &tokens, false, 0, cps,  null);
 
         var target_cache = try KVCache.init(testing.allocator, 3);
         defer target_cache.deinit();
         var target = pcEmptySsm();
         defer pcFreeQsaHybrid(&target);
         var moe_off: usize = 0;
-        const r = try hc.lookupAndRestore(&target_cache, &moe_off, &target, s, &lookup_tokens, false, 0, null, null);
+        const r = try hc.lookupAndRestore(&target_cache, &moe_off, &target, s, &lookup_tokens, false, 0,  null);
         if (with_history) {
             try testing.expectEqual(@as(usize, 4), r.matched);
             try testing.expect(target[0].aux_state.ctx == null);
@@ -503,7 +503,7 @@ test "HotPrefixCache: a history tensor shorter than the checkpoint is a miss, no
     try qwen4_qsa_state.attachQsaHistoryToLatest(cps, &live, s);
     try testing.expect(cps[1].layers[0].aux_state.ctx == null);
     try testing.expectEqual(@as(c_int, 64), cps[1].layers[0].qsa_rows);
-    _ = try hc.commitWithState(&cache, &tokens, false, 0, cps, null, null);
+    _ = try hc.commitWithState(&cache, &tokens, false, 0, cps,  null);
 
     for ([_][]const u32{ &lookup_latest, &lookup_interior }) |lookup| {
         var target_cache = try KVCache.init(testing.allocator, 3);
@@ -511,7 +511,7 @@ test "HotPrefixCache: a history tensor shorter than the checkpoint is a miss, no
         var target = pcEmptySsm();
         defer pcFreeQsaHybrid(&target);
         var moe_off: usize = 0;
-        try expectError(error.QsaHistoryGap, hc.lookupAndRestore(&target_cache, &moe_off, &target, s, lookup, false, 0, null, null));
+        try expectError(error.QsaHistoryGap, hc.lookupAndRestore(&target_cache, &moe_off, &target, s, lookup, false, 0,  null));
         try testing.expectEqual(@as(usize, 0), target_cache.step);
         try testing.expect(target[0].aux_state.ctx == null);
     }
@@ -539,14 +539,14 @@ test "HotPrefixCache: a lookup that fails after binding the KV leaves nothing be
     cps[0] = try trunk_mod.captureSsmCheckpoint(testing.allocator, &live, 8, s);
     cps[1] = try trunk_mod.captureSsmCheckpoint(testing.allocator, &live, 12, s);
     try qwen4_qsa_state.attachQsaHistoryToLatest(cps, &live, s);
-    _ = try hc.commitWithState(&cache, &tokens, false, 0, cps, null, null);
+    _ = try hc.commitWithState(&cache, &tokens, false, 0, cps,  null);
 
     var target_cache = try KVCache.init(testing.allocator, 3);
     defer target_cache.deinit();
     var target = pcEmptySsm();
     defer pcFreeQsaHybrid(&target);
     var moe_off: usize = 7;
-    try expectError(error.QsaHistoryGap, hc.lookupAndRestore(&target_cache, &moe_off, &target, s, &lookup, false, 0, null, null));
+    try expectError(error.QsaHistoryGap, hc.lookupAndRestore(&target_cache, &moe_off, &target, s, &lookup, false, 0,  null));
     try testing.expectEqual(@as(usize, 0), target_cache.step);
     try testing.expectEqual(@as(usize, 0), moe_off);
     for (&target) |*e| {
@@ -575,7 +575,7 @@ test "HotPrefixCache: prefix-extend keeps ONE QSA history across turns" {
     const cps1 = try testing.allocator.alloc(SSMCheckpoint, 1);
     cps1[0] = try trunk_mod.captureSsmCheckpoint(testing.allocator, &l1, 4, s);
     try qwen4_qsa_state.attachQsaHistoryToLatest(cps1, &l1, s);
-    _ = try hc.commitWithState(&c1, &t1, false, 0, cps1, null, null);
+    _ = try hc.commitWithState(&c1, &t1, false, 0, cps1,  null);
 
     var c2 = try KVCache.init(testing.allocator, 3);
     defer c2.deinit();
@@ -585,7 +585,7 @@ test "HotPrefixCache: prefix-extend keeps ONE QSA history across turns" {
     const cps2 = try testing.allocator.alloc(SSMCheckpoint, 1);
     cps2[0] = try trunk_mod.captureSsmCheckpoint(testing.allocator, &l2, 8, s);
     try qwen4_qsa_state.attachQsaHistoryToLatest(cps2, &l2, s);
-    _ = try hc.commitWithState(&c2, &t2, false, 0, cps2, null, null);
+    _ = try hc.commitWithState(&c2, &t2, false, 0, cps2,  null);
 
     try testing.expectEqual(@as(usize, 1), hc.entries.items.len);
     const merged = hc.entries.items[0].ssm_checkpoints.?;
@@ -619,7 +619,7 @@ test "HotPrefixCache: a handed-off QSA history commits, restores and bills exact
         } else {
             try qwen4_qsa_state.attachQsaHistoryToLatest(cps, &live, s);
         }
-        _ = try hc.commitWithState(&cache, &tokens, false, 0, cps, null, null);
+        _ = try hc.commitWithState(&cache, &tokens, false, 0, cps,  null);
         pcFreeQsaHybrid(&live);
         billed[arm] = hc.entries.items[0].ssm_bytes;
 
@@ -628,7 +628,7 @@ test "HotPrefixCache: a handed-off QSA history commits, restores and bills exact
         var target = pcEmptySsm();
         defer pcFreeQsaHybrid(&target);
         var moe_off: usize = 0;
-        const r = try hc.lookupAndRestore(&target_cache, &moe_off, &target, s, &lookup_tokens, false, 0, null, null);
+        const r = try hc.lookupAndRestore(&target_cache, &moe_off, &target, s, &lookup_tokens, false, 0,  null);
         try testing.expectEqual(@as(usize, 4), r.matched);
         try testing.expect(target[0].aux_state.ctx == null);
         try testing.expectEqual(@as(c_int, 4), target[0].qsa_hist_rows);
@@ -663,12 +663,12 @@ test "HotPrefixCache: inheriting a 1-token-tail commit cannot restore a bank-les
     donor_cps[1] = try trunk_mod.captureSsmCheckpoint(testing.allocator, &live, 17, s);
     donor_cps[2] = try trunk_mod.captureSsmCheckpoint(testing.allocator, &live, 25, s);
     try qwen4_qsa_state.attachQsaHistoryToLatest(donor_cps, &live, s);
-    _ = try hc.commitWithState(&donor_cache, &donor_toks, false, 0, donor_cps, null, null);
+    _ = try hc.commitWithState(&donor_cache, &donor_toks, false, 0, donor_cps,  null);
 
     var heir_cache = try KVCache.init(testing.allocator, 3);
     defer heir_cache.deinit();
     try testFillCache(&heir_cache, s, 3, heir_toks.len);
-    _ = try hc.commitWithState(&heir_cache, &heir_toks, false, 0, null, null, null);
+    _ = try hc.commitWithState(&heir_cache, &heir_toks, false, 0, null,  null);
 
     var lookup = heir_toks;
     var target_cache = try KVCache.init(testing.allocator, 3);
@@ -676,7 +676,7 @@ test "HotPrefixCache: inheriting a 1-token-tail commit cannot restore a bank-les
     var target = pcEmptySsm();
     defer pcFreeQsaHybrid(&target);
     var moe_off: usize = 0;
-    const r = try hc.lookupAndRestore(&target_cache, &moe_off, &target, s, &lookup, false, 0, null, null);
+    const r = try hc.lookupAndRestore(&target_cache, &moe_off, &target, s, &lookup, false, 0,  null);
     const pos: c_int = @intCast(r.matched);
     const ratio: c_int = if (target[0].qsa_ratio > 0) target[0].qsa_ratio else 4;
     const blocks: c_int = if (target[0].qsa_pooled.ctx != null) mlx.getShape(target[0].qsa_pooled)[1] else 0;
@@ -704,7 +704,7 @@ test "HotPrefixCache: a 1-token-tail heir restores a bank that sits at prompt_en
     donor_cps[0] = try trunk_mod.captureSsmCheckpoint(testing.allocator, &live, 8, s);
     donor_cps[1] = try trunk_mod.captureSsmCheckpoint(testing.allocator, &live, 18, s);
     try qwen4_qsa_state.attachQsaHistoryToLatest(donor_cps, &live, s);
-    _ = try hc.commitWithState(&donor_cache, &donor_toks, false, 0, donor_cps, null, null);
+    _ = try hc.commitWithState(&donor_cache, &donor_toks, false, 0, donor_cps,  null);
 
     var heir_live = pcBuildQsaHybrid(s, 21, 100.0);
     defer pcFreeQsaHybrid(&heir_live);
@@ -713,7 +713,7 @@ test "HotPrefixCache: a 1-token-tail heir restores a bank that sits at prompt_en
     try testFillCache(&heir_cache, s, 3, heir_toks.len);
     const heir_own = try testing.allocator.alloc(SSMCheckpoint, 1);
     heir_own[0] = try trunk_mod.captureSsmCheckpoint(testing.allocator, &heir_live, 21, s);
-    _ = try hc.commitWithState(&heir_cache, &heir_toks, false, 0, heir_own, null, null);
+    _ = try hc.commitWithState(&heir_cache, &heir_toks, false, 0, heir_own,  null);
 
     var lookup = heir_toks ++ [_]u32{ 300, 301 };
     var target_cache = try KVCache.init(testing.allocator, 3);
@@ -721,7 +721,7 @@ test "HotPrefixCache: a 1-token-tail heir restores a bank that sits at prompt_en
     var target = pcEmptySsm();
     defer pcFreeQsaHybrid(&target);
     var moe_off: usize = 0;
-    const r = try hc.lookupAndRestore(&target_cache, &moe_off, &target, s, &lookup, false, 0, null, null);
+    const r = try hc.lookupAndRestore(&target_cache, &moe_off, &target, s, &lookup, false, 0,  null);
     try testing.expectEqual(@as(usize, 18), r.matched);
     try testing.expectEqual(@as(c_int, 18), target[0].qsa_hist_rows);
     try testing.expect(target[0].qsa_pooled.ctx != null);
@@ -746,14 +746,14 @@ test "HotPrefixCache: a leftover-only checkpoint list is a lookup miss" {
     const cps = try testing.allocator.alloc(SSMCheckpoint, 2);
     cps[0] = try trunk_mod.captureSsmCheckpoint(testing.allocator, &live, 8, s);
     cps[1] = try trunk_mod.captureSsmCheckpoint(testing.allocator, &live, 17, s);
-    _ = try hc.commitWithState(&cache, &toks, false, 0, cps, null, null);
+    _ = try hc.commitWithState(&cache, &toks, false, 0, cps,  null);
 
     var target_cache = try KVCache.init(testing.allocator, 3);
     defer target_cache.deinit();
     var target = pcEmptySsm();
     defer pcFreeQsaHybrid(&target);
     var moe_off: usize = 0;
-    const r = hc.lookupAndRestore(&target_cache, &moe_off, &target, s, &toks, false, 0, null, null) catch |err| blk: {
+    const r = hc.lookupAndRestore(&target_cache, &moe_off, &target, s, &toks, false, 0,  null) catch |err| blk: {
         try testing.expectEqual(error.QsaHistoryGap, err);
         break :blk LookupResult{ .matched = 0, .full_match = false };
     };
@@ -782,7 +782,7 @@ test "HotPrefixCache: v3 heir full-reuse clamp satisfies QSA at the restored pos
     donor_cps[1] = try trunk_mod.captureSsmCheckpoint(testing.allocator, &donor_live, 16, s);
     donor_cps[2] = try trunk_mod.captureSsmCheckpoint(testing.allocator, &donor_live, 25, s);
     try qwen4_qsa_state.attachQsaHistoryToLatest(donor_cps, &donor_live, s);
-    _ = try hc.commitWithState(&donor_cache, &donor_toks, false, 0, donor_cps, null, null);
+    _ = try hc.commitWithState(&donor_cache, &donor_toks, false, 0, donor_cps,  null);
 
     var heir_live = pcBuildQsaHybrid(s, 21, 200.0);
     defer pcFreeQsaHybrid(&heir_live);
@@ -792,7 +792,7 @@ test "HotPrefixCache: v3 heir full-reuse clamp satisfies QSA at the restored pos
     const heir_own = try testing.allocator.alloc(SSMCheckpoint, 1);
     heir_own[0] = try trunk_mod.captureSsmCheckpoint(testing.allocator, &heir_live, 20, s);
     try qwen4_qsa_state.attachQsaHistoryToLatest(heir_own, &heir_live, s);
-    _ = try hc.commitWithState(&heir_cache, &heir_toks, false, 0, heir_own, null, null);
+    _ = try hc.commitWithState(&heir_cache, &heir_toks, false, 0, heir_own,  null);
 
     var n: usize = 17;
     var hits: usize = 0;
@@ -802,7 +802,7 @@ test "HotPrefixCache: v3 heir full-reuse clamp satisfies QSA at the restored pos
         var target = pcEmptySsm();
         defer pcFreeQsaHybrid(&target);
         var moe_off: usize = 0;
-        const r = hc.lookupAndRestore(&target_cache, &moe_off, &target, s, heir_toks[0..n], false, 0, null, null) catch |err| blk: {
+        const r = hc.lookupAndRestore(&target_cache, &moe_off, &target, s, heir_toks[0..n], false, 0,  null) catch |err| blk: {
             try testing.expectEqual(error.QsaHistoryGap, err);
             break :blk LookupResult{ .matched = 0, .full_match = false };
         };
@@ -857,7 +857,7 @@ test "HotPrefixCache: restored QSA history values match a cold feed at every pos
         var cache = try KVCache.init(testing.allocator, 3);
         defer cache.deinit();
         try testFillCache(&cache, s, 3, toks.len);
-        _ = try hc.commitWithState(&cache, &toks, false, 0, cps, null, null);
+        _ = try hc.commitWithState(&cache, &toks, false, 0, cps,  null);
         try pcQsaSweep(&hc, &toks, keys, P - 39, P, s);
     }
 
@@ -896,7 +896,7 @@ test "HotPrefixCache: restored QSA history values match a cold feed at every pos
         var donor_cache = try KVCache.init(testing.allocator, 3);
         defer donor_cache.deinit();
         try testFillCache(&donor_cache, s, 3, donor_toks.len);
-        _ = try hc.commitWithState(&donor_cache, &donor_toks, false, 0, donor_cps, null, null);
+        _ = try hc.commitWithState(&donor_cache, &donor_toks, false, 0, donor_cps,  null);
 
         var heir_live: [3]SSMCacheEntry = .{
             .{ .conv_state = .{ .ctx = null }, .ssm_state = .{ .ctx = null }, .initialized = true, .qsa_ratio = 4 },
@@ -914,7 +914,7 @@ test "HotPrefixCache: restored QSA history values match a cold feed at every pos
         var heir_cache = try KVCache.init(testing.allocator, 3);
         defer heir_cache.deinit();
         try testFillCache(&heir_cache, s, 3, heir_toks.len);
-        _ = try hc.commitWithState(&heir_cache, &heir_toks, false, 0, heir_own, null, null);
+        _ = try hc.commitWithState(&heir_cache, &heir_toks, false, 0, heir_own,  null);
 
         try pcQsaSweep(&hc, heir_toks[0..shared], donor_keys, 17, shared, s);
     }
@@ -968,10 +968,10 @@ test "HotPrefixCache: oversized QSA trim bills the transferred bank and stays re
                 const seed_cps = try testing.allocator.alloc(SSMCheckpoint, 1);
                 seed_cps[0] = try trunk_mod.shareSsmCheckpoint(testing.allocator, &cps[0]);
                 try sliceQsaHistoryOntoCheckpoint(&seed_cps[0], &cps[3], 256, s);
-                _ = try hc.commitWithState(&seed, toks[0..256], false, 0, seed_cps, null, null);
+                _ = try hc.commitWithState(&seed, toks[0..256], false, 0, seed_cps,  null);
             }
             const chosen = hc.trimLenForBudget(budget, toks.len, HotPrefixCache.snapshotRowBytes(&snap), cps);
-            _ = try hc.commitWithState(&cache, &toks, false, 0, cps, null, null);
+            _ = try hc.commitWithState(&cache, &toks, false, 0, cps,  null);
             try testing.expectEqual(@as(?usize, 512), chosen);
             try testing.expectEqual(@as(usize, 1), hc.entryCount());
             try testing.expect(hc.current_kv_bytes <= budget);
@@ -981,7 +981,7 @@ test "HotPrefixCache: oversized QSA trim bills the transferred bank and stays re
             var target = try KVCache.init(testing.allocator, 3);
             defer target.deinit();
             var moe_off: usize = 0;
-            const hit = try hc.lookupAndRestore(&target, &moe_off, &restored, s, &toks, false, 0, null, null);
+            const hit = try hc.lookupAndRestore(&target, &moe_off, &restored, s, &toks, false, 0,  null);
             try testing.expectEqual(@as(usize, 512), hit.matched);
         }
     }
@@ -1003,7 +1003,7 @@ test "HotPrefixCache: a trimmed idle victim keeps the QSA history on its last ke
     var hc = HotPrefixCache.initWithMem(testing.allocator, 4, 0);
     defer hc.deinit();
     hc.qsa_history_required = true;
-    _ = try hc.commitWithState(&cache, &toks, false, 0, cps, null, null);
+    _ = try hc.commitWithState(&cache, &toks, false, 0, cps,  null);
     var other = try KVCache.init(testing.allocator, 3);
     defer other.deinit();
     try testFillCache(&other, s, 3, 256);
@@ -1030,7 +1030,7 @@ test "HotPrefixCache: a trimmed idle victim keeps the QSA history on its last ke
     var target = try KVCache.init(testing.allocator, 3);
     defer target.deinit();
     var moe_off: usize = 0;
-    const hit = try hc.lookupAndRestore(&target, &moe_off, &restored, s, &toks, false, 0, null, null);
+    const hit = try hc.lookupAndRestore(&target, &moe_off, &restored, s, &toks, false, 0,  null);
     try testing.expectEqual(old.tokens.len, hit.matched);
 }
 
@@ -1057,7 +1057,7 @@ test "HotPrefixCache: shed rescues an interior QSA bank" {
         if (l.qsa_pooled.ctx != null) _ = mlx.mlx_array_free(l.qsa_pooled);
         l.qsa_pooled = .{ .ctx = null };
     }
-    _ = try hc.commitWithState(&probe, &toks, false, 0, cps, null, null);
+    _ = try hc.commitWithState(&probe, &toks, false, 0, cps,  null);
     const before = hc.current_kv_bytes;
     const listed = hc.entries.items[0].ssm_checkpoints.?;
     // One checkpoint over, less the bank a shed of the interior one moves onto the one below (at most all of it).
@@ -1092,14 +1092,14 @@ test "HotPrefixCache: dropLastRestored removes the restored entry so the next lo
     const cps = try testing.allocator.alloc(SSMCheckpoint, 1);
     cps[0] = try trunk_mod.captureSsmCheckpoint(testing.allocator, &live, 8, s);
     try qwen4_qsa_state.attachQsaHistoryToLatest(cps, &live, s);
-    _ = try hc.commitWithState(&cache, &tokens, false, 0, cps, null, null);
+    _ = try hc.commitWithState(&cache, &tokens, false, 0, cps,  null);
 
     var target_cache = try KVCache.init(testing.allocator, 3);
     defer target_cache.deinit();
     var target = pcEmptySsm();
     defer pcFreeQsaHybrid(&target);
     var moe_off: usize = 0;
-    const first = try hc.lookupAndRestore(&target_cache, &moe_off, &target, s, &tokens, false, 0, null, null);
+    const first = try hc.lookupAndRestore(&target_cache, &moe_off, &target, s, &tokens, false, 0,  null);
     try testing.expect(first.matched > 0);
     try testing.expect(hc.dropLastRestored());
     try testing.expectEqual(@as(usize, 0), hc.entryCount());
@@ -1108,7 +1108,7 @@ test "HotPrefixCache: dropLastRestored removes the restored entry so the next lo
     var moe2: usize = 0;
     var cache2 = try KVCache.init(testing.allocator, 3);
     defer cache2.deinit();
-    const second = try hc.lookupAndRestore(&cache2, &moe2, &target2, s, &tokens, false, 0, null, null);
+    const second = try hc.lookupAndRestore(&cache2, &moe2, &target2, s, &tokens, false, 0,  null);
     try testing.expectEqual(@as(usize, 0), second.matched);
 }
 
@@ -1128,7 +1128,7 @@ test "HotPrefixCache: QSA self-heal drops the slot model cache and leaves a sibl
     const cps_a = try testing.allocator.alloc(SSMCheckpoint, 1);
     cps_a[0] = try trunk_mod.captureSsmCheckpoint(testing.allocator, &live_a, 8, s);
     try qwen4_qsa_state.attachQsaHistoryToLatest(cps_a, &live_a, s);
-    _ = try last_loaded.commitWithState(&cache_a, &tokens_a, false, 0, cps_a, null, null);
+    _ = try last_loaded.commitWithState(&cache_a, &tokens_a, false, 0, cps_a,  null);
 
     var slot_hc = HotPrefixCache.initWithMem(testing.allocator, 4, 0);
     defer slot_hc.deinit();
@@ -1141,14 +1141,14 @@ test "HotPrefixCache: QSA self-heal drops the slot model cache and leaves a sibl
     const cps_b = try testing.allocator.alloc(SSMCheckpoint, 1);
     cps_b[0] = try trunk_mod.captureSsmCheckpoint(testing.allocator, &live_b, 8, s);
     try qwen4_qsa_state.attachQsaHistoryToLatest(cps_b, &live_b, s);
-    _ = try slot_hc.commitWithState(&cache_b, &tokens_b, false, 0, cps_b, null, null);
+    _ = try slot_hc.commitWithState(&cache_b, &tokens_b, false, 0, cps_b,  null);
 
     var tgt_a = try KVCache.init(testing.allocator, 3);
     defer tgt_a.deinit();
     var ssm_a = pcEmptySsm();
     defer pcFreeQsaHybrid(&ssm_a);
     var moe_a: usize = 0;
-    const ra = try last_loaded.lookupAndRestore(&tgt_a, &moe_a, &ssm_a, s, &tokens_a, false, 0, null, null);
+    const ra = try last_loaded.lookupAndRestore(&tgt_a, &moe_a, &ssm_a, s, &tokens_a, false, 0,  null);
     try testing.expect(ra.matched > 0);
 
     var tgt_b = try KVCache.init(testing.allocator, 3);
@@ -1156,7 +1156,7 @@ test "HotPrefixCache: QSA self-heal drops the slot model cache and leaves a sibl
     var ssm_b = pcEmptySsm();
     defer pcFreeQsaHybrid(&ssm_b);
     var moe_b: usize = 0;
-    const rb = try slot_hc.lookupAndRestore(&tgt_b, &moe_b, &ssm_b, s, &tokens_b, false, 0, null, null);
+    const rb = try slot_hc.lookupAndRestore(&tgt_b, &moe_b, &ssm_b, s, &tokens_b, false, 0,  null);
     try testing.expect(rb.matched > 0);
 
     try testing.expect(HotPrefixCache.dropQsaGapEntry(&slot_hc));
@@ -1184,12 +1184,12 @@ test "HotPrefixCache: inherited checkpoints never exceed the shared prefix" {
     donor_cps[0] = try trunk_mod.captureSsmCheckpoint(testing.allocator, &live, 8, s);
     donor_cps[1] = try trunk_mod.captureSsmCheckpoint(testing.allocator, &live, 18, s);
     try qwen4_qsa_state.attachQsaHistoryToLatest(donor_cps, &live, s);
-    _ = try hc.commitWithState(&donor_cache, &donor_toks, false, 0, donor_cps, null, null);
+    _ = try hc.commitWithState(&donor_cache, &donor_toks, false, 0, donor_cps,  null);
 
     var heir_cache = try KVCache.init(testing.allocator, 3);
     defer heir_cache.deinit();
     try testFillCache(&heir_cache, s, 3, heir_toks.len);
-    _ = try hc.commitWithState(&heir_cache, &heir_toks, false, 0, null, null, null);
+    _ = try hc.commitWithState(&heir_cache, &heir_toks, false, 0, null,  null);
 
     var found = false;
     for (hc.entries.items) |*e| {
@@ -1243,12 +1243,12 @@ test "HotPrefixCache: inherit does not clone checkpoints past donor.shared" {
         try pcQsaFeed(&xfm, &live[0], keys, 40, s);
         try qwen4_qsa_state.attachQsaHistoryToLatest(donor_cps, &live, s);
     }
-    _ = try hc.commitWithState(&donor_cache, &donor_toks, false, 0, donor_cps, null, null);
+    _ = try hc.commitWithState(&donor_cache, &donor_toks, false, 0, donor_cps,  null);
 
     var heir_cache = try KVCache.init(testing.allocator, 3);
     defer heir_cache.deinit();
     try testFillCache(&heir_cache, s, 3, heir_toks.len);
-    _ = try hc.commitWithState(&heir_cache, &heir_toks, false, 0, null, null, null);
+    _ = try hc.commitWithState(&heir_cache, &heir_toks, false, 0, null,  null);
 
     var found = false;
     for (hc.entries.items) |*e| {
@@ -1266,7 +1266,7 @@ test "HotPrefixCache: inherit does not clone checkpoints past donor.shared" {
         var target = pcEmptySsm();
         defer pcFreeQsaHybrid(&target);
         var moe_off: usize = 0;
-        const got = try hc.lookupAndRestore(&target_cache, &moe_off, &target, s, heir_toks[0..rpos], false, 0, null, null);
+        const got = try hc.lookupAndRestore(&target_cache, &moe_off, &target, s, heir_toks[0..rpos], false, 0,  null);
         try testing.expect(got.matched > 0);
         try testing.expect(got.matched <= P);
         var cold = pcEmptySsm();
@@ -1318,12 +1318,12 @@ test "HotPrefixCache: inherit of a greedy continuation stops at the prompt" {
         try pcQsaFeed(&xfm, &live[0], keys, 64, s);
         try qwen4_qsa_state.attachQsaHistoryToLatest(donor_cps, &live, s);
     }
-    _ = try hc.commitWithState(&donor_cache, &donor_toks, false, 0, donor_cps, null, null);
+    _ = try hc.commitWithState(&donor_cache, &donor_toks, false, 0, donor_cps,  null);
 
     var heir_cache = try KVCache.init(testing.allocator, 3);
     defer heir_cache.deinit();
     try testFillCache(&heir_cache, s, 3, heir_toks.len);
-    _ = try hc.commitWithMediaState(&heir_cache, &heir_toks, false, 0, 0, null, null, null, null, prompt_len);
+    _ = try hc.commitWithMediaState(&heir_cache, &heir_toks, false, 0, 0, null, null,  null, prompt_len);
 
     var found = false;
     for (hc.entries.items) |*e| {
@@ -1477,7 +1477,7 @@ test "HotPrefixCache: heir restore at backoff matches the donor bit for bit" {
         try pcQsaFeed(&xfm, &live[0], keys, @intCast(donor_len), s);
         try qwen4_qsa_state.attachQsaHistoryToLatest(donor_cps, &live, s);
     }
-    _ = try hc.commitWithState(&donor_cache, &donor_toks, false, 0, donor_cps, null, null);
+    _ = try hc.commitWithState(&donor_cache, &donor_toks, false, 0, donor_cps,  null);
 
     var a2_cache = try KVCache.init(testing.allocator, 3);
     defer a2_cache.deinit();
@@ -1494,14 +1494,14 @@ test "HotPrefixCache: heir restore at backoff matches the donor bit for bit" {
         try pcQsaFeed(&xfm, &live[0], keys, @intCast(a2_len), s);
         try qwen4_qsa_state.attachQsaHistoryToLatest(a2_own, &live, s);
     }
-    _ = try hc.commitWithState(&a2_cache, &a2_toks, false, 0, a2_own, null, null);
+    _ = try hc.commitWithState(&a2_cache, &a2_toks, false, 0, a2_own,  null);
 
     var donor_restored = pcEmptySsm();
     defer pcFreeQsaHybrid(&donor_restored);
     var donor_kv = try KVCache.init(testing.allocator, 3);
     defer donor_kv.deinit();
     var donor_moe: usize = 0;
-    const donor_hit = try hc.lookupAndRestore(&donor_kv, &donor_moe, &donor_restored, s, a2_toks[0..P], false, 0, null, null);
+    const donor_hit = try hc.lookupAndRestore(&donor_kv, &donor_moe, &donor_restored, s, a2_toks[0..P], false, 0,  null);
     try testing.expectEqual(backoff, donor_hit.matched);
 
     var heir_cache = try KVCache.init(testing.allocator, 3);
@@ -1509,14 +1509,14 @@ test "HotPrefixCache: heir restore at backoff matches the donor bit for bit" {
     try testFillCache(&heir_cache, s, 3, heir_toks.len);
     const heir_own = try testing.allocator.alloc(SSMCheckpoint, 1);
     heir_own[0] = try pcCaptureFed(testing.allocator, s, &xfm, keys, 44, 440.0, 44);
-    _ = try hc.commitWithState(&heir_cache, &heir_toks, false, 0, heir_own, null, null);
+    _ = try hc.commitWithState(&heir_cache, &heir_toks, false, 0, heir_own,  null);
 
     var heir_restored = pcEmptySsm();
     defer pcFreeQsaHybrid(&heir_restored);
     var heir_kv = try KVCache.init(testing.allocator, 3);
     defer heir_kv.deinit();
     var heir_moe: usize = 0;
-    const heir_hit = try hc.lookupAndRestore(&heir_kv, &heir_moe, &heir_restored, s, &heir_toks, false, 0, null, null);
+    const heir_hit = try hc.lookupAndRestore(&heir_kv, &heir_moe, &heir_restored, s, &heir_toks, false, 0,  null);
     try testing.expectEqual(backoff, heir_hit.matched);
 
     const field = try pcSsmDiffField(s, &donor_restored, &heir_restored);
@@ -1551,14 +1551,14 @@ test "HotPrefixCache: a verbatim re-send restores at prompt_len-1" {
     cps[0] = try trunk_mod.captureSsmCheckpoint(testing.allocator, &live, 8, s);
     cps[1] = try trunk_mod.captureSsmCheckpoint(testing.allocator, &live, toks.len - 1, s);
     try qwen4_qsa_state.attachQsaHistoryToLatest(cps, &live, s);
-    _ = try hc.commitWithState(&cache, &toks, false, 0, cps, null, null);
+    _ = try hc.commitWithState(&cache, &toks, false, 0, cps,  null);
 
     var target_cache = try KVCache.init(testing.allocator, 3);
     defer target_cache.deinit();
     var target = pcEmptySsm();
     defer pcFreeQsaHybrid(&target);
     var moe_off: usize = 0;
-    const r = try hc.lookupAndRestore(&target_cache, &moe_off, &target, s, &toks, false, 0, null, null);
+    const r = try hc.lookupAndRestore(&target_cache, &moe_off, &target, s, &toks, false, 0,  null);
     try testing.expectEqual(toks.len - 1, r.matched);
     try testing.expect(!r.full_match);
     try testing.expect(qwen4_qsa_state.qsaRestoreSatisfiesForward(&target, r.matched));
@@ -1585,14 +1585,14 @@ test "HotPrefixCache: a hybrid full-prefix extend checks out under SSD-first" {
     const cps = try testing.allocator.alloc(SSMCheckpoint, 1);
     cps[0] = try trunk_mod.captureSsmCheckpoint(testing.allocator, &live, 8, s);
     try qwen4_qsa_state.attachQsaHistoryToLatest(cps, &live, s);
-    _ = try hc.commitWithState(&cache, &toks, false, 0, cps, null, null);
+    _ = try hc.commitWithState(&cache, &toks, false, 0, cps,  null);
 
     var slot = try KVCache.init(testing.allocator, 3);
     defer slot.deinit();
     var target = pcEmptySsm();
     defer pcFreeQsaHybrid(&target);
     var moe_off: usize = 0;
-    const r = try hc.lookupAndRestoreForSlot(&slot, &moe_off, &target, s, &prompt, false, 0, null, null, null, 0xA11CE);
+    const r = try hc.lookupAndRestoreForSlot(&slot, &moe_off, &target, s, &prompt, false, 0, null,  null, 0xA11CE);
     try testing.expect(r.matched > 0);
     try testing.expect(r.checked_out);
     try testing.expectEqual(@as(usize, 0xA11CE), hc.entries.items[0].checkout.?.slot);
@@ -1635,13 +1635,13 @@ test "HotPrefixCache: a partial takeover whose QSA slice fails, at any of its ca
             var hc = HotPrefixCache.initWithMem(a, 4, 0);
             defer hc.deinit();
             hc.qsa_history_required = true;
-            _ = try hc.commitWithState(&cache, &toks, false, 0, cps, null, null);
+            _ = try hc.commitWithState(&cache, &toks, false, 0, cps,  null);
             var slot = try KVCache.init(testing.allocator, 3);
             defer slot.deinit();
             var target = pcEmptySsm();
             defer pcFreeQsaHybrid(&target);
             var moe_off: usize = 0;
-            const r = try hc.lookupAndRestoreForSlot(&slot, &moe_off, &target, s, &prompt, false, 0, null, null, null, 7);
+            const r = try hc.lookupAndRestoreForSlot(&slot, &moe_off, &target, s, &prompt, false, 0, null,  null, 7);
             try testing.expectEqual(@as(usize, 512), r.matched);
             try testing.expect(hc.checkoutRestored(7, true, &.{}));
             const e = &hc.entries.items[0];
@@ -1692,14 +1692,14 @@ test "HotPrefixCache: walk-down restores the higher covering checkpoint, not a l
     cps[0] = try trunk_mod.captureSsmCheckpoint(testing.allocator, &live, 8, s);
     cps[1] = try trunk_mod.captureSsmCheckpoint(testing.allocator, &live, 16, s);
     try qwen4_qsa_state.attachQsaHistoryToLatest(cps, &live, s);
-    _ = try hc.commitWithState(&cache, &toks, false, 0, cps, null, null);
+    _ = try hc.commitWithState(&cache, &toks, false, 0, cps,  null);
 
     var target_cache = try KVCache.init(testing.allocator, 3);
     defer target_cache.deinit();
     var target = pcEmptySsm();
     defer pcFreeQsaHybrid(&target);
     var moe_off: usize = 0;
-    const r = try hc.lookupAndRestore(&target_cache, &moe_off, &target, s, &toks, false, 0, null, null);
+    const r = try hc.lookupAndRestore(&target_cache, &moe_off, &target, s, &toks, false, 0,  null);
     try testing.expectEqual(@as(usize, 16), r.matched);
     try testing.expect(target[0].qsa_pooled.ctx != null);
 }
@@ -1718,21 +1718,21 @@ test "HotPrefixCache: skip set on the cache without a lookup does not poison the
     const cps = try testing.allocator.alloc(SSMCheckpoint, 1);
     cps[0] = try trunk_mod.captureSsmCheckpoint(testing.allocator, &live, 8, s);
     try qwen4_qsa_state.attachQsaHistoryToLatest(cps, &live, s);
-    _ = try hc.commitWithState(&cache, &tokens, false, 0, cps, null, null);
+    _ = try hc.commitWithState(&cache, &tokens, false, 0, cps,  null);
 
     var target_cache = try KVCache.init(testing.allocator, 3);
     defer target_cache.deinit();
     var target = pcEmptySsm();
     defer pcFreeQsaHybrid(&target);
     var moe_off: usize = 0;
-    const skipped = try hc.lookupAndRestoreWithMedia(&target_cache, &moe_off, &target, s, &tokens, false, 0, null, &.{}, null, null, null, true);
+    const skipped = try hc.lookupAndRestoreWithMedia(&target_cache, &moe_off, &target, s, &tokens, false, 0, null, &.{},  null, null, true);
     try testing.expectEqual(@as(usize, 0), skipped.matched);
     var cache2 = try KVCache.init(testing.allocator, 3);
     defer cache2.deinit();
     var target2 = pcEmptySsm();
     defer pcFreeQsaHybrid(&target2);
     var moe2: usize = 0;
-    const leaked = try hc.lookupAndRestoreWithMedia(&cache2, &moe2, &target2, s, &tokens, false, 0, null, &.{}, null, null, null, false);
+    const leaked = try hc.lookupAndRestoreWithMedia(&cache2, &moe2, &target2, s, &tokens, false, 0, null, &.{},  null, null, false);
     try testing.expect(leaked.matched > 0);
 }
 
@@ -1750,14 +1750,14 @@ test "HotPrefixCache: skip_prefix_cache lookup is cold even when a covering entr
     const cps = try testing.allocator.alloc(SSMCheckpoint, 1);
     cps[0] = try trunk_mod.captureSsmCheckpoint(testing.allocator, &live, 8, s);
     try qwen4_qsa_state.attachQsaHistoryToLatest(cps, &live, s);
-    _ = try hc.commitWithState(&cache, &tokens, false, 0, cps, null, null);
+    _ = try hc.commitWithState(&cache, &tokens, false, 0, cps,  null);
 
     var target_cache = try KVCache.init(testing.allocator, 3);
     defer target_cache.deinit();
     var target = pcEmptySsm();
     defer pcFreeQsaHybrid(&target);
     var moe_off: usize = 0;
-    const skipped = try hc.lookupAndRestoreWithMedia(&target_cache, &moe_off, &target, s, &tokens, false, 0, null, &.{}, null, null, null, true);
+    const skipped = try hc.lookupAndRestoreWithMedia(&target_cache, &moe_off, &target, s, &tokens, false, 0, null, &.{},  null, null, true);
     try testing.expectEqual(@as(usize, 0), skipped.matched);
 
     var target2 = pcEmptySsm();
@@ -1765,7 +1765,7 @@ test "HotPrefixCache: skip_prefix_cache lookup is cold even when a covering entr
     var moe2: usize = 0;
     var cache2 = try KVCache.init(testing.allocator, 3);
     defer cache2.deinit();
-    const second = try hc.lookupAndRestore(&cache2, &moe2, &target2, s, &tokens, false, 0, null, null);
+    const second = try hc.lookupAndRestore(&cache2, &moe2, &target2, s, &tokens, false, 0,  null);
     try testing.expect(second.matched > 0);
 }
 
@@ -1783,14 +1783,14 @@ test "HotPrefixCache: a skipped lookup of a covering prompt matches a cold cache
     const cps = try testing.allocator.alloc(SSMCheckpoint, 1);
     cps[0] = try trunk_mod.captureSsmCheckpoint(testing.allocator, &live, 8, s);
     try qwen4_qsa_state.attachQsaHistoryToLatest(cps, &live, s);
-    _ = try hc.commitWithState(&cache, &tokens, false, 0, cps, null, null);
+    _ = try hc.commitWithState(&cache, &tokens, false, 0, cps,  null);
 
     var skipped_cache = try KVCache.init(testing.allocator, 3);
     defer skipped_cache.deinit();
     var skipped_ssm = pcEmptySsm();
     defer pcFreeQsaHybrid(&skipped_ssm);
     var skip_off: usize = 7;
-    const skipped = try hc.lookupAndRestoreWithMedia(&skipped_cache, &skip_off, &skipped_ssm, s, &tokens, false, 0, null, &.{}, null, null, null, true);
+    const skipped = try hc.lookupAndRestoreWithMedia(&skipped_cache, &skip_off, &skipped_ssm, s, &tokens, false, 0, null, &.{},  null, null, true);
 
     var cold = HotPrefixCache.initWithMem(testing.allocator, 4, 0);
     defer cold.deinit();
@@ -1800,7 +1800,7 @@ test "HotPrefixCache: a skipped lookup of a covering prompt matches a cold cache
     var cold_ssm = pcEmptySsm();
     defer pcFreeQsaHybrid(&cold_ssm);
     var cold_off: usize = 7;
-    const cold_r = try cold.lookupAndRestore(&cold_cache, &cold_off, &cold_ssm, s, &tokens, false, 0, null, null);
+    const cold_r = try cold.lookupAndRestore(&cold_cache, &cold_off, &cold_ssm, s, &tokens, false, 0,  null);
     try testing.expectEqual(cold_r.matched, skipped.matched);
     try testing.expectEqual(cold_off, skip_off);
     try testing.expectEqual(@as(usize, 0), skipped.matched);
@@ -1822,7 +1822,7 @@ test "HotPrefixCache: inherit-branch QSA invariant drop unbills the dropped SSM 
     var ctrl_cache = try KVCache.init(testing.allocator, 3);
     defer ctrl_cache.deinit();
     try testFillCache(&ctrl_cache, s, 3, heir_toks.len);
-    _ = try ctrl.commitWithState(&ctrl_cache, &heir_toks, false, 0, null, null, null);
+    _ = try ctrl.commitWithState(&ctrl_cache, &heir_toks, false, 0, null,  null);
     const snap_only = ctrl.entries.items[0].kv_bytes;
 
     var hc = HotPrefixCache.initWithMem(testing.allocator, 4, 0);
@@ -1836,7 +1836,7 @@ test "HotPrefixCache: inherit-branch QSA invariant drop unbills the dropped SSM 
         if (l.qsa_pooled.ctx != null) _ = mlx.mlx_array_free(l.qsa_pooled);
         l.qsa_pooled = .{ .ctx = null };
     }
-    _ = try hc.commitWithState(&donor_cache, &donor_toks, false, 0, donor_cps, null, null);
+    _ = try hc.commitWithState(&donor_cache, &donor_toks, false, 0, donor_cps,  null);
 
     hc.qsa_history_required = true;
     var heir_live = pcBuildQsaHybrid(s, 19, 100.0);
@@ -1850,7 +1850,7 @@ test "HotPrefixCache: inherit-branch QSA invariant drop unbills the dropped SSM 
         if (l.qsa_pooled.ctx != null) _ = mlx.mlx_array_free(l.qsa_pooled);
         l.qsa_pooled = .{ .ctx = null };
     }
-    _ = try hc.commitWithState(&heir_cache, &heir_toks, false, 0, heir_own, null, null);
+    _ = try hc.commitWithState(&heir_cache, &heir_toks, false, 0, heir_own,  null);
 
     var found = false;
     for (hc.entries.items) |*e| {
@@ -1886,7 +1886,7 @@ test "HotPrefixCache: shedding the oldest QSA bank with no lower destination dro
         if (l.qsa_pooled.ctx != null) _ = mlx.mlx_array_free(l.qsa_pooled);
         l.qsa_pooled = .{ .ctx = null };
     }
-    _ = try hc.commitWithState(&probe, &toks, false, 0, cps, null, null);
+    _ = try hc.commitWithState(&probe, &toks, false, 0, cps,  null);
     hc.max_kv_bytes = 1;
     hc.shedCheckpointsToFit();
     try testing.expect(hc.entryCount() == 1);
@@ -1905,7 +1905,7 @@ test "HotPrefixCache: a QSA-required restore without indexer history is a miss e
     defer pcFreeHybrid(&live);
     const cps = try testing.allocator.alloc(SSMCheckpoint, 1);
     cps[0] = try trunk_mod.captureSsmCheckpoint(testing.allocator, &live, 8, s);
-    _ = try hc.commitWithState(&cache, &tokens, false, 0, cps, null, null);
+    _ = try hc.commitWithState(&cache, &tokens, false, 0, cps,  null);
     hc.qsa_history_required = true;
 
     var target_cache = try KVCache.init(testing.allocator, 3);
@@ -1913,7 +1913,7 @@ test "HotPrefixCache: a QSA-required restore without indexer history is a miss e
     var target = pcEmptySsm();
     defer pcFreeHybrid(&target);
     var moe_off: usize = 0;
-    const r = try hc.lookupAndRestore(&target_cache, &moe_off, &target, s, &tokens, false, 0, null, null);
+    const r = try hc.lookupAndRestore(&target_cache, &moe_off, &target, s, &tokens, false, 0,  null);
     try testing.expectEqual(@as(usize, 0), r.matched);
 }
 
@@ -1958,7 +1958,7 @@ test "qwen4 MTP head persist: the head's row count IS its cache step, so a commi
     try testing.expectEqual(@as(usize, 100), seq_offset);
     try testing.expectEqual(seq_offset, kv.step);
 
-    var snap = DflashSnap{ .snapshot = try kv.snapshot(), .base_pos = 0 };
+    var snap = SpecSnap{ .snapshot = try kv.snapshot(), .base_pos = 0 };
     defer snap.deinit();
     try testing.expectEqual(seq_offset, snap.snapshot.step);
 
@@ -1981,7 +1981,7 @@ test "spec snap bytes: the qwen4 head's QSA half is billed into the entry" {
     var head_rows: usize = 0;
     try testFillHeadCache(&kv, s, head_layer, 16, &head_rows);
     try testing.expectEqual(head_rows, kv.step);
-    var snap = DflashSnap{ .snapshot = try kv.snapshot(), .base_pos = 0 };
+    var snap = SpecSnap{ .snapshot = try kv.snapshot(), .base_pos = 0 };
     defer snap.deinit();
     const kv_only = HotPrefixCache.specSnapBytes(&snap);
     try testing.expect(kv_only > 0);
@@ -2050,7 +2050,7 @@ test "Qwen SSD-only: a 40k prefill keeps the 8192 grid and the prompt end on SSD
     try testing.expect(peak <= 2);
 
     const owned = try cps.toOwnedSlice(testing.allocator);
-    _ = try hc.commitWithSsm(&cache, &tokens, false, owned, null, null);
+    _ = try hc.commitWithSsm(&cache, &tokens, false, owned,  null);
     hc.flushPendingDisk(s);
     hc.disk.?.drainWriter();
     try testing.expectEqual(@as(u64, 0), hc.disk.?.writeErrors());
@@ -2089,7 +2089,7 @@ test "an image turn on a QSA hybrid persists the indexer history its checkpoint 
         var cache = try KVCache.init(testing.allocator, 3);
         defer cache.deinit();
         try testFillCache(&cache, s, 3, tokens.len);
-        _ = try hc.commitWithMediaState(&cache, &tokens, false, 0xABCD, 0, 600, cps, null, null, tokens.len);
+        _ = try hc.commitWithMediaState(&cache, &tokens, false, 0xABCD, 0, 600, cps,  null, tokens.len);
         hc.flushPendingDisk(s);
         try testing.expectEqual(@as(usize, 1), hc.disk.?.entryCount());
         // Whole, with the pooled bank's checkpoint; the foreign-key restore below still needs the
@@ -2106,7 +2106,7 @@ test "an image turn on a QSA hybrid persists the indexer history its checkpoint 
     var ssm = pcEmptySsm();
     defer pcFreeQsaHybrid(&ssm);
     var moe: usize = 0;
-    const res = try hc2.lookupAndRestoreWithMedia(&dst, &moe, &ssm, s, &tokens, false, 0x1234, 600, &.{}, null, null, null, false);
+    const res = try hc2.lookupAndRestoreWithMedia(&dst, &moe, &ssm, s, &tokens, false, 0x1234, 600, &.{},  null, null, false);
     try testing.expectEqual(@as(usize, 512), res.matched);
 }
 
@@ -2202,9 +2202,6 @@ test "Cooler writeThroughHybrid avoids full pooled copy and trims pool across wr
     try mlx.requireGpu();
     const io = std.testing.io;
     const s = mlx.engine.stream();
-    const eng_was = mlx.engine.enabled;
-    mlx.engine.enable();
-    defer mlx.engine.enabled = eng_was;
     const scope = mlx.engine.enter(s);
     defer scope.end();
     const wide = mlx.engine.widePhase();
@@ -2333,7 +2330,7 @@ test "HotPrefixCache: SSD pending flush inherits donor QSA bank when limit < don
     hc.disk.?.ssm_max_per_entry = kv_disk_cache.SSM_DISK_MAX_PER_ENTRY;
     hc.disk.?.armTestSpace(256 << 30, 1 << 40);
 
-    _ = try hc.commitWithState(&donor_cache, &donor_toks, false, 0, donor_cps, null, null);
+    _ = try hc.commitWithState(&donor_cache, &donor_toks, false, 0, donor_cps,  null);
     hc.flushPendingDisk(s);
     hc.disk.?.drainWriter();
 
@@ -2347,7 +2344,7 @@ test "HotPrefixCache: SSD pending flush inherits donor QSA bank when limit < don
     defer fork_cache.deinit();
     try testFillCache(&fork_cache, s, 3, fork_toks.len);
 
-    _ = try hc.commitWithState(&fork_cache, &fork_toks, false, 0, null, null, null);
+    _ = try hc.commitWithState(&fork_cache, &fork_toks, false, 0, null,  null);
     const pending = &(hc.pending_disk orelse return error.TestUnexpectedResult);
     const pending_cps = pending.ssm_cps orelse return error.TestUnexpectedResult;
     try testing.expectEqual(@as(usize, 1), pending_cps.len);
@@ -2371,16 +2368,16 @@ test "HotPrefixCache: SSD pending flush inherits donor QSA bank when limit < don
 // and DROPS the newest QSA bank (`10000`), regressing QSA coverage all the way back to `4000`!
 test "splithunt2: #1118 thinUnlimitedByStrideBuckets and thinCheckpointList must not drop newest QSA bank when older bank exists" {
     const a = testing.allocator;
-    const cpu = mlx.mlx_default_cpu_stream_new();
+    const cpu = mlx.engine.stream();
     defer _ = mlx.mlx_stream_free(cpu);
     const pcc = @import("../prefix_cache_commit.zig");
-    const server_state = @import("../server_state.zig");
+    const server_state = @import("../runtime_state.zig");
 
-    const saved_stride = server_state.ssm_checkpoint_stride;
-    const saved_max = server_state.ssm_checkpoint_max;
+    const saved_stride = server_state.shared().ssm_checkpoint_stride;
+    const saved_max = server_state.shared().ssm_checkpoint_max;
     defer {
-        server_state.ssm_checkpoint_stride = saved_stride;
-        server_state.ssm_checkpoint_max = saved_max;
+        server_state.shared().ssm_checkpoint_stride = saved_stride;
+        server_state.shared().ssm_checkpoint_max = saved_max;
     }
 
     const makeCp = struct {
@@ -2398,7 +2395,7 @@ test "splithunt2: #1118 thinUnlimitedByStrideBuckets and thinCheckpointList must
                 const dummy = [_]f32{1.0};
                 var ones = mlx.mlx_array_new();
                 defer _ = mlx.mlx_array_free(ones);
-                const s = mlx.mlx_default_cpu_stream_new();
+                const s = mlx.engine.stream();
                 defer _ = mlx.mlx_stream_free(s);
                 try mlx.check(mlx.mlx_ones(&ones, &[_]c_int{ 1, blocks, 4 }, 3, .float32, s));
                 snap.qsa_pooled = mlx.mlx_array_new();
@@ -2412,8 +2409,8 @@ test "splithunt2: #1118 thinUnlimitedByStrideBuckets and thinCheckpointList must
 
     // 1. Unlimited mode (`#1118` `thinUnlimitedByStrideBuckets`, bucket_stride = 8192):
     // old = [4000(bank)], new = [10000(bank), 11000(no bank), 12000(no bank)].
-    server_state.ssm_checkpoint_stride = 4096;
-    server_state.ssm_checkpoint_max = 0;
+    server_state.shared().ssm_checkpoint_stride = 4096;
+    server_state.shared().ssm_checkpoint_max = 0;
     {
         const old = try a.alloc(SSMCheckpoint, 1);
         old[0] = try makeCp(a, 4000, true);
@@ -2437,8 +2434,8 @@ test "splithunt2: #1118 thinUnlimitedByStrideBuckets and thinCheckpointList must
 
     // 2. Bounded mode (`ssm_checkpoint_max = 3`, sibling `thinCheckpointList`):
     // old = [4000(bank)], new = [10000(bank), 11000(no bank), 12000(no bank)].
-    server_state.ssm_checkpoint_stride = 4096;
-    server_state.ssm_checkpoint_max = 3;
+    server_state.shared().ssm_checkpoint_stride = 4096;
+    server_state.shared().ssm_checkpoint_max = 3;
     {
         const old = try a.alloc(SSMCheckpoint, 1);
         old[0] = try makeCp(a, 4000, true);

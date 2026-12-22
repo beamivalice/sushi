@@ -1,7 +1,7 @@
 //! Restore-tape emission for prefix-cache lookup, SSD tier, and generation rows (`SUSHI_RESTORE_TAPE`).
 //!
 //! Separated from `restore_dump.zig` so low-level tensor dump & SHA-256 digest helpers stay below
-//! `prefix_cache*`, `arch/prefix.zig`, `dflash.zig`, and `generate.zig` with zero upward imports.
+//! `prefix_cache*`, `arch/prefix.zig`, and `generate.zig` with zero upward imports.
 
 const std = @import("std");
 const mlx = @import("mlx.zig");
@@ -10,7 +10,6 @@ const tape = @import("restore_tape.zig");
 const restore_dump = @import("restore_dump.zig");
 const pc = @import("prefix_cache.zig");
 const prefix_arch = @import("arch/prefix.zig");
-const dflash_mod = @import("dflash.zig");
 const generate_mod = @import("generate.zig");
 
 const Sha256 = std.crypto.hash.sha2.Sha256;
@@ -23,8 +22,6 @@ pub const TapeLookup = struct {
     matched: usize,
     cache: *const KVCache,
     rec: pc.Recurrent,
-    dflash: ?*const dflash_mod.DflashCtx,
-    dflash_base: ?usize,
     mtp: ?*const generate_mod.MtpCacheRef,
     mtp_base: ?usize,
     entry_id: u64,
@@ -73,7 +70,6 @@ pub fn tapeLookup(a: TapeLookup) void {
         .tier = tier,
         .source_id = source_id,
         .source_tokens = source_tokens,
-        .dflash = .{ .base = a.dflash_base, .adopted = a.dflash != null },
         .mtp = .{ .base = a.mtp_base, .adopted = a.mtp != null },
     };
     const kv = gpa.alloc(tape.Hex, a.cache.entries.len) catch return;
@@ -92,7 +88,6 @@ pub fn tapeLookup(a: TapeLookup) void {
             var h = Sha256.init(.{});
             if (prefix_arch.stateDigest(a.rec.arch, &h, a.s)) |_| row.arch = tape.hex(h.finalResult()) else |_| {}
         }
-        if (a.dflash) |d| row.dflash_ctx = restore_dump.kvWholeHex(&d.cache, std.math.maxInt(usize), a.s) catch null;
         if (a.mtp) |m| {
             if (m.kv()) |k| row.mtp_kv = restore_dump.kvWholeHex(k, std.math.maxInt(usize), a.s) catch null;
             if (m.head()) |head| {

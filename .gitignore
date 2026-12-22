@@ -15,12 +15,6 @@ zig-out/
 !src/fixtures/*.safetensors
 !src/*/fixtures/*.safetensors
 
-# mlx + mlx-c, built from the pinned submodules by scripts/build-mlx.sh
-# (lib/mlx-src + lib/mlxc-src are the vendored sources; these are outputs)
-/lib/mlx/
-/lib/mlx
-/lib/.mlx-build/
-
 # SwiftPM output (no leading slash: a swift command run anywhere drops one).
 .build/
 

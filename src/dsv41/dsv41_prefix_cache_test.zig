@@ -147,7 +147,7 @@ test "DeepSeek hot cache: an image prompt restores whole for its own images and 
     defer cache.deinit();
     const owned = try cps.toOwnedSlice(testing.allocator);
     const own_key: u64 = 0xdee5eec;
-    try testing.expectEqual(pc.CommitStatus{ .ok = prompt.len }, try hc.commitWithMediaState(&cache, prompt, false, own_key, 0, 15, owned, null, null, prompt.len));
+    try testing.expectEqual(pc.CommitStatus{ .ok = prompt.len }, try hc.commitWithMediaState(&cache, prompt, false, own_key, 0, 15, owned,  null, prompt.len));
 
     // Another image under the same ids: equal ids do not make equal rows, so only the text before it is shared.
     const other = try dsv41LookupMedia(&hc, &net, prompt, own_key ^ 1, 15);
@@ -178,7 +178,7 @@ test "DeepSeek hot cache restores the highest checkpoint under the match and con
     cache.step = first.len;
     defer cache.deinit();
     const owned = try cps.toOwnedSlice(testing.allocator);
-    try testing.expectEqual(pc.CommitStatus{ .ok = first.len }, try hc.commitWithState(&cache, first, false, 0, owned, null, null));
+    try testing.expectEqual(pc.CommitStatus{ .ok = first.len }, try hc.commitWithState(&cache, first, false, 0, owned,  null));
     const e = &hc.entries.items[0];
     var billed: u64 = 0;
     for (e.ssm_checkpoints.?) |*cp| billed += ssmCheckpointBytes(cp);
@@ -245,7 +245,7 @@ test "DeepSeek hot cache bills the held checkpoints in its residency and gives t
         var cache = try KVCache.initWithConfig(testing.allocator, net.m.cfg.layers, kv_quant.KVQuantConfig.dense);
         defer cache.deinit();
         cache.step = prompt.len;
-        _ = try hc.commitWithState(&cache, &prompt, false, 0, try cps.toOwnedSlice(testing.allocator), null, null);
+        _ = try hc.commitWithState(&cache, &prompt, false, 0, try cps.toOwnedSlice(testing.allocator),  null);
         var held: u64 = 0;
         for (hc.entries.items) |*e| for (e.ssm_checkpoints.?) |*cp| {
             held += ssmCheckpointBytes(cp);
@@ -279,7 +279,7 @@ test "DeepSeek hot cache over its byte budget keeps the entry with fewer checkpo
     var cache = try KVCache.initWithConfig(testing.allocator, net.m.cfg.layers, kv_quant.KVQuantConfig.dense);
     defer cache.deinit();
     cache.step = tokens.len;
-    _ = try hc.commitWithState(&cache, &tokens, false, 0, try cps.toOwnedSlice(testing.allocator), null, null);
+    _ = try hc.commitWithState(&cache, &tokens, false, 0, try cps.toOwnedSlice(testing.allocator),  null);
     try testing.expectEqual(@as(usize, 1), hc.entryCount());
     try testing.expect(hc.residentBytes() <= one * 2 + one / 2);
     const e = &hc.entries.items[0];
@@ -320,7 +320,7 @@ test "DeepSeek SSD tier: a checkpoint written to disk reads back as the same byt
         defer cache.deinit();
         cache.step = first.len;
         try dsv41_prefix.markRows(&cache, mlx.gpuStream());
-        const status = try hc.commitWithState(&cache, first, false, 0, try cps.toOwnedSlice(testing.allocator), null, null);
+        const status = try hc.commitWithState(&cache, first, false, 0, try cps.toOwnedSlice(testing.allocator),  null);
         try testing.expectEqual(pc.CommitStatus{ .disk_only = first.len }, status);
         try testing.expectEqual(@as(usize, 0), hc.entryCount());
         hc.flushPendingDisk(s);
@@ -410,7 +410,7 @@ test "DeepSeek SSD tier: restore points a prefill writes through leave RAM as th
         }
         cache.step = first.len;
         try dsv41_prefix.markRows(&cache, mlx.gpuStream());
-        try testing.expectEqual(pc.CommitStatus{ .disk_only = first.len }, try hc.commitWithState(&cache, first, false, 0, try cps.toOwnedSlice(testing.allocator), null, null));
+        try testing.expectEqual(pc.CommitStatus{ .disk_only = first.len }, try hc.commitWithState(&cache, first, false, 0, try cps.toOwnedSlice(testing.allocator),  null));
         hc.flushPendingDisk(s);
         hc.disk.?.drainWriter();
         try testing.expectEqual(@as(u64, 0), hc.disk.?.writeErrors());
@@ -508,7 +508,7 @@ test "DeepSeek SSD tier split: every restore point on the grid reads back the by
         defer cache.deinit();
         cache.step = first.len;
         try dsv41_prefix.markRows(&cache, mlx.gpuStream());
-        try testing.expectEqual(pc.CommitStatus{ .disk_only = first.len }, try hc.commitWithState(&cache, first, false, 0, try cps.toOwnedSlice(testing.allocator), null, null));
+        try testing.expectEqual(pc.CommitStatus{ .disk_only = first.len }, try hc.commitWithState(&cache, first, false, 0, try cps.toOwnedSlice(testing.allocator),  null));
         hc.flushPendingDisk(s);
         hc.disk.?.drainWriter();
         try testing.expectEqual(@as(u64, 0), hc.disk.?.writeErrors());
@@ -714,7 +714,7 @@ test "DeepSeek SSD tier split: an heir that restored from its donor links the do
         defer cache.deinit();
         cache.step = first.len;
         try dsv41_prefix.markRows(&cache, mlx.gpuStream());
-        _ = try hc.commitWithState(&cache, first, false, 0, try cps.toOwnedSlice(testing.allocator), null, null);
+        _ = try hc.commitWithState(&cache, first, false, 0, try cps.toOwnedSlice(testing.allocator),  null);
         hc.flushPendingDisk(s);
         hc.disk.?.drainWriter();
         try testing.expectEqual(@as(usize, 1), hc.disk.?.entryCount());
@@ -798,7 +798,7 @@ test "DeepSeek SSD tier split: an heir that restored mid-span and recomputed row
         defer cache.deinit();
         cache.step = first.len;
         try dsv41_prefix.markRows(&cache, mlx.gpuStream());
-        _ = try hc.commitWithState(&cache, first, false, 0, try cps.toOwnedSlice(testing.allocator), null, null);
+        _ = try hc.commitWithState(&cache, first, false, 0, try cps.toOwnedSlice(testing.allocator),  null);
         hc.flushPendingDisk(s);
         hc.disk.?.drainWriter();
 
@@ -893,7 +893,7 @@ test "DeepSeek decode point: a restore point taken mid-decode serves the next tu
         ram_cache.step = point;
         const ram_cps = try testing.allocator.alloc(SSMCheckpoint, 1);
         ram_cps[0] = try dsv41_prefix.capture(testing.allocator, net.m, point);
-        try testing.expectEqual(pc.CommitStatus{ .ok = point }, try ram.commitWithState(&ram_cache, &tokens, false, 0, ram_cps, null, null));
+        try testing.expectEqual(pc.CommitStatus{ .ok = point }, try ram.commitWithState(&ram_cache, &tokens, false, 0, ram_cps,  null));
 
         try dsv41_prefix.writeDecodePointDsv41(&hc, &cache, net.m, &tokens, false, .{});
         // The writer has the state; the request goes on decoding from where it stood.
@@ -905,7 +905,7 @@ test "DeepSeek decode point: a restore point taken mid-decode serves the next tu
         @memcpy(all[first_len..], &gen);
         try dsv41_prefix.markRows(&cache, mlx.gpuStream());
         // The end-of-request commit hands over the prefill's released point and adds none of its own.
-        try testing.expectEqual(pc.CommitStatus{ .disk_only = all.len }, try hc.commitWithState(&cache, &all, false, 0, try cps.toOwnedSlice(testing.allocator), null, null));
+        try testing.expectEqual(pc.CommitStatus{ .disk_only = all.len }, try hc.commitWithState(&cache, &all, false, 0, try cps.toOwnedSlice(testing.allocator),  null));
         hc.flushPendingDisk(s);
         hc.disk.?.drainWriter();
         try testing.expectEqual(@as(u64, 0), hc.disk.?.writeErrors());
@@ -983,7 +983,7 @@ fn flushTurn(net: *Dsv41Net, hc: *pc.HotPrefixCache, first: []const u32, gen: []
     @memcpy(all[flush_first_len..], gen);
     cache.step = all.len;
     try dsv41_prefix.markRows(&cache, mlx.gpuStream());
-    _ = try hc.commitWithState(&cache, &all, false, 0, try cps.toOwnedSlice(testing.allocator), null, null);
+    _ = try hc.commitWithState(&cache, &all, false, 0, try cps.toOwnedSlice(testing.allocator),  null);
     _ = try dsv41_prefix.publishLiveDsv41(hc, net.m, &all, false, .{}, cache.config);
     hc.flushPendingDisk(s);
     hc.disk.?.drainWriter();
@@ -1420,7 +1420,7 @@ test "DeepSeek live rollback: a turn that diverges inside the last turn's genera
         for (gen) |t| _ = mlx.mlx_array_free(try dsv41_model.extend(net.m, &.{t}, .last));
         cache.step = all.len;
         try dsv41_prefix.markRows(&cache, mlx.gpuStream());
-        _ = try hc.commitWithState(&cache, &all, false, 0, try cps.toOwnedSlice(testing.allocator), null, null);
+        _ = try hc.commitWithState(&cache, &all, false, 0, try cps.toOwnedSlice(testing.allocator),  null);
         _ = try dsv41_prefix.publishLiveDsv41(&hc, net.m, &all, false, .{}, cache.config);
         hc.flushPendingDisk(s);
         hc.disk.?.drainWriter();
@@ -1499,7 +1499,7 @@ test "DeepSeek live rollback: another conversation, a replaced state or a point 
             _ = mlx.mlx_array_free(try dsv41_model.extend(n.m, tokens[512..], .last));
             cache.step = tokens.len;
             try dsv41_prefix.markRows(&cache, mlx.gpuStream());
-            _ = try h.commitWithState(&cache, tokens, false, 0, try cps.toOwnedSlice(testing.allocator), null, null);
+            _ = try h.commitWithState(&cache, tokens, false, 0, try cps.toOwnedSlice(testing.allocator),  null);
             _ = try dsv41_prefix.publishLiveDsv41(h, n.m, tokens, false, .{}, kv_quant.KVQuantConfig.dense);
             h.flushPendingDisk(mlx.gpuStream());
             h.disk.?.drainWriter();
@@ -1671,7 +1671,7 @@ test "DeepSeek SSD tier: the namespace names the layout and another layout's ent
         defer cache.deinit();
         cache.step = first.len;
         try dsv41_prefix.markRows(&cache, mlx.gpuStream());
-        _ = try hc.commitWithState(&cache, first, false, 0, try cps.toOwnedSlice(testing.allocator), null, null);
+        _ = try hc.commitWithState(&cache, first, false, 0, try cps.toOwnedSlice(testing.allocator),  null);
         hc.flushPendingDisk(s);
         hc.disk.?.drainWriter();
     }
@@ -1696,7 +1696,7 @@ test "DeepSeek SSD tier: the namespace names the layout and another layout's ent
         defer cache.deinit();
         cache.step = first.len;
         try dsv41_prefix.markRows(&cache, mlx.gpuStream());
-        _ = try hc.commitWithState(&cache, first, false, 0, try cps.toOwnedSlice(testing.allocator), null, null);
+        _ = try hc.commitWithState(&cache, first, false, 0, try cps.toOwnedSlice(testing.allocator),  null);
         hc.flushPendingDisk(s);
         hc.disk.?.drainWriter();
     }
@@ -1739,7 +1739,7 @@ test "DeepSeek SSD tier: the namespace names the layout and another layout's ent
         defer cache.deinit();
         cache.step = first.len;
         try dsv41_prefix.markRows(&cache, mlx.gpuStream());
-        try testing.expectEqual(pc.CommitStatus{ .ok = first.len }, try hc.commitWithState(&cache, first, false, 0, try cps.toOwnedSlice(testing.allocator), null, null));
+        try testing.expectEqual(pc.CommitStatus{ .ok = first.len }, try hc.commitWithState(&cache, first, false, 0, try cps.toOwnedSlice(testing.allocator),  null));
         hc.flushPendingDisk(s);
         hc.disk.?.drainWriter();
         try testing.expectEqual(@as(u64, 0), hc.disk.?.writeErrors());
@@ -1774,7 +1774,7 @@ test "DeepSeek SSD tier: the namespace names the layout and another layout's ent
             defer cache.deinit();
             cache.step = first.len;
             try dsv41_prefix.markRows(&cache, mlx.gpuStream());
-            try testing.expectEqual(pc.CommitStatus{ .disk_only = first.len }, try hc.commitWithState(&cache, first, false, 0, try cps.toOwnedSlice(testing.allocator), null, null));
+            try testing.expectEqual(pc.CommitStatus{ .disk_only = first.len }, try hc.commitWithState(&cache, first, false, 0, try cps.toOwnedSlice(testing.allocator),  null));
             hc.flushPendingDisk(s);
             hc.disk.?.drainWriter();
             try testing.expectEqual(@as(u64, 0), hc.disk.?.writeErrors());
@@ -2000,10 +2000,10 @@ test "DeepSeek joined rows: each request's points reach the SSD tier and none st
 
     // Each request's end commits its own rows over the points it handed the tier.
     try dsv41_prefix.markRows(&cache_a, s);
-    try testing.expectEqual(pc.CommitStatus{ .disk_only = point }, try hc.commitWithState(&cache_a, &tokens_a, false, 0, try cps_a.toOwnedSlice(a), null, null));
+    try testing.expectEqual(pc.CommitStatus{ .disk_only = point }, try hc.commitWithState(&cache_a, &tokens_a, false, 0, try cps_a.toOwnedSlice(a),  null));
     cache_b.step = len;
     try dsv41_prefix.markRows(&cache_b, s);
-    try testing.expectEqual(pc.CommitStatus{ .disk_only = len }, try hc.commitWithState(&cache_b, turn_b, false, 0, try cps_b.toOwnedSlice(a), null, null));
+    try testing.expectEqual(pc.CommitStatus{ .disk_only = len }, try hc.commitWithState(&cache_b, turn_b, false, 0, try cps_b.toOwnedSlice(a),  null));
     hc.flushPendingDisk(s);
     hc.disk.?.drainWriter();
     try testing.expectEqual(@as(u64, 0), hc.disk.?.writeErrors());
@@ -2247,7 +2247,7 @@ test "DeepSeek seats: a conversation that only shares a prefix with a parked one
     var want = try SeatTurn.run(&net, &hc, &ra, &a_buf, &.{ 512, 1024 }, &reply, &tokens);
     defer want.deinit(a);
     ra.reset();
-    const rec = &hc.arch.dsv41.recs[0];
+    const rec = &dsv41_prefix.lives(&hc).recs[0];
     try testing.expectEqual(@as(?usize, 1024), rec.pointBelow(len));
 
     // Another conversation under the same first 600 tokens: A's state could serve it to 512, and it is not A's.
@@ -2306,7 +2306,7 @@ test "DeepSeek joined rows: a request that restored from a stored entry links th
         defer cache.deinit();
         cache.step = first.len;
         try dsv41_prefix.markRows(&cache, s);
-        _ = try hc.commitWithState(&cache, first, false, 0, try cps.toOwnedSlice(a), null, null);
+        _ = try hc.commitWithState(&cache, first, false, 0, try cps.toOwnedSlice(a),  null);
         hc.flushPendingDisk(s);
         hc.disk.?.drainWriter();
     }
@@ -2584,7 +2584,7 @@ test "DeepSeek seats: a short turn restored from a shared SSD system prompt does
             var off: usize = 0;
             const res = try dsv41_prefix.lookupAndRestoreDsv41(&hc, &target, &off, net.m, s, &prompt_b, false, 0, null, &.{}, 9, false);
             try testing.expectEqual(@as(usize, 512), res.matched);
-            try testing.expectEqual(@as(usize, 512), hc.arch.dsv41.recs[0].base);
+            try testing.expectEqual(@as(usize, 512), dsv41_prefix.lives(&hc).recs[0].base);
             _ = mlx.mlx_array_free(try dsv41_model.extend(net.m, b_full[512..], .last));
             want_tip = try dsv41_prefix.capture(a, net.m, b_full.len);
             try testing.expect(try dsv41_prefix.keepEndPointDsv41(&hc, net.m, b_full.len, null));
@@ -2593,7 +2593,7 @@ test "DeepSeek seats: a short turn restored from a shared SSD system prompt does
         rb.reset();
     }
     defer want_tip.deinit(a);
-    const rec0 = &hc.arch.dsv41.recs[0];
+    const rec0 = &dsv41_prefix.lives(&hc).recs[0];
     try testing.expectEqual(@as(usize, 512), rec0.base);
     try testing.expectEqual(@as(?usize, null), rec0.pointBelow(turn_len));
     try testing.expect(rec0.unflushed(&hc.disk.?));
@@ -2684,18 +2684,19 @@ test "DeepSeek seats: a cancelled or failed take before publishLive leaves survi
     }
     var slot = scheduler.Slot.initForTest(io, a, &lm);
     slot.bindCtxForTest();
-    slot.request = sched.NativeRequest.of(.dsv41, .{});
+    slot.request = try sched.NativeRequest.create(.dsv41, a, dsv41_model.Request{});
     defer if (slot.request) |*sr| sr.deinit();
-    const rb = slot.request.?.as(.dsv41).?;
+    const rb = slot.request.?.as(.dsv41, dsv41_model.Request).?;
 
     dsv41_prefix.seatRequest(&lm.prefix_cache.?, net.m, rb, &b_buf, false, .{}, 0);
     try testing.expectEqual(@as(?u8, 0), rb.seat);
-    dsv41_sched.parkState(&slot);
+    var slot_view = sched.slotView(&slot, 0);
+    dsv41_sched.parkState(&slot_view);
     rb.reset();
 
     try testing.expectEqual(turn_before, net.m.seats[0].turn);
     try testing.expectEqual(tok_a.len, net.m.seats[0].req.state.?.n);
-    try testing.expect(lm.prefix_cache.?.arch.dsv41.recs[0].ready);
+    try testing.expect(dsv41_prefix.lives(&lm.prefix_cache.?).recs[0].ready);
 }
 
 test "dsv41 snapshotBackoff preserves TP1 default backoff and uses completion_backoff (1) when TP is active" {
@@ -2741,18 +2742,16 @@ test "Sushi transfer capture and attach install the parked Cooler KV and release
     const migration = @import("dsv41_transfer.zig");
     const fixture = try dsv41_model_test.fixtureDir();
     try mlx.requireGpu();
-    const was = mlx.engine.enabled;
-    mlx.engine.enabled = true;
-    defer @import("../test_support.zig").restoreEngine(was);
     const s = mlx.engine.stream();
     const entered = mlx.engine.enter(s);
     defer entered.end();
-    const m = try dsv41_model_test.tinyModel(fixture, .{ .on_engine = true, .dspark = false }, s);
+    const m = try dsv41_model_test.tinyModel(fixture, .{ .dspark = false }, s);
     defer m.deinit();
+    const arch_sched = @import("../arch/sched.zig");
     var trunk: trunk_mod.Trunk = undefined;
     trunk.arch_state = .{};
-    trunk.arch_state.dsv41.model = m;
-    var cfg: model_mod.ModelConfig = .{ .model_type = "deepseek_v41", .dsv41 = m.cfg, .max_position_embeddings = 128, .config_sha256 = @splat(2), .cache_identity = .{ .pack_identity = @splat(2), .settings_key = @splat(4) } };
+    @import("dsv41_state.zig").of(&trunk).model = m;
+    var cfg: model_mod.ModelConfig = (model_mod.ModelConfig{ .model_type = "deepseek_v41", .max_position_embeddings = 128, .config_sha256 = @splat(2), .cache_identity = .{ .pack_identity = @splat(2), .settings_key = @splat(4) } }).withOwnConfig(m.cfg);
     var lm: @import("../model_registry.zig").LoadedModel = undefined;
     lm.config = &cfg;
     lm.handle = @import("../arch/handle.zig").fixtureHandle(&trunk);
@@ -2767,9 +2766,10 @@ test "Sushi transfer capture and attach install the parked Cooler KV and release
     try live.publish(testing.allocator, m, &ids, false, 0, null);
     std.crypto.hash.sha2.Sha256.hash("source", &live.session_tag, .{});
     const Counter = struct {
-        fn acquire(ctx: *anyopaque, n: u64) !void {
+        fn acquire(ctx: *anyopaque, n: u64) @import("../err_name.zig").Result(void) {
             const held: *u64 = @ptrCast(@alignCast(ctx));
             held.* += n;
+            return .of({});
         }
         fn release(ctx: *anyopaque, n: u64) void {
             const held: *u64 = @ptrCast(@alignCast(ctx));
@@ -2779,7 +2779,7 @@ test "Sushi transfer capture and attach install the parked Cooler KV and release
     var held: u64 = 0;
     const budget: transfer.Budget = .{ .ctx = &held, .acquire = Counter.acquire, .relinquish = Counter.release };
     {
-        const snap = try migration.capture(&lm, testing.allocator, "source", budget);
+        const snap = try migration.capture(arch_sched.loadedView(&lm), testing.allocator, "source", budget);
         defer snap.lease.release();
         defer testing.allocator.free(snap.payload);
         defer testing.allocator.free(snap.ids);
@@ -2788,12 +2788,12 @@ test "Sushi transfer capture and attach install the parked Cooler KV and release
         const view = try transfer.decode(wire, cfg.cache_identity.?);
         live.clear(testing.allocator);
         dsv41_model.resetState(m);
-        try migration.attach(&lm, "destination", view, budget, null);
+        try migration.attach(arch_sched.loadedView(&lm), "destination", view, budget, null);
         try testing.expectEqual(ids.len, m.dec_state.?.n);
         try testing.expectEqualSlices(u32, &ids, live.tokens);
         const point = (try live.pick(m, &.{ 1, 2, 1, 3 }, false, 4)) orelse return error.ImportedPrefixMiss;
         try testing.expectEqual(ids.len, live.points.items[point].pos);
-        const again = try migration.capture(&lm, testing.allocator, "destination", budget);
+        const again = try migration.capture(arch_sched.loadedView(&lm), testing.allocator, "destination", budget);
         defer again.lease.release();
         defer testing.allocator.free(again.payload);
         defer testing.allocator.free(again.ids);
@@ -2815,10 +2815,11 @@ test "Sushi transfer capture and attach preserve media identity and chain across
     defer entered.end();
     const m = try dsv41_model_test.tinyModel(fixture, .{ .on_engine = true, .dspark = false }, s);
     defer m.deinit();
+    const arch_sched = @import("../arch/sched.zig");
     var trunk: trunk_mod.Trunk = undefined;
     trunk.arch_state = .{};
-    trunk.arch_state.dsv41.model = m;
-    var cfg: model_mod.ModelConfig = .{ .model_type = "deepseek_v41", .dsv41 = m.cfg, .max_position_embeddings = 128, .config_sha256 = @splat(2), .cache_identity = .{ .pack_identity = @splat(2), .settings_key = @splat(4) } };
+    @import("dsv41_state.zig").of(&trunk).model = m;
+    var cfg: model_mod.ModelConfig = (model_mod.ModelConfig{ .model_type = "deepseek_v41", .max_position_embeddings = 128, .config_sha256 = @splat(2), .cache_identity = .{ .pack_identity = @splat(2), .settings_key = @splat(4) } }).withOwnConfig(m.cfg);
     var lm: @import("../model_registry.zig").LoadedModel = undefined;
     lm.config = &cfg;
     lm.handle = @import("../arch/handle.zig").fixtureHandle(&trunk);
@@ -2837,9 +2838,10 @@ test "Sushi transfer capture and attach preserve media identity and chain across
     try live.publishWithChain(testing.allocator, m, &ids, true, chain[1].key, 1, &chain);
     std.crypto.hash.sha2.Sha256.hash("source-media", &live.session_tag, .{});
     const Counter = struct {
-        fn acquire(ctx: *anyopaque, n: u64) !void {
+        fn acquire(ctx: *anyopaque, n: u64) @import("../err_name.zig").Result(void) {
             const held: *u64 = @ptrCast(@alignCast(ctx));
             held.* += n;
+            return .of({});
         }
         fn release(ctx: *anyopaque, n: u64) void {
             const held: *u64 = @ptrCast(@alignCast(ctx));
@@ -2849,7 +2851,7 @@ test "Sushi transfer capture and attach preserve media identity and chain across
     var held: u64 = 0;
     const budget: transfer.Budget = .{ .ctx = &held, .acquire = Counter.acquire, .relinquish = Counter.release };
     {
-        const snap = try migration.capture(&lm, testing.allocator, "source-media", budget);
+        const snap = try migration.capture(arch_sched.loadedView(&lm), testing.allocator, "source-media", budget);
         defer snap.lease.release();
         defer testing.allocator.free(snap.payload);
         defer testing.allocator.free(snap.ids);
@@ -2858,7 +2860,7 @@ test "Sushi transfer capture and attach preserve media identity and chain across
         const view = try transfer.decode(wire, cfg.cache_identity.?);
         live.clear(testing.allocator);
         dsv41_model.resetState(m);
-        try migration.attach(&lm, "destination-media", view, budget, null);
+        try migration.attach(arch_sched.loadedView(&lm), "destination-media", view, budget, null);
         try testing.expectEqual(ids.len, m.dec_state.?.n);
         try testing.expectEqualSlices(u32, &ids, live.tokens);
         try testing.expectEqual(chain[1].key, live.vision_key);
@@ -2886,7 +2888,7 @@ test "Sushi transfer capture and attach preserve media identity and chain across
         };
         const alt_rule: pc.MediaRule = .{ .vision_key = alt_chain[1].key, .media_start = 1, .chain = &alt_chain };
         try testing.expectEqual(@as(?usize, null), try live.pick(m, &follow_ids, true, alt_rule.limits().ceilingFor(live.vision_key, live.media_start)));
-        const again = try migration.capture(&lm, testing.allocator, "destination-media", budget);
+        const again = try migration.capture(arch_sched.loadedView(&lm), testing.allocator, "destination-media", budget);
         defer again.lease.release();
         defer testing.allocator.free(again.payload);
         defer testing.allocator.free(again.ids);
@@ -2900,20 +2902,17 @@ test "Sushi parkExportsForUnload archives multi-seat Cooler sessions on evicting
     const scheduler_mod = @import("../scheduler.zig");
     const fixture = try dsv41_model_test.fixtureDir();
     try mlx.requireGpu();
-    const was = mlx.engine.enabled;
-    mlx.engine.enabled = true;
-    defer @import("../test_support.zig").restoreEngine(was);
     const s = mlx.engine.stream();
     const entered = mlx.engine.enter(s);
     defer entered.end();
-    const m = try dsv41_model_test.tinyModel(fixture, .{ .on_engine = true, .dspark = false }, s);
+    const m = try dsv41_model_test.tinyModel(fixture, .{ .dspark = false }, s);
     defer m.deinit();
     m.serves_rows = true;
     try dsv41_model.setSeats(m, 2);
     var trunk: trunk_mod.Trunk = undefined;
     trunk.arch_state = .{};
-    trunk.arch_state.dsv41.model = m;
-    var cfg: model_mod.ModelConfig = .{ .model_type = "deepseek_v41", .dsv41 = m.cfg, .max_position_embeddings = 128, .config_sha256 = @splat(2), .cache_identity = .{ .pack_identity = @splat(2), .settings_key = @splat(4) } };
+    @import("dsv41_state.zig").of(&trunk).model = m;
+    var cfg: model_mod.ModelConfig = (model_mod.ModelConfig{ .model_type = "deepseek_v41", .max_position_embeddings = 128, .config_sha256 = @splat(2), .cache_identity = .{ .pack_identity = @splat(2), .settings_key = @splat(4) } }).withOwnConfig(m.cfg);
 
     var sch = scheduler_mod.Scheduler.initForTest(testing.io, testing.allocator);
     sch.registry = try @import("../model_registry.zig").ModelRegistry.init(testing.allocator, testing.io, null, 2, 0, null);
@@ -2972,9 +2971,9 @@ test "Sushi parkExportsForUnload archives multi-seat Cooler sessions on evicting
     sch.registry.mutex.unlock(testing.io);
 
     const svc = adaptive.service(&rt);
-    try testing.expectEqualDeep(cfg.cache_identity.?, try svc.export_identity.?(svc.ctx));
+    try testing.expectEqualDeep(cfg.cache_identity.?, try svc.export_identity.?(svc.ctx).unwrap());
     for (sessions) |sess| {
-        const snap = try svc.export_session(svc.ctx, testing.allocator, sess.name, 5000);
+        const snap = try svc.export_session(svc.ctx, testing.allocator, sess.name, 5000).unwrap();
         defer {
             snap.lease.release();
             testing.allocator.free(snap.ids);
@@ -2988,7 +2987,7 @@ test "Sushi parkExportsForUnload archives multi-seat Cooler sessions on evicting
 test "issue 1198: attachPrefixCache on DeepSeek-V4.1 with kv_offload_active + disk + mem engages SSD-first and skips dead RAM snapshot tier" {
     const prefix_attach = @import("../model_load/prefix_attach.zig");
     const arch_config = @import("../arch/config.zig");
-    const own = try arch_config.releaseOwn("dsv41") orelse return error.SkipZigTest;
+    const own_box = try arch_config.releaseOwnBox("dsv41") orelse return error.SkipZigTest;
     // (a) --kv-offload on --prefix-cache-disk 100GB --prefix-cache-mem 2GB (exact issue #1198 flags):
     //     kvp_required is true, so snapshot RAM retention is disabled and SSD-first engages.
     {
@@ -2996,7 +2995,7 @@ test "issue 1198: attachPrefixCache on DeepSeek-V4.1 with kv_offload_active + di
         try f.init();
         defer f.deinit();
         f.config.model_type = "deepseek_v41";
-        f.config.dsv41 = own;
+        f.config.own_cfg = own_box;
         f.config.kv_offload_active = true;
         f.setPlan(true, 2 << 30, 100 << 30);
         var s = prefix_attach.AttachFixture.settings();
@@ -3020,7 +3019,7 @@ test "issue 1198: attachPrefixCache on DeepSeek-V4.1 with kv_offload_active + di
         try f.init();
         defer f.deinit();
         f.config.model_type = "deepseek_v41";
-        f.config.dsv41 = own;
+        f.config.own_cfg = own_box;
         f.config.kv_offload_active = false;
         f.setPlan(true, 2 << 30, 100 << 30);
         var s = prefix_attach.AttachFixture.settings();
@@ -3040,7 +3039,7 @@ test "issue 1198: attachPrefixCache on DeepSeek-V4.1 with kv_offload_active + di
         try f.init();
         defer f.deinit();
         f.config.model_type = "deepseek_v41";
-        f.config.dsv41 = own;
+        f.config.own_cfg = own_box;
         f.config.kv_offload_active = true;
         f.setPlan(true, 2 << 30, 0);
         var s = prefix_attach.AttachFixture.settings();

@@ -27,14 +27,17 @@ echo "=== /v1/responses Streaming Increment Test ==="
 echo "Server: $BASE ($SUSHI_ARCH)"
 echo ""
 
-# GLM cannot turn thinking off (low is its cheapest word), so it gets low and room for the thought.
-if [ "$SUSHI_ARCH" = glm5_next ]; then
-    EFFORT=low
-    EXTRA=4096
-else
-    EFFORT=none
-    EXTRA=0
-fi
+# Arches that cannot turn thinking off use low effort and room for the thought.
+case "$SUSHI_ARCH" in
+    step5_vl | mistral5)
+        EFFORT=low
+        EXTRA=4096
+        ;;
+    *)
+        EFFORT=none
+        EXTRA=0
+        ;;
+esac
 
 # rbody <json>: "@N" becomes the attach nonce (every prompt starts with it), and the body gets the arch's cheap
 # reasoning effort plus its token headroom unless it names its own.

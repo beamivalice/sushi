@@ -2,13 +2,14 @@ const std = @import("std");
 const builtin = @import("builtin");
 const convert = @import("convert.zig");
 const metal_ctx = @import("../core/metal_ctx.zig");
-const metal_ops = @import("../codecs/metal_ops.zig");
-const metal_search = @import("../codecs/metal_search.zig");
+const codecs_call = @import("../codecs/call.zig");
+const metal_ops = codecs_call.metal_ops;
+const metal_search = codecs_call.metal_search;
 const source = @import("../core/source.zig");
 const stages_mod = @import("../core/stages.zig");
 
 const metal = metal_ctx.metal;
-const blas = @import("../codecs/gptq.zig");
+const blas = codecs_call.gptq;
 const expectError = @import("../core/test_expect.zig").expectError;
 const row_major = 101;
 const lower = 122;
@@ -179,7 +180,7 @@ pub const RowsHessians = struct {
     starts: []usize,
     order: []i32,
     /// The checkpoint the source experts come from, and its SwiGLU clamp (0 = none): gate capped at the limit,
-    /// up clipped to +-limit (`post_silu_clamp` caps `silu(gate)` for Step-5; false caps `gate` pre-SiLU for DSV41/Hy4).
+    /// up clipped to +-limit (`post_silu_clamp` caps `silu(gate)` for Step-5; false caps `gate` pre-SiLU for DSV41).
     arch: source.Arch = .qwen4_exp,
     limit: f32 = 0,
     post_silu_clamp: bool = false,
@@ -860,7 +861,7 @@ pub const RowsHessians = struct {
                 const a = rh.allocator;
                 const len = rh.geom.hidden * rh.geom.inter;
                 const bytes = switch (rh.arch) {
-                    .deepseek_v41, .mimo_v2 => len / 2 + len / 32,
+                    .deepseek_v41 => len / 2 + len / 32,
                     else => len * @sizeOf(u16),
                 };
                 var local = ReaderSlot{};

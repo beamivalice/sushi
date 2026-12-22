@@ -99,8 +99,7 @@ pub fn armThinkBound(
     return thinkBoundWithBudget(allocator, model_loaded, chat_config, tok, prompt_ids, enable_thinking, @intCast(budget), true);
 }
 
-/// The bound a loop convicted inside a thought closes it with, built when the loop is
-/// convicted: a request carrying a `think_bound` from the start is refused DFlash2.
+/// The bound a loop convicted inside a thought closes it with, built when the loop is convicted.
 pub fn loopCloseBound(
     allocator: std.mem.Allocator,
     model_loaded: bool,
@@ -536,7 +535,6 @@ test "a budget-closed thought commits the separator its template writes before a
     const Case = struct { tpl: ?[]const u8, sep: []const u8 };
     for ([_]Case{
         .{ .tpl = arch_fx.qwen_template, .sep = "\n\n" },
-        .{ .tpl = arch_fx.glm_template, .sep = "" },
     }) |c| {
         var cc = chat_mod.ChatConfig{ .chat_template = c.tpl orelse continue, .bos_token = null, .eos_token = null, .add_bos_token = false, .allocator = a };
         try cc.compile();
@@ -564,16 +562,6 @@ test "a reasoning budget closes a thought with the :opensource closer token the 
     const bridge = try tok.encode(a, think_tags.BARE_THINK_CLOSER);
     defer a.free(bridge);
     try std.testing.expectEqualSlices(u32, &.{closer_id}, bridge);
-
-    var cc = chat_mod.ChatConfig{ .chat_template = @import("hy4flash/hy4_chat.zig").release_template, .bos_token = null, .eos_token = null, .add_bos_token = false, .allocator = a, .model_type = "hy_v4_flash" };
-    try cc.compile();
-    defer cc.dropCompiled();
-    const forced = (try thinkBoundForced(a, &tok, &cc, closer_id)) orelse return error.BudgetIsDeliveryCapOnly;
-    defer a.free(forced);
-    const early = try tok.encode(a, THINK_BOUND_EARLY_STOP);
-    defer a.free(early);
-    try std.testing.expectEqualSlices(u32, early, forced[0..early.len]);
-    try std.testing.expectEqualSlices(u32, &.{closer_id}, forced[early.len..]);
 }
 
 test "chat completions: a forced tool_choice is committed at the answer boundary on every family" {
@@ -600,7 +588,20 @@ fn expectForcedCallAfterNewlineName(tool_choice_json: []const u8, wanted_tail: [
     const choice = tool_calls_mod.parseToolChoice(parsed_choice.value);
     const instruction = try choice.instruction(a);
     defer if (instruction) |i| a.free(i);
-    var config = chat_mod.ChatConfig{ .chat_template = @embedFile("fixtures/glm_newline_call_chat_template.jinja"), .bos_token = null, .eos_token = null, .add_bos_token = false, .allocator = a };
+    const newline_call_tpl =
+        \\{%- if tools -%}<|system|>{{ tools | tojson }}{%- endif -%}
+        \\{%- for m in messages -%}
+        \\{%- if m.role == 'user' -%}<|user|>{{ m.content }}
+        \\{%- elif m.role == 'tool' -%}<|observation|>{{ m.content }}
+        \\{%- elif m.role == 'assistant' -%}<|assistant|>
+        \\{%- if m.reasoning_content is string -%}<think>{{ m.reasoning_content }}</think>{%- else -%}<think></think>{%- endif -%}
+        \\{%- if m.content -%}{{ m.content }}{%- endif -%}
+        \\{%- if m.tool_calls -%}{%- for call in m.tool_calls -%}{%- set tc = call.function if call.function else call -%}
+        \\{{- '<tool_call>' ~ tc.name ~ '\n' -}}{%- for k, v in tc.arguments.items() -%}<arg_key>{{ k }}</arg_key>{{ '\n' }}<arg_value>{{ v }}</arg_value>{{ '\n' }}{%- endfor -%}</tool_call>{%- endfor -%}{%- endif -%}
+        \\{%- endif -%}{%- endfor -%}
+        \\{%- if add_generation_prompt -%}<|assistant|><think>{%- endif -%}
+    ;
+    var config = chat_mod.ChatConfig{ .chat_template = newline_call_tpl, .bos_token = null, .eos_token = null, .add_bos_token = false, .allocator = a };
     try config.compile();
     defer config.dropCompiled();
     const messages = [_]chat_mod.Message{.{ .role = "user", .content = "What time is it?" }};
@@ -694,8 +695,6 @@ test "tool_choice none resolves each family's one-token call opener, and nothing
     defer deinitTestTokenizer(&split);
     for ([_][]const u8{
         @embedFile("fixtures/qwen38_flash_next_chat_template.jinja"),
-        @embedFile("fixtures/mimo_v26_chat_template.jinja"),
-        @embedFile("fixtures/glm53_chat_template.jinja"),
     }) |tpl| {
         var config = chat_mod.ChatConfig{ .chat_template = tpl, .bos_token = null, .eos_token = "<|im_end|>", .add_bos_token = false, .allocator = a };
         try config.compile();

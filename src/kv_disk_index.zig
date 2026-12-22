@@ -5,6 +5,7 @@
 //! `kv_disk_persist.zig`, `mlx.zig`, `trunk.zig`, or `arch/prefix.zig`.
 
 const std = @import("std");
+const shared_cell = @import("shared_cell.zig");
 const builtin = @import("builtin");
 const cache_stats = @import("cache_stats.zig");
 const io_util = @import("io_util.zig");
@@ -32,11 +33,11 @@ pub const BUDGET_PROBE_TTL_MS: i64 = 30 * 1000;
 pub const BUDGET_PROBE_NEAR_CAP_BYTES: u64 = 2 * 1024 * 1024 * 1024;
 pub const metaVersionFor = disk_format.metaVersionFor;
 
-var cut_write_failures: std.atomic.Value(u64) = .init(0);
+pub const cut_write_failures_cell = shared_cell.Shared(std.atomic.Value(u64), "kv_disk_index_cut_write_failures", .init(0));
 
 /// Number of `cutEntryTo` persistence failures (`tokens.bin` or `meta.json`) that triggered entry removal.
 pub fn cutWriteFailures() u64 {
-    return cut_write_failures.load(.monotonic);
+    return cut_write_failures_cell.get().load(.monotonic);
 }
 
 /// Rate-limit failure warnings: log on the first failure, powers of two up to 1024, then every 1024th.
@@ -1320,7 +1321,6 @@ pub fn loadEntryAt(allocator: std.mem.Allocator, fs: *const kv_disk_fs.Fs, root:
     // salvage), but a bad spec drops only the SPEC — a restore then
     // starts blind, which is today's v2/v3 behavior anyway.
     var spec_bytes: u64 = 0;
-    var spec_dflash: ?SpecMeta = null;
     var spec_mtp: ?SpecMeta = null;
     var spec_segs: []SideSeg = &.{};
     var spec_segs_inherited: u32 = 0;
@@ -1351,9 +1351,8 @@ pub fn loadEntryAt(allocator: std.mem.Allocator, fs: *const kv_disk_fs.Fs, root:
             total += seg_total;
             break :parse_spec;
         }
-        spec_dflash = sc.dflash;
         spec_mtp = sc.mtp;
-        if (spec_dflash == null and spec_mtp == null) {
+        if (spec_mtp == null) {
             allocator.free(spec_segs);
             spec_segs = &.{};
             spec_segs_inherited = 0;
@@ -1401,7 +1400,6 @@ pub fn loadEntryAt(allocator: std.mem.Allocator, fs: *const kv_disk_fs.Fs, root:
             .ssm_positions = ssm_positions,
             .ssm_bytes = ssm_bytes,
             .spec_bytes = spec_bytes,
-            .spec_dflash = spec_dflash,
             .spec_mtp = spec_mtp,
             .spec_segs = spec_segs,
             .spec_segs_inherited = spec_segs_inherited,
@@ -1532,7 +1530,7 @@ pub fn Ops(comptime DiskTier: type) type {
         }
 
         pub fn dropPlainRecords(self: *DiskTier) void {
-            dropPlainRecordsAt(self.io, self.allocator, self.root);
+            dropPlainRecordsAt(io_util.local(self.io), self.allocator, self.root);
         }
 
         /// Attribute the writer's failed blobs to the entries that staged them and poison those
@@ -1545,14 +1543,14 @@ pub fn Ops(comptime DiskTier: type) type {
                 self.allocator.free(fails);
             }
             var poisoned: usize = 0;
-            for (fails) |f| {
+            for (fails) |*f| {
                 const id = entryIdFromPath(self, f.path) orelse {
-                    poisoned += poisonAll(self, f.err_name);
+                    poisoned += poisonAll(self, f.errName());
                     continue;
                 };
                 for (self.entries.items) |*e| {
                     if (e.id != id or e.poisoned) continue;
-                    poisonEntry(self, e, f.err_name);
+                    poisonEntry(self, e, f.errName());
                     poisoned += 1;
                 }
             }
@@ -1649,7 +1647,7 @@ pub fn Ops(comptime DiskTier: type) type {
                 if (self.budget_deferred and self.max_bytes != 0 and budgetBytes(self) > self.max_bytes) enforceBudget(self);
                 return;
             };
-            self.budget_probe_ms = io_util.nowMsMonotonic(self.io);
+            self.budget_probe_ms = io_util.nowMsMonotonic(io_util.local(self.io));
             self.budget_probe_cap = self.operator_cap;
             self.budget_probe_fn = self.space_probe;
             // The tier's own bytes are in the volume's `used`: what it may hold is what is free plus what it holds.
@@ -1675,7 +1673,7 @@ pub fn Ops(comptime DiskTier: type) type {
         /// Returns true when a fresh probe ran, false when the cached budget was reused.
         pub fn refreshDiskBudgetIfDue(self: *DiskTier) bool {
             if (self.budget_probe_ms) |last_ms| {
-                const now_ms = io_util.nowMsMonotonic(self.io);
+                const now_ms = io_util.nowMsMonotonic(io_util.local(self.io));
                 if (!self.store_declined and
                     !self.budget_deferred and
                     self.max_bytes != 0 and
@@ -1698,7 +1696,7 @@ pub fn Ops(comptime DiskTier: type) type {
             if (!self.ssd_first) return;
             const base = self.base_dir orelse return;
             refreshDiskBudget(self);
-            disk_placement.sweepBase(self.allocator, self.io, base, self.root, self.max_bytes);
+            disk_placement.sweepBase(self.allocator, io_util.local(self.io), base, self.root, self.max_bytes);
         }
 
         // ── Page-offload sidecar (`<root>/kvp/`, see `kv_offload/store.zig`) ──
@@ -2146,7 +2144,7 @@ pub fn Ops(comptime DiskTier: type) type {
             // Cutting discards the sidecar, making a required-sidecar entry unusable.
             const target = (if (self.kvp_required) null else entryCutTarget(self, e)) orelse {
                 log.info("  [disk-cache] evicted the last entry (byte budget; {d:.1} MB; no restore point fits)\n", .{mib(self.total_bytes)});
-                cache_stats.process.recordEviction(.ssd, e.bytes);
+                cache_stats.shared().process.recordEviction(.ssd, e.bytes);
                 removeAt(self, 0);
                 self.budget_deferred = false;
                 return;
@@ -2158,7 +2156,7 @@ pub fn Ops(comptime DiskTier: type) type {
                 return;
             }
             log.info("  [disk-cache] evicted the last entry (byte budget; {d:.1} MB; the cut left it over)\n", .{mib(self.total_bytes)});
-            cache_stats.process.recordEviction(.ssd, self.entries.items[0].bytes);
+            cache_stats.shared().process.recordEviction(.ssd, self.entries.items[0].bytes);
             removeAt(self, 0);
             self.budget_deferred = false;
         }
@@ -2242,7 +2240,6 @@ pub fn Ops(comptime DiskTier: type) type {
             e.spec_segs = &.{};
             e.spec_segs_inherited = 0;
             e.spec_bytes = 0;
-            e.spec_dflash = null;
             e.spec_mtp = null;
             // Trim or invalidate QSA history past `p` so stale rows from the cut tail
             // can never survive on disk and corrupt a subsequent diverged continuation.
@@ -2297,7 +2294,7 @@ pub fn Ops(comptime DiskTier: type) type {
         }
 
         fn handleCutWriteFailure(self: *DiskTier, idx: usize, id: u64, file_name: []const u8, err: anyerror) void {
-            const n = cut_write_failures.fetchAdd(1, .monotonic) + 1;
+            const n = cut_write_failures_cell.get().fetchAdd(1, .monotonic) + 1;
             if (shouldWarnFailure(n)) {
                 log.warn("  [disk-cache] e{d}: writing cut {s} failed ({s}, failures={d}) — removing inconsistent entry\n", .{
                     id,
@@ -2402,7 +2399,7 @@ pub fn Ops(comptime DiskTier: type) type {
                 const idx = evictionVictim(self, held - self.max_bytes) orelse break;
                 const e = &self.entries.items[idx];
                 log.info("  [disk-cache] evicted e{d} (byte budget; {d:.1} MB of {d:.1} MB over)\n", .{ e.id, mib(diskBytesFreedAndLogicalAt(&self.fs, self.root, self.held.items, e).freed), mib(held - self.max_bytes) });
-                cache_stats.process.recordEviction(.ssd, e.bytes);
+                cache_stats.shared().process.recordEviction(.ssd, e.bytes);
                 bequeathPoint(self, idx);
                 removeAt(self, idx);
             }
@@ -3159,12 +3156,12 @@ test "selectStoreTarget skips extend_idx for pinned or base .kvp sidecars" {
         .kvp_bytes = 4096,
     });
     // Unpinned non-base entry may be extended.
-    const tgt_open = tier.selectStoreTarget(toks2, 6, false, .dense, .{ .key = 0, .start = null }, null, null, null, &.{});
+    const tgt_open = tier.selectStoreTarget(toks2, 6, false, .dense, .{ .key = 0, .start = null }, null, null, &.{});
     try t.expectEqual(@as(?usize, 0), tgt_open.extend_idx);
 
     // Pinned entry must NOT be extended in place.
     try tier.pinKvpEntry(1);
-    const tgt_pinned = tier.selectStoreTarget(toks2, 6, false, .dense, .{ .key = 0, .start = null }, null, null, null, &.{});
+    const tgt_pinned = tier.selectStoreTarget(toks2, 6, false, .dense, .{ .key = 0, .start = null }, null, null, &.{});
     try t.expectEqual(@as(?usize, null), tgt_pinned.extend_idx);
     tier.unpinKvpEntry(1);
 
@@ -3187,7 +3184,7 @@ test "selectStoreTarget skips extend_idx for pinned or base .kvp sidecars" {
             .kvp_base = 1,
         });
     }
-    const tgt_base = tier.selectStoreTarget(toks2, 6, false, .dense, .{ .key = 0, .start = null }, null, null, null, &.{});
+    const tgt_base = tier.selectStoreTarget(toks2, 6, false, .dense, .{ .key = 0, .start = null }, null, null, &.{});
     try t.expectEqual(@as(?usize, null), tgt_base.extend_idx);
 }
 
@@ -3215,12 +3212,12 @@ test "selectStoreTarget does not supersede kvp_required entry missing its .kvp s
         .last_used = 1,
         .kvp_bytes = 0,
     });
-    const tgt = tier.selectStoreTarget(toks, 4, false, .dense, .{ .key = 0, .start = null }, null, null, null, &.{});
+    const tgt = tier.selectStoreTarget(toks, 4, false, .dense, .{ .key = 0, .start = null }, null, null, &.{});
     try t.expect(!tgt.superseded);
     try t.expectEqual(@as(?usize, 0), tgt.ssm_only_idx);
 
     tier.entries.items[0].kvp_bytes = 4096;
-    const tgt_ok = tier.selectStoreTarget(toks, 4, false, .dense, .{ .key = 0, .start = null }, null, null, null, &.{});
+    const tgt_ok = tier.selectStoreTarget(toks, 4, false, .dense, .{ .key = 0, .start = null }, null, null, &.{});
     try t.expect(tgt_ok.superseded);
 }
 

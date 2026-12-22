@@ -28,8 +28,8 @@ trap 'rm -rf "$TMP"; [ -n "$SRV" ] && kill "$SRV" 2>/dev/null' EXIT
 mk() { mkdir -p "$TMP/$1"; printf '{"model_type":"%s"}' "$2" > "$TMP/$1/config.json"; head -c 4096 /dev/zero > "$TMP/$1/model.safetensors"; }
 mk a/org/alpha  qwen4_exp
 mk a/org/shared qwen4_exp
-mk b/org/beta   mimo_v2
-mk b/org/shared glm5_next   # same id as a/org/shared — first root must win
+mk b/org/beta   mistral5
+mk b/org/shared step5_vl    # same id as a/org/shared — first root must win
 mk c/org/gamma  deepseek_v41
 rc=0
 

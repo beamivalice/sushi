@@ -11,11 +11,9 @@
 #       at most the text before it (issue #47). Cache invariants only: nothing asks the model to read the picture.
 #   [3] after the restart the same text prompt restores from SSD with the warm reply's bytes (a restore at the same
 #       point is exact; a hybrid's restore is not bit-identical to a cold prefill, so the baseline is the warm
-#       reply); the restore shape line matches the arch (Qwen `ssm@`, MiMo `ring@`); the appended turn restores its
+#       reply); the restore shape line matches the arch (Qwen `ssm@`); the appended turn restores its
 #       own prompt; the media conversation restores past its image.
-#   [4] GLM (DFlash2 in the default boot): the assistant context restores beside the trunk (`dflash context
-#       restored`) and the per-draft rate stays within 5 points of the persist boot's.
-#   [5] qwen4 only: a restore wider than the fd limit (the restart boot runs under a lowered `ulimit -n`) succeeds,
+#   [4] qwen4 only: a restore wider than the fd limit (the restart boot runs under a lowered `ulimit -n`) succeeds,
 #       and an unreadable chunk falls back to a cold prefill that answers. On the content-addressed layer (`v/` under
 #       the root) the chunk is its blocks: the packs are corrupted while the server is down and a third boot, which
 #       hashes each block on its first read, must fall back the same way.
@@ -40,9 +38,8 @@ pass=0; fail=0
 check() { if [ "$2" = "$3" ]; then echo "  ok   $1"; pass=$((pass + 1)); else echo "  FAIL $1: got '$2' want '$3'"; fail=$((fail + 1)); fi; }
 ge() { [ "$1" -ge "$2" ] 2> /dev/null && echo 1 || echo 0; }
 
-# GLM's original template has no thinking-off mode, and MTP exists only on qwen4 and mimo2.
-case "$ARCH" in glm5_next) THINK='{"reasoning_effort":"low"}' ;; *) THINK='{"enable_thinking":false}' ;; esac
-case "$ARCH" in qwen4_exp | mimo_v2) THINK=$(jq -c '. + {enable_mtp:false}' <<< "$THINK") ;; esac
+case "$ARCH" in step5_vl | mistral5) THINK='{"reasoning_effort":"low"}' ;; *) THINK='{"enable_thinking":false}' ;; esac
+case "$ARCH" in qwen4_exp) THINK=$(jq -c '. + {enable_mtp:false}' <<< "$THINK") ;; esac
 FD_ARM=0
 [ "$ARCH" = qwen4_exp ] && FD_ARM=1
 # The fd arm's entry alone writes a ~100 MB SSM checkpoint per 1024 tokens, so its budget must not evict the others.
@@ -222,22 +219,11 @@ check "the same prompt restores (cached $CR of $PR)" "$(ge "$CR" $((P0 - SLACK))
 check "the restored reply is the warm reply, byte for byte" "$(cmp -s "$WORK/main.warm" "$WORK/main.restart" && echo 1 || echo 0)" "1"
 case "$ARCH" in
     qwen4_exp) check "the hybrid restore carries its SSM state" "$([ "$(blog | grep -cE '\[disk-cache\] restored .*\(ssm@[0-9]+\)')" -ge 1 ] && echo 1 || echo 0)" "1" ;;
-    mimo_v2) check "the sliding ring restores from its ring file" "$([ "$(blog | grep -cE '\[disk-cache\] restored .*ring@')" -ge 1 ] && echo 1 || echo 0)" "1" ;;
 esac
 read -r CE2 _ <<< "$(ask "$WORK/ext.json")"
 check "the appended turn restores its own prompt from SSD (cached $CE2 of $PE)" "$(ge "$CE2" $((PE - SLACK)))" "1"
 read -r RR2 _ <<< "$(ask "$WORK/m2.json")"
 check "media: the image prefix restores after the restart (cached $RR2)" "$(ge "$RR2" $((PAST_BAR + 1)))" "1"
-if [ "$ARCH" = glm5_next ] && grep -q 'dflash\] auto-detected assistant\|DFlash drafter ready' "$SUSHI_LOG"; then
-    check "the assistant context restored beside the trunk" "$([ "$(blog | grep -c 'dflash context restored')" -ge 1 ] && echo 1 || echo 0)" "1"
-    check "the per-draft rate stays within 5 points across the restart (${DF_COLD:-none} -> ${DF_HIT:-none})" \
-        "$(python3 -c "
-import sys
-try:
-    print(1 if abs(float(sys.argv[1]) - float(sys.argv[2])) <= 5.0 else 0)
-except ValueError:
-    print(0)" "${DF_COLD:-x}" "${DF_HIT:-x}")" "1"
-fi
 
 if [ "$FD_ARM" = 1 ]; then
     read -r CL _ <<< "$(ask "$WORK/long.json")"

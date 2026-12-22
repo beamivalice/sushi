@@ -462,7 +462,7 @@ pub fn parseToolCallsForRequest(
     const calls = try tool_schema.parseForRequest(allocator, body, tools_json, .{
         .reading = origin.reading,
         .allow_parallel = allow_parallel,
-        .autocorrect = server_state.g_tool_autocorrect,
+        .autocorrect = server_state.shared().g_tool_autocorrect,
         .dialect = origin.dialect,
     });
     errdefer if (calls) |cs| {
@@ -528,8 +528,8 @@ test "parseToolCallsForRequest: --no-tool-autocorrect leaves args verbatim" {
     const text = "<tool_call>\n<function=Edit>\n<parameter=replace_all>\nFalse\n</parameter>\n" ++
         "<parameter=file_path>\n/tmp/x\n</parameter>\n</function>\n</tool_call>";
 
-    server_state.g_tool_autocorrect = false;
-    defer server_state.g_tool_autocorrect = true; // restore the default for other tests
+    server_state.shared().g_tool_autocorrect = false;
+    defer server_state.shared().g_tool_autocorrect = true; // restore the default for other tests
     const calls = (try parseToolCallsForRequest(allocator, text, tools, true, .{ .reading = .text, .dialect = null })).?;
     defer {
         for (calls) |tc| {
@@ -867,9 +867,9 @@ test "repetition-loop cuts decline tool-call parsing" {
 
 const testing = std.testing;
 
-/// Hy4-Flash's wrapper around the calls its served model writes (GLM's `arg_key` calls inside it).
-const hy4_open = "<tool_calls:opensource>";
-const hy4_close = "</tool_calls:opensource>";
+/// Wrapper around `:opensource` `arg_key` tool calls.
+const opensource_open = "<tool_calls:opensource>";
+const opensource_close = "</tool_calls:opensource>";
 
 const test_tools =
     \\[{"type":"function","function":{"name":"get_weather","parameters":{"type":"object","properties":{"city":{"type":"string"}},"required":["city"]}}},
@@ -945,8 +945,8 @@ test "a call the model finished before a cut stays and the open one after it is 
         .{ .done = "<tool_call>\n<function=get_weather>\n<parameter=city>\nTokyo\n</parameter>\n</function>\n</tool_call>", .open = "<tool_call>\n<function=write_file>\n<parameter=path>\nnotes.md\n</parameter>\n<parameter=content>\nline one\n" },
         .{ .done = "<tool_call>get_weather<arg_key>city</arg_key><arg_value>Tokyo</arg_value></tool_call>", .open = "<tool_call>write_file<arg_key>path</arg_key><arg_value>notes.md</arg_value><arg_key>content</arg_key><arg_value>line one\n" },
         .{ .done = "<｜DSML｜tool_calls>\n<｜DSML｜invoke name=\"get_weather\">\n<｜DSML｜parameter name=\"city\" string=\"true\">Tokyo</｜DSML｜parameter>\n</｜DSML｜invoke>\n</｜DSML｜tool_calls>", .open = "<｜DSML｜tool_calls>\n<｜DSML｜invoke name=\"write_file\">\n<｜DSML｜parameter name=\"path\" string=\"true\">notes.md</｜DSML｜parameter>\n<｜DSML｜parameter name=\"content\" string=\"true\">line one\n" },
-        .{ .done = hy4_open ++ "<tool_call>get_weather<arg_key>city</arg_key><arg_value>Tokyo</arg_value></tool_call>", .open = "<tool_call>write_file<arg_key>path</arg_key><arg_value>notes.md</arg_value><arg_key>content</arg_key><arg_value>line one\n" },
-        .{ .done = hy4_open ++ "<tool_call:opensource>get_weather<arg_key:opensource>city</arg_key:opensource><arg_value:opensource>Tokyo</arg_value:opensource></tool_call:opensource>", .open = "<tool_call:opensource>write_file<arg_key:opensource>path</arg_key:opensource><arg_value:opensource>notes.md</arg_value:opensource><arg_key:opensource>content</arg_key:opensource><arg_value:opensource>line one\n" },
+        .{ .done = opensource_open ++ "<tool_call>get_weather<arg_key>city</arg_key><arg_value>Tokyo</arg_value></tool_call>", .open = "<tool_call>write_file<arg_key>path</arg_key><arg_value>notes.md</arg_value><arg_key>content</arg_key><arg_value>line one\n" },
+        .{ .done = opensource_open ++ "<tool_call:opensource>get_weather<arg_key:opensource>city</arg_key:opensource><arg_value:opensource>Tokyo</arg_value:opensource></tool_call:opensource>", .open = "<tool_call:opensource>write_file<arg_key:opensource>path</arg_key:opensource><arg_value:opensource>notes.md</arg_value:opensource><arg_key:opensource>content</arg_key:opensource><arg_value:opensource>line one\n" },
     };
     for (pairs) |p| {
         const text = try std.mem.concat(testing.allocator, u8, &.{ p.done, "\n", p.open });
@@ -1067,8 +1067,8 @@ test "an unfinished call of every dialect the parse chain reads is declined and 
         "<\u{ff5c}DSML\u{ff5c}invoke name=\"get_weather\">\n<\u{ff5c}DSML\u{ff5c}parameter name=\"city\" string=\"true\">Tok",
         "<tool name=\"get_weather\">{\"city\": \"Tokyo\"}",
         "<tool_request>{\"name\": \"get_weather\", \"arguments\": {\"city\": \"Tok",
-        hy4_open ++ "<tool_call>get_weather<arg_key>city</arg_key><arg_value>Tok",
-        hy4_open ++ "<tool_call:opensource>get_weather<arg_key:opensource>city</arg_key:opensource><arg_value:opensource>Tok",
+        opensource_open ++ "<tool_call>get_weather<arg_key>city</arg_key><arg_value>Tok",
+        opensource_open ++ "<tool_call:opensource>get_weather<arg_key:opensource>city</arg_key:opensource><arg_value:opensource>Tok",
     };
     const ask: Ask = .{ .reading = .text, .stops = &.{}, .normalize = true, .has_tools = true, .tools_json = tools, .allow_parallel = true, .dialect = null, .opens_think = false };
     for (open) |call| for ([_][]const u8{ "", "Let me check.\n" }) |lead| for ([_][]const u8{ "stop", "length" }) |finish| {
@@ -1140,8 +1140,8 @@ test "a closer spelled inside a parameter value does not close the call: the gen
         .{ .text = "<function=write_file>\n<parameter=path>\nnotes.md\n</parameter>\n<parameter=content>\nprint(\"</function>\")" },
         .{ .text = "<tool_call>\n{\"name\": \"write_file\", \"arguments\": {\"path\": \"notes.md\", \"content\": \"a </tool_call> b" },
         .{ .text = "<tool_call>write_file<arg_key>path</arg_key><arg_value>notes.md</arg_value><arg_key>content</arg_key><arg_value>a </tool_call> b" },
-        .{ .text = hy4_open ++ "<tool_call>write_file<arg_key>path</arg_key><arg_value>notes.md</arg_value><arg_key>content</arg_key><arg_value>a </tool_call> b" },
-        .{ .text = hy4_open ++ "<tool_call:opensource>write_file<arg_key:opensource>path</arg_key:opensource><arg_value:opensource>notes.md</arg_value:opensource><arg_key:opensource>content</arg_key:opensource><arg_value:opensource>a </tool_call:opensource> b" },
+        .{ .text = opensource_open ++ "<tool_call>write_file<arg_key>path</arg_key><arg_value>notes.md</arg_value><arg_key>content</arg_key><arg_value>a </tool_call> b" },
+        .{ .text = opensource_open ++ "<tool_call:opensource>write_file<arg_key:opensource>path</arg_key:opensource><arg_value:opensource>notes.md</arg_value:opensource><arg_key:opensource>content</arg_key:opensource><arg_value:opensource>a </tool_call:opensource> b" },
         .{ .text = "<\u{ff5c}DSML\u{ff5c}invoke name=\"write_file\">\n<\u{ff5c}DSML\u{ff5c}parameter name=\"content\" string=\"true\">a </\u{ff5c}DSML\u{ff5c}invoke> b" },
         .{ .text = "<invoke name=\"write_file\">\n<parameter name=\"path\">notes.md</parameter>\n<parameter name=\"content\">a </invoke> b" },
         // The attribute names the tool: a body cut inside its JSON is declined under that name.
@@ -1323,7 +1323,7 @@ test "r173-f-foreign-opener: served dialects: a finished call whose value spells
     const cases = [_]Case{
         .{ .dialect = .function_tag, .text = "<tool_call>\n<function=write_file>\n<parameter=path>\nparse.py\n</parameter>\n<parameter=content>\n" ++ value ++ "\n</parameter>\n</function>\n</tool_call>" },
         .{ .dialect = .arg_key, .text = "<tool_call>write_file<arg_key>path</arg_key><arg_value>parse.py</arg_value><arg_key>content</arg_key><arg_value>" ++ value ++ "</arg_value></tool_call>" },
-        .{ .dialect = .arg_key, .text = hy4_open ++ "<tool_call>write_file<arg_key>path</arg_key><arg_value>parse.py</arg_value><arg_key>content</arg_key><arg_value>" ++ value ++ "</arg_value></tool_call>" ++ hy4_close },
+        .{ .dialect = .arg_key, .text = opensource_open ++ "<tool_call>write_file<arg_key>path</arg_key><arg_value>parse.py</arg_value><arg_key>content</arg_key><arg_value>" ++ value ++ "</arg_value></tool_call>" ++ opensource_close },
         .{ .dialect = .dsml, .text = "<\u{ff5c}DSML\u{ff5c}tool_calls>\n<\u{ff5c}DSML\u{ff5c}invoke name=\"write_file\">\n<\u{ff5c}DSML\u{ff5c}parameter name=\"path\" string=\"true\">parse.py</\u{ff5c}DSML\u{ff5c}parameter>\n<\u{ff5c}DSML\u{ff5c}parameter name=\"content\" string=\"true\">x = 1\nif s.startswith(\"<tool_call>\"): pass</\u{ff5c}DSML\u{ff5c}parameter>\n</\u{ff5c}DSML\u{ff5c}invoke>\n</\u{ff5c}DSML\u{ff5c}tool_calls>" },
     };
     var bad: usize = 0;
@@ -1469,7 +1469,7 @@ test "r173-f-foreign-opener: a finished call whose value spells its own dialect'
         .{ .dialect = .function_tag, .text = "<tool_call>\n<function=write_file>\n<parameter=path>\na.md\n</parameter>\n<parameter=content>\nsee <tool_call> tag\n</parameter>\n</function>\n</tool_call>", .want = "see <tool_call> tag" },
         .{ .dialect = .function_tag, .text = "<tool_call>\n<function=write_file>\n<parameter=path>\na.md\n</parameter>\n<parameter=content>\nuse <function=x> then\n</parameter>\n</function>\n</tool_call>", .want = "use <function=x> then" },
         .{ .dialect = .arg_key, .text = "<tool_call>write_file<arg_key>path</arg_key><arg_value>a.md</arg_value><arg_key>content</arg_key><arg_value>see <tool_call> tag</arg_value></tool_call>", .want = "see <tool_call> tag" },
-        .{ .dialect = .arg_key, .text = hy4_open ++ "<tool_call>write_file<arg_key>path</arg_key><arg_value>a.md</arg_value><arg_key>content</arg_key><arg_value>see <tool_call> tag</arg_value></tool_call>" ++ hy4_close, .want = "see <tool_call> tag" },
+        .{ .dialect = .arg_key, .text = opensource_open ++ "<tool_call>write_file<arg_key>path</arg_key><arg_value>a.md</arg_value><arg_key>content</arg_key><arg_value>see <tool_call> tag</arg_value></tool_call>" ++ opensource_close, .want = "see <tool_call> tag" },
         .{ .dialect = .dsml, .text = "<\u{ff5c}DSML\u{ff5c}tool_calls>\n<\u{ff5c}DSML\u{ff5c}invoke name=\"write_file\">\n<\u{ff5c}DSML\u{ff5c}parameter name=\"path\" string=\"true\">a.md</\u{ff5c}DSML\u{ff5c}parameter>\n<\u{ff5c}DSML\u{ff5c}parameter name=\"content\" string=\"true\">see <\u{ff5c}DSML\u{ff5c}invoke name=\"y\"> tag</\u{ff5c}DSML\u{ff5c}parameter>\n</\u{ff5c}DSML\u{ff5c}invoke>\n</\u{ff5c}DSML\u{ff5c}tool_calls>", .want = "see <\u{ff5c}DSML\u{ff5c}invoke name=\"y\"> tag" },
     };
     var bad: usize = 0;
@@ -1519,7 +1519,7 @@ test "r173-f-foreign-opener: a finished arg_key call whose value spells a whole 
     const texts = [_][]const u8{
         "<tool_call>write_file<arg_key>path</arg_key><arg_value>a.md</arg_value><arg_key>content</arg_key><arg_value>wrap: <tool_call>x</tool_call> done</arg_value></tool_call>",
         "<tool_call>write_file<arg_key>path</arg_key><arg_value>a.md</arg_value><arg_key>content</arg_key><arg_value>end </tool_call> done</arg_value></tool_call>",
-        hy4_open ++ "<tool_call>write_file<arg_key>path</arg_key><arg_value>a.md</arg_value><arg_key>content</arg_key><arg_value>wrap: <tool_call>x</tool_call> done</arg_value></tool_call>" ++ hy4_close,
+        opensource_open ++ "<tool_call>write_file<arg_key>path</arg_key><arg_value>a.md</arg_value><arg_key>content</arg_key><arg_value>wrap: <tool_call>x</tool_call> done</arg_value></tool_call>" ++ opensource_close,
     };
     var bad: usize = 0;
     for (texts) |text| for ([_][]const u8{ "stop", "length" }) |finish| {
@@ -1620,8 +1620,8 @@ test "r173-f-foreign-opener: a declined call's markup never reaches content, str
         "<tool_request>{\"name\": \"get_weather\", \"arguments\": {\"city\": \"Tok",
         "<tool_call>\n<function=get_weather>\n<parameter=city>\nTok",
         "<tool_call>get_weather<arg_key>city</arg_key><arg_value>Tok",
-        hy4_open ++ "<tool_call>get_weather<arg_key>city</arg_key><arg_value>Tok",
-        hy4_open ++ "<tool_call:opensource>get_weather<arg_key:opensource>city</arg_key:opensource><arg_value:opensource>Tok",
+        opensource_open ++ "<tool_call>get_weather<arg_key>city</arg_key><arg_value>Tok",
+        opensource_open ++ "<tool_call:opensource>get_weather<arg_key:opensource>city</arg_key:opensource><arg_value:opensource>Tok",
     };
     var bad: usize = 0;
     for (open) |call| {
@@ -1654,8 +1654,8 @@ test "r173-f-foreign-opener: the preamble of a finished call holds no markup, in
         "<invoke name=\"get_weather\">\n<parameter name=\"city\">Tokyo</parameter>\n</invoke>",
         "<tool name=\"get_weather\">{\"city\": \"Tokyo\"}</tool>",
         "<tool_request>{\"name\": \"get_weather\", \"arguments\": {\"city\": \"Tokyo\"}}</tool_request>",
-        hy4_open ++ "<tool_call>get_weather<arg_key>city</arg_key><arg_value>Tokyo</arg_value></tool_call>" ++ hy4_close,
-        hy4_open ++ "<tool_call:opensource>get_weather<arg_key:opensource>city</arg_key:opensource><arg_value:opensource>Tokyo</arg_value:opensource></tool_call:opensource>" ++ hy4_close,
+        opensource_open ++ "<tool_call>get_weather<arg_key>city</arg_key><arg_value>Tokyo</arg_value></tool_call>" ++ opensource_close,
+        opensource_open ++ "<tool_call:opensource>get_weather<arg_key:opensource>city</arg_key:opensource><arg_value:opensource>Tokyo</arg_value:opensource></tool_call:opensource>" ++ opensource_close,
     };
     var bad: usize = 0;
     for (calls) |call| {
@@ -1727,10 +1727,10 @@ const settle_work_per_byte = 140;
 /// The reading work of one `settle` of `text`: every byte a reading search covered (`reply_tags.work`).
 fn settleWork(allocator: std.mem.Allocator, text: []const u8, finish: []const u8) !usize {
     const ask: Ask = .{ .reading = .text, .stops = &.{}, .normalize = true, .has_tools = true, .tools_json = test_tools, .allow_parallel = true, .dialect = null, .opens_think = false };
-    const before = reply_tags.work;
+    const before = reply_tags.workPtr().*;
     const s = try settle(allocator, .{ .text = text, .source = .whole, .finish_reason = finish, .finish_details = null }, ask);
     defer s.deinit(allocator);
-    return reply_tags.work - before;
+    return reply_tags.workPtr().* - before;
 }
 
 test "r173-f-settle-linear: settling k whole calls and a think tag reads the text a bounded number of times, however many calls" {
@@ -1775,7 +1775,7 @@ test "r173-f-cut-think-tag: a think tag inside a cut call's value is that call's
         "<tool_call>\n<function=write_file>\n<parameter=path>\nnotes.md\n</parameter>\n<parameter=content>\nuse </think> tags\nline one\n",
         "<tool_call>{\"name\": \"write_file\", \"arguments\": {\"path\": \"notes.md\", \"content\": \"use </think> tags, line",
         "<tool_call>write_file<arg_key>path</arg_key><arg_value>notes.md</arg_value><arg_key>content</arg_key><arg_value>use </think> tags\nline",
-        hy4_open ++ "<tool_call>write_file<arg_key>path</arg_key><arg_value>notes.md</arg_value><arg_key>content</arg_key><arg_value>use </think> tags\nline",
+        opensource_open ++ "<tool_call>write_file<arg_key>path</arg_key><arg_value>notes.md</arg_value><arg_key>content</arg_key><arg_value>use </think> tags\nline",
         "<" ++ dsml ++ "tool_calls>\n<" ++ dsml ++ "invoke name=\"write_file\">\n<" ++ dsml ++ "parameter name=\"path\" string=\"true\">notes.md</" ++ dsml ++ "parameter>\n<" ++ dsml ++ "parameter name=\"content\" string=\"true\">use </think> tags\nline",
         "<tool_call>{\"name\": \"write_file\", \"arguments\": {\"path\": \"notes.md\", \"content\": \"use <think>x</think> tags, line",
     };
@@ -1906,13 +1906,13 @@ test "a reply whose turn is probed for a sole thought writes its cut-markup note
     const tools = "[{\"type\":\"function\",\"function\":{\"name\":\"read_file\",\"parameters\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"}}}}}]";
     const text = "<think>look at the file</think><tool_call>{\"name\": \"read_file\", \"arguments\": {\"path\": \"a";
     const ask: Ask = .{ .reading = .text, .stops = &.{}, .normalize = true, .has_tools = true, .tools_json = tools, .allow_parallel = true, .dialect = null, .opens_think = false };
-    const before = tool_calls_mod.notes_written;
+    const before = tool_calls_mod.notesWritten();
     if (try soleThought(a, text, ask)) |thought| a.free(thought);
-    try std.testing.expectEqual(before, tool_calls_mod.notes_written);
+    try std.testing.expectEqual(before, tool_calls_mod.notesWritten());
     const settled = try settle(a, .{ .text = text, .source = .whole, .finish_reason = "stop", .finish_details = null }, ask);
     defer settled.deinit(a);
     try std.testing.expect(settled.reply == null and settled.declined != null);
-    try std.testing.expectEqual(before + 1, tool_calls_mod.notes_written);
+    try std.testing.expectEqual(before + 1, tool_calls_mod.notesWritten());
 }
 
 test "closed thought quoting an opener never fabricates or hides declined bare calls, logs no cut note, and keeps bare-JSON preamble clean" {
@@ -1970,10 +1970,10 @@ test "closed thought quoting an opener never fabricates or hides declined bare c
             defer a.free(text);
             const origin: Origin = .{ .reading = reading, .dialect = null, .opens_think = prompt_opened };
             try testing.expect((try unparsedOf(a, text, origin, &.{})) == null);
-            const before = tool_calls_mod.notes_written;
+            const before = tool_calls_mod.notesWritten();
             const calls = try parseToolCallsForRequest(a, text, tools, true, origin);
             try testing.expect(calls == null);
-            try testing.expectEqual(before, tool_calls_mod.notes_written);
+            try testing.expectEqual(before, tool_calls_mod.notesWritten());
         }
 
         // Real unparsed markup AFTER the closed thought still reports its exact byte offset in `text`.

@@ -5,6 +5,7 @@ const api = @import("../tensor/api.zig");
 const model_mod = @import("../model.zig");
 const Trunk = @import("../trunk.zig").Trunk;
 const contract_util = @import("../arch/contract_util.zig");
+const step5_state = @import("step5_state.zig");
 const step5_store = @import("step5_store.zig");
 
 pub const fixtures = [_][:0]const u8{"STEP5_BF16_TINY"};
@@ -31,13 +32,13 @@ pub fn prompt(a: std.mem.Allocator, dir: []const u8) ![]u32 {
 
 /// Counts model weights held outside an owned region: must be zero on a Cooler load.
 pub fn weightsOutsideRegions(xfm: *Trunk) !usize {
-    const w = xfm.arch_state.step5.weights orelse return error.Step5ModelMissing;
+    const w = step5_state.ofConst(xfm).weights orelse return error.Step5ModelMissing;
     return contract_util.weightsMapOutsideRegions(w);
 }
 
 /// Whether the load holds an MTP-3 drafter head.
 pub fn headLoaded(xfm: *Trunk) bool {
-    return xfm.arch_state.step5.drafter != null;
+    return step5_state.ofConst(xfm).drafter != null;
 }
 
 pub const specIsGreedy = contract_util.isExl3K4;
@@ -62,7 +63,7 @@ fn specRounds(
     sampling: @import("../sampler.zig").SamplingParams,
     diag: @import("../drafter_rows.zig").Diag,
 ) !std.ArrayList(u32) {
-    if (xfm.arch_state.step5.drafter == null) return error.SkipZigTest;
+    if (step5_state.ofConst(xfm).drafter == null) return error.SkipZigTest;
     return contract_util.collectSpecTokens(a, xfm, ids, n, sampling, .{ .drafter_enabled = true }, diag, @import("step5_drafter.zig").nextDrafterRound);
 }
 

@@ -10,6 +10,7 @@ const trunk_helpers_test = @import("../trunk_helpers_test.zig");
 const attn_kernels = @import("../attn_kernels.zig");
 const qwen4_qsa_select = @import("qwen4_qsa_select.zig");
 const qwen4_qsa_gather = @import("qwen4_qsa_gather.zig");
+const qwen4_state = @import("qwen4_state.zig");
 const std = @import("std");
 const device = @import("sushi_device");
 const mlx = @import("../mlx.zig");
@@ -705,7 +706,7 @@ pub fn qsaDecodeGatherAttn(
 
 pub var qsa_verify_gather_override: ?bool = null;
 
-/// Verify-width QSA gather (2 <= S < FUSED256_MIN_Q_LEN — an MTP/DFlash
+/// Verify-width QSA gather (2 <= S < FUSED256_MIN_Q_LEN — an MTP verify pass).
 /// verify block): read the UNION of the S rows' selections + the union tail
 /// instead of the whole cache under a dense [S, kv] mask. With `--kv-quant 8`
 /// the dense mask arm also dequantizes the whole stored range per layer per
@@ -1002,7 +1003,7 @@ pub fn qsaVerifyGatherAttn(
     try mlx.check(mlx.mlx_where(&safe_b, valid_b, blocks, sink_arr, s));
     var falses = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(falses);
-    try mlx.check(if (mlx.engine.isStream(s)) mlx.engine.zerosOnGpu(&falses, &[_]c_int{ 1, seq_len, sel_w }, .bool_) else mlx.mlx_zeros(&falses, &[_]c_int{ 1, seq_len, sel_w }, 3, .bool_, s));
+    try mlx.check(mlx.engine.zerosOnGpu(&falses, &[_]c_int{ 1, seq_len, sel_w }, .bool_));
     const true_v = try mlx.newBool(true);
     defer _ = mlx.mlx_array_free(true_v);
     var sel3 = mlx.mlx_array_new();
@@ -1222,7 +1223,7 @@ pub fn qsaMaskFromBlocks(s: mlx.mlx_stream, blocks: mlx.mlx_array, kv: c_int, ra
     try mlx.check(mlx.mlx_where(&safe, valid, blocks, nb_i, s));
     var falses = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(falses);
-    try mlx.check(if (mlx.engine.isStream(s)) mlx.engine.zerosOnGpu(&falses, &[_]c_int{ batch, seq_len, nb + 1 }, .bool_) else mlx.mlx_zeros(&falses, &[_]c_int{ batch, seq_len, nb + 1 }, 3, .bool_, s));
+    try mlx.check(mlx.engine.zerosOnGpu(&falses, &[_]c_int{ batch, seq_len, nb + 1 }, .bool_));
     const true_v = try mlx.newBool(true);
     defer _ = mlx.mlx_array_free(true_v);
     var put = mlx.mlx_array_new();
@@ -1261,7 +1262,7 @@ pub fn qsaMaskFromBlockSel(s: mlx.mlx_stream, blk_sel: mlx.mlx_array, offset: c_
     if (pad > 0) {
         var zeros_pad = mlx.mlx_array_new();
         defer _ = mlx.mlx_array_free(zeros_pad);
-        try mlx.check(if (mlx.engine.isStream(s)) mlx.engine.zerosOnGpu(&zeros_pad, &[_]c_int{ batch, seq_len, pad }, .bool_) else mlx.mlx_zeros(&zeros_pad, &[_]c_int{ batch, seq_len, pad }, 3, .bool_, s));
+        try mlx.check(mlx.engine.zerosOnGpu(&zeros_pad, &[_]c_int{ batch, seq_len, pad }, .bool_));
         const parts = [_]mlx.mlx_array{ sel_tok, zeros_pad };
         const vec = mlx.mlx_vector_array_new_data(&parts, 2);
         defer _ = mlx.mlx_vector_array_free(vec);
@@ -1335,7 +1336,7 @@ pub fn qsaPackedGatherServes(seq_len: c_int, kv: c_int, kb: c_int, ratio: c_int)
 /// stacked-mask SDPA), so it counts once on each participating slot's own
 /// tally — a single shared counter would report the group as one request.
 pub fn noteQsaArmForSlots(slots: []const *ForwardCtx, arm: QsaArm) void {
-    for (slots) |slot_ctx| slot_ctx.arch_ctx.qwen4.qsa_arms.note(arm);
+    for (slots) |slot_ctx| qwen4_state.ctxOf(slot_ctx).qsa_arms.note(arm);
 }
 
 /// A crossing verify block must use each row's serial attention arm.
@@ -2524,9 +2525,6 @@ test "qsa batched slots verify qL=2..4: one slots launch is byte-identical to pe
 
 test "qsa batched slots Cooler parity, KVCache.updatePacked kv_cap, and sealed zero-late-pipelines across NSGT rungs" {
     try mlx.requireGpu();
-    const was_eng = mlx.engine.enabled;
-    mlx.engine.enabled = true;
-    defer @import("../test_support.zig").restoreEngine(was_eng);
     const s = mlx.gpuStream();
     const es = mlx.engine.stream();
     qsa_batched_slots_override = true;
@@ -2855,34 +2853,34 @@ test "qsa arm tally is owned by the request: two ForwardCtx owners never mix" {
 
     // A serves a decode-width gather and a prefill-width gather; B serves the
     // dense mask arm in between (the interleave the shared counter merged).
-    a.arch_ctx.qwen4.qsa_arms.noteGather(1);
-    b.arch_ctx.qwen4.qsa_arms.note(.mask);
-    a.arch_ctx.qwen4.qsa_arms.noteGather(FUSED256_MIN_Q_LEN);
-    b.arch_ctx.qwen4.qsa_arms.note(.mask);
-    a.arch_ctx.qwen4.qsa_arms.noteGather(4);
+    qwen4_state.ctxOf(&a).qsa_arms.noteGather(1);
+    qwen4_state.ctxOf(&b).qsa_arms.note(.mask);
+    qwen4_state.ctxOf(&a).qsa_arms.noteGather(FUSED256_MIN_Q_LEN);
+    qwen4_state.ctxOf(&b).qsa_arms.note(.mask);
+    qwen4_state.ctxOf(&a).qsa_arms.noteGather(4);
 
-    try std.testing.expectEqual(@as(u32, 3), a.arch_ctx.qwen4.qsa_arms.total());
-    try std.testing.expectEqual(@as(u32, 0), a.arch_ctx.qwen4.qsa_arms.mask);
-    try std.testing.expectEqual(@as(u32, 1), a.arch_ctx.qwen4.qsa_arms.decode);
-    try std.testing.expectEqual(@as(u32, 1), a.arch_ctx.qwen4.qsa_arms.verify);
-    try std.testing.expectEqual(@as(u32, 1), a.arch_ctx.qwen4.qsa_arms.prefill);
-    try std.testing.expectEqual(@as(u32, 2), b.arch_ctx.qwen4.qsa_arms.total());
-    try std.testing.expectEqual(@as(u32, 2), b.arch_ctx.qwen4.qsa_arms.mask);
+    try std.testing.expectEqual(@as(u32, 3), qwen4_state.ctxOfConst(&a).qsa_arms.total());
+    try std.testing.expectEqual(@as(u32, 0), qwen4_state.ctxOfConst(&a).qsa_arms.mask);
+    try std.testing.expectEqual(@as(u32, 1), qwen4_state.ctxOfConst(&a).qsa_arms.decode);
+    try std.testing.expectEqual(@as(u32, 1), qwen4_state.ctxOfConst(&a).qsa_arms.verify);
+    try std.testing.expectEqual(@as(u32, 1), qwen4_state.ctxOfConst(&a).qsa_arms.prefill);
+    try std.testing.expectEqual(@as(u32, 2), qwen4_state.ctxOfConst(&b).qsa_arms.total());
+    try std.testing.expectEqual(@as(u32, 2), qwen4_state.ctxOfConst(&b).qsa_arms.mask);
 
     // A finishing request takes its OWN tally; B's survives untouched (the
     // shared field reset whichever slot finished first).
-    const taken = a.arch_ctx.qwen4.qsa_arms.take().?;
+    const taken = qwen4_state.ctxOf(&a).qsa_arms.take().?;
     try std.testing.expectEqual(@as(u32, 3), taken.total());
-    try std.testing.expect(a.arch_ctx.qwen4.qsa_arms.take() == null);
-    try std.testing.expectEqual(@as(u32, 2), b.arch_ctx.qwen4.qsa_arms.total());
-    try std.testing.expectEqual(QsaArm.mask, b.arch_ctx.qwen4.qsa_arms.take().?.majority().?);
+    try std.testing.expect(qwen4_state.ctxOf(&a).qsa_arms.take() == null);
+    try std.testing.expectEqual(@as(u32, 2), qwen4_state.ctxOfConst(&b).qsa_arms.total());
+    try std.testing.expectEqual(QsaArm.mask, qwen4_state.ctxOf(&b).qsa_arms.take().?.majority().?);
 
     // One batched call serves the whole group with the SAME arm: it counts
     // once on every participating slot, not once on a shared counter.
     const slots = [_]*ForwardCtx{ &a, &b };
     noteQsaArmForSlots(&slots, .mask);
-    try std.testing.expectEqual(@as(u32, 1), a.arch_ctx.qwen4.qsa_arms.mask);
-    try std.testing.expectEqual(@as(u32, 1), b.arch_ctx.qwen4.qsa_arms.mask);
+    try std.testing.expectEqual(@as(u32, 1), qwen4_state.ctxOfConst(&a).qsa_arms.mask);
+    try std.testing.expectEqual(@as(u32, 1), qwen4_state.ctxOfConst(&b).qsa_arms.mask);
 }
 
 test "qsa verify gather geometry: rows, the union tail, and the no-win decline" {
@@ -3828,7 +3826,7 @@ test "qsa sparse attn: the config key is kv- and kb-INDEPENDENT (one build per w
 test "takeContig releases `view` exactly once on every faulted op (CPU stream, no GPU)" {
     // Driven with the fault injector at `mlx.check`: `arm(k)` fails the k-th checked call, so
     // the sweep walks every error path. On the pre-fix shape k = 2 double-frees and aborts.
-    const s = mlx.mlx_default_cpu_stream_new();
+    const s = mlx.engine.stream();
     const rows = 8;
     const cols = 4;
     var host: [rows * cols]f32 = undefined;
@@ -3921,7 +3919,7 @@ test "qsa score fused: unsupported indexer geometry falls back to the composed c
     var xfm = testTrunk("qwen4_exp");
     xfm.s = s;
     xfm.allocator = testing.allocator;
-    xfm.arch_state.qwen4.qsa_score_bank_builds = 0;
+    qwen4_state.of(&xfm).qsa_score_bank_builds = 0;
     const saved_fused = qwen4_qsa_select.qsa_score_fused_override;
     const saved_sheet = qwen4_qsa_select.qsa_score_sheet_mb_override;
     const matrix = @import("sushi_exl3").device.forceMatrix(null);
@@ -4298,9 +4296,6 @@ test "qsa sparse attn: loader simdgroup ladder scales inversely with grid size a
     // GPU parity across NSGT in {16, 8, 4, 2} on affine(8), plus non-vacuous zero-late-compiles seal check on untouched affine(4).
     try mlx.requireGpu();
     const core = @import("../tensor/core.zig");
-    const was_eng = mlx.engine.enabled;
-    mlx.engine.enabled = true;
-    defer @import("../test_support.zig").restoreEngine(was_eng);
     const s = mlx.engine.stream();
     const scope = mlx.engine.enter(s);
     defer scope.end();
@@ -4466,7 +4461,7 @@ test "qsaBatchedSlotsAttn and gather arms decline missing dense buffers, null-tr
     // Null/non-4D q_rope and CPU streams decline cleanly.
     try std.testing.expect((try qsaBatchedSlotsAttn(s, .{ .ctx = null }, &dense_views, &blks, 4, 1.0 / 16.0, false)) == null);
     try std.testing.expect((try qsaBatchedSlotsAttn(s, fx.blocks, &dense_views, &blks, 4, 1.0 / 16.0, false)) == null);
-    const cpu = mlx.mlx_default_cpu_stream_new();
+    const cpu = mlx.engine.stream();
     defer _ = mlx.mlx_stream_free(cpu);
     try std.testing.expect((try qsaBatchedSlotsAttn(cpu, q, &dense_views, &blks, 4, 1.0 / 16.0, false)) == null);
 

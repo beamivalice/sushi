@@ -339,7 +339,7 @@ pub const SIMD_TUNED = [_]SimdTuned{
     .{ .in_dim = 2048, .out_dim = 9216, .groups = 1, .kph = 1, .nsplit = 8 },
     .{ .in_dim = 4096, .out_dim = 2048, .groups = 1, .kph = 1, .nsplit = 16 },
     .{ .in_dim = 2048, .out_dim = 12288, .groups = 1, .kph = 1, .nsplit = 4 },
-    // DeepSeek-V4.1 & Hy4-Flash head shapes.
+    // DeepSeek-V4.1 head shapes.
     .{ .in_dim = 5120, .out_dim = 129280, .groups = 1, .kph = 1, .nsplit = 1 },
     .{ .in_dim = 3072, .out_dim = 120832, .groups = 1, .kph = 1, .nsplit = 1 },
 };
@@ -1671,7 +1671,7 @@ test "exl3 policy: NAX_TUNED and NAX_ULTRA_K6 dense-rows geometry across GPU cla
 
     // M1..M4 SIMD: NAX stays off even under nax_force = true, rowsMax lifts to ROWS_SMAT_MAX (16) while
     // exactRowsMax stays 8; trunk shapes stay scalar SIMD at 1..8 rows and engage ROWS_SMAT at 9..16 rows,
-    // shared-expert shapes engage ROWS_SMAT across 1..16 (`kph = 1, nsplit >= 2`), and off-NAX DSv41/Hy4 vocab heads engage ROWS_SMAT at 9..16 rows.
+    // shared-expert shapes engage ROWS_SMAT across 1..16 (`kph = 1, nsplit >= 2`), and off-NAX DSv41 vocab heads engage ROWS_SMAT at 9..16 rows.
     for ([_]device.Profile{ prof_m4_max, prof_m1_max }) |prof| {
         const scope = device.withProfile(prof);
         defer scope.end();
@@ -1693,7 +1693,7 @@ test "exl3 policy: NAX_TUNED and NAX_ULTRA_K6 dense-rows geometry across GPU cla
             const g_sh = rowsGeometry(sh[0], sh[1], 1, 1, 80, exact_wide, p, null, null, .{});
             try t.expect(!g_sh.nax and g_sh.smat and g_sh.tgrp == 4 and g_sh.kph == 1 and g_sh.nsplit >= 2 and !rowsFolds(g_sh));
         }
-        // Off-NAX DSv4.1 / Hy4 vocab heads engage folded ROWS_SMAT at 9..16; tuned 1..8 heads fold in scalar SIMD.
+        // Off-NAX DSv4.1 vocab heads engage folded ROWS_SMAT at 9..16; tuned 1..8 heads fold in scalar SIMD.
         for ([_][2]c_int{ .{ 5120, 129280 }, .{ 3072, 120832 } }) |vh| {
             const g_vh9 = rowsGeometry(vh[0], vh[1], 9, 1, 96, exact_wide, p, null, null, .{});
             try t.expect(!g_vh9.nax and g_vh9.smat and g_vh9.tgrp == 4 and g_vh9.kph == 1 and g_vh9.nsplit == 1 and rowsFolds(g_vh9));

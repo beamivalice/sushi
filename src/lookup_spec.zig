@@ -17,6 +17,7 @@
 //! - `SUSHI_EV_ZMSC=0`: disable confidence-gated causal tail-clamping on streamed verify rounds (default on).
 
 const std = @import("std");
+const shared_cell = @import("shared_cell.zig");
 const log = @import("log.zig");
 const mtp_lookup = @import("mtp_lookup.zig");
 
@@ -26,13 +27,10 @@ pub const env_on: [:0]const u8 = "SUSHI_LOOKUP_SPEC";
 pub const env_width: [:0]const u8 = "SUSHI_LOOKUP_WIDTH";
 pub const env_global_tokens: [:0]const u8 = "SUSHI_LOOKUP_GLOBAL_TOKENS";
 
-/// Optional test override for `SUSHI_LOOKUP_SPEC`.
-pub var requested_override: ?bool = null;
-
 /// Is lookup-only speculation enabled on width-exact `--no-mtp` loads? Default on (`SUSHI_LOOKUP_SPEC=0|off|false`
 /// disables it). Read at config and model load, never per round.
 pub fn requested() bool {
-    if (requested_override) |v| return v;
+    if (sharedState().requested_override) |v| return v;
     const raw = std.c.getenv(env_on) orelse return true;
     const s = std.mem.trim(u8, std.mem.span(raw), " \t\r\n");
     return !std.mem.eql(u8, s, "0") and !std.ascii.eqlIgnoreCase(s, "off") and !std.ascii.eqlIgnoreCase(s, "false");
@@ -72,14 +70,12 @@ fn envNum(comptime T: type, name: [:0]const u8, default: T) T {
     return parseEnvNum(T, std.mem.span(raw), default);
 }
 
-var params_inited: std.atomic.Value(bool) = .init(false);
-var params_val: Params = .{};
-
-/// Thread-safe cached configuration knobs, initialized once under `shared.lock`.
+/// Thread-safe cached configuration knobs, initialized once under `sharedState().lock`.
 pub fn params() Params {
-    if (params_inited.load(.acquire)) return params_val;
+    const st = sharedState();
+    if (st.params_inited.load(.acquire)) return st.params_val;
     lockShared();
-    defer shared.lock.unlock();
+    defer st.lock.unlock();
     return paramsValLocked();
 }
 
@@ -273,7 +269,11 @@ const Tally = struct {
     rows_hist: [max_rows + 1]u32 = @splat(0),
 };
 
-const Shared = struct {
+pub const Shared = struct {
+    /// Optional test override for `SUSHI_LOOKUP_SPEC`.
+    requested_override: ?bool = null,
+    params_inited: std.atomic.Value(bool) = .init(false),
+    params_val: Params = .{},
     lock: std.atomic.Mutex = .unlocked,
     hit: [2][NB]f32 = initCounts(true),
     tot: [2][NB]f32 = initCounts(false),
@@ -294,44 +294,52 @@ fn initCounts(comptime hits: bool) [2][NB]f32 {
     return out;
 }
 
-var shared: Shared = .{};
+pub const state_cell = shared_cell.Shared(Shared, "lookup_spec_state", .{});
+pub inline fn sharedState() *Shared {
+    return state_cell.get();
+}
 
 fn lockShared() void {
-    while (!shared.lock.tryLock()) std.atomic.spinLoopHint();
+    const st = sharedState();
+    while (!st.lock.tryLock()) std.atomic.spinLoopHint();
 }
 
 fn freeTriLocked() void {
-    if (shared.tri) |t| {
+    const st = sharedState();
+    if (st.tri) |t| {
         GlobalIndex.alloc.free(t);
-        shared.tri = null;
+        st.tri = null;
     }
 }
 
 fn ensureTriLocked() ?[][2]TriEntry {
-    if (shared.tri) |t| return t;
+    const st = sharedState();
+    if (st.tri) |t| return t;
     const buf = GlobalIndex.alloc.alloc([2]TriEntry, TRI_SETS) catch return null;
     @memset(buf, @as([2]TriEntry, @splat(.{})));
-    shared.tri = buf;
+    st.tri = buf;
     return buf;
 }
 
 /// Releases any opt-in global corpus allocations cleanly.
 pub fn deinitGlobal() void {
+    const st = sharedState();
     lockShared();
-    defer shared.lock.unlock();
-    shared.index.deinit();
+    defer st.lock.unlock();
+    st.index.deinit();
     freeTriLocked();
-    shared.index_failed = false;
+    st.index_failed = false;
 }
 
 fn qOf(src: Src) [NB]f32 {
+    const st = sharedState();
     var out: [NB]f32 = undefined;
     const s = @backingInt(src);
-    out[0] = @min(shared.hit[s][0] / @max(shared.tot[s][0], 1e-3), 0.95);
-    out[1] = @min(@max(out[0], shared.hit[s][1] / @max(shared.tot[s][1], 1e-3)), 0.97);
+    out[0] = @min(st.hit[s][0] / @max(st.tot[s][0], 1e-3), 0.95);
+    out[1] = @min(@max(out[0], st.hit[s][1] / @max(st.tot[s][1], 1e-3)), 0.97);
     var run: f32 = 0;
     for (2..NB) |b| {
-        run = @max(run, shared.hit[s][b] / @max(shared.tot[s][b], 1e-3));
+        run = @max(run, st.hit[s][b] / @max(st.tot[s][b], 1e-3));
         out[b] = @min(run, 0.995);
     }
     return out;
@@ -339,13 +347,14 @@ fn qOf(src: Src) [NB]f32 {
 
 /// Wall ms of a verify of `rows`: observed EMA where seen, else interpolated or prior-scaled from nearest seen width.
 fn costOf(rows: usize) f32 {
+    const st = sharedState();
     const r = std.math.clamp(rows, 1, max_rows);
-    if (shared.ms[r] > 0) return shared.ms[r];
+    if (st.ms[r] > 0) return st.ms[r];
     var lo: usize = 0;
     var i: usize = r;
     while (i > 1) {
         i -= 1;
-        if (shared.ms[i] > 0) {
+        if (st.ms[i] > 0) {
             lo = i;
             break;
         }
@@ -353,18 +362,18 @@ fn costOf(rows: usize) f32 {
     var hi: usize = 0;
     i = r + 1;
     while (i <= max_rows) : (i += 1) {
-        if (shared.ms[i] > 0) {
+        if (st.ms[i] > 0) {
             hi = i;
             break;
         }
     }
     if (lo != 0 and hi != 0) {
         const f: f32 = @as(f32, @floatFromInt(r - lo)) / @as(f32, @floatFromInt(hi - lo));
-        return shared.ms[lo] + (shared.ms[hi] - shared.ms[lo]) * f;
+        return st.ms[lo] + (st.ms[hi] - st.ms[lo]) * f;
     }
     const anchor = if (lo != 0) lo else if (hi != 0) hi else 0;
     if (anchor == 0) return prior_ms[r];
-    return prior_ms[r] * (shared.ms[anchor] / prior_ms[anchor]);
+    return prior_ms[r] * (st.ms[anchor] / prior_ms[anchor]);
 }
 
 fn chooseLockedWithFloor(src: Src, m: u32, min_m: u32, draft: []const u32, p: Params) Choice {
@@ -392,22 +401,24 @@ fn chooseLockedWithFloor(src: Src, m: u32, min_m: u32, draft: []const u32, p: Pa
 }
 
 pub fn choose(src: Src, m: u32, draft: []const u32) Choice {
+    const st = sharedState();
     lockShared();
-    defer shared.lock.unlock();
+    defer st.lock.unlock();
     const prm = paramsValLocked();
     return chooseLockedWithFloor(src, m, prm.min_match, draft, prm);
 }
 
 fn paramsValLocked() Params {
-    if (!params_inited.load(.monotonic)) {
+    const st = sharedState();
+    if (!st.params_inited.load(.monotonic)) {
         var p: Params = .{};
         p.width_cap = std.math.clamp(envNum(u32, env_width, p.width_cap), 2, @as(u32, max_rows));
         p.max_draft = p.width_cap - 1;
         p.global_tokens = envNum(usize, env_global_tokens, p.global_tokens);
-        params_val = p;
-        params_inited.store(true, .release);
+        st.params_val = p;
+        st.params_inited.store(true, .release);
     }
-    return params_val;
+    return st.params_val;
 }
 
 fn triUpdateLocked(ids: []const u32, prev_tail: []const u32) void {
@@ -459,7 +470,7 @@ fn triUpdateLocked(ids: []const u32, prev_tail: []const u32) void {
 }
 
 fn triQueryLocked(a: u32, b: u32, c: u32) ?struct { tok: u32, hits: u32, tot: u32 } {
-    const tri = shared.tri orelse return null;
+    const tri = sharedState().tri orelse return null;
     const h = hash3(a, b, c);
     const set = &tri[@intCast(h & (TRI_SETS - 1))];
     for (set) |e| {
@@ -472,8 +483,9 @@ fn triQueryLocked(a: u32, b: u32, c: u32) ?struct { tok: u32, hits: u32, tot: u3
 
 /// Consensus-boosted agreement length for a request-local `mtp_lookup.Index` 4-gram match.
 pub fn chooseLocal(m: mtp_lookup.Match, second_agrees: usize) Pick {
+    const st = sharedState();
     lockShared();
-    defer shared.lock.unlock();
+    defer st.lock.unlock();
     const prm = paramsValLocked();
     const boost: u32 = if (!prm.hsa_spec) 0 else if (second_agrees >= 2) 3 else if (second_agrees >= 1) 1 else 0;
     const eff_m: u32 = m.suffix + boost;
@@ -541,7 +553,7 @@ pub fn hsaFallbackDraft(h: History, drafts: []u32, cap: usize) Pick {
         }
 
         lockShared();
-        defer shared.lock.unlock();
+        defer sharedState().lock.unlock();
 
         var cand_buf: [3]u32 = undefined;
         var built: usize = 0;
@@ -601,7 +613,7 @@ pub fn hsaFallbackDraft(h: History, drafts: []u32, cap: usize) Pick {
                 built2 = 2;
             }
             lockShared();
-            defer shared.lock.unlock();
+            defer sharedState().lock.unlock();
             const c = chooseLockedWithFloor(.request, 2, 2, cand2[0..built2], prm);
             if (c.k > 0) {
                 @memcpy(drafts[0..c.k], cand2[0..c.k]);
@@ -617,9 +629,10 @@ pub fn globalMatch(h: History, out: []u32) ?GlobalMatch {
     if (params().global_tokens == 0 or out.len == 0) return null;
     const n = h.len();
     if (n < NGRAM) return null;
+    const st = sharedState();
     lockShared();
-    defer shared.lock.unlock();
-    const ix = &shared.index;
+    defer st.lock.unlock();
+    const ix = &st.index;
     const a = h.at(n - 4);
     const b = h.at(n - 3);
     const c = h.at(n - 2);
@@ -659,15 +672,16 @@ pub fn publishRequest(tokens: []const u32) void {
     if (max_take < NGRAM) return;
     const slice = if (tokens.len > max_take) tokens[tokens.len - max_take ..] else tokens;
     lockShared();
-    defer shared.lock.unlock();
+    defer sharedState().lock.unlock();
     publishLocked(slice, cap);
 }
 
 fn publishLocked(ids: []const u32, cap: usize) void {
-    const ix = &shared.index;
-    if (shared.index_failed) return;
+    const st = sharedState();
+    const ix = &st.index;
+    if (st.index_failed) return;
     ix.trimToFit(ids.len + 1, cap) catch {
-        shared.index_failed = true;
+        st.index_failed = true;
         return;
     };
     var tail_buf: [3]u32 = undefined;
@@ -675,11 +689,11 @@ fn publishLocked(ids: []const u32, cap: usize) void {
     if (pre > 0) @memcpy(tail_buf[0..pre], ix.toks.items[ix.toks.items.len - pre ..]);
     triUpdateLocked(ids, tail_buf[0..pre]);
     ix.append(ids) catch {
-        shared.index_failed = true;
+        st.index_failed = true;
         return;
     };
     ix.append(&.{sentinel}) catch {
-        shared.index_failed = true;
+        st.index_failed = true;
     };
 }
 
@@ -695,25 +709,26 @@ pub fn observeRoundEx(pick: Pick, gpu_rows: usize, exact_rows: usize, accepted: 
     var ms_by_rows: [max_rows + 1]f32 = undefined;
     var index_tokens: usize = 0;
     {
+        const st = sharedState();
         lockShared();
-        defer shared.lock.unlock();
+        defer st.lock.unlock();
         const r = std.math.clamp(gpu_rows, 1, max_rows);
         const r_exact = std.math.clamp(exact_rows, 1, r);
         const drafted = r_exact - 1;
         if (std.math.isFinite(ms) and ms > 0) {
             var eff_ms = ms;
             if (r == 1) {
-                if (shared.ms[1] == 0 and ms > prior_ms[1] * 1.6) eff_ms = prior_ms[1] * 1.3;
+                if (st.ms[1] == 0 and ms > prior_ms[1] * 1.6) eff_ms = prior_ms[1] * 1.3;
             } else {
-                const anchor1 = if (shared.ms[1] > 0) shared.ms[1] else prior_ms[1];
+                const anchor1 = if (st.ms[1] > 0) st.ms[1] else prior_ms[1];
                 const expected = prior_ms[r] * (anchor1 / prior_ms[1]);
-                if (shared.ms[r] == 0) {
+                if (st.ms[r] == 0) {
                     if (ms > expected * 1.25) eff_ms = expected * 1.125;
                 } else {
                     eff_ms = @min(ms, expected * 1.40);
                 }
             }
-            shared.ms[r] = if (shared.ms[r] > 0) cost_decay * shared.ms[r] + (1 - cost_decay) * eff_ms else eff_ms;
+            st.ms[r] = if (st.ms[r] > 0) cost_decay * st.ms[r] + (1 - cost_decay) * eff_ms else eff_ms;
         }
         if (drafted > 0 and pick.k > 0) {
             const s = @backingInt(pick.src);
@@ -721,15 +736,15 @@ pub fn observeRoundEx(pick: Pick, gpu_rows: usize, exact_rows: usize, accepted: 
             for (0..tested) |t| {
                 const eff_m: u32 = if (pick.m0 < 4) pick.m0 else pick.m0 + @as(u32, @intCast(t));
                 const b = bucketOf(eff_m);
-                shared.tot[s][b] += 1;
-                if (t < accepted) shared.hit[s][b] += 1;
-                if (shared.tot[s][b] > count_decay_at) {
-                    shared.tot[s][b] *= 0.5;
-                    shared.hit[s][b] *= 0.5;
+                st.tot[s][b] += 1;
+                if (t < accepted) st.hit[s][b] += 1;
+                if (st.tot[s][b] > count_decay_at) {
+                    st.tot[s][b] *= 0.5;
+                    st.hit[s][b] *= 0.5;
                 }
             }
         }
-        for ([_]*Tally{ &shared.window, &shared.total }) |t| {
+        for ([_]*Tally{ &st.window, &st.total }) |t| {
             t.rounds += 1;
             t.rows_hist[r] += 1;
             t.tokens += @intCast(1 + accepted);
@@ -739,12 +754,12 @@ pub fn observeRoundEx(pick: Pick, gpu_rows: usize, exact_rows: usize, accepted: 
             if (r > 1) t.drafted_rounds += 1;
             if (r > 1 and pick.src == .global) t.global_rounds += 1;
         }
-        if (shared.window.rounds >= prm.log_every) {
-            line = shared.window;
-            shared.window = .{};
-            total = shared.total;
-            ms_by_rows = shared.ms;
-            index_tokens = shared.index.toks.items.len;
+        if (st.window.rounds >= prm.log_every) {
+            line = st.window;
+            st.window = .{};
+            total = st.total;
+            ms_by_rows = st.ms;
+            index_tokens = st.index.toks.items.len;
         }
     }
     if (line) |w| logLine(w, total, ms_by_rows, index_tokens);
@@ -787,27 +802,33 @@ pub fn resetForTest() void {
 }
 
 pub fn resetForTestWith(p: Params) void {
+    const st = sharedState();
     lockShared();
-    defer shared.lock.unlock();
-    shared.index.deinit();
+    defer st.lock.unlock();
+    const prev_override = st.requested_override;
+    st.index.deinit();
     freeTriLocked();
-    shared = .{ .lock = .locked };
-    params_val = p;
-    params_inited.store(true, .release);
+    st.* = .{
+        .requested_override = prev_override,
+        .params_inited = .init(true),
+        .params_val = p,
+        .lock = .locked,
+    };
 }
 
 const testing = std.testing;
 
 test "choose: a long agreement is drafted at length, a short one against a costly wide verify is not" {
+    const st = sharedState();
     resetForTest();
     const strong = [_]u32{ 1, 2, 3, 4, 5, 6, 7 };
     const c = choose(.request, 48, &strong);
     try testing.expect(c.k >= 4);
     {
         lockShared();
-        defer shared.lock.unlock();
-        for (shared.ms[1..9], 1..) |*x, r| x.* = 20.0 + 40.0 * @as(f32, @floatFromInt(r - 1));
-        for (&shared.hit[0]) |*h| h.* = 0.1 * prior_weight;
+        defer st.lock.unlock();
+        for (st.ms[1..9], 1..) |*x, r| x.* = 20.0 + 40.0 * @as(f32, @floatFromInt(r - 1));
+        for (&st.hit[0]) |*h| h.* = 0.1 * prior_weight;
     }
     const weak = choose(.request, 4, &strong);
     try testing.expectEqual(@as(usize, 0), weak.k);
@@ -816,67 +837,70 @@ test "choose: a long agreement is drafted at length, a short one against a costl
 }
 
 test "observeRound and observeRoundEx: hits, misses, and clamped exact_rows update only tested buckets and gpu_rows cost" {
+    const st = sharedState();
     resetForTest();
     const b4 = bucketOf(4);
     const b5 = bucketOf(5);
     const b6 = bucketOf(6);
     const b7 = bucketOf(7);
-    const h4 = shared.hit[0][b4];
-    const h6 = shared.hit[0][b6];
-    const t4 = shared.tot[0][b4];
-    const t5 = shared.tot[0][b5];
-    const t6 = shared.tot[0][b6];
-    const t7 = shared.tot[0][b7];
+    const h4 = st.hit[0][b4];
+    const h6 = st.hit[0][b6];
+    const t4 = st.tot[0][b4];
+    const t5 = st.tot[0][b5];
+    const t6 = st.tot[0][b6];
+    const t7 = st.tot[0][b7];
     // Four drafts picked at agreement 4: two stayed, the third missed, the fourth was not read.
     observeRound(.{ .k = 4, .src = .request, .m0 = 4 }, 5, 2, 50.0);
-    try testing.expectEqual(h4 + 1, shared.hit[0][b4]);
-    try testing.expectEqual(t4 + 1, shared.tot[0][b4]);
-    try testing.expectEqual(t5 + 1, shared.tot[0][b5]);
-    try testing.expectEqual(h6, shared.hit[0][b6]);
-    try testing.expectEqual(t6 + 1, shared.tot[0][b6]);
-    try testing.expectEqual(t7, shared.tot[0][b7]);
-    try testing.expectEqual(@as(f32, 50.0), shared.ms[5]);
+    try testing.expectEqual(h4 + 1, st.hit[0][b4]);
+    try testing.expectEqual(t4 + 1, st.tot[0][b4]);
+    try testing.expectEqual(t5 + 1, st.tot[0][b5]);
+    try testing.expectEqual(h6, st.hit[0][b6]);
+    try testing.expectEqual(t6 + 1, st.tot[0][b6]);
+    try testing.expectEqual(t7, st.tot[0][b7]);
+    try testing.expectEqual(@as(f32, 50.0), st.ms[5]);
     // Plain round updates only row-1 cost.
     observeRound(.{}, 1, 0, 24.0);
-    try testing.expectEqual(@as(f32, 24.0), shared.ms[1]);
-    try testing.expectEqual(t4 + 1, shared.tot[0][b4]);
+    try testing.expectEqual(@as(f32, 24.0), st.ms[1]);
+    try testing.expectEqual(t4 + 1, st.tot[0][b4]);
     // EV-ZMSC clamped round (`gpu_rows = 8`, `exact_rows = 3`, `accepted = 2`): records cost on `ms[8]`,
     // credits only the `exact_rows - 1 = 2` evaluated drafts (buckets 4 and 5), never bucket 6.
-    const h4_pre = shared.hit[0][b4];
-    const h5_pre = shared.hit[0][b5];
-    const t6_pre = shared.tot[0][b6];
+    const h4_pre = st.hit[0][b4];
+    const h5_pre = st.hit[0][b5];
+    const t6_pre = st.tot[0][b6];
     observeRoundEx(.{ .k = 7, .src = .request, .m0 = 4 }, 8, 3, 2, 95.0);
-    try testing.expectEqual(@as(f32, 95.0), shared.ms[8]);
-    try testing.expectEqual(h4_pre + 1, shared.hit[0][b4]);
-    try testing.expectEqual(h5_pre + 1, shared.hit[0][b5]);
-    try testing.expectEqual(t6_pre, shared.tot[0][b6]);
-    try testing.expectEqual(@as(u64, 4 + 2), shared.total.drafted);
+    try testing.expectEqual(@as(f32, 95.0), st.ms[8]);
+    try testing.expectEqual(h4_pre + 1, st.hit[0][b4]);
+    try testing.expectEqual(h5_pre + 1, st.hit[0][b5]);
+    try testing.expectEqual(t6_pre, st.tot[0][b6]);
+    try testing.expectEqual(@as(u64, 4 + 2), st.total.drafted);
 }
 
 test "costOf: unseen widths scale from seen widths and interpolate between seen brackets" {
+    const st = sharedState();
     resetForTest();
     try testing.expectApproxEqAbs(@as(f32, 100.5), costOf(8), 1e-3);
     {
         lockShared();
-        defer shared.lock.unlock();
-        shared.ms[1] = 48.0;
+        defer st.lock.unlock();
+        st.ms[1] = 48.0;
     }
     try testing.expectApproxEqAbs(@as(f32, 201.0), costOf(8), 1e-3);
     {
         lockShared();
-        defer shared.lock.unlock();
-        shared.ms[5] = 100.0;
+        defer st.lock.unlock();
+        st.ms[5] = 100.0;
     }
     try testing.expectApproxEqAbs(@as(f32, 74.0), costOf(3), 1e-3);
 }
 
 test "global_tokens defaults to 0 with zero global allocation; opt-in global index isolates sentinels and trims to fit" {
+    const st = sharedState();
     resetForTest();
     try testing.expectEqual(@as(usize, 0), params().global_tokens);
     const old = [_]u32{ 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23 };
     publishRequest(&old);
-    try testing.expectEqual(@as(usize, 0), shared.index.toks.items.len);
-    try testing.expect(shared.tri == null);
+    try testing.expectEqual(@as(usize, 0), st.index.toks.items.len);
+    try testing.expect(st.tri == null);
     var out: [8]u32 = undefined;
     const h: History = .{ .prompt = &.{ 99, 98 }, .generated = &.{ 10, 11, 12 }, .t1 = 13 };
     try testing.expect(globalMatch(h, &out) == null);
@@ -885,7 +909,7 @@ test "global_tokens defaults to 0 with zero global allocation; opt-in global ind
     resetForTestWith(.{ .global_tokens = 20 });
     defer resetForTest();
     publishRequest(&old);
-    try testing.expect(shared.tri != null);
+    try testing.expect(st.tri != null);
     const m = globalMatch(h, &out) orelse return error.NoMatch;
     try testing.expect(m.suffix >= 4);
     try testing.expectEqualSlices(u32, &.{ 14, 15, 16, 17, 18, 19, 20, 21 }, out[0..m.len]);
@@ -895,13 +919,13 @@ test "global_tokens defaults to 0 with zero global allocation; opt-in global ind
     // Second publish exceeds cap=20, triggering trimToFit until len <= cap.
     const next_req = [_]u32{ 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41 };
     publishRequest(&next_req);
-    try testing.expect(shared.index.toks.items.len <= 20);
+    try testing.expect(st.index.toks.items.len <= 20);
     const h3: History = .{ .prompt = &.{}, .generated = &.{ 30, 31, 32 }, .t1 = 33 };
     const m3 = globalMatch(h3, &out) orelse return error.NoMatchAfterTrim;
     try testing.expectEqualSlices(u32, &.{ 34, 35, 36, 37, 38, 39, 40, 41 }, out[0..m3.len]);
     deinitGlobal();
-    try testing.expectEqual(@as(usize, 0), shared.index.toks.items.len);
-    try testing.expect(shared.tri == null);
+    try testing.expectEqual(@as(usize, 0), st.index.toks.items.len);
+    try testing.expect(st.tri == null);
 }
 
 test "hsaFallbackDraft: 3rd distinct token majority beats earlier 1-off noise via Misra-Gries Top2 tracking" {
@@ -929,7 +953,7 @@ test "parseEnvNum rejects NaN and Inf floats; params() is thread-safe under conc
     try testing.expectEqual(@as(f32, 0.5), parseEnvNum(f32, "0.5", 0.25));
 
     resetForTest();
-    params_inited.store(false, .release);
+    sharedState().params_inited.store(false, .release);
     defer resetForTest();
     const Worker = struct {
         fn run(out: *Params) void {
@@ -944,12 +968,13 @@ test "parseEnvNum rejects NaN and Inf floats; params() is thread-safe under conc
 }
 
 test "requested: defaults on and honors requested_override" {
-    const prev = requested_override;
-    defer requested_override = prev;
-    requested_override = null;
+    const st = sharedState();
+    const prev = st.requested_override;
+    defer st.requested_override = prev;
+    st.requested_override = null;
     if (std.c.getenv(env_on) == null) try testing.expect(requested());
-    requested_override = false;
+    st.requested_override = false;
     try testing.expect(!requested());
-    requested_override = true;
+    st.requested_override = true;
     try testing.expect(requested());
 }

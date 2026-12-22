@@ -13,6 +13,7 @@ const slot_admission = @import("../slot_admission.zig");
 const slot_outcome = @import("../slot_outcome.zig");
 const spec_dispatch = @import("../arch/spec_dispatch.zig");
 const arch_handle = @import("../arch/handle.zig");
+const err_name = @import("../err_name.zig");
 const generate_mod = @import("../generate.zig");
 const group_cost_mod = @import("../mtp_group_cost.zig");
 const io_util = @import("../io_util.zig");
@@ -66,8 +67,6 @@ pub fn slotTicksRegular(slot: *const Slot) bool {
         slot.enable_mtp,
         gen.mtp != null,
         gen.drafter_on,
-        slot.enable_drafter,
-        gen.dflash != null,
     ) == .none;
 }
 
@@ -101,7 +100,7 @@ pub fn tickUnit(slots: []const *Slot, result: anyerror!void, tag: []const u8) vo
 pub fn failTick(active: []const *Slot, err: anyerror, tag: []const u8) void {
     var detail_buf: [512]u8 = undefined;
     const settled = mlx.settledErrorDetail(err, &detail_buf);
-    const name = @errorName(settled.err);
+    const name = err_name.format(settled.err);
     const req_id: u64 = if (active.len == 0) 0 else active[0].request_id;
     if (settled.detail) |detail| {
         if (active.len == 1) {
@@ -115,10 +114,6 @@ pub fn failTick(active: []const *Slot, err: anyerror, tag: []const u8) void {
     for (active) |s| s.markError(name);
     // An execution a failed tick left open would refuse the next tick: unwind it before the next request runs.
     if (mlx.engine.recoverTickState()) |recovered| log.warn("[engine] recovered {s} after failed decode tick\n", .{recovered});
-}
-
-pub fn slotOnEngine(s: *Slot) bool {
-    return arch_handle.onEngine(s.model.handle, s.model.config);
 }
 
 fn modelBwSpec(lm: anytype) metrics_mod.ModelBwSpec {
@@ -268,18 +263,18 @@ pub fn decodeTickRows(sch: *Scheduler, active: []*Slot) !void {
         s.setSpecCostSolo(active.len == 1);
     }
 
-    // A planner's round, a head detached and a group's forward are their model's work: each side's slots are a tick
-    // of their own, in that side's turn. No latch outlives the tick, whatever its exit.
-    try arch_handle.perSide(*Slot, active, slotOnEngine, sch, runSideTick);
+    if (mlx.engine.holding()) {
+        const turn = mlx.engine.turnTo(true);
+        defer turn.end();
+        try runSideTick(sch, active);
+    } else {
+        try runSideTick(sch, active);
+    }
     try mlx.checkLatch();
 }
 
-/// One tick of the slots of one side: models on MLX (`own` false), or on the engine's own stream.
-pub fn runSideTick(sch: *Scheduler, all: []*Slot, own: bool) anyerror!void {
-    // MLX's command buffers are a model on MLX's; the engine commits its own.
-    const buffers: ?mlx.DecodeBuffers = if (own) null else .begin();
-    defer if (buffers) |b| b.end();
-
+/// One tick of the active Cooler decode slots.
+pub fn runSideTick(sch: *Scheduler, all: []*Slot) anyerror!void {
     // The slots the planner's tick did not take: the regular path's.
     var active = all;
     if (Planner.enabled()) {
@@ -395,8 +390,7 @@ pub fn runSideTick(sch: *Scheduler, all: []*Slot, own: bool) anyerror!void {
         defer _ = mlx.engine.setPassPhase(prev_mtp_pp);
         mtp_tick.runMtpGroups(sch, mtp_buf[0..mtp_group_n]);
     }
-    // A DFlash2 GLM slot in company decodes as a plain row of the grouped tick (a row for another
-    // request beats a draft row, glm5-arch#concurrency); alone it drafts.
+    // A slot in company decodes as a plain row of the grouped tick; alone it runs solo.
     for (rows_buf[0..rows_n]) |slot| {
         if (sched.rowsInCompany(slot, rows_buf[0..rows_n], batchable_buf[0..batchable_n]) and batchable_n < batchable_buf.len) {
             batchable_buf[batchable_n] = slot;
@@ -525,7 +519,7 @@ pub fn loopGuardTick(sch: *Scheduler, slot: *Slot, gen: *Generator) !bool {
     }
 }
 
-/// Drive one Generator step (regular / DFlash / MTP) and push emitted
+/// Drive one Generator step (regular / drafter / MTP) and push emitted
 /// tokens into the slot's output ring. Mirrors the existing
 /// `StreamingTokenStream` adapter contract: 0..N tokens per call, with EOS
 /// stopping the slot but NOT being emitted.
@@ -576,7 +570,6 @@ fn runSingleDecodeTickInner(sch: *Scheduler, slot: *Slot, guards: Guards) !void 
     // paradigm runners handle the disabled fallback internally.
     const paradigm = spec_dispatch.tickParadigm(
         slot.enable_mtp,
-        slot.enable_drafter,
         gen,
         Planner.enabled() and slot.plannerForcePlain(),
     );

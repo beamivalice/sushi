@@ -4,21 +4,23 @@ const api = @import("sushi_exl3");
 const format = api.format;
 const convert = @import("../pipeline/convert.zig");
 const metal_ctx = @import("../core/metal_ctx.zig");
+const codecs_call = @import("../codecs/call.zig");
 const pack = @import("../core/pack.zig");
-const affine = @import("../codecs/affine.zig");
+const affine = codecs_call.affine;
 const shard = @import("../core/shard.zig");
 const source = @import("../core/source.zig");
 const st = @import("../core/safetensors.zig");
 const stages_mod = @import("../core/stages.zig");
-const gpu_factor = @import("../codecs/gpu_factor.zig");
-const encode = @import("../codecs/encode.zig");
+const gpu_factor = codecs_call.gpu_factor;
+const encode = codecs_call.encode;
 const rate_plan = @import("../pipeline/rate_plan.zig");
 const trunk_from = @import("../core/trunk_from.zig");
 const fisher = @import("../core/fisher.zig");
+const qt = @import("qwen4_types.zig");
 const trunk_mod = @import("qwen4_trunk.zig");
 const layer_stage = @import("qwen4_layer_stage.zig");
-const gptq = @import("../codecs/gptq.zig");
-const pair_search = @import("../codecs/pair_search.zig");
+const gptq = codecs_call.gptq;
+const pair_search = codecs_call.pair_search;
 const expectError = @import("../core/test_expect.zig").expectError;
 
 pub const convertQwenLayer = convert.convertLayer;
@@ -78,7 +80,7 @@ pub const Info = struct {
 /// How the trunk is made: re-rounded by GPTQ along the quantized path over a base trunk (the `--trunk-from` pack's
 /// layout, else round-to-nearest at the trunk bits), taken as stored from `--trunk-from`, or round-to-nearest.
 /// `stq` rounds the trunk of the `--trunk-from` pack onto the trellis and keeps its experts (`trunk_stq.zig`).
-pub const TrunkMode = enum { gptq, stored, rtn, stq };
+pub const TrunkMode = qt.TrunkMode;
 
 pub const Calibrator = struct {
     ctx: *anyopaque,
@@ -89,49 +91,9 @@ pub const Calibrator = struct {
     finish: *const fn (ctx: *anyopaque) void,
 };
 
-pub const Sink = struct {
-    ctx: ?*anyopaque = null,
-    write: *const fn (ctx: ?*anyopaque, line: []const u8) void,
-};
-
-pub const Options = struct {
-    model_dir: []const u8,
-    out_dir: []const u8,
-    rate: format.Rate,
-    dec: format.Decode,
-    trunk_bits: ?u32 = null,
-    trunk_group: ?u32 = null,
-    calib_sha256: []const u8 = "none",
-    calib_tokens: usize = 0,
-    resuming: bool = false,
-    version: []const u8,
-    min_rows: u64 = 64,
-    batch: usize = 16,
-    factor_precision: gpu_factor.Precision = .f64,
-    pair1_i8_aware: ?pair_search.Pair1I8Aware = null,
-    pin_pass: u32 = encode.default_pin_pass,
-    plan: ?*const rate_plan.Plan = null,
-    /// A pack of the same model whose non-expert tensors are taken as stored.
-    trunk_from: ?[]const u8 = null,
-    /// A directory of per-layer output Fishers (`fisher-LL.npz`); routed experts then take Fisher-weighted output
-    /// scales.
-    fisher_dir: ?[]const u8 = null,
-    fisher_config: fisher.ScaleConfig = .{},
-    /// See `Info.target_boundaries` and `Info.target_in_run`; at most one is set.
-    target_boundaries: ?[]const u8 = null,
-    target_in_run: bool = false,
-    trunk: TrunkMode = .gptq,
-    /// Seconds of idle after each written layer; not part of the resume policy key.
-    layer_cooldown: u32 = 0,
-};
-
-pub const Summary = struct {
-    layers_written: usize = 0,
-    layers_reused: usize = 0,
-    mtp_written: bool = false,
-    gate_up_identity: usize = 0,
-    down_identity: usize = 0,
-};
+pub const Sink = qt.Sink;
+pub const Options = qt.Options;
+pub const Summary = qt.Summary;
 
 const progress_name = "convert-progress.json";
 
@@ -192,7 +154,7 @@ fn policyKey(allocator: std.mem.Allocator, opts: Options, bits: u32, group: u32)
     const mode = if (opts.trunk == .gptq) "|trunk_mode=gptq" else "";
     var pin_buf: [16]u8 = undefined;
     const pin = if (opts.pin_pass == encode.full_pin_pass) "" else try std.fmt.bufPrint(&pin_buf, "|pin={d}", .{opts.pin_pass});
-    const i8_mode = opts.pair1_i8_aware orelse pair_search.i8_aware;
+    const i8_mode = opts.pair1_i8_aware orelse pair_search.getI8Aware();
     var i8_buf: [24]u8 = undefined;
     const i8_tag = if (opts.dec.codebook == .pair1 and i8_mode != .off) try std.fmt.bufPrint(&i8_buf, "|pair1_i8={s}", .{@tagName(i8_mode)}) else "";
     const gram = if (opts.calib_tokens != 0 and !opts.target_in_run and opts.target_boundaries == null) @import("../pipeline/hessians.zig").gramTag() else "";
@@ -216,20 +178,7 @@ fn textConfigInt(obj: std.json.ObjectMap, key: []const u8) !usize {
 }
 
 /// The routed experts per layer and the layer count a source config states, for reading a rate plan.
-pub fn planShape(allocator: std.mem.Allocator, config_json: []const u8) !struct { experts: usize, layers: u32 } {
-    const parsed = std.json.parseFromSlice(std.json.Value, allocator, config_json, .{}) catch return error.SourceConfigInvalid;
-    defer parsed.deinit();
-    if (parsed.value != .object) return error.SourceConfigInvalid;
-    const text_obj = if (parsed.value.object.get("text_config")) |tc| blk: {
-        if (tc != .object) return error.SourceConfigInvalid;
-        break :blk tc.object;
-    } else parsed.value.object;
-    // DeepSeek-V4.1 names its routed experts `n_routed_experts`; Step-5 names them `moe_num_experts`.
-    const experts = textConfigInt(text_obj, "num_experts") catch
-        textConfigInt(text_obj, "n_routed_experts") catch
-        try textConfigInt(text_obj, "moe_num_experts");
-    return .{ .experts = experts, .layers = @intCast(try textConfigInt(text_obj, "num_hidden_layers")) };
-}
+pub const planShape = rate_plan.planShape;
 
 fn pleLayer(text: std.json.ObjectMap) u32 {
     const v = text.get("ple_layer_ids") orelse return 0;
@@ -492,9 +441,9 @@ pub fn run(
     calibrator: ?Calibrator,
     sink: ?Sink,
 ) !Summary {
-    const prev_i8 = pair_search.i8_aware;
-    if (opts.pair1_i8_aware) |m| pair_search.i8_aware = m;
-    defer pair_search.i8_aware = prev_i8;
+    const prev_i8 = pair_search.getI8Aware();
+    if (opts.pair1_i8_aware) |m| pair_search.setI8Aware(m);
+    defer pair_search.setI8Aware(prev_i8);
     const cwd = std.Io.Dir.cwd();
     var src_dir = try cwd.openDir(io, opts.model_dir, .{ .iterate = true });
     defer src_dir.close(io);
@@ -1967,9 +1916,9 @@ test "driver: a PAIR1 pack stamps pair1-w16-v1, and the engine's served MoE deco
 
 test "driver: policyKey binds pair1_i8_aware for PAIR1 and leaves off and SPEC1 unchanged" {
     const t = std.testing;
-    const prev = pair_search.i8_aware;
-    defer pair_search.i8_aware = prev;
-    pair_search.i8_aware = .off;
+    const prev = pair_search.getI8Aware();
+    defer pair_search.setI8Aware(prev);
+    pair_search.setI8Aware(.off);
 
     const p1_dec = format.Decode{ .codebook = .pair1, .window = .w16, .table = api.codebook_tables.indexOf("pair1-w16-v1") };
     const s1_dec = format.Decode{ .codebook = .spec1, .window = .w15, .table = api.codebook_tables.indexOf("spec1-w15") };

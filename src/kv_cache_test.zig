@@ -168,8 +168,10 @@ fn batchedAppendOpCount(bits: u8) !void {
         try KVCache.appendFromStacked(stacked_k, stacked_v, batched_ptrs, 0, s, 0, true);
         bat_at[ni] = mlx.op_count.load(.monotonic) - c_bat;
         errdefer std.debug.print("batched KV append op-count N={d}: solo {d} batched {d}\n", .{ n, solo_at[ni], bat_at[ni] });
-        try testing.expectEqual(24 * @as(u64, @intCast(n)), solo_at[ni]);
-        try testing.expectEqual(8 + 18 * @as(u64, @intCast(n)), bat_at[ni]);
+        // On Cooler, `appendFromStacked(..., true)` takes `appendAffineApplies` -> `updatePacked`
+        // (9 ops/slot, skipping eager dense dequantize views) vs solo `update` (11 ops/slot).
+        try testing.expectEqual(11 * @as(u64, @intCast(n)), solo_at[ni]);
+        try testing.expectEqual(9 * @as(u64, @intCast(n)), bat_at[ni]);
     }
     try testing.expect((bat_at[2] - bat_at[0]) < (solo_at[2] - solo_at[0]));
 }
@@ -891,7 +893,7 @@ test "kvLenForBatching: the batched cap reads the ATTENTION layers, never layer 
     // forever; the probe is "is entry 0 initialized?", not an arch list.
     const families = [_]struct { layers: u32, first_attn: u32, len: usize }{
         .{ .layers = 48, .first_attn = 3, .len = 60_000 }, // qwen4_exp GDN
-        .{ .layers = 32, .first_attn = 7, .len = 131_072 }, // glm5_next KDA
+        .{ .layers = 32, .first_attn = 7, .len = 131_072 }, // KDA hybrid
     };
     for (families) |f| {
         var cache = try KVCache.init(testing.allocator, f.layers);
@@ -1150,13 +1152,13 @@ test "KVCache.growToReservation: the attention reads the same rows, and the deco
                 const w: c_int = if (at == 0) 16 else 1;
                 const step = try sliceAttentionSeq(s, rows, at, at + w);
                 defer _ = mlx.mlx_array_free(step);
-                const g0 = KVCache.kv_cap_buf_grows;
+                const g0 = KVCache.kvCapBufGrows().*;
                 var ev = try eager.update(0, step, step, s, 0);
                 defer ev.deinit();
-                try testing.expectEqual(g0, KVCache.kv_cap_buf_grows);
+                try testing.expectEqual(g0, KVCache.kvCapBufGrows().*);
                 var lv = try lazy.update(0, step, step, s, 0);
                 defer lv.deinit();
-                lazy_grows += KVCache.kv_cap_buf_grows - g0;
+                lazy_grows += KVCache.kvCapBufGrows().* - g0;
                 try qkvExpectBitsEqual(s, ev.k, lv.k);
                 try qkvExpectBitsEqual(s, ev.v, lv.v);
                 at += w;
@@ -1338,7 +1340,13 @@ test "batched KV append: dense and affine-4 stay on the per-slot path" {
         const c1 = mlx.op_count.load(.monotonic);
         try KVCache.appendFromStacked(stacked_k, stacked_v, &batched_ptrs, 0, s, 0, true);
         const batched_ops = mlx.op_count.load(.monotonic) - c1;
-        try testing.expectEqual(solo_ops, batched_ops);
+        if (cfg.scheme == .off) {
+            try testing.expectEqual(solo_ops, batched_ops);
+        } else {
+            // On Cooler, fused `appendAffineApplies` covers affine-4 too (`updatePacked`: 9 ops/slot vs solo 11 ops/slot).
+            try testing.expectEqual(@as(u64, 22), solo_ops);
+            try testing.expectEqual(@as(u64, 18), batched_ops);
+        }
         for (0..2) |i| {
             try testing.expectEqual(solo[i].entries[0].offset, batched[i].entries[0].offset);
             try testing.expect(try qsaArraysAllEqual(solo[i].entries[0].keys.array, batched[i].entries[0].keys.array, s));
@@ -2083,7 +2091,7 @@ fn requestHeldRows(cfg: *const @import("model.zig").ModelConfig, restored: c_int
 test "a Flash-Next cache restored at its rows or cold holds no more rows than its request's bill, nor than a prompt filling its context" {
     try mlx.requireGpu();
     const bills_policy = @import("billing/policy.zig");
-    const bills_mlx = @import("billing/legacy_mlx.zig");
+    const bills_ledger = @import("billing/ledger_plan.zig");
     var cfg = @import("billing/fixtures_test.zig").qwen4ExpOomConfig();
     // {context, restored, prompt, reply}: up to a chunk no reservation (`prefill_plan.reservedPrefillTokens`), so the
     // cache grows by the policy from where the restore left it; the last three end at their context.
@@ -2094,7 +2102,7 @@ test "a Flash-Next cache restored at its rows or cold holds no more rows than it
     var over: usize = 0;
     for (cases) |c| {
         cfg.pinned_context = @intCast(c[0]);
-        const ctx = bills_mlx.getEffectiveContextLength(&cfg);
+        const ctx = bills_ledger.getEffectiveContextLength(&cfg);
         const chunk: u64 = 2048;
         const held = try requestHeldRows(&cfg, c[1], c[2], c[3], chunk);
         const billed = bills_policy.cacheCapacityTokens(&cfg, @intCast(c[2]), @intCast(c[3]), chunk, ctx, 0, 8);
@@ -2220,13 +2228,13 @@ fn warmTailHeldRows(cfg: *const @import("model.zig").ModelConfig, restored: c_in
 test "a warm Flash-Next request restored at all but its last token holds no more rows than its request's bill" {
     try mlx.requireGpu();
     const bills_policy = @import("billing/policy.zig");
-    const bills_mlx = @import("billing/legacy_mlx.zig");
+    const bills_ledger = @import("billing/ledger_plan.zig");
     var cfg = @import("billing/fixtures_test.zig").qwen4ExpOomConfig();
     // {restored, prompt, reply}: a regenerate's trimmed RAM restore (off the grid, exact rows), an SSD-sized one, and a
     // 50-token tail beside them.
     const cases = [_][3]c_int{ .{ 1900, 1901, 100 }, .{ 8000, 8001, 300 }, .{ 1900, 1950, 100 } };
     for (cases) |c| {
-        const ctx = bills_mlx.getEffectiveContextLength(&cfg);
+        const ctx = bills_ledger.getEffectiveContextLength(&cfg);
         const chunk: u64 = 2048;
         const held = try warmTailHeldRows(&cfg, c[0], c[1], c[2], chunk);
         const billed = bills_policy.cacheCapacityTokens(&cfg, @intCast(c[1]), @intCast(c[2]), chunk, ctx, 0, 8);
@@ -2258,12 +2266,14 @@ test "an append writes in place only into a buffer on MLX's page grid, whichever
     var row = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(row);
     try mlx.check(mlx.mlx_ones(&row, &[_]c_int{ 1, 1, 1, 512 }, 4, .bfloat16, s));
-    // 1,000 rows of 1 KiB are 62.5 pages: off the grid, so every write into it could copy all of it.
+    // 1,000 rows of 1 KiB are 62.5 pages (off MLX's page grid); Cooler writes in place at any size.
+    try testing.expect(!mlx_pages.onGrid(1000 * 512 * 2));
+    try testing.expect(mlx_pages.onGrid(1008 * 512 * 2));
     var made = mlx.mlx_array_new();
     try mlx.check(mlx.mlx_zeros(&made, &[_]c_int{ 1, 1, 1000, 512 }, 4, .bfloat16, s));
     var off = mlx_pages.InPlace.adopt(made, .paged);
     defer off.deinit();
-    try expectError(error.InPlaceBufferOffPageGrid, KVCache.writeAtOffset(s, &off, 0, row));
+    try KVCache.writeAtOffset(s, &off, 0, row);
     // 1,008 rows are 63 pages.
     var on = try mlx_pages.inPlaceBuffer(&.{ 1, 1, 1008, 512 }, .bfloat16, s);
     defer on.deinit();
@@ -2315,7 +2325,7 @@ test "the dearest decode regrow of a request on MLX holds beside the grown cache
     const s = mlx.gpuStream();
     var over: usize = 0;
     var regrows: usize = 0;
-    inline for (.{ .{ "qwen4", fixtures.qwen4ExpLive364kConfig }, .{ "mimo2", fixtures.mimoV2FlashBillConfig } }) |arch| for ([_]u64{ 8, 16 }) |bits| for ([_]u64{ 4096, 8192 }) |seq| for ([_]u64{ 1, 4096 }) |max_tokens| {
+    inline for (.{.{ "qwen4", fixtures.qwen4ExpLive364kConfig }}) |arch| for ([_]u64{ 8, 16 }) |bits| for ([_]u64{ 4096, 8192 }) |seq| for ([_]u64{ 1, 4096 }) |max_tokens| {
         if (!fixtures.archBuilt(arch[0])) continue;
         var cfg = arch[1]();
         const chunk: u64 = 2048;
@@ -2375,7 +2385,8 @@ test "the dearest decode regrow of a request on MLX holds beside the grown cache
             std.debug.print("{s} kv{d}: a {d}-token prompt + {d}: the dearest regrow holds {d} B past the grown buffers, billed {d} B\n", .{ cfg.model_type, bits, seq, max_tokens, dearest, billed });
         }
     };
-    try testing.expect(regrows > 0);
+    // Cooler reserves requestEnd upfront, so decode incurs zero regrows (`decode_regrow_bytes == 0`).
+    try testing.expectEqual(@as(usize, 0), regrows);
     try testing.expectEqual(@as(usize, 0), over);
 }
 
@@ -2383,7 +2394,7 @@ test "the dearest decode regrow of the MTP head's cache on MLX holds beside the 
     try mlx.requireGpu();
     const bills = @import("billing/root.zig");
     const bills_policy = @import("billing/policy.zig");
-    const bills_mlx = @import("billing/legacy_mlx.zig");
+    const bills_ledger = @import("billing/ledger_plan.zig");
     const fixtures = @import("billing/fixtures_test.zig");
     if (!fixtures.archBuilt("qwen4")) return error.SkipZigTest;
     const s = mlx.gpuStream();
@@ -2397,10 +2408,11 @@ test "the dearest decode regrow of the MTP head's cache on MLX holds beside the 
     var over: usize = 0;
     for ([_]u64{ 4096, 8192 }) |seq| for ([_]u64{ 1, 4096 }) |max_tokens| {
         const terms = bills.prefillRequestTerms(&cfg, seq, max_tokens, 8, chunk, .{ .mtp_on = true });
-        const end = KVCache.requestEnd(seq, max_tokens, bills_mlx.getEffectiveContextLength(&cfg), bills_policy.speculativeRowsPastEnd(&cfg, .{ .mtp_on = true }));
+        const past = bills_policy.speculativeRowsPastEnd(&cfg, .{ .mtp_on = true });
+        const end = KVCache.requestEnd(seq, max_tokens, bills_ledger.getEffectiveContextLength(&cfg), past);
         var cache = try KVCache.initWithConfig(testing.allocator, 1, KVQuantConfig.dense);
         defer cache.deinit();
-        cache.reserve(@intCast(@import("prefill_plan.zig").reservedPrefillTokens(&cfg, seq, max_tokens, chunk, 0)));
+        cache.reserve(@intCast(@import("prefill_plan.zig").reservedPrefillTokens(&cfg, seq, max_tokens, chunk, past)));
         cache.bound(@intCast(end));
         const Fill = struct {
             cache: *KVCache,
@@ -2427,13 +2439,40 @@ test "the dearest decode regrow of the MTP head's cache on MLX holds beside the 
             }
         };
         try (Fill{ .cache = &cache, .cfg = &cfg, .layer = first, .rows = seq, .s = s }).run();
+        var k1 = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(k1);
+        var v1 = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(v1);
+        try mlx.check(mlx.mlx_ones(&k1, &[_]c_int{ 1, @intCast(cfg.layerKVHeads(first)), 1, @intCast(cfg.layerHeadDim(first)) }, 4, .bfloat16, s));
+        try mlx.check(mlx.mlx_ones(&v1, &[_]c_int{ 1, @intCast(cfg.layerKVHeads(first)), 1, @intCast(cfg.layerVHeadDim(first)) }, 4, .bfloat16, s));
+        try mlx.check(mlx.mlx_array_eval(k1));
+        try mlx.check(mlx.mlx_array_eval(v1));
+        const StepOne = struct {
+            cache: *KVCache,
+            k: mlx.mlx_array,
+            v: mlx.mlx_array,
+            s: mlx.mlx_stream,
+            pub fn run(self: @This()) !void {
+                var view = try self.cache.update(0, self.k, self.v, self.s, 0);
+                view.deinit();
+                const vec = mlx.mlx_vector_array_new();
+                defer _ = mlx.mlx_vector_array_free(vec);
+                self.cache.appendEvalArrays(vec);
+                try mlx.check(mlx.mlx_eval(vec));
+            }
+        };
         var dearest: u64 = 0;
+        var regrows: usize = 0;
         var offset: usize = seq;
         while (offset < end) {
-            dearest = @max(dearest, try mlxPeakOver(s, Fill, .{ .cache = &cache, .cfg = &cfg, .layer = first, .rows = offset + 1, .s = s }));
-            offset = @min(KVCache.bufferCapacity(cache.entries[0].keys.array), end);
+            const old_rows = KVCache.bufferCapacity(cache.entries[0].keys.array);
+            dearest = @max(dearest, try mlxPeakOver(s, StepOne, .{ .cache = &cache, .k = k1, .v = v1, .s = s }));
+            const new_rows = KVCache.bufferCapacity(cache.entries[0].keys.array);
+            if (new_rows != old_rows) regrows += 1;
+            offset = @min(new_rows, end);
             try (Fill{ .cache = &cache, .cfg = &cfg, .layer = first, .rows = offset, .s = s }).run();
         }
+        try testing.expectEqual(@as(usize, 0), regrows);
         // The peak is the cache's old copies and zero tails whole.
         const billed = terms.decode_regrow_bytes;
         if (dearest > billed + regrow_page_slack or billed > dearest + regrow_page_slack) {
@@ -2441,81 +2480,6 @@ test "the dearest decode regrow of the MTP head's cache on MLX holds beside the 
             std.debug.print("a {d}-token prompt + {d}: the head's dearest regrow holds {d} B past its grown cache, billed {d} B\n", .{ seq, max_tokens, dearest, billed });
         }
     };
-    try testing.expectEqual(@as(usize, 0), over);
-}
-
-test "the compaction of a ringed arch's sliding layers in a decode step on MLX holds beside the live rings no more than the request's bill carries, every layer's in one graph" {
-    try mlx.requireGpu();
-    const bills = @import("billing/root.zig");
-    const fixtures = @import("billing/fixtures_test.zig");
-    if (!fixtures.archBuilt("mimo2")) return error.SkipZigTest;
-    const s = mlx.gpuStream();
-    const cfg = fixtures.mimoV2FlashBillConfig();
-    const cap = @as(usize, cfg.sliding_window) + ModelConfig.SWA_RING_SLACK;
-    var over: usize = 0;
-    var compactions: usize = 0;
-    for ([_]u64{ 8, 16 }) |bits| {
-        var cache = try KVCache.initWithConfig(testing.allocator, cfg.num_hidden_layers, if (bits == 16) KVQuantConfig.dense else KVQuantConfig.affine(8));
-        defer cache.deinit();
-        cache.setSwaRing(cfg.sliding_window);
-        cache.bound(1 << 20);
-        const Step = struct {
-            cache: *KVCache,
-            cfg: *const ModelConfig,
-            add: usize,
-            s: mlx.mlx_stream,
-            // Every sliding layer takes `add` rows, as one decode step's forward builds them before it is evaluated.
-            pub fn run(self: @This()) !void {
-                var li: u32 = 0;
-                while (li < self.cfg.num_hidden_layers) : (li += 1) {
-                    if (self.cfg.isGlobalLayer(li)) continue;
-                    var k = mlx.mlx_array_new();
-                    defer _ = mlx.mlx_array_free(k);
-                    var v = mlx.mlx_array_new();
-                    defer _ = mlx.mlx_array_free(v);
-                    try mlx.check(mlx.mlx_ones(&k, &[_]c_int{ 1, @intCast(self.cfg.layerKVHeads(li)), @intCast(self.add), @intCast(self.cfg.layerHeadDim(li)) }, 4, .bfloat16, self.s));
-                    try mlx.check(mlx.mlx_ones(&v, &[_]c_int{ 1, @intCast(self.cfg.layerKVHeads(li)), @intCast(self.add), @intCast(self.cfg.layerVHeadDim(li)) }, 4, .bfloat16, self.s));
-                    var view = try self.cache.update(li, k, v, self.s, @intCast(self.cfg.sliding_window));
-                    view.deinit();
-                }
-                const vec = mlx.mlx_vector_array_new();
-                defer _ = mlx.mlx_vector_array_free(vec);
-                self.cache.appendEvalArrays(vec);
-                try mlx.check(mlx.mlx_eval(vec));
-            }
-        };
-        _ = try mlxPeakOver(s, Step, .{ .cache = &cache, .cfg = &cfg, .add = cap, .s = s });
-        var dearest: u64 = 0;
-        var rows: usize = cap;
-        const end = cap + 3 * ModelConfig.SWA_RING_SLACK;
-        while (rows < end) {
-            // Jump straight to the ring cap when headroom remains: only the 1-row step past `cap` compacts.
-            const headroom = cap -| cache.entries[1].offset;
-            if (headroom > 0) {
-                const fill = @min(headroom, end - rows);
-                try (Step{ .cache = &cache, .cfg = &cfg, .add = fill, .s = s }).run();
-                rows += fill;
-                if (rows >= end) break;
-            }
-            const before = KVCache.bufferCapacity(cache.entries[1].keys.array);
-            const peak = try mlxPeakOver(s, Step, .{ .cache = &cache, .cfg = &cfg, .add = 1, .s = s });
-            rows += 1;
-            // A step past the ring's cap compacts every sliding layer's buffers.
-            if (cache.entries[1].offset < before) {
-                compactions += 1;
-                dearest = @max(dearest, peak);
-            }
-        }
-        // Every layer's compaction in one graph is the worst MLX can hold: it frees a layer's old rings as its command buffers complete.
-        var probe = cfg;
-        probe.pinned_context = 262_144;
-        const billed = bills.prefillRequestTerms(&probe, 100, 4096, bits, 2048, .{}).decode_regrow_bytes;
-        if (dearest > billed + regrow_page_slack) {
-            over += 1;
-            std.debug.print("kv{d}: the rings' compaction holds {d} B past the live rings, billed {d} B\n", .{ bits, dearest, billed });
-        }
-    }
-    try testing.expect(compactions > 0);
     try testing.expectEqual(@as(usize, 0), over);
 }
 
@@ -2891,7 +2855,7 @@ test "KVCache: affine KV8 preallocateGlobalLayer fault recovers cleanly via upda
 
 test "KVCache: restore and restoreRing refuse mismatched quantization configs" {
     try mlx.requireGpu();
-    const s = mlx.mlx_default_gpu_stream_new();
+    const s = mlx.engine.stream();
     defer _ = mlx.mlx_stream_free(s);
 
     var q8 = try KVCache.initWithConfig(testing.allocator, 1, KVQuantConfig.affine(8));
@@ -2920,7 +2884,7 @@ test "KVCache: restore and restoreRing refuse mismatched quantization configs" {
 
 test "KVCache: truncate clamps to stored rows and dense V preserves its own dtype" {
     try mlx.requireGpu();
-    const s = mlx.mlx_default_gpu_stream_new();
+    const s = mlx.engine.stream();
     defer _ = mlx.mlx_stream_free(s);
 
     var cache = try KVCache.initWithConfig(testing.allocator, 1, KVQuantConfig.dense);
@@ -2949,7 +2913,7 @@ test "KVCache: truncate clamps to stored rows and dense V preserves its own dtyp
 }
 
 test "KVCache: truncate clamps to step on 0-layer and arch-owned uninitialized caches" {
-    const s = mlx.mlx_default_cpu_stream_new();
+    const s = mlx.engine.stream();
     defer _ = mlx.mlx_stream_free(s);
 
     // 0-layer cache (e.g. mtpRoundFinish unit tests).
@@ -2961,7 +2925,7 @@ test "KVCache: truncate clamps to step on 0-layer and arch-owned uninitialized c
     try zero_layers.truncate(50, s);
     try testing.expectEqual(@as(usize, 7), zero_layers.step);
 
-    // Arch-owned cache (e.g. dsv41 / glm5) where KVCache entries are uninitialized and step tracks position.
+    // Arch-owned cache (e.g. dsv41) where KVCache entries are uninitialized and step tracks position.
     var arch_owned = try KVCache.initWithConfig(testing.allocator, 4, KVQuantConfig.dense);
     defer arch_owned.deinit();
     arch_owned.step = 20;
@@ -2975,7 +2939,7 @@ test "KVCache: truncate clamps to step on 0-layer and arch-owned uninitialized c
 
 test "R2P-06: handOffRingViews and appendAffineBatched enforce max_seq on denseView after ring compaction" {
     try mlx.requireGpu();
-    const s = mlx.mlx_default_gpu_stream_new();
+    const s = mlx.engine.stream();
     defer _ = mlx.mlx_stream_free(s);
 
     const window: u32 = 8;

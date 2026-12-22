@@ -7,10 +7,11 @@
 //! `PrefillHost`) and function-pointer hook bundles (`PrefillHooks`) with zero `anytype`.
 const std = @import("std");
 const builtin = @import("builtin");
+const shared_cell = @import("../shared_cell.zig");
 const arch_drafter = @import("../arch/drafter.zig");
 const arch_handle = @import("../arch/handle.zig");
 const cache_stats = @import("../cache_stats.zig");
-const dflash_mod = @import("../dflash.zig");
+const err_name = @import("../err_name.zig");
 const generate_mod = @import("../generate.zig");
 const io_util = @import("../io_util.zig");
 const kv_disk_cache = @import("../kv_disk_cache.zig");
@@ -49,28 +50,17 @@ pub const Phase = enum { restore, encode, plan, chunks };
 pub var record_restore_only_for_test: if (builtin.is_test) bool else void = if (builtin.is_test) false else {};
 
 /// Where a hot-cache lookup restores an arch whose state is not the slot's SSM entries.
-pub const RestoreTarget = struct {
-    rec: prefix_cache_mod.Recurrent,
-    /// The restore carries the assistant context.
-    takes_dflash: bool = false,
-    /// The restore carries the MTP head's history.
-    takes_mtp: bool = false,
-    /// The restore log line's prefix.
-    log_tag: []const u8 = "[prefix]",
-};
+pub const RestoreTarget = @import("../arch/sched_types.zig").RestoreTarget;
 
 /// A lookup's restore targets and its accumulated lookup/restore time.
 pub const Lookup = struct {
     target: ?RestoreTarget,
     rec: prefix_cache_mod.Recurrent,
-    dfl: ?dflash_mod.DflashCtx = null,
-    dfl_base: usize = 0,
     mtp: ?generate_mod.MtpCacheRef = null,
     mtp_base: usize = 0,
     ns: u64 = 0,
 
     pub fn deinit(l: *Lookup) void {
-        if (l.dfl) |*dc| dc.deinit();
         if (l.mtp) |*mc| mc.deinit();
     }
 };
@@ -95,7 +85,6 @@ pub const PrefillSlot = struct {
     has_tools: bool = false,
     enable_thinking: bool = false,
     enable_drafter: bool = false,
-    dflash: ?*dflash_mod.DflashModel = null,
     enable_mtp: bool = false,
     return_progress: bool = false,
     mtp: ?arch_drafter.Drafter = null,
@@ -192,7 +181,6 @@ pub const PrefillHooks = struct {
     admit_static_ledger: *const fn (sch: *anyopaque, slot: *anyopaque) anyerror!void = noopAdmitLedger,
     bind_mrope: *const fn (slot: *anyopaque) anyerror!void = noopBindMrope,
     release_group: *const fn (xfm: *Trunk, ctx: *model_handle.ForwardCtx) anyerror!void = noopReleaseGroup,
-    native_dflash_armed: *const fn (slot: *anyopaque) bool = noopBoolSlot,
     add_live_shared: *const fn (allocator: std.mem.Allocator, sch: *anyopaque, model: usize, exclude_slot: *anyopaque, out: *std.ArrayList(u64)) anyerror!void = noopAddLiveShared,
     add_live: *const fn (allocator: std.mem.Allocator, sch: *anyopaque, model: usize, out: *std.ArrayList(u64)) anyerror!void = noopAddLive,
     admission_pass_armed: *const fn (cfg: ?*const model_mod.ModelConfig) bool = noopAdmissionArmed,
@@ -274,20 +262,27 @@ pub const PrefillHost = struct {
 
 /// Kill switch for prefill-side interleaving (`SUSHI_PREFILL_INTERLEAVE=0`: a prefill that started
 /// runs to its end before another, at its own width, and streams tick once after each). Default ON.
-var prefill_interleave_cached: std.atomic.Value(u8) = .init(0);
+pub const SharedState = struct {
+    prefill_interleave_cached: std.atomic.Value(u8) = .init(0),
+};
+pub const state_cell = shared_cell.Shared(SharedState, "prefill_driver_state", .{});
+inline fn shared() *SharedState {
+    return state_cell.get();
+}
 
 pub fn prefillInterleaveEnabled() bool {
-    const cached = prefill_interleave_cached.load(.acquire);
+    const s = shared();
+    const cached = s.prefill_interleave_cached.load(.acquire);
     if (cached != 0) return cached == 2;
     const raw = std.c.getenv("SUSHI_PREFILL_INTERLEAVE");
     const on = raw == null or !std.mem.eql(u8, std.mem.sliceTo(raw.?, 0), "0");
-    prefill_interleave_cached.store(if (on) 2 else 1, .release);
+    s.prefill_interleave_cached.store(if (on) 2 else 1, .release);
     return on;
 }
 
 pub fn swapPrefillInterleaveForTest(next: ?bool) ?bool {
     const encoded: u8 = if (next) |on| (if (on) 2 else 1) else 0;
-    const prev = prefill_interleave_cached.swap(encoded, .acq_rel);
+    const prev = shared().prefill_interleave_cached.swap(encoded, .acq_rel);
     return switch (prev) {
         0 => null,
         1 => false,
@@ -543,7 +538,7 @@ pub fn publishRestoredPrefill(
 pub fn failPrefill(slot: *const PrefillSlot, err: anyerror, hooks: *const prefix_ops.PrefixHooks) void {
     var detail_buf: [512]u8 = undefined;
     const settled = mlx.settledErrorDetail(err, &detail_buf);
-    const name = @errorName(settled.err);
+    const name = err_name.format(settled.err);
     if (settled.detail) |detail| {
         log.err("[scheduler] prefill failed for slot: {s} ({s}) req={d} arena={s}\n", .{ name, detail, slot.request_id, mlx.engine.sessionModeName() });
     } else {
@@ -573,7 +568,6 @@ pub fn restoreLookup(
     disk_arm: prefix_cache_mod.DiskArm,
 ) !prefix_cache_mod.LookupResult {
     const target = lk.target;
-    const dfl_restore: ?prefix_cache_mod.DflashTarget = if (lk.dfl) |*dc| .{ .cache = &dc.cache, .base_pos = &lk.dfl_base } else null;
     const mtp_kv: ?*KVCache = if (lk.mtp) |*mc| mc.kv() else null;
     const mtp_head: ?*Trunk = if (lk.mtp) |*mc| mc.head() else null;
     var live_shared: std.ArrayList(u64) = .empty;
@@ -593,7 +587,6 @@ pub fn restoreLookup(
         slot.vision_key,
         slot.media_start,
         slot.media_chain,
-        if (target == null or target.?.takes_dflash) dfl_restore else null,
         if (target == null or target.?.takes_mtp) (if (mtp_kv) |k| .{ .cache = k, .base_pos = &lk.mtp_base, .head = mtp_head } else null) else null,
         @intFromPtr(slot.raw),
         slot.skipPrefixCache(),
@@ -640,12 +633,10 @@ pub fn SlotPrefillFor(comptime MediaEncode: type) type {
 
         use_head_mtp: bool = false,
         use_drafter_rounds: bool = false,
-        use_dflash: bool = false,
         hot_matched: u32 = 0,
         /// Restored rows belong to this slot (checkout or SSD restore) and are credited in admission.
         hot_checked_out: bool = false,
         /// Spec caches restored with the prefix until `PrefillJob.init` adopts them.
-        dflash_restored: ?dflash_mod.DflashCtx = null,
         mtp_restored: ?generate_mod.MtpRestored = null,
         vision_consumed: usize = 0,
         vision_skipped: usize = 0,
@@ -700,7 +691,6 @@ pub fn SlotPrefillFor(comptime MediaEncode: type) type {
             }
             if (sp.job) |*j| j.deinit();
             if (sp.media) |*m| m.end();
-            if (sp.dflash_restored) |*dc| dc.deinit();
             if (sp.mtp_restored) |*mr| mr.cache.deinit();
             slot.cache.ring_marks = &.{};
             _ = sp.inflight_tokens.fetchSub(sp.gauge_tokens, .monotonic);
@@ -925,20 +915,13 @@ pub fn SlotPrefillFor(comptime MediaEncode: type) type {
                 module_spec_rollback,
                 slot.enable_mtp,
                 slot.mtp != null,
-                slot.enable_drafter,
-                slot.dflash != null,
             );
             const use_mtp = wiring.use_mtp;
             const use_drafter_rounds = use_mtp and if (slot.mtp) |h| h.usesDrafterRounds() else false;
             const use_head_mtp = use_mtp and !use_drafter_rounds;
-            const use_dflash = wiring.use_dflash or host.hooks.native_dflash_armed(slot.raw);
-            log.debug("[spec-wiring] mtp={} dflash={} (slot: drafter_flag={} dflash_handle={})\n", .{
-                use_mtp,             use_dflash,
-                slot.enable_drafter, slot.dflash != null,
-            });
+            log.debug("[spec-wiring] mtp={}\n", .{use_mtp});
             sp.use_head_mtp = use_head_mtp;
             sp.use_drafter_rounds = use_drafter_rounds;
-            sp.use_dflash = use_dflash;
         }
 
         /// First prefill phase: admits request, wires spec modes, and runs prefix-cache lookup / stepped SSD restore.
@@ -965,7 +948,6 @@ pub fn SlotPrefillFor(comptime MediaEncode: type) type {
                 const target = host.hooks.restore_target(slot.raw, xfm_ptr);
                 sp.lookup = .{ .target = target, .rec = if (target) |t| t.rec else if (slot.ssm_entries) |e| .{ .ssm = e } else .none };
                 const lk = &sp.lookup.?;
-                if (sp.use_dflash and slot.dflash != null) lk.dfl = dflash_mod.DflashCtx.init(slot.allocator, slot.dflash.?, 0) catch null;
                 if (sp.use_head_mtp and slot.mtp != null) lk.mtp = slot.mtp.?.makeCache(slot.allocator) catch null;
                 lookup_res = restoreLookup(host, slot, hc, lk, xfm_ptr, .stepped);
                 const pending = if (lookup_res) |r| r.pending else |_| false;
@@ -1001,8 +983,6 @@ pub fn SlotPrefillFor(comptime MediaEncode: type) type {
             const watch_prefill = slot.return_progress or sp.observed;
             var hot_matched: u32 = 0;
             var hot_checked_out: bool = false;
-            var dflash_restored: ?dflash_mod.DflashCtx = null;
-            errdefer if (dflash_restored) |*dc| dc.deinit();
             var mtp_restored: ?generate_mod.MtpRestored = null;
             errdefer if (mtp_restored) |*mr| mr.cache.deinit();
             var lookup = lookup_res catch |err| blk: {
@@ -1038,15 +1018,6 @@ pub fn SlotPrefillFor(comptime MediaEncode: type) type {
                     break :blk null;
                 };
             }
-            if (lk.dfl) |*dc| {
-                if (lookup.dflash_base != null and lk.dfl_base + dc.cache.step == hot_matched) {
-                    dc.base_pos = lk.dfl_base;
-                    dflash_restored = dc.*;
-                } else {
-                    dc.deinit();
-                }
-                lk.dfl = null;
-            }
             if (lk.mtp) |*mc| {
                 if (lookup.mtp_base != null and lk.mtp_base + mc.step() == hot_matched) {
                     mtp_restored = .{ .cache = mc.*, .base = lk.mtp_base };
@@ -1075,10 +1046,6 @@ pub fn SlotPrefillFor(comptime MediaEncode: type) type {
                 if (!ok) {
                     slot.cache.truncate(0, xfm_ptr.s) catch {};
                     if (slot.ssm_entries) |ents| prefix_cache_mod.HotPrefixCache.resetSsmEntries(ents);
-                    if (dflash_restored) |*dc| {
-                        dc.deinit();
-                        dflash_restored = null;
-                    }
                     if (mtp_restored) |*mr| {
                         mr.cache.deinit();
                         mtp_restored = null;
@@ -1098,8 +1065,6 @@ pub fn SlotPrefillFor(comptime MediaEncode: type) type {
                 .matched = hot_matched,
                 .cache = slot.cache,
                 .rec = lk.rec,
-                .dflash = if (dflash_restored) |*d| d else null,
-                .dflash_base = lookup.dflash_base,
                 .mtp = if (mtp_restored) |*m| &m.cache else null,
                 .mtp_base = lookup.mtp_base,
                 .entry_id = lookup.entry_id,
@@ -1107,7 +1072,6 @@ pub fn SlotPrefillFor(comptime MediaEncode: type) type {
             });
             sp.hot_matched = hot_matched;
             sp.hot_checked_out = hot_checked_out;
-            sp.dflash_restored = takeOwned(dflash_mod.DflashCtx, &dflash_restored);
             sp.mtp_restored = takeOwned(generate_mod.MtpRestored, &mtp_restored);
             sp.vision_consumed = if (hot_matched > 0)
                 prefill_plan.countSpliceRows(@ptrCast(slot.full_prompt[0..hot_matched]), xfm_ptr.config.image_token_id, xfm_ptr.config.video_token_id)
@@ -1302,7 +1266,6 @@ pub fn SlotPrefillFor(comptime MediaEncode: type) type {
             slot.cache.ring_marks = slot.ring_cps.markSlice();
 
             // Transfer ownership of restored spec caches before `PrefillJob.init` so errdefers never double-free.
-            const dflash_pass = takeOwned(dflash_mod.DflashCtx, &sp.dflash_restored);
             const mtp_pass = takeOwned(generate_mod.MtpRestored, &sp.mtp_restored);
             if (slot.model.prefix_cache) |*hc| hc.donateCheckout(@intFromPtr(slot.raw));
             if (hot_checked_out) slot.cache.adoptRestored();
@@ -1320,16 +1283,13 @@ pub fn SlotPrefillFor(comptime MediaEncode: type) type {
                 slot.eos_token_ids,
                 .{
                     .drafter_block_size = slot.spec_cfg.drafter_block_size,
-                    .dflash_enabled = sp.use_dflash,
-                    .dflash = if (sp.use_dflash) slot.dflash else null,
-                    .dflash_block_size = slot.spec_cfg.drafter_block_size,
                     .mtp_enabled = sp.use_head_mtp,
                     .mtp = if (sp.use_head_mtp) slot.mtp else null,
                     .model_has_mtp = slot.mtp != null,
                     .mtp_depth = slot.spec_cfg.mtp_depth,
                     .lookup_prompt = slot.full_prompt,
                     .ctx = slot.ctx.*,
-                    .skip_lazy_preforward = !sp.use_head_mtp and !sp.use_dflash,
+                    .skip_lazy_preforward = !sp.use_head_mtp,
                     .drafter_enabled = sp.use_drafter_rounds,
                     .ssm_checkpoint_stride = cp_stride,
                     .ssm_checkpoint_max = cp_max,
@@ -1338,7 +1298,6 @@ pub fn SlotPrefillFor(comptime MediaEncode: type) type {
                     .ssm_checkpoint_pos_offset = hot_matched,
                     .vision_rows_before = if (slot.vision_embeddings.* != null) sp.vision_consumed - sp.vision_skipped else 0,
                     .pinned_prefill_chunk = req_prefill_chunk,
-                    .dflash_ctx_restored = dflash_pass,
                     .mtp_cache_restored = mtp_pass,
                     .cancel_flag = slot.cancelled,
                     .cancelled_checkpoint_sink = slot.cancelledPrefillSink(),

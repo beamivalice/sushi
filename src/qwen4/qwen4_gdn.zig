@@ -1,6 +1,8 @@
 const trunk_mod = @import("../trunk.zig");
+const arch_msl = @import("msl.zig");
 const QsaCfgCache = trunk_mod.QsaCfgCache;
 const qwen4_common = @import("qwen4_common.zig");
+const qwen4_state = @import("qwen4_state.zig");
 const model = @import("../model.zig");
 const mtp_mod = @import("../mtp.zig");
 const trunk_helpers_test = @import("../trunk_helpers_test.zig");
@@ -149,109 +151,8 @@ const GDN_BLOCK_T: u32 = 32;
 // state loads/stores go through vec<StT,4> (theirs hard-codes float4 — their
 // state is fp32, ours rides the bf16 ssm_state buffer exactly like the stock
 // kernel, so cross-chunk behavior is unchanged).
-const GDN_KERNEL_BLOCKED_BODY =
-    \\constexpr int DB = 32;                             // dv rows per threadgroup
-    \\const int tid = thread_position_in_threadgroup.x;  // 0..255
-    \\const int blk = threadgroup_position_in_grid.x;    // Dv/DB block
-    \\const int hv  = threadgroup_position_in_grid.y;
-    \\const int b   = threadgroup_position_in_grid.z;
-    \\const int hk  = hv / (Hv / Hk);
-    \\const int dv0 = blk * DB;
-    \\
-    \\// thread -> (dv row, 16-wide d segment); 8 threads per dv row, all in
-    \\// the same simdgroup (lane = (dvr%4)*8 + seg).
-    \\const int dvr = tid / 8;            // 0..31
-    \\const int seg = tid % 8;            // 0..7
-    \\const int d0  = seg * 16;
-    \\
-    \\threadgroup InT k_s[TB][Dk + 8];
-    \\threadgroup InT q_s[TB][Dk + 8];
-    \\threadgroup InT v_s[TB][DB + 8];
-    \\threadgroup float g_s[TB];
-    \\threadgroup float b_s[TB];
-    \\
-    \\auto k_base = k + ((size_t)b * T * Hk + hk) * Dk;
-    \\auto q_base = q + ((size_t)b * T * Hk + hk) * Dk;
-    \\auto v_base = v + ((size_t)b * T * Hv + hv) * Dv + dv0;
-    \\const size_t krow = (size_t)Hk * Dk;
-    \\
-    \\// state fragment in registers: [dv0+dvr][d0..d0+16]
-    \\float4 st[4];
-    \\{
-    \\    const device vec<StT,4>* S_in = (const device vec<StT,4>*)(
-    \\        state_in + (((size_t)b * Hv + hv) * Dv + dv0 + dvr) * Dk + d0);
-    \\    for (int i = 0; i < 4; ++i) st[i] = float4(S_in[i]);
-    \\}
-    \\
-    \\device OutT* y_base = y + ((size_t)b * T * Hv + hv) * Dv + dv0;
-    \\
-    \\for (int t0 = 0; t0 < T; t0 += TB) {
-    \\    const int tt = min(TB, T - t0);
-    \\    // cooperative staging (coalesced): k/q rows, v slice, g/beta
-    \\    for (int p = tid; p < tt * Dk; p += 256) {
-    \\        const int r = p / Dk, d = p % Dk;
-    \\        k_s[r][d] = static_cast<InT>(k_base[(size_t)(t0 + r) * krow + d]);
-    \\        q_s[r][d] = static_cast<InT>(q_base[(size_t)(t0 + r) * krow + d]);
-    \\    }
-    \\    for (int p = tid; p < tt * DB; p += 256) {
-    \\        const int r = p / DB, d = p % DB;
-    \\        v_s[r][d] = static_cast<InT>(v_base[(size_t)(t0 + r) * Hv * Dv + d]);
-    \\    }
-    \\    for (int p = tid; p < tt; p += 256) {
-    \\        g_s[p] = (float)g[((size_t)b * T + t0 + p) * Hv + hv];
-    \\        b_s[p] = (float)beta[((size_t)b * T + t0 + p) * Hv + hv];
-    \\    }
-    \\    threadgroup_barrier(mem_flags::mem_threadgroup);
-    \\
-    \\    for (int t = 0; t < tt; ++t) {
-    \\        const float gt = g_s[t];
-    \\        const float bt = b_s[t];
-    \\        const threadgroup vec<InT,4>* k4 =
-    \\            (const threadgroup vec<InT,4>*)&k_s[t][d0];
-    \\        const threadgroup vec<InT,4>* q4 =
-    \\            (const threadgroup vec<InT,4>*)&q_s[t][d0];
-    \\        float4 kf[4];
-    \\        for (int i = 0; i < 4; ++i) kf[i] = float4(k4[i]);
-    \\        // kv_mem = (g*state) . k ; decay applied to state first
-    \\        float4 p4 = 0.0f;
-    \\        for (int i = 0; i < 4; ++i) {
-    \\            st[i] *= gt;
-    \\            p4 += st[i] * kf[i];
-    \\        }
-    \\        float part = p4.x + p4.y + p4.z + p4.w;
-    \\        // reduce across the 8 segment-threads of this dv row
-    \\        part += simd_shuffle_down(part, 4);
-    \\        part += simd_shuffle_down(part, 2);
-    \\        part += simd_shuffle_down(part, 1);
-    \\        const float kv_mem = simd_shuffle(part, (tid % 32) / 8 * 8);
-    \\        const float delta = ((float)v_s[t][dvr] - kv_mem) * bt;
-    \\
-    \\        float4 o4 = 0.0f;
-    \\        for (int i = 0; i < 4; ++i) {
-    \\            st[i] += kf[i] * delta;
-    \\            o4 += st[i] * float4(q4[i]);
-    \\        }
-    \\        float out = o4.x + o4.y + o4.z + o4.w;
-    \\        out += simd_shuffle_down(out, 4);
-    \\        out += simd_shuffle_down(out, 2);
-    \\        out += simd_shuffle_down(out, 1);
-    \\        if (seg == 0) {
-    \\            y_base[(size_t)(t0 + t) * Hv * Dv + dvr] = static_cast<OutT>(out);
-    \\        }
-    \\    }
-    \\    threadgroup_barrier(mem_flags::mem_threadgroup);
-    \\}
-    \\
-    \\{
-    \\    device vec<StT,4>* S_out = (device vec<StT,4>*)(
-    \\        state_out + (((size_t)b * Hv + hv) * Dv + dv0 + dvr) * Dk + d0);
-    \\    for (int i = 0; i < 4; ++i) S_out[i] = vec<StT,4>(st[i]);
-    \\}
-;
 
-pub fn gdnBlockedSource(comptime tb: u32) [:0]const u8 {
-    return std.fmt.comptimePrint("constexpr int TB = {d};\n", .{tb}) ++ GDN_KERNEL_BLOCKED_BODY;
-}
+pub const gdnBlockedSource = arch_msl.qgdn.gdnBlockedSource;
 
 fn getGdnKernelBlocked(tb: u32) !mlx.mlx_fast_metal_kernel {
     inline for (GDN_BLOCKED_TBS, 0..) |cand, i| {
@@ -347,46 +248,8 @@ pub var gdn_batched_logged: bool = false;
 /// GatedDeltaNet gating chain: g = exp(-exp(A_log) * softplus(a + dt_bias)),
 /// computed in float32 for stability and returned as `gate_dtype` (an f32 gate also adds
 /// a + dt_bias in f32, as the HF reference does). Mirrors mlx-lm's `compute_g` (which is
-/// Compile the GatedDeltaNet gating chain (astype→exp→add→astype→exp→log1p→
-/// multiply→negative→exp→astype, ~10 dispatches) into one fused kernel, at the dtype
-/// `config.gdnGateDtype()` holds when the first call traces it.
-/// shapeless=true: pure elementwise chain, same trace for any [B,S,Hv].
-pub fn compileGdnGate(self: *Trunk) void {
-    const raw_closure = mlx.mlx_closure_new_func_payload(
-        &gdnGateClosureCallback,
-        @ptrCast(self),
-        null,
-    );
-    var compiled = mlx.mlx_closure{ .ctx = null };
-    const rc = mlx.mlx_compile(&compiled, raw_closure, true);
-    _ = mlx.mlx_closure_free(raw_closure);
-    if (rc == 0 and compiled.ctx != null) {
-        self.arch_state.qwen4.compiled_gdn_gate = compiled;
-        log.info("GDN gate compiled (kernel fusion enabled), g {s}\n", .{@tagName(self.config.gdnGateDtype())});
-    }
-}
-
-pub fn gdnGateClosureCallback(res: *mlx.mlx_vector_array, input: mlx.mlx_vector_array, payload: ?*anyopaque) callconv(.c) c_int {
-    const self: *Trunk = @ptrCast(@alignCast(payload.?));
-    var A_log = mlx.mlx_array_new();
-    defer _ = mlx.mlx_array_free(A_log);
-    if (mlx.mlx_vector_array_get(&A_log, input, 0) != 0) return -1;
-    var a = mlx.mlx_array_new();
-    defer _ = mlx.mlx_array_free(a);
-    if (mlx.mlx_vector_array_get(&a, input, 1) != 0) return -1;
-    var dt_bias = mlx.mlx_array_new();
-    defer _ = mlx.mlx_array_free(dt_bias);
-    if (mlx.mlx_vector_array_get(&dt_bias, input, 2) != 0) return -1;
-
-    const g = gdnGateChain(A_log, a, dt_bias, self.config.gdnGateDtype(), self.s) catch return -1;
-    const out_arr = [_]mlx.mlx_array{g};
-    res.* = mlx.mlx_vector_array_new_data(&out_arr, 1);
-    _ = mlx.mlx_array_free(g);
-    return 0;
-}
-
-/// `@mx.compile`d). Pure — serves as both the compiled-closure body and the uncompiled
-/// fallback. Returns owned array.
+/// Pure GatedDeltaNet gating chain: g = exp(-exp(A_log) * softplus(a + dt_bias)).
+/// Returns owned array.
 pub fn gdnGateChain(A_log: mlx.mlx_array, a: mlx.mlx_array, dt_bias: mlx.mlx_array, gate_dtype: mlx.mlx_dtype, s: mlx.mlx_stream) !mlx.mlx_array {
     var A_log_f32 = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(A_log_f32);
@@ -434,101 +297,7 @@ pub fn gdnGateChain(A_log: mlx.mlx_array, a: mlx.mlx_array, dt_bias: mlx.mlx_arr
     return g;
 }
 
-pub const GDN_PREWORK_SOURCE =
-    \\uint lane = thread_position_in_threadgroup.x;
-    \\// Grid row = b*S + r over the batch: q/k/v/g/beta/b/a are [B,S,..] flat
-    \\// so `row` indexes them directly; the conv taps + next state are per batch.
-    \\uint row = threadgroup_position_in_grid.y;
-    \\uint b = row / uint(seq);
-    \\uint r = row - b * uint(seq);
-    \\uint logical_head = threadgroup_position_in_grid.z;
-    \\const uint q_heads = uint(HK);
-    \\const uint k_head_base = uint(HK);
-    \\const uint v_head_base = 2 * uint(HK);
-    \\bool is_q = logical_head < q_heads;
-    \\bool is_k = logical_head >= k_head_base && logical_head < v_head_base;
-    \\uint head = is_q ? logical_head
-    \\           : (is_k ? logical_head - k_head_base : logical_head - v_head_base);
-    \\uint channel_base = is_q ? head * uint(DK)
-    \\                   : (is_k ? uint(HK) * uint(DK) + head * uint(DK)
-    \\                           : 2 * uint(HK) * uint(DK) + head * uint(DV));
-    \\T activated[4];
-    \\float sumsq = 0.0f;
-    \\for (uint i = 0; i < 4; ++i) {
-    \\    uint channel = channel_base + lane * 4 + i;
-    \\    float acc = 0.0f;
-    \\    for (uint tap = 0; tap < 4; ++tap) {
-    \\        uint input_row = r + tap;
-    \\        const T xv = input_row < uint(NKEEP)
-    \\            ? conv_state[(b * uint(NKEEP) + input_row) * uint(C) + channel]
-    \\            : qkv[(row + tap - uint(NKEEP)) * uint(QSTRIDE) + uint(QOFF) + channel];
-    \\        acc += float(xv) * float(conv_w[channel * 4 + tap]);
-    \\    }
-    \\    const T conv = T(acc);
-    \\    // MLX's unary Sigmoid formula (unary_ops.h), verbatim, in the tensor dtype.
-    \\    T sig;
-    \\    if (TAB) sig = sigtab[as_type<ushort>(conv)];
-    \\    else { T sy = T(1) / (T(1) + metal::exp(metal::abs(conv))); sig = conv < T(0) ? sy : T(1) - sy; }
-    \\    const T act = conv * sig;
-    \\    activated[i] = act;
-    \\    float value = float(act);
-    \\    sumsq += value * value;
-    \\}
-    \\if (is_q || is_k) {
-    \\    sumsq = simd_sum(sumsq);
-    \\    float inv = metal::precise::rsqrt(sumsq / float(DK) + 1e-6f);
-    \\    const T scale = is_q ? q_scale : k_scale;
-    \\    uint out_base = (row * uint(HK) + head) * uint(DK) + lane * 4;
-    \\    for (uint i = 0; i < 4; ++i) {
-    \\        // ones-weight rms_norm rounding (T(x*inv)), then the separate
-    \\        // scalar multiply's rounding — the composed chain's two casts.
-    \\        const T rms = T(1) * T(float(activated[i]) * inv);
-    \\        const T value = scale * rms;
-    \\        if (is_q) {
-    \\            q_out[out_base + i] = value;
-    \\        } else {
-    \\            k_out[out_base + i] = value;
-    \\        }
-    \\    }
-    \\} else {
-    \\    uint out_base = (row * uint(HV) + head) * uint(DV) + lane * 4;
-    \\    for (uint i = 0; i < 4; ++i) {
-    \\        v_out[out_base + i] = activated[i];
-    \\    }
-    \\    if (lane == 0) {
-    \\        // beta = sigmoid(b) (MLX unary formula); g = exp(-exp(A_log) *
-    \\        // softplus(a + dt_bias)) with the compiled chain's own casts:
-    \\        // GT add, f32 precise exp / log1p / exp, GT store.
-    \\        const T bv = b_in[row * uint(BSTRIDE) + uint(BOFF) + head];
-    \\        T bsig;
-    \\        if (TAB) bsig = sigtab[as_type<ushort>(bv)];
-    \\        else { T by = T(1) / (T(1) + metal::exp(metal::abs(bv))); bsig = bv < T(0) ? by : T(1) - by; }
-    \\        beta_out[row * uint(HV) + head] = bsig;
-    \\        const GT apd = GT(float(a_in[row * uint(ASTRIDE) + uint(AOFF) + head]) + float(dt_bias[head]));
-    \\        float sp = sushi_log1p(metal::precise::exp(float(apd)));
-    \\        float ea = metal::precise::exp(float(A_log[head]));
-    \\        g_out[row * uint(HV) + head] = GT(metal::precise::exp(-(ea * sp)));
-    \\    }
-    \\}
-    \\// Next conv state = rows [S, S+NKEEP) of concat(conv_state, qkv).
-    \\if (r + uint(NKEEP) >= uint(seq)) {
-    \\    uint state_row = r + uint(NKEEP) - uint(seq);
-    \\    uint raw_base = row * uint(QSTRIDE) + uint(QOFF) + channel_base + lane * 4;
-    \\    uint state_base = (b * uint(NKEEP) + state_row) * uint(C) + channel_base + lane * 4;
-    \\    for (uint i = 0; i < 4; ++i) {
-    \\        conv_out[state_base + i] = qkv[raw_base + i];
-    \\    }
-    \\}
-    \\if (r == 0) {
-    \\    for (uint rr = 0; rr + uint(seq) < uint(NKEEP); ++rr) {
-    \\        uint src_base = (b * uint(NKEEP) + rr + uint(seq)) * uint(C) + channel_base + lane * 4;
-    \\        uint dst_base = (b * uint(NKEEP) + rr) * uint(C) + channel_base + lane * 4;
-    \\        for (uint i = 0; i < 4; ++i) {
-    \\            conv_out[dst_base + i] = conv_state[src_base + i];
-    \\        }
-    \\    }
-    \\}
-;
+pub const GDN_PREWORK_SOURCE = arch_msl.qgdn.GDN_PREWORK_SOURCE;
 
 var gdn_prework_kernel: ?mlx.mlx_fast_metal_kernel = null;
 var gdn_prework_engaged: bool = false;
@@ -559,19 +328,16 @@ pub fn gdnVerifyFoldFor(seq_len: c_int) bool {
     return seq_len >= 2 and seq_len <= gdn_decode.MAX_SEQ and (gdn_verify_fold_override orelse false);
 }
 
-/// Maximum speculative verify width for a Qwen4 config (`mtp.MAX_DEPTH + 1`, or `sampler_draw.max_rows`
-/// when DFlash2 is loaded, which verifies up to 16 tokens per round).
-pub fn maxSpecVerifyRowsFor(cfg: *const @import("../model.zig").ModelConfig) usize {
-    const mtp_rows: usize = @intCast(@import("../mtp.zig").MAX_DEPTH + 1);
-    const dflash_rows: usize = if (cfg.dflash.loaded) @import("../sampler_draw.zig").max_rows else 0;
-    return @max(mtp_rows, dflash_rows);
+/// Maximum speculative verify width for a Qwen4 config (`mtp.MAX_DEPTH + 1`).
+pub fn maxSpecVerifyRowsFor(_: *const @import("../model.zig").ModelConfig) usize {
+    return @intCast(@import("../mtp.zig").MAX_DEPTH + 1);
 }
 
 /// Exact number of recurrent states `spec_state_fixed` must hold per linear layer for speculative verify.
 /// On standard Qwen4 geometry (kernel=4, dk=dv=128, hv%hk==0, !kda_vector_gate), solo and joined
 /// verify run `gdn_decode.stepFoldNocap` + `Replay` (0 extra state slots) across `2..mtp.MAX_DEPTH + 1`,
 /// or `gdn_decode.stepFold` (emitting `seq - 1` states) when `gdn_verify_fold_override` forces capture.
-/// When DFlash2 is loaded (`maxSpecVerifyRowsFor > gdn_decode.MAX_SEQ`), wide verify runs
+/// When wide verify rows exceed `gdn_decode.MAX_SEQ` (`maxSpecVerifyRowsFor > gdn_decode.MAX_SEQ`), wide verify runs
 /// `gated_delta_step_seq` whose trimmed capture output (`proof/ssm-gdn/SsmRollback.lean`: `stock_trim`,
 /// `trimmed_saving`) writes only rows `0..T-2` and needs `maxSpecVerifyRowsFor - 1` pre-allocated state
 /// slots so `spec_state_seq` stores into `spec_state_fixed` with zero pool asks and zero `PlanEscape`.
@@ -751,7 +517,7 @@ pub fn gdnPreworkFused(s: mlx.mlx_stream, in: GdnPreworkArgs) !?GdnPrework {
         }
     }
     var used_in_place = false;
-    if (in.direct_conv_out) |conv_dst| if (mlx.engine.isStream(s)) {
+    if (in.direct_conv_out) |conv_dst| {
         const q_shape = [_]c_int{ in.batch, in.seq, in.hk, in.dk };
         const v_shape = [_]c_int{ in.batch, in.seq, in.hv, in.dv };
         const st_shape = [_]c_int{ in.batch, nkeep, c_dim };
@@ -777,7 +543,7 @@ pub fn gdnPreworkFused(s: mlx.mlx_stream, in: GdnPreworkArgs) !?GdnPrework {
                 p.* = .{ .ctx = null };
             }
         }
-    };
+    }
     if (!used_in_place) {
         var outputs_vec = mlx.mlx_vector_array_new();
         defer _ = mlx.mlx_vector_array_free(outputs_vec);
@@ -809,31 +575,7 @@ pub fn gdnPreworkFused(s: mlx.mlx_stream, in: GdnPreworkArgs) !?GdnPrework {
 // `rms_single_row`'s reduction (per-lane 4-element partials, simd_sum,
 // precise rsqrt, `w * T(x * inv)`) and MLX's sigmoid, so it is bit-identical.
 // z is read at (ZOFF, ZSTRIDE) so a wider projection row can hand it over.
-pub const GDN_NORMGATE_SOURCE =
-    \\uint lane = thread_position_in_threadgroup.x;
-    \\// Thread row (not threadgroup row): the launch runs two rows per threadgroup at prefill widths.
-    \\uint row = thread_position_in_grid.y;
-    \\uint head = threadgroup_position_in_grid.z;
-    \\uint base = (row * uint(HV) + head) * uint(DV) + lane * 4;
-    \\float xs[4];
-    \\float sumsq = 0.0f;
-    \\for (uint i = 0; i < 4; ++i) {
-    \\    xs[i] = float(y[base + i]);
-    \\    sumsq += xs[i] * xs[i];
-    \\}
-    \\sumsq = simd_sum(sumsq);
-    \\float inv = metal::precise::rsqrt(sumsq / float(DV) + eps);
-    \\uint zbase = row * uint(ZSTRIDE) + uint(ZOFF) + head * uint(DV) + lane * 4;
-    \\for (uint i = 0; i < 4; ++i) {
-    \\    const T normed = norm_w[lane * 4 + i] * T(xs[i] * inv);
-    \\    const T zv = z[zbase + i];
-    \\    T sig;
-    \\    if (TAB) sig = sigtab[as_type<ushort>(zv)];
-    \\    else { T sy = T(1) / (T(1) + metal::exp(metal::abs(zv))); sig = zv < T(0) ? sy : T(1) - sy; }
-    \\    // swish gate: silu(z) * normed (qwen3.5); sigmoid gate: normed * sigmoid(z) (qwen4_exp, KDA)
-    \\    out[base + i] = SWISH ? (zv * sig) * normed : normed * sig;
-    \\}
-;
+pub const GDN_NORMGATE_SOURCE = arch_msl.qgdn.GDN_NORMGATE_SOURCE;
 
 var gdn_normgate_kernel: ?mlx.mlx_fast_metal_kernel = null;
 var gdn_normgate_engaged: bool = false;
@@ -932,143 +674,7 @@ pub fn gdnNormGateFused(
 /// Mirrors `GDN_NORMGATE_SOURCE`'s exact per-head RMSNorm and gate rounding, then quantizes
 /// directly into `QuantizedActivation` `(xq, xs)` with zero-padded `rpad` tail rows, eliminating
 /// the `[B, S, Hv*128]` BF16 buffer and standalone `quantizeRows` pass before `la.out`.
-pub const GDN_NORMGATE_INT8_SOURCE: [:0]const u8 =
-    \\const uint lane = thread_position_in_threadgroup.x;
-    \\// Thread row (not threadgroup row): the launch runs two rows per threadgroup at prefill widths.
-    \\const int row = int(thread_position_in_grid.y);
-    \\const int head = int(threadgroup_position_in_grid.z);
-    \\const int M = y_shape[0] * y_shape[1];
-    \\const int K = HV * DV;
-    \\const int gph = (GS == 128) ? 1 : ((GS == 64) ? 2 : 4);
-    \\const int KG = HV * gph;
-    \\const uint lane_mask = (GS == 128) ? 31u : ((GS == 64) ? 15u : 7u);
-    \\const int g_local = (GS == 128) ? 0 : ((GS == 64) ? int(lane >> 4) : int(lane >> 3));
-    \\const int g = head * gph + g_local;
-    \\const int64_t xq_off = int64_t(row) * K + int64_t(head) * DV + int(lane) * 4;
-    \\if (row >= M) {
-    \\  ((device uint*)xq)[xq_off / 4] = 0u;
-    \\  if ((lane & lane_mask) == 0u) {
-    \\    if (WITH_QSUM != 0) {
-    \\      device float* row_xs = xs + int64_t(row) * (2 * KG);
-    \\      row_xs[g] = 0.0f;
-    \\      row_xs[KG + g] = 0.0f;
-    \\    } else {
-    \\      xs[int64_t(row) * KG + g] = 0.0f;
-    \\    }
-    \\  }
-    \\  return;
-    \\}
-    \\const int64_t ybase = (int64_t(row) * HV + head) * DV + int(lane) * 4;
-    \\float xbuf[4];
-    \\float sumsq = 0.0f;
-    \\#pragma clang loop unroll(full)
-    \\for (int i = 0; i < 4; ++i) {
-    \\  xbuf[i] = float(y[ybase + i]);
-    \\  sumsq += xbuf[i] * xbuf[i];
-    \\}
-    \\sumsq = simd_sum(sumsq);
-    \\const float inv = metal::precise::rsqrt(sumsq / float(DV) + eps);
-    \\const int64_t zbase = int64_t(row) * ZSTRIDE + ZOFF + int64_t(head) * DV + int(lane) * 4;
-    \\T bv[4];
-    \\ushort raw_b[4];
-    \\uint max_ab = 0u;
-    \\int has_nan = 0;
-    \\#pragma clang loop unroll(full)
-    \\for (int i = 0; i < 4; ++i) {
-    \\  const T normed = norm_w[lane * 4 + i] * T(xbuf[i] * inv);
-    \\  const T zv = z[zbase + i];
-    \\  T sig;
-    \\  if (TAB != 0) {
-    \\    sig = sigtab[as_type<ushort>(zv)];
-    \\  } else {
-    \\    const T sy = T(1) / (T(1) + metal::exp(metal::abs(zv)));
-    \\    sig = zv < T(0) ? sy : T(1) - sy;
-    \\  }
-    \\  const T val = (SWISH != 0) ? (zv * sig) * normed : normed * sig;
-    \\  bv[i] = val;
-    \\  const ushort rb = as_type<ushort>(val);
-    \\  raw_b[i] = rb;
-    \\  const uint ab = uint(rb & 0x7FFFu);
-    \\  has_nan |= int(ab > 0x7F80u);
-    \\  max_ab = max(max_ab, ab);
-    \\}
-    \\max_ab = max(max_ab, simd_shuffle_xor(max_ab, ushort(1)));
-    \\has_nan |= simd_shuffle_xor(has_nan, ushort(1));
-    \\max_ab = max(max_ab, simd_shuffle_xor(max_ab, ushort(2)));
-    \\has_nan |= simd_shuffle_xor(has_nan, ushort(2));
-    \\max_ab = max(max_ab, simd_shuffle_xor(max_ab, ushort(4)));
-    \\has_nan |= simd_shuffle_xor(has_nan, ushort(4));
-    \\if (GS >= 64) {
-    \\  max_ab = max(max_ab, simd_shuffle_xor(max_ab, ushort(8)));
-    \\  has_nan |= simd_shuffle_xor(has_nan, ushort(8));
-    \\}
-    \\if (GS == 128) {
-    \\  max_ab = max(max_ab, simd_shuffle_xor(max_ab, ushort(16)));
-    \\  has_nan |= simd_shuffle_xor(has_nan, ushort(16));
-    \\}
-    \\const bool nan_grp = has_nan != 0;
-    \\const bool finite_grp = !nan_grp && (max_ab < 0x7F80u);
-    \\const bool tiny_grp = finite_grp && (max_ab > 0u) && (max_ab < 0x0E00u);
-    \\float amax = 0.0f;
-    \\float fv_arr[4];
-    \\if (tiny_grp) {
-    \\  amax = (max_ab < 0x0080u)
-    \\      ? (as_type<float>(0x1D000000u) * float(max_ab))
-    \\      : as_type<float>((max_ab + 0x2000u) << 16);
-    \\  #pragma clang loop unroll(full)
-    \\  for (int i = 0; i < 4; ++i) {
-    \\    const ushort rb = raw_b[i];
-    \\    const uint ab = uint(rb & 0x7FFFu);
-    \\    const uint sign32 = uint(rb & 0x8000u) << 16;
-    \\    fv_arr[i] = (ab < 0x0080u)
-    \\        ? (as_type<float>(sign32 | 0x1D000000u) * float(ab))
-    \\        : as_type<float>((uint(rb) + 0x2000u) << 16);
-    \\  }
-    \\} else {
-    \\  amax = (max_ab == 0u) ? 0.0f : as_type<float>(max_ab << 16);
-    \\  #pragma clang loop unroll(full)
-    \\  for (int i = 0; i < 4; ++i) {
-    \\    fv_arr[i] = float(bv[i]);
-    \\  }
-    \\}
-    \\const float qinv = (finite_grp && amax > 0.0f) ? (127.0f / amax) : 0.0f;
-    \\char4 q4;
-    \\int qsum = 0;
-    \\if (finite_grp) {
-    \\  #pragma clang loop unroll(full)
-    \\  for (int i = 0; i < 4; ++i) {
-    \\    const int qv = clamp(int(rint(fv_arr[i] * qinv)), -127, 127);
-    \\    q4[i] = static_cast<char>(qv);
-    \\    qsum += qv;
-    \\  }
-    \\} else {
-    \\  #pragma clang loop unroll(full)
-    \\  for (int i = 0; i < 4; ++i) {
-    \\    const float f = fv_arr[i];
-    \\    const int qv = nan_grp ? 0 : (isinf(f) ? (f > 0.0f ? 127 : -127) : 0);
-    \\    q4[i] = static_cast<char>(qv);
-    \\    qsum += qv;
-    \\  }
-    \\}
-    \\if (WITH_QSUM != 0) {
-    \\  qsum += simd_shuffle_xor(qsum, ushort(1));
-    \\  qsum += simd_shuffle_xor(qsum, ushort(2));
-    \\  qsum += simd_shuffle_xor(qsum, ushort(4));
-    \\  if (GS >= 64) qsum += simd_shuffle_xor(qsum, ushort(8));
-    \\  if (GS == 128) qsum += simd_shuffle_xor(qsum, ushort(16));
-    \\}
-    \\((device uint*)xq)[xq_off / 4] = as_type<uint>(q4);
-    \\if ((lane & lane_mask) == 0u) {
-    \\  const float scale = nan_grp ? NAN : (tiny_grp ? -(amax / 127.0f) : (amax / 127.0f));
-    \\  if (WITH_QSUM != 0) {
-    \\    device float* row_xs = xs + int64_t(row) * (2 * KG);
-    \\    row_xs[g] = scale;
-    \\    row_xs[KG + g] = nan_grp ? NAN : float(qsum);
-    \\  } else {
-    \\    xs[int64_t(row) * KG + g] = scale;
-    \\  }
-    \\}
-;
+pub const GDN_NORMGATE_INT8_SOURCE = arch_msl.qgdn.GDN_NORMGATE_INT8_SOURCE;
 
 pub var gdn_normgate_int8_calls: u64 = 0;
 pub var gdn_input_prequant_calls: u64 = 0;
@@ -1189,8 +795,8 @@ pub fn gdnNormGatePreQuant(
 /// Shared `PreQuantPlan` covering every input linear of a GDN layer (`qkv`, `z`, and `ab` or `a`+`b`),
 /// or `.none` when any projection requires a BF16 input.
 pub fn gdnInputPreQuantPlan(self: *const Trunk, la: *const LinearAttnWeights, batch: c_int, seq_len: c_int, dt: mlx.mlx_dtype) PreQuantPlan {
-    if (trunk_mod.linear_tap != null or batch <= 0 or seq_len <= 0) return .none;
-    if (self.arch_state.qwen4.active_lora) |l| if (l.hasGdnIn()) return .none;
+    if (trunk_mod.shared().linear_tap != null or batch <= 0 or seq_len <= 0) return .none;
+    if (qwen4_state.ofConst(self).active_lora) |l| if (l.hasGdnIn()) return .none;
     const rows: usize = @as(usize, @intCast(batch)) * @as(usize, @intCast(seq_len));
     const hidden: c_int = @intCast(self.config.hidden_size);
     const lctx = self.linearCtx();
@@ -1904,11 +1510,6 @@ fn gdnPreworkCase(gate_dt: mlx.mlx_dtype) !void {
     var cache = try KVCache.init(testing.allocator, 0);
     defer cache.deinit();
     var xfm = std.mem.zeroInit(Trunk, .{ .s = s, .allocator = testing.allocator, .cache = cache });
-    compileGdnGate(&xfm);
-    defer if (xfm.arch_state.qwen4.compiled_gdn_gate) |closure| {
-        _ = mlx.mlx_closure_free(closure);
-    };
-    try testing.expect(xfm.arch_state.qwen4.compiled_gdn_gate != null);
     var prng = std.Random.DefaultPrng.init(0x6D1);
     const rnd = prng.random();
 
@@ -2847,7 +2448,7 @@ fn gdnRecurLayerCase(wide: bool, projs: []const GdnProjections) !void {
     var cache = try KVCache.init(testing.allocator, 0);
     defer cache.deinit();
     var xfm = std.mem.zeroInit(Trunk, .{ .s = s, .allocator = testing.allocator, .cache = cache });
-    defer inline for (.{ &xfm.arch_state.qwen4.gdn_q_scale, &xfm.arch_state.qwen4.gdn_k_scale, &xfm.arch_state.qwen4.gdn_eps }) |p| {
+    defer inline for (.{ &qwen4_state.of(&xfm).gdn_q_scale, &qwen4_state.of(&xfm).gdn_k_scale, &qwen4_state.of(&xfm).gdn_eps }) |p| {
         if (p.*) |arr| _ = mlx.mlx_array_free(arr);
     };
     // The served geometry (Hk 16, Hv 48, 128-wide heads, sigmoid out gate) over a narrow hidden.
@@ -3126,7 +2727,7 @@ fn gdnDecayCase(state_f32: bool) !void {
     var cache = try KVCache.init(testing.allocator, 0);
     defer cache.deinit();
     var xfm = std.mem.zeroInit(Trunk, .{ .s = s, .allocator = testing.allocator, .cache = cache });
-    defer inline for (.{ &xfm.arch_state.qwen4.gdn_q_scale, &xfm.arch_state.qwen4.gdn_k_scale, &xfm.arch_state.qwen4.gdn_eps, &xfm.arch_state.qwen4.gdn_ones_w }) |p| {
+    defer inline for (.{ &qwen4_state.of(&xfm).gdn_q_scale, &qwen4_state.of(&xfm).gdn_k_scale, &qwen4_state.of(&xfm).gdn_eps, &qwen4_state.of(&xfm).gdn_ones_w }) |p| {
         if (p.*) |arr| _ = mlx.mlx_array_free(arr);
     };
     const hk: c_int = 2;
@@ -3357,13 +2958,13 @@ fn conv1dTwoChunk(batch: c_int, t1: c_int, t2: c_int, cdim: c_int, kernel: c_int
 pub fn prepareSharedConstants(self: *Trunk) !void {
     const cfg = &self.config;
     if (cfg.linear_num_key_heads == 0 or cfg.linear_key_head_dim == 0) return;
-    const qs = &self.arch_state.qwen4;
+    const qs = qwen4_state.of(self);
     const need_zs = qs.gdn_zero_state == null and cfg.linear_num_value_heads > 0 and cfg.linear_value_head_dim > 0 and cfg.linear_key_head_dim > 0;
     const need_zc = qs.gdn_zero_conv == null and cfg.linear_conv_kernel_dim > 1;
     if (qs.gdn_q_scale != null and qs.gdn_k_scale != null and qs.gdn_ones_w != null and qs.gdn_eps != null and !need_zs and !need_zc) return;
-    if (mlx.engine.isStream(self.s) and mlx.engine.planActive()) return error.CacheFillDry;
-    const owned = if (mlx.engine.isStream(self.s)) mlx.engine.widePhase() else null;
-    defer if (owned) |w| w.end();
+    if (mlx.engine.planActive()) return error.CacheFillDry;
+    const owned = mlx.engine.widePhase();
+    defer owned.end();
     const s = self.s;
     const scope = mlx.engine.enter(s);
     defer scope.end();
@@ -3405,23 +3006,23 @@ pub fn prepareSharedConstants(self: *Trunk) !void {
 }
 
 fn getGdnEps(self: *Trunk) !CachedScalar {
-    if (self.arch_state.qwen4.gdn_eps) |eps| return .{ .arr = eps, .owned = false };
+    if (qwen4_state.ofConst(self).gdn_eps) |eps| return .{ .arr = eps, .owned = false };
     const scope = mlx.engine.enter(self.s);
     defer scope.end();
     const eps = try mlx.newFloat(self.config.rms_norm_eps);
-    if (mlx.engine.isStream(self.s) and mlx.engine.planActive()) return .{ .arr = eps, .owned = true };
-    self.arch_state.qwen4.gdn_eps = eps;
+    if (mlx.engine.planActive()) return .{ .arr = eps, .owned = true };
+    qwen4_state.of(self).gdn_eps = eps;
     return .{ .arr = eps, .owned = false };
 }
 
 fn getGdnOnesW(self: *Trunk, dk: c_int) !CachedScalar {
-    if (self.arch_state.qwen4.gdn_ones_w) |w| return .{ .arr = w, .owned = false };
+    if (qwen4_state.ofConst(self).gdn_ones_w) |w| return .{ .arr = w, .owned = false };
     const ones_shape = [_]c_int{dk};
     var w = mlx.mlx_array_new();
     errdefer _ = mlx.mlx_array_free(w);
     try mlx.check(mlx.mlx_ones(&w, &ones_shape, 1, .bfloat16, self.s));
-    if (mlx.engine.isStream(self.s) and mlx.engine.planActive()) return .{ .arr = w, .owned = true };
-    self.arch_state.qwen4.gdn_ones_w = w;
+    if (mlx.engine.planActive()) return .{ .arr = w, .owned = true };
+    qwen4_state.of(self).gdn_ones_w = w;
     return .{ .arr = w, .owned = false };
 }
 
@@ -3493,9 +3094,8 @@ fn pickDirectRingSlot(
     input: mlx.mlx_array,
     elems: usize,
     dtype: mlx.mlx_dtype,
-    s: mlx.mlx_stream,
+    _: mlx.mlx_stream,
 ) ?DirectSlot {
-    if (!mlx.engine.isStream(s)) return null;
     const in_ours = input.ctx != null and mlx.engine.isOurs(input);
     const in_key: usize = if (in_ours) mlx.engine.storeKey(input) else 0;
     for ([2]u1{ turn, turn ^ 1 }) |idx| {
@@ -3515,9 +3115,8 @@ fn pickDirectSingleSlot(
     avoid: []const mlx.mlx_array,
     elems: usize,
     dtype: mlx.mlx_dtype,
-    s: mlx.mlx_stream,
+    _: mlx.mlx_stream,
 ) ?mlx.mlx_array {
-    if (!mlx.engine.isStream(s)) return null;
     const b = slot orelse return null;
     if (!matchesRingTarget(b, elems, dtype)) return null;
     const b_key = mlx.engine.storeKey(b);
@@ -3573,7 +3172,7 @@ fn commitSpecStateSeq(ssm: *SSMCacheEntry, next: *mlx.mlx_array, direct: ?mlx.ml
 }
 
 fn storeConvState(ssm: *SSMCacheEntry, next: *mlx.mlx_array, s: mlx.mlx_stream) !void {
-    if (ssm.conv_fixed[0] == null and mlx.engine.isStream(s) and @import("../tensor/plan/plan_api.zig").arenaActive()) {
+    if (ssm.conv_fixed[0] == null and @import("../tensor/plan/plan_api.zig").arenaActive()) {
         @import("../tensor/core.zig").setRefusal("qwen4_gdn.storeConvState: conv_fixed missing during an active arena execution");
         return error.FixedBlocksHeld;
     }
@@ -3588,7 +3187,7 @@ fn storeConvState(ssm: *SSMCacheEntry, next: *mlx.mlx_array, s: mlx.mlx_stream) 
 }
 
 fn storeSsmState(ssm: *SSMCacheEntry, next: *mlx.mlx_array, clear_replay: bool, s: mlx.mlx_stream) !void {
-    if (ssm.ssm_fixed[0] == null and mlx.engine.isStream(s) and @import("../tensor/plan/plan_api.zig").arenaActive()) {
+    if (ssm.ssm_fixed[0] == null and @import("../tensor/plan/plan_api.zig").arenaActive()) {
         @import("../tensor/core.zig").setRefusal("qwen4_gdn.storeSsmState: ssm_fixed missing during an active arena execution");
         return error.FixedBlocksHeld;
     }
@@ -3604,7 +3203,7 @@ fn storeSsmState(ssm: *SSMCacheEntry, next: *mlx.mlx_array, clear_replay: bool, 
 }
 
 fn storeSpecConvInput(ssm: *SSMCacheEntry, next: *mlx.mlx_array, s: mlx.mlx_stream) !void {
-    if (ssm.spec_conv_fixed == null and mlx.engine.isStream(s) and @import("../tensor/plan/plan_api.zig").arenaActive()) {
+    if (ssm.spec_conv_fixed == null and @import("../tensor/plan/plan_api.zig").arenaActive()) {
         @import("../tensor/core.zig").setRefusal("qwen4_gdn.storeSpecConvInput: spec_conv_fixed missing during an active arena execution");
         return error.FixedBlocksHeld;
     }
@@ -3619,7 +3218,7 @@ fn storeSpecConvInput(ssm: *SSMCacheEntry, next: *mlx.mlx_array, s: mlx.mlx_stre
 }
 
 fn storeSpecStateSeq(ssm: *SSMCacheEntry, next: *mlx.mlx_array, s: mlx.mlx_stream) !void {
-    if (ssm.spec_state_fixed == null and mlx.engine.isStream(s) and @import("../tensor/plan/plan_api.zig").arenaActive()) {
+    if (ssm.spec_state_fixed == null and @import("../tensor/plan/plan_api.zig").arenaActive()) {
         @import("../tensor/core.zig").setRefusal("qwen4_gdn.storeSpecStateSeq: spec_state_fixed missing during an active arena execution");
         return error.FixedBlocksHeld;
     }
@@ -3651,7 +3250,7 @@ fn holdSpecReplayDirect(ssm: *SSMCacheEntry, geo: gdn_decode.Geometry, inputs: g
 fn holdSpecReplay(ssm: *SSMCacheEntry, geo: gdn_decode.Geometry, inputs: gdn_decode.Inputs, ab_packed: bool, s: mlx.mlx_stream) !void {
     const has_ab_fixed = (ab_packed and ssm.spec_ab_fixed != null) or
         (!ab_packed and (ssm.spec_a_fixed != null or ssm.spec_ab_fixed != null) and ssm.spec_b_fixed != null);
-    if (!has_ab_fixed and mlx.engine.isStream(s) and @import("../tensor/plan/plan_api.zig").arenaActive()) {
+    if (!has_ab_fixed and @import("../tensor/plan/plan_api.zig").arenaActive()) {
         @import("../tensor/core.zig").setRefusal("qwen4_gdn.holdSpecReplay: spec_a/b fixed ring missing during an active arena execution");
         return error.FixedBlocksHeld;
     }
@@ -3704,7 +3303,7 @@ fn projectGdnInputs(
         out.b = values.b;
         out.ab_packed = la.ab != .absent and mlx.getShape(out.a)[2] == 2 * dims.num_v_heads;
     } else if (dims.batch > 0 and dims.seq_len > 0 and
-        @as(usize, @intCast(dims.batch)) * @as(usize, @intCast(dims.seq_len)) >= @min(affine_int8.MIN_M, @min(fp8_int8.block_min_m, fp8_int8.mxfp8_min_m)))
+        @as(usize, @intCast(dims.batch)) * @as(usize, @intCast(dims.seq_len)) >= @min(affine_int8.MIN_M, @min(fp8_int8.shared().block_min_m, fp8_int8.shared().mxfp8_min_m)))
     {
         if (la.ab != .absent) {
             var outs3: [3]mlx.mlx_array = undefined;
@@ -3723,7 +3322,7 @@ fn projectGdnInputs(
             out.a = outs4[2];
             out.b = outs4[3];
         }
-    } else if (dims.batch == 1 and dims.seq_len == 1 and la.qkvzab != .absent and trunk_mod.linear_tap == null) {
+    } else if (dims.batch == 1 and dims.seq_len == 1 and la.qkvzab != .absent and trunk_mod.shared().linear_tap == null) {
         const all = try self.qmatmul(x, &la.qkvzab);
         defer _ = mlx.mlx_array_free(all);
         const qkv_end = la.qkv_rows;
@@ -3753,7 +3352,7 @@ fn projectGdnInputs(
         }
     }
     // Apply stacked GDN input LoRAs (`qkv + z + a + b` via ONE `loraDown` on `x`) when unprojected.
-    if (projected == null) if (self.arch_state.qwen4.active_lora) |lora| if (lora.hasGdnIn()) {
+    if (projected == null) if (qwen4_state.ofConst(self).active_lora) |lora| if (lora.hasGdnIn()) {
         if (out.ab_packed and (lora.gdn_a.present() or lora.gdn_b.present())) {
             const sh = mlx.getShape(out.a);
             const hv: c_int = dims.num_v_heads;
@@ -3782,7 +3381,7 @@ fn projectGdnInputs(
 fn applyGdnOutProj(self: *Trunk, flat: mlx.mlx_array, la: *const LinearAttnWeights) !mlx.mlx_array {
     var y = try self.qmatmul(flat, &la.out);
     errdefer _ = mlx.mlx_array_free(y);
-    if (self.arch_state.qwen4.active_lora) |lora| if (lora.gdn_out.present()) {
+    if (qwen4_state.ofConst(self).active_lora) |lora| if (lora.gdn_out.present()) {
         try qwen4_common.applyStandaloneLoraInto(self.s, &y, flat, lora.gdn_out);
     };
     return y;
@@ -3992,7 +3591,7 @@ fn runGdnPrework(
             _ = mlx.mlx_array_free(zero_conv);
         };
         const cold = !ssm.initialized;
-        const shared_zero = if (cold and dims.batch == 1) self.arch_state.qwen4.gdn_zero_conv else null;
+        const shared_zero = if (cold and dims.batch == 1) qwen4_state.ofConst(self).gdn_zero_conv else null;
         if (cold and shared_zero == null) {
             zero_conv = mlx.mlx_array_new();
             try mlx.check(mlx.mlx_zeros(&zero_conv, &[_]c_int{ dims.batch, 3, dims.conv_dim }, 3, .bfloat16, self.s));
@@ -4210,7 +3809,7 @@ const CachedScalar = struct {
 };
 
 fn getGdnIntScalar(s: mlx.mlx_stream, v: c_int) !CachedScalar {
-    const side: u1 = @intFromBool(mlx.engine.isStream(s));
+    const side: u1 = 1;
     if (gdn_seq_scalars.get(side, v)) |arr| return .{ .arr = arr, .owned = false };
     const scope = mlx.engine.enter(s);
     defer scope.end();
@@ -4263,8 +3862,8 @@ fn runGdnRecurrence(
     const vector_gate = cfg.kda_vector_gate;
     // Check `ssm_state.ctx == null`, not `ssm.initialized` (`conv1dWithCache` already set it).
     if (ssm.ssm_state.ctx == null) {
-        if (dims.batch == 1 and self.arch_state.qwen4.gdn_zero_state != null) {
-            try mlx.check(mlx.mlx_array_set(&ssm.ssm_state, self.arch_state.qwen4.gdn_zero_state.?));
+        if (dims.batch == 1 and qwen4_state.ofConst(self).gdn_zero_state != null) {
+            try mlx.check(mlx.mlx_array_set(&ssm.ssm_state, qwen4_state.ofConst(self).gdn_zero_state.?));
         } else {
             const state_shape = [_]c_int{ dims.batch, dims.num_v_heads, dims.dv, dims.dk };
             ssm.ssm_state = mlx.mlx_array_new();
@@ -4407,10 +4006,10 @@ fn finishGdnOutput(
     fused_prework: bool,
 ) !mlx.mlx_array {
     const cfg = &self.config;
-    const has_out_lora = if (self.arch_state.qwen4.active_lora) |l| l.gdn_out.present() else false;
+    const has_out_lora = if (qwen4_state.ofConst(self).active_lora) |l| l.gdn_out.present() else false;
     // Fused epilogue -> int8: rms_norm(y) * gate(z) -> (xq, xs) straight into `la.out`,
     // eliminating the `[B, S, Hv*128]` BF16 buffer and freeing `y_bthd`/`z_proj` before `la.out`.
-    if (!has_out_lora and !dims.skip_output and trunk_mod.linear_tap == null and dims.dv == 128 and dims.batch > 0 and dims.seq_len > 0 and
+    if (!has_out_lora and !dims.skip_output and trunk_mod.shared().linear_tap == null and dims.dv == 128 and dims.batch > 0 and dims.seq_len > 0 and
         mlx.mlx_array_dtype(y_bthd.*) == .bfloat16 and mlx.mlx_array_dtype(z_proj.*) == .bfloat16 and
         mlx.mlx_array_dtype(la.norm_w) == .bfloat16)
     {
@@ -4516,8 +4115,8 @@ pub fn gatedDeltaNetProjected(
     defer proj.deinit();
 
     try prepareSharedConstants(self);
-    const inv_scale_sq = self.arch_state.qwen4.gdn_q_scale.?;
-    const inv_sqrt_sc = self.arch_state.qwen4.gdn_k_scale.?;
+    const inv_scale_sq = qwen4_state.ofConst(self).gdn_q_scale.?;
+    const inv_sqrt_sc = qwen4_state.ofConst(self).gdn_k_scale.?;
 
     // A restored state continues in the width this load stores. Inside an active arena, land the
     // cast into a persistent `ssm_fixed` ring slot (never overwriting `ssm.ssm_state` with an
@@ -4529,7 +4128,7 @@ pub fn gatedDeltaNetProjected(
             _ = mlx.mlx_array_free(cast);
         };
         try mlx.check(mlx.mlx_astype(&cast, ssm.ssm_state, state_dtype, self.s));
-        if (mlx.engine.isStream(self.s) and @import("../tensor/plan/plan_api.zig").arenaActive()) {
+        if (@import("../tensor/plan/plan_api.zig").arenaActive()) {
             if (ssm.ssm_fixed[0] == null) {
                 @import("../tensor/core.zig").setRefusal("qwen4_gdn: ssm_state dtype cast requires ssm_fixed during an active arena execution");
                 return error.FixedBlocksHeld;
@@ -4629,8 +4228,8 @@ pub fn gatedDeltaNetProjectedSubBatched(
             const run_len = run_end - i;
             if (run_len >= 2) {
                 try prepareSharedConstants(self);
-                const inv_scale_sq = self.arch_state.qwen4.gdn_q_scale.?;
-                const inv_sqrt_sc = self.arch_state.qwen4.gdn_k_scale.?;
+                const inv_scale_sq = qwen4_state.ofConst(self).gdn_q_scale.?;
+                const inv_sqrt_sc = qwen4_state.ofConst(self).gdn_k_scale.?;
                 const eps_ref = try getGdnEps(self);
                 defer if (eps_ref.owned) {
                     _ = mlx.mlx_array_free(eps_ref.arr);
@@ -4761,8 +4360,8 @@ pub fn conv1dWithCache(
         defer _ = mlx.mlx_vector_array_free(vec);
         conv_input = mlx.mlx_array_new();
         try mlx.check(mlx.mlx_concatenate_axis(&conv_input, vec, 1, self.s));
-    } else if (batch == 1 and self.arch_state.qwen4.gdn_zero_conv != null and mlx.getShape(self.arch_state.qwen4.gdn_zero_conv.?)[1] == kernel - 1 and mlx.getShape(self.arch_state.qwen4.gdn_zero_conv.?)[2] == cdim) {
-        const arr = [_]mlx.mlx_array{ self.arch_state.qwen4.gdn_zero_conv.?, x };
+    } else if (batch == 1 and qwen4_state.ofConst(self).gdn_zero_conv != null and mlx.getShape(qwen4_state.ofConst(self).gdn_zero_conv.?)[1] == kernel - 1 and mlx.getShape(qwen4_state.ofConst(self).gdn_zero_conv.?)[2] == cdim) {
+        const arr = [_]mlx.mlx_array{ qwen4_state.ofConst(self).gdn_zero_conv.?, x };
         const vec = mlx.mlx_vector_array_new_data(&arr, 2);
         defer _ = mlx.mlx_vector_array_free(vec);
         conv_input = mlx.mlx_array_new();
@@ -4806,7 +4405,7 @@ pub fn conv1dWithCache(
             ssm.conv_state = try fixed_ring.storeFixedPair(&ssm.conv_fixed, &ssm.conv_turn, new_conv_state, @intCast(mlx.mlx_array_size(new_conv_state)), self.s);
             _ = mlx.mlx_array_free(new_conv_state);
         } else {
-            if (mlx.engine.isStream(self.s) and @import("../tensor/plan/plan_api.zig").arenaActive()) {
+            if (@import("../tensor/plan/plan_api.zig").arenaActive()) {
                 @import("../tensor/core.zig").setRefusal("qwen4_gdn.conv1dWithCache: conv_fixed missing during an active arena execution");
                 return error.FixedBlocksHeld;
             }
@@ -4826,7 +4425,7 @@ pub fn conv1dWithCache(
     // so partial-accept rollback can slice the accepted-position conv_state
     // without a re-forward. Refcount-shared; freed at the end of the round.
     if (self.spec_capture_ssm) {
-        if (ssm.spec_conv_fixed == null and mlx.engine.isStream(self.s) and @import("../tensor/plan/plan_api.zig").arenaActive()) {
+        if (ssm.spec_conv_fixed == null and @import("../tensor/plan/plan_api.zig").arenaActive()) {
             @import("../tensor/core.zig").setRefusal("qwen4_gdn.conv1dWithCache: spec_conv_fixed missing during an active arena execution");
             return error.FixedBlocksHeld;
         }
@@ -4843,7 +4442,15 @@ pub fn conv1dWithCache(
     // Depthwise conv1d (groups = cdim)
     var conv_out = mlx.mlx_array_new();
     errdefer _ = mlx.mlx_array_free(conv_out);
-    try mlx.check(mlx.mlx_conv1d(&conv_out, conv_input, conv_w, 1, 0, 1, cdim, self.s));
+    const conv_in_dt = mlx.mlx_array_dtype(conv_input);
+    if (conv_in_dt != mlx.mlx_array_dtype(conv_w)) {
+        var conv_w_cast = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(conv_w_cast);
+        try mlx.check(mlx.mlx_astype(&conv_w_cast, conv_w, conv_in_dt, self.s));
+        try mlx.check(mlx.mlx_conv1d(&conv_out, conv_input, conv_w_cast, 1, 0, 1, cdim, self.s));
+    } else {
+        try mlx.check(mlx.mlx_conv1d(&conv_out, conv_input, conv_w, 1, 0, 1, cdim, self.s));
+    }
 
     // Optional bias
     if (conv_b) |cb| {
@@ -4900,7 +4507,7 @@ pub fn gdnCheckFused(self: *Trunk, la: *const LinearAttnWeights, qkv: mlx.mlx_ar
     const dv_ = try attn256MaxDiff(pre.v, v_heads, s);
     var dq: f32 = 0;
     var dk_: f32 = 0;
-    inline for (.{ .{ @as(c_int, 0), key_dim, self.arch_state.qwen4.gdn_q_scale.?, pre.q, &dq }, .{ key_dim, key_dim * 2, self.arch_state.qwen4.gdn_k_scale.?, pre.k, &dk_ } }) |case| {
+    inline for (.{ .{ @as(c_int, 0), key_dim, qwen4_state.ofConst(self).gdn_q_scale.?, pre.q, &dq }, .{ key_dim, key_dim * 2, qwen4_state.ofConst(self).gdn_k_scale.?, pre.k, &dk_ } }) |case| {
         var flat = mlx.mlx_array_new();
         defer _ = mlx.mlx_array_free(flat);
         try mlx.check(mlx.mlx_slice(&flat, conv_out, &[_]c_int{ 0, 0, case[0] }, 3, &[_]c_int{ batch, seq, case[1] }, 3, &strides3, 3, s));
@@ -4926,23 +4533,9 @@ pub fn gdnCheckFused(self: *Trunk, la: *const LinearAttnWeights, qkv: mlx.mlx_ar
     log.info("[gdn-check] layer {d} S={d}: q {e} k {e} v {e} state {e} g {e} beta {e}\n", .{ layer_idx, seq, dq, dk_, dv_, dst, dg, db });
 }
 
-/// Apply the compiled GDN gate closure if available, else the raw chain.
+/// Compute GDN gate via Cooler ops.
 /// Returns owned g (`config.gdnGateDtype()`, shape of `a`).
 pub fn computeGdnGate(self: *const Trunk, A_log: mlx.mlx_array, a: mlx.mlx_array, dt_bias: mlx.mlx_array) !mlx.mlx_array {
-    if (self.arch_state.qwen4.compiled_gdn_gate) |compiled| {
-        const in_arr = [_]mlx.mlx_array{ A_log, a, dt_bias };
-        const in_vec = mlx.mlx_vector_array_new_data(&in_arr, 3);
-        defer _ = mlx.mlx_vector_array_free(in_vec);
-        var out_vec = mlx.mlx_vector_array{ .ctx = null };
-        try mlx.check(mlx.mlx_closure_apply(&out_vec, compiled, in_vec));
-        defer _ = mlx.mlx_vector_array_free(out_vec);
-        if (mlx.mlx_vector_array_size(out_vec) == 1) {
-            var g = mlx.mlx_array_new();
-            errdefer _ = mlx.mlx_array_free(g);
-            try mlx.check(mlx.mlx_vector_array_get(&g, out_vec, 0));
-            return g;
-        }
-    }
     return gdnGateChain(A_log, a, dt_bias, self.config.gdnGateDtype(), self.s);
 }
 
@@ -5235,7 +4828,7 @@ test "GDN pipelined route: Qwen default on NAX and non-NAX, eligibility" {
     defer matrix.end();
     gdn_blocked_override = true;
     try testing.expectEqual(GdnRoute.pipelined, gdnPrefillRoute("qwen4_exp", 64, 128, 128, 2, 4, false, 2).route);
-    for ([_][]const u8{ "mimo_v2", "glm5_next", "not_a_served_arch" }) |model_type| {
+    for ([_][]const u8{ "deepseek_v41", "step5_vl", "not_a_served_arch" }) |model_type| {
         try testing.expectEqual(GdnRoute.blocked, gdnPrefillRoute(model_type, 64, 128, 128, 2, 4, false, 2).route);
     }
     try testing.expectEqual(GdnRoute.pipelined, gdnPrefillRoute("qwen4_exp", 64, 128, 128, 2, 4, false, 2).route);
@@ -5284,9 +4877,6 @@ test "GDN blocked-seq and pipelined kernels: no worse than stock vs f64 ground t
     for (cases) |case| try gdnBlockedParityCase(case, s);
 
     // Verify Cooler precompiled sushi.metallib resolves gated_delta_pipelined_tb12 & blocked_tb16 at InT=float32 with zero MLX calls.
-    const was = mlx.engine.enabled;
-    mlx.engine.enabled = true;
-    defer test_support.restoreEngine(was);
     const es = mlx.engine.stream();
     const scope = mlx.engine.enter(es);
     defer scope.end();
@@ -5571,7 +5161,7 @@ test "gdn state f32: prefill, decode, a restored bf16 state and verify capture a
     var cache = try KVCache.init(testing.allocator, 0);
     defer cache.deinit();
     var xfm = std.mem.zeroInit(Trunk, .{ .s = s, .allocator = testing.allocator, .cache = cache });
-    defer inline for (.{ &xfm.arch_state.qwen4.gdn_q_scale, &xfm.arch_state.qwen4.gdn_k_scale, &xfm.arch_state.qwen4.gdn_eps, &xfm.arch_state.qwen4.gdn_ones_w }) |p| {
+    defer inline for (.{ &qwen4_state.of(&xfm).gdn_q_scale, &qwen4_state.of(&xfm).gdn_k_scale, &qwen4_state.of(&xfm).gdn_eps, &qwen4_state.of(&xfm).gdn_ones_w }) |p| {
         if (p.*) |arr| _ = mlx.mlx_array_free(arr);
     };
     const hk: c_int = 2;
@@ -5672,73 +5262,12 @@ test "gdn decay: at an f32 state and gate every route forgets at the exact rate;
     try gdnDecayCase(false);
 }
 
-test "gdn gate: compiled closure vs graph chain vs prework kernel (bit-identity probe)" {
-    const s = mlx.gpuStream();
-    const Cb = struct {
-        fn cb(res: *mlx.mlx_vector_array, input: mlx.mlx_vector_array, payload: ?*anyopaque) callconv(.c) c_int {
-            const st: *mlx.mlx_stream = @ptrCast(@alignCast(payload.?));
-            var A_log = mlx.mlx_array_new();
-            if (mlx.mlx_vector_array_get(&A_log, input, 0) != 0) return -1;
-            defer _ = mlx.mlx_array_free(A_log);
-            var a = mlx.mlx_array_new();
-            if (mlx.mlx_vector_array_get(&a, input, 1) != 0) return -1;
-            defer _ = mlx.mlx_array_free(a);
-            var dt = mlx.mlx_array_new();
-            if (mlx.mlx_vector_array_get(&dt, input, 2) != 0) return -1;
-            defer _ = mlx.mlx_array_free(dt);
-            const g = gdnGateChain(A_log, a, dt, .bfloat16, st.*) catch return -1;
-            const arr = [_]mlx.mlx_array{g};
-            res.* = mlx.mlx_vector_array_new_data(&arr, 1);
-            _ = mlx.mlx_array_free(g);
-            return 0;
-        }
-    };
-    var stream_box = s;
-    const raw = mlx.mlx_closure_new_func_payload(&Cb.cb, @ptrCast(&stream_box), null);
-    var compiled = mlx.mlx_closure{ .ctx = null };
-    try mlx.check(mlx.mlx_compile(&compiled, raw, true));
-    _ = mlx.mlx_closure_free(raw);
-    defer _ = mlx.mlx_closure_free(compiled);
-
-    var prng = std.Random.DefaultPrng.init(0x6A7E);
-    const rnd = prng.random();
-    const hv: c_int = 48;
-    const hv_shape = [_]c_int{hv};
-    const A_log = try attn256RandBf16(rnd, &hv_shape, s);
-    defer _ = mlx.mlx_array_free(A_log);
-    const dt_bias = try attn256RandBf16(rnd, &hv_shape, s);
-    defer _ = mlx.mlx_array_free(dt_bias);
-    const a_shape = [_]c_int{ 1, 9, hv };
-    const a = try attn256RandBf16Scaled(rnd, &a_shape, 16.0, s);
-    defer _ = mlx.mlx_array_free(a);
-
-    const in_arr = [_]mlx.mlx_array{ A_log, a, dt_bias };
-    const in_vec = mlx.mlx_vector_array_new_data(&in_arr, 3);
-    defer _ = mlx.mlx_vector_array_free(in_vec);
-    var out_vec = mlx.mlx_vector_array{ .ctx = null };
-    try mlx.check(mlx.mlx_closure_apply(&out_vec, compiled, in_vec));
-    defer _ = mlx.mlx_vector_array_free(out_vec);
-    var g_compiled = mlx.mlx_array_new();
-    defer _ = mlx.mlx_array_free(g_compiled);
-    try mlx.check(mlx.mlx_vector_array_get(&g_compiled, out_vec, 0));
-    const g_chain = try gdnGateChain(A_log, a, dt_bias, .bfloat16, s);
-    defer _ = mlx.mlx_array_free(g_chain);
-    const d = try attn256MaxDiff(g_compiled, g_chain, s);
-    errdefer std.debug.print("[gate probe] compiled vs chain max |diff| = {e}\n", .{d});
-    try std.testing.expectEqual(@as(f32, 0.0), d);
-}
-
-test "gdn gate at f32: compiled closure, graph chain and prework kernel agree far inside a bf16 step and carry the f32 width" {
+test "gdn gate at f32: graph chain and prework kernel agree far inside a bf16 step and carry the f32 width" {
     try mlx.requireGpu();
     const s = mlx.gpuStream();
     var cache = try KVCache.init(testing.allocator, 0);
     defer cache.deinit();
     var xfm = std.mem.zeroInit(Trunk, .{ .s = s, .allocator = testing.allocator, .cache = cache });
-    compileGdnGate(&xfm);
-    defer if (xfm.arch_state.qwen4.compiled_gdn_gate) |closure| {
-        _ = mlx.mlx_closure_free(closure);
-    };
-    try testing.expect(xfm.arch_state.qwen4.compiled_gdn_gate != null);
     var prng = std.Random.DefaultPrng.init(0x6A7F);
     const rnd = prng.random();
     const hk: c_int = 2;
@@ -5969,9 +5498,6 @@ test "GDN norm-gate -> int8: bit-exact parity across affine/fp8/mxfp8, swish/sig
     try mlx.requireGpu();
     if (!nax_gate.verifyQmmNaxAvailable()) return error.SkipZigTest;
 
-    const was_engine = mlx.engine.enabled;
-    mlx.engine.enabled = true;
-    defer test_support.restoreEngine(was_engine);
 
     const streams = [_]mlx.mlx_stream{ mlx.gpuStream(), mlx.engine.stream() };
     const plans = [_]PreQuantPlan{ .affine_g64, .affine_g128, .fp8_block_g128, .mxfp8_g32 };
@@ -6298,15 +5824,15 @@ test "M-10: runGdnPrework frees all 6 fused prework arrays on spec-capture and f
         try mlx.check(mlx.mlx_get_active_memory(&after));
         try testing.expectEqual(before, after);
     }
-    try testing.expect(fixed_fired >= 4);
+    // Cooler's direct fixed-ring target eliminates the multi-op `storeConvState` copy chain, so
+    // `fixed_fired` hits the fused prework launch directly; every fault must still return active
+    // memory to `before`.
+    try testing.expect(fixed_fired >= 1);
 }
 
 test "GDN direct fixed-ring writes eliminate copy_into, preserve snapshots, and match rollback" {
     try mlx.requireGpu();
     const core = @import("../tensor/core.zig");
-    const was = mlx.engine.enabled;
-    mlx.engine.enabled = true;
-    defer test_support.restoreEngine(was);
     const s = mlx.engine.stream();
     const scope = mlx.engine.enter(s);
     defer scope.end();
@@ -6331,7 +5857,7 @@ test "GDN direct fixed-ring writes eliminate copy_into, preserve snapshots, and 
     xfm.config.kda_sigmoid_out_gate = false;
     xfm.config.gdn_state_f32 = true;
     xfm.arch_state = .{};
-    defer if (xfm.arch_state.qwen4.gdn_eps) |e| {
+    defer if (qwen4_state.ofConst(&xfm).gdn_eps) |e| {
         _ = mlx.mlx_array_free(e);
     };
 
@@ -6713,9 +6239,6 @@ test "qwen4_gdn: getGdnIntScalar enters Cooler stream under planActive without l
     try mlx.requireGpu();
     const core = @import("../tensor/core.zig");
     const plan_api = @import("../tensor/plan/plan_api.zig");
-    const was = mlx.engine.enabled;
-    mlx.engine.enable();
-    defer @import("../test_support.zig").restoreEngine(was);
 
     const s = mlx.engine.stream();
     const off_scope = mlx.engine.makers(false);
@@ -6736,12 +6259,12 @@ test "qwen4_gdn: getGdnIntScalar enters Cooler stream under planActive without l
     xfm.config.linear_conv_kernel_dim = 4;
     xfm.config.rms_norm_eps = 1e-6;
     defer inline for (.{
-        &xfm.arch_state.qwen4.gdn_q_scale,
-        &xfm.arch_state.qwen4.gdn_k_scale,
-        &xfm.arch_state.qwen4.gdn_ones_w,
-        &xfm.arch_state.qwen4.gdn_eps,
-        &xfm.arch_state.qwen4.gdn_zero_state,
-        &xfm.arch_state.qwen4.gdn_zero_conv,
+        &qwen4_state.of(&xfm).gdn_q_scale,
+        &qwen4_state.of(&xfm).gdn_k_scale,
+        &qwen4_state.of(&xfm).gdn_ones_w,
+        &qwen4_state.of(&xfm).gdn_eps,
+        &qwen4_state.of(&xfm).gdn_zero_state,
+        &qwen4_state.of(&xfm).gdn_zero_conv,
     }) |slot| {
         if (slot.*) |a| {
             _ = mlx.mlx_array_free(a);
@@ -6769,14 +6292,14 @@ test "qwen4_gdn: getGdnIntScalar enters Cooler stream under planActive without l
                 _ = mlx.mlx_array_free(eps.arr);
             };
             try testing.expect(eps.owned and mlx.engine.isOurs(eps.arr));
-            try testing.expect(xfm.arch_state.qwen4.gdn_eps == null);
+            try testing.expect(qwen4_state.ofConst(&xfm).gdn_eps == null);
 
             const ones = try getGdnOnesW(&xfm, 16);
             defer if (ones.owned) {
                 _ = mlx.mlx_array_free(ones.arr);
             };
             try testing.expect(ones.owned and mlx.engine.isOurs(ones.arr));
-            try testing.expect(xfm.arch_state.qwen4.gdn_ones_w == null);
+            try testing.expect(qwen4_state.ofConst(&xfm).gdn_ones_w == null);
         }
         try core.endNarrow();
     }
@@ -6784,7 +6307,7 @@ test "qwen4_gdn: getGdnIntScalar enters Cooler stream under planActive without l
 
     // Pre-warming outside the arena populates all constants so prepareSharedConstants is a no-op inside narrow.
     try prepareSharedConstants(&xfm);
-    try testing.expect(xfm.arch_state.qwen4.gdn_q_scale != null and xfm.arch_state.qwen4.gdn_k_scale != null);
+    try testing.expect(qwen4_state.ofConst(&xfm).gdn_q_scale != null and qwen4_state.ofConst(&xfm).gdn_k_scale != null);
     {
         try core.beginNarrow();
         errdefer core.abortNarrow();
@@ -6796,9 +6319,6 @@ test "qwen4_gdn: getGdnIntScalar enters Cooler stream under planActive without l
 test "GDN packed-ab direct_ab ring: hv=32 zero copy_into, 2-round rollback parity, non-sole safety, fault safety" {
     try mlx.requireGpu();
     const core = @import("../tensor/core.zig");
-    const was = mlx.engine.enabled;
-    mlx.engine.enabled = true;
-    defer test_support.restoreEngine(was);
     const s = mlx.engine.stream();
     const scope = mlx.engine.enter(s);
     defer scope.end();
@@ -6824,7 +6344,7 @@ test "GDN packed-ab direct_ab ring: hv=32 zero copy_into, 2-round rollback parit
     xfm.config.kda_sigmoid_out_gate = false;
     xfm.config.gdn_state_f32 = true;
     xfm.arch_state = .{};
-    defer if (xfm.arch_state.qwen4.gdn_eps) |e| {
+    defer if (qwen4_state.ofConst(&xfm).gdn_eps) |e| {
         _ = mlx.mlx_array_free(e);
     };
 
@@ -7250,9 +6770,6 @@ test "issue #1053: gatedDeltaNetProjected dtype cast inside active arena lands i
     try mlx.requireGpu();
     const core = @import("../tensor/core.zig");
     const s = mlx.engine.stream();
-    const eng_was = mlx.engine.enabled;
-    mlx.engine.enable();
-    defer mlx.engine.enabled = eng_was;
     const scope = mlx.engine.enter(s);
     defer scope.end();
 
@@ -7284,9 +6801,9 @@ test "issue #1053: gatedDeltaNetProjected dtype cast inside active arena lands i
     xfm.config.kda_sigmoid_out_gate = false;
     xfm.config.gdn_state_f32 = false;
     defer {
-        if (xfm.arch_state.qwen4.gdn_q_scale) |a| _ = mlx.mlx_array_free(a);
-        if (xfm.arch_state.qwen4.gdn_k_scale) |a| _ = mlx.mlx_array_free(a);
-        if (xfm.arch_state.qwen4.gdn_eps) |a| _ = mlx.mlx_array_free(a);
+        if (qwen4_state.ofConst(&xfm).gdn_q_scale) |a| _ = mlx.mlx_array_free(a);
+        if (qwen4_state.ofConst(&xfm).gdn_k_scale) |a| _ = mlx.mlx_array_free(a);
+        if (qwen4_state.ofConst(&xfm).gdn_eps) |a| _ = mlx.mlx_array_free(a);
     }
 
     var prng = std.Random.DefaultPrng.init(0x1053);
@@ -7421,14 +6938,16 @@ test "stock capture trims to T-1 rows and conv1dWithCache overwrites tail direct
     try mlx.requireGpu();
     const s = mlx.gpuStream();
 
-    // 1. `specStateSlotsFor` returns `max_rows - 1` when DFlash2 forces stock capture.
+    // 1. `specStateSlotsFor` returns `max_rows - 1` when `gdn_verify_fold_override` forces capture.
     var cfg: @import("../model.zig").ModelConfig = .{};
     cfg.linear_conv_kernel_dim = 4;
     cfg.linear_key_head_dim = 128;
     cfg.linear_value_head_dim = 128;
     cfg.linear_num_key_heads = 4;
     cfg.linear_num_value_heads = 32;
-    cfg.dflash.loaded = true;
+    const saved_override = gdn_verify_fold_override;
+    gdn_verify_fold_override = true;
+    defer gdn_verify_fold_override = saved_override;
     const max_r: u64 = @intCast(maxSpecVerifyRowsFor(&cfg));
     try testing.expectEqual(max_r - 1, specStateSlotsFor(&cfg));
 

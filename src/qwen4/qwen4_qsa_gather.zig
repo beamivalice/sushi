@@ -2,6 +2,7 @@
 //! Inside `src/qwen4/`, imports ONLY `qwen4_qsa_state.zig`.
 
 const trunk_mod = @import("../trunk.zig");
+const arch_msl = @import("msl.zig");
 const std = @import("std");
 const mlx = @import("../mlx.zig");
 const api = @import("../tensor/api.zig");
@@ -22,7 +23,6 @@ const testRandWeightBf16 = test_support.testRandWeightBf16;
 const ATTN_QSA256_KERNEL_HEADER = trunk_mod.ATTN_QSA256_KERNEL_HEADER;
 const DenseKVView = trunk_mod.DenseKVView;
 const FUSED256_MIN_Q_LEN = trunk_mod.FUSED256_MIN_Q_LEN;
-const KV_UNPACK_HEADER = trunk_mod.KV_UNPACK_HEADER;
 const QsaCfgCache = trunk_mod.QsaCfgCache;
 const ShapeKey = trunk_mod.ShapeKey;
 const attn256Base16Aligned = trunk_mod.attn256Base16Aligned;
@@ -119,222 +119,7 @@ pub fn qsaBatchedGatherEnabled() bool {
 /// RATIO tokens each, INT_MAX past the row's count) followed by its own
 /// incomplete tail — O(budget) per token, never O(kv). Fragment math,
 /// staging and online softmax mirror sushi_attn_p256.
-pub const ATTN_QSA256_KERNEL_SOURCE =
-    \\constexpr int BD = 256;
-    \\constexpr int LDK = BK + 8;
-    \\constexpr int LDV = BD + 8;
-    \\const int NT = 32 * NSG;
-    \\constexpr int KT = BK / 8;
-    \\
-    \\const int qL = q_shape[2];
-    \\#ifdef QSA_SLAB
-    \\const int kL = meta[0];
-    \\const int n_slabs = meta[1];
-    \\const int page_bytes = meta[2];
-    \\const int blk_bytes = meta[3];
-    \\const int off_kq = meta[4], off_ks = meta[5], off_kb = meta[6];
-    \\const int off_vq = meta[7], off_vs = meta[8], off_vb = meta[9];
-    \\const int Hq = q_shape[1];
-    \\const int Hk = meta[10];
-    \\#if QSA_PACKED
-    \\const ulong q_row_bytes = ulong((BD * BITS) / 8);
-    \\const ulong s_row_bytes = ulong((BD / GS) * 2);
-    \\#endif
-    \\#else
-    \\const int kL = k_shape[2];
-    \\const int Hq = q_shape[1];
-    \\const int Hk = k_shape[1];
-    \\#endif
-    \\const int gqa = Hq / Hk;
-    \\const int KB = blocks_shape[2];
-    \\
-    \\const int s = int(threadgroup_position_in_grid.x);
-    \\const int hk = int(threadgroup_position_in_grid.y);
-    \\const int bb = int(threadgroup_position_in_grid.z);
-    \\const ushort lane = ushort(thread_index_in_simdgroup);
-    \\const ushort warp = ushort(simdgroup_index_in_threadgroup);
-    \\const int tix = int(thread_index_in_threadgroup);
-    \\
-    \\const float scale_log2e = scl[0] * 1.44269504088896340736f;
-    \\// Query s sits at absolute key position p (bottom-right aligned). Its
-    \\// visible keys: `count` complete blocks, then the tail [tail_start, p].
-    \\const int p = (kL - qL) + s;
-    \\const int complete = (p + 1) / RATIO;
-    \\const int count = metal::min(complete, KB);
-    \\const int sel_len = count * RATIO;
-    \\const int tail_start = complete * RATIO;
-    \\const int L = sel_len + (p + 1 - tail_start);
-    \\
-    \\const device int* blk = blocks + (long)bb * blocks_strides[0] + (long)s * blocks_strides[1];
-    \\#ifdef QSA_SLAB
-    \\const int s_tail_phys = tail_phys[s];
-    \\#elif QSA_PACKED
-    \\const device uint32_t* Kp = k + bb * k_strides[0] + hk * k_strides[1];
-    \\const device uint32_t* Vp = v + bb * v_strides[0] + hk * v_strides[1];
-    \\const device T* Kscp = ksc + bb * ksc_strides[0] + hk * ksc_strides[1];
-    \\const device T* Kbip = kbi + bb * kbi_strides[0] + hk * kbi_strides[1];
-    \\const device T* Vscp = vsc + bb * vsc_strides[0] + hk * vsc_strides[1];
-    \\const device T* Vbip = vbi + bb * vbi_strides[0] + hk * vbi_strides[1];
-    \\#else
-    \\const device T* Kp = k + bb * k_strides[0] + hk * k_strides[1];
-    \\const device T* Vp = v + bb * v_strides[0] + hk * v_strides[1];
-    \\#endif
-    \\
-    \\threadgroup T KVs[LDK * BD];
-    \\threadgroup T* Ks = KVs;
-    \\threadgroup T* Vs = KVs;
-    \\
-    \\const short2 sc = sushi_coord(lane);
-    \\const short sn = sc.x;
-    \\const short sm = sc.y;
-    \\const short tm = 8 * short(warp);
-    \\const int Ks_off = sm * LDK + sn;
-    \\const int Vs_off = sm * LDV + sn;
-    \\const int row = tm + sm;
-    \\const bool row_ok = row < gqa;
-    \\
-    \\float2 Qfrag[BD / 8];
-    \\if (row_ok) {
-    \\  const device T* Qrow = q + bb * q_strides[0] + (long)(hk * gqa + row) * q_strides[1] + (long)s * q_strides[2];
-    \\  for (int dd = 0; dd < BD / 8; ++dd) {
-    \\    const vec<T, 2> pr = *((const device vec<T, 2>*)(Qrow + dd * 8 + sn));
-    \\    Qfrag[dd] = float2(float(pr.x), float(pr.y));
-    \\  }
-    \\} else {
-    \\  for (int dd = 0; dd < BD / 8; ++dd) Qfrag[dd] = float2(0.0f);
-    \\}
-    \\float2 Ofrag[BD / 8];
-    \\for (int i = 0; i < BD / 8; ++i) Ofrag[i] = float2(0.0f);
-    \\float max_score = -3.0e38f;
-    \\float sum_score = 0.0f;
-    \\
-    \\for (int t0 = 0; t0 < L; t0 += BK) {
-    \\  const int rows_k = metal::min(BK, L - t0);
-    \\
-    \\  threadgroup_barrier(metal::mem_flags::mem_threadgroup);
-    \\  for (int i = tix; i < BK * (BD / 8); i += NT) {
-    \\    const int r = i >> 5;
-    \\    const int c8 = i & 31;
-    \\    uint4 w = uint4(0);
-    \\    if (r < rows_k) {
-    \\#ifdef QSA_SLAB
-    \\      const int vi = t0 + r;
-    \\      const int bi = vi / RATIO;
-    \\      const int pb = (vi < sel_len) ? blk[bi] : s_tail_phys;
-    \\      const int in_blk = (vi < sel_len) ? (vi - bi * RATIO) : (vi - sel_len);
-    \\      if (pb >= 0 && (uint(pb) >> 4) < uint(n_slabs)) {
-    \\        const ulong bbase = ulong(uint(pb) >> 4) * ulong(page_bytes) + ulong(uint(pb) & 0xFu) * ulong(blk_bytes);
-    \\        const ulong ridx = ulong(hk * RATIO + in_blk);
-    \\#if QSA_PACKED
-    \\        const device uint32_t* kq_p = (const device uint32_t*)(slab + bbase + ulong(off_kq) + ridx * q_row_bytes);
-    \\        const device T* ks_p = (const device T*)(slab + bbase + ulong(off_ks) + ridx * s_row_bytes);
-    \\        const device T* kb_p = (const device T*)(slab + bbase + ulong(off_kb) + ridx * s_row_bytes);
-    \\        w = sushi_qsa_unpack8<T>(kq_p, ks_p, kb_p, c8, BITS, GS);
-    \\#else
-    \\        const device T* kp = (const device T*)(slab + bbase + ulong(off_kq) + ridx * ulong(BD * 2));
-    \\        w = *((const device uint4*)kp + c8);
-    \\#endif
-    \\      }
-    \\#else
-    \\      const int pos = sushi_qsa_pos(blk, t0 + r, sel_len, tail_start, RATIO);
-    \\#if QSA_PACKED
-    \\      w = sushi_qsa_unpack8<T>(Kp + (long)pos * k_strides[2], Kscp + (long)pos * ksc_strides[2], Kbip + (long)pos * kbi_strides[2], c8, BITS, GS);
-    \\#else
-    \\      w = *((const device uint4*)(Kp + (long)pos * k_strides[2]) + c8);
-    \\#endif
-    \\#endif
-    \\    }
-    \\    thread T* e = (thread T*)&w;
-    \\    const int cb = c8 * 8;
-    \\    for (int j = 0; j < 8; ++j) Ks[(cb + j) * LDK + r] = e[j];
-    \\  }
-    \\  threadgroup_barrier(metal::mem_flags::mem_threadgroup);
-    \\
-    \\  float2 Sfrag[KT];
-    \\  for (int i = 0; i < KT; ++i) Sfrag[i] = float2(0.0f);
-    \\  for (int dd = 0; dd < BD / 8; ++dd) {
-    \\    const float2 qf = Qfrag[dd];
-    \\    const int kbase = Ks_off + dd * 8 * LDK;
-    \\    for (int kt = 0; kt < KT; ++kt) {
-    \\      const float2 kf = float2(float(Ks[kbase + kt * 8]), float(Ks[kbase + kt * 8 + 1]));
-    \\      sushi_mma(Sfrag[kt], qf, kf);
-    \\    }
-    \\  }
-    \\  for (int kt = 0; kt < KT; ++kt) Sfrag[kt] *= scale_log2e;
-    \\  if (rows_k < BK) {
-    \\    for (int kt = 0; kt < KT; ++kt) {
-    \\      if (kt * 8 + sn >= rows_k) Sfrag[kt].x = -INFINITY;
-    \\      if (kt * 8 + sn + 1 >= rows_k) Sfrag[kt].y = -INFINITY;
-    \\    }
-    \\  }
-    \\
-    \\  threadgroup_barrier(metal::mem_flags::mem_threadgroup);
-    \\  for (int i = tix; i < BK * (BD / 8); i += NT) {
-    \\    const int r = i >> 5;
-    \\    const int c8 = i & 31;
-    \\    uint4 w = uint4(0);
-    \\    if (r < rows_k) {
-    \\#ifdef QSA_SLAB
-    \\      const int vi = t0 + r;
-    \\      const int bi = vi / RATIO;
-    \\      const int pb = (vi < sel_len) ? blk[bi] : s_tail_phys;
-    \\      const int in_blk = (vi < sel_len) ? (vi - bi * RATIO) : (vi - sel_len);
-    \\      if (pb >= 0 && (uint(pb) >> 4) < uint(n_slabs)) {
-    \\        const ulong bbase = ulong(uint(pb) >> 4) * ulong(page_bytes) + ulong(uint(pb) & 0xFu) * ulong(blk_bytes);
-    \\        const ulong ridx = ulong(hk * RATIO + in_blk);
-    \\#if QSA_PACKED
-    \\        const device uint32_t* vq_p = (const device uint32_t*)(slab + bbase + ulong(off_vq) + ridx * q_row_bytes);
-    \\        const device T* vs_p = (const device T*)(slab + bbase + ulong(off_vs) + ridx * s_row_bytes);
-    \\        const device T* vb_p = (const device T*)(slab + bbase + ulong(off_vb) + ridx * s_row_bytes);
-    \\        w = sushi_qsa_unpack8<T>(vq_p, vs_p, vb_p, c8, BITS, GS);
-    \\#else
-    \\        const device T* vp = (const device T*)(slab + bbase + ulong(off_vq) + ridx * ulong(BD * 2));
-    \\        w = *((const device uint4*)vp + c8);
-    \\#endif
-    \\      }
-    \\#else
-    \\      const int pos = sushi_qsa_pos(blk, t0 + r, sel_len, tail_start, RATIO);
-    \\#if QSA_PACKED
-    \\      w = sushi_qsa_unpack8<T>(Vp + (long)pos * v_strides[2], Vscp + (long)pos * vsc_strides[2], Vbip + (long)pos * vbi_strides[2], c8, BITS, GS);
-    \\#else
-    \\      w = *((const device uint4*)(Vp + (long)pos * v_strides[2]) + c8);
-    \\#endif
-    \\#endif
-    \\    }
-    \\    *((threadgroup uint4*)(Vs + r * LDV) + c8) = w;
-    \\  }
-    \\
-    \\  float new_max = max_score;
-    \\  for (int kt = 0; kt < KT; ++kt) new_max = metal::max(new_max, sushi_row_max(Sfrag[kt]));
-    \\  float rowsum = 0.0f;
-    \\  for (int kt = 0; kt < KT; ++kt) {
-    \\    Sfrag[kt] = metal::exp2(Sfrag[kt] - new_max);
-    \\    rowsum += sushi_row_sum(Sfrag[kt]);
-    \\  }
-    \\  const float factor = metal::exp2(max_score - new_max);
-    \\  max_score = new_max;
-    \\  sum_score = sum_score * factor + rowsum;
-    \\  for (int i = 0; i < BD / 8; ++i) Ofrag[i] *= factor;
-    \\
-    \\  threadgroup_barrier(metal::mem_flags::mem_threadgroup);
-    \\  for (int id = 0; id < BD / 8; ++id) {
-    \\    const int vbase = Vs_off + id * 8;
-    \\    for (int kt = 0; kt < KT; ++kt) {
-    \\      const float2 vf = float2(float(Vs[vbase + kt * 8 * LDV]), float(Vs[vbase + kt * 8 * LDV + 1]));
-    \\      sushi_mma(Ofrag[id], Sfrag[kt], vf);
-    \\    }
-    \\  }
-    \\}
-    \\
-    \\if (row_ok) {
-    \\  const float inv = (sum_score > 0.0f) ? (1.0f / sum_score) : 0.0f;
-    \\  device T* Optr = out + (((long)bb * Hq + (hk * gqa + row)) * (long)qL + (long)s) * BD + sn;
-    \\  for (int id = 0; id < BD / 8; ++id) {
-    \\    Optr[id * 8] = T(Ofrag[id].x * inv);
-    \\    Optr[id * 8 + 1] = T(Ofrag[id].y * inv);
-    \\  }
-    \\}
-;
+pub const ATTN_QSA256_KERNEL_SOURCE = arch_msl.qgat.ATTN_QSA256_KERNEL_SOURCE;
 
 var attn_qsa256_kernel_cached: ?mlx.mlx_fast_metal_kernel = null;
 
@@ -360,161 +145,14 @@ fn getAttnQsa256Kernel() !mlx.mlx_fast_metal_kernel {
     return kernel;
 }
 
-pub const QSA_TILE_UNION_KERNEL_HEADER =
-    \\inline int sushi_qsa_union_eval(const device int* blk, int idx, int nsel, int comp) {
-    \\  return (idx < nsel) ? blk[idx] : comp;
-    \\}
-    \\
-;
+pub const QSA_TILE_UNION_KERNEL_HEADER = arch_msl.qgat.QSA_TILE_UNION_KERNEL_HEADER;
 
 /// sushi_qsa_tile_union: merges up to 4 consecutive queries' sorted selected block lists
 /// (`blocks[b, q_base + i, 0..nsel_i)` plus each query's causal partial tail block `complete_i`
 /// when `ntail_i > 0`) into strictly ascending `unique_blocks[b, t, 0..U_t)`, per-block 4-bit
 /// `row_mask[b, t, 0..U_t)`, and `tile_counts[b, t] = U_t`. Uses 64 threads per tile with
 /// pivot-partitioned 4-way merge (8 bytes TG memory, exact for any KB and qL).
-pub const QSA_TILE_UNION_KERNEL_SOURCE =
-    \\constexpr int NT = 64;
-    \\constexpr int SENTINEL = 2147483647;
-    \\
-    \\const int qL = blocks_shape[1];
-    \\const int KB = blocks_shape[2];
-    \\const int kL = kl_in;
-    \\const int U_max = umax_in;
-    \\const int n_tiles = (qL + 3) / 4;
-    \\
-    \\const int t = int(threadgroup_position_in_grid.x);
-    \\const int bb = int(threadgroup_position_in_grid.y);
-    \\const int tid = int(thread_position_in_threadgroup.x);
-    \\const ushort lane = ushort(thread_index_in_simdgroup);
-    \\const ushort sg = ushort(simdgroup_index_in_threadgroup);
-    \\
-    \\const int q_base = t * 4;
-    \\const int q_cnt = metal::min(4, qL - q_base);
-    \\const int q_off = kL - qL;
-    \\
-    \\const device int* bptr[4];
-    \\int nsel[4];
-    \\int comp[4];
-    \\int len[4];
-    \\for (int i = 0; i < 4; ++i) {
-    \\  if (i < q_cnt) {
-    \\    const int q_idx = q_base + i;
-    \\    const int p = q_off + q_idx;
-    \\    const int c = (p + 1) / RATIO;
-    \\    const int ns = metal::min(KB, c);
-    \\    const int nt = (p + 1) - c * RATIO;
-    \\    bptr[i] = blocks + (long)bb * blocks_strides[0] + (long)q_idx * blocks_strides[1];
-    \\    nsel[i] = ns;
-    \\    comp[i] = c;
-    \\    len[i] = ns + (nt > 0 ? 1 : 0);
-    \\  } else {
-    \\    bptr[i] = blocks;
-    \\    nsel[i] = 0;
-    \\    comp[i] = 0;
-    \\    len[i] = 0;
-    \\  }
-    \\}
-    \\
-    \\const int piv = q_cnt - 1;
-    \\const int lpiv = len[piv];
-    \\const int k_lo = (tid * lpiv) / NT;
-    \\const int k_hi = ((tid + 1) * lpiv) / NT;
-    \\const int v_lo = (tid == 0) ? -1 : ((k_lo < lpiv) ? sushi_qsa_union_eval(bptr[piv], k_lo, nsel[piv], comp[piv]) : SENTINEL);
-    \\const int v_hi = (tid == NT - 1) ? SENTINEL : ((k_hi < lpiv) ? sushi_qsa_union_eval(bptr[piv], k_hi, nsel[piv], comp[piv]) : SENTINEL);
-    \\
-    \\int lo[4];
-    \\int hi[4];
-    \\for (int i = 0; i < 4; ++i) {
-    \\  if (len[i] == 0 || v_lo >= v_hi) {
-    \\    lo[i] = 0;
-    \\    hi[i] = 0;
-    \\  } else {
-    \\    int a = 0, b = len[i];
-    \\    if (v_lo >= 0) {
-    \\      while (a < b) {
-    \\        const int m = (a + b) >> 1;
-    \\        if (sushi_qsa_union_eval(bptr[i], m, nsel[i], comp[i]) < v_lo) a = m + 1;
-    \\        else b = m;
-    \\      }
-    \\    }
-    \\    lo[i] = a;
-    \\    if (v_hi == SENTINEL) {
-    \\      hi[i] = len[i];
-    \\    } else {
-    \\      int c = a, d = len[i];
-    \\      while (c < d) {
-    \\        const int m = (c + d) >> 1;
-    \\        if (sushi_qsa_union_eval(bptr[i], m, nsel[i], comp[i]) < v_hi) c = m + 1;
-    \\        else d = m;
-    \\      }
-    \\      hi[i] = c;
-    \\    }
-    \\  }
-    \\}
-    \\
-    \\uint my_cnt = 0;
-    \\{
-    \\  int idx[4] = { lo[0], lo[1], lo[2], lo[3] };
-    \\  int val[4];
-    \\  for (int i = 0; i < 4; ++i) {
-    \\    val[i] = (idx[i] < hi[i]) ? sushi_qsa_union_eval(bptr[i], idx[i], nsel[i], comp[i]) : SENTINEL;
-    \\  }
-    \\  while (true) {
-    \\    const int mv = metal::min(metal::min(val[0], val[1]), metal::min(val[2], val[3]));
-    \\    if (mv == SENTINEL) break;
-    \\    ++my_cnt;
-    \\    for (int i = 0; i < 4; ++i) {
-    \\      if (val[i] == mv) {
-    \\        do {
-    \\          ++idx[i];
-    \\          val[i] = (idx[i] < hi[i]) ? sushi_qsa_union_eval(bptr[i], idx[i], nsel[i], comp[i]) : SENTINEL;
-    \\        } while (val[i] == mv);
-    \\      }
-    \\    }
-    \\  }
-    \\}
-    \\
-    \\threadgroup uint sg_sums[2];
-    \\const uint sg_pre = metal::simd_prefix_exclusive_sum(my_cnt);
-    \\const uint sg_tot = metal::simd_sum(my_cnt);
-    \\if (lane == 0) sg_sums[sg] = sg_tot;
-    \\threadgroup_barrier(metal::mem_flags::mem_threadgroup);
-    \\
-    \\const uint my_off = sg_pre + (sg == 1 ? sg_sums[0] : 0u);
-    \\const uint total_u = sg_sums[0] + sg_sums[1];
-    \\if (tid == 0) {
-    \\  tile_counts[(size_t)bb * (size_t)n_tiles + (size_t)t] = int(total_u);
-    \\}
-    \\
-    \\const size_t out_base = ((size_t)bb * (size_t)n_tiles + (size_t)t) * (size_t)U_max;
-    \\device int* dst_blk = unique_blocks + out_base + (size_t)my_off;
-    \\device uint8_t* dst_msk = row_mask + out_base + (size_t)my_off;
-    \\{
-    \\  int idx[4] = { lo[0], lo[1], lo[2], lo[3] };
-    \\  int val[4];
-    \\  for (int i = 0; i < 4; ++i) {
-    \\    val[i] = (idx[i] < hi[i]) ? sushi_qsa_union_eval(bptr[i], idx[i], nsel[i], comp[i]) : SENTINEL;
-    \\  }
-    \\  uint w = 0;
-    \\  while (true) {
-    \\    const int mv = metal::min(metal::min(val[0], val[1]), metal::min(val[2], val[3]));
-    \\    if (mv == SENTINEL) break;
-    \\    uint8_t m = 0;
-    \\    for (int i = 0; i < 4; ++i) {
-    \\      if (val[i] == mv) {
-    \\        m |= uint8_t(1u << i);
-    \\        do {
-    \\          ++idx[i];
-    \\          val[i] = (idx[i] < hi[i]) ? sushi_qsa_union_eval(bptr[i], idx[i], nsel[i], comp[i]) : SENTINEL;
-    \\        } while (val[i] == mv);
-    \\      }
-    \\    }
-    \\    dst_blk[w] = mv;
-    \\    dst_msk[w] = m;
-    \\    ++w;
-    \\  }
-    \\}
-;
+pub const QSA_TILE_UNION_KERNEL_SOURCE = arch_msl.qgat.QSA_TILE_UNION_KERNEL_SOURCE;
 
 /// sushi_attn_qsa256_tiled[_packed]: 4q x gqa exact QSA prefill gather over tile-union blocks.
 /// Each threadgroup owns 4 consecutive queries x gqa heads (NSG = ceil(4*gqa/8) simdgroups, 0%
@@ -525,306 +163,7 @@ pub const QSA_TILE_UNION_KERNEL_SOURCE =
 /// 4-way unrolled QK MMA (`dd` outer, 4 independent `Sfrag[0..3]` accumulators, `vec<T,2> Qfrag`
 /// to avoid register spill). Per-block ids/masks are read straight from device memory
 /// (`ublk`/`umask[u0 + b]`, `b < nb_step` guarded) instead of a `tg_blk`/`tg_mask` TG copy.
-pub const ATTN_QSA256_TILED_KERNEL_SOURCE =
-    \\constexpr int BD = 256;
-    \\const int NT = 32 * NSG;
-    \\constexpr int KT = BK / 8;
-    \\static_assert(KT == 4, "sushi_attn_qsa256_tiled assumes BK == 32 (KT == 4)");
-    \\const int SB = BK / RATIO;
-    \\
-    \\const int qL = q_shape[2];
-    \\#ifdef QSA_SLAB
-    \\const int kL = meta[0];
-    \\const int n_slabs = meta[1];
-    \\const int page_bytes = meta[2];
-    \\const int blk_bytes = meta[3];
-    \\const int off_kq = meta[4], off_ks = meta[5], off_kb = meta[6];
-    \\const int off_vq = meta[7], off_vs = meta[8], off_vb = meta[9];
-    \\const int Hq = q_shape[1];
-    \\const int Hk = meta[10];
-    \\#if QSA_PACKED
-    \\const ulong q_row_bytes = ulong((BD * BITS) / 8);
-    \\const ulong s_row_bytes = ulong((BD / GS) * 2);
-    \\#endif
-    \\#else
-    \\const int kL = k_shape[2];
-    \\const int Hq = q_shape[1];
-    \\const int Hk = k_shape[1];
-    \\#endif
-    \\const int gqa = Hq / Hk;
-    \\
-    \\const int t = int(threadgroup_position_in_grid.x);
-    \\const int hk = int(threadgroup_position_in_grid.y);
-    \\const int bb = int(threadgroup_position_in_grid.z);
-    \\const ushort lane = ushort(thread_index_in_simdgroup);
-    \\const ushort warp = ushort(simdgroup_index_in_threadgroup);
-    \\const int tix = int(thread_index_in_threadgroup);
-    \\
-    \\const float scale_log2e = scl[0] * 1.44269504088896340736f;
-    \\const int q_base = t * 4;
-    \\const int q_cnt = metal::min(4, qL - q_base);
-    \\const int U_t = tile_counts[(long)bb * tile_counts_strides[0] + (long)t * tile_counts_strides[1]];
-    \\
-    \\const device int* ublk = unique_blocks + (long)bb * unique_blocks_strides[0] + (long)t * unique_blocks_strides[1];
-    \\const device uint8_t* umask = row_mask + (long)bb * row_mask_strides[0] + (long)t * row_mask_strides[1];
-    \\#ifdef QSA_SLAB
-    \\const device int* pblk = phys_blocks + (long)bb * phys_blocks_strides[0] + (long)t * phys_blocks_strides[1];
-    \\#elif QSA_PACKED
-    \\const device uint32_t* Kp = k + (long)bb * k_strides[0] + (long)hk * k_strides[1];
-    \\const device uint32_t* Vp = v + (long)bb * v_strides[0] + (long)hk * v_strides[1];
-    \\const device T* Kscp = ksc + (long)bb * ksc_strides[0] + (long)hk * ksc_strides[1];
-    \\const device T* Kbip = kbi + (long)bb * kbi_strides[0] + (long)hk * kbi_strides[1];
-    \\const device T* Vscp = vsc + (long)bb * vsc_strides[0] + (long)hk * vsc_strides[1];
-    \\const device T* Vbip = vbi + (long)bb * vbi_strides[0] + (long)hk * vbi_strides[1];
-    \\#else
-    \\const device T* Kp = k + (long)bb * k_strides[0] + (long)hk * k_strides[1];
-    \\const device T* Vp = v + (long)bb * v_strides[0] + (long)hk * v_strides[1];
-    \\#endif
-    \\
-    \\alignas(16) threadgroup T KVs[BK * BD];
-    \\
-    \\const short2 sc = sushi_coord(lane);
-    \\const short sn = sc.x;
-    \\const short sm = sc.y;
-    \\const short tm = 8 * short(warp);
-    \\const int row = tm + sm;
-    \\const int local_q = row / gqa;
-    \\const int local_h = row - local_q * gqa;
-    \\const bool row_ok = (local_q < q_cnt) && (row < 4 * gqa);
-    \\const int q_pos = (kL - qL) + q_base + local_q;
-    \\const uint8_t q_bit = row_ok ? uint8_t(1u << local_q) : uint8_t(0);
-    \\
-    \\vec<T, 2> Qfrag[BD / 8];
-    \\if (row_ok) {
-    \\  const device T* Qrow = q + (long)bb * q_strides[0]
-    \\      + (long)(hk * gqa + local_h) * q_strides[1]
-    \\      + (long)(q_base + local_q) * q_strides[2];
-    \\  for (int dd = 0; dd < BD / 8; ++dd) {
-    \\    Qfrag[dd] = *((const device vec<T, 2>*)(Qrow + dd * 8 + sn));
-    \\  }
-    \\} else {
-    \\  for (int dd = 0; dd < BD / 8; ++dd) Qfrag[dd] = vec<T, 2>(T(0), T(0));
-    \\}
-    \\float2 Ofrag[BD / 8];
-    \\for (int i = 0; i < BD / 8; ++i) Ofrag[i] = float2(0.0f);
-    \\float max_score = -3.0e38f;
-    \\float sum_score = 0.0f;
-    \\
-    \\for (int u0 = 0; u0 < U_t; u0 += SB) {
-    \\  const int nb_step = metal::min(SB, U_t - u0);
-    \\  const int rows_k = nb_step * RATIO;
-    \\
-    \\  if (u0 > 0) threadgroup_barrier(metal::mem_flags::mem_threadgroup);
-    \\  for (int i = tix; i < BK * (BD / 8); i += NT) {
-    \\    const int r = i >> 5;
-    \\    const int c8 = i & 31;
-    \\    uint4 w = uint4(0);
-    \\    if (r < rows_k) {
-    \\      const int bi = (RATIO == 4) ? (r >> 2) : (r / RATIO);
-    \\      const int in_blk = (RATIO == 4) ? (r & 3) : (r - bi * RATIO);
-    \\      const int pos = ublk[u0 + bi] * RATIO + in_blk;
-    \\      if ((uint)pos < (uint)kL) {
-    \\#ifdef QSA_SLAB
-    \\        const int pb = pblk[u0 + bi];
-    \\        if (pb >= 0 && (uint(pb) >> 4) < uint(n_slabs)) {
-    \\          const ulong bbase = ulong(uint(pb) >> 4) * ulong(page_bytes) + ulong(uint(pb) & 0xFu) * ulong(blk_bytes);
-    \\          const ulong ridx = ulong(hk * RATIO + in_blk);
-    \\#if QSA_PACKED
-    \\          const device uint32_t* kq_p = (const device uint32_t*)(slab + bbase + ulong(off_kq) + ridx * q_row_bytes);
-    \\          const device T* ks_p = (const device T*)(slab + bbase + ulong(off_ks) + ridx * s_row_bytes);
-    \\          const device T* kb_p = (const device T*)(slab + bbase + ulong(off_kb) + ridx * s_row_bytes);
-    \\          w = sushi_qsa_unpack8<T>(kq_p, ks_p, kb_p, c8, BITS, GS);
-    \\#else
-    \\          const device T* kp = (const device T*)(slab + bbase + ulong(off_kq) + ridx * ulong(BD * 2));
-    \\          w = *((const device uint4*)kp + c8);
-    \\#endif
-    \\        }
-    \\#elif QSA_PACKED
-    \\        w = sushi_qsa_unpack8<T>(Kp + (long)pos * k_strides[2], Kscp + (long)pos * ksc_strides[2], Kbip + (long)pos * kbi_strides[2], c8, BITS, GS);
-    \\#else
-    \\        w = *((const device uint4*)(Kp + (long)pos * k_strides[2]) + c8);
-    \\#endif
-    \\      }
-    \\    }
-    \\    *((threadgroup uint4*)(KVs + r * BD) + (c8 ^ (r & 7))) = w;
-    \\  }
-    \\  threadgroup_barrier(metal::mem_flags::mem_threadgroup);
-    \\
-    \\  uint kt_active = 0u;
-    \\  for (int kt = 0; kt < KT; ++kt) {
-    \\    const int b_lo = (kt * 8) / RATIO;
-    \\    const int b_hi = (kt * 8 + 7) / RATIO;
-    \\    uint8_t m_kt = 0;
-    \\    for (int bi = b_lo; bi <= b_hi; ++bi) {
-    \\      if (bi < nb_step) m_kt |= umask[u0 + bi];
-    \\    }
-    \\    if (metal::simd_any((m_kt & q_bit) != 0)) kt_active |= (1u << kt);
-    \\  }
-    \\
-    \\  float2 Sfrag[KT];
-    \\  if (kt_active == 0xFu) {
-    \\    Sfrag[0] = float2(0.0f);
-    \\    Sfrag[1] = float2(0.0f);
-    \\    Sfrag[2] = float2(0.0f);
-    \\    Sfrag[3] = float2(0.0f);
-    \\    const threadgroup T* k0 = KVs + sn * BD + sm;
-    \\    const threadgroup T* k1 = KVs + (sn + 1) * BD + sm;
-    \\    const int kswz0 = sn & 7;
-    \\    const int kswz1 = (sn + 1) & 7;
-    \\    for (int dd = 0; dd < BD / 8; ++dd) {
-    \\      const float2 qf = float2(float(Qfrag[dd].x), float(Qfrag[dd].y));
-    \\      const int d0 = (dd ^ kswz0) << 3;
-    \\      const int d1 = (dd ^ kswz1) << 3;
-    \\      sushi_mma(Sfrag[0], qf, float2(float(k0[d0]),            float(k1[d1])));
-    \\      sushi_mma(Sfrag[1], qf, float2(float(k0[8 * BD + d0]),  float(k1[8 * BD + d1])));
-    \\      sushi_mma(Sfrag[2], qf, float2(float(k0[16 * BD + d0]), float(k1[16 * BD + d1])));
-    \\      sushi_mma(Sfrag[3], qf, float2(float(k0[24 * BD + d0]), float(k1[24 * BD + d1])));
-    \\    }
-    \\    for (int kt = 0; kt < KT; ++kt) {
-    \\      const int col0 = kt * 8 + sn;
-    \\      const int col1 = col0 + 1;
-    \\      const int bi0 = (RATIO == 4) ? (col0 >> 2) : (col0 / RATIO);
-    \\      const int bi1 = (RATIO == 4) ? (col1 >> 2) : (col1 / RATIO);
-    \\      const int ib0 = (RATIO == 4) ? (col0 & 3) : (col0 - bi0 * RATIO);
-    \\      const int ib1 = (RATIO == 4) ? (col1 & 3) : (col1 - bi1 * RATIO);
-    \\      const bool ok0 = (col0 < rows_k) && (bi0 < nb_step) && ((umask[u0 + bi0] & q_bit) != 0) && ((ublk[u0 + bi0] * RATIO + ib0) <= q_pos);
-    \\      const bool ok1 = (col1 < rows_k) && (bi1 < nb_step) && ((umask[u0 + bi1] & q_bit) != 0) && ((ublk[u0 + bi1] * RATIO + ib1) <= q_pos);
-    \\      Sfrag[kt] = float2(ok0 ? (Sfrag[kt].x * scale_log2e) : -INFINITY, ok1 ? (Sfrag[kt].y * scale_log2e) : -INFINITY);
-    \\    }
-    \\  } else if (kt_active != 0u) {
-    \\    for (int kt = 0; kt < KT; ++kt) Sfrag[kt] = float2(0.0f);
-    \\    const threadgroup T* k0 = KVs + sn * BD + sm;
-    \\    const threadgroup T* k1 = KVs + (sn + 1) * BD + sm;
-    \\    const int kswz0 = sn & 7;
-    \\    const int kswz1 = (sn + 1) & 7;
-    \\    for (int dd = 0; dd < BD / 8; ++dd) {
-    \\      const float2 qf = float2(float(Qfrag[dd].x), float(Qfrag[dd].y));
-    \\      const int d0 = (dd ^ kswz0) << 3;
-    \\      const int d1 = (dd ^ kswz1) << 3;
-    \\      if (kt_active & 1u) sushi_mma(Sfrag[0], qf, float2(float(k0[d0]),            float(k1[d1])));
-    \\      if (kt_active & 2u) sushi_mma(Sfrag[1], qf, float2(float(k0[8 * BD + d0]),  float(k1[8 * BD + d1])));
-    \\      if (kt_active & 4u) sushi_mma(Sfrag[2], qf, float2(float(k0[16 * BD + d0]), float(k1[16 * BD + d1])));
-    \\      if (kt_active & 8u) sushi_mma(Sfrag[3], qf, float2(float(k0[24 * BD + d0]), float(k1[24 * BD + d1])));
-    \\    }
-    \\    for (int kt = 0; kt < KT; ++kt) {
-    \\      if ((kt_active & (1u << kt)) == 0u) {
-    \\        Sfrag[kt] = float2(-INFINITY);
-    \\        continue;
-    \\      }
-    \\      const int col0 = kt * 8 + sn;
-    \\      const int col1 = col0 + 1;
-    \\      const int bi0 = (RATIO == 4) ? (col0 >> 2) : (col0 / RATIO);
-    \\      const int bi1 = (RATIO == 4) ? (col1 >> 2) : (col1 / RATIO);
-    \\      const int ib0 = (RATIO == 4) ? (col0 & 3) : (col0 - bi0 * RATIO);
-    \\      const int ib1 = (RATIO == 4) ? (col1 & 3) : (col1 - bi1 * RATIO);
-    \\      const bool ok0 = (col0 < rows_k) && (bi0 < nb_step) && ((umask[u0 + bi0] & q_bit) != 0) && ((ublk[u0 + bi0] * RATIO + ib0) <= q_pos);
-    \\      const bool ok1 = (col1 < rows_k) && (bi1 < nb_step) && ((umask[u0 + bi1] & q_bit) != 0) && ((ublk[u0 + bi1] * RATIO + ib1) <= q_pos);
-    \\      Sfrag[kt] = float2(ok0 ? (Sfrag[kt].x * scale_log2e) : -INFINITY, ok1 ? (Sfrag[kt].y * scale_log2e) : -INFINITY);
-    \\    }
-    \\  }
-    \\
-    \\  threadgroup_barrier(metal::mem_flags::mem_threadgroup);
-    \\  for (int i = tix; i < BK * (BD / 8); i += NT) {
-    \\    const int r = i >> 5;
-    \\    const int c8 = i & 31;
-    \\    uint4 w = uint4(0);
-    \\    if (r < rows_k) {
-    \\      const int bi = (RATIO == 4) ? (r >> 2) : (r / RATIO);
-    \\      const int in_blk = (RATIO == 4) ? (r & 3) : (r - bi * RATIO);
-    \\      const int pos = ublk[u0 + bi] * RATIO + in_blk;
-    \\      if ((uint)pos < (uint)kL) {
-    \\#ifdef QSA_SLAB
-    \\        const int pb = pblk[u0 + bi];
-    \\        if (pb >= 0 && (uint(pb) >> 4) < uint(n_slabs)) {
-    \\          const ulong bbase = ulong(uint(pb) >> 4) * ulong(page_bytes) + ulong(uint(pb) & 0xFu) * ulong(blk_bytes);
-    \\          const ulong ridx = ulong(hk * RATIO + in_blk);
-    \\#if QSA_PACKED
-    \\          const device uint32_t* vq_p = (const device uint32_t*)(slab + bbase + ulong(off_vq) + ridx * q_row_bytes);
-    \\          const device T* vs_p = (const device T*)(slab + bbase + ulong(off_vs) + ridx * s_row_bytes);
-    \\          const device T* vb_p = (const device T*)(slab + bbase + ulong(off_vb) + ridx * s_row_bytes);
-    \\          w = sushi_qsa_unpack8<T>(vq_p, vs_p, vb_p, c8, BITS, GS);
-    \\#else
-    \\          const device T* vp = (const device T*)(slab + bbase + ulong(off_vq) + ridx * ulong(BD * 2));
-    \\          w = *((const device uint4*)vp + c8);
-    \\#endif
-    \\        }
-    \\#elif QSA_PACKED
-    \\        w = sushi_qsa_unpack8<T>(Vp + (long)pos * v_strides[2], Vscp + (long)pos * vsc_strides[2], Vbip + (long)pos * vbi_strides[2], c8, BITS, GS);
-    \\#else
-    \\        w = *((const device uint4*)(Vp + (long)pos * v_strides[2]) + c8);
-    \\#endif
-    \\      }
-    \\    }
-    \\    *((threadgroup uint4*)(KVs + r * BD) + (c8 ^ (r & 7))) = w;
-    \\  }
-    \\
-    \\  if (kt_active == 0xFu) {
-    \\    float new_max = metal::max(max_score, sushi_row_max(Sfrag[0]));
-    \\    new_max = metal::max(new_max, sushi_row_max(Sfrag[1]));
-    \\    new_max = metal::max(new_max, sushi_row_max(Sfrag[2]));
-    \\    new_max = metal::max(new_max, sushi_row_max(Sfrag[3]));
-    \\    Sfrag[0] = metal::exp2(Sfrag[0] - new_max);
-    \\    Sfrag[1] = metal::exp2(Sfrag[1] - new_max);
-    \\    Sfrag[2] = metal::exp2(Sfrag[2] - new_max);
-    \\    Sfrag[3] = metal::exp2(Sfrag[3] - new_max);
-    \\    const float factor = metal::exp2(max_score - new_max);
-    \\    max_score = new_max;
-    \\    const float rowsum = sushi_row_sum(Sfrag[0]) + sushi_row_sum(Sfrag[1])
-    \\        + sushi_row_sum(Sfrag[2]) + sushi_row_sum(Sfrag[3]);
-    \\    sum_score = sum_score * factor + rowsum;
-    \\    for (int i = 0; i < BD / 8; ++i) Ofrag[i] *= factor;
-    \\  } else if (kt_active != 0u) {
-    \\    float new_max = max_score;
-    \\    for (int kt = 0; kt < KT; ++kt) {
-    \\      if ((kt_active & (1u << kt)) != 0u) new_max = metal::max(new_max, sushi_row_max(Sfrag[kt]));
-    \\    }
-    \\    float rowsum = 0.0f;
-    \\    for (int kt = 0; kt < KT; ++kt) {
-    \\      if ((kt_active & (1u << kt)) != 0u) {
-    \\        Sfrag[kt] = metal::exp2(Sfrag[kt] - new_max);
-    \\        rowsum += sushi_row_sum(Sfrag[kt]);
-    \\      }
-    \\    }
-    \\    const float factor = metal::exp2(max_score - new_max);
-    \\    max_score = new_max;
-    \\    sum_score = sum_score * factor + rowsum;
-    \\    for (int i = 0; i < BD / 8; ++i) Ofrag[i] *= factor;
-    \\  }
-    \\
-    \\  threadgroup_barrier(metal::mem_flags::mem_threadgroup);
-    \\  if (kt_active == 0xFu) {
-    \\    for (int kt = 0; kt < KT; ++kt) {
-    \\      const float2 sf = Sfrag[kt];
-    \\      const threadgroup T* vr = KVs + kt * 8 * BD + int(sm) * BD + int(sn);
-    \\      const int vr_swz = int(sm) & 7;
-    \\      for (int id = 0; id < BD / 8; ++id) {
-    \\        const vec<T, 2> vp = *((const threadgroup vec<T, 2>*)(vr + ((id ^ vr_swz) << 3)));
-    \\        sushi_mma(Ofrag[id], sf, float2(float(vp.x), float(vp.y)));
-    \\      }
-    \\    }
-    \\  } else if (kt_active != 0u) {
-    \\    for (int kt = 0; kt < KT; ++kt) {
-    \\      if ((kt_active & (1u << kt)) == 0u) continue;
-    \\      const float2 sf = Sfrag[kt];
-    \\      const threadgroup T* vr = KVs + kt * 8 * BD + int(sm) * BD + int(sn);
-    \\      const int vr_swz = int(sm) & 7;
-    \\      for (int id = 0; id < BD / 8; ++id) {
-    \\        const vec<T, 2> vp = *((const threadgroup vec<T, 2>*)(vr + ((id ^ vr_swz) << 3)));
-    \\        sushi_mma(Ofrag[id], sf, float2(float(vp.x), float(vp.y)));
-    \\      }
-    \\    }
-    \\  }
-    \\}
-    \\
-    \\if (row_ok) {
-    \\  const float inv = (sum_score > 0.0f) ? (1.0f / sum_score) : 0.0f;
-    \\  device T* Optr = out + (((long)bb * Hq + (hk * gqa + local_h)) * (long)qL + (long)(q_base + local_q)) * BD + sn;
-    \\  for (int id = 0; id < BD / 8; ++id) {
-    \\    Optr[id * 8] = T(Ofrag[id].x * inv);
-    \\    Optr[id * 8 + 1] = T(Ofrag[id].y * inv);
-    \\  }
-    \\}
-;
+pub const ATTN_QSA256_TILED_KERNEL_SOURCE = arch_msl.qgat.ATTN_QSA256_TILED_KERNEL_SOURCE;
 
 var qsa_tile_union_kernel_cached: ?mlx.mlx_fast_metal_kernel = null;
 var attn_qsa256_tiled_kernels: [2]?mlx.mlx_fast_metal_kernel = .{ null, null };
@@ -1272,36 +611,7 @@ fn getQsaNaxKernel() !mlx.mlx_fast_metal_kernel {
 
 /// Prepended to a gather kernel's header to build its packed-cache variant: each staged row
 /// chunk of 8 is dequantized from the cache's affine words (the qsaSparseAttn arithmetic).
-pub const QSA_PACKED_HEADER = "#define QSA_PACKED 1\n" ++ KV_UNPACK_HEADER ++
-    \\template <typename T>
-    \\inline uint4 sushi_qsa_unpack8(const device uint32_t* wq, const device T* sc, const device T* bi, int c8, int bits, int gs) {
-    \\  const int g = (gs == 64) ? (c8 >> 3) : ((c8 * 8) / gs);
-    \\  const float sj = float(sc[g]);
-    \\  const float bj = float(bi[g]);
-    \\  if (bits == 8) {
-    \\    const uint2 w = *((const device uint2*)(wq + c8 * 2));
-    \\    const vec<T, 2> p0(T(float((w.x) & 0xFFu) * sj + bj), T(float((w.x >> 8) & 0xFFu) * sj + bj));
-    \\    const vec<T, 2> p1(T(float((w.x >> 16) & 0xFFu) * sj + bj), T(float((w.x >> 24) & 0xFFu) * sj + bj));
-    \\    const vec<T, 2> p2(T(float((w.y) & 0xFFu) * sj + bj), T(float((w.y >> 8) & 0xFFu) * sj + bj));
-    \\    const vec<T, 2> p3(T(float((w.y >> 16) & 0xFFu) * sj + bj), T(float((w.y >> 24) & 0xFFu) * sj + bj));
-    \\    return uint4(as_type<uint>(p0), as_type<uint>(p1), as_type<uint>(p2), as_type<uint>(p3));
-    \\  } else if (bits == 4) {
-    \\    const uint w = wq[c8];
-    \\    const vec<T, 2> p0(T(float((w) & 0xFu) * sj + bj), T(float((w >> 4) & 0xFu) * sj + bj));
-    \\    const vec<T, 2> p1(T(float((w >> 8) & 0xFu) * sj + bj), T(float((w >> 12) & 0xFu) * sj + bj));
-    \\    const vec<T, 2> p2(T(float((w >> 16) & 0xFu) * sj + bj), T(float((w >> 20) & 0xFu) * sj + bj));
-    \\    const vec<T, 2> p3(T(float((w >> 24) & 0xFu) * sj + bj), T(float((w >> 28) & 0xFu) * sj + bj));
-    \\    return uint4(as_type<uint>(p0), as_type<uint>(p1), as_type<uint>(p2), as_type<uint>(p3));
-    \\  }
-    \\  uint4 out = uint4(0);
-    \\  thread T* ev = (thread T*)&out;
-    \\  if (bits == 2)      sushi_kv_unpack8<T, 2>(wq, c8, sj, bj, ev);
-    \\  else if (bits == 3) sushi_kv_unpack8<T, 3>(wq, c8, sj, bj, ev);
-    \\  else if (bits == 6) sushi_kv_unpack8<T, 6>(wq, c8, sj, bj, ev);
-    \\  return out;
-    \\}
-    \\
-;
+pub const QSA_PACKED_HEADER = arch_msl.qgat.QSA_PACKED_HEADER;
 
 /// [stock, nax]
 var qsa_gather_packed_kernels: [2]?mlx.mlx_fast_metal_kernel = .{ null, null };
@@ -1562,222 +872,28 @@ fn gatherQsa256Impl(
 
 // ── SSD KV-Offload 16 KiB Multi-Block Slab Append & Gather Kernels ───────────────────────────────
 
-pub const QSA_SLAB_HEADER = "#define QSA_SLAB 1\n";
+pub const QSA_SLAB_HEADER = arch_msl.qgat.QSA_SLAB_HEADER;
 
 /// In-place scatter of `[1, Hk, T, D]` BF16 K/V rows into 16 KiB multi-block slabs.
 /// `meta`: `[0]=pos0, [1]=first_blk, [2]=page_bytes, [3]=blk_bytes, [4]=off_kq, [5]=n_slabs, [6]=ratio, [7]=off_vq, [8]=T, [9]=D, [10]=Hk`.
-pub const SLAB_APPEND_BF16_SOURCE =
-    \\const int d = int(thread_position_in_grid.x);
-    \\const int r = int(thread_position_in_grid.y);
-    \\const int hk = int(thread_position_in_grid.z);
-    \\const int pos0 = meta[0];
-    \\const int first_blk = meta[1];
-    \\const int page_bytes = meta[2];
-    \\const int blk_bytes = meta[3];
-    \\const int off_kq = meta[4];
-    \\const int n_slabs = meta[5];
-    \\const int ratio = meta[6];
-    \\const int off_vq = meta[7];
-    \\const int T = meta[8];
-    \\const int D = meta[9];
-    \\const int Hk = meta[10];
-    \\if (d >= D || r >= T || hk >= Hk) return;
-    \\const int pos = pos0 + r;
-    \\const int blk_id = pos / ratio;
-    \\const int in_blk = pos - blk_id * ratio;
-    \\const int pb = tail_phys[blk_id - first_blk];
-    \\if (pb < 0 || (uint(pb) >> 4) >= uint(n_slabs)) return;
-    \\const ulong bbase = ulong(uint(pb) >> 4) * ulong(page_bytes) + ulong(uint(pb) & 0xFu) * ulong(blk_bytes);
-    \\const ulong ridx = ulong(hk * ratio + in_blk);
-    \\const ulong k_off = (ulong)hk * (ulong)k_strides[1] + (ulong)r * (ulong)k_strides[2] + (ulong)d;
-    \\const ulong v_off = (ulong)hk * (ulong)v_strides[1] + (ulong)r * (ulong)v_strides[2] + (ulong)d;
-    \\device bfloat16_t* kd = (device bfloat16_t*)(slab + bbase + ulong(off_kq) + ridx * ulong(D * 2));
-    \\device bfloat16_t* vd = (device bfloat16_t*)(slab + bbase + ulong(off_vq) + ridx * ulong(D * 2));
-    \\kd[d] = k[k_off];
-    \\vd[d] = v[v_off];
-;
+pub const SLAB_APPEND_BF16_SOURCE = arch_msl.qgat.SLAB_APPEND_BF16_SOURCE;
 
 /// Fused paired K+V affine quantize-and-pack (`kv8`/`kv4`, `GS=64`) from strided BF16 `[1, Hk, T, D]`
 /// (last stride == 1) directly into 16 KiB multi-block slabs in 1 GPU dispatch (bit-identical to
 /// `kv_quant.quantizeAffine` + `SLAB_APPEND_Q_SOURCE`, eliminating 4 dispatches & 6 temp buffers/layer).
 /// `meta`: `[0]=pos0, [1]=first_blk, [2]=page_bytes, [3]=blk_bytes, [4..9]=off_kq..off_vb, [10]=n_slabs, [11]=ratio, [12]=T, [13]=Hk, [14]=D, [15]=BITS`.
-pub const SLAB_APPEND_QFUSED_SOURCE =
-    \\const uint tid = thread_position_in_grid.x;
-    \\const int r = int(thread_position_in_grid.y);
-    \\const int hk = int(thread_position_in_grid.z);
-    \\const uint lane = thread_index_in_simdgroup;
-    \\const uint g_global = tid >> 5;
-    \\const int pos0 = meta[0];
-    \\const int first_blk = meta[1];
-    \\const int page_bytes = meta[2];
-    \\const int blk_bytes = meta[3];
-    \\const int off_kq = meta[4], off_ks = meta[5], off_kb = meta[6];
-    \\const int off_vq = meta[7], off_vs = meta[8], off_vb = meta[9];
-    \\const int n_slabs = meta[10];
-    \\const int ratio = meta[11];
-    \\const int T = meta[12];
-    \\const int Hk = meta[13];
-    \\const int D = meta[14];
-    \\const int bits = meta[15];
-    \\const uint n_groups = uint(D >> 6);
-    \\if (g_global >= 2u * n_groups || r >= T || hk >= Hk) return;
-    \\const int pos = pos0 + r;
-    \\const int blk_id = pos / ratio;
-    \\const int in_blk = pos - blk_id * ratio;
-    \\const int pb = tail_phys[blk_id - first_blk];
-    \\if (pb < 0 || (uint(pb) >> 4) >= uint(n_slabs)) return;
-    \\const bool is_v = g_global >= n_groups;
-    \\const uint g = is_v ? (g_global - n_groups) : g_global;
-    \\const size_t src_base = is_v
-    \\    ? (size_t(hk) * size_t(v_strides[1]) + size_t(r) * size_t(v_strides[2]))
-    \\    : (size_t(hk) * size_t(k_strides[1]) + size_t(r) * size_t(k_strides[2]));
-    \\const device bfloat16_t* src_row = (is_v ? v : k) + src_base;
-    \\constexpr float eps = 1e-7f;
-    \\const float n_bins = float((1 << bits) - 1);
-    \\const size_t in_off = size_t(g) * 64u + size_t(lane) * 2u;
-    \\float w0 = float(src_row[in_off]);
-    \\float w1 = float(src_row[in_off + 1u]);
-    \\float w_min = simd_min(min(w0, w1));
-    \\float w_max = simd_max(max(max(w0, w1), 0.0f));
-    \\float scale = max((w_max - w_min) / n_bins, eps);
-    \\bool side = abs(w_min) > abs(w_max);
-    \\scale = side ? scale : -scale;
-    \\float edge = side ? w_min : w_max;
-    \\float q0 = round(edge / scale);
-    \\bool at_zero = q0 == 0.0f;
-    \\scale = at_zero ? scale : edge / q0;
-    \\float bias = at_zero ? 0.0f : edge;
-    \\const ulong bbase = ulong(uint(pb) >> 4) * ulong(page_bytes) + ulong(uint(pb) & 0xFu) * ulong(blk_bytes);
-    \\const ulong ridx = ulong(hk * ratio + in_blk);
-    \\if (lane == 0u) {
-    \\  const int off_s = is_v ? off_vs : off_ks;
-    \\  const int off_b = is_v ? off_vb : off_kb;
-    \\  device bfloat16_t* sd = (device bfloat16_t*)(slab + bbase + ulong(off_s) + ridx * ulong(n_groups * 2u));
-    \\  device bfloat16_t* bd = (device bfloat16_t*)(slab + bbase + ulong(off_b) + ridx * ulong(n_groups * 2u));
-    \\  sd[g] = bfloat16_t(scale);
-    \\  bd[g] = bfloat16_t(bias);
-    \\}
-    \\uint8_t qv0 = uint8_t(min(round((w0 - bias) / scale), n_bins));
-    \\uint8_t qv1 = uint8_t(min(round((w1 - bias) / scale), n_bins));
-    \\const ulong row_words = (ulong(D) * ulong(bits)) >> 5;
-    \\const ulong g_words = (64ul * ulong(bits)) >> 5;
-    \\const int off_q = is_v ? off_vq : off_kq;
-    \\device uint32_t* qd = (device uint32_t*)(slab + bbase + ulong(off_q) + ridx * row_words * 4ul) + ulong(g) * g_words;
-    \\if (bits == 8) {
-    \\  uint32_t h0 = uint32_t(qv0) | (uint32_t(qv1) << 8);
-    \\  uint32_t h1 = simd_shuffle_down(h0, 1);
-    \\  if ((lane & 1u) == 0u) qd[lane >> 1] = h0 | (h1 << 16);
-    \\} else {
-    \\  uint32_t b0 = uint32_t(qv0) | (uint32_t(qv1) << 4);
-    \\  uint32_t h0 = b0 | (simd_shuffle_down(b0, 1) << 8);
-    \\  uint32_t h1 = simd_shuffle_down(h0, 2);
-    \\  if ((lane & 3u) == 0u) qd[lane >> 2] = h0 | (h1 << 16);
-    \\}
-;
+pub const SLAB_APPEND_QFUSED_SOURCE = arch_msl.qgat.SLAB_APPEND_QFUSED_SOURCE;
 
 /// In-place scatter of affine-quantized (`kv8`/`kv6`/`kv4` g64) `[1, Hk, T, W]` U32 + `[1, Hk, T, G]` BF16
 /// K/V planes into 16 KiB multi-block slabs.
 /// `meta`: `[0]=pos0, [1]=first_blk, [2]=page_bytes, [3]=blk_bytes, [4..9]=off_kq..off_vb, [10]=n_slabs, [11]=ratio, [12]=T, [13]=Hk, [14]=W, [15]=G`.
-pub const SLAB_APPEND_Q_SOURCE =
-    \\const int w = int(thread_position_in_grid.x);
-    \\const int r = int(thread_position_in_grid.y);
-    \\const int hk = int(thread_position_in_grid.z);
-    \\const int pos0 = meta[0];
-    \\const int first_blk = meta[1];
-    \\const int page_bytes = meta[2];
-    \\const int blk_bytes = meta[3];
-    \\const int off_kq = meta[4], off_ks = meta[5], off_kb = meta[6];
-    \\const int off_vq = meta[7], off_vs = meta[8], off_vb = meta[9];
-    \\const int n_slabs = meta[10];
-    \\const int ratio = meta[11];
-    \\const int T = meta[12];
-    \\const int Hk = meta[13];
-    \\const int W = meta[14];
-    \\const int G = meta[15];
-    \\if (w >= W || r >= T || hk >= Hk) return;
-    \\const int pos = pos0 + r;
-    \\const int blk_id = pos / ratio;
-    \\const int in_blk = pos - blk_id * ratio;
-    \\const int pb = tail_phys[blk_id - first_blk];
-    \\if (pb < 0 || (uint(pb) >> 4) >= uint(n_slabs)) return;
-    \\const ulong bbase = ulong(uint(pb) >> 4) * ulong(page_bytes) + ulong(uint(pb) & 0xFu) * ulong(blk_bytes);
-    \\const ulong ridx = ulong(hk * ratio + in_blk);
-    \\const ulong row_id = (ulong)hk * (ulong)T + (ulong)r;
-    \\device uint32_t* kqd = (device uint32_t*)(slab + bbase + ulong(off_kq) + ridx * ulong(W * 4));
-    \\device uint32_t* vqd = (device uint32_t*)(slab + bbase + ulong(off_vq) + ridx * ulong(W * 4));
-    \\kqd[w] = kq[row_id * (ulong)W + (ulong)w];
-    \\vqd[w] = vq[row_id * (ulong)W + (ulong)w];
-    \\if (w < G) {
-    \\  device bfloat16_t* ksd = (device bfloat16_t*)(slab + bbase + ulong(off_ks) + ridx * ulong(G * 2));
-    \\  device bfloat16_t* kbd = (device bfloat16_t*)(slab + bbase + ulong(off_kb) + ridx * ulong(G * 2));
-    \\  device bfloat16_t* vsd = (device bfloat16_t*)(slab + bbase + ulong(off_vs) + ridx * ulong(G * 2));
-    \\  device bfloat16_t* vbd = (device bfloat16_t*)(slab + bbase + ulong(off_vb) + ridx * ulong(G * 2));
-    \\  const ulong sg_off = row_id * (ulong)G + (ulong)w;
-    \\  ksd[w] = ks[sg_off];
-    \\  kbd[w] = kb[sg_off];
-    \\  vsd[w] = vs[sg_off];
-    \\  vbd[w] = vb[sg_off];
-    \\}
-;
+pub const SLAB_APPEND_Q_SOURCE = arch_msl.qgat.SLAB_APPEND_Q_SOURCE;
 
 /// Zero-Event GPU-Direct logical-block -> bit-packed `(slab_id << 4) | sub_blk` remapper using
 /// a flat per-(slot, layer) `page_lut` in `MTLStorageModeShared` (same Metal CB, zero Split-CBs,
 /// zero `MTLSharedEvent`s, bit-identical to `Runtime.resolveOneReq` for both `.rows` and `.tiled`).
 /// `meta`: `[0]=rows, [1]=cols, [2]=kL, [3]=ratio, [4]=bps, [5]=lut_stride, [6]=is_tiled`.
-pub const SLAB_LUT_REMAP_SOURCE =
-    \\const int col = int(thread_position_in_grid.x);
-    \\const int row = int(thread_position_in_grid.y);
-    \\const int rows = meta[0];
-    \\const int cols = meta[1];
-    \\const int kL = meta[2];
-    \\const int ratio = meta[3];
-    \\const int bps = meta[4];
-    \\const int lut_stride = meta[5];
-    \\const int is_tiled = meta[6];
-    \\if (col >= cols || row >= rows) return;
-    \\const int max_valid_blk = (kL + ratio - 1) / ratio;
-    \\const int out_idx = row * cols + col;
-    \\if (is_tiled == 0) {
-    \\  const int p = (kL - rows) + row;
-    \\  const int complete = (p + 1) / ratio;
-    \\  const int valid_cnt = metal::min(complete, cols);
-    \\  if (col < valid_cnt) {
-    \\    const int b = blocks[size_t(row) * size_t(blocks_strides[1]) + size_t(col) * size_t(blocks_strides[2])];
-    \\    if (b >= 0 && b < max_valid_blk) {
-    \\      const int pg = b / bps;
-    \\      const int sub = b - pg * bps;
-    \\      const int slab = (pg < lut_stride) ? page_lut[pg] : -1;
-    \\      phys_out[out_idx] = (slab >= 0) ? ((slab << 4) | sub) : -1;
-    \\    } else {
-    \\      phys_out[out_idx] = -1;
-    \\    }
-    \\  } else {
-    \\    phys_out[out_idx] = -1;
-    \\  }
-    \\  if (col == 0) {
-    \\    const int ntail = (p + 1) - complete * ratio;
-    \\    if (ntail > 0 && complete < max_valid_blk) {
-    \\      const int pg = complete / bps;
-    \\      const int sub = complete - pg * bps;
-    \\      const int slab = (pg < lut_stride) ? page_lut[pg] : -1;
-    \\      tail_out[row] = (slab >= 0) ? ((slab << 4) | sub) : -1;
-    \\    } else {
-    \\      tail_out[row] = -1;
-    \\    }
-    \\  }
-    \\} else {
-    \\  const int b = blocks[size_t(row) * size_t(blocks_strides[1]) + size_t(col) * size_t(blocks_strides[2])];
-    \\  if (b >= 0 && b < max_valid_blk) {
-    \\    const int pg = b / bps;
-    \\    const int sub = b - pg * bps;
-    \\    const int slab = (pg < lut_stride) ? page_lut[pg] : -1;
-    \\    phys_out[out_idx] = (slab >= 0) ? ((slab << 4) | sub) : -1;
-    \\  } else {
-    \\    phys_out[out_idx] = -1;
-    \\  }
-    \\  if (col == 0) tail_out[row] = -1;
-    \\}
-;
+pub const SLAB_LUT_REMAP_SOURCE = arch_msl.qgat.SLAB_LUT_REMAP_SOURCE;
 
 var slab_append_bf16_kernel: ?api.Kernel = null;
 var slab_append_q_kernel: ?api.Kernel = null;
@@ -2874,13 +1990,10 @@ test "gatherQsa256 NAX: dynamic block_topk parity at kb=13, 256, 512, 1024 (MLX 
     const max_kL: c_int = 4201;
     const kv_pool_shape = [_]c_int{ 1, 2, max_kL, 256 };
 
-    for ([_]bool{ false, true }) |use_cooler| {
-        const was = mlx.engine.enabled;
-        mlx.engine.enabled = use_cooler;
-        defer test_support.restoreEngine(was);
-        const s = if (use_cooler) mlx.engine.stream() else mlx.gpuStream();
-        const scope = if (use_cooler) mlx.engine.enter(s) else null;
-        defer if (scope) |sc| sc.end();
+    {
+        const s = mlx.engine.stream();
+        const scope = mlx.engine.enter(s);
+        defer scope.end();
 
         var prng = std.Random.DefaultPrng.init(0x4096_BEEF);
         const rnd = prng.random();
@@ -2916,7 +2029,7 @@ test "gatherQsa256 NAX: dynamic block_topk parity at kb=13, 256, 512, 1024 (MLX 
             try std.testing.expect(qsaProbeAllFinite(s, ref));
             const max_stock = try attn256MaxDiff(stock, ref, s);
             const max_nax = try attn256MaxDiff(nax, ref, s);
-            errdefer std.debug.print("[cooler={}] kb={d} kL={d}: max_stock={e} max_nax={e}\n", .{ use_cooler, c.kb, c.kL, max_stock, max_nax });
+            errdefer std.debug.print("[cooler] kb={d} kL={d}: max_stock={e} max_nax={e}\n", .{ c.kb, c.kL, max_stock, max_nax });
             try std.testing.expect(max_nax <= @max(max_stock, QSA_NAX_PROBE_FLOOR));
         }
     }
@@ -3093,28 +2206,6 @@ test "gatherQsa256 NAX: latch is consulted before NAX kernel construction" {
     try std.testing.expectEqual(builds, qsaNaxKernelBuilds());
 }
 
-test "gatherQsa256: declines a non-GPU stream before kernel selection" {
-    const cpu = mlx.mlx_default_cpu_stream_new();
-    defer _ = mlx.mlx_stream_free(cpu);
-    try std.testing.expect(!mlx.streamIsGpu(cpu));
-    qsa_gather_override = true;
-    defer qsa_gather_override = null;
-    var prng = std.Random.DefaultPrng.init(0xc0);
-    const rnd = prng.random();
-    const qL: c_int = 16;
-    const q_shape = [_]c_int{ 1, 24, qL, 256 };
-    const kv_shape = [_]c_int{ 1, 2, qL, 256 };
-    const q = try attn256RandBf16(rnd, &q_shape, cpu);
-    defer _ = mlx.mlx_array_free(q);
-    const k = try attn256RandBf16(rnd, &kv_shape, cpu);
-    defer _ = mlx.mlx_array_free(k);
-    const v = try attn256RandBf16(rnd, &kv_shape, cpu);
-    defer _ = mlx.mlx_array_free(v);
-    var fx = try QsaBlockFixture.build(rnd, qL, qL, 4, 4);
-    defer fx.deinit();
-    try std.testing.expect((try gatherQsa256(cpu, q, k, v, 1.0 / 16.0, fx.blocks, 4)) == null);
-}
-
 test "gatherQsa256: stock then NAX each fire one engaged line" {
     try mlx.requireGpu();
     if (!verifyQmmNaxAvailable()) return error.SkipZigTest;
@@ -3164,9 +2255,6 @@ test "qsaBatchedGatherEnabled: default on, override restores the dense padded ma
 
 test "qsa packed FC: sushi_attn_qsa256_packed covers BITS {2,3,4,6,8}, GS {32,64,128}, NSG {1,2,8} bit-exact on sushi.metallib" {
     try mlx.requireGpu();
-    const was = mlx.engine.enabled;
-    mlx.engine.enabled = true;
-    defer test_support.restoreEngine(was);
     const s = mlx.engine.stream();
     const scope = mlx.engine.enter(s);
     defer scope.end();
@@ -3420,9 +2508,6 @@ fn clearCfgCacheForTest(cache: anytype) void {
 
 test "qsaTileUnion: exact 4-way deduplicated merge, masks, and partial tails across edge shapes" {
     try mlx.requireGpu();
-    const was = mlx.engine.enabled;
-    mlx.engine.enabled = true;
-    defer test_support.restoreEngine(was);
     const s = mlx.engine.stream();
     const scope = mlx.engine.enter(s);
     defer scope.end();
@@ -3527,9 +2612,6 @@ test "gatherQsa256 tiled 4q: dense and packed KV parity across gqa 4/8/12/16, bu
     qsa_gather_override = true;
     qsa_nax_override = false;
 
-    const was = mlx.engine.enabled;
-    mlx.engine.enabled = true;
-    defer test_support.restoreEngine(was);
     const s = mlx.engine.stream();
     const scope = mlx.engine.enter(s);
     defer scope.end();

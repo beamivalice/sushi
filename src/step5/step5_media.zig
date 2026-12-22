@@ -15,6 +15,8 @@ const Ops = @import("../mlx_ops.zig").Ops;
 const vision_common = @import("../vision_common.zig");
 const arch_media = @import("../arch/media.zig");
 const tokenizer_mod = @import("../text/tokenizer.zig");
+const step5_config = @import("step5_config.zig");
+const step5_state = @import("step5_state.zig");
 const step5_vision = @import("step5_vision.zig");
 const step5_encode_plan = @import("step5_encode_plan.zig");
 const step5_fixtures = @import("step5_fixtures.zig");
@@ -83,7 +85,7 @@ pub const Tower = struct {
     /// Encodes one image tile from host CHW f32 bytes `[1, 3, grid_h * patch, grid_w * patch]` into `media` from `row0`
     /// on the load's planned wide arena (or directly on the pool when unplanned).
     pub fn encodeInto(self: *Tower, xfm: *@import("../trunk.zig").Trunk, media: *api.Arr, row0: usize, pixels: []const u8, grid_h: u32, grid_w: u32) !void {
-        const m = xfm.arch_state.step5.model orelse return error.Step5ModelMissing;
+        const m = step5_state.ofConst(xfm).model orelse return error.Step5ModelMissing;
         return step5_encode_plan.run(m.plans, &self.tower, media, row0, pixels, grid_h, grid_w);
     }
 
@@ -130,12 +132,12 @@ pub const Tower = struct {
 };
 
 pub fn claims(config: *const model.ModelConfig) bool {
-    const c = config.step5 orelse return false;
+    const c = step5_config.ofPtr(config) orelse return false;
     return c.vision_config != null;
 }
 
 pub fn preproc(config: *const model.ModelConfig) chat.VisionPreproc {
-    const v = (config.step5 orelse return .{}).vision_config orelse return .{};
+    const v = (step5_config.ofPtr(config) orelse return .{}).vision_config orelse return .{};
     const px = std.math.mul(u32, v.image_size, v.image_size) catch return .{};
     return .{
         .mode = .step5,
@@ -148,7 +150,7 @@ pub fn preproc(config: *const model.ModelConfig) chat.VisionPreproc {
 }
 
 pub fn initTower(allocator: std.mem.Allocator, config: model.ModelConfig, weights: *model_weights.Weights) !Tower {
-    const v = (config.step5 orelse return error.MissingVisionWeights).vision_config orelse return error.MissingVisionWeights;
+    const v = (step5_config.ofPtr(&config) orelse return error.MissingVisionWeights).vision_config orelse return error.MissingVisionWeights;
     if (weights.get("vision_model.conv1.weight") == null) return error.MissingVisionWeights;
     var tower = try step5_vision.Tower.init(allocator, v, weights);
     errdefer tower.deinit();
@@ -161,7 +163,7 @@ pub fn initTower(allocator: std.mem.Allocator, config: model.ModelConfig, weight
 
 /// Conservative peak scratch estimate for one ViT encode of `patches` patches (unplanned/admission fallback).
 pub fn scratchBytes(config: *const model.ModelConfig, patches: u64) u64 {
-    const v = (config.step5 orelse return 0).vision_config orelse return 0;
+    const v = (step5_config.ofPtr(config) orelse return 0).vision_config orelse return 0;
     if (patches == 0) return 0;
     const d: u64 = v.width;
     const h: u64 = v.heads;
@@ -175,7 +177,7 @@ pub fn scratchBytes(config: *const model.ModelConfig, patches: u64) u64 {
 
 /// Request's encode bill (`arch/media.zig` `mediaBill`): its `Media` buffer plus host pixel uploads.
 pub fn mediaBill(config: *const model.ModelConfig, _: u64, input_bytes: u64, rows: usize) u64 {
-    const v = (config.step5 orelse return 0).vision_config orelse return 0;
+    const v = (step5_config.ofPtr(config) orelse return 0).vision_config orelse return 0;
     return step5_encode_plan.mediaBytes(v, rows) +| input_bytes;
 }
 
@@ -291,7 +293,7 @@ pub fn expandVideo(
     video: chat.VideoData,
     rows: usize,
 ) !void {
-    const c = config.step5 orelse return error.MediaLayoutUnsupported;
+    const c = step5_config.ofPtr(config) orelse return error.MediaLayoutUnsupported;
     const tok = tokenizer orelse return error.MediaLayoutUnsupported;
     if (video.grid_t == 0) return error.MediaLayoutUnsupported;
     const ov_rows = step5_vision.Tower.rowsOf(video.grid_h, video.grid_w);
@@ -424,7 +426,7 @@ pub fn expandImage(
     im: chat.ImageData,
     token: u32,
 ) !usize {
-    const c = config.step5 orelse return error.MediaLayoutUnsupported;
+    const c = step5_config.ofPtr(config) orelse return error.MediaLayoutUnsupported;
     const v = c.vision_config orelse return error.MediaLayoutUnsupported;
     const tok = tokenizer orelse return error.MediaLayoutUnsupported;
     const base = v.baseGrid();
@@ -878,7 +880,7 @@ test "step5 media: preproc bounds overflow, squareSide has no 728 fallback, and 
 
     // 1. preproc handles u32 overflow in image_size * image_size without panicking.
     var huge_cfg = testConfig();
-    huge_cfg.step5.?.vision_config.?.image_size = 70_000;
+    step5_config.ofMut(&huge_cfg).?.vision_config.?.image_size = 70_000;
     const ovf_vp = preproc(&huge_cfg);
     try testing.expectEqual(arch_media.Mode.none, ovf_vp.mode);
 
@@ -901,7 +903,7 @@ test "step5 media: preproc bounds overflow, squareSide has no 728 fallback, and 
 
     // 4. OpenAI CLIP normalization check on pure black and pure white pixels.
     var tiny_cfg = testConfig();
-    tiny_cfg.step5.?.vision_config.?.image_size = 28;
+    step5_config.ofMut(&tiny_cfg).?.vision_config.?.image_size = 28;
     const tiny_vp = preproc(&tiny_cfg);
     const black: [28 * 28 * 3]u8 = @splat(0);
     const decoded = try decodeImageChecked(a, &black, 28, 28, tiny_vp);
@@ -920,7 +922,7 @@ test "step5 media: buildTilesRgb and tile payload round-trip crops before overvi
 
     // Tiny vision geometry: overview 56x56 (grid 4x4 -> 1 row), crop 28x28 (grid 2x2 -> 1 row).
     var cfg = testConfig();
-    cfg.step5.?.vision_config.?.image_size = 56;
+    step5_config.ofMut(&cfg).?.vision_config.?.image_size = 56;
     const vp = preproc(&cfg);
     try testing.expectEqual(@as(u32, 28), cropSide(vp));
 
@@ -1135,7 +1137,7 @@ test "step5 media: detail low emits overview-only (169 rows) vs high/auto local 
 
     // buildTilesRgbWithDetail: tiny 56x28 -> low emits 1 overview tile, high emits 2 crops + 1 overview = 3 tiles.
     var tiny_cfg = testConfig();
-    tiny_cfg.step5.?.vision_config.?.image_size = 56;
+    step5_config.ofMut(&tiny_cfg).?.vision_config.?.image_size = 56;
     const tiny_vp = preproc(&tiny_cfg);
     const rgb = try a.alloc(u8, 56 * 28 * 3);
     defer a.free(rgb);
@@ -1162,7 +1164,7 @@ test "step5 media: videoResize, normalizeChw, and expandVideo emit overview-only
 
     // normalizeChw matches decodeImageChecked byte-for-byte on a tiny 28x28 overview geometry.
     var tiny_cfg = testConfig();
-    tiny_cfg.step5.?.vision_config.?.image_size = 28;
+    step5_config.ofMut(&tiny_cfg).?.vision_config.?.image_size = 28;
     const tiny_vp = preproc(&tiny_cfg);
     var rgb: [16 * 12 * 3]u8 = undefined;
     for (&rgb, 0..) |*b, i| b.* = @truncate(i *% 37 +% 11);

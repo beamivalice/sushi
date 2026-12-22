@@ -1,6 +1,7 @@
 //! A custom Metal kernel's definition, built into its MLX kernel on first use, and its launch on a stream. Shared by
 //! every arch's fused kernels, so it is named by capability. The launch's outputs belong to the caller.
 const std = @import("std");
+const msl = @import("kernels/msl/metal_def.zig");
 const mlx = @import("mlx.zig");
 
 pub const A = mlx.mlx_array;
@@ -194,7 +195,7 @@ pub const CfgCache = struct {
         if (!canCache(outs, ints, dts)) {
             return .{ .cfg = try buildConfig(outs, grid_i, tg_i, ints, dts), .cached = false };
         }
-        const eng = mlx.engine.enabled;
+        const eng = mlx.engine.isEnabled();
         if (self.len > 0 and self.slots[self.last].matches(eng, outs, grid_i, tg_i, ints, dts)) {
             self.tick +%= 1;
             self.used[self.last] = self.tick;
@@ -301,11 +302,8 @@ pub fn applyKernel(s: mlx.mlx_stream, k: mlx.mlx_fast_metal_kernel, inputs: []co
             mlx.engine.setRefusal("metal_def.applyKernel: an `into` destination the kernel refused");
             return error.TensorUnsupported;
         });
-    } else if (mlx.streamIsGpu(s)) {
-        try mlx.check(mlx.mlx_fast_metal_kernel_apply(&ov, k, iv, cfg, s));
     } else {
-        const gpu = mlx.mlx_default_gpu_stream_new();
-        defer _ = mlx.mlx_stream_free(gpu);
+        const gpu = if (mlx.streamIsGpu(s)) s else mlx.engine.stream();
         try mlx.check(mlx.mlx_fast_metal_kernel_apply(&ov, k, iv, cfg, gpu));
     }
     for (outs, 0..) |*o, i| {
@@ -372,29 +370,7 @@ pub fn launchCounted(s: mlx.mlx_stream, def: *Def, inputs: []const A, outs: []co
 }
 
 /// The fragment layout and the 16-row matrix-unit product the NAX kernels share.
-pub const NAX_HEADER =
-    \\#include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>
-    \\inline short sushi_nax_r(ushort lane, int i) { const short qid = short(lane) >> 2; return ((qid & 4) | ((short(lane) >> 1) & 3)) + (i >> 2) * 8; }
-    \\inline short sushi_nax_c(ushort lane, int i) { const short qid = short(lane) >> 2; return ((qid & 2) | (short(lane) & 1)) * 4 + (i & 3); }
-    \\template <int N, int KK, typename AT, typename BT>
-    \\inline void sushi_nax_mma(thread float* c, thread const AT* a, thread const BT* b) {
-    \\  constexpr auto desc = mpp::tensor_ops::matmul2d_descriptor(16, N, KK, false, false, false, mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate);
-    \\  mpp::tensor_ops::matmul2d<desc, metal::execution_simdgroup> op;
-    \\  auto ca = op.template get_left_input_cooperative_tensor<AT, BT, float>();
-    \\  auto cb = op.template get_right_input_cooperative_tensor<AT, BT, float>();
-    \\  auto cc = op.template get_destination_cooperative_tensor<metal::remove_addrspace_t<decltype(ca)>, metal::remove_addrspace_t<decltype(cb)>, float>();
-    \\  #pragma clang loop unroll(full)
-    \\  for (int i = 0; i < KK / 2; ++i) ca[i] = a[i];
-    \\  #pragma clang loop unroll(full)
-    \\  for (int i = 0; i < KK * N / 32; ++i) cb[i] = b[i];
-    \\  #pragma clang loop unroll(full)
-    \\  for (int i = 0; i < N / 2; ++i) cc[i] = c[i];
-    \\  op.run(ca, cb, cc);
-    \\  #pragma clang loop unroll(full)
-    \\  for (int i = 0; i < N / 2; ++i) c[i] = cc[i];
-    \\}
-    \\
-;
+pub const NAX_HEADER = msl.NAX_HEADER;
 
 test "metal_def CfgCache: MRU hit, non-MRU promotion, and deinit resets last before re-acquire" {
     const t = std.testing;

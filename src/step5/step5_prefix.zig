@@ -16,6 +16,7 @@ const step5_flags = @import("step5_flags.zig");
 const step5_bill = @import("step5_bill.zig");
 const step5_store = @import("step5_store.zig");
 const step5_offload = @import("step5_offload.zig");
+const step5_state = @import("step5_state.zig");
 const pool_class = @import("../tensor/pool_class.zig");
 const live_points = @import("../live_points.zig");
 const prefix_arch = @import("../arch/prefix.zig");
@@ -57,6 +58,8 @@ const Spec = struct {
     pub const per_layer = @import("step5_prefix.zig").per_layer;
     pub const snap_slots = @import("step5_prefix.zig").snap_slots;
     pub const arch_field = "step5";
+    pub const arch_tag = .step5;
+    pub const state_mod = step5_state;
     pub const log_tag = "[step5-prefix]";
     pub const disk_log_name = "Step-5";
     pub const record_point_cap: u32 = step5_bill.record_point_cap;
@@ -75,7 +78,7 @@ const Spec = struct {
     }
 
     pub fn requestOf(ctx: *const trunk.ForwardCtx) ?*Request {
-        return @import("step5_state.zig").requestOf(ctx);
+        return step5_state.requestOf(ctx);
     }
 
     pub fn acceptsDiskKv(kv: kv_quant.KVQuantConfig) bool {
@@ -136,6 +139,14 @@ pub const checkpoint_cap = P.checkpoint_cap;
 pub const checkpointMax = P.checkpointMax;
 pub const CacheState = P.CacheState;
 pub const Lives = P.Lives;
+
+pub fn lives(hc: *pc.HotPrefixCache) *Lives {
+    return hc.arch.ensure(.step5, Lives, hc.allocator) catch unreachable;
+}
+
+pub fn livesConst(hc: *const pc.HotPrefixCache) ?*const Lives {
+    return hc.arch.get(.step5, Lives);
+}
 pub const record_point_cap = P.record_point_cap;
 pub const ram_tier_max_bytes = P.ram_tier_max_bytes;
 pub const Live = P.Live;
@@ -195,17 +206,17 @@ pub const planDiskRestore = P.planDiskRestore;
 
 pub fn setDiskGrownSpec(allocator: std.mem.Allocator, config: *const model.ModelConfig, disk: *kv_disk_cache.DiskTier) !void {
     disk.points_hold_state = true;
-    const c = config.step5 orelse return;
+    const c = step5_config.ofPtr(config) orelse return;
     const bits = @import("../billing/policy.zig").defaultKvBits(config);
     disk.kvp_required = config.kv_offload_active and c.sparseLayerCount() > 0;
-    if (!disk.kvp_required) return setRowSpan(allocator, &c, disk, row_span, bits);
-    const divs = try rowDivisors(allocator, &c);
+    if (!disk.kvp_required) return setRowSpan(allocator, c, disk, row_span, bits);
+    const divs = try rowDivisors(allocator, c);
     defer allocator.free(divs);
     for (0..c.num_hidden_layers) |l| if (c.isSparseLayer(l)) {
         @memset(divs[l * per_layer ..][0..3], 0);
     };
-    const sparse_bytes = c.sparseLayerCount() * step5_bill.kvRowBytes(&c, bits);
-    try disk.setGrownSpec(row_span, divs, step5_bill.stateBytesPerToken(&c, bits) - sparse_bytes);
+    const sparse_bytes = c.sparseLayerCount() * step5_bill.kvRowBytes(c, bits);
+    try disk.setGrownSpec(row_span, divs, step5_bill.stateBytesPerToken(c, bits) - sparse_bytes);
 }
 
 pub fn setRowSpan(allocator: std.mem.Allocator, c: *const step5_config.Config, disk: *kv_disk_cache.DiskTier, span: u32, kv_bits: u64) !void {
@@ -278,7 +289,7 @@ fn snapshotSlot(rt: *step5_offload.Runtime, tier: *kv_disk_cache.DiskTier, slot:
 }
 
 pub fn commitKvOffloadSidecar(xfm: *trunk.Trunk, _: *trunk.KVCache, _: ?*const trunk.KVCache, _: usize, tier: *kv_disk_cache.DiskTier, id: u64, pos: usize, _: api.Stream) void {
-    const m = xfm.arch_state.step5.model orelse return;
+    const m = step5_state.ofConst(xfm).model orelse return;
     if (m.serves_requests and m.bound == null) return;
     snapshotRequest(m, tier, id, pos);
 }
@@ -289,7 +300,7 @@ fn unpinKvp(ctx: ?*anyopaque, entry_id: u64) void {
 }
 
 pub fn restoreKvOffloadSidecar(xfm: *trunk.Trunk, _: *trunk.KVCache, _: ?[]trunk.SSMCacheEntry, _: ?*trunk.KVCache, tier: *kv_disk_cache.DiskTier, id: u64, pos: usize, _: usize, _: api.Stream) !bool {
-    const m = xfm.arch_state.step5.model orelse return false;
+    const m = step5_state.ofConst(xfm).model orelse return false;
     const rt = step5_offload.runtimeForModel(m) orelse return false;
     const slot = m.restored_offload_slot orelse return false;
     m.restored_offload_slot = null;
@@ -433,12 +444,12 @@ pub fn restoreOffloadKvp(
 }
 
 test "step5 prefix: setDiskGrownSpec sets row_bytes across all supported KV widths (16, 8, 6, 4)" {
-    const launch_state = @import("../server_state.zig");
+    const launch_state = @import("../runtime_state.zig");
     const a = std.testing.allocator;
     const io = std.testing.io;
-    const prev_kv = launch_state.configured_kv_quant;
-    defer launch_state.configured_kv_quant = prev_kv;
-    launch_state.configured_kv_quant = null;
+    const prev_kv = launch_state.shared().configured_kv_quant;
+    defer launch_state.shared().configured_kv_quant = prev_kv;
+    launch_state.shared().configured_kv_quant = null;
     const c = try step5_config.parseText(@import("step5_fixtures.zig").config);
     for ([_]struct { kv: kv_quant.KVQuantConfig, bits: u64 }{
         .{ .kv = .dense, .bits = 16 },
@@ -452,7 +463,7 @@ test "step5 prefix: setDiskGrownSpec sets row_bytes across all supported KV widt
         const base = buf[0..try tmp.dir.realPath(io, &buf)];
         var disk = try kv_disk_cache.DiskTier.init(a, io, base, "step5-kv-width", 0, 128);
         defer disk.deinit();
-        var mc = model.ModelConfig{ .model_type = "step5_vl", .step5 = c, .overrides = .{ .kv_quant = case.kv } };
+        var mc = (model.ModelConfig{ .model_type = "step5_vl", .overrides = .{ .kv_quant = case.kv } }).withOwnConfig(c);
         try setDiskGrownSpec(a, &mc, &disk);
         try std.testing.expectEqual(step5_bill.stateBytesPerToken(&c, case.bits), disk.grown.?.row_bytes);
         try std.testing.expect(!disk.kvp_required);

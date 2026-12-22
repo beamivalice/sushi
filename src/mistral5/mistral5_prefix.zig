@@ -78,12 +78,12 @@ pub const disk_checkpoint_cap: u32 = @import("../arch/prefix_controller.zig").de
 
 pub fn setDiskGrownSpec(allocator: Allocator, config: *const @import("../model.zig").ModelConfig, d: *disk.DiskTier) !void {
     d.points_hold_state = true;
-    const c = config.mistral5 orelse return;
+    const c = @import("mistral5_config.zig").Config.ofPtr(config) orelse return;
     const bill = @import("mistral5_bill.zig");
     const mtp_on = config.stream_mtp_head and c.mtp != null;
-    const offloaded_layers = bill.pageGeometryFor(&c, mtp_on).offloaded_layers;
+    const offloaded_layers = bill.pageGeometryFor(c, mtp_on).offloaded_layers;
     d.kvp_required = config.kv_offload_active and offloaded_layers > 0;
-    try setRowSpan(allocator, &c, d, @intCast(checkpoint_stride));
+    try setRowSpan(allocator, c, d, @intCast(checkpoint_stride));
 }
 
 pub fn setRowSpan(allocator: Allocator, c: *const @import("mistral5_config.zig").Config, d: *disk.DiskTier, span: u32) !void {
@@ -102,17 +102,17 @@ pub fn setRowSpan(allocator: Allocator, c: *const @import("mistral5_config.zig")
 pub fn checkpointReserve(config: *const @import("../model.zig").ModelConfig, seq: u64, _: u64) u64 {
     const policy = @import("../billing/policy.zig");
     if (seq == 0 or policy.launchCheckpointStride(config) == 0) return 0;
-    const c = config.mistral5 orelse return 0;
+    const c = @import("mistral5_config.zig").Config.ofPtr(config) orelse return 0;
     const head = config.stream_mtp_head and c.mtp != null;
     const last: u64 = if (head) @as(u64, c.dim) * 2 else 0;
     const ram_only = !policy.diskTierOn(config) and (config.prefix_cache.isRamActive() or policy.ramTierOn(config));
     const per_cp = if (config.kv_offload_active and !ram_only)
-        native.Spec.fromConfig(&c).offloadedBytesFor(seq, head)
+        native.Spec.fromConfig(c).offloadedBytesFor(seq, head)
     else
-        native.bytesForConfig(&c, seq, head);
+        native.bytesForConfig(c, seq, head);
     // A RAM-only cache's prefill also holds the lean points below its newest (`prefill_plan.thinHeld`).
-    const lean_cap = entryCheckpointMax(@import("../server_state.zig").ssm_checkpoint_max);
-    const lean: u64 = if (ram_only) @as(u64, lean_cap -| 1) *| (native.Spec.fromConfig(&c).fixedBytes() +| last) else 0;
+    const lean_cap = entryCheckpointMax(@import("../runtime_state.zig").shared().ssm_checkpoint_max);
+    const lean: u64 = if (ram_only) @as(u64, lean_cap -| 1) *| (native.Spec.fromConfig(c).fixedBytes() +| last) else 0;
     return 2 *| (per_cp +| last) +| lean;
 }
 
@@ -522,12 +522,12 @@ const DiskJob = struct {
     into: DiskInto,
     point: *disk.DiskTier.PointJob,
 
-    fn step(ctx: *anyopaque, max_bytes: u64) anyerror!bool {
+    fn step(ctx: *anyopaque, max_bytes: u64) @import("../err_name.zig").Result(bool) {
         const job: *DiskJob = @ptrCast(@alignCast(ctx));
-        return job.point.step(max_bytes);
+        return .from(job.point.step(max_bytes));
     }
 
-    fn finish(ctx: *anyopaque, failed: ?anyerror) ?pc.LookupResult {
+    fn finish(ctx: *anyopaque, failed: @import("../err_name.zig").Result(void)) ?pc.LookupResult {
         const job: *DiskJob = @ptrCast(@alignCast(ctx));
         defer job.hc.allocator.destroy(job);
         defer job.point.deinit();
@@ -537,7 +537,8 @@ const DiskJob = struct {
         defer mlx.engine.capped(cap);
         const had_error = mlx.errorPending();
         const refusals = mlx.memoryRefusals();
-        const err = failed orelse blk: {
+        const err = blk: {
+            failed.unwrap() catch |e| break :blk e;
             job.d.endPoint(job.point, job.target, job.s) catch |e| break :blk e;
             job.into.validate() catch |e| break :blk e;
             if (job.d.kvp_required and job.r.offload_rt != null) {
@@ -621,7 +622,7 @@ pub fn planDiskRestore(
     return .{ .matched = 0, .full_match = false, .pending = true };
 }
 
-pub fn restoreDisk(hc: *pc.HotPrefixCache, d: *disk.DiskTier, r: State, target: *trunk.KVCache, ram: usize, ids: []const u32, tools: bool, media: disk.MediaLimits, _: ?pc.DflashTarget, s: api.Stream) ?pc.LookupResult {
+pub fn restoreDisk(hc: *pc.HotPrefixCache, d: *disk.DiskTier, r: State, target: *trunk.KVCache, ram: usize, ids: []const u32, tools: bool, media: disk.MediaLimits, s: api.Stream) ?pc.LookupResult {
     const match = d.bestHybridMatch(ids, tools, target.config, @intCast(ids.len), media) orelse return null;
     if (match.cp < ram +| disk.MIN_DISK_ADVANTAGE_TOKENS) return null;
     const old = target.step;
@@ -708,7 +709,15 @@ test "mistral5 prefix digest tags absent MTP history after plain decode" {
 test "mistral5 prefix request hooks follow per-arch dispatch without GLM-5 fixed stride bleed" {
     const prefix_arch = @import("../arch/prefix.zig");
     var r: model.Request = .{ .limit = 4096 };
-    const ref = @import("../arch/handle.zig").RequestRef{ .member = .{ .mistral5 = &r } };
+    const ref = @import("../arch/handles.zig").RequestRef{
+        .tag = .mistral5,
+        .ptr = &r,
+        .position_fn = &struct {
+            fn f(p: *const anyopaque) usize {
+                return @as(*const model.Request, @ptrCast(@alignCast(p))).cache.pos;
+            }
+        }.f,
+    };
     try std.testing.expectEqual(@as(?usize, null), prefix_arch.requestCheckpointStride(ref));
     try std.testing.expectEqual(@as(?usize, null), prefix_arch.requestCaptureStride(ref));
     try std.testing.expectEqual(@as(usize, 0), prefix_arch.requestCaptureBackoff(ref, 4, 0, 100));
@@ -736,8 +745,9 @@ test "mistral5 prefix: setDiskGrownSpec enables RAM, RAM+SSD, and SSD-only round
     const dim: u32 = 4;
 
     var cfg: @import("../model.zig").ModelConfig = .{};
-    cfg.mistral5 = try @import("mistral5_config.zig").Config.parseParamsJson(a, @import("mistral5_fixtures.zig").config);
-    defer cfg.mistral5.?.deinit(a);
+    var m5c = try @import("mistral5_config.zig").Config.parseParamsJson(a, @import("mistral5_fixtures.zig").config);
+    defer m5c.deinit(a);
+    @import("mistral5_config.zig").Config.set(&cfg, m5c);
 
     var tmp = t.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
@@ -755,7 +765,7 @@ test "mistral5 prefix: setDiskGrownSpec enables RAM, RAM+SSD, and SSD-only round
         try t.expectEqual(@as(usize, 40), g.divs.len);
         for (g.divs[0..32]) |dv| try t.expectEqual(@as(u32, 0), dv);
         for (g.divs[32..40]) |dv| try t.expectEqual(@as(u32, 1), dv);
-        try t.expectEqual(@import("mistral5_bill.zig").kvBytesPerToken(&cfg.mistral5.?), g.row_bytes);
+        try t.expectEqual(@import("mistral5_bill.zig").kvBytesPerToken(&m5c), g.row_bytes);
     }
 
     const max_len: usize = 740;
@@ -838,7 +848,7 @@ test "mistral5 prefix: setDiskGrownSpec enables RAM, RAM+SSD, and SSD-only round
         empty_kv.step = pos;
         const cps = try a.alloc(Checkpoint, 1);
         cps[0] = try captureRequest(a, &src, pos, s);
-        const st = try hc.commitWithMediaState(&empty_kv, tokens[0 .. pos + 1], false, 0, 0, null, cps, null, null, pos + 1);
+        const st = try hc.commitWithMediaState(&empty_kv, tokens[0 .. pos + 1], false, 0, 0, null, cps, null, pos + 1);
         try t.expectEqual(pc.CommitStatus{ .ok = pos + 1 }, st);
 
         var want = Hash.init(.{});
@@ -852,7 +862,7 @@ test "mistral5 prefix: setDiskGrownSpec enables RAM, RAM+SSD, and SSD-only round
             var dst_kv = try trunk.KVCache.init(a, 0);
             defer dst_kv.deinit();
             var offset: usize = 0;
-            const res = try hc.lookupImpl(&dst_kv, &offset, @import("../arch/prefix.zig").recurrent("mistral5", &dst), s, tokens[0 .. pos + 1], false, 0, null, &.{}, null, null, null, false, &.{}, .whole);
+            const res = try hc.lookupImpl(&dst_kv, &offset, @import("../arch/prefix.zig").recurrent("mistral5", &dst), s, tokens[0 .. pos + 1], false, 0, null, &.{}, null, null, false, &.{}, .whole);
             try t.expectEqual(pos, res.matched);
             try t.expectEqual(pos, dst_kv.step);
             try t.expectEqual(pos, offset);
@@ -873,7 +883,7 @@ test "mistral5 prefix: setDiskGrownSpec enables RAM, RAM+SSD, and SSD-only round
             var dst_kv = try trunk.KVCache.init(a, 0);
             defer dst_kv.deinit();
             var offset: usize = 0;
-            const res = try hc.lookupImpl(&dst_kv, &offset, @import("../arch/prefix.zig").recurrent("mistral5", &dst), s, tokens[0 .. pos + 1], false, 0, null, &.{}, null, null, null, false, &.{}, .whole);
+            const res = try hc.lookupImpl(&dst_kv, &offset, @import("../arch/prefix.zig").recurrent("mistral5", &dst), s, tokens[0 .. pos + 1], false, 0, null, &.{}, null, null, false, &.{}, .whole);
             try t.expectEqual(pos, res.matched);
             try t.expectEqual(pos, dst_kv.step);
             try t.expectEqual(pos, offset);
@@ -904,7 +914,7 @@ test "mistral5 prefix: setDiskGrownSpec enables RAM, RAM+SSD, and SSD-only round
         cps[0] = try captureRequest(a, &src, pos, s);
 
         hc.commit_restored = restored_disk;
-        const st = try hc.commitWithMediaState(&empty_kv, tokens[0 .. pos + 1], false, 0, 0, null, cps, null, null, pos + 1);
+        const st = try hc.commitWithMediaState(&empty_kv, tokens[0 .. pos + 1], false, 0, 0, null, cps, null, pos + 1);
         try t.expectEqual(pc.CommitStatus{ .disk_only = pos + 1 }, st);
         hc.flushPendingDisk(s);
         hc.disk.?.drainWriter();
@@ -915,7 +925,7 @@ test "mistral5 prefix: setDiskGrownSpec enables RAM, RAM+SSD, and SSD-only round
         var dst_kv = try trunk.KVCache.init(a, 0);
         defer dst_kv.deinit();
 
-        const res = restoreDisk(&hc, &hc.disk.?, &dst, &dst_kv, 0, tokens[0 .. pos + 1], false, .{}, null, s) orelse return error.TestExpectedRestore;
+        const res = restoreDisk(&hc, &hc.disk.?, &dst, &dst_kv, 0, tokens[0 .. pos + 1], false, .{}, s) orelse return error.TestExpectedRestore;
         try t.expectEqual(pos, res.matched);
         try t.expectEqual(pos, dst_kv.step);
         try t.expect(res.disk_restore != null);
@@ -1027,7 +1037,7 @@ fn testLookup(hc: *pc.HotPrefixCache, prompt: []const u32, s: api.Stream) !struc
     var dst_kv = try trunk.KVCache.init(std.testing.allocator, 0);
     defer dst_kv.deinit();
     var offset: usize = 0;
-    const res = try hc.lookupImpl(&dst_kv, &offset, @import("../arch/prefix.zig").recurrent("mistral5", &dst), s, prompt, false, 0, null, &.{}, null, null, null, false, &.{}, .whole);
+    const res = try hc.lookupImpl(&dst_kv, &offset, @import("../arch/prefix.zig").recurrent("mistral5", &dst), s, prompt, false, 0, null, &.{}, null, null, false, &.{}, .whole);
     try std.testing.expectEqual(res.matched, dst_kv.step);
     var got = Hash.init(.{});
     if (res.matched > 0) try stateDigest(&dst, &got, s);
@@ -1078,7 +1088,7 @@ test "mistral5 prefix: a turn's point outlives a request that extends its entry"
         // The turn the user sees end: its prompt-end point at 560, its reply through 580.
         const turn: usize = 560;
         empty_kv.step = turn;
-        try t.expectEqual(pc.CommitStatus{ .ok = 580 }, try hc.commitWithMediaState(&empty_kv, tokens[0..580], false, 0, 0, null, try testTurn(a, &src, turn, 1, s), null, null, turn + 1));
+        try t.expectEqual(pc.CommitStatus{ .ok = 580 }, try hc.commitWithMediaState(&empty_kv, tokens[0..580], false, 0, 0, null, try testTurn(a, &src, turn, 1, s), null, turn + 1));
         var want = Hash.init(.{});
         try stateDigest(&src, &want, s);
         const turn_digest = want.finalResult();
@@ -1087,7 +1097,7 @@ test "mistral5 prefix: a turn's point outlives a request that extends its entry"
         // A side request appends its own message to the same conversation and moves the entry's end to 680.
         const side: usize = 680;
         empty_kv.step = side;
-        try t.expectEqual(pc.CommitStatus{ .ok = 700 }, try hc.commitWithMediaState(&empty_kv, tokens[0..700], false, 0, 0, null, try testTurn(a, &src, side, 2, s), null, null, side + 1));
+        try t.expectEqual(pc.CommitStatus{ .ok = 700 }, try hc.commitWithMediaState(&empty_kv, tokens[0..700], false, 0, 0, null, try testTurn(a, &src, side, 2, s), null, side + 1));
         want = Hash.init(.{});
         try stateDigest(&src, &want, s);
         const side_digest = want.finalResult();
@@ -1111,7 +1121,7 @@ test "mistral5 prefix: a turn's point outlives a request that extends its entry"
         if (!with_ssd) {
             // Its own commit forks a new entry that inherits the turn's point, good after the first entry goes.
             empty_kv.step = 640;
-            try t.expectEqual(pc.CommitStatus{ .ok = 660 }, try hc.commitWithMediaState(&empty_kv, &prompt, false, 0, 0, null, try testTurn(a, &src, 640, 3, s), null, null, 641));
+            try t.expectEqual(pc.CommitStatus{ .ok = 660 }, try hc.commitWithMediaState(&empty_kv, &prompt, false, 0, 0, null, try testTurn(a, &src, 640, 3, s), null, 641));
             try t.expectEqual(@as(usize, 2), hc.entryCount());
             hc.evictAtNoSpill(0, "test");
             var again: [620]u32 = undefined;
@@ -1142,9 +1152,9 @@ test "mistral5 prefix: a turn's point outlives a request that extends its entry"
         hc1.lean_points = prefix_arch.leanPoints(&cfg);
 
         empty_kv.step = 560;
-        try t.expectEqual(pc.CommitStatus{ .ok = 580 }, try hc1.commitWithMediaState(&empty_kv, tokens[0..580], false, 0, 0, null, try testTurn(a, &src, 560, 1, s), null, null, 561));
+        try t.expectEqual(pc.CommitStatus{ .ok = 580 }, try hc1.commitWithMediaState(&empty_kv, tokens[0..580], false, 0, 0, null, try testTurn(a, &src, 560, 1, s), null, 561));
         empty_kv.step = 680;
-        try t.expectEqual(pc.CommitStatus{ .ok = 700 }, try hc1.commitWithMediaState(&empty_kv, tokens[0..700], false, 0, 0, null, try testTurn(a, &src, 680, 2, s), null, null, 681));
+        try t.expectEqual(pc.CommitStatus{ .ok = 700 }, try hc1.commitWithMediaState(&empty_kv, tokens[0..700], false, 0, 0, null, try testTurn(a, &src, 680, 2, s), null, 681));
         try t.expectEqual(@as(usize, 1), hc1.entryCount());
         // `sheddableCheckpointBytes` must NOT count the 680 row holder as sheddable.
         const e0 = &hc1.entries.items[0];
@@ -1160,9 +1170,9 @@ test "mistral5 prefix: a turn's point outlives a request that extends its entry"
         @memcpy(fork_prompt[0..600], tokens[0..600]);
         for (fork_prompt[600..], 0..) |*tok, i| tok.* = @intCast(8000 + i);
         empty_kv.step = 620;
-        try t.expectEqual(pc.CommitStatus.declined, try hc1.commitWithMediaState(&empty_kv, &fork_prompt, false, 0, 0, null, null, null, null, 620));
+        try t.expectEqual(pc.CommitStatus.declined, try hc1.commitWithMediaState(&empty_kv, &fork_prompt, false, 0, 0, null, null, null, 620));
         // Non-null empty checkpoint slice must also normalize to null and decline without evicting A.
-        try t.expectEqual(pc.CommitStatus.declined, try hc1.commitWithMediaState(&empty_kv, &fork_prompt, false, 0, 0, null, try a.alloc(Checkpoint, 0), null, null, 620));
+        try t.expectEqual(pc.CommitStatus.declined, try hc1.commitWithMediaState(&empty_kv, &fork_prompt, false, 0, 0, null, try a.alloc(Checkpoint, 0), null, 620));
         try t.expectEqual(@as(usize, 1), hc1.entryCount());
         try t.expectEqual(@as(usize, 560), (try testLookup(&hc1, &fork_prompt, s)).matched);
         try t.expectEqual(@as(usize, 680), (try testLookup(&hc1, tokens[0..700], s)).matched);
@@ -1254,10 +1264,10 @@ test "mistral5 prefix: a long prefill leaves points a prompt that parts ways bef
     }
     try t.expectEqual(@as(usize, hc.ssm_checkpoint_max), held.items.len);
     empty_kv.step = 650;
-    try t.expectEqual(pc.CommitStatus{ .ok = 660 }, try hc.commitWithMediaState(&empty_kv, tokens[0..660], false, 0, 0, null, try held.toOwnedSlice(a), null, null, 651));
+    try t.expectEqual(pc.CommitStatus{ .ok = 660 }, try hc.commitWithMediaState(&empty_kv, tokens[0..660], false, 0, 0, null, try held.toOwnedSlice(a), null, 651));
     // Its reply ends at 690.
     empty_kv.step = 690;
-    try t.expectEqual(pc.CommitStatus{ .ok = 700 }, try hc.commitWithMediaState(&empty_kv, tokens[0..700], false, 0, 0, null, try testTurn(a, &src, 690, 2, s), null, null, 691));
+    try t.expectEqual(pc.CommitStatus{ .ok = 700 }, try hc.commitWithMediaState(&empty_kv, tokens[0..700], false, 0, 0, null, try testTurn(a, &src, 690, 2, s), null, 691));
     try t.expectEqual(@as(usize, 1), hc.entryCount());
 
     // The same request sent again one turn later parts ways just below the first one's prompt end.
@@ -1321,7 +1331,7 @@ test "mistral5 prefix: oversized RAM-only commit and replace never corrupt resid
         hc.lean_points = prefix_arch.leanPoints(&cfg);
 
         empty_kv.step = 560;
-        try t.expectEqual(pc.CommitStatus{ .ok = 580 }, try hc.commitWithMediaState(&empty_kv, tokens[0..580], false, 0, 0, null, try testTurn(a, &src, 560, 1, s), null, null, 561));
+        try t.expectEqual(pc.CommitStatus{ .ok = 580 }, try hc.commitWithMediaState(&empty_kv, tokens[0..580], false, 0, 0, null, try testTurn(a, &src, 560, 1, s), null, 561));
         var want = Hash.init(.{});
         try stateDigest(&src, &want, s);
         const turn_digest = want.finalResult();
@@ -1337,7 +1347,7 @@ test "mistral5 prefix: oversized RAM-only commit and replace never corrupt resid
         // if erroneously chosen as trim tail, while `full@680` does not fit.
         hc.max_kv_bytes = full_560_bytes + 1;
         empty_kv.step = 680;
-        try t.expectEqual(pc.CommitStatus.declined, try hc.commitWithMediaState(&empty_kv, tokens[0..700], false, 0, 0, null, pair, null, null, 681));
+        try t.expectEqual(pc.CommitStatus.declined, try hc.commitWithMediaState(&empty_kv, tokens[0..700], false, 0, 0, null, pair, null, 681));
         try t.expectEqual(@as(usize, 1), hc.entryCount());
         try t.expectEqual(full_560_bytes, hc.entries.items[0].ssm_bytes);
         try t.expectEqual(full_560_bytes, hc.residentBytes());
@@ -1362,7 +1372,7 @@ test "mistral5 prefix: oversized RAM-only commit and replace never corrupt resid
 
         hc.max_kv_bytes = lean_560_bytes + (full_680_bytes - lean_560_bytes) / 2;
         empty_kv.step = 680;
-        try t.expectEqual(pc.CommitStatus.declined, try hc.commitWithMediaState(&empty_kv, tokens[0..700], false, 0, 0, null, pair, null, null, 681));
+        try t.expectEqual(pc.CommitStatus.declined, try hc.commitWithMediaState(&empty_kv, tokens[0..700], false, 0, 0, null, pair, null, 681));
         try t.expectEqual(@as(usize, 0), hc.entryCount());
         try t.expectEqual(@as(u64, 0), hc.residentBytes());
     }
@@ -1372,7 +1382,7 @@ test "mistral5 prefix: oversized RAM-only commit and replace never corrupt resid
 /// (and `pick_tolerance == 0`, since pick tolerance suppresses cache bias on Mistral 5), so exact,
 /// raw scalar, and each auto-calibrated bracket stay strictly isolated.
 pub fn diskLayoutKey(allocator: std.mem.Allocator, config: *const @import("../model.zig").ModelConfig, _: []const u8, _: *trunk.Trunk) !?[]u8 {
-    if (@import("../expert_plan.zig").pick_tolerance > 0) return null;
+    if (@import("../expert_plan.zig").shared().pick_tolerance > 0) return null;
     return @import("../arch/prefix_controller.zig").cacheBiasDiskLayoutKey(allocator, config);
 }
 
@@ -1396,7 +1406,7 @@ test "mistral5 prefix: captureDecodeEndPoint enforces exact pos, pending, verify
     var xfm: trunk.Trunk = undefined;
     xfm.config = .{ .model_type = "mistral5" };
     xfm.arch_state = .{};
-    xfm.arch_state.mistral5.model = &m;
+    native.of(&xfm).model = &m;
 
     var empty_kv = try trunk.KVCache.init(a, 0);
     defer empty_kv.deinit();
@@ -1409,7 +1419,7 @@ test "mistral5 prefix: captureDecodeEndPoint enforces exact pos, pending, verify
 
     var moe_off: usize = 0;
     var ctx: trunk.ForwardCtx = .{ .cache = &empty_kv, .moe_seq_offset = &moe_off, .ssm_entries = null, .capture_hidden = null, .vision_embeddings = null };
-    ctx.arch_ctx.mistral5.request = &r;
+    native.ctxOf(&ctx).request = &r;
 
     var cps: std.ArrayList(Checkpoint) = .empty;
     defer {
@@ -1479,7 +1489,7 @@ test "mistral5 prefix: decode-end point restores with lost 0 in RAM-only, RAM+SS
     var xfm: trunk.Trunk = undefined;
     xfm.config = cfg;
     xfm.arch_state = .{};
-    xfm.arch_state.mistral5.model = &m;
+    native.of(&xfm).model = &m;
 
     var tokens: [700]u32 = undefined;
     for (&tokens, 0..) |*tok, i| tok.* = @intCast(1000 + i);
@@ -1495,7 +1505,7 @@ test "mistral5 prefix: decode-end point restores with lost 0 in RAM-only, RAM+SS
     defer empty_kv.deinit();
     var moe_off: usize = 0;
     var ctx: trunk.ForwardCtx = .{ .cache = &empty_kv, .moe_seq_offset = &moe_off, .ssm_entries = null, .capture_hidden = null, .vision_embeddings = null };
-    ctx.arch_ctx.mistral5.request = &src;
+    native.ctxOf(&ctx).request = &src;
 
     // Capture prompt-end digest at 549, then decode-end digest at 620.
     try stampPoint(a, &src, prompt_cp_pos, 3);
@@ -1543,7 +1553,7 @@ test "mistral5 prefix: decode-end point restores with lost 0 in RAM-only, RAM+SS
         const cps = try buildTurnCheckpoints(a, &xfm, &ctx, &src, s);
         empty_kv.step = decode_end_pos;
         hc.commit_end_note = mtp_plan.EndPoint.taken.label();
-        try t.expectEqual(pc.CommitStatus{ .ok = decode_end_pos }, try hc.commitWithMediaState(&empty_kv, tokens[0..decode_end_pos], false, 0, 0, null, cps, null, null, prompt_len));
+        try t.expectEqual(pc.CommitStatus{ .ok = decode_end_pos }, try hc.commitWithMediaState(&empty_kv, tokens[0..decode_end_pos], false, 0, 0, null, cps, null, prompt_len));
         const e = &hc.entries.items[0];
         try t.expectEqualStrings("taken", e.end_note);
         try t.expectEqual(@as(usize, 2), e.ssm_checkpoints.?.len);
@@ -1581,7 +1591,7 @@ test "mistral5 prefix: decode-end point restores with lost 0 in RAM-only, RAM+SS
         const cps = try buildTurnCheckpoints(a, &xfm, &ctx, &src, s);
         empty_kv.step = decode_end_pos;
         hc.commit_end_note = mtp_plan.EndPoint.taken.label();
-        try t.expectEqual(pc.CommitStatus{ .ok = decode_end_pos }, try hc.commitWithMediaState(&empty_kv, tokens[0..decode_end_pos], false, 0, 0, null, cps, null, null, prompt_len));
+        try t.expectEqual(pc.CommitStatus{ .ok = decode_end_pos }, try hc.commitWithMediaState(&empty_kv, tokens[0..decode_end_pos], false, 0, 0, null, cps, null, prompt_len));
         hc.flushDirtyEntries(s, "test");
         hc.clearRamEntries("force SSD decode-end restore");
 
@@ -1604,7 +1614,7 @@ test "mistral5 prefix: decode-end point restores with lost 0 in RAM-only, RAM+SS
         const cps = try buildTurnCheckpoints(a, &xfm, &ctx, &src, s);
         empty_kv.step = decode_end_pos;
         hc.commit_end_note = mtp_plan.EndPoint.taken.label();
-        try t.expectEqual(pc.CommitStatus{ .disk_only = decode_end_pos }, try hc.commitWithMediaState(&empty_kv, tokens[0..decode_end_pos], false, 0, 0, null, cps, null, null, prompt_len));
+        try t.expectEqual(pc.CommitStatus{ .disk_only = decode_end_pos }, try hc.commitWithMediaState(&empty_kv, tokens[0..decode_end_pos], false, 0, 0, null, cps, null, prompt_len));
         hc.flushPendingDisk(s);
         if (hc.disk.?.writer) |w| w.fence(null);
 
@@ -1648,7 +1658,7 @@ test "mistral5 prefix: decode-end point restores with lost 0 in RAM-only, RAM+SS
         const cps = try buildTurnCheckpoints(a, &xfm, &ctx, &src, s);
         empty_kv.step = decode_end_pos;
         hc.commit_end_note = mtp_plan.EndPoint.taken.label();
-        try t.expectEqual(pc.CommitStatus{ .ok = decode_end_pos }, try hc.commitWithMediaState(&empty_kv, tokens[0..decode_end_pos], false, 0, 0, null, cps, null, null, prompt_len));
+        try t.expectEqual(pc.CommitStatus{ .ok = decode_end_pos }, try hc.commitWithMediaState(&empty_kv, tokens[0..decode_end_pos], false, 0, 0, null, cps, null, prompt_len));
         // Must stay lazy in RAM (no spurious eager pending_disk capture) with both points retained.
         try t.expect(hc.pending_disk == null);
         try t.expectEqual(@as(usize, 1), hc.entryCount());
@@ -1670,7 +1680,7 @@ test "mistral5 prefix: decode-end point restores with lost 0 in RAM-only, RAM+SS
 
         const fb_cps = try buildTurnCheckpoints(a, &xfm, &ctx, &src, s);
         empty_kv.step = decode_end_pos;
-        try t.expectEqual(pc.CommitStatus{ .ok = prompt_cp_pos }, try hc_fb.commitWithMediaState(&empty_kv, tokens[0..decode_end_pos], false, 0, 0, null, fb_cps, null, null, prompt_len));
+        try t.expectEqual(pc.CommitStatus{ .ok = prompt_cp_pos }, try hc_fb.commitWithMediaState(&empty_kv, tokens[0..decode_end_pos], false, 0, 0, null, fb_cps, null, prompt_len));
         try t.expectEqual(@as(usize, 1), hc_fb.entryCount());
         const fb_turn = try testLookup(&hc_fb, tokens[0..prompt_len], s);
         try t.expectEqual(prompt_cp_pos, fb_turn.matched);

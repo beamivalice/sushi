@@ -23,7 +23,7 @@ const reply_stream = @import("reply_stream.zig");
 const request_admission = @import("request_admission.zig");
 const request_arm = @import("request_arm.zig");
 const request_ingress = @import("request_ingress.zig");
-const request_media = @import("request_media.zig");
+const request_media = @import("media_types.zig");
 const request_parse = @import("request_parse.zig");
 const request_policy = @import("request_policy.zig");
 const rp_mod = @import("reasoning_protocol.zig");
@@ -235,7 +235,7 @@ fn prepareGeminiPrompt(
 
     const effective_tools_json: ?[]const u8 = if (out.has_tools) out.req.tools_json else null;
     var tokenize_sw = Stopwatch.init(stream.io);
-    const render_config = request_policy.renderConfigFor(chat_config, null, model_settings.preserve_thinking_flag, config.overrides.preserve_thinking);
+    const render_config = request_policy.renderConfigFor(chat_config, null, model_settings.shared().preserve_thinking_flag, config.overrides.preserve_thinking);
     request_ingress.renderPromptWithSchema(allocator, stream.io, .{
         .lm = lm,
         .tok = tok,
@@ -422,7 +422,7 @@ pub fn handleGemini(
             // never emit a second HTTP status line into the open JSON array. If the socket
             // is still writable, append the Gemini error envelope as the final element and
             // terminate the chunked body cleanly.
-            if (stream.write_state.err == null and !stream.peer_gone) {
+            if (!stream.write_state.hasError() and !stream.peer_gone) {
                 if (generation_stream.mapGenerationError(allocator, err)) |mapped| {
                     defer mapped.deinit(allocator);
                     if (mapped.envelope().body(allocator, .gemini)) |err_body| {
@@ -774,7 +774,7 @@ const GeminiSink = struct {
 // ── Tests (server tier) ──────────────────────────────────────────────────────
 
 const testing = std.testing;
-const scheduler_mod = @import("scheduler.zig");
+const scheduler_mod = @import("scheduler/state.zig");
 const tokenize_cache_mod = @import("text/tokenize_cache.zig");
 
 const GeminiFixture = struct {
@@ -822,7 +822,6 @@ const GeminiFixture = struct {
         f.lm.chat_config = &f.chat_cfg;
         f.lm.handle = null;
         f.lm.vision_encoder = null;
-        f.lm.dflash = null;
         f.lm.drafter_block_size = 0;
         f.lm.mtp = null;
         f.lm.mtp_depth = 0;
@@ -832,12 +831,12 @@ const GeminiFixture = struct {
         f.lm.tokenize_cache = tokenize_cache_mod.TokenizeCache.init(a, 4);
 
         f.sch = scheduler_mod.submitTestScheduler(a, 4);
-        f.prev_sch = server_state.global_scheduler;
-        server_state.global_scheduler = &f.sch;
+        f.prev_sch = server_state.shared().global_scheduler;
+        server_state.shared().global_scheduler = &f.sch;
     }
 
     fn deinit(f: *GeminiFixture) void {
-        server_state.global_scheduler = f.prev_sch;
+        server_state.shared().global_scheduler = f.prev_sch;
         f.sch.deinitCleanupQueueForTest();
         f.sch.pending.deinit(testing.allocator);
         f.sch.prefilling.deinit(testing.allocator);

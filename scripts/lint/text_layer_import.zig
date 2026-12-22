@@ -24,7 +24,7 @@
 //!
 //! Additionally:
 //! - Every `.zig` file under `src/text/` MUST be registered in `layers` (unranked files fail).
-//! - No file under `src/text/` may `@import` GPU/MLX/Metal/tensor/exl3/encoder/tp/trunk/model/
+//! - No file under `src/text/` may `@import` GPU/MLX/Metal/tensor/exl3/bento/tp/trunk/model/
 //!   runtime/scheduler/generate/sampler/MTP/drafter/server/HTTP/CLI modules or concrete `src/<arch>/*`.
 const std = @import("std");
 const Ast = std.zig.Ast;
@@ -49,6 +49,7 @@ const Layer = struct {
 
 const layers = [_]Layer{
     .{ .path = "src/text/utf8_seq.zig", .rank = 0, .kind = .std_only },
+    .{ .path = "src/text/tag_lead.zig", .rank = 0, .kind = .std_only },
     .{ .path = "src/text/regex.zig", .rank = 0, .kind = .std_only },
     .{ .path = "src/text/pretok_json.zig", .rank = 0, .kind = .std_only },
     .{ .path = "src/text/tokenizer_unicode.zig", .rank = 0, .kind = .std_only },
@@ -64,7 +65,7 @@ const layers = [_]Layer{
     .{ .path = "src/text/tokenizer.zig", .rank = 2, .kind = .host_tokenizer },
     .{ .path = "src/text/tokenizer_test.zig", .rank = 3, .kind = .host_tokenizer },
     .{ .path = "src/text/token_mask.zig", .rank = 3, .kind = .text_only },
-    .{ .path = "src/text/json_text.zig", .rank = 3, .kind = .host_general },
+    .{ .path = "src/text/json_text.zig", .rank = 3, .kind = .text_only },
     .{ .path = "src/text/tokenize_cache.zig", .rank = 3, .kind = .host_general },
     .{ .path = "src/text/prompt_tok_cache_test.zig", .rank = 3, .kind = .host_general },
     .{ .path = "src/text/decode_constraints.zig", .rank = 4, .kind = .host_general },
@@ -114,7 +115,6 @@ const forbidden_exact = [_][]const u8{
     "src/chat_completions.zig",
     "src/completions.zig",
     "src/main.zig",
-    "src/dflash.zig",
     "src/vision.zig",
 };
 
@@ -129,7 +129,6 @@ const forbidden_prefixes = [_][]const u8{
     "src/trunk_",
     "src/model_",
     "src/cooler_",
-    "src/dflash_",
     "src/vision_",
     "src/expert_",
     "src/prefix_cache",

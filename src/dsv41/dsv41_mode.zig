@@ -147,7 +147,7 @@ fn shardBank(lc: *weights.LoadCtx, s: mlx.mlx_stream, full: *const Ragged, expec
 }
 
 fn stage(m: *model.Model) !*Modes {
-    if (!m.adaptive_tp or !m.on_engine) return error.Dsv41AdaptiveRequiresResidentStq;
+    if (!m.adaptive_tp) return error.Dsv41AdaptiveRequiresResidentStq;
     if (m.adaptive_modes) |modes| return @ptrCast(@alignCast(modes.ctx));
     if (!exl3.kernels.gemmNaxOn()) return error.Dsv41AdaptiveRequiresNax;
     const h = try hook(m);
@@ -409,7 +409,7 @@ fn warmSegFfnInLayer(m: *model.Model, ly: *const weights.Layer, top_k: usize, ma
 }
 
 pub fn warmDsparkSegFfnIn(m: *model.Model) !void {
-    if (!dsparkSharded(m) or !m.fused or !mlx.engine.isStream(m.s)) return;
+    if (!dsparkSharded(m) or !m.fused) return;
     const c = &m.cfg;
     // DSpark layers run with `map = none` (`HAS_MAP = 0`) across `1..8` (`seg_max_rows = 8`, covering grouped `draftBatch` even when `block < 8`).
     if (c.dspark.top_k > 0 and c.dspark.block > 0 and m.layers.len > c.layers) {
@@ -422,7 +422,7 @@ pub fn warmDsparkSegFfnIn(m: *model.Model) !void {
 }
 
 pub fn warmDsparkSlotKernels(m: *model.Model, seen_og: *[7]u32, seen_og_n: *usize, warmed_markov: *bool) !void {
-    if (!dsparkSharded(m) or !m.fused or !mlx.engine.isStream(m.s)) return;
+    if (!dsparkSharded(m) or !m.fused) return;
     const c = &m.cfg;
     const kernels = @import("dsv41_kernels.zig");
     var sc = @import("dsv41_scope.zig").Scope.plain(m.gpa, m.s);

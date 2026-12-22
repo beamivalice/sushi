@@ -16,6 +16,7 @@
 // quantized-attention kernels key on the affine triple (`trunk.zig`).
 
 const std = @import("std");
+const msl = @import("kernels/msl/kv_quant.zig");
 const mlx = @import("mlx.zig");
 const kv_quant_config = @import("kv_quant_config.zig");
 const expectError = @import("test_expect.zig").expectError;
@@ -119,164 +120,7 @@ pub fn dequantizeAffine(
 /// Reads strided 4D `[B, H, S, K_dim]` and `[B, H, S, V_dim]` inputs (last stride == 1) and writes
 /// bit-identical affine-quantized codes, scales, and biases directly into `[B, H, dst_cap, ...]`
 /// cache buffers at sequence offset `meta[0]` (`dst_cap = meta[1]`).
-pub const APPEND_AFFINE_SOURCE: [:0]const u8 =
-    \\const uint tid = thread_position_in_grid.x;
-    \\const uint row_flat = thread_position_in_grid.y;
-    \\const uint lane = thread_index_in_simdgroup;
-    \\const uint g_global = tid >> 5;
-    \\
-    \\const uint H = uint(src_k_shape[1]);
-    \\const uint S = uint(src_k_shape[2]);
-    \\const uint k_dim = uint(src_k_shape[3]);
-    \\const uint v_dim = uint(src_v_shape[3]);
-    \\const uint k_groups = k_dim / uint(GS);
-    \\const uint v_groups = v_dim / uint(GS);
-    \\
-    \\const uint s_idx = row_flat % S;
-    \\const uint bh = row_flat / S;
-    \\const uint h_idx = bh % H;
-    \\const uint b_idx = bh / H;
-    \\
-    \\const uint dst_off = uint(meta[0]);
-    \\const uint dst_cap = uint(meta[1]);
-    \\const uint dst_t = dst_off + s_idx;
-    \\
-    \\const bool is_v = g_global >= k_groups;
-    \\const uint g = is_v ? (g_global - k_groups) : g_global;
-    \\const uint n_groups = is_v ? v_groups : k_groups;
-    \\const uint dim = is_v ? v_dim : k_dim;
-    \\if (g >= n_groups) return;
-    \\
-    \\const size_t src_base = is_v
-    \\    ? (size_t(b_idx) * size_t(src_v_strides[0]) + size_t(h_idx) * size_t(src_v_strides[1]) + size_t(s_idx) * size_t(src_v_strides[2]))
-    \\    : (size_t(b_idx) * size_t(src_k_strides[0]) + size_t(h_idx) * size_t(src_k_strides[1]) + size_t(s_idx) * size_t(src_k_strides[2]));
-    \\const device T* src_row = (is_v ? src_v : src_k) + src_base;
-    \\
-    \\constexpr float eps = 1e-7f;
-    \\const float n_bins = float((1 << BITS) - 1);
-    \\const int vpr = GS / 32;
-    \\const size_t in_off = size_t(g) * size_t(GS) + size_t(lane) * size_t(vpr);
-    \\
-    \\float w_thread[4];
-    \\float w_min = metal::numeric_limits<float>::infinity();
-    \\float w_max = 0.0f;
-    \\for (int i = 0; i < vpr; ++i) {
-    \\  float val = float(src_row[in_off + size_t(i)]);
-    \\  w_thread[i] = val;
-    \\  w_min = min(w_min, val);
-    \\  w_max = max(w_max, val);
-    \\}
-    \\w_min = simd_min(w_min);
-    \\w_max = simd_max(w_max);
-    \\
-    \\const bool bounds_finite = metal::isfinite(w_min) && metal::isfinite(w_max) && (w_min <= w_max);
-    \\float scale = eps;
-    \\float bias = 0.0f;
-    \\if (bounds_finite) {
-    \\  const float raw_range = w_max - w_min;
-    \\  const float span = metal::isfinite(raw_range) ? (raw_range / n_bins) : (w_max / n_bins - w_min / n_bins);
-    \\  scale = max(span, eps);
-    \\  bool side = abs(w_min) > abs(w_max);
-    \\  scale = side ? scale : -scale;
-    \\  float edge = side ? w_min : w_max;
-    \\  float q0 = round(edge / scale);
-    \\  bool at_zero = (q0 == 0.0f);
-    \\  if (at_zero) {
-    \\    bias = 0.0f;
-    \\  } else {
-    \\    bias = edge;
-    \\    if (metal::isfinite(q0)) {
-    \\      const float refined = edge / q0;
-    \\      if (metal::isfinite(refined) && refined != 0.0f) scale = refined;
-    \\    }
-    \\  }
-    \\}
-    \\
-    \\const size_t dst_row_idx = (size_t(b_idx) * size_t(H) + size_t(h_idx)) * size_t(dst_cap) + size_t(dst_t);
-    \\device T* sc_dst = is_v ? v_sc : k_sc;
-    \\device T* bi_dst = is_v ? v_bi : k_bi;
-    \\if (lane == 0u) {
-    \\  const size_t sg_idx = dst_row_idx * size_t(n_groups) + size_t(g);
-    \\  sc_dst[sg_idx] = static_cast<T>(scale);
-    \\  bi_dst[sg_idx] = static_cast<T>(bias);
-    \\}
-    \\
-    \\uint8_t q_val[4];
-    \\for (int i = 0; i < vpr; ++i) {
-    \\  const float v = w_thread[i];
-    \\  if (!metal::isfinite(v)) {
-    \\    q_val[i] = 0u;
-    \\    continue;
-    \\  }
-    \\  const float diff = v - bias;
-    \\  const float ratio = metal::isfinite(diff) ? (diff / scale) : (v / scale - bias / scale);
-    \\  const float qf = metal::isfinite(ratio) ? metal::clamp(round(ratio), 0.0f, n_bins) : 0.0f;
-    \\  q_val[i] = static_cast<uint8_t>(qf);
-    \\}
-    \\
-    \\const size_t row_words = (size_t(dim) * size_t(BITS)) / 32;
-    \\const size_t g_words = (size_t(GS) * size_t(BITS)) / 32;
-    \\device uint32_t* q_u32 = (is_v ? v_q : k_q) + dst_row_idx * row_words + size_t(g) * g_words;
-    \\if (BITS == 8) {
-    \\  if (GS == 32) {
-    \\    uint32_t b0 = uint32_t(q_val[0]);
-    \\    uint32_t h0 = b0 | (simd_shuffle_down(b0, 1) << 8);
-    \\    uint32_t h1 = simd_shuffle_down(h0, 2);
-    \\    if ((lane & 3u) == 0u) q_u32[lane >> 2] = h0 | (h1 << 16);
-    \\  } else if (GS == 64) {
-    \\    uint32_t h0 = uint32_t(q_val[0]) | (uint32_t(q_val[1]) << 8);
-    \\    uint32_t h1 = simd_shuffle_down(h0, 1);
-    \\    if ((lane & 1u) == 0u) q_u32[lane >> 1] = h0 | (h1 << 16);
-    \\  } else {
-    \\    q_u32[lane] = uint32_t(q_val[0]) | (uint32_t(q_val[1]) << 8) | (uint32_t(q_val[2]) << 16) | (uint32_t(q_val[3]) << 24);
-    \\  }
-    \\} else if (BITS == 4) {
-    \\  if (GS == 32) {
-    \\    uint32_t n0 = uint32_t(q_val[0]);
-    \\    uint32_t b0 = n0 | (simd_shuffle_down(n0, 1) << 4);
-    \\    uint32_t h0 = b0 | (simd_shuffle_down(b0, 2) << 8);
-    \\    uint32_t h1 = simd_shuffle_down(h0, 4);
-    \\    if ((lane & 7u) == 0u) q_u32[lane >> 3] = h0 | (h1 << 16);
-    \\  } else if (GS == 64) {
-    \\    uint32_t b0 = uint32_t(q_val[0]) | (uint32_t(q_val[1]) << 4);
-    \\    uint32_t h0 = b0 | (simd_shuffle_down(b0, 1) << 8);
-    \\    uint32_t h1 = simd_shuffle_down(h0, 2);
-    \\    if ((lane & 3u) == 0u) q_u32[lane >> 2] = h0 | (h1 << 16);
-    \\  } else {
-    \\    uint32_t h0 = uint32_t(q_val[0]) | (uint32_t(q_val[1]) << 4) | (uint32_t(q_val[2]) << 8) | (uint32_t(q_val[3]) << 12);
-    \\    uint32_t h1 = simd_shuffle_down(h0, 1);
-    \\    if ((lane & 1u) == 0u) q_u32[lane >> 1] = h0 | (h1 << 16);
-    \\  }
-    \\} else {
-    \\  device uint8_t* g_out = reinterpret_cast<device uint8_t*>(q_u32);
-    \\  if (GS == 32) {
-    \\    uint32_t a0 = uint32_t(q_val[0]);
-    \\    uint32_t a12 = a0 | (simd_shuffle_down(a0, 1) << 6);
-    \\    uint32_t p = a12 | (simd_shuffle_down(a12, 2) << 12);
-    \\    if ((lane & 3u) == 0u) {
-    \\      size_t o = size_t(lane >> 2) * 3;
-    \\      g_out[o] = p & 0xffu;
-    \\      g_out[o + 1] = (p >> 8) & 0xffu;
-    \\      g_out[o + 2] = (p >> 16) & 0xffu;
-    \\    }
-    \\  } else if (GS == 64) {
-    \\    uint32_t a12 = uint32_t(q_val[0]) | (uint32_t(q_val[1]) << 6);
-    \\    uint32_t p = a12 | (simd_shuffle_down(a12, 1) << 12);
-    \\    if ((lane & 1u) == 0u) {
-    \\      size_t o = size_t(lane >> 1) * 3;
-    \\      g_out[o] = p & 0xffu;
-    \\      g_out[o + 1] = (p >> 8) & 0xffu;
-    \\      g_out[o + 2] = (p >> 16) & 0xffu;
-    \\    }
-    \\  } else {
-    \\    uint32_t p = uint32_t(q_val[0]) | (uint32_t(q_val[1]) << 6) | (uint32_t(q_val[2]) << 12) | (uint32_t(q_val[3]) << 18);
-    \\    size_t o = size_t(lane) * 3;
-    \\    g_out[o] = p & 0xffu;
-    \\    g_out[o + 1] = (p >> 8) & 0xffu;
-    \\    g_out[o + 2] = (p >> 16) & 0xffu;
-    \\  }
-    \\}
-;
+pub const APPEND_AFFINE_SOURCE = msl.APPEND_AFFINE_SOURCE;
 
 var append_affine_kernel: ?mlx.mlx_fast_metal_kernel = null;
 
@@ -342,7 +186,7 @@ pub fn appendAffineApplies(
     group_size: u32,
     bits: u8,
 ) bool {
-    if (!mlx.engine.enabled or !mlx.engine.isStream(s)) return false;
+    if (!mlx.engine.isEnabled() or !mlx.engine.isStream(s)) return false;
     if (!mlx.engine.isOurs(new_k) or !mlx.engine.isOurs(new_v)) return false;
     if (!KVQuantConfig.supportedBits(bits)) return false;
     if (group_size != 32 and group_size != 64 and group_size != 128) return false;
@@ -668,7 +512,7 @@ test "every model, GLM included, defaults to kv8 and 16 selects BF16" {
 
 test "appendAffineInPlace: bit-exact parity with quantizeAffine + slice_update across bits 4/6/8, gs 32/64/128, strided and asymmetric K/V" {
     try mlx.requireGpu();
-    const was = mlx.engine.enabled;
+    const was = mlx.engine.isEnabled();
     mlx.engine.enabled = true;
     defer mlx.engine.enabled = was;
     const s = mlx.engine.stream();
@@ -852,7 +696,7 @@ test "kv_quant: packedWords/unpackedDim and KVCache.rowBytes avoid c_int overflo
 
 test "appendAffineInPlace: constant 2^110, opposite +-2^127, and NaN groups stay finite (proof/sdpa-kvq/KvAffine.lean: scale_nonzero, code_range)" {
     try mlx.requireGpu();
-    const was = mlx.engine.enabled;
+    const was = mlx.engine.isEnabled();
     mlx.engine.enabled = true;
     defer mlx.engine.enabled = was;
     const s = mlx.engine.stream();
@@ -931,7 +775,7 @@ test "splithunt: KVCache.preallocateGlobalLayer rejects unsupported group_size t
 
 test "splithunt2: quantizeAffine on engine stream (affine_fc.h) keeps constant 2^110 and +-2^127 groups finite (parity with appendAffineInPlace / KvAffine.lean)" {
     try mlx.requireGpu();
-    const was = mlx.engine.enabled;
+    const was = mlx.engine.isEnabled();
     mlx.engine.enabled = true;
     defer mlx.engine.enabled = was;
     const s = mlx.engine.stream();

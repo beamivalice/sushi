@@ -4,6 +4,7 @@
 //! Every case is one `[pipelines]` line.
 const std = @import("std");
 const builtin = @import("builtin");
+const shared_cell = @import("../shared_cell.zig");
 const mlx = @import("../mlx.zig");
 const log = @import("../log.zig");
 const io_util = @import("../io_util.zig");
@@ -12,6 +13,7 @@ const load_clock = @import("../load_clock.zig");
 const kv_quant = @import("../kv_quant.zig");
 const manifest = @import("../pipeline_manifest.zig");
 const expectError = @import("../test_expect.zig").expectError;
+const engine_digest_abi = @import("../engine_digest_abi.zig");
 const ModelConfig = @import("../model.zig").ModelConfig;
 
 const cache = mlx.engine.pipeline_cache;
@@ -128,12 +130,7 @@ var cached_archive_key: ?[16]u8 = null;
 /// Deterministic build-time engine source digest for `arch_name` (or the combined fallback digest
 /// when `arch_name` is null or unknown).
 pub fn engineDigestFor(arch_name: ?[]const u8) []const u8 {
-    const ed = @import("engine_digest");
-    const name = arch_name orelse return ed.all;
-    for (ed.arch_names, ed.arch_digests) |n, d| {
-        if (std.mem.eql(u8, n, name)) return d;
-    }
-    return ed.all;
+    return engine_digest_abi.forArch(arch_name);
 }
 
 /// Build digest for `arch_name` (`engine_digest(arch)` + `metallib` SHA-256 + GPU arch + OS build).
@@ -196,12 +193,19 @@ pub fn archiveBuildKey(io: std.Io) ![16]u8 {
 pub const Case = enum { off, none, unreadable, other_build, same };
 
 /// A test's directory, in place of the process's root.
-pub var root_hook: ?std.Io.Dir = null;
+pub const SharedState = struct {
+    root_hook: ?std.Io.Dir = null,
+    state: LoadPipelines = .{},
+};
+pub const state_cell = shared_cell.Shared(SharedState, "arch_cooler_pipelines_state", .{});
+pub inline fn shared() *SharedState {
+    return state_cell.get();
+}
 
 /// The root directory the process was given (`manifest.setRootFromHome`), made if it is missing. `reason` names why
 /// there is none: nothing derives a default, so a process that was not given one keeps no manifest.
 pub fn openRoot(io: std.Io, reason: *[]const u8) ?std.Io.Dir {
-    if (root_hook) |dir| return dir;
+    if (shared().root_hook) |dir| return dir;
     const path = manifest.configuredRoot() orelse {
         reason.* = "no manifest root was given";
         return null;
@@ -261,8 +265,8 @@ pub const Plan = struct {
     case: Case,
     why: []const u8 = "",
     threads: usize,
-    /// Owning `LoadPipelines` instance (defaults to the module-level `state`).
-    owner: *LoadPipelines = &state,
+    /// Owning `LoadPipelines` instance (null = process-wide `shared().state`).
+    owner: ?*LoadPipelines = null,
     /// Whether `root` came from the process's root path (`openRoot`), which a later write opens again.
     from_path: bool = false,
     /// Whether `root` is a handle this plan opened, which it closes.
@@ -290,10 +294,15 @@ pub const Plan = struct {
     /// Sequence token linking this `Plan` to `owner.active` so `deinit()` clears it without clobbering a newer load.
     active_seq: u64 = 0,
 
+    fn getOwner(p: *const Plan) *LoadPipelines {
+        return p.owner orelse &shared().state;
+    }
+
     pub fn deinit(p: *Plan) void {
         if (p.active_seq != 0) {
-            if (p.owner.active) |act| if (act.seq == p.active_seq) {
-                p.owner.active = null;
+            const own = p.getOwner();
+            if (own.active) |act| if (act.seq == p.active_seq) {
+                own.active = null;
             };
             p.active_seq = 0;
         }
@@ -380,26 +389,26 @@ pub const Plan = struct {
     /// Waits for `startAsync()` workers (calling `startAsync()` first if not yet started), installs preloaded
     /// pipelines into `stock`, and settles markers. True when every pipeline of this build's manifest succeeded.
     pub fn await(p: *Plan) bool {
-        return p.owner.await(p);
+        return p.getOwner().await(p);
     }
 
     /// Makes the pipelines of the manifest found, on worker threads. True when it made every pipeline of this build's
     /// manifest: an arch may then skip the warm forwards it runs only to make them.
     pub fn settle(p: *Plan) bool {
-        return p.owner.settle(p);
+        return p.getOwner().settle(p);
     }
 
     /// After a complete warm: writes the manifest and binary archive synchronously when changed, and removes older
     /// builds of this scope. A failure is a warning, not a failed load.
     pub fn store(p: *Plan) void {
-        p.owner.store(p);
+        p.getOwner().store(p);
     }
 
     /// After a complete warm on a serving boot: writes `manifest.bin` and prunes older builds synchronously, then
     /// offloads `MTLBinaryArchive` compilation/serialization onto a background thread managed by `p.owner`
     /// (joined cleanly on next load, unload, or teardown) so `markReadyLocked` / `/health 200` is never blocked.
     pub fn storeAsync(p: *Plan) void {
-        p.owner.storeAsync(p);
+        p.getOwner().storeAsync(p);
     }
 };
 
@@ -572,7 +581,7 @@ pub const LoadPipelines = struct {
         const root = openRoot(io, &reason);
         var plan = self.begin(a, io, root, reason, .{ .scope = s, .build = build }, key_ms);
         plan.from_path = root != null;
-        plan.owns_root = root != null and root_hook == null;
+        plan.owns_root = root != null and shared().root_hook == null;
         plan.archive_build = arch_build;
         return plan;
     }
@@ -580,19 +589,15 @@ pub const LoadPipelines = struct {
     /// The plan of a load of `config` whose arch names its scope (`coolerPipelineScope`); null for an arch without one.
     pub fn beginFor(self: *LoadPipelines, a: std.mem.Allocator, io: std.Io, config: *const @import("../model.zig").ModelConfig) ?Plan {
         const tag = @import("config.zig").tagOf(config) orelse return null;
-        return switch (tag) {
-            inline else => |t| if (comptime @import("registry.zig").Mod(t).billing_traits.cooler_pipeline_scope) |f| blk: {
-                var p = self.beginScopeForArch(a, io, @tagName(t), f(config));
-                const mod = @import("registry.zig").Mod(t);
-                if (comptime @hasDecl(mod, "host_sized_plan") and mod.host_sized_plan) {
-                    const ed = @import("engine_digest");
-                    for (ed.arch_names, ed.plan_digests) |name, digest| {
-                        if (std.mem.eql(u8, name, @tagName(t))) p.plan_engine = digest;
-                    }
-                }
-                break :blk p;
-            } else null,
-        };
+        const vt = @import("vtable.zig").get(tag);
+        if (vt.billing.cooler_pipeline_scope) |f| {
+            var p = self.beginScopeForArch(a, io, vt.name, f(config));
+            if (vt.host_sized_plan) {
+                if (engine_digest_abi.planForArch(vt.name)) |digest| p.plan_engine = digest;
+            }
+            return p;
+        }
+        return null;
     }
 
     /// Waits for `p`'s async workers (starting them if needed), installs preloaded pipelines, settles markers,
@@ -633,7 +638,7 @@ pub const LoadPipelines = struct {
         }
         defer {
             registry.settleMarkers(trusted);
-            p.settled_gen = registry.generation;
+            p.settled_gen = registry.generationCount();
             if (trusted) {
                 for (registry.recipes()) |r| if (r.kind == .marker) {
                     var in_file = false;
@@ -755,7 +760,7 @@ pub const LoadPipelines = struct {
             return;
         };
         const total = registry.recipes().len;
-        const manifest_needed = p.case != .same or registry.generation != p.settled_gen or p.manifest_dirty;
+        const manifest_needed = p.case != .same or registry.generationCount() != p.settled_gen or p.manifest_dirty;
         const archive_needed = p.from_path and (!p.archive_loaded or total > p.archive_recipes);
         // A manifest found whole and left as it was still has the older builds of its scope removed.
         if (!manifest_needed and !archive_needed) {
@@ -772,7 +777,7 @@ pub const LoadPipelines = struct {
                 return;
             }
             p.manifest_dirty = false;
-            p.settled_gen = registry.generation;
+            p.settled_gen = registry.generationCount();
             log.info("[pipelines] manifest {s} written: {d} recipes\n", .{ dir, total });
         }
         self.remember(p);
@@ -810,7 +815,7 @@ pub const LoadPipelines = struct {
             .from_path = p.from_path,
             .key = p.key,
             .archive_build = p.archive_build,
-            .written_gen = registry.generation,
+            .written_gen = registry.generationCount(),
             .archive_loaded = p.archive_loaded,
             .archive_recipes = p.archive_recipes,
         } else null;
@@ -905,7 +910,7 @@ pub const LoadPipelines = struct {
     /// `manifest.bin` + `archive.bin` are written at most once per load (and skipped on unchanged warm loads).
     pub fn rewriteLate(self: *LoadPipelines) void {
         if (self.active) |*act| if (act.in_flight) {
-            if (registry.generation != act.settled_gen) act.dirty = true;
+            if (registry.generationCount() != act.settled_gen) act.dirty = true;
             return;
         };
         self.rewriteLateImpl(false);
@@ -923,7 +928,7 @@ pub const LoadPipelines = struct {
         const l = &(self.published orelse return);
         const total = registry.recipes().len;
         const archive_needed = with_archive and l.from_path and (!l.archive_loaded or total > l.archive_recipes);
-        const manifest_needed = l.written_gen == null or registry.generation != l.written_gen.?;
+        const manifest_needed = l.written_gen == null or registry.generationCount() != l.written_gen.?;
         if (with_archive and !manifest_needed and !archive_needed) return;
         const opened: ?OpenedRoot = if (l.from_path) reopenRoot(l.io) else .{ .dir = l.root, .owned = false };
         const root = opened orelse {
@@ -935,7 +940,7 @@ pub const LoadPipelines = struct {
         const dir = l.key.dirName(&dir_buf);
         if (!with_archive or manifest_needed) {
             if (!write(l.a, l.io, root.dir, l.key)) return;
-            l.written_gen = registry.generation;
+            l.written_gen = registry.generationCount();
             log.info("[pipelines] manifest {s} written again with a later warm: {d} recipes\n", .{ dir, total });
         }
         if (archive_needed) {
@@ -955,8 +960,7 @@ pub const LoadPipelines = struct {
     }
 };
 
-/// Process-wide Cooler pipeline state backing the top-level facade functions below.
-var state: LoadPipelines = .{};
+
 
 fn pruneOlder(p: *const Plan, root: std.Io.Dir) void {
     var removed: std.ArrayList([manifest.Key.dir_len]u8) = .empty;
@@ -991,7 +995,7 @@ fn writeArchiveForKey(io: std.Io, key: manifest.Key, archive_build: ?[16]u8, dir
 }
 
 pub fn joinArchiveWrite() void {
-    state.joinArchiveWrite();
+    shared().state.joinArchiveWrite();
 }
 
 const OpenedRoot = struct { dir: std.Io.Dir, owned: bool };
@@ -999,7 +1003,7 @@ const OpenedRoot = struct { dir: std.Io.Dir, owned: bool };
 fn reopenRoot(io: std.Io) ?OpenedRoot {
     var reason: []const u8 = "";
     const dir = openRoot(io, &reason) orelse return null;
-    return .{ .dir = dir, .owned = root_hook == null };
+    return .{ .dir = dir, .owned = shared().root_hook == null };
 }
 
 /// TEST-ONLY: in `builtin.is_test` builds, cached plan envelopes stay disabled by default so dry-probe and
@@ -1016,17 +1020,17 @@ pub fn verifyPlanEnabled() bool {
 }
 
 pub fn isLoadInFlight() bool {
-    return state.isLoadInFlight();
+    return shared().state.isLoadInFlight();
 }
 
 /// Active manifest key of the load in progress (between `Plan.await()` and `Plan.deinit()`), or null when no load
 /// manifest is active. Never falls back to a previously loaded model's `published` manifest.
 pub fn activeManifestKey() ?manifest.Key {
-    return state.activeManifestKey();
+    return shared().state.activeManifestKey();
 }
 
 pub fn hostPlanKey() ?manifest.Key {
-    const act = state.active orelse return null;
+    const act = shared().state.active orelse return null;
     if (act.root == null) return null;
     return act.plan_identity;
 }
@@ -1034,37 +1038,38 @@ pub fn hostPlanKey() ?manifest.Key {
 /// Prior-build reads never grant pipeline trust. The caller saves the hit forward before pruning.
 pub fn loadHostPlan(a: std.mem.Allocator, arch: []const u8, key: ?[32]u8) ?manifest.LoadedPlanEnvelope {
     const ek = key orelse return null;
-    const act = state.active orelse return null;
+    const st = &shared().state;
+    const act = st.active orelse return null;
     if (!act.missing_manifest) return loadPlanEnvelope(a, arch, ek);
     if (act.plan_identity == null) return null;
     if (verifyPlanEnabled() or (builtin.is_test and !plan_envelope_for_test)) return null;
     // planBuild atomically publishes the envelope before warm forwards publish the
     // manifest. A retry can recover it by full host digest without trusting any PSOs.
-    if (state.readEnvelope(a, arch, ek, act.key)) |hit| return hit;
-    return state.readEnvelope(a, arch, ek, act.previous orelse return null);
+    if (st.readEnvelope(a, arch, ek, act.key)) |hit| return hit;
+    return st.readEnvelope(a, arch, ek, act.previous orelse return null);
 }
 
 /// True when a warm load may read a verified cached plan envelope (trusted `.same` manifest hit, `SUSHI_VERIFY_PLAN`
 /// not set, and outside `builtin.is_test` unless explicitly opted in).
 pub fn planEnvelopeReadAllowed() bool {
-    return state.planEnvelopeReadAllowed();
+    return shared().state.planEnvelopeReadAllowed();
 }
 
 /// Loads and verifies a cached static-bill plan envelope for `(arch, envelope_key)` beside the active manifest.
 /// Returns null on cold loads, `SUSHI_VERIFY_PLAN=1`, default test builds, missing files, or any corruption/mismatch.
 pub fn loadPlanEnvelope(a: std.mem.Allocator, arch: []const u8, envelope_key: [32]u8) ?manifest.LoadedPlanEnvelope {
-    return state.loadPlanEnvelope(a, arch, envelope_key);
+    return shared().state.loadPlanEnvelope(a, arch, envelope_key);
 }
 
 /// Convenience wrapper around `loadPlanEnvelope` for optional envelope keys derived from `activeManifestKey()`.
 pub fn loadCachedPlanEnvelope(a: std.mem.Allocator, arch: []const u8, env_key: ?[32]u8) ?manifest.LoadedPlanEnvelope {
     const ek = env_key orelse return null;
-    return state.loadPlanEnvelope(a, arch, ek);
+    return shared().state.loadPlanEnvelope(a, arch, ek);
 }
 
 /// Atomically writes `env` beside the active manifest. Failures are warnings, never fatal load errors.
 pub fn savePlanEnvelope(a: std.mem.Allocator, env: manifest.PlanEnvelope) void {
-    state.savePlanEnvelope(a, env);
+    shared().state.savePlanEnvelope(a, env);
 }
 
 const WideCache = @import("../tensor/plan/probe_driver.zig").WideCache;
@@ -1164,7 +1169,7 @@ pub const EnvelopeStreaming = struct {
             .slots_per_layer = if (engine) |e| e.plan.slots_per_layer else 0,
             .drop_n = if (engine) |e| e.geometry.drop_n else 0,
             .cache_bias_on = if (engine) |e| e.cache_bias > 0 else false,
-            .pick_tolerance_on = @import("../expert_plan.zig").pick_tolerance > 0,
+            .pick_tolerance_on = @import("../expert_plan.zig").shared().pick_tolerance > 0,
             .borrow_from = if (engine) |e| e.borrow_from else std.math.maxInt(usize),
             .resident_layer_hash = res_hash,
         };
@@ -1241,17 +1246,17 @@ pub fn saveCachedEnvelope(
 }
 
 pub fn settledScope() ?[16]u8 {
-    return state.settledScope();
+    return shared().state.settledScope();
 }
 
 /// The key the load's manifest is written under, once it holds a complete warm.
 pub fn writtenKey() ?manifest.Key {
-    return state.writtenKey();
+    return shared().state.writtenKey();
 }
 
 fn write(a: std.mem.Allocator, io: std.Io, root: std.Io.Dir, key: manifest.Key) bool {
-    if (registry.lost > 0) {
-        log.warn("[pipelines] manifest not written: {d} recipes could not be kept\n", .{registry.lost});
+    if (registry.lostCount() > 0) {
+        log.warn("[pipelines] manifest not written: {d} recipes could not be kept\n", .{registry.lostCount()});
         return false;
     }
     manifest.write(a, io, root, key, registry.recipes()) catch |e| {
@@ -1264,44 +1269,44 @@ fn write(a: std.mem.Allocator, io: std.Io, root: std.Io.Dir, key: manifest.Key) 
 /// The model whose manifest this is unloaded: no manifest is rewritten until a load settles the next, and a marker
 /// recorded meanwhile (a vision tower's) is that load's.
 pub fn modelUnloaded() void {
-    state.modelUnloaded();
+    shared().state.modelUnloaded();
 }
 
 /// A test's directory is gone with the test: nothing is rewritten after it.
 pub fn forget() void {
-    state.forget();
+    shared().state.forget();
 }
 
 /// Pipelines made after the load's manifest was settled or written: the manifest of the load's key, written again with
 /// them. While a `Plan` is still in flight, marks it dirty and defers disk I/O until `Plan.store()`.
 pub fn rewriteLate() void {
-    state.rewriteLate();
+    shared().state.rewriteLate();
 }
 
 /// Called at the end of `warmLoadWith` when no `Plan` was supplied: skips disk I/O when nothing changed and
 /// `archive.bin` already covers every recipe; otherwise writes the complete manifest and binary archive once.
 pub fn finalizeLate() void {
-    state.finalizeLate();
+    shared().state.finalizeLate();
 }
 
 /// Looks up this key's manifest. A problem with the directory or the file is a case, never an error.
 pub fn begin(a: std.mem.Allocator, io: std.Io, root: ?std.Io.Dir, why_no_root: []const u8, key: manifest.Key, key_ms: u64) Plan {
-    return state.begin(a, io, root, why_no_root, key, key_ms);
+    return shared().state.begin(a, io, root, why_no_root, key, key_ms);
 }
 
 /// The plan of a load whose scope is `scope` (an arch's `coolerPipelineScope`), or none with the reason.
 pub fn beginScope(a: std.mem.Allocator, io: std.Io, scope: anyerror![16]u8) Plan {
-    return state.beginScope(a, io, scope);
+    return shared().state.beginScope(a, io, scope);
 }
 
 /// The plan of a load of `config` whose arch names its scope (`coolerPipelineScope`); null for an arch without one.
 pub fn beginFor(a: std.mem.Allocator, io: std.Io, config: *const @import("../model.zig").ModelConfig) ?Plan {
-    return state.beginFor(a, io, config);
+    return shared().state.beginFor(a, io, config);
 }
 
 /// A request ended: the manifest takes what it compiled late.
 pub fn requestEnded() void {
-    state.requestEnded();
+    shared().state.requestEnded();
 }
 
 test "pipelines: a load that leaves its manifest as it found it still removes the older builds of its scope but the newest" {
@@ -1574,9 +1579,9 @@ test "pipelines: plan survives interrupted warm with no matching manifest" {
         .narrow = .{ .scratch = 8192, .host = 1024 },
         .encode = .{ .scratch = 0, .host = 0 },
     });
-    const saved = state.active;
-    defer state.active = saved;
-    state.active = .{
+    const saved = shared().state.active;
+    defer shared().state.active = saved;
+    shared().state.active = .{
         .seq = 1,
         .io = t.io,
         .root = tmp.dir,
@@ -1598,11 +1603,11 @@ test "pipelines: plan survives interrupted warm with no matching manifest" {
     defer hit.deinit(t.allocator);
     try t.expectEqual(8192, hit.narrow.scratch);
     try t.expect(!planEnvelopeReadAllowed());
-    state.active.?.previous = prior;
+    shared().state.active.?.previous = prior;
     var retry = loadHostPlan(t.allocator, "test_arch", digest) orelse return error.ExpectedEnvelopeHit;
     defer retry.deinit(t.allocator);
     try t.expectEqual(8192, retry.narrow.scratch);
-    state.active.?.plan_identity = null;
+    shared().state.active.?.plan_identity = null;
     try t.expect(loadHostPlan(t.allocator, "test_arch", digest) == null);
 }
 
@@ -2091,9 +2096,9 @@ test "pipelines: storeAsync writes archive off-path and other_build hits archive
     {
         var reason: []const u8 = "";
         const root = openRoot(t.io, &reason);
-        var p = state.begin(t.allocator, t.io, root, reason, .{ .scope = scope, .build = "ffffffffffffffff".* }, 0);
+        var p = shared().state.begin(t.allocator, t.io, root, reason, .{ .scope = scope, .build = "ffffffffffffffff".* }, 0);
         p.from_path = root != null;
-        p.owns_root = root != null and root_hook == null;
+        p.owns_root = root != null and shared().root_hook == null;
         p.archive_build = ab;
         defer p.deinit();
         try t.expectEqual(Case.other_build, p.case);
@@ -2111,13 +2116,14 @@ test "pipelines: engineDigestFor is deterministic, distinct across arches, and f
     try t.expectEqual(@as(usize, 64), all.len);
     try t.expectEqualStrings(all, engineDigestFor("__unknown_arch__"));
 
-    const ed = @import("engine_digest");
-    try t.expect(ed.arch_names.len >= 2);
-    const first = engineDigestFor(ed.arch_names[0]);
-    const second = engineDigestFor(ed.arch_names[1]);
+    try t.expect(engine_digest_abi.archCount() >= 2);
+    const name0 = engine_digest_abi.archName(0);
+    const name1 = engine_digest_abi.archName(1);
+    const first = engineDigestFor(name0);
+    const second = engineDigestFor(name1);
     try t.expectEqual(@as(usize, 64), first.len);
     try t.expectEqual(@as(usize, 64), second.len);
-    try t.expectEqualStrings(first, engineDigestFor(ed.arch_names[0]));
+    try t.expectEqualStrings(first, engineDigestFor(name0));
     try t.expect(!std.mem.eql(u8, first, second));
     try t.expect(!std.mem.eql(u8, first, all));
 }

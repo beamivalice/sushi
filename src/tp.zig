@@ -4,6 +4,7 @@
 //! recording cleanly under `core.dryOn()`.
 const std = @import("std");
 const builtin = @import("builtin");
+const shared_cell = @import("shared_cell.zig");
 const mlx = @import("mlx.zig");
 const metal = @import("metal.zig");
 const core = @import("tensor/core.zig");
@@ -11,6 +12,7 @@ const stock = @import("tensor/stock.zig");
 const route = @import("tensor/route.zig");
 const log = @import("log.zig");
 const expectError = @import("test_expect.zig").expectError;
+const err_name = @import("err_name.zig");
 
 pub const jaccl = @import("tp/jaccl.zig");
 pub const slice_plan = @import("tp/slice_plan.zig");
@@ -53,35 +55,7 @@ pub const FormSpec = struct {
     listening: ?jaccl.Listening = null,
 };
 
-pub var rank: u32 = 0;
-pub var size: u32 = 1;
-pub var planned_size: u32 = 1;
-pub var suppress_lead: bool = false;
-pub var sums: std.atomic.Value(u64) = .init(0);
-pub var sum_bytes: std.atomic.Value(u64) = .init(0);
-var lost_flag: std.atomic.Value(bool) = .init(false);
-var lost_err_code: std.atomic.Value(QueueErrorInt) = .init(0);
-var lost_logged: std.atomic.Value(bool) = .init(false);
-var lost_log_count: std.atomic.Value(u32) = .init(0);
 pub const OnLostFn = *const fn () void;
-var on_lost_hook: std.atomic.Value(?OnLostFn) = .init(null);
-var tp_sum_off: bool = false;
-var shutting_down: std.atomic.Value(bool) = .init(false);
-var lead_tid: ?std.Thread.Id = null;
-
-var grp: ?jaccl.JacclGroup = null;
-/// Outlives every group, so `cancelLink` from another thread never reads a group being formed or freed.
-var link_failure: jaccl.FailureState = .{};
-/// Set by `cancelLink`, cleared by the teardown that ends the attempt it was meant for.
-var cancel_asked: std.atomic.Value(bool) = .init(false);
-/// Holds `cancel_asked` and the cancel latch of `link_failure` together: a teardown never sees or drops half
-/// of a cancel that another thread is publishing.
-var cancel_mu: std.Io.Mutex = .init;
-var grp_alloc: ?std.mem.Allocator = null;
-var live_digest: [16]u8 = @splat(0);
-var live_coord: ?[]u8 = null;
-var live_ibv: ?[]u8 = null;
-var stream_state: rpc.StreamState = .{};
 
 const queue_cap: usize = 256;
 const rdma_stage_slots: usize = core.RdmaSync.max_stage_slots;
@@ -110,6 +84,46 @@ const RdmaJob = struct {
 
 const WorkerExecFn = *const fn (ctx: ?*anyopaque, job: RdmaJob, stop: *const std.atomic.Value(bool), ready: *jaccl.ReadySignal) anyerror!void;
 
+/// Lock-free first-error name latch shared across `.o` compile units via `Shared(SharedState)`.
+/// Copies the formatted error name (never a raw `u16` `anyerror` ID) before publishing `state = 2`
+/// with `.release`, so concurrent readers in any compile unit safely observe the complete slice.
+pub const ErrorNameLatch = struct {
+    /// 0 = empty, 1 = writing, 2 = published.
+    state: std.atomic.Value(u8) = .init(0),
+    len: usize = 0,
+    buf: [128]u8 = @splat(0),
+
+    pub fn latch(self: *ErrorNameLatch, name: []const u8) void {
+        if (name.len == 0) return;
+        if (self.state.cmpxchgStrong(0, 1, .acq_rel, .acquire) != null) return;
+        const n = @min(name.len, self.buf.len);
+        @memcpy(self.buf[0..n], name[0..n]);
+        self.len = n;
+        self.state.store(2, .release);
+    }
+
+    pub fn get(self: *const ErrorNameLatch) ?[]const u8 {
+        while (true) {
+            const s = self.state.load(.acquire);
+            if (s == 2) return self.buf[0..self.len];
+            if (s == 0) return null;
+            std.atomic.spinLoopHint();
+        }
+    }
+
+    pub fn reset(self: *ErrorNameLatch) void {
+        while (true) {
+            const s = self.state.load(.acquire);
+            if (s == 0) return;
+            if (s == 2) {
+                if (self.state.cmpxchgWeak(2, 0, .acq_rel, .acquire) == null) return;
+                continue;
+            }
+            std.atomic.spinLoopHint();
+        }
+    }
+};
+
 const RdmaQueue = struct {
     // Producer/consumer ring indices, fence, park, error, and stop atomics each isolated at
     // `2 * cache_line` ahead of the `cache_line`-aligned `ring` sentinel so Zig's unstable
@@ -120,6 +134,7 @@ const RdmaQueue = struct {
     parked: std.atomic.Value(u32) align(2 * std.atomic.cache_line) = .init(0),
     err_seq: std.atomic.Value(u64) align(2 * std.atomic.cache_line) = .init(0),
     err_code: std.atomic.Value(QueueErrorInt) align(2 * std.atomic.cache_line) = .init(0),
+    err_name: ErrorNameLatch align(2 * std.atomic.cache_line) = .{},
     stop: std.atomic.Value(bool) align(2 * std.atomic.cache_line) = .init(false),
     park_mu: std.Io.Mutex align(2 * std.atomic.cache_line) = .init,
     // Ring storage and read-mostly queue config placed after all isolated atomics.
@@ -133,9 +148,18 @@ const RdmaQueue = struct {
     exec_ctx: ?*anyopaque = null,
     park_cv: std.Io.Condition = .init,
 
+    fn firstErrorName(self: *const RdmaQueue) ?[]const u8 {
+        if (self.err_name.get()) |n| return n;
+        if (self.err_code.load(.acquire) != 0) return self.err_name.get() orelse "EngineFailed";
+        return null;
+    }
+
     fn firstError(self: *const RdmaQueue) ?anyerror {
-        const raw = self.err_code.load(.acquire);
-        return if (raw == 0) null else @errorFromInt(raw);
+        if (self.err_name.get()) |n| return err_name.toError(n);
+        if (self.err_code.load(.acquire) != 0) {
+            return if (self.err_name.get()) |n| err_name.toError(n) else error.EngineFailed;
+        }
+        return null;
     }
 
     /// Resets all atomic and config fields safely without a non-atomic struct overwrite while
@@ -145,8 +169,9 @@ const RdmaQueue = struct {
         self.tail.store(0, .release);
         self.fence_epoch_base.store(0, .release);
         self.parked.store(0, .release);
-        self.err_code.store(0, .release);
         self.err_seq.store(0, .release);
+        self.err_code.store(0, .release);
+        self.err_name.reset();
         self.stop.store(false, .release);
         self.wait_timeout_ns.store(timeout_ns, .release);
         self.deinit_drain_ns = default_deinit_drain_ns;
@@ -158,71 +183,108 @@ const RdmaQueue = struct {
     }
 };
 
-/// `SUSHI_TP_OVERLAP_STATS=1`: the RDMA worker times each job's wait for its GPU signal and its wire time, and the
-/// encoder logs them per prefill chunk; read once when the group forms.
-var overlap_stats_on: bool = false;
 const OverlapStats = struct {
     ops: std.atomic.Value(u64) = .init(0),
     wait_gpu_ns: std.atomic.Value(u64) = .init(0),
     exec_ns: std.atomic.Value(u64) = .init(0),
     max_inflight: std.atomic.Value(u64) = .init(0),
 };
-var overlap: OverlapStats = .{};
+
+pub const SharedState = struct {
+    rank: u32 = 0,
+    size: u32 = 1,
+    planned_size: u32 = 1,
+    suppress_lead: bool = false,
+    sums: std.atomic.Value(u64) = .init(0),
+    sum_bytes: std.atomic.Value(u64) = .init(0),
+    lost_flag: std.atomic.Value(bool) = .init(false),
+    lost_err_code: std.atomic.Value(QueueErrorInt) = .init(0),
+    lost_err_name: ErrorNameLatch = .{},
+    lost_logged: std.atomic.Value(bool) = .init(false),
+    lost_log_count: std.atomic.Value(u32) = .init(0),
+    on_lost_hook: std.atomic.Value(?OnLostFn) = .init(null),
+    tp_sum_off: bool = false,
+    shutting_down: std.atomic.Value(bool) = .init(false),
+    lead_tid: ?std.Thread.Id = null,
+    grp: ?jaccl.JacclGroup = null,
+    link_failure: jaccl.FailureState = .{},
+    cancel_asked: std.atomic.Value(bool) = .init(false),
+    cancel_mu: std.Io.Mutex = .init,
+    grp_alloc: ?std.mem.Allocator = null,
+    live_digest: [16]u8 = @splat(0),
+    live_coord: ?[]u8 = null,
+    live_ibv: ?[]u8 = null,
+    stream_state: rpc.StreamState = .{},
+    overlap_stats_on: bool = false,
+    overlap: OverlapStats = .{},
+    gpu_done_buf: ?metal.Buffer = null,
+    rdma_done_buf: ?metal.Buffer = null,
+    rdma_stage_buf: ?metal.Buffer = null,
+    rdma_sync_installed: bool = false,
+    worker_thread: ?std.Thread = null,
+    rdma_seq: u64 = 0,
+    rdma_queue: RdmaQueue = .{},
+    cfg_alloc: ?std.mem.Allocator = null,
+    cfg_rank: ?u32 = null,
+    cfg_size: ?u32 = null,
+    cfg_coord: ?[]u8 = null,
+    cfg_ibv: ?[]u8 = null,
+    cfg_digest: [16]u8 = @splat(0),
+    loopback_all_gather_for_test: bool = false,
+};
+
+pub const state_cell = shared_cell.Shared(SharedState, "tp_state", .{});
+pub const local_forward_tls = shared_cell.SharedThreadLocal(bool, "tp_local_forward", false);
+
+pub inline fn shared() *SharedState {
+    return state_cell.get();
+}
 
 /// Logs and resets the worker's overlap counters since the last call (no-op unless `SUSHI_TP_OVERLAP_STATS=1`).
 pub fn logOverlapStats(rows: usize) void {
-    if (!overlap_stats_on) return;
-    const ops = overlap.ops.swap(0, .monotonic);
-    const wait_ns = overlap.wait_gpu_ns.swap(0, .monotonic);
-    const exec_ns = overlap.exec_ns.swap(0, .monotonic);
-    const inflight = overlap.max_inflight.swap(0, .monotonic);
+    const st = shared();
+    if (!st.overlap_stats_on) return;
+    const ops = st.overlap.ops.swap(0, .monotonic);
+    const wait_ns = st.overlap.wait_gpu_ns.swap(0, .monotonic);
+    const exec_ns = st.overlap.exec_ns.swap(0, .monotonic);
+    const inflight = st.overlap.max_inflight.swap(0, .monotonic);
     const ms = 1e-6;
     log.info("[tp-overlap] rows={d} n_ops={d} wait_gpu_ms={d:.2} rdma_exec_ms={d:.2} max_inflight={d}\n", .{
         rows, ops, @as(f64, @floatFromInt(wait_ns)) * ms, @as(f64, @floatFromInt(exec_ns)) * ms, inflight,
     });
 }
 
-var gpu_done_buf: ?metal.Buffer = null;
-var rdma_done_buf: ?metal.Buffer = null;
-var rdma_stage_buf: ?metal.Buffer = null;
-var rdma_sync_installed: bool = false;
-var worker_thread: ?std.Thread = null;
-var rdma_seq: u64 = 0;
-var rdma_queue: RdmaQueue = .{};
-
-var cfg_alloc: ?std.mem.Allocator = null;
-var cfg_rank: ?u32 = null;
-var cfg_size: ?u32 = null;
-var cfg_coord: ?[]u8 = null;
-var cfg_ibv: ?[]u8 = null;
-var cfg_digest: [16]u8 = @splat(0);
-
 fn latchLostError(err: anyerror) void {
+    const st = shared();
+    st.lost_err_name.latch(err_name.format(err));
     const code = @intFromError(err);
-    if (code != 0) _ = lost_err_code.cmpxchgStrong(0, code, .acq_rel, .acquire);
+    if (code != 0) _ = st.lost_err_code.cmpxchgStrong(0, code, .acq_rel, .acquire);
 }
 
 fn resetLostState() void {
-    lost_flag.store(false, .release);
-    lost_err_code.store(0, .release);
-    lost_logged.store(false, .release);
-    lost_log_count.store(0, .release);
+    const st = shared();
+    st.lost_flag.store(false, .release);
+    st.lost_err_code.store(0, .release);
+    st.lost_err_name.reset();
+    st.lost_logged.store(false, .release);
+    st.lost_log_count.store(0, .release);
 }
 
 fn recordQueueError(q: *RdmaQueue, seq: u64, err: anyerror) void {
+    q.err_name.latch(err_name.format(err));
     _ = q.err_code.cmpxchgStrong(0, @intFromError(err), .release, .monotonic);
     _ = q.err_seq.cmpxchgStrong(0, @max(seq, 1), .acq_rel, .acquire);
-    if (q == &rdma_queue) latchLostError(err);
+    if (q == &shared().rdma_queue) latchLostError(err);
 }
 
 fn cancelAndWakeQueue(q: *RdmaQueue) void {
     q.stop.store(true, .seq_cst);
-    link_failure.cancel();
+    shared().link_failure.cancel();
     if (q.cancel_state) |cs| cs.cancel();
     const base = q.fence_epoch_base.load(.acquire);
-    if (rdma_seq > base) {
-        const cur_token: u32 = @truncate(rdma_seq - base);
-        if (rdma_done_buf) |rb| {
+    if (shared().rdma_seq > base) {
+        const cur_token: u32 = @truncate(shared().rdma_seq - base);
+        if (shared().rdma_done_buf) |rb| {
             const rdma_ptr: *std.atomic.Value(u32) = @ptrCast(@alignCast(rb.bytes().ptr));
             rdma_ptr.store(cur_token, .release);
         }
@@ -253,8 +315,8 @@ fn maybeRolloverFenceEpoch(
         if (quiesce_gpu) try core.sync();
         if (gpu_ptr) |gp| gp.store(0, .release);
         if (rdma_ptr) |rp| rp.store(0, .release);
-        q.fence_epoch_base.store(rdma_seq, .release);
-        base = rdma_seq;
+        q.fence_epoch_base.store(shared().rdma_seq, .release);
+        base = shared().rdma_seq;
     }
     const delta = next_seq - base;
     std.debug.assert(delta >= 1 and delta < limit);
@@ -263,30 +325,30 @@ fn maybeRolloverFenceEpoch(
 
 pub fn setConfig(allocator: std.mem.Allocator, ov: ConfigOverrides) !void {
     clearConfig();
-    cfg_alloc = allocator;
+    shared().cfg_alloc = allocator;
     errdefer clearConfig();
-    cfg_rank = ov.rank;
-    cfg_size = ov.world_size;
-    cfg_digest = ov.config_digest;
-    if (ov.coordinator) |coord| cfg_coord = try allocator.dupe(u8, coord);
-    if (ov.ibv_devices) |ibv| cfg_ibv = try allocator.dupe(u8, ibv);
+    shared().cfg_rank = ov.rank;
+    shared().cfg_size = ov.world_size;
+    shared().cfg_digest = ov.config_digest;
+    if (ov.coordinator) |coord| shared().cfg_coord = try allocator.dupe(u8, coord);
+    if (ov.ibv_devices) |ibv| shared().cfg_ibv = try allocator.dupe(u8, ibv);
 }
 
 pub fn clearConfig() void {
-    if (cfg_alloc) |a| {
-        if (cfg_coord) |c| a.free(c);
-        if (cfg_ibv) |i| a.free(i);
+    if (shared().cfg_alloc) |a| {
+        if (shared().cfg_coord) |c| a.free(c);
+        if (shared().cfg_ibv) |i| a.free(i);
     }
-    cfg_alloc = null;
-    cfg_rank = null;
-    cfg_size = null;
-    cfg_coord = null;
-    cfg_ibv = null;
-    cfg_digest = @splat(0);
+    shared().cfg_alloc = null;
+    shared().cfg_rank = null;
+    shared().cfg_size = null;
+    shared().cfg_coord = null;
+    shared().cfg_ibv = null;
+    shared().cfg_digest = @splat(0);
 }
 
 pub fn setPlannedSize(world_size: u32) void {
-    planned_size = @max(world_size, 1);
+    shared().planned_size = @max(world_size, 1);
 }
 
 fn envStr(name: [*:0]const u8) ?[]const u8 {
@@ -306,15 +368,15 @@ fn resolvedIbvWith(ov: ?[]const u8) ?[]const u8 {
 }
 
 fn resolvedCoord() ?[]const u8 {
-    return resolvedCoordWith(cfg_coord);
+    return resolvedCoordWith(shared().cfg_coord);
 }
 
 fn resolvedIbv() ?[]const u8 {
-    return resolvedIbvWith(cfg_ibv);
+    return resolvedIbvWith(shared().cfg_ibv);
 }
 
 pub fn peekRankSize() !slice_plan.RankSize {
-    return slice_plan.resolveRankSize(cfg_rank, cfg_size, cfg_ibv);
+    return slice_plan.resolveRankSize(shared().cfg_rank, shared().cfg_size, shared().cfg_ibv);
 }
 
 /// Validates TP configuration (rank, world_size, `--ibv-devices`, coordinator, and device topology)
@@ -343,67 +405,74 @@ pub fn validateConfig(ov: ConfigOverrides) !slice_plan.RankSize {
     return rs;
 }
 
-threadlocal var local_forward = false;
-
 pub fn setLocalForward(value: bool) bool {
-    const previous = local_forward;
-    local_forward = value;
+    const slot = local_forward_tls.get();
+    const previous = slot.*;
+    slot.* = value;
     return previous;
 }
 
 pub fn effSize() u32 {
-    if (local_forward) return 1;
-    if (size > 1) return size;
-    return planned_size;
+    if (local_forward_tls.get().*) return 1;
+    if (shared().size > 1) return shared().size;
+    return shared().planned_size;
 }
 
 /// True when live TP transport is configured (regardless of whether the link has subsequently died).
 pub fn configured() bool {
-    return size > 1 and grp != null;
+    return shared().size > 1 and shared().grp != null;
 }
 
 /// Registers an optional callback invoked when a live TP rank latches link loss (`size > 1`).
 /// Owned by the HTTP server across `serve()` so unit tests calling `markLost()` stay isolated.
 pub fn setOnLostHook(hook: ?OnLostFn) void {
-    on_lost_hook.store(hook, .release);
+    shared().on_lost_hook.store(hook, .release);
 }
 
 /// Atomically replaces the on-lost callback and returns the previous one (for scoped overrides in tests/serve).
 pub fn swapOnLostHook(hook: ?OnLostFn) ?OnLostFn {
-    return on_lost_hook.swap(hook, .acq_rel);
+    return shared().on_lost_hook.swap(hook, .acq_rel);
 }
 
 /// First underlying transport/queue error recorded when this rank lost its TP link, or null.
 pub fn firstLostError() ?anyerror {
-    const raw = lost_err_code.load(.acquire);
-    if (raw != 0) return @errorFromInt(raw);
-    return rdma_queue.firstError();
+    const st = shared();
+    if (st.lost_err_name.get()) |n| return err_name.toError(n);
+    if (st.lost_err_code.load(.acquire) != 0) {
+        return if (st.lost_err_name.get()) |n| err_name.toError(n) else error.EngineFailed;
+    }
+    return st.rdma_queue.firstError();
 }
 
 /// Name of `firstLostError()`, or null when no root error has been recorded.
 pub fn firstLostErrorName() ?[]const u8 {
-    return if (firstLostError()) |e| @errorName(e) else null;
+    const st = shared();
+    if (st.lost_err_name.get()) |n| return n;
+    if (st.rdma_queue.firstErrorName()) |n| return n;
+    if (st.lost_err_code.load(.acquire) != 0) return st.lost_err_name.get() orelse "EngineFailed";
+    return null;
 }
 
 /// True when a configured TP rank has lost its peer link or hit a fatal RDMA error/timeout.
 pub fn isLost() bool {
-    return size > 1 and (lost_flag.load(.acquire) or rdma_queue.err_seq.load(.acquire) != 0);
+    return shared().size > 1 and (shared().lost_flag.load(.acquire) or shared().rdma_queue.err_seq.load(.acquire) != 0);
 }
 
 pub fn markLostWith(err: ?anyerror, context: []const u8) void {
-    if (size <= 1) return;
-    if (err) |e| latchLostError(e) else if (rdma_queue.firstError()) |qe| latchLostError(qe);
-    lost_flag.store(true, .release);
-    if (lost_logged.cmpxchgStrong(false, true, .acq_rel, .acquire) == null) {
-        _ = lost_log_count.fetchAdd(1, .monotonic);
+    const st = shared();
+    if (st.size <= 1) return;
+    if (err) |e| latchLostError(e) else if (st.rdma_queue.firstError()) |qe| latchLostError(qe);
+    st.lost_flag.store(true, .release);
+    if (st.lost_logged.cmpxchgStrong(false, true, .acq_rel, .acquire) == null) {
+        _ = st.lost_log_count.fetchAdd(1, .monotonic);
         const cause = firstLostErrorName() orelse "unknown";
         if (leaving()) {
-            log.info("[tp] transport closed while leaving (rank {d}/{d}, {s}): {s}\n", .{ rank, size, context, cause });
+            log.info("[tp] transport closed while leaving (rank {d}/{d}, {s}): {s}\n", .{ st.rank, st.size, context, cause });
         } else {
-            log.err("[tp] transport lost (rank {d}/{d}, {s}): {s}\n", .{ rank, size, context, cause });
+            log.err("[tp] transport lost (rank {d}/{d}, {s}): {s}\n", .{ st.rank, st.size, context, cause });
         }
     }
-    if (on_lost_hook.load(.acquire)) |hook| hook();
+    if (st.on_lost_hook.load(.acquire)) |hook| hook();
 }
 
 pub fn markLost() void {
@@ -412,24 +481,24 @@ pub fn markLost() void {
 
 /// True when TP collectives should execute on a healthy live link (or during dry-plan recording).
 pub fn on() bool {
-    if (local_forward) return false;
-    return (configured() and !isLost()) or (core.dryOn() and planned_size > 1);
+    if (local_forward_tls.get().*) return false;
+    return (configured() and !isLost()) or (core.dryOn() and shared().planned_size > 1);
 }
 
 pub fn isLead() bool {
-    return rank == 0;
+    return shared().rank == 0;
 }
 
 pub fn isFollower() bool {
-    return size > 1 and rank > 0;
+    return shared().size > 1 and shared().rank > 0;
 }
 
 pub fn setSuppressLead(on_val: bool) void {
-    suppress_lead = on_val;
+    shared().suppress_lead = on_val;
 }
 
 pub fn leadSuppressed() bool {
-    return suppress_lead;
+    return shared().suppress_lead;
 }
 
 const LiveSession = struct {
@@ -467,14 +536,14 @@ pub fn init(allocator: std.mem.Allocator) !void {
 /// failed formation left link state.
 pub fn form(allocator: std.mem.Allocator, spec: FormSpec) !void {
     const end_ms = jaccl.monotonicMs() +| spec.deadline_ms;
-    const refused = jaccl.release_failures.load(.monotonic);
+    const refused = jaccl.shared().release_failures.load(.monotonic);
     const attempt = formAttempt(allocator, spec, end_ms);
     if (attempt) |_| {
-        if (jaccl.release_failures.load(.monotonic) == refused) return;
+        if (jaccl.shared().release_failures.load(.monotonic) == refused) return;
     } else |_| {}
     toTp1();
-    if (jaccl.release_failures.load(.monotonic) != refused) {
-        log.err("[tp] formation left RDMA state behind ({d} bytes still pinned)\n", .{jaccl.pinned_bytes.load(.monotonic)});
+    if (jaccl.shared().release_failures.load(.monotonic) != refused) {
+        log.err("[tp] formation left RDMA state behind ({d} bytes still pinned)\n", .{jaccl.shared().pinned_bytes.load(.monotonic)});
         return error.TpTeardownFailed;
     }
     return attempt;
@@ -490,7 +559,7 @@ fn formAttempt(allocator: std.mem.Allocator, spec: FormSpec, end_ms: i64) !void 
     });
     const brought = try bringUp(allocator, end_ms, spec.listening);
     // A cancel that landed after the last exchange, or on a group that was already live, still ends the attempt.
-    if (cancel_asked.load(.seq_cst)) return error.JacclCancelled;
+    if (shared().cancel_asked.load(.seq_cst)) return error.JacclCancelled;
     // A formed group met the deadline at its commit; a kept one has met none yet.
     if (brought == .kept and jaccl.monotonicMs() >= end_ms) return error.JacclCoordinatorTimeout;
 }
@@ -499,17 +568,17 @@ fn formAttempt(allocator: std.mem.Allocator, spec: FormSpec, end_ms: i64) !void 
 /// a planned exit and not a lost link. Pins rank 0 of 1 so a later load never re-forms the group that was left.
 /// `error.TpTeardownFailed`: the kernel refused an RDMA release, so this process still holds link state.
 pub fn release() error{TpTeardownFailed}!void {
-    const refused = jaccl.release_failures.load(.monotonic);
+    const refused = jaccl.shared().release_failures.load(.monotonic);
     lead(.shutdown, .{}, &.{}) catch {};
     toTp1();
-    if (jaccl.release_failures.load(.monotonic) != refused) return error.TpTeardownFailed;
+    if (jaccl.shared().release_failures.load(.monotonic) != refused) return error.TpTeardownFailed;
 }
 
 fn toTp1() void {
     deinit();
     clearConfig();
-    cfg_rank = 0;
-    cfg_size = 1;
+    shared().cfg_rank = 0;
+    shared().cfg_size = 1;
 }
 
 /// Any thread: ends the formation in flight and every wait on the live group (a follower's idle wait, a
@@ -518,16 +587,16 @@ fn toTp1() void {
 /// nothing live stops the next formation once.
 pub fn cancelLink() void {
     const io = std.Io.Threaded.global_single_threaded.io();
-    cancel_mu.lockUncancelable(io);
-    defer cancel_mu.unlock(io);
-    cancel_asked.store(true, .seq_cst);
-    link_failure.cancel();
+    shared().cancel_mu.lockUncancelable(io);
+    defer shared().cancel_mu.unlock(io);
+    shared().cancel_asked.store(true, .seq_cst);
+    shared().link_failure.cancel();
 }
 
 /// True from `cancelLink` until the rank is torn down: a wait that ended meanwhile with `error.TpLost` was
 /// this rank leaving its group, not a lost peer.
 pub fn leaving() bool {
-    return cancel_asked.load(.seq_cst);
+    return shared().cancel_asked.load(.seq_cst);
 }
 
 const Brought = enum {
@@ -540,23 +609,23 @@ const Brought = enum {
 fn bringUp(allocator: std.mem.Allocator, end_ms: i64, listening: ?jaccl.Listening) !Brought {
     const rs = try peekRankSize();
     if (rs.size <= 1) {
-        if (grp != null or worker_thread != null or isLost() or size > 1) deinit();
-        rank = 0;
-        size = 1;
-        planned_size = 1;
+        if (shared().grp != null or shared().worker_thread != null or isLost() or shared().size > 1) deinit();
+        shared().rank = 0;
+        shared().size = 1;
+        shared().planned_size = 1;
         resetLostState();
         return .formed;
     }
     const cur_coord = resolvedCoord();
     const cur_ibv = resolvedIbv();
-    if (grp != null and !isLost() and liveSessionMatches(
-        .{ .rank = rank, .size = size, .digest = live_digest, .coord = live_coord, .ibv = live_ibv },
-        .{ .rank = rs.rank, .size = rs.size, .digest = cfg_digest, .coord = cur_coord, .ibv = cur_ibv },
+    if (shared().grp != null and !isLost() and liveSessionMatches(
+        .{ .rank = shared().rank, .size = shared().size, .digest = shared().live_digest, .coord = shared().live_coord, .ibv = shared().live_ibv },
+        .{ .rank = rs.rank, .size = rs.size, .digest = shared().cfg_digest, .coord = cur_coord, .ibv = cur_ibv },
     )) {
-        planned_size = rs.size;
+        shared().planned_size = rs.size;
         return .kept;
     }
-    if (grp != null or worker_thread != null or isLost() or size > 1) takeDown();
+    if (shared().grp != null or shared().worker_thread != null or isLost() or shared().size > 1) takeDown();
     const coord = cur_coord orelse {
         log.err("[tp] world_size={d} requires coordinator (--tp-coord / MLX_JACCL_COORDINATOR)\n", .{rs.size});
         return error.TpMissingCoordinator;
@@ -571,7 +640,7 @@ fn bringUp(allocator: std.mem.Allocator, end_ms: i64, listening: ?jaccl.Listenin
         }
         break :blk true;
     };
-    tp_sum_off = blk: {
+    shared().tp_sum_off = blk: {
         if (envStr("SUSHI_TP_SUM")) |v| {
             if (std.ascii.eqlIgnoreCase(v, "off")) {
                 log.warn("[tp] SUSHI_TP_SUM=off: skipping layer sums (timing only, output wrong)\n", .{});
@@ -580,29 +649,29 @@ fn bringUp(allocator: std.mem.Allocator, end_ms: i64, listening: ?jaccl.Listenin
         }
         break :blk false;
     };
-    grp = try jaccl.JacclGroup.initWithOptions(allocator, rs.rank, rs.size, ibv, coord, ordered_rs, .{
+    shared().grp = try jaccl.JacclGroup.initWithOptions(allocator, rs.rank, rs.size, ibv, coord, ordered_rs, .{
         .deadline_at_ms = end_ms,
-        .failure = &link_failure,
+        .failure = &shared().link_failure,
         .listening = listening,
         .commit_later = true,
     });
     errdefer {
-        if (grp) |*g| {
+        if (shared().grp) |*g| {
             g.cancel();
             g.deinit();
-            grp = null;
+            shared().grp = null;
         }
     }
     // Verify protocol version, wire ABI, rank/world_size, and model/config digest at connect time.
     {
-        const hs = rpc.Handshake.init(rs.rank, rs.size, cfg_digest);
+        const hs = rpc.Handshake.init(rs.rank, rs.size, shared().cfg_digest);
         const SideAdapter = struct {
             g: *jaccl.JacclGroup,
             pub fn allGather(self: *@This(), src: []const u8, dst: []u8) !void {
                 return self.g.sideAllGather(src, dst);
             }
         };
-        var side = SideAdapter{ .g = &grp.? };
+        var side = SideAdapter{ .g = &shared().grp.? };
         // Still inside the formation: the handshake ends at the same deadline as the exchanges before it.
         rpc.exchangeHandshake(rpc.Channel.from(SideAdapter, &side), hs) catch |err| {
             if (err == error.SushiTpConfigMismatch) {
@@ -618,23 +687,23 @@ fn bringUp(allocator: std.mem.Allocator, end_ms: i64, listening: ?jaccl.Listenin
     // Registered first, so it runs after any of `gbuf`/`rbuf`/`sbuf` is released (LIFO), as `takeDown` does.
     errdefer metal.commitResident();
     @memset(gbuf.bytes(), 0);
-    gpu_done_buf = gbuf;
+    shared().gpu_done_buf = gbuf;
     errdefer {
         gbuf.release();
-        gpu_done_buf = null;
+        shared().gpu_done_buf = null;
     }
     const rbuf = try dev.alloc(64);
     @memset(rbuf.bytes(), 0);
-    rdma_done_buf = rbuf;
+    shared().rdma_done_buf = rbuf;
     errdefer {
         rbuf.release();
-        rdma_done_buf = null;
+        shared().rdma_done_buf = null;
     }
     const sbuf = try dev.alloc(rdma_stage_slots * rdma_stage_slot_bytes);
-    rdma_stage_buf = sbuf;
+    shared().rdma_stage_buf = sbuf;
     errdefer {
         sbuf.release();
-        rdma_stage_buf = null;
+        shared().rdma_stage_buf = null;
     }
     const coord_copy = try allocator.dupe(u8, coord);
     errdefer allocator.free(coord_copy);
@@ -644,24 +713,24 @@ fn bringUp(allocator: std.mem.Allocator, end_ms: i64, listening: ?jaccl.Listenin
     const input_coherent_pipe = try stock.kernel("input_coherent");
     const fence_update_pipe = try stock.kernel("sushi_rdma_fence_update");
     const stage_copy_pipe = try stock.kernel("sushi_rdma_stage_copy");
-    rdma_seq = 0;
-    rdma_queue.reset(@intCast(@max(jaccl.resolvedCollectiveTimeoutNs(), 1)));
-    overlap_stats_on = @import("io_util.zig").diagEnvOn("SUSHI_TP_OVERLAP_STATS");
-    overlap = .{};
-    worker_thread = try std.Thread.spawn(.{}, workerMain, .{});
+    shared().rdma_seq = 0;
+    shared().rdma_queue.reset(@intCast(@max(jaccl.resolvedCollectiveTimeoutNs(), 1)));
+    shared().overlap_stats_on = @import("io_util.zig").diagEnvOn("SUSHI_TP_OVERLAP_STATS");
+    shared().overlap = .{};
+    shared().worker_thread = try std.Thread.spawn(.{}, workerMain, .{});
     errdefer {
         stopWorker();
-        rdma_queue.reset(@intCast(jaccl.DEFAULT_COLLECTIVE_TIMEOUT_NS));
+        shared().rdma_queue.reset(@intCast(jaccl.DEFAULT_COLLECTIVE_TIMEOUT_NS));
     }
     // Nothing after this can fail: a group that got here cancelled or past its deadline is never published.
-    try grp.?.commit();
+    try shared().grp.?.commit();
     core.setRdmaSync(.{
         .gpu_done_buf = gbuf,
         .rdma_done_buf = rbuf,
         .gpu_done_ptr = @ptrCast(@alignCast(gbuf.bytes().ptr)),
         .rdma_done_ptr = @ptrCast(@alignCast(rbuf.bytes().ptr)),
-        .rdma_done_seq = &rdma_queue.tail,
-        .fence_epoch_base = &rdma_queue.fence_epoch_base,
+        .rdma_done_seq = &shared().rdma_queue.tail,
+        .fence_epoch_base = &shared().rdma_queue.fence_epoch_base,
         .fence_wait = fence_wait_pipe,
         .input_coherent = input_coherent_pipe,
         .fence_update = fence_update_pipe,
@@ -670,32 +739,32 @@ fn bringUp(allocator: std.mem.Allocator, end_ms: i64, listening: ?jaccl.Listenin
         .stage_ptr = sbuf.bytes().ptr,
         .stage_slots = rdma_stage_slots,
         .stage_slot_bytes = rdma_stage_slot_bytes,
-        .wait_fn = waitRdmaSeq,
+        .wait_fn = waitRdmaSeqCb,
         .discard_fn = discardRdmaPass,
-        .ctx = &rdma_queue,
+        .ctx = &shared().rdma_queue,
     });
-    rdma_sync_installed = true;
+    shared().rdma_sync_installed = true;
     if (std.c.getenv("SUSHI_RDMA_CB_STRIDE")) |s| {
         if (std.fmt.parseInt(u32, std.mem.span(s), 10)) |v| {
-            core.rdma_cb_stride = @max(v, 1);
+            core.setRdmaCbStride(@max(v, 1));
         } else |_| {}
     }
     if (envStr("SUSHI_INPUT_COHERENT")) |v| {
-        core.use_input_coherent = !(std.mem.eql(u8, v, "0") or std.ascii.eqlIgnoreCase(v, "false"));
+        core.setUseInputCoherent(!(std.mem.eql(u8, v, "0") or std.ascii.eqlIgnoreCase(v, "false")));
     } else {
-        core.use_input_coherent = false;
+        core.setUseInputCoherent(false);
     }
     resetLostState();
-    shutting_down.store(false, .seq_cst);
-    grp_alloc = allocator;
-    live_coord = coord_copy;
-    live_ibv = ibv_copy;
-    live_digest = cfg_digest;
-    rank = rs.rank;
-    size = rs.size;
-    planned_size = rs.size;
-    lead_tid = std.Thread.getCurrentId();
-    log.info("[tp] initialized rank {d}/{d} via direct Zig JACCL (ordered_rs={}, coherent_fence_worker=true, cb_stride={d}, stage={d}x{d}KB, input_coherent={})\n", .{ rank, size, ordered_rs, core.rdma_cb_stride, rdma_stage_slots, rdma_stage_slot_bytes / 1024, core.use_input_coherent });
+    shared().shutting_down.store(false, .seq_cst);
+    shared().grp_alloc = allocator;
+    shared().live_coord = coord_copy;
+    shared().live_ibv = ibv_copy;
+    shared().live_digest = shared().cfg_digest;
+    shared().rank = rs.rank;
+    shared().size = rs.size;
+    shared().planned_size = rs.size;
+    shared().lead_tid = std.Thread.getCurrentId();
+    log.info("[tp] initialized rank {d}/{d} via direct Zig JACCL (ordered_rs={}, coherent_fence_worker=true, cb_stride={d}, stage={d}x{d}KB, input_coherent={})\n", .{ shared().rank, shared().size, ordered_rs, core.rdmaCbStride(), rdma_stage_slots, rdma_stage_slot_bytes / 1024, core.useInputCoherent() });
     return .formed;
 }
 
@@ -703,13 +772,13 @@ fn bringUp(allocator: std.mem.Allocator, end_ms: i64, listening: ?jaccl.Listenin
 /// BEFORE model teardown frees Cooler tensors/pools so shutdown neither stalls on a dead peer
 /// nor frees Metal buffers while the worker thread still reads them.
 pub fn cancelForShutdown() void {
-    shutting_down.store(true, .seq_cst);
-    if (worker_thread != null or grp != null or rdma_queue.cancel_state != null) {
-        cancelAndWakeQueue(&rdma_queue);
+    shared().shutting_down.store(true, .seq_cst);
+    if (shared().worker_thread != null or shared().grp != null or shared().rdma_queue.cancel_state != null) {
+        cancelAndWakeQueue(&shared().rdma_queue);
     }
-    if (worker_thread) |thr| {
+    if (shared().worker_thread) |thr| {
         thr.join();
-        worker_thread = null;
+        shared().worker_thread = null;
     }
 }
 
@@ -723,38 +792,38 @@ pub fn deinit() void {
 
 fn dropCancel() void {
     const io = std.Io.Threaded.global_single_threaded.io();
-    cancel_mu.lockUncancelable(io);
-    defer cancel_mu.unlock(io);
-    link_failure.reset();
-    cancel_asked.store(false, .seq_cst);
+    shared().cancel_mu.lockUncancelable(io);
+    defer shared().cancel_mu.unlock(io);
+    shared().link_failure.reset();
+    shared().cancel_asked.store(false, .seq_cst);
 }
 
 fn stopWorker() void {
-    const thr = worker_thread orelse return;
-    cancelAndWakeQueue(&rdma_queue);
+    const thr = shared().worker_thread orelse return;
+    cancelAndWakeQueue(&shared().rdma_queue);
     thr.join();
-    worker_thread = null;
+    shared().worker_thread = null;
 }
 
 /// Drops what a group's own teardown latched and keeps a cancel asked for from outside.
 fn dropGroupFailure() void {
     const io = std.Io.Threaded.global_single_threaded.io();
-    cancel_mu.lockUncancelable(io);
-    defer cancel_mu.unlock(io);
-    link_failure.reset();
-    if (cancel_asked.load(.seq_cst)) link_failure.cancel();
+    shared().cancel_mu.lockUncancelable(io);
+    defer shared().cancel_mu.unlock(io);
+    shared().link_failure.reset();
+    if (shared().cancel_asked.load(.seq_cst)) shared().link_failure.cancel();
 }
 
 /// `deinit` for the group a formation replaces: a `cancelLink` meant for that formation stays latched.
 fn takeDown() void {
-    if (worker_thread != null and !isLost() and !shutting_down.load(.acquire) and rdma_queue.err_seq.load(.acquire) == 0 and rdma_seq > 0) {
-        if (rdma_sync_installed and rdma_queue.tail.load(.acquire) < rdma_seq) {
+    if (shared().worker_thread != null and !isLost() and !shared().shutting_down.load(.acquire) and shared().rdma_queue.err_seq.load(.acquire) == 0 and shared().rdma_seq > 0) {
+        if (shared().rdma_sync_installed and shared().rdma_queue.tail.load(.acquire) < shared().rdma_seq) {
             core.submit() catch {};
         }
-        const deadline_ns: u64 = rdma_queue.deinit_drain_ns;
+        const deadline_ns: u64 = shared().rdma_queue.deinit_drain_ns;
         const t0 = core.nowNs();
-        while (rdma_queue.tail.load(.acquire) < rdma_seq) {
-            if (rdma_queue.err_seq.load(.acquire) != 0 or rdma_queue.stop.load(.acquire)) break;
+        while (shared().rdma_queue.tail.load(.acquire) < shared().rdma_seq) {
+            if (shared().rdma_queue.err_seq.load(.acquire) != 0 or shared().rdma_queue.stop.load(.acquire)) break;
             if (core.nowNs() -| t0 >= deadline_ns) {
                 markLostWith(error.JacclCollectiveTimeout, "deinit_drain");
                 break;
@@ -764,13 +833,13 @@ fn takeDown() void {
         }
     }
     stopWorker();
-    if (rdma_sync_installed) {
+    if (shared().rdma_sync_installed) {
         // Ensure any RDMA wait hook cannot stall after worker join and unblock any
         // flying or open GPU `fence_wait` spin-loop before draining Cooler's GPU passes,
         // so `gpu_done_buf` / `rdma_done_buf` are never released while bound on GPU
         // (Metal 3 unretained CBs and Metal 4 raw gpuAddress residency).
-        rdma_queue.stop.store(true, .seq_cst);
-        if (rdma_done_buf) |rb| {
+        shared().rdma_queue.stop.store(true, .seq_cst);
+        if (shared().rdma_done_buf) |rb| {
             // `stopWorker()` has already joined the RDMA worker and `rb` is released immediately after
             // `core.sync()`: unconditionally publish `maxInt(u32)` so any spinning GPU `fence_wait`
             // releases immediately even if a pass waited on `seq > rdma_seq` or `rdma_seq <= base`.
@@ -779,74 +848,74 @@ fn takeDown() void {
         }
         core.sync() catch {};
         core.setRdmaSync(null);
-        rdma_sync_installed = false;
+        shared().rdma_sync_installed = false;
     }
     var released_buf = false;
-    if (gpu_done_buf) |b| {
+    if (shared().gpu_done_buf) |b| {
         b.release();
-        gpu_done_buf = null;
+        shared().gpu_done_buf = null;
         released_buf = true;
     }
-    if (rdma_done_buf) |b| {
+    if (shared().rdma_done_buf) |b| {
         b.release();
-        rdma_done_buf = null;
+        shared().rdma_done_buf = null;
         released_buf = true;
     }
-    if (rdma_stage_buf) |b| {
+    if (shared().rdma_stage_buf) |b| {
         b.release();
-        rdma_stage_buf = null;
+        shared().rdma_stage_buf = null;
         released_buf = true;
     }
     if (released_buf) metal.commitResident();
-    rdma_seq = 0;
-    rdma_queue.reset(@intCast(jaccl.DEFAULT_COLLECTIVE_TIMEOUT_NS));
-    if (grp) |*g| {
+    shared().rdma_seq = 0;
+    shared().rdma_queue.reset(@intCast(jaccl.DEFAULT_COLLECTIVE_TIMEOUT_NS));
+    if (shared().grp) |*g| {
         g.cancel();
         g.deinit();
-        grp = null;
+        shared().grp = null;
     }
     dropGroupFailure();
-    if (grp_alloc) |a| {
-        if (live_coord) |c| a.free(c);
-        if (live_ibv) |i| a.free(i);
+    if (shared().grp_alloc) |a| {
+        if (shared().live_coord) |c| a.free(c);
+        if (shared().live_ibv) |i| a.free(i);
     }
-    live_coord = null;
-    live_ibv = null;
-    live_digest = @splat(0);
-    grp_alloc = null;
-    stream_state.book.deinit(std.heap.c_allocator);
-    stream_state.book = .empty;
-    stream_state.seq = 0;
-    rank = 0;
-    size = 1;
-    planned_size = 1;
+    shared().live_coord = null;
+    shared().live_ibv = null;
+    shared().live_digest = @splat(0);
+    shared().grp_alloc = null;
+    shared().stream_state.book.deinit(std.heap.c_allocator);
+    shared().stream_state.book = .empty;
+    shared().stream_state.seq = 0;
+    shared().rank = 0;
+    shared().size = 1;
+    shared().planned_size = 1;
     resetLostState();
-    tp_sum_off = false;
-    shutting_down.store(false, .seq_cst);
-    lead_tid = null;
+    shared().tp_sum_off = false;
+    shared().shutting_down.store(false, .seq_cst);
+    shared().lead_tid = null;
 }
 
 pub fn markShutdown() void {
-    shutting_down.store(true, .seq_cst);
+    shared().shutting_down.store(true, .seq_cst);
 }
 
 pub fn isShuttingDown() bool {
-    return shutting_down.load(.acquire);
+    return shared().shutting_down.load(.acquire);
 }
 
 pub fn canLeadLive() bool {
-    return configured() and !isLost() and !shutting_down.load(.acquire) and !core.dryOn() and isLead() and !leadSuppressed() and lead_tid == std.Thread.getCurrentId();
+    return configured() and !isLost() and !shared().shutting_down.load(.acquire) and !core.dryOn() and isLead() and !leadSuppressed() and shared().lead_tid == std.Thread.getCurrentId();
 }
 
 fn workerMain() void {
     if (comptime builtin.os.tag == .macos) {
         _ = pthread_set_qos_class_self_np(qos_user_interactive, 0);
     }
-    const gpu_buf = gpu_done_buf orelse return;
-    const rdma_buf = rdma_done_buf orelse return;
+    const gpu_buf = shared().gpu_done_buf orelse return;
+    const rdma_buf = shared().rdma_done_buf orelse return;
     const gpu_ptr: *const std.atomic.Value(u32) = @ptrCast(@alignCast(gpu_buf.bytes().ptr));
     const rdma_ptr: *std.atomic.Value(u32) = @ptrCast(@alignCast(rdma_buf.bytes().ptr));
-    workerLoop(&rdma_queue, gpu_ptr, rdma_ptr);
+    workerLoop(&shared().rdma_queue, gpu_ptr, rdma_ptr);
 }
 
 fn workerLoop(q: *RdmaQueue, gpu_ptr: *const std.atomic.Value(u32), rdma_ptr: *std.atomic.Value(u32)) void {
@@ -881,7 +950,7 @@ fn workerLoop(q: *RdmaQueue, gpu_ptr: *const std.atomic.Value(u32), rdma_ptr: *s
         const job = q.ring[local_tail % queue_cap];
         const target: u32 = if (job.fence_val != 0) job.fence_val else @truncate(job.seq -| q.fence_epoch_base.load(.acquire));
         var gpu_ready = true;
-        const t_pick = if (overlap_stats_on) core.nowNs() else 0;
+        const t_pick = if (shared().overlap_stats_on) core.nowNs() else 0;
         if (job.wait_gpu) {
             const t0 = core.nowNs();
             var gspins: usize = 0;
@@ -906,18 +975,18 @@ fn workerLoop(q: *RdmaQueue, gpu_ptr: *const std.atomic.Value(u32), rdma_ptr: *s
                 }
             }
         }
-        const t_gpu = if (overlap_stats_on) core.nowNs() else 0;
-        defer if (overlap_stats_on) {
+        const t_gpu = if (shared().overlap_stats_on) core.nowNs() else 0;
+        defer if (shared().overlap_stats_on) {
             const t_end = core.nowNs();
-            _ = overlap.ops.fetchAdd(1, .monotonic);
-            _ = overlap.wait_gpu_ns.fetchAdd(t_gpu -| t_pick, .monotonic);
-            _ = overlap.exec_ns.fetchAdd(t_end -| t_gpu, .monotonic);
+            _ = shared().overlap.ops.fetchAdd(1, .monotonic);
+            _ = shared().overlap.wait_gpu_ns.fetchAdd(t_gpu -| t_pick, .monotonic);
+            _ = shared().overlap.exec_ns.fetchAdd(t_end -| t_gpu, .monotonic);
         };
         var ready: jaccl.ReadySignal = .{ .ptr = rdma_ptr, .value = target };
         if (gpu_ready and q.err_seq.load(.acquire) == 0 and !q.stop.load(.acquire)) {
             const res = if (q.exec_fn) |efn|
                 efn(q.exec_ctx, job, &q.stop, &ready)
-            else if (grp) |*g| switch (job.op) {
+            else if (shared().grp) |*g| switch (job.op) {
                 .sum => g.allSumWithSignal(job.dtype, job.src_ptr, job.dst_ptr, job.count, &ready),
                 .all_gather => g.allGatherWithSignal(job.src_ptr, job.dst_ptr, job.count, &ready),
             } else error.TpNotInitialized;
@@ -939,6 +1008,10 @@ fn discardRdmaPass(ctx: *anyopaque, up_to_seq: u64) void {
     recordQueueError(q, up_to_seq, error.MetalCommand);
     cancelAndWakeQueue(q);
     markLostWith(error.MetalCommand, "discard_rdma_pass");
+}
+
+fn waitRdmaSeqCb(ctx: *anyopaque, target_seq: u64) @import("err_name.zig").Result(void) {
+    return .from(waitRdmaSeq(ctx, target_seq));
 }
 
 fn waitRdmaSeq(ctx: *anyopaque, target_seq: u64) core.Error!void {
@@ -977,24 +1050,24 @@ fn waitRdmaSeq(ctx: *anyopaque, target_seq: u64) core.Error!void {
 
 pub fn waitWorkerIdle() !void {
     if (isLost()) return error.TpLost;
-    if (rdma_seq == 0 or worker_thread == null) return;
+    if (shared().rdma_seq == 0 or shared().worker_thread == null) return;
     // Flush any uncommitted pass holding deferred GPU->RDMA fence updates before draining worker progress.
-    if (rdma_queue.tail.load(.acquire) < rdma_seq) {
+    if (shared().rdma_queue.tail.load(.acquire) < shared().rdma_seq) {
         core.submit() catch |e| return e;
     }
-    waitRdmaSeq(&rdma_queue, rdma_seq) catch |e| {
+    waitRdmaSeq(&shared().rdma_queue, shared().rdma_seq) catch |e| {
         if (isLost()) return error.TpLost;
         return e;
     };
 }
 
 pub fn resetStats() void {
-    sums.store(0, .monotonic);
-    sum_bytes.store(0, .monotonic);
+    shared().sums.store(0, .monotonic);
+    shared().sum_bytes.store(0, .monotonic);
 }
 
 pub fn bytes() u64 {
-    return sum_bytes.load(.monotonic);
+    return shared().sum_bytes.load(.monotonic);
 }
 
 fn isTransportError(err: anyerror) bool {
@@ -1049,18 +1122,18 @@ fn enqueueWorkerJob(
     count: usize,
     force_commit: bool,
 ) !u64 {
-    const h = rdma_queue.head.load(.monotonic);
+    const h = shared().rdma_queue.head.load(.monotonic);
     const t0 = core.nowNs();
-    const wait_ns = rdma_queue.wait_timeout_ns.load(.acquire);
+    const wait_ns = shared().rdma_queue.wait_timeout_ns.load(.acquire);
     var spins: usize = 0;
-    while (h - rdma_queue.tail.load(.acquire) >= queue_cap) {
-        if (isLost() or rdma_queue.stop.load(.acquire)) {
-            markLostWith(rdma_queue.firstError(), "enqueue_stopped");
+    while (h - shared().rdma_queue.tail.load(.acquire) >= queue_cap) {
+        if (isLost() or shared().rdma_queue.stop.load(.acquire)) {
+            markLostWith(shared().rdma_queue.firstError(), "enqueue_stopped");
             return error.TpLost;
         }
         if (wait_ns > 0 and core.nowNs() -| t0 >= wait_ns) {
-            recordQueueError(&rdma_queue, rdma_seq + 1, error.JacclCollectiveTimeout);
-            cancelAndWakeQueue(&rdma_queue);
+            recordQueueError(&shared().rdma_queue, shared().rdma_seq + 1, error.JacclCollectiveTimeout);
+            cancelAndWakeQueue(&shared().rdma_queue);
             markLostWith(error.JacclCollectiveTimeout, "enqueue_timeout");
             return error.TpLost;
         }
@@ -1073,48 +1146,48 @@ fn enqueueWorkerJob(
         }
     }
     if (isLost()) return error.TpLost;
-    const seq = rdma_seq + 1;
-    const gpu_ptr: ?*std.atomic.Value(u32) = if (gpu_done_buf) |gb| @ptrCast(@alignCast(gb.bytes().ptr)) else null;
-    const rdma_ptr: ?*std.atomic.Value(u32) = if (rdma_done_buf) |rb| @ptrCast(@alignCast(rb.bytes().ptr)) else null;
-    const fence_val = try maybeRolloverFenceEpoch(&rdma_queue, seq, gpu_ptr, rdma_ptr, true);
+    const seq = shared().rdma_seq + 1;
+    const gpu_ptr: ?*std.atomic.Value(u32) = if (shared().gpu_done_buf) |gb| @ptrCast(@alignCast(gb.bytes().ptr)) else null;
+    const rdma_ptr: ?*std.atomic.Value(u32) = if (shared().rdma_done_buf) |rb| @ptrCast(@alignCast(rb.bytes().ptr)) else null;
+    const fence_val = try maybeRolloverFenceEpoch(&shared().rdma_queue, seq, gpu_ptr, rdma_ptr, true);
     const staged_ptr = core.rdmaStagePtr(t_src, seq);
-    const host_synced = staged_ptr == null and rdma_stage_buf != null;
+    const host_synced = staged_ptr == null and shared().rdma_stage_buf != null;
     if (host_synced) {
         // Large (> 2 MiB) or unaligned tensor: wait for Metal CB completion to flush GPU L2
         // to SLC/CPU before handing `t_src` to the RDMA worker, while keeping RDMA async.
         route.submit() catch |e| {
-            recordQueueError(&rdma_queue, seq, e);
-            cancelAndWakeQueue(&rdma_queue);
+            recordQueueError(&shared().rdma_queue, seq, e);
+            cancelAndWakeQueue(&shared().rdma_queue);
             markLostWith(e, "enqueue_submit");
             return error.TpLost;
         };
         _ = core.hostRead(t_src) catch |e| {
-            recordQueueError(&rdma_queue, seq, e);
-            cancelAndWakeQueue(&rdma_queue);
+            recordQueueError(&shared().rdma_queue, seq, e);
+            cancelAndWakeQueue(&shared().rdma_queue);
             markLostWith(e, "enqueue_host_read");
             return error.TpLost;
         };
         route.recordHostSyncedRdma(t_src, t_dst, seq);
     } else {
         route.submitForRdma(t_src, t_dst, seq) catch |e| {
-            recordQueueError(&rdma_queue, seq, e);
-            cancelAndWakeQueue(&rdma_queue);
+            recordQueueError(&shared().rdma_queue, seq, e);
+            cancelAndWakeQueue(&shared().rdma_queue);
             markLostWith(e, "enqueue_submit_rdma");
             return error.TpLost;
         };
         // Commit BEFORE publishing `head` so a failed forced submit never lets the worker send unwritten
         // bytes, while recording the queue error + cancelling + latching TpLost retires `seq` immediately.
-        if (force_commit and core.rdma_cb_stride > 1) {
+        if (force_commit and core.rdmaCbStride() > 1) {
             core.submit() catch |e| {
-                recordQueueError(&rdma_queue, seq, e);
-                cancelAndWakeQueue(&rdma_queue);
+                recordQueueError(&shared().rdma_queue, seq, e);
+                cancelAndWakeQueue(&shared().rdma_queue);
                 markLostWith(e, "enqueue_force_commit");
                 return error.TpLost;
             };
         }
     }
-    rdma_seq = seq;
-    rdma_queue.ring[h % queue_cap] = .{
+    shared().rdma_seq = seq;
+    shared().rdma_queue.ring[h % queue_cap] = .{
         .seq = seq,
         .fence_val = fence_val,
         .wait_gpu = !host_synced,
@@ -1124,14 +1197,14 @@ fn enqueueWorkerJob(
         .dst_ptr = t_dst.store.ptr + t_dst.offset,
         .count = count,
     };
-    rdma_queue.head.store(h + 1, .seq_cst);
-    if (overlap_stats_on) _ = overlap.max_inflight.fetchMax(h + 1 -| rdma_queue.tail.load(.acquire), .monotonic);
-    if (rdma_queue.parked.load(.seq_cst) == 1) {
+    shared().rdma_queue.head.store(h + 1, .seq_cst);
+    if (shared().overlap_stats_on) _ = shared().overlap.max_inflight.fetchMax(h + 1 -| shared().rdma_queue.tail.load(.acquire), .monotonic);
+    if (shared().rdma_queue.parked.load(.seq_cst) == 1) {
         const io = std.Io.Threaded.global_single_threaded.io();
-        rdma_queue.park_mu.lockUncancelable(io);
-        rdma_queue.parked.store(0, .release);
-        rdma_queue.park_cv.signal(io);
-        rdma_queue.park_mu.unlock(io);
+        shared().rdma_queue.park_mu.lockUncancelable(io);
+        shared().rdma_queue.parked.store(0, .release);
+        shared().rdma_queue.park_cv.signal(io);
+        shared().rdma_queue.park_mu.unlock(io);
     }
     return seq;
 }
@@ -1150,9 +1223,9 @@ pub const AsyncSum = struct {
     pub fn deinit(self: *AsyncSum) void {
         if (!self.active) return;
         self.active = false;
-        if (self.seq > 0 and worker_thread != null and !isLost()) {
+        if (self.seq > 0 and shared().worker_thread != null and !isLost()) {
             core.submit() catch {};
-            waitRdmaSeq(&rdma_queue, self.seq) catch {};
+            waitRdmaSeq(&shared().rdma_queue, self.seq) catch {};
         }
         if (self.owns_result) {
             self.owns_result = false;
@@ -1202,9 +1275,6 @@ fn passCollective(comptime op: RdmaOp, comptime allow_concat: bool, sc: anytype,
     return .{ .result = try sc.concat(parts[0..esz], 0), .active = true, .passthrough = true };
 }
 
-/// Test-only loopback: executes `allGather` locally by replicating `x` across `effSize()` ranks without RDMA.
-pub var loopback_all_gather_for_test: bool = false;
-
 fn execCollective(
     comptime op: RdmaOp,
     sc: anytype,
@@ -1219,14 +1289,14 @@ fn execCollective(
             else => @TypeOf(sc),
         };
         if (comptime @hasDecl(ScT, "concat")) {
-            if (loopback_all_gather_for_test and op == .all_gather and !core.dryOn() and effSize() > 1) {
+            if (shared().loopback_all_gather_for_test and op == .all_gather and !core.dryOn() and effSize() > 1) {
                 return passCollective(op, true, sc, x, effSize());
             }
         }
     }
-    if (!configured() and !(core.dryOn() and planned_size > 1)) return passCollective(op, false, sc, x, 1);
+    if (!configured() and !(core.dryOn() and shared().planned_size > 1)) return passCollective(op, false, sc, x, 1);
     const esz = effSize();
-    if (sum_off_passthrough and tp_sum_off and !core.dryOn()) return passCollective(op, sum_off_passthrough, sc, x, esz);
+    if (sum_off_passthrough and shared().tp_sum_off and !core.dryOn()) return passCollective(op, sum_off_passthrough, sc, x, esz);
     if (esz <= 1) return passCollective(op, false, sc, x, 1);
 
     const xc = try sc.contiguous(x);
@@ -1263,10 +1333,10 @@ fn execCollective(
         const t_dst = core.of(y);
         if (!t_src.rowContiguous()) return error.NotRowContiguous;
         const count = if (op == .all_gather) t_src.nbytes() else mlx.mlx_array_size(xc);
-        if (worker_thread == null) {
+        if (shared().worker_thread == null) {
             try route.submit();
             const src_bytes = try core.hostRead(t_src);
-            const g = &(grp orelse return error.TpNotInitialized);
+            const g = &(shared().grp orelse return error.TpNotInitialized);
             const res = switch (op) {
                 .sum => g.allSum(jd, src_bytes.ptr, dst_bytes.ptr, count),
                 .all_gather => g.allGather(src_bytes.ptr, dst_bytes.ptr, count),
@@ -1279,8 +1349,8 @@ fn execCollective(
         try route.submit();
     }
 
-    _ = sums.fetchAdd(1, .monotonic);
-    _ = sum_bytes.fetchAdd(dst_bytes.len, .monotonic);
+    _ = shared().sums.fetchAdd(1, .monotonic);
+    _ = shared().sum_bytes.fetchAdd(dst_bytes.len, .monotonic);
     y_owned = false;
     return .{ .result = y, .seq = seq, .owns_result = true, .active = true };
 }
@@ -1298,8 +1368,8 @@ pub fn sumAwait(sc: anytype, h: *AsyncSum) !mlx.mlx_array {
         h.deinit();
         return error.TpLost;
     }
-    if (!rdma_sync_installed and h.seq > 0 and worker_thread != null) {
-        waitRdmaSeq(&rdma_queue, h.seq) catch {
+    if (!shared().rdma_sync_installed and h.seq > 0 and shared().worker_thread != null) {
+        waitRdmaSeq(&shared().rdma_queue, h.seq) catch {
             h.deinit();
             return error.TpLost;
         };
@@ -1351,7 +1421,7 @@ pub fn allGatherBytes(gpa: std.mem.Allocator, local: []const u8, max_peer_bytes:
         return .{ .data = copy, .offsets = @splat(0), .lens = lens, .size = 1 };
     }
     try waitWorkerIdle();
-    const g = &(grp orelse return error.TpNotInitialized);
+    const g = &(shared().grp orelse return error.TpNotInitialized);
     var voted_abort = false;
     return g.allGatherBytesChecked(gpa, local, max_peer_bytes, &voted_abort) catch |e| {
         return allGatherBytesDisposition(e, g.isFailedOrCancelled(), voted_abort);
@@ -1362,7 +1432,7 @@ pub fn bcastBytes(buf: []u8) !void {
     if (isLost()) return error.TpLost;
     if (!configured() or buf.len == 0) return;
     try waitWorkerIdle();
-    const g = &(grp orelse return error.TpNotInitialized);
+    const g = &(shared().grp orelse return error.TpNotInitialized);
     g.broadcast(buf.ptr, buf.len, 0) catch |e| return failTransportAt(e, "bcast_bytes");
 }
 
@@ -1378,9 +1448,9 @@ pub fn minU32(val: u32) !u32 {
     if (isLost()) return error.TpLost;
     if (!configured()) return val;
     try waitWorkerIdle();
-    var g = &(grp orelse return val);
+    var g = &(shared().grp orelse return val);
     var out_vals: [jaccl.MAX_PEERS]u32 = undefined;
-    const n_ranks = @min(@as(usize, size), jaccl.MAX_PEERS);
+    const n_ranks = @min(@as(usize, shared().size), jaccl.MAX_PEERS);
     g.sideAllGather(std.mem.asBytes(&val), std.mem.sliceAsBytes(out_vals[0..n_ranks])) catch |e| return failTransportAt(e, "min_u32");
     var best = out_vals[0];
     for (out_vals[1..n_ranks]) |v| best = @min(best, v);
@@ -1392,10 +1462,10 @@ pub fn minUsize(val: usize) !usize {
     if (isLost()) return error.TpLost;
     if (!configured()) return val;
     try waitWorkerIdle();
-    var g = &(grp orelse return val);
+    var g = &(shared().grp orelse return val);
     var v64: u64 = @intCast(val);
     var out_vals: [jaccl.MAX_PEERS]u64 = undefined;
-    const n_ranks = @min(@as(usize, size), jaccl.MAX_PEERS);
+    const n_ranks = @min(@as(usize, shared().size), jaccl.MAX_PEERS);
     g.sideAllGather(std.mem.asBytes(&v64), std.mem.sliceAsBytes(out_vals[0..n_ranks])) catch |e| return failTransportAt(e, "min_usize");
     var best = out_vals[0];
     for (out_vals[1..n_ranks]) |v| best = @min(best, v);
@@ -1404,47 +1474,47 @@ pub fn minUsize(val: usize) !usize {
 
 pub fn queue(kind: Book, args: [4]u32) !void {
     if (isLost()) return error.TpLost;
-    if (!configured() or rank != 0) return;
-    try stream_state.queue(kind, args);
+    if (!configured() or shared().rank != 0) return;
+    try shared().stream_state.queue(kind, args);
 }
 
 fn sendWords(words: []const u32) !void {
-    const g = &(grp orelse return error.TpNotInitialized);
+    const g = &(shared().grp orelse return error.TpNotInitialized);
     const raw_bytes = std.mem.sliceAsBytes(words);
     try g.broadcast(@constCast(raw_bytes.ptr), raw_bytes.len, 0);
 }
 
 fn recvHeadWords(words: []u32) !void {
-    const g = &(grp orelse return error.TpNotInitialized);
+    const g = &(shared().grp orelse return error.TpNotInitialized);
     const raw_bytes = std.mem.sliceAsBytes(words);
     try g.broadcastIdleWait(raw_bytes.ptr, raw_bytes.len, 0);
 }
 
 fn recvWords(words: []u32) !void {
-    const g = &(grp orelse return error.TpNotInitialized);
+    const g = &(shared().grp orelse return error.TpNotInitialized);
     const raw_bytes = std.mem.sliceAsBytes(words);
     try g.broadcast(raw_bytes.ptr, raw_bytes.len, 0);
 }
 
 pub fn lead(op: Op, hdr_in: Header, payload: []const u32) !void {
     if (isLost()) return error.TpLost;
-    if (!configured() or rank != 0) return;
+    if (!configured() or shared().rank != 0) return;
     const bounded_abort = op == .shutdown or (op == .warm and hdr_in.arg == 0);
     const prev_wait_ns: ?u64 = if (bounded_abort) blk: {
-        const cur = rdma_queue.wait_timeout_ns.load(.acquire);
+        const cur = shared().rdma_queue.wait_timeout_ns.load(.acquire);
         const cap = @min(cur, 2 * std.time.ns_per_s);
-        rdma_queue.wait_timeout_ns.store(cap, .release);
-        if (grp) |*g| g.setCollectiveTimeoutNs(@intCast(cap));
+        shared().rdma_queue.wait_timeout_ns.store(cap, .release);
+        if (shared().grp) |*g| g.setCollectiveTimeoutNs(@intCast(cap));
         break :blk cur;
     } else null;
     defer if (prev_wait_ns) |cur| {
-        rdma_queue.wait_timeout_ns.store(cur, .release);
-        if (grp) |*g| g.setCollectiveTimeoutNs(@intCast(cur));
+        shared().rdma_queue.wait_timeout_ns.store(cur, .release);
+        if (shared().grp) |*g| g.setCollectiveTimeoutNs(@intCast(cur));
     };
     try waitWorkerIdle();
     var hdr = hdr_in;
     hdr.op = @backingInt(op);
-    stream_state.leadWith(hdr, payload, sendWords) catch |e| return failTransportAt(e, "lead");
+    shared().stream_state.leadWith(hdr, payload, sendWords) catch |e| return failTransportAt(e, "lead");
 }
 
 /// Symmetric fail-fast exit when any rank errors during `warmLoadWith` before `.warm`
@@ -1452,12 +1522,12 @@ pub fn lead(op: Op, hdr_in: Header, payload: []const u32) !void {
 /// so followers parked in `followUntilWarmDone` wake immediately with `error.TpLost`, and
 /// either rank marks the link lost and cancels any active collective.
 pub fn abortWarm() void {
-    if (size <= 1 or isLost()) return;
+    if (shared().size <= 1 or isLost()) return;
     if (configured() and isLead()) {
         lead(.warm, .{ .arg = 0 }, &.{}) catch {};
     }
     markLostWith(error.TpLost, "abort_warm");
-    if (grp) |*g| g.cancel();
+    if (shared().grp) |*g| g.cancel();
 }
 
 fn validateFollowHeader(h: Header) !Header {
@@ -1472,7 +1542,7 @@ pub fn follow(allocator: std.mem.Allocator, out_body: *std.ArrayList(u32)) !Head
     if (isLost()) return error.TpLost;
     if (!configured()) return error.TpNotInitialized;
     try waitWorkerIdle();
-    const call = stream_state.followWithSplit(recvHeadWords, recvWords) catch |e| return failTransportAt(e, "follow");
+    const call = shared().stream_state.followWithSplit(recvHeadWords, recvWords) catch |e| return failTransportAt(e, "follow");
     defer std.heap.c_allocator.free(call.body);
     out_body.clearRetainingCapacity();
     try out_body.appendSlice(allocator, call.body);
@@ -1487,8 +1557,8 @@ test "tp: dryOn sum and allGather record host asks and split passes without hard
     route.enabled = true;
     defer route.enabled = was_enabled;
 
-    planned_size = 2;
-    defer planned_size = 1;
+    shared().planned_size = 2;
+    defer shared().planned_size = 1;
 
     var rec = plan_api.Recorder.begin(t.allocator);
     defer rec.deinit();
@@ -1501,9 +1571,8 @@ test "tp: dryOn sum and allGather record host asks and split passes without hard
     };
 
     const s = mlx.engine.stream();
-    const Scope = @import("dsv41/dsv41_scope.zig").Scope;
     {
-        var sc = Scope.plain(t.allocator, s);
+        var sc = TestScope.plain(t.allocator, s);
         defer sc.deinit();
 
         const x = try sc.zeros(&.{ 2, 128 }, .bfloat16);
@@ -1542,7 +1611,7 @@ test "tp: canLeadLive and markShutdown guard drop_req lifecycle" {
     try t.expect(!canLeadLive());
     markShutdown();
     try t.expect(!canLeadLive());
-    shutting_down.store(false, .seq_cst);
+    shared().shutting_down.store(false, .seq_cst);
     try t.expect(!canLeadLive());
 }
 
@@ -1550,9 +1619,9 @@ test "tp: H-02 link loss surfaces TpLost across all entrypoints and deinit reset
     const t = std.testing;
     defer deinit();
 
-    size = 2;
-    rank = 0;
-    planned_size = 2;
+    shared().size = 2;
+    shared().rank = 0;
+    shared().planned_size = 2;
     markLost();
 
     try t.expect(isLost());
@@ -1589,258 +1658,49 @@ test "tp: H-02 link loss surfaces TpLost across all entrypoints and deinit reset
     deinit();
     try t.expect(!isLost());
     try t.expect(!configured());
-    try t.expectEqual(@as(u32, 1), size);
-    try t.expectEqual(@as(u32, 0), rank);
+    try t.expectEqual(@as(u32, 1), shared().size);
+    try t.expectEqual(@as(u32, 0), shared().rank);
     deinit(); // Second call is a safe idempotent no-op.
     try t.expect(!isLost());
-    try t.expectEqual(@as(u32, 1), size);
+    try t.expectEqual(@as(u32, 1), shared().size);
 }
 
-test "tp: M-89 peekRankSize, validateConfig, and ModelConfig.tpSlicePlan fail loudly on bad ibv-devices" {
-    const t = std.testing;
-    const model_mod = @import("model.zig");
-    defer clearConfig();
+const TestScope = struct {
+    gpa: std.mem.Allocator,
+    s: mlx.mlx_stream,
+    owned: std.ArrayList(mlx.mlx_array) = .empty,
 
-    try setConfig(t.allocator, .{ .rank = 0, .ibv_devices = "/nonexistent/sushi-tp-missing.json" });
-    try expectError(error.SushiTpDevicesFileError, peekRankSize());
-
-    try setConfig(t.allocator, .{ .rank = 0, .ibv_devices = "[1, 2]" });
-    try expectError(error.SushiTpGeometry, peekRankSize());
-
-    // Missing coordinator for valid 2-rank devices JSON fails validateConfig before weight load.
-    const valid_mesh2 = "[[null, \"rdma_en4\"], [\"rdma_en4\", null]]";
-    try expectError(error.TpMissingCoordinator, validateConfig(.{ .rank = 0, .ibv_devices = valid_mesh2 }));
-    try expectError(error.SushiTpDevicesFileError, validateConfig(.{
-        .rank = 0,
-        .coordinator = "127.0.0.1:29500",
-        .ibv_devices = "/nonexistent/sushi-tp-missing.json",
-    }));
-    const ok_rs = try validateConfig(.{
-        .rank = 1,
-        .coordinator = "127.0.0.1:29500",
-        .ibv_devices = valid_mesh2,
-    });
-    try t.expectEqual(slice_plan.RankSize{ .rank = 1, .size = 2 }, ok_rs);
-
-    // ModelConfig.tpSlicePlan propagates bad ibv-devices and invalid TP geometry instead of catch null.
-    var cfg = model_mod.ModelConfig{ .model_type = "deepseek_v41" };
-    cfg.tp.ibv_devices = "/nonexistent/sushi-tp-missing.json";
-    try expectError(error.SushiTpDevicesFileError, cfg.tpSlicePlan());
-    cfg.tp.ibv_devices = valid_mesh2;
-    cfg.tp.rank = 2; // rank >= size
-    try expectError(error.SushiTpGeometry, cfg.tpSlicePlan());
-    if (comptime @hasField(@import("arch/config.zig").Tag, "dsv41")) {
-        cfg.tp.rank = 0;
-        cfg.dsv41 = .{ .o_groups = 8, .moe_inter = 100, .vocab = 129280 }; // moe_inter not % 128
-        try expectError(error.SushiTpGeometry, cfg.tpSlicePlan());
-        cfg.dsv41 = .{ .o_groups = 8, .moe_inter = 1152, .vocab = 129280 };
-        const pl = (try cfg.tpSlicePlan()) orelse return error.TestUnexpectedResult;
-        try t.expectEqual(@as(u32, 2), pl.size);
-        try t.expectEqual(@as(u32, 0), pl.rank);
+    fn plain(gpa: std.mem.Allocator, s: mlx.mlx_stream) TestScope {
+        return .{ .gpa = gpa, .s = s };
     }
-    // Different model geometry or collective-shaping env switches produce distinct startup handshake config digests.
-    var cfg2 = model_mod.ModelConfig{ .model_type = "deepseek_v41", .num_hidden_layers = 40, .hidden_size = 5120 };
-    var cfg3 = model_mod.ModelConfig{ .model_type = "deepseek_v41", .num_hidden_layers = 41, .hidden_size = 5120 };
-    try t.expect(!std.mem.eql(u8, &cfg2.tpConfigDigest(), &cfg3.tpConfigDigest()));
-    var cfg_conc = cfg2;
-    cfg_conc.max_concurrent = 3;
-    try t.expect(!std.mem.eql(u8, &cfg2.tpConfigDigest(), &cfg_conc.tpConfigDigest()));
-    {
-        const h0_c = rpc.Handshake.init(0, 2, cfg2.tpConfigDigest());
-        const h1_c = rpc.Handshake.init(1, 2, cfg_conc.tpConfigDigest());
-        try expectError(error.SushiTpConfigMismatch, h0_c.verifyCluster(&(h0_c.encode() ++ h1_c.encode())));
+
+    fn deinit(self: *TestScope) void {
+        for (self.owned.items) |a| _ = mlx.mlx_array_free(a);
+        self.owned.deinit(self.gpa);
     }
-    if (comptime @hasField(@import("arch/config.zig").Tag, "dsv41")) {
-        defer model_mod.ModelConfig.tp_digest_env_for_test = null;
-        cfg2.dsv41 = .{};
-        model_mod.ModelConfig.tp_digest_env_for_test = .{};
-        const d_default = cfg2.tpConfigDigest();
-        model_mod.ModelConfig.tp_digest_env_for_test = .{ .mb = "0" };
-        const d_mb_off = cfg2.tpConfigDigest();
-        model_mod.ModelConfig.tp_digest_env_for_test = .{ .sp = "1" };
-        const d_sp_on = cfg2.tpConfigDigest();
-        model_mod.ModelConfig.tp_digest_env_for_test = .{ .sp = "0" };
-        const d_sp_off = cfg2.tpConfigDigest();
-        model_mod.ModelConfig.tp_digest_env_for_test = .{ .prof = "1" };
-        const d_prof_on = cfg2.tpConfigDigest();
-        try t.expect(!std.mem.eql(u8, &d_default, &d_mb_off));
-        try t.expect(!std.mem.eql(u8, &d_default, &d_sp_on));
-        try t.expect(!std.mem.eql(u8, &d_default, &d_sp_off));
-        try t.expect(!std.mem.eql(u8, &d_sp_on, &d_sp_off));
-        try t.expect(!std.mem.eql(u8, &d_default, &d_prof_on));
-        model_mod.ModelConfig.tp_digest_env_for_test = .{ .mb = "1", .sp = "", .prof = "0" };
-        try t.expectEqualSlices(u8, &d_default, &cfg2.tpConfigDigest());
-        // Asymmetric SUSHI_DSV41_PREFILL_PROFILE=1 on just one rank fails cluster handshake.
-        const h0 = rpc.Handshake.init(0, 2, d_default);
-        const h1_prof = rpc.Handshake.init(1, 2, d_prof_on);
-        try expectError(error.SushiTpConfigMismatch, h0.verifyCluster(&(h0.encode() ++ h1_prof.encode())));
-        // Mixed-residency TP (one rank resident, one rank streaming) fails cluster handshake so
-        // microbatch collective layout and static arena sizing stay uniform across every rank.
-        model_mod.ModelConfig.tp_digest_env_for_test = .{};
-        cfg2.expert_resident = true;
-        const d_res = cfg2.tpConfigDigest();
-        try t.expect(!std.mem.eql(u8, &d_default, &d_res));
-        const h1_res = rpc.Handshake.init(1, 2, d_res);
-        try expectError(error.SushiTpConfigMismatch, h0.verifyCluster(&(h0.encode() ++ h1_res.encode())));
-        // Mixing ledger-backed Cooler (static_ledger != null) with off-ledger (--ds41-mlx-engine /
-        // --no-warmup) fails cluster handshake too.
-        var dummy_ledger: @import("billing/ledger.zig").Ledger = undefined;
-        cfg2.static_ledger = &dummy_ledger;
-        const d_ledger = cfg2.tpConfigDigest();
-        try t.expect(!std.mem.eql(u8, &d_res, &d_ledger));
-        const h0_res = rpc.Handshake.init(0, 2, d_res);
-        const h1_ledger = rpc.Handshake.init(1, 2, d_ledger);
-        try expectError(error.SushiTpConfigMismatch, h0_res.verifyCluster(&(h0_res.encode() ++ h1_ledger.encode())));
-        // Asymmetric SUSHI_DSV41_CED_CP_STRIDE on a CED-enabled config skips decoder layers on
-        // different interior chunks per rank and must fail cluster handshake.
-        var ced_cfg = model_mod.ModelConfig{ .model_type = "deepseek_v41", .num_hidden_layers = 4, .hidden_size = 5120 };
-        var d_ced: @import("arch/config.zig").OwnConfig("dsv41") = .{
-            .layers = 4,
-            .window = 16,
-            .kv_sources = @as(u64, 1) << 2,
-            .index_sources = @as(u64, 1) << 2,
+
+    pub fn keep(self: *TestScope, a: mlx.mlx_array) !mlx.mlx_array {
+        self.owned.append(self.gpa, a) catch |e| {
+            _ = mlx.mlx_array_free(a);
+            return e;
         };
-        d_ced.ratios[2] = 1;
-        d_ced.ratios[3] = 1;
-        ced_cfg.dsv41 = d_ced;
-        model_mod.ModelConfig.tp_digest_env_for_test = .{};
-        const d_ced_default = ced_cfg.tpConfigDigest();
-        model_mod.ModelConfig.tp_digest_env_for_test = .{ .ced = "32768" };
-        try t.expectEqualSlices(u8, &d_ced_default, &ced_cfg.tpConfigDigest());
-        model_mod.ModelConfig.tp_digest_env_for_test = .{ .ced = "0" };
-        const d_ced_zero = ced_cfg.tpConfigDigest();
-        model_mod.ModelConfig.tp_digest_env_for_test = .{ .ced = "8192" };
-        const d_ced_8k = ced_cfg.tpConfigDigest();
-        try t.expect(!std.mem.eql(u8, &d_ced_default, &d_ced_zero));
-        try t.expect(!std.mem.eql(u8, &d_ced_default, &d_ced_8k));
-        try t.expect(!std.mem.eql(u8, &d_ced_zero, &d_ced_8k));
-        const h0_ced = rpc.Handshake.init(0, 2, d_ced_default);
-        const h1_ced = rpc.Handshake.init(1, 2, d_ced_8k);
-        try expectError(error.SushiTpConfigMismatch, h0_ced.verifyCluster(&(h0_ced.encode() ++ h1_ced.encode())));
-
-        // Regression witnesses for `TpConfigDigest.lean` (`gap1`..`gap9` & `hardenedDigest_implies_identical_collectiveBehavior`):
-        // every collective-shaping knob and model geometry field changes the startup handshake digest.
-        var base = model_mod.ModelConfig{ .model_type = "deepseek_v41", .num_hidden_layers = 40, .hidden_size = 5120 };
-        base.dsv41 = .{ .layers = 40, .n_mtp = 2 };
-        model_mod.ModelConfig.tp_digest_env_for_test = .{};
-        const d_base = base.tpConfigDigest();
-
-        // 1. SUSHI_DS41_TP_LOGITS_DTYPE (f32 vs bf16 vs f16; aliases match canonical names).
-        model_mod.ModelConfig.tp_digest_env_for_test = .{ .logits_dtype = "bf16" };
-        const d_bf16 = base.tpConfigDigest();
-        model_mod.ModelConfig.tp_digest_env_for_test = .{ .logits_dtype = "bfloat16" };
-        try t.expectEqualSlices(u8, &d_bf16, &base.tpConfigDigest());
-        model_mod.ModelConfig.tp_digest_env_for_test = .{ .logits_dtype = "f16" };
-        const d_f16 = base.tpConfigDigest();
-        model_mod.ModelConfig.tp_digest_env_for_test = .{ .logits_dtype = "float16" };
-        try t.expectEqualSlices(u8, &d_f16, &base.tpConfigDigest());
-        try t.expect(!std.mem.eql(u8, &d_base, &d_bf16));
-        try t.expect(!std.mem.eql(u8, &d_base, &d_f16));
-        try t.expect(!std.mem.eql(u8, &d_bf16, &d_f16));
-
-        // 2. SUSHI_DSV41_COMPOSED (fused vs composed unfused).
-        model_mod.ModelConfig.tp_digest_env_for_test = .{ .composed = "1" };
-        const d_comp = base.tpConfigDigest();
-        try t.expect(!std.mem.eql(u8, &d_base, &d_comp));
-        model_mod.ModelConfig.tp_digest_env_for_test = .{ .composed = "0" };
-        try t.expectEqualSlices(u8, &d_base, &base.tpConfigDigest());
-
-        // 3. self.adaptive_tp.
-        model_mod.ModelConfig.tp_digest_env_for_test = .{};
-        var cfg_adapt = base;
-        cfg_adapt.adaptive_tp = true;
-        const d_adapt = cfg_adapt.tpConfigDigest();
-        try t.expect(!std.mem.eql(u8, &d_base, &d_adapt));
-
-        // 4. SUSHI_TP_SUM=off (case-insensitive).
-        model_mod.ModelConfig.tp_digest_env_for_test = .{ .tp_sum = "off" };
-        const d_sum_off = base.tpConfigDigest();
-        try t.expect(!std.mem.eql(u8, &d_base, &d_sum_off));
-        model_mod.ModelConfig.tp_digest_env_for_test = .{ .tp_sum = "OFF" };
-        try t.expectEqualSlices(u8, &d_sum_off, &base.tpConfigDigest());
-
-        // 5. d.cedSplit() must NOT be masked when SUSHI_DSV41_CED_CP_STRIDE=0.
-        var noced_cfg = ced_cfg;
-        noced_cfg.dsv41.?.kv_sources = 0;
-        try t.expect(ced_cfg.dsv41.?.cedSplit() != null);
-        try t.expect(noced_cfg.dsv41.?.cedSplit() == null);
-        model_mod.ModelConfig.tp_digest_env_for_test = .{ .ced = "0" };
-        try t.expect(!std.mem.eql(u8, &ced_cfg.tpConfigDigest(), &noced_cfg.tpConfigDigest()));
-
-        // 6. d.n_mtp.
-        model_mod.ModelConfig.tp_digest_env_for_test = .{};
-        var cfg_mtp = base;
-        cfg_mtp.dsv41.?.n_mtp = 3;
-        try t.expect(!std.mem.eql(u8, &d_base, &cfg_mtp.tpConfigDigest()));
-
-        // 7. d.engram.n.
-        var cfg_eng = base;
-        cfg_eng.dsv41.?.engram.n = 2;
-        try t.expect(!std.mem.eql(u8, &d_base, &cfg_eng.tpConfigDigest()));
-
-        // 8. Full 2-bit PREFILL/VERIFY_PROFILE separation (no 1-bit collapse).
-        model_mod.ModelConfig.tp_digest_env_for_test = .{ .prof = "1", .vprof = "0" };
-        const d_p10 = base.tpConfigDigest();
-        model_mod.ModelConfig.tp_digest_env_for_test = .{ .prof = "0", .vprof = "1" };
-        const d_p01 = base.tpConfigDigest();
-        model_mod.ModelConfig.tp_digest_env_for_test = .{ .prof = "1", .vprof = "1" };
-        const d_p11 = base.tpConfigDigest();
-        try t.expect(!std.mem.eql(u8, &d_base, &d_p10));
-        try t.expect(!std.mem.eql(u8, &d_base, &d_p01));
-        try t.expect(!std.mem.eql(u8, &d_p10, &d_p01));
-        try t.expect(!std.mem.eql(u8, &d_p10, &d_p11));
-        try t.expect(!std.mem.eql(u8, &d_p01, &d_p11));
-
-        // 9. JACCL_ORDERED_RS and JACCL_RING.
-        model_mod.ModelConfig.tp_digest_env_for_test = .{ .ordered_rs = "0" };
-        try t.expect(!std.mem.eql(u8, &d_base, &base.tpConfigDigest()));
-        model_mod.ModelConfig.tp_digest_env_for_test = .{ .force_ring = "1" };
-        try t.expect(!std.mem.eql(u8, &d_base, &base.tpConfigDigest()));
-
-        // 10. Per-rank memory ceiling inputs (#1104): iogpu.wired_limit_mb (0 vs 122880 MiB),
-        // --wired-margin-gib, and kv_offload_active must match at handshake instead of diverging in warmup.
-        model_mod.ModelConfig.tp_digest_env_for_test = .{ .wired_limit_mb = 0 };
-        const d_wired_0 = base.tpConfigDigest();
-        model_mod.ModelConfig.tp_digest_env_for_test = .{ .wired_limit_mb = 122_880 };
-        const d_wired_120g = base.tpConfigDigest();
-        try t.expect(!std.mem.eql(u8, &d_wired_0, &d_wired_120g));
-        {
-            const h0_w = rpc.Handshake.init(0, 2, d_wired_0);
-            const h1_w_ok = rpc.Handshake.init(1, 2, d_wired_0);
-            try h0_w.verifyCluster(&(h0_w.encode() ++ h1_w_ok.encode()));
-            const h1_w_bad = rpc.Handshake.init(1, 2, d_wired_120g);
-            try expectError(error.SushiTpConfigMismatch, h0_w.verifyCluster(&(h0_w.encode() ++ h1_w_bad.encode())));
-        }
-        // Also verify reading live bills_machine.wiredLimitBytes() via wired_limit_mb_override.
-        {
-            const bills_machine = @import("billing/machine.zig");
-            const saved_wired = bills_machine.wired_limit_mb_override.*;
-            defer bills_machine.wired_limit_mb_override.* = saved_wired;
-            model_mod.ModelConfig.tp_digest_env_for_test = .{};
-            bills_machine.wired_limit_mb_override.* = 0;
-            const d_live_0 = base.tpConfigDigest();
-            bills_machine.wired_limit_mb_override.* = 122_880;
-            const d_live_120g = base.tpConfigDigest();
-            try t.expectEqualSlices(u8, &d_wired_0, &d_live_0);
-            try t.expectEqualSlices(u8, &d_wired_120g, &d_live_120g);
-            try t.expect(!std.mem.eql(u8, &d_live_0, &d_live_120g));
-        }
-        model_mod.ModelConfig.tp_digest_env_for_test = .{ .wired_limit_mb = 122_880, .wired_margin_gib = 4 };
-        const d_margin_4 = base.tpConfigDigest();
-        try t.expect(!std.mem.eql(u8, &d_wired_120g, &d_margin_4));
-        model_mod.ModelConfig.tp_digest_env_for_test = .{};
-        var cfg_kv_offload = base;
-        cfg_kv_offload.kv_offload_active = true;
-        try t.expect(!std.mem.eql(u8, &d_base, &cfg_kv_offload.tpConfigDigest()));
-
-        // Cluster handshake rejects asymmetric ranks on the newly hashed fields.
-        const h0_b = rpc.Handshake.init(0, 2, d_base);
-        for ([_][16]u8{ d_bf16, d_comp, d_adapt, d_sum_off, d_p01 }) |bad| {
-            const h1_b = rpc.Handshake.init(1, 2, bad);
-            try expectError(error.SushiTpConfigMismatch, h0_b.verifyCluster(&(h0_b.encode() ++ h1_b.encode())));
-        }
+        return a;
     }
-}
+
+    pub fn zeros(self: *TestScope, shape: []const c_int, dtype: mlx.mlx_dtype) !mlx.mlx_array {
+        var out = mlx.mlx_array_new();
+        errdefer _ = mlx.mlx_array_free(out);
+        try mlx.check(mlx.mlx_zeros(&out, shape.ptr, shape.len, dtype, self.s));
+        return self.keep(out);
+    }
+
+    pub fn contiguous(self: *TestScope, a: mlx.mlx_array) !mlx.mlx_array {
+        var out = mlx.mlx_array_new();
+        errdefer _ = mlx.mlx_array_free(out);
+        try mlx.check(mlx.mlx_contiguous(&out, a, false, self.s));
+        return self.keep(out);
+    }
+};
 
 test "tp: M-27 waitRdmaSeq monotonic timeout latches TpLost, wakes parked worker, and unblocks rdma_done fence" {
     const t = std.testing;
@@ -1852,33 +1712,33 @@ test "tp: M-27 waitRdmaSeq monotonic timeout latches TpLost, wakes parked worker
         exited: std.atomic.Value(bool) = .init(false),
 
         fn run(self: *@This()) void {
-            workerLoop(&rdma_queue, &self.gpu_done, &self.rdma_done);
+            workerLoop(&shared().rdma_queue, &self.gpu_done, &self.rdma_done);
             self.exited.store(true, .release);
         }
     };
 
     var fail: jaccl.FailureState = .{};
     var pw: ParkedWorker = .{};
-    size = 2;
-    rank = 0;
-    rdma_seq = 1;
-    rdma_queue = .{
+    shared().size = 2;
+    shared().rank = 0;
+    shared().rdma_seq = 1;
+    shared().rdma_queue = .{
         .wait_timeout_ns = .init(5 * std.time.ns_per_ms),
         .cancel_state = &fail,
         .rdma_done_override = &pw.rdma_done,
     };
     // Worker starts with head == tail == 0 so it parks on park_cv, while waitRdmaSeq waits on seq 1.
-    worker_thread = try std.Thread.spawn(.{}, ParkedWorker.run, .{&pw});
-    while (rdma_queue.parked.load(.acquire) == 0) std.atomic.spinLoopHint();
+    shared().worker_thread = try std.Thread.spawn(.{}, ParkedWorker.run, .{&pw});
+    while (shared().rdma_queue.parked.load(.acquire) == 0) std.atomic.spinLoopHint();
 
     const t0 = core.nowNs();
-    try expectError(error.MetalCommand, waitRdmaSeq(&rdma_queue, 1));
+    try expectError(error.MetalCommand, waitRdmaSeq(&shared().rdma_queue, 1));
     const elapsed_ms = (core.nowNs() -| t0) / std.time.ns_per_ms;
     try t.expect(elapsed_ms >= 4 and elapsed_ms < 500);
     try t.expect(isLost());
     try t.expect(fail.isCancelled());
-    try t.expect(rdma_queue.stop.load(.acquire));
-    try t.expectEqual(@as(?anyerror, error.JacclCollectiveTimeout), rdma_queue.firstError());
+    try t.expect(shared().rdma_queue.stop.load(.acquire));
+    try t.expectEqual(@as(?anyerror, error.JacclCollectiveTimeout), shared().rdma_queue.firstError());
     // GPU fence_wait must be unblocked immediately on timeout (not left at 0 until tp.deinit()).
     try t.expectEqual(@as(u32, 1), pw.rdma_done.load(.acquire));
     // Parked worker must have been woken by cancelAndWakeQueue without waiting for tp.deinit().
@@ -1913,7 +1773,7 @@ test "tp: M-26 cancelForShutdown and deinit abort wedged worker promptly before 
         }
 
         fn runWorker(self: *@This()) void {
-            workerLoop(&rdma_queue, &self.gpu_done, &self.rdma_done);
+            workerLoop(&shared().rdma_queue, &self.gpu_done, &self.rdma_done);
         }
     };
 
@@ -1921,10 +1781,10 @@ test "tp: M-26 cancelForShutdown and deinit abort wedged worker promptly before 
     //    and join the wedged worker, advance rdma_done, and let pool waitRdmaSeq return immediately.
     {
         var ctx: WedgedCtx = .{};
-        size = 2;
-        rank = 0;
-        rdma_seq = 1;
-        rdma_queue = .{
+        shared().size = 2;
+        shared().rank = 0;
+        shared().rdma_seq = 1;
+        shared().rdma_queue = .{
             .wait_timeout_ns = .init(@intCast(jaccl.DEFAULT_COLLECTIVE_TIMEOUT_NS)),
             .deinit_drain_ns = 10 * std.time.ns_per_ms,
             .cancel_state = &ctx.fail,
@@ -1932,9 +1792,9 @@ test "tp: M-26 cancelForShutdown and deinit abort wedged worker promptly before 
             .exec_fn = WedgedCtx.exec,
             .exec_ctx = &ctx,
         };
-        rdma_queue.ring[0] = .{ .seq = 1, .fence_val = 1, .wait_gpu = true };
-        rdma_queue.head.store(1, .release);
-        worker_thread = try std.Thread.spawn(.{}, WedgedCtx.runWorker, .{&ctx});
+        shared().rdma_queue.ring[0] = .{ .seq = 1, .fence_val = 1, .wait_gpu = true };
+        shared().rdma_queue.head.store(1, .release);
+        shared().worker_thread = try std.Thread.spawn(.{}, WedgedCtx.runWorker, .{&ctx});
         while (!ctx.entered.load(.acquire)) std.atomic.spinLoopHint();
 
         const t0 = core.nowNs();
@@ -1942,25 +1802,25 @@ test "tp: M-26 cancelForShutdown and deinit abort wedged worker promptly before 
         const cancel_ms = (core.nowNs() -| t0) / std.time.ns_per_ms;
         try t.expect(cancel_ms < 500);
         try t.expect(ctx.fail.isCancelled());
-        try t.expect(worker_thread == null);
+        try t.expect(shared().worker_thread == null);
         try t.expectEqual(@as(u32, 1), ctx.rdma_done.load(.acquire));
 
         // Subsequent pool teardown calling waitRdmaSeq(1) must return immediately (0ms, not 30s).
         const wt0 = core.nowNs();
-        try expectError(error.MetalCommand, waitRdmaSeq(&rdma_queue, 1));
+        try expectError(error.MetalCommand, waitRdmaSeq(&shared().rdma_queue, 1));
         try t.expect((core.nowNs() -| wt0) / std.time.ns_per_ms < 100);
         deinit();
         try t.expect(!isLost());
-        try t.expectEqual(@as(u32, 1), size);
+        try t.expectEqual(@as(u32, 1), shared().size);
     }
 
     // 2. Direct deinit() on a wedged worker also cancels and joins promptly.
     {
         var ctx: WedgedCtx = .{};
-        size = 2;
-        rank = 0;
-        rdma_seq = 1;
-        rdma_queue = .{
+        shared().size = 2;
+        shared().rank = 0;
+        shared().rdma_seq = 1;
+        shared().rdma_queue = .{
             .wait_timeout_ns = .init(@intCast(jaccl.DEFAULT_COLLECTIVE_TIMEOUT_NS)),
             .deinit_drain_ns = 10 * std.time.ns_per_ms,
             .cancel_state = &ctx.fail,
@@ -1968,9 +1828,9 @@ test "tp: M-26 cancelForShutdown and deinit abort wedged worker promptly before 
             .exec_fn = WedgedCtx.exec,
             .exec_ctx = &ctx,
         };
-        rdma_queue.ring[0] = .{ .seq = 1, .fence_val = 1, .wait_gpu = true };
-        rdma_queue.head.store(1, .release);
-        worker_thread = try std.Thread.spawn(.{}, WedgedCtx.runWorker, .{&ctx});
+        shared().rdma_queue.ring[0] = .{ .seq = 1, .fence_val = 1, .wait_gpu = true };
+        shared().rdma_queue.head.store(1, .release);
+        shared().worker_thread = try std.Thread.spawn(.{}, WedgedCtx.runWorker, .{&ctx});
         while (!ctx.entered.load(.acquire)) std.atomic.spinLoopHint();
 
         const t0 = core.nowNs();
@@ -1979,7 +1839,7 @@ test "tp: M-26 cancelForShutdown and deinit abort wedged worker promptly before 
         try t.expect(elapsed_ms < 500);
         try t.expect(ctx.fail.isCancelled());
         try t.expect(!isLost());
-        try t.expectEqual(@as(u32, 1), size);
+        try t.expectEqual(@as(u32, 1), shared().size);
         try t.expectEqual(@as(u32, 1), ctx.rdma_done.load(.acquire));
     }
 }
@@ -2002,7 +1862,7 @@ test "tp: M-25 fence epoch rollover and 64-bit doneCached cross 2^32 without har
         }
 
         fn runWorker(self: *@This()) void {
-            workerLoop(&rdma_queue, &self.gpu_done, &self.rdma_done);
+            workerLoop(&shared().rdma_queue, &self.gpu_done, &self.rdma_done);
         }
     };
 
@@ -2012,8 +1872,8 @@ test "tp: M-25 fence epoch rollover and 64-bit doneCached cross 2^32 without har
     // seq 0x1_0000_0001 uses token 2 (hardware 32-bit fence never wraps 0xFFFF_FFFF -> 0).
     const start_seq: u64 = 0xFFFF_FFFE;
     const init_base: u64 = start_seq - 1;
-    rdma_seq = start_seq;
-    rdma_queue = .{
+    shared().rdma_seq = start_seq;
+    shared().rdma_queue = .{
         .head = .init(start_seq),
         .tail = .init(start_seq),
         .fence_epoch_base = .init(init_base),
@@ -2022,23 +1882,25 @@ test "tp: M-25 fence epoch rollover and 64-bit doneCached cross 2^32 without har
         .exec_fn = EpochCtx.exec,
         .exec_ctx = &ctx,
     };
-    worker_thread = try std.Thread.spawn(.{}, EpochCtx.runWorker, .{&ctx});
+    shared().worker_thread = try std.Thread.spawn(.{}, EpochCtx.runWorker, .{&ctx});
 
     const DummyWait = struct {
-        fn waitFn(_: *anyopaque, _: u64) core.Error!void {}
+        fn waitFn(_: *anyopaque, _: u64) @import("err_name.zig").Result(void) {
+            return .of({});
+        }
     };
     const fake_rs: pass_mod.RdmaSync = .{
         .gpu_done_buf = undefined,
         .rdma_done_buf = undefined,
         .gpu_done_ptr = &ctx.gpu_done,
         .rdma_done_ptr = &ctx.rdma_done,
-        .rdma_done_seq = &rdma_queue.tail,
-        .fence_epoch_base = &rdma_queue.fence_epoch_base,
+        .rdma_done_seq = &shared().rdma_queue.tail,
+        .fence_epoch_base = &shared().rdma_queue.fence_epoch_base,
         .fence_wait = undefined,
         .input_coherent = undefined,
         .fence_update = undefined,
         .wait_fn = DummyWait.waitFn,
-        .ctx = &rdma_queue,
+        .ctx = &shared().rdma_queue,
     };
 
     const cases = [_]struct { seq: u64, expect_tok: u32, expect_rollover: bool }{
@@ -2048,25 +1910,25 @@ test "tp: M-25 fence epoch rollover and 64-bit doneCached cross 2^32 without har
     };
 
     for (cases, 0..) |case, idx| {
-        const fence_val = try maybeRolloverFenceEpoch(&rdma_queue, case.seq, &ctx.gpu_done, &ctx.rdma_done, false);
+        const fence_val = try maybeRolloverFenceEpoch(&shared().rdma_queue, case.seq, &ctx.gpu_done, &ctx.rdma_done, false);
         try t.expectEqual(case.expect_tok, fence_val);
         try t.expectEqual(case.expect_tok, fake_rs.fenceToken(case.seq));
         if (case.expect_rollover) {
             try t.expectEqual(@as(u32, 0), ctx.gpu_done.load(.acquire));
             try t.expectEqual(@as(u32, 0), ctx.rdma_done.load(.acquire));
-            try t.expectEqual(@as(u64, 0xFFFF_FFFF), rdma_queue.fence_epoch_base.load(.acquire));
+            try t.expectEqual(@as(u64, 0xFFFF_FFFF), shared().rdma_queue.fence_epoch_base.load(.acquire));
         }
 
-        const h = rdma_queue.head.load(.monotonic);
-        rdma_queue.ring[h % queue_cap] = .{ .seq = case.seq, .fence_val = fence_val, .wait_gpu = true };
-        rdma_seq = case.seq;
-        rdma_queue.head.store(h + 1, .seq_cst);
+        const h = shared().rdma_queue.head.load(.monotonic);
+        shared().rdma_queue.ring[h % queue_cap] = .{ .seq = case.seq, .fence_val = fence_val, .wait_gpu = true };
+        shared().rdma_seq = case.seq;
+        shared().rdma_queue.head.store(h + 1, .seq_cst);
         {
             const io = std.Io.Threaded.global_single_threaded.io();
-            rdma_queue.park_mu.lockUncancelable(io);
-            rdma_queue.parked.store(0, .release);
-            rdma_queue.park_cv.signal(io);
-            rdma_queue.park_mu.unlock(io);
+            shared().rdma_queue.park_mu.lockUncancelable(io);
+            shared().rdma_queue.parked.store(0, .release);
+            shared().rdma_queue.park_cv.signal(io);
+            shared().rdma_queue.park_mu.unlock(io);
         }
 
         // Before GPU writes fence_val, worker must stay blocked (never read prematurely across rollover).
@@ -2075,7 +1937,7 @@ test "tp: M-25 fence epoch rollover and 64-bit doneCached cross 2^32 without har
         try t.expectEqual(@as(u32, @intCast(idx)), ctx.completed.load(.acquire));
 
         ctx.gpu_done.store(fence_val, .release);
-        try waitRdmaSeq(&rdma_queue, case.seq);
+        try waitRdmaSeq(&shared().rdma_queue, case.seq);
         try t.expectEqual(@as(u32, @intCast(idx + 1)), ctx.completed.load(.acquire));
         try t.expectEqual(fence_val, ctx.last_fence_val.load(.acquire));
         try t.expectEqual(fence_val, ctx.rdma_done.load(.acquire));
@@ -2111,14 +1973,14 @@ test "tp: D3-01 liveSessionMatches rejects digest, coordinator, ibv, rank, or si
     try t.expect(!liveSessionMatches(base, .{ .rank = 0, .size = 2, .digest = d1, .coord = base.coord, .ibv = null }));
 
     // deinit() must free live_coord/live_ibv with grp_alloc and zero live_digest (0B leak).
-    grp_alloc = t.allocator;
-    live_coord = try t.allocator.dupe(u8, "127.0.0.1:29500");
-    live_ibv = try t.allocator.dupe(u8, "/tmp/ibv-a.json");
-    live_digest = d1;
+    shared().grp_alloc = t.allocator;
+    shared().live_coord = try t.allocator.dupe(u8, "127.0.0.1:29500");
+    shared().live_ibv = try t.allocator.dupe(u8, "/tmp/ibv-a.json");
+    shared().live_digest = d1;
     deinit();
-    try t.expect(live_coord == null);
-    try t.expect(live_ibv == null);
-    try t.expectEqualSlices(u8, &@as([16]u8, @splat(0)), &live_digest);
+    try t.expect(shared().live_coord == null);
+    try t.expect(shared().live_ibv == null);
+    try t.expectEqualSlices(u8, &@as([16]u8, @splat(0)), &shared().live_digest);
 }
 
 test "tp: D3-02 warm abort header (arg=0) fails follower fast with TpLost and abortWarm marks lost symmetrically" {
@@ -2126,16 +1988,16 @@ test "tp: D3-02 warm abort header (arg=0) fails follower fast with TpLost and ab
     defer deinit();
 
     // 1. Dry-plan / single-rank (size == 1, planned_size == 2): abortWarm is a safe no-op.
-    size = 1;
-    rank = 0;
-    planned_size = 2;
+    shared().size = 1;
+    shared().rank = 0;
+    shared().planned_size = 2;
     abortWarm();
     try t.expect(!isLost());
-    planned_size = 1;
+    shared().planned_size = 1;
 
     // 2. Follower receiving Op.warm with arg == 1 (success) succeeds without marking lost.
-    size = 2;
-    rank = 1;
+    shared().size = 2;
+    shared().rank = 1;
     const ok_hdr = try validateFollowHeader(.{ .op = @backingInt(Op.warm), .arg = 1 });
     try t.expectEqual(@backingInt(Op.warm), ok_hdr.op);
     try t.expectEqual(@as(u32, 1), ok_hdr.arg);
@@ -2147,14 +2009,14 @@ test "tp: D3-02 warm abort header (arg=0) fails follower fast with TpLost and ab
     deinit();
 
     // 4. abortWarm on lead (rank 0) and follower (rank 1) marks link lost symmetrically.
-    size = 2;
-    rank = 0;
+    shared().size = 2;
+    shared().rank = 0;
     abortWarm();
     try t.expect(isLost());
     deinit();
 
-    size = 2;
-    rank = 1;
+    shared().size = 2;
+    shared().rank = 1;
     abortWarm();
     try t.expect(isLost());
     deinit();
@@ -2176,9 +2038,9 @@ extern "c" fn unsetenv(name: [*:0]const u8) c_int;
 
 fn expectTp1() !void {
     const t = std.testing;
-    try t.expectEqual(@as(u32, 1), size);
-    try t.expectEqual(@as(u32, 0), rank);
-    try t.expect(!configured() and !isLost() and !link_failure.isCancelled() and !leaving());
+    try t.expectEqual(@as(u32, 1), shared().size);
+    try t.expectEqual(@as(u32, 0), shared().rank);
+    try t.expect(!configured() and !isLost() and !shared().link_failure.isCancelled() and !leaving());
     try t.expectEqual(slice_plan.RankSize{ .rank = 0, .size = 1 }, try peekRankSize());
 }
 
@@ -2296,14 +2158,14 @@ test "tp: cancelLink ends a formation in flight and latches only until the rank 
     try setConfig(t.allocator, .{ .rank = 1, .world_size = 2, .coordinator = test_dead_coordinator, .ibv_devices = test_pair_mesh });
     cancelLink();
     try expectError(error.JacclCancelled, init(t.allocator));
-    try t.expect(!link_failure.isCancelled());
+    try t.expect(!shared().link_failure.isCancelled());
 
     // Left alone, a launch bring-up is still waiting for its peers when the cancel arrives.
     const again = try std.Thread.spawn(.{}, Later.run, .{});
     const launched = init(t.allocator);
     again.join();
     try expectError(error.JacclCancelled, launched);
-    try t.expect(!link_failure.isCancelled() and !leaving());
+    try t.expect(!shared().link_failure.isCancelled() and !leaving());
 }
 
 const TestListener = struct {
@@ -2314,7 +2176,7 @@ const TestListener = struct {
     fn ready(ctx: *anyopaque) void {
         const self: *TestListener = @ptrCast(@alignCast(ctx));
         self.reports += 1;
-        if (self.refuse_release) _ = jaccl.release_failures.fetchAdd(1, .monotonic);
+        if (self.refuse_release) _ = jaccl.shared().release_failures.fetchAdd(1, .monotonic);
     }
 
     fn spec(self: *TestListener, coordinator: []const u8) FormSpec {
@@ -2396,9 +2258,9 @@ test "tp: a cancel survives the teardown of the group a formation replaces, and 
     try t.expect(!leaving());
     // The rank still carries a group whose link died and whose waits were cancelled; forming again first tears
     // that down, and the cancel its own teardown left behind does not stop the new formation.
-    size = 2;
+    shared().size = 2;
     markLost();
-    link_failure.cancel();
+    shared().link_failure.cancel();
     try expectError(error.JacclCoordinatorTimeout, form(t.allocator, .{
         .rank = 1,
         .world_size = 2,
@@ -2409,7 +2271,7 @@ test "tp: a cancel survives the teardown of the group a formation replaces, and 
     try expectTp1();
 
     // A cancel asked for from outside does.
-    size = 2;
+    shared().size = 2;
     markLost();
     cancelLink();
     try t.expect(leaving());
@@ -2437,9 +2299,9 @@ const TestSlowWorker = struct {
 
     /// Leaves the rank holding a lost group whose worker takes `ms` to stop.
     fn hold(ms: u64) !void {
-        size = 2;
+        shared().size = 2;
         markLost();
-        worker_thread = try std.Thread.spawn(.{}, run, .{ms});
+        shared().worker_thread = try std.Thread.spawn(.{}, run, .{ms});
     }
 };
 
@@ -2472,11 +2334,11 @@ test "tp: tearing down the group a formation replaces spends that formation's on
 
 /// Leaves the rank holding a live group of `spec`'s shape that owns no device, socket or buffer.
 fn testSeedLiveGroup(a: std.mem.Allocator, spec: FormSpec) !void {
-    grp_alloc = a;
-    live_coord = try a.dupe(u8, spec.coordinator);
-    live_ibv = try a.dupe(u8, spec.ibv_devices);
-    live_digest = spec.config_digest;
-    grp = .{
+    shared().grp_alloc = a;
+    shared().live_coord = try a.dupe(u8, spec.coordinator);
+    shared().live_ibv = try a.dupe(u8, spec.ibv_devices);
+    shared().live_digest = spec.config_digest;
+    shared().grp = .{
         .allocator = a,
         .rank = spec.rank,
         .world_size = spec.world_size,
@@ -2487,7 +2349,7 @@ fn testSeedLiveGroup(a: std.mem.Allocator, spec: FormSpec) !void {
             .n_wires = 0,
             .ordered_rs = true,
             .side_channel = .{ .allocator = a, .rank = spec.rank, .size = spec.world_size, .sockets = &.{}, .timeout_ms = 0 },
-            .failure = &link_failure,
+            .failure = &shared().link_failure,
             .owns_failure = false,
             .conns = &.{},
             .send_buffers = &.{},
@@ -2495,9 +2357,9 @@ fn testSeedLiveGroup(a: std.mem.Allocator, spec: FormSpec) !void {
             .staging_mem = &.{},
         } },
     };
-    rank = spec.rank;
-    size = spec.world_size;
-    planned_size = spec.world_size;
+    shared().rank = spec.rank;
+    shared().size = spec.world_size;
+    shared().planned_size = spec.world_size;
 }
 
 test "tp: a group that is already live answers a live switch only inside that switch's deadline" {
@@ -2509,17 +2371,17 @@ test "tp: a group that is already live answers a live switch only inside that sw
     var pair: FormSpec = .{ .rank = 1, .world_size = 2, .coordinator = test_dead_coordinator, .ibv_devices = test_pair_mesh, .deadline_ms = 2_000 };
     try testSeedLiveGroup(t.allocator, pair);
     try form(t.allocator, pair);
-    try t.expect(grp != null and configured() and !isLost());
-    try t.expectEqual(slice_plan.RankSize{ .rank = 1, .size = 2 }, slice_plan.RankSize{ .rank = rank, .size = size });
+    try t.expect(shared().grp != null and configured() and !isLost());
+    try t.expectEqual(slice_plan.RankSize{ .rank = 1, .size = 2 }, slice_plan.RankSize{ .rank = shared().rank, .size = shared().size });
 
     // A launch bring-up keeps it too.
     try init(t.allocator);
-    try t.expect(grp != null);
+    try t.expect(shared().grp != null);
 
     // Out of time, the switch fails as a formation would, and the rank is back in TP1.
     pair.deadline_ms = 0;
     try expectError(error.JacclCoordinatorTimeout, form(t.allocator, pair));
-    try t.expect(grp == null);
+    try t.expect(shared().grp == null);
     try expectTp1();
 
     // A cancel outranks the spent deadline, as it does when the group has to be formed.
@@ -2556,32 +2418,32 @@ test "tp: a cancel is published, kept and dropped as one step" {
     // A cancel is half published: the rank is marked as leaving, the link latch is not yet set. A teardown
     // that ran now would drop the mark and leave the latch to stop the next formation.
     for ([_]*const fn () void{ &dropCancel, &dropGroupFailure }, [_]bool{ false, true }) |step, kept| {
-        cancel_mu.lockUncancelable(io);
-        cancel_asked.store(true, .seq_cst);
+        shared().cancel_mu.lockUncancelable(io);
+        shared().cancel_asked.store(true, .seq_cst);
         var other: Other = .{};
         const thread = try std.Thread.spawn(.{}, Other.run, .{ &other, step });
         const held = other.held();
-        link_failure.cancel();
-        cancel_mu.unlock(io);
+        shared().link_failure.cancel();
+        shared().cancel_mu.unlock(io);
         thread.join();
         try t.expect(held);
         try t.expectEqual(kept, leaving());
-        try t.expectEqual(kept, link_failure.isCancelled());
+        try t.expectEqual(kept, shared().link_failure.isCancelled());
     }
 
     // A teardown is dropping the last cancel: the next one waits for it and then lands whole.
     dropCancel();
-    cancel_mu.lockUncancelable(io);
+    shared().cancel_mu.lockUncancelable(io);
     var other: Other = .{};
     const thread = try std.Thread.spawn(.{}, Other.run, .{ &other, &cancelLink });
     const held = other.held();
     const early = leaving();
-    link_failure.reset();
-    cancel_asked.store(false, .seq_cst);
-    cancel_mu.unlock(io);
+    shared().link_failure.reset();
+    shared().cancel_asked.store(false, .seq_cst);
+    shared().cancel_mu.unlock(io);
     thread.join();
     try t.expect(held and !early);
-    try t.expect(leaving() and link_failure.isCancelled());
+    try t.expect(leaving() and shared().link_failure.isCancelled());
 }
 
 test "tp: AsyncSum passthrough, dryOn, pipelined 2-in-flight ordering, and abort cleanup" {
@@ -2661,22 +2523,22 @@ test "tp: AsyncSum passthrough, dryOn, pipelined 2-in-flight ordering, and abort
         }
 
         fn runWorker(self: *@This()) void {
-            workerLoop(&rdma_queue, &self.gpu_done, &self.rdma_done);
+            workerLoop(&shared().rdma_queue, &self.gpu_done, &self.rdma_done);
         }
     };
 
     var pctx: PipeCtx = .{};
-    size = 2;
-    rank = 0;
-    rdma_seq = 0;
-    rdma_sync_installed = false;
-    rdma_queue = .{
+    shared().size = 2;
+    shared().rank = 0;
+    shared().rdma_seq = 0;
+    shared().rdma_sync_installed = false;
+    shared().rdma_queue = .{
         .wait_timeout_ns = .init(5 * std.time.ns_per_s),
         .rdma_done_override = &pctx.rdma_done,
         .exec_fn = PipeCtx.exec,
         .exec_ctx = &pctx,
     };
-    worker_thread = try std.Thread.spawn(.{}, PipeCtx.runWorker, .{&pctx});
+    shared().worker_thread = try std.Thread.spawn(.{}, PipeCtx.runWorker, .{&pctx});
 
     var src_a = [_]u32{ 10, 20, 30, 40 };
     var dst_a = [_]u32{ 0, 0, 0, 0 };
@@ -2684,23 +2546,23 @@ test "tp: AsyncSum passthrough, dryOn, pipelined 2-in-flight ordering, and abort
     var dst_b = [_]u32{ 0, 0, 0, 0 };
 
     // Enqueue 2 jobs back-to-back while job 1 is gated -> proves 2 in flight simultaneously on rdma_queue.
-    rdma_queue.ring[0] = .{ .seq = 1, .fence_val = 1, .wait_gpu = true, .op = .sum, .dtype = .u32, .src_ptr = std.mem.sliceAsBytes(&src_a).ptr, .dst_ptr = std.mem.sliceAsBytes(&dst_a).ptr, .count = src_a.len };
-    rdma_seq = 1;
-    rdma_queue.head.store(1, .seq_cst);
+    shared().rdma_queue.ring[0] = .{ .seq = 1, .fence_val = 1, .wait_gpu = true, .op = .sum, .dtype = .u32, .src_ptr = std.mem.sliceAsBytes(&src_a).ptr, .dst_ptr = std.mem.sliceAsBytes(&dst_a).ptr, .count = src_a.len };
+    shared().rdma_seq = 1;
+    shared().rdma_queue.head.store(1, .seq_cst);
     {
         const io = std.Io.Threaded.global_single_threaded.io();
-        rdma_queue.park_mu.lockUncancelable(io);
-        rdma_queue.parked.store(0, .release);
-        rdma_queue.park_cv.signal(io);
-        rdma_queue.park_mu.unlock(io);
+        shared().rdma_queue.park_mu.lockUncancelable(io);
+        shared().rdma_queue.parked.store(0, .release);
+        shared().rdma_queue.park_cv.signal(io);
+        shared().rdma_queue.park_mu.unlock(io);
     }
     while (!pctx.started_1.load(.acquire)) std.atomic.spinLoopHint();
 
     // Job 2 enqueued while job 1 is actively executing!
-    rdma_queue.ring[1] = .{ .seq = 2, .fence_val = 2, .wait_gpu = true, .op = .sum, .dtype = .u32, .src_ptr = std.mem.sliceAsBytes(&src_b).ptr, .dst_ptr = std.mem.sliceAsBytes(&dst_b).ptr, .count = src_b.len };
-    rdma_seq = 2;
-    rdma_queue.head.store(2, .seq_cst);
-    try t.expectEqual(@as(u64, 0), rdma_queue.tail.load(.acquire));
+    shared().rdma_queue.ring[1] = .{ .seq = 2, .fence_val = 2, .wait_gpu = true, .op = .sum, .dtype = .u32, .src_ptr = std.mem.sliceAsBytes(&src_b).ptr, .dst_ptr = std.mem.sliceAsBytes(&dst_b).ptr, .count = src_b.len };
+    shared().rdma_seq = 2;
+    shared().rdma_queue.head.store(2, .seq_cst);
+    try t.expectEqual(@as(u64, 0), shared().rdma_queue.tail.load(.acquire));
 
     var h_a: AsyncSum = .{ .result = .{ .ctx = @ptrFromInt(0xaaa0) }, .seq = 1, .owns_result = false, .active = true };
     var h_b: AsyncSum = .{ .result = .{ .ctx = @ptrFromInt(0xbbb0) }, .seq = 2, .owns_result = false, .active = true };
@@ -2721,20 +2583,20 @@ test "tp: AsyncSum passthrough, dryOn, pipelined 2-in-flight ordering, and abort
     // 4. Abandoned AsyncSum.deinit() drains its in-flight seq cleanly without deadlocking rdma_queue.
     pctx.gpu_done.store(3, .release);
     var dst_c = [_]u32{ 0, 0, 0, 0 };
-    rdma_queue.ring[2] = .{ .seq = 3, .fence_val = 3, .wait_gpu = true, .op = .sum, .dtype = .u32, .src_ptr = std.mem.sliceAsBytes(&src_a).ptr, .dst_ptr = std.mem.sliceAsBytes(&dst_c).ptr, .count = src_a.len };
-    rdma_seq = 3;
-    rdma_queue.head.store(3, .seq_cst);
+    shared().rdma_queue.ring[2] = .{ .seq = 3, .fence_val = 3, .wait_gpu = true, .op = .sum, .dtype = .u32, .src_ptr = std.mem.sliceAsBytes(&src_a).ptr, .dst_ptr = std.mem.sliceAsBytes(&dst_c).ptr, .count = src_a.len };
+    shared().rdma_seq = 3;
+    shared().rdma_queue.head.store(3, .seq_cst);
     {
         const io = std.Io.Threaded.global_single_threaded.io();
-        rdma_queue.park_mu.lockUncancelable(io);
-        rdma_queue.parked.store(0, .release);
-        rdma_queue.park_cv.signal(io);
-        rdma_queue.park_mu.unlock(io);
+        shared().rdma_queue.park_mu.lockUncancelable(io);
+        shared().rdma_queue.parked.store(0, .release);
+        shared().rdma_queue.park_cv.signal(io);
+        shared().rdma_queue.park_mu.unlock(io);
     }
     var h_abandoned: AsyncSum = .{ .result = .{}, .seq = 3, .owns_result = false, .active = true };
     h_abandoned.deinit();
     try t.expect(!h_abandoned.active);
-    try t.expectEqual(@as(u64, 3), rdma_queue.tail.load(.acquire));
+    try t.expectEqual(@as(u64, 3), shared().rdma_queue.tail.load(.acquire));
     try t.expectEqualSlices(u32, &[_]u32{ 20, 40, 60, 80 }, &dst_c);
 
     // 5. Link loss during sumAwait returns error.TpLost and marks handle inactive.
@@ -2747,14 +2609,14 @@ test "tp: AsyncSum passthrough, dryOn, pipelined 2-in-flight ordering, and abort
     deinit();
     const pair: FormSpec = .{ .rank = 0, .world_size = 2, .coordinator = test_dead_coordinator, .ibv_devices = test_pair_mesh };
     try testSeedLiveGroup(t.allocator, pair);
-    tp_sum_off = true;
+    shared().tp_sum_off = true;
     var h_skip = try sumBegin(&dsc, sentinel);
     try t.expect(h_skip.passthrough);
     const out_skip = try sumAwait(&dsc, &h_skip);
     try t.expectEqual(sentinel.ctx, out_skip.ctx);
 
     // 7. local_forward passthrough for both sumBegin and allGatherBytes.
-    tp_sum_off = false;
+    shared().tp_sum_off = false;
     const prev_lf = setLocalForward(true);
     defer _ = setLocalForward(prev_lf);
     var h_lf = try sumBegin(&dsc, sentinel);
@@ -2802,34 +2664,34 @@ test "tp: AsyncSum passthrough, dryOn, pipelined 2-in-flight ordering, and abort
             }
 
             fn runWorker(self: *@This()) void {
-                workerLoop(&rdma_queue, &self.gpu_done, &self.rdma_done);
+                workerLoop(&shared().rdma_queue, &self.gpu_done, &self.rdma_done);
             }
         };
         var dctx: DiscardCtx = .{};
-        rdma_seq = 1;
-        rdma_queue = .{
+        shared().rdma_seq = 1;
+        shared().rdma_queue = .{
             .wait_timeout_ns = .init(5 * std.time.ns_per_s),
             .exec_fn = DiscardCtx.exec,
             .exec_ctx = &dctx,
         };
-        worker_thread = try std.Thread.spawn(.{}, DiscardCtx.runWorker, .{&dctx});
+        shared().worker_thread = try std.Thread.spawn(.{}, DiscardCtx.runWorker, .{&dctx});
 
         // Ordinary `sum` job A published onto the open pass before `sumBegin` forces commit
         // (or before an earlier flying Metal command fails in `waitFor`).
-        rdma_queue.ring[0] = .{ .seq = 1, .fence_val = 1, .wait_gpu = true };
-        rdma_queue.head.store(1, .seq_cst);
+        shared().rdma_queue.ring[0] = .{ .seq = 1, .fence_val = 1, .wait_gpu = true };
+        shared().rdma_queue.head.store(1, .seq_cst);
         {
             const io = std.Io.Threaded.global_single_threaded.io();
-            rdma_queue.park_mu.lockUncancelable(io);
-            rdma_queue.parked.store(0, .release);
-            rdma_queue.park_cv.signal(io);
-            rdma_queue.park_mu.unlock(io);
+            shared().rdma_queue.park_mu.lockUncancelable(io);
+            shared().rdma_queue.parked.store(0, .release);
+            shared().rdma_queue.park_cv.signal(io);
+            shared().rdma_queue.park_mu.unlock(io);
         }
 
         // Open pass is discarded unrun or an earlier flying pass fails in `waitFor`:
         // `discard_fn` (`discardRdmaPass`) runs BEFORE advancing completion fences, so the worker
         // drains job A with zero transport calls and latches `TpLost`.
-        discardRdmaPass(&rdma_queue, 1);
+        discardRdmaPass(&shared().rdma_queue, 1);
         dctx.gpu_done.store(1, .release);
         dctx.rdma_done.store(1, .release);
         stopWorker();
@@ -2866,36 +2728,36 @@ test "tp: maybeRolloverFenceEpoch multi-epoch rollover, waitRdmaSeq timeout, and
         deinit();
         var gpu_done: std.atomic.Value(u32) = .init(0);
         var rdma_done: std.atomic.Value(u32) = .init(0);
-        size = 2;
-        rank = 0;
-        rdma_seq = 0;
-        rdma_queue = .{ .fence_epoch_limit = 4 };
+        shared().size = 2;
+        shared().rank = 0;
+        shared().rdma_seq = 0;
+        shared().rdma_queue = .{ .fence_epoch_limit = 4 };
         for (1..10) |seq_usize| {
             const seq: u64 = seq_usize;
-            const tok = try maybeRolloverFenceEpoch(&rdma_queue, seq, &gpu_done, &rdma_done, false);
+            const tok = try maybeRolloverFenceEpoch(&shared().rdma_queue, seq, &gpu_done, &rdma_done, false);
             try t.expect(tok >= 1 and tok < 4);
             // Simulate worker completing seq and advancing hardware fences.
-            rdma_seq = seq;
+            shared().rdma_seq = seq;
             gpu_done.store(tok, .release);
             rdma_done.store(tok, .release);
-            rdma_queue.tail.store(seq, .release);
+            shared().rdma_queue.tail.store(seq, .release);
             const expected_tok: u32 = @intCast(((seq - 1) % 3) + 1);
             try t.expectEqual(expected_tok, tok);
         }
-        try t.expectEqual(@as(u64, 6), rdma_queue.fence_epoch_base.load(.acquire));
+        try t.expectEqual(@as(u64, 6), shared().rdma_queue.fence_epoch_base.load(.acquire));
     }
 
     // 2. waitRdmaSeq timeout records JacclCollectiveTimeout, cancels queue, marks lost, and returns error.MetalCommand.
     {
         deinit();
-        size = 2;
-        rank = 0;
-        rdma_seq = 1;
-        rdma_queue = .{ .wait_timeout_ns = .init(2 * std.time.ns_per_ms) };
-        try expectError(error.MetalCommand, waitRdmaSeq(&rdma_queue, 1));
+        shared().size = 2;
+        shared().rank = 0;
+        shared().rdma_seq = 1;
+        shared().rdma_queue = .{ .wait_timeout_ns = .init(2 * std.time.ns_per_ms) };
+        try expectError(error.MetalCommand, waitRdmaSeq(&shared().rdma_queue, 1));
         try t.expect(isLost());
-        try t.expect(rdma_queue.stop.load(.acquire));
-        try t.expectEqual(@as(?anyerror, error.JacclCollectiveTimeout), rdma_queue.firstError());
+        try t.expect(shared().rdma_queue.stop.load(.acquire));
+        try t.expectEqual(@as(?anyerror, error.JacclCollectiveTimeout), shared().rdma_queue.firstError());
     }
 
     // 3. collective() OOM in sc.keep drains/frees cleanly with no double free (tested under dryOn with FailingScope).
@@ -2906,8 +2768,8 @@ test "tp: maybeRolloverFenceEpoch multi-epoch rollover, waitRdmaSeq timeout, and
         const was_enabled = route.enabled;
         route.enabled = true;
         defer route.enabled = was_enabled;
-        planned_size = 2;
-        defer planned_size = 1;
+        shared().planned_size = 2;
+        defer shared().planned_size = 1;
 
         var rec = plan_api.Recorder.begin(t.allocator);
         defer rec.deinit();
@@ -2917,13 +2779,12 @@ test "tp: maybeRolloverFenceEpoch multi-epoch rollover, waitRdmaSeq timeout, and
         defer core.endRecording() catch {};
 
         const s = mlx.engine.stream();
-        const Scope = @import("dsv41/dsv41_scope.zig").Scope;
-        var real_sc = Scope.plain(t.allocator, s);
+        var real_sc = TestScope.plain(t.allocator, s);
         defer real_sc.deinit();
         const x = try real_sc.zeros(&.{ 2, 16 }, .bfloat16);
 
         const OomKeepScope = struct {
-            inner: *Scope,
+            inner: *TestScope,
             freed: usize = 0,
             pub fn contiguous(self: *@This(), a: mlx.mlx_array) !mlx.mlx_array {
                 return self.inner.contiguous(a);
@@ -2954,10 +2815,10 @@ test "tp: maybeRolloverFenceEpoch multi-epoch rollover, waitRdmaSeq timeout, and
         const dev = try metal.device();
         const gbuf = try dev.alloc(64);
         @memset(gbuf.bytes(), 0);
-        gpu_done_buf = gbuf;
+        shared().gpu_done_buf = gbuf;
         const rbuf = try dev.alloc(64);
         @memset(rbuf.bytes(), 0);
-        rdma_done_buf = rbuf;
+        shared().rdma_done_buf = rbuf;
         const fence_wait_pipe = try stock.kernel("fence_wait");
         const input_coherent_pipe = try stock.kernel("input_coherent");
         const fence_update_pipe = try stock.kernel("fence_update");
@@ -2970,35 +2831,34 @@ test "tp: maybeRolloverFenceEpoch multi-epoch rollover, waitRdmaSeq timeout, and
             }
         };
         var dctx: DrainCtx = .{};
-        size = 2;
-        rank = 0;
-        rdma_seq = 0;
-        rdma_queue = .{
+        shared().size = 2;
+        shared().rank = 0;
+        shared().rdma_seq = 0;
+        shared().rdma_queue = .{
             .wait_timeout_ns = .init(2 * std.time.ns_per_s),
             .deinit_drain_ns = 150 * std.time.ns_per_ms,
             .exec_fn = DrainCtx.exec,
             .exec_ctx = &dctx,
         };
-        worker_thread = try std.Thread.spawn(.{}, workerMain, .{});
+        shared().worker_thread = try std.Thread.spawn(.{}, workerMain, .{});
         core.setRdmaSync(.{
             .gpu_done_buf = gbuf,
             .rdma_done_buf = rbuf,
             .gpu_done_ptr = @ptrCast(@alignCast(gbuf.bytes().ptr)),
             .rdma_done_ptr = @ptrCast(@alignCast(rbuf.bytes().ptr)),
-            .rdma_done_seq = &rdma_queue.tail,
-            .fence_epoch_base = &rdma_queue.fence_epoch_base,
+            .rdma_done_seq = &shared().rdma_queue.tail,
+            .fence_epoch_base = &shared().rdma_queue.fence_epoch_base,
             .fence_wait = fence_wait_pipe,
             .input_coherent = input_coherent_pipe,
             .fence_update = fence_update_pipe,
-            .wait_fn = waitRdmaSeq,
+            .wait_fn = waitRdmaSeqCb,
             .discard_fn = discardRdmaPass,
-            .ctx = &rdma_queue,
+            .ctx = &shared().rdma_queue,
         });
-        rdma_sync_installed = true;
+        shared().rdma_sync_installed = true;
 
         const s = mlx.engine.stream();
-        const Scope = @import("dsv41/dsv41_scope.zig").Scope;
-        var sc = Scope.plain(t.allocator, s);
+        var sc = TestScope.plain(t.allocator, s);
         defer sc.deinit();
         const x = try sc.zeros(&.{ 2, 16 }, .bfloat16);
         const y = try sc.zeros(&.{ 2, 16 }, .bfloat16);
@@ -3024,10 +2884,10 @@ test "tp: maybeRolloverFenceEpoch multi-epoch rollover, waitRdmaSeq timeout, and
         const dev = try metal.device();
         const gbuf = try dev.alloc(64);
         @memset(gbuf.bytes(), 0);
-        gpu_done_buf = gbuf;
+        shared().gpu_done_buf = gbuf;
         const rbuf = try dev.alloc(64);
         @memset(rbuf.bytes(), 0);
-        rdma_done_buf = rbuf;
+        shared().rdma_done_buf = rbuf;
         const fence_wait_pipe = try stock.kernel("fence_wait");
         const input_coherent_pipe = try stock.kernel("input_coherent");
         const fence_update_pipe = try stock.kernel("fence_update");
@@ -3046,35 +2906,34 @@ test "tp: maybeRolloverFenceEpoch multi-epoch rollover, waitRdmaSeq timeout, and
             }
         };
         var sctx: StallCtx = .{};
-        size = 2;
-        rank = 0;
-        rdma_seq = 0;
-        rdma_queue = .{
+        shared().size = 2;
+        shared().rank = 0;
+        shared().rdma_seq = 0;
+        shared().rdma_queue = .{
             .wait_timeout_ns = .init(2 * std.time.ns_per_s),
             .deinit_drain_ns = 10 * std.time.ns_per_ms,
             .exec_fn = StallCtx.exec,
             .exec_ctx = &sctx,
         };
-        worker_thread = try std.Thread.spawn(.{}, workerMain, .{});
+        shared().worker_thread = try std.Thread.spawn(.{}, workerMain, .{});
         core.setRdmaSync(.{
             .gpu_done_buf = gbuf,
             .rdma_done_buf = rbuf,
             .gpu_done_ptr = @ptrCast(@alignCast(gbuf.bytes().ptr)),
             .rdma_done_ptr = @ptrCast(@alignCast(rbuf.bytes().ptr)),
-            .rdma_done_seq = &rdma_queue.tail,
-            .fence_epoch_base = &rdma_queue.fence_epoch_base,
+            .rdma_done_seq = &shared().rdma_queue.tail,
+            .fence_epoch_base = &shared().rdma_queue.fence_epoch_base,
             .fence_wait = fence_wait_pipe,
             .input_coherent = input_coherent_pipe,
             .fence_update = fence_update_pipe,
-            .wait_fn = waitRdmaSeq,
+            .wait_fn = waitRdmaSeqCb,
             .discard_fn = discardRdmaPass,
-            .ctx = &rdma_queue,
+            .ctx = &shared().rdma_queue,
         });
-        rdma_sync_installed = true;
+        shared().rdma_sync_installed = true;
 
         const s = mlx.engine.stream();
-        const Scope = @import("dsv41/dsv41_scope.zig").Scope;
-        var sc = Scope.plain(t.allocator, s);
+        var sc = TestScope.plain(t.allocator, s);
         defer sc.deinit();
         const x = try sc.zeros(&.{ 2, 16 }, .bfloat16);
         const y = try sc.zeros(&.{ 2, 16 }, .bfloat16);
@@ -3095,8 +2954,8 @@ test "tp: maybeRolloverFenceEpoch multi-epoch rollover, waitRdmaSeq timeout, and
         markLost();
         takeDown();
         try t.expect(core.idle());
-        try t.expectEqual(@as(?metal.Buffer, null), gpu_done_buf);
-        try t.expectEqual(@as(?metal.Buffer, null), rdma_done_buf);
+        try t.expectEqual(@as(?metal.Buffer, null), shared().gpu_done_buf);
+        try t.expectEqual(@as(?metal.Buffer, null), shared().rdma_done_buf);
         // Subsequent GPU work must run cleanly without fault after teardown.
         const check_z = try @import("tensor/ops.zig").binary(.add, t_src, t_src);
         defer core.release(check_z);
@@ -3163,63 +3022,63 @@ test "tp: workerLoop early ReadySignal wakeup, idempotent fallback fire, and err
         }
 
         fn runWorker(self: *@This()) void {
-            workerLoop(&rdma_queue, &self.gpu_done, &self.rdma_done);
+            workerLoop(&shared().rdma_queue, &self.gpu_done, &self.rdma_done);
         }
     };
 
     var ctx: SigCtx = .{};
-    size = 2;
-    rank = 0;
-    rdma_seq = 4;
-    rdma_queue = .{
+    shared().size = 2;
+    shared().rank = 0;
+    shared().rdma_seq = 4;
+    shared().rdma_queue = .{
         .wait_timeout_ns = .init(500 * std.time.ns_per_ms),
         .rdma_done_override = &ctx.rdma_done,
         .exec_fn = SigCtx.exec,
         .exec_ctx = &ctx,
     };
-    rdma_queue.ring[0] = .{ .seq = 1, .fence_val = 1, .wait_gpu = true };
-    rdma_queue.ring[1] = .{ .seq = 2, .fence_val = 2, .wait_gpu = true };
-    rdma_queue.ring[2] = .{ .seq = 3, .fence_val = 3, .wait_gpu = true };
-    rdma_queue.ring[3] = .{ .seq = 4, .fence_val = 4, .wait_gpu = true };
-    rdma_queue.head.store(1, .release);
+    shared().rdma_queue.ring[0] = .{ .seq = 1, .fence_val = 1, .wait_gpu = true };
+    shared().rdma_queue.ring[1] = .{ .seq = 2, .fence_val = 2, .wait_gpu = true };
+    shared().rdma_queue.ring[2] = .{ .seq = 3, .fence_val = 3, .wait_gpu = true };
+    shared().rdma_queue.ring[3] = .{ .seq = 4, .fence_val = 4, .wait_gpu = true };
+    shared().rdma_queue.head.store(1, .release);
 
-    worker_thread = try std.Thread.spawn(.{}, SigCtx.runWorker, .{&ctx});
+    shared().worker_thread = try std.Thread.spawn(.{}, SigCtx.runWorker, .{&ctx});
 
     const wake = struct {
         fn signal() void {
             const io = std.Io.Threaded.global_single_threaded.io();
-            rdma_queue.park_mu.lockUncancelable(io);
-            rdma_queue.parked.store(0, .release);
-            rdma_queue.park_cv.signal(io);
-            rdma_queue.park_mu.unlock(io);
+            shared().rdma_queue.park_mu.lockUncancelable(io);
+            shared().rdma_queue.parked.store(0, .release);
+            shared().rdma_queue.park_cv.signal(io);
+            shared().rdma_queue.park_mu.unlock(io);
         }
     };
 
     // 1. Job 1 fires ReadySignal early: rdma_done advances to 1 while q.tail is still 0.
     while (ctx.rdma_done.load(.acquire) < 1) std.atomic.spinLoopHint();
-    try t.expectEqual(@as(u64, 0), rdma_queue.tail.load(.acquire));
+    try t.expectEqual(@as(u64, 0), shared().rdma_queue.tail.load(.acquire));
     // Release simulated postRecvBytes; workerLoop's fallback ready.fire() is idempotent and advances tail.
     ctx.release_early_job.store(true, .release);
-    while (rdma_queue.tail.load(.acquire) < 1) std.atomic.spinLoopHint();
+    while (shared().rdma_queue.tail.load(.acquire) < 1) std.atomic.spinLoopHint();
     try t.expectEqual(@as(u32, 1), ctx.rdma_done.load(.acquire));
 
     // 2. Job 2 does not call ready.fire(); workerLoop's fallback fire advances rdma_done to 2.
-    rdma_queue.head.store(2, .seq_cst);
+    shared().rdma_queue.head.store(2, .seq_cst);
     wake.signal();
-    while (rdma_queue.tail.load(.acquire) < 2) std.atomic.spinLoopHint();
+    while (shared().rdma_queue.tail.load(.acquire) < 2) std.atomic.spinLoopHint();
     try t.expectEqual(@as(u32, 2), ctx.rdma_done.load(.acquire));
     try t.expect(!isLost());
 
     // 3. Job 3 fires early then returns error; Job 4 is skipped (err_seq != 0) yet fallback-fired.
-    rdma_queue.head.store(4, .seq_cst);
+    shared().rdma_queue.head.store(4, .seq_cst);
     wake.signal();
-    while (rdma_queue.tail.load(.acquire) < 4) std.atomic.spinLoopHint();
+    while (shared().rdma_queue.tail.load(.acquire) < 4) std.atomic.spinLoopHint();
     try t.expectEqual(@as(u32, 4), ctx.rdma_done.load(.acquire));
     try t.expectEqual(@as(u32, 3), ctx.calls.load(.acquire));
-    try t.expectEqual(@as(u64, 3), rdma_queue.err_seq.load(.acquire));
-    try t.expectEqual(@as(?anyerror, error.JacclPostRecvFailed), rdma_queue.firstError());
+    try t.expectEqual(@as(u64, 3), shared().rdma_queue.err_seq.load(.acquire));
+    try t.expectEqual(@as(?anyerror, error.JacclPostRecvFailed), shared().rdma_queue.firstError());
     try t.expect(isLost());
-    try expectError(error.MetalCommand, waitRdmaSeq(&rdma_queue, 3));
+    try expectError(error.MetalCommand, waitRdmaSeq(&shared().rdma_queue, 3));
 }
 
 test "tp: workerLoop keeps FIFO order across mixed staged (wait_gpu) and host_synced (no wait_gpu) jobs" {
@@ -3239,7 +3098,7 @@ test "tp: workerLoop keeps FIFO order across mixed staged (wait_gpu) and host_sy
         }
 
         fn runWorker(self: *@This()) void {
-            workerLoop(&rdma_queue, &self.gpu_done, &self.rdma_done);
+            workerLoop(&shared().rdma_queue, &self.gpu_done, &self.rdma_done);
         }
 
         fn nap() void {
@@ -3249,10 +3108,10 @@ test "tp: workerLoop keeps FIFO order across mixed staged (wait_gpu) and host_sy
     };
 
     var ctx: MixCtx = .{};
-    size = 2;
-    rank = 0;
-    rdma_seq = 3;
-    rdma_queue = .{
+    shared().size = 2;
+    shared().rank = 0;
+    shared().rdma_seq = 3;
+    shared().rdma_queue = .{
         .wait_timeout_ns = .init(5 * std.time.ns_per_s),
         .rdma_done_override = &ctx.rdma_done,
         .exec_fn = MixCtx.exec,
@@ -3260,20 +3119,20 @@ test "tp: workerLoop keeps FIFO order across mixed staged (wait_gpu) and host_sy
     };
     // Job 1 and 3 are staged (the worker waits for `gpu_done >= fence_val`); job 2 is `host_synced`
     // (its source was synchronized on the host, so the worker must not wait for its GPU fence).
-    rdma_queue.ring[0] = .{ .seq = 1, .fence_val = 1, .wait_gpu = true };
-    rdma_queue.ring[1] = .{ .seq = 2, .fence_val = 2, .wait_gpu = false };
-    rdma_queue.ring[2] = .{ .seq = 3, .fence_val = 3, .wait_gpu = true };
-    rdma_queue.head.store(3, .release);
-    worker_thread = try std.Thread.spawn(.{}, MixCtx.runWorker, .{&ctx});
+    shared().rdma_queue.ring[0] = .{ .seq = 1, .fence_val = 1, .wait_gpu = true };
+    shared().rdma_queue.ring[1] = .{ .seq = 2, .fence_val = 2, .wait_gpu = false };
+    shared().rdma_queue.ring[2] = .{ .seq = 3, .fence_val = 3, .wait_gpu = true };
+    shared().rdma_queue.head.store(3, .release);
+    shared().worker_thread = try std.Thread.spawn(.{}, MixCtx.runWorker, .{&ctx});
 
     // 1. Job 1 gates the queue: the un-gated job 2 behind it must not overtake it.
     MixCtx.nap();
     try t.expectEqual(@as(usize, 0), ctx.calls.load(.acquire));
-    try t.expectEqual(@as(u64, 0), rdma_queue.tail.load(.acquire));
+    try t.expectEqual(@as(u64, 0), shared().rdma_queue.tail.load(.acquire));
 
     // 2. GPU reaches job 1's fence: job 1 runs, then host_synced job 2 runs without `gpu_done >= 2`.
     ctx.gpu_done.store(1, .release);
-    while (rdma_queue.tail.load(.acquire) < 2) std.atomic.spinLoopHint();
+    while (shared().rdma_queue.tail.load(.acquire) < 2) std.atomic.spinLoopHint();
     try t.expectEqual(@as(u64, 1), ctx.order[0].load(.acquire));
     try t.expectEqual(@as(u64, 2), ctx.order[1].load(.acquire));
     try t.expectEqual(@as(u32, 2), ctx.rdma_done.load(.acquire));
@@ -3281,155 +3140,12 @@ test "tp: workerLoop keeps FIFO order across mixed staged (wait_gpu) and host_sy
     // 3. Staged job 3 still waits for its own GPU fence.
     MixCtx.nap();
     try t.expectEqual(@as(usize, 2), ctx.calls.load(.acquire));
-    try t.expectEqual(@as(u64, 2), rdma_queue.tail.load(.acquire));
+    try t.expectEqual(@as(u64, 2), shared().rdma_queue.tail.load(.acquire));
     ctx.gpu_done.store(3, .release);
-    while (rdma_queue.tail.load(.acquire) < 3) std.atomic.spinLoopHint();
+    while (shared().rdma_queue.tail.load(.acquire) < 3) std.atomic.spinLoopHint();
     try t.expectEqual(@as(u64, 3), ctx.order[2].load(.acquire));
     try t.expectEqual(@as(u32, 3), ctx.rdma_done.load(.acquire));
     try t.expect(!isLost());
-}
-
-test "splithunt2: tpConfigDigest hashes --loop config so asymmetric looped ranks fail at handshake" {
-    const t = std.testing;
-    const model_mod = @import("model.zig");
-    const saved_ov = model_mod.ModelConfig.tp_digest_env_for_test;
-    defer model_mod.ModelConfig.tp_digest_env_for_test = saved_ov;
-    model_mod.ModelConfig.tp_digest_env_for_test = .{};
-
-    var base = model_mod.ModelConfig{ .model_type = "deepseek_v41", .num_hidden_layers = 40, .hidden_size = 5120 };
-    base.dsv41 = .{ .layers = 40, .n_mtp = 2 };
-    const d_plain = base.tpConfigDigest();
-
-    var looped = base;
-    looped.loop.active = true;
-    looped.loop.depth = 3;
-    looped.loop.core_start = 4;
-    looped.loop.core_end = 36;
-    const d_loop3 = looped.tpConfigDigest();
-
-    var looped2 = looped;
-    looped2.loop.depth = 2;
-    const d_loop2 = looped2.tpConfigDigest();
-
-    var looped_span = looped;
-    looped_span.loop.core_end = 32;
-    const d_span = looped_span.tpConfigDigest();
-
-    var looped_digest = looped;
-    looped_digest.loop.digest = 0x1234_5678_9abc_def0;
-    const d_digest = looped_digest.tpConfigDigest();
-
-    try t.expect(!std.mem.eql(u8, &d_plain, &d_loop3));
-    try t.expect(!std.mem.eql(u8, &d_loop3, &d_loop2));
-    try t.expect(!std.mem.eql(u8, &d_loop3, &d_span));
-    try t.expect(!std.mem.eql(u8, &d_loop3, &d_digest));
-    const h0 = rpc.Handshake.init(0, 2, d_plain);
-    const h1 = rpc.Handshake.init(1, 2, d_loop3);
-    try expectError(error.SushiTpConfigMismatch, h0.verifyCluster(&(h0.encode() ++ h1.encode())));
-}
-
-test "splithunt3: tpConfigDigest distinguishes EXL3 quant rate/codebook/trunk rate, quant_group_size/mode, and SUSHI_LOOP_RING_WINDOW" {
-    const t = std.testing;
-    const model_mod = @import("model.zig");
-    const saved_ov = model_mod.ModelConfig.tp_digest_env_for_test;
-    defer model_mod.ModelConfig.tp_digest_env_for_test = saved_ov;
-    model_mod.ModelConfig.tp_digest_env_for_test = .{};
-
-    var base = model_mod.ModelConfig{
-        .model_type = "deepseek_v41",
-        .num_hidden_layers = 40,
-        .hidden_size = 5120,
-        .quant_bits = 4,
-        .quant_group_size = 64,
-        .quant_mode = .affine,
-        .expert_layout = .exl3_k4,
-        .expert_quant_rate = .{ .n = 40 }, // 2.5-bit EXL3
-        .expert_quant_codebook = .pair1,
-        .trunk_quant_rate = .{ .n = 64 }, // 4.0-bit trunk
-    };
-    base.dsv41 = .{ .layers = 40, .n_mtp = 2 };
-    const d_base = base.tpConfigDigest();
-
-    // 1. Different EXL3 routed-expert bitrate (2.5-bit vs 4.0-bit pack of same model).
-    var diff_rate = base;
-    diff_rate.expert_quant_rate = .{ .n = 64 };
-    try t.expect(!std.mem.eql(u8, &d_base, &diff_rate.tpConfigDigest()));
-
-    // 2. Different EXL3 codebook (pair1 vs spec1).
-    var diff_cb = base;
-    diff_cb.expert_quant_codebook = .spec1;
-    try t.expect(!std.mem.eql(u8, &d_base, &diff_cb.tpConfigDigest()));
-
-    // 3. Different EXL3 trunk quant rate (4.0-bit vs 3.0-bit).
-    var diff_trunk = base;
-    diff_trunk.trunk_quant_rate = .{ .n = 48 };
-    try t.expect(!std.mem.eql(u8, &d_base, &diff_trunk.tpConfigDigest()));
-
-    // 4. Different affine quant_group_size (64 vs 128) or quant_mode (.affine vs .mxfp4).
-    var diff_gs = base;
-    diff_gs.quant_group_size = 128;
-    try t.expect(!std.mem.eql(u8, &d_base, &diff_gs.tpConfigDigest()));
-
-    var diff_mode = base;
-    diff_mode.quant_mode = .mxfp4;
-    try t.expect(!std.mem.eql(u8, &d_base, &diff_mode.tpConfigDigest()));
-
-    // 5. Asymmetric SUSHI_LOOP_RING_WINDOW when --loop is active.
-    const c_env = struct {
-        extern "c" fn setenv(name: [*:0]const u8, value: [*:0]const u8, overwrite: c_int) c_int;
-        extern "c" fn unsetenv(name: [*:0]const u8) c_int;
-    };
-    var looped = base;
-    looped.loop.active = true;
-    looped.loop.depth = 3;
-    looped.loop.core_start = 4;
-    looped.loop.core_end = 36;
-    _ = c_env.unsetenv("SUSHI_LOOP_RING_WINDOW");
-    defer _ = c_env.unsetenv("SUSHI_LOOP_RING_WINDOW");
-    const d_loop_full = looped.tpConfigDigest();
-    try t.expectEqual(@as(c_int, 0), c_env.setenv("SUSHI_LOOP_RING_WINDOW", "12", 1));
-    const d_loop_win12 = looped.tpConfigDigest();
-    try t.expect(!std.mem.eql(u8, &d_loop_full, &d_loop_win12));
-}
-
-test "splithunt3-siblings: tpConfigDigest distinguishes expert_quant_window and quant_overrides_hash and ignores SUSHI_LOOP_RING_WINDOW when loop inactive" {
-    const t = std.testing;
-    const model_mod = @import("model.zig");
-    const saved_ov = model_mod.ModelConfig.tp_digest_env_for_test;
-    defer model_mod.ModelConfig.tp_digest_env_for_test = saved_ov;
-    model_mod.ModelConfig.tp_digest_env_for_test = .{};
-
-    var base = model_mod.ModelConfig{
-        .model_type = "deepseek_v41",
-        .num_hidden_layers = 40,
-        .hidden_size = 5120,
-        .quant_bits = 4,
-        .quant_group_size = 64,
-        .quant_mode = .affine,
-        .expert_layout = .exl3_k4,
-        .expert_quant_window = .w16,
-        .quant_overrides_hash = 0x1111,
-    };
-    const d_base = base.tpConfigDigest();
-
-    var diff_win = base;
-    diff_win.expert_quant_window = .w12;
-    try t.expect(!std.mem.eql(u8, &d_base, &diff_win.tpConfigDigest()));
-
-    var diff_ov = base;
-    diff_ov.quant_overrides_hash = 0x2222;
-    try t.expect(!std.mem.eql(u8, &d_base, &diff_ov.tpConfigDigest()));
-
-    // When loop is inactive, SUSHI_LOOP_RING_WINDOW must not alter the digest.
-    const c_env = struct {
-        extern "c" fn setenv(name: [*:0]const u8, value: [*:0]const u8, overwrite: c_int) c_int;
-        extern "c" fn unsetenv(name: [*:0]const u8) c_int;
-    };
-    _ = c_env.unsetenv("SUSHI_LOOP_RING_WINDOW");
-    defer _ = c_env.unsetenv("SUSHI_LOOP_RING_WINDOW");
-    const d_unlooped_off = base.tpConfigDigest();
-    try t.expectEqual(@as(c_int, 0), c_env.setenv("SUSHI_LOOP_RING_WINDOW", "12", 1));
-    try t.expectEqualSlices(u8, &d_unlooped_off, &base.tpConfigDigest());
 }
 
 test "tp: coherent RDMA staging slot covers 192-row DSv4.1 BF16 hidden state without host_synced drain" {
@@ -3446,43 +3162,43 @@ test "tp: failTransport and recordQueueError latch first underlying error and lo
     defer deinit();
 
     // Non-transport errors pass through untouched without latching loss or logging.
-    size = 2;
-    rank = 0;
+    shared().size = 2;
+    shared().rank = 0;
     try t.expectEqual(error.OutOfMemory, failTransport(error.OutOfMemory));
     try t.expect(!isLost());
     try t.expectEqual(@as(?anyerror, null), firstLostError());
-    try t.expectEqual(@as(u32, 0), lost_log_count.load(.acquire));
+    try t.expectEqual(@as(u32, 0), shared().lost_log_count.load(.acquire));
 
     // First transport error wins and logs exactly once across subsequent transport/queue failures.
     try t.expectEqual(error.TpLost, failTransportAt(error.JacclQpErrorState, "lead"));
     try t.expect(isLost());
     try t.expectEqual(@as(?anyerror, error.JacclQpErrorState), firstLostError());
     try t.expectEqualStrings("JacclQpErrorState", firstLostErrorName().?);
-    try t.expectEqual(@as(u32, 1), lost_log_count.load(.acquire));
+    try t.expectEqual(@as(u32, 1), shared().lost_log_count.load(.acquire));
 
     try t.expectEqual(error.TpLost, failTransport(error.JacclCollectiveTimeout));
-    recordQueueError(&rdma_queue, 1, error.JacclTcpClosed);
+    recordQueueError(&shared().rdma_queue, 1, error.JacclTcpClosed);
     markLost();
     try t.expectEqual(@as(?anyerror, error.JacclQpErrorState), firstLostError());
-    try t.expectEqual(@as(u32, 1), lost_log_count.load(.acquire));
+    try t.expectEqual(@as(u32, 1), shared().lost_log_count.load(.acquire));
 
     // deinit() clears latched root error and log guard cleanly.
     deinit();
     try t.expect(!isLost());
     try t.expectEqual(@as(?anyerror, null), firstLostError());
     try t.expectEqual(@as(?[]const u8, null), firstLostErrorName());
-    try t.expectEqual(@as(u32, 0), lost_log_count.load(.acquire));
+    try t.expectEqual(@as(u32, 0), shared().lost_log_count.load(.acquire));
 
     // Queue-recorded error surfaces through firstLostError() and logs once on markLost().
-    size = 2;
-    rank = 1;
-    recordQueueError(&rdma_queue, 7, error.JacclPostSendFailed);
+    shared().size = 2;
+    shared().rank = 1;
+    recordQueueError(&shared().rdma_queue, 7, error.JacclPostSendFailed);
     try t.expect(isLost());
     try t.expectEqual(@as(?anyerror, error.JacclPostSendFailed), firstLostError());
     markLost();
     markLostWith(error.JacclPollFailed, "worker_all_sum");
     try t.expectEqual(@as(?anyerror, error.JacclPostSendFailed), firstLostError());
-    try t.expectEqual(@as(u32, 1), lost_log_count.load(.acquire));
+    try t.expectEqual(@as(u32, 1), shared().lost_log_count.load(.acquire));
 }
 
 test "tp: on_lost_hook invokes on live TP loss only and resets cleanly" {
@@ -3499,18 +3215,57 @@ test "tp: on_lost_hook invokes on live TP loss only and resets cleanly" {
     defer deinit();
 
     // TP1 (size == 1): markLostWith does not latch lost_flag/firstLostError or invoke on_lost_hook.
-    size = 1;
-    rank = 0;
+    shared().size = 1;
+    shared().rank = 0;
     markLostWith(error.JacclTcpClosed, "tp1_noop");
     try t.expectEqual(@as(u32, 0), Counter.calls.load(.acquire));
-    try t.expect(!lost_flag.load(.acquire));
+    try t.expect(!shared().lost_flag.load(.acquire));
     try t.expectEqual(@as(?anyerror, null), firstLostError());
 
     // Transitioning to size = 2 must not inherit stale lost state from a TP1 markLost call.
-    size = 2;
-    rank = 0;
+    shared().size = 2;
+    shared().rank = 0;
     try t.expect(!isLost());
     try t.expectEqual(error.TpLost, failTransportAt(error.JacclTcpClosed, "follow"));
     try t.expectEqual(@as(u32, 1), Counter.calls.load(.acquire));
     try t.expectEqual(@as(?anyerror, error.JacclTcpClosed), firstLostError());
+}
+
+test "tp: ErrorNameLatch.get and reset wait for in-flight state==1 writer without degrading or racing" {
+    const t = std.testing;
+    var latch: ErrorNameLatch = .{};
+
+    // 1. Reader calling get() while writer holds state == 1 spins until state == 2 and sees exact name.
+    latch.state.store(1, .release);
+    const w1 = try std.Thread.spawn(.{}, struct {
+        fn run(l: *ErrorNameLatch) void {
+            std.Io.sleep(std.Io.Threaded.global_single_threaded.io(), .fromMilliseconds(2), .awake) catch {};
+            const msg = "JacclCollectiveTimeout";
+            @memcpy(l.buf[0..msg.len], msg);
+            l.len = msg.len;
+            l.state.store(2, .release);
+        }
+    }.run, .{&latch});
+    const got = latch.get();
+    w1.join();
+    try t.expect(got != null);
+    try t.expectEqualStrings("JacclCollectiveTimeout", got.?);
+
+    // 2. reset() while writer holds state == 1 waits for writer to publish state == 2, then clears to 0.
+    latch.reset();
+    try t.expectEqual(@as(?[]const u8, null), latch.get());
+    latch.state.store(1, .release);
+    const w2 = try std.Thread.spawn(.{}, struct {
+        fn run(l: *ErrorNameLatch) void {
+            std.Io.sleep(std.Io.Threaded.global_single_threaded.io(), .fromMilliseconds(2), .awake) catch {};
+            const msg = "JacclPeerFailed";
+            @memcpy(l.buf[0..msg.len], msg);
+            l.len = msg.len;
+            l.state.store(2, .release);
+        }
+    }.run, .{&latch});
+    latch.reset();
+    w2.join();
+    try t.expectEqual(@as(u8, 0), latch.state.load(.acquire));
+    try t.expectEqual(@as(?[]const u8, null), latch.get());
 }

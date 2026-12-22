@@ -5,10 +5,20 @@
 pub const mlx = @import("mlx.zig");
 pub const log = @import("log.zig");
 pub const io_util = @import("io_util.zig");
+pub const engine_backend = @import("engine_backend.zig");
+pub const engram_backend = @import("engram_backend.zig");
+pub const media_backend = @import("media_backend.zig");
+pub const arch_registry_test = @import("arch/registry.zig");
 
 const registry = @import("arch/registry.zig");
 
 comptime {
+    @import("engine_digest_root.zig").exportAlways("");
+    if (@import("unit_split.zig").call_metallib_extern)
+        _ = &@import("sushi_device").state_cell.keep
+    else
+        @import("metallib_resolve_root.zig").exportAlways();
+    @import("arch/registry.zig").exportAlways();
     _ = @import("test_rest.zig");
     _ = @import("test_note.zig");
 }
@@ -31,7 +41,6 @@ test {
     _ = @import("prefix_vfs_tensors_test.zig");
     _ = @import("safetensors.zig");
     if (comptime @hasField(registry.Tag, "dsv41")) { _ = @import("dsv41/dsv41_prefix_cache_test.zig"); } // arch:dsv41
-    if (comptime @hasField(registry.Tag, "glm5")) { _ = @import("glm5/glm5_prefix_cache_test.zig"); } // arch:glm5
     if (comptime @hasField(registry.Tag, "qwen4")) { _ = @import("qwen4/qwen4_disk_qsa.zig"); } // arch:qwen4
     if (comptime @hasField(registry.Tag, "qwen4")) { _ = @import("qwen4/qwen4_prefix_cache_test.zig"); } // arch:qwen4
 }

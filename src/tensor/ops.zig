@@ -6,6 +6,8 @@ const metal = @import("../metal.zig");
 const core = @import("core.zig");
 const stock_reduce = @import("reduce.zig");
 const stock = @import("stock.zig");
+const unit_split = @import("../unit_split.zig");
+const cooler_call = @import("../cooler_call.zig");
 const spec = @import("metallib_spec.zig");
 
 const Tensor = core.Tensor;
@@ -103,6 +105,7 @@ fn viewStrides(t: *const Tensor, shape: []const c_int) ?[max_dims]usize {
 }
 
 pub fn transpose(t: *Tensor, axes: []const c_int) Error!*Tensor {
+    if (comptime unit_split.call_cooler_extern) return cooler_call.call("ops_transpose", .{ t, axes });
     if (axes.len != t.ndim) return error.TensorShape;
     const v = try core.share(t);
     errdefer core.release(v);
@@ -121,6 +124,7 @@ pub fn transpose(t: *Tensor, axes: []const c_int) Error!*Tensor {
 /// MLX's slice: per axis `start`, `stop` (a negative index counts from the end, both clamp to the axis) and a
 /// positive step.
 pub fn slice(t: *Tensor, start: []const c_int, stop: []const c_int, step: []const c_int) Error!*Tensor {
+    if (comptime unit_split.call_cooler_extern) return cooler_call.call("ops_slice", .{ t, start, stop, step });
     if (start.len != t.ndim or stop.len != t.ndim or step.len != t.ndim) return error.TensorShape;
     const v = try core.share(t);
     errdefer core.release(v);
@@ -185,6 +189,7 @@ pub fn expandDims(t: *Tensor, axis_in: c_int) Error!*Tensor {
 
 /// A view at `shape` whose broadcast axes repeat the one element they have (stride 0).
 pub fn broadcastTo(t: *Tensor, shape: []const c_int) Error!*Tensor {
+    if (comptime unit_split.call_cooler_extern) return cooler_call.call("ops_broadcastTo", .{ t, shape });
     if (shape.len > max_dims or shape.len < t.ndim) return error.TensorShape;
     const v = try core.share(t);
     errdefer core.release(v);
@@ -228,6 +233,7 @@ pub fn astype(t: *Tensor, dtype: Dtype) Error!*Tensor {
 
 /// The same bytes read as another dtype (`mlx_view`): the last axis takes up the change in item size.
 pub fn reinterpret(t: *Tensor, dtype: Dtype) Error!*Tensor {
+    if (comptime unit_split.call_cooler_extern) return cooler_call.call("ops_reinterpret", .{ t, dtype });
     const from = core.itemSize(t.dtype);
     const to = core.itemSize(dtype);
     if (t.ndim == 0 and from != to) return error.TensorShape;
@@ -518,6 +524,7 @@ fn exprInputs(comptime expr: []const u8) usize {
 /// Before the seal: the contiguous copy and every concatenate part count at each dtype a model's state holds. A restore
 /// that rolls a live state back copies whole tensors, and a sampled draft joins rows of a dtype no warm width reaches.
 pub fn makeCopiesAhead() Error!void {
+    if (comptime unit_split.call_cooler_extern) return cooler_call.call("ops_makeCopiesAhead", .{});
     inline for (.{ Dtype.bfloat16, Dtype.float16, Dtype.float32, Dtype.int32, Dtype.uint32, Dtype.uint8 }) |d| {
         _ = try elemKernel("copy", .{ .flat = 0 }, &.{d}, d);
         _ = try copyIntoKernel(d, d);
@@ -593,6 +600,7 @@ pub fn contiguousCopy(t: *Tensor) Error!*Tensor {
 }
 
 pub fn contiguous(t: *Tensor) Error!*Tensor {
+    if (comptime unit_split.call_cooler_extern) return cooler_call.call("ops_contiguous", .{t});
     return if (t.rowContiguous()) core.share(t) else contiguousCopy(t);
 }
 
@@ -669,7 +677,7 @@ pub fn binary(comptime op: Binary, a: *Tensor, b: *Tensor) Error!*Tensor {
     return elementwise("bin_" ++ @tagName(op), 2, &.{ a, b }, if (compare) .bool_ else a.dtype, shape);
 }
 
-pub const Unary = enum { exp, log, abs, sigmoid, sqrt, rsqrt, square, floor, negative, erf, tanh, cos, sin, log1p, sign };
+pub const Unary = enum { exp, log, abs, sigmoid, sqrt, rsqrt, square, floor, negative, erf, tanh, cos, sin, log1p, sign, round };
 
 pub fn unary(comptime op: Unary, a: *Tensor) Error!*Tensor {
     if (op == .log and a.dtype != .float32 and a.dtype != .float16 and a.dtype != .bfloat16) return core.refusing("log of a non-float here: the seam casts it first", error.TensorDtype);
@@ -1016,6 +1024,7 @@ fn takeKernel(dtype: Dtype, index: Dtype, wide: bool) Error!metal.Pipeline {
 
 /// `t[indices]` along `axis`: the result has `indices`' shape in that axis's place.
 pub fn take(t: *Tensor, indices: *Tensor, axis_in: c_int) Error!*Tensor {
+    if (comptime unit_split.call_cooler_extern) return cooler_call.call("ops_take", .{ t, indices, axis_in });
     const axis = try core.resolveAxis(axis_in, t.ndim);
     switch (indices.dtype) {
         .uint8, .uint16, .uint32, .uint64, .int8, .int16, .int32, .int64 => {},
@@ -1245,6 +1254,17 @@ fn wholeOf(r: *Tensor, t: *const Tensor, keepdims: bool) Error!*Tensor {
     return reshape(r, ones_shape[0..t.ndim]);
 }
 
+/// MLX's `sum` over every axis. Caller promotes `t` per MLX's sum dtype rule first.
+pub fn sumAll(t: *Tensor, keepdims: bool) Error!*Tensor {
+    if (t.size() == 0) {
+        const z = try zeros(&.{}, t.dtype);
+        return wholeOf(z, t, keepdims);
+    }
+    const flat = try reshape(t, &.{@intCast(t.size())});
+    defer core.release(flat);
+    return wholeOf(try reduce(.sum, flat, 0, false), t, keepdims);
+}
+
 /// MLX's `max` over every axis.
 pub fn maxAll(t: *Tensor, keepdims: bool) Error!*Tensor {
     if (t.size() == 0) return core.refusing("the max of no elements", error.TensorShape);
@@ -1328,6 +1348,7 @@ pub fn zeros(shape: []const c_int, dtype: Dtype) Error!*Tensor {
 /// A buffer of `shape` nothing has written: for rows a holder writes before it reads them (a row store's reserve), so
 /// no fill is paid for them. Under test the pool's poison shows a read of one.
 pub fn reserve(shape: []const c_int, dtype: Dtype) Error!*Tensor {
+    if (comptime unit_split.call_cooler_extern) return cooler_call.call("ops_reserve", .{ shape, dtype });
     const out = try core.freshForHost(dtype, shape);
     out.store.known_zero = false;
     return out;

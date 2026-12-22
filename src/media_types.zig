@@ -1,0 +1,637 @@
+//! Lightweight types, layouts, and cross-unit dispatch facade for `media.o`
+//! (`request_media.zig`, `vision.zig`, `vision_queue.zig`, and `src/webp/**`).
+//!
+//! Kept strictly free of `@import("request_media.zig")`, `@import("vision.zig")`,
+//! `@import("vision_queue.zig")`, `@import("vision_common.zig")`, `stb`, `webp`,
+//! `model_registry.zig`, `scheduler/*`, and `billing/root.zig` so callers (`host.o`,
+//! `engine.o`, per-arch `.o` units) never compile or cache-watch media implementation files.
+//!
+//! Under `-Dunits=true` (`unit_split.call_media_extern`), runtime functions route via C-ABI
+//! `sushi_media_*` symbols into `media.o`. Under `-Dunits=false`, tests, and inside `media.o`,
+//! they call `@import("module_root").media_backend.*` directly with zero overhead.
+const std = @import("std");
+const builtin = @import("builtin");
+const mlx = @import("mlx.zig");
+const chat_mod = @import("chat.zig");
+const model_mod = @import("model.zig");
+const model_weights = @import("model_weights.zig");
+const tokenizer_mod = @import("text/tokenizer.zig");
+const prefix_cache_mod = @import("prefix_cache.zig");
+const arch_media = @import("arch/media.zig");
+const arch_handle = @import("arch/handle.zig");
+const split = @import("unit_split.zig");
+const ms = @import("media_state.zig");
+const media_call = @import("media_call.zig");
+const vision_emb_cache = @import("vision_emb_cache.zig");
+
+pub const decode_workers = ms.decode_workers;
+pub const decode_window_max_bytes = ms.decode_window_max_bytes;
+pub const orphan_vision_cap = ms.orphan_vision_cap;
+pub const vision_headroom_error = ms.vision_headroom_error;
+pub const image_undecodable_error = ms.image_undecodable_error;
+pub const encode_cancelled_error = ms.encode_cancelled_error;
+pub const MAX_CONCURRENT_DECODE_BYTES = ms.MAX_CONCURRENT_DECODE_BYTES;
+pub const MAX_CONCURRENT_KEY_WINDOWS = ms.MAX_CONCURRENT_KEY_WINDOWS;
+pub const MediaFault = ms.MediaFault;
+pub const MediaRefusal = ms.MediaRefusal;
+pub const VisionHooks = ms.VisionHooks;
+pub const VisionEncodeAvailableFn = ms.VisionEncodeAvailableFn;
+pub const VisionImageDecodeFn = ms.VisionImageDecodeFn;
+pub const VisionEncodeBillFn = ms.VisionEncodeBillFn;
+pub const VisionFitFaultFn = ms.VisionFitFaultFn;
+pub const DecodeGate = ms.DecodeGate;
+pub const KeyWindowGate = ms.KeyWindowGate;
+pub const SharedState = ms.SharedState;
+pub const state_cell = ms.state_cell;
+pub const shared = ms.shared;
+
+pub const MAX_DATA_URL_HEADER: usize = 256;
+pub const MAX_IMAGE_EDGE: u32 = 16384;
+pub const MAX_IMAGE_PIXELS: u64 = 64 * 1024 * 1024;
+pub const MAX_VIDEO_FRAMES: usize = 256;
+pub const MAX_REQUEST_VIDEO_FRAMES: usize = 256;
+pub const MAX_VIDEO_SOURCE_PIXELS: u64 = 256 * 1024 * 1024;
+pub const MAX_VIDEO_OUTPUT_PIXELS: u64 = 32 * 1024 * 1024;
+pub const MAX_VIDEO_CONTAINER_BYTES: usize = 128 * 1024 * 1024;
+pub const MAX_VIDEO_FRAME_CACHE_BYTES: u64 = 64 * 1024 * 1024;
+pub const DEFAULT_VIDEO_CONTAINER_MAX_FRAMES: u32 = 32;
+pub const VIDEO_EXTRACT_DEADLINE_MS: u64 = 60_000;
+pub const MIN_VIDEO_CONTAINER_GATE_BYTES: u64 = 256 * 1024 * 1024;
+
+inline fn localMedia() type {
+    return @import("module_root").media_backend;
+}
+
+/// Comptime-verified value reinterpretation between layout-identical facade and impl structs.
+pub inline fn bitReinterpret(comptime Dst: type, src: anytype) Dst {
+    comptime assertIdenticalLayout(@TypeOf(src), Dst);
+    var out: Dst = undefined;
+    @memcpy(std.mem.asBytes(&out), std.mem.asBytes(&src));
+    return out;
+}
+
+/// Verifies at comptime that two struct types have identical size, alignment, field names,
+/// field offsets, and layout-compatible field types (exact match or same-width/alignment pointer).
+pub fn assertIdenticalLayout(comptime A: type, comptime B: type) void {
+    if (@sizeOf(A) != @sizeOf(B) or @alignOf(A) != @alignOf(B)) {
+        @compileError("media ABI layout mismatch: " ++ @typeName(A) ++ " vs " ++ @typeName(B));
+    }
+    const ai = @typeInfo(A).@"struct";
+    const bi = @typeInfo(B).@"struct";
+    if (ai.field_names.len != bi.field_names.len) {
+        @compileError("media ABI field count mismatch: " ++ @typeName(A) ++ " vs " ++ @typeName(B));
+    }
+    inline for (ai.field_names, ai.field_types, bi.field_names, bi.field_types) |a_name, a_type, b_name, b_type| {
+        if (!std.mem.eql(u8, a_name, b_name)) {
+            @compileError("media ABI field name mismatch: " ++ a_name ++ " vs " ++ b_name);
+        }
+        if (@offsetOf(A, a_name) != @offsetOf(B, b_name)) {
+            @compileError("media ABI field offset mismatch for " ++ a_name);
+        }
+        if (a_type != b_type) {
+            if (@typeInfo(a_type) == .@"struct" and @typeInfo(b_type) == .@"struct") {
+                assertIdenticalLayout(a_type, b_type);
+            } else if (!isCompatiblePtrType(a_type, b_type)) {
+                @compileError("media ABI field type mismatch for " ++ a_name ++ ": " ++ @typeName(a_type) ++ " vs " ++ @typeName(b_type));
+            }
+        }
+    }
+}
+
+fn isCompatiblePtrType(comptime A: type, comptime B: type) bool {
+    if (@sizeOf(A) != @sizeOf(B) or @alignOf(A) != @alignOf(B)) return false;
+    return switch (@typeInfo(A)) {
+        .pointer => |pa| switch (@typeInfo(B)) {
+            .pointer => |pb| pa.size == pb.size and pa.size == .one,
+            else => false,
+        },
+        .optional => |oa| switch (@typeInfo(B)) {
+            .optional => |ob| isCompatiblePtrType(oa.child, ob.child),
+            else => false,
+        },
+        else => false,
+    };
+}
+
+/// Where a request body keeps the message a media fault belongs to (`messages[3]`, `input[1]`).
+pub const WirePos = struct { list: []const u8, index: usize };
+
+pub const WireVocab = enum { openai, anthropic };
+
+/// One message's content array read in order.
+pub const ReadContent = struct {
+    text: []const u8 = "",
+    images: ?[]const chat_mod.ImageData = null,
+    videos: ?[]const chat_mod.VideoData = null,
+    audio: ?[]const chat_mod.AudioData = null,
+    media_parts: ?[]const chat_mod.MediaPart = null,
+};
+
+pub const ImageDetailParse = union(enum) {
+    ok: chat_mod.ImageDetail,
+    invalid: []const u8,
+};
+
+pub const invalid_image_detail_reason = "image_url.detail must be \"low\", \"high\", or \"auto\"";
+
+pub fn imageDecodeFault(pos: WirePos, reason: []const u8) MediaFault {
+    return MediaFault.init(false, "{s}[{d}]: image could not be decoded: {s}", .{ pos.list, pos.index, reason });
+}
+
+pub fn imageCountFault(n_images: usize) MediaFault {
+    return MediaFault.init(false, "the request carries {d} images; at most {d} are accepted", .{ n_images, chat_mod.MAX_REQUEST_IMAGES });
+}
+
+pub fn mediaBuffer(item: anytype) []const u8 {
+    return switch (@TypeOf(item)) {
+        chat_mod.ImageData, chat_mod.VideoData => item.pixels,
+        chat_mod.AudioData => item.samples,
+        else => @compileError("MediaBag holds only ImageData, VideoData or AudioData"),
+    };
+}
+
+/// One modality's decoded entries, grouped per message.
+pub fn MediaBag(comptime T: type) type {
+    return struct {
+        const Self = @This();
+        lists: std.ArrayList(std.ArrayList(T)) = .empty,
+
+        pub fn open(self: *Self, allocator: std.mem.Allocator) !usize {
+            try self.lists.append(allocator, .empty);
+            return self.lists.items.len - 1;
+        }
+
+        pub fn at(self: *Self, slot: usize) *std.ArrayList(T) {
+            return &self.lists.items[slot];
+        }
+
+        pub fn slice(self: *Self, slot: usize) ?[]const T {
+            const l = self.lists.items[slot];
+            return if (l.items.len == 0) null else l.items;
+        }
+
+        pub fn deinit(self: *Self, allocator: std.mem.Allocator) void {
+            for (self.lists.items) |*l| {
+                for (l.items) |item| allocator.free(mediaBuffer(item));
+                l.deinit(allocator);
+            }
+            self.lists.deinit(allocator);
+        }
+    };
+}
+
+/// Every image / video / audio buffer decoded out of ONE request body, owned in ONE place.
+pub const RequestMedia = struct {
+    allocator: std.mem.Allocator,
+    image_bag: MediaBag(chat_mod.ImageData) = .{},
+    video_bag: MediaBag(chat_mod.VideoData) = .{},
+    audio_bag: MediaBag(chat_mod.AudioData) = .{},
+    part_lists: std.ArrayList([]chat_mod.MediaPart) = .empty,
+    n_images: usize = 0,
+    n_video_frames: usize = 0,
+    video_output_pixels: u64 = 0,
+    fault: ?MediaFault = null,
+    accepts_audio: bool = false,
+
+    pub fn init(allocator: std.mem.Allocator) RequestMedia {
+        return .{ .allocator = allocator };
+    }
+
+    pub fn deinit(self: *RequestMedia) void {
+        self.image_bag.deinit(self.allocator);
+        self.video_bag.deinit(self.allocator);
+        self.audio_bag.deinit(self.allocator);
+        for (self.part_lists.items) |l| self.allocator.free(l);
+        self.part_lists.deinit(self.allocator);
+    }
+
+    /// The body's media refusal, if any; too many images outranks a decode failure.
+    pub fn refusal(self: *const RequestMedia) ?MediaFault {
+        if (self.n_images > chat_mod.MAX_REQUEST_IMAGES) return imageCountFault(self.n_images);
+        return self.fault;
+    }
+
+    pub fn ownParts(self: *RequestMedia, list: *std.ArrayList(chat_mod.MediaPart)) !?[]const chat_mod.MediaPart {
+        if (list.items.len == 0) return null;
+        try self.part_lists.ensureUnusedCapacity(self.allocator, 1);
+        const owned = try list.toOwnedSlice(self.allocator);
+        self.part_lists.appendAssumeCapacity(owned);
+        return owned;
+    }
+
+    pub fn openImages(self: *RequestMedia) !usize {
+        return self.image_bag.open(self.allocator);
+    }
+    pub fn images(self: *RequestMedia, slot: usize) *std.ArrayList(chat_mod.ImageData) {
+        return self.image_bag.at(slot);
+    }
+    pub fn imagesSlice(self: *RequestMedia, slot: usize) ?[]const chat_mod.ImageData {
+        return self.image_bag.slice(slot);
+    }
+
+    pub fn openVideos(self: *RequestMedia) !usize {
+        return self.video_bag.open(self.allocator);
+    }
+    pub fn videos(self: *RequestMedia, slot: usize) *std.ArrayList(chat_mod.VideoData) {
+        return self.video_bag.at(slot);
+    }
+    pub fn videosSlice(self: *RequestMedia, slot: usize) ?[]const chat_mod.VideoData {
+        return self.video_bag.slice(slot);
+    }
+
+    pub fn openAudio(self: *RequestMedia) !usize {
+        return self.audio_bag.open(self.allocator);
+    }
+    pub fn audio(self: *RequestMedia, slot: usize) *std.ArrayList(chat_mod.AudioData) {
+        return self.audio_bag.at(slot);
+    }
+    pub fn audioSlice(self: *RequestMedia, slot: usize) ?[]const chat_mod.AudioData {
+        return self.audio_bag.slice(slot);
+    }
+};
+
+/// A request body's messages and every buffer they borrow, owned in one place.
+pub const WireMessages = struct {
+    allocator: std.mem.Allocator,
+    messages: std.ArrayList(chat_mod.Message) = .empty,
+    media: RequestMedia,
+    tool_call_lists: std.ArrayList([]const chat_mod.ToolCall) = .empty,
+    texts: std.ArrayList([]const u8) = .empty,
+
+    pub fn init(allocator: std.mem.Allocator) WireMessages {
+        return .{ .allocator = allocator, .media = RequestMedia.init(allocator) };
+    }
+
+    pub fn push(self: *WireMessages, msg: chat_mod.Message) !void {
+        if (msg.carriesNothing()) return;
+        try self.messages.append(self.allocator, msg);
+    }
+
+    pub fn deinit(self: *WireMessages) void {
+        for (self.tool_call_lists.items) |tcs| self.allocator.free(tcs);
+        self.tool_call_lists.deinit(self.allocator);
+        for (self.texts.items) |s| self.allocator.free(s);
+        self.texts.deinit(self.allocator);
+        self.media.deinit();
+        self.messages.deinit(self.allocator);
+    }
+};
+
+/// Every message's images and videos in prompt placeholder order.
+pub const FlatMedia = struct {
+    images: []chat_mod.ImageData,
+    videos: []chat_mod.VideoData,
+    order: []chat_mod.MediaPart.Kind,
+    has_audio: bool,
+
+    pub fn deinit(self: *FlatMedia, allocator: std.mem.Allocator) void {
+        allocator.free(self.images);
+        allocator.free(self.videos);
+        allocator.free(self.order);
+    }
+};
+
+pub const PlacedMedia = chat_mod.PlacedMedia;
+
+pub const MediaPlacement = struct {
+    ids: []u32,
+    items: []PlacedMedia,
+    rows: usize,
+
+    pub fn deinit(self: *MediaPlacement, allocator: std.mem.Allocator) void {
+        allocator.free(self.ids);
+        allocator.free(self.items);
+    }
+};
+
+pub const PlaceOutcome = union(enum) {
+    placed: MediaPlacement,
+    refused: MediaFault,
+};
+
+pub const EncodeBill = struct {
+    bytes: u64,
+    largest_group_patches: u64,
+};
+
+pub const MediaInputs = struct {
+    worst: u64,
+    input_bytes: u64,
+};
+
+/// Narrow view of `LoadedModel` needed for media placement and preparation (keeps `media.o`
+/// free of `model_registry.zig` and `scheduler/*`).
+pub const MediaTarget = struct {
+    config: *const model_mod.ModelConfig,
+    tokenizer: ?*const tokenizer_mod.Tokenizer = null,
+    has_vision_encoder: bool = false,
+
+    pub fn from(lm: anytype) MediaTarget {
+        const T = @TypeOf(lm);
+        if (T == MediaTarget) return lm;
+        if (T == *MediaTarget or T == *const MediaTarget) return lm.*;
+        return .{
+            .config = lm.config.?,
+            .tokenizer = lm.tokenizer,
+            .has_vision_encoder = lm.vision_encoder != null,
+        };
+    }
+};
+
+/// One media block of the prompt, in prompt order: the soft-token rows it takes from the encoded array.
+pub const MediaBlock = struct { kind: chat_mod.MediaPart.Kind, rows: usize };
+
+/// A request's media, encoded on the inference thread once prefix restore fixes which blocks remain.
+pub const DeferredMedia = struct {
+    allocator: std.mem.Allocator,
+    images: []const chat_mod.ImageData,
+    videos: []const chat_mod.VideoData,
+    blocks: []const MediaBlock,
+    decode_ns: u64 = 0,
+
+    pub fn deinit(self: *DeferredMedia) void {
+        const allocator = self.allocator;
+        allocator.free(self.images);
+        allocator.free(self.videos);
+        allocator.free(self.blocks);
+        allocator.destroy(self);
+    }
+};
+
+/// What a request's media hands its slot. Whatever the slot has not taken is freed by `deinit`.
+pub const PreparedMedia = struct {
+    deferred: ?*DeferredMedia = null,
+    chain: []const prefix_cache_mod.MediaSpan = &.{},
+    owned_tiles: [][]u8 = &.{},
+
+    pub fn deinit(self: *PreparedMedia, allocator: std.mem.Allocator) void {
+        if (self.deferred) |d| d.deinit();
+        for (self.owned_tiles) |b| allocator.free(b);
+        allocator.free(self.owned_tiles);
+        allocator.free(self.chain);
+        self.* = .{};
+    }
+};
+
+pub const MediaOutcome = union(enum) {
+    ready: PreparedMedia,
+    refused: MediaFault,
+};
+
+/// What a restored prefix lets the encode leave out.
+pub const MediaSkip = struct { blocks: usize = 0, images: usize = 0, videos: usize = 0, rows: usize = 0 };
+
+/// Leading blocks whose every soft-token row lies inside the restored prefix (`consumed_rows` placeholders).
+pub fn skippedMedia(blocks: []const MediaBlock, consumed_rows: usize) MediaSkip {
+    var skip: MediaSkip = .{};
+    for (blocks) |b| {
+        if (skip.rows + b.rows > consumed_rows) break;
+        skip.rows += b.rows;
+        skip.blocks += 1;
+        switch (b.kind) {
+            .image => skip.images += 1,
+            .video => skip.videos += 1,
+        }
+    }
+    return skip;
+}
+
+pub const EncodedMedia = struct { embeddings: ?mlx.mlx_array, skipped_rows: usize };
+
+pub const EncodeSteps = struct {
+    cancel: ?*const std.atomic.Value(bool) = null,
+};
+
+pub const EncodeStep = enum { more, done };
+
+/// Tests-only override for `freeVisionArray` (dead-code eliminated in non-test builds).
+pub var slot_vision_free_test_hook: ?*const fn (mlx.mlx_array) void = null;
+
+/// Inference thread only (the sole mlx caller), like every other free of a slot's arrays.
+pub fn freeVisionArray(ve: mlx.mlx_array) void {
+    if (comptime builtin.is_test) {
+        if (slot_vision_free_test_hook) |hook| {
+            hook(ve);
+            return;
+        }
+    }
+    _ = mlx.mlx_array_free(ve);
+}
+
+/// Resident image tower of a served model (layout comptime-checked against `vision.VisionEncoder`).
+pub const VisionEncoder = struct {
+    allocator: std.mem.Allocator,
+    s: mlx.mlx_stream,
+    tower: ?arch_media.Tower = null,
+    emb_cache: vision_emb_cache.VisionEmbCache = .{},
+
+    pub fn init(allocator: std.mem.Allocator, config: model_mod.ModelConfig, weights: *model_weights.Weights) anyerror!VisionEncoder {
+        if (comptime split.call_media_extern) return media_call.visionEncoderInit(allocator, config, weights);
+        return bitReinterpret(VisionEncoder, try localMedia().vision.VisionEncoder.init(allocator, config, weights));
+    }
+
+    pub fn deinit(self: *VisionEncoder) void {
+        if (comptime split.call_media_extern) return media_call.visionEncoderDeinit(self);
+        const impl: *localMedia().vision.VisionEncoder = @ptrCast(@alignCast(self));
+        impl.deinit();
+    }
+
+    pub fn forwardPatches(self: *VisionEncoder, patches: mlx.mlx_array, grid_h: u32, grid_w: u32) anyerror!mlx.mlx_array {
+        if (comptime split.call_media_extern) return media_call.visionEncoderForwardPatches(self, patches, grid_h, grid_w);
+        const impl: *localMedia().vision.VisionEncoder = @ptrCast(@alignCast(self));
+        return impl.forwardPatches(patches, grid_h, grid_w);
+    }
+
+    pub fn writesMedia(self: *const VisionEncoder) bool {
+        if (comptime split.call_media_extern) return media_call.visionEncoderWritesMedia(self);
+        const impl: *const localMedia().vision.VisionEncoder = @ptrCast(@alignCast(self));
+        return impl.writesMedia();
+    }
+
+    pub fn forwardVideoPatches(self: *VisionEncoder, patches: mlx.mlx_array, grid_t: u32, grid_h: u32, grid_w: u32) anyerror!mlx.mlx_array {
+        if (comptime split.call_media_extern) return media_call.visionEncoderForwardVideoPatches(self, patches, grid_t, grid_h, grid_w);
+        const impl: *localMedia().vision.VisionEncoder = @ptrCast(@alignCast(self));
+        return impl.forwardVideoPatches(patches, grid_t, grid_h, grid_w);
+    }
+
+    pub fn supportsVideo(self: *const VisionEncoder) bool {
+        if (comptime split.call_media_extern) return media_call.visionEncoderSupportsVideo(self);
+        const impl: *const localMedia().vision.VisionEncoder = @ptrCast(@alignCast(self));
+        return impl.supportsVideo();
+    }
+};
+
+/// Narrow view of `LoadedModel` needed for vision encoding (keeps `vision_queue.zig` free of `model_registry.zig`).
+pub const EncodeTarget = struct {
+    config: ?*const model_mod.ModelConfig = null,
+    handle: ?arch_handle.Handle = null,
+    vision_encoder: ?*VisionEncoder = null,
+
+    pub fn from(model: anytype) EncodeTarget {
+        const T = @TypeOf(model);
+        if (T == EncodeTarget) return model;
+        if (T == *EncodeTarget or T == *const EncodeTarget) return model.*;
+        return .{
+            .config = model.config,
+            .handle = model.handle,
+            .vision_encoder = model.vision_encoder,
+        };
+    }
+};
+
+/// Narrow view of `Scheduler` needed for vision encoding (keeps `vision_queue.zig` free of `scheduler/*`).
+pub const EncodeContext = struct {
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    vision: VisionHooks = .{},
+
+    pub fn from(sch: anytype) EncodeContext {
+        const T = @TypeOf(sch);
+        if (T == EncodeContext) return sch;
+        if (T == *EncodeContext or T == *const EncodeContext) return sch.*;
+        return .{
+            .allocator = sch.allocator,
+            .io = sch.io,
+            .vision = sch.services.vision,
+        };
+    }
+};
+
+/// Opaque handle to a heap-allocated `vision_queue.MediaEncode` owned inside `media.o`.
+pub const MediaEncodeHandle = opaque {};
+
+/// Cross-unit handle wrapper for deferred media encoding used by `SlotPrefillFor(MediaEncode)`.
+pub const MediaEncode = struct {
+    handle: ?*MediaEncodeHandle = null,
+
+    pub fn begin(self: *MediaEncode, sch: anytype, model: anytype, d: *const DeferredMedia, consumed_rows: usize, steps: EncodeSteps) anyerror!void {
+        const ctx = EncodeContext.from(sch);
+        const target = EncodeTarget.from(model);
+        self.handle = null;
+        if (comptime split.call_media_extern) {
+            self.handle = try media_call.mediaEncodeBegin(ctx.allocator, ctx.io, ctx.vision, target, d, consumed_rows, steps);
+            return;
+        }
+        self.handle = try localMedia().vision_queue.createMediaEncode(ctx, target, d, consumed_rows, steps);
+    }
+
+    pub fn stepsLeft(self: *const MediaEncode) u32 {
+        const h = self.handle orelse return 0;
+        if (comptime split.call_media_extern) return media_call.mediaEncodeStepsLeft(h);
+        return localMedia().vision_queue.mediaEncodeStepsLeft(h);
+    }
+
+    pub fn step(self: *MediaEncode) EncodeStep {
+        const h = self.handle orelse return .done;
+        if (comptime split.call_media_extern) return media_call.mediaEncodeStep(h);
+        return localMedia().vision_queue.mediaEncodeStep(h);
+    }
+
+    pub fn finish(self: *MediaEncode, refusal: *?MediaRefusal) anyerror!EncodedMedia {
+        const h = self.handle orelse return .{ .embeddings = null, .skipped_rows = 0 };
+        if (comptime split.call_media_extern) return media_call.mediaEncodeFinish(h, refusal);
+        return localMedia().vision_queue.mediaEncodeFinish(h, refusal);
+    }
+
+    pub fn end(self: *MediaEncode) void {
+        const h = self.handle orelse return;
+        self.handle = null;
+        if (comptime split.call_media_extern) {
+            media_call.mediaEncodeEnd(h);
+            return;
+        }
+        localMedia().vision_queue.destroyMediaEncode(h);
+    }
+};
+
+// ── Cross-unit request_media dispatchers ────────────────────────────────────────────────────────
+
+pub fn readContentParts(
+    allocator: std.mem.Allocator,
+    media: *RequestMedia,
+    texts: *std.ArrayList([]const u8),
+    parts: []const std.json.Value,
+    vocab: WireVocab,
+    pos: WirePos,
+    vp: chat_mod.VisionPreproc,
+) anyerror!ReadContent {
+    if (comptime split.call_media_extern) return media_call.readContentParts(allocator, media, texts, parts, vocab, pos, vp);
+    return localMedia().request_media.readContentParts(allocator, @ptrCast(@alignCast(media)), texts, parts, vocab, pos, vp);
+}
+
+pub fn readOpenAiMessages(wire: *WireMessages, items: []const std.json.Value, vp: chat_mod.VisionPreproc) anyerror!void {
+    if (comptime split.call_media_extern) return media_call.readOpenAiMessages(wire, items, vp);
+    return localMedia().request_media.readOpenAiMessages(@ptrCast(@alignCast(wire)), items, vp);
+}
+
+pub fn decodeImageUrlInto(allocator: std.mem.Allocator, list: *std.ArrayList(chat_mod.ImageData), url: []const u8, vp: chat_mod.VisionPreproc) ?[]const u8 {
+    if (comptime split.call_media_extern) return media_call.decodeImageUrlInto(allocator, list, url, vp);
+    return localMedia().request_media.decodeImageUrlInto(allocator, list, url, vp);
+}
+
+pub fn decodeEncodedImage(allocator: std.mem.Allocator, encoded: []const u8, config: *const model_mod.ModelConfig) ?chat_mod.ImageData {
+    if (comptime split.call_media_extern) return media_call.decodeEncodedImage(allocator, encoded, config);
+    return localMedia().request_media.decodeEncodedImage(allocator, encoded, config);
+}
+
+pub fn flattenMedia(allocator: std.mem.Allocator, messages: []const chat_mod.Message) anyerror!FlatMedia {
+    if (comptime split.call_media_extern) return media_call.flattenMedia(allocator, messages);
+    return localMedia().request_media.flattenMedia(allocator, messages);
+}
+
+pub fn placeRequestMedia(allocator: std.mem.Allocator, lm: anytype, messages: []const chat_mod.Message, flat: FlatMedia, ids: []const u32) anyerror!PlaceOutcome {
+    const target = MediaTarget.from(lm);
+    if (comptime split.call_media_extern) return media_call.placeRequestMedia(allocator, target, messages, flat, ids);
+    return localMedia().request_media.placeRequestMediaTarget(allocator, target, messages, flat, ids);
+}
+
+pub fn prepareRequestMedia(
+    allocator: std.mem.Allocator,
+    lm: anytype,
+    messages: []const chat_mod.Message,
+    ids: *[]u32,
+    ctx_limit: usize,
+) anyerror!MediaOutcome {
+    const target = MediaTarget.from(lm);
+    if (comptime split.call_media_extern) return media_call.prepareRequestMedia(allocator, target, messages, ids, ctx_limit);
+    return localMedia().request_media.prepareRequestMediaTarget(allocator, target, messages, ids, ctx_limit);
+}
+
+pub fn visionPreprocFromConfig(config: *const model_mod.ModelConfig) chat_mod.VisionPreproc {
+    if (comptime split.call_media_extern) return media_call.visionPreprocFromConfig(config);
+    return localMedia().request_media.visionPreprocFromConfig(config);
+}
+
+pub fn visionEncodeBill(config: *const model_mod.ModelConfig, images: []const chat_mod.ImageData, videos: []const chat_mod.VideoData, rows: usize) EncodeBill {
+    if (comptime split.call_media_extern) return media_call.visionEncodeBill(config, images, videos, rows);
+    return localMedia().request_media.visionEncodeBill(config, images, videos, rows);
+}
+
+pub fn visionEncodeBillBytes(config: *const model_mod.ModelConfig, images: []const chat_mod.ImageData, videos: []const chat_mod.VideoData, rows: usize) u64 {
+    if (comptime split.call_media_extern) return media_call.visionEncodeBillBytes(config, images, videos, rows);
+    return localMedia().request_media.visionEncodeBillBytes(config, images, videos, rows);
+}
+
+pub fn mediaInputs(config: *const model_mod.ModelConfig, images: []const chat_mod.ImageData, videos: []const chat_mod.VideoData) MediaInputs {
+    if (comptime split.call_media_extern) return media_call.mediaInputs(config, images, videos);
+    return localMedia().request_media.mediaInputs(config, images, videos);
+}
+
+pub fn towerFitFault(config: *const model_mod.ModelConfig, images: []const chat_mod.ImageData, videos: []const chat_mod.VideoData, rows: usize, available: u64) ?MediaFault {
+    if (comptime split.call_media_extern) return media_call.towerFitFault(config, images, videos, rows, available);
+    return localMedia().request_media.towerFitFault(config, images, videos, rows, available);
+}
+
+pub fn pastPlanRefusal(config: *const model_mod.ModelConfig, images: []const chat_mod.ImageData) ?MediaFault {
+    if (comptime split.call_media_extern) return media_call.pastPlanRefusal(config, images);
+    return localMedia().request_media.pastPlanRefusal(config, images);
+}
+
+pub const test_png_red = "iVBORw0KGgoAAAANSUhEUgAAAAgAAAAICAIAAABLbSncAAAAEUlEQVR42mP4z8CAFTEMLQkAKP8/wc53yE8AAAAASUVORK5CYII=";
+pub const test_png_blue = "iVBORw0KGgoAAAANSUhEUgAAAAgAAAAICAIAAABLbSncAAAAEElEQVR42mNgYPiPAw0pCQCpcD/B/MtF/AAAAABJRU5ErkJggg==";
+
+pub fn testOpenAiWire(body: []const u8) !struct { parsed: std.json.Parsed(std.json.Value), wire: WireMessages } {
+    if (comptime !builtin.is_test) @compileError("testOpenAiWire is test-only");
+    const res = try localMedia().request_media.testOpenAiWire(body);
+    return .{ .parsed = res.parsed, .wire = bitReinterpret(WireMessages, res.wire) };
+}

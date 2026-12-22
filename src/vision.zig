@@ -21,10 +21,11 @@ pub const VisionEncoder = struct {
 
     pub fn init(allocator: std.mem.Allocator, config: ModelConfig, weights: *Weights) !VisionEncoder {
         const tower = try arch_media.Tower.init(allocator, config, weights);
+        const s = tower.ownStream() orelse mlx.engine.stream();
         const budget = vision_emb_cache.defaultBudgetBytes(@import("status.zig").getTotalMemBytes());
         return .{
             .allocator = allocator,
-            .s = tower.ownStream() orelse mlx.mlx_default_gpu_stream_new(),
+            .s = s,
             .tower = tower,
             .emb_cache = vision_emb_cache.VisionEmbCache.init(allocator, budget),
         };
@@ -33,7 +34,6 @@ pub const VisionEncoder = struct {
     pub fn deinit(self: *VisionEncoder) void {
         self.emb_cache.deinit();
         if (self.tower) |*t| t.deinit();
-        _ = mlx.mlx_stream_free(self.s);
     }
 
     /// Encode one image: `patches` is the processor's pixel_values [N, feat];
@@ -60,8 +60,6 @@ pub const VisionEncoder = struct {
     /// Whether the loaded vision tower supports video inputs.
     pub fn supportsVideo(self: *const VisionEncoder) bool {
         const t = &(self.tower orelse return false);
-        return switch (t.arch) {
-            inline else => |arm| @hasDecl(@TypeOf(arm), "forwardVideo"),
-        };
+        return t.supportsVideo();
     }
 };

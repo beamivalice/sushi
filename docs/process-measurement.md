@@ -197,13 +197,5 @@ gitignored `docs/private/measurement-raw.md` only — never in a tracked doc.
 
 - **Zig toolchain (`0.17.1`):** `scripts/fetch-zig.sh` pins `ZIG_VERSION` and SHA-256 hashes (replaces stale
   `.zig-toolchain` links with its own copy). Update both together on a green full suite.
-- **Git worktrees:** Symlink `.zig-toolchain`, `lib/mlx`, and `lib/mlx-src/mlx` (inside a real `lib/mlx-src` dir) from
-  the main checkout so `build/deps_check.zig` finds headers without dirtying git status.
-- **Legacy MLX submodules (scheduled for removal in Sushi 2.0):** `lib/mlx-src` (`v0.32.3`, `64ea011cb`) and
-  `lib/mlxc-src` (`56b2d39`) are needed only to rebuild `libmlxc` via `scripts/build-mlx.sh`. Since `build-mlx.sh`
-  leaves patches applied, set `git config submodule.lib/mlx-src.ignore dirty` and
-  `git config submodule.lib/mlxc-src.ignore dirty` on new boxes so `sushi-ubench` and `tests/bench.sh` see a clean tree.
-  On a bump, check out the tag, stage the submodule, rerun `scripts/build-mlx.sh`, and re-diff `src/mlx.zig` externs
-  against `lib/mlxc-src/mlx/c/*.h`.
-- **Runtime deps:** Image decoding uses `stb_image` and pure-Zig WebP (`src/webp/`); `libmlxc` is the only non-system
-  dylib (`tests/test_serving_deps.sh`). NAX requires macOS 26.2 (`tests/test_mlx_staged_nax.sh`).
+- **Git worktrees:** Symlink `.zig-toolchain` from the main checkout so worktrees reuse the pinned Zig toolchain without dirtying git status.
+- **Runtime deps:** Image decoding uses `stb_image` and pure-Zig WebP (`src/webp/`); `sushi` links Apple system libraries only (`tests/test_serving_deps.sh`). NAX requires macOS 26.2 (`tests/test_mlx_staged_nax.sh`).

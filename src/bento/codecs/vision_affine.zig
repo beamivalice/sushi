@@ -1,5 +1,5 @@
-//! `bento vision`: a Hy4-Flash or Step-5-Preview pack's vision tower rewritten as affine 8
-//! (`docs/pack-format.md#hy4-stq`, `docs/step5-arch.md`).
+//! `bento vision`: a Step-5-Preview pack's vision tower rewritten as affine 8
+//! (`docs/step5-arch.md`).
 //! The tower's matrices (`visionAffine`) become affine triples at the tower's group (`visionGroup`); a matrix no
 //! group fits stays BF16 and `vision_quant.bf16_kept` names it; the tower's other tensors are kept as stored. Every
 //! vision tensor moves into `model-vision.safetensors`. A shard that held one is written again without it (its
@@ -13,36 +13,16 @@ const affine = @import("affine.zig");
 const pack = @import("../core/pack.zig");
 const shard = @import("../core/shard.zig");
 const trunk_from = @import("../core/trunk_from.zig");
+const types = @import("types.zig");
 const expectError = @import("../core/test_expect.zig").expectError;
 
-const hy4_config = host.hy4_config;
-const census = host.hy4_census;
 const has_step5 = !@hasDecl(host, "has_step5") or host.has_step5;
 
-pub const vision_file = "model-vision.safetensors";
+pub const vision_file = types.vision_affine.vision_file;
 pub const bits: u32 = 8;
 
-pub const Options = struct {
-    model_dir: []const u8,
-    out_dir: []const u8,
-    version: []const u8,
-};
-
-pub const Summary = struct {
-    /// Matrices written as affine triples.
-    quantized: usize = 0,
-    /// Vision tensors kept as stored, and among them the matrices no group fits (`vision_quant.bf16_kept`).
-    stored: usize = 0,
-    kept: usize = 0,
-    kept_bytes: u64 = 0,
-    /// Shards written again without their vision tensors.
-    rewritten: usize = 0,
-    cloned: usize = 0,
-    group: u32 = 0,
-    /// The tower's data bytes before and after.
-    bytes_before: u64 = 0,
-    bytes_after: u64 = 0,
-};
+pub const Options = types.vision_affine.Options;
+pub const Summary = types.vision_affine.Summary;
 
 extern "c" fn clonefile(src: [*:0]const u8, dst: [*:0]const u8, flags: u32) c_int;
 
@@ -121,42 +101,33 @@ const Entry = struct {
     }
 };
 
-fn isVision(name: []const u8) bool {
-    return std.mem.startsWith(u8, name, "vit.");
-}
-
 fn isStep5Vision(name: []const u8) bool {
     return std.mem.startsWith(u8, name, "vision_model.") or std.mem.startsWith(u8, name, "vit_large_projector.");
 }
 
 const TowerKind = union(enum) {
-    hy4: hy4_config.Vision,
     step5: if (has_step5) host.step5_config.VisionConfig else void,
 
     fn isVisionName(self: TowerKind, name: []const u8) bool {
         return switch (self) {
-            .hy4 => isVision(name),
             .step5 => isStep5Vision(name),
         };
     }
 
     fn affineMatrix(self: TowerKind, name: []const u8) ?[2]u64 {
         return switch (self) {
-            .hy4 => |v| census.visionAffine(v, name),
             .step5 => |v| if (comptime has_step5) host.step5_census.visionAffine(v, name) else unreachable,
         };
     }
 
     fn isKeptMatrix(self: TowerKind, name: []const u8) bool {
         return switch (self) {
-            .hy4 => |v| census.visionKept(v, name),
             .step5 => |v| if (comptime has_step5) host.step5_census.visionKept(v, name) else unreachable,
         };
     }
 
     fn keptInter(self: TowerKind) u32 {
         return switch (self) {
-            .hy4 => |v| v.inter,
             .step5 => |v| if (comptime has_step5) v.mlp_inter else unreachable,
         };
     }
@@ -179,15 +150,7 @@ pub fn run(a: std.mem.Allocator, io: std.Io, opts: Options) !Summary {
     if (config != .object) return error.SourceConfigInvalid;
     var tower: TowerKind = undefined;
     var group: u32 = 0;
-    if (arch == .hy_v4_flash) {
-        const text = config.object.get("text_config") orelse return error.SourceConfigInvalid;
-        if (text != .object) return error.SourceConfigInvalid;
-        const cfg = try hy4_config.parse(text.object, config.object);
-        const v = cfg.vision orelse return error.Hy4NoVisionTower;
-        if (v.quant != null) return error.VisionAlreadyAffine;
-        group = hy4_config.visionGroup(v.hidden) orelse return error.VisionGroupUnsupported;
-        tower = .{ .hy4 = v };
-    } else if (arch == .step5_vl) {
+    if (arch == .step5_vl) {
         if (comptime !has_step5) return error.ArchitectureNotConvertible;
         const cfg = try host.step5_config.parseSlice(a, config_raw);
         const v = cfg.vision_config orelse return error.Step5NoVisionTower;
@@ -223,7 +186,7 @@ pub fn run(a: std.mem.Allocator, io: std.Io, opts: Options) !Summary {
             try owners.put(a, e.value_ptr.string, {});
         }
     }
-    if (names.items.len == 0) return if (arch == .step5_vl) error.Step5NoVisionTower else error.Hy4NoVisionTower;
+    if (names.items.len == 0) return error.Step5NoVisionTower;
     std.mem.sortUnstable(Owned, names.items, {}, struct {
         fn lt(_: void, x: Owned, y: Owned) bool {
             return std.mem.lessThan(u8, x.name, y.name);
@@ -441,174 +404,6 @@ const Whole = struct {
 
 fn bf16(x: u16) f32 {
     return @bitCast(@as(u32, x) << 16);
-}
-
-// `HY4_STQ_TINY`: an encoded Hy4-Flash STQ pack (`bento pack` of the tiny STQ source), its tower in
-// `model-globals` as the encode stores it.
-test "hy4 vision affine8: the tower moves into model-vision as affine-8 triples that decode to the source within their rounding, every other file and tensor byte for byte (HY4_STQ_TINY)" {
-    const src_env = std.c.getenv("HY4_STQ_TINY") orelse return error.SkipZigTest;
-    const a = testing.allocator;
-    const io = std.Io.Threaded.global_single_threaded.io();
-    var tmp = testing.tmpDir(.{});
-    defer tmp.cleanup();
-    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
-    const root = path_buf[0..try tmp.dir.realPath(io, &path_buf)];
-    const out_dir = try std.fmt.allocPrint(a, "{s}/va8", .{root});
-    defer a.free(out_dir);
-    const summary = try run(a, io, .{ .model_dir = std.mem.span(src_env), .out_dir = out_dir, .version = "test" });
-
-    var src = try std.Io.Dir.cwd().openDir(io, std.mem.span(src_env), .{ .iterate = true });
-    defer src.close(io);
-    var out = try std.Io.Dir.cwd().openDir(io, out_dir, .{ .iterate = true });
-    defer out.close(io);
-    const config_raw = try out.readFileAlloc(io, "config.json", a, .limited(1 << 20));
-    defer a.free(config_raw);
-    const cfg = try hy4_config.parseText(config_raw);
-    const v = cfg.vision.?;
-    try testing.expectEqual(@as(?hy4_config.VisionQuant, .{ .bits = 8, .group = 32 }), v.quant);
-    // The tiny's 64-wide down projections take group 32: it keeps no matrix BF16.
-    try testing.expectEqual(@as(usize, 0), summary.kept);
-    // The tiny's two blocks' six matrices each and the merger's two.
-    try testing.expectEqual(@as(usize, 2 * 6 + 2), summary.quantized);
-    try testing.expectEqual(@as(usize, 1), summary.rewritten);
-
-    // Every file but the config, the index, the globals and the new shard: the same bytes.
-    var other: usize = 0;
-    var it = src.iterate();
-    while (try it.next(io)) |e| {
-        if (std.mem.eql(u8, e.name, "config.json") or std.mem.eql(u8, e.name, "model.safetensors.index.json") or
-            std.mem.eql(u8, e.name, "model-globals.safetensors")) continue;
-        try testing.expectEqualSlices(u8, &try sha(io, src, e.name), &try sha(io, out, e.name));
-        other += 1;
-    }
-    try testing.expectEqual(summary.cloned, other);
-    // The config: the source's, with `vision_quant` added.
-    {
-        const before_raw = try src.readFileAlloc(io, "config.json", a, .limited(1 << 20));
-        defer a.free(before_raw);
-        const before = try std.json.parseFromSlice(std.json.Value, a, before_raw, .{});
-        defer before.deinit();
-        const after = try std.json.parseFromSlice(std.json.Value, a, config_raw, .{});
-        defer after.deinit();
-        try testing.expectEqual(before.value.object.count() + 1, after.value.object.count());
-        var kit = before.value.object.iterator();
-        while (kit.next()) |e| {
-            const x = try std.json.Stringify.valueAlloc(a, e.value_ptr.*, .{});
-            defer a.free(x);
-            const y = try std.json.Stringify.valueAlloc(a, after.value.object.get(e.key_ptr.*).?, .{});
-            defer a.free(y);
-            try testing.expectEqualStrings(x, y);
-        }
-    }
-
-    var g_src = try Whole.open(io, src, "model-globals.safetensors");
-    defer g_src.close();
-    var g_out = try Whole.open(io, out, "model-globals.safetensors");
-    defer g_out.close();
-    var vis = try Whole.open(io, out, vision_file);
-    defer vis.close();
-    // The globals keep their stamp and every other tensor's bytes.
-    try testing.expectEqual(g_src.file.metadata.count(), g_out.file.metadata.count());
-    var mit = g_src.file.metadata.iterator();
-    while (mit.next()) |m| try testing.expectEqualStrings(m.value_ptr.*, g_out.file.metadata.get(m.key_ptr.*).?);
-    var tit = g_src.file.tensors.iterator();
-    var vision_names: usize = 0;
-    while (tit.next()) |t| {
-        if (isVision(t.key_ptr.*)) {
-            vision_names += 1;
-            try testing.expect(g_out.file.tensors.get(t.key_ptr.*) == null);
-            continue;
-        }
-        const got = g_out.file.tensors.get(t.key_ptr.*).?;
-        try testing.expectEqualStrings(t.value_ptr.dtype, got.dtype);
-        try testing.expectEqualSlices(usize, t.value_ptr.shape, got.shape);
-        try testing.expectEqualSlices(u8, t.value_ptr.bytes, got.bytes);
-    }
-    try testing.expectEqual(summary.quantized + summary.stored, vision_names);
-    try testing.expectEqualStrings("affine", vis.file.metadata.get("format").?);
-    try testing.expectEqualStrings("8", vis.file.metadata.get("bits").?);
-    try testing.expectEqualStrings("32", vis.file.metadata.get("group_size").?);
-    try testing.expectEqualStrings(g_src.file.metadata.get("pack_revision").?, vis.file.metadata.get("pack_revision").?);
-
-    // Each tower tensor: a matrix's codes decode to its source weight within half a step, plus what the scale's and
-    // bias's BF16 rounding (half an ulp, 2^-8 of each) adds over up to 255 steps; any other tensor as stored.
-    tit = g_src.file.tensors.iterator();
-    while (tit.next()) |t| {
-        const name = t.key_ptr.*;
-        if (!isVision(name)) continue;
-        const got = vis.file.tensors.get(name).?;
-        const m = census.visionAffine(v, name) orelse {
-            try testing.expectEqualStrings(t.value_ptr.dtype, got.dtype);
-            try testing.expectEqualSlices(u8, t.value_ptr.bytes, got.bytes);
-            continue;
-        };
-        var nb: [2][160]u8 = undefined;
-        const base = name[0 .. name.len - ".weight".len];
-        const sc = vis.file.tensors.get(try std.fmt.bufPrint(&nb[0], "{s}.scales", .{base})).?;
-        const bi = vis.file.tensors.get(try std.fmt.bufPrint(&nb[1], "{s}.biases", .{base})).?;
-        const rows: usize = @intCast(m[0]);
-        const in: usize = @intCast(m[1]);
-        try testing.expectEqualStrings("U32", got.dtype);
-        try testing.expectEqualSlices(usize, &.{ rows, in / 4 }, got.shape);
-        try testing.expectEqualSlices(usize, &.{ rows, in / 32 }, sc.shape);
-        try testing.expectEqualSlices(usize, &.{ rows, in / 32 }, bi.shape);
-        const w = st.slice(u16, t.value_ptr.*);
-        const codes = got.bytes;
-        const s = st.slice(u16, sc);
-        const b = st.slice(u16, bi);
-        for (0..rows) |r| for (0..in) |c| {
-            const gi = r * (in / 32) + c / 32;
-            const step = @abs(bf16(s[gi]));
-            const deq = @as(f32, @floatFromInt(codes[r * in + c])) * bf16(s[gi]) + bf16(b[gi]);
-            const bound = step * (0.5 + 255.0 / 256.0) + @abs(bf16(b[gi])) / 256.0 + 1e-6;
-            if (!(@abs(deq - bf16(w[r * in + c])) <= bound)) {
-                std.debug.print("{s}[{d}, {d}]: decodes to {d}, the source {d}, step {d}\n", .{ name, r, c, deq, bf16(w[r * in + c]), step });
-                return error.TestOutsideStep;
-            }
-        };
-    }
-
-    // The index names the new shard for the tower, its grids too, the same shard as before for the rest, and sums
-    // the bytes its tensors span.
-    {
-        const raw = try out.readFileAlloc(io, "model.safetensors.index.json", a, .limited(16 << 20));
-        defer a.free(raw);
-        const index = try std.json.parseFromSlice(std.json.Value, a, raw, .{});
-        defer index.deinit();
-        const before_raw = try src.readFileAlloc(io, "model.safetensors.index.json", a, .limited(16 << 20));
-        defer a.free(before_raw);
-        const before = try std.json.parseFromSlice(std.json.Value, a, before_raw, .{});
-        defer before.deinit();
-        const wm = index.value.object.get("weight_map").?.object;
-        var bit = before.value.object.get("weight_map").?.object.iterator();
-        while (bit.next()) |e| {
-            const want = if (isVision(e.key_ptr.*)) vision_file else e.value_ptr.string;
-            try testing.expectEqualStrings(want, wm.get(e.key_ptr.*).?.string);
-        }
-        try testing.expectEqual(before.value.object.get("weight_map").?.object.count() + 2 * summary.quantized, wm.count());
-        var total: u64 = 0;
-        var wit = wm.iterator();
-        var files = std.StringHashMap(Whole).init(a);
-        defer {
-            var fit = files.valueIterator();
-            while (fit.next()) |f| f.close();
-            files.deinit();
-        }
-        while (wit.next()) |e| {
-            // `total_size` counts the tensors, never a pair-major shard's pads.
-            if (std.mem.startsWith(u8, e.key_ptr.*, @import("../core/shard.zig").pad_prefix)) continue;
-            const g = try files.getOrPut(e.value_ptr.string);
-            if (!g.found_existing) g.value_ptr.* = try Whole.open(io, out, e.value_ptr.string);
-            total += g.value_ptr.file.tensors.get(e.key_ptr.*).?.bytes.len;
-        }
-        try testing.expectEqual(@as(i64, @intCast(total)), index.value.object.get("metadata").?.object.get("total_size").?.integer);
-    }
-
-    // A pack whose tower is affine already is refused, as is an --out that holds files.
-    const again = try std.fmt.allocPrint(a, "{s}/again", .{root});
-    defer a.free(again);
-    try expectError(error.VisionAlreadyAffine, run(a, io, .{ .model_dir = out_dir, .out_dir = again, .version = "test" }));
-    try expectError(error.OutputNotEmpty, run(a, io, .{ .model_dir = std.mem.span(src_env), .out_dir = out_dir, .version = "test" }));
 }
 
 test "step5 vision affine8: tower moves into model-vision as affine-8 triples validated by step5_config and step5_census (STEP5_BF16_TINY)" {

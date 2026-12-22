@@ -1,10 +1,12 @@
-//! Lightweight direct-Metal runtime for `src/encoder/` built directly over `src/metal.zig`.
+//! Lightweight direct-Metal runtime for `src/bento/` built directly over `src/metal.zig`.
 //!
 //! Provides a dedicated Metal command queue (with an optional lazily-created secondary queue),
 //! a thread-safe runtime MSL pipeline cache (`MTLMathModeSafe`), a reusable unified-memory
 //! `MTLBuffer` pool + peak-byte tracking, and zero MLX dependencies.
 const std = @import("std");
-pub const metal = @import("mlx_host").metal;
+const host = @import("mlx_host");
+pub const metal = host.metal;
+const use_shared = @hasDecl(host, "shared_cell") and @hasDecl(host, "unit_split") and host.unit_split.units_enabled;
 
 /// Returns true when GPU execution is disabled (`SUSHI_NO_GPU=1`) or Metal is unavailable.
 pub fn noGpuBackend() bool {
@@ -657,20 +659,35 @@ pub const Ctx = struct {
     }
 };
 
-var default_mu: std.c.pthread_mutex_t = .{};
-var default_ready: std.atomic.Value(bool) = .init(false);
-var default_ctx: Ctx = undefined;
+pub const DefaultState = struct {
+    mu: std.c.pthread_mutex_t = .{},
+    ctx: std.atomic.Value(?*Ctx) = .init(null),
+};
+
+pub const default_state_cell = if (use_shared)
+    host.shared_cell.SharedOwned(.bento_codecs, DefaultState, "bento_metal_ctx_default", .{})
+else
+    struct {
+        var storage: DefaultState = .{};
+        pub inline fn get() *DefaultState {
+            return &storage;
+        }
+        pub inline fn keep() void {}
+    };
 
 /// Process-lifetime shared encoder Metal context (dedicated encoder queue + shared PSO cache).
-/// Thread-safe via double-checked atomic load + mutex.
+/// Thread-safe via double-checked atomic load + mutex, shared across all bento `.o` units.
 pub fn default() metal.Error!*Ctx {
-    if (default_ready.load(.acquire)) return &default_ctx;
-    _ = std.c.pthread_mutex_lock(&default_mu);
-    defer _ = std.c.pthread_mutex_unlock(&default_mu);
-    if (default_ready.load(.monotonic)) return &default_ctx;
-    default_ctx = try Ctx.init(std.heap.c_allocator);
-    default_ready.store(true, .release);
-    return &default_ctx;
+    const state = default_state_cell.get();
+    if (state.ctx.load(.acquire)) |c| return c;
+    _ = std.c.pthread_mutex_lock(&state.mu);
+    defer _ = std.c.pthread_mutex_unlock(&state.mu);
+    if (state.ctx.load(.monotonic)) |c| return c;
+    const allocated = std.heap.c_allocator.create(Ctx) catch return error.MetalBuffer;
+    errdefer std.heap.c_allocator.destroy(allocated);
+    allocated.* = try Ctx.init(std.heap.c_allocator);
+    state.ctx.store(allocated, .release);
+    return allocated;
 }
 
 const testing = std.testing;

@@ -9,7 +9,8 @@ pub const name = "tag-lead-named";
 pub const reason = "the tag lead is written and dropped only in reply_tags.zig; every client-bound string leaves through reply_tags.withoutLead";
 
 pub fn check(_: std.mem.Allocator, tree: *const Ast, report: rule.Report) !void {
-    if (std.mem.eql(u8, std.fs.path.basename(report.file), "reply_tags.zig")) return;
+    const base = std.fs.path.basename(report.file);
+    if (std.mem.eql(u8, base, "reply_tags.zig") or std.mem.eql(u8, base, "tag_lead.zig")) return;
     var t: u32 = 0;
     while (t < tree.tokens.len) : (t += 1) {
         if (tree.tokenTag(t) != .identifier or !std.mem.eql(u8, tree.tokenSlice(t), "tag_lead")) continue;

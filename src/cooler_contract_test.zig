@@ -54,19 +54,14 @@ pub const Load = struct {
         return self.prepareOn(testing.allocator, C, dir, cooler);
     }
 
-    /// A load on MLX is the one the user's opt-out flag makes, through the parse and the settings stamp a served load
-    /// takes; a Cooler load lifts the tests' MLX default.
-    pub fn prepareOn(self: *Load, a: std.mem.Allocator, comptime C: type, dir: []const u8, cooler: bool) !void {
+    /// Prepares a Cooler config for contract testing.
+    pub fn prepareOn(self: *Load, a: std.mem.Allocator, comptime C: type, dir: []const u8, _: bool) !void {
         self.a = a;
         self.vision = false;
-        const off = model_mod.cooler_off;
-        defer model_mod.cooler_off = off;
-        model_mod.cooler_off = if (cooler) .empty else .full;
         self.config = try model_parse.parseConfig(io, a, dir);
         errdefer self.config.deinit(a);
         load_settings.applyModelSettings(&self.config, if (settings_from_file) @import("model_settings.zig").overrideFor(a, io, dir) else .{});
         try C.prepare(a, &self.config, dir);
-        @import("cooler_side.zig").forTest(&self.config, true);
     }
 
     /// The load after `prepare`; on an error nothing of the load stays.
@@ -179,8 +174,8 @@ pub const Load = struct {
             !@import("arch/config.zig").fact(&self.config, "no_mtp_head");
     }
 
-    pub fn onEngine(self: *Load) bool {
-        return arch_handle.onEngine(self.h, null);
+    pub fn isCoolerStream(self: *Load) bool {
+        return mlx.engine.isStream(arch_handle.stream(self.h));
     }
 
     /// The unload serve runs (`model_load.retire`, in the model's job): the model, its weights, its arch's hook. Returns
@@ -409,7 +404,7 @@ pub const Sheet = struct {
             .asked = s.pool_asked,
             .mapped = s.mapped_bytes,
             .regions = model_weights.ownedRegionCount(),
-            .owned = model_mod.owned_bytes.load(.monotonic),
+            .owned = model_mod.shared().owned_bytes.load(.monotonic),
         };
     }
 };
@@ -521,7 +516,7 @@ pub fn eachArch(comptime body: fn (comptime C: type, dir: []const u8, ids: []con
     return eachOf(.first, body);
 }
 
-/// `body` on the first fixture per arch that ships a drafter (`QWEN4_STQ_TINY`, `DSV41_STQ_TINY`, `HY4_STQ_TINY`),
+/// `body` on the first fixture per arch that ships a drafter (`QWEN4_STQ_TINY`, `DSV41_STQ_TINY`),
 /// checked from config/metadata before loading weights or touching the GPU.
 pub fn eachDraftingArch(comptime body: fn (comptime C: type, dir: []const u8, ids: []const u32) anyerror!void) !void {
     return eachOf(.drafting, body);
@@ -673,15 +668,15 @@ test "cooler contract runner: SUSHI_CONTRACT_FIXTURE names the fixtures a run ta
 test "cooler contract runner: a pair runs when the selection names either arch's fixture, and only where both fixtures are set" {
     const dsv41 = [_][:0]const u8{ "DSV41_STQ_TINY", "DSV41_STQ_TINY_PM", "DSV41_TINY" };
     const qwen4 = [_][:0]const u8{ "QWEN4_STQ_TINY", "QWEN4_TEST_MODEL", "QWEN4_BF16_TINY" };
-    const hy4 = [_][:0]const u8{ "HY4_BF16_TINY", "HY4_STQ_TINY" };
-    try testing.expect(pairChosen(null, &dsv41, &hy4, true, true));
-    try testing.expect(!pairChosen(null, &dsv41, &hy4, true, false));
-    try testing.expect(!pairChosen(null, &dsv41, &hy4, false, true));
-    try testing.expect(pairChosen("HY4_STQ_TINY", &dsv41, &hy4, true, true));
-    try testing.expect(pairChosen("HY4_STQ_TINY", &hy4, &dsv41, true, true));
-    try testing.expect(!pairChosen("HY4_STQ_TINY", &dsv41, &qwen4, true, true));
+    const step5 = [_][:0]const u8{"STEP5_BF16_TINY"};
+    try testing.expect(pairChosen(null, &dsv41, &step5, true, true));
+    try testing.expect(!pairChosen(null, &dsv41, &step5, true, false));
+    try testing.expect(!pairChosen(null, &dsv41, &step5, false, true));
+    try testing.expect(pairChosen("STEP5_BF16_TINY", &dsv41, &step5, true, true));
+    try testing.expect(pairChosen("STEP5_BF16_TINY", &step5, &dsv41, true, true));
+    try testing.expect(!pairChosen("STEP5_BF16_TINY", &dsv41, &qwen4, true, true));
     try testing.expect(pairChosen("DSV41_STQ_TINY_PM", &dsv41, &qwen4, true, true));
-    try testing.expect(!pairChosen("HY4_STQ_TINY", &dsv41, &hy4, true, false));
+    try testing.expect(!pairChosen("STEP5_BF16_TINY", &dsv41, &step5, true, false));
 }
 
 test "cooler contract runner: dense BF16, pack-order EXL3, pair-major EXL3 and streamed layouts stay distinct" {
@@ -707,7 +702,7 @@ test "cooler contract runner: dense BF16, pack-order EXL3, pair-major EXL3 and s
 
 test "cooler contract: test_skip_warm skips the warm on a light load and never reaches a served load; a light load on the ledger opens, plans and seals it" {
     try testing.expectEqual(false, (model_mod.ModelConfig{}).test_skip_warm);
-    try testing.expectEqual(false, (@import("server_state.zig").ServerConfig{}).test_skip_warm);
+    try testing.expectEqual(false, (@import("runtime_state.zig").ServerConfig{}).test_skip_warm);
     try eachArch(struct {
         fn run(comptime C: type, dir: []const u8, ids: []const u32) !void {
             const cooler_warm = @import("cooler_warm.zig");
@@ -886,12 +881,12 @@ pub const Served = struct {
         errdefer self.release();
         _ = setenv("SUSHI_PREFIX_CACHE_DIR", self.cache_dir.ptr, 1);
         defer _ = unsetenv("SUSHI_PREFIX_CACHE_DIR");
-        const server_state = @import("server_state.zig");
+        const server_state = @import("runtime_state.zig");
         prefix_attach.attachPrefixCache(a, io, self.entry, .{
             .mem_resolver = null,
             .disk_resolver = null,
-            .ssm_checkpoint_stride = server_state.ssm_checkpoint_stride,
-            .ssm_checkpoint_max = server_state.ssm_checkpoint_max,
+            .ssm_checkpoint_stride = server_state.shared().ssm_checkpoint_stride,
+            .ssm_checkpoint_max = server_state.shared().ssm_checkpoint_max,
         }, .load);
         self.sch = scheduler.submitTestScheduler(a, 2);
         self.sch.kv_quant = null;

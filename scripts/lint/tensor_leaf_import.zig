@@ -50,6 +50,7 @@ const allowed_tier3_tensor = allowed_tier2_tensor ++ [_][]const u8{
 const allowed_host_src = [_][]const u8{
     "src/metal.zig",
     "src/io_util.zig",
+    "src/err_name.zig",
     "src/fill_marks.zig",
     "src/timeline_trace.zig",
     "src/log.zig",

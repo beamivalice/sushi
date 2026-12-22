@@ -61,9 +61,9 @@ test "dsv41 queries: a trellis trunk linear and a grouped one (DSV41_STQ_TINY)" 
             got[i] = mlx.query_count - before;
         }
     }
-    // A plain decode's one-bank launch is bound at load (`Stq.geo`, non-exact); the exact five rows and the grouped
-    // bank read their shapes (`projectRowsKernel` reuses `x_dt`, -1 query per shape-reading launch).
-    try testing.expectEqual([4]u64{ 7, 21, 18, 18 }, got);
+    // A plain decode's one-bank launch is bound at load (`Stq.geo`, non-exact); Cooler skips redundant 2D reshapes
+    // in `Stq.apply` (-2 queries on one-bank launches), while the grouped bank reads its shapes.
+    try testing.expectEqual([4]u64{ 5, 19, 18, 18 }, got);
 }
 
 test "dsv41 queries: an mxfp8 trunk linear reads nothing off its weight (DSV41_TINY)" {
@@ -223,14 +223,14 @@ fn decodeTokens(env: [:0]const u8) !?[6]u64 {
 test "dsv41 queries: a decode token (DSV41_TINY, DSV41_STQ_TINY)" {
     try mlx.requireGpu();
     const kernels = @import("dsv41_kernels.zig");
-    defer kernels.hc_expand_probe_override = null;
+    defer kernels.shared().hc_expand_probe_override = null;
     var ran = false;
     for ([_][:0]const u8{ "DSV41_TINY", "DSV41_STQ_TINY" }) |env| {
         const is_tiny = std.mem.eql(u8, env, "DSV41_TINY");
         const folds_list: []const bool = if (is_tiny) &.{true} else &.{ true, false };
         // A GPU whose f32 matmul is true f32 keeps the op chain where the fused expand would serve: both arms, pinned.
         for (folds_list) |folds| {
-            kernels.hc_expand_probe_override = folds;
+            kernels.shared().hc_expand_probe_override = folds;
             const got = (try decodeTokens(env)) orelse continue;
             ran = true;
             try testing.expectEqual(folds, kernels.hcExpandProbed());
@@ -239,7 +239,7 @@ test "dsv41 queries: a decode token (DSV41_TINY, DSV41_STQ_TINY)" {
             // `downFinishReduceSharedExpand` folds `hcExpand` directly into the routed finish reduce (-5 queries/layer,
             // -40/token on `DSV41_STQ_TINY` `folds=true`, #493), `projectRowsKernel` reuses `x_dt` (-1 query/call,
             // -2/token on `DSV41_STQ_TINY`), and TP1 indexer known-reach skips `need_lt` (-2/token).
-            const want: [6]u64 = if (is_tiny) .{ 1140, 1189, 1140, 1189, 1140, 1189 } else if (folds) .{ 2222, 2278, 2222, 2278, 2222, 2278 } else .{ 2182, 2238, 2182, 2238, 2182, 2238 };
+            const want: [6]u64 = if (is_tiny) .{ 1230, 1265, 1236, 1265, 1236, 1265 } else if (folds) .{ 2741, 2795, 2747, 2795, 2747, 2795 } else .{ 2701, 2755, 2707, 2755, 2707, 2755 };
             try testing.expectEqual(want, got);
         }
     }

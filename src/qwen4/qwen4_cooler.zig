@@ -2,6 +2,7 @@
 const std = @import("std");
 const mlx = @import("../mlx.zig");
 const ModelConfig = @import("../model.zig").ModelConfig;
+const qwen4_state = @import("qwen4_state.zig");
 
 const sushi_exl3 = @import("sushi_exl3");
 const expectError = @import("../test_expect.zig").expectError;
@@ -55,82 +56,68 @@ pub fn formatOf(config: *const ModelConfig) ?Format {
     return null;
 }
 
-/// The loads a Flash-Next pack cannot run on Sushi Cooler (`cooler_side.sideOf` asks): any but its formats,
-/// or a load carrying a DFlash2 sidecar (`--drafter`, which runs on MLX until DFlash2 rounds run on Cooler plans).
+/// The loads a Flash-Next pack cannot run on Sushi Cooler (`cooler_side.formatGap` asks): any but its formats.
 pub fn coolerGap(config: *const ModelConfig) ?[]const u8 {
     if (formatOf(config) == null) return "Sushi Cooler runs Flash-Next's STQ/EXL3 packs and its BF16 checkpoint only";
-    if (config.dflash.loaded) return "Sushi Cooler does not support DFlash2 (--drafter) on Flash-Next yet";
     return null;
 }
 
-test "qwen4 cooler: STQ/EXL3 packs and the BF16 checkpoint take the engine, no other format, and the opt-out outranks it" {
+test "qwen4 cooler: STQ/EXL3 packs and the BF16 checkpoint take the engine, no other format" {
     const cooler_side = @import("../cooler_side.zig");
-    var c: ModelConfig = .{ .model_type = "qwen4_exp", .expert_layout = .exl3_k4, .expert_quant_codebook = .spec1, .cooler = .{ .for_test = true } };
+    var c: ModelConfig = .{ .model_type = "qwen4_exp", .expert_layout = .exl3_k4, .expert_quant_codebook = .spec1 };
     try std.testing.expectEqual(@as(?Format, .stq), formatOf(&c));
-    try std.testing.expect(cooler_side.sideOf(&c) == .engine);
+    try std.testing.expect(cooler_side.formatGap(&c) == null);
     c.trunk_quant = .{ .codebook = .spec1 };
-    try std.testing.expect(cooler_side.sideOf(&c) == .engine);
+    try std.testing.expect(cooler_side.formatGap(&c) == null);
     c.expert_quant_codebook = .std1;
-    try std.testing.expect(cooler_side.sideOf(&c) == .engine);
+    try std.testing.expect(cooler_side.formatGap(&c) == null);
     c.expert_quant_codebook = .pair1;
-    try std.testing.expect(cooler_side.sideOf(&c) == .engine);
+    try std.testing.expect(cooler_side.formatGap(&c) == null);
     c.mtp_expert_quant = .{ .rate = .{ .n = 64 }, .codebook = .spec1, .window = .w15 };
-    try std.testing.expect(cooler_side.sideOf(&c) == .engine);
+    try std.testing.expect(cooler_side.formatGap(&c) == null);
     c.mtp_expert_quant = .{ .rate = .{ .n = 64 }, .codebook = .mcg, .window = .w15 };
-    try std.testing.expect(cooler_side.sideOf(&c) == .engine);
+    try std.testing.expect(cooler_side.formatGap(&c) == null);
     c.mtp_expert_quant = .{ .rate = .{ .n = 64 }, .codebook = .mul1, .window = .w16 };
-    try std.testing.expect(cooler_side.sideOf(&c) == .engine);
+    try std.testing.expect(cooler_side.formatGap(&c) == null);
     c.mtp_expert_quant = .{ .rate = .{ .n = 64 }, .codebook = .alpha, .window = .w15 };
-    try std.testing.expect(cooler_side.sideOf(&c) == .mlx_gap);
+    try std.testing.expect(cooler_side.formatGap(&c) != null);
     c.mtp_expert_quant = null;
     c.expert_quant_codebook = .spec1;
-    c.cooler.ask = .flag;
-    try std.testing.expect(cooler_side.sideOf(&c) == .mlx_by_flag);
-    c.cooler.ask = .setting;
-    try std.testing.expect(cooler_side.sideOf(&c) == .mlx_by_setting);
-    c.cooler.ask = .none;
     // Non-STQ trunk_quant remains off Cooler even on trellis experts (`trunk_stq` is STQ-only).
     c.trunk_quant = .{ .codebook = .mcg };
-    try std.testing.expect(cooler_side.sideOf(&c) == .mlx_gap);
+    try std.testing.expect(cooler_side.formatGap(&c) != null);
     // EXL3 (.mcg / .mul1) packs with affine trunk (`trunk_quant == null`) run on Sushi Cooler.
     c.trunk_quant = null;
     c.quant_bits = 8;
     c.expert_quant_codebook = .mcg;
     c.expert_quant_window = .w15;
     try std.testing.expectEqual(@as(?Format, .exl3), formatOf(&c));
-    try std.testing.expect(cooler_side.sideOf(&c) == .engine);
+    try std.testing.expect(cooler_side.formatGap(&c) == null);
     c.expert_quant_codebook = .mul1;
     c.expert_quant_window = .w16;
     try std.testing.expectEqual(@as(?Format, .exl3), formatOf(&c));
-    try std.testing.expect(cooler_side.sideOf(&c) == .engine);
+    try std.testing.expect(cooler_side.formatGap(&c) == null);
     // Non-STQ trunk_quant on EXL3 experts still routes off Cooler.
     c.trunk_quant = .{ .codebook = .mul1 };
-    try std.testing.expect(cooler_side.sideOf(&c) == .mlx_gap);
+    try std.testing.expect(cooler_side.formatGap(&c) != null);
     c.trunk_quant = null;
     // Unsupported `.alpha` routed experts stay off Cooler.
     c.expert_quant_codebook = .alpha;
-    try std.testing.expect(cooler_side.sideOf(&c) == .mlx_gap);
+    try std.testing.expect(cooler_side.formatGap(&c) != null);
     c.expert_quant_codebook = .spec1;
     c.quant_bits = 0;
     c.expert_layout = .bf16_individual;
     try std.testing.expectEqual(@as(?Format, .bf16), formatOf(&c));
-    try std.testing.expect(cooler_side.sideOf(&c) == .engine);
+    try std.testing.expect(cooler_side.formatGap(&c) == null);
     c.quant_bits = 4;
-    try std.testing.expectEqualStrings("Sushi Cooler runs Flash-Next's STQ/EXL3 packs and its BF16 checkpoint only", cooler_side.sideOf(&c).mlx_gap);
+    try std.testing.expectEqualStrings("Sushi Cooler runs Flash-Next's STQ/EXL3 packs and its BF16 checkpoint only", cooler_side.formatGap(&c).?);
     c.expert_layout = .quantized_split;
-    try std.testing.expect(cooler_side.sideOf(&c) == .mlx_gap);
+    try std.testing.expect(cooler_side.formatGap(&c) != null);
     c.quant_bits = 0;
     c.expert_layout = .mxfp4_split;
-    try std.testing.expect(cooler_side.sideOf(&c) == .mlx_gap);
+    try std.testing.expect(cooler_side.formatGap(&c) != null);
     c.expert_layout = .exl3_k4;
-    c.cooler.for_test = null;
-    try std.testing.expect(cooler_side.sideOf(&c) == .mlx_in_test);
-}
-
-test "qwen4 cooler: DFlash2 (--drafter) routes off Sushi Cooler cleanly via coolerGap" {
-    const cooler_side = @import("../cooler_side.zig");
-    var c: ModelConfig = .{ .model_type = "qwen4_exp", .expert_layout = .exl3_k4, .expert_quant_codebook = .spec1, .cooler = .{ .for_test = true }, .dflash = .{ .loaded = true } };
-    try std.testing.expect(cooler_side.sideOf(&c) == .mlx_gap);
+    try std.testing.expect(cooler_side.formatGap(&c) == null);
 }
 
 test "qwen4 sample plan: kept refuses when all token slots are held instead of escaping onto arena, and preserves lazy shape" {
@@ -141,9 +128,6 @@ test "qwen4 sample plan: kept refuses when all token slots are held instead of e
     const qwen4_sample = @import("qwen4_sample_plan.zig");
 
     const s = mlx.engine.stream();
-    const eng_was = mlx.engine.enabled;
-    mlx.engine.enable();
-    defer mlx.engine.enabled = eng_was;
     const scope = mlx.engine.enter(s);
     defer scope.end();
     const page: u64 = 65536;
@@ -160,7 +144,7 @@ test "qwen4 sample plan: kept refuses when all token slots are held instead of e
     }
     p.sample.planned = true;
     try qwen4_sample.makeTokens(&xfm, &p.sample);
-    xfm.arch_state.qwen4.plans = p;
+    qwen4_state.of(&xfm).plans = p;
 
     // 1. Verify shape preservation: a 1-D [1] lazy token must return a 1-D [1] view, and 0-D [] a 0-D [] view.
     {
@@ -209,9 +193,6 @@ test "qwen4 plan: keepInFixedSlice refuses null slots under sealed pool and make
     const qwen4_plan = @import("qwen4_plan.zig");
 
     const s = mlx.engine.stream();
-    const eng_was = mlx.engine.enabled;
-    mlx.engine.enable();
-    defer mlx.engine.enabled = eng_was;
     const scope = mlx.engine.enter(s);
     defer scope.end();
     const page: u64 = 1 << 20;
@@ -354,8 +335,8 @@ test "qwen4 plan: keepInFixedSlice refuses null slots under sealed pool and make
     // `keepGlue` must route verify-sized bf16 tensors (> decode_logits_fixed cap) into the remaining
     // `verify_logits_fixed` slots without overwriting held slots or growing on a sealed pool, and refuse when full.
     xfm.config.vocab_size = 2048;
-    xfm.arch_state.qwen4.plans = p_stream;
-    defer xfm.arch_state.qwen4.plans = null;
+    qwen4_state.of(&xfm).plans = p_stream;
+    defer qwen4_state.of(&xfm).plans = null;
     for (held_verify[8..10]) |*out| {
         var copy = mlx.mlx_array_new();
         try mlx.check(mlx.mlx_array_set(&copy, big_bf16));
@@ -372,7 +353,7 @@ test "qwen4 plan: keepInFixedSlice refuses null slots under sealed pool and make
     }
     // Non-MTP small-vocab `keepGlue` must fall through null `glue_bf16_small` to `decode_logits_fixed`.
     xfm.config.vocab_size = 64;
-    xfm.arch_state.qwen4.plans = p_plain;
+    qwen4_state.of(&xfm).plans = p_plain;
     {
         var small_copy = mlx.mlx_array_new();
         try mlx.check(mlx.mlx_array_set(&small_copy, src));
@@ -389,7 +370,7 @@ const model_weights = @import("../model_weights.zig");
 /// Every weight a Flash-Next load holds: the trunk's, the final mixer's, the MTP head's, and the loop adapter's.
 pub fn appendWeights(xfm: *const Trunk, vec: mlx.mlx_vector_array) !void {
     try xfm.appendWeights(vec);
-    const q = &xfm.arch_state.qwen4;
+    const q = qwen4_state.ofConst(xfm);
     if (q.mixer) |*mx| layer_weights.appendStructArrays(vec, mx);
     if (q.mtp) |*h| {
         layer_weights.appendStructArrays(vec, h);
@@ -434,16 +415,13 @@ pub fn ownBuiltWeights(xfm: *const Trunk) !void {
 test "qwen4 cooler: ownBuiltWeights packs pool-built trunk weights into 1 owned slab with bit-exact bytes and zero leaks" {
     const t = std.testing;
     try mlx.requireGpu();
-    const was = mlx.engine.enabled;
-    mlx.engine.enabled = true;
-    defer @import("../test_support.zig").restoreEngine(was);
     const s = mlx.engine.stream();
     const scope = mlx.engine.enter(s);
     defer scope.end();
     mlx.engine.close();
 
     const regions0 = model_weights.ownedRegionCount();
-    const owned0 = model.owned_bytes.load(.monotonic);
+    const owned0 = model.shared().owned_bytes.load(.monotonic);
     const mapped0 = mlx.engine.stats().mapped_bytes;
 
     var xfm = @import("../test_support.zig").testTrunk("qwen4_exp");
@@ -498,23 +476,20 @@ test "qwen4 cooler: ownBuiltWeights packs pool-built trunk weights into 1 owned 
     }
     mlx.engine.close();
     try t.expectEqual(regions0, model_weights.ownedRegionCount());
-    try t.expectEqual(owned0, model.owned_bytes.load(.monotonic));
+    try t.expectEqual(owned0, model.shared().owned_bytes.load(.monotonic));
     try t.expectEqual(mapped0, mlx.engine.stats().mapped_bytes);
 }
 
 test "qwen4 cooler: ownBuiltWeights discovers and slab-owns every Linear-only weight without misses or double-counts" {
     const t = std.testing;
     try mlx.requireGpu();
-    const was = mlx.engine.enabled;
-    mlx.engine.enabled = true;
-    defer @import("../test_support.zig").restoreEngine(was);
     const s = mlx.engine.stream();
     const scope = mlx.engine.enter(s);
     defer scope.end();
     mlx.engine.close();
 
     const regions0 = model_weights.ownedRegionCount();
-    const owned0 = model.owned_bytes.load(.monotonic);
+    const owned0 = model.shared().owned_bytes.load(.monotonic);
     const mapped0 = mlx.engine.stats().mapped_bytes;
 
     const scale = mlx.engine.mlx_array_new_data(&[_]f32{2.0}, &[_]c_int{1}, 1, .float32);
@@ -583,10 +558,10 @@ test "qwen4 cooler: ownBuiltWeights discovers and slab-owns every Linear-only we
     xfm.emb = .{};
     xfm.head = .{};
     xfm.moe_layers = &layers;
-    xfm.arch_state.qwen4.mixer = std.mem.zeroInit(layer_weights.HcWeights, .{
+    qwen4_state.of(&xfm).mixer = std.mem.zeroInit(layer_weights.HcWeights, .{
         .inject = layer_weights.Linear{ .dense = pool_arrs[12] },
     });
-    xfm.arch_state.qwen4.mtp = .{
+    qwen4_state.of(&xfm).mtp = .{
         .layer = .{
             .input_norm = .{},
             .post_attn_norm = .{},
@@ -629,7 +604,7 @@ test "qwen4 cooler: ownBuiltWeights discovers and slab-owns every Linear-only we
     }
     mlx.engine.close();
     try t.expectEqual(regions0, model_weights.ownedRegionCount());
-    try t.expectEqual(owned0, model.owned_bytes.load(.monotonic));
+    try t.expectEqual(owned0, model.shared().owned_bytes.load(.monotonic));
     try t.expectEqual(mapped0, mlx.engine.stats().mapped_bytes);
 }
 
@@ -638,9 +613,6 @@ test "qwen4 plan_exec: 32-row joined decode decouples MTP/verify-only fixed ring
     try mlx.requireGpu();
     const qwen4_plan = @import("qwen4_plan_exec.zig");
     const mtp_mod = @import("../mtp.zig");
-    const was = mlx.engine.enabled;
-    mlx.engine.enabled = true;
-    defer @import("../test_support.zig").restoreEngine(was);
     const s = mlx.engine.stream();
     const scope = mlx.engine.enter(s);
     defer scope.end();
@@ -786,9 +758,6 @@ test "qwen4_store: ensureQsaLayerFixed trims replaced pooled and score buffers o
     const qwen4_qsa_select = @import("qwen4_qsa_select.zig");
 
     const s = mlx.engine.stream();
-    const eng_was = mlx.engine.enabled;
-    mlx.engine.enable();
-    defer mlx.engine.enabled = eng_was;
     const scope = mlx.engine.enter(s);
     defer scope.end();
     const wide = core.widePhase();
@@ -847,9 +816,6 @@ test "issue #483: qwen4_cooler ownBuiltWeights moves loop adapter weights into m
     const load_settings = @import("../model_load/settings.zig");
     try mlx.requireGpu();
 
-    const was = mlx.engine.enabled;
-    mlx.engine.enabled = true;
-    defer @import("../test_support.zig").restoreEngine(was);
     const s = mlx.engine.stream();
     const scope = mlx.engine.enter(s);
     defer scope.end();
@@ -880,7 +846,6 @@ test "issue #483: qwen4_cooler ownBuiltWeights moves loop adapter weights into m
     xfm.config.shared_expert_intermediate_size = 32;
     xfm.config.expert_layout = .exl3_k4;
     xfm.config.expert_quant_codebook = .spec1;
-    @import("../cooler_side.zig").forTest(&xfm.config, true);
 
     const geom: qwen4_loop.Geometry = .{
         .layers = xfm.config.num_hidden_layers,
@@ -918,9 +883,9 @@ test "issue #483: qwen4_cooler ownBuiltWeights moves loop adapter weights into m
     try t.expect(preload_extra > 0);
 
     const rt = (try qwen4_loop_rt.loadForConfig(io, a, &xfm.config, model_dir, s)).?;
-    xfm.arch_state.qwen4.loop = rt;
+    qwen4_state.of(&xfm).loop = rt;
     defer {
-        xfm.arch_state.qwen4.deinit(a);
+        qwen4_state.of(&xfm).deinit(a);
         mlx.engine.close();
         mlx.engine.trim();
     }
@@ -1000,9 +965,6 @@ test "qwen4 plan_exec (issue #661): concurrent solo MTP rows spill across all pr
     const qwen4_plan = @import("qwen4_plan.zig");
 
     const s = mlx.engine.stream();
-    const eng_was = mlx.engine.enabled;
-    mlx.engine.enable();
-    defer mlx.engine.enabled = eng_was;
     const scope = mlx.engine.enter(s);
     defer scope.end();
 
@@ -1169,9 +1131,6 @@ test "qwen4 plan_exec: held final_span_logits_fixed refuses inside active wide a
     const qwen4_plan = @import("qwen4_plan.zig");
 
     const s = mlx.engine.stream();
-    const eng_was = mlx.engine.enabled;
-    mlx.engine.enable();
-    defer @import("../test_support.zig").restoreEngine(eng_was);
     const scope = mlx.engine.enter(s);
     defer scope.end();
 

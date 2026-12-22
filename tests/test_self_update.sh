@@ -78,21 +78,22 @@ if [ -z "$NEW" ]; then
     NEW="$WORK/next/bin/sushi"
 fi
 
-# The release.yml packaging, ad-hoc signed: `stage <binary> <dir> [nolib|corrupt_bento]`.
+# The release.yml packaging, ad-hoc signed: `stage <binary> <dir> [broken|corrupt_bento]`.
 stage() {
     local bin="$1" dir="$2"
     mkdir -p "$dir/lib"
     cp "$bin" "$dir/sushi"
     [ -x "$(dirname "$bin")/bento" ] && cp "$(dirname "$bin")/bento" "$dir/bento"
     cp LICENSE LICENSE-APACHE-2.0 NOTICE "$dir/"
-    cp lib/mlx/lib/*.dylib lib/mlx/lib/mlx.metallib "$dir/lib/"
     [ -f "$(dirname "$bin")/../lib/sushi.metallib" ] && cp "$(dirname "$bin")/../lib/sushi.metallib" "$dir/lib/"
-    install_name_tool -change @rpath/libmlxc.dylib @executable_path/lib/libmlxc.dylib "$dir/sushi" 2>/dev/null
-    install_name_tool -change @rpath/libmlx.dylib @loader_path/libmlx.dylib "$dir/lib/libmlxc.dylib" 2>/dev/null
-    install_name_tool -add_rpath @loader_path "$dir/lib/libmlx.dylib" 2>/dev/null
-    for f in "$dir/lib/"*.dylib "$dir/sushi"; do codesign --force --sign - "$f" 2>/dev/null; done
+    [ -f "$(dirname "$bin")/../engine/lib/libsushi_engine.dylib" ] && cp "$(dirname "$bin")/../engine/lib/libsushi_engine.dylib" "$dir/lib/"
+    for f in "$dir/lib/"*.dylib "$dir/sushi"; do [ -f "$f" ] && codesign --force --sign - "$f" 2>/dev/null; done
     [ -f "$dir/bento" ] && codesign --force --sign - "$dir/bento" 2>/dev/null
-    [ "${3:-}" = nolib ] && rm -rf "$dir/lib"
+    if [ "${3:-}" = broken ]; then
+        printf '#!/bin/sh\nexit 1\n' > "$dir/sushi"
+        chmod 755 "$dir/sushi"
+        codesign --force --sign - "$dir/sushi" 2>/dev/null || true
+    fi
     if [ "${3:-}" = corrupt_bento ]; then
         printf '#!/bin/sh\nexit 1\n' > "$dir/bento"
         chmod 755 "$dir/bento"
@@ -100,7 +101,7 @@ stage() {
     fi
     return 0
 }
-# `pack <name> <binary> [nolib]`: a release tarball and its .sha256 under $WORK/rel/<name>.
+# `pack <name> <binary> [broken|corrupt_bento]`: a release tarball and its .sha256 under $WORK/rel/<name>.
 pack() {
     local out="$WORK/rel/$1"
     mkdir -p "$out/src"
@@ -126,7 +127,7 @@ upd() { "$INST/sushi" update "$@" > "$WORK/upd.log" 2>&1; }
 echo "  staging the releases..."
 stage "$BINARY" "$INST"
 pack good "$NEW"
-pack broken "$NEW" nolib
+pack broken "$NEW" broken
 pack corrupt_bento "$NEW" corrupt_bento
 mkdir -p "$WORK/rel/corrupt"
 cp "$WORK/rel/good/"* "$WORK/rel/corrupt/"

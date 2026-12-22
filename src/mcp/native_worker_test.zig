@@ -4236,8 +4236,8 @@ test "mcp_native_worker: thinking watchdog halfway nudge, budget cap, error/exha
     const a = std.testing.allocator;
     const io = std.testing.io;
 
-    const prev_limit = worker_types.thinking_watchdog_chars.swap(20, .monotonic);
-    defer worker_types.thinking_watchdog_chars.store(prev_limit, .monotonic);
+    const prev_limit = worker_types.thinkingWatchdogChars().swap(20, .monotonic);
+    defer worker_types.thinkingWatchdogChars().store(prev_limit, .monotonic);
 
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();

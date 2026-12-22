@@ -1,0 +1,59 @@
+# Mutable globals / BSS / threadlocal symbols safe to exist per-unit under `-Dunits`.
+# Parsed by `scripts/unit_globals.py`. Lines starting with `~` are Python regular expressions;
+# all other non-comment lines are exact symbol matches.
+#
+# Never allowlist process-wide mutable state read or written across units: wrap it in
+# `Shared(T)` or `SharedThreadLocal(T)` from `src/shared_cell.zig` instead.
+
+# Zig standard library, compiler, runtime, and Mach-O linker temporaries
+~^(std|debug|heap|Progress|Io|c|ltmp|start|Thread|posix|fmt|os|process|crypto|hash|unicode|math|sort|mem|time|json|array_list|builtin|testing|meta|compiler_rt|Target|zig|jmptab|objc)(\.|_|$|\d)
+~^mh_[a-z0-9_]+$
+
+# Anonymous compiler/linker constants and string tables
+~^(__anon|__unnamed|\.str|l_|OBJC_|_OBJC_)
+
+# `Shared(T)` cached pointer slot in consumer units (backing `.storage` lives only in the owner unit)
+~^shared_cell\.Shared(Impl)?\(.*\)\.cached$
+# `device.state_cell` inline consumer cache (same pattern as `Shared(T).cached` in standalone `sushi_device` module)
+~^device\.state_cell\.cached$
+
+# Pure deterministic mathematical memoization tables for `expert_exl3.maxAbsWeight(dec, rate)`
+~^expert_exl3\.max_abs_(scalar|pair1|tabled)_cache$
+
+# Read-once environment caches (every unit reads the same immutable process environment)
+~(_env$|_env_cached$|\.env_cache$|\.Env\.on$)
+dsv41.dsv41_mla.all_gather_logits_dtype_cache
+dsv41.dsv41_mla.attn_full_span_cache
+dsv41.dsv41_mla.sp_index_auto_cache
+dsv41.dsv41_moe.EngramDiag.env
+
+# Read-once immutable OS/hardware probe caches (identical value in every unit)
+status.cached_total_mem
+status.cached_page_size
+
+# Lazy immutable Cooler Metal kernel handles & config LRU caches (backed by cooler.o's single PSO/metallib cache)
+~(_def$|_kernel$|_cfgs$)
+sampler_draw.kernel
+sampler_draw.reject_kernel
+sampler_draw.sd1_kernels
+sampler_draw.rej_par_kernels
+sampler_draw.configs
+sampler_draw.reject_configs
+sampler_draw.rej_par_cfgs
+dsv41.dsv41_qat.hc_split_eps
+
+# Read-once immutable metallib catalog readiness caches (identical across units)
+dsv41.dsv41_kernels.hc_pre_all_nax_cache
+dsv41.dsv41_kernels.hc_pre_nax_cache
+dsv41.dsv41_kernels.rope_tail_v4_cache
+dsv41.dsv41_moe.engram_abl_ready_cache
+dsv41.dsv41_moe.engram_pack_ready_cache
+dsv41.dsv41_moe.gate_nax_ready_cache
+dsv41.dsv41_projection.abl_proj_ready_cache
+
+# One-time log / warning latches and per-unit diagnostic counters
+~(_logged$|logged_|\.logged$|_warned$|\.warned$|_once$|once_|\.Once$)
+
+# Monotonic PID-scoped temp-filename counters (unique per PID + atomic sequence; never compared across units)
+expert_stream.bias_auto.tmp_seq
+core.shard.atomic_tmp_seq

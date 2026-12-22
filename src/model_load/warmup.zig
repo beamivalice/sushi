@@ -16,8 +16,7 @@ const io_util = @import("../io_util.zig");
 const load_clock = @import("../load_clock.zig");
 const log = @import("../log.zig");
 const tp = @import("../tp.zig");
-const services_mod = @import("../scheduler/services.zig");
-const arch_handle = @import("../arch/handle.zig");
+const services_mod = @import("../arch/sched_types.zig");
 const arch_load = @import("../arch/handle.zig");
 const arch_state = @import("../arch/handle.zig");
 const arch_cooler = @import("../arch/handle.zig");
@@ -44,12 +43,10 @@ pub fn warmLoad(io: std.Io, a: std.mem.Allocator, config: *const ModelConfig, xf
     if (comptime @import("builtin").is_test) {
         if (config.test_skip_warm) {
             // A light load still ends with the plans and the seal a served load's warm leaves.
-            if (arch_handle.onEngine(null, config)) {
-                try arch_cooler.planLoad(xfm);
-                arch_cooler.warmEnded(xfm);
-                if (!xfm.warm_skipped) mlx.engine.warmSkipped();
-                xfm.warm_skipped = true;
-            }
+            try arch_cooler.planLoad(xfm);
+            arch_cooler.warmEnded(xfm);
+            if (!xfm.warm_skipped) mlx.engine.warmSkipped();
+            xfm.warm_skipped = true;
             return;
         }
     }
@@ -62,12 +59,10 @@ pub fn warmLoad(io: std.Io, a: std.mem.Allocator, config: *const ModelConfig, xf
 pub fn warmLoadWith(io: std.Io, a: std.mem.Allocator, config: *const ModelConfig, xfm: *Trunk, verify_cap: ?u32, aux_head: ?*anyopaque, kv: trunk.KVQuantConfig, pipelines: ?*cooler_pipelines.Plan) !void {
     if (comptime @import("builtin").is_test) {
         if (config.test_skip_warm) {
-            if (arch_handle.onEngine(null, config)) {
-                try arch_cooler.planLoad(xfm);
-                arch_cooler.warmEnded(xfm);
-                if (!xfm.warm_skipped) mlx.engine.warmSkipped();
-                xfm.warm_skipped = true;
-            }
+            try arch_cooler.planLoad(xfm);
+            arch_cooler.warmEnded(xfm);
+            if (!xfm.warm_skipped) mlx.engine.warmSkipped();
+            xfm.warm_skipped = true;
             return;
         }
     }
@@ -79,25 +74,21 @@ pub fn warmLoadWith(io: std.Io, a: std.mem.Allocator, config: *const ModelConfig
         load_clock.outerWarmDone(warm_clock, made.ns -| made_before.ns, made.count -| made_before.count);
     }
     const warmup_start = std.Io.Timestamp.now(io, .awake);
-    const on_engine = arch_handle.onEngine(null, config);
     const plan = pipelines;
     // Any early error before `.warm` completion is exchanged must abort TP warm symmetrically
     // so peer ranks parked in `followUntilWarmDone` fail fast instead of hanging in a collective.
     var tp_warm_done = false;
     errdefer if (!tp_warm_done) tp.abortWarm();
-    // Gate `bias_adaptive` off across every warmup stage (Cooler including unclamped `longest`,
-    // verify/spec, and legacy MLX early return) so synthetic boot forwards never mutate or log.
+    // Gate `bias_adaptive` off across every warmup stage (Cooler including unclamped `longest`
+    // and verify/spec) so synthetic boot forwards never mutate or log.
     const prev_warming = if (xfm.expert_stream) |eng| eng.warming else false;
     if (xfm.expert_stream) |eng| eng.setWarming(true);
     defer if (xfm.expert_stream) |eng| eng.setWarming(prev_warming);
-    if (on_engine) arch_cooler.warmBegins(xfm);
+    arch_cooler.warmBegins(xfm);
     xfm.warmup() catch |err| {
         var cause: [512]u8 = undefined;
-        if (on_engine) {
-            log.err("Warmup failed ({s}: {s}); a load on Sushi Cooler does not serve without it\n", .{ @errorName(err), weights_mod.latchedCause(&cause) });
-            return err;
-        }
-        log.warn("Warmup failed ({s}: {s}); continuing without it — first request may be slow.\n", .{ @errorName(err), weights_mod.latchedCause(&cause) });
+        log.err("Warmup failed ({s}: {s}); a load on Sushi Cooler does not serve without it\n", .{ @errorName(err), weights_mod.latchedCause(&cause) });
+        return err;
     };
     const warmup_ns: u64 = @intCast(warmup_start.untilNow(io, .awake).nanoseconds);
     log.info("Warmup complete ({d} ms).\n", .{warmup_ns / std.time.ns_per_ms});
@@ -107,18 +98,10 @@ pub fn warmLoadWith(io: std.Io, a: std.mem.Allocator, config: *const ModelConfig
     } else {
         if (verify_cap) |cap| arch_load.warmVerify(config, xfm, cap, kv) catch |err| {
             var cause: [512]u8 = undefined;
-            if (on_engine) {
-                log.err("[spec-warmup] failed ({s}: {s}); a load on Sushi Cooler does not serve without it\n", .{ @errorName(err), weights_mod.latchedCause(&cause) });
-                return err;
-            }
-            log.warn("[spec-warmup] failed ({s}: {s}); the first round at each width pays its kernel compile inside the round.\n", .{ @errorName(err), weights_mod.latchedCause(&cause) });
+            log.err("[spec-warmup] failed ({s}: {s}); a load on Sushi Cooler does not serve without it\n", .{ @errorName(err), weights_mod.latchedCause(&cause) });
+            return err;
         };
         arch_load.warmSpec(io, config, xfm, aux_head, kv);
-        if (!on_engine) {
-            if (tp.on() and tp.isLead()) try tp.lead(.warm, .{ .arg = 1 }, &.{});
-            tp_warm_done = true;
-            return;
-        }
         // The served warm runs to make pipelines: a manifest that holds the marker of a warm that ran whole under this load's
         // shape has made every one, and the warm skips its requests (`cooler_warm.warmServed`); a request that compiles one
         // late writes it in for the next load.
@@ -130,7 +113,6 @@ pub fn warmLoadWith(io: std.Io, a: std.mem.Allocator, config: *const ModelConfig
         if (tp.on() and tp.isLead()) try tp.lead(.warm, .{ .arg = 1 }, &.{});
         tp_warm_done = true;
     }
-    if (!on_engine) return;
     arch_cooler.planLoad(xfm) catch |err| {
         var cause: [512]u8 = undefined;
         log.err("[plan] the load's plans were not built ({s}: {s}); a load on the static bill does not serve without them\n", .{ @errorName(err), weights_mod.latchedCause(&cause) });
@@ -239,8 +221,8 @@ pub fn runPrefillUbench(alloc: std.mem.Allocator, xfm: *Trunk, tok: ?*Tokenizer,
         if (enc.len == 0) break :blk;
         for (ids, 0..) |*v, i| v.* = @intCast(enc[i % enc.len]);
     };
-    defer exl3_kernels.nax_reference_override = false;
-    defer @import("sushi_exl3").trunk_gemm.enabled = true;
+    defer exl3_kernels.setNaxReferenceOverride(false);
+    defer @import("sushi_exl3").trunk_gemm.setEnabled(true);
     const had_error = mlx.errorPending();
     defer xfm.resetCache() catch {};
     const shape = [_]c_int{ 1, @intCast(rows) };
@@ -262,9 +244,9 @@ pub fn runPrefillUbench(alloc: std.mem.Allocator, xfm: *Trunk, tok: ?*Tokenizer,
     }
     for (opts.arms) |arm| {
         if (opts.decoded_lever)
-            @import("sushi_exl3").trunk_gemm.enabled = if (arm) |a| a else true
+            @import("sushi_exl3").trunk_gemm.setEnabled(if (arm) |a| a else true)
         else
-            exl3_kernels.nax_reference_override = if (arm) |a| !a else false;
+            exl3_kernels.setNaxReferenceOverride(if (arm) |a| !a else false);
         var engine0 = mlx.engine.stats();
         for (0..n + 1) |iter| {
             if (opts.kv == 0) {
@@ -437,7 +419,7 @@ pub fn decodeFwdUbench(allocator: std.mem.Allocator, xfm_ptr: *Trunk) !void {
             @as(f64, @floatFromInt(submit_cpu_ns)) / 1.0e6 / dn,
             @as(f64, @floatFromInt(ops_total)) / dn,
         });
-        if (mlx.engine.enabled) {
+        if (mlx.engine.isEnabled()) {
             const e = mlx.engine.stats();
             log.info("[fwd-ubench] engine: {d:.0} dispatches behind {d:.0} barriers, {d:.1} command buffers, {d:.1} waits, {d:.0} imports, {d:.1} lends per forward; slice updates {d} in place, {d} copied; pool {d} MB; GPU waits {d:.3} ms, commits {d:.3} ms per forward; GPU busy {d:.3} ms and idle between passes {d:.3} ms per forward ({d} buffers untimed); pauses per forward under 20 us / 100 us / 1 ms / longer: {d:.1} ({d:.3} ms) / {d:.1} ({d:.3} ms) / {d:.1} ({d:.3} ms) / {d:.1} ({d:.3} ms)\n", .{
                 @as(f64, @floatFromInt(e.dispatches - engine0.dispatches)) / dn,
@@ -465,23 +447,6 @@ pub fn decodeFwdUbench(allocator: std.mem.Allocator, xfm_ptr: *Trunk) !void {
             });
             mlx.engine.logKernelProfile(dn);
         }
-        if (std.c.getenv("SUSHI_DECODE_FWD_GRAPH")) |path| {
-            const ti = try mlx.newData(tok, &tsh, .int32);
-            defer _ = mlx.mlx_array_free(ti);
-            const lg = try xfm_ptr.forwardWith(&ctx, ti);
-            defer _ = mlx.mlx_array_free(lg);
-            if (std.c.fopen(path, "w")) |f| {
-                const outs = mlx.mlx_vector_array_new_value(lg);
-                defer _ = mlx.mlx_vector_array_free(outs);
-                const namer = mlx.mlx_node_namer_new();
-                defer _ = mlx.mlx_node_namer_free(namer);
-                _ = mlx.mlx_print_graph(f, namer, outs);
-                _ = std.c.fclose(f);
-                log.info("[fwd-ubench] graph written to {s}\n", .{std.mem.sliceTo(path, 0)});
-            }
-            _ = mlx.mlx_array_eval(lg);
-        }
-
         ctx.skip_lm_head = true;
         for (0..3) |_| {
             const ti = try mlx.newData(tok, &tsh, .int32);

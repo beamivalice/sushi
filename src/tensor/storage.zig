@@ -5,16 +5,10 @@
 
 const std = @import("std");
 const builtin = @import("builtin");
-const build_options = @import("build_options");
 const metal = @import("../metal.zig");
-const metal_mlx = @import("../metal_mlx.zig");
 const mlx = @import("../mlx.zig");
 const plan_trace = @import("plan/plan_trace.zig");
 const pool_class = @import("pool_class.zig");
-
-/// True when `libmlxc` and MLX↔Cooler boundary interop (`importMlxArray`, `lendTensor`, `.mlx` stores)
-/// are compiled in; false for zero-`libmlxc` targets (`-Denable-mlx=false` / `test-encoder-nomlx`).
-pub const enable_mlx: bool = !@hasDecl(build_options, "enable_mlx") or build_options.enable_mlx;
 
 pub const max_dims = 8;
 pub const Dtype = mlx.mlx_dtype;
@@ -794,9 +788,7 @@ pub const MappedStorage = struct {
         hooks.removeWriter(store);
         switch (store.origin) {
             .pool, .held, .dry, .arena => unreachable,
-            .mlx => |kept| if (comptime enable_mlx) {
-                _ = mlx.mlx_array_free(kept);
-            } else unreachable,
+            .mlx => unreachable,
             .mapped => |m| {
                 if (m.slab) |slab| {
                     releaseMappedSlab(slab, counters, stats);
@@ -839,34 +831,9 @@ pub const MappedStorage = struct {
         (metal.device() catch return).touchSync();
     }
 
-    /// Imports an already-validated non-empty MLX array into an engine tensor without copying its Metal buffer.
-    pub fn importMlxArray(boxes: *BoxPool, stats: *Stats, a: mlx.mlx_array, dims: []const c_int) Error!*Tensor {
-        if (comptime !enable_mlx) return error.MlxAtRest;
-        var available = false;
-        try mlx.check(mlx._mlx_array_is_available(&available, a));
-        if (!available) try mlx.check(mlx.rawArrayEval(a));
-        const ptr: [*]u8 = @constCast(mlx.mlx_array_data_uint8(a) orelse return error.NotEvaluated);
-        var raw: ?*anyopaque = null;
-        var at: usize = 0;
-        try mlx.check(mlx._mlx_array_metal_buffer(&raw, &at, a));
-        const dtype = mlx.mlx_array_dtype(a);
-        const t = try boxes.box();
-        errdefer boxes.unbox(t);
-        try t.setShape(dims);
-        const strides = mlx.mlx_array_strides(a);
-        for (0..t.ndim) |axis| t.strides[axis] = strides[axis];
-        t.refreshRowContiguous();
-        t.dtype = dtype;
-        t.offset = 0;
-        var kept = mlx.mlx_array_new();
-        errdefer _ = mlx.mlx_array_free(kept);
-        try mlx.check(mlx.mlx_array_set(&kept, a));
-        const raw_buf = raw orelse return error.NotEvaluated;
-        const store = gpa.create(Store) catch return error.OutOfMemory;
-        store.* = .{ .buffer = metal.Buffer.fromExternal(raw_buf), .at = at, .ptr = ptr, .len = metal_mlx.span(a) * itemSize(dtype), .origin = .{ .mlx = kept } };
-        t.store = store;
-        stats.imports += 1;
-        return t;
+    /// Zero-MLX build: MLX array import is permanently disabled.
+    pub fn importMlxArray(_: *BoxPool, _: *Stats, _: mlx.mlx_array, _: []const c_int) Error!*Tensor {
+        return error.MlxAtRest;
     }
 };
 
@@ -908,12 +875,8 @@ pub const LendQueue = struct {
 };
 
 /// Whether `t` reads the whole of the MLX array `a` as `a` itself does.
-pub fn sameLayout(t: *const Tensor, a: mlx.mlx_array) bool {
-    if (comptime !enable_mlx) return false;
-    if (t.dtype != mlx.mlx_array_dtype(a) or !std.mem.eql(c_int, t.dims(), mlx.getShape(a))) return false;
-    const strides = mlx.mlx_array_strides(a);
-    for (0..t.ndim) |axis| if (t.strides[axis] != strides[axis]) return false;
-    return true;
+pub fn sameLayout(_: *const Tensor, _: mlx.mlx_array) bool {
+    return false;
 }
 
 /// Whether a lend of `t` is made for one call and freed after it. MLX bills and wires every buffer it wraps for as
@@ -934,33 +897,11 @@ pub fn lendsOnce(t: *const Tensor) bool {
 /// offset 0. A wrapped mapping keeps no such array (`lendsOnce`): the one returned is the caller's to free once MLX
 /// has taken it.
 pub fn lendTensor(
-    t: *Tensor,
-    stats: *Stats,
-    twin_gone_cb: *const fn (?*anyopaque) callconv(.c) void,
+    _: *Tensor,
+    _: *Stats,
+    _: *const fn (?*anyopaque) callconv(.c) void,
 ) Error!mlx.mlx_array {
-    if (comptime !enable_mlx) return error.MlxAtRest;
-    if (t.store.origin == .mlx and sameLayout(t, t.store.origin.mlx)) {
-        var twin = mlx.raw.mlx_array_new();
-        errdefer _ = mlx.raw.mlx_array_free(twin);
-        try mlx.check(mlx.raw.mlx_array_set(&twin, t.store.origin.mlx));
-        t.twin = twin;
-        return twin;
-    }
-    t.store.refs += 1;
-    _ = t.store.lent.fetchAdd(1, .monotonic);
-    const arr = mlx.raw.mlx_array_new_data_managed_payload(t.store.ptr, &t.shape, t.ndim, t.dtype, t.store, twin_gone_cb);
-    if (arr.ctx == null) {
-        _ = t.store.lent.fetchSub(1, .monotonic);
-        t.store.refs -= 1;
-        return error.MlxError;
-    }
-    stats.lends += 1;
-    if (t.store.origin == .mapped) {
-        stats.mapped_lends += 1;
-        return arr;
-    }
-    t.twin = arr;
-    return arr;
+    return error.MlxAtRest;
 }
 
 /// Whether no one else reads `store`'s bytes, so that a write into them changes nothing another holder sees. For
@@ -975,12 +916,7 @@ pub fn soleWith(store: *const Store, extra_refs: u32) Error!bool {
     if (store.refs != 1 + extra_refs) return false;
     switch (store.origin) {
         .pool, .dry, .arena => return true,
-        .mlx => |kept| {
-            if (comptime !enable_mlx) unreachable;
-            var only = false;
-            try mlx.check(mlx._mlx_array_is_donatable(&only, kept));
-            return only;
-        },
+        .mlx => unreachable,
         // A wrapped mapping is its maker's (a weight), never written in place, but a state owner's own.
         .mapped => |mp| return mp.owned,
         .held => return false,

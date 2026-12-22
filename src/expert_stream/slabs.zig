@@ -6,6 +6,7 @@
 //! `txn.zig`, `prefetch.zig`, `tensor/core.zig`, or architecture modules.
 const std = @import("std");
 const builtin = @import("builtin");
+const shared_cell = @import("../shared_cell.zig");
 const mlx = @import("../mlx.zig");
 const log = @import("../log.zig");
 const io_mod = @import("../expert_io.zig");
@@ -26,7 +27,13 @@ const Ragged = sushi_exl3.Ragged;
 pub const HELD_MAX: usize = 2 * quant.component_count;
 pub const PENDING_READERS_MAX: usize = 2 * HELD_MAX;
 
-pub var slab_release_timeouts: std.atomic.Value(u64) = .init(0);
+pub const SharedState = struct {
+    slab_release_timeouts: std.atomic.Value(u64) = .init(0),
+};
+pub const state_cell = shared_cell.Shared(SharedState, "expert_stream_slabs_state", .{});
+pub inline fn shared() *SharedState {
+    return state_cell.get();
+}
 
 pub var spec_alloc_fail_for_test = false;
 pub var alias_bank_fail_after_for_test: ?usize = null;
@@ -119,16 +126,16 @@ pub const SlabOperand = struct {
         const payload = self.payload orelse return true;
         _ = mlx.mlx_array_free(self.array);
         // The engine's imports of the array end when its passes have run, which only its own wait lets it know.
-        if (mlx.engine.enabled) mlx.engine.close();
+        if (mlx.engine.isEnabled()) mlx.engine.close();
         var attempt: usize = 0;
         while (payload.released.load(.acquire) == 0 and attempt < 32) : (attempt += 1) {
             _ = mlx.mlx_synchronize(s);
             _ = mlx.mlx_clear_cache();
-            if (mlx.engine.enabled) mlx.engine.close();
+            if (mlx.engine.isEnabled()) mlx.engine.close();
             std.Thread.yield() catch {};
         }
         if (payload.released.load(.acquire) == 0) {
-            const timeouts = slab_release_timeouts.fetchAdd(1, .monotonic) + 1;
+            const timeouts = shared().slab_release_timeouts.fetchAdd(1, .monotonic) + 1;
             log.warn("[expert-stream] slab release timed out: {d} bytes stay mapped for MLX and are never freed (timeouts so far {d})\n", .{ slab.bytes.len, timeouts });
             self.* = undefined;
             return false;
@@ -965,7 +972,7 @@ test "the spec map refresh builds the cache-bias penalty only while the bias is 
 test "expert stream: a fixed spec map pre-allocates both ping-pong halves and refreshes into the idle half under a closed Cooler pool" {
     const t = std.testing;
     try mlx.requireGpu();
-    const was = mlx.engine.enabled;
+    const was = mlx.engine.isEnabled();
     mlx.engine.enabled = true;
     defer mlx.engine.enabled = was;
     const s = mlx.engine.stream();
@@ -1068,7 +1075,7 @@ test "expert stream: an unfixed spec map allocates only the live half and leaves
 test "expert stream: freeSpecMaps frees both halves of the fixed ping-pong including penalty maps" {
     const t = std.testing;
     try mlx.requireGpu();
-    const was = mlx.engine.enabled;
+    const was = mlx.engine.isEnabled();
     mlx.engine.enabled = true;
     defer mlx.engine.enabled = was;
     const s = mlx.engine.stream();
@@ -1098,23 +1105,23 @@ test "expert stream: freeSpecMaps frees both halves of the fixed ping-pong inclu
 
 test "expert stream: a slab an engine pass bound is unmapped by its release, though the engine has not waited since" {
     try mlx.requireGpu();
-    const was = mlx.engine.enabled;
+    const was = mlx.engine.isEnabled();
     mlx.engine.enabled = true;
     defer mlx.engine.enabled = was;
     const gpu = mlx.gpuStream();
     defer _ = mlx.mlx_stream_free(gpu);
     var operand = try SlabOperand.createFlat(std.testing.allocator, 1 << 16, .float16, 2, gpu);
-    const timeouts = slab_release_timeouts.load(.monotonic);
+    const timeouts = shared().slab_release_timeouts.load(.monotonic);
     var sum = mlx.mlx_array_new();
     try mlx.check(mlx.mlx_add(&sum, operand.array, operand.array, mlx.engine.stream()));
     _ = mlx.mlx_array_free(sum);
     operand.destroy(std.testing.allocator, gpu);
-    try std.testing.expectEqual(timeouts, slab_release_timeouts.load(.monotonic));
+    try std.testing.expectEqual(timeouts, shared().slab_release_timeouts.load(.monotonic));
 }
 
 test "expert stream: a slab made on the engine's stream is the engine's buffer over the slab's own bytes, and its release asks nothing of MLX" {
     try mlx.requireGpu();
-    const was = mlx.engine.enabled;
+    const was = mlx.engine.isEnabled();
     mlx.engine.enabled = true;
     defer mlx.engine.enabled = was;
     const s = mlx.engine.stream();
@@ -1127,11 +1134,11 @@ test "expert stream: a slab made on the engine's stream is the engine's buffer o
     try mlx.check(mlx.mlx_array_eval(sum));
     try std.testing.expectEqual(@as(u16, 0x4000), mlx.mlx_array_data_uint16(sum).?[1]);
     _ = mlx.mlx_array_free(sum);
-    const timeouts = slab_release_timeouts.load(.monotonic);
+    const timeouts = shared().slab_release_timeouts.load(.monotonic);
     const calls = mlx.engine.mlxCalls();
     operand.destroy(std.testing.allocator, s);
     try std.testing.expectEqual(calls, mlx.engine.mlxCalls());
-    try std.testing.expectEqual(timeouts, slab_release_timeouts.load(.monotonic));
+    try std.testing.expectEqual(timeouts, shared().slab_release_timeouts.load(.monotonic));
     try std.testing.expectEqual(mapped, mlx.engine.mappedTotal());
 }
 
@@ -1155,7 +1162,7 @@ test "GroupedLayer sizePools handles maxInt(u64) budget without u64 multiplicati
 test "SlabOperand.createShapedWithSlab handles 2^64 - 4096 witness without intermediate u64 overflow" {
     const t = std.testing;
     var backing: [io_mod.align_bytes]u8 align(io_mod.align_bytes) = undefined;
-    const s = mlx.mlx_default_cpu_stream_new();
+    const s = mlx.engine.stream();
     defer _ = mlx.mlx_stream_free(s);
 
     // Exact Lean witness: 30720 * (2 * 13421773 * 22369621) == 2^64 - 4096.

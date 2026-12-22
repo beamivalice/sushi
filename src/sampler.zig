@@ -11,7 +11,6 @@ const random = @import("tensor/random.zig");
 const sampler_draw = @import("sampler_draw.zig");
 const Trunk = trunk.Trunk;
 const Tokenizer = tokenizer_mod.Tokenizer;
-const dflash_mod = @import("dflash.zig");
 const decode_constraints = @import("text/decode_constraints.zig");
 const spec_types = @import("spec_types.zig");
 pub const CallForce = decode_constraints.CallForce;
@@ -490,7 +489,7 @@ pub fn sampleFromProbs(probs: mlx.mlx_array, sampling: SamplingParams, s: mlx.ml
 }
 
 /// Build a one-hot float32 row vector of shape `[1, vocab]` with 1.0 at
-/// `index` and 0.0 elsewhere. Used by the DFlash stochastic-verify reject path,
+/// `index` and 0.0 elsewhere. Used by the stochastic-verify reject path,
 /// which models the draft (an n-gram lookup, not a probabilistic model) as a
 /// degenerate one-hot distribution. Caller owns the returned array.
 pub fn pldOneHotRow(index: u32, vocab: c_int, s: mlx.mlx_stream) !mlx.mlx_array {
@@ -515,27 +514,6 @@ pub fn pldOneHotRow(index: u32, vocab: c_int, s: mlx.mlx_stream) !mlx.mlx_array 
     var out = mlx.mlx_array_new();
     errdefer _ = mlx.mlx_array_free(out);
     try mlx.check(mlx.mlx_reshape(&out, mask_f32, &out_shape, 2, s));
-    return out;
-}
-
-/// The DFlash2 selector's proposal density for one step as a `[1, V]` row:
-/// its per-candidate softmax scattered into zeros — q is zero off the
-/// candidate set by construction, so this is the exact density the draft was
-/// drawn from (the residual-correction contract).
-pub fn selectorQRow(sp: *const dflash_mod.SelectedPath, step: usize, m: u32, vocab: c_int, s: mlx.mlx_stream) !mlx.mlx_array {
-    const kk = sp.cand_ids.len / @as(usize, m);
-    var zeros = mlx.mlx_array_new();
-    defer _ = mlx.mlx_array_free(zeros);
-    const z_shape = [_]c_int{ 1, vocab };
-    try mlx.check(mlx.mlx_zeros(&zeros, &z_shape, 2, .float32, s));
-    const row_shape = [_]c_int{ 1, @intCast(kk) };
-    const ids_arr = try mlx.newData(sp.cand_ids.ptr + step * kk, &row_shape, .int32);
-    defer _ = mlx.mlx_array_free(ids_arr);
-    const vals_arr = try mlx.newData(sp.q.?.ptr + step * kk, &row_shape, .float32);
-    defer _ = mlx.mlx_array_free(vals_arr);
-    var out = mlx.mlx_array_new();
-    errdefer _ = mlx.mlx_array_free(out);
-    try mlx.check(mlx.mlx_put_along_axis(&out, zeros, ids_arr, vals_arr, 1, s));
     return out;
 }
 
@@ -1865,6 +1843,17 @@ pub fn applyTopPRoute(res: *mlx.mlx_array, logits: mlx.mlx_array, top_p: f32, nu
     }
     try rankedNucleus(res, clean, cutoff, if (bounded) nucleus_bound else 0, s);
     return false;
+}
+
+/// Test-only entry point for `tryNucleus` (on Cooler streams `applyTopPRoute` skips the host-sync shortlist).
+pub fn tryNucleusForTest(res: *mlx.mlx_array, logits: mlx.mlx_array, top_p: f32, s: mlx.mlx_stream) !bool {
+    const shape = mlx.getShape(logits);
+    if (shape.len == 0 or shape.len > SAMPLER_MAX_NDIM) return error.UnsupportedSamplerRank;
+    const v: usize = @intCast(shape[shape.len - 1]);
+    var clean = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(clean);
+    try sanitizeLogits(&clean, logits, s);
+    return tryNucleus(res, clean, @max(top_p, std.math.floatMin(f32)), v, s);
 }
 
 fn tryNucleus(res: *mlx.mlx_array, logits: mlx.mlx_array, cutoff: f32, v: usize, s: mlx.mlx_stream) !bool {

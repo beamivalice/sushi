@@ -228,8 +228,8 @@ fn armDispatches(arm: usize, groups: usize, rows: usize) struct { routed: u32, t
 }
 
 fn sampleArm(smp: *Sample, arm: usize) anyerror!f64 {
-    rate_groups.group_force = if (arm == 3) 0 else null;
-    defer rate_groups.group_force = null;
+    rate_groups.setGroupForce(if (arm == 3) 0 else null);
+    defer rate_groups.setGroupForce(null);
     var ctx = smp.c;
     ctx.arm = arm;
     if (smp.total_disp[arm] == 0) {

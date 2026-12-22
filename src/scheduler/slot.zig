@@ -5,7 +5,6 @@ const arch_drafter = @import("../arch/drafter.zig");
 const arch_handle = @import("../arch/handle.zig");
 const arch_prefix = @import("../arch/prefix.zig");
 const cache_stats = @import("../cache_stats.zig");
-const dflash_mod = @import("../dflash.zig");
 const forward_refusal_mod = @import("../forward_refusal.zig");
 const generate_mod = @import("../generate.zig");
 const kv_disk_cache = @import("../kv_disk_cache.zig");
@@ -21,14 +20,15 @@ const rp_mod = @import("../reasoning_protocol.zig");
 const sampler = @import("../sampler.zig");
 const sched = @import("../arch/sched.zig");
 const sched_policy = @import("../sched_policy.zig");
-const scheduler_mod = @import("../scheduler.zig");
+const split = @import("../unit_split.zig");
+const engine_call = @import("../engine_call.zig");
 const services_mod = @import("services.zig");
 const slot_outcome = @import("../slot_outcome.zig");
 const spec_stats = @import("../spec_stats.zig");
 const static_bill = @import("../billing/static_bill.zig");
 const token_sink = @import("token_sink.zig");
 const trunk = @import("../trunk.zig");
-const vision_queue = @import("../vision_queue.zig");
+const vision_queue = @import("../media_types.zig");
 
 const LoadedModel = model_registry_mod.LoadedModel;
 const ModelConfig = model_mod.ModelConfig;
@@ -43,7 +43,6 @@ const CancelledCheckpointSink = generate_mod.Generator.CancelledCheckpointSink;
 const SpecMode = generate_mod.Generator.SpecMode;
 const SamplingParams = sampler.SamplingParams;
 const Drafter = arch_drafter.Drafter;
-const DflashModel = dflash_mod.DflashModel;
 const MlxArray = mlx.mlx_array;
 const NativeRequest = sched.NativeRequest;
 const DeferredMedia = vision_queue.DeferredMedia;
@@ -99,6 +98,7 @@ fn freeSsmEntries(allocator: std.mem.Allocator, model: *LoadedModel, entries: []
 }
 
 fn buildForwardCtx(
+    cfg: ?*const ModelConfig,
     cache: *KVCache,
     moe_seq_offset: *usize,
     ssm_entries: ?[]SSMCacheEntry,
@@ -115,11 +115,12 @@ fn buildForwardCtx(
         .vision_embeddings = vision_embeddings,
         .capture_hidden = null,
     };
-    arch_handle.setMrope(&ctx.arch_ctx, mrope.pos, mrope.total, mrope.delta);
+    if (cfg) |c| arch_handle.setMrope(c, &ctx.arch_ctx, mrope.pos, mrope.total, mrope.delta);
     return ctx;
 }
 
 fn bindForwardCtx(
+    cfg: ?*const ModelConfig,
     ctx: *ForwardCtx,
     cache: *KVCache,
     moe_seq_offset: *usize,
@@ -132,7 +133,7 @@ fn bindForwardCtx(
     ctx.ssm_entries = ssm_entries;
     ctx.vision_embeddings = vision_embeddings;
     ctx.capture_hidden = null;
-    arch_handle.setMrope(&ctx.arch_ctx, mrope.pos, mrope.total, mrope.delta);
+    if (cfg) |c| arch_handle.setMrope(c, &ctx.arch_ctx, mrope.pos, mrope.total, mrope.delta);
 }
 
 /// The error name latched when the real one cannot be copied; `Slot.deinit` must not free it.
@@ -422,31 +423,10 @@ pub const ExecPhase = union(enum) {
 };
 
 /// Whether and when an arch records a thought restore point behind `</think>`.
-pub const ThoughtPoint = enum {
-    off,
-    always,
-    /// Only a request that runs the arch's MTP head.
-    with_mtp,
-};
+pub const ThoughtPoint = @import("../arch/sched_types.zig").ThoughtPoint;
 
 /// Per-config facts the scheduler reads on every tick, so a slot holds them from admission (`Slot.facts`).
-pub const Facts = struct {
-    /// Batched rows pad to the attention layers' true kv length, and the pad-waste cap sorts by it.
-    long_ctx: bool = false,
-    /// With an SSD tier behind the cache, a request lists at most `SSM_RESIDENT_MAX` checkpoints.
-    caps_ssm_checkpoints: bool = false,
-    thought_point: ThoughtPoint = .off,
-    /// Admission bills the request's recurrent checkpoints, and fewer where they do not fit.
-    bills_checkpoints: bool = false,
-    /// A write-through prefill moves each checkpoint to SSD and drops its RAM copy.
-    releases_checkpoints: bool = false,
-    /// A restore point is a full copy of the state, so it goes to SSD however short the new span.
-    always_write_through: bool = false,
-    /// The rows one batched forward carries, when the arch bounds it (`rowCap`).
-    row_cap: ?usize = null,
-    /// A batched group's forward pads every slot to the longest (`padsBatch`).
-    pads_batch: bool = true,
-};
+pub const Facts = @import("../arch/sched_types.zig").Facts;
 
 /// Options governing one `finalizeSlotOnce` / `runFinalizeOnce` invocation.
 pub const FinalizeMode = struct {
@@ -567,8 +547,6 @@ pub const SubmitParams = struct {
     max_tokens: u32,
     timeout_ns: u64 = 0,
     enable_drafter: bool = false,
-    /// DFlash assistant for this model (rides the `enable_drafter` request switch).
-    dflash: ?*DflashModel = null,
     drafter_block_size: u32 = 4,
     enable_mtp: bool = false,
     allow_batch_mtp: bool = true,
@@ -702,7 +680,6 @@ pub const Slot = struct {
     has_tools: bool,
     enable_thinking: bool,
     enable_drafter: bool,
-    dflash: ?*DflashModel,
     enable_mtp: bool,
     allow_batch_mtp: bool,
     return_progress: bool,
@@ -855,7 +832,6 @@ pub const Slot = struct {
             .has_tools = params.has_tools,
             .enable_thinking = params.enable_thinking,
             .enable_drafter = params.enable_drafter,
-            .dflash = params.dflash,
             .enable_mtp = params.enable_mtp,
             .allow_batch_mtp = params.allow_batch_mtp,
             .return_progress = params.return_progress,
@@ -894,6 +870,7 @@ pub const Slot = struct {
         };
 
         slot.ctx = buildForwardCtx(
+            slot.model.config,
             &slot.cache,
             &slot.moe_seq_offset,
             slot.ssm_entries,
@@ -907,7 +884,11 @@ pub const Slot = struct {
     /// Free everything the slot owns. Safe only on the inference thread after `complete`
     /// has waited out all passes and queued the slot for cleanup.
     pub fn deinit(self: *Self) void {
-        scheduler_mod.closePrefill(self);
+        if (comptime split.call_engine_extern) {
+            engine_call.schedulerClosePrefill(self);
+        } else {
+            @import("module_root").engine_backend.scheduler.closePrefill(self);
+        }
         if (self.model.handle) |h| arch_handle.markTablesStale(arch_handle.trunk(h));
         if (self.legacy_gen) |*gen| gen.deinit(self.allocator);
         self.exec_phase.deinitSalvage();
@@ -1723,7 +1704,6 @@ pub const Slot = struct {
             .has_tools = false,
             .enable_thinking = false,
             .enable_drafter = false,
-            .dflash = null,
             .enable_mtp = false,
             .allow_batch_mtp = false,
             .return_progress = false,
@@ -1786,7 +1766,7 @@ pub const Slot = struct {
     }
 
     pub fn bindCtxForTest(self: *Self) void {
-        bindForwardCtx(&self.ctx, &self.cache, &self.moe_seq_offset, self.ssm_entries, self.vision_embeddings, self.mrope);
+        bindForwardCtx(self.model.config, &self.ctx, &self.cache, &self.moe_seq_offset, self.ssm_entries, self.vision_embeddings, self.mrope);
     }
 };
 
@@ -2341,6 +2321,23 @@ test "slot: finalizeSlotOnce preserves heldExclusive, record_held/may_continue, 
         try testing.expect(sync.finalized_before_wake);
         try testing.expectEqual(@as(u32, 0), s.in_pass.load(.acquire));
     }
+}
+
+/// Shared dummy `LoadedModel` for host-tier unit tests that construct a `Slot` via `initForTest`.
+pub fn testSlotModel() *LoadedModel {
+    const One = struct {
+        var model: LoadedModel = undefined;
+        var ready: bool = false;
+    };
+    if (!One.ready) {
+        One.model.id = "";
+        One.model.path = "";
+        One.model.config = null;
+        One.model.handle = null;
+        One.model.prefix_cache = null;
+        One.ready = true;
+    }
+    return &One.model;
 }
 
 test "slot: installRespelledPrompt replaces prompt and media coordinates without leaking" {

@@ -2,9 +2,9 @@
 const std = @import("std");
 const arch_config = @import("../arch/config.zig");
 const settings_resolve = @import("../settings_resolve.zig");
-const cooler_side = @import("../cooler_side.zig");
 const model_mod = @import("../model.zig");
-const launch_state = @import("../server_state.zig");
+const launch_state = @import("../runtime_state.zig");
+const test_note = @import("../test_note.zig");
 const ledger_plan = @import("ledger_plan.zig");
 const testing = std.testing;
 const ChunkBounds = ledger_plan.ChunkBounds;
@@ -53,9 +53,9 @@ test "bills_ledger: staticChunkCandidates filters rungs descending within bounds
 }
 
 test "bills_ledger: ledgerWindow keeps serve default for auto context and honors explicit ctx_size up to contextCap" {
-    const saved_ctx = launch_state.server_config.max_context_size;
-    defer launch_state.server_config.max_context_size = saved_ctx;
-    launch_state.server_config.max_context_size = 0;
+    const saved_ctx = launch_state.shared().server_config.max_context_size;
+    defer launch_state.shared().server_config.max_context_size = saved_ctx;
+    launch_state.shared().server_config.max_context_size = 0;
 
     var cfg = model_mod.ModelConfig{ .max_position_embeddings = 1_048_576 };
     try testing.expectEqual(@as(u32, 1_048_576), ledgerWindow(&cfg));
@@ -65,21 +65,21 @@ test "bills_ledger: ledgerWindow keeps serve default for auto context and honors
     try testing.expectEqual(@as(u32, 1_000_000), planReach(&cfg));
 
     // Explicit --ctx-size between serve_defaults.context and contextCap is honored and planned to that reach.
-    launch_state.server_config.max_context_size = 1_048_576;
+    launch_state.shared().server_config.max_context_size = 1_048_576;
     try testing.expectEqual(@as(u32, 1_048_576), ledgerWindow(&cfg));
     try testing.expectEqual(@as(u32, 1_048_576), planReach(&cfg));
 
-    launch_state.server_config.max_context_size = 1_024_000;
+    launch_state.shared().server_config.max_context_size = 1_024_000;
     try testing.expectEqual(@as(u32, 1_024_000), ledgerWindow(&cfg));
     try testing.expectEqual(@as(u32, 1_024_000), planReach(&cfg));
 
     // Explicit --ctx-size above contextCap still clamps to contextCap (never exceeds model window).
-    launch_state.server_config.max_context_size = 2_000_000;
+    launch_state.shared().server_config.max_context_size = 2_000_000;
     try testing.expectEqual(@as(u32, 1_048_576), ledgerWindow(&cfg));
     try testing.expectEqual(@as(u32, 1_048_576), planReach(&cfg));
 
     // model-settings.json ctx_size above serve_defaults.context is likewise honored up to contextCap.
-    launch_state.server_config.max_context_size = 0;
+    launch_state.shared().server_config.max_context_size = 0;
     cfg.overrides.ctx = 1_048_576;
     try testing.expectEqual(@as(u32, 1_048_576), ledgerWindow(&cfg));
     try testing.expectEqual(@as(u32, 1_048_576), planReach(&cfg));
@@ -91,16 +91,17 @@ test "bills_ledger: ledgerWindow keeps serve default for auto context and honors
 }
 
 test "bills_ledger: ledgerBesideLoadBytesFor and ledgerDesiredBudgetFor are zero/held-only off the ledger" {
-    var cfg = model_mod.ModelConfig{ .model_type = "glm5_next", .max_position_embeddings = 65_536 };
+    var cfg = model_mod.ModelConfig{ .model_type = "unserved_arch", .max_position_embeddings = 65_536 };
     try testing.expect(!ledgerArch(&cfg));
     try testing.expectEqual(@as(u64, 0), ledgerBesideLoadBytesFor(&cfg, 128 << 20));
     try testing.expectEqual(@as(u64, 10 << 30), ledgerDesiredBudgetFor(&cfg, 10 << 30, 128 << 20));
 }
 
 test "bills_ledger: planReach caps at contextCap on small fixtures and floors at two chunks on long contexts" {
-    const saved_ctx = launch_state.server_config.max_context_size;
-    defer launch_state.server_config.max_context_size = saved_ctx;
-    launch_state.server_config.max_context_size = 0;
+    try test_note.needArchs(&.{"step5"});
+    const saved_ctx = launch_state.shared().server_config.max_context_size;
+    defer launch_state.shared().server_config.max_context_size = saved_ctx;
+    launch_state.shared().server_config.max_context_size = 0;
 
     // Small-context fixture (max_pos = 128): must never overshoot contextCap even when chunk_cap is larger.
     var small = model_mod.ModelConfig{ .model_type = "step5_vl", .max_position_embeddings = 128 };
@@ -123,14 +124,15 @@ test "bills_ledger: planReach caps at contextCap on small fixtures and floors at
 }
 
 test "issue #469: expertStreamingPlannedSeq honors session-pinned context on streamed loads and chunkBeforeLoad honors --prefill-chunk-max" {
-    const saved_ctx = launch_state.server_config.max_context_size;
-    const saved_max = settings_resolve.launch.prefill_chunk_max;
+    try test_note.needArchs(&.{"qwen4"});
+    const saved_ctx = launch_state.shared().server_config.max_context_size;
+    const saved_max = settings_resolve.shared().launch.prefill_chunk_max;
     defer {
-        launch_state.server_config.max_context_size = saved_ctx;
-        settings_resolve.launch.prefill_chunk_max = saved_max;
+        launch_state.shared().server_config.max_context_size = saved_ctx;
+        settings_resolve.shared().launch.prefill_chunk_max = saved_max;
     }
-    launch_state.server_config.max_context_size = 0;
-    settings_resolve.launch.prefill_chunk_max = null;
+    launch_state.shared().server_config.max_context_size = 0;
+    settings_resolve.shared().launch.prefill_chunk_max = null;
 
     var cfg = model_mod.ModelConfig{
         .model_type = "qwen4_exp",
@@ -149,19 +151,19 @@ test "issue #469: expertStreamingPlannedSeq honors session-pinned context on str
     // Explicit --prefill-chunk-max narrows or widens chunkBeforeLoad; unflagged stays at the default ceiling (8192).
     const default_cap: u64 = @min(arch_config.staticChunkMax(&cfg), settings_resolve.chunk_rung_top);
     try testing.expectEqual(default_cap, chunkBeforeLoad(&cfg));
-    settings_resolve.launch.prefill_chunk_max = 16384;
+    settings_resolve.shared().launch.prefill_chunk_max = 16384;
     try testing.expectEqual(@as(u64, 16384), chunkBeforeLoad(&cfg));
-    settings_resolve.launch.prefill_chunk_max = 1024;
+    settings_resolve.shared().launch.prefill_chunk_max = 1024;
     try testing.expectEqual(@as(u64, 1024), chunkBeforeLoad(&cfg));
-    settings_resolve.launch.prefill_chunk_max = null;
+    settings_resolve.shared().launch.prefill_chunk_max = null;
     cfg.overrides.prefill_chunk_max = 2048;
     try testing.expectEqual(@as(u64, 2048), chunkBeforeLoad(&cfg));
 
     // Refused chunk bounds (non-rung max or min > max) must fall back to default_cap without panicking,
     // and off-ledger archs with staticChunkMax == 0 must stay at 0 even when b.max_given is true.
-    const saved_min = settings_resolve.launch.prefill_chunk_min;
-    defer settings_resolve.launch.prefill_chunk_min = saved_min;
-    settings_resolve.launch.prefill_chunk_min = null;
+    const saved_min = settings_resolve.shared().launch.prefill_chunk_min;
+    defer settings_resolve.shared().launch.prefill_chunk_min = saved_min;
+    settings_resolve.shared().launch.prefill_chunk_min = null;
     cfg.overrides.prefill_chunk_max = 777; // not on static_chunk_rungs -> .refused
     try testing.expectEqual(default_cap, chunkBeforeLoad(&cfg));
     cfg.overrides.prefill_chunk_max = 1024;
@@ -170,24 +172,23 @@ test "issue #469: expertStreamingPlannedSeq honors session-pinned context on str
     cfg.overrides.prefill_chunk_min = null;
     cfg.overrides.prefill_chunk_max = 1024;
 
-    var off_ledger = model_mod.ModelConfig{ .model_type = "glm5_next", .max_position_embeddings = 65_536 };
+    var off_ledger = model_mod.ModelConfig{ .model_type = "unserved_arch", .max_position_embeddings = 65_536 };
     off_ledger.overrides.prefill_chunk_max = 2048;
     try testing.expectEqual(@as(u64, 0), chunkBeforeLoad(&off_ledger));
 
     // Min-only setting (`--prefill-chunk-min 4096`) keeps pre-load width aligned with prefillChunkBounds
     // (widening to 8192 on DeepSeek Cooler), while an explicit --prefill-chunk-max still pins it.
     if (comptime @hasField(arch_config.Tag, "dsv41")) {
-        var ds_cfg = model_mod.ModelConfig{
+        const DsvOwn = @import("../arch/registry.zig").Mod(.dsv41).OwnConfig;
+        var ds_cfg = (model_mod.ModelConfig{
             .model_type = "deepseek_v41",
             .max_position_embeddings = 1_000_000,
             .expert_streaming = true,
-            .dsv41 = .{},
-        };
-        cooler_side.forTest(&ds_cfg, true);
+        }).withOwnConfig(DsvOwn{});
         const status_mod = @import("../status.zig");
-        const saved_mem = status_mod.total_mem_override;
-        defer status_mod.total_mem_override = saved_mem;
-        status_mod.total_mem_override = 128 * (@as(u64, 1) << 30);
+        const saved_mem = status_mod.shared().total_mem_override;
+        defer status_mod.shared().total_mem_override = saved_mem;
+        status_mod.shared().total_mem_override = 128 * (@as(u64, 1) << 30);
         ds_cfg.overrides.prefill_chunk_min = 4096;
         ds_cfg.overrides.prefill_chunk_max = null;
         var bbuf: [128]u8 = undefined;
@@ -207,26 +208,24 @@ test "issue #469: expertStreamingPlannedSeq honors session-pinned context on str
 
 test "bills_ledger: chooseLedgerPrefillChunk probes b.max first and skips b.min when b.max fits at full ceiling" {
     if (comptime !@hasField(arch_config.Tag, "dsv41")) return;
-    const saved_ctx = launch_state.server_config.max_context_size;
-    defer launch_state.server_config.max_context_size = saved_ctx;
-    launch_state.server_config.max_context_size = 0;
+    const saved_ctx = launch_state.shared().server_config.max_context_size;
+    defer launch_state.shared().server_config.max_context_size = saved_ctx;
+    launch_state.shared().server_config.max_context_size = 0;
 
-    var cfg = model_mod.ModelConfig{
+    const DsvOwn = @import("../arch/registry.zig").Mod(.dsv41).OwnConfig;
+    var cfg = (model_mod.ModelConfig{
         .model_type = "deepseek_v41",
         .max_position_embeddings = 1_000_000,
         .serve_defaults = .{ .context = 262_144 },
         .max_concurrent = 1,
-        .dsv41 = .{
-            .layers = 32,
-            .heads = 16,
-            .head_dim = 128,
-            .rope_dim = 64,
-            .window = 4096,
-            .kv_sources = (@as(u64, 1) << 32) - 1,
-        },
-    };
-    cooler_side.forTest(&cfg, true);
-    defer cooler_side.forTest(&cfg, false);
+    }).withOwnConfig(DsvOwn{
+        .layers = 32,
+        .heads = 16,
+        .head_dim = 128,
+        .rope_dim = 64,
+        .window = 4096,
+        .kv_sources = (@as(u64, 1) << 32) - 1,
+    });
 
     const bills_policy = @import("policy.zig");
     const kv = bills_policy.defaultKvBits(&cfg);
@@ -283,8 +282,8 @@ test "bills_ledger: chooseLedgerPrefillChunk probes b.max first and skips b.min 
 
     // 1c. Explicit --ctx-size, roomy box: b.max fits -> probes ONLY b.max (1 call, never b.min).
     {
-        launch_state.server_config.max_context_size = 65_536;
-        defer launch_state.server_config.max_context_size = 0;
+        launch_state.shared().server_config.max_context_size = 65_536;
+        defer launch_state.shared().server_config.max_context_size = 0;
         spy.reset();
         const room = a_max + t_max.at(65_536);
         const pick = try ledger_plan.chooseLedgerPrefillChunk(&cfg, bounds, .{ .room = room, .arena = &spy });
@@ -332,8 +331,8 @@ test "bills_ledger: chooseLedgerPrefillChunk probes b.max first and skips b.min 
 
     // 3b. Explicit --ctx-size where b.max does not fit, intermediate rung fits -> probes descending without touching b.min.
     {
-        launch_state.server_config.max_context_size = 65_536;
-        defer launch_state.server_config.max_context_size = 0;
+        launch_state.shared().server_config.max_context_size = 65_536;
+        defer launch_state.shared().server_config.max_context_size = 0;
         const wide_bounds: ChunkBounds = .{ .min = 512, .max = 16384 };
         const t_4096 = ledger_plan.ledgerTermsAt(&cfg, kv, 4096).?;
         const a_4096 = spy.arenaBytes(4096);
@@ -348,8 +347,8 @@ test "bills_ledger: chooseLedgerPrefillChunk probes b.max first and skips b.min 
     {
         cfg.max_concurrent = 4;
         defer cfg.max_concurrent = 1;
-        launch_state.server_config.max_context_size = 65_536;
-        defer launch_state.server_config.max_context_size = 0;
+        launch_state.shared().server_config.max_context_size = 65_536;
+        defer launch_state.shared().server_config.max_context_size = 0;
         const room = a_min + t_min.at(65_536);
         spy.reset();
         const pick = try ledger_plan.chooseLedgerPrefillChunk(&cfg, bounds, .{ .room = room, .arena = &spy });
@@ -402,26 +401,24 @@ test "bills_ledger: chooseLedgerPrefillChunk probes b.max first and skips b.min 
 
 test "bills_ledger: chooseLedgerPrefillChunk deducts the kv_offload slab once and stays monotonic across the b.max-first and b.min probes" {
     if (comptime !@hasField(arch_config.Tag, "dsv41")) return;
-    const saved_ctx = launch_state.server_config.max_context_size;
-    defer launch_state.server_config.max_context_size = saved_ctx;
-    launch_state.server_config.max_context_size = 0;
+    const saved_ctx = launch_state.shared().server_config.max_context_size;
+    defer launch_state.shared().server_config.max_context_size = saved_ctx;
+    launch_state.shared().server_config.max_context_size = 0;
 
-    var cfg = model_mod.ModelConfig{
+    const DsvOwn = @import("../arch/registry.zig").Mod(.dsv41).OwnConfig;
+    var cfg = (model_mod.ModelConfig{
         .model_type = "deepseek_v41",
         .max_position_embeddings = 1_000_000,
         .serve_defaults = .{ .context = 262_144 },
         .max_concurrent = 1,
-        .dsv41 = .{
-            .layers = 32,
-            .heads = 16,
-            .head_dim = 128,
-            .rope_dim = 64,
-            .window = 4096,
-            .kv_sources = (@as(u64, 1) << 32) - 1,
-        },
-    };
-    cooler_side.forTest(&cfg, true);
-    defer cooler_side.forTest(&cfg, false);
+    }).withOwnConfig(DsvOwn{
+        .layers = 32,
+        .heads = 16,
+        .head_dim = 128,
+        .rope_dim = 64,
+        .window = 4096,
+        .kv_sources = (@as(u64, 1) << 32) - 1,
+    });
 
     const bills_policy = @import("policy.zig");
     const kv = bills_policy.defaultKvBits(&cfg);
@@ -487,27 +484,25 @@ test "issue #1156: chooseLedgerPrefillChunk streamed auto-ctx prefers preferred 
     if (comptime !@hasField(arch_config.Tag, "dsv41")) return;
     const bills_root = @import("root.zig");
     const bills_policy = @import("policy.zig");
-    const saved_ctx = launch_state.server_config.max_context_size;
-    defer launch_state.server_config.max_context_size = saved_ctx;
-    launch_state.server_config.max_context_size = 0;
+    const saved_ctx = launch_state.shared().server_config.max_context_size;
+    defer launch_state.shared().server_config.max_context_size = saved_ctx;
+    launch_state.shared().server_config.max_context_size = 0;
 
     const MiB: u64 = 1 << 20;
-    var base_cfg = model_mod.ModelConfig{
+    const DsvOwn = @import("../arch/registry.zig").Mod(.dsv41).OwnConfig;
+    var base_cfg = (model_mod.ModelConfig{
         .model_type = "deepseek_v41",
         .max_position_embeddings = 1_048_576,
         .serve_defaults = .{ .context = 1_000_000 },
         .max_concurrent = 1,
-        .dsv41 = .{
-            .layers = 32,
-            .heads = 16,
-            .head_dim = 128,
-            .rope_dim = 64,
-            .window = 4096,
-            .kv_sources = (@as(u64, 1) << 32) - 1,
-        },
-    };
-    cooler_side.forTest(&base_cfg, true);
-    defer cooler_side.forTest(&base_cfg, false);
+    }).withOwnConfig(DsvOwn{
+        .layers = 32,
+        .heads = 16,
+        .head_dim = 128,
+        .rope_dim = 64,
+        .window = 4096,
+        .kv_sources = (@as(u64, 1) << 32) - 1,
+    });
 
     const kv = bills_policy.defaultKvBits(&base_cfg);
     const bounds: ChunkBounds = .{ .min = 512, .max = 8192 };

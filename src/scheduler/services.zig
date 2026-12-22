@@ -1,6 +1,5 @@
 const std = @import("std");
-const chat = @import("../chat.zig");
-const log = @import("../log.zig");
+const media_state = @import("../media_state.zig");
 const model_mod = @import("../model.zig");
 const model_registry = @import("../model_registry.zig");
 const decode_constraints = @import("../text/decode_constraints.zig");
@@ -36,47 +35,11 @@ pub const MemoryBill = struct {
 };
 
 /// Serving memory requirement summary computed during model preflight/load.
-pub const LoadServingBill = struct {
-    requested_context: u32,
-    needed: u64,
-    max_context: u32,
-    kv_bits: u64,
-    chunk: u64,
-};
+pub const LoadServingBill = @import("../arch/sched_types.zig").LoadServingBill;
 
 /// Client-facing or server-side failure from multimodal validation or encoding.
-pub const MediaFault = struct {
-    server_error: bool = false,
-    buf: [640]u8 = undefined,
-    len: usize = 0,
-
-    pub fn init(server_error: bool, comptime fmt: []const u8, args: anytype) MediaFault {
-        var f: MediaFault = .{ .server_error = server_error };
-        f.len = (std.fmt.bufPrint(&f.buf, fmt, args) catch blk: {
-            log.warn("[media] a refusal of {d} bytes is past its {d}-byte store: the client reads its start\n", .{ std.fmt.count(fmt, args), f.buf.len });
-            break :blk @as([]u8, &f.buf);
-        }).len;
-        return f;
-    }
-
-    pub fn text(self: *const MediaFault) []const u8 {
-        return self.buf[0..self.len];
-    }
-
-    pub fn status(self: *const MediaFault) []const u8 {
-        return if (self.server_error) "500 Internal Server Error" else "400 Bad Request";
-    }
-
-    pub fn code(self: *const MediaFault) u16 {
-        return if (self.server_error) 500 else 400;
-    }
-
-    pub fn errorType(self: *const MediaFault) []const u8 {
-        return if (self.server_error) "server_error" else "invalid_request_error";
-    }
-};
-
-pub const MediaRefusal = MediaFault;
+pub const MediaFault = media_state.MediaFault;
+pub const MediaRefusal = media_state.MediaRefusal;
 
 /// Configured SSD prefix-cache ask and where that setting originated.
 pub const DiskAsk = prefix_policy.DiskCacheAsk;
@@ -103,17 +66,7 @@ pub const AdmissionNumbersFn = *const fn (
     enable_mtp: bool,
 ) MemoryBill;
 
-pub const RequestChunkFn = *const fn (
-    config: *const model_mod.ModelConfig,
-    prompt_len: usize,
-    max_tokens: u32,
-    kv_cfg: trunk.KVQuantConfig,
-    unchunked_prefill: bool,
-    warm_matched: u64,
-    warm_capacity: u64,
-    warm_will_donate: bool,
-    enable_mtp: bool,
-) u32;
+pub const RequestChunkFn = @import("../arch/sched_types.zig").RequestChunkFn;
 
 pub const AdaptWidthFn = *const fn (
     config: *const model_mod.ModelConfig,
@@ -151,12 +104,12 @@ pub const RefusedLogFn = *const fn (
     checkpoints: CheckpointPlan,
 ) ?model_registry.MemoryContextRefusal;
 
-pub const VisionEncodeAvailableFn = *const fn (config: *const model_mod.ModelConfig) u64;
-pub const VisionImageDecodeFn = *const fn (allocator: std.mem.Allocator, encoded: []const u8, config: *const model_mod.ModelConfig) ?chat.ImageData;
-pub const VisionEncodeBillFn = *const fn (config: *const model_mod.ModelConfig, images: []const chat.ImageData, videos: []const chat.VideoData, rows: usize) u64;
-pub const VisionFitFaultFn = *const fn (config: *const model_mod.ModelConfig, images: []const chat.ImageData, videos: []const chat.VideoData, rows: usize, available: u64) ?MediaRefusal;
+pub const VisionEncodeAvailableFn = media_state.VisionEncodeAvailableFn;
+pub const VisionImageDecodeFn = media_state.VisionImageDecodeFn;
+pub const VisionEncodeBillFn = media_state.VisionEncodeBillFn;
+pub const VisionFitFaultFn = media_state.VisionFitFaultFn;
 
-pub const LoadServingBillFn = *const fn (config: *const model_mod.ModelConfig, budget: u64) ?LoadServingBill;
+pub const LoadServingBillFn = @import("../arch/sched_types.zig").LoadServingBillFn;
 pub const DiskAskFn = *const fn (config: *const model_mod.ModelConfig) DiskAsk;
 pub const EffectiveSsmStrideFn = *const fn (raw_stride: u32, ram_enabled: bool, disk_bytes: u64) u32;
 
@@ -196,21 +149,7 @@ pub const AdmissionHooks = struct {
 };
 
 /// Multimodal image decode and vision encode budget/fit hooks.
-pub const VisionHooks = struct {
-    encode_available: ?VisionEncodeAvailableFn = null,
-    image_decode: ?VisionImageDecodeFn = null,
-    encode_bill: ?VisionEncodeBillFn = null,
-    fit_fault: ?VisionFitFaultFn = null,
-
-    pub fn withDefaults(self: VisionHooks, defaults: VisionHooks) VisionHooks {
-        return .{
-            .encode_available = self.encode_available orelse defaults.encode_available,
-            .image_decode = self.image_decode orelse defaults.image_decode,
-            .encode_bill = self.encode_bill orelse defaults.encode_bill,
-            .fit_fault = self.fit_fault orelse defaults.fit_fault,
-        };
-    }
-};
+pub const VisionHooks = media_state.VisionHooks;
 
 /// Serving memory bill and SSD cache policy hooks.
 pub const StorageHooks = struct {

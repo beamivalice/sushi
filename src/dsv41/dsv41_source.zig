@@ -192,17 +192,16 @@ fn sliceForPlan(key: []const u8, shape: []const u64, p: slice_plan.SlicePlan) !?
 pub const validateTileOrder = @import("../pack_index.zig").validateTileOrder;
 
 /// Bytes the resident load holds once built: the stored tensors, the head widened to f32, and each
-/// fp8 weight's 32x32 scale grid spread over its rows. `engine` is whether the engine of our own holds the weights,
-/// which maps every one (`model.importFloor`).
-pub fn residentBytes(io: std.Io, allocator: std.mem.Allocator, dir_path: []const u8, engine: bool) !u64 {
-    return sumBytes(io, allocator, dir_path, .trunk, false, engine);
+/// fp8 weight's 32x32 scale grid spread over its rows, packed into Cooler `WeightArena` slabs where applicable.
+pub fn residentBytes(io: std.Io, allocator: std.mem.Allocator, dir_path: []const u8) !u64 {
+    return sumBytes(io, allocator, dir_path, .trunk, false);
 }
 
 /// Bytes the vision tower adds once loaded: its block and aligner matrices as the affine 8-bit codes they are
 /// requantized to (`dsv41_vision.Dsv41Vision.init`), the rest as stored, bf16.
 /// `keep_bf16` (`--vision-bf16`) bills every matrix as stored.
-pub fn visionBytes(io: std.Io, allocator: std.mem.Allocator, dir_path: []const u8, keep_bf16: bool, engine: bool) !u64 {
-    return sumBytes(io, allocator, dir_path, .vision, keep_bf16, engine);
+pub fn visionBytes(io: std.Io, allocator: std.mem.Allocator, dir_path: []const u8, keep_bf16: bool) !u64 {
+    return sumBytes(io, allocator, dir_path, .vision, keep_bf16);
 }
 
 /// Does the catalog ship the DSpark stages? Zero syscalls.
@@ -221,19 +220,19 @@ pub fn shipsDspark(io: std.Io, allocator: std.mem.Allocator, dir_path: []const u
 }
 
 /// Bytes the DSpark stages add once built: their tensors and experts, with the Markov head widened to f32.
-pub fn dsparkBytes(io: std.Io, allocator: std.mem.Allocator, dir_path: []const u8, engine: bool) !u64 {
-    return sumBytes(io, allocator, dir_path, .stages, false, engine);
+pub fn dsparkBytes(io: std.Io, allocator: std.mem.Allocator, dir_path: []const u8) !u64 {
+    return sumBytes(io, allocator, dir_path, .stages, false);
 }
 
 const Section = enum { trunk, stages, vision };
 
 /// Computes `(trunk, mtp, vision)` resident bytes purely in memory from `catalog` (zero syscalls).
-pub fn streamedSplitFromCatalog(allocator: std.mem.Allocator, catalog: *const CheckpointCatalog, want_stages: bool, want_vision: bool, keep_bf16: bool, engine: bool) !model_weights.ResidentSplit {
-    return streamedSplitFromCatalogWithPlan(allocator, catalog, want_stages, want_vision, keep_bf16, engine, null);
+pub fn streamedSplitFromCatalog(allocator: std.mem.Allocator, catalog: *const CheckpointCatalog, want_stages: bool, want_vision: bool, keep_bf16: bool) !model_weights.ResidentSplit {
+    return streamedSplitFromCatalogWithPlan(allocator, catalog, want_stages, want_vision, keep_bf16, null);
 }
 
-pub fn streamedSplitFromCatalogWithPlan(allocator: std.mem.Allocator, catalog: *const CheckpointCatalog, want_stages: bool, want_vision: bool, keep_bf16: bool, engine: bool, tp_plan: ?slice_plan.SlicePlan) !model_weights.ResidentSplit {
-    const floor = model_weights.importFloor(engine);
+pub fn streamedSplitFromCatalogWithPlan(allocator: std.mem.Allocator, catalog: *const CheckpointCatalog, want_stages: bool, want_vision: bool, keep_bf16: bool, tp_plan: ?slice_plan.SlicePlan) !model_weights.ResidentSplit {
+    const floor = model_weights.importFloor(true);
 
     var pooled: std.ArrayList(u8) = .empty;
     defer pooled.deinit(allocator);
@@ -269,7 +268,7 @@ pub fn streamedSplitFromCatalogWithPlan(allocator: std.mem.Allocator, catalog: *
             };
             const bytes = stored *| f32FromEntry(entry, pooled.items);
             if (mine == .vision and !keep_bf16) if (requantizedShapeEntry(entry)) |shape| {
-                totals[si_idx] +|= vision.quantizedHeldBytes(shape[0], shape[1], engine);
+                totals[si_idx] +|= vision.quantizedHeldBytes(shape[0], shape[1]);
                 continue;
             };
             if (raggedSlot(key)) |slot| {
@@ -280,7 +279,7 @@ pub fn streamedSplitFromCatalogWithPlan(allocator: std.mem.Allocator, catalog: *
                 banks[si_idx][slot] +|= bytes;
                 continue;
             }
-            if (engine and mine == .trunk) {
+            if (mine == .trunk) {
                 // On Cooler, `loadResidentFromCatalog` packs non-transient `< large_threshold` tensors into
                 // 256B-aligned `WeightArena` slabs; transient tensors (`widenF32`/`repeatRows`/`engram` inputs)
                 // land in dedicated regions that unmap on drop, leaving only their built storage.
@@ -301,14 +300,10 @@ pub fn streamedSplitFromCatalogWithPlan(allocator: std.mem.Allocator, catalog: *
                 totals[si_idx] +|= builtBytes(key, bytes, floor);
                 continue;
             }
-            if (std.mem.endsWith(u8, key, ".engram.q_weight")) {
-                totals[si_idx] +|= bytes;
-                continue;
-            }
             totals[si_idx] +|= builtBytes(key, bytes, floor);
         }
     }
-    if (engine and trunk_slab_entries.items.len > 0) {
+    if (trunk_slab_entries.items.len > 0) {
         std.mem.sort(SlabEntry, trunk_slab_entries.items, {}, struct {
             fn lt(_: void, a: SlabEntry, b: SlabEntry) bool {
                 if (a.shard_idx != b.shard_idx) return a.shard_idx < b.shard_idx;
@@ -332,22 +327,22 @@ pub fn streamedSplitFromCatalogWithPlan(allocator: std.mem.Allocator, catalog: *
 }
 
 /// Computes `(trunk, mtp, vision)` resident bytes in a single pass over all shard headers (reusing active catalog when present).
-pub fn streamedSplit(io: std.Io, allocator: std.mem.Allocator, dir_path: []const u8, want_stages: bool, want_vision: bool, keep_bf16: bool, engine: bool) !model_weights.ResidentSplit {
-    return streamedSplitWithPlan(io, allocator, dir_path, want_stages, want_vision, keep_bf16, engine, null);
+pub fn streamedSplit(io: std.Io, allocator: std.mem.Allocator, dir_path: []const u8, want_stages: bool, want_vision: bool, keep_bf16: bool) !model_weights.ResidentSplit {
+    return streamedSplitWithPlan(io, allocator, dir_path, want_stages, want_vision, keep_bf16, null);
 }
 
-pub fn streamedSplitWithPlan(io: std.Io, allocator: std.mem.Allocator, dir_path: []const u8, want_stages: bool, want_vision: bool, keep_bf16: bool, engine: bool, tp_plan: ?slice_plan.SlicePlan) !model_weights.ResidentSplit {
+pub fn streamedSplitWithPlan(io: std.Io, allocator: std.mem.Allocator, dir_path: []const u8, want_stages: bool, want_vision: bool, keep_bf16: bool, tp_plan: ?slice_plan.SlicePlan) !model_weights.ResidentSplit {
     if (CheckpointCatalog.currentFor(dir_path)) |cat| {
-        return streamedSplitFromCatalogWithPlan(allocator, cat, want_stages, want_vision, keep_bf16, engine, tp_plan);
+        return streamedSplitFromCatalogWithPlan(allocator, cat, want_stages, want_vision, keep_bf16, tp_plan);
     }
     var cat = try CheckpointCatalog.open(allocator, io, dir_path);
     defer cat.deinit();
-    return streamedSplitFromCatalogWithPlan(allocator, &cat, want_stages, want_vision, keep_bf16, engine, tp_plan);
+    return streamedSplitFromCatalogWithPlan(allocator, &cat, want_stages, want_vision, keep_bf16, tp_plan);
 }
 
 /// `keeps`' bytes as built, over the trunk, only the DSpark stages, or only the vision tower.
-fn sumBytes(io: std.Io, allocator: std.mem.Allocator, dir_path: []const u8, section: Section, keep_bf16: bool, engine: bool) !u64 {
-    const split = try streamedSplit(io, allocator, dir_path, section == .stages, section == .vision, keep_bf16, engine);
+fn sumBytes(io: std.Io, allocator: std.mem.Allocator, dir_path: []const u8, section: Section, keep_bf16: bool) !u64 {
+    const split = try streamedSplit(io, allocator, dir_path, section == .stages, section == .vision, keep_bf16);
     return switch (section) {
         .trunk => split.trunk,
         .stages => split.mtp,
@@ -526,9 +521,9 @@ test "dsv41 source: the tower bytes are the vision section, the trunk bytes excl
     });
     var path_buf: [std.fs.max_path_bytes]u8 = undefined;
     const root = path_buf[0..try tmp.dir.realPath(testing.io, &path_buf)];
-    try testing.expectEqual(@as(u64, 40 + 300 + 500 + 20), try visionBytes(testing.io, testing.allocator, root, false, false));
-    try testing.expectEqual(@as(u64, 1040), try residentBytes(testing.io, testing.allocator, root, false));
-    try testing.expectEqual(@as(u64, 7000), try dsparkBytes(testing.io, testing.allocator, root, false));
+    try testing.expectEqual(expert_io.pageRoundUp(40) + expert_io.pageRoundUp(300) + expert_io.pageRoundUp(500) + expert_io.pageRoundUp(20), try visionBytes(testing.io, testing.allocator, root, false));
+    try testing.expectEqual(model_weights.WeightArena.plannedMappedBytes(&.{ 1000, 40 }), try residentBytes(testing.io, testing.allocator, root));
+    try testing.expectEqual(expert_io.pageRoundUp(7000), try dsparkBytes(testing.io, testing.allocator, root));
     try testing.expectEqual(Role.vision_tower, roleOf("image_start"));
     try testing.expectEqual(Role.vision_bias, roleOf("layers.3.ffn.gate.bias_vl"));
     var all = try loadResident(testing.io, testing.allocator, root, .{ .vision = true });
@@ -555,8 +550,8 @@ test "dsv41 source: the tower's bill counts the matrices the load requantizes as
     var path_buf: [std.fs.max_path_bytes]u8 = undefined;
     const root = path_buf[0..try tmp.dir.realPath(testing.io, &path_buf)];
     // Only the bf16 wqkv matrix of whole groups is requantized; its bias, an f32 matrix and the 588-wide patch embedding stay as stored.
-    const expect = vision.quantizedBytes(384, 256) + 768 + 65536 + 301056;
-    try testing.expectEqual(expect, try visionBytes(testing.io, testing.allocator, root, false, false));
+    const expect = vision.quantizedHeldBytes(384, 256) + expert_io.pageRoundUp(768) + expert_io.pageRoundUp(65536) + expert_io.pageRoundUp(301056);
+    try testing.expectEqual(expect, try visionBytes(testing.io, testing.allocator, root, false));
 }
 
 test "dsv41 source: --vision-bf16 bills the tower's matrices as stored" {
@@ -571,11 +566,11 @@ test "dsv41 source: --vision-bf16 bills the tower's matrices as stored" {
     try tmp.dir.writeFile(testing.io, .{ .sub_path = "model-a.safetensors", .data = &file });
     var path_buf: [std.fs.max_path_bytes]u8 = undefined;
     const root = path_buf[0..try tmp.dir.realPath(testing.io, &path_buf)];
-    try testing.expectEqual(vision.quantizedBytes(384, 256), try visionBytes(testing.io, testing.allocator, root, false, false));
-    try testing.expectEqual(@as(u64, 196608), try visionBytes(testing.io, testing.allocator, root, true, false));
+    try testing.expectEqual(vision.quantizedHeldBytes(384, 256), try visionBytes(testing.io, testing.allocator, root, false));
+    try testing.expectEqual(expert_io.pageRoundUp(196608), try visionBytes(testing.io, testing.allocator, root, true));
 }
 
-test "dsv41 source: a tensor from 1 MiB is billed page-rounded, a DSpark stage's trellis tensors as one region each" {
+test "dsv41 source: trunk packs small tensors in WeightArena slabs and page-rounds large ones, and a DSpark stage's trellis tensors bill as one region each" {
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
     const mib: usize = 1 << 20;
@@ -591,11 +586,11 @@ test "dsv41 source: a tensor from 1 MiB is billed page-rounded, a DSpark stage's
     });
     var path_buf: [std.fs.max_path_bytes]u8 = undefined;
     const root = path_buf[0..try tmp.dir.realPath(testing.io, &path_buf)];
-    // The scale grid is repeated 32x into a region of its own; the gate is held as stored.
-    const trunk = expert_io.pageRoundUp(mib + 100) + 4000 + 600_000 + expert_io.pageRoundUp((2 * mib + 1) * 32);
-    try testing.expectEqual(trunk, try residentBytes(testing.io, testing.allocator, root, false));
+    // The scale grid is repeated 32x into a region of its own; small non-transient tensors pack in WeightArena slabs.
+    const trunk = model_weights.WeightArena.plannedMappedBytes(&.{ mib + 100, 4000, 600_000 }) + expert_io.pageRoundUp((2 * mib + 1) * 32);
+    try testing.expectEqual(trunk, try residentBytes(testing.io, testing.allocator, root));
     // The two groups' trellis bytes are one region, their scales another.
-    try testing.expectEqual(expert_io.pageRoundUp(3 * mib + 100) + expert_io.pageRoundUp(100), try dsparkBytes(testing.io, testing.allocator, root, false));
+    try testing.expectEqual(expert_io.pageRoundUp(3 * mib + 100) + expert_io.pageRoundUp(100), try dsparkBytes(testing.io, testing.allocator, root));
 }
 
 test "dsv41 source: a DSpark stage's mxfp4 bank (one projection's codes or scales over every expert) is billed as the one region it is built in" {
@@ -611,9 +606,8 @@ test "dsv41 source: a DSpark stage's mxfp4 bank (one projection's codes or scale
     });
     var path_buf: [std.fs.max_path_bytes]u8 = undefined;
     const root = path_buf[0..try tmp.dir.realPath(testing.io, &path_buf)];
-    // From 1 MiB a bank is an owned region; under it, MLX's stack of the stored bytes.
-    const want = expert_io.pageRoundUp(1_200_000) + 2000 + 600_000 + 600_000;
-    try testing.expectEqual(want, try dsparkBytes(testing.io, testing.allocator, root, false));
+    const want = expert_io.pageRoundUp(1_200_000) + expert_io.pageRoundUp(2000) + expert_io.pageRoundUp(600_000) + expert_io.pageRoundUp(600_000);
+    try testing.expectEqual(want, try dsparkBytes(testing.io, testing.allocator, root));
 }
 
 test "dsv41 source: an affine embedding is loaded and billed with the trunk" {
@@ -628,7 +622,7 @@ test "dsv41 source: an affine embedding is loaded and billed with the trunk" {
     });
     var path_buf: [std.fs.max_path_bytes]u8 = undefined;
     const root = path_buf[0..try tmp.dir.realPath(testing.io, &path_buf)];
-    try testing.expectEqual(expert_io.pageRoundUp(2 * mib) + 1000 + 1000 + 4000, try residentBytes(testing.io, testing.allocator, root, false));
+    try testing.expectEqual(model_weights.WeightArena.plannedMappedBytes(&.{ 2 * mib, 1000, 1000, 4000 }), try residentBytes(testing.io, testing.allocator, root));
     var w = try loadResident(testing.io, testing.allocator, root, .{});
     defer w.deinit();
     for ([_][]const u8{ "embed.weight", "embed.scales", "embed.biases", "norm.weight" }) |k| try testing.expect(w.get(k) != null);
@@ -644,8 +638,8 @@ test "dsv41 source: a router weight is billed at its stored size, in the trunk a
     });
     var path_buf: [std.fs.max_path_bytes]u8 = undefined;
     const root = path_buf[0..try tmp.dir.realPath(testing.io, &path_buf)];
-    try testing.expectEqual(expert_io.pageRoundUp(gate), try residentBytes(testing.io, testing.allocator, root, false));
-    try testing.expectEqual(expert_io.pageRoundUp(gate), try dsparkBytes(testing.io, testing.allocator, root, false));
+    try testing.expectEqual(model_weights.WeightArena.plannedMappedBytes(&.{gate}), try residentBytes(testing.io, testing.allocator, root));
+    try testing.expectEqual(expert_io.pageRoundUp(gate), try dsparkBytes(testing.io, testing.allocator, root));
 }
 
 test "dsv41 source: a repack's zero pad tensors are never kept, loaded or billed" {
@@ -657,8 +651,8 @@ test "dsv41 source: a repack's zero pad tensors are never kept, loaded or billed
     var path_buf: [std.fs.max_path_bytes]u8 = undefined;
     const root = path_buf[0..try tmp.dir.realPath(testing.io, &path_buf)];
     for ([_]Parts{ .{}, .{ .dspark = true }, .{ .experts = true }, .{ .vision = true } }) |p| try testing.expect(!keeps("__pad__.model-00001-of-00002.0", p));
-    try testing.expectEqual(@as(u64, 1000), try residentBytes(testing.io, testing.allocator, root, false));
-    try testing.expectEqual(@as(u64, 7000), try dsparkBytes(testing.io, testing.allocator, root, false));
+    try testing.expectEqual(model_weights.WeightArena.plannedMappedBytes(&.{1000}), try residentBytes(testing.io, testing.allocator, root));
+    try testing.expectEqual(expert_io.pageRoundUp(7000), try dsparkBytes(testing.io, testing.allocator, root));
     var all = try loadResident(testing.io, testing.allocator, root, .{ .dspark = true, .vision = true });
     defer all.deinit();
     try testing.expectEqual(@as(usize, 2), all.count());
@@ -666,14 +660,9 @@ test "dsv41 source: a repack's zero pad tensors are never kept, loaded or billed
 
 test "dsv41 source: Cooler load keeps transient vision/engram/rebuilt tensors out of resident WeightArena slabs so drop unmaps 100%" {
     try mlx.requireGpu();
-    const was_enabled = mlx.engine.enabled;
     const was_own = mlx.engine.own_weights;
-    mlx.engine.enabled = true;
     mlx.engine.own_weights = true;
-    defer {
-        mlx.engine.own_weights = was_own;
-        @import("../test_support.zig").restoreEngine(was_enabled);
-    }
+    defer mlx.engine.own_weights = was_own;
     mlx.engine.close();
 
     var tmp = testing.tmpDir(.{});
@@ -696,7 +685,7 @@ test "dsv41 source: Cooler load keeps transient vision/engram/rebuilt tensors ou
     var path_buf: [std.fs.max_path_bytes]u8 = undefined;
     const root = path_buf[0..try tmp.dir.realPath(testing.io, &path_buf)];
 
-    const owned0 = model.owned_bytes.load(.monotonic);
+    const owned0 = model.shared().owned_bytes.load(.monotonic);
     const regions0 = model_weights.ownedRegionCount();
     var w = try loadResident(testing.io, testing.allocator, root, .{ .dspark = true, .vision = true });
     defer {
@@ -714,9 +703,9 @@ test "dsv41 source: Cooler load keeps transient vision/engram/rebuilt tensors ou
 
     const permanent_slab = model_weights.WeightArena.plannedMappedBytes(&.{ 8192, 128 });
     try testing.expectEqual(regions0 + 1, model_weights.ownedRegionCount());
-    try testing.expectEqual(owned0 + permanent_slab, model.owned_bytes.load(.monotonic));
+    try testing.expectEqual(owned0 + permanent_slab, model.shared().owned_bytes.load(.monotonic));
 
     // Cooler trunk bill = permanent slab + widened head.weight (page-rounded) + engram.qk (f32 in pool).
     const want_trunk = permanent_slab + expert_io.pageRoundUp(8192 * 2) + 2048 * 2;
-    try testing.expectEqual(want_trunk, try residentBytes(testing.io, testing.allocator, root, true));
+    try testing.expectEqual(want_trunk, try residentBytes(testing.io, testing.allocator, root));
 }

@@ -27,7 +27,7 @@ const KEYS = [
   { name: 'memory_budget_gb', type: 'number', min: 0.1, max: 512, max_decimals: 1 },
   { name: 'weight_budget_gb', type: 'number', min: 0.1, max: 512, max_decimals: 1 },
   { name: 'ssd_budget_gb', type: 'int', min: 1, max: 512 }, { name: 'ssd_prefetch', type: 'int', min: 0, max: 100 },
-  { name: 'preserve_thinking', type: 'bool' }, { name: 'vision', type: 'bool' }, { name: 'ds41_cooler', type: 'bool' }, { name: 'qwen_cooler', type: 'bool' },
+  { name: 'preserve_thinking', type: 'bool' }, { name: 'vision', type: 'bool' },
   { name: 'max_tokens', type: 'int', min: 1, max: 4294967295 },
   { name: 'temperature', type: 'number', min: 0, max: 2, reaches_load: false },
   { name: 'top_p', type: 'number', min: 0, max: 1, min_exclusive: true, reaches_load: false },
@@ -330,84 +330,8 @@ async function main() {
       await context.close();
     }
 
-    {
-      // DeepSeek 4.1's Sushi Cooler engine: a checkbox under its own heading, ticked by default, with the report link.
-      const server = makeServer();
-      server.state.models[2].keys = [...BASE_KEYS, 'ds41_cooler'];
-      const { page, context, errors } = await open(browser, server, '/models#Deep-C');
-      const box = `${row('ds41_cooler')} input[type="checkbox"]`;
-      await page.waitForSelector(box);
-      assert.equal(await page.locator(row('ds41_cooler')).evaluate((n) => n.closest('.grp')?.querySelector('.ui-domain-title')?.textContent), 'Capabilities & Engine');
-      assert.equal(await page.locator(row('ds41_cooler')).evaluate((n) => n.closest('.grp')?.dataset.domain), 'runtime');
-      assert.match(await page.textContent(`${row('ds41_cooler')} .lab`), /Use Sushi's Cooler Engine instead of MLX/);
-      assert.equal(await page.isChecked(box), true, 'ticked by default');
-      assert.equal(await page.getAttribute(`${row('ds41_cooler')} a.report`, 'href'), 'https://github.com/beamivalice/sushi/issues/new');
-      assert.equal(await page.locator(row('ds41_cooler')).evaluate((n) => !!n.closest('details')), false, 'not hidden in the More settings fold');
-      await page.click(box);
-      await page.click('.savebar button:text-is("Save")');
-      await page.waitForSelector('.toast');
-      assert.deepEqual(server.calls.find((c) => c.method === 'POST' && c.path === '/v1/settings').body, { model: 'Deep-C', set: { ds41_cooler: false } }, 'unticking saves false');
-      assert.deepEqual(errors, []);
-      await context.close();
-    }
-
-    {
-      // A saved false shows unticked and ticking it again removes the key; the launch flag locks it unticked and is named.
-      const server = makeServer();
-      server.state.models[2].keys = [...BASE_KEYS, 'ds41_cooler'];
-      server.state.models[2].settings = allKeys({ ds41_cooler: keyState({ file: false, source: 'file' }) });
-      const { page, context } = await open(browser, server, '/models#Deep-C');
-      const box = `${row('ds41_cooler')} input[type="checkbox"]`;
-      await page.waitForSelector(box);
-      assert.equal(await page.isChecked(box), false);
-      await page.click(box);
-      await page.click('.savebar button:text-is("Save")');
-      await page.waitForSelector('.toast');
-      assert.deepEqual(server.calls.find((c) => c.method === 'POST' && c.path === '/v1/settings').body, { model: 'Deep-C', set: { ds41_cooler: null } }, 'ticking again removes the key');
-      await context.close();
-      const locked = makeServer();
-      locked.state.models[2].keys = [...BASE_KEYS, 'ds41_cooler'];
-      locked.state.models[2].settings = allKeys({ ds41_cooler: keyState({ flag: '--ds41-mlx-engine', source: 'flag', locked: true }) });
-      const second = await open(browser, locked, '/models#Deep-C');
-      await second.page.waitForSelector(box);
-      assert.equal(await second.page.isDisabled(box), true);
-      assert.equal(await second.page.isChecked(box), false, 'the flag means MLX');
-      assert.match(await second.page.textContent(row('ds41_cooler')), /--ds41-mlx-engine/);
-      await second.context.close();
-    }
-
-    {
-      // Qwen3.8's Sushi Cooler engine: its own heading and key, the same checkbox; its launch flag locks it unticked.
-      const server = makeServer();
-      server.state.models[0].keys = [...BASE_KEYS, 'vision', 'qwen_cooler'];
-      const { page, context, errors } = await open(browser, server, '/models#Qwen-A');
-      const box = `${row('qwen_cooler')} input[type="checkbox"]`;
-      await page.waitForSelector(box);
-      assert.equal(await page.locator(row('qwen_cooler')).evaluate((n) => n.closest('.grp')?.querySelector('.ui-domain-title')?.textContent), 'Capabilities & Engine');
-      assert.equal(await page.locator(row('qwen_cooler')).evaluate((n) => n.closest('.grp')?.dataset.domain), 'runtime');
-      assert.match(await page.textContent(`${row('qwen_cooler')} .lab`), /Use Sushi's Cooler Engine instead of MLX/);
-      assert.equal(await page.isChecked(box), true, 'ticked by default');
-      assert.equal(await page.getAttribute(`${row('qwen_cooler')} a.report`, 'href'), 'https://github.com/beamivalice/sushi/issues/new');
-      await page.click(box);
-      await page.click('.savebar button:text-is("Save")');
-      await page.waitForSelector('.toast');
-      assert.deepEqual(server.calls.find((c) => c.method === 'POST' && c.path === '/v1/settings').body, { model: 'Qwen-A', set: { qwen_cooler: false } }, 'unticking saves false');
-      assert.deepEqual(errors, []);
-      await context.close();
-      const locked = makeServer();
-      locked.state.models[0].keys = [...BASE_KEYS, 'vision', 'qwen_cooler'];
-      locked.state.models[0].settings = allKeys({ qwen_cooler: keyState({ flag: '--qwen-mlx-engine', source: 'flag', locked: true }) });
-      const second = await open(browser, locked, '/models#Qwen-A');
-      await second.page.waitForSelector(box);
-      assert.equal(await second.page.isDisabled(box), true);
-      assert.equal(await second.page.isChecked(box), false, 'the flag means MLX');
-      assert.match(await second.page.textContent(row('qwen_cooler')), /--qwen-mlx-engine/);
-      await second.context.close();
-    }
-
     for (const [id, choices, perM, expected] of [
       ['Deep-C', ['1M', '2M', '4M', '8M', '16M'], 529 * 2 ** 20, '8M (4.6 GB)'],
-      ['Hy4', ['1M', '2M', '4M', '8M'], 802 * 2 ** 20, '2M (1.7 GB)'],
       ['Qwen4-exp', ['256K', '512K', '1M', '2M', '4M'], 328.5 * 2 ** 20, '256K (0.1 GB)'],
       ['Qwen4-moe', ['256K', '512K', '1M', '2M', '4M'], 264.5 * 2 ** 20, '4M (1.1 GB)'],
     ]) {
@@ -429,7 +353,6 @@ async function main() {
       const labels = await page.locator(rows + ' .seg button:visible').allTextContents();
       assert.equal(labels.length, choices.length + 2);
       if (id === 'Deep-C') assert.equal(labels[0], 'Auto (0.57 GB)');
-      if (id === 'Hy4') assert.equal(labels[0], 'Auto (0.84 GB)');
       assert.ok(labels.includes(expected), labels.join(', '));
       assert.ok(labels.every(label => / \(.* GB\)$/.test(label)));
       await page.click(rows + ' button:text-is("' + expected + '")');
@@ -1478,7 +1401,7 @@ async function main() {
       });
     // A plain-worded setting or badge keeps its engineering name in the tooltip: the model-settings.json key and the launch flag.
     const FLAGS = { ctx_size: '--ctx-size', kv_quant: '--kv-quant', mtp: '--mtp', memory_budget_gb: '--memory-budget-gb', weight_budget_gb: '--weight-budget-gb', ssd_budget_gb: '--ssd-budget-gb', ssd_prefetch: '--ssd-prefetch', engram_cache_rows: '--engram-cache-rows', engram_resident_scales: '--engram-resident-scales',
-      preserve_thinking: '--preserve-thinking', vision: '--vision', ds41_cooler: '--ds41-mlx-engine', expert_cache_bias: '--expert-cache-bias', max_tokens: '--max-tokens', prefix_cache_disk_gb: '--prefix-cache-disk', prefix_cache_mem_gb: '--prefix-cache-mem', models_dir: null, port: '--port',
+      preserve_thinking: '--preserve-thinking', vision: '--vision', expert_cache_bias: '--expert-cache-bias', max_tokens: '--max-tokens', prefix_cache_disk_gb: '--prefix-cache-disk', prefix_cache_mem_gb: '--prefix-cache-mem', models_dir: null, port: '--port',
       prefill_chunk_max: '--prefill-chunk-max', prefill_chunk_min: '--prefill-chunk-min',
       update_check: '--no-update-check', pack_update_check: '--no-update-check', skip_mem_preflight: '--skip-mem-preflight', hf_cache: '--hf-cache' };
     const WORDS = { memory_budget_gb: /total memory budget/, weight_budget_gb: /weight & expert cache budget/, ssd_budget_gb: /expert/, ssd_prefetch: /prefetch/, expert_cache_bias: /expert cache bias/ };

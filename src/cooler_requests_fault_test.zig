@@ -214,9 +214,9 @@ test "cooler contract: speculative rows failed at any checked MLX call site thei
             try sv.initRamOnly(&ld, dir, 0);
             defer sv.deinit();
             const depth_bounds = @import("mtp_depth_bounds.zig");
-            const saved = depth_bounds.active;
-            defer depth_bounds.active = saved;
-            depth_bounds.active = .{ .min = 3, .max = 3 };
+            const saved = depth_bounds.shared().active;
+            defer depth_bounds.shared().active = saved;
+            depth_bounds.shared().active = .{ .min = 3, .max = 3 };
             var p1: [37]u32 = undefined;
             for (&p1, 0..) |*t, i| t.* = ids[(i * 3) % ids.len];
             const prompts = [2][]const u32{ ids[0..@min(ids.len, 23)], &p1 };
@@ -332,9 +332,9 @@ fn unitFaultCell(comptime shape: UnitShape) fn (comptime type, []const u8, []con
             defer _ = ld.close();
             // The bucket path: a planner's round is one unit over every row it plans.
             const planner = @import("mtp_group_planner.zig");
-            const planner_was = planner.enabled_override;
-            planner.enabled_override = false;
-            defer planner.enabled_override = planner_was;
+            const planner_was = planner.shared().enabled_override;
+            planner.shared().enabled_override = false;
+            defer planner.shared().enabled_override = planner_was;
             var sv: Served = undefined;
             try sv.initRamOnly(&ld, dir, 0);
             defer sv.deinit();
@@ -415,12 +415,8 @@ test "cooler contract: a Cooler request failed at any of its checked MLX call si
     defer seen.deinit(testing.allocator);
     const S = struct {
         var sites: *std.AutoHashMapUnmanaged(u64, void) = undefined;
-        var ran_hy4_stq: bool = false;
         fn run(comptime C: type, dir: []const u8, ids: []const u32) !void {
             defer mlx.fault.disarm();
-            if (std.c.getenv("HY4_STQ_TINY")) |p| if (std.mem.eql(u8, dir, std.mem.span(p))) {
-                ran_hy4_stq = true;
-            };
             const prompt = ids[0..@min(ids.len, 9)];
             var cooler: Load = undefined;
             try cooler.openLight(C, dir, true);
@@ -479,13 +475,7 @@ test "cooler contract: a Cooler request failed at any of its checked MLX call si
         }
     };
     S.sites = &seen;
-    S.ran_hy4_stq = false;
     try eachResidency(S.run);
-    if (!S.ran_hy4_stq and contract.fixtureChosen(contract.selection(), "HY4_STQ_TINY")) {
-        if (std.c.getenv("HY4_STQ_TINY") != null) {
-            contract.servedOn("hy4flash", &.{"HY4_STQ_TINY"}, S.run) catch |e| if (e != error.SkipZigTest) return e;
-        }
-    }
 }
 
 /// An allocator that refuses its `at`-th allocation alone; every other call is its child's.
@@ -538,9 +528,9 @@ test "cooler contract: a served drafted request failed at any checked MLX call s
             // A load with no drafter serves no drafted request.
             const head = @import("generate.zig").MtpHeadRef.fromModel(ld.xfm, true, null) orelse return error.SkipZigTest;
             const depth_bounds = @import("mtp_depth_bounds.zig");
-            const saved = depth_bounds.active;
-            defer depth_bounds.active = saved;
-            depth_bounds.active = .{ .min = 3, .max = 3 };
+            const saved = depth_bounds.shared().active;
+            defer depth_bounds.shared().active = saved;
+            depth_bounds.shared().active = .{ .min = 3, .max = 3 };
             var sv: contract.Served = undefined;
             try sv.initRamOnly(&ld, dir, 0);
             defer sv.deinit();

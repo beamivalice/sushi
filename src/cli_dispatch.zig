@@ -3,19 +3,17 @@
 //!
 //! Rank 1 leaf in the CLI DAG (never imports `main.zig`, `cli_serve.zig`, or `cli_offline.zig`).
 const std = @import("std");
-const build_options = @import("build_options");
-const mlx = @import("mlx.zig");
 const trunk = @import("trunk.zig");
 const model_discovery = @import("model_discovery.zig");
 const streaming_budget = @import("billing/budget.zig");
 const bills_refusal = @import("billing/refusal.zig");
 const cli_mod = @import("cli.zig");
-const kld_mod = @import("kld.zig");
+const split = @import("unit_split.zig");
+const engine_call = @import("engine_call.zig");
 const help = @import("help.zig");
 const flag_value = @import("flag_value.zig");
 const arch_flags = @import("arch/flags.zig");
 const bench_mod = @import("bench.zig");
-const memory_bill_mod = @import("memory_bill.zig");
 const launch_mod = @import("launch.zig");
 const log = @import("log.zig");
 const version_mod = @import("version.zig");
@@ -31,21 +29,17 @@ pub fn printText(io: std.Io, text: []const u8) void {
 }
 
 pub fn printUsage(io: std.Io) void {
-    printText(io, help.text);
+    printText(io, help.text());
 }
 
-/// Report app + every embedded engine version WITHOUT booting the server
+/// Report app + engine version WITHOUT booting the server
 /// (the macOS app spawns this and parses it — src/version.zig, Swift EngineVersions).
-/// MLX self-reports at runtime; mlx-c has no runtime API and rides build options.
 pub fn printVersion(io: std.Io, app_version: []const u8) void {
-    var mlx_ver = mlx.mlx_string_new();
-    defer _ = mlx.mlx_string_free(mlx_ver);
-    _ = mlx.mlx_version(&mlx_ver);
     const info = version_mod.Info{
         .app = app_version,
         .git = version_mod.git_describe,
-        .mlx = std.mem.span(mlx.mlx_string_data(mlx_ver)),
-        .mlx_c = build_options.mlx_c_version,
+        .mlx = "none",
+        .mlx_c = "none",
         .nax = trunk.naxStatus(),
     };
     var ver_buf: [512]u8 = undefined;
@@ -333,7 +327,11 @@ pub fn dispatchSubcommand(
         try launch_mod.cmdLaunch(allocator, io, initial_args[2..]);
         return .done;
     } else if (std.mem.eql(u8, cmd, "kld")) {
-        try kld_mod.cmdKld(allocator, io, initial_args[2..]);
+        if (comptime split.call_engine_extern) {
+            try engine_call.cmdKld(allocator, io, initial_args[2..]);
+        } else {
+            try @import("module_root").engine_backend.kld.cmdKld(allocator, io, initial_args[2..]);
+        }
         return .done;
     } else if (std.mem.eql(u8, cmd, "bench")) {
         switch (try bench_mod.start(allocator, io, initial_args[2..])) {
@@ -355,7 +353,11 @@ pub fn dispatchSubcommand(
         try repack_mod.cmdRepack(allocator, io, initial_args[2..]);
         return .done;
     } else if (std.mem.eql(u8, cmd, "memory-bill")) {
-        try memory_bill_mod.cmdMemoryBill(allocator, io, initial_args[2..]);
+        if (comptime split.call_engine_extern) {
+            try engine_call.cmdMemoryBill(allocator, io, initial_args[2..]);
+        } else {
+            try @import("module_root").engine_backend.memory_bill.cmdMemoryBill(allocator, io, initial_args[2..]);
+        }
         return .done;
     } else if (std.mem.eql(u8, cmd, "update")) {
         try update_mod.cmdUpdate(allocator, io, initial_args[2..]);
@@ -366,7 +368,7 @@ pub fn dispatchSubcommand(
     } else if (try arch_flags.runCommand(allocator, io, cmd, initial_args[2..])) {
         return .done;
     } else {
-        log.err("unknown command '{s}' (expected " ++ help.known_commands ++ ")\n", .{cmd});
+        log.err("unknown command '{s}' (expected {s})\n", .{ cmd, help.knownCommands() });
         std.process.exit(1);
     }
 }

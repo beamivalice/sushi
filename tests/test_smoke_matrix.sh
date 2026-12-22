@@ -1,19 +1,18 @@
 #!/bin/bash
 # sushi-test: tier=live boot=api
 # test_smoke_matrix.sh — quick hot smoke on the shared api boot, whichever arch the pass booted
-# (qwen4_exp, mimo_v2, glm5_next, deepseek_v41, hy_v4_flash, step5_vl): request configs × every API surface. Not a bench and not a
+# (qwen4_exp, deepseek_v41, step5_vl, mistral5): request configs × every API surface. Not a bench and not a
 # correctness oracle: the bar per cell is "answers, no leak, no crash", so a checkpoint's choices (to think, to call
 # the tool) are branched on, never asserted.
 #
-#   tests/run.sh --tier live --model <qwen4|mimo2|glm5|dsv41|hy4|step5> --only test_smoke_matrix.sh
+#   tests/run.sh --tier live --model <qwen4|dsv41> --only test_smoke_matrix.sh
 #   SMOKE_CONFIGS=default,kv4 tests/run.sh --tier live --model qwen4 --only test_smoke_matrix.sh
 #
 # Configs are request fields on the one boot: default (the shipping kv8 and speculation) | off (kv_quant off) |
 # kv4 (kv_quant 4) | kv8 (kv_quant 8) | mtp (enable_mtp true, where a head ships and the experts do not stream) |
-# nospec (enable_mtp and enable_drafter false). GLM serves an affine8 MLA latent with DFlash2 and no MTP: it refuses
-# kv4 by name, and kv8 is its default, so its cells are default, off and nospec. DeepSeek has no KV cache and streams its experts, so its
-# cells are default and nospec. GLM and Step-5 have no thinking-off mode: they ask reasoning_effort low and skip "thinking off".
-# A load on the static bill (Hy4-Flash, Step-5; `/props` carries `memory.ledger`) serves only the KV width it loaded with, so
+# nospec (enable_mtp false). DeepSeek has no KV cache and streams its experts, so its
+# cells are default and nospec. Step-5 and Mistral 5 have no thinking-off mode: they ask reasoning_effort low and skip "thinking off".
+# A load on the static bill (Step-5; `/props` carries `memory.ledger`) serves only the KV width it loaded with, so
 # an off/kv4/kv8 cell naming another is one named 400 per surface, never the override line; a cell naming the load's
 # own width runs as everywhere else.
 # Per cell: chat non-stream/stream, thinking on/off, tools, json_schema, logprobs refused, max_tokens cap, ignore_eos
@@ -48,12 +47,12 @@ except Exception: print('')" "$1" 2>/dev/null
 # The cell's request fields (CELL_FIELDS) and the arch's thinking defaults ride every body.
 NO_THINK_OFF=0
 case "$SUSHI_ARCH" in
-    glm5_next | step5_vl) NO_THINK_OFF=1 ;;
+    step5_vl | mistral5) NO_THINK_OFF=1 ;;
 esac
 merge() { # $1 path, $2 JSON body
     python3 -I -c 'import json, os, sys
 path, d = sys.argv[1], json.loads(sys.argv[2])
-if os.environ["SUSHI_ARCH"] in ("glm5_next", "step5_vl"):
+if os.environ["SUSHI_ARCH"] in ("step5_vl", "mistral5"):
     # No thinking-off mode: ask the low effort in each surface'"'"'s own spelling, and leave room to finish the answer.
     if path == "/v1/chat/completions": d.setdefault("reasoning_effort", "low")
     elif path == "/v1/messages": d.setdefault("output_config", {"effort": "low"})
@@ -69,7 +68,7 @@ status() { curl -s -o /dev/null -w '%{http_code}' --max-time 60 "$BASE$1" -H "Co
 status_body() { curl -s -w '\n%{http_code}' --max-time 60 "$BASE$1" -H "Content-Type: application/json" -d "$(merge "$1" "$2")"; }
 # Counts in this script's own slice of the shared log; read from a file so no early-exiting grep breaks a pipe.
 log_count() { sushi_log_since > "$WORK/log"; grep -cE "$1" "$WORK/log"; }
-SPEC_RE='spec-stats\] mode=(mtp|dflash|dspark|dfly2)'
+SPEC_RE='spec-stats\] mode=(mtp|dspark|dfly2)'
 Q="$SUSHI_NONCE Reply in one short sentence: what colour is the sky on a clear day?"
 TOOLS='[{"type":"function","function":{"name":"get_weather","description":"Current weather for a city","parameters":{"type":"object","properties":{"city":{"type":"string"}},"required":["city"]}}}]'
 TAGS='<think>|</think>|<\|channel>|<channel\|>|<tool_call>|<function=|DSML'
@@ -252,7 +251,6 @@ cell_fields() { # $1 cfg; sets CELL_FIELDS, or SKIP_WHY
         off | kv4 | kv8)
             case "$SUSHI_ARCH" in
                 deepseek_v41) SKIP_WHY="no KV cache to configure"; return ;;
-                glm5_next) if [[ "$1" == kv4 ]]; then SKIP_WHY="GLM refuses kv4 by name"; return; fi ;;
             esac
             case "$1" in
                 off) CELL_FIELDS='{"kv_quant":"off"}' ;;
@@ -296,7 +294,7 @@ for cfg in "${WANT_CFG[@]}"; do
         nospec)
             check "nospec: no speculation engaged" "$([[ "$spec_delta" -eq 0 ]] && echo 0 || echo 1)" ;;
         default)
-            # DFlash2 on GLM, MTP on Qwen and MiMo, DSpark on DeepSeek: whichever the boot ships.
+            # MTP on Qwen, DSpark on DeepSeek, drafter on Step-5: whichever the boot ships.
             if (sushi_require spec > /dev/null); then
                 check "the default speculative mode engaged" "$([[ "$spec_delta" -ge 1 ]] && echo 0 || echo 1)"
             else

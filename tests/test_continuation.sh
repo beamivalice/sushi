@@ -27,13 +27,16 @@ PASS=0
 FAIL=0
 TOTAL=0
 command -v jq >/dev/null 2>&1 || { echo "FAIL: jq is required"; exit 1; }
-if [ "${SUSHI_ARCH:-}" = glm5_next ]; then
-    NT_CHAT='"reasoning_effort": "low", "reasoning_budget_tokens": 16,'
-    NT_MSG='"thinking": {"type": "enabled", "budget_tokens": 16},'
-else
-    NT_CHAT='"enable_thinking": false,'
-    NT_MSG='"thinking": {"type": "disabled"},'
-fi
+case "${SUSHI_ARCH:-}" in
+    step5_vl | mistral5)
+        NT_CHAT='"reasoning_effort": "low", "reasoning_budget_tokens": 16,'
+        NT_MSG='"thinking": {"type": "enabled", "budget_tokens": 16},'
+        ;;
+    *)
+        NT_CHAT='"enable_thinking": false,'
+        NT_MSG='"thinking": {"type": "disabled"},'
+        ;;
+esac
 USER_MSG="$SUSHI_NONCE Name the three primary colors in one sentence."
 
 run_test() {

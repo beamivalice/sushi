@@ -2,6 +2,7 @@
 //! lines, and an owner allocates only what it first reserved here, so the bill and the allocation are one number
 //! (docs/bill_redesign.md#memory-map). Pure: the host tier builds it. Any thread may read or reserve.
 const std = @import("std");
+const shared_cell = @import("../shared_cell.zig");
 
 pub const Line = enum {
     /// What the loader maps: the pack's tensors and the weights a load builds.
@@ -528,22 +529,22 @@ pub const Ledger = struct {
     fn setUnseenLocked(l: *Ledger, bytes: u64) void {
         const was = l.mut.unseen.load(.monotonic);
         if (bytes > was) {
-            _ = unseen_total.fetchAdd(bytes - was, .acq_rel);
+            _ = unseen_total_cell.get().fetchAdd(bytes - was, .acq_rel);
             l.mut.unseen.store(bytes, .release);
         } else if (bytes < was) {
             l.mut.unseen.store(bytes, .release);
-            _ = unseen_total.fetchSub(was - bytes, .acq_rel);
+            _ = unseen_total_cell.get().fetchSub(was - bytes, .acq_rel);
         }
     }
 
     fn setHeldBudgetLocked(l: *Ledger, bytes: u64) void {
         const was = l.mut.held_budget.load(.monotonic);
         if (bytes > was) {
-            _ = held_budget_total.fetchAdd(bytes - was, .acq_rel);
+            _ = held_budget_total_cell.get().fetchAdd(bytes - was, .acq_rel);
             l.mut.held_budget.store(bytes, .release);
         } else if (bytes < was) {
             l.mut.held_budget.store(bytes, .release);
-            _ = held_budget_total.fetchSub(was - bytes, .acq_rel);
+            _ = held_budget_total_cell.get().fetchSub(was - bytes, .acq_rel);
         }
     }
 
@@ -567,22 +568,22 @@ pub const Ledger = struct {
 };
 
 /// What every load on the ledger holds of its budget past the engine's active count (`Ledger.publish`).
-var unseen_total: std.atomic.Value(u64) = .init(0);
+pub const unseen_total_cell = shared_cell.Shared(std.atomic.Value(u64), "billing_ledger_unseen_total", .init(0));
 
 /// Sum of full ledger budgets across every live `held_whole` static ledger.
-var held_budget_total: std.atomic.Value(u64) = .init(0);
+pub const held_budget_total_cell = shared_cell.Shared(std.atomic.Value(u64), "billing_ledger_held_budget_total", .init(0));
 
 /// What a memory reading adds to the active bytes for the loads on the ledger, each at its whole budget (D90): all of
 /// them but `reader`'s own, whose bills read its lines.
 pub fn unseenBeside(reader: ?*const Ledger) u64 {
     const own = if (reader) |r| r.mut.unseen.load(.acquire) else 0;
-    return unseen_total.load(.acquire) -| own;
+    return unseen_total_cell.get().load(.acquire) -| own;
 }
 
 /// Sum of full budgets across every live static ledger other than `reader`.
 pub fn heldBudgetBeside(reader: ?*const Ledger) u64 {
     const own = if (reader) |r| r.mut.held_budget.load(.acquire) else 0;
-    return held_budget_total.load(.acquire) -| own;
+    return held_budget_total_cell.get().load(.acquire) -| own;
 }
 
 /// What a load holds from its end, by owner (docs/bill_redesign.md part 4): fixed at the seal, committed on the load's

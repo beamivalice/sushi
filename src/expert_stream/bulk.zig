@@ -407,12 +407,12 @@ pub fn BulkFor(comptime Engine: type) type {
                 .warm_cache => .warm_cache,
             };
             task.handled = bulkFillGrouped(self, mode) catch |e| {
-                task.err = e;
+                task.err = .fail(e);
                 return;
             };
             if (task.handled and task.kind == .warm_cache) {
                 preloadKeptScales(self) catch |e| {
-                    task.err = e;
+                    task.err = .fail(e);
                     return;
                 };
             }
@@ -438,7 +438,7 @@ pub fn BulkFor(comptime Engine: type) type {
             const total = self.fillStats().bytes_read;
             const delta = total -| self.read_reported;
             if (delta > 0) {
-                expert_stats.process.recordLoadRead(delta);
+                expert_stats.shared().process.recordLoadRead(delta);
                 self.read_reported = total;
             }
         }
@@ -451,7 +451,7 @@ pub fn BulkFor(comptime Engine: type) type {
             const handled = task.handled;
             self.allocator.destroy(task);
             self.async_task = null;
-            if (err) |e| return e;
+            try err.unwrap();
             if (handled) {
                 try buildFullLayerResidentMaps(self);
                 self.warm_done_async = true;
@@ -494,7 +494,7 @@ pub fn BulkFor(comptime Engine: type) type {
                 self.allocator.destroy(task);
                 self.async_task = null;
                 self.resident_pending = false;
-                if (err) |e| return e;
+                try err.unwrap();
                 if (handled) {
                     try finishResidentMaps(self, bytes, elapsed_ns);
                     return;

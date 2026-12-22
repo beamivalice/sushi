@@ -172,14 +172,13 @@ test "mistral5 offload: D97 billing on M1 Max 32 GB (STQ-2bpw at 32K..256K), arc
 
     var cfg: model_mod.ModelConfig = .{
         .model_type = "mistral5",
-        .mistral5 = nano,
         .stream_mtp_head = true,
         .expert_streaming = true,
         .expert_resident = true,
         .max_concurrent = 1,
         .max_position_embeddings = nano.max_pos,
     };
-    @import("../cooler_side.zig").forTest(&cfg, true);
+    m5_cfg.Config.set(&cfg, nano);
 
     // 1. arch/kv_offload discovery & PageGeometry.
     try testing.expect(arch_kv_offload.archDeclared("mistral5"));
@@ -253,7 +252,7 @@ test "mistral5 offload: D97 billing on M1 Max 32 GB (STQ-2bpw at 32K..256K), arc
 
     // 6. Heterogeneous FP8 trunk + BF16 MTP spill calculation.
     var het = off_cfg;
-    het.mistral5.?.mtp.?.dsa.fp8_kv_cache = false;
+    m5_cfg.Config.ofMut(&het).?.mtp.?.dsa.fp8_kv_cache = false;
     const spill_fp8 = arch_kv_offload.spillBytesPerRequest(&off_cfg, 8, 65536);
     const spill_het = arch_kv_offload.spillBytesPerRequest(&het, 8, 65536);
     try testing.expect(spill_het > spill_fp8);
@@ -602,7 +601,8 @@ test "mistral5 offload: prefix cache .kvp sidecar save/restore (Direct-LUT & Two
     hc.disk = try disk.DiskTier.init(a, testing.io, base, "m5-offload-pc", 64 << 20, 128);
     defer hc.deinit();
     hc.disk.?.arrays_on = s;
-    var mc: model_mod.ModelConfig = .{ .model_type = "mistral5", .mistral5 = c, .kv_offload_active = true };
+    var mc: model_mod.ModelConfig = .{ .model_type = "mistral5", .kv_offload_active = true };
+    m5_cfg.Config.set(&mc, c);
     try m5_prefix.setDiskGrownSpec(a, &mc, &hc.disk.?);
     try testing.expect(hc.disk.?.kvp_required);
 
@@ -613,7 +613,7 @@ test "mistral5 offload: prefix cache .kvp sidecar save/restore (Direct-LUT & Two
     cps[0] = try m5_prefix.captureRequestForDisk(a, &off_req, pos, s);
     try testing.expect(cps[0].layers[1].conv_state.ctx == null); // KV omitted from checkpoint!
 
-    const st = try hc.commitWithMediaState(&empty_kv, &tokens, false, 0, 0, null, cps, null, null, pos + 1);
+    const st = try hc.commitWithMediaState(&empty_kv, &tokens, false, 0, 0, null, cps, null, pos + 1);
     try testing.expectEqual(pc.CommitStatus{ .disk_only = pos + 1 }, st);
     hc.flushPendingDisk(s);
     const eid = hc.disk_only_written_id orelse hc.disk.?.last_store_id orelse return error.TestExpectedEntryId;
@@ -649,7 +649,7 @@ test "mistral5 offload: prefix cache .kvp sidecar save/restore (Direct-LUT & Two
         defer dst.deinit();
         var dst_kv = try trunk.KVCache.init(a, 0);
         defer dst_kv.deinit();
-        const res = m5_prefix.restoreDisk(&hc, &hc.disk.?, &dst, &dst_kv, 0, &tokens, false, .{}, null, s) orelse return error.TestExpectedRestore;
+        const res = m5_prefix.restoreDisk(&hc, &hc.disk.?, &dst, &dst_kv, 0, &tokens, false, .{}, s) orelse return error.TestExpectedRestore;
         try testing.expectEqual(pos, res.matched);
         try testing.expectEqual(pos, dst.cache.pos);
         try testing.expect(rt.kvp_pins[dst.offload_slot.?] != null); // Two-FD base pinned!
@@ -1065,12 +1065,12 @@ test "mistral5 offload: M1 Max 32 GB keeps 512/512 experts resident by shrinking
     const budget_mod = @import("../billing/budget.zig");
     const bills_machine = @import("../billing/machine.zig");
     const model_weights = @import("../model_weights.zig");
-    const server_state = @import("../server_state.zig");
+    const runtime_state = @import("../runtime_state.zig");
     const dev = @import("sushi_device");
 
-    const saved_ctx = server_state.server_config.max_context_size;
-    defer server_state.server_config.max_context_size = saved_ctx;
-    server_state.server_config.max_context_size = 0;
+    const saved_ctx = runtime_state.shared().server_config.max_context_size;
+    defer runtime_state.shared().server_config.max_context_size = saved_ctx;
+    runtime_state.shared().server_config.max_context_size = 0;
 
     // Force non-NAX Apple7 (M1 Max) bill pricing so numbers match real M1 Max 32 GB.
     const no_nax = dev.forceMatrix(false);
@@ -1086,7 +1086,6 @@ test "mistral5 offload: M1 Max 32 GB keeps 512/512 experts resident by shrinking
 
     var cfg: model_mod.ModelConfig = .{
         .model_type = "mistral5",
-        .mistral5 = nano,
         .vocab_size = nano.vocab_size,
         .hidden_size = nano.dim,
         .num_hidden_layers = nano.n_blocks,
@@ -1107,8 +1106,8 @@ test "mistral5 offload: M1 Max 32 GB keeps 512/512 experts resident by shrinking
         .stream_mtp_head = true,
         .max_concurrent = 1,
     };
+    m5_cfg.Config.set(&cfg, nano);
     cfg.serve_defaults = m5_arch.serveDefaults(@TypeOf(cfg.serve_defaults));
-    @import("../cooler_side.zig").forTest(&cfg, true);
 
     // M1 Max 32 GB (`iogpu.wired_limit_mb=29000` -> 27.5 GiB ceiling) with NemoChonk-Nano-95B STQ-2bpw + MTP
     // (~25.5 GiB total weights = ~6.5 GiB trunk+MTP + ~19.0 GiB across 32 MoE layers × 512 experts).
@@ -1178,7 +1177,7 @@ test "mistral5 offload: M1 Max 32 GB keeps 512/512 experts resident by shrinking
 
     // 3. RAM-default path (`resolveRamDefaultWithKvOffload` on `.gb32` with live `FitReadings`):
     //    reproduce the exact M1 Max 32 GB ~500 MiB-above-min ceiling and verify >= 384 MiB headroom reserve!
-    const bills_mlx = @import("../billing/legacy_mlx.zig");
+    const bills_ledger = @import("../billing/ledger_plan.zig");
     const unbounded: u64 = 1 << 50;
     const p_full = try budget_mod.planFromGeometry(&geom, &cfg, unbounded, false, 0, false);
     const res_weights = p_full.split.trunk +| p_full.split.mtp;
@@ -1193,14 +1192,14 @@ test "mistral5 offload: M1 Max 32 GB keeps 512/512 experts resident by shrinking
         res_need_ram +| beside_min,
         @max(
             budget_mod.expertStreamingFitNeed(&probe_min_cfg, 0, res_weights),
-            bills_mlx.loadRequirementBytes(&probe_min_cfg, res_weights, false, 0),
+            bills_ledger.loadRequirementBytes(&probe_min_cfg, res_weights, false, 0),
         ),
     );
     const full_live_need = @max(
         res_need_ram +| beside_full,
         @max(
             budget_mod.expertStreamingFitNeed(&probe_full_cfg, 0, res_weights),
-            bills_mlx.loadRequirementBytes(&probe_full_cfg, res_weights, false, 0),
+            bills_ledger.loadRequirementBytes(&probe_full_cfg, res_weights, false, 0),
         ),
     );
     try testing.expect(full_live_need > min_live_need + headroom_above_min);
@@ -1334,17 +1333,18 @@ test "mistral5 offload: captureDecodeEndPoint retains KV in RAM-only mode and om
     c.mtp = .{ .n_layers = 1, .dsa = .{ .topk = 2048, .head_dim = 128, .fp8_kv_cache = false, .fp8_indexer = true } };
 
     var xfm: trunk.Trunk = undefined;
-    xfm.config = .{ .model_type = "mistral5", .mistral5 = c, .kv_offload_active = true, .stream_mtp_head = true };
+    xfm.config = .{ .model_type = "mistral5", .kv_offload_active = true, .stream_mtp_head = true };
+    m5_cfg.Config.set(&xfm.config, c);
     xfm.config.prefix_cache.setRamActive(true);
     xfm.arch_state = .{};
-    xfm.arch_state.mistral5.model = &m;
+    @import("mistral5_state.zig").of(&xfm).model = &m;
 
     var empty_kv = try trunk.KVCache.init(a, 0);
     defer empty_kv.deinit();
     empty_kv.step = pos;
     var moe_off: usize = 0;
     var ctx: trunk.ForwardCtx = .{ .cache = &empty_kv, .moe_seq_offset = &moe_off, .ssm_entries = null, .capture_hidden = null, .vision_embeddings = null };
-    ctx.arch_ctx.mistral5.request = &off_req;
+    @import("mistral5_state.zig").ctxOf(&ctx).request = &off_req;
 
     // 1. RAM-only with offload: to_ssd=false keeps KV inside the decode-end checkpoint so RAM restore succeeds.
     {
@@ -1360,7 +1360,7 @@ test "mistral5 offload: captureDecodeEndPoint retains KV in RAM-only mode and om
         var hc = pc.HotPrefixCache.initWithMem(a, 4, 64 << 20);
         hc.arrays_on = s;
         defer hc.deinit();
-        const st = try hc.commitWithMediaState(&empty_kv, tokens[0..pos], false, 0, 0, null, try cps.toOwnedSlice(a), null, null, pos - 40);
+        const st = try hc.commitWithMediaState(&empty_kv, tokens[0..pos], false, 0, 0, null, try cps.toOwnedSlice(a), null, pos - 40);
         try testing.expectEqual(pc.CommitStatus{ .ok = pos }, st);
 
         var dst = m5_model.Request{ .spec = spec, .dim = 4, .mtp_enabled = true, .limit = 1024 };
@@ -1394,7 +1394,7 @@ test "mistral5 offload: captureDecodeEndPoint retains KV in RAM-only mode and om
         try testing.expectEqual(@as(usize, 1), cps.items.len);
         try testing.expect(cps.items[0].layers[1].conv_state.ctx == null);
 
-        const st = try hc.commitWithMediaState(&empty_kv, tokens[0..pos], false, 0, 0, null, try cps.toOwnedSlice(a), null, null, pos - 40);
+        const st = try hc.commitWithMediaState(&empty_kv, tokens[0..pos], false, 0, 0, null, try cps.toOwnedSlice(a), null, pos - 40);
         try testing.expectEqual(pc.CommitStatus{ .disk_only = pos }, st);
         hc.flushPendingDisk(s);
         const eid = hc.disk_only_written_id orelse hc.disk.?.last_store_id orelse return error.TestExpectedEntryId;
@@ -1405,7 +1405,7 @@ test "mistral5 offload: captureDecodeEndPoint retains KV in RAM-only mode and om
         dst.offload_rt = rt;
         var dst_kv = try trunk.KVCache.init(a, 0);
         defer dst_kv.deinit();
-        const res = m5_prefix.restoreDisk(&hc, &hc.disk.?, &dst, &dst_kv, 0, tokens[0..], false, .{}, null, s) orelse return error.TestExpectedRestore;
+        const res = m5_prefix.restoreDisk(&hc, &hc.disk.?, &dst, &dst_kv, 0, tokens[0..], false, .{}, s) orelse return error.TestExpectedRestore;
         try testing.expectEqual(pos, res.matched);
         var got_h = Hash.init(.{});
         try m5_prefix.stateDigest(&dst, &got_h, s);

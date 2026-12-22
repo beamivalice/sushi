@@ -10,12 +10,13 @@ fi
 
 fail=0
 note() { echo "FAIL $1" >&2; fail=1; }
-for t in test_release test_gate test_release_workflow_gates test_brewfile_covers_build_tools test_build_mlx_pins \
+for t in test_release test_gate test_release_workflow_gates test_brewfile_covers_build_tools \
          test_private_cache test_gpu_lock test_run test_doc_links test_bench_lock_refusal test_greedy_ab \
          test_test_count_guard test_test_keys test_build_test_filter; do
   bash "tests/$t.sh" || note "tests/$t.sh failed (exit $?)"
 done
 python3 tests/test_shell_guards.py || note "tests/test_shell_guards.py failed"
+python3 scripts/unit_closure.py --enforce sushibar,gen-metallib,cooler,exl3,dsv41,bento_tune,bento_codecs,bento_qwen4,bento_dsv41,bento_step5,engram,media,server_api,engine > /dev/null || note "scripts/unit_closure.py failed"
 bash tests/run.sh --check || note "tests/run.sh --check failed"
 TEST_STEP=test-host bash tests/test_test_runner_quiet.sh || note "tests/test_test_runner_quiet.sh failed"
 exit $fail

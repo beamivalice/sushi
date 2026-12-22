@@ -1,0 +1,125 @@
+//! Compile-unit identity for `-Dunits` builds.
+//!
+//! Each `.o` compile unit sets `pub const sushi_unit = .<name>;` on its root file
+//! (`src/cooler_unit.zig` -> `.cooler`, `src/exl3/unit.zig` -> `.exl3`). The host/link
+//! unit omits `sushi_unit` so `shared_cell.in_unit == false` and it owns all process-wide
+//! `Shared(T)` / `SharedThreadLocal(T)` cells.
+//!
+//! When `-Dunits=false` or `builtin.is_test`, all cross-unit flags are `false` and every wrapper
+//! compiles to a direct local call with zero overhead (so white-box tests never split unit-private
+//! fault injectors or counters), while `call_metallib_extern` lets GPU test binaries and
+//! `sushi-ubench` link the single precompiled stateless `metallib_resolve_test.o`.
+const root = @import("root");
+const builtin = @import("builtin");
+const std = @import("std");
+const build_options = @import("build_options");
+
+pub const Unit = enum {
+    monolithic,
+    host,
+    engine,
+    engram,
+    media,
+    server_api,
+    cooler,
+    exl3,
+    qwen4,
+    dsv41,
+    step5,
+    mistral5,
+    bento,
+    bento_tune,
+    bento_codecs,
+    bento_qwen4,
+    bento_dsv41,
+    bento_step5,
+    bento_mistral5,
+    metallib_resolve,
+    link,
+};
+
+fn optBool(comptime name: []const u8, comptime default: bool) bool {
+    return if (@hasDecl(build_options, name)) @field(build_options, name) else default;
+}
+
+pub const units_enabled: bool = optBool("units", false) and !builtin.is_test;
+
+pub const current: Unit = if (!units_enabled)
+    .monolithic
+else if (@hasDecl(root, "sushi_unit"))
+    @as(Unit, root.sushi_unit)
+else
+    .host;
+
+pub const is_bento: bool = units_enabled and (current == .bento or std.mem.startsWith(u8, @tagName(current), "bento_"));
+
+/// True when `bento.o` calls `bento_tune.o` via C-ABI (`sushi_bento_tune_run`) instead of
+/// compiling the `tune_*` LoRA/QAT/KD trainer subsystem into `bento.o`.
+pub const call_bento_tune_extern: bool = units_enabled and current == .bento;
+
+/// True when this compile unit (`bento_tune.o`) exports `sushi_bento_tune_run`.
+pub const export_bento_tune: bool = units_enabled and current == .bento_tune;
+
+/// True when `bento.o` calls per-arch bento units (`bento_qwen4.o`, `bento_dsv41.o`,
+/// `bento_step5.o`, `bento_mistral5.o`) via C-ABI `extern` symbols (`sushi_bento_<arch>_*`)
+/// instead of compiling arch implementation bodies locally.
+pub const call_bento_arch_extern: bool = units_enabled and current == .bento;
+
+/// True when this compile unit calls `bento_codecs.o` via C-ABI `extern` symbols
+/// (`sushi_bento_codecs_*`) instead of compiling heavy GPU/quantization codec bodies locally.
+pub const call_bento_codecs_extern: bool = units_enabled and current != .bento_codecs;
+
+/// True when this compile unit (`bento_codecs.o`) exports `sushi_bento_codecs_*` C-ABI symbols.
+pub const export_bento_codecs: bool = units_enabled and current == .bento_codecs;
+
+/// True when this compile unit calls Cooler via C-ABI `extern` symbols (`sushi_cooler_*`)
+/// instead of compiling Cooler implementation bodies locally.
+pub const call_cooler_extern: bool = units_enabled and current != .cooler;
+
+/// True when this compile unit exports Cooler C-ABI symbols (`sushi_cooler_*`).
+pub const export_cooler: bool = units_enabled and current == .cooler;
+
+/// True when this compile unit calls EXL3 via C-ABI `extern` symbols (`sushi_exl3_*`)
+/// instead of compiling EXL3 implementation bodies locally.
+pub const call_exl3_extern: bool = units_enabled and current != .exl3;
+
+/// True when this compile unit exports EXL3 C-ABI symbols (`sushi_exl3_*`).
+pub const export_exl3: bool = units_enabled and current == .exl3;
+
+/// True when this compile unit (`host.o` or `server_api.o`) calls the arch-agnostic engine via
+/// C-ABI `extern` symbols (`sushi_engine_*`) instead of compiling engine bodies locally.
+pub const call_engine_extern: bool = units_enabled and (current == .host or current == .server_api);
+
+/// True when this compile unit (`engine.o`) exports engine C-ABI symbols (`sushi_engine_*`).
+pub const export_engine: bool = units_enabled and current == .engine;
+
+/// True when this compile unit calls Engram / EngramStore via C-ABI `extern` symbols
+/// (`sushi_engram_*`, `sushi_engram_store_*`) instead of compiling `src/engram.zig` /
+/// `src/engram_store.zig` locally.
+pub const call_engram_extern: bool = units_enabled and current != .engram;
+
+/// True when this compile unit (`engram.o`) exports Engram C-ABI symbols.
+pub const export_engram: bool = units_enabled and current == .engram;
+
+/// True when this compile unit calls Media / Vision / VisionQueue via C-ABI `extern` symbols
+/// (`sushi_media_*`) instead of compiling `src/request_media.zig`, `src/vision.zig`, and
+/// `src/vision_queue.zig` locally.
+pub const call_media_extern: bool = units_enabled and current != .media;
+
+/// True when this compile unit (`media.o`) exports Media / Vision / VisionQueue C-ABI symbols.
+pub const export_media: bool = units_enabled and current == .media;
+
+/// True when this compile unit (`host.o`) calls HTTP/WebUI API handlers in `server_api.o` via
+/// C-ABI `extern` symbols (`sushi_server_api_*`) instead of compiling those 7 files locally.
+pub const call_server_api_extern: bool = units_enabled and current != .server_api;
+
+/// True when this compile unit (`server_api.o`) exports HTTP/WebUI API C-ABI symbols.
+pub const export_server_api: bool = units_enabled and current == .server_api;
+
+/// True when this compile unit (`server_api.o`) calls host-owned updater/downloader hooks
+/// (`sushi_host_api_*`) in `host.o` instead of compiling `update.zig`, `pack_update.zig`, or
+/// `loop_download.zig` locally.
+pub const call_host_extern: bool = units_enabled and current == .server_api;
+
+/// True when a test binary or `sushi-ubench` links precompiled `metallib_resolve_test.o`.
+pub const call_metallib_extern: bool = optBool("unit_extern_metallib", false);

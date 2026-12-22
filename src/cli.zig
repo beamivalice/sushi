@@ -4,7 +4,7 @@
 //!   sushi run qwen3.8-flash-next          # download if missing, serve, drop into a REPL
 //!   sushi pull qwen3.8-flash-next:2.75bpw # download only
 //!   sushi run qwen4-35b-a3b               # Qwen4-35B-A3B (32 GB; :3bpw for 24 GB; :2.25bpw for 16 GB streamed / 24 GB resident)
-//!   sushi run hy4-flash                   # Hy4-Flash (96 GB)
+//!   sushi run deepseek-v4.1-flash         # DeepSeek-V4.1-Flash
 //!   sushi list                            # the Sushi packs for this Mac, and what's on disk
 //!
 //! Short names resolve through the published Sushi packs (`aliases`); `beamster/<repo>` (optionally
@@ -23,7 +23,6 @@ const json_text = @import("text/json_text.zig");
 const effort_mod = @import("effort.zig");
 const model_discovery = @import("model_discovery.zig");
 const log = @import("log.zig");
-const dflash = @import("dflash.zig");
 const status = @import("status.zig");
 const repl_tools = @import("repl_tools.zig");
 const repl_input = @import("repl_input.zig");
@@ -35,7 +34,6 @@ const pack_update = @import("pack_update.zig");
 const download_progress = @import("download_progress.zig");
 const model_settings = @import("model_settings.zig");
 const packs = @import("arch/config.zig");
-const cooler_side = @import("cooler_side.zig");
 const flag_value = @import("flag_value.zig");
 
 // ── Unparsed-argument reporting ─────────────────────────────────────────
@@ -94,24 +92,35 @@ pub fn parseFlagFloat(text: []const u8) ?f32 {
 // ── Alias table ─────────────────────────────────────────────────────────
 
 pub const Alias = packs.Alias;
+pub const max_aliases = packs.max_aliases;
 
 /// The Hugging Face org every `pull` and `run` download comes from.
 pub const HF_ORG = download_progress.default_org;
 
 /// The published Sushi packs, each declared in its arch's `packs` slot (`src/<arch>/arch.zig`) with the memory tiers
 /// the README and docs/usage.md state; `sushi list` shows them in the arch gate's order.
-pub const aliases = packs.aliases;
+pub fn aliases() []const Alias {
+    return packs.aliases();
+}
+
+var known_packs_buf: [max_aliases]pack_update.Known = undefined;
+var known_packs_len: usize = 0;
+var known_packs_ready: std.atomic.Value(bool) = .init(false);
 
 /// The published packs as the update check sees them.
-pub const known_packs = blk: {
-    var k: [aliases.len]pack_update.Known = undefined;
-    for (aliases, 0..) |a, i| k[i] = .{ .name = a.name, .tag = a.tag, .repo = a.repo, .is_default = a.is_default };
-    break :blk k;
-};
+pub fn knownPacks() []const pack_update.Known {
+    if (!known_packs_ready.load(.acquire)) {
+        const list = aliases();
+        for (list, 0..) |a, i| known_packs_buf[i] = .{ .name = a.name, .tag = a.tag, .repo = a.repo, .is_default = a.is_default };
+        known_packs_len = list.len;
+        known_packs_ready.store(true, .release);
+    }
+    return known_packs_buf[0..known_packs_len];
+}
 
 /// Server start: the daily pack-revision look, off under `--no-update-check`; `auto` is the settings file's choice.
 pub fn configurePackUpdates(io: std.Io, on: bool, auto: bool) void {
-    pack_update.configure(io, on, auto, &known_packs);
+    pack_update.configure(io, on, auto, knownPacks());
 }
 
 pub const Resolved = struct {
@@ -147,7 +156,7 @@ pub fn verdictFor(a: Alias, ram_gb: u64) Verdict {
 }
 
 pub fn aliasForRepo(repo: []const u8) ?Alias {
-    for (aliases) |a| if (std.ascii.eqlIgnoreCase(a.repo, repo)) return a;
+    for (aliases()) |a| if (std.ascii.eqlIgnoreCase(a.repo, repo)) return a;
     return null;
 }
 
@@ -155,7 +164,7 @@ pub fn aliasForRepo(repo: []const u8) ?Alias {
 /// largest `recommend_gb` at or under it. Null below the family's smallest tier.
 pub fn recommendedAlias(family: []const u8, ram_gb: u64) ?Alias {
     var best: ?Alias = null;
-    for (aliases) |a| {
+    for (aliases()) |a| {
         if (!std.ascii.eqlIgnoreCase(a.name, family) or a.recommend_gb == 0 or ram_gb < a.recommend_gb) continue;
         if (best == null or a.recommend_gb > best.?.recommend_gb) best = a;
     }
@@ -167,13 +176,6 @@ pub fn tierWarning(buf: []u8, repo: []const u8, ram_gb: u64) ?[]const u8 {
     const a = aliasForRepo(repo) orelse return null;
     if (verdictFor(a, ram_gb) == .fits) return null;
     return std.fmt.bufPrint(buf, "warning: {s}:{s} is below the documented {d} GB for this pack (this Mac has {d} GB); it may run with --memory-budget-gb", .{ a.name, a.tag, a.tier_gb, ram_gb }) catch null;
-}
-
-/// The warning `pull` prints when pulling a published pack whose architecture is removed in Sushi 2.0; null otherwise.
-pub fn deprecationWarning(buf: []u8, repo: []const u8) ?[]const u8 {
-    const a = aliasForRepo(repo) orelse return null;
-    if (!a.deprecated_in_v2) return null;
-    return std.fmt.bufPrint(buf, "warning: {s}:{s} is leaving in Sushi 2.0. To keep running it after upgrading, install Sushi 1 side-by-side: " ++ packs.v2_sushi1_install, .{ a.name, a.tag }) catch null;
 }
 
 /// "name:tag" → "name"; a ':' before a '/' is part of the name (a host:port).
@@ -212,7 +214,7 @@ pub fn resolveShortName(name: []const u8) ?Resolved {
         tag = name[ci + 1 ..];
     }
     if (std.mem.eql(u8, tag, "latest")) tag = "";
-    for (aliases) |a| {
+    for (aliases()) |a| {
         if (!std.ascii.eqlIgnoreCase(a.name, base)) continue;
         if (tag.len == 0) {
             if (a.is_default) return .{ .repo = a.repo };
@@ -386,8 +388,7 @@ pub const freeRepoFiles = hf_pull.freeRepoFiles;
 pub const parseTreeJson = hf_pull.parseTreeJson;
 
 /// Chat-default file selection (mirrors the app's `FileSelection.chatDefault`):
-/// top-level files + the `mtp/` spec-decode sidecar + GLM's DFlash2 assistant
-/// folder (the one the loader auto-detects); repo housekeeping and demo assets
+/// top-level files + the `mtp/` spec-decode sidecar; repo housekeeping and demo assets
 /// are skipped.
 /// `pytorch_model.bin` / `pytorch_model-0000N-of-0000M.bin` — the HF torch
 /// weights that sit beside the safetensors copy. Shared rule with the app's
@@ -403,13 +404,11 @@ pub fn isTorchShadowBin(path: []const u8) bool {
 pub fn shouldDownload(full_path: []const u8) bool {
     if (full_path.len == 0 or full_path[0] == '.') return false;
     var path = full_path;
-    if (std.mem.indexOfScalar(u8, path, '/')) |slash| {
+    if (std.mem.indexOfScalar(u8, path, '/')) |_| {
         if (std.mem.startsWith(u8, path, "mtp/")) return true;
         if (std.mem.eql(u8, path, "tokenizer-compat/tokenizer.json") or
             std.mem.eql(u8, path, "tokenizer-compat/chat_template.jinja")) return true;
-        if (!dflash.isShippedSubdir(path[0..slash])) return false;
-        path = path[slash + 1 ..];
-        if (path.len == 0 or path[0] == '.' or std.mem.indexOfScalar(u8, path, '/') != null) return false;
+        return false;
     }
     const skip_exact = [_][]const u8{ "README.md", "LICENSE", "LICENSE.txt", "USE_POLICY.md" };
     for (skip_exact) |s| {
@@ -1558,7 +1557,6 @@ pub fn ensureModelAvailableWithOptions(allocator: std.mem.Allocator, io: std.Io,
     }
     const dest = try pullFolder(io, allocator, root, resolved.repo);
     errdefer allocator.free(dest);
-    _ = warnDeprecatedPull(resolved.repo);
     warnBelowTier(resolved.repo);
     const conns = model_settings.defaultDownloadConnections(allocator, io);
     try pullRepo(allocator, io, resolved, dest, stderr_reporter, true, conns);
@@ -1576,43 +1574,6 @@ fn warnBelowTier(repo: []const u8) void {
     if (tierWarning(&buf, repo, installedGb(status.getTotalMemBytes()))) |line| log.warn("{s}\n", .{line});
 }
 
-fn warnDeprecatedPull(repo: []const u8) bool {
-    var buf: [384]u8 = undefined;
-    if (deprecationWarning(&buf, repo)) |line| {
-        log.warnYellow(line);
-        return true;
-    }
-    return false;
-}
-
-fn stubProbeOf(sm: *const model_discovery.StubMeta) cooler_side.StubProbe {
-    return .{
-        .found = sm.found,
-        .quant_bits = sm.quant_bits,
-        .expert_quant_present = sm.expert_quant_present,
-        .expert_quant_codebook = sm.expert_quant_codebook,
-        .trunk_quant_present = sm.trunk_quant_present,
-        .trunk_quant_codebook = sm.trunk_quant_codebook,
-        .mtp_quant_present = sm.mtp_quant_present,
-        .mtp_quant_codebook = sm.mtp_quant_codebook,
-    };
-}
-
-fn warnDeprecatedDir(io: std.Io, allocator: std.mem.Allocator, dir: []const u8) void {
-    if (model_discovery.classifyModelPath(io, allocator, dir) == .drafter) {
-        log.warnYellow("warning: DFlash2 drafters are MLX-only and leaving in Sushi 2.0. To keep using them after upgrading, install Sushi 1 side-by-side: " ++ packs.v2_sushi1_install);
-        return;
-    }
-    const sm = model_discovery.readStubMeta(io, allocator, dir);
-    if (!sm.found) return;
-    var buf: [384]u8 = undefined;
-    if (cooler_side.stubV2DeprecationNotice(&buf, sm.modelType(), stubProbeOf(&sm))) |notice| {
-        var wbuf: [416]u8 = undefined;
-        const line = std.fmt.bufPrint(&wbuf, "warning: {s}", .{notice}) catch notice;
-        log.warnYellow(line);
-    }
-}
-
 pub fn cmdPull(allocator: std.mem.Allocator, io: std.Io, args: PullArgs) !void {
     const name = args.model;
     const resolved = checkPullable(name) catch |err| switch (err) {
@@ -1627,11 +1588,9 @@ pub fn cmdPull(allocator: std.mem.Allocator, io: std.Io, args: PullArgs) !void {
     defer allocator.free(root);
     const dir = try pullFolder(io, allocator, root, resolved.repo);
     defer allocator.free(dir);
-    const warned_dep = warnDeprecatedPull(resolved.repo);
     if (!pack_state.of(io, dir).loadable()) warnBelowTier(resolved.repo);
     const conns = args.connections orelse model_settings.defaultDownloadConnections(allocator, io);
     try pullRepo(allocator, io, resolved, dir, stderr_reporter, true, conns);
-    if (!warned_dep) warnDeprecatedDir(io, allocator, dir);
     log.info("model at {s}\n", .{dir});
     log.info("run it: sushi run {s}\n", .{name});
 }
@@ -1639,7 +1598,7 @@ pub fn cmdPull(allocator: std.mem.Allocator, io: std.Io, args: PullArgs) !void {
 fn printKnownAliases(io: std.Io) void {
     _ = io;
     log.err("known short names (or beamster/<repo>):\n", .{});
-    for (aliases) |a| {
+    for (aliases()) |a| {
         if (a.is_default) {
             log.err("  {s} (= {s}:{s}) -> {s}\n", .{ a.name, a.name, a.tag, a.repo });
         } else {
@@ -1676,8 +1635,10 @@ pub const SizeFetch = *const fn (ctx: *anyopaque, repo: []const u8) FetchOutcome
 
 /// One outcome per alias, in table order. False when the first repo gets no answer at all: Hugging Face
 /// is unreachable, and asking the others would only repeat the wait.
-pub fn fetchCatalogSizes(ctx: *anyopaque, fetch: SizeFetch, out: *[aliases.len]FetchOutcome) bool {
-    for (aliases, 0..) |a, i| {
+pub fn fetchCatalogSizes(ctx: *anyopaque, fetch: SizeFetch, out: []FetchOutcome) bool {
+    const list = aliases();
+    std.debug.assert(out.len >= list.len);
+    for (list, 0..) |a, i| {
         out[i] = fetch(ctx, a.repo);
         if (i == 0 and out[i] == .offline) return false;
     }
@@ -1689,30 +1650,24 @@ pub fn fetchCatalogSizes(ctx: *anyopaque, fetch: SizeFetch, out: *[aliases.len]F
 pub fn writeCatalog(w: *std.Io.Writer, ram_gb: u64, rows: []const CatalogRow) !void {
     try w.print("This Mac: {d} GB\n\n", .{ram_gb});
     try w.print("{s: <30} {s: >9}  {s: <10}  {s}\n", .{ "PACK", "SIZE", "DOWNLOADED", "THIS MAC" });
-    var any_deprecated = false;
     for (rows) |row| {
-        if (row.alias.deprecated_in_v2) any_deprecated = true;
         var name_buf: [64]u8 = undefined;
         const name = std.fmt.bufPrint(&name_buf, "{s}:{s}", .{ row.alias.name, row.alias.tag }) catch row.alias.name;
         var size_buf: [32]u8 = undefined;
         const size = if (row.size) |bytes| formatSize(&size_buf, bytes) else "?";
         const recommended = if (recommendedAlias(row.alias.name, ram_gb)) |r| std.mem.eql(u8, r.tag, row.alias.tag) else false;
-        try w.print("{s: <30} {s: >9}  {s: <10}  {s}{s}{s}{s}\n", .{
+        try w.print("{s: <30} {s: >9}  {s: <10}  {s}{s}{s}\n", .{
             name,
             size,
             if (row.downloaded) "yes" else "no",
             verdictFor(row.alias, ram_gb).label(),
             if (recommended) "  <- recommended" else "",
-            if (row.alias.deprecated_in_v2) "  [leaving in 2.0]" else "",
             if (row.published) "" else "  (not yet published)",
         });
         if (row.update) |u| {
             try w.writeAll("  ");
             try pack_update.listLine(w, u);
         }
-    }
-    if (any_deprecated) {
-        try w.writeAll("\nnote: packs marked [leaving in 2.0] are removed in Sushi 2.0; install Sushi 1 side-by-side: " ++ packs.v2_sushi1_install ++ "\n");
     }
 }
 
@@ -1863,7 +1818,7 @@ const UpdateJob = struct {
     found: ?pack_update.Available = null,
 
     fn run(self: *UpdateJob) void {
-        switch (pack_update.checkPack(self.arena.allocator(), self.io, &known_packs, self.path)) {
+        switch (pack_update.checkPack(self.arena.allocator(), self.io, knownPacks(), self.path)) {
             .available => |a| self.found = a,
             else => {},
         }
@@ -1872,7 +1827,7 @@ const UpdateJob = struct {
 
 /// Whether a local model row (`name` as `list` prints it) is one of the catalog packs.
 fn isCatalogName(name: []const u8) bool {
-    for (aliases) |a| {
+    for (aliases()) |a| {
         if (std.ascii.eqlIgnoreCase(a.repo, name)) return true;
         if (std.ascii.eqlIgnoreCase(a.repo[HF_ORG.len + 1 ..], name)) return true;
     }
@@ -1900,37 +1855,38 @@ pub fn cmdList(allocator: std.mem.Allocator, io: std.Io, opts: ListOptions) !voi
     const w = &stdout_w.interface;
     defer w.flush() catch {};
 
+    const list = aliases();
     var env = ListEnv{ .allocator = allocator, .io = io };
-    var outcomes: [aliases.len]FetchOutcome = undefined;
-    const online = fetchCatalogSizes(&env, &fetchSizeViaCurl, &outcomes);
+    var outcomes: [max_aliases]FetchOutcome = undefined;
+    const online = fetchCatalogSizes(&env, &fetchSizeViaCurl, outcomes[0..list.len]);
     const check_packs = online and packChecksOn(allocator, io);
     if (online) {
-        var rows: [aliases.len]CatalogRow = undefined;
-        var jobs: [aliases.len]?UpdateJob = @splat(null);
-        var paths: [aliases.len]?[]u8 = @splat(null);
-        var threads: [aliases.len]?std.Thread = @splat(null);
-        defer for (&jobs, &paths) |*j, p| {
+        var rows: [max_aliases]CatalogRow = undefined;
+        var jobs: [max_aliases]?UpdateJob = @splat(null);
+        var paths: [max_aliases]?[]u8 = @splat(null);
+        var threads: [max_aliases]?std.Thread = @splat(null);
+        defer for (jobs[0..list.len], paths[0..list.len]) |*j, p| {
             if (j.*) |*job| job.arena.deinit();
             if (p) |pp| allocator.free(pp);
         };
-        for (aliases, 0..) |a, i| {
+        for (list, 0..) |a, i| {
             paths[i] = catalogPackPath(io, allocator, root, a.repo) orelse
                 if (hf_root) |hr| model_discovery.hfCachePackPath(io, allocator, hr, a.repo) else null;
             rows[i] = catalogRow(a, outcomes[i], paths[i] != null);
         }
         // Each downloaded pack asks Hugging Face for its revision at the same time, so a slow answer costs one wait.
-        for (&jobs, &threads, paths) |*j, *t, p| {
+        for (jobs[0..list.len], threads[0..list.len], paths[0..list.len]) |*j, *t, p| {
             if (!check_packs) break;
             const path = p orelse continue;
             j.* = .{ .io = io, .path = path };
             t.* = std.Thread.spawn(.{}, UpdateJob.run, .{&j.*.?}) catch null;
             if (t.* == null) j.*.?.run();
         }
-        for (threads) |t| if (t) |th| th.join();
-        for (&rows, jobs) |*row, j| if (j) |job| {
+        for (threads[0..list.len]) |t| if (t) |th| th.join();
+        for (rows[0..list.len], jobs[0..list.len]) |*row, j| if (j) |job| {
             row.update = job.found;
         };
-        try writeCatalog(w, installedGb(status.getTotalMemBytes()), &rows);
+        try writeCatalog(w, installedGb(status.getTotalMemBytes()), rows[0..list.len]);
         try w.writeAll("\n");
     } else {
         try w.writeAll(offline_note);
@@ -1968,10 +1924,10 @@ pub fn cmdList(allocator: std.mem.Allocator, io: std.Io, opts: ListOptions) !voi
     if (count == 0 and !online) {
         if (!root_opened) {
             try w.print("no models yet (looked in {s})\n", .{root});
-            // A build whose archs ship no pack yet (Hy4-Flash alone) has no name to suggest.
-            if (packs.aliases.len > 0) try w.print("try: sushi pull {s}\n", .{packs.aliases[0].name});
-        } else if (packs.aliases.len > 0) {
-            try w.print("(none) — try: sushi pull {s}\n", .{packs.aliases[0].name});
+            // A build whose archs ship no pack yet (Step-5 alone) has no name to suggest.
+            if (list.len > 0) try w.print("try: sushi pull {s}\n", .{list[0].name});
+        } else if (list.len > 0) {
+            try w.print("(none) — try: sushi pull {s}\n", .{list[0].name});
         } else {
             try w.writeAll("(none)\n");
         }
@@ -2051,35 +2007,19 @@ fn printModelRow(io: std.Io, allocator: std.mem.Allocator, w: *std.Io.Writer, di
     return printModelRowAt(io, allocator, w, dir, name, abs, check_updates);
 }
 
-fn localRowDeprecated(io: std.Io, allocator: std.mem.Allocator, abs: []const u8) bool {
-    if (model_discovery.classifyModelPath(io, allocator, abs) == .drafter) return true;
-    const sm = model_discovery.readStubMeta(io, allocator, abs);
-    if (!sm.found) return false;
-    return cooler_side.stubV2Deprecation(sm.modelType(), stubProbeOf(&sm)) != null;
-}
-
 fn printModelRowAt(io: std.Io, allocator: std.mem.Allocator, w: *std.Io.Writer, dir: *std.Io.Dir, name: []const u8, abs: []const u8, check_updates: bool) !void {
     const bytes = dirBytesOneLevel(io, dir);
     const state = pack_state.of(io, abs);
     var size_buf: [32]u8 = undefined;
-    const dep = state.loadable() and localRowDeprecated(io, allocator, abs);
-    try w.print("{s: <56} {s: <12} {s: >10}{s}\n", .{
-        name,
-        localRowType(io, allocator, abs, &state),
-        formatSize(&size_buf, bytes),
-        if (dep) "  [leaving in 2.0]" else "",
-    });
+    try w.print("{s: <56} {s: <12} {s: >10}\n", .{ name, localRowType(io, allocator, abs, &state), formatSize(&size_buf, bytes) });
     if (!state.loadable()) {
         try w.print("  {s}\n", .{state.reason()});
         return;
     }
-    if (dep) {
-        try w.writeAll("  leaving in Sushi 2.0; install Sushi 1 side-by-side: " ++ packs.v2_sushi1_install ++ "\n");
-    }
     if (!check_updates) return;
     var arena_state: std.heap.ArenaAllocator = .init(std.heap.page_allocator);
     defer arena_state.deinit();
-    switch (pack_update.checkPack(arena_state.allocator(), io, &known_packs, abs)) {
+    switch (pack_update.checkPack(arena_state.allocator(), io, knownPacks(), abs)) {
         .available => |u| {
             try w.writeAll("  ");
             try pack_update.listLine(w, u);
@@ -2213,7 +2153,7 @@ pub fn resolveReplApiKey(explicit: ?[]const u8) ?[]const u8 {
     return resolveReplApiKeyWithEnv(explicit, @import("server_state.zig").g_api_key, env_val);
 }
 
-/// The one switch for the prompt-lookup drafts in MTP rounds and GLM DFlash2; `--no-mtp` is a separate flag and never implies it.
+/// The one switch for prompt-lookup drafts in MTP rounds; `--no-mtp` is a separate flag and never implies it.
 pub fn isNoMtpLookupFlag(arg: []const u8) bool {
     return std.mem.eql(u8, arg, "--no-mtp-lookup");
 }

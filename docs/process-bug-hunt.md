@@ -22,7 +22,7 @@ Rules: [AGENTS.md](../AGENTS.md#team-process). Tests and tiers: [testsuite](test
 3. **Hunters.** Three unless the owner sets otherwise, launched together. Agent prompts live in `skills/agents/`
    (`hunter.md`, `fixer.md`, `issue-fixer.md`); the coordinator runs `/splithunt` (split read-only hunters + fresh
    fixers) or `/deephunt` (parallel file-disjoint hunter-fixer PRs with independent review-fixer/merger). Each hunter
-   works in its own git worktree at head (`.zig-toolchain`, `lib/mlx`, and `lib/mlx-src/mlx` symlinked from the main
+   works in its own git worktree at head (`.zig-toolchain` symlinked from the main
    checkout) with its own temp directory. One wave per agent: a hunter retires after its round and a fixer after its
    batch (exception: a fixer handling LOW/MED tickets in one area may take additional LOW/MED tickets in that area;
    HIGH findings or another area go to a fresh fixer).

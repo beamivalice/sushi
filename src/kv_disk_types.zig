@@ -91,8 +91,6 @@ pub const PersistOutcome = enum {
     }
 };
 
-pub const SpecKind = enum { dflash, mtp };
-
 /// What a lookup may share from each persisted entry, parallel to `DiskTier.entries`. The media
 /// rule has ONE owner, `prefix_cache.crossKeyBoundary`; the tier stores the identity (v10) and
 /// applies the ceilings that rule produces, so it never learns what a pixel is. An empty slice

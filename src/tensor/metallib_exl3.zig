@@ -2239,7 +2239,7 @@ test "exl3 metallib contract: shared STQ embed PSOs resolve uniquely with no arc
 
     // Legacy arch-prefixed duplicate embed names must not resolve.
     var legacy_res: Resolved = .{};
-    for ([_][]const u8{ "hy4_embed_cols", "hy4_embed_rows", "hy4_embed_row_from_id", "step5_embed_cols", "step5_embed_rows" }) |legacy| {
+    for ([_][]const u8{ "step5_embed_cols", "step5_embed_rows", "step5_embed_row_from_id" }) |legacy| {
         try t.expect(!resolve(legacy, &.{}, &.{.float32}, &dim_args, &legacy_res));
     }
 

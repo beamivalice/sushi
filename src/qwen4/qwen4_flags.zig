@@ -28,8 +28,7 @@ pub const help = [_]flags.HelpChunk{
     .{ .before = "  --mtp-min-depth", .text =
     \\  --mtp-head-kv-quant Quantize the qwen4 MTP head's own KV with
     \\                        --kv-quant (default OFF: the head keeps
-    \\                        dense bf16 KV). No effect on MiMo, whose
-    \\                        heads keep a dense sliding window.
+    \\                        dense bf16 KV).
     \\
     },
     .{ .before = "  --kv-quant", .text =
@@ -38,21 +37,12 @@ pub const help = [_]flags.HelpChunk{
     \\                      is f32 either way). 16 (bf16) halves the state in
     \\                      every cache checkpoint (about 54 MB each on
     \\                      Flash-Next) to save memory on smaller machines.
-    \\                      No effect on GLM or MiMo, which have no GDN arm.
-    \\
-    },
-    .{ .before = "  --kv-quant", .text =
-    \\  --qwen-mlx-engine   Qwen3.8 only: decode on MLX instead of Sushi Cooler,
-    \\                      the engine of our own, on an STQ/EXL3 or BF16 pack. An
-    \\                      opt-out if Sushi Cooler misbehaves; report it at
-    \\                      https://github.com/beamivalice/sushi/issues/new.
-    \\                      Outranks the model's qwen_cooler setting.
     \\
     },
 };
 
 pub const think_rank = 2;
-pub const think_help = "Qwen off|low|medium|xhigh; ";
+pub const think_help = "Qwen off|low|medium|xhigh.";
 
 /// Vision encodes on static-bill Cooler run in the pre-sized arena (`qwen4_encode_plan`), requiring no pool cap.
 pub const serve = struct {};
@@ -63,28 +53,24 @@ pub fn mtpDepthCap(_: *const model.ModelConfig) ?flags.MtpDepthCap {
 }
 
 fn setMtpHeadKvQuant(_: []const u8) bool {
-    trunk.Trunk.mtp_head_kv_quant_flag = true;
+    trunk.Trunk.mtpHeadKvQuantFlag().* = true;
     return true;
 }
 
 fn setQwenGdn(value: []const u8) bool {
-    model.qwen_gdn_f32 = model.parseQwenGdn(value) orelse return false;
+    model.shared().qwen_gdn_f32 = model.parseQwenGdn(value) orelse return false;
     return true;
 }
 
 /// What `--mtp-head-kv-quant` does on this arch, for the boot log; null when unset.
-fn mtpHeadKvLine(config: *const model.ModelConfig, use: flags.LaunchFlagUse) ?[]const u8 {
+fn mtpHeadKvLine(_: *const model.ModelConfig, use: flags.LaunchFlagUse) ?[]const u8 {
     if (!use.mtp_head_kv_quant) return null;
-    if (arch_config.isOf(config, "mimo2")) return "MTP head KV: --mtp-head-kv-quant has no effect on mimo_v2 (its heads keep a dense sliding window)";
     return "MTP head KV: following --kv-quant (--mtp-head-kv-quant)";
 }
 
 /// What `--qwen-gdn 16` does on this arch, for the boot log; null at the f32 default.
-/// GLM and MiMo have no GatedDeltaNet arm, so the flag has no effect there.
-fn qwenGdnLine(config: *const model.ModelConfig, use: flags.LaunchFlagUse) ?[]const u8 {
+fn qwenGdnLine(_: *const model.ModelConfig, use: flags.LaunchFlagUse) ?[]const u8 {
     if (!use.qwen_gdn_16) return null;
-    if (arch_config.isOf(config, "glm5")) return "GDN state: --qwen-gdn 16 has no effect on GLM (its KDA state is f32 already)";
-    if (arch_config.isOf(config, "mimo2")) return "GDN state: --qwen-gdn 16 has no effect on mimo_v2 (no GatedDeltaNet layers)";
     return "GDN state: bf16 between tokens (--qwen-gdn 16; f32 is the default; the decay gate is f32 either way)";
 }
 
@@ -192,32 +178,20 @@ pub fn probeLoop(io: std.Io, config: *model.ModelConfig, model_dir: []const u8, 
     };
 }
 
-/// Launch-flag refusals specific to Flash-Next (invalid `--loop*` combos, `--loop` off Sushi Cooler or with DFlash2).
+/// Launch-flag refusals specific to Flash-Next (invalid `--loop*` combos, `--loop` off Sushi Cooler).
 pub fn refusal(config: *const model.ModelConfig, use: flags.LaunchFlagUse) ?[]const u8 {
     if (qwen4_loop.refusal(use.loop, null, config.num_hidden_layers)) |why| return why;
     if (use.loop.isRequested()) {
-        if (use.drafter) return "--loop cannot be combined with --drafter on qwen4_exp (DFlash2 runs on MLX only)";
         if ((config.tp.size orelse 1) > 1) return "--loop is not supported with tensor parallelism (--tp) on qwen4_exp yet; drop --loop or --tp";
-        switch (cooler_side.sideOf(config)) {
-            .mlx_by_flag => return "--loop requires Sushi Cooler on qwen4_exp: drop --qwen-mlx-engine or drop --loop",
-            .mlx_by_setting => return "--loop requires Sushi Cooler on qwen4_exp: enable qwen_cooler in model-settings.json or drop --loop",
-            .mlx_gap => return "--loop requires Sushi Cooler on qwen4_exp (STQ/EXL3 packs and the BF16 checkpoint only); drop --loop",
-            .engine, .mlx_in_test, .mlx_no_engine => {},
+        if (cooler_side.formatGap(config) != null) {
+            return "--loop requires Sushi Cooler on qwen4_exp (STQ/EXL3 packs and the BF16 checkpoint only); drop --loop";
         }
     }
     return null;
 }
 
-test "qwen4 flags: a Cooler load refuses DFlash2 by name; a load on MLX takes it" {
-    var c: model.ModelConfig = .{ .model_type = "qwen4_exp", .expert_layout = .exl3_k4, .expert_quant_codebook = .spec1, .cooler = .{ .for_test = true } };
-    try std.testing.expect(flags.archFlagRefusal(&c, .{}) == null);
-    try std.testing.expectEqualStrings("--drafter is not served on Sushi Cooler: DFlash2 runs on MLX only; drop the flag, or pass --qwen-mlx-engine", flags.archFlagRefusal(&c, .{ .drafter = true }).?);
-    c.cooler.ask = .flag;
-    try std.testing.expect(flags.archFlagRefusal(&c, .{ .drafter = true }) == null);
-}
-
 test "qwen4 flags: loop flags accepted on Cooler, refused on MLX engine/gap and on invalid combinations" {
-    var c: model.ModelConfig = .{ .model_type = "qwen4_exp", .num_hidden_layers = 48, .expert_layout = .exl3_k4, .expert_quant_codebook = .spec1, .cooler = .{ .for_test = true } };
+    var c: model.ModelConfig = .{ .model_type = "qwen4_exp", .num_hidden_layers = 48, .expert_layout = .exl3_k4, .expert_quant_codebook = .spec1 };
     try std.testing.expect(flags.supportsLoop(&c));
     try std.testing.expect(flags.archFlagRefusal(&c, .{ .loop = .{} }) == null);
     try std.testing.expect(flags.archFlagRefusal(&c, .{ .loop = .{ .enabled = true } }) == null);
@@ -227,17 +201,6 @@ test "qwen4 flags: loop flags accepted on Cooler, refused on MLX engine/gap and 
     try std.testing.expectEqualStrings("--loopcd-omega and --loopcd-ref need --loop", flags.archFlagRefusal(&c, .{ .loop = .{ .cd_omega = 0.25 } }).?);
     try std.testing.expectEqualStrings("--loop-depth >= 2 cannot be combined with --no-loop or --loop off", flags.archFlagRefusal(&c, .{ .loop = .{ .no_loop = true, .depth = 3 } }).?);
     try std.testing.expectEqualStrings("--loopcd-omega acts between passes: it needs --loop-depth 2 or more", flags.archFlagRefusal(&c, .{ .loop = .{ .enabled = true, .depth = 1, .cd_omega = 0.25 } }).?);
-    // MLX opt-out and non-Cooler gap refuse --loop and report supportsLoop == false, while --no-loop / --loop off stay accepted.
-    c.cooler.ask = .flag;
-    try std.testing.expect(!flags.supportsLoop(&c));
-    try std.testing.expect(std.mem.indexOf(u8, flags.archFlagRefusal(&c, .{ .loop = .{ .enabled = true } }).?, "--qwen-mlx-engine") != null);
-    try std.testing.expect(flags.archFlagRefusal(&c, .{ .loop = .{ .no_loop = true } }) == null);
-    try std.testing.expect(flags.archFlagRefusal(&c, .{ .loop = .{ .loop_flag_given = true, .no_loop = true } }) == null);
-    c.cooler.ask = .setting;
-    try std.testing.expect(!flags.supportsLoop(&c));
-    try std.testing.expect(std.mem.indexOf(u8, flags.archFlagRefusal(&c, .{ .loop = .{ .enabled = true } }).?, "qwen_cooler") != null);
-    try std.testing.expect(flags.archFlagRefusal(&c, .{ .loop = .{ .no_loop = true } }) == null);
-    c.cooler.ask = .none;
     // EXL3 packs (.mcg and .mul1 with affine trunk) also run on Cooler and support --loop.
     c.quant_bits = 8;
     c.expert_quant_codebook = .mcg;
@@ -263,7 +226,6 @@ test "qwen4 flags: qwen4_moe Cooler pack supportsLoop and loopBootLine tags delt
         .num_hidden_layers = 40,
         .expert_layout = .exl3_k4,
         .expert_quant_codebook = .pair1,
-        .cooler = .{ .for_test = true },
     };
     try std.testing.expect(flags.supportsLoop(&c));
     try std.testing.expect(flags.archFlagRefusal(&c, .{ .loop = .{ .enabled = true, .depth = 3 } }) == null);

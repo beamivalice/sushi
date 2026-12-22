@@ -197,7 +197,7 @@ const Spool = struct {
         while (true) {
             const used = try self.completeBytes();
             if (used.windows == 0 or used.bytes < self.cfg.budget) break;
-            if (self.cfg.poll_hook) |h| h(self.cfg.poll_ctx) else std.Io.sleep(self.io, .fromMilliseconds(spool_poll_ms), .real) catch {};
+            if (self.cfg.poll_hook) |h| h(self.cfg.poll_ctx) else std.Io.sleep(@import("io_util.zig").local(self.io), .fromMilliseconds(spool_poll_ms), .real) catch {};
         }
         var wd: Window = .{};
         const final = try std.fmt.bufPrintSentinel(&wd.final, "{s}/w-{d:0>8}", .{ self.root, self.next }, 0);
@@ -215,19 +215,20 @@ const Spool = struct {
     const Used = struct { bytes: u64 = 0, windows: usize = 0 };
 
     fn completeBytes(self: *Spool) !Used {
-        var root = std.Io.Dir.cwd().openDir(self.io, self.root, .{ .iterate = true }) catch return error.HiddenCaptureOpenFailed;
-        defer root.close(self.io);
+        const io = @import("io_util.zig").local(self.io);
+        var root = std.Io.Dir.cwd().openDir(io, self.root, .{ .iterate = true }) catch return error.HiddenCaptureOpenFailed;
+        defer root.close(io);
         var used: Used = .{};
         var it = root.iterate();
-        while (it.next(self.io) catch return error.HiddenCaptureOpenFailed) |e| {
+        while (it.next(io) catch return error.HiddenCaptureOpenFailed) |e| {
             if (e.kind != .directory or !std.mem.startsWith(u8, e.name, "w-") or std.mem.endsWith(u8, e.name, ".partial")) continue;
             // The consumer may delete the window between listing and reading it.
-            var wdir = root.openDir(self.io, e.name, .{ .iterate = true }) catch continue;
-            defer wdir.close(self.io);
+            var wdir = root.openDir(io, e.name, .{ .iterate = true }) catch continue;
+            defer wdir.close(io);
             used.windows += 1;
             var fit = wdir.iterate();
-            while (fit.next(self.io) catch null) |f| {
-                const st = wdir.statFile(self.io, f.name, .{}) catch continue;
+            while (fit.next(io) catch null) |f| {
+                const st = wdir.statFile(io, f.name, .{}) catch continue;
                 used.bytes += st.size;
             }
         }

@@ -1,5 +1,5 @@
-//! Rule `cooler-no-mlx-import`: Cooler-only production modules (`src/tensor/api.zig`,
-//! `src/step5/**`, and `src/hy4flash/**`, excluding `*_test.zig`) must never `@import`
+//! Rule `cooler-no-mlx-import`: Cooler-only production modules (`src/tensor/api.zig`
+//! and `src/step5/**`, excluding `*_test.zig`) must never `@import`
 //! `src/mlx.zig` directly or via relative paths — all tensor ops go through `src/tensor/api.zig`.
 //! Oracle and MLX-interoperability tests remain isolated in `*_test.zig`.
 const std = @import("std");
@@ -7,13 +7,12 @@ const Ast = std.zig.Ast;
 const rule = @import("rule.zig");
 
 pub const name = "cooler-no-mlx-import";
-pub const reason = "Cooler-only prod modules (tensor/api.zig, step5/**, hy4flash/**) never @import mlx.zig; use src/tensor/api.zig";
+pub const reason = "Cooler-only prod modules (tensor/api.zig, step5/**) never @import mlx.zig; use src/tensor/api.zig";
 
 fn isProtectedProdFile(file: []const u8) bool {
     if (std.mem.eql(u8, file, "src/tensor/api.zig")) return true;
     if (rule.testFile(file)) return false;
-    return std.mem.startsWith(u8, file, "src/step5/") or
-        std.mem.startsWith(u8, file, "src/hy4flash/");
+    return std.mem.startsWith(u8, file, "src/step5/");
 }
 
 pub fn check(arena: std.mem.Allocator, tree: *const Ast, report: rule.Report) !void {

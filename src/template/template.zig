@@ -1213,8 +1213,6 @@ test "template: a value walk that stops is named for what stopped it: the steps,
 test "template: mutated served templates compile and render to a result or a named failure, the same one twice" {
     const sources = [_][]const u8{
         @embedFile("../fixtures/qwen38_flash_next_chat_template.jinja"),
-        @embedFile("../fixtures/glm53_chat_template.jinja"),
-        @embedFile("../fixtures/mimo_v26_chat_template.jinja"),
         @embedFile("../fixtures/dsv41_chat_template.jinja"),
     };
     const tokens = [_][]const u8{ "{%", "%}", "{{", "}}", "{#", "#}", "{%-", "-%}", "endif", "endfor", "endmacro", "if ", "for ", " in ", "not ", "(", ")", "'", "\"", "|", "~", ".", "loop", "-", "+", "*", "/", "%", "[", "]", ":", ",", "=", "set ", "macro ", "else", "elif ", "1", "0", "-1", "none", "true", "x", "messages", "raise_exception(", "namespace(", "range(", "|tojson", "|length", "|join", "|map(", ".split(", "[::-1]", "[0]", ".0", "is defined", "is not none", "\\", "\n", " ", "\x00", "é", "{", "}", "#", "loop.index", "caller()", "call ", "endcall", "filter ", "endfilter", "break", "continue", "|sort", "|max", "|unique", " < ", " in {}", "|sum", " % ", "|indent(" };
@@ -1229,7 +1227,7 @@ test "template: mutated served templates compile and render to a result or a nam
     const rand = prng.random();
     const a = testing.allocator;
     var runtime_failures: usize = 0;
-    for (0..300) |_| {
+    for (0..600) |_| {
         var buf = std.ArrayList(u8).empty;
         defer buf.deinit(a);
         try buf.appendSlice(a, sources[rand.uintLessThan(usize, sources.len)]);

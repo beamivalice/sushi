@@ -9,8 +9,7 @@ const model_mod = @import("../model.zig");
 const model_weights = @import("../model_weights.zig");
 const tokenizer_mod = @import("../text/tokenizer.zig");
 const chat_mod = @import("../chat.zig");
-const vision_mod = @import("../vision.zig");
-const dflash_mod = @import("../dflash.zig");
+const vision_mod = @import("../media_types.zig");
 const generate_mod = @import("../generate.zig");
 const spec_kind = @import("../spec_kind.zig");
 const mtp_policy = @import("../mtp_policy.zig");
@@ -18,7 +17,7 @@ const depth_bounds = @import("../mtp_depth_bounds.zig");
 const model_registry_mod = @import("../model_registry.zig");
 const catalog_mod = @import("../checkpoint_catalog.zig");
 const gpu_mem = @import("../gpu_mem.zig");
-const bills = @import("../billing/root.zig");
+const bills = @import("../billing/warm.zig");
 const bills_policy = @import("../billing/policy.zig");
 const bills_ledger = @import("../billing/ledger_plan.zig");
 const bills_machine = @import("../billing/machine.zig");
@@ -29,7 +28,6 @@ const log = @import("../log.zig");
 const arch_config = @import("../arch/config.zig");
 const arch_handle = @import("../arch/handle.zig");
 const arch_load = @import("../arch/handle.zig");
-const arch_serve = @import("../arch/handle.zig");
 const arch_media = @import("../arch/media.zig");
 const arch_cooler = @import("../arch/handle.zig");
 const cooler_pipelines = @import("../arch/cooler_pipelines.zig");
@@ -40,7 +38,6 @@ const Trunk = trunk.Trunk;
 const Tokenizer = tokenizer_mod.Tokenizer;
 const ChatConfig = chat_mod.ChatConfig;
 const VisionEncoder = vision_mod.VisionEncoder;
-const DflashModel = dflash_mod.DflashModel;
 const ModelRegistry = model_registry_mod.ModelRegistry;
 const LoadedModel = model_registry_mod.LoadedModel;
 const CheckpointCatalog = catalog_mod.CheckpointCatalog;
@@ -49,7 +46,6 @@ const testing = std.testing;
 /// Starts preloading a Cooler load's pipeline manifest asynchronously on worker threads so weight I/O can overlap.
 /// Caller must call `plan.await()` before the first Metal dispatch (or `plan.deinit()` on error).
 pub fn beginPipelinesAsync(io: std.Io, a: std.mem.Allocator, config: *const ModelConfig) ?cooler_pipelines.Plan {
-    if (!arch_handle.onEngine(null, config)) return null;
     var plan = cooler_pipelines.beginFor(a, io, config) orelse return null;
     plan.startAsync();
     return plan;
@@ -117,11 +113,10 @@ pub const JobTurn = struct {
     turn: mlx.engine.Turn,
     own: bool,
 
-    pub fn begin(handle: ?arch_handle.Handle, config: ?*const ModelConfig) JobTurn {
-        const own = arch_handle.onEngine(handle, config);
-        const turn = mlx.engine.turnTo(own);
-        if (own) mlx.engine.hold();
-        return .{ .turn = turn, .own = own };
+    pub fn begin(_: ?arch_handle.Handle, _: ?*const ModelConfig) JobTurn {
+        const turn = mlx.engine.turnTo(true);
+        mlx.engine.hold();
+        return .{ .turn = turn, .own = true };
     }
 
     pub fn end(self: JobTurn) void {
@@ -149,7 +144,6 @@ pub const LoadTransaction = struct {
     weights_ptr: ?*Weights = null,
     xfm_ptr: ?*Trunk = null,
     vision_ptr: ?*VisionEncoder = null,
-    dflash_ptr: ?*DflashModel = null,
     aux_head: ?*anyopaque = null,
     /// Donor ledgers that ceded budget room to admit this load (`errdefer txn.rollback()` restores them via
     /// `restoreCeded`; `commit()` disarms restoration).
@@ -166,7 +160,6 @@ pub const LoadTransaction = struct {
 
     pub const RollbackStep = enum {
         aux_head,
-        dflash,
         vision,
         trunk,
         weights,
@@ -302,12 +295,6 @@ pub const LoadTransaction = struct {
             arch_load.freeHead(self.config, self.allocator, h);
             self.aux_head = null;
         }
-        if (self.dflash_ptr) |d| {
-            if (self.rollback_trace) |tr| tr.record(.dflash);
-            d.deinit();
-            self.allocator.destroy(d);
-            self.dflash_ptr = null;
-        }
         if (self.vision_ptr) |v| {
             if (self.rollback_trace) |tr| tr.record(.vision);
             v.deinit();
@@ -338,7 +325,7 @@ pub const LoadTransaction = struct {
             self.cooler_manifest_settled = false;
         } else if (self.pool_capped) {
             if (self.rollback_trace) |tr| tr.record(.pool_cap);
-            arch_serve.unloadModel(self.config);
+            arch_cooler.abortFailedLoad(self.config, false);
             self.pool_capped = false;
         }
         if (self.expert_source_assigned) {
@@ -389,13 +376,12 @@ pub const LoadTransaction = struct {
             entry.mtp_depth = @min(entry.mtp_depth, verify_drafts);
             xfm_ptr.spec.mtp_depth_free = @min(xfm_ptr.spec.mtp_depth_free, verify_drafts);
             if (entry.mtp != null and !arch_config.fact(self.config, "no_mtp_head")) log.info("[mtp] depth range {d}..{d} ({s})\n", .{
-                depth_bounds.floorFor(depth_bounds.active, entry.mtp_depth),
+                depth_bounds.floorFor(depth_bounds.shared().active, entry.mtp_depth),
                 entry.mtp_depth,
-                if (depth_bounds.active.explicit()) "--mtp-min-depth/--mtp-max-depth" else "default",
+                if (depth_bounds.shared().active.explicit()) "--mtp-min-depth/--mtp-max-depth" else "default",
             });
         }
         entry.vision_encoder = self.vision_ptr;
-        entry.dflash = self.dflash_ptr;
         entry.drafter_block_size = args.drafter_block_size;
         entry.drafter_path = self.drafter_path_owned;
         entry.releaseRetainedCpuState();
@@ -406,7 +392,6 @@ pub const LoadTransaction = struct {
         self.weights_ptr = null;
         self.xfm_ptr = null;
         self.vision_ptr = null;
-        self.dflash_ptr = null;
         self.aux_head = null;
         self.drafter_path_owned = &[_]u8{};
         self.expert_source_assigned = false;
@@ -588,9 +573,9 @@ test "cooler abortFailedLoad preserves resident manifest before await and clears
     var tmp = testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
 
-    const prev_hook = cooler_pipelines.root_hook;
-    cooler_pipelines.root_hook = tmp.dir;
-    defer cooler_pipelines.root_hook = prev_hook;
+    const prev_hook = cooler_pipelines.shared().root_hook;
+    cooler_pipelines.shared().root_hook = tmp.dir;
+    defer cooler_pipelines.shared().root_hook = prev_hook;
     defer cooler_pipelines.modelUnloaded();
     registry.resetForTest();
     defer registry.resetForTest();
@@ -608,7 +593,7 @@ test "cooler abortFailedLoad preserves resident manifest before await and clears
 
     // Second Cooler load fails BEFORE pipelines.await() (manifest_settled = false):
     // abortFailedLoad must NOT clobber resident model A's writtenKey/settledScope.
-    const cfg: ModelConfig = .{ .model_type = "hy_v4_flash" };
+    const cfg: ModelConfig = .{ .model_type = "step5_vl" };
     var early_plan = cooler_pipelines.begin(testing.allocator, io, tmp.dir, "", key, 0);
     early_plan.deinit();
     arch_cooler.abortFailedLoad(&cfg, false);
@@ -644,9 +629,9 @@ test "LoadTransaction: deterministic rollback order, manifest preservation befor
 
     var tmp = testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
-    const prev_hook = cooler_pipelines.root_hook;
-    cooler_pipelines.root_hook = tmp.dir;
-    defer cooler_pipelines.root_hook = prev_hook;
+    const prev_hook = cooler_pipelines.shared().root_hook;
+    cooler_pipelines.shared().root_hook = tmp.dir;
+    defer cooler_pipelines.shared().root_hook = prev_hook;
     defer cooler_pipelines.modelUnloaded();
     registry.resetForTest();
     defer registry.resetForTest();
@@ -665,7 +650,7 @@ test "LoadTransaction: deterministic rollback order, manifest preservation befor
 
     // 1a0. Early CPU-side refusal BEFORE armCoolerAbort
     {
-        var cfg: ModelConfig = .{ .model_type = "hy_v4_flash" };
+        var cfg: ModelConfig = .{ .model_type = "step5_vl" };
         defer cfg.deinit(a);
         var trace: LoadTransaction.RollbackTrace = .{};
         var txn = LoadTransaction.init(a, &cfg, true);
@@ -689,7 +674,7 @@ test "LoadTransaction: deterministic rollback order, manifest preservation befor
 
     // 1a. Failed Cooler load AFTER armCoolerAbort and BEFORE settlePipelines
     {
-        var cfg: ModelConfig = .{ .model_type = "hy_v4_flash" };
+        var cfg: ModelConfig = .{ .model_type = "step5_vl" };
         defer cfg.deinit(a);
         var trace: LoadTransaction.RollbackTrace = .{};
         var txn = LoadTransaction.init(a, &cfg, true);
@@ -752,7 +737,7 @@ test "LoadTransaction: deterministic rollback order, manifest preservation befor
 
     // 2. Failed load AFTER settlePipelines
     {
-        var cfg: ModelConfig = .{ .model_type = "hy_v4_flash" };
+        var cfg: ModelConfig = .{ .model_type = "step5_vl" };
         defer cfg.deinit(a);
         var txn = LoadTransaction.init(a, &cfg, true);
         txn.pipelines = cooler_pipelines.begin(a, io, tmp.dir, "", .{ .scope = @splat('c'), .build = @splat('3') }, 0);
@@ -770,7 +755,7 @@ test "LoadTransaction: deterministic rollback order, manifest preservation befor
         var reg = try ModelRegistry.init(a, io, null, 3, 0, null);
         defer reg.deinit();
         const entry = try reg.registerStub("txn-test", "/tmp/txn-test", 1);
-        const cpu = try testStubCpuState(a, .{ .model_type = "hy_v4_flash" });
+        const cpu = try testStubCpuState(a, .{ .model_type = "step5_vl" });
         const key_c: manifest.Key = .{ .scope = @splat('d'), .build = @splat('4') };
 
         var trace: LoadTransaction.RollbackTrace = .{};
@@ -845,11 +830,11 @@ test "LoadTransaction ceded donor rollback, commit disarmament, and symmetric lo
     try testing.expectEqual(base_unseen + 71, ledger_mod.unseenBeside(null));
 
     {
-        var hy4_cfg: ModelConfig = .{};
+        var peer_cfg: ModelConfig = .{};
         var trace: LoadTransaction.RollbackTrace = .{};
-        var txn = LoadTransaction.init(a, &hy4_cfg, false);
+        var txn = LoadTransaction.init(a, &peer_cfg, false);
         txn.rollback_trace = &trace;
-        const ceded = cedeDonorsForLoad(a, reg, "hy4", &txn, 58, null);
+        const ceded = cedeDonorsForLoad(a, reg, "peer", &txn, 58, null);
         try testing.expectEqual(@as(u64, 58), ceded.given);
         try testing.expectEqual(@as(u64, 63), qwen_ledger.budget());
         try testing.expect(qwen_ledger.budget() >= qwen_ledger.floorBytes());
@@ -861,18 +846,18 @@ test "LoadTransaction ceded donor rollback, commit disarmament, and symmetric lo
         try testing.expectEqual(base_unseen + 71, ledger_mod.unseenBeside(null));
     }
 
-    const hy4_entry = try reg.registerStub("hy4", "/tmp/hy4", 58);
-    const hy4_cpu = try testStubCpuState(a, .{});
+    const peer_entry = try reg.registerStub("peer", "/tmp/peer", 58);
+    const peer_cpu = try testStubCpuState(a, .{});
     {
         var trace: LoadTransaction.RollbackTrace = .{};
-        var txn = LoadTransaction.init(a, hy4_cpu.config, false);
+        var txn = LoadTransaction.init(a, peer_cpu.config, false);
         txn.rollback_trace = &trace;
-        const ceded = cedeDonorsForLoad(a, reg, "hy4", &txn, 58, null);
+        const ceded = cedeDonorsForLoad(a, reg, "peer", &txn, 58, null);
         try testing.expectEqual(@as(u64, 58), ceded.given);
         txn.commit(.{
-            .entry = hy4_entry,
-            .tok = hy4_cpu.tok,
-            .chat_config = hy4_cpu.chat_config,
+            .entry = peer_entry,
+            .tok = peer_cpu.tok,
+            .chat_config = peer_cpu.chat_config,
             .drafter_block_size = 8,
             .mtp_enabled = false,
             .mtp_depth = 0,
@@ -883,19 +868,19 @@ test "LoadTransaction ceded donor rollback, commit disarmament, and symmetric lo
         try testing.expectEqual(@as(u64, 63), qwen_ledger.budget());
     }
 
-    var hy4_ledger: ledger_mod.Ledger = .{};
-    defer hy4_ledger.letGo();
-    hy4_ledger.terms = qwen_terms;
-    hy4_ledger.setBudget(58);
-    try hy4_ledger.reserve(.weights, 50, null);
-    hy4_ledger.context.store(ledger_mod.contextFor(8, qwen_terms, 4), .release);
-    hy4_ledger.sealFloor(50, 4, 4, 55);
-    hy4_ledger.holdWhole(50);
-    hy4_entry.config.?.static_ledger = &hy4_ledger;
+    var peer_ledger: ledger_mod.Ledger = .{};
+    defer peer_ledger.letGo();
+    peer_ledger.terms = qwen_terms;
+    peer_ledger.setBudget(58);
+    try peer_ledger.reserve(.weights, 50, null);
+    peer_ledger.context.store(ledger_mod.contextFor(8, qwen_terms, 4), .release);
+    peer_ledger.sealFloor(50, 4, 4, 55);
+    peer_ledger.holdWhole(50);
+    peer_entry.config.?.static_ledger = &peer_ledger;
     qwen_entry.config = null;
     qwen_ledger.letGo();
     reg.mutex.lockUncancelable(io);
-    reg.markReadyLocked(hy4_entry, 50);
+    reg.markReadyLocked(peer_entry, 50);
     reg.mutex.unlock(io);
     {
         var q2_cfg: ModelConfig = .{};
@@ -903,11 +888,11 @@ test "LoadTransaction ceded donor rollback, commit disarmament, and symmetric lo
         defer txn.rollback();
         const ceded = cedeDonorsForLoad(a, reg, "qwen", &txn, 10, null);
         try testing.expectEqual(@as(u64, 3), ceded.given);
-        try testing.expectEqual(@as(u64, 55), hy4_ledger.budget());
+        try testing.expectEqual(@as(u64, 55), peer_ledger.budget());
     }
-    try testing.expectEqual(@as(u64, 58), hy4_ledger.budget());
-    hy4_entry.config.?.static_ledger = null;
-    hy4_ledger.letGo();
+    try testing.expectEqual(@as(u64, 58), peer_ledger.budget());
+    peer_entry.config.?.static_ledger = null;
+    peer_ledger.letGo();
     try testing.expectEqual(base_unseen, ledger_mod.unseenBeside(null));
 }
 
@@ -980,26 +965,26 @@ test "cedeDonorsToFit deducts active transfer_bytes exactly once" {
     const GiB: u64 = 1 << 30;
     const status = @import("../status.zig");
 
-    const prev_wired = bills_machine.wired_limit_mb_override.*;
-    const prev_ceil = bills_machine.static_ceiling_override.*;
-    const prev_avail = status.available_mem_override;
-    const prev_active = gpu_mem.active_bytes_override;
-    const prev_cache = gpu_mem.cache_bytes_override;
-    const prev_transfer = bills_machine.transfer_bytes.swap(0, .acq_rel);
+    const prev_wired = bills_machine.wiredLimitMbOverride().*;
+    const prev_ceil = bills_machine.staticCeilingOverride().*;
+    const prev_avail = status.shared().available_mem_override;
+    const prev_active = gpu_mem.shared().active_bytes_override;
+    const prev_cache = gpu_mem.shared().cache_bytes_override;
+    const prev_transfer = bills_machine.transferBytes().swap(0, .acq_rel);
     defer {
-        bills_machine.wired_limit_mb_override.* = prev_wired;
-        bills_machine.static_ceiling_override.* = prev_ceil;
-        status.available_mem_override = prev_avail;
-        gpu_mem.active_bytes_override = prev_active;
-        gpu_mem.cache_bytes_override = prev_cache;
-        bills_machine.transfer_bytes.store(prev_transfer, .release);
+        bills_machine.wiredLimitMbOverride().* = prev_wired;
+        bills_machine.staticCeilingOverride().* = prev_ceil;
+        status.shared().available_mem_override = prev_avail;
+        gpu_mem.shared().active_bytes_override = prev_active;
+        gpu_mem.shared().cache_bytes_override = prev_cache;
+        bills_machine.transferBytes().store(prev_transfer, .release);
     }
 
-    bills_machine.wired_limit_mb_override.* = 0;
-    bills_machine.static_ceiling_override.* = 96 * GiB;
-    status.available_mem_override = 128 * GiB;
-    gpu_mem.active_bytes_override = 40 * GiB;
-    gpu_mem.cache_bytes_override = 0;
+    bills_machine.wiredLimitMbOverride().* = 0;
+    bills_machine.staticCeilingOverride().* = 96 * GiB;
+    status.shared().available_mem_override = 128 * GiB;
+    gpu_mem.shared().active_bytes_override = 40 * GiB;
+    gpu_mem.shared().cache_bytes_override = 0;
 
     const reg = try ModelRegistry.init(a, io, null, 4, 0, null);
     defer reg.deinit();
@@ -1026,7 +1011,7 @@ test "cedeDonorsToFit deducts active transfer_bytes exactly once" {
 
     // 96 GiB ceiling - 60 GiB donor - 12 GiB transfer_bytes = 24 GiB available before cede.
     // Requesting 36 GiB target must cede exactly 12 GiB (not 0 and not 24 GiB).
-    bills_machine.transfer_bytes.store(12 * GiB, .release);
+    bills_machine.transferBytes().store(12 * GiB, .release);
     var in_cfg: ModelConfig = .{};
     var txn = LoadTransaction.init(a, &in_cfg, false);
     defer txn.rollback();

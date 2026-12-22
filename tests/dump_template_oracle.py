@@ -42,14 +42,10 @@ TOKENS = ROOT / 'src/fixtures/chat_added_tokens.json'
 ORACLE = ROOT / 'src/fixtures/template_oracle.json'
 BUILTINS = ROOT / 'src/fixtures/template_builtins.json'
 # What a template uses that no request formatChat can build reaches, and why. Anything else unreached fails.
-UNREACHABLE = {
-    'call emit_audio': 'GLM renders an audio content part; formatChat sends only text, image and video parts',
-    'call tool_references_to_response': 'GLM renders `tool_reference` content parts; formatChat sends none',
-}
-# The release pack of each served template whose tokenizer formatChat reads. MiMo-V2.6 has none on the release box.
+UNREACHABLE = {}
+# The release pack of each served template whose tokenizer formatChat reads.
 PACKS = {
     'qwen38_flash_next': 'Qwen3.8-Flash-Next-Sushi-4bpw',
-    'glm53': 'GLM-5.3-Flash-Sushi-2.4bpw',
     'dsv41': 'DeepSeek-V4.1-Flash-1017-Sushi-STQ-1.75bpw',
 }
 
@@ -57,7 +53,6 @@ PACKS = {
 # The texts a load of each pack stops a turn at (its eos ids, and an arch's turn opener: `ModelConfig.mergeTokenizerStops`).
 STOPS = {
     'qwen38_flash_next': ['<|im_end|>', '<|endoftext|>'],
-    'glm53': ['<|endoftext|>', '<|user|>', '<|observation|>', '<|assistant|>'],
     'dsv41': ['<｜end▁of▁sentence｜>'],
 }
 

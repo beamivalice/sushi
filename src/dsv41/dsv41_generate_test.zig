@@ -25,7 +25,6 @@ const dsv41_warm = @import("dsv41_warm.zig");
 const dsv41_store = @import("dsv41_store.zig");
 const dsv41_model_test = @import("dsv41_model_test.zig");
 const KVCache = trunk_mod.KVCache;
-const test_support = @import("../test_support.zig");
 const testing = std.testing;
 const prefill_plan = @import("../prefill_plan.zig");
 const CACHE_CLEAR_INTERVAL = prefill_plan.CACHE_CLEAR_INTERVAL;
@@ -115,13 +114,11 @@ fn lazyHeadSteps(a: std.mem.Allocator, xfm: *Trunk, prompt: []const u32, steps: 
 }
 
 /// `lazyHeadSteps` with each step's token handed to the forward as the argmax array itself, read back after the forward
-/// returns; `queue` lets the forward queue layer 0 ahead of it.
-fn lazyIdSteps(a: std.mem.Allocator, xfm: *Trunk, prompt: []const u32, steps: usize, queue: bool) !LazyHeadRun {
+/// returns.
+fn lazyIdSteps(a: std.mem.Allocator, xfm: *Trunk, prompt: []const u32, steps: usize) !LazyHeadRun {
     var run: LazyHeadRun = .{};
     errdefer run.deinit(a);
     const m = dsv41_state.modelOf(xfm).?;
-    m.lazy_start = queue;
-    defer m.lazy_start = true;
     try xfm.resetCache();
     var ctx = xfm.defaultCtx();
     var lg = try forwardIds(xfm, &ctx, prompt);
@@ -152,8 +149,8 @@ fn lazyIdSteps(a: std.mem.Allocator, xfm: *Trunk, prompt: []const u32, steps: us
     return run;
 }
 
-/// An image id the model emits has no image row behind it and is a plain token: read first or still on the GPU when
-/// layer 0 is queued, the forward gives the same bytes.
+/// An image id the model emits has no image row behind it and is a plain token: read first or handed on-GPU,
+/// the forward gives the same bytes.
 fn emittedImageIdIsPlain(a: std.mem.Allocator, xfm: *Trunk, prompt: []const u32, token: u32) !void {
     const m = dsv41_state.modelOf(xfm).?;
     const vocab = m.cfg.vocab;
@@ -162,15 +159,14 @@ fn emittedImageIdIsPlain(a: std.mem.Allocator, xfm: *Trunk, prompt: []const u32,
     defer m.cfg.image_token_id = image_id;
     var logits: [2]std.ArrayList(f32) = @splat(.empty);
     defer for (&logits) |*l| l.deinit(a);
-    for (&logits, [_]bool{ false, true }) |*out, queued| {
+    for (&logits, [_]bool{ false, true }) |*out, on_gpu| {
         try xfm.resetCache();
         var ctx = xfm.defaultCtx();
         const first = try forwardIds(xfm, &ctx, prompt);
         _ = mlx.mlx_array_free(first);
-        const before = m.lazy_starts;
         var lg = mlx.mlx_array_new();
         defer _ = mlx.mlx_array_free(lg);
-        if (queued) {
+        if (on_gpu) {
             const base = [_]i32{ @intCast(token), 0 };
             const held = mlx.mlx_array_new_data(&base, &[_]c_int{ 1, 1 }, 2, .int32);
             defer _ = mlx.mlx_array_free(held);
@@ -182,7 +178,6 @@ fn emittedImageIdIsPlain(a: std.mem.Allocator, xfm: *Trunk, prompt: []const u32,
             ctx.lazy_logits = true;
             lg = try xfm.forwardWith(&ctx, id);
         } else lg = try forwardIds(xfm, &ctx, &.{token});
-        try testing.expectEqual(before + @intFromBool(queued), m.lazy_starts);
         try testing.expectEqual(prompt.len + 1, ctx.cache.step);
         try mlx.check(mlx.mlx_array_eval(lg));
         try out.appendSlice(a, (mlx.mlx_array_data_float32(lg) orelse return error.NoLogits)[0..vocab]);
@@ -195,26 +190,14 @@ const EngineFixture = struct {
     weights: model_weights.Weights,
     xfm: Trunk,
     ids: []u32,
-    was_enabled: bool,
 
     fn open(self: *EngineFixture, dir: []const u8) !void {
-        return self.openAsking(dir, null);
+        return self.openSized(dir, 64 << 20);
     }
 
-    /// The pack loaded and run on the MLX route: where a test takes MLX's bytes from. A route is a load's for its
-    /// life, so the reference is a load of its own, closed before the engine's opens.
-    fn openMlx(self: *EngineFixture, dir: []const u8) !void {
-        return self.openAsking(dir, .flag);
-    }
-
-    /// With `ask` the model decodes on the side `cooler_side` gives that ask, the pack and the GPU; without, the engine is forced on.
-    fn openAsking(self: *EngineFixture, dir: []const u8, ask: ?@import("../arch/config.zig").CoolerAsk) !void {
-        return self.openSized(dir, ask, 64 << 20);
-    }
-
-    /// `openAsking` with an expert cache of `cache_bytes`: a small one makes every forward read experts.
-    fn openSized(self: *EngineFixture, dir: []const u8, ask: ?@import("../arch/config.zig").CoolerAsk, cache_bytes: u64) !void {
-        try self.prepare(dir, ask, cache_bytes);
+    /// `open` with an expert cache of `cache_bytes`: a small one makes every forward read experts.
+    fn openSized(self: *EngineFixture, dir: []const u8, cache_bytes: u64) !void {
+        try self.prepare(dir, cache_bytes);
         try self.load(dir);
     }
 
@@ -223,20 +206,17 @@ const EngineFixture = struct {
     }
 
     fn openSizedWarmed(self: *EngineFixture, dir: []const u8, cache_bytes: u64) !void {
-        try self.prepare(dir, null, cache_bytes);
+        try self.prepare(dir, cache_bytes);
         self.config.test_skip_warm = false;
         try self.load(dir);
         errdefer self.deinit();
         try @import("arch.zig").warmup(&self.xfm);
     }
 
-    /// What the test reads before a load: the fixture's token ids and the pack's config, with the route chosen.
-    fn prepare(self: *EngineFixture, dir: []const u8, ask: ?@import("../arch/config.zig").CoolerAsk, cache_bytes: u64) !void {
+    /// What the test reads before a load: the fixture's token ids and the pack's config.
+    fn prepare(self: *EngineFixture, dir: []const u8, cache_bytes: u64) !void {
         const a = testing.allocator;
         const io = std.Io.Threaded.global_single_threaded.io();
-        self.was_enabled = mlx.engine.enabled;
-        mlx.engine.enabled = true;
-        errdefer self.restore();
         var fx = try dsv41_model_test.loadFixture(dir, "fixture_noqat.safetensors");
         defer fx.deinit();
         var sc = @import("dsv41_scope.zig").Scope.plain(a, mlx.gpuStream());
@@ -249,9 +229,6 @@ const EngineFixture = struct {
         self.config.stream_mtp_head = true;
         self.config.expert_cache_bytes = cache_bytes;
         self.config.expert_source_dir = try a.dupe(u8, dir);
-        // The side is the load's: every copy of this config carries it for the model's life.
-        if (ask) |x| self.config.cooler.ask = x;
-        self.config.cooler.for_test = self.config.cooler.ask == .none;
         self.config.test_skip_warm = true;
     }
 
@@ -262,15 +239,10 @@ const EngineFixture = struct {
         errdefer {
             self.config.deinit(a);
             a.free(self.ids);
-            self.restore();
         }
         self.weights = try model_weights.loadWeightsForConfig(io, a, dir, &self.config, false);
         errdefer self.weights.deinit();
         self.xfm = try @import("../model_load/weights.zig").initTrunk(io, a, &self.config, &self.weights);
-    }
-
-    fn restore(self: *EngineFixture) void {
-        test_support.restoreEngine(self.was_enabled);
     }
 
     fn deinit(self: *EngineFixture) void {
@@ -278,7 +250,6 @@ const EngineFixture = struct {
         self.weights.deinit();
         self.config.deinit(testing.allocator);
         testing.allocator.free(self.ids);
-        self.restore();
     }
 
     fn model(self: *EngineFixture) *@import("dsv41_model.zig").Model {
@@ -463,8 +434,7 @@ fn censusOf(dir: []const u8, work: *[9]u64, throwaway: bool) ![9]Asked {
         first.deinit();
     }
     // The fixture's own reads (its token ids, the config) are the test's, not the load's.
-    try fx.prepare(dir, null, 64 << 20);
-    mlx.noteAllocator();
+    try fx.prepare(dir, 64 << 20);
     var c = try Census.begin();
     errdefer c.names.deinit(a);
     try fx.load(dir);
@@ -547,10 +517,6 @@ fn censusOf(dir: []const u8, work: *[9]u64, throwaway: bool) ![9]Asked {
 
     image.drop();
     image_given = false;
-    // Configs other tests launched on MLX and this load's requests dropped are MLX's to free, in a turn of its own as
-    // a server gives it: the unload counted is the load's alone.
-    mlx.engine.turnTo(false).end();
-    try testing.expect(!mlx.owes());
     c = try Census.begin();
     open = false;
     fx.deinit();
@@ -590,26 +556,10 @@ fn coolerTierOf(config: *const model_mod.ModelConfig, at: []const u8) !@import("
     hc.disk.?.ssm_max_per_entry = dsv41_prefix.disk_checkpoint_cap;
     try dsv41_prefix.setDiskGrownSpec(testing.allocator, config, &hc.disk.?);
     hc.disk.?.grown.?.span = 256;
-    hc.arrays_on = @import("../cooler_side.zig").stream(config);
+    hc.arrays_on = mlx.engine.stream();
     hc.disk.?.arrays_on = hc.arrays_on;
     return hc;
 }
-/// A load or an unload as the scheduler runs it (`model_load.JobTurn`).
-const LoadJob = struct {
-    turn: mlx.engine.Turn,
-    own: bool,
-
-    fn begin(own: bool) LoadJob {
-        const t = mlx.engine.turnTo(own);
-        if (own) mlx.engine.hold();
-        return .{ .turn = t, .own = own };
-    }
-
-    fn end(self: LoadJob) void {
-        if (self.own) @import("../arch/handle.zig").engineHoldEnd();
-        self.turn.end();
-    }
-};
 /// What a prefill leaves and what decode does after it: the state's digest and the last row's logits after the prefill,
 /// the digest after the decode, and the decode's tokens.
 const WideRun = struct {
@@ -713,12 +663,9 @@ fn wideChunkProof(dir: []const u8, plans: []const []const usize, cache_bytes: u6
     // A refused forward unwinds without freeing what it held: it runs on an allocator that does not report that, and the
     // slabs it still holds time out their release at the end.
     const a = if (refused != null) std.heap.smp_allocator else testing.allocator;
-    const timeouts = @import("../expert_stream/slabs.zig").slab_release_timeouts.load(.monotonic);
-    defer if (refused != null) @import("../expert_stream/slabs.zig").slab_release_timeouts.store(timeouts, .monotonic);
+    const timeouts = @import("../expert_stream/slabs.zig").shared().slab_release_timeouts.load(.monotonic);
+    defer if (refused != null) @import("../expert_stream/slabs.zig").shared().slab_release_timeouts.store(timeouts, .monotonic);
     const io = std.Io.Threaded.global_single_threaded.io();
-    const was = mlx.engine.enabled;
-    mlx.engine.enabled = true;
-    defer test_support.restoreEngine(was);
     var fx = try dsv41_model_test.loadFixture(dir, "fixture_noqat.safetensors");
     defer fx.deinit();
     var sc = @import("dsv41_scope.zig").Scope.plain(a, mlx.gpuStream());
@@ -741,12 +688,10 @@ fn wideChunkProof(dir: []const u8, plans: []const []const usize, cache_bytes: u6
         config.expert_streaming = true;
         config.expert_cache_bytes = if (streamed) cache_bytes else 64 << 20;
         config.expert_source_dir = try a.dupe(u8, dir);
-        config.cooler.for_test = true;
         var weights = try model_weights.loadWeightsForConfig(io, a, dir, &config, false);
         defer weights.deinit();
         var xfm = try Trunk.init(io, a, config, &weights);
         defer xfm.deinit();
-        try testing.expect(dsv41_state.modelOf(&xfm).?.onEngine());
         const hook = dsv41_state.stqExpertsOf(&xfm).?;
         for (plans, 0..) |chunks, pi| {
             if (!streamed) {
@@ -1187,7 +1132,7 @@ const WidthProbe = struct {
     fn at(a: std.mem.Allocator, xfm: *Trunk, prompt: []const u32, cont: []const u32, W: usize, verbose: bool) !usize {
         @setRuntimeSafety(true);
         if (W == 0 or W > dsv41_max_verify_rows or cont.len <= W) return error.BadProbeWidth;
-        defer dsv41_weights.width_probe = null;
+        defer dsv41_weights.shared().width_probe = null;
         const m = dsv41_state.modelOf(xfm).?;
         // One-row rounds, each traced and evaluated once into host f32.
         dsv41_model.resetState(m);
@@ -1197,8 +1142,8 @@ const WidthProbe = struct {
         for (0..W + 1) |i| {
             var tr: dsv41_weights.Trace = .{ .gpa = a };
             defer tr.deinit();
-            dsv41_weights.width_probe = &tr;
-            defer dsv41_weights.width_probe = null;
+            dsv41_weights.shared().width_probe = &tr;
+            defer dsv41_weights.shared().width_probe = null;
             _ = mlx.mlx_array_free(try forward(xfm, cont[i .. i + 1], false));
             try dsv41_forward.finishVerify(m, 0);
             narrow[i] = try TraceHost.init(a, m.s, &tr);
@@ -1212,14 +1157,14 @@ const WidthProbe = struct {
         var after: dsv41_weights.Trace = .{ .gpa = a };
         defer after.deinit();
         {
-            dsv41_weights.width_probe = &wide;
-            defer dsv41_weights.width_probe = null;
+            dsv41_weights.shared().width_probe = &wide;
+            defer dsv41_weights.shared().width_probe = null;
             _ = mlx.mlx_array_free(try forward(xfm, cont[0..W], false));
             try dsv41_forward.finishVerify(m, W - 1);
         }
         {
-            dsv41_weights.width_probe = &after;
-            defer dsv41_weights.width_probe = null;
+            dsv41_weights.shared().width_probe = &after;
+            defer dsv41_weights.shared().width_probe = null;
             _ = mlx.mlx_array_free(try forward(xfm, cont[W .. W + 1], false));
             try dsv41_forward.finishVerify(m, 0);
         }
@@ -1242,9 +1187,9 @@ const WidthProbe = struct {
             for (kept..W) |k| ids[k] = (cont[k] + 1) % @as(u32, @intCast(m.cfg.vocab));
             var t: dsv41_weights.Trace = .{ .gpa = a };
             defer t.deinit();
-            dsv41_weights.width_probe = &t;
+            dsv41_weights.shared().width_probe = &t;
             _ = mlx.mlx_array_free(try forward(xfm, ids[0..W], false));
-            dsv41_weights.width_probe = null;
+            dsv41_weights.shared().width_probe = null;
             try dsv41_forward.finishVerify(m, kept - 1);
             var th = try TraceHost.init(a, m.s, &t);
             defer th.deinit(a);
@@ -1254,9 +1199,9 @@ const WidthProbe = struct {
         for (kept..W + 1) |i| {
             var t: dsv41_weights.Trace = .{ .gpa = a };
             defer t.deinit();
-            dsv41_weights.width_probe = &t;
+            dsv41_weights.shared().width_probe = &t;
             _ = mlx.mlx_array_free(try forward(xfm, cont[i .. i + 1], false));
-            dsv41_weights.width_probe = null;
+            dsv41_weights.shared().width_probe = null;
             try dsv41_forward.finishVerify(m, 0);
             var th = try TraceHost.init(a, m.s, &t);
             defer th.deinit(a);
@@ -1272,9 +1217,9 @@ const WidthProbe = struct {
             d.deinit();
             var t: dsv41_weights.Trace = .{ .gpa = a };
             defer t.deinit();
-            dsv41_weights.width_probe = &t;
+            dsv41_weights.shared().width_probe = &t;
             _ = mlx.mlx_array_free(try forward(xfm, cont[i .. i + 1], false));
-            dsv41_weights.width_probe = null;
+            dsv41_weights.shared().width_probe = null;
             try dsv41_forward.finishVerify(m, 0);
             var th = try TraceHost.init(a, m.s, &t);
             defer th.deinit(a);
@@ -1413,7 +1358,7 @@ fn continueBytesAs(a: std.mem.Allocator, fx: *EngineFixture, ids: []const u32, f
     var out: std.ArrayList(u8) = .empty;
     errdefer out.deinit(a);
     var ctx = fx.xfm.defaultCtx();
-    ctx.arch_ctx.dsv41.request = request;
+    dsv41_state.ctxOf(&ctx).request = request;
     ctx.cache.step = from;
     var l = try forwardIds(&fx.xfm, &ctx, ids[from..]);
     defer _ = mlx.mlx_array_free(l);
@@ -1424,7 +1369,7 @@ fn continueBytesAs(a: std.mem.Allocator, fx: *EngineFixture, ids: []const u32, f
         _ = mlx.mlx_array_free(l);
         l = mlx.mlx_array_new();
         ctx = fx.xfm.defaultCtx();
-        ctx.arch_ctx.dsv41.request = request;
+        dsv41_state.ctxOf(&ctx).request = request;
         ctx.cache.step = pos;
         l = try forwardIds(&fx.xfm, &ctx, &.{t});
         pos += 1;
@@ -1687,12 +1632,12 @@ test "SUSHI_DSV41_DSPARK_ROWS never forces a verify wider than dsv41VerifyImpl a
     try testing.expectEqual(DrafterDiag.off, parseDrafterDiag("wide"));
 }
 
-test "dsv41 generator: on MLX's route a seeded sampled request verifies at one width whatever the cost model says (DSV41_STQ_TINY)" {
+test "dsv41 generator: when not width-exact a seeded sampled request verifies at one width whatever the cost model says (DSV41_STQ_TINY)" {
     try mlx.requireGpu();
     const dsv41_model = @import("dsv41_model.zig");
     const a = testing.allocator;
     const io = std.Io.Threaded.global_single_threaded.io();
-    const hfx = try heldStqMlx();
+    const hfx = try heldStq();
     const xfm = &hfx.xfm;
     var tok = Tokenizer.initEmpty(a);
     defer tok.deinit();
@@ -1755,28 +1700,6 @@ test "dsv41 generator: on MLX's route a seeded sampled request verifies at one w
     try testing.expect(!std.mem.eql(u32, &widths[0], &widths[1]));
 }
 
-test "dsv41 generator: DSpark requests leave the MLX active memory flat (DSV41_TINY)" {
-    try mlx.requireGpu();
-    const a = testing.allocator;
-    const io = std.Io.Threaded.global_single_threaded.io();
-    const hfx = try heldTinyMlx();
-    const xfm = &hfx.xfm;
-    var tok = Tokenizer.initEmpty(a);
-    defer tok.deinit();
-
-    var baseline: usize = 0;
-    var active: usize = 0;
-    for (0..4) |i| {
-        try xfm.resetCache();
-        var gen = try prefill_job.initWithOptions(io, a, xfm, &tok, hfx.ids[0..17], 6, .{ .temperature = 0.0 }, &.{}, .{ .drafter_enabled = true });
-        while (try spec_dispatch.nextDrafterRound(&gen, a)) |r| a.free(r.tokens);
-        gen.deinit(a);
-        if (i == 1) try mlx.check(mlx.mlx_get_active_memory(&baseline));
-    }
-    try mlx.check(mlx.mlx_get_active_memory(&active));
-    try testing.expect(active <= baseline + 64 * 1024);
-}
-
 test "dsv41 generator: the restore point behind a thought's closer, written mid-decode, restores from an SSD file to the live state's continuation bit for bit (DSV41_TINY)" {
     try mlx.requireGpu();
     const dsv41_model = @import("dsv41_model.zig");
@@ -1784,7 +1707,7 @@ test "dsv41 generator: the restore point behind a thought's closer, written mid-
     const kv_disk_cache = @import("../kv_disk_cache.zig");
     const a = testing.allocator;
     const io = std.Io.Threaded.global_single_threaded.io();
-    const hfx = try heldTinyMlx();
+    const hfx = try heldTiny();
     const ids = hfx.ids;
     const config = hfx.config;
     const xfm = &hfx.xfm;
@@ -1894,7 +1817,7 @@ test "dsv41 generator: the restore point behind a thought's closer, written mid-
         defer all.deinit(a);
         try all.appendSlice(a, &prompt);
         try all.appendSlice(a, gen.generated_ids.items);
-        const st = try hc.commitWithRing(&cache, all.items, false, 0, 0, null, null, null, null, prompt.len, .{});
+        const st = try hc.commitWithRing(&cache, all.items, false, 0, 0, null, null,  null, prompt.len, .{});
         try testing.expect(st == .disk_only);
         hc.flushPendingDisk(s);
         hc.disk.?.drainWriter();
@@ -1925,11 +1848,11 @@ test "dsv41 generator: the restore point behind a thought's closer, written mid-
     try mlx_ops.expectArrayBits(want_logits.?, got);
 }
 
-test "dsv41 generator: a one-row decode that hands its logits back unevaluated and queues layer 0 ahead of its token gives the evaluated head's tokens and logits bit for bit (DSV41_STQ_TINY)" {
+test "dsv41 generator: a one-row decode that hands its logits back unevaluated gives the evaluated head's tokens and logits bit for bit (DSV41_STQ_TINY)" {
     try mlx.requireGpu();
     const a = testing.allocator;
     const io = std.Io.Threaded.global_single_threaded.io();
-    const hfx = try heldStqMlx();
+    const hfx = try heldStq();
     const xfm = &hfx.xfm;
     const m = dsv41_state.modelOf(xfm).?;
     try testing.expect(m.dspark != null);
@@ -1949,44 +1872,31 @@ test "dsv41 generator: a one-row decode that hands its logits back unevaluated a
     try testing.expectEqualSlices(u32, want.tokens.items, got.tokens.items);
     try testing.expectEqualSlices(u8, std.mem.sliceAsBytes(want.logits.items), std.mem.sliceAsBytes(got.logits.items));
 
-    // The Generator's pipelined greedy decode takes the same path and says the same tokens: the waited head, the
-    // deferred head, and the deferred head with layer 0 queued ahead of the token.
-    var served: [3]std.ArrayList(u32) = @splat(.empty);
+    // The Generator's pipelined greedy decode takes the same path and says the same tokens: the waited head and the
+    // deferred head.
+    var served: [2]std.ArrayList(u32) = @splat(.empty);
     defer for (&served) |*r| r.deinit(a);
-    var used: [3]u64 = undefined;
-    var started: [3]u64 = undefined;
-    for (&served, &used, &started, [_][2]bool{ .{ false, false }, .{ true, false }, .{ true, true } }) |*out, *n, *started_n, arm| {
-        m.lazy_head, m.lazy_start = arm;
+    var used: [2]u64 = undefined;
+    for (&served, &used, [_]bool{ false, true }) |*out, *n, arm| {
+        m.lazy_head = arm;
         const before = m.heads_deferred;
-        const before_starts = m.lazy_starts;
         try xfm.resetCache();
         var gen = try prefill_job.initWithOptions(io, a, xfm, &tok, prompt, @intCast(steps + 1), .{ .temperature = 0.0 }, &.{}, .{});
         defer gen.deinit(a);
         while (try gen.next(a)) |t| try out.append(a, t);
         n.* = m.heads_deferred - before;
-        started_n.* = m.lazy_starts - before_starts;
     }
     m.lazy_head = true;
-    m.lazy_start = true;
     try testing.expectEqual(@as(u64, 0), used[0]);
     try testing.expect(used[1] >= steps - 2);
-    try testing.expectEqual([_]u64{ 0, 0 }, started[0..2].*);
-    try testing.expect(started[2] >= steps - 2);
     try testing.expectEqual(@as(usize, steps + 1), served[0].items.len);
     try testing.expectEqualSlices(u32, served[0].items, served[1].items);
-    try testing.expectEqualSlices(u32, served[0].items, served[2].items);
 
     // A token still on the GPU, as the Generator's argmax is: the logits and tokens match the token read first.
-    var held_back = try lazyIdSteps(a, xfm, prompt, steps, false);
-    defer held_back.deinit(a);
-    const queued_before = m.lazy_starts;
-    var queued = try lazyIdSteps(a, xfm, prompt, steps, true);
-    defer queued.deinit(a);
-    try testing.expectEqual(@as(u64, steps), m.lazy_starts - queued_before);
-    try testing.expectEqualSlices(u32, want.tokens.items, queued.tokens.items);
-    try testing.expectEqualSlices(u32, held_back.tokens.items, queued.tokens.items);
-    try testing.expectEqualSlices(u8, std.mem.sliceAsBytes(held_back.logits.items), std.mem.sliceAsBytes(queued.logits.items));
-    try testing.expectEqualSlices(u8, std.mem.sliceAsBytes(want.logits.items), std.mem.sliceAsBytes(queued.logits.items));
+    var on_gpu = try lazyIdSteps(a, xfm, prompt, steps);
+    defer on_gpu.deinit(a);
+    try testing.expectEqualSlices(u32, want.tokens.items, on_gpu.tokens.items);
+    try testing.expectEqualSlices(u8, std.mem.sliceAsBytes(want.logits.items), std.mem.sliceAsBytes(on_gpu.logits.items));
 
     try emittedImageIdIsPlain(a, xfm, prompt, want.tokens.items[0]);
 
@@ -2005,16 +1915,12 @@ test "dsv41 engine: the load clock times every phase of a load and the phases ad
     const dir = std.mem.span(std.c.getenv("DSV41_STQ_TINY") orelse return error.SkipZigTest);
     const a = testing.allocator;
     const io = std.Io.Threaded.global_single_threaded.io();
-    const was = mlx.engine.enabled;
-    mlx.engine.enabled = true;
-    defer test_support.restoreEngine(was);
     var config = try model_parse.parseConfig(io, a, dir);
     defer config.deinit(a);
     config.expert_streaming = true;
     config.stream_mtp_head = true;
     config.expert_cache_bytes = 64 << 20;
     config.expert_source_dir = try a.dupe(u8, dir);
-    config.cooler.for_test = true;
     const made_before = mlx.engine.pipelinesMade();
     load_clock.begin();
     var weights = try model_weights.loadWeightsForConfig(io, a, dir, &config, false);
@@ -2031,7 +1937,7 @@ test "dsv41 engine: the load clock times every phase of a load and the phases ad
     try xfm.expert_stream.?.warmCache();
     load_clock.cacheDone(cache_t0);
     load_clock.end();
-    const p = load_clock.load;
+    const p = load_clock.shared().load;
     try testing.expect((p.catalog_ns > 0 or p.headers_ns > 0) and p.read_ns > 0 and p.read_bytes > 0);
     // The wired phase of a Cooler load asks MLX nothing (its limit is not MLX's to set under a hold): it may read zero.
     try testing.expect(p.build_ns > 0 and p.warm_ns > 0 and p.cache_ns > 0);
@@ -2051,24 +1957,6 @@ test "dsv41 engine: a Cooler load of the release's layout (FP8 trunk, MXFP4 expe
     for (try censusOf(dir, &work, true)) |got| try testing.expectEqual(Asked{ .calls = 0, .ops = 0 }, got);
 }
 
-test "dsv41 engine: a load with Sushi Cooler off, by the setting or the flag, runs no engine dispatch, and one with it on does (DSV41_STQ_TINY)" {
-    try mlx.requireGpu();
-    const dir = std.mem.span(std.c.getenv("DSV41_STQ_TINY") orelse return error.SkipZigTest);
-    const a = testing.allocator;
-    for ([_]@import("../arch/config.zig").CoolerAsk{ .none, .setting, .flag }) |ask| {
-        errdefer std.debug.print("dsv41 engine: Cooler asked {t}\n", .{ask});
-        var fx: EngineFixture = undefined;
-        try fx.openAsking(dir, ask);
-        defer fx.deinit();
-        try testing.expectEqual(ask == .none, fx.model().onEngine());
-        var buf: [48]u32 = undefined;
-        const before = mlx.engine.stats().dispatches;
-        var bytes = try shortPrefillBytes(a, &fx.xfm, fx.prompt(&buf), 16, 2, 2);
-        bytes.deinit(a);
-        try testing.expectEqual(ask == .none, mlx.engine.stats().dispatches > before);
-    }
-}
-
 test "dsv41 serving: a model another model's load evicts writes its live restore points to the SSD tier first (DSV41_STQ_TINY)" {
     try mlx.requireGpu();
     const dir = std.mem.span(std.c.getenv("DSV41_STQ_TINY") orelse return error.SkipZigTest);
@@ -2076,9 +1964,6 @@ test "dsv41 serving: a model another model's load evicts writes its live restore
     const io = testing.io;
     const registry_mod = @import("../model_registry.zig");
     const scheduler_mod = @import("../scheduler.zig");
-    const was_enabled = mlx.engine.enabled;
-    mlx.engine.enabled = true;
-    defer test_support.restoreEngine(was_enabled);
     var tmp = testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
     var path_buf: [512]u8 = undefined;
@@ -2095,7 +1980,6 @@ test "dsv41 serving: a model another model's load evicts writes its live restore
     config.stream_mtp_head = true;
     config.expert_cache_bytes = 64 << 20;
     config.expert_source_dir = try a.dupe(u8, dir);
-    config.cooler.for_test = true;
     const weights = try a.create(model_weights.Weights);
     weights.* = try model_weights.loadWeightsForConfig(io, a, dir, config, false);
     victim.weights = weights;
@@ -2194,280 +2078,9 @@ test "dsv41 engine: a Cooler load holds the engine's scope from its load to its 
     try testing.expect(!mlx.engine.active and !mlx.engine.holding());
 }
 
-test "dsv41 engine: a Cooler model beside a model on MLX, in phases: the wired limit, each side's own turn and bytes, the pool's room after the other's request, the idle flush, and either one's unload leaving the other serving (DSV41_STQ_TINY)" {
-    try mlx.requireGpu();
-    const dir = std.mem.span(std.c.getenv("DSV41_STQ_TINY") orelse return error.SkipZigTest);
-    const a = testing.allocator;
-    const io = testing.io;
-    const was_enabled = mlx.engine.enabled;
-    mlx.engine.enabled = true;
-    defer test_support.restoreEngine(was_enabled);
-    const ram_cap = dsv41_borrow.pool_ram_cap;
-    defer {
-        dsv41_borrow.pool_ram_cap = ram_cap;
-        mlx.engine.budget(std.math.maxInt(u64)) catch {};
-    }
-    const max_rec = mlx.maxRecommendedWorkingSet();
-    if (max_rec == 0) return error.SkipZigTest;
-    var orig: usize = 0;
-    try mlx.check(mlx.mlx_set_wired_limit(&orig, 0));
-    try mlx.check(mlx.mlx_set_wired_limit(&orig, orig));
-    defer {
-        const t = mlx.engine.turnTo(false);
-        var unused: usize = 0;
-        _ = mlx.mlx_set_wired_limit(&unused, orig);
-        t.end();
-    }
-    // The policy as a model on MLX's load job applies it with no engine held.
-    const alone = mlx.applyWiredPolicy() orelse return error.SkipZigTest;
-    // The server's unload hook runs on a config that outlives the model: the Cooler's, which names its side.
-    var kept = try model_parse.parseConfig(std.Io.Threaded.global_single_threaded.io(), a, dir);
-    defer kept.deinit(a);
-    kept.cooler.for_test = true;
-    var tok = Tokenizer.initEmpty(a);
-    defer tok.deinit();
-    var ids_own: [24]u32 = undefined;
-    var ids_run: [48]u32 = undefined;
-    var ids_tier: [600]u32 = undefined;
-
-    // Phase load: the Cooler's load job holds the engine's scope; the policy it applies under that hold sets nothing now.
-    var cooler: EngineFixture = undefined;
-    var cooler_up = false;
-    defer if (cooler_up) cooler.deinit();
-    {
-        const job = LoadJob.begin(true);
-        defer job.end();
-        try cooler.open(dir);
-        cooler_up = true;
-    }
-    try testing.expectEqual(@as(?usize, null), mlx.applyWiredPolicy());
-    const mapped: usize = @intCast(mlx.engine.mappedTotal());
-    try testing.expect(mapped > 0);
-
-    // Each side's own bytes are the reference: the Cooler's before the model on MLX loads, the other's beside it.
-    var want_own = blk: {
-        const turn = mlx.engine.turnTo(true);
-        defer turn.end();
-        break :blk try shortPrefillBytes(a, &cooler.xfm, cooler.prompt(&ids_own), 16, 8, 2);
-    };
-    defer want_own.deinit(a);
-    // The Cooler's first request, as served: its end leaves free buffers in the pool the other model's hooks must leave alone.
-    {
-        const caps = ServedCaps.install();
-        defer caps.restore();
-        try runRequest(&cooler, &tok, cooler.prompt(&ids_run)[0..40], .{ .temperature = 0.0 }, .{}, 6, null, null);
-        dsv41_borrow.endRequestMlx(&cooler.config);
-    }
-    dsv41_borrow.pool_ram_cap = 8 << 30;
-    {
-        var first = try shortPrefillBytes(a, &cooler.xfm, cooler.prompt(&ids_own), 16, 8, 2);
-        first.deinit(a);
-        dsv41_borrow.endRequestMlx(&cooler.config);
-    }
-    const free_before = mlx.engine.poolFree();
-    try testing.expect(free_before > 0);
-
-    // Phase turn and wired limit: a model on MLX loads, runs and ends its request inside its own turn, and that turn's
-    // wired limit is the working set less the mappings the engine wraps.
-    var on_mlx: EngineFixture = undefined;
-    var mlx_up = false;
-    defer {
-        if (mlx_up) {
-            const turn = mlx.engine.turnTo(false);
-            defer turn.end();
-            on_mlx.deinit();
-        }
-    }
-    var want_mlx: std.ArrayList(u8) = .empty;
-    defer want_mlx.deinit(a);
-    {
-        const job = LoadJob.begin(false);
-        defer job.end();
-        try testing.expect(!mlx.engine.active);
-        try on_mlx.openMlx(dir);
-        mlx_up = true;
-        try testing.expect(!mlx.engine.active);
-        try testing.expect(!mlx.engine.isStream(on_mlx.xfm.s));
-        // Read by setting it: the call hands back the limit it replaces, which then goes back.
-        var now: usize = 0;
-        try mlx.check(mlx.mlx_set_wired_limit(&now, alone));
-        var unused: usize = 0;
-        try mlx.check(mlx.mlx_set_wired_limit(&unused, now));
-        try testing.expectEqual(max_rec - mapped, now);
-        // MLX's allocator answers for itself while its model works: a model's weights are in it.
-        var held_by_mlx: usize = 0;
-        try mlx.check(mlx.mlx_get_active_memory(&held_by_mlx));
-        try testing.expect(held_by_mlx > 0);
-        var ids: [24]u32 = undefined;
-        want_mlx = try shortPrefillBytes(a, &on_mlx.xfm, on_mlx.prompt(&ids), 16, 8, 2);
-        dsv41_borrow.endRequestMlx(&on_mlx.config);
-    }
-    // Back in the Cooler's turn: its scope holds, its pool is as it left it, and its forwards ask MLX nothing.
-    try testing.expect(mlx.engine.active and mlx.engine.holding());
-    try testing.expect(mlx.engine.poolFree() >= free_before);
-    {
-        const turn = mlx.engine.turnTo(true);
-        defer turn.end();
-        var census = try Census.begin();
-        errdefer census.names.deinit(a);
-        var got = try shortPrefillBytes(a, &cooler.xfm, cooler.prompt(&ids_own), 16, 8, 2);
-        defer got.deinit(a);
-        try testing.expectEqual(Asked{ .calls = 0, .ops = 0 }, try census.end("the Cooler's forwards after another model's turn"));
-    }
-    mlx.engine.budget(std.math.maxInt(u64)) catch {};
-    dsv41_borrow.pool_ram_cap = ram_cap;
-
-    // Phase own bytes: the configs the model on MLX launched are in the caches both share, and the Cooler's request drops some.
-    {
-        const turn = mlx.engine.turnTo(true);
-        defer turn.end();
-        var census = try Census.begin();
-        errdefer census.names.deinit(a);
-        var got = try shortPrefillBytes(a, &cooler.xfm, cooler.prompt(&ids_own), 16, 8, 2);
-        defer got.deinit(a);
-        try testing.expectEqualSlices(u8, want_own.items, got.items);
-        try testing.expectEqual(Asked{ .calls = 0, .ops = 0 }, try census.end("the Cooler's request beside a model on MLX"));
-    }
-
-    // Phase pool room: after the other model's request and its end, a serial request and a DSpark one each have the
-    // engine's room (any kind fails on a budget another model's request end lowered).
-    {
-        const caps = ServedCaps.install();
-        defer caps.restore();
-        const greedy: SamplingParams = .{ .temperature = 0.0 };
-        const Variant = struct { sampling: SamplingParams, opts: Generator.InitOptions };
-        const variants = [_]Variant{
-            .{ .sampling = greedy, .opts = .{} },
-            .{ .sampling = greedy, .opts = .{ .drafter_enabled = true } },
-        };
-        for (variants) |v| {
-            {
-                // The other model's request and its end, in its own turn as the scheduler runs them.
-                const turn = mlx.engine.turnTo(false);
-                defer turn.end();
-                var ids: [24]u32 = undefined;
-                var bytes = try shortPrefillBytes(a, &on_mlx.xfm, on_mlx.prompt(&ids), 16, 8, 2);
-                bytes.deinit(a);
-                dsv41_borrow.endRequestMlx(&on_mlx.config);
-            }
-            const turn = mlx.engine.turnTo(true);
-            defer turn.end();
-            try runRequest(&cooler, &tok, cooler.prompt(&ids_run)[0..40], v.sampling, v.opts, 6, null, null);
-            dsv41_borrow.endRequestMlx(&cooler.config);
-            try testing.expect(!mlx.errorPending());
-        }
-    }
-
-    // Phase idle flush: the Cooler's live restore points reach the SSD tier at an idle flush, the model on MLX having
-    // served in between or not.
-    {
-        const caps = ServedCaps.install();
-        defer caps.restore();
-        const m = cooler.model();
-        const prompt = cooler.prompt(&ids_tier);
-        const point = 512;
-        for ([_]bool{ false, true }) |other_served| {
-            var tmp = testing.tmpDir(.{ .iterate = true });
-            defer tmp.cleanup();
-            var path_buf: [512]u8 = undefined;
-            const base = path_buf[0..try tmp.dir.realPath(io, &path_buf)];
-            var hc = try coolerTier(&cooler, base);
-            defer hc.deinit();
-            {
-                // The Cooler's request: a prefill to the point, which it keeps live, then its end.
-                const turn = mlx.engine.turnTo(true);
-                defer turn.end();
-                try cooler.xfm.resetCache();
-                var ctx = cooler.xfm.defaultCtx();
-                _ = dsv41_borrow.enterForward(point, point, &cooler.config, &cooler.config.dsv41.?, ServedCaps.ops);
-                _ = mlx.mlx_array_free(try forwardIds(&cooler.xfm, &ctx, prompt[0..point]));
-                ctx.cache.step = point;
-                var cp = try dsv41_prefix.capture(a, m, point);
-                defer cp.deinit(a);
-                try dsv41_prefix.liveOf(&hc).keep(a, m, &cp, null);
-                try testing.expect(try dsv41_prefix.publishLiveDsv41(&hc, m, prompt[0..point], false, .{}, ctx.cache.config));
-                dsv41_borrow.endRequestMlx(&cooler.config);
-            }
-            if (other_served) {
-                const turn = mlx.engine.turnTo(false);
-                defer turn.end();
-                var ids: [24]u32 = undefined;
-                var bytes = try shortPrefillBytes(a, &on_mlx.xfm, on_mlx.prompt(&ids), 16, 8, 2);
-                bytes.deinit(a);
-                dsv41_borrow.endRequestMlx(&on_mlx.config);
-            }
-            const turn = mlx.engine.turnTo(true);
-            defer turn.end();
-            dsv41_prefix.flushLiveDsv41(&hc, m, "idle");
-            hc.disk.?.drainWriter();
-            try testing.expect(!mlx.errorPending());
-            try testing.expectEqual(@as(usize, 1), hc.disk.?.entryCount());
-            try testing.expect(!dsv41_prefix.liveOf(&hc).unflushed(&hc.disk.?));
-            try runRequest(&cooler, &tok, prompt[0..40], .{ .temperature = 0.0 }, .{}, 4, null, null);
-        }
-    }
-
-    // Phase the model on MLX's unload: inside its own turn, the Cooler's hold is as it was after, its pool keeps its
-    // free buffers and its forwards ask MLX nothing.
-    dsv41_borrow.pool_ram_cap = 8 << 30;
-    const free_pre = mlx.engine.poolFree();
-    {
-        const turn = mlx.engine.turnTo(false);
-        defer turn.end();
-        dsv41_borrow.endRequestMlx(&on_mlx.config);
-        dsv41_borrow.unloadModelMlx(&on_mlx.config);
-        on_mlx.deinit();
-        mlx_up = false;
-    }
-    try testing.expect(mlx.engine.active and mlx.engine.holding());
-    try testing.expect(mlx.engine.poolFree() >= free_pre);
-    {
-        const turn = mlx.engine.turnTo(true);
-        defer turn.end();
-        var census = try Census.begin();
-        errdefer census.names.deinit(a);
-        var got = try shortPrefillBytes(a, &cooler.xfm, cooler.prompt(&ids_own), 16, 8, 2);
-        defer got.deinit(a);
-        try testing.expectEqual(Asked{ .calls = 0, .ops = 0 }, try census.end("the Cooler's forwards after the other model's unload"));
-    }
-    mlx.engine.budget(std.math.maxInt(u64)) catch {};
-    dsv41_borrow.pool_ram_cap = ram_cap;
-
-    // Phase the Cooler's unload: it leaves the model on MLX (a load of its own beside it, as the unload above ended the
-    // first) serving its own bytes.
-    {
-        const job = LoadJob.begin(false);
-        defer job.end();
-        try on_mlx.openMlx(dir);
-        mlx_up = true;
-    }
-    {
-        const job = LoadJob.begin(true);
-        defer job.end();
-        cooler.deinit();
-        cooler_up = false;
-        dsv41_borrow.unloadModelMlx(&kept);
-    }
-    try testing.expect(!mlx.engine.holding() and !mlx.engine.active and !mlx.engine.mlx_at_rest.on.load(.acquire));
-    {
-        var ids: [24]u32 = undefined;
-        var got = try shortPrefillBytes(a, &on_mlx.xfm, on_mlx.prompt(&ids), 16, 8, 2);
-        defer got.deinit(a);
-        try testing.expectEqualSlices(u8, want_mlx.items, got.items);
-    }
-    const job = LoadJob.begin(false);
-    defer job.end();
-    dsv41_borrow.unloadModelMlx(&on_mlx.config);
-    on_mlx.deinit();
-    mlx_up = false;
-}
-
 test "dsv41 engine: a Cooler load that fails beside a resident Cooler model leaves that model's scope and seal as they were (DSV41_STQ_TINY)" {
     try mlx.requireGpu();
     const dir = std.mem.span(std.c.getenv("DSV41_STQ_TINY") orelse return error.SkipZigTest);
-    const was_enabled = mlx.engine.enabled;
-    mlx.engine.enabled = true;
-    defer test_support.restoreEngine(was_enabled);
     defer mlx.engine.budget(std.math.maxInt(u64)) catch {};
     var fx: EngineFixture = undefined;
     try fx.open(dir);
@@ -2487,9 +2100,6 @@ test "dsv41 engine: a NAX GEMM kernel that cannot be proven on the engine is the
     try mlx.requireGpu();
     const exl3 = @import("sushi_exl3");
     if (!mlx.engine.matrixUnits() or !exl3.kernels.gemmNaxOn()) return error.SkipZigTest;
-    const was_enabled = mlx.engine.enabled;
-    mlx.engine.enabled = true;
-    defer test_support.restoreEngine(was_enabled);
     const s = mlx.engine.stream();
     const host = mlx.engine.enter(s);
     defer host.end();
@@ -2557,7 +2167,7 @@ test "dsv41 engine: an image warm and an image prompt whose routes read experts 
     // A cache this small misses at every forward, so each route fills slabs before its kernels read them.
     const small = 3 * 8 * (256 * 128 * 3 * 64 / 128);
     var fx: EngineFixture = undefined;
-    try fx.openSized(dir, null, small);
+    try fx.openSized(dir, small);
     defer fx.deinit();
     var image = try ImageStandIn.give(a, &fx);
     defer image.drop();
@@ -2576,14 +2186,10 @@ test "dsv41 engine: the load's warm runs every engine forward, decode-width and 
     const a = std.heap.smp_allocator;
     const io = std.Io.Threaded.global_single_threaded.io();
     const dir = std.mem.span(std.c.getenv("DSV41_STQ_TINY") orelse return error.SkipZigTest);
-    const was = mlx.engine.enabled;
-    mlx.engine.enabled = true;
-    defer test_support.restoreEngine(was);
     var config = try model_parse.parseConfig(io, a, dir);
     config.expert_streaming = true;
     config.expert_cache_bytes = 3 * 8 * (256 * 128 * 3 * 64 / 128);
     config.expert_source_dir = try a.dupe(u8, dir);
-    config.cooler.for_test = true;
     var weights = try model_weights.loadWeightsForConfig(io, a, dir, &config, false);
     defer weights.deinit();
     // The Cooler load holds the engine's scope until it is freed: the tests after this one need it gone.
@@ -2591,7 +2197,6 @@ test "dsv41 engine: the load's warm runs every engine forward, decode-width and 
     defer xfm.deinit();
     const m = dsv41_state.modelOf(&xfm).?;
     const stq = dsv41_state.stqExpertsOf(&xfm);
-    try testing.expect(m.onEngine());
     defer {
         dsv41_borrow.warm_budget = false;
         dsv41_borrow.warm_budget_override = null;
@@ -2701,116 +2306,17 @@ test "dsv41 prefetch: --ssd-prefetch 0 and the default create no prefetch machin
     try testing.expect(!try prefetchAt(dir, 108, .auto, 64 << 20));
 }
 
-test "dsv41 engine: a restore point the MLX route wrote to the SSD tier restores on a Cooler load as its own cold state (DSV41_STQ_TINY)" {
-    try mlx.requireGpu();
-    const dir = std.mem.span(std.c.getenv("DSV41_STQ_TINY") orelse return error.SkipZigTest);
-    const a = testing.allocator;
-    const io = testing.io;
-    var buf: [600]u32 = undefined;
-    const point = 512;
-    var tmp = testing.tmpDir(.{ .iterate = true });
-    defer tmp.cleanup();
-    var path_buf: [512]u8 = undefined;
-    const base = path_buf[0..try tmp.dir.realPath(io, &path_buf)];
-    var mlx_state: std.ArrayList(u8) = .empty;
-    defer mlx_state.deinit(a);
-    {
-        var fx: EngineFixture = undefined;
-        try fx.openMlx(dir);
-        defer fx.deinit();
-        const prompt = fx.prompt(&buf);
-        var hc = try coolerTier(&fx, base);
-        defer hc.deinit();
-        try fx.xfm.resetCache();
-        // The host shell has no KV entries. MLX writes row markers into a request slot.
-        var slot = try trunk_mod.KVCache.initWithConfig(a, fx.model().cfg.layers, fx.xfm.cache.config);
-        defer slot.deinit();
-        var ctx = fx.xfm.defaultCtx();
-        ctx.cache = &slot;
-        _ = mlx.mlx_array_free(try forwardIds(&fx.xfm, &ctx, prompt[0..point]));
-        mlx_state = try stateBytes(a, fx.model(), point);
-        ctx.cache.step = point;
-        const cps = try a.alloc(trunk_mod.SSMCheckpoint, 1);
-        cps[0] = (try dsv41_prefix.captureCheckpoint(a, &fx.xfm, &ctx, point, true)).?;
-        dsv41_prefix.writeThroughDsv41(&hc, fx.model(), ctx.cache, prompt[0..point], false, .{}, cps, .chunk);
-        try dsv41_prefix.markRows(ctx.cache, @import("dsv41_model.zig").stateStream(fx.model()));
-        _ = try hc.commitWithState(ctx.cache, prompt[0..point], false, 0, cps, null, null);
-        hc.flushPendingDisk(fx.xfm.s);
-        hc.disk.?.drainWriter();
-        try testing.expectEqual(@as(u64, 0), hc.disk.?.writeErrors());
-    }
-    var fx: EngineFixture = undefined;
-    try fx.open(dir);
-    defer fx.deinit();
-    const prompt = fx.prompt(&buf);
-    try fx.xfm.resetCache();
-    var ctx = fx.xfm.defaultCtx();
-    _ = mlx.mlx_array_free(try forwardIds(&fx.xfm, &ctx, prompt[0..point]));
-    var want = try stateBytes(a, fx.model(), point);
-    defer want.deinit(a);
-    var hc = try coolerTier(&fx, base);
-    defer hc.deinit();
-    try fx.xfm.resetCache();
-    const cold = fx.xfm.defaultCtx();
-    var moe: usize = 0;
-    const res = try dsv41_prefix.lookupAndRestoreDsv41(&hc, cold.cache, &moe, fx.model(), fx.xfm.s, prompt, false, 0, null, &.{}, null, false);
-    try testing.expectEqual(@as(usize, point), res.matched);
-    var got = try stateBytes(a, fx.model(), point);
-    defer got.deinit(a);
-    // 1. Cross-route SSD roundtrip (MLX write -> Cooler restore) is bit-exact over every state array.
-    try testing.expectEqualSlices(u8, mlx_state.items, got.items);
-    // CED replays the last window on different HC reductions. FP8-rounded KV and downstream
-    // DSpark rings can differ across cold forwards. The serialized bytes above must still match.
-    try testing.expectEqual(want.items.len, got.items.len);
-    var cp = try dsv41_prefix.capture(a, fx.model(), point);
-    defer cp.deinit(a);
-    const backbone_layers = fx.model().cfg.layers * 4;
-    const decoder_start = 4 * (fx.model().ced_split orelse fx.model().cfg.layers);
-    var off: usize = 0;
-    for (cp.layers, 0..) |l, li| for ([_]mlx.mlx_array{ l.conv_state, l.ssm_state }, 0..) |x, field| {
-        if (x.ctx == null) continue;
-        const n = mlx.mlx_array_size(x) * mlx.mlx_array_itemsize(x);
-        errdefer std.debug.print("cold checkpoint layer {d} field {d} offset {d}\n", .{ li, field, off });
-        const decoder_win = li >= decoder_start and li < backbone_layers and li % 4 == 0 and field == 0;
-        if ((decoder_win or li >= backbone_layers) and mlx.mlx_array_dtype(x) == .bfloat16) {
-            const count = n / 2;
-            var max_abs: f32 = 0;
-            var dot: f64 = 0;
-            var nw: f64 = 0;
-            var ng: f64 = 0;
-            for (0..count) |j| {
-                const wb: u32 = @as(u32, std.mem.readInt(u16, want.items[off + j * 2 ..][0..2], .little)) << 16;
-                const gb: u32 = @as(u32, std.mem.readInt(u16, got.items[off + j * 2 ..][0..2], .little)) << 16;
-                const wf: f32 = @bitCast(wb);
-                const gf: f32 = @bitCast(gb);
-                max_abs = @max(max_abs, @abs(wf - gf));
-                dot += @as(f64, wf) * @as(f64, gf);
-                nw += @as(f64, wf) * @as(f64, wf);
-                ng += @as(f64, gf) * @as(f64, gf);
-            }
-            const cos = dot / @sqrt(nw * ng);
-            errdefer std.debug.print("ring max abs {d} cosine {d}\n", .{ max_abs, cos });
-            try testing.expect(max_abs <= 0.125 and cos >= 0.9999);
-        } else {
-            try testing.expectEqualSlices(u8, want.items[off .. off + n], got.items[off .. off + n]);
-        }
-        off += n;
-    };
-    try testing.expectEqual(want.items.len, off);
-}
-
 test "dsv41 engine: a Cooler load of the release's layout builds the DSpark expert banks in owned memory, out of the forward pool (DSV41_TINY)" {
     try mlx.requireGpu();
     const dir = std.mem.span(std.c.getenv("DSV41_TINY") orelse return error.SkipZigTest);
     // The release's banks are gigabytes; the fixture's are under the import floor, which the test lowers.
-    const min = model_mod.import_min_bytes;
-    model_mod.import_min_bytes = 1;
-    defer model_mod.import_min_bytes = min;
+    const min = model_mod.shared().import_min_bytes;
+    model_mod.shared().import_min_bytes = 1;
+    defer model_mod.shared().import_min_bytes = min;
     var fx: EngineFixture = undefined;
     try fx.open(dir);
     defer fx.deinit();
     const m = fx.model();
-    try testing.expect(m.onEngine());
     for (m.dspark.?.banks) |set| inline for (.{ set.gate, set.up, set.down }) |bank| {
         inline for (.{ bank.w, bank.s }) |arr| {
             try testing.expect(mlx.engine.isOurs(arr));
@@ -2819,39 +2325,36 @@ test "dsv41 engine: a Cooler load of the release's layout builds the DSpark expe
     };
 }
 
-test "dsv41 engine: the trunk bill is what the release layout's load holds, on Sushi Cooler and on MLX (DSV41_TINY)" {
+test "dsv41 engine: the trunk bill is what the release layout's load holds on Sushi Cooler (DSV41_TINY)" {
     try mlx.requireGpu();
     const dir = std.mem.span(std.c.getenv("DSV41_TINY") orelse return error.SkipZigTest);
     const io = std.Io.Threaded.global_single_threaded.io();
     const a = testing.allocator;
-    for ([_]?@import("../arch/config.zig").CoolerAsk{ null, .flag }) |ask| {
-        const owned0 = model_mod.owned_bytes.load(.monotonic);
-        var fx: EngineFixture = undefined;
-        try fx.prepare(dir, ask, 64 << 20);
-        fx.config.stream_mtp_head = false;
-        try fx.load(dir);
-        defer fx.deinit();
-        const m = fx.model();
-        try testing.expect(m.dspark == null);
-        try testing.expectEqual(ask == null, m.onEngine());
-        // Mapped weights are their regions; every other array its bytes, once per buffer.
-        var seen: std.AutoHashMapUnmanaged(usize, u64) = .empty;
-        defer seen.deinit(a);
-        for (m.owned.items) |arr| {
-            if (arr.ctx == null) continue;
-            try mlx.check(mlx.mlx_array_eval(arr));
-            const p: [*]const u8 = if (mlx.engine.isOurs(arr)) mlx.engine.storePointer(arr) else mlx.mlx_array_data_uint8(arr) orelse continue;
-            if (model_weights.ownsPointer(p)) continue;
-            if (arr.ctx == m.rope_plain.freqs.ctx or arr.ctx == m.rope_yarn.freqs.ctx) continue;
-            const gop = try seen.getOrPut(a, @intFromPtr(p));
-            const n = mlx.mlx_array_size(arr) * mlx.mlx_array_itemsize(arr);
-            if (!gop.found_existing or gop.value_ptr.* < n) gop.value_ptr.* = n;
-        }
-        var held: u64 = model_mod.owned_bytes.load(.monotonic) - owned0;
-        var it = seen.valueIterator();
-        while (it.next()) |v| held += v.*;
-        try testing.expectEqual(try @import("dsv41_source.zig").residentBytes(io, a, dir, m.onEngine()), held);
+    const owned0 = model_mod.shared().owned_bytes.load(.monotonic);
+    var fx: EngineFixture = undefined;
+    try fx.prepare(dir, 64 << 20);
+    fx.config.stream_mtp_head = false;
+    try fx.load(dir);
+    defer fx.deinit();
+    const m = fx.model();
+    try testing.expect(m.dspark == null);
+    // Mapped weights are their regions; every other array its bytes, once per buffer.
+    var seen: std.AutoHashMapUnmanaged(usize, u64) = .empty;
+    defer seen.deinit(a);
+    for (m.owned.items) |arr| {
+        if (arr.ctx == null) continue;
+        try mlx.check(mlx.mlx_array_eval(arr));
+        const p: [*]const u8 = if (mlx.engine.isOurs(arr)) mlx.engine.storePointer(arr) else mlx.mlx_array_data_uint8(arr) orelse continue;
+        if (model_weights.ownsPointer(p)) continue;
+        if (arr.ctx == m.rope_plain.freqs.ctx or arr.ctx == m.rope_yarn.freqs.ctx) continue;
+        const gop = try seen.getOrPut(a, @intFromPtr(p));
+        const n = mlx.mlx_array_size(arr) * mlx.mlx_array_itemsize(arr);
+        if (!gop.found_existing or gop.value_ptr.* < n) gop.value_ptr.* = n;
     }
+    var held: u64 = model_mod.shared().owned_bytes.load(.monotonic) - owned0;
+    var it = seen.valueIterator();
+    while (it.next()) |v| held += v.*;
+    try testing.expectEqual(try @import("dsv41_source.zig").residentBytes(io, a, dir), held);
 }
 
 test "dsv41 engine: two Cooler loads in one process each find their own engine budget at their turn: one with no cap yet starts its first request under no cap the other installed and says the other's tokens, and each finds its own cap whatever the other installed (DSV41_STQ_TINY)" {
@@ -2901,41 +2404,22 @@ test "dsv41 engine: two Cooler loads in one process each find their own engine b
     }
 }
 
-test "dsv41 engine: a fully resident load the user put on MLX keeps one request at a time, by name (DSV41_STQ_TINY)" {
-    try mlx.requireGpu();
-    const dir = std.mem.span(std.c.getenv("DSV41_STQ_TINY") orelse return error.SkipZigTest);
-    const sched = @import("../arch/sched.zig");
-    const dsv41_sched = @import("dsv41_sched.zig");
-    var fx: EngineFixture = undefined;
-    try fx.prepare(dir, .flag, 64 << 20);
-    fx.config.expert_resident = true;
-    const rows = dsv41_sched.coolerRows(&fx.config);
-    try testing.expectEqual(@as(usize, 1), rows.rows);
-    try testing.expect(std.mem.indexOf(u8, rows.why.?, "MLX") != null);
-    try testing.expect(!sched.batches(&fx.config));
-    try testing.expectEqual(@as(u64, 0), @import("../billing/legacy_mlx.zig").admissionCommitBytes(&fx.config, 64, 8, 16, 2048, .{}));
-    try fx.load(dir);
-    defer fx.deinit();
-    try testing.expect(!fx.model().serves_rows);
-    try testing.expect(fx.xfm.ownsModuleDecodeState());
-}
-
 test "dsv41 serving: a load hands the wide arms it serves to the config the caller bills from, where its probe differs from the parse's guess (DSV41_TINY)" {
     try mlx.requireGpu();
     const dir = std.mem.span(std.c.getenv("DSV41_TINY") orelse return error.SkipZigTest);
     const kernels = @import("dsv41_kernels.zig");
     // The parse guesses the expand arm from the GPU class; the load serves what its probe says, here the other arm.
     const probed = !@import("sushi_exl3").kernels.gemmNaxOn();
-    kernels.hc_expand_probe_override = probed;
-    defer kernels.hc_expand_probe_override = null;
+    kernels.shared().hc_expand_probe_override = probed;
+    defer kernels.shared().hc_expand_probe_override = null;
     var fx: EngineFixture = undefined;
     try fx.open(dir);
     defer fx.deinit();
     const served = fx.model().cfg.wide_arms.?;
-    errdefer std.debug.print("served {any}, trunk's config {any}, caller's config {any}\n", .{ served, fx.xfm.config.dsv41.?.wide_arms, fx.config.dsv41.?.wide_arms });
+    errdefer std.debug.print("served {any}, trunk's config {any}, caller's config {any}\n", .{ served, dsv41_config.ofPtr(&fx.xfm.config).?.wide_arms, dsv41_config.ofPtr(&fx.config).?.wide_arms });
     try testing.expectEqual(dsv41_config.WideArms.of(true, probed), served);
-    try testing.expectEqual(served, fx.xfm.config.dsv41.?.wide_arms.?);
-    try testing.expectEqual(served, fx.config.dsv41.?.wide_arms.?);
+    try testing.expectEqual(served, dsv41_config.ofPtr(&fx.xfm.config).?.wide_arms.?);
+    try testing.expectEqual(served, dsv41_config.ofPtr(&fx.config).?.wide_arms.?);
 }
 
 test "dsv41 engine: a streamed expert cache with working-set headroom unlocks joined decode with bit-for-bit solo parity while a tight cache refuses rows (DSV41_STQ_TINY)" {
@@ -2949,7 +2433,7 @@ test "dsv41 engine: a streamed expert cache with working-set headroom unlocks jo
     // caches with multi-row headroom (`streamedRowsCap > 1`) join rows and reproduce solo decode bit-for-bit across live SSD fills.
     const streamed = 3 * 10 * (256 * 128 * 3 * 64 / 128);
     var fx: EngineFixture = undefined;
-    try fx.prepare(dir, null, streamed);
+    try fx.prepare(dir, streamed);
     fx.config.expert_resident = false;
     try fx.load(dir);
     defer fx.deinit();
@@ -3031,20 +2515,19 @@ test "dsv41 engine: STQ load without drafter, joined rows, NAX GEMM, sampled DSp
     // 1. No drafter runs BEFORE any DSpark pipeline enters the process cache.
     {
         var fx: EngineFixture = undefined;
-        try fx.prepare(dir, null, 64 << 20);
+        try fx.prepare(dir, 64 << 20);
         fx.config.test_skip_warm = false;
         fx.config.stream_mtp_head = false;
         try fx.load(dir);
         defer fx.deinit();
         const m = fx.model();
-        try testing.expect(m.onEngine() and m.dspark == null);
+        try testing.expect(m.dspark == null);
         try dsv41_warm.warmKernels(m);
         mlx.engine.seal(true);
         defer mlx.engine.seal(false);
         var buf: [48]u32 = undefined;
         const prompt = fx.prompt(&buf);
         const late = mlx.engine.latePipelines();
-        const keys = mlx.kernel_keys.trackForTest();
         for (1..17) |k| {
             try fx.xfm.resetCache();
             var ctx = fx.xfm.defaultCtx();
@@ -3070,13 +2553,12 @@ test "dsv41 engine: STQ load without drafter, joined rows, NAX GEMM, sampled DSp
             try mlx.check(mlx.mlx_array_eval(lg));
         };
         try testing.expectEqual(late, mlx.engine.latePipelines());
-        try testing.expectEqual(keys, mlx.kernel_keys.count());
     }
 
     // 2. Joined rows, first with DSpark off then on (`warmKernels` runs once per mode with `serves_rows`).
     for ([_]bool{ false, true }) |dspark| {
         var fx: EngineFixture = undefined;
-        try fx.prepare(dir, null, 64 << 20);
+        try fx.prepare(dir, 64 << 20);
         fx.config.stream_mtp_head = dspark;
         fx.config.overrides.mtp = dspark;
         fx.config.expert_resident = true;
@@ -3133,7 +2615,7 @@ test "dsv41 engine: STQ load without drafter, joined rows, NAX GEMM, sampled DSp
     // 3. Single warmed STQ fixture: NAX GEMM, sampled DSpark, image splice, and wide window DSpark fills.
     {
         var fx: EngineFixture = undefined;
-        try fx.prepare(dir, null, 64 << 20);
+        try fx.prepare(dir, 64 << 20);
         fx.config.test_skip_warm = false;
         try fx.load(dir);
         defer fx.deinit();
@@ -3144,7 +2626,7 @@ test "dsv41 engine: STQ load without drafter, joined rows, NAX GEMM, sampled DSp
         const xfm = &fx.xfm;
         const m = fx.model();
         try testing.expect(!@import("sushi_exl3").kernels.gemm_nax_failed);
-        try testing.expect(m.onEngine() and m.dspark != null);
+        try testing.expect(m.dspark != null);
         var phase: []const u8 = "the load";
         errdefer std.debug.print("failed at: {s}\n", .{phase});
         var buf: [48]u32 = undefined;
@@ -3152,7 +2634,6 @@ test "dsv41 engine: STQ load without drafter, joined rows, NAX GEMM, sampled DSp
         var late = mlx.engine.latePipelines();
 
         phase = "a forward of every width from 1 to 16 and a DSpark round";
-        const keys = mlx.kernel_keys.trackForTest();
         for (1..17) |k| {
             try xfm.resetCache();
             var ctx = xfm.defaultCtx();
@@ -3170,7 +2651,6 @@ test "dsv41 engine: STQ load without drafter, joined rows, NAX GEMM, sampled DSp
             try dsv41_serving.dsv41FinishImpl(xfm, &ctx, 0);
         }
         try testing.expectEqual(late, mlx.engine.latePipelines());
-        try testing.expectEqual(keys, mlx.kernel_keys.count());
 
         phase = "a round whose rows take two attention split counts";
         {
@@ -3377,9 +2857,6 @@ test "dsv41 engine: STQ load without drafter, joined rows, NAX GEMM, sampled DSp
 
     // 4. Streamed union cache at wide chunk widths up to 256 (warmed once at 256).
     {
-        const was = mlx.engine.enabled;
-        mlx.engine.enabled = true;
-        defer test_support.restoreEngine(was);
         var fx_w = try dsv41_model_test.loadFixture(dir, "fixture_noqat.safetensors");
         defer fx_w.deinit();
         var sc = @import("dsv41_scope.zig").Scope.plain(a, mlx.gpuStream());
@@ -3391,14 +2868,12 @@ test "dsv41 engine: STQ load without drafter, joined rows, NAX GEMM, sampled DSp
         config.expert_streaming = true;
         config.expert_cache_bytes = 3 * 8 * (256 * 128 * 3 * 64 / 128);
         config.expert_source_dir = try a.dupe(u8, dir);
-        config.cooler.for_test = true;
         config.test_skip_warm = true;
         var weights = try model_weights.loadWeightsForConfig(io, a, dir, &config, false);
         defer weights.deinit();
         var xfm = try Trunk.init(io, a, config, &weights);
         defer xfm.deinit();
         const m = dsv41_state.modelOf(&xfm).?;
-        try testing.expect(m.onEngine());
         try dsv41_serving.warmAllAt(&xfm, m, dsv41_state.stqExpertsOf(&xfm), .all, 256);
         mlx.engine.seal(true);
         defer mlx.engine.seal(false);
@@ -3422,20 +2897,19 @@ test "dsv41 engine: the release's layout (FP8 trunk, MXFP4 experts) on Sushi Coo
     // No drafter first, before DSpark warms pipelines on this layout.
     {
         var fx: EngineFixture = undefined;
-        try fx.prepare(dir, null, 64 << 20);
+        try fx.prepare(dir, 64 << 20);
         fx.config.test_skip_warm = false;
         fx.config.stream_mtp_head = false;
         try fx.load(dir);
         defer fx.deinit();
         const m = fx.model();
-        try testing.expect(m.onEngine() and m.dspark == null);
+        try testing.expect(m.dspark == null);
         try dsv41_warm.warmKernels(m);
         mlx.engine.seal(true);
         defer mlx.engine.seal(false);
         var buf: [48]u32 = undefined;
         const prompt = fx.prompt(&buf);
         const late = mlx.engine.latePipelines();
-        const keys = mlx.kernel_keys.trackForTest();
         for (1..17) |k| {
             try fx.xfm.resetCache();
             var ctx = fx.xfm.defaultCtx();
@@ -3461,7 +2935,6 @@ test "dsv41 engine: the release's layout (FP8 trunk, MXFP4 experts) on Sushi Coo
             try mlx.check(mlx.mlx_array_eval(lg));
         };
         try testing.expectEqual(late, mlx.engine.latePipelines());
-        try testing.expectEqual(keys, mlx.kernel_keys.count());
     }
 
     // Streamed DSpark on the release layout asks MLX nothing and compiles nothing after warm.
@@ -3474,14 +2947,13 @@ test "dsv41 engine: the release's layout (FP8 trunk, MXFP4 experts) on Sushi Coo
         };
         var buf: [48]u32 = undefined;
         var fx: EngineFixture = undefined;
-        try fx.prepare(dir, null, small);
+        try fx.prepare(dir, small);
         fx.config.test_skip_warm = false;
         try fx.load(dir);
         defer fx.deinit();
         fx.xfm.config.static_prefill_chunk = 64;
         try @import("arch.zig").warmup(&fx.xfm);
         fx.xfm.config.static_prefill_chunk = 0;
-        try testing.expect(fx.model().onEngine());
         const ops = mlx.engine.mlx_ops;
         const made = mlx.engine.pipelinesMade().count;
         var got = try shortPrefillBytes(a, &fx.xfm, fx.prompt(&buf), 30, 4, 2);
@@ -3498,11 +2970,7 @@ test "dsv41 engine: the release's layout (FP8 trunk, MXFP4 experts) on Sushi Coo
 const HeldFixtures = struct {
     stq: ?*EngineFixture = null,
     tiny: ?*EngineFixture = null,
-    stq_mlx: ?*EngineFixture = null,
-    tiny_mlx: ?*EngineFixture = null,
     stq_warmed: bool = false,
-    was_enabled: bool = false,
-    enabled_saved: bool = false,
 
     var current: HeldFixtures = .{};
 
@@ -3528,22 +2996,6 @@ const HeldFixtures = struct {
                 left = true;
             };
         }
-        if (current.stq_mlx) |fx| {
-            const turn = mlx.engine.turnTo(false);
-            defer turn.end();
-            fx.xfm.resetCache() catch |e| {
-                w.print("resetCache on held STQ MLX fixture failed: {s}", .{@errorName(e)}) catch {};
-                left = true;
-            };
-        }
-        if (current.tiny_mlx) |fx| {
-            const turn = mlx.engine.turnTo(false);
-            defer turn.end();
-            fx.xfm.resetCache() catch |e| {
-                w.print("resetCache on held TINY MLX fixture failed: {s}", .{@errorName(e)}) catch {};
-                left = true;
-            };
-        }
         mlx.engine.close();
         mlx.engine.seal(false);
         return left;
@@ -3551,26 +3003,6 @@ const HeldFixtures = struct {
 
     fn close(w: *std.Io.Writer) bool {
         const gpa = std.heap.smp_allocator;
-        if (current.tiny_mlx) |fx| {
-            const turn = mlx.engine.turnTo(false);
-            defer turn.end();
-            fx.xfm.deinit();
-            fx.weights.deinit();
-            fx.config.deinit(gpa);
-            gpa.free(fx.ids);
-            gpa.destroy(fx);
-            current.tiny_mlx = null;
-        }
-        if (current.stq_mlx) |fx| {
-            const turn = mlx.engine.turnTo(false);
-            defer turn.end();
-            fx.xfm.deinit();
-            fx.weights.deinit();
-            fx.config.deinit(gpa);
-            gpa.free(fx.ids);
-            gpa.destroy(fx);
-            current.stq_mlx = null;
-        }
         if (current.tiny) |fx| {
             fx.xfm.deinit();
             fx.weights.deinit();
@@ -3588,10 +3020,6 @@ const HeldFixtures = struct {
             current.stq = null;
         }
         current.stq_warmed = false;
-        if (current.enabled_saved) {
-            test_support.restoreEngine(current.was_enabled);
-            current.enabled_saved = false;
-        }
         mlx.engine.close();
         @import("../test_rest.zig").held = .{};
         const sheet = Sheet.now();
@@ -3612,17 +3040,15 @@ const HeldFixtures = struct {
         const test_rest = @import("../test_rest.zig");
         const count: u32 = @as(u32, @intFromBool(current.stq != null)) + @as(u32, @intFromBool(current.tiny != null));
         const ws: usize = @as(usize, @intFromBool(if (current.stq) |f| f.xfm.warm_skipped else false)) +
-            @as(usize, @intFromBool(if (current.tiny) |f| f.xfm.warm_skipped else false)) +
-            @as(usize, @intFromBool(if (current.stq_mlx) |f| f.xfm.warm_skipped else false)) +
-            @as(usize, @intFromBool(if (current.tiny_mlx) |f| f.xfm.warm_skipped else false));
+            @as(usize, @intFromBool(if (current.tiny) |f| f.xfm.warm_skipped else false));
         test_rest.held = .{ .holds = count, .warm_skipped = ws, .rest = rest, .close = close };
     }
 
     fn anyOpen() bool {
-        return current.stq != null or current.tiny != null or current.stq_mlx != null or current.tiny_mlx != null;
+        return current.stq != null or current.tiny != null;
     }
 
-    fn openSlotMlx(slot: *?*EngineFixture, dir: []const u8, cache_bytes: ?u64) !*EngineFixture {
+    fn openSlot(slot: *?*EngineFixture, dir: []const u8) !*EngineFixture {
         if (slot.*) |fx| return fx;
         const test_rest = @import("../test_rest.zig");
         if (!anyOpen()) {
@@ -3634,59 +3060,9 @@ const HeldFixtures = struct {
         }
         const gpa = std.heap.smp_allocator;
         const io = std.Io.Threaded.global_single_threaded.io();
-        const turn = mlx.engine.turnTo(false);
-        defer turn.end();
         const fx = try gpa.create(EngineFixture);
         errdefer gpa.destroy(fx);
         const ids = blk: {
-            var fxb = try dsv41_model_test.loadFixture(dir, "fixture_noqat.safetensors");
-            defer fxb.deinit();
-            var sc = @import("dsv41_scope.zig").Scope.plain(gpa, mlx.gpuStream());
-            defer sc.deinit();
-            const tmp_ids = try dsv41_model_test.tokens(&sc, &fxb);
-            defer testing.allocator.free(tmp_ids);
-            break :blk try gpa.dupe(u32, tmp_ids);
-        };
-        errdefer gpa.free(ids);
-        fx.ids = ids;
-        fx.config = try model_parse.parseConfig(io, gpa, dir);
-        errdefer fx.config.deinit(gpa);
-        fx.config.expert_streaming = true;
-        fx.config.stream_mtp_head = true;
-        fx.config.expert_cache_bytes = cache_bytes orelse (3 * fx.config.num_hidden_layers * try @import("dsv41_stream.zig").expertBytes(&fx.config.dsv41.?));
-        fx.config.expert_source_dir = try gpa.dupe(u8, dir);
-        fx.config.test_skip_warm = true;
-        fx.weights = try model_weights.loadWeightsForConfig(io, gpa, dir, &fx.config, false);
-        errdefer fx.weights.deinit();
-        fx.xfm = try Trunk.init(io, gpa, fx.config, &fx.weights);
-        fx.was_enabled = false;
-        slot.* = fx;
-        syncRest();
-        return fx;
-    }
-
-    fn openSlot(slot: *?*EngineFixture, dir: []const u8) !*EngineFixture {
-        if (slot.*) |fx| return fx;
-        const test_rest = @import("../test_rest.zig");
-        if (current.stq == null and current.tiny == null) {
-            if (!anyOpen()) {
-                if (test_rest.held.close) |prev_close| {
-                    var dummy: [0]u8 = .{};
-                    var dw = std.Io.Writer.fixed(&dummy);
-                    _ = prev_close(&dw);
-                }
-            }
-            current.was_enabled = mlx.engine.enabled;
-            current.enabled_saved = true;
-            mlx.engine.enabled = true;
-        }
-        const gpa = std.heap.smp_allocator;
-        const io = std.Io.Threaded.global_single_threaded.io();
-        const fx = try gpa.create(EngineFixture);
-        errdefer gpa.destroy(fx);
-        const ids = blk: {
-            const turn = mlx.engine.turnTo(false);
-            defer turn.end();
             var fxb = try dsv41_model_test.loadFixture(dir, "fixture_noqat.safetensors");
             defer fxb.deinit();
             var sc = @import("dsv41_scope.zig").Scope.plain(gpa, mlx.gpuStream());
@@ -3703,12 +3079,10 @@ const HeldFixtures = struct {
         fx.config.stream_mtp_head = true;
         fx.config.expert_cache_bytes = 64 << 20;
         fx.config.expert_source_dir = try gpa.dupe(u8, dir);
-        fx.config.cooler.for_test = true;
         fx.config.test_skip_warm = true;
         fx.weights = try model_weights.loadWeightsForConfig(io, gpa, dir, &fx.config, false);
         errdefer fx.weights.deinit();
         fx.xfm = try @import("../model_load/weights.zig").initTrunk(io, gpa, &fx.config, &fx.weights);
-        fx.was_enabled = current.was_enabled;
         slot.* = fx;
         syncRest();
         return fx;
@@ -3717,16 +3091,6 @@ const HeldFixtures = struct {
 
 pub fn releaseHeld() void {
     HeldFixtures.releaseHeld();
-}
-
-fn heldStqMlx() !*EngineFixture {
-    const dir = std.mem.span(std.c.getenv("DSV41_STQ_TINY") orelse return error.SkipZigTest);
-    return HeldFixtures.openSlotMlx(&HeldFixtures.current.stq_mlx, dir, 64 << 20);
-}
-
-fn heldTinyMlx() !*EngineFixture {
-    const dir = try dsv41_model_test.fixtureDir();
-    return HeldFixtures.openSlotMlx(&HeldFixtures.current.tiny_mlx, dir, null);
 }
 
 fn heldStq() !*EngineFixture {
@@ -4112,7 +3476,7 @@ test "dsv41 engine: planned 24-row and 32-row runDraftBatch, runJoined, and runF
     const plan = @import("../tensor/plan/plan_api.zig");
 
     var fx: EngineFixture = undefined;
-    try fx.prepare(dir, null, 64 << 20);
+    try fx.prepare(dir, 64 << 20);
     fx.config.stream_mtp_head = true;
     fx.config.overrides.mtp = true;
     fx.config.expert_resident = true;
@@ -4317,9 +3681,9 @@ test "dsv41 engine: rounds and steps through an expert cache too small to hold a
     }
     // Three layers' worth of eight experts.
     const small = 3 * 8 * (256 * 128 * 3 * 64 / 128);
-    const rebuilt_before = dsv41_moe.spec_rebuilt;
+    const rebuilt_before = dsv41_moe.shared().spec_rebuilt;
     var fx: EngineFixture = undefined;
-    try fx.openSized(dir, null, small);
+    try fx.openSized(dir, small);
     defer fx.deinit();
     // A few layers rebuilt first, then all (a field of the model, set from there on).
     for ([_]bool{ false, true }) |rebuild_all| {
@@ -4328,7 +3692,7 @@ test "dsv41 engine: rounds and steps through an expert cache too small to hold a
         errdefer std.debug.print("every layer rebuilt: {}\n", .{rebuild_all});
         try testing.expectEqualSlices(u8, want.items, got.items);
     }
-    try testing.expect(dsv41_moe.spec_rebuilt > rebuilt_before);
+    try testing.expect(dsv41_moe.shared().spec_rebuilt > rebuilt_before);
 }
 
 test "dsv41 engine: with joined rows a forward runs its own request's state for its span only, and a read off a forward needs the state lent (DSV41_STQ_TINY)" {
@@ -4353,7 +3717,7 @@ test "dsv41 engine: with joined rows a forward runs its own request's state for 
 
     // A forward over the request its context carries makes that request's state and lets go of it at its end.
     var ctx = fx.xfm.defaultCtx();
-    ctx.arch_ctx.dsv41.request = &ra;
+    dsv41_state.ctxOf(&ctx).request = &ra;
     _ = mlx.mlx_array_free(try forwardIds(&fx.xfm, &ctx, prompt));
     try testing.expectEqual(prompt.len, ra.position());
     try testing.expect(m.bound == null);
@@ -4386,7 +3750,7 @@ test "dsv41 engine: with joined rows a forward runs its own request's state for 
         const l = dsv41_model.lend(m, &rb);
         defer l.end();
         ctx = fx.xfm.defaultCtx();
-        ctx.arch_ctx.dsv41.request = &ra;
+        dsv41_state.ctxOf(&ctx).request = &ra;
         ctx.cache.step = prompt.len;
         _ = mlx.mlx_array_free(try forwardIds(&fx.xfm, &ctx, buf[20..21]));
         try testing.expect(m.bound == &rb);
@@ -4428,7 +3792,6 @@ test "dsv41 engine: the release's layout (FP8 trunk, MXFP4 experts) serves one r
     const dsv41_sched = @import("dsv41_sched.zig");
     const fx = try heldTiny();
     const m = fx.model();
-    try testing.expect(m.onEngine());
     var config = fx.xfm.config;
     config.expert_resident = true;
     const rows = dsv41_sched.coolerRows(&config);
@@ -4475,7 +3838,7 @@ test "dsv41 engine: the scheduler's batched tick joins the slots' requests, each
         ctxs_buf[i] = fx.xfm.defaultCtx();
         ctxs_buf[i].cache = &caches[i];
         ctxs_buf[i].moe_seq_offset = &offsets[i];
-        ctxs_buf[i].arch_ctx.dsv41.request = &joined[i];
+        dsv41_state.ctxOf(&ctxs_buf[i]).request = &joined[i];
         ctxs[i] = &ctxs_buf[i];
         // Not prefilled yet: the slot cannot join, and a group with it takes no arm.
         try testing.expect(!sched.readyToBatch(&fx.xfm, ctxs[i]));
@@ -4556,7 +3919,7 @@ test "dsv41 engine: a slot whose prompt held an image joins the batched tick bes
             ctx.cache = &caches[made];
             ctx.moe_seq_offset = &offsets[made];
             made += 1;
-            ctx.arch_ctx.dsv41.request = r;
+            dsv41_state.ctxOf(&ctx).request = r;
             if (i == 0) ctx.vision_embeddings = image.rows;
             const p = prompts[i];
             const cut = 9;
@@ -4927,14 +4290,12 @@ test "dsv41 engine: the release's layout (FP8 trunk, MXFP4 experts) on Sushi Coo
     defer for (&want_tokens) |*t| t.deinit(a);
     {
         const ref = try heldTiny();
-        try testing.expect(ref.model().onEngine());
         want_logits = try shortPrefillBytes(a, &ref.xfm, ref.prompt(&buf), 30, 4, 3);
         for (modes, &want_tokens) |mode, *t| t.* = try dsparkTokens(a, ref, ref.prompt(&buf)[0..20], 12, mode);
     }
     var fx: EngineFixture = undefined;
-    try fx.openSized(dir, null, small);
+    try fx.openSized(dir, small);
     defer fx.deinit();
-    try testing.expect(fx.model().onEngine());
     var got = try shortPrefillBytes(a, &fx.xfm, fx.prompt(&buf), 30, 4, 3);
     defer got.deinit(a);
     try testing.expectEqualSlices(u8, want_logits.items, got.items);
@@ -5011,9 +4372,9 @@ test "dsv41 generator: DSpark rounds through the Generator keep the budget, the 
 
     // `--mtp-min-depth` / `--mtp-max-depth` set the width a DSpark request may verify: depth + 1 rows.
     {
-        const saved = depth_bounds.active;
-        defer depth_bounds.active = saved;
-        depth_bounds.active = .{ .min = 2, .max = 2 };
+        const saved = depth_bounds.shared().active;
+        defer depth_bounds.shared().active = saved;
+        depth_bounds.shared().active = .{ .min = 2, .max = 2 };
         try xfm.resetCache();
         var pin = try prefill_job.initWithOptions(io, a, xfm, &tok, prompt, want, greedy, &.{}, .{ .drafter_enabled = true });
         defer pin.deinit(a);
@@ -5024,7 +4385,7 @@ test "dsv41 generator: DSpark rounds through the Generator keep the budget, the 
         // Only the closing round, cut to the tokens the budget still allows, may verify fewer rows.
         try testing.expect(pin.drafter_stats.plain <= 1);
         for (pin.drafter_stats.rows_hist, 0..) |n, rows| if (rows > 3) try testing.expectEqual(@as(u32, 0), n);
-        depth_bounds.active = .{ .max = 1 };
+        depth_bounds.shared().active = .{ .max = 1 };
         try xfm.resetCache();
         var cap = try prefill_job.initWithOptions(io, a, xfm, &tok, prompt, want, greedy, &.{}, .{ .drafter_enabled = true });
         defer cap.deinit(a);
@@ -5174,7 +4535,7 @@ test "dsv41 engine: a seeded sampled DSpark request under a suppress mask repeat
     const want: u32 = 24;
     const fx = try heldStq();
     const m = fx.model();
-    try testing.expect(m.dspark != null and m.onEngine());
+    try testing.expect(m.dspark != null);
     // Every seventh id suppressed: the mask is the model's own array, which the engine imports.
     const vocab: usize = m.cfg.vocab;
     const flags = try a.alloc(bool, vocab);
@@ -5443,7 +4804,7 @@ test "dsv41 engine: a write-through or a restore that fails and is handled leave
         cps[0] = (try dsv41_prefix.captureCheckpoint(a, &fx.xfm, &ctx, point, true)).?;
         dsv41_prefix.writeThroughDsv41(&hc, m, ctx.cache, prompt[0..point], false, .{}, cps, .chunk);
         try dsv41_prefix.markRows(ctx.cache, @import("dsv41_model.zig").stateStream(m));
-        _ = try hc.commitWithState(ctx.cache, prompt[0..point], false, 0, cps, null, null);
+        _ = try hc.commitWithState(ctx.cache, prompt[0..point], false, 0, cps,  null);
         hc.flushPendingDisk(fx.xfm.s);
         hc.disk.?.drainWriter();
         try testing.expectEqual(@as(usize, 1), hc.disk.?.entryCount());
@@ -5523,7 +4884,7 @@ test "dsv41 engine: a Cooler load writes a restore point to the SSD tier and res
         dsv41_prefix.writeThroughDsv41(&hc, m, ctx.cache, prompt[0..point], false, .{}, cps, .chunk);
         try testing.expect(cps[0].isReleased());
         try testing.expect(hc.disk.?.points_hold_state);
-        _ = try hc.commitWithState(ctx.cache, prompt[0..point], false, 0, cps, null, null);
+        _ = try hc.commitWithState(ctx.cache, prompt[0..point], false, 0, cps,  null);
         hc.flushPendingDisk(fx.xfm.s);
         hc.disk.?.drainWriter();
         asked[0] = try c.end("a 512-row restore point written to the SSD tier");
@@ -5748,7 +5109,6 @@ test "dsv41 engine: the warm's restore-point copies include an open pooling grou
     const dsv41_model = @import("dsv41_model.zig");
     const fx = try heldStq();
     const m = fx.model();
-    try testing.expect(m.onEngine());
     // A position every layer's ratio divides: no pooling group is open there, so a point taken there copies no such row.
     var whole: usize = 1;
     for (m.cfg.ratios[0..m.cfg.layers]) |r| if (r > 1) {
@@ -5793,7 +5153,6 @@ test "dsv41 engine: a prompt prefilled in chunks on the engine of our own with s
     for (&prompt, 0..) |*t, i| t.* = ids[(i * 5 + 3) % ids.len];
     const xfm = &hfx.xfm;
     const m = dsv41_state.modelOf(xfm).?;
-    try testing.expect(m.onEngine());
     // Wider than a decode-width pass, as the release's window is: a narrower replay reads the ring below its floor.
     const saved_w = m.cfg.window;
     defer m.cfg.window = saved_w;
@@ -6092,10 +5451,10 @@ test "dsv41 DSpark: --max-mtp-ctx ends drafting once the context passes it (DSV4
     var tok = Tokenizer.initEmpty(a);
     defer tok.deinit();
     const prompt = hfx.ids[0..30];
-    const saved = generate.max_mtp_ctx;
-    defer generate.max_mtp_ctx = saved;
+    const saved = generate.shared().max_mtp_ctx;
+    defer generate.shared().max_mtp_ctx = saved;
     // The prompt is admitted (30 <= 34); the ceiling is crossed a few tokens into the reply.
-    generate.max_mtp_ctx = 34;
+    generate.shared().max_mtp_ctx = 34;
     var g = try prefill_job.initWithOptions(io, a, xfm, &tok, prompt, 30, .{ .temperature = 0.0 }, &.{}, .{ .drafter_enabled = true });
     defer g.deinit(a);
     g.drafter_diag = .{ .rows = 3 };
@@ -6105,10 +5464,10 @@ test "dsv41 DSpark: --max-mtp-ctx ends drafting once the context passes it (DSV4
         const drafted_before = g.drafter_stats.drafted;
         const r = (try spec_dispatch.nextDrafterRound(&g, a)) orelse break;
         a.free(r.tokens);
-        if (ctx_before > generate.max_mtp_ctx) drafted_past += g.drafter_stats.drafted - drafted_before;
+        if (ctx_before > generate.shared().max_mtp_ctx) drafted_past += g.drafter_stats.drafted - drafted_before;
     }
     if (drafted_past > 0) {
-        std.debug.print("DSpark drafted {d} rows past --max-mtp-ctx {d}\n", .{ drafted_past, generate.max_mtp_ctx });
+        std.debug.print("DSpark drafted {d} rows past --max-mtp-ctx {d}\n", .{ drafted_past, generate.shared().max_mtp_ctx });
         return error.DsparkIgnoresMaxMtpCtx;
     }
     try testing.expectEqual(SpecDisableReason.max_ctx, g.spec_disable_reason);
@@ -6252,14 +5611,14 @@ test "every generator start path copies the launch round options (DSV41_TINY)" {
     const xfm = &hfx.xfm;
     var tok = Tokenizer.initEmpty(a);
     defer tok.deinit();
-    const saved_lookup = generate.mtp_lookup_disabled;
-    const saved_ctx = generate.max_mtp_ctx;
+    const saved_lookup = generate.shared().mtp_lookup_disabled;
+    const saved_ctx = generate.shared().max_mtp_ctx;
     defer {
-        generate.mtp_lookup_disabled = saved_lookup;
-        generate.max_mtp_ctx = saved_ctx;
+        generate.shared().mtp_lookup_disabled = saved_lookup;
+        generate.shared().max_mtp_ctx = saved_ctx;
     }
-    generate.mtp_lookup_disabled = true;
-    generate.max_mtp_ctx = 77;
+    generate.shared().mtp_lookup_disabled = true;
+    generate.shared().max_mtp_ctx = 77;
     const starts = [_]Generator.InitOptions{ .{}, .{ .skip_lazy_preforward = true }, .{ .drafter_enabled = true } };
     for (starts) |opts| {
         var g = try prefill_job.initWithOptions(io, a, xfm, &tok, hfx.ids[0..30], 8, .{ .temperature = 0.0 }, &.{}, opts);
@@ -6267,19 +5626,6 @@ test "every generator start path copies the launch round options (DSV41_TINY)" {
         try testing.expect(g.opts.lookup_disabled);
         try testing.expectEqual(@as(u32, 77), g.opts.max_mtp_ctx);
     }
-}
-
-test "dsv41 generator: a DFlash round is refused by name, not asserted (DSV41_TINY)" {
-    try mlx.requireGpu();
-    const a = testing.allocator;
-    const io = std.Io.Threaded.global_single_threaded.io();
-    const hfx = try heldTiny();
-    const xfm = &hfx.xfm;
-    var tok = Tokenizer.initEmpty(a);
-    defer tok.deinit();
-    var g = try prefill_job.initWithOptions(io, a, xfm, &tok, hfx.ids[0..30], 8, .{ .temperature = 0.0 }, &.{}, .{});
-    defer g.deinit(a);
-    try expectError(error.DrafterUnsupported, spec_dispatch.nextDflash(&g, a));
 }
 
 test "dsv41 engine: a request's first token and every serial step put no op on MLX, greedy, seeded, penalized or with a mask (DSV41_STQ_TINY)" {
@@ -6696,14 +6042,14 @@ test "dsv41 engine: on a Cooler load a prefill that releases the decoder's pools
     const borrow_was = engine.borrow_from;
     engine.borrow_from = @intCast(m.ced_split.?);
     defer engine.borrow_from = borrow_was;
-    const timeouts = es_slabs.slab_release_timeouts.load(.monotonic);
+    const timeouts = es_slabs.shared().slab_release_timeouts.load(.monotonic);
     const mapped = Sheet.now().mapped;
     var c = try Census.begin();
     errdefer c.names.deinit(a);
     var got = try Steps.run(a, fx, prompt, engine);
     defer got.deinit(a);
     try testing.expectEqual(Asked{ .calls = 0, .ops = 0 }, try c.end("a decoder's pools borrowed and restored"));
-    try testing.expectEqual(timeouts, es_slabs.slab_release_timeouts.load(.monotonic));
+    try testing.expectEqual(timeouts, es_slabs.shared().slab_release_timeouts.load(.monotonic));
     try testing.expectEqual(mapped, Sheet.now().mapped);
     try testing.expectEqualSlices(u8, want.items, got.items);
 }
@@ -6736,7 +6082,7 @@ test "dsv41 engine: a RAM entry restored twice on a Cooler load continues like c
     var cache = try KVCache.initWithConfig(a, m.cfg.layers, dense);
     defer cache.deinit();
     cache.step = first.len;
-    _ = try hc.commitWithState(&cache, first, false, 0, try cps.toOwnedSlice(a), null, null);
+    _ = try hc.commitWithState(&cache, first, false, 0, try cps.toOwnedSlice(a),  null);
     var next: [40]u32 = undefined;
     partingPrompt(fx, first, &next);
     var cold = try coldContinue(a, fx, &next);
@@ -6863,7 +6209,8 @@ test "dsv41 engine: a finished request's state is the next turn's deepest point,
             }
         }
         if (through_record) {
-            @import("dsv41_sched.zig").publishLive(&sch, &slot, &hc, turns[0..reply_end]);
+            const arch_sched = @import("../arch/sched.zig");
+            arch_sched.publishLive(&sch, &slot, &hc, turns[0..reply_end]);
             // Without an SSD tier, publishing keeps the reply-end point live in RAM without arming idle disk flush.
             try testing.expect(!sch.live_unflushed.load(.acquire));
             try testing.expect(dsv41_prefix.liveOf(&hc).unflushed(null));
@@ -6876,7 +6223,7 @@ test "dsv41 engine: a finished request's state is the next turn's deepest point,
                 d.deinit();
                 hc.disk = null;
             };
-            @import("dsv41_sched.zig").publishLive(&sch, &slot, &hc, turns[0..reply_end]);
+            arch_sched.publishLive(&sch, &slot, &hc, turns[0..reply_end]);
             try testing.expect(sch.live_unflushed.load(.acquire));
             var target = try KVCache.initWithConfig(a, m.cfg.layers, dense);
             defer target.deinit();
@@ -6922,7 +6269,7 @@ test "dsv41 engine: a slot request holds the one decode state while it runs and 
     defer slot.cache.deinit();
     const scheduler = @import("../scheduler.zig");
     // DeepSeek commits no growth at admission, so a slot's outstanding growth is none either way: the bill is the total.
-    try testing.expectEqual(@as(u64, 0), @import("../billing/legacy_mlx.zig").admissionCommitBytes(&fx.config, 40, 6, 16, 2048, .{}));
+    try testing.expectEqual(@as(u64, 0), @import("../billing/ledger_plan.zig").admissionCommitBytes(&fx.config, 40, 6, 16, 2048, .{}));
     var main_running: u64 = 0;
     var main_parked: u64 = 0;
     // Main's path (no slot request) first, then the slots' over the same turns: the same bytes.
@@ -6933,10 +6280,11 @@ test "dsv41 engine: a slot request holds the one decode state while it runs and 
     for ([_]bool{ false, true }) |slots| {
         var hc = pc.HotPrefixCache.init(a, 4);
         defer hc.deinit();
-        slot.request = if (slots) @import("../arch/handle.zig").SlotRequest.of(.dsv41, .{}) else null;
+        const arch_sched = @import("../arch/sched.zig");
+        slot.request = if (slots) try @import("../arch/handle.zig").SlotRequest.create(.dsv41, a, dsv41_model.Request{}) else null;
         defer if (slot.request) |*r| r.deinit();
         var unused: dsv41_model.Request = .{};
-        const first = if (slot.request) |*r| r.as(.dsv41).? else &unused;
+        const first = if (slot.request) |*r| r.as(.dsv41, dsv41_model.Request).? else &unused;
         var next: dsv41_model.Request = .{};
         defer next.deinit();
         var miss: dsv41_model.Request = .{};
@@ -6947,7 +6295,7 @@ test "dsv41 engine: a slot request holds the one decode state while it runs and 
             var ctx = fx.xfm.defaultCtx();
             // A served slot forwards over its own cache: the one its commit names as the state's owner.
             ctx.cache = &slot.cache;
-            if (slots) ctx.arch_ctx.dsv41.request = first;
+            if (slots) dsv41_state.ctxOf(&ctx).request = first;
             ctx.cache.step = at;
             _ = mlx.mlx_array_free(try forwardIds(&fx.xfm, &ctx, turns[at .. at + n]));
             at += n;
@@ -6958,21 +6306,23 @@ test "dsv41 engine: a slot request holds the one decode state while it runs and 
             }
         }
         const cur_st = (try dsv41_model.currentState(m)).?;
-        const held = if (m.onEngine()) @import("dsv41_store.zig").heldBytes(cur_st) else dsv41_store.stateBytes(cur_st);
+        const held = @import("dsv41_store.zig").heldBytes(cur_st);
         if (slots) {
             // Running, the request holds the state and bills it; the model parks none.
             try testing.expect(m.dec_state == null and first.state != null);
             try testing.expectEqual(held, first.residentBytes());
-            try testing.expectEqual(@as(u64, 0), thought_point.dsv41StateBytes(&slot));
+            const sv = arch_sched.slotViewConst(&slot);
+            try testing.expectEqual(@as(u64, 0), thought_point.dsv41StateBytes(&sv));
             try testing.expectEqual(main_running, scheduler.slotStateBytes(&slot));
         } else main_running = scheduler.slotStateBytes(&slot);
-        @import("dsv41_sched.zig").publishLive(&sch, &slot, &hc, turns[0..reply_end]);
+        arch_sched.publishLive(&sch, &slot, &hc, turns[0..reply_end]);
         first.reset();
         if (slots) {
             // Ended, the state is parked and the model bills it: the same bytes, one state.
             try testing.expect(m.dec_state != null and first.state == null);
             try testing.expectEqual(@as(u64, 0), first.residentBytes());
-            try testing.expectEqual(held, thought_point.dsv41StateBytes(&slot));
+            const sv = arch_sched.slotViewConst(&slot);
+            try testing.expectEqual(held, thought_point.dsv41StateBytes(&sv));
             try testing.expectEqual(main_parked, scheduler.slotStateBytes(&slot));
         } else main_parked = scheduler.slotStateBytes(&slot);
         const parked_layers = (try dsv41_model.currentState(m)).?.layers.ptr;
@@ -7015,9 +6365,10 @@ test "dsv41 engine: a slot's first forward whose pipeline wait fails, or whose r
     var r: dsv41_model.Request = .{};
     defer r.deinit();
     ctx = fx.xfm.defaultCtx();
-    ctx.arch_ctx.dsv41.request = &r;
+    dsv41_state.ctxOf(&ctx).request = &r;
     ctx.cache.step = 12;
     m.drain_fault = error.Dsv41TestDrainFault;
+    defer m.drain_fault = null;
     try expectError(error.Dsv41TestDrainFault, forwardIds(&fx.xfm, &ctx, turns[12..13]));
     m.drain_fault = null;
     try testing.expect(m.bound == null and r.state == null);
@@ -7025,12 +6376,12 @@ test "dsv41 engine: a slot's first forward whose pipeline wait fails, or whose r
     // A request holding a state of its own beside the parked one breaks the one-state rule: refused, both kept.
     var two: dsv41_model.Request = .{ .state = try dsv41_model.newState(m) };
     defer two.deinit();
-    ctx.arch_ctx.dsv41.request = &two;
+    dsv41_state.ctxOf(&ctx).request = &two;
     try expectError(error.Dsv41TwoStatesResident, forwardIds(&fx.xfm, &ctx, turns[12..13]));
     try testing.expect(m.bound == null and two.state != null);
     try testing.expectEqual(parked, m.dec_state.?.layers.ptr);
     // The wait that succeeds hands the parked state over, and the forward runs on it.
-    ctx.arch_ctx.dsv41.request = &r;
+    dsv41_state.ctxOf(&ctx).request = &r;
     _ = mlx.mlx_array_free(try forwardIds(&fx.xfm, &ctx, turns[12..13]));
     try testing.expect(m.bound == &r and m.dec_state == null);
     try testing.expectEqual(parked, r.state.?.layers.ptr);
@@ -7309,7 +6660,6 @@ test "dsv41 engine: a verify of w rows cut back to a accepted drafts continues, 
 test "dsv41 engine: on the release's layout (FP8 trunk, MXFP4 experts) on Sushi Cooler a seeded DSpark request says one text whatever its rounds cost (DSV41_TINY)" {
     try mlx.requireGpu();
     const fx = try heldTiny();
-    try testing.expect(fx.model().onEngine());
     // Its FP8 linears and FP4 experts take MLX's product plan by row count: rows differ by width.
     try testing.expect(!fx.model().widthExact());
     try expectOneTextAtEveryCost(fx, .{ .temperature = 0.8, .top_k = 40, .top_p = 0.95, .seed = 7 });
@@ -7318,7 +6668,6 @@ test "dsv41 engine: on the release's layout (FP8 trunk, MXFP4 experts) on Sushi 
 test "dsv41 engine: on the release's layout (FP8 trunk, MXFP4 experts) on Sushi Cooler a greedy DSpark request says one text whatever its rounds cost (DSV41_TINY)" {
     try mlx.requireGpu();
     const fx = try heldTiny();
-    try testing.expect(fx.model().onEngine());
     try testing.expect(!fx.model().widthExact());
     try expectOneTextAtEveryCost(fx, .{ .temperature = 0.0 });
 }
@@ -7366,8 +6715,8 @@ test "dsv41 engine: a wide forward's in-use peak is its cap's shape sum, a resid
                 // load hands that to the trunk's config and the caller's, which the server bills from.
                 if (c.expert_dec != null) {
                     try testing.expect(!c.spill_pools);
-                    try testing.expect(!fx.xfm.config.dsv41.?.spill_pools);
-                    try testing.expect(!fx.config.dsv41.?.spill_pools);
+                    try testing.expect(!dsv41_config.ofPtr(&fx.xfm.config).?.spill_pools);
+                    try testing.expect(!dsv41_config.ofPtr(&fx.config).?.spill_pools);
                 }
                 // The context term: a grow's slack and its copy, which a chunk at the start of a request does not make.
                 const bill_margin = @import("../billing/policy.zig").BILL_MARGIN_BYTES;
@@ -7576,6 +6925,7 @@ test "adaptive real plan probes and full-width ablated TP2 draft (DSV41_STQ_TINY
     try mlx.requireGpu();
     if (!@import("sushi_exl3").kernels.gemmNaxOn()) return error.SkipZigTest;
     const dir = std.mem.span(std.c.getenv("DSV41_STQ_TINY_ADAPTIVE") orelse return error.SkipZigTest);
+    std.Io.Dir.cwd().access(std.Io.Threaded.global_single_threaded.io(), dir, .{}) catch return error.SkipZigTest;
     try checkPlannedAblation(dir, true);
 }
 
@@ -7597,7 +6947,7 @@ fn checkPlannedAblation(dir: []const u8, adaptive: bool) !void {
         }
     };
     var fx: EngineFixture = undefined;
-    try fx.prepare(dir, null, 64 << 20);
+    try fx.prepare(dir, 64 << 20);
     fx.config.adaptive_tp = adaptive;
     fx.config.overrides.mtp = true;
     fx.config.expert_resident = true;
@@ -7625,7 +6975,7 @@ fn checkPlannedAblation(dir: []const u8, adaptive: bool) !void {
             single_n = single.narrow;
             single_w = single.region;
         }
-        const saved_size = tp.planned_size;
+        const saved_size = tp.shared().planned_size;
         const full_inter = m.cfg.moe_inter;
         const greedy_heads = dsv.dry_greedy_heads_for_test;
         const previous = plans.sharded_probes_for_test;
@@ -7633,7 +6983,7 @@ fn checkPlannedAblation(dir: []const u8, adaptive: bool) !void {
         m.recorded = p;
         const wide = try plans.regionAt(m, p, 18);
         if (adaptive) {
-            try testing.expectEqual(saved_size, tp.planned_size);
+            try testing.expectEqual(saved_size, tp.shared().planned_size);
             try testing.expectEqual(full_inter, m.cfg.moe_inter);
             try testing.expectEqual(m.cfg.vocab, m.vocab_hi - m.vocab_lo);
             try testing.expectEqual(p.narrow, p.narrow.max(single_n));
@@ -7657,12 +7007,12 @@ fn checkPlannedAblation(dir: []const u8, adaptive: bool) !void {
     defer active.deinit();
     var ctx = fx.xfm.defaultCtx();
     ctx.cache.end_tokens = reach;
-    ctx.arch_ctx.dsv41.request = &plain;
+    dsv41_state.ctxOf(&ctx).request = &plain;
     _ = mlx.mlx_array_free(try forwardIds(&fx.xfm, &ctx, ids[0..1]));
     ctx.cache.step = 0;
-    ctx.arch_ctx.dsv41.request = &active;
+    dsv41_state.ctxOf(&ctx).request = &active;
     for ([_][]const u32{ ids, ids[0..1] }) |chunk| {
-        const limit = bill.forwardCapOnWith(&m.cfg, true, @max(chunk.len, dsv41_config.verify_rows), ctx.cache.step + chunk.len, true);
+        const limit = bill.forwardCapWith(&m.cfg, @max(chunk.len, dsv41_config.verify_rows), ctx.cache.step + chunk.len, true);
         const base = Peak.begin();
         const logits = try forwardIds(&fx.xfm, &ctx, chunk);
         defer _ = mlx.mlx_array_free(logits);
@@ -7675,13 +7025,13 @@ fn checkPlannedAblation(dir: []const u8, adaptive: bool) !void {
         if (adaptive) {
             try mode.rebindTpMode(m, 0, 2);
             defer mode.rebindTpMode(m, 0, 1) catch unreachable;
-            const old_size = tp.size;
-            const old_rank = tp.rank;
-            tp.size = 2;
-            tp.rank = 0;
+            const old_size = tp.shared().size;
+            const old_rank = tp.shared().rank;
+            tp.shared().size = 2;
+            tp.shared().rank = 0;
             defer {
-                tp.size = old_size;
-                tp.rank = old_rank;
+                tp.shared().size = old_size;
+                tp.shared().rank = old_rank;
             }
             // Warm all three greedy-head PSOs before pool refusal / seal, then verify 0 late compiles.
             try dsv41_warm.warmOwnGreedyHead(m);
@@ -7697,7 +7047,7 @@ fn checkPlannedAblation(dir: []const u8, adaptive: bool) !void {
             single_cache.step = plain.position();
             var single_ctx = ctx;
             single_ctx.cache = &single_cache;
-            single_ctx.arch_ctx.dsv41.request = &plain;
+            dsv41_state.ctxOf(&single_ctx).request = &plain;
             single_ctx.argmax_only = true;
             single_ctx.lazy_logits = false;
             // Release this view before the two verifies reuse the request's pair of pick buffers.
@@ -7717,7 +7067,7 @@ fn checkPlannedAblation(dir: []const u8, adaptive: bool) !void {
                 vcache.step = plain.position();
                 var vctx = ctx;
                 vctx.cache = &vcache;
-                vctx.arch_ctx.dsv41.request = &plain;
+                dsv41_state.ctxOf(&vctx).request = &plain;
                 vctx.argmax_only = true;
                 vctx.allow_suppress = true;
                 const prev_sm = fx.xfm.suppress_mask;
@@ -7781,15 +7131,15 @@ fn checkPlannedAblation(dir: []const u8, adaptive: bool) !void {
 
                 // 4. TP follower with allow_suppress=true and missing/undersized suppress_mask must fail
                 //    with Dsv41InvalidTpPayload rather than silently running unmasked.
-                tp.rank = 1;
-                defer tp.rank = 0;
+                tp.shared().rank = 1;
+                defer tp.shared().rank = 0;
                 fx.xfm.suppress_mask = null;
                 try expectError(error.Dsv41InvalidTpPayload, dsv41_serving.dsv41VerifyImpl(&fx.xfm, &vctx, &verify_ids));
                 fx.xfm.suppress_mask = tiny_mask;
                 try expectError(error.Dsv41InvalidTpPayload, dsv41_serving.dsv41VerifyImpl(&fx.xfm, &vctx, &verify_ids));
             }
             const draft_base = Peak.begin();
-            const sharded_cap = bill.forwardCapOnWith(&m.cfg, true, dsv41_config.verify_rows, step + 1, true);
+            const sharded_cap = bill.forwardCapWith(&m.cfg, dsv41_config.verify_rows, step + 1, true);
             var local = try dsv41_serving.dsv41DraftMeasured(&fx.xfm, &ctx, ids[0], 1, null);
             defer local.deinit();
             try testing.expectEqual(full_inter / 2, dsv41_serving.projection_for_test.inter);
@@ -7799,19 +7149,19 @@ fn checkPlannedAblation(dir: []const u8, adaptive: bool) !void {
         const base = Peak.begin();
         var draft = try dsv41_serving.dsv41DraftMeasured(&fx.xfm, &ctx, ids[0], 1, null);
         defer draft.deinit();
-        try Peak.check(base, bill.forwardCapOnWith(&m.cfg, true, dsv41_config.verify_rows, step + 1, true));
+        try Peak.check(base, bill.forwardCapWith(&m.cfg, dsv41_config.verify_rows, step + 1, true));
         const verify_base = Peak.begin();
         const logits = try dsv41_serving.dsv41VerifyImpl(&fx.xfm, &ctx, draft.ids);
         defer _ = mlx.mlx_array_free(logits);
         try mlx.check(mlx.mlx_array_eval(logits));
-        try Peak.check(verify_base, bill.forwardCapOnWith(&m.cfg, true, dsv41_config.verify_rows, step + draft.ids.len, true));
+        try Peak.check(verify_base, bill.forwardCapWith(&m.cfg, dsv41_config.verify_rows, step + draft.ids.len, true));
         try dsv41_serving.dsv41FinishImpl(&fx.xfm, &ctx, 0);
     }
     const reqs = [_]*dsv.Request{ &plain, &active };
     const segs = [_]dsv41_forward.Seg{ .{ .request = &plain, .ids = ids[0..1] }, .{ .request = &active, .ids = ids[1..2] } };
     for ([_]bool{ false, true }) |drafting| {
         const ends = [_]u64{ plain.state.?.n + 1, active.state.?.n + 1 };
-        const limit = bill.joinedGroupsCapOnWith(&m.cfg, true, &.{ 1, 1 }, &ends, true);
+        const limit = bill.joinedGroupsCapWith(&m.cfg, &.{ 1, 1 }, &ends, true);
         const base = Peak.begin();
         if (drafting) {
             var drafts: [2]dsv41_forward.Draft = undefined;
@@ -7840,7 +7190,7 @@ test "dsv41 serving: 64-slot joined decode executes B=20, B=32, B=64 via forward
 
     const dir = std.mem.span(std.c.getenv("DSV41_STQ_TINY") orelse return error.SkipZigTest);
     var fx: EngineFixture = undefined;
-    try fx.prepare(dir, null, 64 << 20);
+    try fx.prepare(dir, 64 << 20);
     fx.config.stream_mtp_head = true;
     fx.config.overrides.mtp = true;
     fx.config.expert_resident = true;
@@ -8139,4 +7489,34 @@ test "dsv41 generator: head-less lookup rounds keep greedy text the serial decod
         m.dspark = null;
         m.lookup_spec = true;
     }
+}
+
+test "resolveSpecFlags: dsv41 lookup_only activates on lookup-only handles and honors explicit enable_mtp = false" {
+    const arch_drafter = @import("../arch/drafter.zig");
+    const request_ingress = @import("../request_ingress.zig");
+    const model_registry_mod = @import("../model_registry.zig");
+    const dsv41_model = @import("dsv41_model.zig");
+    if (comptime !arch_drafter.Drafter.has("dsv41")) return;
+    var cfg: model_mod.ModelConfig = .{
+        .model_type = "deepseek_v41",
+        .expert_streaming = true,
+        .stream_mtp_head = false,
+        .num_experts = 384,
+    };
+    var m: dsv41_model.Model = undefined;
+    m.dspark = null;
+    m.lookup_spec = true;
+    var xfm: Trunk = undefined;
+    xfm.arch_state = .{};
+    xfm.arch_state.ensure(.dsv41, dsv41_state.State).* = .{ .model = &m };
+    var lm: model_registry_mod.LoadedModel = undefined;
+    lm.config = &cfg;
+    lm.handle = null;
+    lm.mtp = arch_drafter.Drafter.ofName("dsv41", &xfm);
+    try testing.expect(lm.mtp.?.isLookupOnly());
+    const flags = request_ingress.resolveSpecFlags(&cfg, &lm, null, null, null);
+    try testing.expect(flags.enable_mtp);
+    // Explicit request override `enable_mtp: false` still wins.
+    const off = request_ingress.resolveSpecFlags(&cfg, &lm, null, false, null);
+    try testing.expect(!off.enable_mtp);
 }

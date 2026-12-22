@@ -11,16 +11,13 @@ pub const name = "test-unrooted";
 pub const reason = "Zig runs a file's tests only when a test root imports the file: an unrooted file's tests never run";
 
 /// The test roots build.zig compiles, relative to the source dir: the per-domain MLX roots, the host tier,
-/// the after-each hook the MLX roots pull in, and the exl3, encoder and sushibar binaries.
+/// the after-each hook the MLX roots pull in, and the exl3, bento and sushibar binaries.
 const roots = [_][]const u8{
     "tests.zig",
     "tests_cooler.zig",
     "tests_cooler_requests.zig",
     "tests_deepseek.zig",
     "tests_qwen.zig",
-    "tests_glm.zig",
-    "tests_mimo.zig",
-    "tests_hy4.zig",
     "tests_step5.zig",
     "tests_mistral5.zig",
     "tests_kernels.zig",

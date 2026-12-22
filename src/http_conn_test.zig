@@ -6,6 +6,7 @@ const ws_mod = @import("ws.zig");
 const http_routes = @import("http_routes.zig");
 const ByteBudget = @import("byte_budget.zig").ByteBudget;
 const server_state = @import("server_state.zig");
+const runtime_state = @import("runtime_state.zig");
 const sut = @import("http_conn.zig");
 const expectError = @import("test_expect.zig").expectError;
 const testing = std.testing;
@@ -516,9 +517,9 @@ test "M-34: Conn.peerClosed on AF_INET TCP distinguishes shutdown(SHUT_WR) from 
 fn expectCloseWaitsForPeer(close_delimited: bool, stop_server: bool) !void {
     Conn.linger_ms = 20;
     defer Conn.linger_ms = Conn.LINGER_MS;
-    const was_shutdown = server_state.shutdown_requested.swap(false, .acq_rel);
+    const was_shutdown = runtime_state.shared().shutdown_requested.swap(false, .acq_rel);
     defer {
-        server_state.shutdown_requested.store(was_shutdown, .release);
+        runtime_state.shared().shutdown_requested.store(was_shutdown, .release);
         server_state.drainShutdownWakeIfNotRequested();
     }
     server_state.drainShutdownWakeIfNotRequested();
@@ -571,7 +572,7 @@ fn expectCloseWaitsForPeer(close_delimited: bool, stop_server: bool) !void {
     try testing.expectEqual(!close_delimited, closed.load(.acquire));
 
     if (stop_server) {
-        server_state.shutdown_requested.store(true, .release);
+        runtime_state.shared().shutdown_requested.store(true, .release);
         server_state.wakeShutdown();
         // A stray byte wakes the close's poll when no wake pipe is open yet.
         _ = std.c.send(sv[1], "x", 1, 0);
@@ -1174,7 +1175,7 @@ fn readAgainst(o: ReadOpts) !ReadResult {
     var st: State = .{};
     if (o.shutdown_first) {
         _ = std.c.send(sv[1], o.sent.ptr, o.sent.len, 0);
-        server_state.shutdown_requested.store(true, .release);
+        runtime_state.shared().shutdown_requested.store(true, .release);
     }
     const t0 = nowMsMonotonic(t.io);
     const reader = try std.Thread.spawn(.{}, struct {
@@ -1197,7 +1198,7 @@ fn readAgainst(o: ReadOpts) !ReadResult {
     while (!st.done.load(.acquire) and waited < o.wait_ms) : (waited += 5) {
         std.Io.sleep(t.io, .fromMilliseconds(5), .real) catch {};
         if (o.shutdown_after_ms) |s| if (waited >= s and shut_at == 0) {
-            server_state.shutdown_requested.store(true, .release);
+            runtime_state.shared().shutdown_requested.store(true, .release);
             server_state.wakeShutdown();
             shut_at = nowMsMonotonic(t.io) - t0;
         };
@@ -1208,7 +1209,7 @@ fn readAgainst(o: ReadOpts) !ReadResult {
     const reply = try drainReply(t.allocator, sv[1]);
     _ = std.c.close(sv[1]);
     reader.join();
-    server_state.shutdown_requested.store(false, .release);
+    runtime_state.shared().shutdown_requested.store(false, .release);
     server_state.drainShutdownWakeIfNotRequested();
     conn.close();
     return .{ .returned = returned, .ms = if (returned) st.ms - shut_at else -1, .outcome = if (st.outcome) |x| std.meta.activeTag(x) else null, .len = st.len, .reply = reply, .body = st.body };
@@ -1236,7 +1237,7 @@ fn wsReadAgainst(o: ReadOpts) !WsReadResult {
     var limit = std.atomic.Value(usize).init(o.ws_limit);
     if (o.shutdown_first) {
         _ = std.c.send(sv[1], o.sent.ptr, o.sent.len, 0);
-        server_state.shutdown_requested.store(true, .release);
+        runtime_state.shared().shutdown_requested.store(true, .release);
     }
     const t0 = nowMsMonotonic(t.io);
     const use_arena = o.sent.len >= (2 << 20);
@@ -1268,7 +1269,7 @@ fn wsReadAgainst(o: ReadOpts) !WsReadResult {
     while (!st.done.load(.acquire) and waited < o.wait_ms) : (waited += 5) {
         std.Io.sleep(t.io, .fromMilliseconds(5), .real) catch {};
         if (o.shutdown_after_ms) |s| if (waited >= s and shut_at == 0) {
-            server_state.shutdown_requested.store(true, .release);
+            runtime_state.shared().shutdown_requested.store(true, .release);
             server_state.wakeShutdown();
             shut_at = nowMsMonotonic(t.io) - t0;
         };
@@ -1278,7 +1279,7 @@ fn wsReadAgainst(o: ReadOpts) !WsReadResult {
     sender.join();
     _ = std.c.close(sv[1]);
     reader.join();
-    server_state.shutdown_requested.store(false, .release);
+    runtime_state.shared().shutdown_requested.store(false, .release);
     server_state.drainShutdownWakeIfNotRequested();
     conn.close();
     return .{ .returned = returned, .ms = if (returned) st.ms - shut_at else -1, .err = st.err, .messages = st.messages };
@@ -1297,8 +1298,8 @@ test "read: a shutdown answers a request still arriving with the shutdown error,
 }
 
 test "read: a chunked body of carriage returns alone stops at the request cap" {
-    const previous = server_state.max_request_bytes.swap(4096, .monotonic);
-    defer server_state.max_request_bytes.store(previous, .monotonic);
+    const previous = server_state.shared().max_request_bytes.swap(4096, .monotonic);
+    defer server_state.shared().max_request_bytes.store(previous, .monotonic);
     const r = try readAgainst(.{ .sent = chunked_head, .flood = "\r", .limit_ms = 30_000, .wait_ms = 3000 });
     defer freeRead(r);
     if (!r.returned or r.len != null or !(std.mem.startsWith(u8, r.reply, "HTTP/1.1 400 ") or std.mem.startsWith(u8, r.reply, "HTTP/1.1 413 "))) {
@@ -1343,8 +1344,8 @@ test "Conn.read: a shutdown ends a read with bytes waiting, held by the reader o
     var buf: [8]u8 = undefined;
     try t.expectEqual(@as(usize, 8), try conn.read(&buf, null));
     try t.expect(conn.reader().bufferedLen() > 0);
-    server_state.shutdown_requested.store(true, .release);
-    defer server_state.shutdown_requested.store(false, .release);
+    runtime_state.shared().shutdown_requested.store(true, .release);
+    defer runtime_state.shared().shutdown_requested.store(false, .release);
     try expectError(error.Shutdown, conn.read(&buf, null));
     // Bytes in the socket and none held.
     conn.reader().tossBuffered();
@@ -1355,9 +1356,9 @@ test "Conn.read: a shutdown ends a read with bytes waiting, held by the reader o
 test "Conn.read: unbounded wait with wake pipe wakes immediately on shutdown" {
     const t = std.testing;
     try t.expect(server_state.ensureShutdownWake() >= 0);
-    const prev = server_state.shutdown_requested.swap(false, .acq_rel);
+    const prev = runtime_state.shared().shutdown_requested.swap(false, .acq_rel);
     defer {
-        server_state.shutdown_requested.store(prev, .release);
+        runtime_state.shared().shutdown_requested.store(prev, .release);
         server_state.drainShutdownWakeIfNotRequested();
     }
     server_state.drainShutdownWakeIfNotRequested();
@@ -1381,7 +1382,7 @@ test "Conn.read: unbounded wait with wake pipe wakes immediately on shutdown" {
     }.run, .{ &conn, &st });
     var wait: @import("test_wait.zig").Bounded = .{ .what = "unbounded Conn.read to park" };
     while (Conn.awaitingReaders() <= before) try wait.tick();
-    server_state.shutdown_requested.store(true, .release);
+    runtime_state.shared().shutdown_requested.store(true, .release);
     server_state.wakeShutdown();
     reader.join();
     try t.expect(st.done.load(.acquire));
@@ -1456,8 +1457,8 @@ test "read: a HEAD refused by the reader (431, 413, 503 at a shutdown) carries n
     var bad: usize = 0;
     const big = try headOfSize(a, "HEAD /health HTTP/1.1\r\n", "", 17_000);
     defer a.free(big);
-    const previous = server_state.max_request_bytes.swap(4096, .monotonic);
-    defer server_state.max_request_bytes.store(previous, .monotonic);
+    const previous = server_state.shared().max_request_bytes.swap(4096, .monotonic);
+    defer server_state.shared().max_request_bytes.store(previous, .monotonic);
     for ([_]struct { what: []const u8, o: ReadOpts }{
         .{ .what = "431", .o = .{ .sent = big, .limit_ms = 1000 } },
         .{ .what = "413", .o = .{ .sent = "HEAD /v1/models HTTP/1.1\r\nContent-Length: 999999\r\n\r\n", .limit_ms = 1000 } },
@@ -1499,8 +1500,8 @@ test "ws: a message of exactly the cap, its last fragment empty, is read, never 
 
 test "read: chunk-size lines (extensions) count toward the request cap, so raw bytes stop near it" {
     const a = std.testing.allocator;
-    const previous = server_state.max_request_bytes.swap(4096, .monotonic);
-    defer server_state.max_request_bytes.store(previous, .monotonic);
+    const previous = server_state.shared().max_request_bytes.swap(4096, .monotonic);
+    defer server_state.shared().max_request_bytes.store(previous, .monotonic);
     // Each chunk: an 80-byte size line (1 data byte and an extension), its byte, CRLF: 85 raw bytes per decoded byte.
     const chunk = "1;" ++ @as([78]u8, @splat('e')) ++ "\r\nA\r\n";
     var sent: std.ArrayList(u8) = .empty;
@@ -1636,8 +1637,8 @@ test "read: a chunked body of exactly the cap is read whatever its chunk size" {
     // smallest server.max_request_mb.
     const a = std.testing.allocator;
     const cap: usize = 1 << 20;
-    const previous = server_state.max_request_bytes.swap(cap, .monotonic);
-    defer server_state.max_request_bytes.store(previous, .monotonic);
+    const previous = server_state.shared().max_request_bytes.swap(cap, .monotonic);
+    defer server_state.shared().max_request_bytes.store(previous, .monotonic);
     var bad: usize = 0;
     for ([_]usize{ 4096, 128, 64, 32, 16, 1 }) |chunk| {
         const sent = try chunkedBodyOf(a, chunked_head, cap - chunked_head.len, chunk);
@@ -1655,8 +1656,8 @@ test "read: a chunked body of exactly the cap is read whatever its chunk size" {
 test "read: a small chunked body in 1-byte chunks, far under the cap, is read" {
     // A 1 KiB body under a 4 KiB cap: the cap is on the decoded body (docs/server-http-apis.md).
     const a = std.testing.allocator;
-    const previous = server_state.max_request_bytes.swap(4096, .monotonic);
-    defer server_state.max_request_bytes.store(previous, .monotonic);
+    const previous = server_state.shared().max_request_bytes.swap(4096, .monotonic);
+    defer server_state.shared().max_request_bytes.store(previous, .monotonic);
     var bad: usize = 0;
     for ([_]usize{ 1024, 2048 }) |n| {
         const sent = try chunkedBodyOf(a, chunked_head, n, 1);
@@ -1807,9 +1808,9 @@ test "SocketWriter: a shutdown wakes a write blocked on a full socket buffer and
     const prev_limit = sut.send_limit_ms;
     sut.send_limit_ms = 2000;
     defer sut.send_limit_ms = prev_limit;
-    const prev_shutdown = server_state.shutdown_requested.swap(false, .acq_rel);
+    const prev_shutdown = runtime_state.shared().shutdown_requested.swap(false, .acq_rel);
     defer {
-        server_state.shutdown_requested.store(prev_shutdown, .release);
+        runtime_state.shared().shutdown_requested.store(prev_shutdown, .release);
         server_state.drainShutdownWakeIfNotRequested();
     }
     _ = server_state.ensureShutdownWake();
@@ -1855,7 +1856,7 @@ test "SocketWriter: a shutdown wakes a write blocked on a full socket buffer and
     const th = try std.Thread.spawn(.{}, State.run, .{&st});
     const wd = try std.Thread.spawn(.{}, State.watch, .{&st});
     st.started.waitUncancelable(t.io);
-    server_state.shutdown_requested.store(true, .release);
+    runtime_state.shared().shutdown_requested.store(true, .release);
     server_state.wakeShutdown();
     th.join();
     wd.join();
@@ -1939,8 +1940,8 @@ test "chunked decoder: an unterminated trailer line trips FramingOverAllowance a
 
 test "readRequest: chunked head exceeding max_request_bytes is refused 413 and expired head deadline stalls immediately" {
     const t = std.testing;
-    const prev_max = server_state.max_request_bytes.swap(32, .monotonic);
-    defer _ = server_state.max_request_bytes.swap(prev_max, .monotonic);
+    const prev_max = server_state.shared().max_request_bytes.swap(32, .monotonic);
+    defer _ = server_state.shared().max_request_bytes.swap(prev_max, .monotonic);
 
     // Chunked head > max_request_bytes (32) must be refused 413 even for an empty 0-byte body.
     {
@@ -2086,7 +2087,7 @@ fn readWholeRequestForTest(wire: []const u8) !WholeRead {
     const head_out = try readHeadWithin(t.allocator, &conn, &hdr_buf, 1000);
     const outcome: ReadOutcome = switch (head_out) {
         .head => |h| blk: {
-            const o = try readBodyWithinLimit(t.allocator, &conn, h, 1000, server_state.max_request_bytes.load(.monotonic));
+            const o = try readBodyWithinLimit(t.allocator, &conn, h, 1000, server_state.shared().max_request_bytes.load(.monotonic));
             if (o == .request) t.allocator.free(o.request.buf);
             break :blk o;
         },
@@ -2229,9 +2230,9 @@ test "import reader enforces its reserved length independently of the general re
 
 test "Conn.close closes immediately for silent/stalled sockets and errored streams, and lingers briefly on WebSocket sessions" {
     const t = std.testing;
-    const was_shutdown = server_state.shutdown_requested.swap(false, .acq_rel);
+    const was_shutdown = runtime_state.shared().shutdown_requested.swap(false, .acq_rel);
     defer {
-        server_state.shutdown_requested.store(was_shutdown, .release);
+        runtime_state.shared().shutdown_requested.store(was_shutdown, .release);
         server_state.drainShutdownWakeIfNotRequested();
     }
     server_state.drainShutdownWakeIfNotRequested();
@@ -2496,8 +2497,8 @@ test "readChunkedRequest: read error mid-chunked body does not double-free out b
         // The write fails only once the RST is in.
         try t.expect(waitUntilReadableForTest(pair.server_fd, 2_000));
 
-        const prev_shutdown = server_state.shutdown_requested.swap(true, .acq_rel);
-        defer server_state.shutdown_requested.store(prev_shutdown, .release);
+        const prev_shutdown = runtime_state.shared().shutdown_requested.swap(true, .acq_rel);
+        defer runtime_state.shared().shutdown_requested.store(prev_shutdown, .release);
 
         try expectError(error.WriteFailed, readChunkedRequest(t.allocator, &conn, 2_000, head, "10\r\nabc", 64 * 1024));
     }

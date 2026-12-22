@@ -10,7 +10,6 @@ const kv_cache = @import("kv_cache.zig");
 const model_handle = @import("model_handle.zig");
 const ForwardCtx = model_handle.ForwardCtx;
 const mlx_util = @import("mlx_util.zig");
-const slidingDecodeMask = mlx_util.slidingDecodeMask;
 const ssm_cache = @import("ssm_cache.zig");
 const prefix_arch = @import("arch/prefix.zig");
 const attn_kernels = @import("attn_kernels.zig");
@@ -50,83 +49,6 @@ const trunk = @import("trunk.zig");
 const Trunk = trunk.Trunk;
 const trunk_kernels = @import("trunk_kernels.zig");
 
-/// Compile GELU activation for kernel fusion.
-/// Fuses 8 separate ops into 1 GPU kernel, matching mlx-lm's @mx.compile behavior.
-pub fn compileGelu(self: *Trunk) void {
-    const raw_closure = mlx.mlx_closure_new_func_payload(
-        &geluClosureCallback,
-        @ptrCast(self),
-        null,
-    );
-    var compiled = mlx.mlx_closure{ .ctx = null };
-    const rc = mlx.mlx_compile(&compiled, raw_closure, true); // shapeless=true
-    _ = mlx.mlx_closure_free(raw_closure);
-    if (rc == 0 and compiled.ctx != null) {
-        self.closures.gelu = compiled;
-        log.info("GELU compiled (kernel fusion enabled)\n", .{});
-    } else {
-        log.warn("GELU compilation failed, using uncompiled path\n", .{});
-    }
-}
-
-/// Compile GeGLU: gelu(gate) * up → single fused kernel. The silu arm is
-/// NOT routed here — mlx_compile's elementwise fusion does not reproduce
-/// the op chain's intermediate rounding (a same-binary greedy A/B diverged
-/// at token ~55), so silu gets the bit-exact `trunk_kernels.fusedSwiGLU` kernel instead.
-pub fn compileGeglu(self: *Trunk) void {
-    const raw_closure = mlx.mlx_closure_new_func_payload(
-        &gegluClosureCallback,
-        @ptrCast(self),
-        null,
-    );
-    var compiled = mlx.mlx_closure{ .ctx = null };
-    const rc = mlx.mlx_compile(&compiled, raw_closure, true);
-    _ = mlx.mlx_closure_free(raw_closure);
-    if (rc == 0 and compiled.ctx != null) {
-        self.closures.geglu = compiled;
-        log.info("GeGLU compiled (kernel fusion enabled)\n", .{});
-    }
-}
-
-fn gegluClosureCallback(res: *mlx.mlx_vector_array, input: mlx.mlx_vector_array, payload: ?*anyopaque) callconv(.c) c_int {
-    const self: *Trunk = @ptrCast(@alignCast(payload.?));
-    var gate = mlx.mlx_array_new();
-    var up = mlx.mlx_array_new();
-    if (mlx.mlx_vector_array_get(&gate, input, 0) != 0) return -1;
-    if (mlx.mlx_vector_array_get(&up, input, 1) != 0) {
-        _ = mlx.mlx_array_free(gate);
-        return -1;
-    }
-    defer _ = mlx.mlx_array_free(gate);
-    defer _ = mlx.mlx_array_free(up);
-
-    // geglu(gate, up) = gelu_approx(gate) * up
-    const activated = geluUncompiled(self, gate) catch return -1;
-    defer _ = mlx.mlx_array_free(activated);
-    var result = mlx.mlx_array_new();
-    mlx.check(mlx.mlx_multiply(&result, activated, up, self.s)) catch return -1;
-
-    const out_arr = [_]mlx.mlx_array{result};
-    res.* = mlx.mlx_vector_array_new_data(&out_arr, 1);
-    _ = mlx.mlx_array_free(result);
-    return 0;
-}
-
-fn geluClosureCallback(res: *mlx.mlx_vector_array, input: mlx.mlx_vector_array, payload: ?*anyopaque) callconv(.c) c_int {
-    const self: *Trunk = @ptrCast(@alignCast(payload.?));
-    var x = mlx.mlx_array_new();
-    const get_rc = mlx.mlx_vector_array_get(&x, input, 0);
-    if (get_rc != 0) return get_rc;
-    defer _ = mlx.mlx_array_free(x);
-
-    // gelu_approx(x) = 0.5 * x * (1 + tanh(sqrt(2/pi) * (x + 0.044715 * x³)))
-    const result = geluUncompiled(self, x) catch return -1;
-
-    const out_arr = [_]mlx.mlx_array{result};
-    res.* = mlx.mlx_vector_array_new_data(&out_arr, 1);
-    _ = mlx.mlx_array_free(result);
-    return 0;
-}
 // ── Core ops ──
 
 pub inline fn linearCtx(self: *const Trunk) linear_mod.Ctx {
@@ -134,17 +56,17 @@ pub inline fn linearCtx(self: *const Trunk) linear_mod.Ctx {
 }
 
 pub inline fn qmatmul(self: *const Trunk, x: mlx.mlx_array, lin: *const Linear) !mlx.mlx_array {
-    if (trunk.linear_tap) |tap| tap.record(tap.ctx, lin.weight(), x);
+    if (trunk.shared().linear_tap) |tap| tap.record(tap.ctx, lin.weight(), x);
     return lin.apply(self.linearCtx(), x);
 }
 
 pub inline fn qmatmulJoinedTrellis(self: *const Trunk, x: mlx.mlx_array, lin: *const Linear) !mlx.mlx_array {
-    if (trunk.linear_tap) |tap| tap.record(tap.ctx, lin.weight(), x);
+    if (trunk.shared().linear_tap) |tap| tap.record(tap.ctx, lin.weight(), x);
     return lin.applyJoinedTrellis(self.linearCtx(), x);
 }
 
 pub inline fn qmatmulShared(self: *const Trunk, x: mlx.mlx_array, linears: []const *const Linear, outs: []mlx.mlx_array) !void {
-    if (trunk.linear_tap) |tap| {
+    if (trunk.shared().linear_tap) |tap| {
         for (linears) |lin| tap.record(tap.ctx, lin.weight(), x);
     }
     return Linear.applyShared(self.linearCtx(), x, linears, outs);
@@ -233,9 +155,8 @@ pub inline fn rmsNorm(self: *const Trunk, x: mlx.mlx_array, w: mlx.mlx_array) !m
 }
 
 /// Raw embedding-table lookup: gather + dequant — no
-/// normed-embeddings RMS norm, no emb.scale. The DFlash noise embeds are
-/// contractually the raw table rows (the reference calls `F.embedding`
-/// on the weight directly — the un-foldable embed norm is exactly what
+/// normed-embeddings RMS norm, no emb.scale. Draft embeddings use
+/// the raw table rows directly (`F.embedding` on the weight).
 /// makes this hook possible); the trunk's own forward goes through
 /// `embedding`, which layers the norm/scale on top of this. Returns
 /// `[B, L, hidden]` bf16 (MiMo dense tables retain their dtype), caller frees.
@@ -457,52 +378,6 @@ pub fn applyVisionEmbeddingsWith(self: *Trunk, ctx: *ForwardCtx, h: mlx.mlx_arra
 
 // ── Activation functions ──
 
-/// GELU approximate: dispatches to compiled (fused kernel) when available.
-fn gelu(self: *const Trunk, x: mlx.mlx_array) !mlx.mlx_array {
-    if (self.closures.gelu) |compiled| {
-        const in_arr = [_]mlx.mlx_array{x};
-        const in_vec = mlx.mlx_vector_array_new_data(&in_arr, 1);
-        defer _ = mlx.mlx_vector_array_free(in_vec);
-        var out_vec = mlx.mlx_vector_array{ .ctx = null };
-        try mlx.check(mlx.mlx_closure_apply(&out_vec, compiled, in_vec));
-        defer _ = mlx.mlx_vector_array_free(out_vec);
-        var result = mlx.mlx_array_new();
-        errdefer _ = mlx.mlx_array_free(result);
-        try mlx.check(mlx.mlx_vector_array_get(&result, out_vec, 0));
-        return result;
-    }
-    return geluUncompiled(self, x);
-}
-
-/// Raw GELU implementation (8 ops, used as fallback and as compilation source).
-fn geluUncompiled(self: *const Trunk, x: mlx.mlx_array) !mlx.mlx_array {
-    var x3 = mlx.mlx_array_new();
-    defer _ = mlx.mlx_array_free(x3);
-    try mlx.check(mlx.mlx_power(&x3, x, self.scalars.three.?, self.s));
-    var inner = mlx.mlx_array_new();
-    defer _ = mlx.mlx_array_free(inner);
-    try mlx.check(mlx.mlx_multiply(&inner, self.scalars.gelu_inner.?, x3, self.s));
-    var sum = mlx.mlx_array_new();
-    defer _ = mlx.mlx_array_free(sum);
-    try mlx.check(mlx.mlx_add(&sum, x, inner, self.s));
-    var scaled_val = mlx.mlx_array_new();
-    defer _ = mlx.mlx_array_free(scaled_val);
-    try mlx.check(mlx.mlx_multiply(&scaled_val, self.scalars.gelu_coeff.?, sum, self.s));
-    var tanh_val = mlx.mlx_array_new();
-    defer _ = mlx.mlx_array_free(tanh_val);
-    try mlx.check(mlx.mlx_tanh(&tanh_val, scaled_val, self.s));
-    var one_plus = mlx.mlx_array_new();
-    defer _ = mlx.mlx_array_free(one_plus);
-    try mlx.check(mlx.mlx_add(&one_plus, self.scalars.one, tanh_val, self.s));
-    var x_times = mlx.mlx_array_new();
-    defer _ = mlx.mlx_array_free(x_times);
-    try mlx.check(mlx.mlx_multiply(&x_times, x, one_plus, self.s));
-    var result = mlx.mlx_array_new();
-    errdefer _ = mlx.mlx_array_free(result);
-    try mlx.check(mlx.mlx_multiply(&result, x_times, self.scalars.half, self.s));
-    return result;
-}
-
 pub fn silu(self: *const Trunk, x: mlx.mlx_array) !mlx.mlx_array {
     if (try mlx.engine.fusedChain(chains.silu, self.s, &.{x})) |y| return y;
     var sig = mlx.mlx_array_new();
@@ -514,99 +389,14 @@ pub fn silu(self: *const Trunk, x: mlx.mlx_array) !mlx.mlx_array {
     return result;
 }
 
-inline fn mlpActivation(self: *const Trunk, x: mlx.mlx_array) !mlx.mlx_array {
-    return switch (self.config.hidden_act) {
-        .gelu_approx => gelu(self, x),
-        .gelu => geluErf(self, x),
-        .silu => self.silu(x),
-        .relu_sq => reluSquared(self, x),
-    };
-}
-
-/// Exact GELU: 0.5 * x * (1 + erf(x / sqrt(2))), in the activation dtype.
-fn geluErf(self: *const Trunk, x: mlx.mlx_array) !mlx.mlx_array {
-    const dt = mlx.mlx_array_dtype(x);
-    const slot: ?usize = switch (dt) {
-        .bfloat16 => 0,
-        .float16 => 1,
-        .float32 => 2,
-        else => null,
-    };
-    var scratch: mlx.mlx_array = .{ .ctx = null };
-    defer if (scratch.ctx != null) {
-        _ = mlx.mlx_array_free(scratch);
-    };
-    const kept: ?*trunk.TrunkConsts = if (slot != null) self.cells.consts else null;
-    const inv_sqrt2 = if (kept) |c| blk: {
-        const i = slot.?;
-        if (c.inv_sqrt2[i]) |a| break :blk a;
-        const scope = mlx.engine.enter(self.s);
-        defer scope.end();
-        if (mlx.engine.isStream(self.s) and mlx.engine.planActive()) {
-            scratch = try scalarOf(0.70710678118654752, dt, self.s);
-            break :blk scratch;
-        }
-        c.inv_sqrt2[i] = try scalarOf(0.70710678118654752, dt, self.s);
-        break :blk c.inv_sqrt2[i].?;
-    } else blk: {
-        const scope = mlx.engine.enter(self.s);
-        defer scope.end();
-        scratch = try scalarOf(0.70710678118654752, dt, self.s);
-        break :blk scratch;
-    };
-    var scaled = mlx.mlx_array_new();
-    defer _ = mlx.mlx_array_free(scaled);
-    try mlx.check(mlx.mlx_multiply(&scaled, x, inv_sqrt2, self.s));
-    var erf = mlx.mlx_array_new();
-    defer _ = mlx.mlx_array_free(erf);
-    try mlx.check(mlx.mlx_erf(&erf, scaled, self.s));
-    var one_plus = mlx.mlx_array_new();
-    defer _ = mlx.mlx_array_free(one_plus);
-    try mlx.check(mlx.mlx_add(&one_plus, self.scalars.one, erf, self.s));
-    var x_times = mlx.mlx_array_new();
-    defer _ = mlx.mlx_array_free(x_times);
-    try mlx.check(mlx.mlx_multiply(&x_times, x, one_plus, self.s));
-    var result = mlx.mlx_array_new();
-    errdefer _ = mlx.mlx_array_free(result);
-    try mlx.check(mlx.mlx_multiply(&result, x_times, self.scalars.half, self.s));
-    return result;
-}
-
-fn reluSquared(self: *const Trunk, x: mlx.mlx_array) !mlx.mlx_array {
-    var relu = mlx.mlx_array_new();
-    defer _ = mlx.mlx_array_free(relu);
-    const mask_scalars = try maskScalars(self);
-    defer mask_scalars.deinit();
-    try mlx.check(mlx.mlx_maximum(&relu, x, mask_scalars.zero, self.s));
-    var result = mlx.mlx_array_new();
-    errdefer _ = mlx.mlx_array_free(result);
-    try mlx.check(mlx.mlx_square(&result, relu, self.s));
-    return result;
-}
-
 // ── Conv1d with cache (GatedDeltaNet) ──
 
-/// Fused GeGLU: gelu(gate) * up in a single compiled kernel.
-/// Falls back to separate ops if not compiled.
+/// Fused SwiGLU (`silu(gate) * up`): takes `trunk_kernels.fusedSwiGLU` when eligible,
+/// else runs the composed `silu(gate) * up` fallback.
 pub fn computeGeglu(self: *const Trunk, gate: mlx.mlx_array, up: mlx.mlx_array) !mlx.mlx_array {
-    if (self.closures.geglu) |compiled| {
-        const in_arr = [_]mlx.mlx_array{ gate, up };
-        const in_vec = mlx.mlx_vector_array_new_data(&in_arr, 2);
-        defer _ = mlx.mlx_vector_array_free(in_vec);
-        var out_vec = mlx.mlx_vector_array{ .ctx = null };
-        try mlx.check(mlx.mlx_closure_apply(&out_vec, compiled, in_vec));
-        defer _ = mlx.mlx_vector_array_free(out_vec);
-        var result = mlx.mlx_array_new();
-        errdefer _ = mlx.mlx_array_free(result);
-        try mlx.check(mlx.mlx_vector_array_get(&result, out_vec, 0));
-        return result;
-    }
-    // silu: one bit-exact fused kernel (see trunk_kernels.fusedSwiGLU).
-    if (self.config.hidden_act == .silu) {
-        if (try trunk_kernels.fusedSwiGLU(self.s, gate, up)) |fused| return fused;
-    }
-    // Fallback: separate activation + multiply
-    const activated = try mlpActivation(self, gate);
+    if (self.config.hidden_act != .silu) return error.UnsupportedActivation;
+    if (try trunk_kernels.fusedSwiGLU(self.s, gate, up)) |fused| return fused;
+    const activated = try self.silu(gate);
     defer _ = mlx.mlx_array_free(activated);
     var result = mlx.mlx_array_new();
     errdefer _ = mlx.mlx_array_free(result);
@@ -742,12 +532,6 @@ pub fn decodeAsyncLadderStride(raw: ?[]const u8) u32 {
 
 const DECODE_ASYNC_LADDER_AUTO: u32 = 8;
 
-/// Fire the ladder at this layer boundary, if it is one. `h` is the live
-/// residual; handing it to `mlx_async_eval` starts every op it depends on.
-pub fn ladderStep(self: *Trunk, h: mlx.mlx_array, layer_idx: usize, seq_len: c_int) void {
-    ladderStepMulti(&.{h}, self.decode_async_ladder, layer_idx, seq_len);
-}
-
 pub fn ladderStepMulti(arrs: []const mlx.mlx_array, stride: u32, layer_idx: usize, seq_len: c_int) void {
     if (seq_len != 1 or stride == 0 or (layer_idx + 1) % stride != 0) return;
     const vec = mlx.mlx_vector_array_new_data(arrs.ptr, arrs.len);
@@ -812,8 +596,8 @@ pub fn bindOwnRows(self: *Trunk, rows: usize) void {
 /// then resets the cache so the first real request starts from clean state.
 /// Idempotent — calling twice is wasted work but not incorrect.
 pub fn warmupTrunk(self: *Trunk) !void {
-    forward_diag.moe_dump_warmup_depth += 1;
-    defer forward_diag.moe_dump_warmup_depth -= 1;
+    forward_diag.shared().moe_dump_warmup_depth += 1;
+    defer forward_diag.shared().moe_dump_warmup_depth -= 1;
     const dummy_id: i32 = 0; // BOS-ish placeholder; the actual id doesn't matter for warmup
     const decode_shape = [_]c_int{ 1, 1 };
     const decode_input = try mlx.newData(&dummy_id, &decode_shape, .int32);
@@ -832,7 +616,7 @@ pub fn warmupTrunk(self: *Trunk) !void {
         }
         try mlx.check(mlx.mlx_eval(eval_vec));
     }
-    if (mlx.engine.isStream(self.s)) mlx.engine.trim() else _ = mlx.mlx_clear_cache();
+    mlx.engine.trim();
 
     // Reset before the prefill-shape pass so we exercise the cold-init path,
     // not the partial-cache path.
@@ -855,90 +639,8 @@ pub fn warmupTrunk(self: *Trunk) !void {
         }
         try mlx.check(mlx.mlx_eval(eval_vec));
     }
-    // Pre-compile active FP8/MXFP8 INT8 NAX prefill kernels on legacy MLX paths
-    // (no-op on Cooler where `sushi.metallib` precompiles them, or on non-FP8 models).
-    {
-        const fp8_block = @import("fp8_block.zig");
-        var has_fp8_block_dense = self.config.fp8_block128_trunk;
-        var qkv_splits: [8]fp8_block.RowSplit = undefined;
-        var qkv_split_len: usize = 0;
-        if (self.moe_layers) |layers| {
-            for (layers, 0..) |*lw, li| {
-                switch (lw.attn) {
-                    .full => |*fa| {
-                        if (fa.q == .fp8_block or fa.k == .fp8_block or fa.v == .fp8_block or fa.o == .fp8_block) {
-                            has_fp8_block_dense = true;
-                        }
-                        if (fa.q == .fp8_block and fa.k == .absent and fa.v == .absent and fa.q_s.ctx != null) {
-                            const cfg = &self.config;
-                            const l: u32 = @intCast(li);
-                            const h_count: usize = cfg.layerNumHeads(l);
-                            const kv_h: usize = cfg.layerKVHeads(l);
-                            const hd: usize = cfg.layerHeadDim(l);
-                            const vhd: usize = cfg.layerVHeadDim(l);
-                            const s_sh = mlx.getShape(fa.q_s);
-                            if (s_sh.len >= 1 and s_sh[0] > 0 and h_count > 0 and kv_h > 0 and hd > 0 and vhd > 0) {
-                                if (fp8_block.RowSplit.qkv(h_count * hd, kv_h * hd, kv_h * vhd, @intCast(s_sh[0]))) |raw_split| {
-                                    var split = raw_split;
-                                    split.v_scale = cfg.attention_value_scale;
-                                    const vsb: u32 = @bitCast(split.v_scale);
-                                    var seen = false;
-                                    for (qkv_splits[0..qkv_split_len]) |prev| {
-                                        if (prev.tp == split.tp and std.mem.eql(u32, &prev.parts, &split.parts) and @as(u32, @bitCast(prev.v_scale)) == vsb) {
-                                            seen = true;
-                                            break;
-                                        }
-                                    }
-                                    if (!seen and qkv_split_len < qkv_splits.len) {
-                                        qkv_splits[qkv_split_len] = split;
-                                        qkv_split_len += 1;
-                                    }
-                                } else |_| {}
-                            }
-                        }
-                    },
-                    .linear => |*la| {
-                        if (la.qkv == .fp8_block or la.z == .fp8_block or la.out == .fp8_block) has_fp8_block_dense = true;
-                    },
-                }
-                switch (lw.mlp) {
-                    .dense => |*dm| {
-                        if (dm.gate == .fp8_block or dm.up == .fp8_block or dm.down == .fp8_block) has_fp8_block_dense = true;
-                    },
-                    .moe => |*mm| {
-                        if (mm.shared_gate == .fp8_block or mm.shared_up == .fp8_block or mm.shared_down == .fp8_block) has_fp8_block_dense = true;
-                    },
-                }
-            }
-        }
-        const has_fp8_block_gather = self.config.expert_layout == .fp8_individual and self.config.num_experts > 0;
-        const has_mxfp8_dense = self.config.quant_mode == .mxfp8;
-        if (has_fp8_block_dense or qkv_split_len > 0 or has_fp8_block_gather or has_mxfp8_dense) {
-            const res_dtype: mlx.mlx_dtype = if (self.emb.s.ctx == null and self.emb.w.ctx != null and arch_config.fact(&self.config, "residual_from_embedding"))
-                mlx.mlx_array_dtype(self.emb.w)
-            else
-                .bfloat16;
-            try @import("fp8_int8_nax.zig").warmMlxKernels(self.s, .{
-                .dtype = res_dtype,
-                .fp8_block_dense = has_fp8_block_dense,
-                .fp8_block_qkv_splits = qkv_splits[0..qkv_split_len],
-                .fp8_block_gather = has_fp8_block_gather,
-                .mxfp8_dense = has_mxfp8_dense,
-                .mxfp8_gather = false,
-            });
-        }
-    }
     try self.resetCache();
-    if (mlx.engine.isStream(self.s)) mlx.engine.trim() else _ = mlx.mlx_clear_cache();
-
-    // Warm legacy MLX Metal JIT pipelines for active affine INT8 NAX specs on tiny synthetic
-    // tensors (< 0.1 ms GPU) so the first wide prefill avoids a ~570 ms JIT stall.
-    // Skipped on Sushi Cooler (uses precompiled `sushi.metallib`).
-    const affine_int8_nax = @import("affine_int8_nax.zig");
-    const nax_gate = @import("nax_gate.zig");
-    if (!mlx.engine.isStream(self.s) and affine_int8_nax.enabled() and nax_gate.verifyQmmNaxAvailable()) {
-        try affine_int8_nax.warmMlxKernelsForConfig(self.s, &self.config);
-    }
+    mlx.engine.trim();
 }
 
 // A throw-away slot for the spec warm-up: its own KV, SSM entries and context, so nothing
@@ -1079,7 +781,7 @@ pub const VerifyRollback = struct {
             xfm.allocator.free(states);
         }
         for (entries, states) |*entry, *saved| {
-            var snap = try ssm_cache.ssmSnapshotExactWith(entry, xfm.s, prefix_arch.aux.ssm_hooks);
+            var snap = try ssm_cache.ssmSnapshotExactWith(entry, xfm.s, prefix_arch.aux.ssmHooks());
             errdefer ssmSnapshotDeinit(&snap);
             const qsa = try prefix_arch.aux.verifyQsaCapture(xfm.allocator, entry, &snap, xfm.s);
             saved.* = .{
@@ -1157,8 +859,8 @@ pub fn forwardRowAxisVerify(
         kv_cache.row_axis_verify_logged = true;
         log.info("[batched] row-axis mtp verify engaged (slots={d}, width={d})\n", .{ token_rows.len, mlx.getShape(token_rows[0])[1] });
     }
-    verify_moe.group_rows = token_rows.len;
-    defer verify_moe.group_rows = 1;
+    verify_moe.shared().group_rows = token_rows.len;
+    defer verify_moe.shared().group_rows = 1;
     if (row_ns) |ns| @memset(ns[0..token_rows.len], 0);
     self.spec.verify_laps = .{};
     self.releaseJoinedVerifyLogits();
@@ -1440,7 +1142,7 @@ pub fn ropeInvFreq(self: *Trunk, rope_dims: c_int, theta: f32) !mlx.mlx_array {
     var inv_freq = mlx.mlx_array_new();
     errdefer _ = mlx.mlx_array_free(inv_freq);
     try mlx.check(mlx.mlx_exp(&inv_freq, jl, self.s)); // [half]
-    if (@import("tensor/plan/plan_api.zig").session.mode == .off) {
+    if (@import("tensor/plan/plan_api.zig").current().mode == .off) {
         if (self.cells.consts) |c| for (&c.rope_inv) |*slot| if (slot.* == null) {
             var kept = mlx.mlx_array_new();
             try mlx.check(mlx.mlx_array_set(&kept, inv_freq));
@@ -1773,14 +1475,6 @@ pub fn prepareSharedConsts(self: *Trunk, rope_dims: c_int, theta: f32) !void {
     const ms = try maskScalars(self);
     ms.deinit();
     if (self.cells.consts) |c| {
-        const dts = [_]mlx.mlx_dtype{ .bfloat16, .float16, .float32 };
-        for (dts, 0..) |dt, i| {
-            if (c.inv_sqrt2[i] == null) {
-                const a = try scalarOf(0.70710678118654752, dt, self.s);
-                try mlx.check(mlx.mlx_array_eval(a));
-                c.inv_sqrt2[i] = a;
-            }
-        }
         if (c.mask_zero) |z| try mlx.check(mlx.mlx_array_eval(z));
         if (c.mask_neg_inf) |ni| try mlx.check(mlx.mlx_array_eval(ni));
     }
@@ -1820,7 +1514,7 @@ pub const GdnVerifyInputs = struct {
 /// INT8 NAX directly. Frees `*gate` and `*up` immediately after quantization (setting both to null-ctx)
 /// BEFORE launching `down`, eliminating both the intermediate BF16 activation buffer and live overlap.
 pub fn swigluDownPreQuant(self: *Trunk, gate: *mlx.mlx_array, up: *mlx.mlx_array, down: *const Linear) !?mlx.mlx_array {
-    if (self.config.hidden_act != .silu or self.closures.geglu != null or trunk.linear_tap != null) return null;
+    if (self.config.hidden_act != .silu or trunk.shared().linear_tap != null) return null;
     if (gate.ctx == null or up.ctx == null) return null;
     const gsh = mlx.getShape(gate.*);
     if (gsh.len < 2 or gsh.len > 8) return null;
@@ -1928,72 +1622,3 @@ const MaskScalars = struct {
         _ = mlx.mlx_array_free(self.neg_inf);
     }
 };
-
-fn createCausalMask(self: *const Trunk, q_len: c_int, kv_len: c_int) !mlx.mlx_array {
-    const offset_val = kv_len - q_len;
-    const shape = [_]c_int{ q_len, kv_len };
-    var ones = mlx.mlx_array_new();
-    defer _ = mlx.mlx_array_free(ones);
-    try mlx.check(mlx.mlx_full(&ones, &shape, 2, self.scalars.one, .bfloat16, self.s));
-    var upper = mlx.mlx_array_new();
-    defer _ = mlx.mlx_array_free(upper);
-    try mlx.check(mlx.mlx_triu(&upper, ones, offset_val + 1, self.s));
-    var bool_upper = mlx.mlx_array_new();
-    defer _ = mlx.mlx_array_free(bool_upper);
-    try mlx.check(mlx.mlx_astype(&bool_upper, upper, .bool_, self.s));
-    const mask_scalars = try maskScalars(self);
-    defer mask_scalars.deinit();
-    var mask = mlx.mlx_array_new();
-    defer _ = mlx.mlx_array_free(mask);
-    try mlx.check(mlx.mlx_where(&mask, bool_upper, mask_scalars.neg_inf, mask_scalars.zero, self.s));
-    const mask_shape = [_]c_int{ 1, 1, q_len, kv_len };
-    var mask_4d = mlx.mlx_array_new();
-    errdefer _ = mlx.mlx_array_free(mask_4d);
-    try mlx.check(mlx.mlx_reshape(&mask_4d, mask, &mask_shape, 4, self.s));
-    return mask_4d;
-}
-
-pub fn createSlidingWindowDecodeMask(self: *const Trunk, kv_len: c_int, window: c_int) !mlx.mlx_array {
-    return slidingDecodeMask(self.s, kv_len, window);
-}
-
-pub fn createSlidingWindowMask(self: *const Trunk, q_len: c_int, kv_len: c_int, window: c_int) !mlx.mlx_array {
-    const causal = try createCausalMask(self, q_len, kv_len);
-    defer _ = mlx.mlx_array_free(causal);
-    const offset_val = kv_len - q_len;
-    var row_idx = mlx.mlx_array_new();
-    defer _ = mlx.mlx_array_free(row_idx);
-    try mlx.check(mlx.mlx_arange(&row_idx, @floatFromInt(offset_val), @floatFromInt(offset_val + q_len), 1, .int32, self.s));
-    var col_idx = mlx.mlx_array_new();
-    defer _ = mlx.mlx_array_free(col_idx);
-    try mlx.check(mlx.mlx_arange(&col_idx, 0, @floatFromInt(kv_len), 1, .int32, self.s));
-    const row_shape = [_]c_int{ q_len, 1 };
-    const col_shape = [_]c_int{ 1, kv_len };
-    var row_r = mlx.mlx_array_new();
-    defer _ = mlx.mlx_array_free(row_r);
-    var col_r = mlx.mlx_array_new();
-    defer _ = mlx.mlx_array_free(col_r);
-    try mlx.check(mlx.mlx_reshape(&row_r, row_idx, &row_shape, 2, self.s));
-    try mlx.check(mlx.mlx_reshape(&col_r, col_idx, &col_shape, 2, self.s));
-    var dist = mlx.mlx_array_new();
-    defer _ = mlx.mlx_array_free(dist);
-    try mlx.check(mlx.mlx_subtract(&dist, row_r, col_r, self.s));
-    const window_arr = try mlx.newInt(window);
-    defer _ = mlx.mlx_array_free(window_arr);
-    var too_far = mlx.mlx_array_new();
-    defer _ = mlx.mlx_array_free(too_far);
-    try mlx.check(mlx.mlx_greater_equal(&too_far, dist, window_arr, self.s));
-    const mask_scalars = try maskScalars(self);
-    defer mask_scalars.deinit();
-    var sw_mask = mlx.mlx_array_new();
-    defer _ = mlx.mlx_array_free(sw_mask);
-    try mlx.check(mlx.mlx_where(&sw_mask, too_far, mask_scalars.neg_inf, mask_scalars.zero, self.s));
-    const mask_shape = [_]c_int{ 1, 1, q_len, kv_len };
-    var sw_4d = mlx.mlx_array_new();
-    defer _ = mlx.mlx_array_free(sw_4d);
-    try mlx.check(mlx.mlx_reshape(&sw_4d, sw_mask, &mask_shape, 4, self.s));
-    var combined = mlx.mlx_array_new();
-    errdefer _ = mlx.mlx_array_free(combined);
-    try mlx.check(mlx.mlx_add(&combined, causal, sw_4d, self.s));
-    return combined;
-}

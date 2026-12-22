@@ -277,6 +277,7 @@ pub const UnSameOp = enum(i32) {
     sin = 15,
     log1p = 16,
     sign = 17,
+    round = 18,
 };
 
 /// `FC_OP` selector values for `sushi_ops_tern_same_{v,i32,w}_{T}` (`(T, T, T) -> T`, floats).
@@ -355,6 +356,7 @@ pub const un_same_cases = [_]FoldedCase{
     .{ .op_id = @intFromEnum(UnSameOp.sin), .tag = "un_sin", .expr = "$O(metal::precise::sin(x))", .rule = .float_same },
     .{ .op_id = @intFromEnum(UnSameOp.log1p), .tag = "un_log1p", .expr = "sushi_log1p(x)", .rule = .float_same },
     .{ .op_id = @intFromEnum(UnSameOp.sign), .tag = "un_sign", .expr = "sushi_sign(x)", .rule = .all_same },
+    .{ .op_id = @intFromEnum(UnSameOp.round), .tag = "un_round", .expr = "sushi_rint(x)", .rule = .all_same },
 };
 
 pub const tern_same_cases = [_]FoldedCase{
@@ -1037,5 +1039,10 @@ pub const ops_metal_helpers =
     \\inline bfloat16_t sushi_floor(bfloat16_t x) { return bfloat16_t(metal::floor(float(x))); }
     \\template <typename T> metal::enable_if_t<metal::is_integral_v<T>, T> sushi_floor(T x) { return x; }
     \\inline bool sushi_floor(bool x) { return x; }
+    \\inline float sushi_rint(float x) { return metal::rint(x); }
+    \\inline float16_t sushi_rint(float16_t x) { return float16_t(metal::rint(float(x))); }
+    \\inline bfloat16_t sushi_rint(bfloat16_t x) { return bfloat16_t(metal::rint(float(x))); }
+    \\template <typename T> metal::enable_if_t<metal::is_integral_v<T>, T> sushi_rint(T x) { return x; }
+    \\inline bool sushi_rint(bool x) { return x; }
     \\
 ;

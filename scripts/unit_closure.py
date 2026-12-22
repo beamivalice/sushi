@@ -1,0 +1,975 @@
+#!/usr/bin/env python3
+"""Static Zig @import closure and SCC analyzer for Sushi's planned -Dunits build.
+
+Zig keys compilation cache invalidation on every source file reachable through
+`@import(...)` (including inline `test` blocks). Under `-Dunits`, each unit must
+stay within its allowed import closure so single-unit edits recompile only that
+unit instead of pulling the monolithic graph.
+
+Planned units:
+  sushibar, gen-metallib, cooler, exl3, qwen4, dsv41, step5,
+  bento, engine, host
+
+Usage:
+  python3 scripts/unit_closure.py --report [unit ...]
+  python3 scripts/unit_closure.py --strict [unit ...]
+  python3 scripts/unit_closure.py --summary [unit ...]
+  python3 scripts/unit_closure.py --strict --except host,engine
+"""
+
+import argparse
+import os
+import re
+import sys
+
+# Matches @import("...") after line-comment stripping.
+IMP_RE = re.compile(r'@import\(\s*"([^"]+)"\s*\)')
+
+# Named Zig build modules mapped to their src/ entrypoints when resolving edges.
+NAMED_MODULES = {
+    "sushi_exl3": "src/exl3/root.zig",
+    "sushi_exl3_spec": "src/exl3_spec.zig",
+    "sushi_device": "src/device.zig",
+    "sushi_mxfp8": "src/bento/codecs/mxfp8.zig",
+    "sushi_bento": "src/bento/root.zig",
+    "bento_host": "src/bento_host.zig",
+    "webp": "src/webp/unit.zig",
+}
+
+# Leaf utilities safe to share across units.
+COMMON_LEAVES = (
+    "src/io_util.zig",
+    "src/shared_cell.zig",
+    "src/err_name.zig",
+    "src/device.zig",
+    "src/chip.zig",
+    "src/log.zig",
+    "src/wired_pin.zig",
+    "src/fill_marks.zig",
+    "src/xxh3.zig",
+    "src/default_port.zig",
+    "src/byte_budget.zig",
+    "src/transient_peak.zig",
+    "src/uncached_read.zig",
+    "src/folder_identity.zig",
+    "src/metal_minify.zig",
+    "src/exl3_spec.zig",
+    "src/engine_digest_abi.zig",
+    "src/metallib_resolve_abi.zig",
+    "src/metallib_path.zig",
+    "src/unit_split.zig",
+    "src/unit_call.zig",
+    "src/cli_error.zig",
+    "src/http_head.zig",
+    "src/test_expect.zig",
+)
+
+ALL_ARCH_FOLDERS = ("qwen4", "dsv41", "step5", "mistral5")
+ARCH_PREFIXES = tuple(f"src/{a}/" for a in ALL_ARCH_FOLDERS)
+ARCH_KERNEL_PREFIXES = tuple(f"src/kernels/{a}/" for a in ALL_ARCH_FOLDERS)
+
+HOST_ONLY_PREFIXES = (
+    "src/mcp/",
+    "src/webui/",
+    "src/sushibar/",
+    "src/sushibar_main.zig",
+    "src/http",
+    "src/server.zig",
+    "src/server_state.zig",
+    "src/cli",
+    "src/chat_completions.zig",
+    "src/completions.zig",
+    "src/responses",
+    "src/anthropic.zig",
+    "src/gemini",
+    "src/models_api.zig",
+    "src/settings_api.zig",
+    "src/ws.zig",
+    "src/webui.zig",
+    "src/launch.zig",
+    "src/update.zig",
+    "src/downloads.zig",
+    "src/repl_",
+    "src/workspace_fs.zig",
+    "src/web_tools.zig",
+    "src/zcode_launch.zig",
+)
+
+
+def _matches_any(path, rules):
+    for r in rules:
+        if r.endswith("/"):
+            if path.startswith(r):
+                return True
+        elif path == r or (r.endswith("_") and path.startswith(r)):
+            return True
+        elif path.startswith(r) and not r.endswith(".zig"):
+            return True
+    return False
+
+
+def _allow_sushibar(path):
+    return (
+        path in COMMON_LEAVES
+        or path == "src/sushibar_main.zig"
+        or path.startswith("src/sushibar/")
+        or path in (
+            "src/download_progress.zig",
+            "src/text/json_text.zig",
+            "src/text/utf8_seq.zig",
+            "src/text/tag_lead.zig",
+            "src/version.zig",
+        )
+    )
+
+
+def _allow_gen_metallib(path):
+    if path in COMMON_LEAVES:
+        return True
+    if path in (
+        "src/metallib_gen_main.zig",
+        "src/metallib_catalog.zig",
+        "src/metallib_exl3_host.zig",
+        "src/arch/meta.zig",
+        "src/arch/metallib_registry.zig",
+        "src/metal.zig",
+        "src/metal_keys.zig",
+        "src/tensor/chains.zig",
+        "src/timeline_trace.zig",
+    ):
+        return True
+    if path.startswith(("src/tensor/metallib", "src/tensor/kernel", "src/kernels/", "src/exl3/")):
+        return True
+    if re.match(r"^src/[^/]+/(metallib|msl|.*_msl)\.zig$", path):
+        return True
+    return False
+
+
+def _allow_cooler(path):
+    if path in COMMON_LEAVES:
+        return True
+    if path in (
+        "src/metal.zig",
+        "src/timeline_trace.zig",
+        "src/mlx.zig",
+        "src/cooler_unit.zig",
+        "src/cooler_call.zig",
+        "src/kv_offload/types.zig",
+        "src/pipeline_manifest.zig",
+        "src/cooler_pipelines.zig",
+        "src/cooler_side.zig",
+        "src/arch/meta.zig",
+    ):
+        return True
+    if path.startswith("src/tensor/"):
+        return True
+    return False
+
+
+def _allow_exl3(path):
+    if path in COMMON_LEAVES:
+        return True
+    if path.startswith(("src/exl3/", "src/tensor/")):
+        return True
+    if path in (
+        "src/metal.zig",
+        "src/timeline_trace.zig",
+        "src/mlx.zig",
+        "src/cooler_call.zig",
+        "src/exl3_unit_host.zig",
+        "src/kv_offload/types.zig",
+        "src/pipeline_manifest.zig",
+        "src/cooler_pipelines.zig",
+        "src/cooler_side.zig",
+        "src/arch/meta.zig",
+    ):
+        return True
+    return False
+
+
+ENGRAM_IMPL_FILES = (
+    "src/engram.zig",
+    "src/engram_store.zig",
+    "src/engram_exports.zig",
+    "src/engram_backend.zig",
+    "src/engram_unit.zig",
+)
+
+MEDIA_IMPL_FILES = (
+    "src/request_media.zig",
+    "src/vision.zig",
+    "src/vision_queue.zig",
+    "src/media_exports.zig",
+    "src/media_backend.zig",
+    "src/media_unit.zig",
+)
+
+SERVER_API_IMPL_FILES = (
+    "src/settings_api.zig",
+    "src/responses_api.zig",
+    "src/models_api.zig",
+    "src/chat_completions.zig",
+    "src/anthropic.zig",
+    "src/gemini_api.zig",
+    "src/webui.zig",
+    "src/server_api_exports.zig",
+    "src/server_api_backend.zig",
+    "src/server_api_unit.zig",
+)
+
+SERVER_API_FORBIDDEN_HOST_PREFIXES = (
+    "src/mcp/",
+    "src/sushibar/",
+    "src/sushibar_main.zig",
+    "src/server.zig",
+    "src/cli",
+    "src/main",
+    "src/completions.zig",
+    "src/launch.zig",
+    "src/update.zig",
+    "src/pack_update.zig",
+    "src/loop_download.zig",
+    "src/downloads.zig",
+    "src/repl_",
+    "src/workspace_fs.zig",
+    "src/web_tools.zig",
+    "src/zcode_launch.zig",
+    "src/host_exports.zig",
+    "src/host_backend.zig",
+    "src/host_unit.zig",
+)
+
+SERVER_API_FORBIDDEN_ENGINE_FILES = (
+    "src/scheduler.zig",
+    "src/scheduler/inference_loop.zig",
+    "src/scheduler/decode_tick.zig",
+    "src/scheduler/model_lifecycle.zig",
+    "src/scheduler/queue_ops.zig",
+    "src/scheduler/test_harness.zig",
+    "src/model_load.zig",
+    "src/model_load/weights.zig",
+    "src/model_load/streaming.zig",
+    "src/model_load/warmup.zig",
+    "src/model_load/cooler_lifecycle.zig",
+    "src/model_load/prefix_attach.zig",
+)
+
+
+def _is_webp_impl(path):
+    return path.startswith("src/webp/")
+
+
+def _make_arch_allow(arch):
+    other_arches = tuple(f"src/{a}/" for a in ALL_ARCH_FOLDERS if a != arch)
+    other_kernels = tuple(f"src/kernels/{a}/" for a in ALL_ARCH_FOLDERS if a != arch)
+
+    def _allow(path):
+        if path in COMMON_LEAVES:
+            return True
+        if path == "src/arch/registry.zig":
+            return False
+        if path in ENGRAM_IMPL_FILES or path in MEDIA_IMPL_FILES or _is_webp_impl(path):
+            return False
+        if path.startswith(other_arches) or path.startswith(other_kernels):
+            return False
+        if _matches_any(path, HOST_ONLY_PREFIXES):
+            return False
+        if path == "src/scheduler.zig" or path.startswith("src/scheduler/"):
+            return False
+        return True
+
+    return _allow
+
+
+BENTO_ARCH_FAMILIES = ("qwen4", "dsv41", "step5", "mistral5")
+BENTO_ARCH_CLI_ALLOW = {
+    "src/bento/arch/qwen4_types.zig",
+    "src/bento/arch/qwen4_sigs.zig",
+    "src/bento/arch/qwen4_call.zig",
+    "src/bento/arch/dsv41_types.zig",
+    "src/bento/arch/dsv41_sigs.zig",
+    "src/bento/arch/dsv41_call.zig",
+    "src/bento/arch/step5_types.zig",
+    "src/bento/arch/step5_sigs.zig",
+    "src/bento/arch/step5_call.zig",
+    "src/bento/arch/mistral5_types.zig",
+    "src/bento/arch/mistral5_sigs.zig",
+    "src/bento/arch/mistral5_call.zig",
+    "src/bento/arch/mistral5_stq_plan.zig",
+}
+
+
+def _allow_bento(path):
+    if path in COMMON_LEAVES:
+        return True
+    if path == "src/arch/registry.zig":
+        return False
+    if _matches_any(path, HOST_ONLY_PREFIXES):
+        return False
+    if path == "src/scheduler.zig" or path.startswith("src/scheduler/"):
+        return False
+    # Trainer implementation lives in `bento_tune.o` (CLI only parses `tune_types` + `tune_dp` flag validation).
+    if path.startswith("src/bento/tune/") and path not in (
+        "src/bento/tune/tune_types.zig",
+        "src/bento/tune/tune_dp.zig",
+    ):
+        return False
+    # Per-arch converter/packer implementations live in `bento_<arch>.o`.
+    if path.startswith("src/bento/arch/") and path not in BENTO_ARCH_CLI_ALLOW:
+        return False
+    if path in (
+        "src/bento/tune_unit.zig",
+        "src/bento/codecs_unit.zig",
+        "src/bento/arch_qwen4_unit.zig",
+        "src/bento/arch_dsv41_unit.zig",
+        "src/bento/arch_step5_unit.zig",
+        "src/bento/arch_mistral5_unit.zig",
+    ):
+        return False
+    return True
+
+
+def _allow_bento_tune(path):
+    if path in COMMON_LEAVES:
+        return True
+    if path == "src/arch/registry.zig":
+        return False
+    if _matches_any(path, HOST_ONLY_PREFIXES):
+        return False
+    if path == "src/scheduler.zig" or path.startswith("src/scheduler/"):
+        return False
+    # `bento_tune.o` may only depend on `src/bento/core/` + `src/bento/tune/` inside `src/bento/`.
+    if path.startswith(("src/bento/codecs/", "src/bento/pipeline/", "src/bento/arch/")):
+        return False
+    return True
+
+
+def _allow_bento_codecs(path):
+    if path in COMMON_LEAVES:
+        return True
+    if path == "src/arch/registry.zig":
+        return False
+    if _matches_any(path, HOST_ONLY_PREFIXES):
+        return False
+    if path == "src/scheduler.zig" or path.startswith("src/scheduler/"):
+        return False
+    # `bento_codecs.o` may only depend on `src/bento/core/` + `src/bento/codecs/` inside `src/bento/`.
+    if path.startswith(("src/bento/pipeline/", "src/bento/arch/", "src/bento/tune/")) or path in (
+        "src/bento/cli.zig",
+        "src/bento/unit.zig",
+        "src/bento/tune_unit.zig",
+        "src/bento/arch_qwen4_unit.zig",
+        "src/bento/arch_dsv41_unit.zig",
+        "src/bento/arch_step5_unit.zig",
+        "src/bento/arch_mistral5_unit.zig",
+    ):
+        return False
+    return True
+
+
+def _make_bento_arch_allow(arch):
+    other_unit_roots = {
+        "src/bento/cli.zig",
+        "src/bento/unit.zig",
+        "src/bento/tune_unit.zig",
+        "src/bento/codecs_unit.zig",
+    } | {f"src/bento/arch_{a}_unit.zig" for a in BENTO_ARCH_FAMILIES if a != arch}
+
+    def _allow(path):
+        if path in COMMON_LEAVES:
+            return True
+        if path == "src/arch/registry.zig":
+            return False
+        if _matches_any(path, HOST_ONLY_PREFIXES):
+            return False
+        if path == "src/scheduler.zig" or path.startswith("src/scheduler/"):
+            return False
+        if path.startswith("src/bento/tune/") or path in other_unit_roots:
+            return False
+        if path.startswith("src/bento/arch/"):
+            base = path[len("src/bento/arch/"):]
+            if not (base == f"{arch}.zig" or base.startswith(f"{arch}_")):
+                return False
+        return True
+
+    return _allow
+
+
+def _allow_engram(path):
+    if path in COMMON_LEAVES:
+        return True
+    if path in MEDIA_IMPL_FILES or path == "src/vision_common.zig" or _is_webp_impl(path):
+        return False
+    if path == "src/arch/registry.zig":
+        return False
+    if path.startswith(ARCH_PREFIXES) or path.startswith(ARCH_KERNEL_PREFIXES):
+        return False
+    if _matches_any(path, HOST_ONLY_PREFIXES):
+        return False
+    if path == "src/scheduler.zig" or path.startswith("src/scheduler/"):
+        return False
+    return True
+
+
+def _allow_media(path):
+    if path in COMMON_LEAVES:
+        return True
+    if path in ENGRAM_IMPL_FILES:
+        return False
+    if path == "src/arch/registry.zig":
+        return False
+    if path.startswith(ARCH_PREFIXES) or path.startswith(ARCH_KERNEL_PREFIXES):
+        return False
+    if _matches_any(path, HOST_ONLY_PREFIXES):
+        return False
+    if path == "src/scheduler.zig" or path.startswith("src/scheduler/"):
+        return False
+    return True
+
+
+def _allow_server_api(path):
+    if path in COMMON_LEAVES:
+        return True
+    if path in ENGRAM_IMPL_FILES or path in MEDIA_IMPL_FILES or path == "src/vision_common.zig" or _is_webp_impl(path):
+        return False
+    if path == "src/arch/registry.zig":
+        return False
+    if path.startswith(ARCH_PREFIXES) or path.startswith(ARCH_KERNEL_PREFIXES):
+        return False
+    if _matches_any(path, SERVER_API_FORBIDDEN_HOST_PREFIXES):
+        return False
+    if path in SERVER_API_FORBIDDEN_ENGINE_FILES:
+        return False
+    return True
+
+
+def _allow_engine(path):
+    if path in COMMON_LEAVES:
+        return True
+    if path in ENGRAM_IMPL_FILES or path in MEDIA_IMPL_FILES or path in SERVER_API_IMPL_FILES or path == "src/vision_common.zig" or _is_webp_impl(path):
+        return False
+    if path.startswith(ARCH_PREFIXES) or path.startswith(ARCH_KERNEL_PREFIXES):
+        return False
+    if _matches_any(path, HOST_ONLY_PREFIXES):
+        return False
+    return True
+
+
+def _allow_host(path):
+    if path in ENGRAM_IMPL_FILES or path in MEDIA_IMPL_FILES or path in SERVER_API_IMPL_FILES or path == "src/vision_common.zig" or _is_webp_impl(path):
+        return False
+    if path.startswith(ARCH_PREFIXES) or path.startswith(ARCH_KERNEL_PREFIXES):
+        return False
+    if path.startswith(("src/tensor/", "src/exl3/", "src/bento/")):
+        return False
+    return True
+
+
+UNITS = {
+    "sushibar": {
+        "root": "src/sushibar_main.zig",
+        "allow": _allow_sushibar,
+        "max_files": 22,
+        "max_scc": 1,
+        "target_note": "<= 22 files (Wave 2A+2B)",
+    },
+    "gen-metallib": {
+        "root": "src/metallib_gen_main.zig",
+        "allow": _allow_gen_metallib,
+        "mlx_host": "src/metallib_exl3_host.zig",
+        "max_files": 100,
+        "target_note": "<= 100 files (pure MSL + exl3 codegen)",
+    },
+    "cooler": {
+        "root": "src/cooler_unit.zig",
+        "allow": _allow_cooler,
+        "target_note": "tensor/ + metal + timeline (Wave 2B)",
+    },
+    "exl3": {
+        "root": "src/exl3/unit.zig",
+        "allow": _allow_exl3,
+        "mlx_host": "src/exl3_unit_host.zig",
+        "target_note": "exl3/ + cooler ABI (Wave 2B)",
+    },
+    "qwen4": {
+        "root": "src/qwen4/unit.zig",
+        "allow": _make_arch_allow("qwen4"),
+        "mlx_host": "src/exl3_unit_host.zig",
+        "target_note": "isolated arch unit (Wave 2C)",
+    },
+    "dsv41": {
+        "root": "src/dsv41/unit.zig",
+        "allow": _make_arch_allow("dsv41"),
+        "mlx_host": "src/exl3_unit_host.zig",
+        "target_note": "isolated arch unit (Wave 2C)",
+    },
+    "step5": {
+        "root": "src/step5/unit.zig",
+        "allow": _make_arch_allow("step5"),
+        "mlx_host": "src/exl3_unit_host.zig",
+        "target_note": "isolated arch unit (Wave 2C)",
+    },
+    "mistral5": {
+        "root": "src/mistral5/unit.zig",
+        "allow": _make_arch_allow("mistral5"),
+        "mlx_host": "src/exl3_unit_host.zig",
+        "target_note": "isolated arch unit (Wave 2C)",
+    },
+    "bento": {
+        "root": "src/bento/unit.zig",
+        "allow": _allow_bento,
+        "mlx_host": "src/bento_unit_host_cli.zig",
+        "target_note": "isolated bento conversion/pack unit",
+    },
+    "bento_tune": {
+        "root": "src/bento/tune_unit.zig",
+        "allow": _allow_bento_tune,
+        "mlx_host": "src/bento_unit_host_tune.zig",
+        "target_note": "isolated bento tune/trainer unit",
+    },
+    "bento_codecs": {
+        "root": "src/bento/codecs_unit.zig",
+        "allow": _allow_bento_codecs,
+        "mlx_host": "src/bento_unit_host_core.zig",
+        "target_note": "isolated bento GPU/quant codecs unit",
+    },
+    "bento_qwen4": {
+        "root": "src/bento/arch_qwen4_unit.zig",
+        "allow": _make_bento_arch_allow("qwen4"),
+        "mlx_host": "src/bento_unit_host_qwen4.zig",
+        "target_note": "isolated bento Qwen4 converter unit",
+    },
+    "bento_dsv41": {
+        "root": "src/bento/arch_dsv41_unit.zig",
+        "allow": _make_bento_arch_allow("dsv41"),
+        "mlx_host": "src/bento_unit_host_dsv41.zig",
+        "target_note": "isolated bento DeepSeek-V4.1 converter unit",
+    },
+    "bento_step5": {
+        "root": "src/bento/arch_step5_unit.zig",
+        "allow": _make_bento_arch_allow("step5"),
+        "mlx_host": "src/bento_unit_host_step5.zig",
+        "target_note": "isolated bento Step-5 converter unit",
+    },
+    "bento_mistral5": {
+        "root": "src/bento/arch_mistral5_unit.zig",
+        "allow": _make_bento_arch_allow("mistral5"),
+        "mlx_host": "src/bento_unit_host_mistral5.zig",
+        "target_note": "isolated bento Mistral-5 converter unit",
+    },
+    "engram": {
+        "root": "src/engram_unit.zig",
+        "allow": _allow_engram,
+        "target_note": "isolated engram + engram_store unit (Wave 3A)",
+    },
+    "media": {
+        "root": "src/media_unit.zig",
+        "allow": _allow_media,
+        "target_note": "isolated media + vision + vision_queue unit (Wave 3B)",
+    },
+    "server_api": {
+        "root": "src/server_api_unit.zig",
+        "allow": _allow_server_api,
+        "target_note": "isolated HTTP/WebUI API handlers unit (Wave 3C)",
+    },
+    "engine": {
+        "root": "src/engine_unit.zig",
+        "allow": _allow_engine,
+        "target_note": "arch-agnostic engine unit (Wave 3)",
+    },
+    "host": {
+        "root": "src/host_unit.zig",
+        "allow": _allow_host,
+        "target_note": "host/HTTP/CLI/MCP unit (Wave 3)",
+    },
+}
+
+UNIT_ORDER = (
+    "sushibar",
+    "gen-metallib",
+    "cooler",
+    "exl3",
+    "qwen4",
+    "dsv41",
+    "step5",
+    "mistral5",
+    "bento",
+    "bento_tune",
+    "bento_codecs",
+    "bento_qwen4",
+    "bento_dsv41",
+    "bento_step5",
+    "bento_mistral5",
+    "engram",
+    "media",
+    "server_api",
+    "engine",
+    "host",
+)
+
+
+def strip_line_comments(src):
+    """Strip Zig `//` comments while preserving line count and avoiding `\\\\` strings."""
+    out = []
+    for line in src.splitlines():
+        stripped = line.lstrip()
+        if stripped.startswith("\\\\") or stripped.startswith("//"):
+            out.append("")
+            continue
+        # Remove trailing // comments outside double-quoted string literals.
+        in_str = False
+        esc = False
+        cut = len(line)
+        for i, ch in enumerate(line):
+            if esc:
+                esc = False
+                continue
+            if ch == "\\" and in_str:
+                esc = True
+                continue
+            if ch == '"':
+                in_str = not in_str
+                continue
+            if not in_str and ch == "/" and i + 1 < len(line) and line[i + 1] == "/":
+                cut = i
+                break
+        out.append(line[:cut])
+    return "\n".join(out)
+
+
+_raw_imports_cache = {}
+
+
+def _raw_file_imports(path):
+    if path in _raw_imports_cache:
+        return _raw_imports_cache[path]
+    try:
+        raw = open(path, encoding="utf-8", errors="ignore").read()
+    except OSError:
+        _raw_imports_cache[path] = []
+        return []
+    cleaned = strip_line_comments(raw)
+    specs = []
+    for m in IMP_RE.finditer(cleaned):
+        specs.append((m.group(1), cleaned.count("\n", 0, m.start()) + 1))
+    _raw_imports_cache[path] = specs
+    return specs
+
+
+def file_imports(path, mlx_host=None):
+    edges = []
+    for spec, line in _raw_file_imports(path):
+        if spec.endswith(".zig"):
+            target = os.path.normpath(os.path.join(os.path.dirname(path), spec))
+            if target.startswith("src/") and os.path.exists(target):
+                edges.append((target, line))
+        elif spec == "mlx_host" and mlx_host is not None:
+            if os.path.exists(mlx_host):
+                edges.append((mlx_host, line))
+        elif spec in NAMED_MODULES:
+            target = NAMED_MODULES[spec]
+            if os.path.exists(target):
+                edges.append((target, line))
+    return edges
+
+
+def all_src_zig_files():
+    files = []
+    for root, dirs, names in os.walk("src"):
+        dirs[:] = sorted(d for d in dirs if not d.startswith("."))
+        for name in sorted(names):
+            if name.endswith(".zig"):
+                files.append(os.path.normpath(os.path.join(root, name)))
+    return files
+
+
+def tarjan_sccs(nodes, adj):
+    """Iterative Tarjan SCC over directed graph `(nodes, adj)`."""
+    index = {}
+    lowlink = {}
+    on_stack = set()
+    stack = []
+    sccs = []
+    next_index = 0
+
+    for start in nodes:
+        if start in index:
+            continue
+        call_stack = [(start, iter(adj.get(start, ())))]
+        index[start] = lowlink[start] = next_index
+        next_index += 1
+        stack.append(start)
+        on_stack.add(start)
+
+        while call_stack:
+            v, it = call_stack[-1]
+            try:
+                w = next(it)
+                if w not in index:
+                    index[w] = lowlink[w] = next_index
+                    next_index += 1
+                    stack.append(w)
+                    on_stack.add(w)
+                    call_stack.append((w, iter(adj.get(w, ()))))
+                elif w in on_stack:
+                    if index[w] < lowlink[v]:
+                        lowlink[v] = index[w]
+            except StopIteration:
+                call_stack.pop()
+                if call_stack:
+                    parent = call_stack[-1][0]
+                    if lowlink[v] < lowlink[parent]:
+                        lowlink[parent] = lowlink[v]
+                if lowlink[v] == index[v]:
+                    comp = []
+                    while True:
+                        w = stack.pop()
+                        on_stack.remove(w)
+                        comp.append(w)
+                        if w == v:
+                            break
+                    sccs.append(comp)
+    return sccs
+
+
+def analyze_unit(name):
+    cfg = UNITS[name]
+    root = cfg["root"]
+    allow = cfg["allow"]
+    mlx_host = cfg.get("mlx_host")
+    if not os.path.exists(root):
+        return {
+            "name": name,
+            "root": root,
+            "missing": True,
+            "reachable": set(),
+            "allowed_seen": set(),
+            "leaks": [],
+            "max_scc": 0,
+        }
+
+    # 1. Full transitive closure (actual Zig compiler file-watch set today).
+    full_seen = {root}
+    full_adj = {}
+    stack = [root]
+    while stack:
+        p = stack.pop()
+        targets = []
+        for t, _line in file_imports(p, mlx_host=mlx_host):
+            targets.append(t)
+            if t not in full_seen:
+                full_seen.add(t)
+                stack.append(t)
+        full_adj[p] = targets
+
+    sccs = tarjan_sccs(sorted(full_seen), full_adj)
+    max_scc = max((len(c) for c in sccs), default=0)
+
+    # 2. Boundary leak scan: walk only inside allowed files and record every edge leaving.
+    allowed_seen = {root}
+    leaks = []
+    stack = [root]
+    while stack:
+        p = stack.pop()
+        for t, line in file_imports(p, mlx_host=mlx_host):
+            if not allow(t):
+                leaks.append((p, line, t))
+                continue
+            if t not in allowed_seen:
+                allowed_seen.add(t)
+                stack.append(t)
+
+    leaks.sort()
+    return {
+        "name": name,
+        "root": root,
+        "missing": False,
+        "reachable": full_seen,
+        "allowed_seen": allowed_seen,
+        "leaks": leaks,
+        "max_scc": max_scc,
+    }
+
+
+def _bento_layer(path):
+    """Classify a `src/bento/**/*.zig` file into (layer, arch_family_or_none)."""
+    rel = path[len("src/bento/"):]
+    if "/" not in rel:
+        return ("top", None)
+    sub, base = rel.split("/", 1)
+    if sub == "arch":
+        for fam in ("qwen4", "dsv41", "step5", "mistral5"):
+            if base == f"{fam}.zig" or base.startswith(f"{fam}_"):
+                return ("arch", fam)
+        return ("arch", base)
+    return (sub, None)
+
+
+def check_bento_dag():
+    """Verify `src/bento/**/*.zig` forms an acyclic layered DAG with zero upward or cross-arch edges."""
+    bento_files = [p for p in all_src_zig_files() if p.startswith("src/bento/")]
+    bento_set = set(bento_files)
+    adj = {}
+    violations = []
+    allowed_targets = {
+        "core": {"core"},
+        "codecs": {"core", "codecs"},
+        "pipeline": {"core", "codecs", "pipeline"},
+        "arch": {"core", "codecs", "pipeline", "arch"},
+        "tune": {"core", "tune"},
+        "top": {"top", "core", "codecs", "pipeline", "arch", "tune"},
+    }
+    for p in bento_files:
+        src_layer, src_fam = _bento_layer(p)
+        targets = []
+        for t, line in file_imports(p):
+            if t not in bento_set:
+                continue
+            targets.append(t)
+            dst_layer, dst_fam = _bento_layer(t)
+            if dst_layer not in allowed_targets.get(src_layer, set()):
+                violations.append(f"{p}:{line}: upward/forbidden edge ({src_layer} -> {dst_layer}) -> {t}")
+            elif src_layer == "arch" and dst_layer == "arch" and src_fam != dst_fam:
+                violations.append(f"{p}:{line}: cross-arch edge ({src_fam} -> {dst_fam}) -> {t}")
+        adj[p] = targets
+    sccs = [sorted(c) for c in tarjan_sccs(bento_files, adj) if len(c) > 1]
+    return bento_files, sccs, violations
+
+
+def main(argv):
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--report", action="store_true", help="Print full closure, SCC, and cross-unit leak report (always exits 0)")
+    mode.add_argument("--strict", action="store_true", help="Fail (exit 1) if any selected unit has forbidden cross-unit edges")
+    mode.add_argument("--summary", action="store_true", help="Print one summary line per unit (exits 0)")
+    mode.add_argument("--bento-dag", action="store_true", help="Fail (exit 1) if src/bento/**/*.zig has any cycle, upward layer edge, or cross-arch import")
+    parser.add_argument("--except", dest="except_units", default="", help="Comma-separated unit names to skip")
+    parser.add_argument("--enforce", dest="enforce_units", default="", help="Comma-separated unit names strictly enforced even in --report/--summary mode (0 leaks, max_files, max_scc)")
+    parser.add_argument("--max-leaks", type=int, default=8, help="Max sample leak edges printed per unit in --report (default: 8)")
+    parser.add_argument("units", nargs="*", help=f"Units to inspect (default: all: {', '.join(UNIT_ORDER)})")
+    args = parser.parse_args(argv[1:])
+
+    skipped = {u.strip() for u in args.except_units.split(",") if u.strip()}
+    enforced = {u.strip() for u in args.enforce_units.split(",") if u.strip()}
+    unknown_enforced = [u for u in sorted(enforced) if u not in UNITS]
+    if unknown_enforced:
+        print(f"unit_closure: unknown --enforce unit(s): {', '.join(unknown_enforced)}", file=sys.stderr)
+        print(f"available: {', '.join(UNIT_ORDER)}", file=sys.stderr)
+        return 2
+    if args.units:
+        unknown = [u for u in args.units if u not in UNITS]
+        if unknown:
+            print(f"unit_closure: unknown unit(s): {', '.join(unknown)}", file=sys.stderr)
+            print(f"available: {', '.join(UNIT_ORDER)}", file=sys.stderr)
+            return 2
+        selected = [u for u in args.units if u not in skipped]
+    else:
+        selected = [u for u in UNIT_ORDER if u not in skipped]
+
+    if args.bento_dag:
+        bento_files, sccs, violations = check_bento_dag()
+        print(f"bento DAG: {len(bento_files)} files, {len(sccs)} SCCs > 1, {len(violations)} layer/cross-arch violations")
+        for s in sccs:
+            print(f"  SCC ({len(s)}): {s}")
+        for v in violations:
+            print(f"  {v}")
+        return 1 if (sccs or violations) else 0
+
+    # Default mode if none specified: --report.
+    is_strict = args.strict
+    is_summary = args.summary
+    is_report = args.report or (not is_strict and not is_summary)
+
+    # Repo-wide SCC overview for --report.
+    if is_report:
+        all_files = all_src_zig_files()
+        adj = {p: [t for t, _ in file_imports(p)] for p in all_files}
+        total_edges = sum(len(v) for v in adj.values())
+        sccs = [c for c in tarjan_sccs(all_files, adj) if len(c) > 1]
+        sccs.sort(key=len, reverse=True)
+        print(f"=== Sushi @import Graph Baseline ===")
+        print(f"src/**/*.zig files : {len(all_files)}")
+        print(f"internal edges     : {total_edges}")
+        print(f"non-trivial SCCs   : {len(sccs)}")
+        for i, comp in enumerate(sccs[:5], 1):
+            sample = ", ".join(sorted(comp)[:4])
+            more = f", ... (+{len(comp) - 4})" if len(comp) > 4 else ""
+            print(f"  SCC #{i}: {len(comp):4d} files  [{sample}{more}]")
+        print()
+        bento_files, bento_sccs, bento_viols = check_bento_dag()
+        print(f"bento DAG check    : {len(bento_files)} files, {len(bento_sccs)} SCCs > 1, {len(bento_viols)} layer violations")
+        print()
+        print(f"{'Unit':<14} {'Root':<28} {'Reach':>6} {'MaxSCC':>6} {'Leaks':>6}  Target")
+        print("-" * 92)
+
+    results = [analyze_unit(u) for u in selected]
+    bad_units = 0
+    enforce_failures = []
+
+    for res in results:
+        name = res["name"]
+        cfg = UNITS[name]
+        if res["missing"]:
+            if is_summary or is_report:
+                print(f"{name:<14} {res['root']:<28} {'MISS':>6} {'-':>6} {'-':>6}")
+            continue
+
+        n_reach = len(res["reachable"])
+        n_leaks = len(res["leaks"])
+        max_files = cfg.get("max_files")
+        max_scc_limit = cfg.get("max_scc")
+        unit_errs = []
+        if n_leaks > 0:
+            unit_errs.append(f"{n_leaks} forbidden cross-unit leak(s)")
+        if max_files is not None and n_reach > max_files:
+            unit_errs.append(f"reach {n_reach} exceeds limit {max_files}")
+        if max_scc_limit is not None and res["max_scc"] > max_scc_limit:
+            unit_errs.append(f"max SCC {res['max_scc']} exceeds limit {max_scc_limit}")
+
+        if unit_errs:
+            bad_units += 1
+            if name in enforced:
+                enforce_failures.append((name, unit_errs, res["leaks"]))
+
+        if is_summary:
+            print(f"{n_leaks:4d} leaks, {n_reach:4d} files (max SCC {res['max_scc']:4d})  {name}")
+        elif is_report:
+            note = cfg["target_note"]
+            print(f"{name:<14} {res['root']:<28} {n_reach:6d} {res['max_scc']:6d} {n_leaks:6d}  {note}")
+        elif is_strict:
+            for p, line, t in res["leaks"]:
+                print(f"{p}:{line}: [{name}] forbidden cross-unit import -> {t}")
+            if max_files is not None and n_reach > max_files:
+                print(f"[{name}] reach {n_reach} exceeds limit {max_files}")
+            if max_scc_limit is not None and res["max_scc"] > max_scc_limit:
+                print(f"[{name}] max SCC {res['max_scc']} exceeds limit {max_scc_limit}")
+
+    if is_report:
+        print()
+        for res in results:
+            if res["missing"] or not res["leaks"]:
+                continue
+            print(f"[{res['name']}] {len(res['leaks'])} cross-unit leak(s) (showing up to {args.max_leaks}):")
+            for p, line, t in res["leaks"][: args.max_leaks]:
+                print(f"  {p}:{line} -> {t}")
+            if len(res["leaks"]) > args.max_leaks:
+                print(f"  ... (+{len(res['leaks']) - args.max_leaks} more)")
+
+    if enforce_failures:
+        for name, errs, leaks in enforce_failures:
+            print(f"\nunit_closure: ENFORCED unit '{name}' failed: {', '.join(errs)}", file=sys.stderr)
+            for p, line, t in leaks[: args.max_leaks]:
+                print(f"  {p}:{line} -> {t}", file=sys.stderr)
+        return 1
+
+    if is_strict and bad_units:
+        print(
+            f"\nunit_closure: {bad_units} unit(s) violate cross-unit closure boundaries.",
+            file=sys.stderr,
+        )
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv))

@@ -1,10 +1,10 @@
 const std = @import("std");
+const shared_cell = @import("shared_cell.zig");
 const test_note = @import("test_note.zig");
 const settings_resolve = @import("settings_resolve.zig");
 const trunk = @import("trunk.zig");
 const attn_kernels = @import("attn_kernels.zig");
 const model_mod = @import("model.zig");
-const cooler_side = @import("cooler_side.zig");
 const SSMCheckpoint = trunk.SSMCheckpoint;
 const testing = std.testing;
 
@@ -52,7 +52,7 @@ pub const PREFILL_CHUNK_FLOOR: usize = 512;
 pub fn boundedPrefillChunk(base_chunk: usize, score_head_dim: u32, n_heads: u32, total_ctx: usize, sliding_band_arch: bool, is_moe: bool, long_ctx_gated: bool) usize {
     const head_dim = score_head_dim;
     if (head_dim <= 128 or n_heads == 0 or total_ctx == 0) return base_chunk;
-    // qk 192 (mimo_v2 global layers, MLA): `sushi_attn_pd` builds no score
+    // qk 192 (asymmetric QK/V global layers, MLA): `sushi_attn_pd` builds no score
     // tensor, so the budget formula below — which would pin the floor 512 at
     // any context past ~256k — measures nothing. What still scales with the
     // chunk is the MoE gather and the ringed-SWA staging, and those are what
@@ -476,23 +476,18 @@ pub fn effectiveCaptureGrid(ssm_cp_stride: usize, min_capture_stride: usize) usi
 
 /// Tokens of KV capacity this prefill reserves up front (#353): removes the grow transient a
 /// long prefill pays, at the price of allocating generation headroom early. Gated on
-/// `reservesKvCapacity`; every other arch keeps proportional growth (`reserve_tokens` stays 0).
-/// `bills.requestHold` prices it. Sushi Cooler reserves the request's last row, the one `reserveRequestCapacity` binds
+/// Sushi Cooler reserves the request's last row, the one `reserveRequestCapacity` binds
 /// (`KVCache.requestEnd`: `max_tokens` is the reply the context leaves), whatever the prompt, so no buffer grows after
-/// the first chunk; MLX keeps `KVCache.reservedTokens`.
+/// the first chunk.
 pub fn reservedPrefillTokens(
     config: *const model_mod.ModelConfig,
     seq: u64,
     max_tokens: u64,
-    chunk: u64,
+    _: u64,
     past_end: u64,
 ) u64 {
     if (!config.reservesKvCapacity()) return 0;
-    if (cooler_side.onEngine(config)) return trunk.KVCache.requestEnd(seq, max_tokens, seq +| max_tokens, past_end);
-    const long = trunk.KVCache.reservedTokens(seq, max_tokens, chunk, config.max_position_embeddings);
-    // A shorter prompt of several chunks reserves its own length, which its prefill fills anyway and the bill
-    // already floors at: else every chunk regrows each attention layer's buffers (a zero fill and a copy).
-    return if (long == 0 and seq > chunk) seq else long;
+    return trunk.KVCache.requestEnd(seq, max_tokens, seq +| max_tokens, past_end);
 }
 
 /// SSM checkpoints exist to feed prefix-cache reuse, and image-bearing
@@ -510,13 +505,20 @@ pub fn shouldCheckpointSsmPrefill(stride: u32, has_ssm: bool, has_vision: bool) 
 /// so an image-bearing prompt prefills under the same chunk-bounded memory
 /// envelope as text. SUSHI_VISION_CHUNKED=0 restores the whole-prompt
 /// single forward (and the memory guard's full-width bill with it).
-var vision_chunked_cached: ?bool = null;
+pub const SharedState = struct {
+    vision_chunked_cached: ?bool = null,
+};
+pub const state_cell = shared_cell.Shared(SharedState, "prefill_plan_state", .{});
+inline fn shared() *SharedState {
+    return state_cell.get();
+}
 
 pub fn visionChunkedPrefillEnabled() bool {
-    if (vision_chunked_cached) |v| return v;
+    const s = shared();
+    if (s.vision_chunked_cached) |v| return v;
     const raw = std.c.getenv("SUSHI_VISION_CHUNKED");
     const on = raw == null or !std.mem.eql(u8, std.mem.sliceTo(raw.?, 0), "0");
-    vision_chunked_cached = on;
+    s.vision_chunked_cached = on;
     return on;
 }
 
@@ -598,8 +600,8 @@ pub fn clearsPoolAtPrefillEnd(config: *const model_mod.ModelConfig) bool {
     return config.reservesKvCapacity();
 }
 
-/// Whether the chunk loop returns the buffer pool after a chunk: MLX's, always (handing it on lost on GLM and Qwen,
-/// glm5-perf); the engine's, only after the last: each forward's cap (`engine.budget`) trims it between chunks, and a
+/// Whether the chunk loop returns the buffer pool after a chunk: non-engine paths always;
+/// the engine's, only after the last: each forward's cap (`engine.budget`) trims it between chunks, and a
 /// pool kept for the next chunk lets its host work start without fresh Metal buffers. Decode's bill starts from what
 /// is in use, so no prefill buffer may stay free past the last chunk.
 pub fn clearsPoolAfterChunk(on_engine: bool, last: bool) bool {
@@ -802,8 +804,8 @@ test "boundedPrefillChunk: caps hd-256 long context even with the fused kernel a
     // still scales the MoE-gather / KV-concat transients — measured +22 GB
     // peak for +3% speed at a 99K prompt. The cap deliberately ignores
     // prefillHeadDimFused (see the fn doc); pin that with the override ON.
-    attn_kernels.fused256_override = true;
-    defer attn_kernels.fused256_override = null;
+    attn_kernels.shared().fused256_override = true;
+    defer attn_kernels.shared().fused256_override = null;
     try testing.expectEqual(@as(usize, 1024), boundedPrefillChunk(8192, 256, 16, 100_000, true, false, false));
 }
 
@@ -824,12 +826,12 @@ test "boundedPrefillChunk: long context shrinks to the scores budget, floored an
 test "boundedPrefillChunk: qk 192 is fused; the kill switch restores its score budget" {
     // A hybrid MLA arch can declare head_dim 128 (its value width) so it fell
     // through the "fused SDPA covers it" early-out — while it scores at qk
-    // width 192, the same width mimo_v2's global layers score at. 32 heads.
+    // width 192, the same asymmetric QK/V width MLA global layers score at. 32 heads.
     //
     // `sushi_attn_pd` serves that width now: no score tensor, so the budget
     // formula measures nothing and the chunk keeps its default at every
     // context. Without this the formula pins the 512 floor past ~256k.
-    attn_kernels.fused256_override = true;
+    attn_kernels.shared().fused256_override = true;
     try testing.expectEqual(@as(usize, 4096), boundedPrefillChunk(8192, 192, 32, 8192, false, true, false));
     try testing.expectEqual(@as(usize, 4096), boundedPrefillChunk(8192, 192, 32, 262_144, false, true, false));
     // A load with no bound named takes the measured 2048 MoE width; a wider max raises it to the ceiling.
@@ -844,8 +846,8 @@ test "boundedPrefillChunk: qk 192 is fused; the kill switch restores its score b
 
     // Composed (`fused256_override = false`): scores are back and so is the
     // budget, unchanged — guards and dispatch move on ONE switch.
-    attn_kernels.fused256_override = false;
-    defer attn_kernels.fused256_override = null;
+    attn_kernels.shared().fused256_override = false;
+    defer attn_kernels.shared().fused256_override = null;
     // Short prompts keep the full chunk: 32 * 8192 * 8192 * 2B = 4 GiB exactly.
     try testing.expectEqual(@as(usize, 8192), boundedPrefillChunk(8192, 192, 32, 8192, false, true, false));
     // Then it halves with the prompt, holding one score tensor at the budget.
@@ -870,7 +872,7 @@ test "boundedPrefillChunk: fused-causal (default) non-sliding hd-256 — MoE cap
     // non-sliding hd-256 class — and its old shrink to 1024 at 64K starved the
     // dequant+GEMM qmm route (engages at M >= 2048): the 64K rung was the
     // ladder's weakest for exactly this reason.
-    std.debug.assert(attn_kernels.fused256_override == null);
+    std.debug.assert(attn_kernels.shared().fused256_override == null);
     // DENSE hybrids: no expert-gather transients, and a
     // full-size chunk halves per-chunk dequant sweeps — chunk 8192 measured
     // +1.4% over 4096 at the 8K rung, flat at 32K.
@@ -891,7 +893,7 @@ test "boundedPrefillChunk: fused-causal (default) non-sliding hd-256 — MoE cap
 }
 
 test "boundedPrefillChunk: a long-context-gated MoE hd-256 arch offers the 8192 rung, an ungated one caps at 4096" {
-    std.debug.assert(attn_kernels.fused256_override == null);
+    std.debug.assert(attn_kernels.shared().fused256_override == null);
     try testing.expectEqual(@as(usize, 8192), boundedPrefillChunk(8192, 256, 24, 8192, false, true, true));
     try testing.expectEqual(@as(usize, 8192), boundedPrefillChunk(8192, 256, 24, 140_000, false, true, true));
     try testing.expectEqual(@as(usize, 8192), boundedPrefillChunk(8192, 256, 24, 400_000, false, true, true));
@@ -910,8 +912,8 @@ test "boundedPrefillChunk: composed-causal keeps the 2048 cap + score formula" {
     // prompt 225 -> 235.8 tok/s at chunk 2048 (peak 28.9 -> 19.8 GB).
     // Chunking IS block-level causal skipping for composed attention, and
     // the score transient shrinks with it.
-    attn_kernels.fused256_override = false;
-    defer attn_kernels.fused256_override = null;
+    attn_kernels.shared().fused256_override = false;
+    defer attn_kernels.shared().fused256_override = null;
     try testing.expectEqual(@as(usize, 2048), boundedPrefillChunk(8192, 256, 24, 8192, false, false, false));
     try testing.expectEqual(@as(usize, 2048), boundedPrefillChunk(8192, 256, 24, 32768, false, false, false));
     // The scores-budget formula still wins BELOW the cap: 64K on 24 heads
@@ -979,11 +981,11 @@ test "vision prefill checkpoints SSM state only when it chunks like text" {
 
     // Chunked vision (the default) checkpoints like text — a hybrid's image
     // turn is otherwise a guaranteed hot-cache miss (no checkpoint <= match).
-    vision_chunked_cached = true;
-    defer vision_chunked_cached = null;
+    shared().vision_chunked_cached = true;
+    defer shared().vision_chunked_cached = null;
     try testing.expect(shouldCheckpointSsmPrefill(checkpoint_stride, true, true));
     // The whole-prompt kill-switch arm has no chunk boundaries to snapshot at.
-    vision_chunked_cached = false;
+    shared().vision_chunked_cached = false;
     const vision_checkpoints = shouldCheckpointSsmPrefill(checkpoint_stride, true, true);
     try testing.expect(!vision_checkpoints);
     try testing.expectEqual(
@@ -1028,7 +1030,7 @@ test "clear cadence survives variable spec strides" {
 }
 
 test "the allocator pool is returned at the prefill/decode handover, on archs that reserve their KV" {
-    try test_note.needArchs(&.{ "qwen4", "mimo2" });
+    try test_note.needArchs(&.{"qwen4"});
     // The per-chunk clear runs BEFORE the last chunks' transient is freed, so it
     // parks in MLX's pool up to the cap and the first decode tick allocates on top
     // of it (measured 8.1 GB parked at the first tick of a 393k prefill; a cold
@@ -1037,10 +1039,7 @@ test "the allocator pool is returned at the prefill/decode handover, on archs th
     const t = testing;
     var qwen4 = model_mod.ModelConfig{ .model_type = "qwen4_exp" };
     try t.expect(clearsPoolAtPrefillEnd(&qwen4));
-    // MiMo reserves its KV up front too: a 256k request parked 3.2 GiB there, and the next admission read it as spent.
-    var mimo = model_mod.ModelConfig{ .model_type = "mimo_v2", .has_sliding_window = true, .sliding_window = 128, .head_dim = 192 };
-    try t.expect(clearsPoolAtPrefillEnd(&mimo));
-    for ([_][]const u8{ "glm5_next", "deepseek_v41", "not_a_served_arch" }) |mt| {
+    for ([_][]const u8{ "deepseek_v41", "not_a_served_arch" }) |mt| {
         var cfg = model_mod.ModelConfig{ .model_type = mt };
         try t.expect(!clearsPoolAtPrefillEnd(&cfg));
     }
@@ -1059,14 +1058,40 @@ test "prefill plan: the chunk loop returns MLX's pool after each chunk and the e
     try std.testing.expect(clearsPoolAfterChunk(true, true));
 }
 
-test "a given min above the model's default max raises the width the forward runs, past MiMo's qk-192 default cap" {
+test "a given min above the model's default max raises the width the forward runs, past qk-192's default cap" {
     const t = testing;
-    var cfg = @import("billing/fixtures_test.zig").mimoV2BillConfig();
+    var cfg = model_mod.ModelConfig{
+        .model_type = "synthetic_qk192",
+        .num_hidden_layers = 4,
+        .hidden_size = 384,
+        .num_attention_heads = 4,
+        .has_sliding_window = true,
+        .has_explicit_layer_types = true,
+        .sliding_window = 128,
+        .head_dim = 192,
+        .v_head_dim = 128,
+        .num_key_value_heads = 3,
+        .global_head_dim = 192,
+        .global_v_head_dim = 128,
+        .num_global_key_value_heads = 2,
+        .pinned_context = 1 << 20,
+    };
+    cfg.layer_is_global[0] = true;
+    cfg.layer_is_global[3] = true;
     cfg.pinned_prefill_chunk = 0;
-    const saved = settings_resolve.launch;
-    defer settings_resolve.launch = saved;
-    settings_resolve.launch = .{ .prefill_chunk_min = 4096 };
+    const saved = settings_resolve.shared().launch;
+    defer settings_resolve.shared().launch = saved;
+    // Without an explicit bound, qk-192 stays at its 2048 default cap; naming a 4096 max lifts it.
+    settings_resolve.shared().launch = .{};
+    try t.expectEqual(@as(usize, 2048), widestPrefillWidth(&cfg));
+    settings_resolve.shared().launch = .{ .prefill_chunk_max = 4096 };
     try t.expectEqual(@as(usize, 4096), widestPrefillWidth(&cfg));
+    // A given min above the model's default max (8192) raises the width the forward runs.
+    var cfg_wide = cfg;
+    cfg_wide.head_dim = 128;
+    cfg_wide.global_head_dim = 128;
+    settings_resolve.shared().launch = .{ .prefill_chunk_min = settings_resolve.max_chunk_rung };
+    try t.expectEqual(@as(usize, settings_resolve.max_chunk_rung), widestPrefillWidth(&cfg_wide));
 }
 
 test "prefill_plan: effectiveCaptureGrid lifts CED interior checkpoints to 32768/65536 and skips decoder on interior 8192 chunks" {

@@ -139,13 +139,13 @@ pub const kv_offload = struct {
     pub const policy: kv_offload_types.Policy = .host_predictive_exact;
 
     pub fn pageGeometry(config: *const ModelConfig, _: u8) kv_offload_types.PageGeometry {
-        const c = config.mistral5 orelse return .{};
-        return pageGeometryFor(&c, config.stream_mtp_head and c.mtp != null);
+        const c = Config.ofPtr(config) orelse return .{};
+        return pageGeometryFor(c, config.stream_mtp_head and c.mtp != null);
     }
 
     pub fn spillBytesPerRequest(config: *const ModelConfig, _: u8, ctx_tokens: u64) u64 {
-        const c = config.mistral5 orelse return 0;
-        return spillBytesPerRequestFor(&c, config.stream_mtp_head and c.mtp != null, ctx_tokens);
+        const c = Config.ofPtr(config) orelse return 0;
+        return spillBytesPerRequestFor(c, config.stream_mtp_head and c.mtp != null, ctx_tokens);
     }
 };
 
@@ -363,30 +363,30 @@ pub fn ledgerTermsOffloaded(c: *const Config, kv_bits: u64, _: u64, copy_cap: u6
 }
 
 pub fn ledgerTerms(config: *const ModelConfig, kv_bits: u64, chunk: u64) ?Terms {
-    const c = config.mistral5 orelse return null;
-    var t = if (config.kv_offload_active and pageGeometryFor(&c, config.stream_mtp_head).offloaded_layers > 0)
-        ledgerTermsOffloaded(&c, kv_bits, 1, 0, config.stream_mtp_head)
+    const c = Config.ofPtr(config) orelse return null;
+    var t = if (config.kv_offload_active and pageGeometryFor(c, config.stream_mtp_head).offloaded_layers > 0)
+        ledgerTermsOffloaded(c, kv_bits, 1, 0, config.stream_mtp_head)
     else
-        ledgerTermsForWithMtp(&c, kv_bits, 1, 0, config.stream_mtp_head);
-    t.fixed +|= prefillScratchBytesFor(&c, scratchRows(&c, chunk, config.stream_mtp_head), isMultiWave(config, &c));
+        ledgerTermsForWithMtp(c, kv_bits, 1, 0, config.stream_mtp_head);
+    t.fixed +|= prefillScratchBytesFor(c, scratchRows(c, chunk, config.stream_mtp_head), isMultiWave(config, c));
     return t;
 }
 
 pub fn requestBill(config: *const ModelConfig, seq: u64, max_tokens: u32, kv_bits: u64, chunk: u64, warm: @import("../billing/policy.zig").WarmPrefix) ?u64 {
-    const c = config.mistral5 orelse return null;
+    const c = Config.ofPtr(config) orelse return null;
     const mtp = config.stream_mtp_head or warm.mtp_on;
-    const t = if (config.kv_offload_active and pageGeometryFor(&c, mtp).offloaded_layers > 0)
-        ledgerTermsOffloaded(&c, kv_bits, 1, 0, mtp)
+    const t = if (config.kv_offload_active and pageGeometryFor(c, mtp).offloaded_layers > 0)
+        ledgerTermsOffloaded(c, kv_bits, 1, 0, mtp)
     else
-        ledgerTermsForWithMtp(&c, kv_bits, 1, 0, mtp);
+        ledgerTermsForWithMtp(c, kv_bits, 1, 0, mtp);
     const total = seq +| max_tokens;
     const fwd = @min(chunk, seq -| warm.matched_tokens);
-    return t.at(total) +| prefillScratchBytesFor(&c, scratchRows(&c, fwd, mtp), isMultiWave(config, &c));
+    return t.at(total) +| prefillScratchBytesFor(c, scratchRows(c, fwd, mtp), isMultiWave(config, c));
 }
 
 pub fn loadWarmup(config: *const ModelConfig, _: bool) ?u64 {
-    const c = config.mistral5 orelse return null;
-    return gdpStateBytes(&c) +| prefillScratchBytesFor(&c, 512, isMultiWave(config, &c));
+    const c = Config.ofPtr(config) orelse return null;
+    return gdpStateBytes(c) +| prefillScratchBytesFor(c, 512, isMultiWave(config, c));
 }
 
 /// Allow up to half of free headroom for one prefill chunk's transient scratch, while always
@@ -398,7 +398,7 @@ pub fn prefillChunkCap(
     ctx_kv_bytes: u64,
     hot_cache_ask: u64,
 ) ?u64 {
-    if (config.mistral5 == null) return null;
+    if (Config.ofPtr(config) == null) return null;
     const free: u64 = ceiling -| (active_mem +| hot_cache_ask);
     const share_bar: u64 = free / 2;
     const safety_floor: u64 = 512 << 20;
@@ -407,8 +407,8 @@ pub fn prefillChunkCap(
 }
 
 pub fn diskTokenBytes(config: *const ModelConfig, kv_bits: u64) ?u64 {
-    const c = config.mistral5 orelse return null;
-    return stateBytesPerToken(&c, kv_bits) +| if (config.stream_mtp_head) drafterBytesPerToken(&c) else 0;
+    const c = Config.ofPtr(config) orelse return null;
+    return stateBytesPerToken(c, kv_bits) +| if (config.stream_mtp_head) drafterBytesPerToken(c) else 0;
 }
 
 const fixtures = @import("mistral5_fixtures.zig");
@@ -472,12 +472,13 @@ test "mistral5 ledger charges one MTP row per token and a bounded copy" {
 }
 
 test "mistral5 joined decode bills each request for its own maximum width" {
-    var config: ModelConfig = .{ .model_type = "mistral5", .mistral5 = try Config.parseParamsJson(std.testing.allocator, fixtures.config) };
-    defer config.mistral5.?.deinit(std.testing.allocator);
+    var config: ModelConfig = .{ .model_type = "mistral5" };
+    Config.set(&config, try Config.parseParamsJson(std.testing.allocator, fixtures.config));
+    defer if (Config.ofMut(&config)) |c| c.deinit(std.testing.allocator);
     for ([_]bool{ false, true }) |mtp_on| {
         config.stream_mtp_head = mtp_on;
         const one = ledgerTerms(&config, 8, 1).?;
-        const c = &config.mistral5.?;
+        const c = Config.ofPtr(&config).?;
         const width: u64 = if (mtp_on) max_verify_rows else 1;
         const base = ledgerTermsForWithMtp(c, 8, 1, 0, mtp_on);
         try std.testing.expectEqual(base.fixed + prefillScratchBytes(c, width), one.fixed);
@@ -584,11 +585,13 @@ test "mistral5 non-NAX MXFP4 bills FP32 routed hidden for raw and lossless packs
 
         // Issue #1199: 8193-token warm + 96 reply at 8192-row chunks must cover the 2551 MB (--no-mtp raw)
         // and 2547 MB (lossless + MTP) non-NAX peaks even before BILL_MARGIN_BYTES.
-        var mc_no_mtp: ModelConfig = .{ .model_type = "mistral5", .mistral5 = raw_nano, .stream_mtp_head = false, .expert_streaming = true, .expert_resident = true };
+        var mc_no_mtp: ModelConfig = .{ .model_type = "mistral5", .stream_mtp_head = false, .expert_streaming = true, .expert_resident = true };
+        Config.set(&mc_no_mtp, raw_nano);
         const bill_no_mtp = requestBill(&mc_no_mtp, 8193, 96, 8, 8192, .{}).?;
         try t.expect(bill_no_mtp > 2551 * mb);
 
-        var mc_lossless: ModelConfig = .{ .model_type = "mistral5", .mistral5 = lossless_nano, .stream_mtp_head = true, .expert_streaming = true, .expert_resident = true };
+        var mc_lossless: ModelConfig = .{ .model_type = "mistral5", .stream_mtp_head = true, .expert_streaming = true, .expert_resident = true };
+        Config.set(&mc_lossless, lossless_nano);
         const bill_lossless = requestBill(&mc_lossless, 8193, 96, 8, 8192, .{ .mtp_on = true }).?;
         try t.expect(bill_lossless > 2547 * mb);
 
@@ -643,7 +646,8 @@ test "mistral5 PAIR1 partial cache holds FP32 wave accumulation" {
     var c = try Config.parseParamsJson(t.allocator, @import("mistral5_fixtures.zig").config);
     defer c.deinit(t.allocator);
     c.pack = .{ .expert_format = .pair1 };
-    var mc: ModelConfig = .{ .model_type = "mistral5", .mistral5 = c, .expert_streaming = true, .expert_resident = true };
+    var mc: ModelConfig = .{ .model_type = "mistral5", .expert_streaming = true, .expert_resident = true };
+    Config.set(&mc, c);
     const resident = requestBill(&mc, 8193, 96, 8, 8192, .{}).?;
     mc.expert_resident = false;
     try t.expect(requestBill(&mc, 8193, 96, 8, 8192, .{}).? > resident);
@@ -683,13 +687,15 @@ test "mistral5 Flash non-NAX bills FP32 routed hidden for lossless, PAIR1, and m
         try t.expectEqual(prefillScratchBytes(&pair1_flash, 8192) + extra * 5 / 4, pair1_nax_8192);
         try t.expect(prefillScratchBytes(&pair1_flash, 64) > prefillScratchBytes(&raw_flash, 64));
 
-        var mc_lossless: ModelConfig = .{ .model_type = "mistral5", .mistral5 = lossless_flash, .expert_streaming = true, .expert_resident = true };
+        var mc_lossless: ModelConfig = .{ .model_type = "mistral5", .expert_streaming = true, .expert_resident = true };
+        Config.set(&mc_lossless, lossless_flash);
         const resident_lossless = requestBill(&mc_lossless, 8193, 96, 8, 8192, .{}).?;
         mc_lossless.expert_resident = false;
         const stream_lossless = requestBill(&mc_lossless, 8193, 96, 8, 8192, .{}).?;
         try t.expect(stream_lossless > resident_lossless);
 
-        var mc_pair1: ModelConfig = .{ .model_type = "mistral5", .mistral5 = pair1_flash, .expert_streaming = true, .expert_resident = true };
+        var mc_pair1: ModelConfig = .{ .model_type = "mistral5", .expert_streaming = true, .expert_resident = true };
+        Config.set(&mc_pair1, pair1_flash);
         const resident_pair1 = requestBill(&mc_pair1, 8193, 96, 8, 8192, .{}).?;
         mc_pair1.expert_resident = false;
         const stream_pair1 = requestBill(&mc_pair1, 8193, 96, 8, 8192, .{}).?;
@@ -718,7 +724,7 @@ test "mistral5 Nano non-NAX prefill scratch stays below 2229 MiB headroom throug
     try t.expectEqual(@as(u64, 650 * mb), prefillScratchBytes(&raw_nano, 2048));
     try t.expectEqual(@as(u64, 1300 * mb), prefillScratchBytes(&raw_nano, 4096));
 
-    // Under legacy_mlx.prefillChunkCap (headroom / 4 when hot_cache_ask == 0), 1024 fits for both MXFP4 and PAIR1.
+    // Under bills_policy.prefillChunkCap (headroom / 4 when hot_cache_ask == 0), 1024 fits for both MXFP4 and PAIR1.
     const share_cap = warm_headroom / 4;
     try t.expect(prefillScratchBytes(&raw_nano, 1024) <= share_cap);
     try t.expect(prefillScratchBytes(&pair1_nano, 1024) <= share_cap);
@@ -730,7 +736,8 @@ test "mistral5 Nano non-NAX prefill scratch stays below 2229 MiB headroom throug
 test "mistral5 prefillChunkCap unlocks 2048 on 32 GB @ 100K while stepping down under tight KV or RAM" {
     const t = std.testing;
     const dev = @import("sushi_device");
-    const bills_mlx = @import("../billing/legacy_mlx.zig");
+    const bills_policy = @import("../billing/policy.zig");
+    const bills_ledger = @import("../billing/ledger_plan.zig");
     const mb: u64 = 1 << 20;
 
     var c = try Config.parseParamsJson(t.allocator, fixtures.config);
@@ -738,11 +745,11 @@ test "mistral5 prefillChunkCap unlocks 2048 on 32 GB @ 100K while stepping down 
     c.pack = .{ .expert_format = .pair1 };
     var mc: ModelConfig = .{
         .model_type = "mistral5",
-        .mistral5 = c,
         .expert_streaming = true,
         .expert_resident = false,
         .stream_mtp_head = true,
     };
+    Config.set(&mc, c);
 
     const no_nax = dev.forceMatrix(false);
     defer no_nax.end();
@@ -753,27 +760,27 @@ test "mistral5 prefillChunkCap unlocks 2048 on 32 GB @ 100K while stepping down 
     const kv_50k_mtp: u64 = 50_000 * (kvBytesPerToken(&c) + drafterBytesPerToken(&c));
 
     // 32 GB M1 Max (2160 MiB headroom) @ 100K ctx: unlocks 2048, rejects 4096.
-    try t.expectEqual(@as(u32, 2048), bills_mlx.resolvePrefillChunk(&mc, 8, active + 2160 * mb, active, kv_100k_mtp, 0));
+    try t.expectEqual(@as(u32, 2048), bills_ledger.resolvePrefillChunk(&mc, 8, active + 2160 * mb, active, kv_100k_mtp, 0));
     // 32 GB M1 Max (2160 MiB headroom) @ 200K ctx: steps down safely to 1024.
-    try t.expectEqual(@as(u32, 1024), bills_mlx.resolvePrefillChunk(&mc, 8, active + 2160 * mb, active, kv_200k_mtp, 0));
+    try t.expectEqual(@as(u32, 1024), bills_ledger.resolvePrefillChunk(&mc, 8, active + 2160 * mb, active, kv_200k_mtp, 0));
     // 24 GB tight (1024 MiB headroom) @ 50K ctx: steps down safely to 512; @ 0 KV stays at 1024.
-    try t.expectEqual(@as(u32, 512), bills_mlx.resolvePrefillChunk(&mc, 8, active + 1024 * mb, active, kv_50k_mtp, 0));
-    try t.expectEqual(@as(u32, 1024), bills_mlx.resolvePrefillChunk(&mc, 8, active + 1024 * mb, active, 0, 0));
+    try t.expectEqual(@as(u32, 512), bills_ledger.resolvePrefillChunk(&mc, 8, active + 1024 * mb, active, kv_50k_mtp, 0));
+    try t.expectEqual(@as(u32, 1024), bills_ledger.resolvePrefillChunk(&mc, 8, active + 1024 * mb, active, 0, 0));
     // 36 GB (4096 MiB headroom) @ 100K ctx: admits 4096.
-    try t.expectEqual(@as(u32, 4096), bills_mlx.resolvePrefillChunk(&mc, 8, active + 4096 * mb, active, kv_100k_mtp, 0));
+    try t.expectEqual(@as(u32, 4096), bills_ledger.resolvePrefillChunk(&mc, 8, active + 4096 * mb, active, kv_100k_mtp, 0));
     // 128 GB roomy (40960 MiB headroom) @ 100K ctx: keeps 8192.
-    try t.expectEqual(@as(u32, 8192), bills_mlx.resolvePrefillChunk(&mc, 8, active + 40960 * mb, active, kv_100k_mtp, 0));
+    try t.expectEqual(@as(u32, 8192), bills_ledger.resolvePrefillChunk(&mc, 8, active + 40960 * mb, active, kv_100k_mtp, 0));
     // Verify prefillChunkCap leaves >= 512 MiB safety floor after KV + scratch on 32 GB @ 100K.
     const cap_32 = prefillChunkCap(&mc, active + 2160 * mb, active, kv_100k_mtp, 0).?;
     try t.expect(kv_100k_mtp + cap_32 + 512 * mb <= 2160 * mb);
     // Warm admission must also respect prefillChunkCap so 32 GB `--no-mtp` (~3150 MiB headroom)
     // never attempts an 8192-row warm chunk that overshoots wired memory.
     mc.stream_mtp_head = false;
-    const warm_nomtp_32 = bills_mlx.warmChunkAdmitted(&mc, 8, 8192, 3150 * mb);
+    const warm_nomtp_32 = bills_policy.warmChunkAdmitted(&mc, 8, 8192, 3150 * mb);
     try t.expect(warm_nomtp_32 >= 2048 and warm_nomtp_32 <= 4096);
     mc.stream_mtp_head = true;
-    try t.expectEqual(@as(u32, 2048), bills_mlx.warmChunkAdmitted(&mc, 8, 8192, 2160 * mb));
-    try t.expectEqual(@as(u32, 8192), bills_mlx.warmChunkAdmitted(&mc, 8, 8192, 40960 * mb));
+    try t.expectEqual(@as(u32, 2048), bills_policy.warmChunkAdmitted(&mc, 8, 8192, 2160 * mb));
+    try t.expectEqual(@as(u32, 8192), bills_policy.warmChunkAdmitted(&mc, 8, 8192, 40960 * mb));
 }
 
 test "mistral5 PAIR1 split finish holds two scattered planes and the mixed output" {
@@ -848,13 +855,13 @@ test "mistral5 coolerPipelineScope separates expert_cache_slots, float specializ
     const scope = @import("arch.zig").coolerPipelineScope;
     var config: ModelConfig = .{
         .model_type = "mistral5",
-        .mistral5 = try Config.parseParamsJson(t.allocator, fixtures.config),
         .stream_mtp_head = true,
         .expert_streaming = true,
         .expert_resident = false,
         .expert_cache_slots = 64,
     };
-    const c = &config.mistral5.?;
+    Config.set(&config, try Config.parseParamsJson(t.allocator, fixtures.config));
+    const c = Config.ofMut(&config).?;
     defer c.deinit(t.allocator);
 
     const streamed = scope(&config);
@@ -935,7 +942,8 @@ fn expectOffloadedPoints(c: Config, gdp: usize, dsa: usize) !void {
     const prefix = @import("mistral5_prefix.zig");
     const span = prefix.checkpoint_stride;
     const width: usize = @import("mistral5_state.zig").index_width;
-    const config: ModelConfig = .{ .mistral5 = c, .stream_mtp_head = true, .kv_offload_active = true };
+    var config: ModelConfig = .{ .stream_mtp_head = true, .kv_offload_active = true };
+    Config.set(&config, c);
     var tier: @import("../kv_disk_cache.zig").DiskTier = undefined;
     tier.allocator = a;
     tier.grown = null;
@@ -961,8 +969,9 @@ test "mistral5 requestBill excludes max_tokens from prefill width and prefillScr
     const t = std.testing;
     const nax = @import("sushi_device").forceMatrix(true);
     defer nax.end();
-    var config: ModelConfig = .{ .mistral5 = try Config.parseParamsJson(t.allocator, fixtures.flash_config) };
-    const c = &config.mistral5.?;
+    var config: ModelConfig = .{};
+    Config.set(&config, try Config.parseParamsJson(t.allocator, fixtures.flash_config));
+    const c = Config.ofMut(&config).?;
     defer c.deinit(t.allocator);
     c.pack = .{ .expert_format = .mxfp4 };
     for ([_]bool{ false, true }) |multi_wave| {

@@ -5,7 +5,6 @@
 //! `../server.zig`, `../model_load.zig`, `../model_load/*`, `../static_bill.zig`, or
 //! architecture modules. Concrete `Scheduler`, `LoadRequest`, and model-load/arch hooks
 //! are supplied by `src/scheduler.zig` via `Deps`.
-const std = @import("std");
 const load_settings = @import("../model_load/settings.zig");
 const load_streaming = @import("../model_load/streaming.zig");
 const model_load = @import("../model_load.zig");
@@ -16,18 +15,14 @@ const builtin = @import("builtin");
 const bills_policy = @import("../billing/policy.zig");
 const bills_refusal = @import("../billing/refusal.zig");
 const control_plane = @import("control_plane.zig");
-const cooler_side = @import("../cooler_side.zig");
-const dflash_mod = @import("../dflash.zig");
+const err_name = @import("../err_name.zig");
 const io_util = @import("../io_util.zig");
 const log = @import("../log.zig");
-const model_mod = @import("../model.zig");
 const model_registry_mod = @import("../model_registry.zig");
 const model_settings = @import("../model_settings.zig");
 const model_weights = @import("../model_weights.zig");
-const prefix_cache_admin = @import("../prefix_cache_admin.zig");
-const prefix_cache_mod = @import("../prefix_cache.zig");
+const prefix_cache_admin = @import("../prefix_cache_ops.zig");
 const streaming_budget = @import("../billing/budget.zig");
-const tokenizer_mod = @import("../text/tokenizer.zig");
 const trunk = @import("../trunk.zig");
 
 const LoadedModel = model_registry_mod.LoadedModel;
@@ -36,97 +31,10 @@ const LoadReport = control_plane.LoadReport;
 const UnloadRequest = control_plane.UnloadRequest;
 const coldLoadDisk = control_plane.coldLoadDisk;
 
-/// How long an unload waits for the requests that hold its model, new requests to it waiting behind it meanwhile,
-/// before it refuses with `error.ModelBusy` and the model serves on.
-pub const UNLOAD_DRAIN_MS: i64 = 30_000;
-
-pub const UnloadedIdle = struct { id: []const u8, bytes: u64 };
-
-/// Per-loaded-model runtime mount owned by `Scheduler`.
-///
-/// Groups the active resident model pointer and per-load runtime fields that exist
-/// strictly while a model is mounted so startup load, reload, unload/eviction, and
-/// scheduler teardown reset every per-model field atomically in one `reset()` / `deinit()`
-/// path with zero stale fields bleeding across loads.
-pub const ModelRuntime = struct {
-    /// Active (most recently loaded) resident model, null when headless or unloaded.
-    entry: ?*LoadedModel = null,
-    /// Active model's DFlash drafter block size (0 when no drafter is bound).
-    drafter_block_size: u32 = 0,
-    /// Borrowed drafter path from the active `LoadedModel` (empty when unbound).
-    drafter_path: []const u8 = "",
-    /// Monotonic counter incremented on every mount or reset transition.
-    load_generation: u64 = 0,
-    /// Set on unload: the OS hands freed pages back lazily, so the budget revise repeats
-    /// before each prefill batch while this is armed and settles as the ceiling recovers.
-    budget_revise_sw: ?io_util.Stopwatch = null,
-
-    pub fn isLoaded(self: *const ModelRuntime) bool {
-        return self.entry != null;
-    }
-
-    pub fn config(self: *const ModelRuntime) ?*const model_mod.ModelConfig {
-        const m = self.entry orelse return null;
-        return m.config;
-    }
-
-    pub fn tokenizer(self: *const ModelRuntime) ?*const tokenizer_mod.Tokenizer {
-        const m = self.entry orelse return null;
-        return m.tokenizer;
-    }
-
-    pub fn hotPrefixCache(self: *const ModelRuntime) ?*prefix_cache_mod.HotPrefixCache {
-        const m = self.entry orelse return null;
-        return if (m.prefix_cache) |*hc| hc else null;
-    }
-
-    pub fn currentDflash(self: *const ModelRuntime) ?*dflash_mod.DflashModel {
-        const m = self.entry orelse return null;
-        return m.dflash;
-    }
-
-    /// Atomically binds `entry` as the active loaded model and refreshes all per-load
-    /// fields from `entry` so no stale state carries over from an earlier load.
-    pub fn mount(self: *ModelRuntime, entry: *LoadedModel) void {
-        self.entry = entry;
-        self.drafter_block_size = entry.drafter_block_size;
-        self.drafter_path = entry.drafter_path;
-        self.load_generation +%= 1;
-    }
-
-    pub fn armBudgetRevise(self: *ModelRuntime, io: std.Io) void {
-        self.budget_revise_sw = io_util.Stopwatch.init(io);
-    }
-
-    pub fn clearBudgetRevise(self: *ModelRuntime) void {
-        self.budget_revise_sw = null;
-    }
-
-    /// Atomically clears every per-loaded-model field back to its unloaded baseline.
-    /// Does not free the registry-owned `LoadedModel` itself (the registry owns it).
-    pub fn reset(self: *ModelRuntime) void {
-        self.entry = null;
-        self.drafter_block_size = 0;
-        self.drafter_path = "";
-        self.budget_revise_sw = null;
-        self.load_generation +%= 1;
-    }
-
-    /// Unloads every `.ready`/`.evicting` entry in `registry` and resets this runtime.
-    pub fn deinit(self: *ModelRuntime, registry: *ModelRegistry, io: std.Io) void {
-        registry.mutex.lockUncancelable(io);
-        defer registry.mutex.unlock(io);
-        var it = registry.entries.valueIterator();
-        while (it.next()) |entry_ptr| {
-            const e = entry_ptr.*;
-            if (e.state == .ready or e.state == .evicting) {
-                e.unloadResident();
-                registry.finalizeEvictionLocked(e);
-            }
-        }
-        self.reset();
-    }
-};
+const state_mod = @import("state.zig");
+pub const UNLOAD_DRAIN_MS = state_mod.UNLOAD_DRAIN_MS;
+pub const UnloadedIdle = state_mod.UnloadedIdle;
+pub const ModelRuntime = state_mod.ModelRuntime;
 
 const Scheduler = scheduler_mod.Scheduler;
 const LoadRequest = scheduler_mod.LoadRequest;
@@ -205,17 +113,17 @@ pub fn ensureLoadedOnce(self: *Scheduler, id_or_empty: []const u8, retry_failed:
     // Parse config.json synchronously (~0.1 ms) and overlap tokenizer + chat-config loading (~90-500 ms)
     // on a background thread with catalog header parsing, streaming planning, eviction, and `loadTrunk`.
     const cpu_preload = model_load.AsyncCpuPreload.start(self.allocator, self.io, entry.path) catch |err| {
-        attempt.outcome = .{ .failed = err };
-        rep.failed = err;
-        return ModelRegistry.loadErrorFromName(@errorName(err));
+        const ename = err_name.format(err);
+        attempt.recordFailed(err, ename);
+        rep.setFailedName(ename);
+        return ModelRegistry.loadErrorFromName(ename);
     };
     defer cpu_preload.deinit();
     const owned_cfg = cpu_preload.config;
     load_settings.applyModelSettings(owned_cfg, settings);
     load_settings.stampLoopAvailability(self.io, owned_cfg, entry.path);
-    if (comptime builtin.is_test) if (self.test_on_cooler) |on| cooler_side.forTest(owned_cfg, on);
     var launch_buf: [384]u8 = undefined;
-    if (load_settings.launchRefusal(&launch_buf, owned_cfg, self.kv_quant, self.ctx_size_flag, trunk.Trunk.mtp_head_kv_quant_flag)) |r| {
+    if (load_settings.launchRefusal(&launch_buf, owned_cfg, self.kv_quant, self.ctx_size_flag, trunk.Trunk.mtpHeadKvQuantFlag().*)) |r| {
         log.err("{s}\n", .{r.line});
         rep.record(r.line);
         return r.err;
@@ -283,7 +191,7 @@ pub fn ensureLoadedOnce(self: *Scheduler, id_or_empty: []const u8, retry_failed:
                 const gate_ceiling: ?u64 = if (pf_reader.readings.ceiling.planning() > 0) pf_reader.readings.ceiling.planning() else null;
                 load_settings.replanKvOffloadForStreamedBudget(owned_cfg, settings_budget, gate_ceiling);
             }
-            const assistant_bytes = try load_streaming.streamedAssistantBytes(self.io, self.allocator, owned_cfg, self.no_drafter, load_settings.coldLoadDrafterDir(self.no_drafter, self.primary_model_dir, self.drafter_dir, entry.path), entry.path);
+            const assistant_bytes: u64 = 0;
             const geom = if (gate_catalog) |*c|
                 try load_streaming.computeStreamingGeometry(self.io, self.allocator, c, owned_cfg)
             else
@@ -358,8 +266,6 @@ pub fn ensureLoadedOnce(self: *Scheduler, id_or_empty: []const u8, retry_failed:
             .path = entry.path,
             .load_vision = load_settings.coldLoadVision(owned_cfg, false),
             .mtp_on = load_settings.mtpChoiceFor(self.mtp, owned_cfg).on,
-            .no_drafter = self.no_drafter,
-            .drafter_dir = load_settings.coldLoadDrafterDir(self.no_drafter, self.primary_model_dir, self.drafter_dir, entry.path),
             .load_serving_bill = self.services.storage.load_serving_bill,
         })) |bill|
             bill
@@ -371,8 +277,6 @@ pub fn ensureLoadedOnce(self: *Scheduler, id_or_empty: []const u8, retry_failed:
                 entry.path,
                 load_settings.coldLoadVision(owned_cfg, false),
                 load_settings.mtpChoiceFor(self.mtp, owned_cfg).on,
-                self.no_drafter,
-                load_settings.coldLoadDrafterDir(self.no_drafter, self.primary_model_dir, self.drafter_dir, entry.path),
                 self.services.storage.load_serving_bill,
             )
         else
@@ -384,9 +288,10 @@ pub fn ensureLoadedOnce(self: *Scheduler, id_or_empty: []const u8, retry_failed:
 
     // Fail fast before claiming `.loading` or evicting victims if the background tokenizer load already failed.
     if (cpu_preload.pollEarlyError()) |err| {
-        attempt.outcome = .{ .failed = err };
-        rep.failed = err;
-        return ModelRegistry.loadErrorFromName(@errorName(err));
+        const ename = cpu_preload.earlyErrorName() orelse err_name.format(err);
+        attempt.recordFailed(err, ename);
+        rep.setFailedName(ename);
+        return ModelRegistry.loadErrorFromName(ename);
     }
 
     // ── Stage 1 (registry mutex): claim .loading, plan eviction.
@@ -486,10 +391,6 @@ pub fn ensureLoadedOnce(self: *Scheduler, id_or_empty: []const u8, retry_failed:
         .model_dir = entry.path,
         .catalog = if (gate_catalog) |*c| c else null,
         // Every retained launch setting is re-applied from self.
-        // `--no-drafter` / `--drafter` reach cold loads too; the path
-        // itself is scoped by `coldLoadDrafterDir`.
-        .drafter_dir = load_settings.coldLoadDrafterDir(self.no_drafter, self.primary_model_dir, self.drafter_dir, entry.path),
-        .no_drafter = self.no_drafter,
         .load_vision = load_settings.coldLoadVision(owned_cfg, false),
         .warmup_eager = true,
         .kv_quant = self.kv_quant,
@@ -520,18 +421,24 @@ pub fn ensureLoadedOnce(self: *Scheduler, id_or_empty: []const u8, retry_failed:
     req.done_mu.unlock(self.io);
 
     // On success the inference thread took ownership of cpu_state; otherwise `cpu_preload.deinit` frees it.
-    attempt.outcome = req.outcome;
     switch (req.outcome) {
         .pending => unreachable, // `done` comes with an outcome
-        .ok => {},
-        .shutdown => return error.Shutdown,
+        .ok => {
+            attempt.outcome = .ok;
+        },
+        .shutdown => {
+            attempt.outcome = .shutdown;
+            return error.Shutdown;
+        },
         .failed => |err| {
-            rep.failed = err;
+            const ename = req.outcomeErrorName().?;
+            attempt.recordFailed(err, ename);
+            rep.setFailedName(ename);
             rep.context = req.memory_context_refusal;
             if (req.refusal_text_len > 0) rep.record(req.refusal_text[0..req.refusal_text_len]);
             // Mapped to a typed error so a memory-preflight refusal surfaces as a
             // named 503, not the generic "Model load failed" 500 (#144).
-            return ModelRegistry.loadErrorFromName(@errorName(err));
+            return ModelRegistry.loadErrorFromName(ename);
         },
     }
 

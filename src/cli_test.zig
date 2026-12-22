@@ -19,6 +19,7 @@ const ArgReject = cli.ArgReject;
 const classifyUnparsedArg = cli.classifyUnparsedArg;
 const parseFlagInt = cli.parseFlagInt;
 const parseFlagFloat = cli.parseFlagFloat;
+const max_aliases = cli.max_aliases;
 const aliases = cli.aliases;
 const isBeamsterRepo = cli.isBeamsterRepo;
 const installedGb = cli.installedGb;
@@ -147,7 +148,7 @@ test "cli: --no-mtp-lookup is its own flag, not --no-mtp" {
 }
 
 test "cli: resolveShortName aliases, tags, org/repo, hf.co, unknown" {
-    try test_note.needArchs(&.{ "qwen4", "glm5", "dsv41" });
+    try test_note.needArchs(&.{ "qwen4", "dsv41" });
     // Bare alias picks the family default.
     try testing.expectEqualStrings("beamster/Qwen3.8-Flash-Next-Sushi-STQ-2.75bpw", resolveShortName("qwen3.8-flash-next").?.repo);
     // Tagged alias, case-insensitive.
@@ -158,9 +159,11 @@ test "cli: resolveShortName aliases, tags, org/repo, hf.co, unknown" {
     try testing.expectEqualStrings("beamster/Qwen3.8-Flash-Next-Sushi-STQ-4bpw", resolveShortName("QWEN3.8-FLASH-NEXT:4BPW").?.repo);
     // :latest behaves like bare.
     try testing.expectEqualStrings("beamster/Qwen3.8-Flash-Next-Sushi-STQ-2.75bpw", resolveShortName("qwen3.8-flash-next:latest").?.repo);
-    // MiMo is unpublished: its short names no longer resolve.
+    // MiMo and GLM are retired: their short names no longer resolve.
     try testing.expect(resolveShortName("mimo-v2.6-flash") == null);
     try testing.expect(resolveShortName("MiMo-V2.6-Flash:2.3bpw") == null);
+    try testing.expect(resolveShortName("glm-5.3-flash") == null);
+    try testing.expect(resolveShortName("glm-5.3-flash:2bpw") == null);
     try testing.expectEqualStrings("beamster/Qwen3.8-Flash-Next-Sushi-STQ-2bpw", resolveShortName("qwen3.8-flash-next:2bpw").?.repo);
     // Qwen4-35B-A3B family (separate from qwen3.8-flash-next).
     try testing.expectEqualStrings("beamster/Qwen4-35B-A3B-Sushi-STQ-4bpw", resolveShortName("qwen4-35b-a3b").?.repo);
@@ -170,9 +173,6 @@ test "cli: resolveShortName aliases, tags, org/repo, hf.co, unknown" {
     try testing.expectEqualStrings("beamster/Qwen4-35B-A3B-Sushi-STQ-2.25bpw", resolveShortName("qwen4-35b-a3b:2.25bpw").?.repo);
     try testing.expectEqualStrings("beamster/Qwen4-35B-A3B-Sushi-STQ-2.25bpw", resolveShortName("QWEN4-35B-A3B:2.25BPW").?.repo);
     try testing.expect(resolveShortName("qwen4-35b-a3b:2bpw") == null);
-    try testing.expectEqualStrings("beamster/GLM-5.3-Flash-Sushi-2.4bpw", resolveShortName("glm-5.3-flash").?.repo);
-    try testing.expectEqualStrings("beamster/GLM-5.3-Flash-Sushi-2bpw", resolveShortName("glm-5.3-flash:2bpw").?.repo);
-    try testing.expectEqualStrings("beamster/GLM-5.3-Flash-Sushi-2.4bpw", resolveShortName("GLM-5.3-Flash:2.4bpw").?.repo);
     try testing.expectEqualStrings("beamster/DeepSeek-V4.1-Flash-1214-Sushi-STQ-1.75bpw", resolveShortName("deepseek-v4.1-flash").?.repo);
     try testing.expectEqualStrings("beamster/DeepSeek-V4.1-Flash-1214-Sushi-STQ-1.75bpw", resolveShortName("DeepSeek-V4.1-Flash:1.75bpw").?.repo);
     // Direct org/repo passthrough, tag stripped, hf.co prefixes stripped.
@@ -301,21 +301,8 @@ test "cli: NemoChonk catalog defaults, recommendations and pull tiers" {
     try testing.expect(tierWarning(&buf, "beamster/NemoChonk-Flash-422B-A24B-Preview-Sushi", 128) == null);
 }
 
-test "cli: hy4-flash resolves to its 4bpw pack and hy4-flash:2.25bpw to the other, each recommended by RAM" {
-    try test_note.needArchs(&.{"hy4flash"});
-    try testing.expectEqualStrings("beamster/Hy4-Flash-Sushi-STQ-4bpw", resolveShortName("hy4-flash").?.repo);
-    try testing.expectEqualStrings("beamster/Hy4-Flash-Sushi-STQ-4bpw", resolveShortName("Hy4-Flash:4bpw").?.repo);
-    try testing.expectEqualStrings("beamster/Hy4-Flash-Sushi-STQ-2.25bpw", resolveShortName("hy4-flash:2.25bpw").?.repo);
-    try testing.expect(resolveShortName("hy4-flash:3bpw") == null);
-    try testing.expect(recommendedAlias("hy4-flash", 47) == null);
-    try testing.expectEqualStrings("2.25bpw", recommendedAlias("hy4-flash", 48).?.tag);
-    try testing.expectEqualStrings("2.25bpw", recommendedAlias("hy4-flash", 95).?.tag);
-    try testing.expectEqualStrings("4bpw", recommendedAlias("hy4-flash", 96).?.tag);
-    try testing.expectEqualStrings("4bpw", recommendedAlias("hy4-flash", 128).?.tag);
-}
-
 test "memory tiers: installed RAM rounds down to whole GB and picks fits or may stream" {
-    try test_note.needArchs(&.{ "qwen4", "glm5", "dsv41" });
+    try test_note.needArchs(&.{ "qwen4", "dsv41" });
     const gb: u64 = 1 << 30;
     try testing.expectEqual(@as(u64, 64), installedGb(68_719_476_736));
     try testing.expectEqual(@as(u64, 63), installedGb(64 * gb - 1));
@@ -344,20 +331,14 @@ test "memory tiers: installed RAM rounds down to whole GB and picks fits or may 
     try testing.expectEqual(Verdict.may_stream, verdictFor(q4_4, 24));
     try testing.expectEqual(Verdict.may_stream, verdictFor(q4_4, 31));
     try testing.expectEqual(Verdict.fits, verdictFor(q4_4, 32));
-    const glm = aliasForRepo(resolveShortName("glm-5.3-flash").?.repo).?;
-    try testing.expectEqual(Verdict.may_stream, verdictFor(glm, 96));
-    try testing.expectEqual(Verdict.fits, verdictFor(glm, 128));
     const dsv41 = aliasForRepo(resolveShortName("deepseek-v4.1-flash").?.repo).?;
     try testing.expectEqual(Verdict.may_stream, verdictFor(dsv41, 48));
     try testing.expectEqual(Verdict.may_stream, verdictFor(dsv41, 63));
     try testing.expectEqual(Verdict.fits, verdictFor(dsv41, 64));
-    const glm2 = aliasForRepo(resolveShortName("glm-5.3-flash:2bpw").?.repo).?;
-    try testing.expectEqual(Verdict.may_stream, verdictFor(glm2, 95));
-    try testing.expectEqual(Verdict.fits, verdictFor(glm2, 96));
 }
 
 test "list recommends one pack per family from the tier table" {
-    try test_note.needArchs(&.{ "qwen4", "glm5", "dsv41" });
+    try test_note.needArchs(&.{ "qwen4", "dsv41" });
     const q = "qwen3.8-flash-next";
     try testing.expect(recommendedAlias(q, 16) == null);
     try testing.expect(recommendedAlias(q, 24) == null);
@@ -379,10 +360,8 @@ test "list recommends one pack per family from the tier table" {
     try testing.expectEqualStrings("4bpw", recommendedAlias(q4, 128).?.tag);
     try testing.expect(recommendedAlias("mimo-v2.6-flash", 96) == null);
     try testing.expect(recommendedAlias("mimo-v2.6-flash", 128) == null);
-    try testing.expect(recommendedAlias("glm-5.3-flash", 95) == null);
-    try testing.expectEqualStrings("2bpw", recommendedAlias("glm-5.3-flash", 96).?.tag);
-    try testing.expectEqualStrings("2bpw", recommendedAlias("glm-5.3-flash", 127).?.tag);
-    try testing.expectEqualStrings("2.4bpw", recommendedAlias("glm-5.3-flash", 128).?.tag);
+    try testing.expect(recommendedAlias("glm-5.3-flash", 96) == null);
+    try testing.expect(recommendedAlias("glm-5.3-flash", 128) == null);
     try testing.expect(recommendedAlias("deepseek-v4.1-flash", 63) == null);
     try testing.expectEqualStrings("1.75bpw", recommendedAlias("deepseek-v4.1-flash", 64).?.tag);
     try testing.expectEqualStrings("1.75bpw", recommendedAlias("deepseek-v4.1-flash", 255).?.tag);
@@ -427,28 +406,30 @@ const FakeFetch = struct {
 };
 
 test "list: Hugging Face unreachable falls back to the local models, with no sizes" {
+    const list = aliases();
     var down = FakeFetch{ .reachable = false };
-    var outcomes: [aliases.len]FetchOutcome = undefined;
-    try testing.expect(!fetchCatalogSizes(&down, &FakeFetch.fetch, &outcomes));
+    var outcomes: [max_aliases]FetchOutcome = undefined;
+    try testing.expect(!fetchCatalogSizes(&down, &FakeFetch.fetch, outcomes[0..list.len]));
     var up = FakeFetch{ .reachable = true };
-    try testing.expect(fetchCatalogSizes(&up, &FakeFetch.fetch, &outcomes));
-    for (outcomes) |outcome| try testing.expect(outcome == .size);
+    try testing.expect(fetchCatalogSizes(&up, &FakeFetch.fetch, outcomes[0..list.len]));
+    for (outcomes[0..list.len]) |outcome| try testing.expect(outcome == .size);
 }
 
 test "list: a pack the API does not return is listed as not yet published, without a size" {
-    try test_note.needArchs(&.{"glm5"});
-    var api = FakeFetch{ .reachable = true, .missing = "beamster/GLM-5.3-Flash-Sushi-2bpw" };
-    var outcomes: [aliases.len]FetchOutcome = undefined;
-    try testing.expect(fetchCatalogSizes(&api, &FakeFetch.fetch, &outcomes));
-    var rows: [aliases.len]CatalogRow = undefined;
-    for (aliases, 0..) |a, i| rows[i] = catalogRow(a, outcomes[i], false);
+    try test_note.needArchs(&.{"dsv41"});
+    const list = aliases();
+    var api = FakeFetch{ .reachable = true, .missing = "beamster/DeepSeek-V4.1-Flash-1214-Sushi-STQ-2.7bpw" };
+    var outcomes: [max_aliases]FetchOutcome = undefined;
+    try testing.expect(fetchCatalogSizes(&api, &FakeFetch.fetch, outcomes[0..list.len]));
+    var rows: [max_aliases]CatalogRow = undefined;
+    for (list, 0..) |a, i| rows[i] = catalogRow(a, outcomes[i], false);
     var buf: [2048]u8 = undefined;
     var w = std.Io.Writer.fixed(&buf);
-    try writeCatalog(&w, 96, &rows);
+    try writeCatalog(&w, 96, rows[0..list.len]);
     var found: usize = 0;
     var lines = std.mem.splitScalar(u8, w.buffered(), '\n');
     while (lines.next()) |line| {
-        if (!std.mem.startsWith(u8, line, "glm-5.3-flash:2bpw")) continue;
+        if (!std.mem.startsWith(u8, line, "deepseek-v4.1-flash:2.7bpw")) continue;
         found += 1;
         try testing.expect(std.mem.indexOf(u8, line, "(not yet published)") != null);
         try testing.expect(std.mem.indexOf(u8, line, "?") != null);
@@ -456,41 +437,6 @@ test "list: a pack the API does not return is listed as not yet published, witho
     }
     try testing.expectEqual(@as(usize, 1), found);
     try testing.expect(std.mem.indexOf(u8, w.buffered(), "(not yet published)") == std.mem.lastIndexOf(u8, w.buffered(), "(not yet published)"));
-}
-
-test "list and pull: deprecated packs carry [leaving in 2.0] and sushi@1 guidance while kept packs stay clean" {
-    var rows: [aliases.len]CatalogRow = undefined;
-    var any_dep = false;
-    var warn_buf: [384]u8 = undefined;
-    for (aliases, 0..) |a, i| {
-        rows[i] = .{ .alias = a, .size = (@as(u64, i) + 1) << 30, .downloaded = false };
-        if (a.deprecated_in_v2) {
-            any_dep = true;
-            const wmsg = cli.deprecationWarning(&warn_buf, a.repo).?;
-            try testing.expect(std.mem.indexOf(u8, wmsg, "Sushi 2.0") != null);
-            try testing.expect(std.mem.indexOf(u8, wmsg, "sushi@1") != null);
-            try testing.expect(std.mem.indexOf(u8, wmsg, "sushi1") != null);
-        } else {
-            try testing.expect(cli.deprecationWarning(&warn_buf, a.repo) == null);
-        }
-    }
-    var buf: [4096]u8 = undefined;
-    var w = std.Io.Writer.fixed(&buf);
-    try writeCatalog(&w, 96, &rows);
-    const out = w.buffered();
-    for (aliases) |a| {
-        var name_buf: [64]u8 = undefined;
-        const prefix = try std.fmt.bufPrint(&name_buf, "{s}:{s}", .{ a.name, a.tag });
-        var lines = std.mem.splitScalar(u8, out, '\n');
-        var matched = false;
-        while (lines.next()) |line| {
-            if (!std.mem.startsWith(u8, line, prefix)) continue;
-            matched = true;
-            try testing.expectEqual(a.deprecated_in_v2, std.mem.indexOf(u8, line, "[leaving in 2.0]") != null);
-        }
-        try testing.expect(matched);
-    }
-    try testing.expectEqual(any_dep, std.mem.indexOf(u8, out, "brew install beamivalice/tap/sushi@1") != null);
 }
 
 test "pull: Hugging Face's 401/403/404 mean a missing repo, other failures mean try later" {
@@ -502,13 +448,14 @@ test "pull: Hugging Face's 401/403/404 mean a missing repo, other failures mean 
     try testing.expect(statusKind(503) == .failed);
 }
 
-test "list on a 64 GB Mac: sizes, downloaded, verdicts, and one pack recommended per model, Qwen 2.75bpw and Hy4-Flash 2.25bpw" {
-    try test_note.needArchs(&.{ "qwen4", "dsv41", "hy4flash" });
-    var rows: [aliases.len]CatalogRow = undefined;
-    for (aliases, 0..) |a, i| rows[i] = .{ .alias = a, .size = (@as(u64, i) + 1) << 30, .downloaded = i == 1 };
+test "list on a 64 GB Mac: sizes, downloaded, verdicts, and one pack recommended per model, Qwen 2.75bpw and DeepSeek 1.75bpw" {
+    try test_note.needArchs(&.{ "qwen4", "dsv41" });
+    const list = aliases();
+    var rows: [max_aliases]CatalogRow = undefined;
+    for (list, 0..) |a, i| rows[i] = .{ .alias = a, .size = (@as(u64, i) + 1) << 30, .downloaded = i == 1 };
     var buf: [4096]u8 = undefined;
     var w = std.Io.Writer.fixed(&buf);
-    try writeCatalog(&w, installedGb(68_719_476_736), &rows);
+    try writeCatalog(&w, installedGb(68_719_476_736), rows[0..list.len]);
     const out = w.buffered();
     try testing.expect(std.mem.indexOf(u8, out, "This Mac: 64 GB") != null);
     var lines = std.mem.splitScalar(u8, out, '\n');
@@ -517,7 +464,6 @@ test "list on a 64 GB Mac: sizes, downloaded, verdicts, and one pack recommended
     var qwen4_35b = false;
     var dsv41 = false;
     var nano = false;
-    var hy4 = false;
     while (lines.next()) |line| {
         if (std.mem.indexOf(u8, line, "<- recommended") == null) continue;
         recommended += 1;
@@ -530,25 +476,25 @@ test "list on a 64 GB Mac: sizes, downloaded, verdicts, and one pack recommended
             qwen4_35b = true;
         } else if (std.mem.startsWith(u8, line, "deepseek-v4.1-flash:1.75bpw")) {
             dsv41 = true;
-        } else if (std.mem.startsWith(u8, line, "hy4-flash:2.25bpw")) {
-            hy4 = true;
         } else if (std.mem.startsWith(u8, line, "nemochonk-nano:lossless")) nano = true;
     }
-    try testing.expect(qwen and qwen4_35b and dsv41 and hy4);
+    try testing.expect(qwen and qwen4_35b and dsv41);
     const has_nano = @hasField(@import("arch/registry.zig").Tag, "mistral5");
     try testing.expectEqual(has_nano, nano);
-    try testing.expectEqual(@as(usize, if (has_nano) 5 else 4), recommended);
+    try testing.expectEqual(@as(usize, if (has_nano) 4 else 3), recommended);
     try testing.expect(std.mem.indexOf(u8, out, "may stream (--memory-budget-gb)") != null);
 }
 
 test "list on 16 GB, 24 GB and 32 GB Macs: recommends one pack per family independently from the tier table" {
     try test_note.needArchs(&.{"qwen4"});
-    var rows: [aliases.len]CatalogRow = undefined;
-    for (aliases, 0..) |a, i| rows[i] = .{ .alias = a, .size = (@as(u64, i) + 1) << 30, .downloaded = false };
+    const list = aliases();
+    var rows_buf: [max_aliases]CatalogRow = undefined;
+    for (list, 0..) |a, i| rows_buf[i] = .{ .alias = a, .size = (@as(u64, i) + 1) << 30, .downloaded = false };
+    const rows = rows_buf[0..list.len];
     var buf: [4096]u8 = undefined;
     {
         var w = std.Io.Writer.fixed(&buf);
-        try writeCatalog(&w, 16, &rows);
+        try writeCatalog(&w, 16, rows);
         var lines = std.mem.splitScalar(u8, w.buffered(), '\n');
         var recommended: usize = 0;
         var qwen4_225bpw = false;
@@ -563,7 +509,7 @@ test "list on 16 GB, 24 GB and 32 GB Macs: recommends one pack per family indepe
     }
     {
         var w = std.Io.Writer.fixed(&buf);
-        try writeCatalog(&w, 24, &rows);
+        try writeCatalog(&w, 24, rows);
         var lines = std.mem.splitScalar(u8, w.buffered(), '\n');
         var recommended: usize = 0;
         var qwen4_3bpw = false;
@@ -578,7 +524,7 @@ test "list on 16 GB, 24 GB and 32 GB Macs: recommends one pack per family indepe
     }
     {
         var w = std.Io.Writer.fixed(&buf);
-        try writeCatalog(&w, 32, &rows);
+        try writeCatalog(&w, 32, rows);
         var lines = std.mem.splitScalar(u8, w.buffered(), '\n');
         var recommended: usize = 0;
         var qwen38_2bpw = false;
@@ -626,7 +572,7 @@ test "list: a pack size is the sum of its Hugging Face blob sizes" {
 
 test "cli: every short name is a published Sushi pack" {
     const dp = @import("download_progress.zig");
-    for (aliases) |a| {
+    for (aliases()) |a| {
         try testing.expect(isBeamsterRepo(a.repo));
         try testing.expect(!dp.isRetiredCatalogPack(a.repo));
         try testing.expect(!dp.isTestFixtureRepo(a.repo));
@@ -635,8 +581,7 @@ test "cli: every short name is a published Sushi pack" {
             std.mem.startsWith(u8, a.repo, "beamster/GLM-5.3-Flash-Sushi-") or
             std.mem.startsWith(u8, a.repo, "beamster/DeepSeek-V4.1-Flash-1214-Sushi-STQ-") or
             std.mem.startsWith(u8, a.repo, "beamster/NemoChonk-Nano-95B-A7B-Preview-Sushi") or
-            std.mem.startsWith(u8, a.repo, "beamster/NemoChonk-Flash-422B-A24B-Preview-Sushi") or
-            std.mem.startsWith(u8, a.repo, "beamster/Hy4-Flash-Sushi-STQ-"));
+            std.mem.startsWith(u8, a.repo, "beamster/NemoChonk-Flash-422B-A24B-Preview-Sushi"));
     }
 }
 
@@ -648,7 +593,6 @@ test "cli: modelDestPath layout" {
 }
 
 test "cli: shouldDownload chat-default selection" {
-    try test_note.needArchs(&.{"glm5"});
     try testing.expect(shouldDownload("config.json"));
     try testing.expect(shouldDownload("model.safetensors"));
     try testing.expect(shouldDownload("model-00001-of-00002.safetensors"));
@@ -658,12 +602,7 @@ test "cli: shouldDownload chat-default selection" {
     try testing.expect(shouldDownload("tokenizer-compat/chat_template.jinja"));
     try testing.expect(!shouldDownload("tokenizer-compat/other.bin"));
     try testing.expect(shouldDownload("mtp/weights.safetensors"));
-    try testing.expect(shouldDownload("GLM-5.3-Flash-DFlash2/model.safetensors"));
-    try testing.expect(shouldDownload("GLM-5.3-Flash-DFlash2/config.json"));
-    try testing.expect(!shouldDownload("GLM-5.3-Flash-DFlash2/README.md"));
-    try testing.expect(!shouldDownload("GLM-5.3-Flash-DFlash2/assets/demo.png"));
-    try testing.expect(!shouldDownload("GLM-5.3-Flash-DFlash2-other/model.safetensors"));
-    try testing.expect(!shouldDownload("dflash2/model.safetensors")); // the derived runtime cache is never downloaded
+    try testing.expect(!shouldDownload("extra/model.safetensors"));
     try testing.expect(!shouldDownload(".gitattributes"));
     try testing.expect(!shouldDownload("README.md"));
     try testing.expect(!shouldDownload("assets/demo.png"));
@@ -778,8 +717,6 @@ test "cli: --think requires an effort word" {
 
 test "cli: /think shows, sets an accepted word, and refuses the rest" {
     const qwen = effort_mod.effortArms("qwen4_exp") orelse return;
-    const glm = effort_mod.effortArms("glm5_next") orelse return;
-    const mimo = effort_mod.effortArms("mimo_v2") orelse return;
     const qwen_listed = [_]effort_mod.Effort{ .off, .low, .medium, .xhigh };
     try testing.expectEqual(@as(?ThinkCommand, null), parseThinkCommand("/thinking about it", qwen));
     var notice: [160]u8 = undefined;
@@ -788,16 +725,6 @@ test "cli: /think shows, sets an accepted word, and refuses the rest" {
     try testing.expectEqualStrings("[effort] Qwen3.8-Flash-Next has no `high` effort; served at `xhigh`\n", nw.buffered());
     nw = .fixed(&notice);
     try testing.expect(!try writeEffortReroute(&nw, "Qwen3.8-Flash-Next", .low, qwen));
-    try testing.expect(!try writeEffortReroute(&nw, "MiMo", .high, mimo));
-    try testing.expectEqual(@as(?ThinkCommand, .{ .set = .{ .effort = .high } }), parseThinkCommand("/think medium", glm));
-    try testing.expectEqual(@as(?ThinkCommand, .{ .set = .{ .effort = .max } }), parseThinkCommand("/think xhigh", glm));
-    nw = .fixed(&notice);
-    try testing.expect(try writeEffortReroute(&nw, "GLM-5.3-Flash", .medium, glm));
-    try testing.expectEqualStrings("[effort] GLM-5.3-Flash has no `medium` effort; served at `high`\n", nw.buffered());
-    nw = .fixed(&notice);
-    try testing.expect(try writeEffortReroute(&nw, "GLM-5.3-Flash", .xhigh, glm));
-    try testing.expectEqualStrings("[effort] GLM-5.3-Flash has no `xhigh` effort; served at `max`\n", nw.buffered());
-    try testing.expect(!try writeEffortReroute(&nw, "GLM-5.3-Flash", .off, glm));
     try testing.expectEqual(@as(?ThinkCommand, null), parseThinkCommand("hello", qwen));
     try testing.expectEqual(@as(?ThinkCommand, .show), parseThinkCommand("/think", qwen));
     try testing.expectEqual(@as(?ThinkCommand, .{ .set = .{ .effort = .medium } }), parseThinkCommand("/think medium", qwen));
@@ -1478,19 +1405,10 @@ test "cli: one-shot and REPL omission keep the model default" {
     try testing.expect(parsed_repl.value.object.get("enable_thinking") == null);
 }
 
-test "thinking policy CLI: MiMo takes every thinking level as on, Qwen and GLM only their own words" {
-    const mimo = effort_mod.effortArms("mimo_v2") orelse return;
-    const glm = effort_mod.effortArms("glm5_next") orelse return;
+test "thinking policy CLI: Qwen accepts only its own words and reroutes high/max to xhigh" {
     const qwen = effort_mod.effortArms("qwen4_exp") orelse return;
     try testing.expectEqual(ThinkFlag{ .think = .{ .effort = .on }, .consumed = true }, try parseThinkFlag("on"));
     try testing.expectEqual(ThinkFlag{ .think = .{ .effort = .minimal }, .consumed = true }, try parseThinkFlag("minimal"));
-    for ([_][]const u8{ "/think on", "/think minimal", "/think low", "/think medium", "/think high", "/think xhigh", "/think max" }) |line| {
-        try testing.expectEqual(@as(?ThinkCommand, .{ .set = .{ .effort = .on } }), parseThinkCommand(line, mimo));
-    }
-    try testing.expectEqual(@as(?ThinkCommand, .{ .set = .{ .effort = .off } }), parseThinkCommand("/think none", mimo));
-    try testing.expectEqual(@as(?effort_mod.Effort, .on), acceptedEffort(.high, mimo));
-    try testing.expect(parseThinkCommand("/think off", glm).? == .refuse);
-    try testing.expect(parseThinkCommand("/think minimal", glm).? == .refuse);
     try testing.expectEqual(@as(?ThinkCommand, .{ .set = .{ .effort = .xhigh } }), parseThinkCommand("/think high", qwen));
     try testing.expectEqual(@as(?ThinkCommand, .{ .set = .{ .effort = .xhigh } }), parseThinkCommand("/think max", qwen));
     try testing.expect(parseThinkCommand("/think minimal", qwen).? == .refuse);
@@ -1498,15 +1416,16 @@ test "thinking policy CLI: MiMo takes every thinking level as on, Qwen and GLM o
 }
 
 test "list: a downloaded pack with a newer published revision gets an update line under its row" {
-    var rows: [aliases.len]CatalogRow = undefined;
-    for (aliases, 0..) |a, i| rows[i] = .{ .alias = a, .size = 1 << 30, .downloaded = true };
-    rows[aliases.len - 1].update = .{ .local = "1.0", .latest = "2.0", .command = "sushi pull example-pack" };
+    const list = aliases();
+    var rows: [max_aliases]CatalogRow = undefined;
+    for (list, 0..) |a, i| rows[i] = .{ .alias = a, .size = 1 << 30, .downloaded = true };
+    rows[list.len - 1].update = .{ .local = "1.0", .latest = "2.0", .command = "sushi pull example-pack" };
     var buf: [4096]u8 = undefined;
     var w = std.Io.Writer.fixed(&buf);
-    try writeCatalog(&w, 96, &rows);
+    try writeCatalog(&w, 96, rows[0..list.len]);
     const out = w.buffered();
     var name_buf: [64]u8 = undefined;
-    const last = aliases[aliases.len - 1];
+    const last = list[list.len - 1];
     const last_prefix = try std.fmt.bufPrint(&name_buf, "{s}:{s} ", .{ last.name, last.tag });
     var lines = std.mem.splitScalar(u8, out, '\n');
     var saw_row = false;
@@ -1764,7 +1683,7 @@ test "cli: a pack in the flat layout is used by its name, not pulled again" {
     const home = try tmp.dir.realPathFileAlloc(io, ".", testing.allocator);
     defer testing.allocator.free(home);
     // The repo `sushi run <name>` resolves to, which is not always the first alias's.
-    const a = aliases[0];
+    const a = aliases()[0];
     const repo = resolveShortName(a.name).?.repo;
     const base = repo[std.mem.indexOfScalar(u8, repo, '/').? + 1 ..];
     var sub_buf: [512]u8 = undefined;
@@ -1847,7 +1766,7 @@ test "cli: a pull of a pack stopped in the flat layout resumes in the flat folde
     defer tmp.cleanup();
     const root = try tmp.dir.realPathFileAlloc(io, ".", testing.allocator);
     defer testing.allocator.free(root);
-    const repo = aliases[0].repo;
+    const repo = aliases()[0].repo;
     const base = repo[std.mem.indexOfScalar(u8, repo, '/').? + 1 ..];
     const flat = try std.fmt.allocPrint(testing.allocator, "{s}/{s}", .{ root, base });
     defer testing.allocator.free(flat);
@@ -1885,7 +1804,7 @@ test "cli: a pack present in both layouts is served from the org folder" {
     defer tmp.cleanup();
     const root = try tmp.dir.realPathFileAlloc(io, ".", testing.allocator);
     defer testing.allocator.free(root);
-    const repo = aliases[0].repo;
+    const repo = aliases()[0].repo;
     const base = repo[std.mem.indexOfScalar(u8, repo, '/').? + 1 ..];
     // Both layouts complete: `<root>/<org>/<repo>` (a pull) and `<root>/<base>` (an `hf download --local-dir`).
     try model_discovery.writePackStub(io, tmp.dir, repo);
@@ -2393,8 +2312,8 @@ test "dual budget CLI: --weight-budget-gb parses, composes with --memory-budget-
     const streaming_budget = @import("billing/budget.zig");
     const a = testing.allocator;
     const io = testing.io;
-    const saved_locks = model_settings.launch_locks;
-    defer model_settings.launch_locks = saved_locks;
+    const saved_locks = model_settings.shared().launch_locks;
+    defer model_settings.shared().launch_locks = saved_locks;
     const base_ctx: cli_flags.ValidationContext = .{ .in_process = false, .has_run_model_dir = false, .use_default_models_root = false };
 
     // 1. Valid --weight-budget-gb parses cleanly.
@@ -2420,25 +2339,25 @@ test "dual budget CLI: --weight-budget-gb parses, composes with --memory-budget-
 
     // 3. Composable M + W succeeds when W <= M (including equality and legacy --ssd-budget-gb).
     {
-        model_settings.launch_locks = .{};
+        model_settings.shared().launch_locks = .{};
         var p = cli_flags.tryParseLaunchArgs(a, io, &.{ "sushi", "--model", "/m", "--serve", "--memory-budget-gb", "53", "--weight-budget-gb", "40.5" }, 1).ok;
         try testing.expect(cli_flags.tryValidateAndFinalize(a, io, &p, base_ctx) == .ok);
-        try testing.expectEqualStrings("53", model_settings.launch_locks.model("memory_budget_gb").?.text());
-        try testing.expectEqualStrings("40.5", model_settings.launch_locks.model("weight_budget_gb").?.text());
-        try testing.expectEqualStrings("--weight-budget-gb 40.5", model_settings.launch_locks.model("ssd_budget_gb").?.text());
+        try testing.expectEqualStrings("53", model_settings.shared().launch_locks.model("memory_budget_gb").?.text());
+        try testing.expectEqualStrings("40.5", model_settings.shared().launch_locks.model("weight_budget_gb").?.text());
+        try testing.expectEqualStrings("--weight-budget-gb 40.5", model_settings.shared().launch_locks.model("ssd_budget_gb").?.text());
     }
     {
-        model_settings.launch_locks = .{};
+        model_settings.shared().launch_locks = .{};
         var p = cli_flags.tryParseLaunchArgs(a, io, &.{ "sushi", "--model", "/m", "--serve", "--memory-budget-gb", "45", "--weight-budget-gb", "45" }, 1).ok;
         try testing.expect(cli_flags.tryValidateAndFinalize(a, io, &p, base_ctx) == .ok);
     }
     {
-        model_settings.launch_locks = .{};
+        model_settings.shared().launch_locks = .{};
         var p = cli_flags.tryParseLaunchArgs(a, io, &.{ "sushi", "--model", "/m", "--serve", "--memory-budget-gb", "53", "--ssd-budget-gb", "40" }, 1).ok;
         try testing.expect(cli_flags.tryValidateAndFinalize(a, io, &p, base_ctx) == .ok);
-        try testing.expectEqualStrings("53", model_settings.launch_locks.model("memory_budget_gb").?.text());
-        try testing.expectEqualStrings("40", model_settings.launch_locks.model("ssd_budget_gb").?.text());
-        try testing.expectEqualStrings("--ssd-budget-gb 40", model_settings.launch_locks.model("weight_budget_gb").?.text());
+        try testing.expectEqualStrings("53", model_settings.shared().launch_locks.model("memory_budget_gb").?.text());
+        try testing.expectEqualStrings("40", model_settings.shared().launch_locks.model("ssd_budget_gb").?.text());
+        try testing.expectEqualStrings("--ssd-budget-gb 40", model_settings.shared().launch_locks.model("weight_budget_gb").?.text());
     }
 
     // 4. --weight-budget-gb + --ssd-budget-gb is refused as duplicate.
@@ -2467,22 +2386,63 @@ test "dual budget CLI: --weight-budget-gb parses, composes with --memory-budget-
     }
 
     // 6. Launch locks decouple memory_budget_gb from weight_budget_gb / ssd_budget_gb.
-    model_settings.launch_locks = .{};
+    model_settings.shared().launch_locks = .{};
     cli_flags.pinLaunchFlags(.{ .ctx_size = 0, .kv_quant = null, .mtp = null, .vision = null, .models_dir = null, .no_update_check = false, .memory_budget_tenths = 530 });
-    try testing.expect(model_settings.launch_locks.model("memory_budget_gb").?.set);
-    try testing.expectEqualStrings("53", model_settings.launch_locks.model("memory_budget_gb").?.text());
-    try testing.expect(!model_settings.launch_locks.model("weight_budget_gb").?.set);
-    try testing.expect(!model_settings.launch_locks.model("ssd_budget_gb").?.set);
+    try testing.expect(model_settings.shared().launch_locks.model("memory_budget_gb").?.set);
+    try testing.expectEqualStrings("53", model_settings.shared().launch_locks.model("memory_budget_gb").?.text());
+    try testing.expect(!model_settings.shared().launch_locks.model("weight_budget_gb").?.set);
+    try testing.expect(!model_settings.shared().launch_locks.model("ssd_budget_gb").?.set);
 
-    model_settings.launch_locks = .{};
+    model_settings.shared().launch_locks = .{};
     cli_flags.pinLaunchFlags(.{ .ctx_size = 0, .kv_quant = null, .mtp = null, .vision = null, .models_dir = null, .no_update_check = false, .weight_budget_tenths = 405 });
-    try testing.expect(!model_settings.launch_locks.model("memory_budget_gb").?.set);
-    try testing.expectEqualStrings("40.5", model_settings.launch_locks.model("weight_budget_gb").?.text());
-    try testing.expectEqualStrings("--weight-budget-gb 40.5", model_settings.launch_locks.model("ssd_budget_gb").?.text());
+    try testing.expect(!model_settings.shared().launch_locks.model("memory_budget_gb").?.set);
+    try testing.expectEqualStrings("40.5", model_settings.shared().launch_locks.model("weight_budget_gb").?.text());
+    try testing.expectEqualStrings("--weight-budget-gb 40.5", model_settings.shared().launch_locks.model("ssd_budget_gb").?.text());
 
-    model_settings.launch_locks = .{};
+    model_settings.shared().launch_locks = .{};
     cli_flags.pinLaunchFlags(.{ .ctx_size = 0, .kv_quant = null, .mtp = null, .vision = null, .models_dir = null, .no_update_check = false, .ssd_budget_bytes = 40 << 30 });
-    try testing.expect(!model_settings.launch_locks.model("memory_budget_gb").?.set);
-    try testing.expectEqualStrings("40", model_settings.launch_locks.model("ssd_budget_gb").?.text());
-    try testing.expectEqualStrings("--ssd-budget-gb 40", model_settings.launch_locks.model("weight_budget_gb").?.text());
+    try testing.expect(!model_settings.shared().launch_locks.model("memory_budget_gb").?.set);
+    try testing.expectEqualStrings("40", model_settings.shared().launch_locks.model("ssd_budget_gb").?.text());
+    try testing.expectEqualStrings("--ssd-budget-gb 40", model_settings.shared().launch_locks.model("weight_budget_gb").?.text());
+}
+
+test "format corpus: one-shot thinking reaches served templates and effort budgets" {
+    const request_policy = @import("request_policy.zig");
+    const think_tags = @import("think_tags.zig");
+    const chat_mod = @import("chat.zig");
+    try test_note.needArchs(&.{"qwen4"});
+    const a = std.testing.allocator;
+    const families = .{
+        .{ "qwen4_exp", @embedFile("fixtures/qwen38_flash_next_chat_template.jinja") },
+    };
+    inline for (families) |family| {
+        var choices = std.ArrayList(cli.Think).empty;
+        defer choices.deinit(a);
+        try choices.appendSlice(a, &.{ .model_default, .on });
+        for (effort_mod.effortArms(family[0]).?) |arm| try choices.append(a, .{ .effort = arm.effort });
+        for (choices.items) |think| {
+            const body = try cli.buildPromptBody(a, "  literal prompt\n", think, .{});
+            defer a.free(body);
+            const parsed = try std.json.parseFromSlice(std.json.Value, a, body, .{});
+            defer parsed.deinit();
+            const root = parsed.value.object;
+            const effort = try request_policy.parseReasoningEffort(root, false, effort_mod.effortArms(family[0]));
+            const enable = request_policy.resolveEnableThinking(request_policy.ThinkRequest.fromChat(try request_policy.checkedOf(.chat, root)), effort, true);
+            try std.testing.expectEqual(think != .effort or think.effort != .off, enable);
+            if (think == .effort) {
+                try std.testing.expectEqual(@as(i32, switch (think.effort) {
+                    .low => 2048,
+                    .medium => 8192,
+                    else => -1,
+                }), effort.?.budget);
+            }
+            var cc: chat_mod.ChatConfig = .{ .chat_template = family[1], .bos_token = null, .eos_token = null, .add_bos_token = false, .allocator = a };
+            const rendered = try chat_mod.renderChatTemplate(a, &.{.{ .role = "user", .content = root.get("messages").?.array.items[0].object.get("content").?.string }}, &cc, null, null, enable, if (effort) |e| e.effort else null, false);
+            defer a.free(rendered);
+            try std.testing.expect(std.mem.indexOf(u8, rendered, "literal prompt") != null);
+            try std.testing.expectEqual(enable, think_tags.promptTailOpensThink(rendered));
+            if (think == .effort and think.effort == .xhigh)
+                try std.testing.expect(std.mem.indexOf(u8, rendered, "Reasoning effort is set to xhigh.") != null);
+        }
+    }
 }

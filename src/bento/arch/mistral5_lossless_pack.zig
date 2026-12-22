@@ -23,6 +23,7 @@ const Io = std.Io;
 const mxfp8 = @import("sushi_mxfp8");
 const fast_dense = @import("../codecs/fast_dense.zig");
 const safetensors_dir = @import("../core/safetensors_dir.zig");
+const mt = @import("mistral5_types.zig");
 fn expectError(expected: anyerror, actual: anytype) !void {
     if (actual) |_| {
         const Payload = @typeInfo(@TypeOf(actual)).error_union.payload;
@@ -37,20 +38,10 @@ fn eq(x: Bytes, y: Bytes) bool {
     return std.mem.eql(u8, x, y);
 }
 
-pub const PruneMode = enum { per_expert, per_layer };
-pub const DenseCodec = fast_dense.DenseCodec;
-pub const OutputCodec = fast_dense.OutputCodec;
-pub const Options = struct {
-    prune_mode: PruneMode = .per_expert,
-    block32_only: bool = false,
-    trunk_codec: DenseCodec = .fast6_g1,
-    vision_codec: OutputCodec = .fast8,
-    embed_codec: DenseCodec = .fast8,
-    output_codec: OutputCodec = .fast8,
-    dry_run: bool = false,
-    workers: usize = 4,
-    escape_cap: usize = 65536,
-};
+pub const PruneMode = mt.PruneMode;
+pub const DenseCodec = mt.DenseCodec;
+pub const OutputCodec = mt.OutputCodec;
+pub const Options = mt.Options;
 
 pub const Accuracy = fast_dense.Accuracy;
 pub const fromBf = safetensors_dir.fromBf;
@@ -215,23 +206,7 @@ pub fn mxExpert(src: *const Source, a: Alloc, prefix: Bytes, id: usize, h: usize
     return Expert{ .h = h, .l = l, .w1 = parts[0], .s1 = parts[1], .w2 = parts[2], .s2 = parts[3] };
 }
 
-pub const Stats = struct {
-    input_bytes: usize = 0,
-    output_bytes: usize = 0,
-    shards: usize = 0,
-    layers: usize = 0,
-    experts: usize = 0,
-    neurons: usize = 0,
-    dead: usize = 0,
-    stored: usize = 0,
-    fast6_matrices: usize = 0,
-    fast8_matrices: usize = 0,
-    applied_qscales: usize = 0,
-    scale_modes: [3]usize = @splat(0),
-    scale_bytes: usize = 0,
-    encoded_scale_bytes: usize = 0,
-    w2: Accuracy = .{},
-};
+pub const Stats = mt.Stats;
 pub const Writer = struct {
     io: Io,
     dir: ?Io.Dir,
@@ -754,12 +729,7 @@ pub fn convert(gpa: Alloc, io: Io, source: Io.Dir, destination: ?Io.Dir, opt: Op
     return w.stats;
 }
 
-pub const RepackVisionStats = struct {
-    shards_rewritten: usize = 0,
-    vision_matrices_quantized: usize = 0,
-    bytes_before: usize = 0,
-    bytes_after: usize = 0,
-};
+pub const RepackVisionStats = mt.RepackVisionStats;
 
 const Pending = struct { name: Bytes, tmp: Bytes };
 

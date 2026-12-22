@@ -13,13 +13,12 @@ const kv_cache = @import("../kv_cache.zig");
 const model_mod = @import("../model.zig");
 const trunk_mod = @import("../trunk.zig");
 const forward_diag = @import("../forward_diag.zig");
-const cooler_side = @import("../cooler_side.zig");
 const expert_stream_mod = @import("../expert_stream.zig");
 const expert_usage = @import("../expert_usage.zig");
 const expert_store = @import("../expert_store.zig");
 const imatrix_capture = @import("../imatrix.zig");
 const catalog_mod = @import("../checkpoint_catalog.zig");
-const arch_registry = @import("registry.zig");
+const meta = @import("meta.zig");
 const arch_state_mod = @import("handle.zig");
 const arch_admission = @import("config.zig");
 const exl3 = @import("sushi_exl3");
@@ -64,7 +63,7 @@ pub const KvOffloadHandle = struct {
 /// Minimal typed host shell for arch-owned models: zero legacy trunk weights,
 /// scalar constants, RoPE tables, JIT closures, or `TrunkCells`.
 pub const ModelHost = struct {
-    arch: arch_registry.Tag,
+    arch: meta.Tag,
     arch_state: arch_state_mod.State = .{},
     warm_seal: ?mlx.engine.Seal = null,
     warm_skipped: bool = false,
@@ -80,7 +79,7 @@ pub const ModelHost = struct {
     spec: trunk_mod.SpecState = .{},
 
     pub fn init(allocator: std.mem.Allocator, config: ModelConfig, s: mlx.mlx_stream) !ModelHost {
-        const arch = arch_registry.ofModelType(config.model_type) orelse return error.ArchitectureUnsupported;
+        const arch = arch_admission.servedTagOfType(config.model_type) orelse return error.ArchitectureUnsupported;
         const cache = try KVCache.init(allocator, 0);
         return .{
             .arch = arch,
@@ -139,7 +138,7 @@ pub fn initHost(allocator: std.mem.Allocator, config: ModelConfig, s: mlx.mlx_st
 }
 
 /// Tears down only the host-shell fields of an arch-owned model (no legacy trunk weights,
-/// `TrunkCells`, JIT closures, `YarnTables`, `ScalarConsts`, `ssm_entries`, or `moe_layers`).
+/// `TrunkCells`, `YarnTables`, `ScalarConsts`, `ssm_entries`, or `moe_layers`).
 pub fn deinitHost(xfm: *Trunk) void {
     mlx.engine.forgetSlot(&xfm.cooler_budget);
     xfm.flushImatrix();
@@ -163,8 +162,8 @@ pub fn resetHost(xfm: *Trunk) !void {
 /// Host-only 1-token decode + 8-token prefill warmup without legacy trunk `cache.entries`,
 /// `moe_layers`, FP8-block, or MLX affine-INT8 JIT warmup paths.
 pub fn warmupHost(xfm: *Trunk) !void {
-    forward_diag.moe_dump_warmup_depth += 1;
-    defer forward_diag.moe_dump_warmup_depth -= 1;
+    forward_diag.shared().moe_dump_warmup_depth += 1;
+    defer forward_diag.shared().moe_dump_warmup_depth -= 1;
 
     const dummy_id: i32 = 0;
     const decode_shape = [_]c_int{ 1, 1 };
@@ -320,28 +319,25 @@ pub fn startExpertPrefetch(
 
 /// Prepares NAX GEMM pipelines on Cooler before any dry recording runs.
 pub fn prepareStqNax(
-    config: *const ModelConfig,
+    _: *const ModelConfig,
     expert_dec: ?exl3.format.Decode,
     expert_order: exl3.kernels.TileOrder,
     trunk_dec: ?exl3.format.Decode,
     s: mlx.mlx_stream,
 ) !void {
-    if (!cooler_side.onEngine(config)) return;
     if (expert_dec) |dec| try exl3.kernels.prepareGemmNax(dec, expert_order, s);
     if (trunk_dec) |dec| try exl3.kernels.prepareGemmNax(dec, .pack, s);
 }
 
 /// Commits and synchronously wires Metal residency sets once a Cooler arch finishes booting.
-pub fn finishCoolerBoot(config: *const ModelConfig) void {
-    if (cooler_side.onEngine(config)) mlx.engine.touchSync();
+pub fn finishCoolerBoot(_: *const ModelConfig) void {
+    mlx.engine.touchSync();
 }
 
 test "ModelHost: init and intoTrunk leave all legacy trunk fields empty and resetHost keeps 0-layer cache" {
-    const first_tag: arch_registry.Tag = @fromBackingInt(@intCast(0));
-    const model_type: []const u8 = switch (first_tag) {
-        inline else => |t| arch_registry.Chat(t).model_types[0],
-    };
-    const s = mlx.mlx_default_cpu_stream_new();
+    const first_tag: meta.Tag = @fromBackingInt(@intCast(0));
+    const model_type: []const u8 = meta.modelTypesOfTag(first_tag)[0];
+    const s = mlx.engine.stream();
     var host = try ModelHost.init(std.testing.allocator, .{ .model_type = model_type, .num_hidden_layers = 64 }, s);
     try std.testing.expectEqual(first_tag, host.arch);
     try std.testing.expectEqual(@as(usize, 0), host.cache.entries.len);
@@ -349,7 +345,8 @@ test "ModelHost: init and intoTrunk leave all legacy trunk fields empty and rese
     var shell = host.intoTrunk();
     defer deinitHost(&shell);
     try std.testing.expectEqual(first_tag, shell.arch);
-    try std.testing.expect(shell.scalars.half.ctx == null);
+    try std.testing.expect(shell.scalars.one.ctx == null);
+    try std.testing.expect(shell.scalars.rms_eps_arr.ctx == null);
     try std.testing.expect(shell.cells.bits_cache == null);
     try std.testing.expect(shell.moe_layers == null);
     try std.testing.expect(shell.ssm_entries == null);
@@ -363,15 +360,13 @@ test "ModelHost: init and intoTrunk leave all legacy trunk fields empty and rese
 }
 
 test "ModelHost: rejects unsupported model_type cleanly and deinit frees standalone host" {
-    const s = mlx.mlx_default_cpu_stream_new();
+    const s = mlx.engine.stream();
     defer _ = mlx.mlx_stream_free(s);
     try expectError(error.ArchitectureUnsupported, ModelHost.init(std.testing.allocator, .{ .model_type = "nonexistent_arch_xyz" }, s));
 
-    const first_tag: arch_registry.Tag = @fromBackingInt(@intCast(0));
-    const model_type: []const u8 = switch (first_tag) {
-        inline else => |t| arch_registry.Chat(t).model_types[0],
-    };
-    const s2 = mlx.mlx_default_cpu_stream_new();
+    const first_tag: meta.Tag = @fromBackingInt(@intCast(0));
+    const model_type: []const u8 = meta.modelTypesOfTag(first_tag)[0];
+    const s2 = mlx.engine.stream();
     var host = try ModelHost.init(std.testing.allocator, .{ .model_type = model_type }, s2);
     const MockOffload = struct {
         destroyed: *bool,

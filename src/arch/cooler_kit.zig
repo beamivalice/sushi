@@ -22,21 +22,19 @@ const spec_types = @import("../spec_types.zig");
 const drafter_round = @import("../drafter_round.zig");
 const round_meter = @import("../round_meter.zig");
 const generate = @import("../generate.zig");
-const scheduler_mod = @import("../scheduler.zig");
 const pc = @import("../prefix_cache.zig");
-const cooler_side = @import("../cooler_side.zig");
 const prefill_plan = @import("../prefill_plan.zig");
 const group_policy = @import("../group_spec_policy.zig");
 const group_sched = @import("../group_sched.zig");
 const io_util = @import("../io_util.zig");
 const manifest = @import("../pipeline_manifest.zig");
 const plan = @import("../tensor/plan/plan_api.zig");
+const plan_host = @import("../tensor/plan/plan_host.zig");
 const plan_trace = @import("../tensor/plan/plan_trace.zig");
 const core = @import("../tensor/core.zig");
 const arch_host = @import("host.zig");
-const arch_handle = @import("handle.zig");
 const arch_prefix = @import("prefix.zig");
-const arch_sched = @import("sched.zig");
+const arch_sched = @import("sched_types.zig");
 const exl3 = @import("sushi_exl3");
 
 pub const catalog_loader = @import("catalog_loader.zig");
@@ -51,10 +49,10 @@ const ModelConfig = model_mod.ModelConfig;
 const CheckpointCatalog = catalog_mod.CheckpointCatalog;
 const TensorEntry = catalog_mod.TensorEntry;
 const Generator = generate.Generator;
-const Slot = scheduler_mod.Slot;
-const Scheduler = scheduler_mod.Scheduler;
+const Slot = arch_sched.SlotView;
+const BatchCtx = arch_sched.BatchCtx;
 const GemmScope = exl3.linear.GemmScope;
-const ArenaHost = plan.arena_host.ArenaHost;
+const ArenaHost = plan_host.arena_host.ArenaHost;
 
 /// Shared `weightsFromCatalog` + `weights` loader using `CatalogLoader(Spec)`.
 pub fn CatalogWeights(comptime Spec: type) type {
@@ -124,9 +122,10 @@ pub fn CatalogWeights(comptime Spec: type) type {
 /// Shared `ubenchMark` / `ubenchRollback` / `ubenchDropMark` hooks for Cooler architectures
 /// whose model owns `lendOwn()`, `mark()`, `rollbackTo()`, and `dropMark()`.
 pub fn UbenchMarks(comptime Spec: type) type {
+    const StateT = Spec.state_mod.State;
     return struct {
         pub fn ubenchMark(xfm: *Trunk) !bool {
-            const st = &@field(xfm.arch_state, Spec.arch_field);
+            const st = xfm.arch_state.getMut(StateT) orelse return false;
             const m = st.model orelse return false;
             const own: ?Spec.Model.Lent = if (m.serves_requests and m.bound == null) m.lendOwn() else null;
             defer if (own) |l| l.end();
@@ -139,7 +138,7 @@ pub fn UbenchMarks(comptime Spec: type) type {
         }
 
         pub fn ubenchRollback(xfm: *Trunk, ctx: *ForwardCtx) !void {
-            const st = &@field(xfm.arch_state, Spec.arch_field);
+            const st = xfm.arch_state.getMut(StateT) orelse return Spec.ModelMissingErr;
             const m = st.model orelse return Spec.ModelMissingErr;
             const own: ?Spec.Model.Lent = if (m.serves_requests and m.bound == null) m.lendOwn() else null;
             defer if (own) |l| l.end();
@@ -149,7 +148,7 @@ pub fn UbenchMarks(comptime Spec: type) type {
         }
 
         pub fn ubenchDropMark(xfm: *Trunk) void {
-            const st = &@field(xfm.arch_state, Spec.arch_field);
+            const st = xfm.arch_state.getMut(StateT) orelse return;
             if (st.ubench_mark) |*mk| {
                 if (st.model) |m| {
                     const own: ?Spec.Model.Lent = if (m.serves_requests and m.bound == null) m.lendOwn() else null;
@@ -163,37 +162,42 @@ pub fn UbenchMarks(comptime Spec: type) type {
 }
 
 /// Shared `arch.zig` mechanical sample-plan, `forwardIds`, `lmHeadForDraft`, and `ownsModuleDecodeState` face.
-/// Usable by any Cooler arch whose model lives at `@field(xfm.arch_state, Spec.arch_field).model`.
+/// Usable by any Cooler arch whose model lives at `xfm.arch_state.get(Spec.state_mod.State).?.model`.
 pub fn SampleAndForwardHost(comptime Spec: type) type {
-    const arch_field = Spec.arch_field;
+    const StateT = Spec.state_mod.State;
     const sample_plan = Spec.sample_plan;
     const serves_field = if (@hasDecl(Spec, "serves_field")) Spec.serves_field else "serves_requests";
 
     return struct {
+        fn modelOf(xfm: *Trunk) @FieldType(StateT, "model") {
+            const st = xfm.arch_state.get(StateT) orelse return null;
+            return st.model;
+        }
+
         pub fn sampleBegin(xfm: *Trunk, mix: sampler.Mix) !bool {
-            const m = @field(xfm.arch_state, arch_field).model orelse return false;
+            const m = modelOf(xfm) orelse return false;
             return sample_plan.begin(m, mix);
         }
 
         pub fn sampleToken(xfm: *Trunk, lazy: mlx.mlx_array) !mlx.mlx_array {
-            return sample_plan.token(@field(xfm.arch_state, arch_field).model.?, lazy);
+            return sample_plan.token(modelOf(xfm).?, lazy);
         }
 
         pub fn sampleForced(xfm: *Trunk, id: u32) !?mlx.mlx_array {
-            const m = @field(xfm.arch_state, arch_field).model orelse return null;
+            const m = modelOf(xfm) orelse return null;
             return sample_plan.forced(m, id);
         }
 
         pub fn sampleEnd(xfm: *Trunk) !void {
-            return sample_plan.end(@field(xfm.arch_state, arch_field).model.?);
+            return sample_plan.end(modelOf(xfm).?);
         }
 
         pub fn sampleFail(xfm: *Trunk) void {
-            sample_plan.fail(@field(xfm.arch_state, arch_field).model.?);
+            sample_plan.fail(modelOf(xfm).?);
         }
 
         pub fn forwardIds(xfm: *Trunk, ids: []const i32) !?mlx.mlx_array {
-            const m = @field(xfm.arch_state, arch_field).model orelse return null;
+            const m = modelOf(xfm) orelse return null;
             if (m.plans == null) return null;
             return try m.idsInput(ids);
         }
@@ -204,7 +208,7 @@ pub fn SampleAndForwardHost(comptime Spec: type) type {
         }
 
         pub fn ownsModuleDecodeState(xfm: *Trunk) bool {
-            const m = @field(xfm.arch_state, arch_field).model orelse return true;
+            const m = modelOf(xfm) orelse return true;
             return !@field(m, serves_field);
         }
     };
@@ -213,9 +217,9 @@ pub fn SampleAndForwardHost(comptime Spec: type) type {
 /// Shared `arch.zig` mechanical lifecycle, plan-arena/build/warm, sample-plan, and forward framing
 /// for Cooler-only architectures (`PlanHost`).
 pub fn PlanHost(comptime Spec: type) type {
-    const arch_field = Spec.arch_field;
     const plan_mod = Spec.plan_mod;
     const state_mod = Spec.state_mod;
+    const StateT = state_mod.State;
     const ModelT = Spec.Model;
     const SampleHost = SampleAndForwardHost(Spec);
 
@@ -230,29 +234,32 @@ pub fn PlanHost(comptime Spec: type) type {
         pub const ownsModuleDecodeState = SampleHost.ownsModuleDecodeState;
 
         pub fn deinit(xfm: *Trunk) void {
-            @field(xfm.arch_state, arch_field).deinit(xfm.allocator);
+            if (xfm.arch_state.getMut(StateT)) |st| st.deinit(xfm.allocator);
             arch_host.deinitHost(xfm);
         }
 
         pub fn resetCache(xfm: *Trunk) !void {
-            const st = &@field(xfm.arch_state, arch_field);
-            state_mod.dropVerify(st, false);
-            if (st.model) |m| {
-                const own: ?ModelT.Lent = if (m.serves_requests and m.bound == null) m.lendOwn() else null;
-                defer if (own) |l| l.end();
-                m.reset();
+            if (xfm.arch_state.getMut(StateT)) |st| {
+                state_mod.dropVerify(st, false);
+                if (st.model) |m| {
+                    const own: ?ModelT.Lent = if (m.serves_requests and m.bound == null) m.lendOwn() else null;
+                    defer if (own) |l| l.end();
+                    m.reset();
+                }
             }
             return arch_host.resetHost(xfm);
         }
 
         pub fn planArena(xfm: *Trunk, chunk: u32) !?u64 {
-            const m = @field(xfm.arch_state, arch_field).model orelse return null;
+            const st = xfm.arch_state.get(StateT) orelse return null;
+            const m = st.model orelse return null;
             const p = m.recorded orelse m.plans orelse return null;
             return p.billedArenaBytesWith(try plan_mod.regionAt(m, p, @min(chunk, p.reach)));
         }
 
         pub fn planBuild(xfm: *Trunk, comptime planRecordFn: anytype) !void {
-            const m = @field(xfm.arch_state, arch_field).model orelse return Spec.ModelMissingErr;
+            const st = xfm.arch_state.get(StateT) orelse return Spec.ModelMissingErr;
+            const m = st.model orelse return Spec.ModelMissingErr;
             if (m.plans != null) return;
             try planRecordFn(xfm, null);
             const p = m.recorded.?;
@@ -263,7 +270,8 @@ pub fn PlanHost(comptime Spec: type) type {
         }
 
         pub fn warmDryPipelines(xfm: *Trunk, chunk: u32, beside: u32) !bool {
-            const m = @field(xfm.arch_state, arch_field).model orelse return false;
+            const st = xfm.arch_state.get(StateT) orelse return false;
+            const m = st.model orelse return false;
             return plan_mod.makeWarmPipelines(m, xfm.allocator, chunk, beside);
         }
 
@@ -272,7 +280,8 @@ pub fn PlanHost(comptime Spec: type) type {
         /// `expert_stream` begin/finish, updates vision splice offset, runs optional post-forward
         /// drafter priming, and reshapes `.last` logits to `[1, 1, vocab]`.
         pub fn forward(xfm: *Trunk, ctx: *ForwardCtx, ids: mlx.mlx_array) !mlx.mlx_array {
-            const m = @field(xfm.arch_state, arch_field).model orelse return Spec.ModelMissingErr;
+            const st = xfm.arch_state.get(StateT) orelse return Spec.ModelMissingErr;
+            const m = st.model orelse return Spec.ModelMissingErr;
             const scope = m.enterForward(state_mod.requestOf(ctx));
             defer scope.endForward();
             const r = m.req();
@@ -344,7 +353,7 @@ pub fn PlanExec(comptime Spec: type) type {
     return struct {
         pub fn isNarrowForward(m: *const ModelT, p: *const PlansT, ids: []const u32, vision: ?ModelT.VisionRows, req_: *const RequestT) bool {
             const verify_max: usize = if (p.drafter != null) @intCast(Spec.verify_rows_max) else 1;
-            return plan.dispatch.narrowForwardFits(.{
+            return plan_host.dispatch.narrowForwardFits(.{
                 .rows = ids.len,
                 .max_narrow = verify_max,
                 .kv_matches = std.meta.eql(req_.kv, p.kv),
@@ -356,9 +365,9 @@ pub fn PlanExec(comptime Spec: type) type {
             const p = m.plans orelse return m.forwardServed(ids, vision, readout);
             const req_ = m.reqConst();
             if (m.bound) |r| if (!m.isParkedSeat(r) and m.logits_fixed[0] != null) try m.makeRequestLogits(r);
-            const kind: plan.dispatch.ExecKind = if (isNarrowForward(m, p, ids, vision, req_)) .narrow else .wide;
+            const kind: plan_host.dispatch.ExecKind = if (isNarrowForward(m, p, ids, vision, req_)) .narrow else .wide;
             const at = req_.pos;
-            var guard = try plan.dispatch.enterArena(&p.host, kind, 0);
+            var guard = try plan_host.dispatch.enterArena(&p.host, kind, 0);
             defer guard.deinit();
             const logits = blk: {
                 const scope: ?GemmScope = if (kind == .wide) try GemmScope.begin() else null;
@@ -366,7 +375,7 @@ pub fn PlanExec(comptime Spec: type) type {
                 break :blk m.forwardServed(ids, vision, readout);
             } catch |e| {
                 guard.deinit();
-                if (plan.dispatch.logArenaRefusal(log_tag, ids.len, at, p.region_rows)) return error.WideFull;
+                if (plan_host.dispatch.logArenaRefusal(log_tag, ids.len, at, p.region_rows)) return error.WideFull;
                 return e;
             };
             errdefer _ = mlx.mlx_array_free(logits);
@@ -467,7 +476,7 @@ pub fn PlanExec(comptime Spec: type) type {
             p.region_rows = wide_rows;
             try p.host.mount(p.narrow, wide_need.max(p.encode), p.alignment, p.guard, null, .within_wide);
             const layout = p.layoutWith(wide_need);
-            plan.arena_host.logArenaReady(log_tag, layout, p.host.narrowBytes(), wide_rows);
+            plan_host.arena_host.logArenaReady(log_tag, layout, p.host.narrowBytes(), wide_rows);
         }
 
         pub fn appendUniqueWarmSpec(
@@ -810,8 +819,8 @@ pub fn PlanExec(comptime Spec: type) type {
 
 /// Shared `*_drafter.zig` mechanical glue for Cooler architectures using `drafter_round.Rounds(Hooks)`.
 pub fn CoolerDrafter(comptime Spec: type) type {
-    const arch_field = Spec.arch_field;
     const state_mod = Spec.state_mod;
+    const StateT = state_mod.State;
     const plan_mod = Spec.plan_mod;
     const head_mod = Spec.head_mod;
     const RequestT = Spec.Request;
@@ -843,7 +852,7 @@ pub fn CoolerDrafter(comptime Spec: type) type {
             max_drafts: usize,
             out: []Hooks.Draft,
         ) !void {
-            const st = &@field(xfm.arch_state, arch_field);
+            const st = xfm.arch_state.getMut(StateT) orelse return Spec.ModelMissingErr;
             const m = st.model orelse return Spec.ModelMissingErr;
             const d = &(st.drafter orelse return Spec.DrafterMissingErr);
             const n = ctxs.len;
@@ -859,7 +868,7 @@ pub fn CoolerDrafter(comptime Spec: type) type {
         }
 
         pub fn beginGroupVerify(xfm: *Trunk, ctx: *ForwardCtx, ids: []const u32) !void {
-            const st = &@field(xfm.arch_state, arch_field);
+            const st = xfm.arch_state.get(StateT) orelse return Spec.ModelMissingErr;
             const m = st.model orelse return Spec.ModelMissingErr;
             const scope = m.enterForward(state_mod.requestOf(ctx));
             defer scope.endForward();
@@ -903,7 +912,7 @@ pub fn CoolerDrafter(comptime Spec: type) type {
                 meter: ?*round_meter.RoundMeter,
             ) !Draft {
                 _ = meter;
-                const st = &@field(xfm.arch_state, arch_field);
+                const st = xfm.arch_state.getMut(StateT) orelse return Spec.ModelMissingErr;
                 const m = st.model orelse return Spec.ModelMissingErr;
                 const d = &(st.drafter orelse return Spec.DrafterMissingErr);
                 const scope = m.enterForward(state_mod.requestOf(ctx));
@@ -919,7 +928,7 @@ pub fn CoolerDrafter(comptime Spec: type) type {
             }
 
             pub fn verify(xfm: *Trunk, ctx: *ForwardCtx, ids: []const u32) !mlx.mlx_array {
-                const st = &@field(xfm.arch_state, arch_field);
+                const st = xfm.arch_state.get(StateT) orelse return Spec.ModelMissingErr;
                 const m = st.model orelse return Spec.ModelMissingErr;
                 const scope = m.enterForward(state_mod.requestOf(ctx));
                 defer scope.endForward();
@@ -952,7 +961,7 @@ pub fn CoolerDrafter(comptime Spec: type) type {
             }
 
             pub fn verifyPlain(xfm: *Trunk, ctx: *ForwardCtx, id: u32) !mlx.mlx_array {
-                const st = &@field(xfm.arch_state, arch_field);
+                const st = xfm.arch_state.get(StateT) orelse return Spec.ModelMissingErr;
                 const m = st.model orelse return Spec.ModelMissingErr;
                 const scope = m.enterForward(state_mod.requestOf(ctx));
                 defer scope.endForward();
@@ -982,7 +991,8 @@ pub fn CoolerDrafter(comptime Spec: type) type {
             }
 
             pub fn setPlainKeepHidden(xfm: *Trunk, keep: bool) bool {
-                const m = @field(xfm.arch_state, arch_field).model orelse return false;
+                const st = xfm.arch_state.get(StateT) orelse return false;
+                const m = st.model orelse return false;
                 const was = m.keep_hidden;
                 m.keep_hidden = keep;
                 if (!keep and (!m.serves_requests or m.bound != null)) {
@@ -993,13 +1003,15 @@ pub fn CoolerDrafter(comptime Spec: type) type {
             }
 
             pub fn hasHandover(xfm: *Trunk, ctx: *ForwardCtx) bool {
-                const m = @field(xfm.arch_state, arch_field).model orelse return false;
+                const st = xfm.arch_state.get(StateT) orelse return false;
+                const m = st.model orelse return false;
                 const r = state_mod.requestOf(ctx) orelse &m.own;
                 return m.hasHandover(r);
             }
 
             pub fn abort(xfm: *Trunk, ctx: *ForwardCtx) void {
-                const m = @field(xfm.arch_state, arch_field).model orelse return;
+                const st = xfm.arch_state.get(StateT) orelse return;
+                const m = st.model orelse return;
                 const scope = m.enterForward(state_mod.requestOf(ctx));
                 defer scope.endForward();
                 state_mod.dropVerifyReq(m, m.req(), false);
@@ -1008,7 +1020,7 @@ pub fn CoolerDrafter(comptime Spec: type) type {
             }
 
             pub fn finish(xfm: *Trunk, ctx: *ForwardCtx, accepted: usize) !void {
-                const st = &@field(xfm.arch_state, arch_field);
+                const st = xfm.arch_state.getMut(StateT) orelse return Spec.ModelMissingErr;
                 const m = st.model orelse return Spec.ModelMissingErr;
                 const scope = m.enterForward(state_mod.requestOf(ctx));
                 defer scope.endForward();
@@ -1086,13 +1098,13 @@ pub fn CoolerDrafter(comptime Spec: type) type {
 /// Shared `*_sched.zig` mechanical glue for Cooler architectures with seated prefix records,
 /// joined plain decode, and grouped speculative verify via `group_sched.Runtime`.
 pub fn CoolerSched(comptime Spec: type) type {
-    const arch_field = Spec.arch_field;
     const arch_tag = Spec.arch_tag;
     const ModelT = Spec.Model;
     const RequestT = Spec.Request;
     const prefix_mod = Spec.prefix_mod;
     const plan_mod = Spec.plan_mod;
     const state_mod = Spec.state_mod;
+    const StateT = state_mod.State;
     const drafter_mod = Spec.drafter_mod;
     const max_rows: usize = group_policy.max_rows;
 
@@ -1102,13 +1114,14 @@ pub fn CoolerSched(comptime Spec: type) type {
             pub const log_tag = Spec.prefix_log_tag;
             pub const prefix = prefix_mod;
             pub fn modelOf(xfm: *const Trunk) ?Model {
-                return @field(xfm.arch_state, arch_field).model;
+                const st = xfm.arch_state.get(StateT) orelse return null;
+                return st.model;
             }
             pub fn slotRequest(slot: *Slot) ?*RequestT {
-                return if (slot.request) |*r| r.as(arch_tag) else null;
+                return if (slot.request.*) |*r| r.as(arch_tag, RequestT) else null;
             }
             pub fn liveRec(hc: *pc.HotPrefixCache, seat_idx: usize) *prefix_mod.Live {
-                return &@field(hc.arch, arch_field).recs[seat_idx];
+                return &(hc.arch.ensure(arch_tag, prefix_mod.Lives, hc.allocator) catch unreachable).recs[seat_idx];
             }
         };
         pub const seated = group_sched.SeatedPrefix(SeatedHooks);
@@ -1130,7 +1143,7 @@ pub fn CoolerSched(comptime Spec: type) type {
                 .experts = counts.experts,
                 .top_k = counts.top_k,
                 .cache_slots = config.expert_cache_slots,
-                .on_engine = cooler_side.onEngine(config),
+                .on_engine = true,
                 .resident_note = Spec.resident_note,
                 .streamed_note = "streamed expert cache holds working-set headroom for >= 2 rows; joined rows amortize dense trunk and coalesce SSD fills",
                 .streamed_why = exclusive_why,
@@ -1142,11 +1155,10 @@ pub fn CoolerSched(comptime Spec: type) type {
             return coolerRows(config).rows > 1;
         }
 
-        pub fn allowsHostedNarrow(slot: *const Slot) bool {
-            const h = slot.model.handle orelse return false;
-            if (!arch_handle.onEngine(h, slot.model.config)) return true;
-            const xfm = arch_handle.trunk(h);
-            const m = @field(xfm.arch_state, arch_field).model orelse return false;
+        pub fn allowsHostedNarrow(slot: *const arch_sched.SlotConstView) bool {
+            const xfm = slot.model.trunk orelse return false;
+            const st = xfm.arch_state.get(StateT) orelse return false;
+            const m = st.model orelse return false;
             const p = m.plans orelse return false;
             return group_sched.allowsHostedNarrow(
                 slot,
@@ -1164,7 +1176,8 @@ pub fn CoolerSched(comptime Spec: type) type {
             params: []sampler.SamplingParams,
             out: []i32,
         ) !bool {
-            const m = @field(xfm.arch_state, arch_field).model orelse return false;
+            const st = xfm.arch_state.get(StateT) orelse return false;
+            const m = st.model orelse return false;
             const p = m.plans orelse return false;
             return group_sched.sampleJoinedRowsWithCap(xfm, &p.sample, p.joined, m.logits_rows, Spec.sample_joined_cap, gens, rows, params, out);
         }
@@ -1182,17 +1195,19 @@ pub fn CoolerSched(comptime Spec: type) type {
 
         pub const joined_rows_min: usize = 2;
 
-        pub fn tickClass(slot: *const Slot) arch_sched.TickClass {
+        pub fn tickClass(slot: *const arch_sched.SlotConstView) arch_sched.TickClass {
             return group_sched.drafterTickClass(slot, modelBatches);
         }
 
         pub fn modelBatches(xfm: *const Trunk) bool {
-            const m = @field(xfm.arch_state, arch_field).model orelse return false;
+            const st = xfm.arch_state.get(StateT) orelse return false;
+            const m = st.model orelse return false;
             return m.serves_requests;
         }
 
         pub fn readyToBatch(xfm: *const Trunk, ctx: *ForwardCtx) bool {
-            const m = @field(xfm.arch_state, arch_field).model orelse return true;
+            const st = xfm.arch_state.get(StateT) orelse return true;
+            const m = st.model orelse return true;
             if (!m.serves_requests) return true;
             const r = state_mod.requestOf(ctx) orelse return false;
             return r.pos > 0;
@@ -1220,7 +1235,8 @@ pub fn CoolerSched(comptime Spec: type) type {
         }
 
         pub fn dropVerify(xfm: *Trunk, ctx: *ForwardCtx, reset: bool) void {
-            const m = @field(xfm.arch_state, arch_field).model orelse return;
+            const st = xfm.arch_state.get(StateT) orelse return;
+            const m = st.model orelse return;
             const r = state_mod.requestOf(ctx) orelse return;
             const lent = m.lend(r);
             defer lent.end();
@@ -1262,11 +1278,12 @@ pub fn CoolerSched(comptime Spec: type) type {
             pub const DraftScope = group_sched.BlockDraftScope(Spec.Draft);
 
             pub fn modelOf(xfm: *const Trunk) ?Model {
-                return @field(xfm.arch_state, arch_field).model;
+                const st = xfm.arch_state.get(StateT) orelse return null;
+                return st.model;
             }
 
             pub fn groupSched(xfm: *Trunk) *group_policy.GroupSchedState {
-                return &@field(xfm.arch_state, arch_field).group_sched;
+                return &xfm.arch_state.ensure(arch_tag, StateT).group_sched;
             }
 
             pub fn requestOf(ctx: *const ForwardCtx) ?Request {
@@ -1274,7 +1291,8 @@ pub fn CoolerSched(comptime Spec: type) type {
             }
 
             pub fn hasDrafter(xfm: *const Trunk) bool {
-                return @field(xfm.arch_state, arch_field).drafter != null;
+                const st = xfm.arch_state.get(StateT) orelse return false;
+                return st.drafter != null;
             }
 
             pub fn groupsAllowed(xfm: *const Trunk) bool {
@@ -1349,7 +1367,7 @@ pub fn CoolerSched(comptime Spec: type) type {
             pub const forwardPlain = joined_fwd.forwardPlain;
 
             pub fn draftGroup(
-                sch: *Scheduler,
+                sch: BatchCtx,
                 xfm: *Trunk,
                 m: Model,
                 _: *group_policy.GroupSchedState,
@@ -1370,7 +1388,7 @@ pub fn CoolerSched(comptime Spec: type) type {
                 var nd: usize = 0;
                 for (batch, ctxs, 0..) |slot, ctx, i| {
                     if (!wants_draft[i]) continue;
-                    const gen = &slot.legacy_gen.?;
+                    const gen = slot.decodeState().?;
                     const max_d = slotMaxDrafts(gen, block_drafts, cap, n);
                     if (max_d == 0) continue;
                     scope.slot_draft_idx[i] = nd;
@@ -1552,7 +1570,7 @@ pub fn CoolerSched(comptime Spec: type) type {
         }
 
         pub fn batchedForward(
-            sch: *Scheduler,
+            sch: BatchCtx,
             allocator: std.mem.Allocator,
             xfm: *Trunk,
             batch: *[]*Slot,
@@ -1570,10 +1588,11 @@ pub fn CoolerSched(comptime Spec: type) type {
         }
 
         pub fn restoreTarget(slot: *Slot, xfm: *Trunk) ?arch_sched.RestoreTarget {
-            const m = @field(xfm.arch_state, arch_field).model orelse return null;
+            const st = xfm.arch_state.get(StateT) orelse return null;
+            const m = st.model orelse return null;
             if (m.serves_requests) {
                 std.debug.assert(m.bound == null);
-                if (slotRequest(slot)) |r| if (slot.model.prefix_cache) |*hc| {
+                if (slotRequest(slot)) |r| if (slot.model.prefix_cache) |hc| {
                     const rule: pc.MediaRule = .{ .vision_key = slot.vision_key, .media_start = slot.media_start, .chain = slot.media_chain };
                     prefix_mod.seatRequest(hc, m, r, slot.cache.config, slot.full_prompt, slot.has_tools, rule.limits(), slot.request_id);
                 };
@@ -1588,7 +1607,7 @@ pub fn CoolerSched(comptime Spec: type) type {
                 prefix_mod.reserveRequest(m, slot.full_prompt.len, slot.max_tokens, group_sched.slotPastEnd(slot, xfm)) catch |e|
                     log.warn(Spec.prefix_log_tag ++ " the request's state was not reserved before its lookup ({t}): its restore reserves it req={d}\n", .{ e, slot.request_id });
             }
-            return .{ .rec = arch_prefix.recurrent(arch_field, m), .log_tag = Spec.prefix_log_tag };
+            return .{ .rec = arch_prefix.recurrent(arch_tag, m), .log_tag = Spec.prefix_log_tag };
         }
 
         pub const restorePause = seated.restorePause;

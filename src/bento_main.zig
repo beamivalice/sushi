@@ -1,9 +1,14 @@
 //! `bento`: standalone, zero-MLX Zig+Metal model converter (`pack`, `quant`, `dequant`, `verify`, `fold`, `vision`).
 //!
 //! Links zero `libmlxc`, zero `libmlx`, and zero `libc++`.
+//! Supports both monolithic `-Dunits=false` and shared-object `-Dunits=true` (linking thin
+//! `bento_main` + `bento.o` + shared `{cooler, exl3, qwen4, dsv41}.o`).
 const std = @import("std");
 const host = @import("bento_host");
-const encoder_cli = @import("sushi_encoder").cli;
+pub const unit_split = if (@hasDecl(host, "unit_split")) host.unit_split else struct {
+    pub const units_enabled: bool = false;
+};
+const bento_cli = if (@hasDecl(host, "bento_cli")) host.bento_cli else @import("sushi_bento").cli;
 const device = @import("sushi_device");
 const version_options = @import("version_options");
 
@@ -12,11 +17,26 @@ pub const std_options: std.Options = .{
     .allow_stack_tracing = true,
 };
 
+comptime {
+    host.engine_digest_abi.exportProvider(@import("engine_digest"), version_options.git_sha);
+    if (@hasDecl(host, "metallib_resolve_root")) host.metallib_resolve_root.exportAlways();
+    host.arch_registry_root.exportAlways();
+    _ = host.shared_all;
+}
+
 fn writeStdout(io: std.Io, text: []const u8) void {
     var buf: [4096]u8 = undefined;
     var w = std.Io.File.stdout().writerStreaming(io, &buf);
     w.interface.writeAll(text) catch {};
     w.interface.flush() catch {};
+}
+
+fn encoderVersion() []const u8 {
+    return if (@hasDecl(bento_cli, "versionFn")) bento_cli.versionFn() else bento_cli.version;
+}
+
+fn encoderUsage() []const u8 {
+    return if (@hasDecl(bento_cli, "usageFn")) bento_cli.usageFn() else bento_cli.USAGE;
 }
 
 fn printVersion(io: std.Io) void {
@@ -25,12 +45,13 @@ fn printVersion(io: std.Io) void {
     const text = std.fmt.bufPrint(&buf, "bento {s}\ngit {s}\nencoder {s}\nmlx none\n", .{
         version_options.version,
         git,
-        encoder_cli.version,
+        encoderVersion(),
     }) catch return;
     writeStdout(io, text);
 }
 
 pub fn main(init: std.process.Init) void {
+    host.shared_all.keep();
     defer host.timeline.flush();
     runCli(init) catch |err| {
         host.timeline.flush();
@@ -57,7 +78,7 @@ fn runCli(init: std.process.Init) !void {
 
     const tail: []const []const u8 = if (args_list.items.len > 1) args_list.items[1..] else &.{};
     if (tail.len == 0 or std.mem.eql(u8, tail[0], "--help") or std.mem.eql(u8, tail[0], "-h")) {
-        writeStdout(io, encoder_cli.USAGE);
+        writeStdout(io, encoderUsage());
         return;
     }
     if (std.mem.eql(u8, tail[0], "--version") or std.mem.eql(u8, tail[0], "-V")) {
@@ -65,7 +86,7 @@ fn runCli(init: std.process.Init) !void {
         return;
     }
 
-    if (!encoder_cli.skipsMetalBoot(tail)) {
+    if (!bento_cli.skipsMetalBoot(tail)) {
         if (std.c.getenv("HOME")) |home| {
             host.pipeline_manifest.setRootFromHome(std.mem.span(home)) catch |e|
                 host.log.warn("no pipeline manifest root: {s}\n", .{@errorName(e)});
@@ -76,5 +97,5 @@ fn runCli(init: std.process.Init) !void {
         _ = device.current();
     }
 
-    try encoder_cli.cmdConvert(allocator, io, tail);
+    try bento_cli.cmdConvert(allocator, io, tail);
 }

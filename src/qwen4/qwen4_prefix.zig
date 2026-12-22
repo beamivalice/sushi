@@ -10,6 +10,7 @@ const log = @import("../log.zig");
 const qwen4_exp = @import("qwen4_exp.zig");
 const qsa_state = @import("qwen4_qsa_state.zig");
 const qwen4_offload = @import("qwen4_offload.zig");
+const qwen4_state = @import("qwen4_state.zig");
 const kv_disk_cache = @import("../kv_disk_cache.zig");
 const model_mod = @import("../model.zig");
 
@@ -70,7 +71,7 @@ pub const aux = struct {
 
 /// The in-checkpoint MTP head's snapshot (KV and QSA aux together) adopted into the model's own head. Null leaves
 /// the head blind, which costs acceptance and never a token.
-pub fn adoptSpecHead(xfm: *trunk_mod.Trunk, plan: pc.SpecAdopt, snap: *const pc.DflashSnap, base_pos: *usize) ?usize {
+pub fn adoptSpecHead(xfm: *trunk_mod.Trunk, plan: pc.SpecAdopt, snap: *const pc.SpecSnap, base_pos: *usize) ?usize {
     const want = switch (plan) {
         .head => |w| w,
         .decline_head_no_history => {
@@ -92,7 +93,7 @@ pub fn adoptSpecHead(xfm: *trunk_mod.Trunk, plan: pc.SpecAdopt, snap: *const pc.
 
 /// The restored head state a restore tape digests: its QSA aux half, its position bookkeeping and its marks.
 pub fn headDigest(xfm: *trunk_mod.Trunk, h: *std.crypto.hash.sha2.Sha256, s: mlx.mlx_stream) !void {
-    const m = &(xfm.arch_state.qwen4.mtp orelse return);
+    const m = &(qwen4_state.of(xfm).mtp orelse return);
     h.update(std.mem.asBytes(&std.mem.nativeToLittle(i64, @intCast(m.seq_offset))));
     h.update(std.mem.asBytes(&std.mem.nativeToLittle(i64, m.pos_base)));
     try restore_dump.feedSsmEntry(h, &m.entry, s);
@@ -103,7 +104,8 @@ pub fn headDigest(xfm: *trunk_mod.Trunk, h: *std.crypto.hash.sha2.Sha256, s: mlx
 }
 
 pub fn bindRows(xfm: *trunk_mod.Trunk, ctx: *const trunk_mod.ForwardCtx, end: usize) !void {
-    if (xfm.arch_state.qwen4.plans == null and xfm.arch_state.qwen4.recorded == null) return;
+    const qs = qwen4_state.ofConst(xfm);
+    if (qs.plans == null and qs.recorded == null) return;
     try @import("qwen4_store.zig").reserveFor(xfm, ctx.cache, ctx.ssm_entries, end, null);
 }
 
@@ -116,7 +118,7 @@ pub fn captureCheckpoint(
     pos: usize,
     _: bool,
 ) !?trunk_mod.SSMCheckpoint {
-    const lp = xfm.arch_state.qwen4.loop orelse return null;
+    const lp = qwen4_state.ofConst(xfm).loop orelse return null;
     if (!lp.isActive()) return null;
     const entries = ctx.ssm_entries orelse return null;
     var cp = try trunk_mod.captureSsmCheckpoint(allocator, entries, pos, xfm.s);
@@ -158,7 +160,7 @@ pub fn commitKvOffloadSidecar(
     limit_pos: usize,
     s: mlx.mlx_stream,
 ) void {
-    const rt = xfm.arch_state.qwen4.kv_offload orelse return;
+    const rt = qwen4_state.ofConst(xfm).kv_offload orelse return;
     var dir_buf: [std.fs.max_path_bytes]u8 = undefined;
     const kvp_dir = tier.kvpDirPath(&dir_buf) catch return;
     const wrote = rt.snapshotSlotToKvp(
@@ -221,7 +223,8 @@ pub fn restoreKvOffloadSidecar(
     mtp_tokens: usize,
     s: mlx.mlx_stream,
 ) !bool {
-    const rt = xfm.arch_state.qwen4.kv_offload orelse return false;
+    const qs = qwen4_state.of(xfm);
+    const rt = qs.kv_offload orelse return false;
     const mtp_dense_backed: bool = if (mtp_cache) |mk| blk: {
         const li = xfm.config.num_hidden_layers;
         break :blk li < mk.entries.len and mk.entries[li].initialized and mk.entries[li].offset >= mtp_tokens;
@@ -230,7 +233,7 @@ pub fn restoreKvOffloadSidecar(
     if (eff_mtp_tokens > 0 and (mtp_cache == null or rt.mtp_layer_ord == null)) return false;
     var dir_buf: [std.fs.max_path_bytes]u8 = undefined;
     const kvp_dir = try tier.kvpDirPath(&dir_buf);
-    const mtp_key = if (eff_mtp_tokens > 0) xfm.arch_state.qwen4.mtpCacheKey(mtp_cache) else 0;
+    const mtp_key = if (eff_mtp_tokens > 0) qs.mtpCacheKey(mtp_cache) else 0;
     try tier.pinKvpEntry(entry_id);
     errdefer tier.unpinKvpEntry(entry_id);
     const req_slot = try rt.restoreSlotFromKvp(
@@ -259,7 +262,7 @@ pub fn restoreKvOffloadSidecar(
         const m_ord = rt.mtp_layer_ord.?;
         if (cfg.num_hidden_layers < mk.entries.len) mk.entries[cfg.num_hidden_layers].offset = eff_mtp_tokens;
         mk.step = eff_mtp_tokens;
-        if (xfm.arch_state.qwen4.mtp) |*m| {
+        if (qs.mtp) |*m| {
             if (mk == &m.cache) {
                 qsa_state.qsaAccel(&m.entry).bindOffload(@ptrCast(rt), &offload_ssm_vtable, req_slot, m_ord);
                 rt.markLayerBound(req_slot, m_ord);
@@ -274,16 +277,17 @@ pub fn restoreKvOffloadSidecar(
 /// returns null when none of those are active so stock `T = 1` keeps its exact namespace tag.
 pub fn diskLayoutKey(allocator: std.mem.Allocator, config: *const @import("../model.zig").ModelConfig, model_dir: []const u8, xfm: *trunk_mod.Trunk) !?[]u8 {
     _ = model_dir;
-    const loop_key: ?LoopKey = if (xfm.arch_state.qwen4.loop) |lp|
+    const qs = qwen4_state.ofConst(xfm);
+    const loop_key: ?LoopKey = if (qs.loop) |lp|
         (if (lp.isActive()) LoopKey{ .depth = lp.depth, .digest = lp.digest } else null)
     else
         null;
-    const pick_tolerance: f32 = if (xfm.expert_stream != null) @import("../expert_plan.zig").pick_tolerance else 0;
+    const pick_tolerance: f32 = if (xfm.expert_stream != null) @import("../expert_plan.zig").shared().pick_tolerance else 0;
     const cache_bias: f32 = if (xfm.expert_stream) |e|
         if (config.expertCacheBiasAuto() and e.cache_bias > 0) config.expertCacheBiasLayoutKey() else e.cache_bias
     else
         0;
-    const kv_offload_on = xfm.arch_state.qwen4.kv_offload != null or config.kv_offload_active;
+    const kv_offload_on = qs.kv_offload != null or config.kv_offload_active;
     return layoutKeyWithOffload(allocator, config.cacheLayoutNamespace() orelse "", pick_tolerance, cache_bias, loop_key, kv_offload_on);
 }
 

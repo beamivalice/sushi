@@ -740,7 +740,7 @@ pub const StreamEngine = struct {
         errdefer self.io_pool.deinit();
         errdefer self.route_scratch.deinit(allocator);
         try self.warmCache(model_dir);
-        expert_stats.process.engine(true, total_cache_bytes);
+        expert_stats.shared().process.engine(true, total_cache_bytes);
         log.info("[mistral5-stream] layout={s} layers={d} experts={d} slots/layer={d} cache={d:.3} GB fds={d}\n", .{
             @tagName(layout),
             num_moe,
@@ -788,7 +788,7 @@ pub const StreamEngine = struct {
 
     /// Effective cache-bias penalty for `moe_idx` (0 when bias is off or `pick_tolerance > 0`).
     pub fn layerBias(self: *const StreamEngine, moe_idx: usize) f32 {
-        if (!(self.cache_bias > 0) or expert_plan.pick_tolerance > 0) return 0;
+        if (!(self.cache_bias > 0) or expert_plan.shared().pick_tolerance > 0) return 0;
         if (self.cache_bias_per_layer) |bl| {
             if (moe_idx < bl.len) return bl[moe_idx];
         }
@@ -814,7 +814,7 @@ pub const StreamEngine = struct {
     /// profile's target mean in `finishForward`). Returns false without mutating engine state if an initial
     /// profile allocation fails.
     pub fn configureCacheBias(self: *StreamEngine, bias: f32, label: ?[]const u8, auto: bool, adaptive: bool) bool {
-        const can_auto = auto and bias > 0 and self.slots_per_layer < self.num_experts and expert_plan.pick_tolerance == 0;
+        const can_auto = auto and bias > 0 and self.slots_per_layer < self.num_experts and expert_plan.shared().pick_tolerance == 0;
         if (!can_auto) {
             if (self.cache_bias_per_layer) |bl| {
                 self.allocator.free(bl);
@@ -941,7 +941,7 @@ pub const StreamEngine = struct {
     }
 
     pub fn deinit(self: *StreamEngine) void {
-        expert_stats.process.engine(false, self.cache_bytes);
+        expert_stats.shared().process.engine(false, self.cache_bytes);
         if (self.cache_bias_per_layer) |bl| self.allocator.free(bl);
         self.cache_bias_per_layer = null;
         if (self.bias_auto_ratios) |r| self.allocator.free(r);
@@ -1017,7 +1017,7 @@ pub const StreamEngine = struct {
 
     pub fn finishForward(self: *StreamEngine) void {
         const wall_ns = timeline.nowNs() -| self.fwd_start_ns;
-        expert_stats.process.recordForward(.{
+        expert_stats.shared().process.recordForward(.{
             .wall_ns = wall_ns,
             .routes = self.fwd_routes,
             .hits = self.fwd_hits,
@@ -2674,12 +2674,12 @@ test "mistral5_stream: decode-only cache bias guard and zero-recalibration prese
     try t.expectApproxEqAbs(@as(f32, 2.0), eng.layerBias(3), 1e-6);
 
     // pick_tolerance > 0 suppresses cache bias cleanly.
-    const saved_pick = expert_plan.pick_tolerance;
-    defer expert_plan.pick_tolerance = saved_pick;
-    expert_plan.pick_tolerance = 0.25;
+    const saved_pick = expert_plan.shared().pick_tolerance;
+    defer expert_plan.shared().pick_tolerance = saved_pick;
+    expert_plan.shared().pick_tolerance = 0.25;
     try t.expectEqual(@as(f32, 0), eng.layerBias(0));
     try t.expectEqual(@as(f32, 0), eng.layerBiasForRows(0, 1));
-    expert_plan.pick_tolerance = 0;
+    expert_plan.shared().pick_tolerance = 0;
 
     // Explicit raw override disables per-layer profile while preserving cached ratios in memory.
     try t.expect(eng.configureCacheBias(0.42, null, false, false));

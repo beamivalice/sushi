@@ -2,7 +2,7 @@
 
 Serving MoE checkpoints whose routed experts exceed available memory by streaming experts from SSD: composable total-RAM and weight-cap budget solver, per-layer/rate-group LRU slabs, zero-copy SSD→Metal I/O, speculative route queuing, prefetch, cache bias, and imatrix/hidden capture.
 
-Index: [AGENTS.md](../AGENTS.md#docs-index). Related: [engine-exl3-experts](engine-exl3-experts.md), [engine-memory-admission](engine-memory-admission.md), [qwen4-arch](qwen4-arch.md), [mimo2-arch](mimo2-arch.md), [glm5-arch](glm5-arch.md), [hy4-flash-arch](hy4-flash-arch.md), [step5-arch](step5-arch.md), [mistral5-arch](mistral5-arch.md), [server-lifecycle](server-lifecycle.md#settings).
+Index: [AGENTS.md](../AGENTS.md#docs-index). Related: [engine-exl3-experts](engine-exl3-experts.md), [engine-memory-admission](engine-memory-admission.md), [qwen4-arch](qwen4-arch.md), [dsv41-arch](dsv41-arch.md), [step5-arch](step5-arch.md), [mistral5-arch](mistral5-arch.md), [server-lifecycle](server-lifecycle.md#settings).
 
 ## Code map
 
@@ -20,12 +20,12 @@ Index: [AGENTS.md](../AGENTS.md#docs-index). Related: [engine-exl3-experts](engi
 | `src/expert_io.zig`, `src/prefetch_plan.zig`, `src/expert_stats.zig` | `F_NOCACHE`/`F_RDAHEAD=0` `FillPool` (`READ_COST_BYTES = 1 MiB`), `PageSlab` epoch leases, zero-copy `importSlab`, `PrefetchCredit`/`rankWanted`, process `/metrics` counters |
 | `src/expert_bf16_kernels.zig`, `src/ngram_store.zig`, `src/cooler_warm.zig` | BF16 slab expert kernels, PLE `Bf16NgramStore`, `warmServed` cached-only clamping & dry pipeline discovery |
 | `src/mistral5/mistral5_stream.zig` | Cooler-native MLX-free `StreamEngine` for Mistral 5 (dense/ragged MXFP4 & grouped PAIR1 W12) |
-| `src/dsv41/dsv41_stream.zig`, `src/glm5/glm5_stream.zig`, `src/hy4flash/hy4_model.zig`, `src/step5/step5_model.zig` | Arch-specific streamed MoE dispatch, async speculative queuing, and split prefill overlap |
+| `src/dsv41/dsv41_stream.zig`, `src/step5/step5_model.zig` | Arch-specific streamed MoE dispatch, async speculative queuing, and split prefill overlap |
 | `src/imatrix.zig`, `src/hidden_capture.zig` | GPU imatrix accumulator on streamed BF16 forwards and block-boundary residual capture |
 
 ## Supported architectures and layouts
 
-Shared `expert_stream.Engine` (plus Mistral 5's Cooler-native `mistral5_stream.StreamEngine`) streams routed experts keyed by checkpoint layout, sized uniformly by `model_load/streaming.planExpertStreaming` for `serve`, `run`, cold-load admission, and `sushi kld`. Trunk weights (and MiMo's coarse `lm_head`) remain resident; without a budget, non-required packs load resident.
+Shared `expert_stream.Engine` (plus Mistral 5's Cooler-native `mistral5_stream.StreamEngine`) streams routed experts keyed by checkpoint layout, sized uniformly by `model_load/streaming.planExpertStreaming` for `serve`, `run`, cold-load admission, and `sushi kld`. Trunk weights remain resident; without a budget, non-required packs load resident.
 
 | Model | Checkpoint | Layout | `serve` / `run` / `kld compare` | `kld capture` |
 |---|---|---|---|---|
@@ -33,23 +33,18 @@ Shared `expert_stream.Engine` (plus Mistral 5's Cooler-native `mistral5_stream.S
 | Qwen3.8-Flash-Next / Qwen4 | BF16 source | `bf16_fused` | resident default (PLE on SSD); streams when budgeted | streams (teacher) |
 | DeepSeek-V4.1 | Sushi STQ pack (PAIR1 `.gN`) | `exl3_k4` | streams | streams (`kld compare`) |
 | DeepSeek-V4.1 | MXFP4 source | `mxfp4_w123` | streams (required) | streams (layer-major) |
-| Hy4-Flash | Sushi STQ pack (PAIR1 `.gN`) | `exl3_k4` | streams | streams |
-| Hy4-Flash | BF16 source | `bf16_fused` | streams (required) | streams (incl. `--layer-major`) |
 | Step-5 | Sushi STQ pack (PAIR1 `.gN`) | `exl3_k4` | streams | streams (`kld compare`) |
 | Step-5 | BF16 source (`last_moe_layer_excl = 91`) | `bf16_split` | streams (required) | streams (incl. `--layer-major`) |
 | Mistral 5 (Nano-95B / Flash-422B) | MXFP4 / PAIR1 STQ | `mxfp4_w12`, `mxfp4_w12_ragged`, `pair1_w12` | streams (`mistral5_stream.StreamEngine`) | streams |
-| MiMo-V2.6-Flash | Sushi EXL3 / MXFP4 source | `exl3_k4` / `mxfp4_individual` | streams (required for MXFP4) | streams (teacher) |
-| GLM-5.3-Flash | Sushi EXL3 / BF16 / FP8 | `exl3_k4` / `bf16_individual` / `fp8_individual` | streams (required for BF16/FP8) | BF16 teacher only (FP8 refused) |
 
 - **`bf16_split` & trailing dense layers**: `ExpertSource.split_bf16_banks` streams three 3D BF16 banks (`gate`/`up`/`down_proj.weight`); `ModelConfig` MoE bounds (`first_k_dense_replace..last_moe_layer_excl`) skip trailing dense layers cleanly.
-- **Rate groups (`.gN`)**: stream on `qwen4`, `dsv41`, `hy4flash`, `step5` ([below](#rate-groups)); refused under streaming on `mimo2` (`Exl3RateGroupsStreamingUnsupported`) and unsupported on `glm5` (`Exl3RateGroupsUnsupported`).
+- **Rate groups (`.gN`)**: stream on `qwen4`, `dsv41`, and `step5` ([below](#rate-groups)).
 - **Mistral 5 (`mistral5_stream.zig`)**: Cooler-native `StreamEngine` for dense/ragged MXFP4 and grouped PAIR1. Discovery accepts consolidated index when standard index is absent; resident expert bytes equal full arena plan minus trunk-only plan. Partial caches use per-layer [six column strides](pack-format.md#mistral-5-stq); misses read into shared storage; waves exceeding cache keep original token/rank shape with inactive ranks masked, summed in FP32 and normalized once. On G17, ragged batches switch to INT8 NAX at `>= 25` rows (override `SUSHI_M5_NAX_MIN_ROWS` clamped `8..64`) or `> 512` routed pairs.
-- **GLM specifics (`glm5_stream.zig`)**: FP8 experts dequantize to BF16 per layer via `fp8_block` (scratch billed via `fp8ExpertScratchBytes`); streamed GLM refuses `--drafter` (`GlmStreamingSpecUnsupported`); `--layer-major` capture pins one layer at a time (`Stream.pin`).
 
 <a id="vision"></a>
 ## Vision (`--vision`)
 
-- Streamed loads default vision **off** (logging cost `+X GB, -N slots/layer`; image requests return 400 naming `--vision`), **except** `dsv41`, `hy4flash`, `step5`, and `mistral5` which declare `vision_on_streamed = true` and default vision **on** (`--no-vision` disables). Precedence: `--no-vision` > `--vision` / `vision: true` > default.
+- Streamed loads default vision **off** (logging cost `+X GB, -N slots/layer`; image requests return 400 naming `--vision`), **except** `dsv41`, `step5`, and `mistral5` which declare `vision_on_streamed = true` and default vision **on** (`--no-vision` disables). Precedence: `--no-vision` > `--vision` / `vision: true` > default.
 - Tower weights are billed resident inside the ledger (`vision` term, `resolveStreamedVision`), shrinking the expert cache; budgets unable to hold the tower plus 2 slots/layer fail with `SsdBudgetBelowVision` (503).
 - Encode transient is not permanently reserved, but load admission proves `budget + planned_kv + largestImageEncodeBytes <= wired_limit` (`SsdBudgetExceedsWiredLimit`), and requests bill live via `towerFitFault`. `/props settings.vision` exposes `loaded`, `source`, tower, and encode bytes.
 
@@ -57,25 +52,22 @@ Shared `expert_stream.Engine` (plus Mistral 5's Cooler-native `mistral5_stream.S
 |---|---|---|---|
 | `qwen4` | 597 MB (requantized; 898 MB BF16) | 1,003,520 px (3,920 patches) | 1.77 GB (Cooler D97 arena) |
 | `dsv41` | 501 MB (requantized; 0.97 GB BF16) | `max_tokens = 1024`, `ds = 3` (9,198) | `dsv41_vision.encodeScratchBytes` (D97) |
-| `hy4flash` | 0.93 GB BF16 / 0.63 GB affine-8 | 1536² cap (9,216) | `hy4_encode_plan.need` (D97) |
 | `step5` | 3.69 GiB BF16 / 1.91 GiB affine-8 | 3024 px (`504²` crops + `728²` overview) | `step5_encode_plan` (D97) |
 | `mistral5` | 3.34 GiB BF16 / 1.70 GiB FAST8 (Nano); 3.39 / 1.72 GiB (Flash) | 1540² cap (3,025 merged rows) | `arch/media.largestImageEncodeBytes` |
-| `mimo2` | 1.46 GB | 1536² cap (9,216) | 2.26 GB |
-| `glm5` | 493 MB affine / 1.13 GB BF16 | 8,000 merged tokens (32,000) | ~5.8 GB |
 
 <a id="budget"></a>
 ## Budget and admission (`src/billing/budget.zig`)
 
 - **`--memory-budget-gb <n[.d]>` (`M`, canonical total-RAM budget, `0.1..512.0` GiB in exact tenths)**: `solveMemoryBudgetForPackWith` deducts serving/KV/arena/vision-encode/warmup overhead and solves for the largest whole-slot weights budget `W <= min(M, max_weights_bytes)` passing all load/preflight checks. If resident weights + serving fit inside both `M` and any weight cap, it stops at `W_resident` (zero workspace/bounce) leaving extra room for context; otherwise refusal names the exact minimum `--memory-budget-gb <X.Y>` (or `--weight-budget-gb <X.Y>` via `refusal.weightBudgetBelowText` when `max_weights_bytes` binds).
 - **`--weight-budget-gb <n[.d]>` (`W`, `0.1..512.0` GiB, 1 decimal) and backwards-compatible whole-GiB alias `--ssd-budget-gb <n>`**: caps resident weights (trunk + MTP + vision) + union workspace + selected slab + bounce + MLX pool + kept scales + expert cache (KV/arena sit beside it). Composable with `--memory-budget-gb` when `W <= M` (`M - W` stays reserved for KV cache, prefill chunks, and concurrency, e.g. `--memory-budget-gb 53 --weight-budget-gb 42`). Passing both `--weight-budget-gb` and `--ssd-budget-gb` (or both settings keys) is rejected (`ConflictingBudgetFlags`/`ConflictingBudgetSettings`); `W > M` is rejected (`WeightBudgetExceedsMemoryBudget`).
-- **Monotonic chunk solver & off-ledger ceiling**: `legacy_mlx.streamedLedgerArenaChunk` / `streamedOffLedgerArenaChunk` walk candidate rungs ascending (`ascendStreamedArenaChunk`) so chunk arena reservations stay monotonic in `W`. On tail-aliasing loads (`canTailAliasNow`), `SolveConstraints.machine_room_bytes` guards against mount-room inversions (`unaliased_arena > room -| W -| kv_offload_slab_bytes`) for the reserved rung (`<= 4096` by default, or `b.min` when `--prefill-chunk-min` asks higher) so tight 64 GB budgets stay monotonic without sacrificing slots for an unaliased 8192-row arena on 128 GB (`M = 114`). Off-ledger models (`mistral5`, legacy MLX) enforce `M` per model via `policy.effectiveCeilingForConfig` (`otherModelsPromised` + `ModelRegistry.off_ledger_resident_bytes`), while `transferHeadroomNow` remains uncapped by `M`.
+- **Monotonic chunk solver & off-ledger ceiling**: `ledger_plan.streamedLedgerArenaChunk` / `streamedOffLedgerArenaChunk` walk candidate rungs ascending (`ascendStreamedArenaChunk`) so chunk arena reservations stay monotonic in `W`. On tail-aliasing loads (`canTailAliasNow`), `SolveConstraints.machine_room_bytes` guards against mount-room inversions (`unaliased_arena > room -| W -| kv_offload_slab_bytes`) for the reserved rung (`<= 4096` by default, or `b.min` when `--prefill-chunk-min` asks higher) so tight 64 GB budgets stay monotonic without sacrificing slots for an unaliased 8192-row arena on 128 GB (`M = 114`). Off-ledger models (`mistral5`) enforce `M` per model via `policy.effectiveCeilingForConfig` (`otherModelsPromised` + `ModelRegistry.off_ledger_resident_bytes`), while `transferHeadroomNow` remains uncapped by `M`.
 - **Resident mode**: when budget holds `StoreShape.all_bytes` beside trunk/MTP/vision, union workspace, selected slab, and bounce are omitted; all experts preload at boot (`[expert-stream] resident:`), and GPU `resident_map` routes with zero host picks reads (`Engine.residentRoute`).
-- **Union-within-cache (`union_within_cache`)**: `hy4flash` and `step5` route within per-group pool capacities without allocating a union workspace on served loads (`makesGroupedUnion = false`; overflowing routes return `RouteWiderThanCache`).
-- **Precedence & `RamTier` defaults**: CLI flag > `model-settings.json` > `ramDefaultBudget` (for archs setting `serve_defaults.ram_budget`: `dsv41`, `hy4flash`, `step5`, `mistral5`) > `ExpertStreamingRequired` (503):
+- **Union-within-cache (`union_within_cache`)**: `step5` routes within per-group pool capacities without allocating a union workspace on served loads (`makesGroupedUnion = false`; overflowing routes return `RouteWiderThanCache`).
+- **Precedence & `RamTier` defaults**: CLI flag > `model-settings.json` > `ramDefaultBudget` (for archs setting `serve_defaults.ram_budget`: `dsv41`, `step5`, `mistral5`) > `ExpertStreamingRequired` (503):
   - `96 GB` Mac: 80 GiB; `128 GB` Mac: 96 GiB (108 GiB when `iogpu.wired_limit_mb >= 120000`).
   - `48 / 64 / 192 / 256 / 512 GB` Macs (plus `32 / 36 GB` Macs for Mistral 5 `pair1_w12`): target full resident need, stepping down to the largest fitting streamed whole-GiB budget (and shrinking `kv_offload_slab_bytes` down to `min_slab` when that preserves resident experts).
-- **Fill-peak billing (`billing/policy.billedFillPeakBytes`)**: `qwen4`, `dsv41`, `hy4flash`, `step5`, and `mistral5` (`fills_slabs_in_place` or `longCtxGated`) bill zero per-request fill peak (`loadStagingBytes` bills preallocated `workspace_bytes` once at load); `mimo2` and `glm5` keep fill-peak billing.
-- **MTP/drafters under streaming (`streamed_mtp_head`)**: resident by default on `qwen4` (`.exl3_k4`), `dsv41` (`.exl3_k4`, `.mxfp4_w123`), `hy4flash` (`.exl3_k4`, `.bf16_fused`), `step5` (`.exl3_k4`, `.bf16_split`), and `mistral5` (`.mxfp4_w12`, `.mxfp4_w12_ragged`, `.pair1_w12`). Other streamed packs/layouts refuse explicit `--mtp` (`ExpertStreamingMtpUnsupported`) and resolve off. Explicit `--drafter` on streamed `qwen4` bills DFlash2 beside trunk.
+- **Fill-peak billing (`billing/policy.billedFillPeakBytes`)**: `qwen4`, `dsv41`, `step5`, and `mistral5` (`fills_slabs_in_place` or `longCtxGated`) bill zero per-request fill peak (`loadStagingBytes` bills preallocated `workspace_bytes` once at load).
+- **MTP/drafters under streaming (`streamed_mtp_head`)**: resident by default on `qwen4` (`.exl3_k4`), `dsv41` (`.exl3_k4`, `.mxfp4_w123`), `step5` (`.exl3_k4`, `.bf16_split`), and `mistral5` (`.mxfp4_w12`, `.mxfp4_w12_ragged`, `.pair1_w12`). Other streamed packs/layouts refuse explicit `--mtp` (`ExpertStreamingMtpUnsupported`) and resolve off.
 - **Imatrix headroom**: imatrix accumulators reduce available GPU headroom read by admission.
 
 ## Cache policy, warming, borrowing, and drops

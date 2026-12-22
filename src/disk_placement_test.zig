@@ -65,7 +65,7 @@ fn evictionDuringStoreRound(selected: usize, evicted: usize, ssm_only: bool) !vo
     kv_disk_cache.test_evict_id = tier.entries.items[evicted].id;
     tier.space_probe = kv_disk_cache.evictingSpaceProbe;
     const len: usize = if (ssm_only) 600 else 640;
-    _ = try tier.appendCommitWithSpec(cache.entries, len, cache.config, toks[selected][0..len], false, null, null, if (ssm_only) snap else null, s);
+    _ = try tier.appendCommitWithSpec(cache.entries, len, cache.config, toks[selected][0..len], false, null,  if (ssm_only) snap else null, s);
     tier.drainWriter();
     try testing.expectEqual(@as(?u64, null), kv_disk_cache.test_evict_id);
 
@@ -438,7 +438,7 @@ test "DiskTier: the free-space probe runs only before a store, never for a copy 
     try kv_disk_cache.fillCache(&mtp, s, 1, 590, 8, 9.5, .float32);
     const snap: kv_disk_cache.SpecCommit = .{ .entries = mtp.entries, .step = mtp.step, .config = mtp.config, .base_pos = 0 };
     p = disk_placement.test_space_probes;
-    _ = try tier.appendCommitWithSpec(cache.entries, 600, cache.config, tokens[0..600], false, null, null, snap, s);
+    _ = try tier.appendCommitWithSpec(cache.entries, 600, cache.config, tokens[0..600], false, null,  snap, s);
     tier.drainWriter();
     try testing.expectEqual(p, disk_placement.test_space_probes);
 

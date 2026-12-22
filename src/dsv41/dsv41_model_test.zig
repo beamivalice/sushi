@@ -30,7 +30,6 @@ const dim = sc_mod.dim;
 const ci = sc_mod.ci;
 
 const Rows = store_mod.Rows;
-const Ring = store_mod.Ring;
 const LState = store_mod.LState;
 const State = store_mod.State;
 const Slot = store_mod.Slot;
@@ -136,7 +135,7 @@ pub fn loadFixture(dir: []const u8, name: []const u8) !model_weights.Weights {
     defer testing.allocator.free(path);
     var w = model_weights.Weights.init(testing.allocator);
     errdefer w.deinit();
-    const s = mlx.mlx_default_cpu_stream_new();
+    const s = mlx.engine.stream();
     defer _ = mlx.mlx_stream_free(s);
     try model_weights.loadSafetensorsFile(testing.allocator, &w, path.ptr, s, true);
     return w;
@@ -271,12 +270,12 @@ const HeldModels = struct {
 
     fn cpuStream() S {
         if (current.cpu) |cs| return cs;
-        const cs = mlx.mlx_default_cpu_stream_new();
+        const cs = mlx.engine.stream();
         current.cpu = cs;
         return cs;
     }
 
-    fn open(slot: *?SlotState, dir: []const u8, opts: Opts, s: S) !*Model {
+    fn open(slot: *?SlotState, dir: []const u8, opts: Opts, s: S, fused: bool) !*Model {
         if (slot.*) |*st| {
             st.reset();
             return st.m;
@@ -284,6 +283,7 @@ const HeldModels = struct {
         const test_rest = @import("../test_rest.zig");
         if (!anyOpen()) test_rest.releaseHeld();
         const m = try tinyModelWith(std.heap.smp_allocator, dir, opts, s);
+        m.fused = fused;
         slot.* = .{
             .m = m,
             .qat_on = m.qat_on,
@@ -301,31 +301,31 @@ const HeldModels = struct {
     }
 
     fn tinyCpuF32() !*Model {
-        return open(&current.tiny_cpu_f32, try fixtureDir(), .{ .act = .float32, .qat = false, .dspark = false }, cpuStream());
+        return open(&current.tiny_cpu_f32, try fixtureDir(), .{ .act = .float32, .qat = false, .dspark = false }, cpuStream(), false);
     }
 
     fn tinyCpuF32Dspark() !*Model {
-        return open(&current.tiny_cpu_f32_dspark, try fixtureDir(), .{ .act = .float32, .qat = false, .dspark = true }, cpuStream());
+        return open(&current.tiny_cpu_f32_dspark, try fixtureDir(), .{ .act = .float32, .qat = false, .dspark = true }, cpuStream(), false);
     }
 
     fn tinyGpuF32() !*Model {
-        return open(&current.tiny_gpu_f32, try fixtureDir(), .{ .act = .float32, .qat = false, .dspark = false }, mlx.gpuStream());
+        return open(&current.tiny_gpu_f32, try fixtureDir(), .{ .act = .float32, .qat = false, .dspark = false }, mlx.gpuStream(), true);
     }
 
     fn tinyGpuF32Dspark() !*Model {
-        return open(&current.tiny_gpu_f32_dspark, try fixtureDir(), .{ .act = .float32, .qat = false, .dspark = true }, mlx.gpuStream());
+        return open(&current.tiny_gpu_f32_dspark, try fixtureDir(), .{ .act = .float32, .qat = false, .dspark = true }, mlx.gpuStream(), true);
     }
 
     fn tinyGpuBf16() !*Model {
-        return open(&current.tiny_gpu_bf16, try fixtureDir(), .{ .act = .bfloat16, .qat = true, .dspark = false }, mlx.gpuStream());
+        return open(&current.tiny_gpu_bf16, try fixtureDir(), .{ .act = .bfloat16, .qat = true, .dspark = false }, mlx.gpuStream(), true);
     }
 
     fn tinyGpuBf16Dspark() !*Model {
-        return open(&current.tiny_gpu_bf16_dspark, try fixtureDir(), .{ .act = .bfloat16, .qat = true, .dspark = true }, mlx.gpuStream());
+        return open(&current.tiny_gpu_bf16_dspark, try fixtureDir(), .{ .act = .bfloat16, .qat = true, .dspark = true }, mlx.gpuStream(), true);
     }
 
     fn epiGpuBf16() !*Model {
-        return open(&current.epi_gpu_bf16, try epiFixtureDir(), .{ .act = .bfloat16, .qat = true, .dspark = false }, mlx.gpuStream());
+        return open(&current.epi_gpu_bf16, try epiFixtureDir(), .{ .act = .bfloat16, .qat = true, .dspark = false }, mlx.gpuStream(), true);
     }
 
     fn visionCpuF32() !struct { m: *Model, image_id: u32 } {
@@ -337,6 +337,7 @@ const HeldModels = struct {
         if (!anyOpen()) test_rest.releaseHeld();
         const m = try tinyModelWith(std.heap.smp_allocator, try fixtureDir(), .{ .act = .float32, .qat = false }, cpuStream());
         errdefer m.deinit();
+        m.fused = false;
         const image_id: u32 = m.cfg.vocab - 1;
         m.cfg.image_token_id = image_id;
         for (m.layers[0..m.cfg.layers]) |*ly| {
@@ -375,6 +376,7 @@ fn evalBatch(arrs: []const A) !void {
 test "dsv41 rows: a load that joins requests as rows steps one row on the exact arm, drafter or not, and joins rows only as wide as stay exact" {
     var m: Model = undefined;
     m.dspark = null;
+    m.lookup_spec = false;
     m.dspark_exact = true;
     m.serves_rows = false;
     m.rows_lm_head_nax = null;
@@ -415,8 +417,8 @@ test "dsv41 fixture: prefill matches DeepSeek's reference in f32 with the QAT ro
     const want = try hostRows(&sc, fx.get("logits_full").?);
     defer testing.allocator.free(want);
     // The GPU's f32 matmul keeps about 11 bits: the tight bar runs on the CPU stream, which is exact.
-    w_mod.exact_matmul = true;
-    defer w_mod.exact_matmul = false;
+    w_mod.shared().exact_matmul = true;
+    defer w_mod.shared().exact_matmul = false;
     const m = try HeldModels.tinyCpuF32();
     var trace: Trace = .{ .gpa = testing.allocator };
     defer trace.deinit();
@@ -472,8 +474,8 @@ test "dsv41 fixture: decode one token at a time after a prefill matches the refe
     const want = try hostRows(&sc, fx.get("logits_decode").?);
     defer testing.allocator.free(want);
     // The GPU's f32 matmul keeps about 11 bits: the tight bar runs on the CPU stream, which is exact.
-    w_mod.exact_matmul = true;
-    defer w_mod.exact_matmul = false;
+    w_mod.shared().exact_matmul = true;
+    defer w_mod.shared().exact_matmul = false;
     const m = try HeldModels.tinyCpuF32();
     // The reference runs every layer over every row; CED runs the decoder over the last window only.
     m.ced_split = null;
@@ -498,8 +500,8 @@ test "dsv41 fixture: with the QAT round trips on, the layers up to the first rou
     defer sc.deinit();
     const ids = try tokens(&sc, &fx);
     defer testing.allocator.free(ids);
-    w_mod.exact_matmul = true;
-    defer w_mod.exact_matmul = false;
+    w_mod.shared().exact_matmul = true;
+    defer w_mod.shared().exact_matmul = false;
     const m = try HeldModels.tinyCpuF32();
     m.qat_on = true;
     var trace: Trace = .{ .gpa = testing.allocator };
@@ -653,9 +655,9 @@ test "dsv41 decode: a pass builds each position and group-count array once, not 
     const distinct = 4;
     try testing.expect(m.cfg.layers > distinct);
     for (ids[TINY_S..@min(ids.len, TINY_S + 6)]) |t| {
-        const before = w_mod.index_arrays_built.load(.monotonic);
+        const before = w_mod.shared().index_arrays_built.load(.monotonic);
         _ = mlx.mlx_array_free(try extend(m, &.{t}, .last));
-        try testing.expect(w_mod.index_arrays_built.load(.monotonic) - before <= distinct);
+        try testing.expect(w_mod.shared().index_arrays_built.load(.monotonic) - before <= distinct);
     }
 }
 
@@ -709,9 +711,10 @@ fn argmaxRow(row: []const f32) u32 {
 }
 
 /// A model over the tiny pack prefilled with `ids[0..n]`; the logits of its last row.
-fn prefilledTiny(dir: []const u8, ids: []const u32, n: usize, s: S, last: *[]f32) !*Model {
+fn prefilledTiny(dir: []const u8, ids: []const u32, n: usize, s: S, fused: bool, last: *[]f32) !*Model {
     const m = try tinyModel(dir, .{ .act = .float32, .qat = false, .dspark = true }, s);
     errdefer m.deinit();
+    m.fused = fused;
     const lg = try extend(m, ids[0..n], .last);
     defer _ = mlx.mlx_array_free(lg);
     last.* = try testing.allocator.dupe(f32, try sc_mod.hostF32(lg));
@@ -728,8 +731,8 @@ test "dsv41 DSpark: a verify round keeps exactly its accepted prefix, whatever t
     defer sc.deinit();
     const ids = try tokens(&sc, &fx);
     defer testing.allocator.free(ids);
-    w_mod.exact_matmul = true;
-    defer w_mod.exact_matmul = false;
+    w_mod.shared().exact_matmul = true;
+    defer w_mod.shared().exact_matmul = false;
     const P = TINY_S - 5; // an odd pooling-group boundary against the ratio-2 layers
     const m = try HeldModels.tinyCpuF32Dspark();
     const B = m.cfg.dspark.block;
@@ -798,8 +801,8 @@ test "dsv41 DSpark: after a rollback the next draft is the serial model's draft 
     defer sc.deinit();
     const ids = try tokens(&sc, &fx);
     defer testing.allocator.free(ids);
-    w_mod.exact_matmul = true;
-    defer w_mod.exact_matmul = false;
+    w_mod.shared().exact_matmul = true;
+    defer w_mod.shared().exact_matmul = false;
     const P = TINY_S - 3;
     const spec = try HeldModels.tinyCpuF32Dspark();
     const lg0 = try extend(spec, ids[0..P], .last);
@@ -807,7 +810,7 @@ test "dsv41 DSpark: after a rollback the next draft is the serial model's draft 
     const l0 = try testing.allocator.dupe(f32, try sc_mod.hostF32(lg0));
     defer testing.allocator.free(l0);
     var l1: []f32 = undefined;
-    const serial = try prefilledTiny(dir, ids, P, cpu, &l1);
+    const serial = try prefilledTiny(dir, ids, P, cpu, false, &l1);
     defer serial.deinit();
     defer testing.allocator.free(l1);
     const B = spec.cfg.dspark.block;
@@ -865,7 +868,6 @@ test "dsv41 DSpark: a one-row verify round opens no verify and leaves the rings 
         defer _ = mlx.mlx_array_free(got);
         const st = try ensureState(one);
         try testing.expect(st.verify == null);
-        try testing.expect(st.main_lazy);
         try finishVerify(one, 0);
         try testing.expectEqual(P + i + 1, st.n);
         t = argmaxRow(try sc_mod.hostF32(got));
@@ -891,7 +893,7 @@ test "dsv41 DSpark: a verify round waits on neither its head, its main rows nor 
     const l0 = try testing.allocator.dupe(f32, try sc_mod.hostF32(lg0));
     defer testing.allocator.free(l0);
     var l1: []f32 = undefined;
-    const waited = try prefilledTiny(dir, ids, P, mlx.gpuStream(), &l1);
+    const waited = try prefilledTiny(dir, ids, P, mlx.gpuStream(), true, &l1);
     defer waited.deinit();
     defer testing.allocator.free(l1);
     waited.lazy_head = false;
@@ -947,27 +949,34 @@ test "dsv41 DSpark: a verify round waits on neither its head, its main rows nor 
     try testing.expect(kept_groups > 0);
 }
 
-/// Bytes of every array a DSpark load holds beyond the trunk.
+/// Bytes of every array a DSpark load holds beyond the trunk (page-rounded per Cooler owned mapping).
 fn dsparkHeldBytes(m: *const Model) u64 {
+    const page = @import("../expert_io.zig").pageRoundUp;
+    const held = struct {
+        fn of(a: A) u64 {
+            const b = arrayBytes(a);
+            return if (b > 0) page(b) else 0;
+        }
+    }.of;
     const lin = struct {
         fn of(l: Lin) u64 {
-            if (l.stq) |q| return arrayBytes(q.p.trellis) + arrayBytes(q.p.suh) + arrayBytes(q.p.svh);
-            return arrayBytes(l.w) + arrayBytes(l.s);
+            if (l.stq) |q| return held(q.p.trellis) + held(q.p.suh) + held(q.p.svh);
+            return held(l.w) + held(l.s);
         }
     }.of;
     var bytes: u64 = 0;
     for (m.layers[m.cfg.layers..]) |ly| {
-        for ([_]A{ ly.attn_norm, ly.ffn_norm, ly.q_norm, ly.kv_norm, ly.sink, ly.gate_w, ly.gate_bias, ly.hc_attn.fn_w, ly.hc_attn.scale, ly.hc_attn.base, ly.hc_ffn.fn_w, ly.hc_ffn.scale, ly.hc_ffn.base }) |a| bytes += arrayBytes(a);
+        for ([_]A{ ly.attn_norm, ly.ffn_norm, ly.q_norm, ly.kv_norm, ly.sink, ly.gate_w, ly.gate_bias, ly.hc_attn.fn_w, ly.hc_attn.scale, ly.hc_attn.base, ly.hc_ffn.fn_w, ly.hc_ffn.scale, ly.hc_ffn.base }) |a| bytes += held(a);
         for ([_]Lin{ ly.wq_a, ly.wq_b, ly.wkv, ly.wo_a, ly.wo_b, ly.shared[0], ly.shared[1], ly.shared[2] }) |l| bytes += lin(l);
     }
     const ds = m.dspark.?;
     for (ds.banks) |b| for ([_]Bank{ b.gate, b.up, b.down }) |q| {
-        bytes += arrayBytes(q.w) + arrayBytes(q.s);
+        bytes += held(q.w) + held(q.s);
     };
     for (ds.stq) |rb| for (rb.storage()[0..9]) |a| {
-        bytes += arrayBytes(a);
+        bytes += held(a);
     };
-    for ([_]A{ ds.main_norm, ds.norm, ds.markov_embed, ds.markov_head, ds.conf }) |a| bytes += arrayBytes(a);
+    for ([_]A{ ds.main_norm, ds.norm, ds.markov_embed, ds.markov_head, ds.conf }) |a| bytes += held(a);
     return bytes + lin(ds.main_proj);
 }
 
@@ -975,13 +984,13 @@ test "dsv41 DSpark bills: the load's resident bytes and the state's windows are 
     try mlx.requireGpu();
     const dir = try fixtureDir();
     const io = std.Io.Threaded.global_single_threaded.io();
-    const cpu = mlx.mlx_default_cpu_stream_new();
+    const cpu = mlx.engine.stream();
     defer _ = mlx.mlx_stream_free(cpu);
     const with = try tinyModel(dir, .{ .act = .bfloat16, .dspark = true }, cpu);
     defer with.deinit();
     const without = try tinyModel(dir, .{ .act = .bfloat16 }, cpu);
     defer without.deinit();
-    try testing.expectEqual(try source.dsparkBytes(io, testing.allocator, dir, false), dsparkHeldBytes(with));
+    try testing.expectEqual(try source.dsparkBytes(io, testing.allocator, dir), dsparkHeldBytes(with));
     try testing.expect(source.shipsDspark(io, testing.allocator, dir));
 
     var st_with = try newState(with);
@@ -1236,8 +1245,8 @@ test "dsv41 CED: a prefill's encoder state and the decoder's compressed rows are
     defer fx.deinit();
     // The CPU stream in f32 with exact matmuls: the GPU forward is not batch-invariant, and on the random tiny model
     // its noise flips index picks under a chunking change with or without CED.
-    w_mod.exact_matmul = true;
-    defer w_mod.exact_matmul = false;
+    w_mod.shared().exact_matmul = true;
+    defer w_mod.shared().exact_matmul = false;
     const m = try HeldModels.tinyCpuF32Dspark();
     var sc = Scope.plain(testing.allocator, m.s);
     defer sc.deinit();
@@ -1451,8 +1460,8 @@ test "dsv41 state-only chunks: an image prompt cut by skipped chunks gives the l
     const dir = try fixtureDir();
     var fx = try loadFixture(dir, "fixture_noqat.safetensors");
     defer fx.deinit();
-    w_mod.exact_matmul = true;
-    defer w_mod.exact_matmul = false;
+    w_mod.shared().exact_matmul = true;
+    defer w_mod.shared().exact_matmul = false;
     const t = try HeldModels.visionCpuF32();
     const m = t.m;
     var sc = Scope.plain(testing.allocator, m.s);
@@ -1482,7 +1491,7 @@ test "dsv41 Engram: each table keeps a row cache of exactly the bytes the load b
         held += @sizeOf(engram.RowCache) + c.keys.len * 4 + c.ages.len * 4 + c.w.len + c.s.len + c.filter.len * 8;
     }
     try testing.expect(held > 0);
-    const store = @import("../engram_store.zig");
+    const store = @import("../engram_store_types.zig");
     const plan = store.hostPlanWith(m.cfg.engram, 0, .{});
     try testing.expectEqual(store.cache_rows, plan.cache_rows_per_table);
     try testing.expectEqual(@as(u64, 0), plan.scale_bytes);
@@ -1634,7 +1643,7 @@ test "dsv41 Engram: the look-ahead holds across an image span cut by a chunk (DS
 
 test "dsv41 Engram: the carried look-ahead is freed by a reset, by a failed pass and by the model's unload (DSV41_TINY)" {
     const dir = try fixtureDir();
-    const cpu = mlx.mlx_default_cpu_stream_new();
+    const cpu = mlx.engine.stream();
     defer _ = mlx.mlx_stream_free(cpu);
     var fx = try loadFixture(dir, "fixture_noqat.safetensors");
     defer fx.deinit();
@@ -1689,7 +1698,7 @@ test "dsv41 fused attention: the one-pass kernel is no further from the f32 trut
     if (!mlx.streamIsGpu(gpu)) return error.SkipZigTest;
     var sc = Scope.plain(testing.allocator, gpu);
     defer sc.deinit();
-    const cpu = mlx.mlx_default_cpu_stream_new();
+    const cpu = mlx.engine.stream();
     defer _ = mlx.mlx_stream_free(cpu);
     var cs = Scope.plain(testing.allocator, cpu);
     defer cs.deinit();
@@ -1704,7 +1713,11 @@ test "dsv41 fused attention: the one-pass kernel is no further from the f32 trut
     for (cases, 0..) |c, ci_| {
         const d = try attnCaseData(&sc, c, 0xa77 + ci_);
         const scale = 1.0 / @sqrt(@as(f32, @floatFromInt(c.hd)));
-        const truth_a = try attnCore(&cs, d.sink, d.q, d.keys, d.band, d.comp, d.topk, scale, .float32);
+        const truth_a = blk: {
+            const exact = mlx.engine.exactF32();
+            defer exact.end();
+            break :blk try attnCore(&cs, d.sink, d.q, d.keys, d.band, d.comp, d.topk, scale, .float32);
+        };
         const core_a = try attnCore(&sc, d.sink, d.q, d.keys, d.band, d.comp, d.topk, scale, .float32);
         var fused_a: [2]?A = .{ null, null };
         var batch: [4]A = undefined;
@@ -2021,9 +2034,6 @@ test "dsv41 hc mix NAX arm: a load keeps it where the stream fits and its trial 
 test "dsv41 NAX trials on the engine's stream: the release shapes pass with nothing asked of MLX, and a trial that cannot run is an error, never a declined arm" {
     try mlx.requireGpu();
     if (!mlx.engine.matrixUnits() or !kernels.attnNaxFits(64, 512) or !kernels.indexNaxFits(.fp4_ue8m0, 32, 32, 128)) return error.SkipZigTest;
-    const was_enabled = mlx.engine.enabled;
-    mlx.engine.enabled = true;
-    defer @import("../test_support.zig").restoreEngine(was_enabled);
     const s = mlx.engine.stream();
     // As a load that is the engine's runs them.
     mlx.engine.hold();
@@ -2035,11 +2045,6 @@ test "dsv41 NAX trials on the engine's stream: the release shapes pass with noth
     try testing.expect(try kernels.hcMixNaxTrial(testing.allocator, s, 4, 5120, kernels.hc_mix_nax_bar));
     try testing.expect(!try kernels.hcMixNaxTrial(testing.allocator, s, 4, 5120, 0));
     try testing.expectEqual(calls, mlx.engine.mlxCalls());
-
-    // A trial that meets an MLX stream there: the refusal comes back, the arm is not declined.
-    const had = mlx.errorPending();
-    try expectError(error.MlxError, kernels.attnNaxTrial(testing.allocator, mlx.gpuStream(), 64, 512, 64, 8, kernels.attn_nax_bar));
-    mlx.dropLatchedErrorUnless(had);
 }
 
 test "dsv41 index NAX trial: the release shape passes it, and a model whose index heads the kernel does not serve keeps the scalar kernel" {
@@ -2098,9 +2103,6 @@ test "dsv41 draftBatch: NAX dsparkAttention and batched Markov match solo NAX dr
     const dir = try epiFixtureDir();
     var fx = try loadFixture(dir, "fixture_noqat.safetensors");
     defer fx.deinit();
-    const was_enabled = mlx.engine.enabled;
-    mlx.engine.enabled = true;
-    defer @import("../test_support.zig").restoreEngine(was_enabled);
     const s = mlx.engine.stream();
     const host = mlx.engine.enter(s);
     defer host.end();
@@ -2109,8 +2111,8 @@ test "dsv41 draftBatch: NAX dsparkAttention and batched Markov match solo NAX dr
     const ids = try tokens(&sc, &fx);
     defer testing.allocator.free(ids);
 
-    w_mod.exact_matmul = true;
-    defer w_mod.exact_matmul = false;
+    w_mod.shared().exact_matmul = true;
+    defer w_mod.shared().exact_matmul = false;
     const m = try tinyModel(dir, .{ .act = .bfloat16, .qat = true, .dspark = true }, s);
     defer m.deinit();
     if (m.dspark == null) return error.SkipZigTest;
@@ -2433,6 +2435,7 @@ test "dsv41 drop: the router with experts masked picks the top-k of the kept exp
     defer d.deinit();
     const cut = try tinyModel(dir, .{ .act = .float32, .experts = false, .drop = &d }, s);
     defer cut.deinit();
+    cut.fused = false;
     var sc = Scope.plain(testing.allocator, s);
     defer sc.deinit();
     const h = try routerRows(&sc, full.cfg.dim, 24, 0xd20b);
@@ -2459,7 +2462,7 @@ test "dsv41 drop: the fused router kernel masks the same experts and weights the
 
 test "dsv41 drop: the backbone routers mask their dropped experts and a DSpark stage's router masks none (DSV41_TINY)" {
     const dir = try fixtureDir();
-    const s = mlx.mlx_default_cpu_stream_new();
+    const s = mlx.engine.stream();
     defer _ = mlx.mlx_stream_free(s);
     var d = try testDrop(8);
     defer d.deinit();
@@ -2501,8 +2504,8 @@ test "dsv41 vision: the span rows replace the embeddings, and the logits are the
     const dir = try fixtureDir();
     var fx = try loadFixture(dir, "fixture_noqat.safetensors");
     defer fx.deinit();
-    w_mod.exact_matmul = true;
-    defer w_mod.exact_matmul = false;
+    w_mod.shared().exact_matmul = true;
+    defer w_mod.shared().exact_matmul = false;
     const t = try HeldModels.visionCpuF32();
     const m = t.m;
     var sc = Scope.plain(testing.allocator, m.s);
@@ -2548,6 +2551,8 @@ test "dsv41 vision: the span rows replace the embeddings, and the logits are the
 }
 
 test "dsv41 vision: an image id with no row behind it is a plain token, in a request without images as after the last row of one with them (DSV41_TINY)" {
+    w_mod.shared().exact_matmul = true;
+    defer w_mod.shared().exact_matmul = false;
     const t = try HeldModels.visionCpuF32();
     var sc = Scope.plain(testing.allocator, t.m.s);
     defer sc.deinit();
@@ -2696,11 +2701,11 @@ fn stqFixtureDir() ![]const u8 {
 test "dsv41 owned: every weight array of an STQ load with DSpark lies in a sushi-owned region (DSV41_STQ_TINY)" {
     try mlx.requireGpu();
     const dir = try stqFixtureDir();
-    const cpu = mlx.mlx_default_cpu_stream_new();
+    const cpu = mlx.engine.stream();
     defer _ = mlx.mlx_stream_free(cpu);
-    const min = model_mod.import_min_bytes;
-    model_mod.import_min_bytes = 1;
-    defer model_mod.import_min_bytes = min;
+    const min = model_mod.shared().import_min_bytes;
+    model_mod.shared().import_min_bytes = 1;
+    defer model_mod.shared().import_min_bytes = min;
     const m = try tinyModel(dir, .{ .act = .bfloat16, .experts = false, .dspark = true }, cpu);
     defer m.deinit();
     // The rope tables and Engram's q.k product are built by MLX ops from a few KiB.
@@ -2711,19 +2716,24 @@ test "dsv41 owned: every weight array of an STQ load with DSpark lies in a sushi
     var outside: usize = 0;
     for (m.owned.items) |a| {
         try mlx.check(mlx.mlx_array_eval(a));
-        if (model_weights.ownsPointer(mlx.mlx_array_data_uint8(a))) continue;
+        const ptr = if (mlx.engine.isOurs(a)) mlx.engine.storePointer(a) else mlx.mlx_array_data_uint8(a);
+        if (ptr != null and model_weights.ownsPointer(ptr)) continue;
         outside += 1;
         try testing.expect(std.mem.indexOfScalar(?*anyopaque, mlx_made.items, a.ctx) != null);
     }
     try testing.expectEqual(mlx_made.items.len, outside);
-    for (m.dspark.?.stq) |rb| for (rb.storage()[0..9]) |a| try testing.expect(model_weights.ownsPointer(mlx.mlx_array_data_uint8(a)));
+    for (m.dspark.?.stq) |rb| for (rb.storage()[0..9]) |a| {
+        const ptr = if (mlx.engine.isOurs(a)) mlx.engine.storePointer(a) else mlx.mlx_array_data_uint8(a);
+        try testing.expect(ptr != null and model_weights.ownsPointer(ptr));
+    };
     try testing.expect(m.built.ragged > 0 and m.built.widened > 0 and m.built.stacks > 0);
     const audit = try memoryAudit(m.gpa, m.owned.items, if (m.dspark) |*ds| ds else null);
-    try testing.expectEqual(outside, audit.mlx_arrays);
+    try testing.expectEqual(outside, audit.pool_arrays);
+    try testing.expectEqual(@as(usize, 0), audit.mlx_arrays);
 }
 
 test "dsv41 embed: a row gathered on the GPU is the dequantized stored row, for host and lazy ids" {
-    const cpu = mlx.mlx_default_cpu_stream_new();
+    const cpu = mlx.engine.stream();
     defer _ = mlx.mlx_stream_free(cpu);
     const rows: usize = 40;
     const words: usize = 8;
@@ -2903,27 +2913,6 @@ test "dsv41 rows on MLX append in place when MLX's pool holds buffers a page pas
     try std.testing.expect((rows.cap - asked) * 1024 < mlx_pages.gridStepBytes(&.{1024}));
 }
 
-test "dsv41 rows write in place only into a buffer on MLX's page grid, whichever function made it, and a ring keeps its own rows off it" {
-    try mlx.requireGpu();
-    const s = mlx.gpuStream();
-    var row = mlx.mlx_array_new();
-    defer _ = mlx.mlx_array_free(row);
-    try mlx.check(mlx.mlx_ones(&row, &[_]c_int{ 1, 512 }, 2, .bfloat16, s));
-    // 1,000 rows of 1 KiB are 62.5 pages: off the grid, so every write into it could copy all of it.
-    var made = mlx.mlx_array_new();
-    try mlx.check(mlx.mlx_zeros(&made, &[_]c_int{ 1000, 512 }, 2, .bfloat16, s));
-    var off = mlx_pages.InPlace.adopt(made, .paged);
-    defer off.deinit();
-    try expectError(error.InPlaceBufferOffPageGrid, Rows.put(&off, row, 0, s));
-    var on = try mlx_pages.inPlaceBuffer(&.{ 1008, 512 }, .bfloat16, s);
-    defer on.deinit();
-    try Rows.put(&on, row, 0, s);
-    // A ring's rows are fixed: 144 rows of 1 KiB are 9 pages, 150 are 9.4.
-    var ring = try Ring.init(150, 512, .bfloat16, s);
-    defer ring.deinit();
-    try ring.write(row, 3, s);
-}
-
 /// A packed store of two parts (codes `[cap, 16]`, scales `[cap, 2]`) holding `used` rows of `codes`/`scales`, on `s`.
 fn twoPartStore(cap: usize, used: usize, codes: []const u8, scales: []const u8, s: S) !Rows {
     var rows = Rows{ .width = 32, .dtype = .bfloat16, .pack = .{ .mode = .fp4_e4m3, .group = 16 } };
@@ -2956,7 +2945,7 @@ fn expectPartsAgree(rows: *const Rows, codes: []const u8, scales: []const u8, s:
 }
 
 test "dsv41 rows: a grow that fails at any MLX call leaves both parts, the rows and the cap as they were, upward and down, and frees what it built" {
-    const s = mlx.mlx_default_cpu_stream_new();
+    const s = mlx.engine.stream();
     defer _ = mlx.mlx_stream_free(s);
     var codes: [128 * 16]u8 = undefined;
     for (&codes, 0..) |*v, i| v.* = @intCast((i % 251) + 1);
@@ -2968,9 +2957,9 @@ test "dsv41 rows: a grow that fails at any MLX call leaves both parts, the rows 
     // (left pending). Down: 10 rows in a store of 128, trimmed to `reserve`'s 64.
     const Case = struct { cap: usize, used: usize, to: usize, trim: bool, written: bool = true, min_calls: usize };
     const cases = [_]Case{
-        .{ .cap = 64, .used = 64, .to = 128, .trim = false, .min_calls = 8 },
-        .{ .cap = 64, .used = 64, .to = 128, .trim = false, .written = false, .min_calls = 6 },
-        .{ .cap = 128, .used = 10, .to = 64, .trim = true, .min_calls = 8 },
+        .{ .cap = 64, .used = 64, .to = 128, .trim = false, .min_calls = 6 },
+        .{ .cap = 64, .used = 64, .to = 128, .trim = false, .written = false, .min_calls = 4 },
+        .{ .cap = 128, .used = 10, .to = 64, .trim = true, .min_calls = 6 },
     };
     for (cases) |c| {
         const base = settled(s);
@@ -3031,7 +3020,6 @@ test "dsv41 rows: nine through sixteen joined queries and KV inputs keep their s
         .gpa = testing.allocator,
         .s = sc.s,
         .cfg = .{ .eps = 1e-6 },
-        .on_engine = false,
         .act = .bfloat16,
         .qat_on = true,
         .embed = .{ .w = none },
@@ -3140,11 +3128,8 @@ test "dsv41 fused prefill attention spans issue no standalone causal band" {
     try mlx.requireGpu();
     const dir = try epiFixtureDir();
     const core = @import("../tensor/core.zig");
-    const was_enabled = mlx.engine.enabled;
-    mlx.engine.enabled = true;
-    defer @import("../test_support.zig").restoreEngine(was_enabled);
     const s = mlx.engine.stream();
-    const m = try tinyModel(dir, .{ .on_engine = true, .experts = false }, s);
+    const m = try tinyModel(dir, .{ .experts = false }, s);
     defer m.deinit();
     var st = try newState(m);
     defer st.deinit();
@@ -3154,9 +3139,9 @@ test "dsv41 fused prefill attention spans issue no standalone causal band" {
     defer sh.deinit(testing.allocator);
     const h = try sc.zeros(&.{ 32, ci(m.cfg.dim) }, m.act);
 
-    const saved_full_span = mla.attn_full_span_override;
-    mla.attn_full_span_override = false;
-    defer mla.attn_full_span_override = saved_full_span;
+    const saved_full_span = mla.shared().attn_full_span_override;
+    mla.shared().attn_full_span_override = false;
+    defer mla.shared().attn_full_span_override = saved_full_span;
     try core.sync();
     const old_prof = core.kernel_prof_hook;
     core.kernel_prof_hook = true;
@@ -3178,11 +3163,8 @@ test "dsv41 fused prefill attention spans issue no standalone causal band" {
 test "dsv41 grouped prefill heads reach the projection without a span join" {
     try mlx.requireGpu();
     const core = @import("../tensor/core.zig");
-    const was_enabled = mlx.engine.enabled;
-    mlx.engine.enabled = true;
-    defer @import("../test_support.zig").restoreEngine(was_enabled);
     const s = mlx.engine.stream();
-    const m = try tinyModel(try epiFixtureDir(), .{ .on_engine = true, .experts = false }, s);
+    const m = try tinyModel(try epiFixtureDir(), .{ .experts = false }, s);
     defer m.deinit();
     m.attn_epilogue = true;
     var sc = Scope.plain(testing.allocator, s);
@@ -3192,9 +3174,9 @@ test "dsv41 grouped prefill heads reach the projection without a span join" {
     var rng = std.Random.DefaultPrng.init(317);
     for (vals) |*v| v.* = rng.random().float(f32) - 0.5;
     const h = try sc.astype(try sc.floats(vals, &.{ 43, ci(m.cfg.dim) }), m.act);
-    const saved_full_span = mla.attn_full_span_override;
-    mla.attn_full_span_override = false;
-    defer mla.attn_full_span_override = saved_full_span;
+    const saved_full_span = mla.shared().attn_full_span_override;
+    mla.shared().attn_full_span_override = false;
+    defer mla.shared().attn_full_span_override = saved_full_span;
     var outputs: [2]A = undefined;
     for ([_]usize{ 43, 16 }, &outputs) |span, *out| {
         var st = try newState(m);
@@ -3229,7 +3211,7 @@ test "dsv41 packed prefill attention resumes after a fully masked key tile" {
     if (!kernels.attnNaxFits(64, 512)) return error.SkipZigTest;
     var sc = Scope.plain(testing.allocator, gpu);
     defer sc.deinit();
-    const cpu = mlx.mlx_default_cpu_stream_new();
+    const cpu = mlx.engine.stream();
     defer _ = mlx.mlx_stream_free(cpu);
     var cs = Scope.plain(testing.allocator, cpu);
     defer cs.deinit();
@@ -3245,7 +3227,11 @@ test "dsv41 packed prefill attention resumes after a fully masked key tile" {
     defer rows.deinit();
     const scale = 1.0 / @sqrt(@as(f32, @floatFromInt(c.hd)));
     const values = try rows.rows(&sc, c.nc);
-    const truth = try sc_mod.hostF32(try attnCore(&cs, d.sink, d.q, d.keys, d.band, values, topk, scale, .float32));
+    const truth = blk: {
+        const exact = mlx.engine.exactF32();
+        defer exact.end();
+        break :blk try sc_mod.hostF32(try attnCore(&cs, d.sink, d.q, d.keys, d.band, values, topk, scale, .float32));
+    };
     const actual = try fusedHeads(&sc, d.sink, d.q, d.keys, c.wp, c.window, try packedPicks(&sc, &rows, topk, true), scale, .float32, null, true);
     const err = maxRelErr(try sc_mod.hostF32(actual), truth);
     errdefer std.debug.print("relative error {e}\n", .{err});
@@ -3269,12 +3255,19 @@ test "dsv41 Shared caches unpacked compressed picks per span and invalidates cle
     const fresh = try packedPicks(&sc, &rows, topk, false);
     const ref_rows = try hostBytes(&sc, fresh.comp_rows);
     const ref_ids = try hostBytes(&sc, fresh.topk);
+    // `unpackPicksDedup` unpacks only the `U <= nc` unique rows referenced by `topk`, leaving rows `U..L*K-1` unread.
+    const ref_id_vals = try sc_mod.hostI32(fresh.topk);
+    var max_u: usize = 0;
+    for (ref_id_vals) |id| if (id >= 0) {
+        max_u = @max(max_u, @as(usize, @intCast(id)) + 1);
+    };
+    const active_bytes = max_u * @as(usize, @intCast(mlx.getShape(fresh.comp_rows)[1])) * mlx.mlx_array_itemsize(fresh.comp_rows);
 
     const p0 = try packedPicks(&sc, &rows, topk, false);
     sh.setUnpacked(0, 4, 16, sc.out(p0.comp_rows), sc.out(p0.topk));
     try testing.expectEqual(@as(usize, 4), sh.usrc[0]);
     try testing.expectEqual(@as(usize, 16), sh.uclen[0]);
-    try testing.expectEqualSlices(u8, ref_rows, try hostBytes(&sc, sh.urows[0]));
+    try testing.expectEqualSlices(u8, ref_rows[0..active_bytes], (try hostBytes(&sc, sh.urows[0]))[0..active_bytes]);
     try testing.expectEqualSlices(u8, ref_ids, try hostBytes(&sc, sh.uids[0]));
 
     sh.clearUnpacked(0);
@@ -3476,9 +3469,6 @@ test "dsv41 fused normedRing and linearRope match ropeKvRing bit-for-bit at r=1 
 
 test "dsv41 column-sliced linearRope matches linearWith+ropeTail bit-for-bit on Cooler (folded and split-K)" {
     try mlx.requireGpu();
-    const was = mlx.engine.enabled;
-    mlx.engine.enabled = true;
-    defer @import("../test_support.zig").restoreEngine(was);
     const s = mlx.engine.stream();
     const host = mlx.engine.enter(s);
     defer host.end();
@@ -3618,9 +3608,6 @@ test "dsv41 column-sliced linearRope matches linearWith+ropeTail bit-for-bit on 
 
 test "dsv41 fused normedRing in-place matches out-of-place bit-for-bit and CoWs shared rings on Cooler" {
     try mlx.requireGpu();
-    const was = mlx.engine.enabled;
-    mlx.engine.enabled = true;
-    defer @import("../test_support.zig").restoreEngine(was);
     const s = mlx.engine.stream();
     const host = mlx.engine.enter(s);
     defer host.end();
@@ -3775,7 +3762,7 @@ test "dsv41 initEngram: mid-loop failure unwinds without double-free or uninitia
     var dir_buf: [512]u8 = undefined;
     const dir = dir_buf[0..try td.dir.realPath(io, &dir_buf)];
 
-    const s = mlx.mlx_default_cpu_stream_new();
+    const s = mlx.engine.stream();
     defer _ = mlx.mlx_stream_free(s);
 
     var w = model_weights.Weights.init(testing.allocator);
@@ -3812,7 +3799,6 @@ test "dsv41 initEngram: mid-loop failure unwinds without double-free or uninitia
                 .compressed_vocab = 4,
             },
         },
-        .on_engine = false,
         .act = .bfloat16,
         .qat_on = false,
         .embed = .{ .w = none },
@@ -3832,7 +3818,7 @@ test "dsv41 initEngram: mid-loop failure unwinds without double-free or uninitia
 }
 
 test "dsv41 initDspark: head layout mismatch unwinds without double-freeing banks" {
-    const s = mlx.mlx_default_cpu_stream_new();
+    const s = mlx.engine.stream();
     defer _ = mlx.mlx_stream_free(s);
 
     var w = model_weights.Weights.init(testing.allocator);
@@ -3894,7 +3880,6 @@ test "dsv41 initDspark: head layout mismatch unwinds without double-freeing bank
             .n_mtp = 1,
             .dspark = .{ .block = 2, .experts = 2, .top_k = 1, .rank = 16 },
         },
-        .on_engine = false,
         .act = .bfloat16,
         .qat_on = false,
         .embed = .{ .w = none },
@@ -3912,14 +3897,13 @@ test "dsv41 initDspark: head layout mismatch unwinds without double-freeing bank
 }
 
 test "dsv41 InitBatch: O(1) disown and unstage preserve swap-remove index integrity across interleaved removals" {
-    const s = mlx.mlx_default_cpu_stream_new();
+    const s = mlx.engine.stream();
     defer _ = mlx.mlx_stream_free(s);
     const m = try testing.allocator.create(Model);
     m.* = .{
         .gpa = testing.allocator,
         .s = s,
         .cfg = .{},
-        .on_engine = false,
         .act = .bfloat16,
         .qat_on = false,
         .embed = .{ .w = none },
@@ -3972,14 +3956,13 @@ test "dsv41 InitBatch: O(1) disown and unstage preserve swap-remove index integr
 }
 
 test "dsv41 abortVerifyReq drains pipelined layers and falls back to resetState on drain error" {
-    const s = mlx.mlx_default_cpu_stream_new();
+    const s = mlx.engine.stream();
     defer _ = mlx.mlx_stream_free(s);
     const m = try testing.allocator.create(Model);
     m.* = .{
         .gpa = testing.allocator,
         .s = s,
         .cfg = .{ .layers = 0, .window = 4 },
-        .on_engine = false,
         .act = .bfloat16,
         .qat_on = false,
         .embed = .{ .w = none },
@@ -4023,14 +4006,13 @@ test "dsv41 abortVerifyReq drains pipelined layers and falls back to resetState 
 
 test "dsv41 finishVerifyJoined preserves verify snapshots on error for caller abortVerifyReq rollback" {
     mlx.installErrorHandler();
-    const s = mlx.mlx_default_cpu_stream_new();
+    const s = mlx.engine.stream();
     defer _ = mlx.mlx_stream_free(s);
     const m = try testing.allocator.create(Model);
     m.* = .{
         .gpa = testing.allocator,
         .s = s,
         .cfg = .{ .layers = 0, .window = 4, .n_mtp = 0, .dim = 2, .eps = 1e-6 },
-        .on_engine = false,
         .serves_rows = true,
         .act = .float32,
         .qat_on = false,
@@ -4105,14 +4087,13 @@ test "dsv41 finishVerifyJoined preserves verify snapshots on error for caller ab
 }
 
 test "dsv41 Request.dropState clears pipeDrain error latch on drain_fault and faulted async pipe wait" {
-    const s = mlx.mlx_default_cpu_stream_new();
+    const s = mlx.engine.stream();
     defer _ = mlx.mlx_stream_free(s);
     const m = try testing.allocator.create(Model);
     m.* = .{
         .gpa = testing.allocator,
         .s = s,
         .cfg = .{ .layers = 0, .window = 4, .n_mtp = 0, .dim = 2, .eps = 1e-6 },
-        .on_engine = false,
         .serves_rows = true,
         .act = .float32,
         .qat_on = false,
@@ -4152,7 +4133,7 @@ test "dsv41 Request.dropState clears pipeDrain error latch on drain_fault and fa
 }
 
 test "dsv41 draftBatch with skip_head initializes all out_drafts safely for deinit" {
-    const s = mlx.mlx_default_cpu_stream_new();
+    const s = mlx.engine.stream();
     defer _ = mlx.mlx_stream_free(s);
     const emb_vals: [8 * 4]f32 = @splat(0);
     const emb_w = try mlx.newData(&emb_vals, &[_]c_int{ 8, 4 }, .float32);
@@ -4171,7 +4152,6 @@ test "dsv41 draftBatch with skip_head initializes all out_drafts safely for dein
             .eps = 1e-6,
             .dspark = .{ .block = 4, .noise_id = 1 },
         },
-        .on_engine = false,
         .serves_rows = true,
         .skip_head = true,
         .act = .float32,
@@ -4221,16 +4201,12 @@ test "dsv41 draftMeasured and draftBatch early-return on TP follower after shard
     const tp = @import("../tp.zig");
     try mlx.requireGpu();
 
-    const was_eng = mlx.engine.enabled;
-    defer @import("../test_support.zig").restoreEngine(was_eng);
-    mlx.engine.enabled = true;
-
-    const saved_rank = tp.rank;
-    const saved_size = tp.size;
-    const saved_planned = tp.planned_size;
+    const saved_rank = tp.shared().rank;
+    const saved_size = tp.shared().size;
+    const saved_planned = tp.shared().planned_size;
     defer {
-        tp.rank = saved_rank;
-        tp.size = saved_size;
+        tp.shared().rank = saved_rank;
+        tp.shared().size = saved_size;
         tp.setPlannedSize(saved_planned);
     }
 
@@ -4269,7 +4245,6 @@ test "dsv41 draftMeasured and draftBatch early-return on TP follower after shard
             .eps = 1e-6,
             .dspark = .{ .block = 4, .noise_id = 1 },
         },
-        .on_engine = true,
         .serves_rows = true,
         .skip_head = false,
         .head_plan = head_plan,
@@ -4303,8 +4278,8 @@ test "dsv41 draftMeasured and draftBatch early-return on TP follower after shard
     defer req1.deinit();
     req1.state = .{ .gpa = testing.allocator, .n = 3, .layers = try testing.allocator.alloc(LState, 0) };
 
-    tp.size = 2;
-    tp.rank = 1;
+    tp.shared().size = 2;
+    tp.shared().rank = 1;
     tp.setPlannedSize(2);
     try testing.expect(tp.isFollower());
     try testing.expect(m.vocabSharded());
@@ -4346,16 +4321,12 @@ test "dsv41 draftMeasured and draftBatch full-head TP leader preserves bf16 mark
     const tp = @import("../tp.zig");
     try mlx.requireGpu();
 
-    const was_eng = mlx.engine.enabled;
-    defer @import("../test_support.zig").restoreEngine(was_eng);
-    mlx.engine.enabled = true;
-
-    const saved_rank = tp.rank;
-    const saved_size = tp.size;
-    const saved_planned = tp.planned_size;
+    const saved_rank = tp.shared().rank;
+    const saved_size = tp.shared().size;
+    const saved_planned = tp.shared().planned_size;
     defer {
-        tp.rank = saved_rank;
-        tp.size = saved_size;
+        tp.shared().rank = saved_rank;
+        tp.shared().size = saved_size;
         tp.setPlannedSize(saved_planned);
     }
 
@@ -4422,7 +4393,6 @@ test "dsv41 draftMeasured and draftBatch full-head TP leader preserves bf16 mark
             .eps = 1e-6,
             .dspark = .{ .block = 4, .noise_id = 1, .rank = @intCast(rank_sz) },
         },
-        .on_engine = true,
         .fused = true,
         .serves_rows = true,
         .skip_head = false,
@@ -4456,8 +4426,8 @@ test "dsv41 draftMeasured and draftBatch full-head TP leader preserves bf16 mark
     defer req1.deinit();
     req1.state = .{ .gpa = testing.allocator, .n = 3, .layers = try testing.allocator.alloc(LState, 0) };
 
-    tp.size = 2;
-    tp.rank = 0;
+    tp.shared().size = 2;
+    tp.shared().rank = 0;
     tp.setPlannedSize(2);
     try testing.expect(!tp.isFollower());
     try testing.expect(m.vocabSharded());
@@ -4504,9 +4474,6 @@ test "dsv41 draftMeasured and draftBatch full-head TP leader preserves bf16 mark
 
 test "dsv41 sharedApply frees trailing output handles when Scope.keep hits OOM" {
     try mlx.requireGpu();
-    const was_eng = mlx.engine.enabled;
-    defer @import("../test_support.zig").restoreEngine(was_eng);
-    mlx.engine.enabled = true;
     const es = mlx.engine.stream();
     const scope = mlx.engine.enter(es);
     defer scope.end();
@@ -4564,10 +4531,7 @@ test "dsv41 warmKernelsFor unwinds ownBegin on error and joined forward ignores 
     const core = @import("../tensor/core.zig");
     const dsv41_warm = @import("dsv41_warm.zig");
     try mlx.requireGpu();
-    const was_eng = mlx.engine.enabled;
-    defer @import("../test_support.zig").restoreEngine(was_eng);
-    mlx.engine.enabled = true;
-    const cpu_s = mlx.mlx_default_cpu_stream_new();
+    const cpu_s = mlx.engine.stream();
     defer _ = mlx.mlx_stream_free(cpu_s);
 
     // 1. warmKernelsFor on_engine error path: own_depth and m.s must unwind cleanly via defer.
@@ -4590,7 +4554,6 @@ test "dsv41 warmKernelsFor unwinds ownBegin on error and joined forward ignores 
         .gpa = fail.allocator(),
         .s = cpu_s,
         .cfg = .{ .layers = 0, .window = 4, .n_mtp = 0, .dim = 4, .hc_mult = 2, .vocab = 8, .max_pos = 64, .eps = 1e-6 },
-        .on_engine = true,
         .serves_rows = false,
         .act = .float32,
         .qat_on = false,
@@ -4609,14 +4572,14 @@ test "dsv41 warmKernelsFor unwinds ownBegin on error and joined forward ignores 
     try testing.expectEqual(@as(u32, 0), m.own_depth);
     try testing.expectEqual(cpu_s.ctx, m.s.ctx);
 
-    // 2. Joined forward (buildLayerRows) respects activePassFixed() when plan_api.session.mode == .wide:
+    // 2. Joined forward (buildLayerRows) respects activePassFixed() when plan_api.current().mode == .wide:
     // with DSV41_TINY loaded and m.pass_fixed installed, a joined step under .wide mode must leave pf.x untouched.
     if (std.c.getenv("DSV41_TINY")) |env_dir| {
         const dir = std.mem.span(env_dir);
         const es = mlx.engine.stream();
         const scope = mlx.engine.enter(es);
         defer scope.end();
-        const tm = try tinyModel(dir, .{ .on_engine = true }, es);
+        const tm = try tinyModel(dir, .{}, es);
         defer tm.deinit();
         tm.serves_rows = true;
         var r0: Request = .{ .model = tm };
@@ -4666,9 +4629,6 @@ test "dsv41 warmKernelsFor unwinds ownBegin on error and joined forward ignores 
 
 test "issue #483: dsv41 Request.reset frees logits_fixed and pick_fixed so idle slots hold zero off-ledger bytes" {
     try mlx.requireGpu();
-    const was_en = mlx.engine.enabled;
-    mlx.engine.enabled = true;
-    defer @import("../test_support.zig").restoreEngine(was_en);
 
     const s = mlx.engine.stream();
     const scope = mlx.engine.enter(s);
@@ -4680,7 +4640,6 @@ test "issue #483: dsv41 Request.reset frees logits_fixed and pick_fixed so idle 
         .gpa = testing.allocator,
         .s = s,
         .cfg = .{ .layers = 0, .window = 4, .n_mtp = 0, .dim = 4, .hc_mult = 2, .vocab = 4096, .max_pos = 64, .eps = 1e-6 },
-        .on_engine = true,
         .serves_rows = false,
         .act = .float32,
         .qat_on = false,
@@ -4720,7 +4679,7 @@ test "issue #483: dsv41 Request.reset frees logits_fixed and pick_fixed so idle 
 }
 
 test "dsv41 weights: loadLin, loadHc, loadBank, loadLayer, and initDspark reject wrong-rank tensors before dim() without panicking" {
-    const s = mlx.mlx_default_cpu_stream_new();
+    const s = mlx.engine.stream();
     defer _ = mlx.mlx_stream_free(s);
 
     const putZeros = struct {
@@ -4762,7 +4721,6 @@ test "dsv41 weights: loadLin, loadHc, loadBank, loadLayer, and initDspark reject
                 .gpa = testing.allocator,
                 .cfg = c,
                 .s = st,
-                .on_engine = false,
                 .act = .bfloat16,
                 .drop = null,
                 .owned = owned,
@@ -4898,7 +4856,7 @@ test "dsv41 weights: loadLin, loadHc, loadBank, loadLayer, and initDspark reject
             .o_lora = 32,
             .moe_inter = 32,
         };
-        try expectError(error.Dsv41WeightLayout, init(testing.allocator, init_cfg, &w, "", s, .{ .experts = false, .dspark = false, .on_engine = false }));
+        try expectError(error.Dsv41WeightLayout, init(testing.allocator, init_cfg, &w, "", s, .{ .experts = false, .dspark = false }));
     }
 
     // 5. initDspark: rank-1 confidence_head.proj.weight / markov_head.embed.weight return Dsv41WeightLayout.

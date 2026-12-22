@@ -137,9 +137,9 @@ def sh(script, *args):
     return r.returncode, r.stdout.strip()
 
 zon = re.search(r'\.version\s*=\s*"([^"]*)"', open("build.zig.zon").read())
-# Between releases the version may carry `-dev` or `-devN`; release.sh and release.yml refuse it until the release step drops it.
-check(zon is not None and sh('is_semver "$1"', re.sub(r"-dev[0-9]*$", "", zon.group(1)))[0] == 0,
-      "build.zig.zon's version is MAJOR.MINOR.PATCH, or that plus -dev or -devN")
+# Between releases the version may carry `-dev[N]` or `-preview[N]`; release.sh and release.yml refuse it until the release step drops it.
+check(zon is not None and sh('is_semver "$1"', re.sub(r"-(dev|preview)([1-9][0-9]*)?$", "", zon.group(1)))[0] == 0,
+      "build.zig.zon's version is MAJOR.MINOR.PATCH, or that plus -dev[N] or -preview[N]")
 
 with tempfile.TemporaryDirectory() as d:
     def release_version(heading, zon_version):
@@ -159,16 +159,22 @@ with tempfile.TemporaryDirectory() as d:
           "a heading that disagrees with build.zig.zon is refused")
     check(release_version("## v1.9.0-dev1 — Dev", "1.9.0-dev1")[0] != 0,
           "a -dev1 version is refused for a final release")
+    check(release_version("## v2.0.0-preview1 — Preview", "2.0.0-preview1")[0] != 0,
+          "a -preview1 version is refused for a final release")
     def prerelease_ver(zon_version):
         zf = os.path.join(d, "build.zig.zon")
         open(zf, "w").write(f'.{{\n    .name = .sushi,\n    .version = "{zon_version}",\n}}\n')
         return sh('remote_prerelease_tags() { :; }; prerelease_version "$1"', zf)
     check(prerelease_ver("1.9.0-dev1") == (0, "1.9.0-dev1"),
           "prerelease_version keeps a -dev1 version verbatim")
+    check(prerelease_ver("2.0.0-preview1") == (0, "2.0.0-preview1"),
+          "prerelease_version keeps a -preview1 version verbatim")
     check(prerelease_ver("1.9.0") == (0, "1.9.0-pre-release.1"),
           "prerelease_version appends -pre-release.1 to bare SemVer")
     check(prerelease_ver("1.9.0-dev0")[0] != 0,
           "prerelease_version refuses -dev0")
+    check(prerelease_ver("2.0.0-preview0")[0] != 0,
+          "prerelease_version refuses -preview0")
 
 # ── Third-party attribution must travel WITH the binary. The shipped binary
 # links Apache-2.0 code (MTPLX/dflash/oMLX Metal kernels, a port of jinja.cpp), and
@@ -262,18 +268,22 @@ for f in ("LICENSE", "LICENSE-APACHE-2.0", "NOTICE"):
     check(os.path.isfile(f), f"{f} exists at the repo root")
 
 # ── mlx-serve's engine rides the same tarball (its licenses, signing, notarization and dylib hygiene): built without
-# MLX for the shipped Cooler archs (qwen4, dsv41, hy4flash, mistral5 — never step5/glm5/mimo2), beside sushi.metallib, with
-# zero libwebp/libsharpyuv staging, its entry symbol exported, and system-only dylib linkage verified.
+# MLX for the shipped Cooler archs (qwen4, dsv41, mistral5 — never step5), beside sushi.metallib, with
+# zero libwebp/libsharpyuv staging, its entry symbol exported, and zero MLX/libc++/webp linkage verified.
 build_run = str(sushi_builds[0].get("run", "")) if sushi_builds else ""
-check(re.search(r"zig build engine-dylib\b.*-Denable-mlx=false.*-Darchs=qwen4,dsv41,hy4flash,mistral5\b.*-p zig-out/engine", build_run) is not None,
-      "the release builds the engine dylib without MLX for qwen4,dsv41,hy4flash,mistral5 into zig-out/engine")
+check(re.search(r"zig build engine-dylib\b.*-Darchs=qwen4,dsv41,mistral5\b.*-p zig-out/engine", build_run) is not None,
+      "the release builds the engine dylib for qwen4,dsv41,mistral5 into zig-out/engine")
+check(re.search(r"zig build engine-dylib\b.*-Dno-metallib=true\b", build_run) is not None,
+      "engine-dylib skips compiling a discarded second sushi.metallib")
 check('cp zig-out/engine/lib/libsushi_engine.dylib "$STAGING/lib/"' in package_run, "the engine dylib ships in lib/")
 check("libwebp" not in package_run and "libsharpyuv" not in package_run and "brew --prefix webp" not in package_run,
       "Package CLI binary stages zero libwebp/libsharpyuv dylibs and never runs brew --prefix webp")
 check("_mlx_serve_engine_v1" in package_run, "the packaged engine dylib is checked for its entry symbol")
+check("lib/mlx/lib/" not in package_run and "mlx.metallib" not in package_run,
+      "release.yml packages zero MLX dylibs or mlx.metallib into the CLI tarball")
 hygiene_run = str(steps.get("Verify staged dylib hygiene", {}).get("run", ""))
-check('$STAGING/lib/libsushi_engine.dylib' in hygiene_run and '*libmlx*' in hygiene_run and '*libwebp*' in hygiene_run,
-      "staged dylib hygiene rejects MLX, libc++, and webp/sharpyuv references in libsushi_engine.dylib")
+check('$STAGING/lib/libsushi_engine.dylib' in hygiene_run and '*libmlx*' in hygiene_run and 'mlx.metallib' in hygiene_run and '*libwebp*' in hygiene_run,
+      "staged dylib hygiene rejects MLX artifacts, MLX linkage, libc++, and webp/sharpyuv references")
 
 # An attribution must point at a file a reader of this tree can open.
 def expand_braces(p):
@@ -316,20 +326,20 @@ names = [s.get("name", "") for s in job["steps"]]
 check(gate_step.get("name") in names and names.index(gate_step.get("name")) < names.index("Set up the build"),
       "the gate sha is checked before the build is set up")
 
-# The Zig build cache: restored before the release build, keyed on the toolchain, submodules, Xcode (zig caches
+# The Zig build cache: restored before the release build, keyed on the toolchain, Xcode (zig caches
 # configure-time SDK paths) and build/metallib inputs — omitting build.zig.zon while `.dependencies = .{}` so every
-# release's version bump hits the warm cache, with a restore-keys fallback on the toolchain+submodules+Xcode prefix.
+# release's version bump hits the warm cache, with a restore-keys fallback on the toolchain+Xcode prefix.
 zig_cache = [s for s in job["steps"] if s.get("uses", "").startswith("actions/cache")]
 check(len(zig_cache) == 1, "one Zig cache step")
 zc = zig_cache[0].get("with", {}) if zig_cache else {}
 check(".zig-cache" in str(zc.get("path", "")) and "~/.cache/zig" in str(zc.get("path", "")),
       "the Zig cache holds .zig-cache and ~/.cache/zig")
-zc_prefix = "zig-cache-${{ hashFiles('scripts/fetch-zig.sh') }}-${{ steps.setup.outputs.submodules }}-${{ steps.setup.outputs.xcode }}-"
+zc_prefix = "zig-cache-${{ hashFiles('scripts/fetch-zig.sh') }}-${{ steps.setup.outputs.xcode }}-"
 zc_key = str(zc.get("key", ""))
 check(zc_key.startswith(zc_prefix) and "build.zig'" in zc_key and "build.zig.zon" not in zc_key,
-      "the Zig cache key omits build.zig.zon and starts with the toolchain/submodules/Xcode prefix")
+      "the Zig cache key omits build.zig.zon and starts with the toolchain/Xcode prefix")
 check(zc_prefix in [l.strip() for l in str(zc.get("restore-keys", "")).splitlines() if l.strip()],
-      "the Zig cache has a restore-keys fallback on the toolchain/submodules/Xcode prefix")
+      "the Zig cache has a restore-keys fallback on the toolchain/Xcode prefix")
 check(re.search(r'\.dependencies\s*=\s*\.\{\s*\}', open("build.zig.zon").read()) is not None,
       "build.zig.zon has empty .dependencies (revisit zig-cache key if Zig deps are added)")
 check(next((s for s in job["steps"] if s.get("name") == "Set up the build"), {}).get("id") == "setup",
@@ -338,7 +348,7 @@ check(names.index(zig_cache[0].get("name")) < names.index("Build sushi (Zig)") i
       "the Zig cache is restored before the build")
 
 # The composite setup-build action: caches .zig-toolchain keyed by runner + fetch-zig.sh before running fetch-zig.sh,
-# and includes patches/*.patch and scripts/build-mlx.sh in the mlx-stage cache key.
+# and has zero MLX cache/build steps (Sushi Cooler is zero-MLX).
 setup_action = yaml.safe_load(open(".github/actions/setup-build/action.yml"))
 setup_steps = setup_action["runs"]["steps"]
 setup_names = [s.get("name", "") for s in setup_steps]
@@ -348,18 +358,8 @@ check(str(zig_tc_cache[0].get("with", {}).get("key", "")) == "zig-toolchain-${{ 
       "the .zig-toolchain cache key hashes runner OS/arch and scripts/fetch-zig.sh")
 check(setup_names.index(zig_tc_cache[0].get("name")) < setup_names.index("Install Zig (pinned)") if zig_tc_cache and "Install Zig (pinned)" in setup_names else False,
       "the .zig-toolchain cache is restored before Install Zig")
-
-mlx_cache = [s for s in setup_steps if s.get("uses", "").startswith("actions/cache") and str(s.get("with", {}).get("path", "")).strip() == "lib/mlx"]
-check(len(mlx_cache) == 1, "setup-build caches lib/mlx")
-mlx_key = str(mlx_cache[0].get("with", {}).get("key", "")) if mlx_cache else ""
-check("'patches/*.patch'" in mlx_key
-      and "'scripts/build-mlx.sh'" in mlx_key
-      and "steps.mlxpin.outputs.mlx" in mlx_key
-      and "steps.mlxpin.outputs.mlxc" in mlx_key
-      and "steps.mlxpin.outputs.xcode" in mlx_key,
-      "the mlx-stage cache key includes mlx, mlxc, patches/*.patch, scripts/build-mlx.sh, and xcode")
-check(setup_names.index(mlx_cache[0].get("name")) < setup_names.index("Build mlx + mlx-c (NAX-enabled)") if mlx_cache and "Build mlx + mlx-c (NAX-enabled)" in setup_names else False,
-      "the mlx-stage cache is restored before building mlx")
+check(not any("build-mlx" in str(s.get("run", "")) or "lib/mlx" in str(s.get("with", {}).get("path", "")) for s in setup_steps),
+      "setup-build has zero lib/mlx cache or build-mlx.sh steps")
 
 # ── Release tag ordering, notarization verification, and staged dylib hygiene (M-81, M-82).
 # 1. The git tag must be created and pushed only AFTER packaging, dylib hygiene checks,
@@ -406,7 +406,7 @@ with tempfile.TemporaryDirectory() as d:
     staging = os.path.join(d, "sushi-macos-arm64")
     os.makedirs(os.path.join(staging, "lib"))
     os.makedirs(bin_dir)
-    for rel in ("sushi", "sushibar", "bento", "lib/libmlx.dylib", "lib/libsushi_engine.dylib"):
+    for rel in ("sushi", "sushibar", "bento", "lib/libsushi_engine.dylib"):
         open(os.path.join(staging, rel), "w").write("stub")
     open(os.path.join(d, "sushi-cli.zip"), "w").write("zip")
 
@@ -456,7 +456,7 @@ with tempfile.TemporaryDirectory() as d:
           and "codesign --verify --deep --strict --verbose=2 sushi-macos-arm64/sushi" in log
           and "codesign --verify --deep --strict --verbose=2 sushi-macos-arm64/sushibar" in log
           and "codesign --verify --deep --strict --verbose=2 sushi-macos-arm64/bento" in log
-          and "codesign --verify --deep --strict --verbose=2 sushi-macos-arm64/lib/libmlx.dylib" in log,
+          and "codesign --verify --deep --strict --verbose=2 sushi-macos-arm64/lib/libsushi_engine.dylib" in log,
           "notarization self-test: Accepted status + valid codesign passes and verifies binaries & dylibs")
 
     rc, out, log = run_notary('{"id":"sub-bad","status":"Invalid"}')
@@ -487,7 +487,7 @@ with tempfile.TemporaryDirectory() as d:
     staging = os.path.join(d, "sushi-macos-arm64")
     os.makedirs(os.path.join(staging, "lib"))
     os.makedirs(bin_dir)
-    for rel in ("sushi", "sushibar", "bento", "lib/libmlx.dylib", "lib/libsushi_engine.dylib"):
+    for rel in ("sushi", "sushibar", "bento", "lib/libsushi_engine.dylib"):
         open(os.path.join(staging, rel), "w").write("stub")
 
     otool_stub = os.path.join(bin_dir, "otool")
@@ -503,7 +503,6 @@ with tempfile.TemporaryDirectory() as d:
         "  */sushi)\n"
         "    printf '\\t/System/Library/Frameworks/Metal.framework/Versions/A/Metal (compatibility version 1.0.0, current version 1.0.0)\\n'\n"
         "    printf '\\t/usr/lib/libSystem.B.dylib (compatibility version 1.0.0, current version 1.0.0)\\n'\n"
-        "    printf '\\t@executable_path/lib/libmlxc.dylib (compatibility version 0.0.0, current version 0.0.0)\\n'\n"
         "    ;;\n"
         "  */sushibar)\n"
         "    printf '\\t/System/Library/Frameworks/AppKit.framework/Versions/C/AppKit (compatibility version 45.0.0, current version 45.0.0)\\n'\n"
@@ -514,11 +513,6 @@ with tempfile.TemporaryDirectory() as d:
         "    printf '\\t/System/Library/Frameworks/Metal.framework/Versions/A/Metal (compatibility version 1.0.0, current version 1.0.0)\\n'\n"
         "    printf '\\t/System/Library/Frameworks/Foundation.framework/Versions/C/Foundation (compatibility version 300.0.0, current version 300.0.0)\\n'\n"
         "    printf '\\t/usr/lib/libSystem.B.dylib (compatibility version 1.0.0, current version 1.0.0)\\n'\n"
-        "    ;;\n"
-        "  */lib/libmlx.dylib)\n"
-        "    printf '\\t@rpath/libmlx.dylib (compatibility version 0.0.0, current version 0.0.0)\\n'\n"
-        "    printf '\\t@rpath/libjaccl.dylib (compatibility version 0.0.0, current version 0.0.0)\\n'\n"
-        "    printf '\\t/usr/lib/libc++.1.dylib (compatibility version 1.0.0, current version 1.0.0)\\n'\n"
         "    ;;\n"
         "  */lib/libsushi_engine.dylib)\n"
         "    printf '\\t@rpath/libsushi_engine.dylib (compatibility version 0.0.0, current version 0.0.0)\\n'\n"
@@ -540,10 +534,13 @@ with tempfile.TemporaryDirectory() as d:
         return r.returncode, r.stdout + r.stderr
 
     rc, out = run_hygiene()
-    check(rc == 0, "dylib hygiene self-test: clean system/@executable_path/@loader_path/@rpath references pass")
+    check(rc == 0, "dylib hygiene self-test: clean zero-MLX system/@executable_path/@loader_path/@rpath references pass")
 
     for target, dep, label in (
         ("sushi-macos-arm64/sushi", "/opt/homebrew/opt/webp/lib/libwebp.7.dylib", "/opt/homebrew in sushi"),
+        ("sushi-macos-arm64/sushi", "@executable_path/lib/libmlxc.dylib", "libmlxc.dylib in sushi"),
+        ("sushi-macos-arm64/sushi", "@rpath/libmlx.dylib", "libmlx.dylib in sushi"),
+        ("sushi-macos-arm64/sushi", "/usr/lib/libc++.1.dylib", "/usr/lib/libc++.1.dylib in sushi"),
         ("sushi-macos-arm64/sushi", "@executable_path/lib/libwebp.dylib", "@executable_path/lib/libwebp.dylib in sushi"),
         ("sushi-macos-arm64/sushi", "@executable_path/lib/libsharpyuv.dylib", "@executable_path/lib/libsharpyuv.dylib in sushi"),
         ("sushi-macos-arm64/lib/libsushi_engine.dylib", "@loader_path/libwebp.dylib", "@loader_path/libwebp.dylib in libsushi_engine.dylib"),
@@ -556,18 +553,21 @@ with tempfile.TemporaryDirectory() as d:
         ("sushi-macos-arm64/bento", "@loader_path/libmlx.dylib", "@loader_path/libmlx.dylib in bento"),
         ("sushi-macos-arm64/bento", "/usr/lib/libc++.1.dylib", "/usr/lib/libc++.1.dylib in bento"),
         ("sushi-macos-arm64/bento", "@executable_path/lib/libwebp.dylib", "@executable_path/lib/libwebp.dylib in bento"),
-        ("sushi-macos-arm64/lib/libmlx.dylib", "/usr/local/opt/mlx/lib/libmlx.dylib", "/usr/local in libmlx.dylib"),
+        ("sushi-macos-arm64/lib/libsushi_engine.dylib", "@rpath/libmlxc.dylib", "libmlxc.dylib in libsushi_engine.dylib"),
+        ("sushi-macos-arm64/lib/libsushi_engine.dylib", "/usr/lib/libc++.1.dylib", "libc++.1.dylib in libsushi_engine.dylib"),
         ("sushi-macos-arm64/sushi", "/Users/runner/work/sushi/lib/libbad.dylib", "/Users/ path in sushi"),
-        ("sushi-macos-arm64/lib/libmlx.dylib", "/Library/Frameworks/Custom.framework/Custom", "non-system /Library path in dylib"),
+        ("sushi-macos-arm64/lib/libsushi_engine.dylib", "/Library/Frameworks/Custom.framework/Custom", "non-system /Library path in dylib"),
     ):
         rc, out = run_hygiene(target, dep)
         check(rc != 0 and dep in out and target in out,
               f"dylib hygiene self-test: rejects {label}")
 
-    open(os.path.join(staging, "lib/libwebp.dylib"), "w").write("stub")
-    rc, out = run_hygiene()
-    check(rc != 0 and "libwebp.dylib" in out, "dylib hygiene self-test: rejects staged lib/libwebp.dylib")
-    os.remove(os.path.join(staging, "lib/libwebp.dylib"))
+    for stray in ("lib/libmlx.dylib", "lib/mlx.metallib", "lib/libwebp.dylib"):
+        stray_path = os.path.join(staging, stray)
+        open(stray_path, "w").write("stub")
+        rc, out = run_hygiene()
+        check(rc != 0 and stray in out, f"dylib hygiene self-test: rejects stray staged {stray}")
+        os.remove(stray_path)
 
     os.remove(os.path.join(staging, "bento"))
     rc, out = run_hygiene()

@@ -116,19 +116,7 @@ Key policy constants and rules:
     (`exl3.pair1Pair`, `n = 24..64`). The `2^12` rescale folds like `std1`/`spec1`.
   - Lane, one-row, cooperative-rows, and prefill-grid fast paths serve `Codebook.servesLaneFastPaths` (`mcg`, `alpha`,
     `std1`, `spec1`, `pair1`; `mul1` uses the generic reader).
-- **Shard validation:** `pack_index.validateShardStamps` (via `validateExl3Catalog`) checks `k`, `codebook`, and
-  `window` stamps for `PackLayout.stamped` archs (`mimo_v2`, `glm5_next`); `pack_index.validateTileOrderCatalog`
-  validates `tile_order` across all `.exl3_k4` packs ([pack-format](pack-format.md#the-shard-stamp)).
-
-<a id="mimo"></a>
-## MiMo EXL3 packs
-
-MiMo EXL3 packs load resident (`model.layers.` prefix; `expertStreamingRequired` exempts `.exl3_k4`), keeping the
-source FP8→bf16 trunk loader (`mimo_config.usesSourceTrunk`). See [mimo2-arch](mimo2-arch.md).
-
-## GLM clamped experts
-
-Moved to [glm5-clamped-experts](glm5-clamped-experts.md).
+- **Shard validation:** `pack_index.validateTileOrderCatalog` validates `tile_order` across all `.exl3_k4` packs ([pack-format](pack-format.md#the-shard-stamp)).
 
 ## Kernels
 
@@ -151,7 +139,7 @@ Moved to [glm5-clamped-experts](glm5-clamped-experts.md).
   default to INT8 NAX (`WIN = 64`; opt out via `SUSHI_EXL3_INT8_MOE=0` to select FP16 NAX); ordinary uniform prefill
   retains FP16. `moe_i8_bn128.zig` (`BM=16, BN=128`, 4 SGs, 0 B TG) runs sparse verify (`n <= 4*E` pack / `<= 2*E`
   pair-major on uniform; `<= 16*E` on ragged via `moeI8ScheduleFor`). Legacy MLX, unavailable NAX, or
-  `SUSHI_EXL3_ROUTED_NAX_OFF=1` keep verify on SIMD decode.
+  `SUSHI_EXL3_ROUTED_NAX_OFF=1` or unavailable NAX keep verify on SIMD decode.
 - **Ruled out for NAX prefill (all slower at equal bytes):** 48/64-row FP16 windows, threadgroup double-buffered shared
   decode (prefill is MMA-bound ~72% of launch), prefetching tile `k+1` before MMA, threadgroup LUTs, unroll 4,
   per-k-step barriers, counting sort replacing argsort.

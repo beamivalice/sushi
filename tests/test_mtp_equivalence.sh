@@ -38,15 +38,9 @@
 # MTP_FORCE_ENABLE=1 to inject "enable_mtp":true into every request body so
 # engagement + acceptance-floor checks exercise the MoE head arm.
 #
-# mimo_v2 (MTP_TEST_MODEL=<MiMo pack>): a pack without its heads FAILS, never skips. Its
-# thinking is on by default, so reasoning + content is the compared answer. It checks the
-# qk-192 fused prefill engagement instead of Qwen's hd-256 and GDN lines, the head-count
-# depth cap instead of the chunk-B extension, and adds a pinned `--mtp-min-depth 3 --mtp-max-depth 3` boot that
-# must be byte-identical to --no-mtp. Its copy task runs prompt-lookup rounds as Qwen's does.
-
-# A pass whose pack has no MTP head (GLM, DeepSeek) SKIPs (3). The serial reference is a request with enable_mtp:false on
+# A pass whose pack has no MTP head (DeepSeek) SKIPs (3). The serial reference is a request with enable_mtp:false on
 # the MTP boot, so the baseline needs no boot of its own: three boots (default, --no-mtp-lookup, the seeded sampled
-# copy), plus a fourth on MiMo.
+# copy).
 
 set -u
 . "$(dirname "$0")/lib/boot.sh"
@@ -113,7 +107,7 @@ PY
 }
 
 if ! checkpoint_has_mtp_head; then
-    if [ -n "$EXPECT_AUTO_PROFILE" ] || [ "$ARCH" = mimo_v2 ]; then
+    if [ -n "$EXPECT_AUTO_PROFILE" ]; then
         echo "FAIL: required MTP checkpoint not detected at $MODEL"
         exit 1
     fi
@@ -132,10 +126,8 @@ start_server() { # $1 = boot label, rest = extra flags; SUSHI_* env of the calle
     shift
     # --prefix-cache-mem off --prefix-cache-disk off: byte-stable greedy on a HYBRID needs the prefix cache off (docs/engine-prefix-cache.md):
     # a warm restore re-runs the recurrence in a different block size and legitimately flips near-tie argmaxes.
-    # --no-drafter: a pack shipping its own drafter/ would otherwise outrank the MTP head and this script would
-    # measure DFlash.
     # shellcheck disable=SC2086
-    sushi_boot "$label" "$MODEL" --no-drafter --prefix-cache-disk off --log-level info $EXTRA_ARGS "$@" || exit $?
+    sushi_boot "$label" "$MODEL" --prefix-cache-disk off --log-level info $EXTRA_ARGS "$@" || exit $?
     LOG="$SUSHI_LOG"
     PORT="$SUSHI_PORT"
 }
@@ -320,9 +312,8 @@ if grep -q "mode=mtp" "$LOG"; then
 else
     echo "PASS [serial baseline clean]"; PASS=$((PASS+1))
 fi
-# The qwen4_exp head is the checkpoint's own layer and logs its own line; MiMo's heads log theirs.
+# The qwen4_exp head is the checkpoint's own layer and logs its own line.
 HEAD_READY="MTP head ready\|\[qwen4\] MTP head loaded"
-[ "$ARCH" = mimo_v2 ] && HEAD_READY="\[mimo-mtp\] [0-9]* heads loaded"
 if ! grep -q "$HEAD_READY" "$LOG"; then
     echo "FAIL: server did not auto-load the MTP sidecar"; tail -5 "$LOG"; FAIL=$((FAIL+1))
 else
@@ -367,11 +358,9 @@ else
 fi
 # Fused-kernel engagement (anti-silent-no-op, kv-quant class): every qwen
 # 3.5/3.6 checkpoint is hd 256 with GDN layers, so both fusions must fire on
-# the verify widths this server just ran. MiMo's global and sliding layers both
-# prefill through the fused qk-192 kernel. Output equality alone is blind to a
+# the verify widths this server just ran. Output equality alone is blind to a
 # decline gate quietly routing everything back to the composed chain.
 ENGAGE_LINES=("\[attn\] fused QK-norm+RoPE (hd-256) engaged" "\[gdn\] packed prework engaged")
-[ "$ARCH" = mimo_v2 ] && ENGAGE_LINES=("\[attn-pd\] engaged" "\[attn-pd\] sliding band engaged")
 for ENGAGE_LINE in "${ENGAGE_LINES[@]}"; do
     if grep -q "$ENGAGE_LINE" "$LOG"; then
         echo "PASS [engaged: $ENGAGE_LINE]"; PASS=$((PASS+1))
@@ -408,16 +397,7 @@ curl -s "http://127.0.0.1:$PORT/v1/chat/completions" -H 'Content-Type: applicati
     $OPTIN\"model\":\"sushi\",\"stream\":false,\"temperature\":0,\"max_tokens\":160,
     \"messages\":[{\"role\":\"user\",\"content\":\"$ECHO_PROMPT\"}]}" >/dev/null
 EXT=$(grep -o 'ext_rounds=[0-9]*' "$LOG" | tail -1 | cut -d= -f2)
-if [ "$ARCH" = mimo_v2 ]; then
-    # MiMo drafts at most one token per head: the echo runs at the three-head cap.
-    ECHO_DEPTH=$(grep -o '\[spec-stats\] mode=mtp.*' "$LOG" | tail -1 | grep -o ' depth=[0-9]*' | grep -o '[0-9]*')
-    if [ "${ECHO_DEPTH:-0}" = "3" ]; then
-        echo "PASS [MiMo depth at its head count on echo] (depth=$ECHO_DEPTH)"; PASS=$((PASS+1))
-    else
-        echo "FAIL [MiMo depth cap]: depth=${ECHO_DEPTH:-none} on echo, want 3 (one draft per head)"
-        FAIL=$((FAIL+1))
-    fi
-elif [ "${EXT:-0}" -gt 0 ]; then
+if [ "${EXT:-0}" -gt 0 ]; then
     echo "PASS [EV chunk-B extension engages on echo] (ext_rounds=$EXT)"; PASS=$((PASS+1))
 else
     echo "FAIL [EV chunk-B extension]: ext_rounds=${EXT:-none} on a max-confidence echo — extension path never fired"
@@ -474,19 +454,6 @@ else
     echo "FAIL [prompt lookup on the seeded copy]: no lookup round"; FAIL=$((FAIL+1))
 fi
 stop_server
-
-if [ "$ARCH" = mimo_v2 ]; then
-    echo "── pinned-depth server (--mtp-min-depth 3 --mtp-max-depth 3) ──"
-    # Every MiMo verify row keeps its decode tick's arithmetic, so a pinned depth-3 round
-    # must reproduce --no-mtp byte for byte.
-    start_server pinned --mtp-min-depth 3 --mtp-max-depth 3
-    ENGAGE_BASE=$(grep -c "\[spec-stats\] mode=mtp" "$LOG")
-    chat_nonstream > "$ARTIFACTS/mtp_forced_chat.txt"
-    check "forced depth 3, chat non-stream" "$ARTIFACTS/mtp_base_chat.txt" "$ARTIFACTS/mtp_forced_chat.txt" yes
-    messages_nonstream > "$ARTIFACTS/mtp_forced_msg.txt"
-    check "forced depth 3, messages non-stream" "$ARTIFACTS/mtp_base_msg.txt" "$ARTIFACTS/mtp_forced_msg.txt" yes
-    stop_server
-fi
 
 echo
 printf '{"passed":%s,"failed":%s,"acquittals":0}\n' "$PASS" "$FAIL" >"$ARTIFACTS/result.json"

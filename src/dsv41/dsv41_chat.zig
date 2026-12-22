@@ -1,5 +1,5 @@
 //! DeepSeek-V4.1's chat face (`arch/chat.zig` reads it): its effort scale, the encoder-pinned template, and the
-//! pre-tokenizer its tokenizer.json spells (shared with Hy4-Flash, `tokenizer_deepseek.face`).
+//! pre-tokenizer its tokenizer.json spells (`tokenizer_deepseek.face`).
 const std = @import("std");
 const eff = @import("../effort.zig");
 const arch_chat = @import("../arch/chat.zig");
@@ -160,7 +160,7 @@ test "the pinned template and image atom are the encoder's" {
 }
 
 test "DeepSeek's Sequence of Splits is read as its own pre-tokenizer, any other spelling is not" {
-    if (@import("../arch/registry.zig").ofModelType("deepseek_v41") == null) return error.SkipZigTest;
+    if (@import("../arch/meta.zig").ofModelType("deepseek_v41") == null) return error.SkipZigTest;
     const a = std.testing.allocator;
     const j = std.json.fmt;
     const deepseek = try std.fmt.allocPrint(a,
@@ -315,7 +315,7 @@ test "orderMessages: calls without an id order nothing, and results before any c
 }
 
 test "the DeepSeek-V4.1 template renders every encoder case, task and reminder included" {
-    if (@import("../arch/registry.zig").ofModelType("deepseek_v41") == null) return error.SkipZigTest;
+    if (@import("../arch/meta.zig").ofModelType("deepseek_v41") == null) return error.SkipZigTest;
     const chat = @import("../chat.zig");
     var doc_arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer doc_arena.deinit();

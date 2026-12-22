@@ -2,12 +2,12 @@
 # sushi-test: tier=live boot=api
 # Integration tests for the Anthropic Messages API (/v1/messages): non-streaming and streaming, tool calling,
 # error handling, usage and cache reporting. Attaches to the shared api boot. Checks that need visible text send
-# `thinking: disabled`, since every served arch thinks by default; GLM's template cannot turn thinking off (400),
-# so it thinks under a small budget instead. Text is read from the first text block, never content[0].
+# `thinking: disabled`, since every served arch thinks by default; arches whose template cannot turn thinking off
+# (step5_vl, mistral5) think under a small budget instead. Text is read from the first text block, never content[0].
 . "$(dirname "$0")/lib/boot.sh"; sushi_attach
 BASE=$SUSHI_URL
 N=$SUSHI_NONCE
-if [ "$SUSHI_ARCH" = glm5_next ]; then THINK='{"type": "enabled", "budget_tokens": 32}'; else THINK='{"type": "disabled"}'; fi
+case "$SUSHI_ARCH" in step5_vl | mistral5) THINK='{"type": "enabled", "budget_tokens": 32}' ;; *) THINK='{"type": "disabled"}' ;; esac
 FIRST_TEXT="next(b for b in json.load(sys.stdin)['content'] if b['type'] == 'text')"
 PASS=0
 FAIL=0

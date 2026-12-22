@@ -1,20 +1,22 @@
 //! The same kernel descriptors drive offline compilation and runtime binding.
 const std = @import("std");
 const custom = @import("../tensor/metallib_custom.zig");
+const msl = @import("msl.zig");
 const KernelSpec = custom.KernelSpec;
+const pair1 = @import("mistral5_pair1_msl.zig");
 const modules = .{
-    @import("mistral5_lossless_kernels.zig"),
-    @import("mistral5_pair1_moe.zig"),
-    @import("mistral5_shortlist.zig"),
-    @import("mistral5_wide_res.zig"),
-    @import("mistral5_gdp.zig"),
-    @import("mistral5_gdp_prefill.zig"),
-    @import("mistral5_gdp_trace.zig"),
-    @import("mistral5_attn.zig"),
-    @import("mistral5_index.zig"),
-    @import("mistral5_mlp.zig"),
-    @import("mistral5_moe.zig"),
-    @import("mistral5_mxfp4_nax.zig"),
+    msl.lossless,
+    pair1,
+    msl.shortlist,
+    msl.wide_res,
+    msl.gdp,
+    msl.gdp_prefill,
+    msl.gdp_trace,
+    msl.attn,
+    msl.idx,
+    msl.mlp,
+    msl.moe,
+    msl.mxfp4_nax,
 };
 
 pub const specs: []const KernelSpec = blk: {
@@ -23,13 +25,11 @@ pub const specs: []const KernelSpec = blk: {
     break :blk out ++ &[_]KernelSpec{ head, head_rows };
 };
 
-const mlp = @import("mistral5_mlp.zig");
-
 /// Preserve FP32 logits without widening the entire BF16 vocabulary table.
 pub const head: KernelSpec = .{
     .name = "sushi_m5_lm_head",
-    .inputs = &.{ mlp.input("x", .bfloat16), mlp.input("w", .bfloat16) },
-    .outputs = &.{mlp.output("logits", .float32)},
+    .inputs = &.{ msl.input("x", .bfloat16), msl.input("w", .bfloat16) },
+    .outputs = &.{msl.output("logits", .float32)},
     .params = &.{ .{ .name = "D", .kind = .fc_int }, .{ .name = "V", .kind = .fc_int } },
     .source =
     \\const uint lane = thread_index_in_simdgroup;
@@ -49,10 +49,10 @@ pub const head: KernelSpec = .{
 /// `mlp.rows_max` rows read the table once, each row's logits independent of the others.
 pub const head_rows: KernelSpec = .{
     .name = "sushi_m5_lm_head_rows",
-    .inputs = &.{ mlp.input("x", .bfloat16), mlp.input("w", .bfloat16) },
-    .outputs = &.{mlp.output("out", .float32)},
+    .inputs = &.{ msl.input("x", .bfloat16), msl.input("w", .bfloat16) },
+    .outputs = &.{msl.output("out", .float32)},
     .params = &.{.{ .name = "ROWS", .kind = .fc_int }},
-    .source = mlp.linear_rows_f32_source,
+    .source = msl.mlp.linear_rows_f32_source,
 };
 
 test "mistral5 metallib catalog resolves all 87 Nano and Flash kernel specs" {

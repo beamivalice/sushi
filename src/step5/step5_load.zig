@@ -29,7 +29,7 @@ const CatalogSpec = struct {
     pub const index_head_markers: []const []const u8 = &.{ ".eh_proj.weight\"", ".eh_proj.trellis\"" };
 
     pub fn ownConfig(config: *const ModelConfig) ?*const OwnConfig {
-        return if (config.step5) |*c| c else null;
+        return step5_config.ofPtr(config);
     }
 
     pub fn hasMtpConfig(c: *const OwnConfig) bool {
@@ -77,7 +77,7 @@ const CatalogSpec = struct {
     pub fn embedCacheBytes(config: *const ModelConfig, embed_bank: bool) u64 {
         if (!embed_bank or !@import("../tensor/api.zig").noGpuBackend()) return 0;
         const stq = @import("step5_stq.zig");
-        return stq.EmbedGather.cacheBytes(config.step5.?.hidden_size, stq.EmbedGather.block_cache_bytes);
+        return stq.EmbedGather.cacheBytes(step5_config.ofPtr(config).?.hidden_size, stq.EmbedGather.block_cache_bytes);
     }
 };
 
@@ -103,6 +103,7 @@ pub fn weights(io: std.Io, allocator: std.mem.Allocator, model_dir: []const u8, 
 
 const UbenchSpec = struct {
     pub const arch_field = "step5";
+    pub const state_mod = @import("step5_state.zig");
     pub const Model = @import("step5_model.zig").Model;
     pub const ModelMissingErr = error.Step5ModelMissing;
     pub const PointMismatchErr = error.Step5PointMismatch;
@@ -200,7 +201,7 @@ test "step5 load: streamedSplitFromCatalog, residentLoadBytesFromCatalog, and ar
     var cat = try CheckpointCatalog.open(a, io, dir_path);
     defer cat.deinit();
 
-    const cfg_streamed: ModelConfig = .{ .model_type = "step5_vl", .step5 = c, .has_vision = true, .expert_streaming = true };
+    const cfg_streamed = (ModelConfig{ .model_type = "step5_vl", .has_vision = true, .expert_streaming = true }).withOwnConfig(c);
     const split_load = try streamedSplitFromCatalog(&cat, &cfg_streamed);
     const split_cli = (try @import("arch.zig").memory_bill.catalogResidentSplit(a, &cat, &cfg_streamed, true, true, true, false)).?;
     // embed (32) + F32 sparse_indexer_w halved (64 / 2 = 32) = 64 trunk; ssmax_s excluded; routed excluded when streamed; vision = 16; mtp = 24.
@@ -210,7 +211,7 @@ test "step5 load: streamedSplitFromCatalog, residentLoadBytesFromCatalog, and ar
     try std.testing.expectEqual(split_load, split_cli);
 
     // Resident mode adds routed expert bank (64 B): load residentLoadBytesFromCatalog matches CLI catalogResidentSplit sum.
-    const cfg_res: ModelConfig = .{ .model_type = "step5_vl", .step5 = c, .has_vision = true, .expert_streaming = false };
+    const cfg_res = (ModelConfig{ .model_type = "step5_vl", .has_vision = true, .expert_streaming = false }).withOwnConfig(c);
     for ([_]bool{ false, true }) |vis| for ([_]bool{ false, true }) |mtp_on| {
         const res_load = try residentLoadBytesFromCatalog(&cat, &cfg_res, vis, mtp_on);
         const res_cli = (try @import("arch.zig").memory_bill.catalogResidentSplit(a, &cat, &cfg_res, false, vis, mtp_on, false)).?;

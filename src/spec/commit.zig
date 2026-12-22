@@ -1,6 +1,6 @@
 //! Shared Rank 2 pure speculation commit, acceptance, prompt-lookup, round-cost observation,
 //! and constrained-pending helpers. Strictly paradigm-neutral (zero arch names, zero `Generator`
-//! dependency) so autoregressive MTP, parallel block drafters, and legacy 1.x DFlash2 share
+//! dependency) so autoregressive MTP and parallel block drafters share
 //! common mechanics without cross-paradigm imports.
 const std = @import("std");
 const decode_constraints = @import("../text/decode_constraints.zig");

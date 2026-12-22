@@ -1,4 +1,5 @@
 const std = @import("std");
+const shared_cell = @import("shared_cell.zig");
 const ablation = @import("ablation.zig");
 const transfer = @import("cache_transfer.zig");
 const log = @import("log.zig");
@@ -13,7 +14,11 @@ pub const Paths = struct {
 pub var paths: Paths = .{};
 /// Active ablation profile registry for the running server process, published before
 /// `Scheduler.init` so static TP followers and on-demand model loads attach it on init.
-pub var active_profiles: std.atomic.Value(?*const ablation.Registry) = .init(null);
+pub const active_profiles_cell = shared_cell.Shared(std.atomic.Value(?*const ablation.Registry), "adaptive_active_profiles", .init(null));
+
+pub inline fn activeProfiles() *std.atomic.Value(?*const ablation.Registry) {
+    return active_profiles_cell.get();
+}
 
 pub const Config = struct {
     internal: ?[32]u8 = null,

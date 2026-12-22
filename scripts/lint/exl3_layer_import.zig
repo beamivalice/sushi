@@ -10,7 +10,7 @@
 //!             `src/exl3/project_rows_source.zig`  -> Tier 0 (`kernels_source_f16.zig`) and `policy.zig` only
 //!
 //!   Pure host device/policy leaves (MLX-free, zero `expert_exl3.zig`, zero codegen/dispatch):
-//!     `src/device.zig`      -> `std` / `builtin` only
+//!     `src/device.zig`      -> `std` / `builtin` / `root` (unit-identity introspection only)
 //!     `src/exl3/policy.zig` -> `std` / `builtin` / `sushi_device` only
 //!
 //!   EXL3 host dispatch & rate groups:
@@ -67,6 +67,7 @@ fn roleOf(file: []const u8) ?Role {
 }
 
 const std_only_modules = [_][]const u8{ "std", "builtin" };
+const device_leaf_modules = [_][]const u8{ "std", "builtin", "root" };
 
 const allowed_source_tier1 = [_][]const u8{
     "src/exl3/kernels_source_f16.zig",
@@ -174,9 +175,15 @@ fn violationFor(arena: std.mem.Allocator, role: Role, dir: []const u8, target: [
         "";
 
     switch (role) {
-        .source_f16, .device_leaf => {
+        .source_f16 => {
             if (is_zig or !contains(&std_only_modules, target)) {
                 return "EXL3 Tier-0 leaf must stay pure std-only (zero .zig, mlx_host, expert_exl3, or arch imports)";
+            }
+            return null;
+        },
+        .device_leaf => {
+            if (is_zig or !contains(&device_leaf_modules, target)) {
+                return "device.zig leaf must stay pure std/builtin/root-only (zero .zig, mlx_host, expert_exl3, or arch imports)";
             }
             return null;
         },

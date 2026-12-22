@@ -1,4 +1,5 @@
 const std = @import("std");
+const shared_cell = @import("shared_cell.zig");
 const expert_stream_mod = @import("expert_stream.zig");
 const imatrix_capture = @import("imatrix.zig");
 const fp8_block = @import("fp8_block.zig");
@@ -16,7 +17,6 @@ const model_handle = @import("model_handle.zig");
 pub const CaptureLayers = model_handle.CaptureLayers;
 pub const ForwardCtx = model_handle.ForwardCtx;
 const mlx_util = @import("mlx_util.zig");
-pub const slidingDecodeMask = mlx_util.slidingDecodeMask;
 pub const ssm_cache = @import("ssm_cache.zig");
 const prefix_arch = @import("arch/prefix.zig");
 const nax_gate = @import("nax_gate.zig");
@@ -32,7 +32,7 @@ const Linear = linear_mod.Linear;
 const forward_diag = @import("forward_diag.zig");
 const arch_life = @import("arch/handle.zig");
 const arch_host = @import("arch/host.zig");
-const arch_registry = @import("arch/registry.zig");
+const arch_meta = @import("arch/meta.zig");
 const arch_state_mod = @import("arch/handle.zig");
 pub const DenseKVView = kv_cache.DenseKVView;
 pub const KVCache = kv_cache.KVCache;
@@ -93,10 +93,10 @@ pub const capBufAppend = prefix_arch.aux.capBufAppend;
 pub const capturePrefillHidden = ssm_cache.capturePrefillHidden;
 pub const capturePrefillHiddenLast = ssm_cache.capturePrefillHiddenLast;
 pub fn captureSsmCheckpoint(allocator: std.mem.Allocator, ssm_entries: []const SSMCacheEntry, pos: usize, s: mlx.mlx_stream) !SSMCheckpoint {
-    return ssm_cache.captureSsmCheckpointWith(allocator, ssm_entries, pos, s, prefix_arch.aux.ssm_hooks);
+    return ssm_cache.captureSsmCheckpointWith(allocator, ssm_entries, pos, s, prefix_arch.aux.ssmHooks());
 }
 pub fn handOverSsmCheckpoint(allocator: std.mem.Allocator, ssm_entries: []SSMCacheEntry, pos: usize, s: mlx.mlx_stream) !SSMCheckpoint {
-    return ssm_cache.handOverSsmCheckpointWith(allocator, ssm_entries, pos, s, prefix_arch.aux.ssm_hooks);
+    return ssm_cache.handOverSsmCheckpointWith(allocator, ssm_entries, pos, s, prefix_arch.aux.ssmHooks());
 }
 pub const attn256Base16Aligned = attn_kernels.attn256Base16Aligned;
 pub const bf16Scalar = mlx_util.bf16Scalar;
@@ -114,7 +114,6 @@ pub const fused256Enabled = attn_kernels.fused256Enabled;
 const floatDtypeTable = layer_weights.floatDtypeTable;
 pub const fusedSdpaPrefill = attn_kernels.fusedSdpaPrefill;
 pub const fusedSdpaPrefillImpl = attn_kernels.fusedSdpaPrefillImpl;
-pub const fusedSdpaPrefillKv = attn_kernels.fusedSdpaPrefillKv;
 pub const gatherQmvGateUp = moe_gqmv.gatherQmvGateUp;
 pub const gatherExpertMm = moe_stream_compute.gatherExpertMm;
 const getNamedWeight = layer_weights.getNamedWeight;
@@ -135,7 +134,6 @@ pub const mtpCoarsePairs = verify_moe.mtpCoarsePairs;
 pub const prefillDqGemmEnabled = verify_moe.prefillDqGemmEnabled;
 pub const qmatmulBits = verify_moe.qmatmulBits;
 pub const moeRouterFusedEnabled = moe_router.moeRouterFusedEnabled;
-pub const moeRouterTopK = moe_router.moeRouterTopK;
 pub const moeDecodeDispatchArm = moe_gqmv.moeDecodeDispatchArm;
 pub const msvQmvRows = moe_gqmv.msvQmvRows;
 pub const moeDumpBeginForward = forward_diag.moeDumpBeginForward;
@@ -149,7 +147,7 @@ pub const qsaProbeLcgBf16 = nax_gate.qsaProbeLcgBf16;
 pub const qsaProbeMaxAbsDiff = nax_gate.qsaProbeMaxAbsDiff;
 pub const resetKVEntry = kv_cache.resetKVEntry;
 pub fn restoreSsmCheckpoint(ssm_entries: []SSMCacheEntry, cp: *const SSMCheckpoint, s: mlx.mlx_stream) !void {
-    return ssm_cache.restoreSsmCheckpointWith(ssm_entries, cp, s, prefix_arch.aux.ssm_hooks);
+    return ssm_cache.restoreSsmCheckpointWith(ssm_entries, cp, s, prefix_arch.aux.ssmHooks());
 }
 pub const seedCapBuf = prefix_arch.aux.seedCapBuf;
 pub const shareSsmCheckpoint = ssm_cache.shareSsmCheckpoint;
@@ -157,14 +155,13 @@ pub const sliceAttentionSeq = mlx_util.sliceAttentionSeq;
 pub const scalarOf = mlx_util.scalarOf;
 pub const slidingTailSpan = kv_cache.slidingTailSpan;
 pub const slidingViewFor = kv_cache.slidingViewFor;
-pub const slidingPrefillAttn = attn_kernels.slidingPrefillAttn;
 pub const slidingPrefillFused = attn_kernels.slidingPrefillFused;
 pub const spanPreservingDropIndex = ssm_cache.spanPreservingDropIndex;
 pub const splitSpecCaptures = ssm_cache.splitSpecCaptures;
 pub const ssmCheckpointBytes = ssm_cache.ssmCheckpointBytes;
 pub const ssmCheckpointDropIndex = ssm_cache.ssmCheckpointDropIndex;
 pub fn ssmEntryBytes(e: *const SSMCacheEntry) u64 {
-    return ssm_cache.ssmEntryBytesWith(e, prefix_arch.aux.ssm_hooks);
+    return ssm_cache.ssmEntryBytesWith(e, prefix_arch.aux.ssmHooks());
 }
 pub const ssmEvalHandles = ssm_cache.ssmEvalHandles;
 pub const ssmFreeMergedLayer = ssm_cache.ssmFreeMergedLayer;
@@ -174,14 +171,14 @@ pub const ssmHasSpecCapture = ssm_cache.ssmHasSpecCapture;
 pub const ssmLiveAux = ssm_cache.ssmLiveAux;
 pub const ssmMaterializeLive = ssm_cache.ssmMaterializeLive;
 pub fn ssmRestore(dst: *SSMCacheEntry, snap: *const SSMCacheEntrySnapshot, s: mlx.mlx_stream) !void {
-    return ssm_cache.ssmRestoreWith(dst, snap, s, prefix_arch.aux.ssm_hooks);
+    return ssm_cache.ssmRestoreWith(dst, snap, s, prefix_arch.aux.ssmHooks());
 }
 pub fn ssmRollbackFromCapture(entry: *SSMCacheEntry, accepted: u32, verify_len: u32, s: mlx.mlx_stream) !void {
-    return ssm_cache.ssmRollbackFromCaptureWith(entry, accepted, verify_len, s, prefix_arch.aux.ssm_hooks);
+    return ssm_cache.ssmRollbackFromCaptureWith(entry, accepted, verify_len, s, prefix_arch.aux.ssmHooks());
 }
 pub const ssmRowView = ssm_cache.ssmRowView;
 pub fn ssmSnapshot(src: *const SSMCacheEntry, s: mlx.mlx_stream) SSMCacheEntrySnapshot {
-    return ssm_cache.ssmSnapshotWith(src, s, prefix_arch.aux.ssm_hooks);
+    return ssm_cache.ssmSnapshotWith(src, s, prefix_arch.aux.ssmHooks());
 }
 pub const ssmSnapshotDeinit = ssm_cache.ssmSnapshotDeinit;
 pub const ssmUnbindAll = ssm_cache.ssmUnbindAll;
@@ -213,34 +210,19 @@ pub const Weights = model_weights.Weights;
 
 /// The trunk's scalar constants, made together: a refused one frees those made before it.
 pub const ScalarConsts = struct {
-    gelu_coeff: ?mlx.mlx_array = null,
-    gelu_inner: ?mlx.mlx_array = null,
-    three: ?mlx.mlx_array = null,
-    neg_one: ?mlx.mlx_array = null,
-    half: mlx.mlx_array = .{},
     one: mlx.mlx_array = .{},
     rms_eps_arr: mlx.mlx_array = .{},
 
-    pub fn make(s: mlx.mlx_stream, eps: f32, gelu: bool, silu: bool) !ScalarConsts {
+    pub fn make(s: mlx.mlx_stream, eps: f32) !ScalarConsts {
         var c: ScalarConsts = .{};
         errdefer c.free();
-        if (gelu) {
-            c.gelu_coeff = try bf16Scalar(0.7978845608028654, s);
-            c.gelu_inner = try bf16Scalar(0.044715, s);
-            c.three = try bf16Scalar(3.0, s);
-        }
-        if (silu) c.neg_one = try bf16Scalar(-1.0, s);
-        c.half = try bf16Scalar(0.5, s);
         c.one = try bf16Scalar(1.0, s);
         c.rms_eps_arr = try mlx_util.f32Scalar(eps);
         return c;
     }
 
     pub fn free(c: *const ScalarConsts) void {
-        inline for (.{ c.gelu_coeff, c.gelu_inner, c.three, c.neg_one }) |o| if (o) |a| {
-            _ = mlx.mlx_array_free(a);
-        };
-        inline for (.{ c.half, c.one, c.rms_eps_arr }) |a| if (a.ctx != null) {
+        inline for (.{ c.one, c.rms_eps_arr }) |a| if (a.ctx != null) {
             _ = mlx.mlx_array_free(a);
         };
     }
@@ -259,23 +241,25 @@ pub var mtp_verify_expert_reduce_calls: u64 = 0;
 pub var mtp_verify_expert_pairs_calls: u64 = 0;
 pub var mtp_verify_expert_rows_calls: u64 = 0;
 pub var mtp_verify_kernel_calls: [3]u64 = @splat(0);
-pub var linear_tap: ?LinearTap = null;
+pub const SharedState = struct {
+    linear_tap: ?LinearTap = null,
+    mtp_head_kv_quant_flag: bool = false,
+};
+pub const state_cell = shared_cell.Shared(SharedState, "trunk_state", .{});
+pub inline fn shared() *SharedState {
+    return state_cell.get();
+}
 pub const LinearTap = trunk_kernels.LinearTap;
 const QkAngleSlot = trunk_kernels.QkAngleSlot;
 
 pub const TrunkConsts = struct {
     mask_zero: ?mlx.mlx_array = null,
     mask_neg_inf: ?mlx.mlx_array = null,
-    /// 1/sqrt(2) in bf16, f16 and f32.
-    inv_sqrt2: [3]?mlx.mlx_array = @splat(null),
     /// The non-YaRN rope spectra by (dims, theta).
     rope_inv: [4]?struct { dims: c_int, theta: f32, arr: mlx.mlx_array } = @splat(null),
 
     fn deinit(self: *TrunkConsts) void {
         for ([_]?mlx.mlx_array{ self.mask_zero, self.mask_neg_inf }) |a| if (a) |arr| {
-            _ = mlx.mlx_array_free(arr);
-        };
-        for (self.inv_sqrt2) |a| if (a) |arr| {
             _ = mlx.mlx_array_free(arr);
         };
         for (self.rope_inv) |e| if (e) |entry| {
@@ -353,32 +337,6 @@ pub const fusedSwiGLU = trunk_kernels.fusedSwiGLU;
 pub const decodeProfReport = trunk_kernels.decodeProfReport;
 pub const initMoeLayers = trunk_moe.initMoeLayers;
 
-/// Compiled JIT closures (fuse ops into single kernels, matching mlx-lm's @mx.compile).
-pub const CompiledClosures = struct {
-    gelu: ?mlx.mlx_closure = null,
-    geglu: ?mlx.mlx_closure = null, // gelu(gate) * up → 1 kernel
-    moe_routing: ?mlx.mlx_closure = null, // negate→argpartition→slice→softmax→take→sum→expand→divide → 1 kernel
-
-    pub fn deinit(self: *CompiledClosures) void {
-        self.clear();
-    }
-
-    pub fn clear(self: *CompiledClosures) void {
-        if (self.gelu) |c| {
-            _ = mlx.mlx_closure_free(c);
-            self.gelu = null;
-        }
-        if (self.geglu) |c| {
-            _ = mlx.mlx_closure_free(c);
-            self.geglu = null;
-        }
-        if (self.moe_routing) |c| {
-            _ = mlx.mlx_closure_free(c);
-            self.moe_routing = null;
-        }
-    }
-};
-
 /// Persistence key of `round_cost` (empty = not persisted).
 pub const RoundCostKey = struct {
     buf: [64]u8 = undefined,
@@ -424,7 +382,7 @@ pub const LmHeadWeights = struct {
 /// Model-lifetime speculative-decoding cost tables, verify trace/laps, and depth cap.
 pub const SpecState = struct {
     /// Measured spec round-cost table (`round_cost.Table`): per draft
-    /// width, per KV bucket, fed by every MTP/DFlash round on this model and
+    /// width, per KV bucket, fed by every MTP / drafter round on this model and
     /// read by the EV plan in place of the fitted surface once a bucket has
     /// two measured widths. Lives on the model, not the request — a request
     /// spans only its own max_tokens. Inference thread only.
@@ -452,7 +410,7 @@ pub const SpecState = struct {
 
 pub const Trunk = struct {
     /// The arch this model was loaded as, stamped once by `life.init`; every dispatch reads it.
-    arch: arch_registry.Tag = undefined,
+    arch: arch_meta.Tag = undefined,
     /// The arch's own model-lifetime state (`arch/arch_state.zig`): a field per enabled arch.
     arch_state: arch_state_mod.State = .{},
     /// The seal its Cooler build lifted (`arch_cooler.LoadScope.build`): its warm's end takes it (`warmEnded`), and a
@@ -519,9 +477,6 @@ pub const Trunk = struct {
     // Shape: [B, num_image_tokens, hidden_size]. Spliced at image_token_id positions.
     vision_embeddings: ?mlx.mlx_array = null,
 
-    // Compiled closures (fuse ops into single kernels, matching mlx-lm's @mx.compile)
-    closures: CompiledClosures = .{},
-
     /// PLD spec-decode: mirrors `ForwardCtx.capture_ssm_seq` for the current
     /// forward so `gatedDeltaNet`/`conv1dWithCache` (which don't take the ctx)
     /// can capture per-position state. Set+reset only inside `forwardMoeWith`.
@@ -554,9 +509,8 @@ pub const Trunk = struct {
     pub const warmup = model_handle.warmup;
 
     pub fn init(io: std.Io, allocator: std.mem.Allocator, config: ModelConfig, weights: *Weights) !Trunk {
-        // The thread's default GPU stream, not a dedicated one: mlx streams are thread-local.
-        const s = arch_life.ownStream(&config) orelse mlx.gpuStream();
-        fp8_block.tile_nax = verifyQmmNaxAvailable();
+        const s = mlx.engine.stream();
+        fp8_block.shared().tile_nax = verifyQmmNaxAvailable();
         return arch_life.init(io, allocator, config, weights, s);
     }
 
@@ -564,7 +518,7 @@ pub const Trunk = struct {
     /// their own kernels: zero GPU scalar allocations and no `TrunkCells`. Delegates to `arch/host.zig`.
     pub const initHost = arch_host.initHost;
 
-    /// The generic MoE trunk's construction, which qwen4 and mimo2 share.
+    /// The generic MoE trunk's construction.
     pub fn initTrunk(io: std.Io, allocator: std.mem.Allocator, config_in: ModelConfig, weights: *Weights, s: mlx.mlx_stream) !Trunk {
         var config = config_in;
         const prefix = config.weight_prefix;
@@ -689,10 +643,8 @@ pub const Trunk = struct {
         errdefer cache.deinit();
         if (config.swaRingTokens() > 0) cache.setSwaRing(config.sliding_window);
 
-        const need_gelu = config.hidden_act == .gelu_approx;
-        const need_silu = config.hidden_act == .silu;
         // Made before the weights and state: nothing after them can fail, so a refused one leaves nothing.
-        const consts = try ScalarConsts.make(s, config.rms_norm_eps, need_gelu, need_silu);
+        const consts = try ScalarConsts.make(s, config.rms_norm_eps);
         errdefer consts.free();
 
         const loaded = try initMoeLayers(allocator, config, weights, &name_buf, s);
@@ -881,11 +833,11 @@ pub const Trunk = struct {
         };
     }
 
-    fn dimHint(v: u32) ?u32 {
+    pub fn dimHint(v: u32) ?u32 {
         return if (v > 0) v else null;
     }
 
-    fn recordAffineLinear(config: *ModelConfig, lin: *const Linear, in_hint: ?u32) !void {
+    pub fn recordAffineLinear(config: *ModelConfig, lin: *const Linear, in_hint: ?u32) !void {
         const info = lin.affinePrefillInfo(config, in_hint);
         if (info.shared_int8_eligible) {
             config.affine_prefill.has_int8_dense = true;
@@ -933,7 +885,7 @@ pub const Trunk = struct {
         }
     }
 
-    fn scanHcLinears(config: *ModelConfig, hc: *const layer_weights.HcWeights) !void {
+    pub fn scanHcLinears(config: *ModelConfig, hc: *const layer_weights.HcWeights) !void {
         const hc_in: ?u32 = if (config.hc_count > 0 and config.hidden_size > 0) config.hc_count *| config.hidden_size else null;
         const down_sh = mlx.getShape(hc.down_w);
         const up_in: ?u32 = if (down_sh.len >= 2 and down_sh[0] > 0) std.math.cast(u32, down_sh[0]) else null;
@@ -942,7 +894,7 @@ pub const Trunk = struct {
         try recordAffineLinear(config, &hc.inject, hc_in);
     }
 
-    fn scanLayerLinears(config: *ModelConfig, lw: *const layer_weights.MoeLayerWeights, layer_idx: u32) !void {
+    pub fn scanLayerLinears(config: *ModelConfig, lw: *const layer_weights.MoeLayerWeights, layer_idx: u32) !void {
         const hidden = dimHint(config.hidden_size);
         if (lw.hc_attn) |*hc| try scanHcLinears(config, hc);
         if (lw.hc_mlp) |*hc| try scanHcLinears(config, hc);
@@ -952,10 +904,7 @@ pub const Trunk = struct {
         }
         switch (lw.attn) {
             .full => |*fa| {
-                const o_width: u32 = if (config.isMla() and config.mla_v_head_dim > 0)
-                    config.num_attention_heads *| config.mla_v_head_dim
-                else
-                    config.layerNumHeads(layer_idx) *| config.layerVHeadDim(layer_idx);
+                const o_width: u32 = config.layerNumHeads(layer_idx) *| config.layerVHeadDim(layer_idx);
                 try recordAffineLinear(config, &fa.q, hidden);
                 try recordAffineLinear(config, &fa.k, hidden);
                 try recordAffineLinear(config, &fa.v, hidden);
@@ -1011,22 +960,7 @@ pub const Trunk = struct {
         for (moe_layers, 0..) |*lw, i| {
             try scanLayerLinears(config, lw, @intCast(i));
         }
-        if (comptime @hasField(arch_state_mod.State, "qwen4")) {
-            const q4 = &state.qwen4;
-            if (comptime @TypeOf(q4.*) != void) {
-                if (@hasField(@TypeOf(q4.*), "mixer")) {
-                    if (q4.mixer) |*mx| try scanHcLinears(config, mx);
-                }
-                if (@hasField(@TypeOf(q4.*), "mtp")) {
-                    if (q4.mtp) |*mtp| {
-                        try recordAffineLinear(config, &mtp.fc_emb, hidden);
-                        try recordAffineLinear(config, &mtp.fc_hid, hidden);
-                        try scanHcLinears(config, &mtp.mixer);
-                        try scanLayerLinears(config, &mtp.layer, config.num_hidden_layers);
-                    }
-                }
-            }
-        }
+        try arch_state_mod.scanAffinePrefill(state, config);
     }
 
     /// The arch-neutral part of `resetCache`: KV cache and SSM entries back to empty.
@@ -1081,7 +1015,6 @@ pub const Trunk = struct {
         self.flushImatrix(); // `/v1/unload-model` reaches here on the inference thread
         self.releaseCells();
         self.releaseJoinedVerifyLogits();
-        self.closures.deinit();
         self.yarn.deinit(self.allocator);
         if (self.suppress_mask) |m| _ = mlx.mlx_array_free(m);
         self.cache.deinit();
@@ -1119,8 +1052,6 @@ pub const Trunk = struct {
     }
 
     pub const ExpertStreamParts = arch_host.ExpertStreamParts;
-    pub const ExpertEngineOpts = arch_host.ExpertEngineOpts;
-    pub const newExpertEngine = arch_host.newExpertEngine;
     pub const newExpertEngineWithOptions = arch_host.newExpertEngineWithOptions;
     pub const initExpertStream = arch_host.initExpertStream;
     pub const initExpertStreamWithOptions = arch_host.initExpertStreamWithOptions;
@@ -1129,10 +1060,10 @@ pub const Trunk = struct {
     /// stays dense bf16 (the head is a lossy draft and short prompts dequantize under the
     /// fused-kernel floor). Set once at parse; the override is a test seam.
     pub var mtp_head_kv_quant_override: ?bool = null;
-    pub var mtp_head_kv_quant_flag: bool = false;
+    pub inline fn mtpHeadKvQuantFlag() *bool {
+        return &shared().mtp_head_kv_quant_flag;
+    }
     // ── Forward ops delegations (trunk_ops.zig) ──
-    pub const compileGelu = trunk_ops.compileGelu;
-    pub const compileGeglu = trunk_ops.compileGeglu;
     pub const linearCtx = trunk_ops.linearCtx;
     pub const qmatmul = trunk_ops.qmatmul;
     pub const qmatmulJoinedTrellis = trunk_ops.qmatmulJoinedTrellis;
@@ -1156,7 +1087,6 @@ pub const Trunk = struct {
     pub const prefillEvalCadenceApplies = trunk_ops.prefillEvalCadenceApplies;
     pub const evalCadencePoint = trunk_ops.evalCadencePoint;
     pub const decodeAsyncLadderStride = trunk_ops.decodeAsyncLadderStride;
-    pub const ladderStep = trunk_ops.ladderStep;
     pub const ladderStepMulti = trunk_ops.ladderStepMulti;
     pub const prefillEvalCadence = trunk_ops.prefillEvalCadence;
     pub const prefillEvalCadenceMaxKv = trunk_ops.prefillEvalCadenceMaxKv;
@@ -1193,10 +1123,7 @@ pub const Trunk = struct {
     pub const denseMLP = trunk_ops.denseMLP;
     pub const stackedPair = trunk_ops.stackedPair;
     pub const GdnProj = trunk_ops.GdnProj;
-    pub const createSlidingWindowDecodeMask = trunk_ops.createSlidingWindowDecodeMask;
-    pub const createSlidingWindowMask = trunk_ops.createSlidingWindowMask;
     // ── MoE delegations (trunk_moe.zig) ──
-    pub const compileMoeRouting = trunk_moe.compileMoeRouting;
     pub const MoeRouting = trunk_moe.MoeRouting;
     pub const moeRoutingUncompiled = trunk_moe.moeRoutingUncompiled;
     pub const moeSharedDown = trunk_moe.moeSharedDown;
@@ -1204,7 +1131,6 @@ pub const Trunk = struct {
     pub const moeSharedGateLogit = trunk_moe.moeSharedGateLogit;
     pub const moeVerifyRows = trunk_moe.moeVerifyRows;
     pub const moeMLP = trunk_moe.moeMLP;
-    pub const moeMLPStreamed = trunk_moe.moeMLPStreamed;
     pub const StreamMoe = trunk_moe.StreamMoe;
     pub const finishStreamedMoe = trunk_moe.finishStreamedMoe;
     pub const moeMLP2 = trunk_moe.moeMLP2;

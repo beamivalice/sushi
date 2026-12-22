@@ -4,85 +4,68 @@
 //! way toward the one that maps the drifted inputs onto the outputs the BF16 model computes.
 const std = @import("std");
 const quantize = @import("quantize.zig");
+const types = @import("types.zig");
 
-pub const alpha: f64 = 0.2;
-pub const damp: f64 = 0.01;
-/// At or below this many routed rows an expert keeps W: its X~'X~ is too noisy for M.
-pub const thin_rows: u64 = 2560;
-
-/// Full compensation from four times the input width (never below `thin_rows`), none at or below `thin_rows`,
-/// linear in between.
-pub fn alphaForRows(rows: u64, n_in: usize) f64 {
-    const full: u64 = @max(4 * @as(u64, n_in), thin_rows);
-    if (rows <= thin_rows) return 0;
-    if (rows >= full) return alpha;
-    return alpha * @as(f64, @floatFromInt(rows - thin_rows)) / @as(f64, @floatFromInt(full - thin_rows));
-}
+pub const Error = types.target.Error;
+pub const alpha = types.target.alpha;
+pub const damp = types.target.damp;
+pub const thin_rows = types.target.thin_rows;
+pub const alphaForRows = types.target.alphaForRows;
+pub const Factor = types.target.Factor;
 
 /// Replaces `w` ([n, k] row-major, the public weight or several sharing one input side by side) with its target.
 /// `h` is X~'X~ ([n, n]) and `cw` is X~'X W ([n, k]); both are sums over the same rows, so their scale cancels.
-pub fn compensate(allocator: std.mem.Allocator, w: []f32, h: []const f32, cw: []const f32, n: usize, k: usize, a: f64) !void {
+pub fn compensate(allocator: std.mem.Allocator, w: []f32, h: []const f32, cw: []const f32, n: usize, k: usize, a: f64) Error!void {
     std.debug.assert(w.len == n * k and h.len == n * n and cw.len == n * k);
     if (a == 0) return;
-    var f = try Factor.init(allocator, h, n);
+    var f = try factorInit(allocator, h, n);
     defer f.deinit(allocator);
-    try f.apply(allocator, w, cw, k, 0, k, a);
+    try factorApply(&f, allocator, w, cw, k, 0, k, a);
 }
 
-/// The Cholesky factor of X~'X~ + damp mean diag: L in the lower triangle and L' mirrored into the upper, so both
-/// solves walk contiguous rows. One factor serves any split of the right-hand sides.
-pub const Factor = struct {
-    m: []f64,
-    n: usize,
-
-    pub fn init(allocator: std.mem.Allocator, h: []const f32, n: usize) !Factor {
-        const m = try allocator.alloc(f64, n * n);
-        errdefer allocator.free(m);
-        var diag: f64 = 0;
-        for (0..n) |i| diag += h[i * n + i];
-        const ridge = damp * diag / @as(f64, @floatFromInt(n));
-        var wi: usize = 0;
-        while (wi + 8 <= m.len) : (wi += 8) {
-            const v: @Vector(8, f32) = h[wi..][0..8].*;
-            m[wi..][0..8].* = @as(@Vector(8, f64), @floatCast(v));
+pub fn factorInit(allocator: std.mem.Allocator, h: []const f32, n: usize) Error!Factor {
+    const m = try allocator.alloc(f64, n * n);
+    errdefer allocator.free(m);
+    var diag: f64 = 0;
+    for (0..n) |i| diag += h[i * n + i];
+    const ridge = damp * diag / @as(f64, @floatFromInt(n));
+    var wi: usize = 0;
+    while (wi + 8 <= m.len) : (wi += 8) {
+        const v: @Vector(8, f32) = h[wi..][0..8].*;
+        m[wi..][0..8].* = @as(@Vector(8, f64), @floatCast(v));
+    }
+    while (wi < m.len) : (wi += 1) m[wi] = h[wi];
+    for (0..n) |i| m[i * n + i] += ridge;
+    if (quantize.choleskyLower(m, n) != 0) return error.TargetNotPositiveDefinite;
+    const tile = 32;
+    var r0: usize = 0;
+    while (r0 < n) : (r0 += tile) {
+        var c0: usize = r0;
+        while (c0 < n) : (c0 += tile) {
+            for (r0..@min(r0 + tile, n)) |r| for (@max(c0, r + 1)..@min(c0 + tile, n)) |c| {
+                m[r * n + c] = m[c * n + r];
+            };
         }
-        while (wi < m.len) : (wi += 1) m[wi] = h[wi];
-        for (0..n) |i| m[i * n + i] += ridge;
-        if (quantize.choleskyLower(m, n) != 0) return error.TargetNotPositiveDefinite;
-        const tile = 32;
-        var r0: usize = 0;
-        while (r0 < n) : (r0 += tile) {
-            var c0: usize = r0;
-            while (c0 < n) : (c0 += tile) {
-                for (r0..@min(r0 + tile, n)) |r| for (@max(c0, r + 1)..@min(c0 + tile, n)) |c| {
-                    m[r * n + c] = m[c * n + r];
-                };
-            }
-        }
-        return .{ .m = m, .n = n };
     }
+    return .{ .m = m, .n = n };
+}
 
-    pub fn deinit(self: *Factor, allocator: std.mem.Allocator) void {
-        allocator.free(self.m);
-    }
-
-    /// Columns [c0, c1) of `w` ([n, k] row-major) become the target's, from the same columns of `cw`.
-    pub fn apply(self: *const Factor, allocator: std.mem.Allocator, w: []f32, cw: []const f32, k: usize, c0: usize, c1: usize, a: f64) !void {
-        const n = self.n;
-        const cols = c1 - c0;
-        const yt = try allocator.alloc(f64, cols * n);
-        defer allocator.free(yt);
-        for (0..n) |r| for (0..cols) |c| {
-            yt[c * n + r] = cw[r * k + c0 + c];
-        };
-        solve(self.m, yt, n, cols, false);
-        solve(self.m, yt, n, cols, true);
-        for (0..n) |r| for (0..cols) |c| {
-            const w64: f64 = w[r * k + c0 + c];
-            w[r * k + c0 + c] = @floatCast(w64 + a * (yt[c * n + r] - w64));
-        };
-    }
-};
+/// Columns [c0, c1) of `w` ([n, k] row-major) become the target's, from the same columns of `cw`.
+pub fn factorApply(self: *const Factor, allocator: std.mem.Allocator, w: []f32, cw: []const f32, k: usize, c0: usize, c1: usize, a: f64) Error!void {
+    const n = self.n;
+    const cols = c1 - c0;
+    const yt = try allocator.alloc(f64, cols * n);
+    defer allocator.free(yt);
+    for (0..n) |r| for (0..cols) |c| {
+        yt[c * n + r] = cw[r * k + c0 + c];
+    };
+    solve(self.m, yt, n, cols, false);
+    solve(self.m, yt, n, cols, true);
+    for (0..n) |r| for (0..cols) |c| {
+        const w64: f64 = w[r * k + c0 + c];
+        w[r * k + c0 + c] = @floatCast(w64 + a * (yt[c * n + r] - w64));
+    };
+}
 
 const Lanes = @Vector(4, f64);
 const blk = 64;
@@ -269,10 +252,10 @@ test "target: a factor applied in column chunks gives the bytes of one whole sol
     var whole = w;
     try compensate(t.allocator, &whole, &h, &cw, n, k, alpha);
     var parts = w;
-    var f = try Factor.init(t.allocator, &h, n);
+    var f = try factorInit(t.allocator, &h, n);
     defer f.deinit(t.allocator);
-    try f.apply(t.allocator, &parts, &cw, k, 0, 3, alpha);
-    try f.apply(t.allocator, &parts, &cw, k, 3, k, alpha);
+    try factorApply(&f, t.allocator, &parts, &cw, k, 0, 3, alpha);
+    try factorApply(&f, t.allocator, &parts, &cw, k, 3, k, alpha);
     try t.expectEqualSlices(f32, &whole, &parts);
 }
 

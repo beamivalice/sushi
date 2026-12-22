@@ -2,6 +2,7 @@
 //! dense tensors, stacking, the head, and each layer against its dense twin (the bank decoded on the host).
 const std = @import("std");
 const qwen4_gdn = @import("qwen4_gdn.zig");
+const qwen4_state = @import("qwen4_state.zig");
 const mlx = @import("../mlx.zig");
 const trunk_mod = @import("../trunk.zig");
 const trunk_stq = @import("../trunk_stq.zig");
@@ -171,7 +172,7 @@ fn writeBankShard(dir: std.Io.Dir, bank: *const trunk_stq.TestBank) !void {
 }
 
 test "trunk STQ: the 1-D F16 scales of a bank survive the safetensors loader as F16 while a norm still narrows" {
-    const cpu = mlx.mlx_default_cpu_stream_new();
+    const cpu = mlx.engine.stream();
     defer _ = mlx.mlx_stream_free(cpu);
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
@@ -538,7 +539,7 @@ fn gdnTwinCase(stacked: bool) !void {
     defer cache.deinit();
     cache.bound(test_request_end);
     var xfm = bareTransformer(s, cache);
-    defer inline for (.{ &xfm.arch_state.qwen4.gdn_q_scale, &xfm.arch_state.qwen4.gdn_k_scale, &xfm.arch_state.qwen4.gdn_eps }) |p| {
+    defer inline for (.{ &qwen4_state.of(&xfm).gdn_q_scale, &qwen4_state.of(&xfm).gdn_k_scale, &qwen4_state.of(&xfm).gdn_eps }) |p| {
         if (p.*) |arr| _ = mlx.mlx_array_free(arr);
     };
     const dec = expert_exl3.Decode.tabled(.spec1, .w15);
@@ -715,14 +716,14 @@ test "trunk: loading and unloading a second trunk leaves the first's cached cons
     defer a.releaseCells();
     try b.attachCells();
 
-    const before = try a.createSlidingWindowMask(6, 6, 3);
+    const before = try a.buildBatchedDecodeMask(&.{ 3, 2 }, 6, 1);
     defer _ = mlx.mlx_array_free(before);
     try testing.expect(a.cells.consts.?.mask_zero != null);
-    const theirs = try b.createSlidingWindowMask(6, 6, 3);
+    const theirs = try b.buildBatchedDecodeMask(&.{ 3, 2 }, 6, 1);
     _ = mlx.mlx_array_free(theirs);
     b.releaseCells();
 
-    const after = try a.createSlidingWindowMask(6, 6, 3);
+    const after = try a.buildBatchedDecodeMask(&.{ 3, 2 }, 6, 1);
     defer _ = mlx.mlx_array_free(after);
     var same = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(same);
@@ -749,11 +750,8 @@ test "trunk STQ: a Qwen verify plans no more rows than the trellis trunk keeps a
     try testing.expectEqual(@as(u32, mtp_mod.MAX_DEPTH), mtp_policy.mtpVerifyDraftsMax(&affine));
 }
 
-test "trunk STQ: Linear.applyJoinedTrellis routes Cooler 17..32 rows via projectRowsI8 while keeping <=16 exact and legacy MLX untouched" {
+test "trunk STQ: Linear.applyJoinedTrellis routes Cooler 17..32 rows via projectRowsI8 while keeping <=16 exact" {
     try mlx.requireGpu();
-    const was = mlx.engine.enabled;
-    mlx.engine.enabled = true;
-    defer test_support.restoreEngine(was);
 
     const dec = expert_exl3.Decode.tabled(.spec1, .w15);
     var cfg = ModelConfig{ .model_type = "qwen4_exp", .trunk_quant = dec };
@@ -818,33 +816,14 @@ test "trunk STQ: Linear.applyJoinedTrellis routes Cooler 17..32 rows via project
             }
         }
     }
-
-    // 2. Legacy MLX stream: applyJoinedTrellis stays on exact apply() (never switches to Cooler INT8 path).
-    {
-        const s = mlx.gpuStream();
-        const tr = try bank.triple(s);
-        defer free(tr);
-        const lin = try Linear.bind(&cfg, tr.w, tr.s, tr.b);
-        const ctx: @import("../linear.zig").Ctx = .{ .s = s, .config = &cfg, .wide = true };
-        const x = try rand(rnd, &.{ 1, 24, @intCast(in_dim) }, 2.0, s);
-        defer _ = mlx.mlx_array_free(x);
-        const got = try lin.applyJoinedTrellis(ctx, x);
-        defer _ = mlx.mlx_array_free(got);
-        const want = try lin.apply(ctx, x);
-        defer _ = mlx.mlx_array_free(want);
-        try testing.expect(try relRms(s, got, want) == 0.0);
-    }
 }
 
-test "verify_moe: Cooler affine joined projections scale to 32 rows while legacy MLX stays capped at 16" {
+test "verify_moe: Cooler affine joined projections scale to 32 rows" {
     try mlx.requireGpu();
     const verify_moe = @import("../verify_moe.zig");
-    verify_moe.group_rows = 8;
-    defer verify_moe.group_rows = 1;
+    verify_moe.shared().group_rows = 8;
+    defer verify_moe.shared().group_rows = 1;
     if (!verify_moe.verifySharedHardware()) return error.SkipZigTest;
-    const was = mlx.engine.enabled;
-    mlx.engine.enabled = true;
-    defer test_support.restoreEngine(was);
 
     var prng = std.Random.DefaultPrng.init(0xAF32_0001);
     const rnd = prng.random();
@@ -894,34 +873,6 @@ test "verify_moe: Cooler affine joined projections scale to 32 rows while legacy
         defer _ = mlx.mlx_array_free(ver32);
         try testing.expect(try test_support.qsaArraysAllEqual(dec32, ver32, s));
     }
-
-    // 2. Legacy MLX stream: >16 decode rows and >24 shared verify rows stay declined.
-    {
-        const s = mlx.gpuStream();
-        const w_bf = try rand(rnd, &.{ n, k }, 0.25, s);
-        defer _ = mlx.mlx_array_free(w_bf);
-        var triple = mlx.mlx_vector_array_new();
-        defer _ = mlx.mlx_vector_array_free(triple);
-        try mlx.check(mlx.mlx_quantize(&triple, w_bf, mlx.mlx_optional_int.some(64), mlx.mlx_optional_int.some(8), "affine", .{}, s));
-        var w = mlx.mlx_array_new();
-        defer _ = mlx.mlx_array_free(w);
-        var sc = mlx.mlx_array_new();
-        defer _ = mlx.mlx_array_free(sc);
-        var bi = mlx.mlx_array_new();
-        defer _ = mlx.mlx_array_free(bi);
-        try mlx.check(mlx.mlx_vector_array_get(&w, triple, 0));
-        try mlx.check(mlx.mlx_vector_array_get(&sc, triple, 1));
-        try mlx.check(mlx.mlx_vector_array_get(&bi, triple, 2));
-
-        const widths24: [24]c_int = @splat(1);
-        const x24 = try rand(rnd, &.{ 1, 24, k }, 1.0, s);
-        defer _ = mlx.mlx_array_free(x24);
-        try testing.expect((try verify_moe.decodeRowsProjection(s, x24, w, sc, bi, &widths24)) == null);
-        const x32 = try rand(rnd, &.{ 1, 32, k }, 1.0, s);
-        defer _ = mlx.mlx_array_free(x32);
-        const v_widths = [_]c_int{ 4, 4, 4, 4, 4, 4, 4, 4 };
-        try testing.expect((try verify_moe.verifyJoinedProjection(s, x32, w, sc, bi, &v_widths, .shared)) == null);
-    }
 }
 
 /// A unit test's cache stands for one request whose end lies past every row the test writes: the +25% policy alone
@@ -932,9 +883,6 @@ test "Qwen fused QK256 and indexer Q retain 40 and 64 row configs across width c
     const attn = @import("qwen4_attn_kernels.zig");
     const select = @import("qwen4_qsa_select.zig");
     try mlx.requireGpu();
-    const was = mlx.engine.enabled;
-    mlx.engine.enabled = true;
-    defer test_support.restoreEngine(was);
     const s = mlx.engine.stream();
     const scope = mlx.engine.enter(s);
     defer scope.end();

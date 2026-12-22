@@ -1,6 +1,6 @@
 # Test suite
 
-A test earns its place by catching a failure nothing else catches, on code a served model reaches. Supported models are Flash-Next (`qwen4`), GLM (`glm5`), DeepSeek (`dsv41`), Hy4-Flash (`hy4flash`), and Mistral 5 (`mistral5`); Step-5 (`step5`) is registered as experimental/unshipped. MiMo (`mimo2`) still loads and keeps its tests, but is unsupported from 1.5.1 (no release gate). TDD order and change classes: [AGENTS.md](../AGENTS.md#testing--tdd-is-mandatory); script matrix: [tests/AGENTS.md](../tests/AGENTS.md).
+A test earns its place by catching a failure nothing else catches, on code a served model reaches. Supported models are Flash-Next (`qwen4`), DeepSeek (`dsv41`), and Mistral 5 (`mistral5`); Step-5 (`step5`) is registered as experimental/unshipped. TDD order and change classes: [AGENTS.md](../AGENTS.md#testing--tdd-is-mandatory); script matrix: [tests/AGENTS.md](../tests/AGENTS.md).
 
 ## What a test may be
 
@@ -46,12 +46,12 @@ Builds with `build_options.host_tier = true` (zero MLX linkage: live GPU reads i
 
 ### Full suite (`zig build test`)
 
-Runs `lint`, the 6 shared host binaries, the **14 MLX domain binaries** (`test_domains` in `build/test_plan.zig`), the **3 EXL3 binaries** (`exl3_test_bins`), `test-encoder` (defaults to `-Dencoder-no-mlx=true`; print-only tune microbenches in `src/bento/tune/tune_{m5_nax,nax,ops}.zig` are gated behind `SUSHI_RUN_TUNE_BENCH=1`), and `test-sushibar` (`src/sushibar_main.zig`, AppKit views, no MLX) — **87 run steps** in `zig-out/test-plan.json`:
+Runs `lint`, the 6 shared host binaries, the **11 domain binaries** (`test_domains` in `build/test_plan.zig`), the **3 EXL3 binaries** (`exl3_test_bins`), `test-encoder` (print-only tune microbenches in `src/bento/tune/tune_{m5_nax,nax,ops}.zig` are gated behind `SUSHI_RUN_TUNE_BENCH=1`), and `test-sushibar` (`src/sushibar_main.zig`, AppKit views) — **69 run steps** in `zig-out/test-plan.json`:
 
 | binary | root / scope | run steps (`SUSHI_TEST_SELECT` splits) |
 |---|---|---|
-| `test-cooler`, `test-cooler-requests` | `src/tests_cooler.zig`, `src/tests_cooler_requests.zig` (both selected by `-Dtest-step=test-cooler`) | `cooler-{pool,manifest,load-fault-mlx,load-fault-pool,load,prefill-bill}`, `cooler-{held-requests,held-restore,requests-fault-spec,requests-fault-rows,requests,restore}`, plus late `alone_tests` (`cooler-late-*`, `hy4-late-{bf16-served,stq-served,span-tail-warm}`, `step5-late-bf16-served`) |
-| `test-deepseek`, `test-qwen`, `test-glm`, `test-mimo`, `test-hy4`, `test-step5`, `test-mistral5` | `src/tests_<domain>.zig`, auto-scoped to their `src/<arch>/` when `-Darchs` is unset | `deepseek` (6 steps + 5 late), `qwen` (4 steps + 5 late), `glm` (`capture`, `attn`, `core`), `mimo` (1), `hy4` (`stq`, `plan`, `request`, `core` + 4 late), `step5` (`test-step5`, `test-step5-kv-offload`), `mistral5` (1) |
+| `test-cooler`, `test-cooler-requests` | `src/tests_cooler.zig`, `src/tests_cooler_requests.zig` (both selected by `-Dtest-step=test-cooler`) | `cooler-{pool,manifest,load-fault-pool,load,prefill-bill}`, `cooler-{held-requests,held-restore,requests-fault-spec,requests-fault-rows,requests,restore}`, plus late `alone_tests` (`cooler-late-*`, `step5-late-bf16-served`) |
+| `test-deepseek`, `test-qwen`, `test-step5`, `test-mistral5` | `src/tests_<domain>.zig`, auto-scoped to their `src/<arch>/` when `-Darchs` is unset | `deepseek` (6 steps + 5 late), `qwen` (4 steps + 5 late), `step5` (`test-step5`, `test-step5-kv-offload`), `mistral5` (1) |
 | `test-kernels` | `src/tests_kernels.zig` (`src/tensor/` and shared kernels) | `test-kernels-{stock,nax,core,affine-f16,affine-bf16,route}`, `test-kv-offload-gpu`, plus 3 `kernels-late-*` steps |
 | `test-generate`, `test-load`, `test-server`, `test-prefix-cache` | `src/tests_{generate,server,prefix_cache}.zig` and `src/tests.zig` (`load`) | 1 step each: scheduler/spec/caches/trunk, `src/arch/`+loader+live bills+Cooler side, HTTP/CLI/launch, prefix cache + CAS SSD |
 | `test-exl3-{experts,trunk,format}` | `exl3_test_bins` (`src/tests_exl3_host.zig`) | `experts` (`groups`, `groups-rows`, `kernels`, `kernels-nax`), `trunk` (`linear`, `trunk`, `trunk_gemm`), `format` (`root`, `policy`, `kernel_source`, `codebook_tables`, `side_cache`, `layout`, `pack`, `stq_bank`) |
@@ -72,7 +72,7 @@ Runs `lint`, the 6 shared host binaries, the **14 MLX domain binaries** (`test_d
 
 ### Cooler contract, late pipelines, held loads, and GPU rehearsal
 
-- **Cooler contract (`src/cooler_contract_test.zig`):** Aspect cells (`cooler_{load,load_fault,manifest,pool,prefill_bill,requests,requests_fault,held_requests,restore,held_restore,late}_test.zig`, `hy4flash/hy4_late_test.zig`, `step5/step5_late_test.zig`) run on every arch declaring `cooler_contract`: owned weights, zero MLX calls during requests/teardown, greedy/speculative exactness, `coolerRows`/`greedyRows`, fault sweeps (`firstAsks`, `past_fault`), and no late compiles. Use `Load.openLight` / `loadLight` (`test_skip_warm`) unless testing warms, manifests, pipelines, or grown pool buffers (`loadServed`). Scope cells by path diversity (`eachFixture`, `eachLayout`, `eachResidency`, `eachArch`, `eachTinyFixture`, `onTheCut`); narrow one run with `SUSHI_CONTRACT_FIXTURE=<ENV1,ENV2>`. Three legacy pool/restore regression cells in `cooler_pool_test.zig` (`headPrefillWithinStorage`, `oneTokenRequestHeld`) and `cooler_restore_test.zig` still exercise `cooler = false` on `QWEN4_STQ_TINY` until MLX removal.
+- **Cooler contract (`src/cooler_contract_test.zig`):** Aspect cells (`cooler_{load,load_fault,manifest,pool,prefill_bill,requests,requests_fault,held_requests,restore,held_restore,late}_test.zig`, `step5/step5_late_test.zig`) run on every arch declaring `cooler_contract`: owned weights, zero MLX calls during requests/teardown, greedy/speculative exactness, `coolerRows`/`greedyRows`, fault sweeps (`firstAsks`, `past_fault`), and no late compiles. Use `Load.openLight` / `loadLight` (`test_skip_warm`) unless testing warms, manifests, pipelines, or grown pool buffers (`loadServed`). Scope cells by path diversity (`eachFixture`, `eachLayout`, `eachResidency`, `eachArch`, `eachTinyFixture`, `onTheCut`); narrow one run with `SUSHI_CONTRACT_FIXTURE=<ENV1,ENV2>`.
 - **Late pipelines & bills:** Any pipeline compiled after a load's seal fails the test via `route.leftByTest` ([engine-own-forward](engine-own-forward.md#dry-makes)) unless light-loaded or explicitly exempted (`mlx.engine.allowLatePipelines(why)`). Bill tests pin probed arms (`qsaScoreFusedOffGuard` and kin).
 - **Held loads (`heldLoad`):** Request cells that do not test load/pool lifecycle live in `cooler_held_*_test.zig` and share per-step held loads checked by `sushi_after_each` and unloaded by `sushi_after_all`. Contract `prompt` builders must make no MLX op.
 - **Ledger loads:** Pool-cap cells skip static-bill loads via `requirePoolCap`; raw ops past seal take `test_support.openTurn`, warm steps take `warmBegins`, and a second load beside a ledger load is refused (`expectRefusedBesideLedger`).
@@ -83,13 +83,13 @@ Runs `lint`, the 6 shared host binaries, the **14 MLX domain binaries** (`test_d
 
 Tiny fixtures live under `${SUSHI_MODELS_DIR:-$HOME/.sushi/models}/tiny-models/` (`source tests/lib/fixture_envs.sh`; refuses legacy `test-fixtures/` naming the `mv`):
 
-- **Exported by `tests/lib/fixture_envs.sh`:** `QWEN4_STQ_TINY`, `QWEN4_BF16_TINY` (`qwen4-bf16-tiny-hd256`), `DSV41_STQ_TINY`, `DSV41_STQ_TINY_PM`, `DSV41_STQ_TINY_ADAPTIVE`, `DSV41_TINY` (`dsv41-dspark-tiny`), `DSV41_EPI_TINY`, `HY4_BF16_TINY`, `HY4_STQ_TINY`, `HY4_BF16_TINY_STQ` (`tests/dump_hy4_fixtures.py`; `test-hy4` and `hy4-late-*` set `MLX_ENABLE_TF32=0`), and `QWEN4_TEST_MODEL` (`qwen4-stq-cut`, `tests/qwen4/cut_qwen4_pack.py`). Conditionally exported when present on disk: `STEP5_BF16_TINY`, `STEP5_BF16_TINY_MTP`, `STEP5_BF16_TINY_STQ`, `STEP5_STQ_TINY` (`tests/dump_step5_fixtures.py`; `test-step5`, `cooler-late-step5`, and `step5-late-bf16-served` set `MLX_ENABLE_TF32=0`).
-- **Manual / real-pack envs:** `MISTRAL5_TINY` (`tests/dump_mistral5_tiny.py`, not set by `fixture_envs.sh`), `DSV41_INDEX_SCANS` (saved decode index scans), `MIMO_V2_MODEL`, `SUSHI_DSV41_REAL_PACK` (width probe, ~40 GB, GPU lock; knobs in [envvar](envvar.md)).
+- **Exported by `tests/lib/fixture_envs.sh`:** `QWEN4_STQ_TINY`, `QWEN4_BF16_TINY` (`qwen4-bf16-tiny-hd256`), `DSV41_STQ_TINY`, `DSV41_STQ_TINY_PM`, `DSV41_STQ_TINY_ADAPTIVE`, `DSV41_TINY` (`dsv41-dspark-tiny`), `DSV41_EPI_TINY`, and `QWEN4_TEST_MODEL` (`qwen4-stq-cut`, `tests/qwen4/cut_qwen4_pack.py`). Conditionally exported when present on disk: `STEP5_BF16_TINY`, `STEP5_BF16_TINY_MTP`, `STEP5_BF16_TINY_STQ`, `STEP5_STQ_TINY` (`tests/dump_step5_fixtures.py`; `test-step5`, `cooler-late-step5`, and `step5-late-bf16-served` set `MLX_ENABLE_TF32=0`).
+- **Manual / real-pack envs:** `MISTRAL5_TINY` (`tests/dump_mistral5_tiny.py`, not set by `fixture_envs.sh`), `DSV41_INDEX_SCANS` (saved decode index scans), `SUSHI_DSV41_REAL_PACK` (width probe, ~40 GB, GPU lock; knobs in [envvar](envvar.md)).
 - **Unscripted real-weight runs:**
   - Encoder capture: `SUSHI_ENCODER_REAL_MODEL=1 SUSHI_MODELS_DIR=<root> zig build test -Doptimize=ReleaseFast -Dmodel=enc`
   - Qwen real-pack MTP verify: `QWEN4_TEST_MODEL=<pack> zig build test -Doptimize=ReleaseFast -Dfixture-cut=true -Dmodel=qwen4` with `-Dtest-filter=` `qwen4 checkpoint affine8 and dense projections`, `qwen4 verify history row and cache identity`, `qwen4 MTP verify token values`, `qwen4 deferred PLE: the captured hidden`
   - Decoded trunk GEMM (GPU lock): `QWEN4_TEST_MODEL=<pack> zig build test -Doptimize=ReleaseFast -Dfixture-cut=true -Dtest-filter="trunk gemm: real pack trunk banks"`
-- **Model scopes (`-Dmodel=`):** `qwen4`, `mimo2`, `glm5`, `dsv41`, `hy4flash`, `step5`, `mistral5`, `exl3`, `enc`.
+- **Model scopes (`-Dmodel=`):** `qwen4`, `dsv41`, `step5`, `mistral5`, `exl3`, `enc`.
 
 ## Folder map and scope guards
 
@@ -101,27 +101,24 @@ A test's model is its folder. Snapshot from `python3 tests/suite_guards.py --map
 | `src/exl3/` | shared (the sushi_exl3 module) | 20 | 0 | 54 | 100 | 230 | 384 |
 | `src/bento/` | shared (the encoder, `-Dmodel=enc`) | 61 | 33 | 88 | 53 | 492 | 666 |
 | `src/dsv41/` | dsv41 | 52 | 173 | 313 | 204 | 262 | 952 |
-| `src/glm5/` | glm5 | 60 | 17 | 149 | 64 | 151 | 381 |
-| `src/hy4flash/` | hy4flash | 50 | 20 | 244 | 83 | 135 | 482 |
-| `src/mimo2/` | mimo2 | 20 | 5 | 19 | 24 | 90 | 138 |
 | `src/mistral5/` | mistral5 | 31 | 77 | 56 | 2 | 128 | 263 |
 | `src/qwen4/` | qwen4 | 50 | 128 | 284 | 133 | 365 | 910 |
 | `src/step5/` | step5 | 33 | 31 | 62 | 13 | 62 | 168 |
-| total | | 640 | 2354 | 1663 | 971 | 4776 | 9764 |
+| total | | 510 | 2312 | 1251 | 800 | 4400 | 8763 |
 
-- **Arch-test scope (`arch-test-scope`):** Enforced by `scripts/lint/arch_test_scope.zig` during `zig build lint` (verified by `tests/test_lint.sh`). Any test naming an arch (`qwen`, `mimo`, `glm`, `dsv41`/`deepseek`, `hy4`/`hy_v4`, `step5`/`step-5`/`step_5`, or any discovered `src/<arch>/`) must live in `src/<arch>/` or be allowlisted in `tests/guards/lint.allow` (`src/bento/` exempt).
+- **Arch-test scope (`arch-test-scope`):** Enforced by `scripts/lint/arch_test_scope.zig` during `zig build lint` (verified by `tests/test_lint.sh`). Any test naming an arch (`qwen`, `dsv41`/`deepseek`, `step5`/`step-5`/`step_5`, `mistral5`, or any discovered `src/<arch>/`) must live in `src/<arch>/` or be allowlisted in `tests/guards/lint.allow` (`src/bento/` exempt).
 - **Bento 5-layer DAG (`scripts/bento_dag.py --bento-dag`):** Statically checks `src/bento/{core,codecs,pipeline,arch,tune}/` for zero cycles (SCCs `> 1`), zero upward layer edges, zero cross-arch imports, and `tune_unit.zig` closure within `core/` + `tune/`.
 - **Shell guard (`tests/shell_guards.py`, tested by `tests/test_shell_guards.py`):** Refuses early-exit pipe readers (`grep -q`/`-m N`, `head`, `sed` `q`, `awk` `exit`) under `set -o pipefail` in `tests/` and `scripts/` (and `tests/lib/`) to avoid SIGPIPE 141 failures, and refuses shebang scripts not committed as `100755` (sourced files carry `# sushi-test: tier=lib`).
 - **Arch seam:** Enforced by the type system via `tests/test_arch_drop.sh` ([engine-arch-seam](engine-arch-seam.md)).
 
 ## Lint
 
-`zig build lint` runs `scripts/lint/main.zig` over every `.zig` file under `src/`, parsing each once with `std.zig.Ast` (no Sema) and running all **82** registered rules. Both `zig build test` and `zig build test-host` depend on it. Findings print as `file:line:col [rule] fn: message`.
+`zig build lint` runs `scripts/lint/main.zig` over every `.zig` file under `src/`, parsing each once with `std.zig.Ast` (no Sema) and running all **81** registered rules. Both `zig build test` and `zig build test-host` depend on it. Findings print as `file:line:col [rule] fn: message`.
 
 - **Allowlist:** `tests/guards/lint.allow` holds `<rule> <file>:<fn> <reason>` lines. Stale or reasonless entries fail `zig build lint`, so the list only shrinks.
 - **Rule families:**
-  - *Memory, lifetime & Zig safety:* `const-write`, `double-free`, `errdefer-handover`, `array-unowned-across-try`, `returned-handle-unguarded`, `owned-insert-arg`, `result-field-free`, `slice-after-clear`, `config-free-stale`, `min-narrowed-arith`, `undefined-nested-write`, `undefined-partial-pass`, `undefined-scheduler-slot`, `scheduler-hand-built`, `unused-import`, `std-xxhash3`, `cwd-make-dir`, `log-line-end`, `yield-wait-unbounded` ([engine-mlx-gotchas](engine-mlx-gotchas.md#zig)).
-  - *Engine, Cooler & MLX seam:* `mlx-extern` (only `src/mlx.zig`), `scope-state`, `engine-hold-end`, `engine-lifecycle`, `cooler-side-query`, `cooler-no-mlx-import`, `closure-compile-seam`, `random-draw-seam`, `pack-state-seam`, `refusing-eager`, `refusal-unnamed`, `unchecked-mlx-eval`, `caught-error-unsettled`, `in-place-write`, `cache-room`, `cache-gpu-stream`, `disk-read-stream`, `entry-checkout`, `promise-active` ([engine-memory-admission](engine-memory-admission.md#gpu-memory-readers)), `ceiling-raw-read`, `detached-global-read`, `host-maker-unchecked`, `device-probe` (only `src/device.zig`; [the device profile](engine-kernels.md#the-device-profile)), `shape-offset-write`, `folder-bytes-compare`.
+  - *Memory, lifetime & Zig safety:* `const-write`, `double-free`, `errdefer-handover`, `array-unowned-across-try`, `returned-handle-unguarded`, `owned-insert-arg`, `result-field-free`, `slice-after-clear`, `config-free-stale`, `min-narrowed-arith`, `undefined-nested-write`, `undefined-partial-pass`, `undefined-scheduler-slot`, `scheduler-hand-built`, `unused-import`, `std-xxhash3`, `cwd-make-dir`, `log-line-end`, `yield-wait-unbounded`.
+  - *Engine, Cooler & MLX seam:* `mlx-extern` (only `src/mlx.zig`), `scope-state`, `engine-hold-end`, `engine-lifecycle`, `cooler-no-mlx-import`, `closure-compile-seam`, `random-draw-seam`, `pack-state-seam`, `refusing-eager`, `refusal-unnamed`, `unchecked-mlx-eval`, `caught-error-unsettled`, `in-place-write`, `cache-room`, `cache-gpu-stream`, `disk-read-stream`, `entry-checkout`, `promise-active` ([engine-memory-admission](engine-memory-admission.md#gpu-memory-readers)), `ceiling-raw-read`, `detached-global-read`, `host-maker-unchecked`, `device-probe` (only `src/device.zig`; [the device profile](engine-kernels.md#the-device-profile)), `shape-offset-write`, `folder-bytes-compare`.
   - *Templates, UTF-8, JSON & HTTP:* `template-runtime-safety`, `template-superlinear-std`, `template-text-search`, `template-unchecked-utf8`, `utf8-decode-raw`, `json-unchecked-shape`, `tag-lead-named`, `reply-bypass`, `error-body-literal` (28 probes in `tests/guards/error_body_probes.txt`), `error-fallback`, `request-bool-read`, `response-store-field`, `usage-hand-built`, `conn-read-unbounded`.
   - *Module layer DAGs & arch seams:* `arch-model-leaf-import`, `bills-leaf-import`, `cache-cycle-layer`, `chat-parse-layer`, `cli-layer-import`, `exl3-layer-import`, `expert-stream-leaf-import`, `generate-layer-import`, `kv-offload-leaf-import`, `memory-bill-arch-seam`, `model-layer-import`, `model-load-leaf-import`, `qwen4-forward-leaf-import`, `scheduler-leaf-import`, `server-ingress-layer`, `shared-arch-seam`, `spec-layer-import`, `tensor-leaf-import`, `text-layer-import`.
   - *Test & bench hygiene:* `arch-test-scope`, `arch-test-unlisted`, `test-unrooted`, `bench-no-tests`, `testing-expect-error` (use `src/test_expect.zig` to avoid `{any}` compile-RSS bloat).
@@ -138,7 +135,7 @@ A test's model is its folder. Snapshot from `python3 tests/suite_guards.py --map
 ## Where a test lives
 
 - Beside the code it tests, at the bottom of that file; cross-module scenarios or capture tables use `<topic>_test.zig`. Test-only helpers never live outside `test` blocks in shared production files.
-- Arch tests live in `src/{qwen4,mimo2,glm5,dsv41,hy4flash,step5,mistral5}/` and are listed in that folder's `arch_tests.zig` (`pub const tests` or `host_tests`, never in a root file; lint `arch-test-unlisted`). Shared tests are imported from their domain root (`src/tests_<domain>.zig`, `src/tests.zig` for `load`, or `src/tests_host_{text,bills,core}.zig`; lint `test-unrooted`).
+- Arch tests live in `src/{qwen4,dsv41,step5,mistral5}/` and are listed in that folder's `arch_tests.zig` (`pub const tests` or `host_tests`, never in a root file; lint `arch-test-unlisted`). Shared tests are imported from their domain root (`src/tests_<domain>.zig`, `src/tests.zig` for `load`, or `src/tests_host_{text,bills,core}.zig`; lint `test-unrooted`).
 - `-Dmodel=<arch>` builds one arch's step plus shared steps; `-Dtest-step=<step>` (repeatable) runs only the named step/group/alias from `zig-out/test-plan.json` (unknown names fail configure).
 - **In-process server concurrency (`src/server_test.zig`):** Embedded client over socketpairs on each arch's servable tiny (`cooler_contract.serverDir`), poisoning allocator, `test_skip_warm`, skipped `unwire_wait_max_ms`. Wait on events (`PrefillHold`, state/connection hooks), never fixed sleeps. Declare needs via `Needs.{cold,tiny2,loads,decodes}`, wired limits via `setWiredFloor`, and streamed SSD budgets via `cooler_contract.server_ssd_budget_gb`. A failure with live connection threads (`ConnectionsOutliveShutdown`) prints and exits immediately without tearing down active threads.
 - Integration scripts in `tests/` cover only HTTP/process behaviour unit tests cannot reach.
@@ -157,7 +154,7 @@ A test's model is its folder. Snapshot from `python3 tests/suite_guards.py --map
 | change | runs before commit |
 |---|---|
 | host files only (chat, parsers, grammar, tokenizer, pure planners) | `zig build test-host` |
-| one arch's product code | `zig build test -Dmodel=<qwen4\|mimo2\|glm5\|dsv41\|hy4flash\|step5\|mistral5>` + touched live scripts (`tests/run.sh --tier live --model <arch> --only <glob>`) |
+| one arch's product code | `zig build test -Dmodel=<qwen4\|dsv41\|step5\|mistral5>` + touched live scripts (`tests/run.sh --tier live --model <arch> --only <glob>`) |
 | one arch's test files only | `zig build test -Dmodel=<arch> -Dtest-step=test-<step>` (`test-deepseek` for `dsv41`), plus `-Dtest-filter=` for one test |
 | `src/exl3` or `src/bento` only | `zig build test -Dmodel=exl3` or `-Dmodel=enc` |
 | broad shared area | `-Dmodel=` or `-Dtest-filter=` (stays parallel) |
@@ -169,32 +166,32 @@ A test's model is its folder. Snapshot from `python3 tests/suite_guards.py --map
 
 Compare full-suite test totals against the previous full run: an unexplained drop means tests were not built and blocks push.
 
-**The local gate (`tests/gate.sh`).** Usage: `tests/gate.sh [--test-budget-gib N] [--test-profile auto|80g|200g|32g|off] [--continue <prior-ref>] [<ref>]` (default `origin/main`). Refuses if the GPU lock is held, if `lib/mlx/.version` does not match `<ref>`'s submodule pins, or if `SUSHI_GATE_PYTHON` lacks PyYAML; scrubs inherited `SUSHI_TEST_*` envs (keeping `SUSHI_GATE_*`) and enforces `SUSHI_GATE_MIN_TESTS` (default `1000`). In a clean worktree at `~/.sushi/runs/gate/worktree` (sharing `~/.sushi/runs/gate/zig-cache`), under `taskpolicy -a`, it runs:
+**The local gate (`tests/gate.sh`).** Usage: `tests/gate.sh [--test-budget-gib N] [--test-profile auto|80g|200g|32g|off] [--continue <prior-ref>] [<ref>]` (default `origin/main`). Refuses if the GPU lock is held or if `SUSHI_GATE_PYTHON` lacks PyYAML; scrubs inherited `SUSHI_TEST_*` envs (keeping `SUSHI_GATE_*`) and enforces `SUSHI_GATE_MIN_TESTS` (default `1000`). In a clean worktree at `~/.sushi/runs/gate/worktree` (sharing `~/.sushi/runs/gate/zig-cache`), under `taskpolicy -a`, it runs:
 
 1. `tests/hermetic_guards.sh` in parallel (fails on any skip),
 2. `zig build install lint ubench test-build test-plan -Doptimize=ReleaseFast`,
 3. `zig build test -Doptimize=ReleaseFast --summary all` with `tests/lib/fixture_envs.sh`, `-Dtest-log`, `--maxrss` (default budget: 192 GiB on >= 256 GiB, 144 GiB on >= 192 GiB, 72 GiB on >= 96 GiB, 20 GiB + `-j8` on >= 32 GiB), `-Dtest-profile` (`>= 144` -> `200g`, `>= 64` -> `80g`, `< 64` -> `32g`), and `-Dfixture-cut=true` when `QWEN4_TEST_MODEL` is set.
 
-`tests/lib/test_log.py` streams results and prints the per-step table, 10 slowest tests, any `parts skipped` tests, and failure blocks. `--continue <prior-ref>` keys each step via `tests/lib/test_keys.py` (Mach-O code/data without UUID/signature/symtab, step env, `sushi.metallib` + `src/tensor/metallib/*.h`, OS/chip, `lib/mlx`, tracked fixtures under `src/**/fixtures/**`, `src/bento/calib/**`, `tests/fixtures/**`, and fixture dirs) and skips unchanged completed steps via `-Dtest-skip-step`; `version_options` is wired only into `sushi`, `test-host-core`, and `test-server`, keeping other test binaries reusable across version bumps. Green writes `~/.sushi/runs/gate/<sha>.json` (and `<sha>.logs/tests.tsv`, `step-keys.tsv`), which `./release.sh` requires for `origin/main` before dispatching `.github/workflows/release.yml` (which verifies the gated commit SHA, builds from pins, runs staged-MLX smoke and `tests/test_no_local_paths.sh`, signs, and packages; `--dry-run` needs no gate record).
+`tests/lib/test_log.py` streams results and prints the per-step table, 10 slowest tests, any `parts skipped` tests, and failure blocks. `--continue <prior-ref>` keys each step via `tests/lib/test_keys.py` (Mach-O code/data without UUID/signature/symtab, step env, `sushi.metallib` + `src/tensor/metallib/*.h`, OS/chip, tracked fixtures under `src/**/fixtures/**`, `src/bento/calib/**`, `tests/fixtures/**`, and fixture dirs) and skips unchanged completed steps via `-Dtest-skip-step`; `version_options` is wired only into `sushi`, `test-host-core`, and `test-server`, keeping other test binaries reusable across version bumps. Green writes `~/.sushi/runs/gate/<sha>.json` (and `<sha>.logs/tests.tsv`, `step-keys.tsv`), which `./release.sh` requires for `origin/main` before dispatching `.github/workflows/release.yml` (which verifies the gated commit SHA, builds from source, runs zero-MLX/NAX hygiene and `tests/test_no_local_paths.sh`, signs, and packages; `--dry-run` needs no gate record).
 
 ## Integration scripts
 
 Live scripts default to packs under `${SUSHI_MODELS_DIR:-$HOME/.sushi/models}`, skip loudly (exit 3) when missing, and must have a row in [tests/AGENTS.md](../tests/AGENTS.md).
 
-**Header.** Line after shebang (`#` for sh/py, `//` for cjs/mjs): `sushi-test: key=value ...` (optional second line: `needs=<cmd,...>`). Scope is the folder (`tests/qwen4`, `mimo2`, `glm5`, `dsv41`, `hy4`; root is shared).
+**Header.** Line after shebang (`#` for sh/py, `//` for cjs/mjs): `sushi-test: key=value ...` (optional second line: `needs=<cmd,...>`). Scope is the folder (`tests/qwen4`, `dsv41`; root is shared).
 
 | key | values |
 |---|---|
 | `tier` | `hermetic` (no binary), `host` (binary, no weights/lock), `pack` (weights; `run.sh` takes GPU lock), `live` (HTTP over pack); `bench`, `tool`, `lib` are never run |
 | `boot` | `live` only: `api`, `exact`, `ram`, `knobs` (shared boot); `own` (self-boot) |
-| `pack` | `own`/`pack`: `default`, `each`, model key/alias; attach (`api`/`exact`/`ram`) may name one pass (`qwen4\|glm5\|dsv41\|hy4\|mimo2`) for server-only properties (`tests/test_metrics.sh`, `tests/test_timings.sh`) |
+| `pack` | `own`/`pack`: `default`, `each`, model key/alias; attach (`api`/`exact`/`ram`) may name one pass (`qwen4\|dsv41`) for server-only properties (`tests/test_metrics.sh`, `tests/test_timings.sh`) |
 | `boots` | `own` only: scripted boot count |
 
 Exit codes: `0` pass, `1` fail, `3` SKIP (one line naming what is missing).
 
 **Boot helper (`tests/lib/boot.sh`, flags in `tests/lib/profiles.sh`, Python `tests/lib/sushi_test.py` and `tests/lib/sushi_boot.py`).** `sushi_boot <label> <pack> [flags]` takes the GPU lock, boots on a free port with private `HOME` and `SUSHI_PREFIX_CACHE_DIR` under `SUSHI_RUN_DIR`, and waits for `/health` + `Model ready`; `sushi_stop` stops by PID and writes `<label>.END` (set `SUSHI_EXPECT_GONE=1` before intentional stops). Attach scripts call `sushi_attach`, read `sushi_log_since` (or full `$SUSHI_LOG` for once-per-process lines), run client calls via `sushi_cli`, check capabilities with `sushi_require <mtp|vision|video|batching|stq|thinking|spec|ledger>`, and read static-bill KV scheme via `sushi_kv_scheme`. Override packs via `SUSHI_TEST_PACK_<MODEL>`; tune timeouts via `SUSHI_BOOT_TIMEOUT_S` and `SUSHI_STOP_WAIT_S`. Scripts invoking `--serve` without `tests/lib/boot.sh` must pass explicit `--port` and `--log-file off` (`tests/run.sh --check` refuses bare `--serve`).
 
-**Runner (`tests/run.sh`).** `tests/run.sh [--tier hermetic,host,pack,live|all] [--model qwen4|mimo2|glm5|dsv41|hy4|shared|all] [--only glob] [--list] [--check] [--no-matrix] [--keep-going] [--no-build] [--out dir]` (default: `--tier hermetic,host --model all`). Empty selections exit `2`; `--list` prints the plan; `--check` validates headers, matrix rows (`--no-matrix` waives), attach isolation, and `--port` usage. Live passes build `ReleaseFast`, hold the GPU lock per boot, reboot once on crash, halt on failure unless `--keep-going`, and write `summary.txt` + `END` in `--out` (default `~/.sushi/runs/tests-<ts>/`). Self-tested without a GPU by `tests/test_run.sh`.
+**Runner (`tests/run.sh`).** `tests/run.sh [--tier hermetic,host,pack,live|all] [--model qwen4|dsv41|shared|all] [--only glob] [--list] [--check] [--no-matrix] [--keep-going] [--no-build] [--out dir]` (default: `--tier hermetic,host --model all`). Empty selections exit `2`; `--list` prints the plan; `--check` validates headers, matrix rows (`--no-matrix` waives), attach isolation, and `--port` usage. Live passes build `ReleaseFast`, hold the GPU lock per boot, reboot once on crash, halt on failure unless `--keep-going`, and write `summary.txt` + `END` in `--out` (default `~/.sushi/runs/tests-<ts>/`). Self-tested without a GPU by `tests/test_run.sh`.
 
 ## Cutting a test
 

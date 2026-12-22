@@ -129,8 +129,8 @@ test "mistral5 Plan prices raw and converted lossless trunks with vision and MTP
             .moe_layer_count = config.num_moe_blocks,
             .first_k_dense_replace = 1,
             .last_moe_layer_excl = 2,
-            .mistral5 = config,
         };
+        Config.set(&mcfg, config);
         const expert_store = @import("../expert_store.zig");
         const expert_plan = @import("../expert_plan.zig");
         const geom = mcfg.expertGeometry();
@@ -154,8 +154,8 @@ test "mistral5 Plan prices raw and converted lossless trunks with vision and MTP
         const draft = @import("mistral5_bill.zig").draftTableBytes(&config);
         try testing.expectEqual(resident + draft, split_res.trunk + split_res.mtp + split_res.vision);
         var hybrid = mcfg;
-        hybrid.mistral5.?.pack.?.expert_format = .pair1;
-        hybrid.mistral5.?.pack.?.hybrid_probe = true;
+        Config.ofMut(&hybrid).?.pack.?.expert_format = .pair1;
+        Config.ofMut(&hybrid).?.pack.?.hybrid_probe = true;
         const probe = (try catalogResidentSplit(a, &dest_cat, &hybrid, true, true, true, true)).?;
         try testing.expectEqualDeep(split_res, probe);
         try testing.expect(split_str_mtp.mtp > 0);
@@ -207,8 +207,8 @@ test "mistral5 Plan prices raw and converted lossless trunks with vision and MTP
         .moe_layer_count = c_bf16.num_moe_blocks,
         .first_k_dense_replace = 1,
         .last_moe_layer_excl = 2,
-        .mistral5 = c_bf16,
     };
+    Config.set(&dense_cfg, c_bf16);
     const expert_store = @import("../expert_store.zig");
     const expert_plan = @import("../expert_plan.zig");
     const arch_cfg = @import("../arch/config.zig");
@@ -247,8 +247,8 @@ test "mistral5 Plan prices raw and converted lossless trunks with vision and MTP
             .first_k_dense_replace = 3,
             .last_moe_layer_excl = 50,
             .stream_mtp_head = false,
-            .mistral5 = flash_c,
         };
+        Config.set(&flash_cfg, flash_c);
         const fg = flash_cfg.expertGeometry();
         try testing.expectEqual(@as(u16, 36), expert_store.moeLayerCount(fg));
         const per_exp = try expert_store.mxfp4W12ExpertBytes(fg.hidden, fg.intermediate);
@@ -340,7 +340,8 @@ fn checkPackedPayload(scale: []const u8, codec: @import("../bento/arch/mistral5_
     const dest_len = try dest.dir.realPath(io, &dest_path_buf);
     var cat = try CheckpointCatalog.open(a, io, dest_path_buf[0..dest_len]);
     defer cat.deinit();
-    const mcfg = ModelConfig{ .model_type = "mistral5", .mistral5 = packed_cfg };
+    var mcfg = ModelConfig{ .model_type = "mistral5" };
+    Config.set(&mcfg, packed_cfg);
     const split = (try catalogResidentSplit(a, &cat, &mcfg, false, false, false, true)).?;
 
     try testing.expect(split.trunk >= plan_payload);

@@ -985,7 +985,7 @@ test "stock metallib: shared SIMD FC specs resolve valid parameters, reject OOB,
 
     var res: catalog.Resolved = undefined;
 
-    // 1. sushi_hc_mix & hc_ident_mix_expand: valid R/M/HC/TG + OOB rejection.
+    // 1. sushi_hc_mix: valid R/M/HC/TG + OOB rejection.
     const hc_mix_ins = [_]catalog.RuntimeInput{
         .{ .name = "x", .dtype = .bfloat16 },
         .{ .name = "fn", .dtype = .float32 },
@@ -1001,17 +1001,6 @@ test "stock metallib: shared SIMD FC specs resolve valid parameters, reject OOB,
     };
     try testing.expect(catalog.resolve("sushi_hc_mix", &hc_mix_ins, &.{.float32}, &hc_mix_ok, &res));
     try checkPso(&pso_batch, &res, min_threads);
-    const hc_ident_ins = [_]catalog.RuntimeInput{
-        .{ .name = "h", .dtype = .float32 },
-        .{ .name = "y", .dtype = .bfloat16 },
-        .{ .name = "post", .dtype = .float32 },
-        .{ .name = "fn", .dtype = .float32 },
-        .{ .name = "scale", .dtype = .float32 },
-        .{ .name = "base", .dtype = .float32 },
-        .{ .name = "eps", .dtype = .float32 },
-    };
-    try testing.expect(catalog.resolve("hc_ident_mix_expand", &hc_ident_ins, &.{ .float32, .float32 }, &hc_mix_ok, &res));
-    try checkPso(&pso_batch, &res, min_threads);
     for ([_][4]i32{ .{ 1024, 5, 12, 4 }, .{ 1024, 2, 16, 4 }, .{ 1024, 2, 12, 9 }, .{ 2048, 2, 12, 4 }, .{ 32, 4, 12, 4 } }) |bad| {
         const targs = [_]catalog.RuntimeTarg{
             .{ .name = "TG", .value = .{ .int = bad[0] } },
@@ -1020,7 +1009,6 @@ test "stock metallib: shared SIMD FC specs resolve valid parameters, reject OOB,
             .{ .name = "HC", .value = .{ .int = bad[3] } },
         };
         try testing.expect(!catalog.resolve("sushi_hc_mix", &hc_mix_ins, &.{.float32}, &targs, &res));
-        try testing.expect(!catalog.resolve("hc_ident_mix_expand", &hc_ident_ins, &.{ .float32, .float32 }, &targs, &res));
     }
 
     // 2. sushi_index_scores: valid QS_CAP/IH/IHD + OOB rejection.

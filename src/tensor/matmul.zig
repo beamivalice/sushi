@@ -6,7 +6,6 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const metal = @import("../metal.zig");
-const mlx = @import("../mlx.zig");
 const core = @import("core.zig");
 const plan_api = @import("plan/plan_api.zig");
 const device = @import("sushi_device");
@@ -14,8 +13,9 @@ const ops = @import("ops.zig");
 const stock = @import("stock.zig");
 const kernel = @import("kernel.zig");
 const log = @import("../log.zig");
+const split = @import("../unit_split.zig");
+const cooler_call = @import("../cooler_call.zig");
 
-const enable_mlx = core.enable_mlx;
 const Tensor = core.Tensor;
 const Error = core.Error;
 const max_batch = core.max_dims;
@@ -40,6 +40,7 @@ var exact_f32: bool = false;
 /// For a forward whose f32 products are held to f32: every product, gathered product and attention of f32 operands
 /// the engine runs until `ExactF32.end` keeps f32 tiles.
 pub fn exactF32() ExactF32 {
+    if (comptime split.call_cooler_extern) return cooler_call.call("matmul_exactF32", .{});
     const was = exact_f32;
     exact_f32 = true;
     return .{ .was = was };
@@ -49,6 +50,7 @@ pub const ExactF32 = struct {
     was: bool,
 
     pub fn end(self: ExactF32) void {
+        if (comptime split.call_cooler_extern) return cooler_call.call("matmul_exactF32End", .{self});
         exact_f32 = self.was;
     }
 };
@@ -56,6 +58,7 @@ pub const ExactF32 = struct {
 /// Replaces `exact_f32` with `on` and returns its previous value (used by `core.suspendExecution`/`resumeExecution`
 /// so a suspended forward's `exactF32` scope never leaks into hosted narrow executions).
 pub fn swapExactF32(on: bool) bool {
+    if (comptime split.call_cooler_extern) return cooler_call.call("matmul_swapExactF32", .{on});
     const was = exact_f32;
     exact_f32 = on;
     return was;
@@ -63,32 +66,26 @@ pub fn swapExactF32(on: bool) bool {
 
 /// The GPU as the profile gives it, so a withheld unit or a test's profile is the engine's too.
 pub fn gpu() Error!Gpu {
+    if (comptime split.call_cooler_extern) return cooler_call.call("matmul_gpu", .{});
     const p = device.current();
     if (tf32_known == null) {
-        // MLX's own override, read as MLX reads it.
-        var tf32 = if (std.c.getenv("MLX_ENABLE_TF32")) |v| atoi(std.mem.span(v)) != 0 else true;
-        if (comptime builtin.is_test and enable_mlx) {
-            if (p.chip.contains(.matrix_g17)) tf32 = mlxTf32() catch tf32;
-        }
-        tf32_known = tf32;
+        tf32_known = if (std.c.getenv("MLX_ENABLE_TF32")) |v| atoi(std.mem.span(v)) != 0 else true;
     }
     return .{ .class = p.class, .gen = p.generation, .nax = p.has(.matrix_g17), .tf32 = tf32_known.? and !exact_f32 };
 }
 
-/// In a test: what MLX's own reading answers (`mlxTf32`), and the engine's cached reading.
+/// In a test: override for `tf32_known`.
 pub var mlx_tf32_for_test: ?bool = null;
 
 pub fn cacheTf32ForTest(v: ?bool) void {
     tf32_known = v;
 }
 
-/// Reads TF32 again, from MLX itself on a chip with the units: a process that changed the variable before MLX's first
-/// product gets the new value, one whose MLX already multiplied keeps MLX's first reading. True when f32 products run
-/// on TF32 tiles (only a chip with the units has them).
+/// Reads TF32 again from `MLX_ENABLE_TF32`. True when f32 products run on TF32 tiles (only a chip with the units has them).
 pub fn rereadTf32() Error!bool {
-    const p = device.current();
-    tf32_known = if (enable_mlx and p.chip.contains(.matrix_g17))
-        try mlxTf32()
+    if (comptime split.call_cooler_extern) return cooler_call.call("matmul_rereadTf32", .{});
+    tf32_known = if (builtin.is_test and mlx_tf32_for_test != null)
+        mlx_tf32_for_test.?
     else if (std.c.getenv("MLX_ENABLE_TF32")) |v|
         atoi(std.mem.span(v)) != 0
     else
@@ -97,37 +94,17 @@ pub fn rereadTf32() Error!bool {
     return g.nax and g.tf32;
 }
 
-/// Whether the GPU has the matrix units MLX's NAX kernels run on.
+/// Whether the GPU has the matrix units NAX kernels run on.
 pub fn matrixUnits() bool {
+    if (comptime split.call_cooler_extern) return cooler_call.call("matmul_matrixUnits", .{});
     return (gpu() catch return false).nax;
 }
 
-/// Whether MLX's f32 products run on the matrix units' TF32 tiles: the arm a byte pin or a twin bound made there holds on.
+/// Whether f32 products run on the matrix units' TF32 tiles.
 pub fn tf32Units() bool {
+    if (comptime split.call_cooler_extern) return cooler_call.call("matmul_tf32Units", .{});
     const g = gpu() catch return false;
     return g.nax and g.tf32;
-}
-
-/// Whether MLX takes an f32 product on the NAX tiles, by what a product of its own gives: those keep 10 mantissa bits
-/// of an operand, so 1 + 2^-12 multiplies as 1. Tests only: MLX keeps its first reading of `MLX_ENABLE_TF32` for the
-/// process, so a test that changes the variable around an MLX product leaves MLX on a value the environment no
-/// longer shows, and every test after it that holds the engine to MLX's bytes would fail by the order they ran in.
-fn mlxTf32() !bool {
-    if (comptime !enable_mlx) return if (std.c.getenv("MLX_ENABLE_TF32")) |v| atoi(std.mem.span(v)) != 0 else true;
-    if (builtin.is_test) if (mlx_tf32_for_test) |v| return v;
-    const n = 64;
-    const values: [n * n]f32 = @splat(1.0 + 1.0 / 4096.0);
-    const x = mlx.raw.mlx_array_new_data(&values, &[_]c_int{ n, n }, 2, .float32);
-    defer _ = mlx.raw.mlx_array_free(x);
-    const gpu_stream = mlx.gpuStream();
-    defer _ = mlx.mlx_stream_free(gpu_stream);
-    var squared = mlx.raw.mlx_array_new();
-    defer _ = mlx.raw.mlx_array_free(squared);
-    // The call under test may be the first to read this: the fault it is armed for is its own.
-    try mlx.check(mlx.past_fault.mlx_matmul(&squared, x, x, gpu_stream));
-    try mlx.check(mlx.raw.mlx_array_eval(squared));
-    const got = mlx.mlx_array_data_float32(squared) orelse return error.NotEvaluated;
-    return got[0] == n;
 }
 
 pub const Operand = struct { t: *Tensor, transposed: bool, ld: i64 };
@@ -219,6 +196,7 @@ fn letter(yes: bool) u8 {
 /// `a @ b` as MLX's `matmul` gives it: a 1-D operand is a row or a column for the product, batch axes broadcast,
 /// and a batched `a` against one matrix is flattened into rows.
 pub fn matmul(a_in: *Tensor, b_in: *Tensor) Error!*Tensor {
+    if (comptime split.call_cooler_extern) return cooler_call.call("matmul_matmul", .{ a_in, b_in });
     return matmulImpl(a_in, b_in, null);
 }
 
@@ -409,24 +387,13 @@ fn groupedFused(a: *Tensor, b: *Tensor, transposed_b: bool, out: *Tensor, one: C
     return fusedLaunch(c, family, t, swizzle);
 }
 
-pub const group_accum_source =
-    \\const int mn = MN;
-    \\const int at = int(thread_position_in_grid.x);
-    \\const int g = at / mn;
-    \\const int e = at - g * mn;
-    \\const device float* part = parts + (size_t)(g * PARTS) * (size_t)mn + (size_t)e;
-    \\float v = 0.0f;
-    \\for (int i = 0; i < PARTS; ++i) v += part[(size_t)i * (size_t)mn];
-    \\out[at] = OUT_T(v);
-;
-
 var group_accum: ?*kernel.Def = null;
 const GroupAccumKey = struct { parts: c_int, mn: c_int, total: c_int, dtype: core.Dtype };
 var group_accum_cfgs: std.AutoHashMapUnmanaged(GroupAccumKey, *kernel.Config) = .empty;
 
 fn groupAccumDef() Error!*kernel.Def {
     if (group_accum) |d| return d;
-    const made = try kernel.Def.create("sushi_group_splitk_accum", &.{"parts"}, &.{"out"}, group_accum_source, "", false, false);
+    const made = try kernel.Def.createPrecompiled("sushi_group_splitk_accum", &.{"parts"}, &.{"out"}, &.{.{ false, false, false }}, false);
     group_accum = made;
     return made;
 }
@@ -1311,7 +1278,7 @@ fn splitKNaxKernel(c: Call, t: Tile, align_m: bool, align_n: bool, align_k: bool
 /// Worst-case FP32 split-K NAX partial buffer bytes allocated for a dense `[m, k] @ [k, n]` matmul on Class.d,
 /// covering both the `M = 4..64` small-M Split-K NAX regime and the general high-`K` Split-K NAX branch of
 /// `steelPath` for any `M >= 4` (`M <= 3` uses `gemvWide` / `gemv` with zero partials on aligned transposed weights).
-/// Used by static-ledger vision arena estimators (`hy4_ledger`, `hy4_vision`, mirrored in host math in `step5_bill`).
+/// Used by static-ledger vision arena estimators (mirrored in host math in `step5_bill`).
 pub fn splitKNaxPartialsBytesMost(m: usize, n: usize, k: usize) usize {
     if (m < 4 or n == 0 or k == 0) return 0;
     const big = @max(m, n);

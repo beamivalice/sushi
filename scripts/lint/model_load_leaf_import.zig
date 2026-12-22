@@ -44,7 +44,6 @@ const settings_forbidden_gpu = [_][]const u8{
     "src/kv_cache.zig",
     "src/cooler_side.zig",
     "src/cooler_warm.zig",
-    "src/dflash.zig",
     "src/vision.zig",
     "src/generate.zig",
     "src/text/tokenizer.zig",
@@ -162,8 +161,8 @@ fn violationFor(
     if (!std.mem.startsWith(u8, resolved, "src/model_load/")) return null;
 
     if (inList(&tier1_files, file)) {
-        if (!std.mem.eql(u8, resolved, "src/model_load/settings.zig")) {
-            return "Tier-1 model_load/ leaf may only import model_load/settings.zig within model_load/";
+        if (!std.mem.eql(u8, resolved, "src/model_load/settings.zig") and !std.mem.eql(u8, resolved, "src/model_load/params.zig")) {
+            return "Tier-1 model_load/ leaf may only import model_load/{settings,params}.zig within model_load/";
         }
     } else if (std.mem.eql(u8, file, "src/model_load/cooler_lifecycle.zig")) {
         if (!inList(&tier2_allowed, resolved)) {

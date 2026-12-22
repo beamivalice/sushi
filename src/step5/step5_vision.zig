@@ -11,6 +11,7 @@
 //! - `vit_large_projector` (`4D -> text_hidden`, optional bias)
 //! - `getMultimodalEmbeddings`: crops flattened before each overview image.
 const std = @import("std");
+const arch_msl = @import("msl.zig");
 const api = @import("../tensor/api.zig");
 const log = @import("../log.zig");
 const Ops = @import("../mlx_ops.zig").Ops;
@@ -37,90 +38,7 @@ pub const attn_query_rows: u32 = 256;
 
 /// Fused QKV split `[B * N, 3 * D]` -> `Q, K, V [B, H, N, HD]` with interleaved 2D RoPE (`[freqs_w, freqs_h]`)
 /// matching `EncoderRope2D` (`vision_encoder.py:59-173`) including BF16 rounding of `freqs`, `cos`, and `sin`.
-pub const rope2d_source: [:0]const u8 =
-    \\const uint B = uint(meta[0]);
-    \\const uint N = uint(meta[1]);
-    \\const uint GRID_W = uint(meta[2]);
-    \\const uint x_idx = thread_position_in_grid.x;
-    \\const uint tok_g = thread_position_in_grid.y;
-    \\const uint half_hd = uint(HD >> 1);
-    \\const uint total_pairs = uint(H) * half_hd;
-    \\if (x_idx >= total_pairs || tok_g >= B * N) return;
-    \\const uint h = x_idx / half_hd;
-    \\const uint pair = x_idx - h * half_hd;
-    \\const uint b = tok_g / N;
-    \\const uint tok = tok_g - b * N;
-    \\const uint D = uint(H) * uint(HD);
-    \\const uint d0 = pair * 2u;
-    \\const uint d1 = d0 + 1u;
-    \\const size_t row_off = (size_t)tok_g * (size_t)(3u * D);
-    \\const size_t hd_off = (size_t)h * (size_t)HD;
-    \\#ifdef SUSHI_METALLIB
-    \\const float q0 = sushi_fc_ld(qkv, row_off + hd_off + d0, T_DT);
-    \\const float q1 = sushi_fc_ld(qkv, row_off + hd_off + d1, T_DT);
-    \\const float k0 = sushi_fc_ld(qkv, row_off + (size_t)D + hd_off + d0, T_DT);
-    \\const float k1 = sushi_fc_ld(qkv, row_off + (size_t)D + hd_off + d1, T_DT);
-    \\const float v0 = sushi_fc_ld(qkv, row_off + (size_t)(2u * D) + hd_off + d0, T_DT);
-    \\const float v1 = sushi_fc_ld(qkv, row_off + (size_t)(2u * D) + hd_off + d1, T_DT);
-    \\float oq0 = sushi_fc_round(q0, T_DT);
-    \\float oq1 = sushi_fc_round(q1, T_DT);
-    \\float ok0 = sushi_fc_round(k0, T_DT);
-    \\float ok1 = sushi_fc_round(k1, T_DT);
-    \\#else
-    \\const device T* row = qkv + row_off;
-    \\const float q0 = static_cast<float>(row[hd_off + d0]);
-    \\const float q1 = static_cast<float>(row[hd_off + d1]);
-    \\const float k0 = static_cast<float>(row[(size_t)D + hd_off + d0]);
-    \\const float k1 = static_cast<float>(row[(size_t)D + hd_off + d1]);
-    \\const T v0 = row[(size_t)(2u * D) + hd_off + d0];
-    \\const T v1 = row[(size_t)(2u * D) + hd_off + d1];
-    \\T oq0 = static_cast<T>(q0);
-    \\T oq1 = static_cast<T>(q1);
-    \\T ok0 = static_cast<T>(k0);
-    \\T ok1 = static_cast<T>(k1);
-    \\#endif
-    \\if (USE_ROPE && (!USE_CLS || tok > 0u)) {
-    \\  const uint pos_idx = USE_CLS ? (tok - 1u) : tok;
-    \\  const uint r = pos_idx / GRID_W + (USE_CLS ? 1u : 0u);
-    \\  const uint c = pos_idx - (pos_idx / GRID_W) * GRID_W + (USE_CLS ? 1u : 0u);
-    \\  const uint quarter = half_hd >> 1;
-    \\  const float coord = (pair < quarter) ? static_cast<float>(c) : static_cast<float>(r);
-    \\  const uint fi = (pair < quarter) ? pair : (pair - quarter);
-    \\#ifdef SUSHI_METALLIB
-    \\  const float angle = sushi_fc_round(coord * inv_freq[fi], T_DT);
-    \\  const float cf = sushi_fc_round(metal::cos(angle), T_DT);
-    \\  const float sf = sushi_fc_round(metal::sin(angle), T_DT);
-    \\  oq0 = sushi_fc_round(sushi_fc_round(q0 * cf, T_DT) + sushi_fc_round(-q1 * sf, T_DT), T_DT);
-    \\  oq1 = sushi_fc_round(sushi_fc_round(q1 * cf, T_DT) + sushi_fc_round(q0 * sf, T_DT), T_DT);
-    \\  ok0 = sushi_fc_round(sushi_fc_round(k0 * cf, T_DT) + sushi_fc_round(-k1 * sf, T_DT), T_DT);
-    \\  ok1 = sushi_fc_round(sushi_fc_round(k1 * cf, T_DT) + sushi_fc_round(k0 * sf, T_DT), T_DT);
-    \\#else
-    \\  const float angle = static_cast<float>(static_cast<T>(coord * inv_freq[fi]));
-    \\  const float cf = static_cast<float>(static_cast<T>(metal::cos(angle)));
-    \\  const float sf = static_cast<float>(static_cast<T>(metal::sin(angle)));
-    \\  oq0 = static_cast<T>(static_cast<float>(static_cast<T>(q0 * cf)) + static_cast<float>(static_cast<T>(-q1 * sf)));
-    \\  oq1 = static_cast<T>(static_cast<float>(static_cast<T>(q1 * cf)) + static_cast<float>(static_cast<T>(q0 * sf)));
-    \\  ok0 = static_cast<T>(static_cast<float>(static_cast<T>(k0 * cf)) + static_cast<float>(static_cast<T>(-k1 * sf)));
-    \\  ok1 = static_cast<T>(static_cast<float>(static_cast<T>(k1 * cf)) + static_cast<float>(static_cast<T>(k0 * sf)));
-    \\#endif
-    \\}
-    \\const size_t out_off = (((size_t)b * (size_t)H + (size_t)h) * (size_t)N + (size_t)tok) * (size_t)HD;
-    \\#ifdef SUSHI_METALLIB
-    \\sushi_fc_st(q_out, out_off + d0, oq0, T_DT);
-    \\sushi_fc_st(q_out, out_off + d1, oq1, T_DT);
-    \\sushi_fc_st(k_out, out_off + d0, ok0, T_DT);
-    \\sushi_fc_st(k_out, out_off + d1, ok1, T_DT);
-    \\sushi_fc_st(v_out, out_off + d0, v0, T_DT);
-    \\sushi_fc_st(v_out, out_off + d1, v1, T_DT);
-    \\#else
-    \\q_out[out_off + d0] = oq0;
-    \\q_out[out_off + d1] = oq1;
-    \\k_out[out_off + d0] = ok0;
-    \\k_out[out_off + d1] = ok1;
-    \\v_out[out_off + d0] = v0;
-    \\v_out[out_off + d1] = v1;
-    \\#endif
-;
+pub const rope2d_source = arch_msl.step5_vision.rope2d_source;
 
 var rope2d_kernel: ?api.Kernel = null;
 
@@ -132,21 +50,7 @@ fn getRope2dKernel() !api.Kernel {
 }
 
 /// Elementwise QuickGELU: `x * sigmoid(1.702 * x)` matching HuggingFace `QuickGELUActivation`.
-pub const quick_gelu_source: [:0]const u8 =
-    \\const uint idx = thread_position_in_grid.x;
-    \\if (idx >= uint(meta[0])) return;
-    \\#ifdef SUSHI_METALLIB
-    \\const float xf = sushi_fc_ld(x, idx, T_DT);
-    \\const float sx = sushi_fc_round(1.702f * xf, T_DT);
-    \\const float sg = sushi_fc_round(1.0f / (1.0f + metal::precise::exp(-sx)), T_DT);
-    \\sushi_fc_st(out, idx, xf * sg, T_DT);
-    \\#else
-    \\const float xf = static_cast<float>(x[idx]);
-    \\const float sx = static_cast<float>(static_cast<T>(1.702f * xf));
-    \\const float sg = static_cast<float>(static_cast<T>(1.0f / (1.0f + metal::precise::exp(-sx))));
-    \\out[idx] = static_cast<T>(xf * sg);
-    \\#endif
-;
+pub const quick_gelu_source = arch_msl.step5_vision.quick_gelu_source;
 
 var quick_gelu_kernel: ?api.Kernel = null;
 
@@ -159,42 +63,7 @@ fn getQuickGeluKernel() !api.Kernel {
 
 /// `im2col` for `Conv2d(..., kernel=3, stride=2, padding=1)` on NHWC `[B, H_in, W_in, C]` ->
 /// `[B * H_out * W_out, C * 9]` in `[C, kh, kw]` column order (zero transpose on OIHW weight!).
-pub const im2col_source: [:0]const u8 =
-    \\const int B = meta[0];
-    \\const int H_IN = meta[1];
-    \\const int W_IN = meta[2];
-    \\const uint col = thread_position_in_grid.x;
-    \\const uint row = thread_position_in_grid.y;
-    \\const uint h_out = uint((H_IN + 1) >> 1);
-    \\const uint w_out = uint((W_IN + 1) >> 1);
-    \\const uint total_rows = uint(B) * h_out * w_out;
-    \\const uint total_cols = uint(C) * 9u;
-    \\if (col >= total_cols || row >= total_rows) return;
-    \\const uint hw_out = h_out * w_out;
-    \\const uint b = row / hw_out;
-    \\const uint rem = row - b * hw_out;
-    \\const uint oh = rem / w_out;
-    \\const uint ow = rem - oh * w_out;
-    \\const uint c = col / 9u;
-    \\const uint k = col - c * 9u;
-    \\const int kh = int(k / 3u);
-    \\const int kw = int(k - uint(kh) * 3u);
-    \\const int ih = int(oh) * 2 + kh - 1;
-    \\const int iw = int(ow) * 2 + kw - 1;
-    \\#ifdef SUSHI_METALLIB
-    \\float val = 0.0f;
-    \\if (ih >= 0 && ih < H_IN && iw >= 0 && iw < W_IN) {
-    \\  val = sushi_fc_ld(x, (((size_t)b * (size_t)H_IN + (size_t)ih) * (size_t)W_IN + (size_t)iw) * (size_t)C + (size_t)c, T_DT);
-    \\}
-    \\sushi_fc_st(out, (size_t)row * (size_t)total_cols + (size_t)col, val, T_DT);
-    \\#else
-    \\T val = static_cast<T>(0.0f);
-    \\if (ih >= 0 && ih < H_IN && iw >= 0 && iw < W_IN) {
-    \\  val = x[(((size_t)b * (size_t)H_IN + (size_t)ih) * (size_t)W_IN + (size_t)iw) * (size_t)C + (size_t)c];
-    \\}
-    \\out[(size_t)row * (size_t)total_cols + (size_t)col] = val;
-    \\#endif
-;
+pub const im2col_source = arch_msl.step5_vision.im2col_source;
 
 var im2col_kernel: ?api.Kernel = null;
 

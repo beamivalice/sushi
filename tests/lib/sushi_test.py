@@ -54,7 +54,7 @@ def _has(cap):
     if cap == "ledger":
         return "ledger" in get_json("/props")["memory"]
     if cap == "video":
-        return arch in ("qwen4_exp", "glm5_next") and _has("vision")
+        return arch in ("qwen4_exp", "step5_vl") and _has("vision")
     if cap == "thinking":
         return any("reasoning" in m.get("capabilities", []) for m in get_json("/v1/models")["data"])
     if cap == "stq":

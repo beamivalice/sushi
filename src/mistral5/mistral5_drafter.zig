@@ -215,21 +215,22 @@ test "mistral5 copy arm and stage meter follow the verify contract" {
     try std.testing.expectEqual(mtp.max_rows, arm.exact_rows);
     try std.testing.expectEqual(mtp.depth, arm.block);
     try std.testing.expectEqual(mtp.depth, Hooks.copy_narrow);
-    var m5_cfg = std.mem.zeroes(@import("mistral5_config.zig").Config);
+    const M5Config = @import("mistral5_config.zig").Config;
+    var m5_cfg = std.mem.zeroes(M5Config);
     m5_cfg.pack = .{ .expert_format = .pair1 };
-    xfm.config.mistral5 = m5_cfg;
+    M5Config.set(&xfm.config, m5_cfg);
     {
         const nax_scope = device.withProfile(device.Profile.from("applegpu_g17s", .{ .major = 26, .minor = 4 }, false));
         defer nax_scope.end();
         // Nano (max_h = 4096) stays on exact FP32 decode through 16 rows >= max_verify_rows (8).
-        xfm.config.mistral5.?.moe.expert_hidden_dim = 4096;
+        M5Config.ofMut(&xfm.config).?.moe.expert_hidden_dim = 4096;
         try std.testing.expect(Hooks.widthExact(&xfm));
         const nano_arm = Hooks.copyArm(&xfm) orelse return error.MissingCopyArm;
         try std.testing.expectEqual(@as(usize, mtp.max_rows), nano_arm.exact_rows);
         try std.testing.expectEqual(@as(usize, mtp.depth), Hooks.stageBlock(&xfm));
 
         // Flash (max_h = 7168) caps width-exact verify and copy rounds at decodeTokensG17(7168).
-        xfm.config.mistral5.?.moe.expert_hidden_dim = 7168;
+        M5Config.ofMut(&xfm.config).?.moe.expert_hidden_dim = 7168;
         const flash_cap: usize = @min(
             @as(usize, mtp.max_rows),
             @as(usize, @intCast(@import("mistral5_pair1_moe.zig").decodeTokensG17(7168))),
@@ -244,7 +245,7 @@ test "mistral5 copy arm and stage meter follow the verify contract" {
     {
         const non_nax_scope = device.withProfile(device.simdOnly());
         defer non_nax_scope.end();
-        xfm.config.mistral5.?.moe.expert_hidden_dim = 7168;
+        M5Config.ofMut(&xfm.config).?.moe.expert_hidden_dim = 7168;
         try std.testing.expect(Hooks.widthExact(&xfm));
         const simd_arm = Hooks.copyArm(&xfm) orelse return error.MissingCopyArm;
         try std.testing.expectEqual(@as(usize, mtp.max_rows), simd_arm.exact_rows);
@@ -261,6 +262,6 @@ test "mistral5 drafter window uses the loaded context limit" {
     var m: model.Model = undefined;
     m.config = std.mem.zeroes(@TypeOf(m.config));
     m.config.max_pos = 8192;
-    xfm.arch_state.mistral5.model = &m;
+    @import("mistral5_state.zig").of(&xfm).model = &m;
     try std.testing.expectEqual(8192, Hooks.drafterWindow(&xfm));
 }

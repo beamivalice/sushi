@@ -13,7 +13,7 @@ const kv_quant = @import("../kv_quant.zig");
 const kv_disk_cache = @import("../kv_disk_cache.zig");
 const ssm_cache = @import("../ssm_cache.zig");
 const pc = @import("../prefix_cache.zig");
-const launch_state = @import("../server_state.zig");
+const launch_state = @import("../runtime_state.zig");
 const KVCache = @import("../kv_cache.zig").KVCache;
 const step5_config = @import("step5_config.zig");
 const step5_model = @import("step5_model.zig");
@@ -36,7 +36,7 @@ const Tiny = struct {
         var t: Tiny = .{
             .pack = model_weights.Weights.init(a),
             .config = undefined,
-            .cpu = mlx.mlx_default_cpu_stream_new(),
+            .cpu = mlx.engine.stream(),
         };
         errdefer _ = mlx.mlx_stream_free(t.cpu);
         errdefer t.pack.deinit();
@@ -304,7 +304,7 @@ test "step5 prefix: SSD write-through, restoreDisk, and stepped planDiskRestore 
     {
         var target = try KVCache.initWithConfig(testing.allocator, m.config.num_hidden_layers, .engine_default);
         defer target.deinit();
-        const res = step5_prefix.restoreDisk(&hc, d, m, &target, 0, ids[0 .. tip + 5], false, .{}, null, es) orelse return error.TestNoDiskRestore;
+        const res = step5_prefix.restoreDisk(&hc, d, m, &target, 0, ids[0 .. tip + 5], false, .{}, es) orelse return error.TestNoDiskRestore;
         try testing.expectEqual(tip, res.matched);
         try testing.expectEqual(tip, m.own.pos);
     }
@@ -737,14 +737,14 @@ test "step5 prefix: pointsHeldBytes matches step5_bill.pointsBytes across kv16/k
 }
 
 test "step5 sched: initRequest uses configuredKvQuantFor (kv8 default) rather than hardcoding dense" {
-    const prev_kv = launch_state.configured_kv_quant;
-    defer launch_state.configured_kv_quant = prev_kv;
-    launch_state.configured_kv_quant = null;
+    const prev_kv = launch_state.shared().configured_kv_quant;
+    defer launch_state.shared().configured_kv_quant = prev_kv;
+    launch_state.shared().configured_kv_quant = null;
 
     const c = try step5_config.parseText(@import("step5_fixtures.zig").config);
 
     // Default (no override): kv8 affine (.engine_default).
-    const mc_default: model_mod.ModelConfig = .{ .model_type = "step5_vl", .step5 = c };
+    const mc_default = (model_mod.ModelConfig{ .model_type = "step5_vl" }).withOwnConfig(c);
     var r_def = (try step5_sched.initRequest(testing.allocator, &mc_default)).?;
     defer r_def.deinit();
     try testing.expectEqual(kv_quant.KVQuantConfig.engine_default, r_def.kv);
@@ -752,7 +752,7 @@ test "step5 sched: initRequest uses configuredKvQuantFor (kv8 default) rather th
     try testing.expectEqual(kv_quant.KVQuantConfig.engine_default, r_def.state[3].dsa.kv_cfg);
 
     // Explicit dense override.
-    const mc_dense: model_mod.ModelConfig = .{ .model_type = "step5_vl", .step5 = c, .overrides = .{ .kv_quant = .dense } };
+    const mc_dense = (model_mod.ModelConfig{ .model_type = "step5_vl", .overrides = .{ .kv_quant = .dense } }).withOwnConfig(c);
     var r_dense = (try step5_sched.initRequest(testing.allocator, &mc_dense)).?;
     defer r_dense.deinit();
     try testing.expectEqual(kv_quant.KVQuantConfig.dense, r_dense.kv);
@@ -760,7 +760,7 @@ test "step5 sched: initRequest uses configuredKvQuantFor (kv8 default) rather th
 
     // Explicit kv4 override.
     const kv4 = kv_quant.KVQuantConfig.affine(4);
-    const mc_q4: model_mod.ModelConfig = .{ .model_type = "step5_vl", .step5 = c, .overrides = .{ .kv_quant = kv4 } };
+    const mc_q4 = (model_mod.ModelConfig{ .model_type = "step5_vl", .overrides = .{ .kv_quant = kv4 } }).withOwnConfig(c);
     var r_q4 = (try step5_sched.initRequest(testing.allocator, &mc_q4)).?;
     defer r_q4.deinit();
     try testing.expectEqual(kv4, r_q4.kv);

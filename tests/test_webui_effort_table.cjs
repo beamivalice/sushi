@@ -24,14 +24,14 @@ const WORDS = ['off', 'low', 'medium', 'high', 'xhigh', 'max'];
 const BUILTIN = {
   qwen4_exp: { def: 'medium', rows: { off: [true, null, null], low: [true, 'low', 2048], medium: [true, 'medium', 8192], high: [false, 'xhigh', null, 'xhigh'], xhigh: [true, 'xhigh', null], max: [false, 'xhigh', null, 'xhigh'] } },
   deepseek_v41: { def: 'high', rows: { off: [true, null, null], low: [true, 50, null], medium: [true, 62, null], high: [true, 75, null], xhigh: [true, 87, null], max: [true, 100, null] } },
-  glm5_next: { def: 'high', rows: { off: [false, null, null], low: [true, 'low', null], medium: [false, 'high', null, 'high'], high: [true, 'high', null], xhigh: [false, 'max', null, 'max'], max: [true, 'max', null] } },
+  mistral5: { def: 'high', rows: { off: [false, null, null], low: [true, 'low', null], medium: [false, null, null], high: [true, 'high', null], xhigh: [false, null, null], max: [true, 'max', null] } },
 };
 const SENDS = {
   qwen4_exp: { kind: 'word', choices: ['low', 'medium', 'xhigh'] },
   deepseek_v41: { kind: 'scale', min: 1, max: 100, presets: { low: 50, high: 75, max: 100 } },
-  glm5_next: { kind: 'word', choices: ['low', 'high', 'max'] },
+  mistral5: { kind: 'word', choices: ['low', 'high', 'max'] },
 };
-const ARCH = { 'Qwen-A': 'qwen4_exp', 'Deep-C': 'deepseek_v41', 'GLM-B': 'glm5_next', 'MiMo-D': 'mimo_v2' };
+const ARCH = { 'Qwen-A': 'qwen4_exp', 'Deep-C': 'deepseek_v41', 'Mistral-B': 'mistral5', 'Plain-D': 'plain_chat' };
 
 function makeServer(opts = {}) {
   const calls = [];
@@ -47,7 +47,7 @@ function makeServer(opts = {}) {
       const m = merged(fam), b = BUILTIN[fam], f = state.file[fam] ?? {};
       const locked = !!state.think && m.rows[state.think]?.offered;
       return {
-        family: fam, sends: SENDS[fam], off_offerable: fam !== 'glm5_next',
+        family: fam, sends: SENDS[fam], off_offerable: fam !== 'mistral5',
         default: { builtin: b.def, file: f.default ?? null, value: locked ? state.think : m.def, flag: locked ? `--think ${state.think}` : null, locked, source: locked ? 'flag' : f.default ? 'file' : 'default' },
         rows: WORDS.map((w) => ({ word: w, builtin: { offered: b.rows[w][0], sends: b.rows[w][1], cap: b.rows[w][2], fold_to: b.rows[w][3] ?? null }, file: f[w] ?? null, value: m.rows[w] })),
       };
@@ -55,7 +55,7 @@ function makeServer(opts = {}) {
   });
   const modelRow = (id) => {
     const fam = ARCH[id];
-    if (fam === 'mimo_v2') return { reasoning_efforts: ['off', 'on'], reasoning_effort_budgets: {}, reasoning_effort_values: {}, default_reasoning_effort: 'on' };
+    if (fam === 'plain_chat') return { reasoning_efforts: ['off', 'on'], reasoning_effort_budgets: {}, reasoning_effort_values: {}, default_reasoning_effort: 'on' };
     const m = merged(fam), offered = WORDS.filter((w) => m.rows[w].offered);
     return {
       reasoning_efforts: offered,
@@ -64,7 +64,7 @@ function makeServer(opts = {}) {
       default_reasoning_effort: m.def,
     };
   };
-  const models = ['Deep-C', 'GLM-B', 'MiMo-D', 'Qwen-A'];
+  const models = ['Deep-C', 'Mistral-B', 'Plain-D', 'Qwen-A'];
   const modelsBody = () => ({ data: models.map((id, i) => ({ id, object: 'model', loaded: id === 'Qwen-A', state: id === 'Qwen-A' ? 'ready' : 'unloaded', bytes_resident: id === 'Qwen-A' ? 40 * GiB : 0, bytes_on_disk: (40 + i) * GiB, context_length: 262144, input_modalities: ['text'], capabilities: ['chat'], meta: { architecture: ARCH[id] }, ...modelRow(id) })) });
   const keyState = () => ({ file: null, flag: null, source: 'default', locked: false });
   const settingsBody = () => ({
@@ -147,7 +147,7 @@ async function main() {
     await scenario('the card sits under Inference with a tab per family, built-in values as placeholders and a Now badge', { server: { file: QWEN_FILE } }, async ({ page }) => {
       assert.equal(await page.isVisible('#secInference'), true);
       assert.equal(await page.evaluate(() => document.getElementById('secInference').nextElementSibling.id), 'effortCard');
-      assert.deepEqual(await page.$$eval('#effortTabs button', (b) => b.map((x) => x.textContent)), ['Qwen', 'DeepSeek', 'GLM']);
+      assert.deepEqual(await page.$$eval('#effortTabs button', (b) => b.map((x) => x.textContent)), ['Qwen', 'DeepSeek', 'Mistral 5']);
       assert.equal(await page.getAttribute(tab('qwen4_exp'), 'aria-selected'), 'true');
       assert.deepEqual(await page.$$eval('#effortRows tr', (r) => r.map((x) => x.dataset.word)), ['off', 'low', 'medium', 'high', 'xhigh', 'max']);
       assert.match(await page.innerText('#effortBadges'), /Saved/);
@@ -192,15 +192,14 @@ async function main() {
       await page.click(`${tr('medium')} th`);
       assert.match(await preview(page), /^medium sends 40; no cap\./);
       assert.match(await preview(page), /Reasoning Effort: 40 \(range 1-100, the higher the value, the more thorough the reasoning\)/);
-      await page.click(tab('glm5_next'));
+      await page.click(tab('mistral5'));
       await page.click(`${tr('low')} th`);
-      assert.match(await preview(page), /Reasoning Effort: Low$/m);
+      assert.match(await preview(page), /\[MODEL_SETTINGS\]\{"reasoning_effort":"low"\}\[\/MODEL_SETTINGS\]$/m);
       await page.click(`${tr('medium')} th`);
-      assert.match(await preview(page), /^GLM has no medium level, so medium uses high; the reply carries an effort_notice\./);
-      assert.equal(await page.$eval(`${tr('xhigh')} select`, (s) => s.options[s.selectedIndex].textContent), 'same as max');
+      assert.match(await preview(page), /medium is not offered: a request for it is refused\./);
       await page.click(`${tr('off')} th`);
       assert.match(await preview(page), /off is not offered: a request for it is refused\./);
-      assert.equal(await page.isDisabled(`${tr('off')} input[type=checkbox]`), true, "GLM's off cannot be offered");
+      assert.equal(await page.isDisabled(`${tr('off')} input[type=checkbox]`), true, "Mistral 5's off cannot be offered");
     });
 
     await scenario('a bad value stays on its row and blocks Save; a fix clears it', {}, async ({ page }) => {
@@ -294,7 +293,7 @@ async function main() {
       assert.equal(await page.getAttribute(tab('deepseek_v41'), 'aria-selected'), 'true');
       assert.equal(await page.evaluate(() => document.activeElement.dataset.fam), 'deepseek_v41');
       await page.keyboard.press('End');
-      assert.equal(await page.evaluate(() => document.activeElement.dataset.fam), 'glm5_next');
+      assert.equal(await page.evaluate(() => document.activeElement.dataset.fam), 'mistral5');
       await page.keyboard.press('ArrowRight');
       assert.equal(await page.evaluate(() => document.activeElement.dataset.fam), 'qwen4_exp', 'the arrows wrap');
       await page.focus(`${tr('max')} input[type=checkbox]`);
@@ -329,16 +328,16 @@ async function main() {
       assert.equal(await page.innerText(`${thinkLine}:not([hidden])`), 'Thinking: medium by default · low 2048 / medium 8192 tokens · Edit');
       assert.doesNotMatch(await page.getAttribute(`${thinkLine} a`, 'data-tip'), /built-in|fold/i);
       assert.match(await page.getAttribute(`${thinkLine} span[data-tip]`, 'data-term'), /default_reasoning_effort.*reasoning_effort_budgets/, 'the Thinking line names its fields');
-      await page.goto(`${ORIGIN}/models#MiMo-D`);
-      await page.waitForFunction(() => document.querySelector('#modelsDetail h2')?.textContent === 'MiMo-D');
+      await page.goto(`${ORIGIN}/models#Plain-D`);
+      await page.waitForFunction(() => document.querySelector('#modelsDetail h2')?.textContent === 'Plain-D');
       assert.equal(await page.isVisible(thinkLine), false, 'a model without an effort table has no line');
-      await page.goto(`${ORIGIN}/models#GLM-B`);
-      await page.waitForFunction(() => document.querySelector('#modelsDetail h2')?.textContent === 'GLM-B');
+      await page.goto(`${ORIGIN}/models#Mistral-B`);
+      await page.waitForFunction(() => document.querySelector('#modelsDetail h2')?.textContent === 'Mistral-B');
       await page.waitForSelector(`${thinkLine}:not([hidden]) a`);
       assert.equal(await page.innerText(`${thinkLine}:not([hidden])`), 'Thinking: high by default · no token caps · Edit');
       await page.click(`${thinkLine}:not([hidden]) a`);
       await page.waitForSelector('#settingsPanel:not([hidden]) #effortRows tr');
-      assert.equal(await page.getAttribute(tab('glm5_next'), 'aria-selected'), 'true');
+      assert.equal(await page.getAttribute(tab('mistral5'), 'aria-selected'), 'true');
     });
 
     const shots = process.env.SUSHI_EFFORT_SHOTS;
@@ -348,7 +347,7 @@ async function main() {
         const server = makeServer({ file: QWEN_FILE });
         const { page, context } = await open(browser, server, '/settings', { scheme, viewport: { width: 1100, height: 1000 } });
         await page.waitForSelector('#effortCard:not([hidden]) #effortRows tr');
-        for (const [fam, name, word] of [['qwen4_exp', 'qwen', 'high'], ['deepseek_v41', 'deepseek', 'medium'], ['glm5_next', 'glm', 'xhigh']]) {
+        for (const [fam, name, word] of [['qwen4_exp', 'qwen', 'high'], ['deepseek_v41', 'deepseek', 'medium'], ['mistral5', 'mistral5', 'high']]) {
           await page.click(tab(fam));
           await page.click(`${tr(word)} th`);
           await settle(page);

@@ -169,8 +169,8 @@ fn checkLateFixture(comptime C: type, dir: []const u8, ids: []const u32) !void {
             const mtp_round = @import("mtp_round.zig");
             const policy = @import("mtp_policy.zig");
             const depth_bounds = @import("mtp_depth_bounds.zig");
-            const saved = depth_bounds.active;
-            defer depth_bounds.active = saved;
+            const saved = depth_bounds.shared().active;
+            defer depth_bounds.shared().active = saved;
             var plans: [64]@import("spec_types.zig").MtpRoundPlan = undefined;
             const turn = arch_handle.turnFor(cooler.h, &cooler.config);
             defer turn.end();
@@ -182,14 +182,14 @@ fn checkLateFixture(comptime C: type, dir: []const u8, ids: []const u32) !void {
                 var gen = try prefill_job.initWithOptions(io, a, cooler.xfm, &tok, wide, wide_max_tokens, .{ .temperature = 0 }, &.{}, C.specOptions(cooler.xfm, widest));
                 defer gen.deinit(a);
                 {
-                    policy.warm_plans = policy.everyPlan(&plans, widest);
-                    defer policy.warm_plans = &.{};
-                    const rounds_before = policy.warm_plan_at;
-                    while (policy.warm_plan_at - rounds_before < policy.warm_plans.len) {
+                    policy.shared().warm_plans = policy.everyPlan(&plans, widest);
+                    defer policy.shared().warm_plans = &.{};
+                    const rounds_before = policy.shared().warm_plan_at;
+                    while (policy.shared().warm_plan_at - rounds_before < policy.shared().warm_plans.len) {
                         const r = (try mtp_round.nextMtp(&gen, a)) orelse break;
                         a.free(r.tokens);
                     }
-                    try testing.expect(policy.warm_plan_at - rounds_before >= policy.warm_plans.len);
+                    try testing.expect(policy.shared().warm_plan_at - rounds_before >= policy.shared().warm_plans.len);
                     if (first_late == null and mlx.engine.latePipelines() != late) first_late = "every round shape at the widest chunk";
                 }
                 setLiveSampling(&gen, .{ .temperature = 0, .top_p = 0.95, .top_k = 20 });
@@ -198,10 +198,10 @@ fn checkLateFixture(comptime C: type, dir: []const u8, ids: []const u32) !void {
 
                 var width: u32 = 1;
                 while (width <= widest) : (width += 1) {
-                    depth_bounds.active = .{ .min = width, .max = width };
+                    depth_bounds.shared().active = .{ .min = width, .max = width };
                     try runMtpRounds(&gen, a, 1);
                 }
-                depth_bounds.active = saved;
+                depth_bounds.shared().active = saved;
                 if (first_late == null and mlx.engine.latePipelines() != late) first_late = "each pinned width past the budget";
 
                 for ([_]SamplingParams{ .{ .temperature = 0 }, .{ .temperature = 0.7, .top_p = 0.9, .seed = 7 } }) |sp| {
@@ -446,9 +446,9 @@ fn checkLateDenseFollowUp(comptime C: type, dir: []const u8, ids: []const u32) !
     // Pin chunk to 512 and disable unused MTP drafter: `checkLateDenseFollowUp` tests the plain non-NAX dense-KV
     // `gatherQsa256` follow-up past 8192 keys, so `warmServed` still runs its full dense trunk + `warmPackedGather`
     // warm and seals without paying for duplicate MTP/4096 warmups already proven by `checkLateFixture`.
-    const was_launch = settings.launch;
-    settings.launch = .{ .prefill_chunk_max = 512, .prefill_chunk_min = 512 };
-    defer settings.launch = was_launch;
+    const was_launch = settings.shared().launch;
+    settings.shared().launch = .{ .prefill_chunk_max = 512, .prefill_chunk_min = 512 };
+    defer settings.shared().launch = was_launch;
     var cooler: Load = undefined;
     try cooler.prepare(C, dir, true);
     cooler.config.overrides.kv_quant = @import("kv_quant.zig").KVQuantConfig.dense;
@@ -491,10 +491,6 @@ test "cooler contract: after a Cooler load's served warm, lengths, widest chunk,
 
 test "cooler contract: after a Cooler load's served warm, lengths, restore and bench compile no kernel, on DeepSeek" {
     try contract.servedOn("dsv41", &.{ "DSV41_STQ_TINY", "DSV41_TINY" }, checkLateFixture);
-}
-
-test "cooler contract: after a Cooler load's served warm, lengths, restore and bench compile no kernel, on Hy4" {
-    try contract.servedOn("hy4flash", &.{ "HY4_BF16_TINY", "HY4_STQ_TINY" }, checkLateFixture);
 }
 
 test "cooler contract: after a Cooler load's served warm, lengths, restore and bench compile no kernel, on Step5" {
@@ -553,7 +549,7 @@ fn lendingPrefill(ld: *Load, dir: []const u8, ids: []const u32) !?struct { relea
     }
     const m = @import("dsv41/dsv41_state.zig").modelOf(xfm).?;
     ld.config.pinned_prefill_chunk = 2048;
-    const need = borrow.prefillNeed(&m.cfg, @import("cooler_side.zig").onEngine(&ld.config), 2048, 4096);
+    const need = borrow.prefillNeed(&m.cfg, true, 2048, 4096);
     LendProbe.engine = engine;
     defer LendProbe.engine = null;
     LendProbe.most = 0;
@@ -586,8 +582,8 @@ test "cooler contract: after a Cooler load's warm, and after one whose served wa
             defer dsv41_plan.force_alias_for_test = was_force_alias;
             var tmp = testing.tmpDir(.{ .iterate = true });
             defer tmp.cleanup();
-            shared.root_hook = tmp.dir;
-            defer shared.root_hook = null;
+            shared.shared().root_hook = tmp.dir;
+            defer shared.shared().root_hook = null;
             defer shared.forget();
             mlx.engine.pipeline_registry.resetForTest();
             // The second load is a new process as far as its manifest goes: the pipelines the first made stay made in

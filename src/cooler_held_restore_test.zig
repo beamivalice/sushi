@@ -292,7 +292,7 @@ test "cooler contract: a served Qwen conversation keeps its newest off-grid rest
             defer prompt.deinit(a);
             for (0..600) |i| try prompt.append(a, ids[(i * 7 + i / ids.len) % ids.len]);
             const disk = &sv.entry.prefix_cache.?.disk.?;
-            const before = dws.process.snapshot().written[ssm];
+            const before = dws.shared().process.snapshot().written[ssm];
             var f: u32 = 0;
             var last_point: u32 = 0;
             // Four turns under the 8192 grid: every restore point is off-grid, and each turn restores the one before.
@@ -309,12 +309,12 @@ test "cooler contract: a served Qwen conversation keeps its newest off-grid rest
                 try prompt.appendSlice(a, reply.items);
                 for (0..500) |i| try prompt.append(a, ids[(i * 13 + turn * 101) % ids.len]);
             }
-            const during = dws.process.snapshot().written[ssm] - before;
+            const during = dws.shared().process.snapshot().written[ssm] - before;
             if (during != 0) std.debug.print("cooler contract: the conversation wrote {d} KB of restore points while each turn extended the last\n", .{during >> 10});
             try testing.expectEqual(@as(u64, 0), during);
             @import("scheduler.zig").flushLiveState(sv.entry, "test");
             disk.drainWriter();
-            try testing.expect(dws.process.snapshot().written[ssm] - before > 0);
+            try testing.expect(dws.shared().process.snapshot().written[ssm] - before > 0);
         }
     }.run);
 }
@@ -532,11 +532,11 @@ test "cooler contract: a served Qwen turn of every prompt shape against a RAM en
             const a = testing.allocator;
             const prefix_cache = @import("prefix_cache.zig");
             const ld = try heldLoad(Q, dir);
-            defer prefix_cache.ssd_first_override = null;
+            defer prefix_cache.shared().ssd_first_override = null;
             var shared_ref: [shapes.len]std.ArrayList(u32) = @splat(.empty);
             defer for (&shared_ref) |*s| s.deinit(a);
             for ([_]bool{ false, true }) |ssd_first| {
-                prefix_cache.ssd_first_override = ssd_first;
+                prefix_cache.shared().ssd_first_override = ssd_first;
                 const indices: []const usize = if (ssd_first) &.{ 0, 3 } else &.{ 0, 1, 2, 3, 4, 5 };
                 for (indices) |si| {
                     const sh = shapes[si];
@@ -957,8 +957,8 @@ test "cooler contract: a Qwen turn that ends beside another row, on a joined pla
         fn run(comptime Q: type, dir: []const u8, ids: []const u32) !void {
             const ld = try heldLoad(Q, dir);
             const depth_bounds = @import("mtp_depth_bounds.zig");
-            const saved = depth_bounds.active;
-            defer depth_bounds.active = saved;
+            const saved = depth_bounds.shared().active;
+            defer depth_bounds.shared().active = saved;
             // The planner reads the load's cost table, which the cells before this one filled: each arm starts on an
             // empty one, so what it decodes on is its own.
             const table = &ld.xfm.spec.mtp_group_cost;
@@ -971,7 +971,7 @@ test "cooler contract: a Qwen turn that ends beside another row, on a joined pla
             // Rows under the 96 tokens a calibration round needs decode on plain joined ticks; a pinned depth drafts
             // every round.
             for ([_]?u32{ null, 2 }) |pin| {
-                depth_bounds.active = if (pin) |d| .{ .min = d, .max = d } else .{};
+                depth_bounds.shared().active = if (pin) |d| .{ .min = d, .max = d } else .{};
                 table.* = .{};
                 const r = try replyEndTurn(ld, dir, &.{ .{ .prompt = bufs[0][0..600], .max = 24 }, .{ .prompt = bufs[1][0..640], .max = 24 } }, 6, true);
                 errdefer std.debug.print("cooler contract: pinned depth {?d}: a reply ending at {d}, the head's history at {d}; planner plain/prime/spec {any}\n", .{ pin, r.end, r.head_at, r.planner });
@@ -989,10 +989,10 @@ test "cooler contract: a speculative Qwen turn that ends on its end-of-turn toke
         fn run(comptime Q: type, dir: []const u8, ids: []const u32) !void {
             const ld = try heldLoad(Q, dir);
             const depth_bounds = @import("mtp_depth_bounds.zig");
-            const saved = depth_bounds.active;
-            defer depth_bounds.active = saved;
+            const saved = depth_bounds.shared().active;
+            defer depth_bounds.shared().active = saved;
             // A pinned depth: every tick is a round, so the turn ends on one.
-            depth_bounds.active = .{ .min = 2, .max = 2 };
+            depth_bounds.shared().active = .{ .min = 2, .max = 2 };
             var prompt: [600]u32 = undefined;
             for (&prompt, 0..) |*t, i| t.* = ids[(i * 3 + 1) % ids.len];
             const r = try replyEndTurn(ld, dir, &.{.{ .prompt = &prompt, .max = 24 }}, 6, true);
@@ -1112,7 +1112,7 @@ test "cooler contract: a served Qwen takeover turn, whole or partial, is credite
         fn run(comptime Q: type, dir: []const u8, ids: []const u32) !void {
             const a = testing.allocator;
             const bills_policy = @import("billing/policy.zig");
-            const bills_mlx = @import("billing/legacy_mlx.zig");
+            const bills_ledger = @import("billing/ledger_plan.zig");
             const ld = try heldLoad(Q, dir);
             const c = &ld.config;
             const kv = bills_policy.configuredKvQuantFor(c);
@@ -1152,9 +1152,9 @@ test "cooler contract: a served Qwen takeover turn, whole or partial, is credite
                 const warm = taken orelse return error.TestTurnNotTakenOver;
                 // The buffers the turn took hold the last turn's reservation, past the rows it shares.
                 try testing.expect(warm.capacity_tokens > warm.matched_tokens);
-                const reserved = bills_mlx.cacheStorage(c, seq, 4, kv_bits, chunk, warm).rows;
+                const reserved = bills_ledger.cacheStorage(c, seq, 4, kv_bits, chunk, warm).rows;
                 try testing.expectEqual(@min(warm.capacity_tokens, reserved), warm.creditedRows(reserved));
-                const exact = bills_mlx.requestHeldBytes(c, seq, 4, kv_bits, chunk, warm);
+                const exact = bills_ledger.requestHeldBytes(c, seq, 4, kv_bits, chunk, warm);
                 if (peak > exact + small) std.debug.print("cooler contract: {d} KB in use at the peak, {d} KB past the exact bill ({d} KB)\n", .{ peak >> 10, (peak - exact) >> 10, exact >> 10 });
                 try testing.expect(peak <= exact + small);
             }
@@ -1204,7 +1204,7 @@ const SsdRestore = struct {
 };
 
 fn ssmWritten() u64 {
-    return @import("disk_write_stats.zig").process.snapshot().written[@backingInt(@import("disk_write_stats.zig").Kind.ssm)];
+    return @import("disk_write_stats.zig").shared().process.snapshot().written[@backingInt(@import("disk_write_stats.zig").Kind.ssm)];
 }
 
 /// Every restore point the SSD tier's index names restores from where it lives: its held bytes or its file.

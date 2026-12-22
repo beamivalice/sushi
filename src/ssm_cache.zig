@@ -15,6 +15,8 @@ fn expectError(expected: anyerror, actual: anytype) !void {
         return error.TestUnexpectedError;
     }
 }
+const err_name = @import("err_name.zig");
+const shared_cell = @import("shared_cell.zig");
 
 /// Inline type-erased storage carried on `SSMCacheEntry` so architecture-owned
 /// state (GDN replay records, QSA history accelerators) lives without heap
@@ -88,9 +90,9 @@ pub const ReplayPreStateInfo = struct {
 pub const ReplayVTable = struct {
     held: *const fn (*const anyopaque) bool,
     deinit: *const fn (*anyopaque) void,
-    replay_state: *const fn (*const anyopaque, mlx.mlx_array, c_int, mlx.mlx_stream) anyerror!mlx.mlx_array,
+    replay_state: *const fn (*const anyopaque, mlx.mlx_array, c_int, mlx.mlx_stream) err_name.Result(mlx.mlx_array),
     pre_state_info: ?*const fn (*const anyopaque) ?ReplayPreStateInfo = null,
-    replay_state_into: ?*const fn (*const anyopaque, mlx.mlx_array, c_int, ReplayDirectDsts, mlx.mlx_stream) anyerror!ReplayIntoResult = null,
+    replay_state_into: ?*const fn (*const anyopaque, mlx.mlx_array, c_int, ReplayDirectDsts, mlx.mlx_stream) err_name.Result(ReplayIntoResult) = null,
 };
 
 pub const ReplaySlot = struct {
@@ -109,7 +111,7 @@ pub const ReplaySlot = struct {
 
     pub fn replayState(self: *const ReplaySlot, conv_input: mlx.mlx_array, rows: c_int, s: mlx.mlx_stream) !mlx.mlx_array {
         const vt = self.raw.vtable orelse return .{ .ctx = null };
-        return vt.replay_state(@ptrCast(&self.raw.storage), conv_input, rows, s);
+        return vt.replay_state(@ptrCast(&self.raw.storage), conv_input, rows, s).unwrap();
     }
 
     pub fn preStateInfo(self: *const ReplaySlot) ?ReplayPreStateInfo {
@@ -125,8 +127,8 @@ pub const ReplaySlot = struct {
 
     pub fn replayStateInto(self: *const ReplaySlot, conv_input: mlx.mlx_array, rows: c_int, dsts: ReplayDirectDsts, s: mlx.mlx_stream) !ReplayIntoResult {
         const vt = self.raw.vtable orelse return .{ .ssm_state = .{ .ctx = null } };
-        if (vt.replay_state_into) |f| return f(@ptrCast(&self.raw.storage), conv_input, rows, dsts, s);
-        return .{ .ssm_state = try vt.replay_state(@ptrCast(&self.raw.storage), conv_input, rows, s) };
+        if (vt.replay_state_into) |f| return f(@ptrCast(&self.raw.storage), conv_input, rows, dsts, s).unwrap();
+        return .{ .ssm_state = try vt.replay_state(@ptrCast(&self.raw.storage), conv_input, rows, s).unwrap() };
     }
 
     pub fn init(self: *ReplaySlot, comptime T: type, vt: *const ReplayVTable) *T {
@@ -206,9 +208,14 @@ pub const AuxHooks = struct {
     free_aux_state: *const fn (*SSMCacheEntry) void,
     entry_aux_bytes: *const fn (*const SSMCacheEntry) u64,
     restore_aux: *const fn (*SSMCacheEntry, *const SSMCacheEntrySnapshot) void,
-    rollback_aux: *const fn (*SSMCacheEntry, u32, u32, mlx.mlx_stream) anyerror!void,
-    capture_aux_history: *const fn (*const SSMCacheEntry, usize, mlx.mlx_stream) anyerror!mlx.mlx_array,
+    rollback_aux: *const fn (*SSMCacheEntry, u32, u32, mlx.mlx_stream) err_name.Result(void),
+    capture_aux_history: *const fn (*const SSMCacheEntry, usize, mlx.mlx_stream) err_name.Result(mlx.mlx_array),
 };
+
+comptime {
+    err_name.assertNoRawErrors(ReplayVTable);
+    err_name.assertNoRawErrors(AuxHooks);
+}
 
 pub const SSMCacheEntry = struct {
     conv_state: mlx.mlx_array, // [B, kernel-1, conv_dim]
@@ -839,7 +846,7 @@ pub fn ssmRollbackFromCaptureWith(entry: *SSMCacheEntry, accepted: u32, verify_l
         entry.ple_prev_valid = true;
         patch_aux = true;
     } else if ((entry.aux_state.ctx != null or entry.qsa_pooled.ctx != null or entry.aux_ext.used()) and entry.conv_state.ctx == null) {
-        if (hooks) |h| try h.rollback_aux(entry, accepted, verify_len, s);
+        if (hooks) |h| try h.rollback_aux(entry, accepted, verify_len, s).unwrap();
     }
     if (entry.spec_state_seq.ctx == null and entry.spec_replay.held() and entry.spec_conv_input.ctx != null) {
         if (entry.spec_replay.hasReplayInto() and mlx.engine.isStream(s) and (entry.ssm_fixed[0] != null or entry.conv_fixed[0] != null)) {
@@ -1013,10 +1020,10 @@ pub const SsmMergeKind = packed struct {
     ple: bool = false,
 };
 
-var ssm_member_gen_src: std.atomic.Value(u64) = .init(1);
+pub const member_gen_cell = shared_cell.Shared(std.atomic.Value(u64), "ssm_cache_member_gen", .init(1));
 
 pub fn nextSsmMemberGen() u64 {
-    return ssm_member_gen_src.fetchAdd(1, .monotonic);
+    return member_gen_cell.get().fetchAdd(1, .monotonic);
 }
 
 pub fn ssmBumpMemberGenEntries(entries: []SSMCacheEntry) void {
@@ -1412,7 +1419,7 @@ pub fn captureSsmCheckpointWith(
         if (!grouped_ple and is_aux_history) {
             out.qsa_rows = @intCast(pos);
             if (src.aux_state.ctx != null) {
-                out.aux_state = try hooks.?.capture_aux_history(src, pos, s);
+                out.aux_state = try hooks.?.capture_aux_history(src, pos, s).unwrap();
             }
         }
         out.ple_prev = src.ple_prev;
@@ -1486,7 +1493,7 @@ pub fn handOverSsmCheckpointWith(
         if (is_aux_history) {
             out.qsa_rows = @intCast(pos);
             if (src.aux_state.ctx != null) {
-                out.aux_state = try hooks.?.capture_aux_history(src, pos, s);
+                out.aux_state = try hooks.?.capture_aux_history(src, pos, s).unwrap();
             }
         } else {
             try moveTight(s, &src.aux_state, &out.aux_state);
@@ -1514,7 +1521,7 @@ pub fn handOverSsmCheckpointWith(
 
 fn moveTight(s: mlx.mlx_stream, live: *mlx.mlx_array, dst: *mlx.mlx_array) !void {
     if (live.ctx == null) return;
-    if (mlx.engine.isStream(s) and mlx.engine.canMoveTight(live.*)) {
+    if (mlx.engine.canMoveTight(live.*)) {
         if (dst.ctx != null) _ = mlx.mlx_array_free(dst.*);
         dst.* = live.*;
         live.* = .{ .ctx = null };
@@ -1981,7 +1988,7 @@ test "SSMCheckpoint.release marks 0-byte checkpoints as released and shareSsmChe
 }
 
 test "ssmEvalHandles returns an error on faulted mlx_eval and ssmSnapshot falls back cleanly" {
-    const cpu = mlx.mlx_default_cpu_stream_new();
+    const cpu = mlx.engine.stream();
     defer _ = mlx.mlx_stream_free(cpu);
 
     var a = mlx.mlx_array_new();
@@ -2112,7 +2119,7 @@ test "ssmEvalHandles returns an error on faulted mlx_eval and ssmSnapshot falls 
 
 test "SSMCheckpoint.release invalidates layer count and restoreSsmCheckpoint rejects it (CacheBoundary.released_witness)" {
     // Anchored to `proof/ssm-gdn/CacheBoundary.lean`: `released_witness`, `release_still_fits`.
-    const cpu = mlx.mlx_default_cpu_stream_new();
+    const cpu = mlx.engine.stream();
     defer _ = mlx.mlx_stream_free(cpu);
 
     const conv_data = [_]f32{42.0};
@@ -2159,7 +2166,7 @@ test "SSMCheckpoint.release invalidates layer count and restoreSsmCheckpoint rej
 test "restoreSsmCheckpoint rolls back layers 0..k-1 on mid-layer failure (proof/ssm-gdn/CacheBoundary.lean)" {
     // Anchored to `proof/ssm-gdn_report.md` hazard #5: if layer 0 succeeds and setting layer 1's
     // conv or ssm handle fails, multi-layer install cleans up layer 0 and leaves no half-installed state.
-    const cpu = mlx.mlx_default_cpu_stream_new();
+    const cpu = mlx.engine.stream();
     defer _ = mlx.mlx_stream_free(cpu);
 
     const c0 = [_]f32{ 1.0, 2.0 };
@@ -2205,7 +2212,7 @@ test "restoreSsmCheckpoint rolls back layers 0..k-1 on mid-layer failure (proof/
 
 test "ssmRollbackFromCapture enforces capture bounds and verify_len consistency (SsmRollback.wrong_length_witness)" {
     // Anchored to `proof/ssm-gdn/SsmRollback.lean`: `captured`, `final_absent`, `wrong_length_witness`.
-    const cpu = mlx.mlx_default_cpu_stream_new();
+    const cpu = mlx.engine.stream();
     defer _ = mlx.mlx_stream_free(cpu);
 
     const conv_init = [_]f32{ 14.0, 15.0, 16.0 };
@@ -2251,7 +2258,7 @@ test "ssmRollbackFromCapture enforces capture bounds and verify_len consistency 
 // `patched_group` stays false, skipping `ssmDetachFromGroup` and leaving `dst` attached to the live group
 // with a corrupted half-patched group row (new conv_state + stale ssm_state).
 test "splithunt #1108: restoreSsmCheckpoint detaches live group when layer 0 fails mid-patch" {
-    const cpu = mlx.mlx_default_cpu_stream_new();
+    const cpu = mlx.engine.stream();
     defer _ = mlx.mlx_stream_free(cpu);
 
     const old_conv = [_]f32{ 1.0, 2.0, 10.0, 20.0 }; // [2, 1, 2]
@@ -2320,7 +2327,7 @@ test "splithunt #1108: restoreSsmCheckpoint detaches live group when layer 0 fai
 // and `entries[0].member_gen` untouched, so `group.matches(&ctxs)` STILL returns true and silently reuses the
 // corrupted half-patched layer-1 group row on the next batched decode tick!
 test "splithunt2: #1118 ssmRollbackFromCapture on layer > 0 must detach whole PersistentSsmGroup and invalidate matches()" {
-    const cpu = mlx.mlx_default_cpu_stream_new();
+    const cpu = mlx.engine.stream();
     defer _ = mlx.mlx_stream_free(cpu);
 
     const old_conv = [_]f32{ 1.0, 2.0, 10.0, 20.0 }; // [2, 1, 2]

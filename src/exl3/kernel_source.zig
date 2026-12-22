@@ -810,6 +810,146 @@ pub fn CfgCache(comptime Key: type, comptime CAP: usize) type {
     };
 }
 
+/// Minimal test-only direct Metal shader compiler & dispatcher for ad-hoc MSL reader/helper unit tests
+/// that are intentionally not part of shipping `sushi.metallib`. Uses the system Metal device directly
+/// without touching Cooler's precompiled pipeline cache or MLX.
+pub const TestMetalKernel = struct {
+    const id = ?*anyopaque;
+    const SEL = ?*anyopaque;
+    const MTLSize = extern struct { x: usize, y: usize, z: usize };
+
+    extern fn sel_registerName(name: [*:0]const u8) SEL;
+    extern fn objc_getClass(name: [*:0]const u8) id;
+    extern fn objc_msgSend() void;
+    extern fn objc_autoreleasePoolPush() ?*anyopaque;
+    extern fn objc_autoreleasePoolPop(pool: ?*anyopaque) void;
+    extern fn MTLCreateSystemDefaultDevice() id;
+
+    fn send(comptime R: type, target: id, comptime name: [:0]const u8, args: anytype) R {
+        const T = @typeInfo(@TypeOf(args)).@"struct".field_types;
+        const F = switch (T.len) {
+            0 => *const fn (id, SEL) callconv(.c) R,
+            1 => *const fn (id, SEL, T[0]) callconv(.c) R,
+            2 => *const fn (id, SEL, T[0], T[1]) callconv(.c) R,
+            3 => *const fn (id, SEL, T[0], T[1], T[2]) callconv(.c) R,
+            else => @compileError("TestMetalKernel.send: unsupported arity"),
+        };
+        const f: F = @ptrCast(&objc_msgSend);
+        return @call(.auto, f, .{ target, sel_registerName(name) } ++ args);
+    }
+
+    var cached_dev: id = null;
+    var cached_queue: id = null;
+
+    fn deviceAndQueue() !struct { dev: id, queue: id } {
+        if (cached_dev == null) {
+            cached_dev = MTLCreateSystemDefaultDevice() orelse return error.MetalUnavailable;
+            cached_queue = send(id, cached_dev, "newCommandQueue", .{}) orelse return error.MetalUnavailable;
+        }
+        return .{ .dev = cached_dev, .queue = cached_queue };
+    }
+
+    fn printNsError(tag: []const u8, ns_err: id) void {
+        const e = ns_err orelse return;
+        const desc = send(id, e, "localizedDescription", .{}) orelse return;
+        const utf8 = send(?[*:0]const u8, desc, "UTF8String", .{}) orelse return;
+        std.debug.print("[test-metal] {s}: {s}\n", .{ tag, std.mem.span(utf8) });
+    }
+
+    lib: id,
+    pso: id,
+
+    pub fn compile(source: [:0]const u8, fn_name: [:0]const u8, metal4: bool) !TestMetalKernel {
+        comptime std.debug.assert(@import("builtin").is_test);
+        const dq = try deviceAndQueue();
+        const pool = objc_autoreleasePoolPush();
+        defer objc_autoreleasePoolPop(pool);
+
+        const ns_src = send(id, objc_getClass("NSString"), "stringWithUTF8String:", .{source.ptr}) orelse return error.MetalCompile;
+        const opts = send(id, send(id, objc_getClass("MTLCompileOptions"), "alloc", .{}), "init", .{}) orelse return error.MetalCompile;
+        defer send(void, opts, "release", .{});
+        // Match `sushi.metallib` (`-fmetal-math-mode=safe`, `MTLMathModeSafe = 0`) for bit-exact GPU math.
+        send(void, opts, "setMathMode:", .{@as(usize, 0)});
+        if (metal4) send(void, opts, "setLanguageVersion:", .{@as(usize, 4 << 16)});
+
+        var ns_err: id = null;
+        const lib = send(id, dq.dev, "newLibraryWithSource:options:error:", .{ ns_src, opts, &ns_err }) orelse {
+            printNsError(fn_name, ns_err);
+            return error.MetalCompile;
+        };
+        errdefer send(void, lib, "release", .{});
+
+        const ns_fn = send(id, objc_getClass("NSString"), "stringWithUTF8String:", .{fn_name.ptr}) orelse return error.MetalCompile;
+        const fn_obj = send(id, lib, "newFunctionWithName:", .{ns_fn}) orelse return error.MetalCompile;
+        defer send(void, fn_obj, "release", .{});
+
+        ns_err = null;
+        const pso = send(id, dq.dev, "newComputePipelineStateWithFunction:error:", .{ fn_obj, &ns_err }) orelse {
+            printNsError(fn_name, ns_err);
+            return error.MetalCompile;
+        };
+        return .{ .lib = lib, .pso = pso };
+    }
+
+    pub fn deinit(self: TestMetalKernel) void {
+        send(void, self.pso, "release", .{});
+        send(void, self.lib, "release", .{});
+    }
+
+    pub fn run(self: TestMetalKernel, inputs: []const []const u8, outputs: []const []u8, grid: [3]usize, group: [3]usize) !void {
+        comptime std.debug.assert(@import("builtin").is_test);
+        const dq = try deviceAndQueue();
+        const pool = objc_autoreleasePoolPush();
+        defer objc_autoreleasePoolPop(pool);
+
+        var bufs: [32]id = @splat(null);
+        var n_bufs: usize = 0;
+        defer for (bufs[0..n_bufs]) |b| send(void, b, "release", .{});
+        if (inputs.len + outputs.len > bufs.len) return error.MetalBuffer;
+
+        for (inputs) |in_slice| {
+            const alloc_len: usize = @max(in_slice.len, 16);
+            const b = send(id, dq.dev, "newBufferWithLength:options:", .{ alloc_len, @as(usize, 0) }) orelse return error.MetalBuffer;
+            bufs[n_bufs] = b;
+            n_bufs += 1;
+            const dst = send([*]u8, b, "contents", .{});
+            if (in_slice.len > 0) @memcpy(dst[0..in_slice.len], in_slice);
+        }
+        const out_start = n_bufs;
+        for (outputs) |out_slice| {
+            const alloc_len: usize = @max(out_slice.len, 16);
+            const b = send(id, dq.dev, "newBufferWithLength:options:", .{ alloc_len, @as(usize, 0) }) orelse return error.MetalBuffer;
+            bufs[n_bufs] = b;
+            n_bufs += 1;
+            const dst = send([*]u8, b, "contents", .{});
+            @memset(dst[0..alloc_len], 0);
+        }
+
+        const cb = send(id, dq.queue, "commandBuffer", .{}) orelse return error.MetalCommand;
+        const enc = send(id, cb, "computeCommandEncoder", .{}) orelse return error.MetalCommand;
+        send(void, enc, "setComputePipelineState:", .{self.pso});
+        for (bufs[0..n_bufs], 0..) |b, idx| {
+            send(void, enc, "setBuffer:offset:atIndex:", .{ b, @as(usize, 0), idx });
+        }
+        const g_sz: MTLSize = .{ .x = grid[0], .y = grid[1], .z = grid[2] };
+        const tg_sz: MTLSize = .{ .x = @min(group[0], grid[0]), .y = @min(group[1], grid[1]), .z = @min(group[2], grid[2]) };
+        send(void, enc, "dispatchThreads:threadsPerThreadgroup:", .{ g_sz, tg_sz });
+        send(void, enc, "endEncoding", .{});
+        send(void, cb, "commit", .{});
+        send(void, cb, "waitUntilCompleted", .{});
+
+        const status = send(usize, cb, "status", .{});
+        if (status != 4) {
+            printNsError("commandBuffer", send(id, cb, "error", .{}));
+            return error.MetalCommand;
+        }
+        for (outputs, 0..) |out_slice, oi| {
+            const src = send([*]const u8, bufs[out_start + oi], "contents", .{});
+            if (out_slice.len > 0) @memcpy(out_slice, src[0..out_slice.len]);
+        }
+    }
+};
+
 const TestReaderArm = enum { lane, nax, simdmat };
 const TestReaderSpec = struct { n: u32, reader: TestReaderArm };
 
@@ -894,10 +1034,16 @@ fn weightReaderBatchAt(
     var arena = std.heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();
     const alloc = arena.allocator();
-    var slot: ?mlx.mlx_fast_metal_kernel = null;
-    const base_name = comptime "exl3_batch_" ++ tag ++ cbSuffix(cb) ++ winSuffix(win) ++ (if (raw) "_raw" else "_weights");
-    const k = try kernels.getNamedKernel(&slot, (try tableKernelName(alloc, dec, base_name)).ptr, &.{"trellis"}, &.{"result"}, source, try withTableRows(alloc, dec, header));
-    defer _ = mlx.mlx_fast_metal_kernel_free(k);
+    const hdr = try withTableRows(alloc, dec, header);
+    const full_src = try std.fmt.allocPrintSentinel(
+        alloc,
+        "#include <metal_stdlib>\nusing namespace metal;\n{s}\nkernel void exl3_test_batch(\n  const device ushort *trellis [[buffer(0)]],\n  device uint *result [[buffer(1)]],\n  uint3 thread_position_in_grid [[thread_position_in_grid]]) {{\n{s}\n}}\n",
+        .{ hdr, source },
+        0,
+    );
+    _ = tag;
+    const mk = try TestMetalKernel.compile(full_src, "exl3_test_batch", has_nax_or_lane);
+    defer mk.deinit();
 
     const max_n = comptime blk: {
         var m: u32 = 0;
@@ -907,24 +1053,13 @@ fn weightReaderBatchAt(
     const trellis_data = try alloc.alloc(u16, 128 * max_n);
     var prng = std.Random.DefaultPrng.init(430);
     for (trellis_data) |*v| v.* = prng.random().int(u16);
-    const tr = mlx.mlx_array_new_data(trellis_data.ptr, &.{ 128, @intCast(max_n) }, 2, .uint16);
-    defer _ = mlx.mlx_array_free(tr);
-
-    const cfg = mlx.mlx_fast_metal_kernel_config_new();
-    defer _ = mlx.mlx_fast_metal_kernel_config_free(cfg);
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, &.{ @intCast(specs.len), 128, 256 }, 3, .uint32));
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(cfg, 128, 1, 1));
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(cfg, 128 * 32, @intCast(specs.len), 1));
-    const inputs = mlx.mlx_vector_array_new_data(&.{tr}, 1);
-    defer _ = mlx.mlx_vector_array_free(inputs);
-    var outputs = mlx.mlx_vector_array_new();
-    defer _ = mlx.mlx_vector_array_free(outputs);
-    try mlx.check(mlx.mlx_fast_metal_kernel_apply(&outputs, k, inputs, cfg, s));
-    var result = mlx.mlx_array_new();
-    defer _ = mlx.mlx_array_free(result);
-    try mlx.check(mlx.mlx_vector_array_get(&result, outputs, 0));
-    try mlx.check(mlx.mlx_array_eval(result));
-    const got = mlx.mlx_array_data_uint32(result) orelse return error.U16Unreadable;
+    const got = try alloc.alloc(u32, specs.len * 128 * 256);
+    try mk.run(
+        &.{std.mem.sliceAsBytes(trellis_data)},
+        &.{std.mem.sliceAsBytes(got)},
+        .{ 128 * 32, specs.len, 1 },
+        .{ 128, 1, 1 },
+    );
 
     var perm: [exl3.TILE_VALUES]usize = undefined;
     exl3.tensorCorePerm(&perm);
@@ -1083,9 +1218,13 @@ fn weightReaderMulti(comptime tag: [:0]const u8, comptime specs: []const MultiRe
         break :blk buf ++ "}\n";
     };
 
-    var slot: ?mlx.mlx_fast_metal_kernel = null;
-    const k = try kernels.getNamedKernel(&slot, "exl3_multi_" ++ tag, &.{"trellis"}, &.{"result"}, source, header);
-    defer _ = mlx.mlx_fast_metal_kernel_free(k);
+    _ = tag;
+    const full_src = comptime "#include <metal_stdlib>\nusing namespace metal;\n" ++
+        header ++
+        "\nkernel void exl3_test_multi(\n  const device ushort *trellis [[buffer(0)]],\n  device uint *result [[buffer(1)]],\n  uint3 thread_position_in_grid [[thread_position_in_grid]]) {\n" ++
+        source ++ "\n}\n";
+    const mk = try TestMetalKernel.compile(full_src, "exl3_test_multi", has_nax_or_lane);
+    defer mk.deinit();
 
     const max_n = comptime blk: {
         var m: u32 = 0;
@@ -1096,24 +1235,14 @@ fn weightReaderMulti(comptime tag: [:0]const u8, comptime specs: []const MultiRe
     defer t.allocator.free(trellis_data);
     var prng = std.Random.DefaultPrng.init(430);
     for (trellis_data) |*v| v.* = prng.random().int(u16);
-    const tr = mlx.mlx_array_new_data(trellis_data.ptr, &.{ 128, @intCast(max_n) }, 2, .uint16);
-    defer _ = mlx.mlx_array_free(tr);
-
-    const cfg = mlx.mlx_fast_metal_kernel_config_new();
-    defer _ = mlx.mlx_fast_metal_kernel_config_free(cfg);
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, &.{ @intCast(specs.len), 128, 256 }, 3, .uint32));
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(cfg, 128, 1, 1));
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(cfg, 128 * 32, @intCast(specs.len), 1));
-    const inputs = mlx.mlx_vector_array_new_data(&.{tr}, 1);
-    defer _ = mlx.mlx_vector_array_free(inputs);
-    var outputs = mlx.mlx_vector_array_new();
-    defer _ = mlx.mlx_vector_array_free(outputs);
-    try mlx.check(mlx.mlx_fast_metal_kernel_apply(&outputs, k, inputs, cfg, s));
-    var result = mlx.mlx_array_new();
-    defer _ = mlx.mlx_array_free(result);
-    try mlx.check(mlx.mlx_vector_array_get(&result, outputs, 0));
-    try mlx.check(mlx.mlx_array_eval(result));
-    const got = mlx.mlx_array_data_uint32(result) orelse return error.U16Unreadable;
+    const got = try t.allocator.alloc(u32, specs.len * 128 * 256);
+    defer t.allocator.free(got);
+    try mk.run(
+        &.{std.mem.sliceAsBytes(trellis_data)},
+        &.{std.mem.sliceAsBytes(got)},
+        .{ 128 * 32, specs.len, 1 },
+        .{ 128, 1, 1 },
+    );
 
     for (specs, 0..) |sp, ci| {
         const base_off = ci * 128 * 256;
@@ -1201,32 +1330,33 @@ test "exl3 MCG, spec1 and std1 decode every codeword, masked and unmasked, throu
     const codes = try t.allocator.alloc(u32, 65536);
     defer t.allocator.free(codes);
     for (codes, 0..) |*v, i| v.* = @intCast(i);
-    const input = mlx.mlx_array_new_data(codes.ptr, &.{65536}, 1, .uint32);
-    defer _ = mlx.mlx_array_free(input);
-    const inputs = mlx.mlx_vector_array_new_data(&.{input}, 1);
-    defer _ = mlx.mlx_vector_array_free(inputs);
-    const cfg = mlx.mlx_fast_metal_kernel_config_new();
-    defer _ = mlx.mlx_fast_metal_kernel_config_free(cfg);
-    for (0..3) |_| try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, &.{65536}, 1, .uint32));
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(cfg, 128, 1, 1));
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(cfg, 65536, 1, 1));
+    const out_pairs = try t.allocator.alloc(u32, 65536);
+    defer t.allocator.free(out_pairs);
+    const out_stored = try t.allocator.alloc(u32, 65536);
+    defer t.allocator.free(out_stored);
+    const out_carried = try t.allocator.alloc(u32, 65536);
+    defer t.allocator.free(out_carried);
     // A window is one mask, w16 none; a table's rows are data the per-rate reader tests vary.
     inline for (.{ exl3.Codebook.mcg, exl3.Codebook.spec1, exl3.Codebook.std1 }) |cb| inline for (.{ exl3.Window.w12, exl3.Window.w16 }) |win| for (@as([]const ?u8, if (cb == .spec1) &.{kernels.SPEC1_W15.table} else if (cb == .std1) &.{kernels.STD1_W15.table} else &.{null})) |table| {
         const dec: exl3.Decode = .{ .codebook = cb, .window = win, .table = table };
-        var slot: ?mlx.mlx_fast_metal_kernel = null;
         var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
         defer arena.deinit();
-        const kernel = try kernels.getNamedKernel(&slot, (try tableKernelName(arena.allocator(), dec, comptime "exl3_half_pairs" ++ cbSuffix(cb) ++ winSuffix(win))).ptr, &.{"codes"}, &.{ "pairs", "stored", "carried" }, source, try withTableRows(arena.allocator(), dec, comptime codebookHelpers(cb, win)));
-        defer _ = mlx.mlx_fast_metal_kernel_free(kernel);
-        var outputs = mlx.mlx_vector_array_new();
-        defer _ = mlx.mlx_vector_array_free(outputs);
-        try mlx.check(mlx.mlx_fast_metal_kernel_apply(&outputs, kernel, inputs, cfg, s));
-        try mlx.check(mlx.mlx_eval(outputs));
-        for (0..3) |o| {
-            var result = mlx.mlx_array_new();
-            defer _ = mlx.mlx_array_free(result);
-            try mlx.check(mlx.mlx_vector_array_get(&result, outputs, o));
-            const got = mlx.mlx_array_data_uint32(result) orelse return error.U32Unreadable;
+        const hdr = try withTableRows(arena.allocator(), dec, comptime codebookHelpers(cb, win));
+        const full_src = try std.fmt.allocPrintSentinel(
+            arena.allocator(),
+            "#include <metal_stdlib>\nusing namespace metal;\n{s}\nkernel void exl3_half_pairs(\n  const device uint *codes [[buffer(0)]],\n  device uint *pairs [[buffer(1)]],\n  device uint *stored [[buffer(2)]],\n  device uint *carried [[buffer(3)]],\n  uint3 thread_position_in_grid [[thread_position_in_grid]]) {{\n{s}\n}}\n",
+            .{ hdr, source },
+            0,
+        );
+        const mk = try TestMetalKernel.compile(full_src, "exl3_half_pairs", false);
+        defer mk.deinit();
+        try mk.run(
+            &.{std.mem.sliceAsBytes(codes)},
+            &.{ std.mem.sliceAsBytes(out_pairs), std.mem.sliceAsBytes(out_stored), std.mem.sliceAsBytes(out_carried) },
+            .{ 65536, 1, 1 },
+            .{ 128, 1, 1 },
+        );
+        for ([_][]const u32{ out_pairs, out_stored, out_carried }, 0..) |got, o| {
             for (codes, 0..) |cw, i| {
                 const lo = hostWeight(@as(u16, @intCast(cw)) & win.scalarMask(), dec);
                 const hi = hostWeight(@as(u16, @intCast(65535 - cw)) & win.scalarMask(), dec);
@@ -1275,27 +1405,25 @@ test "exl3 PAIR1 decodes every codeword at every rate through both decode helper
     const codes = try t.allocator.alloc(u32, 65536);
     defer t.allocator.free(codes);
     for (codes, 0..) |*v, i| v.* = @intCast(i);
-    const input = mlx.mlx_array_new_data(codes.ptr, &.{65536}, 1, .uint32);
-    defer _ = mlx.mlx_array_free(input);
-    const inputs = mlx.mlx_vector_array_new_data(&.{input}, 1);
-    defer _ = mlx.mlx_vector_array_free(inputs);
-    const cfg = mlx.mlx_fast_metal_kernel_config_new();
-    defer _ = mlx.mlx_fast_metal_kernel_config_free(cfg);
-    for (0..3) |_| try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, &.{ 21, 65536 }, 2, .uint32));
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(cfg, 128, 1, 1));
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(cfg, 65536, 21, 1));
-    var slot: ?mlx.mlx_fast_metal_kernel = null;
-    const kernel = try kernels.getNamedKernel(&slot, "exl3_pair1_pairs_all_rates", &.{"codes"}, &.{ "pairs", "stored", "carried" }, source, comptime codebookHelpers(.pair1, .w16));
-    defer _ = mlx.mlx_fast_metal_kernel_free(kernel);
-    var outputs = mlx.mlx_vector_array_new();
-    defer _ = mlx.mlx_vector_array_free(outputs);
-    try mlx.check(mlx.mlx_fast_metal_kernel_apply(&outputs, kernel, inputs, cfg, s));
-    try mlx.check(mlx.mlx_eval(outputs));
-    for (0..3) |o| {
-        var result = mlx.mlx_array_new();
-        defer _ = mlx.mlx_array_free(result);
-        try mlx.check(mlx.mlx_vector_array_get(&result, outputs, o));
-        const got = mlx.mlx_array_data_uint32(result) orelse return error.U32Unreadable;
+    const out_pairs = try t.allocator.alloc(u32, 21 * 65536);
+    defer t.allocator.free(out_pairs);
+    const out_stored = try t.allocator.alloc(u32, 21 * 65536);
+    defer t.allocator.free(out_stored);
+    const out_carried = try t.allocator.alloc(u32, 21 * 65536);
+    defer t.allocator.free(out_carried);
+    const full_src = comptime "#include <metal_stdlib>\nusing namespace metal;\n" ++
+        codebookHelpers(.pair1, .w16) ++
+        "\nkernel void exl3_pair1_pairs_all_rates(\n  const device uint *codes [[buffer(0)]],\n  device uint *pairs [[buffer(1)]],\n  device uint *stored [[buffer(2)]],\n  device uint *carried [[buffer(3)]],\n  uint3 thread_position_in_grid [[thread_position_in_grid]]) {\n" ++
+        source ++ "\n}\n";
+    const mk = try TestMetalKernel.compile(full_src, "exl3_pair1_pairs_all_rates", false);
+    defer mk.deinit();
+    try mk.run(
+        &.{std.mem.sliceAsBytes(codes)},
+        &.{ std.mem.sliceAsBytes(out_pairs), std.mem.sliceAsBytes(out_stored), std.mem.sliceAsBytes(out_carried) },
+        .{ 65536, 21, 1 },
+        .{ 128, 1, 1 },
+    );
+    for ([_][]const u32{ out_pairs, out_stored, out_carried }, 0..) |got, o| {
         for (0..21) |row| {
             const n: u32 = @intCast(24 + 2 * row);
             const pair = exl3.pair1Pair(.{ .n = n }).?;
@@ -1491,58 +1619,39 @@ test "exl3 MMA subnormal fold is bit-exact across all 32768 w15 codewords on sim
     ;
 
     const dummy_data = [_]u32{0};
-    const dummy = mlx.mlx_array_new_data(&dummy_data, &.{1}, 1, .uint32);
-    defer _ = mlx.mlx_array_free(dummy);
-    const inputs = mlx.mlx_vector_array_new_data(&.{dummy}, 1);
-    defer _ = mlx.mlx_vector_array_free(inputs);
-
     var arena = std.heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();
     const alloc = arena.allocator();
 
     // 1. simdgroup_matrix<half, 8, 8> across all 32,768 w15 codewords (M1-M5)
     {
-        var slot: ?mlx.mlx_fast_metal_kernel = null;
         const header = try withTableRows(alloc, dec, comptime codebookHelpers(.spec1, .w15));
-        const k = try kernels.getNamedKernel(&slot, (try tableKernelName(alloc, dec, "exl3_subnormal_smat_spec1_w15")).ptr, &.{"dummy"}, &.{"out"}, smat_src, header);
-        defer _ = mlx.mlx_fast_metal_kernel_free(k);
-        const cfg = mlx.mlx_fast_metal_kernel_config_new();
-        defer _ = mlx.mlx_fast_metal_kernel_config_free(cfg);
-        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, &.{512 * 32}, 1, .uint32));
-        try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(cfg, 32, 1, 1));
-        try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(cfg, 512 * 32, 1, 1));
-        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "NHW", 80));
-        var outputs = mlx.mlx_vector_array_new();
-        defer _ = mlx.mlx_vector_array_free(outputs);
-        try mlx.check(mlx.mlx_fast_metal_kernel_apply(&outputs, k, inputs, cfg, s));
-        var res = mlx.mlx_array_new();
-        defer _ = mlx.mlx_array_free(res);
-        try mlx.check(mlx.mlx_vector_array_get(&res, outputs, 0));
-        try mlx.check(mlx.mlx_array_eval(res));
-        const got = mlx.mlx_array_data_uint32(res) orelse return error.U32Unreadable;
+        const full_src = try std.fmt.allocPrintSentinel(
+            alloc,
+            "#include <metal_stdlib>\nusing namespace metal;\n{s}\nkernel void exl3_subnormal_smat(\n  const device uint *dummy [[buffer(0)]],\n  device uint *out [[buffer(1)]],\n  uint3 threadgroup_position_in_grid [[threadgroup_position_in_grid]],\n  uint thread_index_in_simdgroup [[thread_index_in_simdgroup]]) {{\n  (void)dummy;\n  constexpr int NHW = 80;\n{s}\n}}\n",
+            .{ header, smat_src },
+            0,
+        );
+        const mk = try TestMetalKernel.compile(full_src, "exl3_subnormal_smat", false);
+        defer mk.deinit();
+        const got = try alloc.alloc(u32, 512 * 32);
+        try mk.run(&.{std.mem.sliceAsBytes(&dummy_data)}, &.{std.mem.sliceAsBytes(got)}, .{ 512 * 32, 1, 1 }, .{ 32, 1, 1 });
         for (0..512 * 32) |i| try t.expectEqual(@as(u32, 0), got[i]);
     }
 
     // 2. NAX matmul2d(relaxed_precision=true) across all 32,768 w15 codewords (M5+)
     if (kernels.gemmNaxOn()) {
-        var slot: ?mlx.mlx_fast_metal_kernel = null;
         const header = try withTableRows(alloc, dec, comptime naxHeader(.spec1, .w15));
-        const k = try kernels.getNamedKernel(&slot, (try tableKernelName(alloc, dec, "exl3_subnormal_nax_spec1_w15")).ptr, &.{"dummy"}, &.{"out"}, nax_src, header);
-        defer _ = mlx.mlx_fast_metal_kernel_free(k);
-        const cfg = mlx.mlx_fast_metal_kernel_config_new();
-        defer _ = mlx.mlx_fast_metal_kernel_config_free(cfg);
-        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, &.{64 * 32}, 1, .uint32));
-        try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(cfg, 32, 1, 1));
-        try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(cfg, 64 * 32, 1, 1));
-        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "NHW", 80));
-        var outputs = mlx.mlx_vector_array_new();
-        defer _ = mlx.mlx_vector_array_free(outputs);
-        try mlx.check(mlx.mlx_fast_metal_kernel_apply(&outputs, k, inputs, cfg, s));
-        var res = mlx.mlx_array_new();
-        defer _ = mlx.mlx_array_free(res);
-        try mlx.check(mlx.mlx_vector_array_get(&res, outputs, 0));
-        try mlx.check(mlx.mlx_array_eval(res));
-        const got = mlx.mlx_array_data_uint32(res) orelse return error.U32Unreadable;
+        const full_src = try std.fmt.allocPrintSentinel(
+            alloc,
+            "#include <metal_stdlib>\nusing namespace metal;\n{s}\nkernel void exl3_subnormal_nax(\n  const device uint *dummy [[buffer(0)]],\n  device uint *out [[buffer(1)]],\n  uint3 threadgroup_position_in_grid [[threadgroup_position_in_grid]],\n  uint thread_index_in_simdgroup [[thread_index_in_simdgroup]]) {{\n  (void)dummy;\n  constexpr int NHW = 80;\n{s}\n}}\n",
+            .{ header, nax_src },
+            0,
+        );
+        const mk = try TestMetalKernel.compile(full_src, "exl3_subnormal_nax", true);
+        defer mk.deinit();
+        const got = try alloc.alloc(u32, 64 * 32);
+        try mk.run(&.{std.mem.sliceAsBytes(&dummy_data)}, &.{std.mem.sliceAsBytes(got)}, .{ 64 * 32, 1, 1 }, .{ 32, 1, 1 });
         for (0..64 * 32) |i| try t.expectEqual(@as(u32, 0), got[i]);
     }
 }
@@ -1781,39 +1890,27 @@ test "exl3 PAIR1 4-group helpers match host decodePair across all 21 rates" {
         break :blk buf ++ "}\n*mac_err = bad;\n";
     };
 
-    var slot: ?mlx.mlx_fast_metal_kernel = null;
-    const k = try kernels.getNamedKernel(&slot, "exl3_pair1_4grp_all21", &.{"trellis"}, &.{ "result", "errs" }, source, comptime codebookHelpers(.pair1, .w16));
-    defer _ = mlx.mlx_fast_metal_kernel_free(k);
+    const full_src = comptime "#include <metal_stdlib>\nusing namespace metal;\n" ++
+        codebookHelpers(.pair1, .w16) ++
+        "\nkernel void exl3_pair1_4grp_all21(\n  const device ushort *trellis [[buffer(0)]],\n  device uint *result [[buffer(1)]],\n  device uint *errs [[buffer(2)]],\n  uint3 thread_position_in_grid [[thread_position_in_grid]]) {\n" ++
+        source ++ "\n}\n";
+    const mk = try TestMetalKernel.compile(full_src, "exl3_pair1_4grp_all21", false);
+    defer mk.deinit();
 
     const trellis_data = try t.allocator.alloc(u16, 16 * 64);
     defer t.allocator.free(trellis_data);
     var prng = std.Random.DefaultPrng.init(0x50414952);
     for (trellis_data) |*v| v.* = prng.random().int(u16);
-    const tr = mlx.mlx_array_new_data(trellis_data.ptr, &.{ 16, 64 }, 2, .uint16);
-    defer _ = mlx.mlx_array_free(tr);
-
-    const cfg = mlx.mlx_fast_metal_kernel_config_new();
-    defer _ = mlx.mlx_fast_metal_kernel_config_free(cfg);
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, &.{ 21, 16, 256 }, 3, .uint32));
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, &.{ 21, 16, 32 }, 3, .uint32));
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(cfg, 128, 1, 1));
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(cfg, 16 * 32, 21, 1));
-    const inputs = mlx.mlx_vector_array_new_data(&.{tr}, 1);
-    defer _ = mlx.mlx_vector_array_free(inputs);
-    var outputs = mlx.mlx_vector_array_new();
-    defer _ = mlx.mlx_vector_array_free(outputs);
-    try mlx.check(mlx.mlx_fast_metal_kernel_apply(&outputs, k, inputs, cfg, s));
-    try mlx.check(mlx.mlx_eval(outputs));
-
-    var res = mlx.mlx_array_new();
-    defer _ = mlx.mlx_array_free(res);
-    try mlx.check(mlx.mlx_vector_array_get(&res, outputs, 0));
-    const got = mlx.mlx_array_data_uint32(res) orelse return error.U32Unreadable;
-
-    var err_arr = mlx.mlx_array_new();
-    defer _ = mlx.mlx_array_free(err_arr);
-    try mlx.check(mlx.mlx_vector_array_get(&err_arr, outputs, 1));
-    const got_err = mlx.mlx_array_data_uint32(err_arr) orelse return error.U32Unreadable;
+    const got = try t.allocator.alloc(u32, 21 * 16 * 256);
+    defer t.allocator.free(got);
+    const got_err = try t.allocator.alloc(u32, 21 * 16 * 32);
+    defer t.allocator.free(got_err);
+    try mk.run(
+        &.{std.mem.sliceAsBytes(trellis_data)},
+        &.{ std.mem.sliceAsBytes(got), std.mem.sliceAsBytes(got_err) },
+        .{ 16 * 32, 21, 1 },
+        .{ 128, 1, 1 },
+    );
     for (0..21 * 16 * 32) |i| try t.expectEqual(@as(u32, 0), got_err[i]);
 
     for (0..21) |row| {

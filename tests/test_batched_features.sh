@@ -30,9 +30,9 @@ N="$SUSHI_NONCE"
 TOOLS='[{"type":"function","function":{"name":"save_note","parameters":{"type":"object","properties":{"text":{"type":"string"},"tag":{"type":"string"}},"required":["text","tag"]}}}]'
 SCHEMA='{"type":"json_schema","json_schema":{"name":"p","strict":true,"schema":{"type":"object","properties":{"animal":{"type":"string","enum":["cat","dog","owl"]},"legs":{"type":"integer"}},"required":["animal","legs"],"additionalProperties":false}}}'
 LONG="$N Write a 250-word essay about the ocean."
-# GLM's template has no thinking-off mode: low effort and a cap that leaves room for content after the thought.
+# Arches whose template has no thinking-off mode use low effort and a cap that leaves room for content after the thought.
 case "$SUSHI_ARCH" in
-    glm5_next) LP_THINK='"reasoning_effort":"low"'; LP_MAX=600 ;;
+    step5_vl | mistral5) LP_THINK='"reasoning_effort":"low"'; LP_MAX=600 ;;
     *) LP_THINK='"enable_thinking":false'; LP_MAX=60 ;;
 esac
 
@@ -48,12 +48,7 @@ wait $P1 $P2 $P3 $P4 $P5 $P6 $P7
 
 # engagement: the group really formed
 # Engagement lines are logged once per process, so an earlier script on this boot may have logged it: read the whole log.
-if [ "$SUSHI_ARCH" = glm5_next ]; then
-    # GLM logs no engagement line; its batched path ends a request with `path=batch`.
-    SLOTS=$(grep -c "path=batch" "$SUSHI_LOG")
-else
-    SLOTS=$(grep -oE "\[batched\] .*engaged \(slots=[0-9]+" "$SUSHI_LOG" | grep -oE "[0-9]+$" | sort -n | tail -1)
-fi
+SLOTS=$(grep -oE "\[batched\] .*engaged \(slots=[0-9]+" "$SUSHI_LOG" | grep -oE "[0-9]+$" | sort -n | tail -1)
 [[ -n "$SLOTS" && "$SLOTS" -ge 2 ]] && ok "batched decode engaged ($SLOTS)" || bad "batched decode engaged" "no [batched] engaged line with slots>=2"
 
 # tools (stream): the call carries its own code, args valid JSON

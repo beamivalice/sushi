@@ -10,6 +10,8 @@ const builtin = @import("builtin");
 const log = @import("log.zig");
 const timeline = @import("timeline_trace.zig");
 const expectError = @import("test_expect.zig").expectError;
+const split = @import("unit_split.zig");
+const cooler_call = @import("cooler_call.zig");
 
 pub const id = ?*anyopaque;
 const SEL = ?*anyopaque;
@@ -226,11 +228,13 @@ threadlocal var error_len: usize = 0;
 
 /// What Metal said about the last `Error` on this thread's device calls; empty when it said nothing.
 pub fn lastError() []const u8 {
+    if (comptime split.call_cooler_extern) return cooler_call.call("metal_lastError", .{});
     return error_text[0..error_len];
 }
 
 /// Records a human-readable error message for `lastError()` when a cooler refusal occurs outside a Metal API call.
 pub fn setError(what: []const u8) void {
+    if (comptime split.call_cooler_extern) return cooler_call.call("metal_setError", .{what});
     noteError(null, what);
 }
 
@@ -333,12 +337,14 @@ fn rawDevice() id {
 /// Cooler's command queue or residency sets. Safe to call concurrently from any thread (e.g. HTTP `/props`).
 /// Returns 0 if no Metal device is available.
 pub fn allocatedBytes() u64 {
+    if (comptime split.call_cooler_extern) return cooler_call.call("metal_allocatedBytes", .{});
     const raw = rawDevice() orelse return 0;
     return send(usize, raw, "currentAllocatedSize", .{});
 }
 
 /// IOKit `MTLDevice.registryID` queried via `rawDevice()` without initializing Cooler's queue or residency sets.
 pub fn rawRegistryId() ?u64 {
+    if (comptime split.call_cooler_extern) return cooler_call.call("metal_rawRegistryId", .{});
     const raw = rawDevice() orelse return null;
     return send(u64, raw, "registryID", .{});
 }
@@ -350,16 +356,19 @@ var gpu_unhealthy = std.atomic.Value(bool).init(false);
 
 // Connection threads never borrow a queue pointer across replacement.
 pub fn healthFault() ?[]const u8 {
+    if (comptime split.call_cooler_extern) return cooler_call.call("metal_healthFault", .{});
     if (isMetal4Stalled() or gpu_unhealthy.load(.acquire)) return "metal_queue_stalled";
     return null;
 }
 
 /// True while any retired Metal 4 queue state is still awaiting completion before destruction.
 pub fn hasRetiredQueues() bool {
+    if (comptime split.call_cooler_extern) return cooler_call.call("metal_hasRetiredQueues", .{});
     return has_retired.load(.acquire);
 }
 
 pub fn isMetal4Stalled() bool {
+    if (comptime split.call_cooler_extern) return cooler_call.call("metal_isMetal4Stalled", .{});
     if (!deviceInitialized()) return false;
     _ = std.c.pthread_mutex_lock(&shared_mu);
     defer _ = std.c.pthread_mutex_unlock(&shared_mu);
@@ -368,17 +377,20 @@ pub fn isMetal4Stalled() bool {
 }
 
 pub fn recoverStalledQueue() void {
+    if (comptime split.call_cooler_extern) return cooler_call.call("metal_recoverStalledQueue", .{});
     if (isMetal4Stalled()) _ = shared.recoverAfterStall();
 }
 
 /// True once Cooler's `device()` (command queue + residency sets) has been initialized.
 pub fn deviceInitialized() bool {
+    if (comptime split.call_cooler_extern) return cooler_call.call("metal_deviceInitialized", .{});
     return shared_ready.load(.acquire);
 }
 
 /// The system GPU, which is the one MLX opens, and our queue on it. Opened once and kept for the process.
 /// Thread-safe via double-checked atomic load + pthread mutex.
 pub fn device() Error!*const Device {
+    if (comptime split.call_cooler_extern) return cooler_call.call("metal_device", .{});
     if (shared_ready.load(.acquire)) return &shared;
     _ = std.c.pthread_mutex_lock(&shared_mu);
     defer _ = std.c.pthread_mutex_unlock(&shared_mu);
@@ -416,6 +428,7 @@ var any_dirty: std.atomic.Value(bool) = .init(false);
 
 /// How many residency sets hold the engine's buffers, and the bytes in them.
 pub fn residentSets() struct { count: usize, bytes: usize } {
+    if (comptime split.call_cooler_extern) return cooler_call.call("metal_residentSets", .{});
     _ = std.c.pthread_mutex_lock(&sets_mu);
     defer _ = std.c.pthread_mutex_unlock(&sets_mu);
     var bytes: usize = 0;
@@ -434,11 +447,13 @@ pub fn setResidentCapForTest(bytes: usize) usize {
 /// Tells the driver of every buffer added to or taken from a set since the last time. A pass does it as it is handed
 /// over; a release that no pass follows (an unload, a trim while idle) needs it said, or the set keeps the pages.
 pub fn commitResident() void {
+    if (comptime split.call_cooler_extern) return cooler_call.call("metal_commitResident", .{});
     commitSets();
 }
 
 /// Whether a set holds a change the driver has not been told of.
 pub fn residentDirty() bool {
+    if (comptime split.call_cooler_extern) return cooler_call.call("metal_residentDirty", .{});
     return any_dirty.load(.acquire);
 }
 
@@ -459,6 +474,7 @@ var touch_scratch: ?Buffer = null;
 pub var touches: u64 = 0;
 
 pub fn touchesCount() u64 {
+    if (comptime split.call_cooler_extern) return cooler_call.call("metal_touchesCount", .{});
     return @atomicLoad(u64, &touches, .acquire);
 }
 
@@ -528,11 +544,13 @@ pub const BinaryArchive = struct {
     raw: id,
 
     pub fn release(a: BinaryArchive) void {
+        if (comptime split.call_cooler_extern) return cooler_call.call("metal_BinaryArchive_release", .{a});
         send(void, a.raw, "release", .{});
     }
 
     /// Writes the archive's compiled binaries to `path`.
     pub fn serialize(a: BinaryArchive, path: [:0]const u8) Error!void {
+        if (comptime split.call_cooler_extern) return cooler_call.call("metal_BinaryArchive_serialize", .{a, path});
         const pool = objc_autoreleasePoolPush();
         defer objc_autoreleasePoolPop(pool);
         var ns_error: id = null;
@@ -590,6 +608,7 @@ var metal4_timing_env_cached: std.atomic.Value(u8) = .init(0); // 0=unset, 1=off
 /// Whether `SUSHI_METAL4_TIMING=1` forces per-commit `MTL4CommitOptions` feedback timing even when
 /// `SUSHI_ENGINE_KERNEL_PROF` is off. Default is `false` so the hot non-profiling path omits `MTL4CommitOptions`.
 pub fn metal4TimingEnabled() bool {
+    if (comptime split.call_cooler_extern) return cooler_call.call("metal_metal4TimingEnabled", .{});
     const cur = metal4_timing_env_cached.load(.acquire);
     if (cur != 0) return cur == 2;
     const on = parseMetal4Env(std.c.getenv("SUSHI_METAL4_TIMING")) == .force_on;
@@ -604,6 +623,7 @@ var metal4_err_feedback_cached: std.atomic.Value(u8) = .init(0); // 0=unset, 1=o
 /// `M4State` and surfaced by `Committed.failed()` / `Committed.wait()`. Enabled by default; set
 /// `SUSHI_METAL4_ERR_FEEDBACK=0` to disable for A/B overhead measurement.
 pub fn metal4ErrorFeedbackEnabled() bool {
+    if (comptime split.call_cooler_extern) return cooler_call.call("metal_metal4ErrorFeedbackEnabled", .{});
     const cur = metal4_err_feedback_cached.load(.acquire);
     if (cur != 0) return cur == 2;
     const on = parseMetal4Env(std.c.getenv("SUSHI_METAL4_ERR_FEEDBACK")) != .force_off;
@@ -613,6 +633,7 @@ pub fn metal4ErrorFeedbackEnabled() bool {
 
 /// True when Cooler's initialized `device()` is running on the Metal 4 (`MTL4*`) backend.
 pub fn isMetal4Active() bool {
+    if (comptime split.call_cooler_extern) return cooler_call.call("metal_isMetal4Active", .{});
     if (!deviceInitialized()) return false;
     _ = std.c.pthread_mutex_lock(&shared_mu);
     defer _ = std.c.pthread_mutex_unlock(&shared_mu);
@@ -1744,11 +1765,13 @@ pub const Device = struct {
 
     /// What Metal has allocated for this process on the device: every buffer, heap and resource, MLX's included.
     pub fn currentAllocatedSize(dev: *const Device) usize {
+        if (comptime split.call_cooler_extern) return cooler_call.call("metal_Device_currentAllocatedSize", .{dev});
         return send(usize, dev.raw, "currentAllocatedSize", .{});
     }
 
     /// Metal's `MTLDevice.recommendedMaxWorkingSetSize` queried directly without opening Cooler's command queue.
     pub fn recommendedMaxWorkingSetSize() usize {
+        if (comptime split.call_cooler_extern) return cooler_call.call("metal_Device_recommendedMaxWorkingSetSize", .{});
         if (comptime builtin.os.tag != .macos) return 0;
         const raw = rawDevice() orelse return 0;
         return send(usize, raw, "recommendedMaxWorkingSetSize", .{});
@@ -1756,16 +1779,19 @@ pub const Device = struct {
 
     /// Maximum single `MTLBuffer` allocation length in bytes supported by this device (`MTLDevice.maxBufferLength`).
     pub fn maxBufferLength(dev: *const Device) usize {
+        if (comptime split.call_cooler_extern) return cooler_call.call("metal_Device_maxBufferLength", .{dev});
         return send(usize, dev.raw, "maxBufferLength", .{});
     }
 
     /// The IOKit registry identifier (`MTLDevice.registryID`) for per-device variant caches.
     pub fn registryId(dev: *const Device) u64 {
+        if (comptime split.call_cooler_extern) return cooler_call.call("metal_Device_registryId", .{dev});
         return send(u64, dev.raw, "registryID", .{});
     }
 
     /// The compiled library at `path` (a `.metallib`).
     pub fn load(dev: *const Device, path: [:0]const u8) Error!Library {
+        if (comptime split.call_cooler_extern) return cooler_call.call("metal_Device_load", .{dev, path});
         const pool = objc_autoreleasePoolPush();
         defer objc_autoreleasePoolPop(pool);
         var ns_error: id = null;
@@ -1783,15 +1809,18 @@ pub const Device = struct {
     /// `MTLMathFloatingPointFunctionsPrecise` (`1`) on macOS 15+, falling back to
     /// `fastMathEnabled = NO` on older SDKs.
     pub fn compileSource(dev: *const Device, source: [:0]const u8, safe_math: bool) Error!Library {
+        if (comptime split.call_cooler_extern) return cooler_call.call("metal_Device_compileSource", .{dev, source, safe_math});
         return dev.compileSourceVersion(source, safe_math, false);
     }
 
     pub fn supportsNax(dev: *const Device) bool {
+        if (comptime split.call_cooler_extern) return cooler_call.call("metal_Device_supportsNax", .{dev});
         return send(u8, dev.raw, "supportsFamily:", .{@as(isize, 1010)}) != 0 and
             send(u8, dev.raw, "supportsFamily:", .{mtl_gpu_family_metal4}) != 0;
     }
 
     pub fn compileSourceVersion(dev: *const Device, source: [:0]const u8, safe_math: bool, metal4: bool) Error!Library {
+        if (comptime split.call_cooler_extern) return cooler_call.call("metal_Device_compileSourceVersion", .{dev, source, safe_math, metal4});
         const pool = objc_autoreleasePoolPush();
         defer objc_autoreleasePoolPop(pool);
         var ns_error: id = null;
@@ -1827,6 +1856,7 @@ pub const Device = struct {
     /// so secondary compute work (e.g. encoder search/factor or concurrent Hessian Grams) can overlap
     /// without serializing behind `dev`'s primary queue.
     pub fn newQueue(dev: *const Device) Error!Queue {
+        if (comptime split.call_cooler_extern) return cooler_call.call("metal_Device_newQueue", .{dev});
         const m4: ?*M4State = if (dev.m4 != null) probeMetal4(dev.raw) else null;
         errdefer if (m4) |s| s.deinit();
         const queue: id = if (m4 == null)
@@ -1850,16 +1880,19 @@ pub const Device = struct {
 
     /// The compute pipeline of `function`, a kernel `lib` holds.
     pub fn pipelineOf(dev: *const Device, lib: Library, function: [:0]const u8) Error!Pipeline {
+        if (comptime split.call_cooler_extern) return cooler_call.call("metal_Device_pipelineOf", .{dev, lib, function});
         return dev.pipelineOfConstants(lib, function, &.{}, &.{});
     }
 
     /// `pipelineOf` for a function specialized by boolean function constants, as MLX builds its matmul kernels.
     pub fn pipelineOfFlags(dev: *const Device, lib: Library, function: [:0]const u8, flags: []const Flag) Error!Pipeline {
+        if (comptime split.call_cooler_extern) return cooler_call.call("metal_Device_pipelineOfFlags", .{dev, lib, function, flags});
         return dev.pipelineOfConstants(lib, function, flags, &.{});
     }
 
     /// `pipelineOfFlags` with int function constants as well.
     pub fn pipelineOfConstants(dev: *const Device, lib: Library, function: [:0]const u8, flags: []const Flag, ints: []const IntConstant) Error!Pipeline {
+        if (comptime split.call_cooler_extern) return cooler_call.call("metal_Device_pipelineOfConstants", .{dev, lib, function, flags, ints});
         const pool = objc_autoreleasePoolPush();
         defer objc_autoreleasePoolPop(pool);
         var ns_error: id = null;
@@ -1882,6 +1915,7 @@ pub const Device = struct {
 
     /// Opens an existing `MTLBinaryArchive` from `path`, or creates an empty one when `path` is null.
     pub fn newBinaryArchive(dev: *const Device, path: ?[:0]const u8) Error!BinaryArchive {
+        if (comptime split.call_cooler_extern) return cooler_call.call("metal_Device_newBinaryArchive", .{dev, path});
         const pool = objc_autoreleasePoolPush();
         defer objc_autoreleasePoolPop(pool);
         var ns_error: id = null;
@@ -1900,7 +1934,8 @@ pub const Device = struct {
     }
 
     /// Adds a compute pipeline function (with optional specialization constants) from `lib` into `archive`.
-    pub fn addComputeToArchive(_: *const Device, archive: BinaryArchive, lib: Library, function: [:0]const u8, flags: []const Flag, ints: []const IntConstant) Error!void {
+    pub fn addComputeToArchive(dev: *const Device, archive: BinaryArchive, lib: Library, function: [:0]const u8, flags: []const Flag, ints: []const IntConstant) Error!void {
+        if (comptime split.call_cooler_extern) return cooler_call.call("metal_Device_addComputeToArchive", .{dev, archive, lib, function, flags, ints});
         const pool = objc_autoreleasePoolPush();
         defer objc_autoreleasePoolPop(pool);
         var ns_error: id = null;
@@ -1926,6 +1961,7 @@ pub const Device = struct {
         ints: []const IntConstant,
         fail_on_miss: bool,
     ) Error!Pipeline {
+        if (comptime split.call_cooler_extern) return cooler_call.call("metal_Device_pipelineFromArchive", .{dev, archive, lib, function, flags, ints, fail_on_miss});
         const pool = objc_autoreleasePoolPush();
         defer objc_autoreleasePoolPop(pool);
         var ns_error: id = null;
@@ -1954,6 +1990,7 @@ pub const Device = struct {
 
     /// A zeroed buffer of `len` bytes that Metal allocates.
     pub fn alloc(dev: *const Device, len: usize) Error!Buffer {
+        if (comptime split.call_cooler_extern) return cooler_call.call("metal_Device_alloc", .{dev, len});
         const raw = send(id, dev.raw, "newBufferWithLength:options:", .{ @max(len, 1), alias_options }) orelse {
             noteError(null, "Metal refused a buffer");
             return error.MetalBuffer;
@@ -1964,6 +2001,7 @@ pub const Device = struct {
 
     /// A zeroed buffer of `len` bytes for the plan's arena, in residency sets of its own.
     pub fn allocArena(dev: *const Device, len: usize) Error!Buffer {
+        if (comptime split.call_cooler_extern) return cooler_call.call("metal_Device_allocArena", .{dev, len});
         const raw = send(id, dev.raw, "newBufferWithLength:options:", .{ @max(len, 1), alias_options }) orelse {
             noteError(null, "Metal refused the arena's buffer");
             return error.MetalBuffer;
@@ -1975,6 +2013,7 @@ pub const Device = struct {
     /// A buffer over `len` bytes at the page-aligned `ptr`, which the caller keeps mapped until the buffer is released
     /// and every pass that binds it has run. No copy: the pages are wired once, under this buffer.
     pub fn wrap(dev: *const Device, ptr: [*]u8, len: usize) Error!Buffer {
+        if (comptime split.call_cooler_extern) return cooler_call.call("metal_Device_wrap", .{dev, ptr, len});
         const raw = send(id, dev.raw, "newBufferWithBytesNoCopy:length:options:deallocator:", .{ ptr, len, alias_options, @as(id, null) }) orelse {
             noteError(null, "Metal refused a buffer over mapped memory");
             return error.MetalBuffer;
@@ -1998,6 +2037,7 @@ pub const Device = struct {
     // Inference thread only. The failing request still receives the original
     // NSError, even when the replacement queue or its scratch allocation fails.
     pub fn recoverAfterStall(dev: *Device) bool {
+        if (comptime split.call_cooler_extern) return cooler_call.call("metal_Device_recoverAfterStall", .{dev});
         return dev.recoverWithCanary(canary);
     }
 
@@ -2064,14 +2104,17 @@ pub const Device = struct {
 
     /// Keep the attached sets resident during idle periods.
     pub fn touch(dev: *const Device) void {
+        if (comptime split.call_cooler_extern) return cooler_call.call("metal_Device_touch", .{dev});
         if (!dev.touchInner(false, m4_wait_timeout_ms) and isMetal4Stalled()) recoverStalledQueue();
     }
 
     pub fn touchSync(dev: *const Device) void {
+        if (comptime split.call_cooler_extern) return cooler_call.call("metal_Device_touchSync", .{dev});
         if (!dev.touchInner(true, m4_wait_timeout_ms) and isMetal4Stalled()) recoverStalledQueue();
     }
 
     pub fn touchAfterEviction(dev: *const Device) void {
+        if (comptime split.call_cooler_extern) return cooler_call.call("metal_Device_touchAfterEviction", .{dev});
         if (!dev.canary()) recoverStalledQueue();
     }
 
@@ -2151,10 +2194,12 @@ pub const Device = struct {
     }
 
     pub fn fence(dev: *const Device) Error!Fence {
+        if (comptime split.call_cooler_extern) return cooler_call.call("metal_Device_fence", .{dev});
         return .{ .raw = send(id, dev.raw, "newFence", .{}) orelse return error.MetalUnavailable };
     }
 
     pub fn sharedEvent(dev: *const Device) Error!SharedEvent {
+        if (comptime split.call_cooler_extern) return cooler_call.call("metal_Device_sharedEvent", .{dev});
         return .{ .raw = send(id, dev.raw, "newSharedEvent", .{}) orelse return error.MetalUnavailable };
     }
 
@@ -2172,6 +2217,7 @@ pub const Device = struct {
 
     /// A command buffer with one compute encoder whose dispatches run in the order they are encoded.
     pub fn begin(dev: *const Device) Pass {
+        if (comptime split.call_cooler_extern) return cooler_call.call("metal_Device_begin", .{dev});
         const pool = objc_autoreleasePoolPush();
         defer objc_autoreleasePoolPop(pool);
         if (has_retired.load(.acquire)) reapRetired();
@@ -2196,6 +2242,7 @@ pub const Device = struct {
     /// A command buffer with one compute encoder whose dispatches may overlap, held in `rec` until `Pass.replay`
     /// encodes them by level. The encoder is opened lazily in `replay` so `waitSharedEvent` can be encoded beforehand.
     pub fn beginConcurrent(dev: *const Device, rec: *Recorder) Pass {
+        if (comptime split.call_cooler_extern) return cooler_call.call("metal_Device_beginConcurrent", .{dev, rec});
         const pool = objc_autoreleasePoolPush();
         defer objc_autoreleasePoolPop(pool);
         rec.clear();
@@ -2237,6 +2284,7 @@ pub const Queue = struct {
     }
 
     pub fn isStalled(q: *const Queue) bool {
+        if (comptime split.call_cooler_extern) return cooler_call.call("metal_Queue_isStalled", .{q});
         const m4 = q.m4 orelse return false;
         return m4.stalled_val.load(.acquire) != 0;
     }
@@ -2244,6 +2292,7 @@ pub const Queue = struct {
     /// Recovers a stalled Metal 4 secondary `Queue` (mirroring `Device.recoverAfterStall`).
     /// Returns true if the queue is healthy or recovered, false if both Metal 4 and Metal 3 failed.
     pub fn recoverAfterStall(q: *Queue) bool {
+        if (comptime split.call_cooler_extern) return cooler_call.call("metal_Queue_recoverAfterStall", .{q});
         const old = q.m4 orelse return !gpu_unhealthy.load(.acquire);
         const stalled = old.stalled_val.load(.acquire);
         if (stalled == 0) return true;
@@ -2283,6 +2332,7 @@ pub const Queue = struct {
 
     /// A command buffer on this queue with one serial compute encoder.
     pub fn begin(q: *Queue) Pass {
+        if (comptime split.call_cooler_extern) return cooler_call.call("metal_Queue_begin", .{q});
         const pool = objc_autoreleasePoolPush();
         defer objc_autoreleasePoolPop(pool);
         if (has_retired.load(.acquire)) reapRetired();
@@ -2310,6 +2360,7 @@ pub const Queue = struct {
     }
 
     pub fn deinit(q: *Queue) void {
+        if (comptime split.call_cooler_extern) return cooler_call.call("metal_Queue_deinit", .{q});
         if (q.m4) |m4| {
             const done = m4.lastSubmitted();
             if (done > 0) _ = m4.waitEvent(done, null, m4_wait_timeout_ms);
@@ -2328,11 +2379,13 @@ pub const Library = struct {
     raw: id,
 
     pub fn release(l: Library) void {
+        if (comptime split.call_cooler_extern) return cooler_call.call("metal_Library_release", .{l});
         send(void, l.raw, "release", .{});
     }
 
     /// Names of every kernel function compiled into `l`, owned by the caller.
     pub fn functionNames(l: Library, a: std.mem.Allocator) error{OutOfMemory}![][]u8 {
+        if (comptime split.call_cooler_extern) return cooler_call.call("metal_Library_functionNames", .{l, a});
         const pool = objc_autoreleasePoolPush();
         defer objc_autoreleasePoolPop(pool);
         const arr = send(id, l.raw, "functionNames", .{});
@@ -2358,6 +2411,7 @@ pub const Fence = struct {
     raw: id,
 
     pub fn release(f: Fence) void {
+        if (comptime split.call_cooler_extern) return cooler_call.call("metal_Fence_release", .{f});
         send(void, f.raw, "release", .{});
     }
 };
@@ -2455,6 +2509,7 @@ pub const SharedEventListener = struct {
     box: *SharedEventWaitBox,
 
     pub fn init() error{OutOfMemory}!SharedEventListener {
+        if (comptime split.call_cooler_extern) return cooler_call.call("metal_SharedEventListener_init", .{});
         const box = try std.heap.c_allocator.create(SharedEventWaitBox);
         box.* = .{};
         var raw: id = null;
@@ -2475,6 +2530,7 @@ pub const SharedEventListener = struct {
     }
 
     pub fn deinit(self: *SharedEventListener) void {
+        if (comptime split.call_cooler_extern) return cooler_call.call("metal_SharedEventListener_deinit", .{self});
         self.abort();
         if (self.raw) |r| {
             send(void, r, "release", .{});
@@ -2485,21 +2541,25 @@ pub const SharedEventListener = struct {
 
     /// Marks the listener aborted and immediately wakes any thread blocked in `waitHybrid`.
     pub fn abort(self: *SharedEventListener) void {
+        if (comptime split.call_cooler_extern) return cooler_call.call("metal_SharedEventListener_abort", .{self});
         self.box.setAborted(true);
     }
 
     /// Clears a previous abort state so the listener can be reused after recovery.
     pub fn resetAbort(self: *SharedEventListener) void {
+        if (comptime split.call_cooler_extern) return cooler_call.call("metal_SharedEventListener_resetAbort", .{self});
         self.box.setAborted(false);
     }
 
     pub fn isAborted(self: *const SharedEventListener) bool {
+        if (comptime split.call_cooler_extern) return cooler_call.call("metal_SharedEventListener_isAborted", .{self});
         return self.box.aborted.load(.acquire);
     }
 
     /// Waits for `ev.signaledValue() >= val` using a `spin_us` hybrid spin (default 50 us)
     /// followed by a zero-CPU `MTLSharedEventListener` blocking wait (with instant abort wakeup).
     pub fn waitHybrid(self: *SharedEventListener, ev: SharedEvent, val: u64, spin_us: u64, timeout_ms: u64) WaitOutcome {
+        if (comptime split.call_cooler_extern) return cooler_call.call("metal_SharedEventListener_waitHybrid", .{self, ev, val, spin_us, timeout_ms});
         if (ev.signaledValue() >= val) return .signaled;
         if (self.box.aborted.load(.acquire)) return .aborted;
 
@@ -2560,18 +2620,22 @@ pub const SharedEvent = struct {
     pub const default_spin_us: u64 = 50;
 
     pub fn release(e: SharedEvent) void {
+        if (comptime split.call_cooler_extern) return cooler_call.call("metal_SharedEvent_release", .{e});
         send(void, e.raw, "release", .{});
     }
 
     pub fn signaledValue(e: SharedEvent) u64 {
+        if (comptime split.call_cooler_extern) return cooler_call.call("metal_SharedEvent_signaledValue", .{e});
         return send(u64, e.raw, "signaledValue", .{});
     }
 
     pub fn setSignaledValue(e: SharedEvent, val: u64) void {
+        if (comptime split.call_cooler_extern) return cooler_call.call("metal_SharedEvent_setSignaledValue", .{e, val});
         send(void, e.raw, "setSignaledValue:", .{val});
     }
 
     pub fn waitUntilSignaledValue(e: SharedEvent, val: u64, timeout_ms: u64) bool {
+        if (comptime split.call_cooler_extern) return cooler_call.call("metal_SharedEvent_waitUntilSignaledValue", .{e, val, timeout_ms});
         return send(u8, e.raw, "waitUntilSignaledValue:timeoutMS:", .{ val, timeout_ms }) != 0;
     }
 
@@ -2579,6 +2643,7 @@ pub const SharedEvent = struct {
     /// checking `abort_flag` so abort never hangs. Prefer `SharedEventListener.waitHybrid` for
     /// instant condition-variable abort wakeups on dedicated worker threads.
     pub fn waitHybrid(e: SharedEvent, val: u64, spin_us: u64, timeout_ms: u64, abort_flag: ?*const std.atomic.Value(bool)) WaitOutcome {
+        if (comptime split.call_cooler_extern) return cooler_call.call("metal_SharedEvent_waitHybrid", .{e, val, spin_us, timeout_ms, abort_flag});
         if (e.signaledValue() >= val) return .signaled;
         if (abort_flag) |ab| if (ab.load(.acquire)) return .aborted;
 
@@ -2626,6 +2691,7 @@ pub const Pipeline = struct {
     pso_id: u32 = 0,
 
     pub fn release(p: Pipeline) void {
+        if (comptime split.call_cooler_extern) return cooler_call.call("metal_Pipeline_release", .{p});
         send(void, p.raw, "release", .{});
     }
 };
@@ -2640,31 +2706,37 @@ pub const Buffer = struct {
     /// Wraps an externally-owned `MTLBuffer` (e.g. an MLX array's buffer) with `set = no_set`, caching
     /// its `gpuAddress` when Metal 4 is active so `Recorder.replay` makes zero `gpuAddress` ObjC calls.
     pub fn fromExternal(raw: id) Buffer {
+        if (comptime split.call_cooler_extern) return cooler_call.call("metal_Buffer_fromExternal", .{raw});
         const addr: u64 = if (raw != null and isMetal4Active()) send(u64, raw, "gpuAddress", .{}) else 0;
         return .{ .raw = raw, .gpu_addr = addr, .set = no_set };
     }
 
     pub inline fn gpuAddress(b: Buffer) u64 {
+        if (comptime split.call_cooler_extern) return cooler_call.call("metal_Buffer_gpuAddress", .{b});
         if (b.gpu_addr != 0) return b.gpu_addr;
         if (b.raw) |raw| return send(u64, raw, "gpuAddress", .{});
         return 0;
     }
 
     pub fn length(b: Buffer) usize {
+        if (comptime split.call_cooler_extern) return cooler_call.call("metal_Buffer_length", .{b});
         return send(usize, b.raw, "length", .{});
     }
 
     pub fn bytes(b: Buffer) []u8 {
+        if (comptime split.call_cooler_extern) return cooler_call.call("metal_Buffer_bytes", .{b});
         return send([*]u8, b.raw, "contents", .{})[0..b.length()];
     }
 
     /// The bytes Metal holds for it: its length rounded to the device's pages.
     pub fn allocatedSize(b: Buffer) usize {
+        if (comptime split.call_cooler_extern) return cooler_call.call("metal_Buffer_allocatedSize", .{b});
         return send(usize, b.raw, "allocatedSize", .{});
     }
 
     /// The owner's release: the buffer leaves its residency set.
     pub fn release(b: Buffer) void {
+        if (comptime split.call_cooler_extern) return cooler_call.call("metal_Buffer_release", .{b});
         if (b.set != no_set) {
             _ = std.c.pthread_mutex_lock(&sets_mu);
             const set = &sets[b.set];
@@ -2679,6 +2751,7 @@ pub const Buffer = struct {
 
     /// One more holder of the buffer, who lets go with `release`.
     pub fn retain(b: Buffer) Buffer {
+        if (comptime split.call_cooler_extern) return cooler_call.call("metal_Buffer_retain", .{b});
         _ = send(id, b.raw, "retain", .{});
         return b;
     }
@@ -2718,10 +2791,12 @@ pub const Recorder = struct {
     counts: std.ArrayList(u32) = .empty,
 
     pub fn trySetBuffer(r: *Recorder, raw: id, offset: usize, index: usize) error{SlotOutOfRange}!void {
+        if (comptime split.call_cooler_extern) return cooler_call.call("metal_Recorder_trySetBuffer", .{r, raw, offset, index});
         return r.trySetBoundBuffer(.{ .raw = raw }, offset, index);
     }
 
     pub fn trySetBoundBuffer(r: *Recorder, b: Buffer, offset: usize, index: usize) error{SlotOutOfRange}!void {
+        if (comptime split.call_cooler_extern) return cooler_call.call("metal_Recorder_trySetBoundBuffer", .{r, b, offset, index});
         if (index >= slots) return error.SlotOutOfRange;
         const bit: u5 = @intCast(index);
         r.buf[index] = .{ .index = @intCast(index), .set = b.set, .raw = b.raw, .gpu_addr = b.gpu_addr, .offset = offset };
@@ -2730,6 +2805,7 @@ pub const Recorder = struct {
     }
 
     pub fn trySetBytes(r: *Recorder, data: []const u8, index: usize) error{SlotOutOfRange}!void {
+        if (comptime split.call_cooler_extern) return cooler_call.call("metal_Recorder_trySetBytes", .{r, data, index});
         if (index >= slots) return error.SlotOutOfRange;
         const bit: u5 = @intCast(index);
         const at: u32 = @intCast(r.arena.items.len);
@@ -2776,6 +2852,7 @@ pub const Recorder = struct {
 
     /// Drops what is held: the pass's encoder starts with nothing bound.
     pub fn clear(r: *Recorder) void {
+        if (comptime split.call_cooler_extern) return cooler_call.call("metal_Recorder_clear", .{r});
         r.pipe = null;
         r.pipe_pso_id = 0;
         r.buf_set = 0;
@@ -2789,6 +2866,7 @@ pub const Recorder = struct {
     /// Encodes the held dispatches into `p` in the order of their levels (the order made within one), a barrier
     /// between levels; returns the barriers.
     pub fn replay(r: *Recorder, p: Pass) u64 {
+        if (comptime split.call_cooler_extern) return cooler_call.call("metal_Recorder_replay", .{r, p});
         const a = std.heap.c_allocator;
         // A counting sort by level: stable, so a level keeps the order its dispatches were made in.
         var top: u32 = 0;
@@ -2922,6 +3000,7 @@ pub const Pass = struct {
     queue: ?*Queue = null,
 
     pub fn pipeline(p: Pass, state: Pipeline) void {
+        if (comptime split.call_cooler_extern) return cooler_call.call("metal_Pass_pipeline", .{p, state});
         if (p.queue == null) @atomicStore(id, &bound_pipeline, state.raw, .monotonic);
         if (p.rec) |r| {
             r.pipe = state.raw;
@@ -2941,6 +3020,7 @@ pub const Pass = struct {
     }
 
     pub fn buffer(p: Pass, b: Buffer, offset: usize, index: usize) void {
+        if (comptime split.call_cooler_extern) return cooler_call.call("metal_Pass_buffer", .{p, b, offset, index});
         if (index >= max_buffer_slots) @panic("metal: buffer slot index out of range");
         if (p.rec) |r| return r.setBoundBuffer(b, offset, index);
         std.debug.assert(replay_sels_ready);
@@ -2958,6 +3038,10 @@ pub const Pass = struct {
 
     /// A small constant copied into the command buffer.
     pub fn constant(p: Pass, value: anytype, index: usize) void {
+        if (comptime split.call_cooler_extern) {
+            const v = value;
+            return p.bytes(std.mem.asBytes(&v), index);
+        }
         if (index >= max_buffer_slots) @panic("metal: buffer slot index out of range");
         const v = value;
         if (p.rec) |r| return r.setBytes(std.mem.asBytes(&v), index);
@@ -2973,6 +3057,7 @@ pub const Pass = struct {
 
     /// A few constant bytes copied into the command buffer.
     pub fn bytes(p: Pass, data: []const u8, index: usize) void {
+        if (comptime split.call_cooler_extern) return cooler_call.call("metal_Pass_bytes", .{p, data, index});
         if (index >= max_buffer_slots) @panic("metal: buffer slot index out of range");
         if (p.rec) |r| return r.setBytes(data, index);
         std.debug.assert(replay_sels_ready);
@@ -2986,6 +3071,7 @@ pub const Pass = struct {
     }
 
     pub fn dispatch(p: Pass, grid: Size, group: Size) void {
+        if (comptime split.call_cooler_extern) return cooler_call.call("metal_Pass_dispatch", .{p, grid, group});
         if (p.rec) |r| return r.record(grid, group, false);
         std.debug.assert(replay_sels_ready);
         var ts_idx0: ?u32 = null;
@@ -3015,6 +3101,7 @@ pub const Pass = struct {
     /// On Metal 3 (`!isMetal4()`), allows encoding `waitSharedEvent` between Encoder 1 and
     /// Encoder 2 in a single command buffer without stalling Encoder 1.
     pub fn endEncoder(p: *Pass) void {
+        if (comptime split.call_cooler_extern) return cooler_call.call("metal_Pass_endEncoder", .{p});
         if (p.encoder) |enc| {
             const pool = objc_autoreleasePoolPush();
             defer objc_autoreleasePoolPop(pool);
@@ -3030,6 +3117,7 @@ pub const Pass = struct {
 
     /// Opens the compute encoder if it was deferred (e.g. `beginConcurrent`).
     pub fn ensureEncoder(p: *Pass) void {
+        if (comptime split.call_cooler_extern) return cooler_call.call("metal_Pass_ensureEncoder", .{p});
         if (p.encoder == null) {
             const pool = objc_autoreleasePoolPush();
             defer objc_autoreleasePoolPop(pool);
@@ -3053,6 +3141,7 @@ pub const Pass = struct {
 
     /// Encodes a command-buffer wait for `ev >= val`; must be called before an encoder is opened (`p.encoder == null`).
     pub fn waitSharedEvent(p: *const Pass, ev: SharedEvent, val: u64) void {
+        if (comptime split.call_cooler_extern) return cooler_call.call("metal_Pass_waitSharedEvent", .{p, ev, val});
         std.debug.assert(p.encoder == null);
         if (p.m4) |slot| {
             if (slot.wait_event_n >= slot.wait_events.len) @panic("metal: too many shared event waits on one Metal 4 pass");
@@ -3065,6 +3154,7 @@ pub const Pass = struct {
 
     /// The pass does not start before the pass that updates `fence` has run.
     pub fn waitFence(p: Pass, fence: Fence) void {
+        if (comptime split.call_cooler_extern) return cooler_call.call("metal_Pass_waitFence", .{p, fence});
         if (p.m4) |slot| {
             if (fence.raw) |raw| {
                 send(void, p.encoder, "waitForFence:beforeEncoderStages:", .{ raw, mtl_stage_dispatch });
@@ -3083,6 +3173,7 @@ pub const Pass = struct {
 
     /// Inserts a device-buffer memory barrier inside the open compute encoder.
     pub fn memoryBarrier(p: Pass) void {
+        if (comptime split.call_cooler_extern) return cooler_call.call("metal_Pass_memoryBarrier", .{p});
         std.debug.assert(replay_sels_ready);
         if (p.m4 != null) {
             sendSel(void, p.encoder, replay_sels.m4_barrier_encoder, .{
@@ -3097,6 +3188,7 @@ pub const Pass = struct {
 
     /// `fence` is reached when this pass has run.
     pub fn updateFence(p: Pass, fence: Fence) void {
+        if (comptime split.call_cooler_extern) return cooler_call.call("metal_Pass_updateFence", .{p, fence});
         if (p.m4 != null) {
             if (fence.raw) |raw| {
                 send(void, p.encoder, "updateFence:afterEncoderStages:", .{ raw, mtl_stage_dispatch });
@@ -3108,6 +3200,7 @@ pub const Pass = struct {
 
     /// Encodes the held dispatches by level (`Recorder.replay`); returns the barriers put between levels.
     pub fn replay(p: *Pass) u64 {
+        if (comptime split.call_cooler_extern) return cooler_call.call("metal_Pass_replay", .{p});
         const r = p.rec orelse return 0;
         p.ensureEncoder();
         return r.replay(p.*);
@@ -3115,6 +3208,7 @@ pub const Pass = struct {
 
     /// `grid` counts threadgroups, not threads.
     pub fn dispatchGroups(p: Pass, grid: Size, group: Size) void {
+        if (comptime split.call_cooler_extern) return cooler_call.call("metal_Pass_dispatchGroups", .{p, grid, group});
         if (p.rec) |r| return r.record(grid, group, true);
         std.debug.assert(replay_sels_ready);
         var ts_idx0: ?u32 = null;
@@ -3137,6 +3231,7 @@ pub const Pass = struct {
 
     /// Direct encoder only. The GPU supplies three consecutive u32 threadgroup counts.
     pub fn dispatchGroupsIndirect(p: Pass, args: Buffer, offset: usize, group: Size) void {
+        if (comptime split.call_cooler_extern) return cooler_call.call("metal_Pass_dispatchGroupsIndirect", .{p, args, offset, group});
         if (p.rec != null) @panic("metal: indirect dispatch cannot be recorded");
         if (offset % 4 != 0 or args.length() -| offset < 12) @panic("metal: invalid indirect dispatch range");
         const address = std.math.add(u64, args.gpuAddress(), offset) catch @panic("metal: indirect address overflow");
@@ -3158,6 +3253,7 @@ pub const Pass = struct {
 
     /// Ends the encoding and drops the command buffer without running it.
     pub fn discard(p: Pass) void {
+        if (comptime split.call_cooler_extern) return cooler_call.call("metal_Pass_discard", .{p});
         const pool = objc_autoreleasePoolPush();
         defer objc_autoreleasePoolPop(pool);
         if (p.rec) |r| r.clear();
@@ -3176,22 +3272,26 @@ pub const Pass = struct {
     /// Hands the command buffer to the GPU. Every buffer it binds lives until the pass has run (`Committed.wait`,
     /// `waitDone`).
     pub fn commit(p: Pass) Committed {
+        if (comptime split.call_cooler_extern) return cooler_call.call("metal_Pass_commit", .{p});
         return p.commitSignalWithTiming(null, false);
     }
 
     /// Hands the command buffer to the GPU; on Metal 4, attaches a fresh per-commit `MTL4CommitOptions`
     /// feedback handler only when `want_timing` is true (never on the hot non-profiling path).
     pub fn commitWithTiming(p: Pass, want_timing: bool) Committed {
+        if (comptime split.call_cooler_extern) return cooler_call.call("metal_Pass_commitWithTiming", .{p, want_timing});
         return p.commitSignalWithTiming(null, want_timing);
     }
 
     /// Hands the command buffer to the GPU, optionally signaling `sig` after encoding ends.
     pub fn commitSignal(p: Pass, sig: ?EventPoint) Committed {
+        if (comptime split.call_cooler_extern) return cooler_call.call("metal_Pass_commitSignal", .{p, sig});
         return p.commitSignalWithTiming(sig, false);
     }
 
     /// Hands the command buffer to the GPU, optionally signaling `sig` and/or requesting GPU timing feedback.
     pub fn commitSignalWithTiming(p: Pass, sig: ?EventPoint, want_timing: bool) Committed {
+        if (comptime split.call_cooler_extern) return cooler_call.call("metal_Pass_commitSignalWithTiming", .{p, sig, want_timing});
         const pool = objc_autoreleasePoolPush();
         defer objc_autoreleasePoolPop(pool);
         if (p.queue) |q| q.syncSets();
@@ -3268,6 +3368,7 @@ pub const Committed = struct {
 
     /// Non-blocking check whether a profiled Metal 4 feedback handler reported a GPU error.
     pub fn hadFeedbackError(c: Committed) bool {
+        if (comptime split.call_cooler_extern) return cooler_call.call("metal_Committed_hadFeedbackError", .{c});
         if (c.m4) |slot| {
             if (slot.fb) |box| {
                 return box.ready.load(.acquire) and box.had_error;
@@ -3279,6 +3380,7 @@ pub const Committed = struct {
     /// Whether the command buffer failed; Metal's text is then in `lastError`.
     /// Idempotent and non-destructive across repeated calls on the same `Committed`.
     pub fn failed(c: Committed) bool {
+        if (comptime split.call_cooler_extern) return cooler_call.call("metal_Committed_failed", .{c});
         if (c.m4) |slot| {
             if (slot.fb) |box| {
                 if (!slot.timed_out) _ = box.waitReady(100 * std.time.ns_per_ms);
@@ -3313,11 +3415,13 @@ pub const Committed = struct {
 
     /// True when this Metal 4 command buffer timed out on `wait` / `waitDone` (the GPU may still be executing it).
     pub fn timedOut(c: Committed) bool {
+        if (comptime split.call_cooler_extern) return cooler_call.call("metal_Committed_timedOut", .{c});
         return if (c.m4) |slot| slot.timed_out else false;
     }
 
     /// Whether the command buffer has run, or failed.
     pub fn ended(c: Committed) bool {
+        if (comptime split.call_cooler_extern) return cooler_call.call("metal_Committed_ended", .{c});
         if (c.m4) |slot| {
             return slot.timed_out or slot.state.done_event.signaledValue() >= slot.ev_val;
         }
@@ -3328,6 +3432,7 @@ pub const Committed = struct {
 
     /// Blocks until the command buffer has run, or failed; the caller still holds it.
     pub fn waitDone(c: Committed) void {
+        if (comptime split.call_cooler_extern) return cooler_call.call("metal_Committed_waitDone", .{c});
         if (c.m4) |slot| {
             if (!slot.timed_out) slot.timed_out = !slot.state.waitEvent(slot.ev_val, slot.fb, m4_wait_timeout_ms);
             return;
@@ -3336,6 +3441,7 @@ pub const Committed = struct {
     }
 
     pub fn release(c: Committed) void {
+        if (comptime split.call_cooler_extern) return cooler_call.call("metal_Committed_release", .{c});
         if (c.m4) |slot| {
             if (!slot.timed_out and slot.state.done_event.signaledValue() < slot.ev_val) {
                 c.waitDone();
@@ -3348,6 +3454,7 @@ pub const Committed = struct {
 
     /// When the GPU began and ended the command buffer, seconds on Metal's clock; zeros until it has completed.
     pub fn gpuSpan(c: Committed) [2]f64 {
+        if (comptime split.call_cooler_extern) return cooler_call.call("metal_Committed_gpuSpan", .{c});
         if (c.m4) |slot| {
             if (slot.fb) |box| {
                 if (box.ready.load(.acquire)) return .{ box.start_s, box.end_s };
@@ -3359,6 +3466,7 @@ pub const Committed = struct {
 
     /// Number of Metal 4 dispatches dropped due to `MTL4CounterHeap` saturation or OOM on this pass.
     pub fn droppedDispatches(c: Committed) u32 {
+        if (comptime split.call_cooler_extern) return cooler_call.call("metal_Committed_droppedDispatches", .{c});
         if (c.m4) |slot| return slot.dropped_dispatches;
         return 0;
     }
@@ -3368,10 +3476,12 @@ pub const Committed = struct {
     /// `MTLDevice.sampleTimestamps:gpuTimestamp:` calibration (or back-anchors to `span[1]`) so queued CBs
     /// waiting on fences never shift backward onto prior CBs. Call after GPU completion and before `release()`.
     pub fn emitDispatchTimeline(c: Committed, span: [2]f64, phase: u8) void {
+        if (comptime split.call_cooler_extern) return cooler_call.call("metal_Committed_emitDispatchTimeline", .{c, span, phase});
         c.emitDispatchTimelineWithPhase(span, phase, .{});
     }
 
     pub fn emitDispatchTimelineWithPhase(c: Committed, span: [2]f64, phase: u8, pass_phase: timeline.PassPhase) void {
+        if (comptime split.call_cooler_extern) return cooler_call.call("metal_Committed_emitDispatchTimelineWithPhase", .{c, span, phase, pass_phase});
         const slot = c.m4 orelse return;
         if (slot.timed_out or slot.dispatches.items.len == 0) return;
         if (!std.math.isFinite(span[0]) or !std.math.isFinite(span[1]) or span[0] <= 0 or span[1] < span[0] or span[1] >= 1e10) return;
@@ -3448,6 +3558,7 @@ pub const Committed = struct {
     /// Blocks until the GPU has run the command buffer; its failure is this call's error, with Metal's text in
     /// `lastError`.
     pub fn wait(c: Committed) Error!void {
+        if (comptime split.call_cooler_extern) return cooler_call.call("metal_Committed_wait", .{c});
         if (c.m4 != null or c.cmd == null) {
             defer c.release();
             c.waitDone();

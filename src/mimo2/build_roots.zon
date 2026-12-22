@@ -1,3 +1,0 @@
-.{
-    .benches = .{"src/mimo2/ubench.zig"},
-}

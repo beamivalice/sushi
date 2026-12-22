@@ -7,6 +7,20 @@ const registry = @import("arch/registry.zig");
 pub const mlx = @import("mlx.zig");
 pub const log = @import("log.zig");
 pub const io_util = @import("io_util.zig");
+pub const unit_split = @import("unit_split.zig");
+pub const unit_call = @import("unit_call.zig");
+pub const engine_backend = @import("engine_backend.zig");
+pub const engram_backend = @import("engram_backend.zig");
+pub const media_backend = @import("media_backend.zig");
+pub const server_api_backend = @import("server_api_backend.zig");
+pub const host_backend = @import("host_backend.zig");
+pub const arch_registry_test = @import("arch/registry.zig");
+
+comptime {
+    @import("engine_digest_root.zig").exportRoot(@This(), "");
+    @import("metallib_resolve_root.zig").exportRoot(@This());
+    @import("arch/registry.zig").exportRoot(@This());
+}
 
 pub const main = blk: {
     const name = @import("build_options").tool;

@@ -2,6 +2,7 @@
 //! report, auth, stale attempts, races and quarantine. Standalone: `zig test src/internal_mode_test.zig`.
 
 const std = @import("std");
+const err_name = @import("err_name.zig");
 const im = @import("internal_mode.zig");
 const expectError = @import("test_expect.zig").expectError;
 const t = std.testing;
@@ -102,12 +103,12 @@ const Rig = struct {
         }
     }
 
-    fn onForm(ctx: *anyopaque, spec: im.FormSpec) im.StartError!void {
-        return me(ctx).start('F', spec);
+    fn onForm(ctx: *anyopaque, spec: im.FormSpec) err_name.Result(void) {
+        return .from(me(ctx).start('F', spec));
     }
 
-    fn onJoin(ctx: *anyopaque, spec: im.FormSpec) im.StartError!void {
-        return me(ctx).start('J', spec);
+    fn onJoin(ctx: *anyopaque, spec: im.FormSpec) err_name.Result(void) {
+        return .from(me(ctx).start('J', spec));
     }
 
     fn teardown(r: *Rig, tag: u8) im.TeardownError!void {
@@ -120,12 +121,12 @@ const Rig = struct {
         if (r.teardown_fails) return error.TeardownFailed;
     }
 
-    fn onTp1(ctx: *anyopaque, _: u64) im.TeardownError!void {
-        return me(ctx).teardown('1');
+    fn onTp1(ctx: *anyopaque, _: u64) err_name.Result(void) {
+        return .from(me(ctx).teardown('1'));
     }
 
-    fn onAbort(ctx: *anyopaque, _: u64) im.TeardownError!void {
-        return me(ctx).teardown('A');
+    fn onAbort(ctx: *anyopaque, _: u64) err_name.Result(void) {
+        return .from(me(ctx).teardown('A'));
     }
 
     fn inFlight(ctx: *anyopaque) u32 {

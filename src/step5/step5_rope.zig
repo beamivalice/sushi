@@ -7,6 +7,7 @@
 //! - NeoX half-split pairs `(d, d + half)` for `d in 0..half-1` (`half = rotary_span / 2`); dims `[2*half .. head_dim)` pass through untouched.
 //! - Rotation: `rot0 = bf16(v0 * cos - v1 * sin)`, `rot1 = bf16(v0 * sin + v1 * cos)`.
 const std = @import("std");
+const arch_msl = @import("msl.zig");
 const api = @import("../tensor/api.zig");
 const Arr = api.Arr;
 const Kcfg = @import("step5_norm.zig").Kcfg;
@@ -60,55 +61,7 @@ pub const max_head_dim: c_int = 256;
 /// - `ph < HQ`: Q head -> zero-centered RMSNorm -> BF16 barrier -> NeoX partial RoPE (BF16 cos/sin) -> `q_out [T, HQ, D]`.
 /// - `HQ <= ph < HQ + HKV`: K head -> same -> `k_out [T, HKV, D]`.
 /// - `ph >= HQ + HKV`: V head -> bit-exact BF16 copy -> `v_out [T, HKV, D]`.
-pub const qknorm_rope_source: [:0]const u8 =
-    \\constexpr uint TG = 64u;
-    \\const uint tid = thread_position_in_threadgroup.x;
-    \\const uint ph = threadgroup_position_in_grid.x;
-    \\const uint t = threadgroup_position_in_grid.y;
-    \\const uint total_heads = uint(HQ) + 2u * uint(HKV);
-    \\const device bfloat16_t* src = qkv + (size_t(t) * size_t(total_heads) + size_t(ph)) * size_t(D);
-    \\if (ph >= uint(HQ + HKV)) {
-    \\  const uint vh = ph - uint(HQ + HKV);
-    \\  device bfloat16_t* dst = v_out + (size_t(t) * size_t(HKV) + size_t(vh)) * size_t(D);
-    \\  for (uint c = tid; c < uint(D); c += TG) dst[c] = src[c];
-    \\  return;
-    \\}
-    \\const bool is_q = ph < uint(HQ);
-    \\const device float* nw = is_q ? q_w : k_w;
-    \\device bfloat16_t* dst = is_q
-    \\    ? (q_out + (size_t(t) * size_t(HQ) + size_t(ph)) * size_t(D))
-    \\    : (k_out + (size_t(t) * size_t(HKV) + size_t(ph - uint(HQ))) * size_t(D));
-    \\threadgroup float sg_sum[2];
-    \\threadgroup bfloat16_t norm_buf[256];
-    \\float acc = 0.0f;
-    \\for (uint c = tid; c < uint(D); c += TG) {
-    \\  const float v = static_cast<float>(src[c]);
-    \\  acc += v * v;
-    \\}
-    \\acc = metal::simd_sum(acc);
-    \\if (thread_index_in_simdgroup == 0u) sg_sum[simdgroup_index_in_threadgroup] = acc;
-    \\threadgroup_barrier(metal::mem_flags::mem_threadgroup);
-    \\const float total_sq = sg_sum[0] + sg_sum[1];
-    \\const float inv_rms = metal::precise::rsqrt(total_sq / static_cast<float>(D) + as_type<float>(EPS));
-    \\for (uint c = tid; c < uint(D); c += TG) {
-    \\  const float v = static_cast<float>(src[c]);
-    \\  norm_buf[c] = static_cast<bfloat16_t>((v * inv_rms) * (nw[c] + 1.0f));
-    \\}
-    \\threadgroup_barrier(metal::mem_flags::mem_threadgroup);
-    \\const float p = static_cast<float>(PER_ROW ? pos[t] : (pos[0] + int(t)));
-    \\for (uint i = tid; i < uint(HALF); i += TG) {
-    \\  const float angle = p * inv_freq[i];
-    \\  const float cos_v = static_cast<float>(static_cast<bfloat16_t>(metal::precise::cos(angle)));
-    \\  const float sin_v = static_cast<float>(static_cast<bfloat16_t>(metal::precise::sin(angle)));
-    \\  const float v0 = static_cast<float>(norm_buf[i]);
-    \\  const float v1 = static_cast<float>(norm_buf[i + uint(HALF)]);
-    \\  dst[i] = static_cast<bfloat16_t>(v0 * cos_v - v1 * sin_v);
-    \\  dst[i + uint(HALF)] = static_cast<bfloat16_t>(v0 * sin_v + v1 * cos_v);
-    \\}
-    \\for (uint c = 2u * uint(HALF) + tid; c < uint(D); c += TG) {
-    \\  dst[c] = norm_buf[c];
-    \\}
-;
+pub const qknorm_rope_source = arch_msl.step5_rope.qknorm_rope_source;
 
 var qknorm_rope_kernel: ?api.Kernel = null;
 
@@ -212,44 +165,7 @@ fn qknormRopeWith(
 
 /// Single-tensor `[T, H * D]` BF16 -> `[T, H, D]` BF16 zero-centered RMSNorm + BF16 barrier + NeoX partial RoPE.
 /// Used when Q and K come from separate projections (e.g. STQ trunk banks).
-pub const head_norm_rope_source: [:0]const u8 =
-    \\constexpr uint TG = 64u;
-    \\const uint tid = thread_position_in_threadgroup.x;
-    \\const uint h = threadgroup_position_in_grid.x;
-    \\const uint t = threadgroup_position_in_grid.y;
-    \\const size_t off = (size_t(t) * size_t(NH) + size_t(h)) * size_t(D);
-    \\const device bfloat16_t* src = x + off;
-    \\device bfloat16_t* dst = out + off;
-    \\threadgroup float sg_sum[2];
-    \\threadgroup bfloat16_t norm_buf[256];
-    \\float acc = 0.0f;
-    \\for (uint c = tid; c < uint(D); c += TG) {
-    \\  const float v = static_cast<float>(src[c]);
-    \\  acc += v * v;
-    \\}
-    \\acc = metal::simd_sum(acc);
-    \\if (thread_index_in_simdgroup == 0u) sg_sum[simdgroup_index_in_threadgroup] = acc;
-    \\threadgroup_barrier(metal::mem_flags::mem_threadgroup);
-    \\const float inv_rms = metal::precise::rsqrt((sg_sum[0] + sg_sum[1]) / static_cast<float>(D) + as_type<float>(EPS));
-    \\for (uint c = tid; c < uint(D); c += TG) {
-    \\  const float v = static_cast<float>(src[c]);
-    \\  norm_buf[c] = static_cast<bfloat16_t>((v * inv_rms) * (nw[c] + 1.0f));
-    \\}
-    \\threadgroup_barrier(metal::mem_flags::mem_threadgroup);
-    \\const float p = static_cast<float>(PER_ROW ? pos[t] : (pos[0] + int(t)));
-    \\for (uint i = tid; i < uint(HALF); i += TG) {
-    \\  const float angle = p * inv_freq[i];
-    \\  const float cos_v = static_cast<float>(static_cast<bfloat16_t>(metal::precise::cos(angle)));
-    \\  const float sin_v = static_cast<float>(static_cast<bfloat16_t>(metal::precise::sin(angle)));
-    \\  const float v0 = static_cast<float>(norm_buf[i]);
-    \\  const float v1 = static_cast<float>(norm_buf[i + uint(HALF)]);
-    \\  dst[i] = static_cast<bfloat16_t>(v0 * cos_v - v1 * sin_v);
-    \\  dst[i + uint(HALF)] = static_cast<bfloat16_t>(v0 * sin_v + v1 * cos_v);
-    \\}
-    \\for (uint c = 2u * uint(HALF) + tid; c < uint(D); c += TG) {
-    \\  dst[c] = norm_buf[c];
-    \\}
-;
+pub const head_norm_rope_source = arch_msl.step5_rope.head_norm_rope_source;
 
 var head_nr_kernel: ?api.Kernel = null;
 

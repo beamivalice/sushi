@@ -13,96 +13,44 @@ const format = api.format;
 const codebook_tables = api.codebook_tables;
 const cooler_ops = @import("../pipeline/cooler_ops.zig");
 const metal_ctx = @import("../core/metal_ctx.zig");
-const metal_ops = @import("../codecs/metal_ops.zig");
+const codecs_call = @import("../codecs/call.zig");
+const metal_ops = codecs_call.metal_ops;
 const source = @import("../core/source.zig");
-const affine = @import("../codecs/affine.zig");
+const affine = codecs_call.affine;
 const convert = @import("../pipeline/convert.zig");
 const fisher = @import("../core/fisher.zig");
-const metal_search = @import("../codecs/metal_search.zig");
-const quantize = @import("../codecs/quantize.zig");
+const metal_search = codecs_call.metal_search;
+const quantize = codecs_call.quantize;
 const hessians = @import("../pipeline/hessians.zig");
 const pack = @import("../core/pack.zig");
 const shard_mod = @import("../core/shard.zig");
 const st = @import("../core/safetensors.zig");
 const rate_plan = @import("../pipeline/rate_plan.zig");
 const stages_mod = @import("../core/stages.zig");
-const encode = @import("../codecs/encode.zig");
-const gpu_factor = @import("../codecs/gpu_factor.zig");
+const encode = codecs_call.encode;
+const gpu_factor = codecs_call.gpu_factor;
 const pool_mod = @import("../core/pool.zig");
 const drv = @import("../pipeline/stq_driver.zig");
-const pair_search = @import("../codecs/pair_search.zig");
+const pair_search = codecs_call.pair_search;
+const gptq = codecs_call.gptq;
 const expectError = @import("../core/test_expect.zig").expectError;
+const dsv41_t = @import("dsv41_types.zig");
 
 const dsv = host.dsv41_model;
 const dsv_cfg = host.dsv41_config;
 const A = cooler_ops.Arr;
 
 /// The recipe every DeepSeek-V4.1 STQ pack of this converter follows, unless `Options` says another rate.
-pub const default_trunk_rate = format.Rate{ .n = 64 };
-pub const head_rate = format.Rate{ .n = 96 };
-pub const default_stage_rate = format.Rate{ .n = 32 };
-pub const default_embed_bits: u32 = 4;
-pub const embed_group: u32 = 64;
-pub const trunk_dec = drv.trunk_dec;
-pub const expert_dec = drv.default_expert_dec;
-
-pub const Options = struct {
-    expert_window: format.Window = .w16,
-
-    model_dir: []const u8,
-    out_dir: []const u8,
-    /// The capture's `calib/` directory.
-    capture_dir: []const u8,
-    /// The routed experts' rate where the plan names none.
-    rate: format.Rate,
-    plan: ?*const rate_plan.Plan = null,
-    fisher_dir: ?[]const u8 = null,
-    fisher_config: fisher.ScaleConfig = .{},
-    fisher_swiglu: bool = false,
-    embed_bits: u32 = default_embed_bits,
-    pin_pass: u32 = encode.default_pin_pass,
-    factor_precision: gpu_factor.Precision = .f64,
-    pair1_i8_aware: ?pair_search.Pair1I8Aware = null,
-    batch: usize = 16,
-    min_rows: u64 = 64,
-    resuming: bool = false,
-    /// Double-buffer trunk CPU prep alongside expert quantization and write shards asynchronously.
-    double_buffer: bool = true,
-    version: []const u8,
-    /// Only these backbone layers and nothing else (a timing run); the pack is left without `config.json`.
-    only_layers: ?[]const u32 = null,
-    /// Every `anchor_stride`-th position of a window drafts a DSpark block in the stages' calibration.
-    anchor_stride: usize = 8,
-    /// Anchors per DSpark calibration forward.
-    anchor_batch: usize = 128,
-    /// The rate of every block's trunk banks; the head stays `head_rate`.
-    trunk_rate: format.Rate = default_trunk_rate,
-    /// The DSpark stages' trunk banks' rate; null: `trunk_rate`.
-    drafter_rate: ?format.Rate = null,
-    /// The DSpark stages' routed experts' rate (PAIR1).
-    drafter_experts_rate: format.Rate = default_stage_rate,
-
-    fn drafterTrunkRate(self: *const Options) format.Rate {
-        return self.drafter_rate orelse self.trunk_rate;
-    }
-
-    fn expertDecode(self: *const Options) format.Decode {
-        var dec = expert_dec;
-        dec.window = self.expert_window;
-        return dec;
-    }
-};
-
-pub const Summary = struct {
-    layers_written: usize = 0,
-    layers_reused: usize = 0,
-    stages_written: usize = 0,
-    gate_up_identity: usize = 0,
-    down_identity: usize = 0,
-    trunk_identity: usize = 0,
-};
-
-pub const Sink = drv.Sink;
+pub const default_trunk_rate = dsv41_t.default_trunk_rate;
+pub const head_rate = dsv41_t.head_rate;
+pub const default_stage_rate = dsv41_t.default_stage_rate;
+pub const default_embed_bits = dsv41_t.default_embed_bits;
+pub const embed_group = dsv41_t.embed_group;
+pub const trunk_dec = dsv41_t.trunk_dec;
+pub const expert_dec = dsv41_t.expert_dec;
+pub const Options = dsv41_t.Options;
+pub const Summary = dsv41_t.Summary;
+pub const Sink = dsv41_t.Sink;
 const say = drv.say;
 
 const progress_name = "convert-progress.json";
@@ -839,7 +787,7 @@ const LocalFisher = struct {
             .up = try alloc.alloc(f32, h * inter),
             .rows = try alloc.alloc(f32, size.rows),
         };
-        const scope = @import("../codecs/gptq.zig").BlasSingleThreadScope.enter(true);
+        const scope = gptq.BlasSingleThreadScope.enter(true);
         defer scope.exit();
         while (true) {
             const e = self.next_expert.fetchAdd(1, .monotonic);
@@ -1102,7 +1050,7 @@ const NextLayerPrewarm = struct {
         if (self.cfg.top_k == 0 or ids.len % self.cfg.top_k != 0) return error.CaptureRowsMismatch;
         const tokens = ids.len / self.cfg.top_k;
         if (try fileSize(self.a, self.rows_path) != tokens * hidden * 2) return error.CaptureRowsMismatch;
-        var pf = metal_ops.PrefetchedMatrix.read(self.a, self.rows_path, tokens, hidden, .bf16) catch |err| return switch (err) {
+        var pf = metal_ops.prefetchedRead(self.a, self.rows_path, tokens, hidden, .bf16) catch |err| return switch (err) {
             error.OpsFileMissing => error.CaptureFileMissing,
             error.OpsFileShort => error.CaptureRowsMismatch,
             else => err,
@@ -1132,7 +1080,7 @@ const NextLayerPrewarm = struct {
         self.prefetched_rows = null;
         errdefer pf.deinit();
         const ctx = try metal_ctx.default();
-        const x = try pf.intoMappedMatrix(ctx);
+        const x = try metal_ops.prefetchedIntoMapped(&pf, ctx);
         self.x = x;
 
         const geom = convert.Geometry{ .experts = self.cfg.experts, .hidden = self.cfg.dim, .inter = self.cfg.moe_inter };
@@ -1431,9 +1379,9 @@ fn calibrateStages(a: std.mem.Allocator, io: std.Io, opts: *const Options, cfg: 
         cooler_ops.eng.trim();
         cooler_ops.eng.unhold();
     }
-    const was_own = cooler_ops.eng.own_weights;
-    cooler_ops.eng.own_weights = true;
-    defer cooler_ops.eng.own_weights = was_own;
+    const was_own = cooler_ops.eng.ownWeights();
+    cooler_ops.eng.setOwnWeights(true);
+    defer cooler_ops.eng.setOwnWeights(was_own);
 
     var w = try host.dsv41_source.loadResident(io, a, opts.model_dir, .{ .experts = false, .dspark = true });
     defer w.deinit();
@@ -1538,7 +1486,7 @@ fn policyKey(a: std.mem.Allocator, opts: *const Options, tokens: u64) ![]u8 {
     defer a.free(base);
     // A drafter trunk at the trunk's rate leaves the key as it was before the flag existed; the order the shards are in is part of it.
     const f_tag: []const u8 = if (opts.factor_precision == .f32) "|factor f32" else "";
-    const i8_mode = opts.pair1_i8_aware orelse pair_search.i8_aware;
+    const i8_mode = opts.pair1_i8_aware orelse pair_search.getI8Aware();
     var i8_buf: [24]u8 = undefined;
     const i8_tag: []const u8 = if (i8_mode != .off) try std.fmt.bufPrint(&i8_buf, "|pair1_i8={s}", .{@tagName(i8_mode)}) else "";
     const fisher_tag = if (opts.fisher_dir != null)
@@ -1642,9 +1590,9 @@ pub fn run(a: std.mem.Allocator, io: std.Io, opts: Options, sink: ?Sink) !Summar
     if (opts.embed_bits != 4 and opts.embed_bits != 8) return error.BadFlagValue;
     if (opts.fisher_swiglu and opts.fisher_dir != null and !opts.fisher_config.down_only) return error.FisherSourceConflict;
     if (opts.fisher_config.down_only and opts.fisher_dir == null) return error.FisherDirectoryRequired;
-    const prev_i8 = pair_search.i8_aware;
-    if (opts.pair1_i8_aware) |m| pair_search.i8_aware = m;
-    defer pair_search.i8_aware = prev_i8;
+    const prev_i8 = pair_search.getI8Aware();
+    if (opts.pair1_i8_aware) |m| pair_search.setI8Aware(m);
+    defer pair_search.setI8Aware(prev_i8);
     const cwd = std.Io.Dir.cwd();
     var src_dir = try cwd.openDir(io, opts.model_dir, .{ .iterate = true });
     defer src_dir.close(io);
@@ -2004,7 +1952,6 @@ fn loadTiny(a: std.mem.Allocator, io: std.Io, root: []const u8) !*host.kld.Loade
     config.expert_cache_bytes = 64 << 20;
     config.expert_source_dir = try a.dupe(u8, root);
     config.test_skip_warm = true;
-    host.cooler_side.forTest(&config, true);
     l.* = .{ .allocator = a, .io = io, .config = config, .tok = try host.tokenizer.loadTokenizer(io, a, root), .chat_config = undefined, .weights = undefined, .xfm = undefined };
     errdefer l.tok.deinit();
     l.weights = try host.model_weights.loadWeightsForConfig(io, a, root, &l.config, false);
@@ -2022,7 +1969,7 @@ fn freeTiny(a: std.mem.Allocator, l: *host.kld.Loaded) void {
 }
 
 fn lastLogits(a: std.mem.Allocator, l: *host.kld.Loaded, ids: []const u32) ![]f32 {
-    const m = l.xfm.arch_state.dsv41.model.?;
+    const m = host.dsv41_state.of(&l.xfm).model.?;
     const own = dsv.ownBegin(m);
     defer dsv.ownEnd(m, own);
     const lent = dsv.lendOwn(m);
@@ -2279,7 +2226,8 @@ fn convertTiny(recipe: TinyRecipe) !void {
     defer a.free(want);
     const l = try loadTiny(a, io, out_dir);
     defer freeTiny(a, l);
-    try testing.expect(l.config.dsv41.?.expert_dec != null and l.config.dsv41.?.trunk_dec != null);
+    const dcfg = l.config.ownConfig(host.dsv41_config.Config).?;
+    try testing.expect(dcfg.expert_dec != null and dcfg.trunk_dec != null);
     const got = try lastLogits(a, l, &ids);
     defer a.free(got);
     try testing.expectEqual(want.len, got.len);
@@ -2852,9 +2800,9 @@ test "encoder v41: double-buffer PreparedTrunk CPU prep matches single-buffer bi
     try testing.expectEqualStrings(k_sb, k_db);
 
     // 1b. policyKey must separate off, blend, and pure PAIR1 objectives while preserving off.
-    const prev_i8 = pair_search.i8_aware;
-    defer pair_search.i8_aware = prev_i8;
-    pair_search.i8_aware = .off;
+    const prev_i8 = pair_search.getI8Aware();
+    defer pair_search.setI8Aware(prev_i8);
+    pair_search.setI8Aware(.off);
     var o_i8 = o_db;
     o_i8.pair1_i8_aware = .off;
     const k_off = try policyKey(a, &o_i8, 1024);
@@ -3311,7 +3259,7 @@ test "dsv41 fisher combo: streamed projections match untiled weighted SGEMMs acr
     const u = try a.alloc(f32, rows * inter);
     defer a.free(u);
     var w: [h * inter]f32 = undefined;
-    const scope = @import("../codecs/gptq.zig").BlasSingleThreadScope.enter(true);
+    const scope = gptq.BlasSingleThreadScope.enter(true);
     defer scope.exit();
     for ([_]source.ProjRole{ .gate, .up }, [_][]f32{ z, u }) |role, dst| {
         try src.readExpertPublic(a, .deepseek_v41, 3, false, role, 5, h, inter, &w);

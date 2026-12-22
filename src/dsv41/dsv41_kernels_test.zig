@@ -110,16 +110,45 @@ const hcExpandFusedDef = hooks.hcExpandFusedDef;
 const hcStageAgrees = hooks.hcStageAgrees;
 const hostOf = hooks.hostOf;
 
-fn quantize(sc: *Scope, w: A, bits: c_int, mode: [*:0]const u8) !Quant {
-    var vec = mlx.mlx_vector_array_new();
-    defer _ = mlx.mlx_vector_array_free(vec);
-    try mlx.check(mlx.mlx_quantize(&vec, w, mlx.mlx_optional_int.some(32), mlx.mlx_optional_int.some(bits), mode, sc_mod.none, sc.s));
-    var q = mlx.mlx_array_new();
-    try mlx.check(mlx.mlx_vector_array_get(&q, vec, 0));
-    _ = try sc.keep(q);
-    var s = mlx.mlx_array_new();
-    try mlx.check(mlx.mlx_vector_array_get(&s, vec, 1));
-    _ = try sc.keep(s);
+/// Random finite MXFP4 (4-bit E2M1 packed 8/u32) or MXFP8 (8-bit E4M3 packed 4/u32) weight + E8M0 scales.
+fn randQuant(sc: *Scope, shape: []const c_int, seed: u64, bits: c_int) !Quant {
+    var prng = std.Random.DefaultPrng.init(seed);
+    const rnd = prng.random();
+    const k: usize = @intCast(shape[shape.len - 1]);
+    var rows: usize = 1;
+    for (shape[0 .. shape.len - 1]) |d| rows *= @intCast(d);
+    const per_u32: usize = @intCast(@divExact(@as(c_int, 32), bits));
+    const w_cols = @divExact(k, per_u32);
+    const s_cols = @divExact(k, 32);
+    var w_shape: [4]c_int = undefined;
+    var s_shape: [4]c_int = undefined;
+    for (shape, 0..) |d, i| {
+        w_shape[i] = d;
+        s_shape[i] = d;
+    }
+    w_shape[shape.len - 1] = ci(w_cols);
+    s_shape[shape.len - 1] = ci(s_cols);
+
+    const w_buf = try testing.allocator.alloc(u32, rows * w_cols);
+    defer testing.allocator.free(w_buf);
+    if (bits == 4) {
+        for (w_buf) |*v| v.* = rnd.int(u32);
+    } else {
+        // Avoid FP8 E4M3 NaN encodings (0x7f, 0xff) while spanning finite magnitudes and signs.
+        const wb = std.mem.sliceAsBytes(w_buf);
+        for (wb) |*b| {
+            var x = rnd.int(u8);
+            if ((x & 0x7f) == 0x7f) x ^= 0x01;
+            b.* = x;
+        }
+    }
+    const s_buf = try testing.allocator.alloc(u8, rows * s_cols);
+    defer testing.allocator.free(s_buf);
+    const base_exp: u8 = if (bits == 4) 121 else 119;
+    for (s_buf) |*s| s.* = base_exp + rnd.uintLessThan(u8, 4);
+
+    const q = try sc.keep(try mlx.newData(w_buf.ptr, w_shape[0..shape.len], .uint32));
+    const s = try sc.keep(try mlx.newData(s_buf.ptr, s_shape[0..shape.len], .uint8));
     return .{ .w = q, .s = s };
 }
 
@@ -194,17 +223,16 @@ fn ffnData(sc: *Scope, c: FfnCase, dt: mlx.mlx_dtype) !FfnData {
     const d: c_int = ci(c.d);
     const n: c_int = ci(c.inter);
     const E: c_int = ci(c.experts);
-    const wstd: f32 = 0.05;
     const f32t = mlx.mlx_dtype.float32;
     const e = Experts{
-        .gate = try quantize(sc, try randn(sc, &.{ E, n, d }, f32t, 11, wstd), 4, "mxfp4"),
-        .up = try quantize(sc, try randn(sc, &.{ E, n, d }, f32t, 12, wstd), 4, "mxfp4"),
-        .down = try quantize(sc, try randn(sc, &.{ E, d, n }, f32t, 13, wstd), 4, "mxfp4"),
+        .gate = try randQuant(sc, &.{ E, n, d }, 11, 4),
+        .up = try randQuant(sc, &.{ E, n, d }, 12, 4),
+        .down = try randQuant(sc, &.{ E, d, n }, 13, 4),
     };
     const sh = SharedLins{
-        .gate = try quantize(sc, try randn(sc, &.{ n, d }, f32t, 14, wstd), 8, "mxfp8"),
-        .up = try quantize(sc, try randn(sc, &.{ n, d }, f32t, 15, wstd), 8, "mxfp8"),
-        .down = try quantize(sc, try randn(sc, &.{ d, n }, f32t, 16, wstd), 8, "mxfp8"),
+        .gate = try randQuant(sc, &.{ n, d }, 14, 8),
+        .up = try randQuant(sc, &.{ n, d }, 15, 8),
+        .down = try randQuant(sc, &.{ d, n }, 16, 8),
     };
     var picks: [8]i32 = undefined;
     var wv: [8]f32 = undefined;
@@ -512,25 +540,25 @@ test "dsv41 topk: the picks do not depend on the threadgroup width" {
     var sc = Scope.plain(testing.allocator, mlx.gpuStream());
     defer sc.deinit();
     try probeTopk(sc.s);
-    const widest = sel.topk_tg;
-    defer sel.topk_tg = widest;
+    const widest = sel.shared().topk_tg;
+    defer sel.shared().topk_tg = widest;
     const k = 100;
     const x = try randn(&sc, &.{ 3, 5000 }, .float32, 52, 1.0);
     const want = try testing.allocator.dupe(i32, try sc_mod.hostI32(try topkIndicesSplit(&sc, x, k, 1)));
     defer testing.allocator.free(want);
     for ([_]usize{ 32, 64, 128, 256, 512, 1024 }) |w| {
         if (w > widest) continue;
-        sel.topk_tg = w;
+        sel.shared().topk_tg = w;
         try testing.expectEqualSlices(i32, want, try sc_mod.hostI32(try topkIndicesSplit(&sc, x, k, 1)));
         try testing.expectEqualSlices(i32, want, try sc_mod.hostI32(try topkIndicesSplit(&sc, x, k, 4)));
     }
     const x_small = try randn(&sc, &.{ 2, 1500 }, .float32, 53, 1.0);
-    sel.topk_tg = widest;
+    sel.shared().topk_tg = widest;
     const want_small = try testing.allocator.dupe(i32, try sc_mod.hostI32(try topkIndicesSplit(&sc, x_small, k, 1)));
     defer testing.allocator.free(want_small);
     for ([_]usize{ 32, 64, 128, 256, 512, 1024 }) |w| {
         if (w > widest) continue;
-        sel.topk_tg = w;
+        sel.shared().topk_tg = w;
         try testing.expectEqualSlices(i32, want_small, try sc_mod.hostI32(try topkIndicesSplit(&sc, x_small, k, 1)));
     }
 }
@@ -1363,7 +1391,7 @@ test "dsv41 index scores: IH=32 IHD=128 bf16 tile NAX kernel matches f64 truth a
     }
 }
 
-test "dsv41 index scores: 8-query sushi_index_tile matches f64 truth and Cooler vs MLX JIT across odd shapes, seen <= 0, float16, and non-finite inputs" {
+test "dsv41 index scores: 8-query sushi_index_tile matches f64 truth on Cooler across odd shapes, seen <= 0, float16, and non-finite inputs" {
     try mlx.requireGpu();
     const gpa = testing.allocator;
     const device = @import("sushi_device");
@@ -1410,33 +1438,23 @@ test "dsv41 index scores: 8-query sushi_index_tile matches f64 truth and Cooler 
         const w_raw = try fillNorm(gpa, rnd, tc.L * tc.IH);
         defer gpa.free(w_raw);
 
-        mlx.engine.enabled = false;
-        var mlx_sc = Scope.plain(gpa, mlx.gpuStream());
-        defer mlx_sc.deinit();
-        const q_m = try mlx_sc.astype(try mlx_sc.floats(q_raw, &.{ ci(tc.L), ci(tc.IH), ci(tc.IHD) }), tc.dt);
-        const k_m = try mlx_sc.astype(try mlx_sc.floats(k_raw, &.{ ci(tc.nb), ci(tc.IHD) }), tc.dt);
-        const w_m = try mlx_sc.astype(try mlx_sc.floats(w_raw, &.{ ci(tc.L), ci(tc.IH) }), tc.wdt);
-        const jit_out = try gpa.dupe(f32, try hostOf(&mlx_sc, try indexScoresTile(&mlx_sc, q_m, k_m, w_m, wscale, tc.p0, tc.r, tc.key0)));
-        defer gpa.free(jit_out);
-        const qh = try gpa.dupe(f32, try hostOf(&mlx_sc, q_m));
-        defer gpa.free(qh);
-        const kh = try gpa.dupe(f32, try hostOf(&mlx_sc, k_m));
-        defer gpa.free(kh);
-        const wh = try gpa.dupe(f32, try hostOf(&mlx_sc, w_m));
-        defer gpa.free(wh);
-
         mlx.engine.enabled = true;
         const cs = mlx.engine.stream();
         const host = mlx.engine.enter(cs);
         defer host.end();
         var c_sc = Scope.plain(gpa, cs);
         defer c_sc.deinit();
-        const q_c = try c_sc.astype(try c_sc.floats(qh, &.{ ci(tc.L), ci(tc.IH), ci(tc.IHD) }), tc.dt);
-        const k_c = try c_sc.astype(try c_sc.floats(kh, &.{ ci(tc.nb), ci(tc.IHD) }), tc.dt);
-        const w_c = try c_sc.astype(try c_sc.floats(wh, &.{ ci(tc.L), ci(tc.IH) }), tc.wdt);
+        const q_c = try c_sc.astype(try c_sc.floats(q_raw, &.{ ci(tc.L), ci(tc.IH), ci(tc.IHD) }), tc.dt);
+        const k_c = try c_sc.astype(try c_sc.floats(k_raw, &.{ ci(tc.nb), ci(tc.IHD) }), tc.dt);
+        const w_c = try c_sc.astype(try c_sc.floats(w_raw, &.{ ci(tc.L), ci(tc.IH) }), tc.wdt);
         const cool_out = try gpa.dupe(f32, try hostOf(&c_sc, try indexScoresTile(&c_sc, q_c, k_c, w_c, wscale, tc.p0, tc.r, tc.key0)));
         defer gpa.free(cool_out);
-        try testing.expectEqualSlices(u8, std.mem.sliceAsBytes(jit_out), std.mem.sliceAsBytes(cool_out));
+        const qh = try gpa.dupe(f32, try hostOf(&c_sc, q_c));
+        defer gpa.free(qh);
+        const kh = try gpa.dupe(f32, try hostOf(&c_sc, k_c));
+        defer gpa.free(kh);
+        const wh = try gpa.dupe(f32, try hostOf(&c_sc, w_c));
+        defer gpa.free(wh);
 
         const kt = sel.indexKeyTile(tc.dt);
         if (tc.key0 == 0 and tc.nb > kt) {
@@ -1499,15 +1517,6 @@ test "dsv41 index scores: 8-query sushi_index_tile matches f64 truth and Cooler 
         w_buf[5 * IH + 1] = std.math.inf(f32);
         w_buf[6 * IH + 2] = -std.math.inf(f32);
 
-        mlx.engine.enabled = false;
-        var mlx_sc = Scope.plain(gpa, mlx.gpuStream());
-        defer mlx_sc.deinit();
-        const q_m = try mlx_sc.astype(try mlx_sc.floats(q_buf, &.{ ci(L), ci(IH), ci(IHD) }), dt);
-        const k_m = try mlx_sc.astype(try mlx_sc.floats(k_buf, &.{ ci(nb), ci(IHD) }), dt);
-        const w_m = try mlx_sc.floats(w_buf, &.{ ci(L), ci(IH) });
-        const jit_nf = try gpa.dupe(f32, try hostOf(&mlx_sc, try indexScoresTile(&mlx_sc, q_m, k_m, w_m, wscale, p0, 1, 0)));
-        defer gpa.free(jit_nf);
-
         mlx.engine.enabled = true;
         const cs = mlx.engine.stream();
         const host = mlx.engine.enter(cs);
@@ -1523,17 +1532,11 @@ test "dsv41 index scores: 8-query sushi_index_tile matches f64 truth and Cooler 
         for (0..L) |l| {
             const seen = p0 + l + 1;
             for (0..nb) |n| {
-                const jv = jit_nf[l * nb + n];
                 const cv = cool_nf[l * nb + n];
                 if (n >= seen) {
-                    try testing.expect(std.math.isNegativeInf(jv) and std.math.isNegativeInf(cv));
+                    try testing.expect(std.math.isNegativeInf(cv));
                 } else {
                     if (l == 0) try testing.expect(std.math.isFinite(cv));
-                    if (std.math.isNan(jv)) {
-                        try testing.expect(std.math.isNan(cv));
-                    } else {
-                        try testing.expectEqual(@as(u32, @bitCast(jv)), @as(u32, @bitCast(cv)));
-                    }
                 }
             }
         }
@@ -1582,7 +1585,7 @@ test "dsv41 index scores: the integer matrix kernel gives the bits the scalar ke
     for ([_]u8{ 2, 8, 14, 20 }) |layer| for ([_]usize{ 4096, 32768, 131072, 262144, 524288 }) |pos| {
         const path = try std.fmt.allocPrint(testing.allocator, "{s}/L{d}-pos{d}.safetensors", .{ dir, layer, pos });
         defer testing.allocator.free(path);
-        const cpu = mlx.mlx_default_cpu_stream_new();
+        const cpu = mlx.engine.stream();
         defer _ = mlx.mlx_stream_free(cpu);
         var loaded = try safetensors.loadFile(testing.allocator, testing.io, path, cpu);
         defer loaded.deinit();
@@ -1925,11 +1928,8 @@ test "dsv41 engram: the gate kernel writes the op chain's stream, bit for bit" {
     }
 }
 
-test "dsv41 engram: the gate kernel writes the op chain's stream at prefill widths, on MLX and on the engine" {
+test "dsv41 engram: the gate kernel writes the op chain's stream at prefill widths" {
     try mlx.requireGpu();
-    const was = mlx.engine.enabled;
-    mlx.engine.enabled = true;
-    defer @import("../test_support.zig").restoreEngine(was);
     var cfg = Config{};
     cfg.hc_mult = 4;
     cfg.eps = 1e-6;
@@ -1954,8 +1954,8 @@ test "dsv41 engram: the gate kernel writes the op chain's stream at prefill widt
             pos += take;
         }
     }
-    for ([_]bool{ false, true }) |own| for ([_]usize{ 17, 2048 }) |n| {
-        const s = if (own) mlx.engine.stream() else mlx.gpuStream();
+    for ([_]usize{ 17, 2048 }) |n| {
+        const s = mlx.engine.stream();
         const scope = mlx.engine.enter(s);
         defer scope.end();
         var sc = Scope.plain(testing.allocator, s);
@@ -1966,9 +1966,9 @@ test "dsv41 engram: the gate kernel writes the op chain's stream at prefill widt
         const qk = try sc.floats(big[n * 4 * 5120 ..][0 .. 4 * 5120], &.{ 4, 5120 });
         const want = try moe_mod.engramGateOps(&sc, &cfg, qk, x, kv);
         const got = try engramGate(&sc, x, kv, qk, 1e-6);
-        try testing.expectEqual(own, mlx.engine.isOurs(got));
+        try testing.expect(mlx.engine.isOurs(got));
         try expectBitEqual("engram gate", try hostOf(&sc, got), try hostOf(&sc, want));
-    };
+    }
 }
 
 test "dsv41 draft: a Markov step's kernel gives the op chain's pick, and its scores and confidence to f32 rounding" {
@@ -2024,9 +2024,6 @@ test "dsv41 draft: a Markov step's kernel gives the op chain's pick, and its sco
 test "dsv41 draft: attnDsparkNax matches attnCore + inverse RoPE + QAT + grouped layout (W=0 and W>0, plain and ride)" {
     try mlx.requireGpu();
     if (!nax_gate.verifyQmmNaxAvailable()) return error.SkipZigTest;
-    const was = mlx.engine.enabled;
-    mlx.engine.enabled = true;
-    defer @import("../test_support.zig").restoreEngine(was);
     const H: usize = 64;
     const D: usize = 512;
     const rd: usize = 64;
@@ -2095,16 +2092,13 @@ test "dsv41 kernels: a new row count, pick count, split count or context width c
     defer sc.deinit();
     // The width this GPU grants, as a load finds it: no load ran in a process that runs this alone.
     try probeTopk(sc.s);
-    const keys = mlx.kernel_keys;
-    _ = keys.trackForTest();
     const freqs = try ropeFreqs(&sc);
     const Arm = enum { rope, rope_qat, rope_kv, route_split, topk, qat, pack, attn };
     for (std.enums.values(Arm)) |arm| {
-        var seen: usize = 0;
-        // The first size builds the arm's libraries; every later size must reuse them (all of 8 rows or more: MLX binds
-        // an input under 8 elements as `constant`, a second library per binding).
+        var seen: u64 = 0;
+        // The first size builds the arm's pipelines; every later size must reuse them.
         for ([_]usize{ 9, 12, 13, 20 }, 0..) |n, i| {
-            const before = keys.count();
+            const before = mlx.engine.pipelinesMade().count;
             const out = switch (arm) {
                 .rope => try ropeTail(&sc, try randn(&sc, &.{ ci(n), 4, 128 }, .bfloat16, 1, 1.0), freqs, try positions(&sc, 9, n, 1), 64, false, .none, null),
                 .rope_qat => try ropeTail(&sc, try randn(&sc, &.{ ci(n), 128 }, .bfloat16, 2, 1.0), freqs, try positions(&sc, 9, n, 1), 64, false, .fp4_e4m3, null),
@@ -2122,8 +2116,9 @@ test "dsv41 kernels: a new row count, pick count, split count or context width c
                 },
             };
             try mlx.check(mlx.mlx_array_eval(out));
-            if (i == 0) seen = keys.count() - before else if (keys.count() != before) {
-                std.debug.print("{t} at size {d} built {d} libraries after the first size's {d}: {s}\n", .{ arm, n, keys.count() - before, seen, keys.last() });
+            const after = mlx.engine.pipelinesMade().count;
+            if (i == 0) seen = after - before else if (after != before) {
+                std.debug.print("{t} at size {d} built {d} pipelines after the first size's {d}\n", .{ arm, n, after - before, seen });
                 return error.KernelRebuilt;
             }
         }
@@ -2133,13 +2128,6 @@ test "dsv41 kernels: a new row count, pick count, split count or context width c
 test "a scope on the engine's stream makes its scalars and host arrays there, outside any forward" {
     try mlx.requireGpu();
     const t = testing;
-    const was_enabled = mlx.engine.enabled;
-    mlx.engine.enabled = true;
-    defer @import("../test_support.zig").restoreEngine(was_enabled);
-    var on_mlx = Scope.plain(t.allocator, mlx.gpuStream());
-    defer on_mlx.deinit();
-    try t.expect(!mlx.engine.isOurs(try on_mlx.f(1.5)));
-
     var sc = Scope.plain(t.allocator, mlx.engine.stream());
     defer sc.deinit();
     const calls = mlx.engine.mlxCalls();
@@ -2152,43 +2140,37 @@ test "a scope on the engine's stream makes its scalars and host arrays there, ou
 
 test "dsv41 hc kernels: a halved or narrowed hc_tg is settled where the narrow stage and the wide pair give one row the same bits, whatever D" {
     try mlx.requireGpu();
-    const saved = hck.hc_tg;
-    defer hck.hc_tg = saved;
+    const saved = hck.shared().hc_tg;
+    defer hck.shared().hc_tg = saved;
     for ([_]usize{ 512, 256 }) |tg| for ([_]usize{ 256, 384, 5120, 4096, 2048 }) |D| {
-        hck.hc_tg = tg;
+        hck.shared().hc_tg = tg;
         try probeHc(testing.allocator, mlx.gpuStream(), 4, D, 20);
-        try testing.expect(hck.hc_tg <= tg);
+        try testing.expect(hck.shared().hc_tg <= tg);
         try testing.expect(try hcStageAgrees(testing.allocator, mlx.gpuStream(), 4, D, 20));
     };
 }
 
 test "dsv41 topk: the load's probe launches every top-k kernel, so one the GPU grants fewer threads steps topk_tg down" {
     try mlx.requireGpu();
-    const was = mlx.engine.enabled;
-    mlx.engine.enabled = true;
-    defer @import("../test_support.zig").restoreEngine(was);
-    const saved = sel.topk_tg;
+    const saved = sel.shared().topk_tg;
     defer {
-        sel.topk_tg = saved;
+        sel.shared().topk_tg = saved;
         mlx.engine.kernel.grant_cap = std.math.maxInt(usize);
         mlx.engine.kernel.grant_cap_name = "";
     }
     for ([_][]const u8{ "sushi_topk_below", "sushi_topk_chunk", "sushi_topk_merge", "sushi_topk" }) |name| {
-        sel.topk_tg = 1024;
+        sel.shared().topk_tg = 1024;
         mlx.engine.kernel.grant_cap = 512;
         mlx.engine.kernel.grant_cap_name = name;
         const scope = mlx.engine.enter(mlx.engine.stream());
         defer scope.end();
         try probeTopk(mlx.engine.stream());
-        try testing.expectEqual(@as(usize, 512), sel.topk_tg);
+        try testing.expectEqual(@as(usize, 512), sel.shared().topk_tg);
     }
 }
 
 test "dsv41 ropeKvRingInPlace, ropeTailInPlace, kvRowRingInPlace match ropeKvRing bit for bit and CoW shared rings" {
     try mlx.requireGpu();
-    const was = mlx.engine.enabled;
-    mlx.engine.enabled = true;
-    defer @import("../test_support.zig").restoreEngine(was);
     const scope = mlx.engine.enter(mlx.engine.stream());
     defer scope.end();
     var sc = Scope.plain(testing.allocator, mlx.engine.stream());
@@ -2257,9 +2239,6 @@ test "dsv41 ropeKvRingInPlace, ropeTailInPlace, kvRowRingInPlace match ropeKvRin
 
 test "dsv41 attnDecode packed FP4 matches unpackPicks + attnDecode bit for bit across splits and rides" {
     try mlx.requireGpu();
-    const was = mlx.engine.enabled;
-    mlx.engine.enabled = true;
-    defer @import("../test_support.zig").restoreEngine(was);
     const scope = mlx.engine.enter(mlx.engine.stream());
     defer scope.end();
     var sc = Scope.plain(testing.allocator, mlx.engine.stream());
@@ -2367,9 +2346,6 @@ test "dsv41 attnDecode packed FP4 matches unpackPicks + attnDecode bit for bit a
 test "dsv41 attnDecode NAX: matches ALU decode within attn_nax_bar across splits, rides and FP4, and is bit-exact across row widths" {
     try mlx.requireGpu();
     if (!mlx.engine.matrixUnits() or !nax_gate.verifyQmmNaxAvailable()) return error.SkipZigTest;
-    const was = mlx.engine.enabled;
-    mlx.engine.enabled = true;
-    defer @import("../test_support.zig").restoreEngine(was);
     const scope = mlx.engine.enter(mlx.engine.stream());
     defer scope.end();
     var sc = Scope.plain(testing.allocator, mlx.engine.stream());
@@ -3357,9 +3333,6 @@ test "dsv41 branchless FP4 decode helpers match reference bit-for-bit across all
 
 test "dsv41 wave2 edge cases: attn_merge D=96 S=20/36, dense_f32x odd N, hc_expand tail, indexer rows=3/5/6 & gather OOB, masked NAX" {
     try mlx.requireGpu();
-    const was = mlx.engine.enabled;
-    mlx.engine.enabled = true;
-    defer @import("../test_support.zig").restoreEngine(was);
 
     // 1. dsv41_attn_merge: D=96 (D % 64 == 32, non-multiple of 64) with S=20 (16 < S <= 32) and S=36 (S > 32), RoPE + QAT.
     {
@@ -3398,59 +3371,56 @@ test "dsv41 wave2 edge cases: attn_merge D=96 S=20/36, dense_f32x odd N, hc_expa
         }
     }
 
-    // 2. dsv41_dense_f32x: RPS=1 (N <= 64, incl. odd N=33) and RPS=4 (odd N=65) on engine + MLX, plus K % 4 != 0 rejection.
+    // 2. dsv41_dense_f32x: RPS=1 (N <= 64, incl. odd N=33) and RPS=4 (odd N=65) on engine, plus K % 4 != 0 rejection.
     {
-        for ([_]bool{ true, false }) |on_engine| {
-            const s = if (on_engine) mlx.engine.stream() else mlx.gpuStream();
-            const host = if (on_engine) mlx.engine.enter(s) else null;
-            defer if (host) |h| h.end();
-            var sc = Scope.plain(testing.allocator, s);
-            defer sc.deinit();
-            const K = 256;
-            const x = try trialValues(&sc, &.{ 2, K }, .bfloat16, 211, 1.5);
-            for ([_]usize{ 32, 33, 64, 65 }) |N| {
-                const w = try trialValues(&sc, &.{ ci(N), K }, .bfloat16, 212 + N, 0.2);
-                const got = try hostOf(&sc, try denseF32x(&sc, x, w));
-                const want = try hostOf(&sc, try sc.astype(try sc.matmul(try sc.astype(x, .float32), try sc.t2(try sc.astype(w, .float32))), .bfloat16));
-                try expectLe("dense_f32x odd N", maxRelDiff(got, want), 2e-2);
-            }
-            const x_bad = try trialValues(&sc, &.{ 1, 10 }, .bfloat16, 219, 1.0);
-            const w_bad = try trialValues(&sc, &.{ 4, 10 }, .bfloat16, 220, 1.0);
-            try expectError(error.TensorShape, denseF32x(&sc, x_bad, w_bad));
+        const s = mlx.engine.stream();
+        const host = mlx.engine.enter(s);
+        defer host.end();
+        var sc = Scope.plain(testing.allocator, s);
+        defer sc.deinit();
+        const K = 256;
+        const x = try trialValues(&sc, &.{ 2, K }, .bfloat16, 211, 1.5);
+        for ([_]usize{ 32, 33, 64, 65 }) |N| {
+            const w = try trialValues(&sc, &.{ ci(N), K }, .bfloat16, 212 + N, 0.2);
+            const got = try hostOf(&sc, try denseF32x(&sc, x, w));
+            const want = try hostOf(&sc, try sc.astype(try sc.matmul(try sc.astype(x, .float32), try sc.t2(try sc.astype(w, .float32))), .bfloat16));
+            try expectLe("dense_f32x odd N", maxRelDiff(got, want), 2e-2);
         }
+        const x_bad = try trialValues(&sc, &.{ 1, 10 }, .bfloat16, 219, 1.0);
+        const w_bad = try trialValues(&sc, &.{ 4, 10 }, .bfloat16, 220, 1.0);
+        try expectError(error.TensorShape, denseF32x(&sc, x_bad, w_bad));
     }
 
-    // 3. hcExpandFused: non-multiple-of-4 D=66 fallback + L=1 D=64 (constant post on MLX stream) + engine stream.
+    // 3. hcExpandFused: non-multiple-of-4 D=66 fallback + L=1 D=64 + hcExpandFusedInto on engine stream.
     {
-        for ([_]bool{ true, false }) |on_engine| {
-            const s = if (on_engine) mlx.engine.stream() else mlx.gpuStream();
-            const host = if (on_engine) mlx.engine.enter(s) else null;
-            defer if (host) |h| h.end();
-            var sc = Scope.plain(testing.allocator, s);
-            defer sc.deinit();
-            for ([_]c_int{ 64, 66 }) |D| {
-                const x = try trialValues(&sc, &.{ 1, 4, D }, .bfloat16, 231, 1.5);
-                const y = try trialValues(&sc, &.{ 1, D }, .bfloat16, 232, 1.0);
-                const post = try trialValues(&sc, &.{ 1, 4 }, .float32, 233, 0.7);
-                const comb = try trialValues(&sc, &.{ 1, 4, 4 }, .float32, 234, 0.5);
-                const use_ops = @rem(D, 4) == 0 and !hooks.hcExpandTf32() and hooks.hcExpandFp32();
-                const want = try hostOf(&sc, if (use_ops) try w_mod.hcExpandOps(&sc, x, y, post, comb) else try hcExpandPerColumn(&sc, x, y, post, comb));
-                const got = try hostOf(&sc, try hcExpandFused(&sc, x, y, post, comb));
-                try expectBitEqual("hcExpandFused tail/L=1", got, want);
-                if (on_engine and @rem(D, 4) == 0) {
-                    const dst = (try @import("../mlx_pages.zig").ringBuffer(&.{ 4 * D * 2, 1 }, .bfloat16, s)).array;
-                    defer _ = mlx.mlx_array_free(dst);
-                    try testing.expect(try kernels.hcExpandFusedInto(&sc, dst, x, y, post, comb));
-                    const view = try @import("dsv41_store.zig").viewFixed(dst, mlx.getShape(x), s);
-                    defer _ = mlx.mlx_array_free(view);
-                    const got_ip = try hostOf(&sc, view);
-                    try expectBitEqual("hcExpandFusedInto L=1", got_ip, want);
-                }
+        const s = mlx.engine.stream();
+        const host = mlx.engine.enter(s);
+        defer host.end();
+        var sc = Scope.plain(testing.allocator, s);
+        defer sc.deinit();
+        for ([_]c_int{ 64, 66 }) |D| {
+            const x = try trialValues(&sc, &.{ 1, 4, D }, .bfloat16, 231, 1.5);
+            const y = try trialValues(&sc, &.{ 1, D }, .bfloat16, 232, 1.0);
+            const post = try trialValues(&sc, &.{ 1, 4 }, .float32, 233, 0.7);
+            const comb = try trialValues(&sc, &.{ 1, 4, 4 }, .float32, 234, 0.5);
+            const use_ops = @rem(D, 4) == 0 and !hooks.hcExpandTf32() and hooks.hcExpandFp32();
+            const want = try hostOf(&sc, if (use_ops) try w_mod.hcExpandOps(&sc, x, y, post, comb) else try hcExpandPerColumn(&sc, x, y, post, comb));
+            const got = try hostOf(&sc, try hcExpandFused(&sc, x, y, post, comb));
+            try expectBitEqual("hcExpandFused tail/L=1", got, want);
+            if (@rem(D, 4) == 0) {
+                const dst = (try @import("../mlx_pages.zig").ringBuffer(&.{ 4 * D * 2, 1 }, .bfloat16, s)).array;
+                defer _ = mlx.mlx_array_free(dst);
+                try testing.expect(try kernels.hcExpandFusedInto(&sc, dst, x, y, post, comb));
+                const view = try @import("dsv41_store.zig").viewFixed(dst, mlx.getShape(x), s);
+                defer _ = mlx.mlx_array_free(view);
+                const got_ip = try hostOf(&sc, view);
+                try expectBitEqual("hcExpandFusedInto L=1", got_ip, want);
             }
-            // Expanded hcExpandFusedInto coverage on Cooler: L=2..6 (tg=32) + L=NARROW_ROWS+1 (tg=256),
-            // .bfloat16 and .float32, plus non-sole / undersized / wrong-dtype rejection leaving dst unmutated.
-            if (on_engine) {
-                const D: c_int = 64;
+        }
+        // Expanded hcExpandFusedInto coverage on Cooler: L=2..6 (tg=32) + L=NARROW_ROWS+1 (tg=256),
+        // .bfloat16 and .float32, plus non-sole / undersized / wrong-dtype rejection leaving dst unmutated.
+        {
+            const D: c_int = 64;
                 const dsv41_store = @import("dsv41_store.zig");
                 const mlx_pages = @import("../mlx_pages.zig");
                 for ([_]mlx.mlx_dtype{ .bfloat16, .float32 }) |dt| {
@@ -3513,7 +3483,6 @@ test "dsv41 wave2 edge cases: attn_merge D=96 S=20/36, dense_f32x odd N, hc_expa
                     try expectBitEqual("hcExpandFusedInto wrong-dtype y unmutated", after2, sentinel2);
                 }
             }
-        }
     }
 
     // 4. NAX indexer rows=3,5,6 with non-multiple-of-BS nb=100, BS=8 (including last partial block) + masked NAX attention.
@@ -3592,9 +3561,6 @@ test "dsv41 kernels: guardrails reject unsupported dtypes, zero dims, invalid ro
 
     try mlx.requireGpu();
     try testing.expectEqual(nax_gate.verifyQmmNaxAvailable(), attnDecodeNaxFits(32, 256, .bfloat16, .bfloat16, false, 16));
-    const was = mlx.engine.enabled;
-    mlx.engine.enabled = true;
-    defer @import("../test_support.zig").restoreEngine(was);
     const s = mlx.engine.stream();
     const host = mlx.engine.enter(s);
     defer host.end();
@@ -3643,9 +3609,6 @@ test "dsv41 kernels: guardrails reject unsupported dtypes, zero dims, invalid ro
 
 test "dsv41 segFfnIn: counted fused launch matches hcStage + hcSplitZ + gateLogits + routeSplitSlots (plain & expand)" {
     try mlx.requireGpu();
-    const was_enabled = mlx.engine.enabled;
-    mlx.engine.enabled = true;
-    defer mlx.engine.enabled = was_enabled;
 
     const s = mlx.engine.stream();
     const host = mlx.engine.enter(s);
@@ -3684,7 +3647,6 @@ test "dsv41 segFfnIn: counted fused launch matches hcStage + hcSplitZ + gateLogi
             for (&map_vals, 0..) |*v, i| v.* = @intCast((i * 7 + 3) % E);
             const map = try sc.ints(&map_vals, &.{ci(E)});
 
-            try testing.expect(!segFfnInServes(mlx.gpuStream(), R, D, E, TOPK, HC, MIX, x, norm_w, gate_w));
             try testing.expect(segFfnInServes(s, R, D, E, TOPK, HC, MIX, x, norm_w, gate_w));
 
             const sa: HcSplit = .{ .pre = pre, .post = post, .comb = comb };
@@ -3738,9 +3700,6 @@ test "dsv41 segFfnIn: counted fused launch matches hcStage + hcSplitZ + gateLogi
 
 test "dsv41 segFfnIn: segGateRouteSplit covers non-r4 (R*E>1536), K_SG=2 (D=512), and odd E boundaries" {
     try mlx.requireGpu();
-    const was_enabled = mlx.engine.enabled;
-    mlx.engine.enabled = true;
-    defer @import("../test_support.zig").restoreEngine(was_enabled);
 
     const s = mlx.engine.stream();
     const host = mlx.engine.enter(s);
@@ -3827,9 +3786,6 @@ test "dsv41 segFfnIn: segGateRouteSplit covers non-r4 (R*E>1536), K_SG=2 (D=512)
 
 test "dsv41 segFfnIn: -inf and NaN bias keep all top-k picks valid, distinct, and finite without 0x7fffffff OOB" {
     try mlx.requireGpu();
-    const was_enabled = mlx.engine.enabled;
-    mlx.engine.enabled = true;
-    defer @import("../test_support.zig").restoreEngine(was_enabled);
 
     const s = mlx.engine.stream();
     const host = mlx.engine.enter(s);
@@ -3921,9 +3877,6 @@ test "dsv41 segFfnIn: -inf and NaN bias keep all top-k picks valid, distinct, an
 
 test "dsv41 kernels: hcStageFastEx matches hcExpandFused + hcStageFast and localMaxIdxMasked multi-TG matches scalar argmax" {
     try mlx.requireGpu();
-    const was_enabled = mlx.engine.enabled;
-    mlx.engine.enabled = true;
-    defer @import("../test_support.zig").restoreEngine(was_enabled);
     const s = mlx.engine.stream();
     const host = mlx.engine.enter(s);
     defer host.end();
@@ -3987,9 +3940,6 @@ test "dsv41 kernels: hcStageFastEx matches hcExpandFused + hcStageFast and local
 
 test "dsv41 globalPickU32Rows: multi-row sharded argmax matches full-vocab argmax across 4 ranks with ties and mask" {
     try mlx.requireGpu();
-    const was_enabled = mlx.engine.enabled;
-    mlx.engine.enabled = true;
-    defer @import("../test_support.zig").restoreEngine(was_enabled);
     const s = mlx.engine.stream();
     const host = mlx.engine.enter(s);
     defer host.end();
@@ -4099,7 +4049,7 @@ test "dsv41 markovStepPack: all-NaN shards fall back to zero and a finite rank 1
     try testing.expectEqual(@as(i32, offset + local_idx), (try sc_mod.hostI32(control))[0]);
 }
 
-test "dsv41 markovRow and markovRowMasked: match markovStepWith bit-for-bit on Cooler and MLX" {
+test "dsv41 markovRow and markovRowMasked: match markovStepWith bit-for-bit on Cooler" {
     try mlx.requireGpu();
     const v: usize = 1003;
     const d: usize = 64;
@@ -4171,14 +4121,6 @@ test "dsv41 markovRow and markovRowMasked: match markovStepWith bit-for-bit on C
         const s = mlx.engine.stream();
         const host = mlx.engine.enter(s);
         defer host.end();
-        for (cases) |c| try runOne(s, c);
-    }
-    {
-        const was = mlx.engine.enabled;
-        mlx.engine.enabled = false;
-        defer @import("../test_support.zig").restoreEngine(was);
-        const s = mlx.gpuStream();
-        defer _ = mlx.mlx_stream_free(s);
         for (cases) |c| try runOne(s, c);
     }
 }
@@ -4319,7 +4261,6 @@ test "dsv41 markovRow and markovRowMasked: R>512, mixed T!=HT, 1D mask, all-true
                 .eps = 1e-6,
                 .dspark = .{ .rank = rank },
             },
-            .on_engine = true,
             .serves_rows = false,
             .act = .bfloat16,
             .qat_on = false,
@@ -4357,14 +4298,6 @@ test "dsv41 markovRow and markovRowMasked: R>512, mixed T!=HT, 1D mask, all-true
         const masked = try kernels.markovRowMasked(&wsc, logits, head_v, embed_v, prev_v, hout_v, cw, 0, mask_v);
         try sc_mod.evalAll(&.{ only.row, only.conf, masked.row, masked.conf });
         try testing.expectEqual(pso_before, core.pipelines);
-    }
-    {
-        const was = mlx.engine.enabled;
-        mlx.engine.enabled = false;
-        defer @import("../test_support.zig").restoreEngine(was);
-        const s = mlx.gpuStream();
-        defer _ = mlx.mlx_stream_free(s);
-        for (cases) |c| try runEdge(s, c);
     }
 }
 
@@ -4436,11 +4369,8 @@ test "dsv41 markovStepBatch: matches markovStepWith bit-for-bit on Cooler and ML
         }
     }.run;
 
-    // 1. Cooler stream: all cases, tie-breaking across threadgroups, and host bounds rejection.
+    // Cooler stream: all cases, tie-breaking across threadgroups, and host bounds rejection.
     {
-        const was_enabled = mlx.engine.enabled;
-        mlx.engine.enabled = true;
-        defer @import("../test_support.zig").restoreEngine(was_enabled);
         const s = mlx.engine.stream();
         const host = mlx.engine.enter(s);
         defer host.end();
@@ -4474,17 +4404,6 @@ test "dsv41 markovStepBatch: matches markovStepWith bit-for-bit on Cooler and ML
         try expectError(error.TensorShape, markovStepBatch(&sc, lg, try sc.zeros(&.{ v_tie, 257 }, .bfloat16), try sc.zeros(&.{ v_tie, 257 }, .bfloat16), try sc.ints(&.{ 0, 1 }, &.{2}), hout, try sc.zeros(&.{ 1, 265 }, .float32), &.{ 0, 1 }, false));
         try expectError(error.TensorShape, markovStepBatch(&sc, lg, zeros, zeros, try sc.ints(&.{ 0, 1 }, &.{2}), hout, cw, &.{ 0, 4 }, false));
         try expectError(error.TensorShape, markovStepBatch(&sc, lg, zeros, zeros, try sc.ints(&.{ 0, 1 }, &.{2}), hout, cw, &.{ -1, 0 }, false));
-    }
-
-    // 2. Legacy MLX stream: aligned and odd R, write_row true and false.
-    {
-        const was_enabled = mlx.engine.enabled;
-        mlx.engine.enabled = false;
-        defer @import("../test_support.zig").restoreEngine(was_enabled);
-        const s = mlx.mlx_default_gpu_stream_new();
-        defer _ = mlx.mlx_stream_free(s);
-        try runOnStream(s, .{ .v = 1024, .r = 256, .d = 128, .dt = .bfloat16, .hdt = .bfloat16, .ms = &.{ 2, 4 } });
-        try runOnStream(s, .{ .v = 1000, .r = 65, .d = 64, .dt = .bfloat16, .hdt = .bfloat16, .ms = &.{ 2, 4 } });
     }
 }
 
@@ -4559,9 +4478,6 @@ test "dsv41 gateLogits: L=17, 24, 32 parity against gateLogitsWide and bit-exact
 
 test "dsv41 hcStageFast & hcStageFastEx: L=17, 24, 32 parity against wide fallbacks and bit-exact width invariance" {
     try mlx.requireGpu();
-    const was_enabled = mlx.engine.enabled;
-    mlx.engine.enabled = true;
-    defer @import("../test_support.zig").restoreEngine(was_enabled);
     const s = mlx.engine.stream();
     const host = mlx.engine.enter(s);
     defer host.end();
@@ -4728,11 +4644,8 @@ test "dsv41 moe: joinedDecodeMoeDispatch selects sorted NAX + shared-expand on M
 test "dsv41 attnFused NAX kt32: matches SIMD ref within attn_nax_bar across H=64/32/16, K=0/128/512, epi/qat/span, and packed==unpacked" {
     try mlx.requireGpu();
     if (!kernels.attnNaxFits(16, 512)) return error.SkipZigTest;
-    const was_enabled = mlx.engine.enabled;
-    mlx.engine.enabled = true;
-    defer @import("../test_support.zig").restoreEngine(was_enabled);
-    const saved = kernels.attn_qtile_override;
-    defer kernels.attn_qtile_override = saved;
+    const saved = kernels.shared().attn_qtile_override;
+    defer kernels.shared().attn_qtile_override = saved;
 
     const s = mlx.engine.stream();
     const host = mlx.engine.enter(s);
@@ -4777,7 +4690,7 @@ test "dsv41 attnFused NAX kt32: matches SIMD ref within attn_nax_bar across H=64
             const ids_u = if (K == 0) sc_mod.none else if (K == 512) unp512.ids else unp128.ids;
 
             // 1. No epilogue: f32 output within attn_nax_bar of SIMD reference, and packed==unpacked bit-exact.
-            kernels.attn_qtile_override = true;
+            kernels.shared().attn_qtile_override = true;
             const ref_noepi = try sc_mod.hostF32(try kernels.attnFused(&sc, sink, q, keys, wp, window, comp_u, ids_u, scale, .float32, null, false));
             const got_noepi = try sc_mod.hostF32(try kernels.attnFused(&sc, sink, q, keys, wp, window, comp_u, ids_u, scale, .float32, null, true));
             try testing.expect(maxRelDiff(got_noepi, ref_noepi) <= attn_nax_bar);
@@ -4801,9 +4714,9 @@ test "dsv41 attnFused NAX kt32: matches SIMD ref within attn_nax_bar across H=64
         }
 
         // 3. Kill switch (attn_qtile_override=false) agrees within attn_nax_bar.
-        kernels.attn_qtile_override = false;
+        kernels.shared().attn_qtile_override = false;
         const legacy = try sc_mod.hostF32(try kernels.attnFusedPacked(&sc, sink, q, keys, wp, window, pk.codes, pk.scales, .fp4_e4m3, 16, topk512, scale, .float32, null, true));
-        kernels.attn_qtile_override = true;
+        kernels.shared().attn_qtile_override = true;
         const fast = try sc_mod.hostF32(try kernels.attnFusedPacked(&sc, sink, q, keys, wp, window, pk.codes, pk.scales, .fp4_e4m3, 16, topk512, scale, .float32, null, true));
         try testing.expect(maxRelDiff(fast, legacy) <= attn_nax_bar);
 
@@ -4843,7 +4756,7 @@ test "dsv41 attnFused NAX kt32: matches SIMD ref within attn_nax_bar across H=64
         for (tk_big_h, 0..) |*v, idx| v.* = if (idx % 31 == 0) -1 else @intCast(rand.uintLessThan(usize, nc));
         const tk_big = try sc.ints(tk_big_h, &.{ ci(max_L), 512 });
 
-        kernels.attn_qtile_override = true;
+        kernels.shared().attn_qtile_override = true;
         for ([_]usize{ 17, 65, 255, 256 }) |Lo| {
             var tsc = sc.child();
             defer tsc.deinit();
@@ -4894,13 +4807,13 @@ test "dsv41 attnFused NAX kt32: matches SIMD ref within attn_nax_bar across H=64
 }
 
 test "dsv41 hoistFp4MaxNc: default cap and test override" {
-    const saved_hoist = kernels.hoist_fp4_max_nc_override;
-    defer kernels.hoist_fp4_max_nc_override = saved_hoist;
-    kernels.hoist_fp4_max_nc_override = null;
+    const saved_hoist = kernels.shared().hoist_fp4_max_nc_override;
+    defer kernels.shared().hoist_fp4_max_nc_override = saved_hoist;
+    kernels.shared().hoist_fp4_max_nc_override = null;
     try testing.expectEqual(@as(usize, 131072), kernels.default_hoist_fp4_max_nc);
-    kernels.hoist_fp4_max_nc_override = 0;
+    kernels.shared().hoist_fp4_max_nc_override = 0;
     try testing.expectEqual(@as(usize, 0), kernels.hoistFp4MaxNc());
-    kernels.hoist_fp4_max_nc_override = 131072;
+    kernels.shared().hoist_fp4_max_nc_override = 131072;
     try testing.expectEqual(@as(usize, 131072), kernels.hoistFp4MaxNc());
     try testing.expect(kernels.dequantCompFp4GroupFits(512, 8));
     try testing.expect(kernels.dequantCompFp4GroupFits(512, 16));
@@ -5217,9 +5130,6 @@ test "dsv41 engram abl: fused ablated kernel matches gate(..., active) within 1e
 
 test "dsv41 glue fusion: hcPreNax, hcPreExNax, kvRow fast, ropeTail v4, compressPoolRms" {
     try mlx.requireGpu();
-    const was = mlx.engine.enabled;
-    mlx.engine.enabled = true;
-    defer @import("../test_support.zig").restoreEngine(was);
 
     const s = mlx.engine.stream();
     const host = mlx.engine.enter(s);
@@ -5346,23 +5256,18 @@ test "dsv41 glue fusion: hcPreNax, hcPreExNax, kvRow fast, ropeTail v4, compress
 
 test "dsv41 engram: fused engramGate and engramGateAbl match op-chain on non-4-aligned D with poison" {
     try mlx.requireGpu();
-    const was_eng = mlx.engine.enabled;
     const was_poison = mlx.engine.poison.byte;
-    defer {
-        mlx.engine.poison.byte = was_poison;
-        @import("../test_support.zig").restoreEngine(was_eng);
-    }
+    defer mlx.engine.poison.byte = was_poison;
     const hc: usize = 4;
     const L: usize = 4;
     const eps: f32 = 1e-6;
     const strength: f32 = 0.75;
 
-    for ([_]bool{ true, false }) |on_engine| {
-        mlx.engine.enabled = on_engine;
-        mlx.engine.poison.byte = if (on_engine) 0xFF else null;
-        const s = if (on_engine) mlx.engine.stream() else mlx.gpuStream();
-        const host = if (on_engine) mlx.engine.enter(s) else null;
-        defer if (host) |h| h.end();
+    {
+        mlx.engine.poison.byte = 0xFF;
+        const s = mlx.engine.stream();
+        const host = mlx.engine.enter(s);
+        defer host.end();
 
         for ([_]usize{ 6, 10, 66, 130 }) |D| {
             var sc = Scope.plain(testing.allocator, s);
@@ -5391,7 +5296,7 @@ test "dsv41 engram: fused engramGate and engramGateAbl match op-chain on non-4-a
 
             const got_abl = hostOf(&sc, try kernels.engramGateAbl(&sc, x, kv, qk, eps, dir, strength)) catch |err| {
                 var ebuf: [512]u8 = undefined;
-                std.debug.print("\n[engramGateAbl FAIL] on_engine={} D={d} err={t} mlx_err={s}\n", .{ on_engine, D, err, mlx.takeError(&ebuf) orelse "(none)" });
+                std.debug.print("\n[engramGateAbl FAIL] D={d} err={t} mlx_err={s}\n", .{ D, err, mlx.takeError(&ebuf) orelse "(none)" });
                 return err;
             };
             const ref_abl = try hostOf(&sc, try moe_mod.engramGateAblOps(&sc, &cfg, qk, x, kv, active));
@@ -5403,15 +5308,12 @@ test "dsv41 engram: fused engramGate and engramGateAbl match op-chain on non-4-a
 test "dsv41 deephunt: KT=32 inline vs hoisted FP4 edge shapes, gateLogitsNax, hcPreNax d_steps<8, and wide NAX indexer with poison" {
     try mlx.requireGpu();
     if (!mlx.engine.matrixUnits() or !nax_gate.verifyQmmNaxAvailable()) return error.SkipZigTest;
-    const was_eng = mlx.engine.enabled;
     const was_poison = mlx.engine.poison.byte;
-    const was_hoist = kernels.hoist_fp4_max_nc_override;
-    mlx.engine.enabled = true;
+    const was_hoist = kernels.shared().hoist_fp4_max_nc_override;
     mlx.engine.poison.byte = 0xFF;
     defer {
-        kernels.hoist_fp4_max_nc_override = was_hoist;
+        kernels.shared().hoist_fp4_max_nc_override = was_hoist;
         mlx.engine.poison.byte = was_poison;
-        @import("../test_support.zig").restoreEngine(was_eng);
     }
 
     const s = mlx.engine.stream();
@@ -5444,14 +5346,14 @@ test "dsv41 deephunt: KT=32 inline vs hoisted FP4 edge shapes, gateLogitsNax, hc
             const epi: ?kernels.Epilogue = if (cs.epi) .{ .freqs = freqs, .rd = 64, .pos0 = cs.wp, .qat = cs.qat, .og = 2 } else null;
             const out_dt: mlx.mlx_dtype = if (cs.epi) .bfloat16 else .float32;
 
-            kernels.hoist_fp4_max_nc_override = 0; // force inline FP4 KT=32
+            kernels.shared().hoist_fp4_max_nc_override = 0; // force inline FP4 KT=32
             const inline_out = try hostOf(&tsc, try kernels.attnFusedPacked(&tsc, sink, q, keys_w, cs.wp, cs.win, pk.codes, pk.scales, cs.mode, cs.group, topk, scale, out_dt, epi, true));
-            kernels.hoist_fp4_max_nc_override = kernels.default_hoist_fp4_max_nc; // hoisted FP4 -> KT=32
+            kernels.shared().hoist_fp4_max_nc_override = kernels.default_hoist_fp4_max_nc; // hoisted FP4 -> KT=32
             const hoisted_out = try hostOf(&tsc, try kernels.attnFusedPacked(&tsc, sink, q, keys_w, cs.wp, cs.win, pk.codes, pk.scales, cs.mode, cs.group, topk, scale, out_dt, epi, true));
             try expectBitEqual("KT=32 inline vs hoisted FP4", inline_out, hoisted_out);
         }
     }
-    kernels.hoist_fp4_max_nc_override = was_hoist;
+    kernels.shared().hoist_fp4_max_nc_override = was_hoist;
 
     // 2. gateLogitsNax edge dims (boundary + full tiles, D % 64 != 0)
     for ([_]struct { L: usize, E: usize, D: usize }{
@@ -5842,7 +5744,7 @@ test "splithunt2: dsv41 ATTN_MERGE_SOURCE must guard empty splits with NaN pacc/
     defer _ = mlx.mlx_vector_string_free(iv_names);
     const ov_names = mlx.mlx_vector_string_new_data(&outs, outs.len);
     defer _ = mlx.mlx_vector_string_free(ov_names);
-    const k = mlx.mlx_fast_metal_kernel_new("splithunt2_dsv41_attn_merge", iv_names, ov_names, kernels.ATTN_MERGE_SOURCE, kernels.HEADS_HEADER, true, false);
+    const k = mlx.mlx_fast_metal_kernel_new("dsv41_attn_merge", iv_names, ov_names, kernels.ATTN_MERGE_SOURCE, kernels.HEADS_HEADER, true, false);
     defer _ = mlx.mlx_fast_metal_kernel_free(k);
 
     const D: usize = 64;
@@ -5940,8 +5842,8 @@ test "splithunt2: dsv41 attnSoftmax must guard non-finite sink and all-masked ze
 
     // attnSoftmax (ATTN_SOFTMAX_SOURCE) with sink = -Inf and all window keys masked (window=0):
     // M = -Inf -> exp(-Inf - (-Inf)) = NaN -> den = NaN -> pw = NaN!
-    const lw = try sc.floats(&[_]f32{ 0.0, 0.0, 0.0, 0.0 }, &.{ 1, 4 });
-    const lc = try sc.zeros(&.{ 1, 1, 1 }, .float32);
+    const lw = try sc.astype(try sc.floats(&[_]f32{ 0.0, 0.0, 0.0, 0.0 }, &.{ 1, 4 }), .float16);
+    const lc = try sc.zeros(&.{ 1, 1, 1 }, .float16);
     const topk = try sc.ints(&[_]i32{-1}, &.{ 1, 1 });
     const sink_ninf = try sc.floats(&[_]f32{ninf}, &.{ 1, 1, 1 });
     const probs = try kernels.attnSoftmax(&sc, lw, lc, topk, sink_ninf, 0, 0, 1.0, 1, 1, 0);
@@ -6022,8 +5924,6 @@ test "splithunt3: dsv41 NAX & fused attention kernels (attnFused/attnNax/attnDec
 
 test "dsv41 attnDecodeSplit: non-finite score does not poison its simdgroup" {
     try mlx.requireGpu();
-    const was = mlx.engine.enabled;
-    defer @import("../test_support.zig").restoreEngine(was);
 
     const D: usize = 64;
     const nw: usize = 32;
@@ -6040,9 +5940,8 @@ test "dsv41 attnDecodeSplit: non-finite score does not poison its simdgroup" {
         ring_h[8 * D] = 0.0;
         for (1..D) |d| ring_h[8 * D + d] = 1.0;
 
-        for ([_]bool{ false, true }) |own| {
-            mlx.engine.enabled = own;
-            const s = if (own) mlx.engine.stream() else mlx.gpuStream();
+        {
+            const s = mlx.engine.stream();
             const scope = mlx.engine.enter(s);
             defer scope.end();
             var sc = Scope.plain(testing.allocator, s);
@@ -6076,9 +5975,6 @@ test "dsv41 attnDecodeSplit NAX: non-finite score does not poison tile or split"
     const nw: usize = 32;
     if (!kernels.attnDecodeNaxFits(H, D, .bfloat16, .bfloat16, false, 0)) return error.SkipZigTest;
 
-    const was = mlx.engine.enabled;
-    defer @import("../test_support.zig").restoreEngine(was);
-    mlx.engine.enabled = true;
     const s = mlx.engine.stream();
     const scope = mlx.engine.enter(s);
     defer scope.end();
@@ -6213,15 +6109,15 @@ test "dsv41 attnFusedPacked: fusedHeads slices packed store to live comp_n < cap
     try expectError(error.TensorShape, kernels.attnFusedPacked(&sc, sink, q, keys, wp, window, live_codes, narrow_scales, .fp4_e4m3, 16, topk, scale, .float32, null, false));
 }
 
-test "dsv41 attnFused non-NAX: direct-reg FP32-PV <= 3e-5 vs FP32 ref, inline==hoisted FP4, edge cases, and JIT" {
+test "dsv41 attnFused non-NAX: direct-reg FP32-PV <= 3e-5 vs FP32 ref, inline==hoisted FP4, and edge cases" {
     try mlx.requireGpu();
     const device = @import("sushi_device");
     const simd_only = device.withProfile(device.simdOnly());
     defer simd_only.end();
     const was_enabled = mlx.engine.enabled;
-    const was_hoist = kernels.hoist_fp4_max_nc_override;
+    const was_hoist = kernels.shared().hoist_fp4_max_nc_override;
     defer {
-        kernels.hoist_fp4_max_nc_override = was_hoist;
+        kernels.shared().hoist_fp4_max_nc_override = was_hoist;
         @import("../test_support.zig").restoreEngine(was_enabled);
     }
 
@@ -6385,9 +6281,9 @@ test "dsv41 attnFused non-NAX: direct-reg FP32-PV <= 3e-5 vs FP32 ref, inline==h
                 const epi: ?kernels.Epilogue = if (cs.epi) .{ .freqs = freqs, .rd = 64, .pos0 = 17, .qat = cs.qat, .og = @divExact(cs.H, 8) } else null;
                 const out_dt: mlx.mlx_dtype = if (cs.epi) .bfloat16 else .float32;
 
-                kernels.hoist_fp4_max_nc_override = 0;
+                kernels.shared().hoist_fp4_max_nc_override = 0;
                 const inline_out = try sc_mod.hostF32(try tsc.astype(try kernels.attnFusedPacked(&tsc, sink, q, keys, wp, window, pk.codes, pk.scales, cs.mode, cs.group, topk, scale, out_dt, epi, false), .float32));
-                kernels.hoist_fp4_max_nc_override = kernels.default_hoist_fp4_max_nc;
+                kernels.shared().hoist_fp4_max_nc_override = kernels.default_hoist_fp4_max_nc;
                 const hoisted_out = try sc_mod.hostF32(try tsc.astype(try kernels.attnFusedPacked(&tsc, sink, q, keys, wp, window, pk.codes, pk.scales, cs.mode, cs.group, topk, scale, out_dt, epi, false), .float32));
                 try testing.expectEqualSlices(f32, inline_out, hoisted_out);
 
@@ -6464,57 +6360,6 @@ test "dsv41 attnFused non-NAX: direct-reg FP32-PV <= 3e-5 vs FP32 ref, inline==h
             const got_k0 = try sc_mod.hostF32(try kernels.attnFused(&tsc, sink, q, keys, wp, window, sc_mod.none, sc_mod.none, scale, .float32, null, false));
             try expectLe("K=0 window-only max_rel", maxRelDiff(got_k0, ref_k0), attn_nax_bar);
         }
-    }
-
-    // 6. JIT path (`ATTN_FUSED_SOURCE` & `ATTN_FUSED_FP4_SOURCE`, including EPI + QAT).
-    {
-        mlx.engine.enabled = false;
-        const gs = mlx.gpuStream();
-        var jsc = Scope.plain(testing.allocator, gs);
-        defer jsc.deinit();
-        const L: usize = 4;
-        const H: usize = 32;
-        const D: usize = 256;
-        const wp: usize = 15;
-        const window: usize = 16;
-        const nc: usize = 24;
-        const K: usize = 32;
-        const scale: f32 = 1.0 / @sqrt(@as(f32, @floatFromInt(D)));
-        const q = try trialValues(&jsc, &.{ ci(L), ci(H), ci(D) }, .bfloat16, 0xc501, 1.0);
-        const keys = try trialValues(&jsc, &.{ ci(wp + L), ci(D) }, .bfloat16, 0xc502, 1.0);
-        const sink = try trialValues(&jsc, &.{ 1, ci(H), 1 }, .bfloat16, 0xc503, 0.5);
-        const comp_raw = try trialValues(&jsc, &.{ ci(nc), ci(D) }, .bfloat16, 0xc504, 1.0);
-        const pk = try qat_mod.packFp4(&jsc, comp_raw, .fp4_e4m3, 16);
-        var tk_h: [L * K]i32 = undefined;
-        for (&tk_h, 0..) |*v, i| v.* = if (i % 7 == 0) -1 else @intCast((i * 5) % nc);
-        const topk = try jsc.ints(&tk_h, &.{ ci(L), ci(K) });
-        const unp = try qat_mod.unpackPicks(&jsc, pk.codes, pk.scales, topk, .fp4_e4m3, 16, .bfloat16);
-
-        kernels.hoist_fp4_max_nc_override = 0;
-        const jit_fp4 = try sc_mod.hostF32(try kernels.attnFusedPacked(&jsc, sink, q, keys, wp, window, pk.codes, pk.scales, .fp4_e4m3, 16, topk, scale, .float32, null, false));
-        const jit_bf16 = try sc_mod.hostF32(try kernels.attnFused(&jsc, sink, q, keys, wp, window, unp.rows, unp.ids, scale, .float32, null, false));
-        try testing.expectEqualSlices(f32, jit_fp4, jit_bf16);
-
-        const cs = mlx.mlx_default_cpu_stream_new();
-        defer _ = mlx.mlx_stream_free(cs);
-        var csc = Scope.plain(testing.allocator, cs);
-        defer csc.deinit();
-        const band = try bandMask(&csc, L, wp, window);
-        const ref = try sc_mod.hostF32(try mla_mod.attnCore(&csc, try csc.astype(sink, .float32), q, keys, band, unp.rows, unp.ids, scale, .float32));
-        try expectLe("JIT ATTN_FUSED_SOURCE max_rel", maxRelDiff(jit_bf16, ref), attn_nax_bar);
-
-        const freqs = try ropeFreqs(&jsc);
-        const epi: kernels.Epilogue = .{ .freqs = freqs, .rd = 64, .pos0 = 17, .qat = true, .og = @divExact(H, 8) };
-        const heads_bf = try kernels.attnFused(&jsc, sink, q, keys, wp, window, unp.rows, unp.ids, scale, .bfloat16, null, false);
-        const pos = try w_mod.posArray(&jsc, epi.pos0, L, 1);
-        const rot = try kernels.ropeTail(&jsc, heads_bf, freqs, pos, epi.rd, true, .none, null);
-        const grouped = try jsc.reshape(rot, &.{ ci(L), ci(epi.og), ci(H * D / epi.og) });
-        const rounded = try qat_mod.qat(&jsc, grouped, .fp8_ue8m0, 32);
-        const want_epi = try sc_mod.hostF32(try jsc.astype(try jsc.contiguous(try jsc.transpose(rounded, &.{ 1, 0, 2 })), .float32));
-        const jit_epi_bf16 = try sc_mod.hostF32(try jsc.astype(try kernels.attnFused(&jsc, sink, q, keys, wp, window, unp.rows, unp.ids, scale, .bfloat16, epi, false), .float32));
-        const jit_epi_fp4 = try sc_mod.hostF32(try jsc.astype(try kernels.attnFusedPacked(&jsc, sink, q, keys, wp, window, pk.codes, pk.scales, .fp4_e4m3, 16, topk, scale, .bfloat16, epi, false), .float32));
-        try testing.expectEqualSlices(f32, want_epi, jit_epi_bf16);
-        try testing.expectEqualSlices(f32, want_epi, jit_epi_fp4);
     }
 }
 

@@ -1,4 +1,5 @@
 const mlx_util = @import("mlx_util.zig");
+const shared_cell = @import("shared_cell.zig");
 const trunk = @import("trunk.zig");
 const std = @import("std");
 const mlx = @import("mlx.zig");
@@ -700,7 +701,10 @@ pub const KVCache = struct {
     pub const RESERVE_MIN_TOKENS: u64 = 32768;
 
     /// How many times a KV capacity buffer actually grew (the moments a second copy of the whole cache exists).
-    pub var kv_cap_buf_grows: usize = 0;
+    pub const kv_cap_buf_grows_cell = shared_cell.Shared(usize, "kv_cache_cap_buf_grows", 0);
+    pub inline fn kvCapBufGrows() *usize {
+        return kv_cap_buf_grows_cell.get();
+    }
 
     /// Ask this cache to hold `tokens` up front. Idempotent and monotone.
     pub fn reserve(self: *KVCache, tokens: usize) void {
@@ -779,7 +783,7 @@ pub const KVCache = struct {
             }
             // The grown buffers are this cache's own; a shared restore's rows stay with the entry.
             entry.shared_view = false;
-            kv_cap_buf_grows += 1;
+            kvCapBufGrows().* += 1;
         }
     }
 
@@ -1017,7 +1021,7 @@ pub const KVCache = struct {
                     try mlx_pages.settleGrown(s);
                 }
             }
-            kv_cap_buf_grows += 1;
+            kvCapBufGrows().* += 1;
         }
     }
 
@@ -1250,7 +1254,7 @@ pub const KVCache = struct {
                 rowBytes(B, heads, sc_last, dt),     rowBytes(B, heads, vsc_last, dt),
             };
             const new_cap: c_int = @intCast(try self.grownCapacity(entry, cur_cap, needed, &parts, s));
-            kv_cap_buf_grows += 1;
+            kvCapBufGrows().* += 1;
             const initialized = entry.initialized;
             if (!initialized or bufNeedsGrow(entry.keys, entry.shared_view, entry.ringed, new_cap))
                 try growQuantBuf(s, &entry.keys, initialized, entry.ringed, entry.offset, new_cap, B, heads, q_last, .uint32);
@@ -1477,7 +1481,7 @@ pub const KVCache = struct {
                 rowBytes(B, heads, sc_last, ksc_dt), rowBytes(B, heads, vsc_last, vsc_dt),
             };
             const new_cap: c_int = @intCast(try self.grownCapacity(entry, cur_cap, needed, &parts, s));
-            kv_cap_buf_grows += 1;
+            kvCapBufGrows().* += 1;
             const initialized = entry.initialized;
             if (!initialized or bufNeedsGrow(entry.keys, entry.shared_view, entry.ringed, new_cap))
                 try growQuantBuf(s, &entry.keys, initialized, entry.ringed, entry.offset, new_cap, B, heads, q_last, .uint32);
@@ -1637,7 +1641,7 @@ pub const KVCache = struct {
             const cur_cap = if (entry.initialized and !shared) max_cap else 0;
             const parts = [_]u64{ rowBytes(B, heads, head_dim, k_dtype), rowBytes(B, heads, v_head_dim, v_dtype) };
             const new_cap: c_int = @intCast(try self.grownCapacity(entry, cur_cap, needed, &parts, s));
-            kv_cap_buf_grows += 1;
+            kvCapBufGrows().* += 1;
             const initialized = entry.initialized;
             if (!initialized or bufNeedsGrow(entry.keys, entry.shared_view, entry.ringed, new_cap))
                 try growQuantBuf(s, &entry.keys, initialized, entry.ringed, entry.offset, new_cap, B, heads, head_dim, k_dtype);

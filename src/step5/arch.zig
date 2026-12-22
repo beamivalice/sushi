@@ -1,4 +1,4 @@
-//! Step-5 (`step5_vl` / `step5`) public arch face (`arch/registry.zig`).
+//! Step-5 (`step5_vl` / `step5`) public arch face (`arch/vtable.zig`).
 //! Cooler-only (`cooler = .{ .opt_out = null }`), `pair_major`-only STQ + `bf16_split` streaming,
 //! D97 Static-Bill-only (`step5_bill.zig`), and native MTP-3 speculative decoding (`step5_drafter.zig`).
 const std = @import("std");
@@ -7,7 +7,8 @@ const trunk = @import("../trunk.zig");
 const arch_host = @import("../arch/host.zig");
 const admission = @import("../arch/config.zig");
 const arch_config = @import("../arch/config.zig");
-const registry = @import("../arch/registry.zig");
+const arch_meta = @import("../arch/meta.zig");
+const arch_handle = @import("../arch/handle.zig");
 const traits = @import("../arch/traits.zig");
 const config_file = @import("step5_config.zig");
 const step5_fixtures = @import("step5_fixtures.zig");
@@ -24,8 +25,8 @@ pub const model_types = chat.model_types;
 pub const Config = @import("../model.zig").ModelConfig;
 
 pub fn kvBytesPerToken(config: *const Config) ?u64 {
-    const c = config.step5 orelse return null;
-    return bill.kvBytesPerToken(&c);
+    const c = config_file.ofPtr(config) orelse return null;
+    return bill.kvBytesPerToken(c);
 }
 
 pub fn cacheLayoutNamespace(config: *const Config) ?[]const u8 {
@@ -57,21 +58,21 @@ pub const step5_config = config_file;
 pub const step5_census = @import("step5_census.zig");
 pub const kld = @import("step5_kld_capture.zig");
 pub const repack: arch_config.Repack = .{ .hidden_key = "hidden_size" };
-pub const ubench = @import("ubench.zig");
 
 pub fn streamedResidentSplit(io: std.Io, allocator: std.mem.Allocator, model_dir: []const u8, config: *const Config) !?@import("../model_weights.zig").ResidentSplit {
     return try load.streamedSplit(io, allocator, model_dir, config);
 }
 
 /// Every Step-5 load runs on Sushi Cooler: no MLX opt-out arm exists.
-pub const cooler: arch_config.Cooler = .{ .opt_out = null };
 pub const cooler_contract = @import("step5_contract.zig");
 
 pub const config_types = chat.config_types;
 pub const discovery_types = config_types;
 /// Step-5 checkpoints declare per-layer `rope_theta` as a JSON array (`step5_config.zig`).
 pub const per_layer_rope_theta: bool = true;
-pub const samplingDefaults = config_file.samplingDefaults;
+pub fn samplingDefaults(config: *Config) void {
+    config_file.samplingDefaults(config);
+}
 pub const pack_layout: arch_config.PackLayout = .{ .prefix = "model", .router_suffix = "moe.gate.weight", .head = .none, .streams_groups = true };
 
 pub const config_facts: arch_config.Facts = .{
@@ -108,7 +109,7 @@ pub const streamed_mtp_head = struct {
 
 /// Whether this load enables MTP-3: MTP was resolved on (`stream_mtp_head`) and the config declares MTP layers.
 pub fn drafterOn(config: *const Config) bool {
-    const c = config.step5 orelse return false;
+    const c = config_file.ofPtr(config) orelse return false;
     return config.stream_mtp_head and c.num_nextn_predict_layers > 0;
 }
 
@@ -124,12 +125,12 @@ pub fn releaseOwn() !OwnConfig {
     return config_file.parseText(step5_fixtures.config);
 }
 
-pub fn init(io: std.Io, allocator: std.mem.Allocator, config: Config, weights: *trunk.Weights, s: api.Stream) !Trunk {
-    const own = config.step5 orelse return error.Step5ConfigMissing;
-    const model_stream = @import("../cooler_side.zig").stream(&config) orelse s;
+pub fn init(io: std.Io, allocator: std.mem.Allocator, config: Config, weights: *trunk.Weights, _: api.Stream) !Trunk {
+    const own = config_file.of(&config) orelse return error.Step5ConfigMissing;
+    const model_stream = api.stream();
     var shell = try arch_host.initHost(allocator, config, model_stream);
     errdefer arch_host.deinitHost(&shell);
-    const st = &shell.arch_state.step5;
+    const st = step5_state.of(&shell);
     errdefer st.deinit(allocator);
     errdefer {
         if (st.model) |m| m.experts = null;
@@ -264,7 +265,7 @@ pub fn deinit(xfm: Model) void {
 
 fn resolveOffloadDir(io: std.Io, buf: *[std.fs.max_path_bytes]u8) []const u8 {
     var override_buf: [std.fs.max_path_bytes]u8 = undefined;
-    return @import("../disk_placement.zig").kvOffloadDir(@import("../server_state.zig").activeKvOffloadDir(io, &override_buf), buf);
+    return @import("../disk_placement.zig").kvOffloadDir(@import("../runtime_state.zig").activeKvOffloadDir(io, &override_buf), buf);
 }
 
 /// Attaches every sparse layer of `req` to `rt` under `req_slot`, starting the slot if inactive.
@@ -298,7 +299,7 @@ fn attachModelRequests(m: *step5_model.Model, rt: *step5_offload.Runtime) !void 
 pub const resetColdRequest = HostSpec.resetColdRequest;
 
 pub fn resetCache(xfm: Model) !void {
-    const model = xfm.arch_state.step5.model;
+    const model = step5_state.ofConst(xfm).model;
     const seat = if (model) |m| if (m.bound) |r| r.seat else null else null;
     try planHost().resetCache(xfm);
     const m = model orelse return;
@@ -312,7 +313,7 @@ pub fn resetCache(xfm: Model) !void {
 pub fn coolerPipelineScope(config: *const Config) [16]u8 {
     const manifest = @import("../pipeline_manifest.zig");
     const cooler_pipelines = @import("../arch/cooler_pipelines.zig");
-    const c = config.step5 orelse return @splat('0');
+    const c = config_file.ofPtr(config) orelse return @splat('0');
     const vq_bits: u64 = if (c.vision_config) |v| (if (v.quant) |q| q.bits else 0) else 0;
     const vq_group: u64 = if (c.vision_config) |v| (if (v.quant) |q| q.group else 0) else 0;
     var d: manifest.Digest = .{};
@@ -377,7 +378,7 @@ pub fn archWarmMarkerFor(
 ) [16]u8 {
     const manifest = @import("../pipeline_manifest.zig");
     const cooler_pipelines = @import("../arch/cooler_pipelines.zig");
-    const c = config.step5;
+    const c = config_file.ofPtr(config);
     const vq_bits: u64 = if (c) |sc| (if (sc.vision_config) |v| (if (v.quant) |q| q.bits else 0) else 0) else 0;
     const vq_group: u64 = if (c) |sc| (if (sc.vision_config) |v| (if (v.quant) |q| q.group else 0) else 0) else 0;
     var d: manifest.Digest = .{};
@@ -432,14 +433,15 @@ pub fn warmup(xfm: Model) !void {
     const joined = step5_plan.joinedRows(&xfm.config);
     const kv = @import("../billing/policy.zig").configuredKvQuantFor(&xfm.config);
     var rates_buf: [7 * config_file.max_layers + 1]u64 = undefined;
-    const rates = if (xfm.arch_state.step5.model) |m| trunkRates(m, &rates_buf) else &.{};
+    const st = step5_state.ofConst(xfm);
+    const rates = if (st.model) |m| trunkRates(m, &rates_buf) else &.{};
     const marker: ?[16]u8 = if (cooler_pipelines.settledScope()) |scope|
         archWarmMarkerFor(scope, &xfm.config, xfm.expert_stream, joined, kv, rates)
     else
         null;
     if (cooler_pipelines.takeWarmMarker(marker, "[warm] step5 arch warmup skipped: the manifest holds all arch and joined pipelines\n")) return;
-    if (xfm.arch_state.step5.model) |m| {
-        const mtp_drafter: ?*const step5_mtp.Drafter = if (xfm.arch_state.step5.drafter) |*d| d else null;
+    if (st.model) |m| {
+        const mtp_drafter: ?*const step5_mtp.Drafter = if (st.drafter) |*d| d else null;
         try m.warmAll(joined, kv, mtp_drafter);
     }
     try arch_host.warmupHost(xfm);
@@ -447,17 +449,18 @@ pub fn warmup(xfm: Model) !void {
 }
 
 pub fn planRecord(xfm: Model, loaded_tower: ?*@import("../arch/media.zig").Tower) !void {
-    const m = xfm.arch_state.step5.model orelse return error.Step5ModelMissing;
+    const st = step5_state.ofConst(xfm);
+    const m = st.model orelse return error.Step5ModelMissing;
     if (m.plans != null or m.recorded != null) return;
     const bills_policy = @import("../billing/policy.zig");
     const bills_ledger = @import("../billing/ledger_plan.zig");
-    const drafter_ptr: ?*const step5_mtp.Drafter = if (xfm.arch_state.step5.drafter) |*d| d else null;
+    const drafter_ptr: ?*const step5_mtp.Drafter = if (st.drafter) |*d| d else null;
     const v = m.config.vision_config;
     const tower_ptr: ?*const @import("step5_vision.zig").Tower = if (loaded_tower) |lt|
-        (if (std.meta.activeTag(lt.arch) == .step5) &lt.arch.step5.tower else null)
+        (if (lt.as(.step5, media.Tower)) |t| &t.tower else null)
     else
         null;
-    const has_tower_weight = tower_ptr != null or (v != null and if (xfm.arch_state.step5.loader_weights) |w| w.get("vision_model.conv1.weight") != null else false);
+    const has_tower_weight = tower_ptr != null or (v != null and if (st.loader_weights) |w| w.get("vision_model.conv1.weight") != null else false);
     if (has_tower_weight != xfm.config.keeps_tower) return error.Step5TowerUnbilled;
     const max_patches: u64 = if (has_tower_weight) media.maxImagePatches(media.preproc(&xfm.config)) else 0;
     const reach: usize = bills_ledger.recordReach(&xfm.config);
@@ -492,7 +495,7 @@ pub fn planRecord(xfm: Model, loaded_tower: ?*@import("../arch/media.zig").Tower
     var temp_tower: ?@import("step5_vision.zig").Tower = null;
     defer if (temp_tower) |*t| t.deinit();
     const encode_tower: ?*const @import("step5_vision.zig").Tower = if (tower_ptr) |tp| tp else if (has_tower_weight) blk: {
-        temp_tower = try @import("step5_vision.zig").Tower.init(xfm.allocator, v.?, xfm.arch_state.step5.loader_weights.?);
+        temp_tower = try @import("step5_vision.zig").Tower.init(xfm.allocator, v.?, st.loader_weights.?);
         break :blk &temp_tower.?;
     } else null;
     const encode: ?step5_plan.Encode = if (encode_tower) |t| .{ .tower = t, .max_patches = max_patches } else null;
@@ -585,17 +588,17 @@ pub fn expertStream(config: *const Config) admission.ExpertStreamTraits {
 }
 
 test "a model stamped as step5 is dispatched to step5" {
-    const tag = registry.ofModelType(model_types[0]) orelse return;
+    const tag = arch_meta.ofModelType(model_types[0]) orelse return;
     var xfm: Trunk = undefined;
     xfm.arch = tag;
-    try std.testing.expectEqual(tag, std.meta.activeTag(registry.handleOf(&xfm)));
+    try std.testing.expectEqual(tag, arch_handle.handleOf(&xfm).tag);
 }
 
 pub const memory_bill = struct {
     pub const envelope_arch: []const u8 = step5_plan.envelope_arch;
 
     pub fn hasMtpTensorsForConfig(config: *const Config, catalog: *const @import("../checkpoint_catalog.zig").CheckpointCatalog) bool {
-        const c = config.step5 orelse return false;
+        const c = config_file.ofPtr(config) orelse return false;
         if (c.num_nextn_predict_layers == 0) return false;
         var pfx_buf: [64]u8 = undefined;
         const pfx = std.fmt.bufPrint(&pfx_buf, "model.layers.{d}.", .{c.num_hidden_layers}) catch return false;
@@ -603,7 +606,7 @@ pub const memory_bill = struct {
     }
 
     pub fn disableDrafter(config: *Config) void {
-        if (config.step5) |*c| c.num_nextn_predict_layers = 0;
+        if (config_file.ofMut(config)) |c| c.num_nextn_predict_layers = 0;
     }
 
     pub const entryHeldBytes = load.entryHeldBytes;
@@ -622,7 +625,7 @@ pub const billing_traits: traits.BillingTraits = traits.make(traits.BillingTrait
 pub const kernel_traits: traits.KernelTraits = .{};
 
 pub fn reconfigSeats(xfm: Model, n: u32) bool {
-    const m = xfm.arch_state.step5.model orelse return true;
+    const m = step5_state.ofConst(xfm).model orelse return true;
     if (step5_offload.runtimeForModel(m)) |rt| {
         if (!rt.canAccommodateConcurrency(n)) return false;
         m.setSeats(n) catch return false;
@@ -662,7 +665,7 @@ pub const runtime_traits: traits.RuntimeTraits = traits.make(traits.RuntimeTrait
     .prefetch_lead_rows = prefetch_lead_rows,
 });
 
-pub const PrefixTypes = traits.PrefixTraits(prefix.State, void, prefix.CacheState);
+pub const PrefixTypes = traits.PrefixTraits(prefix.State, prefix.CacheState);
 pub const prefix_traits: PrefixTypes = traits.make(
     PrefixTypes,
     .{
@@ -715,10 +718,11 @@ test "step5 arch: planRecord refuses keeps_tower without vision weights and avoi
     m.recorded = null;
 
     var xfm: Trunk = undefined;
-    xfm.config = .{ .model_type = "step5_vl", .step5 = own, .has_vision = true, .keeps_tower = true };
+    xfm.config = (Config{ .model_type = "step5_vl", .has_vision = true, .keeps_tower = true }).withOwnConfig(own);
     xfm.arch_state = .{};
-    xfm.arch_state.step5.model = &m;
-    xfm.arch_state.step5.loader_weights = &w;
+    const st = step5_state.of(&xfm);
+    st.model = &m;
+    st.loader_weights = &w;
 
     try expectError(error.Step5TowerUnbilled, planRecord(&xfm, null));
 
@@ -733,7 +737,7 @@ test "step5 arch: planRecord refuses keeps_tower without vision weights and avoi
 
 test "step5 arch: coolerPipelineScope hashes per-layer limits, rotary, eps, layer_types, moe_layers, and router scale" {
     const base_own = try releaseOwn();
-    const base_cfg: Config = .{ .model_type = "step5_vl", .step5 = base_own };
+    const base_cfg = (Config{ .model_type = "step5_vl" }).withOwnConfig(base_own);
     const base_scope = coolerPipelineScope(&base_cfg);
 
     // Every per-layer / numerics constant that specializes Metal kernels must perturb coolerPipelineScope.
@@ -741,62 +745,61 @@ test "step5 arch: coolerPipelineScope hashes per-layer limits, rotary, eps, laye
         var own = base_own;
         own.swiglu_limits[3] = 8.0;
         var cfg = base_cfg;
-        cfg.step5 = own;
+        cfg.setOwnConfig(own);
         try std.testing.expect(!std.mem.eql(u8, &base_scope, &coolerPipelineScope(&cfg)));
     }
     {
         var own = base_own;
         own.swiglu_limits_shared[3] = 8.0;
         var cfg = base_cfg;
-        cfg.step5 = own;
+        cfg.setOwnConfig(own);
         try std.testing.expect(!std.mem.eql(u8, &base_scope, &coolerPipelineScope(&cfg)));
     }
     {
         var own = base_own;
         own.partial_rotary_factors[3] = 0.5;
         var cfg = base_cfg;
-        cfg.step5 = own;
+        cfg.setOwnConfig(own);
         try std.testing.expect(!std.mem.eql(u8, &base_scope, &coolerPipelineScope(&cfg)));
     }
     {
         var own = base_own;
         own.rms_norm_eps = 1e-6;
         var cfg = base_cfg;
-        cfg.step5 = own;
+        cfg.setOwnConfig(own);
         try std.testing.expect(!std.mem.eql(u8, &base_scope, &coolerPipelineScope(&cfg)));
     }
     {
         var own = base_own;
         own.layer_types[0] = .full;
         var cfg = base_cfg;
-        cfg.step5 = own;
+        cfg.setOwnConfig(own);
         try std.testing.expect(!std.mem.eql(u8, &base_scope, &coolerPipelineScope(&cfg)));
     }
     {
         var own = base_own;
         own.moe_layers[2] = true;
         var cfg = base_cfg;
-        cfg.step5 = own;
+        cfg.setOwnConfig(own);
         try std.testing.expect(!std.mem.eql(u8, &base_scope, &coolerPipelineScope(&cfg)));
     }
     {
         var own = base_own;
         own.moe_router_scaling_factor = 2.5;
         var cfg = base_cfg;
-        cfg.step5 = own;
+        cfg.setOwnConfig(own);
         try std.testing.expect(!std.mem.eql(u8, &base_scope, &coolerPipelineScope(&cfg)));
     }
 }
 
 test "step5 arch: archWarmMarkerFor distinguishes engine plan.resident, expert_cache_bytes, and expert_ssd_budget_bytes" {
     const own = try releaseOwn();
-    const base_cfg: Config = .{
+    const base_cfg = (Config{
         .model_type = "step5_vl",
-        .step5 = own,
         .expert_resident = false,
         .expert_cache_bytes = 16 << 30,
         .expert_ssd_budget_bytes = 64 << 30,
-    };
+    }).withOwnConfig(own);
     const kv = @import("../kv_quant.zig").KVQuantConfig.engine_default;
     const scope = coolerPipelineScope(&base_cfg);
     const base_mark = archWarmMarkerFor(scope, &base_cfg, null, 4, kv, &.{ 80, 96 });

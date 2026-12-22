@@ -12,12 +12,13 @@ const ModelConfig = model_mod.ModelConfig;
 const LoadedModel = model_registry_mod.LoadedModel;
 const prefill_plan = @import("prefill_plan.zig");
 const testing = std.testing;
-const scheduler_mod = @import("scheduler.zig");
+const scheduler_state = @import("scheduler/state.zig");
+const scheduler_mod = @import("module_root").engine_backend.scheduler;
 const mtp_policy = @import("mtp_policy.zig");
 const services_mod = @import("scheduler/services.zig");
-const Scheduler = scheduler_mod.Scheduler;
-const Slot = scheduler_mod.Slot;
-const submitTestScheduler = scheduler_mod.submitTestScheduler;
+const Scheduler = scheduler_state.Scheduler;
+const Slot = scheduler_state.Slot;
+const submitTestScheduler = scheduler_state.submitTestScheduler;
 const sched = @import("arch/sched.zig");
 const sched_policy = @import("sched_policy.zig");
 const static_bill = @import("billing/static_bill.zig");
@@ -45,7 +46,7 @@ pub fn postEvictionPrefillChunk(admitted: u32, reasked: u32) PostEvictionWidth {
 /// commit priced a cold one: a restore's decode regrow starts from the capacity it holds).
 pub fn growthCommitAt(cfg: *const model_mod.ModelConfig, prompt_len: usize, max_tokens: u32, kv_bits: u64, admitted_commit: u64, decision: PostEvictionWidth, warm: @import("billing/policy.zig").WarmPrefix) u64 {
     if (!decision.widened and !decision.moved and warm.matched_tokens == 0) return admitted_commit;
-    return @import("billing/legacy_mlx.zig").admissionCommitBytes(cfg, prompt_len, max_tokens, kv_bits, decision.width, warm);
+    return @import("billing/ledger_plan.zig").admissionCommitBytes(cfg, prompt_len, max_tokens, kv_bits, decision.width, warm);
 }
 
 /// A GLM request whose prefix-cache checkpoints do not fit even with the hot cache evicted keeps
@@ -172,7 +173,7 @@ pub fn slotExclusiveDecode(slot: *const Slot) bool {
     return sched_policy.headExclusiveFor(
         modelExclusiveDecode(slot.model),
         if (head) |h| h.moduleOwned() else false,
-        sched_policy.slotDrivesHead(slot.enable_mtp, slot.enable_drafter, slot.dflash != null),
+        slot.enable_mtp,
         if (slot.legacy_gen) |*g| mtp_policy.mtpModuleHeadReleased(g) else false,
     );
 }
@@ -984,7 +985,7 @@ fn outstandingForLedger(sch: *const Scheduler, cand_ledger: ?*const @import("bil
 }
 
 /// What a live slot was admitted to allocate and has not: its commitment less its resident
-/// cache. A DFlash2 slot reserves its capacity after prefill, so its share drains at once.
+/// cache. A slot that reserves capacity up front drains its share at once.
 pub fn outstandingGrowth(commit: u64, resident: u64) u64 {
     return commit -| resident;
 }
@@ -1130,28 +1131,12 @@ test "admitsWithinMemory: siblings are billed together, a lone request always pr
 }
 
 test "admissionPassArmed: the evict-to-admit pass runs for every served arch, never an unserved one" {
-    try test_note.needArchs(&.{ "qwen4", "mimo2", "glm5" });
-    const mimo = ModelConfig{ .model_type = "mimo_v2", .num_hidden_layers = 1, .has_sliding_window = true, .sliding_window = 128, .head_dim = 192 };
+    try test_note.needArchs(&.{"qwen4"});
     const qwen4 = ModelConfig{ .model_type = "qwen4_exp" };
-    const glm = ModelConfig{ .model_type = "glm5_next" };
     const unserved = ModelConfig{ .model_type = "not_a_served_arch", .has_sliding_window = true, .sliding_window = 128, .head_dim = 192 };
-    try testing.expect(admissionPassArmed(&mimo));
     try testing.expect(admissionPassArmed(&qwen4));
-    try testing.expect(admissionPassArmed(&glm));
     try testing.expect(!admissionPassArmed(&unserved));
     try testing.expect(!admissionPassArmed(null));
-}
-
-test "a resident MiMo batches decode in groups of the FP8 GEMV's row-identical width; a streamed one stays serial" {
-    try test_note.needArchs(&.{"mimo2"});
-    var cfg = std.mem.zeroes(model_mod.ModelConfig);
-    cfg.model_type = "mimo_v2";
-    cfg.num_experts = 256;
-    try testing.expect(configBatchesDecode(&cfg));
-    try testing.expectEqual(@as(usize, 4), batchGroupCap(&cfg));
-    cfg.expert_streaming = true;
-    try testing.expect(!configBatchesDecode(&cfg));
-    try testing.expectEqual(sched_policy.MAX_BATCH_GROUP, batchGroupCap(&cfg));
 }
 
 test "the batched group is capped by padding waste: the longest slot sorts last and falls out" {
@@ -1190,7 +1175,7 @@ test "the pad-waste cap reads the arch's TRUE attention KV length, not cache.ste
     try testing.expectEqualSlices(u32, &[_]u32{ 1_000, 1_000, 60_000 }, &kv_lens);
 
     // Every other hybrid keeps `cache.step` (the cap stays dead there, pending a multi-stream measurement).
-    for ([_][]const u8{ "mimo_v2", "glm5_next", "not_a_served_arch" }) |mt| {
+    for ([_][]const u8{ "step5_vl", "not_a_served_arch" }) |mt| {
         var cfg = model_mod.ModelConfig{ .model_type = mt };
         for (caches[0..]) |*c| try testing.expectEqual(@as(u32, 0), batchKvLenOf(c, &cfg));
     }
@@ -1321,7 +1306,7 @@ test "a staggered admission waits for the growth an earlier request was admitted
             return .{ .needed = 9 * gb, .available = available, .commit = 6 * gb };
         }
     };
-    var cfg = ModelConfig{ .model_type = "glm5_next" };
+    var cfg = ModelConfig{ .model_type = "unserved_arch" };
     var xfm: Trunk = undefined;
     var model: LoadedModel = undefined;
     model.config = &cfg;
@@ -1401,7 +1386,7 @@ test "a request held beside the siblings admitted in its tick says what they wer
         log.closeFile();
         _ = std.c.unlink(path);
     }
-    var cfg = ModelConfig{ .model_type = "glm5_next" };
+    var cfg = ModelConfig{ .model_type = "unserved_arch" };
     var xfm: Trunk = undefined;
     var model: LoadedModel = undefined;
     model.id = "m";
@@ -1450,7 +1435,7 @@ test "a request held beside the siblings admitted in its tick says what they wer
 test "a commitment is released as the cache allocates it" {
     try testing.expectEqual(@as(u64, 6), outstandingGrowth(6, 0));
     try testing.expectEqual(@as(u64, 2), outstandingGrowth(6, 4));
-    // A DFlash2 request reserves its whole capacity after prefill.
+    // A slot that reserves its whole capacity up front drains its share at once.
     try testing.expectEqual(@as(u64, 0), outstandingGrowth(6, 6));
     try testing.expectEqual(@as(u64, 0), outstandingGrowth(6, 7));
 }
@@ -1706,7 +1691,6 @@ fn kvCapSlot(model: *model_registry_mod.LoadedModel, prompt: []u32, max_tokens: 
     s.deferred_media = null;
     s.enable_mtp = false;
     s.enable_drafter = false;
-    s.dflash = null;
     s.legacy_gen = null;
     s.setMemoryHoldLogged(true);
     s.setQueueLogged(true);
@@ -1961,7 +1945,7 @@ test "memoryAdmitCount omits ledger-reserved prefilling slots for same-ledger ca
     model_ledger.prefix_cache = null;
     model_ledger.mtp = null;
 
-    var cfg_other = ModelConfig{ .model_type = "mimo_v2", .num_hidden_layers = 0 };
+    var cfg_other = ModelConfig{ .model_type = "unserved_arch", .num_hidden_layers = 0 };
     var model_other: model_registry_mod.LoadedModel = undefined;
     model_other.config = &cfg_other;
     model_other.handle = null;
@@ -2236,7 +2220,7 @@ test "admitsWithinMemoryPerBill and memoryAdmitCount partition live_company, out
     lm_a.handle = null;
     lm_a.prefix_cache = null;
 
-    var cfg_b = ModelConfig{ .model_type = "mimo_v2", .max_position_embeddings = 65536 };
+    var cfg_b = ModelConfig{ .model_type = "unserved_arch", .max_position_embeddings = 65536 };
     var lm_b: model_registry_mod.LoadedModel = undefined;
     lm_b.id = "model-b";
     lm_b.config = &cfg_b;
@@ -2495,9 +2479,9 @@ test "admitPending: frees deferred_evicts before memoryAdmitFilter so evicted GP
     const saved_wt = prefix_cache.disk_write_through_override;
     defer prefix_cache.disk_write_through_override = saved_wt;
     prefix_cache.disk_write_through_override = false;
-    const saved_override = gpu_mem.active_bytes_override;
-    defer gpu_mem.active_bytes_override = saved_override;
-    gpu_mem.active_bytes_override = null;
+    const saved_override = gpu_mem.shared().active_bytes_override;
+    defer gpu_mem.shared().active_bytes_override = saved_override;
+    gpu_mem.shared().active_bytes_override = null;
 
     var tmp = std.testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();

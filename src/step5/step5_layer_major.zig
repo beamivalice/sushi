@@ -4,7 +4,7 @@
 //! FP32 residual stream (`16 KiB/tok` at `hidden=4096`: 32x1024 = 512 MiB, 128x1024 = 2 GiB — no hyper-connections, no
 //! Engram); each layer's attention state drops as soon as the window finishes that layer.
 //!
-//! Beside the standard one-row fixture it writes, in `<out>/calib/`, the contract consumed by `src/encoder/step5.zig`
+//! Beside the standard one-row fixture it writes, in `<out>/calib/`, the contract consumed by `src/bento/step5.zig`
 //! and offline rate-plan / calibration tooling:
 //!   mlp-in-LL.bf16        what MoE layer LL's routed experts read (`post_attention_layernorm` output), [tokens, hidden],
 //!                         BF16 lossless (~704 GiB for 1M x 88L), or .f32 when `mlp_in_dtype == .f32`
@@ -34,6 +34,7 @@ const expert_metrics = @import("../expert_stream/metrics.zig");
 const step5_config = @import("step5_config.zig");
 const step5_bill = @import("step5_bill.zig");
 const step5_model = @import("step5_model.zig");
+const step5_state = @import("step5_state.zig");
 const step5_store = @import("step5_store.zig");
 const fwd = @import("step5_forward.zig");
 const expectError = @import("../test_expect.zig").expectError;
@@ -48,7 +49,6 @@ pub var mlp_in_dtype: MlpInDtype = .bf16;
 
 /// Whether `step5_model.Model` carries the Wave-2 serving/streaming methods (`pin`, `passLayer`, `readout`, etc.).
 const has_runtime = @hasDecl(step5_model.Model, "passLayer");
-const has_arch_state = @hasField(@FieldType(@import("../trunk.zig").Trunk, "arch_state"), "step5");
 
 /// The trunk inputs the sums cover, matching `step5_forward.TapKind`.
 pub const Kind = enum {
@@ -408,15 +408,10 @@ fn layoutOf(c: *const step5_config.Config, bf16: bool, mode: Mode) Layout {
 
 /// Layer-major capture on a loaded `kld.Loaded` model (`sushi kld capture --layer-major --tokens 1`).
 pub fn runLoaded(a: std.mem.Allocator, io: std.Io, l: *kld.Loaded, opts: kld.Options, batch: u32, chunk: usize, out: *kld.Out, mode: Mode) !void {
-    if (comptime has_arch_state) {
-        const m = l.xfm.arch_state.step5.model orelse return error.Step5ModelMissing;
-        const rope = kld.ropeOf(&l.config);
-        const budget_gb = kld.capturedSsdBudgetGb(&l.config, opts.ssd_budget_bytes);
-        return runInternal(a, io, m, &l.tok, rope, budget_gb, opts, batch, chunk, out, mode, if (comptime has_runtime) m.experts else null);
-    } else {
-        _ = .{ a, io, l, opts, batch, chunk, out, mode };
-        return error.Step5ModelMissing;
-    }
+    const m = step5_state.ofConst(&l.xfm).model orelse return error.Step5ModelMissing;
+    const rope = kld.ropeOf(&l.config);
+    const budget_gb = kld.capturedSsdBudgetGb(&l.config, opts.ssd_budget_bytes);
+    return runInternal(a, io, m, &l.tok, rope, budget_gb, opts, batch, chunk, out, mode, if (comptime has_runtime) m.experts else null);
 }
 
 /// Standalone layer-major capture on a `step5_model.Model` (pre-tokenized `prompt_ids` JSONL; optional `bf16_split`

@@ -10,7 +10,6 @@ const arch_sched = @import("arch/sched.zig");
 const SamplingParams = @import("sampler.zig").SamplingParams;
 const contract = @import("cooler_contract_test.zig");
 const eachArch = contract.eachArch;
-const serial = contract.serial;
 const ContractOf = contract.ContractOf;
 const Load = contract.Load;
 const Served = contract.Served;
@@ -224,9 +223,9 @@ fn ticksAfterDeepSeek(qsv: *Served, dsv: *Served, qids: []const u32, dids: []con
     const scheduler = Served.scheduler;
     const sch = &qsv.sch;
     const depth_bounds = @import("mtp_depth_bounds.zig");
-    const saved = depth_bounds.active;
-    defer depth_bounds.active = saved;
-    depth_bounds.active = .{ .min = 2, .max = 2 };
+    const saved = depth_bounds.shared().active;
+    defer depth_bounds.shared().active = saved;
+    depth_bounds.shared().active = .{ .min = 2, .max = 2 };
     const head = @import("generate.zig").MtpHeadRef.fromModel(arch_handle.trunk(qsv.entry.handle.?), true, null);
     var long: [256]u32 = undefined;
     for (&long, 0..) |*t, i| t.* = qids[(i * 7 + i / qids.len) % qids.len];
@@ -386,9 +385,9 @@ test "cooler contract: a warmed DeepSeek load runs grouped DSpark rounds of thre
     const ids = try D.prompt(a, dir);
     defer a.free(ids);
     const settings = @import("settings_resolve.zig");
-    const was_launch = settings.launch;
-    settings.launch = .{ .prefill_chunk_max = 512, .prefill_chunk_min = 512 };
-    defer settings.launch = was_launch;
+    const was_launch = settings.shared().launch;
+    settings.shared().launch = .{ .prefill_chunk_max = 512, .prefill_chunk_min = 512 };
+    defer settings.shared().launch = was_launch;
     var ld: Load = undefined;
     try ld.open(D, dir, true);
     defer _ = ld.close();
@@ -666,9 +665,6 @@ test "cooler contract: a Cooler load that serves more than one row gives each ro
             if (rows.rows <= 1) return error.SkipZigTest;
             if (comptime !@hasDecl(C, "greedyRows")) {
                 return error.CoolerRowsWithoutGreedyRows;
-            } else if (comptime std.mem.startsWith(u8, C.fixtures[0], "HY4")) {
-                const ld = try contract.heldLoad(C, dir);
-                try rowsAgainstSolo(C, ld, ids, rows.rows);
             } else {
                 var ld: Load = undefined;
                 try ld.openLight(C, dir, true);
@@ -702,417 +698,6 @@ test "cooler contract: a Cooler load that serves more than one row gives each ro
     }.body);
 }
 
-test "cooler contract: a served Hy4 STQ request with DFly2 says its serial tokens greedy and seeded, and its adaptive rounds take more than one width" {
-    try contract.servedOn("hy4flash", &.{"HY4_STQ_TINY"}, struct {
-        fn runDrafted(sv: *Served, prompt: []const u32, n: u32, sp: SamplingParams, head: @import("generate.zig").MtpHeadRef, hist: *[18]u32) !std.ArrayList(u32) {
-            const a = testing.allocator;
-            const sch = &sv.sch;
-            const scheduler = Served.scheduler;
-            const slot = try sch.submit(.{ .model = sv.entry, .prompt_ids = prompt, .sampling = sp, .eos_token_ids = &.{}, .max_tokens = n, .enable_mtp = true, .mtp = head });
-            defer {
-                sch.complete(slot);
-                sch.deinitCleanupQueueForTest();
-            }
-            _ = sch.pending.orderedRemove(0);
-            try scheduler.runPrefill(sch, slot);
-            if (!scheduler.postPrefillTerminal(sch, slot)) {
-                try sch.decoding.append(a, slot);
-                var one = [_]*scheduler.Slot{slot};
-                while (slot.joinsTick()) try scheduler.runDecodeTick(sch, &one);
-                scheduler.cullDecoding(sch);
-            }
-            if (slot.error_code) |e| {
-                std.debug.print("cooler contract: served Hy4 DFly2 request failed ({s})\n", .{e});
-                return error.RequestFailed;
-            }
-            const g = slot.legacy_gen.?;
-            hist.* = g.drafter_stats.rows_hist;
-            var got: std.ArrayList(u32) = .empty;
-            errdefer got.deinit(a);
-            try got.appendSlice(a, g.generated_ids.items);
-            return got;
-        }
-
-        fn run(comptime C: type, dir: []const u8, ids: []const u32) !void {
-            const a = testing.allocator;
-            const ld = try contract.heldLoad(C, dir);
-            const head = @import("generate.zig").MtpHeadRef.fromModel(ld.xfm, true, null) orelse return error.Hy4DflyMissing;
-            for ([_]usize{ 13, 30 }) |plen| {
-                const prompt = ids[0..@min(ids.len, plen)];
-                for ([_]SamplingParams{ .{ .temperature = 0.0 }, .{ .temperature = 0.8, .top_k = 20, .seed = 42 } }) |sp| {
-                    var want = try serial(ld, prompt, 32, sp);
-                    defer want.deinit(a);
-                    var sv: Served = undefined;
-                    try sv.init(ld, dir);
-                    defer sv.deinit();
-                    var hist: [18]u32 = @splat(0);
-                    var got = try runDrafted(&sv, prompt, 32, sp, head, &hist);
-                    defer got.deinit(a);
-                    try testing.expectEqualSlices(u32, want.items, got.items);
-                    var widths: usize = 0;
-                    var rounds: u32 = 0;
-                    for (hist) |c| {
-                        rounds += c;
-                        if (c > 0) widths += 1;
-                    }
-                    errdefer std.debug.print("cooler contract: Hy4 DFly2 plen={d} temp={d} took {d} distinct width(s) over {d} rounds, hist={any}\n", .{ plen, sp.temperature, widths, rounds, hist[1..9] });
-                    try testing.expect(widths > 1 and rounds - hist[3] > 2);
-                }
-            }
-        }
-    }.run);
-}
-
-test "cooler contract: a streamed Hy4 load yields hosted narrow decode ticks to a co-resident Qwen4 during both prefill and decode fill waits with bit-identical tokens, zero PlanEscape, and exact timing isolation" {
-    const registry = @import("arch/registry.zig");
-    if (comptime !@hasField(registry.Tag, "hy4flash") or !@hasField(registry.Tag, "qwen4")) return error.SkipZigTest;
-    try mlx.requireGpu();
-    const hy4_dir = std.mem.span(std.c.getenv("HY4_STQ_TINY") orelse return error.SkipZigTest);
-    const qwen_dir = std.mem.span(std.c.getenv("QWEN4_STQ_TINY") orelse return error.SkipZigTest);
-
-    contract.unloadHeldOnLedger();
-    const a = testing.allocator;
-    const io = std.Io.Threaded.global_single_threaded.io();
-    const scheduler = @import("scheduler.zig");
-    const registry_mod = @import("model_registry.zig");
-    const Tokenizer = @import("text/tokenizer.zig").Tokenizer;
-    const expert_io = @import("expert_io.zig");
-    const Hy4C = registry.Mod(.hy4flash).cooler_contract;
-    const QwenC = registry.Mod(.qwen4).cooler_contract;
-
-    const was_enabled = mlx.engine.enabled;
-    mlx.engine.enabled = true;
-    defer test_support.restoreEngine(was_enabled);
-
-    const hy4_ids = try Hy4C.prompt(a, hy4_dir);
-    defer a.free(hy4_ids);
-    const qwen_ids = try QwenC.prompt(a, qwen_dir);
-    defer a.free(qwen_ids);
-
-    // 1. Load streamed Hy4 (1 slot/layer so every prefill chunk and every decode step streams from SSD)
-    //    alongside resident Qwen4, each with its own disjoint NarrowArena and sealed budgeted ledger.
-    //    Use `loadLight()` (opens/plans/seals D97 ledger without redundant full served warms already proven
-    //    in `cooler-late-*` and `hy4-late-*`), and pre-warm Qwen4's 2-row joined decode before `late_before`
-    //    so hosted 2-row decode ticks still prove zero late pipelines.
-    const settings = @import("settings_resolve.zig");
-    const was_launch = settings.launch;
-    settings.launch = .{ .prefill_chunk_max = 512, .prefill_chunk_min = 512 };
-    defer settings.launch = was_launch;
-
-    var hy4: Load = undefined;
-    try hy4.prepare(Hy4C, hy4_dir, true);
-    hy4.config.stream_mtp_head = false;
-    hy4.config.expert_cache_bytes = 200_000;
-    hy4.config.expert_memory_budget_tenths = 20;
-    try hy4.loadLight(hy4_dir);
-    defer _ = hy4.close();
-
-    var qwen: Load = undefined;
-    try qwen.prepare(QwenC, qwen_dir, true);
-    qwen.config.overrides.mtp = false;
-    qwen.config.expert_memory_budget_tenths = 20;
-    qwen.config.max_concurrent = 2;
-    try qwen.loadLight(qwen_dir);
-    defer _ = qwen.close();
-
-    const hy4_eng = hy4.xfm.expert_stream orelse return error.TestExpectedExpertStream;
-    try testing.expect(!hy4_eng.allResident());
-    if (qwen.xfm.expert_stream) |qe| try testing.expect(qe.allResident());
-    const hy4_narrow = hy4.xfm.arch_state.hy4flash.model.?.plans.?.host.narrowBytes();
-    const qwen_narrow = qwen.xfm.arch_state.qwen4.plans.?.host.narrowBytes();
-    try testing.expectEqual(hy4_narrow + qwen_narrow, mlx.engine.narrowArenaTotal());
-
-    // 2. Capture solo greedy baselines for Hy4 and Qwen4 prompts (Phase A batched pair; Phase B partner lazily if used).
-    const hy4_prompt = hy4_ids[0..@min(hy4_ids.len, 32)];
-    const qwen_prompt_a = qwen_ids[0..@min(qwen_ids.len, 16)];
-    const qwen_prompt_b = qwen_ids[0..@min(qwen_ids.len, 22)];
-    const qwen_prompt_c = qwen_ids[0..@min(qwen_ids.len, 18)];
-    const hy4_max: u32 = 6;
-    const qwen_max_a: u32 = 8;
-    const qwen_max_b: u32 = 12;
-    const qwen_max_c: u32 = 12;
-
-    var hy4_want = try greedy(&hy4, hy4_prompt, hy4_max);
-    defer hy4_want.deinit(a);
-    var qwen_want_a = try greedy(&qwen, qwen_prompt_a, qwen_max_a);
-    defer qwen_want_a.deinit(a);
-    var qwen_want_b = try greedy(&qwen, qwen_prompt_b, qwen_max_b);
-    defer qwen_want_b.deinit(a);
-    var qwen_want_c = try greedy(&qwen, qwen_prompt_c, qwen_max_c);
-    defer qwen_want_c.deinit(a);
-    {
-        const turn = arch_handle.turnFor(qwen.h, &qwen.config);
-        defer turn.end();
-        defer arch_sched.endRequest(&qwen.config);
-        const warm2 = try QwenC.greedyRows(qwen.a, qwen.xfm, &.{ qwen_prompt_a, qwen_prompt_b }, 2);
-        defer {
-            for (warm2) |*g| g.deinit(qwen.a);
-            qwen.a.free(warm2);
-        }
-    }
-
-    // 3. Wire a single Scheduler serving both co-resident models.
-    const reg = try registry_mod.ModelRegistry.init(a, io, null, 3, 0, null);
-    defer reg.deinit();
-    const hy4_entry = try reg.registerStub("hy4-streamed", hy4_dir, 1);
-    const qwen_entry = try reg.registerStub("qwen-resident", qwen_dir, 1);
-    var hy4_tok = Tokenizer.initEmpty(a);
-    defer hy4_tok.deinit();
-    var qwen_tok = Tokenizer.initEmpty(a);
-    defer qwen_tok.deinit();
-    hy4_entry.config = &hy4.config;
-    hy4_entry.handle = hy4.h;
-    hy4_entry.tokenizer = &hy4_tok;
-    qwen_entry.config = &qwen.config;
-    qwen_entry.handle = qwen.h;
-    qwen_entry.tokenizer = &qwen_tok;
-    defer {
-        hy4_entry.config = null;
-        hy4_entry.handle = null;
-        hy4_entry.tokenizer = null;
-        qwen_entry.config = null;
-        qwen_entry.handle = null;
-        qwen_entry.tokenizer = null;
-    }
-
-    var sch = scheduler.submitTestScheduler(a, 4);
-    sch.kv_quant = null;
-    sch.metrics = null;
-    sch.inflight_prefill_tokens = .init(0);
-    sch.inflight_prefill_expected = .init(0);
-    sch.resident_live_kv_bytes = .init(0);
-    sch.live_session_count = 0;
-    sch.registry = reg;
-    sch.digest_mu = .init;
-    sch.tiers_declined = .init(0);
-    sch.force_batched = false;
-    defer {
-        sch.pending.deinit(a);
-        sch.prefilling.deinit(a);
-        sch.decoding.deinit(a);
-    }
-
-    var loop: scheduler.LoopState = .{};
-    defer loop.active.deinit(a);
-
-    var slots: [4]?*scheduler.Slot = .{ null, null, null, null };
-    defer {
-        scheduler.endPrefilling(&sch);
-        for (slots) |s| if (s) |x| sch.complete(x);
-        sch.drainCleanupQueue();
-    }
-
-    var phase: []const u8 = "init";
-    errdefer std.debug.print("hosted yield e2e failed at phase={s}: hy4={s}/{?s} qa={s}/{?s} qb={s}/{?s} qc={s}/{?s} eng_ticks={d} sch_ticks={d} fill_bytes={d} fill_ns={d}\n", .{
-        phase,
-        if (slots[2]) |s| @tagName(s.state) else "none",
-        if (slots[2]) |s| s.error_code else null,
-        if (slots[0]) |s| @tagName(s.state) else "none",
-        if (slots[0]) |s| s.error_code else null,
-        if (slots[1]) |s| @tagName(s.state) else "none",
-        if (slots[1]) |s| s.error_code else null,
-        if (slots[3]) |s| @tagName(s.state) else "none",
-        if (slots[3]) |s| s.error_code else null,
-        hy4_eng.hosted_ticks_total.load(.acquire),
-        sch.hosted_ticks_total,
-        hy4_eng.fill_bytes_total,
-        hy4_eng.fill_ns_total,
-    });
-
-    // Hold job 0 briefly while hosted ticks are below `target_ticks` so tiny-fixture SSD reads
-    // deterministically stay in flight long enough for hosted Qwen4 ticks on both prefill and decode.
-    const Hold = struct {
-        var eng: ?*@import("expert_stream.zig").Engine = null;
-        var target_ticks: std.atomic.Value(u64) = .init(0);
-
-        fn jobHook(_: *expert_io.FillPool, idx: usize) void {
-            if (idx != 0) return;
-            const e = eng orelse return;
-            const goal = target_ticks.load(.acquire);
-            if (goal == 0) return;
-            var spins: usize = 0;
-            while (e.hosted_ticks_total.load(.acquire) < goal and spins < 400) : (spins += 1) {
-                var ts: std.c.timespec = .{ .sec = 0, .nsec = 1_000_000 };
-                _ = std.c.nanosleep(&ts, null);
-            }
-        }
-    };
-    Hold.eng = hy4_eng;
-    Hold.target_ticks.store(0, .release);
-    hy4_eng.io_pool.?.job_hook = Hold.jobHook;
-    defer {
-        hy4_eng.io_pool.?.job_hook = null;
-        Hold.eng = null;
-    }
-
-    // 4. Prefill both Qwen4 requests so two concurrent Qwen4 slots are actively decoding.
-    phase = "qwen_prefill";
-    const qwen_slot_a = try sch.submit(.{
-        .model = qwen_entry,
-        .prompt_ids = qwen_prompt_a,
-        .sampling = .{ .temperature = 0.0 },
-        .eos_token_ids = &.{},
-        .max_tokens = qwen_max_a,
-        .enable_mtp = false,
-    });
-    slots[0] = qwen_slot_a;
-    var guard_iters: usize = 0;
-    while (qwen_slot_a.state == .pending_prefill and guard_iters < 64) : (guard_iters += 1) {
-        _ = scheduler.admitPending(&sch);
-        if (!scheduler.loopUnit(&sch, &loop)) break;
-    }
-    loop.share = .{};
-    const qwen_slot_b = try sch.submit(.{
-        .model = qwen_entry,
-        .prompt_ids = qwen_prompt_b,
-        .sampling = .{ .temperature = 0.0 },
-        .eos_token_ids = &.{},
-        .max_tokens = qwen_max_b,
-        .enable_mtp = false,
-    });
-    slots[1] = qwen_slot_b;
-    guard_iters = 0;
-    while (qwen_slot_b.state == .pending_prefill and guard_iters < 64) : (guard_iters += 1) {
-        _ = scheduler.admitPending(&sch);
-        if (!scheduler.loopUnit(&sch, &loop)) break;
-    }
-    loop.share = .{};
-    try testing.expect(qwen_slot_a.state == .decoding);
-    try testing.expect(qwen_slot_b.state == .decoding);
-    try testing.expectEqual(@as(?[]const u8, null), qwen_slot_a.error_code);
-    try testing.expectEqual(@as(?[]const u8, null), qwen_slot_b.error_code);
-
-    // 5. Submit streamed Hy4 request and run Phase A (prefill fill-wait hosted yield) and
-    //    Phase B (decode fill-wait hosted yield) while Qwen4 decodes concurrently.
-    const late_before = mlx.engine.latePipelines();
-    mlx.engine.late_names.clear();
-    hy4_eng.hosted_ticks_total.store(0, .release);
-    hy4_eng.hosted_ns_total = 0;
-    sch.hosted_ticks_total = 0;
-    sch.hosted_ns_total = 0;
-
-    const hy4_slot = try sch.submit(.{
-        .model = hy4_entry,
-        .prompt_ids = hy4_prompt,
-        .sampling = .{ .temperature = 0.0 },
-        .eos_token_ids = &.{},
-        .max_tokens = hy4_max,
-        .enable_mtp = false,
-    });
-    slots[2] = hy4_slot;
-
-    // Phase A: require >= 2 hosted Qwen4 ticks during Hy4's wide prefill fill wait.
-    phase = "hy4_prefill";
-    Hold.target_ticks.store(2, .release);
-    guard_iters = 0;
-    while (hy4_slot.state != .decoding and hy4_slot.error_code == null and guard_iters < 512) : (guard_iters += 1) {
-        _ = scheduler.admitPending(&sch);
-        if (!scheduler.loopUnit(&sch, &loop)) break;
-    }
-    try testing.expectEqual(@as(?[]const u8, null), hy4_slot.error_code);
-    try testing.expect(hy4_slot.state == .decoding);
-    const prefill_hosted_ticks = hy4_eng.hosted_ticks_total.load(.acquire);
-    const prefill_hosted_ns = hy4_eng.hosted_ns_total;
-    try testing.expect(prefill_hosted_ticks >= 2);
-    try testing.expect(prefill_hosted_ns > 0);
-    try testing.expectEqual(@as(?[]const u8, null), qwen_slot_a.error_code);
-    try testing.expectEqual(@as(?[]const u8, null), qwen_slot_b.error_code);
-
-    // Snapshot and reclaim any Phase A Qwen4 slots that already finished inside Hy4's prefill fill wait,
-    // then prefill a fresh Qwen4 slot `qwen_slot_c` so Phase B deterministically exercises decode fill-wait
-    // hosting while Hy4 is suspended inside Hy4's own NarrowArena.
-    Hold.target_ticks.store(0, .release);
-    var qwen_a_verified = false;
-    var qwen_b_verified = false;
-    var qwen_a_ns: u64 = 0;
-    var qwen_b_ns: u64 = 0;
-    if (qwen_slot_a.finished) {
-        try testing.expectEqualSlices(u32, qwen_want_a.items, qwen_slot_a.legacy_gen.?.generated_ids.items);
-        qwen_a_ns = qwen_slot_a.decode_ns;
-        qwen_a_verified = true;
-        sch.complete(qwen_slot_a);
-        slots[0] = null;
-        sch.drainCleanupQueue();
-    }
-    if (qwen_slot_b.finished) {
-        try testing.expectEqualSlices(u32, qwen_want_b.items, qwen_slot_b.legacy_gen.?.generated_ids.items);
-        qwen_b_ns = qwen_slot_b.decode_ns;
-        qwen_b_verified = true;
-        sch.complete(qwen_slot_b);
-        slots[1] = null;
-        sch.drainCleanupQueue();
-    }
-
-    var qwen_slot_c: ?*scheduler.Slot = null;
-    if (slots[0] == null or slots[1] == null) {
-        loop.share = .{};
-        const qc = try sch.submit(.{
-            .model = qwen_entry,
-            .prompt_ids = qwen_prompt_c,
-            .sampling = .{ .temperature = 0.0 },
-            .eos_token_ids = &.{},
-            .max_tokens = qwen_max_c,
-            .enable_mtp = false,
-        });
-        slots[3] = qc;
-        qwen_slot_c = qc;
-        guard_iters = 0;
-        while (qc.state == .pending_prefill and guard_iters < 64) : (guard_iters += 1) {
-            _ = scheduler.admitPending(&sch);
-            if (!scheduler.loopUnit(&sch, &loop)) break;
-        }
-        try testing.expect(qc.state == .decoding);
-        try testing.expectEqual(@as(?[]const u8, null), qc.error_code);
-    }
-
-    // Phase B: require >= 2 MORE hosted Qwen4 ticks during Hy4's narrow decode fill wait!
-    phase = "hy4_decode";
-    const ticks_before_decode = hy4_eng.hosted_ticks_total.load(.acquire);
-    Hold.target_ticks.store(ticks_before_decode + 2, .release);
-    guard_iters = 0;
-    while ((hy4_slot.joinsTick() or
-        (slots[0] != null and slots[0].?.joinsTick()) or
-        (slots[1] != null and slots[1].?.joinsTick()) or
-        (qwen_slot_c != null and qwen_slot_c.?.joinsTick())) and guard_iters < 4096) : (guard_iters += 1)
-    {
-        if (!scheduler.loopUnit(&sch, &loop)) break;
-    }
-    Hold.target_ticks.store(0, .release);
-
-    const decode_hosted_ticks = hy4_eng.hosted_ticks_total.load(.acquire) - ticks_before_decode;
-    try testing.expect(decode_hosted_ticks >= 2);
-    try testing.expectEqual(@as(?[]const u8, null), hy4_slot.error_code);
-    try testing.expect(hy4_slot.finished);
-    if (slots[0]) |qa| {
-        try testing.expectEqual(@as(?[]const u8, null), qa.error_code);
-        try testing.expect(qa.finished);
-        qwen_a_ns = qa.decode_ns;
-    }
-    if (slots[1]) |qb| {
-        try testing.expectEqual(@as(?[]const u8, null), qb.error_code);
-        try testing.expect(qb.finished);
-        qwen_b_ns = qb.decode_ns;
-    }
-    if (qwen_slot_c) |qc| {
-        try testing.expectEqual(@as(?[]const u8, null), qc.error_code);
-        try testing.expect(qc.finished);
-    }
-    try testing.expectEqual(@as(usize, 0), sch.decoding.items.len);
-
-    // 6. Bit-identical token parity across all requests, zero late pipelines, and exact timing isolation!
-    phase = "verify";
-    try testing.expectEqualSlices(u32, hy4_want.items, hy4_slot.legacy_gen.?.generated_ids.items);
-    if (!qwen_a_verified) try testing.expectEqualSlices(u32, qwen_want_a.items, qwen_slot_a.legacy_gen.?.generated_ids.items);
-    if (!qwen_b_verified) try testing.expectEqualSlices(u32, qwen_want_b.items, qwen_slot_b.legacy_gen.?.generated_ids.items);
-    if (qwen_slot_c) |qc| try testing.expectEqualSlices(u32, qwen_want_c.items, qc.legacy_gen.?.generated_ids.items);
-    try testing.expectEqual(late_before, mlx.engine.latePipelines());
-    try testing.expectEqual(hy4_eng.hosted_ticks_total.load(.acquire), sch.hosted_ticks_total);
-    try testing.expectEqual(hy4_eng.hosted_ns_total, sch.hosted_ns_total);
-    const qwen_c_ns: u64 = if (qwen_slot_c) |qc| qc.decode_ns else 0;
-    try testing.expect(qwen_a_ns + qwen_b_ns + qwen_c_ns >= sch.hosted_ns_total);
-    try testing.expect(hy4_eng.fill_ns_total > 0);
-}
-
 test "cooler contract: a streamed DeepSeek-V4.1 load runs safely with fill-wait hosting armed beside a co-resident Qwen4 with bit-identical tokens and zero PlanEscape" {
     const registry = @import("arch/registry.zig");
     if (comptime !@hasField(registry.Tag, "dsv41") or !@hasField(registry.Tag, "qwen4")) return error.SkipZigTest;
@@ -1142,9 +727,9 @@ test "cooler contract: a streamed DeepSeek-V4.1 load runs safely with fill-wait 
     // Resident Qwen4 beside streamed DeepSeek-V4.1, each with its own NarrowArena and sealed budgeted ledger.
     // Use `loadLight()` (opens/plans/seals D97 ledger without redundant full served warms already proven in `cooler-late-*`).
     const settings = @import("settings_resolve.zig");
-    const was_launch = settings.launch;
-    settings.launch = .{ .prefill_chunk_max = 512, .prefill_chunk_min = 512 };
-    defer settings.launch = was_launch;
+    const was_launch = settings.shared().launch;
+    settings.shared().launch = .{ .prefill_chunk_max = 512, .prefill_chunk_min = 512 };
+    defer settings.shared().launch = was_launch;
 
     var qwen: Load = undefined;
     try qwen.prepare(QwenC, qwen_dir, true);
@@ -1329,9 +914,9 @@ test "cooler contract: a light load's leave to compile after the seal ends when 
     {
         // A warmed load takes no leave.
         const settings = @import("settings_resolve.zig");
-        const was_launch = settings.launch;
-        settings.launch = .{ .prefill_chunk_max = 512, .prefill_chunk_min = 512 };
-        defer settings.launch = was_launch;
+        const was_launch = settings.shared().launch;
+        settings.shared().launch = .{ .prefill_chunk_max = 512, .prefill_chunk_min = 512 };
+        defer settings.shared().launch = was_launch;
         var ld: Load = undefined;
         try ld.prepare(D, dir, true);
         ld.config.stream_mtp_head = false;

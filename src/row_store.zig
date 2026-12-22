@@ -263,7 +263,7 @@ pub const Store = struct {
 };
 
 test "row store: rows appended in chunks read back as their concatenation, a grow keeps them, truncate drops the tail the next append writes over" {
-    const s = mlx.mlx_default_cpu_stream_new();
+    const s = mlx.engine.stream();
     defer _ = mlx.mlx_stream_free(s);
     var vals: [200 * 3]f32 = undefined;
     for (&vals, 0..) |*v, i| v.* = @floatFromInt(i);
@@ -303,7 +303,7 @@ test "row store: rows appended in chunks read back as their concatenation, a gro
 }
 
 test "row store: a grow that fails at any part's MLX call leaves every part and the cap as they were" {
-    const s = mlx.mlx_default_cpu_stream_new();
+    const s = mlx.engine.stream();
     defer _ = mlx.mlx_stream_free(s);
     const parts = [_]Part{
         .{ .cols = 3, .dtype = .float32 },

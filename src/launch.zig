@@ -1416,14 +1416,14 @@ test "pi models.json and opencode config parse as JSON and stay single-quote-fre
 }
 
 test "piEffortFor: every pi level lands on a word the model accepts" {
-    if (fx.qwen4_efforts.len == 0 or fx.mimo_efforts.len == 0 or fx.glm5_efforts.len == 0) return;
+    if (fx.qwen4Efforts().len == 0 or fx.dsv41Efforts().len == 0) return;
     const want_qwen = [_][]const u8{ "off", "low", "low", "medium", "xhigh", "xhigh" };
-    const want_mimo = [_][]const u8{ "off", "on", "on", "on", "on", "on" };
-    const want_glm = [_]?[]const u8{ null, "low", "low", "high", "high", "max" };
-    for (pi_levels, want_qwen, want_mimo, want_glm) |lvl, q, m, g| {
-        try t.expectEqualStrings(q, piEffortFor(lvl, &fx.qwen4_efforts).?);
-        try t.expectEqualStrings(m, piEffortFor(lvl, &fx.mimo_efforts).?);
-        if (g) |w| try t.expectEqualStrings(w, piEffortFor(lvl, &fx.glm5_efforts).?) else try t.expect(piEffortFor(lvl, &fx.glm5_efforts) == null);
+    const want_on_off = [_][]const u8{ "off", "on", "on", "on", "on", "on" };
+    const want_dsv41 = [_][]const u8{ "off", "low", "low", "medium", "high", "xhigh" };
+    for (pi_levels, want_qwen, want_on_off, want_dsv41) |lvl, q, m, d| {
+        try t.expectEqualStrings(q, piEffortFor(lvl, fx.qwen4Efforts()).?);
+        try t.expectEqualStrings(m, piEffortFor(lvl, &fx.on_off_efforts).?);
+        try t.expectEqualStrings(d, piEffortFor(lvl, fx.dsv41Efforts()).?);
     }
     // Rounds up first, then down, and a thinking level never becomes off.
     const only_low = [_][]const u8{ "off", "low" };
@@ -1433,11 +1433,11 @@ test "piEffortFor: every pi level lands on a word the model accepts" {
 }
 
 test "pi models.json sends each thinking level as reasoning_effort the model accepts" {
-    try test_note.needArchs(&.{ "qwen4", "mimo2" });
+    try test_note.needArchs(&.{"qwen4"});
     // thinkingFormat "qwen" made pi send only enable_thinking, so low/medium never reached the server.
     const entries = [_]Entry{
-        .{ .id = "qwen", .budget = .{ .context = 4096, .output = 1024 }, .vision = false, .loaded = true, .efforts = &fx.qwen4_efforts },
-        .{ .id = "mimo", .budget = .{ .context = 4096, .output = 1024 }, .vision = false, .loaded = true, .efforts = &fx.mimo_efforts },
+        .{ .id = "qwen", .budget = .{ .context = 4096, .output = 1024 }, .vision = false, .loaded = true, .efforts = fx.qwen4Efforts() },
+        .{ .id = "toggle", .budget = .{ .context = 4096, .output = 1024 }, .vision = false, .loaded = true, .efforts = &fx.on_off_efforts },
         .{ .id = "old", .budget = .{ .context = 4096, .output = 1024 }, .vision = false, .loaded = true },
     };
     const json = try piModelsJson(t.allocator, "http://127.0.0.1:12345", placeholder_key, &entries);
@@ -1447,7 +1447,7 @@ test "pi models.json sends each thinking level as reasoning_effort the model acc
     const p = parsed.value.object.get("providers").?.object.get("sushi").?.object;
     try t.expect(p.get("compat").?.object.get("thinkingFormat") == null);
     const models = p.get("models").?.array.items;
-    for (models[0..2], [_][]const []const u8{ &fx.qwen4_efforts, &fx.mimo_efforts }) |m, accepted| {
+    for (models[0..2], [_][]const []const u8{ fx.qwen4Efforts(), &fx.on_off_efforts }) |m, accepted| {
         const map = m.object.get("thinkingLevelMap").?.object;
         for (pi_levels) |lvl| try t.expect(listed(accepted, map.get(lvl).?.string));
     }
@@ -1459,12 +1459,12 @@ test "pi models.json sends each thinking level as reasoning_effort the model acc
 }
 
 test "omp models.yml: off rides enable_thinking, every other level an accepted reasoning_effort" {
-    try test_note.needArchs(&.{ "qwen4", "mimo2" });
+    try test_note.needArchs(&.{"qwen4"});
     // The shape verified against omp 18.3.0: the qwen dialect sends off as enable_thinking false,
     // `whenThinking` switches a thinking request to reasoning_effort, remapped per model.
     const entries = [_]Entry{
-        .{ .id = "qwen", .budget = .{ .context = 4096, .output = 1024 }, .vision = false, .loaded = true, .efforts = &fx.qwen4_efforts },
-        .{ .id = "mimo", .budget = .{ .context = 4096, .output = 1024 }, .vision = false, .loaded = true, .efforts = &fx.mimo_efforts },
+        .{ .id = "qwen", .budget = .{ .context = 4096, .output = 1024 }, .vision = false, .loaded = true, .efforts = fx.qwen4Efforts() },
+        .{ .id = "toggle", .budget = .{ .context = 4096, .output = 1024 }, .vision = false, .loaded = true, .efforts = &fx.on_off_efforts },
         .{ .id = "old", .budget = .{ .context = 4096, .output = 1024 }, .vision = false, .loaded = true },
     };
     const yml = try ompModelsYml(t.allocator, "http://127.0.0.1:12345", placeholder_key, &entries);
@@ -1474,10 +1474,10 @@ test "omp models.yml: off rides enable_thinking, every other level an accepted r
         "          mode: effort\n          requiresEffort: false\n          efforts: [minimal, low, medium, high, xhigh, max]\n" ++
         "          effortMap: {minimal: low, high: xhigh, max: xhigh}\n        input: [text]\n";
     try t.expect(std.mem.indexOf(u8, yml, qwen_block) != null);
-    const mimo_block = "      - id: \"mimo\"\n        name: \"mimo (sushi)\"\n        reasoning: true\n        thinking:\n" ++
+    const toggle_block = "      - id: \"toggle\"\n        name: \"toggle (sushi)\"\n        reasoning: true\n        thinking:\n" ++
         "          mode: effort\n          requiresEffort: false\n          efforts: [minimal, low, medium, high, xhigh, max]\n" ++
         "          effortMap: {minimal: on, low: on, medium: on, high: on, xhigh: on, max: on}\n        input: [text]\n";
-    try t.expect(std.mem.indexOf(u8, yml, mimo_block) != null);
+    try t.expect(std.mem.indexOf(u8, yml, toggle_block) != null);
     try t.expectEqual(@as(usize, 2), std.mem.count(u8, yml, "thinking:\n"));
     try t.expect(std.mem.indexOf(u8, yml, "      - id: \"old\"\n        name: \"old (sushi)\"\n        reasoning: true\n        input: [text]\n") != null);
 }
@@ -1659,9 +1659,8 @@ test "zcode config escapes arbitrary model ids and declares server budgets and w
     try t.expect(std.mem.indexOf(u8, script, "zcode '--prompt' 'it'\\''s a prompt'") != null);
 }
 
-test "zcode starts MiMo thinking, its own default" {
-    try test_note.needArchs(&.{"mimo2"});
-    const entries = [_]Entry{.{ .id = "mimo", .budget = FALLBACK_BUDGET, .vision = false, .loaded = true, .efforts = &fx.mimo_efforts }};
+test "zcode starts an on/off model thinking, its own default" {
+    const entries = [_]Entry{.{ .id = "toggle", .budget = FALLBACK_BUDGET, .vision = false, .loaded = true, .efforts = &fx.on_off_efforts }};
     const json = try zcodeConfigJson(t.allocator, "http://localhost:12345", placeholder_key, entries[0].id, &entries);
     defer t.allocator.free(json);
     const parsed = try std.json.parseFromSlice(std.json.Value, t.allocator, json, .{});
@@ -1683,15 +1682,15 @@ test "zcode exposes only a model's advertised reasoning efforts" {
     try t.expectEqualStrings("max", levels[1].string);
 }
 
-test "opencode config for GLM: tool calls on, reasoning_content round-trips, variants are only the words GLM accepts" {
-    try test_note.needArchs(&.{"glm5"});
-    const entries = [_]Entry{fx.glmEntry()};
+test "opencode config for DeepSeek-V4.1: tool calls on, reasoning_content round-trips, variants are only the words accepted" {
+    try test_note.needArchs(&.{"dsv41"});
+    const entries = [_]Entry{fx.dsv41Entry()};
     const json = try opencodeJson(t.allocator, "http://127.0.0.1:12345", placeholder_key, entries[0].id, &entries);
     defer t.allocator.free(json);
     const parsed = try std.json.parseFromSlice(std.json.Value, t.allocator, json, .{});
     defer parsed.deinit();
     const root = parsed.value.object;
-    try t.expectEqualStrings("sushi/GLM-5.3-Flash-Sushi-2.5bpw", root.get("model").?.string);
+    try t.expectEqualStrings("sushi/DeepSeek-V4.1-Flash-1214-Sushi-STQ-1.75bpw", root.get("model").?.string);
     const sushi = root.get("provider").?.object.get("sushi").?.object;
     try t.expectEqual(@as(i64, 3600000), sushi.get("options").?.object.get("chunkTimeout").?.integer);
     const m = sushi.get("models").?.object.get(entries[0].id).?.object;
@@ -1700,9 +1699,16 @@ test "opencode config for GLM: tool calls on, reasoning_content round-trips, var
     try t.expectEqualStrings("reasoning_content", m.get("interleaved").?.object.get("field").?.string);
     try t.expectEqual(@as(i64, 1048576), m.get("limit").?.object.get("context").?.integer);
     const variants = m.get("variants").?.object;
-    try t.expectEqual(@as(usize, 3), variants.count());
-    for (fx.glm5_efforts) |w| try t.expectEqualStrings(w, variants.get(w).?.object.get("reasoningEffort").?.string);
-    // GLM refuses `medium`: a default effort option would fail every request.
+    var expected_variants: usize = 0;
+    for (fx.dsv41Efforts()) |w| {
+        if (std.mem.eql(u8, w, "off") or std.mem.eql(u8, w, "on")) {
+            try t.expect(variants.get(w) == null);
+            continue;
+        }
+        expected_variants += 1;
+        try t.expectEqualStrings(w, variants.get(w).?.object.get("reasoningEffort").?.string);
+    }
+    try t.expectEqual(expected_variants, variants.count());
     try t.expect(m.get("options") == null);
 }
 
@@ -1711,8 +1717,8 @@ test "opencode config: a row without efforts is not declared a reasoning model, 
     const a = try opencodeJson(t.allocator, "http://x:1", placeholder_key, "old", &plain);
     defer t.allocator.free(a);
     try t.expect(std.mem.indexOf(u8, a, "\"reasoning\"") == null);
-    const mimo = [_]Entry{.{ .id = "mimo", .budget = budgetForContext(65536), .vision = false, .loaded = true, .efforts = &fx.mimo_efforts }};
-    const b = try opencodeJson(t.allocator, "http://x:1", placeholder_key, "mimo", &mimo);
+    const toggle = [_]Entry{.{ .id = "toggle", .budget = budgetForContext(65536), .vision = false, .loaded = true, .efforts = &fx.on_off_efforts }};
+    const b = try opencodeJson(t.allocator, "http://x:1", placeholder_key, "toggle", &toggle);
     defer t.allocator.free(b);
     try t.expect(std.mem.indexOf(u8, b, "\"reasoning\": true") != null);
     try t.expect(std.mem.indexOf(u8, b, "variants") == null);
@@ -1818,16 +1824,16 @@ test "grok compaction threshold leaves the compaction reserve free" {
     try t.expectEqual(@as(u64, 50), grokCompactPercent(2048));
 }
 
-test "grok config.toml for GLM: chat completions at the server, advertised budgets, only accepted efforts" {
-    try test_note.needArchs(&.{"glm5"});
-    const entries = [_]Entry{fx.glmEntry()};
+test "grok config.toml for DeepSeek-V4.1: chat completions at the server, advertised budgets, only accepted efforts" {
+    try test_note.needArchs(&.{"dsv41"});
+    const entries = [_]Entry{fx.dsv41Entry()};
     const toml = try grokConfigToml(t.allocator, "http://127.0.0.1:12345", placeholder_key, entries[0].id, entries[0].budget, &entries);
     defer t.allocator.free(toml);
     for ([_][]const u8{
-        "[models]\ndefault = \"GLM-5.3-Flash-Sushi-2.5bpw\"\n",
+        "[models]\ndefault = \"DeepSeek-V4.1-Flash-1214-Sushi-STQ-1.75bpw\"\n",
         "[session]\nauto_compact_threshold_percent = 98\n",
-        "[model.\"GLM-5.3-Flash-Sushi-2.5bpw\"]\n",
-        "model = \"GLM-5.3-Flash-Sushi-2.5bpw\"\n",
+        "[model.\"DeepSeek-V4.1-Flash-1214-Sushi-STQ-1.75bpw\"]\n",
+        "model = \"DeepSeek-V4.1-Flash-1214-Sushi-STQ-1.75bpw\"\n",
         "base_url = \"http://127.0.0.1:12345/v1\"\n",
         "api_backend = \"chat_completions\"\n",
         "api_key = \"sushi\"\n",
@@ -1835,10 +1841,14 @@ test "grok config.toml for GLM: chat completions at the server, advertised budge
         "max_completion_tokens = 65536\n",
         "supports_reasoning_effort = true\n",
         "reasoning_effort = \"high\"\n",
-        "[[model.\"GLM-5.3-Flash-Sushi-2.5bpw\".reasoning_efforts]]\nid = \"max\"\nvalue = \"max\"\n",
+        "[[model.\"DeepSeek-V4.1-Flash-1214-Sushi-STQ-1.75bpw\".reasoning_efforts]]\nid = \"max\"\nvalue = \"max\"\n",
     }) |needle| try t.expect(std.mem.indexOf(u8, toml, needle) != null);
-    try t.expect(std.mem.indexOf(u8, toml, "id = \"medium\"") == null);
-    try t.expect(std.mem.indexOf(u8, toml, "id = \"off\"") == null);
+    for (fx.dsv41Efforts()) |w| {
+        var needle_buf: [64]u8 = undefined;
+        const needle = try std.fmt.bufPrint(&needle_buf, "id = \"{s}\"\nvalue = \"{s}\"\n", .{ w, w });
+        try t.expect(std.mem.indexOf(u8, toml, needle) != null);
+    }
+    try t.expect(std.mem.indexOf(u8, toml, "id = \"on\"") == null);
 }
 
 test "grok config.toml escapes ids, lists every row, and leaves effort off for a row without any" {
@@ -1856,11 +1866,11 @@ test "grok config.toml escapes ids, lists every row, and leaves effort off for a
 }
 
 test "grok script: its own GROK_HOME, the chosen model, extras quoted" {
-    const e = fx.glmEntry();
+    const e = fx.dsv41Entry();
     const script = try scriptFor(t.allocator, .grok, "http://x:1", e.id, e.budget, null, &.{ "-p", "read README.md" });
     defer t.allocator.free(script);
     try t.expect(std.mem.indexOf(u8, script, "export GROK_HOME=\"$HOME/.sushi/grok\"\n") != null);
-    try t.expect(std.mem.indexOf(u8, script, "\ngrok --model 'GLM-5.3-Flash-Sushi-2.5bpw' '-p' 'read README.md'\n") != null);
+    try t.expect(std.mem.indexOf(u8, script, "\ngrok --model 'DeepSeek-V4.1-Flash-1214-Sushi-STQ-1.75bpw' '-p' 'read README.md'\n") != null);
 }
 
 test "parseChatEntries reads default_reasoning_effort" {
@@ -1938,10 +1948,10 @@ test "config writers escape ids and urls so hostile ones stay data" {
 }
 
 test "opencode --think applies only to selected model and uses SDK spelling" {
-    try test_note.needArchs(&.{"qwen4"});
+    try test_note.needArchs(&.{ "qwen4", "dsv41" });
     const entries = [_]Entry{
-        .{ .id = "qwen", .budget = FALLBACK_BUDGET, .vision = false, .loaded = true, .efforts = &fx.qwen4_efforts },
-        .{ .id = "glm", .budget = FALLBACK_BUDGET, .vision = false, .loaded = false, .efforts = &fx.glm5_efforts },
+        .{ .id = "qwen", .budget = FALLBACK_BUDGET, .vision = false, .loaded = true, .efforts = fx.qwen4Efforts() },
+        .{ .id = "dsv41", .budget = FALLBACK_BUDGET, .vision = false, .loaded = false, .efforts = fx.dsv41Efforts() },
     };
     for ([_][]const u8{ "off", "low", "medium", "xhigh" }) |effort| {
         const text = try opencodeJsonWithEffort(t.allocator, "http://localhost:12345", placeholder_key, "qwen", &entries, effort);
@@ -1952,7 +1962,7 @@ test "opencode --think applies only to selected model and uses SDK spelling" {
         const options = models.get("qwen").?.object.get("options").?.object;
         try t.expectEqualStrings(effort, options.get("reasoningEffort").?.string);
         try t.expect(options.get("reasoning_effort") == null);
-        try t.expect(models.get("glm").?.object.get("options") == null);
+        try t.expect(models.get("dsv41").?.object.get("options") == null);
     }
     try expectError(error.UnsupportedReasoningEffort, opencodeJsonWithEffort(t.allocator, "http://localhost:12345", placeholder_key, "qwen", &entries, "high"));
 }

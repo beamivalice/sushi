@@ -2,13 +2,13 @@
 
 const std = @import("std");
 const log = @import("log.zig");
-const model_discovery = @import("model_discovery.zig");
+const rope_facts = @import("rope_facts.zig");
 const expert_quant = @import("expert_quant.zig");
 const pack_revision_mod = @import("pack_stamp.zig");
 const sushi_exl3 = @import("sushi_exl3");
 const model_settings_mod = @import("model_settings.zig");
 const arch_config = @import("arch/config.zig");
-const registry = @import("arch/registry.zig");
+const arch_meta = @import("arch/meta.zig");
 const model = @import("model.zig");
 const ModelConfig = model.ModelConfig;
 const QuantMode = model.QuantMode;
@@ -50,12 +50,11 @@ pub fn parseConfig(io: std.Io, allocator: std.mem.Allocator, model_dir: []const 
     errdefer config.deinit(allocator);
     config.overrides.memory_budget_tenths = 0;
     config.overrides.weight_budget_tenths = 0;
-    config.gdn_state_f32 = model.qwen_gdn_f32;
-    config.drop_expert = model.drop_expert;
-    config.ssd_prefetch = model.ssd_prefetch;
-    config.engram_flags = model.engram_flags;
-    config.engram_env = @import("engram_store.zig").envOverrides();
-    config.cooler.flag = if (arch_config.tagOf(&config)) |t| (if (model.cooler_off.contains(t)) false else null) else null;
+    config.gdn_state_f32 = model.shared().qwen_gdn_f32;
+    config.drop_expert = model.shared().drop_expert;
+    config.ssd_prefetch = model.shared().ssd_prefetch;
+    config.engram_flags = model.shared().engram_flags;
+    config.engram_env = @import("engram_store_types.zig").envOverrides();
     try arch_config.parseDir(&config, allocator, model_dir);
     if (config.supportsExpertStreaming()) {
         const layers: u16 = std.math.cast(u16, config.num_hidden_layers) orelse return error.InvalidQwen4ConfigField;
@@ -123,7 +122,7 @@ pub fn parseConfig(io: std.Io, allocator: std.mem.Allocator, model_dir: []const 
     // Qwen image sizing is processor metadata rather than an architecture
     // constant. Prefer processor_config.json and fill any missing field from
     // the older preprocessor_config.json layout.
-    if (config.qwen_vision or config.glm5_vision) {
+    if (config.qwen_vision) {
         var vision_defaults = VisionProcessorDefaults{};
         const processor_files = [_][]const u8{
             "processor_config.json",
@@ -160,12 +159,6 @@ pub fn parseConfig(io: std.Io, allocator: std.mem.Allocator, model_dir: []const 
         }
         config.qv_min_pixels = vision_defaults.min_pixels orelse 0;
         config.qv_max_pixels = vision_defaults.max_pixels orelse 0;
-        if (config.glm5_vision) {
-            config.vision_min_image_tokens = vision_defaults.min_image_tokens orelse 16;
-            config.vision_max_image_tokens = vision_defaults.max_image_tokens orelse 8000;
-            config.vision_max_video_tokens = vision_defaults.max_video_tokens orelse 240000;
-            if (config.vision_min_image_tokens > config.vision_max_image_tokens) return error.InvalidGlmVisionConfig;
-        }
     }
 
     return config;
@@ -377,7 +370,7 @@ pub fn yarnOverrideDoc(allocator: std.mem.Allocator, content: []const u8, factor
     const root = try cfgObject(try std.json.parseFromSliceLeaky(std.json.Value, arena.allocator(), content, .{}));
     const nested = if (root.get("text_config")) |tc| tc == .object else false;
     const cfg = if (nested) root.get("text_config").?.object else root;
-    const native = model_discovery.ropeFacts(cfg).native;
+    const native = rope_facts.ropeFacts(cfg).native;
     if (native == 0) return error.YarnNativeWindowUnknown;
     if (factor == 0) return error.InvalidRopeScalingFactor;
     const body = if (factor == 1)
@@ -678,7 +671,7 @@ pub fn parseConfigFromJsonFor(allocator: std.mem.Allocator, content: []const u8,
         try arch_config.parseFamily(&config, tag, root, cfg_obj);
     } else {
         // Not served: the weight loader refuses it by name (`ArchitectureUnsupported`). A type this build left out keeps its own name.
-        config.model_type = for (registry.registered_model_types) |t| {
+        config.model_type = for (arch_meta.registered_model_types) |t| {
             if (std.mem.eql(u8, t, model_type)) break t;
         } else "unsupported";
     }
@@ -717,9 +710,7 @@ pub fn cfgInt(comptime T: type, v: std.json.Value) !T {
 
 fn admitsArrayRopeTheta(model_type: []const u8) bool {
     const tag = arch_config.ofConfigType(model_type) orelse return false;
-    return switch (tag) {
-        inline else => |t| @hasDecl(registry.Mod(t), "per_layer_rope_theta") and registry.Mod(t).per_layer_rope_theta,
-    };
+    return arch_config.perLayerRopeTheta(tag);
 }
 
 pub fn cfgF32(v: std.json.Value) !f32 {

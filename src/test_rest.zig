@@ -2,7 +2,6 @@
 //! one, named and put back at rest, so the test that leaves it fails by name and the next one starts clean.
 const std = @import("std");
 const mlx = @import("mlx.zig");
-const model = @import("model.zig");
 const handle = @import("arch/handle.zig");
 
 var report: [512]u8 = undefined;
@@ -32,11 +31,6 @@ fn afterEach() callconv(.c) ?[*:0]const u8 {
     if (mlx.errorPending()) {
         var msg: [200]u8 = undefined;
         w.print(" an MLX error latched ({s});", .{mlx.takeError(&msg) orelse ""}) catch {};
-        left = true;
-    }
-    if (model.cooler_off.count() != 0) {
-        w.writeAll(" a Sushi Cooler opt-out flag still given;") catch {};
-        model.cooler_off = .empty;
         left = true;
     }
     if (!left) return null;

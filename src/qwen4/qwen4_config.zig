@@ -647,8 +647,9 @@ test "qwen4 streaming resident byte estimate excludes experts PLE and vision" {
     var path_buf: [std.fs.max_path_bytes]u8 = undefined;
     const path_len = try tmp.dir.realPath(io, &path_buf);
     const split = try streamingResidentSplit(io, t.allocator, path_buf[0..path_len], &.{ .expert_layout = .bf16_fused });
-    try t.expectEqual(@as(u64, 6), split.trunk);
-    try t.expectEqual(@as(u64, 12), split.mtp);
+    // Cooler page-rounds each resident tensor to 16 KiB (`expert_io.pageRoundUp`): 1 trunk tensor, 1 MTP tensor.
+    try t.expectEqual(@as(u64, 16_384), split.trunk);
+    try t.expectEqual(@as(u64, 16_384), split.mtp);
 }
 
 test "parseConfigFromJson: qwen4_exp with vision_config reads the Qwen3-VL tower, M-RoPE and vision token ids" {
@@ -1278,15 +1279,17 @@ test "qwen4 resident BF16 loader remaps keys, splits trunk+MTP experts, folds no
     const split_no_mtp_vis = try model_weights.residentWeightBytes(io, a, model_dir, false, false, false);
     try t.expectEqual(@as(u64, 62), split_no_mtp_vis.trunk);
     try t.expectEqual(@as(u64, 0), split_no_mtp_vis.mtp);
+    // `residentLoadBytes` bills Cooler's page-rounded allocations (16 KiB per tensor):
+    // 6 trunk tensors = 98_304 B, +1 vision tensor = 114_688 B, +3 MTP tensors = 163_840 B (PLE excluded).
     const load_bill_no_mtp = (try qwen4_load.residentLoadBytes(io, a, model_dir, &cfg, true, false)) orelse return error.TestUnexpectedResult;
-    try t.expectEqual(@as(u64, 66), load_bill_no_mtp); // 62 trunk + 4 vision (0 PLE)
+    try t.expectEqual(@as(u64, 7 * 16_384), load_bill_no_mtp);
     const load_bill_text = (try qwen4_load.residentLoadBytes(io, a, model_dir, &cfg, false, false)) orelse return error.TestUnexpectedResult;
-    try t.expectEqual(@as(u64, 62), load_bill_text); // 62 trunk only (0 PLE, 0 vision)
+    try t.expectEqual(@as(u64, 6 * 16_384), load_bill_text);
     var tiny_cfg = cfg;
     tiny_cfg.vocab_size = 1;
     tiny_cfg.hidden_size = 2;
     const load_bill_mtp = (try qwen4_load.residentLoadBytes(io, a, model_dir, &tiny_cfg, true, true)) orelse return error.TestUnexpectedResult;
-    try t.expectEqual(@as(u64, 80), load_bill_mtp); // 62 trunk + 14 mtp + 4 vision (0 PLE)
+    try t.expectEqual(@as(u64, 10 * 16_384), load_bill_mtp);
 
     // 4. Already-converted pack (`language_model.model.*`) must NOT trigger native BF16 delta-norm fold.
     var conv_tmp = t.tmpDir(.{ .iterate = true });

@@ -6,6 +6,7 @@ const model_parse = @import("../model_parse.zig");
 const model_weights = @import("../model_weights.zig");
 const trunk_mod = @import("../trunk.zig");
 const qwen4_hc = @import("qwen4_hc.zig");
+const qwen4_state = @import("qwen4_state.zig");
 const Trunk = trunk_mod.Trunk;
 const HcWeights = trunk_mod.HcWeights;
 const testing = std.testing;
@@ -43,7 +44,7 @@ test "qwen4 hyper-connection gate: the fused kernels' decision on every read of 
     model_weights.resolveWeightPrefix(&config, &weights);
     var xfm = try Trunk.init(io, a, config, &weights);
     defer xfm.deinit();
-    const q4 = &xfm.arch_state.qwen4;
+    const q4 = qwen4_state.ofConst(&xfm);
     var got: Decisions = .{};
     for (xfm.moe_layers.?) |*lw| {
         if (lw.hc_attn) |*w| note(&got, &xfm, w);

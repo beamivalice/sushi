@@ -17,7 +17,7 @@ const sampler = @import("sampler.zig");
 const Tokenizer = @import("text/tokenizer.zig").Tokenizer;
 const trunk_mod = @import("trunk.zig");
 const Trunk = trunk_mod.Trunk;
-const bills = @import("billing/root.zig");
+const bills = @import("billing/warm.zig");
 const bills_policy = @import("billing/policy.zig");
 const bills_ledger = @import("billing/ledger_plan.zig");
 const bills_machine = @import("billing/machine.zig");
@@ -50,7 +50,7 @@ const penalized = [_]sampler.SamplingParams{
 /// The interleave width of a load whose chunk is `chunk` (`bills.fixInterleaveChunk`), from the arch's fact: the
 /// trunk's copy of the config is not the one the load's chunk was fixed on.
 fn besideChunk(c: *const @import("model.zig").ModelConfig, chunk: u32) u32 {
-    return @import("sched_policy.zig").interleaveChunkAt(@import("arch/config.zig").interleaveChunk(c), @import("cooler_side.zig").onEngine(c), chunk);
+    return @import("sched_policy.zig").interleaveChunkAt(@import("arch/config.zig").interleaveChunk(c), true, chunk);
 }
 
 /// The interleave-width chunk the last served warm ran, in a test process.
@@ -101,9 +101,9 @@ pub fn warmMarker(scope: [16]u8, c: *const @import("model.zig").ModelConfig, dra
     d.addInt("drafter", if (drafter) |h| @as(u64, @backingInt(h.kind())) + 1 else 0);
     d.addInt("verify drafts", mtp_policy.mtpVerifyDraftsMax(c));
     if (drafter != null) {
-        const depth = @import("mtp_depth_bounds.zig").active;
-        d.addInt("mtp lookup off", @intFromBool(generate.mtp_lookup_disabled));
-        d.addInt("mtp context ceiling", generate.max_mtp_ctx);
+        const depth = @import("mtp_depth_bounds.zig").shared().active;
+        d.addInt("mtp lookup off", @intFromBool(generate.shared().mtp_lookup_disabled));
+        d.addInt("mtp context ceiling", generate.shared().max_mtp_ctx);
         d.addInt("mtp min depth", depth.min);
         d.addInt("mtp max depth", depth.max);
     }
@@ -209,7 +209,7 @@ const StageTracker = struct {
     }
 };
 
-/// `drafter`: the load's drafter, if it drafts; a block drafter (DSpark, DFly2) drafts in its own rounds, as the scheduler arms it. The warm
+/// `drafter`: the load's drafter, if it drafts; a block drafter (DSpark) drafts in its own rounds, as the scheduler arms it. The warm
 /// ends by recording its marker; a load whose manifest holds that marker skips the requests, and still refuses by name a
 /// load no chunk fits.
 pub fn warmServed(io: std.Io, a: std.mem.Allocator, xfm: *Trunk, drafter: ?generate.MtpHeadRef) !void {
@@ -297,8 +297,8 @@ pub fn warmServed(io: std.Io, a: std.mem.Allocator, xfm: *Trunk, drafter: ?gener
         // The long request's rounds take every plan in turn: the planner opens a shape from the costs it measures, which
         // a warm cannot count on reaching.
         var plans: [64]spec_types.MtpRoundPlan = undefined;
-        if (spec.drafter != null) mtp_policy.warm_plans = mtp_policy.everyPlan(&plans, mtp_policy.mtpVerifyDraftsMax(c));
-        defer mtp_policy.warm_plans = &.{};
+        if (spec.drafter != null) mtp_policy.shared().warm_plans = mtp_policy.everyPlan(&plans, mtp_policy.mtpVerifyDraftsMax(c));
+        defer mtp_policy.shared().warm_plans = &.{};
         // The widest chunk's request, measured against its bill: a pack whose forwards ask more than the bill says, or
         // that the pool refuses, is refused here by name, not deep in a kernel on a served request. What the pool keeps
         // free up to its cap is not a bill's. The bill lends no decoder pool: the warm's chunk fits the headroom
@@ -349,9 +349,9 @@ pub fn warmServed(io: std.Io, a: std.mem.Allocator, xfm: *Trunk, drafter: ?gener
     // two passes, which no other warm request reaches. Prompt lookup is off for it: a model that continues the repeated
     // span drafts by lookup alone, and the head's own chains past the budget then never run.
     if (!dry_covered and c.indexer_budget > narrow_max) {
-        const lookup_was = generate.mtp_lookup_disabled;
-        generate.mtp_lookup_disabled = true;
-        defer generate.mtp_lookup_disabled = lookup_was;
+        const lookup_was = generate.shared().mtp_lookup_disabled;
+        generate.shared().mtp_lookup_disabled = true;
+        defer generate.shared().mtp_lookup_disabled = lookup_was;
         try request(io, a, xfm, ids[0 .. c.indexer_budget - 8], spec, .{ .temperature = 0 }, 48, 0);
         stages.record("indexer");
     }
@@ -429,7 +429,7 @@ pub fn imageRequest(io: std.Io, a: std.mem.Allocator, xfm: *Trunk, drafter: ?gen
     try xfm.resetCache();
     var ctx = xfm.defaultCtx();
     ctx.vision_embeddings = ve;
-    arch_state.setMrope(&ctx.arch_ctx, pos, len, 0);
+    arch_state.setMrope(&xfm.config, &ctx.arch_ctx, pos, len, 0);
     var tok = Tokenizer.initEmpty(a);
     defer tok.deinit();
     var gen = try prefill_job.initWithOptions(io, a, xfm, &tok, ids, n, sampling, &.{}, .{
@@ -478,10 +478,21 @@ pub fn joinedRounds(io: std.Io, a: std.mem.Allocator, xfm: *Trunk, drafter: gene
 /// Concurrent requests decoded as rows of one forward at every row count the load joins, with and without the hidden
 /// rows a drafter's plain tick keeps, each tick's rows sampled greedy and sampled (`scheduler.runBatchedDecodeTick`).
 /// An arch whose rows need a request's own state from the scheduler warms them itself.
+fn vtCoolerRows(config: *const @import("model.zig").ModelConfig) usize {
+    const vt = @import("arch/vtable.zig").ofModelType(config.model_type) orelse return 1;
+    const f = vt.sched.cooler_rows orelse return 1;
+    return f(config).rows;
+}
+
+fn vtHasRowsForward(xfm: *const Trunk) bool {
+    const vt = @import("arch/vtable.zig").ofModelType(xfm.config.model_type) orelse return false;
+    return vt.sched.has_rows_forward;
+}
+
 pub fn joinedRows(io: std.Io, a: std.mem.Allocator, xfm: *Trunk, ids: []const u32) !void {
-    const arch_sched = @import("arch/sched.zig");
-    const most = @min(arch_sched.coolerRows(&xfm.config).rows, trunk_mod.MAX_BATCH_ROWS);
-    if (most < 2 or !arch_sched.hasRowsForward(xfm)) return;
+    const vt = @import("arch/vtable.zig").ofModelType(xfm.config.model_type) orelse return;
+    const most = @min(vtCoolerRows(&xfm.config), trunk_mod.MAX_BATCH_ROWS);
+    if (most < 2 or !vt.sched.has_rows_forward) return;
     var tok = Tokenizer.initEmpty(a);
     defer tok.deinit();
     var slots: [trunk_mod.MAX_BATCH_ROWS]*Trunk.SpecWarmSlot = undefined;
@@ -510,13 +521,15 @@ pub fn joinedRows(io: std.Io, a: std.mem.Allocator, xfm: *Trunk, ids: []const u3
             ctxs[i] = &g.ctx;
             offsets[i] = @intCast(g.ctx.moe_seq_offset.*);
         }
-        const arm = arch_sched.batchArm(xfm, ctxs[0..n]) orelse return error.WarmRowsNotReady;
+        const batch_arm_fn = vt.sched.batch_arm orelse return error.WarmRowsNotReady;
+        const rows_fwd_fn = vt.sched.rows_forward orelse return error.NoBatchedKernel;
+        const arm = batch_arm_fn(xfm, ctxs[0..n]) orelse return error.WarmRowsNotReady;
         var hidden: ?[]mlx.mlx_array = null;
         defer if (hidden) |rows| {
             for (rows) |r| _ = mlx.mlx_array_free(r);
             xfm.allocator.free(rows);
         };
-        const out = try arch_sched.rowsForward(xfm, toks[0..n], ctxs[0..n], offsets[0..n], arm, if (capture) &hidden else null);
+        const out = try rows_fwd_fn(xfm, toks[0..n], ctxs[0..n], offsets[0..n], arm, if (capture) &hidden else null).unwrap();
         defer {
             for (out) |o| _ = mlx.mlx_array_free(o);
             xfm.allocator.free(out);
@@ -614,11 +627,8 @@ fn narrowAfterOn(xfm: *Trunk, ids: []const u32) !void {
 
 /// Dry-discovers Metal pipelines for architectures providing `warmDryPipelines`; returns false otherwise.
 fn archWarmDryPipelines(xfm: *Trunk, chunk: u32, beside: u32) !bool {
-    const registry = @import("arch/registry.zig");
-    switch (registry.handleOf(xfm)) {
-        inline else => |m, t| if (comptime registry.Mod(t).runtime_traits.warm_dry_pipelines) |f| return f(m, chunk, beside),
-    }
-    return false;
+    const f = @import("arch/vtable.zig").get(xfm.arch).runtime.warm_dry_pipelines orelse return false;
+    return f(xfm, chunk, beside).unwrap();
 }
 
 /// Output logit dtypes emitted by `xfm`'s architecture forward path, preserving sample-arena sizing contracts.
@@ -814,7 +824,6 @@ fn warmGlueVerdict(xfm: *Trunk, s: mlx.mlx_stream, logits_r: mlx.mlx_array, row_
 /// logits in the architecture's native output dtype(s) instead of running full multi-step text requests.
 pub fn warmSamplerPipelines(a: std.mem.Allocator, xfm: *Trunk, spec: Spec) !void {
     const seen_penalty = @import("seen_penalty.zig");
-    const arch_sched = @import("arch/sched.zig");
     const sampler_draw = @import("sampler_draw.zig");
     const s = xfm.outStream();
     const vocab = xfm.config.vocab_size;
@@ -903,12 +912,12 @@ pub fn warmSamplerPipelines(a: std.mem.Allocator, xfm: *Trunk, spec: Spec) !void
             try warmSampleSeq2(a, s, logits_2, sp, &seen_ids);
         }
 
-        if (arch_sched.hasRowsForward(xfm)) {
+        if (vtHasRowsForward(xfm)) {
             const wp = mlx.engine.widePhase();
             defer wp.end();
             const host = mlx.engine.enter(s);
             defer host.end();
-            const most = @min(arch_sched.coolerRows(&xfm.config).rows, trunk_mod.MAX_BATCH_ROWS);
+            const most = @min(vtCoolerRows(&xfm.config), trunk_mod.MAX_BATCH_ROWS);
             const conc_lim = @min(@as(usize, xfm.config.max_concurrent), trunk_mod.MAX_BATCH_ROWS);
             const row_lim: usize = if (warmJoinedNeeded(&xfm.config)) @max(@max(most, conc_lim), 2) else 2;
             var row_logits: [trunk_mod.MAX_BATCH_ROWS]mlx.mlx_array = undefined;
@@ -1077,10 +1086,7 @@ pub fn warmSamplerPipelines(a: std.mem.Allocator, xfm: *Trunk, spec: Spec) !void
 /// What a prompt restored from the prefix cache past a sparse indexer's budget reads that no cold chunk does (the
 /// cached keys in their stored form), made over the keys `narrowAfterOn` left in the cache, by the arch that has it.
 fn archWarmPackedGather(xfm: *Trunk) !void {
-    const registry = @import("arch/registry.zig");
-    switch (registry.handleOf(xfm)) {
-        inline else => |_, t| if (comptime registry.Mod(t).runtime_traits.warm_packed_gather) |f| try f(xfm),
-    }
+    if (@import("arch/vtable.zig").get(xfm.arch).runtime.warm_packed_gather) |f| try f(xfm).unwrap();
 }
 
 const Spec = struct {
@@ -1150,15 +1156,12 @@ test "cooler warm: stage tracker computes per-stage deltas and formats concise s
 
 test "cooler warm: arch_cooler.warmLogitsDtypes returns exact model logit dtypes per architecture" {
     const t = std.testing;
-    const registry = @import("arch/registry.zig");
+    const registry = @import("arch/meta.zig");
     const arch_cooler = @import("arch/handle.zig");
     const cases = [_]struct { model_type: []const u8, dtypes: []const mlx.mlx_dtype }{
-        .{ .model_type = "hy_v4_flash", .dtypes = &.{.float32} },
         .{ .model_type = "deepseek_v41", .dtypes = &.{.float32} },
         .{ .model_type = "step5_vl", .dtypes = &.{.float32} },
         .{ .model_type = "qwen4_exp", .dtypes = &.{.bfloat16} },
-        .{ .model_type = "mimo_v2", .dtypes = &.{ .float32, .bfloat16 } },
-        .{ .model_type = "glm5_next", .dtypes = &.{ .float32, .bfloat16 } },
     };
     for (cases) |c| {
         if (registry.ofModelType(c.model_type)) |tag| {
@@ -1170,10 +1173,10 @@ test "cooler warm: arch_cooler.warmLogitsDtypes returns exact model logit dtypes
     }
 }
 
-test "cooler warm: archWarmDryPipelines returns false on non-hy4 trunks" {
+test "cooler warm: archWarmDryPipelines returns false on trunks without dry warm hook" {
     const t = std.testing;
-    const registry = @import("arch/registry.zig");
-    for ([_][]const u8{ "qwen4_exp", "deepseek_v41", "mimo_v2", "glm5_next", "step5_vl" }) |model_type| {
+    const registry = @import("arch/meta.zig");
+    for ([_][]const u8{ "qwen4_exp", "deepseek_v41", "step5_vl", "mistral5" }) |model_type| {
         if (registry.ofModelType(model_type)) |tag| {
             var xfm = @import("test_support.zig").testTrunk(model_type);
             xfm.arch = tag;
@@ -1184,12 +1187,12 @@ test "cooler warm: archWarmDryPipelines returns false on non-hy4 trunks" {
 
 test "cooler warm: warmSamplerPipelines and warmGlueVerdict exercise greedy, filtered, penalized, grammar, and 9-row verdict paths cleanly on CPU, MLX GPU, and engine streams" {
     const t = std.testing;
-    const registry = @import("arch/registry.zig");
+    const registry = @import("arch/meta.zig");
     const sampler_draw = @import("sampler_draw.zig");
     const seen_penalty = @import("seen_penalty.zig");
-    const tag = registry.ofModelType("hy_v4_flash") orelse return;
+    const tag = registry.ofModelType("deepseek_v41") orelse return;
     const q_tag = registry.ofModelType("qwen4_exp") orelse return;
-    const cpu = mlx.mlx_default_cpu_stream_new();
+    const cpu = mlx.engine.stream();
     defer _ = mlx.mlx_stream_free(cpu);
 
     var mask_host: [64]bool = @splat(false);
@@ -1197,7 +1200,7 @@ test "cooler warm: warmSamplerPipelines and warmGlueVerdict exercise greedy, fil
     const mask_arr = try mlx.newData(&mask_host, &.{64}, .bool_);
     defer _ = mlx.mlx_array_free(mask_arr);
 
-    var xfm = @import("test_support.zig").testTrunk("hy_v4_flash");
+    var xfm = @import("test_support.zig").testTrunk("deepseek_v41");
     xfm.arch = tag;
     xfm.allocator = t.allocator;
     xfm.config.vocab_size = 64;
@@ -1213,7 +1216,7 @@ test "cooler warm: warmSamplerPipelines and warmGlueVerdict exercise greedy, fil
     xfm9.s = cpu;
     xfm9.suppress_mask = mask_arr;
     try t.expectEqual(@as(u32, 8), mtp_policy.mtpVerifyDraftsMax(&xfm9.config));
-    const draft9: ?generate.MtpHeadRef = if (comptime generate.MtpHeadRef.has("qwen4")) generate.MtpHeadRef.of("qwen4", &xfm9) else null;
+    const draft9: ?generate.MtpHeadRef = if (comptime generate.MtpHeadRef.has("qwen4")) generate.MtpHeadRef.ofName("qwen4", &xfm9) else null;
     if (draft9 != null) try warmSamplerPipelines(t.allocator, &xfm9, .{ .drafter = draft9, .drafter_on = false, .chunk = 64 });
 
     try mlx.requireGpu();
@@ -1228,7 +1231,7 @@ test "cooler warm: warmSamplerPipelines and warmGlueVerdict exercise greedy, fil
         sp.draw_root = 1;
     }
 
-    // Non-engine MLX GPU stream (e.g., glm5 / mimo2).
+    // Non-engine MLX GPU stream.
     const gpu = mlx.gpuStream();
     xfm.s = gpu;
     xfm9.s = gpu;
@@ -1250,7 +1253,7 @@ test "cooler warm: warmSamplerPipelines and warmGlueVerdict exercise greedy, fil
         try warmGlueVerdict(&xfm, gpu, logits_r, row_ids, row_ids_i64, committed, 9, &flt, &pens);
     }
 
-    // Engine GPU stream (e.g., hy4flash / dsv41 / qwen4) after settling `sampler_draw`.
+    // Engine GPU stream (e.g., dsv41 / qwen4 / step5) after settling `sampler_draw`.
     const was = mlx.engine.enabled;
     mlx.engine.enabled = true;
     defer @import("test_support.zig").restoreEngine(was);
@@ -1337,10 +1340,10 @@ test "cooler warm: warmMarker ignores expert cache/SSD budgets and gates joined/
 
 test "cooler warm: warmCheckpointStride and warmMarker follow launchCheckpointStride when prefix caches are off" {
     const t = std.testing;
-    const server_state = @import("server_state.zig");
-    const saved_stride = server_state.ssm_checkpoint_stride;
-    defer server_state.ssm_checkpoint_stride = saved_stride;
-    server_state.ssm_checkpoint_stride = 8192;
+    const server_state = @import("runtime_state.zig");
+    const saved_stride = server_state.shared().ssm_checkpoint_stride;
+    defer server_state.shared().ssm_checkpoint_stride = saved_stride;
+    server_state.shared().ssm_checkpoint_stride = 8192;
 
     const kv = trunk_mod.KVQuantConfig.dense;
     const scope: [16]u8 = @splat('9');
@@ -1370,10 +1373,10 @@ test "cooler warm: warmCheckpointStride and warmMarker follow launchCheckpointSt
     const m_off = warmMarker(scope, &base, null, 4096, 4096, 4097, kv, false);
 
     // Changing raw `ssm_checkpoint_stride` while both tiers are off must not move the stride or marker.
-    server_state.ssm_checkpoint_stride = 4096;
+    server_state.shared().ssm_checkpoint_stride = 4096;
     try t.expectEqual(@as(u32, 0), warmCheckpointStride(&base));
     try t.expectEqualSlices(u8, &m_off, &warmMarker(scope, &base, null, 4096, 4096, 4097, kv, false));
-    server_state.ssm_checkpoint_stride = 8192;
+    server_state.shared().ssm_checkpoint_stride = 8192;
 
     // Disk declined with RAM off also resolves to stride 0.
     var declined = base;

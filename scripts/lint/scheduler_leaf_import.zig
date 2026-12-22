@@ -2,7 +2,7 @@
 //! never `@import` `src/scheduler.zig`, `src/server.zig`, scheduler-coupled sibling callers
 //! (`slot_outcome.zig`, `slot_admission.zig`, `static_bill.zig`, `vision_queue.zig`, `mtp_tick.zig`),
 //! speculation round/policy/dispatch modules (`mtp_round.zig`, `mtp_policy.zig`, `drafter_round.zig`,
-//! `dflash_round.zig`, `arch/spec_dispatch.zig`), arch-dispatch/state seams
+//! `arch/spec_dispatch.zig`), arch-dispatch/state seams
 //! (`arch/{sched,arch_state,registry,prefix,serve,load,cooler}.zig`), or concrete architecture
 //! folders (`src/<arch>/...`), directly, via relative paths, or in tests.
 const std = @import("std");
@@ -24,7 +24,6 @@ const forbidden_files = [_][]const u8{
     "src/mtp_round.zig",
     "src/mtp_policy.zig",
     "src/drafter_round.zig",
-    "src/dflash_round.zig",
     "src/arch/spec_dispatch.zig",
     "src/arch/sched.zig",
     "src/arch/arch_state.zig",
@@ -37,9 +36,9 @@ const forbidden_files = [_][]const u8{
 
 /// Runtime submodules of `Scheduler` that own concrete `Slot`/`Scheduler` methods via direct domain imports
 /// (rather than `*For(Deps)` comptime-DI indirection). They still forbid `server.zig`, concrete architecture
-/// folders, `arch/registry.zig`, and direct spec round runners (`mtp_round`, `mtp_policy`, `drafter_round`,
-/// `dflash_round`).
+/// folders, `arch/registry.zig`, and direct spec round runners (`mtp_round`, `mtp_policy`, `drafter_round`).
 const scheduler_runtime_modules = [_][]const u8{
+    "src/scheduler/state.zig",
     "src/scheduler/slot.zig",
     "src/scheduler/decode_tick.zig",
     "src/scheduler/inference_loop.zig",
@@ -53,7 +52,6 @@ const runtime_forbidden_files = [_][]const u8{
     "src/mtp_round.zig",
     "src/mtp_policy.zig",
     "src/drafter_round.zig",
-    "src/dflash_round.zig",
     "src/arch/arch_state.zig",
     "src/arch/registry.zig",
     "src/arch/serve.zig",

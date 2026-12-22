@@ -8,7 +8,7 @@ const model_parse = @import("../model_parse.zig");
 const model_weights = @import("../model_weights.zig");
 const common = @import("../vision_common.zig");
 const arch_media = @import("../arch/media.zig");
-const request_media = @import("../request_media.zig");
+const request_media = @import("../media_types.zig");
 const chat = @import("../chat.zig");
 const core = @import("../tensor/core.zig");
 const plan = @import("../tensor/plan/plan_api.zig");
@@ -87,9 +87,6 @@ fn encodePoolRef(a: std.mem.Allocator, t: *dsv41_vision.Dsv41Vision, pixels: []c
 test "dsv41 encode plan: wide-region encode matches pool bit-for-bit, asks closed pool nothing, and checks canaries" {
     try mlx.requireGpu();
     const a = testing.allocator;
-    const was_enabled = mlx.engine.enabled;
-    mlx.engine.enabled = true;
-    defer mlx.engine.enabled = was_enabled;
 
     const vis: cfg_mod.Vision = .{
         .layers = 2,
@@ -103,8 +100,8 @@ test "dsv41 encode plan: wide-region encode matches pool bit-for-bit, asks close
         .min_pixels = 256,
         .max_wh_ratio = 0,
     };
-    var cfg: model.ModelConfig = .{ .model_type = "deepseek_v41", .cooler = .{ .for_test = true } };
-    cfg.dsv41 = .{ .dim = test_dim, .vision = vis };
+    var cfg: model.ModelConfig = .{ .model_type = "deepseek_v41" };
+    cfg.setOwnConfig(cfg_mod.Config{ .dim = test_dim, .vision = vis });
 
     var w = try makeWeights(vis, test_dim);
     defer w.deinit();
@@ -192,9 +189,6 @@ test "dsv41 encode plan: wide-region encode matches pool bit-for-bit, asks close
 test "dsv41 encode plan: ask past measured wide region is refused with WideFull" {
     try mlx.requireGpu();
     const a = testing.allocator;
-    const was_enabled = mlx.engine.enabled;
-    mlx.engine.enabled = true;
-    defer mlx.engine.enabled = was_enabled;
 
     const vis: cfg_mod.Vision = .{
         .layers = 2,
@@ -208,8 +202,8 @@ test "dsv41 encode plan: ask past measured wide region is refused with WideFull"
         .min_pixels = 256,
         .max_wh_ratio = 0,
     };
-    var cfg: model.ModelConfig = .{ .model_type = "deepseek_v41", .cooler = .{ .for_test = true } };
-    cfg.dsv41 = .{ .dim = test_dim, .vision = vis };
+    var cfg: model.ModelConfig = .{ .model_type = "deepseek_v41" };
+    cfg.setOwnConfig(cfg_mod.Config{ .dim = test_dim, .vision = vis });
 
     var w = try makeWeights(vis, test_dim);
     defer w.deinit();
@@ -247,9 +241,6 @@ test "dsv41 encode plan: ask past measured wide region is refused with WideFull"
 test "dsv41 encode plan: mid-encode failure releases wide-arena tail lease cleanly" {
     try mlx.requireGpu();
     const a = testing.allocator;
-    const was_enabled = mlx.engine.enabled;
-    mlx.engine.enabled = true;
-    defer mlx.engine.enabled = was_enabled;
     const expert_stream = @import("../expert_stream.zig");
 
     const vis: cfg_mod.Vision = .{
@@ -264,8 +255,8 @@ test "dsv41 encode plan: mid-encode failure releases wide-arena tail lease clean
         .min_pixels = 256,
         .max_wh_ratio = 0,
     };
-    var cfg: model.ModelConfig = .{ .model_type = "deepseek_v41", .cooler = .{ .for_test = true } };
-    cfg.dsv41 = .{ .dim = test_dim, .vision = vis };
+    var cfg: model.ModelConfig = .{ .model_type = "deepseek_v41" };
+    cfg.setOwnConfig(cfg_mod.Config{ .dim = test_dim, .vision = vis });
 
     var w = try makeWeights(vis, test_dim);
     defer w.deinit();
@@ -298,7 +289,7 @@ test "dsv41 encode plan: mid-encode failure releases wide-arena tail lease clean
     try testing.expect(!core.arenaLeaseHeld());
 }
 
-test "dsv41 media bill: Cooler returns Media + host input bytes while --ds41-mlx-engine keeps null and skips past-plan refusal" {
+test "dsv41 media bill: Cooler-only dsv41 returns Media + host input bytes and enforces past-plan refusal" {
     const a = testing.allocator;
     var cfg = try model_parse.parseConfigFromJson(a, cfg_mod.release_config);
     defer cfg.deinit(a);
@@ -306,12 +297,7 @@ test "dsv41 media bill: Cooler returns Media + host input bytes while --ds41-mlx
     const rows: usize = 400;
     const input_bytes: u64 = 128 << 10;
 
-    cfg.cooler.for_test = false;
-    try testing.expectEqual(@as(?u64, null), dsv41_media.mediaBill(&cfg, 1000, input_bytes, rows));
-    try testing.expectEqual(@as(?u64, null), arch_media.mediaBill(&cfg, 1000, input_bytes, rows));
-
-    cfg.cooler.for_test = true;
-    const expected = dsv41_encode_plan.mediaBytes(cfg.dsv41.?.dim, rows) + input_bytes;
+    const expected = dsv41_encode_plan.mediaBytes(cfg_mod.ofPtr(&cfg).?.dim, rows) + input_bytes;
     try testing.expectEqual(@as(?u64, expected), dsv41_media.mediaBill(&cfg, 1000, input_bytes, rows));
     try testing.expectEqual(@as(?u64, expected), arch_media.mediaBill(&cfg, 1000, input_bytes, rows));
 
@@ -320,9 +306,6 @@ test "dsv41 media bill: Cooler returns Media + host input bytes while --ds41-mlx
     const images = [_]chat.ImageData{
         .{ .pixels = &.{}, .width = huge_w * 14, .height = 14, .grid_h = 1, .grid_w = huge_w },
     };
-    cfg.cooler.for_test = false;
-    try testing.expect(request_media.pastPlanRefusal(&cfg, &images) == null);
-    cfg.cooler.for_test = true;
     try testing.expect(request_media.pastPlanRefusal(&cfg, &images) != null);
 }
 

@@ -1,8 +1,8 @@
 //! Flash-Next's drafters: the in-checkpoint MTP head (`Head`, `Cache`) behind `arch/drafter.zig`.
 const qwen4_cost_profile = @import("qwen4_cost_profile.zig");
 const std = @import("std");
-const dflash_policy = @import("../dflash_policy.zig");
 const qwen4_mtp = @import("qwen4_mtp.zig");
+const qwen4_state = @import("qwen4_state.zig");
 const mlx = @import("../mlx.zig");
 const trunk_mod = @import("../trunk.zig");
 const mtp_mod = @import("../mtp.zig");
@@ -10,22 +10,8 @@ const spec_kind = @import("../spec_kind.zig");
 const spec_types = @import("../spec_types.zig");
 const Trunk = trunk_mod.Trunk;
 const KVCache = trunk_mod.KVCache;
-/// DFlash2 is opt-in on a Qwen pack that ships a block drafter.
-pub const kinds = [_]spec_types.Kind{ .mtp, .dflash2 };
+pub const kinds = [_]spec_types.Kind{.mtp};
 pub const head_kind: spec_types.Kind = .mtp;
-
-/// Flash-Next verifies a DFlash2 block by rows that cost expert bytes, so the round picks its rows.
-pub const dflash_adaptive_rows = true;
-
-/// Verify forward ms by rows (index = rows, 0 unused) on an M5 Max, Qwen3.8-Flash-Next-SushiTrellisQ-2.75, kv8:
-/// the decode meter's mean over 1K and 8K context, two boots each. Rows past 8 continue at the 2..8 slope.
-pub const dflash_verify_ms = [_]f32{ 0, 17.22, 20.38, 22.37, 25.07, 27.46, 30.78, 34.53, 37.37 };
-/// What a DFlash2 round pays however many rows it verifies: the drafter, head/selector, accept and append.
-pub const dflash_fixed_ms: f32 = 4.0;
-pub const dflash_cost_ladder: dflash_policy.CostLadder = .{
-    .verify_ms = &dflash_verify_ms,
-    .fixed_ms = dflash_fixed_ms,
-};
 
 /// Chains of several requests build in one head forward.
 pub const batches_head_rows = true;
@@ -36,7 +22,7 @@ pub const Head = *Trunk;
 
 /// This arch's head for a loaded model: the in-checkpoint head, when MTP is on and the pack ships one.
 pub fn headOf(xfm: *Trunk, mtp_enabled: bool, _: ?*anyopaque) ?Head {
-    return if (mtp_enabled and xfm.arch_state.qwen4.mtp != null) xfm else null;
+    return if (mtp_enabled and qwen4_state.ofConst(xfm).mtp != null) xfm else null;
 }
 
 const qwen4_mtp_batch = @import("qwen4_mtp_batch.zig");
@@ -80,14 +66,14 @@ pub const Cache = struct {
 
     pub fn step(self: *const Cache) usize {
         self.activate();
-        return self.t.arch_state.qwen4.mtp.?.seq_offset;
+        return qwen4_state.ofConst(self.t).mtp.?.seq_offset;
     }
 
     /// The KVCache the prefix cache snapshots; the head's state is not KV-only, so a caller must also carry `head()`.
     /// Null when head persistence is off.
     pub fn kv(self: *const Cache) ?*KVCache {
         self.activate();
-        return if (persistEnabled()) &self.t.arch_state.qwen4.mtp.?.cache else null;
+        return if (persistEnabled()) &qwen4_state.of(self.t).mtp.?.cache else null;
     }
 
     /// The Trunk owning the head; null whenever `kv()` is null.
@@ -99,13 +85,14 @@ pub const Cache = struct {
     /// The head's KV and QSA history at the request's reserved rows, billed as `bills.mtpHeadKvBytesPerToken` per reserved token.
     pub fn reserve(self: *const Cache, hold: trunk_mod.Hold, s: mlx.mlx_stream) !void {
         self.activate();
-        const m = &self.t.arch_state.qwen4.mtp.?;
+        const qs = qwen4_state.of(self.t);
+        const m = &qs.mtp.?;
         const local_win = localHistoryWindow(self.t, self.t);
         const eff_hold: trunk_mod.Hold = if (local_win) |win| .{
             .reserve = @min(hold.reserve, win.max_tokens),
             .end = @min(hold.end, win.max_tokens),
         } else hold;
-        if (self.t.arch_state.qwen4.plans != null) {
+        if (qs.plans != null) {
             var live = qwen4_mtp.qwen4MtpLiveModule(m);
             try @import("qwen4_store.zig").reserveMtpLive(self.t, &live, @intCast(@max(eff_hold.reserve, eff_hold.end)));
             return;
@@ -115,7 +102,7 @@ pub const Cache = struct {
             kv_cache.reserve(@intCast(eff_hold.reserve));
             kv_cache.bound(@intCast(eff_hold.end));
             try kv_cache.growToReservation(s);
-        } else if (self.t.arch_state.qwen4.kv_offload != null and self.t.config.indexer_budget > 0) {
+        } else if (qs.kv_offload != null and self.t.config.indexer_budget > 0) {
             const cap: usize = @min(@as(usize, @intCast(@max(eff_hold.reserve, eff_hold.end))), @as(usize, self.t.config.indexer_budget) + @as(usize, @max(self.t.config.indexer_compress_ratio, 1)));
             kv_cache.reserve(cap);
             kv_cache.bound(cap);
@@ -137,7 +124,7 @@ pub const Cache = struct {
     /// trunk while the head's `seq_offset` stays put. `off0` is the round's first head row.
     pub fn positionDrift(self: *const Cache, off0: usize) i64 {
         self.activate();
-        const m = &(self.t.arch_state.qwen4.mtp orelse return 0);
+        const m = &(qwen4_state.ofConst(self.t).mtp orelse return 0);
         return spec_types.headPositionDrift(@intCast(m.pos_base), m.seq_offset, @intCast(off0 + 1));
     }
 
@@ -158,7 +145,7 @@ pub const Cache = struct {
     /// the chunk.
     pub fn appendEvalArrays(self: *const Cache, vec: mlx.mlx_vector_array) void {
         self.activate();
-        const m = &self.t.arch_state.qwen4.mtp.?;
+        const m = &qwen4_state.of(self.t).mtp.?;
         m.cache.appendEvalArrays(vec);
         @import("../ssm_cache.zig").appendEvalArrays(vec, &m.entry);
     }
@@ -218,8 +205,8 @@ pub fn appendHistory(t: Head, _: *Trunk, cache: *Cache, token_ids: []const u32, 
     const plan_mod = @import("qwen4_plan_exec.zig");
     const store_mod = @import("qwen4_store.zig");
     cache.activate();
-    if (t.arch_state.qwen4.plans != null and @import("../tensor/plan/plan_api.zig").session.mode == .off) {
-        if (t.arch_state.qwen4.mtp) |*m| {
+    if (qwen4_state.ofConst(t).plans != null and @import("../tensor/plan/plan_api.zig").current().mode == .off) {
+        if (qwen4_state.of(t).mtp) |*m| {
             var live = qwen4_mtp.qwen4MtpLiveModule(m);
             try store_mod.reserveMtpLive(t, &live, @max(live.cache.end_tokens, live.seq_offset.* + token_ids.len));
         }
@@ -262,14 +249,14 @@ pub fn costSurface(t: Head, _: *const Trunk, kv: trunk_mod.KVQuantConfig) spec_k
 }
 
 pub fn evSeed(t: Head) ?spec_types.EvSeed {
-    const m = if (t.arch_state.qwen4.mtp) |*m| m else return null;
+    const m = if (qwen4_state.ofConst(t).mtp) |*m| m else return null;
     const a = m.ev_seed_accept orelse return null;
     return .{ .accept = a, .m_lo = m.ev_seed_m_lo };
 }
 
 /// A model served with `--no-mtp` has no head to seed.
 pub fn setEvSeed(t: Head, accept: [mtp_mod.MAX_DEPTH]f32, m_lo: u32) void {
-    if (t.arch_state.qwen4.mtp) |*m| {
+    if (qwen4_state.of(t).mtp) |*m| {
         m.ev_seed_accept = accept;
         m.ev_seed_m_lo = m_lo;
     }
@@ -280,7 +267,7 @@ pub fn setEvSeed(t: Head, accept: [mtp_mod.MAX_DEPTH]f32, m_lo: u32) void {
 /// trailing half-budget during prefill so decode starts warm while leaving half the window before
 /// the first reset. All-RAM loads keep full-prompt MTP history unchanged.
 pub fn localHistoryWindow(_: Head, target: *const Trunk) ?spec_types.LocalHistoryWindow {
-    const rt = target.arch_state.qwen4.kv_offload orelse return null;
+    const rt = qwen4_state.ofConst(target).kv_offload orelse return null;
     if (rt.mtp_layer_ord != null) return null;
     const budget: usize = if (target.config.indexer_budget > 0) @intCast(target.config.indexer_budget) else 2048;
     return .{ .prompt_prime = budget / 2, .max_tokens = budget };
@@ -293,18 +280,6 @@ test "MTP head persistence kill switch: only a literal 0 turns it off" {
     try std.testing.expect(!persistFromEnv("0"));
 }
 
-test "qwen4 DFlash2 cost ladder pins measured verify curve and break-even drafts" {
-    const c = dflash_cost_ladder.costs();
-    try std.testing.expectEqual(@as(f32, 1), c[1]);
-    try std.testing.expectApproxEqAbs(@as(f32, 1.15), c[2], 0.01);
-    try std.testing.expectApproxEqAbs(@as(f32, 1.37), c[4], 0.01);
-    try std.testing.expectApproxEqAbs(@as(f32, 1.95), c[8], 0.01);
-    try std.testing.expectApproxEqAbs(@as(f32, 0.42), dflash_cost_ladder.breakEvenDrafts(2), 0.01);
-    try std.testing.expectApproxEqAbs(@as(f32, 0.69), dflash_cost_ladder.breakEvenDrafts(4), 0.01);
-    try std.testing.expectApproxEqAbs(@as(f32, 1.40), dflash_cost_ladder.breakEvenDrafts(8), 0.01);
-    try std.testing.expectEqual(@as(u32, 3), dflash_policy.chooseRows(&[_]f32{ 0.4, 0.4, 0.4 }, &c).rows);
-}
-
 test "qwen4_drafter: localHistoryWindow engages only under trunk-only SSD KV offload (qwen4_moe + qwen4_exp)" {
     const qwen4_offload = @import("qwen4_offload.zig");
     var rt_local: qwen4_offload.Runtime = undefined;
@@ -315,19 +290,19 @@ test "qwen4_drafter: localHistoryWindow engages only under trunk-only SSD KV off
     for ([_][]const u8{ "qwen4_moe", "qwen4_exp" }) |mt| {
         var xfm: Trunk = undefined;
         xfm.config = .{ .model_type = mt, .indexer_budget = 2048 };
-        xfm.arch_state = .{ .qwen4 = .{} };
+        xfm.arch_state = .{};
 
         // RAM-resident serving keeps full-prompt MTP history.
         try std.testing.expectEqual(@as(?spec_types.LocalHistoryWindow, null), localHistoryWindow(&xfm, &xfm));
 
         // Trunk-only offload enables local-window MTP bounded to `indexer_budget`.
-        xfm.arch_state.qwen4.kv_offload = &rt_local;
+        qwen4_state.of(&xfm).kv_offload = &rt_local;
         const win = localHistoryWindow(&xfm, &xfm).?;
         try std.testing.expectEqual(@as(usize, 1024), win.prompt_prime);
         try std.testing.expectEqual(@as(usize, 2048), win.max_tokens);
 
         // Explicit MTP-offloaded runtime (unit test fixture) leaves full history active.
-        xfm.arch_state.qwen4.kv_offload = &rt_mtp_off;
+        qwen4_state.of(&xfm).kv_offload = &rt_mtp_off;
         try std.testing.expectEqual(@as(?spec_types.LocalHistoryWindow, null), localHistoryWindow(&xfm, &xfm));
     }
 }

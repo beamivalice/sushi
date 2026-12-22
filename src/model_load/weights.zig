@@ -1,4 +1,4 @@
-//! Weight, trunk, vision tower, DFlash assistant, round-cost table, and runtime setup loading
+//! Weight, trunk, vision tower, round-cost table, and runtime setup loading
 //! primitives shared by serving, offline single-prompt, KLD scoring, and Cooler contract tests.
 const std = @import("std");
 const settings = @import("settings.zig");
@@ -8,12 +8,11 @@ const model_mod = @import("../model.zig");
 const model_weights = @import("../model_weights.zig");
 const tokenizer_mod = @import("../text/tokenizer.zig");
 const chat_mod = @import("../chat.zig");
-const vision_mod = @import("../vision.zig");
-const dflash_mod = @import("../dflash.zig");
+const vision_mod = @import("../media_types.zig");
 const round_cost_mod = @import("../round_cost.zig");
 const chip_mod = @import("../chip.zig");
 const sampler = @import("../sampler.zig");
-const server_state = @import("../server_state.zig");
+const server_state = @import("../runtime_state.zig");
 const setting_source = @import("../setting_source.zig");
 const segment_cache_mod = @import("../text/segment_cache.zig");
 const prompt_tok_cache_mod = @import("../text/prompt_tok_cache.zig");
@@ -28,9 +27,6 @@ const load_clock = @import("../load_clock.zig");
 const log = @import("../log.zig");
 const arch_config = @import("../arch/config.zig");
 const arch_state = @import("../arch/handle.zig");
-const arch_load = @import("../arch/handle.zig");
-const arch_packs = @import("../arch/config.zig");
-const drafter_mod = @import("../arch/drafter.zig");
 const expectError = @import("../test_expect.zig").expectError;
 
 const ModelConfig = model_mod.ModelConfig;
@@ -39,7 +35,6 @@ const Trunk = trunk.Trunk;
 const Tokenizer = tokenizer_mod.Tokenizer;
 const ChatConfig = chat_mod.ChatConfig;
 const VisionEncoder = vision_mod.VisionEncoder;
-const DflashModel = dflash_mod.DflashModel;
 const CheckpointCatalog = catalog_mod.CheckpointCatalog;
 const testing = std.testing;
 
@@ -60,19 +55,8 @@ pub fn publishEngine(xfm: *Trunk, config: *ModelConfig) void {
     engine.publishBorrowable();
 }
 
-/// JIT-compiles the activation kernels, bound to this thread's MLX stream. Skipped when there's no GPU backend
-/// (iOS Simulator's CPU-only MLX): mlx_compile is Metal kernel fusion and asks for a GPU stream that doesn't exist;
-/// the runtime falls back to the uncompiled paths when compiled_* stays null. A Cooler load compiles none: an MLX
-/// closure would run its forwards' chains off the engine of our own, which runs each chain op by op instead.
-pub fn compileClosures(xfm: *Trunk, set: arch_state.CompileSet) void {
-    if (mlx.noGpuBackend() or mlx.engine.isStream(xfm.s)) return;
-    if (xfm.config.hidden_act == .gelu_approx) {
-        xfm.compileGelu();
-        xfm.compileGeglu();
-    }
-    if (xfm.moe_layers != null) xfm.compileMoeRouting();
-    arch_state.compile(xfm, set);
-}
+/// No-op on Sushi Cooler: Cooler runs fused Metal kernels directly rather than compiling MLX closures.
+pub fn compileClosures(_: *Trunk, _: arch_state.CompileSet) void {}
 
 /// `Trunk.init` for a caller that bills from its own copy of the config: the copy takes what the load decided.
 pub fn initTrunk(io: std.Io, allocator: std.mem.Allocator, config: *ModelConfig, weights: *Weights) !Trunk {
@@ -275,14 +259,14 @@ pub fn applyRuntimeSetup(args: RuntimeSetupArgs) !void {
     if (args.kv_quant.scheme != .off or args.xfm.cache.config.scheme != args.kv_quant.scheme) {
         try args.xfm.cache.reinit(args.config.num_hidden_layers, args.kv_quant);
     }
-    if (args.mtp_head_kv_quant) |flag| Trunk.mtp_head_kv_quant_flag = flag;
+    if (args.mtp_head_kv_quant) |flag| Trunk.mtpHeadKvQuantFlag().* = flag;
     if (args.profile.appliesHeadKvQuant()) {
         try arch_state.applyHeadKvQuant(args.xfm, args.kv_quant);
     }
     if (args.profile.appliesWiredPolicy()) {
         switch (args.profile) {
             .serve => {
-                // Set MLX's wired limit before vision/DFlash/warmups; `doLoadOnInferenceThread` runs
+                // Set MLX's wired limit before vision/drafter/warmups; `doLoadOnInferenceThread` runs
                 // `settleWiredPin()` + `logWiredPolicy()` after `sealLedger` once every slab and arena is live.
                 const wired_t0 = load_clock.now();
                 _ = mlx.applyWiredPolicy();
@@ -355,69 +339,6 @@ pub fn restoreRoundCostTable(
     }
 }
 
-/// Loads and binds an optional DFlash2 assistant sidecar, updating `drafter_block_size` when bound.
-pub fn loadAndBindDflash(
-    io: std.Io,
-    allocator: std.mem.Allocator,
-    config: *const ModelConfig,
-    xfm: *Trunk,
-    drafter_dir: []const u8,
-    kv_quant_config: trunk.KVQuantConfig,
-    tok: *Tokenizer,
-    drafter_block_size: *u32,
-) !?*DflashModel {
-    drafter_block_size.* = 0;
-    if (drafter_dir.len == 0) return null;
-    if (!dflash_mod.probeIsDflash(io, allocator, drafter_dir)) {
-        log.err("Drafter at {s} is not a DFlash assistant (its config lacks block_size, mask_token_id and target_layer_ids)\n", .{drafter_dir});
-        return error.UnsupportedDrafter;
-    }
-    if (!drafter_mod.supportsDflash(xfm)) {
-        log.err("DFlash assistant at {s} refused: {s} models have no DFlash2 drafter\n", .{ drafter_dir, config.model_type });
-        return error.DrafterUnsupported;
-    }
-    const d = try allocator.create(DflashModel);
-    d.* = arch_load.loadDflash(io, allocator, xfm, drafter_dir) catch |err| {
-        allocator.destroy(d);
-        log.err("Failed to load DFlash assistant at {s}: {s}\n", .{ drafter_dir, @errorName(err) });
-        return err;
-    };
-    errdefer {
-        d.deinit();
-        allocator.destroy(d);
-    }
-    const bound = arch_load.bindDflash(allocator, xfm, d, kv_quant_config, tok) catch |err| {
-        log.err("DFlash assistant at {s} is incompatible with target: {s}\n", .{ drafter_dir, @errorName(err) });
-        return err;
-    };
-    if (!bound) {
-        log.err("--drafter: a DFlash2 assistant serves {s} only\n", .{arch_packs.dflash_targets_and});
-        return error.DflashTargetMismatch;
-    }
-    const wide_lane = dflash_mod.wideVerifyLaneAvailable();
-    const block_cap = dflash_mod.blockCapForMachine(chip_mod.chipBrand());
-    drafter_block_size.* = dflash_mod.resolveBlockSize(d.config.block_size, wide_lane, block_cap.cap);
-    if (try arch_load.dflashRowBounds(config, dflash_mod.drafter_min_depth, dflash_mod.drafter_max_depth, d.config.block_size)) |rows| {
-        drafter_block_size.* = rows;
-    }
-    var cap_note_buf: [96]u8 = undefined;
-    const cap_note: []const u8 = if (!wide_lane and arch_config.fact(config, "chip_capped_drafter_block") and !dflash_mod.drafterDepthExplicit() and d.config.block_size > drafter_block_size.*)
-        std.fmt.bufPrint(&cap_note_buf, ", capped ({s} cap {d})", .{
-            block_cap.label,
-            block_cap.cap,
-        }) catch ", capped"
-    else
-        "";
-    log.info("DFlash drafter ready (block_size={d}{s}, wide_verify_lane={}, targets={any}).\n", .{
-        drafter_block_size.*,
-        cap_note,
-        wide_lane,
-        d.config.target_layer_ids,
-    });
-    arch_load.logDflashReady(config, drafter_block_size.*);
-    return d;
-}
-
 /// Preloads the streamed expert cache before ledger open/warm when `xfm.expert_stream` is non-resident.
 pub fn warmExpertStreamCache(io: std.Io, xfm: *Trunk) !void {
     const engine = xfm.expert_stream orelse return;
@@ -475,14 +396,6 @@ test "an MLX error latched during a load is named in the log and does not reach 
     try testing.expect(std.mem.indexOf(u8, text, "expected a non-empty mlx_array") != null);
 }
 
-test "L-86: loadAndBindDflash resets stale drafter_block_size to zero when no drafter is bound" {
-    var cfg = ModelConfig{};
-    var stale: u32 = 8;
-    const d = try loadAndBindDflash(testing.io, testing.allocator, &cfg, undefined, "", .dense, undefined, &stale);
-    try testing.expect(d == null);
-    try testing.expectEqual(@as(u32, 0), stale);
-}
-
 test "issue #790: settleWiredPin retries failed regions/slabs and enforces --wired on while allowing auto degradation" {
     const saved_mode = wired_pin.getMode();
     defer wired_pin.setMode(saved_mode);
@@ -528,18 +441,6 @@ test "issue #790: settleWiredPin retries failed regions/slabs and enforces --wir
     try testing.expectEqual(wired_pin.PinState.pinned, slab.pin_state);
     try testing.expectEqual(unp0, wired_pin.unpinnedBytes());
     try testing.expectEqual(pin0 + slab.bytes.len + reg_len, wired_pin.pinnedBytes());
-
-    // `--wired off` sets MLX's wired limit to 0 when GPU is available and not at rest.
-    if (!mlx.noGpuBackend() and mlx.maxRecommendedWorkingSet() > 0) {
-        var orig: usize = 0;
-        _ = mlx.mlx_set_wired_limit(&orig, 0);
-        defer {
-            var unused: usize = 0;
-            _ = mlx.mlx_set_wired_limit(&unused, orig);
-        }
-        wired_pin.setMode(.off);
-        if (mlx.applyWiredPolicy()) |lim| try testing.expectEqual(@as(usize, 0), lim);
-    }
 
     // Freed failed MappedRegions (both unwrapped destroyRegion and wrapped unmapRegion) clear unpinned_bytes
     // and are cleanly skipped by a subsequent retryUnpinned().

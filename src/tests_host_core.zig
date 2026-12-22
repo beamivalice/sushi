@@ -5,12 +5,21 @@
 pub const mlx = @import("mlx.zig");
 pub const log = @import("log.zig");
 pub const io_util = @import("io_util.zig");
+pub const engine_backend = @import("engine_backend.zig");
+pub const engram_backend = @import("engram_backend.zig");
+pub const media_backend = @import("media_backend.zig");
+pub const server_api_backend = @import("server_api_backend.zig");
+pub const host_backend = @import("host_backend.zig");
+pub const arch_registry_test = @import("arch/registry.zig");
 pub const tokenizer = @import("text/tokenizer.zig");
 pub const kld = @import("kld.zig");
 pub const imatrix = @import("imatrix.zig");
 pub const model_handle = @import("model_handle.zig");
 
 comptime {
+    @import("engine_digest_root.zig").exportAlways("");
+    @import("metallib_resolve_root.zig").exportAlways();
+    @import("arch/registry.zig").exportHostAlways();
     _ = @import("test_note.zig");
 }
 
@@ -23,6 +32,7 @@ test {
     _ = @import("wired_pin.zig");
     _ = @import("fast_model.zig");
     _ = @import("loop_spec.zig");
+    _ = @import("loop_catalog.zig");
     _ = @import("loop_bundle.zig");
     _ = @import("cli_error.zig");
     _ = @import("engine_abi.zig");
@@ -50,12 +60,21 @@ test {
     _ = @import("webui.zig");
     _ = @import("server_state.zig");
     _ = @import("settings_resolve.zig");
+    _ = @import("settings_resolve_test.zig");
     _ = @import("log.zig");
     _ = @import("test_models.zig");
     _ = @import("test_expect.zig");
     _ = @import("kld_capture_util.zig");
     _ = @import("kld_fixture.zig");
+    _ = @import("kld_fixture_teacher_test.zig");
+    _ = @import("arch/opaque_box.zig");
+    _ = @import("arch/chat_vtable.zig");
+    _ = @import("arch/handles.zig");
     _ = @import("io_util.zig");
+    _ = @import("shared_cell.zig");
+    _ = @import("err_name.zig");
+    _ = @import("unit_call.zig");
+    _ = @import("cross_unit_abi_test.zig");
     _ = @import("folder_identity.zig");
     _ = @import("kv_disk_types.zig");
     _ = @import("kv_disk_writer.zig");

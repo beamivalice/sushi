@@ -2,7 +2,7 @@
 //! row, and the state it sets up once a KLD model is loaded.
 const std = @import("std");
 const qwen4_mtp = @import("qwen4_mtp.zig");
-const qwen4_hc = @import("qwen4_hc.zig");
+const qwen4_state = @import("qwen4_state.zig");
 const model = @import("../model.zig");
 const imatrix = @import("../imatrix.zig");
 const kld = @import("../kld.zig");
@@ -32,7 +32,6 @@ pub fn hiddenCaptureWidth(config: *const model.ModelConfig) usize {
 pub fn afterLoad(xfm: *trunk_mod.Trunk, config: model.ModelConfig, kv: trunk_mod.KVQuantConfig) !void {
     _ = config;
     try qwen4_mtp.qwen4MtpApplyKvQuant(xfm, kv);
-    qwen4_hc.compileQwen4Hc(xfm);
 }
 
 /// Switches loop parameters (`depth`, `cd_omega`, `cd_ref`) in place on an already-loaded Qwen4 model
@@ -43,7 +42,7 @@ pub fn setLoopArm(allocator: std.mem.Allocator, xfm: *trunk_mod.Trunk, config: *
     if (arm.exit_cos < loop_spec.default_exit_cos) return error.LaunchFlagUnsupported;
     if (arm.depth < 1 or arm.depth > loop_spec.max_depth) return error.LoopDepth;
     try xfm.resetCache();
-    const lp = xfm.arch_state.qwen4.loop orelse {
+    const lp = qwen4_state.ofConst(xfm).loop orelse {
         if (arm.depth == 1 and arm.cd_omega == 0) {
             try qwen4_loop_rt.syncVisitSchedule(allocator, xfm);
             xfm.config.loop.active = false;

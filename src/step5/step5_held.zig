@@ -4,7 +4,8 @@ const kv_quant = @import("../kv_quant.zig");
 const held_fixture = @import("../arch/held_fixture.zig");
 const contract = @import("../cooler_contract_test.zig");
 const step5_contract = @import("step5_contract.zig");
-const VisionEncoder = @import("../vision.zig").VisionEncoder;
+const step5_state = @import("step5_state.zig");
+const VisionEncoder = @import("../media_types.zig").VisionEncoder;
 
 pub const Profile = enum {
     bf16_openLight,
@@ -38,12 +39,12 @@ const Hooks = struct {
     }
 
     pub fn captureFlags(ld: *const contract.Load) held_fixture.SavedFlags {
-        const m = ld.xfm.arch_state.step5.model.?;
+        const m = step5_state.ofConst(ld.xfm).model.?;
         return .{ .keep_hidden = m.keep_hidden, .serves_requests = m.serves_requests };
     }
 
     pub fn resetModel(ld: *contract.Load, flags: held_fixture.SavedFlags, kv_cfg: kv_quant.KVQuantConfig) void {
-        if (ld.xfm.arch_state.step5.model) |m| {
+        if (step5_state.ofConst(ld.xfm).model) |m| {
             m.bound = null;
             m.keep_hidden = flags.keep_hidden;
             m.serves_requests = flags.serves_requests;

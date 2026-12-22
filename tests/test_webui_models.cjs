@@ -1,7 +1,7 @@
 // sushi-test: tier=hermetic needs=node
 // Pure-Node headless contract tests for the 1.10 Models Page Redesign
 // (`src/webui/js/models.js` + `src/webui/js/admin.js` + `src/webui/body.html` + `src/webui/styles.css`):
-// 100% 29/29 key coverage from `src/settings_schema.zig` across 6 mutually exclusive domains,
+// 100% 27/27 key coverage from `src/settings_schema.zig` across 6 mutually exclusive domains,
 // arch gating, customized/unsaved/locked counts, All vs Customized filter, live SSD resize vs
 // reload Savebar, deprecated `ssd_budget_gb` 1-click remove & migrate, Model Hero meters & preview
 // banner tones, Available catalog filters, and CSS/XSS hygiene.
@@ -39,8 +39,6 @@ const ALL_SPECS = [
   { name: 'ssd_prefetch', type: 'int', min: 0, max: 100 },
   { name: 'preserve_thinking', type: 'bool' },
   { name: 'vision', type: 'bool' },
-  { name: 'ds41_cooler', type: 'bool' },
-  { name: 'qwen_cooler', type: 'bool' },
   { name: 'max_tokens', type: 'int', min: 1, max: 4294967295 },
   { name: 'temperature', type: 'number', min: 0, max: 2 },
   { name: 'top_p', type: 'number', min: 0, max: 1, min_exclusive: true },
@@ -322,7 +320,7 @@ function bootModelsHarness({ models = [], settingsModels = [], previews = [], ca
 }
 
 async function main() {
-  // 1. 100% 30/30 Setting Coverage against `src/settings_schema.zig` (`pub const model_keys`)
+  // 1. 100% 28/28 Setting Coverage against `src/settings_schema.zig` (`pub const model_keys`)
   let schemaKeyCount = 0;
   {
     const block = schemaZig.match(/pub const model_keys = \[_\]KeySpec\{([\s\S]*?)\n\};/);
@@ -330,7 +328,7 @@ async function main() {
     const schemaKeys = [...block[1].matchAll(/\.name\s*=\s*"([^"]+)"/g)].map((m) => m[1]);
     schemaKeyCount = schemaKeys.length;
     assert.ok(schemaKeys.includes('weight_budget_gb'), 'settings_schema.zig model_keys must include weight_budget_gb');
-    assert.equal(schemaKeys.length, 30, `expected 30 model_keys in settings_schema.zig, found ${schemaKeys.length}`);
+    assert.equal(schemaKeys.length, 28, `expected 28 model_keys in settings_schema.zig, found ${schemaKeys.length}`);
     const expectedKeys = schemaKeys;
 
     const ctx = vm.createContext({});
@@ -389,7 +387,7 @@ async function main() {
     // Flagship DS4.1 with all 6 domains
     const ds41 = {
       id: 'DS41-Flash', state: 'ready', streaming: true, streaming_required: true,
-      keys: ALL_SPECS.map((s) => s.name).filter((k) => k !== 'qwen_cooler' && k !== 'yarn_factor'),
+      keys: ALL_SPECS.map((s) => s.name).filter((k) => k !== 'yarn_factor'),
       settings: allSettings({ ctx_size: keyState({ file: 131072, source: 'file' }), kv_quant: keyState({ flag: '8', locked: true, source: 'flag' }) }),
     };
     const dsSpecs = SM.filterVisibleSpecs(ALL_SPECS, ds41, { loopControlsVisible: true, loopMeta: { supported: true, baked_available: true, exit_supported: true } });
@@ -405,13 +403,11 @@ async function main() {
 
   for (const [id, pick, bytes, label] of [
     ['deepseek_v41', '4M', 2218786816, '4M (2.2 GB)'],
-    ['hy_v4_flash', '2M', 1681915904, '2M (1.7 GB)'],
     ['qwen4_exp', '256K', 86114304, '256K (0.1 GB)'],
     ['qwen4_moe', '1M', 277348352, '1M (0.3 GB)'],
   ]) {
     const keys = ['engram_cache_rows'];
     const limits = { engram_cache_rows: { choices: ['off', pick], bytes: { off: 0, auto: bytes, [pick]: bytes } } };
-    if (id === 'hy_v4_flash') limits.engram_cache_rows.bytes.auto = 802 * 2 ** 20;
     if (id === 'deepseek_v41') {
       limits.engram_cache_rows.bytes.auto = 529 * 2 ** 20;
       keys.push('engram_resident_scales');
@@ -427,7 +423,7 @@ async function main() {
     const buttons = key => [...h.document.querySelectorAll('.set[data-key="' + key + '"] .seg button')].filter(b => !b.hidden);
     const list = () => buttons('engram_cache_rows');
     const click = b => b.dispatchEvent({ type: 'click', bubbles: true });
-    const autoLabel = { deepseek_v41: 'Auto (0.57 GB)', hy_v4_flash: 'Auto (0.84 GB)' }[id] || label.replace(pick, 'Auto');
+    const autoLabel = { deepseek_v41: 'Auto (0.57 GB)' }[id] || label.replace(pick, 'Auto');
     assert.deepEqual(list().map(b => b.textContent), [autoLabel, 'Off (0 GB)', id === 'deepseek_v41' ? '4M (2.3 GB)' : label]);
     assert.equal(list()[1].getAttribute('aria-pressed'), 'true');
     const scales = buttons('engram_resident_scales');
@@ -471,7 +467,7 @@ async function main() {
     };
     const dsSettings = {
       id: 'DeepSeek-V4.1-Flash', path: '/models/DeepSeek-V4.1-Flash', state: 'ready', bytes_on_disk: 96 * GiB,
-      keys: ALL_SPECS.map((s) => s.name).filter((k) => k !== 'qwen_cooler' && k !== 'yarn_factor' && k !== 'vision'),
+      keys: ALL_SPECS.map((s) => s.name).filter((k) => k !== 'yarn_factor'),
       defaults: { kv_quant: '8', mtp: true, max_concurrent: 1, prefix_cache_disk_gb: 20, prefix_cache_mem_gb: 0 },
       loaded_with: { ctx_size: 131072, kv_quant: null, prefix_cache_disk_gb: 20 },
       loop: { supported: true, baked_available: true, exit_supported: true, active: true, depth: 3, trained_passes: 3, cd_omega: 0.15, cd_ref: 'prev', installed_version: 'v41-000120' },
@@ -483,12 +479,12 @@ async function main() {
       }),
     };
     const unloadedModel = {
-      id: 'GLM-5-Next', object: 'model', state: 'unloaded', loaded: false,
+      id: 'Mistral-5', object: 'model', state: 'unloaded', loaded: false,
       bytes_on_disk: 54 * GiB, context_length: 131072, input_modalities: ['text'],
-      meta: { architecture: 'glm5_next', pack_update: { current: '1.0', latest: '2.0', repo: 'sushi-ml/GLM-5-Next' } },
+      meta: { architecture: 'mistral5', pack_update: { current: '1.0', latest: '2.0', repo: 'sushi-ml/Mistral-5' } },
     };
     const unloadedSettings = {
-      id: 'GLM-5-Next', path: '/models/GLM-5-Next', state: 'unloaded', bytes_on_disk: 54 * GiB,
+      id: 'Mistral-5', path: '/models/Mistral-5', state: 'unloaded', bytes_on_disk: 54 * GiB,
       keys: ['ctx_size', 'kv_quant', 'max_kv_tokens', 'max_concurrent', 'prefill_chunk_max', 'prefill_chunk_min', 'max_tokens', 'temperature', 'top_p', 'top_k', 'prefix_cache_disk_gb', 'prefix_cache_mem_gb'],
       settings: allSettings(),
     };
@@ -497,7 +493,7 @@ async function main() {
       models: [dsModel, unloadedModel],
       settingsModels: [dsSettings, unloadedSettings],
       previews: [
-        { model: 'GLM-5-Next', fits: true, already_loaded: false, unload: [{ id: 'DeepSeek-V4.1-Flash' }], cede: [] },
+        { model: 'Mistral-5', fits: true, already_loaded: false, unload: [{ id: 'DeepSeek-V4.1-Flash' }], cede: [] },
       ],
       cacheNamespaces: [
         { id: 'ns-ds41', model: 'DeepSeek-V4.1-Flash', bytes: 8 * GiB, entries: 12, newest_mtime: Date.now() / 1000 - 120, stale: false, held_by_other_process: false, tier: { used_bytes: 8 * GiB, cap_bytes: 20 * GiB, entries: 12, written_bytes: 12 * GiB } },
@@ -579,8 +575,8 @@ async function main() {
     assert.equal(h.document.querySelector('.set[data-key="ssd_budget_gb"]'), null, 'ssd_budget_gb disappears once migrated');
     assert.equal(h.document.querySelector('.set[data-key="weight_budget_gb"] input').value, '48', 'weight_budget_gb adopts migrated value');
 
-    // Switch to unloaded GLM-5-Next -> verify semantic Load Preview warn banner + Pack Update accent banner!
-    h.win.history.pushState(null, '', '/models#GLM-5-Next');
+    // Switch to unloaded Mistral-5 -> verify semantic Load Preview warn banner + Pack Update accent banner!
+    h.win.history.pushState(null, '', '/models#Mistral-5');
     h.win.dispatchEvent(new h.win.PopStateEvent('popstate'));
     await flushMicrotasks();
     await flushMicrotasks();
@@ -957,7 +953,7 @@ async function main() {
     const weirdId = 'org/model "quoted"';
     const models = [
       { id: 'constructor', object: 'model', state: 'ready', loaded: true, bytes_on_disk: 20 * GiB, bytes_resident: 22 * GiB, context_length: 65536, input_modalities: ['text'], meta: { architecture: 'qwen4_exp' } },
-      { id: weirdId, object: 'model', state: 'unloaded', loaded: false, bytes_on_disk: 40 * GiB, context_length: 131072, input_modalities: ['text'], meta: { architecture: 'glm5_next', pack_update: { current: '1.0', latest: '2.0', repo: 'org/upd' } } },
+      { id: weirdId, object: 'model', state: 'unloaded', loaded: false, bytes_on_disk: 40 * GiB, context_length: 131072, input_modalities: ['text'], meta: { architecture: 'mistral5', pack_update: { current: '1.0', latest: '2.0', repo: 'org/upd' } } },
     ];
     const settingsModels = [
       {
@@ -1610,10 +1606,10 @@ async function main() {
         { id: 'QFN-Active', state: 'ready', bytes_on_disk: 40 * GiB, bytes_resident: 42 * GiB },
       ],
       settingsModels: [
-        { id: 'DS41-1214', path: '/m/1214', keys: ['ctx_size', 'ds41_cooler'], settings: allSettings({ loop: keyState({ file: true, source: 'file' }) }), loop: { ...baseLoop } },
-        { id: 'DS41-1017-NoLoop', path: '/m/1017-no', keys: ['ctx_size', 'ds41_cooler'], settings: allSettings(), loop: { ...baseLoop, download_repo: 'sliderforthewin/Looped-DeepSeek-V4.1-Flash', download_bytes: 125_976_981, latest_version: 'v41-000060' } },
-        { id: 'DS41-1017-Baked', path: '/m/1017-baked', keys: ['ctx_size', 'ds41_cooler', 'loop', 'loop_depth'], settings: allSettings(), loop: { ...baseLoop, baked_available: true, trained_passes: 3, installed_version: 'v41-000060', latest_version: 'v41-000060', download_repo: 'sliderforthewin/Looped-DeepSeek-V4.1-Flash' } },
-        { id: 'QFN-Active', path: '/m/qfn', keys: ['ctx_size', 'qwen_cooler', 'loop', 'loop_depth'], settings: allSettings({ loop: keyState({ file: true, source: 'file' }) }), loop: { ...baseLoop, exit_supported: false, baked_available: true, active: true, depth: 2, trained_passes: 3, default_depth: 2, cd_omega: 0.25, default_cd_omega: 0.25, source: 'model', download_repo: 'sliderforthewin/Looped-Qwen3.8-Flash-Next' } },
+        { id: 'DS41-1214', path: '/m/1214', keys: ['ctx_size'], settings: allSettings({ loop: keyState({ file: true, source: 'file' }) }), loop: { ...baseLoop } },
+        { id: 'DS41-1017-NoLoop', path: '/m/1017-no', keys: ['ctx_size'], settings: allSettings(), loop: { ...baseLoop, download_repo: 'sliderforthewin/Looped-DeepSeek-V4.1-Flash', download_bytes: 125_976_981, latest_version: 'v41-000060' } },
+        { id: 'DS41-1017-Baked', path: '/m/1017-baked', keys: ['ctx_size', 'loop', 'loop_depth'], settings: allSettings(), loop: { ...baseLoop, baked_available: true, trained_passes: 3, installed_version: 'v41-000060', latest_version: 'v41-000060', download_repo: 'sliderforthewin/Looped-DeepSeek-V4.1-Flash' } },
+        { id: 'QFN-Active', path: '/m/qfn', keys: ['ctx_size', 'loop', 'loop_depth'], settings: allSettings({ loop: keyState({ file: true, source: 'file' }) }), loop: { ...baseLoop, exit_supported: false, baked_available: true, active: true, depth: 2, trained_passes: 3, default_depth: 2, cd_omega: 0.25, default_cd_omega: 0.25, source: 'model', download_repo: 'sliderforthewin/Looped-Qwen3.8-Flash-Next' } },
       ],
     });
     const pillsOf = () => [...(h.document.querySelector('.model-hero-caps')?.querySelectorAll('.ui-pill') ?? [])]

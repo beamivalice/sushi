@@ -7,7 +7,6 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const arch_cooler = @import("arch/handle.zig");
-const arch_handle = @import("arch/handle.zig");
 const bills_policy = @import("billing/policy.zig");
 const generate = @import("generate.zig");
 const group_policy = @import("group_spec_policy.zig");
@@ -15,19 +14,18 @@ const io_util = @import("io_util.zig");
 const ledger_mod = @import("billing/ledger.zig");
 const log = @import("log.zig");
 const mlx = @import("mlx.zig");
-const model_registry = @import("model_registry.zig");
 const mtp_plan = @import("mtp_plan.zig");
 const prefix_cache = @import("prefix_cache.zig");
 const sample_arena = @import("tensor/plan/sample_arena.zig");
 const sampler = @import("sampler.zig");
-const sched = @import("arch/sched.zig");
-const scheduler = @import("scheduler.zig");
-const static_bill = @import("billing/static_bill.zig");
+const sched = @import("arch/sched_types.zig");
 const trunk_mod = @import("trunk.zig");
 const expectError = @import("test_expect.zig").expectError;
 
-const Slot = scheduler.Slot;
-const Scheduler = scheduler.Scheduler;
+const Slot = sched.SlotView;
+const BatchCtx = sched.BatchCtx;
+const PublishCtx = sched.PublishCtx;
+const LoadedView = sched.LoadedView;
 const Generator = generate.Generator;
 const Trunk = trunk_mod.Trunk;
 const ForwardCtx = trunk_mod.ForwardCtx;
@@ -308,11 +306,11 @@ pub fn recordGroupPlainPostDraftWithSuppression(
 }
 
 /// Shared `tickClass` rule for block-drafter arches whose joined loads run grouped speculation in company.
-pub fn drafterTickClass(slot: *const Slot, comptime modelBatchesFn: fn (*const Trunk) bool) sched.TickClass {
+pub fn drafterTickClass(slot: *const sched.SlotConstView, comptime modelBatchesFn: fn (*const Trunk) bool) sched.TickClass {
     const gen = slot.decodeStateConst() orelse return .none;
     if (!gen.drafter_on or gen.done) return .none;
     if (slot.sampling.constraint != null or sampler.penaltyActive(slot.sampling)) return .none;
-    return if (modelBatchesFn(arch_handle.trunk(slot.model.handle orelse return .none))) .rows_company else .none;
+    return if (modelBatchesFn(slot.model.trunk orelse return .none)) .rows_company else .none;
 }
 
 /// Returns `rows` when a Cooler load joins multiple rows, else `null`.
@@ -321,13 +319,13 @@ pub fn rowCapFrom(rows: usize) ?usize {
 }
 
 /// Static ledger attached to a loaded model entry or its trunk config.
-pub fn entryLedger(entry: *const model_registry.LoadedModel, xfm: *const Trunk) ?*const ledger_mod.Ledger {
+pub fn entryLedger(entry: LoadedView, xfm: *const Trunk) ?*const ledger_mod.Ledger {
     if (entry.config) |c| if (c.static_ledger) |l| return l;
     return xfm.config.static_ledger;
 }
 
 /// True when a single-row model's sole decode state is currently billed to an active request (`.state > 0`).
-pub fn singleRowStateActive(entry: *const model_registry.LoadedModel, xfm: *const Trunk) bool {
+pub fn singleRowStateActive(entry: LoadedView, xfm: *const Trunk) bool {
     const l = entryLedger(entry, xfm) orelse return false;
     return l.of(.state) > 0;
 }
@@ -340,7 +338,7 @@ pub fn syncAndTrim() void {
 
 /// Speculative rows past `prompt + max_tokens` billed for `slot` on `xfm`.
 pub fn slotPastEnd(slot: *const Slot, xfm: *const Trunk) u64 {
-    return bills_policy.speculativeRowsPastEnd(&xfm.config, .{ .mtp_on = slot.enable_mtp and slot.mtp != null });
+    return bills_policy.speculativeRowsPastEnd(&xfm.config, .{ .mtp_on = slot.enable_mtp and slot.has_mtp });
 }
 
 /// Reserved sequence length end for `slot` on `xfm` (including speculative tail).
@@ -352,7 +350,7 @@ pub fn slotEnd(slot: *const Slot, xfm: *const Trunk) usize {
 /// arena, matching KV quant config, and (when drafting is active) a planned drafter with `.off`
 /// diagnostics and copy width within `verify_max`.
 pub fn allowsHostedNarrow(
-    slot: *const Slot,
+    slot: *const sched.SlotConstView,
     has_narrow_arena: bool,
     kv_matches: bool,
     drafter_planned: bool,
@@ -693,7 +691,7 @@ pub fn restoreResume(comptime H: type, slot: *Slot, xfm: *Trunk) void {
 }
 
 /// Shared seated/single-row `restoreEnd` lifecycle: preserves latched MLX errors, clears and resets on cold
-/// miss (`slot.cache.step == 0`), shrinks or drops oversized parked reserves on hit when `onEngine`, trims
+/// miss (`slot.cache.step == 0`), shrinks or drops oversized parked reserves on hit, trims
 /// the engine pool, unbinds multi-row seat lend, and syncs static-ledger `.parked`.
 pub fn restoreEnd(comptime H: type, slot: *Slot, xfm: *Trunk) void {
     const m = H.modelOf(xfm) orelse return;
@@ -701,26 +699,25 @@ pub fn restoreEnd(comptime H: type, slot: *Slot, xfm: *Trunk) void {
     const had = mlx.errorPending();
     defer mlx.dropLatchedErrorUnless(had);
     var dropped = false;
-    const on_engine = H.onEngine(m);
     if (slot.cache.step == 0) {
         H.clearLiveAndReset(slot, m);
         dropped = true;
-    } else if (on_engine) {
+    } else {
         H.reserveSlot(m, slot, xfm) catch |e| {
             log.warn("{s} the request's state keeps the reserve its seat parked ({t}): its first forward cuts it req={d}\n", .{ H.log_tag, e, slot.request_id });
-            const bill = if (slot.ledger) |lg| lg.state() else 0;
+            const bill = slot.ledger_state_bytes;
             const held = H.heldBytes(m);
             if ((bill > 0 and held > bill) or H.storesExceed(m, slotEnd(slot, xfm))) {
                 H.clearLiveAndReset(slot, m);
                 slot.cache.step = 0;
-                slot.moe_seq_offset = 0;
+                slot.moe_seq_offset.* = 0;
                 dropped = true;
             }
         };
     }
-    if (on_engine and (dropped or mlx.engine.poolFree() > 0)) syncAndTrim();
+    if (dropped or mlx.engine.poolFree() > 0) syncAndTrim();
     if (H.servesMulti(m)) H.unbind(m);
-    static_bill.syncParked(slot.model);
+    slot.model.syncParked();
 }
 
 /// Shared seated-prefix and parked-state lifecycle for swap-seated Cooler architectures whose
@@ -735,9 +732,6 @@ pub fn SeatedPrefix(comptime H: type) type {
             pub fn servesMulti(m: H.Model) bool {
                 return m.serves_requests;
             }
-            pub fn onEngine(_: H.Model) bool {
-                return true;
-            }
             pub fn assertBound(m: H.Model, slot: *Slot) void {
                 std.debug.assert(m.bound == H.slotRequest(slot));
             }
@@ -748,7 +742,7 @@ pub fn SeatedPrefix(comptime H: type) type {
                 _ = m.lendFor(H.slotRequest(slot));
             }
             pub fn clearLiveAndReset(slot: *Slot, m: H.Model) void {
-                if (slot.model.prefix_cache) |*hc| if (H.prefix.liveFor(hc, m)) |live| live.clear(m);
+                if (slot.model.prefix_cache) |hc| if (H.prefix.liveFor(hc, m)) |live| live.clear(m);
                 m.reset();
             }
             pub fn reserveSlot(m: H.Model, slot: *Slot, xfm: *Trunk) !void {
@@ -766,7 +760,7 @@ pub fn SeatedPrefix(comptime H: type) type {
         };
 
         pub fn lendSlot(slot: *Slot) ?@typeInfo(H.Model).pointer.child.Lent {
-            const xfm = arch_handle.trunk(slot.model.handle orelse return null);
+            const xfm = slot.model.trunk orelse return null;
             const m = H.modelOf(xfm) orelse return null;
             if (!m.serves_requests) return null;
             return m.lendFor(H.slotRequest(slot));
@@ -783,17 +777,17 @@ pub fn SeatedPrefix(comptime H: type) type {
             s: mlx.mlx_stream,
         ) bool {
             _ = entry_id;
-            const m = H.modelOf(arch_handle.trunk(slot.model.handle orelse return false)) orelse return false;
+            const m = H.modelOf(slot.model.trunk orelse return false) orelse return false;
             const lent = lendSlot(slot);
             defer if (lent) |l| l.end();
             hc.commit_media_chain = slot.media_chain;
-            H.prefix.writeThrough(hc, m, &slot.cache, prompt, slot.has_tools, media, slot.restored_disk, cps, if (prompt_end) .prompt_end else .chunk, s);
+            H.prefix.writeThrough(hc, m, slot.cache, prompt, slot.has_tools, media, slot.restored_disk, cps, if (prompt_end) .prompt_end else .chunk, s);
             return true;
         }
 
-        pub fn flushResident(entry: *model_registry.LoadedModel, why: []const u8) void {
-            const hc = if (entry.prefix_cache) |*p| p else return;
-            const xfm = arch_handle.trunk(entry.handle orelse return);
+        pub fn flushResident(entry: LoadedView, why: []const u8) void {
+            const hc = entry.prefix_cache orelse return;
+            const xfm = entry.trunk orelse return;
             const m = H.modelOf(xfm) orelse return;
             if (m.serves_requests) return H.prefix.flushSeats(hc, m, why);
             H.prefix.flushLive(hc, m, why);
@@ -811,14 +805,14 @@ pub fn SeatedPrefix(comptime H: type) type {
             root_group_sched.restoreEnd(Restore, slot, xfm);
         }
 
-        pub fn parkedBesideLive(entry: *model_registry.LoadedModel) u64 {
-            const xfm = arch_handle.trunk(entry.handle orelse return 0);
+        pub fn parkedBesideLive(entry: LoadedView) u64 {
+            const xfm = entry.trunk orelse return 0;
             const m = H.modelOf(xfm) orelse return 0;
             return if (m.serves_requests) H.prefix.parkedBytes(m, null) else 0;
         }
 
         pub fn parkState(slot: *Slot) void {
-            const xfm = arch_handle.trunk(slot.model.handle orelse return);
+            const xfm = slot.model.trunk orelse return;
             const m = H.modelOf(xfm) orelse return;
             const r = H.slotRequest(slot) orelse return;
             const had = mlx.errorPending();
@@ -830,7 +824,7 @@ pub fn SeatedPrefix(comptime H: type) type {
                 if (had_bytes or mlx.engine.poolFree() > 0) syncAndTrim();
                 return;
             };
-            const hc = if (slot.model.prefix_cache) |*p| p else {
+            const hc = slot.model.prefix_cache orelse {
                 const had_bytes = H.prefix.requestHeldBytes(r) > 0;
                 r.reset();
                 m.parkSeat(r);
@@ -839,7 +833,7 @@ pub fn SeatedPrefix(comptime H: type) type {
             };
             const live = H.liveRec(hc, seat_idx);
             const reusable = blk: {
-                if (slot.error_code != null or r.verify != null or r.marked) break :blk false;
+                if (slot.error_code.* != null or r.verify != null or r.marked) break :blk false;
                 if (r.pos == 0 or live.tokens.items.len == 0 or live.epoch != r.epoch) break :blk false;
                 if (live.version == r.version and r.pos <= live.tokens.items.len) break :blk true;
                 const bound = @min(live.tokens.items.len, r.pos);
@@ -871,50 +865,50 @@ pub fn SeatedPrefix(comptime H: type) type {
                     const live_tokens = H.liveRec(hc, seat_idx).tokens.items;
                     if (H.prefix.releaseSeats(hc, m, parked - hc.seat_ram_cap, live_tokens, slot.has_tools, rule.limits(), slot.cache.config) > 0) {
                         syncAndTrim();
-                        static_bill.syncParked(slot.model);
+                        slot.model.syncParked();
                     }
                 }
             }
         }
 
-        pub fn publishLive(sch: *Scheduler, slot: *Slot, hc: *prefix_cache.HotPrefixCache, tokens: []const u32) void {
-            const xfm = arch_handle.trunk(slot.model.handle orelse return);
+        pub fn publishLive(pub_ctx: PublishCtx, slot: *Slot, hc: *prefix_cache.HotPrefixCache, tokens: []const u32) void {
+            const xfm = slot.model.trunk orelse return;
             const m = H.modelOf(xfm) orelse return;
             const media = prefix_cache.MediaStamp.of(slot.vision_key, slot.media_start);
             const lent = lendSlot(slot);
             defer if (lent) |l| l.end();
             hc.commit_media_chain = slot.media_chain;
-            const live = H.prefix.liveFor(hc, m) orelse return H.prefix.writeEndPoint(hc, m, &slot.cache, tokens, slot.has_tools, media, slot.restored_disk);
+            const live = H.prefix.liveFor(hc, m) orelse return H.prefix.writeEndPoint(hc, m, slot.cache, tokens, slot.has_tools, media, slot.restored_disk);
             H.prefix.publishLive(hc, m, tokens, slot.has_tools, media);
-            if (hc.disk != null and live.unflushed(if (hc.disk) |*d| d else null)) sch.live_unflushed.store(true, .release);
+            if (hc.disk != null and live.unflushed(if (hc.disk) |*d| d else null)) pub_ctx.live_unflushed.store(true, .release);
         }
 
-        pub fn modelStateBytes(slot: *const Slot) u64 {
-            const xfm = arch_handle.trunk(slot.model.handle orelse return 0);
+        pub fn modelStateBytes(slot: *const sched.SlotConstView) u64 {
+            const xfm = slot.model.trunk orelse return 0;
             const m = H.modelOf(xfm) orelse return 0;
             if (m.serves_requests) return 0;
-            return H.prefix.heldBytes(m, if (slot.model.prefix_cache) |*hc| hc else null);
+            return H.prefix.heldBytes(m, slot.model.prefix_cache);
         }
 
-        pub fn releaseParked(entry: *model_registry.LoadedModel, ask: sched.ParkedAsk) void {
-            const xfm = arch_handle.trunk(entry.handle orelse return);
+        pub fn releaseParked(entry: LoadedView, ask: sched.ParkedAsk) void {
+            const xfm = entry.trunk orelse return;
             const m = H.modelOf(xfm) orelse return;
             if (m.serves_requests) {
-                const hc = if (entry.prefix_cache) |*p| p else return;
+                const hc = entry.prefix_cache orelse return;
                 if (H.prefix.releaseSeats(hc, m, ask.bytes, ask.prompt, ask.has_tools, ask.media_limits, ask.kv) > 0) syncAndTrim();
                 return;
             }
             if (singleRowStateActive(entry, xfm)) return;
-            if (entry.prefix_cache) |*hc| H.prefix.releaseLive(hc, m, "admission");
+            if (entry.prefix_cache) |hc| H.prefix.releaseLive(hc, m, "admission");
             m.reset();
             syncAndTrim();
         }
 
-        pub fn parkedStateBytes(entry: *model_registry.LoadedModel) u64 {
-            const xfm = arch_handle.trunk(entry.handle orelse return 0);
+        pub fn parkedStateBytes(entry: LoadedView) u64 {
+            const xfm = entry.trunk orelse return 0;
             const m = H.modelOf(xfm) orelse return 0;
             if (!m.serves_requests and singleRowStateActive(entry, xfm)) return 0;
-            return H.prefix.parkedBytes(m, if (entry.prefix_cache) |*hc| hc else null);
+            return H.prefix.parkedBytes(m, entry.prefix_cache);
         }
     };
 }
@@ -1317,7 +1311,7 @@ pub fn Runtime(comptime Traits: type) type {
         }
 
         pub fn plainBatchedForwardTimed(
-            sch: *Scheduler,
+            sch: BatchCtx,
             allocator: std.mem.Allocator,
             xfm: *Trunk,
             batch: []const *Slot,
@@ -1331,7 +1325,7 @@ pub fn Runtime(comptime Traits: type) type {
         }
 
         fn plainBatchedForwardTimedWithKind(
-            sch: *Scheduler,
+            sch: BatchCtx,
             allocator: std.mem.Allocator,
             xfm: *Trunk,
             batch: []const *Slot,
@@ -1431,7 +1425,7 @@ pub fn Runtime(comptime Traits: type) type {
         }
 
         pub fn plainBatchedForward(
-            sch: *Scheduler,
+            sch: BatchCtx,
             allocator: std.mem.Allocator,
             xfm: *Trunk,
             batch: []const *Slot,
@@ -1492,7 +1486,7 @@ pub fn Runtime(comptime Traits: type) type {
         }
 
         pub fn groupForward(
-            sch: *Scheduler,
+            sch: BatchCtx,
             allocator: std.mem.Allocator,
             xfm: *Trunk,
             batch: *[]*Slot,
@@ -1992,7 +1986,7 @@ pub fn Runtime(comptime Traits: type) type {
                     if (comptime @hasDecl(Traits, "beforePublishVerifySlot")) {
                         Traits.beforePublishVerifySlot(slot, req);
                     }
-                    scheduler.publishSpeculativeBlock(sch, slot, gen, result.tokens);
+                    sch.publishSpeculativeBlock(slot, gen, result.tokens);
                     if (comptime @hasDecl(Traits, "afterPublishVerifySlot")) {
                         Traits.afterPublishVerifySlot(gs, slot, gen, result.tokens, committed_confs[vi], verify_ids[vi], verdicts[vi]);
                     }
@@ -2054,7 +2048,7 @@ pub fn Runtime(comptime Traits: type) type {
         /// Top-level `arch/sched.batchedForward` dispatch: runs grouped speculation (`groupForward`) when
         /// enabled, eligible, and within row capacity, else plain joined rows (`plainBatchedForward`).
         pub fn batchedForward(
-            sch: *Scheduler,
+            sch: BatchCtx,
             allocator: std.mem.Allocator,
             xfm: *Trunk,
             batch: *[]*Slot,
@@ -2102,14 +2096,39 @@ pub fn Runtime(comptime Traits: type) type {
 
 const testing = std.testing;
 
+const TestSlotBox = struct {
+    cache: trunk_mod.KVCache = .{ .entries = &.{}, .step = 0, .allocator = testing.allocator, .config = .dense },
+    moe_seq_offset: usize = 0,
+    request: ?sched.NativeRequest = null,
+    ctx: ForwardCtx = undefined,
+    legacy_gen: ?Generator = null,
+    error_code: ?[]const u8 = null,
+    cancelled: std.atomic.Value(bool) = .init(false),
+
+    fn view(self: *TestSlotBox) Slot {
+        return .{
+            .raw = @ptrCast(self),
+            .cache = &self.cache,
+            .moe_seq_offset = &self.moe_seq_offset,
+            .request = &self.request,
+            .ctx = &self.ctx,
+            .legacy_gen = &self.legacy_gen,
+            .error_code = &self.error_code,
+            .cancelled = &self.cancelled,
+        };
+    }
+};
+
 test "group_sched: allSlotsUnseededNonGreedy rejects NaN top_p, min_p, temperature, greedy, seeded, and degenerate configs" {
-    var s0 = Slot.initForTest(testing.io, testing.allocator, scheduler.testSlotModel());
-    var s1 = Slot.initForTest(testing.io, testing.allocator, scheduler.testSlotModel());
+    var b0: TestSlotBox = .{};
+    var b1: TestSlotBox = .{};
+    var s0 = b0.view();
+    var s1 = b1.view();
     var g0: Generator = undefined;
     g0.sampling = .{ .temperature = 0.8, .top_p = 0.95, .min_p = 0.05, .top_k = 40, .seed = null };
     const g1 = g0;
-    _ = s0.installDecodeState(g0);
-    _ = s1.installDecodeState(g1);
+    s0.legacy_gen.* = g0;
+    s1.legacy_gen.* = g1;
 
     const batch = [_]*Slot{ &s0, &s1 };
     try testing.expect(!allSlotsUnseededNonGreedy(&.{}));
@@ -2138,7 +2157,7 @@ test "group_sched: allSlotsUnseededNonGreedy rejects NaN top_p, min_p, temperatu
     try testing.expect(!allSlotsUnseededNonGreedy(&batch));
 
     // Falls back to slot.sampling when decodeState() is null.
-    s0.clearDecodeState();
+    s0.legacy_gen.* = null;
     s0.sampling = .{ .temperature = 0.7, .top_p = 0.9, .min_p = 0.0, .seed = null };
     try testing.expect(allSlotsUnseededNonGreedy(&batch));
     s0.sampling.top_p = std.math.nan(f32);
@@ -2203,8 +2222,10 @@ test "group_sched: batchAllowsLmHeadNax gates on model eligibility, NAX profile,
     const prof = exl3.device.withProfile(exl3.device.Profile.from("g17d", .{ .major = 26, .minor = 2 }, false));
     defer prof.end();
 
-    var s0 = Slot.initForTest(testing.io, testing.allocator, scheduler.testSlotModel());
-    var s1 = Slot.initForTest(testing.io, testing.allocator, scheduler.testSlotModel());
+    var b0: TestSlotBox = .{};
+    var b1: TestSlotBox = .{};
+    var s0 = b0.view();
+    var s1 = b1.view();
     s0.sampling = .{ .temperature = 0.8, .top_p = 0.95, .seed = null };
     s1.sampling = .{ .temperature = 0.9, .top_p = 0.9, .seed = null };
     const batch = [_]*Slot{ &s0, &s1 };
@@ -2246,8 +2267,10 @@ test "group_sched: batchSignature is order-independent and distinguishes member 
 }
 
 test "group_sched: anyEpochMoved detects any slot whose generator moved work epoch" {
-    var s0 = Slot.initForTest(testing.io, testing.allocator, scheduler.testSlotModel());
-    var s1 = Slot.initForTest(testing.io, testing.allocator, scheduler.testSlotModel());
+    var b0: TestSlotBox = .{};
+    var b1: TestSlotBox = .{};
+    var s0 = b0.view();
+    var s1 = b1.view();
     try testing.expect(!anyEpochMoved(&.{}));
     try testing.expect(!anyEpochMoved(&.{ &s0, &s1 }));
 
@@ -2259,8 +2282,8 @@ test "group_sched: anyEpochMoved detects any slot whose generator moved work epo
     g0.mtp_serial_warm = 0;
     g0.spec_round_prev_width = null;
     g0.spec_round_prev_width2 = null;
-    _ = s0.installDecodeState(g0);
-    _ = s1.installDecodeState(g0);
+    s0.legacy_gen.* = g0;
+    s1.legacy_gen.* = g0;
     try testing.expect(!anyEpochMoved(&.{ &s0, &s1 }));
 
     s1.decodeState().?.enterEpoch(2);
@@ -2268,7 +2291,7 @@ test "group_sched: anyEpochMoved detects any slot whose generator moved work epo
 }
 
 test "group_sched: rowsOf slices a 2D [n, vocab] logits array into n [1, 1, vocab] rows" {
-    const s = mlx.mlx_default_cpu_stream_new();
+    const s = mlx.engine.stream();
     defer _ = mlx.mlx_stream_free(s);
 
     const data = [_]f32{ 1.0, 2.0, 3.0, 4.0, 5.0, 6.0 };
@@ -2313,10 +2336,12 @@ test "group_sched: slotWantsGroupDraft, recordGroupPlainBatch, and recordGroupSl
             return true;
         }
     }.f;
-    var s_a = Slot.initForTest(testing.io, testing.allocator, scheduler.testSlotModel());
-    var s_b = Slot.initForTest(testing.io, testing.allocator, scheduler.testSlotModel());
-    _ = s_a.installDecodeState(gen_a);
-    _ = s_b.installDecodeState(gen_b);
+    var ba: TestSlotBox = .{};
+    var bb: TestSlotBox = .{};
+    var s_a = ba.view();
+    var s_b = bb.view();
+    s_a.legacy_gen.* = gen_a;
+    s_b.legacy_gen.* = gen_b;
     recordGroupPlainBatch(&.{ &s_a, &s_b }, 5_000_000, .gate, alwaysEligible);
     try testing.expectEqual(@as(u64, 1), s_a.decodeState().?.drafter_stats.group_plain_gate);
     try testing.expectEqual(@as(u64, 1), s_b.decodeState().?.drafter_stats.group_plain_inelig);
@@ -2360,7 +2385,8 @@ test "group_sched: slotWantsGroupDraft, recordGroupPlainBatch, and recordGroupSl
 }
 
 test "group_sched: allowsHostedNarrow, slotMaxDrafts, and finalizeTemplateWidths enforce arena, diag, and template bounds" {
-    var slot = Slot.initForTest(testing.io, testing.allocator, scheduler.testSlotModel());
+    var box: TestSlotBox = .{};
+    var slot = box.view();
     var gen: Generator = undefined;
     gen.drafter_on = true;
     gen.drafter_diag = .off;
@@ -2369,19 +2395,19 @@ test "group_sched: allowsHostedNarrow, slotMaxDrafts, and finalizeTemplateWidths
     gen.completion_tokens = 15;
     gen.drafter_policy = .{};
     gen.drafter_policy.range.max_rows = 6;
-    _ = slot.installDecodeState(gen);
+    slot.legacy_gen.* = gen;
 
-    try testing.expect(allowsHostedNarrow(&slot, true, true, true, 6));
-    try testing.expect(!allowsHostedNarrow(&slot, false, true, true, 6));
-    try testing.expect(!allowsHostedNarrow(&slot, true, false, true, 6));
-    try testing.expect(!allowsHostedNarrow(&slot, true, true, false, 6));
+    try testing.expect(allowsHostedNarrow(&slot.asConst(), true, true, true, 6));
+    try testing.expect(!allowsHostedNarrow(&slot.asConst(), false, true, true, 6));
+    try testing.expect(!allowsHostedNarrow(&slot.asConst(), true, false, true, 6));
+    try testing.expect(!allowsHostedNarrow(&slot.asConst(), true, true, false, 6));
     slot.decodeState().?.drafter_copy_rows = 7;
-    try testing.expect(!allowsHostedNarrow(&slot, true, true, true, 6));
+    try testing.expect(!allowsHostedNarrow(&slot.asConst(), true, true, true, 6));
     slot.decodeState().?.drafter_copy_rows = 6;
     slot.decodeState().?.drafter_diag = .log;
-    try testing.expect(!allowsHostedNarrow(&slot, true, true, true, 6));
+    try testing.expect(!allowsHostedNarrow(&slot.asConst(), true, true, true, 6));
     slot.decodeState().?.drafter_on = false;
-    try testing.expect(allowsHostedNarrow(&slot, true, true, false, 6));
+    try testing.expect(allowsHostedNarrow(&slot.asConst(), true, true, false, 6));
 
     // slotMaxDrafts caps by block_drafts, verify_rows_max - 1, cap - n, rem - 1, and diag/policy.
     gen.drafter_diag = .off;
@@ -2454,7 +2480,8 @@ test "group_sched: allowsHostedNarrow, slotMaxDrafts, and finalizeTemplateWidths
 
 test "group_sched: canFusePlainSlot and plainFusionAllowed enforce D97 slot-count and constraint/penalty gates" {
     const decode_constraints = @import("text/decode_constraints.zig");
-    var slot = Slot.initForTest(testing.io, testing.allocator, scheduler.testSlotModel());
+    var box: TestSlotBox = .{};
+    var slot = box.view();
     try testing.expect(!canFusePlainSlot(&slot, false));
     try testing.expect(!canFusePlainSlot(&slot, true));
 
@@ -2462,7 +2489,7 @@ test "group_sched: canFusePlainSlot and plainFusionAllowed enforce D97 slot-coun
     gen.sampling = .{ .temperature = 0.6, .top_p = 1.0, .seed = null };
     gen.generated_ids = .empty;
     gen.top_logprobs = null;
-    _ = slot.installDecodeState(gen);
+    slot.legacy_gen.* = gen;
     defer slot.decodeState().?.generated_ids.deinit(testing.allocator);
 
     try testing.expect(canFusePlainSlot(&slot, false));
@@ -2511,7 +2538,7 @@ test "group_sched: canFusePlainSlot and plainFusionAllowed enforce D97 slot-coun
 test "group_sched: evalGroupVerdictsWithPlain fuses verifying verdicts and greedy/seeded plain slots with bit-exact parity" {
     const drafter_round = @import("drafter_round.zig");
     const testTrunk = @import("test_support.zig").testTrunk;
-    const s = mlx.mlx_default_cpu_stream_new();
+    const s = mlx.engine.stream();
     defer _ = mlx.mlx_stream_free(s);
 
     const StubHooks = struct {
@@ -2597,9 +2624,10 @@ test "group_sched: evalGroupVerdictsWithPlain fuses verifying verdicts and greed
         logits[3] = mlx.mlx_array_new_data(&d3, &sh3, 3, .float32);
     }
 
+    var boxes: [4]TestSlotBox = .{ .{}, .{}, .{}, .{} };
     var slots: [4]Slot = undefined;
-    for (&slots, 0..) |*sl, si| {
-        sl.* = Slot.initForTest(testing.io, testing.allocator, scheduler.testSlotModel());
+    for (&slots, &boxes, 0..) |*sl, *bx, si| {
+        sl.* = bx.view();
         var g: Generator = undefined;
         g.xfm = &xfm;
         g.generated_ids = .empty;
@@ -2610,7 +2638,7 @@ test "group_sched: evalGroupVerdictsWithPlain fuses verifying verdicts and greed
             2 => .{ .temperature = 0.0, .draw_root = 30 },
             else => .{ .temperature = 0.7, .top_p = 0.95, .top_k = 8, .seed = 99, .draw_root = 40, .draw = 5 },
         };
-        _ = sl.installDecodeState(g);
+        sl.legacy_gen.* = g;
     }
     const batch = [_]*Slot{ &slots[0], &slots[1], &slots[2], &slots[3] };
 
@@ -2657,7 +2685,7 @@ test "group_sched: evalGroupVerdictsWithPlain fuses verifying verdicts and greed
 
     // Bounds & missing-generator error paths reject cleanly.
     try expectError(error.TestRowsWidth, Rt.evalGroupVerdictsWithPlain(&xfm, &batch, &.{0}, &.{logits[0]}, &.{&v0_ids}, &.{2}, &.{logits[2]}, false, &got_verdicts, null, &.{}));
-    slots[2].clearDecodeState();
+    slots[2].legacy_gen.* = null;
     try expectError(error.TestNoGen, Rt.evalGroupVerdictsWithPlain(&xfm, &batch, &.{0}, &.{logits[0]}, &.{&v0_ids}, &.{2}, &.{logits[2]}, false, &got_verdicts, null, &got_plain));
 }
 
@@ -2673,10 +2701,12 @@ test "group_sched: streamed pre-draft gated slots classify as .gain (not .inelig
     try testing.expectEqual(@as(u64, 0), gen_a.drafter_stats.group_plain_inelig);
 
     // Post-draft plain fallback with mixed copy_only_gate and predraft_gated slices.
-    var s_a = Slot.initForTest(testing.io, testing.allocator, scheduler.testSlotModel());
-    var s_b = Slot.initForTest(testing.io, testing.allocator, scheduler.testSlotModel());
-    _ = s_a.installDecodeState(gen_a);
-    _ = s_b.installDecodeState(gen_b);
+    var ba: TestSlotBox = .{};
+    var bb: TestSlotBox = .{};
+    var s_a = ba.view();
+    var s_b = bb.view();
+    s_a.legacy_gen.* = gen_a;
+    s_b.legacy_gen.* = gen_b;
     const census_empty: group_policy.AllocCensus = .{};
     recordGroupPlainPostDraftWithSuppression(
         &.{ &s_a, &s_b },

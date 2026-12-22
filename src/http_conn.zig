@@ -1,8 +1,8 @@
 const std = @import("std");
+const builtin = @import("builtin");
 const http = @import("http.zig");
 const log = @import("log.zig");
 const model_registry_mod = @import("model_registry.zig");
-const update_mod = @import("update.zig");
 pub const ModelRegistry = model_registry_mod.ModelRegistry;
 const io_util = @import("io_util.zig");
 const ws_mod = @import("ws.zig");
@@ -11,6 +11,8 @@ const http_routes = @import("http_routes.zig");
 const ByteBudget = @import("byte_budget.zig").ByteBudget;
 pub const nowMsMonotonic = io_util.nowMsMonotonic;
 const server_state = @import("server_state.zig");
+const runtime_state = @import("runtime_state.zig");
+const err_name = @import("err_name.zig");
 
 pub fn startListener(host: []const u8, port: u16) (error{InvalidHost} || std.Io.net.IpAddress.ListenError)!std.Io.net.Server {
     var addr = try http.bindAddress(host, port);
@@ -79,17 +81,51 @@ pub fn noteRequestLine(stream: *Conn, head: []const u8) void {
     stream.cors_restricted = http_routes.restrictsCorsPath(path);
 }
 
+/// Cross-unit error-name-safe C-ABI callback for `WsBridge.sendText` (`server_api.o` -> `host.o`).
+pub const WsSendTextCAbiFn = *const fn (
+    impl: *anyopaque,
+    data_ptr: [*]const u8,
+    data_len: usize,
+    err_ptr: *[*]const u8,
+    err_len: *usize,
+) callconv(.c) bool;
+
 /// Bridge that lets a Conn route OpenAI-Responses output through a WebSocket
 /// transport instead of HTTP/SSE. When `Conn.ws_mode` is set, `sendResponse`
 /// and `sendAnthropicEvent` send the JSON payload as a single WS text frame
 /// instead of an HTTP body or SSE event line.
 pub const WsBridge = struct {
     impl: *anyopaque,
-    sendTextFn: *const fn (impl: *anyopaque, data: []const u8) anyerror!void,
+    sendTextFn: ?*const fn (impl: *anyopaque, data: []const u8) anyerror!void = null,
+    /// Cross-unit error-name-safe C-ABI callback (`server_api.o` -> `host.o`).
+    /// When set, `sendText` invokes this instead of raw `sendTextFn` so errors marshal by
+    /// `@errorName` (`err_name.format` / `err_name.toError`) instead of raw unit-local `anyerror` IDs.
+    sendTextC: ?WsSendTextCAbiFn = null,
     allocator: ?std.mem.Allocator = null,
     /// Status emitted in the most recent `response.completed`-class event,
     /// or null if no terminal event was seen.
     captured_status: ?[]u8 = null,
+
+    /// Wraps a comptime `send_fn` into a cross-unit-safe C-ABI callback whose errors marshal by `@errorName`.
+    pub fn cAbiSendText(comptime send_fn: fn (*anyopaque, []const u8) anyerror!void) WsSendTextCAbiFn {
+        return &struct {
+            fn call(
+                impl: *anyopaque,
+                data_ptr: [*]const u8,
+                data_len: usize,
+                err_ptr: *[*]const u8,
+                err_len: *usize,
+            ) callconv(.c) bool {
+                send_fn(impl, data_ptr[0..data_len]) catch |e| {
+                    const ename = err_name.format(e);
+                    err_ptr.* = ename.ptr;
+                    err_len.* = ename.len;
+                    return false;
+                };
+                return true;
+            }
+        }.call;
+    }
 
     pub fn sendText(self: *WsBridge, data: []const u8) !void {
         if (self.allocator) |a| {
@@ -98,7 +134,15 @@ pub const WsBridge = struct {
                 self.captured_status = st;
             }
         }
-        try self.sendTextFn(self.impl, data);
+        if (self.sendTextC) |f| {
+            var e_ptr: [*]const u8 = "";
+            var e_len: usize = 0;
+            if (!f(self.impl, data.ptr, data.len, &e_ptr, &e_len)) {
+                return err_name.toError(e_ptr[0..e_len]);
+            }
+            return;
+        }
+        try self.sendTextFn.?(self.impl, data);
     }
 
     pub fn reset(self: *WsBridge) void {
@@ -162,7 +206,11 @@ pub const StreamHeartbeat = struct {
 /// reading with its socket open fails the write, so its request is cancelled and the model it holds is released.
 const SEND_LIMIT_MS: i64 = 30_000;
 /// `SEND_LIMIT_MS`, which a test shortens.
-pub var send_limit_ms: i64 = SEND_LIMIT_MS;
+pub var send_limit_ms: if (builtin.is_test) i64 else void = if (builtin.is_test) SEND_LIMIT_MS else {};
+
+inline fn activeSendLimitMs() i64 {
+    return if (builtin.is_test) send_limit_ms else SEND_LIMIT_MS;
+}
 
 /// `std.Io.net.Stream.Writer`'s socket writer, each send bounded by `send_limit_ms` of no progress (`err` is then
 /// `error.SendTimedOut`), which the kernel's `SO_SNDTIMEO` enforces.
@@ -171,21 +219,38 @@ pub const SocketWriter = struct {
     fd: std.posix.fd_t,
     io: std.Io,
     err: ?anyerror = null,
+    /// Static `@errorName` captured in the unit that latched the write error so cross-unit
+    /// callers (`host.o` <-> `server_api.o`) never interpret a foreign `u16` error ID.
+    err_name: ?[]const u8 = null,
+
+    pub fn hasError(w: *const SocketWriter) bool {
+        return w.err != null or w.err_name != null;
+    }
+
+    pub fn errorName(w: *const SocketWriter) ?[]const u8 {
+        if (w.err_name) |name| return name;
+        if (w.err) |e| return @errorName(e);
+        return null;
+    }
+
+    pub fn localVTable() *const std.Io.Writer.VTable {
+        return &.{ .drain = drain };
+    }
 
     fn init(fd: std.posix.fd_t, io: std.Io, buffer: []u8) SocketWriter {
-        const sock_ms = @max(@as(i64, 1), @min(send_limit_ms, Conn.SHUTDOWN_POLL_MS));
+        const sock_ms: i64 = @max(@as(i64, 1), @min(activeSendLimitMs(), Conn.SHUTDOWN_POLL_MS));
         const limit: std.posix.timeval = .{ .sec = @intCast(@divTrunc(sock_ms, 1000)), .usec = @intCast(@rem(sock_ms, 1000) * 1000) };
         const rc = std.posix.system.setsockopt(fd, std.posix.SOL.SOCKET, std.posix.SO.SNDTIMEO, @ptrCast(&limit), @sizeOf(std.posix.timeval));
         const err = std.posix.errno(rc);
         if (err != .SUCCESS and err != .INVAL and err != .CONNRESET and err != .NOTCONN and err != .PIPE) {
             log.warn("[http] a connection's writes stay unbounded: SO_SNDTIMEO refused ({t})\n", .{err});
         }
-        return .{ .fd = fd, .io = io, .interface = .{ .vtable = &.{ .drain = drain }, .buffer = buffer } };
+        return .{ .fd = fd, .io = io, .interface = .{ .vtable = localVTable(), .buffer = buffer } };
     }
 
     fn drain(io_w: *std.Io.Writer, data: []const []const u8, splat: usize) std.Io.Writer.Error!usize {
         const w: *SocketWriter = @alignCast(@fieldParentPtr("interface", io_w));
-        if (w.err != null) return error.WriteFailed;
+        if (w.hasError()) return error.WriteFailed;
         var iov: [16]std.posix.iovec_const = undefined;
         var n: usize = 0;
         const parts = .{ io_w.buffered(), data[0 .. data.len - 1] };
@@ -206,6 +271,7 @@ pub const SocketWriter = struct {
         if (n == 0) return io_w.consume(0);
         const sent = w.sendWithin(iov[0..n]) catch |e| {
             w.err = e;
+            w.err_name = @errorName(e);
             return error.WriteFailed;
         };
         return io_w.consume(sent);
@@ -214,7 +280,7 @@ pub const SocketWriter = struct {
     /// A send that moved some bytes returns their count; one that moved none in `send_limit_ms` fails.
     fn sendWithin(w: *SocketWriter, iov: []const std.posix.iovec_const) !usize {
         const msg: std.posix.msghdr_const = .{ .name = null, .namelen = 0, .iov = iov.ptr, .iovlen = @intCast(iov.len), .control = null, .controllen = 0, .flags = 0 };
-        const deadline = nowMsMonotonic(w.io) +| send_limit_ms;
+        const deadline = nowMsMonotonic(w.io) +| activeSendLimitMs();
         const wake = server_state.shutdownWakeReadFd();
         var fds = [_]std.posix.pollfd{
             .{ .fd = w.fd, .events = std.posix.POLL.OUT, .revents = 0 },
@@ -228,16 +294,16 @@ pub const SocketWriter = struct {
                 .INTR => continue,
                 .AGAIN => {
                     // The socket's own timeout is one poll slice: the send waits out its limit in slices a shutdown wakes.
-                    if (server_state.shutdown_requested.load(.acquire)) return error.Shutdown;
+                    if (runtime_state.shared().shutdown_requested.load(.acquire)) return error.Shutdown;
                     const left = deadline - nowMsMonotonic(w.io);
                     if (left <= 0) return error.SendTimedOut;
                     const slice_ms = @min(left, Conn.SHUTDOWN_POLL_MS);
                     const n = std.posix.poll(fds[0..nfds], @intCast(slice_ms)) catch return error.SendTimedOut;
                     if (n > 0) {
-                        if (server_state.shutdown_requested.load(.acquire)) return error.Shutdown;
+                        if (runtime_state.shared().shutdown_requested.load(.acquire)) return error.Shutdown;
                         if (nfds == 2 and fds[1].revents != 0) server_state.drainShutdownWakeIfNotRequested();
                     }
-                    if (server_state.shutdown_requested.load(.acquire)) return error.Shutdown;
+                    if (runtime_state.shared().shutdown_requested.load(.acquire)) return error.Shutdown;
                     continue;
                 },
                 .PIPE => return error.BrokenPipe,
@@ -265,6 +331,9 @@ pub const Conn = struct {
     read_buf: [16 * 1024]u8,
     write_state: SocketWriter,
     read_state: std.Io.net.Stream.Reader,
+    /// Static `@errorName` captured when `read_state.err` was latched in a foreign compile unit
+    /// (`server_api.o` -> `host.o`) so the caller never interprets a foreign `u16` error ID.
+    read_err_name: ?[]const u8 = null,
     /// Silence tracker for the streaming keepalive. Stamped by every write
     /// path below, so it measures client-visible silence rather than "time
     /// since the last token" — a buffered tool call keeps producing tokens
@@ -324,6 +393,7 @@ pub const Conn = struct {
         c.io = io;
         c.write_state = SocketWriter.init(stream.socket.handle, io, &c.write_buf);
         c.read_state = stream.reader(io, &c.read_buf);
+        c.read_err_name = null;
         c.ws_mode = null;
         c.early = &.{};
         c.api = .openai;
@@ -348,6 +418,86 @@ pub const Conn = struct {
         c.max_tokens_cut_len = 0;
         c.served_model = null;
         c.heartbeat = .{ .last_write_ms = nowMsMonotonic(io) };
+    }
+
+    /// Name of any latched read error, safe across compile units.
+    pub fn readErrorName(c: *const Conn) ?[]const u8 {
+        if (c.read_err_name) |name| return name;
+        if (c.read_state.err) |re| return @errorName(re);
+        return null;
+    }
+
+    /// RAII guard that rebinds a `Conn`'s `io`, `read_state`, and `write_state` vtables onto
+    /// the calling compile unit under `-Dunits=true`, and restores the caller unit's bindings
+    /// on exit while capturing any newly-latched `read_state.err` / `write_state.err` as static
+    /// `@errorName` strings before leaving the unit where those `u16` error IDs are valid.
+    pub const LocalIoGuard = struct {
+        conn: *Conn = undefined,
+        orig_io: std.Io = undefined,
+        orig_read_io: std.Io = undefined,
+        orig_read_vtable: *const std.Io.Reader.VTable = undefined,
+        orig_read_err_was_null: bool = false,
+        orig_write_io: std.Io = undefined,
+        orig_write_vtable: *const std.Io.Writer.VTable = undefined,
+        orig_write_err_was_null: bool = false,
+        active: bool = false,
+
+        pub fn restore(self: LocalIoGuard) void {
+            if (!self.active) return;
+            const c = self.conn;
+            if (self.orig_read_err_was_null) {
+                if (c.read_state.err) |re| {
+                    c.read_err_name = @errorName(re);
+                    c.read_state.err = null;
+                }
+            }
+            if (self.orig_write_err_was_null) {
+                if (c.write_state.err) |we| {
+                    if (c.write_state.err_name == null) c.write_state.err_name = @errorName(we);
+                    c.write_state.err = null;
+                }
+            }
+            c.io = self.orig_io;
+            c.read_state.io = self.orig_read_io;
+            c.read_state.interface.vtable = self.orig_read_vtable;
+            c.write_state.io = self.orig_write_io;
+            c.write_state.interface.vtable = self.orig_write_vtable;
+        }
+    };
+
+    /// Rebinds `c.io`, `c.read_state`, and `c.write_state` onto this compile unit's vtables
+    /// under `-Dunits=true` (no-op in monolithic/test builds). Pair with `defer guard.restore();`.
+    pub inline fn rebindLocalIo(c: *Conn) LocalIoGuard {
+        return c.rebindLocalIoIf(comptime io_util.unitsEnabled());
+    }
+
+    /// Conditional `rebindLocalIo` gated on a comptime `enabled` flag so unit tests can
+    /// directly exercise the rebind, restore, and error-name capture paths.
+    pub inline fn rebindLocalIoIf(c: *Conn, comptime enabled: bool) LocalIoGuard {
+        if (comptime !enabled) return .{ .active = false };
+        const orig_io = c.io;
+        const orig_read_io = c.read_state.io;
+        const orig_read_vtable = c.read_state.interface.vtable;
+        const orig_write_io = c.write_state.io;
+        const orig_write_vtable = c.write_state.interface.vtable;
+        const local_io = io_util.rebindThreaded(orig_io);
+        const local_reader = c.stream.reader(local_io, &.{});
+        c.io = local_io;
+        c.read_state.io = local_io;
+        c.read_state.interface.vtable = local_reader.interface.vtable;
+        c.write_state.io = local_io;
+        c.write_state.interface.vtable = SocketWriter.localVTable();
+        return .{
+            .conn = c,
+            .orig_io = orig_io,
+            .orig_read_io = orig_read_io,
+            .orig_read_vtable = orig_read_vtable,
+            .orig_read_err_was_null = c.read_state.err == null,
+            .orig_write_io = orig_write_io,
+            .orig_write_vtable = orig_write_vtable,
+            .orig_write_err_was_null = c.write_state.err == null,
+            .active = true,
+        };
     }
 
     /// True when the connection has been silent long enough that a streaming
@@ -428,17 +578,16 @@ pub const Conn = struct {
 
     /// How often a wait for a client's bytes looks at the shutdown flag.
     const SHUTDOWN_POLL_MS: i64 = 100;
-    var awaiting_readers = std.atomic.Value(u32).init(0);
 
     pub fn awaitingReaders() u32 {
-        return awaiting_readers.load(.acquire);
+        return server_state.shared().http_awaiting_readers.load(.acquire);
     }
 
     /// Waits up to `limit_ms` (null: no limit) for bytes to read; false when none came. Every read of a connection
     /// waits here, and the shutdown flag is read first: a client that keeps bytes arriving cannot hold the drain, and
     /// an idle one is let go within `SHUTDOWN_POLL_MS`. Bytes the reader already buffered count as readable.
     fn awaitReadable(c: *Conn, limit_ms: ?i64) error{Shutdown}!bool {
-        if (server_state.shutdown_requested.load(.acquire)) return error.Shutdown;
+        if (runtime_state.shared().shutdown_requested.load(.acquire)) return error.Shutdown;
         if (c.early.len > 0 or c.reader().bufferedLen() > 0) return true;
         const deadline = if (limit_ms) |ms| nowMsMonotonic(c.io) +| ms else null;
         const wake = server_state.shutdownWakeReadFd();
@@ -449,24 +598,24 @@ pub const Conn = struct {
         const nfds: usize = if (wake >= 0) 2 else 1;
         var parked = false;
         defer if (parked) {
-            _ = awaiting_readers.fetchSub(1, .acq_rel);
+            _ = server_state.shared().http_awaiting_readers.fetchSub(1, .acq_rel);
         };
         var slice_ms: i64 = 0;
         while (true) {
             if (slice_ms != 0 and !parked) {
                 parked = true;
-                _ = awaiting_readers.fetchAdd(1, .acq_rel);
+                _ = server_state.shared().http_awaiting_readers.fetchAdd(1, .acq_rel);
             }
             const n = std.posix.poll(fds[0..nfds], @intCast(slice_ms)) catch return true;
             if (n > 0) {
-                if (server_state.shutdown_requested.load(.acquire)) return error.Shutdown;
+                if (runtime_state.shared().shutdown_requested.load(.acquire)) return error.Shutdown;
                 if (fds[0].revents != 0) return true;
                 if (nfds == 2 and fds[1].revents != 0) {
                     server_state.drainShutdownWakeIfNotRequested();
-                    if (server_state.shutdown_requested.load(.acquire)) return error.Shutdown;
+                    if (runtime_state.shared().shutdown_requested.load(.acquire)) return error.Shutdown;
                 }
             }
-            if (server_state.shutdown_requested.load(.acquire)) return error.Shutdown;
+            if (runtime_state.shared().shutdown_requested.load(.acquire)) return error.Shutdown;
             if (deadline) |d| {
                 const left = d - nowMsMonotonic(c.io);
                 if (left <= 0) return false;
@@ -488,13 +637,13 @@ pub const Conn = struct {
     /// Keep close-delimited responses owned until the reader closes: orphaned FIN_WAIT_2
     /// sockets can expire with a reset while a slow client is still consuming the body.
     pub fn close(c: *Conn) void {
-        if (c.write_state.err == null) {
+        if (!c.write_state.hasError()) {
             if (comptime @import("builtin").is_test) _ = close_flushes_for_test.fetchAdd(1, .acq_rel);
             c.flush() catch {};
         }
         const fd = c.stream.socket.handle;
         _ = std.posix.system.shutdown(fd, std.posix.SHUT.WR);
-        const wait_ms: i64 = if (c.write_state.err != null or c.peer_gone)
+        const wait_ms: i64 = if (c.write_state.hasError() or c.peer_gone)
             0
         else if (c.sse_headers_sent and !c.length_framed)
             CLOSE_WAIT_MS
@@ -512,10 +661,10 @@ pub const Conn = struct {
             const nfds: usize = if (wake >= 0) 2 else 1;
             const poll_cap: i64 = if (nfds == 2) std.math.maxInt(i32) else 500;
             var sink: [256]u8 = undefined;
-            while (nowMsMonotonic(c.io) < deadline and !server_state.shutdown_requested.load(.acquire)) {
+            while (nowMsMonotonic(c.io) < deadline and !runtime_state.shared().shutdown_requested.load(.acquire)) {
                 const n = std.posix.poll(fds[0..nfds], @intCast(std.math.clamp(deadline - nowMsMonotonic(c.io), 0, poll_cap))) catch break;
                 if (n == 0) continue;
-                if (server_state.shutdown_requested.load(.acquire)) break;
+                if (runtime_state.shared().shutdown_requested.load(.acquire)) break;
                 if (nfds == 2 and fds[1].revents != 0) server_state.drainShutdownWakeIfNotRequested();
                 if (fds[0].revents == 0) continue;
                 // EOF or reset ends the wait; discard any pipelined request bytes.
@@ -592,7 +741,7 @@ pub const Conn = struct {
     }
 
     pub fn peerClosed(c: *Conn) bool {
-        if (c.peer_gone or c.write_state.err != null) return true;
+        if (c.peer_gone or c.write_state.hasError()) return true;
         const fd = c.stream.socket.handle;
         var fds = [_]std.posix.pollfd{.{
             .fd = fd,
@@ -1057,7 +1206,7 @@ fn crossOriginRefusedCore(
     // server answers on, or at this machine's own `.local` mDNS hostname, is its own page. Arbitrary DNS
     // names remain refused because an external domain can be rebound to this Mac.
     if (isWildcardHost(host)) {
-        if (first_host) |h| if (hostHeaderIpFromValue(h)) |ip| return !update_mod.originMatches(origin, ip, port);
+        if (first_host) |h| if (hostHeaderIpFromValue(h)) |ip| return !http.originMatches(origin, ip, port);
         if (own_local_host) |own| {
             if (own.len > ".local".len and std.ascii.endsWithIgnoreCase(own, ".local")) {
                 if (unique_host) |h| if (hostHeaderNamePortFromValue(h)) |hp| {
@@ -1067,8 +1216,8 @@ fn crossOriginRefusedCore(
                 };
             }
         }
-        if (update_mod.originMatches(origin, "127.0.0.1", port)) return false;
-        if (isIpv6WildcardHost(host) and update_mod.originMatches(origin, "[::1]", port)) return false;
+        if (http.originMatches(origin, "127.0.0.1", port)) return false;
+        if (isIpv6WildcardHost(host) and http.originMatches(origin, "[::1]", port)) return false;
         return true;
     }
     var bracket_buf: [64]u8 = undefined;
@@ -1076,7 +1225,7 @@ fn crossOriginRefusedCore(
         std.fmt.bufPrint(&bracket_buf, "[{s}]", .{host}) catch host
     else
         host;
-    return !update_mod.originMatches(origin, want, port);
+    return !http.originMatches(origin, want, port);
 }
 
 /// Cross-origin guard using a pre-parsed `http_head.ParsedHead` (O(1), zero header rescans).
@@ -1530,7 +1679,7 @@ pub fn readHeadWithin(allocator: std.mem.Allocator, stream: *Conn, hdr_buf: *[MA
 /// from a validated `req_head`, enforces `max_request_bytes`, refuses an `Expect` it does not support (417),
 /// answers `Expect: 100-continue` when the body is still to come, and reads the complete request body within `limit_ms`.
 pub fn readBodyWithin(allocator: std.mem.Allocator, stream: *Conn, req_head: RequestHead, limit_ms: i64) !ReadOutcome {
-    return readBodyWithinLimit(allocator, stream, req_head, limit_ms, server_state.max_request_bytes.load(.monotonic));
+    return readBodyWithinLimit(allocator, stream, req_head, limit_ms, server_state.shared().max_request_bytes.load(.monotonic));
 }
 
 pub fn readBodyWithinLimit(allocator: std.mem.Allocator, stream: *Conn, req_head: RequestHead, limit_ms: i64, max_request_bytes: usize) !ReadOutcome {

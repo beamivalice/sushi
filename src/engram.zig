@@ -1,4 +1,4 @@
-//! Engram: the n-gram hash of the reference `engram.py` (DeepSeek's, which Hy4-Flash shares), the on-disk tables it
+//! Engram: the n-gram hash of the reference `engram.py` (DeepSeek's), the on-disk tables it
 //! indexes, and their read-ahead. A table (tens of GB a module) is read from the checkpoint's shards per lookup and
 //! never loaded. An arch gives the geometry and the tables' names; the tables are fp8 rows with one e8m0 scale per 32
 //! columns. Ported from mlx-serve's `dsv41_engram.zig` (MIT).
@@ -13,62 +13,59 @@ const status = @import("status.zig");
 const catalog_mod = @import("checkpoint_catalog.zig");
 const CheckpointCatalog = catalog_mod.CheckpointCatalog;
 const engram_store = @import("engram_store.zig");
+const store_types = @import("engram_store_types.zig");
+const engram_types = @import("engram_types.zig");
 const expectError = @import("test_expect.zig").expectError;
 
 /// Unified small-row SSD table offload namespace (`src/engram_store.zig`).
 pub const EngramStore = engram_store;
 
-pub const ShardExchange = struct {
-    rank: u32,
-    size: u32,
-    ctx: ?*anyopaque = null,
-    all_gather: *const fn (?*anyopaque, std.mem.Allocator, []const u8, usize, *[8]usize, *[8]usize) anyerror![]u8,
+pub const ShardExchange = engram_types.ShardExchange;
 
-    fn validate(self: ShardExchange) !void {
-        if (self.rank >= self.size or self.size > 8) return error.EngramShard;
+const ShardStatus = enum(u8) { cold, warm, failed, deferred_cold, deferred_warm };
+const ShardDecision = enum { use_cache, send, prepare };
+
+fn shardValidate(self: ShardExchange) !void {
+    if (self.rank >= self.size or self.size > 8) return error.EngramShard;
+}
+
+// All ranks enter even after a local read or allocation failure.
+fn shardVote(self: ShardExchange, gpa: std.mem.Allocator, state: ShardStatus) !ShardDecision {
+    var offsets: [8]usize = undefined;
+    var lens: [8]usize = undefined;
+    const votes = try self.all_gather(self.ctx, gpa, &.{@backingInt(state)}, 1, &offsets, &lens);
+    defer gpa.free(votes);
+    var warm = true;
+    var prepared = true;
+    for (offsets[0..self.size], lens[0..self.size]) |off, len| {
+        if (len != 1 or off >= votes.len) return error.EngramRead;
+        const peer = std.enums.fromInt(ShardStatus, votes[off]) orelse return error.EngramRead;
+        if (peer == .failed) return error.EngramRead;
+        warm = warm and (peer == .warm or peer == .deferred_warm);
+        prepared = prepared and (peer == .warm or peer == .cold);
     }
+    return if (warm) .use_cache else if (prepared) .send else .prepare;
+}
 
-    const Status = enum(u8) { cold, warm, failed, deferred_cold, deferred_warm };
-    const Decision = enum { use_cache, send, prepare };
-
-    // All ranks enter even after a local read or allocation failure.
-    fn vote(self: ShardExchange, gpa: std.mem.Allocator, state: Status) !Decision {
-        var offsets: [8]usize = undefined;
-        var lens: [8]usize = undefined;
-        const votes = try self.all_gather(self.ctx, gpa, &.{@backingInt(state)}, 1, &offsets, &lens);
-        defer gpa.free(votes);
-        var warm = true;
-        var prepared = true;
-        for (offsets[0..self.size], lens[0..self.size]) |off, len| {
-            if (len != 1 or off >= votes.len) return error.EngramRead;
-            const peer = std.enums.fromInt(Status, votes[off]) orelse return error.EngramRead;
-            if (peer == .failed) return error.EngramRead;
-            warm = warm and (peer == .warm or peer == .deferred_warm);
-            prepared = prepared and (peer == .warm or peer == .cold);
-        }
-        return if (warm) .use_cache else if (prepared) .send else .prepare;
-    }
-
-    /// Broadcasts `.failed` so peers abort cleanly without hanging, preserving `err` unless the
-    /// vote itself failed with a non-vote transport error (e.g. `error.TpLost`).
-    fn abortVote(self: ShardExchange, gpa: std.mem.Allocator, err: anyerror) anyerror {
-        _ = self.vote(gpa, .failed) catch |vote_err| if (vote_err != error.EngramRead) return vote_err;
-        return err;
-    }
-};
+/// Broadcasts `.failed` so peers abort cleanly without hanging, preserving `err` unless the
+/// vote itself failed with a non-vote transport error (e.g. `error.TpLost`).
+fn shardAbortVote(self: ShardExchange, gpa: std.mem.Allocator, err: anyerror) anyerror {
+    _ = shardVote(self, gpa, .failed) catch |vote_err| if (vote_err != error.EngramRead) return vote_err;
+    return err;
+}
 
 pub fn tpShardExchange() ?ShardExchange {
     const tp = @import("tp.zig");
     if (!@hasDecl(tp, "allGatherBytes")) return null;
     if (!tp.on() or !tp.configured()) return null;
-    return .{ .rank = tp.rank, .size = tp.size, .all_gather = gatherTpBytes };
+    return .{ .rank = tp.shared().rank, .size = tp.shared().size, .all_gather = gatherTpBytes };
 }
 
 fn gatherTpBytes(_: ?*anyopaque, gpa: std.mem.Allocator, local: []const u8, max_peer_bytes: usize, offsets: *[8]usize, lens: *[8]usize) ![]u8 {
     const tp = @import("tp.zig");
     try tp.waitWorkerIdle();
     var gathered = try tp.allGatherBytes(gpa, local, max_peer_bytes);
-    if (gathered.size != tp.size) {
+    if (gathered.size != tp.shared().size) {
         gathered.deinit(gpa);
         return error.EngramShard;
     }
@@ -104,7 +101,7 @@ const Shard = struct {
 
     fn exchange(self: Shard, table: *const Table, gpa: std.mem.Allocator, ex: ShardExchange) !Table.Raw {
         const raw = table.allocRaw(gpa, self.ids.len) catch |err| {
-            return ex.abortVote(gpa, err);
+            return shardAbortVote(ex, gpa, err);
         };
         errdefer raw.deinit(gpa);
         try self.fill(table, gpa, ex, raw);
@@ -114,21 +111,21 @@ const Shard = struct {
     fn fill(self: Shard, table: *const Table, gpa: std.mem.Allocator, ex: ShardExchange, raw: Table.Raw) !void {
         const scales_ram = table.scales_buf;
         const warm = if (table.cache) |cache| cache.tryLookupAllWithScales(self.ids, raw.w, raw.s, scales_ram, table.sdim) else false;
-        const state: ShardExchange.Status = if (self.stripe == null)
+        const state: ShardStatus = if (self.stripe == null)
             (if (warm) .deferred_warm else .deferred_cold)
         else if (warm) .warm else .cold;
         var late: ?Stripe = null;
         defer if (late) |stripe| stripe.deinit(gpa);
-        switch (try ex.vote(gpa, state)) {
+        switch (try shardVote(ex, gpa, state)) {
             .use_cache => return,
             .prepare => {
                 // A peer missed, or a read-ahead hit was evicted. Agree on preparation errors before any payload.
                 if (self.stripe == null) {
                     late = Stripe.init(table, gpa, self.ids, ex, null) catch |err| {
-                        return ex.abortVote(gpa, err);
+                        return shardAbortVote(ex, gpa, err);
                     };
                 }
-                _ = try ex.vote(gpa, .cold);
+                _ = try shardVote(ex, gpa, .cold);
             },
             .send => {},
         }
@@ -851,7 +848,7 @@ pub const Table = struct {
     }
 
     /// `dtype` is the position of the stored dtype among the ones `locate` was offered.
-    pub const TensorAt = struct { file: []const u8, start: u64, shape: [2]u64, dtype: usize = 0 };
+    pub const TensorAt = engram_types.Table.TensorAt;
 
     /// Resolves `name` in an already-opened `CheckpointCatalog` (zero I/O, zero JSON parsing).
     pub fn locateInCatalog(catalog: *const CheckpointCatalog, name: []const u8, dtypes: []const []const u8) !TensorAt {
@@ -926,7 +923,7 @@ pub const Table = struct {
     }
 
     /// The checkpoint's names of one table's code and scale tensors.
-    pub const Names = struct { weight: []const u8, scale: []const u8 };
+    pub const Names = engram_types.Table.Names;
 
     fn openShardFd(path: [:0]const u8) !c_int {
         return engram_store.openUncachedFd(path) catch {
@@ -996,52 +993,12 @@ pub const Table = struct {
     }
 
     /// Rows `ids` as they sit on disk (host only, any thread).
-    pub const Raw = struct {
-        w: []align(4) u8,
-        s: []align(4) u8,
-
-        pub fn deinit(self: Raw, gpa: std.mem.Allocator) void {
-            gpa.free(self.w);
-            gpa.free(self.s);
-        }
-    };
+    pub const Raw = engram_types.Table.Raw;
 
     /// Caller-owned Cooler buffers whose packed bytes the cache or TP exchange fills in place.
-    const Packed = struct {
-        w: mlx.mlx_array,
-        s: mlx.mlx_array,
+    const Packed = engram_types.Table.Packed;
 
-        pub fn deinit(self: Packed) void {
-            _ = mlx.mlx_array_free(self.w);
-            _ = mlx.mlx_array_free(self.s);
-        }
-
-        pub fn dequant(self: Packed, dt: mlx.mlx_dtype, stream: mlx.mlx_stream) !mlx.mlx_array {
-            var out = mlx.mlx_array_new();
-            errdefer _ = mlx.mlx_array_free(out);
-            try mlx.check(mlx.mlx_dequantize(&out, self.w, self.s, .{ .ctx = null }, mlx.mlx_optional_int.some(32), mlx.mlx_optional_int.some(8), "mxfp8", .{ .ctx = null }, .{ .value = dt, .has_value = true }, stream));
-            return out;
-        }
-    };
-
-    pub const Input = union(enum) {
-        raw: Raw,
-        packed_rows: Packed,
-
-        pub fn deinit(self: Input, gpa: std.mem.Allocator) void {
-            switch (self) {
-                .raw => |raw| raw.deinit(gpa),
-                .packed_rows => |rows| rows.deinit(),
-            }
-        }
-
-        pub fn dequant(self: Input, table: *const Table, n: usize, dt: mlx.mlx_dtype, s: mlx.mlx_stream) !mlx.mlx_array {
-            return switch (self) {
-                .raw => |raw| table.dequantAs(raw, n, dt, s),
-                .packed_rows => |rows| if (n == mlx.getShape(rows.w)[0]) rows.dequant(dt, s) else error.EngramShard,
-            };
-        }
-    };
+    pub const Input = engram_types.Table.Input;
 
     fn stagingArray(dtype: mlx.mlx_dtype, shape: []const c_int, len: usize, bytes: *[]align(4) u8) !mlx.mlx_array {
         const core = @import("tensor/core.zig");
@@ -1072,10 +1029,10 @@ pub const Table = struct {
 
     /// Collective on the calling thread. Every rank supplies the same ids at a drained TP boundary.
     pub fn readSharded(self: *const Table, gpa: std.mem.Allocator, ids: []const u32, ex: ShardExchange) !Raw {
-        try ex.validate();
+        try shardValidate(ex);
         if (ex.size == 1) return self.read(gpa, ids);
         const shard = Shard.init(self, gpa, ids, ex, .{}) catch |err| {
-            return ex.abortVote(gpa, err);
+            return shardAbortVote(ex, gpa, err);
         };
         defer shard.deinit(gpa);
         return shard.exchange(self, gpa, ex);
@@ -1733,8 +1690,8 @@ pub const Prefetch = struct {
         return @alignCast(@fieldParentPtr("pf_node", node));
     }
 
-    fn vtRunBody(node: *engram_store.PrefetchNode, core: *PoolCore) void {
-        fromNode(node).runBody(core);
+    fn vtRunBody(node: *engram_store.PrefetchNode, core: *store_types.PoolCore) void {
+        fromNode(node).runBody(PoolCore.fromHandle(core));
     }
 
     fn vtRetain(node: *engram_store.PrefetchNode) void {
@@ -1761,7 +1718,7 @@ pub const Prefetch = struct {
     pub var starts_for_test: std.atomic.Value(u64) = .init(0);
 
     /// `ids` is `[len][tables.len][nc]` row ids (`Hash.rows`).
-    pub const Spec = struct { at: usize, len: usize, ids: []const u32 };
+    pub const Spec = engram_types.PrefetchSpec;
 
     /// The row ids (`Spec.ids`' layout, `stride` ids a token) of the tokens in the `[lo, hi)` ranges of `slices`, in
     /// order, which the caller frees. A rank that applies only its own shard of a chunk reads these as one `Spec`
@@ -1834,7 +1791,7 @@ pub const Prefetch = struct {
     }
 
     pub fn startSharded(pool: ?*ReadPool, gpa: std.mem.Allocator, tables: []const *const Table, specs: []const Spec, nc: usize, span: usize, ex: ShardExchange) !*Prefetch {
-        try ex.validate();
+        try shardValidate(ex);
         return startImpl(pool, gpa, tables, specs, nc, span, ex, false, false);
     }
 
@@ -1910,7 +1867,7 @@ pub const Prefetch = struct {
         gpa.free(self.tables);
         gpa.destroy(self);
         if (comptime builtin.is_test) if (engram_store.test_hooks.on_prefetch_destroyed) |cb| cb();
-        if (core) |c| c.release();
+        if (core) |c| PoolCore.fromHandle(c).release();
     }
 
     fn freeGrid(gpa: std.mem.Allocator, g: Grid) void {
@@ -2022,6 +1979,14 @@ pub const Prefetch = struct {
         return self.ended.load(.acquire);
     }
 
+    pub fn isSharded(self: *const Prefetch) bool {
+        return self.shard_exchange != null;
+    }
+
+    pub fn spanLen(self: *const Prefetch) usize {
+        return self.span;
+    }
+
     /// Whether `take(at, layer, k)` can return immediately without blocking on background I/O.
     pub fn isReady(self: *const Prefetch, at: usize, layer: usize, k: usize) bool {
         if (self.abandoned.load(.acquire) or self.ended.load(.acquire)) return true;
@@ -2069,7 +2034,7 @@ pub const Prefetch = struct {
                     snap.elapsed_ms, snap.layer, snap.offset, snap.len,
                 });
             }
-            pool.?.quarantine(core.?);
+            ReadPool.fromHandle(pool.?).quarantine(PoolCore.fromHandle(core.?));
         } else {
             if (from_finish) {
                 log.warn("[engram] prefetch finish timed out after {d} ms (layer={d}, offset={d}, len={d}) — detaching prefetch thread\n", .{
@@ -2145,7 +2110,7 @@ pub const Prefetch = struct {
 
     fn takeForExchange(self: *Prefetch, at: usize, layer: usize, k: usize, ex: ShardExchange) !Result {
         return self.takeLocal(at, layer, k) catch |err| {
-            if (ex.size > 1) return ex.abortVote(self.gpa, err);
+            if (ex.size > 1) return shardAbortVote(ex, self.gpa, err);
             return err;
         };
     }
@@ -2250,7 +2215,7 @@ pub const Prefetch = struct {
     pub fn finish(self: *Prefetch) void {
         if (!self.abandoned.load(.acquire)) {
             if (self.pf_node.core) |core| {
-                if (!core.cancelOrWaitPrefetch(&self.pf_node, self.timeout_ns)) {
+                if (!PoolCore.fromHandle(core).cancelOrWaitPrefetch(&self.pf_node, self.timeout_ns)) {
                     const snap = self.diag.snapshot(0, self.timeout_ns, true);
                     self.abandon(snap, true);
                 }
@@ -2293,10 +2258,6 @@ test "engram: Prefetch.sliceIds rejects overflowing slice extents" {
     try expectError(error.EngramRead, Prefetch.sliceIds(testing.allocator, &ids, 0, &.{ .{ 0, std.math.maxInt(usize) }, .{ 0, 1 } }));
 }
 
-test "engram: TP shard reads, exchange, cache and cancellation" {
-    try @import("dsv41/dsv41_engram_tp_test.zig").run(writePatternShard);
-}
-
 test "engram: warm TP staging dequantizes to the same bytes as a table read" {
     try mlx.requireGpu();
     var cache = try RowCache.init(testing.allocator, 8, 256, 8);
@@ -2323,7 +2284,7 @@ test "engram: warm TP staging dequantizes to the same bytes as a table read" {
             fn gather(ctx: ?*anyopaque, gpa: std.mem.Allocator, vote: []const u8, max_peer_bytes: usize, offsets: *[8]usize, lens: *[8]usize) ![]u8 {
                 try testing.expectEqual(@as(usize, 1), max_peer_bytes);
                 const peers: *const u32 = @ptrCast(@alignCast(ctx.?));
-                try testing.expectEqualSlices(u8, &.{@backingInt(ShardExchange.Status.deferred_warm)}, vote);
+                try testing.expectEqualSlices(u8, &.{@backingInt(ShardStatus.deferred_warm)}, vote);
                 const out = try gpa.alloc(u8, peers.*);
                 @memset(out, vote[0]);
                 for (0..peers.*) |i| {
@@ -2343,7 +2304,7 @@ test "engram: warm TP staging dequantizes to the same bytes as a table read" {
         for ([_]mlx.mlx_dtype{ .bfloat16, .float16, .float32 }) |dt| {
             const want = try table.dequantAs(reference, n, dt, stream);
             defer _ = mlx.mlx_array_free(want);
-            const got = try input.dequant(&table, n, dt, stream);
+            const got = try input.dequant(@ptrCast(@alignCast(&table)), n, dt, stream);
             defer _ = mlx.mlx_array_free(got);
             try testing.expectEqualSlices(u8, try mlx.engine.hostResult(u8, want, null), try mlx.engine.hostResult(u8, got, null));
         }
@@ -2378,7 +2339,7 @@ fn writeFp8Fixture(io: std.Io, dir: std.Io.Dir, indexed: bool) !void {
 
 test "engram: the table is found by the index, or by the headers when there is none, and dequantizes as mxfp8" {
     const io = std.Io.Threaded.global_single_threaded.io();
-    const s = mlx.mlx_default_cpu_stream_new();
+    const s = mlx.engine.stream();
     defer _ = mlx.mlx_stream_free(s);
     for ([_]bool{ true, false }) |indexed| {
         var td = testing.tmpDir(.{});
@@ -2451,7 +2412,7 @@ fn patternByte(plane: u8, row: u64, col: u64) u8 {
     return @truncate(row *% 131 +% col *% 7 +% plane *% 91 +% (row >> 8));
 }
 
-fn writePatternShard(io: std.Io, dir: std.Io.Dir, rows: usize) !void {
+pub fn writePatternShard(io: std.Io, dir: std.Io.Dir, rows: usize) !void {
     var hdr_buf: [512]u8 = undefined;
     const hdr = try std.fmt.bufPrint(&hdr_buf, "{{\"layers.1.engram.embed.weight\":{{\"dtype\":\"F8_E4M3\",\"shape\":[{d},64],\"data_offsets\":[0,{d}]}}," ++
         "\"layers.1.engram.embed.scale\":{{\"dtype\":\"F8_E8M0\",\"shape\":[{d},2],\"data_offsets\":[{d},{d}]}}}}", .{ rows, rows * 64, rows, rows * 64, rows * 66 });
@@ -2807,7 +2768,7 @@ test "engram: a prefetch hands each span's rows as a gather of the same ids woul
     var buf: [512]u8 = undefined;
     var t = try Table.open(testing.allocator, buf[0..try td.dir.realPath(io, &buf)], layer1, 4, 64);
     defer t.close();
-    const s = mlx.mlx_default_cpu_stream_new();
+    const s = mlx.engine.stream();
     defer _ = mlx.mlx_stream_free(s);
     // 5 tokens, 2 layers, 2 columns: ids [(token * 2 + layer) * 2 + column]; spans of 2 leave a ragged last one.
     var ids: [5 * 2 * 2]u32 = undefined;
@@ -2970,8 +2931,8 @@ test "engram: a prefetch is the next chunk's only when its grid starts there and
     while (!pf.finished()) try read.tick();
 }
 
-test "engram: a module drawn with its own hash id and a seed, as Hy4-Flash's four are" {
-    // Hy4-Flash: modules at layers 1, 11, 21, 31 hash with the 1-based ids 2, 12, 22, 32; its config lists the
+test "engram: a module drawn with its own hash id and a seed" {
+    // Modules at layers 1, 11, 21, 31 hash with the 1-based ids 2, 12, 22, 32; its config lists the
     // 16 primes of each, which are the derived ones. Multipliers: numpy over an identity map (120818 ids).
     var g: Geometry = .{ .n = 4, .layers = .{ 1, 11, 21, 31 }, .hash_ids = .{ 2, 12, 22, 32 }, .rows = .{ 164994380, 164999008, 165004086, 165008942 }, .max_ngram = 3, .vocab_size = 10312000, .heads = 8, .head_dim = 96, .pad_id = 120002, .compressed_vocab = 120818 };
     const h = try Hash.init(g, 120002);
@@ -4136,10 +4097,10 @@ test "engram: explicit row caps and resident scales are independent of host RAM"
     try testing.expect(!p_tiny.resident_scales);
     try testing.expectEqual(2 * RowCache.bytesFor(4096, 64, 2), p_tiny.totalBytes());
 
-    const saved_total = status.total_mem_override;
-    defer status.total_mem_override = saved_total;
+    const saved_total = status.shared().total_mem_override;
+    defer status.shared().total_mem_override = saved_total;
     for ([_]u64{ 64, 96, 128, 192, 256, 512 }) |ram| {
-        status.total_mem_override = ram * GiB;
+        status.shared().total_mem_override = ram * GiB;
         try testing.expectEqual(base_rc_bytes, cacheBytes(dsv41_geo));
     }
 }
@@ -4360,7 +4321,7 @@ test "engram: sharded exchange preserves EngramReadTimeout and OutOfMemory acros
             if (self.inject_err) |e| return e;
             const out = try gpa.alloc(u8, 2);
             out[0] = local[0];
-            out[1] = @backingInt(ShardExchange.Status.cold);
+            out[1] = @backingInt(ShardStatus.cold);
             offsets[0] = 0;
             offsets[1] = 1;
             lens[0] = 1;
@@ -4388,7 +4349,7 @@ test "engram: sharded exchange preserves EngramReadTimeout and OutOfMemory acros
         pf.abandoned.store(true, .release);
         try expectError(error.EngramReadTimeout, pf.exchangeSharded(0, 0, 0));
         try testing.expectEqual(@as(usize, 1), mock.votes_seen);
-        try testing.expectEqual(@backingInt(ShardExchange.Status.failed), mock.last_vote);
+        try testing.expectEqual(@backingInt(ShardStatus.failed), mock.last_vote);
     }
 
     const NthFailAlloc = struct {
@@ -4429,7 +4390,7 @@ test "engram: sharded exchange preserves EngramReadTimeout and OutOfMemory acros
         var ffa: NthFailAlloc = .{ .parent = testing.allocator, .fail_at = 0 };
         try expectError(error.OutOfMemory, shard.exchange(&table, ffa.allocator(), ex));
         try testing.expectEqual(@as(usize, 1), mock.votes_seen);
-        try testing.expectEqual(@backingInt(ShardExchange.Status.failed), mock.last_vote);
+        try testing.expectEqual(@backingInt(ShardStatus.failed), mock.last_vote);
     }
 
     // 3. OOM inside Shard.fill's `.prepare` fallback (`Stripe.init`) must preserve error.OutOfMemory after voting .failed.
@@ -4443,7 +4404,7 @@ test "engram: sharded exchange preserves EngramReadTimeout and OutOfMemory acros
         var ffa: NthFailAlloc = .{ .parent = testing.allocator, .fail_at = 3 };
         try expectError(error.OutOfMemory, shard.exchange(&table, ffa.allocator(), ex));
         try testing.expectEqual(@as(usize, 2), mock.votes_seen);
-        try testing.expectEqual(@backingInt(ShardExchange.Status.failed), mock.last_vote);
+        try testing.expectEqual(@backingInt(ShardStatus.failed), mock.last_vote);
     }
 
     // 4. A transport failure during the `.failed` vote still propagates (e.g. error.TpLost).
@@ -5013,8 +4974,8 @@ test "engram Table page-cache arm: zero-syscall mmap gather is bit-identical to 
 
     const saved_override = engram_store.engram_warm_override;
     defer engram_store.engram_warm_override = saved_override;
-    const saved_avail = status.available_mem_override;
-    defer status.available_mem_override = saved_avail;
+    const saved_avail = status.shared().available_mem_override;
+    defer status.shared().available_mem_override = saved_avail;
     const saved_hooks = engram_store.test_hooks;
     defer engram_store.test_hooks = saved_hooks;
 
@@ -5029,13 +4990,13 @@ test "engram Table page-cache arm: zero-syscall mmap gather is bit-identical to 
 
     // 1. Tight RAM: F_NOCACHE + pread + RowCache (never warms on a 256 GB full-resident host).
     engram_store.engram_warm_override = null;
-    status.available_mem_override = 20 * (@as(u64, 1) << 30);
+    status.shared().available_mem_override = 20 * (@as(u64, 1) << 30);
     {
         var t = try Table.open(testing.allocator, dir, layer1, 4, 64);
         defer t.close();
         const bytes = t.tableBytes();
         try testing.expectEqual(@as(u64, 4 * 64 + 4 * 2), bytes);
-        try testing.expect(!engram_store.pageCacheEligible(status.available_mem_override.?, bytes));
+        try testing.expect(!engram_store.pageCacheEligible(status.shared().available_mem_override.?, bytes));
         // Full-resident DS4.1 on 256 GB (~40 GiB free, ~20 GiB total Engram tables) also stays off page cache.
         try testing.expect(!engram_store.pageCacheEligible(40 * (@as(u64, 1) << 30), 20 * (@as(u64, 1) << 30)));
         try testing.expect(!t.page_cache);
@@ -5120,8 +5081,8 @@ test "engram Table page-cache arm: zero-syscall mmap gather is bit-identical to 
 
     // 4. enforcePageCacheHeadroom downgrades when planned expert slabs eat the headroom.
     engram_store.engram_warm_override = null;
-    status.available_mem_override = 128 * (@as(u64, 1) << 30);
-    try testing.expect(engram_store.pageCacheEligible(status.available_mem_override.?, total));
+    status.shared().available_mem_override = 128 * (@as(u64, 1) << 30);
+    try testing.expect(engram_store.pageCacheEligible(status.shared().available_mem_override.?, total));
     t.page_cache = true;
     t.enableMappedArm(testing.allocator);
     try testing.expect(t.isMapped());
@@ -5141,12 +5102,12 @@ test "engram Table.enforcePageCacheHeadroom deducts upcoming_bytes against ram_b
 
     const saved_override = engram_store.engram_warm_override;
     defer engram_store.engram_warm_override = saved_override;
-    const saved_avail = status.available_mem_override;
-    defer status.available_mem_override = saved_avail;
+    const saved_avail = status.shared().available_mem_override;
+    defer status.shared().available_mem_override = saved_avail;
 
     const gib: u64 = 1 << 30;
     engram_store.engram_warm_override = null;
-    status.available_mem_override = 200 * gib;
+    status.shared().available_mem_override = 200 * gib;
     var t = try Table.open(testing.allocator, dir, layer1, 4, 64);
     defer t.close();
 
@@ -5184,7 +5145,7 @@ test "engram Table.enforcePageCacheHeadroom deducts upcoming_bytes against ram_b
     try testing.expect(!t.isMapped());
 
     // When host avail is tighter than ram_bytes, upcoming deducts from host avail.
-    status.available_mem_override = 50 * gib;
+    status.shared().available_mem_override = 50 * gib;
     t.page_cache = true;
     t.enableMappedArm(testing.allocator);
     try testing.expect(t.isMapped());

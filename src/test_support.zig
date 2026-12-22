@@ -154,7 +154,6 @@ pub const Exl3MoeHarness = struct {
         };
         h.xfm.scalars = .{ .one = one };
         h.xfm.cells = .{};
-        h.xfm.closures = .{};
         h.xfm.spec = .{};
         if (act_dtype != .float16) {
             const dense = [_]*mlx.mlx_array{ &h.owned[3], &h.owned[4], &h.owned[5], &h.owned[6], &h.owned[7], &h.owned[8] };
@@ -184,9 +183,9 @@ pub const Exl3MoeHarness = struct {
 /// A hand-built Trunk with its config and arch state defined, which every arch dispatch reads; every other field is
 /// undefined, so a test sets what its code path reads. `arch_handle.fixtureHandle` stamps the arch.
 pub fn testTrunk(model_type: []const u8) Trunk {
-    const arch_registry = @import("arch/registry.zig");
+    const arch_meta = @import("arch/meta.zig");
     var xfm: Trunk = undefined;
-    xfm.arch = arch_registry.ofModelType(model_type) orelse arch_registry.default orelse std.meta.tags(arch_registry.Tag)[0];
+    xfm.arch = arch_meta.ofModelType(model_type) orelse std.meta.tags(arch_meta.Tag)[0];
     xfm.config = .{ .model_type = model_type };
     xfm.arch_state = .{};
     return xfm;

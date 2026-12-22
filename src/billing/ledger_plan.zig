@@ -1,16 +1,20 @@
-//! Static-bill / ledger load sizing and chunk planner (MLX-free, host tier). Rank 3 leaf in
-//! the bills DAG: imports only `bills_machine.zig` and `bills_policy.zig` (never `bills_mlx.zig`,
-//! `streaming_budget.zig`, or `bills.zig`) so dropping legacy MLX in 2.0 leaves the static-bill
-//! ledger planner untouched.
+//! Static-bill / ledger load sizing, context resolution, request billing, and chunk planner
+//! (MLX-free, host tier). Rank 4 leaf in the bills DAG: imports only `ledger.zig`, `machine.zig`,
+//! and `policy.zig` (never `budget.zig`, `static_bill.zig`, or `root.zig`).
 const std = @import("std");
+const shared_cell = @import("../shared_cell.zig");
 const arch_config = @import("../arch/config.zig");
 const settings_resolve = @import("../settings_resolve.zig");
 const cooler_side = @import("../cooler_side.zig");
 const model_mod = @import("../model.zig");
 const model_settings = @import("../model_settings.zig");
+const log = @import("../log.zig");
+const prefix_cache_mod = @import("../prefix_cache.zig");
+const metrics = @import("../status.zig");
+const mtp_plan = @import("../mtp_plan.zig");
 const ledger_mod = @import("ledger.zig");
 const prefill_plan = @import("../prefill_plan.zig");
-const launch_state = @import("../server_state.zig");
+const launch_state = @import("../runtime_state.zig");
 const gpu_mem = @import("../gpu_mem.zig");
 const bills_machine = @import("machine.zig");
 const bills_policy = @import("policy.zig");
@@ -173,12 +177,12 @@ pub const StaticChunkDecision = struct {
     tail_alias: bool = false,
 };
 
-/// Whether `config`'s arch bills only on its ledger (its bill answers `ledgerTerms`, and on dual-engine archs it is
-/// running on Sushi Cooler). A load of it that warms is on the ledger (`static_bill.onLedger`), whose arena its forwards
-/// run in under no pool cap; before its load a request is priced by the closed-form terms (D105); a load of it that
-/// serves no request (`sushi kld`) runs uncapped.
+/// Whether `config`'s arch bills only on its ledger (its bill answers `ledgerTerms` and this checkpoint format has no
+/// Cooler gap). A load of it that warms is on the ledger (`static_bill.onLedger`), whose arena its forwards run in
+/// under no pool cap; before its load a request is priced by the closed-form terms (D105); a load of it that serves
+/// no request (`sushi kld`) runs uncapped.
 pub fn ledgerArch(config: *const model_mod.ModelConfig) bool {
-    return arch_config.hasLedgerTerms(config) and cooler_side.onEngine(config);
+    return arch_config.hasLedgerTerms(config) and cooler_side.formatGap(config) == null;
 }
 
 /// A load on the ledger: what its requests hold at `chunk` (the arch's `ledgerTerms`); null for any other.
@@ -235,7 +239,7 @@ pub const LedgerContext = struct { tokens: u32, source: ContextSource };
 /// model bill leaves, computed once by the caller): `--ctx-size`, else the model's `ctx_size` setting, else the context a
 /// session pinned, else `fits`.
 pub fn ledgerContext(config: *const model_mod.ModelConfig, fits: u32) LedgerContext {
-    const manual = model_settings.contextPick(launch_state.server_config.max_context_size, config.overrides.ctx);
+    const manual = model_settings.contextPick(launch_state.shared().server_config.max_context_size, config.overrides.ctx);
     if (manual.value > 0) return .{ .tokens = manual.value, .source = if (manual.source == .flag) .flag else .setting };
     if (config.pinned_context > 0) return .{ .tokens = config.pinned_context, .source = .pinned };
     return .{ .tokens = fits, .source = .auto };
@@ -289,7 +293,7 @@ pub fn isStreamedExperts(config: *const model_mod.ModelConfig) bool {
 /// (`ArenaHost.mount(..., .within_wide)`): on the static ledger (`ledgerArch`), streaming routed experts
 /// (`isStreamedExperts`), with positive borrowable decoder cache (`expert_borrow_bytes > 0`, e.g. DSv4.1 STQ
 /// with CED split) and active cache layers (`expert_cache_bytes > 0`, `expertLayerCount() > 0`).
-/// Returns false for resident loads, non-aliasing archs (Qwen4, Hy4-Flash, Step5, FP4 DSv4.1), and zero-borrow configs.
+/// Returns false for resident loads, non-aliasing archs (Qwen4, Step5, FP4 DSv4.1), and zero-borrow configs.
 pub fn tailAliasesWideArena(config: *const model_mod.ModelConfig) bool {
     return ledgerArch(config) and
         isStreamedExperts(config) and
@@ -367,7 +371,7 @@ fn canTailAliasChunk(can_alias: bool, c: u32, pref_cap: u32, mount_room: ?u64, u
 /// - on GPU builds before `static_bill.open` attaches `config.static_ledger`, checks `gpu_mem.engineHeld().arena != 0`
 ///   (matching `static_bill.open`'s `b.held.arena == 0` and `ArenaHost.mount`'s `wide_baseline == null` gate);
 /// - scans `launch_state.global_registry` (when present) for any sibling `.ready` entry on a static ledger
-///   (catching `unseen == 0` siblings) or on Cooler (`cooler_side.onEngine`), using `tryLock` so a contended
+///   (catching `unseen == 0` siblings) or another ready Cooler model, using `tryLock` so a contended
 ///   caller never deadlocks.
 fn otherModelHoldsSharedArena(config: *const model_mod.ModelConfig) bool {
     if (ledger_mod.unseenBeside(config.static_ledger) != 0) return true;
@@ -376,22 +380,7 @@ fn otherModelHoldsSharedArena(config: *const model_mod.ModelConfig) bool {
             if (gpu_mem.engineHeld().arena != 0) return true;
         }
     }
-    if (launch_state.global_registry) |reg| {
-        if (reg.mutex.tryLock()) {
-            defer reg.mutex.unlock(reg.io);
-            var it = reg.entries.valueIterator();
-            while (it.next()) |ep| {
-                const e = ep.*;
-                if (e.state != .ready) continue;
-                const ec = e.config orelse continue;
-                if (ec == config) continue;
-                if (config.static_ledger != null and ec.static_ledger == config.static_ledger) continue;
-                if (ec.static_ledger != null or cooler_side.onEngine(ec)) return true;
-            }
-        } else {
-            return true;
-        }
-    }
+    if (launch_state.otherReadyArenaHoldsShared(config)) return true;
     return false;
 }
 
@@ -725,7 +714,7 @@ pub fn refusedBeforePlans(config: *const model_mod.ModelConfig, b: ChunkBounds, 
 /// Fixes, with the load's chunk, the widest chunk a prefill runs beside a decoding request
 /// (`sched_policy.interleaveChunkAt`): within `chunk`, so the chunk's bill and its warm cover it.
 pub fn fixInterleaveChunk(config: *model_mod.ModelConfig, chunk: u32) u32 {
-    config.interleave_prefill_chunk = @import("../sched_policy.zig").interleaveChunkAt(arch_config.interleaveChunk(config), cooler_side.onEngine(config), chunk);
+    config.interleave_prefill_chunk = @import("../sched_policy.zig").interleaveChunkAt(arch_config.interleaveChunk(config), true, chunk);
     return config.interleave_prefill_chunk;
 }
 
@@ -820,16 +809,20 @@ pub fn ledgerWarmRequestBill(config: *const model_mod.ModelConfig, kv_bits: u64,
     return t.at(bills_policy.warmReach(config, chunk));
 }
 
-/// Test seam: false makes the load-time pin the width again.
-pub var per_request_chunk_override: ?bool = null;
+pub const SharedState = struct {
+    per_request_chunk_override: ?bool = null,
+    adaptive_chunk_override: ?bool = null,
+    context_bills_priced: std.atomic.Value(u64) = .init(0),
+};
+pub const state_cell = shared_cell.Shared(SharedState, "billing_ledger_plan_state", .{});
+pub inline fn shared() *SharedState {
+    return state_cell.get();
+}
 
 pub fn perRequestPrefillChunkEnabled(config: *const model_mod.ModelConfig) bool {
     if (!config.perRequestPrefillChunk()) return false;
-    return per_request_chunk_override orelse true;
+    return shared().per_request_chunk_override orelse true;
 }
-
-/// Test seam: false turns the per-chunk adaptive width off.
-pub var adaptive_chunk_override: ?bool = null;
 
 /// The per-chunk adaptive width: subordinate to the per-request gate, and only where the bounds leave the width a
 /// choice: min == max pins it and turns widening off.
@@ -839,7 +832,7 @@ pub fn adaptivePrefillChunkEnabled(config: *const model_mod.ModelConfig) bool {
     if (!perRequestPrefillChunkEnabled(config)) return false;
     const b = chunkBoundsOf(config);
     if (b.min >= b.max) return false;
-    return adaptive_chunk_override orelse true;
+    return shared().adaptive_chunk_override orelse true;
 }
 
 /// The narrowest width a request can step down to on the per-request ladder: its floor. Null where the width is pinned
@@ -943,7 +936,752 @@ pub fn retainedSsmCheckpointBytes(config: *const model_mod.ModelConfig, seq: u64
     const span: u64 = seq -| @min(matched, seq);
     var n: u64 = seq / stride -| @min(matched, seq) / stride;
     if (prefill_plan.endSnapshotTaken(@intCast(span), matched > 0, prefill_plan.SSM_SNAPSHOT_BACKOFF)) n += 1;
-    if (launch_state.ssm_checkpoint_max > 0) n = @min(n, launch_state.ssm_checkpoint_max);
+    if (launch_state.shared().ssm_checkpoint_max > 0) n = @min(n, launch_state.shared().ssm_checkpoint_max);
     if (bills_policy.ssmResidentCap(config)) |cap| n = @min(n, cap);
     return n *| per_cp;
+}
+
+// ── Context Resolution & Memory-Sized Context ──
+
+pub fn autoContextFor(config: *const model_mod.ModelConfig) u32 {
+    if (bills_policy.billedAutoContext(config)) return bills_policy.billedAdvertisedContext(config, computeMemoryContext(config));
+    return bills_policy.autoContextFrom(computeMemoryContext(config), config.contextCap(), config.defaultContext());
+}
+
+pub fn getEffectiveContextLength(config: *const model_mod.ModelConfig) u32 {
+    if (bills_policy.manualContext(config) > 0) return bills_policy.manualContext(config);
+    if (config.pinned_context > 0) return config.pinned_context;
+    return autoContextFor(config);
+}
+
+/// The largest context this model's per-token footprint fits under the ceiling now, ignoring the
+/// checkpoint's own maximum.
+pub fn computeMemoryContext(config: *const model_mod.ModelConfig) u32 {
+    const active_mem: usize = gpu_mem.activeBytes();
+    return memoryContextAt(config, bills_policy.effectiveCeilingForConfig(config, bills_machine.currentGpuMemoryCeiling(active_mem)), bills_machine.promisedActive(active_mem, config));
+}
+
+/// `computeMemoryContext` at one reading of the ceiling and active memory.
+pub fn memoryContextAt(config: *const model_mod.ModelConfig, ceiling: u64, active_mem: u64) u32 {
+    const chunk: u64 = if (config.static_prefill_chunk != 0) config.static_prefill_chunk else blk: {
+        const b = chunkBoundsOf(config);
+        break :blk @intCast(prefill_plan.effectivePrefillChunk(
+            config.prefillScoreHeadDim(),
+            config.num_attention_heads,
+            0,
+            config.has_sliding_window,
+            config.isMoe(),
+            config.longCtxGated(),
+            config.pinned_prefill_chunk,
+            checkpointStrideBase(config),
+            b.max_given,
+        ));
+    };
+    return memoryContextAtChunk(config, bills_policy.defaultKvBits(config), ceiling, active_mem, chunk);
+}
+
+/// `memoryContextAt` for a given prefill width, before the checkpoint's position cap.
+pub fn memoryContextAtChunk(config: *const model_mod.ModelConfig, kv_bits: u64, ceiling: u64, active_mem: u64, chunk: u64) u32 {
+    if (config.num_attention_heads == 0) return 16384;
+    if (config.static_ledger) |l| if (ledgerArch(config)) return l.context.load(.acquire);
+    if (config.longCtxGated()) {
+        return maxSushiContextAtWidth(config, kv_bits, bills_policy.contextBudget(config, ceiling, active_mem), null, .{ .mtp_on = bills_policy.mtpHeadDefaultOn(config) });
+    }
+    if (bills_policy.billingOf(config).request_bill_context_upper) |f| if (f(config)) |upper| {
+        return maxSushiContextUpTo(config, upper, kv_bits, bills_policy.contextBudget(config, ceiling, active_mem), chunk, .{});
+    };
+    if (bills_policy.billingOf(config).memory_context) |f| if (f(config, kv_bits, ceiling, active_mem, chunk)) |ctx| return ctx;
+    const per_tok: u64 = bills_policy.sessionBytesPerToken(config, kv_bits);
+    return bills_policy.safeContextForBudget(
+        ceiling,
+        active_mem,
+        bills_policy.ctxCacheShare(ceiling, active_mem, bills_policy.ctxSizingCacheReserve(config)) +| bills_policy.prefillTransientReserve(config, kv_bits, chunk),
+        per_tok,
+        0,
+    );
+}
+
+pub fn advertisedContextAt(config: *const model_mod.ModelConfig, kv_bits: u64, ceiling: u64, active_mem: u64, chunk: u64) u32 {
+    return bills_policy.autoContextFrom(memoryContextAtChunk(config, kv_bits, ceiling, active_mem, chunk), config.contextCap(), config.defaultContext());
+}
+
+/// The widest rung, at most `width`, that advertises the same auto context as the narrowest.
+pub fn contextNeutralChunk(config: *const model_mod.ModelConfig, kv_bits: u64, ceiling: u64, active_mem: u64, width: u32) u32 {
+    const narrowest = bills_policy.PREFILL_CHUNK_LADDER[bills_policy.PREFILL_CHUNK_LADDER.len - 1];
+    const floor = advertisedContextAt(config, kv_bits, ceiling, active_mem, narrowest);
+    for (bills_policy.PREFILL_CHUNK_LADDER) |chunk| {
+        if (chunk > width) continue;
+        if (advertisedContextAt(config, kv_bits, ceiling, active_mem, chunk) >= floor) return chunk;
+    }
+    return narrowest;
+}
+
+/// PURE: the widest prefill chunk this machine can afford for this model.
+pub fn resolvePrefillChunk(
+    config: *const model_mod.ModelConfig,
+    kv_bits: u64,
+    ceiling: u64,
+    active_mem: u64,
+    ctx_kv_bytes: u64,
+    hot_cache_ask: u64,
+) u32 {
+    if (bills_policy.billingOf(config).neutral_chunk_width) |f| if (f(config)) |width| return contextNeutralChunk(config, kv_bits, ceiling, active_mem, width);
+    const top: u32 = switch (settings_resolve.chunkBounds(config)) {
+        .bounds => |b| if (b.max_given) b.max else settings_resolve.chunk_rung_top,
+        .refused => settings_resolve.chunk_rung_top,
+    };
+    const cap: u64 = bills_policy.prefillChunkCap(config, ceiling, active_mem, ctx_kv_bytes, hot_cache_ask);
+    for (bills_policy.PREFILL_CHUNK_LADDER) |chunk| {
+        if (chunk > top) continue;
+        if (bills_policy.prefillTransientReserve(config, kv_bits, chunk) <= cap) return chunk;
+    }
+    return bills_policy.PREFILL_CHUNK_LADDER[bills_policy.PREFILL_CHUNK_LADDER.len - 1];
+}
+
+/// The chunk this model is billed at, and therefore runs at (`chunk_override` 0 = none).
+pub fn billedPrefillChunk(
+    config: *const model_mod.ModelConfig,
+    kv_bits: u64,
+    ceiling: u64,
+    active_mem: u64,
+    ctx_kv_bytes: u64,
+    hot_cache_ask: u64,
+    chunk_override: u32,
+) u32 {
+    if (chunk_override > 0) return chunk_override;
+    return resolvePrefillChunk(config, kv_bits, ceiling, active_mem, ctx_kv_bytes, hot_cache_ask);
+}
+
+/// The context KV the chunk sizer must leave standing under an explicit `--ctx-size` (0 while auto).
+pub fn sizerCtxKvBytes(config: *const model_mod.ModelConfig, kv_bits: u64) u64 {
+    if (bills_policy.manualContext(config) == 0) return 0;
+    return bills_policy.sessionBytesPerToken(config, kv_bits) *| bills_policy.manualContext(config) +| bills_policy.slotRingBytes(config, kv_bits);
+}
+
+/// The sizer's width for this model right now, without pinning it.
+pub fn sizerPrefillChunkNow(config: *const model_mod.ModelConfig) u32 {
+    const active_now: usize = gpu_mem.activeBytes();
+    const ceiling = bills_policy.effectiveCeilingForConfig(config, bills_machine.currentGpuMemoryCeiling(active_now));
+    const active_mem: usize = bills_machine.promisedActive(active_now, config);
+    const kv_bits: u64 = bills_policy.defaultKvBits(config);
+    const hot_cache_ask = if (config.longCtxGated()) bills_policy.resolvedPrefixCacheMemFor(config) else bills_policy.legacyPrefixCacheAsk(config);
+    return billedPrefillChunk(config, kv_bits, ceiling, active_mem, sizerCtxKvBytes(config, kv_bits), hot_cache_ask, 0);
+}
+
+/// Freeze this model's prefill chunk at load, from live memory. Idempotent.
+pub fn pinPrefillChunk(config: *model_mod.ModelConfig) u32 {
+    if (config.pinned_prefill_chunk == 0) {
+        const active_now: usize = gpu_mem.activeBytes();
+        const ceiling = bills_policy.effectiveCeilingForConfig(config, bills_machine.currentGpuMemoryCeiling(active_now));
+        const active_mem: usize = bills_machine.promisedActive(active_now, config);
+        const kv_bits: u64 = bills_policy.defaultKvBits(config);
+        const hot_cache_ask = if (config.longCtxGated()) bills_policy.resolvedPrefixCacheMemFor(config) else bills_policy.legacyPrefixCacheAsk(config);
+        const b = chunkBoundsOf(config);
+        const sized = billedPrefillChunk(
+            config,
+            kv_bits,
+            ceiling,
+            active_mem,
+            sizerCtxKvBytes(config, kv_bits),
+            hot_cache_ask,
+            0,
+        );
+        config.pinned_prefill_chunk = switch (loadChunkWithin(b, sized)) {
+            .chunk => |c| c,
+            .refused => |r| r.min,
+        };
+        {
+            const cache_mem: usize = gpu_mem.cacheBytes();
+            log.debug("[prefill] pinned {d}: ceiling {d} MB, active {d} MB, cache {d} MB, system available {d} MB, working set {d} MB\n", .{
+                config.pinned_prefill_chunk,
+                ceiling >> 20,
+                active_mem >> 20,
+                cache_mem >> 20,
+                metrics.getAvailableMemBytes() >> 20,
+                bills_machine.ceilingNow().working_set >> 20,
+            });
+        }
+        if (config.longCtxGated() and !b.max_given) {
+            const share_only = resolvePrefillChunk(config, kv_bits, ceiling, active_mem, 0, hot_cache_ask);
+            if (share_only > config.pinned_prefill_chunk) {
+                log.info("[prefill] chunk {d} (ctx bar: the --ctx-size KV bill; share-only would allow {d})\n", .{ config.pinned_prefill_chunk, share_only });
+            }
+        }
+        if (b.raised_by_min) log.info("[prefill] the given prefill chunk min {d} is above the model's default max {d}: the max is {d}\n", .{ b.min, settings_resolve.defaultChunkMax(config), b.max });
+        var buf: [256]u8 = undefined;
+        if (prefillChunkLoadLine(&buf, config, config.pinned_prefill_chunk, b.max)) |line| log.info("{s}", .{line});
+        const beside = fixInterleaveChunk(config, config.pinned_prefill_chunk);
+        if (beside != 0 and beside < config.pinned_prefill_chunk) log.info("[prefill] a chunk beside a decoding request runs {d} rows\n", .{beside});
+    }
+    return config.pinned_prefill_chunk;
+}
+
+/// The load line for the frozen width, null when there is nothing to say.
+pub fn prefillChunkLoadLine(buf: []u8, config: *const model_mod.ModelConfig, pinned: u32, max: u32) ?[]const u8 {
+    if (perRequestPrefillChunkEnabled(config)) {
+        const widest = widestServedRung(config);
+        return std.fmt.bufPrint(buf, "Prefill chunk: per request, up to {d} at a short prompt (the widest rung each request's bill admits); load-time fallback {d}\n", .{ widest, pinned }) catch null;
+    }
+    if (bills_policy.billingOf(config).prefill_chunk_load_line) |f| if (f(config, buf, pinned, @as(usize, max))) |line| return line;
+    if (pinned >= max) return null;
+    return std.fmt.bufPrint(buf, "Prefill chunk: {d} tokens (memory-sized down from {d}; --prefill-chunk-max sets the most)\n", .{ pinned, max }) catch null;
+}
+
+pub fn planHotCache(
+    config: *const model_mod.ModelConfig,
+    kv_bits: u64,
+    ceiling: u64,
+    active_weights: u64,
+    ctx_tokens: u64,
+    sizer_ctx_kv: u64,
+    requested: u64,
+    chunk_override: u32,
+) bills_policy.HotCachePlan {
+    const chunk = billedPrefillChunk(config, kv_bits, ceiling, active_weights, sizer_ctx_kv, requested, chunk_override);
+    const reserve_chunk = clampReserveWidth(config, chunk);
+    const reserve = bills_policy.prefillTransientReserve(config, kv_bits, reserve_chunk);
+    const ctx_kv: u64 = bills_policy.sessionBytesPerToken(config, kv_bits) *| ctx_tokens +| bills_policy.slotRingBytes(config, kv_bits);
+    return .{
+        .chunk = chunk,
+        .reserve_chunk = reserve_chunk,
+        .reserve = reserve,
+        .ctx_kv = ctx_kv,
+        .budget = bills_policy.clampedPrefixCacheMem(requested, ceiling, active_weights, ctx_kv, reserve),
+    };
+}
+
+pub fn ssdFirstSessionTokensNow(config: *const model_mod.ModelConfig, kv_bits: u64, ceiling: u64, active_mem: u64, chunk: u32) u32 {
+    if (bills_policy.billedAutoContext(config)) return bills_policy.billedAdvertisedContext(config, memoryContextAtChunk(config, kv_bits, ceiling, active_mem, chunk));
+    return bills_policy.resolvedContextForLoad(
+        bills_policy.manualContext(config),
+        config.pinned_context,
+        ceiling,
+        active_mem,
+        bills_policy.ctxCacheShare(ceiling, active_mem, bills_policy.ctxSizingCacheReserve(config)),
+        bills_policy.prefillTransientReserve(config, kv_bits, chunk),
+        bills_policy.sessionBytesPerToken(config, kv_bits),
+        config.contextCap(),
+        config.defaultContext(),
+    );
+}
+
+pub fn ssdFirstSessionKvBytes(config: *const model_mod.ModelConfig, kv_bits: u64, ceiling: u64, active_mem: u64, chunk: u32) u64 {
+    return bills_policy.sessionBytesPerToken(config, kv_bits) *|
+        ssdFirstSessionTokensNow(config, kv_bits, ceiling, active_mem, chunk) +| bills_policy.slotRingBytes(config, kv_bits);
+}
+
+pub fn ramFirstContextForLoad(config: *const model_mod.ModelConfig, kv_bits: u64, active_mem: u64, chunk: u32) u32 {
+    const ceiling = bills_policy.effectiveCeilingForConfig(config, bills_machine.currentGpuMemoryCeiling(active_mem));
+    if (bills_policy.billedAutoContext(config)) return bills_policy.billedAdvertisedContext(config, memoryContextAtChunk(config, kv_bits, ceiling, active_mem, chunk));
+    return bills_policy.resolvedContextForLoad(
+        bills_policy.manualContext(config),
+        config.pinned_context,
+        ceiling,
+        active_mem,
+        bills_policy.ctxCacheShare(ceiling, active_mem, bills_policy.ctxSizingCacheReserve(config)),
+        bills_policy.prefillTransientReserve(config, kv_bits, chunk),
+        bills_policy.sessionBytesPerToken(config, kv_bits),
+        config.contextCap(),
+        config.defaultContext(),
+    );
+}
+
+/// Bytes one cached session at `ctx_tokens` holds.
+pub fn oneSessionEntryBytes(config: *const model_mod.ModelConfig, kv_bits: u64, ctx_tokens: u64, chunk: u64) u64 {
+    const ring = config.swaRingBytes() +| @as(u64, prefix_cache_mod.RING_CHECKPOINT_MAX) *| config.swaRingCheckpointBytes();
+    return bills_policy.sessionBytesPerToken(config, kv_bits) *| (ctx_tokens +| @max(chunk, @as(u64, settings_resolve.chunk_rung_top))) +|
+        config.qsaRingBytes() +| bills_policy.kvBytesPerTokenAtBits(ring, kv_bits) +| retainedSsmCheckpointBytes(config, ctx_tokens, 0, chunk);
+}
+
+pub fn oneSessionFor(config: *const model_mod.ModelConfig, kv_bits: u64, ceiling: u64, active_mem: u64, claim: u64, ctx_tokens: u64, chunk: u64) bills_policy.OneSession {
+    const bill = prefillNeededAtChunk(config, ctx_tokens, 0, kv_bits, chunk, .{ .mtp_on = bills_policy.mtpHeadDefaultOn(config) });
+    return .{
+        .session = oneSessionEntryBytes(config, kv_bits, ctx_tokens, chunk),
+        .room = ceiling -| (active_mem +| claim +| bill),
+        .bill = bill,
+        .claim = claim,
+    };
+}
+
+// ── Streamed / Ledger Arena & Load Requirement Sizing ──
+
+/// The KV a streamed load plans to hold across `max(1, config.max_concurrent)` concurrent requests.
+pub fn expertStreamingPlannedKvBytes(config: *const model_mod.ModelConfig) u64 {
+    const conc: u64 = @max(1, config.max_concurrent);
+    const seq: u64 = expertStreamingPlannedSeq(config);
+    if (ledgerRequestBeforeLoad(config, seq)) |bill| return conc *| bill;
+    const kv_bits = bills_policy.defaultKvBits(config);
+    const one_slot = bills_policy.sessionBytesPerToken(config, kv_bits) *| seq +| bills_policy.slotRingBytes(config, kv_bits);
+    return conc *| one_slot;
+}
+
+pub fn expertStreamingServingBytes(config: *const model_mod.ModelConfig) u64 {
+    const conc: u64 = @max(1, config.max_concurrent);
+    const seq: u64 = expertStreamingPlannedSeq(config);
+    if (ledgerRequestBeforeLoad(config, seq)) |bill| return conc *| bill;
+    const b = chunkBoundsOf(config);
+    const chunk: u64 = if (config.pinned_prefill_chunk > 0) config.pinned_prefill_chunk else perRequestFloorWidth(config) orelse
+        (if (b.max_given) b.max else b.min);
+    const kv_bits = bills_policy.defaultKvBits(config);
+    const one_prefill = prefillNeededAtChunk(config, @max(seq, chunk), 2048, kv_bits, chunk, .{}) -| config.expert_fill_peak_bytes -| config.expertPoolBytes();
+    const extra_slots = (conc -| 1) *| (bills_policy.sessionBytesPerToken(config, kv_bits) *| seq +| bills_policy.slotRingBytes(config, kv_bits));
+    return one_prefill +| extra_slots;
+}
+
+/// Preferred prefill chunk rung reserved by a static-bill ledger load before filling marginal
+/// expert cache slots (#1156).
+pub fn streamedLedgerArenaChunk(config: *const model_mod.ModelConfig) u32 {
+    var bbuf: [256]u8 = undefined;
+    const b: ChunkBounds = switch (prefillChunkBounds(&bbuf, config)) {
+        .bounds => |bounds| bounds,
+        .refused => return bills_policy.PREFILL_CHUNK_LADDER[bills_policy.PREFILL_CHUNK_LADDER.len - 1],
+    };
+    if (!ledgerArch(config) or !isStreamedExperts(config)) return b.min;
+    if (b.min_given or b.min >= b.max or config.expert_cache_bytes == 0 or config.expert_cache_slots <= 2) return b.min;
+    const per_slot = config.expert_cache_bytes / config.expert_cache_slots;
+    if (config.expert_shape.layer_floor_bytes > 0) {
+        const layers: u64 = @intCast(config.expertLayerCount());
+        if (config.expert_cache_bytes -| per_slot < layers *| config.expert_shape.layer_floor_bytes) return b.min;
+    }
+    const can_alias = canTailAliasNow(config);
+    const kv = bills_policy.defaultKvBits(config);
+    const ladder_min: u32 = bills_policy.PREFILL_CHUNK_LADDER[bills_policy.PREFILL_CHUNK_LADDER.len - 1];
+    const base_chunk: u32 = @min(b.min, ladder_min);
+    const base_floor = bills_policy.warmChunkPeakBytes(config, kv, base_chunk);
+    const raw_floor = if (b.min == base_chunk) base_floor else bills_policy.warmChunkPeakBytes(config, kv, b.min);
+    const floor_arena = if (can_alias)
+        tailAliasedArenaBytes(config, raw_floor, base_floor, base_floor)
+    else
+        raw_floor;
+    const cap = if (can_alias) streamedPreferredChunkCapFor(config, b) else streamedPreferredChunkCap(b);
+    return ascendStreamedArenaChunk(config, b, cap, can_alias, floor_arena, base_floor, kv, per_slot);
+}
+
+fn ascendStreamedArenaChunk(
+    config: *const model_mod.ModelConfig,
+    b: ChunkBounds,
+    cap: u32,
+    can_alias: bool,
+    floor_arena: u64,
+    base_floor: u64,
+    kv: u64,
+    per_slot: u64,
+) u32 {
+    var cands_buf: [settings_resolve.static_chunk_rungs.len]u32 = undefined;
+    const cands = staticChunkCandidates(b, &cands_buf);
+    var reserved: u32 = b.min;
+    var prev_net: u64 = floor_arena;
+    var i: usize = cands.len;
+    while (i > 0) {
+        i -= 1;
+        const c = cands[i];
+        if (c <= b.min) continue;
+        if (c > cap) break;
+        const raw_c = bills_policy.warmChunkPeakBytes(config, kv, c);
+        const net = if (can_alias)
+            tailAliasedArenaBytes(config, raw_c, base_floor, base_floor)
+        else
+            raw_c;
+        const step_delta = net -| prev_net;
+        const total_delta = net -| floor_arena;
+        if (config.expert_cache_bytes >= streamedArenaCacheRatio(c) *| total_delta or step_delta <= per_slot) {
+            reserved = c;
+            prev_net = net;
+        } else {
+            break;
+        }
+    }
+    return reserved;
+}
+
+/// Preferred prefill chunk rung reserved by an off-ledger streamed load (e.g. Mistral 5)
+/// using the same ascending incremental walk as `streamedLedgerArenaChunk`.
+pub fn streamedOffLedgerArenaChunk(config: *const model_mod.ModelConfig) u32 {
+    var bbuf: [256]u8 = undefined;
+    const b: ChunkBounds = switch (prefillChunkBounds(&bbuf, config)) {
+        .bounds => |bounds| bounds,
+        .refused => return bills_policy.PREFILL_CHUNK_LADDER[bills_policy.PREFILL_CHUNK_LADDER.len - 1],
+    };
+    if (ledgerArch(config) or !isStreamedExperts(config)) return b.min;
+    if (b.min_given or b.min >= b.max or config.expert_cache_bytes == 0 or config.expert_cache_slots <= 2) return b.min;
+    const per_slot = config.expert_cache_bytes / config.expert_cache_slots;
+    if (config.expert_shape.layer_floor_bytes > 0) {
+        const layers: u64 = @intCast(config.expertLayerCount());
+        if (config.expert_cache_bytes -| per_slot < layers *| config.expert_shape.layer_floor_bytes) return b.min;
+    }
+    const kv = bills_policy.defaultKvBits(config);
+    const floor_arena = bills_policy.warmChunkPeakBytes(config, kv, b.min);
+    const cap = streamedPreferredChunkCap(b);
+    return ascendStreamedArenaChunk(config, b, cap, false, floor_arena, floor_arena, kv, per_slot);
+}
+
+/// Arena bytes reserved beside a static-bill ledger load for a precomputed `chunk` rung.
+pub fn ledgerArenaFloorBytesForChunk(config: *const model_mod.ModelConfig, chunk: u32) u64 {
+    const kv = bills_policy.defaultKvBits(config);
+    const unaliased = bills_policy.warmChunkPeakBytes(config, kv, chunk);
+    if (!canTailAliasNow(config)) return unaliased;
+    var bbuf: [256]u8 = undefined;
+    const base_chunk: u32 = switch (prefillChunkBounds(&bbuf, config)) {
+        .bounds => |b| blk: {
+            if (chunk > streamedPreferredChunkCapFor(config, b)) return unaliased;
+            break :blk tailAliasBaseChunk(b);
+        },
+        .refused => @min(chunk, bills_policy.PREFILL_CHUNK_LADDER[bills_policy.PREFILL_CHUNK_LADDER.len - 1]),
+    };
+    const base_floor = if (chunk == base_chunk) unaliased else bills_policy.warmChunkPeakBytes(config, kv, base_chunk);
+    return tailAliasedArenaBytes(config, unaliased, base_floor, base_floor);
+}
+
+/// Arena bytes reserved beside a static-bill ledger load before load-time plan recording.
+pub fn ledgerArenaFloorBytes(config: *const model_mod.ModelConfig) u64 {
+    return ledgerArenaFloorBytesForChunk(config, streamedLedgerArenaChunk(config));
+}
+
+/// What a load on the ledger commits beside its weights and slots that is known before it loads.
+pub fn ledgerBesideLoadBytes(config: *const model_mod.ModelConfig) u64 {
+    return ledgerBesideLoadBytesFor(config, ledgerArenaFloorBytes(config));
+}
+
+/// Budget an unbudgeted ledger load desires when opening beside ready ledger donors.
+pub fn ledgerDesiredBudget(config: *const model_mod.ModelConfig, held_bytes: u64) u64 {
+    return ledgerDesiredBudgetFor(config, held_bytes, ledgerArenaFloorBytes(config));
+}
+
+/// Off-ledger dynamic warm request bill at `chunk`-row chunks, lending no decoder pool.
+pub fn offLedgerWarmRequestBill(config: *const model_mod.ModelConfig, kv_bits: u64, chunk: u64, mtp_on: bool) u64 {
+    const longest = bills_policy.warmLongestPrompt(config, chunk);
+    var probe = config.*;
+    if (bills_policy.manualContext(config) == 0 and config.pinned_context == 0) probe.pinned_context = @intCast(longest + bills_policy.WARM_REPLY_TOKENS);
+    return prefillNeededAtChunkUnlent(&probe, longest, bills_policy.WARM_REPLY_TOKENS, kv_bits, chunk, .{ .mtp_on = mtp_on });
+}
+
+/// What a load's served warm needs free past what the load holds.
+pub fn warmNeedBytes(config: *const model_mod.ModelConfig) u64 {
+    if (ledgerRequestBeforeLoad(config, bills_policy.warmReach(config, chunkBeforeLoad(config)))) |bill| return bill;
+    const floor: u64 = bills_policy.PREFILL_CHUNK_LADDER[bills_policy.PREFILL_CHUNK_LADDER.len - 1];
+    const request = offLedgerWarmRequestBill(config, bills_policy.defaultKvBits(config), floor, bills_policy.mtpHeadDefaultOn(config) or config.drafterOn());
+    return @max(bills_policy.warmFloorChunkBytes(config), request);
+}
+
+/// Free memory a load demands: its billed weights, then the larger of the warmup transient and
+/// the requested context's admission bill.
+pub fn loadRequirementBytes(config: *const model_mod.ModelConfig, weights_bytes: u64, mtp_on: bool, context_bill: u64) u64 {
+    const held = weights_bytes;
+    if (config.expert_streaming) return bills_policy.streamedLoadRequirementBytes(
+        held,
+        config.expert_cache_bytes,
+        bills_policy.loadStagingBytes(config, config.expert_fill_peak_bytes, config.expert_workspace_bytes),
+        config.expert_bounce_bytes,
+        warmNeedBytes(config) +| config.kv_offload_slab_bytes,
+    );
+    const warm = warmNeedBytes(config) +| config.kv_offload_slab_bytes;
+    return held +| @max(@max(bills_policy.loadWarmupBytes(config, mtp_on), context_bill), warm);
+}
+
+// ── Request Bill, Context Search & Adaptive Chunk Selection ──
+
+/// Convenience wrapper resolving `getEffectiveContextLength(config)` for `bills_policy.decodeRegrowBytesAt`.
+pub fn decodeRegrowBytes(config: *const model_mod.ModelConfig, seq: u64, max_tokens: u64, kv_bits: u64, chunk: u64, warm: bills_policy.WarmPrefix) u64 {
+    if (!config.reservesKvCapacity()) return 0;
+    return bills_policy.decodeRegrowBytesAt(config, seq, max_tokens, kv_bits, chunk, getEffectiveContextLength(config), warm);
+}
+
+/// Convenience wrapper resolving `getEffectiveContextLength(config)` for `bills_policy.commitTrimBytesAt`.
+pub fn commitTrimBytes(config: *const model_mod.ModelConfig, seq: u64, max_tokens: u64, kv_bits: u64, chunk: u64, warm: bills_policy.WarmPrefix) u64 {
+    if (!config.reservesKvCapacity()) return 0;
+    return bills_policy.commitTrimBytesAt(config, seq, max_tokens, kv_bits, chunk, getEffectiveContextLength(config), warm);
+}
+
+/// Convenience wrapper resolving `getEffectiveContextLength(config)` for `bills_policy.cacheStorageAt`.
+pub fn cacheStorage(config: *const model_mod.ModelConfig, seq: u64, max_tokens: u64, kv_bits: u64, chunk: u64, warm: bills_policy.WarmPrefix) bills_policy.CacheStorage {
+    return bills_policy.cacheStorageAt(config, seq, max_tokens, kv_bits, chunk, getEffectiveContextLength(config), warm);
+}
+
+/// Convenience wrapper resolving `getEffectiveContextLength(config)` for `bills_policy.cacheCommitBytesAt`.
+pub fn cacheCommitBytes(config: *const model_mod.ModelConfig, prompt_len: u64, max_tokens: u64, kv_bits: u64, chunk: u64, mtp_on: bool) u64 {
+    return bills_policy.cacheCommitBytesAt(config, prompt_len, max_tokens, kv_bits, chunk, getEffectiveContextLength(config), mtp_on);
+}
+
+/// Rows a speculative round's verify forward is billed at.
+/// Cross-tier invariant: must mirror `src/sampler_draw.zig:max_rows` (host-tier leaf cannot import `sampler_draw`).
+const ROUND_ROWS: u64 = 16;
+
+fn decodeForwardRows(past: u64) u64 {
+    return if (past > 0) ROUND_ROWS else 1;
+}
+
+pub fn prefillRequestTermsWith(
+    config: *const model_mod.ModelConfig,
+    seq: u64,
+    max_tokens: u64,
+    kv_bits: u64,
+    chunk: u64,
+    warm: bills_policy.WarmPrefix,
+    fwd: u64,
+    past: u64,
+    mtp_on: bool,
+    kv_dense_per_tok: u64,
+) bills_policy.PrefillRequestTerms {
+    if (!config.reservesKvCapacity()) return .{};
+    const kv_per_tok = bills_policy.kvBytesPerTokenAtBits(kv_dense_per_tok, kv_bits);
+    const hold = bills_policy.requestHold(config, seq, max_tokens, chunk, getEffectiveContextLength(config), past);
+    const head_bits = if (mtp_on) bills_policy.headKvBitsOrDefault(config) else 0;
+    const storage = bills_policy.cacheStorageForHold(config, seq, kv_bits, warm, hold, mtp_on, head_bits, kv_per_tok);
+    const reserved = storage.rows;
+    const head_qsa_ring: u64 = if (mtp_on) bills_policy.mtpHeadQsaRingBytes(config) else 0;
+    const credited = warm.creditedRows(reserved);
+    const decode_keys = hold.end;
+    const decode_rows = decodeForwardRows(past);
+    return .{
+        .reserved_kv_bytes = storage.kv -| seq * kv_per_tok,
+        .state_bytes = storage.state +| (if (mtp_on) bills_policy.mtpHeadRingBytes(config) else 0),
+        .checkpoint_bytes = retainedSsmCheckpointBytes(config, seq, warm.matched_tokens, chunk) +| bills_policy.thoughtPointBytes(config, warm),
+        .shared_resident_bytes = credited *| kv_per_tok,
+        .grow_coexist_bytes = bills_policy.growCoexistBytes(config, warm, seq, reserved, kv_per_tok),
+        .decode_regrow_bytes = storage.regrow,
+        .commit_trim_bytes = bills_policy.commitTrimBytesForHold(config, kv_bits, hold, mtp_on, head_bits),
+        .qsa_ring_bytes = bills_policy.slotRingBytes(config, kv_bits) +| head_qsa_ring,
+        .mtp_head_kv_bytes = storage.head_kv,
+        .dequant_scratch_bytes = bills_policy.kvDequantScratchBytes(config, seq, @min(fwd, seq)),
+        .uplift_16ths = bills_policy.billUplift16ths(config, seq),
+        .decode_keys = decode_keys,
+        .decode_dequant_scratch_bytes = bills_policy.kvDequantScratchBytes(config, decode_keys, decode_rows),
+    };
+}
+
+/// Everything the admission guard bills for one request at one prefill width.
+pub fn prefillNeededAtChunk(
+    config: *const model_mod.ModelConfig,
+    seq: u64,
+    max_tokens: u32,
+    kv_bits: u64,
+    chunk: u64,
+    warm: bills_policy.WarmPrefix,
+) u64 {
+    return requestHeldBytes(config, seq, max_tokens, kv_bits, chunk, warm) +| bills_policy.billMargin(config);
+}
+
+/// The bill with no decoder pool lent (`borrowableBytes` 0).
+pub fn prefillNeededAtChunkUnlent(
+    config: *const model_mod.ModelConfig,
+    seq: u64,
+    max_tokens: u32,
+    kv_bits: u64,
+    chunk: u64,
+    warm: bills_policy.WarmPrefix,
+) u64 {
+    var own = config.*;
+    own.expert_borrow_bytes = 0;
+    own.expert_lent_bytes = 0;
+    return prefillNeededAtChunk(&own, seq, max_tokens, kv_bits, chunk, warm);
+}
+
+/// What a request holds at its peak, its storage and its widest forward's transients.
+pub fn requestHeldBytes(
+    config: *const model_mod.ModelConfig,
+    seq: u64,
+    max_tokens: u32,
+    kv_bits: u64,
+    chunk: u64,
+    warm: bills_policy.WarmPrefix,
+) u64 {
+    var request = warm;
+    request.ablated = warm.ablated or bills_policy.isPricingAblation();
+    if (bills_policy.billingOf(config).request_bill) |f| if (f(config, seq, max_tokens, kv_bits, chunk, request)) |bill| return bill;
+    return requestPhasesFor(config, seq, max_tokens, kv_bits, chunk, warm).peak();
+}
+
+/// The generic request bill by phase (`bills_policy.requestPhases`).
+pub fn requestPhasesFor(
+    config: *const model_mod.ModelConfig,
+    seq: u64,
+    max_tokens: u32,
+    kv_bits: u64,
+    chunk: u64,
+    warm: bills_policy.WarmPrefix,
+) bills_policy.RequestPhases {
+    const fwd = requestForwardRows(config, seq, chunk, warm.matched_tokens);
+    const past = bills_policy.speculativeRowsPastEnd(config, warm);
+    const head = bills_policy.headBilled(config, warm);
+    const kv_dense = config.kvBytesPerToken();
+    const terms = prefillRequestTermsWith(config, seq, max_tokens, kv_bits, chunk, warm, fwd, past, head, kv_dense);
+    return requestPhasesWith(config, seq, kv_bits, fwd, terms, past, head, kv_dense);
+}
+
+/// `requestPhasesFor` reusing already-computed `terms`.
+pub fn requestPhasesForTerms(
+    config: *const model_mod.ModelConfig,
+    seq: u64,
+    kv_bits: u64,
+    chunk: u64,
+    warm: bills_policy.WarmPrefix,
+    terms: bills_policy.PrefillRequestTerms,
+) bills_policy.RequestPhases {
+    const fwd = requestForwardRows(config, seq, chunk, warm.matched_tokens);
+    const past = bills_policy.speculativeRowsPastEnd(config, warm);
+    const head = bills_policy.headBilled(config, warm);
+    return requestPhasesWith(config, seq, kv_bits, fwd, terms, past, head, config.kvBytesPerToken());
+}
+
+fn requestPhasesWith(
+    config: *const model_mod.ModelConfig,
+    seq: u64,
+    kv_bits: u64,
+    fwd: u64,
+    terms: bills_policy.PrefillRequestTerms,
+    past: u64,
+    head: bool,
+    kv_dense: u64,
+) bills_policy.RequestPhases {
+    const heads: u64 = config.num_attention_heads;
+    const kv_heads: u64 = config.num_key_value_heads;
+    const hdim: u64 = config.head_dim;
+    const hidden: u64 = config.hidden_size;
+    const ffn: u64 = bills_policy.prefillFfnWidth(config);
+    const rows = decodeForwardRows(past);
+    return bills_policy.requestPhases(seq, heads, kv_heads, kv_dense, hdim, config.prefillScoreHeadDim(), hidden, ffn, kv_bits, fwd, config.prefillAttnKeys(seq), bills_policy.prefillStreamBytesPerToken(config), bills_policy.prefillDequantWeightBytes(config), terms, .{
+        .prefill = bills_policy.forwardWidthBytes(config, kv_bits, fwd, seq, head),
+        .decode = bills_policy.forwardWidthBytes(config, kv_bits, rows, terms.decode_keys, head),
+        .both = (if (config.expert_streaming) config.expert_fill_peak_bytes else 0) +
+            bills_machine.cadenceInflightBytes(bills_machine.shared().mlx_mb_per_buffer),
+    });
+}
+
+/// The full-context admission bill at the width a requested launch can run.
+pub fn sushiContextBytesAt(config: *const model_mod.ModelConfig, context: u32, kv_bits: u64) struct { bytes: u64, chunk: u64 } {
+    const chunk = sushiContextWidth(config, context);
+    return .{
+        .bytes = contextNeed(config, context, kv_bits, chunk, .{ .mtp_on = bills_policy.mtpHeadDefaultOn(config) }),
+        .chunk = chunk,
+    };
+}
+
+/// The dearest request a context of `ctx` tokens can be asked for: on Sushi Cooler every request reserves its
+/// last row, so the full-prompt split bounds every prompt/reply split.
+pub fn contextNeed(config: *const model_mod.ModelConfig, ctx: u64, kv_bits: u64, chunk: u64, warm: bills_policy.WarmPrefix) u64 {
+    return splitNeed(config, ctx, ctx, kv_bits, chunk, warm);
+}
+
+fn splitNeed(config: *const model_mod.ModelConfig, ctx: u64, prompt: u64, kv_bits: u64, chunk: u64, warm: bills_policy.WarmPrefix) u64 {
+    _ = shared().context_bills_priced.fetchAdd(1, .monotonic);
+    return prefillNeededAtChunk(config, prompt, @intCast(ctx - prompt), kv_bits, chunk, warm);
+}
+
+/// PURE with respect to memory: solve the same admission bill used to check the requested context.
+pub fn maxSushiContextForBudget(config: *const model_mod.ModelConfig, kv_bits: u64, budget: u64) u32 {
+    return maxSushiContextAtWidth(config, kv_bits, budget, null, .{ .mtp_on = bills_policy.mtpHeadDefaultOn(config) });
+}
+
+pub fn maxSushiContextAtWidth(config: *const model_mod.ModelConfig, kv_bits: u64, budget: u64, fixed_chunk: ?u64, warm: bills_policy.WarmPrefix) u32 {
+    return maxSushiContextUpTo(config, if (config.contextCap() > 0) config.contextCap() else std.math.maxInt(u32), kv_bits, budget, fixed_chunk, warm);
+}
+
+pub fn maxSushiContextUpTo(config: *const model_mod.ModelConfig, upper: u32, kv_bits: u64, budget: u64, fixed_chunk: ?u64, warm: bills_policy.WarmPrefix) u32 {
+    var low: u32 = 0;
+    var high: u32 = upper;
+    while (low < high) {
+        const mid = low + @as(u32, @intCast((@as(u64, high) - low + 1) / 2));
+        if (contextFits(config, mid, kv_bits, budget, fixed_chunk, warm)) low = mid else high = mid - 1;
+    }
+    return low;
+}
+
+fn contextFits(config: *const model_mod.ModelConfig, ctx: u32, kv_bits: u64, budget: u64, fixed_chunk: ?u64, warm: bills_policy.WarmPrefix) bool {
+    var probe = config.snapshot();
+    if (bills_policy.manualContext(config) == 0 and config.pinned_context == 0) probe.pinned_context = ctx;
+    const chunk = fixed_chunk orelse sushiContextWidth(&probe, ctx);
+    return contextNeed(&probe, ctx, kv_bits, chunk, warm) <= budget;
+}
+
+/// The widest ladder rung this request can afford, priced by the same estimator that admits it.
+pub fn chooseRequestPrefillChunk(
+    config: *const model_mod.ModelConfig,
+    seq: u64,
+    max_tokens: u32,
+    kv_bits: u64,
+    available: u64,
+    load_time_pin: u32,
+    warm: bills_policy.WarmPrefix,
+) u32 {
+    if (!perRequestPrefillChunkEnabled(config)) return load_time_pin;
+    const b = chunkBoundsOf(config);
+    var rung_warm = warm;
+    rung_warm.checkpoints = 0;
+    for (bills_policy.PREFILL_CHUNK_LADDER) |r| {
+        if (r > b.max or r < b.min) continue;
+        const width: u64 = rungWidth(config, seq, r, config.longCtxGated());
+        const bill = prefillNeededAtChunk(config, seq, max_tokens, kv_bits, width, rung_warm);
+        const needed = if (width > rungWidth(config, seq, r, false))
+            bill *| (100 + bills_policy.PREFILL_WIDE_RUNG_MARGIN_PCT) / 100
+        else
+            bill;
+        if (needed <= available) return @intCast(width);
+    }
+    return @intCast(rungWidth(config, seq, b.min, config.longCtxGated()));
+}
+
+/// The width handed to the forward (`Generator.pinned_prefill_chunk`).
+pub fn requestPrefillPick(config: *const model_mod.ModelConfig, seq: u64, max_tokens: u32, kv_bits: u64, available: u64, unchunked_prefill: bool, warm: bills_policy.WarmPrefix) u32 {
+    if (config.static_prefill_chunk != 0) return config.static_prefill_chunk;
+    if (unchunked_prefill or !perRequestPrefillChunkEnabled(config)) {
+        const b = chunkBoundsOf(config);
+        const width = if (config.pinned_prefill_chunk > 0) config.pinned_prefill_chunk else checkpointStrideBase(config);
+        if (!b.max_given and !b.min_given) return width;
+        return std.math.clamp(width, if (b.min_given) b.min else 0, if (b.max_given) b.max else std.math.maxInt(u32));
+    }
+    return chooseRequestPrefillChunk(config, seq, max_tokens, kv_bits, available, config.pinned_prefill_chunk, warm);
+}
+
+/// The width the next chunk runs at under adaptive chunk sizing.
+pub fn adaptivePrefillWidth(
+    config: *const model_mod.ModelConfig,
+    kv_bits: u64,
+    kv_len: u64,
+    headroom: u64,
+    current: u32,
+    cap: u32,
+    st: *mtp_plan.AdaptiveWidthState,
+) u32 {
+    if (cap == 0 or current == 0) return current;
+    const floor: u32 = @min(cap, chunkBoundsOf(config).min);
+
+    if (bills_policy.adaptiveChunkCost(config, kv_bits, current, kv_len, st.room, st.loop_end) > headroom) {
+        st.supporting = 0;
+        st.ratcheted = true;
+        var best: u32 = floor;
+        for (bills_policy.PREFILL_CHUNK_LADDER) |rung| {
+            const w: u32 = @min(rung, cap);
+            if (w >= current or w < floor) continue;
+            if (bills_policy.adaptiveChunkCost(config, kv_bits, w, kv_len, st.room, st.loop_end) <= headroom) {
+                best = w;
+                break;
+            }
+        }
+        return @min(best, current);
+    }
+
+    var next: u32 = 0;
+    for (bills_policy.PREFILL_CHUNK_LADDER) |rung| {
+        const w: u32 = @min(rung, cap);
+        if (w > current and w >= floor and (next == 0 or w < next)) next = w;
+    }
+    if (next == 0 or st.ratcheted) {
+        st.supporting = 0;
+        return current;
+    }
+    const asked: u64 = bills_policy.chunkAsk(config, bills_policy.adaptiveChunkCost(config, kv_bits, next, kv_len, st.room, st.loop_end));
+    if (asked > headroom) {
+        st.supporting = 0;
+        return current;
+    }
+    st.supporting +|= 1;
+    if (st.supporting < bills_policy.PREFILL_WIDEN_PROBES) return current;
+    st.supporting = 0;
+    return next;
+}
+
+/// Bytes the bill prices for a request's cache that it allocates after admission.
+pub fn admissionCommitBytes(config: *const model_mod.ModelConfig, prompt_len: usize, max_tokens: u32, kv_bits: u64, chunk: u64, warm: bills_policy.WarmPrefix) u64 {
+    const stored = (if (bills_policy.billingOf(config).commit_bytes) |f| f(config, prompt_len, max_tokens, kv_bits, chunk, warm.mtp_on, &getEffectiveContextLength) else null) orelse return 0;
+    return stored +| @max(decodeRegrowBytes(config, prompt_len, max_tokens, kv_bits, chunk, warm), commitTrimBytes(config, prompt_len, max_tokens, kv_bits, chunk, warm));
 }

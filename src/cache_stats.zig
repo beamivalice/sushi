@@ -4,6 +4,7 @@
 //! depend on `--metrics`.
 
 const std = @import("std");
+const shared_cell = @import("shared_cell.zig");
 
 /// Memory (the RAM tier and the live state a request keeps) or the SSD tier.
 pub const Tier = enum { hot, ssd };
@@ -83,7 +84,13 @@ pub const Stats = struct {
     }
 };
 
-pub var process: Stats = .{};
+pub const SharedState = struct {
+    process: Stats = .{},
+};
+pub const state_cell = shared_cell.Shared(SharedState, "cache_stats_state", .{});
+pub inline fn shared() *SharedState {
+    return state_cell.get();
+}
 
 pub fn writePrometheus(snap: Snapshot, w: *std.Io.Writer) !void {
     inline for (.{

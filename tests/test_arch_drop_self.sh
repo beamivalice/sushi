@@ -14,9 +14,9 @@ check() { # <description> <want> <got>
   if [ "$2" = "$3" ]; then echo "  PASS: $1"; else echo "  FAIL: $1"; echo "    want: $2"; echo "    got:  $3"; FAIL=1; fi
 }
 
-mkdir -p "$T/tests" "$T/src/arch" "$T/src/mimo2" "$T/src/dsv41" "$T/src/glm5" "$T/src/qwen4"
+mkdir -p "$T/tests" "$T/src/arch" "$T/src/dsv41" "$T/src/qwen4" "$T/src/step5" "$T/src/mistral5"
 cp "$HERE/test_arch_drop.sh" "$T/tests/"
-for a in mimo2 dsv41 glm5 qwen4; do
+for a in dsv41 qwen4 step5 mistral5; do
   echo "const x = 1;" > "$T/src/$a/arch.zig"
   echo "    .{ \"$a\", @import(\"../$a/arch.zig\") }, // arch:$a" >> "$T/src/arch/registry.zig"
 done
@@ -32,17 +32,17 @@ git -C "$T" -c user.name=t -c user.email=t@example.invalid commit -q -m base
 echo "const x = 2;" > "$T/src/dsv41/arch.zig"
 echo "const shared = 2;" > "$T/src/shared.zig"
 git -C "$T" -c user.name=t -c user.email=t@example.invalid commit -q -am "one arch and a shared file"
-echo "const y = 1;" > "$T/src/glm5/new.zig"
+echo "const y = 1;" > "$T/src/mistral5/new.zig"
 git -C "$T" -c user.name=t -c user.email=t@example.invalid add -A
 git -C "$T" -c user.name=t -c user.email=t@example.invalid commit -q -m "a second arch"
 
 plan() { (cd "$T" && bash tests/test_arch_drop.sh --plan "$@" 2>&1 | grep '^  plan:'); }
 check "with no argument every architecture is dropped and built alone" \
-  "  plan: drop mimo2 dsv41 glm5 qwen4; alone mimo2 dsv41 glm5 qwen4" "$(plan)"
+  "  plan: drop dsv41 qwen4 step5 mistral5; alone dsv41 qwen4 step5 mistral5" "$(plan)"
 check "--since takes the architectures whose folder changed after the commit" \
-  "  plan: drop dsv41 glm5; alone dsv41 glm5" "$(plan --since HEAD~2)"
+  "  plan: drop dsv41 mistral5; alone dsv41 mistral5" "$(plan --since HEAD~2)"
 check "--since one commit back takes the one touched there" \
-  "  plan: drop glm5; alone glm5" "$(plan --since HEAD~1)"
+  "  plan: drop mistral5; alone mistral5" "$(plan --since HEAD~1)"
 check "--since HEAD takes none: a shared file alone drops nothing" \
   "  plan: drop (none); alone (none)" "$(plan --since HEAD)"
 (cd "$T" && bash tests/test_arch_drop.sh --plan --since no-such-ref > "$T/out" 2>&1); rc=$?
@@ -58,6 +58,7 @@ cat > "$T/zig" <<'ZIG'
 echo "$$ $*" >> "$CALLS"
 case " $* " in *" $FAIL_ON "*) exit 1 ;; esac
 [ -z "${HOLD:-}" ] || exec sleep 300
+mkdir -p zig-out/bin && : > zig-out/bin/bento && chmod +x zig-out/bin/bento
 exit 0
 ZIG
 chmod +x "$T/zig"
@@ -73,7 +74,7 @@ check "a drop's builds never name the arch dropped" "0" "$(grep -c -- '-Darchs=.
 check "no worktree or run directory is left" "" "$(ls "$T/tmp"; git -C "$T" worktree list | sed 1d)"
 
 : > "$T/calls"
-FAIL_ON='-Darchs=mimo2,glm5,qwen4' run; rc=$?
+FAIL_ON='-Darchs=qwen4,step5,mistral5' run; rc=$?
 check "one failing job fails the run" "1" "$rc"
 check "the failed drop is named and the other seven jobs pass" "1 7" \
   "$(grep -c 'FAIL: dropping dsv41' "$T/out") $(grep -c '  PASS: \(dropping\|building only\)' "$T/out")"

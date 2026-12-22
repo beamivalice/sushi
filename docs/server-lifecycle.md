@@ -2,15 +2,15 @@
 
 How a model moves from a directory on disk to an active serving slot and back: CLI entrypoints, startup boot order, discovery and pack validation, multi-model registry and residency policy, settings precedence, the scheduler's flat inference loop, `sushibar`, threads/shutdown, and media ownership. Read this before touching `src/main.zig`, `src/cli*.zig`, `src/server.zig`, `src/server_state.zig`, `src/model_registry.zig`, `src/model_discovery.zig`, `src/model_settings.zig`, `src/settings_schema.zig`, `src/model_load.zig`, `src/model_load/*`, `src/scheduler.zig`, `src/scheduler/*`, `src/sched_policy.zig`, or `src/billing/residency.zig`.
 
-Index: [AGENTS.md](../AGENTS.md#docs-index). Related: [server-http-apis](server-http-apis.md), [engine-memory-admission](engine-memory-admission.md), [engine-mlx-gotchas](engine-mlx-gotchas.md).
+Index: [AGENTS.md](../AGENTS.md#docs-index). Related: [server-http-apis](server-http-apis.md), [engine-memory-admission](engine-memory-admission.md), [engine-own-forward](engine-own-forward.md).
 
 ## Entry points and CLI
 
 - **CLI dispatch**: `src/main.zig`, `src/cli_dispatch.zig`, `src/cli_flags.zig`, `src/cli_serve.zig`, `src/cli_offline.zig`, and `src/cli.zig` implement `run`, `pull`, `list`, `launch`, `kld`, `bench`, `repack`, `memory-bill`, `update`, and `serve` (model conversion lives in standalone `bento`).
 - **Relative paths**: `--model <path>` and `sushi run <path>` canonicalize existing directories to absolute paths at launch (`cli.resolveRelativeDir`) because layout, discovery, and cache helpers require absolute paths.
-- **Pulls**: `sushi pull` fetches top-level files, `mtp/`, and GLM's `GLM-5.3-Flash-DFlash2/` assistant into `~/.sushi/models/<org>/<repo>` with checksum verification (`src/hf_pull.zig` via `hf_pull.hfUrl` over `hf_pull.endpoint()`).
-- **Shared launch config**: headless and `--model` boots construct `ServerConfig` defaults from one `LaunchServe` struct (including `--no-drafter`/`--drafter`, sampling, context, timeout). Unknown or removed flags fail explicitly via `cli.classifyUnparsedArg` / `settings_schema.removedFlagRefusal` — never silently dropped.
-- **Discovery classification**: every served `model_type` must appear in its arch's `discovery_types` (checked via `arch/config.discovers`); `config_types` also parses text-only twins (`qwen4_exp_text`, `qwen4_moe_text`, `glm5_next_text`, `step5`).
+- **Pulls**: `sushi pull` fetches top-level files and `mtp/` into `~/.sushi/models/<org>/<repo>` with checksum verification (`src/hf_pull.zig` via `hf_pull.hfUrl` over `hf_pull.endpoint()`).
+- **Shared launch config**: headless and `--model` boots construct `ServerConfig` defaults from one `LaunchServe` struct (including sampling, context, timeout). Unknown or removed flags fail explicitly via `cli.classifyUnparsedArg` / `settings_schema.removedFlagRefusal` — never silently dropped.
+- **Discovery classification**: every served `model_type` must appear in its arch's `discovery_types` (checked via `arch/config.discovers`); `config_types` also parses text-only twins (`qwen4_exp_text`, `qwen4_moe_text`, `step5`).
 - **Embedded REPL**: `sushi run` speaks in-process HTTP to the resident server (never forks `curl`).
 - **One-shot prompts (`--prompt` / `-p`)**: executes a single request over an ephemeral loopback listener (verbatim prompt, honors `--think`, `--stream`, sampling/MTP/KV/context/settings precedence; one-shot defaults: 100 output tokens, temp 0, top-p 1, top-k 0; stdout = reply only with `<think>` tags, diagnostics on stderr). Conflicts with `serve`, `--serve`, `--host`, `--port`, and `--tool on` before loading (`tests/test_prompt_flags.py`).
 
@@ -40,19 +40,16 @@ A `--model` boot (`server.serve`) opens its listener before weight loading finis
 ## Model loading, registry, and residency
 
 - **Process globals & layer DAG**: launch globals (`server_config`, `g_api_key`, `g_admin_key`, `global_scheduler`, `global_registry`, prefix-cache/KV/MTP settings, `max_concurrent`, `wired_margin_bytes`) live in `src/server_state.zig`. The HTTP/ingress/API stack follows a strict acyclic DAG enforced by lint `server-ingress-layer` (`http.zig`, `http_routes.zig`, `http_conn.zig`, `byte_budget.zig`, `request_model.zig`, `request_parse.zig`, `request_fields.zig`, `request_arm.zig`, `web_tools.zig`, `request_admission.zig`, `request_ingress.zig`, and surface modules).
-- **Arch gate (`src/arch/registry.zig`)**: refuses any `model_type` outside the 7 registered architectures (`ArchitectureUnsupported` → 503) and unsupported checkpoint formats (`ModelFormatUnsupported` → 503):
+- **Arch gate (`src/arch/registry.zig`)**: refuses any `model_type` outside the 4 registered architectures (`ArchitectureUnsupported` → 503) and unsupported checkpoint formats (`ModelFormatUnsupported` → 503):
 
   | Arch | `model_types` | `gate_rank` | `guest` (dylib) | Engine |
   |---|---|---|---|---|
-  | `qwen4` | `qwen4_exp`, `qwen4_moe` | 0 | `true` | Sushi Cooler (MLX opt-out in 1.x) |
-  | `mimo2` | `mimo_v2` | 1 | `false` | Legacy MLX (unsupported note logged) |
-  | `glm5` | `glm5_next` | 2 | `false` | Legacy MLX |
-  | `dsv41` | `deepseek_v41` | 3 | `true` | Sushi Cooler (MLX opt-out in 1.x) |
-  | `hy4flash` | `hy_v4_flash` | 4 | `true` | Sushi Cooler |
-  | `step5` | `step5_vl` | 5 | `false` | Sushi Cooler |
-  | `mistral5` | `mistral5`, `mistral_large5` | 6 | `true` | Sushi Cooler |
+  | `qwen4` | `qwen4_exp`, `qwen4_moe` | 0 | `true` | Sushi Cooler |
+  | `dsv41` | `deepseek_v41` | 1 | `true` | Sushi Cooler |
+  | `step5` | `step5_vl` | 2 | `false` | Sushi Cooler |
+  | `mistral5` | `mistral5`, `mistral_large5` | 3 | `true` | Sushi Cooler |
 
-- **Single weight loader & revision check**: `model.loadWeightsForConfig` first verifies `pack_revision` across all shards (including MTP) before loading (`PackRevisionMixed` → 503), then dispatches one loader decision (streaming index > MiMo source trunk > vision > plain). Missing tensors return `error.MissingWeight` → named 503; load errors cross from the inference thread by static `@errorName` (`LoadAttempt.Outcome`).
+- **Single weight loader & revision check**: `model.loadWeightsForConfig` first verifies `pack_revision` across all shards (including MTP) before loading (`PackRevisionMixed` → 503), then dispatches one loader decision (streaming index > vision > plain). Missing tensors return `error.MissingWeight` → named 503; load errors cross from the inference thread by static `@errorName` (`LoadAttempt.Outcome`).
 - **Discovery & `FolderId` (`src/model_discovery.zig`, `src/folder_identity.zig`)**: supports flat folders, two-level `org/name`, and opt-in read-only Hugging Face Hub cache (`models--<org>--<repo>/snapshots/<rev>`, enabled via `--hf-cache` or `server.hf_cache: true`). Repeatable `--model-dir` merges first-wins. `FolderId` compares filesystem identity (handling trailing slashes, symlinks, and APFS case; lint `folder-bytes-compare`). Discovery skips dot-folders and sub-folders named `tiny-models` or `test-fixtures` below a root (unless named directly as a root).
 
 <a id="pack-state"></a>
@@ -86,12 +83,12 @@ A `--model` boot (`server.serve`) opens its listener before weight loading finis
 - **Per-model keys (`settings_schema.model_keys`)**:
   - Context/KV/batching: `ctx_size`, `max_kv_tokens` (0 = uncapped), `kv_quant` (`off|4|6|8`), `yarn_factor` (`"1"|"2"|"4"`, Qwen only — shapes `parseConfig` and discovery stubs; locked by `--config-overrides`), `prefill_chunk_max` / `prefill_chunk_min` (`512|1024|2048|4096|8192|16384`), `max_concurrent` (`1..64`, `sched_policy.MAX_BATCH_GROUP`).
   - Streaming & Engram: `memory_budget_gb` (`0.1..512.0`, 1 decimal), `weight_budget_gb` (`0.1..512.0`, 1 decimal; composable with `memory_budget_gb` when `W <= M`; mutually exclusive with alias `ssd_budget_gb` `1..512`), `ssd_prefetch` (`0..100`), `expert_cache_bias` (`off|low|medium|high|max|auto` or `0..2`; `auto` starts at `medium` and walks the target mean from live decode hit rates, refused on archs without per-layer auto calibration), `engram_cache_rows` (`off|256K|512K|1M|2M|4M|8M|16M`), `engram_resident_scales` (bool).
-  - Features & sampling: `mtp` (bool; default on for `qwen4`, `mimo2`, `dsv41` DSpark, `hy4flash` DFly2; GLM uses optional DFlash2 via `--drafter`), `vision` (bool), `preserve_thinking` (bool), `max_tokens`, `temperature` (`0..2`), `top_p` (`(0, 1]`), `top_k` (`0..1000`), `ds41_cooler` / `qwen_cooler` (bools, default `true`, temporary 1.x MLX opt-out), `prefix_cache_disk_gb` (`0..1048576`), `prefix_cache_mem_gb` (`0..512`, 1 decimal).
+  - Features & sampling: `mtp` (bool; default on for `qwen4`, `dsv41` DSpark, `mistral5`), `vision` (bool), `preserve_thinking` (bool), `max_tokens`, `temperature` (`0..2`), `top_p` (`(0, 1]`), `top_k` (`0..1000`), `prefix_cache_disk_gb` (`0..1048576`), `prefix_cache_mem_gb` (`0..512`, 1 decimal).
   - Looped reasoning: `loop` (bool), `loop_depth` (`1..8`), `loop_cd_omega` (`0..4`), `loop_cd_ref` (`prev|first`), `loop_exit_cos` (`0.95..1`, up to 3 decimals; DeepSeek-V4.1 Cooler).
 - **Context & fit validation**: `ctx_size` above the model's YaRN-adjusted window fails saves and loads (`ContextSizeAboveWindow` → 503 `context_size_above_window`); above `max_kv_tokens` returns `ContextSizeAboveKvTokens`. Unsupported arch flags/KV widths fail at `model_load/settings.launchRefusal` (`503 launch_flag_unsupported` / `kv_quant_unsupported`). `model_settings.Fit` (`arch_flags.settingsFit`) is the single source of truth for `applies`, `limit`, and `refuseEdits`.
 - **Server-wide keys (`"server"` object, `settings_schema.server_keys`)**: `models_dir`, `prefix_cache_disk_gb`, `prefix_cache_mem_gb`, `update_check`, `pack_update_check`, `skip_mem_preflight`, `port` (`1..65535`, default `12345`), `mcp_port` (`0..65535`), `max_request_mb` (`1..1024`, default `128`), `wired_margin_gib` (`0..32`, default `0` = auto), `continue_after_thought` (default `true`), `max_concurrent` (`1..64`, default `1`), `hf_cache` (default `false`), `ban_script` (`off|cjk`, default `off`), `kv_offload` (`off|on`, default `off`), `kv_offload_dir`, `download_connections` (`1..16`, default `2`).
 - **MCP Board keys (`"server"."board"`, `settings_schema.board_keys`)**: `enabled` (default `false`), `fast_model`, `workspace_root` (default `~/.sushi/workspace`), `default_compact_pct` (`0` or `50..98`, default `90`), `thinking_watchdog_chars` (`0..524288`, default `64000`; nudges once at half the limit, cancels on cap/loop; `0` disables nudge & cap while keeping loop detection), `default_max_turns` (`1..256`, default `96`), `default_access` (`read_only|full_access`).
-- **Effort tables (`"effort:<family>"`)**: stored per family (`qwen4_exp`, `qwen4_moe`, `deepseek_v41`, `glm5_next`, `hy_v4_flash`, `step5_vl`, `mistral5`), loaded leniently at start, published live without reload ([server-http-apis](server-http-apis.md#effort-tables)).
+- **Effort tables (`"effort:<family>"`)**: stored per family (`qwen4_exp`, `qwen4_moe`, `deepseek_v41`, `step5_vl`, `mistral5`), loaded leniently at start, published live without reload ([server-http-apis](server-http-apis.md#effort-tables)).
 - **Pipeline archive**: Cooler pipeline manifests and binary archives live in `~/.sushi/cache/pipelines/<scope>-<build>/{manifest,archive}.bin` (`pipeline_manifest.setRootFromHome` in `main.zig`; unset in tests).
 
 <a id="scheduler-and-batching"></a>

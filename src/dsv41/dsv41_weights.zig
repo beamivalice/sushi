@@ -6,6 +6,7 @@
 //! and shared core utilities; never imports `dsv41_mla`, `dsv41_moe`, `dsv41_model`,
 //! `dsv41_forward`, `dsv41_snapshot`, `dsv41_warm`, or upper orchestration modules.
 const std = @import("std");
+const shared_cell = @import("../shared_cell.zig");
 const mlx = @import("../mlx.zig");
 const log = @import("../log.zig");
 const cfg_mod = @import("dsv41_config.zig");
@@ -14,8 +15,8 @@ const sc_mod = @import("dsv41_scope.zig");
 const qat_mod = @import("dsv41_qat.zig");
 const kernels = @import("dsv41_kernels.zig");
 const engram = @import("dsv41_engram.zig");
-const engram_core = @import("../engram.zig");
-const engram_store = @import("../engram_store.zig");
+const engram_core = @import("../engram_types.zig");
+const engram_store = @import("../engram_store_types.zig");
 const status = @import("../status.zig");
 const source = @import("dsv41_source.zig");
 const owned_mod = @import("../owned_weights.zig");
@@ -54,7 +55,22 @@ pub const JOINED_NARROW_ROWS: usize = @intCast(exl3.policy.NAX_WIDE_JOINED_MAX);
 
 /// Tests: MLX's quantized matmul rounds its f32 inputs (about 5e-4 relative), so the tight f32 bar
 /// dequantizes the weights and runs a plain matmul instead.
-pub var exact_matmul: bool = false;
+pub const SharedState = struct {
+    exact_matmul: bool = false,
+    width_probe: ?*Trace = null,
+    async_evals: u64 = 0,
+    read_diag: bool = false,
+    read_n: [read_sites]u64 = @splat(0),
+    read_ns: [read_sites]u64 = @splat(0),
+    read_forwards: u64 = 0,
+    read_total: [read_sites]u64 = @splat(0),
+    settle_site: ReadSite = .settle,
+    index_arrays_built: std.atomic.Value(usize) = .init(0),
+};
+pub const state_cell = shared_cell.SharedOwned(.dsv41, SharedState, "dsv41_weights_state", .{});
+pub inline fn shared() *SharedState {
+    return state_cell.get();
+}
 
 pub fn dequant(sc: *Scope, w: A, s: A, bits: c_int, mode: [*:0]const u8, dt: mlx.mlx_dtype) !A {
     var o = mlx.mlx_array_new();
@@ -77,8 +93,8 @@ pub const Lin = struct {
     pub fn apply(self: *const Lin, sc: *Scope, x: A) !A {
         if (self.stq) |q| return q.apply(sc, x);
         if (self.s.ctx == null) return sc.matmul(x, try sc.t2(self.w));
-        if (exact_matmul) return sc.matmul(x, try sc.t2(try dequant(sc, self.w, self.s, 8, "mxfp8", mlx.mlx_array_dtype(x))));
-        if (sc.prefill_int8 and !exact_matmul and !@import("../fp8_block.zig").reference_route) {
+        if (shared().exact_matmul) return sc.matmul(x, try sc.t2(try dequant(sc, self.w, self.s, 8, "mxfp8", mlx.mlx_array_dtype(x))));
+        if (sc.prefill_int8 and !shared().exact_matmul and !@import("../fp8_block.zig").shared().reference_route) {
             if (try @import("../fp8_int8_nax.zig").matmulMxfp8(sc.s, x, self.w, self.s)) |out| return sc.keep(out);
         }
         var o = mlx.mlx_array_new();
@@ -93,7 +109,7 @@ pub const Lin = struct {
     }
 
     pub fn applyShared(sc: *Scope, x: A, lins: []const *const Lin, outs: []A) !bool {
-        if (!sc.prefill_int8 or exact_matmul or @import("../fp8_block.zig").reference_route) return false;
+        if (!sc.prefill_int8 or shared().exact_matmul or @import("../fp8_block.zig").shared().reference_route) return false;
         if (lins.len < 2 or lins.len > 3 or outs.len < lins.len) return false;
         var ws: [3]A = undefined;
         var scs: [3]A = undefined;
@@ -136,12 +152,11 @@ pub const Stq = struct {
         const in = sh[sh.len - 1];
         const dt = mlx.mlx_array_dtype(x);
         const rows: c_int = @intCast(@divExact(mlx.mlx_array_size(x), @as(usize, @intCast(in))));
-        const on_engine = mlx.engine.isStream(sc.s);
-        const x2 = if (on_engine and sh.len == 2) x else try sc.reshape(x, &.{ rows, in });
+        const x2 = if (sh.len == 2) x else try sc.reshape(x, &.{ rows, in });
         // The geo pins bf16 launches.
         const bound = if (self.geo != null and dt == .bfloat16) try exl3.linear.linearGeo(sc.s, x2, rows, self.p, self.geo.?, self.dec, .{ .rows = sc.rows }) else null;
         const y = try sc.keep(bound orelse try exl3.linear.linearWith(sc.s, x2, self.p, self.dec, .{ .rows = sc.rows, .decoded_billed = true, .decoded_max_weights = 1 << 26 }));
-        if (on_engine and sh.len == 2 and mlx.mlx_array_dtype(y) == dt) return y;
+        if (sh.len == 2 and mlx.mlx_array_dtype(y) == dt) return y;
         var shape: [8]c_int = undefined;
         @memcpy(shape[0..sh.len], sh);
         shape[sh.len - 1] = @intCast(self.outDim());
@@ -155,13 +170,12 @@ pub const Stq = struct {
         const in = sh[sh.len - 1];
         const dt = mlx.mlx_array_dtype(x);
         const rows: c_int = @intCast(@divExact(mlx.mlx_array_size(x), @as(usize, @intCast(in))));
-        const on_engine = mlx.engine.isStream(sc.s);
-        const x2 = if (on_engine and sh.len == 2) x else try sc.reshape(x, &.{ rows, in });
+        const x2 = if (sh.len == 2) x else try sc.reshape(x, &.{ rows, in });
         var rmode = sc.rows;
         rmode.out_f32 = true;
         const bound = if (self.geo != null and dt == .bfloat16) try exl3.linear.linearGeo(sc.s, x2, rows, self.p, self.geo.?, self.dec, .{ .rows = rmode }) else null;
         const y = try sc.keep(bound orelse try exl3.linear.linearWith(sc.s, x2, self.p, self.dec, .{ .rows = rmode, .decoded_billed = true, .decoded_max_weights = 1 << 26 }));
-        if (on_engine and sh.len == 2 and mlx.mlx_array_dtype(y) == .float32) return y;
+        if (sh.len == 2 and mlx.mlx_array_dtype(y) == .float32) return y;
         var shape: [8]c_int = undefined;
         @memcpy(shape[0..sh.len], sh);
         shape[sh.len - 1] = @intCast(self.outDim());
@@ -218,7 +232,7 @@ pub fn gatherQmm(sc: *Scope, x: A, b: Bank, idx: A) !A {
     var o = mlx.mlx_array_new();
     // A dense bank (tests: the decoded twin of a trellis pack).
     if (b.s.ctx == null) return sc.res(mlx.mlx_gather_mm(&o, x, try sc.transpose(b.w, &.{ 0, 2, 1 }), none, idx, false, sc.s), &o);
-    if (exact_matmul) {
+    if (shared().exact_matmul or mlx.mlx_array_dtype(x) == .float32) {
         const w = try sc.transpose(try dequant(sc, b.w, b.s, 4, "mxfp4", mlx.mlx_array_dtype(x)), &.{ 0, 2, 1 });
         return sc.res(mlx.mlx_gather_mm(&o, x, w, none, idx, false, sc.s), &o);
     }
@@ -387,7 +401,7 @@ fn sharedPairTile(sc: *Scope, h: A, a: Stq, b: Stq, mode: exl3.project_rows.Mode
 fn sharedPairI8(sc: *Scope, h: A, a: Stq, b: Stq, mode: exl3.project_rows.Mode) !?[2]A {
     const rows = dim(h, 0);
     if (rows <= exl3.project_rows.ROW32_I8_MAX) return sharedPairTile(sc, h, a, b, mode);
-    if (!mode.i8_row32 or rows > @as(usize, @intCast(exl3.project_rows.NAX_ROWS_MAX)) or exl3.project_rows.dyn_rows) return null;
+    if (!mode.i8_row32 or rows > @as(usize, @intCast(exl3.project_rows.NAX_ROWS_MAX)) or exl3.project_rows.isDynRows()) return null;
     var tmp = sc.child();
     defer tmp.deinit();
     var parts: [2][2]A = undefined;
@@ -459,15 +473,15 @@ pub fn sharedExpert(sc: *Scope, sl: SharedLayer, h: A) !A {
     if (ll == null) {
         if (try sharedFused(sc, sl, h)) |y| return y;
         var pair: [2]A = .{ none, none };
-        var shared = try Lin.applyShared(sc, h, &.{ &ly.shared[0], &ly.shared[1] }, &pair);
-        if (!shared) if (ly.shared[0].stq) |q0| if (ly.shared[1].stq) |q1| {
+        var is_shared = try Lin.applyShared(sc, h, &.{ &ly.shared[0], &ly.shared[1] }, &pair);
+        if (!is_shared) if (ly.shared[0].stq) |q0| if (ly.shared[1].stq) |q1| {
             if (try sharedPairI8(sc, h, q0, q1, sc.rows)) |raw| {
                 pair = raw;
-                shared = true;
+                is_shared = true;
             }
         };
-        const g = if (shared) pair[0] else try ly.shared[0].apply(sc, h);
-        const u = if (shared) pair[1] else try ly.shared[1].apply(sc, h);
+        const g = if (is_shared) pair[0] else try ly.shared[0].apply(sc, h);
+        const u = if (is_shared) pair[1] else try ly.shared[1].apply(sc, h);
         const act = if (sl.fused and mlx.streamIsGpu(sc.s) and sc.rows.i8_row32 and (sl.act == .bfloat16 or sl.act == .float32)) act_blk: {
             const rows = dim(h, 0);
             if (rows > NARROW_ROWS and rows <= JOINED_NARROW_ROWS and mlx.mlx_array_dtype(g) == sl.act and mlx.mlx_array_dtype(u) == sl.act) {
@@ -862,8 +876,8 @@ pub const Opts = struct {
     lookup_spec: bool = false,
     /// `--drop-expert`: the backbone routers never pick these. Read while the layers load.
     drop: ?*const expert_usage.Drop = null,
-    /// The side the load decided (`cooler_side`): the engine of our own for its whole life.
-    on_engine: bool = false,
+    /// Retained for external callers (`src/bento/dsv41.zig`); dsv41 always runs on Sushi Cooler.
+    on_engine: bool = true,
     /// Optional load-time tensor parallel slicing plan (zero MLX distributed).
     tp_plan: ?tp.SlicePlan = null,
     adaptive_tp: bool = false,
@@ -901,7 +915,7 @@ pub const Trace = struct {
 
 /// Diagnostic: each layer's input stream, the block's intermediates and the logits, kept without turning any arm off
 /// (`trace` turns the fused paths off). The width-exactness harness compares a row across verify widths with it.
-pub var width_probe: ?*Trace = null;
+
 
 /// Host wall time of a wide chunk per stage, each stage evaluated before the next is built (so graph building counts
 /// with the GPU work it queues). `routed` includes the expert fill the `[expert-stream]` line splits out.
@@ -1053,10 +1067,8 @@ pub const InitBatch = struct {
 // ── async eval & shared pass helpers ────────────────────────────────────
 
 /// `asyncEval` calls since the process began; a test reads it to see that the decode schedule submits without waiting.
-pub var async_evals: u64 = 0;
-
 pub fn asyncEval(v: mlx.mlx_vector_array) !void {
-    async_evals += 1;
+    shared().async_evals += 1;
     try mlx.check(mlx.mlx_async_eval(v));
 }
 
@@ -1140,50 +1152,45 @@ pub fn topkRows(sc: *Scope, fused: bool, x: A, k: usize) !A {
 
 pub const ReadSite = enum { settle, settle_last, picks_sync, engram, state, head };
 const read_sites = std.meta.tags(ReadSite).len;
-var read_diag = false;
-var read_n: [read_sites]u64 = @splat(0);
-var read_ns: [read_sites]u64 = @splat(0);
-var read_forwards: u64 = 0;
-var read_total: [read_sites]u64 = @splat(0);
-/// The site the next settle read is booked to.
-pub var settle_site: ReadSite = .settle;
 
 pub fn setReadDiag(on: bool) void {
-    read_diag = on;
+    shared().read_diag = on;
 }
 
 /// Blocking reads booked to `site` since the process began; a test counts a round's.
 pub fn readsAt(site: ReadSite) u64 {
-    return read_total[@backingInt(site)];
+    return shared().read_total[@backingInt(site)];
 }
 
 /// A timestamp for `readDone`, 0 while the diagnostic is off.
 pub fn readStart() u64 {
-    if (!read_diag) return 0;
+    if (!shared().read_diag) return 0;
     const io = std.Io.Threaded.global_single_threaded.io();
     return @intCast(std.Io.Timestamp.now(io, .boot).nanoseconds);
 }
 
 pub fn readDone(site: ReadSite, t0: u64) void {
-    read_total[@backingInt(site)] += 1;
-    if (!read_diag) return;
-    read_n[@backingInt(site)] += 1;
-    read_ns[@backingInt(site)] += readStart() -| t0;
+    const st = shared();
+    st.read_total[@backingInt(site)] += 1;
+    if (!st.read_diag) return;
+    st.read_n[@backingInt(site)] += 1;
+    st.read_ns[@backingInt(site)] += readStart() -| t0;
 }
 
 pub fn reportReads(L: usize) void {
-    if (!read_diag or L > exl3.kernels.DECODE_ROWS_MAX) return;
-    read_forwards += 1;
-    if (read_forwards < 64) return;
+    const st = shared();
+    if (!st.read_diag or L > exl3.kernels.DECODE_ROWS_MAX) return;
+    st.read_forwards += 1;
+    if (st.read_forwards < 64) return;
     if (log.isDebug()) {
-        const f: f64 = @floatFromInt(read_forwards);
+        const f: f64 = @floatFromInt(st.read_forwards);
         inline for (std.meta.tags(ReadSite), 0..) |site, i| {
-            log.debug("[dsv41] reads/forward {s}: {d:.2} blocking, {d:.3} ms (mean of 64)\n", .{ @tagName(site), @as(f64, @floatFromInt(read_n[i])) / f, @as(f64, @floatFromInt(read_ns[i])) / 1e6 / f });
+            log.debug("[dsv41] reads/forward {s}: {d:.2} blocking, {d:.3} ms (mean of 64)\n", .{ @tagName(site), @as(f64, @floatFromInt(st.read_n[i])) / f, @as(f64, @floatFromInt(st.read_ns[i])) / 1e6 / f });
         }
     }
-    read_n = @splat(0);
-    read_ns = @splat(0);
-    read_forwards = 0;
+    st.read_n = @splat(0);
+    st.read_ns = @splat(0);
+    st.read_forwards = 0;
 }
 
 // ── shared pass state & index arrays ────────────────────────────────────
@@ -1192,11 +1199,8 @@ pub fn reportReads(L: usize) void {
 /// `(first + i + 1) / step` a query at position `first + i` sees at ratio `step`.
 pub const IndexKey = struct { lens: bool, first: usize, n: usize, step: usize };
 
-/// Index arrays built since start-up, one per host buffer and `mlx_array_new_data`.
-pub var index_arrays_built: std.atomic.Value(usize) = .init(0);
-
 pub fn indexArray(sc: *Scope, spec: IndexKey) !A {
-    _ = index_arrays_built.fetchAdd(1, .monotonic);
+    _ = shared().index_arrays_built.fetchAdd(1, .monotonic);
     const host = try sc.a.alloc(i32, spec.n);
     defer sc.a.free(host);
     for (host, 0..) |*v, i| v.* = @intCast(if (spec.lens) (spec.first + i + 1) / spec.step else spec.first + i * spec.step);
@@ -1320,7 +1324,7 @@ pub const Undo = struct {
                 .head_dim = hd,
             };
         }
-        if (!use_fixed_slot and mlx.engine.isStream(s)) {
+        if (!use_fixed_slot) {
             const win_saved = rows > 1;
             var win_copy = none;
             errdefer freeHandle(&win_copy);
@@ -1857,7 +1861,7 @@ pub fn hcPre(sc: *Scope, c: *const Config, fused: bool, hc_mix_nax: bool, x: A, 
         const hw = kernels.HcWeights{ .fn_w = hc.fn_w, .scale = hc.scale, .base = hc.base };
         const rows = dim(x, 0);
         const joined_fast = sc.rows.i8_row32 and rows > NARROW_ROWS and rows <= JOINED_NARROW_ROWS;
-        if (mlx.engine.isStream(sc.s) and kernels.hcStageFastFits(x, hw) and
+        if (kernels.hcStageFastFits(x, hw) and
             ((rows <= NARROW_ROWS and (ex == null or kernels.hcExpandProbed())) or joined_fast))
         {
             if (ex) |e| {
@@ -1878,7 +1882,7 @@ pub fn hcPre(sc: *Scope, c: *const Config, fused: bool, hc_mix_nax: bool, x: A, 
             return .{ .mix = .{ .z = st.z }, .h = st.h, .x1 = st.x1 };
         }
         const sp = if (ex) |e| try e.prev.split(sc, c) else null;
-        if (hc_mix_nax and kernels.hcFastOn() and kernels.hcPreNaxFits(x, norm_w, hw) and (!mlx.engine.isStream(sc.s) or kernels.hcPreNaxReady(ex != null, c.hc_iters))) {
+        if (hc_mix_nax and kernels.hcFastOn() and kernels.hcPreNaxFits(x, norm_w, hw) and kernels.hcPreNaxReady(ex != null, c.hc_iters)) {
             const out = if (ex) |e|
                 try kernels.hcPreExNax(sc, x, e.y, sp.?.post, sp.?.comb, sp.?.pre, norm_w, hw, c.hc_iters, eps)
             else
@@ -1903,7 +1907,6 @@ pub const LoadCtx = struct {
     gpa: std.mem.Allocator,
     s: S,
     cfg: *const Config,
-    on_engine: bool,
     act: mlx.mlx_dtype,
     drop: ?*const expert_usage.Drop,
     owned: *std.ArrayList(A),
@@ -1952,11 +1955,9 @@ pub const LoadCtx = struct {
     /// `x` cast to `dt` and staged for eval, owned by the model. Same-dtype tensors share their handle with zero copy;
     /// a bf16 tensor widened to f32 is built in an owned region.
     pub fn ownCast(self: *LoadCtx, x: A, dt: mlx.mlx_dtype) !A {
-        if (mlx.mlx_array_dtype(x) == dt and (!self.on_engine or mlx.engine.isOurs(x))) {
+        if (mlx.mlx_array_dtype(x) == dt and mlx.engine.isOurs(x)) {
             var made = mlx.mlx_array_new();
-            const o = try self.res(mlx.mlx_array_set(&made, x), &made);
-            if (!self.on_engine) try self.stageEval(o);
-            return o;
+            return self.res(mlx.mlx_array_set(&made, x), &made);
         }
         if (dt == .float32) if (try owned_mod.widenF32(x)) |wide| {
             self.built.widened += mlx.mlx_array_size(wide) * 4;
@@ -2535,7 +2536,7 @@ pub fn sharedApplyF32Out(sc: *Scope, sh: exl3.linear.Shared, dec: exl3.format.De
 pub fn tempCast(lc: *LoadCtx, w: *model_weights.Weights, name: []const u8, dt: mlx.mlx_dtype) !A {
     const x = try getW(w, name);
     defer source.drop(w, name);
-    if (mlx.mlx_array_dtype(x) == dt and (!lc.on_engine or mlx.engine.isOurs(x))) {
+    if (mlx.mlx_array_dtype(x) == dt and mlx.engine.isOurs(x)) {
         var made = mlx.mlx_array_new();
         errdefer _ = mlx.mlx_array_free(made);
         try mlx.check(mlx.mlx_array_set(&made, x));
@@ -2929,8 +2930,8 @@ pub fn logMemory(gpa: std.mem.Allocator, owned: []const A, dspark: ?*const Dspar
     }.of;
     const a = memoryAudit(gpa, owned, dspark) catch |e| return log.warn("[dsv41-mem] audit failed: {s}\n", .{@errorName(e)});
     log.info("[dsv41-mem] owned {d:.2} GB in {d} regions (built here: DSpark storage {d:.2}, f32 widenings {d:.2}, shared stacks {d:.2}), MLX-owned weights {d:.2} GB in {d} arrays ({d} of 1 MiB or more), in the engine's pool {d:.4} GB in {d} arrays, refused {d}\n", .{
-        gb(model_mod.owned_bytes.load(.monotonic)), model_weights.ownedRegionCount(), gb(built.ragged), gb(built.widened), gb(built.stacks),
+        gb(model_mod.shared().owned_bytes.load(.monotonic)), model_weights.ownedRegionCount(), gb(built.ragged), gb(built.widened), gb(built.stacks),
         gb(a.mlx_bytes),                            a.mlx_arrays,                     a.mlx_large,      gb(a.pool_bytes),  a.pool_arrays,
-        model_mod.refused_imports.load(.monotonic),
+        model_mod.shared().refused_imports.load(.monotonic),
     });
 }

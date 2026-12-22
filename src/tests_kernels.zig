@@ -5,8 +5,18 @@
 pub const mlx = @import("mlx.zig");
 pub const log = @import("log.zig");
 pub const io_util = @import("io_util.zig");
+pub const engine_backend = @import("engine_backend.zig");
+pub const engram_backend = @import("engram_backend.zig");
+pub const media_backend = @import("media_backend.zig");
+pub const arch_registry_test = @import("arch/registry.zig");
 
 comptime {
+    @import("engine_digest_root.zig").exportAlways("");
+    if (@import("unit_split.zig").call_metallib_extern)
+        _ = &@import("sushi_device").state_cell.keep
+    else
+        @import("metallib_resolve_root.zig").exportAlways();
+    @import("arch/registry.zig").exportAlways();
     _ = @import("test_rest.zig");
     _ = @import("test_note.zig");
 }
@@ -14,8 +24,6 @@ comptime {
 test {
     _ = @import("affine_int8_nax.zig");
     _ = @import("attn_kernels.zig");
-    _ = @import("dflash_conv.zig");
-    _ = @import("dflash_qmv.zig");
     _ = @import("expert_bf16_kernels.zig");
     _ = @import("fast6_dense.zig");
     _ = @import("fast8_dense.zig");
@@ -26,9 +34,7 @@ test {
     _ = @import("linear.zig");
     _ = @import("metal.zig");
     _ = @import("metal_def.zig");
-    _ = @import("metal_mlx.zig");
     _ = @import("mlx.zig");
-    _ = @import("mlx_kernel_keys.zig");
     _ = @import("mlx_pages.zig");
     _ = @import("mlx_util.zig");
     _ = @import("moe_gqmv.zig");
@@ -45,9 +51,9 @@ test {
     _ = @import("tensor/ops.zig");
     _ = @import("tensor/pass.zig");
     _ = @import("tensor/pool.zig");
-    _ = @import("tensor/kernel.zig");
+    _ = @import("tensor/kernel_test.zig");
     _ = @import("tensor/metallib_exl3.zig");
-    _ = @import("tensor/pipeline_cache.zig");
+    _ = @import("tensor/pipeline_cache_test.zig");
     _ = @import("tensor/pipeline_registry.zig");
     _ = @import("tensor/plan/fixed_ring.zig");
     _ = @import("tensor/route_test.zig");

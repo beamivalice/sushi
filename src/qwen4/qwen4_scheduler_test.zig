@@ -12,7 +12,6 @@ const ModelConfig = model_mod.ModelConfig;
 const expert_plan = @import("../expert_plan.zig");
 const LoadedModel = model_registry_mod.LoadedModel;
 const slot_admission = @import("../slot_admission.zig");
-const MAX_BATCH_GROUP = sched_policy.MAX_BATCH_GROUP;
 const configBatchesDecode = slot_admission.configBatchesDecode;
 const batchGroupCap = slot_admission.batchGroupCap;
 const batchedKvKeepCount = sched_policy.batchedKvKeepCount;
@@ -76,25 +75,19 @@ test "a non-qwen4 checkpoint never engages streaming: the flag is dropped, the p
     ));
 }
 
-test "a resident qwen4_exp decodes rows of one forward without padding; a streamed one keeps the padded batch" {
-    const cooler_side = @import("../cooler_side.zig");
+test "a resident qwen4_exp decodes rows of one forward without padding; a streamed one stays serial on Cooler" {
     const hw_cap: usize = @intCast(@import("sushi_exl3").project_rows.rowsMax(.{ .exact = true, .wide = true }));
     var cfg = std.mem.zeroes(model_mod.ModelConfig);
     cfg.model_type = "qwen4_exp";
-    try testing.expect(qwen4_config.supportsBatchedRows(&cfg));
-    // Legacy MLX load stays capped at 16 rows on NAX (8 on SIMD).
-    try testing.expectEqual(@min(hw_cap, @as(usize, @intCast(@import("qwen4_common.zig").MLX_JOINED_MAX_ROWS))), batchGroupCap(&cfg));
-    // Cooler STQ load widens to full hardware joined-row cap (64 on M5 NAX, 16 on SIMD).
     cfg.expert_layout = .exl3_k4;
     cfg.expert_quant_codebook = .spec1;
-    cooler_side.forTest(&cfg, true);
+    try testing.expect(qwen4_config.supportsBatchedRows(&cfg));
+    // Cooler STQ load widens to full hardware joined-row cap (64 on M5 NAX, 16 on SIMD).
     try testing.expectEqual(hw_cap, batchGroupCap(&cfg));
-    // A streamed Qwen4 pack has no joined rows: Cooler stays at 1 row while MLX keeps the padded batch.
+    // A streamed Qwen4 Cooler pack decodes one row per forward (no joined rows).
     cfg.expert_streaming = true;
     try testing.expect(!qwen4_config.supportsBatchedRows(&cfg));
     try testing.expectEqual(@as(usize, 1), batchGroupCap(&cfg));
-    cooler_side.forTest(&cfg, false);
-    try testing.expectEqual(MAX_BATCH_GROUP, batchGroupCap(&cfg));
 }
 
 test "a 137k stream beside two fresh sub-agents stays one group on the gather bill" {
@@ -313,7 +306,7 @@ test "supportsBatchedGdnDecode refuses every arch the batched GDN path does not 
     // a kernel that never modelled its state.
     {
         var kda = std.mem.zeroes(model_mod.ModelConfig);
-        kda.model_type = "glm5_next";
+        kda.model_type = "unserved_kda";
         kda.full_attention_interval = 4;
         kda.kda_vector_gate = true;
         try testing.expect(!qwen4_config.supportsBatchedGdnDecode(&kda));
@@ -359,21 +352,21 @@ test "admitPendingTick: per-slot exclusivity (qwen4 MTP slot) blocks only its ow
     }
 }
 
-test "admission combines Qwen and MiMo reservations in either order" {
+test "admission combines Qwen and peer-model reservations in either order" {
     const Probe = struct {
         fn numbers(cfg: *const ModelConfig, _: usize, _: u32, _: trunk_mod.KVQuantConfig, _: bool, _: bool) MemoryBill {
             return .{ .needed = if (cfg.longCtxGated()) 8 else 7, .available = 10 };
         }
     };
     var qwen_cfg = ModelConfig{ .model_type = "qwen4_exp" };
-    var mimo_cfg = ModelConfig{ .model_type = "mimo_v2" };
+    var peer_cfg = ModelConfig{ .model_type = "unserved_arch" };
     var xfm: Trunk = undefined;
     var qwen: LoadedModel = undefined;
     qwen.config = &qwen_cfg;
     qwen.handle = arch_handle.fixtureHandle(&xfm);
-    var mimo: LoadedModel = undefined;
-    mimo.config = &mimo_cfg;
-    mimo.handle = arch_handle.fixtureHandle(&xfm);
+    var peer: LoadedModel = undefined;
+    peer.config = &peer_cfg;
+    peer.handle = arch_handle.fixtureHandle(&xfm);
     var a = Slot.initForTest(std.testing.io, std.testing.allocator, &qwen);
     a.bindCtxForTest();
     a.model = &qwen;
@@ -384,7 +377,7 @@ test "admission combines Qwen and MiMo reservations in either order" {
     a.enable_mtp = false;
     a.setMemoryHoldLogged(true);
     var b = a;
-    b.model = &mimo;
+    b.model = &peer;
     var sch = Scheduler.initForTest(std.testing.io, std.testing.allocator);
     sch.services.admission.numbers = Probe.numbers;
     sch.pending = .empty;
@@ -402,7 +395,7 @@ test "handoffHistory settles the MLX error latch and leaves no partial QSA banks
     const mlx = @import("../mlx.zig");
     const qwen4_sched = @import("qwen4_sched.zig");
     const qsa_state = @import("qwen4_qsa_state.zig");
-    const s = mlx.mlx_default_cpu_stream_new();
+    const s = mlx.engine.stream();
     defer _ = mlx.mlx_stream_free(s);
     const hd: c_int = 8;
 
@@ -446,7 +439,8 @@ test "handoffHistory settles the MLX error latch and leaves no partial QSA banks
             _ = mlx.takeError(&buf);
         }
     }
-    qwen4_sched.handoffHistory(&slot, &cps);
+    var sv = @import("../arch/sched.zig").slotView(&slot, 0);
+    qwen4_sched.handoffHistory(&sv, &cps);
     errdefer std.debug.print("handoffHistory failure: fired={} errorPending={} hasQsaPooled={}\n", .{ mlx.latchingFaultFiredForTest(), mlx.errorPending(), qsa_state.checkpointHasQsaPooled(&cps[0]) });
     try testing.expect(mlx.latchingFaultFiredForTest());
     try testing.expect(!mlx.errorPending());
@@ -457,7 +451,6 @@ test "releaseRequestState frees grouped Cooler slot SSM/QSA state, detaches grou
     const mlx = @import("../mlx.zig");
     try mlx.requireGpu();
     const ta = testing.allocator;
-    const cooler_side = @import("../cooler_side.zig");
     const mlx_pages = @import("../mlx_pages.zig");
     const qsa_state = @import("qwen4_qsa_state.zig");
     const qwen4_ssm_group = @import("qwen4_ssm_group.zig");
@@ -465,9 +458,6 @@ test "releaseRequestState frees grouped Cooler slot SSM/QSA state, detaches grou
     const ForwardCtx = @import("../model_handle.zig").ForwardCtx;
 
     const s = mlx.engine.stream();
-    const eng_was = mlx.engine.enabled;
-    mlx.engine.enable();
-    defer mlx.engine.enabled = eng_was;
     const scope = mlx.engine.enter(s);
     defer scope.end();
     const wide = mlx.engine.widePhase();
@@ -480,7 +470,6 @@ test "releaseRequestState frees grouped Cooler slot SSM/QSA state, detaches grou
         .expert_layout = .exl3_k4,
         .expert_quant_codebook = .spec1,
     };
-    cooler_side.forTest(&cfg, true);
 
     var reg = try model_registry_mod.ModelRegistry.init(ta, testing.io, null, 2, 0, null);
     defer reg.deinit();
@@ -591,20 +580,27 @@ test "releaseRequestState frees grouped Cooler slot SSM/QSA state, detaches grou
     try testing.expectEqual(@as(usize, 0), group.n);
 }
 
-test "qwen4 packed prefill admits cold and cached MTP text but rejects DFlash, LoopCD, vision and long tails" {
+test "qwen4 packed prefill admits cold and cached MTP text but rejects drafter, LoopCD, vision and long tails" {
     const qwen4_sched = @import("qwen4_sched.zig");
-    const eligible = qwen4_sched.packedPrefillEligible;
+    const qwen4_state = @import("qwen4_state.zig");
+    const arch_sched = @import("../arch/sched.zig");
+    const eligible = struct {
+        fn check(s: *Slot) bool {
+            const v = arch_sched.slotView(s, 0);
+            return qwen4_sched.packedPrefillEligible(&v.asConst());
+        }
+    }.check;
     var xfm: Trunk = undefined;
     var lm: LoadedModel = undefined;
-    var slot = @import("../arch/sched.zig").testSlot(&xfm, &lm, .{ .model_type = "qwen4_exp" });
+    var slot = arch_sched.testSlot(&xfm, &lm, .{ .model_type = "qwen4_exp" });
     lm.config = &xfm.config;
     xfm.expert_stream = null;
-    xfm.arch_state = .{ .qwen4 = .{} };
+    xfm.arch_state = .{};
     var ids: [@import("../prefill_job.zig").PACKED_GROUP_MAX_TAIL + 1]u32 = undefined;
     slot.full_prompt = ids[0..5];
     slot.enable_mtp = true;
     slot.enable_drafter = false;
-    slot.mtp = .{ .u = undefined };
+    slot.mtp = @import("../arch/drafter.zig").Drafter.of(.qwen4, &xfm);
     const offload = @import("qwen4_offload.zig");
     try testing.expect(offload.max_slots_cap >= @import("../kv_cache.zig").MAX_BATCH_ROWS);
     const rt = try testing.allocator.create(offload.Runtime);
@@ -617,7 +613,7 @@ test "qwen4 packed prefill admits cold and cached MTP text but rejects DFlash, L
     for ([_][]const u8{ "qwen4_moe", "qwen4_exp" }) |model_type| {
         xfm.config = .{ .model_type = model_type, .indexer_budget = 2048, .indexer_compress_ratio = 4 };
         try testing.expect(eligible(&slot));
-        xfm.arch_state.qwen4.kv_offload = rt;
+        qwen4_state.of(&xfm).kv_offload = rt;
         // Short unbound prompts stay dense and ride packed prefill under `--kv-offload on`.
         try testing.expect(eligible(&slot));
         // Prompts crossing the offload deferral threshold or already bound stay off packed prefill.
@@ -629,7 +625,7 @@ test "qwen4 packed prefill admits cold and cached MTP text but rejects DFlash, L
         slot.ssm_entries = &bound_entries;
         try testing.expect(!eligible(&slot));
         slot.ssm_entries = null;
-        xfm.arch_state.qwen4.kv_offload = null;
+        qwen4_state.of(&xfm).kv_offload = null;
     }
     // Zero uncached suffix (cached_tokens >= full_prompt.len) must be rejected.
     slot.cached_tokens = 5;
@@ -638,15 +634,11 @@ test "qwen4 packed prefill admits cold and cached MTP text but rejects DFlash, L
     try testing.expect(!eligible(&slot));
     slot.cached_tokens = 0;
 
-    var flash: @import("../dflash.zig").DflashModel = undefined;
-    slot.dflash = &flash;
-    try testing.expect(!eligible(&slot));
-    slot.dflash = null;
     var lp: @import("qwen4_loop_rt.zig").LoopRuntime = undefined;
     lp.depth = 2;
-    xfm.arch_state.qwen4.loop = &lp;
+    qwen4_state.of(&xfm).loop = &lp;
     try testing.expect(!eligible(&slot));
-    xfm.arch_state.qwen4.loop = null;
+    qwen4_state.of(&xfm).loop = null;
     slot.vision_embeddings = .{ .ctx = null };
     try testing.expect(!eligible(&slot));
     slot.vision_embeddings = null;
@@ -655,7 +647,7 @@ test "qwen4 packed prefill admits cold and cached MTP text but rejects DFlash, L
     slot.cached_tokens = 1;
     try testing.expect(eligible(&slot));
     var plans: @import("qwen4_plan.zig").Plans = .{ .gpa = testing.allocator, .reach = 4096, .ids_cap = 2048, .region_rows = 1024 };
-    xfm.arch_state.qwen4.plans = &plans;
+    qwen4_state.of(&xfm).plans = &plans;
     // Real MTP slot (enable_mtp=true, enable_drafter=false) must be refused when Cooler plan lacks MTP.
     try testing.expect(!eligible(&slot));
     // Non-MTP slot is still admitted when Cooler plan lacks MTP.

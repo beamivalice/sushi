@@ -12,6 +12,7 @@ const loop_ops = @import("../tensor/loop_ops.zig");
 const model_mod = @import("../model.zig");
 const qwen4_loop = @import("qwen4_loop.zig");
 const qwen4_common = @import("qwen4_common.zig");
+const qwen4_state = @import("qwen4_state.zig");
 const model_weights = @import("../model_weights.zig");
 const layer_weights = @import("../layer_weights.zig");
 const trunk_mod = @import("../trunk.zig");
@@ -590,7 +591,7 @@ pub fn warmCrossDtypeLoopPsos(s: S, act_dt: mlx.mlx_dtype, w_dt: mlx.mlx_dtype) 
     }
     // Counted split-K loraDown (`sushi_loop_lora_down_splitk`, K >= 1024, L <= joined_rows_cap)
     // for `(act_dt, w_dt)` (core/coda LoRAs) and `(w_dt, w_dt)` (`applyEntry` / `applyCrossMixInto`).
-    if (mlx.engine.enabled and mlx.engine.isStream(s)) {
+    {
         var x_act_1k = mlx.mlx_array_new();
         defer _ = mlx.mlx_array_free(x_act_1k);
         try mlx.check(mlx.mlx_zeros(&x_act_1k, &[_]c_int{ 1, 1024 }, 2, act_dt, s));
@@ -804,8 +805,8 @@ pub fn initFromLoadedFolded(
     s: S,
     folded_active: bool,
 ) !*LoopRuntime {
-    const owned_wide = if (mlx.engine.isStream(s)) mlx.engine.widePhase() else null;
-    defer if (owned_wide) |w| w.end();
+    const owned_wide = mlx.engine.widePhase();
+    defer owned_wide.end();
 
     const mt = loaded.meta;
     const eff_depth: u32 = mt.effectiveDepth(spec);
@@ -980,7 +981,6 @@ pub fn loadForConfigLayers(
         return error.LoopRefused;
     }
     if (!spec.isRequested()) return null;
-    if (!mlx.engine.isStream(s)) return error.Qwen4LoopRequiresCooler;
     if ((config.tp.size orelse 1) > 1) return error.Qwen4LoopTpUnsupported;
 
     const dir_opt = qwen4_loop.resolveDirForSpec(gpa, io, model_dir, spec) catch |e| {
@@ -1454,7 +1454,7 @@ fn iterableLoraBytes(loaded: *const qwen4_loop.Loaded, folded: bool) u64 {
 /// first, since `Engine.setVisitSchedule` refuses concurrent mutation with `error.AsyncLoadActive`.
 pub fn syncVisitSchedule(allocator: std.mem.Allocator, xfm: *trunk_mod.Trunk) !void {
     const eng = xfm.expert_stream orelse return;
-    if (xfm.arch_state.qwen4.loop) |rt| {
+    if (qwen4_state.ofConst(xfm).loop) |rt| {
         if (rt.isActive()) {
             const n_visits = qwen4_loop.visits(rt.meta, xfm.config.num_hidden_layers, rt.depth);
             const sched_layers = try allocator.alloc(u16, n_visits);

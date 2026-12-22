@@ -1,6 +1,7 @@
 //! Types the speculative-decoding files share, so the generator, the round, the policy and the drafters need not
 //! form mutual import cycles (`generate.zig` / `mtp_policy.zig` / `mtp_round.zig` / `arch/drafter.zig`).
 const std = @import("std");
+const shared_cell = @import("shared_cell.zig");
 const mlx = @import("mlx.zig");
 const mtp_mod = @import("mtp.zig");
 const depth_bounds = @import("mtp_depth_bounds.zig");
@@ -129,18 +130,25 @@ pub const isEosId = spec_core.isEosId;
 pub const readEnvBool = spec_core.readEnvBool;
 pub const headPositionDrift = spec_core.headPositionDrift;
 
-/// Adaptive (EV) controller gate — DEFAULT ON. SUSHI_MTP_ADAPTIVE=0
-/// reverts to the fixed-depth windowed controller for same-boot A/Bs.
-pub var mtp_adaptive_cache: ?bool = null;
+pub const SharedState = struct {
+    /// Adaptive (EV) controller gate — DEFAULT ON. SUSHI_MTP_ADAPTIVE=0
+    /// reverts to the fixed-depth windowed controller for same-boot A/Bs.
+    mtp_adaptive_cache: ?bool = null,
+};
+pub const state_cell = shared_cell.Shared(SharedState, "spec_types_state", .{});
+pub inline fn shared() *SharedState {
+    return state_cell.get();
+}
 
 pub fn mtpAdaptiveEnabled() bool {
-    if (mtp_adaptive_cache) |v| return v;
+    const s = shared();
+    if (s.mtp_adaptive_cache) |v| return v;
     var on = true;
     if (std.c.getenv("SUSHI_MTP_ADAPTIVE")) |p| {
         const val = std.mem.span(p);
         if (val.len > 0 and val[0] == '0') on = false;
     }
-    mtp_adaptive_cache = on;
+    s.mtp_adaptive_cache = on;
     return on;
 }
 
@@ -148,7 +156,7 @@ pub fn mtpAdaptiveEnabled() bool {
 /// EV/windowed controllers never demote or disable — the per-index
 /// acceptance meter (`acc_idx=` on the trace line) and the byte bar's mode.
 pub fn mtpPinnedDepth() ?u32 {
-    return depth_bounds.active.pinned();
+    return depth_bounds.shared().active.pinned();
 }
 
 pub const MTP_DEPTH_WINDOW: u32 = 16; // rounds in the moving window

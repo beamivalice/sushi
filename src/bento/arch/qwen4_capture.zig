@@ -9,7 +9,7 @@ const driver = @import("qwen4.zig");
 const hessians = @import("../pipeline/hessians.zig");
 const layer_stage = @import("qwen4_layer_stage.zig");
 const metal_ctx = @import("../core/metal_ctx.zig");
-const metal_ops = @import("../codecs/metal_ops.zig");
+const metal_ops = @import("../codecs/call.zig").metal_ops;
 const pack = @import("../core/pack.zig");
 const source = @import("../core/source.zig");
 const stages_mod = @import("../core/stages.zig");
@@ -48,11 +48,11 @@ const CoolerGramsTap = struct {
     }
 
     fn arm(self: *CoolerGramsTap) void {
-        host.trunk.linear_tap = .{ .ctx = self, .record = record };
+        host.trunk.shared().linear_tap = .{ .ctx = self, .record = record };
     }
 
     fn disarm(_: *CoolerGramsTap) void {
-        host.trunk.linear_tap = null;
+        host.trunk.shared().linear_tap = null;
     }
 
     fn record(ctx: *anyopaque, w: cooler_ops.Arr, x: cooler_ops.Arr) void {
@@ -643,7 +643,7 @@ pub const Capture = struct {
             ctx.skip_lm_head = true;
             const input = if (stored) |st| try self.storedBatch(st, b) else if (layer > 0) self.hidden.?.batchArray(b) else cooler_ops.empty();
             defer cooler_ops.free(input);
-            host.model_handle.setLayerCapture(&ctx, if (layer > 0 or stored != null) input else null, layer != info.ple_layer);
+            host.model_handle.setLayerCapture(&loaded.xfm.config, &ctx, if (layer > 0 or stored != null) input else null, layer != info.ple_layer);
             var slot = cooler_ops.empty();
             defer cooler_ops.free(slot);
             const ids = [_]u32{0};
@@ -674,8 +674,8 @@ pub const Capture = struct {
         if (layer > 0) try self.loadBoundary(layer);
         const dir = try self.stageFor(stage_a, layer, .placeholder);
         defer self.allocator.free(dir);
-        imatrix.rows_request = 0;
-        defer imatrix.rows_request = null;
+        imatrix.shared().rows_request = 0;
+        defer imatrix.shared().rows_request = null;
         const cap_was = cooler_ops.eng.uncapped();
         defer {
             cooler_ops.eng.capped(cap_was);
@@ -729,8 +729,8 @@ pub const Capture = struct {
         const has_ple = layer == info.ple_layer;
         self.trunk = try trunk_mod.Trunk.forLayer(self.allocator, self.src, layer, info.layer_full[layer], has_ple, self.trunkSpec());
         const grams = &self.grams.?;
-        imatrix.rows_request = 0;
-        defer imatrix.rows_request = null;
+        imatrix.shared().rows_request = 0;
+        defer imatrix.shared().rows_request = null;
         for ([_]trunk_mod.Pass{ .a, .b, .c }) |pass| {
             const t0 = stages_mod.nowNs();
             const dir = try self.stageFor(stage_a, layer, .placeholder);
@@ -1100,7 +1100,7 @@ pub const Capture = struct {
         try loaded.xfm.resetCache();
         var ctx = loaded.xfm.defaultCtx();
         ctx.skip_lm_head = true;
-        host.model_handle.setLayerCapture(&ctx, input, layer != info.ple_layer);
+        host.model_handle.setLayerCapture(&loaded.xfm.config, &ctx, input, layer != info.ple_layer);
         var slot = cooler_ops.empty();
         defer cooler_ops.free(slot);
         const ids = [_]u32{0};
@@ -1228,8 +1228,8 @@ fn freeRowsTrace(allocator: std.mem.Allocator, list: *std.ArrayList(RowsTrace)) 
 }
 
 fn fullForwardRows(allocator: std.mem.Allocator, io: std.Io, pack_abs: []const u8, windows: *const calib.Windows, layers: usize, out: *std.ArrayList(RowsTrace)) !void {
-    imatrix.rows_request = 0;
-    defer imatrix.rows_request = null;
+    imatrix.shared().rows_request = 0;
+    defer imatrix.shared().rows_request = null;
     const cap_was = cooler_ops.eng.uncapped();
     defer {
         cooler_ops.eng.capped(cap_was);
@@ -1779,8 +1779,8 @@ test "capture (real Qwen checkpoint, SUSHI_ENCODER_REAL_MODEL=1 and SUSHI_MODELS
         try t.expectEqualSlices(u8, want, cooler_ops.eng.data(u8, flat).?[0..want.len]);
     }
 
-    imatrix.rows_request = 0;
-    defer imatrix.rows_request = null;
+    imatrix.shared().rows_request = 0;
+    defer imatrix.shared().rows_request = null;
     var tapped = try kld.loadModel(io, t.allocator, .{ .model_dir = pack_abs, .ssd_budget_bytes = 4 << 30, .force_cooler = true, .test_skip_warm = true });
     defer tapped.deinit();
     var grams = try trunk_mod.Grams.init(t.allocator);
@@ -1899,8 +1899,8 @@ test "capture (real Qwen checkpoint, SUSHI_ENCODER_REAL_MODEL=1 and SUSHI_MODELS
     const len = 512;
     const count = 3;
 
-    imatrix.rows_request = 0;
-    defer imatrix.rows_request = null;
+    imatrix.shared().rows_request = 0;
+    defer imatrix.shared().rows_request = null;
     const cap_was = cooler_ops.eng.uncapped();
     defer {
         cooler_ops.eng.capped(cap_was);
@@ -1952,7 +1952,7 @@ test "capture (real Qwen checkpoint, SUSHI_ENCODER_REAL_MODEL=1 and SUSHI_MODELS
     try m.xfm.resetCache();
     var ctx = m.xfm.defaultCtx();
     ctx.skip_lm_head = true;
-    host.model_handle.setLayerCapture(&ctx, stream, true);
+    host.model_handle.setLayerCapture(&m.xfm.config, &ctx, stream, true);
     const out = try m.xfm.forwardWith(&ctx, tok);
     defer cooler_ops.free(out);
     try cooler_ops.eval(out);
@@ -2293,17 +2293,15 @@ test "capture: a calibration window's forward runs on the cut Qwen pack, bound a
     try t.expect(hidden != null);
 }
 
-test "capture: enable_mlx=false maxRecommendedWorkingSet reports Metal working set" {
+test "capture: zero-MLX maxRecommendedWorkingSet reports Metal working set" {
     const t = std.testing;
     try metal_ctx.requireGpu();
-    if (comptime host.mlx.enable_mlx) return error.SkipZigTest;
     const ws = host.mlx.maxRecommendedWorkingSet();
     try t.expect(ws > 0);
 }
 
-test "capture: enable_mlx=false mlx_metal_command_buffer_count does not poison MLX error latch" {
+test "capture: zero-MLX mlx_metal_command_buffer_count does not poison MLX error latch" {
     const t = std.testing;
-    if (comptime host.mlx.enable_mlx) return error.SkipZigTest;
     var scratch: [512]u8 = undefined;
     _ = host.mlx.takeError(&scratch);
     var count: usize = 99;
@@ -2314,10 +2312,9 @@ test "capture: enable_mlx=false mlx_metal_command_buffer_count does not poison M
     try t.expect(!poisoned);
 }
 
-test "capture: enable_mlx=false kld.loadModel refuses coolerGap config with CoolerRequired and zero latch poison" {
+test "capture: zero-MLX kld.loadModel refuses coolerGap config with CoolerRequired and zero latch poison" {
     const t = std.testing;
     const io = t.io;
-    if (comptime host.mlx.enable_mlx) return error.SkipZigTest;
     var tmp = t.tmpDir(.{});
     defer tmp.cleanup();
     // Minimal valid qwen4_exp config with affine trunk (quant_bits=4) and BF16 experts -> trips qwen4_cooler.coolerGap.
@@ -2340,10 +2337,9 @@ test "capture: enable_mlx=false kld.loadModel refuses coolerGap config with Cool
     try t.expect(!poisoned);
 }
 
-test "capture: enable_mlx=false model_weights.loadWeightsSingleFile does not poison MLX error latch" {
+test "capture: zero-MLX model_weights.loadWeightsSingleFile does not poison MLX error latch" {
     const t = std.testing;
     const io = t.io;
-    if (comptime host.mlx.enable_mlx) return error.SkipZigTest;
     var tmp = t.tmpDir(.{});
     defer tmp.cleanup();
     try tmp.dir.writeFile(io, .{ .sub_path = "empty.safetensors", .data = "{}" });

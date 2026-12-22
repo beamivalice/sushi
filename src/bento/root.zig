@@ -1,4 +1,5 @@
 //! The STQ/EXL3 encoder behind `bento`. Imports `sushi_exl3` for the codebooks and decoders.
+// Top-level entrypoints
 pub const cli = @import("cli.zig");
 /// The microbench bodies `sushi-ubench` runs; its host root supplies `report`.
 pub const ubench = @import("ubench.zig");
@@ -54,7 +55,6 @@ pub const trunk_stq = @import("arch/qwen4_trunk_stq.zig");
 pub const dsv41 = @import("arch/dsv41.zig");
 pub const dsv41_dspark_fold = @import("arch/dsv41_dspark_fold.zig");
 pub const dsv41_loop_fold = @import("arch/dsv41_loop_fold.zig");
-pub const hy4 = @import("arch/hy4.zig");
 pub const step5 = @import("arch/step5.zig");
 pub const mistral5_lossless_pack = @import("arch/mistral5_lossless_pack.zig");
 pub const mistral5_stq_plan = @import("arch/mistral5_stq_plan.zig");
@@ -96,7 +96,6 @@ test {
     _ = dsv41_dspark_fold;
     _ = dsv41_loop_fold;
     _ = qwen4_loop_fold;
-    _ = hy4;
     if (comptime !@hasDecl(@import("mlx_host"), "has_step5") or @import("mlx_host").has_step5) _ = step5;
     _ = encode;
     _ = fisher;

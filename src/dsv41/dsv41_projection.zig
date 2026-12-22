@@ -1,19 +1,18 @@
 //! Project only the new residual write. Hyper-connection expansion subsequently
 //! transports the existing stream with its original comb matrix.
 const std = @import("std");
+const shared_cell = @import("../shared_cell.zig");
 const builtin = @import("builtin");
 const mlx = @import("../mlx.zig");
 const plan_api = @import("../tensor/plan/plan_api.zig");
 const sc_mod = @import("dsv41_scope.zig");
 const kernels = @import("dsv41_kernels.zig");
-const catalog = @import("../metallib_catalog.zig");
+const catalog = @import("../metallib_resolve_abi.zig");
 const Active = @import("../ablation.zig").Active;
 const Scope = sc_mod.Scope;
 const A = sc_mod.A;
 
 pub const Span = struct { active: ?Active, rows: usize };
-pub threadlocal var spans: []const Span = &.{};
-
 const DirEntry = struct {
     ptr: usize = 0,
     len: usize = 0,
@@ -21,19 +20,26 @@ const DirEntry = struct {
     stream: ?*anyopaque = null,
     arr: A = .{ .ctx = null },
 };
-
-threadlocal var dir_cache: [2][8]DirEntry = @splat(@splat(.{}));
-threadlocal var dir_cache_next: [2]usize = .{ 0, 0 };
+pub const SharedState = struct {
+    spans: []const Span = &.{},
+    dir_cache: [2][8]DirEntry = @splat(@splat(.{})),
+    dir_cache_next: [2]usize = .{ 0, 0 },
+};
+pub const spans_tls = shared_cell.SharedThreadLocalOwned(.dsv41, SharedState, "dsv41_projection_spans", .{});
+pub inline fn shared() *SharedState {
+    return spans_tls.get();
+}
 
 /// Frees side `side`'s cached direction arrays (0 = MLX, 1 = Cooler engine).
 pub fn dropSide(side: u1) void {
-    for (&dir_cache[side]) |*e| {
+    const st = shared();
+    for (&st.dir_cache[side]) |*e| {
         if (e.arr.ctx != null) {
             _ = mlx.mlx_array_free(e.arr);
             e.* = .{};
         }
     }
-    dir_cache_next[side] = 0;
+    st.dir_cache_next[side] = 0;
 }
 
 pub fn clearDirCache() void {
@@ -44,7 +50,7 @@ pub fn clearDirCache() void {
 pub fn dirCacheCountForTest(side: u1) usize {
     comptime if (!builtin.is_test) @compileError("dirCacheCountForTest is test-only");
     var n: usize = 0;
-    for (dir_cache[side]) |e| if (e.arr.ctx != null) {
+    for (shared().dir_cache[side]) |e| if (e.arr.ctx != null) {
         n += 1;
     };
     return n;
@@ -78,7 +84,7 @@ fn ablProjReady(dt: mlx.mlx_dtype) bool {
 }
 
 fn lookupDir(side: u1, ptr: usize, len: usize, hash: u64, sctx: ?*anyopaque) ?A {
-    for (dir_cache[side]) |e| {
+    for (shared().dir_cache[side]) |e| {
         if (e.arr.ctx != null and e.ptr == ptr and e.len == len and e.hash == hash and e.stream == sctx) {
             return e.arr;
         }
@@ -93,8 +99,9 @@ fn insertDir(s: mlx.mlx_stream, side: u1, on_engine: bool, active: Active) !A {
     const host = mlx.engine.enter(s);
     defer host.end();
     const arr = try mlx.newData(active.direction.ptr, &shape, .float32);
-    const slot = &dir_cache[side][dir_cache_next[side] % dir_cache[side].len];
-    dir_cache_next[side] +%= 1;
+    const st = shared();
+    const slot = &st.dir_cache[side][st.dir_cache_next[side] % st.dir_cache[side].len];
+    st.dir_cache_next[side] +%= 1;
     if (slot.arr.ctx != null) _ = mlx.mlx_array_free(slot.arr);
     slot.* = .{ .ptr = @intFromPtr(active.direction.ptr), .len = active.direction.len, .hash = active.hash, .stream = s.ctx, .arr = arr };
     return arr;
@@ -103,7 +110,7 @@ fn insertDir(s: mlx.mlx_stream, side: u1, on_engine: bool, active: Active) !A {
 /// Pre-warms `dir_cache` for `active` outside an active plan so `.narrow`/`.wide` arena passes hit read-only.
 pub fn warmDirection(s: mlx.mlx_stream, active: Active) !void {
     if (active.hash == 0 or mlx.engine.planActive()) return;
-    const on_engine = mlx.engine.isStream(s) or mlx.engine.active;
+    const on_engine = mlx.engine.isStream(s) or mlx.engine.isActive();
     const side: u1 = @intFromBool(on_engine);
     if (lookupDir(side, @intFromPtr(active.direction.ptr), active.direction.len, active.hash, s.ctx) != null) return;
     _ = try insertDir(s, side, on_engine, active);
@@ -120,7 +127,7 @@ pub fn directionArray(sc: *Scope, active: Active) !A {
     }
     const ptr = @intFromPtr(active.direction.ptr);
     const len = active.direction.len;
-    const on_engine = mlx.engine.isStream(sc.s) or mlx.engine.active;
+    const on_engine = mlx.engine.isStream(sc.s) or mlx.engine.isActive();
     const side: u1 = @intFromBool(on_engine);
     if (lookupDir(side, ptr, len, active.hash, sc.s.ctx)) |cached| {
         return sc.share(cached);
@@ -133,7 +140,7 @@ pub fn directionArray(sc: *Scope, active: Active) !A {
 }
 
 pub fn any() bool {
-    for (spans) |s| if (s.active != null) return true;
+    for (shared().spans) |s| if (s.active != null) return true;
     return false;
 }
 
@@ -167,18 +174,19 @@ pub fn project(sc: *Scope, y: A, active: Active) !A {
 }
 
 pub fn write(sc: *Scope, y: A, scalar: ?Active) !A {
-    if (spans.len == 0) return if (scalar) |a| project(sc, y, a) else y;
+    const cur_spans = shared().spans;
+    if (cur_spans.len == 0) return if (scalar) |a| project(sc, y, a) else y;
     const max_slots = @import("dsv41_store.zig").max_joined_slots;
-    if (spans.len > max_slots) return error.Dsv41ProjectionShape;
+    if (cur_spans.len > max_slots) return error.Dsv41ProjectionShape;
     const sh = mlx.getShape(y);
     if (sh.len == 0 or sh[0] < 0) return error.Dsv41ProjectionShape;
     var total_rows: usize = 0;
-    for (spans) |span| total_rows = std.math.add(usize, total_rows, span.rows) catch return error.Dsv41ProjectionShape;
+    for (cur_spans) |span| total_rows = std.math.add(usize, total_rows, span.rows) catch return error.Dsv41ProjectionShape;
     if (total_rows != @as(usize, @intCast(sh[0]))) return error.Dsv41ProjectionShape;
     if (!any()) return y;
-    const first = spans[0].active;
+    const first = cur_spans[0].active;
     var uniform = true;
-    for (spans[1..]) |span| {
+    for (cur_spans[1..]) |span| {
         if (!sameActive(first, span.active)) {
             uniform = false;
             break;
@@ -193,12 +201,12 @@ pub fn write(sc: *Scope, y: A, scalar: ?Active) !A {
     var slice_n: usize = 0;
     var row: usize = 0;
     var i: usize = 0;
-    while (i < spans.len) {
-        const cur = spans[i].active;
-        var run_rows = spans[i].rows;
+    while (i < cur_spans.len) {
+        const cur = cur_spans[i].active;
+        var run_rows = cur_spans[i].rows;
         i += 1;
-        while (i < spans.len and sameActive(cur, spans[i].active)) : (i += 1) {
-            run_rows += spans[i].rows;
+        while (i < cur_spans.len and sameActive(cur, cur_spans[i].active)) : (i += 1) {
+            run_rows += cur_spans[i].rows;
         }
         const slice = try sc.slice(y, 0, row, row + run_rows);
         if (cur) |a| {

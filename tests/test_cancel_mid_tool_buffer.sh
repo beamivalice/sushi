@@ -27,11 +27,10 @@ PASS=0; FAIL=0
 ok()  { echo -e "  ${GREEN}PASS${NC} $1"; PASS=$((PASS+1)); }
 bad() { echo -e "  ${RED}FAIL${NC} $1"; shift; for l in "$@"; do echo "        $l"; done; FAIL=$((FAIL+1)); }
 
-if [ "${SUSHI_ARCH:-}" = glm5_next ]; then
-    NT='{"reasoning_effort": "low", "reasoning_budget_tokens": 16}'
-else
-    NT='{"enable_thinking": false}'
-fi
+case "${SUSHI_ARCH:-}" in
+    step5_vl | mistral5) NT='{"reasoning_effort": "low", "reasoning_budget_tokens": 16}' ;;
+    *) NT='{"enable_thinking": false}' ;;
+esac
 
 mem_bytes() { curl -sf -m 10 "$BASE/props" 2>/dev/null \
     | python3 -c "import json,sys; d=json.load(sys.stdin); print((d.get('memory') or {}).get('active_bytes') or 0)" 2>/dev/null || echo 0; }

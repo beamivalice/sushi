@@ -6,6 +6,7 @@
 //! plus a fused single-token in-register Hadamard kernel (`Gather.rowFromId`, 64× less work and zero 64 KiB
 //! `had_table` upload). Uses ONE shared set of metallib PSOs (`sushi_exl3_stq_embed_*`) for all archs.
 const std = @import("std");
+const exl3_call = @import("call.zig");
 const mlx = @import("mlx_host").mlx;
 const host_side = @import("host_side.zig");
 const format = @import("expert_exl3.zig");
@@ -151,13 +152,8 @@ fn launchOne(
     defer _ = mlx.mlx_vector_array_free(iv);
     var ov = mlx.mlx_vector_array_new();
     defer _ = mlx.mlx_vector_array_free(ov);
-    if (mlx.streamIsGpu(s)) {
-        try mlx.check(mlx.mlx_fast_metal_kernel_apply(&ov, k, iv, cfg, s));
-    } else {
-        const gpu = mlx.mlx_default_gpu_stream_new();
-        defer _ = mlx.mlx_stream_free(gpu);
-        try mlx.check(mlx.mlx_fast_metal_kernel_apply(&ov, k, iv, cfg, gpu));
-    }
+    const gpu = if (mlx.streamIsGpu(s)) s else mlx.engine.stream();
+    try mlx.check(mlx.mlx_fast_metal_kernel_apply(&ov, k, iv, cfg, gpu));
     var out = mlx.mlx_array_new();
     errdefer _ = mlx.mlx_array_free(out);
     try mlx.check(mlx.mlx_vector_array_get(&out, ov, 0));
@@ -301,7 +297,8 @@ pub const Gather = struct {
     bank: stq_bank.Bank,
 
     /// Each id's row, f32 `[ids.len, dim]`, owned by the caller. An id past the vocabulary or malformed bank is refused.
-    pub fn rows(self: Gather, gpa: std.mem.Allocator, s: mlx.mlx_stream, ids: []const u32) !Arr {
+    pub fn rows(self: Gather, gpa: std.mem.Allocator, s: mlx.mlx_stream, ids: []const u32) anyerror!Arr {
+        if (comptime exl3_call.remote) return exl3_call.call("stq_embed_Gather_rows", .{self, gpa, s, ids});
         const b = self.bank;
         const geom = try validateBankShape(b);
         const dim = geom.dim;
@@ -466,7 +463,8 @@ pub const Gather = struct {
     /// Single-token fused in-register Hadamard-128 gather (`sushi_exl3_stq_embed_row_from_id`):
     /// takes a device scalar/1-element token id array and returns FP32 `[1, dim]` (64× less work than `rows`,
     /// zero 64 KiB `had_table` upload). Caller owns the returned array.
-    pub fn rowFromId(self: Gather, s: mlx.mlx_stream, id: Arr) !Arr {
+    pub fn rowFromId(self: Gather, s: mlx.mlx_stream, id: Arr) anyerror!Arr {
+        if (comptime exl3_call.remote) return exl3_call.call("stq_embed_Gather_rowFromId", .{self, s, id});
         const b = self.bank;
         const geom = try validateBankShape(b);
         const dim = geom.dim;

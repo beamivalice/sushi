@@ -68,12 +68,12 @@ pub const Hooks = struct {
 
     pub fn beginLookupVerify(xfm: *Trunk, rows: usize, row_surv: []const f32) void {
         if (@import("../tp.zig").on()) return;
-        if (xfm.arch_state.dsv41.stq_experts) |stq| stq.beginVerifyRows(rows, row_surv);
+        if (dsv41_state.stqExpertsOf(xfm)) |stq| stq.beginVerifyRows(rows, row_surv);
     }
 
     pub fn endLookupVerify(xfm: *Trunk, rows: usize) usize {
         if (@import("../tp.zig").on()) return rows;
-        if (xfm.arch_state.dsv41.stq_experts) |stq| return @min(rows, stq.endVerifyRows());
+        if (dsv41_state.stqExpertsOf(xfm)) |stq| return @min(rows, stq.endVerifyRows());
         return rows;
     }
 };

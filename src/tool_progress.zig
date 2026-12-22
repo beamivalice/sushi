@@ -211,14 +211,14 @@ const shapes = [_]Shape{
         .unsettled = &.{ "Let me check.\n<tool_call>\n<function=", "<tool_call>\n<function=get_stock>\n<parameter=symbol>\nAAPL" },
     },
     .{
-        .name = "Hy4 wrapper, arg_key",
+        .name = "opensource wrapper, arg_key",
         .head = "Let me check.\n<tool_calls:opensource><tool_call>get_weather<arg_key>city</arg_key><arg_value>Tokyo</arg_value><arg_key>notes</arg_key><arg_value>",
         .tail = "</arg_value></tool_call></tool_calls:opensource>",
         .first_call = "<tool_calls:opensource><tool_call>get_weather<arg_key>city</arg_key><arg_value>Oslo</arg_value></tool_call></tool_calls:opensource>\n",
         .unsettled = &.{ "Let me check.\n<tool_calls:opensource>", "Let me check.\n<tool_calls:opensource><tool_call>", "<tool_calls:opensource><tool_call>get_wea", "<tool_calls:opensource><tool_call>get_stock<arg_key>symbol</arg_key><arg_value>AAPL" },
     },
     .{
-        .name = "Hy4 wrapper, every tag :opensource",
+        .name = "opensource wrapper, every tag :opensource",
         .head = "Let me check.\n<tool_calls:opensource><tool_call:opensource>get_weather<arg_key:opensource>city</arg_key:opensource><arg_value:opensource>Tokyo</arg_value:opensource><arg_key:opensource>notes</arg_key:opensource><arg_value:opensource>",
         .tail = "</arg_value:opensource></tool_call:opensource></tool_calls:opensource>",
         .first_call = "<tool_calls:opensource><tool_call:opensource>get_weather<arg_key:opensource>city</arg_key:opensource><arg_value:opensource>Oslo</arg_value:opensource></tool_call:opensource></tool_calls:opensource>\n",

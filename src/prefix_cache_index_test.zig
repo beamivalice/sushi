@@ -258,18 +258,20 @@ test "HotPrefixCache: respelledPrompt skips ineligible records (pending_disk qua
 
     // (d) Arch live record: unready dsv41 record is skipped and flipping ready moves recordsStamp.
     if (comptime prefix_arch.has("dsv41")) {
+        const Lives = @import("arch/registry.zig").Mod(.dsv41).PrefixTypes.CacheState;
+        const lives = try cache.arch.ensure(.dsv41, Lives, a);
         cache.entries.items[0].quant_config = q4; // exclude RAM entry so only live record can serve
-        cache.arch.dsv41.recs[0].tokens = try a.dupe(u32, &record);
-        cache.arch.dsv41.recs[0].has_tools = false;
-        cache.arch.dsv41.recs[0].quant = dense;
-        cache.arch.dsv41.recs[0].ready = false;
+        lives.recs[0].tokens = try a.dupe(u32, &record);
+        lives.recs[0].has_tools = false;
+        lives.recs[0].quant = dense;
+        lives.recs[0].ready = false;
         const s_unready = cache.recordsStamp();
         try testing.expectEqual(@as(?[]u32, null), try cache.respelledPrompt(a, &prompt, false, dense, tok.speller()));
-        cache.arch.dsv41.recs[0].ready = true;
+        lives.recs[0].ready = true;
         try testing.expect(s_unready != cache.recordsStamp());
         const live_hit = (try cache.respelledPrompt(a, &prompt, false, dense, tok.speller())) orelse return error.TestExpectedRespell;
         a.free(live_hit);
-        cache.arch.dsv41.recs[0].quant = q4;
+        lives.recs[0].quant = q4;
         try testing.expectEqual(@as(?[]u32, null), try cache.respelledPrompt(a, &prompt, false, dense, tok.speller()));
     }
 }
@@ -550,7 +552,7 @@ test "HotPrefixCache: restore clamps an inflated snapshot to the matched length 
     var dst = try KVCache.init(testing.allocator, 2);
     defer dst.deinit();
     var moe_off: usize = 0;
-    const res = try hc.lookupAndRestore(&dst, &moe_off, null, s, &toks, false, 0, null, null);
+    const res = try hc.lookupAndRestore(&dst, &moe_off, null, s, &toks, false, 0,  null);
 
     try testing.expect(!res.full_match);
     try testing.expectEqual(@as(usize, 64), res.matched);
@@ -563,85 +565,8 @@ test "HotPrefixCache: restore clamps an inflated snapshot to the matched length 
     }
 }
 
-test "prefix cache: DFlash assistant context round-trips, clamped to the trunk's matched length" {
-    const s = mlx.gpuStream();
-    var toks: [64]u32 = undefined;
-    for (&toks, 0..) |*t, i| t.* = @intCast(i + 5);
-
-    // Trunk KV for 64 tokens; the assistant context covers the same span but
-    // starts at 10 (the committing request was itself a partial cache hit).
-    var trunk = try KVCache.init(testing.allocator, 2);
-    defer trunk.deinit();
-    try testFillCache(&trunk, s, 2, 64);
-    var assist = try KVCache.init(testing.allocator, 2);
-    defer assist.deinit();
-    try testFillCache(&assist, s, 2, 54);
-
-    var hc = HotPrefixCache.initWithMem(testing.allocator, 4, 0);
-    defer hc.deinit();
-    _ = try hc.commitWithSsm(&trunk, &toks, false, null, .{ .cache = &assist, .base_pos = 10 }, null);
-    // The assistant context is billed like SSM state, so the memory cap sees it.
-    try testing.expect(hc.entries.items[0].dflash_bytes > 0);
-    try testing.expect(hc.entries.items[0].kv_bytes > hc.entries.items[0].dflash_bytes);
-
-    // A shorter prompt that the entry fully covers: the full-match path
-    // re-forwards the last token, so the trunk lands at 31 and the assistant
-    // context must be clamped to 31-10 = 21 — absLen == matched, or the first
-    // round's `dctx.absLen() == anchor_pos` assert fires.
-    var dst = try KVCache.init(testing.allocator, 2);
-    defer dst.deinit();
-    var dfl = try KVCache.init(testing.allocator, 2);
-    defer dfl.deinit();
-    var moe_off: usize = 0;
-    var base: usize = 0;
-    const res = try hc.lookupAndRestore(
-        &dst,
-        &moe_off,
-        null,
-        s,
-        toks[0..32],
-        false,
-        0,
-        .{ .cache = &dfl, .base_pos = &base },
-        null,
-    );
-    try testing.expect(res.full_match);
-    try testing.expectEqual(@as(usize, 31), res.matched);
-    try testing.expectEqual(@as(?usize, 10), res.dflash_base);
-    try testing.expectEqual(@as(usize, 10), base);
-    try testing.expectEqual(@as(usize, 21), dfl.step);
-    try testing.expectEqual(base + dfl.step, res.matched);
-
-    // An entry with no assistant payload leaves the target untouched, and the
-    // caller is told so — a blind start is a valid outcome, never a wrong one.
-    var hc2 = HotPrefixCache.initWithMem(testing.allocator, 4, 0);
-    defer hc2.deinit();
-    _ = try hc2.commit(&trunk, &toks, false);
-    var dst2 = try KVCache.init(testing.allocator, 2);
-    defer dst2.deinit();
-    var dfl2 = try KVCache.init(testing.allocator, 2);
-    defer dfl2.deinit();
-    var moe_off2: usize = 0;
-    var base2: usize = 7;
-    const res2 = try hc2.lookupAndRestore(
-        &dst2,
-        &moe_off2,
-        null,
-        s,
-        toks[0..32],
-        false,
-        0,
-        .{ .cache = &dfl2, .base_pos = &base2 },
-        null,
-    );
-    try testing.expectEqual(@as(usize, 31), res2.matched);
-    try testing.expectEqual(@as(?usize, null), res2.dflash_base);
-    try testing.expectEqual(@as(usize, 0), dfl2.step);
-    try testing.expectEqual(@as(usize, 7), base2); // untouched
-}
-
 test "prefix cache: MTP committed history round-trips, clamped; a history ending short is declined" {
-    // Same DflashSnap machinery, second Entry field: the head's history is
+    // The head's history is
     // built from trunk hiddens and a restore forwards nothing, so without
     // this every reused prefix drafts blind (~70 -> ~38 tok/s on warm echo).
     // Unlike the trunk KV, a history that ends BEFORE the
@@ -662,7 +587,7 @@ test "prefix cache: MTP committed history round-trips, clamped; a history ending
 
     var hc = HotPrefixCache.initWithMem(testing.allocator, 4, 0);
     defer hc.deinit();
-    _ = try hc.commitWithSsm(&trunk, &toks, false, null, null, .{ .cache = &hist, .base_pos = 0 });
+    _ = try hc.commitWithSsm(&trunk, &toks, false, null,  .{ .cache = &hist, .base_pos = 0 });
     try testing.expect(hc.entries.items[0].mtp_bytes > 0);
     try testing.expect(hc.entries.items[0].kv_bytes > hc.entries.items[0].mtp_bytes);
 
@@ -674,7 +599,7 @@ test "prefix cache: MTP committed history round-trips, clamped; a history ending
     defer mtp_dst.deinit();
     var moe_off: usize = 0;
     var base: usize = 99;
-    const res = try hc.lookupAndRestore(&dst, &moe_off, null, s, toks[0..32], false, 0, null, .{ .cache = &mtp_dst, .base_pos = &base });
+    const res = try hc.lookupAndRestore(&dst, &moe_off, null, s, toks[0..32], false, 0,  .{ .cache = &mtp_dst, .base_pos = &base });
     try testing.expect(res.full_match);
     try testing.expectEqual(@as(usize, 31), res.matched);
     try testing.expectEqual(@as(?usize, 0), res.mtp_base);
@@ -690,7 +615,7 @@ test "prefix cache: MTP committed history round-trips, clamped; a history ending
     defer mtp2.deinit();
     var moe2: usize = 0;
     var base2: usize = 7;
-    const res2 = try hc.lookupAndRestore(&dst2, &moe2, null, s, &toks, false, 0, null, .{ .cache = &mtp2, .base_pos = &base2 });
+    const res2 = try hc.lookupAndRestore(&dst2, &moe2, null, s, &toks, false, 0,  .{ .cache = &mtp2, .base_pos = &base2 });
     try testing.expectEqual(@as(usize, 63), res2.matched);
     try testing.expectEqual(@as(?usize, null), res2.mtp_base);
     try testing.expectEqual(@as(usize, 0), mtp2.step);
@@ -732,7 +657,7 @@ test "a hot entry holds a ringed layer's retained rows, not the ring buffer's ca
 
     var hc = HotPrefixCache.initWithMem(testing.allocator, 4, 0);
     defer hc.deinit();
-    _ = try hc.commitWithState(&live, &toks, false, 0, null, null, null);
+    _ = try hc.commitWithState(&live, &toks, false, 0, null,  null);
     try testing.expectEqual(want_bytes, hc.current_kv_bytes);
 
     // A restore off that entry must still rebuild a ring and keep appending:
@@ -741,7 +666,7 @@ test "a hot entry holds a ringed layer's retained rows, not the ring buffer's ca
     defer restored.deinit();
     restored.setSwaRing(window);
     var moe_off: usize = 0;
-    const hit = try hc.lookupAndRestore(&restored, &moe_off, null, s, &toks, false, 0, null, null);
+    const hit = try hc.lookupAndRestore(&restored, &moe_off, null, s, &toks, false, 0,  null);
     try testing.expectEqual(@as(usize, prompt_len - 1), hit.matched);
 
     var ref = try KVCache.init(testing.allocator, n_layers);
@@ -789,7 +714,7 @@ test "a commit that records the live state for the SSD tier gives its RAM entry 
     hc.ssd_first = true;
     hc.disk = try kv_disk_cache.DiskTier.init(testing.allocator, io, buf[0..root_len], "fp-record-share", 0, 128);
     defer hc.deinit();
-    _ = try hc.commitWithState(&live, &toks, false, 0, null, null, null);
+    _ = try hc.commitWithState(&live, &toks, false, 0, null,  null);
 
     const record = &hc.pending_disk.?.snapshot;
     const entry = &hc.entries.items[0].snapshot;
@@ -822,7 +747,7 @@ test "a ringed entry restores at its prompt-end checkpoint when the next turn di
     end.deinit();
     var hc = HotPrefixCache.initWithMem(testing.allocator, 4, 0);
     defer hc.deinit();
-    _ = try hc.commitWithRing(&live, &toks, false, 0, 0, null, null, null, null, prompt, .{ .prompt_end = cp });
+    _ = try hc.commitWithRing(&live, &toks, false, 0, 0, null, null,  null, prompt, .{ .prompt_end = cp });
     // The bill: the window plus the backoff, per sliding layer, at the entry's KV width.
     var cp_bytes: u64 = 0;
     for (live.entries) |*e| {
@@ -839,7 +764,7 @@ test "a ringed entry restores at its prompt-end checkpoint when the next turn di
     defer restored.deinit();
     restored.setSwaRing(window);
     var moe_off: usize = 0;
-    const hit = try hc.lookupAndRestore(&restored, &moe_off, null, s, &next, false, 0, null, null);
+    const hit = try hc.lookupAndRestore(&restored, &moe_off, null, s, &next, false, 0,  null);
     try testing.expectEqual(@as(usize, prompt), hit.matched);
 
     var ref = try KVCache.init(testing.allocator, n_layers);
@@ -865,7 +790,7 @@ test "a ringed entry restores at its prompt-end checkpoint when the next turn di
     var cold = try KVCache.init(testing.allocator, n_layers);
     defer cold.deinit();
     cold.setSwaRing(window);
-    const miss = try hc.lookupAndRestore(&cold, &moe_off, null, s, &edited, false, 0, null, null);
+    const miss = try hc.lookupAndRestore(&cold, &moe_off, null, s, &edited, false, 0,  null);
     try testing.expectEqual(@as(usize, 0), miss.matched);
 }
 
@@ -888,7 +813,7 @@ test "a ring checkpoint restore below the floor cold-prefills" {
         const cp = try ringTurn(&live, s, n_layers, window, c.prompt, reply);
         var hc = HotPrefixCache.initWithMem(testing.allocator, 4, 0);
         defer hc.deinit();
-        _ = try hc.commitWithRing(&live, toks[0 .. c.prompt + reply], false, 0, 0, null, null, null, null, c.prompt, .{ .prompt_end = cp });
+        _ = try hc.commitWithRing(&live, toks[0 .. c.prompt + reply], false, 0, 0, null, null,  null, c.prompt, .{ .prompt_end = cp });
 
         var next: [RING_RESTORE_MIN_TOKENS + 60]u32 = undefined;
         @memcpy(next[0..c.shared], toks[0..c.shared]);
@@ -897,7 +822,7 @@ test "a ring checkpoint restore below the floor cold-prefills" {
         defer restored.deinit();
         restored.setSwaRing(window);
         var moe_off: usize = 0;
-        const hit = try hc.lookupAndRestore(&restored, &moe_off, null, s, &next, false, 0, null, null);
+        const hit = try hc.lookupAndRestore(&restored, &moe_off, null, s, &next, false, 0,  null);
         try testing.expectEqual(c.want, hit.matched);
     }
 }
@@ -918,7 +843,7 @@ test "a restore declined at the ring clamp leaves its entry's recency alone" {
         var live = try KVCache.init(testing.allocator, n_layers);
         defer live.deinit();
         const cp = try ringTurn(&live, s, n_layers, window, prompt, reply);
-        _ = try hc.commitWithRing(&live, &toks, false, 0, 0, null, null, null, null, prompt, .{ .prompt_end = cp });
+        _ = try hc.commitWithRing(&live, &toks, false, 0, 0, null, null,  null, prompt, .{ .prompt_end = cp });
     }
     const before = [_]u64{ hc.entries.items[0].last_used, hc.entries.items[1].last_used };
     try testing.expect(before[0] < before[1]);
@@ -930,7 +855,7 @@ test "a restore declined at the ring clamp leaves its entry's recency alone" {
     defer cold.deinit();
     cold.setSwaRing(window);
     var moe_off: usize = 0;
-    const miss = try hc.lookupAndRestore(&cold, &moe_off, null, s, &header_only, false, 0, null, null);
+    const miss = try hc.lookupAndRestore(&cold, &moe_off, null, s, &header_only, false, 0,  null);
     try testing.expectEqual(@as(usize, 0), miss.matched);
     // A restore that did not happen is not a use: promoted, the older entry made the newer one the eviction victim.
     try testing.expectEqual(before[0], hc.entries.items[0].last_used);
@@ -957,12 +882,12 @@ test "ringed candidates rank by restorable position, not raw match" {
         var doomed = cp;
         doomed.deinit();
     }
-    _ = try hc.commitWithState(&long, &toks, false, 0, null, null, null);
+    _ = try hc.commitWithState(&long, &toks, false, 0, null,  null);
     var shorter = try KVCache.init(testing.allocator, n_layers);
     defer shorter.deinit();
     shorter.setSwaRing(window);
     try ringFill(&shorter, s, n_layers, window, 0, short, 64);
-    _ = try hc.commitWithState(&shorter, toks[0..short], false, 0, null, null, null);
+    _ = try hc.commitWithState(&shorter, toks[0..short], false, 0, null,  null);
 
     var next: [prompt + 40]u32 = undefined;
     @memcpy(next[0 .. prompt + 1], toks[0 .. prompt + 1]);
@@ -971,7 +896,7 @@ test "ringed candidates rank by restorable position, not raw match" {
     defer restored.deinit();
     restored.setSwaRing(window);
     var moe_off: usize = 0;
-    const hit = try hc.lookupAndRestore(&restored, &moe_off, null, s, &next, false, 0, null, null);
+    const hit = try hc.lookupAndRestore(&restored, &moe_off, null, s, &next, false, 0,  null);
     try testing.expectEqual(@as(usize, short), hit.matched);
 }
 
@@ -1126,7 +1051,7 @@ test "a new session sharing only another's preamble restores at the message mark
     defer hc.deinit();
     const moved = cps;
     cps = .{};
-    _ = try hc.commitWithRing(&live, &toks, false, 0, 0, null, null, null, null, prompt, moved);
+    _ = try hc.commitWithRing(&live, &toks, false, 0, 0, null, null,  null, prompt, moved);
     try testing.expectEqual(@as(usize, 2), hc.entries.items[0].ring_cps.?.len);
 
     // Same preamble and message header, then another task.
@@ -1137,7 +1062,7 @@ test "a new session sharing only another's preamble restores at the message mark
     defer restored.deinit();
     restored.setSwaRing(window);
     var moe_off: usize = 0;
-    const hit = try hc.lookupAndRestore(&restored, &moe_off, null, s, &next, false, 0, null, null);
+    const hit = try hc.lookupAndRestore(&restored, &moe_off, null, s, &next, false, 0,  null);
     try testing.expectEqual(@as(usize, preamble), hit.matched);
 
     var ref = try KVCache.init(testing.allocator, n_layers);
@@ -1201,14 +1126,14 @@ test "an entry extended in place keeps its older ring checkpoints" {
     var live = try KVCache.init(testing.allocator, n_layers);
     defer live.deinit();
     const cp = try ringTurn(&live, s, n_layers, window, prompt, reply);
-    _ = try hc.commitWithRing(&live, toks[0 .. prompt + reply], false, 0, 0, null, null, null, null, prompt, .{ .prompt_end = cp });
+    _ = try hc.commitWithRing(&live, toks[0 .. prompt + reply], false, 0, 0, null, null,  null, prompt, .{ .prompt_end = cp });
 
     // A client that sends the whole reply back extends the entry, which the commit replaces.
     var ext = try KVCache.init(testing.allocator, n_layers);
     defer ext.deinit();
     ext.setSwaRing(window);
     var moe_off: usize = 0;
-    const hit = try hc.lookupAndRestore(&ext, &moe_off, null, s, toks[0..turn2], false, 0, null, null);
+    const hit = try hc.lookupAndRestore(&ext, &moe_off, null, s, toks[0..turn2], false, 0,  null);
     try testing.expectEqual(@as(usize, prompt + reply), hit.matched);
     try ringFill(&ext, s, n_layers, window, prompt + reply, turn2, 64);
     var cp2 = try ext.ringCheckpoint(turn2, s);
@@ -1216,7 +1141,7 @@ test "an entry extended in place keeps its older ring checkpoints" {
     try ringFill(&ext, s, n_layers, window, turn2, toks.len, 16);
     const moved = cp2;
     cp2 = null;
-    _ = try hc.commitWithRing(&ext, &toks, false, 0, 0, null, null, null, null, turn2, .{ .prompt_end = moved });
+    _ = try hc.commitWithRing(&ext, &toks, false, 0, 0, null, null,  null, turn2, .{ .prompt_end = moved });
     try testing.expectEqual(@as(usize, 1), hc.entries.items.len);
     try testing.expectEqual(@as(usize, 2), hc.entries.items[0].ring_cps.?.len);
 
@@ -1227,7 +1152,7 @@ test "an entry extended in place keeps its older ring checkpoints" {
     var restored = try KVCache.init(testing.allocator, n_layers);
     defer restored.deinit();
     restored.setSwaRing(window);
-    const again = try hc.lookupAndRestore(&restored, &moe_off, null, s, &next, false, 0, null, null);
+    const again = try hc.lookupAndRestore(&restored, &moe_off, null, s, &next, false, 0,  null);
     try testing.expectEqual(@as(usize, prompt), again.matched);
 }
 
@@ -1274,7 +1199,7 @@ test "an oversized ringed entry trims to its end: the ring is a constant, not a 
     // Room for the rows, not the capacity they sit in.
     var hc = HotPrefixCache.initWithMem(testing.allocator, 4, rows_bytes);
     defer hc.deinit();
-    const status = try hc.commitWithState(&live, &toks, false, 0, null, null, null);
+    const status = try hc.commitWithState(&live, &toks, false, 0, null,  null);
     try testing.expectEqual(std.meta.Tag(CommitStatus).ok, std.meta.activeTag(status));
     try testing.expectEqual(@as(usize, 1), hc.entries.items.len);
     try testing.expectEqual(@as(usize, prompt), hc.entries.items[0].tokens.len);
@@ -1284,7 +1209,7 @@ test "an oversized ringed entry trims to its end: the ring is a constant, not a 
     defer restored.deinit();
     restored.setSwaRing(window);
     var moe_off: usize = 0;
-    const hit = try hc.lookupAndRestore(&restored, &moe_off, null, s, &toks, false, 0, null, null);
+    const hit = try hc.lookupAndRestore(&restored, &moe_off, null, s, &toks, false, 0,  null);
     try testing.expectEqual(@as(usize, prompt - 1), hit.matched);
     var ref = try KVCache.init(testing.allocator, n_layers);
     defer ref.deinit();
@@ -1316,7 +1241,7 @@ test "an oversized ringed entry trims to the highest ring checkpoint that fits, 
     const budget = prompt * global_row + cp_bytes;
     var hc = HotPrefixCache.initWithMem(testing.allocator, 4, budget);
     defer hc.deinit();
-    const status = try hc.commitWithRing(&live, &toks, false, 0, 0, null, null, null, null, prompt, .{ .prompt_end = cp });
+    const status = try hc.commitWithRing(&live, &toks, false, 0, 0, null, null,  null, prompt, .{ .prompt_end = cp });
     try testing.expectEqual(std.meta.Tag(CommitStatus).ok, std.meta.activeTag(status));
     try testing.expectEqual(@as(usize, 1), hc.entries.items.len);
     try testing.expectEqual(@as(usize, prompt), hc.entries.items[0].tokens.len);
@@ -1331,7 +1256,7 @@ test "an oversized ringed entry trims to the highest ring checkpoint that fits, 
     defer restored.deinit();
     restored.setSwaRing(window);
     var moe_off: usize = 0;
-    const hit = try hc.lookupAndRestore(&restored, &moe_off, null, s, &next, false, 0, null, null);
+    const hit = try hc.lookupAndRestore(&restored, &moe_off, null, s, &next, false, 0,  null);
     try testing.expectEqual(@as(usize, prompt), hit.matched);
     var ref = try KVCache.init(testing.allocator, n_layers);
     defer ref.deinit();
@@ -1346,7 +1271,7 @@ test "an oversized ringed entry trims to the highest ring checkpoint that fits, 
     const cp2 = try ringTurn(&live2, s, n_layers, window, prompt, reply);
     var tight = HotPrefixCache.initWithMem(testing.allocator, 4, prompt * global_row);
     defer tight.deinit();
-    const declined = try tight.commitWithRing(&live2, &toks, false, 0, 0, null, null, null, null, prompt, .{ .prompt_end = cp2 });
+    const declined = try tight.commitWithRing(&live2, &toks, false, 0, 0, null, null,  null, prompt, .{ .prompt_end = cp2 });
     try testing.expectEqual(std.meta.Tag(CommitStatus).declined, std.meta.activeTag(declined));
     try testing.expectEqual(@as(usize, 0), tight.entries.items.len);
 }
@@ -1380,13 +1305,13 @@ test "a replacement over the budget sheds its lowest ring checkpoints before the
     var live = try KVCache.init(testing.allocator, n_layers);
     defer live.deinit();
     const cp = try ringTurn(&live, s, n_layers, window, prompt, reply);
-    _ = try hc.commitWithRing(&live, toks[0 .. prompt + reply], false, 0, 0, null, null, null, null, prompt, .{ .prompt_end = cp });
+    _ = try hc.commitWithRing(&live, toks[0 .. prompt + reply], false, 0, 0, null, null,  null, prompt, .{ .prompt_end = cp });
     try testing.expectEqual(@as(usize, 1), hc.entries.items.len);
 
     // Turn 2 extends the entry, and the merge brings turn 1's checkpoint along: one too many.
     const moved = cp2;
     cp2 = null;
-    const status = try hc.commitWithRing(&ext, &toks, false, 0, 0, null, null, null, null, turn2, .{ .prompt_end = moved });
+    const status = try hc.commitWithRing(&ext, &toks, false, 0, 0, null, null,  null, turn2, .{ .prompt_end = moved });
     try testing.expectEqual(std.meta.Tag(CommitStatus).ok, std.meta.activeTag(status));
     try testing.expectEqual(@as(usize, 1), hc.entries.items.len);
     try testing.expectEqual(@as(usize, toks.len), hc.entries.items[0].tokens.len);
@@ -1414,13 +1339,13 @@ test "a ring checkpoint taken at the restore keeps the fork when the donor is ev
     var donor_toks: [prompt + reply]u32 = undefined;
     @memcpy(donor_toks[0..prompt], toks[0..prompt]);
     for (donor_toks[prompt..], 0..) |*t, i| t.* = @intCast(700_000 + i);
-    _ = try hc.commitWithRing(&donor, &donor_toks, false, 0, 0, null, null, null, null, prompt, .{ .prompt_end = donor_cp });
+    _ = try hc.commitWithRing(&donor, &donor_toks, false, 0, 0, null, null,  null, prompt, .{ .prompt_end = donor_cp });
 
     var fork = try KVCache.init(testing.allocator, n_layers);
     defer fork.deinit();
     fork.setSwaRing(window);
     var moe_off: usize = 0;
-    const fork_hit = try hc.lookupAndRestore(&fork, &moe_off, null, s, toks[0..fork_prompt], false, 0, null, null);
+    const fork_hit = try hc.lookupAndRestore(&fork, &moe_off, null, s, toks[0..fork_prompt], false, 0,  null);
     try testing.expectEqual(@as(usize, prompt), fork_hit.matched);
     var at_restore = try fork.ringCheckpoint(fork_hit.matched, s);
     errdefer if (at_restore) |*c| c.deinit();
@@ -1436,11 +1361,11 @@ test "a ring checkpoint taken at the restore keeps the fork when the donor is ev
     try ringFill(&other, s, n_layers, window, 0, 300, 64);
     var other_toks: [300]u32 = undefined;
     for (&other_toks, 0..) |*t, i| t.* = @intCast(500_000 + i);
-    _ = try hc.commitWithState(&other, &other_toks, false, 0, null, null, null);
+    _ = try hc.commitWithState(&other, &other_toks, false, 0, null,  null);
     const cps: SlotRingCps = .{ .fork = at_restore, .prompt_end = at_end };
     at_restore = null;
     at_end = null;
-    _ = try hc.commitWithRing(&fork, &toks, false, 0, 0, null, null, null, null, fork_prompt, cps);
+    _ = try hc.commitWithRing(&fork, &toks, false, 0, 0, null, null,  null, fork_prompt, cps);
     try testing.expectEqual(@as(usize, 1), hc.entries.items.len);
     try testing.expectEqual(@as(usize, 2), hc.entries.items[0].ring_cps.?.len);
 
@@ -1450,7 +1375,7 @@ test "a ring checkpoint taken at the restore keeps the fork when the donor is ev
     var restored = try KVCache.init(testing.allocator, n_layers);
     defer restored.deinit();
     restored.setSwaRing(window);
-    const hit = try hc.lookupAndRestore(&restored, &moe_off, null, s, &next, false, 0, null, null);
+    const hit = try hc.lookupAndRestore(&restored, &moe_off, null, s, &next, false, 0,  null);
     try testing.expectEqual(@as(usize, prompt), hit.matched);
     try expectRingContinuesCold(&restored, s, n_layers, window, prompt, next.len);
 }
@@ -1477,14 +1402,14 @@ test "a fork entry keeps its donor's ring checkpoint, so evicting the donor stil
     var donor_toks: [prompt + reply]u32 = undefined;
     @memcpy(donor_toks[0..prompt], toks[0..prompt]);
     for (donor_toks[prompt..], 0..) |*t, i| t.* = @intCast(700_000 + i);
-    _ = try hc.commitWithRing(&donor, &donor_toks, false, 0, 0, null, null, null, null, prompt, .{ .prompt_end = donor_cp });
+    _ = try hc.commitWithRing(&donor, &donor_toks, false, 0, 0, null, null,  null, prompt, .{ .prompt_end = donor_cp });
 
     // The side request: the conversation plus an appended reminder, restored off the donor.
     var fork = try KVCache.init(testing.allocator, n_layers);
     defer fork.deinit();
     fork.setSwaRing(window);
     var moe_off: usize = 0;
-    const fork_hit = try hc.lookupAndRestore(&fork, &moe_off, null, s, toks[0..fork_prompt], false, 0, null, null);
+    const fork_hit = try hc.lookupAndRestore(&fork, &moe_off, null, s, toks[0..fork_prompt], false, 0,  null);
     try testing.expectEqual(@as(usize, prompt), fork_hit.matched);
     try ringFill(&fork, s, n_layers, window, prompt, fork_prompt, 64);
     var fork_cp = try fork.ringCheckpoint(fork_prompt, s);
@@ -1492,7 +1417,7 @@ test "a fork entry keeps its donor's ring checkpoint, so evicting the donor stil
     try ringFill(&fork, s, n_layers, window, fork_prompt, fork_prompt + reply, 16);
     const moved_cp = fork_cp;
     fork_cp = null;
-    _ = try hc.commitWithRing(&fork, &toks, false, 0, 0, null, null, null, null, fork_prompt, .{ .prompt_end = moved_cp });
+    _ = try hc.commitWithRing(&fork, &toks, false, 0, 0, null, null,  null, fork_prompt, .{ .prompt_end = moved_cp });
 
     // The fork entry bills its own end, its own checkpoint and the inherited one.
     var end = try fork.snapshotRetained(s);
@@ -1517,7 +1442,7 @@ test "a fork entry keeps its donor's ring checkpoint, so evicting the donor stil
     try ringFill(&other, s, n_layers, window, 0, 300, 64);
     var other_toks: [300]u32 = undefined;
     for (&other_toks, 0..) |*t, i| t.* = @intCast(500_000 + i);
-    _ = try hc.commitWithState(&other, &other_toks, false, 0, null, null, null);
+    _ = try hc.commitWithState(&other, &other_toks, false, 0, null,  null);
     for (hc.entries.items) |*e| try testing.expect(e.tokens.len != donor_toks.len);
 
     // The next main turn shares the conversation and diverges where the reminder was appended.
@@ -1527,7 +1452,7 @@ test "a fork entry keeps its donor's ring checkpoint, so evicting the donor stil
     var restored = try KVCache.init(testing.allocator, n_layers);
     defer restored.deinit();
     restored.setSwaRing(window);
-    const hit = try hc.lookupAndRestore(&restored, &moe_off, null, s, &next, false, 0, null, null);
+    const hit = try hc.lookupAndRestore(&restored, &moe_off, null, s, &next, false, 0,  null);
     try testing.expectEqual(@as(usize, prompt), hit.matched);
     try expectRingContinuesCold(&restored, s, n_layers, window, prompt, next.len);
 }
@@ -1561,7 +1486,7 @@ test "a ringed entry persists to the SSD tier and restores only at a ring checkp
     var a = try KVCache.init(testing.allocator, n_layers);
     defer a.deinit();
     a.setSwaRing(window);
-    const hit = try hc2.lookupAndRestore(&a, &moe_off, null, s, &next, false, 0, null, null);
+    const hit = try hc2.lookupAndRestore(&a, &moe_off, null, s, &next, false, 0,  null);
     try testing.expectEqual(@as(usize, prompt), hit.matched);
     // A ring restore's bill was never measured, so admission credits none of its rows.
     try testing.expect(!hit.ownsRestoredRows());
@@ -1571,7 +1496,7 @@ test "a ringed entry persists to the SSD tier and restores only at a ring checkp
     var b = try KVCache.init(testing.allocator, n_layers);
     defer b.deinit();
     b.setSwaRing(window);
-    const full = try hc2.lookupAndRestore(&b, &moe_off, null, s, &toks, false, 0, null, null);
+    const full = try hc2.lookupAndRestore(&b, &moe_off, null, s, &toks, false, 0,  null);
     try testing.expect(full.full_match);
     try testing.expectEqual(@as(usize, toks.len - 1), full.matched);
     try testing.expect(!full.ownsRestoredRows());
@@ -1584,7 +1509,7 @@ test "a ringed entry persists to the SSD tier and restores only at a ring checkp
     var c = try KVCache.init(testing.allocator, n_layers);
     defer c.deinit();
     c.setSwaRing(window);
-    const miss = try hc2.lookupAndRestore(&c, &moe_off, null, s, &early, false, 0, null, null);
+    const miss = try hc2.lookupAndRestore(&c, &moe_off, null, s, &early, false, 0,  null);
     try testing.expectEqual(@as(usize, 0), miss.matched);
 }
 
@@ -1599,7 +1524,7 @@ fn persistRingTurn(io: std.Io, base: []const u8, fp: []const u8, toks: []const u
     const cp = try ringTurn(&live, s, n_layers, window, prompt, @intCast(toks.len - prompt));
     // Without its restore points a ringed cache is not persistable.
     try testing.expectEqual(kv_disk_cache.PersistOutcome.skipped, try hc.disk.?.appendCommit(live.entries, live.step, live.config, toks, false, null, s));
-    _ = try hc.commitWithRing(&live, toks, false, 0, 0, null, null, null, null, prompt, .{ .prompt_end = cp });
+    _ = try hc.commitWithRing(&live, toks, false, 0, 0, null, null,  null, prompt, .{ .prompt_end = cp });
     hc.flushPendingDisk(s);
     try testing.expectEqual(@as(usize, 1), hc.disk.?.entryCount());
 }
@@ -1655,11 +1580,11 @@ test "a ringed SSD entry bills its ring files, and a truncated one is salvaged a
         defer a.deinit();
         a.setSwaRing(window);
         var moe_off: usize = 0;
-        try testing.expectEqual(@as(usize, 0), (try hc.lookupAndRestore(&a, &moe_off, null, s, &next, false, 0, null, null)).matched);
+        try testing.expectEqual(@as(usize, 0), (try hc.lookupAndRestore(&a, &moe_off, null, s, &next, false, 0,  null)).matched);
         var b = try KVCache.init(testing.allocator, n_layers);
         defer b.deinit();
         b.setSwaRing(window);
-        try testing.expectEqual(@as(usize, toks.len - 1), (try hc.lookupAndRestore(&b, &moe_off, null, s, &toks, false, 0, null, null)).matched);
+        try testing.expectEqual(@as(usize, toks.len - 1), (try hc.lookupAndRestore(&b, &moe_off, null, s, &toks, false, 0,  null)).matched);
     }
 
     // With no ring file left the chunks restore nothing: the entry goes.
@@ -1704,7 +1629,7 @@ test "an SSD entry without ring rows is never restored into a ringed cache" {
     defer ringed.deinit();
     ringed.setSwaRing(window);
     var moe_off: usize = 0;
-    const miss = try hc2.lookupAndRestore(&ringed, &moe_off, null, s, &next, false, 0, null, null);
+    const miss = try hc2.lookupAndRestore(&ringed, &moe_off, null, s, &next, false, 0,  null);
     try testing.expectEqual(@as(usize, 0), miss.matched);
     for (ringed.entries) |*e| try testing.expect(!e.initialized);
 }
@@ -1750,7 +1675,7 @@ test "HotPrefixCache: disk tier restores across a fresh cache instance (restart 
         var cache2 = try KVCache.init(testing.allocator, 2);
         defer cache2.deinit();
         var moe_off: usize = 0;
-        const res = try hc2.lookupAndRestore(&cache2, &moe_off, null, s, &tokens, false, 0, null, null);
+        const res = try hc2.lookupAndRestore(&cache2, &moe_off, null, s, &tokens, false, 0,  null);
         // Full match: identical re-issue semantics — truncate to len-1 and
         // re-forward the last token, exactly like a RAM full-match hit.
         try testing.expect(res.full_match);
@@ -1770,7 +1695,7 @@ test "HotPrefixCache: disk tier restores across a fresh cache instance (restart 
         var cache3 = try KVCache.init(testing.allocator, 2);
         defer cache3.deinit();
         var moe_off3: usize = 0;
-        const res3 = try hc2.lookupAndRestore(&cache3, &moe_off3, null, s, &tokens_div, false, 0, null, null);
+        const res3 = try hc2.lookupAndRestore(&cache3, &moe_off3, null, s, &tokens_div, false, 0,  null);
         try testing.expect(!res3.full_match);
         try testing.expectEqual(@as(usize, 400), res3.matched);
         try testing.expectEqual(@as(usize, 400), cache3.step);
@@ -1837,7 +1762,7 @@ test "HotPrefixCache: an entry shorter than its media boundary is pure text" {
     // Cancel shape (the scheduler passes the boundary raw): media declared
     // at 500, entry covers [0, 400) — no media rows inside, so the entry
     // must be text-keyed.
-    const st = try hc.commitWithMediaState(&cache, tokens[0..400], false, 0xABCD, 0, 500, null, null, null, 400);
+    const st = try hc.commitWithMediaState(&cache, tokens[0..400], false, 0xABCD, 0, 500, null,  null, 400);
     try testing.expect(st == .ok);
     try testing.expectEqual(@as(u64, 0), hc.entries.items[0].vision_key);
     try testing.expect(hc.entries.items[0].media_start == null);
@@ -1848,7 +1773,7 @@ test "HotPrefixCache: an entry shorter than its media boundary is pure text" {
     var cache_b = try KVCache.init(testing.allocator, 2);
     defer cache_b.deinit();
     try testFillCache(&cache_b, s, 2, 600);
-    _ = try hc.commitWithState(&cache_b, tokens[0..400], false, 0xBEEF, null, null, null);
+    _ = try hc.commitWithState(&cache_b, tokens[0..400], false, 0xBEEF, null,  null);
     try testing.expectEqual(@as(u64, 0xBEEF), hc.entries.items[1].vision_key);
 
     // The no-image retry shape (vision_key 0, no media) must restore it.
@@ -1856,7 +1781,7 @@ test "HotPrefixCache: an entry shorter than its media boundary is pure text" {
         var c2 = try KVCache.init(testing.allocator, 2);
         defer c2.deinit();
         var moe: usize = 0;
-        const res = try hc.lookupAndRestoreWithMedia(&c2, &moe, null, s, &tokens, false, 0, null, &.{}, null, null, null, false);
+        const res = try hc.lookupAndRestoreWithMedia(&c2, &moe, null, s, &tokens, false, 0, null, &.{},  null, null, false);
         try testing.expectEqual(@as(usize, 400), res.matched);
     }
     // A different-image request caps at ITS media boundary (500 > 400 here,
@@ -1865,7 +1790,7 @@ test "HotPrefixCache: an entry shorter than its media boundary is pure text" {
         var c3 = try KVCache.init(testing.allocator, 2);
         defer c3.deinit();
         var moe: usize = 0;
-        const res = try hc.lookupAndRestoreWithMedia(&c3, &moe, null, s, &tokens, false, 0xFFFF, 500, &.{}, null, null, null, false);
+        const res = try hc.lookupAndRestoreWithMedia(&c3, &moe, null, s, &tokens, false, 0xFFFF, 500, &.{},  null, null, false);
         try testing.expectEqual(@as(usize, 400), res.matched);
     }
 
@@ -1876,7 +1801,7 @@ test "HotPrefixCache: an entry shorter than its media boundary is pure text" {
     var cache2 = try KVCache.init(testing.allocator, 2);
     defer cache2.deinit();
     try testFillCache(&cache2, s, 2, 600);
-    const st2 = try hc2.commitWithMediaState(&cache2, &tokens, false, 0xABCD, 0, 300, null, null, null, tokens.len);
+    const st2 = try hc2.commitWithMediaState(&cache2, &tokens, false, 0xABCD, 0, 300, null,  null, tokens.len);
     try testing.expect(st2 == .ok);
     try testing.expectEqual(@as(usize, 256), st2.ok); // 32 KB / 128 B rows
     try testing.expectEqual(@as(u64, 0), hc2.entries.items[0].vision_key);
@@ -1926,7 +1851,7 @@ test "HotPrefixCache: media request restores the pre-media text prefix from SSD"
         var cache2 = try KVCache.init(testing.allocator, 2);
         defer cache2.deinit();
         var moe: usize = 0;
-        const res = try hc2.lookupAndRestoreWithMedia(&cache2, &moe, null, s, &tokens, false, 0xDEAD, 400, &.{}, null, null, null, false);
+        const res = try hc2.lookupAndRestoreWithMedia(&cache2, &moe, null, s, &tokens, false, 0xDEAD, 400, &.{},  null, null, false);
         try testing.expect(!res.full_match);
         try testing.expectEqual(@as(usize, 400), res.matched);
         try testing.expectEqual(@as(usize, 400), cache2.step);
@@ -1934,12 +1859,12 @@ test "HotPrefixCache: media request restores the pre-media text prefix from SSD"
     }
 }
 
-test "HotPrefixCache: dflash + mtp snapshots survive the SSD tier across a restart" {
+test "HotPrefixCache: mtp snapshots survive the SSD tier across a restart" {
     // A disk-tier restore forwards NO trunk layers, so state derived from
-    // trunk hiddens (dflash context, MTP history) started EMPTY on every
+    // trunk hiddens (MTP history) started EMPTY on every
     // disk hit — multi-turn across a restart drafted blind (the same
-    // 92.6% → 66.5% acceptance class the RAM tier fixed). v4 persists both
-    // in the entry's spec sidecar and restores them under the RAM tier's
+    // 92.6% → 66.5% acceptance class the RAM tier fixed). v4 persists it
+    // in the entry's spec sidecar and restores it under the RAM tier's
     // exact clamp rule.
     const io = std.testing.io;
     const s = mlx.gpuStream();
@@ -1952,7 +1877,7 @@ test "HotPrefixCache: dflash + mtp snapshots survive the SSD tier across a resta
     var tokens: [600]u32 = undefined;
     for (&tokens, 0..) |*t, i| t.* = @intCast(i + 7);
 
-    // Session 1: commit with BOTH spec payloads through the normal RAM path,
+    // Session 1: commit with MTP spec payload through the normal RAM path,
     // then flush (the post-markFinished call the scheduler makes).
     {
         var hc = HotPrefixCache.initWithMem(testing.allocator, 4, 0);
@@ -1962,22 +1887,18 @@ test "HotPrefixCache: dflash + mtp snapshots survive the SSD tier across a resta
         var trunk = try KVCache.init(testing.allocator, 2);
         defer trunk.deinit();
         try testFillCache(&trunk, s, 2, 600);
-        var assist = try KVCache.init(testing.allocator, 2);
-        defer assist.deinit();
-        try testFillCache(&assist, s, 2, 600);
         var hist = try KVCache.init(testing.allocator, 1);
         defer hist.deinit();
         try testFillCache(&hist, s, 1, 600);
 
-        _ = try hc.commitWithSsm(&trunk, &tokens, false, null, .{ .cache = &assist, .base_pos = 0 }, .{ .cache = &hist, .base_pos = 0 });
+        _ = try hc.commitWithSsm(&trunk, &tokens, false, null, .{ .cache = &hist, .base_pos = 0 });
         hc.flushPendingDisk(s);
         try testing.expect(!hc.disk_dirty);
-        try testing.expect(hc.disk.?.entries.items[0].spec_dflash != null);
         try testing.expect(hc.disk.?.entries.items[0].spec_mtp != null);
     }
 
     // Session 2 ("server restart"): RAM empty, disk serves the prefix AND
-    // both spec snapshots, clamped to the trunk's matched length.
+    // the MTP spec snapshot, clamped to the trunk's matched length.
     {
         var hc2 = HotPrefixCache.initWithMem(testing.allocator, 4, 0);
         hc2.disk = try kv_disk_cache.DiskTier.init(testing.allocator, io, base, "fp-spec-hc", 0, 128);
@@ -1986,12 +1907,9 @@ test "HotPrefixCache: dflash + mtp snapshots survive the SSD tier across a resta
 
         var trunk2 = try KVCache.init(testing.allocator, 2);
         defer trunk2.deinit();
-        var dfl = try KVCache.init(testing.allocator, 2);
-        defer dfl.deinit();
         var mtp_dst = try KVCache.init(testing.allocator, 1);
         defer mtp_dst.deinit();
         var moe_off: usize = 0;
-        var dbase: usize = 99;
         var mbase: usize = 99;
         const res = try hc2.lookupAndRestore(
             &trunk2,
@@ -2001,27 +1919,24 @@ test "HotPrefixCache: dflash + mtp snapshots survive the SSD tier across a resta
             &tokens,
             false,
             0,
-            .{ .cache = &dfl, .base_pos = &dbase },
             .{ .cache = &mtp_dst, .base_pos = &mbase },
         );
-        // Full match: identical re-issue → trunk lands at 599; both spec
-        // caches clamp to base + step == matched.
+        // Full match: identical re-issue → trunk lands at 599; spec
+        // cache clamps to base + step == matched.
         try testing.expect(res.full_match);
         try testing.expectEqual(@as(usize, 599), res.matched);
-        try testing.expectEqual(@as(?usize, 0), res.dflash_base);
-        try testing.expectEqual(@as(usize, 0), dbase);
-        try testing.expectEqual(@as(usize, 599), dfl.step);
         try testing.expectEqual(@as(?usize, 0), res.mtp_base);
+        try testing.expectEqual(@as(usize, 0), mbase);
         try testing.expectEqual(@as(usize, 599), mtp_dst.step);
 
         // A geometry the persisted snap doesn't fit starts BLIND, never
-        // wrong: a 3-layer dflash target declines.
+        // wrong: a 3-layer MTP target declines.
         var trunk3 = try KVCache.init(testing.allocator, 2);
         defer trunk3.deinit();
-        var dfl3 = try KVCache.init(testing.allocator, 3);
-        defer dfl3.deinit();
+        var mtp3 = try KVCache.init(testing.allocator, 3);
+        defer mtp3.deinit();
         var moe3: usize = 0;
-        var dbase3: usize = 42;
+        var mbase3: usize = 42;
         const res3 = try hc2.lookupAndRestore(
             &trunk3,
             &moe3,
@@ -2030,13 +1945,12 @@ test "HotPrefixCache: dflash + mtp snapshots survive the SSD tier across a resta
             &tokens,
             false,
             0,
-            .{ .cache = &dfl3, .base_pos = &dbase3 },
-            null,
+            .{ .cache = &mtp3, .base_pos = &mbase3 },
         );
         try testing.expectEqual(@as(usize, 599), res3.matched);
-        try testing.expectEqual(@as(?usize, null), res3.dflash_base);
-        try testing.expectEqual(@as(usize, 0), dfl3.step);
-        try testing.expectEqual(@as(usize, 42), dbase3); // untouched
+        try testing.expectEqual(@as(?usize, null), res3.mtp_base);
+        try testing.expectEqual(@as(usize, 0), mtp3.step);
+        try testing.expectEqual(@as(usize, 42), mbase3); // untouched
     }
 }
 
@@ -2077,7 +1991,7 @@ test "HotPrefixCache: an SSD entry that fails to restore is poisoned, not retrie
     var cache2 = try KVCache.init(testing.allocator, 2);
     defer cache2.deinit();
     var moe_off: usize = 0;
-    const res = try hc2.lookupAndRestore(&cache2, &moe_off, null, s, &tokens, false, 0, null, null);
+    const res = try hc2.lookupAndRestore(&cache2, &moe_off, null, s, &tokens, false, 0,  null);
     try testing.expectEqual(@as(usize, 0), res.matched);
     try testing.expect(hc2.disk.?.entryPoisoned(id));
     mlx.dropLatchedErrorUnless(false);
@@ -2114,7 +2028,7 @@ test "HotPrefixCache: an SSD restore refused for memory keeps its entry, and the
     defer cache2.deinit();
     var moe_off: usize = 0;
     mlx.armLatchingMemoryFaultForTest(1);
-    const refused = try hc2.lookupAndRestore(&cache2, &moe_off, null, s, &tokens, false, 0, null, null);
+    const refused = try hc2.lookupAndRestore(&cache2, &moe_off, null, s, &tokens, false, 0,  null);
     const fired = mlx.latchingFaultFiredForTest();
     mlx.armLatchingFaultForTest(0);
     try testing.expect(fired);
@@ -2122,7 +2036,7 @@ test "HotPrefixCache: an SSD restore refused for memory keeps its entry, and the
     try testing.expect(!hc2.disk.?.entryPoisoned(id));
     try testing.expect(!mlx.errorPending());
 
-    const res = try hc2.lookupAndRestore(&cache2, &moe_off, null, s, &tokens, false, 0, null, null);
+    const res = try hc2.lookupAndRestore(&cache2, &moe_off, null, s, &tokens, false, 0,  null);
     try testing.expectEqual(@as(usize, 599), res.matched);
 }
 
@@ -2161,7 +2075,7 @@ test "HotPrefixCache: a rotted tensor block of an SSD chunk refuses the restore,
     var cache2 = try KVCache.init(testing.allocator, 2);
     defer cache2.deinit();
     var moe_off: usize = 0;
-    const res = try hc2.lookupAndRestore(&cache2, &moe_off, null, s, &tokens, false, 0, null, null);
+    const res = try hc2.lookupAndRestore(&cache2, &moe_off, null, s, &tokens, false, 0,  null);
     try testing.expectEqual(@as(usize, 0), res.matched);
     try testing.expect(d.entryPoisoned(id));
     mlx.dropLatchedErrorUnless(false);
@@ -2195,7 +2109,7 @@ test "HotPrefixCache: RAM match at least as long as disk skips the SSD read" {
     var cache2 = try KVCache.init(testing.allocator, 1);
     defer cache2.deinit();
     var moe_off: usize = 0;
-    const res = try hc.lookupAndRestore(&cache2, &moe_off, null, s, &tokens, false, 0, null, null);
+    const res = try hc.lookupAndRestore(&cache2, &moe_off, null, s, &tokens, false, 0,  null);
     try testing.expect(res.full_match);
     try testing.expectEqual(disk_uses_before, hc.disk.?.counter);
 }
@@ -2299,7 +2213,7 @@ test "prefix_cache_index: restoreSpecSnap resets target cache when clamp fails a
     src.entries[0].values = @import("mlx_pages.zig").InPlace.adopt(vz, .ring);
     src.step = 40;
 
-    var snap: pc.DflashSnap = .{ .snapshot = try src.snapshot(), .base_pos = 0 };
+    var snap: pc.SpecSnap = .{ .snapshot = try src.snapshot(), .base_pos = 0 };
     defer snap.deinit();
 
     var dst = try KVCache.init(testing.allocator, 1);
@@ -2346,7 +2260,7 @@ test "prefix_cache_index: QsaHistoryGap records last_restored_entry_id so dropQs
     try mlx.check(mlx.mlx_zeros(&short_pooled, &[_]c_int{ 1, 1, 4 }, 3, .float32, s));
     try mlx.check(mlx.mlx_array_eval(short_pooled));
     cps[0].layers[0].qsa_pooled = short_pooled;
-    _ = try hc.commitWithState(&src_kv, &prompt, false, 0, cps, null, null);
+    _ = try hc.commitWithState(&src_kv, &prompt, false, 0, cps,  null);
     try testing.expectEqual(@as(usize, 1), hc.entries.items.len);
 
     var dst_kv = try KVCache.init(testing.allocator, 1);
@@ -2355,7 +2269,7 @@ test "prefix_cache_index: QsaHistoryGap records last_restored_entry_id so dropQs
     defer util.pcFreeHybrid(&dst_ssm);
     var moe_off: usize = 0;
 
-    try expectError(error.QsaHistoryGap, hc.lookupAndRestore(&dst_kv, &moe_off, &dst_ssm, s, &prompt, false, 0, null, null));
+    try expectError(error.QsaHistoryGap, hc.lookupAndRestore(&dst_kv, &moe_off, &dst_ssm, s, &prompt, false, 0,  null));
     try testing.expect(hc.last_restored_entry_id != 0);
     // Calling dropQsaGapEntry must now actually evict the poisoned entry instead of returning false.
     try testing.expect(HotPrefixCache.dropQsaGapEntry(&hc));
@@ -2391,7 +2305,7 @@ test "prefix_cache_index: plain SSD restore sets slot_owned = true" {
     var dst_kv = try KVCache.init(testing.allocator, 1);
     defer dst_kv.deinit();
     var moe_off: usize = 0;
-    const hit = try hc.lookupAndRestore(&dst_kv, &moe_off, null, s, &prompt, false, 0, null, null);
+    const hit = try hc.lookupAndRestore(&dst_kv, &moe_off, null, s, &prompt, false, 0,  null);
     try testing.expect(hit.matched >= 512);
     try testing.expect(hit.slot_owned);
     try testing.expect(hit.ownsRestoredRows());
@@ -2418,15 +2332,15 @@ test "HotPrefixCache: finishRestore enforces a lowered disk cap deferred while r
         point: *kv_disk_cache.DiskTier.PointJob,
         stream: mlx.mlx_stream,
 
-        fn step(ctx: *anyopaque, max_bytes: u64) anyerror!bool {
+        fn step(ctx: *anyopaque, max_bytes: u64) @import("err_name.zig").Result(bool) {
             const j: *@This() = @ptrCast(@alignCast(ctx));
-            return j.point.step(max_bytes);
+            return .from(j.point.step(max_bytes));
         }
 
-        fn finish(ctx: *anyopaque, failed: ?anyerror) ?pc.LookupResult {
+        fn finish(ctx: *anyopaque, failed: @import("err_name.zig").Result(void)) ?pc.LookupResult {
             const j: *@This() = @ptrCast(@alignCast(ctx));
             defer j.point.deinit();
-            if (failed != null) return null;
+            if (!failed.ok) return null;
             j.d.endPoint(j.point, j.cache, j.stream) catch return null;
             return .{ .matched = j.point.pos, .full_match = false, .slot_owned = true };
         }
@@ -2557,10 +2471,10 @@ test "HotPrefixCache: lookupImpl returns error.RestoreBusy while pending_restore
 
     var dummy: u8 = 0;
     const Hooks = struct {
-        fn step(_: *anyopaque, _: u64) anyerror!bool {
-            return false;
+        fn step(_: *anyopaque, _: u64) @import("err_name.zig").Result(bool) {
+            return .of(false);
         }
-        fn finish(_: *anyopaque, _: ?anyerror) ?pc.LookupResult {
+        fn finish(_: *anyopaque, _: @import("err_name.zig").Result(void)) ?pc.LookupResult {
             return null;
         }
     };
@@ -2572,7 +2486,7 @@ test "HotPrefixCache: lookupImpl returns error.RestoreBusy while pending_restore
     var moe_off: usize = 0;
     try expectError(
         error.RestoreBusy,
-        cache.lookupImpl(&kv, &moe_off, .none, .{ .ctx = null }, &.{ 1, 2, 3 }, false, 0, null, &.{}, null, null, null, false, &.{}, .stepped),
+        cache.lookupImpl(&kv, &moe_off, .none, .{ .ctx = null }, &.{ 1, 2, 3 }, false, 0, null, &.{},  null, null, false, &.{}, .stepped),
     );
 }
 
@@ -2912,7 +2826,7 @@ test "R2P-04: ringed SSD restore populates disk_restore while preserving admissi
     defer dst_kv.deinit();
     dst_kv.setSwaRing(128);
     var moe_off: usize = 0;
-    const hit = try hc.lookupAndRestore(&dst_kv, &moe_off, null, s, &prompt, false, 0, null, null);
+    const hit = try hc.lookupAndRestore(&dst_kv, &moe_off, null, s, &prompt, false, 0,  null);
     try testing.expectEqual(@as(usize, 599), hit.matched);
     try testing.expect(!hit.ownsRestoredRows());
     try testing.expect(hit.disk_restore != null);

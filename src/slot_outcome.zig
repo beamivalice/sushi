@@ -18,10 +18,11 @@ const Generator = generate_mod.Generator;
 const LoadedModel = model_registry_mod.LoadedModel;
 const degenerate = @import("degenerate.zig");
 const testing = std.testing;
-const scheduler_mod = @import("scheduler.zig");
+const scheduler_state = @import("scheduler/state.zig");
+const scheduler_mod = @import("module_root").engine_backend.scheduler;
 const token_sink = @import("scheduler/token_sink.zig");
-const Scheduler = scheduler_mod.Scheduler;
-const Slot = scheduler_mod.Slot;
+const Scheduler = scheduler_state.Scheduler;
+const Slot = scheduler_state.Slot;
 const expectOutcomes = scheduler_mod.expectOutcomes;
 const publishHotCacheResidency = scheduler_mod.publishHotCacheResidency;
 const specParadigm = sched_policy.specParadigm;
@@ -162,7 +163,7 @@ fn logStop(slot: *Slot, reason: []const u8) void {
     const after_text: []const u8 = if (tok != null and after != null) (tok.?.decode(fba.allocator(), &.{after.?}) catch "") else "";
     var path = slot.stopPath();
     if (path.len == 0) {
-        path = if (gen) |g| (if (specParadigm(slot.enable_mtp, g.mtp != null, g.drafter_on, slot.enable_drafter, g.dflash != null) == .none) "serial" else "spec") else "serial";
+        path = if (gen) |g| (if (specParadigm(slot.enable_mtp, g.mtp != null, g.drafter_on) == .none) "serial" else "spec") else "serial";
     }
     const model_eos: ?[]const u32 = if (slot.model.config) |c| c.eosTokenSlice() else null;
     var buf: [384]u8 = undefined;
@@ -185,8 +186,6 @@ fn logShortGen(slot: *Slot, reason: []const u8) void {
         slot.enable_mtp,
         gen.mtp != null,
         gen.drafter_on,
-        slot.enable_drafter,
-        gen.dflash != null,
     );
     const ids = gen.generated_ids.items;
     const decoded: ?[]u8 = if (slot.model.tokenizer) |tok|
@@ -219,7 +218,7 @@ const OutcomeView = struct {
     finished: bool,
     error_code: ?[]const u8,
     finish_reason: []const u8,
-    cancel_reason: scheduler_mod.CancelReason,
+    cancel_reason: scheduler_state.CancelReason,
     metrics_recorded: *bool,
     first_token_ns: u64,
     prefill_ns: u64,
@@ -535,7 +534,7 @@ fn finishSpecView(slot: SpecSlotView, g: SpecGenView) void {
     slot.spec_mode.* = g.spec_mode(g.ctx);
     slot.spec_totals.* = g.spec_totals(g.ctx);
     g.log_stats(g.ctx, slot.request_id);
-    spec_stats.process.record(slot.spec_mode.*, slot.spec_totals.*, g.spec_rows(g.ctx));
+    spec_stats.shared().process.record(slot.spec_mode.*, slot.spec_totals.*, g.spec_rows(g.ctx));
 }
 
 /// Logs `[spec-stats]` and keeps what speculation did: on the slot for its request-log entry, and in the server's totals.
@@ -575,7 +574,7 @@ pub fn finishSlot(sch: *Scheduler, slot: *Slot, cap_reason: []const u8) void {
             const summary = spec_dispatch.finishSlot(g, slot.request_id);
             slot.spec_mode = summary.mode;
             slot.spec_totals = summary.totals;
-            spec_stats.process.record(slot.spec_mode, slot.spec_totals, summary.rows);
+            spec_stats.shared().process.record(slot.spec_mode, slot.spec_totals, summary.rows);
         } else {
             spec_dispatch.finishSlotMetersOnly(g);
         }
@@ -724,7 +723,7 @@ pub const OutcomeStub = struct {
     finish_reason: []const u8 = "",
     cancelled: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
     detached: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
-    cancel_reason: scheduler_mod.CancelReason = .none,
+    cancel_reason: scheduler_state.CancelReason = .none,
     stop_hit: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
     metrics_recorded: bool = false,
     first_token_ns: u64 = 5_000_000,
@@ -760,7 +759,7 @@ pub const OutcomeStub = struct {
         if (self.error_code != null or self.finished) return;
         self.error_code = name;
     }
-    pub fn cancelReason(self: *const OutcomeStub) scheduler_mod.CancelReason {
+    pub fn cancelReason(self: *const OutcomeStub) scheduler_state.CancelReason {
         if (self.cancel_reason != .none) return self.cancel_reason;
         if (self.stop_hit.load(.acquire) and self.cancelled.load(.acquire)) return .stop_sequence;
         if (self.cancelled.load(.acquire)) return .client_cancel;
@@ -1116,14 +1115,14 @@ test "request log: a finished request is logged once with its split of computed 
 
 test "spec totals: a slot that errors mid-decode keeps its rounds once, in the totals and in its log row" {
     var m = metrics_mod.Metrics.init();
-    const before = spec_stats.process.snapshot().modes[1];
+    const before = spec_stats.shared().process.snapshot().modes[1];
     var s = OutcomeStub{ .legacy_gen = .{ .totals = .{ .rounds = 5, .drafted = 15, .accepted = 11 } } };
     s.fail("MlxFailure");
     s.complete();
     finishSpecAtCleanupStub(&s);
     recordStubCleanup(&m, &s);
     finishSpecAtCleanupStub(&s);
-    const after = spec_stats.process.snapshot().modes[1];
+    const after = spec_stats.shared().process.snapshot().modes[1];
     try testing.expectEqual(before.requests + 1, after.requests);
     try testing.expectEqual(before.rounds + 5, after.rounds);
     try testing.expectEqual(@as(u32, 1), s.legacy_gen.?.logged);
@@ -1139,7 +1138,7 @@ test "spec totals: a slot that errors mid-decode keeps its rounds once, in the t
 }
 
 test "spec totals: a slot finishSlot already settled, or one that did not error, is not counted again by the drain" {
-    const before = spec_stats.process.snapshot().modes[1];
+    const before = spec_stats.shared().process.snapshot().modes[1];
     var settled = OutcomeStub{ .legacy_gen = .{ .totals = .{ .rounds = 4, .drafted = 12, .accepted = 8 } } };
     finishSpecView(SpecSlotView.fromStub(&settled), settled.legacy_gen.?.asView());
     settled.fail("OutOfMemory");
@@ -1147,7 +1146,7 @@ test "spec totals: a slot finishSlot already settled, or one that did not error,
     var cancelled = OutcomeStub{ .legacy_gen = .{ .totals = .{ .rounds = 9, .drafted = 9, .accepted = 9 } } };
     cancelled.complete();
     finishSpecAtCleanupStub(&cancelled);
-    const after = spec_stats.process.snapshot().modes[1];
+    const after = spec_stats.shared().process.snapshot().modes[1];
     try testing.expectEqual(before.requests + 1, after.requests);
     try testing.expectEqual(before.rounds + 4, after.rounds);
     try testing.expectEqual(@as(u32, 1), settled.legacy_gen.?.logged);
@@ -1483,7 +1482,6 @@ test "outcome: normal finish or errored complete detaches without setting cancel
 test "finishSlot trims Cooler pool free list on engine stream" {
     try mlx.requireGpu();
     const trunk = @import("trunk.zig");
-    const cooler_side = @import("cooler_side.zig");
     const mlx_pages = @import("mlx_pages.zig");
 
     const s = mlx.engine.stream();
@@ -1498,7 +1496,6 @@ test "finishSlot trims Cooler pool free list on engine stream" {
     var xfm: trunk.Trunk = undefined;
     xfm.s = s;
     xfm.config = .{};
-    cooler_side.forTest(&xfm.config, true);
 
     var sch = Scheduler.initForTest(testing.io, testing.allocator);
     var model: LoadedModel = undefined;

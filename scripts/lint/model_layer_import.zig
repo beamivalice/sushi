@@ -157,7 +157,7 @@ fn checkModelNoShims(arena: std.mem.Allocator, tree: *const Ast, report: rule.Re
             if (tree.nodeTag(init_node) == .field_access) {
                 const lhs = tree.nodeData(init_node).node_and_token[0];
                 if (try importedModuleExpr(arena, tree, dir, &mod_aliases, lhs)) |target_mod| {
-                    if (std.mem.eql(u8, target_mod, "src/arch/registry.zig")) continue;
+                    if (std.mem.eql(u8, target_mod, "src/arch/registry.zig") or std.mem.eql(u8, target_mod, "src/arch/meta.zig")) continue;
                     try report.add(tree, decl_tok, decl_name, "forbidden re-export shim '{s}': import symbol directly from {s} instead of re-exporting from src/model.zig", .{ decl_name, target_mod });
                     continue;
                 }

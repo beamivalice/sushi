@@ -8,7 +8,7 @@
 //! below L7 (`http`, `http_conn`, `request_{model,parse,fields,arm,policy,media,admission}`,
 //! `generation_stream`) and is imported by the L8 API surfaces.
 const std = @import("std");
-const bills_mlx = @import("billing/legacy_mlx.zig");
+const bills_ledger = @import("billing/ledger_plan.zig");
 const bills_policy = @import("billing/policy.zig");
 const chat_mod = @import("chat.zig");
 const decode_constraints = @import("text/decode_constraints.zig");
@@ -23,7 +23,7 @@ const prefill_plan = @import("prefill_plan.zig");
 const request_admission = @import("request_admission.zig");
 const request_arm = @import("request_arm.zig");
 const request_fields = @import("request_fields.zig");
-const request_media = @import("request_media.zig");
+const request_media = @import("media_types.zig");
 const request_model = @import("request_model.zig");
 const request_policy = @import("request_policy.zig");
 const rp_mod = @import("reasoning_protocol.zig");
@@ -31,7 +31,7 @@ const sampler = @import("sampler.zig");
 const tokenizer_mod = @import("text/tokenizer.zig");
 const tool_calls_mod = @import("tool_calls.zig");
 const trunk = @import("trunk.zig");
-const vision_queue = @import("vision_queue.zig");
+const vision_queue = @import("media_types.zig");
 
 const Conn = http_conn.Conn;
 const LoadedModel = model_registry_mod.LoadedModel;
@@ -146,7 +146,7 @@ pub fn resolveSpecFlags(
     req_mtp: ?bool,
     req_batch_mtp: ?bool,
 ) SpecFlags {
-    const drafter = req_drafter orelse (lm.dflash != null);
+    _ = req_drafter;
     // A head-less lookup load (`lookup_spec.zig`: default on for width-exact `--no-mtp` loads) has a lookup-only drafter handle
     // and no stage/head weights, so its verify rounds run unless the request turns them off. Querying the handle
     // (`head.isLookupOnly()`) ensures non-lookup architectures are never affected by the env flag.
@@ -160,7 +160,7 @@ pub fn resolveSpecFlags(
         config.expert_streaming and !config.stream_mtp_head,
     ));
     return .{
-        .enable_drafter = drafter and lm.dflash != null,
+        .enable_drafter = false,
         .enable_mtp = mtp and lm.mtp != null,
         .allow_batch_mtp = req_batch_mtp orelse true,
     };
@@ -434,7 +434,7 @@ pub fn admitAndArm(
     out.deinit(allocator);
     out.* = .{};
 
-    const effective_ctx = bills_mlx.getEffectiveContextLength(params.config);
+    const effective_ctx = bills_ledger.getEffectiveContextLength(params.config);
     out.effective_ctx = effective_ctx;
 
     if (params.messages) |msgs| {
@@ -476,9 +476,7 @@ pub fn admitAndArm(
     );
 
     const bill_head = request_admission.requestBillsMtpHead(
-        params.enable_drafter,
         out.enable_mtp,
-        params.lm.dflash != null,
         request_admission.mtpCapable(params.lm),
         .{
             .repeat_penalty = params.sampling.repeat_penalty,
@@ -569,7 +567,7 @@ pub fn admitAndArm(
 // ── Tests ──
 
 const testing = std.testing;
-const server_state = @import("server_state.zig");
+const server_state = @import("runtime_state.zig");
 
 fn runAdmitTestConn(is_anthropic: bool, wire: *http_conn.TestWire) void {
     wire.conn.api = if (is_anthropic) .anthropic else .openai;
@@ -606,9 +604,9 @@ test "request_ingress.parseBodyObject preserves OpenAI vs Anthropic 400 envelope
 
 test "request_ingress.admitAndArm enforces empty-prompt, context overflow, max_tokens clamp, and MTP ctx ceiling" {
     const a = testing.allocator;
-    const saved_ctx = server_state.server_config.max_context_size;
-    defer server_state.server_config.max_context_size = saved_ctx;
-    server_state.server_config.max_context_size = 16;
+    const saved_ctx = server_state.shared().server_config.max_context_size;
+    defer server_state.shared().server_config.max_context_size = saved_ctx;
+    server_state.shared().server_config.max_context_size = 16;
 
     const reg = try model_registry_mod.ModelRegistry.init(a, testing.io, null, 1, 0, null);
     defer reg.deinit();
@@ -796,7 +794,7 @@ test "ablation ingress refuses unsupported routes before model execution" {
 }
 
 test "ablation ingress emits the selected profile on SSE and JSON, including zero strength" {
-    if (comptime !@hasField(@import("arch/registry.zig").Tag, "dsv41")) return error.SkipZigTest;
+    if (comptime !@hasField(@import("arch/meta.zig").Tag, "dsv41")) return error.SkipZigTest;
     const abl = @import("ablation.zig");
     var profiles = [_]abl.Profile{.{ .name = "axis", .direction = &.{ 0, 1 }, .hash = 42 }};
     var reg: abl.Registry = .{ .arena = .init(testing.allocator), .profiles = &profiles, .key_digest = undefined };
@@ -823,51 +821,24 @@ test "ablation ingress emits the selected profile on SSE and JSON, including zer
     };
 }
 
-test "resolveSpecFlags: lookup_only activates only on lookup-only handles and never leaks across other streamed MoE archs" {
+test "resolveSpecFlags: lookup_only never leaks across other streamed MoE archs" {
     const arch_drafter = @import("arch/drafter.zig");
-    const arch_reg = @import("arch/registry.zig");
-    // Any non-dsv41 drafter handle (e.g. qwen4/mimo2) reports isLookupOnly() == false, so streamed MoE --no-mtp stays off.
-    if (comptime arch_drafter.Drafter.has("mimo2")) {
+    // Any non-dsv41 drafter handle (e.g. qwen4) reports isLookupOnly() == false, so streamed MoE --no-mtp stays off.
+    // The positive dsv41 lookup_spec test lives in src/dsv41/dsv41_generate_test.zig so request_ingress stays arch-free.
+    if (comptime arch_drafter.Drafter.has("qwen4")) {
         var cfg: model_mod.ModelConfig = .{
-            .model_type = "mimo_v2_flash",
+            .model_type = "qwen4_exp",
             .expert_streaming = true,
             .stream_mtp_head = false,
-            .num_experts = 256,
+            .num_experts = 128,
         };
-        const dummy_head: @FieldType(@FieldType(arch_drafter.Drafter, "u"), "mimo2") = undefined;
+        var dummy_trunk: @import("trunk.zig").Trunk = undefined;
         var lm: LoadedModel = undefined;
         lm.config = &cfg;
         lm.handle = null;
-        lm.dflash = null;
-        lm.mtp = arch_drafter.Drafter.of("mimo2", dummy_head);
+        lm.mtp = arch_drafter.Drafter.ofName("qwen4", &dummy_trunk);
         try testing.expect(!lm.mtp.?.isLookupOnly());
         const flags = resolveSpecFlags(&cfg, &lm, null, null, null);
         try testing.expect(!flags.enable_mtp);
-    }
-    if (comptime @hasField(arch_reg.Tag, "dsv41") and arch_drafter.Drafter.has("dsv41")) {
-        const dsv41_model = @import("dsv41/dsv41_model.zig");
-        var cfg: model_mod.ModelConfig = .{
-            .model_type = "deepseek_v41",
-            .expert_streaming = true,
-            .stream_mtp_head = false,
-            .num_experts = 384,
-        };
-        var m: dsv41_model.Model = undefined;
-        m.dspark = null;
-        m.lookup_spec = true;
-        var xfm: @import("trunk.zig").Trunk = undefined;
-        xfm.arch_state = .{};
-        xfm.arch_state.dsv41.model = &m;
-        var lm: LoadedModel = undefined;
-        lm.config = &cfg;
-        lm.handle = null;
-        lm.dflash = null;
-        lm.mtp = arch_drafter.Drafter.of("dsv41", &xfm);
-        try testing.expect(lm.mtp.?.isLookupOnly());
-        const flags = resolveSpecFlags(&cfg, &lm, null, null, null);
-        try testing.expect(flags.enable_mtp);
-        // Explicit request override `enable_mtp: false` still wins.
-        const off = resolveSpecFlags(&cfg, &lm, null, false, null);
-        try testing.expect(!off.enable_mtp);
     }
 }

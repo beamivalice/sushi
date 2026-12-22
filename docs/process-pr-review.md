@@ -24,11 +24,8 @@ branch (isolated worktree)
   git worktree add ../sushi-wt-<topic> -b <type>/<topic> origin/main
   cd ../sushi-wt-<topic>
   ln -sfn <main-checkout>/.zig-toolchain .zig-toolchain
-  ln -sfn <main-checkout>/lib/mlx lib/mlx
-  mkdir -p lib/mlx-src && ln -sfn <main-checkout>/lib/mlx-src/mlx lib/mlx-src/mlx
   ```
-- Keep `lib/mlx-src` as a real directory containing the `mlx` symlink so `git status` stays clean; **never** commit
-  `.zig-toolchain`, `lib/mlx`, or `lib/mlx-src`.
+- **Never** commit `.zig-toolchain`.
 - Parallel waves MUST assign **strictly file-disjoint** ownership across active authors. Check
   `git merge-tree --write-tree origin/main HEAD` before opening or merging any PR.
 
@@ -48,8 +45,7 @@ branch (isolated worktree)
   - Pass `-Darchs=<arch>` (e.g. `-Darchs=dsv41`, `-Darchs=qwen4`) when verifying single-arch drop/scoping isolation.
   - Unless a PR intentionally adds/removes Metal kernels, verify `zig-out/lib/sushi.metallib` stays byte-identical
     (`+0 B`) and `latePipelines() == 0`.
-- **Shared Zig cache:** Pass `--cache-dir <dir>/zig-cache` (or `ZIG_LOCAL_CACHE_DIR`) with a sibling
-  `<dir>/lib/mlx -> <main>/lib/mlx` symlink to reuse pure-Zig artifacts across worktrees.
+- **Shared Zig cache:** Pass `--cache-dir <dir>/zig-cache` (or `ZIG_LOCAL_CACHE_DIR`) to reuse pure-Zig artifacts across worktrees.
 - **Live fixtures & quiet output:**
   - Source `tests/lib/fixture_envs.sh` before live-fixture GPU runs (`-Dfixture-cut=true` when `QWEN4_TEST_MODEL`
     points to a Qwen cut or pack).
@@ -87,8 +83,8 @@ Every PR is reviewed by an **independent reviewer** (never the author):
 
 ### DeepReview Protocol (Default)
 
-1. **Hygiene & mergeability:** 1 clean human squash commit, zero AI trailers, zero local/private paths, `lib/mlx-src`
-   untouched, clean `git merge-tree --write-tree origin/main HEAD`, `AGENTS.md < 30 KB`, strictly scoped files.
+1. **Hygiene & mergeability:** 1 clean human squash commit, zero AI trailers, zero local/private paths, clean
+   `git merge-tree --write-tree origin/main HEAD`, `AGENTS.md < 30 KB`, strictly scoped files.
 2. **Adversarial diff audit (non-read-only):** Inspect every changed line for bill/ledger under-billing, `f32`
    precision regressions, error-path resource/CF/Metal leaks, races, silent skips, AST-lint bypasses (probe new rules
    against the compiled `lint` binary), inefficiencies, or weakened tests. Reviewers may write repro/regression tests,

@@ -1,7 +1,6 @@
 //! DeepSeek-V4.1-Flash (`deepseek_v41`) as the registry sees it: its one public face.
 const std = @import("std");
 const mlx = @import("../mlx.zig");
-const log = @import("../log.zig");
 const trunk = @import("../trunk.zig");
 const arch_host = @import("../arch/host.zig");
 const dsv41_state = @import("dsv41_state.zig");
@@ -10,10 +9,8 @@ const dsv41_plan = @import("dsv41_plan.zig");
 const dsv41_sample_plan = @import("dsv41_sample_plan.zig");
 const dsv41_vision = @import("dsv41_vision.zig");
 const bills_ledger = @import("../billing/ledger_plan.zig");
-const cooler_side = @import("../cooler_side.zig");
 const serving = @import("dsv41_serving.zig");
 const admission = @import("../arch/config.zig");
-const registry = @import("../arch/registry.zig");
 const traits = @import("../arch/traits.zig");
 const tp = @import("../tp.zig");
 const expectError = @import("../test_expect.zig").expectError;
@@ -55,17 +52,16 @@ pub const streamed_mtp_head = struct {
         return layout == .mxfp4_w123 or layout == .exl3_k4;
     }
 };
-/// The pool parked beside the model between requests: MLX's decode pool, or on a Cooler load the engine's free
-/// buffers under the cap a request's end leaves it (`dsv41_borrow.endRequest`). MLX's pool is empty under such a load.
+/// The pool parked beside the model between requests: the Cooler engine's free buffers under the decode cap.
 pub fn expertPoolBytes(config: *const Config) u64 {
-    const c = config.dsv41 orelse return config_file.dsv41_pool_bytes;
+    const c = config_file.ofPtr(config) orelse return config_file.dsv41_pool_bytes;
     const borrow = @import("dsv41_borrow.zig");
-    return if (cooler_side.onEngine(config)) borrow.ownCap(&c, true, 1) else config_file.dsv41_pool_bytes;
+    return borrow.ownCap(c, true, 1);
 }
 
 /// An STQ pack on Sushi Cooler keeps the scales of the experts it has read (`dsv41_borrow.keepsScales`).
 pub fn expertKeepsScales(config: *const Config) bool {
-    if (config.dsv41 == null) return false;
+    if (config_file.ofPtr(config) == null) return false;
     return @import("dsv41_borrow.zig").keepsScales(config);
 }
 
@@ -116,9 +112,11 @@ pub const serveDefaults = config_file.Config.serveDefaults;
 pub fn releaseOwn() !OwnConfig {
     return config_file.parseText(config_file.release_config);
 }
+pub const releaseStqForTest = config_file.releaseStqForTest;
+pub const Scope = @import("dsv41_scope.zig").Scope;
 
 pub fn kvBytesPerToken(config: *const Config) ?u64 {
-    const c = config.dsv41 orelse return null;
+    const c = config_file.ofPtr(config) orelse return null;
     return c.stateBytesPerToken();
 }
 
@@ -126,17 +124,13 @@ pub fn cacheLayoutNamespace(config: *const Config) ?[]const u8 {
     return dsv41_prefix.namespaceTag(drafterOn(config));
 }
 
-pub const cooler: @import("../arch/config.zig").Cooler = .{ .opt_out = .{
-    .flag = "--ds41-mlx-engine",
-    .setting = "ds41_cooler",
-} };
 
 /// What the shared Sushi Cooler contract suite asks of this arch (`src/cooler_contract_test.zig`).
 pub const cooler_contract = @import("dsv41_contract.zig");
 
 /// Does this load keep the DSpark stages resident? They are its MTP head: `--mtp` under streaming.
 pub fn drafterOn(config: *const Config) bool {
-    const c = config.dsv41 orelse return false;
+    const c = config_file.ofPtr(config) orelse return false;
     return config.stream_mtp_head and c.dspark.block > 0;
 }
 
@@ -144,12 +138,12 @@ pub const load = @import("dsv41_load.zig");
 
 /// The pack's widest rate-grouped layer, which the forward cap's routing worst case reads.
 pub fn adoptLayout(config: *Config) void {
-    if (config.dsv41) |*c| c.rate_groups = config.expert_rate_groups;
+    if (config_file.ofMut(config)) |c| c.rate_groups = config.expert_rate_groups;
 }
 
 /// The pools a routed chain makes follow the expert plan: a resident plan holds every expert in the cache, so no route spills.
 pub fn adoptPlan(config: *Config) void {
-    if (config.dsv41) |*c| c.spill_pools = !config.expert_resident;
+    if (config_file.ofMut(config)) |c| c.spill_pools = !config.expert_resident;
 }
 
 /// The wide forward's arms and loop metadata the load recorded, which admission and billing read.
@@ -157,33 +151,94 @@ pub fn adoptLoaded(config: *Config, loaded: *const Config) void {
     config.loop = loaded.loop;
     config.kv_offload_active = loaded.kv_offload_active;
     config.kv_offload_slab_bytes = loaded.kv_offload_slab_bytes;
-    if (config.dsv41) |*c| {
-        c.wide_arms = loaded.dsv41.?.wide_arms;
-        c.spill_pools = loaded.dsv41.?.spill_pools;
-        c.dspark.block = loaded.dsv41.?.dspark.block;
-        c.non_bos_mask = loaded.dsv41.?.non_bos_mask;
+    if (config_file.ofMut(config)) |c| {
+        const lc = config_file.ofPtr(loaded).?;
+        c.wide_arms = lc.wide_arms;
+        c.spill_pools = lc.spill_pools;
+        c.dspark.block = lc.dspark.block;
+        c.non_bos_mask = lc.non_bos_mask;
     }
 }
 pub const parseConfig = config_file.parseFamily;
 pub const samplingDefaults = config_file.samplingDefaults;
 
+pub fn tpSlicePlan(self: *const Config, rank: u32, size: u32) !?@import("../tp/slice_plan.zig").SlicePlan {
+    const tp_slice = @import("../tp/slice_plan.zig");
+    const d = config_file.ofPtr(self) orelse return error.SushiTpUnsupportedArch;
+    return try tp_slice.SlicePlan.initWithVocab(rank, size, d.o_groups, d.moe_inter, d.vocab);
+}
+
+pub fn tpConfigDigest(self: *const Config, h: *std.crypto.hash.sha2.Sha256, ov: ?*const Config.TpDigestEnvForTest) void {
+    const d = config_file.ofPtr(self) orelse return;
+    const mb_raw = if (ov) |o| o.mb else if (std.c.getenv("SUSHI_DSV41_TP_MICROBATCH")) |p| std.mem.sliceTo(p, 0) else null;
+    const sp_raw = if (ov) |o| o.sp else if (std.c.getenv("SUSHI_DSV41_TP_SP_INDEXER")) |p| std.mem.sliceTo(p, 0) else null;
+    const ced_raw = if (ov) |o| o.ced else if (std.c.getenv("SUSHI_DSV41_CED_CP_STRIDE")) |p| std.mem.sliceTo(p, 0) else null;
+    const logits_dt_raw = if (ov) |o| o.logits_dtype else if (std.c.getenv("SUSHI_DS41_TP_LOGITS_DTYPE")) |p| std.mem.sliceTo(p, 0) else null;
+    const composed_raw = if (ov) |o| o.composed else if (std.c.getenv("SUSHI_DSV41_COMPOSED")) |p| std.mem.sliceTo(p, 0) else null;
+    const p_raw = if (ov) |o| o.prof else if (std.c.getenv("SUSHI_DSV41_PREFILL_PROFILE")) |p| std.mem.sliceTo(p, 0) else null;
+    const v_raw = if (ov) |o| o.vprof else if (std.c.getenv("SUSHI_DSV41_VERIFY_PROFILE")) |p| std.mem.sliceTo(p, 0) else null;
+    const p_on = if (p_raw) |raw| (raw.len > 0 and raw[0] != '0') else false;
+    const v_on = if (v_raw) |raw| (raw.len > 0 and raw[0] != '0') else false;
+    const prof_bits: u64 = @as(u64, @intFromBool(p_on)) | (@as(u64, @intFromBool(v_on)) << 1);
+    const logits_dt_code: u64 = if (logits_dt_raw) |s| blk: {
+        if (std.mem.eql(u8, s, "bf16") or std.mem.eql(u8, s, "bfloat16")) break :blk 2;
+        if (std.mem.eql(u8, s, "f16") or std.mem.eql(u8, s, "float16")) break :blk 3;
+        break :blk 1;
+    } else 1;
+    const composed_on: u64 = if (composed_raw) |raw| @intFromBool(raw.len > 0 and raw[0] != '0') else 0;
+    const mb_on: u64 = if (mb_raw) |raw| blk: {
+        const s = std.mem.trim(u8, raw, " \t\r\n");
+        break :blk @intFromBool(!(std.mem.eql(u8, s, "0") or std.ascii.eqlIgnoreCase(s, "off") or std.ascii.eqlIgnoreCase(s, "false")));
+    } else 1;
+    const sp_mode: u64 = if (sp_raw) |raw| blk: {
+        const s = std.mem.trim(u8, raw, " \t\r\n");
+        if (s.len == 0) break :blk 2;
+        if (std.mem.eql(u8, s, "1") or std.ascii.eqlIgnoreCase(s, "on") or std.ascii.eqlIgnoreCase(s, "true")) break :blk 1;
+        break :blk 0;
+    } else 2;
+    const ced_split_enc: u64 = if (d.cedSplit()) |sp| @as(u64, sp) + 1 else 0;
+    const ced_stride: u64 = d.cedCheckpointStrideWith(ced_raw);
+    const df = [_]u64{
+        d.layers,
+        d.dim,
+        d.heads,
+        d.o_groups,
+        d.moe_inter,
+        d.experts,
+        d.top_k,
+        d.vocab,
+        d.n_mtp,
+        d.engram.n,
+        d.dspark.block,
+        d.dspark.n_targets,
+        @intFromBool(self.expert_resident),
+        @intFromBool(self.static_ledger != null),
+        mb_on,
+        sp_mode,
+        prof_bits,
+        ced_split_enc,
+        ced_stride,
+        logits_dt_code,
+        composed_on,
+    };
+    for (df) |v| h.update(std.mem.asBytes(&std.mem.nativeToLittle(u64, v)));
+}
+
 pub fn streamedResidentSplit(io: std.Io, allocator: std.mem.Allocator, model_dir: []const u8, config: *const Config) !?@import("../model_weights.zig").ResidentSplit {
     const source = @import("dsv41_source.zig");
-    const engine = cooler_side.onEngine(config);
     return try source.streamedSplitWithPlan(
         io,
         allocator,
         model_dir,
-        config.dsv41.?.dspark.block > 0,
+        config_file.ofPtr(config).?.dspark.block > 0,
         config.has_vision,
-        @import("../vision_common.zig").vision_bf16,
-        engine,
+        @import("../vision_common_types.zig").shared().vision_bf16,
         try config.tpSlicePlan(),
     );
 }
 
 pub fn residentExtra(config: *const Config) u64 {
-    const c = config.dsv41 orelse return 0;
+    const c = config_file.ofPtr(config) orelse return 0;
     const loop_bytes: u64 = if (config.loop.billedActive()) bill.loopResidentBytes(@max(c.loopResidentBytes(), config.loop.resident_bytes)) else 0;
     return bill.engramHostPlanForConfig(config).totalBytes() +| loop_bytes;
 }
@@ -195,7 +250,6 @@ pub const chat = @import("dsv41_chat.zig"); // slot:chat (S2g)
 pub const kld = @import("kld_capture.zig");
 
 /// The arch's microbenches, which `sushi-ubench` lists; nothing else reads them.
-pub const ubench = @import("ubench.zig");
 
 pub fn init(io: std.Io, allocator: std.mem.Allocator, config: Config, weights: *trunk.Weights, s: mlx.mlx_stream) !Trunk {
     _ = io;
@@ -210,19 +264,15 @@ pub fn coolerGap(_: *const Config) ?[]const u8 {
 }
 
 pub fn deinit(xfm: Model) void {
-    const held = if (xfm.arch_state.dsv41.model) |m| m.onEngine() else false;
+    const st = dsv41_state.of(xfm);
     if (tp.on() and tp.isLead()) {
         tp.markShutdown();
         tp.lead(.shutdown, .{}, &.{}) catch {};
     }
     tp.cancelForShutdown();
-    xfm.arch_state.dsv41.deinit(xfm.allocator);
+    st.deinit(xfm.allocator);
     arch_host.deinitHost(xfm);
     tp.deinit();
-    if (!held) return;
-    const breaks = mlx.rest_breaks.load(.monotonic);
-    const swallows = mlx.rest_swallows.load(.monotonic);
-    if (breaks != 0 or swallows != 0) log.warn("[engine] while MLX was at rest it was called {d} times and asked {d} settings that reached nothing (process totals): work outside its model's turn\n", .{ breaks, swallows });
 }
 
 pub fn resetCache(xfm: Model) !void {
@@ -230,8 +280,9 @@ pub fn resetCache(xfm: Model) !void {
     if (tp.on() and tp.isLead() and !tp.leadSuppressed()) {
         try tp.lead(.reset_cache, .{}, &.{});
     }
-    if (xfm.arch_state.dsv41.model) |m| if (m.kv_offload) |rt| rt.resetAllSlots();
-    xfm.arch_state.dsv41.reset();
+    const st = dsv41_state.of(xfm);
+    if (st.model) |m| if (m.kv_offload) |rt| rt.resetAllSlots();
+    st.reset();
     return arch_host.resetHost(xfm);
 }
 
@@ -325,8 +376,8 @@ pub fn archWarmMarker(
     else
         0xff);
     if (tp.on()) {
-        d.addInt("tp rank", tp.rank);
-        d.addInt("tp world_size", tp.size);
+        d.addInt("tp rank", tp.shared().rank);
+        d.addInt("tp world_size", tp.shared().size);
     }
     if (m.loop) |lp| {
         d.addInt("loop active", 1);
@@ -347,8 +398,7 @@ pub fn warmup(xfm: Model) !void {
     const was_suppressed = tp.leadSuppressed();
     if (tp.on()) tp.setSuppressLead(true);
     defer if (tp.on()) tp.setSuppressLead(was_suppressed);
-    if (!cooler_side.onEngine(&xfm.config)) return xfm.warmupTrunk();
-    const ds = &xfm.arch_state.dsv41;
+    const ds = dsv41_state.of(xfm);
     const m = ds.model orelse return xfm.warmupTrunk();
     const load_clock = @import("../load_clock.zig");
     const w: usize = if (xfm.config.static_prefill_chunk > 0) @intCast(xfm.config.static_prefill_chunk) else config_file.warm_width;
@@ -375,26 +425,27 @@ pub const host_sized_plan = true;
 
 /// Records narrow worst-case plans and sample draws before the warm (`planRecord`) so candidate prefill chunks price against them.
 pub fn planRecord(xfm: Model, loaded_tower: ?*@import("../arch/media.zig").Tower) !void {
-    const m = xfm.arch_state.dsv41.model orelse return error.Dsv41NoModel;
-    if (!m.onEngine() or m.plans != null or m.recorded != null) return;
+    const ds = dsv41_state.of(xfm);
+    const m = ds.model orelse return error.Dsv41NoModel;
+    if (m.plans != null or m.recorded != null) return;
     const reach: usize = bills_ledger.recordReach(&xfm.config);
     const joined: usize = if (m.serves_rows) m.servedJoinedRows() else 0;
     const masks: dsv41_sample_plan.Masks = .{ .suppress = xfm.suppress_mask };
     const loaded_dsv41_tower: ?*const dsv41_vision.Dsv41Vision = if (loaded_tower) |t|
-        (if (std.meta.activeTag(t.arch) == .dsv41) &t.arch.dsv41 else null)
+        t.asConst(.dsv41, dsv41_vision.Dsv41Vision)
     else
         null;
     const vision_tower_ready = m.cfg.vision != null and xfm.config.keeps_tower and
         if (loaded_tower != null)
             loaded_dsv41_tower != null
         else
-            (xfm.arch_state.dsv41.loader_weights != null and xfm.arch_state.dsv41.loader_weights.?.get("vision.patch_embed.proj.weight") != null);
+            (ds.loader_weights != null and ds.loader_weights.?.get("vision.patch_embed.proj.weight") != null);
     const vision_quantized = if (!vision_tower_ready)
         false
     else if (loaded_dsv41_tower) |t|
         (t.blocks.len > 0 and t.blocks[0].wqkv.q != null)
     else
-        !@import("../vision_common.zig").vision_bf16;
+        !@import("../vision_common_types.zig").shared().vision_bf16;
     const max_patches: u64 = if (vision_tower_ready) @import("../arch/media.zig").maxImagePatches(media.preproc(&xfm.config)) else 0;
 
     const cooler_pipelines = @import("../arch/cooler_pipelines.zig");
@@ -418,10 +469,10 @@ pub fn planRecord(xfm: Model, loaded_tower: ?*@import("../arch/media.zig").Tower
     try dsv41_sample_plan.record(m, p, masks);
     if (m.cfg.vision != null and xfm.config.keeps_tower) {
         if (loaded_tower) |t| {
-            if (std.meta.activeTag(t.arch) == .dsv41) {
-                try dsv41_plan.recordEncode(p, .{ .tower = &t.arch.dsv41, .max_patches = max_patches });
+            if (t.as(.dsv41, dsv41_vision.Dsv41Vision)) |vt| {
+                try dsv41_plan.recordEncode(p, .{ .tower = vt, .max_patches = max_patches });
             }
-        } else if (xfm.arch_state.dsv41.loader_weights) |w| if (w.get("vision.patch_embed.proj.weight") != null) {
+        } else if (ds.loader_weights) |w| if (w.get("vision.patch_embed.proj.weight") != null) {
             var tower = try dsv41_vision.Dsv41Vision.initForPlan(xfm.allocator, xfm.config, w);
             defer tower.deinit();
             try dsv41_plan.recordEncode(p, .{ .tower = &tower, .max_patches = max_patches });
@@ -434,7 +485,7 @@ pub fn planRecord(xfm: Model, loaded_tower: ?*@import("../arch/media.zig").Tower
 
 /// Arena bytes held with prefill chunks of `chunk` rows; null on MLX or when no plans are recorded/built.
 pub fn planArena(xfm: Model, chunk: u32) !?u64 {
-    const m = xfm.arch_state.dsv41.model orelse return null;
+    const m = dsv41_state.modelOf(xfm) orelse return null;
     const p = m.recorded orelse m.plans orelse return null;
     const need = try dsv41_plan.regionAt(m, p, @min(@as(usize, chunk), p.reach));
     const media_bytes = dsv41_plan.followerMediaCapacity(m, p, chunk);
@@ -443,8 +494,8 @@ pub fn planArena(xfm: Model, chunk: u32) !?u64 {
 
 /// Finalizes recorded plans at the widest chosen prefill chunk and allocates the shared static arena + tail alias.
 pub fn planBuild(xfm: Model) !void {
-    const m = xfm.arch_state.dsv41.model orelse return error.Dsv41NoModel;
-    if (!m.onEngine() or m.plans != null) return;
+    const m = dsv41_state.modelOf(xfm) orelse return error.Dsv41NoModel;
+    if (m.plans != null) return;
     try planRecord(xfm, null);
     const p = m.recorded.?;
     const chunk = @min(@import("../prefill_plan.zig").widestPrefillWidth(&xfm.config), p.reach);
@@ -460,7 +511,7 @@ pub fn planBuild(xfm: Model) !void {
 }
 
 const SampleHost = @import("../arch/cooler_kit.zig").SampleAndForwardHost(struct {
-    pub const arch_field = "dsv41";
+    pub const state_mod = dsv41_state;
     pub const sample_plan = dsv41_sample_plan;
     pub const serves_field = "serves_rows";
 });
@@ -477,7 +528,7 @@ pub const warm_logits_dtypes: []const mlx.mlx_dtype = &.{.float32};
 
 /// Dry-discovers served Metal pipelines for `cooler_warm` across narrow, wide, beside, and deep-context shapes.
 pub fn warmDryPipelines(xfm: Model, chunk: u32, beside: u32) !bool {
-    const m = xfm.arch_state.dsv41.model orelse return false;
+    const m = dsv41_state.modelOf(xfm) orelse return false;
     return dsv41_plan.makeWarmPipelines(m, xfm.allocator, chunk, beside);
 }
 
@@ -487,7 +538,7 @@ pub fn followLoop(xfm: Model) !void {
 }
 
 pub fn forward(xfm: Model, ctx: *trunk.ForwardCtx, ids: mlx.mlx_array) !mlx.mlx_array {
-    return serving.forwardDsv41With(xfm, ctx, ids, xfm.arch_state.dsv41.model.?);
+    return serving.forwardDsv41With(xfm, ctx, ids, dsv41_state.modelOf(xfm).?);
 }
 
 pub fn macroPrefillChunkMax(xfm: Model, ctx: *const trunk.ForwardCtx, base_step: usize) usize {
@@ -498,7 +549,7 @@ pub fn forwardMacroPrefillIds(xfm: Model, ctx: *trunk.ForwardCtx, ids: []const i
     return serving.forwardDsv41HostIds(xfm, ctx, ids);
 }
 
-// DeepSeek drafts with DSpark from its own stages and loads no DFlash drafter, so nothing projects through the shell's
+// DeepSeek drafts with DSpark from its own stages, so nothing projects through the shell's
 // empty head.
 pub const lmHeadForDraft = SampleHost.lmHeadForDraft;
 
@@ -515,7 +566,7 @@ pub const cache_bias_scale: @import("../model_settings.zig").CacheBiasScale = .{
 
 pub fn expertStream(config: *const Config) admission.ExpertStreamTraits {
     const stq = config.expert_layout == .exl3_k4;
-    return .{ .drop_expert = true, .prefetch = true, .cache_bias = stq, .cache_bias_auto = stq, .tile_major = stq, .stq_experts = if (config.dsv41) |c| c.expert_dec != null else false };
+    return .{ .drop_expert = true, .prefetch = true, .cache_bias = stq, .cache_bias_auto = stq, .tile_major = stq, .stq_experts = if (config_file.ofPtr(config)) |c| c.expert_dec != null else false };
 }
 
 pub const memory_bill = struct {
@@ -532,7 +583,7 @@ pub const memory_bill = struct {
         _: bool,
         want_vision: bool,
         mtp_on: bool,
-        engine: bool,
+        _: bool,
     ) !?@import("../model_weights.zig").ResidentSplit {
         const dsv41_source = @import("dsv41_source.zig");
         const want_stages = mtp_on and dsv41_source.shipsDsparkFromCatalog(catalog);
@@ -541,17 +592,18 @@ pub const memory_bill = struct {
             catalog,
             want_stages,
             want_vision,
-            @import("../vision_common.zig").vision_bf16,
-            engine,
+            @import("../vision_common_types.zig").shared().vision_bf16,
         );
     }
 };
 
 test "a model stamped as dsv41 is dispatched to dsv41" {
-    const tag = registry.ofModelType(model_types[0]) orelse return;
+    const meta = @import("../arch/meta.zig");
+    const arch_handle = @import("../arch/handle.zig");
+    const tag = meta.ofModelType(model_types[0]) orelse return;
     var xfm: Trunk = undefined;
     xfm.arch = tag;
-    try std.testing.expectEqual(tag, std.meta.activeTag(registry.handleOf(&xfm)));
+    try std.testing.expectEqual(tag, arch_handle.handleOf(&xfm).tag);
 }
 
 test "dsv41 arch: archWarmMarker distinguishes prefill width, joined rows, vision, spill pools, wide arms, embed quant and dtype" {
@@ -572,7 +624,7 @@ test "dsv41 arch: archWarmMarker distinguishes prefill width, joined rows, visio
     m.dspark = null;
     m.loop = null;
     m.kv_offload = null;
-    const cfg: Config = .{ .model_type = "deepseek_v41", .dsv41 = own, .keeps_tower = false, .expert_cache_bytes = 64 << 20 };
+    const cfg: Config = (Config{ .model_type = "deepseek_v41", .keeps_tower = false, .expert_cache_bytes = 64 << 20 }).withOwnConfig(own);
     const scope: [16]u8 = @splat('d');
     const base = archWarmMarker(scope, &cfg, &m, null, null, 2048);
     try std.testing.expect(!std.mem.eql(u8, &base, &archWarmMarker(scope, &cfg, &m, null, null, 1024)));
@@ -617,28 +669,28 @@ test "dsv41 arch: archWarmMarker distinguishes prefill width, joined rows, visio
 
 test "dsv41 arch: residentExtra keeps the Auto Engram bill stable across --memory-budget-gb on 256/512 GiB Macs" {
     const status = @import("../status.zig");
-    const engram_store = @import("../engram_store.zig");
+    const engram_store = @import("../engram_store_types.zig");
     const gib: u64 = 1 << 30;
     const own = try config_file.parseText(config_file.release_config);
-    var cfg: Config = .{ .model_type = "deepseek_v41", .dsv41 = own };
+    var cfg: Config = (Config{ .model_type = "deepseek_v41" }).withOwnConfig(own);
 
-    const saved_total = status.total_mem_override;
-    defer status.total_mem_override = saved_total;
+    const saved_total = status.shared().total_mem_override;
+    defer status.shared().total_mem_override = saved_total;
 
     // 128 GiB Mac: 0 headroom -> 1M RowCache + disk scales (~545 MiB).
-    status.total_mem_override = 128 * gib;
+    status.shared().total_mem_override = 128 * gib;
     const plan_128 = engram_store.hostPlanWith(own.engram, 0, .{});
     try std.testing.expectEqual(engram_store.cache_rows, plan_128.cache_rows_per_table);
     try std.testing.expect(!plan_128.resident_scales);
     try std.testing.expectEqual(plan_128.totalBytes(), residentExtra(&cfg));
 
-    status.total_mem_override = 256 * gib;
+    status.shared().total_mem_override = 256 * gib;
     for ([_]u32{ 0, 2400, 1140 }) |budget| {
         cfg.expert_memory_budget_tenths = budget;
         try std.testing.expectEqual(plan_128.totalBytes(), residentExtra(&cfg));
     }
     try std.testing.expectEqual(@as(u64, 0), bill.engramHeadroomBytes(&cfg));
-    status.total_mem_override = 512 * gib;
+    status.shared().total_mem_override = 512 * gib;
     cfg.expert_memory_budget_tenths = 0;
     try std.testing.expectEqual(plan_128.totalBytes(), residentExtra(&cfg));
     cfg.overrides.memory_budget_tenths = 1920;
@@ -648,7 +700,7 @@ test "dsv41 arch: residentExtra keeps the Auto Engram bill stable across --memor
 
 pub fn reconfigSeats(xfm: Model, n: u32) bool {
     const dsv41_model = @import("dsv41_model.zig");
-    const m = xfm.arch_state.dsv41.model orelse return true;
+    const m = dsv41_state.modelOf(xfm) orelse return true;
     if (m.kv_offload) |rt| {
         const pool_bytes = @as(u64, rt.n_slabs) * rt.geometry.page_bytes;
         if (n > rt.max_slots or bill.offloadAdmittedConcurrency(&m.cfg, pool_bytes, n, rt.lru_headroom_slabs) < n) return false;
@@ -674,7 +726,7 @@ pub fn reconfigLoopParams(
     const loop_spec = @import("../loop_spec.zig");
     const dsv41_loop = @import("dsv41_loop.zig");
     const dsv41_model = @import("dsv41_model.zig");
-    const m = xfm.arch_state.dsv41.model orelse return false;
+    const m = dsv41_state.modelOf(xfm) orelse return false;
     const lp = m.loop orelse return false;
     const spec: loop_spec.LoopSpec = .{
         .enabled = true,
@@ -741,9 +793,9 @@ pub fn reconfigLoopParams(
     xfm.config.loop.cd_omega = lp.cd_omega;
     xfm.config.loop.cd_ref = lp.cd_ref;
     xfm.config.loop.exit_cos = if (lp.earlyExitActive()) lp.early_exit_cos else loop_spec.default_exit_cos;
-    if (xfm.config.dsv41) |*c| c.setLoopStats(m.cfg.loopExtraLayers(), m.cfg.loopResidentBytes());
+    if (config_file.ofMut(&xfm.config)) |c| c.setLoopStats(m.cfg.loopExtraLayers(), m.cfg.loopResidentBytes());
     config.loop = xfm.config.loop;
-    if (config.dsv41) |*c| if (xfm.config.dsv41) |xc| c.setLoopStats(xc.loopExtraLayers(), xc.loopResidentBytes());
+    if (config_file.ofMut(config)) |c| if (config_file.ofPtr(&xfm.config)) |xc| c.setLoopStats(xc.loopExtraLayers(), xc.loopResidentBytes());
     return true;
 }
 
@@ -827,7 +879,7 @@ pub const runtime_traits: traits.RuntimeTraits = traits.make(traits.RuntimeTrait
     .prefetch_lead_rows = 3,
 });
 
-pub const PrefixTypes = traits.PrefixTraits(prefix.State, void, prefix.CacheState);
+pub const PrefixTypes = traits.PrefixTraits(prefix.State, prefix.CacheState);
 pub const prefix_traits: PrefixTypes = traits.make(
     PrefixTypes,
     .{
@@ -883,7 +935,6 @@ test "dsv41 arch: reconfigSeats enforces joined plan and PassFixed slot_cap boun
         .gpa = t.allocator,
         .s = xfm.s,
         .cfg = try config_file.parseText(config_file.release_config),
-        .on_engine = false,
         .serves_rows = true,
         .act = .bfloat16,
         .qat_on = false,
@@ -895,8 +946,8 @@ test "dsv41 arch: reconfigSeats enforces joined plan and PassFixed slot_cap boun
         .rope_yarn = .{ .freqs = mlx.mlx_array_new() },
     };
     defer m.deinit();
-    xfm.arch_state.dsv41.model = m;
-    defer xfm.arch_state.dsv41.model = null;
+    dsv41_state.of(&xfm).model = m;
+    defer dsv41_state.of(&xfm).model = null;
 
     var plans: dsv41_plan.Plans = .{ .gpa = t.allocator, .reach = 64, .joined = 12 };
     defer plans.deinit();
@@ -973,7 +1024,6 @@ fn checkLoopScheduleFailure(depth: u32, oom: bool) !void {
         .gpa = t.allocator,
         .s = .{},
         .cfg = try config_file.parseText(config_file.release_config),
-        .on_engine = false,
         .act = .bfloat16,
         .qat_on = false,
         .embed = undefined,
@@ -986,7 +1036,7 @@ fn checkLoopScheduleFailure(depth: u32, oom: bool) !void {
     };
     m.cfg.layers = layers.len;
     m.cfg.setLoopStats(1, 64);
-    xfm.arch_state.dsv41.model = &m;
+    dsv41_state.of(&xfm).model = &m;
     xfm.config.loop = .{ .active = true, .depth = 2, .cd_omega = lp.cd_omega };
     const before = xfm.config.loop;
     var config = xfm.config;
@@ -1017,14 +1067,15 @@ test "dsv41 archWarmMarker: toggling lookup_spec and changing width_cap invalida
     lookup_spec.resetForTest();
     defer lookup_spec.resetForTest();
 
-    var cfg: Config = .{ .model_type = "deepseek_v41", .dsv41 = try config_file.parseText(config_file.release_config) };
-    cfg.dsv41.?.expert_dec = .{ .codebook = .pair1, .window = .w16, .table = null };
-    cfg.dsv41.?.trunk_dec = .{ .codebook = .spec1, .window = .w16, .table = null };
+    var own = try config_file.parseText(config_file.release_config);
+    own.expert_dec = .{ .codebook = .pair1, .window = .w16, .table = null };
+    own.trunk_dec = .{ .codebook = .spec1, .window = .w16, .table = null };
+    var cfg: Config = .{ .model_type = "deepseek_v41" };
+    config_file.set(&cfg, own);
     var m: dsv41_model.Model = .{
         .gpa = t.allocator,
         .s = .{},
-        .cfg = cfg.dsv41.?,
-        .on_engine = true,
+        .cfg = own,
         .act = .bfloat16,
         .qat_on = false,
         .embed = .{ .w = .{ .ctx = null }, .scales = .{ .ctx = null }, .biases = .{ .ctx = null } },

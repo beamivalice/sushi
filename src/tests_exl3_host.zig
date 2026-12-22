@@ -30,3 +30,11 @@ fn afterEach() callconv(.c) ?[*:0]const u8 {
 comptime {
     @export(&afterEach, .{ .name = "sushi_after_each" });
 }
+
+comptime {
+    @import("engine_digest_root.zig").exportAlways("");
+    if (@import("unit_split.zig").call_metallib_extern)
+        _ = &@import("sushi_device").state_cell.keep
+    else
+        @import("metallib_resolve_root.zig").exportAlways();
+}

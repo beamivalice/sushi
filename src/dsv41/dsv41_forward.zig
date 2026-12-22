@@ -1,4 +1,4 @@
-//! DeepSeek-V4.1-Flash multi-request joined forwards (`extendRows`), lazy decode start (`extendLazy`),
+//! DeepSeek-V4.1-Flash multi-request joined forwards (`extendRows`),
 //! and DSpark speculative drafting and verification (`draft`, `draftBatch`, `verify`, `finishVerify`,
 //! `finishVerifyJoined`).
 //!
@@ -63,8 +63,8 @@ pub fn extendRows(m: *Model, segs: []const Seg) !A {
     const cap = m.servedJoinedRows();
     if (n == 0 or n > store_mod.max_joined_slots or n > store_mod.joinedSlotsCap() or n > cap) return error.Dsv41RowsWidth;
     var variants: [store_mod.max_joined_slots]projection.Span = undefined;
-    const previous = projection.spans;
-    defer projection.spans = previous;
+    const previous = projection.shared().spans;
+    defer projection.shared().spans = previous;
     var total_rows: usize = 0;
     for (segs, 0..) |sg, i| {
         if (sg.ids.len == 0 or sg.ids.len > cfg_mod.ring_slack) return error.Dsv41RowsWidth;
@@ -74,7 +74,7 @@ pub fn extendRows(m: *Model, segs: []const Seg) !A {
         sg.request.state.?.ablation = sg.request.ablation;
         for (segs[0..i]) |other| if (other.request == sg.request) return error.Dsv41RowsSameRequest;
     }
-    projection.spans = variants[0..n];
+    projection.shared().spans = variants[0..n];
     if (total_rows == 0 or total_rows > cap) return error.Dsv41RowsWidth;
     const gpa = m.gpa;
     errdefer m.dropAhead();
@@ -106,7 +106,7 @@ pub fn extendRows(m: *Model, segs: []const Seg) !A {
     prefetchJoinedEngram(m, passes, &rows, total_rows);
     try runLayersRows(m, passes, segs, &joined, &rows, total_rows, 0);
     // One vocabulary projection and one wait for every joined row; a tap, trace or profile keeps each pass's own head.
-    if (m.head.stq != null and m.tap == null and m.trace == null and m.profile == null and w_mod.width_probe == null) {
+    if (m.head.stq != null and m.tap == null and m.trace == null and m.profile == null and w_mod.shared().width_probe == null) {
         if (rows.spec_ring.len > 1) try drainSpecRingRowsTo(m, passes, &joined, &rows, total_rows, 1);
         // Mirror solo `preparePassHead`: queue `projectHead` (+ `allGatherVocab`) and submit BEFORE settling the
         // last speculative layer so the GPU never drains before the LM head; discard and re-project on miss.
@@ -123,7 +123,7 @@ pub fn extendRows(m: *Model, segs: []const Seg) !A {
             try w_mod.submit(spec_out);
         }
         const missed = try settleLastRows(m, passes, &joined, &rows, total_rows);
-        if (plan_api.session.mode != .dry and moe_mod.streamsExperts(&m.experts)) {
+        if (plan_api.current().mode != .dry and moe_mod.streamsExperts(&m.experts)) {
             m.spec_history.record(&rows.spec_gate);
         }
         if (missed and queued) w_mod.freeHandle(&spec_out);
@@ -150,7 +150,7 @@ pub fn extendRows(m: *Model, segs: []const Seg) !A {
         return sc.out(out);
     }
     _ = try settleLastRows(m, passes, &joined, &rows, total_rows);
-    if (plan_api.session.mode != .dry and moe_mod.streamsExperts(&m.experts)) {
+    if (plan_api.current().mode != .dry and moe_mod.streamsExperts(&m.experts)) {
         m.spec_history.record(&rows.spec_gate);
     }
     try rows.split(m, passes);
@@ -186,7 +186,7 @@ pub fn layerTakesOwnInput(m: *const Model, li: usize) bool {
 
 /// Captures DSpark target `mean(x, axis=1)` directly from joined `x` `[L, hc, dim]` into each pass's `p.targets[t]`,
 /// avoiding per-layer `rows.split` + `concat` on target layers.
-fn captureJoinedTargets(sc: *Scope, m: *const Model, ps: []Pass, segs: []const AttnSeg, li: usize, x: A, ev: *std.ArrayList(A)) !void {
+fn captureJoinedTargets(sc: *Scope, m: *const Model, ps: []Pass, segs: []const AttnSeg, li: usize, x: A) !void {
     const c = &m.cfg;
     if (!c.isDsparkTarget(li)) return;
     var any = false;
@@ -209,14 +209,12 @@ fn captureJoinedTargets(sc: *Scope, m: *const Model, ps: []Pass, segs: []const A
             defer _ = mlx.mlx_array_free(fixed_all);
             for (ps, segs) |*p, sg| if (m.drafting(p.st)) {
                 p.targets[ti] = sc.out(try sc.slice(fixed_all, 0, sg.row, sg.row + sg.rows));
-                if (!mlx.engine.isStream(m.s)) try ev.append(m.gpa, p.targets[ti]);
             };
             continue;
         };
         for (ps, segs) |*p, sg| if (m.drafting(p.st)) {
             if (p.targets[ti].ctx != null) _ = mlx.mlx_array_free(p.targets[ti]);
             p.targets[ti] = sc.out(try sc.slice(mean_all, 0, sg.row, sg.row + sg.rows));
-            if (!mlx.engine.isStream(m.s)) try ev.append(m.gpa, p.targets[ti]);
         };
     }
 }
@@ -300,7 +298,7 @@ pub const JoinedRows = struct {
 /// Engram row misses `RowCache`, hiding SSD reads behind layer 0 (for layer 1) and layers 0..13 (for layer 14).
 fn prefetchJoinedEngram(m: *Model, ps: []const Pass, rows: *JoinedRows, total_rows: usize) void {
     if (rows.engram_pf != null) return; // `prefetchJoinedEngramEarly` already started it.
-    if (plan_api.session.mode == .dry) return;
+    if (plan_api.current().mode == .dry) return;
     const hs = &(m.hash orelse return);
     if (m.engrams.len == 0 or !m.decode_engram_ahead or ps.len <= 1 or split_every_layer or
         m.tap != null or m.profile != null or total_rows == 0 or total_rows > JOINED_NARROW_ROWS) return;
@@ -336,7 +334,7 @@ fn prefetchJoinedEngram(m: *Model, ps: []const Pass, rows: *JoinedRows, total_ro
 /// host work of every pass instead of only behind layer 0. Null-gated like
 /// `prefetchJoinedEngram`; `expect_rows` must match what `beginPassWith` will store.
 fn prefetchJoinedEngramEarly(m: *Model, segs: []const Seg, rows: *JoinedRows, total_rows: usize) void {
-    if (plan_api.session.mode == .dry) return;
+    if (plan_api.current().mode == .dry) return;
     const hs = &(m.hash orelse return);
     if (m.engrams.len == 0 or !m.decode_engram_ahead or segs.len <= 1 or split_every_layer or
         m.tap != null or m.profile != null or total_rows == 0 or total_rows > JOINED_NARROW_ROWS) return;
@@ -390,12 +388,12 @@ fn joinedEngram(sc: *Scope, m: *Model, ps: []const Pass, rows: *JoinedRows, li: 
         }
         const rt = w_mod.readStart();
         defer w_mod.readDone(.engram, rt);
-        const raw_eng = if (plan_api.session.mode == .dry)
+        const raw_eng = if (plan_api.current().mode == .dry)
             try e.table.dequantDryAs(sc.a, total_tokens * cols, m.act, m.s)
         else if (rows.engram_pf) |pf| blk: {
             // Hand off the open GPU pass only when `pf.take` would actually block on Engram SSD reads, so already-ready
             // prefetches (including full-resident models with warm/finished Engram prefetches) never split a GPU CB.
-            if (mlx.engine.isStream(m.s) and !pf.isReady(0, ei, 0)) try mlx.engine.submit();
+            if (!pf.isReady(0, ei, 0)) try mlx.engine.submit();
             const raw = try pf.take(0, ei, 0);
             defer raw.deinit(m.gpa);
             break :blk try e.table.dequantAs(raw, total_tokens * cols, m.act, m.s);
@@ -415,7 +413,7 @@ fn joinedEngram(sc: *Scope, m: *Model, ps: []const Pass, rows: *JoinedRows, li: 
                 break :blk try e.table.dequantAs(raw, ids.len, m.act, m.s);
             }
             // Hand off the open GPU pass before reading Engram table rows from SSD so GPU work overlaps disk I/O.
-            if (mlx.engine.isStream(m.s)) try mlx.engine.submit();
+            try mlx.engine.submit();
             break :blk try e.table.gatherAs(sc.a, ids, m.act, m.s);
         };
         if (m.activePassFixed()) |pf| if (total_tokens <= JOINED_NARROW_ROWS and pf.engram_rows[ei] != null) {
@@ -445,8 +443,8 @@ fn specEligibleRows(m: *const Model, total_rows: usize, li: usize) bool {
 /// Settles all remaining unresolved speculative routed layers of a joined forward until `rows.spec_ring` is empty.
 fn settleLastRows(m: *Model, ps: []Pass, joined: *Shared, rows: *JoinedRows, total_rows: usize) !bool {
     if (rows.spec_ring.isEmpty()) return false;
-    w_mod.settle_site = .settle_last;
-    defer w_mod.settle_site = .settle;
+    w_mod.shared().settle_site = .settle_last;
+    defer w_mod.shared().settle_site = .settle;
     var any_missed = false;
     while (!rows.spec_ring.isEmpty()) {
         if (try settleOldestRows(m, ps, joined, rows, total_rows, false)) any_missed = true;
@@ -1011,7 +1009,7 @@ fn passLayerRowsWithAnchor(m: *Model, ps: []Pass, joined: *Shared, li: usize, ro
     }
 
     const cb_stride = rows.spec_gate.cbStride(max_depth);
-    const ride_cb = moe_mod.shouldRideSpecCB(mlx.engine.isStream(m.s), cb_stride, rows.spec_ring.cb_batch_pos, canNextSpecRows(m, total_rows, li));
+    const ride_cb = moe_mod.shouldRideSpecCB(cb_stride, rows.spec_ring.cb_batch_pos, canNextSpecRows(m, total_rows, li));
 
     var undos: [spec_undo_cap]Undo = undefined;
     var n_undo: usize = 0;
@@ -1083,7 +1081,7 @@ fn buildLayerRows(m: *Model, ps: []Pass, joined: *Shared, li: usize, rows: *Join
     var pre = rows.pre;
     if (try joinedEngram(&sc, m, ps, rows, li, x)) |written| {
         x = written;
-        try captureJoinedTargets(&sc, m, ps, segs, li, x, &ev);
+        try captureJoinedTargets(&sc, m, ps, segs, li, x);
     } else if (x.ctx == null or layerTakesOwnInput(m, li)) {
         // layerInput changes x only. Keep the original joined pre across
         // the split, including when fixed storage cannot coalesce slices.
@@ -1118,7 +1116,7 @@ fn buildLayerRows(m: *Model, ps: []Pass, joined: *Shared, li: usize, rows: *Join
             p.cpre = none;
         }
     } else {
-        try captureJoinedTargets(&sc, m, ps, segs, li, x, &ev);
+        try captureJoinedTargets(&sc, m, ps, segs, li, x);
     }
     const dst_x: ?A = if (dim(x, 0) <= JOINED_NARROW_ROWS) if (m.activePassFixed()) |pf| pf.x[rows.x_turn ^ 1] else null else null;
     const out = if (rows.wide_block) |block|
@@ -1139,10 +1137,9 @@ fn buildLayerRows(m: *Model, ps: []Pass, joined: *Shared, li: usize, rows: *Join
     }
     if (new_unres) |u| try ev.append(gpa, u.idx);
     // Match single-pass scheduling using the combined width of the joined requests.
-    const on_engine = mlx.engine.isStream(m.s);
     const streamed = moe_mod.streamsExperts(&m.experts) and !tp.on();
     const core_end = dsv41_model.activeLoopCoreEnd(m);
-    if (li > 0 and (tp.on() or if (streamed) moe_mod.residentRidesCB(m.cfg.layers, core_end, li) else dsv41_model.residentRidesCB(m.cfg.layers, li, joined_width)) and on_engine and moe_mod.residentLayer(m.moeCtx(), li) and new_unres == null) {
+    if (li > 0 and (tp.on() or if (streamed) moe_mod.residentRidesCB(m.cfg.layers, core_end, li) else dsv41_model.residentRidesCB(m.cfg.layers, li, joined_width)) and moe_mod.residentLayer(m.moeCtx(), li) and new_unres == null) {
         return .{ .unres = null, .committed = false };
     }
     try ev.append(gpa, rows.x);
@@ -1154,77 +1151,16 @@ fn buildLayerRows(m: *Model, ps: []Pass, joined: *Shared, li: usize, rows: *Join
     // On Cooler, skip the redundant trailing `asyncEval` when `queueOpaque` already submitted `idx + pred`
     // (`early_submitted`) so MoE(li) coalesces directly into Undo(li+1) + Attn(li+1) + Router(li+1), or when
     // this speculative layer rides an open multi-layer CB (`spec_ride_cb`).
-    if (on_engine) if (new_unres) |u| {
+    if (new_unres) |u| {
         if (u.early_submitted or joined.spec_ride_cb) {
             try w_mod.settleEngineArrays(ev.items);
             return .{ .unres = new_unres, .committed = u.early_submitted };
         }
-    };
+    }
     const vec = mlx.mlx_vector_array_new_data(ev.items.ptr, ev.items.len);
     defer _ = mlx.mlx_vector_array_free(vec);
     try w_mod.asyncEval(vec);
     return .{ .unres = new_unres, .committed = true };
-}
-
-/// Whether a decode forward can queue its layer 0 before the host has read its token: that layer reads no Engram rows
-/// and sits in the prelude when `--loop` is active.
-pub fn lazyStartOk(m: *const Model) bool {
-    return m.cfg.non_bos_mask.layerSlice(0).len == 0 and m.lazy_start and m.lazy_head and m.cfg.engram.layerAt(0) == null and (m.loop == null or m.loop.?.meta.core_start > 0) and m.trace == null and m.profile == null and m.tap == null and !m.sync_layers;
-}
-
-/// `extendAhead` of one token that is still being computed on the GPU: `id` (`[1, 1]` u32, queued by the caller) feeds
-/// the embedding gather, and layer 0 is queued behind it, so the GPU goes from the last head into layer 0 while the host
-/// reads the token for the Engram rows and the layers after. Text only (no image rows, no ahead ids).
-pub fn extendLazy(m: *Model, id: A, host: *[1]u32) !A {
-    errdefer m.dropAhead();
-    defer m.dropDraftEngramWarm();
-    const st = try dsv41_model.ensureState(m);
-    transient_peak.begin();
-    defer transient_peak.end(.decode, 1, null);
-    try dsv41_model.flushMain(m, st);
-    const hist0 = st.hist.items.len;
-    errdefer st.hist.shrinkRetainingCapacity(hist0);
-    var pass: Pass = .{
-        .st = st,
-        .ids = host,
-        .p0 = st.n,
-        .span = SPAN,
-        .rows = &.{},
-        .x = none,
-        .cpre = none,
-        .sh = try Shared.init(m.gpa, 1),
-        .spec_gate = if (moe_mod.streamsExperts(&m.experts)) m.spec_history.seed() else .{},
-    };
-    defer pass.deinit(m.gpa);
-    {
-        var sc = m.scope();
-        defer sc.deinit();
-        pass.x, pass.cpre = try dsv41_model.startStreams(&sc, m, try m.embed.rows(&sc, try sc.reshape(id, &.{1}), m.act), 1, st.ablation);
-    }
-    try dsv41_model.adoptInitialPassFixed(m, &pass);
-    try dsv41_model.passLayer(m, &pass, 0);
-    // Commit Layer 0 even if warm SpecHistory enabled K=2 CB riding so Layer 0 runs on GPU while the host waits on `id`
-    // and hashes/prefetches Engram rows.
-    try dsv41_model.ensureFrontSubmitted(m, &pass.spec_ring);
-    // Wait only on the pass that wrote `id` so Layer 0 stays in flight on GPU while the host hashes Engram rows.
-    if (mlx.engine.isOurs(id)) {
-        try mlx.engine.waitWritten(id);
-    } else {
-        try mlx.check(mlx.mlx_array_eval(id));
-    }
-    host[0] = (mlx.mlx_array_data_uint32(id) orelse return error.InvalidDsv41Input)[0];
-    try pass.sh.setBos(m.gpa, m.s, &m.cfg, host);
-    if (m.hash) |*hs| {
-        const comp = m.compressedId(host[0]);
-        pass.rows = try m.gpa.alloc(u32, hs.n_layers * hs.cols());
-        hs.rows(st.hist.items, &.{comp}, pass.rows);
-        try st.hist.append(m.gpa, comp);
-    }
-    try dsv41_model.prefetchEngram(m, &pass);
-    try dsv41_model.runLayers(m, &pass, 1, m.cfg.layers);
-    m.lazy_starts += 1;
-    const logits = try dsv41_model.finishPass(m, &pass, .last);
-    return logits;
 }
 
 /// Joins `advancePass` + `commitMain` across all non-verify passes of `extendRows` so the ~40 MB `ds.main_proj` and
@@ -1249,7 +1185,7 @@ fn commitMainJoined(sc: *Scope, m: *Model, passes: []Pass) !bool {
     // captureJoinedTargets gives consecutive views of each target. Rejoin
     // those views first (Cooler coalesces them without a dispatch), then
     // concatenate features once. Mixed verify batches have gaps in the rows.
-    const all_commit = commit_passes == passes.len and m.onEngine() and m.activePassFixed() == null;
+    const all_commit = commit_passes == passes.len and m.activePassFixed() == null;
     const parts = try sc.a.alloc(A, commit_passes);
     defer sc.a.free(parts);
     var pi: usize = 0;
@@ -1261,12 +1197,8 @@ fn commitMainJoined(sc: *Scope, m: *Model, passes: []Pass) !bool {
         if (p.st.verify) |*v| {
             if (v.mh.ctx != null) _ = mlx.mlx_array_free(v.mh);
             v.mh = none;
-            if (m.onEngine()) {
-                try store_mod.writeFixed(&p.st.verify_mh, main_rows, &.{ ci(cfg_mod.ring_slack), ci(c.dspark.n_targets * c.dim) }, sc.s);
-                v.mh = try store_mod.headRows(p.st.verify_mh.?, p.ids.len, sc.s);
-            } else {
-                v.mh = sc.out(main_rows);
-            }
+            try store_mod.writeFixed(&p.st.verify_mh, main_rows, &.{ ci(cfg_mod.ring_slack), ci(c.dspark.n_targets * c.dim) }, sc.s);
+            v.mh = try store_mod.headRows(p.st.verify_mh.?, p.ids.len, sc.s);
         } else {
             parts[pi] = main_rows;
             pi += 1;
@@ -1301,9 +1233,6 @@ fn commitMainJoined(sc: *Scope, m: *Model, passes: []Pass) !bool {
             r0 = r1;
         }
     }
-    for (passes) |*p| if (p.st.ds.len > 0 and p.st.verify == null) {
-        p.st.main_lazy = !mlx.engine.isStream(sc.s);
-    };
     return true;
 }
 
@@ -1361,6 +1290,8 @@ pub fn draftMeasuredSampled(
     draft_sample: DraftSample,
     meter: ?*@import("../round_meter.zig").RoundMeter,
 ) !Draft {
+    const exact_f32 = if (w_mod.shared().exact_matmul) mlx.engine.exactF32() else null;
+    defer if (exact_f32) |ex| ex.end();
     const width = @min(m.cfg.dspark.block, limit orelse m.cfg.dspark.block);
     transient_peak.begin();
     defer transient_peak.end(.draft, width, null);
@@ -1368,6 +1299,8 @@ pub fn draftMeasuredSampled(
 }
 
 fn draftMeasuredWith(m: *Model, t1: u32, heads_wanted: Heads, limit: ?u32, meter: ?*@import("../round_meter.zig").RoundMeter, warm_engram: bool) !Draft {
+    const exact_f32 = if (w_mod.shared().exact_matmul) mlx.engine.exactF32() else null;
+    defer if (exact_f32) |ex| ex.end();
     const width = @min(m.cfg.dspark.block, limit orelse m.cfg.dspark.block);
     transient_peak.begin();
     defer transient_peak.end(.draft, width, null);
@@ -1410,10 +1343,10 @@ pub fn ensureFullMarkovHead(m: *Model) !void {
     if (m.full_markov_head_cached and m.full_markov_head_src == ds.markov_head.ctx and (follower or m.full_markov_head != null)) return;
     if (plan_api.planned()) return;
 
-    const wide = if (m.onEngine()) mlx.engine.widePhase() else null;
-    defer if (wide) |w| w.end();
-    const cap = if (m.onEngine()) mlx.engine.uncapped() else null;
-    defer if (cap) |was| mlx.engine.capped(was);
+    const wide = mlx.engine.widePhase();
+    defer wide.end();
+    const cap = mlx.engine.uncapped();
+    defer mlx.engine.capped(cap);
 
     var sc = m.scope();
     defer sc.deinit();
@@ -1727,9 +1660,9 @@ pub fn draftBatch(
     }
     var variants: [store_mod.max_joined_slots]projection.Span = undefined;
     for (reqs, widths, 0..) |r, width, i| variants[i] = .{ .active = r.ablation, .rows = width };
-    const previous = projection.spans;
-    projection.spans = variants[0..reqs.len];
-    defer projection.spans = previous;
+    const previous = projection.shared().spans;
+    projection.shared().spans = variants[0..reqs.len];
+    defer projection.shared().spans = previous;
     if (total_b == 0 or total_b > cap or total_b > JOINED_NARROW_ROWS) return error.Dsv41RowsWidth;
 
     const gpa = m.gpa;
@@ -1744,7 +1677,6 @@ pub fn draftBatch(
     transient_peak.begin();
     defer transient_peak.end(.draft, total_b, null);
 
-    for (reqs) |req| try dsv41_model.flushMain(m, &req.state.?);
     const with_conf = heads_wanted != .none;
     const with_heads = heads_wanted == .full;
     const hc = c.hc_mult;
@@ -1997,19 +1929,14 @@ pub fn abortVerifyReq(m: *Model, req: *Request) void {
                     ls.pend_kv = none;
                     ls.pend_gate = none;
                     if (hi > 0) {
-                        if (mdl.onEngine()) {
-                            try store_mod.writeFixed(&ls.pend_kv_buf, tail[0], &.{ ci(r - 1), ci(c.head_dim) }, sc.s);
-                            try store_mod.writeFixed(&ls.pend_gate_buf, tail[1], &.{ ci(r - 1), ci(c.head_dim) }, sc.s);
-                            ls.pend_kv = try store_mod.headRows(ls.pend_kv_buf.?, hi, sc.s);
-                            ls.pend_gate = store_mod.headRows(ls.pend_gate_buf.?, hi, sc.s) catch |e| {
-                                _ = mlx.mlx_array_free(ls.pend_kv);
-                                ls.pend_kv = none;
-                                return e;
-                            };
-                        } else {
-                            ls.pend_kv = sc.out(tail[0]);
-                            ls.pend_gate = sc.out(tail[1]);
-                        }
+                        try store_mod.writeFixed(&ls.pend_kv_buf, tail[0], &.{ ci(r - 1), ci(c.head_dim) }, sc.s);
+                        try store_mod.writeFixed(&ls.pend_gate_buf, tail[1], &.{ ci(r - 1), ci(c.head_dim) }, sc.s);
+                        ls.pend_kv = try store_mod.headRows(ls.pend_kv_buf.?, hi, sc.s);
+                        ls.pend_gate = store_mod.headRows(ls.pend_gate_buf.?, hi, sc.s) catch |e| {
+                            _ = mlx.mlx_array_free(ls.pend_kv);
+                            ls.pend_kv = none;
+                            return e;
+                        };
                     }
                 } else if (r > 1) {
                     const hi = end % r;
@@ -2084,19 +2011,14 @@ pub fn finishVerifyJoined(m: *Model, reqs: []const *Request, accepteds: []const 
                     ls.pend_kv = none;
                     ls.pend_gate = none;
                     if (hi > lo) {
-                        if (m.onEngine()) {
-                            try store_mod.writeFixed(&ls.pend_kv_buf, tail[0], &.{ ci(r - 1), ci(c.head_dim) }, sc.s);
-                            try store_mod.writeFixed(&ls.pend_gate_buf, tail[1], &.{ ci(r - 1), ci(c.head_dim) }, sc.s);
-                            ls.pend_kv = try store_mod.headRows(ls.pend_kv_buf.?, hi - lo, sc.s);
-                            ls.pend_gate = store_mod.headRows(ls.pend_gate_buf.?, hi - lo, sc.s) catch |e| {
-                                _ = mlx.mlx_array_free(ls.pend_kv);
-                                ls.pend_kv = none;
-                                return e;
-                            };
-                        } else {
-                            ls.pend_kv = sc.out(tail[0]);
-                            ls.pend_gate = sc.out(tail[1]);
-                        }
+                        try store_mod.writeFixed(&ls.pend_kv_buf, tail[0], &.{ ci(r - 1), ci(c.head_dim) }, sc.s);
+                        try store_mod.writeFixed(&ls.pend_gate_buf, tail[1], &.{ ci(r - 1), ci(c.head_dim) }, sc.s);
+                        ls.pend_kv = try store_mod.headRows(ls.pend_kv_buf.?, hi - lo, sc.s);
+                        ls.pend_gate = store_mod.headRows(ls.pend_gate_buf.?, hi - lo, sc.s) catch |e| {
+                            _ = mlx.mlx_array_free(ls.pend_kv);
+                            ls.pend_kv = none;
+                            return e;
+                        };
                     }
                 }
             }
@@ -2150,7 +2072,6 @@ pub fn finishVerifyJoined(m: *Model, reqs: []const *Request, accepteds: []const 
                 r0 = r1;
             }
         }
-        for (0..n_commit) |i| kept_st[i].main_lazy = !mlx.engine.isStream(sc.s);
         finished = true;
         return;
     }
@@ -2210,19 +2131,14 @@ pub fn finishVerify(m: *Model, accepted: usize) !void {
                 ls.pend_kv = none;
                 ls.pend_gate = none;
                 if (hi > lo) {
-                    if (m.onEngine()) {
-                        try store_mod.writeFixed(&ls.pend_kv_buf, tail[0], &.{ ci(r - 1), ci(m.cfg.head_dim) }, sc.s);
-                        try store_mod.writeFixed(&ls.pend_gate_buf, tail[1], &.{ ci(r - 1), ci(m.cfg.head_dim) }, sc.s);
-                        ls.pend_kv = try store_mod.headRows(ls.pend_kv_buf.?, hi - lo, sc.s);
-                        ls.pend_gate = store_mod.headRows(ls.pend_gate_buf.?, hi - lo, sc.s) catch |e| {
-                            _ = mlx.mlx_array_free(ls.pend_kv);
-                            ls.pend_kv = none;
-                            return e;
-                        };
-                    } else {
-                        ls.pend_kv = sc.out(tail[0]);
-                        ls.pend_gate = sc.out(tail[1]);
-                    }
+                    try store_mod.writeFixed(&ls.pend_kv_buf, tail[0], &.{ ci(r - 1), ci(m.cfg.head_dim) }, sc.s);
+                    try store_mod.writeFixed(&ls.pend_gate_buf, tail[1], &.{ ci(r - 1), ci(m.cfg.head_dim) }, sc.s);
+                    ls.pend_kv = try store_mod.headRows(ls.pend_kv_buf.?, hi - lo, sc.s);
+                    ls.pend_gate = store_mod.headRows(ls.pend_gate_buf.?, hi - lo, sc.s) catch |e| {
+                        _ = mlx.mlx_array_free(ls.pend_kv);
+                        ls.pend_kv = none;
+                        return e;
+                    };
                 }
             }
         }
@@ -2260,7 +2176,7 @@ pub fn cedFork(m: *const Model, p: *const Pass, want: Want) !?Pass {
 /// Start one whole-chunk job in table order (L1, then L14) before embedding. Leave
 /// carried jobs and TP's microbatch-dependent row selection to prefetchEngram.
 fn prefetchStateEngram(m: *Model, st: *const State, ids: []const u32) !?*engram.Prefetch {
-    if (ids.len <= w_mod.NARROW_ROWS or plan_api.session.mode == .dry or
+    if (ids.len <= w_mod.NARROW_ROWS or plan_api.current().mode == .dry or
         m.engram_ahead != null or m.engrams.len == 0 or tp.on()) return null;
     const hs = &(m.hash orelse return null);
     const rows = try m.gpa.alloc(u32, ids.len * hs.n_layers * hs.cols());
@@ -2283,6 +2199,8 @@ fn prefetchStateEngram(m: *Model, st: *const State, ids: []const u32) !?*engram.
 /// DSpark rows, no head. A caller that takes a restore point at this boundary, or whose next chunk is no wider than the
 /// window, must not use it: the rings it leaves are not the ones the window reads.
 pub fn extendState(m: *Model, ids: []const u32, span: usize, vision: ?VisionRows, ahead: []const u32) !void {
+    const exact_f32 = if (w_mod.shared().exact_matmul) mlx.engine.exactF32() else null;
+    defer if (exact_f32) |ex| ex.end();
     const split = m.ced_split orelse return error.Dsv41NoCedSplit;
     errdefer m.dropAhead();
     defer m.dropDraftEngramWarm();
@@ -2339,7 +2257,6 @@ fn testJoinedModel() Model {
         .s = mlx.engine.stream(),
         .cfg = .{ .layers = 2, .dim = 8, .hc_mult = 4, .window = 2 },
         .ced_split = 1,
-        .on_engine = true,
         .act = .float32,
         .qat_on = false,
         .embed = .{ .w = none },
@@ -2365,10 +2282,8 @@ pub fn testJoinedTargets(targets: []const u32) !void {
     var p: Pass = .{ .st = &st, .ids = &.{1}, .p0 = 0, .span = SPAN, .rows = &.{}, .x = none, .cpre = none, .sh = try Shared.init(m.gpa, 1) };
     defer p.deinit(m.gpa);
     const seg: AttnSeg = .{ .st = &st, .p0 = 0, .sh = &p.sh, .span = SPAN, .row = 0, .rows = 1 };
-    var ev: std.ArrayList(A) = .empty;
-    defer ev.deinit(m.gpa);
     const x = try sc.zeros(&.{ 1, 4, 8 }, .float32);
-    try captureJoinedTargets(&sc, &m, (&p)[0..1], &.{seg}, 1, x, &ev);
+    try captureJoinedTargets(&sc, &m, (&p)[0..1], &.{seg}, 1, x);
     for (p.targets[0..targets.len]) |target| {
         try std.testing.expect(target.ctx != null);
         try std.testing.expectEqualSlices(c_int, &.{ 1, 8 }, mlx.getShape(target));

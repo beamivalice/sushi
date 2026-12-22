@@ -209,27 +209,64 @@ fn parseArch(arch: []const u8) Arch {
 }
 
 const State = enum(u8) { unread, reading, known };
-var state = std.atomic.Value(State).init(.unread);
-var known: Profile = undefined;
-var replaced: ?Profile = null;
+const DeviceState = struct {
+    state: std.atomic.Value(State) = .init(.unread),
+    known: ?Profile = null,
+    replaced: ?Profile = null,
+};
+const in_unit: bool = @hasDecl(@import("root"), "sushi_unit");
+pub const state_cell = struct {
+    pub const is_shared_cell: bool = true;
+    pub const cell_name: []const u8 = "device_state";
+    var storage: DeviceState = .{};
+    var cached: std.atomic.Value(?*DeviceState) = .init(null);
+
+    fn addr() callconv(.c) *anyopaque {
+        return @ptrCast(&storage);
+    }
+
+    comptime {
+        if (!in_unit) {
+            @export(&addr, .{ .name = "sushi_shared_device_state", .visibility = .hidden });
+        }
+    }
+
+    pub inline fn get() *DeviceState {
+        if (!in_unit) return &storage;
+        if (cached.load(.monotonic)) |p| return p;
+        const getter = @extern(*const fn () callconv(.c) *anyopaque, .{ .name = "sushi_shared_device_state" });
+        const p: *DeviceState = @ptrCast(@alignCast(getter()));
+        cached.store(p, .monotonic);
+        return p;
+    }
+
+    pub inline fn keep() void {
+        if (!in_unit) {
+            std.mem.doNotOptimizeAway(&addr);
+            std.mem.doNotOptimizeAway(&storage);
+        }
+    }
+};
 
 /// The profile of this process's device. The first call reads the hardware; any thread may make it.
 pub fn current() Profile {
-    if (replaced) |p| return p;
-    while (true) switch (state.load(.acquire)) {
-        .known => return known,
+    const st = state_cell.get();
+    if (st.replaced) |p| return p;
+    while (true) switch (st.state.load(.acquire)) {
+        .known => return st.known.?,
         .reading => std.atomic.spinLoopHint(),
-        .unread => if (state.cmpxchgStrong(.unread, .reading, .acquire, .acquire) == null) {
-            known = read();
-            state.store(.known, .release);
+        .unread => if (st.state.cmpxchgStrong(.unread, .reading, .acquire, .acquire) == null) {
+            st.known = read();
+            st.state.store(.known, .release);
         },
     };
 }
 
 /// A test's device: `current` answers `p` until the returned scope ends. Tests only, one thread.
 pub fn withProfile(p: Profile) Scope {
-    const before = replaced;
-    replaced = p;
+    const st = state_cell.get();
+    const before = st.replaced;
+    st.replaced = p;
     return .{ .before = before };
 }
 
@@ -237,14 +274,15 @@ pub const Scope = struct {
     before: ?Profile,
 
     pub fn end(self: Scope) void {
-        replaced = self.before;
+        state_cell.get().replaced = self.before;
     }
 };
 
 /// A test's matrix units: `null` leaves the GPU as it is, `true` grants them (a routing or bill test only: on a box without
 /// them no kernel arm may be built), `false` withholds them. The matrix units alone move, so a scope nests inside another.
 pub fn forceMatrix(on: ?bool) Scope {
-    const before = replaced;
+    const st = state_cell.get();
+    const before = st.replaced;
     if (on) |yes| {
         var p = current();
         if (yes) {
@@ -255,7 +293,7 @@ pub fn forceMatrix(on: ?bool) Scope {
             p.units.remove(.matrix_g17);
             p.withheld = true;
         }
-        replaced = p;
+        st.replaced = p;
     }
     return .{ .before = before };
 }

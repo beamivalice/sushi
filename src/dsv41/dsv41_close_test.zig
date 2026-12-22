@@ -10,6 +10,7 @@ const dsv41_contract = @import("dsv41_contract.zig");
 const dsv41_state = @import("dsv41_state.zig");
 const dsv41_sched = @import("dsv41_sched.zig");
 const dsv41_model = @import("dsv41_model.zig");
+const dsv41_prefix = @import("dsv41_prefix.zig");
 const dsv41_snapshot = @import("dsv41_snapshot.zig");
 const static_bill = @import("../billing/static_bill.zig");
 const sampler = @import("../sampler.zig");
@@ -122,9 +123,6 @@ test "dsv41 plans: the pipelines made for grouped DSpark ticks from the plans co
     try mlx.requireGpu();
     const dsv41_plan = @import("dsv41_plan.zig");
     const dir = std.mem.span(std.c.getenv("DSV41_STQ_TINY") orelse return error.SkipZigTest);
-    const was_enabled = mlx.engine.enabled;
-    mlx.engine.enabled = true;
-    defer @import("../test_support.zig").restoreEngine(was_enabled);
     var ld: contract.Load = undefined;
     try ld.openLight(dsv41_contract, dir, true);
     defer _ = ld.close();
@@ -411,8 +409,8 @@ test "dsv41 ledger: static ledger admits, releases at end, clears parked state, 
     sv.sch.drainCleanupQueue();
     try testing.expectEqual(@as(u64, 0), l.of(.state));
 
-    dsv41_sched.releaseParked(sv.entry, .{});
-    try testing.expectEqual(@as(u64, 0), dsv41_sched.parkedStateBytes(sv.entry));
+    dsv41_sched.releaseParked(arch_sched.loadedView(sv.entry), .{});
+    try testing.expectEqual(@as(u64, 0), dsv41_sched.parkedStateBytes(arch_sched.loadedView(sv.entry)));
 
     const asked: u32 = 1_000_000;
     const fit_room = l.terms.?.at(prompt.len + 16);
@@ -438,7 +436,7 @@ test "dsv41 ledger: a joined request's end parks its state on its seat at the by
     try ld.openLight(dsv41_contract, dir, true);
     defer _ = ld.close();
     const l = ld.config.static_ledger orelse return error.TestUnexpectedResult;
-    const m = arch_handle.trunk(ld.h).arch_state.dsv41.model.?;
+    const m = dsv41_state.modelOf(arch_handle.trunk(ld.h)).?;
     try testing.expect(m.serves_rows and m.seats.len > 0);
 
     var sv: contract.Served = undefined;
@@ -452,9 +450,9 @@ test "dsv41 ledger: a joined request's end parks its state on its seat at the by
     _ = try sv.requestToCleanup(prompt, 8, false);
     const seat = &m.seats[0];
     try testing.expect(seat.holder == null and seat.req.state != null);
-    try testing.expect(hc.arch.dsv41.recs[0].ready and hc.arch.dsv41.recs[0].tokens.len > 0);
+    try testing.expect(dsv41_prefix.lives(hc).recs[0].ready and dsv41_prefix.lives(hc).recs[0].tokens.len > 0);
     try testing.expect(l.of(.parked) > 0);
-    try testing.expectEqual(dsv41_sched.parkedStateBytes(sv.entry), l.of(.parked));
+    try testing.expectEqual(dsv41_sched.parkedStateBytes(arch_sched.loadedView(sv.entry)), l.of(.parked));
     try testing.expectEqual(@as(u64, 0), l.of(.state));
 
     // The conversation's next turn takes the seat: its reservation holds the state, and the parked line lets go.
@@ -483,10 +481,10 @@ test "dsv41 ledger: a joined request's end parks its state on its seat at the by
     hc.disk.?.drainWriter();
     mlx.engine.close();
     const parked = l.of(.parked);
-    try testing.expectEqual(dsv41_sched.parkedStateBytes(sv.entry), parked);
-    const ids_bytes: u64 = hc.arch.dsv41.recs[0].tokens.len * @sizeOf(u32);
+    try testing.expectEqual(dsv41_sched.parkedStateBytes(arch_sched.loadedView(sv.entry)), parked);
+    const ids_bytes: u64 = dsv41_prefix.lives(hc).recs[0].tokens.len * @sizeOf(u32);
     const in_use = mlx.engine.poolTotal() - mlx.engine.poolFree();
-    dsv41_sched.releaseParked(sv.entry, .{});
+    dsv41_sched.releaseParked(arch_sched.loadedView(sv.entry), .{});
     static_bill.syncParked(sv.entry);
     hc.disk.?.drainWriter();
     mlx.engine.close();
@@ -510,7 +508,7 @@ test "dsv41 ledger: cold miss on a taken larger LRU seat resets the evicted stat
     defer _ = ld.close();
     const l = ld.config.static_ledger orelse return error.TestUnexpectedResult;
     const xfm = arch_handle.trunk(ld.h);
-    const m = xfm.arch_state.dsv41.model.?;
+    const m = dsv41_state.modelOf(xfm).?;
     try testing.expect(m.serves_rows and m.seats.len > 0);
     const orig_seats = m.seats;
     m.seats = orig_seats[0..1];
@@ -543,7 +541,7 @@ test "dsv41 ledger: cold miss on a taken larger LRU seat resets the evicted stat
         }
         try static_bill.admit(slot_b);
         try testing.expect(arch_sched.restoreTarget(slot_b, xfm) != null);
-        const r_b = slot_b.request.?.as(.dsv41).?;
+        const r_b = slot_b.request.?.as(.dsv41, dsv41_model.Request).?;
         try testing.expect(r_b.state != null and r_b.state.?.n >= 600);
         // Cold miss at restoreEnd must reset the evicted state immediately before syncParked.
         arch_sched.restoreEnd(slot_b, xfm);
@@ -572,7 +570,7 @@ test "dsv41 seats: empty st.n==0 and unpublished or short SSD-only requests park
     defer _ = ld.close();
     const l = ld.config.static_ledger orelse return error.TestUnexpectedResult;
     const xfm = arch_handle.trunk(ld.h);
-    const m = xfm.arch_state.dsv41.model.?;
+    const m = dsv41_state.modelOf(xfm).?;
     try testing.expect(m.serves_rows and m.seats.len >= 2);
     const orig_seats = m.seats;
     m.seats = orig_seats[0..2];
@@ -598,7 +596,7 @@ test "dsv41 seats: empty st.n==0 and unpublished or short SSD-only requests park
     _ = try sv.requestToCleanup(prompt_a, 8, false);
     const a_parked = l.of(.parked);
     const a_n = m.seats[0].req.state.?.n;
-    try testing.expect(a_parked > 0 and a_n >= 600 and hc.arch.dsv41.recs[0].ready);
+    try testing.expect(a_parked > 0 and a_n >= 600 and dsv41_prefix.lives(hc).recs[0].ready);
 
     // Case 1: empty st.n == 0 state (e.g. reserved on seat 1 and cancelled before forward) parks 0 bytes.
     {
@@ -610,7 +608,7 @@ test "dsv41 seats: empty st.n==0 and unpublished or short SSD-only requests park
         }
         try static_bill.admit(slot);
         try testing.expect(arch_sched.restoreTarget(slot, xfm) != null);
-        const r = slot.request.?.as(.dsv41).?;
+        const r = slot.request.?.as(.dsv41, dsv41_model.Request).?;
         try testing.expectEqual(@as(?u8, 1), r.seat);
         try testing.expect(r.state != null and r.state.?.n == 0);
         // Simulate leaving restoreEnd without resetting (or reserveNew on an empty seat before cancel).
@@ -624,7 +622,7 @@ test "dsv41 seats: empty st.n==0 and unpublished or short SSD-only requests park
     _ = try sv.requestToCleanup(prompt_short, 8, false);
     try testing.expect(m.seats[1].req.state == null);
     try testing.expectEqual(@import("../arch/prefix_controller.zig").Turn{}, m.seats[1].turn);
-    try testing.expectEqual(@as(usize, 0), hc.arch.dsv41.recs[1].points.items.len);
+    try testing.expectEqual(@as(usize, 0), dsv41_prefix.lives(hc).recs[1].points.items.len);
     try testing.expectEqual(a_parked, l.of(.parked));
 
     // Case 3: unpublished seated prefill with an orphan prefill point (!live.ready) clears live and parks 0 bytes.
@@ -636,15 +634,15 @@ test "dsv41 seats: empty st.n==0 and unpublished or short SSD-only requests park
             sv.sch.drainCleanupQueue();
         }
         try scheduler.runPrefill(&sv.sch, slot);
-        try testing.expectEqual(@as(?u8, 1), slot.request.?.as(.dsv41).?.seat);
-        try testing.expect(!hc.arch.dsv41.recs[1].ready);
+        try testing.expectEqual(@as(?u8, 1), slot.request.?.as(.dsv41, dsv41_model.Request).?.seat);
+        try testing.expect(!dsv41_prefix.lives(hc).recs[1].ready);
         // Mark finished without commit/publishLive (as on pad-only / skipped commit / latched error): parkState must
         // drop the unpublished state and clear any orphan prefill points.
         slot.finished = true;
     }
     try testing.expect(m.seats[1].req.state == null);
     try testing.expectEqual(@import("../arch/prefix_controller.zig").Turn{}, m.seats[1].turn);
-    try testing.expectEqual(@as(usize, 0), hc.arch.dsv41.recs[1].points.items.len);
+    try testing.expectEqual(@as(usize, 0), dsv41_prefix.lives(hc).recs[1].points.items.len);
     try testing.expectEqual(a_parked, l.of(.parked));
 
     // Next conversation C takes empty seat 1 instead of evicting healthy seat 0.
@@ -667,7 +665,7 @@ test "dsv41 ledger: restoreEnd resets a taken deep seat on lookup miss and trims
     defer _ = ld.close();
     const l = ld.config.static_ledger orelse return error.TestUnexpectedResult;
     const xfm = arch_handle.trunk(ld.h);
-    const m = xfm.arch_state.dsv41.model.?;
+    const m = dsv41_state.modelOf(xfm).?;
     try testing.expect(m.serves_rows and m.seats.len > 0);
     const orig_budget = l.budget();
     defer l.setBudget(orig_budget);
@@ -701,7 +699,7 @@ test "dsv41 ledger: restoreEnd resets a taken deep seat on lookup miss and trims
     const deep_pos = seat0.req.position();
     try testing.expect(deep_pos >= prompt_a.len);
     const parked_before = l.of(.parked);
-    const parked_other = parked_before -| (deep_bytes + @as(u64, hc.arch.dsv41.recs[0].tokens.len) * @sizeOf(u32));
+    const parked_other = parked_before -| (deep_bytes + @as(u64, dsv41_prefix.lives(hc).recs[0].tokens.len) * @sizeOf(u32));
 
     // (a) Short unrelated Request B takes deep Seat 0 and lookup misses/fails leaving `slot.cache.step == 0`
     // without calling `rec.reset()`: restoreEnd must reset stale deep state before syncParked, and pre-forward
@@ -727,7 +725,7 @@ test "dsv41 ledger: restoreEnd resets a taken deep seat on lookup miss and trims
         arch_sched.restoreEnd(slot_b, xfm);
 
         try testing.expectEqual(@as(usize, 0), slot_b.cache.step);
-        const req_b = slot_b.request.?.as(.dsv41).?;
+        const req_b = slot_b.request.?.as(.dsv41, dsv41_model.Request).?;
         const taken_seat = req_b.seat orelse return error.TestUnexpectedResult;
         const held_b: u64 = if (req_b.state) |*st| dsv41_store.heldBytes(st) else 0;
         errdefer std.debug.print("dsv41 restoreEnd miss: n={d} held={d} bill={d} deep={d} parked={d} other={d}\n", .{ req_b.position(), held_b, b_bill, deep_bytes, l.of(.parked), parked_other });
@@ -748,8 +746,7 @@ test "dsv41 ledger: restoreEnd resets a taken deep seat on lookup miss and trims
     // (b) Shorter-rollback trim pin: park a deep seat (~652 tokens, 16384-row reserve) carrying a live rollback
     // point at ~604 tokens, then roll back in place for short Request C; restoreEnd must trim oversized Rows to C's bill.
     {
-        const dsv41_prefix = @import("dsv41_prefix.zig");
-        dsv41_sched.releaseParked(sv.entry, .{});
+        dsv41_sched.releaseParked(arch_sched.loadedView(sv.entry), .{});
         static_bill.syncParked(sv.entry);
         var turn1_buf: [600]u32 = undefined;
         for (&turn1_buf, 0..) |*t, i| t.* = ids[i % ids.len];
@@ -777,7 +774,7 @@ test "dsv41 ledger: restoreEnd resets a taken deep seat on lookup miss and trims
             // Capture a real live rollback point at `point1`, extend to 100 tokens with a 16384-row reserve, and publish.
             var cp = try dsv41_prefix.capture(a, m, point1);
             defer cp.deinit(a);
-            try hc.arch.dsv41.recs[seat_b].keep(a, m, &cp, null);
+            try dsv41_prefix.lives(hc).recs[seat_b].keep(a, m, &cp, null);
             try dsv41_model.reserveFor(m, 16384);
             _ = mlx.mlx_array_free(try dsv41_model.extend(m, &extra_buf, .last));
             _ = try dsv41_prefix.publishLiveDsv41(hc, m, turn2_prompt.items, false, .{}, .dense);
@@ -807,11 +804,11 @@ test "dsv41 ledger: restoreEnd resets a taken deep seat on lookup miss and trims
         const turn = arch_handle.turnFor(ld.h, &ld.config);
         defer turn.end();
         const target = arch_sched.restoreTarget(slot_c, xfm) orelse return error.TestUnexpectedResult;
-        const lookup = try hc.lookupImpl(&slot_c.cache, &slot_c.moe_seq_offset, target.rec, xfm.s, slot_c.full_prompt, slot_c.has_tools, slot_c.vision_key, slot_c.media_start, slot_c.media_chain, null, null, @intFromPtr(slot_c), false, &.{}, .whole);
+        const lookup = try hc.lookupImpl(&slot_c.cache, &slot_c.moe_seq_offset, target.rec, xfm.s, slot_c.full_prompt, slot_c.has_tools, slot_c.vision_key, slot_c.media_start, slot_c.media_chain,  null, @intFromPtr(slot_c), false, &.{}, .whole);
         arch_sched.restoreEnd(slot_c, xfm);
 
         try testing.expectEqual(point1, lookup.matched);
-        const req_c = slot_c.request.?.as(.dsv41).?;
+        const req_c = slot_c.request.?.as(.dsv41, dsv41_model.Request).?;
         const held_c: u64 = if (req_c.state) |*st| dsv41_store.heldBytes(st) else 0;
         errdefer std.debug.print("dsv41 restoreEnd rollback: n={d} held={d} deep={d} bill={d}\n", .{ req_c.position(), held_c, deep_rollback_bytes, c_bill });
         try testing.expectEqual(point1, req_c.position());
@@ -833,7 +830,7 @@ test "dsv41 ledger: a one-row Cooler load bills its parked state at heldBytes (p
     try ld.openLight(dsv41_contract, dir, true);
     defer _ = ld.close();
     const l = ld.config.static_ledger orelse return error.TestUnexpectedResult;
-    const m = arch_handle.trunk(ld.h).arch_state.dsv41.model.?;
+    const m = dsv41_state.modelOf(arch_handle.trunk(ld.h)).?;
     const rows_was = m.serves_rows;
     m.serves_rows = false;
     defer m.serves_rows = rows_was;
@@ -852,7 +849,7 @@ test "dsv41 ledger: a one-row Cooler load bills its parked state at heldBytes (p
     mlx.engine.close();
 
     const pool_delta = gpu_mem.engineHeld().pool -| model_static_pool;
-    const billed = dsv41_thought_point.dsv41ModelStateBytes(sv.entry);
+    const billed = dsv41_thought_point.dsv41ModelStateBytes(arch_sched.loadedView(sv.entry));
     errdefer std.debug.print("dsv41 one-row ledger: billed={d} pool_delta={d}\n", .{ billed, pool_delta });
     try testing.expect(pool_delta > 0);
     try testing.expect(billed >= pool_delta);
@@ -873,7 +870,7 @@ test "dsv41 ledger: restoreEnd shrinks shorter live in-place rollbacks and drops
     defer _ = ld.close();
     const l = ld.config.static_ledger orelse return error.TestUnexpectedResult;
     const xfm = arch_handle.trunk(ld.h);
-    const m = xfm.arch_state.dsv41.model.?;
+    const m = dsv41_state.modelOf(xfm).?;
     try testing.expect(m.serves_rows and m.seats.len > 0);
     const orig_seats = m.seats;
     m.seats = orig_seats[0..1];
@@ -912,8 +909,8 @@ test "dsv41 ledger: restoreEnd shrinks shorter live in-place rollbacks and drops
         }
         try static_bill.admit(slot_b);
         const target = arch_sched.restoreTarget(slot_b, xfm) orelse return error.TestUnexpectedResult;
-        const r_b = slot_b.request.?.as(.dsv41).?;
-        const res = try hc.lookupImpl(&slot_b.cache, &slot_b.moe_seq_offset, target.rec, xfm.s, slot_b.full_prompt, slot_b.has_tools, 0, null, &.{}, null, null, @intFromPtr(slot_b), false, &.{}, .whole);
+        const r_b = slot_b.request.?.as(.dsv41, dsv41_model.Request).?;
+        const res = try hc.lookupImpl(&slot_b.cache, &slot_b.moe_seq_offset, target.rec, xfm.s, slot_b.full_prompt, slot_b.has_tools, 0, null, &.{},  null, @intFromPtr(slot_b), false, &.{}, .whole);
         try testing.expect(res.matched > 0 and slot_b.cache.step == res.matched);
         arch_sched.restoreEnd(slot_b, xfm);
         try testing.expect(slot_b.cache.step > 0);
@@ -930,7 +927,7 @@ test "dsv41 ledger: restoreEnd shrinks shorter live in-place rollbacks and drops
 
     // Part 2: Fault restoreEnd's shrink on an oversized parked reserve; restoreEnd must clear the MLX latch, clear live,
     // reset the unshrinkable state, and zero slot.cache.step and slot.moe_seq_offset for cold fallback.
-    dsv41_sched.releaseParked(sv.entry, .{});
+    dsv41_sched.releaseParked(arch_sched.loadedView(sv.entry), .{});
     static_bill.syncParked(sv.entry);
     _ = try sv.requestToCleanup(prompt_a, 8, false);
     {
@@ -942,8 +939,8 @@ test "dsv41 ledger: restoreEnd shrinks shorter live in-place rollbacks and drops
         }
         try static_bill.admit(slot_c);
         const target = arch_sched.restoreTarget(slot_c, xfm) orelse return error.TestUnexpectedResult;
-        const r_c = slot_c.request.?.as(.dsv41).?;
-        const res = try hc.lookupImpl(&slot_c.cache, &slot_c.moe_seq_offset, target.rec, xfm.s, slot_c.full_prompt, slot_c.has_tools, 0, null, &.{}, null, null, @intFromPtr(slot_c), false, &.{}, .whole);
+        const r_c = slot_c.request.?.as(.dsv41, dsv41_model.Request).?;
+        const res = try hc.lookupImpl(&slot_c.cache, &slot_c.moe_seq_offset, target.rec, xfm.s, slot_c.full_prompt, slot_c.has_tools, 0, null, &.{},  null, @intFromPtr(slot_c), false, &.{}, .whole);
         try testing.expect(res.matched > 0 and slot_c.cache.step == res.matched and slot_c.moe_seq_offset == res.matched);
 
         mlx.fault.arm(1);
@@ -955,7 +952,7 @@ test "dsv41 ledger: restoreEnd shrinks shorter live in-place rollbacks and drops
         try testing.expect(r_c.state == null);
         try testing.expectEqual(@as(usize, 0), slot_c.cache.step);
         try testing.expectEqual(@as(usize, 0), slot_c.moe_seq_offset);
-        try testing.expectEqual(@as(usize, 0), hc.arch.dsv41.recs[0].tokens.len);
+        try testing.expectEqual(@as(usize, 0), dsv41_prefix.lives(hc).recs[0].tokens.len);
         try testing.expectEqual(@as(u64, 0), l.of(.parked));
     }
 }
@@ -973,7 +970,7 @@ test "dsv41 parkState syncs before trimming so an in-flight async buffer is evic
     try ld.openLight(dsv41_contract, dir, true);
     defer _ = ld.close();
     const xfm = arch_handle.trunk(ld.h);
-    const m = xfm.arch_state.dsv41.model.?;
+    const m = dsv41_state.modelOf(xfm).?;
     try testing.expect(m.serves_rows and m.seats.len > 0);
     const orig_seats = m.seats;
     m.seats = orig_seats[0..1];
@@ -991,7 +988,7 @@ test "dsv41 parkState syncs before trimming so an in-flight async buffer is evic
         sv.sch.drainCleanupQueue();
     }
     try scheduler.runPrefill(&sv.sch, slot);
-    const r = slot.request.?.as(.dsv41).?;
+    const r = slot.request.?.as(.dsv41, dsv41_model.Request).?;
     try testing.expect(r.seat != null and r.state != null);
     // Unpublished slot: parkState takes the !reusable discard branch.
     slot.finished = true;
@@ -1012,7 +1009,8 @@ test "dsv41 parkState syncs before trimming so an in-flight async buffer is evic
         try mlx.check(mlx.mlx_async_eval(v));
     }
 
-    dsv41_sched.parkState(slot);
+    var slot_view = arch_sched.slotView(slot, 0);
+    dsv41_sched.parkState(&slot_view);
     try testing.expect(!mlx.errorPending());
     try testing.expectEqual(@as(u64, 0), mlx.engine.poolFree());
 }
@@ -1030,7 +1028,7 @@ test "dsv41 restoreEnd single-row: cold miss and unshrinkable cold fallback clea
     try ld.openLight(dsv41_contract, dir, true);
     defer _ = ld.close();
     const xfm = arch_handle.trunk(ld.h);
-    const m = xfm.arch_state.dsv41.model.?;
+    const m = dsv41_state.modelOf(xfm).?;
     const serves_was = m.serves_rows;
     m.serves_rows = false;
     defer {
@@ -1058,7 +1056,7 @@ test "dsv41 restoreEnd single-row: cold miss and unshrinkable cold fallback clea
     // Part 1: single-row cold miss (`slot.cache.step == 0`) must clear `recs[0]` and its points.
     _ = try sv.requestToCleanup(prompt_a, 8, false);
     try testing.expect(prefix_arch.liveRecord(&hc.arch, 0).?.ready);
-    try testing.expect(hc.arch.dsv41.recs[0].points.items.len > 0);
+    try testing.expect(dsv41_prefix.lives(hc).recs[0].points.items.len > 0);
     {
         const slot_m = try sv.sch.submit(.{ .model = sv.entry, .prompt_ids = prompt_miss, .sampling = .{ .temperature = 0 }, .eos_token_ids = &.{}, .max_tokens = 4 });
         _ = sv.sch.pending.orderedRemove(0);
@@ -1068,18 +1066,18 @@ test "dsv41 restoreEnd single-row: cold miss and unshrinkable cold fallback clea
         }
         try static_bill.admit(slot_m);
         const target = arch_sched.restoreTarget(slot_m, xfm) orelse return error.TestUnexpectedResult;
-        const res = try hc.lookupImpl(&slot_m.cache, &slot_m.moe_seq_offset, target.rec, xfm.s, slot_m.full_prompt, slot_m.has_tools, 0, null, &.{}, null, null, @intFromPtr(slot_m), false, &.{}, .whole);
+        const res = try hc.lookupImpl(&slot_m.cache, &slot_m.moe_seq_offset, target.rec, xfm.s, slot_m.full_prompt, slot_m.has_tools, 0, null, &.{},  null, @intFromPtr(slot_m), false, &.{}, .whole);
         try testing.expectEqual(@as(usize, 0), res.matched);
         try testing.expectEqual(@as(usize, 0), slot_m.cache.step);
         arch_sched.restoreEnd(slot_m, xfm);
         try testing.expect(!prefix_arch.liveRecord(&hc.arch, 0).?.ready);
-        try testing.expectEqual(@as(usize, 0), hc.arch.dsv41.recs[0].points.items.len);
+        try testing.expectEqual(@as(usize, 0), dsv41_prefix.lives(hc).recs[0].points.items.len);
     }
 
     // Part 2: single-row unshrinkable cold fallback must clear `recs[0]` and its points right after `restoreEnd`.
     _ = try sv.requestToCleanup(prompt_a, 8, false);
     try testing.expect(prefix_arch.liveRecord(&hc.arch, 0).?.ready);
-    try testing.expect(hc.arch.dsv41.recs[0].points.items.len > 0);
+    try testing.expect(dsv41_prefix.lives(hc).recs[0].points.items.len > 0);
     {
         const slot_c = try sv.sch.submit(.{ .model = sv.entry, .prompt_ids = prompt_b, .sampling = .{ .temperature = 0 }, .eos_token_ids = &.{}, .max_tokens = 4 });
         _ = sv.sch.pending.orderedRemove(0);
@@ -1089,7 +1087,7 @@ test "dsv41 restoreEnd single-row: cold miss and unshrinkable cold fallback clea
         }
         try static_bill.admit(slot_c);
         const target = arch_sched.restoreTarget(slot_c, xfm) orelse return error.TestUnexpectedResult;
-        const res = try hc.lookupImpl(&slot_c.cache, &slot_c.moe_seq_offset, target.rec, xfm.s, slot_c.full_prompt, slot_c.has_tools, 0, null, &.{}, null, null, @intFromPtr(slot_c), false, &.{}, .whole);
+        const res = try hc.lookupImpl(&slot_c.cache, &slot_c.moe_seq_offset, target.rec, xfm.s, slot_c.full_prompt, slot_c.has_tools, 0, null, &.{},  null, @intFromPtr(slot_c), false, &.{}, .whole);
         try testing.expect(res.matched > 0 and slot_c.cache.step == res.matched);
 
         mlx.fault.arm(1);
@@ -1101,7 +1099,7 @@ test "dsv41 restoreEnd single-row: cold miss and unshrinkable cold fallback clea
         try testing.expectEqual(@as(usize, 0), slot_c.cache.step);
         try testing.expectEqual(@as(usize, 0), slot_c.moe_seq_offset);
         try testing.expect(!prefix_arch.liveRecord(&hc.arch, 0).?.ready);
-        try testing.expectEqual(@as(usize, 0), hc.arch.dsv41.recs[0].points.items.len);
+        try testing.expectEqual(@as(usize, 0), dsv41_prefix.lives(hc).recs[0].points.items.len);
     }
 }
 
@@ -1118,7 +1116,7 @@ test "dsv41 restoreEnd single-row: held > bill fallback reads dec_state even whe
     try ld.openLight(dsv41_contract, dir, true);
     defer _ = ld.close();
     const xfm = arch_handle.trunk(ld.h);
-    const m = xfm.arch_state.dsv41.model.?;
+    const m = dsv41_state.modelOf(xfm).?;
     const serves_was = m.serves_rows;
     m.serves_rows = false;
     defer {
@@ -1162,7 +1160,7 @@ test "dsv41 restoreEnd single-row: held > bill fallback reads dec_state even whe
     mlx.fault.disarm();
     try testing.expect(fired_target);
     try testing.expect(!mlx.errorPending());
-    const res = try hc.lookupImpl(&slot_c.cache, &slot_c.moe_seq_offset, target.rec, xfm.s, slot_c.full_prompt, slot_c.has_tools, 0, null, &.{}, null, null, @intFromPtr(slot_c), false, &.{}, .whole);
+    const res = try hc.lookupImpl(&slot_c.cache, &slot_c.moe_seq_offset, target.rec, xfm.s, slot_c.full_prompt, slot_c.has_tools, 0, null, &.{},  null, @intFromPtr(slot_c), false, &.{}, .whole);
     try testing.expect(res.matched > 0 and slot_c.cache.step == res.matched);
 
     const held_before = dsv41_store.heldBytes(&m.dec_state.?);
@@ -1183,5 +1181,416 @@ test "dsv41 restoreEnd single-row: held > bill fallback reads dec_state even whe
     try testing.expectEqual(@as(usize, 0), slot_c.moe_seq_offset);
     try testing.expect(m.dec_state == null);
     try testing.expect(!prefix_arch.liveRecord(&hc.arch, 0).?.ready);
-    try testing.expectEqual(@as(usize, 0), hc.arch.dsv41.recs[0].points.items.len);
+    try testing.expectEqual(@as(usize, 0), dsv41_prefix.lives(hc).recs[0].points.items.len);
+}
+
+fn dsv41CullScaffold(sch: *@import("../scheduler.zig").Scheduler, model: *@import("../model_registry.zig").LoadedModel, xfm: *@import("../trunk.zig").Trunk, slot: *@import("../scheduler.zig").Slot) void {
+    sch.io = testing.io;
+    sch.allocator = testing.allocator;
+    sch.queue_mu = .init;
+    sch.metrics = null;
+    sch.live_session_count = 0;
+    sch.decoding = .empty;
+    model.id = "org/dsv41-cull";
+    model.prefix_cache = null;
+    model.handle = arch_handle.fixtureHandle(xfm);
+    model.config = null;
+    slot.model = model;
+    slot.cache = .{ .entries = &.{}, .step = 0, .allocator = testing.allocator, .config = .dense };
+    slot.ssm_entries = null;
+    slot.ring_cps = .{};
+    slot.restored_entry = 0;
+    slot.restored_disk = null;
+    slot.full_prompt = &.{};
+    slot.prompt_tokens = 4;
+    slot.completion_tokens = 0;
+    slot.cached_tokens = 0;
+    slot.request_id = 0;
+    slot.max_tokens = 8;
+    slot.legacy_gen = null;
+    slot.request = null;
+    slot.finished = false;
+    slot.error_code = null;
+    slot.cancelled = .init(false);
+    slot.prefix_committed = false;
+    slot.state_released = false;
+}
+
+test "a fired thinking bound keeps a DSpark slot in DSpark ticks, unless the close left it disabled" {
+    const decode_constraints = @import("../text/decode_constraints.zig");
+    const sched_policy = @import("../sched_policy.zig");
+    const scheduler_mod = @import("../scheduler.zig");
+    var forced = [_]u32{7};
+    var tb = decode_constraints.ThinkBound{ .budget = 4, .opener_id = null, .closer_id = 7, .forced = &forced, .in_think = true, .fired = true };
+    var gen: Generator = undefined;
+    gen.sampling = .{ .think_bound = &tb };
+    gen.think_closed_by_loop = false;
+    gen.mtp = null;
+    gen.drafter_on = true;
+    // What commitThoughtClose leaves behind after `drafterResumeAfterForced` drained the commit.
+    gen.spec_disabled_runtime = false;
+    gen.spec_disable_reason = .none;
+    try testing.expect(!scheduler_mod.thinkBoundForcesPlain(&gen));
+    try testing.expectEqual(sched_policy.SpecParadigm.parallel_block, sched_policy.specParadigm(true, gen.mtp != null, gen.drafter_on));
+    // A refused resume (a grammar, `--max-mtp-ctx`) disables the slot at the close: plain.
+    gen.spec_disabled_runtime = true;
+    gen.spec_disable_reason = .think_bound;
+    try testing.expect(scheduler_mod.thinkBoundForcesPlain(&gen));
+}
+
+test "a cancelled DeepSeek slot commits when it is culled and not again at the cleanup drain" {
+    const scheduler_mod = @import("../scheduler.zig");
+    const model_registry_mod = @import("../model_registry.zig");
+    const prefix_arch = @import("../arch/prefix.zig");
+    const testTrunk = @import("../test_support.zig").testTrunk;
+    const Hook = struct {
+        var commits: usize = 0;
+        fn commit(_: *scheduler_mod.Scheduler, _: *scheduler_mod.Slot) void {
+            commits += 1;
+        }
+    };
+    if (comptime !prefix_arch.has("dsv41")) return error.SkipZigTest;
+    var sch = scheduler_mod.Scheduler.initForTest(std.testing.io, std.testing.allocator);
+    sch.current_model = null;
+    var model: model_registry_mod.LoadedModel = undefined;
+    var xfm = testTrunk("deepseek_v41");
+    dsv41_state.of(&xfm).model = @ptrFromInt(@alignOf(dsv41_model.Model));
+    var slot = scheduler_mod.Slot.initForTest(std.testing.io, std.testing.allocator, &model);
+    slot.bindCtxForTest();
+    dsv41CullScaffold(&sch, &model, &xfm, &slot);
+    defer sch.decoding.deinit(testing.allocator);
+    try sch.decoding.append(testing.allocator, &slot);
+    Hook.commits = 0;
+    slot.cancelled.store(true, .release);
+
+    scheduler_mod.cullDecodingWith(&sch, Hook.commit);
+    try testing.expectEqual(@as(usize, 0), sch.decoding.items.len);
+    try testing.expectEqual(@as(usize, 1), Hook.commits);
+    scheduler_mod.commitCancelledAtCleanup(&sch, &slot, Hook.commit);
+    try testing.expectEqual(@as(usize, 1), Hook.commits);
+}
+
+test "a finished DeepSeek slot is not committed again by the cull" {
+    const scheduler_mod = @import("../scheduler.zig");
+    const model_registry_mod = @import("../model_registry.zig");
+    const prefix_arch = @import("../arch/prefix.zig");
+    const testTrunk = @import("../test_support.zig").testTrunk;
+    const Hook = struct {
+        var commits: usize = 0;
+        fn commit(_: *scheduler_mod.Scheduler, _: *scheduler_mod.Slot) void {
+            commits += 1;
+        }
+    };
+    if (comptime !prefix_arch.has("dsv41")) return error.SkipZigTest;
+    var sch = scheduler_mod.Scheduler.initForTest(std.testing.io, std.testing.allocator);
+    sch.current_model = null;
+    var model: model_registry_mod.LoadedModel = undefined;
+    var xfm = testTrunk("deepseek_v41");
+    dsv41_state.of(&xfm).model = @ptrFromInt(@alignOf(dsv41_model.Model));
+    var slot = scheduler_mod.Slot.initForTest(std.testing.io, std.testing.allocator, &model);
+    slot.bindCtxForTest();
+    dsv41CullScaffold(&sch, &model, &xfm, &slot);
+    defer sch.decoding.deinit(testing.allocator);
+    try sch.decoding.append(testing.allocator, &slot);
+    Hook.commits = 0;
+    slot.finished = true;
+    slot.cancelled.store(true, .release);
+    scheduler_mod.cullDecodingWith(&sch, Hook.commit);
+    try testing.expectEqual(@as(usize, 0), Hook.commits);
+}
+
+test "a DeepSeek slot's state bytes hold the model's rows and windows and the live points, and with no request on it they stay in the live KV bill (DSV41_TINY)" {
+    const scheduler_mod = @import("../scheduler.zig");
+    const model_registry_mod = @import("../model_registry.zig");
+    const prefix_arch = @import("../arch/prefix.zig");
+    const prefix_cache_mod = @import("../prefix_cache.zig");
+    const dsv41_model_test = @import("dsv41_model_test.zig");
+    const dsv41_store = @import("dsv41_store.zig");
+    const testTrunk = @import("../test_support.zig").testTrunk;
+    if (comptime !prefix_arch.has("dsv41")) return error.SkipZigTest;
+    try mlx.requireGpu();
+    const a = testing.allocator;
+    const dir = try dsv41_model_test.fixtureDir();
+    var fx = try dsv41_model_test.loadFixture(dir, "fixture_noqat.safetensors");
+    defer fx.deinit();
+    var sc = @import("dsv41_scope.zig").Scope.plain(a, mlx.gpuStream());
+    defer sc.deinit();
+    const ids = try dsv41_model_test.tokens(&sc, &fx);
+    defer a.free(ids);
+    const m = try dsv41_model_test.tinyModel(dir, .{ .act = .bfloat16, .dspark = true }, mlx.gpuStream());
+    defer m.deinit();
+    _ = mlx.mlx_array_free(try dsv41_model.extend(m, ids[0..40], .last));
+
+    var xfm = testTrunk("deepseek_v41");
+    dsv41_state.of(&xfm).model = m;
+    var model: model_registry_mod.LoadedModel = undefined;
+    model.config = &xfm.config;
+    model.prefix_cache = prefix_cache_mod.HotPrefixCache.init(a, 2);
+    defer model.prefix_cache.?.deinit();
+    model.handle = arch_handle.fixtureHandle(&xfm);
+    const hc = &model.prefix_cache.?;
+    var cp = try dsv41_prefix.capture(a, m, 40);
+    defer cp.deinit(a);
+    try dsv41_prefix.liveOf(hc).keep(a, m, &cp, null);
+    var slot = scheduler_mod.Slot.initForTest(std.testing.io, std.testing.allocator, &model);
+    slot.bindCtxForTest();
+    slot.model = &model;
+    slot.cache = .{ .entries = &.{}, .step = 0, .allocator = a, .config = .dense };
+    slot.ssm_entries = null;
+    slot.ring_cps = .{};
+    slot.request = null;
+    slot.legacy_gen = null;
+
+    const held_state = dsv41_store.heldBytes(&m.dec_state.?);
+    const live_ids = @as(u64, dsv41_prefix.liveOf(hc).tokens.len) * @sizeOf(u32);
+    try testing.expect(held_state > 0);
+    try testing.expect(dsv41_prefix.liveOf(hc).bytes() > 0);
+    try testing.expectEqual(held_state + live_ids, scheduler_mod.slotStateBytes(&slot));
+
+    var sch = scheduler_mod.Scheduler.initForTest(std.testing.io, std.testing.allocator);
+    sch.allocator = a;
+    sch.io = testing.io;
+    sch.queue_mu = .init;
+    sch.metrics = null;
+    sch.live_session_count = 0;
+    sch.decoding = .empty;
+    sch.resident_live_kv_bytes = .init(0);
+    sch.current_model = &model;
+    scheduler_mod.cullDecodingWith(&sch, struct {
+        fn commit(_: *scheduler_mod.Scheduler, _: *scheduler_mod.Slot) void {}
+    }.commit);
+    try testing.expectEqual(held_state + live_ids, sch.resident_live_kv_bytes.load(.monotonic));
+}
+
+test "a DeepSeek slot with no DSpark round ticks alone or joins as plain, and two drafting slots of the same model join for grouped DSpark" {
+    const sched_policy = @import("../sched_policy.zig");
+    const model_registry = @import("../model_registry.zig");
+    const scheduler_mod = @import("../scheduler.zig");
+    const testTrunk = @import("../test_support.zig").testTrunk;
+    var xfm = testTrunk("deepseek_v41");
+    var lm: model_registry.LoadedModel = undefined;
+    var other: model_registry.LoadedModel = undefined;
+    var slots = [_]scheduler_mod.Slot{
+        arch_sched.testSlot(&xfm, &lm, .{ .model_type = "deepseek_v41" }),
+        arch_sched.testSlot(&xfm, &lm, .{ .model_type = "deepseek_v41" }),
+        arch_sched.testSlot(&xfm, &lm, .{ .model_type = "deepseek_v41" }),
+        arch_sched.testSlot(&xfm, &other, .{ .model_type = "deepseek_v41" }),
+    };
+    try testing.expectEqual(arch_sched.TickClass.none, arch_sched.tickClass(&slots[0]));
+    try testing.expectEqual(sched_policy.TickBucket.serial, sched_policy.bucketOf(.spec_active, .none, .{}));
+    try testing.expectEqual(sched_policy.TickBucket.batch, sched_policy.bucketOf(.ok, .none, .{}));
+    try testing.expect(!arch_sched.rowsInCompany(&slots[0], &.{&slots[0]}, &.{}));
+    try testing.expect(!arch_sched.rowsInCompany(&slots[0], &.{&slots[0]}, &.{&slots[3]}));
+    try testing.expect(arch_sched.rowsInCompany(&slots[0], &.{&slots[0]}, &.{&slots[1]}));
+    try testing.expectEqual(@as(usize, 6), dsv41_sched.groupBudget(5, 16, 2, 2));
+    try testing.expectEqual(@as(usize, 4), dsv41_sched.groupBudget(5, 16, 4, 4));
+    try testing.expectEqual(@as(usize, 2), dsv41_sched.groupBudget(5, 16, 8, 8));
+    try testing.expectEqual(@as(usize, 5), dsv41_sched.groupBudget(5, 16, 4, 3));
+}
+
+test "streamed DeepSeek coolerRowsLine reports single-request streamed line" {
+    const model_mod = @import("../model.zig");
+    const dsv41_config = @import("dsv41_config.zig");
+    var cfg = model_mod.ModelConfig{ .model_type = "deepseek_v41", .expert_streaming = true };
+    cfg.setOwnConfig(try dsv41_config.releaseStqForTest());
+    var line_buf: [256]u8 = undefined;
+    cfg.expert_cache_slots = 113;
+    cfg.max_concurrent = 1;
+    try testing.expectEqualStrings(
+        "[cooler] one forward carries one row: single-request streamed load (--max-concurrent 1)",
+        arch_sched.coolerRowsLine(&line_buf, &cfg).?,
+    );
+    cfg.max_concurrent = 4;
+    try testing.expect(std.mem.startsWith(u8, arch_sched.coolerRowsLine(&line_buf, &cfg).?, "[cooler] one forward carries 6 rows"));
+    cfg.expert_resident = true;
+    cfg.max_concurrent = 1;
+    try testing.expect(std.mem.indexOf(u8, arch_sched.coolerRowsLine(&line_buf, &cfg).?, "single-request streamed load") == null);
+}
+
+test "dsv41 cleanupSlot parks exclusive request state before billing static ledger .parked" {
+    const ledger = @import("../billing/ledger.zig");
+    const store = @import("dsv41_store.zig");
+    const model_mod = @import("../model.zig");
+    const model_registry = @import("../model_registry.zig");
+    const scheduler = @import("../scheduler.zig");
+    const testTrunk = @import("../test_support.zig").testTrunk;
+    const s = mlx.engine.stream();
+    defer _ = mlx.mlx_stream_free(s);
+
+    const m = try testing.allocator.create(dsv41_model.Model);
+    m.* = .{
+        .gpa = testing.allocator,
+        .s = s,
+        .cfg = .{ .layers = 1, .window = 4, .head_dim = 4 },
+        .serves_rows = false,
+        .act = .float32,
+        .qat_on = false,
+        .embed = .{ .w = mlx.mlx_array_new() },
+        .head = .{ .w = mlx.mlx_array_new() },
+        .norm = mlx.mlx_array_new(),
+        .layers = &.{},
+        .rope_plain = .{ .freqs = mlx.mlx_array_new() },
+        .rope_yarn = .{ .freqs = mlx.mlx_array_new() },
+    };
+    defer m.deinit();
+
+    var l: ledger.Ledger = .{};
+    l.setBudget(1 << 20);
+    try l.reserve(.state, 4096, null);
+
+    var cfg = model_mod.ModelConfig{ .model_type = "deepseek_v41", .static_ledger = &l };
+    var xfm = testTrunk("deepseek_v41");
+    xfm.config = cfg;
+    xfm.s = s;
+    xfm.arch = .dsv41;
+    dsv41_state.of(&xfm).model = m;
+    defer dsv41_state.of(&xfm).model = null;
+
+    var lm: model_registry.LoadedModel = undefined;
+    lm.config = &cfg;
+    lm.handle = arch_handle.handleOf(&xfm);
+    lm.prefix_cache = null;
+    lm.reserved_tokens = std.atomic.Value(u64).init(0);
+
+    var sch = scheduler.submitTestScheduler(testing.allocator, 4);
+    var slot = scheduler.Slot.initForTest(testing.io, testing.allocator, &lm);
+    slot.bindCtxForTest();
+    slot.ledger = .{ .reach = 4096 };
+    slot.request = try arch_sched.NativeRequest.create(.dsv41, testing.allocator, dsv41_model.Request{ .model = m });
+    defer slot.request.?.deinit();
+
+    const layers = try testing.allocator.alloc(store.LState, 1);
+    layers[0] = .{ .win = try store.Ring.init(4, 4, .float32, s) };
+    slot.request.?.as(.dsv41, dsv41_model.Request).?.state = .{ .gpa = testing.allocator, .n = 2, .layers = layers };
+
+    const want_bytes = slot.request.?.residentBytes();
+    try testing.expect(want_bytes > 0);
+    try testing.expectEqual(@as(u64, 0), l.of(.parked));
+
+    scheduler.cleanupSlot(&sch, &slot);
+    try testing.expect(slot.request.?.as(.dsv41, dsv41_model.Request).?.state == null);
+    try testing.expect(m.dec_state != null);
+    try testing.expectEqual(@as(u64, 0), l.of(.state));
+    try testing.expectEqual(want_bytes, l.of(.parked));
+}
+
+test "dsv41 single-row active donor: cedeFromDonor never wipes live state or double-counts .parked while ceding idle headroom" {
+    const store = @import("dsv41_store.zig");
+    const ledger_mod = @import("../billing/ledger.zig");
+    const model_mod = @import("../model.zig");
+    const model_registry = @import("../model_registry.zig");
+    const scheduler = @import("../scheduler.zig");
+    const thought_point = @import("dsv41_thought_point.zig");
+    const testTrunk = @import("../test_support.zig").testTrunk;
+    const s = mlx.engine.stream();
+    defer _ = mlx.mlx_stream_free(s);
+
+    const m = try testing.allocator.create(dsv41_model.Model);
+    m.* = .{
+        .gpa = testing.allocator,
+        .s = s,
+        .cfg = .{ .layers = 1, .window = 4 },
+        .serves_rows = false,
+        .act = .float32,
+        .qat_on = false,
+        .embed = .{ .w = mlx.mlx_array_new() },
+        .head = .{ .w = mlx.mlx_array_new() },
+        .norm = mlx.mlx_array_new(),
+        .layers = &.{},
+        .rope_plain = .{ .freqs = mlx.mlx_array_new() },
+        .rope_yarn = .{ .freqs = mlx.mlx_array_new() },
+    };
+    defer m.deinit();
+
+    const layers = try testing.allocator.alloc(store.LState, 1);
+    var comp: store.Rows = .{ .width = 16, .dtype = .float32 };
+    try comp.bind(32, s);
+    comp.used = 16;
+    layers[0] = .{ .win = try store.Ring.init(4, 4, .float32, s), .comp = comp };
+    m.dec_state = .{ .gpa = testing.allocator, .n = 16, .reach = 32, .layers = layers };
+
+    var l: ledger_mod.Ledger = .{};
+    defer l.letGo();
+    const terms: ledger_mod.RequestTerms = .{ .per_token = 1, .fixed = 10 };
+    l.terms = terms;
+    l.setBudget(100_000);
+    try l.reserve(.weights, 50_000, null);
+    l.context.store(ledger_mod.contextFor(50_000, terms, 100), .release);
+    l.sealFloor(50_000, 100, 100, 60_000);
+    l.holdWhole(50_000);
+    try l.reserve(.state, 15_000, null);
+
+    var cfg: model_mod.ModelConfig = .{ .model_type = "deepseek_v41", .static_ledger = &l };
+    var xfm = testTrunk("deepseek_v41");
+    xfm.config = cfg;
+    dsv41_state.of(&xfm).model = m;
+    var lm: model_registry.LoadedModel = undefined;
+    lm.id = "dsv41-single";
+    lm.config = &cfg;
+    lm.handle = arch_handle.fixtureHandle(&xfm);
+    lm.prefix_cache = null;
+
+    const live_bytes = thought_point.dsv41ModelStateBytes(arch_sched.loadedView(&lm));
+    try testing.expect(live_bytes > 0);
+    try testing.expectEqual(@as(u64, 0), dsv41_sched.parkedStateBytes(arch_sched.loadedView(&lm)));
+    dsv41_sched.releaseParked(arch_sched.loadedView(&lm), .{});
+    try testing.expect(m.dec_state != null and m.dec_state.?.n == 16);
+
+    const res = static_bill.cedeFromDonor(&lm, 50_000, &.{});
+    try testing.expectEqual(@as(u64, 35_000), res.given);
+    try testing.expect(!res.flushed);
+    try testing.expectEqual(@as(u64, 0), l.of(.parked));
+    try testing.expectEqual(@as(u64, 15_000), l.of(.state));
+    try testing.expectEqual(@as(u64, 65_000), l.budget());
+    try testing.expect(m.dec_state != null and m.dec_state.?.n == 16);
+
+    var slot = scheduler.Slot.initForTest(testing.io, testing.allocator, &lm);
+    slot.ledger = .{ .reach = 15_000 };
+    static_bill.requestEnded(&slot);
+    try testing.expectEqual(@as(u64, 0), l.of(.state));
+    try testing.expectEqual(live_bytes, l.of(.parked));
+    try testing.expectEqual(live_bytes, dsv41_sched.parkedStateBytes(arch_sched.loadedView(&lm)));
+
+    dsv41_sched.releaseParked(arch_sched.loadedView(&lm), .{});
+    try testing.expectEqual(@as(u64, 0), dsv41_sched.parkedStateBytes(arch_sched.loadedView(&lm)));
+}
+
+test "ablation admission reserves extra workspace on the static ledger only for the selected request" {
+    const t = std.testing;
+    const ledger_m = @import("../billing/ledger.zig");
+    const cfg_mod = @import("dsv41_config.zig");
+    const policy = @import("../billing/policy.zig");
+    var l: ledger_m.Ledger = .{};
+    defer l.letGo();
+    l.terms = .{ .per_token = 128 };
+    var cfg = @import("../model.zig").ModelConfig{ .model_type = "deepseek_v41", .static_prefill_chunk = 512, .static_ledger = &l };
+    cfg.setOwnConfig(try cfg_mod.releaseStqForTest());
+    const prev = policy.priceAblation(false);
+    defer policy.setPricingAblation(prev);
+    const plain = static_bill.reservation(&cfg, 512, 64, null);
+    try t.expectEqual(@as(u64, 0), plain.projection);
+    _ = policy.priceAblation(true);
+    const selected = static_bill.reservation(&cfg, 512, 64, null);
+    try t.expect(selected.projection > 0 and selected.projection < std.math.maxInt(u64));
+    try t.expectEqual(plain.state() + selected.projection, selected.state());
+    l.setBudget(selected.state() - 1);
+    try t.expect(static_bill.check(&cfg, 512, 64, null) == .refused);
+    _ = policy.priceAblation(false);
+    try t.expect(static_bill.check(&cfg, 512, 64, null) == .proceed);
+}
+
+test "a tower config without a vision block reserves the pixel-cap image, not a token budget it does not have" {
+    const cfg_mod = @import("dsv41_config.zig");
+    const common = @import("../vision_common.zig");
+    const request_media = @import("../media_types.zig");
+    const arch_media = @import("../arch/media.zig");
+    const chat_mod = @import("../chat.zig");
+    var cfg = arch_media.testConfig("deepseek_v41") orelse return error.SkipZigTest;
+    cfg_mod.ofMut(&cfg).?.vision = null;
+    const vp = request_media.visionPreprocFromConfig(&cfg);
+    try std.testing.expectEqual(.none, vp.mode);
+    const patches: u64 = common.effectivePixelBounds(vp.min_pixels, vp.max_pixels).max / (@as(u64, vp.patch) * vp.patch);
+    const img = [_]chat_mod.ImageData{.{ .pixels = &.{}, .width = 0, .height = 0, .grid_h = 1, .grid_w = @intCast(patches) }};
+    const want = request_media.visionEncodeBill(&cfg, &img, &.{}, @intCast(patches / (vp.merge * vp.merge))).bytes;
+    try std.testing.expectEqual(want, arch_media.largestImageEncodeBytes(&cfg));
 }

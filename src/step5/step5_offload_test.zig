@@ -25,6 +25,7 @@ const step5_forward = @import("step5_forward.zig");
 const step5_offload = @import("step5_offload.zig");
 const step5_prefix = @import("step5_prefix.zig");
 const step5_model = @import("step5_model.zig");
+const step5_state = @import("step5_state.zig");
 const step5_arch = @import("arch.zig");
 const Arr = api.Arr;
 
@@ -703,7 +704,7 @@ test "step5 offload: Two-FD .kvp commit + restore + #640 unaligned prefix trunca
     defer _ = step5_offload.unregisterForModel(m);
     var xfm: trunk.Trunk = undefined;
     xfm.arch_state = .{};
-    xfm.arch_state.step5.model = m;
+    step5_state.of(&xfm).model = m;
     step5_prefix.commitKvOffloadSidecar(&xfm, &xfm.cache, null, 0, &other, 2, full_t, s);
     try testing.expect(other.kvp_live_bytes > 0 and rt.slot_active[0]);
     try addTestDiskEntry(&tier, 1, full_t);
@@ -828,7 +829,7 @@ test "step5 offload: reconfigSeats admits concurrency within N_SLABS headroom an
 
     var xfm: trunk.Trunk = undefined;
     xfm.arch_state = .{};
-    xfm.arch_state.step5.model = &m;
+    step5_state.of(&xfm).model = &m;
 
     xfm.cache = try trunk.KVCache.init(testing.allocator, 0);
     defer xfm.cache.deinit();

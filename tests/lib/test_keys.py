@@ -8,7 +8,7 @@ can read is the same, and a test run then would have run the same code on the sa
       `zig build test-build`); the key hashes the step's test binary
       (its code and data, read as `normalized` reads it), the step's own env, `zig-out/lib/sushi.metallib` and
       `src/tensor/metallib/*.h` when the step uses it (`metallib` in the plan, defaulting to true), and what every
-      step shares: the box (macOS build, chip), lib/mlx's files, tracked runtime test fixtures
+      step shares: the box (macOS build, chip), tracked runtime test fixtures
       (`src/**/fixtures/**`, `src/bento/calib/**`, `tests/fixtures/**`), the environment's SUSHI_/MLX_/fixture
       variables and the contents of every fixture folder SUSHI_FIXTURE_ENVS names
   test_keys.py reuse <prior logs dir> <keys file> <reused log>
@@ -33,7 +33,7 @@ LC_DYLD_INFO, LC_DYLD_INFO_ONLY = 0x22, 0x80000022
 LINKEDIT_DATA = (0x26, 0x29, 0x80000033, 0x80000034)
 # S_ZEROFILL, S_GB_ZEROFILL, S_THREAD_LOCAL_ZEROFILL: no bytes in the file.
 ZEROFILL = (0x1, 0xC, 0x12)
-ENV_PREFIXES = ("SUSHI_", "MLX_", "QWEN", "DSV41", "GLM", "MIMO", "HY4", "STEP5")
+ENV_PREFIXES = ("SUSHI_", "MLX_", "QWEN", "DSV41", "STEP5", "MISTRAL")
 # Per-run paths and the gate's own switches, which no test reads.
 ENV_SKIP = re.compile(r"^(SUSHI_TEST_LOG|SUSHI_TEST_SLOTS|SUSHI_GATE_.*)$")
 
@@ -131,7 +131,6 @@ def shared(repo, tracked_lines=None):
     out = lambda *cmd: subprocess.run(cmd, capture_output=True, text=True, check=True).stdout
     h.update(f"macos {platform.mac_ver()[0]} {out('sw_vers', '-buildVersion').strip()}\n".encode())
     h.update(f"chip {out('sysctl', '-n', 'machdep.cpu.brand_string').strip()}\n".encode())
-    h.update(f"mlx {tree_sha(os.path.join(repo, 'lib', 'mlx', 'lib'))}\n".encode())
     lines = _tracked_files(repo) if tracked_lines is None else tracked_lines
     for line in lines:
         path = line.split("\t", 1)[1]

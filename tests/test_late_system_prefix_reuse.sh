@@ -23,10 +23,10 @@ python3 - "$SUSHI_URL" "${SUSHI_ARCH:-}" "$SUSHI_NONCE" <<'PY'
 import json, sys, urllib.request
 
 BASE, ARCH, NONCE = sys.argv[1], sys.argv[2], sys.argv[3]
-places_late_system = ARCH in ("mimo_v2", "qwen4_exp")
+places_late_system = ARCH in ("qwen4_exp",)
 passed = failed = 0
 
-if ARCH == "glm5_next":
+if ARCH in ("step5_vl", "mistral5"):
     R_THINK = {"reasoning": {"effort": "low"}, "reasoning_budget_tokens": 8}
     M_THINK = {"thinking": {"type": "enabled", "budget_tokens": 8}}
     TOKENS = 64

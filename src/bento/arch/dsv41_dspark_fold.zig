@@ -17,7 +17,7 @@ const api = @import("sushi_exl3");
 const format = api.format;
 const dsv41 = @import("dsv41.zig");
 const dsv41_loop_fold = @import("dsv41_loop_fold.zig");
-const encode = @import("../codecs/encode.zig");
+const encode = @import("../codecs/call.zig").encode;
 const pack = @import("../core/pack.zig");
 const pool_mod = @import("../core/pool.zig");
 const source = @import("../core/source.zig");
@@ -27,52 +27,21 @@ const expectError = @import("../core/test_expect.zig").expectError;
 
 const dsv_loop = host.dsv41_model.loop_mod;
 const dsv_lora = host.dsv41_model.lora_mod;
+const dsv41_t = @import("dsv41_types.zig");
+
+comptime {
+    std.debug.assert(dsv41_t.default_folded_dspark_rate_n == dsv_loop.folded_dspark_default_rate_n);
+    std.debug.assert(dsv41_t.max_dspark_block == dsv_loop.folded_dspark_max_block);
+}
 
 pub const lora_adapter_format = "sushi-dsv41-dspark-lora-v1";
 pub const lora_filename = "dspark_lora.safetensors";
 pub const markov_filename = "dspark_markov.safetensors";
 pub const extras_filename = "dspark_extras.safetensors";
 
-pub const Options = struct {
-    pack_dir: []const u8,
-    /// Directory containing `dspark_lora.safetensors` and optional `dspark_markov.safetensors` / `dspark_extras.safetensors`.
-    adapter_dir: []const u8,
-    /// Optional explicit loop directory (defaults to `<pack_dir>/loop`).
-    loop_dir: ?[]const u8 = null,
-    /// Optional unquantized base checkpoint directory for zero double-quantization error.
-    base_model_dir: ?[]const u8 = null,
-    /// Optional precomputed Loop3 DSpark activation Grams safetensors (F64 or F32).
-    grams_path: ?[]const u8 = null,
-    /// Output safetensors file path (defaults to `<loop_dir>/folded_dspark.safetensors`).
-    out_path: ?[]const u8 = null,
-    /// Target STQ packed rate `n` (default `80` = 5.0 bpw).
-    rate: format.Rate = .{ .n = dsv_loop.folded_dspark_default_rate_n },
-    /// Optional active DSpark block size override (`0` = inherit base pack, `1..=15`).
-    block_size: u32 = 0,
-    /// Trellis search pin_pass width.
-    pin_pass: u32 = encode.default_pin_pass,
-    version: []const u8 = "sushi-encoder-1",
-};
-
-pub const Summary = struct {
-    n_mtp: usize = 0,
-    matrices_quantized: usize = 0,
-    lora_pairs_applied: usize = 0,
-    has_markov: bool = false,
-    has_extras: bool = false,
-    extras_tensors: usize = 0,
-    block_size: u32 = 0,
-    used_grams: bool = false,
-    identity_grams: usize = 0,
-    used_base_model: bool = false,
-    rate_n: u32 = 0,
-    out_bytes: usize = 0,
-};
-
-pub const Sink = struct {
-    ctx: ?*anyopaque = null,
-    write: *const fn (?*anyopaque, []const u8) void,
-};
+pub const Options = dsv41_t.DsparkFoldOptions;
+pub const Summary = dsv41_t.DsparkFoldSummary;
+pub const Sink = dsv41_t.Sink;
 
 fn say(sink: ?Sink, comptime fmt: []const u8, args: anytype) void {
     const s = sink orelse return;
@@ -857,7 +826,7 @@ pub fn run(a: std.mem.Allocator, io: std.Io, raw_opts: Options, sink: ?Sink) !Su
 
     var mcfg = try host.model_parse.parseConfig(io, a, opts.pack_dir);
     defer mcfg.deinit(a);
-    const dcfg = mcfg.dsv41 orelse return error.ArchitectureNotConvertible;
+    const dcfg = (mcfg.ownConfig(host.dsv41_config.Config) orelse return error.ArchitectureNotConvertible).*;
     const trunk_dec = dcfg.trunk_dec orelse return error.TrunkNotStq;
     if (dcfg.n_mtp == 0 or dcfg.dspark.block == 0 or dcfg.dspark.n_targets == 0) return error.Dsv41NoDspark;
     const geom = dsv_lora.Geometry.of(&dcfg);

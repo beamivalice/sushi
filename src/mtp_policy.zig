@@ -1,4 +1,5 @@
 const std = @import("std");
+const shared_cell = @import("shared_cell.zig");
 const chip_mod = @import("chip.zig");
 const depth_bounds = @import("mtp_depth_bounds.zig");
 const generate_mod = @import("generate.zig");
@@ -18,7 +19,6 @@ const arch_state = @import("arch/handle.zig");
 const arch_config = @import("arch/config.zig");
 const arch_kernels = @import("arch/config.zig");
 const model_mod = @import("model.zig");
-const registry = @import("arch/registry.zig");
 const Generator = generate_mod.Generator;
 const MtpHeadRef = generate_mod.MtpHeadRef;
 const MtpWidthTrial = round_cost.TrialSchedule;
@@ -143,7 +143,7 @@ pub fn updateMtpDepth(self: *Generator, drafted: u32, accepted: u32) void {
     if (drafted_sum == 0) return;
     const rate = @as(f32, @floatFromInt(accepted_sum)) / @as(f32, @floatFromInt(drafted_sum));
     const decided = mtpDepthDecision(self.mtp_depth_current, self.mtp_depth, rate, n, self.mtp_window.promote_cooldown > 0);
-    const next_depth = if (decided == 0) 0 else depth_bounds.clampWidth(decided, depth_bounds.floorFor(depth_bounds.active, self.mtp_depth), self.mtp_depth);
+    const next_depth = if (decided == 0) 0 else depth_bounds.clampWidth(decided, depth_bounds.floorFor(depth_bounds.shared().active, self.mtp_depth), self.mtp_depth);
     if (next_depth == self.mtp_depth_current) return;
     if (next_depth == 0) {
         log.info(
@@ -227,10 +227,25 @@ pub fn persistRoundCost(self: *Generator) void {
     t.stored_at = folded;
 }
 
-/// Round-cost table kill switch — SUSHI_MTP_COST_TABLE=0 keeps the
-/// table OBSERVING (its `[spec-stats]` fields stay comparable across an
-/// A/B) but the plan reads only the fitted prior and no width trial runs.
-pub var mtp_cost_table_cache: ?bool = null;
+pub const SharedState = struct {
+    /// Round-cost table kill switch — SUSHI_MTP_COST_TABLE=0 keeps the
+    /// table OBSERVING (its `[spec-stats]` fields stay comparable across an
+    /// A/B) but the plan reads only the fitted prior and no width trial runs.
+    mtp_cost_table_cache: ?bool = null,
+    mtp_trace_cache: ?bool = null,
+    /// Whole-mechanism kill switch (`SUSHI_MTP_ADAPTIVE_SERIAL=0`): no vote, no probe, no
+    /// serial fold. Independent of `SUSHI_MTP_ADAPTIVE` (the depth controller's lever).
+    mtp_adaptive_serial_cache: ?bool = null,
+    /// The served warm's rounds take these plans in turn, each extending, so every two-chunk shape the planner can pick
+    /// runs once whatever the costs it measures; empty for a request.
+    warm_plans: []const MtpRoundPlan = &.{},
+    /// Rounds that took a warm plan, for a test.
+    warm_plan_at: usize = 0,
+};
+pub const state_cell = shared_cell.Shared(SharedState, "mtp_policy_state", .{});
+pub inline fn shared() *SharedState {
+    return state_cell.get();
+}
 
 pub fn mtpCostTableEnabledFromEnv(raw: ?[]const u8) bool {
     const value = raw orelse return true;
@@ -238,10 +253,11 @@ pub fn mtpCostTableEnabledFromEnv(raw: ?[]const u8) bool {
 }
 
 pub fn mtpCostTableEnabled() bool {
-    if (mtp_cost_table_cache) |v| return v;
+    const s = shared();
+    if (s.mtp_cost_table_cache) |v| return v;
     const raw: ?[]const u8 = if (std.c.getenv("SUSHI_MTP_COST_TABLE")) |p| std.mem.span(p) else null;
     const on = mtpCostTableEnabledFromEnv(raw);
-    mtp_cost_table_cache = on;
+    s.mtp_cost_table_cache = on;
     return on;
 }
 
@@ -278,7 +294,7 @@ pub fn mtpDepthCapForSurface(configured: u32, adaptive: bool, surface: MtpCostSu
             });
         }
     }
-    return depth_bounds.liftCap(cap, depth_bounds.active, mtp_mod.MAX_DEPTH);
+    return depth_bounds.liftCap(cap, depth_bounds.shared().active, mtp_mod.MAX_DEPTH);
 }
 
 /// The cap with no per-silicon row applied: explicit wins, else the
@@ -286,7 +302,7 @@ pub fn mtpDepthCapForSurface(configured: u32, adaptive: bool, surface: MtpCostSu
 pub fn mtpDepthCapFree(configured: u32) u32 {
     if (configured != 0) return @min(mtp_mod.MAX_DEPTH, @max(1, configured));
     const free = if (mtpAdaptiveEnabled()) MTP_ADAPTIVE_DEFAULT_CAP else mtp_mod.DEFAULT_DEPTH;
-    return depth_bounds.liftCap(free, depth_bounds.active, mtp_mod.MAX_DEPTH);
+    return depth_bounds.liftCap(free, depth_bounds.shared().active, mtp_mod.MAX_DEPTH);
 }
 
 /// Resolve depth cap against `surface`: an explicit flag always wins, fixed mode keeps `DEFAULT_DEPTH`,
@@ -472,12 +488,11 @@ pub fn mtpTraceSub(self: *Generator, sub: MtpTrace.Sub, dur_ns: u64) void {
     self.mtp_trace.addSub(sub, dur_ns);
 }
 
-pub var mtp_trace_cache: ?bool = null;
-
 pub fn mtpTraceEnabled() bool {
-    if (mtp_trace_cache) |v| return v;
+    const s = shared();
+    if (s.mtp_trace_cache) |v| return v;
     const on = readEnvBool("SUSHI_MTP_TRACE");
-    mtp_trace_cache = on;
+    s.mtp_trace_cache = on;
     return on;
 }
 
@@ -714,7 +729,7 @@ pub fn mtpDepthPolicyAt(layout: round_cost.Layout, kv_len: u32) MtpDepthPolicy {
     return mtpDepthPolicyForModel(if (long_accept) .accept else .legacy, kv_len, long_accept);
 }
 
-/// A lookup's drafts are verify rows too, so MiMo's stop at its decode-row budget.
+/// A lookup's drafts are verify rows too, so they stop at the decode-row budget.
 pub fn mtpLookupDraftCap(config: *const model_mod.ModelConfig) u32 {
     return @min(mtp_lookup.MAX_DRAFT_STRONG, mtpVerifyDraftsMax(config));
 }
@@ -722,7 +737,7 @@ pub fn mtpLookupDraftCap(config: *const model_mod.ModelConfig) u32 {
 /// The widest drafts a round of the load verifies, which its warm compiles: the MTP head's depth cap `depth_cap`, or
 /// a prompt-lookup chain's (`--mtp-max-depth` holds both), never past the rows a verify keeps at their decode bits.
 pub fn mtpWarmVerifyCap(config: *const model_mod.ModelConfig, depth_cap: u32) u32 {
-    const lookup = depth_bounds.lookupCap(mtpLookupDraftCap(config), depth_bounds.active);
+    const lookup = depth_bounds.lookupCap(mtpLookupDraftCap(config), depth_bounds.shared().active);
     return @min(@max(depth_cap, lookup), mtpVerifyDraftsMax(config));
 }
 
@@ -808,10 +823,6 @@ pub fn mtpSerialProbeArm(
     return bucket;
 }
 
-/// Whole-mechanism kill switch (`SUSHI_MTP_ADAPTIVE_SERIAL=0`): no vote, no probe, no
-/// serial fold. Independent of `SUSHI_MTP_ADAPTIVE` (the depth controller's lever).
-pub var mtp_adaptive_serial_cache: ?bool = null;
-
 /// Default on; only an exact "0" turns it off.
 pub fn mtpAdaptiveSerialEnabledFromEnv(raw: ?[]const u8) bool {
     const value = raw orelse return true;
@@ -819,10 +830,11 @@ pub fn mtpAdaptiveSerialEnabledFromEnv(raw: ?[]const u8) bool {
 }
 
 pub fn mtpAdaptiveSerialEnabled() bool {
-    if (mtp_adaptive_serial_cache) |v| return v;
+    const s = shared();
+    if (s.mtp_adaptive_serial_cache) |v| return v;
     const raw: ?[]const u8 = if (std.c.getenv("SUSHI_MTP_ADAPTIVE_SERIAL")) |p| std.mem.span(p) else null;
     const on = mtpAdaptiveSerialEnabledFromEnv(raw);
-    mtp_adaptive_serial_cache = on;
+    s.mtp_adaptive_serial_cache = on;
     return on;
 }
 
@@ -876,7 +888,7 @@ pub fn mtpMaybeReleaseModuleHead(self: *Generator) void {
     );
 }
 
-/// The heads the adaptive serial switch was calibrated for: qwen4_exp's and MiMo's; DeepSeek's
+/// The heads the adaptive serial switch was calibrated for: qwen4_exp's MTP head; DeepSeek's
 /// DSpark has a different verify surface. Not `moduleOwned()`: different question.
 pub fn mtpAdaptiveHeadEligible(kind: spec_types.Kind) bool {
     return kind == .mtp;
@@ -1071,11 +1083,6 @@ fn mtpDepthCaps(self: *const Generator) struct { u32, u32 } {
     return .{ row, @min(@max(row, self.mtp_depth_free), verify_max) };
 }
 
-/// The served warm's rounds take these plans in turn, each extending, so every two-chunk shape the planner can pick
-/// runs once whatever the costs it measures; empty for a request.
-pub var warm_plans: []const MtpRoundPlan = &.{};
-/// Rounds that took a warm plan, for a test.
-pub var warm_plan_at: usize = 0;
 
 /// Every plan up to `cap` drafts: each single-chunk width, then each two-chunk shape extending past its first chunk.
 pub fn everyPlan(buf: []MtpRoundPlan, cap: u32) []const MtpRoundPlan {
@@ -1098,9 +1105,10 @@ pub fn everyPlan(buf: []MtpRoundPlan, cap: u32) []const MtpRoundPlan {
 
 pub fn mtpRoundPlanInner(self: *Generator) MtpRoundPlan {
     const cap_row, const cap_free = mtpDepthCaps(self);
-    if (warm_plans.len > 0) {
-        const plan = warm_plans[warm_plan_at % warm_plans.len];
-        warm_plan_at +%= 1;
+    const st = shared();
+    if (st.warm_plans.len > 0) {
+        const plan = st.warm_plans[st.warm_plan_at % st.warm_plans.len];
+        st.warm_plan_at +%= 1;
         self.mtp_ev_m_lo_prev = plan.m_lo;
         return plan;
     }
@@ -1112,7 +1120,7 @@ pub fn mtpRoundPlanInner(self: *Generator) MtpRoundPlan {
     var cap: u32 = cap_row;
     const kv_len = self.mtpKvLen();
     if (!mtpAdaptiveEnabled() or self.mtp_ev_rounds < MTP_EV_WARMUP_ROUNDS) {
-        const d = depth_bounds.clampWidth(self.mtp_depth_current, depth_bounds.floorFor(depth_bounds.active, cap), cap);
+        const d = depth_bounds.clampWidth(self.mtp_depth_current, depth_bounds.floorFor(depth_bounds.shared().active, cap), cap);
         self.mtp_ev_m_lo_prev = d;
         // Independent of the depth controller's kill switch and warmup.
         _ = mtpAdaptiveSerialStep(self, d, kv_len);
@@ -1136,7 +1144,7 @@ pub fn mtpRoundPlanInner(self: *Generator) MtpRoundPlan {
     if (src.fromTable()) cap = @min(cap_free, @max(cap_row, self.xfm.spec.round_cost.widestMeasured(src.bucket) orelse cap_row));
     var plan = mtpPlanInBounds(
         mtpEvPlanSrc(self.mtp_ev_accept[0..cap], cap, src, self.mtp_ev_m_lo_prev + 1),
-        depth_bounds.floorFor(depth_bounds.active, cap),
+        depth_bounds.floorFor(depth_bounds.shared().active, cap),
         cap,
     );
     if (plan.m_lo == self.mtp_ev_m_lo_prev) self.mtp_m_lo_streak +|= 1 else self.mtp_m_lo_streak = 0;
@@ -1683,9 +1691,9 @@ test "decode clocks: an interval the scheduler's loop ran other work in is no sa
 }
 
 test "mtpRoundEndObserve suppresses regime and price samples on the first round after an epoch move and resumes cleanly" {
-    try @import("test_note.zig").needArchs(&.{"mimo2"});
+    try @import("test_note.zig").needArchs(&.{"qwen4"});
     var xfm: @import("trunk.zig").Trunk = undefined;
-    xfm.config = model_mod.ModelConfig{ .model_type = "mimo_v2" };
+    xfm.config = model_mod.ModelConfig{ .model_type = "qwen4_exp" };
     xfm.arch_state = .{};
     xfm.spec = .{ .round_cost = .{ .layout = .long } };
     var cache = try @import("trunk.zig").KVCache.init(testing.allocator, 0);
@@ -2598,7 +2606,7 @@ test "S21: a to_serial on a per-request head is not sticky; the release stays a 
     if (comptime !@import("arch/drafter.zig").Drafter.has("qwen4")) return error.SkipZigTest;
     // The qwen4 head keeps per-request state now (`Qwen4MtpState`), so a serial switch
     // no longer has to give the module back.
-    try testing.expect(!stickyOnSerialSwitch(MtpHeadRef.of("qwen4", undefined)));
+    try testing.expect(!stickyOnSerialSwitch(MtpHeadRef.ofName("qwen4", undefined)));
 
     var a = MtpAdaptive{};
     try testing.expectEqual(MtpAdaptiveAction.to_serial, a.round(0, 3, .serial, 1));
@@ -2624,7 +2632,7 @@ test "S21: a to_serial on a per-request head is not sticky; the release stays a 
 
 test "S21: a head that is not module-owned keeps its re-arm, and nothing about it changes" {
     if (comptime !@import("arch/drafter.zig").Drafter.has("qwen4")) return error.SkipZigTest;
-    try testing.expect(!stickyOnSerialSwitch(MtpHeadRef.of("qwen4", undefined)));
+    try testing.expect(!stickyOnSerialSwitch(MtpHeadRef.ofName("qwen4", undefined)));
     try testing.expect(!stickyOnSerialSwitch(null));
 
     var b = MtpAdaptive{};
@@ -2761,14 +2769,13 @@ test "characterization: a sidecar boot's width-trial SCHEDULE re-reads its perio
     try testing.expectEqual(@as(?u32, 20), run(true)); // shipped: every layout
 }
 
-test "mtpAdaptiveHeadEligible: the qwen4 head and MiMo's heads switch to serial, DSpark does not" {
-    inline for (.{ .{ "qwen4", true }, .{ "mimo2", true }, .{ "dsv41", false } }) |c| {
-        if (comptime MtpHeadRef.has(c[0])) try testing.expectEqual(c[1], mtpAdaptiveHeadEligible(MtpHeadRef.of(c[0], undefined).kind()));
+test "mtpAdaptiveHeadEligible: the qwen4 head switches to serial, DSpark does not" {
+    inline for (.{ .{ "qwen4", true }, .{ "dsv41", false } }) |c| {
+        if (comptime MtpHeadRef.has(c[0])) try testing.expectEqual(c[1], mtpAdaptiveHeadEligible(MtpHeadRef.ofName(c[0], undefined).kind()));
     }
 }
 
 test "mtpAdaptiveMinKvFor: an arch's own floor, else the shared one" {
-    if (registry.ofModelType("mimo_v2") != null) try testing.expectEqual(@as(u32, 65536), mtpAdaptiveMinKvFor(&.{ .model_type = "mimo_v2" }));
     try testing.expectEqual(MTP_ADAPTIVE_MIN_KV, mtpAdaptiveMinKvFor(&.{ .model_type = "not_a_served_arch" }));
 }
 
@@ -2793,9 +2800,9 @@ test "mtpSerialProbeUseful: a probe buys the LAST missing input, never the first
 }
 
 test "selected depth bypasses legacy planning and keeps acceptance private" {
-    const previous = group_planner.enabled_override;
-    group_planner.enabled_override = true;
-    defer group_planner.enabled_override = previous;
+    const previous = group_planner.shared().enabled_override;
+    group_planner.shared().enabled_override = true;
+    defer group_planner.shared().enabled_override = previous;
     var gen: Generator = undefined;
     gen.mtp_planner_width = 2;
     gen.mtp_planner_owned = true;
@@ -2850,12 +2857,12 @@ test "MTP depth bounds: an EV plan outside min..max is clamped, one inside is un
 }
 
 test "MTP depth bounds: a min above the default cap lifts both caps, an explicit max leaves them" {
-    const before = depth_bounds.active;
-    defer depth_bounds.active = before;
-    depth_bounds.active = .{ .min = 7 };
+    const before = depth_bounds.shared().active;
+    defer depth_bounds.shared().active = before;
+    depth_bounds.shared().active = .{ .min = 7 };
     try testing.expectEqual(@as(u32, 7), mtpDepthCapForSurface(0, true, .generic));
     try testing.expectEqual(@as(u32, 7), mtpDepthCapFree(0));
-    depth_bounds.active = .{ .min = 2, .max = 4 };
+    depth_bounds.shared().active = .{ .min = 2, .max = 4 };
     try testing.expectEqual(@as(u32, 4), mtpDepthCapForSurface(4, true, .generic));
     try testing.expectEqual(@as(u32, 4), mtpDepthCapFree(4));
 }
@@ -3043,33 +3050,33 @@ fn mtpBoundsPlanFixture(xfm: *@import("trunk.zig").Trunk, model_type: []const u8
 }
 
 test "MTP depth bounds: the planner reads min..max from its table-priced plan" {
-    const before = depth_bounds.active;
-    defer depth_bounds.active = before;
+    const before = depth_bounds.shared().active;
+    defer depth_bounds.shared().active = before;
     var xfm: @import("trunk.zig").Trunk = undefined;
     var prompt: [1000]u32 = @splat(0);
 
-    depth_bounds.active = .{};
+    depth_bounds.shared().active = .{};
     var gen = mtpBoundsPlanFixture(&xfm, "qwen4_exp", &prompt, 6);
     try testing.expectEqual(@as(u32, 3), mtpRoundPlan(&gen).m_lo);
 
-    depth_bounds.active = .{ .min = 5 };
+    depth_bounds.shared().active = .{ .min = 5 };
     gen = mtpBoundsPlanFixture(&xfm, "qwen4_exp", &prompt, 6);
     var plan = mtpRoundPlan(&gen);
     try testing.expect(plan.m_lo >= 5 and plan.m_hi >= plan.m_lo and plan.m_hi <= 6);
 
-    depth_bounds.active = .{ .max = 2 };
+    depth_bounds.shared().active = .{ .max = 2 };
     gen = mtpBoundsPlanFixture(&xfm, "qwen4_exp", &prompt, 2);
     plan = mtpRoundPlan(&gen);
     try testing.expect(plan.m_lo <= 2 and plan.m_hi <= 2);
 }
 
 test "MTP depth bounds: min == max drafts that depth every round" {
-    const before = depth_bounds.active;
-    defer depth_bounds.active = before;
+    const before = depth_bounds.shared().active;
+    defer depth_bounds.shared().active = before;
     var xfm: @import("trunk.zig").Trunk = undefined;
     var prompt: [1000]u32 = @splat(0);
     for ([_]u32{ 2, 4, 5 }) |depth| {
-        depth_bounds.active = .{ .min = depth, .max = depth };
+        depth_bounds.shared().active = .{ .min = depth, .max = depth };
         var gen = mtpBoundsPlanFixture(&xfm, "qwen4_exp", &prompt, depth);
         for (0..4) |_| {
             const plan = mtpRoundPlan(&gen);
@@ -3080,9 +3087,9 @@ test "MTP depth bounds: min == max drafts that depth every round" {
 }
 
 test "MTP depth bounds: the windowed controller never leaves min..max and never disables above a floor of 1" {
-    const before = depth_bounds.active;
-    defer depth_bounds.active = before;
-    depth_bounds.active = .{ .min = 3, .max = 5 };
+    const before = depth_bounds.shared().active;
+    defer depth_bounds.shared().active = before;
+    depth_bounds.shared().active = .{ .min = 3, .max = 5 };
     var hot = mtpEvTestGenerator();
     hot.mtp_depth = 5;
     hot.mtp_depth_current = 3;

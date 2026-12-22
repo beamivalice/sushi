@@ -4,14 +4,15 @@
 
 const std = @import("std");
 const custom = @import("../tensor/metallib_custom.zig");
-const trunk = @import("../trunk.zig");
-const attn = @import("../attn_kernels.zig");
-const gdn_dec = @import("gdn_decode.zig");
-const qgdn = @import("qwen4_gdn.zig");
-const qsel = @import("qwen4_qsa_select.zig");
-const qgat = @import("qwen4_qsa_gather.zig");
-const qhc = @import("qwen4_hc.zig");
-const qattn_k = @import("qwen4_attn_kernels.zig");
+const msl = @import("msl.zig");
+const trunk = @import("../kernels/msl/trunk.zig");
+const attn = @import("../kernels/msl/attn.zig");
+const gdn_dec = msl.gdn_dec;
+const qgdn = msl.qgdn;
+const qsel = msl.qsel;
+const qgat = msl.qgat;
+const qhc = msl.qhc;
+const qattn_k = msl.qattn_k;
 
 const KernelSpec = custom.KernelSpec;
 const ParamSpec = custom.ParamSpec;
@@ -361,7 +362,7 @@ const hc_du_params = [_]ParamSpec{
 };
 
 pub const specs: []const KernelSpec = &.{
-    @import("qwen4_qsa_state.zig").scatter_kernel,
+    msl.qstate.scatter_kernel,
     // ── trunk.zig GDN step kernels (4 SIMD kernels; Qwen4 is the only Cooler GDN caller) ──
     .{
         .name = "gated_delta_step",

@@ -17,16 +17,19 @@ const kv_offload_types = @import("../kv_offload/types.zig");
 const sched = @import("../arch/sched.zig");
 const log = @import("../log.zig");
 const metrics = @import("../status.zig");
-const scheduler_mod = @import("../scheduler.zig");
+const scheduler_mod = @import("../scheduler/slot.zig");
 const forward_refusal = @import("../forward_refusal.zig");
-const request_media = @import("../request_media.zig");
-const vision_queue = @import("../vision_queue.zig");
+const request_media = @import("../media_types.zig");
+const vision_queue = @import("../media_types.zig");
 const arch_media = @import("../arch/media.zig");
 const slot_admission = @import("../slot_admission.zig");
 const model_registry = @import("../model_registry.zig");
 const kv_quant = @import("../kv_quant.zig");
 const pc = @import("../prefix_cache.zig");
 const arch_flags = @import("../arch/flags.zig");
+const billing_types = @import("types.zig");
+const split = @import("../unit_split.zig");
+const engine_call = @import("../engine_call.zig");
 
 const ModelConfig = model_mod.ModelConfig;
 pub const mb: u64 = 1 << 20;
@@ -45,7 +48,7 @@ pub const Before = struct {
 
     pub fn now() Before {
         const m = gpu_mem.metalAllocated();
-        return .{ .held = gpu_mem.engineHeld(), .weights = model_mod.owned_bytes.load(.monotonic), .slots = expert_io.slab_bytes.load(.monotonic), .kv_slab = kv_offload_types.slab_bytes.load(.monotonic), .metal = m.metal, .mlx = m.mlx, .active = gpu_mem.activeBytes() };
+        return .{ .held = gpu_mem.engineHeld(), .weights = model_mod.shared().owned_bytes.load(.monotonic), .slots = expert_io.shared().slab_bytes.load(.monotonic), .kv_slab = kv_offload_types.slab_bytes.load(.monotonic), .metal = m.metal, .mlx = m.mlx, .active = gpu_mem.activeBytes() };
     }
 
     /// What Metal allocated for the load past every buffer the engine and MLX count: the pipelines the warm compiled
@@ -58,7 +61,7 @@ pub const Before = struct {
         const m = gpu_mem.metalAllocated();
         const h = gpu_mem.engineHeld();
         return pipelinesRemainder(
-            b.heldSinceFrom(h, model_mod.owned_bytes.load(.monotonic), expert_io.slab_bytes.load(.monotonic), kv_offload_types.slab_bytes.load(.monotonic)),
+            b.heldSinceFrom(h, model_mod.shared().owned_bytes.load(.monotonic), expert_io.shared().slab_bytes.load(.monotonic), kv_offload_types.slab_bytes.load(.monotonic)),
             b.metal,
             m.metal,
             b.mlx,
@@ -99,7 +102,7 @@ pub const Before = struct {
     /// buffer it reused was the pool's before it), its arena, and the regions the loader mapped and the expert slabs,
     /// whole pages (the engine's mapped count is the arrays' bytes).
     pub fn heldSince(b: Before) u64 {
-        return b.heldSinceFrom(gpu_mem.engineHeld(), model_mod.owned_bytes.load(.monotonic), expert_io.slab_bytes.load(.monotonic), kv_offload_types.slab_bytes.load(.monotonic));
+        return b.heldSinceFrom(gpu_mem.engineHeld(), model_mod.shared().owned_bytes.load(.monotonic), expert_io.shared().slab_bytes.load(.monotonic), kv_offload_types.slab_bytes.load(.monotonic));
     }
 
     /// What this load added to the active bytes (`gpu_mem.activeBytes`), whose mapped part is the arrays' bytes.
@@ -113,8 +116,8 @@ pub const Before = struct {
     pub fn modelBill(b: Before) ledger.ModelBill {
         const h = gpu_mem.engineHeld();
         return .{
-            .weights = model_mod.owned_bytes.load(.monotonic) -| b.weights,
-            .slots = expert_io.slab_bytes.load(.monotonic) -| b.slots,
+            .weights = model_mod.shared().owned_bytes.load(.monotonic) -| b.weights,
+            .slots = expert_io.shared().slab_bytes.load(.monotonic) -| b.slots,
             .kv_slab = kv_offload_types.slab_bytes.load(.monotonic) -| b.kv_slab,
             .static = h.pool -| b.held.pool,
             .arena = h.arena -| b.held.arena,
@@ -135,7 +138,7 @@ fn othersBytes(b: Before) u64 {
     return (bills_machine.promisedActive(gpu_mem.activeBytes(), null) -| b.activeSince()) +|
         mlx_cache +|
         @min(b.held.free, engine_free) +|
-        bills_policy.transfer_bytes.load(.acquire);
+        bills_policy.transferBytes().load(.acquire);
 }
 
 /// B (part 9): the static-bill planning ceiling (`bills_machine.ceilingNowStatic`, 0 GiB default wired margin unless
@@ -167,11 +170,9 @@ pub fn open(config: *ModelConfig, b: Before) error{OutOfMemory}!u64 {
     // Release idle load-time temporary pool buffers (e.g. stacked STQ fuse, ownBuiltWeights, coarse rerank build)
     // before reading `heldSince` so dead freed buffers are not charged against the ledger's prefill/context room.
     if (comptime !@import("build_options").host_tier) {
-        if (@import("../cooler_side.zig").onEngine(config)) {
-            const mlx = @import("../mlx.zig");
-            mlx.engine.close();
-            mlx.engine.trim();
-        }
+        const mlx = @import("../mlx.zig");
+        mlx.engine.close();
+        mlx.engine.trim();
     }
     const l = try std.heap.c_allocator.create(ledger.Ledger);
     l.* = .{};
@@ -196,14 +197,14 @@ pub fn close(config: *ModelConfig) void {
     std.heap.c_allocator.destroy(l);
 }
 
-const SealContext = struct {
-    ctx: bills_ledger.LedgerContext,
-    fits: u32,
-    auto_window: u32,
-    window: u32,
-};
+pub const SealContext = billing_types.SealContext;
 
 pub fn sealContext(config: *const ModelConfig, room: u64, terms: ledger.RequestTerms) SealContext {
+    if (comptime split.call_engine_extern) return engine_call.staticBillSealContext(config, room, terms);
+    return sealContextImpl(config, room, terms);
+}
+
+pub fn sealContextImpl(config: *const ModelConfig, room: u64, terms: ledger.RequestTerms) SealContext {
     const auto_window = bills_ledger.ledgerAutoWindow(config);
     const window = bills_ledger.ledgerWindow(config);
     const auto_fits = ledger.contextFor(room, terms, auto_window);
@@ -283,6 +284,17 @@ pub fn sealFloorBytes(
     terms: ledger.RequestTerms,
     served_ctx: u32,
 ) u64 {
+    if (comptime split.call_engine_extern) return engine_call.staticBillSealFloorBytes(config, budget, model_bill_bytes, terms, served_ctx);
+    return sealFloorBytesImpl(config, budget, model_bill_bytes, terms, served_ctx);
+}
+
+pub fn sealFloorBytesImpl(
+    config: *const ModelConfig,
+    budget: u64,
+    model_bill_bytes: u64,
+    terms: ledger.RequestTerms,
+    served_ctx: u32,
+) u64 {
     const vision_headroom: u64 = if (config.keeps_tower) arch_media.largestImageEncodeBytes(config) else 0;
     return @min(budget, model_bill_bytes +| @as(u64, @max(1, config.max_concurrent)) *| terms.at(served_ctx) +| vision_headroom);
 }
@@ -309,7 +321,12 @@ pub fn contextRefusalLine(buf: []u8, r: ContextRefusal) []const u8 {
 /// only its own width, since it sized its context and its region and planned its forwards there: a request naming another
 /// is refused by that width, and by the arch's own words too when its cache cannot store the width at all. Any other load
 /// is refused only by its arch. The text is written into `buf`.
-pub fn kvRefusal(buf: []u8, config: *const ModelConfig, kv: kv_quant.KVQuantConfig) !?[]const u8 {
+pub fn kvRefusal(buf: []u8, config: *const ModelConfig, kv: kv_quant.KVQuantConfig) anyerror!?[]const u8 {
+    if (comptime split.call_engine_extern) return engine_call.staticBillKvRefusal(buf, config, kv);
+    return kvRefusalImpl(buf, config, kv);
+}
+
+pub fn kvRefusalImpl(buf: []u8, config: *const ModelConfig, kv: kv_quant.KVQuantConfig) anyerror!?[]const u8 {
     const arch_says = arch_flags.kvQuantRequestRefusal(config, kv);
     if (config.static_ledger == null) return arch_says;
     const own = bills_policy.configuredKvQuantFor(config);
@@ -361,23 +378,27 @@ pub fn reservation(config: *const ModelConfig, prompt_len: usize, max_tokens: u3
     return r;
 }
 
-/// The connection thread's answer for a request on a load on the ledger: what admission would decide on the lines now.
-pub const Check = union(enum) {
-    /// Admit, release the parked state, or wait: the scheduler holds a wait.
-    proceed,
-    /// It does not fit even once the running request ends: the figures the client is told.
-    refused: model_registry.MemoryContextRefusal,
-};
+pub const Check = billing_types.StaticCheck;
 
 /// Off-ledger media encode fit check (`request_media.towerFitFault` against `visionEncodeAvailable`),
 /// returning the refusal when an oversized image/video would fail mid-stream in `vision_queue`.
 pub fn offLedgerMediaFault(config: *const ModelConfig, media: *const vision_queue.DeferredMedia) ?request_media.MediaFault {
+    if (comptime split.call_engine_extern) return engine_call.staticBillOffLedgerMediaFault(config, media);
+    return offLedgerMediaFaultImpl(config, media);
+}
+
+pub fn offLedgerMediaFaultImpl(config: *const ModelConfig, media: *const vision_queue.DeferredMedia) ?request_media.MediaFault {
     var rows: usize = 0;
     for (media.blocks) |b| rows += b.rows;
-    return request_media.towerFitFault(config, media.images, media.videos, rows, request_media.visionEncodeAvailable(config));
+    return request_media.towerFitFault(config, media.images, media.videos, rows, bills.visionEncodeAvailable(config));
 }
 
 pub fn check(config: *const ModelConfig, prompt_len: usize, max_tokens: u32, media: ?*const vision_queue.DeferredMedia) Check {
+    if (comptime split.call_engine_extern) return engine_call.staticBillCheck(config, prompt_len, max_tokens, media);
+    return checkImpl(config, prompt_len, max_tokens, media);
+}
+
+pub fn checkImpl(config: *const ModelConfig, prompt_len: usize, max_tokens: u32, media: ?*const vision_queue.DeferredMedia) Check {
     const l = config.static_ledger.?;
     const r = reservation(config, prompt_len, max_tokens, media);
     const s = l.snapshot();
@@ -559,6 +580,11 @@ pub fn cedeFromDonor(donor: *model_registry.LoadedModel, want: u64, protect_ids:
 
 /// Synchronizes the ledger's `.parked` line after an out-of-band prefix-cache eviction/spill (e.g. `spillIdleEntries`).
 pub fn syncParked(entry: *model_registry.LoadedModel) void {
+    if (comptime split.call_engine_extern) return engine_call.staticBillSyncParked(entry);
+    return syncParkedImpl(entry);
+}
+
+pub fn syncParkedImpl(entry: *model_registry.LoadedModel) void {
     const config = entry.config orelse return;
     const l = config.static_ledger orelse return;
     const now = parkedBytes(entry);
@@ -660,7 +686,12 @@ pub fn requestEnded(slot: *scheduler_mod.Slot) void {
 }
 
 /// `/props` `memory.ledger` of a load on the ledger; null for any other.
-pub fn propsJson(allocator: std.mem.Allocator, config: *const ModelConfig) !?[]u8 {
+pub fn propsJson(allocator: std.mem.Allocator, config: *const ModelConfig) anyerror!?[]u8 {
+    if (comptime split.call_engine_extern) return engine_call.staticBillPropsJson(allocator, config);
+    return propsJsonImpl(allocator, config);
+}
+
+pub fn propsJsonImpl(allocator: std.mem.Allocator, config: *const ModelConfig) anyerror!?[]u8 {
     const l = config.static_ledger orelse return null;
     var out: std.Io.Writer.Allocating = .init(allocator);
     errdefer out.deinit();

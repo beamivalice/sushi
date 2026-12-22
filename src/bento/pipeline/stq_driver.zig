@@ -1,5 +1,5 @@
-//! Shared STQ pack encoder driver and helpers used by `encoder/hy4.zig`, `encoder/step5.zig`, and
-//! `encoder/dsv41.zig`:
+//! Shared STQ pack encoder driver and helpers used by `bento/step5.zig` and
+//! `bento/dsv41.zig`:
 //! - Shared codecs (`trunk_dec`, `default_expert_dec`), `Codes`, `Sink`, `Dense`, `quantizeDense`, `Sums`,
 //!   capture I/O (`fileArray`, `fileSize`, `readWhole`, `hashCaptureFile`, `readRoutes`, `rowsFile`),
 //!   `pairMajorIndex`, `buildPackIndex`, router row permutation, `putQuantObject`, and synthetic bank generation.
@@ -11,6 +11,7 @@ const std = @import("std");
 const api = @import("sushi_exl3");
 const format = api.format;
 const codebook_tables = api.codebook_tables;
+const sink_mod = @import("../core/sink.zig");
 const source = @import("../core/source.zig");
 const convert = @import("convert.zig");
 const shard = @import("../core/shard.zig");
@@ -18,15 +19,17 @@ const pack = @import("../core/pack.zig");
 const st = @import("../core/safetensors.zig");
 const rate_plan = @import("rate_plan.zig");
 const pool_mod = @import("../core/pool.zig");
-const encode = @import("../codecs/encode.zig");
+const codecs_call = @import("../codecs/call.zig");
+const encode = codecs_call.encode;
 const hessians = @import("hessians.zig");
 const stages_mod = @import("../core/stages.zig");
 const trunk_from = @import("../core/trunk_from.zig");
-const quantize = @import("../codecs/quantize.zig");
+const quantize = codecs_call.quantize;
 const metal_ctx = @import("../core/metal_ctx.zig");
-const metal_ops = @import("../codecs/metal_ops.zig");
-const metal_search = @import("../codecs/metal_search.zig");
-const pair_search = @import("../codecs/pair_search.zig");
+const metal_ops = codecs_call.metal_ops;
+const metal_search = codecs_call.metal_search;
+const pair_search = codecs_call.pair_search;
+const gpu_factor = codecs_call.gpu_factor;
 const expectError = @import("../core/test_expect.zig").expectError;
 
 pub const default_min_rows: u64 = 64;
@@ -44,25 +47,8 @@ pub fn trunkJobBytes(in: usize, out: usize) usize {
 pub const trunk_dec = format.Decode{ .codebook = .spec1, .window = .w15, .table = codebook_tables.indexOf("spec1-w15") };
 pub const default_expert_dec = format.Decode{ .codebook = .pair1, .window = .w16, .table = codebook_tables.indexOf("pair1-w16-v1") };
 
-pub const Codes = enum {
-    synthetic,
-    identity_hessian,
-    capture,
-
-    /// The `hessian` stamp of the pack's banks.
-    pub fn hessian(self: Codes) []const u8 {
-        return switch (self) {
-            .synthetic => "none",
-            .identity_hessian => "identity",
-            .capture => "capture",
-        };
-    }
-};
-
-pub const Sink = struct {
-    ctx: ?*anyopaque = null,
-    write: *const fn (?*anyopaque, []const u8) void,
-};
+pub const Codes = sink_mod.Codes;
+pub const Sink = sink_mod.Sink;
 
 pub fn say(sink: ?Sink, comptime fmt: []const u8, args: anytype) void {
     const s = sink orelse return;
@@ -310,7 +296,7 @@ pub fn quantizeDense(a: std.mem.Allocator, pool: *pool_mod.Pool, w: []const f32,
     return quantizeDensePrec(a, pool, w, h_in, in, out, rate, pin_pass, name, stages, .f64);
 }
 
-pub fn quantizeDensePrec(a: std.mem.Allocator, pool: *pool_mod.Pool, w: []const f32, h_in: ?[]const f32, in: usize, out: usize, rate: format.Rate, pin_pass: u32, name: []const u8, stages: *stages_mod.Stages, prec: @import("../codecs/gpu_factor.zig").Precision) !Dense {
+pub fn quantizeDensePrec(a: std.mem.Allocator, pool: *pool_mod.Pool, w: []const f32, h_in: ?[]const f32, in: usize, out: usize, rate: format.Rate, pin_pass: u32, name: []const u8, stages: *stages_mod.Stages, prec: gpu_factor.Precision) !Dense {
     const h = try a.alloc(f32, in * in);
     defer a.free(h);
     if (h_in) |given| {
@@ -601,7 +587,7 @@ pub fn putQuantObject(
     try root.put(ar, key, .{ .object = o });
 }
 
-/// Updates `h` with the common revision hash fields shared by `hy4` and `step5`.
+/// Updates `h` with the common revision hash fields shared by STQ own-writer encoders.
 pub fn hashCommonRevisionPrefix(
     h: *std.crypto.hash.sha2.Sha256,
     version: []const u8,
@@ -657,7 +643,7 @@ pub fn finishRevisionId(
     }, hex[0..12] });
 }
 
-// ── parameterized STQ writer (Hy4 & Step-5) ──────────────────────────────────────────────────────────
+// ── parameterized STQ writer (Step-5) ────────────────────────────────────────────────────────────────
 
 pub const Form = enum {
     trunk_bank,
@@ -1330,7 +1316,7 @@ test "stq_driver: trunkHessian rejects non-I64 rows dtype and negative row count
         };
         pub const Entry = struct { role: u8 = 0 };
         pub const Unit = enum { globals };
-        pub const convert_arch = source.Arch.hy_v4_flash;
+        pub const convert_arch = source.Arch.step5_vl;
         pub const post_silu_clamp = false;
         pub fn tapKindOf(_: []const u8) ?TapKind {
             return .{ .name = "head_in", .layer = null };
@@ -1440,7 +1426,7 @@ test "stq_driver: synthetic writeExperts frees partial banks when p>0 fails befo
         };
         pub const Entry = struct { role: u8 = 0 };
         pub const Unit = enum { globals };
-        pub const convert_arch = source.Arch.hy_v4_flash;
+        pub const convert_arch = source.Arch.step5_vl;
         pub const post_silu_clamp = false;
         pub fn expertGeometry(_: *const source.SafetensorsSource, _: u32) !ExpertGeom {
             return .{ .experts = 1, .in = 128, .inter = 128 };

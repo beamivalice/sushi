@@ -4,13 +4,14 @@
 
 const std = @import("std");
 const custom = @import("../tensor/metallib_custom.zig");
-const metal_def = @import("../metal_def.zig");
-const hck = @import("../hc_kernels.zig");
-const qat = @import("dsv41_qat.zig");
-const k = @import("dsv41_kernels.zig");
-const mj = @import("dsv41_mla_joined.zig");
-const moe = @import("dsv41_moe.zig");
-const ub = @import("ubench.zig");
+const msl = @import("msl.zig");
+const metal_def = @import("../kernels/msl/metal_def.zig");
+const hck = @import("../kernels/msl/hc.zig");
+const qat = msl.qat;
+const k = msl.k;
+const mj = msl.mj;
+const moe = msl.moe;
+const ub = msl.ub;
 
 const KernelSpec = custom.KernelSpec;
 const InputSlot = custom.InputSlot;

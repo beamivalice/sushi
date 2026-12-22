@@ -1,15 +1,13 @@
 //! Unified decode-state sub-structs, tagged `SpecState` runtime view, and decode/spec telemetry
 //! extracted from `src/generate.zig` so `Slot` and `Generator` share one clean state machine.
 const std = @import("std");
-const dflash_mod = @import("../dflash.zig");
-const dflash_policy = @import("../dflash_policy.zig");
+const shared_cell = @import("../shared_cell.zig");
 const drafter = @import("../arch/drafter.zig");
 const drafter_rows = @import("../drafter_rows.zig");
 const io_util = @import("../io_util.zig");
 const log = @import("../log.zig");
 const mlx = @import("../mlx.zig");
 const mtp_lookup = @import("../mtp_lookup.zig");
-const spec_cost_gate = @import("../spec_cost_gate.zig");
 const spec_kind = @import("types.zig");
 const spec_types = @import("../spec_types.zig");
 const trunk = @import("../trunk.zig");
@@ -18,68 +16,6 @@ const trunk = @import("../trunk.zig");
 pub const SpecWindow = struct {
     snapshot: trunk.KVCacheSnapshot,
     base_pos: usize,
-};
-
-/// Native DFlash2 per-request speculation state (draft rate, lookup counters, prefill snapshot,
-/// round phase timings, cost gate, and plain-tick accounting).
-pub const NativeDflashState = struct {
-    enabled: bool = false,
-    draft_rate: f32 = 0.8,
-    lookup: struct { rounds: u64 = 0, landed: u64 = 0 } = .{},
-    prefill_window: ?SpecWindow = null,
-    round: struct { drafted: u64 = 0, draft_ns: u64 = 0, verify_ns: u64 = 0, replay_ns: u64 = 0, commit_ns: u64 = 0 } = .{},
-    gate: spec_cost_gate.Gate = .{},
-    plain: struct { ticks: u64 = 0, verify_ns: u64 = 0, replay_ns: u64 = 0, commit_ns: u64 = 0 } = .{},
-};
-
-pub const DflashTrace = struct {
-    pub const LOG_EVERY: u32 = 16;
-    pub const Phase = enum(u4) { assist, head, verify, accept, append, gap };
-    pub const N_PHASES = @typeInfo(Phase).@"enum".field_names.len;
-
-    rounds: u32 = 0,
-    ns: [N_PHASES]u64 = @splat(0),
-    accepted: u64 = 0,
-
-    pub fn add(self: *DflashTrace, phase: Phase, dur_ns: u64) void {
-        self.ns[@backingInt(phase)] += dur_ns;
-    }
-
-    pub fn endRound(self: *DflashTrace, accepted_n: u32) bool {
-        self.rounds += 1;
-        self.accepted += accepted_n;
-        return self.rounds >= LOG_EVERY;
-    }
-
-    pub fn avgMs(self: *const DflashTrace, phase: Phase) f64 {
-        if (self.rounds == 0) return 0.0;
-        return @as(f64, @floatFromInt(self.ns[@backingInt(phase)])) /
-            (@as(f64, @floatFromInt(self.rounds)) * 1e6);
-    }
-
-    pub fn totalAvgMs(self: *const DflashTrace) f64 {
-        if (self.rounds == 0) return 0.0;
-        var total: u64 = 0;
-        for (self.ns) |v| total += v;
-        return @as(f64, @floatFromInt(total)) / (@as(f64, @floatFromInt(self.rounds)) * 1e6);
-    }
-
-    pub fn reset(self: *DflashTrace) void {
-        self.* = .{};
-    }
-};
-
-/// External DFlash block-drafter acceptance, calibration, cost-gate window, and per-phase trace state.
-pub const DflashState = struct {
-    wall_ms: f64 = 0,
-    gate_window: dflash_policy.DflashGateWindow = .{},
-    drafts_verified: u64 = 0,
-    calib: dflash_policy.Calibration = .{},
-    round_width: u32 = 0,
-    attempted: u64 = 0,
-    accepted_tokens: u64 = 0,
-    trace: DflashTrace = .{},
-    gap_watch: ?io_util.Stopwatch = null,
 };
 
 /// Prompt-lookup drafting counters, suffix index, and smoothed yield EMAs for MTP rounds.
@@ -175,7 +111,6 @@ pub const SpecState = union(enum) {
     none: void,
     mtp: MtpRef,
     drafter: DrafterRef,
-    dflash: DflashRef,
 
     pub const MtpRef = struct {
         head: drafter.Drafter,
@@ -190,19 +125,11 @@ pub const SpecState = union(enum) {
         disabled: bool,
     };
 
-    pub const DflashRef = struct {
-        model: *dflash_mod.DflashModel,
-        state: *DflashState,
-        native: *NativeDflashState,
-        disabled: bool,
-    };
-
     pub fn paradigm(self: SpecState) spec_kind.SpecParadigm {
         return switch (self) {
             .none => .none,
             .mtp => .autoregressive_mtp,
             .drafter => .parallel_block,
-            .dflash => .legacy_dflash,
         };
     }
 
@@ -211,7 +138,6 @@ pub const SpecState = union(enum) {
             .none => true,
             .mtp => |m| m.disabled,
             .drafter => |d| d.disabled,
-            .dflash => |df| df.disabled,
         };
     }
 };
@@ -224,17 +150,18 @@ pub fn tickUbenchN(raw: ?[*:0]const u8) u32 {
     return std.fmt.parseInt(u32, std.mem.sliceTo(v, 0), 10) catch 0;
 }
 
-var tick_ubench_left: ?u32 = null;
+pub const tick_ubench_left_cell = shared_cell.Shared(?u32, "spec_decode_tick_ubench_left", null);
 
 pub fn tickUbenchArmed() bool {
-    if (tick_ubench_left == null) {
-        tick_ubench_left = tickUbenchN(std.c.getenv("SUSHI_DECODE_TICK_UBENCH"));
+    const slot = tick_ubench_left_cell.get();
+    if (slot.* == null) {
+        slot.* = tickUbenchN(std.c.getenv("SUSHI_DECODE_TICK_UBENCH"));
     }
-    return tick_ubench_left.? > 0;
+    return slot.*.? > 0;
 }
 
 fn tickUbenchConsume() void {
-    if (tick_ubench_left) |*n| {
+    if (tick_ubench_left_cell.get().*) |*n| {
         if (n.* > 0) n.* -= 1;
     }
 }
@@ -312,11 +239,11 @@ pub fn gpuShareLine(buf: []u8, took: [2]u64) ?[]const u8 {
 }
 
 pub fn logEngineStats(req: u64) void {
-    if (mlx.engine.enabled) {
+    if (mlx.engine.isEnabled()) {
         const e = mlx.engine.stats();
         var gpu_buf: [128]u8 = undefined;
         if (gpuShareLine(&gpu_buf, mlx.engine.gpuTimeTaken())) |line| log.info("  [engine] {s} req={d}\n", .{ line, req });
-        log.debug("  [engine] since load: {d} dispatches, {d} command buffers, {d} waits, {d} imports, {d} kernel keys built, {d} lends ({d} of a weight the engine wraps), {d} ops on MLX, {d} calls refused; slice updates {d} in place, {d} copied; pool {d} MB, {d} free, {d} asked by tensors in use, {d} buffers released for the budget; {d} kernels compiled after the load; GPU busy {d} ms, idle between passes {d} ms; pauses under 20 us / 100 us / 1 ms / longer: {d} ({d} ms) / {d} ({d} ms) / {d} ({d} ms) / {d} ({d} ms); before other / forward / draft / verify / round end: {d} / {d} / {d} / {d} / {d} ms; {d} MLX calls\n", .{ e.dispatches, e.submits, e.waits, e.imports, mlx.engine.kernelKeyBuilds(), e.lends, e.mapped_lends, mlx.engine.mlx_ops, mlx.engine.refusals, e.updates_in_place, e.updates_copied, e.pool_bytes >> 20, e.pool_free >> 20, e.pool_asked >> 20, e.pool_evictions, mlx.engine.latePipelines(), e.gpu_busy_ns / std.time.ns_per_ms, e.gpu_gap_ns / std.time.ns_per_ms, e.gpu_gap_count[0], e.gpu_gap_sum[0] / std.time.ns_per_ms, e.gpu_gap_count[1], e.gpu_gap_sum[1] / std.time.ns_per_ms, e.gpu_gap_count[2], e.gpu_gap_sum[2] / std.time.ns_per_ms, e.gpu_gap_count[3], e.gpu_gap_sum[3] / std.time.ns_per_ms, e.gpu_gap_phase[0] / std.time.ns_per_ms, e.gpu_gap_phase[1] / std.time.ns_per_ms, e.gpu_gap_phase[2] / std.time.ns_per_ms, e.gpu_gap_phase[3] / std.time.ns_per_ms, e.gpu_gap_phase[4] / std.time.ns_per_ms, mlx.engine.mlxCalls() });
+        log.debug("  [engine] since load: {d} dispatches, {d} command buffers, {d} waits, {d} imports, {d} kernel keys built, {d} lends ({d} of a weight the engine wraps), {d} ops on MLX, {d} calls refused; slice updates {d} in place, {d} copied; pool {d} MB, {d} free, {d} asked by tensors in use, {d} buffers released for the budget; {d} kernels compiled after the load; GPU busy {d} ms, idle between passes {d} ms; pauses under 20 us / 100 us / 1 ms / longer: {d} ({d} ms) / {d} ({d} ms) / {d} ({d} ms) / {d} ({d} ms); before other / forward / draft / verify / round end: {d} / {d} / {d} / {d} / {d} ms; {d} MLX calls\n", .{ e.dispatches, e.submits, e.waits, e.imports, mlx.engine.kernelKeyBuilds(), e.lends, e.mapped_lends, mlx.engine.mlxOps(), mlx.engine.refusalCount(), e.updates_in_place, e.updates_copied, e.pool_bytes >> 20, e.pool_free >> 20, e.pool_asked >> 20, e.pool_evictions, mlx.engine.latePipelines(), e.gpu_busy_ns / std.time.ns_per_ms, e.gpu_gap_ns / std.time.ns_per_ms, e.gpu_gap_count[0], e.gpu_gap_sum[0] / std.time.ns_per_ms, e.gpu_gap_count[1], e.gpu_gap_sum[1] / std.time.ns_per_ms, e.gpu_gap_count[2], e.gpu_gap_sum[2] / std.time.ns_per_ms, e.gpu_gap_count[3], e.gpu_gap_sum[3] / std.time.ns_per_ms, e.gpu_gap_phase[0] / std.time.ns_per_ms, e.gpu_gap_phase[1] / std.time.ns_per_ms, e.gpu_gap_phase[2] / std.time.ns_per_ms, e.gpu_gap_phase[3] / std.time.ns_per_ms, e.gpu_gap_phase[4] / std.time.ns_per_ms, mlx.engine.mlxCalls() });
         mlx.engine.logKernelProfile(1);
         mlx.engine.logPoolPeakTrace();
     }
@@ -328,6 +255,6 @@ pub fn logMlxCalls() void {
     var names: std.ArrayList(mlx.NameCount) = .empty;
     defer names.deinit(std.heap.c_allocator);
     mlx.callsByName(&names, std.heap.c_allocator) catch return;
-    log.debug("  [mlx-calls] {d} since the process began\n", .{mlx.calls.load(.monotonic)});
+    log.debug("  [mlx-calls] {d} since the process began\n", .{mlx.engine.mlxCalls()});
     for (names.items) |n| log.debug("  [mlx-calls] {s} {d}\n", .{ n.name, n.count });
 }

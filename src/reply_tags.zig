@@ -5,17 +5,22 @@
 //! and `tokenizer.zig` so `tool_syntax`, `tool_reading`, `stop_sequences`,
 //! `think_tags`, `tool_calls`, `tool_schema`, and `chat` layer strictly above it.
 const std = @import("std");
+const shared_cell = @import("shared_cell.zig");
 const testing = std.testing;
 const tokenizer_mod = @import("text/tokenizer.zig");
 const Tokenizer = tokenizer_mod.Tokenizer;
+const reply_lead = @import("text/tag_lead.zig");
 
 /// Bytes every reading search has covered on this thread (the tool-call reading and the think-tag passes beside it): a
 /// test holds the work of a whole reply to a multiple of its text, so a pass that rereads the text per call shows.
-pub threadlocal var work: usize = 0;
+pub const work_tls = shared_cell.SharedThreadLocal(usize, "reply_tags_work_tls", 0);
+pub inline fn workPtr() *usize {
+    return work_tls.get();
+}
 
 /// Records that a reading search covered `n` bytes.
 pub fn charge(n: usize) void {
-    work +|= n;
+    work_tls.get().* +|= n;
 }
 
 /// The first place a needle stands at or after a byte, asked for rising bytes: an answer stays valid for every byte
@@ -162,7 +167,7 @@ pub fn tagLenAt(text: []const u8, comptime base: []const u8) ?usize {
     return base.len + 1;
 }
 
-/// `tagLenAt`, or the `base:opensource>` spelling Hy4-Flash gives a call's tags.
+/// `tagLenAt`, or the `base:opensource>` spelling for call tags.
 pub fn callTagLenAt(text: []const u8, comptime base: []const u8) ?usize {
     if (tagLenAt(text, base)) |n| return n;
     const spelled = ":opensource>";
@@ -194,7 +199,7 @@ pub fn partialTagTailLen(s: []const u8, tags: []const []const u8) usize {
     return best;
 }
 
-/// The last think closer that ends at or before `end` in a template's render, in the plain spelling, Hy4's
+/// The last think closer that ends at or before `end` in a template's render, in the plain spelling, `:opensource`
 /// `</think:opensource>`, or Mistral 5's `[/THINK]`: a render spells what the template writes, where generated text
 /// decodes to the plain tag.
 pub fn lastRenderedCloseBefore(text: []const u8, end: usize) ?TagAt {
@@ -216,7 +221,7 @@ pub fn lastRenderedCloseBefore(text: []const u8, end: usize) ?TagAt {
 
 /// The bytes a reply's text carries before a think tag the model wrote as its own special token
 /// (`decodeReply`); a Unicode noncharacter, so a plain piece never spells it.
-pub const tag_lead = "\u{fdd1}";
+pub const tag_lead = reply_lead.tag_lead;
 
 /// How a reply's text tells the model's structure from text that spells it: resolved once for a model from its
 /// tokenizer (`readingOf`), and the one value every reading of a reply takes.
@@ -227,7 +232,7 @@ pub const Reading = enum {
     /// A think tag is the model's special token, which the reply carries as `tag_lead` then the tag; the same bytes
     /// spelled by plain pieces are text, in a thought or in the answer. A call opener is still read as text.
     token,
-    /// `.token`, and the call opener is the model's token too (`<tool_call>` on Qwen and GLM, Hy4's `:opensource`
+    /// `.token`, and the call opener is the model's token too (`<tool_call>` on Qwen, or `:opensource`
     /// pair): a `<tool_call` opens a call only behind `tag_lead`, and plain pieces that spell one are text.
     call_token,
     /// `.token` on a model whose calls are DeepSeek's DSML: its opener is a plain `<` before the `｜DSML｜` token, so it
@@ -270,7 +275,7 @@ pub const call_opener_tokens = [_][]const u8{ "<tool_call>", "<tool_calls:openso
 const dsml_token = "｜DSML｜";
 
 /// The reading of a model's replies, from its tokenizer alone. `.text` unless both think tags are added tokens (Qwen,
-/// GLM, DeepSeek, MiMo; Hy4's `:opensource` pair aliases to them); then `.call_token` when a call opener is an added
+/// DeepSeek; `:opensource` pairs alias to them); then `.call_token` when a call opener is an added
 /// token, `.dsml` when the DSML marker is, else `.token`.
 pub fn readingOf(tok: *const Tokenizer) Reading {
     if (thinkTokens(tok) == null) return .text;
@@ -490,14 +495,10 @@ pub const ReplyDecoder = struct {
 };
 
 /// Bytes of `tag_lead` that end right before `at` (0 or its length).
-pub fn leadLenBefore(text: []const u8, at: usize) usize {
-    return if (std.mem.endsWith(u8, text[0..at], tag_lead)) tag_lead.len else 0;
-}
+pub const leadLenBefore = reply_lead.leadLenBefore;
 
 /// Bytes of `tag_lead` that start at `at` (0 or its length).
-pub fn leadLenAt(text: []const u8, at: usize) usize {
-    return if (std.mem.startsWith(u8, text[at..], tag_lead)) tag_lead.len else 0;
-}
+pub const leadLenAt = reply_lead.leadLenAt;
 
 /// `text` as a reader that knows no call lead takes it, owned, or null when it is the same bytes: a call opener the
 /// model wrote as its token stands bare, and `<tool_call` / `[TOOL_CALLS]` spelled by plain pieces carries `tag_lead`
@@ -534,29 +535,13 @@ fn nextTokenOpener(text: []const u8, from: usize) ?usize {
 /// `text` without any `tag_lead`, owned, or null when it holds none. The one exit of the lead: every JSON string the server
 /// writes (`json_text.jsonEscape`) and every parsed call (`tool_calls.parseToolCallsOpen`) takes this,
 /// so a tag no scan consumed reaches a client as the tag the model wrote and never with its lead.
-pub fn withoutLead(allocator: std.mem.Allocator, text: []const u8) !?[]u8 {
-    if (std.mem.indexOf(u8, text, tag_lead) == null) return null;
-    const out = try allocator.alloc(u8, text.len - std.mem.count(u8, text, tag_lead) * tag_lead.len);
-    var n: usize = 0;
-    var from: usize = 0;
-    while (std.mem.indexOfPos(u8, text, from, tag_lead)) |at| {
-        @memcpy(out[n..][0 .. at - from], text[from..at]);
-        n += at - from;
-        from = at + tag_lead.len;
-    }
-    @memcpy(out[n..], text[from..]);
-    return out;
-}
+pub const withoutLead = reply_lead.withoutLead;
 
 /// Byte length of `text` with every `tag_lead` removed (zero allocation).
-pub fn bareLen(text: []const u8) usize {
-    return text.len - std.mem.count(u8, text, tag_lead) * tag_lead.len;
-}
+pub const bareLen = reply_lead.bareLen;
 
 /// Whether `text` contains any `tag_lead` marker (zero allocation).
-pub fn hasLead(text: []const u8) bool {
-    return std.mem.indexOf(u8, text, tag_lead) != null;
-}
+pub const hasLead = reply_lead.hasLead;
 
 /// Length of the think opener that STARTS `text` in this reading (its lead included).
 pub fn thinkOpenLenAt(reading: Reading, text: []const u8) ?usize {
@@ -701,11 +686,11 @@ test "decodeReply: a call opener token carries the lead where the tokenizer has 
     defer a.free(sent);
     try testing.expectEqualStrings("<tool_call> <tool_call>x</tool_call>", sent);
 
-    var hy4 = try tokenizer_mod.byteTokenizerForTests(a, arena_state.allocator(), &.{ "<think:opensource>", "</think:opensource>", "<tool_calls:opensource>", "<tool_call:opensource>" });
-    defer tokenizer_mod.deinitTestTokenizer(&hy4);
-    try tokenizer_mod.aliasOpensourceTags(&hy4);
-    try testing.expectEqual(Reading.call_token, readingOf(&hy4));
-    const wrapped = try decodeReply(a, &hy4, .call_token, &.{ hy4.special_tokens.get("<tool_calls:opensource>").?, hy4.special_tokens.get("<tool_call>").? });
+    var os_tok = try tokenizer_mod.byteTokenizerForTests(a, arena_state.allocator(), &.{ "<think:opensource>", "</think:opensource>", "<tool_calls:opensource>", "<tool_call:opensource>" });
+    defer tokenizer_mod.deinitTestTokenizer(&os_tok);
+    try tokenizer_mod.aliasOpensourceTags(&os_tok);
+    try testing.expectEqual(Reading.call_token, readingOf(&os_tok));
+    const wrapped = try decodeReply(a, &os_tok, .call_token, &.{ os_tok.special_tokens.get("<tool_calls:opensource>").?, os_tok.special_tokens.get("<tool_call>").? });
     defer a.free(wrapped);
     try testing.expectEqualStrings(tag_lead ++ "<tool_calls:opensource>" ++ tag_lead ++ "<tool_call>", wrapped);
 

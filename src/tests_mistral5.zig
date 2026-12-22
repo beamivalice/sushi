@@ -6,10 +6,19 @@ pub const mlx = @import("mlx.zig");
 pub const timeline = @import("timeline_trace.zig");
 pub const log = @import("log.zig");
 pub const io_util = @import("io_util.zig");
+pub const engine_backend = @import("engine_backend.zig");
+pub const engram_backend = @import("engram_backend.zig");
+pub const media_backend = @import("media_backend.zig");
 pub const has_mistral5 = true;
 pub const mistral5_config = @import("mistral5/mistral5_config.zig");
 
 comptime {
+    @import("engine_digest_root.zig").exportAlways("");
+    if (@import("unit_split.zig").call_metallib_extern)
+        _ = &@import("sushi_device").state_cell.keep
+    else
+        @import("metallib_resolve_root.zig").exportAlways();
+    @import("arch/registry.zig").exportAlways();
     _ = @import("test_rest.zig");
     _ = @import("test_note.zig");
 }

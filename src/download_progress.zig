@@ -1,13 +1,15 @@
 //! The MLX-free half of the downloads (`downloads.zig`): which repo names a download may take, the org listing,
 //! the free-space verdict, a download's byte accounting from the pull's events, and its speed.
 const std = @import("std");
-const hf_pull = @import("hf_pull.zig");
-const settings_schema = @import("settings_schema.zig");
 const expectError = @import("test_expect.zig").expectError;
 
-pub const default_connections: u8 = settings_schema.default_download_connections;
-pub const min_connections: u8 = settings_schema.min_download_connections;
-pub const max_connections: u8 = settings_schema.max_download_connections;
+pub const FileEvent = struct { index: usize, path: []const u8, size: u64, skip: bool };
+
+/// Parallel connection bounds mirrored from `settings_schema.zig` (checked at comptime in
+/// `downloads.zig`) so this module remains a pure `std`-only leaf for `sushibar`.
+pub const default_connections: u8 = 2;
+pub const min_connections: u8 = 1;
+pub const max_connections: u8 = 16;
 
 /// Bounded set of in-flight, unreaped child curl PIDs for one download job (held under `downloads.mu`).
 /// Removing a PID before `child.wait` reaps it ensures SIGTERM can never hit a recycled PID.
@@ -86,11 +88,13 @@ pub fn validRepo(org: []const u8, repo: []const u8) bool {
 
 /// Retired packs still public on Hugging Face that the Available catalog no longer lists or recommends:
 /// legacy affine-EXL3 Qwen3.8 packs (superseded by STQ), retired DeepSeek-V4.1-Flash-1017 packs (superseded by 1214),
-/// and unsupported MiMo packs.
+/// and unsupported MiMo / Hy4-Flash / GLM packs.
 /// Explicit `sushi pull beamster/<repo>` checks `validRepo` alone, so full repo ids remain pullable.
 pub fn isRetiredCatalogPack(repo: []const u8) bool {
     const name = if (std.mem.indexOfScalar(u8, repo, '/')) |slash| repo[slash + 1 ..] else repo;
     if (std.ascii.startsWithIgnoreCase(name, "MiMo-")) return true;
+    if (std.ascii.startsWithIgnoreCase(name, "Hy4-")) return true;
+    if (std.ascii.startsWithIgnoreCase(name, "GLM-")) return true;
     if (std.ascii.startsWithIgnoreCase(name, "DeepSeek-V4.1-Flash-1017-Sushi-")) return true;
     for ([_][]const u8{
         "Qwen3.8-Flash-Next-Sushi-2bpw",
@@ -221,7 +225,7 @@ pub const Progress = struct {
     }
 
     /// File `f` starts, with `partial` bytes of it already on disk.
-    pub fn startFile(self: *Progress, allocator: std.mem.Allocator, f: hf_pull.FileEvent, partial: u64) !void {
+    pub fn startFile(self: *Progress, allocator: std.mem.Allocator, f: FileEvent, partial: u64) !void {
         self.finishFile(allocator);
         self.file_index = f.index;
         if (f.skip) {
@@ -323,7 +327,6 @@ test "downloads: test-fixture and tiny repos are excluded from catalog discovery
         "beamster/Qwen4-35B-A3B-Sushi-STQ-3bpw",
         "beamster/Qwen4-35B-A3B-Sushi-STQ-4bpw",
         "beamster/Qwen3.8-Flash-Next-Sushi-STQ-2bpw",
-        "beamster/Hy4-Flash-Sushi-STQ-2.25bpw",
     }) |active| {
         try testing.expect(!isTestFixtureRepo(active));
     }
@@ -340,6 +343,10 @@ test "downloads: retired catalog filter excludes legacy packs while keeping STQ 
         "beamster/mimo-future-Sushi-4bpw",
         "beamster/DeepSeek-V4.1-Flash-1017-Sushi-STQ-1.75bpw",
         "beamster/DeepSeek-V4.1-Flash-1017-Sushi-STQ-2.7bpw",
+        "beamster/Hy4-Flash-Sushi-STQ-4bpw",
+        "beamster/Hy4-Flash-Sushi-STQ-2.25bpw",
+        "beamster/GLM-5.3-Flash-Sushi-2.4bpw",
+        "beamster/glm-5-Sushi-4bpw",
     }) |retired| {
         try testing.expect(isRetiredCatalogPack(retired));
         // Explicit `sushi pull beamster/<repo>` still accepts retired repos via `validRepo`.
@@ -352,10 +359,8 @@ test "downloads: retired catalog filter excludes legacy packs while keeping STQ 
         "beamster/Qwen4-35B-A3B-Sushi-STQ-2.25bpw",
         "beamster/Qwen4-35B-A3B-Sushi-STQ-3bpw",
         "beamster/Qwen4-35B-A3B-Sushi-STQ-4bpw",
-        "beamster/GLM-5.3-Flash-Sushi-2.4bpw",
         "beamster/DeepSeek-V4.1-Flash-1214-Sushi-STQ-1.75bpw",
         "beamster/DeepSeek-V4.1-Flash-1214-Sushi-STQ-2.7bpw",
-        "beamster/Hy4-Flash-Sushi-STQ-4bpw",
         "beamster/Step-5-Sushi-STQ-3bpw",
     }) |active| {
         try testing.expect(!isRetiredCatalogPack(active));

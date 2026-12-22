@@ -1,4 +1,5 @@
 const std = @import("std");
+const shared_cell = @import("shared_cell.zig");
 const cfg = @import("adaptive_config.zig");
 const mode = @import("internal_mode.zig");
 const transfer = @import("cache_transfer.zig");
@@ -7,12 +8,18 @@ const clock = @import("io_util.zig").nowMsMonotonic;
 const rdma = @import("cache_rdma.zig");
 const tp = @import("tp.zig");
 const arch = @import("arch/handle.zig");
+const arch_sched = @import("arch/sched.zig");
 const Loaded = @import("model_registry.zig").LoadedModel;
-const Scheduler = @import("scheduler.zig").Scheduler;
+const Scheduler = @import("scheduler/state.zig").Scheduler;
 const handle = @import("arch/handle.zig");
 const expectError = @import("test_expect.zig").expectError;
+const split = @import("unit_split.zig");
+const err_name = @import("err_name.zig");
 
-pub var current: ?*Runtime = null;
+pub const current_cell = shared_cell.Shared(?*Runtime, "adaptive_serving_current", null);
+pub inline fn currentPtr() *?*Runtime {
+    return current_cell.get();
+}
 
 pub const Runtime = struct {
     scheduler: *Scheduler,
@@ -33,15 +40,20 @@ pub const Runtime = struct {
     /// Initializes the runtime around an already-populated `self.config` in place, so pointers to
     /// `self.config.profiles` published ahead of `Scheduler.init` remain stable.
     pub fn initServices(self: *Runtime, sch: *Scheduler) void {
+        if (comptime split.call_engine_extern) return @import("engine_call.zig").adaptiveInitServices(self, sch);
+        return initServicesImpl(self, sch);
+    }
+
+    pub fn initServicesImpl(self: *Runtime, sch: *Scheduler) void {
         self.scheduler = sch;
         self.manager = .init(sch.allocator, rdma.nativeTransport());
         self.parked_exports = .{ .allocator = sch.allocator };
         self.controller = .init(sch.io, .{
             .ctx = self,
-            .onForm = onForm,
-            .onJoin = onJoin,
-            .onTp1 = onTp1,
-            .onAbort = onAbort,
+            .onForm = onFormCb,
+            .onJoin = onJoinCb,
+            .onTp1 = onTp1Cb,
+            .onAbort = onAbortCb,
             .inFlight = detachedWork,
             .roomMib = roomMib,
             .buildId = buildId,
@@ -86,7 +98,7 @@ pub const Runtime = struct {
             @import("log.zig").warn("[cache-transfer] parkExportsForUnload setup failed: {s}\n", .{@errorName(err)});
             return;
         };
-        const n = arch.parkAll(entry, self.scheduler.allocator, io, &self.parked_exports, .{ .ctx = self, .acquire = reservePark, .relinquish = relinquish });
+        const n = arch.parkAll(arch_sched.loadedView(entry), self.scheduler.allocator, io, &self.parked_exports, .{ .ctx = self, .acquire = reserveParkCb, .relinquish = relinquish });
         if (n == 0) {
             self.parked_exports.clear(io);
         } else {
@@ -329,12 +341,52 @@ fn onAbort(ctx: *anyopaque, n: u64) mode.TeardownError!void {
     return onTp1(ctx, n);
 }
 
+fn onFormCb(ctx: *anyopaque, spec: mode.FormSpec) err_name.Result(void) {
+    return .from(onForm(ctx, spec));
+}
+fn onJoinCb(ctx: *anyopaque, spec: mode.FormSpec) err_name.Result(void) {
+    return .from(onJoin(ctx, spec));
+}
+fn onTp1Cb(ctx: *anyopaque, n: u64) err_name.Result(void) {
+    return .from(onTp1(ctx, n));
+}
+fn onAbortCb(ctx: *anyopaque, n: u64) err_name.Result(void) {
+    return .from(onAbort(ctx, n));
+}
+
 pub fn service(rt: *Runtime) transfer.Service {
-    return .{ .ctx = rt, .version = buildId(rt), .session_variants = true, .budget = budget(rt), .key = rt.config.transfer_key, .identity = identity, .export_identity = exportIdentity, .headroom = headroom, .export_session = exportSession, .import_session = importSession };
+    if (comptime split.call_engine_extern) return @import("engine_call.zig").adaptiveService(rt);
+    return serviceImpl(rt);
+}
+
+pub fn serviceImpl(rt: *Runtime) transfer.Service {
+    return .{ .ctx = rt, .version = buildId(rt), .session_variants = true, .budget = budget(rt), .key = rt.config.transfer_key, .identity = identityCb, .export_identity = exportIdentityCb, .headroom = headroomCb, .export_session = exportSessionCb, .import_session = importSessionCb };
 }
 
 fn budget(rt: *Runtime) transfer.Budget {
-    return .{ .ctx = rt, .acquire = reserve, .relinquish = relinquish };
+    return .{ .ctx = rt, .acquire = reserveCb, .relinquish = relinquish };
+}
+
+fn identityCb(ctx: *anyopaque) err_name.Result(transfer.Identity) {
+    return .from(identity(ctx));
+}
+fn exportIdentityCb(ctx: *anyopaque) err_name.Result(transfer.Identity) {
+    return .from(exportIdentity(ctx));
+}
+fn headroomCb(ctx: *anyopaque, bytes: u64) err_name.Result(void) {
+    return .from(headroom(ctx, bytes));
+}
+fn reserveCb(ctx: *anyopaque, bytes: u64) err_name.Result(void) {
+    return .from(reserve(ctx, bytes));
+}
+fn reserveParkCb(ctx: *anyopaque, bytes: u64) err_name.Result(void) {
+    return .from(reservePark(ctx, bytes));
+}
+fn exportSessionCb(ctx: *anyopaque, a: std.mem.Allocator, session: []const u8, ms: ?u64) err_name.Result(transfer.Snapshot) {
+    return .from(exportSession(ctx, a, session, ms));
+}
+fn importSessionCb(ctx: *anyopaque, session: []const u8, view: transfer.Decoded, ms: ?u64) err_name.Result(void) {
+    return .from(importSession(ctx, session, view, ms));
 }
 
 fn identity(ctx: *anyopaque) !transfer.Identity {
@@ -378,15 +430,15 @@ fn reserveChecked(rt: *Runtime, bytes: u64, check: *const fn (*anyopaque, u64) a
     rt.budget_lock.lockUncancelable(rt.scheduler.io);
     defer rt.budget_lock.unlock(rt.scheduler.io);
     try check(rt, bytes);
-    _ = policy.transfer_bytes.fetchAdd(bytes, .acq_rel);
+    _ = policy.transferBytes().fetchAdd(bytes, .acq_rel);
 }
 
 fn relinquish(_: *anyopaque, bytes: u64) void {
     if (bytes == 0) return;
-    var cur = policy.transfer_bytes.load(.acquire);
+    var cur = policy.transferBytes().load(.acquire);
     while (cur > 0) {
         const next = cur -| bytes;
-        cur = policy.transfer_bytes.cmpxchgWeak(cur, next, .acq_rel, .acquire) orelse return;
+        cur = policy.transferBytes().cmpxchgWeak(cur, next, .acq_rel, .acquire) orelse return;
     }
 }
 
@@ -406,9 +458,9 @@ const SnapshotWork = struct {
         const lm = try w.rt.holdDefault();
         defer w.rt.scheduler.registry.releaseStatus(lm);
         if (w.input) |view| {
-            try arch.attach(lm, w.session, view, budget(w.rt), if (w.rt.config.profiles) |*reg| reg else null);
-            @import("scheduler.zig").publishHotCacheResidency(w.rt.scheduler);
-        } else w.output = try arch.capture(lm, w.allocator, w.session, budget(w.rt));
+            try arch.attach(arch_sched.loadedView(lm), w.session, view, budget(w.rt), if (w.rt.config.profiles) |*reg| reg else null);
+            @import("module_root").engine_backend.scheduler.publishHotCacheResidency(w.rt.scheduler);
+        } else w.output = try arch.capture(arch_sched.loadedView(lm), w.allocator, w.session, budget(w.rt));
     }
 
     fn run(ctx: *anyopaque) void {
@@ -510,18 +562,18 @@ test "transfer staging lease reduces admission room until release and a refusal 
     var rt: Runtime = undefined;
     rt.init(&sch, .{});
     defer rt.manager.deinit(t.io);
-    const held_before = policy.transfer_bytes.load(.acquire);
+    const held_before = policy.transferBytes().load(.acquire);
     const model_config: @import("model.zig").ModelConfig = .{};
     const available = policy.admissionAvailableFor(&model_config, 1 << 30, 0, 0);
     try reserveChecked(&rt, 1024, Check.fit);
     {
         defer relinquish(&rt, 1024);
-        try t.expectEqual(held_before + 1024, policy.transfer_bytes.load(.acquire));
+        try t.expectEqual(held_before + 1024, policy.transferBytes().load(.acquire));
         try t.expectEqual(available - 1024, policy.admissionAvailableFor(&model_config, 1 << 30, 0, 0));
         try expectError(error.NoHeadroom, reserveChecked(&rt, 4097, Check.fit));
-        try t.expectEqual(held_before + 1024, policy.transfer_bytes.load(.acquire));
+        try t.expectEqual(held_before + 1024, policy.transferBytes().load(.acquire));
     }
-    try t.expectEqual(held_before, policy.transfer_bytes.load(.acquire));
+    try t.expectEqual(held_before, policy.transferBytes().load(.acquire));
 }
 
 test "evicted default model parks and keeps serving SSD exports across sidecar load until original reloads" {
@@ -551,7 +603,7 @@ test "evicted default model parks and keeps serving SSD exports across sidecar l
     }
 
     try expectError(error.IdentityPending, budget(&rt).reserve(1024));
-    (try (transfer.Budget{ .ctx = &rt, .acquire = reservePark, .relinquish = relinquish }).reserve(1024)).release();
+    (try (transfer.Budget{ .ctx = &rt, .acquire = reserveParkCb, .relinquish = relinquish }).reserve(1024)).release();
 
     const base_id: transfer.Identity = .{ .pack_identity = @splat(0x11), .settings_key = @splat(0x22), .ablation_key = @splat(0x33) };
     try rt.parked_exports.beginPark(t.io, root, model_a.id, base_id);
@@ -569,7 +621,7 @@ test "evicted default model parks and keeps serving SSD exports across sidecar l
     try expectError(error.IdentityPending, identity(&rt));
     try expectError(error.IdentityPending, headroom(&rt, 1024));
     try t.expectEqualDeep(base_id, try exportIdentity(&rt));
-    const held_before = policy.transfer_bytes.load(.acquire);
+    const held_before = policy.transferBytes().load(.acquire);
     {
         const snap = try exportSession(&rt, t.allocator, "sid-after-unload", 5000);
         defer {
@@ -577,12 +629,12 @@ test "evicted default model parks and keeps serving SSD exports across sidecar l
             t.allocator.free(snap.ids);
             t.allocator.free(snap.payload);
         }
-        try t.expect(policy.transfer_bytes.load(.acquire) > held_before);
+        try t.expect(policy.transferBytes().load(.acquire) > held_before);
         try t.expectEqualSlices(u32, &ids_in, snap.ids);
         try t.expectEqualStrings("parked-kv", snap.payload);
         try expectError(error.NotFound, exportSession(&rt, t.allocator, "missing-sid", 5000));
     }
-    try t.expectEqual(held_before, policy.transfer_bytes.load(.acquire));
+    try t.expectEqual(held_before, policy.transferBytes().load(.acquire));
 
     // Loading a sidecar model B reassigns default_id to B; A's parked exports must survive and stay exportable.
     var cfg_b: @import("model.zig").ModelConfig = .{};
@@ -637,27 +689,27 @@ test "CE-1: transfer headroom respects default static ledger unseen bytes and pr
     const gpu_mem = @import("gpu_mem.zig");
     const status = @import("status.zig");
 
-    const prev_wired = machine.wired_limit_mb_override.*;
-    const prev_ceil = machine.static_ceiling_override.*;
-    const prev_avail = status.available_mem_override;
-    const prev_active = gpu_mem.active_bytes_override;
-    const prev_cache = gpu_mem.cache_bytes_override;
-    const prev_transfer = policy.transfer_bytes.swap(0, .acq_rel);
+    const prev_wired = machine.wiredLimitMbOverride().*;
+    const prev_ceil = machine.staticCeilingOverride().*;
+    const prev_avail = status.shared().available_mem_override;
+    const prev_active = gpu_mem.shared().active_bytes_override;
+    const prev_cache = gpu_mem.shared().cache_bytes_override;
+    const prev_transfer = policy.transferBytes().swap(0, .acq_rel);
     defer {
-        machine.wired_limit_mb_override.* = prev_wired;
-        machine.static_ceiling_override.* = prev_ceil;
-        status.available_mem_override = prev_avail;
-        gpu_mem.active_bytes_override = prev_active;
-        gpu_mem.cache_bytes_override = prev_cache;
-        policy.transfer_bytes.store(prev_transfer, .release);
+        machine.wiredLimitMbOverride().* = prev_wired;
+        machine.staticCeilingOverride().* = prev_ceil;
+        status.shared().available_mem_override = prev_avail;
+        gpu_mem.shared().active_bytes_override = prev_active;
+        gpu_mem.shared().cache_bytes_override = prev_cache;
+        policy.transferBytes().store(prev_transfer, .release);
     }
 
     // Counterexample witness: 96 GiB ceiling, 80 GiB model_bill (seen), 96 GiB ledger budget (16 GiB unseen), 12 GiB transfer ask.
-    machine.wired_limit_mb_override.* = 0;
-    machine.static_ceiling_override.* = 96 * GiB;
-    status.available_mem_override = 128 * GiB;
-    gpu_mem.active_bytes_override = 80 * GiB;
-    gpu_mem.cache_bytes_override = 0;
+    machine.wiredLimitMbOverride().* = 0;
+    machine.staticCeilingOverride().* = 96 * GiB;
+    status.shared().available_mem_override = 128 * GiB;
+    gpu_mem.shared().active_bytes_override = 80 * GiB;
+    gpu_mem.shared().cache_bytes_override = 0;
 
     var l: ledger.Ledger = .{};
     l.setBudget(96 * GiB);
@@ -695,17 +747,17 @@ test "CE-1: transfer headroom respects default static ledger unseen bytes and pr
     try t.expectEqual(@as(u64, 0), policy.transferHeadroomNow(&cfg_m, 0).live);
     try expectError(error.NoHeadroom, headroom(&rt, 12 * GiB));
     try expectError(error.NoHeadroom, reserve(&rt, 12 * GiB));
-    try t.expectEqual(@as(u64, 0), policy.transfer_bytes.load(.acquire));
+    try t.expectEqual(@as(u64, 0), policy.transferBytes().load(.acquire));
     // Meanwhile `l`'s own 16 GiB request admission remains valid inside its 96 GiB budget.
     try t.expectEqual(ledger.Verdict.admit, ledger.decide(l.snapshot(), 16 * GiB));
 
     // With 16 GiB of genuine unowned headroom above the 96 GiB ledger (ceiling = 112 GiB), 12 GiB transfer succeeds
     // and leaves 4 GiB for further transfers without encroaching on `l`'s 16 GiB unseen room.
-    machine.static_ceiling_override.* = 112 * GiB;
+    machine.staticCeilingOverride().* = 112 * GiB;
     try t.expectEqual(16 * GiB, policy.transferHeadroomNow(&cfg_m, 0).live);
     try reserve(&rt, 12 * GiB);
     defer relinquish(&rt, 12 * GiB);
-    try t.expectEqual(12 * GiB, policy.transfer_bytes.load(.acquire));
+    try t.expectEqual(12 * GiB, policy.transferBytes().load(.acquire));
     try t.expectEqual(4 * GiB, policy.transferHeadroomNow(&cfg_m, 0).live);
     try expectError(error.NoHeadroom, headroom(&rt, 5 * GiB));
     try headroom(&rt, 4 * GiB);
@@ -720,37 +772,37 @@ test "CE-1: static_bill.budgetFor and budgetShortfall deduct active transfer_byt
     const gpu_mem = @import("gpu_mem.zig");
     const status = @import("status.zig");
 
-    const prev_wired = machine.wired_limit_mb_override.*;
-    const prev_ceil = machine.static_ceiling_override.*;
-    const prev_avail = status.available_mem_override;
-    const prev_active = gpu_mem.active_bytes_override;
-    const prev_cache = gpu_mem.cache_bytes_override;
-    const prev_transfer = policy.transfer_bytes.swap(0, .acq_rel);
+    const prev_wired = machine.wiredLimitMbOverride().*;
+    const prev_ceil = machine.staticCeilingOverride().*;
+    const prev_avail = status.shared().available_mem_override;
+    const prev_active = gpu_mem.shared().active_bytes_override;
+    const prev_cache = gpu_mem.shared().cache_bytes_override;
+    const prev_transfer = policy.transferBytes().swap(0, .acq_rel);
     defer {
-        machine.wired_limit_mb_override.* = prev_wired;
-        machine.static_ceiling_override.* = prev_ceil;
-        status.available_mem_override = prev_avail;
-        gpu_mem.active_bytes_override = prev_active;
-        gpu_mem.cache_bytes_override = prev_cache;
-        policy.transfer_bytes.store(prev_transfer, .release);
+        machine.wiredLimitMbOverride().* = prev_wired;
+        machine.staticCeilingOverride().* = prev_ceil;
+        status.shared().available_mem_override = prev_avail;
+        gpu_mem.shared().active_bytes_override = prev_active;
+        gpu_mem.shared().cache_bytes_override = prev_cache;
+        policy.transferBytes().store(prev_transfer, .release);
     }
 
-    machine.wired_limit_mb_override.* = 0;
-    machine.static_ceiling_override.* = 96 * GiB;
-    status.available_mem_override = 128 * GiB;
-    gpu_mem.active_bytes_override = 0;
-    gpu_mem.cache_bytes_override = 0;
+    machine.wiredLimitMbOverride().* = 0;
+    machine.staticCeilingOverride().* = 96 * GiB;
+    status.shared().available_mem_override = 128 * GiB;
+    gpu_mem.shared().active_bytes_override = 0;
+    gpu_mem.shared().cache_bytes_override = 0;
 
     const before = static_bill.Before.now();
     const clean_budget = static_bill.budgetFor(before);
     try t.expect(clean_budget >= 12 * GiB);
     try t.expectEqual(@as(u64, 0), static_bill.budgetShortfall(before, clean_budget));
 
-    policy.transfer_bytes.store(12 * GiB, .release);
+    policy.transferBytes().store(12 * GiB, .release);
     try t.expectEqual(clean_budget - 12 * GiB, static_bill.budgetFor(before));
     try t.expectEqual(12 * GiB, static_bill.budgetShortfall(before, clean_budget));
 
-    policy.transfer_bytes.store(0, .release);
+    policy.transferBytes().store(0, .release);
     try t.expectEqual(clean_budget, static_bill.budgetFor(before));
     try t.expectEqual(@as(u64, 0), static_bill.budgetShortfall(before, clean_budget));
 }
@@ -758,8 +810,8 @@ test "CE-1: static_bill.budgetFor and budgetShortfall deduct active transfer_byt
 // Proof anchor: `proof/bill-dsv41/LedgerSoundness.lean` (`transfer_relinquish_underflow_counterexample`, `repaired_transfer_ledger_safety`).
 test "CE-1: relinquish clamps at zero instead of wrapping transfer_bytes on double-relinquish" {
     const t = std.testing;
-    const prev_transfer = policy.transfer_bytes.swap(0, .acq_rel);
-    defer policy.transfer_bytes.store(prev_transfer, .release);
+    const prev_transfer = policy.transferBytes().swap(0, .acq_rel);
+    defer policy.transferBytes().store(prev_transfer, .release);
 
     var sch = Scheduler.initForTest(t.io, t.allocator);
     var rt: Runtime = undefined;
@@ -773,20 +825,20 @@ test "CE-1: relinquish clamps at zero instead of wrapping transfer_bytes on doub
     const baseline = policy.admissionAvailableFor(&model_config, 1 << 30, 0, 0);
 
     try reserveChecked(&rt, 1024, Check.ok);
-    try t.expectEqual(@as(u64, 1024), policy.transfer_bytes.load(.acquire));
+    try t.expectEqual(@as(u64, 1024), policy.transferBytes().load(.acquire));
     relinquish(&rt, 0);
-    try t.expectEqual(@as(u64, 1024), policy.transfer_bytes.load(.acquire));
+    try t.expectEqual(@as(u64, 1024), policy.transferBytes().load(.acquire));
     relinquish(&rt, 1024);
-    try t.expectEqual(@as(u64, 0), policy.transfer_bytes.load(.acquire));
+    try t.expectEqual(@as(u64, 0), policy.transferBytes().load(.acquire));
     // Double-relinquish must clamp to 0 rather than wrapping to u64.max - 1023.
     relinquish(&rt, 1024);
-    try t.expectEqual(@as(u64, 0), policy.transfer_bytes.load(.acquire));
+    try t.expectEqual(@as(u64, 0), policy.transferBytes().load(.acquire));
     try t.expectEqual(baseline, policy.admissionAvailableFor(&model_config, 1 << 30, 0, 0));
 
     // Partial over-relinquish also clamps cleanly.
     try reserveChecked(&rt, 512, Check.ok);
     relinquish(&rt, 2048);
-    try t.expectEqual(@as(u64, 0), policy.transfer_bytes.load(.acquire));
+    try t.expectEqual(@as(u64, 0), policy.transferBytes().load(.acquire));
 }
 
 // Proof anchor: `proof/bill-dsv41/LedgerSoundness.lean` (`decide64_u64Max_saturation_counterexample`, `decide64_sound_below_u64Max`).
@@ -917,27 +969,27 @@ test "splithunt2: #1094 RawMemoryReadings and FitReadings must deduct active tra
     const gpu_mem = @import("gpu_mem.zig");
     const status = @import("status.zig");
 
-    const prev_wired = machine.wired_limit_mb_override.*;
-    const prev_ceil = machine.static_ceiling_override.*;
-    const prev_avail = status.available_mem_override;
-    const prev_active = gpu_mem.active_bytes_override;
-    const prev_cache = gpu_mem.cache_bytes_override;
-    const prev_transfer = policy.transfer_bytes.swap(0, .acq_rel);
+    const prev_wired = machine.wiredLimitMbOverride().*;
+    const prev_ceil = machine.staticCeilingOverride().*;
+    const prev_avail = status.shared().available_mem_override;
+    const prev_active = gpu_mem.shared().active_bytes_override;
+    const prev_cache = gpu_mem.shared().cache_bytes_override;
+    const prev_transfer = policy.transferBytes().swap(0, .acq_rel);
     defer {
-        machine.wired_limit_mb_override.* = prev_wired;
-        machine.static_ceiling_override.* = prev_ceil;
-        status.available_mem_override = prev_avail;
-        gpu_mem.active_bytes_override = prev_active;
-        gpu_mem.cache_bytes_override = prev_cache;
-        policy.transfer_bytes.store(prev_transfer, .release);
+        machine.wiredLimitMbOverride().* = prev_wired;
+        machine.staticCeilingOverride().* = prev_ceil;
+        status.shared().available_mem_override = prev_avail;
+        gpu_mem.shared().active_bytes_override = prev_active;
+        gpu_mem.shared().cache_bytes_override = prev_cache;
+        policy.transferBytes().store(prev_transfer, .release);
     }
 
     // 96 GiB ceiling, 40 GiB donor active + 20 GiB donor unseen (60 GiB donor budget), 12 GiB transfer_bytes reserved.
-    machine.wired_limit_mb_override.* = 0;
-    machine.static_ceiling_override.* = 96 * GiB;
-    status.available_mem_override = 128 * GiB;
-    gpu_mem.active_bytes_override = 40 * GiB;
-    gpu_mem.cache_bytes_override = 0;
+    machine.wiredLimitMbOverride().* = 0;
+    machine.staticCeilingOverride().* = 96 * GiB;
+    status.shared().available_mem_override = 128 * GiB;
+    gpu_mem.shared().active_bytes_override = 40 * GiB;
+    gpu_mem.shared().cache_bytes_override = 0;
 
     var donor: ledger.Ledger = .{};
     donor.setBudget(60 * GiB);
@@ -947,7 +999,7 @@ test "splithunt2: #1094 RawMemoryReadings and FitReadings must deduct active tra
 
     const before = static_bill.Before.now();
     const clean_budget = static_bill.budgetFor(before);
-    policy.transfer_bytes.store(12 * GiB, .release);
+    policy.transferBytes().store(12 * GiB, .release);
 
     // static_bill (#1094) correctly deducts 12 GiB transfer_bytes -> shortfall for `clean_budget` is 12 GiB.
     try t.expectEqual(clean_budget - 12 * GiB, static_bill.budgetFor(before));

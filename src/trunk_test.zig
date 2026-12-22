@@ -14,7 +14,6 @@ const model_mod = @import("model.zig");
 const model_weights = @import("model_weights.zig");
 const ModelConfig = model_mod.ModelConfig;
 const trunk = @import("trunk.zig");
-const trunk_ops = @import("trunk_ops.zig");
 const trunk_kernels = @import("trunk_kernels.zig");
 const expectError = @import("test_expect.zig").expectError;
 
@@ -467,7 +466,7 @@ test "trunk_kernels.ropeAngleRows hands back every array it builds, success path
 // first image rows in every chunk (coherent output, wrong image content).
 
 test "spliceVisionRows: two chunks with row offsets equal the whole-prompt splice" {
-    const s = mlx.mlx_default_gpu_stream_new();
+    const s = mlx.engine.stream();
     defer _ = mlx.mlx_stream_free(s);
 
     const hidden: c_int = 4;
@@ -538,7 +537,7 @@ test "spliceVisionRows: two chunks with row offsets equal the whole-prompt splic
 }
 
 test "spliceVisionRows: the rows of a skipped leading block are not needed once the offset drops by their count" {
-    const s = mlx.mlx_default_gpu_stream_new();
+    const s = mlx.engine.stream();
     defer _ = mlx.mlx_stream_free(s);
     const img_id: u32 = 99;
     // [7, 99, 99, 8, 99, 9]: the first block holds one row; a prefix of three tokens restores it
@@ -645,7 +644,7 @@ test "spliceVisionRows: video placeholders are scattered like image rows (Qwen v
     // inserted and the tower encoded 690 rows, but the mask keyed on image |
     // audio ids only, so no video row ever reached the prompt and the model
     // described a clip it never saw.
-    const s = mlx.mlx_default_gpu_stream_new();
+    const s = mlx.engine.stream();
     defer _ = mlx.mlx_stream_free(s);
     const hidden: c_int = 4;
     const img_id: u32 = 99;
@@ -878,16 +877,16 @@ test "sushi coder GPU grouped layer matches the original uniform bank" {
 }
 
 test "shared expert gate tail admits the joined verifier envelope only" {
-    try testing.expect(trunk_kernels.sharedGateRowsEligible(&.{ 2, 2, 2, 2 }));
-    try testing.expect(trunk_kernels.sharedGateRowsEligible(&.{ 5, 5, 5, 5 }));
-    try testing.expect(trunk_kernels.sharedGateRowsEligible(&.{ 2, 3 }));
-    try testing.expect(trunk_kernels.sharedGateRowsEligible(&.{ 4, 4, 4, 4, 4, 4, 4, 4 }));
-    try testing.expect(trunk_kernels.sharedGateRowsEligible(&@as([32]c_int, @splat(1))));
-    try testing.expect(!trunk_kernels.sharedGateRowsEligible(&.{ 7, 7, 7, 7, 7 }));
-    try testing.expect(!trunk_kernels.sharedGateRowsEligible(&@as([33]c_int, @splat(1))));
-    try testing.expect(!trunk_kernels.sharedGateRowsEligible(&.{1}));
+    try testing.expect(trunk_kernels.sharedGateRowsEligibleFor(&.{ 2, 2, 2, 2 }, 32));
+    try testing.expect(trunk_kernels.sharedGateRowsEligibleFor(&.{ 5, 5, 5, 5 }, 32));
+    try testing.expect(trunk_kernels.sharedGateRowsEligibleFor(&.{ 2, 3 }, 32));
+    try testing.expect(trunk_kernels.sharedGateRowsEligibleFor(&.{ 4, 4, 4, 4, 4, 4, 4, 4 }, 32));
+    try testing.expect(trunk_kernels.sharedGateRowsEligibleFor(&@as([32]c_int, @splat(1)), 32));
+    try testing.expect(!trunk_kernels.sharedGateRowsEligibleFor(&.{ 7, 7, 7, 7, 7 }, 32));
+    try testing.expect(!trunk_kernels.sharedGateRowsEligibleFor(&@as([33]c_int, @splat(1)), 32));
+    try testing.expect(!trunk_kernels.sharedGateRowsEligibleFor(&.{1}, 32));
 
-    // Stream-aware ceiling: Cooler widens to 64 total rows and widths 1..9, while MLX stays at 32.
+    // Cooler ceiling: 64 total rows and widths 1..9.
     for (33..65) |rows| {
         const ones: [64]c_int = @splat(1);
         try testing.expect(trunk_kernels.sharedGateRowsEligibleFor(ones[0..rows], 64));
@@ -909,7 +908,7 @@ test "shared expert gate tail admits the joined verifier envelope only" {
     try testing.expect(!trunk_kernels.sharedGateRowsEligibleFor(&.{ 0, 1 }, 64));
 }
 
-test "Cooler joined router (dense & affine8) and shared gate tail match serial bit-exact through 64 rows with zero late pipelines and MLX 32-row cap" {
+test "Cooler joined router (dense & affine8) and shared gate tail match serial bit-exact through 64 rows with zero late pipelines" {
     const trunk_moe = @import("trunk_moe.zig");
     const mtp_dense_rows = @import("mtp_dense_rows.zig");
     const mtp_qmv = @import("mtp_qmv.zig");
@@ -923,84 +922,7 @@ test "Cooler joined router (dense & affine8) and shared gate tail match serial b
     const gs: c_int = 64;
     var rng = std.Random.DefaultPrng.init(0xB464);
 
-    // 1. Legacy MLX stream keeps its 32-row ceiling (<= 32 engages, 33/40/64 decline to null).
-    {
-        const ms = mlx.gpuStream();
-        var cache = try trunk.KVCache.init(testing.allocator, 0);
-        defer cache.deinit();
-        var t = std.mem.zeroInit(Trunk, .{ .s = ms, .allocator = testing.allocator, .cache = cache });
-        const raw = try test_support.attn256RandBf16Scaled(rng.random(), &.{ n_exp, k }, 0.1, ms);
-        defer _ = mlx.mlx_array_free(raw);
-        const gate = try test_support.attn256RandBf16Scaled(rng.random(), &.{ 1, k }, 0.1, ms);
-        defer _ = mlx.mlx_array_free(gate);
-        var router_w = mlx.mlx_array_new();
-        defer _ = mlx.mlx_array_free(router_w);
-        var gate_w = mlx.mlx_array_new();
-        defer _ = mlx.mlx_array_free(gate_w);
-        try mlx.check(mlx.mlx_transpose_axes(&router_w, raw, &.{ 1, 0 }, 2, ms));
-        try mlx.check(mlx.mlx_transpose_axes(&gate_w, gate, &.{ 1, 0 }, 2, ms));
-        try mlx.check(mlx.mlx_array_eval(router_w));
-        try mlx.check(mlx.mlx_array_eval(gate_w));
-        var wh: [n_exp * k / 4]u32 = undefined;
-        for (&wh) |*v| v.* = rng.random().int(u32);
-        const sh: [n_exp * k / gs]u16 = @splat(0x3b80);
-        const bh: [n_exp * k / gs]u16 = @splat(0xbf00);
-        const aw = mlx.mlx_array_new_data(&wh, &.{ n_exp, k / 4 }, 2, .uint32);
-        defer _ = mlx.mlx_array_free(aw);
-        const asc = mlx.mlx_array_new_data(&sh, &.{ n_exp, k / gs }, 2, .bfloat16);
-        defer _ = mlx.mlx_array_free(asc);
-        const abi = mlx.mlx_array_new_data(&bh, &.{ n_exp, k / gs }, 2, .bfloat16);
-        defer _ = mlx.mlx_array_free(abi);
-
-        const mw_dense = std.mem.zeroInit(MoeMlpWeights, .{
-            .router = Linear{ .dense = router_w },
-            .shared_expert_gate = Linear{ .dense = gate_w },
-        });
-        var aff_solved: @import("linear.zig").Affine.Solved = .{ .bits = 8, .group = gs, .mode = .affine };
-        const mw_aff = std.mem.zeroInit(MoeMlpWeights, .{
-            .router = Linear{ .affine = .{ .w = aw, .s = asc, .b = abi, .solved = &aff_solved } },
-            .shared_expert_gate = Linear{ .dense = gate_w },
-        });
-
-        const calls_saved = trunk.mtp_verify_shared_gate_rows_calls;
-        defer trunk.mtp_verify_shared_gate_rows_calls = calls_saved;
-
-        // 32 rows engages on MLX for dense router, affine8 router, and shared gate.
-        const x32 = try test_support.attn256RandBf16Scaled(rng.random(), &.{ 1, 32, k }, 1, ms);
-        defer _ = mlx.mlx_array_free(x32);
-        const dr0_b = mtp_dense_rows.calls[0];
-        const r32 = (try trunk_moe.moeJoinedRouter(&t, x32, 32, &mw_dense)) orelse return error.MlxRouterDeclined;
-        defer _ = mlx.mlx_array_free(r32);
-        try testing.expect(mtp_dense_rows.calls[0] > dr0_b);
-        const qmv_b = mtp_qmv.rows_arm_calls[0];
-        const ra32 = (try trunk_moe.moeJoinedRouter(&t, x32, 32, &mw_aff)) orelse return error.MlxAffRouterDeclined;
-        defer _ = mlx.mlx_array_free(ra32);
-        try testing.expect(mtp_qmv.rows_arm_calls[0] > qmv_b);
-        const slots4: [4]mlx.mlx_array = .{ x32, x32, x32, x32 };
-        const w4: [4]c_int = @splat(8);
-        const dr1_b = mtp_dense_rows.calls[1];
-        const sg_b = trunk.mtp_verify_shared_gate_rows_calls;
-        const g32 = (try trunk_moe.moeAddSharedGateRows(&t, x32, x32, &slots4, x32, &w4, &mw_dense)) orelse return error.MlxGateDeclined;
-        defer _ = mlx.mlx_array_free(g32);
-        try testing.expect(mtp_dense_rows.calls[1] > dr1_b);
-        try testing.expect(trunk.mtp_verify_shared_gate_rows_calls > sg_b);
-        try mlx.check(mlx.mlx_array_eval(r32));
-        try mlx.check(mlx.mlx_array_eval(ra32));
-        try mlx.check(mlx.mlx_array_eval(g32));
-
-        // 33, 40, 64 decline on MLX.
-        for ([_]c_int{ 33, 40, 64 }) |rows| {
-            const xr = try test_support.attn256RandBf16Scaled(rng.random(), &.{ 1, rows, k }, 1, ms);
-            defer _ = mlx.mlx_array_free(xr);
-            try testing.expect((try trunk_moe.moeJoinedRouter(&t, xr, @intCast(rows), &mw_dense)) == null);
-            try testing.expect((try trunk_moe.moeJoinedRouter(&t, xr, @intCast(rows), &mw_aff)) == null);
-            var wbuf: [64]c_int = @splat(1);
-            var sbuf: [64]mlx.mlx_array = @splat(xr);
-            try testing.expect((try trunk_moe.moeAddSharedGateRows(&t, xr, xr, sbuf[0..@intCast(rows)], xr, wbuf[0..@intCast(rows)], &mw_dense)) == null);
-        }
-    }
-
-    // 2. Cooler stream widens joined dense/affine8 routers & shared gate to 64 rows (widths 1..9), 0 late pipelines after seal, and declines 65.
+    // Cooler stream widens joined dense/affine8 routers & shared gate to 64 rows (widths 1..9), 0 late pipelines after seal, and declines 65.
     const was = mlx.engine.enabled;
     mlx.engine.enabled = true;
     defer test_support.restoreEngine(was);
@@ -1176,7 +1098,7 @@ test "trunk_kernels.computeYarnFreqs matches HF _compute_yarn_parameters (full-a
 test "Trunk.initTrunk drops transformed offset norm and cleans up cleanly on mid-init error" {
     const t = std.testing;
     const alloc = t.allocator;
-    const s = mlx.mlx_default_cpu_stream_new();
+    const s = mlx.engine.stream();
     defer _ = mlx.mlx_stream_free(s);
 
     const putOnes = struct {
@@ -1201,7 +1123,7 @@ test "Trunk.initTrunk drops transformed offset norm and cleans up cleanly on mid
     // and dropping `model.norm.weight`. errdefer must free the owned `final_norm`,
     // weights.deinit() must not double-free, and aliased weights stay intact.
     const cfg = ModelConfig{
-        .model_type = "mimo_v2",
+        .model_type = "synthetic",
         .weight_prefix = "model",
         .expert_layout = .mxfp4_individual,
         .num_hidden_layers = 1,
@@ -1218,113 +1140,7 @@ test "Trunk.initTrunk drops transformed offset norm and cleans up cleanly on mid
     try t.expectEqual(@as(u32, 2), weights.count());
 }
 
-test "initMoeLayers drops fused QKV split sources and widened router while preserving aliased weights" {
-    try test_note.needArchs(&.{"mimo2"});
-    const t = std.testing;
-    const alloc = t.allocator;
-    const s = mlx.mlx_default_cpu_stream_new();
-    defer _ = mlx.mlx_stream_free(s);
-
-    const putOnes = struct {
-        fn f(weights: *model_weights.Weights, name: []const u8, shape: []const c_int, dt: mlx.mlx_dtype, st: mlx.mlx_stream) !void {
-            var arr = mlx.mlx_array_new();
-            errdefer _ = mlx.mlx_array_free(arr);
-            try mlx.check(mlx.mlx_ones(&arr, shape.ptr, @intCast(shape.len), dt, st));
-            try mlx.check(mlx.mlx_array_eval(arr));
-            const key = try weights.allocator.dupe(u8, name);
-            errdefer weights.allocator.free(key);
-            try weights.map.put(key, arr);
-        }
-    }.f;
-
-    // 1-layer MiMo V2 MoE with quantized fused QKV (splits + drops all 3 source tensors)
-    // and bf16 router (widens to f32 + drops bf16 source), while aliased norms/o_proj/experts stay.
-    const hidden: c_int = 64;
-    const q_rows: c_int = 2 * 16;
-    const k_rows: c_int = 1 * 16;
-    const v_rows: c_int = 1 * 8;
-    const qkv_rows: c_int = q_rows + k_rows + v_rows;
-    const experts: c_int = 2;
-    const inter: c_int = 16;
-
-    var weights = model_weights.Weights.init(alloc);
-    defer weights.deinit();
-    try putOnes(&weights, "model.layers.0.input_layernorm.weight", &.{hidden}, .bfloat16, s);
-    try putOnes(&weights, "model.layers.0.post_attention_layernorm.weight", &.{hidden}, .bfloat16, s);
-    try putOnes(&weights, "model.layers.0.self_attn.qkv_proj.weight", &.{ qkv_rows, hidden * 4 / 32 }, .uint32, s);
-    try putOnes(&weights, "model.layers.0.self_attn.qkv_proj.scales", &.{ qkv_rows, hidden / 64 }, .bfloat16, s);
-    try putOnes(&weights, "model.layers.0.self_attn.qkv_proj.biases", &.{ qkv_rows, hidden / 64 }, .bfloat16, s);
-    try putOnes(&weights, "model.layers.0.self_attn.o_proj.weight", &.{ hidden, 2 * 8 }, .bfloat16, s);
-    try putOnes(&weights, "model.layers.0.mlp.gate.weight", &.{ experts, hidden }, .bfloat16, s);
-    try putOnes(&weights, "model.layers.0.mlp.gate.e_score_correction_bias", &.{experts}, .float32, s);
-    try putOnes(&weights, "model.layers.0.mlp.switch_mlp.gate_proj.weight", &.{ experts, inter, hidden }, .bfloat16, s);
-    try putOnes(&weights, "model.layers.0.mlp.switch_mlp.up_proj.weight", &.{ experts, inter, hidden }, .bfloat16, s);
-    try putOnes(&weights, "model.layers.0.mlp.switch_mlp.down_proj.weight", &.{ experts, hidden, inter }, .bfloat16, s);
-    try t.expectEqual(@as(u32, 11), weights.count());
-
-    const cfg = ModelConfig{
-        .model_type = "mimo_v2",
-        .weight_prefix = "model",
-        .expert_layout = .mxfp4_individual,
-        .num_hidden_layers = 1,
-        .hidden_size = @intCast(hidden),
-        .num_attention_heads = 2,
-        .num_key_value_heads = 1,
-        .head_dim = 16,
-        .v_head_dim = 8,
-        .num_experts = @intCast(experts),
-        .num_experts_per_tok = 1,
-        .moe_intermediate_size = @intCast(inter),
-        .first_k_dense_replace = 0,
-        .quant_bits = 4,
-        .quant_group_size = 64,
-        .quant_mode = .affine,
-    };
-    var name_buf: [256]u8 = undefined;
-    const loaded = try trunk.initMoeLayers(alloc, cfg, &weights, &name_buf, s);
-    defer {
-        for (loaded.owned_bf16) |a| _ = mlx.mlx_array_free(a);
-        alloc.free(loaded.owned_bf16);
-        for (loaded.ssm_entries) |*e| {
-            _ = mlx.mlx_array_free(e.conv_state);
-            _ = mlx.mlx_array_free(e.ssm_state);
-        }
-        alloc.free(loaded.ssm_entries);
-        alloc.free(loaded.moe_layers);
-    }
-
-    // Fused QKV triple (3) + widened router (1) = 4 transformed sources dropped; 7 aliased remain.
-    try t.expect(weights.get("model.layers.0.self_attn.qkv_proj.weight") == null);
-    try t.expect(weights.get("model.layers.0.self_attn.qkv_proj.scales") == null);
-    try t.expect(weights.get("model.layers.0.self_attn.qkv_proj.biases") == null);
-    try t.expect(weights.get("model.layers.0.mlp.gate.weight") == null);
-    try t.expectEqual(@as(u32, 7), weights.count());
-
-    // Aliased weights remain intact.
-    try t.expect(weights.get("model.layers.0.input_layernorm.weight") != null);
-    try t.expect(weights.get("model.layers.0.self_attn.o_proj.weight") != null);
-    try t.expect(weights.get("model.layers.0.mlp.gate.e_score_correction_bias") != null);
-    try t.expect(weights.get("model.layers.0.mlp.switch_mlp.gate_proj.weight") != null);
-
-    // Split QKV outputs and widened f32 router are valid, properly shaped, and evaluate cleanly after source drop.
-    const fa = loaded.moe_layers[0].attn.full;
-    try t.expectEqualSlices(c_int, &.{ q_rows, hidden * 4 / 32 }, mlx.getShape(fa.q_w));
-    try t.expectEqualSlices(c_int, &.{ k_rows, hidden * 4 / 32 }, mlx.getShape(fa.k_w));
-    try t.expectEqualSlices(c_int, &.{ v_rows, hidden * 4 / 32 }, mlx.getShape(fa.v_w));
-    const mw = loaded.moe_layers[0].mlp.moe;
-    try t.expectEqual(mlx.mlx_dtype.float32, mlx.mlx_array_dtype(mw.router.weight()));
-    try t.expectEqualSlices(c_int, &.{ hidden, experts }, mlx.getShape(mw.router.weight()));
-    var ev_arr = [_]mlx.mlx_array{ fa.q_w, fa.k_w, fa.v_w, mw.router.weight() };
-    const ev_vec = mlx.mlx_vector_array_new_data(&ev_arr, ev_arr.len);
-    defer _ = mlx.mlx_vector_array_free(ev_vec);
-    try mlx.check(mlx.mlx_eval(ev_vec));
-    try t.expectEqual(@as(u32, 1), mlx.mlx_array_data_uint32(fa.q_w).?[0]);
-    try t.expectEqual(@as(u32, 1), mlx.mlx_array_data_uint32(fa.k_w).?[0]);
-    try t.expectEqual(@as(u32, 1), mlx.mlx_array_data_uint32(fa.v_w).?[0]);
-    try t.expectApproxEqAbs(@as(f32, 1.0), mlx.mlx_array_data_float32(mw.router.weight()).?[0], 1e-6);
-}
-
-test "trunk_ops: geluErf and maskScalars never capture arena stores into TrunkConsts under planActive" {
+test "trunk_ops: maskScalars never captures arena stores into TrunkConsts under planActive" {
     try mlx.requireGpu();
     const core = @import("tensor/core.zig");
     const t = std.testing;
@@ -1341,7 +1157,7 @@ test "trunk_ops: geluErf and maskScalars never capture arena stores into TrunkCo
 
     var xfm = test_support.testTrunk("qwen4_exp");
     xfm.s = s;
-    xfm.closures = .{};
+    xfm.allocator = t.allocator;
     xfm.cells = try trunk.TrunkCells.create(t.allocator);
     defer xfm.cells.destroy(t.allocator);
     {
@@ -1349,7 +1165,7 @@ test "trunk_ops: geluErf and maskScalars never capture arena stores into TrunkCo
         defer w.end();
         const sc = mlx.engine.enter(s);
         defer sc.end();
-        xfm.scalars = try trunk.ScalarConsts.make(s, 1e-6, false, false);
+        xfm.scalars = try trunk.ScalarConsts.make(s, 1e-6);
     }
     defer xfm.scalars.free();
 
@@ -1357,20 +1173,9 @@ test "trunk_ops: geluErf and maskScalars never capture arena stores into TrunkCo
         try core.beginNarrow();
         errdefer core.abortNarrow();
         {
-            var x = mlx.mlx_array_new();
-            defer _ = mlx.mlx_array_free(x);
-            try mlx.check(mlx.mlx_zeros(&x, &[_]c_int{ 1, 4 }, 2, .bfloat16, s));
-
-            xfm.config.hidden_act = .gelu;
-            const g_out = try trunk_ops.computeGeglu(&xfm, x, x);
-            defer _ = mlx.mlx_array_free(g_out);
-            try t.expect(mlx.engine.isOurs(g_out));
-            try t.expect(xfm.cells.consts.?.inv_sqrt2[0] == null);
-
-            xfm.config.hidden_act = .relu_sq;
-            const r_out = try trunk_ops.computeGeglu(&xfm, x, x);
-            defer _ = mlx.mlx_array_free(r_out);
-            try t.expect(mlx.engine.isOurs(r_out));
+            const mask = try xfm.buildBatchedDecodeMask(&.{ 3, 2 }, 6, 1);
+            defer _ = mlx.mlx_array_free(mask);
+            try t.expect(mlx.engine.isOurs(mask));
             try t.expect(xfm.cells.consts.?.mask_zero == null);
             try t.expect(xfm.cells.consts.?.mask_neg_inf == null);
         }

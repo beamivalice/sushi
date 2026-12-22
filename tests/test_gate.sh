@@ -57,19 +57,9 @@ done
 chmod +x "$TMP/bin/taskpolicy" "$TMP/bin/sysctl" "$TMP/py-yes/python3" "$TMP/py-no/python3"
 
 # ---- the repo the gate runs from ----
-MLX_SRC="$TMP/mlx-src"
-g init -q "$MLX_SRC"
-mkdir -p "$MLX_SRC/mlx/backend/metal/kernels"
-echo '// kernel utils' > "$MLX_SRC/mlx/backend/metal/kernels/utils.h"
-g -C "$MLX_SRC" add -A
-g -C "$MLX_SRC" commit -qm mlx
-MLX_SHA12="$(git -C "$MLX_SRC" rev-parse --short=12 HEAD)"
-
 REPO="$TMP/repo"
 g init -q "$REPO"
-mkdir -p "$REPO/tests/lib" "$REPO/scripts" "$REPO/.zig-toolchain" "$REPO/lib/mlx"
-echo "mlx=$MLX_SHA12 target=26.2" > "$REPO/lib/mlx/.version"
-g -C "$REPO" submodule add -q "$MLX_SRC" lib/mlx-src
+mkdir -p "$REPO/tests/lib" "$REPO/scripts" "$REPO/.zig-toolchain" "$REPO/lib"
 cp "$ROOT/tests/gate.sh" "$REPO/tests/" 2> /dev/null
 cp "$ROOT/tests/lib/fixture_envs.sh" "$ROOT/tests/lib/test_log.py" "$ROOT/tests/lib/test_keys.py" "$REPO/tests/lib/" 2> /dev/null
 cp "$ROOT/scripts/gpu-lock.sh" "$REPO/scripts/" 2> /dev/null
@@ -86,16 +76,15 @@ echo "guards $PWD python3=$(command -v python3) untracked=$([ -e tests/untracked
 sleep "${STUB_GUARDS_SLEEP:-0}"
 [ "${STUB_FAIL:-}" != guards ]
 EOF
-printf '.zig-toolchain\nlib/mlx\n' > "$REPO/.gitignore"
+printf '.zig-toolchain\n' > "$REPO/.gitignore"
 cat > "$REPO/.zig-toolchain/zig" << 'EOF'
 #!/bin/bash
 if [ "$1" = version ]; then echo 0.17.1; exit 0; fi
 step=$2
 case " $* " in *" test-build "*) step=build ;; esac
-mlx_src=$([ -f lib/mlx-src/mlx/backend/metal/kernels/utils.h ] && echo yes || echo no)
 gs_out=$(git status --porcelain --untracked-files=no 2>&1) || gs_out="ERR:$gs_out"
 git_status=$([ -z "$gs_out" ] && echo clean || echo "dirty:$gs_out")
-echo "zig $step $PWD mlx_src=$mlx_src git_status=$git_status QWEN4_STQ_TINY=${QWEN4_STQ_TINY:-unset} DSV41_EPI_TINY=${DSV41_EPI_TINY:-unset} shard=${SUSHI_TEST_SHARD:-unset} filter=${SUSHI_TEST_FILTER:-unset} select=${SUSHI_TEST_SELECT:-unset} no_gpu=${SUSHI_TEST_NO_GPU:-unset} gate_dir=${SUSHI_GATE_DIR:-unset} args=$*" >> "$STUB_CALLS"
+echo "zig $step $PWD git_status=$git_status QWEN4_STQ_TINY=${QWEN4_STQ_TINY:-unset} DSV41_EPI_TINY=${DSV41_EPI_TINY:-unset} shard=${SUSHI_TEST_SHARD:-unset} filter=${SUSHI_TEST_FILTER:-unset} select=${SUSHI_TEST_SELECT:-unset} no_gpu=${SUSHI_TEST_NO_GPU:-unset} gate_dir=${SUSHI_GATE_DIR:-unset} args=$*" >> "$STUB_CALLS"
 if [ "$step" = build ]; then touch "$STUB_CALLS.build-started"; fi
 [ "${STUB_FAIL:-}" = "$step" ] && { echo "error: stub $step failed"; exit 1; }
 # unified build (install + lint + ubench + test-build + test-plan): the two binaries (their bytes from STUB_BIN_<name>) and the plan beside them.
@@ -171,7 +160,6 @@ gate -- HEAD~1
 ok "a green gate exits 0" "$RC" "0"
 REC="$GATE_DIR/$SHA1.json"
 ok "the record is named for the resolved sha" "$([ -f "$REC" ] && echo yes || echo no)" "yes"
-ok "lib/mlx sits beside the gate's zig cache, where a cached test binary's rpath finds libmlxc" "$(readlink "$GATE_DIR/lib/mlx")" "$(cd "$REPO/lib/mlx" && pwd -P)"
 ok "  and none for another commit" "$([ -e "$GATE_DIR/$SHA2.json" ] && echo yes || echo no)" "no"
 ok "the record holds the sha" "$(field "$REC" sha)" "$SHA1"
 ok "the record holds the toolchain" "$(field "$REC" zig)" "0.17.1"
@@ -202,8 +190,7 @@ ok "unified build front-end, then the test step" "$(grep -E '^zig ' "$CALLS" | c
 has "  the unified build runs install (sushi + sushibar), lint, ubench, test-build and test-plan with the test step's flags" "$(grep '^zig build ' "$CALLS")" "args=build install lint ubench test-build test-plan -Doptimize=ReleaseFast"
 ok "the gate keeps each run step's key" "$(cut -f1 "$GATE_DIR/$SHA1.logs/step-keys.tsv" 2> /dev/null | tr '\n' ',')" "test-host,test-rest,"
 ok "the steps run in the gate dir's one worktree path, so a rebuild of the same code is the same binary" "$(sed -n 's/^zig build \([^ ]*\) .*/\1/p' "$CALLS")" "$GATE_DIR/worktree"
-has "the worktree borrows lib/mlx-src/mlx for sushi.metallib" "$(grep '^zig build ' "$CALLS")" "mlx_src=yes"
-has "  while keeping git status clean on the submodule path" "$(grep '^zig build ' "$CALLS")" "git_status=clean"
+has "  while keeping git status clean" "$(grep '^zig build ' "$CALLS")" "git_status=clean"
 has "the guards run immediately beside the build and test steps" "$(grep '^guards ' "$CALLS")" "beside=yes"
 ok "every step runs under taskpolicy -a" "$(grep -c '^taskpolicy ' "$CALLS")" "3"
 WT_DIR="$(sed -n 's/^zig build \([^ ]*\) .*/\1/p' "$CALLS")"
@@ -430,14 +417,6 @@ gate -- no-such-ref
 ok "a ref that names no commit refuses" "$([ "$RC" -ne 0 ] && echo yes || echo no)" "yes"
 has "  naming it" "$OUT" "no-such-ref"
 
-mv "$REPO/lib/mlx-src/mlx" "$REPO/lib/mlx-src/mlx.bak"
-gate -- HEAD
-ok "a missing lib/mlx-src/mlx refuses" "$([ "$RC" -ne 0 ] && echo yes || echo no)" "yes"
-has "  naming lib/mlx-src/mlx" "$OUT" "lib/mlx-src/mlx"
-ok "  before any step" "$(grep -c -E '^(zig|guards) ' "$CALLS")" "0"
-ok "  and removing its worktree" "$(worktrees)" "1"
-mv "$REPO/lib/mlx-src/mlx.bak" "$REPO/lib/mlx-src/mlx"
-
 echo "── env scrubbing and test-count floor ──"
 rm -rf "$GATE_DIR"
 gate SUSHI_TEST_SHARD=0/4 SUSHI_TEST_FILTER=only_one SUSHI_TEST_SELECT=foo SUSHI_TEST_NO_GPU=1 -- HEAD
@@ -471,50 +450,6 @@ ok "  before any step" "$(grep -c -E '^(zig|guards) ' "$CALLS")" "0"
 gate SUSHI_GATE_MIN_TESTS=abc -- HEAD
 ok "non-numeric SUSHI_GATE_MIN_TESTS refuses" "$([ "$RC" -ne 0 ] && echo yes || echo no)" "yes"
 ok "  before any step" "$(grep -c -E '^(zig|guards) ' "$CALLS")" "0"
-
-echo "── lib/mlx/.version verification ──"
-rm -f "$REPO/lib/mlx/.version"
-gate -- HEAD
-ok "missing lib/mlx/.version refuses" "$([ "$RC" -ne 0 ] && echo yes || echo no)" "yes"
-has "  naming .version and lib/mlx-src" "$OUT" "lib/mlx/.version is missing"
-ok "  before any step" "$(grep -c -E '^(zig|guards) ' "$CALLS")" "0"
-
-echo "mlx=deadbeef0000 target=26.2" > "$REPO/lib/mlx/.version"
-gate -- HEAD
-ok "mismatched mlx= SHA in lib/mlx/.version refuses" "$([ "$RC" -ne 0 ] && echo yes || echo no)" "yes"
-has "  naming the stale SHA" "$OUT" "mlx=deadbeef0000"
-has "  and the pinned SHA" "$OUT" "$MLX_SHA12"
-ok "  before any step" "$(grep -c -E '^(zig|guards) ' "$CALLS")" "0"
-
-echo "mlx=${MLX_SHA12:0:6} target=26.2" > "$REPO/lib/mlx/.version"
-gate -- HEAD
-ok "a too-short mlx= prefix in lib/mlx/.version refuses" "$([ "$RC" -ne 0 ] && echo yes || echo no)" "yes"
-ok "  before any step" "$(grep -c -E '^(zig|guards) ' "$CALLS")" "0"
-
-echo "target=26.2" > "$REPO/lib/mlx/.version"
-gate -- HEAD
-ok "missing mlx= key in lib/mlx/.version refuses" "$([ "$RC" -ne 0 ] && echo yes || echo no)" "yes"
-has "  naming mlx=" "$OUT" "has no mlx= entry"
-ok "  before any step" "$(grep -c -E '^(zig|guards) ' "$CALLS")" "0"
-
-MLXC_SRC="$TMP/mlxc-src"
-g init -q "$MLXC_SRC"
-echo '// mlxc' > "$MLXC_SRC/CMakeLists.txt"
-g -C "$MLXC_SRC" add -A
-g -C "$MLXC_SRC" commit -qm mlxc
-MLXC_SHA12="$(git -C "$MLXC_SRC" rev-parse --short=12 HEAD)"
-g -C "$REPO" submodule add -q "$MLXC_SRC" lib/mlxc-src
-g -C "$REPO" commit -qm "pin mlxc-src"
-echo "mlx=$MLX_SHA12 mlxc=000000000000 target=26.2" > "$REPO/lib/mlx/.version"
-gate -- HEAD
-ok "mismatched mlxc= SHA in lib/mlx/.version refuses" "$([ "$RC" -ne 0 ] && echo yes || echo no)" "yes"
-has "  naming the stale mlxc SHA" "$OUT" "mlxc=000000000000"
-has "  and the pinned mlxc SHA" "$OUT" "$MLXC_SHA12"
-ok "  before any step" "$(grep -c -E '^(zig|guards) ' "$CALLS")" "0"
-
-echo "mlx=$MLX_SHA12 mlxc=$MLXC_SHA12 target=26.2" > "$REPO/lib/mlx/.version"
-gate -- HEAD
-ok "matching mlx= and mlxc= SHAs in lib/mlx/.version pass" "$RC" "0"
 
 printf '%s\n' 'const test_log = b.option([]const u8, "test-log", "");' 'const cut = b.option(bool, "fixture-cut", "");' \
   'const skip = b.option([]const []const u8, "test-skip-step", "");' > "$REPO/build.zig"

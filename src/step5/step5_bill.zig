@@ -6,7 +6,7 @@ const ledger = @import("../billing/ledger.zig");
 const model_mod = @import("../model.zig");
 const bills_policy = @import("../billing/policy.zig");
 const bills_ledger = @import("../billing/ledger_plan.zig");
-const server_state = @import("../server_state.zig");
+const server_state = @import("../runtime_state.zig");
 const pool_class = @import("../tensor/pool_class.zig");
 const plan_region = @import("../tensor/plan/plan_region.zig");
 const row_store = @import("../row_store.zig");
@@ -210,11 +210,10 @@ fn kvBufsPerLayer(kv_bits: u64) u64 {
 
 /// MLX-free joined-rows cap matching `step5_plan.joinedRows` (`32` on NAX, `16` on SIMD).
 pub fn joinedRowsCap(config: *const model_mod.ModelConfig) u64 {
-    if (!@import("../cooler_side.zig").onEngine(config)) return 1;
     const exl3 = @import("sushi_exl3");
     const hw_max: usize = if (exl3.kernels.gemmNaxOn()) @intCast(exl3.policy.NAX_ROWS_MAX) else @intCast(exl3.policy.ROWS_SMAT_MAX);
     if (config.expert_resident) return hw_max;
-    const c = config.step5 orelse return 1;
+    const c = step5_config.ofPtr(config) orelse return 1;
     if (c.moe_num_experts == 0 or c.moe_top_k == 0 or hw_max <= 1) return 1;
     // Matches `arch/sched.streamedRowsCap` (`streamed_cold_headroom = 3`), MLX-free for host tests.
     const cold_excess = (c.moe_num_experts -| config.expert_cache_slots) -| c.moe_top_k;
@@ -237,7 +236,7 @@ pub fn checkpointCap(config: *const model_mod.ModelConfig, chunk: u64) u64 {
     const base = bills_policy.launchCheckpointStride(config);
     const stride: u64 = bills_ledger.walkStride(config, base, chunk);
     if (stride == 0 or !prefix_cache_mod.ssdFirstActive(config, bills_policy.diskTierOn(config), bills_policy.ramTierOn(config))) return 0;
-    return server_state.disk_writer_permit_bytes;
+    return server_state.shared().disk_writer_permit_bytes;
 }
 
 /// Exact pool-classed bytes of one `MtpRequestState` after `reserve()` (active sliding rings + rollback mark rings +
@@ -393,8 +392,8 @@ pub const kv_offload = struct {
     pub const policy: kv_offload_types.Policy = .host_predictive_exact;
 
     pub fn pageGeometry(config: *const model_mod.ModelConfig, kv_bits: u8) kv_offload_types.PageGeometry {
-        const c = config.step5 orelse return .{};
-        return pageGeometryFor(&c, kv_bits);
+        const c = step5_config.ofPtr(config) orelse return .{};
+        return pageGeometryFor(c, kv_bits);
     }
 };
 
@@ -435,16 +434,16 @@ pub fn ledgerTermsOffloaded(c: *const step5_config.Config, kv_bits: u64, joined:
 
 /// `arch.bill` hook called by `bills_policy.diskBytesPerToken`.
 pub fn diskTokenBytes(config: *const model_mod.ModelConfig, kv_bits: u64) ?u64 {
-    const c = config.step5 orelse return null;
-    return diskBytesPerToken(&c, kv_bits);
+    const c = step5_config.ofPtr(config) orelse return null;
+    return diskBytesPerToken(c, kv_bits);
 }
 
 /// `arch.bill` hook called by `bills.ledgerTermsAt`: closed-form static-ledger terms for Step-5.
 pub fn ledgerTerms(config: *const model_mod.ModelConfig, kv_bits: u64, chunk: u64) ?Terms {
-    const c = config.step5 orelse return null;
+    const c = step5_config.ofPtr(config) orelse return null;
     const mtp_on = config.stream_mtp_head and c.num_nextn_predict_layers > 0;
-    if (config.kv_offload_active) return ledgerTermsOffloaded(&c, kv_bits, joinedRowsCap(config), checkpointCap(config, chunk), mtp_on);
-    return ledgerTermsForWithMtp(&c, kv_bits, joinedRowsCap(config), checkpointCap(config, chunk), mtp_on);
+    if (config.kv_offload_active) return ledgerTermsOffloaded(c, kv_bits, joinedRowsCap(config), checkpointCap(config, chunk), mtp_on);
+    return ledgerTermsForWithMtp(c, kv_bits, joinedRowsCap(config), checkpointCap(config, chunk), mtp_on);
 }
 
 /// Host-tier mirror of `tensor/quantized.partialsBytesMost` (pure integer math so `step5_bill.zig` stays
@@ -588,16 +587,16 @@ pub fn encodeArenaBytes(c: *const step5_config.Config, v: step5_config.VisionCon
 /// under-bills a vision-enabled load's arena and causes `--memory-budget-gb` to over-allocate expert slots.
 pub fn visionEncodeArenaFloor(config: *const model_mod.ModelConfig) u64 {
     if (!config.keeps_tower) return 0;
-    const c = config.step5 orelse return 0;
+    const c = step5_config.ofPtr(config) orelse return 0;
     const v = c.vision_config orelse return 0;
     const g: u64 = v.baseGrid();
-    return encodeArenaBytes(&c, v, g *| g);
+    return encodeArenaBytes(c, v, g *| g);
 }
 
-/// Pre-load chunk transient floor hook (`bills_mlx.chunkCostLending` -> `warmChunkPeakBytes` / `warmFloorChunkBytes`):
+/// Pre-load chunk transient floor hook (`bills_policy.chunkCostLending` -> `warmChunkPeakBytes` / `warmFloorChunkBytes`):
 /// bounds the text prefill transient from below by `visionEncodeArenaFloor` when the vision tower is kept (`keeps_tower`).
 pub fn chunkTransientFloor(config: *const model_mod.ModelConfig) ?u64 {
-    if (config.step5 == null) return null;
+    if (step5_config.ofPtr(config) == null) return null;
     return visionEncodeArenaFloor(config);
 }
 
@@ -651,7 +650,7 @@ test "step5 bill: release per-token rates, D97 figures, SWA rings, and pending b
     try testing.expectEqual(@as(u64, 321_814_528), pointsBytes(&c, 6));
     try testing.expectEqual(@as(u64, 226_852_864), pointsBytes(&c, 4));
 
-    const mc = model_mod.ModelConfig{ .model_type = "step5_vl", .step5 = c };
+    const mc = (model_mod.ModelConfig{ .model_type = "step5_vl" }).withOwnConfig(c);
     for ([_]struct { bits: u64, want: u64 }{
         .{ .bits = 16, .want = 84_663 },
         .{ .bits = 8, .want = 45_333 },
@@ -703,7 +702,7 @@ test "step5 bill: ledgerTerms upper-bounds pool-classed stateBytes + logitsBytes
     // `joinedRowsCap` matches NAX = 64 vs SIMD = 16 (and streamed cache scaling).
     {
         const exl3 = @import("sushi_exl3");
-        var cfg = model_mod.ModelConfig{ .model_type = "step5_vl", .expert_resident = true, .cooler = .{ .for_test = true }, .step5 = release };
+        var cfg = (model_mod.ModelConfig{ .model_type = "step5_vl", .expert_resident = true }).withOwnConfig(release);
         {
             const scope = exl3.device.forceMatrix(true);
             defer scope.end();
@@ -744,7 +743,7 @@ test "step5 bill: visionEncodeArenaFloor and chunkTransientFloor price the D97 e
     const c = try step5_config.parseSlice(a, json);
     const MiB: u64 = 1 << 20;
 
-    var config = model_mod.ModelConfig{ .model_type = "step5_vl", .step5 = c, .has_vision = true };
+    var config = (model_mod.ModelConfig{ .model_type = "step5_vl", .has_vision = true }).withOwnConfig(c);
     config.keeps_tower = false;
     try testing.expectEqual(@as(u64, 0), visionEncodeArenaFloor(&config));
     try testing.expectEqual(@as(?u64, 0), chunkTransientFloor(&config));
@@ -759,10 +758,10 @@ test "step5 bill: visionEncodeArenaFloor and chunkTransientFloor price the D97 e
     // At 52x52 (`n_seq = 2704`), BF16 `c_proj` (`8960 -> 1536`) triggers high-K Split-K NAX (`8960 >= 3 * 2704`)
     // whereas affine q8 runs single-pass `qmm` (`floor_q8 <= floor_bf16`); at small grids (`n = 16`), q8 splits too.
     var q8_cfg = config;
-    q8_cfg.step5.?.vision_config.?.quant = .{ .bits = 8, .group = 64 };
+    step5_config.ofMut(&q8_cfg).?.vision_config.?.quant = .{ .bits = 8, .group = 64 };
     const floor_q8 = visionEncodeArenaFloor(&q8_cfg);
     try testing.expect(floor_q8 >= 2_400 * MiB and floor_q8 <= floor_bf16);
-    try testing.expect(encodeArenaBytes(&c, q8_cfg.step5.?.vision_config.?, 16) > 0);
+    try testing.expect(encodeArenaBytes(&c, step5_config.ofPtr(&q8_cfg).?.vision_config.?, 16) > 0);
     try testing.expectEqual(@as(u64, 0), encodeArenaBytes(&c, c.vision_config.?, 0));
     var v_zero_g = c.vision_config.?;
     v_zero_g.quant = .{ .bits = 8, .group = 0 };
@@ -816,7 +815,7 @@ test "R5B-04b: step5 checkpointCap keeps copy_cap when RAM and SSD prefix tiers 
     const a = testing.allocator;
     const json = try step5_config.allocReleaseConfigJson(a);
     defer a.free(json);
-    var cfg = model_mod.ModelConfig{ .model_type = "step5_vl", .step5 = try step5_config.parseSlice(a, json) };
+    var cfg = (model_mod.ModelConfig{ .model_type = "step5_vl" }).withOwnConfig(try step5_config.parseSlice(a, json));
     cfg.prefix_cache.stamped = true;
     cfg.prefix_cache.plan = .{
         .disk = .{ .mode = .cap, .bytes = 20 << 30, .source = .default },
@@ -827,7 +826,7 @@ test "R5B-04b: step5 checkpointCap keeps copy_cap when RAM and SSD prefix tiers 
     try testing.expect(prefix_cache_mod.ssdFirstActive(&cfg, true, true));
 
     const terms = ledgerTerms(&cfg, 8, 4096).?;
-    try testing.expectEqual(server_state.disk_writer_permit_bytes, terms.copy_cap);
+    try testing.expectEqual(server_state.shared().disk_writer_permit_bytes, terms.copy_cap);
 }
 
 test "step5: scores_picked_keys gives chunkCeiling == 16384 and accepts prefill_chunk_min = 16384 despite head_dim == 192" {
@@ -836,9 +835,9 @@ test "step5: scores_picked_keys gives chunkCeiling == 16384 and accepts prefill_
     const model_parse = @import("../model_parse.zig");
     const arch_flags = @import("../arch/flags.zig");
     const model_settings = @import("../model_settings.zig");
-    const saved = settings_resolve.launch;
-    defer settings_resolve.launch = saved;
-    settings_resolve.launch = .{};
+    const saved = settings_resolve.shared().launch;
+    defer settings_resolve.shared().launch = saved;
+    settings_resolve.shared().launch = .{};
 
     const json = try step5_config.allocReleaseConfigJson(a);
     defer a.free(json);
@@ -934,12 +933,13 @@ test "step5 bill: offloaded ledger terms drop the sparse layers' KV rows and add
 
 test "step5 bill: ledgerTerms picks the offloaded terms only when the load plan activated KV offload" {
     const a = testing.allocator;
-    var cfg = model_mod.ModelConfig{ .model_type = "step5_vl", .step5 = try releaseConfig(a) };
+    var cfg = (model_mod.ModelConfig{ .model_type = "step5_vl" }).withOwnConfig(try releaseConfig(a));
     const base = ledgerTerms(&cfg, 8, 4096).?;
     cfg.kv_offload_active = true;
     const off = ledgerTerms(&cfg, 8, 4096).?;
     try testing.expect(off.per_token < base.per_token);
-    try testing.expectEqual(ledgerTermsOffloaded(&cfg.step5.?, 8, joinedRowsCap(&cfg), checkpointCap(&cfg, 4096), cfg.stream_mtp_head and cfg.step5.?.num_nextn_predict_layers > 0).per_token, off.per_token);
+    const own_cfg = step5_config.ofPtr(&cfg).?;
+    try testing.expectEqual(ledgerTermsOffloaded(own_cfg, 8, joinedRowsCap(&cfg), checkpointCap(&cfg, 4096), cfg.stream_mtp_head and own_cfg.num_nextn_predict_layers > 0).per_token, off.per_token);
     cfg.kv_offload_active = false;
     try testing.expectEqual(base.per_token, ledgerTerms(&cfg, 8, 4096).?.per_token);
 }
@@ -979,12 +979,12 @@ test "step5 bill: D97 pin headroom caps admitted concurrency exactly at the pool
 test "step5 bill: arch/kv_offload dispatches Step-5 pageGeometry, supported, and policy MLX-free" {
     const arch_kv_offload = @import("../arch/kv_offload.zig");
     const c = try releaseConfig(testing.allocator);
-    const cfg: model_mod.ModelConfig = .{ .model_type = "step5_vl", .step5 = c };
+    const cfg = (model_mod.ModelConfig{ .model_type = "step5_vl" }).withOwnConfig(c);
     try testing.expect(arch_kv_offload.supported(&cfg));
     try testing.expectEqual(kv_offload_types.Policy.host_predictive_exact, arch_kv_offload.policyOf(&cfg));
     for ([_]u8{ 16, 8, 6, 4 }) |bits| {
         try testing.expectEqual(pageGeometryFor(&c, bits), arch_kv_offload.pageGeometry(&cfg, bits));
     }
-    const empty_step5: model_mod.ModelConfig = .{ .model_type = "step5_vl", .step5 = null };
+    const empty_step5: model_mod.ModelConfig = .{ .model_type = "step5_vl" };
     try testing.expect(!arch_kv_offload.supported(&empty_step5));
 }

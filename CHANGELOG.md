@@ -4,6 +4,25 @@ sushi began as a fork of [mlx-serve](https://github.com/ddalcu/mlx-serve) and wa
 mlx-serve commit `ef5e667` (two commits after mlx-serve v26.9.4). This file covers sushi's own changes since then;
 earlier history is mlx-serve's, in that project's changelog.
 
+## Unreleased
+
+### Sushi 2.0 Preview 1 (`2.0.0-preview1`) — 100% Native Cooler Engine (Zero MLX)
+
+- **Zero MLX, Zero C++, Zero Homebrew Runtime Dependencies**:
+  - Removed all MLX submodules, `libmlx` / `libmlxc` / `libc++` linkage, `mlx.metallib`, and legacy MLX runtime fallbacks. `sushi`, `bento`, `sushibar`, and `libsushi_engine.dylib` link strictly against Apple system frameworks (`Metal`, `Foundation`, `CoreFoundation`, `IOKit`, `IOSurface`, `AVFoundation`, `CoreMedia`, `CoreGraphics`, `ImageIO`, `libSystem`, `libobjc`).
+  - Pure-Zig WebP decoder (`src/webp/`) replaces external `libwebp` / `libsharpyuv`.
+  - Requires macOS 26.2+ on Apple Silicon.
+- **Supported Architectures (100% Native Cooler)**:
+  - `Mistral 5` (NemoChonk Flash / Nano — STQ & Lossless MXFP4), `DeepSeek-V4.1`, `Qwen4` (STQ), and `Step-5` (including `Qwen3.8-Flash-Next`).
+  - Removed deprecated legacy MLX-only architectures (`GLM-5` / `GLM-5.x`, `MiMo-V2`, `HY-V4`, legacy `DFlash2` drafters) and legacy MLX-only engine flags (`--qwen-mlx-engine`, `--ds41-mlx-engine`).
+- **Parallel Compile Units & Build Speedups**:
+  - Split `sushi`, `bento`, and `libsushi_engine.dylib` into 20 isolated parallel `.o` compile units (`cooler`, `exl3`, `metallib_resolve`, `engram`, `media`, `server_api`, `engine`, `host`, 4 per-arch units, 7 `bento*` units, `webp`), enforced by `unit-closure` in `tests/hermetic_guards.sh`.
+  - Unified C/ObjC shims with `-O3 -fvisibility=hidden`, shared stateless `metallib_resolve_test.o` across GPU test binaries and `sushi-ubench`, and skipped discarded double `sushi.metallib` compilation during CI `engine-dylib` builds (`-Dno-metallib=true`).
+- **Fixes & Speedups Carried from `main` (`#1373`–`#1382`)**:
+  - Mistral 5 decode-end GDP/SSM restore points for append-only follow-ups (`#1373`, `#1378`), board worker stale-error cleanup (`#1379`), Hugging Face cache snapshot settings persistence across revisions (`#1380`), joined speculative effective memory bandwidth accounting (`#1381`), and partial miss-only settle redo on shared-LoRA streamed DeepSeek-V4.1 layers (`#1382`).
+
+---
+
 ## v1.11.2 — Adaptive Expert Streaming, Composable Budgets, PAIR1 Roofline & Sushi 2.0 Deprecations (2026-12-21)
 
 ![Sushi v1.11.2 Expert Streaming WebUI](https://raw.githubusercontent.com/beamivalice/sushi/main/docs/assets/webui-expert-streaming.png)

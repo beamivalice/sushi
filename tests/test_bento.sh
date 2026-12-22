@@ -3,7 +3,7 @@
 # test_bento.sh — standalone zero-MLX `bento` converter binary:
 #   1. `zig build bento` builds `zig-out/bin/bento` without compiling `sushi`.
 #   2. `bento` links ZERO `libmlxc`, `libmlx`, `libjaccl`, `libc++`, `libwebp`, `/opt/homebrew/`, or `mlx*` symbols.
-#   3. `sushi` sheds `Accelerate.framework` alongside `sushi_encoder`.
+#   3. `sushi` sheds `Accelerate.framework` alongside `sushi_bento`.
 #   4. `bento` clean verb tree (`pack`, `quant`, `dequant`, `verify`, `fold loop|dspark`, `vision`),
 #      per-command `--help`, `--version`, retired-verb refusal, and removed `sushi convert` refusal (no execv).
 #
@@ -39,8 +39,8 @@ if ! taskpolicy -a "$ZIG" build bento -Doptimize=ReleaseFast --summary all >"$TM
 fi
 check "zig build bento produces zig-out/bin/bento" test -x zig-out/bin/bento
 check "zig build bento does not compile sushi" bash -c '! grep -q "compile exe sushi" "'"$TMP/bento-build.out"'"'
-check "zig build bento -Darchs=glm5 refuses incompatible subset naming -Darchs" bash -c '
-  if "'"$ZIG"'" build bento -Darchs=glm5 >"'"$TMP/bento-bad-archs.out"'" 2>&1; then
+check "zig build bento -Darchs=step5 refuses incompatible subset naming -Darchs" bash -c '
+  if "'"$ZIG"'" build bento -Darchs=step5 >"'"$TMP/bento-bad-archs.out"'" 2>&1; then
     exit 1
   fi
   grep -q -- "-Darchs" "'"$TMP/bento-bad-archs.out"'"

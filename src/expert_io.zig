@@ -1,4 +1,5 @@
 const std = @import("std");
+const shared_cell = @import("shared_cell.zig");
 const io_util = @import("io_util.zig");
 const uncached_read = @import("uncached_read.zig");
 const mlx = @import("mlx.zig");
@@ -922,35 +923,37 @@ pub const Lease = struct {
     id: u64,
 };
 
-/// Bytes mapped by live PageSlabs: sushi-owned memory MLX sees through no-copy imports (`/props` owned_bytes).
-pub var slab_bytes: std.atomic.Value(u64) = .init(0);
-
-/// Tracks only live owned `PageSlab`s whose initial `mlock` failed (empty on the happy path),
-/// so `retryUnpinned` can re-pin them after transient load-time memory drops.
-/// Uses `pthread_mutex_t` (not a busy-wait spinlock) so concurrent `PageSlab.destroy` sleeps
-/// cleanly if `retryUnpinned` is mid-`mlock(2)`, and `retryUnpinned` releases the mutex between
-/// slabs so concurrent create/destroy can interleave without starving.
-var failed_pin_mu: std.c.pthread_mutex_t = .{};
-var failed_pin_count: std.atomic.Value(usize) = .init(0);
-var failed_pin_gen: std.atomic.Value(u64) = .init(0);
-var failed_pin_slabs: std.ArrayList(*PageSlab) = .empty;
+pub const SharedState = struct {
+    slab_bytes: std.atomic.Value(u64) = .init(0),
+    failed_pin_mu: std.c.pthread_mutex_t = .{},
+    failed_pin_count: std.atomic.Value(usize) = .init(0),
+    failed_pin_gen: std.atomic.Value(u64) = .init(0),
+    failed_pin_slabs: std.ArrayList(*PageSlab) = .empty,
+    aliased_imports: std.atomic.Value(u64) = .init(0),
+    fallback_imports: std.atomic.Value(u64) = .init(0),
+};
+pub const state_cell = shared_cell.Shared(SharedState, "expert_io_state", .{});
+pub inline fn shared() *SharedState {
+    return state_cell.get();
+}
 
 fn lockFailedPins() void {
-    _ = std.c.pthread_mutex_lock(&failed_pin_mu);
+    _ = std.c.pthread_mutex_lock(&shared().failed_pin_mu);
 }
 
 fn unlockFailedPins() void {
-    _ = std.c.pthread_mutex_unlock(&failed_pin_mu);
+    _ = std.c.pthread_mutex_unlock(&shared().failed_pin_mu);
 }
 
 /// Retries `mlock` on any live owned `PageSlab` that failed to pin during load.
 pub fn retryUnpinned() void {
-    if (failed_pin_count.load(.acquire) == 0) return;
-    const gen = failed_pin_gen.fetchAdd(1, .monotonic) + 1;
+    const st = shared();
+    if (st.failed_pin_count.load(.acquire) == 0) return;
+    const gen = st.failed_pin_gen.fetchAdd(1, .monotonic) + 1;
     while (true) {
         lockFailedPins();
         var pick: ?usize = null;
-        for (failed_pin_slabs.items, 0..) |slab, idx| {
+        for (st.failed_pin_slabs.items, 0..) |slab, idx| {
             if (slab.last_retry_gen < gen) {
                 pick = idx;
                 break;
@@ -960,11 +963,11 @@ pub fn retryUnpinned() void {
             unlockFailedPins();
             return;
         };
-        const slab = failed_pin_slabs.items[idx];
+        const slab = st.failed_pin_slabs.items[idx];
         slab.last_retry_gen = gen;
         if (wired_pin.retryPin(slab.bytes.ptr, slab.bytes.len, &slab.pin_state)) {
-            _ = failed_pin_slabs.swapRemove(idx);
-            _ = failed_pin_count.fetchSub(1, .acq_rel);
+            _ = st.failed_pin_slabs.swapRemove(idx);
+            _ = st.failed_pin_count.fetchSub(1, .acq_rel);
         }
         unlockFailedPins();
     }
@@ -999,14 +1002,15 @@ pub const PageSlab = struct {
         );
         const pin_state = wired_pin.pin(mapped.ptr, mapped.len);
         slab.* = .{ .allocator = allocator, .bytes = @alignCast(mapped), .pin_state = pin_state };
+        const st = shared();
         if (pin_state == .failed) {
             lockFailedPins();
             defer unlockFailedPins();
-            if (failed_pin_slabs.append(std.heap.c_allocator, slab)) |_| {
-                _ = failed_pin_count.fetchAdd(1, .acq_rel);
+            if (st.failed_pin_slabs.append(std.heap.c_allocator, slab)) |_| {
+                _ = st.failed_pin_count.fetchAdd(1, .acq_rel);
             } else |_| {}
         }
-        _ = slab_bytes.fetchAdd(slab.bytes.len, .monotonic);
+        _ = st.slab_bytes.fetchAdd(slab.bytes.len, .monotonic);
         return slab;
     }
 
@@ -1023,19 +1027,20 @@ pub const PageSlab = struct {
         fill_marks.remove(@intFromPtr(self.bytes.ptr));
         self.live.deinit(allocator);
         if (self.owns_mapping) {
-            if (failed_pin_count.load(.acquire) > 0) {
+            const st = shared();
+            if (st.failed_pin_count.load(.acquire) > 0) {
                 lockFailedPins();
                 defer unlockFailedPins();
-                for (failed_pin_slabs.items, 0..) |s, idx| {
+                for (st.failed_pin_slabs.items, 0..) |s, idx| {
                     if (s == self) {
-                        _ = failed_pin_slabs.swapRemove(idx);
-                        _ = failed_pin_count.fetchSub(1, .acq_rel);
+                        _ = st.failed_pin_slabs.swapRemove(idx);
+                        _ = st.failed_pin_count.fetchSub(1, .acq_rel);
                         break;
                     }
                 }
             }
             wired_pin.unpin(self.bytes.ptr, self.bytes.len, &self.pin_state);
-            _ = slab_bytes.fetchSub(self.bytes.len, .monotonic);
+            _ = st.slab_bytes.fetchSub(self.bytes.len, .monotonic);
             std.posix.munmap(self.bytes);
         }
         allocator.destroy(self);
@@ -1203,8 +1208,7 @@ pub const ImportedOperand = struct {
     host_ptr: *const anyopaque,
 };
 
-pub var aliased_imports: std.atomic.Value(u64) = .init(0);
-pub var fallback_imports: std.atomic.Value(u64) = .init(0);
+
 
 fn payloadRelease(raw: ?*anyopaque) callconv(.c) void {
     const payload: *ImportPayload = @ptrCast(@alignCast(raw orelse return));
@@ -1272,29 +1276,30 @@ pub fn importHostBytes(
             else
                 mlx.engine.wrapMapped(bytes.ptr, shape, dtype, @ptrCast(payload), payloadRelease));
         if (array.ctx == null) return error.ImportFailed;
-        _ = aliased_imports.fetchAdd(1, .monotonic);
+        _ = shared().aliased_imports.fetchAdd(1, .monotonic);
         return .{ .array = array, .aliased = true, .data_ptr = @ptrCast(bytes.ptr), .host_ptr = @ptrCast(bytes.ptr) };
     }
     const array = if (opts.copy)
         try mlx.newData(@ptrCast(bytes.ptr), shape, dtype)
+    else if (opts.aliased)
+        (if (opts.fillable)
+            mlx.engine.wrapMappedAliasedFillable(bytes.ptr, shape, dtype, @ptrCast(payload), payloadRelease)
+        else
+            mlx.engine.wrapMappedAliased(bytes.ptr, shape, dtype, @ptrCast(payload), payloadRelease))
     else
-        mlx.mlx_array_new_data_managed_payload(
-            @ptrCast(bytes.ptr),
-            shape.ptr,
-            @intCast(shape.len),
-            dtype,
-            @ptrCast(payload),
-            payloadRelease,
-        );
+        (if (opts.fillable)
+            mlx.engine.wrapMappedFillable(bytes.ptr, shape, dtype, @ptrCast(payload), payloadRelease)
+        else
+            mlx.engine.wrapMapped(bytes.ptr, shape, dtype, @ptrCast(payload), payloadRelease));
     if (array.ctx == null) return error.ImportFailed;
     errdefer _ = mlx.mlx_array_free(array);
     if (mlx.mlx_array_eval(array) != 0) return error.ImportFailed;
     const got = dataPointerOf(array, dtype);
     const aliased = !opts.copy and got != null and @intFromPtr(got.?) == @intFromPtr(bytes.ptr);
     if (aliased) {
-        _ = aliased_imports.fetchAdd(1, .monotonic);
+        _ = shared().aliased_imports.fetchAdd(1, .monotonic);
     } else {
-        _ = fallback_imports.fetchAdd(1, .monotonic);
+        _ = shared().fallback_imports.fetchAdd(1, .monotonic);
         if (opts.copy) payloadRelease(@ptrCast(payload));
     }
     return .{ .array = array, .aliased = aliased, .data_ptr = got, .host_ptr = @ptrCast(bytes.ptr) };
@@ -2273,14 +2278,14 @@ test "expert io import aliases a page slab and sees the bytes written while fill
 
     var payload: ImportPayload = .{};
     const shape = [_]c_int{@intCast(elements)};
-    const before = aliased_imports.load(.monotonic);
+    const before = shared().aliased_imports.load(.monotonic);
     const operand = try importSlab(slab, &shape, .bfloat16, &payload, .{});
     defer _ = mlx.mlx_array_free(operand.array);
     if (!operand.aliased) {
         benchPrint("[expert-io] import did not alias: slab {x} mlx {x}\n", .{ @intFromPtr(operand.host_ptr), @intFromPtr(operand.data_ptr orelse @as(*const anyopaque, operand.host_ptr)) });
     }
     try t.expect(operand.aliased);
-    try t.expectEqual(before + 1, aliased_imports.load(.monotonic));
+    try t.expectEqual(before + 1, shared().aliased_imports.load(.monotonic));
 
     const s = mlx.gpuStream();
     var sum = mlx.mlx_array_new();
@@ -2311,11 +2316,11 @@ test "expert io import counts a fallback copy and still yields the bytes" {
 
     var payload: ImportPayload = .{};
     const shape = [_]c_int{@intCast(elements)};
-    const before = fallback_imports.load(.monotonic);
+    const before = shared().fallback_imports.load(.monotonic);
     const operand = try importHostBytes(unaligned, &shape, .bfloat16, &payload, .{ .copy = true });
     defer _ = mlx.mlx_array_free(operand.array);
     try t.expect(!operand.aliased);
-    try t.expectEqual(before + 1, fallback_imports.load(.monotonic));
+    try t.expectEqual(before + 1, shared().fallback_imports.load(.monotonic));
     try t.expectEqual(@as(u32, 1), payload.released.load(.acquire));
 
     const s = mlx.gpuStream();
@@ -2514,11 +2519,11 @@ test "IoPool handles zero-length reads, exact chunk boundaries, dynamic worker g
 }
 
 test "a PageSlab counts its mapped bytes while it lives" {
-    const before = slab_bytes.load(.monotonic);
+    const before = shared().slab_bytes.load(.monotonic);
     const slab = try PageSlab.create(std.testing.allocator, 5000);
-    try std.testing.expectEqual(before + pageRoundUp(5000), slab_bytes.load(.monotonic));
+    try std.testing.expectEqual(before + pageRoundUp(5000), shared().slab_bytes.load(.monotonic));
     slab.destroy();
-    try std.testing.expectEqual(before, slab_bytes.load(.monotonic));
+    try std.testing.expectEqual(before, shared().slab_bytes.load(.monotonic));
 }
 
 test "preadBatch reads multiple files and unaligned offsets in parallel and reports short reads" {
@@ -2567,7 +2572,7 @@ test "preadBatch reads multiple files and unaligned offsets in parallel and repo
 }
 
 test "aliased PageSlab does not touch slab_bytes or unmap caller backing" {
-    const before = slab_bytes.load(.monotonic);
+    const before = shared().slab_bytes.load(.monotonic);
     const backing = try std.posix.mmap(
         null,
         align_bytes,
@@ -2578,10 +2583,10 @@ test "aliased PageSlab does not touch slab_bytes or unmap caller backing" {
     );
     defer std.posix.munmap(backing);
     const slab = try PageSlab.createAliased(std.testing.allocator, @alignCast(backing));
-    try std.testing.expectEqual(before, slab_bytes.load(.monotonic));
+    try std.testing.expectEqual(before, shared().slab_bytes.load(.monotonic));
     @memset(slab.bytes, 0xA5);
     slab.destroy();
-    try std.testing.expectEqual(before, slab_bytes.load(.monotonic));
+    try std.testing.expectEqual(before, shared().slab_bytes.load(.monotonic));
     try std.testing.expectEqual(@as(u8, 0xA5), backing[0]);
 }
 

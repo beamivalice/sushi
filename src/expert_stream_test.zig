@@ -1,6 +1,5 @@
 // Unit tests extracted from src/expert_stream.zig.
 const std = @import("std");
-const test_note = @import("test_note.zig");
 const fixtures = @import("expert_stream_fixtures_test.zig");
 const expert_stats = @import("expert_stats.zig");
 const fill_marks = @import("fill_marks.zig");
@@ -202,7 +201,7 @@ test "expert stream zero copy hit refills nothing and keeps the slab operand" {
     try t.expectEqualSlices(u8, raw[@intCast(gate_span.offset)..][0..@intCast(gate_span.len)], zero.cacheSlotBytes(0, slot, .gate_up));
     const down_span = zero.store.span(0, 1, .down);
     try t.expectEqualSlices(u8, raw[@intCast(down_span.offset)..][0..@intCast(down_span.len)], zero.cacheSlotBytes(0, slot, .down));
-    try t.expectEqual(@as(u64, 0), slabs_mod.slab_release_timeouts.load(.monotonic));
+    try t.expectEqual(@as(u64, 0), slabs_mod.shared().slab_release_timeouts.load(.monotonic));
 }
 
 const TinyEngine = struct {
@@ -643,11 +642,11 @@ test "expert stream route detail buckets by attention class and probes off the p
 
 test "expert stream: every forward and the engine's cache reach the process counters" {
     const t = std.testing;
-    const before = expert_stats.process.snapshot();
+    const before = expert_stats.shared().process.snapshot();
     var fixture = try TinyEngine.open(2, 4);
     errdefer fixture.close();
     const engine = &fixture.engine;
-    const open = expert_stats.process.snapshot();
+    const open = expert_stats.shared().process.snapshot();
     try t.expectEqual(before.engines + 1, open.engines);
     try t.expectEqual(before.cache_bytes + engine.plan.cache_bytes, open.cache_bytes);
 
@@ -655,7 +654,7 @@ test "expert stream: every forward and the engine's cache reach the process coun
     var cold = try engine.prepareHost(0, &.{ 0, 2 });
     cold.deinit();
     engine.finishForward(1);
-    const after_cold = expert_stats.process.snapshot();
+    const after_cold = expert_stats.shared().process.snapshot();
     try t.expectEqual(open.forwards + 1, after_cold.forwards);
     try t.expectEqual(open.routes + 2, after_cold.routes);
     try t.expectEqual(open.hits, after_cold.hits);
@@ -666,13 +665,13 @@ test "expert stream: every forward and the engine's cache reach the process coun
     var warm = try engine.prepareHost(0, &.{ 0, 2 });
     warm.deinit();
     engine.finishForward(1);
-    const after_warm = expert_stats.process.snapshot();
+    const after_warm = expert_stats.shared().process.snapshot();
     try t.expectEqual(after_cold.routes + 2, after_warm.routes);
     try t.expectEqual(after_cold.hits + 2, after_warm.hits);
     try t.expectEqual(after_cold.fill_bytes, after_warm.fill_bytes);
 
     fixture.close();
-    const closed = expert_stats.process.snapshot();
+    const closed = expert_stats.shared().process.snapshot();
     try t.expectEqual(before.engines, closed.engines);
     try t.expectEqual(before.cache_bytes, closed.cache_bytes);
 }
@@ -946,7 +945,7 @@ fn checkMimoExl3Streaming(model_type: []const u8, runtime: bool) !void {
         }
     }
     if (!runtime) return;
-    const s = mlx.mlx_default_cpu_stream_new();
+    const s = mlx.engine.stream();
     defer _ = mlx.mlx_stream_free(s);
     var engine = try Engine.initWithOptions(t.allocator, path, geometry, ledger.cache_bytes, s, .{ .layout = .exl3_k4, .bounce_size = 1 << 20 });
     defer engine.deinit();
@@ -990,16 +989,6 @@ fn checkMimoExl3Streaming(model_type: []const u8, runtime: bool) !void {
     };
     for (engine.union_slabs) |slab| allocated += slab.slab.?.bytes.len;
     try t.expect(allocated <= ledger.cache_bytes + ledger.workspace_bytes + ledger.selected_bytes + ledger.bounce_bytes - 4 * (1 << 20));
-}
-
-test "MiMo EXL3 streaming CPU geometry ledger and slab ids cross the dense prefix" {
-    try test_note.needArchs(&.{"mimo2"});
-    try checkMimoExl3Streaming("mimo_v2", false);
-}
-
-test "MiMo EXL3 streaming imported slabs warm and reuse different layer rates" {
-    try test_note.needArchs(&.{"mimo2"});
-    try checkMimoExl3Streaming("mimo_v2", true);
 }
 
 fn expectCacheIs(want: *const CacheSnapshot, cache: *const GroupCache) !void {
@@ -1085,7 +1074,7 @@ test "expert stream bulkFillGrouped: resident and async warm fill byte-identical
     defer t.allocator.free(source_file);
 
     const geometry: Geometry = .{ .layers = 3, .experts = 4, .hidden = 128, .intermediate = 128, .first_moe_layer = 1, .exl3_n = 48 };
-    const s = mlx.mlx_default_cpu_stream_new();
+    const s = mlx.engine.stream();
     defer _ = mlx.mlx_stream_free(s);
 
     // 1. Deferred async resident load via bulkFillGrouped.
@@ -1136,7 +1125,7 @@ test "expert stream: a streamed warm preloads every routed expert's kept scales,
     const path = buf[0..try tmp.dir.realPath(t.io, &buf)];
 
     const geometry: Geometry = .{ .layers = 3, .experts = 4, .hidden = 128, .intermediate = 128, .first_moe_layer = 1, .exl3_n = 48 };
-    const s = mlx.mlx_default_cpu_stream_new();
+    const s = mlx.engine.stream();
     defer _ = mlx.mlx_stream_free(s);
 
     // 1. Resident pack: preloadKeptScales is a strict no-op even if keepScales() was called.
@@ -1233,15 +1222,15 @@ test "awaitAsyncWarmCache charges load_clock.cache_ns without double-counting wa
     const path = buf[0..try tmp.dir.realPath(t.io, &buf)];
 
     const geometry: Geometry = .{ .layers = 3, .experts = 4, .hidden = 128, .intermediate = 128, .first_moe_layer = 1, .exl3_n = 48 };
-    const s = mlx.mlx_default_cpu_stream_new();
+    const s = mlx.engine.stream();
     defer _ = mlx.mlx_stream_free(s);
 
     var full = try Engine.initWithOptions(t.allocator, path, geometry, 64 << 20, s, .{ .layout = .exl3_k4, .defer_resident_load = true });
     const streamed_budget = full.plan.cache_bytes / 2;
     full.deinit();
 
-    const saved = load_clock.load;
-    defer load_clock.load = saved;
+    const saved = load_clock.shared().load;
+    defer load_clock.shared().load = saved;
 
     // 1. awaitAsyncWarmCache charges load_clock.cache_ns when joining an active async warm task.
     var eng1 = try Engine.initWithOptions(t.allocator, path, geometry, streamed_budget, s, .{ .layout = .exl3_k4 });
@@ -1250,14 +1239,14 @@ test "awaitAsyncWarmCache charges load_clock.cache_ns without double-counting wa
     try eng1.startAsyncWarmCache();
     try eng1.awaitAsyncWarmCache();
     load_clock.end();
-    try t.expect(load_clock.load.cache_ns > 0);
+    try t.expect(load_clock.shared().load.cache_ns > 0);
 
     // 2. No-op awaitAsyncWarmCache and no-op awaitAsyncResidentLoad on a streamed engine charge nothing.
     load_clock.begin();
     try eng1.awaitAsyncWarmCache();
     try eng1.awaitAsyncResidentLoad();
     load_clock.end();
-    try t.expectEqual(@as(u64, 0), load_clock.load.cache_ns);
+    try t.expectEqual(@as(u64, 0), load_clock.shared().load.cache_ns);
 
     // 3. warmCache() itself uses the untimed join so callers wrapping warmCache() in load_clock.cacheDone do not double-count.
     var eng2 = try Engine.initWithOptions(t.allocator, path, geometry, streamed_budget, s, .{ .layout = .exl3_k4 });
@@ -1266,7 +1255,7 @@ test "awaitAsyncWarmCache charges load_clock.cache_ns without double-counting wa
     try eng2.startAsyncWarmCache();
     try eng2.warmCache();
     load_clock.end();
-    try t.expectEqual(@as(u64, 0), load_clock.load.cache_ns);
+    try t.expectEqual(@as(u64, 0), load_clock.shared().load.cache_ns);
 }
 
 /// Every slot a rate-grouped pool's map calls ready holds the file's bytes of the expert the map names there.
@@ -1302,7 +1291,7 @@ const OneSlotPools = struct {
         self.source_file = try self.tmp.dir.readFileAlloc(t.io, "grouped.safetensors", t.allocator, .limited(1 << 20));
         errdefer t.allocator.free(self.source_file);
         const geometry: Geometry = .{ .layers = 3, .experts = 4, .hidden = 128, .intermediate = 128, .first_moe_layer = 1, .exl3_n = 48 };
-        self.s = mlx.mlx_default_cpu_stream_new();
+        self.s = mlx.engine.stream();
         errdefer _ = mlx.mlx_stream_free(self.s);
         const whole = blk: {
             var resident = try Engine.initWithOptions(t.allocator, path, geometry, 64 << 20, self.s, .{ .layout = .exl3_k4, .defer_resident_load = true });
@@ -1339,7 +1328,7 @@ test "expert stream: multi-rate-group routeMayOverflow reads only active caches,
         try writeGroupedExl3Fixture(tmp.dir);
         var buf: [std.fs.max_path_bytes]u8 = undefined;
         const path = buf[0..try tmp.dir.realPath(t.io, &buf)];
-        const s = mlx.mlx_default_cpu_stream_new();
+        const s = mlx.engine.stream();
         defer _ = mlx.mlx_stream_free(s);
         const geometry: Geometry = .{
             .layers = 3,
@@ -1540,7 +1529,7 @@ test "expert stream prepareDry: quantized uniform MXFP4 supports cache and works
 
 test "expert stream stageEnd partial lease OOM releases leases, aborts remaining slabs, and does not double-abort on deinit" {
     const t = std.testing;
-    const base_marks = fill_marks.live.load(.acquire);
+    const base_marks = fill_marks.liveCount();
     var failing = std.testing.FailingAllocator.init(t.allocator, .{});
     var fx: OneSlotPools = undefined;
     try fx.open(failing.allocator());
@@ -1579,7 +1568,7 @@ test "expert stream stageEnd partial lease OOM releases leases, aborts remaining
         try t.expectEqual(io_mod.SlabState.reclaimable, op.slab.?.stateOf());
         try t.expectEqual(@as(usize, 0), op.slab.?.readerCount());
     }
-    try t.expectEqual(base_marks, fill_marks.live.load(.acquire));
+    try t.expectEqual(base_marks, fill_marks.liveCount());
     for (gl.caches[0..gl.groups.count]) |*cache| {
         for (cache.ready) |flag| try t.expect(!flag);
     }
@@ -1591,14 +1580,14 @@ test "expert stream stageEnd partial lease OOM releases leases, aborts remaining
     var ok = try eng.prepareHostWide(1, &.{ 0, 1, 2, 3 });
     ok.deinit();
     eng.drainPendingReaders();
-    try t.expectEqual(base_marks, fill_marks.live.load(.acquire));
+    try t.expectEqual(base_marks, fill_marks.liveCount());
     try expectReadySlotsHoldTheirExperts(eng, fx.source_file);
 }
 
 // Proof anchor: `proof/expert-stream/PrefetchGovernor.lean` (`premature_end`, `callback_gate`).
 test "expert stream stageEnd rejects premature finalization when scales or required group stages are unread" {
     const t = std.testing;
-    const base_marks = fill_marks.live.load(.acquire);
+    const base_marks = fill_marks.liveCount();
     var fx: OneSlotPools = undefined;
     try fx.open(t.allocator);
     defer fx.close();
@@ -1619,7 +1608,7 @@ test "expert stream stageEnd rejects premature finalization when scales or requi
         for (gl.caches[0..gl.groups.count]) |*cache| {
             for (cache.ready) |flag| try t.expect(!flag);
         }
-        try t.expectEqual(base_marks, fill_marks.live.load(.acquire));
+        try t.expectEqual(base_marks, fill_marks.liveCount());
         // Second stageEnd keeps rejecting the aborted route; subsequent stageScales/stageGroup reject ended route.
         try expectError(error.StagedFillIncomplete, eng.stageEnd(&p));
         try expectError(error.StagedFillEnded, eng.stageScales(&p));
@@ -1637,7 +1626,7 @@ test "expert stream stageEnd rejects premature finalization when scales or requi
         for (gl.caches[0..gl.groups.count]) |*cache| {
             for (cache.ready) |flag| try t.expect(!flag);
         }
-        try t.expectEqual(base_marks, fill_marks.live.load(.acquire));
+        try t.expectEqual(base_marks, fill_marks.liveCount());
     }
 
     // 3. Calling stageEnd after stageGroup alone (scales skipped) fails and aborts cleanly.
@@ -1651,14 +1640,14 @@ test "expert stream stageEnd rejects premature finalization when scales or requi
         for (gl.caches[0..gl.groups.count]) |*cache| {
             for (cache.ready) |flag| try t.expect(!flag);
         }
-        try t.expectEqual(base_marks, fill_marks.live.load(.acquire));
+        try t.expectEqual(base_marks, fill_marks.liveCount());
     }
 
     // 4. Subsequent properly ordered staged route succeeds cleanly.
     var ok = try eng.prepareHostWide(1, &.{ 0, 1, 2, 3 });
     ok.deinit();
     eng.drainPendingReaders();
-    try t.expectEqual(base_marks, fill_marks.live.load(.acquire));
+    try t.expectEqual(base_marks, fill_marks.liveCount());
     try expectReadySlotsHoldTheirExperts(eng, fx.source_file);
 }
 
@@ -1683,7 +1672,7 @@ test "splithunt #1114: repeated stageEnd after StagedFillIncomplete must not sil
 
 test "expert stream prepareSplit hitting SlabLeased mid-acquisition wedges zero slabs and preserves caches" {
     const t = std.testing;
-    const base_marks = fill_marks.live.load(.acquire);
+    const base_marks = fill_marks.liveCount();
     var fx: OneSlotPools = undefined;
     try fx.open(t.allocator);
     defer fx.close();
@@ -1710,7 +1699,7 @@ test "expert stream prepareSplit hitting SlabLeased mid-acquisition wedges zero 
     for (layer.slabs) |op| try t.expect(op.slab.?.stateOf() != .filling);
     for (eng.grouped_union) |op| try t.expect(op.slab.?.stateOf() != .filling);
     try t.expectEqual(io_mod.SlabState.leased, blocker_slab.stateOf());
-    try t.expectEqual(base_marks, fill_marks.live.load(.acquire));
+    try t.expectEqual(base_marks, fill_marks.liveCount());
     // Nothing was written to cache slabs before SlabLeased, so pre-call caches stay intact!
     try expectCacheIs(&snap0, &gl.caches[0]);
     try expectCacheIs(&snap1, &gl.caches[1]);
@@ -1722,13 +1711,13 @@ test "expert stream prepareSplit hitting SlabLeased mid-acquisition wedges zero 
     var p = try eng.prepareHostWide(1, &.{ 0, 1, 2, 3 });
     p.deinit();
     eng.drainPendingReaders();
-    try t.expectEqual(base_marks, fill_marks.live.load(.acquire));
+    try t.expectEqual(base_marks, fill_marks.liveCount());
     try expectReadySlotsHoldTheirExperts(eng, fx.source_file);
 }
 
 test "expert stream prepareHostStagedRanged OOM sweep leaves zero wedged slabs, zero leaked marks, and consistent ready slots" {
     const t = std.testing;
-    const base_marks = fill_marks.live.load(.acquire);
+    const base_marks = fill_marks.liveCount();
     var failing = std.testing.FailingAllocator.init(t.allocator, .{});
     var fx: OneSlotPools = undefined;
     try fx.open(failing.allocator());
@@ -1752,7 +1741,7 @@ test "expert stream prepareHostStagedRanged OOM sweep leaves zero wedged slabs, 
         eng.drainPendingReaders();
         for (eng.layers[1].slabs) |op| try t.expect(op.slab.?.stateOf() != .filling);
         for (eng.grouped_union) |op| try t.expect(op.slab.?.stateOf() != .filling);
-        try t.expectEqual(base_marks, fill_marks.live.load(.acquire));
+        try t.expectEqual(base_marks, fill_marks.liveCount());
         try expectReadySlotsHoldTheirExperts(eng, fx.source_file);
         if (!failing.has_induced_failure) break;
     }
@@ -2157,7 +2146,7 @@ test "expert stream: unranked warmCache and probeReadRate fit within rate-group 
     const source_file = try tmp.dir.readFileAlloc(t.io, "grouped.safetensors", t.allocator, .limited(2 << 20));
     defer t.allocator.free(source_file);
 
-    const s = mlx.mlx_default_cpu_stream_new();
+    const s = mlx.engine.stream();
     defer _ = mlx.mlx_stream_free(s);
     const geometry: Geometry = .{
         .layers = 3,
@@ -2248,7 +2237,7 @@ test "expert stream: warm_cache_only clamps uncached picks per rate group with z
     const source_file = try tmp.dir.readFileAlloc(t.io, "grouped.safetensors", t.allocator, .limited(2 << 20));
     defer t.allocator.free(source_file);
 
-    const s = mlx.mlx_default_cpu_stream_new();
+    const s = mlx.engine.stream();
     defer _ = mlx.mlx_stream_free(s);
     const geometry: Geometry = .{
         .layers = 3,
@@ -2889,7 +2878,7 @@ test "expert stream: visit schedule isolates per-visit speculative picks and pre
 
 test "expert stream: bf16_fused cachePenalty and cachePenaltyHost score cached vs uncached experts" {
     const t = std.testing;
-    const cpu = mlx.mlx_default_cpu_stream_new();
+    const cpu = mlx.engine.stream();
     defer _ = mlx.mlx_stream_free(cpu);
     var tmp = t.tmpDir(.{});
     defer tmp.cleanup();
@@ -2900,9 +2889,9 @@ test "expert stream: bf16_fused cachePenalty and cachePenaltyHost score cached v
     const geom: Geometry = .{ .layers = 1, .experts = 6, .hidden = 32, .intermediate = 16 };
     const per_expert = try plan_mod.expertBytes(2 * geom.intermediate, geom.hidden, geom.intermediate);
     const bias: f32 = 0.5;
-    const saved_tol = plan_mod.pick_tolerance;
-    defer plan_mod.pick_tolerance = saved_tol;
-    plan_mod.pick_tolerance = 0;
+    const saved_tol = plan_mod.shared().pick_tolerance;
+    defer plan_mod.shared().pick_tolerance = saved_tol;
+    plan_mod.shared().pick_tolerance = 0;
 
     // Non-resident bf16_fused engine (2 slots of 6 experts): warmCache fills 1 slot (expert 0).
     var eng = try Engine.initWithOptions(t.allocator, path, geom, 2 * per_expert, cpu, .{
@@ -2935,10 +2924,10 @@ test "expert stream: bf16_fused cachePenalty and cachePenaltyHost score cached v
     try t.expectEqualSlices(f32, &host_pen, mlx.mlx_array_data_float32(gpu_pen2).?[0..6]);
 
     // Pick tolerance and bias == 0 both turn off the penalty.
-    plan_mod.pick_tolerance = 0.2;
+    plan_mod.shared().pick_tolerance = 0.2;
     try t.expect((try eng.cachePenalty(0)) == null);
     try t.expect(!try eng.cachePenaltyHost(0, &host_pen));
-    plan_mod.pick_tolerance = 0;
+    plan_mod.shared().pick_tolerance = 0;
     eng.cache_bias = 0;
     try t.expect((try eng.cachePenalty(0)) == null);
     try t.expect(!try eng.cachePenaltyHost(0, &host_pen));
@@ -2975,9 +2964,9 @@ test "expert stream: Cooler fixSpecMaps pins bf16_fused spec_pen in place only w
     const geom: Geometry = .{ .layers = 1, .experts = 6, .hidden = 32, .intermediate = 16 };
     const per_expert = try plan_mod.expertBytes(2 * geom.intermediate, geom.hidden, geom.intermediate);
     const bias: f32 = 0.5;
-    const saved_tol = plan_mod.pick_tolerance;
-    defer plan_mod.pick_tolerance = saved_tol;
-    plan_mod.pick_tolerance = 0;
+    const saved_tol = plan_mod.shared().pick_tolerance;
+    defer plan_mod.shared().pick_tolerance = saved_tol;
+    plan_mod.shared().pick_tolerance = 0;
 
     // 1. Active bias + non-resident bf16_fused: fixSpecMaps pins spec_pen and subsequent cachePenalty updates in place.
     var eng = try Engine.initWithOptions(t.allocator, path, geom, 2 * per_expert, s, .{
@@ -3042,7 +3031,7 @@ test "expert stream isolates lent_total and Engine.hosted_ticks_total on dedicat
     const t = std.testing;
     const cl = std.atomic.cache_line;
 
-    try t.expectEqual(@as(usize, 0), @intFromPtr(&sut.lent_total) % cl);
+    try t.expectEqual(@as(usize, 0), @intFromPtr(&sut.shared().lent_total) % cl);
     try t.expect(@alignOf(Engine) >= cl);
     const ticks_line = @offsetOf(Engine, "hosted_ticks_total") / cl;
     inline for (.{
@@ -3096,14 +3085,14 @@ test "expert stream: loop visit_layers allotment promotes core layer to per-laye
     // 2. Loop-3 schedule (layer 2 visited 3x, layer 1 visited 1x): sync and async warm both pin layer 2 on GPU.
     const visit_sched = [_]u16{ 1, 2, 2, 2 };
     for ([_]bool{ false, true }) |use_async| {
-        const leaks0 = slabs_mod.slab_release_timeouts.load(.monotonic);
+        const leaks0 = slabs_mod.shared().slab_release_timeouts.load(.monotonic);
         var eng = try Engine.initWithOptions(t.allocator, path, geometry, streamed_budget, s, .{
             .layout = .exl3_k4,
             .visit_layers = &visit_sched,
         });
         defer {
             eng.deinit();
-            std.debug.assert(slabs_mod.slab_release_timeouts.load(.monotonic) == leaks0);
+            std.debug.assert(slabs_mod.shared().slab_release_timeouts.load(.monotonic) == leaks0);
         }
         try t.expect(!eng.plan.resident);
         try t.expect(!eng.layerFitsAll(1));
@@ -3163,7 +3152,7 @@ test "expert stream: non-loop profiled allotment includes padBytes and triggers 
     var buf: [std.fs.max_path_bytes]u8 = undefined;
     const path = buf[0..try tmp.dir.realPath(t.io, &buf)];
     const geometry: Geometry = .{ .layers = 3, .experts = 4, .hidden = 128, .intermediate = 128, .first_moe_layer = 1, .exl3_n = 48 };
-    const s = mlx.mlx_default_cpu_stream_new();
+    const s = mlx.engine.stream();
     defer _ = mlx.mlx_stream_free(s);
 
     var full = try Engine.initWithOptions(t.allocator, path, geometry, 64 << 20, s, .{ .layout = .exl3_k4, .defer_resident_load = true });
@@ -3184,7 +3173,7 @@ test "expert stream: non-loop profiled allotment includes padBytes and triggers 
 
 test "expert stream: tryConfirmSpecHit and prepareGrouped zero-miss route skip fill_marks and preserve exact LRU/stats" {
     const t = std.testing;
-    const base_marks = fill_marks.live.load(.acquire);
+    const base_marks = fill_marks.liveCount();
     var failing = std.testing.FailingAllocator.init(t.allocator, .{});
     var fx: OneSlotPools = undefined;
     try fx.open(failing.allocator());
@@ -3200,7 +3189,7 @@ test "expert stream: tryConfirmSpecHit and prepareGrouped zero-miss route skip f
     }
     eng.drainPendingReaders();
     try t.expectEqual(@as(usize, 0), eng.pendingReaders());
-    try t.expectEqual(base_marks, fill_marks.live.load(.acquire));
+    try t.expectEqual(base_marks, fill_marks.liveCount());
 
     // Build exact flat slot map matching `refreshGroupedSpecMap`.
     var map = [_]i32{ -1, -1, -1, -1 };
@@ -3219,7 +3208,7 @@ test "expert stream: tryConfirmSpecHit and prepareGrouped zero-miss route skip f
     failing.fail_index = std.math.maxInt(usize);
     try t.expect(confirmed);
     try t.expectEqual(allocs_before, failing.alloc_index);
-    try t.expectEqual(base_marks, fill_marks.live.load(.acquire));
+    try t.expectEqual(base_marks, fill_marks.liveCount());
     try t.expectEqual(@as(usize, 0), eng.pendingReaders());
     try t.expectEqual(stats_before.hits + 2, layer.stats.hits);
     try t.expectEqual(stats_before.union_members + 2, layer.stats.union_members);
@@ -3245,10 +3234,10 @@ test "expert stream: tryConfirmSpecHit and prepareGrouped zero-miss route skip f
         defer hit.deinit();
         try t.expect(!hit.workspace);
         try t.expectEqualSlices(u16, &.{ slot1, slot3 }, hit.remapped);
-        try t.expectEqual(base_marks, fill_marks.live.load(.acquire));
+        try t.expectEqual(base_marks, fill_marks.liveCount());
     }
     try t.expectEqual(@as(usize, 0), eng.pendingReaders());
-    try t.expectEqual(base_marks, fill_marks.live.load(.acquire));
+    try t.expectEqual(base_marks, fill_marks.liveCount());
 
     // 4. Active `.filling` slab causes tryConfirmSpecHit to bail out (no stat/tick mutation) and
     //    0-miss prepareHost to return error.SlabFilling with zero extra CacheSnapshots.
@@ -3269,7 +3258,7 @@ test "expert stream: tryConfirmSpecHit and prepareGrouped zero-miss route skip f
         try t.expectEqual(snaps_pre, eng.cache_snapshots);
         try t.expectEqual(tick_pre, gl.caches[0].tick);
     }
-    try t.expectEqual(base_marks, fill_marks.live.load(.acquire));
+    try t.expectEqual(base_marks, fill_marks.liveCount());
 
     // 5. Confirmed spec hit drains deferred reader leases left by an earlier miss (so slabs return to
     //    reclaimable and Prefetcher/tryBeginFill is never blocked by stale `.leased` leases) with 0 allocs.
@@ -3289,7 +3278,7 @@ test "expert stream: tryConfirmSpecHit and prepareGrouped zero-miss route skip f
         try t.expectEqual(allocs_pre, failing.alloc_index);
         try t.expectEqual(@as(usize, 0), eng.pendingReaders());
         try t.expect(layer.slabs[0].slab.?.stateOf() != .leased);
-        try t.expectEqual(base_marks, fill_marks.live.load(.acquire));
+        try t.expectEqual(base_marks, fill_marks.liveCount());
     }
 
     // 6. Borrowed layer returns false from tryConfirmSpecHit.
@@ -3299,7 +3288,7 @@ test "expert stream: tryConfirmSpecHit and prepareGrouped zero-miss route skip f
 
 test "expert stream: DecodeOverlap keeps layer.slabs unmarked during async union pread, admits misses, and rolls back cleanly" {
     const t = std.testing;
-    const base_marks = fill_marks.live.load(.acquire);
+    const base_marks = fill_marks.liveCount();
     var fx: OneSlotPools = undefined;
     try fx.open(t.allocator);
     defer fx.close();
@@ -3313,7 +3302,7 @@ test "expert stream: DecodeOverlap keeps layer.slabs unmarked during async union
         p.deinit();
     }
     eng.drainPendingReaders();
-    try t.expectEqual(base_marks, fill_marks.live.load(.acquire));
+    try t.expectEqual(base_marks, fill_marks.liveCount());
 
     // All-hit, all-miss, and overflowing routes cleanly return null from beginDecodeOverlap.
     try t.expect((try eng.beginDecodeOverlap(1, &.{ 0, 2 })) == null);
@@ -3342,7 +3331,7 @@ test "expert stream: DecodeOverlap keeps layer.slabs unmarked during async union
         try t.expectEqual(&gl.union_ragged, prepared.ragged.?);
         try t.expectEqual(prepared.remapped[0], prepared.remapped[2]);
         try t.expectEqual(prepared.remapped[1], prepared.remapped[3]);
-        try t.expectEqual(base_marks, fill_marks.live.load(.acquire));
+        try t.expectEqual(base_marks, fill_marks.liveCount());
 
         // H2-1 invariant: BOTH `grouped_union` and `layer.slabs` stay reader-leased across `finishDecodeOverlap`
         // so `stqRoutedNoLora` fallback reads of `ov.cacheBank()` cannot race with a concurrent `Prefetcher` fill.
@@ -3378,7 +3367,7 @@ test "expert stream: DecodeOverlap keeps layer.slabs unmarked during async union
     try t.expectEqual(@as(usize, 0), eng.pendingReaders());
     for (eng.grouped_union) |op| try t.expectEqual(io_mod.SlabState.reclaimable, op.slab.?.stateOf());
     for (layer.slabs) |op| try t.expectEqual(io_mod.SlabState.reclaimable, op.slab.?.stateOf());
-    try t.expectEqual(base_marks, fill_marks.live.load(.acquire));
+    try t.expectEqual(base_marks, fill_marks.liveCount());
 
     // Filling slab in layer.slabs causes beginDecodeOverlap to return null cleanly without mutating caches.
     {
@@ -3390,7 +3379,7 @@ test "expert stream: DecodeOverlap keeps layer.slabs unmarked during async union
         }
         try t.expect((try eng.beginDecodeOverlap(1, &.{ 0, 2 })) == null);
     }
-    try t.expectEqual(base_marks, fill_marks.live.load(.acquire));
+    try t.expectEqual(base_marks, fill_marks.liveCount());
 
     // Leased or filling slab in grouped_union also causes beginDecodeOverlap to return null cleanly
     // (allowing applyScored to fall back to prepareHost on layer.slabs) instead of failing with SlabLeased.
@@ -3422,7 +3411,7 @@ test "expert stream: DecodeOverlap keeps layer.slabs unmarked during async union
         }
         try t.expect((try eng.beginDecodeOverlap(1, &.{ 0, 2 })) == null);
     }
-    try t.expectEqual(base_marks, fill_marks.live.load(.acquire));
+    try t.expectEqual(base_marks, fill_marks.liveCount());
 
     // Abort before finishDecodeOverlap: joins background task, clears all fill_marks, and restores GroupCache.
     var snap0 = try CacheSnapshot.take(t.allocator, &gl.caches[0]);
@@ -3437,7 +3426,7 @@ test "expert stream: DecodeOverlap keeps layer.slabs unmarked during async union
     try expectCacheIs(&snap1, &gl.caches[1]);
     for (eng.grouped_union) |op| try t.expect(op.slab.?.stateOf() != .filling);
     for (layer.slabs) |op| try t.expect(op.slab.?.stateOf() != .filling);
-    try t.expectEqual(base_marks, fill_marks.live.load(.acquire));
+    try t.expectEqual(base_marks, fill_marks.liveCount());
 
     // setVisitSchedule must refuse concurrent mutation while an async bulk load/warm task is active.
     var dummy_task: AsyncTask = undefined;
@@ -3532,7 +3521,7 @@ test "expert stream: resident ensureUnionFrom initializes union_ragged below bor
     const path = buf[0..try tmp.dir.realPath(t.io, &buf)];
 
     const geometry: Geometry = .{ .layers = 3, .experts = 4, .hidden = 128, .intermediate = 128, .first_moe_layer = 1, .exl3_n = 48 };
-    const s = mlx.mlx_default_cpu_stream_new();
+    const s = mlx.engine.stream();
     defer _ = mlx.mlx_stream_free(s);
 
     // 1. Default borrow_from (maxInt(u16)) on a resident engine: borrowing layer 1 must build layer 1's union_ragged.

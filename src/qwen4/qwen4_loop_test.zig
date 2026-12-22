@@ -18,6 +18,7 @@ const kv_disk_cache = @import("../kv_disk_cache.zig");
 const contract = @import("../cooler_contract_test.zig");
 const test_support = @import("../test_support.zig");
 const qwen4_loop = @import("qwen4_loop.zig");
+const qwen4_state = @import("qwen4_state.zig");
 const qwen4_loop_rt = @import("qwen4_loop_rt.zig");
 const qwen4_forward = @import("qwen4_forward.zig");
 const qwen4_plan = @import("qwen4_plan.zig");
@@ -661,9 +662,6 @@ fn refLoopCd(
 
 test "qwen4 loop ops: warmCrossDtypeLoopPsos warms split-K loraDown for (bf16,f16) and (f16,f16) with 0 late pipelines" {
     try mlx.requireGpu();
-    const was_enabled = mlx.engine.enabled;
-    mlx.engine.enabled = true;
-    defer test_support.restoreEngine(was_enabled);
     mlx.engine.hold();
     defer arch_handle.engineHoldEnd();
 
@@ -696,9 +694,6 @@ test "qwen4 loop ops: warmCrossDtypeLoopPsos warms split-K loraDown for (bf16,f1
 
 test "qwen4 loop ops: crossUpMix and crossUpMixInto match crossMix across bf16/f16 decode and wide prefill" {
     try mlx.requireGpu();
-    const was_enabled = mlx.engine.enabled;
-    mlx.engine.enabled = true;
-    defer test_support.restoreEngine(was_enabled);
     mlx.engine.hold();
     defer arch_handle.engineHoldEnd();
 
@@ -905,7 +900,7 @@ test "qwen4 loop: T=1 stock parity, T=2 default_t2 math/router/joined/MTP-rollba
                 _ = ld.close();
             };
 
-            try testing.expect(ld.onEngine());
+            try testing.expect(ld.isCoolerStream());
             try testing.expect(ld.config.loop.active);
             try testing.expectEqual(@as(u32, 2), ld.config.loop.depth);
             try testing.expectEqual(@as(u32, 2), ld.config.loop.trained_passes);
@@ -924,7 +919,7 @@ test "qwen4 loop: T=1 stock parity, T=2 default_t2 math/router/joined/MTP-rollba
                 defer turn.end();
                 const wp = mlx.engine.widePhase();
                 defer wp.end();
-                const lp = ld.xfm.arch_state.qwen4.loop.?;
+                const lp = qwen4_state.ofConst(ld.xfm).loop.?;
                 var loaded = try qwen4_loop.load(a, io, adapter_dir, geom);
                 defer loaded.deinit();
 
@@ -1109,7 +1104,7 @@ test "qwen4 loop: T=1 stock parity, T=2 default_t2 math/router/joined/MTP-rollba
                         {
                             const wp = mlx.engine.widePhase();
                             defer wp.end();
-                            _ = try hc_ram.commitWithSsm(&snap15.cache, seq24_u32[0..pos1], false, cps1, null, null);
+                            _ = try hc_ram.commitWithSsm(&snap15.cache, seq24_u32[0..pos1], false, cps1, null);
                         }
                         try testing.expectEqual(@as(usize, 1), hc_ram.entries.items.len);
 
@@ -1123,7 +1118,7 @@ test "qwen4 loop: T=1 stock parity, T=2 default_t2 math/router/joined/MTP-rollba
                         const hit = blk_lu: {
                             const wp = mlx.engine.widePhase();
                             defer wp.end();
-                            break :blk_lu try hc_ram.lookupAndRestore(&ram_latest.cache, &ram_latest.off, ram_latest.entries, ld.xfm.s, &q15_plus, false, 0, null, null);
+                            break :blk_lu try hc_ram.lookupAndRestore(&ram_latest.cache, &ram_latest.off, ram_latest.entries, ld.xfm.s, &q15_plus, false, 0,  null);
                         };
                         try testing.expectEqual(pos1, hit.matched);
                         for (0..2) |step| {
@@ -1159,7 +1154,7 @@ test "qwen4 loop: T=1 stock parity, T=2 default_t2 math/router/joined/MTP-rollba
                         {
                             const wp = mlx.engine.widePhase();
                             defer wp.end();
-                            _ = try hc_ram2.commitWithSsm(&snap24.cache, &seq24_u32, false, cps2, null, null);
+                            _ = try hc_ram2.commitWithSsm(&snap24.cache, &seq24_u32, false, cps2,  null);
                         }
                         try testing.expectEqual(@as(usize, 1), hc_ram2.entries.items.len);
 
@@ -1174,7 +1169,7 @@ test "qwen4 loop: T=1 stock parity, T=2 default_t2 math/router/joined/MTP-rollba
                         const hit = blk_lu: {
                             const wp = mlx.engine.widePhase();
                             defer wp.end();
-                            break :blk_lu try hc_ram2.lookupAndRestore(&ram_early.cache, &ram_early.off, ram_early.entries, ld.xfm.s, &q_div, false, 0, null, null);
+                            break :blk_lu try hc_ram2.lookupAndRestore(&ram_early.cache, &ram_early.off, ram_early.entries, ld.xfm.s, &q_div, false, 0,  null);
                         };
                         try testing.expectEqual(pos1, hit.matched);
                         for (0..2) |step| {
@@ -1394,7 +1389,7 @@ test "qwen4 loop: T=3 sft_v21_t3 (rms_match + layer_tap + per_stream + F16 adapt
                     _ = ld.close();
                 };
 
-                try testing.expect(ld.onEngine());
+                try testing.expect(ld.isCoolerStream());
                 try testing.expect(ld.config.loop.active);
                 try testing.expectEqual(@as(u32, 3), ld.config.loop.depth);
                 try testing.expectEqual(@as(u32, 3), ld.config.loop.trained_passes);
@@ -1412,7 +1407,7 @@ test "qwen4 loop: T=3 sft_v21_t3 (rms_match + layer_tap + per_stream + F16 adapt
                 {
                     const wp = mlx.engine.widePhase();
                     defer wp.end();
-                    const lp = ld.xfm.arch_state.qwen4.loop.?;
+                    const lp = qwen4_state.ofConst(ld.xfm).loop.?;
                     var loaded = try qwen4_loop.load(a, io, adapter_dir, geom);
                     defer loaded.deinit();
 
@@ -1619,7 +1614,7 @@ test "qwen4 loop: v4 delta_rms_match entry/mixer parity (L=1, L=4, L=36), acc==0
                     _ = ld.close();
                 };
 
-                try testing.expect(ld.onEngine());
+                try testing.expect(ld.isCoolerStream());
                 try testing.expect(ld.config.loop.active);
                 try testing.expectEqual(@as(u32, 3), ld.config.loop.depth);
                 const late_before = tensor_core.pipelines_late;
@@ -1632,7 +1627,7 @@ test "qwen4 loop: v4 delta_rms_match entry/mixer parity (L=1, L=4, L=36), acc==0
                 {
                     const wp = mlx.engine.widePhase();
                     defer wp.end();
-                    const lp = ld.xfm.arch_state.qwen4.loop.?;
+                    const lp = qwen4_state.ofConst(ld.xfm).loop.?;
                     const hc: usize = geom.hc_count;
                     const d: usize = geom.hidden_size;
 
@@ -1778,7 +1773,7 @@ test "qwen4 loop: v4 delta_rms_match entry/mixer parity (L=1, L=4, L=36), acc==0
                     defer turn.end();
                     const wp = mlx.engine.widePhase();
                     defer wp.end();
-                    const lp = ld.xfm.arch_state.qwen4.loop.?;
+                    const lp = qwen4_state.ofConst(ld.xfm).loop.?;
                     var loaded_zero = try qwen4_loop.load(a, io, zero_dir, geom);
                     defer loaded_zero.deinit();
 
@@ -1828,9 +1823,6 @@ test "qwen4 loop: v4 delta_rms_match entry/mixer parity (L=1, L=4, L=36), acc==0
 test "MTP partial-accept rollback rewinds extra-pass GDN and extra_kv when indexer_budget == 0" {
     const ssm_cache = @import("../ssm_cache.zig");
     try mlx.requireGpu();
-    const was_enabled = mlx.engine.enabled;
-    mlx.engine.enabled = true;
-    defer test_support.restoreEngine(was_enabled);
     mlx.engine.hold();
     defer arch_handle.engineHoldEnd();
 
@@ -1904,9 +1896,6 @@ test "ensureQsaLayerFixed preserves live entry.qsa_pooled and qa.pooled_blocks o
     const qwen4_store = @import("qwen4_store.zig");
 
     const s = mlx.engine.stream();
-    const eng_was = mlx.engine.enabled;
-    mlx.engine.enable();
-    defer test_support.restoreEngine(eng_was);
     const scope = mlx.engine.enter(s);
     defer scope.end();
     const wide = tensor_core.widePhase();
@@ -2034,9 +2023,6 @@ test "ensureQsaLayerFixed preserves live entry.qsa_pooled and qa.pooled_blocks o
 test "qwen4 loop checkpoint: lend/commit QSA history preserves captured core-GDN extra-pass states and populates handOverSsmCheckpoint end-point" {
     const ssm_cache = @import("../ssm_cache.zig");
     try mlx.requireGpu();
-    const was_enabled = mlx.engine.enabled;
-    mlx.engine.enabled = true;
-    defer test_support.restoreEngine(was_enabled);
     mlx.engine.hold();
     defer arch_handle.engineHoldEnd();
 
@@ -2225,9 +2211,6 @@ test "qwen4_moe: fused loraUpPairSwigluStacked / loraUpPairSwiglu matches unfuse
     const qwen4_moe = @import("qwen4_moe.zig");
 
     try mlx.requireGpu();
-    const was_enabled = mlx.engine.enabled;
-    mlx.engine.enabled = true;
-    defer test_support.restoreEngine(was_enabled);
     mlx.engine.hold();
     defer arch_handle.engineHoldEnd();
 
@@ -2438,7 +2421,7 @@ test "qwen4 loop: direct-dest applyEntryIntoPrev & applyLoopCdInto (global + per
                 {
                     const wp = mlx.engine.widePhase();
                     defer wp.end();
-                    const lp = ld.xfm.arch_state.qwen4.loop.?;
+                    const lp = qwen4_state.ofConst(ld.xfm).loop.?;
                     const hc: usize = geom.hc_count;
                     const d: usize = geom.hidden_size;
                     const rows: usize = 6;
@@ -2568,7 +2551,7 @@ test "qwen4 loop: direct-dest applyEntryIntoPrev & applyLoopCdInto (global + per
                             verify_toks[t] = prompt[(i + t + sc_idx) % prompt_len];
                         }
                         solo_slots[i].ctx.capture_ssm_seq = sc.widths[i] >= 2;
-                        solo_slots[i].ctx.arch_ctx.qwen4.verify_rows = true;
+                        qwen4_state.ctxOf(&solo_slots[i].ctx).verify_rows = true;
                         solo_logits[i] = try solo_slots[i].forward(ld.xfm, verify_toks[0..sc.widths[i]]);
 
                         const tok_shape = [_]c_int{ 1, @intCast(sc.widths[i]) };

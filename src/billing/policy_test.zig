@@ -1,12 +1,11 @@
 // Unit tests for src/billing/policy.zig.
 const std = @import("std");
 const arch_config = @import("../arch/config.zig");
-const cooler_side = @import("../cooler_side.zig");
 const model_mod = @import("../model.zig");
 const prefix_cache_mod = @import("../prefix_cache.zig");
 const disk_placement = @import("../disk_placement.zig");
 const pool_class = @import("../tensor/pool_class.zig");
-const launch_state = @import("../server_state.zig");
+const launch_state = @import("../runtime_state.zig");
 const bills_machine = @import("machine.zig");
 const test_note = @import("../test_note.zig");
 const policy = @import("policy.zig");
@@ -165,13 +164,13 @@ test "the clamp's live inversion, as arithmetic" {
 
 test "manualContext: an explicit --ctx-size outranks the model's ctx_size, which outranks auto" {
     const t = std.testing;
-    const original = launch_state.server_config.max_context_size;
-    defer launch_state.server_config.max_context_size = original;
+    const original = launch_state.shared().server_config.max_context_size;
+    defer launch_state.shared().server_config.max_context_size = original;
     var cfg = model_mod.ModelConfig{};
     cfg.overrides.ctx = 4096;
-    launch_state.server_config.max_context_size = 16384;
+    launch_state.shared().server_config.max_context_size = 16384;
     try t.expectEqual(@as(u32, 16384), manualContext(&cfg));
-    launch_state.server_config.max_context_size = 0;
+    launch_state.shared().server_config.max_context_size = 0;
     try t.expectEqual(@as(u32, 4096), manualContext(&cfg));
     cfg.overrides.ctx = 0;
     try t.expectEqual(@as(u32, 0), manualContext(&cfg));
@@ -445,34 +444,13 @@ test "contextKvHold names max_kv_tokens only when the cap holds the context" {
     try testing.expectEqual(@as(u64, 0), contextKvHold(&cfg));
 }
 
-test "a streamed Flash-Next load bills no expert fill peak; MiMo and GLM keep theirs" {
+test "a streamed Flash-Next load bills no expert fill peak; other archs keep theirs" {
     try test_note.needArchs(&.{"qwen4"});
     const fill: u64 = 1_848_000_000;
     const qwen = model_mod.ModelConfig{ .model_type = "qwen4_exp", .expert_streaming = true };
-    const mimo = model_mod.ModelConfig{ .model_type = "mimo_v2", .expert_streaming = true };
-    const glm = model_mod.ModelConfig{ .model_type = "glm5_next", .expert_streaming = true };
+    const other = model_mod.ModelConfig{ .model_type = "unserved_arch", .expert_streaming = true };
     try testing.expectEqual(@as(u64, 0), billedFillPeakBytes(&qwen, fill));
-    try testing.expectEqual(fill, billedFillPeakBytes(&mimo, fill));
-    try testing.expectEqual(fill, billedFillPeakBytes(&glm, fill));
-}
-
-test "a streamed Hy4-Flash load fills preallocated slabs in place: zero fill peak, loadStagingBytes bills workspace only" {
-    try test_note.needArchs(&.{"hy4flash"});
-    const fill: u64 = 3_500_000_000;
-    const workspace: u64 = 1_821_392_896;
-    const hy4 = model_mod.ModelConfig{ .model_type = "hy_v4_flash", .expert_streaming = true };
-    try testing.expectEqual(@as(u64, 0), billedFillPeakBytes(&hy4, fill));
-    // Served Hy4 routes within its cache (no union workspace -> 0 or tiny union_meta_bytes);
-    // offline layer-major capture disables union_within_cache and bills its union workspace once.
-    try testing.expectEqual(@as(u64, 0), loadStagingBytes(&hy4, billedFillPeakBytes(&hy4, fill), 0));
-    try testing.expectEqual(workspace, loadStagingBytes(&hy4, billedFillPeakBytes(&hy4, fill), workspace));
-    // Non-in-place archs keep their fill peak unchanged.
-    const mimo = model_mod.ModelConfig{ .model_type = "mimo_v2", .expert_streaming = true };
-    const glm = model_mod.ModelConfig{ .model_type = "glm5_next", .expert_streaming = true };
-    try testing.expectEqual(fill, billedFillPeakBytes(&mimo, fill));
-    try testing.expectEqual(fill, loadStagingBytes(&mimo, billedFillPeakBytes(&mimo, fill), workspace));
-    try testing.expectEqual(fill, billedFillPeakBytes(&glm, fill));
-    try testing.expectEqual(fill, loadStagingBytes(&glm, billedFillPeakBytes(&glm, fill), workspace));
+    try testing.expectEqual(fill, billedFillPeakBytes(&other, fill));
 }
 
 test "a streamed Step-5 load fills preallocated slabs in place: zero fill peak, loadStagingBytes bills workspace only" {
@@ -496,13 +474,13 @@ test "settings precedence: a prefix-cache number the operator named is used as g
 }
 
 test "settings precedence: the SSD ask names who set it" {
-    const saved_flag = launch_state.prefix_cache_disk_flag;
+    const saved_flag = launch_state.shared().prefix_cache_disk_flag;
     const saved_srv = launch_state.serverDiskCacheGb();
     defer {
-        launch_state.prefix_cache_disk_flag = saved_flag;
+        launch_state.shared().prefix_cache_disk_flag = saved_flag;
         launch_state.setServerDiskCacheGb(saved_srv);
     }
-    launch_state.prefix_cache_disk_flag = null;
+    launch_state.shared().prefix_cache_disk_flag = null;
     launch_state.setServerDiskCacheGb(null);
     const bare = model_mod.ModelConfig{};
     const def = diskAskFor(&bare);
@@ -522,7 +500,7 @@ test "settings precedence: the SSD ask names who set it" {
     try testing.expect(mk.explicit());
     try testing.expectEqualStrings("model-settings.json", mk.sourceName());
 
-    launch_state.prefix_cache_disk_flag = .{ .mode = .cap, .bytes = 40 << 30, .source = .flag };
+    launch_state.shared().prefix_cache_disk_flag = .{ .mode = .cap, .bytes = 40 << 30, .source = .flag };
     const fl = diskAskFor(&per_model);
     try testing.expectEqual(@as(u64, 40) << 30, fl.bytes);
     try testing.expect(fl.explicit());
@@ -586,18 +564,15 @@ test "a takeover's warm credit is the capacity it writes in place, up to the res
 }
 
 test "BILL_MARGIN_BYTES stays unified with bills_machine.DEFAULT_BILL_MARGIN_BYTES and pooledCacheBytes covers pool size classes" {
+    try test_note.needArchs(&.{"step5"});
     try testing.expectEqual(bills_machine.DEFAULT_BILL_MARGIN_BYTES, BILL_MARGIN_BYTES);
 
-    var cooler_cfg = model_mod.ModelConfig{ .model_type = "hy_v4_flash" };
-    cooler_side.forTest(&cooler_cfg, true);
-    var mlx_cfg = model_mod.ModelConfig{ .model_type = "qwen3_moe" };
-    cooler_side.forTest(&mlx_cfg, false);
+    const cooler_cfg = model_mod.ModelConfig{ .model_type = "step5_vl" };
 
     try testing.expectEqual(@as(u64, 0), pooledCacheBytes(&cooler_cfg, 0));
-    try testing.expectEqual(@as(u64, 0), pooledCacheBytes(&mlx_cfg, 0));
 
     // Sub-256 KiB Cooler buffers must never under-bill their actual 16 KiB-paged pool size class, while
-    // large/multi-buffer totals retain their +1/16 headroom and MLX bills remain exact.
+    // large/multi-buffer totals retain their +1/16 headroom.
     const samples = [_]u64{
         1,
         1024,
@@ -623,7 +598,6 @@ test "BILL_MARGIN_BYTES stays unified with bills_machine.DEFAULT_BILL_MARGIN_BYT
         try testing.expect(billed >= bytes +| bytes / 16);
         try testing.expect(billed >= prev);
         prev = billed;
-        try testing.expectEqual(bytes, pooledCacheBytes(&mlx_cfg, bytes));
     }
     try testing.expectEqual(@as(u64, 16_384), pooledCacheBytes(&cooler_cfg, 1));
     try testing.expectEqual(@as(u64, 81_920), pooledCacheBytes(&cooler_cfg, 66_560));
@@ -655,9 +629,9 @@ test "R5B-06: memoryContextForMargined satisfies safeAutoContext(memoryContextFo
 
 test "bills policy: staticLedgerSsdIdleMem honors requested RAM under SSD-first and zeroes when disk is off or RAM-first" {
     try test_note.needArchs(&.{"qwen4"});
-    const saved_over = prefix_cache_mod.ssd_first_override;
-    defer prefix_cache_mod.ssd_first_override = saved_over;
-    prefix_cache_mod.ssd_first_override = true;
+    const saved_over = prefix_cache_mod.shared().ssd_first_override;
+    defer prefix_cache_mod.shared().ssd_first_override = saved_over;
+    prefix_cache_mod.shared().ssd_first_override = true;
 
     const ask: u64 = 4 * 1024 * 1024 * 1024;
     const disk_on: DiskAsk = .{ .mode = .cap, .bytes = 20 * 1024 * 1024 * 1024, .source = .flag };
@@ -696,7 +670,7 @@ test "bills policy: staticLedgerSsdIdleMem honors requested RAM under SSD-first 
     try testing.expectEqual(@as(u64, 0), staticLedgerSsdIdleMem(&dense, ask));
 
     // Global SSD-first kill switch off -> 0 even on qwen4_exp.
-    prefix_cache_mod.ssd_first_override = false;
+    prefix_cache_mod.shared().ssd_first_override = false;
     qwen.prefix_cache.plan = .{ .disk = disk_on, .ram = ram_on };
     try testing.expectEqual(@as(u64, 0), staticLedgerSsdIdleMem(&qwen, ask));
 }

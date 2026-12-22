@@ -1,6 +1,7 @@
 //! EXL3 multi-row projection facade: public policy, types, constants, and re-exports over
 //! `project_rows_source.zig`, `project_rows_finish.zig`, `project_rows_i8.zig`, and `project_rows_dispatch.zig`.
 const device = @import("sushi_device");
+const exl3_call = @import("call.zig");
 const policy = @import("policy.zig");
 const mlx = @import("mlx_host").mlx;
 const kernels = @import("expert_exl3_kernels.zig");
@@ -45,6 +46,18 @@ pub const RowsLaunch = struct {
 
 /// Joined rows of a batch (`trunk.joinedRows`): a NAX or SMAT launch of any row total runs one of two pipelines.
 pub var dyn_rows: bool = false;
+pub fn setNaxForce(v: ?bool) void {
+    if (comptime exl3_call.remote) return exl3_call.call("project_rows_setNaxForce", .{v});
+    nax_force = v;
+}
+pub fn setNaxGeomForce(v: ?NaxSplit) void {
+    if (comptime exl3_call.remote) return exl3_call.call("project_rows_setNaxGeomForce", .{v});
+    nax_geom_force = v;
+}
+pub fn isDynRows() bool {
+    if (comptime exl3_call.remote) return exl3_call.call("project_rows_isDynRows", .{});
+    return dyn_rows;
+}
 /// A bench arm: null follows the mode, a value forces the NAX arm on or off at every width.
 pub var nax_force: ?bool = null;
 /// A bench/test arm: null follows policy, false forces scalar SIMD (`ROWS_SOURCE`), true forces `ROWS_SMAT` when off-NAX.
@@ -57,22 +70,27 @@ pub fn geomRowsMax(g: RowsGeom) c_int {
 }
 
 pub fn exactRowsMax() c_int {
+    if (comptime exl3_call.remote) return exl3_call.call("project_rows_exactRowsMax", .{});
     return policy.exactRowsMax(device.current(), .{ .gemm_nax_failed = kernels.gemm_nax_failed });
 }
 
 pub fn rowsMax(mode: Mode) c_int {
+    if (comptime exl3_call.remote) return exl3_call.call("project_rows_rowsMax", .{mode});
     return policy.rowsMax(mode, device.current(), .{ .gemm_nax_failed = kernels.gemm_nax_failed });
 }
 
 pub fn rowsGeometry(in_dim: c_int, out_dim: c_int, rows: c_int, groups: c_int, n: c_int, mode: Mode) RowsGeom {
+    if (comptime exl3_call.remote) return exl3_call.call("project_rows_rowsGeometry", .{in_dim, out_dim, rows, groups, n, mode});
     return policy.rowsGeometry(in_dim, out_dim, rows, groups, n, mode, device.current(), nax_force, nax_geom_force, .{ .gemm_nax_failed = kernels.gemm_nax_failed, .smat_force = smat_force });
 }
 
 pub fn rowsGeometryArm(in_dim: c_int, out_dim: c_int, rows: c_int, groups: c_int, n: c_int, nax: bool, smat: bool) RowsGeom {
+    if (comptime exl3_call.remote) return exl3_call.call("project_rows_rowsGeometryArm", .{in_dim, out_dim, rows, groups, n, nax, smat});
     return policy.rowsGeometryArm(in_dim, out_dim, rows, groups, n, nax, smat, device.current(), nax_geom_force);
 }
 
 pub fn rowsGeometryFor(in_dim: c_int, out_dim: c_int, rows: c_int, groups: c_int, n: c_int, nax: bool) RowsGeom {
+    if (comptime exl3_call.remote) return exl3_call.call("project_rows_rowsGeometryFor", .{in_dim, out_dim, rows, groups, n, nax});
     return policy.rowsGeometryFor(in_dim, out_dim, rows, groups, n, nax, device.current(), nax_geom_force);
 }
 

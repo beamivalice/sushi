@@ -287,16 +287,17 @@ stage_install() {
     mkdir -p "$dir/lib"
     cp "$SUSHI_BIN" "$dir/sushi"
     cp "$BAR" "$dir/sushibar"
-    cp "$ROOT"/lib/mlx/lib/*.dylib "$ROOT"/lib/mlx/lib/mlx.metallib "$dir/lib/"
     if [ -f "$(dirname "$SUSHI_BIN")/../lib/sushi.metallib" ]; then
         cp "$(dirname "$SUSHI_BIN")/../lib/sushi.metallib" "$dir/lib/"
     elif [ -f "$ROOT/zig-out/lib/sushi.metallib" ]; then
         cp "$ROOT/zig-out/lib/sushi.metallib" "$dir/lib/"
     fi
-    install_name_tool -change @rpath/libmlxc.dylib @executable_path/lib/libmlxc.dylib "$dir/sushi" 2>/dev/null
-    install_name_tool -change @rpath/libmlx.dylib @loader_path/libmlx.dylib "$dir/lib/libmlxc.dylib" 2>/dev/null
-    install_name_tool -add_rpath @loader_path "$dir/lib/libmlx.dylib" 2>/dev/null
-    for f in "$dir/lib/"*.dylib "$dir/sushi" "$dir/sushibar"; do codesign --force --sign - "$f" 2>/dev/null; done
+    if [ -f "$(dirname "$SUSHI_BIN")/../engine/lib/libsushi_engine.dylib" ]; then
+        cp "$(dirname "$SUSHI_BIN")/../engine/lib/libsushi_engine.dylib" "$dir/lib/"
+    elif [ -f "$ROOT/zig-out/engine/lib/libsushi_engine.dylib" ]; then
+        cp "$ROOT/zig-out/engine/lib/libsushi_engine.dylib" "$dir/lib/"
+    fi
+    for f in "$dir/lib/"*.dylib "$dir/sushi" "$dir/sushibar"; do [ -f "$f" ] && codesign --force --sign - "$f" 2>/dev/null; done
 }
 mkdir -p "$WORK/www/repos/beamivalice/sushi"
 cat > "$WORK/www/repos/beamivalice/sushi/releases" <<EOF

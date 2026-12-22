@@ -4,7 +4,8 @@ const mlx_util = @import("../mlx_util.zig");
 const std = @import("std");
 const mlx = @import("../mlx.zig");
 const model_mod = @import("../model.zig");
-const arch_registry = @import("../arch/registry.zig");
+const arch_meta = @import("../arch/meta.zig");
+const qwen4_state = @import("qwen4_state.zig");
 const ModelConfig = model_mod.ModelConfig;
 const qwen4_qsa_state = @import("qwen4_qsa_state.zig");
 const ssmFreeQsaState = qwen4_qsa_state.ssmFreeQsaState;
@@ -89,8 +90,8 @@ pub fn ssmSplitLayer(s: mlx.mlx_stream, m: *const SSMCacheEntry, ctxs: []const *
 }
 
 fn ssmMergeAll(alloc: std.mem.Allocator, s: mlx.mlx_stream, ctxs: []const *ForwardCtx, kinds: []const SsmMergeKind) ![]SSMCacheEntry {
-    const owned_wide = if (mlx.engine.isStream(s)) mlx.engine.widePhase() else null;
-    defer if (owned_wide) |w| w.end();
+    const owned_wide = mlx.engine.widePhase();
+    defer owned_wide.end();
     const merged = try alloc.alloc(SSMCacheEntry, kinds.len);
     var built: usize = 0;
     errdefer {
@@ -110,8 +111,8 @@ fn ssmMergeAll(alloc: std.mem.Allocator, s: mlx.mlx_stream, ctxs: []const *Forwa
 }
 
 pub fn ssmSplitAll(s: mlx.mlx_stream, merged: []const SSMCacheEntry, ctxs: []const *ForwardCtx, kinds: []const SsmMergeKind) !void {
-    const owned_wide = if (mlx.engine.isStream(s)) mlx.engine.widePhase() else null;
-    defer if (owned_wide) |w| w.end();
+    const owned_wide = mlx.engine.widePhase();
+    defer owned_wide.end();
     for (merged, 0..) |*m, l| {
         if (!kinds[l].linear and !kinds[l].ple) continue;
         try ssmSplitLayer(s, m, ctxs, l, kinds[l]);
@@ -187,8 +188,8 @@ const LayerExport = struct {
 /// Hands a row back to its slot as an owned, evaluated array and bumps the
 /// slot's `member_gen`, so a later failed repack can never re-adopt it.
 fn ssmExportRow(s: mlx.mlx_stream, group: *PersistentSsmGroup, row: usize) !void {
-    const owned_wide = if (mlx.engine.isStream(s)) mlx.engine.widePhase() else null;
-    defer if (owned_wide) |w| w.end();
+    const owned_wide = mlx.engine.widePhase();
+    defer owned_wide.end();
     const entries = group.member_entries[row];
     if (entries.len > 0 and entries[0].group == null) return;
     var staged: [256]LayerExport = @splat(.{});
@@ -270,8 +271,8 @@ fn ssmRepackMembers(
     members: []const SsmGroupMember,
     kinds: []const SsmMergeKind,
 ) !void {
-    const owned_wide = if (mlx.engine.isStream(s)) mlx.engine.widePhase() else null;
-    defer if (owned_wide) |w| w.end();
+    const owned_wide = mlx.engine.widePhase();
+    defer owned_wide.end();
     var i: usize = 0;
     while (i < group.n) : (i += 1) {
         var found = false;
@@ -677,8 +678,8 @@ fn ssmTickStubXfm(alloc: std.mem.Allocator, s: mlx.mlx_stream, persist: bool) Tr
     xfm.allocator = alloc;
     xfm.cells = .{};
     xfm.arch_state = .{};
-    xfm.arch_state.qwen4.persistent_group_state_override = persist;
-    xfm.arch_state.qwen4.ssm_group = .{ .allocator = alloc };
+    qwen4_state.of(&xfm).persistent_group_state_override = persist;
+    qwen4_state.of(&xfm).ssm_group = .{ .allocator = alloc };
     return xfm;
 }
 
@@ -760,19 +761,19 @@ pub fn splitSsmToSlots(self: *Trunk, m: *const SSMCacheEntry, ctxs: []const *For
 }
 
 pub fn ssmGroupDrop(self: *Trunk, entries: []SSMCacheEntry) !void {
-    try ssmGroupDropMember(&self.arch_state.qwen4.ssm_group, self.s, entries);
+    try ssmGroupDropMember(&qwen4_state.of(self).ssm_group, self.s, entries);
 }
 
 /// Called at the entry of EVERY non-group forward (serial decode, prefill, the
 /// MTP solo arms): a member's live row goes back to its own entries before the
 /// solo path reads or writes them. A no-op for a slot that is not bound.
 pub fn ssmGroupRelease(self: *Trunk, ctx: *ForwardCtx) !void {
-    try ssmGroupReleaseCtx(&self.arch_state.qwen4.ssm_group, self.s, ctx);
+    try ssmGroupReleaseCtx(&qwen4_state.of(self).ssm_group, self.s, ctx);
 }
 
 pub fn ssmBindBatched(self: *Trunk, ctxs: []const *ForwardCtx, kinds: []const SsmMergeKind) !void {
-    const persist = self.arch_state.qwen4.persistent_group_state_override orelse true;
-    const bind = try ssmBindTickState(self.allocator, self.s, &self.arch_state.qwen4.ssm_group, ctxs, kinds, persist);
+    const persist = qwen4_state.ofConst(self).persistent_group_state_override orelse true;
+    const bind = try ssmBindTickState(self.allocator, self.s, &qwen4_state.of(self).ssm_group, ctxs, kinds, persist);
     if (bind.owned) {
         defer {
             for (bind.merged) |*m| ssmFreeMergedLayer(m);
@@ -807,7 +808,7 @@ test "persistent group: N=4 stable ticks issue zero merge/split ops after the fi
     for (&slots, 0..) |*sl, i| ctxs[i] = &sl.ctx;
 
     var xfm = ssmTickStubXfm(alloc, s, true);
-    defer xfm.arch_state.qwen4.ssm_group.deinit();
+    defer qwen4_state.of(&xfm).ssm_group.deinit();
 
     const ticks: usize = 8;
     var after_first: u64 = 0;
@@ -966,7 +967,7 @@ test "persistent group: merge/split op counts at N=2/4/8 after the first tick ar
         defer alloc.free(ctxs);
         for (slots, 0..) |*sl, i| ctxs[i] = &sl.ctx;
         var xfm = ssmTickStubXfm(alloc, s, true);
-        defer xfm.arch_state.qwen4.ssm_group.deinit();
+        defer qwen4_state.of(&xfm).ssm_group.deinit();
         var after: u64 = 0;
         var first: u64 = 0;
         var t_i: usize = 0;
@@ -999,15 +1000,15 @@ test "persistent group: drop a member does not free kinds the adopt still reads"
     var xfm = testTrunk("qwen4_exp");
     xfm.s = s;
     xfm.allocator = alloc;
-    xfm.arch_state.qwen4.ssm_group = .{ .allocator = alloc };
-    defer xfm.arch_state.qwen4.ssm_group.deinit();
-    try ssmTickBind(alloc, s, &xfm.arch_state.qwen4.ssm_group, &ctxs, kinds, true);
+    qwen4_state.of(&xfm).ssm_group = .{ .allocator = alloc };
+    defer qwen4_state.of(&xfm).ssm_group.deinit();
+    try ssmTickBind(alloc, s, &qwen4_state.of(&xfm).ssm_group, &ctxs, kinds, true);
     try ssmGroupDrop(&xfm, slots[0].entries);
-    try std.testing.expect(xfm.arch_state.qwen4.ssm_group.live);
-    try std.testing.expectEqual(@as(usize, 1), xfm.arch_state.qwen4.ssm_group.n);
-    try std.testing.expect(xfm.arch_state.qwen4.ssm_group.kinds.len == kinds.len);
-    try std.testing.expect(xfm.arch_state.qwen4.ssm_group.kinds[0].linear);
-    try std.testing.expect(xfm.arch_state.qwen4.ssm_group.kinds[1].ple);
+    try std.testing.expect(qwen4_state.of(&xfm).ssm_group.live);
+    try std.testing.expectEqual(@as(usize, 1), qwen4_state.of(&xfm).ssm_group.n);
+    try std.testing.expect(qwen4_state.of(&xfm).ssm_group.kinds.len == kinds.len);
+    try std.testing.expect(qwen4_state.of(&xfm).ssm_group.kinds[0].linear);
+    try std.testing.expect(qwen4_state.of(&xfm).ssm_group.kinds[1].ple);
 }
 
 test "persistent group: a solo tick after N=2 batched ticks matches the old path" {
@@ -1031,13 +1032,13 @@ test "persistent group: a solo tick after N=2 batched ticks matches the old path
     var p_ctxs = [_]*ForwardCtx{ &p_slots[0].ctx, &p_slots[1].ctx };
     var o_ctxs = [_]*ForwardCtx{ &o_slots[0].ctx, &o_slots[1].ctx };
     var p_xfm = ssmTickStubXfm(alloc, s, true);
-    defer p_xfm.arch_state.qwen4.ssm_group.deinit();
+    defer qwen4_state.of(&p_xfm).ssm_group.deinit();
     var o_xfm = ssmTickStubXfm(alloc, s, false);
-    defer o_xfm.arch_state.qwen4.ssm_group.deinit();
+    defer qwen4_state.of(&o_xfm).ssm_group.deinit();
     var t_i: usize = 0;
     while (t_i < 2) : (t_i += 1) {
         try ssmTickBindXfm(&p_xfm, &p_ctxs, kinds);
-        try ssmTickBumpMerged(s, p_xfm.arch_state.qwen4.ssm_group.layers, kinds);
+        try ssmTickBumpMerged(s, qwen4_state.of(&p_xfm).ssm_group.layers, kinds);
         try ssmTickBindXfm(&o_xfm, &o_ctxs, kinds);
         try ssmTickBumpSlots(s, &o_ctxs, kinds);
     }
@@ -1072,9 +1073,9 @@ test "persistent group: PLE-only rollback patches the group window" {
     var p_ctxs = [_]*ForwardCtx{ &p_slots[0].ctx, &p_slots[1].ctx };
     var o_ctxs = [_]*ForwardCtx{ &o_slots[0].ctx, &o_slots[1].ctx };
     var p_xfm = ssmTickStubXfm(alloc, s, true);
-    defer p_xfm.arch_state.qwen4.ssm_group.deinit();
+    defer qwen4_state.of(&p_xfm).ssm_group.deinit();
     var o_xfm = ssmTickStubXfm(alloc, s, false);
-    defer o_xfm.arch_state.qwen4.ssm_group.deinit();
+    defer qwen4_state.of(&o_xfm).ssm_group.deinit();
     try ssmTickBindXfm(&p_xfm, &p_ctxs, &kinds);
     try ssmTickBindXfm(&o_xfm, &o_ctxs, &kinds);
     const state_len: c_int = 2;
@@ -1115,11 +1116,11 @@ test "persistent group: single-capture rollback does not write a stale sibling" 
     var p_ctxs = [_]*ForwardCtx{ &p_slots[0].ctx, &p_slots[1].ctx };
     var o_ctxs = [_]*ForwardCtx{ &o_slots[0].ctx, &o_slots[1].ctx };
     var p_xfm = ssmTickStubXfm(alloc, s, true);
-    defer p_xfm.arch_state.qwen4.ssm_group.deinit();
+    defer qwen4_state.of(&p_xfm).ssm_group.deinit();
     var o_xfm = ssmTickStubXfm(alloc, s, false);
-    defer o_xfm.arch_state.qwen4.ssm_group.deinit();
+    defer qwen4_state.of(&o_xfm).ssm_group.deinit();
     try ssmTickBindXfm(&p_xfm, &p_ctxs, &kinds);
-    try ssmTickBumpMerged(s, p_xfm.arch_state.qwen4.ssm_group.layers, &kinds);
+    try ssmTickBumpMerged(s, qwen4_state.of(&p_xfm).ssm_group.layers, &kinds);
     try ssmTickBindXfm(&o_xfm, &o_ctxs, &kinds);
     try ssmTickBumpSlots(s, &o_ctxs, &kinds);
     const t_len: c_int = 3;
@@ -1134,11 +1135,11 @@ test "persistent group: single-capture rollback does not write a stale sibling" 
         e.spec_conv_input = mlx.mlx_array_new();
         try mlx.check(mlx.mlx_reshape(&e.spec_conv_input, flat, &shape, 3, s));
     }
-    const ssm_before = try ssmMaterializeLive(s, &p_slots[0].entries[0], p_xfm.arch_state.qwen4.ssm_group.layers[0].ssm_state);
+    const ssm_before = try ssmMaterializeLive(s, &p_slots[0].entries[0], qwen4_state.of(&p_xfm).ssm_group.layers[0].ssm_state);
     defer _ = mlx.mlx_array_free(ssm_before);
     try ssmRollbackFromCapture(&p_slots[0].entries[0], 1, @intCast(t_len), s);
     try ssmRollbackFromCapture(&o_slots[0].entries[0], 1, @intCast(t_len), s);
-    const ssm_after = try ssmMaterializeLive(s, &p_slots[0].entries[0], p_xfm.arch_state.qwen4.ssm_group.layers[0].ssm_state);
+    const ssm_after = try ssmMaterializeLive(s, &p_slots[0].entries[0], qwen4_state.of(&p_xfm).ssm_group.layers[0].ssm_state);
     defer _ = mlx.mlx_array_free(ssm_after);
     try std.testing.expectEqual(@as(f32, 0.0), try attn256MaxDiff(ssm_after, o_slots[0].entries[0].ssm_state, s));
     try std.testing.expectEqual(@as(f32, 0.0), try attn256MaxDiff(ssm_after, ssm_before, s));
@@ -1165,11 +1166,11 @@ test "persistent group: snapshot is an owned row and survives departure" {
     var p_ctxs = [_]*ForwardCtx{ &p_slots[0].ctx, &p_slots[1].ctx };
     var o_ctxs = [_]*ForwardCtx{ &o_slots[0].ctx, &o_slots[1].ctx };
     var p_xfm = ssmTickStubXfm(alloc, s, true);
-    defer p_xfm.arch_state.qwen4.ssm_group.deinit();
+    defer qwen4_state.of(&p_xfm).ssm_group.deinit();
     var o_xfm = ssmTickStubXfm(alloc, s, false);
-    defer o_xfm.arch_state.qwen4.ssm_group.deinit();
+    defer qwen4_state.of(&o_xfm).ssm_group.deinit();
     try ssmTickBindXfm(&p_xfm, &p_ctxs, kinds);
-    try ssmTickBumpMerged(s, p_xfm.arch_state.qwen4.ssm_group.layers, kinds);
+    try ssmTickBumpMerged(s, qwen4_state.of(&p_xfm).ssm_group.layers, kinds);
     try ssmTickBindXfm(&o_xfm, &o_ctxs, kinds);
     try ssmTickBumpSlots(s, &o_ctxs, kinds);
     var snap = ssmSnapshot(&p_slots[0].entries[0], s);
@@ -1178,7 +1179,7 @@ test "persistent group: snapshot is an owned row and survives departure" {
     defer ssmSnapshotDeinit(&snap_old);
     try std.testing.expectEqual(@as(f32, 0.0), try attn256MaxDiff(snap.conv_state, snap_old.conv_state, s));
     const row_n = mlx.mlx_array_size(snap.conv_state);
-    const merged_n = mlx.mlx_array_size(p_xfm.arch_state.qwen4.ssm_group.layers[0].conv_state);
+    const merged_n = mlx.mlx_array_size(qwen4_state.of(&p_xfm).ssm_group.layers[0].conv_state);
     try std.testing.expect(row_n * 2 == merged_n);
     var p_leave = [_]*ForwardCtx{&p_slots[1].ctx};
     try ssmTickBindXfm(&p_xfm, &p_leave, kinds);
@@ -1201,16 +1202,16 @@ test "persistent group: allocator failure before a replacement descriptor keeps 
     defer for (&slots) |*sl| sl.deinit(alloc);
     var ctxs2 = [_]*ForwardCtx{ &slots[0].ctx, &slots[1].ctx };
     var xfm = ssmTickStubXfm(alloc, s, true);
-    defer xfm.arch_state.qwen4.ssm_group.deinit();
+    defer qwen4_state.of(&xfm).ssm_group.deinit();
     try ssmTickBindXfm(&xfm, &ctxs2, kinds);
-    try std.testing.expectEqual(@as(usize, 2), xfm.arch_state.qwen4.ssm_group.n);
+    try std.testing.expectEqual(@as(usize, 2), qwen4_state.of(&xfm).ssm_group.n);
     var failing = std.testing.FailingAllocator.init(alloc, .{ .fail_index = 0 });
     var ctxs3 = [_]*ForwardCtx{ &slots[0].ctx, &slots[1].ctx, &slots[2].ctx };
     var buf: [MAX_BATCH_ROWS]SsmGroupMember = undefined;
-    const failed = ssmRepackMembers(failing.allocator(), s, &xfm.arch_state.qwen4.ssm_group, try ssmMembersFromCtxs(&ctxs3, &buf), kinds);
+    const failed = ssmRepackMembers(failing.allocator(), s, &qwen4_state.of(&xfm).ssm_group, try ssmMembersFromCtxs(&ctxs3, &buf), kinds);
     try std.testing.expect(failed == error.OutOfMemory);
-    try std.testing.expect(xfm.arch_state.qwen4.ssm_group.live);
-    try std.testing.expectEqual(@as(usize, 2), xfm.arch_state.qwen4.ssm_group.n);
+    try std.testing.expect(qwen4_state.of(&xfm).ssm_group.live);
+    try std.testing.expectEqual(@as(usize, 2), qwen4_state.of(&xfm).ssm_group.n);
 }
 
 test "persistent group: cancel keeps the row until the next membership freeze" {
@@ -1234,22 +1235,22 @@ test "persistent group: cancel keeps the row until the next membership freeze" {
     var p_ctxs = [_]*ForwardCtx{ &p_slots[0].ctx, &p_slots[1].ctx };
     var o_ctxs = [_]*ForwardCtx{ &o_slots[0].ctx, &o_slots[1].ctx };
     var p_xfm = ssmTickStubXfm(alloc, s, true);
-    defer p_xfm.arch_state.qwen4.ssm_group.deinit();
+    defer qwen4_state.of(&p_xfm).ssm_group.deinit();
     var o_xfm = ssmTickStubXfm(alloc, s, false);
-    defer o_xfm.arch_state.qwen4.ssm_group.deinit();
+    defer qwen4_state.of(&o_xfm).ssm_group.deinit();
     try ssmTickBindXfm(&p_xfm, &p_ctxs, kinds);
-    try ssmTickBumpMerged(s, p_xfm.arch_state.qwen4.ssm_group.layers, kinds);
+    try ssmTickBumpMerged(s, qwen4_state.of(&p_xfm).ssm_group.layers, kinds);
     try ssmTickBindXfm(&o_xfm, &o_ctxs, kinds);
     try ssmTickBumpSlots(s, &o_ctxs, kinds);
     try ssmTickBindXfm(&p_xfm, &p_ctxs, kinds);
-    try ssmTickBumpMerged(s, p_xfm.arch_state.qwen4.ssm_group.layers, kinds);
+    try ssmTickBumpMerged(s, qwen4_state.of(&p_xfm).ssm_group.layers, kinds);
     try ssmTickBindXfm(&o_xfm, &o_ctxs, kinds);
     try ssmTickBumpSlots(s, &o_ctxs, kinds);
-    try std.testing.expectEqual(@as(usize, 2), p_xfm.arch_state.qwen4.ssm_group.n);
+    try std.testing.expectEqual(@as(usize, 2), qwen4_state.of(&p_xfm).ssm_group.n);
     var p_left = [_]*ForwardCtx{&p_slots[0].ctx};
     var o_left = [_]*ForwardCtx{&o_slots[0].ctx};
     try ssmTickBindXfm(&p_xfm, &p_left, kinds);
-    try ssmTickBumpMerged(s, p_xfm.arch_state.qwen4.ssm_group.layers, kinds);
+    try ssmTickBumpMerged(s, qwen4_state.of(&p_xfm).ssm_group.layers, kinds);
     try ssmTickBindXfm(&o_xfm, &o_left, kinds);
     try ssmTickBumpSlots(s, &o_left, kinds);
     try ssmTickCompareRow(s, &p_slots[0].entries[0], &o_slots[0].entries[0], kinds[0]);
@@ -1273,15 +1274,15 @@ test "persistent group: unload then slot-address reuse does not match the dead g
     var ctxs = [_]*ForwardCtx{ &slots[0].ctx, &slots[1].ctx };
     var xfm = ssmTickStubXfm(alloc, s, true);
     try ssmTickBindXfm(&xfm, &ctxs, kinds);
-    xfm.arch_state.qwen4.ssm_group.deinit();
-    xfm.arch_state.qwen4.ssm_group = .{ .allocator = alloc };
-    defer xfm.arch_state.qwen4.ssm_group.deinit();
+    qwen4_state.of(&xfm).ssm_group.deinit();
+    qwen4_state.of(&xfm).ssm_group = .{ .allocator = alloc };
+    defer qwen4_state.of(&xfm).ssm_group.deinit();
     ssmBumpMemberGen(&slots[0].ctx);
     ssmBumpMemberGen(&slots[1].ctx);
     try ssmTickBindXfm(&xfm, &ctxs, kinds);
-    try std.testing.expect(xfm.arch_state.qwen4.ssm_group.live);
-    try std.testing.expectEqual(@as(usize, 2), xfm.arch_state.qwen4.ssm_group.n);
-    try std.testing.expect(xfm.arch_state.qwen4.ssm_group.matches(&ctxs));
+    try std.testing.expect(qwen4_state.of(&xfm).ssm_group.live);
+    try std.testing.expectEqual(@as(usize, 2), qwen4_state.of(&xfm).ssm_group.n);
+    try std.testing.expect(qwen4_state.of(&xfm).ssm_group.matches(&ctxs));
 }
 
 test "persistent group: resetSsmEntries departure is not resurrected from the merged buffer" {
@@ -1305,11 +1306,11 @@ test "persistent group: resetSsmEntries departure is not resurrected from the me
     var p_ctxs = [_]*ForwardCtx{ &p_slots[0].ctx, &p_slots[1].ctx };
     var o_ctxs = [_]*ForwardCtx{ &o_slots[0].ctx, &o_slots[1].ctx };
     var p_xfm = ssmTickStubXfm(alloc, s, true);
-    defer p_xfm.arch_state.qwen4.ssm_group.deinit();
+    defer qwen4_state.of(&p_xfm).ssm_group.deinit();
     var o_xfm = ssmTickStubXfm(alloc, s, false);
-    defer o_xfm.arch_state.qwen4.ssm_group.deinit();
+    defer qwen4_state.of(&o_xfm).ssm_group.deinit();
     try ssmTickBindXfm(&p_xfm, &p_ctxs, kinds);
-    try ssmTickBumpMerged(s, p_xfm.arch_state.qwen4.ssm_group.layers, kinds);
+    try ssmTickBumpMerged(s, qwen4_state.of(&p_xfm).ssm_group.layers, kinds);
     try ssmTickBindXfm(&o_xfm, &o_ctxs, kinds);
     try ssmTickBumpSlots(s, &o_ctxs, kinds);
     try ssmTickResetLikePrefixCache(p_slots[0].entries, s, 99.0, kinds);
@@ -1337,13 +1338,13 @@ test "persistent group: export then a failed repack invalidates matches" {
     defer for (&slots) |*sl| sl.deinit(alloc);
     var ctxs = [_]*ForwardCtx{ &slots[0].ctx, &slots[1].ctx };
     var xfm = ssmTickStubXfm(alloc, s, true);
-    defer xfm.arch_state.qwen4.ssm_group.deinit();
+    defer qwen4_state.of(&xfm).ssm_group.deinit();
     try ssmTickBindXfm(&xfm, &ctxs, kinds);
-    try ssmExportRow(s, &xfm.arch_state.qwen4.ssm_group, 0);
+    try ssmExportRow(s, &qwen4_state.of(&xfm).ssm_group, 0);
     var failing = std.testing.FailingAllocator.init(alloc, .{ .fail_index = 0 });
     var buf: [MAX_BATCH_ROWS]SsmGroupMember = undefined;
-    _ = ssmRepackMembers(failing.allocator(), s, &xfm.arch_state.qwen4.ssm_group, try ssmMembersFromCtxs(&ctxs, &buf), kinds) catch {};
-    try std.testing.expect(!xfm.arch_state.qwen4.ssm_group.matches(&ctxs));
+    _ = ssmRepackMembers(failing.allocator(), s, &qwen4_state.of(&xfm).ssm_group, try ssmMembersFromCtxs(&ctxs, &buf), kinds) catch {};
+    try std.testing.expect(!qwen4_state.of(&xfm).ssm_group.matches(&ctxs));
 }
 
 test "persistent group: drop failure exports survivor rows" {
@@ -1362,17 +1363,17 @@ test "persistent group: drop failure exports survivor rows" {
     defer for (&slots) |*sl| sl.deinit(alloc);
     var ctxs = [_]*ForwardCtx{ &slots[0].ctx, &slots[1].ctx };
     var xfm = ssmTickStubXfm(alloc, s, true);
-    defer xfm.arch_state.qwen4.ssm_group.deinit();
+    defer qwen4_state.of(&xfm).ssm_group.deinit();
     try ssmTickBindXfm(&xfm, &ctxs, kinds);
-    try ssmTickBumpMerged(s, xfm.arch_state.qwen4.ssm_group.layers, kinds);
-    const want = try ssmMaterializeLive(s, &slots[1].entries[0], xfm.arch_state.qwen4.ssm_group.layers[0].conv_state);
+    try ssmTickBumpMerged(s, qwen4_state.of(&xfm).ssm_group.layers, kinds);
+    const want = try ssmMaterializeLive(s, &slots[1].entries[0], qwen4_state.of(&xfm).ssm_group.layers[0].conv_state);
     defer _ = mlx.mlx_array_free(want);
     var failing = std.testing.FailingAllocator.init(alloc, .{ .fail_index = 2 });
-    const drop_alloc = xfm.arch_state.qwen4.ssm_group.allocator;
-    xfm.arch_state.qwen4.ssm_group.allocator = failing.allocator();
+    const drop_alloc = qwen4_state.of(&xfm).ssm_group.allocator;
+    qwen4_state.of(&xfm).ssm_group.allocator = failing.allocator();
     try expectError(error.OutOfMemory, ssmGroupDrop(&xfm, slots[0].entries));
-    xfm.arch_state.qwen4.ssm_group.allocator = drop_alloc;
-    try std.testing.expect(!xfm.arch_state.qwen4.ssm_group.live);
+    qwen4_state.of(&xfm).ssm_group.allocator = drop_alloc;
+    try std.testing.expect(!qwen4_state.of(&xfm).ssm_group.live);
     try std.testing.expectEqual(@as(f32, 0.0), try attn256MaxDiff(slots[1].entries[0].conv_state, want, s));
 }
 
@@ -1393,15 +1394,15 @@ test "persistent group: a full-width group repacks when a member leaves" {
     }
     defer for (&slots) |*sl| sl.deinit(alloc);
     var xfm = ssmTickStubXfm(alloc, s, true);
-    defer xfm.arch_state.qwen4.ssm_group.deinit();
+    defer qwen4_state.of(&xfm).ssm_group.deinit();
     try ssmTickBindXfm(&xfm, &ctxs, kinds);
     try ssmTickBindXfm(&xfm, ctxs[1..], kinds);
-    try std.testing.expect(xfm.arch_state.qwen4.ssm_group.matches(ctxs[1..]));
+    try std.testing.expect(qwen4_state.of(&xfm).ssm_group.matches(ctxs[1..]));
 }
 
 test "persistent group: a qwen4 forwardWith releases a bound member between batched ticks" {
     try mlx.requireGpu();
-    const tag = arch_registry.ofModelType("qwen4_exp") orelse return error.SkipZigTest;
+    const tag = arch_meta.ofModelType("qwen4_exp") orelse return error.SkipZigTest;
     const alloc = std.testing.allocator;
     const s = mlx.gpuStream();
     var cache = try KVCache.init(alloc, 1);
@@ -1421,19 +1422,19 @@ test "persistent group: a qwen4 forwardWith releases a bound member between batc
     var p_ctxs = [_]*ForwardCtx{ &p_slots[0].ctx, &p_slots[1].ctx };
     var o_ctxs = [_]*ForwardCtx{ &o_slots[0].ctx, &o_slots[1].ctx };
     var p_xfm = ssmTickStubXfm(alloc, s, true);
-    defer p_xfm.arch_state.qwen4.ssm_group.deinit();
+    defer qwen4_state.of(&p_xfm).ssm_group.deinit();
     var o_xfm = ssmTickStubXfm(alloc, s, false);
-    defer o_xfm.arch_state.qwen4.ssm_group.deinit();
+    defer qwen4_state.of(&o_xfm).ssm_group.deinit();
     var t_i: usize = 0;
     while (t_i < 2) : (t_i += 1) {
         try ssmTickBindXfm(&p_xfm, &p_ctxs, kinds);
-        try ssmTickBumpMerged(s, p_xfm.arch_state.qwen4.ssm_group.layers, kinds);
+        try ssmTickBumpMerged(s, qwen4_state.of(&p_xfm).ssm_group.layers, kinds);
         try ssmTickBindXfm(&o_xfm, &o_ctxs, kinds);
         try ssmTickBumpSlots(s, &o_ctxs, kinds);
     }
     // Qwen's forward reaches its embedding before any layer; with no weights it stops there by name.
     p_xfm.arch = tag;
-    p_xfm.arch_state.qwen4.model = null;
+    qwen4_state.of(&p_xfm).model = null;
     p_xfm.expert_stream = null;
     p_xfm.moe_layers = &.{};
     p_xfm.emb = .{};
@@ -1474,11 +1475,11 @@ test "persistent group: a row remap between bind and rollback matches the old pa
     var p_ctxs = [_]*ForwardCtx{ &p_slots[0].ctx, &p_slots[1].ctx };
     var o_ctxs = [_]*ForwardCtx{ &o_slots[0].ctx, &o_slots[1].ctx };
     var p_xfm = ssmTickStubXfm(alloc, s, true);
-    defer p_xfm.arch_state.qwen4.ssm_group.deinit();
+    defer qwen4_state.of(&p_xfm).ssm_group.deinit();
     var o_xfm = ssmTickStubXfm(alloc, s, false);
-    defer o_xfm.arch_state.qwen4.ssm_group.deinit();
+    defer qwen4_state.of(&o_xfm).ssm_group.deinit();
     try ssmTickBindXfm(&p_xfm, &p_ctxs, &kinds);
-    try ssmTickBumpMerged(s, p_xfm.arch_state.qwen4.ssm_group.layers, &kinds);
+    try ssmTickBumpMerged(s, qwen4_state.of(&p_xfm).ssm_group.layers, &kinds);
     try ssmTickBindXfm(&o_xfm, &o_ctxs, &kinds);
     try ssmTickBumpSlots(s, &o_ctxs, &kinds);
     p_ctxs = [_]*ForwardCtx{ &p_slots[1].ctx, &p_slots[0].ctx };
@@ -1576,17 +1577,17 @@ test "M-21: ssmGroupDrop propagates repack/export errors and invalidates unexpor
     defer for (&slots) |*sl| sl.deinit(alloc);
     var ctxs = [_]*ForwardCtx{ &slots[0].ctx, &slots[1].ctx };
     var xfm = ssmTickStubXfm(alloc, s, true);
-    defer xfm.arch_state.qwen4.ssm_group.deinit();
+    defer qwen4_state.of(&xfm).ssm_group.deinit();
 
     try ssmTickBindXfm(&xfm, &ctxs, kinds);
     // Advance the merged group state so per-slot entries are now stale relative to the group.
-    try ssmTickBumpMerged(s, xfm.arch_state.qwen4.ssm_group.layers, kinds);
+    try ssmTickBumpMerged(s, qwen4_state.of(&xfm).ssm_group.layers, kinds);
 
     // Fault BOTH repack (allocator OOM) AND fallback survivor export (MLX fault on first op).
     var failing = std.testing.FailingAllocator.init(alloc, .{ .fail_index = 0 });
-    const saved_alloc = xfm.arch_state.qwen4.ssm_group.allocator;
-    xfm.arch_state.qwen4.ssm_group.allocator = failing.allocator();
-    defer xfm.arch_state.qwen4.ssm_group.allocator = saved_alloc;
+    const saved_alloc = qwen4_state.of(&xfm).ssm_group.allocator;
+    qwen4_state.of(&xfm).ssm_group.allocator = failing.allocator();
+    defer qwen4_state.of(&xfm).ssm_group.allocator = saved_alloc;
 
     mlx.fault.arm(1);
     defer mlx.fault.disarm();
@@ -1596,7 +1597,7 @@ test "M-21: ssmGroupDrop propagates repack/export errors and invalidates unexpor
     _ = mlx.takeError(&err_msg);
 
     try std.testing.expect(std.meta.isError(res));
-    try std.testing.expect(!xfm.arch_state.qwen4.ssm_group.live);
+    try std.testing.expect(!qwen4_state.of(&xfm).ssm_group.live);
     // Survivor's stale pre-batching entries MUST be invalidated rather than left looking live & healthy.
     for (slots[1].entries) |*e| {
         try std.testing.expect(e.group == null);
@@ -1623,7 +1624,7 @@ test "L-01: ssmRepackMembers frees partial conv_state/ssm_state on mid-layer con
     defer for (&slots) |*sl| sl.deinit(alloc);
     var ctxs2 = [_]*ForwardCtx{ &slots[0].ctx, &slots[1].ctx };
     var xfm = ssmTickStubXfm(alloc, s, true);
-    defer xfm.arch_state.qwen4.ssm_group.deinit();
+    defer qwen4_state.of(&xfm).ssm_group.deinit();
     try ssmTickBindXfm(&xfm, &ctxs2, &kinds);
     try mlx.check(mlx.mlx_synchronize(s));
 
@@ -1646,7 +1647,7 @@ test "L-01: ssmRepackMembers frees partial conv_state/ssm_state on mid-layer con
 
             mlx.fault.arm(k);
             defer mlx.fault.disarm();
-            const r = ssmRepackMembers(alloc, s, &xfm.arch_state.qwen4.ssm_group, try ssmMembersFromCtxs(&ctxs3, &buf), &kinds);
+            const r = ssmRepackMembers(alloc, s, &qwen4_state.of(&xfm).ssm_group, try ssmMembersFromCtxs(&ctxs3, &buf), &kinds);
             const fired = mlx.fault.didFire();
             mlx.fault.disarm();
             var err_msg: [256]u8 = undefined;
@@ -1657,7 +1658,7 @@ test "L-01: ssmRepackMembers frees partial conv_state/ssm_state on mid-layer con
             }
             fired_count += 1;
             try std.testing.expect(std.meta.isError(r));
-            try std.testing.expectEqual(@as(usize, 2), xfm.arch_state.qwen4.ssm_group.n);
+            try std.testing.expectEqual(@as(usize, 2), qwen4_state.of(&xfm).ssm_group.n);
         }
         try mlx.check(mlx.mlx_synchronize(s));
         var after: usize = 0;
@@ -1665,6 +1666,6 @@ test "L-01: ssmRepackMembers frees partial conv_state/ssm_state on mid-layer con
         try std.testing.expectEqual(before, after);
     }
     try std.testing.expect(fired_count >= 6);
-    try std.testing.expect(xfm.arch_state.qwen4.ssm_group.live);
-    try std.testing.expectEqual(@as(usize, 2), xfm.arch_state.qwen4.ssm_group.n);
+    try std.testing.expect(qwen4_state.of(&xfm).ssm_group.live);
+    try std.testing.expectEqual(@as(usize, 2), qwen4_state.of(&xfm).ssm_group.n);
 }

@@ -22,17 +22,18 @@ const depth_bounds = @import("mtp_depth_bounds.zig");
 const chat_mod = @import("chat.zig");
 const server_mod = @import("server.zig");
 const server_state = @import("server_state.zig");
+const runtime_state = @import("runtime_state.zig");
 const streaming_budget = @import("billing/budget.zig");
 const loop_spec = @import("loop_spec.zig");
-const scheduler_mod = @import("scheduler.zig");
-const model_load = @import("model_load.zig");
+const scheduler_mod = @import("scheduler/state.zig");
+const model_load = @import("model_load/params.zig");
 const load_settings = @import("model_load/settings.zig");
+const split = @import("unit_split.zig");
 const model_settings_mod = @import("model_settings.zig");
 const cli_mod = @import("cli.zig");
 const cli_error = @import("cli_error.zig");
 const cli_flags = @import("cli_flags.zig");
 const arch_packs = @import("arch/config.zig");
-const cooler_side = @import("cooler_side.zig");
 const bench_mod = @import("bench.zig");
 const log = @import("log.zig");
 const metrics_mod = @import("metrics.zig");
@@ -92,15 +93,15 @@ pub const ServeEnv = struct {
     mcp_server: ?*mcp_http_server.HttpMcpServer = null,
 
     pub fn deinit(self: *ServeEnv, allocator: std.mem.Allocator) void {
-        server_state.global_mcp_server = null;
+        server_state.setGlobalMcpServer(@as(?*mcp_http_server.HttpMcpServer, null));
         if (self.mcp_server) |ms| ms.stopAndDeinit();
         if (self.discovery_storage) |*d| d.deinit();
         log.closeFile();
         prompt_client = null;
         if (self.prompt_body) |body| allocator.free(body);
         if (self.mcp_root_storage) |r| {
-            if (server_state.mcp_root) |cur| {
-                if (cur.ptr == r.ptr and cur.len == r.len) server_state.mcp_root = null;
+            if (server_state.shared().mcp_root) |cur| {
+                if (cur.ptr == r.ptr and cur.len == r.len) server_state.shared().mcp_root = null;
             }
             allocator.free(r);
         }
@@ -149,10 +150,10 @@ fn resolveDefaultModelsRoot(
     const srv = model_settings_mod.server(&file);
     server_state.setServerDiskCacheGb(srv.prefix_cache_disk_gb);
     server_state.setServerRamCacheTenths(srv.prefix_cache_mem_tenths);
-    if (server_state.prefix_cache_disk_flag == null) if (srv.prefix_cache_disk_gb) |gb| {
+    if (runtime_state.shared().prefix_cache_disk_flag == null) if (srv.prefix_cache_disk_gb) |gb| {
         log.info("[model-settings] server.prefix_cache_disk_gb {d} sets the SSD prefix cache budget\n", .{gb});
     };
-    if (server_state.prefix_cache_mem_flag == null) if (srv.prefix_cache_mem_tenths) |t| {
+    if (runtime_state.shared().prefix_cache_mem_flag == null) if (srv.prefix_cache_mem_tenths) |t| {
         log.info("[model-settings] server.prefix_cache_mem_gb {d}.{d} sets the RAM prefix cache budget\n", .{ t / 10, t % 10 });
     };
 }
@@ -331,21 +332,21 @@ fn startMcpHttpListener(
 
     // Commit live env & server globals only after `HttpMcpServer.start` succeeds.
     if (env.mcp_server) |old_ms| {
-        if (server_state.global_mcp_server == old_ms) server_state.global_mcp_server = null;
+        if (server_state.globalMcpServer(mcp_http_server.HttpMcpServer) == old_ms) server_state.setGlobalMcpServer(@as(?*mcp_http_server.HttpMcpServer, null));
         old_ms.stopAndDeinit();
     }
     if (env.mcp_root_storage) |old_root| {
-        if (server_state.mcp_root) |cur| {
-            if (cur.ptr == old_root.ptr and cur.len == old_root.len) server_state.mcp_root = null;
+        if (server_state.shared().mcp_root) |cur| {
+            if (cur.ptr == old_root.ptr and cur.len == old_root.len) server_state.shared().mcp_root = null;
         }
         allocator.free(old_root);
     }
     env.mcp_server = ms;
     env.mcp_root_storage = owned_root;
-    server_state.mcp_root = owned_root;
-    server_state.mcp_root_locked = launch.mcp_root != null;
+    server_state.shared().mcp_root = owned_root;
+    server_state.shared().mcp_root_locked = launch.mcp_root != null;
     server_state.mcp_root_flag = launch.mcp_root;
-    server_state.global_mcp_server = ms;
+    server_state.setGlobalMcpServer(ms);
 
     const active_port = ms.port();
     if (owned_root) |root| {
@@ -393,8 +394,8 @@ pub fn prepareServeEnv(
         launch.serve_mode = true;
         repl_after_serve.* = false;
     }
-    server_state.loop_flag = launch.loop;
-    effort_mod.think_effort_flag = if (launch.run_opts.think == .effort) launch.run_opts.think.effort else null;
+    runtime_state.shared().loop_flag = launch.loop;
+    effort_mod.shared().think_effort_flag = if (launch.run_opts.think == .effort) launch.run_opts.think.effort else null;
     if (!hosted) model_settings_mod.loadEffortTables(allocator, io);
     if (launch.prompt) |text| {
         env.prompt_body = try cli_mod.buildPromptBody(allocator, text, launch.run_opts.think, .{
@@ -421,16 +422,6 @@ pub fn prepareServeEnv(
 
     try openServeLogFile(launch, bench_run, repl_after_serve.*);
     if (launch.ssd_budget_bytes > 0) log.warnYellow(streaming_budget.ssd_budget_flag_deprecated_msg);
-    if (launch.drafter_dir != null) log.warnYellow("warning: --drafter (DFlash2) is MLX-only and leaving in Sushi 2.0. To keep using it after upgrading, install Sushi 1 side-by-side: " ++ arch_packs.v2_sushi1_install);
-    if (launch.model_dir.len == 0) {
-        inline for (comptime std.meta.tags(arch_packs.Tag)) |t| {
-            if (comptime arch_packs.coolerOptOut(t)) |o| {
-                if (model_mod.cooler_off.contains(t)) {
-                    log.warnYellow("warning: " ++ o.flag ++ " (MLX fallback) is leaving in Sushi 2.0. Drop " ++ o.flag ++ " to run on Sushi Cooler, or install Sushi 1 side-by-side: " ++ arch_packs.v2_sushi1_install);
-                }
-            }
-        }
-    }
     if (launch.loop.isRequested()) log.warnYellow(loop_spec.experimental_warning);
     const hf_cache_on = if (hosted) false else applyServerSettings(allocator, io, launch, in_process);
     if (server_state.activeKvOffloadMode().value == .on) log.warnYellow("warning: SSD KV offload is an experimental feature");
@@ -477,7 +468,7 @@ pub fn prepareServeEnv(
 
     // Observability: the process-wide core is on before serving; `--no-metrics` keeps it off
     // until POST /metrics/enable. Every LoadParams builder reads it back as the scheduler's initial sink.
-    if (launch.metrics_enabled and !hosted) _ = metrics_mod.process.enable();
+    if (launch.metrics_enabled and !hosted) _ = metrics_mod.shared().process.enable();
 
     // An unsupported file format is refused by name before any config.json read.
     if (isGgufPath(io, launch.model_dir)) {
@@ -489,12 +480,8 @@ pub fn prepareServeEnv(
 /// Prints version/launch args, initializes Metal GPU default device and RNG seed, and settles
 /// the MLX allocator and SSD disk-writer permit before loading weights or entering headless serve.
 pub fn initMetalAndLogBoot(io: std.Io, launch: *const cli_flags.LaunchArgs, app_version: []const u8) !void {
-    if (comptime mlx.enable_mlx) {
-        var ver = mlx.mlx_string_new();
-        defer _ = mlx.mlx_string_free(ver);
-        try mlx.check(mlx.mlx_version(&ver));
-        log.info("sushi {s} (MLX {s})\n", .{ app_version, mlx.mlx_string_data(ver) });
-    } else log.info("sushi {s} (no MLX)\n", .{app_version});
+    _ = io;
+    log.info("sushi {s} (Cooler)\n", .{app_version});
 
     // Echo the resolved arguments — makes drafter/target mismatches obvious
     // from the log without having to scroll through the whole launch line in
@@ -502,11 +489,6 @@ pub fn initMetalAndLogBoot(io: std.Io, launch: *const cli_flags.LaunchArgs, app_
     log.info("[args] model: {s}\n", .{launch.model_dir});
     if (launch.alias_flag) |alias| {
         log.info("[args] alias: {s}\n", .{alias});
-    }
-    if (launch.drafter_dir) |dir| {
-        log.info("[args] drafter: {s}\n", .{dir});
-    } else {
-        log.debug("[args] drafter: <none>\n", .{});
     }
     if (launch.serve_mode) {
         log.info("[args] serve: {s}:{d}, ctx-size={d}, vision={s}, prevent-sleep={}\n", .{
@@ -524,29 +506,8 @@ pub fn initMetalAndLogBoot(io: std.Io, launch: *const cli_flags.LaunchArgs, app_
         log.info("[args] kv-quant: model default (resolved at load)\n", .{});
     }
 
-    if (comptime mlx.enable_mlx) try initMlxDevice(io) else log.info("Metal GPU: {}\n", .{!mlx.noGpuBackend()});
-    server_state.disk_writer_permit_bytes = @import("kv_disk_writer.zig").permitForRam(@import("status.zig").getTotalMemBytes());
-}
-
-fn initMlxDevice(io: std.Io) !void {
-    // Set GPU as default
-    var metal_avail: bool = false;
-    try mlx.check(mlx.mlx_metal_is_available(&metal_avail));
-    log.info("Metal GPU: {}\n", .{metal_avail});
-
-    if (metal_avail) {
-        const gpu_dev = mlx.mlx_device_new_type(.gpu, 0);
-        defer _ = mlx.mlx_device_free(gpu_dev);
-        try mlx.check(mlx.mlx_set_default_device(gpu_dev));
-    }
-
-    // Seed MLX RNG with current wall-clock time for non-deterministic sampling
-    _ = mlx.mlx_random_seed(@intCast(std.Io.Timestamp.now(io, .real).toMilliseconds()));
-    // The process's MLX setup ends here: MLX's allocator is read, so a load that is the engine's finds it known and
-    // asks MLX nothing (the device was asked above every command, `settleDeviceReads`).
-    if (metal_avail) {
-        mlx.noteAllocator();
-    }
+    log.info("Metal GPU: {}\n", .{!mlx.noGpuBackend()});
+    runtime_state.shared().disk_writer_permit_bytes = @import("kv_disk_writer.zig").permitForRam(@import("status.zig").getTotalMemBytes());
 }
 
 /// Heap-allocated primary model CPU state (`ModelConfig`, `Tokenizer`, `ChatConfig`).
@@ -597,13 +558,12 @@ pub fn loadPrimaryCpuState(
         .coord = launch.tp_coord_flag,
         .ibv_devices = launch.ibv_devices_flag,
     };
-    server_state.loop_flag = launch.loop;
+    runtime_state.shared().loop_flag = launch.loop;
     const model_override: model_settings_mod.Override = if (hosted) .{} else model_settings_mod.overrideFor(allocator, io, model_dir);
     load_settings.applyModelSettings(config, model_override);
     load_settings.stampLoopAvailability(io, config, model_dir);
-    if (!launch.serve_mode) cooler_side.logV2DeprecationWarning(config);
     if (!launch.loop.isRequested() and config.loop.spec.isRequested()) log.warnYellow(loop_spec.experimental_warning);
-    if (effort_mod.think_effort_flag) |e| if (effort_mod.servedArms(config.model_type)) |served| {
+    if (effort_mod.shared().think_effort_flag) |e| if (effort_mod.servedArms(config.model_type)) |served| {
         var choices: [std.enums.values(effort_mod.Effort).len]effort_mod.Effort = undefined;
         if (effort_mod.resolve(served.slice(), e)) |pick| {
             if (pick.rerouted_from) |from| log.info("[effort] " ++ effort_mod.effort_reroute_notice ++ "\n", .{ config.model_type, @tagName(from), @tagName(pick.arm.effort) });
@@ -773,23 +733,22 @@ pub fn runModelServe(
         .chat_config = cpu.chat_config,
         .model_dir = launch.model_dir,
         .ctx_size = launch.ctx_size,
-        .drafter_dir = launch.drafter_dir orelse "",
-        .no_drafter = launch.no_drafter,
         .mtp = launch.mtp_flag,
-        .mtp_head_kv_quant = trunk.Trunk.mtp_head_kv_quant_flag,
-        .mtp_depth = depth_bounds.active.max,
+        .mtp_head_kv_quant = trunk.Trunk.mtpHeadKvQuantFlag().*,
+        .mtp_depth = depth_bounds.shared().active.max,
         .load_vision = load_vision,
         .kv_quant = launch.kv_quant_flag,
-        .prefix_cache_mem_resolver = bills.prefixCacheMemForLoad,
-        .prefix_cache_disk_resolver = bills.prefixCacheDiskForLoad,
+        .prefix_cache_mem_resolver = if (comptime split.call_engine_extern) null else bills.prefixCacheMemForLoad,
+        .prefix_cache_disk_resolver = if (comptime split.call_engine_extern) null else bills.prefixCacheDiskForLoad,
         .memory_budget_tenths = launch.memory_budget_tenths,
         .weight_budget_tenths = launch.weight_budget_tenths,
         .ssd_budget_bytes = launch.ssd_budget_bytes,
-        .expert_cache_fit_resolver = streaming_budget.expertCacheFitForLoad,
-        .ssm_checkpoint_stride = server_state.ssm_checkpoint_stride,
-        .ssm_checkpoint_max = server_state.ssm_checkpoint_max,
+        .expert_cache_fit_resolver = if (comptime split.call_engine_extern) null else streaming_budget.expertCacheFitForLoad,
+        .ssm_checkpoint_stride = runtime_state.shared().ssm_checkpoint_stride,
+        .ssm_checkpoint_max = runtime_state.shared().ssm_checkpoint_max,
         .tokenize_cache_entries = request_policy.tokenize_cache_entries,
         .metrics = metrics_mod.current(),
+        .use_server_defaults = split.call_engine_extern,
     };
     const launch_serve = launch.launchServe();
     var serve_cfg = launch_serve.serverConfig();
@@ -883,24 +842,23 @@ pub fn runHeadlessServe(
         .chat_config = stub.chat_config,
         .model_dir = "",
         .ctx_size = launch_serve.ctx_size,
-        .drafter_dir = launch.drafter_dir orelse "",
-        .no_drafter = launch.no_drafter,
         .no_initial_load = true,
         .load_vision = false,
         .warmup_eager = false,
         .kv_quant = launch.kv_quant_flag,
         .mtp = launch.mtp_flag,
-        .mtp_head_kv_quant = trunk.Trunk.mtp_head_kv_quant_flag,
-        .prefix_cache_mem_resolver = bills.prefixCacheMemForLoad,
-        .prefix_cache_disk_resolver = bills.prefixCacheDiskForLoad,
+        .mtp_head_kv_quant = trunk.Trunk.mtpHeadKvQuantFlag().*,
+        .prefix_cache_mem_resolver = if (comptime split.call_engine_extern) null else bills.prefixCacheMemForLoad,
+        .prefix_cache_disk_resolver = if (comptime split.call_engine_extern) null else bills.prefixCacheDiskForLoad,
         .memory_budget_tenths = launch.memory_budget_tenths,
         .weight_budget_tenths = launch.weight_budget_tenths,
         .ssd_budget_bytes = launch.ssd_budget_bytes,
-        .expert_cache_fit_resolver = streaming_budget.expertCacheFitForLoad,
-        .ssm_checkpoint_stride = server_state.ssm_checkpoint_stride,
-        .ssm_checkpoint_max = server_state.ssm_checkpoint_max,
+        .expert_cache_fit_resolver = if (comptime split.call_engine_extern) null else streaming_budget.expertCacheFitForLoad,
+        .ssm_checkpoint_stride = runtime_state.shared().ssm_checkpoint_stride,
+        .ssm_checkpoint_max = runtime_state.shared().ssm_checkpoint_max,
         .tokenize_cache_entries = request_policy.tokenize_cache_entries,
         .metrics = metrics_mod.current(),
+        .use_server_defaults = split.call_engine_extern,
     };
 
     var serve_cfg = launch_serve.serverConfig();
@@ -1039,13 +997,13 @@ test "cli_serve: startMcpHttpListener auto-creates ~/.sushi/workspace, honors sa
     }
     _ = setenv("HOME", new_home.ptr, 1);
 
-    const prev_root = server_state.mcp_root;
+    const prev_root = server_state.shared().mcp_root;
     const prev_flag = server_state.mcp_root_flag;
-    const prev_locked = server_state.mcp_root_locked;
+    const prev_locked = server_state.shared().mcp_root_locked;
     defer {
-        server_state.mcp_root = prev_root;
+        server_state.shared().mcp_root = prev_root;
         server_state.mcp_root_flag = prev_flag;
-        server_state.mcp_root_locked = prev_locked;
+        server_state.shared().mcp_root_locked = prev_locked;
     }
 
     // 1. Default auto-creates ~/.sushi/workspace and boots HttpMcpServer confined to it.
@@ -1054,14 +1012,14 @@ test "cli_serve: startMcpHttpListener auto-creates ~/.sushi/workspace, honors sa
         defer env.deinit(a);
         var launch: cli_flags.LaunchArgs = .{};
         try startMcpHttpListener(a, io, &env, &launch, 0);
-        try std.testing.expectEqualStrings(expected_default, server_state.mcp_root.?);
-        try std.testing.expect(!server_state.mcp_root_locked);
+        try std.testing.expectEqualStrings(expected_default, server_state.shared().mcp_root.?);
+        try std.testing.expect(!server_state.shared().mcp_root_locked);
         try std.testing.expect(server_state.mcp_root_flag == null);
         try std.testing.expect(env.mcp_server != null);
         try std.testing.expect(env.mcp_server.?.ctx.allow_files);
         try std.testing.expectEqualStrings(expected_default, env.mcp_server.?.root_owned);
     }
-    try std.testing.expect(server_state.mcp_root == null);
+    try std.testing.expect(server_state.shared().mcp_root == null);
 
     // 2. Persisted server.board.workspace_root overrides auto-default.
     const ms_json = try std.fmt.allocPrint(a, "{{\"server\":{{\"board\":{{\"workspace_root\":\"{s}\"}}}}}}", .{saved_ws});
@@ -1072,8 +1030,8 @@ test "cli_serve: startMcpHttpListener auto-creates ~/.sushi/workspace, honors sa
         defer env.deinit(a);
         var launch: cli_flags.LaunchArgs = .{};
         try startMcpHttpListener(a, io, &env, &launch, 0);
-        try std.testing.expectEqualStrings(saved_ws, server_state.mcp_root.?);
-        try std.testing.expect(!server_state.mcp_root_locked);
+        try std.testing.expectEqualStrings(saved_ws, server_state.shared().mcp_root.?);
+        try std.testing.expect(!server_state.shared().mcp_root_locked);
         try std.testing.expectEqualStrings(saved_ws, env.mcp_server.?.root_owned);
     }
 
@@ -1084,8 +1042,8 @@ test "cli_serve: startMcpHttpListener auto-creates ~/.sushi/workspace, honors sa
         var launch: cli_flags.LaunchArgs = .{};
         launch.mcp_root = cli_ws;
         try startMcpHttpListener(a, io, &env, &launch, 0);
-        try std.testing.expectEqualStrings(cli_ws, server_state.mcp_root.?);
-        try std.testing.expect(server_state.mcp_root_locked);
+        try std.testing.expectEqualStrings(cli_ws, server_state.shared().mcp_root.?);
+        try std.testing.expect(server_state.shared().mcp_root_locked);
         try std.testing.expectEqualStrings(cli_ws, server_state.mcp_root_flag.?);
         try std.testing.expectEqualStrings(cli_ws, env.mcp_server.?.root_owned);
 
@@ -1097,7 +1055,7 @@ test "cli_serve: startMcpHttpListener auto-creates ~/.sushi/workspace, honors sa
         try expectError(error.AddressInUse, startMcpHttpListener(a, io, &env_fail, &launch_fail, env.mcp_server.?.port()));
         try std.testing.expect(env_fail.mcp_root_storage == null);
         try std.testing.expect(env_fail.mcp_server == null);
-        try std.testing.expectEqualStrings(cli_ws, server_state.mcp_root.?);
+        try std.testing.expectEqualStrings(cli_ws, server_state.shared().mcp_root.?);
         try std.testing.expectEqualStrings(cli_ws, server_state.mcp_root_flag.?);
     }
 }

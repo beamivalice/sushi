@@ -22,6 +22,7 @@ const qwen4_hc = @import("qwen4_hc.zig");
 const qwen4_qsa_state = @import("qwen4_qsa_state.zig");
 const qwen4_store = @import("qwen4_store.zig");
 const qwen4_plan = @import("qwen4_plan_exec.zig");
+const qwen4_state = @import("qwen4_state.zig");
 
 const Trunk = trunk_mod.Trunk;
 const Linear = linear_mod.Linear;
@@ -250,7 +251,7 @@ pub fn qwen4MtpLiveModule(m: *Qwen4Mtp) Qwen4MtpLive {
 
 /// A fresh, empty per-request head state (what `qwen4MtpReset` leaves behind).
 pub fn qwen4MtpStateNew(self: *Trunk) !Qwen4MtpState {
-    const m = &(self.arch_state.qwen4.mtp orelse return error.NoMtpHead);
+    const m = &(qwen4_state.of(self).mtp orelse return error.NoMtpHead);
     // Build a clean entry carrying only `qsa_ratio`: `m.entry` holds whichever slot is currently active, so copying
     // it would leak that slot's `qsa_reserve_rows` / `qsa_end_rows` (and any future per-request fields) into the new one.
     const entry: SSMCacheEntry = .{
@@ -273,25 +274,25 @@ pub fn qwen4MtpSwapState(m: *Qwen4Mtp, st: *Qwen4MtpState) void {
 
 /// Install `st` as the head's live state (swapping the previous owner's out). Idempotent.
 pub fn qwen4MtpActivate(self: *Trunk, st: *Qwen4MtpState) void {
-    const m = &(self.arch_state.qwen4.mtp orelse return);
-    if (self.arch_state.qwen4.mtp_owner == st) return;
-    if (self.arch_state.qwen4.mtp_owner) |prev| qwen4MtpSwapState(m, prev);
+    const m = &(qwen4_state.of(self).mtp orelse return);
+    if (qwen4_state.ofConst(self).mtp_owner == st) return;
+    if (qwen4_state.of(self).mtp_owner) |prev| qwen4MtpSwapState(m, prev);
     qwen4MtpSwapState(m, st);
-    self.arch_state.qwen4.mtp_owner = st;
+    qwen4_state.of(self).mtp_owner = st;
 }
 
 /// Take `st` back off the module before it is freed.
 pub fn qwen4MtpRelease(self: *Trunk, st: *Qwen4MtpState) void {
-    const m = &(self.arch_state.qwen4.mtp orelse return);
-    if (self.arch_state.qwen4.mtp_owner != st) return;
+    const m = &(qwen4_state.of(self).mtp orelse return);
+    if (qwen4_state.ofConst(self).mtp_owner != st) return;
     qwen4MtpSwapState(m, st);
-    self.arch_state.qwen4.mtp_owner = null;
+    qwen4_state.of(self).mtp_owner = null;
 }
 
 /// Reset the MTP head's per-request state (KV, indexer keys, position).
 pub fn qwen4MtpReset(self: *Trunk) !void {
-    const m = &(self.arch_state.qwen4.mtp orelse return);
-    const wide: ?core.Wide = if (self.arch_state.qwen4.plans != null) core.widePhase() else null;
+    const m = &(qwen4_state.of(self).mtp orelse return);
+    const wide: ?core.Wide = if (qwen4_state.ofConst(self).plans != null) core.widePhase() else null;
     defer if (wide) |w| w.end();
     // A head reset inside a request keeps the request's hold: the history it regrows is still billed, and bound at
     // the request's end.
@@ -304,10 +305,10 @@ pub fn qwen4MtpReset(self: *Trunk) !void {
     trunk_mod.ssm_cache.ssmFreeFixed(&m.entry);
     ssmFreeQsaState(&m.entry);
     m.qsa_marks.deinit();
-    if (mlx.engine.isStream(self.s)) mlx.engine.trim();
+    mlx.engine.trim();
     m.seq_offset = 0;
     m.pos_base = -1;
-    if (self.arch_state.qwen4.plans != null) {
+    if (qwen4_state.ofConst(self).plans != null) {
         if (asked) |h| {
             var live = qwen4MtpLiveModule(m);
             try qwen4_store.reserveMtpLive(self, &live, @intCast(@max(h.reserve, h.end)));
@@ -316,14 +317,14 @@ pub fn qwen4MtpReset(self: *Trunk) !void {
 }
 
 pub fn qwen4MtpResetOwned(self: *Trunk, enable_mtp: bool) void {
-    if (enable_mtp and self.arch_state.qwen4.mtp_owner == null) qwen4MtpReset(self) catch {};
+    if (enable_mtp and qwen4_state.ofConst(self).mtp_owner == null) qwen4MtpReset(self) catch {};
 }
 
 /// Re-creates the head cache under the chosen scheme with the HEAD's own geometry
 /// (layers + 1, its key head dim). Acceptance measured within noise of dense at
 /// 4k-128k; 960 B/token saved with MTP on.
 pub fn qwen4MtpApplyKvQuant(self: *Trunk, trunk: KVQuantConfig) !void {
-    const m = &(self.arch_state.qwen4.mtp orelse return);
+    const m = &(qwen4_state.of(self).mtp orelse return);
     const cfg = qwen4MtpHeadKvConfig(trunk);
     const n_layers: u32 = self.config.num_hidden_layers + 1;
     if (std.meta.eql(m.cache.config, cfg) and m.cache.entries.len == n_layers) return;
@@ -336,9 +337,9 @@ pub fn qwen4MtpApplyKvQuant(self: *Trunk, trunk: KVQuantConfig) !void {
 /// `row` — one whose history window skipped these chunks — marks nothing. Best effort; a
 /// missing mark is a blind head, never a wrong one.
 pub fn qwen4MtpMarkQsaLeftover(self: *Trunk, row: usize) !void {
-    const wide: ?core.Wide = if (self.arch_state.qwen4.plans != null) core.widePhase() else null;
+    const wide: ?core.Wide = if (qwen4_state.ofConst(self).plans != null) core.widePhase() else null;
     defer if (wide) |w| w.end();
-    const m = &(self.arch_state.qwen4.mtp orelse return);
+    const m = &(qwen4_state.of(self).mtp orelse return);
     if (row != m.seq_offset) return;
     const pos: c_int = @intCast(m.seq_offset);
     const ratio = @max(m.entry.qsa_ratio, 1);
@@ -359,7 +360,7 @@ pub fn qwen4MtpMarkQsaLeftover(self: *Trunk, row: usize) !void {
 
 /// The marks a commit stores beside the head's QSA half.
 pub fn qwen4MtpMarks(self: *const Trunk) []const QsaHeadMark {
-    if (self.arch_state.qwen4.mtp) |*m| return m.qsa_marks.slice();
+    if (qwen4_state.ofConst(self).mtp) |*m| return m.qsa_marks.slice();
     return &.{};
 }
 
@@ -429,7 +430,7 @@ pub const Qwen4MtpProject = enum {
 /// does not pin the full pre-reserved capacity buffer in the prefix cache
 /// (`KVCache.shrinkToRows` is the KV's half, `commitQsaHistoryToLatest` the trunk's).
 pub fn qwen4MtpShrinkToRows(self: *Trunk) !void {
-    const m = &(self.arch_state.qwen4.mtp orelse return);
+    const m = &(qwen4_state.of(self).mtp orelse return);
     const e = &m.entry;
     if (e.qsa_pooled.ctx == null) return;
     const qa = qwen4_qsa_state.qsaAccel(e);
@@ -449,8 +450,8 @@ pub fn qwen4MtpShrinkToRows(self: *Trunk) !void {
         break :blk bs.len >= 2 and bs[1] > ps[1];
     } else true;
     if (!has_slack) return;
-    const owned_wide = if (mlx.engine.isStream(self.s)) mlx.engine.widePhase() else null;
-    defer if (owned_wide) |w| w.end();
+    const owned_wide = mlx.engine.widePhase();
+    defer owned_wide.end();
     const own = blk: {
         var cut = try mlx_pages.cutBuffer(e.qsa_pooled, self.s);
         errdefer cut.deinit();
@@ -466,7 +467,7 @@ pub fn qwen4MtpShrinkToRows(self: *Trunk) !void {
 
 /// Truncate the head's committed history to `len` rows.
 pub fn qwen4MtpTruncate(self: *Trunk, len: usize) !void {
-    const m = &(self.arch_state.qwen4.mtp orelse return);
+    const m = &(qwen4_state.of(self).mtp orelse return);
     var live = qwen4MtpLiveModule(m);
     try qwen4MtpTruncateLive(self, &live, len);
 }
@@ -645,7 +646,7 @@ pub fn qwen4MtpAdopt(
     pos_base: c_int,
     want: usize,
 ) !void {
-    const m = &(self.arch_state.qwen4.mtp orelse return error.NoMtpHead);
+    const m = &(qwen4_state.of(self).mtp orelse return error.NoMtpHead);
     if (kv_snap.step > 0 and pos_base < 0) return error.MtpHeadInvalidOrigin;
     // The head's row count IS its cache's step (`qwen4MtpAdvance`).
     if (m.cache.step != m.seq_offset) return error.MtpHeadStepGap;
@@ -658,7 +659,7 @@ pub fn qwen4MtpAdopt(
     };
     if (hist != @as(c_int, @intCast(kv_snap.step))) return error.MtpHeadQsaHistoryGap;
     errdefer qwen4MtpReset(self) catch {};
-    const wide: ?core.Wide = if (self.arch_state.qwen4.plans != null) core.widePhase() else null;
+    const wide: ?core.Wide = if (qwen4_state.ofConst(self).plans != null) core.widePhase() else null;
     defer if (wide) |w| w.end();
     try m.cache.restore(kv_snap);
     // `ssmRestore` replaces the aux state, so a stale history cannot survive.
@@ -687,13 +688,13 @@ pub fn qwen4MtpAdvance(cache: *KVCache, seq_offset: *usize, seq_len: c_int) void
 /// slot's 3-D table there (prompt rows spanning the image) and the
 /// scalar `offset + delta` past it — the same two arms as the trunk.
 pub fn qwen4MtpForward(self: *Trunk, stream_prev: mlx.mlx_array, token_ids_in: mlx.mlx_array, pos_offset: c_int, mrope_ctx: ?mrope.PositionContext, project: Qwen4MtpProject) !Qwen4MtpOut {
-    const m = &(self.arch_state.qwen4.mtp orelse return error.NoMtpHead);
+    const m = &(qwen4_state.of(self).mtp orelse return error.NoMtpHead);
     var live = qwen4MtpLiveModule(m);
     return qwen4MtpForwardLive(self, m, &live, stream_prev, token_ids_in, pos_offset, mrope_ctx, project);
 }
 
 pub fn qwen4MtpForwardOn(self: *Trunk, st: *Qwen4MtpState, stream_prev: mlx.mlx_array, token_ids_in: mlx.mlx_array, pos_offset: c_int, mrope_ctx: ?mrope.PositionContext, project: Qwen4MtpProject) !Qwen4MtpOut {
-    const m = &(self.arch_state.qwen4.mtp orelse return error.NoMtpHead);
+    const m = &(qwen4_state.of(self).mtp orelse return error.NoMtpHead);
     var live = qwen4MtpLiveState(st);
     return qwen4MtpForwardLive(self, m, &live, stream_prev, token_ids_in, pos_offset, mrope_ctx, project);
 }
@@ -748,7 +749,7 @@ pub fn qwen4MtpForwardBatched(
     project: Qwen4MtpProject,
     depth: u32,
 ) ![]Qwen4MtpOut {
-    const m = &(self.arch_state.qwen4.mtp orelse return error.NoMtpHead);
+    const m = &(qwen4_state.of(self).mtp orelse return error.NoMtpHead);
     if (rows.len == 0) return error.EmptyMtpBatch;
     if (rows.len > MAX_BATCH_ROWS) return error.MtpBatchTooWide;
     var any_mrope = false;
@@ -777,7 +778,7 @@ pub fn qwen4MtpForwardBatched(
     const wide_was = self.wide_rows;
     self.wide_rows = rows.len > 1;
     defer self.wide_rows = wide_was;
-    if (self.arch_state.qwen4.plans != null and plan_api.session.mode == .off) {
+    if (qwen4_state.ofConst(self).plans != null and plan_api.current().mode == .off) {
         for (rows, 0..) |r, i| {
             var live = qwen4MtpLiveState(r.st);
             try qwen4_store.reserveMtpLive(self, &live, @max(live.cache.end_tokens, live.seq_offset.* + @as(usize, @intCast(widths[i]))));
@@ -871,7 +872,7 @@ pub fn qwen4MtpForwardBatched(
                 .ssm_entries = null,
                 .capture_hidden = null,
                 .vision_embeddings = null,
-                .arch_ctx = .{ .qwen4 = .{ .qsa_entry = &r.st.entry, .qsa_pos_base = r.st.pos_base } },
+                .arch_ctx = qwen4_state.ctxBox(.{ .qsa_entry = &r.st.entry, .qsa_pos_base = r.st.pos_base }),
             };
             slot_ptrs[i] = &slot_ctxs[i];
         }
@@ -902,12 +903,10 @@ pub fn qwen4MtpForwardBatched(
         } else true;
         // A short prompt may have no trunk slot to pair with an MTP slab. Keep
         // mixed eligibility on the per-slot attention path while joining the MLP.
-        const mtp_offloaded = if (self.arch_state.qwen4.kv_offload) |rt| rt.mtp_layer_ord != null else false;
+        const mtp_offloaded = if (qwen4_state.ofConst(self).kv_offload) |rt| rt.mtp_layer_ord != null else false;
         const mixed_offload = mtp_offloaded and mixedOffloadRows(&self.config, rows, seqs[0..rows.len]);
-        // Legacy MLX uses dynamic RoPE and multi-row projections for stacked attention.
-        // Preserve its solo head arithmetic before feeding the stream back into the next draft.
         const batch_attn = equal_seq and rows.len > 1 and !mixed_offload and
-            mlx.engine.isStream(self.s) and @import("../nax_gate.zig").verifyQmmNaxAvailable();
+            @import("../nax_gate.zig").verifyQmmNaxAvailable();
 
         var fused_mixer_h: mlx.mlx_array = .{ .ctx = null };
         defer if (fused_mixer_h.ctx != null) {
@@ -934,7 +933,7 @@ pub fn qwen4MtpForwardBatched(
                 .vision_embeddings = null,
                 .batch_slots = slot_ptrs[0..rows.len],
                 .batch_rope_offsets = rope_offset_arr,
-                .arch_ctx = .{ .qwen4 = .{ .qsa_entry = &rows[0].st.entry, .qsa_pos_base = rows[0].st.pos_base } },
+                .arch_ctx = qwen4_state.ctxBox(.{ .qsa_entry = &rows[0].st.entry, .qsa_pos_base = rows[0].st.pos_base }),
             };
 
             var pre = try qwen4_hc.hcRead(self, h, &lw.hc_attn.?, N, s_max);
@@ -1120,7 +1119,7 @@ pub fn qwen4MtpForwardLive(self: *Trunk, m: *Qwen4Mtp, live: *Qwen4MtpLive, stre
 
 fn qwen4MtpForwardSlot(self: *Trunk, m: *Qwen4Mtp, live: *Qwen4MtpLive, stream_prev: mlx.mlx_array, token_ids_in: mlx.mlx_array, pos_offset: c_int, mrope_ctx: ?mrope.PositionContext, project: Qwen4MtpProject, slot_idx: usize) !Qwen4MtpOut {
     const in_seq: c_int = mlx.getShape(stream_prev)[1];
-    if (self.arch_state.qwen4.plans != null and plan_api.session.mode == .off) {
+    if (qwen4_state.ofConst(self).plans != null and plan_api.current().mode == .off) {
         try qwen4_store.reserveMtpLive(self, live, @max(live.cache.end_tokens, live.seq_offset.* + @as(usize, @intCast(in_seq))));
     }
     const narrow_max: c_int = qwen4_plan.narrowMaxRows(self);
@@ -1150,7 +1149,7 @@ fn qwen4MtpForwardSlot(self: *Trunk, m: *Qwen4Mtp, live: *Qwen4MtpLive, stream_p
             const e = try self.embedding(token_ids);
             defer _ = mlx.mlx_array_free(e);
             const ep = blk_ep: {
-                if (trunk_mod.linear_tap == null and batch > 0 and seq_len > 0) {
+                if (trunk_mod.shared().linear_tap == null and batch > 0 and seq_len > 0) {
                     const rows: usize = @as(usize, @intCast(batch)) * @as(usize, @intCast(seq_len));
                     const lctx = self.linearCtx();
                     const plan = m.fc_emb.preQuantPlan(lctx, rows, hidden, mlx.mlx_array_dtype(e), false);
@@ -1191,10 +1190,11 @@ fn qwen4MtpForwardSlot(self: *Trunk, m: *Qwen4Mtp, live: *Qwen4MtpLive, stream_p
 
         var ctx: ForwardCtx = .{ .cache = live.cache, .moe_seq_offset = live.seq_offset, .ssm_entries = null, .capture_hidden = null, .vision_embeddings = null };
         if (mrope_ctx) |mc| {
-            ctx.arch_ctx.qwen4.mrope_pos = mc.pos;
-            ctx.arch_ctx.qwen4.mrope_total = mc.total;
-            ctx.arch_ctx.qwen4.mrope_delta = mc.delta;
-            ctx.arch_ctx.qwen4.mrope_base = mc.base;
+            const q = qwen4_state.ctxOf(&ctx);
+            q.mrope_pos = mc.pos;
+            q.mrope_total = mc.total;
+            q.mrope_delta = mc.delta;
+            q.mrope_base = mc.base;
         }
         try beginMropeChunk(self, &ctx, @intCast(live.pos_base.* + @as(c_int, @intCast(live.seq_offset.*))), @intCast(seq_len), mlx.mlx_array_dtype(h));
         defer endMropeChunk(&ctx);
@@ -1226,7 +1226,7 @@ fn qwen4MtpForwardSlot(self: *Trunk, m: *Qwen4Mtp, live: *Qwen4MtpLive, stream_p
             }
         }
         {
-            const dense_plan: linear_mod.PreQuantPlan = if (lw.mlp == .dense and trunk_mod.linear_tap == null and batch > 0 and seq_len > 0)
+            const dense_plan: linear_mod.PreQuantPlan = if (lw.mlp == .dense and trunk_mod.shared().linear_tap == null and batch > 0 and seq_len > 0)
                 Linear.sharedPreQuantPlan(self.linearCtx(), &.{ &lw.mlp.dense.gate, &lw.mlp.dense.up }, @as(usize, @intCast(batch)) * @as(usize, @intCast(seq_len)), hidden, mlx.mlx_array_dtype(h))
             else
                 .none;
@@ -1351,7 +1351,7 @@ fn qwen4MtpForwardSlot(self: *Trunk, m: *Qwen4Mtp, live: *Qwen4MtpLive, stream_p
 /// cost, and inside the first request's draft chain it was first-token
 /// latency on the inference thread with the stream drained mid-round.
 pub fn qwen4BuildDraftRerank(self: *Trunk) !bool {
-    const m = &(self.arch_state.qwen4.mtp orelse return false);
+    const m = &(qwen4_state.of(self).mtp orelse return false);
     if (m.rerank_tried) return m.rerank != null;
     m.rerank_tried = true;
     const io = std.Io.Threaded.global_single_threaded.io();
@@ -1359,13 +1359,11 @@ pub fn qwen4BuildDraftRerank(self: *Trunk) !bool {
     // The ONE env read: the built head carries its width from here on.
     var rc = (try mtp_mod.buildRerankCoarse(self.s, self, mtp_mod.rerankCoarseBits())) orelse return false;
     errdefer rc.deinit();
-    if (mlx.engine.isStream(self.s)) {
-        try model_weights.ownInPlace(rc.q.w);
-        try model_weights.ownInPlace(rc.q.s);
-        try model_weights.ownInPlace(rc.q.b);
-        mlx.engine.close();
-        mlx.engine.trim();
-    }
+    try model_weights.ownInPlace(rc.q.w);
+    try model_weights.ownInPlace(rc.q.s);
+    try model_weights.ownInPlace(rc.q.b);
+    mlx.engine.close();
+    mlx.engine.trim();
     m.rerank = rc;
     const bytes = mtp_mod.rerankCoarseBytes(rc.rows, @intCast(self.config.hidden_size), rc.bits);
     const ms: u64 = @intCast(@divTrunc(t0.untilNow(io, .awake).nanoseconds, std.time.ns_per_ms));
@@ -1381,7 +1379,7 @@ pub fn qwen4BuildDraftRerank(self: *Trunk) !bool {
 /// NOT (an offline path, a directly-constructed Trunk), and it is
 /// one-shot either way.
 pub fn qwen4DraftRerankReady(self: *Trunk) bool {
-    const m = &(self.arch_state.qwen4.mtp orelse return false);
+    const m = &(qwen4_state.of(self).mtp orelse return false);
     if (m.rerank_tried) return m.rerank != null;
     // A load builds it (`arch_state.buildDraftRerank`) and fails by a refusal there; this ask is off the load path.
     return qwen4BuildDraftRerank(self) catch false;
@@ -1392,7 +1390,7 @@ pub fn qwen4DraftRerankReady(self: *Trunk) bool {
 /// failure falls through to the full trunk-head readout, which is exactly
 /// what this path replaced.
 pub fn qwen4DraftSelect(self: *Trunk, x: mlx.mlx_array, suppress_mask: ?mlx.mlx_array) !mlx.mlx_array {
-    const m = &(self.arch_state.qwen4.mtp orelse return error.NoMtpHead);
+    const m = &(qwen4_state.of(self).mtp orelse return error.NoMtpHead);
     var ex = try qwen4_plan.beginExec(self, false);
     errdefer qwen4_plan.abortExec(&ex);
     var tok = (try mtp_mod.rerankSelect(self.s, self, &m.rerank, &m.rerank_logged, x, suppress_mask)) orelse
@@ -1406,7 +1404,7 @@ pub fn qwen4DraftSelect(self: *Trunk, x: mlx.mlx_array, suppress_mask: ?mlx.mlx_
 /// The exact re-scored top-32 shortlist for a SAMPLED draft. Null = the
 /// coarse head is unavailable and the caller falls back to a greedy draft.
 pub fn qwen4DraftShortlist(self: *Trunk, x: mlx.mlx_array, suppress_mask: ?mlx.mlx_array) !?mtp_mod.Shortlist {
-    const m = &(self.arch_state.qwen4.mtp orelse return error.NoMtpHead);
+    const m = &(qwen4_state.of(self).mtp orelse return error.NoMtpHead);
     var ex = try qwen4_plan.beginExec(self, false);
     errdefer qwen4_plan.abortExec(&ex);
     var res = try mtp_mod.rerankShortlist(self.s, self, &m.rerank, &m.rerank_logged, x, suppress_mask);
@@ -1424,7 +1422,7 @@ pub fn qwen4DraftShortlistsBatched(
     suppress_mask: ?mlx.mlx_array,
     out: []mtp_mod.Shortlist,
 ) !bool {
-    const m = &(self.arch_state.qwen4.mtp orelse return error.NoMtpHead);
+    const m = &(qwen4_state.of(self).mtp orelse return error.NoMtpHead);
     var ex = try qwen4_plan.beginExec(self, false);
     errdefer qwen4_plan.abortExec(&ex);
     const ok = try mtp_mod.rerankShortlistsBatched(self.s, self, &m.rerank, &m.rerank_logged, x, suppress_mask, out);
@@ -1495,7 +1493,7 @@ test "qwen4 MTP head: pooled-bank clamp slices once and matches truncatePooled" 
 }
 
 pub fn qwen4DraftSelectBatched(self: *Trunk, x: mlx.mlx_array, suppress_mask: ?mlx.mlx_array) !mlx.mlx_array {
-    const m = &(self.arch_state.qwen4.mtp orelse return error.NoMtpHead);
+    const m = &(qwen4_state.of(self).mtp orelse return error.NoMtpHead);
     var ex = try qwen4_plan.beginExec(self, false);
     errdefer qwen4_plan.abortExec(&ex);
     var tok = (try mtp_mod.rerankSelectBatched(self.s, self, &m.rerank, &m.rerank_logged, x, suppress_mask)) orelse

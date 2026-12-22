@@ -11,9 +11,10 @@ const model_load = @import("../model_load.zig");
 const sched = @import("../arch/sched.zig");
 const scheduler_mod = @import("../scheduler.zig");
 const slot_outcome = @import("../slot_outcome.zig");
-const vision_queue = @import("../vision_queue.zig");
+const vision_queue = @import("../media_types.zig");
 const arch_handle = @import("../arch/handle.zig");
 const control_plane = @import("control_plane.zig");
+const err_name = @import("../err_name.zig");
 const expert_stream_mod = @import("../expert_stream.zig");
 const io_util = @import("../io_util.zig");
 const log = @import("../log.zig");
@@ -22,7 +23,7 @@ const mlx = @import("../mlx.zig");
 const model_registry_mod = @import("../model_registry.zig");
 const prefill_driver = @import("prefill_driver.zig");
 const prefill_job = @import("../prefill_job.zig");
-const prefix_cache_admin = @import("../prefix_cache_admin.zig");
+const prefix_cache_admin = @import("../prefix_cache_ops.zig");
 const sched_policy = @import("../sched_policy.zig");
 const sleep_inhibit = @import("../sleep_inhibit.zig");
 const prefill_rows = @import("../prefill_rows.zig");
@@ -102,7 +103,7 @@ pub const FillWaitCtx = struct {
         self.hosted_ns +|= ns;
         self.hosted_ticks += 1;
         // Mark suspended decode slots epoch-moved and non-solo so intra-tick speculative round timers
-        // (DFly2/DSpark/DFlash/MTP) never record a round polluted by hosted ticks into their cost models.
+        // (DSpark/MTP) never record a round polluted by hosted ticks into their cost models.
         for (self.host_slots) |hs| hs.markHostedYield();
         return ns;
     }
@@ -156,9 +157,10 @@ pub fn inferenceLoop(ctx: ThreadCtx) void {
             if (scheduler_mod.runTpFollowerIfNeeded(params.entry.handle)) return;
         } else |err| {
             sch.syncModelRuntime();
-            model_load.recordLoadError(sch, @errorName(err));
+            const ename = err_name.format(err);
+            model_load.recordLoadError(sch, ename);
             sch.registry.mutex.lockUncancelable(sch.io);
-            sch.registry.markErrorLocked(params.entry, @errorName(err));
+            sch.registry.markErrorLocked(params.entry, ename);
             sch.registry.mutex.unlock(sch.io);
             model_load.signalStarted(sch);
             return;
@@ -864,7 +866,7 @@ pub fn runHostedNarrowTick(
             s.beginTickJoined();
             defer s.publishTickJoined();
             defer for (slots) |slot| slot.clearEpochMoved();
-            runHostedSideTick(s, slots, scheduler_mod.slotOnEngine(slots[0])) catch |err| scheduler_mod.failTick(slots, err, "[hosted]");
+            runHostedSideTick(s, slots) catch |err| scheduler_mod.failTick(slots, err, "[hosted]");
             // Flush any open Cooler pass before `turn.end()` leaves the hosted model's turn.
             if (mlx.engine.hasOpenPass()) mlx.engine.submit() catch |err| {
                 mlx.engine.close();
@@ -877,14 +879,14 @@ pub fn runHostedNarrowTick(
     }.run);
 }
 
-pub fn runHostedSideTick(sch: *Scheduler, active: []*Slot, own: bool) !void {
+pub fn runHostedSideTick(sch: *Scheduler, active: []*Slot) !void {
     if (active.len == 0) return;
     defer scheduler_mod.publishLiveTokens(sch.metrics, active);
     for (active) |s| {
         s.enterEpoch(sch.work_epoch);
         s.setSpecCostSolo(false);
     }
-    try scheduler_mod.runSideTick(sch, active, own);
+    try scheduler_mod.runSideTick(sch, active);
 }
 
 pub fn runHostedNarrowTickWith(
@@ -961,18 +963,14 @@ fn packedGroupWorthFormingFor(slots: []const *Slot, lead: *const LoadedModel) bo
 /// The recruit chain's context: the scheduler, the loop state, and the lead model whose members may still join.
 /// Stored on `Scheduler.packed_recruit_ctx` (set at formation) so `prefillUnitWithHosted` can hand its address
 /// to every member job without threading `LoopState` through the settled-unit path.
-pub const PackedRecruitCtx = struct {
-    sch: *Scheduler,
-    loop: *LoopState,
-    lead: *const LoadedModel,
-};
+pub const PackedRecruitCtx = @import("state.zig").PackedRecruitCtx;
 
 /// Runs the next queued member's prefill unit so its `PrefillJob.step` arrives at the group (which then holds its
 /// spans) before the joint forwards run. One unit exactly — the member's own chunk step arrives and reads its span.
 fn packedRecruit(ctx_raw: *anyopaque) void {
     const ctx: *PackedRecruitCtx = @ptrCast(@alignCast(ctx_raw));
-    const sch = ctx.sch;
-    const loop = ctx.loop;
+    const sch: *Scheduler = @ptrCast(@alignCast(ctx.sch));
+    const loop: *LoopState = @ptrCast(@alignCast(ctx.loop));
     const group = loop.packed_group orelse return;
     while (!group.done and group.n < prefill_job.PACKED_GROUP_MAX_ROWS and loop.packed_visited_n < trunk_max_batch_rows) {
         if (packedRestoreBusy(ctx.lead)) break;
@@ -1032,7 +1030,7 @@ fn openPackedGroup(sch: *Scheduler, loop: *LoopState, max_tokens: usize) !*prefi
 pub fn closePackedGroupIfDone(sch: *Scheduler, loop: *LoopState) void {
     const group = loop.packed_group orelse return;
     // A failed flush releases every span. Outer arrivals still need to read group.failed.
-    if (loop.packed_recruit_depth != 0 or sch.packed_group != group) return;
+    if (loop.packed_recruit_depth != 0 or sch.packed_group != @as(?*anyopaque, group)) return;
     if (!group.done and group.n != 0) return;
     for (group.rows[0..group.n]) |*row| {
         if (row.prefilled.next < row.prefilled.n_spans) return;
@@ -1050,7 +1048,7 @@ pub fn prefillUnitWithHosted(
     var host = sch.prefillHost();
     if (host.packed_group) |group| {
         // Only hand the open packed group to an eligible unstarted slot of the lead model; ineligible
-        // (vision/M-RoPE/logprobs/dflash/long) or other-model slots must never contaminate the group.
+        // (vision/M-RoPE/logprobs/long) or other-model slots must never contaminate the group.
         if (!group.done and slot.model == sch.packed_recruit_ctx.lead and sched.packedPrefillEligible(slot)) {
             host.packed_recruit = packedRecruit;
             host.packed_recruit_ctx = &sch.packed_recruit_ctx;

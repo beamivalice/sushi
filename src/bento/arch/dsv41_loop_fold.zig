@@ -18,7 +18,7 @@ const format = api.format;
 const calib = @import("../core/calib.zig");
 const cooler_ops = @import("../pipeline/cooler_ops.zig");
 const dsv41 = @import("dsv41.zig");
-const encode = @import("../codecs/encode.zig");
+const encode = @import("../codecs/call.zig").encode;
 const metal_ctx = @import("../core/metal_ctx.zig");
 const pack = @import("../core/pack.zig");
 const pool_mod = @import("../core/pool.zig");
@@ -35,51 +35,15 @@ const dsv_model = host.dsv41_model;
 const dsv_loop = dsv_model.loop_mod;
 const dsv_lora = dsv_model.lora_mod;
 const A = cooler_ops.Arr;
+const dt = @import("dsv41_types.zig");
 
-pub const Options = struct {
-    pack_dir: []const u8,
-    /// Optional explicit loop export directory (defaults to `<pack_dir>/loop`).
-    loop_dir: ?[]const u8 = null,
-    /// Optional unquantized base checkpoint directory for zero double-quantization error.
-    base_model_dir: ?[]const u8 = null,
-    /// Optional calibration text file or `.bin`/`.u32` token file.
-    calib_path: ?[]const u8 = null,
-    /// Optional explicit pre-tokenized calibration windows (programmatic/test caller).
-    calib_windows: ?[]const []const u32 = null,
-    /// Output safetensors file path (defaults to `<loop_dir>/folded_trunk.safetensors`).
-    out_path: ?[]const u8 = null,
-    /// Target STQ packed rate `n` (default `80` = 5.0 bpw).
-    rate: format.Rate = .{ .n = dsv_loop.folded_default_rate_n },
-    /// Maximum calibration tokens when tokenizing text or generating fallback windows.
-    max_tokens: u32 = 4096,
-    /// Maximum tokens per calibration forward window (clamped to `cfg.max_pos`).
-    window_len: u32 = 512,
-    /// Trellis search pin_pass width.
-    pin_pass: u32 = encode.default_pin_pass,
-    /// Minimum captured activation rows before using the calibrated Gram instead of identity fallback (matches `dsv41.Options.min_rows`).
-    min_rows: u64 = 64,
-    /// Expert cache budget for the calibration forward (16 GiB fits mixed-rate >=2.7bpw packs).
-    expert_cache_bytes: u64 = 16 << 30,
-    version: []const u8 = "sushi-encoder-1",
-};
+comptime {
+    std.debug.assert(dt.default_folded_rate_n == dsv_loop.folded_default_rate_n);
+}
 
-pub const Summary = struct {
-    core_layers: usize = 0,
-    coda_layers: usize = 0,
-    matrices_quantized: usize = 0,
-    calib_windows: usize = 0,
-    calib_tokens: u64 = 0,
-    calib_rows: u64 = 0,
-    identity_grams: usize = 0,
-    used_base_model: bool = false,
-    rate_n: u32 = 0,
-    out_bytes: usize = 0,
-};
-
-pub const Sink = struct {
-    ctx: ?*anyopaque = null,
-    write: *const fn (?*anyopaque, []const u8) void,
-};
+pub const Options = dt.LoopFoldOptions;
+pub const Summary = dt.LoopFoldSummary;
+pub const Sink = dt.Sink;
 
 fn say(sink: ?Sink, comptime fmt: []const u8, args: anytype) void {
     const s = sink orelse return;
@@ -574,7 +538,7 @@ pub fn run(a: std.mem.Allocator, io: std.Io, raw_opts: Options, sink: ?Sink) !Su
 
     var mcfg = try host.model_parse.parseConfig(io, a, opts.pack_dir);
     defer mcfg.deinit(a);
-    const dcfg = mcfg.dsv41 orelse return error.ArchitectureNotConvertible;
+    const dcfg = (mcfg.ownConfig(host.dsv41_config.Config) orelse return error.ArchitectureNotConvertible).*;
     const trunk_dec = dcfg.trunk_dec orelse return error.TrunkNotStq;
     const geom = dsv_lora.Geometry.of(&dcfg);
 
@@ -632,13 +596,12 @@ pub fn run(a: std.mem.Allocator, io: std.Io, raw_opts: Options, sink: ?Sink) !Su
         run_cfg.expert_source_dir = try a.dupe(u8, opts.pack_dir);
         run_cfg.test_skip_warm = true;
         run_cfg.loop.spec = .{};
-        host.cooler_side.forTest(&run_cfg, true);
 
         var weights = try host.model_weights.loadWeightsForConfig(io, a, opts.pack_dir, &run_cfg, false);
         defer weights.deinit();
         var xfm = try host.trunk.Trunk.init(io, a, run_cfg, &weights);
         defer xfm.deinit();
-        const mdl: *dsv_model.Model = (if (comptime @hasField(@TypeOf(xfm.arch_state), "dsv41")) xfm.arch_state.dsv41.model else null) orelse return error.ArchitectureNotConvertible;
+        const mdl: *dsv_model.Model = host.dsv41_state.of(&xfm).model orelse return error.ArchitectureNotConvertible;
         // Disable CED splitting so all calibration tokens flow through core & coda layers.
         mdl.ced_split = null;
         const own = dsv_model.ownBegin(mdl);
@@ -648,11 +611,11 @@ pub fn run(a: std.mem.Allocator, io: std.Io, raw_opts: Options, sink: ?Sink) !Su
 
         // Attach live LoRA explicitly (never folded_trunk) so calibration observes true live-LoRA activations.
         // Trunk.init's LoadScope already reset `own_weights = false`; re-enable it for `bindLoopAdapter`'s
-        // `owned_weights` wraps when running inside pure-Cooler `bento` (`enable_mlx = false`).
+        // `owned_weights` wraps when running inside pure-Cooler `bento`.
         {
-            const prev_own_weights = cooler_ops.eng.own_weights;
-            cooler_ops.eng.own_weights = true;
-            defer cooler_ops.eng.own_weights = prev_own_weights;
+            const prev_own_weights = cooler_ops.eng.ownWeights();
+            cooler_ops.eng.setOwnWeights(true);
+            defer cooler_ops.eng.setOwnWeights(prev_own_weights);
             try dsv_model.attachLoop(mdl, &ex, depth);
         }
 

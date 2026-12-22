@@ -3,18 +3,19 @@ const startDecode = @import("../core/convert_threads.zig").startDecode;
 const metal_ctx = @import("../core/metal_ctx.zig");
 const api = @import("sushi_exl3");
 const format = api.format;
-const quantize = @import("../codecs/quantize.zig");
-const encode = @import("../codecs/encode.zig");
-const metal_search = @import("../codecs/metal_search.zig");
+const codecs_call = @import("../codecs/call.zig");
+const quantize = codecs_call.quantize;
+const encode = codecs_call.encode;
+const metal_search = codecs_call.metal_search;
 const pack = @import("../core/pack.zig");
 const shard = @import("../core/shard.zig");
 const source = @import("../core/source.zig");
 const st = @import("../core/safetensors.zig");
 const stages_mod = @import("../core/stages.zig");
 const pool_mod = @import("../core/pool.zig");
-const gpu_factor = @import("../codecs/gpu_factor.zig");
+const gpu_factor = codecs_call.gpu_factor;
 const fisher_mod = @import("../core/fisher.zig");
-const target_mod = @import("../codecs/target.zig");
+const target_mod = codecs_call.target;
 const expectError = @import("../core/test_expect.zig").expectError;
 
 pub const Geometry = struct { experts: usize, hidden: usize, inter: usize };
@@ -607,7 +608,7 @@ const Layer = struct {
             const in = ly.dims(slot.unit.down)[0];
             self.alphas[b] = if (rows < ly.policy.min_rows) 0 else target_mod.alphaForRows(rows, in);
             if (self.alphas[b] == 0) return;
-            self.factors[b] = try target_mod.Factor.init(ly.allocator, slot.hessians[b * in * in ..][0 .. in * in], in);
+            self.factors[b] = try target_mod.factorInit(ly.allocator, slot.hessians[b * in * in ..][0 .. in * in], in);
             if (slot.unit.down) return;
             const hid = ly.geom.hidden;
             const i = ly.geom.inter;
@@ -628,7 +629,7 @@ const Layer = struct {
             const c0 = k * (job % chunks) / chunks;
             const c1 = k * (job % chunks + 1) / chunks;
             const cw = self.slot.cw[b * 2 * self.layer.geom.hidden * self.layer.geom.inter ..][0 .. f.n * k];
-            f.apply(self.layer.allocator, self.weightOf(b), cw, k, c0, c1, self.alphas[b]) catch {
+            target_mod.factorApply(&f, self.layer.allocator, self.weightOf(b), cw, k, c0, c1, self.alphas[b]) catch {
                 self.failed.store(true, .monotonic);
             };
         }
@@ -1144,7 +1145,7 @@ pub const LayerSession = struct {
         results: []quantize.Quantized,
 
         fn deinit(self: Flight) void {
-            self.batch.deinit();
+            metal_search.deinitBatch(self.batch);
             for (self.results) |*q| q.deinit(self.slot.allocator);
         }
     };
@@ -1174,7 +1175,7 @@ pub const LayerSession = struct {
 
     fn collect(self: *LayerSession, flight: Flight) !void {
         const cur = flight.slot;
-        flight.batch.run(null, null) catch |err| {
+        metal_search.runBatch(flight.batch, null, null) catch |err| {
             flight.deinit();
             return err;
         };
@@ -1240,7 +1241,7 @@ pub const LayerSession = struct {
             while (look.queued < look.limit and self.units.items[look.queued].cpu_batch != null) _ = try Lookahead.step(&look);
             const side = if (look.queued < look.limit) metal_search.Side{ .ctx = &look, .step = Lookahead.step } else trailing_side;
             const next = if (pipeline and u + 1 < n_units) &self.chain.prepared[u + 1] else null;
-            try batch.run(side, next);
+            try metal_search.runBatch(batch, side, next);
             while (try Lookahead.step(&look)) {}
             queued = look.queued;
             if (next == null) {

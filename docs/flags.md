@@ -4,7 +4,7 @@ A launch flag exists for a real user tradeoff (`--kv-quant`, `--expert-pick-tole
 
 **Precedence:** request body > explicit launch flag > `~/.sushi/model-settings.json` > built-in default ([server-lifecycle](server-lifecycle.md#settings)). Passing a flag that has a settings twin pins that key locked in `/v1/settings` and the Web UI.
 
-**Parser & `--help` coverage (Sushi 1.11.1):** `src/cli_flags.zig` parses `serve`, `run <model>`, in-process `bench --model`, and bare `sushi [options]` via an exhaustive switch over `flag_value.LaunchFlag` (`src/flag_value.zig`), delegating looped-decoder options to `src/loop_spec.zig` and architecture/shared options (`--drop-expert`, `--prefill-chunk-max`, `--prefill-chunk-min`, Cooler opt-outs, and arch-owned options) to `src/arch/flags.zig` across all 7 registered architectures (`qwen4`, `mimo2`, `glm5`, `dsv41`, `hy4flash`, `step5`, `mistral5`). `src/help.zig` verifies at compile time that every `in_help` `LaunchFlag`, every `arch_flags.options` entry, and every `settings_schema.zig` CLI flag appears in `--help`. Subcommands `pull`, `list`, `launch`, `mcp`, `update`, `repack`, `memory-bill`, `kld`, and `bench` have dedicated parsers; conversion lives in the standalone zero-MLX `bento` binary (`src/bento_main.zig` → `src/bento/cli.zig`).
+**Parser & `--help` coverage:** `src/cli_flags.zig` parses `serve`, `run <model>`, in-process `bench --model`, and bare `sushi [options]` via an exhaustive switch over `flag_value.LaunchFlag` (`src/flag_value.zig`), delegating looped-decoder options to `src/loop_spec.zig` and architecture/shared options (`--drop-expert`, `--prefill-chunk-max`, `--prefill-chunk-min`, and arch-owned options) to `src/arch/flags.zig` across all 4 registered architectures (`qwen4`, `dsv41`, `step5`, `mistral5`). `src/help.zig` verifies at compile time that every `in_help` `LaunchFlag`, every `arch_flags.options` entry, and every `settings_schema.zig` CLI flag appears in `--help`. Subcommands `pull`, `list`, `launch`, `mcp`, `update`, `repack`, `memory-bill`, `kld`, and `bench` have dedicated parsers; conversion lives in the standalone zero-MLX `bento` binary (`src/bento_main.zig` → `src/bento/cli.zig`).
 
 ---
 
@@ -47,7 +47,7 @@ A launch flag exists for a real user tradeoff (`--kv-quant`, `--expert-pick-tole
 | `--idle-evict-secs <n>` | off (`0` = off) | Unload idle `.ready` models with zero active requests after `n` seconds. | keep |
 | `--ctx-size <n>` | `0` (model max) | Maximum context length (`0` = model default); values above the model's window (after YaRN / `--config-overrides`) are refused at load. Pins `<model>.ctx_size`. | keep |
 | `--config-overrides <json>` | none | JSON object deep-merged into every model's `config.json` (e.g. YaRN extension). Locks `<model>.yarn_factor` when RoPE fields are overridden. | keep |
-| `--vision` / `--no-vision` | arch-dependent | Force vision tower on or off (conflict if both given). Streamed loads enable vision by default on DeepSeek-V4.1, Hy4-Flash, Step-5, and Mistral 5 (`vision_on_streamed = true`). Pins `<model>.vision`. | keep |
+| `--vision` / `--no-vision` | arch-dependent | Force vision tower on or off (conflict if both given). Streamed loads enable vision by default on DeepSeek-V4.1, Step-5, and Mistral 5 (`vision_on_streamed = true`). Pins `<model>.vision`. | keep |
 | `--vision-bf16` | off | Keep a BF16 vision tower as stored instead of requantizing to affine 8-bit at load (exact quality, higher memory). | keep |
 | `--skip-mem-preflight` | off | Bypass the conservative free-RAM preflight before model load (can OOM-crash if genuinely over-committed). Pins `server.skip_mem_preflight`. | keep |
 | `--wired <auto\|on\|off>` | `auto` | Pin loaded weights, expert slabs, and static Cooler arenas via `mlock(2)` on macOS (`auto`: best-effort + warn; `on`: fail load on `mlock` error; `off`: no pinning). | keep |
@@ -55,15 +55,13 @@ A launch flag exists for a real user tradeoff (`--kv-quant`, `--expert-pick-tole
 | `--memory-budget-gb <n[.d]>` | none (`0.1..512.0`) | Total RAM budget (`M`) in GiB (<= 1 decimal) for SSD expert streaming: weights + expert cache + scratch + planned KV/vision/serving all fit within budget. Composable with `--weight-budget-gb` (or `--ssd-budget-gb`) when `W <= M` (e.g. `--memory-budget-gb 53 --weight-budget-gb 42` reserves `11 GiB` for KV, prefill chunks, and concurrency). Pins `<model>.memory_budget_gb` only. | keep |
 | `--weight-budget-gb <n[.d]>` | none (`0.1..512.0`) | Caps resident weights + streamed expert cache + scratch (`W`) in GiB (<= 1 decimal). Composable with `--memory-budget-gb` (`W <= M`) so `M - W` stays free for KV cache, prefill chunks, and concurrency. Cannot be combined with its alias `--ssd-budget-gb`. Pins `<model>.weight_budget_gb` (cross-locks `ssd_budget_gb`). | keep |
 | `--ssd-budget-gb <n>` | none (`1..512`) | Backwards-compatible whole-GiB alias for `--weight-budget-gb`; emits a preference warning. Composable with `--memory-budget-gb` (`W <= M`), mutually exclusive with `--weight-budget-gb`. Pins `<model>.ssd_budget_gb` (cross-locks `weight_budget_gb`). | alias |
-| `--engram-cache-rows <opt>` | `auto` | Rows per Engram/PLE table: `auto`, `off`/`0`, `256K`, `512K`, `1M`, `2M`, `4M`, `8M`, `16M`. Auto uses `1M` on DeepSeek-V4.1 and Hy4-Flash (off `< 48 GiB` on Hy4); Qwen4 PLE tiers by available RAM. Pins `<model>.engram_cache_rows`. | keep |
+| `--engram-cache-rows <opt>` | `auto` | Rows per Engram/PLE table: `auto`, `off`/`0`, `256K`, `512K`, `1M`, `2M`, `4M`, `8M`, `16M`. Auto uses `1M` on DeepSeek-V4.1; Qwen4 PLE tiers by available RAM. Pins `<model>.engram_cache_rows`. | keep |
 | `--engram-resident-scales <opt>` | `auto` | Keep DeepSeek-V4.1 Engram e8m0 scales in RAM: `auto` (SSD reads), `on` (`1`/`true`), or `off` (`0`/`false`). Pins `<model>.engram_resident_scales`. | keep |
-| `--ssd-prefetch <n\|auto>` | `0` (`0..100`% or `auto`) | Share of measured SSD read bandwidth for streamed expert reads + prefetch on `prefetch = true` packs (DeepSeek-V4.1, Hy4-Flash, Step-5; refused on others). `0` = off; `65` is typical on fast SSDs; `auto` = adaptive credit (starts at 65, range 10..100) that follows observed hit/waste/late outcomes. Pins `<model>.ssd_prefetch` via launch lock for both `<n>` and `auto`. | keep |
+| `--ssd-prefetch <n\|auto>` | `0` (`0..100`% or `auto`) | Share of measured SSD read bandwidth for streamed expert reads + prefetch on `prefetch = true` packs (DeepSeek-V4.1, Step-5; refused on others). `0` = off; `65` is typical on fast SSDs; `auto` = adaptive credit (starts at 65, range 10..100) that follows observed hit/waste/late outcomes. Pins `<model>.ssd_prefetch` via launch lock for both `<n>` and `auto`. | keep |
 | `--expert-pick-tolerance <n>` | `0` (`0..0.6`) | Lossy, streamed packs only: swap a missed expert for the best cached expert with probability `>= (1 - n) * p_missed`. | keep |
-| `--expert-cache-bias <lvl\|n>` | `off` | Lossy decode-width cache bias on `cache_bias = true` streamed packs: preset `off\|low\|medium\|high\|max\|auto` or raw penalty `0..2`. `auto` (requires `cache_bias_auto = true`; refused elsewhere) starts at the `medium` target and walks it from the live decode-width cache hit rate (97–99% band, ×0.5–×2 of the start; disabled under TP). Presets map via `cache_bias_scale` (DSv4.1 `0.35/0.70/1.10/1.50`; Qwen4 `0.20/0.50/1.00/2.00`; Hy4-Flash, Step-5 & Mistral 5 `0.05/0.15/0.35/1.00`) and auto-calibrate per layer (`cache_bias_auto`) on DSv4.1 STQ, Qwen4, and Mistral 5 (except `hybrid_probe`), caching v3 ratios under `~/.sushi/cache/bias-auto/`. Ignored under `--expert-pick-tolerance`. Pins `<model>.expert_cache_bias`. | keep |
+| `--expert-cache-bias <lvl\|n>` | `off` | Lossy decode-width cache bias on `cache_bias = true` streamed packs: preset `off\|low\|medium\|high\|max\|auto` or raw penalty `0..2`. `auto` (requires `cache_bias_auto = true`; refused elsewhere) starts at the `medium` target and walks it from the live decode-width cache hit rate (97–99% band, ×0.5–×2 of the start; disabled under TP). Presets map via `cache_bias_scale` (DSv4.1 `0.35/0.70/1.10/1.50`; Qwen4 `0.20/0.50/1.00/2.00`; Step-5 & Mistral 5 `0.05/0.15/0.35/1.00`) and auto-calibrate per layer (`cache_bias_auto`) on DSv4.1 STQ, Qwen4, and Mistral 5 (except `hybrid_probe`), caching v3 ratios under `~/.sushi/cache/bias-auto/`. Ignored under `--expert-pick-tolerance`. Pins `<model>.expert_cache_bias`. | keep |
 | `--drop-expert <n>` | `0` (mult of 8) | Never load, bill, cache, or route the `n` least-used routed experts per layer from `expert_usage.json` on `drop_expert = true` streamed packs (DeepSeek-V4.1, Qwen4); refused elsewhere. | keep |
-| `--ds41-mlx-engine` | off | Run DeepSeek-V4.1 on legacy MLX instead of Sushi Cooler (`dsv41/arch.zig` `cooler.opt_out`). Ignored with a log line on other archs. Pins `<model>.ds41_cooler` off. | deprecated (cut in 2.0) |
-| `--qwen-mlx-engine` | off | Run Qwen4 (`qwen4_exp` / `qwen4_moe`) on legacy MLX instead of Sushi Cooler (`qwen4/arch.zig` `cooler.opt_out`). Ignored with a log line on other archs. Pins `<model>.qwen_cooler` off. | deprecated (cut in 2.0) |
-| `--prefill-chunk-max <n>` | arch default | Widest prefill chunk rung: `512`, `1024`, `2048`, `4096`, `8192`, or `16384` rows. Static-bill Cooler defaults (`settings_resolve.defaultChunkMaxForMem`): DSv4.1 `2048`, Qwen4 / Hy4-Flash / Step-5 `4096` (widened up to `min(static_chunk_max, prefillStartWidth)` on `>= 384 GiB` RAM); Mistral 5 `8192`; GLM / MiMo `2048`. Pins `<model>.prefill_chunk_max`. | keep |
+| `--prefill-chunk-max <n>` | arch default | Widest prefill chunk rung: `512`, `1024`, `2048`, `4096`, `8192`, or `16384` rows. Static-bill Cooler defaults (`settings_resolve.defaultChunkMaxForMem`): DSv4.1 `2048`, Qwen4 / Step-5 `4096` (widened up to `min(static_chunk_max, prefillStartWidth)` on `>= 384 GiB` RAM); Mistral 5 `8192`. Pins `<model>.prefill_chunk_max`. | keep |
 | `--prefill-chunk-min <n>` | `512` | Narrowest prefill chunk rung (same 6 rungs). Equal to max pins a fixed chunk; above explicit max exits before load. Pins `<model>.prefill_chunk_min`. | keep |
 | `--prefill-decode-share <s>` | `0.25` (`0..0.9`) | Target decode wall-time share during another request's prefill (never narrows chunks). | keep |
 
@@ -71,25 +69,21 @@ A launch flag exists for a real user tradeoff (`--kv-quant`, `--expert-pick-tole
 
 | Flag | Default / range | Effect & settings twin | Status |
 |---|---|---|---|
-| `--kv-quant <mode>` | `8` (`16\|off\|0`, `8`, `6`, `4`) | KV-cache scheme (`16`/`off`/`0` = dense BF16). Supported choices per arch: Qwen4/MiMo/Step-5 `16,8,6,4`; GLM `16,8,6`; Hy4-Flash `16,8`; Mistral 5 `8` only (FP8 DSA); DeepSeek-V4.1 refuses the flag (no KV cache). Overridable per request; pins `<model>.kv_quant`. | keep |
+| `--kv-quant <mode>` | `8` (`16\|off\|0`, `8`, `6`, `4`) | KV-cache scheme (`16`/`off`/`0` = dense BF16). Supported choices per arch: Qwen4/Step-5 `16,8,6,4`; Mistral 5 `8` only (FP8 DSA); DeepSeek-V4.1 refuses the flag (no KV cache). Overridable per request; pins `<model>.kv_quant`. | keep |
 | `--kv-offload <on\|off>` | `off` | **Experimental.** Spill KV-cache pages to SSD behind decode (supported on Qwen4, DeepSeek-V4.1, Step-5, Mistral 5); D97 sizes the RAM slab pool (`kv_slab`) and refuses load if none fits. Pins `server.kv_offload`. | keep |
 | `--kv-offload-dir <path>` | `$SUSHI_PREFIX_CACHE_DIR/kv_offload` or `~/.cache/sushi/kv_offload` | **Experimental.** Absolute directory for offloaded `.kvp` pages (fallback `/tmp/sushi-kv-offload`). Pins `server.kv_offload_dir`. | keep |
-| `--qwen-gdn <32\|16>` | `32` | Qwen4 only: GatedDeltaNet recurrent state width (`32` = f32, `16` = bf16, halving checkpoint state ~54 MB each; decay gate stays f32). Refused on DeepSeek-V4.1; no effect on GLM/MiMo. | keep |
-| `--mtp-head-kv-quant` | off (FP8 default on Mistral 5) | Quantize Qwen4 MTP head's own KV cache with `--kv-quant` (default dense BF16). On Mistral 5, MTP head KV uses FP8 by default. Refused on DeepSeek-V4.1; no effect on MiMo. | keep |
+| `--qwen-gdn <32\|16>` | `32` | Qwen4 only: GatedDeltaNet recurrent state width (`32` = f32, `16` = bf16, halving checkpoint state ~54 MB each; decay gate stays f32). Refused on DeepSeek-V4.1. | keep |
+| `--mtp-head-kv-quant` | off (FP8 default on Mistral 5) | Quantize Qwen4 MTP head's own KV cache with `--kv-quant` (default dense BF16). On Mistral 5, MTP head KV uses FP8 by default. Refused on DeepSeek-V4.1. | keep |
 
-## Speculation (MTP & DFlash2 drafter)
+## Speculation (MTP & block drafters)
 
 | Flag | Default / range | Effect & settings twin | Status |
 |---|---|---|---|
-| `--mtp` / `--no-mtp` | arch-dependent | Force native MTP / speculative head on or off (conflict if both given). On by default for Qwen4, MiMo, DeepSeek-V4.1 (DSpark), Hy4-Flash (DFly2), Step-5 (MTP-3), and Mistral 5 (native MTP); off for GLM. Streamed packs that cannot serve their head refuse `--mtp`. Pins `<model>.mtp`. | keep |
-| `--mtp-min-depth <n>` | `1` (`1..8`) | Minimum tokens drafted per MTP round. Loads refuse values above the arch cap (`mtpDepthCap`: Qwen4 `8`, Mistral 5 `7`, DSv4.1 `dspark.block`, Hy4-Flash `min(dfly.draft, 7)`, Step-5 `min(num_nextn_predict_layers, 3)`). Must be `<= --mtp-max-depth`. | keep |
+| `--mtp` / `--no-mtp` | arch-dependent | Force native MTP / speculative head on or off (conflict if both given). On by default for Qwen4, DeepSeek-V4.1 (DSpark), Step-5 (MTP-3), and Mistral 5 (native MTP). Streamed packs that cannot serve their head refuse `--mtp`. Pins `<model>.mtp`. | keep |
+| `--mtp-min-depth <n>` | `1` (`1..8`) | Minimum tokens drafted per MTP round. Loads refuse values above the arch cap (`mtpDepthCap`: Qwen4 `8`, Mistral 5 `7`, DSv4.1 `dspark.block`, Step-5 `min(num_nextn_predict_layers, 3)`). Must be `<= --mtp-max-depth`. | keep |
 | `--mtp-max-depth <n>` | adaptive (`1..8`) | Maximum tokens drafted per MTP round (EV planner up to `8` on eligible M5 NAX, else `6`; `SUSHI_MTP_ADAPTIVE=0` caps at `3`). Subject to the same arch `mtpDepthCap`. | keep |
 | `--max-mtp-ctx <n>` | `0` (no ceiling) | Disable MTP speculative decoding past `n` context tokens (inclusive; outranks request `enable_mtp: true`). | owner call |
-| `--no-mtp-lookup` | off (lookup on) | Disable prompt-lookup drafts inside MTP rounds and GLM DFlash2 chains. | cut |
-| `--drafter <dir>` | auto (GLM) / none | Path to a DFlash2 assistant checkpoint (GLM auto-discovers; required on Qwen3.8-Flash-Next to use DFlash2 instead of MTP). Refused on Sushi Cooler (DFlash2 runs on MLX only). | keep |
-| `--drafter-min-depth <n>` | `2` (`2..16`) | Minimum verifier rows (`t1` + drafts) per DFlash2 round. Must be `<= --drafter-max-depth`. | keep |
-| `--drafter-max-depth <n>` | `8` (`2..16`) | Maximum verifier rows per DFlash2 round (load caps at `8` on GLM, assistant block up to `9` on Qwen3.8-Flash-Next). | keep |
-| `--no-drafter` | off | Never load the DFlash2 assistant (saves its memory). | keep |
+| `--no-mtp-lookup` | off (lookup on) | Disable prompt-lookup drafts inside MTP rounds. | cut |
 
 ## Prefix cache
 
@@ -145,9 +139,9 @@ Key files (`src/ablation.zig`, `src/adaptive_config.zig`) must be non-symlink re
 |---|---|---|---|
 | `--log-level <lvl>` | `info` | `error`, `warn`, `info`, or `debug`. | keep |
 | `--log-file <path\|off>` | `~/.sushi/logs/sushi-<port>.log` | Log file path, or `off` to disable file logging. | keep |
-| `--version` | — | Print app, MLX, mlx-c, and NAX version info and exit. | keep |
+| `--version` | — | Print app and NAX version info and exit. | keep |
 | `--help`, `-h` | — | Print usage text and exit. | keep |
-| `--guest-manifest` | hidden | Prints `{"version":"<ver>"}` and exits (`in_help = false` compat shim for older `sushi update` smoke checks; see [mlx-serve-integration](mlx-serve-integration.md)). | internal compat |
+| `--guest-manifest` | hidden | Prints `{"version":"<ver>"}` and exits (`in_help = false` compat shim for older `sushi update` smoke checks; see `src/engine_dylib.zig`). | internal compat |
 
 ---
 
@@ -277,7 +271,7 @@ Standalone Metal converter (`src/bento_main.zig` → `src/bento/cli.zig`; full r
 - **`bento quant` / `dequant` / `verify`** (`--in`, `--out` / `--stq` required): `quant` adds `--k` (`4`), `--codebook` (`spec1`\|`pair1`), `--codebook-table`, `--window` (`16`), `--pair1-window`, `--tile-order` (`pair-major`\|`pack`), `--pair1-i8-aware` (`blend`), `--pin-pass` (`64`), `--hessians`, `--k-rule` (<= 32), `--recipe`, `--include` (<= 16), `--exclude` (<= 16), `--min-numel` (`16384`), `--no-transpose`, `--seed` (`0`); `dequant` adds `--dtype` (`bf16`\|`f16`\|`f32`).
 - **`bento fold loop` / `fold dspark`**: `--pack` (`--model` alias), `--loop`, `--adapter` (`dspark`), `--base-model`, `--calib` (`loop`), `--grams` (`dspark`), `--out`, `--rate` (`80`), `--max-tokens` (`loop`), `--block-size` (`dspark`), `--pin-pass` (`64`), `--expert-cache-gb` (`16`, `loop`).
 - **`bento tune`**: `--pack`, `--source`, `--plan`, `--work`, `--out`, `--mode` (`run\|preflight\|probe\|write`), `--which` (`auto\|best\|final\|best-scored\|eigen-swa`), `--groups` (`ebn`), `--epochs`, `--max-steps`, `--evals-per-epoch`, `--seed`, `--lr`, `--trunk-lr`, `--norm-lr`, `--group-scale-lr`, `--router-lr`, `--weight-decay`, `--lr-schedule` (`cosine\|constant`), `--cotangent-target`, `--eigen-swa`, `--min-expert-tokens`, `--soft-coverage-tau`, `--coverage-stride`, `--batch-tokens`, `--eval-batch-tokens`, `--val-windows`, `--head-chunk`, `--checkpoint-every`, `--min-free-gb`, `--resident-codes-gb`, `--dp-world`, `--dp-rank`, `--dp-master`, `--dp-timeout`, `--probe-window`, `--json-out`.
-- **`bento vision`**: `--pack` (`--model` alias), `--out` (affine-8 vision tower copy for Hy4-Flash / Step-5).
+- **`bento vision`**: `--pack` (`--model` alias), `--out` (affine-8 vision tower copy for Step-5).
 - **Mistral 5 `bento` subcommands:** `pack-mistral5-stq` (`--model`, `--out`, `--capture`, `--workers`, `--resume`, `--embed-codec`, `--output-codec`, `--trunk-codec`, `--vision-codec`, `--target-bpw`, `--rates`, `--floor-max-frac`, `--w1-bonus`, `--scrub-floor`, `--layer-range`), `probe-mistral5-stq` (`--partial`, `--base`, `--ref`, `--capture`, `--sushi`, `--baseline-kld`, `--ctx-size`, `--out-json`, `--keep-tmp`), `pack-mistral5` (`--model`, `--out`, `--workers`, `--trunk-codec`, `--output-codec`, `--embed-codec`, `--vision-codec`), `backfill-mistral5-tokens` (`--model`, `--prompts`, `--capture`), `vision-mistral5` (`--model`, `--workers`).
 
 ---
@@ -317,7 +311,7 @@ Removed flags fail at parse time (most as `unrecognized argument`, verified in `
 | `--reasoning-budget`, `--logit-bias-file`, `--think-penalty` | Per-effort caps in `model-settings.json` / request body; logit bias and think penalty removed. |
 | `--expert-cache-gb` (also `kld`) | `--memory-budget-gb` and `--weight-budget-gb` (or alias `--ssd-budget-gb`). |
 | `--embedding-max-length` | Model context window. |
-| `--parent-pid`, `--guest-manifest` | Engine dylib ([mlx-serve-integration](mlx-serve-integration.md)); `--guest-manifest` stays only as a hidden compat shim. |
+| `--parent-pid`, `--guest-manifest` | Engine dylib (`src/engine_dylib.zig`); `--guest-manifest` stays only as a hidden compat shim. |
 
 ## Validation & help coverage
 

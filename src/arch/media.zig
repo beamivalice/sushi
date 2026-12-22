@@ -1,34 +1,23 @@
 //! Media of the loaded arch: its vision tower, its image processor and the prompt rows an image or a video holds.
-//! A config reaches the arch whose `media.claims` holds, a processor mode the arch that declares it; a config no
-//! enabled arch claims has no tower, no M-RoPE and no image processor.
-//!
-//! An arch's `media` declares `mode`, `claims`, `preproc`, `Tower` with `initTower`, `scratchBytes`, `resize` and
-//! `normalizeChw` (patch-grid towers) or `planImage` and `decodeImage` (an arch that decodes on its own). It may add
-//! `maxImagePatches`, `maxImageRows`, `imageRows`, `expandVideo`, `videoResize`, `mropePositions`; each has a default.
+//! Type-erased `Tower` handle dispatched via `arch/vtable.zig` (zero `registry.zig`).
 const std = @import("std");
-const arch_config = @import("config.zig");
 const mlx = @import("../mlx.zig");
 const chat = @import("../chat.zig");
 const model = @import("../model.zig");
 const model_parse = @import("../model_parse.zig");
 const model_weights = @import("../model_weights.zig");
 const tokenizer_mod = @import("../text/tokenizer.zig");
-const vision_common = @import("../vision_common.zig");
-const registry = @import("registry.zig");
+const vision_common = @import("../vision_common_types.zig");
+const meta = @import("meta.zig");
+const handles = @import("handles.zig");
+const config_types = @import("config_types.zig");
+const vtable = @import("vtable.zig");
 const media_mode = @import("chat.zig");
 
 pub const Mode = media_mode.Mode;
 pub const modeNamed = media_mode.modeNamed;
-
-/// The size a processor resizes an image to and the patch grid it lands on.
-pub const ImagePlan = struct { width: u32, height: u32, grid_h: u32, grid_w: u32 };
-
-/// M-RoPE position ids of a prompt: `pos` holds 3 axes of `total` ids; null when the arch has none.
-pub const Mrope = struct {
-    pos: ?[]const i32 = null,
-    total: usize = 0,
-    delta: i32 = 0,
-};
+pub const ImagePlan = config_types.ImagePlan;
+pub const Mrope = config_types.Mrope;
 
 /// Soft-token rows a patch-grid tower produces for one block: its merged grid.
 pub fn gridRows(grid_t: u32, grid_h: u32, grid_w: u32, merge: u32) usize {
@@ -36,21 +25,17 @@ pub fn gridRows(grid_t: u32, grid_h: u32, grid_w: u32, merge: u32) usize {
     return @as(usize, grid_t) * (grid_h / m) * (grid_w / m);
 }
 
-fn M(comptime tag: registry.Tag) type {
-    return registry.Mod(tag).media;
-}
-
-fn ofConfig(config: *const model.ModelConfig) ?registry.Tag {
-    inline for (comptime std.meta.tags(registry.Tag)) |tag| if (M(tag).claims(config)) return tag;
+fn ofConfig(config: *const model.ModelConfig) ?*const vtable.ArchVTable {
+    for (vtable.all()) |vt| if (vt.media.claims(config)) return vt;
     return null;
 }
 
-fn ofMode(mode: Mode) ?registry.Tag {
-    inline for (comptime std.meta.tags(registry.Tag)) |tag| if (M(tag).mode == mode) return tag;
+fn ofMode(mode: Mode) ?*const vtable.ArchVTable {
+    for (vtable.all()) |vt| if (vt.media.mode == mode) return vt;
     return null;
 }
 
-/// Whether an enabled arch claims the config's tower; tests that build a tower config by hand skip when none does.
+/// Whether an enabled arch claims the config's tower.
 pub fn claimed(config: *const model.ModelConfig) bool {
     return ofConfig(config) != null;
 }
@@ -61,151 +46,120 @@ pub fn servesMode(mode: Mode) bool {
 }
 
 pub fn preproc(config: *const model.ModelConfig) chat.VisionPreproc {
-    const tag = ofConfig(config) orelse return .{};
-    return switch (tag) {
-        inline else => |t| M(t).preproc(config),
-    };
+    const vt = ofConfig(config) orelse return .{};
+    return vt.media.preproc(config);
 }
 
-const TowerUnion = blk: {
-    const tags = std.meta.tags(registry.Tag);
-    var names: [tags.len][]const u8 = undefined;
-    var types: [tags.len]type = undefined;
-    for (tags, &names, &types) |tag, *name, *ty| {
-        name.* = @tagName(tag);
-        ty.* = M(tag).Tower;
-    }
-    break :blk @Union(.auto, registry.Tag, &names, &types, &@splat(.{}));
-};
-
-/// The resident image tower of a served model, owning its weights and GPU stream.
+/// Type-erased resident image tower of a served model, owning its weights and GPU stream.
 pub const Tower = struct {
-    arch: TowerUnion,
+    handle: handles.MediaTowerHandle,
 
     /// `error.MissingVisionWeights` when no arch claims the config.
     pub fn init(allocator: std.mem.Allocator, config: model.ModelConfig, weights: *model_weights.Weights) !Tower {
-        const tag = ofConfig(&config) orelse return error.MissingVisionWeights;
-        return switch (tag) {
-            inline else => |t| .{ .arch = @unionInit(TowerUnion, @tagName(t), try M(t).initTower(allocator, config, weights)) },
-        };
+        const vt = ofConfig(&config) orelse return error.MissingVisionWeights;
+        const ptr = try vt.media.init_tower(allocator, config, weights).unwrap();
+        return .{ .handle = .{ .tag = vt.tag, .ptr = ptr, .allocator = allocator } };
     }
 
     pub fn deinit(self: *Tower) void {
-        switch (self.arch) {
-            inline else => |*t| t.deinit(),
-        }
+        vtable.get(self.handle.tag).media.deinit_tower(self.handle.ptr, self.handle.allocator);
     }
 
-    /// The stream the tower runs on when it brings one; null for a stream of the caller's.
+    /// Downcasts the opaque tower handle to `T` when its tag matches `tag`.
+    pub fn as(self: *Tower, comptime tag: meta.Tag, comptime T: type) ?*T {
+        if (self.handle.tag != tag) return null;
+        return @ptrCast(@alignCast(self.handle.ptr));
+    }
+
+    /// Const downcast of the opaque tower handle to `T` when its tag matches `tag`.
+    pub fn asConst(self: *const Tower, comptime tag: meta.Tag, comptime T: type) ?*const T {
+        if (self.handle.tag != tag) return null;
+        return @ptrCast(@alignCast(self.handle.ptr));
+    }
+
     pub fn ownStream(self: *const Tower) ?mlx.mlx_stream {
-        switch (self.arch) {
-            inline else => |*t| return if (comptime @hasDecl(@TypeOf(t.*), "ownStream")) t.ownStream() else null,
-        }
+        if (vtable.get(self.handle.tag).media.tower_own_stream) |f| return f(self.handle.ptr);
+        return null;
     }
 
     pub fn forward(self: *Tower, patches: mlx.mlx_array, grid_h: u32, grid_w: u32) !mlx.mlx_array {
-        switch (self.arch) {
-            inline else => |*t| return t.forward(patches, grid_h, grid_w),
-        }
+        return vtable.get(self.handle.tag).media.tower_forward(self.handle.ptr, patches, grid_h, grid_w).unwrap();
     }
 
-    /// Whether the tower writes a request's image rows into a buffer of the request's own (`makeMedia`), sized from its
-    /// grids, in place of an array an image that the caller joins.
     pub fn writesMedia(self: *const Tower) bool {
-        switch (self.arch) {
-            inline else => |*t| return if (comptime @hasDecl(@TypeOf(t.*), "writesMedia")) t.writesMedia() else @hasDecl(@TypeOf(t.*), "encodeInto"),
-        }
+        if (vtable.get(self.handle.tag).media.tower_writes_media) |f| return f(self.handle.ptr);
+        return false;
     }
 
-    /// The request's buffer of `rows` image rows [1, rows, width].
     pub fn makeMedia(self: *Tower, rows: usize) !mlx.mlx_array {
-        switch (self.arch) {
-            inline else => |*t| return if (comptime @hasDecl(@TypeOf(t.*), "makeMedia")) t.makeMedia(rows) else error.NoMediaBuffer,
-        }
+        if (vtable.get(self.handle.tag).media.tower_make_media) |f| return f(self.handle.ptr, rows).unwrap();
+        return error.NoMediaBuffer;
     }
 
-    /// One image, its patches as host bytes, written into `media` from row `row0` by the model `xfm` serves it for.
     pub fn encodeInto(self: *Tower, xfm: *@import("../trunk.zig").Trunk, media: *mlx.mlx_array, row0: usize, pixels: []const u8, grid_h: u32, grid_w: u32) !void {
-        switch (self.arch) {
-            inline else => |*t| return if (comptime @hasDecl(@TypeOf(t.*), "encodeInto")) t.encodeInto(xfm, media, row0, pixels, grid_h, grid_w) else error.NoMediaBuffer,
-        }
+        if (vtable.get(self.handle.tag).media.tower_encode_into) |f| return f(self.handle.ptr, xfm, media, row0, pixels, grid_h, grid_w).unwrap();
+        return error.NoMediaBuffer;
     }
 
     pub fn forwardVideo(self: *Tower, patches: mlx.mlx_array, grid_t: u32, grid_h: u32, grid_w: u32) !mlx.mlx_array {
-        switch (self.arch) {
-            inline else => |*t| {
-                if (comptime !@hasDecl(@TypeOf(t.*), "forwardVideo")) return error.NoVideoEncoder;
-                return t.forwardVideo(patches, grid_t, grid_h, grid_w);
-            },
-        }
+        if (vtable.get(self.handle.tag).media.tower_forward_video) |f| return f(self.handle.ptr, patches, grid_t, grid_h, grid_w).unwrap();
+        return error.NoVideoEncoder;
+    }
+
+    pub fn supportsVideo(self: *const Tower) bool {
+        return vtable.get(self.handle.tag).media.tower_forward_video != null;
     }
 };
 
-/// Peak GPU scratch of one ViT call over `patches` rows, from the tower's measured bill.
 pub fn scratchBytes(config: *const model.ModelConfig, patches: u64) u64 {
-    const tag = ofConfig(config) orelse return 0;
-    return switch (tag) {
-        inline else => |t| M(t).scratchBytes(config, patches),
-    };
+    const vt = ofConfig(config) orelse return 0;
+    return vt.media.scratch_bytes(config, patches);
 }
 
-/// A request's encode bill where its arch writes the rows into the request's own buffer (`Tower.writesMedia`): the
-/// largest image's `worst` patches, the uploads' `input_bytes`, the `rows` the images give. Null for any other arch.
 pub fn mediaBill(config: *const model.ModelConfig, worst: u64, input_bytes: u64, rows: usize) ?u64 {
-    const tag = ofConfig(config) orelse return null;
-    return switch (tag) {
-        inline else => |t| if (comptime @hasDecl(M(t), "mediaBill")) M(t).mediaBill(config, worst, input_bytes, rows) else null,
-    };
+    const vt = ofConfig(config) orelse return null;
+    if (vt.media.media_bill) |f| return f(config, worst, input_bytes, rows);
+    return null;
 }
 
-/// The first of `images` whose grid holds more patches than the arch's encode is planned for (`maxImagePatches`), for
-/// an arch that plans it (one that declares `mediaBill`); null for every other arch. The processor's resize can pass
-/// its pixel bound at an extreme aspect, where a side's floor of one cell outweighs it.
 pub fn imagePastPlan(config: *const model.ModelConfig, images: []const chat.ImageData) ?usize {
     if (mediaBill(config, 0, 0, 0) == null) return null;
     const vp = preproc(config);
     const most = maxImagePatches(vp);
     const most_rows = maxImageRows(vp);
-    const tag = ofConfig(config);
+    const vt_opt = ofConfig(config);
     for (images, 0..) |img, i| {
         if (@as(u64, img.grid_h) * img.grid_w > most) return i;
         if (most_rows > 0) {
-            const rows: usize = if (tag) |t_val| switch (t_val) {
-                inline else => |t| if (comptime @hasDecl(M(t), "plannedImageRows")) M(t).plannedImageRows(vp, img) else imageRows(config, vp.merge, img.grid_h, img.grid_w),
-            } else imageRows(config, vp.merge, img.grid_h, img.grid_w);
+            const rows: usize = if (vt_opt) |vt|
+                if (vt.media.planned_image_rows) |f| f(vp, img) else imageRows(config, vp.merge, img.grid_h, img.grid_w)
+            else
+                imageRows(config, vp.merge, img.grid_h, img.grid_w);
             if (rows > most_rows) return i;
         }
     }
     return null;
 }
 
-/// Patches of the largest single image this processor admits.
 pub fn maxImagePatches(vp: chat.VisionPreproc) u64 {
     const pixel_cap = vision_common.effectivePixelBounds(vp.min_pixels, vp.max_pixels).max / @max(@as(u64, vp.patch) * vp.patch, 1);
-    const tag = ofMode(vp.mode) orelse return pixel_cap;
-    return switch (tag) {
-        inline else => |t| if (@hasDecl(M(t), "maxImagePatches")) M(t).maxImagePatches(vp) else pixel_cap,
-    };
+    const vt = ofMode(vp.mode) orelse return pixel_cap;
+    if (vt.media.max_image_patches) |f| return f(vp);
+    return pixel_cap;
 }
 
-/// Most prompt rows one image of `maxImagePatches` holds, whatever its aspect: what a streamed load's largest-image
-/// reserve prices, so it covers `imageRows` of every grid the processor admits.
 pub fn maxImageRows(vp: chat.VisionPreproc) usize {
-    const tag = ofMode(vp.mode) orelse return @intCast(maxImagePatches(vp) / (@max(@as(u64, vp.merge), 1) * @max(@as(u64, vp.merge), 1)));
-    return switch (tag) {
-        inline else => |t| if (@hasDecl(M(t), "maxImageRows")) M(t).maxImageRows(vp) else @intCast(maxImagePatches(vp) / (@max(@as(u64, vp.merge), 1) * @max(@as(u64, vp.merge), 1))),
-    };
+    const vt = ofMode(vp.mode) orelse return @intCast(maxImagePatches(vp) / (@max(@as(u64, vp.merge), 1) * @max(@as(u64, vp.merge), 1)));
+    if (vt.media.max_image_rows) |f| return f(vp);
+    return @intCast(maxImagePatches(vp) / (@max(@as(u64, vp.merge), 1) * @max(@as(u64, vp.merge), 1)));
 }
 
-/// GPU bytes a media encode peaks at for `worst` max block patches, `input_bytes` of decoded pixels, and `rows` soft-token rows.
 pub fn encodeBillFor(config: *const model.ModelConfig, worst: u64, input_bytes: u64, rows: usize) u64 {
     if (mediaBill(config, worst, input_bytes, rows)) |bytes| return bytes;
     const output_bytes = @as(u64, rows) * @max(config.qv_out_hidden, 1) * 2;
     return scratchBytes(config, worst) + input_bytes + 3 * output_bytes;
 }
 
-/// The encode bill of the largest single image this tower's processor admits: a streamed
-/// `--vision` load proves it fits beside its budget. Every request is still checked live.
 pub fn largestImageEncodeBytes(config: *const model.ModelConfig) u64 {
     const vp = preproc(config);
     const patches = maxImagePatches(vp);
@@ -213,15 +167,12 @@ pub fn largestImageEncodeBytes(config: *const model.ModelConfig) u64 {
     return encodeBillFor(config, patches, patches * patch_bytes, maxImageRows(vp));
 }
 
-/// Prompt rows one image of this patch grid holds.
 pub fn imageRows(config: *const model.ModelConfig, merge: u32, grid_h: u32, grid_w: u32) usize {
-    const tag = ofConfig(config) orelse return gridRows(1, grid_h, grid_w, merge);
-    return switch (tag) {
-        inline else => |t| if (@hasDecl(M(t), "imageRows")) M(t).imageRows(merge, grid_h, grid_w) else gridRows(1, grid_h, grid_w, merge),
-    };
+    const vt = ofConfig(config) orelse return gridRows(1, grid_h, grid_w, merge);
+    if (vt.media.image_rows) |f| return f(merge, grid_h, grid_w);
+    return gridRows(1, grid_h, grid_w, merge);
 }
 
-/// Appends the `rows` prompt tokens of one video block whose placeholder is `token`.
 pub fn expandVideo(
     allocator: std.mem.Allocator,
     out: *std.ArrayList(u32),
@@ -231,16 +182,11 @@ pub fn expandVideo(
     rows: usize,
     token: u32,
 ) !void {
-    const tag = ofConfig(config) orelse return out.appendNTimes(allocator, token, rows);
-    switch (tag) {
-        inline else => |t| {
-            if (comptime @hasDecl(M(t), "expandVideo")) return M(t).expandVideo(allocator, out, config, tokenizer, video, rows);
-            return out.appendNTimes(allocator, token, rows);
-        },
-    }
+    const vt = ofConfig(config) orelse return out.appendNTimes(allocator, token, rows);
+    if (vt.media.expand_video) |f| return f(allocator, out, config, tokenizer, video, rows).unwrap();
+    return out.appendNTimes(allocator, token, rows);
 }
 
-/// M-RoPE positions over the final prompt, in prompt order of every block; empty when the arch has none.
 pub fn mropePositions(
     allocator: std.mem.Allocator,
     prompt_ids: []const u32,
@@ -248,50 +194,32 @@ pub fn mropePositions(
     videos: []const chat.VideoData,
     config: *const model.ModelConfig,
 ) !Mrope {
-    const tag = ofConfig(config) orelse return .{};
-    switch (tag) {
-        inline else => |t| {
-            if (comptime !@hasDecl(M(t), "mropePositions")) return .{};
-            return M(t).mropePositions(allocator, prompt_ids, images, videos, config);
-        },
-    }
+    const vt = ofConfig(config) orelse return .{};
+    if (vt.media.mrope_positions) |f| return f(allocator, prompt_ids, images, videos, config).unwrap();
+    return .{};
 }
 
-/// What a processor makes of a `src_w` x `src_h` image: the size it resizes to and its patch grid. Null when no
-/// enabled arch declares the mode and for a size no plan exists for.
 pub fn planImage(vp: chat.VisionPreproc, src_w: u32, src_h: u32) ?ImagePlan {
-    const tag = ofMode(vp.mode) orelse return null;
-    switch (tag) {
-        inline else => |t| {
-            if (comptime @hasDecl(M(t), "planImage")) return M(t).planImage(vp, src_w, src_h);
-            const factor = std.math.mul(u32, vp.patch, vp.merge) catch return null;
-            if (factor == 0 or vp.tps == 0) return null;
-            const rs = M(t).resize(vp, factor, src_h, src_w);
-            return .{ .width = rs.w, .height = rs.h, .grid_h = rs.h / vp.patch, .grid_w = rs.w / vp.patch };
-        },
-    }
+    const vt = ofMode(vp.mode) orelse return null;
+    if (vt.media.plan_image) |f| return f(vp, src_w, src_h);
+    const resize = vt.media.resize orelse return null;
+    const factor = std.math.mul(u32, vp.patch, vp.merge) catch return null;
+    if (factor == 0 or vp.tps == 0) return null;
+    const rs = resize(vp, factor, src_h, src_w);
+    return .{ .width = rs.w, .height = rs.h, .grid_h = rs.h / vp.patch, .grid_w = rs.w / vp.patch };
 }
 
-/// Whether the processor decodes a whole image itself, instead of resizing into a normalized CHW plane.
 pub fn decodesItself(vp: chat.VisionPreproc) bool {
-    const tag = ofMode(vp.mode) orelse return false;
-    return switch (tag) {
-        inline else => |t| @hasDecl(M(t), "decodeImage"),
-    };
+    const vt = ofMode(vp.mode) orelse return false;
+    return vt.media.has_decode_image;
 }
 
 pub fn decodeImage(allocator: std.mem.Allocator, rgb: []const u8, src_h: u32, src_w: u32, vp: chat.VisionPreproc) ?chat.ImageData {
-    const tag = ofMode(vp.mode) orelse return null;
-    switch (tag) {
-        inline else => |t| {
-            if (comptime !@hasDecl(M(t), "decodeImage")) return null;
-            return M(t).decodeImage(allocator, rgb, src_h, src_w, vp);
-        },
-    }
+    const vt = ofMode(vp.mode) orelse return null;
+    if (vt.media.decode_image) |f| return f(allocator, rgb, src_h, src_w, vp);
+    return null;
 }
 
-/// Resizes RGB8 `rgb` into the normalized CHW plane `dst` the processor's patch layout reads. `frames` is the
-/// temporal extent the resize is planned over: `vp.tps` for an image.
 pub fn normalizeChw(
     allocator: std.mem.Allocator,
     vp: chat.VisionPreproc,
@@ -303,46 +231,74 @@ pub fn normalizeChw(
     dst_w: u32,
     frames: u32,
 ) !void {
-    const tag = ofMode(vp.mode) orelse return error.NoPatchGridProcessor;
-    switch (tag) {
-        inline else => |t| {
-            if (comptime !@hasDecl(M(t), "normalizeChw")) return error.NoPatchGridProcessor;
-            return M(t).normalizeChw(allocator, vp, dst, rgb, src_h, src_w, dst_h, dst_w, frames);
-        },
-    }
+    const vt = ofMode(vp.mode) orelse return error.NoPatchGridProcessor;
+    if (vt.media.normalize_chw) |f| return f(allocator, vp, dst, rgb, src_h, src_w, dst_h, dst_w, frames).unwrap();
+    return error.NoPatchGridProcessor;
 }
 
 pub fn hasVideo(vp: chat.VisionPreproc) bool {
-    const tag = ofMode(vp.mode) orelse return false;
-    return switch (tag) {
-        inline else => |t| @hasDecl(M(t), "videoResize"),
-    };
+    const vt = ofMode(vp.mode) orelse return false;
+    return vt.media.has_video_resize;
 }
 
-/// The size every frame of a `frames`-frame video resizes to; null when the processor refuses the video.
 pub fn videoResize(vp: chat.VisionPreproc, frames: u32, first_h: u32, first_w: u32, factor: u32) ?vision_common.Resized {
-    const tag = ofMode(vp.mode) orelse return null;
-    switch (tag) {
-        inline else => |t| {
-            if (comptime !@hasDecl(M(t), "videoResize")) return null;
-            return M(t).videoResize(vp, frames, first_h, first_w, factor);
-        },
-    }
+    const vt = ofMode(vp.mode) orelse return null;
+    if (vt.media.video_resize) |f| return f(vp, frames, first_h, first_w, factor);
+    return null;
 }
 
-/// A config an enabled arch serving `model_type` makes for tests, or null when the build left that arch out.
 pub fn testConfig(model_type: []const u8) ?model.ModelConfig {
-    const tag = registry.ofModelType(model_type) orelse return null;
-    return switch (tag) {
-        inline else => |t| if (@hasDecl(M(t), "testConfig")) M(t).testConfig() else null,
-    };
+    const tag = meta.ofModelType(model_type) orelse return null;
+    const vt = vtable.getOpt(tag) orelse return null;
+    if (vt.media.test_config) |f| return f();
+    return null;
+}
+
+pub fn quantGroupAtLoad(key: []const u8, bf16: bool, dims: []const u64) ?u32 {
+    for (vtable.all()) |vt| {
+        if (vt.media.quant_group_at_load) |f| if (f(key, bf16, dims)) |g| return g;
+    }
+    return null;
+}
+
+pub fn expandImage(
+    allocator: std.mem.Allocator,
+    out: *std.ArrayList(u32),
+    items: *std.ArrayList(chat.PlacedMedia),
+    config: *const model.ModelConfig,
+    tokenizer: ?*const tokenizer_mod.Tokenizer,
+    im: chat.ImageData,
+    token: u32,
+) !?usize {
+    const vt = ofConfig(config) orelse return null;
+    if (vt.media.expand_image) |f| return try f(allocator, out, items, config, tokenizer, im, token).unwrap();
+    return null;
+}
+
+pub fn decodeTilePayload(allocator: std.mem.Allocator, encoded: []const u8, vp: chat.VisionPreproc) ?chat.ImageData {
+    const vt = ofMode(vp.mode) orelse return null;
+    if (vt.media.decode_tile_payload) |f| return f(allocator, encoded, vp);
+    return null;
+}
+
+pub fn tileExpansionHooks(config: *const model.ModelConfig) ?struct {
+    vp: chat.VisionPreproc,
+    needs: *const fn (chat.VisionPreproc, chat.ImageData) bool,
+    expand_raw: *const fn (std.mem.Allocator, []const u8, u32, u32, chat.VisionPreproc, *std.ArrayList(chat.ImageData), *std.ArrayList([]u8)) @import("../err_name.zig").Result(usize),
+
+    pub fn expand(self: @This(), a: std.mem.Allocator, rgb: []const u8, w: u32, h: u32, vp: chat.VisionPreproc, imgs: *std.ArrayList(chat.ImageData), bufs: *std.ArrayList([]u8)) !usize {
+        return self.expand_raw(a, rgb, w, h, vp, imgs, bufs).unwrap();
+    }
+} {
+    const vt = ofConfig(config) orelse return null;
+    const needs = vt.media.needs_tile_expansion orelse return null;
+    const expand_raw = vt.media.expand_rgb_to_tile_images orelse return null;
+    return .{ .vp = vt.media.preproc(config), .needs = needs, .expand_raw = expand_raw };
 }
 
 test "at most one arch claims a parsed config, whatever the claim order" {
     const docs = [_][]const u8{
         @embedFile("../fixtures/model-configs/qwen4_exp.json"),
-        arch_config.fixtureConfig("mimo2") orelse arch_config.unbuilt_config,
-        @embedFile("../fixtures/glm5_config.json"),
     };
     for (docs) |doc| {
         const config = try model_parse.parseConfigFromJson(std.testing.allocator, doc);
@@ -354,8 +310,8 @@ test "at most one arch claims a parsed config, whatever the claim order" {
 
 fn claimCount(config: *const model.ModelConfig) usize {
     var n: usize = 0;
-    inline for (comptime std.meta.tags(registry.Tag)) |tag| {
-        if (M(tag).claims(config)) n += 1;
+    for (vtable.all()) |vt| {
+        if (vt.media.claims(config)) n += 1;
     }
     return n;
 }

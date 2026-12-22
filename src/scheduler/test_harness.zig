@@ -10,7 +10,6 @@ const scheduler_mod = @import("../scheduler.zig");
 const trunk = @import("../trunk.zig");
 
 const KVCache = trunk.KVCache;
-const LoadedModel = model_registry_mod.LoadedModel;
 const ModelRegistry = model_registry_mod.ModelRegistry;
 const Scheduler = scheduler_mod.Scheduler;
 
@@ -45,21 +44,7 @@ pub fn testSchedulerRegistry(io: std.Io) *ModelRegistry {
     return One.registry.?;
 }
 
-pub fn testSlotModel() *LoadedModel {
-    const One = struct {
-        var model: LoadedModel = undefined;
-        var ready: bool = false;
-    };
-    if (!One.ready) {
-        One.model.id = "";
-        One.model.path = "";
-        One.model.config = null;
-        One.model.handle = null;
-        One.model.prefix_cache = null;
-        One.ready = true;
-    }
-    return &One.model;
-}
+pub const testSlotModel = @import("slot.zig").testSlotModel;
 
 pub fn expectOutcomes(m: *const metrics_mod.Metrics, success: u64, cancelled: u64, failed: u64, rejected: u64) !void {
     try std.testing.expectEqual(success, m.requests_success_total.load());
@@ -88,8 +73,6 @@ pub fn initForTest(io: std.Io, allocator: std.mem.Allocator) Scheduler {
         .mtp = null,
         .mtp_head_kv_quant = false,
         .mtp_depth = 0,
-        .no_drafter = false,
-        .drafter_dir = "",
         .primary_model_dir = "",
         .resident_live_kv_bytes = std.atomic.Value(u64).init(0),
         .live_sessions = @splat(metrics_mod.Session.init("", .prefill, 0, 0, 0, 0)),
@@ -128,7 +111,6 @@ pub fn initForTest(io: std.Io, allocator: std.mem.Allocator) Scheduler {
         .queue_cap = 1,
         .submit_cond = .init,
         .inference_thread = null,
-        .test_on_cooler = null,
         .test_skip_warm = false,
         .budget_revise_gen = std.atomic.Value(u64).init(0),
         .shutdown = std.atomic.Value(bool).init(false),

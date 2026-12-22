@@ -1,4 +1,5 @@
 const std = @import("std");
+const shared_cell = @import("shared_cell.zig");
 const expert_stats = @import("expert_stats.zig");
 const mlx = @import("mlx.zig");
 const tp = @import("tp.zig");
@@ -45,7 +46,7 @@ const SlabOperand = slabs_mod.SlabOperand;
 const HeldLease = slabs_mod.HeldLease;
 const KeptScales = slabs_mod.KeptScales;
 const GroupedLayer = slabs_mod.GroupedLayer;
-const LayerState = slabs_mod.LayerState;
+pub const LayerState = slabs_mod.LayerState;
 const HELD_MAX = slabs_mod.HELD_MAX;
 const PENDING_READERS_MAX = slabs_mod.PENDING_READERS_MAX;
 const FillScratch = txn_mod.FillScratch;
@@ -94,7 +95,16 @@ pub const Options = struct {
 
 /// Every engine's lent decoder pools (`Engine.lentOutstanding`), the process's: a promise that outlives a lease counts
 /// them in use (`gpu_mem.lentBytes`). Written only by `Engine.publishLent`.
-pub var lent_total: std.atomic.Value(u64) align(std.atomic.cache_line) = .init(0);
+pub const SharedState = struct {
+    lent_total: std.atomic.Value(u64) align(std.atomic.cache_line) = .init(0),
+};
+pub const state_cell = shared_cell.Shared(SharedState, "expert_stream_state", .{});
+pub inline fn shared() *SharedState {
+    return state_cell.get();
+}
+fn lentTotalPtr() *std.atomic.Value(u64) {
+    return &shared().lent_total;
+}
 
 /// Admission's own reading of what a release frees (`bills.admissionAvailableFor`), on either engine: the active bytes,
 /// MLX's and the engine's, and the engine's free buffers it credits. A buffer that leaves those in use for the free ones
@@ -360,7 +370,7 @@ pub const Engine = struct {
     const Self = @This();
     const Prep = Prepared;
     const readLent = lentReading;
-    const lent_ptr = &lent_total;
+    const lent_ptr_fn = lentTotalPtr;
 
     const spec_ops = spec_mod.SpecFor(Self);
     const bulk_ops = bulk_mod.BulkFor(Self);
@@ -381,7 +391,7 @@ pub const Engine = struct {
     const borrow_ops = borrow_mod.BorrowFor(struct {
         pub const Engine = Self;
         pub const lentReading = readLent;
-        pub const lent_total = lent_ptr;
+        pub const lentTotal = lent_ptr_fn;
         pub const buildResidentMap = bulk_ops.buildResidentMap;
     });
 
@@ -440,7 +450,7 @@ pub const Engine = struct {
         // A static `SUSHI_BIAS_PROFILE` dominates the picks: no live controller may walk a target the frozen
         // env profile would never follow (same refusal the hot-swap path applies). Under tensor parallelism,
         // per-rank hit rates can diverge and drift routers across ranks, so keep the fixed start target.
-        if (opts.cache_bias_adaptive and opts.cache_bias_auto and !plan.resident and plan_mod.pick_tolerance == 0 and engine.cache_bias > 0 and engine.cache_bias_per_layer == null) {
+        if (opts.cache_bias_adaptive and opts.cache_bias_auto and !plan.resident and plan_mod.shared().pick_tolerance == 0 and engine.cache_bias > 0 and engine.cache_bias_per_layer == null) {
             if (tp.on()) {
                 log.warn("expert-stream: cache bias adaptive disabled under tensor parallelism; keeping fixed target {d:.2}\n", .{engine.cache_bias});
             } else {
@@ -448,7 +458,7 @@ pub const Engine = struct {
                 log.info("expert-stream: cache bias adaptive: start target {d:.2}, bounds [{d:.2}, {d:.2}]\n", .{ engine.bias_adaptive.?.target, engine.bias_adaptive.?.floor, engine.bias_adaptive.?.ceiling });
             }
         }
-        if (engine.cache_bias_per_layer == null and opts.cache_bias_auto and !plan.resident and plan_mod.pick_tolerance == 0) {
+        if (engine.cache_bias_per_layer == null and opts.cache_bias_auto and !plan.resident and plan_mod.shared().pick_tolerance == 0) {
             if (bias_auto_mod.loadProfile(allocator, engine.bias_auto_key, geometry.layers, geometry.experts)) |ratios| {
                 engine.bias_auto_ratios = ratios;
                 engine.cache_bias_per_layer = bias_auto_mod.scaleProfile(allocator, ratios, engine.cache_bias) catch null;
@@ -478,7 +488,7 @@ pub const Engine = struct {
             .bounce_cap = bounce_cap,
             .coalesce_max = coalesce_max,
         });
-        const before_fallback = io_mod.fallback_imports.load(.monotonic);
+        const before_fallback = io_mod.shared().fallback_imports.load(.monotonic);
         const layers = try allocator.alloc(LayerState, geometry.layers);
         for (layers) |*layer| layer.* = .{ .cache = GroupCache.empty(allocator) };
         engine.layers = layers;
@@ -544,7 +554,7 @@ pub const Engine = struct {
             engine.slab_imports += slabs_mod.presentSlabCount(engine.grouped_union);
             for (layers) |*layer| if (layer.grouped) |g| try g.buildBanks(s, layer.slabs, engine.grouped_union);
         }
-        engine.fallback_imports = io_mod.fallback_imports.load(.monotonic) - before_fallback;
+        engine.fallback_imports = io_mod.shared().fallback_imports.load(.monotonic) - before_fallback;
         var min_slots: u32 = plan.slots_per_layer;
         var max_slots: u32 = plan.slots_per_layer;
         if (allot != null) {
@@ -565,7 +575,7 @@ pub const Engine = struct {
                 try bulk_ops.loadResident(&engine);
             }
         }
-        if (plan_mod.pickInertLine(plan.resident, plan_mod.pick_tolerance)) |line| log.warn("{s}\n", .{line});
+        if (plan_mod.pickInertLine(plan.resident, plan_mod.shared().pick_tolerance)) |line| log.warn("{s}\n", .{line});
         var split_buf: [96]u8 = undefined;
         log.info("{s}", .{plan_mod.cacheSplitLine(&split_buf, allot != null, min_slots, max_slots)});
         if (geometry.drop) |d| {
@@ -587,7 +597,7 @@ pub const Engine = struct {
             @as(f64, @floatFromInt(plan.bounce_bytes)) / 1e9,
             engine.fallback_imports,
         });
-        expert_stats.process.engine(true, plan.cache_bytes);
+        expert_stats.shared().process.engine(true, plan.cache_bytes);
         return engine;
     }
 
@@ -631,7 +641,7 @@ pub const Engine = struct {
     fn abortAsyncTask(self: *Engine) void {
         const task = self.async_task orelse return;
         task.thread.join();
-        if (task.err) |e| log.warn("[expert-stream] background {s} fill ended in {s}; the engine is being torn down\n", .{ @tagName(task.kind), @errorName(e) });
+        if (!task.err.ok) log.warn("[expert-stream] background {s} fill ended in {s}; the engine is being torn down\n", .{ @tagName(task.kind), task.err.err_ptr[0..task.err.err_len] });
         self.allocator.destroy(task);
         self.async_task = null;
     }
@@ -711,7 +721,7 @@ pub const Engine = struct {
     pub fn deinit(self: *Engine) void {
         self.abortAsyncTask();
         prepare_ops.stopPrefillTask(self);
-        expert_stats.process.engine(false, self.plan.cache_bytes);
+        expert_stats.shared().process.engine(false, self.plan.cache_bytes);
         borrow_ops.publishLent(self, 0);
         prefetch_ops.stopPrefetch(self);
         if (self.cache_bias_per_layer) |bl| self.allocator.free(bl);
@@ -898,7 +908,7 @@ pub const Engine = struct {
         }
         self.last = acc;
         const read_total = self.fillStats().bytes_read;
-        expert_stats.process.recordForward(.{ .wall_ns = wall_ns, .routes = acc.union_members, .hits = acc.hits, .fill_bytes = acc.fill_bytes, .fill_ns = acc.fill_ns, .ssd_read_bytes = read_total -| self.read_reported });
+        expert_stats.shared().process.recordForward(.{ .wall_ns = wall_ns, .routes = acc.union_members, .hits = acc.hits, .fill_bytes = acc.fill_bytes, .fill_ns = acc.fill_ns, .ssd_read_bytes = read_total -| self.read_reported });
         self.read_reported = read_total;
         // `--expert-cache-bias auto`: feed decode-width hit accounting (DECODE_ROWS_MAX is the decode band the
         // bias acts on) and walk the target mean; the per-layer profile rescales in place, the scalar follows.
@@ -964,7 +974,7 @@ pub const Engine = struct {
             acc.fill_bytes / @max(rows, 1),
             acc.hits,
             acc.union_members,
-            slabs_mod.slab_release_timeouts.load(.monotonic),
+            slabs_mod.shared().slab_release_timeouts.load(.monotonic),
             @as(f64, @floatFromInt(acc.copy_ns)) / 1e6,
             acc.unions,
             self.staged_routes,

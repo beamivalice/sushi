@@ -11,11 +11,10 @@ const sched = @import("../arch/sched.zig");
 const scheduler_mod = @import("../scheduler.zig");
 const slot_admission = @import("../slot_admission.zig");
 const slot_outcome = @import("../slot_outcome.zig");
-const vision_queue = @import("../vision_queue.zig");
+const vision_queue = @import("../media_types.zig");
 const builtin = @import("builtin");
 const arch_handle = @import("../arch/handle.zig");
-const bills_mlx = @import("../billing/legacy_mlx.zig");
-const cooler_side = @import("../cooler_side.zig");
+const bills_ledger = @import("../billing/ledger_plan.zig");
 const ledger_mod = @import("../billing/ledger.zig");
 const log = @import("../log.zig");
 const metrics_mod = @import("../metrics.zig");
@@ -88,10 +87,7 @@ fn collectMediaExtraSpecials(cfg: *const ModelConfig, extras: *[16]u32, n: *usiz
 
 pub const TO_PREFILL_MAX = 16;
 
-pub const GaugeState = struct {
-    phases: metrics_mod.Phases,
-    busy: bool,
-};
+pub const GaugeState = @import("state.zig").GaugeState;
 
 const Scheduler = scheduler_mod.Scheduler;
 const Slot = scheduler_mod.Slot;
@@ -576,7 +572,7 @@ fn respellAgainst(slot: *Slot, hc: *prefix_cache_mod.HotPrefixCache, stamp: u64)
     // request never asks for more than it was admitted with.
     var next_max_tokens = slot.max_tokens;
     if (res.tokens.len > slot.full_prompt.len) {
-        var limit: u64 = if (cfg) |c| bills_mlx.getEffectiveContextLength(c) else std.math.maxInt(u64);
+        var limit: u64 = if (cfg) |c| bills_ledger.getEffectiveContextLength(c) else std.math.maxInt(u64);
         if (cfg) |c| if (c.max_kv_tokens > 0) {
             limit = @min(limit, c.max_kv_tokens);
         };
@@ -812,7 +808,7 @@ pub fn drainSlots(sch: *Scheduler, slots: []const *Slot) void {
                 n += 1;
             } else {
                 extra.append(sch.allocator, c) catch {
-                    if (overflow_rest_cfg == null and cooler_side.onEngine(c)) {
+                    if (overflow_rest_cfg == null) {
                         overflow_rest_cfg = c;
                     }
                 };
@@ -926,7 +922,7 @@ pub fn deinitSlotsReturningPoolDeferred(
         const turn = arch_handle.turnFor(s.model.handle, s.model.config);
         defer turn.end();
         // A model on the engine's stream returns nothing to MLX's pool.
-        if (mlx.engine.active) {
+        if (mlx.engine.isActive()) {
             returns_engine_pool = true;
         } else if (s.model.config) |c| {
             returns_pool = returns_pool or c.reservesKvCapacity();
@@ -1255,9 +1251,6 @@ fn cachedRequestBytes(sch: *Scheduler, s: *const Slot) u64 {
 
 fn slotStateBytesWithReqBytes(s: *const Slot, req_bytes: u64) u64 {
     var bytes = s.cache.residentBytes() + req_bytes;
-    if (s.decodeStateConst()) |gen| {
-        if (gen.dflash_ctx) |*ctx| bytes += ctx.cache.residentBytes();
-    }
     if (s.ssm_entries) |ents| for (ents) |*e| {
         bytes += trunk.ssmEntryBytes(e);
     };

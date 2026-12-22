@@ -165,9 +165,9 @@ fn warmEnteredOnLoaded(cooler: *Load, drafter: ?@import("generate.zig").MtpHeadR
 fn warmEnteredOpts(comptime C: type, dir: []const u8, opts: WarmOpts) !WarmEntered {
     const cooler_warm = @import("cooler_warm.zig");
     const settings = @import("settings_resolve.zig");
-    const was = settings.launch;
-    if (opts.chunk != 0) settings.launch = .{ .prefill_chunk_max = opts.chunk, .prefill_chunk_min = opts.chunk };
-    defer settings.launch = was;
+    const was = settings.shared().launch;
+    if (opts.chunk != 0) settings.shared().launch = .{ .prefill_chunk_max = opts.chunk, .prefill_chunk_min = opts.chunk };
+    defer settings.shared().launch = was;
     defer mlx.fault.disarm();
 
     var cooler: Load = undefined;
@@ -222,8 +222,8 @@ test "cooler contract: a pipeline a Cooler request compiles late is written to t
             const cooler_warm = @import("cooler_warm.zig");
             var tmp = testing.tmpDir(.{ .iterate = true });
             defer tmp.cleanup();
-            shared.root_hook = tmp.dir;
-            defer shared.root_hook = null;
+            shared.shared().root_hook = tmp.dir;
+            defer shared.shared().root_hook = null;
             defer shared.forget();
             mlx.engine.pipeline_registry.resetForTest();
             var cooler: Load = undefined;
@@ -280,9 +280,9 @@ fn warmRunsOpts(comptime C: type, dir: []const u8, opts: WarmOpts, out_key: ?*?@
     try cooler.prepare(C, dir, true);
     opts.apply(&cooler.config);
     const settings = @import("settings_resolve.zig");
-    const was = settings.launch;
-    if (opts.chunk != 0) settings.launch = .{ .prefill_chunk_max = opts.chunk, .prefill_chunk_min = opts.chunk };
-    defer settings.launch = was;
+    const was = settings.shared().launch;
+    if (opts.chunk != 0) settings.shared().launch = .{ .prefill_chunk_max = opts.chunk, .prefill_chunk_min = opts.chunk };
+    defer settings.shared().launch = was;
     try cooler.loadServed(dir);
     defer _ = cooler.close();
     if (out_key) |k| k.* = @import("arch/cooler_pipelines.zig").writtenKey();
@@ -302,8 +302,8 @@ test "cooler contract: a served warm this build ran whole is skipped by a later 
             const shared = @import("arch/cooler_pipelines.zig");
             var tmp = testing.tmpDir(.{ .iterate = true });
             defer tmp.cleanup();
-            shared.root_hook = tmp.dir;
-            defer shared.root_hook = null;
+            shared.shared().root_hook = tmp.dir;
+            defer shared.shared().root_hook = null;
             defer shared.forget();
             mlx.engine.pipeline_registry.resetForTest();
             // A at the default shape (seeded when already written by an earlier test, still loading its marker into
@@ -328,8 +328,8 @@ test "cooler contract: a load that fails after its manifest settled leaves the n
             const cooler_warm = @import("cooler_warm.zig");
             var tmp = testing.tmpDir(.{ .iterate = true });
             defer tmp.cleanup();
-            shared.root_hook = tmp.dir;
-            defer shared.root_hook = null;
+            shared.shared().root_hook = tmp.dir;
+            defer shared.shared().root_hook = null;
             defer shared.forget();
             mlx.engine.pipeline_registry.resetForTest();
             const first: u32 = if (try SeedCache.seed(dir, .{}, tmp.dir)) |entry| blk: {
@@ -343,10 +343,10 @@ test "cooler contract: a load that fails after its manifest settled leaves the n
             // Another checkpoint stride is a warm this manifest never held on every arch (a static bill fixes its own
             // chunk), and a bill it exceeds fails the load in it.
             {
-                const state = @import("server_state.zig");
-                const stride_was = state.ssm_checkpoint_stride;
-                defer state.ssm_checkpoint_stride = stride_was;
-                state.ssm_checkpoint_stride = stride_was + 1;
+                const state = @import("runtime_state.zig");
+                const stride_was = state.shared().ssm_checkpoint_stride;
+                defer state.shared().ssm_checkpoint_stride = stride_was;
+                state.shared().ssm_checkpoint_stride = stride_was + 1;
                 cooler_warm.bill_for_test = 0;
                 defer cooler_warm.bill_for_test = null;
                 try expectError(error.WarmOverBill, warmRuns(C, dir, 2048));
@@ -389,8 +389,8 @@ test "cooler contract: a marker recorded while a load's weights loaded lands in 
             const shared = @import("arch/cooler_pipelines.zig");
             var tmp = testing.tmpDir(.{ .iterate = true });
             defer tmp.cleanup();
-            shared.root_hook = tmp.dir;
-            defer shared.root_hook = null;
+            shared.shared().root_hook = tmp.dir;
+            defer shared.shared().root_hook = null;
             defer shared.forget();
             mlx.engine.pipeline_registry.resetForTest();
             mlx.engine.pipeline_registry.recordMarker("vision tower", "tower/this-load");
@@ -459,13 +459,13 @@ const TwoPacks = struct {
         self.was_enabled = mlx.engine.enabled;
         mlx.engine.enabled = true;
         self.tmp = testing.tmpDir(.{ .iterate = true });
-        @import("arch/cooler_pipelines.zig").root_hook = self.tmp.dir;
+        @import("arch/cooler_pipelines.zig").shared().root_hook = self.tmp.dir;
         mlx.engine.pipeline_registry.resetForTest();
     }
 
     fn end(self: *TwoPacks) void {
         const shared = @import("arch/cooler_pipelines.zig");
-        shared.root_hook = null;
+        shared.shared().root_hook = null;
         shared.forget();
         self.tmp.cleanup();
         test_support.restoreEngine(self.was_enabled);
@@ -585,10 +585,10 @@ const LookupSetting = struct {
     const written = true;
     const loaded = false;
     fn get() bool {
-        return @import("generate.zig").mtp_lookup_disabled;
+        return @import("generate.zig").shared().mtp_lookup_disabled;
     }
     fn set(v: bool) void {
-        @import("generate.zig").mtp_lookup_disabled = v;
+        @import("generate.zig").shared().mtp_lookup_disabled = v;
     }
 };
 
@@ -597,10 +597,10 @@ const MaxMtpCtxSetting = struct {
     const written: u32 = 24;
     const loaded: u32 = 0;
     fn get() u32 {
-        return @import("generate.zig").max_mtp_ctx;
+        return @import("generate.zig").shared().max_mtp_ctx;
     }
     fn set(v: u32) void {
-        @import("generate.zig").max_mtp_ctx = v;
+        @import("generate.zig").shared().max_mtp_ctx = v;
     }
 };
 
@@ -609,10 +609,10 @@ const MtpMaxDepthSetting = struct {
     const written: u32 = 2;
     const loaded: u32 = 0;
     fn get() u32 {
-        return @import("mtp_depth_bounds.zig").active.max;
+        return @import("mtp_depth_bounds.zig").shared().active.max;
     }
     fn set(v: u32) void {
-        @import("mtp_depth_bounds.zig").active.max = v;
+        @import("mtp_depth_bounds.zig").shared().active.max = v;
     }
 };
 
@@ -629,16 +629,16 @@ test "cooler contract: a manifest's served-warm marker written under one MTP set
             defer MtpMaxDepthSetting.set(saved[2]);
             // Pin the smallest valid chunk rung (`512`) while keeping MTP active: `warmMarker` hashes all three MTP
             // settings identically regardless of chunk size, avoiding 4096-row chunk + interleave warm overhead.
-            const was_launch = settings.launch;
-            settings.launch = .{ .prefill_chunk_max = 512, .prefill_chunk_min = 512 };
-            defer settings.launch = was_launch;
+            const was_launch = settings.shared().launch;
+            settings.shared().launch = .{ .prefill_chunk_max = 512, .prefill_chunk_min = 512 };
+            defer settings.shared().launch = was_launch;
             // One process writes the manifest under every setting's `written` value; each later probe loads a copy.
             var written = testing.tmpDir(.{ .iterate = true });
             defer written.cleanup();
             {
-                defer shared.root_hook = null;
+                defer shared.shared().root_hook = null;
                 defer shared.forget();
-                shared.root_hook = written.dir;
+                shared.shared().root_hook = written.dir;
                 reg.resetForTest();
                 setMtpSettings(null);
                 var first: Load = undefined;
@@ -654,9 +654,9 @@ test "cooler contract: a manifest's served-warm marker written under one MTP set
             try copyTree(written.dir, copy.dir);
             var fresh = testing.tmpDir(.{ .iterate = true });
             defer fresh.cleanup();
-            defer shared.root_hook = null;
+            defer shared.shared().root_hook = null;
             defer shared.forget();
-            shared.root_hook = copy.dir;
+            shared.shared().root_hook = copy.dir;
             reg.resetForTest();
             setMtpSettings(null);
             const before = cooler_warm.runs_for_test;
@@ -668,7 +668,7 @@ test "cooler contract: a manifest's served-warm marker written under one MTP set
             const control_drafts = drafter != null;
             var control_late: u64 = 0;
             if (control_runs == 0) {
-                shared.root_hook = fresh.dir;
+                shared.shared().root_hook = fresh.dir;
                 reg.settleMarkers(false);
                 const late = mlx.engine.latePipelines();
                 mlx.engine.late_names.clear();
@@ -689,7 +689,7 @@ test "cooler contract: a manifest's served-warm marker written under one MTP set
                 defer flip_copy.cleanup();
                 try copyTree(written.dir, flip_copy.dir);
                 shared.forget();
-                shared.root_hook = flip_copy.dir;
+                shared.shared().root_hook = flip_copy.dir;
                 reg.resetForTest();
                 setMtpSettings(Setting);
                 const flipped_runs = try warmEnteredOnLoaded(&cooler, drafter);
@@ -717,13 +717,13 @@ test "cooler contract: a Cooler load whose manifest holds a served warm of anoth
             defer MaxMtpCtxSetting.set(saved[1]);
             defer MtpMaxDepthSetting.set(saved[2]);
             setMtpSettings(null);
-            const was_launch = settings.launch;
-            settings.launch = .{ .prefill_chunk_max = opts.chunk, .prefill_chunk_min = opts.chunk };
-            defer settings.launch = was_launch;
+            const was_launch = settings.shared().launch;
+            settings.shared().launch = .{ .prefill_chunk_max = opts.chunk, .prefill_chunk_min = opts.chunk };
+            defer settings.shared().launch = was_launch;
             var tmp = testing.tmpDir(.{ .iterate = true });
             defer tmp.cleanup();
-            shared.root_hook = tmp.dir;
-            defer shared.root_hook = null;
+            shared.shared().root_hook = tmp.dir;
+            defer shared.shared().root_hook = null;
             defer shared.forget();
             mlx.engine.pipeline_registry.resetForTest();
             var cooler: Load = undefined;
@@ -769,8 +769,8 @@ test "cooler contract: a reload of a pack in its own scope skips its served warm
             defer tmp.cleanup();
             var empty = testing.tmpDir(.{ .iterate = true });
             defer empty.cleanup();
-            shared.root_hook = tmp.dir;
-            defer shared.root_hook = null;
+            shared.shared().root_hook = tmp.dir;
+            defer shared.shared().root_hook = null;
             defer shared.forget();
             mlx.engine.pipeline_registry.resetForTest();
             const prompt = ids[0..@min(ids.len, 20)];
@@ -820,7 +820,7 @@ test "cooler contract: a reload of a pack in its own scope skips its served warm
                 try testing.expectEqual(late, mlx.engine.latePipelines());
             }
             // The skipped warm's own requests, run now: the pipelines the manifest made are all they ask for.
-            shared.root_hook = empty.dir;
+            shared.shared().root_hook = empty.dir;
             mlx.engine.pipeline_registry.settleMarkers(false);
             const late = mlx.engine.latePipelines();
             mlx.engine.late_names.clear();

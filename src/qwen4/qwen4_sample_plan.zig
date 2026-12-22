@@ -1,11 +1,12 @@
 //! Qwen4's samples on the arena (D97 everywhere), backed by `sample_binding`.
 const mlx = @import("../mlx.zig");
-const plan = @import("../tensor/plan/plan_api.zig");
-const sample_arena = plan.sample_arena;
+const plan_host = @import("../tensor/plan/plan_host.zig");
+const sample_arena = plan_host.sample_arena;
 const sample_binding = @import("../tensor/plan/sample_binding.zig");
 const mtp_mod = @import("../mtp.zig");
 const trunk_mod = @import("../trunk.zig");
 const qwen4_plan = @import("qwen4_plan_exec.zig");
+const qwen4_state = @import("qwen4_state.zig");
 
 const Spec = struct {
     pub const Model = trunk_mod.Trunk;
@@ -20,7 +21,7 @@ const Spec = struct {
     };
 
     pub fn plansOf(xfm: *Model) ?*Plans {
-        return xfm.arch_state.qwen4.plans;
+        return qwen4_state.ofConst(xfm).plans;
     }
 
     pub fn vocabOf(xfm: *const Model) u32 {
@@ -36,7 +37,7 @@ const Spec = struct {
     }
 
     pub fn rowsMax(xfm: *const Model, _: *const Plans) u8 {
-        return if (xfm.arch_state.qwen4.mtp != null) @intCast(@min(mtp_mod.MAX_DEPTH + 1, 17)) else 0;
+        return if (qwen4_state.ofConst(xfm).mtp != null) @intCast(@min(mtp_mod.MAX_DEPTH + 1, 17)) else 0;
     }
 };
 

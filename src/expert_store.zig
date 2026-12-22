@@ -58,7 +58,7 @@ pub const Geometry = struct {
     /// most the cache's slots): the store keeps no union workspace and the fill peak is the cache's.
     union_within_cache: bool = false,
     /// The fused BF16 banks' tensor names: `<prefix><layer>.mlp.experts.{gate_up,down}_proj` (Qwen's checkpoint by
-    /// default; Hy4-Flash's is `model.layers.`).
+    /// default; some models use `model.layers.`).
     fused_prefix: []const u8 = "model.language_model.layers.",
     /// EXL3 halfwords per packed tile (K = n/16); ignored by every other layout.
     exl3_n: u32 = 64,
@@ -2201,7 +2201,7 @@ test "layout resolution is qwen4_exp only: the same index declares nothing for a
         \\{"weight_map":{"language_model.model.layers.0.mlp.switch_mlp.gate_proj.weight":"a","language_model.model.layers.0.mlp.switch_mlp.gate_proj.scales":"a","language_model.model.layers.0.mlp.switch_mlp.gate_proj.biases":"a","language_model.model.layers.0.mlp.switch_mlp.up_proj.weight":"a","language_model.model.layers.0.mlp.switch_mlp.up_proj.scales":"a","language_model.model.layers.0.mlp.switch_mlp.up_proj.biases":"a","language_model.model.layers.0.mlp.switch_mlp.down_proj.weight":"a","language_model.model.layers.0.mlp.switch_mlp.down_proj.scales":"a","language_model.model.layers.0.mlp.switch_mlp.down_proj.biases":"a"}}
     ;
     try t.expect(isExpertStreamingArch("qwen4_exp"));
-    for ([_][]const u8{ "qwen4_exp_text", "mimo_v2_text", "not_a_served_arch", "" }) |mt| {
+    for ([_][]const u8{ "qwen4_exp_text", "not_a_served_arch", "" }) |mt| {
         try t.expect(!isExpertStreamingArch(mt));
         try t.expect(layoutFromIndexJson(t.allocator, mt, split, 1) == null);
         try t.expect(layoutFromIndexJson(t.allocator, mt, fused, 1) == null);
@@ -2219,101 +2219,6 @@ test "mxfp4 geometry proves native U32/U8 biasless 4-bit group-32 storage" {
     try t.expect(mxfp4GeomFromShapes(512, 128, 4096, .u32, .u8, true) == null);
     try t.expect(mxfp4GeomFromShapes(256, 128, 4096, .u32, .u8, false) == null);
     try t.expect(mxfp4GeomFromShapes(512, 64, 4096, .u32, .u8, false) == null);
-}
-
-test "mxfp4 layout requires the complete converter bank and never claims the raw HF source" {
-    try test_note.needArchs(&.{"mimo2"});
-    const t = std.testing;
-    const mxfp4_index =
-        \\{"weight_map":{
-        \\ "model.layers.1.mlp.switch_mlp.gate_proj.weight":"experts.safetensors",
-        \\ "model.layers.1.mlp.switch_mlp.gate_proj.scales":"experts.safetensors",
-        \\ "model.layers.1.mlp.switch_mlp.up_proj.weight":"experts.safetensors",
-        \\ "model.layers.1.mlp.switch_mlp.up_proj.scales":"experts.safetensors",
-        \\ "model.layers.1.mlp.switch_mlp.down_proj.weight":"experts.safetensors",
-        \\ "model.layers.1.mlp.switch_mlp.down_proj.scales":"experts.safetensors"
-        \\}}
-    ;
-    const missing_scale =
-        \\{"weight_map":{
-        \\ "model.layers.1.mlp.switch_mlp.gate_proj.weight":"experts.safetensors",
-        \\ "model.layers.1.mlp.switch_mlp.gate_proj.scales":"experts.safetensors",
-        \\ "model.layers.1.mlp.switch_mlp.up_proj.weight":"experts.safetensors",
-        \\ "model.layers.1.mlp.switch_mlp.up_proj.scales":"experts.safetensors",
-        \\ "model.layers.1.mlp.switch_mlp.down_proj.weight":"experts.safetensors"
-        \\}}
-    ;
-    const raw_hf =
-        \\{"weight_map":{
-        \\ "model.layers.1.mlp.experts.0.gate_proj.weight":"experts.safetensors"
-        \\}}
-    ;
-    try t.expectEqual(Layout.mxfp4_split, layoutFromIndexJson(t.allocator, "mimo_v2", mxfp4_index, 2).?);
-    try t.expect(layoutFromIndexJson(t.allocator, "mimo_v2", missing_scale, 2) == null);
-    try t.expect(layoutFromIndexJson(t.allocator, "mimo_v2", raw_hf, 2) == null);
-    try t.expect(layoutFromIndexJson(t.allocator, "qwen4_exp", mxfp4_index, 2) == null);
-    try t.expect(isRoutedExpertKey(.mxfp4_split, "model.layers.1.mlp.switch_mlp.down_proj.scales"));
-    try t.expect(!isRoutedExpertKey(.mxfp4_split, "model.layers.1.mlp.experts.0.down_proj.weight"));
-}
-
-test "mxfp4 individual source detection requires every expert pair and rejects mixed families" {
-    try test_note.needArchs(&.{"mimo2"});
-    const t = std.testing;
-    var tmp = t.tmpDir(.{});
-    defer tmp.cleanup();
-    const raw_file = try writeTinyMxfp4IndividualCheckpoint(t.allocator, tmp.dir, 2, 32, 32);
-    defer t.allocator.free(raw_file);
-    const index = try tmp.dir.readFileAlloc(t.io, "model.safetensors.index.json", t.allocator, .limited(8 * 1024 * 1024));
-    defer t.allocator.free(index);
-
-    try t.expectEqual(
-        Layout.mxfp4_individual,
-        layoutFromIndexJsonWithFirstMoe(t.allocator, "mimo_v2", index, 2, 1).?,
-    );
-    try t.expect(layoutFromIndexJsonWithFirstMoe(t.allocator, "qwen4_exp", index, 2, 1) == null);
-    try t.expect(isRoutedExpertKey(.mxfp4_individual, "model.layers.1.mlp.experts.0.gate_proj.weight"));
-    try t.expect(isRoutedExpertKey(.mxfp4_individual, "model.layers.1.mlp.experts.0.gate_proj.weight_scale"));
-    try t.expect(!isRoutedExpertKey(.mxfp4_individual, "model.layers.1.mlp.experts.0.gate_proj.weight_scale_inv"));
-    try t.expect(!isRoutedExpertKey(.mxfp4_individual, "model.layers.1.mlp.experts.gate_up_proj"));
-
-    var key_buf: [192]u8 = undefined;
-    const missing_key = try mxfp4IndividualTensorKey(&key_buf, 1, 0, .gate, .scales);
-    const missing_needle = try std.fmt.allocPrint(
-        t.allocator,
-        "\"{s}\":\"mxfp4-individual.safetensors\",",
-        .{missing_key},
-    );
-    defer t.allocator.free(missing_needle);
-    const missing = try std.mem.replaceOwned(u8, t.allocator, index, missing_needle, "");
-    defer t.allocator.free(missing);
-    try t.expect(layoutFromIndexJsonWithFirstMoe(t.allocator, "mimo_v2", missing, 2, 1) == null);
-
-    const bad_scale_key = "model.layers.1.mlp.experts.0.gate_proj.weight_scale_inv";
-    const bad_scale_index = try std.fmt.allocPrint(
-        t.allocator,
-        "{s},\"{s}\":\"mxfp4-individual.safetensors\"{s}",
-        .{ index[0 .. index.len - 2], bad_scale_key, "}}" },
-    );
-    defer t.allocator.free(bad_scale_index);
-    try t.expect(layoutFromIndexJsonWithFirstMoe(t.allocator, "mimo_v2", bad_scale_index, 2, 1) == null);
-
-    const dense_prefix_key = "model.layers.0.mlp.experts.0.gate_proj.weight";
-    const dense_prefix_index = try std.fmt.allocPrint(
-        t.allocator,
-        "{s},\"{s}\":\"mxfp4-individual.safetensors\"{s}",
-        .{ index[0 .. index.len - 2], dense_prefix_key, "}}" },
-    );
-    defer t.allocator.free(dense_prefix_index);
-    try t.expect(layoutFromIndexJsonWithFirstMoe(t.allocator, "mimo_v2", dense_prefix_index, 2, 1) == null);
-
-    const mixed_key = "model.layers.1.mlp.switch_mlp.gate_proj.weight";
-    const mixed_index = try std.fmt.allocPrint(
-        t.allocator,
-        "{s},\"{s}\":\"mxfp4-individual.safetensors\"{s}",
-        .{ index[0 .. index.len - 2], mixed_key, "}}" },
-    );
-    defer t.allocator.free(mixed_index);
-    try t.expect(layoutFromIndexJsonWithFirstMoe(t.allocator, "mimo_v2", mixed_index, 2, 1) == null);
 }
 
 test "mxfp4 individual source preserves permuted raw offsets and canonical slab geometry" {
@@ -2413,70 +2318,11 @@ test "mxfp4 individual source rejects missing and malformed weights or scales" {
     );
 }
 
-/// A synthetic index: dense layer 0, stacked EXL3 routed banks from `first_moe` on.
-fn stackedExl3IndexJson(allocator: std.mem.Allocator, layers: u16, first_moe: u16) ![]u8 {
-    var b: std.ArrayList(u8) = .empty;
-    errdefer b.deinit(allocator);
-    try b.appendSlice(allocator, "{\"weight_map\":{\"model.layers.0.mlp.gate_proj.weight\":\"a\"");
-    var layer: u16 = first_moe;
-    while (layer < layers) : (layer += 1) {
-        for ([_][]const u8{ "gate", "up", "down" }) |proj| {
-            for ([_][]const u8{ "trellis", "suh", "svh" }) |part| {
-                try b.print(allocator, ",\"model.layers.{d}.mlp.switch_mlp.{s}_proj.{s}\":\"a\"", .{ layer, proj, part });
-            }
-        }
-    }
-    try b.appendSlice(allocator, "}}");
-    return b.toOwnedSlice(allocator);
-}
-
-test "mimo_v2 EXL3 stacked experts resolve as a layout and keep the dense prefix" {
-    try test_note.needArchs(&.{"mimo2"});
-    const t = std.testing;
-    const index = try stackedExl3IndexJson(t.allocator, 3, 1);
-    defer t.allocator.free(index);
-    try t.expectEqual(Layout.exl3_k4, layoutFromIndexJsonWithFirstMoe(t.allocator, "mimo_v2", index, 3, 1).?);
-    try t.expect(isRoutedExpertKey(.exl3_k4, "model.layers.1.mlp.switch_mlp.gate_proj.trellis"));
-    try t.expect(!isRoutedExpertKey(.exl3_k4, "model.layers.1.mlp.gate.weight"));
-    // A MoE layer short of its bank is not a pack.
-    const short = try stackedExl3IndexJson(t.allocator, 3, 2);
-    defer t.allocator.free(short);
-    try t.expect(layoutFromIndexJsonWithFirstMoe(t.allocator, "mimo_v2", short, 3, 1) == null);
-    // The qwen4 nesting stays its own probe.
-    try t.expect(layoutFromIndexJsonWithFirstMoe(t.allocator, "qwen4_exp", index, 3, 1) == null);
-}
-
-test "mimo_v2 EXL3 beside an MXFP4 bank is a mixed pack and resolves to nothing" {
-    const t = std.testing;
-    const index = try stackedExl3IndexJson(t.allocator, 2, 1);
-    defer t.allocator.free(index);
-    var key_buf: [192]u8 = undefined;
-    const mxfp4 = try mxfp4TensorKey(&key_buf, 1, .gate, .weight);
-    const mixed = try std.fmt.allocPrint(t.allocator, "{s},\"{s}\":\"a\"}}}}", .{ index[0 .. index.len - 2], mxfp4 });
-    defer t.allocator.free(mixed);
-    try t.expect(layoutFromIndexJsonWithFirstMoe(t.allocator, "mimo_v2", mixed, 2, 1) == null);
-    const individual = try mxfp4IndividualTensorKey(&key_buf, 1, 0, .gate, .weight);
-    const mixed2 = try std.fmt.allocPrint(t.allocator, "{s},\"{s}\":\"a\"}}}}", .{ index[0 .. index.len - 2], individual });
-    defer t.allocator.free(mixed2);
-    try t.expect(layoutFromIndexJsonWithFirstMoe(t.allocator, "mimo_v2", mixed2, 2, 1) == null);
-}
-
-test "mimo_v2 is the only additional expert streaming architecture" {
-    try test_note.needArchs(&.{ "qwen4", "mimo2" });
+test "qwen4 is an expert streaming architecture and unknown names are not" {
+    try test_note.needArchs(&.{"qwen4"});
     const t = std.testing;
     try t.expect(isExpertStreamingArch("qwen4_exp"));
-    try t.expect(isExpertStreamingArch("mimo_v2"));
-    try t.expect(!isExpertStreamingArch("mimo_v2_text"));
     try t.expect(!isExpertStreamingArch("not_a_served_arch"));
-}
-
-test "GLM BF16 individual index recognizes separate gate up down experts" {
-    try test_note.needArchs(&.{"glm5"});
-    const t = std.testing;
-    const raw =
-        \\{"weight_map":{"model.language_model.layers.3.mlp.experts.0.gate_proj.weight":"gate.safetensors","model.language_model.layers.3.mlp.experts.0.up_proj.weight":"up.safetensors","model.language_model.layers.3.mlp.experts.0.down_proj.weight":"down.safetensors"}}
-    ;
-    try t.expect(layoutFromIndexJsonWithFirstMoe(t.allocator, "glm5_next", raw, 4, 3) != null);
 }
 
 test "DeepSeek expert keys round trip and the layout claims only the trunk's experts" {
@@ -2501,32 +2347,6 @@ test "DeepSeek expert keys round trip and the layout claims only the trunk's exp
         "layers.1.ffn.experts.0.w1.bias",
     }) |key| try t.expect(!isRoutedExpertKey(.mxfp4_w123, key));
     try expectError(error.Mxfp4BiasUnsupported, mxfp4W123TensorKey(&buf, 0, 0, .gate, .biases));
-}
-
-test "GLM EXL3 index uses native source nesting and refuses mixed expert formats" {
-    try test_note.needArchs(&.{"glm5"});
-    const raw =
-        \\{"weight_map":{
-        \\"model.language_model.layers.3.mlp.switch_mlp.gate_proj.trellis":"g.safetensors",
-        \\"model.language_model.layers.3.mlp.switch_mlp.gate_proj.suh":"g.safetensors",
-        \\"model.language_model.layers.3.mlp.switch_mlp.gate_proj.svh":"g.safetensors",
-        \\"model.language_model.layers.3.mlp.switch_mlp.up_proj.trellis":"u.safetensors",
-        \\"model.language_model.layers.3.mlp.switch_mlp.up_proj.suh":"u.safetensors",
-        \\"model.language_model.layers.3.mlp.switch_mlp.up_proj.svh":"u.safetensors",
-        \\"model.language_model.layers.3.mlp.switch_mlp.down_proj.trellis":"d.safetensors",
-        \\"model.language_model.layers.3.mlp.switch_mlp.down_proj.suh":"d.safetensors",
-        \\"model.language_model.layers.3.mlp.switch_mlp.down_proj.svh":"d.safetensors"}}
-    ;
-    const layout = layoutFromIndexJsonWithFirstMoe(std.testing.allocator, "glm5_next", raw, 4, 3);
-    try std.testing.expect(layout != null);
-    try std.testing.expectEqual(Layout.exl3_k4, layout.?);
-    try std.testing.expect(isRoutedExpertKey(.exl3_k4, "model.language_model.layers.3.mlp.switch_mlp.gate_proj.trellis"));
-    const mixed = try std.fmt.allocPrint(std.testing.allocator, "{s},\"model.language_model.layers.3.mlp.experts.0.gate_proj.weight\":\"bad.safetensors\"}}}}", .{raw[0 .. raw.len - 2]});
-    defer std.testing.allocator.free(mixed);
-    try std.testing.expect(layoutFromIndexJsonWithFirstMoe(std.testing.allocator, "glm5_next", mixed, 4, 3) == null);
-    const dense = try std.fmt.allocPrint(std.testing.allocator, "{s},\"model.language_model.layers.0.mlp.switch_mlp.up_proj.trellis\":\"bad.safetensors\"}}}}", .{raw[0 .. raw.len - 2]});
-    defer std.testing.allocator.free(dense);
-    try std.testing.expect(layoutFromIndexJsonWithFirstMoe(std.testing.allocator, "glm5_next", dense, 4, 3) == null);
 }
 
 test "a cached shard header types f16 and u16 tensors as the uncached read does" {

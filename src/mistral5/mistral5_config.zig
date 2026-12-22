@@ -307,6 +307,22 @@ pub const Config = struct {
         self.* = undefined;
     }
 
+    pub fn of(c: *const @import("../model.zig").ModelConfig) ?Config {
+        return if (c.ownConfig(Config)) |p| p.* else null;
+    }
+
+    pub fn ofPtr(c: *const @import("../model.zig").ModelConfig) ?*const Config {
+        return c.ownConfig(Config);
+    }
+
+    pub fn ofMut(c: *@import("../model.zig").ModelConfig) ?*Config {
+        return c.ownConfigMut(Config);
+    }
+
+    pub fn set(c: *@import("../model.zig").ModelConfig, v: ?Config) void {
+        if (v) |val| c.setOwnConfig(val) else c.clearOwnConfig();
+    }
+
     pub fn isMistral5ParamsJson(json_bytes: []const u8) bool {
         const probe = std.json.parseFromSlice(Params, std.heap.page_allocator, json_bytes, .{ .ignore_unknown_fields = true }) catch return false;
         defer probe.deinit();

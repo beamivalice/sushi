@@ -1,6 +1,7 @@
 //! Pure MLX-free host-tier expert streaming cache plan, byte/bill math, budget ledger,
 //! cache profile allotment, warm ranking, and pick-tolerance / cache-bias helpers.
 const std = @import("std");
+const shared_cell = @import("shared_cell.zig");
 pub const quant = @import("expert_quant.zig");
 const expert_usage = @import("expert_usage.zig");
 const expectError = @import("test_expect.zig").expectError;
@@ -439,7 +440,13 @@ pub fn cacheSplitLine(buf: []u8, profiled: bool, min_slots: u32, max_slots: u32)
 
 pub const MAX_PICK_TOLERANCE: f32 = 0.6;
 
-pub var pick_tolerance: f32 = 0;
+pub const SharedState = struct {
+    pick_tolerance: f32 = 0,
+};
+pub const state_cell = shared_cell.Shared(SharedState, "expert_plan_state", .{});
+pub inline fn shared() *SharedState {
+    return state_cell.get();
+}
 
 pub fn parsePickTolerance(raw: []const u8) error{InvalidPickTolerance}!f32 {
     const value = std.fmt.parseFloat(f32, raw) catch return error.InvalidPickTolerance;
@@ -747,7 +754,7 @@ test "expert stream: a rate-grouped load makes its union workspace only where th
         // A workspace the bill prices none of is never made at the load.
         if (servedShape(g, grouped).union_sets == 0) try t.expect(!makesGroupedUnion(g, resident));
     };
-    // Hy4's streamed STQ load routes within its pools: no workspace, where one of every kept expert used to be made unbilled.
+    // A streamed STQ load routes within its pools: no workspace, where one of every kept expert used to be made unbilled.
     try t.expect(!makesGroupedUnion(within, false));
     try t.expect(makesGroupedUnion(wide, false));
     try t.expect(!makesGroupedUnion(wide, true));

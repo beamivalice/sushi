@@ -7,17 +7,18 @@ const host = @import("mlx_host");
 const api = @import("sushi_exl3");
 const format = api.format;
 const codebook_tables = api.codebook_tables;
-const encode = @import("../codecs/encode.zig");
-const gptq = @import("../codecs/gptq.zig");
+const codecs_call = @import("../codecs/call.zig");
+const gptq = codecs_call.gptq;
 const metal_ctx = @import("../core/metal_ctx.zig");
-const metal_ops = @import("../codecs/metal_ops.zig");
-const metal_search = @import("../codecs/metal_search.zig");
+const metal_ops = codecs_call.metal_ops;
+const metal_search = codecs_call.metal_search;
 const pack = @import("../core/pack.zig");
 const pool_mod = @import("../core/pool.zig");
-const quantize = @import("../codecs/quantize.zig");
+const quantize = codecs_call.quantize;
 const source = @import("../core/source.zig");
 const stages_mod = @import("../core/stages.zig");
 const layer_stage = @import("qwen4_layer_stage.zig");
+const qt = @import("qwen4_types.zig");
 const st = @import("../core/safetensors.zig");
 
 pub const Error = error{ TrunkLinearMissing, TrunkSourceShape, TrunkGramEmpty, TrunkTapRows } || std.mem.Allocator.Error;
@@ -108,16 +109,7 @@ pub const Round = enum { gptq, stq, keep };
 
 /// The STQ trunk recipe: SPEC1 w15 banks at `rate`, the head at `head_rate`. A linear off the 128 grid on either
 /// side, the hyper-connection mixes and the PLE pair (which the engine reads affine) stay in the pack's affine format.
-pub const Stq = struct {
-    rate: format.Rate = .{ .n = 64 },
-    head_rate: format.Rate = .{ .n = 96 },
-    pin_pass: u32 = encode.default_pin_pass,
-    decode: format.Decode = .{ .codebook = .spec1, .window = .w15, .table = codebook_tables.indexOf("spec1-w15") },
-
-    pub fn dec(self: Stq) format.Decode {
-        return self.decode;
-    }
-};
+pub const Stq = qt.Stq;
 
 /// The seed the expert and DeepSeek-V4.1 trunk converters draw signs from (`quantize.signs`).
 pub const sign_seed: u64 = 0x5eed_e3c0_de00_0001;
@@ -626,7 +618,7 @@ pub const Rounding = struct {
                     .keep => continue,
                     .stq => try self.prepareStq(i, h),
                     .gptq => {
-                        if (factor == null) factor = try gptq.Factor.init(a, self.pool, h, in);
+                        if (factor == null) factor = try gptq.factorInit(a, self.pool, h, in);
                         self.w[i] = try a.alloc(f32, t.out * t.in);
                         try source.decodeBf16ToF32(t.source, self.w[i]);
                         self.out[i] = try gptq.quantizeRows(a, self.pool, self.w[i], t.out, t.in, &factor.?, t.grid);
@@ -688,7 +680,7 @@ pub const Rounding = struct {
             const r = &(self.out[i] orelse continue);
             const h_buf = grams.buffer(t.group) orelse return error.TrunkGramEmpty;
             t.rel_err = try metal_ops.relErr(grams.ctx, r.deq, self.w[i], t.out, t.in, h_buf, 0);
-            const words = try r.packed32(a, t.grid.bits);
+            const words = try gptq.roundedPacked32(r, a, t.grid.bits);
             errdefer a.free(words);
             const scales = try a.dupe(u16, r.scales);
             errdefer a.free(scales);

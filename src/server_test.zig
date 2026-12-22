@@ -7,6 +7,7 @@ const testing = std.testing;
 const mlx = @import("mlx.zig");
 const server = @import("server.zig");
 const server_state = @import("server_state.zig");
+const runtime_state = @import("runtime_state.zig");
 const downloads = @import("downloads.zig");
 const model_load = @import("model_load.zig");
 const registry = @import("arch/registry.zig");
@@ -255,7 +256,6 @@ const SharedServer = struct {
         server.serve(shared_io, shared_alloc, serve_params, stub.config, "127.0.0.1", 0, .{
             .embedded_client = startClientWait,
             .request_timeout_sec = 300,
-            .test_on_cooler = true,
             .test_skip_warm = true,
         }) catch |err| {
             serve_err = err;
@@ -343,32 +343,32 @@ const SharedServer = struct {
             .prefix_cache_mem_resolver = bills.prefixCacheMemForLoad,
             .prefix_cache_disk_resolver = bills.prefixCacheDiskForLoad,
             .expert_cache_fit_resolver = streaming_budget.expertCacheFitForLoad,
-            .ssm_checkpoint_stride = server_state.ssm_checkpoint_stride,
-            .ssm_checkpoint_max = server_state.ssm_checkpoint_max,
+            .ssm_checkpoint_stride = runtime_state.shared().ssm_checkpoint_stride,
+            .ssm_checkpoint_max = runtime_state.shared().ssm_checkpoint_max,
         };
 
         unwire_was = model_load.unwire_wait_max_ms;
         model_load.unwire_wait_max_ms = 0;
         errdefer model_load.unwire_wait_max_ms = unwire_was;
 
-        prev_gpu_warm_secs = scheduler_mod.control_plane.gpu_warm_secs;
-        scheduler_mod.control_plane.gpu_warm_secs = 0;
-        errdefer scheduler_mod.control_plane.gpu_warm_secs = prev_gpu_warm_secs;
+        prev_gpu_warm_secs = scheduler_mod.control_plane.shared().gpu_warm_secs;
+        scheduler_mod.control_plane.shared().gpu_warm_secs = 0;
+        errdefer scheduler_mod.control_plane.shared().gpu_warm_secs = prev_gpu_warm_secs;
 
-        const prev_max = server_state.max_concurrent;
-        const prev_flag = server_state.max_concurrent_flag;
+        const prev_max = runtime_state.shared().max_concurrent;
+        const prev_flag = runtime_state.shared().max_concurrent_flag;
         const prev_file = server_state.maxConcurrentFile();
-        server_state.max_concurrent = 4;
-        server_state.max_concurrent_flag = 4;
+        runtime_state.shared().max_concurrent = 4;
+        runtime_state.shared().max_concurrent_flag = 4;
         // Restore concurrency globals once boot+ready settle so subsequent non-server tests in test-server
         // (such as settings_api) do not observe a leaked launch flag while SharedServer sits idle.
         defer {
-            server_state.max_concurrent = prev_max;
-            server_state.max_concurrent_flag = prev_flag;
+            runtime_state.shared().max_concurrent = prev_max;
+            runtime_state.shared().max_concurrent_flag = prev_flag;
             server_state.setMaxConcurrentFile(prev_file);
         }
 
-        server_state.shutdown_requested.store(false, .release);
+        runtime_state.shared().shutdown_requested.store(false, .release);
         server.accept_spawned_with_hooks = false;
         ready_event.reset();
         stop_event.reset();
@@ -380,8 +380,8 @@ const SharedServer = struct {
             test_rest.held = .{};
             stop_event.set(shared_io);
             serve_thread.join();
-            server_state.shutdown_requested.store(false, .release);
-            instr.process = .{};
+            runtime_state.shared().shutdown_requested.store(false, .release);
+            instr.shared().process = .{};
         }
         ready_event.waitUncancelable(shared_io);
         if (serve_err) |e| return e;
@@ -411,7 +411,7 @@ const SharedServer = struct {
         var waited: usize = 0;
         while (waited < 5000) {
             var busy = server.activeConnections() != 0 or !mlx.engine.turnIdle();
-            if (!busy) if (server_state.global_scheduler) |sch| {
+            if (!busy) if (server_state.shared().global_scheduler) |sch| {
                 sch.queue_mu.lockUncancelable(sch.io);
                 busy = !sch.parked or sch.in_flight != 0 or sch.cleanup_head != null or sch.decoding.items.len != 0 or sch.prefilling.items.len != 0 or sch.pending.items.len != 0;
                 sch.queue_mu.unlock(sch.io);
@@ -429,19 +429,19 @@ const SharedServer = struct {
     }
 
     fn run(body: *const fn () anyerror!void, needs: Needs) !void {
-        const prev_max = server_state.max_concurrent;
-        const prev_flag = server_state.max_concurrent_flag;
+        const prev_max = runtime_state.shared().max_concurrent;
+        const prev_flag = runtime_state.shared().max_concurrent_flag;
         const prev_file = server_state.maxConcurrentFile();
-        server_state.max_concurrent = 4;
-        server_state.max_concurrent_flag = 4;
+        runtime_state.shared().max_concurrent = 4;
+        runtime_state.shared().max_concurrent_flag = 4;
         gpa = Poison.allocator();
         server_gpa = shared_alloc;
         scenario_limit_ms = if (needs.loads) load_limit_ms else if (needs.decodes) decode_limit_ms else read_limit_ms;
         failed = null;
         defer {
             drainQuiet();
-            server_state.max_concurrent = prev_max;
-            server_state.max_concurrent_flag = prev_flag;
+            runtime_state.shared().max_concurrent = prev_max;
+            runtime_state.shared().max_concurrent_flag = prev_flag;
             server_state.setMaxConcurrentFile(prev_file);
         }
         try body();
@@ -454,12 +454,12 @@ const SharedServer = struct {
         test_rest.held = .{};
         stop_event.set(shared_io);
         serve_thread.join();
-        server_state.shutdown_requested.store(false, .release);
-        instr.process = .{};
+        runtime_state.shared().shutdown_requested.store(false, .release);
+        instr.shared().process = .{};
         model_load.freeCpuState(shared_alloc, &stub);
         reg.deinit();
         model_load.unwire_wait_max_ms = unwire_was;
-        scheduler_mod.control_plane.gpu_warm_secs = prev_gpu_warm_secs;
+        scheduler_mod.control_plane.shared().gpu_warm_secs = prev_gpu_warm_secs;
         test_support.restoreEngine(was_enabled);
         _ = unsetenv("SUSHI_PREFIX_CACHE_DIR");
         if (old_home_len) |l| {
@@ -477,11 +477,11 @@ const SharedServer = struct {
             w.print(" {d} active HTTP connections left;", .{server.activeConnections()}) catch {};
             bad = true;
         }
-        if (server_state.shutdown_requested.load(.acquire)) {
+        if (runtime_state.shared().shutdown_requested.load(.acquire)) {
             w.writeAll(" server shutdown requested;") catch {};
             bad = true;
         }
-        if (server_state.global_scheduler) |sch| {
+        if (server_state.shared().global_scheduler) |sch| {
             sch.queue_mu.lockUncancelable(sch.io);
             const busy = sch.in_flight != 0 or sch.pending.items.len != 0 or sch.prefilling.items.len != 0 or sch.decoding.items.len != 0 or sch.cleanup_head != null;
             sch.queue_mu.unlock(sch.io);
@@ -669,8 +669,8 @@ fn withServer(tmp: *testing.TmpDir, ssd_budget_gb: ?u32, max_concurrent: u32, ne
             .prefix_cache_mem_resolver = bills.prefixCacheMemForLoad,
             .prefix_cache_disk_resolver = bills.prefixCacheDiskForLoad,
             .expert_cache_fit_resolver = streaming_budget.expertCacheFitForLoad,
-            .ssm_checkpoint_stride = server_state.ssm_checkpoint_stride,
-            .ssm_checkpoint_max = server_state.ssm_checkpoint_max,
+            .ssm_checkpoint_stride = runtime_state.shared().ssm_checkpoint_stride,
+            .ssm_checkpoint_max = runtime_state.shared().ssm_checkpoint_max,
         };
         gpa = client_a;
         server_gpa = a;
@@ -682,21 +682,20 @@ fn withServer(tmp: *testing.TmpDir, ssd_budget_gb: ?u32, max_concurrent: u32, ne
         model_load.unwire_wait_max_ms = 0;
         defer model_load.unwire_wait_max_ms = unwire_was;
         // As `--max-concurrent` sets it: the scheduler's rows and every model's count (`settings_resolve.resolveConcurrency`).
-        const prev_max = server_state.max_concurrent;
-        const prev_flag = server_state.max_concurrent_flag;
-        server_state.max_concurrent = max_concurrent;
-        server_state.max_concurrent_flag = max_concurrent;
+        const prev_max = runtime_state.shared().max_concurrent;
+        const prev_flag = runtime_state.shared().max_concurrent_flag;
+        runtime_state.shared().max_concurrent = max_concurrent;
+        runtime_state.shared().max_concurrent_flag = max_concurrent;
         defer {
-            server_state.max_concurrent = prev_max;
-            server_state.max_concurrent_flag = prev_flag;
+            runtime_state.shared().max_concurrent = prev_max;
+            runtime_state.shared().max_concurrent_flag = prev_flag;
         }
-        defer server_state.shutdown_requested.store(false, .release);
+        defer runtime_state.shared().shutdown_requested.store(false, .release);
         server.accept_spawned_with_hooks = false;
         server.serve(io, a, params, stub.config, "127.0.0.1", 0, .{
             .embedded_client = if (needs.listener) null else startClient,
             .on_ready = if (needs.listener) startClientOnReady else null,
             .request_timeout_sec = 300,
-            .test_on_cooler = true,
             .test_skip_warm = true,
         }) catch |err| {
             // The scenario's own error is the cause when it failed first: a shutdown it asked on the way out is what
@@ -1002,7 +1001,7 @@ fn unloadPending() bool {
 }
 
 fn tinyState() @import("model_registry.zig").LoadState {
-    const reg = server_state.global_registry.?;
+    const reg = server_state.shared().global_registry.?;
     reg.mutex.lockUncancelable(reg.io);
     defer reg.mutex.unlock(reg.io);
     return reg.entries.get("tiny").?.state;
@@ -1085,16 +1084,16 @@ fn readExact(fd: std.posix.fd_t, out: []u8) !void {
 fn setWiredFloor(floor: u64) !void {
     const total = @import("status.zig").getTotalMemBytes();
     const limit_mb: u64 = total >> 20;
-    bills_machine.wired_limit_mb_override.* = limit_mb;
-    server_state.wired_margin_flag_bytes = (limit_mb << 20) - floor;
+    bills_machine.wiredLimitMbOverride().* = limit_mb;
+    runtime_state.shared().wired_margin_flag_bytes = (limit_mb << 20) - floor;
     if (bills_machine.ceilingNow().floor() == floor) return;
     clearWiredFloor();
     return error.WiredFloorNotDeclared;
 }
 
 fn clearWiredFloor() void {
-    bills_machine.wired_limit_mb_override.* = null;
-    server_state.wired_margin_flag_bytes = null;
+    bills_machine.wiredLimitMbOverride().* = null;
+    runtime_state.shared().wired_margin_flag_bytes = null;
 }
 
 /// The body of an HTTP answer.
@@ -1156,13 +1155,13 @@ const PrefillHold = struct {
     }
     /// After a first request: serve installs the hook this one wraps.
     fn install() !void {
-        const sch = server_state.global_scheduler orelse return error.NoPrefillChunkHook;
+        const sch = server_state.shared().global_scheduler orelse return error.NoPrefillChunkHook;
         served = sch.services.admission.request_chunk orelse return error.NoPrefillChunkHook;
         sch.services.admission.request_chunk = &chunk;
     }
     fn uninstall() void {
         released.set(io);
-        if (server_state.global_scheduler) |sch| sch.services.admission.request_chunk = served;
+        if (server_state.shared().global_scheduler) |sch| sch.services.admission.request_chunk = served;
     }
     fn arm() void {
         held.store(false, .release);
@@ -1184,7 +1183,7 @@ const PrefillHold = struct {
 const SlotSeen = struct { id: u64, tokens: usize, ended: bool };
 
 fn onlySlot(comptime list: []const u8) ?SlotSeen {
-    const sch = server_state.global_scheduler.?;
+    const sch = server_state.shared().global_scheduler.?;
     sch.queue_mu.lockUncancelable(sch.io);
     defer sch.queue_mu.unlock(sch.io);
     const items = @field(sch, list).items;
@@ -1196,7 +1195,7 @@ fn onlySlot(comptime list: []const u8) ?SlotSeen {
 }
 
 fn dumpLists(tag: []const u8) void {
-    const sch = server_state.global_scheduler.?;
+    const sch = server_state.shared().global_scheduler.?;
     sch.queue_mu.lockUncancelable(sch.io);
     defer sch.queue_mu.unlock(sch.io);
     std.debug.print("{s}: pending {d} prefilling {d} decoding {d} in_flight {d} held {any}\n", .{ tag, sch.pending.items.len, sch.prefilling.items.len, sch.decoding.items.len, sch.in_flight, PrefillHold.isHeld() });
@@ -1383,7 +1382,7 @@ var decoding_want: usize = 0;
 
 /// `decoding_want` slots decode, each with a token published.
 fn allDecoding() bool {
-    const sch = server_state.global_scheduler.?;
+    const sch = server_state.shared().global_scheduler.?;
     sch.queue_mu.lockUncancelable(sch.io);
     defer sch.queue_mu.unlock(sch.io);
     if (sch.decoding.items.len != decoding_want) return false;
@@ -1396,7 +1395,7 @@ fn allDecoding() bool {
 }
 
 fn draining() bool {
-    const sch = server_state.global_scheduler.?;
+    const sch = server_state.shared().global_scheduler.?;
     sch.queue_mu.lockUncancelable(sch.io);
     defer sch.queue_mu.unlock(sch.io);
     return sch.draining;
@@ -1527,7 +1526,7 @@ const Flood = struct {
 };
 
 fn modelState(id: []const u8) @import("model_registry.zig").LoadState {
-    const reg = server_state.global_registry.?;
+    const reg = server_state.shared().global_registry.?;
     reg.mutex.lockUncancelable(reg.io);
     defer reg.mutex.unlock(reg.io);
     return reg.entries.get(id).?.state;
@@ -1543,7 +1542,7 @@ fn rawExchange(bytes: []const u8) ![]u8 {
 
 /// The tiny's config, as its ready registry entry holds it.
 fn tinyConfig() *const model_mod.ModelConfig {
-    const reg = server_state.global_registry.?;
+    const reg = server_state.shared().global_registry.?;
     reg.mutex.lockUncancelable(reg.io);
     defer reg.mutex.unlock(reg.io);
     return reg.entries.get("tiny").?.config.?;
@@ -1557,7 +1556,7 @@ fn decodingOne() bool {
 
 /// No admitted request is left unfreed.
 fn noLiveHold() bool {
-    return @import("slot_admission.zig").liveHold(server_state.global_scheduler.?).requests == 0;
+    return @import("slot_admission.zig").liveHold(server_state.shared().global_scheduler.?).requests == 0;
 }
 
 const running_body = blk: {
@@ -1653,7 +1652,7 @@ fn firstReplyEvent(body: []const u8) ?usize {
 
 /// The one slot the scheduler is prefilling, held by `PrefillHold`; null unless exactly one.
 fn heldSlot() ?*scheduler_mod.Slot {
-    const sch = server_state.global_scheduler.?;
+    const sch = server_state.shared().global_scheduler.?;
     sch.queue_mu.lockUncancelable(sch.io);
     defer sch.queue_mu.unlock(sch.io);
     if (sch.prefilling.items.len != 1) return null;
@@ -1662,7 +1661,7 @@ fn heldSlot() ?*scheduler_mod.Slot {
 
 /// The live `prompt_progress` of the one slot in a scheduler list, read under the queue lock: null unless exactly one.
 fn listProgress(comptime list: []const u8) ?SlotProgress {
-    const sch = server_state.global_scheduler.?;
+    const sch = server_state.shared().global_scheduler.?;
     sch.queue_mu.lockUncancelable(sch.io);
     defer sch.queue_mu.unlock(sch.io);
     const items = @field(sch, list).items;
@@ -1747,10 +1746,10 @@ test "server test client: a descriptor past the table of connections it tracks i
 
 test "server: gpu_warm_tick_ns caps gpuWarmParkNs while keeping the served default" {
     const policy = @import("sched_policy.zig");
-    try testing.expectEqual(policy.GPU_WARM_TICK_NS, scheduler_mod.control_plane.gpu_warm_tick_ns);
-    const was = scheduler_mod.control_plane.gpu_warm_tick_ns;
-    scheduler_mod.control_plane.gpu_warm_tick_ns = 10 * std.time.ns_per_ms;
-    defer scheduler_mod.control_plane.gpu_warm_tick_ns = was;
+    try testing.expectEqual(policy.GPU_WARM_TICK_NS, scheduler_mod.control_plane.shared().gpu_warm_tick_ns);
+    const was = scheduler_mod.control_plane.shared().gpu_warm_tick_ns;
+    scheduler_mod.control_plane.shared().gpu_warm_tick_ns = 10 * std.time.ns_per_ms;
+    defer scheduler_mod.control_plane.shared().gpu_warm_tick_ns = was;
     try testing.expectEqual(@as(?u64, 10 * std.time.ns_per_ms), scheduler_mod.effectiveGpuWarmParkNs(0, 60 * std.time.ns_per_s));
     try testing.expectEqual(@as(?u64, null), scheduler_mod.effectiveGpuWarmParkNs(null, 60 * std.time.ns_per_s));
 }
@@ -1776,16 +1775,16 @@ test "server: a Responses WebSocket turn refused before it runs ends in the erro
             const fd = try wsConnect();
             defer _ = std.c.close(fd);
             defer clearWiredFloor();
-            const tiny_ledger = if (server_state.global_registry) |r| (if (r.entries.get("tiny")) |e| (if (e.config) |c| c.static_ledger else null) else null) else null;
+            const tiny_ledger = if (server_state.shared().global_registry) |r| (if (r.entries.get("tiny")) |e| (if (e.config) |c| c.static_ledger else null) else null) else null;
             const ledger_budget_was = if (tiny_ledger) |l| l.budget() else 0;
             defer if (tiny_ledger) |l| l.setBudget(ledger_budget_was);
-            const ctx_was = server_state.server_config.max_context_size;
-            defer server_state.server_config.max_context_size = ctx_was;
+            const ctx_was = runtime_state.shared().server_config.max_context_size;
+            defer runtime_state.shared().server_config.max_context_size = ctx_was;
             for (cases) |c| {
                 if (std.mem.eql(u8, c.name, "memory admission")) {
                     if (tiny_ledger) |l| l.setBudget(0) else try setWiredFloor(1 << 20);
                 }
-                server_state.server_config.max_context_size = if (std.mem.eql(u8, c.name, "context overflow")) 64 else ctx_was;
+                runtime_state.shared().server_config.max_context_size = if (std.mem.eql(u8, c.name, "context overflow")) 64 else ctx_was;
                 try wsSend(fd, c.frame);
                 const frame = try wsReadFrame(fd);
                 defer gpa.free(frame);
@@ -2920,7 +2919,7 @@ test "server: a reply whose turn ends inside its thought is continued once after
         const continued = "\"finish_details\":{\"type\":\"continued_after_thought\"";
         /// The reply to `body` whose turn the seam ends inside its thought after `n` tokens.
         fn endedInThought(n: u32, path: []const u8, body: []const u8) ![]u8 {
-            const sch = server_state.global_scheduler.?;
+            const sch = server_state.shared().global_scheduler.?;
             defer sch.setEndTurnForTest(null);
             sch.setEndTurnForTest(.{ .cache_key = std.hash.Wyhash.hash(1, "thought-seam"), .after = n });
             const resp = try request("POST", path, body);
@@ -3004,7 +3003,7 @@ test "server: a reply continued after its thought is one request in the counters
             const base_success: u64 = @intCast(bsp.value.object.get("counters").?.object.get("requests_success_total").?.integer);
             const base_rows: usize = if (bsp.value.object.get("requests")) |r| r.array.items.len else 0;
 
-            const sch = server_state.global_scheduler.?;
+            const sch = server_state.shared().global_scheduler.?;
             sch.setEndTurnForTest(.{ .cache_key = std.hash.Wyhash.hash(1, "thought-seam"), .after = 2 });
             defer sch.setEndTurnForTest(null);
             const resp = try request("POST", "/v1/chat/completions", "{\"prompt_cache_key\":\"thought-seam\",\"model\":\"tiny\",\"max_tokens\":8,\"temperature\":0,\"enable_thinking\":true,\"messages\":" ++ user ++ "}");
@@ -3183,7 +3182,7 @@ test "server: a request that fits once the running one finishes waits for it and
             var joined = false;
             defer if (!joined) runner.join();
             if (!within(60_000, decodingWithTokens)) return error.NeverDecoded;
-            const sch = server_state.global_scheduler.?;
+            const sch = server_state.shared().global_scheduler.?;
             const cfg = tinyConfig();
             // What the running request holds and gives back when it ends.
             const held = sch.resident_live_kv_bytes.load(.monotonic);
@@ -3403,7 +3402,7 @@ test "server: /v1/messages reads a system message inside messages into the promp
 test "server: GET /v1/models/load-preview previews co-residence, unload, pinned refusal, and batch list without mutating state" {
     try eachArch(4, .{ .shared = true }, struct {
         fn run() !void {
-            const reg = server_state.global_registry orelse return error.NoRegistry;
+            const reg = server_state.shared().global_registry orelse return error.NoRegistry;
             // SharedServer starts with `tiny` loaded and `tiny2` unloaded.
 
             // 1. Unknown model id -> 404.
@@ -3571,13 +3570,13 @@ test "server: a shutdown with the submit queue full ends the request waiting for
     try eachArch(1, .{}, struct {
         var next_id: u64 = 0;
         fn queueFull() bool {
-            const sch = server_state.global_scheduler.?;
+            const sch = server_state.shared().global_scheduler.?;
             sch.queue_mu.lockUncancelable(sch.io);
             defer sch.queue_mu.unlock(sch.io);
             return sch.in_flight == sch.queue_cap;
         }
         fn submitted() bool {
-            const sch = server_state.global_scheduler.?;
+            const sch = server_state.shared().global_scheduler.?;
             sch.queue_mu.lockUncancelable(sch.io);
             defer sch.queue_mu.unlock(sch.io);
             return sch.submitted_for_test == next_id;
@@ -3586,7 +3585,7 @@ test "server: a shutdown with the submit queue full ends the request waiting for
             var b: [512]u8 = undefined;
             // The model loads first, so every request below reaches submit.
             gpa.free(try request("POST", "/v1/completions", try completionBody(&b, "hi", 2, false)));
-            const sch = server_state.global_scheduler.?;
+            const sch = server_state.shared().global_scheduler.?;
             // An id is taken as a request is read: the submits are counted apart, from the same start.
             const first_id = sch.req_seq.load(.monotonic);
             next_id = sch.submitted_for_test;
@@ -3694,7 +3693,7 @@ test "server: a shutdown during an unload's drain ends the unload and the reques
             return true;
         }
         fn behindWaiting() bool {
-            const reg = server_state.global_registry.?;
+            const reg = server_state.shared().global_registry.?;
             return reg.state_waiters.load(.acquire) >= 2 or asked[1].done.load(.acquire) or asked[2].done.load(.acquire);
         }
         fn run() !void {
@@ -3735,21 +3734,21 @@ test "server: a shutdown during an unload's drain ends the unload and the reques
 }
 
 test "server: a load that fails after evicting the model in use leaves no view of the evicted model, so its retry serves" {
-    const ram_was = server_state.prefix_cache_mem_flag;
-    defer server_state.prefix_cache_mem_flag = ram_was;
+    const ram_was = runtime_state.shared().prefix_cache_mem_flag;
+    defer runtime_state.shared().prefix_cache_mem_flag = ram_was;
     const Scenario = struct {
         var failed_loads: u32 = 0;
     };
-    server_state.prefix_cache_mem_flag = .{ .enabled = true, .bytes = server_state.PREFIX_CACHE_MEM_DEFAULT, .source = .flag };
+    runtime_state.shared().prefix_cache_mem_flag = .{ .enabled = true, .bytes = server_state.PREFIX_CACHE_MEM_DEFAULT, .source = .flag };
     try eachArch(4, .{ .tiny2 = true, .max_resident = 1 }, struct {
         var revise_before: u64 = 0;
         fn revisedAfterLoad() bool {
-            return server_state.global_scheduler.?.budget_revise_gen.load(.acquire) > revise_before;
+            return server_state.shared().global_scheduler.?.budget_revise_gen.load(.acquire) > revise_before;
         }
         fn run() !void {
             var b: [512]u8 = undefined;
             gpa.free(try request("POST", "/v1/completions", try completionBody(&b, "the river runs to the sea and on and on", 8, false)));
-            const sch = server_state.global_scheduler.?;
+            const sch = server_state.shared().global_scheduler.?;
             revise_before = sch.budget_revise_gen.load(.acquire);
             // The load of tiny2 evicts tiny, then fails at its first pool buffer.
             mlx.engine.fault.arm(1);
@@ -3762,7 +3761,7 @@ test "server: a load that fails after evicting the model in use leaves no view o
             // below fails the test when every arch absorbs it.
             if (std.mem.startsWith(u8, failed_load, "HTTP/1.1 200")) return;
             Scenario.failed_loads += 1;
-            const reg = server_state.global_registry.?;
+            const reg = server_state.shared().global_registry.?;
             reg.mutex.lockUncancelable(reg.io);
             const tiny = reg.entries.get("tiny").?;
             const evicted = tiny.state == .unloaded;
@@ -3782,9 +3781,9 @@ test "server: a load that fails after evicting the model in use leaves no view o
 }
 
 test "server: a model loaded beside the current one with no hot cache of its own leaves no view of the other's cache, which then unloads" {
-    const ram_was = server_state.prefix_cache_mem_flag;
-    defer server_state.prefix_cache_mem_flag = ram_was;
-    server_state.prefix_cache_mem_flag = .{ .enabled = false, .bytes = 0, .source = .flag };
+    const ram_was = runtime_state.shared().prefix_cache_mem_flag;
+    defer runtime_state.shared().prefix_cache_mem_flag = ram_was;
+    runtime_state.shared().prefix_cache_mem_flag = .{ .enabled = false, .bytes = 0, .source = .flag };
     const Scenario = struct {
         var seen: u32 = 0;
     };
@@ -3792,8 +3791,8 @@ test "server: a model loaded beside the current one with no hot cache of its own
         fn run() !void {
             var b: [512]u8 = undefined;
             gpa.free(try request("POST", "/v1/completions", try completionBody(&b, "the river runs to the sea and on and on", 8, false)));
-            const sch = server_state.global_scheduler.?;
-            const reg = server_state.global_registry.?;
+            const sch = server_state.shared().global_scheduler.?;
+            const reg = server_state.shared().global_registry.?;
             const tiny = reg.entries.get("tiny").?;
             const tiny2 = reg.entries.get("tiny2").?;
             // With RAM retention off a hot cache is an SSD tier's; an arch whose tiny keeps none has no view to leave.
@@ -3827,9 +3826,9 @@ test "server: a model loaded beside the current one with no hot cache of its own
 test "server: a request for the model that is not current is credited only with its own model's hot cache" {
     // Of the served archs only Qwen's admission evicts its hot cache: a build without it has nothing to check.
     try @import("test_note.zig").needArchs(&.{"qwen4"});
-    const ram_was = server_state.prefix_cache_mem_flag;
-    defer server_state.prefix_cache_mem_flag = ram_was;
-    server_state.prefix_cache_mem_flag = .{ .enabled = true, .bytes = server_state.PREFIX_CACHE_MEM_DEFAULT, .source = .flag };
+    const ram_was = runtime_state.shared().prefix_cache_mem_flag;
+    defer runtime_state.shared().prefix_cache_mem_flag = ram_was;
+    runtime_state.shared().prefix_cache_mem_flag = .{ .enabled = true, .bytes = server_state.PREFIX_CACHE_MEM_DEFAULT, .source = .flag };
     const Scenario = struct {
         var seen: u32 = 0;
     };
@@ -3842,7 +3841,7 @@ test "server: a request for the model that is not current is credited only with 
             try w.writeAll("\",\"max_tokens\":1,\"temperature\":0}");
             gpa.free(try request("POST", "/v1/completions", "{\"model\":\"tiny\",\"prompt\":\"hi\",\"max_tokens\":1}"));
             gpa.free(try request("POST", "/v1/completions", w.buffered()));
-            const reg = server_state.global_registry.?;
+            const reg = server_state.shared().global_registry.?;
             const tiny = reg.entries.get("tiny").?;
             const tiny2 = reg.entries.get("tiny2").?;
             const cfg = tiny.config orelse return error.NoConfig;
@@ -3875,15 +3874,15 @@ test "server: a request for the model that is not current is credited only with 
 }
 
 test "server: a load that fails after a setting saved during it answers its own failure's name, and the next request loads" {
-    const ram_was = server_state.prefix_cache_mem_flag;
-    defer server_state.prefix_cache_mem_flag = ram_was;
-    server_state.prefix_cache_mem_flag = .{ .enabled = true, .bytes = server_state.PREFIX_CACHE_MEM_DEFAULT, .source = .flag };
+    const ram_was = runtime_state.shared().prefix_cache_mem_flag;
+    defer runtime_state.shared().prefix_cache_mem_flag = ram_was;
+    runtime_state.shared().prefix_cache_mem_flag = .{ .enabled = true, .bytes = server_state.PREFIX_CACHE_MEM_DEFAULT, .source = .flag };
     const Scenario = struct {
         var failed: u32 = 0;
     };
     try eachArch(4, .{ .cold = true }, struct {
         fn run() !void {
-            const sch = server_state.global_scheduler.?;
+            const sch = server_state.shared().global_scheduler.?;
             LoadBodyHold.fail_after = true;
             defer LoadBodyHold.fail_after = false;
             LoadBodyHold.arm();
@@ -3929,9 +3928,9 @@ test "server: a load that fails after a setting saved during it answers its own 
 }
 
 test "server: a cold load asked while another model's load runs keeps --max-resident-models" {
-    const ram_was = server_state.prefix_cache_mem_flag;
-    defer server_state.prefix_cache_mem_flag = ram_was;
-    server_state.prefix_cache_mem_flag = .{ .enabled = true, .bytes = server_state.PREFIX_CACHE_MEM_DEFAULT, .source = .flag };
+    const ram_was = runtime_state.shared().prefix_cache_mem_flag;
+    defer runtime_state.shared().prefix_cache_mem_flag = ram_was;
+    runtime_state.shared().prefix_cache_mem_flag = .{ .enabled = true, .bytes = server_state.PREFIX_CACHE_MEM_DEFAULT, .source = .flag };
     const Scenario = struct {
         var held: u32 = 0;
     };
@@ -3939,8 +3938,8 @@ test "server: a cold load asked while another model's load runs keeps --max-resi
         fn run() !void {
             var b: [512]u8 = undefined;
             gpa.free(try request("POST", "/v1/completions", try completionBody(&b, "hi", 2, false)));
-            const sch = server_state.global_scheduler.?;
-            const reg = server_state.global_registry.?;
+            const sch = server_state.shared().global_scheduler.?;
+            const reg = server_state.shared().global_registry.?;
             LoadBodyHold.arm();
             defer LoadBodyHold.release();
             LoadBodyHold.served = sch.prefix_cache_mem_resolver;
@@ -3965,7 +3964,7 @@ test "server: a cold load asked while another model's load runs keeps --max-resi
             defer gpa.free(first.out);
             const reached = within(5000, struct {
                 fn check() bool {
-                    return server_state.global_registry.?.state_waiters.load(.acquire) >= 1 or tinyState() != .unloaded;
+                    return server_state.shared().global_registry.?.state_waiters.load(.acquire) >= 1 or tinyState() != .unloaded;
                 }
             }.check);
             LoadBodyHold.release();
@@ -4164,7 +4163,7 @@ test "server: every route, load-model, and corrupt-file request asked after the 
     try eachArch(4, .{ .tiny2 = true, .one_arch = true }, struct {
         fn run() !void {
             gpa.free(try request("POST", "/v1/completions", "{\"model\":\"tiny\",\"prompt\":\"hi\",\"max_tokens\":2}"));
-            const reg = server_state.global_registry.?;
+            const reg = server_state.shared().global_registry.?;
             const path = reg.entries.get("tiny2").?.path;
             var dir = try std.Io.Dir.cwd().openDir(io, path, .{});
             defer dir.close(io);
@@ -4310,9 +4309,9 @@ test "server: a second serve in one process takes downloads, as the first did: i
 
 test "server: the loaded model stays on the GPU before its first request" {
     const metal = @import("metal.zig");
-    const tick_was = scheduler_mod.control_plane.gpu_warm_tick_ns;
-    scheduler_mod.control_plane.gpu_warm_tick_ns = 2 * std.time.ns_per_ms;
-    defer scheduler_mod.control_plane.gpu_warm_tick_ns = tick_was;
+    const tick_was = scheduler_mod.control_plane.shared().gpu_warm_tick_ns;
+    scheduler_mod.control_plane.shared().gpu_warm_tick_ns = 2 * std.time.ns_per_ms;
+    defer scheduler_mod.control_plane.shared().gpu_warm_tick_ns = tick_was;
     const before = metal.touchesCount();
     try eachArch(1, .{}, struct {
         var arch_before: u64 = 0;
@@ -4456,9 +4455,9 @@ pub fn serveSplitForTest(head: []const u8, rest: []const u8) ![]u8 {
 /// `serveSplitForTest` with `reg` as the server's registry; null serves a server that has none yet.
 fn serveWithRegistryForTest(reg: ?*ModelRegistry, head: []const u8, rest: []const u8) ![]u8 {
     const a = std.testing.allocator;
-    const prev_registry = server_state.global_registry;
-    defer server_state.global_registry = prev_registry;
-    server_state.global_registry = reg;
+    const prev_registry = server_state.shared().global_registry;
+    defer server_state.shared().global_registry = prev_registry;
+    server_state.shared().global_registry = reg;
 
     var sv: [2]std.posix.fd_t = undefined;
     if (std.c.socketpair(1, 1, 0, &sv) != 0) return error.SocketPairFailed; // AF_UNIX, SOCK_STREAM
@@ -4501,8 +4500,8 @@ fn serveWithRegistryForTest(reg: ?*ModelRegistry, head: []const u8, rest: []cons
 
 test "request size limit: content-length and chunked bodies use the current limit" {
     const t = std.testing;
-    const previous = server_state.max_request_bytes.swap(256, .monotonic);
-    defer server_state.max_request_bytes.store(previous, .monotonic);
+    const previous = server_state.shared().max_request_bytes.swap(256, .monotonic);
+    defer server_state.shared().max_request_bytes.store(previous, .monotonic);
     const body: [256]u8 = @splat(' ');
     for ([_]bool{ false, true }) |chunked| {
         const raw_req = if (chunked)
@@ -4511,12 +4510,12 @@ test "request size limit: content-length and chunked bodies use the current limi
             try std.fmt.allocPrint(t.allocator, "GET /health HTTP/1.1\r\nContent-Length: 256\r\n\r\n{s}", .{body});
         defer t.allocator.free(raw_req);
         const size = std.mem.indexOf(u8, raw_req, "\r\n\r\n").? + 4 + body.len;
-        server_state.max_request_bytes.store(size - 1, .monotonic);
+        server_state.shared().max_request_bytes.store(size - 1, .monotonic);
         const rejected = try serveOneForTest(raw_req);
         defer t.allocator.free(rejected);
         try t.expect(std.mem.startsWith(u8, rejected, "HTTP/1.1 413 "));
         try t.expect(std.mem.indexOf(u8, rejected, "limit (server.max_request_mb)") != null);
-        server_state.max_request_bytes.store(size, .monotonic);
+        server_state.shared().max_request_bytes.store(size, .monotonic);
         const accepted = try serveOneForTest(raw_req);
         defer t.allocator.free(accepted);
         try t.expect(std.mem.startsWith(u8, accepted, "HTTP/1.1 200 "));
@@ -4587,8 +4586,8 @@ test "dashboard page: --api-key leaves the page open and keeps the metrics feed 
 
 test "metrics enable: any other method is a 405 and leaves metrics off" {
     const t = std.testing;
-    instr.process = .{};
-    defer instr.process = .{};
+    instr.shared().process = .{};
+    defer instr.shared().process = .{};
     for ([_][]const u8{ "GET", "PUT", "DELETE" }) |method| {
         const raw_req = try std.fmt.allocPrint(t.allocator, "{s} /metrics/enable HTTP/1.1\r\n\r\n", .{method});
         defer t.allocator.free(raw_req);
@@ -4601,8 +4600,8 @@ test "metrics enable: any other method is a 405 and leaves metrics off" {
 
 test "metrics enable: --api-key binds the route, and a foreign Origin is refused before it acts" {
     const t = std.testing;
-    instr.process = .{};
-    defer instr.process = .{};
+    instr.shared().process = .{};
+    defer instr.shared().process = .{};
     const prev_key = server_state.g_api_key;
     const prev_strict = server_state.g_api_key_strict;
     const old_host = server_state.listen_host;
@@ -4749,7 +4748,7 @@ test "self-update: /v1/update refuses by name over the wire and never shuts the 
     defer t.allocator.free(keyless);
     try t.expect(std.mem.startsWith(u8, keyless, "HTTP/1.1 401 "));
     try t.expect(!update_mod.relaunch_requested.load(.acquire));
-    try t.expect(!server_state.shutdown_requested.load(.acquire));
+    try t.expect(!runtime_state.shared().shutdown_requested.load(.acquire));
 }
 
 test "cross-origin policy: the routes answer 403 over the wire before any model resolves" {
@@ -4917,8 +4916,8 @@ fn anthropicEnvelope(response: []const u8) bool {
 
 test "an error on an Anthropic route takes Anthropic's envelope, sent by the request reader or before any registry" {
     const t = std.testing;
-    const previous = server_state.max_request_bytes.swap(4096, .monotonic);
-    defer server_state.max_request_bytes.store(previous, .monotonic);
+    const previous = server_state.shared().max_request_bytes.swap(4096, .monotonic);
+    defer server_state.shared().max_request_bytes.store(previous, .monotonic);
     var bad: usize = 0;
     for ([_][2][]const u8{
         .{ "413 oversize", "POST /v1/messages HTTP/1.1\r\nContent-Length: 999999\r\n\r\n{" },
@@ -4994,9 +4993,9 @@ test "the 401 takes the error envelope every other error takes, and a HEAD's 401
 
 test "the metrics feed's refusal carries the error envelope the page reads error.message from" {
     const t = std.testing;
-    const was = instr.process;
-    defer instr.process = was;
-    instr.process = .{};
+    const was = instr.shared().process;
+    defer instr.shared().process = was;
+    instr.shared().process = .{};
     const response = try serveOneForTest("GET /metrics.json HTTP/1.1\r\n\r\n");
     defer t.allocator.free(response);
     try t.expect(std.mem.startsWith(u8, response, "HTTP/1.1 503 "));
@@ -5029,8 +5028,8 @@ test "serve: a request line the router cannot split, or one after a leading CRLF
 
 test "metrics off: /metrics answers its 503 in plain text for a scraper, /metrics.json in the error envelope" {
     const t = std.testing;
-    instr.process = .{};
-    defer instr.process = .{};
+    instr.shared().process = .{};
+    defer instr.shared().process = .{};
     const text = try serveOneForTest("GET /metrics HTTP/1.1\r\n\r\n");
     defer t.allocator.free(text);
     try t.expect(std.mem.startsWith(u8, text, "HTTP/1.1 503 Service Unavailable\r\n"));
@@ -5047,8 +5046,8 @@ test "metrics off: /metrics answers its 503 in plain text for a scraper, /metric
 
 test "metrics enable: POST /metrics/enable turns the feeds on, idempotently" {
     const t = std.testing;
-    instr.process = .{};
-    defer instr.process = .{};
+    instr.shared().process = .{};
+    defer instr.shared().process = .{};
     for ([_][]const u8{ "/metrics", "/metrics.json" }) |path| {
         const raw_req = try std.fmt.allocPrint(t.allocator, "GET {s} HTTP/1.1\r\n\r\n", .{path});
         defer t.allocator.free(raw_req);
@@ -5082,9 +5081,9 @@ test "metrics enable: POST /metrics/enable turns the feeds on, idempotently" {
 test "an unknown endpoint is a 404 that never reaches model resolution" {
     const t = std.testing;
     var sch = scheduler_mod.Scheduler.initForTest(std.testing.io, std.testing.allocator);
-    const prev_sch = server_state.global_scheduler;
-    defer server_state.global_scheduler = prev_sch;
-    server_state.global_scheduler = &sch;
+    const prev_sch = server_state.shared().global_scheduler;
+    defer server_state.shared().global_scheduler = prev_sch;
+    server_state.shared().global_scheduler = &sch;
     const response = try serveOneForTest("POST /v1/load HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: 13\r\n\r\n{\"model\":\"m\"}");
     defer t.allocator.free(response);
     try t.expect(std.mem.startsWith(u8, response, "HTTP/1.1 404 Not Found\r\n"));
@@ -5094,9 +5093,9 @@ test "an unknown endpoint is a 404 that never reaches model resolution" {
 test "top-level model routing: rejects duplicate keys with 400 and decodes escaped keys/values across all API surfaces" {
     const t = std.testing;
     var sch = scheduler_mod.Scheduler.initForTest(std.testing.io, std.testing.allocator);
-    const prev_sch = server_state.global_scheduler;
-    defer server_state.global_scheduler = prev_sch;
-    server_state.global_scheduler = &sch;
+    const prev_sch = server_state.shared().global_scheduler;
+    defer server_state.shared().global_scheduler = prev_sch;
+    server_state.shared().global_scheduler = &sch;
 
     const DupCase = struct { path: []const u8, body: []const u8, anthropic: bool };
     for ([_]DupCase{
@@ -5151,9 +5150,9 @@ test "top-level model routing: rejects duplicate keys with 400 and decodes escap
     _ = try reg.registerStub("DeepSeek-V4.1-Flash-1017-Sushi-STQ-2.7bpw", "/m/DeepSeek-V4.1-Flash-1017-Sushi-STQ-2.7bpw", 1);
     _ = try reg.registerStub("Qwen4-35B-A3B-Sushi-STQ-4bpw", "/m/Qwen4-35B-A3B-Sushi-STQ-4bpw", 1);
     try reg.setDefault("DeepSeek-V4.1-Flash-1017-Sushi-STQ-2.7bpw");
-    const prev_reg = server_state.global_registry;
-    defer server_state.global_registry = prev_reg;
-    server_state.global_registry = reg;
+    const prev_reg = server_state.shared().global_registry;
+    defer server_state.shared().global_registry = prev_reg;
+    server_state.shared().global_registry = reg;
 
     const UnknownCase = struct { method: []const u8, path: []const u8, body: []const u8, shape: enum { openai, anthropic, gemini } };
     for ([_]UnknownCase{
@@ -5327,8 +5326,8 @@ test "H-06: /v1/responses/{id} and /v1/responses/compact refuse foreign origins 
 
 test "H-06: early readRequestWithin and pre-registry errors omit wildcard CORS on restricted routes" {
     const t = std.testing;
-    const prev_cap = server_state.max_request_bytes.swap(4096, .monotonic);
-    defer server_state.max_request_bytes.store(prev_cap, .monotonic);
+    const prev_cap = server_state.shared().max_request_bytes.swap(4096, .monotonic);
+    defer server_state.shared().max_request_bytes.store(prev_cap, .monotonic);
 
     // Early 413 inside readRequestWithin on CORS-restricted routes must omit wildcard CORS.
     for ([_][]const u8{
@@ -5401,17 +5400,17 @@ test "M-48: unauthenticated requests with large Content-Length or chunked bodies
     const t = std.testing;
     const prev_key = server_state.g_api_key;
     const prev_strict = server_state.g_api_key_strict;
-    const prev_registry = server_state.global_registry;
+    const prev_registry = server_state.shared().global_registry;
     defer {
         server_state.g_api_key = prev_key;
         server_state.g_api_key_strict = prev_strict;
-        server_state.global_registry = prev_registry;
+        server_state.shared().global_registry = prev_registry;
     }
 
     const reg = try ModelRegistry.init(t.allocator, t.io, null, 1, 0, null);
     defer reg.deinit();
     reg.settings_path = "/nonexistent/sushi-test/model-settings.json";
-    server_state.global_registry = reg;
+    server_state.shared().global_registry = reg;
     server_state.g_api_key = "s3cret";
 
     const Helper = struct {
@@ -5610,18 +5609,18 @@ test "M-48: unauthenticated requests with large Content-Length or chunked bodies
 }
 
 test "server: per-model prefix_cache_disk_gb and prefix_cache_mem_gb isolate co-loaded models and scope live SSD resizes" {
-    const disk_flag_was = server_state.prefix_cache_disk_flag;
-    const mem_flag_was = server_state.prefix_cache_mem_flag;
+    const disk_flag_was = runtime_state.shared().prefix_cache_disk_flag;
+    const mem_flag_was = runtime_state.shared().prefix_cache_mem_flag;
     const srv_disk_was = server_state.serverDiskCacheGb();
     const srv_mem_was = server_state.serverRamCacheTenths();
     defer {
-        server_state.prefix_cache_disk_flag = disk_flag_was;
-        server_state.prefix_cache_mem_flag = mem_flag_was;
+        runtime_state.shared().prefix_cache_disk_flag = disk_flag_was;
+        runtime_state.shared().prefix_cache_mem_flag = mem_flag_was;
         server_state.setServerDiskCacheGb(srv_disk_was);
         server_state.setServerRamCacheTenths(srv_mem_was);
     }
-    server_state.prefix_cache_disk_flag = null;
-    server_state.prefix_cache_mem_flag = null;
+    runtime_state.shared().prefix_cache_disk_flag = null;
+    runtime_state.shared().prefix_cache_mem_flag = null;
     server_state.setServerDiskCacheGb(null);
     server_state.setServerRamCacheTenths(null);
 
@@ -5677,7 +5676,7 @@ test "server: per-model prefix_cache_disk_gb and prefix_cache_mem_gb isolate co-
                 const srv_edit = try request("POST", "/v1/settings", "{\"server\":{\"prefix_cache_disk_gb\":25}}");
                 defer gpa.free(srv_edit);
                 try testing.expect(std.mem.startsWith(u8, srv_edit, "HTTP/1.1 200"));
-                const reg = server_state.global_registry.?;
+                const reg = server_state.shared().global_registry.?;
                 const tiny2 = reg.entries.get("tiny2").?;
                 try testing.expectEqual(@as(u64, 10) << 30, tiny2.prefix_cache.?.disk.?.operator_cap);
 
@@ -5745,18 +5744,18 @@ test "L-35: Web UI HTML responses emit X-Frame-Options: DENY and CSP frame-ances
 }
 
 test "server: clearing per-model prefix_cache_disk_gb defers under default auto and live-resizes under explicit server cap" {
-    const disk_flag_was = server_state.prefix_cache_disk_flag;
-    const mem_flag_was = server_state.prefix_cache_mem_flag;
+    const disk_flag_was = runtime_state.shared().prefix_cache_disk_flag;
+    const mem_flag_was = runtime_state.shared().prefix_cache_mem_flag;
     const srv_disk_was = server_state.serverDiskCacheGb();
     const srv_mem_was = server_state.serverRamCacheTenths();
     defer {
-        server_state.prefix_cache_disk_flag = disk_flag_was;
-        server_state.prefix_cache_mem_flag = mem_flag_was;
+        runtime_state.shared().prefix_cache_disk_flag = disk_flag_was;
+        runtime_state.shared().prefix_cache_mem_flag = mem_flag_was;
         server_state.setServerDiskCacheGb(srv_disk_was);
         server_state.setServerRamCacheTenths(srv_mem_was);
     }
-    server_state.prefix_cache_disk_flag = null;
-    server_state.prefix_cache_mem_flag = null;
+    runtime_state.shared().prefix_cache_disk_flag = null;
+    runtime_state.shared().prefix_cache_mem_flag = null;
     server_state.setServerDiskCacheGb(null);
     server_state.setServerRamCacheTenths(null);
 
@@ -5778,7 +5777,7 @@ test "server: clearing per-model prefix_cache_disk_gb defers under default auto 
             defer gpa.free(r1);
             try testing.expect(std.mem.startsWith(u8, r1, "HTTP/1.1 200"));
 
-            const reg = server_state.global_registry.?;
+            const reg = server_state.shared().global_registry.?;
             const tiny = reg.entries.get("tiny").?;
             if (tiny.prefix_cache == null) return error.MissingPrefixCache;
             if (tiny.prefix_cache.?.disk == null) return error.MissingDiskTier;
@@ -5823,18 +5822,18 @@ test "server: clearing per-model prefix_cache_disk_gb defers under default auto 
 }
 
 test "server: declined SSD tier re-arms on per-model prefix_cache_disk_gb edit and clears decline on 0" {
-    const disk_flag_was = server_state.prefix_cache_disk_flag;
-    const mem_flag_was = server_state.prefix_cache_mem_flag;
+    const disk_flag_was = runtime_state.shared().prefix_cache_disk_flag;
+    const mem_flag_was = runtime_state.shared().prefix_cache_mem_flag;
     const srv_disk_was = server_state.serverDiskCacheGb();
     const srv_mem_was = server_state.serverRamCacheTenths();
     defer {
-        server_state.prefix_cache_disk_flag = disk_flag_was;
-        server_state.prefix_cache_mem_flag = mem_flag_was;
+        runtime_state.shared().prefix_cache_disk_flag = disk_flag_was;
+        runtime_state.shared().prefix_cache_mem_flag = mem_flag_was;
         server_state.setServerDiskCacheGb(srv_disk_was);
         server_state.setServerRamCacheTenths(srv_mem_was);
     }
-    server_state.prefix_cache_disk_flag = null;
-    server_state.prefix_cache_mem_flag = null;
+    runtime_state.shared().prefix_cache_disk_flag = null;
+    runtime_state.shared().prefix_cache_mem_flag = null;
     server_state.setServerDiskCacheGb(null);
     server_state.setServerRamCacheTenths(null);
 
@@ -5859,7 +5858,7 @@ test "server: declined SSD tier re-arms on per-model prefix_cache_disk_gb edit a
             defer gpa.free(r1);
             try testing.expect(std.mem.startsWith(u8, r1, "HTTP/1.1 200"));
 
-            const reg = server_state.global_registry.?;
+            const reg = server_state.shared().global_registry.?;
             const tiny = reg.entries.get("tiny").?;
             try testing.expectEqual(@as(u64, 0), tiny.disk_stats.snapshot().namespace);
 
@@ -5909,9 +5908,9 @@ test "server: declined SSD tier re-arms on per-model prefix_cache_disk_gb edit a
 test "gemini_api: server route dispatch returns Gemini error envelopes for 401, 404, 405, and 400" {
     const t = std.testing;
     var sch = scheduler_mod.Scheduler.initForTest(std.testing.io, std.testing.allocator);
-    const prev_sch = server_state.global_scheduler;
-    defer server_state.global_scheduler = prev_sch;
-    server_state.global_scheduler = &sch;
+    const prev_sch = server_state.shared().global_scheduler;
+    defer server_state.shared().global_scheduler = prev_sch;
+    server_state.shared().global_scheduler = &sch;
 
     // 404 on unknown :action (with slash model ID) before any model load.
     {
@@ -6124,9 +6123,9 @@ test "L-101: oversized ?model= (>512 bytes) returns HTTP 400 on /props and /v1/m
         sch.prefilling.deinit(a);
         sch.decoding.deinit(a);
     }
-    const prev_sch = server_state.global_scheduler;
-    server_state.global_scheduler = &sch;
-    defer server_state.global_scheduler = prev_sch;
+    const prev_sch = server_state.shared().global_scheduler;
+    server_state.shared().global_scheduler = &sch;
+    defer server_state.shared().global_scheduler = prev_sch;
 
     var long_id: [513]u8 = undefined;
     @memset(&long_id, 'm');
@@ -6157,7 +6156,7 @@ fn connectTcp() !std.posix.fd_t {
 test "M-34: AF_INET TCP half-close (shutdown SHUT_WR) completes SSE & JSON across all 5 APIs, while close/RST cancels and suppresses 200 OK" {
     try eachArch(4, .{ .shared = true, .one_arch = true }, struct {
         fn idleScheduler() bool {
-            const sch = server_state.global_scheduler.?;
+            const sch = server_state.shared().global_scheduler.?;
             sch.queue_mu.lockUncancelable(sch.io);
             defer sch.queue_mu.unlock(sch.io);
             return sch.in_flight == 0;
@@ -6284,4 +6283,156 @@ test "M-34: AF_INET TCP half-close (shutdown SHUT_WR) completes SSE & JSON acros
             }
         }
     }.run);
+}
+
+test "respellPrompt trims max_tokens to preserve HTTP-admitted reach below effective_ctx" {
+    const t = std.testing;
+    const a = t.allocator;
+    const GiB: u64 = 1 << 30;
+    const tokenizer_mod = @import("text/tokenizer.zig");
+    const prefix_cache = @import("prefix_cache.zig");
+
+    var byte_map: [256]u21 = undefined;
+    for (0..256) |b| byte_map[b] = @intCast(b);
+    var tok: tokenizer_mod.Tokenizer = undefined;
+    tok = .{
+        .vocab = std.StringHashMap(u32).init(a),
+        .id_to_token = std.AutoHashMap(u32, []const u8).init(a),
+        .merge_ranks = @TypeOf(tok.merge_ranks).init(a),
+        .allocator = a,
+        .special_tokens = std.StringHashMap(u32).init(a),
+        .byte_to_unicode = byte_map,
+        .unicode_to_byte = std.AutoHashMap(u21, u8).init(a),
+        .bos_id = null,
+        .eos_id = null,
+        .parsed_json = null,
+        .borrowed_strings = true,
+    };
+    defer tok.deinit();
+    for (0..256) |b| try tok.unicode_to_byte.put(@intCast(b), @intCast(b));
+
+    try tok.id_to_token.put(1, "a");
+    try tok.id_to_token.put(2, "b");
+    try tok.id_to_token.put(3, "ab");
+    try tok.id_to_token.put(4, "c");
+    try tok.id_to_token.put(99, "<|im_end|>");
+    try tok.special_tokens.put("<|im_end|>", 99);
+
+    var cfg = model_mod.ModelConfig{ .model_type = "qwen4_exp", .max_position_embeddings = 4096, .pinned_context = 4096 };
+    var hc = prefix_cache.HotPrefixCache.initWithMem(a, 4, 1 * GiB);
+    try hc.entries.append(a, .{
+        .id = 1,
+        .tokens = try a.dupe(u32, &.{ 1, 2, 1, 2, 1, 2, 99 }),
+        .has_tools = false,
+        .snapshot = .{ .entries = &.{}, .step = 7, .allocator = a, .config = .dense },
+        .last_used = 1,
+        .quant_config = .dense,
+        .kv_bytes = 1024,
+        .checkout = null,
+    });
+    var lm: LoadedModel = undefined;
+    lm.id = "respell-test";
+    lm.config = &cfg;
+    lm.handle = null;
+    lm.tokenizer = &tok;
+    lm.prefix_cache = hc;
+    defer {
+        if (lm.prefix_cache) |*p| p.deinit();
+        lm.prefix_cache = null;
+    }
+
+    // 1. Prompt grows 5 -> 8 tokens with max_tokens=10 (admitted reach 15): max_tokens trims 10 -> 7 so reach stays 15.
+    const slot = try scheduler_mod.Slot.init(a, t.io, &cfg, .{
+        .prompt_ids = &.{ 3, 3, 3, 99, 4 },
+        .sampling = .{},
+        .eos_token_ids = &.{},
+        .max_tokens = 10,
+        .model = &lm,
+    }, .dense);
+    defer slot.deinit();
+    const admitted_reach = slot.full_prompt.len + slot.max_tokens;
+    @import("scheduler/queue_ops.zig").respellPrompt(slot);
+    try t.expectEqual(@as(usize, 8), slot.full_prompt.len);
+    try t.expectEqual(@as(u32, 7), slot.max_tokens);
+    try t.expectEqual(admitted_reach, slot.full_prompt.len + slot.max_tokens);
+
+    // 2. When prompt growth (+3) would consume all of max_tokens (3), respell is abandoned so at least 1 token remains.
+    const tight = try scheduler_mod.Slot.init(a, t.io, &cfg, .{
+        .prompt_ids = &.{ 3, 3, 3, 99, 4 },
+        .sampling = .{},
+        .eos_token_ids = &.{},
+        .max_tokens = 3,
+        .model = &lm,
+    }, .dense);
+    defer tight.deinit();
+    @import("scheduler/queue_ops.zig").respellPrompt(tight);
+    try t.expectEqual(@as(usize, 5), tight.full_prompt.len);
+    try t.expectEqual(@as(u32, 3), tight.max_tokens);
+}
+
+test "models row: meta.pack_update appears only for a pack with a newer published revision" {
+    const t = std.testing;
+    const models_api = @import("models_api.zig");
+    const pack_update = @import("pack_update.zig");
+    const chat_mod = @import("chat.zig");
+    var cfg = model_mod.ModelConfig{ .model_type = "example_arch", .quant_bits = 8 };
+    var chat_cfg = chat_mod.ChatConfig{ .chat_template = "", .bos_token = null, .eos_token = null, .add_bos_token = false, .allocator = t.allocator };
+    var entry = LoadedModel{
+        .allocator = t.allocator,
+        .id = "test-pack",
+        .path = "/pack-update-test/ready-row",
+        .bytes_on_disk = 0,
+        .arch_hint = .static("example_arch"),
+        .config = &cfg,
+        .weights = null,
+        .handle = null,
+        .tokenizer = null,
+        .chat_config = &chat_cfg,
+        .vision_encoder = null,
+        .drafter_path = "",
+        .drafter_block_size = 0,
+        .prefix_cache = null,
+        .refcount = std.atomic.Value(u32).init(0),
+        .last_used_ns = 0,
+        .bytes_resident = 0,
+        .state = .ready,
+        .error_name = null,
+    };
+    const bare = try models_api.renderModelEntry(t.allocator, t.io, &entry);
+    defer t.allocator.free(bare);
+    try t.expect(std.mem.indexOf(u8, bare, "pack_update") == null);
+
+    pack_update.record(t.io, entry.path, .{ .available = .{ .local = "1.0", .latest = "2.0", .command = "sushi pull example-pack" } });
+    const row = try models_api.renderModelEntry(t.allocator, t.io, &entry);
+    defer t.allocator.free(row);
+    const parsed = try std.json.parseFromSlice(std.json.Value, t.allocator, row, .{});
+    defer parsed.deinit();
+    const up = parsed.value.object.get("meta").?.object.get("pack_update").?.object;
+    try t.expectEqualStrings("1.0", up.get("current").?.string);
+    try t.expectEqualStrings("2.0", up.get("latest").?.string);
+    try t.expectEqualStrings("sushi pull example-pack", up.get("command").?.string);
+
+    pack_update.record(t.io, entry.path, .current);
+    const after = try models_api.renderModelEntry(t.allocator, t.io, &entry);
+    defer t.allocator.free(after);
+    try t.expect(std.mem.indexOf(u8, after, "pack_update") == null);
+}
+
+test "settings api: a toggle reaches the loops at once, and a pinning flag keeps the key off" {
+    const settings_api = @import("settings_api.zig");
+    const pack_update = @import("pack_update.zig");
+    const model_settings = @import("model_settings.zig");
+    defer update_mod.setAutoCheck(true);
+    defer pack_update.setAuto(true);
+    var locks: model_settings.LaunchLocks = .{};
+    try testing.expectEqualStrings("applies at once", settings_api.applyUpdateCheck(&locks, "update_check", .{ .bool = false }));
+    try testing.expect(!update_mod.autoCheckOn());
+    try testing.expect(pack_update.autoOn());
+    _ = settings_api.applyUpdateCheck(&locks, "update_check", null);
+    try testing.expect(update_mod.autoCheckOn());
+    _ = settings_api.applyUpdateCheck(&locks, "pack_update_check", .{ .bool = false });
+    try testing.expect(!pack_update.autoOn());
+    locks.pack_update_check.pin("--no-update-check", .{});
+    _ = settings_api.applyUpdateCheck(&locks, "pack_update_check", .{ .bool = true });
+    try testing.expect(!pack_update.autoOn());
 }

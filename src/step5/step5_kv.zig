@@ -6,6 +6,7 @@
 //! Fast custom Cooler kernels handle BF16 ring writes and fused kv8 quantize-append / dequantize;
 //! kv6 and kv4 reuse MLX/Cooler's stock `kv_quant.{quantize,dequantize}Affine` cleanly.
 const std = @import("std");
+const arch_msl = @import("msl.zig");
 const api = @import("../tensor/api.zig");
 const kv_quant = @import("../kv_quant.zig");
 const Arr = api.Arr;
@@ -26,17 +27,7 @@ pub fn groupsPerRow(hkv: usize, head_dim: usize) usize {
 // ── 1. BF16 Sliding Ring Write (`sushi_step5_ring_write`) ────────────────────────────────────────
 
 /// Writes `k [T, HKV * D]` and `v [T, HKV * D]` BF16 directly into `[W, HKV * D]` ring buffers at `(start + t) % W`.
-pub const ring_write_source: [:0]const u8 =
-    \\const uint col = thread_position_in_grid.x;
-    \\const uint r = thread_position_in_grid.y;
-    \\const uint start = uint(meta[0]);
-    \\const uint ring = uint(meta[1]);
-    \\const uint dst_row = ring > 0u ? ((start + r) % ring) : (start + r);
-    \\const size_t s_off = size_t(r) * size_t(COLS) + size_t(col);
-    \\const size_t d_off = size_t(dst_row) * size_t(COLS) + size_t(col);
-    \\k_dst[d_off] = k_src[s_off];
-    \\v_dst[d_off] = v_src[s_off];
-;
+pub const ring_write_source = arch_msl.step5_kv.ring_write_source;
 
 var ring_write_kernel: ?api.Kernel = null;
 
@@ -78,50 +69,7 @@ pub fn ringWriteInPlace(s: api.Stream, k_src: Arr, v_src: Arr, k_dst: Arr, v_dst
 
 /// Quantizes BF16 `k [T, GROUPS * 64]` and `v [T, GROUPS * 64]` at `bits=8, group_size=64` (exact MLX affine
 /// rounding) and writes directly into linear (`ring_len == 0`) or ring (`ring_len > 0`) destination buffers.
-pub const kv_append_q8_source: [:0]const u8 =
-    \\constexpr float eps = 1e-7f;
-    \\constexpr float n_bins = 255.0f;
-    \\const uint tid = thread_position_in_grid.x;
-    \\const uint row = thread_position_in_grid.y;
-    \\const uint lane = thread_index_in_simdgroup;
-    \\const uint g_all = tid >> 5;
-    \\const bool is_v = g_all >= uint(GROUPS);
-    \\const uint g = is_v ? (g_all - uint(GROUPS)) : g_all;
-    \\const uint start_row = uint(meta[0]);
-    \\const uint ring_len = uint(meta[1]);
-    \\const uint dst_row = ring_len > 0u ? ((start_row + row) % ring_len) : (start_row + row);
-    \\const device bfloat16_t* src = is_v ? v_src : k_src;
-    \\const size_t in_idx = (size_t(row) * size_t(GROUPS) + size_t(g)) * 64u + size_t(lane) * 2u;
-    \\const float w0 = float(src[in_idx]);
-    \\const float w1 = float(src[in_idx + 1u]);
-    \\float w_min = metal::min(metal::min(metal::numeric_limits<float>::infinity(), w0), w1);
-    \\float w_max = metal::max(metal::max(0.0f, w0), w1);
-    \\w_min = metal::simd_min(w_min);
-    \\w_max = metal::simd_max(w_max);
-    \\float scale = metal::max((w_max - w_min) / n_bins, eps);
-    \\const bool side = metal::abs(w_min) > metal::abs(w_max);
-    \\scale = side ? scale : -scale;
-    \\const float edge = side ? w_min : w_max;
-    \\const float q0 = metal::round(edge / scale);
-    \\const bool at_zero = q0 == 0.0f;
-    \\scale = at_zero ? scale : (edge / q0);
-    \\const float bias = at_zero ? 0.0f : edge;
-    \\device uint32_t* q_dst = is_v ? vq_dst : kq_dst;
-    \\device bfloat16_t* s_dst = is_v ? vs_dst : ks_dst;
-    \\device bfloat16_t* b_dst = is_v ? vb_dst : kb_dst;
-    \\if (lane == 0u) {
-    \\  const size_t g_out = size_t(dst_row) * size_t(GROUPS) + size_t(g);
-    \\  s_dst[g_out] = static_cast<bfloat16_t>(scale);
-    \\  b_dst[g_out] = static_cast<bfloat16_t>(bias);
-    \\}
-    \\const uint8_t u0 = uint8_t(metal::min(metal::round((w0 - bias) / scale), n_bins));
-    \\const uint8_t u1 = uint8_t(metal::min(metal::round((w1 - bias) / scale), n_bins));
-    \\const uint32_t lo = uint32_t(u0) | (uint32_t(u1) << 8);
-    \\const uint32_t hi = metal::simd_shuffle_down(lo, 1);
-    \\if ((lane & 1u) == 0u) {
-    \\  q_dst[size_t(dst_row) * size_t(GROUPS * 16) + size_t(g * 16u + (lane >> 1))] = lo | (hi << 16);
-    \\}
-;
+pub const kv_append_q8_source = arch_msl.step5_kv.kv_append_q8_source;
 
 var kv_append_q8_kernel: ?api.Kernel = null;
 
@@ -169,22 +117,7 @@ pub fn appendQ8InPlace(s: api.Stream, k_src: Arr, v_src: Arr, dsts: [6]Arr, star
 /// Dequantizes a linear or ring-reordered slice of `[N, WORDS]` U32 + `[N, GROUPS]` BF16 scales/biases
 /// (`bits=8, group_size=64`) to `[N, WORDS * 4]` BF16.
 /// `meta = { start_row, ring_len }`: if `ring_len > 0`, output row `r` reads `(start_row + r) % ring_len`.
-pub const kv_dequant_q8_source: [:0]const u8 =
-    \\const uint col_w = thread_position_in_grid.x;
-    \\const uint out_row = thread_position_in_grid.y;
-    \\const uint start_row = uint(meta[0]);
-    \\const uint ring_len = uint(meta[1]);
-    \\const uint src_row = ring_len > 0u ? ((start_row + out_row) % ring_len) : (start_row + out_row);
-    \\const uint32_t word = q[size_t(src_row) * size_t(WORDS) + size_t(col_w)];
-    \\const uint g = col_w >> 4;
-    \\const bfloat16_t scale = scales[size_t(src_row) * size_t(GROUPS) + size_t(g)];
-    \\const bfloat16_t bias = biases[size_t(src_row) * size_t(GROUPS) + size_t(g)];
-    \\device bfloat16_t* dst = out + (size_t(out_row) * size_t(WORDS) + size_t(col_w)) * 4u;
-    \\dst[0] = scale * uint8_t(word & 0xffu) + bias;
-    \\dst[1] = scale * uint8_t((word >> 8) & 0xffu) + bias;
-    \\dst[2] = scale * uint8_t((word >> 16) & 0xffu) + bias;
-    \\dst[3] = scale * uint8_t((word >> 24) & 0xffu) + bias;
-;
+pub const kv_dequant_q8_source = arch_msl.step5_kv.kv_dequant_q8_source;
 
 var kv_dequant_q8_kernel: ?api.Kernel = null;
 

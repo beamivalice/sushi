@@ -1,4 +1,4 @@
-//! Narrow Cooler-only engine wrapper for `src/encoder/` calibration forwards (`capture.zig`,
+//! Narrow Cooler-only engine wrapper for `src/bento/` calibration forwards (`capture.zig`,
 //! `dsv41.zig:calibrateStages`, `dsv41_loop_fold.zig`).
 //!
 //! Routes exclusively through Sushi's native Cooler engine (`src/tensor/route.zig`) with ZERO
@@ -7,14 +7,15 @@
 const std = @import("std");
 const host = @import("mlx_host");
 const metal_ctx = @import("../core/metal_ctx.zig");
-const metal_ops = @import("../codecs/metal_ops.zig");
+const metal_ops = @import("../codecs/call.zig").metal_ops;
 
-/// Sushi Cooler native tensor engine (`src/tensor/route.zig`).
+/// Sushi Cooler native tensor engine (`src/tensor/route.zig`) and C-ABI routed ops (`src/mlx.zig`).
+pub const mlx = host.mlx;
 pub const eng = host.mlx.engine;
 
 pub const Stream = @TypeOf(eng.stream());
-pub const Arr = @TypeOf(eng.mlx_array_new_float(0));
-pub const Dtype = @TypeOf(eng.arrayDtype(empty()));
+pub const Arr = mlx.mlx_array;
+pub const Dtype = mlx.mlx_dtype;
 
 pub const Error = error{
     CoolerOpFailed,
@@ -36,7 +37,7 @@ pub inline fn check(status: c_int) error{CoolerOpFailed}!void {
 }
 
 pub inline fn free(a: Arr) void {
-    if (a.ctx != null) _ = eng.mlx_array_free(a);
+    if (a.ctx != null) _ = mlx.mlx_array_free(a);
 }
 
 pub inline fn shape(a: Arr) []const c_int {
@@ -52,102 +53,102 @@ pub inline fn size(a: Arr) usize {
 }
 
 pub inline fn itemsize(a: Arr) usize {
-    return eng.mlx_array_itemsize(a);
+    return mlx.mlx_array_itemsize(a);
 }
 
 pub inline fn eval(a: Arr) error{CoolerOpFailed}!void {
-    try check(eng.mlx_array_eval(a));
+    try check(mlx.mlx_array_eval(a));
 }
 
 pub inline fn newData(ptr: ?*const anyopaque, dims: []const c_int, dt: Dtype) Arr {
-    return eng.mlx_array_new_data(ptr, dims.ptr, @intCast(dims.len), dt);
+    return mlx.mlx_array_new_data(ptr, dims.ptr, @intCast(dims.len), dt);
 }
 
 pub inline fn newFloat(val: f32) Arr {
-    return eng.mlx_array_new_float(val);
+    return mlx.mlx_array_new_float(val);
 }
 
 pub fn contiguous(a: Arr) error{CoolerOpFailed}!Arr {
     var out = empty();
     errdefer free(out);
-    try check(eng.mlx_contiguous(&out, a, false, stream()));
+    try check(mlx.mlx_contiguous(&out, a, false, stream()));
     return out;
 }
 
 pub fn reshape(a: Arr, dims: []const c_int) error{CoolerOpFailed}!Arr {
     var out = empty();
     errdefer free(out);
-    try check(eng.mlx_reshape(&out, a, dims.ptr, dims.len, stream()));
+    try check(mlx.mlx_reshape(&out, a, dims.ptr, dims.len, stream()));
     return out;
 }
 
 pub fn transpose(a: Arr) error{CoolerOpFailed}!Arr {
     var out = empty();
     errdefer free(out);
-    try check(eng.mlx_transpose(&out, a, stream()));
+    try check(mlx.mlx_transpose(&out, a, stream()));
     return out;
 }
 
 pub fn astype(a: Arr, dt: Dtype) error{CoolerOpFailed}!Arr {
     var out = empty();
     errdefer free(out);
-    try check(eng.mlx_astype(&out, a, dt, stream()));
+    try check(mlx.mlx_astype(&out, a, dt, stream()));
     return out;
 }
 
 pub fn slice(a: Arr, start: []const c_int, stop: []const c_int, step: []const c_int) error{CoolerOpFailed}!Arr {
     var out = empty();
     errdefer free(out);
-    try check(eng.mlx_slice(&out, a, start.ptr, start.len, stop.ptr, stop.len, step.ptr, step.len, stream()));
+    try check(mlx.mlx_slice(&out, a, start.ptr, start.len, stop.ptr, stop.len, step.ptr, step.len, stream()));
     return out;
 }
 
 pub fn ones(dims: []const c_int, dt: Dtype) error{CoolerOpFailed}!Arr {
     var out = empty();
     errdefer free(out);
-    try check(eng.mlx_ones(&out, dims.ptr, dims.len, dt, stream()));
+    try check(mlx.mlx_ones(&out, dims.ptr, dims.len, dt, stream()));
     return out;
 }
 
 pub fn rmsNorm(x: Arr, weight: Arr, eps: f32) error{CoolerOpFailed}!Arr {
     var out = empty();
     errdefer free(out);
-    try check(eng.mlx_fast_rms_norm(&out, x, weight, eps, stream()));
+    try check(mlx.mlx_fast_rms_norm(&out, x, weight, eps, stream()));
     return out;
 }
 
 pub fn multiply(a: Arr, b: Arr) error{CoolerOpFailed}!Arr {
     var out = empty();
     errdefer free(out);
-    try check(eng.mlx_multiply(&out, a, b, stream()));
+    try check(mlx.mlx_multiply(&out, a, b, stream()));
     return out;
 }
 
 pub fn subtract(a: Arr, b: Arr) error{CoolerOpFailed}!Arr {
     var out = empty();
     errdefer free(out);
-    try check(eng.mlx_subtract(&out, a, b, stream()));
+    try check(mlx.mlx_subtract(&out, a, b, stream()));
     return out;
 }
 
 pub fn sigmoid(a: Arr) error{CoolerOpFailed}!Arr {
     var out = empty();
     errdefer free(out);
-    try check(eng.mlx_sigmoid(&out, a, stream()));
+    try check(mlx.mlx_sigmoid(&out, a, stream()));
     return out;
 }
 
 pub fn matmul(a: Arr, b: Arr) error{CoolerOpFailed}!Arr {
     var out = empty();
     errdefer free(out);
-    try check(eng.mlx_matmul(&out, a, b, stream()));
+    try check(mlx.mlx_matmul(&out, a, b, stream()));
     return out;
 }
 
 pub fn meanAxis(a: Arr, axis: c_int, keepdims: bool) error{CoolerOpFailed}!Arr {
     var out = empty();
     errdefer free(out);
-    try check(eng.mlx_mean_axis(&out, a, axis, keepdims, stream()));
+    try check(mlx.mlx_mean_axis(&out, a, axis, keepdims, stream()));
     return out;
 }
 

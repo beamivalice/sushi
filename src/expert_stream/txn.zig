@@ -529,24 +529,24 @@ fn expectCacheIs(want: *const CacheSnapshot, cache: *const GroupCache) !void {
 
 test "expert stream: a staged route's range whose record cannot be kept is not left marked" {
     const t = std.testing;
-    const live = fill_marks.live.load(.acquire);
+    const live = fill_marks.liveCount();
     var st: Staged = .{ .layer = 0, .gl = undefined, .groups = 1, .sets = 1 };
     defer for (&st.marks) |*list| list.deinit(t.allocator);
     var failing = std.testing.FailingAllocator.init(t.allocator, .{ .fail_index = 0 });
     try expectError(error.OutOfMemory, st.mark(failing.allocator(), 1, .{ 1 << 20, 2 << 20 }));
     // Nothing unmarks a range the route does not hold: left marked, every pass that binds it is refused for good.
-    try t.expectEqual(live, fill_marks.live.load(.acquire));
+    try t.expectEqual(live, fill_marks.liveCount());
     try t.expect(!fill_marks.snapshot().meets(1 << 20, 1));
 
     try st.mark(t.allocator, 1, .{ 1 << 20, 2 << 20 });
     try t.expect(fill_marks.snapshot().meets(1 << 20, 1));
     st.unmark(1);
-    try t.expectEqual(live, fill_marks.live.load(.acquire));
+    try t.expectEqual(live, fill_marks.liveCount());
 }
 
 test "FillTxn: partial beginSlabs failure, pre-barrier restore vs post-barrier invalidate, lease rollback, and markRange OOM" {
     const t = std.testing;
-    const base_marks = fill_marks.live.load(.acquire);
+    const base_marks = fill_marks.liveCount();
 
     // Build 4 standalone PageSlabs wrapped as present SlabOperands (no MLX needed).
     var slabs: [4]SlabOperand = undefined;
@@ -569,7 +569,7 @@ test "FillTxn: partial beginSlabs failure, pre-barrier restore vs post-barrier i
         try t.expectEqual(io_mod.SlabState.reclaimable, slabs[1].slab.?.stateOf());
         try t.expectEqual(io_mod.SlabState.leased, slabs[2].slab.?.stateOf());
         try t.expectEqual(io_mod.SlabState.free, slabs[3].slab.?.stateOf());
-        try t.expectEqual(base_marks, fill_marks.live.load(.acquire));
+        try t.expectEqual(base_marks, fill_marks.liveCount());
     }
     try slabs[2].slab.?.release(blocker);
     try slabs[2].slab.?.retire();
@@ -597,7 +597,7 @@ test "FillTxn: partial beginSlabs failure, pre-barrier restore vs post-barrier i
     }
     try expectCacheIs(&before, &cache);
     for (&slabs) |*op| try t.expectEqual(io_mod.SlabState.reclaimable, op.slab.?.stateOf());
-    try t.expectEqual(base_marks, fill_marks.live.load(.acquire));
+    try t.expectEqual(base_marks, fill_marks.liveCount());
 
     {
         var txn = FillTxn.init(t.allocator, &age_log);
@@ -611,7 +611,7 @@ test "FillTxn: partial beginSlabs failure, pre-barrier restore vs post-barrier i
     }
     try expectCacheIs(&before, &cache);
     for (&slabs) |*op| try t.expectEqual(io_mod.SlabState.reclaimable, op.slab.?.stateOf());
-    try t.expectEqual(base_marks, fill_marks.live.load(.acquire));
+    try t.expectEqual(base_marks, fill_marks.liveCount());
 
     // 3. Rollback AFTER markIoStarted invalidates unready slots instead of restoring old map over overwritten bytes.
     {
@@ -633,7 +633,7 @@ test "FillTxn: partial beginSlabs failure, pre-barrier restore vs post-barrier i
     try t.expectEqual(@as(i32, 1), cache.expert_to_slot[1]);
     try t.expect(cache.ready[1]);
     for (&slabs) |*op| try t.expectEqual(io_mod.SlabState.reclaimable, op.slab.?.stateOf());
-    try t.expectEqual(base_marks, fill_marks.live.load(.acquire));
+    try t.expectEqual(base_marks, fill_marks.liveCount());
 
     // 4. markRange reserves capacity before adding to fill_marks (no leak on OOM) and removes marks on rollback.
     var failing = std.testing.FailingAllocator.init(t.allocator, .{ .fail_index = 0 });
@@ -641,7 +641,7 @@ test "FillTxn: partial beginSlabs failure, pre-barrier restore vs post-barrier i
         var txn = FillTxn.init(failing.allocator(), null);
         defer txn.deinit();
         try expectError(error.OutOfMemory, txn.markRange(.{ 4 << 20, 5 << 20 }));
-        try t.expectEqual(base_marks, fill_marks.live.load(.acquire));
+        try t.expectEqual(base_marks, fill_marks.liveCount());
     }
     {
         var txn = FillTxn.init(t.allocator, null);
@@ -649,7 +649,7 @@ test "FillTxn: partial beginSlabs failure, pre-barrier restore vs post-barrier i
         try txn.markRange(.{ 4 << 20, 5 << 20 });
         try t.expect(fill_marks.snapshot().meets(4 << 20, 1));
     }
-    try t.expectEqual(base_marks, fill_marks.live.load(.acquire));
+    try t.expectEqual(base_marks, fill_marks.liveCount());
     try t.expect(!fill_marks.snapshot().meets(4 << 20, 1));
 
     // 5. Explicit rollback() + deinit() is strictly idempotent: deinit() does not re-restore caches or double-abort.
@@ -681,7 +681,7 @@ test "FillTxn: partial beginSlabs failure, pre-barrier restore vs post-barrier i
         try txn.publishAndLease(set_idx);
         committed_held = txn.commit();
     }
-    try t.expectEqual(base_marks, fill_marks.live.load(.acquire));
+    try t.expectEqual(base_marks, fill_marks.liveCount());
     for (&slabs) |*op| try t.expectEqual(io_mod.SlabState.leased, op.slab.?.stateOf());
     slabs_mod.releaseHeld(&committed_held);
     for (&slabs) |*op| try t.expectEqual(io_mod.SlabState.reclaimable, op.slab.?.stateOf());
@@ -712,7 +712,7 @@ test "FillTxn: partial beginSlabs failure, pre-barrier restore vs post-barrier i
             try t.expectEqual(io_mod.SlabState.reclaimable, op.slab.?.stateOf());
             try t.expectEqual(@as(usize, 0), op.slab.?.readerCount());
         }
-        try t.expectEqual(base_marks, fill_marks.live.load(.acquire));
+        try t.expectEqual(base_marks, fill_marks.liveCount());
     }
 }
 
@@ -760,7 +760,7 @@ test "FillTxn captureSnapshot and captureUndo increment shared snapshot counter 
 
 test "FillTxn: two-stage decode overlap keeps cache slabs unmarked while union fills and rolls back cleanly" {
     const t = std.testing;
-    const base_marks = fill_marks.live.load(.acquire);
+    const base_marks = fill_marks.liveCount();
 
     var union_slabs: [2]SlabOperand = undefined;
     var cache_slabs: [2]SlabOperand = undefined;
@@ -800,21 +800,21 @@ test "FillTxn: two-stage decode overlap keeps cache slabs unmarked while union f
 
         try txn.publishAndLease(u_idx);
         try t.expect(!txn.isSetFilling(u_idx));
-        try t.expectEqual(base_marks, fill_marks.live.load(.acquire));
+        try t.expectEqual(base_marks, fill_marks.liveCount());
 
         const c_idx = try txn.beginSlabs(&cache_slabs, .all);
         try t.expect(txn.isSetFilling(c_idx));
         txn.markIoStarted();
         try txn.retireSet(c_idx);
         try t.expect(!txn.isSetFilling(c_idx));
-        try t.expectEqual(base_marks, fill_marks.live.load(.acquire));
+        try t.expectEqual(base_marks, fill_marks.liveCount());
 
         const held = txn.commit();
         defer slabs_mod.releaseHeld(&held);
         for (&union_slabs) |op| try t.expectEqual(io_mod.SlabState.leased, op.slab.?.stateOf());
         for (&cache_slabs) |op| try t.expectEqual(io_mod.SlabState.reclaimable, op.slab.?.stateOf());
     }
-    try t.expectEqual(base_marks, fill_marks.live.load(.acquire));
+    try t.expectEqual(base_marks, fill_marks.liveCount());
 
     // 2. Abort after stage 1 restores cache snapshot, clears union marks, and never touches cache_slabs.
     {
@@ -828,5 +828,5 @@ test "FillTxn: two-stage decode overlap keeps cache slabs unmarked while union f
     try expectCacheIs(&before, &cache);
     for (&union_slabs) |op| try t.expectEqual(io_mod.SlabState.reclaimable, op.slab.?.stateOf());
     for (&cache_slabs) |op| try t.expectEqual(io_mod.SlabState.reclaimable, op.slab.?.stateOf());
-    try t.expectEqual(base_marks, fill_marks.live.load(.acquire));
+    try t.expectEqual(base_marks, fill_marks.liveCount());
 }

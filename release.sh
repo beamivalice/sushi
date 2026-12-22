@@ -13,7 +13,7 @@
 # Usage:
 #   ./release.sh                 # verify, confirm, then dispatch
 #   ./release.sh -y              # skip the confirmation prompt
-#   ./release.sh --pre-release   # dispatch a pre-release (v<BASE>-dev[N] or v<BASE>-pre-release.<n>)
+#   ./release.sh --pre-release   # dispatch a pre-release (v<BASE>-dev[N], v<BASE>-preview[N], or v<BASE>-pre-release.<n>)
 #   ./release.sh --dry-run       # print what it found and would do, never dispatch
 #
 # Env overrides: CHANGELOG, ZON, WORKFLOW (default release.yml), REF (default main), GH_REPO (default: origin),
@@ -72,7 +72,7 @@ is_semver() {
 }
 
 is_dev_semver() {
-  [[ "$1" =~ ^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)-dev([1-9][0-9]*)?$ ]]
+  [[ "$1" =~ ^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)-(dev|preview)([1-9][0-9]*)?$ ]]
 }
 
 # The `.version = "X"` field of a build.zig.zon.
@@ -135,8 +135,8 @@ remote_prerelease_tags() {
 }
 
 # Computes the pre-release version from build.zig.zon:
-# - MAJOR.MINOR.PATCH-dev[N] -> that exact version (tags v<version> directly)
-# - MAJOR.MINOR.PATCH        -> <version>-pre-release.<P>, counting from existing tags
+# - MAJOR.MINOR.PATCH-(dev|preview)[N] -> that exact version (tags v<version> directly)
+# - MAJOR.MINOR.PATCH                  -> <version>-pre-release.<P>, counting from existing tags
 prerelease_version() {
   local zon="$1" v last_p
   v="$(zon_version "$zon")"
@@ -145,7 +145,7 @@ prerelease_version() {
     return 0
   fi
   if ! is_semver "$v"; then
-    echo "release.sh: $zon version '$v' is not MAJOR.MINOR.PATCH or MAJOR.MINOR.PATCH-dev[N]" >&2
+    echo "release.sh: $zon version '$v' is not MAJOR.MINOR.PATCH or MAJOR.MINOR.PATCH-(dev|preview)[N]" >&2
     return 1
   fi
   last_p="$(remote_prerelease_tags "$v" \

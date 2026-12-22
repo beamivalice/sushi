@@ -20,7 +20,7 @@ const model_registry_mod = @import("model_registry.zig");
 const Tokenizer = tokenizer_mod.Tokenizer;
 const LoadedModel = model_registry_mod.LoadedModel;
 const testing = std.testing;
-const server_state = @import("server_state.zig");
+const server_state = @import("runtime_state.zig");
 const http_conn = @import("http_conn.zig");
 const expectError = @import("test_expect.zig").expectError;
 const Conn = http_conn.Conn;
@@ -39,16 +39,16 @@ pub fn resolveSamplingDefault(comptime T: type, request: ?T, cli: ?T, model_sett
 /// The sampler values a request that omits them gets on this model; `request` is the body's own value.
 pub fn samplingTemperature(config: *const model_mod.ModelConfig, request: ?f32) f32 {
     const model_setting: ?f32 = if (config.overrides.temperature) |t| @floatCast(t) else null;
-    return resolveSamplingDefault(f32, request, server_state.server_config.default_temperature, model_setting, config.gen_temperature, 1.0);
+    return resolveSamplingDefault(f32, request, server_state.shared().server_config.default_temperature, model_setting, config.gen_temperature, 1.0);
 }
 
 pub fn samplingTopP(config: *const model_mod.ModelConfig, request: ?f32) f32 {
     const model_setting: ?f32 = if (config.overrides.top_p) |p| @floatCast(p) else null;
-    return resolveSamplingDefault(f32, request, server_state.server_config.default_top_p, model_setting, config.gen_top_p, 1.0);
+    return resolveSamplingDefault(f32, request, server_state.shared().server_config.default_top_p, model_setting, config.gen_top_p, 1.0);
 }
 
 pub fn samplingTopK(config: *const model_mod.ModelConfig, request: ?u32) u32 {
-    return resolveSamplingDefault(u32, request, server_state.server_config.default_top_k, config.overrides.top_k, config.gen_top_k, 0);
+    return resolveSamplingDefault(u32, request, server_state.shared().server_config.default_top_k, config.overrides.top_k, config.gen_top_k, 0);
 }
 
 pub fn samplingMinP(config: *const model_mod.ModelConfig, request: ?f32) f32 {
@@ -90,7 +90,7 @@ pub fn renderConfigFor(chat_config: *const chat_mod.ChatConfig, request_preserve
 }
 
 fn cacheContextLimit(cfg: *const model_mod.ModelConfig) u32 {
-    if (server_state.server_config.max_context_size > 0) return server_state.server_config.max_context_size;
+    if (server_state.shared().server_config.max_context_size > 0) return server_state.shared().server_config.max_context_size;
     if (cfg.overrides.ctx > 0) return cfg.overrides.ctx;
     if (cfg.pinned_context > 0) return cfg.pinned_context;
     return cfg.contextCap();
@@ -161,7 +161,7 @@ pub fn servedModelId(lm: *const LoadedModel, config: *const model_mod.ModelConfi
 
 /// The one read of `ServerConfig.default_max_tokens`. 0 = flag not given.
 pub fn launchMaxTokensDefault() u32 {
-    return server_state.server_config.default_max_tokens;
+    return server_state.shared().server_config.default_max_tokens;
 }
 
 /// Resolve a request's `max_tokens` (or its aliases) to an effective cap. Absent, `<= 0` or not
@@ -283,7 +283,7 @@ pub fn reasoningEffortFromWord(word: []const u8, template_consumes_effort: bool,
         const from: ?[]const u8 = if (pick.rerouted_from) |f| @tagName(f) else null;
         if (arm.effort == .off) return .{ .enable = false, .budget = -1, .effort = word, .rerouted_from = from, .sends = word };
         // Where the template reads the word, the word is the lever and the table's cap is dropped, unless the row
-        // sends the template another level's word (Hy4-Flash's low and medium send `high`): there the cap is what
+        // sends the template another level's word (e.g. a folded arm): there the cap is what
         // tells the level apart, and it holds.
         const cap_is_lever = switch (arm.sends) {
             .word => |w| w != arm.effort,
@@ -641,9 +641,9 @@ pub fn resolvePreserveThinking(request: ?bool, flag: ?bool, setting: ?bool) ?boo
 }
 
 test "clampMaxTokens honors the effective context (auto-pinned, not just --ctx-size)" {
-    const original = server_state.server_config.max_context_size;
-    defer server_state.server_config.max_context_size = original;
-    server_state.server_config.max_context_size = 0; // auto: the old code never clamped here
+    const original = server_state.shared().server_config.max_context_size;
+    defer server_state.shared().server_config.max_context_size = original;
+    server_state.shared().server_config.max_context_size = 0; // auto: the old code never clamped here
 
     // 4096-token window, 4000-token prompt -> only 96 tokens of generation left.
     try testing.expectEqual(@as(u32, 96), clampMaxTokens(8192, true, 4000, 4096));
@@ -657,7 +657,7 @@ test "clampMaxTokens honors the effective context (auto-pinned, not just --ctx-s
 test "an omitted max_tokens is a concrete budget an agent's thinking turn fits in, still bounded by the window" {
     // The old fixed 256 default broke agent clients (pi) whose thinking-enabled turns hit
     // `length` mid-reasoning on EVERY request.
-    const slot = &@field(server_state.server_config, "default_max_tokens");
+    const slot = &@field(server_state.shared().server_config, "default_max_tokens");
     const orig = slot.*;
     defer slot.* = orig;
     slot.* = 0;
@@ -703,7 +703,7 @@ test "--max-tokens is the omitted-field default: unset is the engine default, se
     try t.expectEqual(@as(u32, 65536), resolveRequestMaxTokens(.{ .integer = 0 }, filled));
 
     // The live wrapper reads the ServerConfig field through the one accessor.
-    const slot = &@field(server_state.server_config, "default_max_tokens");
+    const slot = &@field(server_state.shared().server_config, "default_max_tokens");
     const orig = slot.*;
     defer slot.* = orig;
     slot.* = 0;
@@ -739,7 +739,7 @@ test "an omitted max_tokens: --max-tokens, else the architecture's own default, 
     try t.expectEqualStrings("256000 (model default)", describeMaxTokens(&buf, 256_000, .model_default));
 
     // The live wrapper reads the flag and the model's own default.
-    const slot = &@field(server_state.server_config, "default_max_tokens");
+    const slot = &@field(server_state.shared().server_config, "default_max_tokens");
     const orig = slot.*;
     defer slot.* = orig;
     slot.* = 0;
@@ -755,7 +755,7 @@ test "an omitted max_tokens: --max-tokens, else the architecture's own default, 
 test "an omitted max_tokens: --max-tokens, else the model's max_tokens setting, else the architecture's default, else the engine's" {
     if (arch_config.ofConfigType("deepseek_v41") == null) return error.SkipZigTest;
     const t = std.testing;
-    const slot = &@field(server_state.server_config, "default_max_tokens");
+    const slot = &@field(server_state.shared().server_config, "default_max_tokens");
     const orig = slot.*;
     defer slot.* = orig;
     slot.* = 0;
@@ -772,7 +772,7 @@ test "an omitted max_tokens: --max-tokens, else the model's max_tokens setting, 
 
 test "an omitted max_tokens with no flag and no model default is the engine's 32768, never the rest of the window" {
     const t = std.testing;
-    const slot = &@field(server_state.server_config, "default_max_tokens");
+    const slot = &@field(server_state.shared().server_config, "default_max_tokens");
     const orig = slot.*;
     defer slot.* = orig;
     slot.* = 0;
@@ -850,27 +850,27 @@ test "an omitted max_tokens reserves the LAUNCH default, not the whole window" {
 }
 
 test "clampMaxTokens clamps when would exceed" {
-    const original = server_state.server_config.max_context_size;
-    defer server_state.server_config.max_context_size = original;
-    server_state.server_config.max_context_size = 4096;
+    const original = server_state.shared().server_config.max_context_size;
+    defer server_state.shared().server_config.max_context_size = original;
+    server_state.shared().server_config.max_context_size = 4096;
 
     // prompt=3000, max_tokens=2000 → clamp to 1096
     try testing.expectEqual(@as(u32, 1096), clampMaxTokens(2000, true, 3000, 4096));
 }
 
 test "clampMaxTokens no clamp when fits" {
-    const original = server_state.server_config.max_context_size;
-    defer server_state.server_config.max_context_size = original;
-    server_state.server_config.max_context_size = 4096;
+    const original = server_state.shared().server_config.max_context_size;
+    defer server_state.shared().server_config.max_context_size = original;
+    server_state.shared().server_config.max_context_size = 4096;
 
     // prompt=100, max_tokens=200 → fits, no clamp
     try testing.expectEqual(@as(u32, 200), clampMaxTokens(200, true, 100, 4096));
 }
 
 test "clampMaxTokens at boundary" {
-    const original = server_state.server_config.max_context_size;
-    defer server_state.server_config.max_context_size = original;
-    server_state.server_config.max_context_size = 4096;
+    const original = server_state.shared().server_config.max_context_size;
+    defer server_state.shared().server_config.max_context_size = original;
+    server_state.shared().server_config.max_context_size = 4096;
 
     // prompt=4096 → only 1 token allowed
     try testing.expectEqual(@as(u32, 1), clampMaxTokens(100, true, 4096, 4096));
@@ -966,56 +966,10 @@ test "reasoningEffortFromWord: none disables, words budget exactly like the Open
     try std.testing.expectEqual(@as(i32, -1), consumed.budget);
 }
 
-test "reasoningEffortFromWord: a table's cap holds where the template reads the word only when the row sends another level's word" {
-    // Hy4-Flash (owner, 2026-11-18): low and medium think at the template's `high` under 2,048 and 16,384 tokens. The
-    // template cannot tell them from high, so the table's cap holds; Qwen's low sends `low` itself and keeps none.
-    try test_note.needArchs(&.{"hy4flash"});
-    const hy4 = effort_mod.effortArms("hy_v4_flash").?;
-    const low = try reasoningEffortFromWord("low", true, hy4);
-    try std.testing.expectEqual(@as(i32, 2048), low.budget);
-    try std.testing.expectEqualStrings("high", low.sends.?);
-    const medium = try reasoningEffortFromWord("medium", true, hy4);
-    try std.testing.expectEqual(@as(i32, 16384), medium.budget);
-    try std.testing.expectEqualStrings("high", medium.sends.?);
-    const high = try reasoningEffortFromWord("high", true, hy4);
-    try std.testing.expectEqual(@as(i32, -1), high.budget);
-    const xhigh = try reasoningEffortFromWord("xhigh", true, hy4);
-    try std.testing.expectEqual(@as(i32, -1), xhigh.budget);
-    try std.testing.expectEqualStrings("max", xhigh.sends.?);
-    try std.testing.expect(!(try reasoningEffortFromWord("off", true, hy4)).enable);
-}
-
-test "reasoningEffortFromWord: Hy4-Flash aliases minimal and on follow their rows and refuse when unoffered" {
-    try test_note.needArchs(&.{"hy4flash"});
-    defer effort_mod.publish(.hy_v4_flash, .{});
-    const hy4 = effort_mod.servedArms("hy_v4_flash").?;
-    const min_arm = try reasoningEffortFromWord("minimal", true, hy4.slice());
-    try std.testing.expect(min_arm.enable);
-    try std.testing.expectEqual(@as(i32, 2048), min_arm.budget);
-    try std.testing.expectEqualStrings("high", min_arm.sends.?);
-    try std.testing.expect(min_arm.rerouted_from == null);
-    const on_arm = try reasoningEffortFromWord("on", true, hy4.slice());
-    try std.testing.expect(on_arm.enable);
-    try std.testing.expectEqual(@as(i32, -1), on_arm.budget);
-    try std.testing.expectEqualStrings("high", on_arm.sends.?);
-    try std.testing.expect(on_arm.rerouted_from == null);
-    try std.testing.expect(!(try reasoningEffortFromWord("none", true, hy4.slice())).enable);
-    try expectError(error.EffortRefused, reasoningEffortFromWord("ultra", true, hy4.slice()));
-    var edits: effort_mod.Edits = .{};
-    edits.rows[effort_mod.rowIndex(.low).?].offered = false;
-    effort_mod.publish(.hy_v4_flash, edits);
-    const edited = effort_mod.servedArms("hy_v4_flash").?;
-    try expectError(error.EffortRefused, reasoningEffortFromWord("low", true, edited.slice()));
-    try expectError(error.EffortRefused, reasoningEffortFromWord("minimal", true, edited.slice()));
-    const still_on = try reasoningEffortFromWord("on", true, edited.slice());
-    try std.testing.expectEqualStrings("high", still_on.sends.?);
-}
-
 test "reasoningEffortFromWord: a served arch refuses unknown words, and re-routes only the announced folds" {
-    try test_note.needArchs(&.{ "qwen4", "mimo2", "glm5" });
+    try test_note.needArchs(&.{ "qwen4", "dsv41" });
     const qwen = effort_mod.effortArms("qwen4_exp").?;
-    const mimo = effort_mod.effortArms("mimo_v2").?;
-    const glm = effort_mod.effortArms("glm5_next").?;
+    const dsv = effort_mod.effortArms("deepseek_v41").?;
     try expectError(error.EffortRefused, reasoningEffortFromWord("ultra", false, qwen));
     try expectError(error.EffortRefused, reasoningEffortFromWord("minimal", false, qwen));
     for ([_][]const u8{ "high", "max" }) |w| {
@@ -1028,26 +982,14 @@ test "reasoningEffortFromWord: a served arch refuses unknown words, and re-route
     const consumed = try reasoningEffortFromWord("max", true, qwen);
     try std.testing.expectEqual(@as(i32, -1), consumed.budget);
     try std.testing.expectEqualStrings("xhigh", consumed.effort.?);
-    const glm_med = try reasoningEffortFromWord("medium", false, glm);
-    try std.testing.expect(glm_med.enable);
-    try std.testing.expectEqualStrings("high", glm_med.effort.?);
-    try std.testing.expectEqualStrings("medium", glm_med.rerouted_from.?);
-    const glm_xh = try reasoningEffortFromWord("xhigh", false, glm);
-    try std.testing.expect(glm_xh.enable);
-    try std.testing.expectEqualStrings("max", glm_xh.effort.?);
-    try std.testing.expectEqualStrings("xhigh", glm_xh.rerouted_from.?);
-    try expectError(error.EffortRefused, reasoningEffortFromWord("off", false, glm));
-    try expectError(error.EffortRefused, reasoningEffortFromWord("minimal", false, glm));
-    const glm_high = try reasoningEffortFromWord("high", false, glm);
-    try std.testing.expect(glm_high.rerouted_from == null);
-    try std.testing.expectEqualStrings("high", glm_high.effort.?);
-    const mimo_high = try reasoningEffortFromWord("high", false, mimo);
-    try std.testing.expectEqualStrings("on", mimo_high.effort.?);
-    try std.testing.expect(mimo_high.rerouted_from == null);
-    try expectError(error.EffortRefused, reasoningEffortFromWord("ultra", false, mimo));
+    const dsv_high = try reasoningEffortFromWord("high", false, dsv);
+    try std.testing.expect(dsv_high.rerouted_from == null);
+    try std.testing.expectEqualStrings("high", dsv_high.effort.?);
+    try std.testing.expectEqual(@as(i32, -1), dsv_high.budget);
+    try expectError(error.EffortRefused, reasoningEffortFromWord("ultra", false, dsv));
     for ([_][]const u8{ "off", "none" }) |w| {
         try std.testing.expect(!(try reasoningEffortFromWord(w, false, qwen)).enable);
-        try std.testing.expect(!(try reasoningEffortFromWord(w, false, mimo)).enable);
+        try std.testing.expect(!(try reasoningEffortFromWord(w, false, dsv)).enable);
     }
     const q_low = try reasoningEffortFromWord("low", false, qwen);
     try std.testing.expect(q_low.enable);
@@ -1055,8 +997,6 @@ test "reasoningEffortFromWord: a served arch refuses unknown words, and re-route
     try std.testing.expectEqualStrings("low", q_low.effort.?);
     try std.testing.expectEqual(@as(i32, -1), (try reasoningEffortFromWord("low", true, qwen)).budget);
     try std.testing.expectEqualStrings("xhigh", (try reasoningEffortFromWord("xhigh", false, qwen)).effort.?);
-    // An uncapped arm has no cap.
-    try std.testing.expectEqual(@as(i32, -1), (try reasoningEffortFromWord("on", false, mimo)).budget);
     try expectError(error.EffortRefused, reasoningEffortFromWord("minimal", false, qwen));
     try std.testing.expect((try reasoningEffortFromWord("ultra", false, null)).enable);
 }
@@ -1252,54 +1192,11 @@ test "a request renders with its own preserve_thinking and leaves the model's co
     try std.testing.expectEqual(@as(?bool, false), renderConfigFor(&model_config, null, false, true).preserve_thinking);
 }
 
-test "format corpus: one-shot thinking reaches served templates and effort budgets" {
-    const a = std.testing.allocator;
-    const cli = @import("cli.zig");
-    const families = .{
-        .{ "qwen4_exp", @embedFile("fixtures/qwen38_flash_next_chat_template.jinja") },
-        .{ "mimo_v2", @embedFile("fixtures/mimo_v26_chat_template.jinja") },
-    };
-    inline for (families) |family| {
-        var choices = std.ArrayList(cli.Think).empty;
-        defer choices.deinit(a);
-        try choices.appendSlice(a, &.{ .model_default, .on });
-        for (effort_mod.effortArms(family[0]).?) |arm| try choices.append(a, .{ .effort = arm.effort });
-        for (choices.items) |think| {
-            const body = try cli.buildPromptBody(a, "  literal prompt\n", think, .{});
-            defer a.free(body);
-            const parsed = try std.json.parseFromSlice(std.json.Value, a, body, .{});
-            defer parsed.deinit();
-            const root = parsed.value.object;
-            const effort = try parseReasoningEffort(root, false, effort_mod.effortArms(family[0]));
-            const enable = resolveEnableThinking(ThinkRequest.fromChat(try checkedOf(.chat, root)), effort, true);
-            try std.testing.expectEqual(think != .effort or think.effort != .off, enable);
-            if (think == .effort) {
-                try std.testing.expectEqual(@as(i32, switch (think.effort) {
-                    .low => 2048,
-                    .medium => 8192,
-                    else => -1,
-                }), effort.?.budget);
-            }
-            var cc: chat_mod.ChatConfig = .{ .chat_template = family[1], .bos_token = null, .eos_token = null, .add_bos_token = false, .allocator = a };
-            const rendered = try chat_mod.renderChatTemplate(a, &.{.{ .role = "user", .content = root.get("messages").?.array.items[0].object.get("content").?.string }}, &cc, null, null, enable, if (effort) |e| e.effort else null, false);
-            defer a.free(rendered);
-            try std.testing.expect(std.mem.indexOf(u8, rendered, "literal prompt") != null);
-            if (std.mem.eql(u8, family[0], "qwen4_exp")) {
-                try std.testing.expectEqual(enable, think_tags.promptTailOpensThink(rendered));
-            } else {
-                try std.testing.expect(std.mem.endsWith(u8, rendered, if (enable) "<|im_start|>assistant\n" else "<think></think>"));
-            }
-            if (std.mem.eql(u8, family[0], "qwen4_exp") and think == .effort and think.effort == .xhigh)
-                try std.testing.expect(std.mem.indexOf(u8, rendered, "Reasoning effort is set to xhigh.") != null);
-        }
-    }
-}
-
-test "thinking policy HTTP: Qwen and GLM re-route the missing graded words, MiMo folds to on" {
-    try test_note.needArchs(&.{ "qwen4", "mimo2", "glm5" });
+test "thinking policy HTTP: Qwen re-routes the missing graded words and DeepSeek accepts all graded words" {
+    try test_note.needArchs(&.{ "qwen4", "dsv41" });
     for ([_]struct { arch: []const u8, accepted: []const effort_mod.Effort }{
-        .{ .arch = "glm5_next", .accepted = &.{ .low, .high, .max } },
         .{ .arch = "qwen4_exp", .accepted = &.{ .off, .low, .medium, .xhigh } },
+        .{ .arch = "deepseek_v41", .accepted = &.{ .off, .low, .medium, .high, .xhigh, .max } },
     }) |c| {
         for (std.enums.values(effort_mod.Effort)) |e| {
             const result = reasoningEffortFromWord(@tagName(e), true, effort_mod.effortArms(c.arch));
@@ -1312,34 +1209,15 @@ test "thinking policy HTTP: Qwen and GLM re-route the missing graded words, MiMo
                 try std.testing.expect(got.enable);
                 try std.testing.expectEqualStrings("xhigh", got.effort.?);
                 try std.testing.expectEqualStrings(@tagName(e), got.rerouted_from.?);
-            } else if (std.mem.eql(u8, c.arch, "glm5_next") and e == .medium) {
-                const got = try result;
-                try std.testing.expect(got.enable);
-                try std.testing.expectEqualStrings("high", got.effort.?);
-                try std.testing.expectEqualStrings("medium", got.rerouted_from.?);
-            } else if (std.mem.eql(u8, c.arch, "glm5_next") and e == .xhigh) {
-                const got = try result;
-                try std.testing.expect(got.enable);
-                try std.testing.expectEqualStrings("max", got.effort.?);
-                try std.testing.expectEqualStrings("xhigh", got.rerouted_from.?);
             } else try expectError(error.EffortRefused, result);
         }
         try expectError(error.EffortRefused, reasoningEffortFromWord("minimal", true, effort_mod.effortArms(c.arch)));
     }
-    const mimo = effort_mod.effortArms("mimo_v2");
-    for ([_][]const u8{ "on", "minimal", "low", "medium", "high", "xhigh", "max" }) |w| {
-        const got = try reasoningEffortFromWord(w, true, mimo);
-        try std.testing.expect(got.enable);
-        try std.testing.expectEqualStrings("on", got.effort.?);
-        try std.testing.expect(got.rerouted_from == null);
-    }
-    for ([_][]const u8{ "off", "none" }) |w| try std.testing.expect(!(try reasoningEffortFromWord(w, true, mimo)).enable);
-    try expectError(error.EffortRefused, reasoningEffortFromWord("ultra", true, mimo));
 }
 
 test "the sampler values an omitted field gets: launch flag, else the per-model setting, else generation_config, else the fallback" {
     const t = std.testing;
-    const cfg_slot = &server_state.server_config;
+    const cfg_slot = &server_state.shared().server_config;
     const saved = .{ cfg_slot.default_temperature, cfg_slot.default_top_p, cfg_slot.default_top_k };
     defer {
         cfg_slot.default_temperature, cfg_slot.default_top_p, cfg_slot.default_top_k = saved;
@@ -1386,16 +1264,14 @@ fn charDefault(config: *const model_mod.ModelConfig) CharResolved {
 }
 
 test "effort table: with no edits, every word on every family resolves and renders as before the table" {
-    try test_note.needArchs(&.{ "qwen4", "mimo2", "glm5", "dsv41" });
+    try test_note.needArchs(&.{ "qwen4", "dsv41" });
     const a = std.testing.allocator;
-    const saved = effort_mod.think_effort_flag;
-    defer effort_mod.think_effort_flag = saved;
-    effort_mod.think_effort_flag = null;
+    const saved = effort_mod.shared().think_effort_flag;
+    defer effort_mod.shared().think_effort_flag = saved;
+    effort_mod.shared().think_effort_flag = null;
     const families = .{
         .{ "qwen4_exp", @embedFile("fixtures/qwen38_flash_next_chat_template.jinja") },
         .{ "deepseek_v41", @embedFile("fixtures/dsv41_chat_template.jinja") },
-        .{ "glm5_next", @embedFile("fixtures/glm53_chat_template.jinja") },
-        .{ "mimo_v2", @embedFile("fixtures/mimo_v26_chat_template.jinja") },
     };
     var out: std.Io.Writer.Allocating = .init(a);
     defer out.deinit();
@@ -1436,26 +1312,6 @@ test "effort table: with no edits, every word on every family resolves and rende
         \\deepseek_v41 high: on=true budget=-1 effort=high from=- prompt=8bbeed4af7ee1125
         \\deepseek_v41 xhigh: on=true budget=-1 effort=xhigh from=- prompt=2b7a3626e78b8a3a
         \\deepseek_v41 max: on=true budget=-1 effort=max from=- prompt=7c02131b55c141f9
-        \\glm5_next (none): on=true budget=-1 effort=high from=- prompt=d6493052f6da6c3
-        \\glm5_next off: refused
-        \\glm5_next none: refused
-        \\glm5_next on: refused
-        \\glm5_next minimal: refused
-        \\glm5_next low: on=true budget=-1 effort=low from=- prompt=7e5f3e07767348d1
-        \\glm5_next medium: on=true budget=-1 effort=high from=medium prompt=d6493052f6da6c3
-        \\glm5_next high: on=true budget=-1 effort=high from=- prompt=d6493052f6da6c3
-        \\glm5_next xhigh: on=true budget=-1 effort=max from=xhigh prompt=a4e3fd2d3dbc083e
-        \\glm5_next max: on=true budget=-1 effort=max from=- prompt=a4e3fd2d3dbc083e
-        \\mimo_v2 (none): on=true budget=-1 effort=- from=- prompt=77031caa3b7f5fac
-        \\mimo_v2 off: on=false budget=-1 effort=off from=- prompt=d2d1836d0fd8236d
-        \\mimo_v2 none: on=false budget=-1 effort=none from=- prompt=d2d1836d0fd8236d
-        \\mimo_v2 on: on=true budget=-1 effort=on from=- prompt=77031caa3b7f5fac
-        \\mimo_v2 minimal: on=true budget=-1 effort=on from=- prompt=77031caa3b7f5fac
-        \\mimo_v2 low: on=true budget=-1 effort=on from=- prompt=77031caa3b7f5fac
-        \\mimo_v2 medium: on=true budget=-1 effort=on from=- prompt=77031caa3b7f5fac
-        \\mimo_v2 high: on=true budget=-1 effort=on from=- prompt=77031caa3b7f5fac
-        \\mimo_v2 xhigh: on=true budget=-1 effort=on from=- prompt=77031caa3b7f5fac
-        \\mimo_v2 max: on=true budget=-1 effort=on from=- prompt=77031caa3b7f5fac
         \\
     , out.written());
 }
@@ -1471,15 +1327,13 @@ fn resetTables() void {
 }
 
 test "effort table: a remapped word is served as itself with its own value and cap, with no notice" {
-    try test_note.needArchs(&.{ "qwen4", "glm5", "dsv41" });
+    try test_note.needArchs(&.{ "qwen4", "dsv41" });
     defer resetTables();
     publishRow(.qwen4_exp, .high, .{ .offered = true, .sends = .{ .word = .medium }, .cap = @as(?i32, 64) });
     publishRow(.deepseek_v41, .medium, .{ .sends = .{ .scale = 40 }, .cap = @as(?i32, 64) });
-    publishRow(.glm5_next, .low, .{ .cap = @as(?i32, 64) });
     for ([_]struct { arch: []const u8, word: []const u8, sends: []const u8 }{
         .{ .arch = "qwen4_exp", .word = "high", .sends = "medium" },
         .{ .arch = "deepseek_v41", .word = "medium", .sends = "40" },
-        .{ .arch = "glm5_next", .word = "low", .sends = "low" },
     }) |c| {
         const r = try charResolve(c.arch, c.word);
         try std.testing.expect(r.enable);
@@ -1490,7 +1344,6 @@ test "effort table: a remapped word is served as itself with its own value and c
     }
     // A row the table leaves uncapped has no cap.
     try std.testing.expectEqual(@as(i32, -1), (try charResolve("deepseek_v41", "high")).budget);
-    try std.testing.expectEqual(@as(i32, -1), (try charResolve("glm5_next", "high")).budget);
     // Qwen max is still not offered: it folds to xhigh, with the notice.
     const max = try charResolve("qwen4_exp", "max");
     try std.testing.expectEqualStrings("xhigh", max.effort.?);
@@ -1498,15 +1351,13 @@ test "effort table: a remapped word is served as itself with its own value and c
 }
 
 test "effort table: a word turned off is refused; a built-in fold still folds, with its notice" {
-    try test_note.needArchs(&.{ "qwen4", "glm5", "dsv41" });
+    try test_note.needArchs(&.{ "qwen4", "dsv41" });
     defer resetTables();
     publishRow(.qwen4_exp, .low, .{ .offered = false });
     publishRow(.qwen4_exp, .high, .{ .offered = false });
     publishRow(.deepseek_v41, .medium, .{ .offered = false });
-    publishRow(.glm5_next, .low, .{ .offered = false });
     try expectError(error.EffortRefused, charResolve("qwen4_exp", "low"));
     try expectError(error.EffortRefused, charResolve("qwen4_exp", "high"));
-    try expectError(error.EffortRefused, charResolve("glm5_next", "low"));
     try expectError(error.EffortRefused, charResolve("deepseek_v41", "medium"));
     const folded = try charResolve("qwen4_exp", "max");
     try std.testing.expectEqualStrings("xhigh", folded.effort.?);
@@ -1534,7 +1385,7 @@ test "effort table: a request's own budget outranks the table's cap" {
 }
 
 test "effort table: /v1/models rows follow the served table, with each word's template value" {
-    try test_note.needArchs(&.{ "qwen4", "mimo2", "dsv41" });
+    try test_note.needArchs(&.{ "qwen4", "dsv41" });
     defer resetTables();
     const a = std.testing.allocator;
     {
@@ -1550,16 +1401,13 @@ test "effort table: /v1/models rows follow the served table, with each word's te
     const row = try reasoningEffortsJson(a, &.{ .model_type = "qwen4_exp" });
     defer a.free(row);
     try std.testing.expectEqualStrings(",\"reasoning_efforts\":[\"off\",\"medium\",\"high\",\"xhigh\"],\"reasoning_effort_budgets\":{\"medium\":8192,\"high\":64},\"reasoning_effort_values\":{\"medium\":\"medium\",\"high\":\"medium\",\"xhigh\":\"xhigh\"},\"default_reasoning_effort\":\"high\"", row);
-    const mimo = try reasoningEffortsJson(a, &.{ .model_type = "mimo_v2" });
-    defer a.free(mimo);
-    try std.testing.expectEqualStrings(",\"reasoning_efforts\":[\"off\",\"on\"],\"reasoning_effort_budgets\":{},\"reasoning_effort_values\":{},\"default_reasoning_effort\":\"on\"", mimo);
 }
 
 const OffSurface = enum { chat, anthropic, responses };
 
 /// What `surface`'s handler resolves for `body` before the render (no `effortWordOnly` template).
 /// A test body's fields checked for `surface`: a body the table refuses is a test defect.
-fn checkedOf(comptime surface: request_fields.Surface, root: std.json.ObjectMap) error{RequestRefused}!request_fields.Checked(surface) {
+pub fn checkedOf(comptime surface: request_fields.Surface, root: std.json.ObjectMap) error{RequestRefused}!request_fields.Checked(surface) {
     var buf: [256]u8 = undefined;
     return switch (request_fields.check(surface, &buf, root)) {
         .ok => |c| c,
@@ -1597,7 +1445,7 @@ const OffDefault = enum { think_flag, table };
 
 /// `--think off`, or the family table's default `off`; the other cleared.
 fn setOffDefault(how: OffDefault, f: effort_mod.Family) void {
-    effort_mod.think_effort_flag = if (how == .think_flag) .off else null;
+    effort_mod.shared().think_effort_flag = if (how == .think_flag) .off else null;
     effort_mod.publish(f, if (how == .table) .{ .default = .off } else .{});
 }
 
@@ -1607,8 +1455,8 @@ test "effort off default: Qwen stays off on chat, Anthropic and Responses for a 
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    const saved = effort_mod.think_effort_flag;
-    defer effort_mod.think_effort_flag = saved;
+    const saved = effort_mod.shared().think_effort_flag;
+    defer effort_mod.shared().think_effort_flag = saved;
     defer effort_mod.publish(.qwen4_exp, .{});
     const config = model_mod.ModelConfig{ .model_type = "qwen4_exp" };
     const cases = [_]struct { OffSurface, []const u8 }{
@@ -1644,8 +1492,8 @@ test "effort off default: a Qwen request naming an effort word or a budget still
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    const saved = effort_mod.think_effort_flag;
-    defer effort_mod.think_effort_flag = saved;
+    const saved = effort_mod.shared().think_effort_flag;
+    defer effort_mod.shared().think_effort_flag = saved;
     defer effort_mod.publish(.qwen4_exp, .{});
     const config = model_mod.ModelConfig{ .model_type = "qwen4_exp" };
     // Surface, body, budget, and the word whose render it is: a budget alone thinks at low, the level silence renders.
@@ -1672,15 +1520,14 @@ test "effort off default: a Qwen request naming an effort word or a budget still
     }
 }
 
-test "effort off default: DeepSeek and GLM resolve and render as before" {
-    try test_note.needArchs(&.{ "glm5", "dsv41" });
+test "effort off default: DeepSeek resolves and renders as before" {
+    try test_note.needArchs(&.{"dsv41"});
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    const saved = effort_mod.think_effort_flag;
-    defer effort_mod.think_effort_flag = saved;
+    const saved = effort_mod.shared().think_effort_flag;
+    defer effort_mod.shared().think_effort_flag = saved;
     defer effort_mod.publish(.deepseek_v41, .{});
-    defer effort_mod.publish(.glm5_next, .{});
     const ds_template = @embedFile("fixtures/dsv41_chat_template.jinja");
     const ds = model_mod.ModelConfig{ .model_type = "deepseek_v41" };
     const ds_high = (try reasoningEffortFromWord("high", false, effort_mod.servedArms("deepseek_v41").?.slice())).sends;
@@ -1703,29 +1550,13 @@ test "effort off default: DeepSeek and GLM resolve and render as before" {
             try testing.expectEqualStrings(want, try renderHi(a, ds_template, t.enable, t.template));
         }
     }
-    // GLM cannot think off: `--think off` does not bind on it, and every surface keeps its default.
-    const glm_template = @embedFile("fixtures/glm53_chat_template.jinja");
-    const glm = model_mod.ModelConfig{ .model_type = "glm5_next" };
-    for ([_]OffSurface{ .chat, .anthropic, .responses }) |surface| {
-        // Messages has no `enable_thinking`: its on switch is a `thinking` object.
-        const on = if (surface == .anthropic) "{\"thinking\":{\"type\":\"enabled\"}}" else "{\"enable_thinking\":true}";
-        for ([_][]const u8{ "{}", on }) |body| {
-            effort_mod.think_effort_flag = null;
-            const before = try surfaceThinking(a, surface, &glm, body);
-            effort_mod.think_effort_flag = .off;
-            const t = try surfaceThinking(a, surface, &glm, body);
-            try testing.expect(t.enable);
-            try testing.expectEqual(before.budget, t.budget);
-            try testing.expectEqualStrings(try renderHi(a, glm_template, before.enable, before.template), try renderHi(a, glm_template, t.enable, t.template));
-        }
-    }
 }
 
 test "effort table: a request resolves against one table while a save publishes another" {
     defer effort_mod.publish(.qwen4_exp, .{});
-    const saved = effort_mod.think_effort_flag;
-    defer effort_mod.think_effort_flag = saved;
-    effort_mod.think_effort_flag = null;
+    const saved = effort_mod.shared().think_effort_flag;
+    defer effort_mod.shared().think_effort_flag = saved;
+    effort_mod.shared().think_effort_flag = null;
     const Flipper = struct {
         fn run(stop: *std.atomic.Value(bool)) void {
             var off = true;
@@ -1748,14 +1579,14 @@ test "effort table: a request resolves against one table while a save publishes 
     }
 }
 
-test "effort table: with off unoffered, chat, Anthropic and Responses refuse a request that turns thinking off, as GLM does" {
-    try test_note.needArchs(&.{ "qwen4", "glm5", "dsv41" });
+test "effort table: with off unoffered, chat, Anthropic and Responses refuse a request that turns thinking off, as Step-5 does" {
+    try test_note.needArchs(&.{ "qwen4", "dsv41" });
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    const saved = effort_mod.think_effort_flag;
-    defer effort_mod.think_effort_flag = saved;
-    effort_mod.think_effort_flag = null;
+    const saved = effort_mod.shared().think_effort_flag;
+    defer effort_mod.shared().think_effort_flag = saved;
+    effort_mod.shared().think_effort_flag = null;
     defer effort_mod.publish(.qwen4_exp, .{});
     defer effort_mod.publish(.deepseek_v41, .{});
     const asks_off = [_]struct { OffSurface, []const u8 }{
@@ -1782,8 +1613,7 @@ test "effort table: with off unoffered, chat, Anthropic and Responses refuse a r
         }
     }
     const snap = effort_mod.snapshot();
-    for ([_]?[]const u8{ "glm5_next", arch_chat.modelTypeOf("step5") }) |maybe_mt| {
-        const mt = maybe_mt orelse continue;
+    if (arch_chat.modelTypeOf("step5")) |mt| {
         const cfg = model_mod.ModelConfig{ .model_type = mt };
         for (asks_off) |c| try testing.expect(thinkingOffRefused(&cfg, &snap, (try surfaceThinking(a, c[0], &cfg, c[1])).enable));
         for (thinks) |c| try testing.expect(!thinkingOffRefused(&cfg, &snap, (try surfaceThinking(a, c[0], &cfg, c[1])).enable));
@@ -1795,9 +1625,9 @@ test "effort table: Step-5 refuses thinking off on every surface and names its 4
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    const saved = effort_mod.think_effort_flag;
-    defer effort_mod.think_effort_flag = saved;
-    effort_mod.think_effort_flag = null;
+    const saved = effort_mod.shared().think_effort_flag;
+    defer effort_mod.shared().think_effort_flag = saved;
+    effort_mod.shared().think_effort_flag = null;
 
     const cfg = model_mod.ModelConfig{ .model_type = "step5_vl" };
     const snap = effort_mod.snapshot();
@@ -1851,14 +1681,14 @@ test "effort table: a non-word effort is refused on every surface, a word or nul
 }
 
 test "issue #698: chat_template_kwargs.reasoning_effort falls back behind top-level reasoning_effort on every turn" {
-    try test_note.needArchs(&.{ "qwen4", "glm5" });
+    try test_note.needArchs(&.{ "qwen4", "step5" });
     const qwen4_template = @embedFile("fixtures/qwen4_moe_chat_template.jinja");
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    const saved = effort_mod.think_effort_flag;
-    defer effort_mod.think_effort_flag = saved;
-    effort_mod.think_effort_flag = null;
+    const saved = effort_mod.shared().think_effort_flag;
+    defer effort_mod.shared().think_effort_flag = saved;
+    effort_mod.shared().think_effort_flag = null;
 
     const q4_arms = effort_mod.servedArms("qwen4_moe").?;
     // 1. chat_template_kwargs.reasoning_effort resolves word, off, folds, and unknown-word refusal.
@@ -1899,12 +1729,12 @@ test "issue #698: chat_template_kwargs.reasoning_effort falls back behind top-le
     }
     // 3. Under --think off on Qwen, chat_template_kwargs.reasoning_effort still turns thinking on.
     {
-        effort_mod.think_effort_flag = .off;
+        effort_mod.shared().think_effort_flag = .off;
         const cfg = model_mod.ModelConfig{ .model_type = "qwen4_moe" };
         const t = try surfaceThinking(a, .chat, &cfg, "{\"chat_template_kwargs\":{\"reasoning_effort\":\"xhigh\"}}");
         try testing.expect(t.enable);
         try testing.expectEqualStrings("xhigh", t.template.?);
-        effort_mod.think_effort_flag = null;
+        effort_mod.shared().think_effort_flag = null;
     }
     // 4. Mid-conversation effort switch renders distinct system effort headers and distinct TokenizeCache keys.
     {
@@ -1927,11 +1757,11 @@ test "issue #698: chat_template_kwargs.reasoning_effort falls back behind top-le
         const k2 = try tokenize_cache_mod.TokenizeCache.keyFor(a, &msgs, null, null, turn2.enable, turn2.template, false, null);
         try testing.expect(!std.mem.eql(u8, k1.bytes, k2.bytes));
     }
-    // 5. GLM refuses chat_template_kwargs.reasoning_effort: "off".
+    // 5. Step-5 refuses chat_template_kwargs.reasoning_effort: "off".
     {
-        const glm_arms = effort_mod.servedArms("glm5_next").?;
+        const s5_arms = effort_mod.servedArms("step5_vl").?;
         const p = try std.json.parseFromSlice(std.json.Value, a, "{\"chat_template_kwargs\":{\"reasoning_effort\":\"off\"}}", .{});
-        try expectError(error.EffortRefused, parseReasoningEffort(p.value.object, false, glm_arms.slice()));
+        try expectError(error.EffortRefused, parseReasoningEffort(p.value.object, false, s5_arms.slice()));
     }
 }
 

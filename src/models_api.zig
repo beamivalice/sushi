@@ -16,31 +16,26 @@ const model_weights = @import("model_weights.zig");
 const expert_quant = @import("expert_quant.zig");
 const effort_mod = @import("effort.zig");
 const log = @import("log.zig");
-const scheduler_mod = @import("scheduler.zig");
+const scheduler_mod = @import("scheduler/state.zig");
 const slot_admission = @import("slot_admission.zig");
-const model_load = @import("model_load.zig");
+const model_load = @import("model_load/settings.zig");
 const model_registry_mod = @import("model_registry.zig");
 const model_discovery = @import("model_discovery.zig");
 const bills_ledger = @import("billing/ledger_plan.zig");
 const bills_machine = @import("billing/machine.zig");
-const bills_mlx = @import("billing/legacy_mlx.zig");
 const bills_policy = @import("billing/policy.zig");
 const bills_refusal = @import("billing/refusal.zig");
 const streaming_budget = @import("billing/budget.zig");
 const model_settings = @import("model_settings.zig");
 const loop_spec = @import("loop_spec.zig");
-const loop_download = @import("loop_download.zig");
+const host_call = @import("host_call.zig");
 const metrics = @import("status.zig");
-const arch_chat = @import("arch/chat.zig");
 const arch_config = @import("arch/config.zig");
 const arch_flags = @import("arch/flags.zig");
 const arch_kv_offload = @import("arch/kv_offload.zig");
 const kv_offload_types = @import("kv_offload/types.zig");
 const arch_serve = @import("arch/handle.zig");
-const cooler_side = @import("cooler_side.zig");
 const residency_policy = @import("billing/residency.zig");
-const update_mod = @import("update.zig");
-const pack_update = @import("pack_update.zig");
 const LoadedModel = model_registry_mod.LoadedModel;
 const io_util = @import("io_util.zig");
 const version_mod = @import("version.zig");
@@ -49,6 +44,7 @@ const flag_value = @import("flag_value.zig");
 const nowSecs = io_util.nowSecs;
 const testing = std.testing;
 const server_state = @import("server_state.zig");
+const runtime_state = @import("runtime_state.zig");
 const json_text = @import("text/json_text.zig");
 const disk_placement = @import("disk_placement.zig");
 const http_conn = @import("http_conn.zig");
@@ -126,7 +122,7 @@ pub fn streamingRowPartWith(buf: []u8, candidate: bool, required: bool, memory_b
 /// `/props` for diagnostics. The context we actually SERVE is `autoContextFor`,
 /// which reserves headroom below it.
 fn computeMaxSafeContext(config: *const model_mod.ModelConfig) u32 {
-    const memory_ctx = bills_mlx.computeMemoryContext(config);
+    const memory_ctx = bills_ledger.computeMemoryContext(config);
     const max_pos = config.contextCap();
     return if (max_pos > 0) @min(memory_ctx, max_pos) else memory_ctx;
 }
@@ -140,8 +136,8 @@ test "bf16 streaming marker is a property of the checkpoint, not of the launch f
     try std.testing.expect(!streamingStubMarker("not_a_served_arch", true, true));
 }
 
-test "a quantized or resident-bf16 pack is streaming capable without requiring streaming, while stream-only archs still require it" {
-    try test_note.needArchs(&.{ "qwen4", "mimo2" });
+test "a quantized or resident-bf16 pack is streaming capable without requiring streaming" {
+    try test_note.needArchs(&.{"qwen4"});
     try std.testing.expect(streamingStubMarker("qwen4_exp", true, true));
     try std.testing.expect(streamingStubMarker("qwen4_moe", true, true));
     try std.testing.expect(!streamingRequiredMarker("qwen4_exp", 0, false, true, true));
@@ -149,11 +145,6 @@ test "a quantized or resident-bf16 pack is streaming capable without requiring s
     try std.testing.expect(!streamingRequiredMarker("qwen4_exp", 4, false, true, true));
     try std.testing.expect(!streamingRequiredMarker("qwen4_exp", 8, false, true, true));
     try std.testing.expect(!streamingRequiredMarker("not_a_served_arch", 0, false, true, true));
-    // A pack with no `quantization` block names no config-wide width, so the
-    // width alone cannot tell it from a dense checkpoint.
-    try std.testing.expect(streamingRequiredMarker("mimo_v2", 0, false, true, true));
-    try std.testing.expect(!streamingRequiredMarker("mimo_v2", 0, true, true, true));
-    try std.testing.expect(streamingStubMarker("mimo_v2", true, true));
 }
 
 test "the streaming markers read the ONE arch gate: no other arch carries them" {
@@ -170,7 +161,7 @@ test "the streaming markers read the ONE arch gate: no other arch carries them" 
 }
 
 test "an unloaded qwen4 stub is text-only only when the checkpoint must stream" {
-    try test_note.needArchs(&.{ "qwen4", "mimo2" });
+    try test_note.needArchs(&.{"qwen4"});
     const t = std.testing;
     const io = t.io;
     var tmp = t.tmpDir(.{});
@@ -186,7 +177,6 @@ test "an unloaded qwen4 stub is text-only only when the checkpoint must stream" 
     defer t.allocator.free(dense_exp);
     const dense_moe = try std.fmt.allocPrint(t.allocator, "{{\"model_type\":\"qwen4_moe\",\"vision_config\":{{\"hidden_size\":1152}},{s}}}", .{geometry});
     defer t.allocator.free(dense_moe);
-    const dense_mimo = "{\"model_type\":\"mimo_v2\",\"vision_config\":{\"hidden_size\":1152},\"hidden_size\":2560,\"num_hidden_layers\":2,\"moe_layer_freq\":[0,1],\"num_experts\":512,\"num_experts_per_tok\":10,\"moe_intermediate_size\":640,\"max_position_embeddings\":262144}";
 
     var entry = model_registry_mod.LoadedModel{
         .allocator = t.allocator,
@@ -236,15 +226,6 @@ test "an unloaded qwen4 stub is text-only only when the checkpoint must stream" 
     try t.expect(std.mem.indexOf(u8, dense_moe_row, "\"streaming_required\":true") == null);
     try t.expect(std.mem.indexOf(u8, dense_moe_row, "\"vision\"") != null);
     try t.expect(std.mem.indexOf(u8, dense_moe_row, "\"image\"") != null);
-
-    // Stream-required arch without `vision_on_streamed` still sets `streaming_required` and strips vision.
-    entry.arch_hint = .static("mimo_v2");
-    try tmp.dir.writeFile(io, .{ .sub_path = "config.json", .data = dense_mimo });
-    const mimo_row = try renderModelEntry(t.allocator, io, &entry);
-    defer t.allocator.free(mimo_row);
-    try t.expect(std.mem.indexOf(u8, mimo_row, "\"streaming_required\":true") != null);
-    try t.expect(std.mem.indexOf(u8, mimo_row, "\"vision\"") == null);
-    try t.expectEqual(@as(?usize, null), std.mem.indexOf(u8, mimo_row, "\"image\""));
 }
 
 test "a model row carries bytes_linked and bytes_total beside bytes_on_disk, loaded or not" {
@@ -350,9 +331,9 @@ test "a quantized pack loaded resident advertises no streaming, the same pack st
     try t.expectEqual(@as(?usize, null), std.mem.indexOf(u8, streamed_row, "\"streaming_required\":true"));
 
     // A ready row names the load's KV scheme and where it came from.
-    const saved_kv = server_state.configured_kv_quant;
-    defer server_state.configured_kv_quant = saved_kv;
-    server_state.configured_kv_quant = null;
+    const saved_kv = runtime_state.shared().configured_kv_quant;
+    defer runtime_state.shared().configured_kv_quant = saved_kv;
+    runtime_state.shared().configured_kv_quant = null;
     const default_row = try renderModelEntry(t.allocator, io, &entry);
     defer t.allocator.free(default_row);
     try t.expect(std.mem.indexOf(u8, default_row, "\"kv_quant\":\"8\",\"kv_cache\":{\"scheme\":\"kv8\",\"source\":\"default\"}") != null);
@@ -371,99 +352,6 @@ test "a streaming row carries the marker and its ssd budget at top level" {
     try std.testing.expectEqualStrings(",\"streaming\":true,\"ssd_budget_gb\":4294967295", streamingRowPart(&buf, true, false, std.math.maxInt(u32)));
     try std.testing.expectEqualStrings(",\"streaming\":true,\"streaming_required\":true", streamingRowPart(&buf, true, true, 0));
     try std.testing.expectEqualStrings(",\"streaming\":true,\"streaming_required\":true,\"ssd_budget_gb\":60", streamingRowPart(&buf, true, true, 60));
-}
-
-test "v2 deprecation: /v1/models rows mark retiring archs and MLX-only formats while leaving kept Cooler models unmarked" {
-    const t = std.testing;
-    const io = t.io;
-    const reg = @import("arch/registry.zig");
-    var tmp = t.tmpDir(.{});
-    defer tmp.cleanup();
-    var chat_cfg = chat_mod.ChatConfig{ .chat_template = "", .bos_token = null, .eos_token = null, .add_bos_token = false, .allocator = t.allocator };
-
-    inline for (comptime std.meta.tags(reg.Tag)) |tag| {
-        const mt = reg.Mod(tag).model_types[0];
-        var sub = try tmp.dir.createDirPathOpen(io, mt, .{});
-        defer sub.close(io);
-        var path_buf: [std.fs.max_path_bytes]u8 = undefined;
-        const path_len = try sub.realPath(io, &path_buf);
-        const path = path_buf[0..path_len];
-        const stq_json = try std.fmt.allocPrint(
-            t.allocator,
-            "{{\"model_type\":\"{s}\",\"expert_quant\":{{\"format\":\"stq\",\"k\":4,\"codebook\":\"spec1\",\"window\":15,\"codebook_table\":\"spec1-w15\",\"codebook_digest\":\"37f72431\"}}}}",
-            .{mt},
-        );
-        defer t.allocator.free(stq_json);
-        try sub.writeFile(io, .{ .sub_path = "config.json", .data = stq_json });
-
-        var entry = model_registry_mod.LoadedModel{
-            .allocator = t.allocator,
-            .id = mt,
-            .path = path,
-            .bytes_on_disk = 0,
-            .arch_hint = .static(mt),
-            .config = null,
-            .weights = null,
-            .handle = null,
-            .tokenizer = null,
-            .chat_config = null,
-            .vision_encoder = null,
-            .drafter_path = "",
-            .drafter_block_size = 0,
-            .prefix_cache = null,
-            .refcount = std.atomic.Value(u32).init(0),
-            .last_used_ns = 0,
-            .bytes_resident = 0,
-            .state = .unloaded,
-            .error_name = null,
-        };
-        const stub_row = try renderModelEntry(t.allocator, io, &entry);
-        defer t.allocator.free(stub_row);
-        const want_dep = comptime reg.deprecatedInV2(tag);
-        try t.expectEqual(want_dep, std.mem.indexOf(u8, stub_row, "\"deprecated_in_v2\":true") != null);
-        if (want_dep) try t.expect(std.mem.indexOf(u8, stub_row, "sushi@1") != null);
-
-        var cfg: model_mod.ModelConfig = .{ .model_type = mt, .expert_layout = .exl3_k4, .expert_quant_codebook = .spec1, .cooler = .{ .for_test = true } };
-        entry.config = &cfg;
-        entry.chat_config = &chat_cfg;
-        entry.state = .ready;
-        const ready_row = try renderModelEntry(t.allocator, io, &entry);
-        defer t.allocator.free(ready_row);
-        try t.expectEqual(want_dep, std.mem.indexOf(u8, ready_row, "\"deprecated_in_v2\":true") != null);
-
-        if (comptime !want_dep and arch_config.coolerOptOut(tag) != null) {
-            cfg.cooler.ask = .flag;
-            const flag_row = try renderModelEntry(t.allocator, io, &entry);
-            defer t.allocator.free(flag_row);
-            try t.expect(std.mem.indexOf(u8, flag_row, "\"deprecated_in_v2\":true") != null);
-            try t.expect(std.mem.indexOf(u8, flag_row, "sushi@1") != null);
-
-            cfg.cooler.ask = .none;
-            cfg.expert_layout = .quantized_split;
-            cfg.quant_bits = 4;
-            if (reg.Mod(tag).coolerGap(&cfg) != null) {
-                const gap_ready = try renderModelEntry(t.allocator, io, &entry);
-                defer t.allocator.free(gap_ready);
-                try t.expect(std.mem.indexOf(u8, gap_ready, "\"deprecated_in_v2\":true") != null);
-
-                const affine_sub_name = mt ++ "_affine";
-                var affine_sub = try tmp.dir.createDirPathOpen(io, affine_sub_name, .{});
-                defer affine_sub.close(io);
-                var affine_path_buf: [std.fs.max_path_bytes]u8 = undefined;
-                const affine_path_len = try affine_sub.realPath(io, &affine_path_buf);
-                const affine_json = try std.fmt.allocPrint(t.allocator, "{{\"model_type\":\"{s}\",\"quantization\":{{\"bits\":4,\"group_size\":64}}}}", .{mt});
-                defer t.allocator.free(affine_json);
-                try affine_sub.writeFile(io, .{ .sub_path = "config.json", .data = affine_json });
-                entry.path = affine_path_buf[0..affine_path_len];
-                entry.config = null;
-                entry.chat_config = null;
-                entry.state = .unloaded;
-                const gap_stub = try renderModelEntry(t.allocator, io, &entry);
-                defer t.allocator.free(gap_stub);
-                try t.expect(std.mem.indexOf(u8, gap_stub, "\"deprecated_in_v2\":true") != null);
-            }
-        }
-    }
 }
 
 /// Render the JSON metadata fragment for one entry. For `.ready` entries
@@ -541,7 +429,6 @@ const ModelRowSnapshot = union(enum) {
         defaults_str: []const u8,
         pack_revision_str: []const u8,
         from_hf_cache: bool = false,
-        deprecation_notice: ?[]const u8 = null,
         loop_props: LoopProps = .{},
     };
 
@@ -567,7 +454,7 @@ const ModelRowSnapshot = union(enum) {
             const config = entry.config.?;
             const chat_config = entry.chat_config.?;
             const quantization = try modelQuantizationLabel(arena, config);
-            const ctx_len = bills_mlx.getEffectiveContextLength(config);
+            const ctx_len = bills_ledger.getEffectiveContextLength(config);
             const ctx_str = if (ctx_len > 0)
                 try std.fmt.allocPrint(arena, "{d}", .{ctx_len})
             else
@@ -589,12 +476,9 @@ const ModelRowSnapshot = union(enum) {
 
             const model_id = try arena.dupe(u8, if (entry.id.len > 0) entry.id else config.model_type);
             const efforts_part = try request_policy.reasoningEffortsJson(arena, config);
-            const drafter_loaded = entry.dflash != null;
+            const drafter_loaded = false;
             const mtp_loaded = entry.mtp != null;
-            const drafter_path_json = if (drafter_loaded)
-                try json_text.jsonEscape(arena, entry.drafter_path)
-            else
-                try arena.dupe(u8, "null");
+            const drafter_path_json = try arena.dupe(u8, "null");
             const bytes_on_disk_str = if (entry.bytes_on_disk) |b|
                 try std.fmt.allocPrint(arena, "{d}", .{b})
             else
@@ -625,16 +509,11 @@ const ModelRowSnapshot = union(enum) {
                 if (row_memory_tenths > 0 or row_weight_tenths > 0) 0 else streaming_budget.rowSsdBudgetGb(config.expert_ssd_budget_bytes, config.overrides.ssd_budget_gb),
             ));
             const kv_info = bills_policy.kvCacheFor(config);
-            var dep_buf: [384]u8 = undefined;
-            const deprecation_notice: ?[]const u8 = if (cooler_side.v2DeprecationNotice(&dep_buf, config)) |msg|
-                try arena.dupe(u8, msg)
-            else
-                null;
             return .{ .ready = .{
                 .path = try arena.dupe(u8, entry.path),
                 .model_id = model_id,
                 .model_type = try arena.dupe(u8, config.model_type),
-                .engine = if (@import("arch/handle.zig").onEngine(entry.handle, config)) "cooler" else "mlx",
+                .engine = "cooler",
                 .quantization = quantization,
                 .ctx_str = ctx_str,
                 .caps = try caps.toOwnedSlice(arena),
@@ -662,7 +541,6 @@ const ModelRowSnapshot = union(enum) {
                 .defaults_str = defaults_str,
                 .pack_revision_str = pack_revision_str,
                 .from_hf_cache = entry.from_hf_cache,
-                .deprecation_notice = deprecation_notice,
                 .loop_props = loopPropsFor(config),
             } };
         }
@@ -699,12 +577,12 @@ fn renderModelSnapshot(
 ) ![]u8 {
     switch (snap.*) {
         .ready => |s| {
-            const pack_update_part = try pack_update.rowFragment(io, allocator, s.path);
+            const pack_update_part = try host_call.packUpdateRowFragment(io, allocator, s.path);
             defer allocator.free(pack_update_part);
             var ready_loop = s.loop_props;
             if (ready_loop.supported) {
                 if (!ready_loop.baked_available) ready_loop.baked_available = loop_spec.hasBakedAdapter(io, s.path);
-                loop_download.populateLoopProps(
+                host_call.loopDownloadPopulateLoopProps(
                     allocator,
                     io,
                     &ready_loop,
@@ -720,11 +598,6 @@ fn renderModelSnapshot(
             // Only a row that has not loaded its MTP head asks the disk whether the pack ships one.
             const pack_tail = try std.fmt.allocPrint(allocator, "{s},{s}{s},\"loop\":{s}", .{ s.pack_revision_str, s.defaults_str, pack_update_part, loop_json });
             defer allocator.free(pack_tail);
-            const streaming_dep_part: []const u8 = if (s.deprecation_notice) |msg|
-                try std.fmt.allocPrint(allocator, "{s},\"deprecated_in_v2\":true,\"deprecation_notice\":{f}", .{ s.streaming_part, json_text.Str{ .s = msg } })
-            else
-                s.streaming_part;
-            defer if (s.deprecation_notice != null) allocator.free(streaming_dep_part);
             return std.fmt.allocPrint(allocator,
                 \\{{"id":{f},"object":"model","created":{d},"owned_by":"sushi","loaded":true,"state":"ready","bytes_resident":{d},"bytes_on_disk":{s},"bytes_linked":{s},"context_length":{s},"max_model_len":{s}{s},"batched_decode":{s},"capabilities":{s}{s},"input_modalities":{s},"meta":{{"architecture":{f},"engine":"{s}","vocab_size":{d},"hidden_size":{d},"num_layers":{d},"quantization":{f},"context_length":{s},"model_max_tokens":{d},"is_moe":{s},"drafter_loaded":{s},"drafter_path":{s},"mtp_loaded":{s},"mtp_available":{s},"kv_quant":"{s}","kv_cache":{{"scheme":"{s}","source":"{s}"}},"gen_temperature":{s},"gen_top_p":{s},"gen_top_k":{s},"pack_revision":{s}}}}}
             , .{
@@ -735,7 +608,7 @@ fn renderModelSnapshot(
                 s.linked_part,
                 s.ctx_str,
                 s.ctx_str,
-                streaming_dep_part,
+                s.streaming_part,
                 if (s.batched_decode) "true" else "false",
                 s.caps,
                 s.efforts_part,
@@ -802,9 +675,9 @@ fn renderModelSnapshot(
             const effective_arch = if (s.arch_hint.len > 0) s.arch_hint else sm.modelType();
             const stub_override: model_settings.Override = if (shared_settings) |settings|
                 settings.lookup(s.path)
-            else if (streaming_candidate or arch_flags.archDeclaresLoop(effective_arch) or arch_config.hasCoolerOptOutType(effective_arch)) blk: {
+            else if (streaming_candidate or arch_flags.archDeclaresLoop(effective_arch)) blk: {
                 var path_buf: [std.fs.max_path_bytes]u8 = undefined;
-                const settings_path = if (server_state.global_registry) |r| r.settings_path orelse model_settings.defaultPath(&path_buf) else model_settings.defaultPath(&path_buf);
+                const settings_path = if (server_state.shared().global_registry) |r| r.settings_path orelse model_settings.defaultPath(&path_buf) else model_settings.defaultPath(&path_buf);
                 var settings = model_settings.load(allocator, io, settings_path);
                 defer settings.deinit();
                 break :blk settings.lookup(s.path);
@@ -899,7 +772,7 @@ fn renderModelSnapshot(
 
             var stub_loop = stubLoopPropsFor(io, effective_arch, &sm, stub_override, s.path);
             if (stub_loop.supported) {
-                loop_download.populateLoopProps(
+                host_call.loopDownloadPopulateLoopProps(
                     allocator,
                     io,
                     &stub_loop,
@@ -913,30 +786,9 @@ fn renderModelSnapshot(
             const stub_loop_json = try loopPropsJson(allocator, stub_loop);
             defer allocator.free(stub_loop_json);
 
-            const stub_cooler_off: bool = blk: {
-                const stub_cfg: model_mod.ModelConfig = .{ .model_type = effective_arch };
-                break :blk arch_flags.coolerSettingOf(&stub_cfg, stub_override) == false;
-            };
-            var stub_dep_buf: [384]u8 = undefined;
-            const stub_dep_part: []const u8 = if (cooler_side.stubV2DeprecationNotice(&stub_dep_buf, effective_arch, .{
-                .found = sm.found,
-                .quant_bits = sm.quant_bits,
-                .expert_quant_present = sm.expert_quant_present,
-                .expert_quant_codebook = sm.expert_quant_codebook,
-                .trunk_quant_present = sm.trunk_quant_present,
-                .trunk_quant_codebook = sm.trunk_quant_codebook,
-                .mtp_quant_present = sm.mtp_quant_present,
-                .mtp_quant_codebook = sm.mtp_quant_codebook,
-                .cooler_setting_off = stub_cooler_off,
-            })) |msg|
-                try std.fmt.allocPrint(allocator, ",\"deprecated_in_v2\":true,\"deprecation_notice\":{f}", .{json_text.Str{ .s = msg }})
-            else
-                &[_]u8{};
-            defer if (stub_dep_part.len > 0) allocator.free(stub_dep_part);
-
             return std.fmt.allocPrint(allocator,
-                \\{{"id":{f},"object":"model","created":0,"owned_by":"sushi","loaded":false,"state":"{s}","bytes_resident":0,"bytes_on_disk":{s},"bytes_linked":{d}{s}{s}{s}{s}{s}{s}{s}{s},"meta":{{{s}{s}{s}"bytes_on_disk":{s},"loop":{s}}}}}
-            , .{ json_text.Str{ .s = s.id }, state_str, bytes_on_disk_str, s.bytes_linked, bytes_total_part, streaming_part, stub_dep_part, err_part, top_ctx_part, caps_part, efforts_part, mods_part, arch_part, engine_part, dims_part, bytes_on_disk_str, stub_loop_json });
+                \\{{"id":{f},"object":"model","created":0,"owned_by":"sushi","loaded":false,"state":"{s}","bytes_resident":0,"bytes_on_disk":{s},"bytes_linked":{d}{s}{s}{s}{s}{s}{s}{s},"meta":{{{s}{s}{s}"bytes_on_disk":{s},"loop":{s}}}}}
+            , .{ json_text.Str{ .s = s.id }, state_str, bytes_on_disk_str, s.bytes_linked, bytes_total_part, streaming_part, err_part, top_ctx_part, caps_part, efforts_part, mods_part, arch_part, engine_part, dims_part, bytes_on_disk_str, stub_loop_json });
         },
     }
 }
@@ -954,7 +806,7 @@ pub fn renderModelEntry(
 }
 
 pub fn handleModels(allocator: std.mem.Allocator, stream: *Conn) !void {
-    const registry = server_state.global_registry orelse {
+    const registry = server_state.shared().global_registry orelse {
         try http_conn.sendErrorResponse(allocator, stream, "503 Service Unavailable", "internal_error", http.not_ready_message, 503);
         return;
     };
@@ -1020,7 +872,7 @@ pub fn handleModels(allocator: std.mem.Allocator, stream: *Conn) !void {
 
 /// `GET /v1/models/{id}` (OpenAI's retrieve): the one registry row `handleModels` lists, or a 404.
 pub fn handleModelGet(allocator: std.mem.Allocator, stream: *Conn, raw_id: []const u8) !void {
-    const registry = server_state.global_registry orelse {
+    const registry = server_state.shared().global_registry orelse {
         try http_conn.sendErrorResponse(allocator, stream, "503 Service Unavailable", "internal_error", http.not_ready_message, 503);
         return;
     };
@@ -1058,7 +910,7 @@ pub fn handleModelGet(allocator: std.mem.Allocator, stream: *Conn, raw_id: []con
 /// `POST /v1/models/rescan`: re-walk the boot roots, register stubs for new dirs, drop entries whose folder is gone and
 /// clear failed loads (`ModelRegistry.rescan`). Answers `{"added":N,"removed":M}`.
 pub fn handleModelsRescan(allocator: std.mem.Allocator, stream: *Conn) !void {
-    const registry = server_state.global_registry orelse {
+    const registry = server_state.shared().global_registry orelse {
         try http_conn.sendErrorResponse(allocator, stream, "503 Service Unavailable", "internal_error", http.not_ready_message, 503);
         return;
     };
@@ -1101,15 +953,11 @@ fn estimateForPreview(
         .model_type = effective_arch,
         .quant_bits = sm.quant_bits,
     };
-    applyStubQuantFields(&probe_cfg, &sm);
-    const arch_tag = arch_config.tagOf(&probe_cfg);
-    probe_cfg.cooler.flag = if (arch_tag) |t| (if (model_mod.cooler_off.contains(t)) false else null) else null;
-    const has_cooler_opt_out = if (arch_tag) |tag| switch (tag) {
-        inline else => |t| arch_config.coolerOptOut(t) != null,
-    } else false;
-    if (has_cooler_opt_out and !sm.expert_quant_present and sm.quant_bits == 0 and !sm.trunk_quant_present and !sm.mtp_quant_present) {
+    model_discovery.applyStubQuantFields(&probe_cfg, &sm);
+    const has_format_gap = arch_config.hasCoolerGap(&probe_cfg);
+    if (has_format_gap and !sm.expert_quant_present and sm.quant_bits == 0 and !sm.trunk_quant_present and !sm.mtp_quant_present) {
         // `ModelConfig.expert_layout` defaults to `.bf16_fused`; probe `model.safetensors.index.json`
-        // so non-BF16/missing-index opt-out packs do not inherit `.bf16_fused` by default.
+        // so non-BF16/missing-index packs do not inherit `.bf16_fused` by default.
         const probed: ?expert_quant.Layout = if (std.math.cast(u16, sm.num_hidden_layers)) |layers| blk: {
             if (layers == 0) break :blk null;
             const first_moe: u16 = std.math.cast(u16, sm.first_moe_layer) orelse 0;
@@ -1117,17 +965,11 @@ fn estimateForPreview(
         } else null;
         probe_cfg.expert_layout = probed orelse .quantized_split;
     }
-    if (comptime @import("builtin").is_test) {
-        const test_on_cooler: ?bool = if (server_state.global_scheduler) |sch| sch.test_on_cooler else server_state.server_config.test_on_cooler;
-        if (test_on_cooler) |on| cooler_side.forTest(&probe_cfg, on);
-    }
-    probe_cfg.overrides.cooler = arch_flags.coolerSettingOf(&probe_cfg, o);
-    probe_cfg.stampCooler();
     const on_ledger = bills_ledger.ledgerArch(&probe_cfg);
 
-    const sch_mem_tenths: u32 = if (server_state.global_scheduler) |sch| sch.memory_budget_tenths else 0;
-    const sch_weight_tenths: u32 = if (server_state.global_scheduler) |sch| sch.weight_budget_tenths else 0;
-    const sch_ssd_bytes: u64 = if (server_state.global_scheduler) |sch| sch.ssd_budget_bytes else 0;
+    const sch_mem_tenths: u32 = if (server_state.shared().global_scheduler) |sch| sch.memory_budget_tenths else 0;
+    const sch_weight_tenths: u32 = if (server_state.shared().global_scheduler) |sch| sch.weight_budget_tenths else 0;
+    const sch_ssd_bytes: u64 = if (server_state.shared().global_scheduler) |sch| sch.ssd_budget_bytes else 0;
     const supports_streaming = expert_quant.isExpertStreamingArch(effective_arch) and streaming_index_complete;
     const budget = streaming_budget.resolveBudgetDual(
         sch_mem_tenths,
@@ -1149,7 +991,7 @@ fn estimateForPreview(
     const estimate_bytes: u64 = if (budget.bytes > 0 and supports_streaming)
         budget.bytes
     else blk: {
-        const disk_est = model_load.gateEstimateBytes(bytes_on_disk, sm.num_hidden_layers, sm.hidden_size);
+        const disk_est = bills_policy.gateEstimateBytes(bytes_on_disk, sm.num_hidden_layers, sm.hidden_size);
         if (supports_streaming) {
             if (parsed_cfg_opt) |*cfg_ref| {
                 if (streaming_budget.ramDefaultTierFor(cfg_ref)) |tier| {
@@ -1176,14 +1018,12 @@ fn estimateForPreview(
             cfg.overrides.max_kv_tokens = o.max_kv_tokens;
             cfg.overrides.yarn_factor = o.yarn_factor;
             cfg.overrides.mtp = o.mtp;
-            cfg.cooler = probe_cfg.cooler;
-            cfg.overrides.cooler = probe_cfg.overrides.cooler;
             @import("settings_resolve.zig").resolveConcurrencyWith(cfg, .{
-                .max_concurrent_flag = server_state.max_concurrent_flag,
+                .max_concurrent_flag = runtime_state.shared().max_concurrent_flag,
                 .server_max_concurrent = model_settings.server(settings).max_concurrent,
             });
             const conc = @max(cfg.max_concurrent, 1);
-            const mtp_choice = model_settings.MtpChoice.resolve(if (server_state.global_scheduler) |sch| sch.mtp else null, o.mtp, model_settings.default_mtp);
+            const mtp_choice = model_settings.MtpChoice.resolve(if (server_state.shared().global_scheduler) |sch| sch.mtp else null, o.mtp, model_settings.default_mtp);
             const is_streamed_preview = @import("expert_plan.zig").expertStreamingEngaged(supports_streaming, cfg.expertStreamingRequired(), budget.bytes);
             cfg.stream_mtp_head = if (mtp_choice.on) blk_mtp: {
                 const ships = arch_serve.shipsHead(io, allocator, cfg, path) orelse sm.has_mtp;
@@ -1195,7 +1035,7 @@ fn estimateForPreview(
                 }
                 break :blk_mtp true;
             } else false;
-            const kv_flag = if (server_state.global_scheduler) |sch| sch.kv_quant else null;
+            const kv_flag = if (server_state.shared().global_scheduler) |sch| sch.kv_quant else null;
             const kv_launch = bills_policy.kvCacheForLaunch(cfg, kv_flag);
             const kv_bits: u8 = if (kv_launch.config.isQuant()) kv_launch.config.bits else 16;
             const total_room: u64 = blk: {
@@ -1212,7 +1052,7 @@ fn estimateForPreview(
                 var dir_buf: [std.fs.max_path_bytes]u8 = undefined;
                 const offload_dir = disk_placement.kvOffloadDir(server_state.activeKvOffloadDir(io, &ovr_buf), &dir_buf);
                 const free_bytes: ?u64 = if (disk_placement.volumeSpaceNear(offload_dir)) |v| v.free else null;
-                const ctx_flag: u32 = if (server_state.global_scheduler) |sch| sch.ctx_size_flag else 0;
+                const ctx_flag: u32 = if (server_state.shared().global_scheduler) |sch| sch.ctx_size_flag else 0;
                 const load_ctx = model_settings.contextPick(ctx_flag, cfg.overrides.ctx);
                 const target_ctx: u32 = if (load_ctx.value > 0) load_ctx.value else @min(cfg.contextCap(), bills_ledger.ledgerAutoWindow(cfg));
                 const bill = arch_kv_offload.loadSpillBill(cfg, kv_bits, target_ctx, conc, free_bytes, load_ctx.value == 0);
@@ -1330,7 +1170,7 @@ fn renderLoadPreviewEntry(
 /// unloaded or would cede static-ledger headroom (idle vs D86 parked flush) before loading a target model, or which
 /// pinned active models prevent admission. Never mutates registry state, refcounts, reservations, or donor ledgers.
 pub fn handleModelsLoadPreview(allocator: std.mem.Allocator, stream: *Conn, raw_path: []const u8) !void {
-    const registry = server_state.global_registry orelse {
+    const registry = server_state.shared().global_registry orelse {
         try http_conn.sendErrorResponse(allocator, stream, "503 Service Unavailable", "internal_error", http.not_ready_message, 503);
         return;
     };
@@ -1532,7 +1372,7 @@ pub fn handleModelsLoadPreview(allocator: std.mem.Allocator, stream: *Conn, raw_
 /// through `/v1/chat/completions` server-side.
 fn resolvedTotalSlots(config: ?*const model_mod.ModelConfig) u32 {
     if (config) |c| return @max(c.max_concurrent, 1);
-    return @max(server_state.max_concurrent_flag orelse server_state.maxConcurrentFile() orelse server_state.max_concurrent, 1);
+    return @max(runtime_state.shared().max_concurrent_flag orelse server_state.maxConcurrentFile() orelse runtime_state.shared().max_concurrent, 1);
 }
 
 const ProcessMemory = struct {
@@ -1603,8 +1443,8 @@ fn renderMemoryObject(
 
 /// KV of the hot prefix caches and the live slots; 0 before a scheduler exists.
 fn processKvCacheBytes() u64 {
-    const sch = server_state.global_scheduler orelse return 0;
-    return cache_stats.process.hot_bytes.load(.monotonic) + sch.resident_live_kv_bytes.load(.monotonic);
+    const sch = server_state.shared().global_scheduler orelse return 0;
+    return cache_stats.shared().process.hot_bytes.load(.monotonic) + sch.resident_live_kv_bytes.load(.monotonic);
 }
 
 /// The /props "batching" object: whether the loaded model rides the batched
@@ -1630,91 +1470,12 @@ fn ngramWarmPropsJson(allocator: std.mem.Allocator, bytes: u64, total: u64) ![]u
 }
 
 /// Arch-neutral looped-decoder metadata exposed in `/props` `settings.loop`, `/v1/models` `meta.loop`, and `/v1/settings`.
-pub const LoopProps = struct {
-    supported: bool = false,
-    exit_supported: bool = false,
-    baked_available: bool = false,
-    active: bool = false,
-    depth: u32 = 1,
-    trained_passes: u32 = 1,
-    default_depth: u32 = 0,
-    cd_omega: f32 = 0,
-    default_cd_omega: f32 = 0,
-    cd_ref: loop_spec.CdRef = .prev,
-    exit_cos: f32 = loop_spec.default_exit_cos,
-    source: model_mod.LoopConfig.Source = .default,
-    download_repo: ?[]const u8 = null,
-    download_bytes: u64 = 0,
-    download_blocked_reason: ?[]const u8 = null,
-    download_state: loop_spec.DownloadState = .idle,
-    download_bytes_done: u64 = 0,
-    download_error: loop_spec.SmallText(256) = .{},
-    installed_version: loop_spec.SmallText(64) = .{},
-    installed_fingerprint: loop_spec.SmallText(64) = .{},
-    latest_version: loop_spec.SmallText(64) = .{},
-    latest_fingerprint: loop_spec.SmallText(64) = .{},
-    update_available: bool = false,
-};
-
-/// Copies parsed `expert_quant`, `trunk_quant`, and `mtp_quant` facts from `StubMeta` onto a probe `ModelConfig`,
-/// failing closed whenever any of those blocks was present in `config.json` but invalid/legacy so format-gated
-/// Cooler probes (`estimateForPreview`, `stubProbeConfig`) match `qwen4_cooler.formatOf`.
-fn applyStubQuantFields(cfg: *model_mod.ModelConfig, sm: *const model_discovery.StubMeta) void {
-    if (sm.expert_quant_present) {
-        if (sm.expert_quant_codebook) |cb| {
-            cfg.expert_layout = .exl3_k4;
-            cfg.expert_quant_codebook = cb;
-        } else {
-            cfg.expert_layout = .quantized_split;
-        }
-    }
-    if (sm.trunk_quant_present) {
-        if (sm.trunk_quant_codebook) |cb| {
-            cfg.trunk_quant = .{ .codebook = cb };
-            cfg.trunk_quant_rate = sm.trunk_quant_rate;
-        } else {
-            cfg.trunk_quant = .{ .codebook = .alpha };
-            cfg.expert_layout = .quantized_split;
-        }
-    }
-    if (sm.mtp_quant_present) {
-        if (sm.mtp_quant_codebook) |cb| {
-            cfg.mtp_expert_quant = .{ .rate = .{ .n = 64 }, .codebook = cb };
-        } else {
-            cfg.mtp_expert_quant = .{ .rate = .{ .n = 64 }, .codebook = .alpha };
-            cfg.expert_layout = .quantized_split;
-        }
-    }
-}
+pub const LoopProps = loop_spec.LoopProps;
 
 /// Builds a lightweight `ModelConfig` probe from `StubMeta` and per-model settings for unloaded-stub
 /// capability checks (`/v1/models` `meta.loop` and `/v1/settings` `stubFitFrom`) so Cooler format gaps,
 /// launch opt-outs, and saved `*_cooler: false` settings gate features identically before and after load.
-pub fn stubProbeConfig(arch: []const u8, sm: *const model_discovery.StubMeta, override: model_settings.Override) model_mod.ModelConfig {
-    var cfg = model_mod.ModelConfig{
-        .model_type = arch,
-        .quant_bits = sm.quant_bits,
-    };
-    if (!sm.expert_quant_present) {
-        if (arch_config.factsOfType(arch)) |f| {
-            if (f.expert_source == .mxfp4_w123) {
-                cfg.expert_layout = .mxfp4_w123;
-            } else if (!sm.found) {
-                // Missing or unreadable config.json: fail closed for format-gated Cooler archs (e.g. qwen4_exp).
-                cfg.expert_layout = .quantized_split;
-            }
-        } else if (!sm.found) {
-            cfg.expert_layout = .quantized_split;
-        }
-    }
-    applyStubQuantFields(&cfg, sm);
-    if (arch_config.tagOf(&cfg)) |t| {
-        if (model_mod.cooler_off.contains(t)) cfg.cooler.flag = false;
-    }
-    cfg.overrides.cooler = arch_flags.coolerSettingOf(&cfg, override);
-    cfg.stampCooler();
-    return cfg;
-}
+pub const stubProbeConfig = model_discovery.stubProbeConfig;
 
 pub fn loopPropsFor(config: *const model_mod.ModelConfig) LoopProps {
     const supported = arch_flags.supportsLoop(config);
@@ -1837,7 +1598,7 @@ fn mlxPropsSettings(lm: *LoadedModel) PropsSettings {
     // This model's own tier, the four numbers from one publish.
     const disk = lm.disk_stats.snapshot();
     return .{
-        .engine = if (@import("arch/handle.zig").onEngine(lm.handle, config)) "sushi-cooler" else "mlx",
+        .engine = "sushi-cooler",
         .kv_quant = kv.wireName(),
         .kv_cache = kv_cache,
         // A static-bill load runs the chunk it fixed (D4).
@@ -1847,10 +1608,10 @@ fn mlxPropsSettings(lm: *LoadedModel) PropsSettings {
         .mtp_default_on = (if (lm.mtp) |head| head.isLookupOnly() else false) or request_admission.defaultEnableMtpForStreaming(lm.mtp != null, config.isMoe(), bills_policy.forceMtpFor(config), request_admission.nativeMeasuredMoeHead(lm), model_mod.isServedArch(config.model_type), config.expert_streaming and !config.stream_mtp_head),
         .mtp_choice = bills_policy.mtpChoiceFor(config),
         .mtp_depth = lm.mtp_depth,
-        .mtp_depth_source = if (mtp_depth_bounds.active.explicit()) "--mtp-min-depth/--mtp-max-depth" else "default",
-        .mtp_adaptive = mtp_depth_bounds.active.adaptive(spec_types.mtpAdaptiveEnabled()),
-        .max_mtp_ctx = generate_mod.max_mtp_ctx,
-        .drafter = drafterPropsName(if (lm.mtp) |head| head.kind() else null, lm.dflash != null),
+        .mtp_depth_source = if (mtp_depth_bounds.shared().active.explicit()) "--mtp-min-depth/--mtp-max-depth" else "default",
+        .mtp_adaptive = mtp_depth_bounds.shared().active.adaptive(spec_types.mtpAdaptiveEnabled()),
+        .max_mtp_ctx = generate_mod.shared().max_mtp_ctx,
+        .drafter = drafterPropsName(if (lm.mtp) |head| head.kind() else null),
         .max_concurrent = config.max_concurrent,
         .max_kv_tokens = config.max_kv_tokens,
         .reserved_tokens = lm.reserved_tokens.load(.monotonic),
@@ -1872,19 +1633,17 @@ fn mlxPropsSettings(lm: *LoadedModel) PropsSettings {
     };
 }
 
-/// `/props` `settings.drafter`: the arch's own drafter when the loaded head is one (`dspark`, `dfly2`, `dflash2`),
-/// `dflash` for a loaded DFlash drafter, else `none`. An MTP head is `settings.mtp`'s to describe.
-fn drafterPropsName(head: ?@import("spec_types.zig").Kind, dflash: bool) []const u8 {
+/// `/props` `settings.drafter`: the arch's own drafter when the loaded head is one (`dspark`),
+/// else `none`. An MTP head is `settings.mtp`'s to describe.
+fn drafterPropsName(head: ?@import("spec_types.zig").Kind) []const u8 {
     if (head) |kind| if (kind != .mtp) return @tagName(kind);
-    return if (dflash) "dflash" else "none";
+    return "none";
 }
 
-test "/props names the drafter a load drafts with: the arch's own for a DSpark or DFly2 head, none for an MTP head" {
-    try testing.expectEqualStrings("dfly2", drafterPropsName(.dfly2, false));
-    try testing.expectEqualStrings("dspark", drafterPropsName(.dspark, false));
-    try testing.expectEqualStrings("none", drafterPropsName(.mtp, false));
-    try testing.expectEqualStrings("dflash", drafterPropsName(null, true));
-    try testing.expectEqualStrings("none", drafterPropsName(null, false));
+test "/props names the drafter a load drafts with: the arch's own for a DSpark head, none for an MTP head" {
+    try testing.expectEqualStrings("dspark", drafterPropsName(.dspark));
+    try testing.expectEqualStrings("none", drafterPropsName(.mtp));
+    try testing.expectEqualStrings("none", drafterPropsName(null));
 }
 
 fn js(s: []const u8) json_text.Str {
@@ -1932,10 +1691,7 @@ fn packRevisionJson(allocator: std.mem.Allocator, config: *const model_mod.Model
 }
 
 test "packRevisionJson is the id, or null for a legacy pack" {
-    const fx = arch_chat.Fixtures("qwen4");
-    if (!@hasDecl(fx, "yarn")) return error.SkipZigTest;
-    const stamped_json = try std.mem.concat(testing.allocator, u8, &.{ "{\"pack_revision\":{\"id\":\"2.0\"},", fx.yarn[1..] });
-    defer testing.allocator.free(stamped_json);
+    const stamped_json = "{\"pack_revision\":{\"id\":\"2.0\"},\"model_type\":\"generic\"}";
     var cfg = try model_parse.parseConfigFromJson(testing.allocator, stamped_json);
     defer cfg.deinit(testing.allocator);
     const stamped = try packRevisionJson(testing.allocator, &cfg);
@@ -1961,7 +1717,7 @@ fn volumePropsJson(allocator: std.mem.Allocator, volume: disk_placement.CacheVol
 
 fn resolvePropsFastModel(io: std.Io, primary_id: ?[]const u8, cfg_buf: *[flag_value.MAX_FAST_MODEL_BYTES]u8) fast_model.FastModelResolution {
     const configured = server_state.configuredFastModel(io, cfg_buf);
-    if (server_state.global_registry) |reg| {
+    if (server_state.shared().global_registry) |reg| {
         return reg.resolveFastModelWithProbe(configured, primary_id, .{ .log_fallback = false });
     }
     if (configured) |c| {
@@ -1972,7 +1728,7 @@ fn resolvePropsFastModel(io: std.Io, primary_id: ?[]const u8, cfg_buf: *[flag_va
 
 fn transferProps(a: std.mem.Allocator, identity: ?@import("cache_transfer.zig").Identity) ![]u8 {
     const adaptive = @import("adaptive_serving.zig");
-    const rt = adaptive.current orelse return a.dupe(u8, "");
+    const rt = adaptive.currentPtr().* orelse return a.dupe(u8, "");
     const svc = adaptive.service(rt);
     const obj = try svc.renderPropsFor(a, rt.controller.cache_rdma, identity);
     defer a.free(obj);
@@ -1981,7 +1737,7 @@ fn transferProps(a: std.mem.Allocator, identity: ?@import("cache_transfer.zig").
 
 pub fn handleProps(allocator: std.mem.Allocator, stream: *Conn, lm: *LoadedModel) !void {
     const config = lm.config.?;
-    const ctx_len = bills_mlx.getEffectiveContextLength(config);
+    const ctx_len = bills_ledger.getEffectiveContextLength(config);
     const ctx_str = if (ctx_len > 0) blk: {
         break :blk try std.fmt.allocPrint(allocator, "{d}", .{ctx_len});
     } else try std.fmt.allocPrint(allocator, "0", .{});
@@ -2018,7 +1774,7 @@ pub fn handleProps(allocator: std.mem.Allocator, stream: *Conn, lm: *LoadedModel
     var settings = propsSettingsFor(lm);
     if (settings.loop.supported) {
         if (!settings.loop.baked_available) settings.loop.baked_available = loop_spec.hasBakedAdapter(stream.io, lm.path);
-        loop_download.populateLoopProps(
+        host_call.loopDownloadPopulateLoopProps(
             allocator,
             stream.io,
             &settings.loop,
@@ -2032,9 +1788,9 @@ pub fn handleProps(allocator: std.mem.Allocator, stream: *Conn, lm: *LoadedModel
     settings.prefix_cache_volume_json = volume_json;
     const settings_json = try settingsPropsJson(allocator, settings);
     defer allocator.free(settings_json);
-    const update_json = try update_mod.propsJson(allocator);
+    const update_json = try host_call.updatePropsJson(allocator);
     defer allocator.free(update_json);
-    const fallbacks_json = try templateFallbacksPropsJson(allocator, chat_mod.template_fallbacks.load(.monotonic));
+    const fallbacks_json = try templateFallbacksPropsJson(allocator, chat_mod.shared().template_fallbacks.load(.monotonic));
     defer allocator.free(fallbacks_json);
     const revision_json = try packRevisionJson(allocator, config);
     defer allocator.free(revision_json);
@@ -2136,7 +1892,7 @@ pub fn handlePropsNoModel(allocator: std.mem.Allocator, stream: *Conn) !void {
     const available_mem = metrics.getAvailableMemBytes();
     const memory = try renderMemoryObject(allocator, process.active, process.peak, available_mem, 0, gpu_mem.cacheBytes(), processKvCacheBytes(), process, "");
     defer allocator.free(memory);
-    const update_json = try update_mod.propsJson(allocator);
+    const update_json = try host_call.updatePropsJson(allocator);
     defer allocator.free(update_json);
     const transfer_json = try transferProps(allocator, null);
     defer allocator.free(transfer_json);
@@ -2356,7 +2112,7 @@ test "settingsPropsJson: /props names the effective serving settings a benchmark
     try testing.expectEqual(@as(i64, 7 << 30), pc.get("disk_written_bytes").?.integer);
     try testing.expectEqual(@as(i64, 5), pc.get("disk_entries").?.integer);
 
-    const exact = try settingsPropsJson(testing.allocator, .{ .engine = "mlx", .kv_quant = "q4", .prefill_chunk = 4096, .mtp_loaded = false, .mtp_default_on = false, .mtp_depth = 3, .mtp_adaptive = false, .max_mtp_ctx = 0, .drafter = "dflash", .max_concurrent = 1, .prefix_cache_mem_bytes = 0, .prefix_cache_disk_bytes = 4096, .prefix_cache_ram_enabled = false });
+    const exact = try settingsPropsJson(testing.allocator, .{ .engine = "mlx", .kv_quant = "q4", .prefill_chunk = 4096, .mtp_loaded = false, .mtp_default_on = false, .mtp_depth = 3, .mtp_adaptive = false, .max_mtp_ctx = 0, .drafter = "dspark", .max_concurrent = 1, .prefix_cache_mem_bytes = 0, .prefix_cache_disk_bytes = 4096, .prefix_cache_ram_enabled = false });
     defer testing.allocator.free(exact);
     var ep = try std.json.parseFromSlice(std.json.Value, testing.allocator, exact[",\"settings\":".len..], .{});
     defer ep.deinit();
@@ -2454,31 +2210,31 @@ test "renderPropsBody keeps fields the Swift app + integration tests rely on" {
     defer testing.allocator.free(body0);
     try testing.expect(std.mem.indexOf(u8, body0, "\"total_slots\":1") != null);
 
-    const saved_flag = server_state.max_concurrent_flag;
+    const saved_flag = runtime_state.shared().max_concurrent_flag;
     const saved_file = server_state.maxConcurrentFile();
-    const saved_val = server_state.max_concurrent;
+    const saved_val = runtime_state.shared().max_concurrent;
     defer {
-        server_state.max_concurrent_flag = saved_flag;
+        runtime_state.shared().max_concurrent_flag = saved_flag;
         server_state.setMaxConcurrentFile(saved_file);
-        server_state.max_concurrent = saved_val;
+        runtime_state.shared().max_concurrent = saved_val;
     }
-    server_state.max_concurrent_flag = null;
+    runtime_state.shared().max_concurrent_flag = null;
     server_state.setMaxConcurrentFile(null);
-    server_state.max_concurrent = 1;
+    runtime_state.shared().max_concurrent = 1;
     try testing.expectEqual(@as(u32, 1), resolvedTotalSlots(null));
     server_state.setMaxConcurrentFile(3);
     try testing.expectEqual(@as(u32, 3), resolvedTotalSlots(null));
-    server_state.max_concurrent_flag = 6;
+    runtime_state.shared().max_concurrent_flag = 6;
     try testing.expectEqual(@as(u32, 6), resolvedTotalSlots(null));
 }
 
 test "/v1/models rows, loaded or not, name each model's effort words and the one a silent request runs at" {
-    try test_note.needArchs(&.{ "qwen4", "mimo2", "glm5", "dsv41" });
+    try test_note.needArchs(&.{ "qwen4", "dsv41" });
     const t = std.testing;
     const io = t.io;
-    const saved = effort_mod.think_effort_flag;
-    defer effort_mod.think_effort_flag = saved;
-    effort_mod.think_effort_flag = null;
+    const saved = effort_mod.shared().think_effort_flag;
+    defer effort_mod.shared().think_effort_flag = saved;
+    effort_mod.shared().think_effort_flag = null;
     var tmp = t.tmpDir(.{});
     defer tmp.cleanup();
     try tmp.dir.writeFile(io, .{ .sub_path = "chat_template.jinja", .data = "{{ messages }}" });
@@ -2492,8 +2248,6 @@ test "/v1/models rows, loaded or not, name each model's effort words and the one
         .{ .arch = "qwen4_exp", .gen = "{}", .want = ",\"reasoning_efforts\":[\"off\",\"low\",\"medium\",\"xhigh\"],\"reasoning_effort_budgets\":{\"low\":2048,\"medium\":8192},\"reasoning_effort_values\":{\"low\":\"low\",\"medium\":\"medium\",\"xhigh\":\"xhigh\"},\"default_reasoning_effort\":\"medium\"" },
         .{ .arch = "qwen4_exp", .gen = "{\"default_chat_template_kwargs\":{\"enable_thinking\":true}}", .want = ",\"default_reasoning_effort\":\"medium\"" },
         .{ .arch = "qwen4_exp", .gen = "{\"default_chat_template_kwargs\":{\"enable_thinking\":false}}", .want = ",\"default_reasoning_effort\":\"off\"" },
-        .{ .arch = "mimo_v2", .gen = "{}", .want = ",\"reasoning_efforts\":[\"off\",\"on\"],\"reasoning_effort_budgets\":{},\"reasoning_effort_values\":{},\"default_reasoning_effort\":\"on\"" },
-        .{ .arch = "glm5_next", .gen = "{}", .want = ",\"reasoning_efforts\":[\"low\",\"high\",\"max\"],\"reasoning_effort_budgets\":{},\"reasoning_effort_values\":{\"low\":\"low\",\"high\":\"high\",\"max\":\"max\"},\"default_reasoning_effort\":\"high\"" },
         .{ .arch = "deepseek_v41", .gen = "{}", .want = ",\"reasoning_efforts\":[\"off\",\"low\",\"medium\",\"high\",\"xhigh\",\"max\"],\"reasoning_effort_budgets\":{},\"reasoning_effort_values\":{\"low\":50,\"medium\":62,\"high\":75,\"xhigh\":87,\"max\":100},\"default_reasoning_effort\":\"high\"" },
     }) |c| {
         const config_json = try std.fmt.allocPrint(t.allocator, "{{\"model_type\":\"{s}\"}}", .{c.arch});
@@ -2734,49 +2488,16 @@ test "model quantization label affine unchanged" {
     try testQuantizationModelRow("qwen4_exp", null, "8-bit", false);
 }
 
-test "models row: meta.pack_update appears only for a pack with a newer published revision" {
-    const t = std.testing;
-    var cfg = model_mod.ModelConfig{ .model_type = "example_arch", .quant_bits = 8 };
-    var chat_cfg = chat_mod.ChatConfig{ .chat_template = "", .bos_token = null, .eos_token = null, .add_bos_token = false, .allocator = t.allocator };
-    var entry = model_registry_mod.LoadedModel{
-        .allocator = t.allocator,
-        .id = "test-pack",
-        .path = "/pack-update-test/ready-row",
-        .bytes_on_disk = 0,
-        .arch_hint = .static("example_arch"),
-        .config = &cfg,
-        .weights = null,
-        .handle = null,
-        .tokenizer = null,
-        .chat_config = &chat_cfg,
-        .vision_encoder = null,
-        .drafter_path = "",
-        .drafter_block_size = 0,
-        .prefix_cache = null,
-        .refcount = std.atomic.Value(u32).init(0),
-        .last_used_ns = 0,
-        .bytes_resident = 0,
-        .state = .ready,
-        .error_name = null,
-    };
-    const bare = try renderModelEntry(t.allocator, t.io, &entry);
-    defer t.allocator.free(bare);
-    try t.expect(std.mem.indexOf(u8, bare, "pack_update") == null);
-
-    pack_update.record(t.io, entry.path, .{ .available = .{ .local = "1.0", .latest = "2.0", .command = "sushi pull example-pack" } });
-    const row = try renderModelEntry(t.allocator, t.io, &entry);
-    defer t.allocator.free(row);
-    const parsed = try std.json.parseFromSlice(std.json.Value, t.allocator, row, .{});
+test "settingsPropsJson: /props reports the prefill decode share" {
+    const frag = try settingsPropsJson(testing.allocator, .{ .engine = "mlx", .kv_quant = "off", .prefill_chunk = 8192, .mtp_loaded = false, .mtp_default_on = false, .mtp_depth = 0, .mtp_adaptive = false, .max_mtp_ctx = 0, .drafter = "none", .max_concurrent = 8, .max_kv_tokens = 65_536, .reserved_tokens = 1234, .prefix_cache_mem_bytes = 0, .prefix_cache_disk_bytes = 0, .prefill_decode_share = 0.5 });
+    defer testing.allocator.free(frag);
+    var parsed = try std.json.parseFromSlice(std.json.Value, testing.allocator, frag[",\"settings\":".len..], .{});
     defer parsed.deinit();
-    const up = parsed.value.object.get("meta").?.object.get("pack_update").?.object;
-    try t.expectEqualStrings("1.0", up.get("current").?.string);
-    try t.expectEqualStrings("2.0", up.get("latest").?.string);
-    try t.expectEqualStrings("sushi pull example-pack", up.get("command").?.string);
-
-    pack_update.record(t.io, entry.path, .current);
-    const after = try renderModelEntry(t.allocator, t.io, &entry);
-    defer t.allocator.free(after);
-    try t.expect(std.mem.indexOf(u8, after, "pack_update") == null);
+    const v = parsed.value.object.get("prefill_decode_share") orelse return error.MissingShare;
+    try testing.expectApproxEqAbs(@as(f64, 0.5), v.float, 1e-6);
+    try testing.expectEqual(@as(i64, 8), parsed.value.object.get("max_concurrent").?.integer);
+    try testing.expectEqual(@as(i64, 65_536), parsed.value.object.get("max_kv_tokens").?.integer);
+    try testing.expectEqual(@as(i64, 1234), parsed.value.object.get("reserved_tokens").?.integer);
 }
 
 test "models_api: streamingRowPartWith emits memory_budget_gb and weight_budget_gb cleanly" {
@@ -2948,22 +2669,14 @@ test "models_api: renderLoadPreviewEntry emits valid JSON for donor cede, unload
     try t.expect(ro.get("caps") == null);
 }
 
-test "models_api: estimateForPreview classifies ledger eligibility across quantized, unquantized, cooler opt-out, and empty arch_hint stubs" {
+test "models_api: estimateForPreview classifies ledger eligibility across quantized, unquantized, and empty arch_hint stubs" {
     const t = std.testing;
     const io = t.io;
-    const arch_reg = @import("arch/registry.zig");
+    const arch_reg = @import("arch/meta.zig");
 
-    const saved_test_cooler = server_state.server_config.test_on_cooler;
-    const saved_global_sch = server_state.global_scheduler;
-    const saved_cooler_off = model_mod.cooler_off;
-    defer {
-        server_state.server_config.test_on_cooler = saved_test_cooler;
-        server_state.global_scheduler = saved_global_sch;
-        model_mod.cooler_off = saved_cooler_off;
-    }
-    server_state.global_scheduler = null;
-    server_state.server_config.test_on_cooler = true;
-    model_mod.cooler_off = .empty;
+    const saved_global_sch = server_state.shared().global_scheduler;
+    defer server_state.shared().global_scheduler = saved_global_sch;
+    server_state.shared().global_scheduler = null;
 
     var empty_settings = try model_settings.parse(t.allocator, "{}");
     defer empty_settings.deinit();
@@ -3070,35 +2783,14 @@ test "models_api: estimateForPreview classifies ledger eligibility across quanti
     }
 
     if (comptime @hasField(arch_reg.Tag, "dsv41")) {
-        // 5. deepseek_v41: on_ledger = true by default, false when CLI cooler_off flag or model-settings opt-out is set.
+        // 5. deepseek_v41: always on_ledger = true (Sushi Cooler is mandatory in Sushi 2.0).
         case_name = "ds-default";
         const ds_pack = try Helper.makePack("ds-pack", tmp.dir, "{\"model_type\":\"deepseek_v41\",\"num_hidden_layers\":2,\"hidden_size\":256}", null, &pbuf);
         try t.expect(estimateForPreview(t.allocator, io, &empty_settings, ds_pack, 1 << 30, "deepseek_v41", true).on_ledger);
-
-        case_name = "ds-flag-off";
-        model_mod.cooler_off.insert(.dsv41);
-        try t.expect(!estimateForPreview(t.allocator, io, &empty_settings, ds_pack, 1 << 30, "deepseek_v41", true).on_ledger);
-        model_mod.cooler_off = .empty;
-
-        case_name = "ds-setting-off";
-        const ds_settings_json = try std.fmt.allocPrint(t.allocator, "{{{f}:{{\"ds41_cooler\":false}}}}", .{json_text.Str{ .s = ds_pack }});
-        defer t.allocator.free(ds_settings_json);
-        var ds_settings = try model_settings.parse(t.allocator, ds_settings_json);
-        defer ds_settings.deinit();
-        try t.expect(!estimateForPreview(t.allocator, io, &ds_settings, ds_pack, 1 << 30, "deepseek_v41", true).on_ledger);
-    }
-
-    if (comptime @hasField(arch_reg.Tag, "hy4flash")) {
-        // 6. hy_v4_flash: always on_ledger = true, including with empty arch_hint fallback.
-        case_name = "hy-default";
-        const hy_pack = try Helper.makePack("hy-pack", tmp.dir, "{\"model_type\":\"hy_v4_flash\",\"num_hidden_layers\":2,\"hidden_size\":256}", null, &pbuf);
-        try t.expect(estimateForPreview(t.allocator, io, &empty_settings, hy_pack, 1 << 30, "hy_v4_flash", true).on_ledger);
-        case_name = "hy-empty-hint";
-        try t.expect(estimateForPreview(t.allocator, io, &empty_settings, hy_pack, 1 << 30, "", true).on_ledger);
     }
 
     if (comptime @hasField(arch_reg.Tag, "step5")) {
-        // 7. step5_vl: always on_ledger = true, including with empty arch_hint fallback.
+        // 6. step5_vl: always on_ledger = true, including with empty arch_hint fallback.
         case_name = "step5-default";
         const s5_pack = try Helper.makePack("s5-pack", tmp.dir, "{\"model_type\":\"step5_vl\",\"text_config\":{\"num_hidden_layers\":2,\"hidden_size\":256}}", null, &pbuf);
         try t.expect(estimateForPreview(t.allocator, io, &empty_settings, s5_pack, 1 << 30, "step5_vl", true).on_ledger);
@@ -3108,7 +2800,7 @@ test "models_api: estimateForPreview classifies ledger eligibility across quanti
 }
 
 test "models_api: unloaded streaming stub preserves vision when vision_on_streamed is set" {
-    if (comptime !@hasField(@import("arch/registry.zig").Tag, "step5")) {
+    if (comptime !@hasField(@import("arch/meta.zig").Tag, "step5")) {
         test_note.notePartSkipped("step5: not in this build (-Darchs)");
         return error.SkipZigTest;
     }
@@ -3291,9 +2983,9 @@ test "models_api: GET /v1/models and /v1/models/{id} release registry mutex befo
     };
     try reg.entries.put(entry.id, entry);
 
-    const prev_reg = server_state.global_registry;
-    server_state.global_registry = reg;
-    defer server_state.global_registry = prev_reg;
+    const prev_reg = server_state.shared().global_registry;
+    server_state.shared().global_registry = reg;
+    defer server_state.shared().global_registry = prev_reg;
 
     const Mode = enum { list, single };
     inline for ([_]Mode{ .list, .single }) |mode| {
@@ -3409,7 +3101,7 @@ test "models_api: /props settings.loop and /v1/models meta.loop expose loop stat
     try testing.expectEqualStrings("model", lp.get("source").?.string);
 
     // 2. `/v1/models` stub and ready rows expose `meta.loop` cleanly without colliding with `/v1/settings`.
-    if (@import("arch/registry.zig").ofModelType("deepseek_v41") != null) {
+    if (@import("arch/meta.zig").ofModelType("deepseek_v41") != null) {
         var entry = model_registry_mod.LoadedModel{
             .allocator = a,
             .id = "ds-loop",
@@ -3477,12 +3169,12 @@ test "models_api: /props settings.loop and /v1/models meta.loop expose loop stat
     }
 
     // 3. Non-loop arch never claims `baked_available` or `exit_supported` even when a `loop/loop.json` folder sits in its dir.
-    const unsup = stubLoopProps(io, "glm5_next", path);
+    const unsup = stubLoopProps(io, "step5_vl", path);
     try testing.expect(!unsup.supported and !unsup.exit_supported and !unsup.baked_available and !unsup.active);
 
     // 4. Pure affine Qwen3.8 pack (legacy MLX) never claims `supported` or `baked_available` even when `loop/` is present,
     //    whereas Qwen3.8 EXL3 (`.mcg`) and STQ (`.spec1`) packs expose `supported: true, baked_available: true` on both stub and ready rows.
-    if (@import("arch/registry.zig").ofModelType("qwen4_exp") != null) {
+    if (@import("arch/meta.zig").ofModelType("qwen4_exp") != null) {
         var q_aff = testing.tmpDir(.{});
         defer q_aff.cleanup();
         try q_aff.dir.writeFile(io, .{
@@ -3604,58 +3296,13 @@ test "models_api: /props settings.loop and /v1/models meta.loop expose loop stat
         // Missing/unparseable config.json (`sm.found == false`) fails closed on qwen4_exp instead of inheriting `.bf16_fused`.
         const missing_cfg = stubLoopProps(io, "qwen4_exp", stq_path);
         try testing.expect(!missing_cfg.supported and !missing_cfg.baked_available and !missing_cfg.active);
-
-        // Launch `--qwen-mlx-engine` (`model_mod.cooler_off`) gates unloaded STQ stub off in `/v1/models`.
-        {
-            const saved_off = model_mod.cooler_off;
-            defer model_mod.cooler_off = saved_off;
-            model_mod.cooler_off.insert(.qwen4);
-            const off_stub = try renderModelEntry(a, io, &aff_entry);
-            defer a.free(off_stub);
-            var op = try std.json.parseFromSlice(std.json.Value, a, off_stub, .{});
-            defer op.deinit();
-            const ol = op.value.object.get("meta").?.object.get("loop").?.object;
-            try testing.expect(!ol.get("supported").?.bool);
-            try testing.expect(!ol.get("baked_available").?.bool);
-        }
-
-        // Per-model `qwen_cooler: false` in `model-settings.json` gates unloaded STQ stub off via `shared_settings`.
-        {
-            const sdoc = try std.fmt.allocPrint(a, "{{\"{s}\":{{\"qwen_cooler\":false}}}}", .{stq_path});
-            defer a.free(sdoc);
-            var ms = try model_settings.parse(a, sdoc);
-            defer ms.deinit();
-            var snap_arena = std.heap.ArenaAllocator.init(a);
-            defer snap_arena.deinit();
-            const snap = try ModelRowSnapshot.capture(snap_arena.allocator(), &aff_entry);
-            const off_stub = try renderModelSnapshot(a, io, &snap, &ms);
-            defer a.free(off_stub);
-            var op = try std.json.parseFromSlice(std.json.Value, a, off_stub, .{});
-            defer op.deinit();
-            const ol = op.value.object.get("meta").?.object.get("loop").?.object;
-            try testing.expect(!ol.get("supported").?.bool);
-            try testing.expect(!ol.get("baked_available").?.bool);
-        }
-    }
-
-    // 5. DeepSeek-V4.1 unloaded stub respects both `ds41_cooler: false` and `--ds41-mlx-engine` (`model_mod.cooler_off`).
-    if (@import("arch/registry.zig").ofModelType("deepseek_v41") != null) {
-        const empty: model_discovery.StubMeta = .{};
-        const ds_off_setting = stubLoopPropsFor(io, "deepseek_v41", &empty, .{ .ds41_cooler = false }, path);
-        try testing.expect(!ds_off_setting.supported and !ds_off_setting.exit_supported and !ds_off_setting.baked_available);
-
-        const saved_off = model_mod.cooler_off;
-        defer model_mod.cooler_off = saved_off;
-        model_mod.cooler_off.insert(.dsv41);
-        const ds_off_flag = stubLoopPropsFor(io, "deepseek_v41", &empty, .{}, path);
-        try testing.expect(!ds_off_flag.supported and !ds_off_flag.exit_supported and !ds_off_flag.baked_available);
     }
 }
 
 test "L-51: /v1/models meta.engine reports cooler for Cooler-served models and mlx otherwise" {
     const a = testing.allocator;
     const io = testing.io;
-    if (@import("arch/registry.zig").ofModelType("deepseek_v41") == null) return error.SkipZigTest;
+    if (@import("arch/meta.zig").ofModelType("deepseek_v41") == null) return error.SkipZigTest;
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
     var path_buf: [std.fs.max_path_bytes]u8 = undefined;
@@ -3685,37 +3332,29 @@ test "L-51: /v1/models meta.engine reports cooler for Cooler-served models and m
         .error_name = null,
     };
 
-    cooler_side.forTest(&cfg, true);
     const cooler_row = try renderModelEntry(a, io, &entry);
     defer a.free(cooler_row);
     var p_cooler = try std.json.parseFromSlice(std.json.Value, a, cooler_row, .{});
     defer p_cooler.deinit();
     try testing.expectEqualStrings("cooler", p_cooler.value.object.get("meta").?.object.get("engine").?.string);
-
-    cooler_side.forTest(&cfg, false);
-    const mlx_row = try renderModelEntry(a, io, &entry);
-    defer a.free(mlx_row);
-    var p_mlx = try std.json.parseFromSlice(std.json.Value, a, mlx_row, .{});
-    defer p_mlx.deinit();
-    try testing.expectEqualStrings("mlx", p_mlx.value.object.get("meta").?.object.get("engine").?.string);
 }
 
 test "/props fast_model object reflects configured/active/mode and launch-flag precedence" {
     const a = testing.allocator;
     const io = testing.io;
-    const saved_reg = server_state.global_registry;
-    const saved_flag = server_state.fast_model_flag;
+    const saved_reg = server_state.shared().global_registry;
+    const saved_flag = server_state.shared().fast_model_flag;
     defer {
-        server_state.global_registry = saved_reg;
-        server_state.fast_model_flag = saved_flag;
+        server_state.shared().global_registry = saved_reg;
+        server_state.shared().fast_model_flag = saved_flag;
         server_state.applyBoardSettings(io, .{});
     }
 
     var reg = try model_registry_mod.ModelRegistry.init(a, io, null, 3, 200, null);
     defer reg.deinit();
     reg.mem_cap_binds_alone = true;
-    server_state.global_registry = reg;
-    server_state.fast_model_flag = null;
+    server_state.shared().global_registry = reg;
+    server_state.shared().fast_model_flag = null;
     server_state.applyBoardSettings(io, .{});
 
     const primary = try reg.registerStub("primary-m", "/tmp/primary-m", 100);
@@ -3754,7 +3393,7 @@ test "/props fast_model object reflects configured/active/mode and launch-flag p
     }
 
     // 3. --fast-model launch flag outranks server.board.fast_model -> huge-m hits fallback_no_headroom
-    server_state.fast_model_flag = "huge-m";
+    server_state.shared().fast_model_flag = "huge-m";
     {
         const frag = try fast_model.fastModelPropsJson(a, resolvePropsFastModel(io, primary.id, &fast_buf));
         defer a.free(frag);
@@ -3774,7 +3413,7 @@ test "/props fast_model object reflects configured/active/mode and launch-flag p
         defer reg.mutex.unlock(io);
         reg.markReadyLocked(small, 40);
     }
-    server_state.fast_model_flag = null;
+    server_state.shared().fast_model_flag = null;
     {
         const res = resolvePropsFastModel(io, primary.id, &fast_buf);
         try testing.expectEqual(fast_model.FastModelMode.explicit_loaded, res.mode);
@@ -3816,9 +3455,9 @@ test "issue #1155: /v1/models, /v1/models/{id}, and /props expose the aliased se
         entry.state = .unloaded;
     }
 
-    const prev_reg = server_state.global_registry;
-    server_state.global_registry = reg;
-    defer server_state.global_registry = prev_reg;
+    const prev_reg = server_state.shared().global_registry;
+    server_state.shared().global_registry = reg;
+    defer server_state.shared().global_registry = prev_reg;
 
     // 1. GET /v1/models lists the alias as id (and not the original folder basename).
     {
@@ -3971,8 +3610,8 @@ test "renderModelEntry reports state error TpLost instead of ready when tp.isLos
     defer t.allocator.free(ok_row);
     try t.expect(std.mem.indexOf(u8, ok_row, "\"loaded\":true,\"state\":\"ready\"") != null);
 
-    tp.size = 2;
-    tp.rank = 0;
+    tp.shared().size = 2;
+    tp.shared().rank = 0;
     tp.markLost();
     const lost_row = try renderModelEntry(t.allocator, t.io, &entry);
     defer t.allocator.free(lost_row);

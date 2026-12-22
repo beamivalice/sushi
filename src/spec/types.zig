@@ -4,13 +4,12 @@
 const std = @import("std");
 const flag_value = @import("../flag_value.zig");
 
-/// Authoritative runtime speculation paradigm. Keeps autoregressive sequential MTP heads,
-/// parallel one-shot block drafters, and legacy 1.x DFlash2 strictly split.
+/// Authoritative runtime speculation paradigm. Keeps autoregressive sequential MTP heads
+/// and parallel one-shot block drafters strictly split.
 pub const SpecParadigm = enum {
     none,
     autoregressive_mtp,
     parallel_block,
-    legacy_dflash,
 
     /// Short path label used in `[short-gen]` diagnostics.
     pub fn logPath(p: SpecParadigm) []const u8 {
@@ -18,31 +17,26 @@ pub const SpecParadigm = enum {
             .none => "serial",
             .autoregressive_mtp => "mtp",
             .parallel_block => "drafter",
-            .legacy_dflash => "dflash",
         };
     }
 };
 
 /// How an arch drafts, each its own drafter: `mtp` runs an autoregressive MTP head,
-/// `dspark` and `dfly2` run parallel block drafter rounds (`blockDrafter`), and `dflash2`
-/// runs the legacy 1.x block/tree drafter.
+/// and `dspark` runs parallel block drafter rounds (`blockDrafter`).
 pub const Kind = enum {
     mtp,
     dspark,
-    dfly2,
-    dflash2,
 
     /// Drafts a block from the pending token and verifies it in the shared block-drafter rounds.
     pub fn blockDrafter(k: Kind) bool {
-        return k == .dspark or k == .dfly2;
+        return k == .dspark;
     }
 
     /// The speculation paradigm this drafter kind runs under.
     pub fn paradigm(k: Kind) SpecParadigm {
         return switch (k) {
             .mtp => .autoregressive_mtp,
-            .dspark, .dfly2 => .parallel_block,
-            .dflash2 => .legacy_dflash,
+            .dspark => .parallel_block,
         };
     }
 
@@ -51,8 +45,6 @@ pub const Kind = enum {
         return switch (k) {
             .mtp => "the MTP head",
             .dspark => "DSpark",
-            .dfly2 => "DFly2",
-            .dflash2 => "DFlash2",
         };
     }
 };
@@ -71,7 +63,7 @@ pub const SpecDisableReason = enum {
 
 /// Launch settings the rounds read. A generator copies them when it starts, so a round never reads a process global.
 pub const SpecRoundOpts = struct {
-    /// `--no-mtp-lookup`: no prompt-lookup drafts in MTP rounds or native DFlash2 chains.
+    /// `--no-mtp-lookup`: no prompt-lookup drafts in MTP rounds.
     lookup_disabled: bool = false,
     /// `--max-mtp-ctx N`: speculation stays off past N context tokens (0 = unlimited).
     max_mtp_ctx: u32 = 0,

@@ -72,7 +72,6 @@ test "HotPrefixCache: hybrid lookup reuses only the prefix before changed media"
         media_start,
         checkpoints,
         null,
-        null,
         cached_tokens.len,
     );
 
@@ -91,7 +90,6 @@ test "HotPrefixCache: hybrid lookup reuses only the prefix before changed media"
         0x2222,
         media_start,
         &.{},
-        null,
         null,
         null,
         false,
@@ -126,7 +124,7 @@ test "HotPrefixCache: hybrid lookup falls back to the best restorable RAM entry"
     defer pcFreeHybrid(&older_ssm);
     const older_cps = try testing.allocator.alloc(SSMCheckpoint, 1);
     older_cps[0] = try trunk_mod.captureSsmCheckpoint(testing.allocator, &older_ssm, 4, s);
-    _ = try hc.commitWithState(&older_cache, &older_tokens, false, vision_key, older_cps, null, null);
+    _ = try hc.commitWithState(&older_cache, &older_tokens, false, vision_key, older_cps,  null);
 
     var newer_cache = try KVCache.init(testing.allocator, 3);
     defer newer_cache.deinit();
@@ -136,7 +134,7 @@ test "HotPrefixCache: hybrid lookup falls back to the best restorable RAM entry"
     const newer_cps = try testing.allocator.alloc(SSMCheckpoint, 1);
     // The raw match with this entry is 7, so this checkpoint cannot restore it.
     newer_cps[0] = try trunk_mod.captureSsmCheckpoint(testing.allocator, &newer_ssm, 8, s);
-    _ = try hc.commitWithState(&newer_cache, &newer_tokens, false, vision_key, newer_cps, null, null);
+    _ = try hc.commitWithState(&newer_cache, &newer_tokens, false, vision_key, newer_cps,  null);
 
     var target_cache = try KVCache.init(testing.allocator, 3);
     defer target_cache.deinit();
@@ -151,7 +149,6 @@ test "HotPrefixCache: hybrid lookup falls back to the best restorable RAM entry"
         &lookup_tokens,
         false,
         vision_key,
-        null,
         null,
     );
 
@@ -191,7 +188,7 @@ test "HotPrefixCache: a text turn after image turns restores the pre-media prefi
     text_cps[0] = try trunk_mod.captureSsmCheckpoint(testing.allocator, &text_ssm, 4, s);
     text_cps[1] = try trunk_mod.captureSsmCheckpoint(testing.allocator, &text_ssm, 8, s);
     text_cps[2] = try trunk_mod.captureSsmCheckpoint(testing.allocator, &text_ssm, 10, s);
-    _ = try hc.commitWithMediaState(&text_cache, &text_tokens, false, 0, 0, null, text_cps, null, null, text_tokens.len);
+    _ = try hc.commitWithMediaState(&text_cache, &text_tokens, false, 0, 0, null, text_cps,  null, text_tokens.len);
 
     // The image turn restores the pre-media text prefix (cross-key, capped
     // at the boundary) and prefills the rest.
@@ -212,7 +209,6 @@ test "HotPrefixCache: a text turn after image turns restores the pre-media prefi
         &.{},
         null,
         null,
-        null,
         false,
     );
     try testing.expectEqual(@as(usize, 10), restored.matched);
@@ -226,7 +222,7 @@ test "HotPrefixCache: a text turn after image turns restores the pre-media prefi
     const image_cps = try testing.allocator.alloc(SSMCheckpoint, 2);
     image_cps[0] = try trunk_mod.captureSsmCheckpoint(testing.allocator, &image_state, 16, s);
     image_cps[1] = try trunk_mod.captureSsmCheckpoint(testing.allocator, &image_state, 18, s);
-    _ = try hc.commitWithMediaState(&image_cache, &image_tokens, false, image_key, 0, media_start, image_cps, null, null, image_tokens.len);
+    _ = try hc.commitWithMediaState(&image_cache, &image_tokens, false, image_key, 0, media_start, image_cps,  null, image_tokens.len);
     try testing.expectEqual(@as(usize, 1), hc.entryCount());
 
     // The next text-only turn must still restore the pre-media prefix: the
@@ -246,7 +242,6 @@ test "HotPrefixCache: a text turn after image turns restores the pre-media prefi
         0,
         null,
         &.{},
-        null,
         null,
         null,
         false,
@@ -283,7 +278,7 @@ test "HotPrefixCache: thinning spreads checkpoints across the whole record, medi
         try testFillCache(&c1, s, 3, 16);
         const first = try testing.allocator.alloc(SSMCheckpoint, 3);
         for (first, 0..) |*c, i| c.* = try trunk_mod.captureSsmCheckpoint(testing.allocator, &ssm, 2 + i * 2, s);
-        _ = try hc.commitWithMediaState(&c1, tokens[0..16], false, if (media) 0xF00D else 0, 0, if (media) media_start else null, first, null, null, 16);
+        _ = try hc.commitWithMediaState(&c1, tokens[0..16], false, if (media) 0xF00D else 0, 0, if (media) media_start else null, first,  null, 16);
 
         // The next turn extends the same conversation, so the commit replaces the
         // entry and merges: seven checkpoints thinned down to the cap of three.
@@ -292,7 +287,7 @@ test "HotPrefixCache: thinning spreads checkpoints across the whole record, medi
         try testFillCache(&c2, s, 3, 24);
         const second = try testing.allocator.alloc(SSMCheckpoint, 4);
         for (second, 0..) |*c, i| c.* = try trunk_mod.captureSsmCheckpoint(testing.allocator, &ssm, 12 + i * 2, s);
-        _ = try hc.commitWithMediaState(&c2, &tokens, false, if (media) 0xF00D else 0, 0, if (media) media_start else null, second, null, null, tokens.len);
+        _ = try hc.commitWithMediaState(&c2, &tokens, false, if (media) 0xF00D else 0, 0, if (media) media_start else null, second,  null, tokens.len);
 
         try testing.expectEqual(@as(usize, 1), hc.entryCount());
         const kept = hc.entries.items[0].ssm_checkpoints.?;
@@ -336,7 +331,7 @@ test "HotPrefixCache: hybrid SSM state restores from the SSD tier across a resta
         cps[0] = try trunk_mod.captureSsmCheckpoint(testing.allocator, &src256, 256, s);
         cps[1] = try trunk_mod.captureSsmCheckpoint(testing.allocator, &src512, 512, s);
         // commitWithSsm takes ownership of `cps`.
-        _ = try hc.commitWithSsm(&cache, &tokens, false, cps, null, null);
+        _ = try hc.commitWithSsm(&cache, &tokens, false, cps,  null);
         try testing.expect(hc.disk_dirty);
         hc.flushPendingDisk(s);
         try testing.expect(!hc.disk_dirty);
@@ -358,7 +353,7 @@ test "HotPrefixCache: hybrid SSM state restores from the SSD tier across a resta
         var ssm2 = pcEmptySsm();
         defer pcFreeHybrid(&ssm2);
         var moe_off: usize = 0;
-        const res = try hc2.lookupAndRestore(&cache2, &moe_off, &ssm2, s, &tokens, false, 0, null, null);
+        const res = try hc2.lookupAndRestore(&cache2, &moe_off, &ssm2, s, &tokens, false, 0,  null);
         // Highest checkpoint ≤ 600 is 512 — never a full match on hybrid.
         try testing.expect(!res.full_match);
         try testing.expectEqual(@as(usize, 512), res.matched);
@@ -380,7 +375,7 @@ test "HotPrefixCache: hybrid SSM state restores from the SSD tier across a resta
         var ssm3 = pcEmptySsm();
         defer pcFreeHybrid(&ssm3);
         var moe_off3: usize = 0;
-        const res3 = try hc2.lookupAndRestore(&cache3, &moe_off3, &ssm3, s, &tokens_div, false, 0, null, null);
+        const res3 = try hc2.lookupAndRestore(&cache3, &moe_off3, &ssm3, s, &tokens_div, false, 0,  null);
         try testing.expect(!res3.full_match);
         try testing.expectEqual(@as(usize, 256), res3.matched);
         try testing.expectEqual(@as(usize, 256), cache3.step);
@@ -425,7 +420,7 @@ test "HotPrefixCache: chunk-heavy hybrid flush still lands its SSM checkpoints" 
         const cps = try testing.allocator.alloc(SSMCheckpoint, 2);
         cps[0] = try trunk_mod.captureSsmCheckpoint(testing.allocator, &src, 256, s);
         cps[1] = try trunk_mod.captureSsmCheckpoint(testing.allocator, &src, 512, s);
-        _ = try hc.commitWithSsm(&cache, &tokens, false, cps, null, null);
+        _ = try hc.commitWithSsm(&cache, &tokens, false, cps,  null);
         hc.flushPendingDisk(s);
     }
 
@@ -443,7 +438,7 @@ test "HotPrefixCache: chunk-heavy hybrid flush still lands its SSM checkpoints" 
         var ssm2 = pcEmptySsm();
         defer pcFreeHybrid(&ssm2);
         var moe_off: usize = 0;
-        const res = try hc2.lookupAndRestore(&cache2, &moe_off, &ssm2, s, &tokens, false, 0, null, null);
+        const res = try hc2.lookupAndRestore(&cache2, &moe_off, &ssm2, s, &tokens, false, 0,  null);
         try testing.expect(!res.full_match);
         try testing.expectEqual(@as(usize, 256), res.matched);
         try testing.expectEqual(@as(usize, 256), cache2.step);
@@ -510,7 +505,7 @@ test "HotPrefixCache: with an SSD tier the RAM entry keeps only its newest two c
         try testFillCache(&c1, s, 3, 700);
         const cps1 = try testing.allocator.alloc(SSMCheckpoint, 5);
         for (cps1, 0..) |*c, i| c.* = try trunk_mod.captureSsmCheckpoint(testing.allocator, &srcs[i], 512 + 32 * i, s);
-        _ = try hc.commitWithSsm(&c1, tokens[0..700], false, cps1, null, null);
+        _ = try hc.commitWithSsm(&c1, tokens[0..700], false, cps1,  null);
         const kept1 = hc.entries.items[0].ssm_checkpoints.?;
         // Without a tier there is nowhere else to restore from: today's behaviour.
         try testing.expectEqual(@as(usize, if (with_disk) 2 else 5), kept1.len);
@@ -523,7 +518,7 @@ test "HotPrefixCache: with an SSD tier the RAM entry keeps only its newest two c
         try testFillCache(&c2, s, 3, 900);
         const cps2 = try testing.allocator.alloc(SSMCheckpoint, 3);
         for (cps2, 0..) |*c, i| c.* = try trunk_mod.captureSsmCheckpoint(testing.allocator, &srcs[5 + i], 704 + 32 * i, s);
-        _ = try hc.commitWithSsm(&c2, tokens[0..900], false, cps2, null, null);
+        _ = try hc.commitWithSsm(&c2, tokens[0..900], false, cps2,  null);
         try testing.expectEqual(@as(usize, 1), hc.entries.items.len);
         const kept2 = hc.entries.items[0].ssm_checkpoints.?;
         try testing.expectEqual(@as(usize, if (with_disk) 2 else 8), kept2.len);
@@ -598,7 +593,7 @@ test "HotPrefixCache: a budget-declined candidate spills to the SSD tier" {
         var cache2 = try KVCache.init(testing.allocator, 2);
         defer cache2.deinit();
         var moe: usize = 0;
-        const res = try hc2.lookupAndRestore(&cache2, &moe, null, s, &tokens, false, 0, null, null);
+        const res = try hc2.lookupAndRestore(&cache2, &moe, null, s, &tokens, false, 0,  null);
         try testing.expect(res.full_match);
         try testing.expectEqual(@as(usize, 599), res.matched);
     }
@@ -642,7 +637,7 @@ test "HotPrefixCache: with RAM retention on, the SSD tier gets the whole entry t
     var cache2 = try KVCache.init(testing.allocator, 2);
     defer cache2.deinit();
     var moe: usize = 0;
-    const res = try hc2.lookupAndRestore(&cache2, &moe, null, s, &tokens, false, 0, null, null);
+    const res = try hc2.lookupAndRestore(&cache2, &moe, null, s, &tokens, false, 0,  null);
     try testing.expect(res.full_match);
     try testing.expectEqual(@as(usize, 599), res.matched);
 }
@@ -710,7 +705,7 @@ test "HotPrefixCache: a fork's SSD entry keeps the checkpoints its donor holds i
     a_cps[0] = try trunk_mod.captureSsmCheckpoint(testing.allocator, &srcs[0], 256, s);
     a_cps[1] = try trunk_mod.captureSsmCheckpoint(testing.allocator, &srcs[1], 512, s);
     a_cps[2] = try trunk_mod.captureSsmCheckpoint(testing.allocator, &srcs[2], 601, s);
-    _ = try hc.commitWithState(&a_cache, &a_tokens, false, 0, a_cps, null, null);
+    _ = try hc.commitWithState(&a_cache, &a_tokens, false, 0, a_cps,  null);
     hc.flushPendingDisk(s);
 
     // B restored A's prompt and checkpointed only its own prompt end.
@@ -719,7 +714,7 @@ test "HotPrefixCache: a fork's SSD entry keeps the checkpoints its donor holds i
     try testFillCache(&b_cache, s, 3, b_tokens.len);
     const b_cps = try testing.allocator.alloc(SSMCheckpoint, 1);
     b_cps[0] = try trunk_mod.captureSsmCheckpoint(testing.allocator, &srcs[3], 600, s);
-    _ = try hc.commitWithState(&b_cache, &b_tokens, false, 0, b_cps, null, null);
+    _ = try hc.commitWithState(&b_cache, &b_tokens, false, 0, b_cps,  null);
     hc.flushPendingDisk(s);
     hc.disk.?.drainWriter();
 
@@ -760,14 +755,14 @@ test "a fork's SSD entry keeps its donor's ring checkpoint, so a restart restore
         var donor = try KVCache.init(testing.allocator, n_layers);
         defer donor.deinit();
         const donor_cp = try ringTurn(&donor, s, n_layers, window, prompt, reply);
-        _ = try hc.commitWithRing(&donor, &donor_toks, false, 0, 0, null, null, null, null, prompt, .{ .prompt_end = donor_cp });
+        _ = try hc.commitWithRing(&donor, &donor_toks, false, 0, 0, null, null,  null, prompt, .{ .prompt_end = donor_cp });
         hc.flushPendingDisk(s);
 
         var fork = try KVCache.init(testing.allocator, n_layers);
         defer fork.deinit();
         fork.setSwaRing(window);
         var moe_off: usize = 0;
-        const fork_hit = try hc.lookupAndRestore(&fork, &moe_off, null, s, toks[0..fork_prompt], false, 0, null, null);
+        const fork_hit = try hc.lookupAndRestore(&fork, &moe_off, null, s, toks[0..fork_prompt], false, 0,  null);
         try testing.expectEqual(@as(usize, prompt), fork_hit.matched);
         try ringFill(&fork, s, n_layers, window, prompt, fork_prompt, 64);
         var fork_cp = try fork.ringCheckpoint(fork_prompt, s);
@@ -775,7 +770,7 @@ test "a fork's SSD entry keeps its donor's ring checkpoint, so a restart restore
         try ringFill(&fork, s, n_layers, window, fork_prompt, fork_prompt + reply, 16);
         const moved_cp = fork_cp;
         fork_cp = null;
-        _ = try hc.commitWithRing(&fork, &toks, false, 0, 0, null, null, null, null, fork_prompt, .{ .prompt_end = moved_cp });
+        _ = try hc.commitWithRing(&fork, &toks, false, 0, 0, null, null,  null, fork_prompt, .{ .prompt_end = moved_cp });
         hc.flushPendingDisk(s);
         hc.disk.?.drainWriter();
         try testing.expectEqual(@as(usize, 2), hc.disk.?.entryCount());
@@ -794,7 +789,7 @@ test "a fork's SSD entry keeps its donor's ring checkpoint, so a restart restore
     defer restored.deinit();
     restored.setSwaRing(window);
     var moe_off: usize = 0;
-    const hit = try hc2.lookupAndRestore(&restored, &moe_off, null, s, &next, false, 0, null, null);
+    const hit = try hc2.lookupAndRestore(&restored, &moe_off, null, s, &next, false, 0,  null);
     try testing.expectEqual(@as(usize, prompt), hit.matched);
     try expectRingContinuesCold(&restored, s, n_layers, window, prompt, next.len);
 }
@@ -848,7 +843,7 @@ test "RAM and SSD: a flushed ringed entry keeps its newest two ring checkpoints,
     var live = try KVCache.init(testing.allocator, n_layers);
     defer live.deinit();
     const cps = try ringTurnAt(&live, s, n_layers, window, &.{ 300, 450, 600, 700 }, reply);
-    _ = try hc.commitWithRing(&live, &toks, false, 0, 0, null, null, null, null, 700, cps);
+    _ = try hc.commitWithRing(&live, &toks, false, 0, 0, null, null,  null, 700, cps);
 
     var steps: [RING_CHECKPOINT_MAX]usize = undefined;
     try testing.expectEqualSlices(usize, &.{ 300, 450, 600, 700 }, ringCpSteps(&hc, 0, &steps));
@@ -874,7 +869,7 @@ test "RAM and SSD: a flushed ringed entry keeps its newest two ring checkpoints,
     defer restored.deinit();
     restored.setSwaRing(window);
     var moe_off: usize = 0;
-    const hit = try hc.lookupAndRestore(&restored, &moe_off, null, s, &next, false, 0, null, null);
+    const hit = try hc.lookupAndRestore(&restored, &moe_off, null, s, &next, false, 0,  null);
     try testing.expectEqual(@as(usize, 450), hit.matched);
     try expectRingContinuesCold(&restored, s, n_layers, window, 450, next.len);
 
@@ -885,7 +880,7 @@ test "RAM and SSD: a flushed ringed entry keeps its newest two ring checkpoints,
     var from_ram = try KVCache.init(testing.allocator, n_layers);
     defer from_ram.deinit();
     from_ram.setSwaRing(window);
-    const ram_hit = try hc.lookupAndRestore(&from_ram, &moe_off, null, s, &newest, false, 0, null, null);
+    const ram_hit = try hc.lookupAndRestore(&from_ram, &moe_off, null, s, &newest, false, 0,  null);
     try testing.expectEqual(@as(usize, 600), ram_hit.matched);
     try expectRingContinuesCold(&from_ram, s, n_layers, window, 600, newest.len);
 }
@@ -902,7 +897,7 @@ test "RAM tier without an SSD tier keeps every ring checkpoint" {
     var live = try KVCache.init(testing.allocator, n_layers);
     defer live.deinit();
     const cps = try ringTurnAt(&live, s, n_layers, window, &.{ 300, 450, 600, 700 }, 600);
-    _ = try hc.commitWithRing(&live, &toks, false, 0, 0, null, null, null, null, 700, cps);
+    _ = try hc.commitWithRing(&live, &toks, false, 0, 0, null, null,  null, 700, cps);
     hc.flushPendingDisk(s);
     var steps: [RING_CHECKPOINT_MAX]usize = undefined;
     try testing.expectEqualSlices(usize, &.{ 300, 450, 600, 700 }, ringCpSteps(&hc, 0, &steps));
@@ -928,7 +923,7 @@ test "RAM and SSD: a ring checkpoint whose write failed stays in RAM" {
     var live = try KVCache.init(testing.allocator, n_layers);
     defer live.deinit();
     const cps = try ringTurnAt(&live, s, n_layers, window, &.{ 300, 450, 600, 700 }, 600);
-    _ = try hc.commitWithRing(&live, &toks, false, 0, 0, null, null, null, null, 700, cps);
+    _ = try hc.commitWithRing(&live, &toks, false, 0, 0, null, null,  null, 700, cps);
     hc.flushPendingDisk(s);
     hc.disk.?.drainWriter();
     // The entry the failure invalidated holds no restore point, so RAM gives none up.
@@ -955,7 +950,7 @@ test "a ring file past the rows its entry persisted is not a held restore point"
     var live = try KVCache.init(testing.allocator, n_layers);
     defer live.deinit();
     const cps = try ringTurnAt(&live, s, n_layers, window, &.{ 300, 450, 600, 700 }, 600);
-    _ = try hc.commitWithRing(&live, &toks, false, 0, 0, null, null, null, null, 700, cps);
+    _ = try hc.commitWithRing(&live, &toks, false, 0, 0, null, null,  null, 700, cps);
     hc.flushPendingDisk(s);
     hc.disk.?.drainWriter();
 
@@ -993,7 +988,7 @@ test "RAM and SSD: a fork inherits the donor's newest checkpoints, and the donor
     var donor = try KVCache.init(testing.allocator, n_layers);
     defer donor.deinit();
     const donor_cps = try ringTurnAt(&donor, s, n_layers, window, &.{ 300, 450, 600, prompt }, reply);
-    _ = try hc.commitWithRing(&donor, &donor_toks, false, 0, 0, null, null, null, null, prompt, donor_cps);
+    _ = try hc.commitWithRing(&donor, &donor_toks, false, 0, 0, null, null,  null, prompt, donor_cps);
     hc.flushPendingDisk(s);
     var steps: [RING_CHECKPOINT_MAX]usize = undefined;
     try testing.expectEqualSlices(usize, &.{ 600, prompt }, ringCpSteps(&hc, 0, &steps));
@@ -1003,7 +998,7 @@ test "RAM and SSD: a fork inherits the donor's newest checkpoints, and the donor
     defer fork.deinit();
     fork.setSwaRing(window);
     var moe_off: usize = 0;
-    const fork_hit = try hc.lookupAndRestore(&fork, &moe_off, null, s, toks[0..fork_prompt], false, 0, null, null);
+    const fork_hit = try hc.lookupAndRestore(&fork, &moe_off, null, s, toks[0..fork_prompt], false, 0,  null);
     try testing.expectEqual(@as(usize, prompt), fork_hit.matched);
     try ringFill(&fork, s, n_layers, window, prompt, fork_prompt, 64);
     var fork_cp = try fork.ringCheckpoint(fork_prompt, s);
@@ -1011,7 +1006,7 @@ test "RAM and SSD: a fork inherits the donor's newest checkpoints, and the donor
     try ringFill(&fork, s, n_layers, window, fork_prompt, fork_prompt + reply, 16);
     const moved_cp = fork_cp;
     fork_cp = null;
-    _ = try hc.commitWithRing(&fork, &toks, false, 0, 0, null, null, null, null, fork_prompt, .{ .prompt_end = moved_cp });
+    _ = try hc.commitWithRing(&fork, &toks, false, 0, 0, null, null,  null, fork_prompt, .{ .prompt_end = moved_cp });
     hc.flushPendingDisk(s);
     hc.disk.?.drainWriter();
     const fork_idx: usize = for (hc.entries.items, 0..) |*e, i| {
@@ -1029,7 +1024,7 @@ test "RAM and SSD: a fork inherits the donor's newest checkpoints, and the donor
     try ringFill(&other, s, n_layers, window, 0, 300, 64);
     var other_toks: [300]u32 = undefined;
     for (&other_toks, 0..) |*t, i| t.* = @intCast(500_000 + i);
-    _ = try hc.commitWithState(&other, &other_toks, false, 0, null, null, null);
+    _ = try hc.commitWithState(&other, &other_toks, false, 0, null,  null);
     for (hc.entries.items) |*e| try testing.expect(e.tokens.len != donor_toks.len);
 
     // A turn diverging at the inherited 600 restores there from the fork's SSD entry.
@@ -1039,7 +1034,7 @@ test "RAM and SSD: a fork inherits the donor's newest checkpoints, and the donor
     var a = try KVCache.init(testing.allocator, n_layers);
     defer a.deinit();
     a.setSwaRing(window);
-    const hit_a = try hc.lookupAndRestore(&a, &moe_off, null, s, &at_600, false, 0, null, null);
+    const hit_a = try hc.lookupAndRestore(&a, &moe_off, null, s, &at_600, false, 0,  null);
     try testing.expectEqual(@as(usize, 600), hit_a.matched);
     try expectRingContinuesCold(&a, s, n_layers, window, 600, at_600.len);
 
@@ -1050,7 +1045,7 @@ test "RAM and SSD: a fork inherits the donor's newest checkpoints, and the donor
     var b = try KVCache.init(testing.allocator, n_layers);
     defer b.deinit();
     b.setSwaRing(window);
-    const hit_b = try hc.lookupAndRestore(&b, &moe_off, null, s, &at_450, false, 0, null, null);
+    const hit_b = try hc.lookupAndRestore(&b, &moe_off, null, s, &at_450, false, 0,  null);
     try testing.expectEqual(@as(usize, 450), hit_b.matched);
     try expectRingContinuesCold(&b, s, n_layers, window, 450, at_450.len);
 }
@@ -1096,7 +1091,7 @@ test "HotPrefixCache: a decline-spill is not bounded by the per-flush byte cap" 
         var cache2 = try KVCache.init(testing.allocator, 2);
         defer cache2.deinit();
         var moe: usize = 0;
-        const res = try hc2.lookupAndRestore(&cache2, &moe, null, s, &tokens, false, 0, null, null);
+        const res = try hc2.lookupAndRestore(&cache2, &moe, null, s, &tokens, false, 0,  null);
         try testing.expect(res.full_match);
         try testing.expectEqual(@as(usize, 599), res.matched);
     }
@@ -1141,14 +1136,14 @@ test "HotPrefixCache: hybrid disk restore ranks entries by restorable checkpoint
         defer pcFreeHybrid(&src);
         const cps_a = try testing.allocator.alloc(SSMCheckpoint, 1);
         cps_a[0] = try trunk_mod.captureSsmCheckpoint(testing.allocator, &src, 256, s);
-        _ = try hc.commitWithSsm(&cache, &a_tokens, false, cps_a, null, null);
+        _ = try hc.commitWithSsm(&cache, &a_tokens, false, cps_a,  null);
         hc.flushPendingDisk(s);
         var cache_b = try KVCache.init(testing.allocator, 3);
         defer cache_b.deinit();
         try testFillCache(&cache_b, s, 3, 600);
         const cps_b = try testing.allocator.alloc(SSMCheckpoint, 1);
         cps_b[0] = try trunk_mod.captureSsmCheckpoint(testing.allocator, &src, 512, s);
-        _ = try hc.commitWithSsm(&cache_b, &b_tokens, false, cps_b, null, null);
+        _ = try hc.commitWithSsm(&cache_b, &b_tokens, false, cps_b,  null);
         hc.flushPendingDisk(s);
     }
 
@@ -1165,7 +1160,7 @@ test "HotPrefixCache: hybrid disk restore ranks entries by restorable checkpoint
         var ssm2 = pcEmptySsm();
         defer pcFreeHybrid(&ssm2);
         var moe_off: usize = 0;
-        const res = try hc2.lookupAndRestore(&cache2, &moe_off, &ssm2, s, &tokens, false, 0, null, null);
+        const res = try hc2.lookupAndRestore(&cache2, &moe_off, &ssm2, s, &tokens, false, 0,  null);
         try testing.expect(!res.full_match);
         try testing.expectEqual(@as(usize, 512), res.matched);
         try testing.expectEqual(@as(usize, 512), cache2.step);
@@ -1196,7 +1191,7 @@ test "HotPrefixCache: a hybrid SSD restore hands the slot rows it owns, a RAM sh
         try testFillCache(&cache, s, 3, 520);
         const cps = try testing.allocator.alloc(SSMCheckpoint, 1);
         cps[0] = try trunk_mod.captureSsmCheckpoint(testing.allocator, &src, 512, s);
-        _ = try hc.commitWithSsm(&cache, &entry_tokens, false, cps, null, null);
+        _ = try hc.commitWithSsm(&cache, &entry_tokens, false, cps,  null);
         hc.flushPendingDisk(s);
 
         var slot = try KVCache.init(testing.allocator, 3);
@@ -1204,7 +1199,7 @@ test "HotPrefixCache: a hybrid SSD restore hands the slot rows it owns, a RAM sh
         var ssm = pcEmptySsm();
         defer pcFreeHybrid(&ssm);
         var moe_off: usize = 0;
-        const ram = try hc.lookupAndRestore(&slot, &moe_off, &ssm, s, &tokens, false, 0, null, null);
+        const ram = try hc.lookupAndRestore(&slot, &moe_off, &ssm, s, &tokens, false, 0,  null);
         try testing.expectEqual(@as(usize, 512), ram.matched);
         // The entry keeps the buffers: the first append copies them, so nothing is credited.
         try testing.expect(!ram.ownsRestoredRows());
@@ -1218,7 +1213,7 @@ test "HotPrefixCache: a hybrid SSD restore hands the slot rows it owns, a RAM sh
     var ssm2 = pcEmptySsm();
     defer pcFreeHybrid(&ssm2);
     var moe_off2: usize = 0;
-    const disk = try hc2.lookupAndRestore(&slot2, &moe_off2, &ssm2, s, &tokens, false, 0, null, null);
+    const disk = try hc2.lookupAndRestore(&slot2, &moe_off2, &ssm2, s, &tokens, false, 0,  null);
     try testing.expectEqual(@as(usize, 512), disk.matched);
     try testing.expect(disk.ownsRestoredRows());
 }
@@ -1256,7 +1251,7 @@ test "HotPrefixCache: a hybrid disk restore adopts the spec sidecar of the entry
         try testFillCache(&hist_a, s, 1, 600);
         const cps_a = try testing.allocator.alloc(SSMCheckpoint, 1);
         cps_a[0] = try trunk_mod.captureSsmCheckpoint(testing.allocator, &src, 256, s);
-        _ = try hc.commitWithSsm(&cache_a, &a_tokens, false, cps_a, null, .{ .cache = &hist_a, .base_pos = 100 });
+        _ = try hc.commitWithSsm(&cache_a, &a_tokens, false, cps_a,  .{ .cache = &hist_a, .base_pos = 100 });
         hc.flushPendingDisk(s);
 
         var cache_b = try KVCache.init(testing.allocator, 3);
@@ -1267,7 +1262,7 @@ test "HotPrefixCache: a hybrid disk restore adopts the spec sidecar of the entry
         try testFillCache(&hist_b, s, 1, 520);
         const cps_b = try testing.allocator.alloc(SSMCheckpoint, 1);
         cps_b[0] = try trunk_mod.captureSsmCheckpoint(testing.allocator, &src, 512, s);
-        _ = try hc.commitWithSsm(&cache_b, &b_tokens, false, cps_b, null, .{ .cache = &hist_b, .base_pos = 0 });
+        _ = try hc.commitWithSsm(&cache_b, &b_tokens, false, cps_b,  .{ .cache = &hist_b, .base_pos = 0 });
         hc.flushPendingDisk(s);
     }
 
@@ -1283,7 +1278,7 @@ test "HotPrefixCache: a hybrid disk restore adopts the spec sidecar of the entry
     defer mtp_dst.deinit();
     var moe_off: usize = 0;
     var mbase: usize = 99;
-    const res = try hc2.lookupAndRestore(&cache2, &moe_off, &ssm2, s, &tokens, false, 0, null, .{ .cache = &mtp_dst, .base_pos = &mbase });
+    const res = try hc2.lookupAndRestore(&cache2, &moe_off, &ssm2, s, &tokens, false, 0,  .{ .cache = &mtp_dst, .base_pos = &mbase });
     try testing.expectEqual(@as(usize, 512), res.matched);
     // B's history, not A's (which would adopt at base 100 for 412 rows).
     try testing.expectEqual(@as(?usize, 0), res.mtp_base);
@@ -1314,7 +1309,7 @@ test "HotPrefixCache: hybrid RAM match at least as good as disk skips the SSD re
     defer pcFreeHybrid(&src512);
     const cps = try testing.allocator.alloc(SSMCheckpoint, 1);
     cps[0] = try trunk_mod.captureSsmCheckpoint(testing.allocator, &src512, 512, s);
-    _ = try hc.commitWithSsm(&cache, &tokens, false, cps, null, null);
+    _ = try hc.commitWithSsm(&cache, &tokens, false, cps,  null);
     hc.flushPendingDisk(s);
     const disk_uses_before = hc.disk.?.counter;
 
@@ -1326,7 +1321,7 @@ test "HotPrefixCache: hybrid RAM match at least as good as disk skips the SSD re
     var ssm2 = pcEmptySsm();
     defer pcFreeHybrid(&ssm2);
     var moe_off: usize = 0;
-    const res = try hc.lookupAndRestore(&cache2, &moe_off, &ssm2, s, &tokens, false, 0, null, null);
+    const res = try hc.lookupAndRestore(&cache2, &moe_off, &ssm2, s, &tokens, false, 0,  null);
     try testing.expectEqual(@as(usize, 512), res.matched);
     try testing.expectEqual(disk_uses_before, hc.disk.?.counter);
     // RAM restore installed the SSM state just the same.
@@ -1373,7 +1368,7 @@ test "HotPrefixCache: replace path bounds SSM checkpoints and keeps them spread"
     for (cps1, 0..) |*c, i| {
         c.* = try trunk_mod.captureSsmCheckpoint(testing.allocator, &srcs[i], (i + 1) * 100, s);
     }
-    _ = try hc.commitWithSsm(&c1, tokens[0..450], false, cps1, null, null);
+    _ = try hc.commitWithSsm(&c1, tokens[0..450], false, cps1,  null);
     try testing.expectEqual(@as(usize, 4), hc.entries.items[0].ssm_checkpoints.?.len);
 
     // Turn 2 extends that exact prefix and brings four more at 500..800.
@@ -1385,7 +1380,7 @@ test "HotPrefixCache: replace path bounds SSM checkpoints and keeps them spread"
     for (cps2, 0..) |*c, i| {
         c.* = try trunk_mod.captureSsmCheckpoint(testing.allocator, &srcs[i + 4], (i + 5) * 100, s);
     }
-    _ = try hc.commitWithSsm(&c2, tokens[0..900], false, cps2, null, null);
+    _ = try hc.commitWithSsm(&c2, tokens[0..900], false, cps2,  null);
 
     // Extended, not appended: still one entry, and the cap holds.
     try testing.expectEqual(@as(usize, 1), hc.entries.items.len);
@@ -1462,7 +1457,7 @@ test "SSD-first companion: a restore adopts the entry's buffer when its capacity
     // A grow is not in place, so a restore must land in the donor's buffer (which already
     // carries the previous turn's reservation) rather than allocate the entry's whole size.
     const s = mlx.gpuStream();
-    const Grows = &trunk_mod.KVCache.kv_cap_buf_grows;
+    const Grows = trunk_mod.KVCache.kvCapBufGrows();
 
     // Turn 1: a reserved cache grows once, to the reservation.
     var donor = try KVCache.init(testing.allocator, 1);
@@ -1483,7 +1478,7 @@ test "SSD-first companion: a restore adopts the entry's buffer when its capacity
     var slot = try KVCache.init(testing.allocator, 1);
     defer slot.deinit();
     var moe_off: usize = 0;
-    const res = try hc.lookupAndRestore(&slot, &moe_off, null, s, &tokens, false, 0, null, null);
+    const res = try hc.lookupAndRestore(&slot, &moe_off, null, s, &tokens, false, 0,  null);
     try testing.expect(res.full_match);
     slot.reserve(4096);
     const g1 = Grows.*;
@@ -1494,7 +1489,7 @@ test "SSD-first companion: a restore adopts the entry's buffer when its capacity
     var slot2 = try KVCache.init(testing.allocator, 1);
     defer slot2.deinit();
     var moe_off2: usize = 0;
-    _ = try hc.lookupAndRestore(&slot2, &moe_off2, null, s, &tokens, false, 0, null, null);
+    _ = try hc.lookupAndRestore(&slot2, &moe_off2, null, s, &tokens, false, 0,  null);
     slot2.reserve(65536);
     const g2 = Grows.*;
     try testFillCache(&slot2, s, 1, 8);
@@ -1548,7 +1543,7 @@ test "SSD-first: an idle entry spills to disk and leaves RAM; the active session
         var back = try KVCache.init(testing.allocator, 1);
         defer back.deinit();
         var moe_off: usize = 0;
-        const res = try hc.lookupAndRestore(&back, &moe_off, null, s, &tokens_a, false, 0, null, null);
+        const res = try hc.lookupAndRestore(&back, &moe_off, null, s, &tokens_a, false, 0,  null);
         // A restore always leaves the last token to forward.
         try testing.expectEqual(@as(usize, 599), res.matched);
     }
@@ -1779,7 +1774,7 @@ test "SSD-first: the allowance is a HARD cap, shed in two tiers (durable first)"
             if (std.mem.eql(u32, e.tokens, &tok_a)) e.snapshot.entries[0].offset = 300;
         }
         hc.ssd_idle_mem = hc.entries.items[0].kv_bytes;
-        const before = cache_stats.process.snapshot();
+        const before = cache_stats.shared().process.snapshot();
         hc.spillIdleEntries(s);
 
         // Tier 1 shed B, the durable one, even though A is older.
@@ -1795,14 +1790,14 @@ test "SSD-first: the allowance is a HARD cap, shed in two tiers (durable first)"
         }
         try testing.expect(saw_a);
         // B's copy is on the SSD: a spill, not an eviction.
-        try testing.expectEqual(before.evictions[0], cache_stats.process.snapshot().evictions[0]);
+        try testing.expectEqual(before.evictions[0], cache_stats.shared().process.snapshot().evictions[0]);
 
         // Allowance zero: A has nowhere to go and the cap is hard, so tier 2 drops it.
         hc.ssd_idle_mem = 0;
         hc.spillIdleEntries(s);
         try testing.expectEqual(@as(usize, 1), hc.entryCount());
-        try testing.expectEqual(before.evictions[0] + 1, cache_stats.process.snapshot().evictions[0]);
-        try testing.expectEqual(before.evicted_bytes[0] + a_bytes, cache_stats.process.snapshot().evicted_bytes[0]);
+        try testing.expectEqual(before.evictions[0] + 1, cache_stats.shared().process.snapshot().evictions[0]);
+        try testing.expectEqual(before.evicted_bytes[0] + a_bytes, cache_stats.shared().process.snapshot().evicted_bytes[0]);
         try testing.expectEqualSlices(u32, &tok_c, hc.entries.items[0].tokens);
     }
 
@@ -2263,7 +2258,7 @@ test "SSD-first: a chunk write that fails AFTER the pass invalidates the entry �
     var back = try KVCache.init(testing.allocator, 1);
     defer back.deinit();
     var moe_off: usize = 0;
-    const res = try hc.lookupAndRestore(&back, &moe_off, null, s, &tok_a, false, 0, null, null);
+    const res = try hc.lookupAndRestore(&back, &moe_off, null, s, &tok_a, false, 0,  null);
     try testing.expectEqual(@as(usize, 599), res.matched);
 }
 
@@ -2411,7 +2406,7 @@ test "HotPrefixCache: disk-only commit persists the full prefix and retains no R
         var cache = try KVCache.init(testing.allocator, 2);
         defer cache.deinit();
         var moe_offset: usize = 0;
-        const restored = try hc.lookupAndRestore(&cache, &moe_offset, null, s, &tokens, false, 0, null, null);
+        const restored = try hc.lookupAndRestore(&cache, &moe_offset, null, s, &tokens, false, 0,  null);
         try testing.expectEqual(@as(usize, tokens.len - 1), restored.matched);
         try testing.expectEqual(@as(usize, 0), hc.entryCount());
         try testing.expectEqual(@as(u64, 0), hc.residentBytes());
@@ -2447,7 +2442,7 @@ test "SSD-only ring checkpoints survive restart without idle RAM" {
             try ringFill(&cache, s, layers, window, 0, prompt, 16);
             const cp = try cache.ringCheckpoint(prompt, s);
             try ringFill(&cache, s, layers, window, prompt, total, 16);
-            const status = try hc.commitWithRing(&cache, &tokens, false, 0, 0, null, null, null, null, prompt, .{ .prompt_end = cp });
+            const status = try hc.commitWithRing(&cache, &tokens, false, 0, 0, null, null,  null, prompt, .{ .prompt_end = cp });
             try testing.expectEqual(std.meta.Tag(CommitStatus).disk_only, std.meta.activeTag(status));
             hc.flushPendingDisk(s);
             hc.disk.?.drainWriter();
@@ -2460,7 +2455,7 @@ test "SSD-only ring checkpoints survive restart without idle RAM" {
             @memcpy(next[0..prompt], tokens[0..prompt]);
             for (next[prompt..], 0..) |*t, i| t.* = @intCast(90_000 + i);
             var offset: usize = 0;
-            const hit = try hc.lookupAndRestore(&cache, &offset, null, s, &next, false, 0, null, null);
+            const hit = try hc.lookupAndRestore(&cache, &offset, null, s, &next, false, 0,  null);
             try testing.expectEqual(@as(usize, prompt), hit.matched);
             try testing.expect(!hit.ownsRestoredRows());
             try testing.expectEqual(@as(usize, prompt), offset);
@@ -2518,7 +2513,7 @@ test "an image turn persists its WHOLE turn to the SSD tier, image rows included
                 cps = try testing.allocator.alloc(SSMCheckpoint, positions.len);
                 for (positions, cps.?) |p, *cp| cp.* = try trunk_mod.captureSsmCheckpoint(testing.allocator, &src, p, s);
             }
-            _ = try hc.commitWithMediaState(&cache, &tokens, false, 0xABCD, 0, arm.ms, cps, null, null, tokens.len);
+            _ = try hc.commitWithMediaState(&cache, &tokens, false, 0xABCD, 0, arm.ms, cps,  null, tokens.len);
             hc.flushPendingDisk(s);
         }
         // A cold RAM tier (restart, eviction) restores, under the SAME image, everything the
@@ -2546,7 +2541,7 @@ test "an image turn persists its WHOLE turn to the SSD tier, image rows included
             var ssm = pcEmptySsm();
             defer pcFreeHybrid(&ssm);
             var moe: usize = 0;
-            const res = try hc2.lookupAndRestoreWithMedia(&dst, &moe, if (arm.cps != null) &ssm else null, s, &tokens, false, ask.key, ask.ms, &.{}, null, null, null, false);
+            const res = try hc2.lookupAndRestoreWithMedia(&dst, &moe, if (arm.cps != null) &ssm else null, s, &tokens, false, ask.key, ask.ms, &.{},  null, null, false);
             try testing.expectEqual(@as(usize, ask.want), res.matched);
             if (ask.want == 0) continue;
             for (0..3) |li| try pcExpectRowsEqual(s, dst.entries[li].keys.array, cold.entries[li].keys.array, ask.want);
@@ -2634,20 +2629,20 @@ test "SSD: an image turn's record links the chunks its prefix was restored from,
     var cache = try KVCache.init(testing.allocator, 3);
     defer cache.deinit();
     try testFillCache(&cache, s, 3, tokens.len);
-    _ = try hc.commitWithMediaState(&cache, tokens[0..800], false, k1, 0, first_at, null, null, null, 800);
+    _ = try hc.commitWithMediaState(&cache, tokens[0..800], false, k1, 0, first_at, null,  null, 800);
     hc.flushPendingDisk(s);
 
     var dst = try KVCache.init(testing.allocator, 3);
     defer dst.deinit();
     var moe: usize = 0;
-    const res = try hc.lookupAndRestoreWithMedia(&dst, &moe, null, s, tokens[0..1100], false, chainKey(&chain), first_at, &chain, null, null, null, false);
+    const res = try hc.lookupAndRestoreWithMedia(&dst, &moe, null, s, tokens[0..1100], false, chainKey(&chain), first_at, &chain,  null, null, false);
     try testing.expectEqual(@as(usize, 800), res.matched);
     const src = res.disk_restore orelse return error.TestExpectedDiskRestore;
     try testing.expectEqual(hc.disk.?.entries.items[0].id, src.id);
     try testing.expectEqual(@as(u32, 800), src.rows);
 
     hc.commit_restored = src;
-    _ = try hc.commitWithMediaState(&cache, tokens[0..1100], false, chainKey(&chain), 0, first_at, null, null, null, 1100);
+    _ = try hc.commitWithMediaState(&cache, tokens[0..1100], false, chainKey(&chain), 0, first_at, null,  null, 1100);
     hc.flushPendingDisk(s);
     try testing.expectEqual(@as(usize, 2), hc.disk.?.entryCount());
     try testing.expectEqual(@as(u32, 800 / 128), hc.disk.?.entries.items[1].inherited_chunks);
@@ -2682,7 +2677,7 @@ test "SSD: a record holding the request's first image restores up to the new one
         var cache = try KVCache.init(testing.allocator, 3);
         defer cache.deinit();
         try testFillCache(&cache, s, 3, tokens.len);
-        _ = try hc.commitWithMediaState(&cache, &tokens, false, k1, 0, first_at, null, null, null, tokens.len);
+        _ = try hc.commitWithMediaState(&cache, &tokens, false, k1, 0, first_at, null,  null, tokens.len);
         hc.flushPendingDisk(s);
     }
 
@@ -2694,7 +2689,7 @@ test "SSD: a record holding the request's first image restores up to the new one
     var dst = try KVCache.init(testing.allocator, 3);
     defer dst.deinit();
     var moe: usize = 0;
-    const res = try hc2.lookupAndRestoreWithMedia(&dst, &moe, null, s, &tokens, false, chainKey(&chain), first_at, &chain, null, null, null, false);
+    const res = try hc2.lookupAndRestoreWithMedia(&dst, &moe, null, s, &tokens, false, chainKey(&chain), first_at, &chain,  null, null, false);
     try testing.expectEqual(second_at, res.matched);
     for (0..3) |li| try pcExpectRowsEqual(s, dst.entries[li].keys.array, cold.entries[li].keys.array, second_at);
 
@@ -2703,7 +2698,7 @@ test "SSD: a record holding the request's first image restores up to the new one
     var bare = try KVCache.init(testing.allocator, 3);
     defer bare.deinit();
     var moe2: usize = 0;
-    const res2 = try hc2.lookupAndRestoreWithMedia(&bare, &moe2, null, s, &tokens, false, chainKey(&chain), first_at, &.{}, null, null, null, false);
+    const res2 = try hc2.lookupAndRestoreWithMedia(&bare, &moe2, null, s, &tokens, false, chainKey(&chain), first_at, &.{},  null, null, false);
     try testing.expectEqual(first_at, res2.matched);
 }
 
@@ -2723,20 +2718,16 @@ test "an image turn's speculative snapshots ride its whole SSD record" {
         var trunk = try KVCache.init(testing.allocator, 2);
         defer trunk.deinit();
         try testFillCache(&trunk, s, 2, tokens.len);
-        var assist = try KVCache.init(testing.allocator, 2);
-        defer assist.deinit();
-        try testFillCache(&assist, s, 2, tokens.len);
         var hist = try KVCache.init(testing.allocator, 1);
         defer hist.deinit();
         try testFillCache(&hist, s, 1, tokens.len);
-        _ = try hc.commitWithMediaState(&trunk, &tokens, false, if (media) 0xABCD else 0, 0, if (media) 800 else null, null, .{ .cache = &assist, .base_pos = 0 }, .{ .cache = &hist, .base_pos = 0 }, tokens.len);
+        _ = try hc.commitWithMediaState(&trunk, &tokens, false, if (media) 0xABCD else 0, 0, if (media) 800 else null, null, .{ .cache = &hist, .base_pos = 0 }, tokens.len);
         hc.flushPendingDisk(s);
         try testing.expectEqual(@as(usize, 1), hc.disk.?.entryCount());
         const e = &hc.disk.?.entries.items[0];
-        // The record is no longer cut at the media boundary, so the dflash context and the MTP
-        // history cover exactly its rows and persist with it either way.
+        // The record is no longer cut at the media boundary, so the MTP
+        // history covers exactly its rows and persists with it either way.
         try testing.expectEqual(@as(u32, 1200), e.kv_len);
-        try testing.expect(e.spec_dflash != null);
         try testing.expect(e.spec_mtp != null);
     }
 }
@@ -2772,7 +2763,7 @@ test "an image turn on a ringed cache persists whole and restores at its ring po
             var live = try KVCache.init(testing.allocator, n_layers);
             defer live.deinit();
             const cp = try ringTurn(&live, s, n_layers, window, prompt, reply);
-            _ = try hc.commitWithRing(&live, &toks, false, 0xABCD, 0, arm.ms, null, null, null, prompt, .{ .prompt_end = cp });
+            _ = try hc.commitWithRing(&live, &toks, false, 0xABCD, 0, arm.ms, null,  null, prompt, .{ .prompt_end = cp });
             hc.flushPendingDisk(s);
         }
         for ([_]struct { key: u64, want: u32 }{ .{ .key = 0xABCD, .want = arm.want }, .{ .key = 0x1234, .want = arm.cross } }) |ask| {
@@ -2785,7 +2776,7 @@ test "an image turn on a ringed cache persists whole and restores at its ring po
             defer dst.deinit();
             dst.setSwaRing(window);
             var moe: usize = 0;
-            const res = try hc2.lookupAndRestoreWithMedia(&dst, &moe, null, s, &toks, false, ask.key, arm.ms, &.{}, null, null, null, false);
+            const res = try hc2.lookupAndRestoreWithMedia(&dst, &moe, null, s, &toks, false, ask.key, arm.ms, &.{},  null, null, false);
             try testing.expectEqual(@as(usize, ask.want), res.matched);
             // The restored ring keeps serving from WHEREVER the restore landed, which under the
             // record's own key is now past the prompt end.
@@ -2817,7 +2808,7 @@ test "HotPrefixCache: a checkpoint taken inside the generated reply is where a p
     const cps = try testing.allocator.alloc(SSMCheckpoint, 2);
     cps[0] = try trunk_mod.captureSsmCheckpoint(testing.allocator, &prompt_end, 10, s);
     cps[1] = try trunk_mod.captureSsmCheckpoint(testing.allocator, &thought, 19, s);
-    _ = try hc.commitWithMediaState(&cache, &entry, true, vision_key, 0, null, cps, null, null, 12);
+    _ = try hc.commitWithMediaState(&cache, &entry, true, vision_key, 0, null, cps,  null, 12);
 
     for ([_]struct { prompt: []const u32, at: usize, conv: f32 }{
         .{ .prompt = &repeats, .at = 19, .conv = 300.0 },
@@ -2828,7 +2819,7 @@ test "HotPrefixCache: a checkpoint taken inside the generated reply is where a p
         var ssm = pcEmptySsm();
         defer pcFreeHybrid(&ssm);
         var moe_off: usize = 0;
-        const result = try hc.lookupAndRestore(&target, &moe_off, &ssm, s, c.prompt, true, vision_key, null, null);
+        const result = try hc.lookupAndRestore(&target, &moe_off, &ssm, s, c.prompt, true, vision_key,  null);
         try testing.expectEqual(c.at, result.matched);
         try testing.expectEqual(c.at, moe_off);
         try testing.expectEqual(c.conv, pcSsmVal(ssm[0].conv_state, 0, s));
@@ -2868,7 +2859,7 @@ test "a write-through under other pixels never extends the record that holds the
     var dst = try KVCache.init(testing.allocator, 3);
     defer dst.deinit();
     var moe: usize = 0;
-    const res = try hc.lookupAndRestoreWithMedia(&dst, &moe, null, s, &tokens, false, kb, at, &chain, null, null, null, false);
+    const res = try hc.lookupAndRestoreWithMedia(&dst, &moe, null, s, &tokens, false, kb, at, &chain,  null, null, false);
     try testing.expect(res.matched > at);
     for (0..3) |li| try pcExpectRowsEqual(s, dst.entries[li].keys.array, rows_b.entries[li].keys.array, res.matched);
 }
@@ -2897,7 +2888,7 @@ test "HotPrefixCache: commit_media_chain inherits RAM checkpoints past image 1 w
     const cps1 = try testing.allocator.alloc(SSMCheckpoint, 1);
     cps1[0] = try trunk_mod.captureSsmCheckpoint(testing.allocator, &src1, 32, s);
     hc.commit_media_chain = chain[0..1];
-    _ = try hc.commitWithMediaState(&c1, tokens[0..36], false, k1, 0, img1_at, cps1, null, null, 36);
+    _ = try hc.commitWithMediaState(&c1, tokens[0..36], false, k1, 0, img1_at, cps1,  null, 36);
 
     // Turn 2: appends image 2 at 40, checkpoint at 60 -> must inherit checkpoint at 32 from turn 1.
     var c2 = try KVCache.init(testing.allocator, 3);
@@ -2908,7 +2899,7 @@ test "HotPrefixCache: commit_media_chain inherits RAM checkpoints past image 1 w
     const cps2 = try testing.allocator.alloc(SSMCheckpoint, 1);
     cps2[0] = try trunk_mod.captureSsmCheckpoint(testing.allocator, &src2, 60, s);
     hc.commit_media_chain = &chain;
-    _ = try hc.commitWithMediaState(&c2, &tokens, false, k2, 0, img1_at, cps2, null, null, 64);
+    _ = try hc.commitWithMediaState(&c2, &tokens, false, k2, 0, img1_at, cps2,  null, 64);
 
     try testing.expectEqual(@as(usize, 2), hc.entries.items.len);
     const kept = hc.entries.items[1].ssm_checkpoints orelse return error.TestExpectedCheckpoints;
@@ -3087,7 +3078,7 @@ test "prefix_cache_commit: spillIdleEntries excludes vision entries from idle bu
     var cv = try KVCache.init(testing.allocator, 1);
     defer cv.deinit();
     try testFillCache(&cv, s, 1, 32);
-    _ = try hc.commitWithMediaState(&cv, &p_vis, false, 0xDEAD_BEEF, 0, 8, null, null, null, 32);
+    _ = try hc.commitWithMediaState(&cv, &p_vis, false, 0xDEAD_BEEF, 0, 8, null,  null, 32);
 
     var ct = try KVCache.init(testing.allocator, 1);
     defer ct.deinit();
@@ -3103,7 +3094,7 @@ test "prefix_cache_commit: spillIdleEntries excludes vision entries from idle bu
 }
 
 test "prefix_cache_commit: commit declines step > 0 cache whose shared views were released" {
-    const cpu = mlx.mlx_default_cpu_stream_new();
+    const cpu = mlx.engine.stream();
     defer _ = mlx.mlx_stream_free(cpu);
 
     var hc = HotPrefixCache.initWithMem(testing.allocator, 4, 0);
@@ -3136,7 +3127,7 @@ test "prefix_cache_commit: commit declines step > 0 cache whose shared views wer
     defer kv2.deinit();
     kv2.bound(33);
     var moe_off: usize = 0;
-    const lr = try hc.lookupAndRestore(&kv2, &moe_off, null, cpu, &prompt2, false, 0, null, null);
+    const lr = try hc.lookupAndRestore(&kv2, &moe_off, null, cpu, &prompt2, false, 0,  null);
     try testing.expectEqual(@as(usize, 32), lr.matched);
     kv2.releaseSharedViews();
     try testing.expectEqual(@as(usize, 32), kv2.step);
@@ -3250,7 +3241,7 @@ test "HotPrefixCache: lazy SSD persistence skips writes while hot, spills bit-ex
         var restored_a = try KVCache.init(testing.allocator, 2);
         defer restored_a.deinit();
         var moe_off: usize = 0;
-        const hit_a = try hc2.lookupAndRestore(&restored_a, &moe_off, null, cpu, &toks_a, false, 0, null, null);
+        const hit_a = try hc2.lookupAndRestore(&restored_a, &moe_off, null, cpu, &toks_a, false, 0,  null);
         try testing.expectEqual(@as(usize, 639), hit_a.matched);
         try testing.expectEqual(cache_stats.Source.ssd, hc2.lastRestoredTier());
         for (0..2) |li| {
@@ -3263,7 +3254,7 @@ test "HotPrefixCache: lazy SSD persistence skips writes while hot, spills bit-ex
             var restored = try KVCache.init(testing.allocator, 2);
             defer restored.deinit();
             var off: usize = 0;
-            const hit = try hc2.lookupAndRestore(&restored, &off, null, cpu, toks, false, 0, null, null);
+            const hit = try hc2.lookupAndRestore(&restored, &off, null, cpu, toks, false, 0,  null);
             try testing.expectEqual(@as(usize, 511), hit.matched);
             try testing.expectEqual(cache_stats.Source.ssd, hc2.lastRestoredTier());
         }
@@ -3364,7 +3355,7 @@ test "HotPrefixCache: lazy hybrid trimVictim spills full checkpoints before trun
         const cps = try testing.allocator.alloc(SSMCheckpoint, 2);
         cps[0] = try trunk_mod.captureSsmCheckpoint(testing.allocator, &src512, 512, cpu);
         cps[1] = try trunk_mod.captureSsmCheckpoint(testing.allocator, &src768, 768, cpu);
-        _ = try hc.commitWithSsm(&c, &toks_a, false, cps, null, null);
+        _ = try hc.commitWithSsm(&c, &toks_a, false, cps,  null);
         try testing.expectEqual(@as(usize, 0), hc.disk.?.entryCount());
         try testing.expect(hc.entries.items[0].disk_dirty);
 
@@ -3573,7 +3564,7 @@ test "HotPrefixCache: trimVictim keeps disk_dirty on .skipped when store_decline
     defer pcFreeHybrid(&src512);
     const cps = try testing.allocator.alloc(SSMCheckpoint, 1);
     cps[0] = try trunk_mod.captureSsmCheckpoint(testing.allocator, &src512, 512, cpu);
-    _ = try hc.commitWithSsm(&c, &toks, false, cps, null, null);
+    _ = try hc.commitWithSsm(&c, &toks, false, cps,  null);
 
     hc.disk.?.store_declined = true;
     const need = hc.entries.items[0].kv_bytes / 4;
@@ -3655,7 +3646,7 @@ test "HotPrefixCache: consecutive oversized commits under store_declined do not 
     for (&toks_a1200, 0..) |*t, i| t.* = @intCast(4100 + i);
     const cps_a = try testing.allocator.alloc(SSMCheckpoint, 1);
     cps_a[0] = try trunk_mod.captureSsmCheckpoint(testing.allocator, &src512, 512, cpu);
-    _ = try hc.commitWithSsm(&c_a, &toks_a1200, false, cps_a, null, null);
+    _ = try hc.commitWithSsm(&c_a, &toks_a1200, false, cps_a,  null);
     try testing.expect(hc.pending_disk != null);
     try testing.expectEqual(@as(usize, 1), hc.entryCount());
 
@@ -3669,7 +3660,7 @@ test "HotPrefixCache: consecutive oversized commits under store_declined do not 
     for (&toks_b1200, 0..) |*t, i| t.* = @intCast(6100 + i);
     const cps_b = try testing.allocator.alloc(SSMCheckpoint, 1);
     cps_b[0] = try trunk_mod.captureSsmCheckpoint(testing.allocator, &src512, 512, cpu);
-    _ = try hc.commitWithSsm(&c_b, &toks_b1200, false, cps_b, null, null);
+    _ = try hc.commitWithSsm(&c_b, &toks_b1200, false, cps_b,  null);
     try testing.expect(hc.pending_disk != null);
     try testing.expectEqual(@as(usize, 2), hc.entryCount());
     try testing.expect(hc.entries.items[0].disk_dirty);
@@ -3703,7 +3694,7 @@ test "HotPrefixCache: evictOldestForTokensDeferringSpill skips vision-only entri
     defer c.deinit();
     try testFillCache(&c, cpu, 2, 512);
     // vision_key != 0 with media_start == null -> diskTextLen == 0 (< MIN_PERSIST_TOKENS).
-    _ = try hc.commitWithState(&c, &toks, false, 0xCAFE, null, null, null);
+    _ = try hc.commitWithState(&c, &toks, false, 0xCAFE, null,  null);
     try testing.expectEqual(@as(usize, 1), hc.entryCount());
     // Even if marked dirty externally, eviction must use diskTextLen (0) and free immediately without deferring.
     hc.entries.items[0].disk_dirty = true;
@@ -3753,7 +3744,7 @@ test "HotPrefixCache: flushPendingRecord clears stale last_store_id before faili
     for (&toks_b, 0..) |*t, i| t.* = @intCast(7000 + i);
     const cps_b = try testing.allocator.alloc(SSMCheckpoint, 1);
     cps_b[0] = try trunk_mod.captureSsmCheckpoint(testing.allocator, &src_ssm, 1024, cpu);
-    try testing.expectEqual(pc.CommitStatus.declined, try hc.commitWithSsm(&c_b, &toks_b, false, cps_b, null, null));
+    try testing.expectEqual(pc.CommitStatus.declined, try hc.commitWithSsm(&c_b, &toks_b, false, cps_b,  null));
     hc.disk.?.last_store_id = prev_disk_id;
     hc.disk.?.store_declined = true;
     hc.flushPendingDisk(cpu);
@@ -3884,7 +3875,7 @@ test "R2P-02: flushDirtyEntries clears disk_dirty on superseded points_hold_stat
 
     const cps_ram = try testing.allocator.alloc(SSMCheckpoint, 1);
     cps_ram[0] = try trunk_mod.captureSsmCheckpoint(testing.allocator, &ssm, 512, s);
-    _ = try hc.commitWithSsm(&src_kv, &toks, false, cps_ram, null, null);
+    _ = try hc.commitWithSsm(&src_kv, &toks, false, cps_ram,  null);
     try testing.expect(hc.entries.items[0].disk_dirty);
 
     // Idle flush hits superseded `.persisted` (`last_store_id == null`) and must still resolve the disk ID and clear `disk_dirty`.
@@ -3996,12 +3987,12 @@ test "HotPrefixCache: in-place replacement self-eviction over byte budget declin
         hc.lazy_disk_persist = true;
         defer hc.deinit();
 
-        const st1 = try hc.commitWithSsm(&c1, &toks1, false, cps1, null, null);
+        const st1 = try hc.commitWithSsm(&c1, &toks1, false, cps1,  null);
         try testing.expectEqual(CommitStatus{ .ok = 512 }, st1);
         try testing.expectEqual(@as(usize, 1), hc.entryCount());
         const deferred_after_t1 = hc.lazy_deferred_commits;
 
-        const st2 = try hc.commitWithSsm(&c2, &toks2, false, null, null, null);
+        const st2 = try hc.commitWithSsm(&c2, &toks2, false, null,  null);
         try testing.expectEqual(CommitStatus.declined, st2);
         try testing.expectEqual(@as(usize, 0), hc.entryCount());
         try testing.expectEqual(@as(u64, 0), hc.current_kv_bytes);
@@ -4026,10 +4017,10 @@ test "HotPrefixCache: in-place replacement self-eviction over byte budget declin
         hc.lazy_disk_persist = true;
         defer hc.deinit();
 
-        try testing.expectEqual(CommitStatus{ .ok = 512 }, try hc.commitWithSsm(&c1, &toks1, false, cps1, null, null));
+        try testing.expectEqual(CommitStatus{ .ok = 512 }, try hc.commitWithSsm(&c1, &toks1, false, cps1,  null));
         const deferred_after_t1 = hc.lazy_deferred_commits;
 
-        try testing.expectEqual(CommitStatus.declined, try hc.commitWithSsm(&c2, &toks2, false, null, null, null));
+        try testing.expectEqual(CommitStatus.declined, try hc.commitWithSsm(&c2, &toks2, false, null,  null));
         try testing.expectEqual(@as(usize, 0), hc.entryCount());
         try testing.expectEqual(@as(u64, 0), hc.current_kv_bytes);
         try testing.expectEqual(deferred_after_t1, hc.lazy_deferred_commits);
