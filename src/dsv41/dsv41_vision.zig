@@ -1400,7 +1400,7 @@ test "dsv41 vision: a Cooler encode of large images and a small last one joins t
     var t = try Dsv41Vision.initWith(testing.allocator, config, &w, true);
     defer t.deinit();
     defer mlx.engine.budget(1 << 62) catch {};
-    // The request's end closes the pass the join left open, as `endRequestMlx` does.
+    // The request's end closes the pass the join left open, as `endRequest` does.
     defer mlx.engine.close();
     const ram_cap = dsv41_borrow.pool_ram_cap;
     dsv41_borrow.pool_ram_cap = 8 << 30;
@@ -1416,8 +1416,8 @@ test "dsv41 vision: a Cooler encode of large images and a small last one joins t
         inputs += @as(u64, g[0]) * g[1] * 48 * 4;
     }
     const bill = scratchOf(v, dim, large[0] * large[1]) + inputs + 3 * rows * dim * 2;
-    dsv41_borrow.enterVisionMlx(bill, &config);
-    defer dsv41_borrow.leaveVisionMlx(&config);
+    dsv41_borrow.enterVision(bill, &config);
+    defer dsv41_borrow.leaveVision(&config);
 
     var spans: std.ArrayList(A) = .empty;
     defer {

@@ -30,9 +30,8 @@ const expectError = @import("../test_expect.zig").expectError;
 /// The widest verify block: up to it a forward is a decode forward, whose cap admission always reserves.
 pub const verify_rows = cfg_mod.verify_rows;
 
-/// What a prefill-width forward must find free before it runs: the most it may allocate on Sushi Cooler
-/// (`engine` parameter retained for external callers).
-pub fn prefillNeed(c: *const Config, _: bool, rows: u64, seq: u64) u64 {
+/// What a prefill-width forward must find free before it runs: the most it may allocate on Sushi Cooler.
+pub fn prefillNeed(c: *const Config, rows: u64, seq: u64) u64 {
     return forward_bill.forwardCapWith(c, rows, seq, policy.isPricingAblation());
 }
 
@@ -68,31 +67,28 @@ pub fn keepsScales(config: *const ModelConfig) bool {
 }
 
 /// What the engine of our own may hold during a decode-width forward at `seq`.
-pub fn ownCap(c: *const Config, own: bool, seq: u64) u64 {
-    return if (own) forward_bill.forwardCapWith(c, verify_rows, seq, policy.isPricingAblation()) else 0;
+pub fn ownCap(c: *const Config, seq: u64) u64 {
+    return forward_bill.forwardCapWith(c, verify_rows, seq, policy.isPricingAblation());
 }
 
 /// Installs the Cooler engine pool budget for a forward of `rows` ending at `seq`.
-pub fn enterForward(rows: u64, seq: u64, config: *const ModelConfig, c: *const Config, ops: PoolOps) bool {
-    if (!arch_config.isOf(config, "dsv41")) return false;
+pub fn enterForward(rows: u64, seq: u64, config: *const ModelConfig, c: *const Config, ops: PoolOps) void {
+    if (!arch_config.isOf(config, "dsv41")) return;
     ops.set_own(ownBudget(forwardCapFor(rows, seq, c)));
-    return false;
 }
 
 /// `enterForward` of a joined decode forward, a row per request at `seqs`: its cap is `Config.joinedCap`.
-pub fn enterRows(seqs: []const u64, config: *const ModelConfig, c: *const Config, ops: PoolOps) bool {
-    if (!arch_config.isOf(config, "dsv41")) return false;
+pub fn enterRows(seqs: []const u64, config: *const ModelConfig, c: *const Config, ops: PoolOps) void {
+    if (!arch_config.isOf(config, "dsv41")) return;
     const cap = forward_bill.joinedCapWith(c, seqs, policy.isPricingAblation());
     ops.set_own(ownBudget(cap));
-    return false;
 }
 
 /// `enterRows` for a joined multi-row verify/decode forward where request `i` runs `rows[i]` tokens ending at `seqs[i]`.
-pub fn enterGroupRows(rows: []const u64, seqs: []const u64, config: *const ModelConfig, c: *const Config, ops: PoolOps) bool {
-    if (!arch_config.isOf(config, "dsv41")) return false;
+pub fn enterGroupRows(rows: []const u64, seqs: []const u64, config: *const ModelConfig, c: *const Config, ops: PoolOps) void {
+    if (!arch_config.isOf(config, "dsv41")) return;
     const cap = forward_bill.joinedGroupsCapWith(c, rows, seqs, policy.isPricingAblation());
     ops.set_own(ownBudget(cap));
-    return false;
 }
 
 /// Released pools are a lease of the request whose prefill-width forwards run over them (`Model.lessee`): only its own
@@ -137,7 +133,7 @@ pub fn beforeRowsForward(engine: *stream.Engine, config: *const ModelConfig, c: 
     const previous = policy.priceAblation(lease.ablated());
     defer policy.setPricingAblation(previous);
     try engine.healReleased();
-    _ = enterRows(seqs, config, c, mlx_ops);
+    enterRows(seqs, config, c, cooler_ops);
     const headroom = headroom_fn orelse return;
     if (engine.borrow_from >= engine.layers.len) return;
     if (!lease.readsBack()) return;
@@ -149,7 +145,7 @@ pub fn beforeGroupRowsForward(engine: *stream.Engine, config: *const ModelConfig
     const previous = policy.priceAblation(lease.ablated());
     defer policy.setPricingAblation(previous);
     try engine.healReleased();
-    _ = enterGroupRows(rows, seqs, config, c, mlx_ops);
+    enterGroupRows(rows, seqs, config, c, cooler_ops);
     const headroom = headroom_fn orelse return;
     if (engine.borrow_from >= engine.layers.len) return;
     if (!lease.readsBack()) return;
@@ -165,46 +161,46 @@ fn ownBudget(bytes: u64) u64 {
 
 /// A forward of the load's warm: the engine's cap a request's forward of `rows` ending at `seq` has. Nothing
 /// outside the warm.
-pub fn enterWarm(rows: u64, seq: u64, c: *const Config, own: bool, ops: PoolOps) void {
-    if (!warm_budget or !own) return;
+pub fn enterWarmWith(rows: u64, seq: u64, c: *const Config, ops: PoolOps) void {
+    if (!warm_budget) return;
     ops.set_own(ownBudget(forwardCapFor(rows, seq, c)));
 }
 
-pub fn enterWarmMlx(rows: u64, seq: u64, c: *const Config, own: bool) void {
-    enterWarm(rows, seq, c, own, mlx_ops);
+pub fn enterWarm(rows: u64, seq: u64, c: *const Config) void {
+    enterWarmWith(rows, seq, c, cooler_ops);
 }
 
 /// A joined decode forward of the load's warm, under the cap the served one installs (`enterRows`).
-pub fn enterWarmRowsMlx(seqs: []const u64, c: *const Config) void {
+pub fn enterWarmRows(seqs: []const u64, c: *const Config) void {
     if (!warm_budget) return;
-    mlx_ops.set_own(ownBudget(c.joinedCap(seqs)));
+    cooler_ops.set_own(ownBudget(c.joinedCap(seqs)));
 }
 
 /// A joined multi-row verify/decode forward of the load's warm, under the cap the served one installs (`enterGroupRows`).
-pub fn enterWarmGroupRows(rows: []const u64, seqs: []const u64, c: *const Config, ops: PoolOps) void {
+pub fn enterWarmGroupRowsWith(rows: []const u64, seqs: []const u64, c: *const Config, ops: PoolOps) void {
     if (!warm_budget) return;
     ops.set_own(ownBudget(c.joinedGroupsCap(rows, seqs)));
 }
 
-pub fn enterWarmGroupRowsMlx(rows: []const u64, seqs: []const u64, c: *const Config) void {
-    enterWarmGroupRows(rows, seqs, c, mlx_ops);
+pub fn enterWarmGroupRows(rows: []const u64, seqs: []const u64, c: *const Config) void {
+    enterWarmGroupRowsWith(rows, seqs, c, cooler_ops);
 }
 
 /// The warm is over: the engine runs under no budget until a request's forward installs its own.
-pub fn endWarm(ops: PoolOps) void {
+pub fn endWarmWith(ops: PoolOps) void {
     warm_budget = false;
     if (!warm_budget_set) return;
     warm_budget_set = false;
     ops.set_own(std.math.maxInt(u64));
 }
 
-pub fn endWarmMlx() void {
-    endWarm(mlx_ops);
+pub fn endWarm() void {
+    endWarmWith(cooler_ops);
 }
 
 /// A wide chunk on the engine takes the whole cap its bill reserves; decode-width takes `ownCap`.
 fn forwardCapFor(rows: u64, seq: u64, c: *const Config) u64 {
-    return if (rows > verify_rows) prefillNeed(c, true, rows, seq) else ownCap(c, true, seq);
+    return if (rows > verify_rows) prefillNeed(c, rows, seq) else ownCap(c, seq);
 }
 
 /// Whether an image encode on the engine runs under its bill (`enterVision`).
@@ -217,63 +213,46 @@ pub fn visionBilled() bool {
 
 /// An image encode of `bill` bytes (`request_media.visionEncodeBill`) starts: its allocations are capped at it, on the
 /// engine its tower's passes, the patch arrays between them and the join of the spans. No bill, no cap.
-pub fn enterVision(bill: u64, config: *const ModelConfig, ops: PoolOps) void {
+pub fn enterVisionWith(bill: u64, config: *const ModelConfig, ops: PoolOps) void {
     if (pool_ram_cap == 0 or bill == 0 or !arch_config.isOf(config, "dsv41") or !ownsEngine(config)) return;
     vision_billed = true;
     ops.set_own(bill);
 }
 
 /// The encode is over; the next forward installs its own cap.
-pub fn leaveVision(config: *const ModelConfig, ops: PoolOps) void {
-    _ = ops;
+pub fn leaveVision(config: *const ModelConfig) void {
     if (pool_ram_cap == 0 or !arch_config.isOf(config, "dsv41") or !ownsEngine(config)) return;
     vision_billed = false;
 }
 
-/// A request is over: on Cooler the engine's rest cap is managed by the shared Cooler seam (`arch/cooler.zig`).
-pub fn endRequest(config: *const ModelConfig, ops: PoolOps) bool {
-    _ = config;
-    _ = ops;
-    return false;
-}
-
-/// Retained for `RuntimeTraits.serve_pool_capped` (no-op on Cooler).
-pub fn poolCapped(_: u64) void {}
-
 /// A DeepSeek model is unloaded: release the engine's free buffers and lift the cap for the next load.
-pub fn unloadModel(config: *const ModelConfig, ops: PoolOps) bool {
-    if (!arch_config.isOf(config, "dsv41") or !ownsEngine(config)) return false;
+pub fn unloadModelWith(config: *const ModelConfig, ops: PoolOps) void {
+    if (!arch_config.isOf(config, "dsv41") or !ownsEngine(config)) return;
     ops.set_own(0);
     ops.set_own(std.math.maxInt(u64));
-    return false;
 }
 
 /// The unload hook on the Cooler engine.
-pub fn unloadModelMlx(config: *const ModelConfig) void {
+pub fn unloadModel(config: *const ModelConfig) void {
     mlx.engine.close();
-    _ = unloadModel(config, mlx_ops);
+    unloadModelWith(config, cooler_ops);
 }
 
 /// The request-end hook on the Cooler engine.
-pub fn endRequestMlx(config: *const ModelConfig) void {
+pub fn endRequest() void {
     // An idle server holds no open pass, so a stop between requests ends its thread cleanly.
     mlx.engine.close();
-    _ = endRequest(config, mlx_ops);
 }
 
 fn ownSet(bytes: u64) void {
     mlx.engine.budget(bytes) catch |e| log.warn("[engine] pool: the cap of {d} MB was not installed: {s}\n", .{ bytes >> 20, @errorName(e) });
 }
 
-const mlx_ops: PoolOps = .{ .set_own = &ownSet };
+const cooler_ops: PoolOps = .{ .set_own = &ownSet };
 
-/// The image-encode hooks on the real MLX allocator.
-pub fn enterVisionMlx(bill: u64, config: *const ModelConfig) void {
-    enterVision(bill, config, mlx_ops);
-}
-
-pub fn leaveVisionMlx(config: *const ModelConfig) void {
-    leaveVision(config, mlx_ops);
+/// The image-encode hook on the Cooler engine.
+pub fn enterVision(bill: u64, config: *const ModelConfig) void {
+    enterVisionWith(bill, config, cooler_ops);
 }
 
 /// The pools a prefill may release when `cache_bytes` is split evenly over the layers: the load-time estimate the
@@ -304,15 +283,15 @@ pub fn beforeForward(engine: *stream.Engine, config: *const ModelConfig, c: *con
     const previous = policy.priceAblation(lease.ablated());
     defer policy.setPricingAblation(previous);
     try engine.healReleased();
-    _ = enterForward(rows, seq, config, c, mlx_ops);
+    enterForward(rows, seq, config, c, cooler_ops);
     const headroom = headroom_fn orelse return;
     if (engine.borrow_from >= engine.layers.len) return;
     if (rows <= verify_rows) {
         if (!lease.readsBack()) return;
-        return restore(engine, config, headroom, prefillNeed(c, true, rows, seq));
+        return restore(engine, config, headroom, prefillNeed(c, rows, seq));
     }
     defer lease.take(engine);
-    const need = prefillNeed(c, true, rows, seq);
+    const need = prefillNeed(c, rows, seq);
     forward_need = need;
     if (headroom(config).forNeed(need) >= need) return;
     _ = mlx.mlx_clear_cache();
@@ -372,7 +351,7 @@ fn widestAt(c: *const Config, w: u64, seq: u64, rest: u64) u64 {
         var pos: usize = 0;
         while (pos < loop_end) {
             const end = plan.nextChunkEnd(pos, loop_end, @intCast(w), stride > 0, stride, 0, false);
-            widest = @max(widest, prefillNeed(c, true, end - pos, end) +| (end -| seq) *| c.stateBytesPerToken());
+            widest = @max(widest, prefillNeed(c, end - pos, end) +| (end -| seq) *| c.stateBytesPerToken());
             pos = end;
         }
     }
@@ -600,10 +579,10 @@ test "dsv41 borrow: a forward releases pools in order until the headroom covers 
 test "dsv41 borrow: a forward's need is its cap, a decode forward's far smaller" {
     const c = try cfg_mod.releaseStqForTest();
     const ctx: u64 = 1 << 20;
-    try testing.expectEqual(c.forwardCap(2048, ctx), prefillNeed(&c, true, 2048, ctx));
+    try testing.expectEqual(c.forwardCap(2048, ctx), prefillNeed(&c, 2048, ctx));
     // A last chunk that absorbed its tail is priced at its own rows.
-    try testing.expect(prefillNeed(&c, true, 2048 + 511, ctx) > prefillNeed(&c, true, 2048, ctx));
-    try testing.expect(c.forwardCap(verify_rows, ctx) * 3 < prefillNeed(&c, true, 2048, ctx));
+    try testing.expect(prefillNeed(&c, 2048 + 511, ctx) > prefillNeed(&c, 2048, ctx));
+    try testing.expect(c.forwardCap(verify_rows, ctx) * 3 < prefillNeed(&c, 2048, ctx));
 }
 
 test "dsv41 borrow: the load-time estimate is the decoder layers' even share of the cache, STQ packs only" {
@@ -617,16 +596,16 @@ test "dsv41 borrow: at the budget-115 and 117 geometries no chunk releases a poo
     // Both expand arms: the fused one serves on a matrix-unit GPU, the chain elsewhere.
     for ([_]bool{ true, false }) |fused_expand| {
         c.wide_arms = .of(true, fused_expand);
-        errdefer std.debug.print("dsv41 borrow: fused expand {any}: a 2048-row chunk needs {d}\n", .{ fused_expand, prefillNeed(&c, true, 2048, 2048) });
+        errdefer std.debug.print("dsv41 borrow: fused expand {any}: a 2048-row chunk needs {d}\n", .{ fused_expand, prefillNeed(&c, 2048, 2048) });
         // Live at `--ssd-budget-gb 115` (280 slots a layer): the decoder pools a prefill may release, and the headroom there.
         const pools = [_]u64{ 2_700_000_000, 2_700_000_000, 2_760_000_000 };
         const headroom: u64 = 8_950_000_000;
-        try testing.expectEqual(@as(?usize, 0), releaseCount(&pools, prefillNeed(&c, true, 31, 14766), headroom));
-        try testing.expectEqual(@as(?usize, 0), releaseCount(&pools, prefillNeed(&c, true, 2048, 2048), headroom));
-        try testing.expectEqual(@as(?usize, 0), releaseCount(&pools, prefillNeed(&c, true, 2048 + 511, 1 << 20), headroom));
+        try testing.expectEqual(@as(?usize, 0), releaseCount(&pools, prefillNeed(&c, 31, 14766), headroom));
+        try testing.expectEqual(@as(?usize, 0), releaseCount(&pools, prefillNeed(&c, 2048, 2048), headroom));
+        try testing.expectEqual(@as(?usize, 0), releaseCount(&pools, prefillNeed(&c, 2048 + 511, 1 << 20), headroom));
         // At 117 the headroom is ~4.6 GB, over what a 2048-row chunk holds on the engine; under it, one pool goes.
-        try testing.expectEqual(@as(?usize, 0), releaseCount(&pools, prefillNeed(&c, true, 2048, 2048), 4_600_000_000));
-        try testing.expectEqual(@as(?usize, 1), releaseCount(&pools, prefillNeed(&c, true, 2048, 2048), 2_000_000_000));
+        try testing.expectEqual(@as(?usize, 0), releaseCount(&pools, prefillNeed(&c, 2048, 2048), 4_600_000_000));
+        try testing.expectEqual(@as(?usize, 1), releaseCount(&pools, prefillNeed(&c, 2048, 2048), 2_000_000_000));
     }
 }
 
@@ -664,7 +643,7 @@ test "dsv41 borrow: a wide chunk on the engine gives the engine's pool the whole
             var config = try dsv41Config();
             const c = cfg_mod.ofMut(&config).?;
             for ([_][2]u64{ .{ 2048, 2048 }, .{ 1100, 1 << 20 }, .{ 31, 4096 } }) |chunk| {
-                _ = enterForward(chunk[0], chunk[1], &config, c, PoolProbe.ops);
+                enterForward(chunk[0], chunk[1], &config, c, PoolProbe.ops);
                 try testing.expectEqual(c.forwardCap(chunk[0], chunk[1]), PoolProbe.own);
             }
         }
@@ -678,13 +657,13 @@ test "dsv41 borrow: a joined decode forward of one request installs that request
             var config = try dsv41Config();
             const c = cfg_mod.ofMut(&config).?;
             PoolProbe.reset();
-            _ = enterForward(1, 4097, &config, c, PoolProbe.ops);
+            enterForward(1, 4097, &config, c, PoolProbe.ops);
             const solo = PoolProbe.own;
             PoolProbe.reset();
-            _ = enterRows(&.{4097}, &config, c, PoolProbe.ops);
+            enterRows(&.{4097}, &config, c, PoolProbe.ops);
             try testing.expectEqual(solo, PoolProbe.own);
             PoolProbe.reset();
-            _ = enterRows(&.{ 4097, 70_000 }, &config, c, PoolProbe.ops);
+            enterRows(&.{ 4097, 70_000 }, &config, c, PoolProbe.ops);
             const two = c.forwardCap(1, 4097) + c.forwardCap(1, 70_000) - cfg_mod.cap_fixed_bytes;
             try testing.expectEqual(two, PoolProbe.own);
         }
@@ -698,11 +677,11 @@ test "dsv41 borrow: a forward on the engine runs under its own cap whether or no
             var config = try dsv41Config();
             const c = cfg_mod.ofMut(&config).?;
             PoolProbe.own = @import("../arch/handle.zig").restCap(&config);
-            _ = enterForward(4097, 4097, &config, c, PoolProbe.ops);
+            enterForward(4097, 4097, &config, c, PoolProbe.ops);
             try testing.expectEqual(c.forwardCap(4097, 4097), PoolProbe.own);
-            _ = enterForward(1, 4098, &config, c, PoolProbe.ops);
+            enterForward(1, 4098, &config, c, PoolProbe.ops);
             try testing.expectEqual(c.forwardCap(verify_rows, 4098), PoolProbe.own);
-            _ = enterRows(&.{ 4099, 9_000 }, &config, c, PoolProbe.ops);
+            enterRows(&.{ 4099, 9_000 }, &config, c, PoolProbe.ops);
             try testing.expectEqual(c.joinedCap(&.{ 4099, 9_000 }), PoolProbe.own);
         }
     };
@@ -718,36 +697,36 @@ test "dsv41 borrow: the load's warm gives each engine forward, of any width, the
                 warm_budget = false;
                 warm_budget_set = false;
             }
-            enterWarm(1, 4096, c, true, PoolProbe.ops);
+            enterWarmWith(1, 4096, c, PoolProbe.ops);
             try testing.expectEqual(@as(u64, 0), PoolProbe.own);
             warm_budget = true;
             // A wide chunk takes the one cap whole; a decode-width forward, whatever its rows, the decode cap at its position.
-            try testing.expect(!enterForward(2048, 2048, &config, c, PoolProbe.ops));
+            enterForward(2048, 2048, &config, c, PoolProbe.ops);
             try testing.expectEqual(c.forwardCap(2048, 2048), PoolProbe.own);
             for ([_]u64{ 1, 3, verify_rows }) |rows| {
-                enterWarm(rows, 4096 + rows, c, true, PoolProbe.ops);
-                try testing.expectEqual(ownCap(c, true, 4096 + rows), PoolProbe.own);
+                enterWarmWith(rows, 4096 + rows, c, PoolProbe.ops);
+                try testing.expectEqual(ownCap(c, 4096 + rows), PoolProbe.own);
             }
             const grp_rows: [32]u64 = @splat(6);
             const grp_seqs: [32]u64 = @splat(8);
-            enterWarmGroupRows(&grp_rows, &grp_seqs, c, PoolProbe.ops);
+            enterWarmGroupRowsWith(&grp_rows, &grp_seqs, c, PoolProbe.ops);
             try testing.expectEqual(c.joinedGroupsCap(&grp_rows, &grp_seqs), PoolProbe.own);
             // The fixed decode reserve can cover all 192 rows. Force the wide scratch to dominate too.
             c.top_k = 32;
-            enterWarmGroupRows(&grp_rows, &grp_seqs, c, PoolProbe.ops);
+            enterWarmGroupRowsWith(&grp_rows, &grp_seqs, c, PoolProbe.ops);
             try testing.expectEqual(c.forwardCap(192, 8), PoolProbe.own);
             try testing.expect(PoolProbe.own > c.joinedCap(&grp_seqs));
             // The warm's end lifts what it set, once, and leaves another load's cap alone.
-            endWarm(PoolProbe.ops);
+            endWarmWith(PoolProbe.ops);
             try testing.expect(!warm_budget);
             try testing.expectEqual(@as(u64, std.math.maxInt(u64)), PoolProbe.own);
             PoolProbe.reset();
-            endWarm(PoolProbe.ops);
+            endWarmWith(PoolProbe.ops);
             try testing.expectEqual(@as(u64, 0), PoolProbe.own);
             // Another architecture's forward is never capped.
             warm_budget = true;
             const qwen = ModelConfig{ .model_type = "qwen4_exp" };
-            _ = enterForward(2048, 2048, &qwen, c, PoolProbe.ops);
+            enterForward(2048, 2048, &qwen, c, PoolProbe.ops);
             try testing.expectEqual(@as(u64, 0), PoolProbe.own);
         }
     };
@@ -759,16 +738,16 @@ test "dsv41 borrow: an image encode installs its bill on the engine and leaves o
         fn run() anyerror!void {
             var config = try dsv41Config();
             const sets0 = PoolProbe.own_sets;
-            enterVision(0, &config, PoolProbe.ops);
+            enterVisionWith(0, &config, PoolProbe.ops);
             try testing.expectEqual(sets0, PoolProbe.own_sets);
-            enterVision(1_100_000_000, &config, PoolProbe.ops);
+            enterVisionWith(1_100_000_000, &config, PoolProbe.ops);
             try testing.expectEqual(@as(u64, 1_100_000_000), PoolProbe.own);
             try testing.expect(visionBilled());
-            leaveVision(&config, PoolProbe.ops);
+            leaveVision(&config);
             try testing.expect(!visionBilled());
             const qwen = ModelConfig{ .model_type = "qwen4_exp" };
             const sets1 = PoolProbe.own_sets;
-            enterVision(1 << 30, &qwen, PoolProbe.ops);
+            enterVisionWith(1 << 30, &qwen, PoolProbe.ops);
             try testing.expectEqual(sets1, PoolProbe.own_sets);
         }
     };
@@ -780,17 +759,14 @@ test "dsv41 borrow: every forward installs its cap on the engine, request end le
         fn run() anyerror!void {
             var config = try dsv41Config();
             const c = cfg_mod.ofMut(&config).?;
-            _ = enterForward(1, 9_000, &config, c, PoolProbe.ops);
+            enterForward(1, 9_000, &config, c, PoolProbe.ops);
             try testing.expectEqual(c.forwardCap(verify_rows, 9_000), PoolProbe.own);
-            _ = enterForward(2048, 225_000, &config, c, PoolProbe.ops);
+            enterForward(2048, 225_000, &config, c, PoolProbe.ops);
             try testing.expectEqual(c.forwardCap(2048, 225_000), PoolProbe.own);
-            const sets = PoolProbe.own_sets;
-            _ = endRequest(&config, PoolProbe.ops);
-            try testing.expectEqual(sets, PoolProbe.own_sets);
             const want_rest: u64 = if (@import("../billing/ledger_plan.zig").ledgerArch(&config)) 0 else c.forwardCap(verify_rows, 1);
             try testing.expectEqual(want_rest, @import("../arch/handle.zig").restCap(&config));
             // The unload trims the engine's pool and leaves it without a cap for the next load.
-            _ = unloadModel(&config, PoolProbe.ops);
+            unloadModelWith(&config, PoolProbe.ops);
             try testing.expectEqual(@as(u64, std.math.maxInt(u64)), PoolProbe.own);
         }
     };
@@ -848,13 +824,13 @@ test "dsv41 borrow: a forward refused mid-prefill names its chunk, the shortfall
     const gib: u64 = 1 << 30;
     const rows: u64 = 2048;
     const seq: u64 = 6144;
-    const need = prefillNeed(&c, true, rows, seq);
+    const need = prefillNeed(&c, rows, seq);
     // What is free holds a 1024-row forward at the prompt's end.
-    const have = prefillNeed(&c, true, 1024 + 511, seq) + (1 << 20);
+    const have = prefillNeed(&c, 1024 + 511, seq) + (1 << 20);
     try testing.expect(have < need);
     try testing.expectEqual(@as(u64, 1024), chunkThatFits(&c, rows, seq, 0, have));
     // The refused forward is the prompt's last: at 1024 its 2048 rows run as two whole chunks, no tail to merge.
-    try testing.expectEqual(@as(u64, 512), chunkThatFits(&c, rows, seq, 0, prefillNeed(&c, true, 1024, seq) - 1));
+    try testing.expectEqual(@as(u64, 512), chunkThatFits(&c, rows, seq, 0, prefillNeed(&c, 1024, seq) - 1));
     try testing.expectEqual(@as(u64, 0), chunkThatFits(&c, rows, seq, 0, 0));
     var buf: [1024]u8 = undefined;
     const text = refusalText(&buf, rows, seq, 5 * gib, 4 * gib + gib / 2, 1024);
@@ -902,7 +878,7 @@ test "dsv41 borrow: the --prefill-chunk-max a mid-prefill refusal names fits the
     const rows: u64 = 2048;
     const seq: u64 = 8192;
     const prompt: u64 = 32768;
-    const have = prefillNeed(&c, true, 1024 + tail, seq) + MiB;
+    const have = prefillNeed(&c, 1024 + tail, seq) + MiB;
     const w = chunkThatFits(&c, rows, seq, prompt - seq, have);
     try testing.expect(w > 0);
     // At a w-row chunk the same request's last forward ends at the prompt's end; the state between grows too.
@@ -915,8 +891,8 @@ test "dsv41 borrow: the --prefill-chunk-max a mid-prefill refusal names fits the
         last = end - pos;
         pos = end;
     }
-    errdefer std.debug.print("named --prefill-chunk-max {d}: its last forward of {d} rows at {d} needs {d} MB beside {d} MB of state growth, {d} MB free\n", .{ w, last, prompt, prefillNeed(&c, true, last, prompt) / MiB, growth / MiB, have / MiB });
-    try testing.expect(prefillNeed(&c, true, last, prompt) + growth <= have);
+    errdefer std.debug.print("named --prefill-chunk-max {d}: its last forward of {d} rows at {d} needs {d} MB beside {d} MB of state growth, {d} MB free\n", .{ w, last, prompt, prefillNeed(&c, last, prompt) / MiB, growth / MiB, have / MiB });
+    try testing.expect(prefillNeed(&c, last, prompt) + growth <= have);
 }
 
 test "dsv41 borrow: a short prompt refused mid-prefill is offered the narrower --prefill-chunk-max its own remaining rows fit" {
@@ -925,7 +901,7 @@ test "dsv41 borrow: a short prompt refused mid-prefill is offered the narrower -
     // left as one forward (its 76-row tail merged): never the 1,023 a full tail past 512 would make.
     const rows: u64 = 1100;
     const seq: u64 = 1100;
-    const have = prefillNeed(&c, true, 588, seq);
-    try testing.expect(have < prefillNeed(&c, true, rows, seq));
+    const have = prefillNeed(&c, 588, seq);
+    try testing.expect(have < prefillNeed(&c, rows, seq));
     try testing.expectEqual(@as(u64, 512), chunkThatFits(&c, rows, seq, 0, have));
 }

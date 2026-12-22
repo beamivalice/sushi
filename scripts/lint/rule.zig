@@ -176,6 +176,48 @@ pub fn testFile(path: []const u8) bool {
     return std.mem.endsWith(u8, base, "_test.zig") or std.mem.endsWith(u8, base, "test_support.zig");
 }
 
+/// Non-architecture shared subdirectories under `src/`. Any other `src/<subdir>/...` path is a
+/// concrete architecture folder.
+pub const shared_subdirs = [_][]const u8{
+    "arch",
+    "assets",
+    "bento",
+    "billing",
+    "exl3",
+    "exl3_ubench",
+    "expert_stream",
+    "fixtures",
+    "kernels",
+    "kv_offload",
+    "litegpu",
+    "mcp",
+    "model_load",
+    "prefix",
+    "scheduler",
+    "spec",
+    "sushibar",
+    "template",
+    "tensor",
+    "text",
+    "tool_calls",
+    "tp",
+    "webp",
+    "webui",
+};
+
+/// Whether `path` sits inside a concrete architecture folder (`src/<arch>/...`),
+/// i.e. under `src/<subdir>/` where `<subdir>` is not in `shared_subdirs`.
+pub fn isConcreteArchPath(path: []const u8) bool {
+    if (!std.mem.startsWith(u8, path, "src/")) return false;
+    const rest = path["src/".len..];
+    const slash = std.mem.indexOfScalar(u8, rest, '/') orelse return false;
+    const sub = rest[0..slash];
+    for (shared_subdirs) |allowed| {
+        if (std.mem.eql(u8, sub, allowed)) return false;
+    }
+    return true;
+}
+
 /// Marks each private fn whose every use in the file sits in a test or in a fn already marked, to a fixed point.
 pub fn testOnly(arena: std.mem.Allocator, tree: *const Ast, list: []const Owner) ![]bool {
     const marked = try arena.alloc(bool, list.len);

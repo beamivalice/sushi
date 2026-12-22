@@ -415,7 +415,7 @@ pub fn warmAllAt(self: *Trunk, mdl: *dsv41_model.Model, stq: ?*dsv41_stream.StqS
     if (@import("builtin").is_test) @import("../cooler_warm.zig").arch_warm_runs_for_test += 1;
     const on_ledger = mdl.plans != null or self.config.static_ledger != null;
     if (!on_ledger) dsv41_borrow.warm_budget = true;
-    defer if (!on_ledger) dsv41_borrow.endWarmMlx();
+    defer if (!on_ledger) dsv41_borrow.endWarm();
     warmForwards(self, mdl, stq, scope, width) catch |e| {
         if (e == error.PoolOverBudget or mlx.takeErrorIf("PoolOverBudget")) {
             const r = mlx.engine.refusedBudget();
@@ -444,7 +444,7 @@ fn warmForwards(self: *Trunk, mdl: *dsv41_model.Model, stq: ?*dsv41_stream.StqSt
             expert_exl3_kernels.DECODE_ROWS_MAX + 1
         else
             expert_exl3_kernels.DECODE_ROWS_MAX;
-        if (!on_ledger) dsv41_borrow.enterWarmMlx(warm_rows, warm_rows, &mdl.cfg, true);
+        if (!on_ledger) dsv41_borrow.enterWarm(warm_rows, warm_rows, &mdl.cfg);
         try st.warmDecodeFallback(mdl);
     };
     if (after.wide) {
@@ -502,7 +502,7 @@ pub fn warmWide(self: *Trunk, m: *dsv41_model.Model, stq: ?*dsv41_stream.StqStre
     const on_ledger = m.plans != null or self.config.static_ledger != null;
     const raw_eff_width = if (m.plans) |p| @min(width, p.reach) else width;
     const eff_width = try tp.minUsize(raw_eff_width);
-    if (!on_ledger) dsv41_borrow.enterWarmMlx(eff_width, eff_width, &m.cfg, true);
+    if (!on_ledger) dsv41_borrow.enterWarm(eff_width, eff_width, &m.cfg);
     if (stq) |st| try st.warmSplit(m, eff_width);
     const base_plans = try widePlans(m.gpa, eff_width, m.layers[0].top_k, m.cfg.ratios[0..m.cfg.layers]);
     defer m.gpa.free(base_plans);

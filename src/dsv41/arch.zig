@@ -56,7 +56,7 @@ pub const streamed_mtp_head = struct {
 pub fn expertPoolBytes(config: *const Config) u64 {
     const c = config_file.ofPtr(config) orelse return config_file.dsv41_pool_bytes;
     const borrow = @import("dsv41_borrow.zig");
-    return borrow.ownCap(c, true, 1);
+    return borrow.ownCap(c, 1);
 }
 
 /// An STQ pack on Sushi Cooler keeps the scales of the experts it has read (`dsv41_borrow.keepsScales`).
@@ -856,7 +856,6 @@ pub const runtime_traits: traits.RuntimeTraits = traits.make(traits.RuntimeTrait
     .forward_macro_prefill_ids = forwardMacroPrefillIds,
     .serve_install = flags.serve.install,
     .serve_uninstall = flags.serve.uninstall,
-    .serve_pool_capped = flags.serve.poolCapped,
     .serve_unload_model = flags.serve.unloadModel,
     .serve_enter_vision = flags.serve.enterVision,
     .serve_leave_vision = flags.serve.leaveVision,

@@ -139,30 +139,6 @@ const no_anytype_files = [_][]const u8{
     "src/arch/spec_dispatch.zig",
 };
 
-const shared_subdirs = [_][]const u8{
-    "billing",
-    "kv_offload",
-    "prefix",
-    "scheduler",
-    "arch",
-    "tensor",
-    "exl3",
-    "exl3_ubench",
-    "bento",
-    "kernels",
-    "template",
-    "text",
-    "tool_calls",
-    "tp",
-    "sushibar",
-    "assets",
-    "fixtures",
-    "webui",
-    "model_load",
-    "expert_stream",
-    "spec",
-};
-
 const forbidden_arch_names = [_][]const u8{
     "qwen4",
     "qwen",
@@ -182,17 +158,6 @@ fn containsPath(list: []const []const u8, path: []const u8) bool {
         if (std.mem.eql(u8, item, path)) return true;
     }
     return false;
-}
-
-fn isConcreteArchPath(resolved: []const u8) bool {
-    if (!std.mem.startsWith(u8, resolved, "src/")) return false;
-    const rest = resolved["src/".len..];
-    const slash = std.mem.indexOfScalar(u8, rest, '/') orelse return false;
-    const subdir = rest[0..slash];
-    for (shared_subdirs) |allowed| {
-        if (std.mem.eql(u8, subdir, allowed)) return false;
-    }
-    return true;
 }
 
 fn containsArchWord(text: []const u8) ?[]const u8 {
@@ -286,10 +251,15 @@ pub fn check(arena: std.mem.Allocator, tree: *const Ast, report: rule.Report) !v
             try report.add(tree, imp.token, key, "forbidden cycle @import(\"{s}\"): generate.zig cannot import arch registry or round dispatch seams", .{target});
         }
         if (is_rank0) {
-            if (containsPath(&mlx_runtime_forbidden, resolved) or std.mem.startsWith(u8, resolved, "src/arch/") or isConcreteArchPath(resolved)) {
+            if (containsPath(&mlx_runtime_forbidden, resolved) or
+                std.mem.startsWith(u8, resolved, "src/arch/") or
+                std.mem.startsWith(u8, resolved, "src/litegpu/") or
+                std.mem.startsWith(u8, resolved, "src/mcp/") or
+                rule.isConcreteArchPath(resolved))
+            {
                 try report.add(tree, imp.token, key, "forbidden runtime/arch @import(\"{s}\"): Rank 0 leaf {s} must stay MLX-free and arch-free", .{ target, report.file });
             }
-        } else if (is_arch_neutral and isConcreteArchPath(resolved)) {
+        } else if (is_arch_neutral and rule.isConcreteArchPath(resolved)) {
             try report.add(tree, imp.token, key, "forbidden arch @import(\"{s}\"): shared spec module {s} cannot import concrete arch folders", .{ target, report.file });
         }
     }

@@ -14,7 +14,6 @@ const wired_limit_mb_override = machine.wiredLimitMbOverride();
 const bill_margin_override = machine.billMarginOverride();
 const static_ceiling_override = machine.staticCeilingOverride();
 const testing = std.testing;
-const BILL_FIT_MB_PER_BUFFER = machine.BILL_FIT_MB_PER_BUFFER;
 const BillMarginSource = machine.BillMarginSource;
 const Ceiling = machine.Ceiling;
 const DEFAULT_BILL_MARGIN_BYTES = machine.DEFAULT_BILL_MARGIN_BYTES;
@@ -30,7 +29,6 @@ const WIRED_MARGIN_REFUSAL_MAX = machine.WIRED_MARGIN_REFUSAL_MAX;
 const billMarginBytes = machine.billMarginBytes;
 const billMarginFor = machine.billMarginFor;
 const billMarginNow = machine.billMarginNow;
-const cadenceInflightBytes = machine.cadenceInflightBytes;
 const ceilingNow = machine.ceilingNow;
 const ceilingNowStatic = machine.ceilingNowStatic;
 const ceilingOffline = machine.ceilingOffline;
@@ -42,9 +40,6 @@ const gpuFloorFrom = machine.gpuFloorFrom;
 const idleGpuFloor = machine.idleGpuFloor;
 const memInsufficientForLoad = machine.memInsufficientForLoad;
 const mlxCacheLimitBytes = machine.mlxCacheLimitBytes;
-const mlxDefaultMbPerBuffer = machine.mlxDefaultMbPerBuffer;
-const mlxDefaultOpsPerBuffer = machine.mlxDefaultOpsPerBuffer;
-const mlxPerBufferFromEnv = machine.mlxPerBufferFromEnv;
 const parseWiredMarginGib = machine.parseWiredMarginGib;
 const physicalMemoryCeiling = machine.physicalMemoryCeiling;
 const promisedActive = machine.promisedActive;
@@ -257,7 +252,7 @@ test "a GPU floor of 0 still keeps the 512 MB slack unplanned" {
     for (cases) |c| try t.expectEqual(c.unplanned, wiredUnplannedBytes(c.margin, c.floor));
 }
 
-test "the bill plans the non-MLX GPU floor and the command-buffer size" {
+test "the bill plans the non-MLX GPU floor" {
     const t = std.testing;
     const mb: u64 = 1 << 20;
     // An idle reading: 28.96 GB in use, 28.28 active + 0.06 cache -> a 0.62 GB floor.
@@ -271,19 +266,6 @@ test "the bill plans the non-MLX GPU floor and the command-buffer size" {
     try t.expectEqual(gib, wiredUnplannedBytes(gib, 0));
     try t.expectEqual(gib, wiredUnplannedBytes(gib, 256 * mb));
     try t.expectEqual(620 * mb + GPU_FLOOR_SLACK_BYTES, wiredUnplannedBytes(gib, 620 * mb));
-    // The default cadence bills nothing extra; 1000 MB bills about 1.07 GB.
-    try t.expectEqual(@as(u64, 0), cadenceInflightBytes(BILL_FIT_MB_PER_BUFFER));
-    try t.expectEqual(@as(u64, 0), cadenceInflightBytes(40));
-    try t.expectEqual(@as(u64, 950 * mb * 9 / 8), cadenceInflightBytes(1000));
-    // MLX's table and env reading.
-    try t.expectEqual(@as(u64, 50), mlxDefaultMbPerBuffer(.s));
-    try t.expectEqual(@as(u64, 50), mlxDefaultMbPerBuffer(.d));
-    try t.expectEqual(@as(u64, 40), mlxDefaultMbPerBuffer(.g));
-    try t.expectEqual(@as(u64, 20), mlxDefaultOpsPerBuffer(.p));
-    try t.expectEqual(@as(u64, 1000), mlxPerBufferFromEnv("1000", 50));
-    try t.expectEqual(@as(u64, 50), mlxPerBufferFromEnv("0", 50));
-    try t.expectEqual(@as(u64, 50), mlxPerBufferFromEnv("lots", 50));
-    try t.expectEqual(@as(u64, 50), mlxPerBufferFromEnv(null, 50));
 }
 
 test "the wire limits read now from this Mac's sysctls" {
@@ -750,16 +732,6 @@ test "RawMemoryReadings: cedeShortfall captures D91/OS-free saturation deficits 
     };
     try t.expectEqual(@as(u64, 30), with_pool.cedeShortfall(50, 0));
     try t.expectEqual(@as(u64, 35), with_pool.cedeShortfall(50, 5));
-}
-
-test "cadenceInflightBytes saturates instead of overflowing on huge MLX_MAX_MB_PER_BUFFER" {
-    const t = std.testing;
-    const sat = std.math.maxInt(u64) / 8;
-    try t.expectEqual(sat, cadenceInflightBytes(std.math.maxInt(u64)));
-    // Past 2^64 / (9 * 2^20) (~1.95e12) where `* 9` overflows, and past 2^44 where `* (1 << 20)` overflows.
-    try t.expectEqual(sat, cadenceInflightBytes(2_000_000_000_000));
-    try t.expectEqual(sat, cadenceInflightBytes(20_000_000_000_000));
-    try t.expect(sat >= cadenceInflightBytes(1_000_000_000_000));
 }
 
 test "S6 billMarginFor: measured G17 Max/Ultra drops to 128 MiB while <=32 GiB and unmeasured GPUs keep 256 MiB" {

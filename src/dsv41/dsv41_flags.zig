@@ -48,17 +48,14 @@ pub const serve = struct {
         borrow.headroom_fn = null;
         borrow.pool_ram_cap = 0;
     }
-    pub fn poolCapped(prev: u64) void {
-        borrow.poolCapped(prev);
-    }
     pub fn unloadModel(config: *const model.ModelConfig) void {
-        if (!@import("../billing/ledger_plan.zig").ledgerArch(config)) borrow.unloadModelMlx(config);
+        if (!@import("../billing/ledger_plan.zig").ledgerArch(config)) borrow.unloadModel(config);
     }
     pub fn enterVision(bill: u64, config: *const model.ModelConfig) void {
-        if (!@import("../billing/ledger_plan.zig").ledgerArch(config)) borrow.enterVisionMlx(bill, config);
+        if (!@import("../billing/ledger_plan.zig").ledgerArch(config)) borrow.enterVision(bill, config);
     }
     pub fn leaveVision(config: *const model.ModelConfig) void {
-        if (!@import("../billing/ledger_plan.zig").ledgerArch(config)) borrow.leaveVisionMlx(config);
+        if (!@import("../billing/ledger_plan.zig").ledgerArch(config)) borrow.leaveVision(config);
     }
     pub fn plannedBorrowBytes(config: *const model.ModelConfig, exl3: bool, cache_bytes: u64) u64 {
         const c = dsv41_config.ofPtr(config) orelse return 0;

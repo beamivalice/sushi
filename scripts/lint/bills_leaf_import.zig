@@ -1,4 +1,4 @@
-//! Rule `bills-leaf-import`: enforces three invariants on the billing architecture:
+//! Rule `bills-leaf-import`: enforces two invariants on the billing architecture:
 //!
 //! 1. Strict acyclic DAG across the `src/billing/` leaf modules (forbidding upward,
 //!    peer, runtime-surface, or concrete-architecture `@import`s, including inside functions,
@@ -17,13 +17,7 @@
 //!    `src/mlx.zig`, `src/expert_stream.zig`, `src/expert_stream/*`, or any concrete architecture
 //!    folder (`src/<arch>/...`).
 //!
-//! 2. Live Cooler isolation: live Cooler bill/warm/config/media/sched modules (`src/billing/static_bill.zig`,
-//!    `src/static_bill.zig`, `src/cooler_warm.zig`, `src/group_sched.zig`, `src/prefill_job.zig`, all non-test
-//!    files under `src/qwen4/` and `src/step5/`, `src/dsv41/dsv41_{bill,borrow,config}.zig`,
-//!    and non-test scopes of other `src/dsv41/` production files) must never `@import` the removed
-//!    legacy bridge `src/bills_mlx.zig`.
-//!
-//! 3. Zero forwarder shims in `src/billing/root.zig`: top-level `pub const` re-exports and single-call
+//! 2. Zero forwarder shims in `src/billing/root.zig`: top-level `pub const` re-exports and single-call
 //!    `pub fn` forwarder wrappers delegating directly to a billing leaf (`billing/{ledger,residency,
 //!    machine,refusal,policy,ledger_plan,budget}.zig`) or `server_state.zig` are forbidden;
 //!    callers must import the owning leaf module directly.
@@ -33,7 +27,7 @@ const Node = Ast.Node;
 const rule = @import("rule.zig");
 
 pub const name = "bills-leaf-import";
-pub const reason = "src/billing/ leaves form a strict acyclic DAG, live Cooler modules never @import removed bills_mlx.zig, and src/billing/root.zig carries zero forwarder shims";
+pub const reason = "src/billing/ leaves form a strict acyclic DAG and src/billing/root.zig carries zero forwarder shims";
 
 const Layer = struct {
     path: []const u8,
@@ -51,9 +45,6 @@ const layers = [_]Layer{
     .{ .path = "src/billing/budget.zig", .rank = 6 },
 };
 
-const bills_mlx_paths = [_][]const u8{
-    "src/bills_mlx.zig",
-};
 /// Removed root billing bridge paths. Leaves under `src/billing/` must never import any of these,
 /// and `src/billing/root.zig` must never re-export symbols through them.
 const legacy_bridge_paths = [_][]const u8{
@@ -68,17 +59,6 @@ const legacy_bridge_paths = [_][]const u8{
 const bills_top_path = "src/billing/root.zig";
 const server_state_path = "src/server_state.zig";
 const runtime_state_path = "src/runtime_state.zig";
-
-const cooler_no_mlx_strict = [_][]const u8{
-    "src/billing/static_bill.zig",
-    "src/static_bill.zig",
-    "src/cooler_warm.zig",
-    "src/group_sched.zig",
-    "src/prefill_job.zig",
-    "src/dsv41/dsv41_bill.zig",
-    "src/dsv41/dsv41_borrow.zig",
-    "src/dsv41/dsv41_config.zig",
-};
 
 const forbidden_upward = [_][]const u8{
     "src/billing/root.zig",
@@ -96,32 +76,8 @@ const forbidden_upward = [_][]const u8{
 const forbidden_prefixes = [_][]const u8{
     "src/model_load/",
     "src/expert_stream/",
-};
-
-/// Non-architecture shared subdirectories under `src/`. Any other `src/<subdir>/...` path is a
-/// concrete architecture folder and cannot be imported by a bills leaf module.
-const shared_subdirs = [_][]const u8{
-    "arch",
-    "billing",
-    "bento",
-    "exl3",
-    "exl3_ubench",
-    "expert_stream",
-    "fixtures",
-    "kv_offload",
-    "kernels",
-    "model_load",
-    "prefix",
-    "scheduler",
-    "spec",
-    "sushibar",
-    "template",
-    "tensor",
-    "text",
-    "tool_calls",
-    "tp",
-    "webui",
-    "assets",
+    "src/litegpu/",
+    "src/mcp/",
 };
 
 fn rankOf(path: []const u8) ?u8 {
@@ -137,24 +93,6 @@ fn inList(list: []const []const u8, value: []const u8) bool {
 fn hasForbiddenPrefix(path: []const u8) bool {
     for (forbidden_prefixes) |pfx| if (std.mem.startsWith(u8, path, pfx)) return true;
     return false;
-}
-
-fn isConcreteArchPath(path: []const u8) bool {
-    if (!std.mem.startsWith(u8, path, "src/")) return false;
-    const rest = path["src/".len..];
-    const slash = std.mem.indexOfScalar(u8, rest, '/') orelse return false;
-    return !inList(&shared_subdirs, rest[0..slash]);
-}
-
-const CoolerMlxGuard = enum { none, strict, non_test_only };
-
-fn coolerMlxGuard(path: []const u8) CoolerMlxGuard {
-    if (inList(&cooler_no_mlx_strict, path)) return .strict;
-    if (rule.testFile(path)) return .none;
-    if (std.mem.startsWith(u8, path, "src/qwen4/")) return .strict;
-    if (std.mem.startsWith(u8, path, "src/step5/")) return .strict;
-    if (std.mem.startsWith(u8, path, "src/dsv41/")) return .non_test_only;
-    return .none;
 }
 
 fn bareName(slice: []const u8) []const u8 {
@@ -270,9 +208,7 @@ pub fn check(arena: std.mem.Allocator, tree: *const Ast, report: rule.Report) !v
         return;
     }
 
-    const src_rank = rankOf(report.file);
-    const cooler_guard = coolerMlxGuard(report.file);
-    if (src_rank == null and cooler_guard == .none) return;
+    const rank = rankOf(report.file) orelse return;
 
     const owners = try rule.owners(arena, tree);
     const imports = try rule.collectImports(arena, tree);
@@ -280,9 +216,8 @@ pub fn check(arena: std.mem.Allocator, tree: *const Ast, report: rule.Report) !v
 
     for (imports.items) |imp| {
         const key = if (rule.ownerOf(owners.items, imp.token)) |o| o.key else "-";
-        if (cooler_guard == .non_test_only and rule.inTest(owners.items, imp.token)) continue;
         const target = imp.target orelse {
-            try report.add(tree, imp.token, key, "forbidden non-literal @import(...): bills/Cooler layering requires static literal imports", .{});
+            try report.add(tree, imp.token, key, "forbidden non-literal @import(...): bills layering requires static literal imports", .{});
             continue;
         };
         if (!std.mem.endsWith(u8, target, ".zig")) continue;
@@ -290,34 +225,27 @@ pub fn check(arena: std.mem.Allocator, tree: *const Ast, report: rule.Report) !v
         const resolved = try std.fs.path.resolvePosix(arena, &.{ dir, target });
         if (std.mem.eql(u8, resolved, report.file)) continue;
 
-        if (cooler_guard != .none and inList(&bills_mlx_paths, resolved)) {
-            try report.add(tree, imp.token, key, "forbidden Cooler @import(\"{s}\"): live Cooler modules must not import legacy {s}", .{ target, resolved });
+        if (rank == 0 and !std.mem.eql(u8, resolved, "src/shared_cell.zig")) {
+            try report.add(tree, imp.token, key, "forbidden leaf @import(\"{s}\"): bills rank 0 ({s}) must stay a pure std-only leaf", .{ target, report.file });
             continue;
         }
-
-        if (src_rank) |rank| {
-            if (rank == 0 and !std.mem.eql(u8, resolved, "src/shared_cell.zig")) {
-                try report.add(tree, imp.token, key, "forbidden leaf @import(\"{s}\"): bills rank 0 ({s}) must stay a pure std-only leaf", .{ target, report.file });
+        if (inList(&legacy_bridge_paths, resolved)) {
+            try report.add(tree, imp.token, key, "forbidden leaf @import(\"{s}\"): src/billing/ leaves cannot bypass the DAG via legacy bridge {s}", .{ target, resolved });
+            continue;
+        }
+        if (rankOf(resolved)) |dst_rank| {
+            if (dst_rank >= rank) {
+                try report.add(tree, imp.token, key, "forbidden leaf @import(\"{s}\"): bills rank {d} cannot import rank {d} ({s})", .{ target, rank, dst_rank, resolved });
                 continue;
             }
-            if (inList(&legacy_bridge_paths, resolved)) {
-                try report.add(tree, imp.token, key, "forbidden leaf @import(\"{s}\"): src/billing/ leaves cannot bypass the DAG via legacy bridge {s}", .{ target, resolved });
-                continue;
-            }
-            if (rankOf(resolved)) |dst_rank| {
-                if (dst_rank >= rank) {
-                    try report.add(tree, imp.token, key, "forbidden leaf @import(\"{s}\"): bills rank {d} cannot import rank {d} ({s})", .{ target, rank, dst_rank, resolved });
-                    continue;
-                }
-            }
-            if (inList(&forbidden_upward, resolved) or hasForbiddenPrefix(resolved)) {
-                try report.add(tree, imp.token, key, "forbidden leaf @import(\"{s}\"): bills leaf cannot import upward runtime module {s}", .{ target, resolved });
-                continue;
-            }
-            if (isConcreteArchPath(resolved)) {
-                try report.add(tree, imp.token, key, "forbidden leaf @import(\"{s}\"): bills leaf cannot import concrete architecture module {s}", .{ target, resolved });
-                continue;
-            }
+        }
+        if (inList(&forbidden_upward, resolved) or hasForbiddenPrefix(resolved)) {
+            try report.add(tree, imp.token, key, "forbidden leaf @import(\"{s}\"): bills leaf cannot import upward runtime module {s}", .{ target, resolved });
+            continue;
+        }
+        if (rule.isConcreteArchPath(resolved)) {
+            try report.add(tree, imp.token, key, "forbidden leaf @import(\"{s}\"): bills leaf cannot import concrete architecture module {s}", .{ target, resolved });
+            continue;
         }
     }
 }

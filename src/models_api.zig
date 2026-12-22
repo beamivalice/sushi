@@ -1588,10 +1588,6 @@ const PropsSettings = struct {
 };
 
 pub fn propsSettingsFor(lm: *LoadedModel) PropsSettings {
-    return mlxPropsSettings(lm);
-}
-
-fn mlxPropsSettings(lm: *LoadedModel) PropsSettings {
     const config = lm.config.?;
     const kv_cache = bills_policy.kvCacheFor(config);
     const kv = kv_cache.config;

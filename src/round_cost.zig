@@ -828,7 +828,7 @@ pub fn engineBuildId() []const u8 {
     const git_sha = engine_digest_abi.gitSha();
     if (buildIdReadsExe(git_sha)) mixExeBytes(&h) else h.update(git_sha);
     h.update("\x00");
-    mixMlxArtifacts(&h);
+    mixMetallibStamp(&h);
     const printed = std.fmt.bufPrint(&build_id_buf, "{x:0>16}", .{h.final()}) catch build_id_buf[0..0];
     build_id_len = printed.len;
     return printed;
@@ -859,7 +859,7 @@ fn mixExeBytes(h: *std.hash.Fnv1a_64) void {
     }
 }
 
-fn mixMlxArtifacts(h: *std.hash.Fnv1a_64) void {
+fn mixMetallibStamp(h: *std.hash.Fnv1a_64) void {
     var sushi_buf: [std.fs.max_path_bytes]u8 = undefined;
     if (metallib_path.forThisProcess(&sushi_buf)) |p| mixFileStamp(h, p) else |_| {}
 }

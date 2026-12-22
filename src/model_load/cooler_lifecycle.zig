@@ -135,7 +135,6 @@ pub const LoadTransaction = struct {
     own_load: bool,
     engine_before: static_bill.Before,
     static_bill_open: bool = true,
-    pool_capped: bool = false,
     expert_source_assigned: bool = false,
     drafter_path_owned: []u8 = &[_]u8{},
     cooler_load_entered: bool = false,
@@ -165,7 +164,6 @@ pub const LoadTransaction = struct {
         weights,
         pipelines,
         cooler_abort,
-        pool_cap,
         expert_source_dir,
         drafter_path,
         static_bill,
@@ -323,10 +321,6 @@ pub const LoadTransaction = struct {
             self.own_load = false;
             self.cooler_load_entered = false;
             self.cooler_manifest_settled = false;
-        } else if (self.pool_capped) {
-            if (self.rollback_trace) |tr| tr.record(.pool_cap);
-            arch_cooler.abortFailedLoad(self.config, false);
-            self.pool_capped = false;
         }
         if (self.expert_source_assigned) {
             if (self.rollback_trace) |tr| tr.record(.expert_source_dir);
@@ -395,7 +389,6 @@ pub const LoadTransaction = struct {
         self.aux_head = null;
         self.drafter_path_owned = &[_]u8{};
         self.expert_source_assigned = false;
-        self.pool_capped = false;
         self.own_load = false;
         self.cooler_load_entered = false;
         self.cooler_manifest_settled = false;
@@ -708,33 +701,6 @@ test "LoadTransaction: deterministic rollback order, manifest preservation befor
         try testing.expectEqual(len_after, trace.len);
     }
 
-    // 1b. Failed non-Cooler load with lowered MLX pool cap
-    {
-        var cfg: ModelConfig = .{ .model_type = "qwen4_exp" };
-        defer cfg.deinit(a);
-        var trace: LoadTransaction.RollbackTrace = .{};
-        var txn = LoadTransaction.init(a, &cfg, false);
-        txn.rollback_trace = &trace;
-        txn.pool_capped = true;
-        cfg.expert_source_dir = try a.dupe(u8, "/tmp/test-mlx-src");
-        txn.expert_source_assigned = true;
-        txn.drafter_path_owned = try a.dupe(u8, "/tmp/test-mlx-drafter");
-
-        txn.rollback();
-
-        try testing.expectEqualSlices(LoadTransaction.RollbackStep, &.{
-            .pool_cap,
-            .expert_source_dir,
-            .drafter_path,
-            .static_bill,
-        }, trace.slice());
-        try testing.expect(!txn.pool_capped);
-        try testing.expect(cfg.expert_source_dir == null);
-        try testing.expectEqual(@as(usize, 0), txn.drafter_path_owned.len);
-        try testing.expect(cooler_pipelines.writtenKey() != null);
-        try testing.expectEqual(key_a, cooler_pipelines.writtenKey().?);
-    }
-
     // 2. Failed load AFTER settlePipelines
     {
         var cfg: ModelConfig = .{ .model_type = "step5_vl" };
@@ -767,7 +733,6 @@ test "LoadTransaction: deterministic rollback order, manifest preservation befor
         cpu.config.expert_source_dir = try a.dupe(u8, "/tmp/committed-src");
         txn.expert_source_assigned = true;
         txn.drafter_path_owned = try a.dupe(u8, "/tmp/committed-drafter");
-        txn.pool_capped = true;
 
         txn.commit(.{
             .entry = entry,

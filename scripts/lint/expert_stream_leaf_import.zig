@@ -85,31 +85,6 @@ const txn_forbidden = [_][]const u8{
 
 const prefetch_forbidden = orchestrator_helpers;
 
-/// Non-architecture shared subdirectories under `src/`. Any other `src/<subdir>/...` path is a
-/// concrete architecture folder and cannot be imported by an expert_stream leaf module.
-const shared_subdirs = [_][]const u8{
-    "billing",
-    "kv_offload",
-    "prefix",
-    "expert_stream",
-    "scheduler",
-    "spec",
-    "arch",
-    "tensor",
-    "exl3",
-    "exl3_ubench",
-    "bento",
-    "kernels",
-    "template",
-    "text",
-    "tool_calls",
-    "tp",
-    "sushibar",
-    "assets",
-    "fixtures",
-    "webui",
-};
-
 pub fn check(arena: std.mem.Allocator, tree: *const Ast, report: rule.Report) !void {
     const in_leaf_dir = std.mem.startsWith(u8, report.file, "src/expert_stream/");
     const in_sibling_leaf = !in_leaf_dir and inList(&sibling_streaming_leaves, report.file);
@@ -159,16 +134,15 @@ fn violationFor(
         return null;
     }
 
-    if (inList(&forbidden_files, resolved)) {
-        return "expert_stream/ leaf modules cannot import expert_stream.zig, runtime/server callers, or arch seams";
+    if (inList(&forbidden_files, resolved) or
+        std.mem.startsWith(u8, resolved, "src/model_load/") or
+        std.mem.startsWith(u8, resolved, "src/litegpu/") or
+        std.mem.startsWith(u8, resolved, "src/mcp/"))
+    {
+        return "expert_stream/ leaf modules cannot import expert_stream.zig, runtime/server callers, model_load/, litegpu/, mcp/, or arch seams";
     }
-    if (std.mem.startsWith(u8, resolved, "src/")) {
-        const rest = resolved["src/".len..];
-        if (std.mem.indexOfScalar(u8, rest, '/')) |slash| {
-            if (!inList(&shared_subdirs, rest[0..slash])) {
-                return "expert_stream/ leaf modules cannot import concrete architecture folders";
-            }
-        }
+    if (rule.isConcreteArchPath(resolved)) {
+        return "expert_stream/ leaf modules cannot import concrete architecture folders";
     }
 
     if (std.mem.eql(u8, file, "src/expert_stream/store.zig")) {

@@ -58,7 +58,6 @@ const allowed_host_src = [_][]const u8{
 };
 
 const allowed_host_src_with_mlx = allowed_host_src ++ [_][]const u8{
-    "src/metal_mlx.zig",
     "src/mlx.zig",
 };
 

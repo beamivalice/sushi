@@ -380,7 +380,7 @@ test "cooler contract: a DeepSeek prefill that releases decoder pools keeps them
     for (&long, 0..) |*t, i| t.* = ids[(i * 7 + i / ids.len) % ids.len];
     var short: [40]u32 = undefined;
     for (&short, 0..) |*t, i| t.* = ids[(i * 5 + 2) % ids.len];
-    const need = borrow.prefillNeed(&m.cfg, true, 2048, 4096);
+    const need = borrow.prefillNeed(&m.cfg, 2048, 4096);
     LeaseProbe.engine = engine;
     defer LeaseProbe.engine = null;
     LeaseProbe.base = need - engine.poolBytes(@intCast(engine.layers.len - 1)) / 2;
@@ -893,7 +893,7 @@ test "cooler contract: a DeepSeek decode whose read-back of a released pool is r
     var long: [2048]u32 = undefined;
     for (&long, 0..) |*t, i| t.* = ids[(i * 7 + i / ids.len) % ids.len];
     const wide = leasedPrefillRows(&ld.config, &long);
-    const need = borrow.prefillNeed(&m.cfg, true, wide, wide);
+    const need = borrow.prefillNeed(&m.cfg, wide, wide);
     LeaseProbe.engine = engine;
     defer LeaseProbe.engine = null;
     const at_prefill = need - engine.poolBytes(@intCast(engine.layers.len - 1)) / 2;
@@ -1089,7 +1089,7 @@ test "cooler contract: a DeepSeek decode forward reads back every pool its prefi
     var long: [2048]u32 = undefined;
     for (&long, 0..) |*t, i| t.* = ids[(i * 7 + i / ids.len) % ids.len];
     const wide = leasedPrefillRows(&ld.config, &long);
-    const need = borrow.prefillNeed(&m.cfg, true, wide, wide);
+    const need = borrow.prefillNeed(&m.cfg, wide, wide);
     LeaseProbe.engine = engine;
     defer LeaseProbe.engine = null;
     LeaseProbe.base = need - engine.poolBytes(@intCast(engine.layers.len - 1)) / 2;
