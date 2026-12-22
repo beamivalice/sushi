@@ -39,7 +39,7 @@ const gpuCeilingWithWiredFloor = machine.gpuCeilingWithWiredFloor;
 const gpuFloorFrom = machine.gpuFloorFrom;
 const idleGpuFloor = machine.idleGpuFloor;
 const memInsufficientForLoad = machine.memInsufficientForLoad;
-const mlxCacheLimitBytes = machine.mlxCacheLimitBytes;
+const poolFreeCapBytes = machine.poolFreeCapBytes;
 const parseWiredMarginGib = machine.parseWiredMarginGib;
 const physicalMemoryCeiling = machine.physicalMemoryCeiling;
 const promisedActive = machine.promisedActive;
@@ -320,21 +320,21 @@ test "physicalMemoryCeiling caps the static GPU max by real free RAM (#64 docker
     try testing.expectEqual(static_max, physicalMemoryCeiling(static_max, std.math.maxInt(u64), GB));
 }
 
-test "mlxCacheLimitBytes: RAM-proportional cap, 2 GB floor, 8 GB ceiling" {
+test "poolFreeCapBytes: RAM-proportional cap, 2 GB floor, 8 GB ceiling" {
     const GB: u64 = 1 << 30;
     // MLX's own default is min(1.5 x working_set, 0.95 x RAM) — ~121 GB on a
     // 128 GB Mac (`backend/metal/allocator.cpp`), i.e. it will not trim until
     // the machine is already dead. RAM/16 keeps the pool big enough for
     // step-to-step buffer reuse without letting it become the footprint.
-    try testing.expectEqual(8 * GB, mlxCacheLimitBytes(128 * GB));
-    try testing.expectEqual(4 * GB, mlxCacheLimitBytes(64 * GB));
-    try testing.expectEqual(2 * GB, mlxCacheLimitBytes(32 * GB)); // 2 GB exactly
-    try testing.expectEqual(2 * GB, mlxCacheLimitBytes(16 * GB)); // floor
-    try testing.expectEqual(2 * GB, mlxCacheLimitBytes(8 * GB)); // floor
+    try testing.expectEqual(8 * GB, poolFreeCapBytes(128 * GB));
+    try testing.expectEqual(4 * GB, poolFreeCapBytes(64 * GB));
+    try testing.expectEqual(2 * GB, poolFreeCapBytes(32 * GB)); // 2 GB exactly
+    try testing.expectEqual(2 * GB, poolFreeCapBytes(16 * GB)); // floor
+    try testing.expectEqual(2 * GB, poolFreeCapBytes(8 * GB)); // floor
     // Ceiling holds above 128 GB (Mac Studio / M3 Ultra 512 GB).
-    try testing.expectEqual(8 * GB, mlxCacheLimitBytes(512 * GB));
+    try testing.expectEqual(8 * GB, poolFreeCapBytes(512 * GB));
     // A failed `hw.memsize` read is 0 — never clamp on bad data.
-    try testing.expectEqual(@as(u64, 0), mlxCacheLimitBytes(0));
+    try testing.expectEqual(@as(u64, 0), poolFreeCapBytes(0));
 }
 
 test "the MLX buffer pool is inside `available` by construction, so a refusal cannot buy it back" {
@@ -858,7 +858,7 @@ test "RawMemoryReadings.project preserves exhausted-to-0 OS/process free RAM wit
 test "physicalMemoryCeiling and feasibleWithCedable treat unread free_system == 0 as unknown working_set" {
     const t = std.testing;
     const GiB: u64 = 1 << 30;
-    // Unread OS query (free_system == 0) falls back to working_set_limit instead of collapsing to mlx_footprint.
+    // Unread OS query (free_system == 0) falls back to working_set_limit instead of collapsing to tensor_footprint.
     try t.expectEqual(@as(u64, 96 * GiB), physicalMemoryCeiling(96 * GiB, 16 * GiB, 0));
     try t.expectEqual(@as(u64, 96 * GiB), (Ceiling{ .working_set = 96 * GiB }).runtimeWithFree(16 * GiB, null));
     // Known exhausted 0 (free_known == true after subtracting unseen) still caps at footprint.

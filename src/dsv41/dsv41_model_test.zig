@@ -1,9 +1,9 @@
 //! DeepSeek-V4.1-Flash model unit and fixture tests (extracted from `dsv41_model.zig`).
 const std = @import("std");
-const mlx = @import("../mlx.zig");
+const mlx = @import("../tensor.zig");
 const arm_trial = @import("../arm_trial.zig");
 const cfg_mod = @import("dsv41_config.zig");
-const mlx_pages = @import("../mlx_pages.zig");
+const mlx_pages = @import("../tensor_pages.zig");
 const sc_mod = @import("dsv41_scope.zig");
 const qat_mod = @import("dsv41_qat.zig");
 const kernels = @import("dsv41_kernels.zig");
@@ -2977,7 +2977,7 @@ test "dsv41 rows: a grow that fails at any MLX call leaves both parts, the rows 
                 break;
             }
             calls += 1;
-            try expectError(error.MlxError, res);
+            try expectError(error.TensorError, res);
             try std.testing.expectEqual(c.cap, rows.cap);
             try std.testing.expectEqual(c.used, rows.used);
             try expectPartsAgree(&rows, &codes, &scales, s);

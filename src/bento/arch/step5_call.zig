@@ -6,7 +6,7 @@
 //! with zero undefined symbols. Monolithic (`-Dunits=false`) and test builds wire
 //! `step5_exports.zig` directly via `src/bento/root.zig`.
 const std = @import("std");
-const host = @import("mlx_host");
+const host = @import("tensor_host");
 const sink_mod = @import("../core/sink.zig");
 const st = @import("step5_types.zig");
 const sigs = @import("step5_sigs.zig");

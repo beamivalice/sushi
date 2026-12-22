@@ -1,7 +1,7 @@
 //! Callee-side C-ABI exports (`sushi_bento_mistral5_*`) compiled inside `bento_mistral5.o`
 //! (`src/bento/arch_mistral5_unit.zig`) under `-Dunits=true`, and called directly when `-Dunits=false`/tests.
 const std = @import("std");
-const host = @import("mlx_host");
+const host = @import("tensor_host");
 const mt = @import("mistral5_types.zig");
 const sigs = @import("mistral5_sigs.zig");
 

@@ -1,8 +1,8 @@
 //! Prefix-cache dispatch over the arch seam via `arch/vtable.zig` (zero `registry.zig`).
 //! `State` and `CacheState` are type-erased handles (`handles.PrefixState`, `handles.PrefixCacheState`).
 const std = @import("std");
-const mlx = @import("../mlx.zig");
-const mlx_pages = @import("../mlx_pages.zig");
+const mlx = @import("../tensor.zig");
+const mlx_pages = @import("../tensor_pages.zig");
 const model = @import("../model.zig");
 const meta = @import("meta.zig");
 const handles = @import("handles.zig");

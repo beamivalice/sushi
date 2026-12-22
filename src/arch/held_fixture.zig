@@ -2,7 +2,7 @@
 //! Keeps one ledger load alive across tests sharing `(fixture, profile)` and wires `test_rest.held`
 //! so every test starts with clean KV/SSM/request state and process teardown unloads cleanly.
 const std = @import("std");
-const mlx = @import("../mlx.zig");
+const mlx = @import("../tensor.zig");
 const model_mod = @import("../model.zig");
 const bills_policy = @import("../billing/policy.zig");
 const arch_handle = @import("handle.zig");

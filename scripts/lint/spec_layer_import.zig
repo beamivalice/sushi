@@ -108,7 +108,7 @@ const rank0_mlx_free_leaves = [_][]const u8{
 };
 
 const mlx_runtime_forbidden = [_][]const u8{
-    "src/mlx.zig",
+    "src/tensor.zig",
     "src/trunk.zig",
     "src/model_handle.zig",
     "src/gpu_mem.zig",

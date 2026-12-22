@@ -1,7 +1,7 @@
 const std = @import("std");
 const expectError = @import("test_expect.zig").expectError;
-const io_util = @import("mlx_host").io_util;
-const tok = @import("mlx_host").tokenizer;
+const io_util = @import("tensor_host").io_util;
+const tok = @import("tensor_host").tokenizer;
 
 pub const window_len: usize = 2048;
 pub const wikitext_url = "https://wikitext.smerity.com/wikitext-103-raw-v1.zip";

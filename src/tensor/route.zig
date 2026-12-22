@@ -4,7 +4,7 @@
 
 const std = @import("std");
 const log = @import("../log.zig");
-const mlx = @import("../mlx.zig");
+const mlx = @import("../tensor.zig");
 const metal = @import("../metal.zig");
 const core = @import("core.zig");
 const timeline = @import("../timeline_trace.zig");
@@ -528,7 +528,7 @@ fn op2(comptime what: []const u8, res: *A, a: A, b: A, f: anytype, extra: anytyp
 // ── Arrays ──
 
 pub fn mlx_array_free(a: A) c_int {
-    if (comptime split.call_cooler_extern) return cooler_call.call("route_mlx_array_free", .{a});
+    if (comptime split.call_cooler_extern) return cooler_call.call("route_array_free", .{a});
     if (core.isOurs(a)) {
         core.release(core.of(a));
         return 0;
@@ -537,7 +537,7 @@ pub fn mlx_array_free(a: A) c_int {
 }
 
 pub fn mlx_array_set(dst: *A, src: A) c_int {
-    if (comptime split.call_cooler_extern) return cooler_call.call("route_mlx_array_set", .{dst, src});
+    if (comptime split.call_cooler_extern) return cooler_call.call("route_array_set", .{dst, src});
     if (!core.isOurs(src)) {
         if (core.isOurs(dst.*)) {
             core.release(core.of(dst.*));
@@ -551,7 +551,7 @@ pub fn mlx_array_set(dst: *A, src: A) c_int {
 }
 
 pub fn mlx_array_new_data(host: ?*const anyopaque, dims: [*]const c_int, dim: c_int, dtype: mlx.mlx_dtype) A {
-    if (comptime split.call_cooler_extern) return cooler_call.call("route_mlx_array_new_data", .{host, dims, dim, dtype});
+    if (comptime split.call_cooler_extern) return cooler_call.call("route_array_new_data", .{host, dims, dim, dtype});
     if (dim < 0 or dim > core.max_dims) {
         _ = fail("array_new_data", error.TensorShape);
         return .{};
@@ -1400,7 +1400,7 @@ fn onFloat(comptime f: fn (*Tensor) core.Error!*Tensor) fn (*Tensor) core.Error!
 /// that are not bf16 or f16 of one dtype (an f32 chain may contract into an fma), where the caller runs the ops.
 pub const chains = @import("chains.zig");
 
-fn runFusedChain(comptime c: chains.Chain, s: S, inputs: []const A) error{MlxError}!?A {
+fn runFusedChain(comptime c: chains.Chain, s: S, inputs: []const A) error{TensorError}!?A {
     if (!core.isStream(s)) return null;
     var ts: [3]*Tensor = undefined;
     var n: usize = 0;
@@ -1408,7 +1408,7 @@ fn runFusedChain(comptime c: chains.Chain, s: S, inputs: []const A) error{MlxErr
     for (inputs) |a| {
         ts[n] = core.take(a) catch |e| {
             _ = fail(c.tag, e);
-            return error.MlxError;
+            return error.TensorError;
         };
         n += 1;
     }
@@ -1417,14 +1417,14 @@ fn runFusedChain(comptime c: chains.Chain, s: S, inputs: []const A) error{MlxErr
     for (ts[1..n]) |t| if (t.dtype != dt) return null;
     const out = ops.chain(c.tag, c.expr, ts[0..n]) catch |e| {
         _ = fail(c.tag, e);
-        return error.MlxError;
+        return error.TensorError;
     };
     var res: A = .{ .ctx = null };
     _ = put(&res, out);
     return res;
 }
 
-pub fn fusedChainByTag(tag: []const u8, s: S, inputs: []const A) error{MlxError}!?A {
+pub fn fusedChainByTag(tag: []const u8, s: S, inputs: []const A) error{TensorError}!?A {
     if (comptime split.call_cooler_extern) return cooler_call.call("route_fusedChainByTag", .{ tag, s, inputs });
     inline for (.{
         chains.sigmoid_gated_add,
@@ -1439,7 +1439,7 @@ pub fn fusedChainByTag(tag: []const u8, s: S, inputs: []const A) error{MlxError}
     unreachable;
 }
 
-pub fn fusedChain(comptime c: chains.Chain, s: S, inputs: []const A) error{MlxError}!?A {
+pub fn fusedChain(comptime c: chains.Chain, s: S, inputs: []const A) error{TensorError}!?A {
     if (comptime split.call_cooler_extern) return fusedChainByTag(c.tag, s, inputs);
     return runFusedChain(c, s, inputs);
 }

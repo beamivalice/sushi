@@ -1,7 +1,7 @@
 //! Callee-side C-ABI exports (`sushi_bento_qwen4_*`) compiled inside `bento_qwen4.o`
 //! (`src/bento/arch_qwen4_unit.zig`) under `-Dunits=true`, and called directly when `-Dunits=false`/tests.
 const std = @import("std");
-const host = @import("mlx_host");
+const host = @import("tensor_host");
 const calib = @import("../core/calib.zig");
 const source = @import("../core/source.zig");
 const sink_mod = @import("../core/sink.zig");

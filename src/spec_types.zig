@@ -2,7 +2,7 @@
 //! form mutual import cycles (`generate.zig` / `mtp_policy.zig` / `mtp_round.zig` / `arch/drafter.zig`).
 const std = @import("std");
 const shared_cell = @import("shared_cell.zig");
-const mlx = @import("mlx.zig");
+const mlx = @import("tensor.zig");
 const mtp_mod = @import("mtp.zig");
 const depth_bounds = @import("mtp_depth_bounds.zig");
 const spec_cost_gate = @import("spec_cost_gate.zig");
@@ -79,7 +79,7 @@ pub const CommittedArgmax = struct {
 
     /// The realized ids; the caller must have evaluated `lazy()` first.
     pub fn ids(self: CommittedArgmax, len: usize) ![]const i32 {
-        const data = mlx.mlx_array_data_int32(self.arr) orelse return error.MlxArrayDataNull;
+        const data = mlx.mlx_array_data_int32(self.arr) orelse return error.TensorArrayDataNull;
         return data[0..len];
     }
 };

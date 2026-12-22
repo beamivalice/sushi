@@ -2,7 +2,7 @@
 
 const std = @import("std");
 const testing = std.testing;
-const mlx = @import("mlx.zig");
+const mlx = @import("tensor.zig");
 const trunk_mod = @import("trunk.zig");
 const trunk_helpers_test = @import("trunk_helpers_test.zig");
 const kv_quant = @import("kv_quant.zig");

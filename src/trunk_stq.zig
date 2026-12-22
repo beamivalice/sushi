@@ -1,7 +1,7 @@
 //! The weight-map binding of the STQ trunk banks: reads `<base>.{trellis,suh,svh}` from the loaded weights as the
 //! `(w, s, b)` triple of an affine slot. The math is `exl3/trunk.zig`, re-exported here so callers keep one name.
 const std = @import("std");
-const mlx = @import("mlx.zig");
+const mlx = @import("tensor.zig");
 const log = @import("log.zig");
 const model_weights = @import("model_weights.zig");
 const exl3 = @import("sushi_trellis");

@@ -1,10 +1,10 @@
 //! Exact physical grid transpose for GLM routed prefill.
 const std = @import("std");
-const mlx = @import("mlx_host").mlx;
+const mlx = @import("tensor_host").tensor;
 const base = @import("expert_trellis_kernels.zig");
 const src_f16 = @import("kernels_source_f16.zig");
 const kernel_src = @import("kernel_source.zig");
-const log = @import("mlx_host").log;
+const log = @import("tensor_host").log;
 const api = @import("root.zig");
 const support = base.PrefillGridSupport;
 const Arr = mlx.mlx_array;

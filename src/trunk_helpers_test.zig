@@ -1,12 +1,12 @@
 //! Test-only fixtures shared by the trunk, KV cache, attention-kernel and MoE tests: random KV appends, sliding-window
 //! and fused-attention truth, verify-GEMM parity, a bank hash. Imported inside test blocks only.
 const std = @import("std");
-const mlx = @import("mlx.zig");
+const mlx = @import("tensor.zig");
 const testing = std.testing;
 const kv_cache = @import("kv_cache.zig");
 const attn_kernels = @import("attn_kernels.zig");
 const model_mod = @import("model.zig");
-const mlx_util = @import("mlx_util.zig");
+const mlx_util = @import("tensor_util.zig");
 const KVCache = kv_cache.KVCache;
 const KVCacheEntry = kv_cache.KVCacheEntry;
 const AttnPdArm = attn_kernels.AttnPdArm;

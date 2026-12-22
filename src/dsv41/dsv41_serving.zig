@@ -24,7 +24,7 @@ const expert_metrics = @import("../expert_stream/metrics.zig");
 const sushi_trellis = @import("sushi_trellis");
 const expert_trellis_kernels = sushi_trellis.kernels;
 const expert_quant_mod = @import("../expert_quant.zig");
-const mlx = @import("../mlx.zig");
+const mlx = @import("../tensor.zig");
 const model_mod = @import("../model.zig");
 const model_weights = @import("../model_weights.zig");
 const log = @import("../log.zig");
@@ -2231,7 +2231,7 @@ test "a TP follower adopts media and provisions existing and fresh request block
     m.recorded = null;
     const priced = (try @import("arch.zig").planArena(&shell, 20)).?;
     try t.expectEqual(mounted.billedArenaBytesWith(.{}) + @import("../tensor/pool_class.zig").poolBytes(capacity), priced);
-    mounted.follower_media = (try @import("../mlx_pages.zig").ringBuffer(&.{@intCast(capacity)}, .uint8, mlx.engine.stream())).array;
+    mounted.follower_media = (try @import("../tensor_pages.zig").ringBuffer(&.{@intCast(capacity)}, .uint8, mlx.engine.stream())).array;
     m.logits_rows = 2;
     m.logits_fixed = .{ null, null };
     m.pick_fixed = .{ null, null };

@@ -1,11 +1,11 @@
 const trunk = @import("trunk.zig");
 const msl = @import("kernels/msl/attn.zig");
 const trunk_helpers_test = @import("trunk_helpers_test.zig");
-const mlx_util = @import("mlx_util.zig");
+const mlx_util = @import("tensor_util.zig");
 pub const sliceAttentionSeq = mlx_util.sliceAttentionSeq;
 const std = @import("std");
 const shared_cell = @import("shared_cell.zig");
-const mlx = @import("mlx.zig");
+const mlx = @import("tensor.zig");
 const side_cache = @import("sushi_trellis").side_cache;
 const kv_quant = @import("kv_quant.zig");
 const test_support = @import("test_support.zig");

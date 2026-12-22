@@ -3,7 +3,7 @@
 //! Kept strictly acyclic under `src/expert_stream/`: never imports `expert_stream.zig`,
 //! higher `expert_stream/` leaves (`slabs`, `txn`, `prefetch`), `tensor/core.zig`, or arch modules.
 const std = @import("std");
-const mlx = @import("../mlx.zig");
+const mlx = @import("../tensor.zig");
 const io_mod = @import("../expert_io.zig");
 const quant = @import("../expert_quant.zig");
 const plan_mod = @import("../expert_plan.zig");

@@ -2,7 +2,7 @@
 //! Rooted in `src/dsv41/arch_tests.zig` (`zig build test -Dtest-step=test-deepseek-core-model`).
 const std = @import("std");
 const testing = std.testing;
-const mlx = @import("../mlx.zig");
+const mlx = @import("../tensor.zig");
 const safetensors = @import("../safetensors.zig");
 const arm_trial = @import("../arm_trial.zig");
 const sc_mod = @import("dsv41_scope.zig");
@@ -3406,7 +3406,7 @@ test "dsv41 wave2 edge cases: attn_merge D=96 S=20/36, dense_f32x odd N, hc_expa
             const got = try hostOf(&sc, try hcExpandFused(&sc, x, y, post, comb));
             try expectBitEqual("hcExpandFused tail/L=1", got, want);
             if (@rem(D, 4) == 0) {
-                const dst = (try @import("../mlx_pages.zig").ringBuffer(&.{ 4 * D * 2, 1 }, .bfloat16, s)).array;
+                const dst = (try @import("../tensor_pages.zig").ringBuffer(&.{ 4 * D * 2, 1 }, .bfloat16, s)).array;
                 defer _ = mlx.mlx_array_free(dst);
                 try testing.expect(try kernels.hcExpandFusedInto(&sc, dst, x, y, post, comb));
                 const view = try @import("dsv41_store.zig").viewFixed(dst, mlx.getShape(x), s);
@@ -3420,7 +3420,7 @@ test "dsv41 wave2 edge cases: attn_merge D=96 S=20/36, dense_f32x odd N, hc_expa
         {
             const D: c_int = 64;
                 const dsv41_store = @import("dsv41_store.zig");
-                const mlx_pages = @import("../mlx_pages.zig");
+                const mlx_pages = @import("../tensor_pages.zig");
                 for ([_]mlx.mlx_dtype{ .bfloat16, .float32 }) |dt| {
                     for ([_]c_int{ 2, 3, 4, 5, 6, @as(c_int, @intCast(w_mod.NARROW_ROWS + 1)) }) |L| {
                         const x = try trialValues(&sc, &.{ L, 4, D }, dt, @intCast(300 + L), 1.25);

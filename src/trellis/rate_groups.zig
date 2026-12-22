@@ -3,13 +3,13 @@
 //! per threadgroup from a per-expert table; prefill runs each GEMM once per group. Every slot's planes are
 //! the served kernels' bytes at its own rate.
 const std = @import("std");
-const host = @import("mlx_host");
+const host = @import("tensor_host");
 const trellis_call = @import("call.zig");
-const mlx = host.mlx;
+const mlx = host.tensor;
 const host_side = @import("host_side.zig");
 const device = @import("sushi_device");
 const policy = @import("policy.zig");
-const log = @import("mlx_host").log;
+const log = @import("tensor_host").log;
 const exl3 = @import("expert_trellis.zig");
 const codebook_tables = @import("codebook_tables.zig");
 const kernels = @import("expert_trellis_kernels.zig");
@@ -1593,7 +1593,7 @@ pub fn CallbackResult(comptime T: type) type {
             if (comptime @hasDecl(host, "unit_call")) {
                 return host.unit_call.err_name.toError(name);
             }
-            const Fallback = error{ OutOfMemory, MlxError, MetalCommand, MetalBuffer, MetalCompile, TensorShape, TensorDtype, CacheFillDry, PoolOverBudget, EngineFailed };
+            const Fallback = error{ OutOfMemory, TensorError, MetalCommand, MetalBuffer, MetalCompile, TensorShape, TensorDtype, CacheFillDry, PoolOverBudget, EngineFailed };
             inline for (@typeInfo(Fallback).error_set.error_names.?) |ename| {
                 if (std.mem.eql(u8, name, ename)) return @field(Fallback, ename);
             }

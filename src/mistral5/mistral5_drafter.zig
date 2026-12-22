@@ -64,8 +64,8 @@ pub const Hooks = struct {
         if (r.cache.pos != ctx.cache.step or r.verify != null) return error.Mistral5CachePositionMismatch;
         const scope = api.enter(m.s);
         defer scope.end();
-        const prev_pp = @import("../mlx.zig").engine.setPassPhase(.{ .kind = .mtp_draft, .active_slots = 1, .total_rows = 1 });
-        defer _ = @import("../mlx.zig").engine.setPassPhase(prev_pp);
+        const prev_pp = @import("../tensor.zig").engine.setPassPhase(.{ .kind = .mtp_draft, .active_slots = 1, .total_rows = 1 });
+        defer _ = @import("../tensor.zig").engine.setPassPhase(prev_pp);
         const cap: u32 = @intCast(stageBlock(xfm));
         const block = try mtp.draft(m, r, t1, @min(cap, limit orelse cap));
         if (meter) |timer| timer.mark(.stage);
@@ -87,8 +87,8 @@ pub const Hooks = struct {
         if (r.cache.pos != ctx.cache.step or r.verify != null) return error.Mistral5CachePositionMismatch;
         const scope = api.enter(m.s);
         defer scope.end();
-        const prev_pp = @import("../mlx.zig").engine.setPassPhase(.{ .kind = .mtp_draft, .active_slots = 1, .total_rows = 1 });
-        defer _ = @import("../mlx.zig").engine.setPassPhase(prev_pp);
+        const prev_pp = @import("../tensor.zig").engine.setPassPhase(.{ .kind = .mtp_draft, .active_slots = 1, .total_rows = 1 });
+        defer _ = @import("../tensor.zig").engine.setPassPhase(prev_pp);
         const cap: u32 = @intCast(stageBlock(xfm));
         const block = try mtp.draftSampled(m, r, t1, @min(cap, limit orelse cap), sampling, round_root, draw_base);
         if (meter) |timer| timer.mark(.stage);
@@ -108,8 +108,8 @@ pub const Hooks = struct {
         if (r.cache.pos != ctx.cache.step) return error.Mistral5CachePositionMismatch;
         const scope = api.enter(m.s);
         defer scope.end();
-        const prev_pp = @import("../mlx.zig").engine.setPassPhase(.{ .kind = .decode, .active_slots = 1, .total_rows = 1 });
-        defer _ = @import("../mlx.zig").engine.setPassPhase(prev_pp);
+        const prev_pp = @import("../tensor.zig").engine.setPassPhase(.{ .kind = .decode, .active_slots = 1, .total_rows = 1 });
+        defer _ = @import("../tensor.zig").engine.setPassPhase(prev_pp);
         const logits = if (m.greedyVerifyEligible(ctx, xfm.suppress_mask != null, 1))
             try m.verifyPlainGreedy(r, id, xfm.suppress_mask)
         else
@@ -125,8 +125,8 @@ pub const Hooks = struct {
         const scope = api.enter(m.s);
         defer scope.end();
         const v_rows: u16 = @intCast(@min(ids.len, std.math.maxInt(u16)));
-        const prev_pp = @import("../mlx.zig").engine.setPassPhase(.{ .kind = .mtp_verify, .active_slots = 1, .total_rows = v_rows, .verify_rows = v_rows });
-        defer _ = @import("../mlx.zig").engine.setPassPhase(prev_pp);
+        const prev_pp = @import("../tensor.zig").engine.setPassPhase(.{ .kind = .mtp_verify, .active_slots = 1, .total_rows = v_rows, .verify_rows = v_rows });
+        defer _ = @import("../tensor.zig").engine.setPassPhase(prev_pp);
         try r.beginVerify(ids);
         errdefer r.abortVerify();
         const logits = if (m.greedyVerifyEligible(ctx, xfm.suppress_mask != null, ids.len))

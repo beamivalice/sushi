@@ -17,7 +17,7 @@
 
 const std = @import("std");
 const msl = @import("kernels/msl/kv_quant.zig");
-const mlx = @import("mlx.zig");
+const mlx = @import("tensor.zig");
 const kv_quant_config = @import("kv_quant_config.zig");
 const expectError = @import("test_expect.zig").expectError;
 

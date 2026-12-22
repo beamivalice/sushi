@@ -6,7 +6,7 @@
 pub const sushi_unit = .bento;
 
 const std = @import("std");
-const host = @import("mlx_host");
+const host = @import("tensor_host");
 const cli = @import("cli.zig");
 const codecs_call = @import("codecs/call.zig");
 

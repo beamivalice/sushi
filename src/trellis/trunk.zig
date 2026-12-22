@@ -5,7 +5,7 @@
 //! `docs/pack-format.md#qwen4-stq`: `<base>.{trellis,suh,svh}` under a config `trunk_quant` block.
 const std = @import("std");
 const trellis_call = @import("call.zig");
-const mlx = @import("mlx_host").mlx;
+const mlx = @import("tensor_host").tensor;
 const host_side = @import("host_side.zig");
 const format = @import("expert_trellis.zig");
 const kernels = @import("expert_trellis_kernels.zig");

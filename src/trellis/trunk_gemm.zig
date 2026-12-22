@@ -4,7 +4,7 @@
 //! GEMM does (16x32x16 MMAs, k ascending, one f32 accumulator, stored f16), so the inner plane is its bytes.
 const std = @import("std");
 const trellis_call = @import("call.zig");
-const mlx = @import("mlx_host").mlx;
+const mlx = @import("tensor_host").tensor;
 const kernels = @import("expert_trellis_kernels.zig");
 const fmt = @import("expert_trellis.zig");
 const src_f16 = @import("kernels_source_f16.zig");

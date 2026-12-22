@@ -252,6 +252,6 @@ fn requireGrid(shape: []const c_int, dtype: mlx.mlx_dtype, s: mlx.mlx_stream) !v
 }
 
 const std = @import("std");
-const mlx = @import("mlx.zig");
+const mlx = @import("tensor.zig");
 const core = @import("tensor/core.zig");
-const mlx_util = @import("mlx_util.zig");
+const mlx_util = @import("tensor_util.zig");

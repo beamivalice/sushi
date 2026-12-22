@@ -1,6 +1,6 @@
 //! Where a Flash-Next load runs, decided once at the load: Sushi Cooler, the engine of our own, or MLX.
 const std = @import("std");
-const mlx = @import("../mlx.zig");
+const mlx = @import("../tensor.zig");
 const ModelConfig = @import("../model.zig").ModelConfig;
 const qwen4_state = @import("qwen4_state.zig");
 
@@ -189,7 +189,7 @@ test "qwen4 plan: keepInFixedSlice refuses null slots under sealed pool and make
     const t = std.testing;
     try mlx.requireGpu();
     const core = @import("../tensor/core.zig");
-    const mlx_pages = @import("../mlx_pages.zig");
+    const mlx_pages = @import("../tensor_pages.zig");
     const qwen4_plan = @import("qwen4_plan.zig");
 
     const s = mlx.engine.stream();
@@ -751,7 +751,7 @@ test "qwen4_store: ensureQsaLayerFixed trims replaced pooled and score buffers o
     const t = std.testing;
     try mlx.requireGpu();
     const core = @import("../tensor/core.zig");
-    const mlx_pages = @import("../mlx_pages.zig");
+    const mlx_pages = @import("../tensor_pages.zig");
     const trunk_mod = @import("../trunk.zig");
     const qwen4_store = @import("qwen4_store.zig");
     const qwen4_qsa_state = @import("qwen4_qsa_state.zig");

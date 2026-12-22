@@ -3,7 +3,7 @@
 //! an empty handle), and its first put enrolls it, so the last model of a side gives back every cache's arrays of that
 //! side (`dropAll`) with no list kept by hand. Inference thread only.
 const std = @import("std");
-const mlx = @import("mlx_host").mlx;
+const mlx = @import("tensor_host").tensor;
 const host_side = @import("host_side.zig");
 const expectError = @import("test_expect.zig").expectError;
 

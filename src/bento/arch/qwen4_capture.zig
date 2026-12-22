@@ -1,5 +1,5 @@
 const std = @import("std");
-const host = @import("mlx_host");
+const host = @import("tensor_host");
 const kld = host.kld;
 const imatrix = host.imatrix;
 const calib = @import("../core/calib.zig");
@@ -2294,7 +2294,7 @@ test "capture: a calibration window's forward runs on the cut Qwen pack, bound a
 test "capture: zero-MLX maxRecommendedWorkingSet reports Metal working set" {
     const t = std.testing;
     try metal_ctx.requireGpu();
-    const ws = host.mlx.maxRecommendedWorkingSet();
+    const ws = host.tensor.maxRecommendedWorkingSet();
     try t.expect(ws > 0);
 }
 
@@ -2311,14 +2311,14 @@ test "capture: zero-MLX kld.loadModel refuses coolerGap config with CoolerRequir
     var dir_buf: [std.fs.max_path_bytes]u8 = undefined;
     const dir_path = dir_buf[0..try tmp.dir.realPath(io, &dir_buf)];
     var scratch: [512]u8 = undefined;
-    _ = host.mlx.takeError(&scratch);
+    _ = host.tensor.takeError(&scratch);
     const res = kld.loadModel(io, t.allocator, .{
         .model_dir = dir_path,
         .force_cooler = true,
         .test_skip_warm = true,
     });
-    const poisoned = host.mlx.errorPending();
-    _ = host.mlx.takeError(&scratch);
+    const poisoned = host.tensor.errorPending();
+    _ = host.tensor.takeError(&scratch);
     try expectError(error.CoolerRequired, res);
     try t.expect(!poisoned);
 }
@@ -2334,10 +2334,10 @@ test "capture: zero-MLX model_weights.loadWeightsSingleFile does not poison MLX 
     const file_path = try std.fmt.allocPrint(t.allocator, "{s}/empty.safetensors", .{dir_path});
     defer t.allocator.free(file_path);
     var scratch: [512]u8 = undefined;
-    _ = host.mlx.takeError(&scratch);
+    _ = host.tensor.takeError(&scratch);
     const res = host.model_weights.loadWeightsSingleFile(t.allocator, file_path);
-    const poisoned = host.mlx.errorPending();
-    _ = host.mlx.takeError(&scratch);
+    const poisoned = host.tensor.errorPending();
+    _ = host.tensor.takeError(&scratch);
     if (res) |*w| {
         var wm = w.*;
         wm.deinit();

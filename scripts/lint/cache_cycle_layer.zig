@@ -82,7 +82,7 @@ const prefix_layers = [_]Layer{
 };
 
 const host_runtime_forbidden = [_][]const u8{
-    "src/mlx.zig",
+    "src/tensor.zig",
     "src/trunk.zig",
     "src/trunk_ops.zig",
     "src/trunk_moe.zig",
@@ -265,7 +265,7 @@ fn checkLeaf(
             return false;
         },
         .round_cost => {
-            if (std.mem.eql(u8, resolved, "src/mlx.zig") or isTrunkFile(resolved) or
+            if (std.mem.eql(u8, resolved, "src/tensor.zig") or isTrunkFile(resolved) or
                 isServerFile(resolved) or isPrefixCacheFile(resolved) or isKvDiskFile(resolved) or
                 isUpperEngine(resolved) or std.mem.startsWith(u8, resolved, "src/tensor/") or
                 std.mem.startsWith(u8, resolved, "src/arch/"))
@@ -276,7 +276,7 @@ fn checkLeaf(
             return false;
         },
         .update => {
-            if (std.mem.eql(u8, resolved, "src/version.zig") or std.mem.eql(u8, resolved, "src/mlx.zig") or
+            if (std.mem.eql(u8, resolved, "src/version.zig") or std.mem.eql(u8, resolved, "src/tensor.zig") or
                 isTrunkFile(resolved) or isUpperEngine(resolved) or std.mem.startsWith(u8, resolved, "src/arch/"))
             {
                 try report.add(tree, tok, key, "forbidden global-cycle @import(\"{s}\"): update.zig cannot import version.zig/arch/mlx/trunk modules", .{target});

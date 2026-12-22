@@ -18,7 +18,7 @@ const std = @import("std");
 const sushi_trellis = @import("sushi_trellis");
 const chains = @import("../tensor/chains.zig");
 const fixed_ring = @import("../tensor/plan/fixed_ring.zig");
-const mlx = @import("../mlx.zig");
+const mlx = @import("../tensor.zig");
 const linear_mod = @import("../linear.zig");
 const affine_int8 = @import("../affine_int8_nax.zig");
 const fp8_int8 = @import("../fp8_int8_nax.zig");
@@ -3414,8 +3414,8 @@ test "qwen4 hc: a joined verify read on the engine's stream reads every request'
                     try mlx.check(mlx.mlx_contiguous(&gc, gv, false, s));
                     try mlx.check(mlx.mlx_array_eval(wv));
                     try mlx.check(mlx.mlx_array_eval(gc));
-                    const wb = mlx.mlx_array_data_bfloat16(wv) orelse return error.MlxArrayDataNull;
-                    const gb = mlx.mlx_array_data_bfloat16(gc) orelse return error.MlxArrayDataNull;
+                    const wb = mlx.mlx_array_data_bfloat16(wv) orelse return error.TensorArrayDataNull;
+                    const gb = mlx.mlx_array_data_bfloat16(gc) orelse return error.TensorArrayDataNull;
                     const n = mlx.mlx_array_size(wv);
                     try testing.expectEqual(n, mlx.mlx_array_size(gc));
                     try testing.expectEqualSlices(u16, wb[0..n], gb[0..n]);
@@ -3564,8 +3564,8 @@ test "qwen4 hc: Cooler joined read scales to 32 total rows (8x4) bit-identically
                 try mlx.check(mlx.mlx_contiguous(&gc, gv, false, s));
                 try mlx.check(mlx.mlx_array_eval(wv));
                 try mlx.check(mlx.mlx_array_eval(gc));
-                const wb = mlx.mlx_array_data_bfloat16(wv) orelse return error.MlxArrayDataNull;
-                const gb = mlx.mlx_array_data_bfloat16(gc) orelse return error.MlxArrayDataNull;
+                const wb = mlx.mlx_array_data_bfloat16(wv) orelse return error.TensorArrayDataNull;
+                const gb = mlx.mlx_array_data_bfloat16(gc) orelse return error.TensorArrayDataNull;
                 const n = mlx.mlx_array_size(wv);
                 try testing.expectEqualSlices(u16, wb[0..n], gb[0..n]);
             }
@@ -3604,8 +3604,8 @@ test "qwen4 hc: Cooler joined read scales to 32 total rows (8x4) bit-identically
                         try mlx.check(mlx.mlx_contiguous(&gc, gv, false, s));
                         try mlx.check(mlx.mlx_array_eval(wv));
                         try mlx.check(mlx.mlx_array_eval(gc));
-                        const wb = mlx.mlx_array_data_bfloat16(wv) orelse return error.MlxArrayDataNull;
-                        const gb = mlx.mlx_array_data_bfloat16(gc) orelse return error.MlxArrayDataNull;
+                        const wb = mlx.mlx_array_data_bfloat16(wv) orelse return error.TensorArrayDataNull;
+                        const gb = mlx.mlx_array_data_bfloat16(gc) orelse return error.TensorArrayDataNull;
                         const n = mlx.mlx_array_size(wv);
                         try testing.expectEqualSlices(u16, wb[0..n], gb[0..n]);
                     }
@@ -5836,7 +5836,7 @@ test "qwen4 hc: sealed Cooler NAX reads at 33, 48 and 64 rows match single rows 
                 inline for (.{ out.mixed, out.inj }, .{ &mixed_ref, &inj_ref }, .{ h, 4 }) |value, refs, width| {
                     if (value.ctx != null) {
                         try mlx.check(mlx.mlx_array_eval(value));
-                        const data = mlx.mlx_array_data_bfloat16(value) orelse return error.MlxArrayDataNull;
+                        const data = mlx.mlx_array_data_bfloat16(value) orelse return error.TensorArrayDataNull;
                         const n: usize = @intCast(width);
                         if (rows == 1) {
                             @memcpy(refs[i][0..n], data[0..n]);

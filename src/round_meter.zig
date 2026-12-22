@@ -1,5 +1,5 @@
 const std = @import("std");
-const mlx = @import("mlx.zig");
+const mlx = @import("tensor.zig");
 const log = @import("log.zig");
 const Stopwatch = @import("io_util.zig").Stopwatch;
 

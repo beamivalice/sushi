@@ -1,7 +1,7 @@
 //! Rule `kv-offload-leaf-import`: the SSD KV-offload core (`src/kv_offload/**` and
 //! `src/ssd_io_governor.zig`) stays strictly MLX-free, GPU-free and architecture-free so it is
 //! 100% host-testable and drop-safe under `-Darchs=...`:
-//! - No module under `src/kv_offload/` or `src/ssd_io_governor.zig` may `@import` `mlx.zig`,
+//! - No module under `src/kv_offload/` or `src/ssd_io_governor.zig` may `@import` `tensor.zig`,
 //!   `metal.zig`, anything under `src/tensor/` or `src/arch/` (arch seams, `arch/traits.zig`,
 //!   `arch/registry.zig`), runtime/server/loader callers, the `kv_disk_*` MLX-bound disk layer, or a
 //!   concrete architecture folder (`src/<arch>/...`). Arch seams depend on `kv_offload`, never the
@@ -23,7 +23,7 @@ const governor_file = "src/ssd_io_governor.zig";
 const mod_file = "src/kv_offload/mod.zig";
 
 const forbidden_files = [_][]const u8{
-    "src/mlx.zig",
+    "src/tensor.zig",
     "src/metal.zig",
     "src/expert_stream.zig",
     "src/scheduler.zig",
@@ -94,7 +94,7 @@ fn violationFor(
     target: []const u8,
     in_sibling: bool,
 ) !?[]const u8 {
-    if (!in_sibling and std.ascii.eqlIgnoreCase(target, "mlx")) {
+    if (!in_sibling and (std.ascii.eqlIgnoreCase(target, "mlx") or std.ascii.eqlIgnoreCase(target, "tensor"))) {
         return "kv_offload leaves must stay MLX-free";
     }
     if (!std.mem.endsWith(u8, target, ".zig")) return null;
@@ -108,7 +108,7 @@ fn violationFor(
     }
 
     if (inList(&forbidden_files, resolved)) {
-        return "kv_offload leaves cannot import mlx.zig, metal.zig, runtime/server callers or the MLX-bound kv_disk layer";
+        return "kv_offload leaves cannot import tensor.zig, metal.zig, runtime/server callers or the GPU-bound kv_disk layer";
     }
     if (std.mem.startsWith(u8, resolved, "src/arch/") or std.mem.startsWith(u8, resolved, "src/tensor/")) {
         return "kv_offload leaves cannot import arch/* or tensor/* (arch seams depend on kv_offload, not the reverse)";

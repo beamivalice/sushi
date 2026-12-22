@@ -30,7 +30,7 @@ const recent_targs = kernel.recent_targs;
 // ── Tests ──
 
 const testing = std.testing;
-const mlx = @import("../mlx.zig");
+const mlx = @import("../tensor.zig");
 
 fn floats(vals: []const f32) !*Tensor {
     return core.fromHost(std.mem.sliceAsBytes(vals), .float32, &.{@intCast(vals.len)});

@@ -264,8 +264,8 @@ pub const Known = error{
     CoolerRequired,
     MetalError,
     PipelineError,
-    MlxError,
-    MlxFailure,
+    TensorError,
+    TensorFailure,
     HostArrayRefused,
     EmptyArray,
     ShapeRank,
@@ -940,9 +940,9 @@ test "err_name: toErrorSet and write/checkOut marshal caller-specific error sets
     try expectError(error.BetaTimeout, checkSet(LocalErr, "BetaTimeout"));
 }
 
-test "err_name: Known includes MlxFailure, HostArrayRefused, and TP/JACCL/RPC errors" {
+test "err_name: Known includes TensorFailure, HostArrayRefused, and TP/JACCL/RPC errors" {
     clearLast();
-    try std.testing.expectEqual(error.MlxFailure, toError("MlxFailure"));
+    try std.testing.expectEqual(error.TensorFailure, toError("TensorFailure"));
     try std.testing.expectEqual(error.HostArrayRefused, toError("HostArrayRefused"));
     try std.testing.expectEqual(error.JacclGatherAborted, toError("JacclGatherAborted"));
     try std.testing.expectEqual(error.JacclTcpBindFailed, toError("JacclTcpBindFailed"));

@@ -1,7 +1,7 @@
 //! Thin link root for `libsushi_engine.dylib` under `-Dunits=true`.
 //!
-//! Shares the exact same `host.o`, `cooler.o`, `exl3.o`, and selected guest arch `.o` units
-//! (`qwen4.o`, `dsv41.o`) with `sushi`, while exporting ONLY `_mlx_serve_engine_v1`
+//! Shares the exact same `host.o`, `cooler.o`, `trellis.o`, and selected guest arch `.o` units
+//! (`qwen4.o`, `dsv41.o`) with `sushi`, while exporting ONLY `_sushi_engine_v1`
 //! as the dylib's public ABI (all internal cross-unit and C/ObjC symbols have hidden visibility).
 pub const sushi_unit = .link;
 

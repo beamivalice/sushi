@@ -3,7 +3,7 @@
 //! Imports only shared `src/` modules — never any sibling `src/qwen4/*.zig`.
 
 const std = @import("std");
-const mlx = @import("../mlx.zig");
+const mlx = @import("../tensor.zig");
 const loop_ops = @import("../tensor/loop_ops.zig");
 const trunk_mod = @import("../trunk.zig");
 const trunk_stq = @import("../trunk_stq.zig");

@@ -4,7 +4,7 @@
 //! `prefix_cache*`, `arch/prefix.zig`, and `generate.zig` with zero upward imports.
 
 const std = @import("std");
-const mlx = @import("mlx.zig");
+const mlx = @import("tensor.zig");
 const trunk = @import("trunk.zig");
 const tape = @import("restore_tape.zig");
 const restore_dump = @import("restore_dump.zig");

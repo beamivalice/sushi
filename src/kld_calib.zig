@@ -5,7 +5,7 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const io_util = @import("io_util.zig");
-const mlx = @import("mlx.zig");
+const mlx = @import("tensor.zig");
 const fixture = @import("kld_fixture.zig");
 const util = @import("kld_capture_util.zig");
 const expectError = @import("test_expect.zig").expectError;
@@ -92,7 +92,7 @@ pub fn hostBytes(a: std.mem.Allocator, s: mlx.mlx_stream, x: mlx.mlx_array) ![]u
     try mlx.check(mlx.mlx_contiguous(&c, x, false, s));
     try mlx.check(mlx.mlx_array_eval(c));
     const n = mlx.mlx_array_size(c) * mlx.mlx_array_itemsize(c);
-    const data: [*]const u8 = @ptrCast(mlx.mlx_array_data_uint8(c) orelse return error.MlxArrayDataNull);
+    const data: [*]const u8 = @ptrCast(mlx.mlx_array_data_uint8(c) orelse return error.TensorArrayDataNull);
     return a.dupe(u8, data[0..n]);
 }
 

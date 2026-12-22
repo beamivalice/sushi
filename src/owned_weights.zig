@@ -2,7 +2,7 @@
 //! writes the bytes on the host into a `model.ownedRegion` and wraps it as an array (`model.wrapOwned`, no copy), so
 //! the weight memory is the engine's and a refused import is an error. The helpers name formats, never archs.
 const std = @import("std");
-const mlx = @import("mlx.zig");
+const mlx = @import("tensor.zig");
 const model = @import("model.zig");
 const model_weights = @import("model_weights.zig");
 const exl3 = @import("sushi_trellis");
@@ -576,7 +576,7 @@ test "owned weights: a stack whose wrap fails gives its region back once on the 
     const got = stack(&parts, .experts);
     mlx.fault.disarm();
     try testing.expect(mlx.fault.didFire());
-    try expectError(error.MlxError, got);
+    try expectError(error.TensorError, got);
     mlx.engine.close();
     try testing.expectEqual(owned0, model.shared().owned_bytes.load(.monotonic));
     try testing.expectEqual(regions0, model_weights.ownedRegionCount());
@@ -595,7 +595,7 @@ fn expectStackRefused(rng: *std.Random.DefaultPrng, kind: StackKind, axis: c_int
     defer _ = mlx.mlx_vector_array_free(vec);
     var want = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(want);
-    try expectError(error.MlxError, mlx.check(mlx.mlx_concatenate_axis(&want, vec, axis, cpu)));
+    try expectError(error.TensorError, mlx.check(mlx.mlx_concatenate_axis(&want, vec, axis, cpu)));
     var msg: [300]u8 = undefined;
     _ = mlx.takeError(&msg);
     try expectError(error.OwnedSourceLayout, stack(parts[0..shapes.len], kind));

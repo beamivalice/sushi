@@ -7,7 +7,7 @@
 //! process-wide bento shared cells (`metal_ctx`, `pool`, `stages`).
 pub const sushi_unit = .bento_codecs;
 
-const host = @import("mlx_host");
+const host = @import("tensor_host");
 const exports = @import("codecs/exports.zig");
 const metal_ctx = @import("core/metal_ctx.zig");
 const pool = @import("core/pool.zig");

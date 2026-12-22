@@ -1,6 +1,6 @@
 //! Unit and GPU parity tests for `src/exl3/expert_trellis_kernels.zig` and its Metal source leaves.
 const std = @import("std");
-const mlx = @import("mlx_host").mlx;
+const mlx = @import("tensor_host").tensor;
 const host_side = @import("host_side.zig");
 const side_cache = @import("side_cache.zig");
 const device = @import("sushi_device");

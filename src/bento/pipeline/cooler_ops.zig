@@ -5,13 +5,13 @@
 //! `libmlxc` runtime calls. Keeping the single engine import here
 //! allows `build.zig` / `enc-decouple` to swap the import to `host.tensor_api.engine` in 1 line.
 const std = @import("std");
-const host = @import("mlx_host");
+const host = @import("tensor_host");
 const metal_ctx = @import("../core/metal_ctx.zig");
 const metal_ops = @import("../codecs/call.zig").metal_ops;
 
-/// Sushi Cooler native tensor engine (`src/tensor/route.zig`) and C-ABI routed ops (`src/mlx.zig`).
-pub const mlx = host.mlx;
-pub const eng = host.mlx.engine;
+/// Sushi Cooler native tensor engine (`src/tensor/route.zig`) and C-ABI routed ops (`src/tensor.zig`).
+pub const mlx = host.tensor;
+pub const eng = host.tensor.engine;
 
 pub const Stream = @TypeOf(eng.stream());
 pub const Arr = mlx.mlx_array;

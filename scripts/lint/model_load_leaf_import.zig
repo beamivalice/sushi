@@ -37,7 +37,7 @@ const forbidden_files = [_][]const u8{
 };
 
 const settings_forbidden_gpu = [_][]const u8{
-    "src/mlx.zig",
+    "src/tensor.zig",
     "src/trunk.zig",
     "src/model_handle.zig",
     "src/gpu_mem.zig",

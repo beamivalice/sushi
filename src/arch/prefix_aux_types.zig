@@ -1,7 +1,7 @@
 //! Pure MLX-backed QSA head-mark types shared across `trunk.zig`, `arch/prefix.zig`,
 //! `arch/sched_types.zig`, and `qwen4_qsa_state.zig` without importing any `src/<arch>/`.
 const std = @import("std");
-const mlx = @import("../mlx.zig");
+const mlx = @import("../tensor.zig");
 const disk_format = @import("../disk_format.zig");
 const prefix_policy = @import("../prefix_policy.zig");
 const round_cost_mod = @import("../round_cost.zig");

@@ -1,5 +1,5 @@
 //! Qwen4's samples on the arena (D97 everywhere), backed by `sample_binding`.
-const mlx = @import("../mlx.zig");
+const mlx = @import("../tensor.zig");
 const plan_host = @import("../tensor/plan/plan_host.zig");
 const sample_arena = plan_host.sample_arena;
 const sample_binding = @import("../tensor/plan/sample_binding.zig");

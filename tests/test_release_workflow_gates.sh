@@ -100,7 +100,7 @@ check(any("-Dgit-sha=${{ github.sha }}" in str(s.get("run", ""))
 # The NAX static guard runs in the release pipeline itself: a cache-miss rebuild
 # on the release runner is the stage that ships in the tarball.
 nax_steps = [s for s in job["steps"]
-             if "test_mlx_staged_nax.sh" in str(s.get("run", ""))]
+             if "test_tensor_staged_nax.sh" in str(s.get("run", ""))]
 check(len(nax_steps) == 1, "NAX metallib static guard step present")
 check(nax_steps and "if" not in nax_steps[0],
       "NAX guard unconditional (runs on every event)")
@@ -278,7 +278,7 @@ check(re.search(r"zig build engine-dylib\b.*-Dno-metallib=true\b", build_run) is
 check('cp zig-out/engine/lib/libsushi_engine.dylib "$STAGING/lib/"' in package_run, "the engine dylib ships in lib/")
 check("libwebp" not in package_run and "libsharpyuv" not in package_run and "brew --prefix webp" not in package_run,
       "Package CLI binary stages zero libwebp/libsharpyuv dylibs and never runs brew --prefix webp")
-check("_mlx_serve_engine_v1" in package_run, "the packaged engine dylib is checked for its entry symbol")
+check("_sushi_engine_v1" in package_run, "the packaged engine dylib is checked for its entry symbol")
 check("lib/mlx/lib/" not in package_run and "mlx.metallib" not in package_run,
       "release.yml packages zero MLX dylibs or mlx.metallib into the CLI tarball")
 hygiene_run = str(steps.get("Verify staged dylib hygiene", {}).get("run", ""))

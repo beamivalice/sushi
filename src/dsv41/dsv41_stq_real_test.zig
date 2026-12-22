@@ -2,7 +2,7 @@
 //! `model-layer-LL.safetensors`): the trunk linears and two experts of every rate group of a converted layer, each scored
 //! against a dense f64 product of the host tile decode, the f32 truth. Skipped without the pack.
 const std = @import("std");
-const mlx = @import("../mlx.zig");
+const mlx = @import("../tensor.zig");
 const safetensors = @import("../safetensors.zig");
 const exl3 = @import("sushi_trellis");
 const format = exl3.format;

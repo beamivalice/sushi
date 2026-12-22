@@ -3,7 +3,7 @@
 
 const std = @import("std");
 const testing = std.testing;
-const mlx = @import("mlx.zig");
+const mlx = @import("tensor.zig");
 const arch_handle = @import("arch/handle.zig");
 const load_streaming = @import("model_load/streaming.zig");
 const streaming_budget = @import("billing/budget.zig");

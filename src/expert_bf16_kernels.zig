@@ -1,6 +1,6 @@
 const std = @import("std");
 const msl = @import("kernels/msl/expert_bf16.zig");
-const mlx = @import("mlx.zig");
+const mlx = @import("tensor.zig");
 const log = @import("log.zig");
 const expectError = @import("test_expect.zig").expectError;
 

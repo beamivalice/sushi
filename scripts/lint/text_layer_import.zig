@@ -73,7 +73,7 @@ const layers = [_]Layer{
 };
 
 const forbidden_exact = [_][]const u8{
-    "src/mlx.zig",
+    "src/tensor.zig",
     "src/metal.zig",
     "src/trunk.zig",
     "src/model.zig",
@@ -95,7 +95,7 @@ const forbidden_exact = [_][]const u8{
 };
 
 const forbidden_prefixes = [_][]const u8{
-    "src/mlx_",
+    "src/tensor_",
     "src/metal_",
     "src/tensor/",
     "src/trellis/",

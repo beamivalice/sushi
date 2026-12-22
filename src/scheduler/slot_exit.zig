@@ -13,7 +13,7 @@
 //! `../server.zig`, `../slot_outcome.zig`, or architecture modules.
 const std = @import("std");
 const arch_handle = @import("../arch/handle.zig");
-const mlx = @import("../mlx.zig");
+const mlx = @import("../tensor.zig");
 const prefix_ops = @import("prefix_ops.zig");
 const sched_policy = @import("../sched_policy.zig");
 const slot_mod = @import("slot.zig");

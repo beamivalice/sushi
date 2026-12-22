@@ -2,7 +2,7 @@
 
 const std = @import("std");
 const metal = @import("../metal.zig");
-const mlx = @import("../mlx.zig");
+const mlx = @import("../tensor.zig");
 const fill_marks = @import("../fill_marks.zig");
 const plan = @import("plan/plan_api.zig");
 const matmul = @import("matmul.zig");

@@ -140,7 +140,7 @@ pub fn scopeKey(config: *const ModelConfig) [16]u8 {
 // ── Tests ──
 
 const testing = std.testing;
-const mlx = @import("../mlx.zig");
+const mlx = @import("../tensor.zig");
 const dsv41_model = @import("dsv41_model.zig");
 const dsv41_mla = @import("dsv41_mla.zig");
 const dsv41_warm = @import("dsv41_warm.zig");

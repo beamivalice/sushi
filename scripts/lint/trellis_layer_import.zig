@@ -2,7 +2,7 @@
 //! `src/tensor/metallib_trellis*.zig` (no upward, lateral, host/MLX-in-leaf, `expert_trellis.zig`-in-leaf,
 //! or concrete-architecture `@import`s, directly or inside functions/tests):
 //!
-//!   Trellis pure Metal codegen/source leaves (zero `mlx_host`, zero `expert_trellis.zig`, zero policy/dispatch):
+//!   Trellis pure Metal codegen/source leaves (zero `tensor_host`, zero `expert_trellis.zig`, zero policy/dispatch):
 //!     Tier 0: `src/trellis/kernels_source_f16.zig`   -> `std` / `builtin` only
 //!     Tier 1: `src/trellis/kernels_source_i8.zig`    -> Tier 0 (disjoint from `kernels_source_fused.zig`)
 //!             `src/trellis/kernels_source_fused.zig` -> Tier 0 (disjoint from `kernels_source_i8.zig`)
@@ -177,20 +177,20 @@ fn violationFor(arena: std.mem.Allocator, role: Role, dir: []const u8, target: [
     switch (role) {
         .source_f16 => {
             if (is_zig or !contains(&std_only_modules, target)) {
-                return "Trellis Tier-0 leaf must stay pure std-only (zero .zig, mlx_host, expert_trellis, or arch imports)";
+                return "Trellis Tier-0 leaf must stay pure std-only (zero .zig, tensor_host, expert_trellis, or arch imports)";
             }
             return null;
         },
         .device_leaf => {
             if (is_zig or !contains(&device_leaf_modules, target)) {
-                return "device.zig leaf must stay pure std/builtin/root-only (zero .zig, mlx_host, expert_trellis, or arch imports)";
+                return "device.zig leaf must stay pure std/builtin/root-only (zero .zig, tensor_host, expert_trellis, or arch imports)";
             }
             return null;
         },
         .source_i8, .source_fused => {
             if (!is_zig) {
                 if (!contains(&std_only_modules, target)) {
-                    return "Trellis Metal source leaf must stay pure (no mlx_host or external module imports)";
+                    return "Trellis Metal source leaf must stay pure (no tensor_host or external module imports)";
                 }
                 return null;
             }
@@ -202,7 +202,7 @@ fn violationFor(arena: std.mem.Allocator, role: Role, dir: []const u8, target: [
         .rg_kernels => {
             if (!is_zig) {
                 if (!contains(&std_only_modules, target)) {
-                    return "rate_groups_kernels.zig must stay pure (no mlx_host or external module imports)";
+                    return "rate_groups_kernels.zig must stay pure (no tensor_host or external module imports)";
                 }
                 return null;
             }
@@ -214,7 +214,7 @@ fn violationFor(arena: std.mem.Allocator, role: Role, dir: []const u8, target: [
         .project_rows_source => {
             if (!is_zig) {
                 if (!contains(&std_only_modules, target)) {
-                    return "project_rows_source.zig must stay pure (no mlx_host or external module imports)";
+                    return "project_rows_source.zig must stay pure (no tensor_host or external module imports)";
                 }
                 return null;
             }

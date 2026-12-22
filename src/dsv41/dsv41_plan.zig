@@ -4,8 +4,8 @@
 //! through `core.beginNarrow` / `core.beginWide`.
 const std = @import("std");
 const shared_cell = @import("../shared_cell.zig");
-const mlx = @import("../mlx.zig");
-const mlx_pages = @import("../mlx_pages.zig");
+const mlx = @import("../tensor.zig");
+const mlx_pages = @import("../tensor_pages.zig");
 const core = @import("../tensor/core.zig");
 const loop_ops = @import("../tensor/loop_ops.zig");
 const plan = @import("../tensor/plan/plan_api.zig");

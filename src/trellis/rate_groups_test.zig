@@ -1,6 +1,6 @@
 //! Unit and GPU parity tests for `src/exl3/rate_groups.zig` and `src/exl3/rate_groups_kernels.zig`.
 const std = @import("std");
-const mlx = @import("mlx_host").mlx;
+const mlx = @import("tensor_host").tensor;
 const host_side = @import("host_side.zig");
 const side_cache = @import("side_cache.zig");
 const exl3 = @import("expert_trellis.zig");

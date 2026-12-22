@@ -1,7 +1,7 @@
 //! Reads the safetensors shards of a checkpoint directory by name, keeping only the tensors a predicate selects. A tensor
 //! over `model.import_min_bytes` is imported without a copy, so its bytes stay outside MLX's allocator.
 const std = @import("std");
-const mlx = @import("mlx.zig");
+const mlx = @import("tensor.zig");
 const model = @import("model.zig");
 const model_weights = @import("model_weights.zig");
 const expert_io = @import("expert_io.zig");

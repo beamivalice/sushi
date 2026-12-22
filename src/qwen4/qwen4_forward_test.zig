@@ -5,7 +5,7 @@ const testing = std.testing;
 const sushi_trellis = @import("sushi_trellis");
 const expert_trellis = sushi_trellis.format;
 const expert_trellis_kernels = sushi_trellis.kernels;
-const mlx = @import("../mlx.zig");
+const mlx = @import("../tensor.zig");
 const kv_quant = @import("../kv_quant.zig");
 const trunk_mod = @import("../trunk.zig");
 const layer_weights = @import("../layer_weights.zig");
@@ -2597,7 +2597,7 @@ test "streamed rollback owns HC handle after injected MLX failure" {
     const result = Rollback.run(&h, &saved);
     const fired = mlx.fault.didFire();
     mlx.fault.disarm();
-    try expectError(error.MlxError, result);
+    try expectError(error.TensorError, result);
     try testing.expect(fired);
     try testing.expectEqual(saved_ctx, h.ctx);
     try testing.expect(saved.ctx == null);
@@ -4357,7 +4357,7 @@ fn checkProjectedSlots(indexed: bool) !void {
         };
         xfm.spec_capture_ssm = false;
         xfm.fwd_gen = 0x1234;
-        try expectError(error.MlxError, qwen4_attn.qwen4AttnProjectedSubBatched(
+        try expectError(error.TensorError, qwen4_attn.qwen4AttnProjectedSubBatched(
             xfm,
             &ctxs_b,
             &inputs,
@@ -4481,7 +4481,7 @@ test "packed prefill: three MTP prompts match solo chunk and tail captures and f
                 defer wide.end();
                 for (rows[0..n_slots]) |*row| {
                     const all = &row.spans[1].all;
-                    const copy = try @import("../mlx_util.zig").materializedOwnedCopy(x.s, all.*);
+                    const copy = try @import("../tensor_util.zig").materializedOwnedCopy(x.s, all.*);
                     _ = mlx.mlx_array_free(all.*);
                     all.* = copy;
                 }

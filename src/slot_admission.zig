@@ -2468,7 +2468,7 @@ test "R5B-01: memoryAdmitCount and admitWithinCaps do not let a blocked model st
 test "admitPending: frees deferred_evicts before memoryAdmitFilter so evicted GPU buffers do not stall admission" {
     const a = testing.allocator;
     const io = testing.io;
-    const mlx = @import("mlx.zig");
+    const mlx = @import("tensor.zig");
     const gpu_mem = @import("gpu_mem.zig");
     const kv_disk_cache = @import("kv_disk_cache.zig");
     const prefix_cache = @import("prefix_cache.zig");
@@ -2565,7 +2565,7 @@ test "admitPending: frees deferred_evicts before memoryAdmitFilter so evicted GP
 test "admitPending: syncs static_bill parked ledger after flushDeferredEvicts" {
     const a = testing.allocator;
     const io = testing.io;
-    const mlx = @import("mlx.zig");
+    const mlx = @import("tensor.zig");
     const kv_disk_cache = @import("kv_disk_cache.zig");
     const prefix_cache = @import("prefix_cache.zig");
     const ledger_mod = @import("billing/ledger.zig");

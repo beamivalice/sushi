@@ -11,8 +11,8 @@
 //!   BF16 multi-vector expert GEMV (`step5_expert_mv`), slot-order FP32 accumulate -> BF16, FP32 combine with `share_expert`.
 const std = @import("std");
 const api = @import("../tensor/api.zig");
-const mlx_pages = @import("../mlx_pages.zig");
-const Ops = @import("../mlx_ops.zig").Ops;
+const mlx_pages = @import("../tensor_pages.zig");
+const Ops = @import("../tensor_ops.zig").Ops;
 const exl3 = @import("sushi_trellis");
 const step5_config = @import("step5_config.zig");
 const step5_norm = @import("step5_norm.zig");

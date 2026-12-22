@@ -6,7 +6,7 @@
 //! `shared.read_bandwidth` and `shared.gemm_peak` measure the box's own ceilings: the GPU's sustained streaming read and
 //! MLX's dense matmul at representative prefill shapes.
 const std = @import("std");
-const mlx = @import("mlx.zig");
+const mlx = @import("tensor.zig");
 const io_util = @import("io_util.zig");
 const report = @import("ubench_report.zig");
 const api = @import("sushi_trellis");

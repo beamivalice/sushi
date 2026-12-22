@@ -34,7 +34,7 @@
 | `zig build test-host` | The MLX-free tier (`src/tests_host_text.zig`, `src/tests_host_bills.zig`, `src/tests_host_core.zig`, `test-host-encoder`, plus each arch's `host_tests`). No GPU lock; safe beside a live server. |
 | `zig build test-build` / `test-plan` | Compile the test binaries without running them / write `zig-out/test-plan.json`. |
 | `zig build test-litegpu` | Zero-MLX pure-Metal shader tests. `-Dlite-arch=all\|shared\|dsv41\|qwen4`, `-Dlite-filter=<substr>`. |
-| `zig build test-encoder-nomlx` / `build-encoder-nomlx` | Zero-MLX encoder tests with no libmlxc link (run / compile only). |
+| `zig build test-host-encoder` | Zero-MLX CPU-only encoder tests (`test-host` subset). |
 | `zig build lint` | The `scripts/lint/` rules over `src/` (allowlist: `tests/guards/lint.allow`, one reason per entry). |
 | `zig build arch-slice -Dslice-arch=<arch>` | Compile one arch folder alone against the host stub; nothing links or runs. |
 | `zig build ubench` | Build `zig-out/bin/sushi-ubench` (microbenches; no test step builds them). |
@@ -107,7 +107,7 @@ CPU/GPU, no server), `live:<profile>` (attaches to a shared boot), `own <pack> Ã
 | `tests/test_build_cache_env.sh` | herm | A change to a fixture or engine env reruns the tests, never replays a cached pass. |
 | `tests/test_build_test_filter.sh` | herm | `-Dtest-filter=` with an apostrophe configures; the pure filter helper picks the right binaries. |
 | `tests/test_build_test_step.sh` | herm | `-Dtest-step=` runs one step and compiles only its binary; `-Dmodel=` makes the folder step + shared; an unknown name fails. |
-| `tests/test_mlx_staged_nax.sh` | herm | Static guard: zero MLX/libc++ linkage, `minos >= 26.2`, `sushi.metallib` contains `*_nax` kernels, no MLX submodules tracked. |
+| `tests/test_tensor_staged_nax.sh` | herm | Static guard: zero MLX/libc++ linkage, `minos >= 26.2`, `sushi.metallib` contains `*_nax` kernels, no MLX submodules tracked. |
 | `tests/test_brewfile_covers_build_tools.sh` | herm | The Brewfile lists every Homebrew formula the build needs. |
 | `tests/test_arch_drop.sh` | herm | Delete `src/<arch>/` + its registry line: the rest builds and passes the host tier. Run only when an arch joins or leaves (`--since <ref>`). |
 | `tests/test_arch_drop_self.sh` | herm | `test_arch_drop.sh` itself, on toy archs with a stand-in zig. |

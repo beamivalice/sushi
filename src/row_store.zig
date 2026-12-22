@@ -4,8 +4,8 @@
 //! into a buffer a `div`th larger. A pending read of the rows holds the buffer, so the write past it goes to a copy and
 //! never reaches what the read sees (docs/engine-own-forward.md#crossing-between-the-two).
 const std = @import("std");
-const mlx = @import("mlx.zig");
-const mlx_pages = @import("mlx_pages.zig");
+const mlx = @import("tensor.zig");
+const mlx_pages = @import("tensor_pages.zig");
 const expectError = @import("test_expect.zig").expectError;
 
 const A = mlx.mlx_array;
@@ -387,7 +387,7 @@ test "row store: a grow that fails at any part's MLX call leaves every part and 
         const fired = mlx.fault.didFire();
         mlx.fault.disarm();
         try std.testing.expect(fired);
-        try expectError(error.MlxError, res);
+        try expectError(error.TensorError, res);
 
         try std.testing.expectEqual(@as(usize, 64), st.cap);
         try std.testing.expectEqual(@as(usize, 64), st.used);
@@ -423,7 +423,7 @@ test "row store: a grow that fails at any part's MLX call leaves every part and 
         const fired = mlx.fault.didFire();
         mlx.fault.disarm();
         try std.testing.expect(fired);
-        try expectError(error.MlxError, res);
+        try expectError(error.TensorError, res);
 
         try std.testing.expectEqual(@as(usize, 128), st.cap);
         try std.testing.expectEqual(@as(usize, 10), st.used);

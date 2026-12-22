@@ -3,8 +3,8 @@
 //! stage windows), stored as an `SSMCheckpoint` whose layers are the model's slots, so the cache's
 //! checkpoint list, thinning, merge and byte bill serve it unchanged.
 const std = @import("std");
-const mlx = @import("../mlx.zig");
-const mlx_pages = @import("../mlx_pages.zig");
+const mlx = @import("../tensor.zig");
+const mlx_pages = @import("../tensor_pages.zig");
 const transformer = @import("../trunk.zig");
 const model = @import("dsv41_model.zig");
 const dsv41_snapshot = @import("dsv41_snapshot.zig");

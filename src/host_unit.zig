@@ -3,7 +3,7 @@
 //! and `bento.o`.
 //!
 //! Owns all process-wide `Shared` / `SharedThreadLocal` cells (`!@hasDecl(root, "sushi_unit")`),
-//! exports `sushi_host_main` (for `src/exe.zig`) and `mlx_serve_engine_v1` (for `src/engine_dylib_root.zig`),
+//! exports `sushi_host_main` (for `src/exe.zig`) and `sushi_engine_v1` (for `src/engine_dylib_root.zig`),
 //! and imports ZERO `src/<arch>/`, ZERO `src/arch/registry.zig`, ZERO `engine_digest`, and ZERO `-Darchs`
 //! so `sushi` and `libsushi_engine.dylib` share the exact same `host.o`.
 const std = @import("std");
@@ -16,8 +16,8 @@ const model_registry_mod = @import("model_registry.zig");
 const tokenizer_mod = @import("text/tokenizer.zig");
 const decode_constraints = @import("text/decode_constraints.zig");
 
-// What `sushi_trellis` reads from its `mlx_host` root, matching `main.zig`.
-pub const mlx = main_mod.mlx;
+// What `sushi_trellis` reads from its `tensor_host` root, matching `main.zig`.
+pub const tensor = main_mod.tensor;
 pub const io_util = main_mod.io_util;
 pub const log = main_mod.log;
 pub const unit_split = @import("unit_split.zig");

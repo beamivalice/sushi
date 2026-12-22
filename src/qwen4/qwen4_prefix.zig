@@ -1,7 +1,7 @@
 //! Flash-Next prefix-cache parts: the QSA-history section of an SSD record, the GDN/QSA accelerators on an SSM
 //! entry, and the adoption of a committed MTP head. Reached through `arch/prefix.zig`.
 const std = @import("std");
-const mlx = @import("../mlx.zig");
+const mlx = @import("../tensor.zig");
 const restore_dump = @import("../restore_dump.zig");
 const trunk_mod = @import("../trunk.zig");
 const qwen4_mtp = @import("qwen4_mtp.zig");

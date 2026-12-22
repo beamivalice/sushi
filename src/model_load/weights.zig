@@ -2,7 +2,7 @@
 //! primitives shared by serving, offline single-prompt, KLD scoring, and Cooler contract tests.
 const std = @import("std");
 const settings = @import("settings.zig");
-const mlx = @import("../mlx.zig");
+const mlx = @import("../tensor.zig");
 const trunk = @import("../trunk.zig");
 const model_mod = @import("../model.zig");
 const model_weights = @import("../model_weights.zig");
@@ -67,7 +67,7 @@ pub fn initTrunk(io: std.Io, allocator: std.mem.Allocator, config: *ModelConfig,
 }
 
 /// An MLX error the load raised and nothing handled is said once and cleared, so it cannot become the first request's
-/// `MlxFailure`. A step whose result matters returns `error.MlxError` through `mlx.check` and stops the load; what is
+/// `TensorFailure`. A step whose result matters returns `error.TensorError` through `mlx.check` and stops the load; what is
 /// latched here came from a call nobody checked, after the weights bound and the warmups ran.
 pub fn settleLoadLatch(had_error: bool) void {
     if (had_error) return; // raised before the load began: it belongs to someone else

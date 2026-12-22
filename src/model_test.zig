@@ -2,7 +2,7 @@
 
 const std = @import("std");
 const test_note = @import("test_note.zig");
-const mlx = @import("mlx.zig");
+const mlx = @import("tensor.zig");
 const safetensors = @import("safetensors.zig");
 const model_discovery = @import("model_discovery.zig");
 const expert_quant = @import("expert_quant.zig");

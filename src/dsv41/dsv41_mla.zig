@@ -5,7 +5,7 @@
 //! never imports peer `dsv41_moe.zig`, `dsv41_model.zig`, Tier-3 orchestrators, or upper modules.
 const std = @import("std");
 const shared_cell = @import("../shared_cell.zig");
-const mlx = @import("../mlx.zig");
+const mlx = @import("../tensor.zig");
 const cfg_mod = @import("dsv41_config.zig");
 const sc_mod = @import("dsv41_scope.zig");
 const qat_mod = @import("dsv41_qat.zig");

@@ -5,7 +5,7 @@
 //! Monolithic (`-Dunits=false`) and test builds wire `qwen4_exports.zig` directly via
 //! `src/bento/root.zig`.
 const std = @import("std");
-const host = @import("mlx_host");
+const host = @import("tensor_host");
 const calib = @import("../core/calib.zig");
 const source = @import("../core/source.zig");
 const sink_mod = @import("../core/sink.zig");

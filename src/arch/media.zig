@@ -1,7 +1,7 @@
 //! Media of the loaded arch: its vision tower, its image processor and the prompt rows an image or a video holds.
 //! Type-erased `Tower` handle dispatched via `arch/vtable.zig` (zero `registry.zig`).
 const std = @import("std");
-const mlx = @import("../mlx.zig");
+const mlx = @import("../tensor.zig");
 const chat = @import("../chat.zig");
 const model = @import("../model.zig");
 const model_parse = @import("../model_parse.zig");

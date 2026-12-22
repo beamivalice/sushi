@@ -3,7 +3,7 @@
 //! Disjoint from `qwen4_attn.zig` and `qwen4_mtp.zig`.
 
 const sushi_trellis = @import("sushi_trellis");
-const mlx = @import("../mlx.zig");
+const mlx = @import("../tensor.zig");
 const loop_ops = @import("../tensor/loop_ops.zig");
 const trunk_mod = @import("../trunk.zig");
 const qwen4_common = @import("qwen4_common.zig");

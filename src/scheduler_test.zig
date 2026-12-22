@@ -6,8 +6,8 @@ const test_note = @import("test_note.zig");
 const testTrunk = @import("test_support.zig").testTrunk;
 const arch_handle = @import("arch/handle.zig");
 const sched_policy = @import("sched_policy.zig");
-const mlx = @import("mlx.zig");
-const mlx_pages = @import("mlx_pages.zig");
+const mlx = @import("tensor.zig");
+const mlx_pages = @import("tensor_pages.zig");
 const trunk = @import("trunk.zig");
 const tokenizer_mod = @import("text/tokenizer.zig");
 const generate_mod = @import("generate.zig");
@@ -2156,7 +2156,7 @@ test "an error whose name cannot be copied still ends the consumer and leaves sc
     slot.out_buf = .empty;
     slot.out_idx = 0;
     try sch.decoding.append(testing.allocator, &slot);
-    slot.markError("MlxFailure");
+    slot.markError("TensorFailure");
     try testing.expect(slot.waitNextTimeout(0).? == .err);
     try testing.expect(slot.waitNext() == .err);
     cullDecoding(&sch);
@@ -4318,11 +4318,11 @@ test "hosted finishSlot preserves MLX error latch for sibling slots and cleanupS
     s_race.request_id = 3;
     s_race.state = .decoding;
     s_race.cancelled.store(true, .release);
-    s_race.deferFinish("stop", "MlxError");
+    s_race.deferFinish("stop", "TensorError");
     try testing.expect(s_race.error_code == null);
 
     cleanupSlot(&sch, &s_race);
-    try testing.expectEqualStrings("MlxError", s_race.error_code.?);
+    try testing.expectEqualStrings("TensorError", s_race.error_code.?);
     try testing.expect(!s_race.hasDeferredFinish());
     try testing.expect(!s_race.prefix_committed);
     try testing.expect(!s_race.finished);
@@ -5659,11 +5659,11 @@ test "slot_exit: postPrefillTerminalWith, deferred_finish_error cleanup, and can
         .cache = .{ .entries = &.{}, .step = 0, .allocator = testing.allocator, .config = .dense },
         .cancelled = .init(true),
         .deferred_finish_reason = "stop",
-        .deferred_finish_error = "MlxError",
+        .deferred_finish_error = "TensorError",
     };
     const erv = err_race.view();
     slot_exit.cleanupSlot(sch.host(), &erv);
-    try testing.expectEqualStrings("MlxError", err_race.error_code.?);
+    try testing.expectEqualStrings("TensorError", err_race.error_code.?);
     try testing.expect(!err_race.prefix_committed);
     try testing.expect(err_race.state_released);
     try testing.expectEqual(@as(usize, 1), SlotExitOpsState.commits);

@@ -3,8 +3,8 @@
 //! Never imports `qwen4_forward.zig`.
 
 const std = @import("std");
-const mlx = @import("../mlx.zig");
-const mlx_pages = @import("../mlx_pages.zig");
+const mlx = @import("../tensor.zig");
+const mlx_pages = @import("../tensor_pages.zig");
 const trunk_mod = @import("../trunk.zig");
 const trunk_ops = @import("../trunk_ops.zig");
 const layer_weights = @import("../layer_weights.zig");

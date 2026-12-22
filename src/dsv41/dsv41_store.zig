@@ -3,8 +3,8 @@
 //! point slot ownership live in one place.
 const std = @import("std");
 const shared_cell = @import("../shared_cell.zig");
-const mlx = @import("../mlx.zig");
-const mlx_pages = @import("../mlx_pages.zig");
+const mlx = @import("../tensor.zig");
+const mlx_pages = @import("../tensor_pages.zig");
 const plan_api = @import("../tensor/plan/plan_api.zig");
 const plan_host = @import("../tensor/plan/plan_host.zig");
 const fixed_ring = plan_host.fixed_ring;

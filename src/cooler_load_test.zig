@@ -3,7 +3,7 @@
 
 const std = @import("std");
 const testing = std.testing;
-const mlx = @import("mlx.zig");
+const mlx = @import("tensor.zig");
 const model_mod = @import("model.zig");
 const model_parse = @import("model_parse.zig");
 const registry = @import("arch/registry.zig");

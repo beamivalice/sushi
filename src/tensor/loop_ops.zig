@@ -16,7 +16,7 @@
 
 const std = @import("std");
 const msl = @import("../kernels/msl/loop_ops.zig");
-const mlx = @import("../mlx.zig");
+const mlx = @import("../tensor.zig");
 const metal_def = @import("../metal_def.zig");
 const core = @import("core.zig");
 

@@ -2,7 +2,7 @@
 //! cross-thread `err_name.last_tls` preservation, and `ArchVTable` error-path cleanup.
 const std = @import("std");
 const err_name = @import("err_name.zig");
-const mlx = @import("mlx.zig");
+const mlx = @import("tensor.zig");
 const tp = @import("tp.zig");
 const model_registry = @import("model_registry.zig");
 const control_plane = @import("scheduler/control_plane.zig");
@@ -66,9 +66,9 @@ test "tp: firstLostError never falls through to foreign @errorFromInt and preser
 
 test "mlx.settledErrorName, LoadReport.setFailed, and LoadAttempt.Outcome.errorName preserve unmapped cross-unit error names" {
     err_name.clearLast();
-    const mlx_err = err_name.toError("MlxFailure");
-    try std.testing.expectEqual(error.MlxFailure, mlx_err);
-    try std.testing.expectEqualStrings("MlxFailure", mlx.settledErrorName(mlx_err));
+    const mlx_err = err_name.toError("TensorFailure");
+    try std.testing.expectEqual(error.TensorFailure, mlx_err);
+    try std.testing.expectEqualStrings("TensorFailure", mlx.settledErrorName(mlx_err));
 
     err_name.clearLast();
     const custom_err = err_name.toError("CustomArchLoadError");
@@ -469,13 +469,13 @@ test "mlx.routed_ops and shared tensor/types ABI match across mlx, storage, api,
         if (api.Arr != tensor_types.Array) @compileError("api.Arr != tensor/types.Array");
         if (api.Stream != tensor_types.Stream) @compileError("api.Stream != tensor/types.Stream");
         if (api.Dtype != tensor_types.Dtype) @compileError("api.Dtype != tensor/types.Dtype");
-        if (metallib_host.mlx.mlx_dtype != tensor_types.Dtype) @compileError("metallib_trellis_host.mlx_dtype != tensor/types.Dtype");
-        if (metallib_host.mlx.mlx_array != tensor_types.Array) @compileError("metallib_trellis_host.mlx_array != tensor/types.Array");
-        if (metallib_host.mlx.mlx_stream != tensor_types.Stream) @compileError("metallib_trellis_host.mlx_stream != tensor/types.Stream");
-        if (metallib_host.mlx.mlx_vector_array != tensor_types.ArrayVec) @compileError("metallib_trellis_host.mlx_vector_array != tensor/types.ArrayVec");
-        if (metallib_host.mlx.mlx_vector_string != tensor_types.StringVec) @compileError("metallib_trellis_host.mlx_vector_string != tensor/types.StringVec");
-        if (metallib_host.mlx.mlx_fast_metal_kernel != tensor_types.MetalKernel) @compileError("metallib_trellis_host.mlx_fast_metal_kernel != tensor/types.MetalKernel");
-        if (metallib_host.mlx.mlx_fast_metal_kernel_config != tensor_types.MetalKernelConfig) @compileError("metallib_trellis_host.mlx_fast_metal_kernel_config != tensor/types.MetalKernelConfig");
-        if (@typeInfo(metallib_host.mlx.mlx_dtype).@"enum".tag_type != c_int) @compileError("metallib_trellis_host.mlx_dtype backing int != c_int");
+        if (metallib_host.tensor.mlx_dtype != tensor_types.Dtype) @compileError("metallib_trellis_host.mlx_dtype != tensor/types.Dtype");
+        if (metallib_host.tensor.mlx_array != tensor_types.Array) @compileError("metallib_trellis_host.mlx_array != tensor/types.Array");
+        if (metallib_host.tensor.mlx_stream != tensor_types.Stream) @compileError("metallib_trellis_host.mlx_stream != tensor/types.Stream");
+        if (metallib_host.tensor.mlx_vector_array != tensor_types.ArrayVec) @compileError("metallib_trellis_host.mlx_vector_array != tensor/types.ArrayVec");
+        if (metallib_host.tensor.mlx_vector_string != tensor_types.StringVec) @compileError("metallib_trellis_host.mlx_vector_string != tensor/types.StringVec");
+        if (metallib_host.tensor.mlx_fast_metal_kernel != tensor_types.MetalKernel) @compileError("metallib_trellis_host.mlx_fast_metal_kernel != tensor/types.MetalKernel");
+        if (metallib_host.tensor.mlx_fast_metal_kernel_config != tensor_types.MetalKernelConfig) @compileError("metallib_trellis_host.mlx_fast_metal_kernel_config != tensor/types.MetalKernelConfig");
+        if (@typeInfo(metallib_host.tensor.mlx_dtype).@"enum".tag_type != c_int) @compileError("metallib_trellis_host.mlx_dtype backing int != c_int");
     }
 }

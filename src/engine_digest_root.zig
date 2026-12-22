@@ -11,7 +11,7 @@ pub fn exportRoot(comptime Owner: type, comptime git_sha: []const u8) void {
     }
 }
 
-/// Unconditionally exports the C-ABI provider symbols (for `mlx_host` roots compiled as
+/// Unconditionally exports the C-ABI provider symbols (for `tensor_host` roots compiled as
 /// dedicated non-root modules such as `tests_bento_host.zig` and `tests_trellis_host.zig`).
 pub fn exportAlways(comptime git_sha: []const u8) void {
     comptime abi.exportProvider(ed, git_sha);

@@ -1,7 +1,7 @@
 //! The shared-expert fold (`moe_shared_fold.zig`) at Flash-Next's geometry: its test layers, and the bit-exactness of
 //! the fold against the separate chain.
 const std = @import("std");
-const mlx = @import("../mlx.zig");
+const mlx = @import("../tensor.zig");
 const api = @import("sushi_trellis");
 const trunk_mod = @import("../trunk.zig");
 const trunk_stq = @import("../trunk_stq.zig");
@@ -9,7 +9,7 @@ const Arr = mlx.mlx_array;
 
 const folded = @import("../moe_shared_fold.zig").folded;
 
-pub const Ops = @import("../mlx_ops.zig").Ops;
+pub const Ops = @import("../tensor_ops.zig").Ops;
 pub const test_dec: api.format.Decode = .{ .codebook = .mcg, .window = .w15 };
 pub const hidden: usize = 2560;
 pub const inter: usize = 640;

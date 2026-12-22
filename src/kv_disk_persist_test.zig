@@ -2,7 +2,7 @@
 
 const std = @import("std");
 const testing = std.testing;
-const mlx = @import("mlx.zig");
+const mlx = @import("tensor.zig");
 const kv_quant = @import("kv_quant.zig");
 const trunk = @import("trunk.zig");
 const prefix_policy = @import("prefix_policy.zig");
@@ -1345,7 +1345,7 @@ test "DiskTier: a swallowed commit failure drops the latch it raised and keeps a
     // Arm a LATCHING fault at the N-th checked op after this line; the commit
     // must reach it (fired) and its errdefer must clear the latched message.
     mlx.armLatchingFaultForTest(3);
-    try expectError(error.MlxError, tier.appendCommit(cache.entries, cache.step, cache.config, &tokens, false, &cps, s));
+    try expectError(error.TensorError, tier.appendCommit(cache.entries, cache.step, cache.config, &tokens, false, &cps, s));
     const fired_own = mlx.latchingFaultFiredForTest();
     const pending_own = mlx.errorPending();
     mlx.armLatchingFaultForTest(0);

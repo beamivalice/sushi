@@ -15,7 +15,7 @@
 
 const std = @import("std");
 const shared_cell = @import("shared_cell.zig");
-const mlx = @import("mlx.zig");
+const mlx = @import("tensor.zig");
 const trunk_mod = @import("trunk.zig");
 const model_mod = @import("model.zig");
 const kv_disk_cache = @import("kv_disk_cache.zig");

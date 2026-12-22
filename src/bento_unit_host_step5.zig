@@ -1,9 +1,9 @@
-//! Minimal scoped `mlx_host` root for `bento_step5.o` (`src/bento/arch_step5_unit.zig`).
+//! Minimal scoped `tensor_host` root for `bento_step5.o` (`src/bento/arch_step5_unit.zig`).
 //!
 //! Exposes core host leaves + `tokenizer` + Step-5 config/census metadata.
 //! Imports ZERO `qwen4/*`, ZERO `dsv41/*`, ZERO `mistral5/*`, ZERO `kld`,
 //! ZERO `imatrix`, ZERO `trunk`, and ZERO `model*`.
-pub const mlx = @import("mlx.zig");
+pub const tensor = @import("tensor.zig");
 pub const metal = @import("metal.zig");
 pub const timeline = @import("timeline_trace.zig");
 pub const log = @import("log.zig");

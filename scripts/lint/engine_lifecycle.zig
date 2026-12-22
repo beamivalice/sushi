@@ -9,7 +9,7 @@ const rule = @import("rule.zig");
 pub const name = "engine-lifecycle";
 pub const reason = "a load's engine hold, weight wrap or seal moved outside the shared Cooler seam";
 
-const allowed = [_][]const u8{ "src/arch/cooler.zig", "src/arch/handle.zig", "src/mlx.zig" };
+const allowed = [_][]const u8{ "src/arch/cooler.zig", "src/arch/handle.zig", "src/tensor.zig" };
 const steps = [_][]const u8{ "enable", "hold", "own_weights", "unsealed", "seal" };
 
 pub fn check(arena: std.mem.Allocator, tree: *const Ast, report: rule.Report) !void {

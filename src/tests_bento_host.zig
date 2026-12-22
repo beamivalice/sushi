@@ -1,6 +1,6 @@
-//! `mlx_host` root for `test-encoder`: exposes the host modules `sushi_bento` reads without
+//! `tensor_host` root for `test-encoder`: exposes the host modules `sushi_bento` reads without
 //! importing any other domain's test files.
-pub const mlx = @import("mlx.zig");
+pub const tensor = @import("tensor.zig");
 pub const metal = @import("metal.zig");
 pub const timeline = @import("timeline_trace.zig");
 pub const log = @import("log.zig");

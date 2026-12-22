@@ -1,5 +1,5 @@
 const std = @import("std");
-const timeline = @import("mlx_host").timeline;
+const timeline = @import("tensor_host").timeline;
 const metal_ctx = @import("../core/metal_ctx.zig");
 const metal = metal_ctx.metal;
 const format = @import("sushi_trellis").format;
@@ -925,7 +925,7 @@ pub fn pairUseSphere(n: u32) bool {
 
 pub fn defaultOn(raw: ?[*:0]const u8) bool {
     const value = raw orelse return true;
-    return @import("mlx_host").io_util.diagEnvValueOn(value) and !std.ascii.eqlIgnoreCase(std.mem.span(value), "false");
+    return @import("tensor_host").io_util.diagEnvValueOn(value) and !std.ascii.eqlIgnoreCase(std.mem.span(value), "false");
 }
 
 fn pairUseIndirectFb() bool {

@@ -14,7 +14,7 @@
 //!    No leaf (Ranks 0..6) may `@import` `src/billing/root.zig`, `src/billing/static_bill.zig`,
 //!    `src/bills.zig`, `src/static_bill.zig`, `src/model_load.zig`, `src/model_load/*`,
 //!    `src/scheduler.zig`, `src/server.zig`, `src/memory_bill.zig`,
-//!    `src/mlx.zig`, `src/expert_stream.zig`, `src/expert_stream/*`, or any concrete architecture
+//!    `src/tensor.zig`, `src/expert_stream.zig`, `src/expert_stream/*`, or any concrete architecture
 //!    folder (`src/<arch>/...`).
 //!
 //! 2. Zero forwarder shims in `src/billing/root.zig`: top-level `pub const` re-exports and single-call
@@ -69,7 +69,7 @@ const forbidden_upward = [_][]const u8{
     "src/server.zig",
     "src/static_bill.zig",
     "src/memory_bill.zig",
-    "src/mlx.zig",
+    "src/tensor.zig",
     "src/expert_stream.zig",
 };
 

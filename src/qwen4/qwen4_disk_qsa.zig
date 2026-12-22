@@ -5,7 +5,7 @@ const write_stats = @import("../disk_write_stats.zig");
 const log = @import("../log.zig");
 const std = @import("std");
 const test_note = @import("../test_note.zig");
-const mlx = @import("../mlx.zig");
+const mlx = @import("../tensor.zig");
 const kv_quant = @import("../kv_quant.zig");
 const trunk_mod = @import("../trunk.zig");
 const qwen4_qsa_state = @import("qwen4_qsa_state.zig");
@@ -1627,7 +1627,7 @@ test "DiskTier: a raise anywhere in appendCommit frees its owned results exactly
             _ = try r;
             break;
         }
-        try expectError(error.MlxError, r);
+        try expectError(error.TensorError, r);
         tier.invalidateAll();
     }
     try testing.expect(k > 1);

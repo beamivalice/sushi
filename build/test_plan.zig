@@ -131,7 +131,7 @@ pub const host_buckets = [_]HostBucket{
     .{ .name = "test-host-core", .root = "src/tests_host_core.zig", .needs_version = true, .needs_webui = true, .compile_gib = 5 },
 };
 
-const cooler_load_fault_mlx_tests = [_]TestRef{
+const cooler_load_fault_tensor_tests = [_]TestRef{
     .{ .file = "cooler_load_fault_test", .name = "cooler contract: a Cooler load failed at the first checked MLX call" },
 };
 
@@ -150,8 +150,8 @@ pub const test_domains = [_]TestDomain{
         .steps = &.{
             .{ .name = "cooler-pool", .files = &.{"cooler_pool_test"}, .weight = 34 },
             .{ .name = "cooler-manifest", .files = &.{"cooler_manifest_test"}, .holds_cut = false, .run_gib = 4, .weight = 25 },
-            .{ .name = "cooler-load-fault-mlx", .group = "cooler-load-fault", .files = &.{"cooler_load_fault_test"}, .tests = &cooler_load_fault_mlx_tests, .holds_cut = false, .run_gib = 5, .weight = 40 },
-            .{ .name = "cooler-load-fault-pool", .group = "cooler-load-fault", .files = &.{"cooler_load_fault_test"}, .exclude_tests = &cooler_load_fault_mlx_tests, .holds_cut = false, .run_gib = 5, .weight = 34 },
+            .{ .name = "cooler-load-fault-tensor", .group = "cooler-load-fault", .files = &.{"cooler_load_fault_test"}, .tests = &cooler_load_fault_tensor_tests, .holds_cut = false, .run_gib = 5, .weight = 40 },
+            .{ .name = "cooler-load-fault-pool", .group = "cooler-load-fault", .files = &.{"cooler_load_fault_test"}, .exclude_tests = &cooler_load_fault_tensor_tests, .holds_cut = false, .run_gib = 5, .weight = 34 },
             .{ .name = "cooler-load", .files = &.{ "cooler_contract_test", "cooler_load_test" }, .holds_cut = false, .run_gib = 4, .weight = 18 },
             .{ .name = "cooler-prefill-bill", .files = &.{"cooler_prefill_bill_test"}, .holds_cut = false, .run_gib = 2, .lane = .gpu, .weight = 2 },
         },

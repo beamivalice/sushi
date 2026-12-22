@@ -6,7 +6,7 @@ const std = @import("std");
 const qwen4_mod = @import("qwen4_exp.zig");
 const expert_plan = @import("../expert_plan.zig");
 const expert_stream_mod = @import("../expert_stream.zig");
-const mlx = @import("../mlx.zig");
+const mlx = @import("../tensor.zig");
 const mrope = @import("../mrope.zig");
 const kv_quant = @import("../kv_quant.zig");
 const qwen4_forward = @import("qwen4_forward.zig");
@@ -2791,7 +2791,7 @@ test "deferred PLE at N rows: a failed row abandons every row's claim and leaves
     mlx.fault.disarm();
     qwen4_common.verify_fault_after_ple_row = null;
     try testing.expect(mlx.fault.didFire());
-    try expectError(error.MlxError, r);
+    try expectError(error.TensorError, r);
 
     for (ctxs, 0..) |c, row| {
         errdefer std.debug.print("[mtp failure state] row={d} before={d} after={d}\n", .{ row, offsets_before[row], c.moe_seq_offset.* });
@@ -3464,7 +3464,7 @@ test "qwen4 plan: non-NAX without MTP routes multi-row forwards (2..9) to wide a
                 _ = mlx.mlx_array_free(lg);
                 return error.TestExpectedError;
             } else |err| {
-                try testing.expect(err == error.WideFull or err == error.MlxError);
+                try testing.expect(err == error.WideFull or err == error.TensorError);
                 try testing.expect(core.refused_wide != null and core.refused_wide.?.narrow);
                 try testing.expect(core.refused_wide.?.asked > core.refused_wide.?.room);
                 var said: [512]u8 = undefined;

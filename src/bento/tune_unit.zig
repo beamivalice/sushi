@@ -6,7 +6,7 @@
 pub const sushi_unit = .bento_tune;
 
 const std = @import("std");
-const host = @import("mlx_host");
+const host = @import("tensor_host");
 const types = @import("tune/tune_types.zig");
 const trainer = @import("tune/tune_trainer.zig");
 

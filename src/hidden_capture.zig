@@ -18,7 +18,7 @@
 
 const std = @import("std");
 const io_util = @import("io_util.zig");
-const mlx = @import("mlx.zig");
+const mlx = @import("tensor.zig");
 const log = @import("log.zig");
 const expectError = @import("test_expect.zig").expectError;
 

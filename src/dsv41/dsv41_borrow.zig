@@ -5,7 +5,7 @@
 //! admission bills: a request's state, a decode forward's cap and the part of a prefill's the pools cannot cover.
 const std = @import("std");
 const arch_config = @import("../arch/config.zig");
-const mlx = @import("../mlx.zig");
+const mlx = @import("../tensor.zig");
 const log = @import("../log.zig");
 const status = @import("../status.zig");
 const expert_io = @import("../expert_io.zig");

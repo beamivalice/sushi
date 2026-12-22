@@ -2,9 +2,9 @@
 //! pack's own geometry), the shared decode, grouped-decode, rate-group, MoE-layer, prefill-GEMM and trunk benches, and
 //! `shared.routed_t1`. Each rung gives the time per call on a chain of dependent calls or a batch of independent ones.
 const std = @import("std");
-const mlx = @import("mlx_host").mlx;
-const report = @import("mlx_host").report;
-const io_util = @import("mlx_host").io_util;
+const mlx = @import("tensor_host").tensor;
+const report = @import("tensor_host").report;
+const io_util = @import("tensor_host").io_util;
 const root = @import("sushi_trellis");
 const exl3 = root.format;
 const kernels = root.kernels;

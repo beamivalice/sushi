@@ -1,5 +1,5 @@
 const std = @import("std");
-const timeline = @import("mlx_host").timeline;
+const timeline = @import("tensor_host").timeline;
 const api = @import("sushi_trellis");
 const format = api.format;
 const convert = @import("../pipeline/convert.zig");

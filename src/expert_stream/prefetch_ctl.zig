@@ -6,7 +6,7 @@
 //! `log`, `expert_quant`, `prefetch_plan`). Never imports `expert_stream.zig`,
 //! runtime/server callers, or architecture modules.
 const std = @import("std");
-const mlx = @import("../mlx.zig");
+const mlx = @import("../tensor.zig");
 const log = @import("../log.zig");
 const quant = @import("../expert_quant.zig");
 const prefetch_plan = @import("../prefetch_plan.zig");

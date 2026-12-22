@@ -1,5 +1,5 @@
 const std = @import("std");
-const io_util = @import("mlx_host").io_util;
+const io_util = @import("tensor_host").io_util;
 const source = @import("../core/source.zig");
 const pack = @import("../core/pack.zig");
 const shard = @import("../core/shard.zig");

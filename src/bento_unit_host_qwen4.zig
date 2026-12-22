@@ -1,9 +1,9 @@
-//! Minimal scoped `mlx_host` root for `bento_qwen4.o` (`src/bento/arch_qwen4_unit.zig`).
+//! Minimal scoped `tensor_host` root for `bento_qwen4.o` (`src/bento/arch_qwen4_unit.zig`).
 //!
 //! Exposes core host leaves + Qwen4 capture/loop-fold dependencies (`tokenizer`, `kld`,
 //! `imatrix`, `model_handle`, `model_parse`, `trunk`, `qwen4_loop`).
 //! Imports ZERO `dsv41/*`, ZERO `step5/*`, and ZERO `mistral5/*`.
-pub const mlx = @import("mlx.zig");
+pub const tensor = @import("tensor.zig");
 pub const metal = @import("metal.zig");
 pub const timeline = @import("timeline_trace.zig");
 pub const log = @import("log.zig");

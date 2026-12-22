@@ -1,7 +1,7 @@
 #!/bin/bash
 # sushi-test: tier=hermetic
 . "$(dirname "$0")/private_cache.sh"
-# test_mlx_staged_nax.sh — static guard for Sushi Cooler's NAX-enabled metallib and zero-MLX linkage.
+# test_tensor_staged_nax.sh — static guard for Sushi Cooler's NAX-enabled metallib and zero-MLX linkage.
 #
 # Verifies, without running any GPU code:
 #   1. if zig-out/bin/sushi is built: it links ZERO libmlx, libmlxc, or libc++
@@ -9,7 +9,7 @@
 #   3. zig-out/lib/sushi.metallib exists and contains *_nax kernels
 #   4. no lib/mlx-src, lib/mlxc-src, or scripts/build-mlx.sh remain tracked in git
 #
-# Usage: ./tests/test_mlx_staged_nax.sh
+# Usage: ./tests/test_tensor_staged_nax.sh
 
 set -u
 cd "$(dirname "$0")/.." || exit 1

@@ -14,7 +14,7 @@ pub const name = "errdefer-handover";
 pub const reason = "an errdefer still armed after its handle went to an owner frees the owner's handle, which the owner frees again";
 
 /// The calls that free the one MLX array or engine tensor they are given (`core.double_releases` counts the second).
-const frees = [_][]const u8{ "mlx_array_free", "release" };
+const frees = [_][]const u8{ "mlx_array_free", "array_free", "release" };
 
 /// The handle `errdefer [_ =] a.free(name);` at `start` frees, or null for any other errdefer.
 fn freedAt(tree: *const Ast, start: u32) ?u32 {

@@ -2,8 +2,8 @@
 
 const std = @import("std");
 const testing = std.testing;
-const mlx = @import("mlx.zig");
-const mlx_pages = @import("mlx_pages.zig");
+const mlx = @import("tensor.zig");
+const mlx_pages = @import("tensor_pages.zig");
 const trunk_mod = @import("trunk.zig");
 const trunk_helpers_test = @import("trunk_helpers_test.zig");
 const model_mod = @import("model.zig");
@@ -2206,8 +2206,8 @@ test "prefix_cache_index: restoreSpecSnap resets target cache when clamp fails a
         try mlx.check(mlx.mlx_array_eval(kz));
         try mlx.check(mlx.mlx_array_eval(vz));
     }
-    src.entries[0].keys = @import("mlx_pages.zig").InPlace.adopt(kz, .ring);
-    src.entries[0].values = @import("mlx_pages.zig").InPlace.adopt(vz, .ring);
+    src.entries[0].keys = @import("tensor_pages.zig").InPlace.adopt(kz, .ring);
+    src.entries[0].values = @import("tensor_pages.zig").InPlace.adopt(vz, .ring);
     src.step = 40;
 
     var snap: pc.SpecSnap = .{ .snapshot = try src.snapshot(), .base_pos = 0 };

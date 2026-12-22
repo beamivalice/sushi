@@ -3,12 +3,12 @@ const trellis_call = @import("call.zig");
 const bn128 = @import("moe_i8_bn128.zig");
 const bm32 = @import("moe_i8_bm32.zig");
 const bn64 = @import("moe_i8_bn64.zig");
-const mlx = @import("mlx_host").mlx;
+const mlx = @import("tensor_host").tensor;
 const host_side = @import("host_side.zig");
 const device = @import("sushi_device");
 const policy = @import("policy.zig");
-const log = @import("mlx_host").log;
-const io_util = @import("mlx_host").io_util;
+const log = @import("tensor_host").log;
+const io_util = @import("tensor_host").io_util;
 const exl3 = @import("expert_trellis.zig");
 const codebook_tables = @import("codebook_tables.zig");
 const kernel_src = @import("kernel_source.zig");
@@ -274,7 +274,7 @@ pub fn dumpUnionHist(slots_u: mlx.mlx_array, S: usize, K: usize) !void {
     if (!unionHistOn()) return;
     if (S < 2 or K == 0) return;
     // The caller swallows this error, so the latch this eval may raise is ours
-    // to drop: left standing it becomes the next decode tick's `MlxFailure`.
+    // to drop: left standing it becomes the next decode tick's `TensorFailure`.
     const had_error = mlx.errorPending();
     mlx.check(mlx.mlx_array_eval(slots_u)) catch |e| {
         mlx.dropLatchedErrorUnless(had_error);
@@ -1950,7 +1950,7 @@ fn gemmSortedInto(
     if (gemmNaxOn() and @rem(out_dim, 128) == 0 and mlx.mlx_array_dtype(x) == .float16) {
         // The fallback below answers a NAX build or dispatch that failed, so the
         // failure's latch is ours to drop: left standing it becomes the next
-        // decode tick's `MlxFailure`.
+        // decode tick's `TensorFailure`.
         const had_error = mlx.errorPending();
         if (getGemmNaxKernelFor(dec, order, s)) |nk| {
             const grid_yx = gemmGridYx(in_dim, out_dim, tab.nwin, win) and !nax_reference_override;

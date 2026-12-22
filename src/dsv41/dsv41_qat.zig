@@ -3,7 +3,7 @@
 //! and rotary tables (`precompute_freqs_cis`) with the rotation itself.
 const std = @import("std");
 const arch_msl = @import("msl.zig");
-const mlx = @import("../mlx.zig");
+const mlx = @import("../tensor.zig");
 const metal_def = @import("../metal_def.zig");
 const sc_mod = @import("dsv41_scope.zig");
 const A = sc_mod.A;

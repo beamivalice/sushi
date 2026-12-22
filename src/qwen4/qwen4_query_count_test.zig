@@ -1,7 +1,7 @@
 //! The shape, size and dtype queries (`mlx.query_count`, each an FFI call) of a Flash-Next decode tick on a pack: the
 //! forward of one token after a prompt, counted on the pack's own layers.
 const std = @import("std");
-const mlx = @import("../mlx.zig");
+const mlx = @import("../tensor.zig");
 const model_parse = @import("../model_parse.zig");
 const model_weights = @import("../model_weights.zig");
 const trunk_mod = @import("../trunk.zig");

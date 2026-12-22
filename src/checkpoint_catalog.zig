@@ -8,7 +8,7 @@
 
 const std = @import("std");
 const shared_cell = @import("shared_cell.zig");
-const mlx = @import("mlx.zig");
+const mlx = @import("tensor.zig");
 const safetensors = @import("safetensors.zig");
 const io_util = @import("io_util.zig");
 const load_clock = @import("load_clock.zig");

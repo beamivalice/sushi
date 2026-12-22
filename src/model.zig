@@ -1,6 +1,6 @@
 const std = @import("std");
 const shared_cell = @import("shared_cell.zig");
-const mlx = @import("mlx.zig");
+const mlx = @import("tensor.zig");
 const log = @import("log.zig");
 const expert_quant = @import("expert_quant.zig");
 const pack_revision_mod = @import("pack_stamp.zig");

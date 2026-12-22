@@ -153,7 +153,7 @@ def _allow_cooler(path):
     if path in (
         "src/metal.zig",
         "src/timeline_trace.zig",
-        "src/mlx.zig",
+        "src/tensor.zig",
         "src/cooler_unit.zig",
         "src/cooler_call.zig",
         "src/kv_offload/types.zig",
@@ -176,7 +176,7 @@ def _allow_trellis(path):
     if path in (
         "src/metal.zig",
         "src/timeline_trace.zig",
-        "src/mlx.zig",
+        "src/tensor.zig",
         "src/cooler_call.zig",
         "src/trellis_unit_host.zig",
         "src/kv_offload/types.zig",
@@ -480,7 +480,7 @@ UNITS = {
     "gen-metallib": {
         "root": "src/metallib_gen_main.zig",
         "allow": _allow_gen_metallib,
-        "mlx_host": "src/metallib_trellis_host.zig",
+        "tensor_host": "src/metallib_trellis_host.zig",
         "max_files": 100,
         "target_note": "<= 100 files (pure MSL + trellis codegen)",
     },
@@ -492,73 +492,73 @@ UNITS = {
     "trellis": {
         "root": "src/trellis/unit.zig",
         "allow": _allow_trellis,
-        "mlx_host": "src/trellis_unit_host.zig",
+        "tensor_host": "src/trellis_unit_host.zig",
         "target_note": "trellis/ + cooler ABI (Wave 2B)",
     },
     "qwen4": {
         "root": "src/qwen4/unit.zig",
         "allow": _make_arch_allow("qwen4"),
-        "mlx_host": "src/trellis_unit_host.zig",
+        "tensor_host": "src/trellis_unit_host.zig",
         "target_note": "isolated arch unit (Wave 2C)",
     },
     "dsv41": {
         "root": "src/dsv41/unit.zig",
         "allow": _make_arch_allow("dsv41"),
-        "mlx_host": "src/trellis_unit_host.zig",
+        "tensor_host": "src/trellis_unit_host.zig",
         "target_note": "isolated arch unit (Wave 2C)",
     },
     "step5": {
         "root": "src/step5/unit.zig",
         "allow": _make_arch_allow("step5"),
-        "mlx_host": "src/trellis_unit_host.zig",
+        "tensor_host": "src/trellis_unit_host.zig",
         "target_note": "isolated arch unit (Wave 2C)",
     },
     "mistral5": {
         "root": "src/mistral5/unit.zig",
         "allow": _make_arch_allow("mistral5"),
-        "mlx_host": "src/trellis_unit_host.zig",
+        "tensor_host": "src/trellis_unit_host.zig",
         "target_note": "isolated arch unit (Wave 2C)",
     },
     "bento": {
         "root": "src/bento/unit.zig",
         "allow": _allow_bento,
-        "mlx_host": "src/bento_unit_host_cli.zig",
+        "tensor_host": "src/bento_unit_host_cli.zig",
         "target_note": "isolated bento conversion/pack unit",
     },
     "bento_tune": {
         "root": "src/bento/tune_unit.zig",
         "allow": _allow_bento_tune,
-        "mlx_host": "src/bento_unit_host_tune.zig",
+        "tensor_host": "src/bento_unit_host_tune.zig",
         "target_note": "isolated bento tune/trainer unit",
     },
     "bento_codecs": {
         "root": "src/bento/codecs_unit.zig",
         "allow": _allow_bento_codecs,
-        "mlx_host": "src/bento_unit_host_core.zig",
+        "tensor_host": "src/bento_unit_host_core.zig",
         "target_note": "isolated bento GPU/quant codecs unit",
     },
     "bento_qwen4": {
         "root": "src/bento/arch_qwen4_unit.zig",
         "allow": _make_bento_arch_allow("qwen4"),
-        "mlx_host": "src/bento_unit_host_qwen4.zig",
+        "tensor_host": "src/bento_unit_host_qwen4.zig",
         "target_note": "isolated bento Qwen4 converter unit",
     },
     "bento_dsv41": {
         "root": "src/bento/arch_dsv41_unit.zig",
         "allow": _make_bento_arch_allow("dsv41"),
-        "mlx_host": "src/bento_unit_host_dsv41.zig",
+        "tensor_host": "src/bento_unit_host_dsv41.zig",
         "target_note": "isolated bento DeepSeek-V4.1 converter unit",
     },
     "bento_step5": {
         "root": "src/bento/arch_step5_unit.zig",
         "allow": _make_bento_arch_allow("step5"),
-        "mlx_host": "src/bento_unit_host_step5.zig",
+        "tensor_host": "src/bento_unit_host_step5.zig",
         "target_note": "isolated bento Step-5 converter unit",
     },
     "bento_mistral5": {
         "root": "src/bento/arch_mistral5_unit.zig",
         "allow": _make_bento_arch_allow("mistral5"),
-        "mlx_host": "src/bento_unit_host_mistral5.zig",
+        "tensor_host": "src/bento_unit_host_mistral5.zig",
         "target_note": "isolated bento Mistral-5 converter unit",
     },
     "engram": {
@@ -660,16 +660,16 @@ def _raw_file_imports(path):
     return specs
 
 
-def file_imports(path, mlx_host=None):
+def file_imports(path, tensor_host=None):
     edges = []
     for spec, line in _raw_file_imports(path):
         if spec.endswith(".zig"):
             target = os.path.normpath(os.path.join(os.path.dirname(path), spec))
             if target.startswith("src/") and os.path.exists(target):
                 edges.append((target, line))
-        elif spec == "mlx_host" and mlx_host is not None:
-            if os.path.exists(mlx_host):
-                edges.append((mlx_host, line))
+        elif spec == "tensor_host" and tensor_host is not None:
+            if os.path.exists(tensor_host):
+                edges.append((tensor_host, line))
         elif spec in NAMED_MODULES:
             target = NAMED_MODULES[spec]
             if os.path.exists(target):
@@ -740,7 +740,7 @@ def analyze_unit(name):
     cfg = UNITS[name]
     root = cfg["root"]
     allow = cfg["allow"]
-    mlx_host = cfg.get("mlx_host")
+    tensor_host = cfg.get("tensor_host")
     if not os.path.exists(root):
         return {
             "name": name,
@@ -759,7 +759,7 @@ def analyze_unit(name):
     while stack:
         p = stack.pop()
         targets = []
-        for t, _line in file_imports(p, mlx_host=mlx_host):
+        for t, _line in file_imports(p, tensor_host=tensor_host):
             targets.append(t)
             if t not in full_seen:
                 full_seen.add(t)
@@ -775,7 +775,7 @@ def analyze_unit(name):
     stack = [root]
     while stack:
         p = stack.pop()
-        for t, line in file_imports(p, mlx_host=mlx_host):
+        for t, line in file_imports(p, tensor_host=tensor_host):
             if not allow(t):
                 leaks.append((p, line, t))
                 continue

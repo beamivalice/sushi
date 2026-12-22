@@ -146,7 +146,7 @@ test "stock metallib: metallibPath resolves sushi.metallib and never mlx.metalli
 }
 
 test "stock metallib: every kernel src/tensor can construct across all GPU classes exists in sushi.metallib" {
-    try @import("../mlx.zig").requireGpu();
+    try @import("../tensor.zig").requireGpu();
     const dev = try metal.device();
     const l = try stock.lib(dev);
     const names = try l.functionNames(testing.allocator);
@@ -441,7 +441,7 @@ test "stock metallib: every kernel src/tensor can construct across all GPU class
 }
 
 test "stock metallib: all 57 admitted scalar rates and 21 PAIR1 rates resolve to precompiled FC_NHW functions" {
-    try @import("../mlx.zig").requireGpu();
+    try @import("../tensor.zig").requireGpu();
     const dev = try metal.device();
     const l = try stock.lib(dev);
     const names = try l.functionNames(testing.allocator);
@@ -744,7 +744,7 @@ test "stock metallib: all 57 admitted scalar rates and 21 PAIR1 rates resolve to
 }
 
 test "stock metallib: precompiled FC_NHW readers match host bit-for-bit across scalar and PAIR1 leaf arms" {
-    try @import("../mlx.zig").requireGpu();
+    try @import("../tensor.zig").requireGpu();
     const kernel_mod = @import("kernel.zig");
     const trellis_mod = @import("sushi_trellis");
     const format = trellis_mod.format;
@@ -965,7 +965,7 @@ test "stock metallib: precompiled FC_NHW readers match host bit-for-bit across s
 }
 
 test "stock metallib: shared SIMD FC specs resolve valid parameters, reject OOB, and hold PSO occupancy" {
-    try @import("../mlx.zig").requireGpu();
+    try @import("../tensor.zig").requireGpu();
     const dev = try metal.device();
     const l = try stock.lib(dev);
     const catalog = @import("../metallib_catalog.zig");
@@ -1411,7 +1411,7 @@ test "stock metallib: shared SIMD FC specs resolve valid parameters, reject OOB,
 }
 
 test "stock metallib: fused EXL3 FC resolution, slot disjointness, PSO headroom, and GPU bit-exact decode" {
-    try @import("../mlx.zig").requireGpu();
+    try @import("../tensor.zig").requireGpu();
     const dev = try metal.device();
     const l = try stock.lib(dev);
     const names = try l.functionNames(testing.allocator);
@@ -3131,7 +3131,7 @@ test "stock metallib: fused EXL3 FC resolution, slot disjointness, PSO headroom,
 }
 
 test "stock metallib: EXL3 OTPT function-constant folding, bounds, and PSO headroom" {
-    try @import("../mlx.zig").requireGpu();
+    try @import("../tensor.zig").requireGpu();
     const dev = try metal.device();
     const l = try stock.lib(dev);
     const catalog = @import("../metallib_catalog.zig");
@@ -3288,7 +3288,7 @@ test "stock metallib: EXL3 OTPT function-constant folding, bounds, and PSO headr
 }
 
 test "stock metallib: folded ops_all FC resolution, key disjointness, PSO occupancy, GPU parity, and archive.bin round-trip" {
-    try @import("../mlx.zig").requireGpu();
+    try @import("../tensor.zig").requireGpu();
     const spec = @import("metallib_spec.zig");
     const chains = @import("chains.zig");
     const cache = @import("pipeline_cache.zig");
@@ -3879,7 +3879,7 @@ test "stock metallib: folded ops_all FC resolution, key disjointness, PSO occupa
 }
 
 test "stock metallib: EXL3 tg_caps, rg_mid FC defaults, idxSlot int32, and shared fc_filter boundary checks" {
-    try @import("../mlx.zig").requireGpu();
+    try @import("../tensor.zig").requireGpu();
     const dev = try metal.device();
     const l = try stock.lib(dev);
     const catalog = @import("../metallib_catalog.zig");
@@ -4773,7 +4773,7 @@ test "stock metallib: EXL3 tg_caps, rg_mid FC defaults, idxSlot int32, and share
 }
 
 test "stock metallib: affine FC PSO occupancy across all 1296 specializations and archive.bin round-trip" {
-    try @import("../mlx.zig").requireGpu();
+    try @import("../tensor.zig").requireGpu();
     const cache = @import("pipeline_cache.zig");
     const quantized = @import("quantized.zig");
     const dev = try metal.device();
@@ -5214,7 +5214,7 @@ test "stock installPreloadedInto does not release borrowed stock pipeline or bum
 }
 
 test "stock metallib: sushi_rg_fold pair_split, pair_prepared, and down_prepared resolve, specialize, and guard caps" {
-    try @import("../mlx.zig").requireGpu();
+    try @import("../tensor.zig").requireGpu();
     const dev = try metal.device();
     const l = try stock.lib(dev);
     const names = try l.functionNames(testing.allocator);
@@ -5771,7 +5771,7 @@ test "attention planOf and canServe cover (192, 192) GQA=16 and (96, 96) on NAX 
 }
 
 test "stock SDPA (192, 192) GQA=16 decode (1-pass, 2-pass, wide GQA) and causal prefill match f64 truth on NAX and SIMD" {
-    const mlx = @import("../mlx.zig");
+    const mlx = @import("../tensor.zig");
     try mlx.requireGpu();
     const a = std.testing.allocator;
 
@@ -5801,7 +5801,7 @@ test "stock SDPA (192, 192) GQA=16 decode (1-pass, 2-pass, wide GQA) and causal 
 }
 
 test "stock SDPA (96, 96) non-causal ViT prefill matches f64 truth on NAX and SIMD" {
-    const mlx = @import("../mlx.zig");
+    const mlx = @import("../tensor.zig");
     try mlx.requireGpu();
     const a = std.testing.allocator;
 
@@ -5867,8 +5867,8 @@ fn loopQuantizeHost(buf: []f32, dt: core.Dtype) void {
     }
 }
 
-fn loopMakeTensor(s: @import("../mlx.zig").mlx_stream, data: []const f32, shape: []const c_int, dt: core.Dtype) !@import("../mlx.zig").mlx_array {
-    const mlx = @import("../mlx.zig");
+fn loopMakeTensor(s: @import("../tensor.zig").mlx_stream, data: []const f32, shape: []const c_int, dt: core.Dtype) !@import("../tensor.zig").mlx_array {
+    const mlx = @import("../tensor.zig");
     const host = mlx.engine.enter(s);
     defer host.end();
     const f = try mlx.newData(data.ptr, shape, .float32);
@@ -5880,8 +5880,8 @@ fn loopMakeTensor(s: @import("../mlx.zig").mlx_stream, data: []const f32, shape:
     return out;
 }
 
-fn loopReadBytes(alloc: std.mem.Allocator, x: @import("../mlx.zig").mlx_array) ![]u8 {
-    const mlx = @import("../mlx.zig");
+fn loopReadBytes(alloc: std.mem.Allocator, x: @import("../tensor.zig").mlx_array) ![]u8 {
+    const mlx = @import("../tensor.zig");
     try mlx.check(mlx.mlx_array_eval(x));
     const t = try core.take(x);
     defer core.release(t);
@@ -5913,8 +5913,8 @@ fn loopBytesToF32(alloc: std.mem.Allocator, raw: []const u8, dt: core.Dtype) ![]
     }
 }
 
-fn loopSliceRow(s: @import("../mlx.zig").mlx_stream, x: @import("../mlx.zig").mlx_array, axis: usize, r: usize) !@import("../mlx.zig").mlx_array {
-    const mlx = @import("../mlx.zig");
+fn loopSliceRow(s: @import("../tensor.zig").mlx_stream, x: @import("../tensor.zig").mlx_array, axis: usize, r: usize) !@import("../tensor.zig").mlx_array {
+    const mlx = @import("../tensor.zig");
     const sh = mlx.getShape(x);
     var start: [8]c_int = @splat(0);
     var stop: [8]c_int = undefined;
@@ -6055,7 +6055,7 @@ fn loopRefCdHidden(
 }
 
 test "stock loop_ops warmLoopPipelines(bf16): warms f32-input split-K loraDownStream with 0 late pipelines" {
-    const mlx = @import("../mlx.zig");
+    const mlx = @import("../tensor.zig");
     try mlx.requireGpu();
 
     const was_enabled = mlx.engine.enabled;
@@ -6103,7 +6103,7 @@ test "stock loop_ops warmLoopPipelines(bf16): warms f32-input split-K loraDownSt
 }
 
 test "stock loop_ops entryApply: f64 parity, zero-gate bit-exactness, joined M=1..32 bitwise parity, and norm/s_hat modes" {
-    const mlx = @import("../mlx.zig");
+    const mlx = @import("../tensor.zig");
     try mlx.requireGpu();
     const alloc = testing.allocator;
 
@@ -6316,7 +6316,7 @@ test "stock loop_ops entryApply: f64 parity, zero-gate bit-exactness, joined M=1
 }
 
 test "stock loop_ops crossMix: f64 parity across 2D/3D grouped weights, coeff shapes, identity bit-exactness, and joined M=1..32 parity" {
-    const mlx = @import("../mlx.zig");
+    const mlx = @import("../tensor.zig");
     try mlx.requireGpu();
     const alloc = testing.allocator;
 
@@ -6515,7 +6515,7 @@ test "stock loop_ops crossMix: f64 parity across 2D/3D grouped weights, coeff sh
 }
 
 test "stock loop_ops loopCdHidden: f64 parity, mixed thinking_mask bit-exactness, per_stream vs global RMS, and wide M>32" {
-    const mlx = @import("../mlx.zig");
+    const mlx = @import("../tensor.zig");
     try mlx.requireGpu();
     const alloc = testing.allocator;
 
@@ -6614,7 +6614,7 @@ test "stock loop_ops loopCdHidden: f64 parity, mixed thinking_mask bit-exactness
 }
 
 test "stock loop_ops Into: entryUpMixInto, entryApplyInto, loopCdHiddenInto, loopCdHiddenModeInto match returning APIs bit-for-bit with 0 late PSOs" {
-    const mlx = @import("../mlx.zig");
+    const mlx = @import("../tensor.zig");
     try mlx.requireGpu();
     const alloc = testing.allocator;
 
@@ -6782,7 +6782,7 @@ test "stock loop_ops Into: entryUpMixInto, entryApplyInto, loopCdHiddenInto, loo
 }
 
 test "stock loop_ops loraAdd: trainer vs sushi rounding, 2D and grouped 3D, pre-folded bf16, zero-B bit-exactness, and joined M=1..32 parity" {
-    const mlx = @import("../mlx.zig");
+    const mlx = @import("../tensor.zig");
     try mlx.requireGpu();
     const alloc = testing.allocator;
 
@@ -7247,7 +7247,7 @@ test "stock loop_ops loraAdd: trainer vs sushi rounding, 2D and grouped 3D, pre-
 }
 
 test "stock loop_ops warmLoopPipelines: zero late pipelines after seal, mlx_at_rest, zero leaks, and bounds errors" {
-    const mlx = @import("../mlx.zig");
+    const mlx = @import("../tensor.zig");
     try mlx.requireGpu();
 
     const was_enabled = mlx.engine.enabled;
@@ -7517,8 +7517,8 @@ test "stock loop_ops warmLoopPipelines: zero late pipelines after seal, mlx_at_r
     try expectError(error.TensorShape, loop_ops.loraAddExpand(s, t2x8, t2x8, .{ .a_t = t2x8_f32, .b = t2x8_f32 }, .{ .x = bad_ex_x, .post = bad_post, .comb = bad_comb }));
 }
 
-fn loopRefClampedSwiglu(s: @import("../mlx.zig").mlx_stream, gate: @import("../mlx.zig").mlx_array, up: @import("../mlx.zig").mlx_array, limit: f32, out_dt: @import("../mlx.zig").mlx_dtype) !@import("../mlx.zig").mlx_array {
-    const mlx = @import("../mlx.zig");
+fn loopRefClampedSwiglu(s: @import("../tensor.zig").mlx_stream, gate: @import("../tensor.zig").mlx_array, up: @import("../tensor.zig").mlx_array, limit: f32, out_dt: @import("../tensor.zig").mlx_dtype) !@import("../tensor.zig").mlx_array {
+    const mlx = @import("../tensor.zig");
     var gf = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(gf);
     try mlx.check(mlx.mlx_astype(&gf, gate, .float32, s));
@@ -7562,7 +7562,7 @@ fn loopRefClampedSwiglu(s: @import("../mlx.zig").mlx_stream, gate: @import("../m
 }
 
 test "stock loop_ops loraUpPairSwiglu: bit-exact parity vs 2x loraUpAdd + clampedSwiglu, stacked zero-slice, trainer/sushi, and joined M=1..40" {
-    const mlx = @import("../mlx.zig");
+    const mlx = @import("../tensor.zig");
     try mlx.requireGpu();
     const alloc = testing.allocator;
 
@@ -7681,7 +7681,7 @@ test "stock loop_ops loraUpPairSwiglu: bit-exact parity vs 2x loraUpAdd + clampe
 }
 
 test "stock loop_ops loraUpAddRmsNorm: parity vs loraUpAdd + mlx_fast_rms_norm across CAP=8/16/32/fallback, trainer/sushi, and joined M=1..33" {
-    const mlx = @import("../mlx.zig");
+    const mlx = @import("../tensor.zig");
     try mlx.requireGpu();
     const alloc = testing.allocator;
 
@@ -7796,7 +7796,7 @@ test "stock loop_ops loraUpAddRmsNorm: parity vs loraUpAdd + mlx_fast_rms_norm a
 }
 
 test "stock loop_ops loraAddRowMajor: bit-exact parity vs reshape(transpose(loraAdd, {1,0,2}), {L, G*N}) across L=1..40, trainer/sushi, zero" {
-    const mlx = @import("../mlx.zig");
+    const mlx = @import("../tensor.zig");
     try mlx.requireGpu();
     const alloc = testing.allocator;
 
@@ -7885,7 +7885,7 @@ test "stock loop_ops loraAddRowMajor: bit-exact parity vs reshape(transpose(lora
 }
 
 test "stock loop_ops loraAddExpand: bit-exact parity vs loraAdd + hcExpand FMA formula across L=1..40, hc=2/4, trainer/sushi, zero" {
-    const mlx = @import("../mlx.zig");
+    const mlx = @import("../tensor.zig");
     try mlx.requireGpu();
     const alloc = testing.allocator;
 
@@ -8020,7 +8020,7 @@ test "stock loop_ops loraAddExpand: bit-exact parity vs loraAdd + hcExpand FMA f
 }
 
 test "stock loop_ops v4 delta_rms_match: entryUpMix and crossUpMixInto parity vs f32 ref, zero-acc guard, L=1 vs L=4, and 0-B in-place reuse" {
-    const mlx = @import("../mlx.zig");
+    const mlx = @import("../tensor.zig");
     try mlx.requireGpu();
     const alloc = testing.allocator;
 
@@ -8430,7 +8430,7 @@ test "stock loop_ops v4 delta_rms_match: entryUpMix and crossUpMixInto parity vs
 }
 
 test "stock loop_ops loraUpAddRope: bit-exact parity across L=1..32, R=16..140, hd=192/rd=64, mixed dtypes, non-seq pos, scale=0/-0.0, in-place, seal, and fault sweep" {
-    const mlx = @import("../mlx.zig");
+    const mlx = @import("../tensor.zig");
     try mlx.requireGpu();
     const alloc = testing.allocator;
 
@@ -8673,7 +8673,7 @@ test "stock loop_ops loraUpAddRope: bit-exact parity across L=1..32, R=16..140, 
 }
 
 test "stock loop_ops loraDown split-K: parity across L=1..33, K=1024..8192, R=1..256, G=1..8, layouts 0/1/2, stacked vs unstacked 0-ULP, ctr reset, seal, and fault sweep" {
-    const mlx = @import("../mlx.zig");
+    const mlx = @import("../tensor.zig");
     try mlx.requireGpu();
     const alloc = testing.allocator;
 
@@ -8941,7 +8941,7 @@ test "stock loop_ops loraDown split-K: parity across L=1..33, K=1024..8192, R=1.
 }
 
 test "stock loop_ops loraUpAddRmsNorm multi-TG counted: parity across L=1..33, N=512..5123, R=16/140, trainer/sushi, scale=0/-0.0, ctr reset, seal, and fault sweep" {
-    const mlx = @import("../mlx.zig");
+    const mlx = @import("../tensor.zig");
     try mlx.requireGpu();
     const alloc = testing.allocator;
 
@@ -9142,7 +9142,7 @@ test "stock loop_ops loraUpAddRmsNorm multi-TG counted: parity across L=1..33, N
 }
 
 test "stock loop_ops: v3 zero-copy mid_hc==1 broadcast bit-exact vs tiled mid at edge L/R/D" {
-    const mlx = @import("../mlx.zig");
+    const mlx = @import("../tensor.zig");
     try mlx.requireGpu();
     const alloc = testing.allocator;
 
@@ -9247,7 +9247,7 @@ test "stock loop_ops: v3 zero-copy mid_hc==1 broadcast bit-exact vs tiled mid at
 }
 
 test "stock loop_ops: v4 delta_rms_match wide-prefill matmul and TILE_M=4 edge shapes vs f64 ref" {
-    const mlx = @import("../mlx.zig");
+    const mlx = @import("../tensor.zig");
     try mlx.requireGpu();
     const alloc = testing.allocator;
 
@@ -9405,7 +9405,7 @@ test "stock loop_ops: v4 delta_rms_match wide-prefill matmul and TILE_M=4 edge s
 }
 
 test "stock loop_ops: v4 delta_rms_match wide-prefill keeps full f32 projection for bf16 weights" {
-    const mlx = @import("../mlx.zig");
+    const mlx = @import("../tensor.zig");
     try mlx.requireGpu();
     const alloc = testing.allocator;
 
@@ -9532,7 +9532,7 @@ test "stock loop_ops: v4 delta_rms_match wide-prefill keeps full f32 projection 
 }
 
 test "stock F1: Split-K NAX dense matmul and quantized gather NAX partial row/col tiles match reference without barrier divergence" {
-    const mlx = @import("../mlx.zig");
+    const mlx = @import("../tensor.zig");
     const quantized = @import("quantized.zig");
     try mlx.requireGpu();
     const alloc = testing.allocator;
@@ -9876,7 +9876,7 @@ test "stock: StockKey packed u64 bijection has zero collisions across all kinds 
 }
 
 test "stock packed take and concat preserve bits across alignment changes after seal" {
-    try @import("../mlx.zig").requireGpu();
+    try @import("../tensor.zig").requireGpu();
     const idx = try core.fromHost(std.mem.sliceAsBytes(&[_]i32{ -1, 0 }), .int32, &.{2});
     defer core.release(idx);
     const previous_profile = core.kernel_prof_hook;
@@ -9935,7 +9935,7 @@ test "stock packed take and concat preserve bits across alignment changes after 
 }
 
 test "stock metallib: group-2 SIMD pair GEMV g13 vs g17 _lr PSO headroom and GPU bit-exact parity" {
-    try @import("../mlx.zig").requireGpu();
+    try @import("../tensor.zig").requireGpu();
     const dev = try metal.device();
     const l = try stock.lib(dev);
     const names = try l.functionNames(testing.allocator);

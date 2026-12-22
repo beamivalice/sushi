@@ -1,6 +1,6 @@
 //! Rule `caught-error-unsettled`: in the files that run a request's work on the inference thread, a failure caught with
 //! a capture (`catch |e|`) and named `@errorName(e)`. The failure may have left the MLX latch set (an engine maker's
-//! `HostArrayRefused` leaves the pool's refusal latched, `check`'s `MlxError` the mlx-c message), and a latch left set
+//! `HostArrayRefused` leaves the pool's refusal latched, `check`'s `TensorError` the latched message), and a latch left set
 //! fails the next request's first checkpoint. `mlx.settledErrorName(e)` takes it and names the refusal behind it. The
 //! error of a `checkError*` or `checkLatch` call is the latch it consumed and passes. Token scan, no Sema.
 const std = @import("std");

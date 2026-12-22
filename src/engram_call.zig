@@ -5,7 +5,7 @@
 //! units' Zig build caches. Every signature in `Sigs` is comptime-checked against
 //! `engram_exports.engram_fns` via `unit_call.verifySigs`.
 const std = @import("std");
-const mlx = @import("mlx.zig");
+const mlx = @import("tensor.zig");
 const catalog_mod = @import("checkpoint_catalog.zig");
 const unit_call = @import("unit_call.zig");
 const st = @import("engram_store_types.zig");

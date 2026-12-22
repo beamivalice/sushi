@@ -1021,7 +1021,7 @@ fn addSharedUnits(b: *std.Build, cfg: SharedUnitsCfg) SharedUnits {
         .strip = cfg.strip,
         .link_libc = true,
         .imports = &.{
-            .{ .name = "mlx_host", .module = trellis_host_mod },
+            .{ .name = "tensor_host", .module = trellis_host_mod },
             .{ .name = "sushi_device", .module = cfg.device_mod },
             .{ .name = "sushi_trellis_spec", .module = cfg.trellis_spec_mod },
             .{ .name = "build_options", .module = unit_opts_mod },
@@ -1188,7 +1188,7 @@ fn addSharedUnits(b: *std.Build, cfg: SharedUnitsCfg) SharedUnits {
                     .strip = scfg.strip,
                     .link_libc = true,
                     .imports = &.{
-                        .{ .name = "mlx_host", .module = h_mod },
+                        .{ .name = "tensor_host", .module = h_mod },
                         .{ .name = "sushi_trellis", .module = h_trellis },
                         .{ .name = "sushi_device", .module = scfg.device_mod },
                         .{ .name = "sushi_trellis_spec", .module = scfg.trellis_spec_mod },
@@ -1323,7 +1323,7 @@ fn addMetallibTrellisModule(
         .strip = strip,
         .link_libc = true,
         .imports = &.{
-            .{ .name = "mlx_host", .module = trellis_stub },
+            .{ .name = "tensor_host", .module = trellis_stub },
             .{ .name = "sushi_device", .module = device_mod },
             .{ .name = "sushi_trellis_spec", .module = trellis_spec_mod },
         },
@@ -1677,7 +1677,7 @@ fn addUbench(
         .optimize = .ReleaseFast,
         .strip = ubench_strip,
         .imports = &.{
-            .{ .name = "mlx_host", .module = mod },
+            .{ .name = "tensor_host", .module = mod },
             .{ .name = "sushi_trellis", .module = trellis },
             .{ .name = "sushi_device", .module = ubench_device },
         },
@@ -1902,7 +1902,7 @@ fn addTrellisModule(b: *std.Build, host: *std.Build.Module, device: *std.Build.M
         .strip = strip,
         .link_libc = true,
         .imports = &.{
-            .{ .name = "mlx_host", .module = host },
+            .{ .name = "tensor_host", .module = host },
             .{ .name = "sushi_device", .module = device },
             .{ .name = "sushi_trellis_spec", .module = trellis_spec },
         },
@@ -2067,7 +2067,7 @@ fn addBentoModule(b: *std.Build, host: *std.Build.Module, trellis: *std.Build.Mo
         .strip = strip,
         .link_libc = true,
         .imports = &.{
-            .{ .name = "mlx_host", .module = host },
+            .{ .name = "tensor_host", .module = host },
             .{ .name = "sushi_trellis", .module = trellis },
             .{ .name = "sushi_device", .module = device },
             .{ .name = "sushi_mxfp8", .module = mxfp8 },

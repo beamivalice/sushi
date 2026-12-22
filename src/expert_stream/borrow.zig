@@ -6,7 +6,7 @@
 //! `tensor/pool_class`, `log`, `expert_io`, `expert_quant`, `sushi_trellis`). Never imports
 //! `expert_stream.zig`, runtime/server callers, or architecture modules.
 const std = @import("std");
-const mlx = @import("../mlx.zig");
+const mlx = @import("../tensor.zig");
 const core = @import("../tensor/core.zig");
 const pool_class = @import("../tensor/pool_class.zig");
 const log = @import("../log.zig");

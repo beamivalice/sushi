@@ -2,7 +2,7 @@
 //! and `cooler_warm.warmServed`, image encode + splice and joined decode ticks compile zero late Metal pipelines.
 const std = @import("std");
 const testing = std.testing;
-const mlx = @import("../mlx.zig");
+const mlx = @import("../tensor.zig");
 const model_mod = @import("../model.zig");
 const contract = @import("../cooler_contract_test.zig");
 const step5_config = @import("step5_config.zig");

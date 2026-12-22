@@ -9,7 +9,7 @@
 //! `grid_h = resized_H/patch`, `grid_w = resized_W/patch` — a DYNAMIC count.
 
 const std = @import("std");
-const mlx = @import("../mlx.zig");
+const mlx = @import("../tensor.zig");
 const model_mod = @import("../model.zig");
 const model_parse = @import("../model_parse.zig");
 const model_weights = @import("../model_weights.zig");

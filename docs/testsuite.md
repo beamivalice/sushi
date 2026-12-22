@@ -41,8 +41,7 @@ Builds with `build_options.host_tier = true` (zero MLX linkage: live GPU reads i
 
 - **3 shared host buckets** (`host_buckets` in `build/test_plan.zig`, also run in `zig build test` and listed in `zig-out/test-plan.json`): `test-host-text` (`src/tests_host_text.zig`), `test-host-bills` (`src/tests_host_bills.zig`, carries each arch's `pub const host_tests` from `src/<arch>/arch_tests.zig` plus every `*_bill.zig` via `*_bill.test.`), and `test-host-core` (`src/tests_host_core.zig`). Selected by exact `<dotPrefix>test.` prefixes (`buildHostSelection`). Live-GPU bill tests live in `src/billing/bills_live_test.zig` (or `<arch>_bill_test.zig`) in the MLX tier.
 - **3 standalone host binaries** (also in `zig build test` and `test-plan.json`): `test-host-device` (`src/device.zig`), `test-host-webp` (`src/webp/root.zig`), and `test-host-mxfp8` (`src/bento/codecs/mxfp8.zig`, `sushi_mxfp8` leaf module).
-- **2 host-only binaries** (run in `test-host`, not duplicated in `test` because `test-encoder` and `test-exl3-format` cover them): `test-host-encoder` (explicit CPU-only `cpu_filters` subset of `src/bento`, keeping `pair_kernel:`, `hessians_cpu:`, `metal_search_cpu:`, Hessian/Fisher/embedding/tune/PAIR1/Mistral 5 dead-bank CLI checks CPU-only) and `test-exl3-policy-host` (`src/exl3/policy.zig`).
-- `zig build build-encoder-nomlx` compiles `zig-out/tests/test-encoder-nomlx` (`enable_mlx=false`, zero `libmlxc` linkage) without running it; `zig build test-encoder-nomlx` builds and runs it.
+- **2 host-only binaries** (run in `test-host`, not duplicated in `test` because `test-encoder` and `test-trellis-format` cover them): `test-host-encoder` (explicit CPU-only `cpu_filters` subset of `src/bento`, keeping `pair_kernel:`, `hessians_cpu:`, `metal_search_cpu:`, Hessian/Fisher/embedding/tune/PAIR1/Mistral 5 dead-bank CLI checks CPU-only) and `test-trellis-policy-host` (`src/trellis/policy.zig`).
 
 ### Full suite (`zig build test`)
 

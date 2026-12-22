@@ -4,9 +4,9 @@
 //! All live outputs that must outlive `core.endNarrow()` / `core.endWide()` copy into pre-allocated
 //! ring owners outside the scratch arena so no arena allocation escapes and sealed pools receive zero asks.
 const std = @import("std");
-const mlx = @import("../../mlx.zig");
+const mlx = @import("../../tensor.zig");
 const core = @import("../core.zig");
-const mlx_pages = @import("../../mlx_pages.zig");
+const mlx_pages = @import("../../tensor_pages.zig");
 const plan = @import("plan_api.zig");
 const expectError = @import("../../test_expect.zig").expectError;
 

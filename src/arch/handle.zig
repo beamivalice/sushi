@@ -11,7 +11,7 @@ const decode_constraints = @import("../text/decode_constraints.zig");
 const err_name = @import("../err_name.zig");
 const generate = @import("../generate.zig");
 const kv_quant_config = @import("../kv_quant_config.zig");
-const mlx = @import("../mlx.zig");
+const mlx = @import("../tensor.zig");
 const model = @import("../model.zig");
 const model_handle = @import("../model_handle.zig");
 const model_weights = @import("../model_weights.zig");
@@ -541,7 +541,7 @@ pub fn sampleJoinedRows(
             if (rows.len == 1) {
                 try mlx.check(mlx.mlx_array_item_int32(&out[0], lazy));
             } else {
-                const data = mlx.mlx_array_data_uint32(lazy) orelse return error.MlxError;
+                const data = mlx.mlx_array_data_uint32(lazy) orelse return error.TensorError;
                 for (out, data[0..rows.len]) |*dst, v| dst.* = @intCast(v);
             }
         }

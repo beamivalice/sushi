@@ -12,7 +12,7 @@ pub const reason = "two raw reads of the GPU limit in one decision can take two 
 const raw = [_][]const u8{ "wiredLimitBytes", "declaredWiredLimit", "staticGpuMemoryCeiling", "getGpuWorkingSetLimit", "maxRecommendedWorkingSet", "wiredMarginBytes" };
 /// The Ceiling's own readers, and the files that hold the device reads it is made of.
 const owner_fns = [_][]const u8{ "ceilingNow", "wiredLimitBytes", "declaredWiredLimit", "staticGpuMemoryCeiling" };
-const owner_files = [_][]const u8{ "src/gpu_mem.zig", "src/mlx.zig" };
+const owner_files = [_][]const u8{ "src/gpu_mem.zig", "src/tensor.zig" };
 
 pub fn check(arena: std.mem.Allocator, tree: *const Ast, report: rule.Report) !void {
     if (rule.testFile(report.file)) return;

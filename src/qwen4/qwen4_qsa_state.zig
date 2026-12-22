@@ -6,8 +6,8 @@ const arch_msl = @import("msl.zig");
 const kv_cache = @import("../kv_cache.zig");
 const ssm_cache = @import("../ssm_cache.zig");
 const std = @import("std");
-const mlx = @import("../mlx.zig");
-const mlx_pages = @import("../mlx_pages.zig");
+const mlx = @import("../tensor.zig");
+const mlx_pages = @import("../tensor_pages.zig");
 const prefix_aux_types = @import("../arch/prefix_aux_types.zig");
 const qwen4_state = @import("qwen4_state.zig");
 const log = @import("../log.zig");
@@ -384,21 +384,21 @@ const LoopQkvLayout = struct {
 };
 
 fn parseLoopQkvLayout(buf: []const u8) !LoopQkvLayout {
-    if (buf.len < LOOP_QKV_HDR_BYTES) return error.MlxError;
-    if (std.mem.readInt(u32, buf[0..4], .little) != LOOP_QKV_MAGIC) return error.MlxError;
+    if (buf.len < LOOP_QKV_HDR_BYTES) return error.TensorError;
+    if (std.mem.readInt(u32, buf[0..4], .little) != LOOP_QKV_MAGIC) return error.TensorError;
     const e_cnt: usize = std.mem.readInt(u32, buf[4..8], .little);
     const kv_h: usize = std.mem.readInt(u32, buf[8..12], .little);
     const pos: usize = std.mem.readInt(u32, buf[12..16], .little);
     const hd_q: usize = std.mem.readInt(u32, buf[16..20], .little);
     const ng: usize = std.mem.readInt(u32, buf[20..24], .little);
-    if (e_cnt == 0 or kv_h == 0 or pos == 0 or hd_q == 0 or ng == 0) return error.MlxError;
-    const q_elems = std.math.mul(usize, std.math.mul(usize, kv_h, pos) catch return error.MlxError, hd_q) catch return error.MlxError;
-    const sb_elems = std.math.mul(usize, std.math.mul(usize, kv_h, pos) catch return error.MlxError, ng) catch return error.MlxError;
-    const q_bytes = std.math.mul(usize, q_elems, 4) catch return error.MlxError;
-    const sb_bytes = std.math.mul(usize, sb_elems, 2) catch return error.MlxError;
-    const per_pass = std.math.add(usize, q_bytes, std.math.mul(usize, sb_bytes, 2) catch return error.MlxError) catch return error.MlxError;
-    const total = std.math.add(usize, LOOP_QKV_HDR_BYTES, std.math.mul(usize, e_cnt, per_pass) catch return error.MlxError) catch return error.MlxError;
-    if (total != buf.len) return error.MlxError;
+    if (e_cnt == 0 or kv_h == 0 or pos == 0 or hd_q == 0 or ng == 0) return error.TensorError;
+    const q_elems = std.math.mul(usize, std.math.mul(usize, kv_h, pos) catch return error.TensorError, hd_q) catch return error.TensorError;
+    const sb_elems = std.math.mul(usize, std.math.mul(usize, kv_h, pos) catch return error.TensorError, ng) catch return error.TensorError;
+    const q_bytes = std.math.mul(usize, q_elems, 4) catch return error.TensorError;
+    const sb_bytes = std.math.mul(usize, sb_elems, 2) catch return error.TensorError;
+    const per_pass = std.math.add(usize, q_bytes, std.math.mul(usize, sb_bytes, 2) catch return error.TensorError) catch return error.TensorError;
+    const total = std.math.add(usize, LOOP_QKV_HDR_BYTES, std.math.mul(usize, e_cnt, per_pass) catch return error.TensorError) catch return error.TensorError;
+    if (total != buf.len) return error.TensorError;
     return .{
         .e_cnt = e_cnt,
         .kv_h = kv_h,
@@ -451,21 +451,21 @@ pub fn sliceExtraKvToPos(
     keep_pos: usize,
     s: mlx.mlx_stream,
 ) !struct { k: mlx.mlx_array, v: mlx.mlx_array } {
-    if (keep_pos == 0) return error.MlxError;
+    if (keep_pos == 0) return error.TensorError;
     const k_is_u8 = mlx.mlx_array_dtype(k_arr) == .uint8 and mlx.mlx_array_ndim(k_arr) == 1;
     const v_is_u8 = mlx.mlx_array_dtype(v_arr) == .uint8 and mlx.mlx_array_ndim(v_arr) == 1;
-    if (k_is_u8 != v_is_u8) return error.MlxError;
+    if (k_is_u8 != v_is_u8) return error.TensorError;
     if (k_is_u8) {
         try mlx.check(mlx.mlx_array_eval(k_arr));
         try mlx.check(mlx.mlx_array_eval(v_arr));
         const k_len = mlx.mlx_array_size(k_arr);
         const v_len = mlx.mlx_array_size(v_arr);
-        const k_ptr = mlx.mlx_array_data_uint8(k_arr) orelse return error.MlxError;
-        const v_ptr = mlx.mlx_array_data_uint8(v_arr) orelse return error.MlxError;
+        const k_ptr = mlx.mlx_array_data_uint8(k_arr) orelse return error.TensorError;
+        const v_ptr = mlx.mlx_array_data_uint8(v_arr) orelse return error.TensorError;
         const lay = try parseLoopQkvLayout(k_ptr[0..k_len]);
         const lay_v = try parseLoopQkvLayout(v_ptr[0..v_len]);
         if (lay.e_cnt != lay_v.e_cnt or lay.kv_h != lay_v.kv_h or lay.pos != lay_v.pos or lay.hd_q != lay_v.hd_q or lay.ng != lay_v.ng) {
-            return error.MlxError;
+            return error.TensorError;
         }
         if (keep_pos > lay.pos) return error.QsaHistoryGap;
         if (keep_pos == lay.pos) {
@@ -483,7 +483,7 @@ pub fn sliceExtraKvToPos(
         const dst_sb_bytes = dst_sb_elems * 2;
         const dst_per_pass = dst_q_bytes + 2 * dst_sb_bytes;
         const total = LOOP_QKV_HDR_BYTES + lay.e_cnt * dst_per_pass;
-        const total_ci = std.math.cast(c_int, total) orelse return error.MlxError;
+        const total_ci = std.math.cast(c_int, total) orelse return error.TensorError;
         const k_buf = try gpa.alloc(u8, total);
         defer gpa.free(k_buf);
         const v_buf = try gpa.alloc(u8, total);
@@ -534,8 +534,8 @@ pub fn sliceExtraKvToPos(
 
     const ksh = mlx.getShape(k_arr);
     const vsh = mlx.getShape(v_arr);
-    if (mlx.mlx_array_dtype(k_arr) != mlx.mlx_array_dtype(v_arr)) return error.MlxError;
-    if (ksh.len != 4 or vsh.len != 4 or !std.mem.eql(c_int, ksh, vsh) or ksh[2] <= 0) return error.MlxError;
+    if (mlx.mlx_array_dtype(k_arr) != mlx.mlx_array_dtype(v_arr)) return error.TensorError;
+    if (ksh.len != 4 or vsh.len != 4 or !std.mem.eql(c_int, ksh, vsh) or ksh[2] <= 0) return error.TensorError;
     if (keep_pos > @as(usize, @intCast(ksh[2]))) return error.QsaHistoryGap;
     if (keep_pos == @as(usize, @intCast(ksh[2]))) {
         var ko = mlx.mlx_array_new();
@@ -573,18 +573,18 @@ pub fn splitExtraKvForDisk(
     errdefer out.deinit();
     const k_is_u8 = mlx.mlx_array_dtype(k_arr) == .uint8 and mlx.mlx_array_ndim(k_arr) == 1;
     const v_is_u8 = mlx.mlx_array_dtype(v_arr) == .uint8 and mlx.mlx_array_ndim(v_arr) == 1;
-    if (k_is_u8 != v_is_u8) return error.MlxError;
+    if (k_is_u8 != v_is_u8) return error.TensorError;
     if (k_is_u8) {
         try mlx.check(mlx.mlx_array_eval(k_arr));
         try mlx.check(mlx.mlx_array_eval(v_arr));
         const k_len = mlx.mlx_array_size(k_arr);
         const v_len = mlx.mlx_array_size(v_arr);
-        const k_ptr = mlx.mlx_array_data_uint8(k_arr) orelse return error.MlxError;
-        const v_ptr = mlx.mlx_array_data_uint8(v_arr) orelse return error.MlxError;
+        const k_ptr = mlx.mlx_array_data_uint8(k_arr) orelse return error.TensorError;
+        const v_ptr = mlx.mlx_array_data_uint8(v_arr) orelse return error.TensorError;
         const lay = try parseLoopQkvLayout(k_ptr[0..k_len]);
         const lay_v = try parseLoopQkvLayout(v_ptr[0..v_len]);
         if (lay.e_cnt != lay_v.e_cnt or lay.kv_h != lay_v.kv_h or lay.pos != lay_v.pos or lay.hd_q != lay_v.hd_q or lay.ng != lay_v.ng) {
-            return error.MlxError;
+            return error.TensorError;
         }
         const q_total = lay.e_cnt * lay.q_bytes;
         const sb_total = lay.e_cnt * lay.sb_bytes;
@@ -616,8 +616,8 @@ pub fn splitExtraKvForDisk(
 
     const ksh = mlx.getShape(k_arr);
     const vsh = mlx.getShape(v_arr);
-    if (mlx.mlx_array_dtype(k_arr) != mlx.mlx_array_dtype(v_arr)) return error.MlxError;
-    if (ksh.len != 4 or vsh.len != 4 or !std.mem.eql(c_int, ksh, vsh)) return error.MlxError;
+    if (mlx.mlx_array_dtype(k_arr) != mlx.mlx_array_dtype(v_arr)) return error.TensorError;
+    if (ksh.len != 4 or vsh.len != 4 or !std.mem.eql(c_int, ksh, vsh)) return error.TensorError;
     const owned_wide = mlx.engine.widePhase();
     defer owned_wide.end();
     const perm = [_]c_int{ 0, 2, 1, 3 };
@@ -800,9 +800,9 @@ fn packQuantKvSide(
         try mlx.check(mlx.mlx_array_eval(sc));
         try mlx.check(mlx.mlx_array_eval(bc));
 
-        const q_ptr: [*]const u8 = @ptrCast(mlx.mlx_array_data_uint32(qc) orelse return error.MlxError);
-        const s_ptr: [*]const u8 = @ptrCast(mlx.mlx_array_data_bfloat16(sc) orelse return error.MlxError);
-        const b_ptr: [*]const u8 = @ptrCast(mlx.mlx_array_data_bfloat16(bc) orelse return error.MlxError);
+        const q_ptr: [*]const u8 = @ptrCast(mlx.mlx_array_data_uint32(qc) orelse return error.TensorError);
+        const s_ptr: [*]const u8 = @ptrCast(mlx.mlx_array_data_bfloat16(sc) orelse return error.TensorError);
+        const b_ptr: [*]const u8 = @ptrCast(mlx.mlx_array_data_bfloat16(bc) orelse return error.TensorError);
         @memcpy(buf[cursor .. cursor + q_elems * 4], q_ptr[0 .. q_elems * 4]);
         cursor += q_elems * 4;
         @memcpy(buf[cursor .. cursor + sb_elems * 2], s_ptr[0 .. sb_elems * 2]);
@@ -901,9 +901,9 @@ pub fn isLoopGdnBlob(arr: mlx.mlx_array) bool {
 
 /// Pack `le.extra_ssm`'s conv (`[E, K-1, C]`) and ssm (`[E, hv, dv, dk]`) stacks into one flat uint8 blob.
 fn packLoopGdnBlob(le: *const LoopLayerExtra, s: mlx.mlx_stream) !mlx.mlx_array {
-    if (le.extra_ssm.len == 0) return error.MlxError;
-    const e_u32 = std.math.cast(u32, le.extra_ssm.len) orelse return error.MlxError;
-    const e_ci = std.math.cast(c_int, le.extra_ssm.len) orelse return error.MlxError;
+    if (le.extra_ssm.len == 0) return error.TensorError;
+    const e_u32 = std.math.cast(u32, le.extra_ssm.len) orelse return error.TensorError;
+    const e_ci = std.math.cast(c_int, le.extra_ssm.len) orelse return error.TensorError;
     const host = mlx.engine.enter(s);
     defer host.end();
     const cvec = mlx.mlx_vector_array_new();
@@ -911,7 +911,7 @@ fn packLoopGdnBlob(le: *const LoopLayerExtra, s: mlx.mlx_stream) !mlx.mlx_array 
     const svec = mlx.mlx_vector_array_new();
     defer _ = mlx.mlx_vector_array_free(svec);
     for (le.extra_ssm) |*xs| {
-        if (xs.conv_state.ctx == null or xs.ssm_state.ctx == null) return error.MlxError;
+        if (xs.conv_state.ctx == null or xs.ssm_state.ctx == null) return error.TensorError;
         _ = mlx.mlx_vector_array_append_value(cvec, xs.conv_state);
         _ = mlx.mlx_vector_array_append_value(svec, xs.ssm_state);
     }
@@ -923,10 +923,10 @@ fn packLoopGdnBlob(le: *const LoopLayerExtra, s: mlx.mlx_stream) !mlx.mlx_array 
     try mlx.check(mlx.mlx_concatenate_axis(&s_cat, svec, 0, s));
     const csh = mlx.getShape(c_cat);
     const ssh = mlx.getShape(s_cat);
-    if (csh.len != 3 or ssh.len != 4 or csh[0] != e_ci or ssh[0] != e_ci) return error.MlxError;
-    if (csh[1] <= 0 or csh[2] <= 0 or ssh[1] <= 0 or ssh[2] <= 0 or ssh[3] <= 0) return error.MlxError;
-    const cdt = loopGdnBlobDtypeCode(mlx.mlx_array_dtype(c_cat)) orelse return error.MlxError;
-    const sdt = loopGdnBlobDtypeCode(mlx.mlx_array_dtype(s_cat)) orelse return error.MlxError;
+    if (csh.len != 3 or ssh.len != 4 or csh[0] != e_ci or ssh[0] != e_ci) return error.TensorError;
+    if (csh[1] <= 0 or csh[2] <= 0 or ssh[1] <= 0 or ssh[2] <= 0 or ssh[3] <= 0) return error.TensorError;
+    const cdt = loopGdnBlobDtypeCode(mlx.mlx_array_dtype(c_cat)) orelse return error.TensorError;
+    const sdt = loopGdnBlobDtypeCode(mlx.mlx_array_dtype(s_cat)) orelse return error.TensorError;
     // `concatenate` on a 1-element vector (`T = 2` / `extra_passes == 1`) returns `arrays[0]` verbatim,
     // which may be a broadcast or strided view; force row-contiguous storage before reading raw bytes.
     var c_contig = mlx.mlx_array_new();
@@ -939,9 +939,9 @@ fn packLoopGdnBlob(le: *const LoopLayerExtra, s: mlx.mlx_stream) !mlx.mlx_array 
     try mlx.check(mlx.mlx_array_eval(s_contig));
     const c_bytes = mlx.mlx_array_size(c_contig) * mlx.mlx_array_itemsize(c_contig);
     const s_bytes = mlx.mlx_array_size(s_contig) * mlx.mlx_array_itemsize(s_contig);
-    const payload_bytes = std.math.add(usize, c_bytes, s_bytes) catch return error.MlxError;
-    const total = std.math.add(usize, LOOP_GDN_BLOB_HDR, payload_bytes) catch return error.MlxError;
-    const total_ci = std.math.cast(c_int, total) orelse return error.MlxError;
+    const payload_bytes = std.math.add(usize, c_bytes, s_bytes) catch return error.TensorError;
+    const total = std.math.add(usize, LOOP_GDN_BLOB_HDR, payload_bytes) catch return error.TensorError;
+    const total_ci = std.math.cast(c_int, total) orelse return error.TensorError;
     const buf = try le.gpa.alloc(u8, total);
     defer le.gpa.free(buf);
     @memset(buf[0..LOOP_GDN_BLOB_HDR], 0);
@@ -951,8 +951,8 @@ fn packLoopGdnBlob(le: *const LoopLayerExtra, s: mlx.mlx_stream) !mlx.mlx_array 
     std.mem.writeInt(u32, buf[20..24], cdt, .little);
     for (0..4) |i| std.mem.writeInt(u32, buf[24 + i * 4 ..][0..4], @intCast(ssh[i]), .little);
     std.mem.writeInt(u32, buf[40..44], sdt, .little);
-    const cd = mlx.mlx_array_data_uint8(c_contig) orelse return error.MlxError;
-    const sd = mlx.mlx_array_data_uint8(s_contig) orelse return error.MlxError;
+    const cd = mlx.mlx_array_data_uint8(c_contig) orelse return error.TensorError;
+    const sd = mlx.mlx_array_data_uint8(s_contig) orelse return error.TensorError;
     @memcpy(buf[LOOP_GDN_BLOB_HDR..][0..c_bytes], cd[0..c_bytes]);
     @memcpy(buf[LOOP_GDN_BLOB_HDR + c_bytes ..][0..s_bytes], sd[0..s_bytes]);
     return mlx.newData(buf.ptr, &[_]c_int{total_ci}, .uint8);
@@ -960,35 +960,35 @@ fn packLoopGdnBlob(le: *const LoopLayerExtra, s: mlx.mlx_stream) !mlx.mlx_array 
 
 /// Unpack a flat extra-pass GDN blob into `le.extra_ssm`'s conv/ssm slots on stream `s`.
 fn unpackLoopGdnBlob(le: *LoopLayerExtra, blob: mlx.mlx_array, s: mlx.mlx_stream) !void {
-    if (!isLoopGdnBlob(blob)) return error.MlxError;
-    const d = mlx.mlx_array_data_uint8(blob) orelse return error.MlxError;
+    if (!isLoopGdnBlob(blob)) return error.TensorError;
+    const d = mlx.mlx_array_data_uint8(blob) orelse return error.TensorError;
     const e_cnt: usize = std.mem.readInt(u32, d[4..8], .little);
-    if (e_cnt == 0 or e_cnt != le.extra_ssm.len) return error.MlxError;
-    const e_ci = std.math.cast(c_int, e_cnt) orelse return error.MlxError;
+    if (e_cnt == 0 or e_cnt != le.extra_ssm.len) return error.TensorError;
+    const e_ci = std.math.cast(c_int, e_cnt) orelse return error.TensorError;
     var csh: [3]c_int = undefined;
     for (0..3) |i| {
-        const dim = std.math.cast(c_int, std.mem.readInt(u32, d[8 + i * 4 ..][0..4], .little)) orelse return error.MlxError;
-        if (dim <= 0) return error.MlxError;
+        const dim = std.math.cast(c_int, std.mem.readInt(u32, d[8 + i * 4 ..][0..4], .little)) orelse return error.TensorError;
+        if (dim <= 0) return error.TensorError;
         csh[i] = dim;
     }
-    const cdt = loopGdnBlobDtype(std.mem.readInt(u32, d[20..24], .little)) orelse return error.MlxError;
+    const cdt = loopGdnBlobDtype(std.mem.readInt(u32, d[20..24], .little)) orelse return error.TensorError;
     var ssh: [4]c_int = undefined;
     for (0..4) |i| {
-        const dim = std.math.cast(c_int, std.mem.readInt(u32, d[24 + i * 4 ..][0..4], .little)) orelse return error.MlxError;
-        if (dim <= 0) return error.MlxError;
+        const dim = std.math.cast(c_int, std.mem.readInt(u32, d[24 + i * 4 ..][0..4], .little)) orelse return error.TensorError;
+        if (dim <= 0) return error.TensorError;
         ssh[i] = dim;
     }
-    const sdt = loopGdnBlobDtype(std.mem.readInt(u32, d[40..44], .little)) orelse return error.MlxError;
-    if (csh[0] != e_ci or ssh[0] != e_ci) return error.MlxError;
-    const c_elems = std.math.mul(usize, std.math.mul(usize, @intCast(csh[1]), @intCast(csh[2])) catch return error.MlxError, e_cnt) catch return error.MlxError;
-    const s_elems = std.math.mul(usize, std.math.mul(usize, std.math.mul(usize, @intCast(ssh[1]), @intCast(ssh[2])) catch return error.MlxError, @intCast(ssh[3])) catch return error.MlxError, e_cnt) catch return error.MlxError;
+    const sdt = loopGdnBlobDtype(std.mem.readInt(u32, d[40..44], .little)) orelse return error.TensorError;
+    if (csh[0] != e_ci or ssh[0] != e_ci) return error.TensorError;
+    const c_elems = std.math.mul(usize, std.math.mul(usize, @intCast(csh[1]), @intCast(csh[2])) catch return error.TensorError, e_cnt) catch return error.TensorError;
+    const s_elems = std.math.mul(usize, std.math.mul(usize, std.math.mul(usize, @intCast(ssh[1]), @intCast(ssh[2])) catch return error.TensorError, @intCast(ssh[3])) catch return error.TensorError, e_cnt) catch return error.TensorError;
     const c_itemsize: usize = if (cdt == .float32) 4 else 2;
     const s_itemsize: usize = if (sdt == .float32) 4 else 2;
-    const c_bytes = std.math.mul(usize, c_elems, c_itemsize) catch return error.MlxError;
-    const s_bytes = std.math.mul(usize, s_elems, s_itemsize) catch return error.MlxError;
-    const payload_bytes = std.math.add(usize, c_bytes, s_bytes) catch return error.MlxError;
-    const total_bytes = std.math.add(usize, LOOP_GDN_BLOB_HDR, payload_bytes) catch return error.MlxError;
-    if (total_bytes != mlx.mlx_array_size(blob)) return error.MlxError;
+    const c_bytes = std.math.mul(usize, c_elems, c_itemsize) catch return error.TensorError;
+    const s_bytes = std.math.mul(usize, s_elems, s_itemsize) catch return error.TensorError;
+    const payload_bytes = std.math.add(usize, c_bytes, s_bytes) catch return error.TensorError;
+    const total_bytes = std.math.add(usize, LOOP_GDN_BLOB_HDR, payload_bytes) catch return error.TensorError;
+    if (total_bytes != mlx.mlx_array_size(blob)) return error.TensorError;
     const c_per = c_bytes / e_cnt;
     const s_per = s_bytes / e_cnt;
     const c_pass_sh = [_]c_int{ 1, csh[1], csh[2] };
@@ -1175,7 +1175,7 @@ pub fn unpackPendingLoopExtra(entry: *SSMCacheEntry, s: mlx.mlx_stream) !void {
             const ssh = mlx.getShape(le.pending_b);
             if (csh.len != 3 or ssh.len != 4 or csh[0] <= 0 or ssh[0] <= 0 or
                 @as(usize, @intCast(csh[0])) != le.extra_ssm.len or @as(usize, @intCast(ssh[0])) != le.extra_ssm.len)
-                return error.MlxError;
+                return error.TensorError;
             for (le.extra_ssm, 0..) |*xs, i| {
                 const p: c_int = @intCast(i);
                 var cv = mlx.mlx_array_new();
@@ -1200,23 +1200,23 @@ pub fn unpackPendingLoopExtra(entry: *SSMCacheEntry, s: mlx.mlx_stream) !void {
         if (le.extra_kv) |*kv| if (kv.entries.len > 0) {
             const a_is_u8 = mlx.mlx_array_dtype(le.pending_a) == .uint8 and mlx.mlx_array_ndim(le.pending_a) == 1;
             const b_is_u8 = mlx.mlx_array_dtype(le.pending_b) == .uint8 and mlx.mlx_array_ndim(le.pending_b) == 1;
-            if (a_is_u8 != b_is_u8) return error.MlxError;
+            if (a_is_u8 != b_is_u8) return error.TensorError;
             if (a_is_u8) {
                 // Quantized KV U8 pack: validate identical 24-byte header, positive dims, and exact byte length.
                 try mlx.check(mlx.mlx_array_eval(le.pending_a));
                 try mlx.check(mlx.mlx_array_eval(le.pending_b));
-                const ka = mlx.mlx_array_data_uint8(le.pending_a) orelse return error.MlxError;
-                const va = mlx.mlx_array_data_uint8(le.pending_b) orelse return error.MlxError;
+                const ka = mlx.mlx_array_data_uint8(le.pending_a) orelse return error.TensorError;
+                const va = mlx.mlx_array_data_uint8(le.pending_b) orelse return error.TensorError;
                 const klen = mlx.mlx_array_size(le.pending_a);
                 const vlen = mlx.mlx_array_size(le.pending_b);
-                if (klen < 24 or vlen != klen) return error.MlxError;
-                if (!std.mem.eql(u8, ka[0..24], va[0..24])) return error.MlxError;
+                if (klen < 24 or vlen != klen) return error.TensorError;
+                if (!std.mem.eql(u8, ka[0..24], va[0..24])) return error.TensorError;
                 const magic = std.mem.readInt(u32, ka[0..4], .little);
                 if (magic == LOOP_OFFLOAD_MAGIC) {
-                    if (klen != 24) return error.MlxError;
+                    if (klen != 24) return error.TensorError;
                     const e_cnt = std.mem.readInt(u32, ka[4..8], .little);
                     const pos = std.mem.readInt(u32, ka[8..12], .little);
-                    if (e_cnt == 0 or pos == 0 or e_cnt != kv.entries.len) return error.MlxError;
+                    if (e_cnt == 0 or pos == 0 or e_cnt != kv.entries.len) return error.TensorError;
                     for (kv.entries) |*ent| {
                         kv_cache.resetKVEntry(ent);
                         ent.offset = pos;
@@ -1230,21 +1230,21 @@ pub fn unpackPendingLoopExtra(entry: *SSMCacheEntry, s: mlx.mlx_stream) !void {
                         try xacc.truncateOffload(pos);
                     }
                 } else {
-                    if (magic != LOOP_QKV_MAGIC) return error.MlxError;
+                    if (magic != LOOP_QKV_MAGIC) return error.TensorError;
                     const e_cnt = std.mem.readInt(u32, ka[4..8], .little);
                     const kv_h = std.mem.readInt(u32, ka[8..12], .little);
                     const pos = std.mem.readInt(u32, ka[12..16], .little);
                     const hd_q = std.mem.readInt(u32, ka[16..20], .little);
                     const ng = std.mem.readInt(u32, ka[20..24], .little);
-                    if (e_cnt == 0 or kv_h == 0 or pos == 0 or hd_q == 0 or ng == 0) return error.MlxError;
-                    if (e_cnt != kv.entries.len) return error.MlxError;
-                    const q_elems = std.math.mul(usize, std.math.mul(usize, kv_h, pos) catch return error.MlxError, hd_q) catch return error.MlxError;
-                    const sb_elems = std.math.mul(usize, std.math.mul(usize, kv_h, pos) catch return error.MlxError, ng) catch return error.MlxError;
-                    const q_bytes = std.math.mul(usize, q_elems, 4) catch return error.MlxError;
-                    const sb_bytes = std.math.mul(usize, sb_elems, 2) catch return error.MlxError;
-                    const per_pass = std.math.add(usize, q_bytes, std.math.mul(usize, sb_bytes, 2) catch return error.MlxError) catch return error.MlxError;
-                    const total = std.math.add(usize, 24, std.math.mul(usize, e_cnt, per_pass) catch return error.MlxError) catch return error.MlxError;
-                    if (total != klen) return error.MlxError;
+                    if (e_cnt == 0 or kv_h == 0 or pos == 0 or hd_q == 0 or ng == 0) return error.TensorError;
+                    if (e_cnt != kv.entries.len) return error.TensorError;
+                    const q_elems = std.math.mul(usize, std.math.mul(usize, kv_h, pos) catch return error.TensorError, hd_q) catch return error.TensorError;
+                    const sb_elems = std.math.mul(usize, std.math.mul(usize, kv_h, pos) catch return error.TensorError, ng) catch return error.TensorError;
+                    const q_bytes = std.math.mul(usize, q_elems, 4) catch return error.TensorError;
+                    const sb_bytes = std.math.mul(usize, sb_elems, 2) catch return error.TensorError;
+                    const per_pass = std.math.add(usize, q_bytes, std.math.mul(usize, sb_bytes, 2) catch return error.TensorError) catch return error.TensorError;
+                    const total = std.math.add(usize, 24, std.math.mul(usize, e_cnt, per_pass) catch return error.TensorError) catch return error.TensorError;
+                    if (total != klen) return error.TensorError;
                     var cur: usize = 24;
                     const host = mlx.engine.enter(s);
                     defer host.end();
@@ -1274,7 +1274,7 @@ pub fn unpackPendingLoopExtra(entry: *SSMCacheEntry, s: mlx.mlx_stream) !void {
                 if (mlx.mlx_array_dtype(le.pending_a) != mlx.mlx_array_dtype(le.pending_b) or
                     ksh.len != 4 or vsh.len != 4 or !std.mem.eql(c_int, ksh, vsh) or
                     ksh[0] <= 0 or ksh[2] <= 0 or @as(usize, @intCast(ksh[0])) != kv.entries.len)
-                    return error.MlxError;
+                    return error.TensorError;
                 const pos: usize = @intCast(ksh[2]);
                 for (kv.entries, 0..) |*ent, i| {
                     const p: c_int = @intCast(i);
@@ -5482,7 +5482,7 @@ test "QSA checkpoint copy failure preserves the destination pooled bank" {
     const original = dst.layers[0].qsa_pooled.ctx;
     mlx.fault.arm(1);
     defer mlx.fault.disarm();
-    try expectError(error.MlxError, sliceQsaHistoryOntoCheckpoint(&dst, &src, 8, s));
+    try expectError(error.TensorError, sliceQsaHistoryOntoCheckpoint(&dst, &src, 8, s));
     try testing.expect(mlx.fault.didFire());
     try testing.expectEqual(original, dst.layers[0].qsa_pooled.ctx);
     try testing.expectEqualSlices(c_int, &shape, mlx.getShape(dst.layers[0].qsa_pooled));
@@ -5777,7 +5777,7 @@ test "commitQsaHistoryToLatest drops partial pooled banks on mid-layer failure a
                 _ = mlx.takeError(&buf);
             }
         }
-        try expectError(error.MlxError, commitQsaHistoryToLatest(&cps, &live, s));
+        try expectError(error.TensorError, commitQsaHistoryToLatest(&cps, &live, s));
         try testing.expect(!mlx.engine.fault.armed());
         errdefer std.debug.print("commitQsaHistoryToLatest partial failure: hasQsaPooled={} l0_null={} l1_null={}\n", .{ checkpointHasQsaPooled(&cps[0]), cps[0].layers[0].qsa_pooled.ctx == null, cps[0].layers[1].qsa_pooled.ctx == null });
         try testing.expect(!checkpointHasQsaPooled(&cps[0]));
@@ -5836,7 +5836,7 @@ test "commitQsaHistoryToLatest drops partial pooled banks on mid-layer failure a
 
         mlx.fault.arm(eval_call);
         defer mlx.fault.disarm();
-        try expectError(error.MlxError, attachQsaHistoryToLatest(&cps, &live, s));
+        try expectError(error.TensorError, attachQsaHistoryToLatest(&cps, &live, s));
         try testing.expect(mlx.fault.didFire());
         try testing.expect(!checkpointHasQsaPooled(&cps[1]));
         try testing.expect(checkpointHasQsaPooled(&cps[0]));
@@ -6417,7 +6417,7 @@ test "unpackLoopGdnBlob rejects corrupt headers without trapping" {
         fn run(le_in: *LoopLayerExtra, bytes: []const u8, st: mlx.mlx_stream) !void {
             const arr = try mlx.newData(bytes.ptr, &[_]c_int{@intCast(bytes.len)}, .uint8);
             defer _ = mlx.mlx_array_free(arr);
-            try expectError(error.MlxError, unpackLoopGdnBlob(le_in, arr, st));
+            try expectError(error.TensorError, unpackLoopGdnBlob(le_in, arr, st));
         }
     }.run;
 
@@ -6517,7 +6517,7 @@ test "deephunt: unpackPendingLoopExtra rejects loop pass-count mismatch and asym
         try mlx.check(mlx.mlx_ones(&le.pending_a, &[_]c_int{ 2, 2, 8, 16 }, 4, .bfloat16, s));
         try mlx.check(mlx.mlx_ones(&le.pending_b, &[_]c_int{ 2, 2, 8, 16 }, 4, .bfloat16, s));
         le.pending_is_qsa = true;
-        try expectError(error.MlxError, unpackPendingLoopExtra(&entry, s));
+        try expectError(error.TensorError, unpackPendingLoopExtra(&entry, s));
         try testing.expect(!le.extra_kv.?.entries[0].initialized);
     }
 
@@ -6529,7 +6529,7 @@ test "deephunt: unpackPendingLoopExtra rejects loop pass-count mismatch and asym
         try mlx.check(mlx.mlx_ones(&le.pending_a, &[_]c_int{ 2, 2, 8, 16 }, 4, .bfloat16, s));
         try mlx.check(mlx.mlx_ones(&le.pending_b, &[_]c_int{ 1, 2, 8, 16 }, 4, .bfloat16, s));
         le.pending_is_qsa = true;
-        try expectError(error.MlxError, unpackPendingLoopExtra(&entry, s));
+        try expectError(error.TensorError, unpackPendingLoopExtra(&entry, s));
     }
 
     // 3. Core GDN stacked extra-pass state with E=2 unpacked into E=1 slot must return an error, not silently succeed.
@@ -6540,7 +6540,7 @@ test "deephunt: unpackPendingLoopExtra rejects loop pass-count mismatch and asym
         try mlx.check(mlx.mlx_ones(&le.pending_a, &[_]c_int{ 2, 3, 8 }, 3, .bfloat16, s));
         try mlx.check(mlx.mlx_ones(&le.pending_b, &[_]c_int{ 2, 2, 4, 4 }, 4, .float32, s));
         le.pending_is_qsa = false;
-        try expectError(error.MlxError, unpackPendingLoopExtra(&entry, s));
+        try expectError(error.TensorError, unpackPendingLoopExtra(&entry, s));
         try testing.expect(!le.extra_ssm[0].initialized);
     }
 
@@ -6552,14 +6552,14 @@ test "deephunt: unpackPendingLoopExtra rejects loop pass-count mismatch and asym
         var v_bf = mlx.mlx_array_new();
         defer _ = mlx.mlx_array_free(v_bf);
         try mlx.check(mlx.mlx_ones(&v_bf, &[_]c_int{ 1, 2, 8, 16 }, 4, .bfloat16, s));
-        try expectError(error.MlxError, sliceExtraKvToPos(a, k_u8, v_bf, 4, s));
-        try expectError(error.MlxError, splitExtraKvForDisk(a, k_u8, v_bf, s));
+        try expectError(error.TensorError, sliceExtraKvToPos(a, k_u8, v_bf, 4, s));
+        try expectError(error.TensorError, splitExtraKvForDisk(a, k_u8, v_bf, s));
 
         var k_f32 = mlx.mlx_array_new();
         defer _ = mlx.mlx_array_free(k_f32);
         try mlx.check(mlx.mlx_ones(&k_f32, &[_]c_int{ 1, 2, 8, 16 }, 4, .float32, s));
-        try expectError(error.MlxError, sliceExtraKvToPos(a, k_f32, v_bf, 4, s));
-        try expectError(error.MlxError, splitExtraKvForDisk(a, k_f32, v_bf, s));
+        try expectError(error.TensorError, sliceExtraKvToPos(a, k_f32, v_bf, 4, s));
+        try expectError(error.TensorError, splitExtraKvForDisk(a, k_f32, v_bf, s));
 
         var entry: SSMCacheEntry = .{ .conv_state = .{ .ctx = null }, .ssm_state = .{ .ctx = null }, .initialized = false };
         defer ssmFreeQsaState(&entry);
@@ -6567,7 +6567,7 @@ test "deephunt: unpackPendingLoopExtra rejects loop pass-count mismatch and asym
         try mlx.check(mlx.mlx_ones(&le.pending_a, &[_]c_int{ 1, 2, 8, 16 }, 4, .float32, s));
         try mlx.check(mlx.mlx_ones(&le.pending_b, &[_]c_int{ 1, 2, 8, 16 }, 4, .bfloat16, s));
         le.pending_is_qsa = true;
-        try expectError(error.MlxError, unpackPendingLoopExtra(&entry, s));
+        try expectError(error.TensorError, unpackPendingLoopExtra(&entry, s));
     }
 }
 

@@ -170,7 +170,7 @@ const fwd = @import("mistral5_forward.zig");
 const mlp = @import("mistral5_mlp.zig");
 const nax = @import("mistral5_mxfp4_nax.zig");
 const W = @import("mistral5_weights.zig");
-const Ops = @import("../mlx_ops.zig").Ops;
+const Ops = @import("../tensor_ops.zig").Ops;
 
 // The serving NAX entry point returns the mixed vector. Stop its registered
 // projection kernels one dispatch earlier to keep the unweighted W2 rows.

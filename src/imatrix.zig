@@ -29,7 +29,7 @@
 
 const std = @import("std");
 const shared_cell = @import("shared_cell.zig");
-const mlx = @import("mlx.zig");
+const mlx = @import("tensor.zig");
 const safetensors = @import("safetensors.zig");
 const log = @import("log.zig");
 const offline = @import("arch/offline.zig");
@@ -54,7 +54,7 @@ fn hostBytes(a: std.mem.Allocator, s: mlx.mlx_stream, x: mlx.mlx_array) ![]u8 {
     try mlx.check(mlx.mlx_contiguous(&c, x, false, s));
     try mlx.check(mlx.mlx_array_eval(c));
     const n = mlx.mlx_array_size(c) * mlx.mlx_array_itemsize(c);
-    const data: [*]const u8 = @ptrCast(mlx.mlx_array_data_uint8(c) orelse return error.MlxArrayDataNull);
+    const data: [*]const u8 = @ptrCast(mlx.mlx_array_data_uint8(c) orelse return error.TensorArrayDataNull);
     return a.dupe(u8, data[0..n]);
 }
 

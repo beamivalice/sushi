@@ -1,7 +1,7 @@
 //! Flash-Next's trunk-level batched MTP head forward step behind Rank 1 `arch/drafter.zig`
 //! (`Drafter.forwardBatchedStep`). Strictly below `generate.zig` (zero `Generator`, `mtp_policy`,
 //! or `mtp_round` imports); chain orchestration and sampling stay in `mtp_round.zig`.
-const mlx = @import("../mlx.zig");
+const mlx = @import("../tensor.zig");
 const arch_cooler = @import("../arch/handle.zig");
 const mtp_mod = @import("../mtp.zig");
 const spec_types = @import("../spec_types.zig");

@@ -1,7 +1,7 @@
 //! A bounded list of MLX arrays freed together, and the affine-width reader the eager graphs dequantize by.
 //! Shared by every arch that builds a short eager graph, so it is named by capability.
 const std = @import("std");
-const mlx = @import("mlx.zig");
+const mlx = @import("tensor.zig");
 const Arr = mlx.mlx_array;
 
 pub const Ops = struct {

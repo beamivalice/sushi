@@ -5,7 +5,7 @@
 //! expressed as explicit comptime `TokenConfig` fields (`probe_grammar_off`, `flat_logits`, `settle_bf16`, `log_tag`)
 //! rather than drifting copy-paste.
 const std = @import("std");
-const mlx = @import("../../mlx.zig");
+const mlx = @import("../../tensor.zig");
 const core = @import("../core.zig");
 const fixed_ring = @import("fixed_ring.zig");
 const log = @import("../../log.zig");

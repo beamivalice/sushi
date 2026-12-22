@@ -7,7 +7,7 @@
 //! `had_table` upload). Uses ONE shared set of metallib PSOs (`sushi_trellis_stq_embed_*`) for all archs.
 const std = @import("std");
 const trellis_call = @import("call.zig");
-const mlx = @import("mlx_host").mlx;
+const mlx = @import("tensor_host").tensor;
 const host_side = @import("host_side.zig");
 const format = @import("expert_trellis.zig");
 const trunk_gemm = @import("trunk_gemm.zig");

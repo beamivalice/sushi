@@ -5,7 +5,7 @@
 //! `qwen4` + `dsv41` so `bento` links the exact same `{cooler, exl3, qwen4, dsv41, bento}.o`
 //! units compiled for `sushi` with zero second compilation.
 const build_options = @import("build_options");
-pub const mlx = @import("mlx.zig");
+pub const tensor = @import("tensor.zig");
 pub const io_util = @import("io_util.zig");
 pub const log = @import("log.zig");
 pub const unit_split = @import("unit_split.zig");

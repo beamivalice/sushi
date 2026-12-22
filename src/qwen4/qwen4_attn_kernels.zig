@@ -4,7 +4,7 @@
 
 const std = @import("std");
 const arch_msl = @import("msl.zig");
-const mlx = @import("../mlx.zig");
+const mlx = @import("../tensor.zig");
 const trunk_mod = @import("../trunk.zig");
 const linear_mod = @import("../linear.zig");
 const nax_gate = @import("../nax_gate.zig");

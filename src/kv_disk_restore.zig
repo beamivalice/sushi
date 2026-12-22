@@ -10,10 +10,10 @@ const shared_cell = @import("shared_cell.zig");
 const io_util = @import("io_util.zig");
 const xxh3 = @import("xxh3.zig");
 const prefix_vfs = @import("prefix/store.zig");
-const mlx = @import("mlx.zig");
+const mlx = @import("tensor.zig");
 const kv_quant = @import("kv_quant.zig");
 const trunk = @import("trunk.zig");
-const mlx_pages = @import("mlx_pages.zig");
+const mlx_pages = @import("tensor_pages.zig");
 const log = @import("log.zig");
 const timeline = @import("timeline_trace.zig");
 const disk_placement = @import("disk_placement.zig");
@@ -980,7 +980,7 @@ fn tryParallelRestoreKv(
         const rel = try std.fmt.allocPrint(aa, "e{d}/c{d:0>6}.safetensors", .{ entry_id, ci });
         const pf = vfs.pinFile(allocator, rel) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
-            else => return error.MlxError,
+            else => return error.TensorError,
         };
         const checked = aa.alloc(bool, pf.placed.len) catch |err| {
             vfs.unpinFile(allocator, pf, &.{});
@@ -1000,32 +1000,32 @@ fn tryParallelRestoreKv(
         var head_idx_opt: ?usize = null;
         for (pf.placed, 0..) |pl, bi| {
             if (pl.tensor != prefix_vfs.UNTAGGED) continue;
-            if (head_idx_opt != null) return error.MlxError;
+            if (head_idx_opt != null) return error.TensorError;
             head_idx_opt = bi;
         }
-        const hi = head_idx_opt orelse return error.MlxError;
+        const hi = head_idx_opt orelse return error.TensorError;
         const head_pl = pf.placed[hi];
 
         // Peak 1 open FD during Phase 1 header pre-scan.
         const head_bytes = try aa.alloc(u8, head_pl.len);
         {
             const hfd = openPackNoFollowNoCache(vfs.vdir.handle, head_pl.pack) catch |err| switch (err) {
-                error.SymlinkRejected => return error.MlxError,
+                error.SymlinkRejected => return error.TensorError,
                 error.ProcessFdQuotaExceeded => return .fallback_sequential,
-                error.FileNotFound, error.InputOutput => return error.MlxError,
+                error.FileNotFound, error.InputOutput => return error.TensorError,
             };
             defer _ = std.c.close(hfd);
             _ = vfs.pinned_reads.fetchAdd(1, .monotonic);
-            if (!preadAllFd(hfd, head_bytes, head_pl.off)) return error.MlxError;
+            if (!preadAllFd(hfd, head_bytes, head_pl.off)) return error.TensorError;
         }
         if (!head_pl.verified) {
-            if (xxh3.hash(head_bytes) != head_pl.xxh) return error.MlxError;
+            if (xxh3.hash(head_bytes) != head_pl.xxh) return error.TensorError;
             checked[hi] = true;
         }
 
         const parsed = safetensors.parseHeader(aa, head_bytes) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
-            else => return error.MlxError,
+            else => return error.TensorError,
         };
         const tblocks = try aa.alloc(TensorBlockList, parsed.entries.len);
         @memset(tblocks, .{});
@@ -1033,9 +1033,9 @@ fn tryParallelRestoreKv(
             if (bi == hi) continue;
             const ti = pl.tensor & VFS_MAX_TENSORS_MASK;
             const code = pl.tensor >> VFS_AXIS_SHIFT;
-            if (ti >= tblocks.len) return error.MlxError;
+            if (ti >= tblocks.len) return error.TensorError;
             const tb = &tblocks[ti];
-            if (tb.has_blocks and tb.code != code) return error.MlxError;
+            if (tb.has_blocks and tb.code != code) return error.TensorError;
             tb.has_blocks = true;
             tb.code = code;
             try tb.blocks.append(aa, @intCast(bi));
@@ -1100,17 +1100,17 @@ fn tryParallelRestoreKv(
                     var prev_group: ?u32 = null;
                     for (tb.blocks.items) |bi| {
                         const pl = pf.placed[bi];
-                        if (prev_group != null and pl.group <= prev_group.?) return error.MlxError;
+                        if (prev_group != null and pl.group <= prev_group.?) return error.TensorError;
                         prev_group = pl.group;
-                        if (pl.len == 0 or pl.len % run_unit != 0) return error.MlxError;
+                        if (pl.len == 0 or pl.len % run_unit != 0) return error.TensorError;
                         const n_rows: u64 = pl.len / run_unit;
-                        if (n_rows > have - at) return error.MlxError;
+                        if (n_rows > have - at) return error.TensorError;
                         at += n_rows;
                     }
-                    if (at != have) return error.MlxError;
+                    if (at != have) return error.TensorError;
                 } else if (tb.code == 0 and tb.blocks.items.len == 1) {
                     const pl = pf.placed[tb.blocks.items[0]];
-                    if (pl.len != pe.nbytes) return error.MlxError;
+                    if (pl.len != pe.nbytes) return error.TensorError;
                 } else {
                     return .fallback_sequential;
                 }
@@ -1126,7 +1126,7 @@ fn tryParallelRestoreKv(
     failed_chunk.* = null;
 
     // ── Destination allocation (once per (layer, kind), zero intermediate chunk buffers) ──
-    if (!mlx.engine.isStream(s)) return error.MlxError;
+    if (!mlx.engine.isStream(s)) return error.TensorError;
     const dst_scope = mlx.engine.enter(s);
     defer dst_scope.end();
 
@@ -1145,7 +1145,7 @@ fn tryParallelRestoreKv(
             const made = try mlx_pages.reserveBuffer(&shape, sl.dtype, s);
             dsts[idx].deinit();
             dsts[idx] = made;
-            const bytes = mlx.engine.hostWritable(dsts[idx].array) catch return error.MlxError;
+            const bytes = mlx.engine.hostWritable(dsts[idx].array) catch return error.TensorError;
             if (bytes.len != total_bytes) return error.DiskCacheCorruptChunk;
             sl.dst_buf = bytes;
         }
@@ -1218,7 +1218,7 @@ fn tryParallelRestoreKv(
     // ── Phase 2: execute one parallel direct-pread wave across up to min(n_chunks, 8) workers ──
     switch (executePlannedChunkReadsParallel(allocator, vfs, per_chunk_ops)) {
         .ok => {},
-        .symlink_rejected, .corrupt => return error.MlxError,
+        .symlink_rejected, .corrupt => return error.TensorError,
         .emfile, .io_failed => return .fallback_sequential,
     }
 

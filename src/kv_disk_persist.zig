@@ -6,7 +6,7 @@
 //! `arch/prefix.zig`, or `model.zig`.
 
 const std = @import("std");
-const mlx = @import("mlx.zig");
+const mlx = @import("tensor.zig");
 const kv_quant = @import("kv_quant.zig");
 const trunk = @import("trunk.zig");
 const prefix_policy = @import("prefix_policy.zig");

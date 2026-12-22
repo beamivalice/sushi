@@ -13,7 +13,7 @@ Static-bill Cooler loads (`dsv41`, `qwen4`, `step5`) serve on **Sushi Cooler's e
 | Rank | Module (`src/billing/`) | Ownership |
 |---:|---|---|
 | 0 | `ledger.zig`, `residency.zig` | Pure `std`-only leaves: `Ledger` (11 lines, seqlock `Snapshot` & `CedeSnapshot`, `RequestTerms`, `contextFor`, `decide`, `unseenBeside`, `heldBudgetBeside`), and multi-model eviction/donor-cede/idle-sweep policy (`planLoad`, `planDonorCede`, `previewCedeShortfall`, `scanIdleEvictable`) |
-| 1 | `machine.zig` | `Ceiling`, `RawMemoryReadings`, `FitReadings`, `wiredLimitFloor`, `gpu_floor_bytes`, `transfer_bytes`, S6 `billMarginFor`/`billMarginBytes()`, `promisedActive`, `wireLimitsCommand`, `mlxCacheLimitBytes`, `settleAvailableBytes` |
+| 1 | `machine.zig` | `Ceiling`, `RawMemoryReadings`, `FitReadings`, `wiredLimitFloor`, `gpu_floor_bytes`, `transfer_bytes`, S6 `billMarginFor`/`billMarginBytes()`, `promisedActive`, `wireLimitsCommand`, `poolFreeCapBytes`, `settleAvailableBytes` |
 | 2 | `refusal.zig` | `Mem` / `MemUnit`, `userWireWarning`, `LoadMemoryRefusal`, `loadMemoryRefusalText`, `sushiAvailableLine`, budget-below formatters (`weightBudgetBelowText`) |
 | 3 | `policy.zig` | Hot-cache / SSD-first / auto-context policy (`auto_ctx_safety_pct`, `MIN_USEFUL_AUTO_CONTEXT`, `MEASURED_NET_MAX_TOKENS`), launch settings (`kvCacheFor`, `mtpChoiceFor`, `diskAskFor`, `ramAskFor`, `heldPointsBill`), `loadWarmupBytes`, `BILL_MARGIN_BYTES`, `WarmPrefix`, `CacheStorage`, `Headroom`, `requestPhases`, `kvDequantScratchBytes`, per-model off-ledger ceiling (`effectiveCeilingForConfig`, `effectiveCeilingForConfigWithOthers`, `otherModelsPromised`, uncapped `transferHeadroomNow`) |
 | 4 | `ledger_plan.zig` | MLX-free static-bill & off-ledger chunk/reach planner (`ledgerArch`, `ledgerTermsAt`, `ledgerRequestBeforeLoad`, `planReach`, `recordReach`, `ledgerAutoWindow`, `ledgerWindow`, `chooseLedgerPrefillChunk`, `tailAliasesWideArena`, `tailAliasedMeasuredArenaBytes`, `refusedBeforePlans`, `chunkHoldingContext`, `streamedWiderChunkHint`, ascending `streamedLedgerArenaChunk` / `streamedOffLedgerArenaChunk`, `resolvePrefillChunk`, `requestPrefillPick`, `adaptivePrefillWidth`, `requestPhasesFor`) |
@@ -41,7 +41,7 @@ Supporting modules:
 - **User-wire sysctls** (`vm.global_user_wire_limit`, `vm.user_wire_limit`): independent of `iogpu.wired_limit_mb`; the lower cap binds silently and slows prefill. Once per process after weights/slabs map, `refusal.warnUserWireLimit` logs a `[mem] warning:` with `machine.wireLimitsCommand` (`sudo sysctl iogpu.wired_limit_mb=<M> vm.global_user_wire_limit=<B> vm.user_wire_limit=<B>`) whenever `ownedBytesTotal() + 1 GiB` exceeds the lower user-wire cap. Suggested limits cap at `total_ram - 12 GB` (`total_ram - 4 GiB` on `<= 36 GiB` Macs).
 - **Startup GPU init & buffer-pool cap** (`gpu_mem.initGpuMemory`, `applyPoolFreeCap`):
   - Measures the idle GPU floor and caches Metal's working-set limit once at startup.
-  - Process-wide engine free-pool cap is clamped to `clamp(total_ram / 16, 2 GiB, 8 GiB)` (`mlxCacheLimitBytes`).
+  - Process-wide engine free-pool cap is clamped to `clamp(total_ram / 16, 2 GiB, 8 GiB)` (`poolFreeCapBytes`).
 
 ## Load-time preflight and streaming budgets
 

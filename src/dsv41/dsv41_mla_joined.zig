@@ -16,7 +16,7 @@
 //! `dsv41_scope.zig`, `metal_def.zig`, `nax_gate.zig`, and `mlx.zig`.
 const std = @import("std");
 const arch_msl = @import("msl.zig");
-const mlx = @import("../mlx.zig");
+const mlx = @import("../tensor.zig");
 const sc_mod = @import("dsv41_scope.zig");
 const qat_mod = @import("dsv41_qat.zig");
 const kernels = @import("dsv41_kernels.zig");

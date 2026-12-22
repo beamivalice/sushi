@@ -1,6 +1,6 @@
 //! The STQ/EXL3 encoder behind `bento`. Imports `sushi_trellis` for the codebooks and decoders.
 const std = @import("std");
-const host = @import("mlx_host");
+const host = @import("tensor_host");
 const cli_mod = @import("cli.zig");
 const sink_mod = @import("core/sink.zig");
 const qwen4_exports = @import("arch/qwen4_exports.zig");
@@ -205,7 +205,7 @@ test {
     _ = dsv41_dspark_fold;
     _ = dsv41_loop_fold;
     _ = qwen4_loop_fold;
-    if (comptime !@hasDecl(@import("mlx_host"), "has_step5") or @import("mlx_host").has_step5) _ = step5;
+    if (comptime !@hasDecl(@import("tensor_host"), "has_step5") or @import("tensor_host").has_step5) _ = step5;
     _ = encode;
     _ = fisher;
     _ = hessians;

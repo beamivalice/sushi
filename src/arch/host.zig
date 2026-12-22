@@ -8,7 +8,7 @@
 //! host-only lifecycle without touching legacy `Trunk` tables or MLX JIT warmup.
 const std = @import("std");
 const builtin = @import("builtin");
-const mlx = @import("../mlx.zig");
+const mlx = @import("../tensor.zig");
 const kv_cache = @import("../kv_cache.zig");
 const model_mod = @import("../model.zig");
 const trunk_mod = @import("../trunk.zig");

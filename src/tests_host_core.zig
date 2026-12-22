@@ -2,7 +2,7 @@
 // Run with: zig build test-host (or zig build test -Dtest-step=test-host-core)
 
 // src/exl3 reaches these through its host root.
-pub const mlx = @import("mlx.zig");
+pub const tensor = @import("tensor.zig");
 pub const log = @import("log.zig");
 pub const io_util = @import("io_util.zig");
 pub const engine_backend = @import("engine_backend.zig");

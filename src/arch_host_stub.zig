@@ -2,8 +2,8 @@
 //! supplies beside this one, under the same name. It declares exactly the names of `arch_host.zig`.
 pub const log = @import("log.zig");
 pub const io_util = @import("io_util.zig");
-pub const mlx = @import("mlx.zig");
-pub const mlx_util = @import("mlx_util.zig");
+pub const tensor = @import("tensor.zig");
+pub const mlx_util = @import("tensor_util.zig");
 pub const nax = @import("nax_gate.zig");
 pub const forward_diag = @import("forward_diag.zig");
 pub const round_cost = @import("round_cost.zig");

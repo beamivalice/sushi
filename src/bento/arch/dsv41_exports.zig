@@ -1,7 +1,7 @@
 //! Callee-side C-ABI exports (`sushi_bento_dsv41_*`) compiled inside `bento_dsv41.o`
 //! (`src/bento/arch_dsv41_unit.zig`) under `-Dunits=true`, and called directly when `-Dunits=false`/tests.
 const std = @import("std");
-const host = @import("mlx_host");
+const host = @import("tensor_host");
 const sink_mod = @import("../core/sink.zig");
 const dt = @import("dsv41_types.zig");
 const sigs = @import("dsv41_sigs.zig");

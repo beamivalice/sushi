@@ -812,7 +812,7 @@ fn expectBf16Close(_: api.Stream, got_arr: Arr, want_arr: Arr, max_abs_bar: f32)
 
 test "step5 attn: in-kernel kv8/kv6/kv4 sliding (split-K + wrapped ring) and sparse DSA match dequantized BF16 on NAX and SIMD" {
     try api.requireGpu();
-    const Ops = @import("../mlx_ops.zig").Ops;
+    const Ops = @import("../tensor_ops.zig").Ops;
     const was = api.engine.enabled;
     api.engine.enabled = true;
     defer @import("../test_support.zig").restoreEngine(was);
@@ -989,7 +989,7 @@ test "step5 attn: in-kernel kv8/kv6/kv4 sliding (split-K + wrapped ring) and spa
 test "step5 attn: sushi_step5_attn_merge compiles one PSO across varying split counts on sealed Cooler" {
     try api.requireGpu();
     const core = @import("../tensor/core.zig");
-    const Ops = @import("../mlx_ops.zig").Ops;
+    const Ops = @import("../tensor_ops.zig").Ops;
     const was_en = api.engine.enabled;
     api.engine.enabled = true;
     defer @import("../test_support.zig").restoreEngine(was_en);
@@ -1044,7 +1044,7 @@ test "step5 attn: sushi_step5_attn_merge compiles one PSO across varying split c
 
 test "step5 attn slab: layout-driven pack + sparse attention over remapped slab pages is bit-identical to the RAM sparse kernels (BF16/kv8/kv6/kv4, NAX+SIMD)" {
     try api.requireGpu();
-    const Ops = @import("../mlx_ops.zig").Ops;
+    const Ops = @import("../tensor_ops.zig").Ops;
     const was = api.engine.enabled;
     api.engine.enabled = true;
     defer @import("../test_support.zig").restoreEngine(was);

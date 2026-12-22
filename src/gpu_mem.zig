@@ -3,7 +3,7 @@ const std = @import("std");
 const shared_cell = @import("shared_cell.zig");
 const log = @import("log.zig");
 const metrics = @import("status.zig");
-const mlx = @import("mlx.zig");
+const mlx = @import("tensor.zig");
 const bills_machine = @import("billing/machine.zig");
 
 // The host test root links no MLX: a read of the live GPU there is a bug in the test, not a number.
@@ -97,9 +97,9 @@ pub fn metalAllocatedBytes() u64 {
 }
 
 /// What Metal has allocated for the process on the device, and what Cooler holds of it (active and cached).
-pub fn metalAllocated() struct { metal: u64, mlx: u64 } {
+pub fn metalAllocated() struct { metal: u64, tensor: u64 } {
     if (host_tier) return liveRead();
-    return .{ .metal = @import("metal.zig").allocatedBytes(), .mlx = engineInUse() + mlx.engine.poolFree() };
+    return .{ .metal = @import("metal.zig").allocatedBytes(), .tensor = engineInUse() + mlx.engine.poolFree() };
 }
 
 pub fn engineHeld() EngineHeld {
@@ -183,7 +183,7 @@ pub fn initGpuMemory() void {
 /// hand-rolled per-path config is exactly how `runHeadlessServe` (the mode the
 /// app always launches) came to silently eat launch flags.
 pub fn applyPoolFreeCap() void {
-    const cap = bills_machine.mlxCacheLimitBytes(metrics.getTotalMemBytes());
+    const cap = bills_machine.poolFreeCapBytes(metrics.getTotalMemBytes());
     if (cap == 0) return;
     mlx.engine.setFreeCap(cap);
 }

@@ -430,7 +430,7 @@ pub const stq_tensor = struct {
         Pair1RateUnsupported,
         PinPassUnsupported,
         TrellisCodebookTableUnknown,
-        MlxError,
+        TensorError,
         SyncFailed,
         OutOfMemory,
     };

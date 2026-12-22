@@ -5,7 +5,7 @@ const bills_policy = @import("../billing/policy.zig");
 const bills_ledger = @import("../billing/ledger_plan.zig");
 const dsv41_prefix = @import("dsv41_prefix.zig");
 const launch_state = @import("../runtime_state.zig");
-const mlx = @import("../mlx.zig");
+const mlx = @import("../tensor.zig");
 const model_parse = @import("../model_parse.zig");
 
 test "dsv41 bills: a prefill holds its restore points beside the state with a RAM tier, and only the writer's in-flight bytes SSD-first (DSV41_TINY)" {

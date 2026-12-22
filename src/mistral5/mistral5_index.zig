@@ -99,7 +99,7 @@ pub fn projectBatch(s: api.Stream, x: A, w: Weights, eps: f32, need_scores: bool
     const n_heads = wp_dims[0];
     const xn = try norm(x, w.q_input_norm, eps);
     defer api.free(xn);
-    var ops: @import("../mlx_ops.zig").Ops = .{ .s = s };
+    var ops: @import("../tensor_ops.zig").Ops = .{ .s = s };
     defer ops.deinit();
     const q = try @import("mistral5_forward.zig").linear(&ops, xn, w.wq_b);
     try mlp.check(q, .bfloat16, &.{ t, n_heads * 128 });
@@ -504,7 +504,7 @@ test "mistral5_index joined projections match serial dense, crossing and decode 
     const s = api.stream();
     const scope = api.enter(s);
     defer scope.end();
-    var o: @import("../mlx_ops.zig").Ops = .{ .s = s };
+    var o: @import("../tensor_ops.zig").Ops = .{ .s = s };
     defer o.deinit();
     const rows = @import("mistral5_model.zig").rows;
     var data: [512 * 128]f32 = undefined;

@@ -1,6 +1,6 @@
 //! Synthetic random banks for tests and the microbenches: test-only API, not part of the serving contract.
 const std = @import("std");
-const mlx = @import("mlx_host").mlx;
+const mlx = @import("tensor_host").tensor;
 const host_side = @import("host_side.zig");
 const exl3 = @import("expert_trellis.zig");
 const root = @import("root.zig");

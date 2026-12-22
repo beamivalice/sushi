@@ -40,6 +40,7 @@ pub fn layoutHash(comptime T: type) u64 {
 /// non-recursive). Used by `OpaqueBox` to avoid deep recursive layout hashing across `.o` units
 /// while keeping identical hashes across compilation units.
 pub fn typeIdentityHash(comptime T: type) u64 {
+    @setEvalBranchQuota(50_000);
     var h: u64 = 0xcbf29ce484222325;
     fnvMixTypeName(&h, @typeName(T));
     const info = @typeInfo(T);
@@ -69,7 +70,7 @@ fn fnvMixBytes(h: *u64, bytes: []const u8) void {
     h.* *%= 0x100000001b3;
 }
 
-/// Mixes a `@typeName` string after stripping unit-dependent module prefixes (`mlx_host.`, `root.`)
+/// Mixes a `@typeName` string after stripping unit-dependent module prefixes (`tensor_host.`, `root.`)
 /// and per-CU Sema numeric suffixes (`__opaque_1234`, `__struct_5678`, `__union_...`, `__enum_...`,
 /// `__anon_...`) so identical types across separate `.o` units hash identically.
 fn fnvMixTypeName(h: *u64, name: []const u8) void {
@@ -77,12 +78,12 @@ fn fnvMixTypeName(h: *u64, name: []const u8) void {
     while (i < name.len) {
         const ch = name[i];
         // Strip unit-dependent module prefixes at identifier boundaries.
-        if ((ch == 'm' or ch == 'r') and (i == 0 or switch (name[i - 1]) {
+        if ((ch == 't' or ch == 'r') and (i == 0 or switch (name[i - 1]) {
             '(', ',', ' ', '*', '?', ']', ':' => true,
             else => false,
         })) {
-            if (ch == 'm' and std.mem.startsWith(u8, name[i..], "mlx_host.")) {
-                i += "mlx_host.".len;
+            if (ch == 't' and std.mem.startsWith(u8, name[i..], "tensor_host.")) {
+                i += "tensor_host.".len;
                 continue;
             }
             if (ch == 'r' and std.mem.startsWith(u8, name[i..], "root.")) {
@@ -508,4 +509,25 @@ test "shared_cell: typeIdentityHash distinguishes same-size structs with differe
     const AsF32 = struct { x: f32, y: f32 };
     try std.testing.expectEqual(@sizeOf(AsU32), @sizeOf(AsF32));
     try std.testing.expect(typeIdentityHash(AsU32) != typeIdentityHash(AsF32));
+
+    var h1: u64 = 0xcbf29ce484222325;
+    var h2: u64 = 0xcbf29ce484222325;
+    var h3: u64 = 0xcbf29ce484222325;
+    fnvMixTypeName(&h1, "tensor.Array");
+    fnvMixTypeName(&h2, "tensor_host.tensor.Array");
+    fnvMixTypeName(&h3, "root.tensor.Array");
+    try std.testing.expectEqual(h1, h2);
+    try std.testing.expectEqual(h1, h3);
+
+    var g1: u64 = 0xcbf29ce484222325;
+    var g2: u64 = 0xcbf29ce484222325;
+    fnvMixTypeName(&g1, "foo.Bar(tensor_host.tensor.Array)");
+    fnvMixTypeName(&g2, "foo.Bar(tensor.Array)");
+    try std.testing.expectEqual(g1, g2);
+
+    var n1: u64 = 0xcbf29ce484222325;
+    var n2: u64 = 0xcbf29ce484222325;
+    fnvMixTypeName(&n1, "my_tensor_host.Foo");
+    fnvMixTypeName(&n2, "my_Foo");
+    try std.testing.expect(n1 != n2);
 }

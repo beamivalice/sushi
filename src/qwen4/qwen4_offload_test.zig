@@ -10,7 +10,7 @@
 //!    `envelopeKey`, `reconfigSeats` static `N_SLABS` pin-headroom gate, and `plan.Mode.dry` no-op.
 const std = @import("std");
 const testing = std.testing;
-const mlx = @import("../mlx.zig");
+const mlx = @import("../tensor.zig");
 const api = @import("../tensor/api.zig");
 const plan = @import("../tensor/plan/plan_api.zig");
 const attn_kernels = @import("../attn_kernels.zig");

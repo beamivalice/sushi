@@ -10,7 +10,7 @@ const group_planner = @import("mtp_group_planner.zig");
 const io_util = @import("io_util.zig");
 const log = @import("log.zig");
 const timeline = @import("timeline_trace.zig");
-const mlx = @import("mlx.zig");
+const mlx = @import("tensor.zig");
 const mtp_acceptance = @import("mtp_acceptance.zig");
 const mtp_lookup = @import("mtp_lookup.zig");
 const mtp_mod = @import("mtp.zig");
@@ -104,7 +104,7 @@ fn readChainConfidence(xfm: *Trunk, draft_arrs: []const mlx.mlx_array, conf_arrs
         try mlx.check(mlx.mlx_async_eval(eval_vec));
     }
     try mlx.check(mlx.mlx_array_eval(conf_vec));
-    const data = mlx.mlx_array_data_float32(conf_vec) orelse return error.MlxArrayDataNull;
+    const data = mlx.mlx_array_data_float32(conf_vec) orelse return error.TensorArrayDataNull;
     const res = mtp_policy.mtpChainLogConf(data[0..conf_arrs.len]);
     _ = mlx.mlx_array_free(conf_vec);
     conf_vec = .{ .ctx = null };
@@ -2060,7 +2060,7 @@ pub fn mtpRoundFinish(self: *Generator, allocator: std.mem.Allocator, st: *MtpRo
     var greedy_next_pending: u32 = 0;
     if (by_draws) {
         try mlx.check(mlx.mlx_array_eval(corr_batch));
-        const d = mlx.mlx_array_data_int32(corr_batch) orelse return error.MlxArrayDataNull;
+        const d = mlx.mlx_array_data_int32(corr_batch) orelse return error.TensorArrayDataNull;
         accepted = mtpGreedyVerdict(d[0 .. 1 + m], drafts[0..m], self.completion_tokens, self.max_tokens).accepted;
     } else if (stochastic) {
         // Sharp drafts: full Leviathan ratio min(1, p/q) against the
@@ -2068,13 +2068,13 @@ pub fn mtpRoundFinish(self: *Generator, allocator: std.mem.Allocator, st: *MtpRo
         // one-hot rule min(1, target_p).
         try mlx.check(mlx.mlx_array_eval(accept_p_vec));
         const p_data = mlx.mlx_array_data_float32(accept_p_vec) orelse {
-            return error.MlxArrayDataNull;
+            return error.TensorArrayDataNull;
         };
         var q_data: ?[]const f32 = null;
         if (accept_q_vec.ctx != null) {
             try mlx.check(mlx.mlx_array_eval(accept_q_vec));
             const q_ptr = mlx.mlx_array_data_float32(accept_q_vec) orelse {
-                return error.MlxArrayDataNull;
+                return error.TensorArrayDataNull;
             };
             q_data = q_ptr[0..m];
         }
@@ -2101,7 +2101,7 @@ pub fn mtpRoundFinish(self: *Generator, allocator: std.mem.Allocator, st: *MtpRo
         if (stochastic) {
             try mlx.check(mlx.mlx_array_eval(corr_batch));
             const d = mlx.mlx_array_data_int32(corr_batch) orelse {
-                return error.MlxArrayDataNull;
+                return error.TensorArrayDataNull;
             };
             break :blk @intCast(d[accepted]);
         } else {
@@ -3398,7 +3398,7 @@ test "seeded MTP draft and correction draws replay despite unrelated MLX random 
             var graph = try mtpBatchedAcceptGraph(p, &drafts, null, 1, correction_params, s);
             defer graph.deinit();
             try mlx.check(mlx.mlx_array_eval(graph.corr_samples));
-            const corrected = mlx.mlx_array_data_int32(graph.corr_samples) orelse return error.MlxArrayDataNull;
+            const corrected = mlx.mlx_array_data_int32(graph.corr_samples) orelse return error.TensorArrayDataNull;
             out[1] = corrected[0];
             out[2] = corrected[1];
         }

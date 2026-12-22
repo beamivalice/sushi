@@ -1,8 +1,8 @@
 // Test root for the `qwen` (`qwen4`) domain (`test-qwen`).
 // Run with: zig build test -Dtest-step=test-qwen
 
-// src/exl3 reaches these through `mlx_host`.
-pub const mlx = @import("mlx.zig");
+// src/exl3 reaches these through `tensor_host`.
+pub const tensor = @import("tensor.zig");
 pub const log = @import("log.zig");
 pub const io_util = @import("io_util.zig");
 pub const engine_backend = @import("engine_backend.zig");

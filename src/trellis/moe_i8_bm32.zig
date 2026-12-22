@@ -2,7 +2,7 @@
 //! Serves mid-M expert runs (`M_expert in [17..64]`) across both `.pack` and `.tile_major` (`pair_major`) layouts
 //! and resident tile slices (`IT_STRIDE`, `OT_STRIDE`, `IT_LO`, `OT_LO`).
 const std = @import("std");
-const mlx = @import("mlx_host").mlx;
+const mlx = @import("tensor_host").tensor;
 const host_side = @import("host_side.zig");
 const exl3 = @import("expert_trellis.zig");
 const kernels = @import("expert_trellis_kernels.zig");

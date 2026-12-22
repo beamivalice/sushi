@@ -1,7 +1,7 @@
 //! Exact shared-expert reuse of cooperative F16 dot for verify rows.
 //! Routing IDs must be valid for the supplied expert bank, as in the baseline API.
 const std = @import("std");
-const mlx = @import("mlx_host").mlx;
+const mlx = @import("tensor_host").tensor;
 const host_side = @import("host_side.zig");
 const base = @import("expert_trellis_kernels.zig");
 const src_fused = @import("kernels_source_fused.zig");

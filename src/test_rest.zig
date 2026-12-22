@@ -1,7 +1,7 @@
 //! After each test (`scripts/test_runner.zig` calls `sushi_after_each`): the process state a test leaves for the next
 //! one, named and put back at rest, so the test that leaves it fails by name and the next one starts clean.
 const std = @import("std");
-const mlx = @import("mlx.zig");
+const mlx = @import("tensor.zig");
 const handle = @import("arch/handle.zig");
 
 var report: [512]u8 = undefined;
@@ -24,13 +24,13 @@ fn afterEach() callconv(.c) ?[*:0]const u8 {
     while (mlx.engine.holdCount() > held.holds) handle.engineHoldEnd();
     if (held.rest) |rest| left = rest(&w) or left;
     if (mlx.fault.armed()) {
-        w.writeAll(" the MLX fault injector armed;") catch {};
+        w.writeAll(" the tensor fault injector armed;") catch {};
         mlx.fault.disarm();
         left = true;
     }
     if (mlx.errorPending()) {
         var msg: [200]u8 = undefined;
-        w.print(" an MLX error latched ({s});", .{mlx.takeError(&msg) orelse ""}) catch {};
+        w.print(" a tensor error latched ({s});", .{mlx.takeError(&msg) orelse ""}) catch {};
         left = true;
     }
     if (!left) return null;

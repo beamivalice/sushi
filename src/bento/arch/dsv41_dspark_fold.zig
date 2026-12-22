@@ -12,7 +12,7 @@
 //!    `<adapter-dir>/dspark_markov.safetensors`.
 //! 5. Writing `<loop_dir>/folded_dspark.safetensors` atomically with self-verifying `__metadata__`.
 const std = @import("std");
-const host = @import("mlx_host");
+const host = @import("tensor_host");
 const api = @import("sushi_trellis");
 const format = api.format;
 const dsv41 = @import("dsv41.zig");

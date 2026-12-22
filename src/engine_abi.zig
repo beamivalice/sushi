@@ -1,4 +1,4 @@
-//! mlx-serve's engine table, version 1 (its `src/abi/engine.zig` and `abi/common.zig`): the extern layouts Sushi's
+//! Sushi's engine table, version 1: the extern layouts Sushi's
 //! engine dylib (`engine_dylib.zig`) exports under `entry_symbol`. Pointers Sushi never reads are opaque; every
 //! offset is pinned by the test below against the host's own pins. Std only.
 
@@ -6,7 +6,7 @@ const std = @import("std");
 
 pub const version: u32 = 1;
 /// The one symbol an engine exports: its `Engine` table.
-pub const entry_symbol = "mlx_serve_engine_v1";
+pub const entry_symbol = "sushi_engine_v1";
 pub const no_token: u32 = 0xffff_ffff;
 
 pub fn Span(comptime T: type) type {
@@ -289,7 +289,7 @@ test "engine abi: Caps bits, enum tags and the entry symbol are mlx-serve's" {
     try testing.expectEqual(@as(u8, 2), @intFromEnum(EventKind.finished));
     try testing.expectEqual(@as(u8, 3), @intFromEnum(Reason.failed));
     try testing.expectEqual(@as(u8, 1), @intFromEnum(Action.stop));
-    try testing.expectEqualStrings("mlx_serve_engine_v1", entry_symbol);
+    try testing.expectEqualStrings("sushi_engine_v1", entry_symbol);
 }
 
 test "engine abi: a request is refused by the first capability it needs and the engine lacks" {

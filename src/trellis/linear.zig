@@ -4,7 +4,7 @@
 //! host from the known row order, so no GPU drain.
 const std = @import("std");
 const trellis_call = @import("call.zig");
-const mlx = @import("mlx_host").mlx;
+const mlx = @import("tensor_host").tensor;
 const host_side = @import("host_side.zig");
 const device = @import("sushi_device");
 const exl3 = @import("expert_trellis.zig");
@@ -2942,7 +2942,7 @@ test "exl3 linear: splitShared zeroes freed output handles on partial slice or r
             break;
         } else |err| {
             mlx.armLatchingFaultForTest(0);
-            try t.expectEqual(error.MlxError, err);
+            try t.expectEqual(error.TensorError, err);
             mlx.dropLatchedErrorUnless(had);
             try t.expect(outs[0].ctx == null);
             try t.expect(outs[1].ctx == null);

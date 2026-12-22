@@ -2,7 +2,7 @@
 //! Dispatches via `arch/vtable.zig` (zero `registry.zig`).
 const std = @import("std");
 const model = @import("../model.zig");
-const mlx = @import("../mlx.zig");
+const mlx = @import("../tensor.zig");
 const model_handle = @import("../model_handle.zig");
 const trunk = @import("../trunk.zig");
 const hidden_capture = @import("../hidden_capture.zig");

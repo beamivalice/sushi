@@ -1,9 +1,9 @@
 // Unit tests extracted from src/kv_cache.zig.
 const std = @import("std");
-const mlx = @import("mlx.zig");
-const mlx_util = @import("mlx_util.zig");
+const mlx = @import("tensor.zig");
+const mlx_util = @import("tensor_util.zig");
 const kv_quant = @import("kv_quant.zig");
-const mlx_pages = @import("mlx_pages.zig");
+const mlx_pages = @import("tensor_pages.zig");
 const model_mod = @import("model.zig");
 const model_handle = @import("model_handle.zig");
 const trunk = @import("trunk.zig");
@@ -1740,7 +1740,7 @@ test "growQuantBuf else-arm: a faulted zeros leaves the old buffer owned (no dou
             // Not reached for k in 1..=n_ops; free the replacement in case.
             buf.deinit();
         } else |err| {
-            try testing.expectEqual(error.MlxError, err);
+            try testing.expectEqual(error.TensorError, err);
             try testing.expect(did);
             fired += 1;
             // This free must be legal; it is the assertion.
@@ -1785,7 +1785,7 @@ test "KVCache dense update: a faulted op leaves no freed view handle in the entr
             const r = cache.update(0, kv, kv, s, 0);
             const did = mlx.fault.didFire();
             mlx.fault.disarm();
-            try expectError(error.MlxError, r);
+            try expectError(error.TensorError, r);
             try testing.expect(did);
             // The views are built last, K then V: a fault before a view's own build leaves it empty.
             if (k + 1 < n_ops.*) try testing.expect(cache.entries[0].key_view.ctx == null);
@@ -2689,7 +2689,7 @@ test "KVCache: growToReservation and preallocateGlobalLayer recover cleanly afte
     }
     const err_res = cache.growToReservation(s);
     try testing.expect(!mlx.engine.fault.armed());
-    try expectError(error.MlxError, err_res);
+    try expectError(error.TensorError, err_res);
     mlx.dropLatchedErrorUnless(false);
 
     // `keys` grew to 512 while `values` stayed at 256; `inPlaceCapacity` must report the minimum (256), never 512.
@@ -2710,7 +2710,7 @@ test "KVCache: growToReservation and preallocateGlobalLayer recover cleanly afte
     mlx.engine.fault.arm(2);
     const err_pre = cache.preallocateGlobalLayer(0, 1, heads, hd, hd, .bfloat16, s);
     try testing.expect(!mlx.engine.fault.armed());
-    try expectError(error.MlxError, err_pre);
+    try expectError(error.TensorError, err_pre);
     mlx.dropLatchedErrorUnless(false);
 
     try testing.expectEqual(@as(usize, 1024), KVCache.bufferCapacity(e.keys.array));
@@ -2787,7 +2787,7 @@ test "KVCache: affine KV8 preallocateGlobalLayer fault recovers cleanly via upda
     mlx.engine.fault.arm(2);
     const err_pre = cache.preallocateGlobalLayer(0, 1, heads, hd, hd, .bfloat16, s);
     try testing.expect(!mlx.engine.fault.armed());
-    try expectError(error.MlxError, err_pre);
+    try expectError(error.TensorError, err_pre);
     mlx.dropLatchedErrorUnless(false);
 
     try testing.expectEqual(@as(usize, 1024), KVCache.bufferCapacity(e.keys.array));
@@ -2820,7 +2820,7 @@ test "KVCache: affine KV8 preallocateGlobalLayer fault recovers cleanly via upda
     mlx.engine.fault.arm(2);
     const err_ga = cache.growAhead(1024, s);
     try testing.expect(!mlx.engine.fault.armed());
-    try expectError(error.MlxError, err_ga);
+    try expectError(error.TensorError, err_ga);
     mlx.dropLatchedErrorUnless(false);
     const grown_k = KVCache.bufferCapacity(e.keys.array);
     try testing.expect(grown_k > 1024);
@@ -2838,7 +2838,7 @@ test "KVCache: affine KV8 preallocateGlobalLayer fault recovers cleanly via upda
     mlx.engine.fault.arm(2);
     const err_sh = cache.shrinkToRows(s);
     try testing.expect(!mlx.engine.fault.armed());
-    try expectError(error.MlxError, err_sh);
+    try expectError(error.TensorError, err_sh);
     mlx.dropLatchedErrorUnless(false);
     try testing.expectEqual(@as(usize, 257), KVCache.bufferCapacity(e.keys.array));
     try testing.expectEqual(grown_k, KVCache.bufferCapacity(e.values.array));

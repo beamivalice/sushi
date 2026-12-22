@@ -913,7 +913,7 @@ test "attachPrefixCache: lazy_disk_persist arms for RAM+SSD non-SSD-first, disab
 }
 
 test "rearmDiskTier: marks pre-existing eligible RAM entries disk_dirty when arming lazy_disk_persist" {
-    const mlx = @import("../mlx.zig");
+    const mlx = @import("../tensor.zig");
     const saved_wt = prefix_cache_mod.disk_write_through_override;
     const saved_disk_flag = server_state.shared().prefix_cache_disk_flag;
     const saved_srv_disk = server_state.serverDiskCacheGb();
@@ -1056,7 +1056,7 @@ test "prefix attach: load mode defers startup enforceBudget and runs background 
 }
 
 test "rearmDiskTier: media identity distinguishes foreign vision disk entries from text-only and same-vision RAM entries" {
-    const mlx = @import("../mlx.zig");
+    const mlx = @import("../tensor.zig");
     try mlx.requireGpu();
     const saved_wt = prefix_cache_mod.disk_write_through_override;
     const saved_disk_flag = server_state.shared().prefix_cache_disk_flag;

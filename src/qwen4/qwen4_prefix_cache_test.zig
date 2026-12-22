@@ -1,7 +1,7 @@
 const pc = @import("../prefix_cache.zig");
 const qwen4_mtp = @import("qwen4_mtp.zig");
 const std = @import("std");
-const mlx = @import("../mlx.zig");
+const mlx = @import("../tensor.zig");
 const safetensors = @import("../safetensors.zig");
 const trunk_mod = @import("../trunk.zig");
 const qwen4_qsa_state = @import("qwen4_qsa_state.zig");
@@ -2152,7 +2152,7 @@ test "sliceQsaHistoryOntoCheckpoint fails when any of its MLX calls fails" {
             try testing.expect(checkpointHasQsaPooled(&dst));
             break;
         }
-        try expectError(error.MlxError, r);
+        try expectError(error.TensorError, r);
         try testing.expect(!checkpointHasQsaPooled(&dst));
         try testing.expect(dst.layers[1].conv_state.ctx != null);
         // Strong exception safety at every fault site (including `mlx_eval` at `k == eval_call`):
@@ -2192,7 +2192,7 @@ test "attach/handoff/commit QSA history fail whole when any of their MLX calls f
                 try testing.expect(checkpointHasQsaPooled(&cps[0]));
                 break;
             }
-            try expectError(error.MlxError, r);
+            try expectError(error.TensorError, r);
             try testing.expect(!checkpointHasQsaPooled(&cps[0]));
         }
     }

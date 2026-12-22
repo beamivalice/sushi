@@ -1,5 +1,5 @@
 const std = @import("std");
-const mlx = @import("mlx.zig");
+const mlx = @import("tensor.zig");
 const model_mod = @import("model.zig");
 const vision_mod = @import("vision.zig");
 const vision_emb_cache = @import("vision_emb_cache.zig");
@@ -592,8 +592,8 @@ pub const EncodeRun = struct {
             combined = mlx.mlx_array_new();
             if (mlx.mlx_concatenate_axis(&combined, cat_vec, 1, vision_enc.s) != 0) {
                 _ = mlx.mlx_array_free(combined);
-                const settled = mlx.settledErrorName(error.MlxError);
-                return self.fail(if (std.mem.eql(u8, settled, "MlxError")) "ConcatenateFailed" else settled);
+                const settled = mlx.settledErrorName(error.TensorError);
+                return self.fail(if (std.mem.eql(u8, settled, "TensorError")) "ConcatenateFailed" else settled);
             }
             for (self.emb_parts.items) |e| freeVisionArray(e);
             self.emb_parts.clearRetainingCapacity();
@@ -624,7 +624,7 @@ pub const EncodeRun = struct {
         const n_elems = std.math.mul(usize, rows, out_dim) catch return;
         const len = std.math.mul(usize, n_elems, eb) catch return;
         if (len == 0 or len > cache.max_bytes) return;
-        if (mlx.mlx_array_eval(emb) != 0) return error.MlxError;
+        if (mlx.mlx_array_eval(emb) != 0) return error.TensorError;
         const st = mlx.mlx_array_strides(emb);
         if (st[2] != 1 or (rows > 1 and st[1] != out_dim)) return;
         const ptr: ?[*]const u8 = switch (dt) {

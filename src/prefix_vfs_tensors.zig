@@ -14,7 +14,7 @@
 
 const std = @import("std");
 const xxh3 = @import("xxh3.zig");
-const mlx = @import("mlx.zig");
+const mlx = @import("tensor.zig");
 const prefix_vfs = @import("prefix/store.zig");
 const st = @import("safetensors.zig");
 const log = @import("log.zig");
@@ -491,7 +491,7 @@ fn parseLayout(aa: Allocator, head: []const u8, tags: []const u32, hi: usize) !L
 
 /// Loads `path` directly from its VFS blocks into Cooler Metal buffers (when `s` is Cooler's stream) or evaluated MLX
 /// arrays, checking each block's XXH3 hash with no layer lock held. A block whose checksum fails, or a file that does
-/// not parse, raises `error.MlxError`.
+/// not parse, raises `error.TensorError`.
 pub fn loadTensors(vfs: *Vfs, path: []const u8, s: mlx.mlx_stream) !Loaded {
     const src = Source.open(vfs, path) catch |e| return loadError(path, e);
     defer src.close();
@@ -528,16 +528,16 @@ fn loadPinned(src: *Source, s: mlx.mlx_stream) !Loaded {
 }
 
 /// Loads an in-memory safetensors image directly into Cooler Metal buffers or MLX arrays. A buffer that does not parse
-/// raises `error.MlxError`.
+/// raises `error.TensorError`.
 pub fn loadBytes(allocator: Allocator, bytes: []const u8, s: mlx.mlx_stream) !Loaded {
     return st.loadBytes(allocator, bytes, s) catch |e| switch (e) {
         error.OutOfMemory => e,
-        else => error.MlxError,
+        else => error.TensorError,
     };
 }
 
 /// The pinned file `path`'s tensors read into the bytes `sink` names, each block checked as `loadTensors` checks it, and
-/// no array made; its metadata, in `aa`. A file that does not parse or a block that fails raises `error.MlxError`.
+/// no array made; its metadata, in `aa`. A file that does not parse or a block that fails raises `error.TensorError`.
 pub fn readInto(vfs: *Vfs, path: []const u8, aa: Allocator, sink: Sink) ![]const MetaPair {
     return readIntoOr(vfs, path, aa, sink) catch |e| loadError(path, e);
 }
@@ -679,7 +679,7 @@ pub const Reader = struct {
     }
 
     /// Pins the file `path` and queues the read of each tensor `sink` takes; its metadata, in `aa`. Before the first
-    /// `step`. A file that does not parse raises `error.MlxError`.
+    /// `step`. A file that does not parse raises `error.TensorError`.
     pub fn add(self: *Reader, path: []const u8, aa: Allocator, sink: Sink) ![]const MetaPair {
         return self.addOr(path, aa, sink) catch |e| loadError(path, e);
     }
@@ -704,7 +704,7 @@ pub const Reader = struct {
     }
 
     /// Reads the next blocks in pack order: one whatever its size, then those that fit in `max_bytes`. False once
-    /// every queued block is read. A block that fails its hash raises `error.MlxError`.
+    /// every queued block is read. A block that fails its hash raises `error.TensorError`.
     pub fn step(self: *Reader, max_bytes: u64) !bool {
         return self.stepOr(max_bytes) catch |e| loadError(self.failed orelse "a planned read", e);
     }
@@ -740,7 +740,7 @@ pub const Reader = struct {
 pub fn readBytesInto(bytes: []const u8, aa: Allocator, sink: Sink) ![]const MetaPair {
     return st.readBytesInto(bytes, aa, sink) catch |e| switch (e) {
         error.OutOfMemory => e,
-        else => error.MlxError,
+        else => error.TensorError,
     };
 }
 
@@ -801,7 +801,7 @@ fn loadError(path: []const u8, err: anyerror) anyerror {
     return switch (err) {
         error.VfsCorrupt, error.SafetensorsCorrupt => blk: {
             log.warn("  [prefix-vfs] {s}: {s}\n", .{ path, @errorName(err) });
-            break :blk error.MlxError;
+            break :blk error.TensorError;
         },
         else => err,
     };

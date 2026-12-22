@@ -2,7 +2,7 @@
 
 const std = @import("std");
 const expectError = @import("../test_expect.zig").expectError;
-const mlx = @import("../mlx.zig");
+const mlx = @import("../tensor.zig");
 const device = @import("sushi_device");
 const route = @import("route.zig");
 const core = @import("core.zig");
@@ -353,7 +353,7 @@ test "a slice update whose write was refused is still owed: the next read of the
     core.fault.arm(1);
     const refused = mlx.check(mlx.mlx_array_eval(written));
     core.fault.disarm();
-    try t_std.expectError(error.MlxError, refused);
+    try t_std.expectError(error.TensorError, refused);
     try t_std.expect(mlx.takeErrorIf("PoolOverBudget"));
     try mlx.check(mlx.mlx_array_eval(written));
     try t_std.expectEqualSlices(f32, &.{ 1, 2, 3, 9, 9, 9 }, mlx.mlx_array_data_float32(written).?[0..6]);
@@ -618,7 +618,7 @@ test "an op the engine lacks, and a threadgroup past the pipeline's limit, are r
     defer _ = mlx.mlx_array_free(b);
     var o: A = .{};
     // A mean over integers keeps MLX's promotion, which the engine has not ported.
-    try t_std.expectError(error.MlxError, mlx.check(mlx.mlx_mean_axis(&o, b, 0, false, s)));
+    try t_std.expectError(error.TensorError, mlx.check(mlx.mlx_mean_axis(&o, b, 0, false, s)));
     try t_std.expect(std.mem.indexOf(u8, mlx.takeError(&buf).?, "a mean over a dtype that is not float") != null);
 
     const names_in = [_][*:0]const u8{"x"};
@@ -641,7 +641,7 @@ test "an op the engine lacks, and a threadgroup past the pipeline's limit, are r
     try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(cfg, 4096, 1, 1));
     var outs = mlx.mlx_vector_array_new();
     defer _ = mlx.mlx_vector_array_free(outs);
-    try t_std.expectError(error.MlxError, mlx.check(mlx.mlx_fast_metal_kernel_apply(&outs, k, inputs, cfg, s)));
+    try t_std.expectError(error.TensorError, mlx.check(mlx.mlx_fast_metal_kernel_apply(&outs, k, inputs, cfg, s)));
     try t_std.expect(mlx.takeThreadgroupLimit() != null);
 }
 
@@ -2156,7 +2156,7 @@ test "matmul: SUSHI_ENABLE_TF32 reads canonical with MLX_ENABLE_TF32 fallback, c
 
 test "matmul: under a plan, split-K asks its partials at their most partitions whatever the product's sizes, so the largest product a probe records holds every smaller one" {
     try mlx.requireGpu();
-    const Ops = @import("../mlx_ops.zig").Ops;
+    const Ops = @import("../tensor_ops.zig").Ops;
     const plan = @import("plan/plan_api.zig");
     const al = std.testing.allocator;
     const was = route.enabled;
@@ -2196,7 +2196,7 @@ test "matmul: under a plan, split-K asks its partials at their most partitions w
 test "matmul: under a plan, NAX split-K asks its partials at no fewer partitions than a smaller inner axis takes" {
     try mlx.requireGpu();
     if (!(try @import("matmul.zig").gpu()).nax) return error.SkipZigTest;
-    const Ops = @import("../mlx_ops.zig").Ops;
+    const Ops = @import("../tensor_ops.zig").Ops;
     const plan = @import("plan/plan_api.zig");
     const al = std.testing.allocator;
     const was = route.enabled;
@@ -2238,7 +2238,7 @@ test "matmul: under a plan, NAX split-K asks its partials at no fewer partitions
 
 test "matmul: matmulInto validates dst shape and aliasing, and matches matmul's dot path at 1x1" {
     try mlx.requireGpu();
-    const Ops = @import("../mlx_ops.zig").Ops;
+    const Ops = @import("../tensor_ops.zig").Ops;
     const was = route.enabled;
     route.enabled = true;
     defer @import("../test_support.zig").restoreEngine(was);
@@ -2253,22 +2253,22 @@ test "matmul: matmulInto validates dst shape and aliasing, and matches matmul's 
         const a = try o.zeros(&.{ 2, 16 }, .float32);
         const b = try o.zeros(&.{ 16, 8 }, .float32);
         const buf = try o.zeros(&.{ 8, 2 }, .float32);
-        try expectError(error.MlxError, mlx.check(route.matmulInto(a, b, try o.transpose(buf, &.{ 1, 0 }))));
+        try expectError(error.TensorError, mlx.check(route.matmulInto(a, b, try o.transpose(buf, &.{ 1, 0 }))));
         mlx.checkError() catch {};
-        try expectError(error.MlxError, mlx.check(route.matmulInto(a, b, try o.zeros(&.{ 2, 8 }, .bfloat16))));
+        try expectError(error.TensorError, mlx.check(route.matmulInto(a, b, try o.zeros(&.{ 2, 8 }, .bfloat16))));
         mlx.checkError() catch {};
-        try expectError(error.MlxError, mlx.check(route.matmulInto(a, b, try o.zeros(&.{ 8, 2 }, .float32))));
+        try expectError(error.TensorError, mlx.check(route.matmulInto(a, b, try o.zeros(&.{ 8, 2 }, .float32))));
         mlx.checkError() catch {};
-        try expectError(error.MlxError, mlx.check(route.matmulInto(a, b, try o.zeros(&.{16}, .float32))));
+        try expectError(error.TensorError, mlx.check(route.matmulInto(a, b, try o.zeros(&.{16}, .float32))));
         mlx.checkError() catch {};
     }
 
     {
         const a = try o.zeros(&.{ 16, 16 }, .float32);
         const b = try o.zeros(&.{ 16, 16 }, .float32);
-        try expectError(error.MlxError, mlx.check(route.matmulInto(a, b, a)));
+        try expectError(error.TensorError, mlx.check(route.matmulInto(a, b, a)));
         mlx.checkError() catch {};
-        try expectError(error.MlxError, mlx.check(route.matmulInto(a, b, b)));
+        try expectError(error.TensorError, mlx.check(route.matmulInto(a, b, b)));
         mlx.checkError() catch {};
     }
 

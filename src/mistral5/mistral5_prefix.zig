@@ -1,7 +1,7 @@
 //! Detached checkpoints. GDP needs full state, attention only the committed row prefixes.
 const std = @import("std");
 const api = @import("../tensor/api.zig");
-const mlx = @import("../mlx.zig");
+const mlx = @import("../tensor.zig");
 const log = @import("../log.zig");
 const vt = @import("../prefix_vfs_tensors.zig");
 const trunk = @import("../trunk.zig");

@@ -392,7 +392,7 @@ test "admission combines Qwen and peer-model reservations in either order" {
 }
 
 test "handoffHistory settles the MLX error latch and leaves no partial QSA banks on failure" {
-    const mlx = @import("../mlx.zig");
+    const mlx = @import("../tensor.zig");
     const qwen4_sched = @import("qwen4_sched.zig");
     const qsa_state = @import("qwen4_qsa_state.zig");
     const s = mlx.engine.stream();
@@ -448,10 +448,10 @@ test "handoffHistory settles the MLX error latch and leaves no partial QSA banks
 }
 
 test "releaseRequestState frees grouped Cooler slot SSM/QSA state, detaches group without re-exporting on repack, and drops cleanly" {
-    const mlx = @import("../mlx.zig");
+    const mlx = @import("../tensor.zig");
     try mlx.requireGpu();
     const ta = testing.allocator;
-    const mlx_pages = @import("../mlx_pages.zig");
+    const mlx_pages = @import("../tensor_pages.zig");
     const qsa_state = @import("qwen4_qsa_state.zig");
     const qwen4_ssm_group = @import("qwen4_ssm_group.zig");
     const ssm_cache = @import("../ssm_cache.zig");

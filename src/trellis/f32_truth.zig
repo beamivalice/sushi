@@ -1,7 +1,7 @@
 //! Test helpers for the f32-truth bars: a bank decoded once to a dense f32 twin on the host, a clamped SwiGLU expert
 //! and a routed sum in f64 against which the grouped chains are scored by relative RMS.
 const std = @import("std");
-const mlx = @import("mlx_host").mlx;
+const mlx = @import("tensor_host").tensor;
 const host_side = @import("host_side.zig");
 const kernels = @import("expert_trellis_kernels.zig");
 const exl3 = @import("expert_trellis.zig");

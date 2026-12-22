@@ -4,7 +4,7 @@
 
 const std = @import("std");
 const shared_cell = @import("shared_cell.zig");
-const mlx = @import("mlx.zig");
+const mlx = @import("tensor.zig");
 const disk_format = @import("disk_format.zig");
 const io_util = @import("io_util.zig");
 const expectError = @import("test_expect.zig").expectError;
@@ -70,7 +70,7 @@ pub const WireDtype = enum {
         };
     }
 
-    pub fn toMlx(self: WireDtype) mlx.mlx_dtype {
+    pub fn toTensor(self: WireDtype) mlx.mlx_dtype {
         return switch (self) {
             .bool_ => .bool_,
             .u8, .f8_e4m3, .f8_e5m2, .f8_e8m0 => .uint8,
@@ -404,7 +404,7 @@ pub fn parseHeaderJson(aa: Allocator, json_bytes: []const u8, data_start: u64, f
         if (dt != .string or sh != .array or offs != .array or offs.array.items.len != 2)
             return error.InvalidSafetensorsHeader;
         const wire_dtype = WireDtype.fromName(dt.string) orelse return error.InvalidSafetensorsHeader;
-        const dtype = wire_dtype.toMlx();
+        const dtype = wire_dtype.toTensor();
         const shape = try aa.alloc(c_int, sh.array.items.len);
         var nbytes: u64 = wire_dtype.itemSize();
         for (sh.array.items, shape) |d, *slot| {
@@ -516,7 +516,7 @@ pub fn makeArrayFilled(
 ) !mlx.mlx_array {
     if (mlx.engine.isStream(s)) {
         var dst: []u8 = undefined;
-        const arr = mlx.engine.hostFilled(dtype, shape, &dst) orelse return error.MlxError;
+        const arr = mlx.engine.hostFilled(dtype, shape, &dst) orelse return error.TensorError;
         errdefer _ = mlx.mlx_array_free(arr);
         if (dst.len != nbytes) return error.SafetensorsCorrupt;
         try fill(ctx, dst);
@@ -527,12 +527,12 @@ pub fn makeArrayFilled(
     if (nbytes == 0) {
         var dummy: u8 = 0;
         try fill(ctx, &.{});
-        return mlx.newData(&dummy, shape, dtype) catch return error.MlxError;
+        return mlx.newData(&dummy, shape, dtype) catch return error.TensorError;
     }
     const buf = try allocator.alloc(u8, nbytes);
     defer allocator.free(buf);
     try fill(ctx, buf);
-    return mlx.newData(buf.ptr, shape, dtype) catch return error.MlxError;
+    return mlx.newData(buf.ptr, shape, dtype) catch return error.TensorError;
 }
 
 /// Batched `mlx_eval` calls performed by `materialize`, for regression tests.

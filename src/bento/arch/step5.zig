@@ -14,8 +14,8 @@
 //! against identity Hessians), or `capture` (Hessians from a layer-major calibration capture's `calib/` directory,
 //! using Step-5's post-SiLU clamped SwiGLU for routed `down_proj` Hessians).
 const std = @import("std");
-const io_util = @import("mlx_host").io_util;
-const host = @import("mlx_host");
+const io_util = @import("tensor_host").io_util;
+const host = @import("tensor_host");
 const api = @import("sushi_trellis");
 const format = api.format;
 const codebook_tables = api.codebook_tables;

@@ -143,7 +143,7 @@ jobs:
       # Static guard: sushi.metallib contains the *_nax kernels, minos >= 26.2,
       # and the built binary links zero MLX or libc++.
       - name: Verify sushi metallib and linkage (NAX kernels + minos)
-        run: bash tests/test_mlx_staged_nax.sh
+        run: bash tests/test_tensor_staged_nax.sh
 
       # ── CLI tarball (standalone binary + libs) ──
       - name: Package CLI binary
@@ -198,7 +198,7 @@ jobs:
           "./$STAGING/bento" quant --help > /dev/null
 
           # What a host that runs this release as its engine loads.
-          nm -gU "$STAGING/lib/libsushi_engine.dylib" | grep -q ' _mlx_serve_engine_v1$'
+          nm -gU "$STAGING/lib/libsushi_engine.dylib" | grep -q ' _sushi_engine_v1$'
 
           ditto -c -k --keepParent "$STAGING" "sushi-cli.zip"
 

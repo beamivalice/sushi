@@ -1,10 +1,10 @@
 //! EXL3 trellis experts: routed MoE banks in turboderp's EXL3 format, decoded
 //! and multiplied by Metal kernels. A module, so each of Sushi's roots (`sushi`,
 //! `bento`, the engine dylib, `gen-metallib`) serves the same code through an
-//! `mlx_host` import whose root exposes `pub const mlx`, `log` and `io_util`.
+//! `tensor_host` import whose root exposes `pub const tensor`, `log` and `io_util`.
 const std = @import("std");
 const trellis_call = @import("call.zig");
-const mlx = @import("mlx_host").mlx;
+const mlx = @import("tensor_host").tensor;
 const host_side = @import("host_side.zig");
 const expectError = @import("test_expect.zig").expectError;
 pub const device = @import("sushi_device");

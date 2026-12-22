@@ -5,7 +5,7 @@
 //! or `prefix_cache_admin.zig`.
 
 const std = @import("std");
-const mlx = @import("mlx.zig");
+const mlx = @import("tensor.zig");
 const trunk_mod = @import("trunk.zig");
 const kv_quant = @import("kv_quant.zig");
 const kv_disk_cache = @import("kv_disk_cache.zig");
@@ -258,7 +258,7 @@ pub fn clampLen(len: usize, prompt_len: usize) usize {
 pub fn poisonUnreadable(d: *kv_disk_cache.DiskTier, idx: usize, err: anyerror, refusals_before: u64) void {
     if (idx >= d.entries.items.len) return;
     switch (err) {
-        error.MlxError, error.DiskCacheCorruptChunk, error.DiskCacheCorruptRing, error.DiskCacheCorruptSsm => {
+        error.TensorError, error.DiskCacheCorruptChunk, error.DiskCacheCorruptRing, error.DiskCacheCorruptSsm => {
             if (mlx.memoryRefusals() != refusals_before) {
                 log.warn("  [disk-cache] e{d} kept: its restore was refused for memory\n", .{d.entries.items[idx].id});
                 return;

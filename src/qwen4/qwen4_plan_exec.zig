@@ -4,7 +4,7 @@
 //! Pure leaf below `qwen4_forward`, `qwen4_mtp`, `qwen4_sample_plan`, `qwen4_encode_plan`,
 //! and `qwen4_plan` so forward/MTP/sample/encode paths never import `qwen4_plan.zig`.
 const std = @import("std");
-const mlx = @import("../mlx.zig");
+const mlx = @import("../tensor.zig");
 const core = @import("../tensor/core.zig");
 const plan = @import("../tensor/plan/plan_api.zig");
 const plan_host = @import("../tensor/plan/plan_host.zig");

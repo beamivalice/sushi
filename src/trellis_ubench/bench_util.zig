@@ -1,8 +1,8 @@
 //! Timing helpers for the kernel microbenches (`sushi-ubench`): a chain of dependent calls, so launch latency counts
 //! as it does in a forward, and the effective read rate of a weight against the roofline.
 const std = @import("std");
-const mlx = @import("mlx_host").mlx;
-const io_util = @import("mlx_host").io_util;
+const mlx = @import("tensor_host").tensor;
+const io_util = @import("tensor_host").io_util;
 const root = @import("sushi_trellis");
 const kernels = root.kernels;
 const synth = root.synth;

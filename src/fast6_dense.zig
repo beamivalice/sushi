@@ -21,7 +21,7 @@
 
 const custom = @import("tensor/metallib_custom.zig");
 const std = @import("std");
-const mlx = @import("mlx.zig");
+const mlx = @import("tensor.zig");
 const nax_gate = @import("nax_gate.zig");
 const fast8_dense = @import("fast8_dense.zig");
 const fast6_g1_tables = @import("fast6_g1_tables.zig");

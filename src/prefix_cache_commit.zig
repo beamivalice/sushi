@@ -4,7 +4,7 @@
 //! and `kv_disk_cache.zig`. Never imports `prefix_cache.zig`, `prefix_cache_index.zig`, or `prefix_cache_admin.zig`.
 
 const std = @import("std");
-const mlx = @import("mlx.zig");
+const mlx = @import("tensor.zig");
 const trunk_mod = @import("trunk.zig");
 const kv_quant = @import("kv_quant.zig");
 const kv_disk_cache = @import("kv_disk_cache.zig");

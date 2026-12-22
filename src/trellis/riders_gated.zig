@@ -3,7 +3,7 @@
 //! one-row affine8 qmv gives it (`qmv_fast` where K and N allow, `qmv` otherwise), which is also what the verify rows
 //! kernels give every row; a grid row is an input row, so every row is the serial kernel's bytes.
 const std = @import("std");
-const mlx = @import("mlx_host").mlx;
+const mlx = @import("tensor_host").tensor;
 const fuse = @import("fuse.zig");
 const kernels = @import("expert_trellis_kernels.zig");
 const trellis = @import("shared_trellis.zig");

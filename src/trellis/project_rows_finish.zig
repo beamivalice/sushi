@@ -1,5 +1,5 @@
 //! EXL3 multi-row finish-stage kernels and caches (plain, dynamic, RMS, RMS+KV-ring, RoPE, row-major, HC expand).
-const mlx = @import("mlx_host").mlx;
+const mlx = @import("tensor_host").tensor;
 const host_side = @import("host_side.zig");
 const kernel_src = @import("kernel_source.zig");
 const kernels = @import("expert_trellis_kernels.zig");

@@ -6,7 +6,7 @@
 //! `error.ArchitectureNotConvertible` with zero undefined symbols. Monolithic (`-Dunits=false`)
 //! and test builds wire `mistral5_exports.zig` directly via `src/bento/root.zig`.
 const std = @import("std");
-const host = @import("mlx_host");
+const host = @import("tensor_host");
 const mt = @import("mistral5_types.zig");
 const sigs = @import("mistral5_sigs.zig");
 

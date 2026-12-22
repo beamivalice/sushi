@@ -1,7 +1,7 @@
 const std = @import("std");
 const testing = std.testing;
-const mlx = @import("mlx.zig");
-const mlx_util = @import("mlx_util.zig");
+const mlx = @import("tensor.zig");
+const mlx_util = @import("tensor_util.zig");
 pub const materializedOwnedCopy = mlx_util.materializedOwnedCopy;
 const fixed_ring = @import("tensor/plan/fixed_ring.zig");
 const prefix_policy = @import("prefix_policy.zig");
@@ -2002,7 +2002,7 @@ test "ssmEvalHandles returns an error on faulted mlx_eval and ssmSnapshot falls 
         mlx.fault.arm(1);
         defer mlx.fault.disarm();
         defer mlx.dropLatchedErrorUnless(false);
-        try expectError(error.MlxError, ssmEvalHandles(&.{a}));
+        try expectError(error.TensorError, ssmEvalHandles(&.{a}));
         try testing.expect(mlx.fault.didFire());
     }
 
@@ -2093,7 +2093,7 @@ test "ssmEvalHandles returns an error on faulted mlx_eval and ssmSnapshot falls 
         mlx.fault.arm(eval_call);
         defer mlx.fault.disarm();
         defer mlx.dropLatchedErrorUnless(false);
-        try expectError(error.MlxError, ssmSnapshotExact(&src, cpu));
+        try expectError(error.TensorError, ssmSnapshotExact(&src, cpu));
         try testing.expect(mlx.fault.didFire());
     }
 
@@ -2200,7 +2200,7 @@ test "restoreSsmCheckpoint rolls back layers 0..k-1 on mid-layer failure (proof/
         mlx.armLatchingFaultForTest(fail_at);
         defer mlx.armLatchingFaultForTest(0);
         defer mlx.dropLatchedErrorUnless(false);
-        try expectError(error.MlxError, restoreSsmCheckpoint(&dst, &cp, cpu));
+        try expectError(error.TensorError, restoreSsmCheckpoint(&dst, &cp, cpu));
         try testing.expect(mlx.latchingFaultFiredForTest());
         for (&dst) |*e| {
             try testing.expect(!e.initialized);
@@ -2313,7 +2313,7 @@ test "splithunt #1108: restoreSsmCheckpoint detaches live group when layer 0 fai
     defer mlx.armLatchingFaultForTest(0);
     defer mlx.dropLatchedErrorUnless(false);
 
-    try expectError(error.MlxError, restoreSsmCheckpoint(&dst, &cp, cpu));
+    try expectError(error.TensorError, restoreSsmCheckpoint(&dst, &cp, cpu));
     try testing.expect(mlx.latchingFaultFiredForTest());
     // Must detach from the live group so the half-patched row (new conv + stale ssm) cannot remain bound!
     try testing.expect(dst[0].group == null);
@@ -2405,7 +2405,7 @@ test "splithunt2: #1118 ssmRollbackFromCapture on layer > 0 must detach whole Pe
     defer mlx.armLatchingFaultForTest(0);
     defer mlx.dropLatchedErrorUnless(false);
 
-    try expectError(error.MlxError, ssmRollbackFromCapture(&entries[1], 0, 2, cpu));
+    try expectError(error.TensorError, ssmRollbackFromCapture(&entries[1], 0, 2, cpu));
     try testing.expect(mlx.latchingFaultFiredForTest());
     // Layer 1 detached itself, but `group.matches(&ctxs)` and `entries[0].group` MUST NOT stay valid/attached!
     try testing.expect(entries[1].group == null);

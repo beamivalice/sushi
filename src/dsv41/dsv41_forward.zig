@@ -6,7 +6,7 @@
 //! never imported by `dsv41_weights`, `dsv41_mla`, `dsv41_moe`, `dsv41_model`, or `dsv41_snapshot`,
 //! and never imports `dsv41_warm`, `dsv41_borrow`, or `dsv41_plan`.
 const std = @import("std");
-const mlx = @import("../mlx.zig");
+const mlx = @import("../tensor.zig");
 const cfg_mod = @import("dsv41_config.zig");
 const sc_mod = @import("dsv41_scope.zig");
 const kernels = @import("dsv41_kernels.zig");
