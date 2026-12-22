@@ -1381,6 +1381,95 @@ test "a decode tick's gauge is the rows of its widest joined forward, whoever di
     try testing.expectEqual(@as(u64, 0), m.batched_group_size.load());
 }
 
+test "decode tick bandwidth accounting scales joined speculative batches by emitted rows and accumulates per-forward bytes" {
+    const moe: metrics_mod.ModelBwSpec = .{
+        .hidden_size = 5120,
+        .num_hidden_layers = 40,
+        .attn_layers = 40,
+        .num_attention_heads = 32,
+        .num_key_value_heads = 32,
+        .head_dim = 128,
+        .vocab_size = 129_280,
+        .num_experts = 384,
+        .num_experts_per_tok = 8,
+        .moe_layers = 40,
+        .moe_intermediate_size = 2048,
+        .shared_expert_intermediate_size = 2048,
+        .expert_bits_x16 = 28,
+        .trunk_bits_x16 = 48,
+    };
+
+    // 1. Plain joined batch (c=2, emitted=2) matches 2-row estimate; speculative joined batch (c=2, emitted=8)
+    //    must scale MoE expert reads to 8 effective rows instead of clamping to slot count 2.
+    const specs2 = [_]metrics_mod.ModelBwSpec{ moe, moe };
+    const plain2 = scheduler.estimateFallbackTickWeightBytes(&specs2, 2, 2);
+    const spec8 = scheduler.estimateFallbackTickWeightBytes(&specs2, 2, 8);
+    try testing.expectEqual(metrics_mod.estimateStepWeightBytes(moe, 2), plain2);
+    try testing.expectEqual(metrics_mod.estimateStepWeightBytes(moe, 8), spec8);
+    try testing.expect(spec8 > plain2);
+
+    // 2. Mixed joined (2 slots) + serial (1 slot) with 7 emitted tokens attributes 6 to joined and 1 to serial.
+    const specs3 = [_]metrics_mod.ModelBwSpec{ moe, moe, moe };
+    const mixed = scheduler.estimateFallbackTickWeightBytes(&specs3, 2, 7);
+    try testing.expectEqual(
+        metrics_mod.estimateStepWeightBytes(moe, 6) +| metrics_mod.estimateStepWeightBytes(moe, 1),
+        mixed,
+    );
+
+    // 2b. Fallback boundary cases: empty specs, zero emitted, emitted < serial, and joined_raw > specs.len.
+    try testing.expectEqual(@as(u64, 0), scheduler.estimateFallbackTickWeightBytes(&.{}, 2, 4));
+    try testing.expectEqual(@as(u64, 0), scheduler.estimateFallbackTickWeightBytes(&specs2, 2, 0));
+    try testing.expectEqual(
+        metrics_mod.estimateStepWeightBytes(moe, 2) +| metrics_mod.estimateStepWeightBytes(moe, 1),
+        scheduler.estimateFallbackTickWeightBytes(&specs3, 2, 1),
+    );
+    try testing.expectEqual(
+        metrics_mod.estimateStepWeightBytes(moe, 5),
+        scheduler.estimateFallbackTickWeightBytes(&specs2, 99, 5),
+    );
+
+    // 3. Per-forward accumulator survives reentrant beginTickJoined (hosted narrow ticks) and sums independent forwards.
+    var sch = Scheduler.initForTest(std.testing.io, std.testing.allocator);
+    var m = metrics_mod.Metrics.init();
+    sch.metrics = &m;
+    var cfg = ModelConfig{
+        .hidden_size = 5120,
+        .num_hidden_layers = 40,
+        .num_attention_heads = 32,
+        .num_key_value_heads = 32,
+        .head_dim = 128,
+        .vocab_size = 129_280,
+        .num_experts = 384,
+        .num_experts_per_tok = 8,
+        .moe_intermediate_size = 2048,
+        .shared_expert_intermediate_size = 2048,
+        .quant_bits = 4,
+    };
+    var lm: LoadedModel = undefined;
+    lm.config = &cfg;
+    lm.bytes_resident = 0;
+    lm.bytes_on_disk = null;
+
+    sch.tick_step_weight_bytes = 0;
+    sch.beginTickJoined();
+    try testing.expectEqual(@as(u64, 0), sch.tick_step_weight_bytes);
+    scheduler.noteForwardWeightBytes(&sch, &lm, 5);
+    const b5 = sch.tick_step_weight_bytes;
+    try testing.expect(b5 > 0);
+    // Reentrant beginTickJoined (from runHostedNarrowTick mid-SSD-fill) must not clobber accumulated bytes.
+    sch.beginTickJoined();
+    try testing.expectEqual(b5, sch.tick_step_weight_bytes);
+    scheduler.noteForwardWeightBytes(&sch, &lm, 2);
+    try testing.expect(sch.tick_step_weight_bytes > b5);
+    // Zero rows or null metrics is a no-op.
+    sch.tick_step_weight_bytes = 0;
+    scheduler.noteForwardWeightBytes(&sch, &lm, 0);
+    try testing.expectEqual(@as(u64, 0), sch.tick_step_weight_bytes);
+    sch.metrics = null;
+    scheduler.noteForwardWeightBytes(&sch, &lm, 4);
+    try testing.expectEqual(@as(u64, 0), sch.tick_step_weight_bytes);
+}
+
 test "batched_group_size resets to 0 when the last decoding slots cull or a tick finds none" {
     var sch = Scheduler.initForTest(testing.io, testing.allocator);
     sch.io = testing.io;

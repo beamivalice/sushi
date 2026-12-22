@@ -827,6 +827,9 @@ pub const Scheduler = struct {
     live_hold: slot_admission.LiveHold = .{},
     /// The rows of the widest joined forward this decode tick has dispatched (inference thread).
     tick_joined_rows: u32 = 0,
+    /// Active weight bytes accumulated across actual decode forwards (joined batches and serial steps) in the
+    /// current `runDecodeTick`, so speculative joined groups count their emitted rows once against their own model.
+    tick_step_weight_bytes: u64 = 0,
     /// Metrics sink. Null while metrics are off. Populated from LoadParams, and adopted by the inference thread
     /// (its only writer) once `POST /metrics/enable` publishes one. Read once per REQUEST in `finishSlot`.
     metrics: ?*metrics_mod.Metrics,
@@ -1628,6 +1631,8 @@ pub const capMtpRoundToThinkBound = spec_dispatch.capMtpRoundToThinkBound;
 pub const runSingleDecodeTick = decode_tick_ops.runSingleDecodeTick;
 pub const runBatchedDecodeTick = decode_tick_ops.runBatchedDecodeTick;
 pub const batchedTickRows = decode_tick_ops.batchedTickRows;
+pub const noteForwardWeightBytes = decode_tick_ops.noteForwardWeightBytes;
+pub const estimateFallbackTickWeightBytes = decode_tick_ops.estimateFallbackTickWeightBytes;
 const batchedTickAction = decode_tick_mod.batchedTickAction;
 const batchEntryStops = decode_tick_mod.batchEntryStops;
 const serialFallback = decode_tick_ops.serialFallback;
