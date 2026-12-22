@@ -137,6 +137,101 @@ fn block(b: anytype, ffn: cfg.FfnType, sink: anytype) !void {
     }
 }
 
+const Flight = struct {
+    o: Ops,
+    h: tp.AsyncSum = .{},
+    live: bool = false,
+    open: bool = true,
+
+    fn start(s: api.Stream, x: Arr) !Flight {
+        var f: Flight = .{ .o = .{ .s = s } };
+        errdefer f.o.deinit();
+        const kept = try f.o.own(try Ops.share(x));
+        f.h = try tp.sumBegin(&f.o, kept);
+        f.live = true;
+        return f;
+    }
+
+    fn land(self: *Flight, dst: *Ops) !Arr {
+        const raw = try tp.sumAwait(&self.o, &self.h);
+        self.live = false;
+        const kept = try dst.own(try Ops.share(raw));
+        self.o.deinit();
+        self.open = false;
+        return kept;
+    }
+
+    fn deinit(self: *Flight) void {
+        if (self.live) self.h.deinit();
+        self.live = false;
+        if (self.open) {
+            self.o.deinit();
+            self.open = false;
+        }
+    }
+};
+
+const PendingFfn = struct {
+    flight: Flight,
+    ffn_conn: W.WideConnW,
+    moe_w: ?W.LatentMoeW = null,
+    moe_weights: Arr = api.none,
+    rot_up: bool = false,
+
+    fn deinit(self: *PendingFfn) void {
+        self.flight.deinit();
+        api.free(self.moe_weights);
+        self.moe_weights = api.none;
+    }
+};
+
+fn flushPendingStreams(streams: Arr, slot: *?wide.PendingWrite, max_forget: f32) !void {
+    const p = slot.* orelse return;
+    slot.* = null;
+    var owned = p;
+    defer owned.deinit();
+    try wide.writeWithForget(streams, owned.update, owned.extra, owned.wr, owned.ret, max_forget);
+}
+
+fn writeStreams(streams: Arr, pending: ?*?wide.PendingWrite, c: W.WideConnW, update: Arr, extra: ?Arr, max_forget: f32) !void {
+    if (wide.fused_write_read_enabled) {
+        if (pending) |slot| {
+            try flushPendingStreams(streams, slot, max_forget);
+            const u = try Ops.share(update);
+            errdefer api.free(u);
+            const e = if (extra) |ex| try Ops.share(ex) else null;
+            slot.* = .{ .update = u, .extra = e, .wr = c.write_logit, .ret = c.retention_logit };
+            return;
+        }
+    }
+    try wide.writeWithForget(streams, update, extra, c.write_logit, c.retention_logit, max_forget);
+}
+
+fn landPendingFfn(
+    o: *Ops,
+    streams: Arr,
+    pending: *?wide.PendingWrite,
+    pend_ffn: *?PendingFfn,
+    c: *const cfg.Config,
+) !void {
+    var pf = pend_ffn.* orelse return;
+    pend_ffn.* = null;
+    defer pf.deinit();
+    const landed = try pf.flight.land(o);
+    if (pf.moe_w) |w| {
+        const dim_c: c_int = @intCast(c.dim);
+        const lat_c: c_int = @intCast(c.moe.latent_dim);
+        const shared_out = try o.contiguous(try o.slice(landed, 1, 0, dim_c));
+        const latent_bf16 = try o.contiguous(try o.slice(landed, 1, dim_c, dim_c + lat_c));
+        const latent_f32 = try o.cast(latent_bf16, .float32);
+        const y = try o.own(try moe_mod.mixNormRotated(latent_f32, pf.moe_weights, w.routed_expert_norm, c.norm_eps, lat_c, 0, pf.rot_up));
+        const routed_out = try linearMaybeRotated(o, y, w.routed_expert_up_proj, pf.rot_up);
+        try writeStreams(streams, pending, pf.ffn_conn, routed_out, shared_out, c.wide_res.max_forget);
+    } else {
+        try writeStreams(streams, pending, pf.ffn_conn, landed, null, c.wide_res.max_forget);
+    }
+}
+
 const Block = struct {
     o: *Ops,
     r: *model.Request,
@@ -148,6 +243,7 @@ const Block = struct {
     streams: Arr,
     w: *const W.BlockW,
     slot: usize,
+    pos_override: ?usize = null,
     mixer: ?Arr = null,
     mixer_rot: ?Arr = null,
     shortcut_rot: ?Arr = null,
@@ -222,20 +318,10 @@ const Block = struct {
     }
 
     fn write(self: *Block, c: W.WideConnW, update: Arr, extra: ?Arr) !void {
-        if (wide.fused_write_read_enabled) {
-            if (self.pending) |slot| {
-                try self.flushPending();
-                const u = try Ops.share(update);
-                errdefer api.free(u);
-                const e = if (extra) |ex| try Ops.share(ex) else null;
-                slot.* = .{ .update = u, .extra = e, .wr = c.write_logit, .ret = c.retention_logit };
-                return;
-            }
-        }
-        try wide.writeWithForget(self.streams, update, extra, c.write_logit, c.retention_logit, self.c.wide_res.max_forget);
+        try writeStreams(self.streams, self.pending, c, update, extra, self.c.wide_res.max_forget);
     }
 
-    fn mix(self: *Block) !void {
+    fn mixLocal(self: *Block, do_tp_sum: bool) !Arr {
         if (self.mixer == null and self.w.attention == .gdp) {
             const w = self.w.attention.gdp;
             if (w.in_proj) |proj| if (canFuseQuantStreams(self.streams, proj)) {
@@ -244,17 +330,14 @@ const Block = struct {
                 const qa = try wide.readQuantized(self.streams, first);
                 defer qa.deinit();
                 const packed_in = try linearPreQuant(self.o, qa, proj);
-                var y = if (self.batch) |reqs|
-                    try gdpBatchProjected(self.o, reqs, self.slot, packed_in, undefined, w, self.c, self.sign_fix.gdp_wo)
+                return if (self.batch) |reqs|
+                    try gdpBatchProjected(self.o, reqs, self.slot, packed_in, undefined, w, self.c, self.sign_fix.gdp_wo, do_tp_sum)
                 else blk: {
                     const gdp_y = try self.o.own(try applyGdp(self.r, self.slot, w, self.c, packed_in, undefined));
                     var out = try linear(self.o, try applySignFix(self.o, gdp_y, w.wo, self.sign_fix.gdp_wo), w.wo);
-                    if (tp.on()) out = try tp.sum(self.o, out);
+                    if (do_tp_sum and tp.on()) out = try tp.sum(self.o, out);
                     break :blk out;
                 };
-                _ = &y;
-                try self.write(self.w.attention_connection, y, null);
-                return;
             };
         }
         const rot = self.mixRotates();
@@ -266,14 +349,95 @@ const Block = struct {
             self.mixer_rot = try self.o.slice(flat, 0, rows_n, 2 * rows_n);
             break :blk try self.o.slice(flat, 0, 0, rows_n);
         } else try self.input(null, rot, 0);
-        const y = if (self.batch) |reqs| switch (self.w.attention) {
-            .gdp => |w| try gdpBatch(self.o, reqs, self.slot, x, w, self.c, rot, self.sign_fix.gdp_wo),
-            .dsa => |w| try attentionGroupsImpl(self.o, reqs, self.slot, x, self.mixer_rot, w, self.c.dsa, self.sign_fix.dsa_wo, true),
+        return if (self.batch) |reqs| switch (self.w.attention) {
+            .gdp => |w| try gdpBatch(self.o, reqs, self.slot, x, w, self.c, rot, self.sign_fix.gdp_wo, do_tp_sum),
+            .dsa => |w| try attentionGroupsImpl(self.o, reqs, self.slot, x, self.mixer_rot, w, self.c.dsa, self.sign_fix.dsa_wo, do_tp_sum),
         } else switch (self.w.attention) {
-            .gdp => |w| try gdpForward(self.o, self.r, self.slot, x, w, self.c, rot, self.sign_fix.gdp_wo),
-            .dsa => |w| try attentionImpl(self.o, self.r, self.slot, self.r.cache.pos, x, self.mixer_rot, w, self.c.dsa, self.sign_fix.dsa_wo, true),
+            .gdp => |w| try gdpForward(self.o, self.r, self.slot, x, w, self.c, rot, self.sign_fix.gdp_wo, do_tp_sum),
+            .dsa => |w| try attentionImpl(self.o, self.r, self.slot, self.pos_override orelse self.r.cache.pos, x, self.mixer_rot, w, self.c.dsa, self.sign_fix.dsa_wo, do_tp_sum),
         };
+    }
+
+    fn mix(self: *Block) !void {
+        const y = try self.mixLocal(true);
         try self.write(self.w.attention_connection, y, null);
+    }
+
+    fn denseLocal(self: *Block) !Arr {
+        const w = self.w.ffn.dense;
+        const up = if (canFuseQuantStreams(self.streams, w.w1)) blk: {
+            const qa = try self.ffnInputQuantized();
+            defer qa.deinit();
+            break :blk try linearPreQuant(self.o, qa, w.w1);
+        } else blk: {
+            const rot1 = canFuseRotate(self.streams, w.w1);
+            break :blk try linearMaybeRotated(self.o, try self.ffnInput(rot1), w.w1, rot1);
+        };
+        const fix_w2 = self.sign_fix.dense_w2;
+        const need_fix = needsSignFix(w.w2, fix_w2);
+        return if (!need_fix and canFuseQuant(up, w.w2)) blk: {
+            const qa = try mlp.activateScaledQuantized(up, self.c.clamp_scale);
+            defer qa.deinit();
+            break :blk try linearPreQuant(self.o, qa, w.w2);
+        } else blk: {
+            const rot2 = !need_fix and canFuseRotate(up, w.w2);
+            const act = try self.o.own(try mlp.activateScaledRotated(up, self.c.clamp_scale, rot2));
+            const fixed_act = if (need_fix) try self.o.binary(.mul, act, fix_w2) else act;
+            break :blk try linearMaybeRotated(self.o, fixed_act, w.w2, rot2);
+        };
+    }
+
+    const MoePartial = struct { packed_ar: Arr, weights: Arr, rot_up: bool };
+
+    fn moeLocalPartial(self: *Block, shortcut: Arr, shortcut_rot: ?Arr) !MoePartial {
+        const w = self.w.ffn.moe;
+        const sh = self.shard;
+        const shared_qa: ?fast6.QuantizedActivation = if (canFuseQuantStreams(self.streams, w.shared_experts.w1))
+            try self.ffnInputQuantized()
+        else
+            null;
+        defer if (shared_qa) |qa| qa.deinit();
+        const rot_shared = shared_qa == null and canFuseRotate(self.streams, w.shared_experts.w1);
+        const shared_in = if (shared_qa == null) try self.ffnInput(rot_shared) else api.none;
+
+        const route_opts: moe_mod.RouteOpts = .{
+            .bias_on_score = self.c.moe.bias_on_score,
+            .routed_scale = self.c.moe.routed_scale,
+            .top_k = self.c.moe.top_k,
+            .clamp_scale = self.c.clamp_scale,
+            .expert_lo = sh.expert_lo,
+            .expert_hi = sh.expert_hi,
+        };
+        const logits = try self.o.own(try moe_mod.gateLogits(shortcut, w.gate.weight));
+        const rr = try moe_mod.router(logits, w.router_biases, route_opts);
+        const routes = [2]Arr{ try self.o.own(rr[0]), try self.o.own(rr[1]) };
+        const latent = if (shortcut_rot) |sr|
+            try linearMaybeRotated(self.o, sr, w.routed_expert_down_proj, true)
+        else
+            try linear(self.o, shortcut, w.routed_expert_down_proj);
+        const up = if (shared_qa) |qa|
+            try linearPreQuant(self.o, qa, w.shared_experts.w1)
+        else
+            try linearMaybeRotated(self.o, shared_in, w.shared_experts.w1, rot_shared);
+        const need_fix = needsSignFix(w.shared_experts.w2, self.sign_fix.shared_w2);
+        const shared_partial = if (!need_fix and canFuseQuant(up, w.shared_experts.w2)) blk: {
+            const qa = try mlp.activateScaledQuantized(up, self.c.clamp_scale);
+            defer qa.deinit();
+            break :blk try linearPreQuant(self.o, qa, w.shared_experts.w2);
+        } else blk: {
+            const rot_w2 = !need_fix and canFuseRotate(up, w.shared_experts.w2);
+            const act = try self_act(self.o, up, self.c.clamp_scale, rot_w2);
+            const fixed_act = if (need_fix) try self.o.binary(.mul, act, self.sign_fix.shared_w2) else act;
+            break :blk try linearMaybeRotated(self.o, fixed_act, w.shared_experts.w2, rot_w2);
+        };
+        const local_latent_f32 = try self.o.own(switch (w.bank) {
+            .streamed => |moe_idx| try (self.stream orelse return error.MissingExpertStream).routedLatentPartial(moe_idx, latent, routes[0], routes[1], self.c.clamp_scale),
+            .dense, .ragged, .pair1 => try moe_mod.routedLatentPartialFromRoutes(latent, routes, @intCast(sh.local_num_experts), w.bank, route_opts),
+        });
+        const local_latent_bf16 = try self.o.cast(local_latent_f32, .bfloat16);
+        const packed_ar = try self.o.concat(&.{ shared_partial, local_latent_bf16 }, 1);
+        const rot_up = w.bank != .streamed and canFuseRotate(latent, w.routed_expert_up_proj);
+        return .{ .packed_ar = packed_ar, .weights = routes[1], .rot_up = rot_up };
     }
 
     fn ffnInput(self: *Block, rot: bool) !Arr {
@@ -288,27 +452,7 @@ const Block = struct {
     }
 
     fn dense(self: *Block) !void {
-        const w = self.w.ffn.dense;
-        const up = if (canFuseQuantStreams(self.streams, w.w1)) blk: {
-            const qa = try self.ffnInputQuantized();
-            defer qa.deinit();
-            break :blk try linearPreQuant(self.o, qa, w.w1);
-        } else blk: {
-            const rot1 = canFuseRotate(self.streams, w.w1);
-            break :blk try linearMaybeRotated(self.o, try self.ffnInput(rot1), w.w1, rot1);
-        };
-        const fix_w2 = self.sign_fix.dense_w2;
-        const need_fix = needsSignFix(w.w2, fix_w2);
-        var out = if (!need_fix and canFuseQuant(up, w.w2)) blk: {
-            const qa = try mlp.activateScaledQuantized(up, self.c.clamp_scale);
-            defer qa.deinit();
-            break :blk try linearPreQuant(self.o, qa, w.w2);
-        } else blk: {
-            const rot2 = !need_fix and canFuseRotate(up, w.w2);
-            const act = try self.o.own(try mlp.activateScaledRotated(up, self.c.clamp_scale, rot2));
-            const fixed_act = if (need_fix) try self.o.binary(.mul, act, fix_w2) else act;
-            break :blk try linearMaybeRotated(self.o, fixed_act, w.w2, rot2);
-        };
+        var out = try self.denseLocal();
         if (tp.on()) out = try tp.sum(self.o, out);
         try self.write(self.w.ffn_connection.?, out, null);
     }
@@ -360,7 +504,238 @@ pub fn forwardCapture(m: *model.Model, r: *model.Request, embeddings: Arr, sink:
     return run(m, r, null, embeddings, sink);
 }
 
+fn readoutStreams(streams: Arr, pending: *?wide.PendingWrite, final: wide.Read, max_forget: f32) !Arr {
+    if (pending.*) |p| {
+        pending.* = null;
+        var owned = p;
+        defer owned.deinit();
+        if (wide.fused_write_read_enabled) {
+            return wide.writeReadout(streams, owned, final, max_forget);
+        }
+        try wide.writeWithForget(streams, owned.update, owned.extra, owned.wr, owned.ret, max_forget);
+    }
+    return wide.wideResidualReadout(streams, final);
+}
+
+/// 2-microbatch GPU||RDMA ping-pong for wide single-request TP prefill (`T >= 256`).
+/// Splits `[0..len_a)` and `[len_a..T)` across all blocks so every mixer (GDP & DSA),
+/// dense FFN, and fused MoE AllReduce runs concurrently with the peer microbatch's GPU compute,
+/// while preserving exact sequential GDP recurrence and causal DSA KV/index positions.
+fn runTwoMicrobatch(m: *model.Model, r: *model.Request, embeddings: Arr, total_rows: usize) !Arr {
+    if (m.stream) |st| st.beginForward();
+    defer if (m.stream) |st| st.finishForward();
+
+    const len_a = (total_rows / 2) & ~@as(usize, 31);
+    const dim_c: c_int = @intCast(m.config.dim);
+    const len_a_c: c_int = @intCast(len_a);
+    const total_c: c_int = @intCast(total_rows);
+
+    const x = try api.astype(embeddings, .float32);
+    defer api.free(x);
+    const x_a_view = try api.slice(x, &.{ 0, 0 }, &.{ len_a_c, dim_c }, &.{ 1, 1 });
+    defer api.free(x_a_view);
+    const x_b_view = try api.slice(x, &.{ len_a_c, 0 }, &.{ total_c, dim_c }, &.{ 1, 1 });
+    defer api.free(x_b_view);
+    const x_a = try api.contiguous(x_a_view);
+    defer api.free(x_a);
+    const x_b = try api.contiguous(x_b_view);
+    defer api.free(x_b);
+
+    const streams_a = try api.concat(&.{ x_a, x_a, x_a }, 1);
+    defer api.free(streams_a);
+    const streams_b = try api.concat(&.{ x_b, x_b, x_b }, 1);
+    defer api.free(streams_b);
+
+    const pos_a = r.cache.pos;
+    const pos_b = pos_a + len_a;
+    var pending_a: ?wide.PendingWrite = null;
+    defer if (pending_a) |*p| p.deinit();
+    var pending_b: ?wide.PendingWrite = null;
+    defer if (pending_b) |*p| p.deinit();
+    var pend_ffn_a: ?PendingFfn = null;
+    defer if (pend_ffn_a) |*p| p.deinit();
+    var pend_ffn_b: ?PendingFfn = null;
+    defer if (pend_ffn_b) |*p| p.deinit();
+
+    var gdp_idx: usize = 0;
+    var dsa_idx: usize = 0;
+    for (m.config.layerSlice(), m.weights.blocks) |spec, *weights| {
+        const cursor = if (spec.mixer == .gdp) &gdp_idx else &dsa_idx;
+        const slot = cursor.*;
+
+        var shortcut_a: Arr = api.none;
+        defer api.free(shortcut_a);
+        var shortcut_rot_a: Arr = api.none;
+        defer api.free(shortcut_rot_a);
+        var shortcut_b: Arr = api.none;
+        defer api.free(shortcut_b);
+        var shortcut_rot_b: Arr = api.none;
+        defer api.free(shortcut_rot_b);
+
+        // 1. Microbatch A: land prev FFN_A + run mixer A -> launch mix_ar_a.
+        var mix_ar_a = blk: {
+            var oa: Ops = .{ .s = m.s };
+            defer oa.deinit();
+            try landPendingFfn(&oa, streams_a, &pending_a, &pend_ffn_a, &m.config);
+            var ba: Block = .{
+                .o = &oa,
+                .r = r,
+                .c = &m.config,
+                .stream = m.stream,
+                .shard = m.shard,
+                .sign_fix = m.tp_sign_fix,
+                .streams = streams_a,
+                .w = weights,
+                .slot = slot,
+                .pos_override = pos_a,
+                .pending = &pending_a,
+            };
+            if (spec.ffn == .moe) {
+                shortcut_a = try Ops.share(try ba.readShortcut());
+                if (ba.shortcut_rot) |sr| shortcut_rot_a = try Ops.share(sr);
+            }
+            const mix_a = try ba.mixLocal(false);
+            break :blk try Flight.start(m.s, mix_a);
+        };
+        errdefer mix_ar_a.deinit();
+
+        // 2. Microbatch B: land prev FFN_B + run mixer B (overlaps with mix_ar_a) -> launch mix_ar_b.
+        var mix_ar_b = blk: {
+            var ob: Ops = .{ .s = m.s };
+            defer ob.deinit();
+            try landPendingFfn(&ob, streams_b, &pending_b, &pend_ffn_b, &m.config);
+            var bb: Block = .{
+                .o = &ob,
+                .r = r,
+                .c = &m.config,
+                .stream = m.stream,
+                .shard = m.shard,
+                .sign_fix = m.tp_sign_fix,
+                .streams = streams_b,
+                .w = weights,
+                .slot = slot,
+                .pos_override = pos_b,
+                .pending = &pending_b,
+            };
+            if (spec.ffn == .moe) {
+                shortcut_b = try Ops.share(try bb.readShortcut());
+                if (bb.shortcut_rot) |sr| shortcut_rot_b = try Ops.share(sr);
+            }
+            const mix_b = try bb.mixLocal(false);
+            break :blk try Flight.start(m.s, mix_b);
+        };
+        errdefer mix_ar_b.deinit();
+
+        // 3. Microbatch A: land mix_ar_a + run FFN_A (overlaps with mix_ar_b) -> launch pend_ffn_a.
+        {
+            var ofa: Ops = .{ .s = m.s };
+            defer ofa.deinit();
+            const y_attn_a = try mix_ar_a.land(&ofa);
+            var ba: Block = .{
+                .o = &ofa,
+                .r = r,
+                .c = &m.config,
+                .stream = m.stream,
+                .shard = m.shard,
+                .sign_fix = m.tp_sign_fix,
+                .streams = streams_a,
+                .w = weights,
+                .slot = slot,
+                .pending = &pending_a,
+            };
+            try ba.write(weights.attention_connection, y_attn_a, null);
+            switch (spec.ffn) {
+                .none => {},
+                .dense => {
+                    const dp = try ba.denseLocal();
+                    pend_ffn_a = .{ .flight = try Flight.start(m.s, dp), .ffn_conn = weights.ffn_connection.? };
+                },
+                .moe => {
+                    const mp = try ba.moeLocalPartial(shortcut_a, if (shortcut_rot_a.ctx != null) shortcut_rot_a else null);
+                    const mw = try Ops.share(mp.weights);
+                    errdefer api.free(mw);
+                    pend_ffn_a = .{
+                        .flight = try Flight.start(m.s, mp.packed_ar),
+                        .ffn_conn = weights.ffn_connection.?,
+                        .moe_w = weights.ffn.moe,
+                        .moe_weights = mw,
+                        .rot_up = mp.rot_up,
+                    };
+                },
+            }
+        }
+
+        // 4. Microbatch B: land mix_ar_b + run FFN_B (overlaps with pend_ffn_a) -> launch pend_ffn_b.
+        {
+            var ofb: Ops = .{ .s = m.s };
+            defer ofb.deinit();
+            const y_attn_b = try mix_ar_b.land(&ofb);
+            var bb: Block = .{
+                .o = &ofb,
+                .r = r,
+                .c = &m.config,
+                .stream = m.stream,
+                .shard = m.shard,
+                .sign_fix = m.tp_sign_fix,
+                .streams = streams_b,
+                .w = weights,
+                .slot = slot,
+                .pending = &pending_b,
+            };
+            try bb.write(weights.attention_connection, y_attn_b, null);
+            switch (spec.ffn) {
+                .none => {},
+                .dense => {
+                    const dp = try bb.denseLocal();
+                    pend_ffn_b = .{ .flight = try Flight.start(m.s, dp), .ffn_conn = weights.ffn_connection.? };
+                },
+                .moe => {
+                    const mp = try bb.moeLocalPartial(shortcut_b, if (shortcut_rot_b.ctx != null) shortcut_rot_b else null);
+                    const mw = try Ops.share(mp.weights);
+                    errdefer api.free(mw);
+                    pend_ffn_b = .{
+                        .flight = try Flight.start(m.s, mp.packed_ar),
+                        .ffn_conn = weights.ffn_connection.?,
+                        .moe_w = weights.ffn.moe,
+                        .moe_weights = mw,
+                        .rot_up = mp.rot_up,
+                    };
+                },
+            }
+        }
+
+        cursor.* += 1;
+    }
+
+    // Drain any final in-flight FFN collectives before readout.
+    if (pend_ffn_a != null) {
+        var oa: Ops = .{ .s = m.s };
+        defer oa.deinit();
+        try landPendingFfn(&oa, streams_a, &pending_a, &pend_ffn_a, &m.config);
+    }
+    if (pend_ffn_b != null) {
+        var ob: Ops = .{ .s = m.s };
+        defer ob.deinit();
+        try landPendingFfn(&ob, streams_b, &pending_b, &pend_ffn_b, &m.config);
+    }
+
+    const final: wide.Read = .{ .logits = m.weights.read_logit, .weight = m.weights.norm, .eps = m.config.norm_eps };
+    const out_a = try readoutStreams(streams_a, &pending_a, final, m.config.wide_res.max_forget);
+    defer api.free(out_a);
+    const out_b = try readoutStreams(streams_b, &pending_b, final, m.config.wide_res.max_forget);
+    defer api.free(out_b);
+    tp.logOverlapStats(total_rows);
+    return api.concat(&.{ out_a, out_b }, 0);
+}
+
 fn run(m: *model.Model, r: *model.Request, groups: ?[]const Group, embeddings: Arr, sink: anytype) !Arr {
+    const total_rows: usize = @intCast(api.getShape(embeddings)[0]);
+    const is_single_req = groups == null or groups.?.len == 1;
+    if (@TypeOf(sink) == @TypeOf(null) and is_single_req and r.offload_rt == null and r.verify == null and
+        tp.on() and m.shard.isActive() and total_rows >= 256)
+    {
+        return runTwoMicrobatch(m, r, embeddings, total_rows);
+    }
     if (m.stream) |st| st.beginForward();
     defer if (m.stream) |st| st.finishForward();
     const x = try api.astype(embeddings, .float32);
@@ -380,16 +755,9 @@ fn run(m: *model.Model, r: *model.Request, groups: ?[]const Group, embeddings: A
         cursor.* += 1;
     }
     const final: wide.Read = .{ .logits = m.weights.read_logit, .weight = m.weights.norm, .eps = m.config.norm_eps };
-    if (pending) |p| {
-        pending = null;
-        var owned = p;
-        defer owned.deinit();
-        if (wide.fused_write_read_enabled) {
-            return wide.writeReadout(streams, owned, final, m.config.wide_res.max_forget);
-        }
-        try wide.writeWithForget(streams, owned.update, owned.extra, owned.wr, owned.ret, m.config.wide_res.max_forget);
-    }
-    return wide.wideResidualReadout(streams, final);
+    const out = try readoutStreams(streams, &pending, final, m.config.wide_res.max_forget);
+    if (tp.on() and total_rows >= 64) tp.logOverlapStats(total_rows);
+    return out;
 }
 
 const gdp = @import("mistral5_gdp.zig");
@@ -404,13 +772,13 @@ fn rowViews(o: *Ops, arrays: anytype, start: usize, end: usize) !@TypeOf(arrays)
     return views;
 }
 
-fn gdpBatch(o: *Ops, groups: []const Group, slot: usize, x: Arr, w: W.GdpW, c: *const cfg.Config, rotated: bool, sign_fix_wo: Arr) !Arr {
+fn gdpBatch(o: *Ops, groups: []const Group, slot: usize, x: Arr, w: W.GdpW, c: *const cfg.Config, rotated: bool, sign_fix_wo: Arr, do_tp_sum: bool) !Arr {
     const packed_in = if (w.in_proj) |proj| try linearMaybeRotated(o, x, proj, rotated) else null;
     const parts = if (packed_in == null) try projections(o, x, 6, .{ w.wq, w.wk, w.wv, w.wo_gate, w.w_decay, w.w_beta }) else undefined;
-    return gdpBatchProjected(o, groups, slot, packed_in, parts, w, c, sign_fix_wo);
+    return gdpBatchProjected(o, groups, slot, packed_in, parts, w, c, sign_fix_wo, do_tp_sum);
 }
 
-fn gdpBatchProjected(o: *Ops, groups: []const Group, slot: usize, packed_in: ?Arr, parts: [6]Arr, w: W.GdpW, c: *const cfg.Config, sign_fix_wo: Arr) !Arr {
+fn gdpBatchProjected(o: *Ops, groups: []const Group, slot: usize, packed_in: ?Arr, parts: [6]Arr, w: W.GdpW, c: *const cfg.Config, sign_fix_wo: Arr, do_tp_sum: bool) !Arr {
     var ys: [model.max_batch]Arr = undefined;
     var n_ys: usize = 0;
     var off: usize = 0;
@@ -496,16 +864,16 @@ fn gdpBatchProjected(o: *Ops, groups: []const Group, slot: usize, packed_in: ?Ar
     }
     const y = if (n_ys == 1) ys[0] else try o.own(try api.concat(ys[0..n_ys], 0));
     var out = try linear(o, try applySignFix(o, y, w.wo, sign_fix_wo), w.wo);
-    if (tp.on()) out = try tp.sum(o, out);
+    if (do_tp_sum and tp.on()) out = try tp.sum(o, out);
     return out;
 }
 
-fn gdpForward(o: *Ops, req: *model.Request, slot: usize, x: Arr, w: W.GdpW, c: *const cfg.Config, rotated: bool, sign_fix_wo: Arr) !Arr {
+fn gdpForward(o: *Ops, req: *model.Request, slot: usize, x: Arr, w: W.GdpW, c: *const cfg.Config, rotated: bool, sign_fix_wo: Arr, do_tp_sum: bool) !Arr {
     const packed_in = if (w.in_proj) |proj| try linearMaybeRotated(o, x, proj, rotated) else null;
     const parts = if (packed_in == null) try projections(o, x, 6, .{ w.wq, w.wk, w.wv, w.wo_gate, w.w_decay, w.w_beta }) else undefined;
     const y = try o.own(try applyGdp(req, slot, w, c, packed_in, parts));
     var out = try linear(o, try applySignFix(o, y, w.wo, sign_fix_wo), w.wo);
-    if (tp.on()) out = try tp.sum(o, out);
+    if (do_tp_sum and tp.on()) out = try tp.sum(o, out);
     return out;
 }
 
@@ -819,10 +1187,18 @@ fn expertsImpl(
     const t_rows = api.getShape(shortcut)[0];
     const n_exp = api.getShape(w.gate.weight)[0];
     const tp_moe = @TypeOf(sink) == @TypeOf(null) and tp_shard != null and tp_shard.?.isActive() and tp.on();
+    const eff_route_opts: moe_mod.RouteOpts = if (tp_moe) .{
+        .bias_on_score = route_opts.bias_on_score,
+        .routed_scale = route_opts.routed_scale,
+        .top_k = route_opts.top_k,
+        .clamp_scale = route_opts.clamp_scale,
+        .expert_lo = tp_shard.?.expert_lo,
+        .expert_hi = tp_shard.?.expert_hi,
+    } else route_opts;
     const fuse_router = @TypeOf(sink) == @TypeOf(null) and (w.bank != .streamed or tp_moe) and
         t_rows >= 2 and t_rows <= 4 and moe_mod.gateRouterFits(t_rows, n_exp);
     const logits: Arr = if (fuse_router) api.none else try o.own(try moe_mod.gateLogits(shortcut, w.gate.weight));
-    const fused_routes: ?[2]Arr = if (fuse_router) try moe_mod.gateLogitsRouter(shortcut, w.gate.weight, w.router_biases, route_opts) else null;
+    const fused_routes: ?[2]Arr = if (fuse_router) try moe_mod.gateLogitsRouter(shortcut, w.gate.weight, w.router_biases, eff_route_opts) else null;
     defer if (fused_routes) |r| {
         api.free(r[0]);
         api.free(r[1]);
@@ -856,17 +1232,13 @@ fn expertsImpl(
 
     if (tp_moe) {
         const sh = tp_shard.?;
-        const full_routes = if (fused_routes) |r| r else blk: {
-            const rr = try moe_mod.router(logits, w.router_biases, route_opts);
+        const local_routes = if (fused_routes) |r| r else blk: {
+            const rr = try moe_mod.router(logits, w.router_biases, eff_route_opts);
             break :blk .{ try o.own(rr[0]), try o.own(rr[1]) };
         };
-        const local_ids = try o.contiguous(try o.slice(full_routes[0], 1, @intCast(sh.topk_lo), @intCast(sh.topk_hi)));
-        const local_weights = try o.contiguous(try o.slice(full_routes[1], 1, @intCast(sh.topk_lo), @intCast(sh.topk_hi)));
-        var local_opts = route_opts;
-        local_opts.top_k = sh.localTopK();
         const local_latent_f32 = try o.own(switch (w.bank) {
-            .streamed => |moe_idx| try (stream orelse return error.MissingExpertStream).routedLatentPartial(moe_idx, latent, local_ids, local_weights, c.clamp_scale),
-            .dense, .ragged, .pair1 => try moe_mod.routedLatentPartialFromRoutes(latent, .{ local_ids, local_weights }, n_exp, w.bank, local_opts),
+            .streamed => |moe_idx| try (stream orelse return error.MissingExpertStream).routedLatentPartial(moe_idx, latent, local_routes[0], local_routes[1], c.clamp_scale),
+            .dense, .ragged, .pair1 => try moe_mod.routedLatentPartialFromRoutes(latent, local_routes, @intCast(sh.local_num_experts), w.bank, eff_route_opts),
         });
         // Fused single AllReduce: [T, dim] shared partial || [T, latent_dim] routed partial in BF16.
         // On Nano (3072 + 768 = 3840 BF16): 7,680 B at T=1 (Bucket 0) and exact 61,440 B at T=8 (Bucket 1).
@@ -878,7 +1250,7 @@ fn expertsImpl(
         const shared_out = try o.contiguous(try o.slice(summed, 1, 0, dim_c));
         const latent_sum_bf16 = try o.contiguous(try o.slice(summed, 1, dim_c, dim_c + lat_c));
         const latent_sum_f32 = try o.cast(latent_sum_bf16, .float32);
-        const y = try o.own(try moe_mod.mixNormRotated(latent_sum_f32, local_weights, w.routed_expert_norm, c.norm_eps, lat_c, 0, rot_up));
+        const y = try o.own(try moe_mod.mixNormRotated(latent_sum_f32, local_routes[1], w.routed_expert_norm, c.norm_eps, lat_c, 0, rot_up));
         return .{
             .routed = try linearMaybeRotated(o, y, w.routed_expert_up_proj, rot_up),
             .shared = shared_out,

@@ -198,6 +198,10 @@ pub fn omitOffloadedKv(config: *const @import("../model.zig").ModelConfig, to_ss
     return to_ssd or (config.kv_offload_active and !config.prefix_cache.isRamActive());
 }
 
+fn diskTierActive(config: *const @import("../model.zig").ModelConfig) bool {
+    return !config.prefix_cache.diskDeclined() and @import("../billing/policy.zig").diskAskFor(config).enabled();
+}
+
 pub fn captureCheckpoint(a: Allocator, xfm: *trunk.Trunk, ctx: *const trunk.ForwardCtx, pos: usize, to_ssd: bool) !?Checkpoint {
     const m = try fwd_call.of(xfm);
     const r = fwd_call.modelRequest(m, ctx);
@@ -208,9 +212,11 @@ pub fn captureCheckpoint(a: Allocator, xfm: *trunk.Trunk, ctx: *const trunk.Forw
     if (tp.canLeadLive()) {
         const rid = fwd_call.tpReqIdOf(m, r);
         if (rid == 0 or r.tp_led) {
-            const snap_id = try fwd_call.tpLeadSnapTake(m, r, pos, !omit_offloaded_kv);
-            cp.tp_snap_id = snap_id;
+            const want_peer_gdp = (to_ssd or diskTierActive(&xfm.config)) and r.spec.gdp_count >= 2 and r.offload_rt == null;
+            const taken = try fwd_call.tpLeadSnapTakeWithPeerGdp(m, r, pos, !omit_offloaded_kv, want_peer_gdp);
+            cp.tp_snap_id = taken.snap_id;
             cp.tp_snap_hooks = fwd_call.tpSnapHooks();
+            if (taken.peer_gdp) |pg| cp.layers[1].aux_state = pg;
         }
     }
     return cp;
@@ -342,12 +348,23 @@ const DiskInto = struct {
     r: State,
     pos: usize,
     kvp_required: bool = false,
+    allocator: ?Allocator = null,
+    peer_gdp_expected: usize = 0,
+    peer_gdp: ?[]u8 = null,
     gdp_hist: [native.max_gdp]bool = @splat(false),
     gdp_state: [native.max_gdp]bool = @splat(false),
     dsa_kv: [native.max_dsa + 1]usize = @splat(0),
     dsa_idx: [native.max_dsa + 1]usize = @splat(0),
     got_hidden: bool = false,
+    got_peer_gdp: bool = false,
     failed: ?anyerror = null,
+
+    fn deinitPeerGdp(self: *DiskInto) void {
+        if (self.peer_gdp) |buf| {
+            if (self.allocator) |a| a.free(buf);
+            self.peer_gdp = null;
+        }
+    }
 
     fn fail(self: *DiskInto, e: anyerror) anyerror {
         self.failed = e;
@@ -401,6 +418,15 @@ const DiskInto = struct {
     fn auxDestInner(ctx: *anyopaque, li: usize, t: vt.Named) anyerror!?[]u8 {
         const self: *DiskInto = @ptrCast(@alignCast(ctx));
         const r = self.r;
+        if (li == 1 and self.peer_gdp_expected > 0) {
+            if (self.got_peer_gdp or t.dtype != .uint8 or t.shape.len != 1 or t.shape[0] != @as(c_int, @intCast(self.peer_gdp_expected)))
+                return self.fail(error.Mistral5CheckpointMismatch);
+            const a = self.allocator orelse return self.fail(error.Mistral5CheckpointMismatch);
+            const buf = a.alloc(u8, self.peer_gdp_expected) catch |e| return self.fail(e);
+            self.peer_gdp = buf;
+            self.got_peer_gdp = true;
+            return buf;
+        }
         if (li != 0 or !r.mtp_enabled or r.hidden.ctx == null) return self.fail(error.Mistral5CheckpointMismatch);
         if (!matches(r.hidden, .bfloat16, t)) return self.fail(error.Mistral5CheckpointMismatch);
         self.got_hidden = true;
@@ -419,6 +445,7 @@ const DiskInto = struct {
             if ((!self.kvp_required and self.dsa_kv[i] != expected_n) or self.dsa_idx[i] != expected_n) return error.Mistral5CheckpointMismatch;
         }
         if (r.mtp_enabled and !self.got_hidden) return error.Mistral5CheckpointMismatch;
+        if (self.peer_gdp_expected > 0 and !self.got_peer_gdp) return error.Mistral5CheckpointMismatch;
     }
 };
 
@@ -566,6 +593,7 @@ const DiskJob = struct {
     fn finish(ctx: *anyopaque, failed: @import("../err_name.zig").Result(void)) ?pc.LookupResult {
         const job: *DiskJob = @ptrCast(@alignCast(ctx));
         defer job.hc.allocator.destroy(job);
+        defer job.into.deinitPeerGdp();
         defer job.point.deinit();
         const scope = api.enter(job.s);
         defer scope.end();
@@ -582,6 +610,9 @@ const DiskJob = struct {
             }
             for (job.r.cache.gdpSlice()) |*g| g.cold = false;
             job.r.cache.pos = job.point.pointPos();
+            if (job.into.peer_gdp) |pg| {
+                fwd_call.tpLeadDiskRestore(job.r, job.point.pointPos(), pg) catch |e| break :blk e;
+            }
             job.target.step = job.point.pointPos();
             job.hc.last_restored_disk_id = job.entry_id;
             return .{
@@ -606,7 +637,8 @@ pub fn planDiskRestore(
     tools: bool,
     media: disk.MediaLimits,
 ) ?pc.LookupResult {
-    if (tp.on()) return null;
+    const tp_live = tp.on();
+    if (tp_live and (!tp.canLeadLive() or d.kvp_required or r.spec.gdp_count < 2)) return null;
     const match = d.bestHybridMatch(ids, tools, target.config, @intCast(ids.len), media) orelse return null;
     if (match.cp < ram +| disk.MIN_DISK_ADVANTAGE_TOKENS) return null;
     if (r.verify != null or match.cp == 0 or match.cp > r.limit) return null;
@@ -624,6 +656,7 @@ pub fn planDiskRestore(
         failDiskRestore(d, r, target, old_step, entry_id, err, refusals, had_error);
         return null;
     };
+    const peer_gdp_expected: usize = if (tp_live) (@as(usize, tp.effSize()) - 1) * @as(usize, @intCast(r.spec.fixedBytes())) else 0;
     job.* = .{
         .hc = hc,
         .d = d,
@@ -632,7 +665,13 @@ pub fn planDiskRestore(
         .old_step = old_step,
         .entry_id = entry_id,
         .s = s,
-        .into = .{ .r = r, .pos = match.cp, .kvp_required = d.kvp_required },
+        .into = .{
+            .r = r,
+            .pos = match.cp,
+            .kvp_required = d.kvp_required,
+            .allocator = hc.allocator,
+            .peer_gdp_expected = peer_gdp_expected,
+        },
         .point = undefined,
     };
     r.reset();
@@ -652,6 +691,7 @@ pub fn planDiskRestore(
     const sink: disk.DiskTier.PointSink = .{ .ctx = &job.into, .dest = DiskInto.dest, .aux_dest = DiskInto.auxDest };
     job.point = d.beginPoint(match.idx, match.cp, count(r), sink, s) catch |err| {
         failDiskRestore(d, r, target, old_step, entry_id, job.into.failed orelse err, refusals, had_error);
+        job.into.deinitPeerGdp();
         hc.allocator.destroy(job);
         return null;
     };
@@ -660,7 +700,8 @@ pub fn planDiskRestore(
 }
 
 pub fn restoreDisk(hc: *pc.HotPrefixCache, d: *disk.DiskTier, r: State, target: *trunk.KVCache, ram: usize, ids: []const u32, tools: bool, media: disk.MediaLimits, s: api.Stream) ?pc.LookupResult {
-    if (tp.on()) return null;
+    const tp_live = tp.on();
+    if (tp_live and (!tp.canLeadLive() or d.kvp_required or r.spec.gdp_count < 2)) return null;
     const match = d.bestHybridMatch(ids, tools, target.config, @intCast(ids.len), media) orelse return null;
     if (match.cp < ram +| disk.MIN_DISK_ADVANTAGE_TOKENS) return null;
     const old = target.step;
@@ -673,6 +714,25 @@ pub fn restoreDisk(hc: *pc.HotPrefixCache, d: *disk.DiskTier, r: State, target: 
         target.step = old;
         return null;
     };
+    if (tp_live) {
+        const expected: usize = (@as(usize, tp.effSize()) - 1) * @as(usize, @intCast(r.spec.fixedBytes()));
+        const pg = cp.layers[1].aux_state;
+        if (pg.ctx == null or api.dtype(pg) != .uint8 or api.size(pg) != expected) {
+            r.reset();
+            target.step = old;
+            return null;
+        }
+        const pg_bytes = api.core_mod.hostBytes(api.core_mod.of(pg)) catch {
+            r.reset();
+            target.step = old;
+            return null;
+        };
+        fwd_call.tpLeadDiskRestore(r, cp.pos, pg_bytes) catch {
+            r.reset();
+            target.step = old;
+            return null;
+        };
+    }
     const id = d.entries.items[match.idx].id;
     if (d.kvp_required and r.offload_rt != null) {
         restoreOffloadKvp(r, d, id, cp.pos) catch {

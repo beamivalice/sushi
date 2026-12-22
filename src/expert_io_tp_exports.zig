@@ -377,6 +377,10 @@ pub const Impl = struct {
         return expert_store.mxfp4RaggedResidentBytes(catalog, entry);
     }
 
+    pub fn estore_mxfp4RaggedResidentBytesRange(catalog: *const CheckpointCatalog, entry: *const catalog_mod.TensorEntry, range: ?expert_geometry.TpExpertRange) u64 {
+        return expert_store.mxfp4RaggedResidentBytesRange(catalog, entry, range);
+    }
+
     pub fn estore_mxfp4W12BillFromCatalog(allocator: std.mem.Allocator, catalog: *const CheckpointCatalog, geometry: expert_geometry.Geometry, layout: expert_geometry.Layout, out_bill: *anyopaque) anyerror!void {
         const dst: *expert_store.Mxfp4W12Bill = @ptrCast(@alignCast(out_bill));
         dst.* = try expert_store.mxfp4W12BillFromCatalog(allocator, catalog, geometry, layout);
@@ -385,6 +389,11 @@ pub const Impl = struct {
     pub fn estore_pair1Layer(catalog: *const CheckpointCatalog, meta: *const catalog_mod.TensorEntry, experts: u32, out_bank: *anyopaque) anyerror!void {
         const dst: *expert_store.Pair1Layer = @ptrCast(@alignCast(out_bank));
         dst.* = try expert_store.pair1Layer(catalog, meta, experts);
+    }
+
+    pub fn estore_pair1LayerRange(catalog: *const CheckpointCatalog, meta: *const catalog_mod.TensorEntry, experts: u32, range: ?expert_geometry.TpExpertRange, out_bank: *anyopaque) anyerror!void {
+        const dst: *expert_store.Pair1Layer = @ptrCast(@alignCast(out_bank));
+        dst.* = try expert_store.pair1LayerRange(catalog, meta, experts, range);
     }
 
     pub fn estore_writeTinyMxfp4IndividualCheckpoint(allocator: std.mem.Allocator, dir: std.Io.Dir, experts: u16, hidden: u32, inter: u32) anyerror![]u8 {
@@ -548,7 +557,7 @@ pub const Impl = struct {
     }
 
     pub fn es_rankPicks(score_raw: u8, logits: []const f32, bias: []const f32, penalty: ?[]const f32, out: []u16, best: []f32) void {
-        const mode: es_prefetch_mod.PickScore = @enumFromInt(score_raw);
+        const mode: es_prefetch_mod.PickScore = @fromBackingInt(@intCast(score_raw));
         switch (mode) {
             .sigmoid => es_prefetch_mod.rankPicks(.sigmoid, logits, bias, penalty, out, best),
             .sqrt_softplus => es_prefetch_mod.rankPicks(.sqrt_softplus, logits, bias, penalty, out, best),
@@ -741,7 +750,7 @@ pub const Impl = struct {
     }
 
     pub fn es_issueRankedPrefetch(eng: *anyopaque, mode_raw: u8, s: Stream, pred_layer: usize, pred_logits: Arr, bias: []const f32, top_k: usize, prefetch_n: u8, prefetch_m: u8) void {
-        const mode: es_prefetch_mod.PickScore = @enumFromInt(mode_raw);
+        const mode: es_prefetch_mod.PickScore = @fromBackingInt(@intCast(mode_raw));
         switch (mode) {
             .sigmoid => asEng(eng).issueRankedPrefetch(.sigmoid, s, pred_layer, pred_logits, bias, top_k, prefetch_n, prefetch_m),
             .sqrt_softplus => asEng(eng).issueRankedPrefetch(.sqrt_softplus, s, pred_layer, pred_logits, bias, top_k, prefetch_n, prefetch_m),

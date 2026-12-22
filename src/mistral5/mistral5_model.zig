@@ -391,6 +391,21 @@ fn warmMoeAndGdpPipelines(
                 defer api.free(routes[0]);
                 defer api.free(routes[1]);
                 try api.evalAll(&routes);
+                if (shard.isActive() and shard.expert_hi <= @as(u32, @intCast(n_exp))) {
+                    var tp_opts = route_opts;
+                    tp_opts.expert_lo = shard.expert_lo;
+                    tp_opts.expert_hi = shard.expert_hi;
+                    const tp_routes = try moe_mod.gateLogitsRouter(sc2, rg, bias, tp_opts);
+                    defer api.free(tp_routes[0]);
+                    defer api.free(tp_routes[1]);
+                    try api.evalAll(&tp_routes);
+                    const logits = try api.zeros(&.{ 1, n_exp }, .float32);
+                    defer api.free(logits);
+                    const r_routes = try moe_mod.router(logits, bias, tp_opts);
+                    defer api.free(r_routes[0]);
+                    defer api.free(r_routes[1]);
+                    try api.evalAll(&r_routes);
+                }
             }
         }
     }
@@ -399,66 +414,58 @@ fn warmMoeAndGdpPipelines(
     if (first_pair1) |bank| {
         const pair1 = @import("mistral5_pair1_moe.zig");
         const l: c_int = bank.width;
-        const warm_topks = [_]u32{ c.moe.top_k, if (shard.isActive()) shard.localTopK() else 0 };
-        for (warm_topks, 0..) |tk_u, ti| {
-            if (tk_u == 0 or (ti == 1 and tk_u == warm_topks[0])) continue;
-            const topk: c_int = @intCast(tk_u);
-            const t_int8: c_int = if (has_g17) pair1.decodeTokensG17(@intCast(bank.max_h)) + 1 else 0;
-            const max_t: usize = @intCast(@max(1, t_int8));
-            const id_buf = try std.heap.c_allocator.alloc(u32, max_t * @as(usize, @intCast(topk)));
-            defer std.heap.c_allocator.free(id_buf);
-            for (0..max_t) |row| {
-                for (0..@as(usize, @intCast(topk))) |k| {
-                    id_buf[row * @as(usize, @intCast(topk)) + k] = @intCast(k % @as(usize, @intCast(bank.experts)));
-                }
+        const topk: c_int = @intCast(c.moe.top_k);
+        const t_int8: c_int = if (has_g17) pair1.decodeTokensG17(@intCast(bank.max_h)) + 1 else 0;
+        const max_t: usize = @intCast(@max(1, t_int8));
+        const id_buf = try std.heap.c_allocator.alloc(u32, max_t * @as(usize, @intCast(topk)));
+        defer std.heap.c_allocator.free(id_buf);
+        for (0..max_t) |row| {
+            for (0..@as(usize, @intCast(topk))) |k| {
+                id_buf[row * @as(usize, @intCast(topk)) + k] = @intCast(k % @as(usize, @intCast(bank.experts)));
             }
-            const widths: [2]c_int = .{ 1, t_int8 };
-            for (widths) |t| {
-                if (t <= 0) continue;
-                const tu: usize = @intCast(t);
-                const ku: usize = @intCast(topk);
-                const latent = try api.zeros(&.{ t, l }, .bfloat16);
-                defer api.free(latent);
-                const ids = try api.newData(id_buf[0 .. tu * ku].ptr, &.{ t, topk }, .uint32);
-                defer api.free(ids);
-                const weights = try api.zeros(&.{ t, topk }, .float32);
-                defer api.free(weights);
-                const out = try pair1.forwardPair1Moe(latent, ids, weights, bank, topk);
-                defer api.free(out);
-                try api.evalAll(&.{out});
-            }
+        }
+        const widths: [2]c_int = .{ 1, t_int8 };
+        for (widths) |t| {
+            if (t <= 0) continue;
+            const tu: usize = @intCast(t);
+            const ku: usize = @intCast(topk);
+            const latent = try api.zeros(&.{ t, l }, .bfloat16);
+            defer api.free(latent);
+            const ids = try api.newData(id_buf[0 .. tu * ku].ptr, &.{ t, topk }, .uint32);
+            defer api.free(ids);
+            const weights = try api.zeros(&.{ t, topk }, .float32);
+            defer api.free(weights);
+            const out = try pair1.forwardPair1Moe(latent, ids, weights, bank, topk);
+            defer api.free(out);
+            try api.evalAll(&.{out});
         }
     }
 
     // 3. MXFP4 ragged MoE: warm decode (m=1), grouped decode (m=2), and sorted GEMM (m=naxMinRows) for every unique bank shape.
     if (ragged_count > 0) {
         const l: c_int = @intCast(c.moe.latent_dim);
-        const warm_topks = [_]u32{ c.moe.top_k, if (shard.isActive()) shard.localTopK() else 0 };
+        const topk: c_int = @intCast(c.moe.top_k);
+        const ku: usize = @intCast(topk);
         const sorted_t: c_int = ragged_mod.naxMinRows();
         const max_t: usize = @intCast(@max(2, sorted_t));
-        for (warm_topks, 0..) |tk_u, ti| {
-            if (tk_u == 0 or (ti == 1 and tk_u == warm_topks[0])) continue;
-            const topk: c_int = @intCast(tk_u);
-            const ku: usize = @intCast(topk);
-            const id_buf = try std.heap.c_allocator.alloc(u32, max_t * ku);
-            defer std.heap.c_allocator.free(id_buf);
-            for (ragged_banks[0..ragged_count]) |bank| {
-                const e: usize = api.size(bank.expert_h);
-                for (0..max_t) |row| {
-                    for (0..ku) |k| id_buf[row * ku + k] = @intCast(k % e);
-                }
-                for ([_]c_int{ 1, 2, sorted_t }) |t| {
-                    const tu: usize = @intCast(t);
-                    const latent = try api.zeros(&.{ t, l }, .bfloat16);
-                    defer api.free(latent);
-                    const ids = try api.newData(id_buf[0 .. tu * ku].ptr, &.{ t, topk }, .uint32);
-                    defer api.free(ids);
-                    const weights = try api.zeros(&.{ t, topk }, .float32);
-                    defer api.free(weights);
-                    const out = try ragged_mod.forwardRagged(latent, ids, weights, bank, c.clamp_scale);
-                    defer api.free(out);
-                    try api.evalAll(&.{out});
-                }
+        const id_buf = try std.heap.c_allocator.alloc(u32, max_t * ku);
+        defer std.heap.c_allocator.free(id_buf);
+        for (ragged_banks[0..ragged_count]) |bank| {
+            const e: usize = api.size(bank.expert_h);
+            for (0..max_t) |row| {
+                for (0..ku) |k| id_buf[row * ku + k] = @intCast(k % e);
+            }
+            for ([_]c_int{ 1, 2, sorted_t }) |t| {
+                const tu: usize = @intCast(t);
+                const latent = try api.zeros(&.{ t, l }, .bfloat16);
+                defer api.free(latent);
+                const ids = try api.newData(id_buf[0 .. tu * ku].ptr, &.{ t, topk }, .uint32);
+                defer api.free(ids);
+                const weights = try api.zeros(&.{ t, topk }, .float32);
+                defer api.free(weights);
+                const out = try ragged_mod.forwardRagged(latent, ids, weights, bank, c.clamp_scale);
+                defer api.free(out);
+                try api.evalAll(&.{out});
             }
         }
     }
@@ -840,10 +847,10 @@ pub const Model = struct {
         const c = shard.localConfig(c_full);
         if (shard.isActive()) {
             tp.setPlannedSize(shard.size);
-            @import("../log.zig").info("[mistral5] tensor parallel: planned rank {d}/{d} (q_heads={d}, gdp_heads={d}, hidden={d}, shared={d}, topk=[{d}..{d}))\n", .{
+            @import("../log.zig").info("[mistral5] tensor parallel: planned rank {d}/{d} (q_heads={d}, gdp_heads={d}, hidden={d}, shared={d}, experts=[{d}..{d}))\n", .{
                 shard.rank,            shard.size,             shard.local_n_heads,
                 shard.local_gdp_heads, shard.local_hidden_dim, shard.local_shared_hidden,
-                shard.topk_lo,         shard.topk_hi,
+                shard.expert_lo,       shard.expert_hi,
             });
         }
         const streaming = types.isStreamingActive(cfg);
@@ -868,7 +875,16 @@ pub const Model = struct {
         const expert_stream: ?*stream_mod.StreamEngine = if (streaming) blk: {
             const dir = cfg.expert_source_dir orelse return error.MissingExpertSourceDir;
             const slots = if (cfg.expert_cache_slots > 0) cfg.expert_cache_slots else 2;
-            break :blk try stream_mod.StreamEngine.init(a, std.Io.Threaded.global_single_threaded.io(), dir, &c, slots, cfg.expert_cache_bytes);
+            break :blk try stream_mod.StreamEngine.initRange(
+                a,
+                std.Io.Threaded.global_single_threaded.io(),
+                dir,
+                &c,
+                slots,
+                cfg.expert_cache_bytes,
+                @intCast(shard.expert_lo),
+                @intCast(shard.expert_hi),
+            );
         } else null;
         errdefer if (expert_stream) |es| es.deinit();
         const kv_off: ?*offload.Runtime = if (cfg.kv_offload_active) blk: {

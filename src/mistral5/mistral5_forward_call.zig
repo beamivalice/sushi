@@ -38,6 +38,7 @@ pub const Draft = types.Draft;
 pub const VisionConfig = types.VisionConfig;
 pub const VisionRows = types.VisionRows;
 pub const Mode = types.Mode;
+pub const SnapTakeResult = types.SnapTakeResult;
 pub const max_batch = types.max_batch;
 pub const max_group_rows = types.max_group_rows;
 pub const max_dsa_layers = types.max_dsa_layers;
@@ -151,9 +152,10 @@ pub const Sigs = struct {
     pub const tpLeadForwardPrefillGroups = fn (*const ModelOpaque, []const Group, []const usize, []const bool, []const u32) anyerror!void;
     pub const tpOnSnapLean = fn (u64) void;
     pub const tpReqIdOf = fn (*const ModelOpaque, *const Request) u64;
-    pub const tpLeadSnapTake = fn (*const ModelOpaque, *Request, usize, bool) anyerror!u64;
+    pub const tpLeadSnapTakeWithPeerGdp = fn (*const ModelOpaque, *Request, usize, bool, bool) anyerror!SnapTakeResult;
     pub const tpSnapHooks = fn () *const trunk.SSMCheckpoint.TpSnapHooks;
     pub const tpLeadSnapRestore = fn (*Request, u64, u64) anyerror!void;
+    pub const tpLeadDiskRestore = fn (*Request, usize, []u8) anyerror!void;
 
     // Calibration / KLD
     pub const calibRunLoaded = fn (std.mem.Allocator, std.Io, *ModelOpaque, std.Io.Dir, []const u8, []const u8, []const u8, []const []const u32, usize, usize, []const u8, bool, *kld_abi.Out) anyerror!void;
@@ -470,14 +472,17 @@ pub fn tpOnSnapLean(id: u64) void {
 pub fn tpReqIdOf(m: *const ModelOpaque, r: *const Request) u64 {
     return call("tpReqIdOf", .{ m, r });
 }
-pub fn tpLeadSnapTake(m: *const ModelOpaque, r: *Request, pos: usize, want_kv: bool) anyerror!u64 {
-    return call("tpLeadSnapTake", .{ m, r, pos, want_kv });
+pub fn tpLeadSnapTakeWithPeerGdp(m: *const ModelOpaque, r: *Request, pos: usize, want_kv: bool, want_peer_gdp: bool) anyerror!SnapTakeResult {
+    return call("tpLeadSnapTakeWithPeerGdp", .{ m, r, pos, want_kv, want_peer_gdp });
 }
 pub fn tpSnapHooks() *const trunk.SSMCheckpoint.TpSnapHooks {
     return call("tpSnapHooks", .{});
 }
 pub fn tpLeadSnapRestore(r: *Request, cp_snap_id: u64, rows_snap_id: u64) anyerror!void {
     return call("tpLeadSnapRestore", .{ r, cp_snap_id, rows_snap_id });
+}
+pub fn tpLeadDiskRestore(r: *Request, pos: usize, peer_gdp: []u8) anyerror!void {
+    return call("tpLeadDiskRestore", .{ r, pos, peer_gdp });
 }
 
 // ── Calib / KLD helpers (called by `mistral5_kld_capture.zig` in `mistral5.o`) ──

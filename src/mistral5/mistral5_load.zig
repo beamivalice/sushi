@@ -102,12 +102,20 @@ const ArenaBill = struct {
 
     // The schema calls this hook for every packed bank, including hybrid layers.
     pub fn pair1Sizes(self: *ArenaBill, p: []const u8, experts: u32) !void {
+        return self.pair1SizesRange(p, experts, 0, experts);
+    }
+
+    pub fn pair1SizesRange(self: *ArenaBill, p: []const u8, experts: u32, e_lo: usize, e_hi: usize) !void {
         const routed = std.mem.startsWith(u8, p, "layers.");
+        const range: ?es_store.TpExpertRange = if (routed and (e_lo > 0 or e_hi < experts))
+            .{ .lo = @intCast(e_lo), .hi = @intCast(e_hi), .total = @intCast(experts) }
+        else
+            null;
         var buf: [192]u8 = undefined;
         if (weight_bill.isPair1(self.config)) {
             const key = try std.fmt.bufPrint(&buf, "{s}experts.pair1_meta", .{p});
             if (self.catalog.get(key)) |meta| {
-                const layer = try es_store.pair1Layer(self.catalog, meta, experts);
+                const layer = try es_store.pair1LayerRange(self.catalog, meta, experts, range);
                 for (layer.sizes) |size| try self.append(size, routed);
                 return;
             }
@@ -115,8 +123,9 @@ const ArenaBill = struct {
         }
         const key = try std.fmt.bufPrint(&buf, "{s}experts.expert_h", .{p});
         const heights = self.catalog.get(key) orelse return error.MissingWeight;
-        const e: u64 = experts;
-        if (heights.nbytes != 4 * e) return error.InvalidWeightShape;
+        const full_e: u64 = experts;
+        if (heights.nbytes != 4 * full_e) return error.InvalidWeightShape;
+        const e: u64 = if (range) |r| @as(u64, r.hi - r.lo) else full_e;
         const prefix = key[0 .. key.len - "expert_h".len];
         const Projection = struct {
             weights: u64 = 0,
@@ -129,6 +138,12 @@ const ArenaBill = struct {
         for (self.catalog.shardTensors(heights.shard_idx)) |*part| {
             const name = part.name;
             if (!std.mem.startsWith(u8, name, prefix) or self.catalog.get(name) != part) continue;
+            if (range) |r| {
+                const rest = name[prefix.len..];
+                const dot = std.mem.indexOfScalar(u8, rest, '.') orelse continue;
+                const id = std.fmt.parseInt(u16, rest[0..dot], 10) catch continue;
+                if (id < r.lo or id >= r.hi) continue;
+            }
             const proj = &projections[@intFromBool(std.mem.indexOf(u8, name, ".w2.") != null)];
             if (std.mem.endsWith(u8, name, ".weight")) {
                 const neutral: u64 = if (part.nbytes == 0) self.config.moe.latent_dim else 0;
@@ -145,8 +160,8 @@ const ArenaBill = struct {
             }
         }
 
-        // Match planBank and Projection.finish order. Empty streams bind one element.
-        try self.append(heights.nbytes, routed);
+        // Match planBankRange and Projection.finish order. Empty streams bind one element.
+        try self.append(4 * e, routed);
         for (projections) |proj| {
             const vector = 4 * e;
             const escapes = @max(1, proj.escapes);

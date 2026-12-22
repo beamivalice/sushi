@@ -59,7 +59,8 @@ pub const config_facts: ac.Facts = .{
     .fills_slabs_in_place = true,
     .expert_source = .mxfp4_w12,
     .mtp_head_markers = &.{"\"mtp_linear.weight\""},
-    .tp_replicates_experts = true,
+    .tp_replicates_experts = false,
+    .tp_shards_experts_by_id = true,
     .tp_vision_rank0_only = true,
 };
 
@@ -131,7 +132,8 @@ pub fn tpSlicePlan(self: *const Config, rank: u32, size: u32) !?@import("../tp/s
         c.hidden_dim % (128 * size) != 0 or
         c.moe.expert_hidden_dim % (128 * size) != 0 or
         (c.moe.num_shared_experts * c.moe.expert_hidden_dim) % (128 * size) != 0 or
-        c.moe.top_k < size)
+        c.moe.num_experts % size != 0 or
+        c.moe.num_experts / size < c.moe.top_k)
         return error.SushiTpGeometry;
     return try tp_slice.SlicePlan.initFull(rank, size, c.n_heads, c.moe.expert_hidden_dim, 0, true);
 }

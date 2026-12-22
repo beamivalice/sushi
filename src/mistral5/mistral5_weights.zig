@@ -201,9 +201,13 @@ const Reader = struct {
     }
 
     pub fn bank(self: *Reader, p: []const u8, m: cfg.MoeConfig) !ragged.RaggedBank {
+        return self.bankRange(p, m, 0, m.num_experts);
+    }
+
+    pub fn bankRange(self: *Reader, p: []const u8, _: cfg.MoeConfig, e_lo: usize, e_hi: usize) !ragged.RaggedBank {
         const expert_h = try self.field(p, "expert_h");
         const heights = try api.data(u32, expert_h);
-        if (heights.len != m.num_experts) return error.InvalidWeightShape;
+        if (e_lo >= e_hi or heights.len != e_hi - e_lo) return error.InvalidWeightShape;
         return .{
             .max_h = @intCast(std.mem.max(u32, heights)),
             .expert_h = expert_h,
@@ -628,11 +632,13 @@ const columns = @import("../pair1_slots.zig").columns;
 
 // Plan.get validates each on-disk shape. Fold its pieces before reservation so
 // reads land directly in the six final arena slots, without a second weight copy.
-fn coalesce(plan: *@import("mistral5_store.zig").Plan, p: []const u8, groups: usize, prefixes: []const u32) !void {
+fn coalesce(plan: *@import("mistral5_store.zig").Plan, p: []const u8, groups: usize, stride: usize, prefixes: []const u32) !void {
     const a = plan.src.arena.allocator();
     const start = plan.outputs.items.len - groups * columns.len;
     const meta = &plan.outputs.items[start - 1];
     meta.parts = &.{};
+    meta.shape = try a.dupe(c_int, &.{ @intCast(groups), @intCast(stride) });
+    meta.size = prefixes.len * @sizeOf(u32);
     meta.initial = std.mem.sliceAsBytes(prefixes);
     const fields = plan.outputs.items[start..];
     for (columns, 0..) |name, j| {
@@ -649,19 +655,26 @@ fn coalesce(plan: *@import("mistral5_store.zig").Plan, p: []const u8, groups: us
 }
 
 pub fn pair1Bank(a: std.mem.Allocator, r: anytype, p: []const u8, m: cfg.MoeConfig, meta: Pair1Meta) !pair1_moe.Pair1MoeBank {
+    return pair1BankRange(a, r, p, m, meta, 0, m.num_experts);
+}
+
+pub fn pair1BankRange(a: std.mem.Allocator, r: anytype, p: []const u8, m: cfg.MoeConfig, meta: Pair1Meta, e_lo: usize, e_hi: usize) !pair1_moe.Pair1MoeBank {
     if ((meta.stride != 3 and meta.stride != 4) or meta.words.len == 0 or meta.words.len % meta.stride != 0 or
-        meta.words.len / meta.stride > m.num_experts or m.num_experts > 512) return error.InvalidWeightShape;
+        meta.words.len / meta.stride > m.num_experts or m.num_experts > 512 or e_lo >= e_hi or e_hi > m.num_experts) return error.InvalidWeightShape;
+    const local_e = e_hi - e_lo;
     const binding = @TypeOf(r.*) == Reader;
     const planning = @TypeOf(r.*) == @import("mistral5_store.zig").Plan;
     const groups = meta.words.len / meta.stride;
     const prefixes = if (planning) try a.alloc(u32, meta.words.len) else {};
     var layout = pair1_moe.Layout{ .width = m.latent_dim };
+    var kept_groups: usize = 0;
+    var full_cursor: usize = 0;
     for (0..groups) |i| {
         const pos = i * meta.stride;
         const row = meta.words[pos..][0..meta.stride];
         const base = layout.experts;
-        const count = if (binding) blk: {
-            const end = if (i + 1 == groups) m.num_experts else meta.words[pos + meta.stride] & 511;
+        const count: u32 = if (binding) blk: {
+            const end: u32 = if (i + 1 == groups) @intCast(local_e) else meta.words[pos + meta.stride] & 511;
             if (end <= base) return error.InvalidWeightShape;
             break :blk end - base;
         } else row[0];
@@ -669,31 +682,61 @@ pub fn pair1Bank(a: std.mem.Allocator, r: anytype, p: []const u8, m: cfg.MoeConf
         const n1 = if (binding) ((row[1] & 31) + 1) * 2 else row[2];
         const n2 = if (binding) ((row[2] & 31) + 1) * 2 else row[row.len - 1];
         if (hidden > std.mem.alignForward(u64, m.expert_hidden_dim, 128)) return error.InvalidWeightShape;
-        try layout.append(count, hidden, n1, n2);
-        const prefix = layout.entries[base].prefix(base);
         if (binding) {
+            try layout.append(count, hidden, n1, n2);
+            const prefix = layout.entries[base].prefix(base);
             if (!std.mem.eql(u32, row[0..3], &prefix)) return error.InvalidWeightShape;
         } else {
-            if (planning) {
-                prefixes[pos..][0..3].* = prefix;
-                if (meta.stride == 4) prefixes[pos + 3] = 0;
-            }
+            const g_lo = full_cursor;
+            const g_hi = full_cursor + count;
+            full_cursor = g_hi;
+            const ov_lo = @max(g_lo, e_lo);
+            const ov_hi = @min(g_hi, e_hi);
             var buf: [96]u8 = undefined;
             const key = try std.fmt.bufPrint(&buf, "{s}experts.g{d}.", .{ p, i });
             const c: c_int = @intCast(count);
             const h: c_int = @intCast(hidden);
             const l: c_int = @intCast(layout.width);
-            inline for (.{ n1, n2 }, 0..) |rate, side| {
-                const k = if (side == 0) l else h;
-                const n = if (side == 0) h else l;
-                _ = try r.get(key, columns[3 * side], &.{ c, @divExact(n, 32), @divExact(k, 16), 2, @intCast(rate) }, .u16);
-                _ = try r.get(key, columns[3 * side + 1], &.{ c, k }, .f16);
-                _ = try r.get(key, columns[3 * side + 2], &.{ c, n }, .f16);
+            if (ov_lo < ov_hi) {
+                const take_n: u32 = @intCast(ov_hi - ov_lo);
+                try layout.append(take_n, hidden, n1, n2);
+                const prefix = layout.entries[base].prefix(base);
+                if (planning) {
+                    const out_pos = kept_groups * meta.stride;
+                    prefixes[out_pos..][0..3].* = prefix;
+                    if (meta.stride == 4) prefixes[out_pos + 3] = 0;
+                }
+                const sl: store_mod.SliceSpec = if (ov_lo == g_lo and ov_hi == g_hi)
+                    .none
+                else
+                    .{ .rows = .{ .lo = ov_lo - g_lo, .hi = ov_hi - g_lo } };
+                inline for (.{ n1, n2 }, 0..) |rate, side| {
+                    const k = if (side == 0) l else h;
+                    const n = if (side == 0) h else l;
+                    _ = try getMaybeSliced(r, key, columns[3 * side], &.{ c, @divExact(n, 32), @divExact(k, 16), 2, @intCast(rate) }, .u16, sl);
+                    _ = try getMaybeSliced(r, key, columns[3 * side + 1], &.{ c, k }, .f16, sl);
+                    _ = try getMaybeSliced(r, key, columns[3 * side + 2], &.{ c, n }, .f16, sl);
+                }
+                kept_groups += 1;
+            } else if (planning) {
+                inline for (.{ n1, n2 }, 0..) |rate, side| {
+                    const k = if (side == 0) l else h;
+                    const n = if (side == 0) h else l;
+                    const s0 = [_]c_int{ c, @divExact(n, 32), @divExact(k, 16), 2, @intCast(rate) };
+                    const s1 = [_]c_int{ c, k };
+                    const s2 = [_]c_int{ c, n };
+                    var kbuf: [192]u8 = undefined;
+                    _ = try r.src.piece(try std.fmt.bufPrint(&kbuf, "{s}{s}", .{ key, columns[3 * side] }), &s0, .u16);
+                    _ = try r.src.piece(try std.fmt.bufPrint(&kbuf, "{s}{s}", .{ key, columns[3 * side + 1] }), &s1, .f16);
+                    _ = try r.src.piece(try std.fmt.bufPrint(&kbuf, "{s}{s}", .{ key, columns[3 * side + 2] }), &s2, .f16);
+                }
+                r.consumed += columns.len;
             }
         }
     }
-    if (layout.experts != m.num_experts) return error.InvalidWeightShape;
-    if (planning) try coalesce(r, p, groups, prefixes);
+    if (!binding and full_cursor != m.num_experts) return error.InvalidWeightShape;
+    if (layout.experts != local_e) return error.InvalidWeightShape;
+    if (planning) try coalesce(r, p, kept_groups, meta.stride, prefixes[0 .. kept_groups * meta.stride]);
     var bank = pair1_moe.Pair1MoeBank{ .width = @intCast(layout.width), .max_h = @intCast(layout.max_h), .experts = @intCast(layout.experts) };
     if (binding) {
         bank.meta = try r.field(p, "pair1_meta");
@@ -725,6 +768,10 @@ fn moeSharded(a: std.mem.Allocator, r: anytype, p: []const u8, config: *const Co
     const hidden = try dimCast(m.expert_hidden_dim);
     const shared_hidden = try mulDim(m.num_shared_experts, m.expert_hidden_dim);
     const skip_bank = !is_mtp and @hasDecl(@TypeOf(r.*), "skipTrunkExperts") and r.skipTrunkExperts();
+    const shard_experts = !is_mtp and shard.isActive();
+    const e_lo: usize = if (shard_experts) shard.expert_lo else 0;
+    const e_hi: usize = if (shard_experts) shard.expert_hi else m.num_experts;
+    const exp_slice: store_mod.SliceSpec = if (shard_experts) .{ .rows = .{ .lo = e_lo, .hi = e_hi } } else .none;
     return .{
         .shortcut_moe_pre_norm = if (has_shortcut) try r.get(p, "shortcut_moe_pre_norm.weight", &.{dim}, .bf16) else null,
         .shortcut_read_logit = if (!is_mtp and has_shortcut) try r.get(p, "shortcut_moe_reader.read_logit", &.{streams}, .widen) else null,
@@ -745,19 +792,22 @@ fn moeSharded(a: std.mem.Allocator, r: anytype, p: []const u8, config: *const Co
         ),
         .bank = if (skip_bank)
             .{ .streamed = moe_idx }
-        else if (@hasDecl(@TypeOf(r.*), "pair1Sizes")) blk: {
+        else if (@hasDecl(@TypeOf(r.*), "pair1SizesRange")) blk: {
+            try r.pair1SizesRange(p, m.num_experts, e_lo, e_hi);
+            break :blk .{ .streamed = moe_idx };
+        } else if (@hasDecl(@TypeOf(r.*), "pair1Sizes")) blk: {
             try r.pair1Sizes(p, m.num_experts);
             break :blk .{ .streamed = moe_idx };
         } else if (try usesPair1(r, p, config.pack))
-            .{ .pair1 = if (@hasDecl(@TypeOf(r.*), "pair1Meta")) try pair1Bank(a, r, p, m, try r.pair1Meta(p)) else return error.InvalidMistral5Pack }
+            .{ .pair1 = if (@hasDecl(@TypeOf(r.*), "pair1Meta")) try pair1BankRange(a, r, p, m, try r.pair1Meta(p), e_lo, e_hi) else return error.InvalidMistral5Pack }
         else if (config.pack != null)
-            .{ .ragged = if (@hasDecl(@TypeOf(r.*), "bank")) try r.bank(p, m) else return error.InvalidMistral5Pack }
+            .{ .ragged = if (@hasDecl(@TypeOf(r.*), "bankRange")) try r.bankRange(p, m, e_lo, e_hi) else if (@hasDecl(@TypeOf(r.*), "bank")) try r.bank(p, m) else return error.InvalidMistral5Pack }
         else
             .{ .dense = .{
-                .w1 = try r.get(p, "experts.w1.weight", &.{ e_cnt, hidden, try divDim(latent, 2) }, .experts),
-                .w1_scale = try r.get(p, "experts.w1.weight_scale", &.{ e_cnt, hidden, try divDim(latent, 32) }, .experts),
-                .w2 = try r.get(p, "experts.w2.weight", &.{ e_cnt, latent, try divDim(hidden, 2) }, .experts),
-                .w2_scale = try r.get(p, "experts.w2.weight_scale", &.{ e_cnt, latent, try divDim(hidden, 32) }, .experts),
+                .w1 = try getMaybeSliced(r, p, "experts.w1.weight", &.{ e_cnt, hidden, try divDim(latent, 2) }, .experts, exp_slice),
+                .w1_scale = try getMaybeSliced(r, p, "experts.w1.weight_scale", &.{ e_cnt, hidden, try divDim(latent, 32) }, .experts, exp_slice),
+                .w2 = try getMaybeSliced(r, p, "experts.w2.weight", &.{ e_cnt, latent, try divDim(hidden, 2) }, .experts, exp_slice),
+                .w2_scale = try getMaybeSliced(r, p, "experts.w2.weight_scale", &.{ e_cnt, latent, try divDim(hidden, 32) }, .experts, exp_slice),
             } },
     };
 }

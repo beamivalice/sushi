@@ -318,14 +318,17 @@ pub const fns = struct {
     pub fn tpReqIdOf(op: *const ModelOpaque, r: *const Request) u64 {
         return m5_tp.reqIdOf(asModelConst(op), r);
     }
-    pub fn tpLeadSnapTake(op: *const ModelOpaque, r: *Request, pos: usize, want_kv: bool) anyerror!u64 {
-        return m5_tp.leadSnapTake(asModelConst(op), r, pos, want_kv);
+    pub fn tpLeadSnapTakeWithPeerGdp(op: *const ModelOpaque, r: *Request, pos: usize, want_kv: bool, want_peer_gdp: bool) anyerror!types.SnapTakeResult {
+        return m5_tp.leadSnapTakeWithPeerGdp(asModelConst(op), r, pos, want_kv, want_peer_gdp);
     }
     pub fn tpSnapHooks() *const trunk.SSMCheckpoint.TpSnapHooks {
         return &m5_tp.snap_hooks;
     }
     pub fn tpLeadSnapRestore(r: *Request, cp_snap_id: u64, rows_snap_id: u64) anyerror!void {
         return m5_tp.leadSnapRestore(r, cp_snap_id, rows_snap_id);
+    }
+    pub fn tpLeadDiskRestore(r: *Request, pos: usize, peer_gdp: []u8) anyerror!void {
+        return m5_tp.leadDiskRestore(r, pos, peer_gdp);
     }
 
     // ── Calibration / KLD ──

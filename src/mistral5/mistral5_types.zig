@@ -10,7 +10,6 @@ const Ops = @import("../tensor_ops.zig").Ops;
 const unit_call = @import("../unit_call.zig");
 const ModelConfig = @import("../model.zig").ModelConfig;
 const cfg_mod = @import("mistral5_config.zig");
-const tp_slice = @import("../tp/slice_plan.zig");
 const Allocator = std.mem.Allocator;
 const Arr = api.Arr;
 
@@ -338,9 +337,11 @@ pub const ShardInfo = struct {
     local_shared_hidden: u32 = 4096,
     shared_lo: u32 = 0,
     shared_hi: u32 = 4096,
+    full_num_experts: u32 = 512,
+    local_num_experts: u32 = 512,
+    expert_lo: u32 = 0,
+    expert_hi: u32 = 512,
     full_top_k: u32 = 10,
-    topk_lo: u32 = 0,
-    topk_hi: u32 = 10,
 
     pub fn isActive(self: ShardInfo) bool {
         return self.size > 1;
@@ -348,10 +349,6 @@ pub const ShardInfo = struct {
 
     pub fn isFollower(self: ShardInfo) bool {
         return self.size > 1 and self.rank > 0;
-    }
-
-    pub fn localTopK(self: ShardInfo) u32 {
-        return self.topk_hi - self.topk_lo;
     }
 
     pub fn fromConfig(c: *const cfg_mod.Config, rank: u32, size: u32) !ShardInfo {
@@ -377,9 +374,11 @@ pub const ShardInfo = struct {
                 .local_shared_hidden = full_shared,
                 .shared_lo = 0,
                 .shared_hi = full_shared,
+                .full_num_experts = c.moe.num_experts,
+                .local_num_experts = c.moe.num_experts,
+                .expert_lo = 0,
+                .expert_hi = c.moe.num_experts,
                 .full_top_k = c.moe.top_k,
-                .topk_lo = 0,
-                .topk_hi = c.moe.top_k,
             };
         }
         if (c.n_heads == 0 or c.n_heads % size != 0 or
@@ -388,14 +387,15 @@ pub const ShardInfo = struct {
             c.hidden_dim == 0 or c.hidden_dim % (128 * size) != 0 or
             c.moe.expert_hidden_dim == 0 or c.moe.expert_hidden_dim % (128 * size) != 0 or
             full_shared % (128 * size) != 0 or
-            c.moe.top_k < size)
+            c.moe.num_experts == 0 or c.moe.num_experts % size != 0 or
+            c.moe.num_experts / size < c.moe.top_k)
             return error.SushiTpGeometry;
 
         const local_q = c.n_heads / size;
         const local_gdp = c.gdp.n_v_heads / size;
         const local_hidden = c.hidden_dim / size;
         const local_shared = full_shared / size;
-        const tr = try tp_slice.grainRange(c.moe.top_k, rank, size);
+        const local_exp = c.moe.num_experts / size;
         return .{
             .rank = rank,
             .size = size,
@@ -415,9 +415,11 @@ pub const ShardInfo = struct {
             .local_shared_hidden = local_shared,
             .shared_lo = rank * local_shared,
             .shared_hi = (rank + 1) * local_shared,
+            .full_num_experts = c.moe.num_experts,
+            .local_num_experts = local_exp,
+            .expert_lo = rank * local_exp,
+            .expert_hi = (rank + 1) * local_exp,
             .full_top_k = c.moe.top_k,
-            .topk_lo = tr.lo,
-            .topk_hi = tr.hi,
         };
     }
 
@@ -429,8 +431,8 @@ pub const ShardInfo = struct {
     }
 
     /// Returns a per-rank local copy of `c` for trunk runtime & cache geometry.
-    /// Keeps `moe.expert_hidden_dim` and `moe.top_k` at their full values because routed experts
-    /// are replicated and the router picks all `top_k` experts before slicing `[topk_lo..topk_hi)`.
+    /// Keeps `moe.num_experts`, `moe.expert_hidden_dim`, and `moe.top_k` at their full values because
+    /// the router scores all experts before filtering `[expert_lo..expert_hi)` to each rank's local slice.
     pub fn localConfig(self: ShardInfo, c: cfg_mod.Config) cfg_mod.Config {
         var out = c;
         out.n_heads = self.local_n_heads;
@@ -440,6 +442,11 @@ pub const ShardInfo = struct {
         if (self.isFollower()) out.mtp = null;
         return out;
     }
+};
+
+pub const SnapTakeResult = struct {
+    snap_id: u64,
+    peer_gdp: ?Arr = null,
 };
 
 // ── Core hooks exported by `mistral5_forward.o` for `mistral5_state.zig` (`State` & `Request`) ──

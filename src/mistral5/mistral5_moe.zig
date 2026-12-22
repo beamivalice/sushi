@@ -18,6 +18,10 @@ pub const RouteOpts = struct {
     routed_scale: f32 = 3.16,
     top_k: u32 = 10,
     clamp_scale: f32 = 16.0,
+    /// Optional TP expert-ID ownership range `[expert_lo..expert_hi)` (`expert_hi == 0` disables filtering).
+    /// Non-local routes emit sentinel `expert_hi - expert_lo` and weight `0.0`.
+    expert_lo: u32 = 0,
+    expert_hi: u32 = 0,
 };
 
 const lossless = @import("mistral5_lossless_kernels.zig");
@@ -58,6 +62,8 @@ pub fn router(logits: A, bias: A, opts: RouteOpts) ![2]A {
     const n_exp = dims[1];
     if (opts.top_k == 0 or opts.top_k > max_top_k or opts.top_k > @as(u32, @intCast(n_exp)) or !(opts.routed_scale > 0) or !std.math.isFinite(opts.routed_scale))
         return error.TensorShape;
+    if (opts.expert_hi > 0 and (opts.expert_lo >= opts.expert_hi or opts.expert_hi > @as(u32, @intCast(n_exp))))
+        return error.TensorShape;
     try mlp.check(bias, .float32, &.{n_exp});
     const topk: c_int = @intCast(opts.top_k);
     var cfg: api.KernelConfig = .{ .grid = .{ 32, dims[0], 1 }, .group = .{ 32, 1, 1 } };
@@ -67,6 +73,8 @@ pub fn router(logits: A, bias: A, opts: RouteOpts) ![2]A {
     try cfg.addTemplate("TOPK", .{ .int = topk });
     try cfg.addTemplate("ROUTED_SCALE", .{ .int = @bitCast(opts.routed_scale) });
     try cfg.addTemplate("BIAS_ON_LOGITS", .{ .boolean = !opts.bias_on_score });
+    try cfg.addTemplate("E_LO", .{ .int = @intCast(opts.expert_lo) });
+    try cfg.addTemplate("E_HI", .{ .int = @intCast(opts.expert_hi) });
     const rep = rep_stage.enter(.router);
     defer rep.end();
     return api.launch2(try mlp.kernel(specs[0]), &.{ logits, bias }, &cfg);
@@ -280,6 +288,8 @@ pub fn gateLogitsRouter(shortcut: A, gate: A, bias: A, opts: RouteOpts) ![2]A {
     const n_exp = dims[0];
     if (opts.top_k == 0 or opts.top_k > max_top_k or opts.top_k > @as(u32, @intCast(n_exp)) or !(opts.routed_scale > 0) or !std.math.isFinite(opts.routed_scale))
         return error.TensorShape;
+    if (opts.expert_hi > 0 and (opts.expert_lo >= opts.expert_hi or opts.expert_hi > @as(u32, @intCast(n_exp))))
+        return error.TensorShape;
     try mlp.check(bias, .float32, &.{n_exp});
     const t = try mlp.rows(shortcut, dims[1]);
     if (!gateRouterFits(t, n_exp)) {
@@ -302,6 +312,8 @@ pub fn gateLogitsRouter(shortcut: A, gate: A, bias: A, opts: RouteOpts) ![2]A {
     try cfg.addTemplate("BIAS_ON_LOGITS", .{ .boolean = !opts.bias_on_score });
     try cfg.addTemplate("CTR", .{ .int = api.engine.counter_words });
     try cfg.addTemplate("EXPERTS_PER_TG", .{ .int = e_per_tg });
+    try cfg.addTemplate("E_LO", .{ .int = @intCast(opts.expert_lo) });
+    try cfg.addTemplate("E_HI", .{ .int = @intCast(opts.expert_hi) });
     var outs: [3]A = undefined;
     try api.launchCounted(try mlp.kernel(specs[8]), &.{ shortcut, gate, bias }, &cfg, &outs);
     api.free(outs[2]);

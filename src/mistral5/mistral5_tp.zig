@@ -135,6 +135,7 @@ const rows_flag_prefill: u32 = 1 << 0;
 pub const RestoreSub = enum(u32) {
     snap_take = 1,
     snap_restore = 2,
+    disk_restore = 3,
 };
 
 pub const SnapTakeWire = struct {
@@ -142,12 +143,19 @@ pub const SnapTakeWire = struct {
     snap_id: u64,
     pos: usize,
     want_kv: bool,
+    want_peer_gdp: bool = false,
 };
 
 pub const SnapRestoreWire = struct {
     rid: u64,
     cp_snap_id: u64,
     rows_snap_id: u64,
+};
+
+pub const DiskRestoreWire = struct {
+    rid: u64,
+    pos: usize,
+    gdp_bytes_per_rank: usize,
 };
 
 pub const SnapBookOp = union(enum) {
@@ -157,15 +165,17 @@ pub const SnapBookOp = union(enum) {
 
 pub const snap_take_words: usize = 6;
 pub const snap_restore_words: usize = 6;
+pub const disk_restore_words: usize = 4;
 
 pub fn encodeSnapTake(w: SnapTakeWire) [snap_take_words]u32 {
+    const flags: u32 = @as(u32, @intFromBool(w.want_kv)) | (@as(u32, @intFromBool(w.want_peer_gdp)) << 1);
     return .{
         @truncate(w.rid),
         @truncate(w.rid >> 32),
         @truncate(w.snap_id),
         @truncate(w.snap_id >> 32),
         @intCast(w.pos),
-        @intFromBool(w.want_kv),
+        flags,
     };
 }
 
@@ -173,12 +183,34 @@ pub fn decodeSnapTake(payload: []const u32) error{Mistral5InvalidTpPayload}!Snap
     if (payload.len != snap_take_words) return error.Mistral5InvalidTpPayload;
     const snap_id: u64 = @as(u64, payload[2]) | (@as(u64, payload[3]) << 32);
     const pos: usize = payload[4];
-    if (snap_id == 0 or pos == 0 or payload[5] > 1) return error.Mistral5InvalidTpPayload;
+    if (snap_id == 0 or pos == 0 or payload[5] > 3) return error.Mistral5InvalidTpPayload;
     return .{
         .rid = @as(u64, payload[0]) | (@as(u64, payload[1]) << 32),
         .snap_id = snap_id,
         .pos = pos,
-        .want_kv = payload[5] != 0,
+        .want_kv = (payload[5] & 1) != 0,
+        .want_peer_gdp = (payload[5] & 2) != 0,
+    };
+}
+
+pub fn encodeDiskRestore(w: DiskRestoreWire) [disk_restore_words]u32 {
+    return .{
+        @truncate(w.rid),
+        @truncate(w.rid >> 32),
+        @intCast(w.pos),
+        @intCast(w.gdp_bytes_per_rank),
+    };
+}
+
+pub fn decodeDiskRestore(payload: []const u32) error{Mistral5InvalidTpPayload}!DiskRestoreWire {
+    if (payload.len != disk_restore_words) return error.Mistral5InvalidTpPayload;
+    const pos: usize = payload[2];
+    const gdp_b: usize = payload[3];
+    if (pos == 0 or gdp_b == 0) return error.Mistral5InvalidTpPayload;
+    return .{
+        .rid = @as(u64, payload[0]) | (@as(u64, payload[1]) << 32),
+        .pos = pos,
+        .gdp_bytes_per_rank = gdp_b,
     };
 }
 
@@ -346,7 +378,49 @@ fn markLed(m: *const model.Model, r: *state.Request) u64 {
     return rid;
 }
 
+pub const SnapTakeResult = types.SnapTakeResult;
+
+pub fn packLocalGdp(allocator: Allocator, r: *const state.Request) ![]u8 {
+    const total: usize = @intCast(r.spec.fixedBytes());
+    const out = try allocator.alloc(u8, total);
+    errdefer allocator.free(out);
+    var off: usize = 0;
+    for (r.cache.gdpConst()) |g| {
+        if (g.cold) return error.Mistral5ColdLayer;
+        try api.evalAll(&.{ g.hist, g.state });
+        const hb = try api.core_mod.hostRead(api.core_mod.of(g.hist));
+        const sb = try api.core_mod.hostRead(api.core_mod.of(g.state));
+        if (off + hb.len + sb.len > out.len) return error.Mistral5CheckpointMismatch;
+        @memcpy(out[off..][0..hb.len], hb);
+        off += hb.len;
+        @memcpy(out[off..][0..sb.len], sb);
+        off += sb.len;
+    }
+    if (off != out.len) return error.Mistral5CheckpointMismatch;
+    return out;
+}
+
+pub fn unpackLocalGdp(r: *state.Request, raw: []const u8) !void {
+    if (raw.len != @as(usize, @intCast(r.spec.fixedBytes()))) return error.Mistral5CheckpointMismatch;
+    var off: usize = 0;
+    for (r.cache.gdpSlice()) |*g| {
+        const hb = try api.core_mod.hostBytes(api.core_mod.of(g.hist));
+        const sb = try api.core_mod.hostBytes(api.core_mod.of(g.state));
+        if (off + hb.len + sb.len > raw.len) return error.Mistral5CheckpointMismatch;
+        @memcpy(hb, raw[off..][0..hb.len]);
+        off += hb.len;
+        @memcpy(sb, raw[off..][0..sb.len]);
+        off += sb.len;
+        g.cold = false;
+    }
+    if (off != raw.len) return error.Mistral5CheckpointMismatch;
+}
+
 pub fn leadSnapTake(m: *const model.Model, r: *state.Request, pos: usize, want_kv: bool) !u64 {
+    return (try leadSnapTakeWithPeerGdp(m, r, pos, want_kv, false)).snap_id;
+}
+
+pub fn leadSnapTakeWithPeerGdp(m: *const model.Model, r: *state.Request, pos: usize, want_kv: bool, want_peer_gdp: bool) !SnapTakeResult {
     const pos_u32 = std.math.cast(u32, pos) orelse return error.Mistral5InvalidTpPayload;
     const rid = reqIdOf(m, r);
     const tracker = &snap_tracker;
@@ -357,9 +431,43 @@ pub fn leadSnapTake(m: *const model.Model, r: *state.Request, pos: usize, want_k
         .snap_id = snap_id,
         .pos = pos_u32,
         .want_kv = want_kv,
+        .want_peer_gdp = want_peer_gdp,
     });
     try tp.lead(.restore_state, .{ .flags = @backingInt(RestoreSub.snap_take) }, &body);
-    return snap_id;
+    if (!want_peer_gdp) return .{ .snap_id = snap_id };
+
+    const per_rank: usize = @intCast(r.spec.fixedBytes());
+    const world_size: usize = @intCast(tp.effSize());
+    var gathered = try tp.allGatherBytes(m.allocator, &.{}, per_rank);
+    defer gathered.deinit(m.allocator);
+    if (gathered.size != world_size or gathered.data.len != (world_size - 1) * per_rank)
+        return error.Mistral5CheckpointMismatch;
+    const arr = try api.newData(gathered.data.ptr, &.{@intCast(gathered.data.len)}, .uint8);
+    return .{ .snap_id = snap_id, .peer_gdp = arr };
+}
+
+pub fn leadDiskRestore(r: *state.Request, pos: usize, peer_gdp: []u8) !void {
+    const pos_u32 = std.math.cast(u32, pos) orelse return error.Mistral5InvalidTpPayload;
+    const per_rank: usize = @intCast(r.spec.fixedBytes());
+    const world_size: usize = @intCast(tp.effSize());
+    if (world_size <= 1 or peer_gdp.len != (world_size - 1) * per_rank) return error.Mistral5CheckpointMismatch;
+    const rid = markLedReq(r);
+    const body = encodeDiskRestore(.{
+        .rid = rid,
+        .pos = pos_u32,
+        .gdp_bytes_per_rank = per_rank,
+    });
+    try tp.lead(.restore_state, .{ .flags = @backingInt(RestoreSub.disk_restore) }, &body);
+    try tp.bcastBytes(peer_gdp);
+    const dsa_n: usize = r.spec.dsa_count;
+    for (r.cache.dsaSlice()[0..dsa_n], 0..) |d, i| {
+        const kv_w: usize = @intCast(r.cache.kvWidth(i));
+        const idx_w: usize = @intCast(state.index_width);
+        const kv_raw = try api.core_mod.hostBytes(api.core_mod.of(d.kv));
+        const idx_raw = try api.core_mod.hostBytes(api.core_mod.of(d.index));
+        try tp.bcastBytes(kv_raw[0 .. pos * kv_w]);
+        try tp.bcastBytes(idx_raw[0 .. pos * idx_w]);
+    }
 }
 
 pub fn leadSnapRestore(r: *state.Request, cp_snap_id: u64, rows_snap_id: u64) !void {
@@ -813,6 +921,12 @@ fn followInternal(xfm: *trunk.Trunk, stop_on_warm: bool) !void {
                             var old = prev.value;
                             old.deinit(gpa);
                         }
+                        if (w.want_peer_gdp) {
+                            const local_gdp = try packLocalGdp(gpa, r);
+                            defer gpa.free(local_gdp);
+                            var gathered = try tp.allGatherBytes(gpa, local_gdp, local_gdp.len);
+                            gathered.deinit(gpa);
+                        }
                         if (api.streamIsGpu(m.s)) try api.asyncEval(&.{});
                     },
                     .snap_restore => {
@@ -826,6 +940,33 @@ fn followInternal(xfm: *trunk.Trunk, stop_on_warm: bool) !void {
                         r.reset();
                         try m.ensureOffload(r);
                         try types.callUpper("prefixInstall", .{ @as(*types.RequestOpaque, @ptrCast(r)), @as(*const types.CheckpointOpaque, @ptrCast(cp)), @as(*const types.CheckpointOpaque, @ptrCast(rows_cp)) });
+                        if (api.streamIsGpu(m.s)) try api.asyncEval(&.{});
+                    },
+                    .disk_restore => {
+                        const w = try decodeDiskRestore(payload);
+                        const r = try resolveFollowerReq(gpa, m, &req_map, w.rid);
+                        r.reset();
+                        try m.ensureOffload(r);
+                        try r.reserve(w.pos);
+                        errdefer r.reset();
+                        const world_size: usize = @intCast(m.shard.size);
+                        if (world_size <= 1 or m.shard.rank == 0 or w.gdp_bytes_per_rank != @as(usize, @intCast(r.spec.fixedBytes())))
+                            return error.Mistral5InvalidTpPayload;
+                        const all_peer_gdp = try gpa.alloc(u8, (world_size - 1) * w.gdp_bytes_per_rank);
+                        defer gpa.free(all_peer_gdp);
+                        try tp.bcastBytes(all_peer_gdp);
+                        const my_off = (@as(usize, m.shard.rank) - 1) * w.gdp_bytes_per_rank;
+                        try unpackLocalGdp(r, all_peer_gdp[my_off..][0..w.gdp_bytes_per_rank]);
+                        const dsa_n: usize = r.spec.dsa_count;
+                        for (r.cache.dsaSlice()[0..dsa_n], 0..) |d, i| {
+                            const kv_w: usize = @intCast(r.cache.kvWidth(i));
+                            const idx_w: usize = @intCast(state.index_width);
+                            const kv_raw = try api.core_mod.hostBytes(api.core_mod.of(d.kv));
+                            const idx_raw = try api.core_mod.hostBytes(api.core_mod.of(d.index));
+                            try tp.bcastBytes(kv_raw[0 .. w.pos * kv_w]);
+                            try tp.bcastBytes(idx_raw[0 .. w.pos * idx_w]);
+                        }
+                        r.cache.pos = w.pos;
                         if (api.streamIsGpu(m.s)) try api.asyncEval(&.{});
                     },
                 }
@@ -981,7 +1122,9 @@ test "mistral5 TP ShardInfo.fromConfig validates Nano-95B and Flash-422B across 
     try t.expectEqual(@as(u32, 24), s1.local_gdp_heads);
     try t.expectEqual(@as(u32, 12288), s1.local_hidden_dim);
     try t.expectEqual(@as(u32, 4096), s1.local_shared_hidden);
-    try t.expectEqual(@as(u32, 10), s1.localTopK());
+    try t.expectEqual(@as(u32, 512), s1.local_num_experts);
+    try t.expectEqual(@as(u32, 0), s1.expert_lo);
+    try t.expectEqual(@as(u32, 512), s1.expert_hi);
 
     const r0 = try ShardInfo.fromConfig(&nano, 0, 2);
     const r1 = try ShardInfo.fromConfig(&nano, 1, 2);
@@ -991,10 +1134,12 @@ test "mistral5 TP ShardInfo.fromConfig validates Nano-95B and Flash-422B across 
     try t.expectEqual(@as(u32, 12), r0.local_gdp_heads);
     try t.expectEqual(@as(u32, 6144), r0.local_hidden_dim);
     try t.expectEqual(@as(u32, 2048), r0.local_shared_hidden);
-    try t.expectEqual(@as(u32, 0), r0.topk_lo);
-    try t.expectEqual(@as(u32, 5), r0.topk_hi);
-    try t.expectEqual(@as(u32, 5), r1.topk_lo);
-    try t.expectEqual(@as(u32, 10), r1.topk_hi);
+    try t.expectEqual(@as(u32, 256), r0.local_num_experts);
+    try t.expectEqual(@as(u32, 0), r0.expert_lo);
+    try t.expectEqual(@as(u32, 256), r0.expert_hi);
+    try t.expectEqual(@as(u32, 256), r1.local_num_experts);
+    try t.expectEqual(@as(u32, 256), r1.expert_lo);
+    try t.expectEqual(@as(u32, 512), r1.expert_hi);
     try t.expectEqual(@as(u32, 8), r1.q_head_lo);
     try t.expectEqual(@as(u32, 12), r1.gdp_head_lo);
     try t.expectEqual(@as(u32, 6144), r1.hidden_lo);
@@ -1011,22 +1156,31 @@ test "mistral5 TP ShardInfo.fromConfig validates Nano-95B and Flash-422B across 
     try t.expectEqual(nano.moe.expert_hidden_dim, c_loc1.moe.expert_hidden_dim);
     try t.expectEqual(nano.moe.top_k, c_loc1.moe.top_k);
 
-    // TP4 on Nano: top_k=10 splits 3, 3, 2, 2.
-    var total_k: u32 = 0;
+    // TP4 on Nano: 512 experts split 128 per rank.
+    var total_exp: u32 = 0;
     for (0..4) |rk| {
         const s4 = try ShardInfo.fromConfig(&nano, @intCast(rk), 4);
-        total_k += s4.localTopK();
+        total_exp += s4.local_num_experts;
+        try t.expectEqual(@as(u32, 128), s4.local_num_experts);
+        try t.expectEqual(@as(u32, @intCast(rk)) * 128, s4.expert_lo);
         try t.expectEqual(@as(u32, 4), s4.local_n_heads);
         try t.expectEqual(@as(u32, 6), s4.local_gdp_heads);
     }
-    try t.expectEqual(@as(u32, 10), total_k);
+    try t.expectEqual(@as(u32, 512), total_exp);
 
-    // Flash-422B TP2.
+    // Flash-422B TP2 and TP4.
     const flash = try cfg.Config.parseParamsJson(a, fixtures.flash_config);
     const f1 = try ShardInfo.fromConfig(&flash, 1, 2);
     try t.expectEqual(flash.n_heads / 2, f1.local_n_heads);
     try t.expectEqual(flash.gdp.n_v_heads / 2, f1.local_gdp_heads);
     try t.expectEqual(flash.hidden_dim / 2, f1.local_hidden_dim);
+    try t.expectEqual(@as(u32, 256), f1.local_num_experts);
+    try t.expectEqual(@as(u32, 256), f1.expert_lo);
+    try t.expectEqual(@as(u32, 512), f1.expert_hi);
+    const f3_tp4 = try ShardInfo.fromConfig(&flash, 3, 4);
+    try t.expectEqual(@as(u32, 128), f3_tp4.local_num_experts);
+    try t.expectEqual(@as(u32, 384), f3_tp4.expert_lo);
+    try t.expectEqual(@as(u32, 512), f3_tp4.expert_hi);
 
     // Invalid TP sizes / ranks rejected.
     try expectError(error.SushiTpGeometry, ShardInfo.fromConfig(&nano, 0, 0));
@@ -1063,10 +1217,43 @@ test "mistral5 ModelConfig tpSlicePlan, tpConfigDigest, and expertGeometry guard
     try t.expectEqual(@as(u32, 2), pl.size);
     try t.expect(pl.replicate_drafter_rank0);
 
-    // Mistral 5 keeps routed experts replicated: checkedExpertGeometry must NOT halve intermediate!
+    // Mistral 5 shards routed experts by expert ID [e_lo..e_hi) with full intermediate width!
     const geom = try mc.checkedExpertGeometry();
     try t.expectEqual(nano.moe.expert_hidden_dim, geom.intermediate);
     try t.expectEqual(@as(?@import("../expert_quant.zig").TpMoeSlice, null), geom.tp_moe_slice);
+    try t.expectEqual(@as(u16, 256), geom.experts);
+    try t.expectEqual(@as(?@import("../expert_quant.zig").TpExpertRange, .{ .lo = 256, .hi = 512, .total = 512 }), geom.tp_expert_range);
+
+    // Flash-422B at TP1/TP2/TP4 passes checkedExpertGeometry with exact expert-ID ranges.
+    const flash = try cfg.Config.parseParamsJson(a, fixtures.flash_config);
+    var mc_flash: ModelConfig = .{
+        .model_type = "mistral5",
+        .num_hidden_layers = flash.n_blocks,
+        .hidden_size = flash.dim,
+        .num_attention_heads = flash.n_heads,
+        .num_key_value_heads = flash.n_kv_heads,
+        .head_dim = flash.head_dim,
+        .num_experts = flash.moe.num_experts,
+        .num_experts_per_tok = flash.moe.top_k,
+        .moe_intermediate_size = flash.moe.expert_hidden_dim,
+    };
+    cfg.Config.set(&mc_flash, flash);
+    for ([_]struct { rk: u32, sz: u32, want_e: u16, lo: u16, hi: u16 }{
+        .{ .rk = 0, .sz = 1, .want_e = 512, .lo = 0, .hi = 512 },
+        .{ .rk = 0, .sz = 2, .want_e = 256, .lo = 0, .hi = 256 },
+        .{ .rk = 1, .sz = 2, .want_e = 256, .lo = 256, .hi = 512 },
+        .{ .rk = 2, .sz = 4, .want_e = 128, .lo = 256, .hi = 384 },
+    }) |tc| {
+        mc_flash.tp = .{ .rank = tc.rk, .size = tc.sz };
+        const g = try mc_flash.checkedExpertGeometry();
+        try t.expectEqual(tc.want_e, g.experts);
+        try t.expectEqual(flash.moe.expert_hidden_dim, g.intermediate);
+        if (tc.sz > 1) {
+            try t.expectEqual(@as(?@import("../expert_quant.zig").TpExpertRange, .{ .lo = tc.lo, .hi = tc.hi, .total = 512 }), g.tp_expert_range);
+        } else {
+            try t.expectEqual(@as(?@import("../expert_quant.zig").TpExpertRange, null), g.tp_expert_range);
+        }
+    }
 
     // tpConfigDigest must be identical across rank 0 (keeps_tower=true) and rank 1 (keeps_tower=false)
     // when vision intent matches, and sensitive to vision overrides and mistral5 fields.
@@ -1333,9 +1520,21 @@ test "mistral5 TP snap_take, snap_restore, and snap_free/snap_lean wire round-tr
     const take_words = encodeSnapTake(take_in);
     try t.expectEqual(take_in, try decodeSnapTake(&take_words));
 
-    const take_no_kv: SnapTakeWire = .{ .rid = 0, .snap_id = 1, .pos = 4096, .want_kv = false };
+    const take_no_kv: SnapTakeWire = .{ .rid = 0, .snap_id = 1, .pos = 4096, .want_kv = false, .want_peer_gdp = true };
     const take_no_kv_words = encodeSnapTake(take_no_kv);
     try t.expectEqual(take_no_kv, try decodeSnapTake(&take_no_kv_words));
+
+    // disk_restore round-trip and validation.
+    const dr_in: DiskRestoreWire = .{ .rid = 0x1234_5678_9ABC_DEF0, .pos = 20480, .gdp_bytes_per_rank = 32_972_800 };
+    const dr_words = encodeDiskRestore(dr_in);
+    try t.expectEqual(dr_in, try decodeDiskRestore(&dr_words));
+    try expectError(error.Mistral5InvalidTpPayload, decodeDiskRestore(dr_words[0..3]));
+    var bad_dr = dr_words;
+    bad_dr[2] = 0;
+    try expectError(error.Mistral5InvalidTpPayload, decodeDiskRestore(&bad_dr));
+    bad_dr = dr_words;
+    bad_dr[3] = 0;
+    try expectError(error.Mistral5InvalidTpPayload, decodeDiskRestore(&bad_dr));
 
     // Invalid snap_take payloads rejected.
     try expectError(error.Mistral5InvalidTpPayload, decodeSnapTake(take_words[0..5]));
@@ -1347,7 +1546,7 @@ test "mistral5 TP snap_take, snap_restore, and snap_free/snap_lean wire round-tr
     bad_take[4] = 0;
     try expectError(error.Mistral5InvalidTpPayload, decodeSnapTake(&bad_take));
     bad_take = take_words;
-    bad_take[5] = 2;
+    bad_take[5] = 4;
     try expectError(error.Mistral5InvalidTpPayload, decodeSnapTake(&bad_take));
 
     // snap_restore round-trip (both same-id and lean cp_id != rows_id).
@@ -1471,4 +1670,135 @@ test "mistral5 TP SnapTracker refcounts shared, leaned, released, and freed chec
     cloned.deinit(a);
     try t.expectEqual(@as(usize, 1), HookState.frees);
     try t.expectEqual(@as(usize, 0), HookState.tr.count());
+}
+
+test "mistral5 TP2 resident dense experts halve expert load bytes and account for all tensors" {
+    const t = std.testing;
+    const fixtures = @import("mistral5_fixtures.zig");
+    const store_mod = @import("mistral5_store.zig");
+    const schema = @import("mistral5_weights.zig");
+
+    const Headers = struct {
+        src: *store_mod.Source,
+        pub fn skipTrunkExperts(_: *const @This()) bool {
+            return false;
+        }
+        pub fn get(self: *@This(), p: []const u8, name: []const u8, shape: []const c_int, kind: schema.Kind) !Arr {
+            const a = self.src.arena.allocator();
+            const wire: @import("../safetensors.zig").WireDtype = switch (kind) {
+                .bf16 => .bf16,
+                .i32 => .i32,
+                .f16 => .f16,
+                .i8 => .i8,
+                .fp8 => .f8_e4m3,
+                .scale => .f8_e8m0,
+                .widen, .f32 => .f32,
+                .u32 => .u32,
+                .u16 => .u16,
+                .u8, .experts => .u8,
+            };
+            if (kind == .experts) {
+                const count: usize = @intCast(shape[0]);
+                const tail = name["experts.".len..];
+                var elem_bytes: usize = wire.itemSize();
+                for (shape[1..]) |n| elem_bytes *= @intCast(n);
+                for (0..count) |id| {
+                    const key = try std.fmt.allocPrint(a, "{s}experts.{d}.{s}", .{ p, id, tail });
+                    try self.src.entries.put(a, key, .{
+                        .fd = -1,
+                        .offset = 0,
+                        .entry = .{ .key = key, .shape = try a.dupe(c_int, shape[1..]), .wire_dtype = wire, .dtype = kind.dtype(), .offset = 0, .nbytes = elem_bytes },
+                    });
+                }
+                return api.none;
+            }
+            const key = try std.mem.concat(a, u8, &.{ p, name });
+            var nbytes: usize = wire.itemSize();
+            for (shape) |n| nbytes *= @intCast(n);
+            try self.src.entries.put(a, key, .{
+                .fd = -1,
+                .offset = 0,
+                .entry = .{ .key = key, .shape = try a.dupe(c_int, shape), .wire_dtype = wire, .dtype = kind.dtype(), .offset = 0, .nbytes = nbytes },
+            });
+            return api.none;
+        }
+    };
+
+    var src = store_mod.Source{ .io = t.io, .arena = .init(t.allocator) };
+    defer src.deinit();
+    const a = src.arena.allocator();
+    var c = try cfg.Config.parseParamsJson(a, fixtures.config);
+    c.mtp = null;
+    var headers = Headers{ .src = &src };
+    var dummy = try schema.describe(a, &c, &headers, false);
+    dummy.deinit(a);
+
+    const tp1_shard = try ShardInfo.fromConfig(&c, 0, 1);
+    const tp1_plan = try store_mod.Plan.initWithShard(&src, &c, false, false, tp1_shard);
+    const tp2_r0 = try store_mod.Plan.initWithShard(&src, &c, false, false, try ShardInfo.fromConfig(&c, 0, 2));
+    const tp2_r1 = try store_mod.Plan.initWithShard(&src, &c, false, false, try ShardInfo.fromConfig(&c, 1, 2));
+
+    try t.expectEqual(src.entries.count(), tp1_plan.consumed);
+    try t.expectEqual(src.entries.count(), tp2_r0.consumed);
+    try t.expectEqual(src.entries.count(), tp2_r1.consumed);
+    var b_tp1: u64 = 0;
+    for (tp1_plan.outputs.items) |o| b_tp1 += o.size;
+    var b_r0: u64 = 0;
+    for (tp2_r0.outputs.items) |o| b_r0 += o.size;
+    var b_r1: u64 = 0;
+    for (tp2_r1.outputs.items) |o| b_r1 += o.size;
+    try t.expectEqual(b_r0, b_r1);
+    // Sharding 512 routed experts across 2 ranks cuts total resident arena nearly in half.
+    try t.expect(b_r0 * 100 < b_tp1 * 60);
+    try t.expect(b_r0 * 100 > b_tp1 * 45);
+}
+
+test "mistral5 TP2 expert-ID masking matches full top-k including 0-local-route edge case" {
+    const t = std.testing;
+    const total_e: u32 = 512;
+    const mid: u32 = 256;
+    const topk: usize = 10;
+    const latent: usize = 128;
+
+    var prng = std.Random.DefaultPrng.init(0xE1D5_4A1D);
+    const rng = prng.random();
+
+    // Three token routing patterns: mixed, all-on-rank0 (0 routes on rank1), all-on-rank1 (0 routes on rank0).
+    const cases = [_][topk]u32{
+        .{ 3, 255, 256, 400, 17, 511, 0, 300, 128, 257 },
+        .{ 0, 1, 2, 10, 20, 50, 100, 150, 200, 255 },
+        .{ 256, 260, 280, 300, 350, 400, 420, 450, 500, 511 },
+    };
+    var weights: [topk]f32 = undefined;
+    for (&weights) |*w| w.* = 0.05 + rng.float(f32) * 0.3;
+
+    var bank: [total_e][latent]f32 = undefined;
+    for (&bank) |*row| for (row) |*v| {
+        v.* = (rng.float(f32) - 0.5) * 2.0;
+    };
+
+    for (cases) |ids| {
+        var full: [latent]f32 = @splat(0);
+        var r0: [latent]f32 = @splat(0);
+        var r1: [latent]f32 = @splat(0);
+        for (0..topk) |k| {
+            const id = ids[k];
+            const w = weights[k];
+            for (0..latent) |c| {
+                const prod = w * bank[id][c];
+                full[c] += prod;
+                if (id < mid) {
+                    r0[c] += prod;
+                } else {
+                    r1[c] += prod;
+                }
+            }
+        }
+        for (0..latent) |c| {
+            const sum_bf = bf16ToF32(f32ToBf16Rne(bf16ToF32(f32ToBf16Rne(r0[c])) + bf16ToF32(f32ToBf16Rne(r1[c]))));
+            const ref_bf = bf16ToF32(f32ToBf16Rne(full[c]));
+            try t.expect(!std.math.isNan(sum_bf));
+            try t.expectApproxEqAbs(ref_bf, sum_bf, 0.05);
+        }
+    }
 }

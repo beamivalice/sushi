@@ -75,6 +75,8 @@ pub const Facts = struct {
     interleave_chunk: u32 = 0,
     /// Under tensor parallelism, routed experts stay replicated (not intermediate-sliced) across ranks.
     tp_replicates_experts: bool = false,
+    /// Under tensor parallelism, routed experts are sharded by expert ID [e_lo..e_hi) rather than intermediate width.
+    tp_shards_experts_by_id: bool = false,
     /// Under tensor parallelism, only rank 0 loads the vision tower and broadcasts projected vision rows.
     tp_vision_rank0_only: bool = false,
 };
