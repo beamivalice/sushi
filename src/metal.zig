@@ -367,6 +367,20 @@ pub fn hasRetiredQueues() bool {
     return has_retired.load(.acquire);
 }
 
+/// True while any timed-out Metal 4 command buffer may still be executing on the GPU
+/// (either quarantined on the active queue or held on a retired queue awaiting `reapRetired`).
+pub fn hasInFlightTimeout() bool {
+    if (comptime split.call_cooler_extern) return cooler_call.call("metal_hasInFlightTimeout", .{});
+    if (!deviceInitialized()) return false;
+    if (has_retired.load(.acquire)) reapRetired();
+    if (has_retired.load(.acquire)) return true;
+    _ = std.c.pthread_mutex_lock(&shared_mu);
+    defer _ = std.c.pthread_mutex_unlock(&shared_mu);
+    const state = shared.m4 orelse return false;
+    state.reclaimSignaled();
+    return state.hasQuarantined();
+}
+
 pub fn isMetal4Stalled() bool {
     if (comptime split.call_cooler_extern) return cooler_call.call("metal_isMetal4Stalled", .{});
     if (!deviceInitialized()) return false;
@@ -400,10 +414,18 @@ pub fn device() Error!*const Device {
     return &shared;
 }
 
-/// Residency as MLX keeps it (mlx/backend/metal/resident.cpp, MIT): buffers are spread over sets of at most `set_cap`
-/// bytes, since macOS decides residency a set at a time and the first pass after a long idle wires a lost set again at
-/// its size. Each set holds a standing request and is attached to our queue when it is made: a set on no queue loses
-/// its residency.
+/// Residency sets attached to our command queues (`addResidencySet:`): buffers are spread over sets of at most
+/// `set_cap` bytes, separated by `Kind` so ephemeral `.pool` scratch never churns static `.mapped`/`.arena` sets.
+///
+/// Safety against macOS `IOGPUGroupMemory::remove_memory_object()` kernel panics (#1383):
+/// `-[IOGPUMetalResidencySet commit]` ignores kernel failure (`kIOReturnNoMemory`) when persistent `requestResidency`
+/// wiring crosses `iogpu.wired_limit_mb`, leaving `committed = 1` in userspace for objects absent from the kernel
+/// group. Therefore:
+/// - `.pool` sets (including `sets[0]` and Metal 4 internal staging buffers) NEVER call `requestResidency`; they
+///   stay queue-attached (`addResidencySet:`), which guarantees command-buffer residency on both Metal 3 and Metal 4.
+/// - `.mapped` and `.arena` sets only call `requestResidency` while total wired bytes stay strictly below
+///   `wired_cap_bytes` (with headroom under `recommendedMaxWorkingSetSize` and `iogpu.wired_limit_mb`); overflow
+///   buffers spill cleanly into queue-attached non-`requestResidency` sets.
 const max_sets = 32;
 const no_set: u8 = 255;
 /// What a set holds. The pool's buffers come and go with every forward and a wrapped mapping stays for a load: kept
@@ -412,6 +434,9 @@ const Kind = enum { pool, mapped, arena };
 const Set = struct {
     raw: id,
     kind: Kind,
+    /// True iff `requestResidency` was called on `raw`. Immutable for the set's lifetime so a non-wired `.pool` or
+    /// overflow buffer can never enter a `requestResidency`-active set and wired byte accounting stays exact.
+    wired: bool = false,
     bytes: usize = 0,
     /// Buffers were added to or taken from it since its last commit.
     dirty: bool = false,
@@ -424,7 +449,50 @@ var n_sets_atomic: std.atomic.Value(u8) = .init(0);
 const set_percent = 5;
 const set_floor: usize = 64 << 20;
 var set_cap: usize = set_floor;
+/// Ceiling on persistently wired (`requestResidency`) bytes across all `wired = true` sets.
+var wired_cap_bytes: usize = 0;
+/// Current total `allocatedSize` bytes in `wired = true` sets (protected by `sets_mu`).
+var wired_bytes: usize = 0;
 var any_dirty: std.atomic.Value(bool) = .init(false);
+const CommitTestHook = if (builtin.is_test) struct {
+    var hook: ?*const fn () void = null;
+} else struct {};
+
+/// Computes a safe ceiling on persistent `requestResidency` wired bytes below macOS's IOGPU wired limit
+/// (`@min(recommendedMaxWorkingSetSize, iogpu.wired_limit_mb)` when both are known), reserving at least
+/// `max(10%, 1 GiB)` headroom for WindowServer, Metal driver overhead, and transient command-buffer residency.
+fn computeWiredCapBytes(recommended_ws: usize, sysctl_wired_bytes: usize) usize {
+    const effective: usize = if (recommended_ws > 0 and sysctl_wired_bytes > 0)
+        @min(recommended_ws, sysctl_wired_bytes)
+    else
+        @max(recommended_ws, sysctl_wired_bytes);
+    if (effective == 0) return 0;
+    const headroom: usize = @max(effective / 10, @as(usize, 1) << 30);
+    return effective -| headroom;
+}
+
+fn sysctlIogpuWiredLimitBytes() usize {
+    if (comptime builtin.os.tag != .macos) return 0;
+    var mb: u32 = 0;
+    var len: usize = @sizeOf(u32);
+    if (std.c.sysctlbyname("iogpu.wired_limit_mb", @ptrCast(&mb), &len, null, 0) != 0 or len != @sizeOf(u32)) return 0;
+    return @as(usize, mb) *| (1024 * 1024);
+}
+
+fn shouldWireBuffer(
+    kind: Kind,
+    wired_len: usize,
+    cur_wired: usize,
+    cap: usize,
+    cur_allocated: usize,
+    check_allocated: bool,
+) bool {
+    if (kind == .pool) return false;
+    if (cap == 0) return false;
+    if (cur_wired +| wired_len > cap) return false;
+    if (check_allocated and cur_allocated > cap) return false;
+    return true;
+}
 
 /// How many residency sets hold the engine's buffers, and the bytes in them.
 pub fn residentSets() struct { count: usize, bytes: usize } {
@@ -444,6 +512,15 @@ pub fn setResidentCapForTest(bytes: usize) usize {
     return set_cap;
 }
 
+/// TEST-ONLY: installs or clears a callback invoked at the start of `commitResident()` / `commitSets()`
+/// to verify commit-before-unmap ordering without GPU work.
+pub fn setCommitResidentHookForTest(hook: ?*const fn () void) ?*const fn () void {
+    if (comptime !builtin.is_test) @compileError("test-only");
+    const prev = CommitTestHook.hook;
+    CommitTestHook.hook = hook;
+    return prev;
+}
+
 /// Tells the driver of every buffer added to or taken from a set since the last time. A pass does it as it is handed
 /// over; a release that no pass follows (an unload, a trim while idle) needs it said, or the set keeps the pages.
 pub fn commitResident() void {
@@ -458,6 +535,9 @@ pub fn residentDirty() bool {
 }
 
 fn commitSets() void {
+    if (comptime builtin.is_test) {
+        if (CommitTestHook.hook) |hook| hook();
+    }
     if (!any_dirty.load(.acquire)) return;
     _ = std.c.pthread_mutex_lock(&sets_mu);
     defer _ = std.c.pthread_mutex_unlock(&sets_mu);
@@ -478,7 +558,7 @@ pub fn touchesCount() u64 {
     return @atomicLoad(u64, &touches, .acquire);
 }
 
-fn addSetLocked(dev: *const Device, kind: Kind) ?u8 {
+fn addSetLocked(dev: *const Device, kind: Kind, wired: bool) ?u8 {
     if (n_sets == max_sets) return null;
     const pool = objc_autoreleasePoolPush();
     defer objc_autoreleasePoolPop(pool);
@@ -489,45 +569,100 @@ fn addSetLocked(dev: *const Device, kind: Kind) ?u8 {
         noteError(ns_error, "Metal refused a residency set");
         return null;
     };
-    send(void, raw, "requestResidency", .{});
+    if (wired) send(void, raw, "requestResidency", .{});
     if (dev.m4) |m4| {
         send(void, m4.queue, "addResidencySet:", .{raw});
     } else {
         send(void, dev.queue, "addResidencySet:", .{raw});
     }
-    sets[n_sets] = .{ .raw = raw, .kind = kind };
+    sets[n_sets] = .{ .raw = raw, .kind = kind, .wired = wired };
     n_sets += 1;
     n_sets_atomic.store(n_sets, .release);
     return n_sets - 1;
 }
 
-fn addSet(dev: *const Device, kind: Kind) ?u8 {
+fn addSet(dev: *const Device, kind: Kind, wired: bool) ?u8 {
     _ = std.c.pthread_mutex_lock(&sets_mu);
     defer _ = std.c.pthread_mutex_unlock(&sets_mu);
-    return addSetLocked(dev, kind);
+    return addSetLocked(dev, kind, wired);
 }
 
-/// The first set of `kind` that `bytes` fit in; else an emptied set, which takes the kind, or a new one (a buffer over
-/// the cap has a set of its own); else, at the most sets a queue takes, the emptiest of the kind, or of all when the
-/// kind has none. As MLX's `choose_set_locked`, by kind.
-fn chooseSetLocked(dev: *const Device, kind: Kind, bytes: usize) u8 {
-    var empty: u8 = no_set;
-    var emptiest: u8 = no_set;
-    var emptiest_any: u8 = 0;
-    for (sets[0..n_sets], 0..) |set, i| {
-        if (set.bytes < sets[emptiest_any].bytes) emptiest_any = @intCast(i);
-        // The first set is the pool's for good: the device makes it before any buffer.
-        if (i != 0 and set.bytes == 0 and empty == no_set) empty = @intCast(i);
-        if (set.kind != kind) continue;
-        if (set.bytes + bytes <= set_cap) return @intCast(i);
-        if (emptiest == no_set or set.bytes < sets[emptiest].bytes) emptiest = @intCast(i);
+const SetDecision = union(enum) {
+    existing: struct { idx: u8, rekind: bool = false },
+    create: struct { wired: bool, fallback: u8, fallback_rekind: bool = false },
+};
+
+/// Pure set-selection decision over `live_sets[0..]` (index 0 is always the permanent unwired `.pool` set).
+/// Guarantees:
+/// - When `want_wired == false`, NEVER returns or falls back to a `wired == true` set.
+/// - When `want_wired == true`, prefers matching `wired == true` sets / empty `wired == true` sets / creating a new
+///   `wired == true` set; when `max_sets` is full and no wired set exists, safely spills to an unwired set.
+fn planSetIndex(live_sets: []const Set, kind: Kind, bytes: usize, cap: usize, want_wired: bool) SetDecision {
+    std.debug.assert(live_sets.len > 0 and !live_sets[0].wired);
+    if (!want_wired) {
+        var empty_unwired: u8 = no_set;
+        var emptiest_match: u8 = no_set;
+        var emptiest_unwired: u8 = 0;
+        for (live_sets, 0..) |set, i| {
+            if (set.wired) continue;
+            if (set.bytes < live_sets[emptiest_unwired].bytes) emptiest_unwired = @intCast(i);
+            // The first set is the pool's for good: the device makes it before any buffer.
+            if (i != 0 and set.bytes == 0 and empty_unwired == no_set) empty_unwired = @intCast(i);
+            if (set.kind != kind) continue;
+            if (set.bytes +| bytes <= cap) return .{ .existing = .{ .idx = @intCast(i) } };
+            if (emptiest_match == no_set or set.bytes < live_sets[emptiest_match].bytes) emptiest_match = @intCast(i);
+        }
+        if (empty_unwired != no_set) return .{ .existing = .{ .idx = empty_unwired, .rekind = true } };
+        const fb = if (emptiest_match != no_set) emptiest_match else emptiest_unwired;
+        return .{ .create = .{ .wired = false, .fallback = fb } };
     }
-    if (empty != no_set) {
-        sets[empty].kind = kind;
-        return empty;
+
+    var empty_wired: u8 = no_set;
+    var empty_unwired: u8 = no_set;
+    var emptiest_match_wired: u8 = no_set;
+    var emptiest_match_unwired: u8 = no_set;
+    var emptiest_wired: u8 = no_set;
+    var emptiest_unwired: u8 = 0;
+    for (live_sets, 0..) |set, i| {
+        if (set.wired) {
+            if (i != 0 and set.bytes == 0 and empty_wired == no_set) empty_wired = @intCast(i);
+            if (emptiest_wired == no_set or set.bytes < live_sets[emptiest_wired].bytes) emptiest_wired = @intCast(i);
+            if (set.kind != kind) continue;
+            if (set.bytes +| bytes <= cap) return .{ .existing = .{ .idx = @intCast(i) } };
+            if (emptiest_match_wired == no_set or set.bytes < live_sets[emptiest_match_wired].bytes) emptiest_match_wired = @intCast(i);
+        } else {
+            if (set.bytes < live_sets[emptiest_unwired].bytes) emptiest_unwired = @intCast(i);
+            if (i != 0 and set.bytes == 0 and empty_unwired == no_set) empty_unwired = @intCast(i);
+            if (set.kind == kind and (emptiest_match_unwired == no_set or set.bytes < live_sets[emptiest_match_unwired].bytes))
+                emptiest_match_unwired = @intCast(i);
+        }
     }
-    if (addSetLocked(dev, kind)) |made| return made;
-    return if (emptiest != no_set) emptiest else emptiest_any;
+    if (empty_wired != no_set) return .{ .existing = .{ .idx = empty_wired, .rekind = true } };
+    const fb_idx: u8, const fb_rekind: bool = if (emptiest_match_wired != no_set)
+        .{ emptiest_match_wired, false }
+    else if (empty_unwired != no_set)
+        .{ empty_unwired, true }
+    else if (emptiest_wired != no_set)
+        .{ emptiest_wired, false }
+    else if (emptiest_match_unwired != no_set)
+        .{ emptiest_match_unwired, false }
+    else
+        .{ emptiest_unwired, false };
+    return .{ .create = .{ .wired = true, .fallback = fb_idx, .fallback_rekind = fb_rekind } };
+}
+
+fn chooseSetLocked(dev: *const Device, kind: Kind, bytes: usize, want_wired: bool) u8 {
+    switch (planSetIndex(sets[0..n_sets], kind, bytes, set_cap, want_wired)) {
+        .existing => |e| {
+            if (e.rekind) sets[e.idx].kind = kind;
+            return e.idx;
+        },
+        .create => |c| {
+            if (addSetLocked(dev, kind, c.wired)) |made| return made;
+            if (c.fallback_rekind) sets[c.fallback].kind = kind;
+            return c.fallback;
+        },
+    }
 }
 
 /// A boolean function constant of a compiled kernel, by its index.
@@ -1756,10 +1891,14 @@ pub const Device = struct {
         else
             false;
         const dev: Device = .{ .raw = raw, .queue = queue, .has_unretained = has_unretained, .m4 = m4 };
-        // Every buffer of ours is in a set: a command buffer then finds its buffers resident instead of making each
-        // one so at commit. The first set is made now, so a refusal is the open's.
-        set_cap = @max(send(usize, raw, "recommendedMaxWorkingSetSize", .{}) / 100 * set_percent, set_floor);
-        _ = addSet(&dev, .pool) orelse return error.MetalUnavailable;
+        // Every buffer of ours is in a queue-attached residency set: a command buffer then finds its buffers resident
+        // without per-resource tracking. The first set (`sets[0]`, `.pool`, non-wired) is made now so a refusal is the
+        // open's. Persistent `requestResidency` wiring is reserved for static `.mapped`/`.arena` sets within
+        // `wired_cap_bytes`.
+        const rec_ws = send(usize, raw, "recommendedMaxWorkingSetSize", .{});
+        set_cap = @max(rec_ws / 100 * set_percent, set_floor);
+        wired_cap_bytes = computeWiredCapBytes(rec_ws, sysctlIogpuWiredLimitBytes());
+        _ = addSet(&dev, .pool, false) orelse return error.MetalUnavailable;
         return dev;
     }
 
@@ -2205,11 +2344,17 @@ pub const Device = struct {
 
     fn keepResident(dev: *const Device, buffer: id, kind: Kind) u8 {
         const len = send(usize, buffer, "length", .{});
+        const wired_len: usize = if (kind != .pool) send(usize, buffer, "allocatedSize", .{}) else 0;
+        const cur_alloc: usize = if (kind != .pool) send(usize, dev.raw, "currentAllocatedSize", .{}) else 0;
         _ = std.c.pthread_mutex_lock(&sets_mu);
         defer _ = std.c.pthread_mutex_unlock(&sets_mu);
-        const at = chooseSetLocked(dev, kind, len);
+        const want_wired = shouldWireBuffer(kind, wired_len, wired_bytes, wired_cap_bytes, cur_alloc, true);
+        const at = chooseSetLocked(dev, kind, len, want_wired);
         send(void, sets[at].raw, "addAllocation:", .{buffer});
         sets[at].bytes += len;
+        if (sets[at].wired) {
+            wired_bytes += wired_len;
+        }
         sets[at].dirty = true;
         any_dirty.store(true, .release);
         return at;
@@ -2741,19 +2886,19 @@ pub const Buffer = struct {
             _ = std.c.pthread_mutex_lock(&sets_mu);
             const set = &sets[b.set];
             send(void, set.raw, "removeAllocation:", .{b.raw});
-            set.bytes -= send(usize, b.raw, "length", .{});
+            const len = send(usize, b.raw, "length", .{});
+            std.debug.assert(set.bytes >= len);
+            set.bytes -|= len;
+            if (set.wired) {
+                const alloc_len = send(usize, b.raw, "allocatedSize", .{});
+                std.debug.assert(wired_bytes >= alloc_len);
+                wired_bytes -|= alloc_len;
+            }
             set.dirty = true;
             any_dirty.store(true, .release);
             _ = std.c.pthread_mutex_unlock(&sets_mu);
         }
-        send(void, b.raw, "release", .{});
-    }
-
-    /// One more holder of the buffer, who lets go with `release`.
-    pub fn retain(b: Buffer) Buffer {
-        if (comptime split.call_cooler_extern) return cooler_call.call("metal_Buffer_retain", .{b});
-        _ = send(id, b.raw, "retain", .{});
-        return b;
+        if (b.raw) |raw| send(void, raw, "release", .{});
     }
 };
 
@@ -3419,6 +3564,16 @@ pub const Committed = struct {
         return if (c.m4) |slot| slot.timed_out else false;
     }
 
+    /// True when the GPU has actually signaled completion of this command buffer (false for a timed-out
+    /// Metal 4 command buffer whose `done_event` has not yet reached `ev_val`).
+    pub fn gpuCompleted(c: Committed) bool {
+        if (comptime split.call_cooler_extern) return cooler_call.call("metal_Committed_gpuCompleted", .{c});
+        if (c.m4) |slot| return slot.state.done_event.signaledValue() >= slot.ev_val;
+        if (c.cmd == null) return true;
+        const completed = 4;
+        return send(usize, c.cmd, "status", .{}) >= completed;
+    }
+
     /// Whether the command buffer has run, or failed.
     pub fn ended(c: Committed) bool {
         if (comptime split.call_cooler_extern) return cooler_call.call("metal_Committed_ended", .{c});
@@ -3729,7 +3884,10 @@ test "a wrapped mapping never shares a residency set with a buffer of the pool" 
     const scratch = try dev.alloc(page);
     defer scratch.release();
     const weight = try dev.wrap(@ptrCast(mapped), page);
-    defer weight.release();
+    defer {
+        weight.release();
+        commitResident();
+    }
     const later = try dev.alloc(page);
     defer later.release();
     try std.testing.expect(weight.set != scratch.set);
@@ -3764,6 +3922,7 @@ test "a buffer over mapped memory is the memory itself, and a kernel reads it" {
     const got: []const f32 = @alignCast(std.mem.bytesAsSlice(f32, dst.bytes()[0 .. 16 * 4]));
     for (got, 0..) |v, k| try std.testing.expectEqual(@as(f32, @floatFromInt(2 * k)), v);
     src.release();
+    commitResident();
     try std.testing.expectEqual(before, residentSets().bytes);
 }
 
@@ -4753,4 +4912,125 @@ test "Pass opened on one thread commits and discards safely on another thread wi
         const th = try std.Thread.spawn(.{}, Worker.run, .{p});
         th.join();
     }
+}
+
+test "residency wired cap: computeWiredCapBytes enforces headroom below min(working set, iogpu.wired_limit_mb)" {
+    const t = std.testing;
+    const GiB: usize = 1 << 30;
+    try t.expectEqual(@as(usize, 0), computeWiredCapBytes(0, 0));
+    try t.expectEqual(@as(usize, 0), computeWiredCapBytes(GiB, 0));
+    // 64 GB Mac default (48 GiB working set, sysctl=0): 10% headroom -> 43.2 GiB.
+    try t.expectEqual(48 * GiB - (48 * GiB) / 10, computeWiredCapBytes(48 * GiB, 0));
+    // Explicit lower sysctl binds over working set.
+    try t.expectEqual(30 * GiB - (30 * GiB) / 10, computeWiredCapBytes(48 * GiB, 30 * GiB));
+    // Explicit higher sysctl clamps to working set.
+    try t.expectEqual(48 * GiB - (48 * GiB) / 10, computeWiredCapBytes(48 * GiB, 80 * GiB));
+    // Small effective limit (4 GiB) keeps at least 1 GiB headroom.
+    try t.expectEqual(3 * GiB, computeWiredCapBytes(4 * GiB, 0));
+}
+
+test "residency wired cap: pool never wires, mapped/arena spill cleanly to unwired sets, and byte accounting never underflows" {
+    const t = std.testing;
+    const page: usize = 16 * 1024;
+    const cap_set: usize = 2 * page;
+    const cap_wired: usize = 3 * page;
+
+    const Sim = struct {
+        sets_arr: [max_sets]Set = undefined,
+        n: u8 = 1,
+        wired_total: usize = 0,
+
+        fn init() @This() {
+            var s: @This() = .{};
+            s.sets_arr[0] = .{ .raw = null, .kind = .pool, .wired = false, .bytes = 0 };
+            return s;
+        }
+
+        const Alloc = struct { set_idx: u8, len: usize, alloc_len: usize };
+
+        fn add(self: *@This(), kind: Kind, len: usize, alloc_len: usize, cur_allocated: usize, check_alloc: bool) Alloc {
+            const want_wired = shouldWireBuffer(kind, alloc_len, self.wired_total, cap_wired, cur_allocated, check_alloc);
+            const idx: u8 = switch (planSetIndex(self.sets_arr[0..self.n], kind, len, cap_set, want_wired)) {
+                .existing => |e| blk: {
+                    if (e.rekind) self.sets_arr[e.idx].kind = kind;
+                    break :blk e.idx;
+                },
+                .create => |c| blk: {
+                    if (self.n < max_sets) {
+                        const made = self.n;
+                        self.sets_arr[made] = .{ .raw = null, .kind = kind, .wired = c.wired, .bytes = 0 };
+                        self.n += 1;
+                        break :blk made;
+                    }
+                    if (c.fallback_rekind) self.sets_arr[c.fallback].kind = kind;
+                    break :blk c.fallback;
+                },
+            };
+            self.sets_arr[idx].bytes += len;
+            if (self.sets_arr[idx].wired) self.wired_total += alloc_len;
+            return .{ .set_idx = idx, .len = len, .alloc_len = alloc_len };
+        }
+
+        fn release(self: *@This(), a: Alloc) void {
+            self.sets_arr[a.set_idx].bytes -= a.len;
+            if (self.sets_arr[a.set_idx].wired) self.wired_total -= a.alloc_len;
+        }
+    };
+
+    var sim = Sim.init();
+    // 1. `.pool` allocations NEVER enter a wired set, even when wired headroom is completely free.
+    const p1 = sim.add(.pool, page, page, page, false);
+    const p2 = sim.add(.pool, 4 * page, 4 * page, 5 * page, false);
+    try t.expect(!sim.sets_arr[p1.set_idx].wired);
+    try t.expect(!sim.sets_arr[p2.set_idx].wired);
+    try t.expectEqual(@as(usize, 0), sim.wired_total);
+
+    // 2. `.mapped` and `.arena` wire up to `cap_wired` (3 pages), then spill cleanly to unwired sets.
+    const m1 = sim.add(.mapped, 2 * page, 2 * page, 2 * page, false);
+    try t.expect(sim.sets_arr[m1.set_idx].wired);
+    try t.expectEqual(2 * page, sim.wired_total);
+
+    const a1 = sim.add(.arena, page, page, 3 * page, false);
+    try t.expect(sim.sets_arr[a1.set_idx].wired);
+    try t.expectEqual(3 * page, sim.wired_total);
+
+    // Next mapped buffer would cross cap_wired (3 + 1 > 3): must spill to a queue-attached unwired set!
+    const m_spill = sim.add(.mapped, page, page, 4 * page, false);
+    try t.expect(!sim.sets_arr[m_spill.set_idx].wired);
+    try t.expectEqual(Kind.mapped, sim.sets_arr[m_spill.set_idx].kind);
+    try t.expect(m_spill.set_idx != p1.set_idx);
+    try t.expectEqual(3 * page, sim.wired_total);
+
+    // 3. External/process currentAllocatedSize > cap_wired also forces spill even when Cooler's own wired_total has room.
+    sim.release(a1);
+    try t.expectEqual(2 * page, sim.wired_total);
+    const m_ext_pressure = sim.add(.mapped, page, page, cap_wired + page, true);
+    try t.expect(!sim.sets_arr[m_ext_pressure.set_idx].wired);
+    try t.expectEqual(2 * page, sim.wired_total);
+
+    // 4. Releasing every allocation restores exact zero bytes and zero wired_total with no underflow.
+    sim.release(m_ext_pressure);
+    sim.release(m_spill);
+    sim.release(m1);
+    sim.release(p2);
+    sim.release(p1);
+    try t.expectEqual(@as(usize, 0), sim.wired_total);
+    for (sim.sets_arr[0..sim.n]) |set| try t.expectEqual(@as(usize, 0), set.bytes);
+
+    // 5. Saturation test: fill all 31 remaining sets with wired `.mapped` sets, then verify `.pool` and overflow
+    // `.mapped` NEVER fall back into any wired set (must land in unwired `sets[0]`).
+    var sat = Sim.init();
+    var wired_allocs: [max_sets - 1]Sim.Alloc = undefined;
+    for (&wired_allocs) |*slot| {
+        // Force a new set per allocation (len > cap_set) while keeping alloc_len = 0 so cap_wired doesn't trigger.
+        slot.* = sat.add(.mapped, cap_set + 1, 0, 0, false);
+        try t.expect(sat.sets_arr[slot.set_idx].wired);
+    }
+    try t.expectEqual(@as(u8, max_sets), sat.n);
+    const sat_pool = sat.add(.pool, cap_set + 1, page, 0, false);
+    try t.expect(!sat.sets_arr[sat_pool.set_idx].wired);
+    try t.expectEqual(@as(u8, 0), sat_pool.set_idx);
+    const sat_overflow = sat.add(.mapped, page, cap_wired + page, 0, false);
+    try t.expect(!sat.sets_arr[sat_overflow.set_idx].wired);
+    try t.expectEqual(@as(u8, 0), sat_overflow.set_idx);
 }
