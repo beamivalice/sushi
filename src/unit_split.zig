@@ -21,6 +21,8 @@ pub const Unit = enum {
     shared_cells,
     text_chat,
     host,
+    host_cli_ops,
+    mcp,
     engine,
     engram,
     media,
@@ -83,9 +85,9 @@ pub const call_trellis_extern: bool = units_enabled and current != .trellis;
 /// True when this compile unit exports Trellis C-ABI symbols (`sushi_trellis_*`).
 pub const export_trellis: bool = units_enabled and current == .trellis;
 
-/// True when this compile unit (`host.o` or `server_api.o`) calls the arch-agnostic engine via
-/// C-ABI `extern` symbols (`sushi_engine_*`) instead of compiling engine bodies locally.
-pub const call_engine_extern: bool = units_enabled and (current == .host or current == .server_api);
+/// True when this compile unit (`host_http.o`, `host_cli_ops.o`, or `server_api.o`) calls the
+/// arch-agnostic engine via C-ABI `extern` symbols (`sushi_engine_*`) instead of compiling engine bodies locally.
+pub const call_engine_extern: bool = units_enabled and (current == .host or current == .host_cli_ops or current == .server_api);
 
 /// True when this compile unit (`engine.o`) exports engine C-ABI symbols (`sushi_engine_*`).
 pub const export_engine: bool = units_enabled and current == .engine;
@@ -113,10 +115,25 @@ pub const call_server_api_extern: bool = units_enabled and current != .server_ap
 /// True when this compile unit (`server_api.o`) exports HTTP/WebUI API C-ABI symbols.
 pub const export_server_api: bool = units_enabled and current == .server_api;
 
-/// True when this compile unit (`server_api.o`) calls host-owned updater/downloader hooks
-/// (`sushi_host_api_*`) in `host.o` instead of compiling `update.zig`, `pack_update.zig`, or
-/// `loop_download.zig` locally.
-pub const call_host_extern: bool = units_enabled and current == .server_api;
+/// True when this compile unit (`server_api.o` or `host_cli_ops.o`) calls host-owned updater,
+/// downloader, completion, or `std.http.Client` / TLS bridge hooks (`sushi_host_api_*`,
+/// `sushi_host_http_*`) in `host_http.o` instead of compiling those bodies locally.
+pub const call_host_extern: bool = units_enabled and (current == .server_api or current == .host_cli_ops);
+
+/// True when this compile unit calls CLI/REPL/bench/downloads/launch/repack operations in
+/// `host_cli_ops.o` via C-ABI `extern` symbols (`sushi_link_cli_ops_entry`) instead of
+/// compiling them locally.
+pub const call_cli_ops_extern: bool = units_enabled and current != .host_cli_ops;
+
+/// True when this compile unit (`host_cli_ops.o`) exports `sushi_cli_ops_entry`.
+pub const export_cli_ops: bool = units_enabled and current == .host_cli_ops;
+
+/// True when this compile unit calls MCP stdio/HTTP/board/worker operations in `mcp.o` via
+/// C-ABI `extern` symbols (`sushi_link_mcp_entry`) instead of compiling `src/mcp/*` locally.
+pub const call_mcp_extern: bool = units_enabled and current != .mcp;
+
+/// True when this compile unit (`mcp.o`) exports `sushi_mcp_entry`.
+pub const export_mcp: bool = units_enabled and current == .mcp;
 
 /// True when this compile unit calls pure-CPU `text_chat.o` via C-ABI `extern` symbols
 /// (`sushi_text_chat_*`) instead of compiling `text/tokenizer*`, `template/*`, `chat.zig`,

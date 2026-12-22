@@ -605,9 +605,7 @@ fn conflict(kind: []const u8, message: []const u8) Refusal {
     return .{ .status = "409 Conflict", .code = 409, .kind = kind, .message = message };
 }
 
-pub fn isLoopbackHost(host: []const u8) bool {
-    return eql(u8, host, "localhost") or std.mem.startsWith(u8, host, "127.");
-}
+pub const isLoopbackHost = @import("http.zig").isLoopbackHost;
 
 /// The page's own origin: `http://<bind>:<port>`, with 127.0.0.1 and localhost interchangeable.
 pub const originMatches = @import("http.zig").originMatches;

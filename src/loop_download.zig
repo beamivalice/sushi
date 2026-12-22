@@ -1352,7 +1352,7 @@ pub fn handleDownload(allocator: Allocator, stream: *http_conn.Conn, body: []con
     const registry = server_state.shared().global_registry orelse {
         return http_conn.sendErrorResponse(allocator, stream, "503 Service Unavailable", "internal_error", http.not_ready_message, 503);
     };
-    if (download_progress.startRefused(http_conn.peerIsLoopback(stream), server_state.g_api_key != null or server_state.g_admin_key != null)) {
+    if (download_progress.startRefused(http_conn.peerIsLoopback(stream), server_state.shared().g_api_key != null or server_state.shared().g_admin_key != null)) {
         return http_conn.sendErrorResponse(allocator, stream, "403 Forbidden", "invalid_request_error", "A download from another machine needs the server started with --api-key or --admin-key", 403);
     }
 
@@ -1449,7 +1449,7 @@ pub fn handleCheck(allocator: Allocator, stream: *http_conn.Conn, body: []const 
     const registry = server_state.shared().global_registry orelse {
         return http_conn.sendErrorResponse(allocator, stream, "503 Service Unavailable", "internal_error", http.not_ready_message, 503);
     };
-    if (download_progress.startRefused(http_conn.peerIsLoopback(stream), server_state.g_api_key != null or server_state.g_admin_key != null)) {
+    if (download_progress.startRefused(http_conn.peerIsLoopback(stream), server_state.shared().g_api_key != null or server_state.shared().g_admin_key != null)) {
         return http_conn.sendErrorResponse(allocator, stream, "403 Forbidden", "invalid_request_error", "Checking for loop adapter updates from another machine needs the server started with --api-key or --admin-key", 403);
     }
     var arena_state: std.heap.ArenaAllocator = .init(allocator);

@@ -9,7 +9,7 @@ const Telemetry = worker_types.Telemetry;
 const ToolCall = worker_types.ToolCall;
 
 /// Runaway-thinking watchdog: single-turn thinking budget (UTF-8 bytes).
-pub const MAX_THINKING_CHARS_PER_TURN: usize = @import("../runtime_state.zig").default_thinking_watchdog_chars;
+pub const MAX_THINKING_CHARS_PER_TURN: usize = @import("../mcp_types.zig").default_thinking_watchdog_chars;
 pub const WATCHDOG_SOFT_NUDGE_MSG: []const u8 = "You're thinking too much, act now!";
 /// Runaway-thinking watchdog: tail window (bytes) & consecutive repeat threshold.
 pub const THINKING_LOOP_MIN_WINDOW: usize = 24;

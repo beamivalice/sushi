@@ -30,6 +30,7 @@ const rp_mod = @import("text_chat.zig").reasoning_protocol;
 const sampler = @import("sampler.zig");
 const server_state = @import("server_state.zig");
 const stream_pump = @import("stream_pump.zig");
+const reply_pump = @import("reply_pump.zig");
 const think_tags = @import("text_chat.zig").think_tags;
 const tokenizer_mod = @import("text_chat.zig").tokenizer;
 const tool_calls_mod = @import("text_chat.zig").tool_calls;
@@ -604,7 +605,7 @@ fn handleGeminiStreaming(
     };
     defer sink.deinit();
 
-    var pr = try stream_pump.runSurfaceStream(allocator, stream, job, .{
+    var pr = try reply_pump.runSurfaceStream(allocator, stream, job, .{
         .keepalive_style = .none,
         .capture_token_ids = true,
         .capture_delivered_reasoning = true,

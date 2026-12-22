@@ -26,68 +26,22 @@ const log = @import("log.zig");
 const status = @import("status.zig");
 const repl_tools = @import("repl_tools.zig");
 const repl_input = @import("repl_input.zig");
-const update = @import("update.zig");
+const cli_parse = @import("cli_parse.zig");
+const pack_update_types = @import("pack_update_types.zig");
+const host_http_call = @import("host_http_call.zig");
 const hf_pull = @import("hf_pull.zig");
 const pull_chunks = @import("pull_chunks.zig");
 const pack_state = @import("pack_state.zig");
-const pack_update = @import("pack_update.zig");
 const download_progress = @import("download_progress.zig");
 const model_settings = @import("model_settings.zig");
 const packs = @import("arch/config.zig");
-const flag_value = @import("flag_value.zig");
 
 // ── Unparsed-argument reporting ─────────────────────────────────────────
 
-/// Why main.zig's flag loop could not consume an argument.
-///
-/// The loop matches every flag by EXACT name and reads its value from the
-/// NEXT argv slot, and it used to end with no else branch at all — so a
-/// misspelled flag, or the `--flag=value` shape it never accepted, was
-/// dropped in silence. That is the worst possible outcome for a launcher: the
-/// flag parses as far as the user can tell, `--help` documents it, and the
-/// server boots clean while ignoring what was asked for. Rejecting loudly is
-/// the whole point; the variants exist only to make the message actionable.
-pub const ArgReject = enum {
-    /// `--model=/path` — value welded to the flag name.
-    equals_form,
-    /// A flag in the LAST argv slot, so its value never arrived.
-    missing_value,
-    /// Not a flag we know.
-    unknown,
-
-    /// Trailing advice for the error message. Never empty.
-    pub fn hint(self: ArgReject) []const u8 {
-        return switch (self) {
-            .equals_form => "flags take their value as a separate argument (--model <path>, not --model=<path>)",
-            .missing_value => "this flag expects a value after it, or it is misspelled",
-            .unknown => "see --help for the flag list",
-        };
-    }
-};
-
-/// Classify an argument the flag loop fell through on. `is_last` is true when
-/// no value follows it (the final argv slot, or another flag next); `takes_value`
-/// is true when the parser knows it as a value-taking flag — together the only
-/// way a known flag reaches the else branch. An unknown flag in the last slot is
-/// `.unknown`, not a flag "missing its value".
-pub fn classifyUnparsedArg(arg: []const u8, is_last: bool, takes_value: bool) ArgReject {
-    const is_flag = std.mem.startsWith(u8, arg, "-");
-    if (is_flag and std.mem.indexOfScalar(u8, arg, '=') != null) return .equals_form;
-    if (is_flag and is_last and takes_value) return .missing_value;
-    return .unknown;
-}
-
-/// A launch flag's whole-number value at or above `min`; null when `text` is not one.
-pub fn parseFlagInt(comptime T: type, text: []const u8, min: T) ?T {
-    const n = flag_value.parseDigits(T, text) orelse return null;
-    return if (n < min) null else n;
-}
-
-/// A launch flag's finite number; null when `text` is not one.
-pub fn parseFlagFloat(text: []const u8) ?f32 {
-    const v = std.fmt.parseFloat(f32, text) catch return null;
-    return if (std.math.isFinite(v)) v else null;
-}
+pub const ArgReject = cli_parse.ArgReject;
+pub const classifyUnparsedArg = cli_parse.classifyUnparsedArg;
+pub const parseFlagInt = cli_parse.parseFlagInt;
+pub const parseFlagFloat = cli_parse.parseFlagFloat;
 
 // ── Alias table ─────────────────────────────────────────────────────────
 
@@ -103,12 +57,12 @@ pub fn aliases() []const Alias {
     return packs.aliases();
 }
 
-var known_packs_buf: [max_aliases]pack_update.Known = undefined;
+var known_packs_buf: [max_aliases]pack_update_types.Known = undefined;
 var known_packs_len: usize = 0;
 var known_packs_ready: std.atomic.Value(bool) = .init(false);
 
 /// The published packs as the update check sees them.
-pub fn knownPacks() []const pack_update.Known {
+pub fn knownPacks() []const pack_update_types.Known {
     if (!known_packs_ready.load(.acquire)) {
         const list = aliases();
         for (list, 0..) |a, i| known_packs_buf[i] = .{ .name = a.name, .tag = a.tag, .repo = a.repo, .is_default = a.is_default };
@@ -120,7 +74,7 @@ pub fn knownPacks() []const pack_update.Known {
 
 /// Server start: the daily pack-revision look, off under `--no-update-check`; `auto` is the settings file's choice.
 pub fn configurePackUpdates(io: std.Io, on: bool, auto: bool) void {
-    pack_update.configure(io, on, auto, knownPacks());
+    host_http_call.packUpdateConfigure(io, on, auto, knownPacks());
 }
 
 pub const Resolved = struct {
@@ -232,103 +186,13 @@ pub fn checkPullable(name: []const u8) error{ UnknownModel, NotBeamster }!Resolv
     return resolved;
 }
 
-pub const PullArgs = struct {
-    model: []const u8,
-    /// Explicit `--connections N` override (`1..16`); null = use persisted setting (default `2`).
-    connections: ?u8 = null,
-};
-
-pub const PullArgError = error{
-    MissingModel,
-    UnexpectedArgument,
-    MissingConnectionsValue,
-    InvalidConnections,
-};
-
-/// Parses `sushi pull <model> [--connections <n>]` (flag allowed before or after `<model>`).
-/// Rejects unknown flags, `--connections=N` equals form, out-of-range values, and extra positionals.
-pub fn parsePullArgs(rest: []const []const u8) PullArgError!PullArgs {
-    var model: ?[]const u8 = null;
-    var connections: ?u8 = null;
-    var i: usize = 0;
-    while (i < rest.len) : (i += 1) {
-        const arg = rest[i];
-        if (std.mem.eql(u8, arg, "--connections")) {
-            if (!flag_value.follows(rest, i)) return error.MissingConnectionsValue;
-            i += 1;
-            const n = flag_value.parseDigits(u8, rest[i]) orelse return error.InvalidConnections;
-            if (n < model_settings.min_download_connections or n > model_settings.max_download_connections) {
-                return error.InvalidConnections;
-            }
-            connections = n;
-        } else if (std.mem.startsWith(u8, arg, "-")) {
-            return error.UnexpectedArgument;
-        } else if (model == null) {
-            model = arg;
-        } else {
-            return error.UnexpectedArgument;
-        }
-    }
-    return .{
-        .model = model orelse return error.MissingModel,
-        .connections = connections,
-    };
-}
-
-/// First unrecognized or extra token in `sushi pull` argv (for error reporting).
-pub fn pullOffendingArg(rest: []const []const u8) []const u8 {
-    var seen_model = false;
-    var i: usize = 0;
-    while (i < rest.len) : (i += 1) {
-        const arg = rest[i];
-        if (std.mem.eql(u8, arg, "--connections")) {
-            if (flag_value.follows(rest, i)) i += 1;
-            continue;
-        }
-        if (std.mem.startsWith(u8, arg, "-")) return arg;
-        if (!seen_model) {
-            seen_model = true;
-            continue;
-        }
-        return arg;
-    }
-    return if (rest.len > 0) rest[0] else "";
-}
-
-/// The bad value passed to `--connections` (for error reporting).
-pub fn pullBadConnectionsValue(rest: []const []const u8) []const u8 {
-    var i: usize = 0;
-    while (i < rest.len) : (i += 1) {
-        if (std.mem.eql(u8, rest[i], "--connections") and flag_value.follows(rest, i)) {
-            i += 1;
-            const n = flag_value.parseDigits(u8, rest[i]);
-            if (n == null or n.? < model_settings.min_download_connections or n.? > model_settings.max_download_connections) {
-                return rest[i];
-            }
-        }
-    }
-    return "";
-}
-
-pub const ListOptions = struct {
-    hf_cache: bool = false,
-    include_fixtures: bool = false,
-};
-
-/// `sushi list [--hf-cache] [--include-fixtures]`
-pub fn parseListArgs(rest: []const []const u8) error{UnexpectedArgument}!ListOptions {
-    var opts: ListOptions = .{};
-    for (rest) |arg| {
-        if (std.mem.eql(u8, arg, "--hf-cache")) {
-            opts.hf_cache = true;
-        } else if (std.mem.eql(u8, arg, "--include-fixtures")) {
-            opts.include_fixtures = true;
-        } else {
-            return error.UnexpectedArgument;
-        }
-    }
-    return opts;
-}
+pub const PullArgs = cli_parse.PullArgs;
+pub const PullArgError = cli_parse.PullArgError;
+pub const parsePullArgs = cli_parse.parsePullArgs;
+pub const pullOffendingArg = cli_parse.pullOffendingArg;
+pub const pullBadConnectionsValue = cli_parse.pullBadConnectionsValue;
+pub const ListOptions = cli_parse.ListOptions;
+pub const parseListArgs = cli_parse.parseListArgs;
 
 /// Whether CLI commands consult the Hugging Face Hub cache: `--hf-cache` flag > `server.hf_cache` > false (off).
 pub fn hfCacheEnabled(allocator: std.mem.Allocator, io: std.Io, flag_on: bool) bool {
@@ -339,43 +203,10 @@ pub fn hfCacheEnabled(allocator: std.mem.Allocator, io: std.Io, flag_on: bool) b
     return model_settings.hfCache(false, model_settings.server(&file).hf_cache).value;
 }
 
-/// `~/.sushi/models/<org>/<repo>` — the single models root shared with
-/// the app's DownloadManager.
-pub fn modelDestPath(allocator: std.mem.Allocator, home: []const u8, repo: []const u8) ![]u8 {
-    return std.fmt.allocPrint(allocator, "{s}/.sushi/models/{s}", .{ home, repo });
-}
-
-pub fn modelsRootPath(allocator: std.mem.Allocator, home: []const u8) ![]u8 {
-    return std.fmt.allocPrint(allocator, "{s}/.sushi/models", .{home});
-}
-
-/// Inputs to "which models should this boot discover?" — see
-/// `shouldDefaultModelsRoot`.
-pub const RootDefaulting = struct {
-    /// Invoked as `sushi serve` / `sushi run <model>` rather than flags.
-    subcommand: bool,
-    /// The process will serve HTTP (subcommand, or the `--serve` flag).
-    serve_mode: bool,
-    /// `--model <path>` (or `run <model>`) named a specific checkpoint.
-    has_explicit_model: bool,
-};
-
-/// Should an unspecified `--model-dir` fall back to `~/.sushi/models`?
-///
-/// That path is already the single source of truth everywhere else — `pull`
-/// writes there, `list` reads there, the app's DownloadManager and both
-/// resolvers agree on it — so a server told to serve, but given neither a model
-/// nor a directory, has exactly one sensible place to look. Without this a bare
-/// `sushi --serve` discovered nothing and answered 503 to everything.
-///
-/// The one case that must NOT default: `--model <path> --serve`, which asked
-/// for one specific model. Registering everything else on disk beside it is a
-/// different server than the one requested.
-pub fn shouldDefaultModelsRoot(in: RootDefaulting) bool {
-    if (!in.serve_mode) return false;
-    if (in.subcommand) return true; // `serve` / `run` always populate the picker
-    return !in.has_explicit_model;
-}
+pub const modelDestPath = cli_parse.modelDestPath;
+pub const modelsRootPath = cli_parse.modelsRootPath;
+pub const RootDefaulting = cli_parse.RootDefaulting;
+pub const shouldDefaultModelsRoot = cli_parse.shouldDefaultModelsRoot;
 
 fn homeDirOptional() []const u8 {
     return io_util.homeDir() orelse "";
@@ -497,8 +328,8 @@ fn runCurlChild(io: std.Io, child: *std.process.Child, reporter: Reporter) !std.
     return if (stopped) error.PullCancelled else term;
 }
 
-const HfEnv = pack_update.HfEnv;
-const resolveHfToken = pack_update.resolveHfToken;
+const HfEnv = pack_update_types.HfEnv;
+const resolveHfToken = pack_update_types.resolveHfToken;
 
 var hf_header_seq = std.atomic.Value(u32).init(0);
 
@@ -1504,22 +1335,8 @@ fn stderrReport(impl: *anyopaque, line: []const u8) void {
 var stderr_reporter_dummy: u8 = 0;
 const stderr_reporter = Reporter{ .impl = &stderr_reporter_dummy, .reportFn = &stderrReport };
 
-/// The absolute real path of `path` when it is a relative path naming an existing directory (resolved against the
-/// cwd), else null. Everything downstream of launch takes absolute model paths only.
-pub fn resolveRelativeDir(allocator: std.mem.Allocator, io: std.Io, path: []const u8) ?[]u8 {
-    if (path.len == 0 or std.fs.path.isAbsolute(path)) return null;
-    var dir = std.Io.Dir.cwd().openDir(io, path, .{}) catch return null;
-    defer dir.close(io);
-    var buf: [std.fs.max_path_bytes]u8 = undefined;
-    const n = dir.realPath(io, &buf) catch return null;
-    return allocator.dupe(u8, buf[0..n]) catch null;
-}
-
-pub const EnsureModelOptions = struct {
-    /// null = follow `server.hf_cache` in model-settings.json (default off);
-    /// true = `--hf-cache` flag; false = never consult HF cache.
-    use_hf_cache: ?bool = null,
-};
+pub const resolveRelativeDir = cli_parse.resolveRelativeDir;
+pub const EnsureModelOptions = cli_parse.EnsureModelOptions;
 
 /// Resolve + download-if-missing; returns the local model dir (owned).
 /// Exits the process with a friendly message on unknown names, and on a repo of another org that is not
@@ -1629,7 +1446,7 @@ pub fn parseRepoSize(allocator: std.mem.Allocator, json: []const u8) !u64 {
 /// that is not published yet), or nothing at all (no network, a timeout).
 pub const FetchOutcome = union(enum) { size: u64, not_found, offline };
 
-pub const CatalogRow = struct { alias: Alias, size: ?u64, downloaded: bool, published: bool = true, update: ?pack_update.Available = null };
+pub const CatalogRow = struct { alias: Alias, size: ?u64, downloaded: bool, published: bool = true, update: ?pack_update_types.Available = null };
 
 pub const SizeFetch = *const fn (ctx: *anyopaque, repo: []const u8) FetchOutcome;
 
@@ -1666,7 +1483,7 @@ pub fn writeCatalog(w: *std.Io.Writer, ram_gb: u64, rows: []const CatalogRow) !v
         });
         if (row.update) |u| {
             try w.writeAll("  ");
-            try pack_update.listLine(w, u);
+            try pack_update_types.listLine(w, u);
         }
     }
 }
@@ -1815,10 +1632,10 @@ const UpdateJob = struct {
     io: std.Io,
     path: []const u8,
     arena: std.heap.ArenaAllocator = .init(std.heap.page_allocator),
-    found: ?pack_update.Available = null,
+    found: ?pack_update_types.Available = null,
 
     fn run(self: *UpdateJob) void {
-        switch (pack_update.checkPack(self.arena.allocator(), self.io, knownPacks(), self.path)) {
+        switch (host_http_call.packUpdateCheckPack(self.arena.allocator(), self.io, knownPacks(), self.path)) {
             .available => |a| self.found = a,
             else => {},
         }
@@ -2019,10 +1836,10 @@ fn printModelRowAt(io: std.Io, allocator: std.mem.Allocator, w: *std.Io.Writer, 
     if (!check_updates) return;
     var arena_state: std.heap.ArenaAllocator = .init(std.heap.page_allocator);
     defer arena_state.deinit();
-    switch (pack_update.checkPack(arena_state.allocator(), io, knownPacks(), abs)) {
+    switch (host_http_call.packUpdateCheckPack(arena_state.allocator(), io, knownPacks(), abs)) {
         .available => |u| {
             try w.writeAll("  ");
-            try pack_update.listLine(w, u);
+            try pack_update_types.listLine(w, u);
         },
         else => {},
     }
@@ -2099,43 +1916,13 @@ pub fn formatMemorySummary(buf: []u8, real_bytes: u64, free_bytes: u64, total_by
 // /v1/chat/completions endpoint (streaming SSE) — it dogfoods the API on
 // every keystroke instead of poking internal functions.
 
-pub const Turn = struct {
-    role: []const u8,
-    /// Owned by the REPL history, like every field below.
-    content: []const u8,
-    /// Assistant turn: its OpenAI `tool_calls` array, as JSON.
-    tool_calls_json: ?[]const u8 = null,
-    /// Tool turn: the call it answers.
-    tool_call_id: ?[]const u8 = null,
-    /// data: URLs sent as image parts after the text.
-    images: []const []const u8 = &.{},
+pub const Turn = cli_parse.Turn;
+pub const Think = cli_parse.Think;
+pub const ReplOptions = cli_parse.ReplOptions;
 
-    pub fn deinit(t: Turn, allocator: std.mem.Allocator) void {
-        allocator.free(t.content);
-        if (t.tool_calls_json) |j| allocator.free(j);
-        if (t.tool_call_id) |id| allocator.free(id);
-        for (t.images) |i| allocator.free(i);
-        if (t.images.len > 0) allocator.free(t.images);
-    }
-};
-
-/// The REPL's thinking request. `model_default` sends no thinking field.
-pub const Think = union(enum) { model_default, on, effort: effort_mod.Effort };
-
-pub const ReplOptions = struct {
-    think: Think = .model_default,
-    /// Client-side research tools (`repl_tools`); off unless asked for.
-    tools: bool = false,
-    /// `write_file` and `edit_file` inside the tools' folder; off unless asked for, and only ever
-    /// offered together with `tools`.
-    edit: bool = false,
-    /// API key forwarded as `Authorization: Bearer` on local REPL requests (`--api-key` / `--api-key-env` / `SUSHI_API_KEY`).
-    api_key: ?[]const u8 = null,
-
-    pub fn toolsJson(o: ReplOptions, vision: bool) ?[]const u8 {
-        return if (o.tools) repl_tools.definitionsJson(vision, o.edit) else null;
-    }
-};
+pub fn replToolsJson(o: ReplOptions, vision: bool) ?[]const u8 {
+    return if (o.tools) repl_tools.definitionsJson(vision, o.edit) else null;
+}
 
 fn nonEmpty(s: ?[]const u8) ?[]const u8 {
     const v = s orelse return null;
@@ -2150,7 +1937,7 @@ pub fn resolveReplApiKeyWithEnv(explicit: ?[]const u8, global_key: ?[]const u8, 
 /// `--api-key`/`--api-key-env`, else `SUSHI_API_KEY` environment variable.
 pub fn resolveReplApiKey(explicit: ?[]const u8) ?[]const u8 {
     const env_val: ?[]const u8 = if (std.c.getenv("SUSHI_API_KEY")) |v| std.mem.span(v) else null;
-    return resolveReplApiKeyWithEnv(explicit, @import("server_state.zig").g_api_key, env_val);
+    return resolveReplApiKeyWithEnv(explicit, @import("server_state.zig").shared().g_api_key, env_val);
 }
 
 /// The one switch for prompt-lookup drafts in MTP rounds; `--no-mtp` is a separate flag and never implies it.
@@ -2158,12 +1945,7 @@ pub fn isNoMtpLookupFlag(arg: []const u8) bool {
     return std.mem.eql(u8, arg, "--no-mtp-lookup");
 }
 
-/// `on`/`off` for `--tool` and `/tool`.
-pub fn parseToolSwitch(word: []const u8) ?bool {
-    if (std.mem.eql(u8, word, "on")) return true;
-    if (std.mem.eql(u8, word, "off")) return false;
-    return null;
-}
+pub const parseToolSwitch = cli_parse.parseToolSwitch;
 
 pub const ToolCommand = union(enum) { show, set: bool, refuse: []const u8 };
 
@@ -2212,13 +1994,8 @@ pub fn unquotePath(allocator: std.mem.Allocator, arg: []const u8) ![]u8 {
     return out.toOwnedSlice(allocator);
 }
 
-pub const ThinkFlag = struct { think: Think, consumed: bool };
-
-/// `--think <effort>` requires an explicit effort word.
-pub fn parseThinkFlag(next: ?[]const u8) error{Usage}!ThinkFlag {
-    if (next) |w| if (effort_mod.parseEffort(w)) |e| return .{ .think = .{ .effort = e }, .consumed = true };
-    return error.Usage;
-}
+pub const ThinkFlag = cli_parse.ThinkFlag;
+pub const parseThinkFlag = cli_parse.parseThinkFlag;
 
 pub const ThinkCommand = union(enum) { show, set: Think, refuse: []const u8 };
 
@@ -2240,17 +2017,8 @@ pub fn acceptedEffort(e: effort_mod.Effort, accepted: []const effort_mod.EffortA
     return effort_mod.selectEffort(accepted, e);
 }
 
-fn writeEffortOptions(w: *std.Io.Writer, accepted: []const effort_mod.Effort) !void {
-    const all = std.enums.values(effort_mod.Effort);
-    const list = if (accepted.len > 0) accepted else all;
-    for (list, 0..) |e, i| try w.print("{s}{s}", .{ if (i > 0) ", " else "", @tagName(e) });
-}
-
-/// Same text as the server's 400 (`request_policy.effortRefusal`).
-pub fn writeEffortRefusal(w: *std.Io.Writer, word: []const u8, model_id: []const u8, accepted: []const effort_mod.Effort) !void {
-    try w.print("reasoning effort '{s}' is not supported by {s}; use one of: ", .{ word, model_id });
-    try writeEffortOptions(w, accepted);
-}
+const writeEffortOptions = cli_parse.writeEffortOptions;
+pub const writeEffortRefusal = cli_parse.writeEffortRefusal;
 
 /// The server's `[effort]` line, when `/think` re-routed `asked`. False when the word was accepted as itself.
 pub fn writeEffortReroute(w: *std.Io.Writer, model_id: []const u8, asked: effort_mod.Effort, accepted: []const effort_mod.EffortArm) !bool {
@@ -2261,15 +2029,9 @@ pub fn writeEffortReroute(w: *std.Io.Writer, model_id: []const u8, asked: effort
     return true;
 }
 
-fn writeResponseEffortNotice(w: *std.Io.Writer, head: std.http.Client.Response.Head) !void {
-    var it = head.iterateHeaders();
-    while (it.next()) |h| {
-        if (!std.ascii.eqlIgnoreCase(h.name, "x-sushi-effort-notice")) continue;
-        const text = std.mem.trim(u8, h.value, " \t");
-        if (text.len == 0) return;
-        try w.print("[effort] {s}\n", .{text});
-        return;
-    }
+fn writeEffortNoticeText(w: *std.Io.Writer, notice: []const u8) !void {
+    if (notice.len == 0) return;
+    try w.print("[effort] {s}\n", .{notice});
 }
 
 pub fn writeThinkSetting(w: *std.Io.Writer, think: Think, accepted: []const effort_mod.Effort) !void {
@@ -2326,56 +2088,8 @@ pub fn parseModelEfforts(allocator: std.mem.Allocator, body: []const u8) !ModelE
     return .{ .id = try allocator.dupe(u8, id), .efforts = efforts_owned, .arms = effort_mod.armsForOffered(arch, efforts_owned), .vision = vision };
 }
 
-/// /v1/chat/completions request body for the REPL conversation so far;
-/// `tools` is the OpenAI tools array to offer, null for none.
-pub fn buildReplChatBody(allocator: std.mem.Allocator, history: []const Turn, think: Think, tools: ?[]const u8) ![]u8 {
-    return buildChatBody(allocator, history, think, tools, null);
-}
-
-pub const PromptSampling = struct { max_tokens: u32 = 100, temperature: f32 = 0, top_p: f32 = 1, top_k: u32 = 0 };
-
-fn buildChatBody(allocator: std.mem.Allocator, history: []const Turn, think: Think, tools: ?[]const u8, sampling: ?PromptSampling) ![]u8 {
-    var out = std.ArrayList(u8).empty;
-    errdefer out.deinit(allocator);
-    try out.appendSlice(allocator, "{\"model\":\"sushi\",\"stream\":true,\"stream_options\":{\"include_usage\":true},");
-    if (sampling) |v| try out.print(allocator, "\"max_tokens\":{d},\"temperature\":{d},\"top_p\":{d},\"top_k\":{d},\"repeat_penalty\":1,\"presence_penalty\":0,", .{ v.max_tokens, v.temperature, v.top_p, v.top_k });
-    switch (think) {
-        .model_default => {},
-        .on => try out.appendSlice(allocator, "\"enable_thinking\":true,"),
-        .effort => |e| try out.print(allocator, "\"reasoning_effort\":\"{s}\",", .{@tagName(e)}),
-    }
-    // With no tools offered, the server bans call markup, so earlier calls in the history cannot
-    // lure the model into writing one as text.
-    if (tools) |t| try out.print(allocator, "\"tools\":{s},", .{t}) else try out.appendSlice(allocator, "\"tool_choice\":\"none\",");
-    try out.appendSlice(allocator, "\"messages\":[");
-    for (history, 0..) |turn, i| {
-        if (i > 0) try out.append(allocator, ',');
-        try out.appendSlice(allocator, "{\"role\":");
-        try json_text.appendJsonString(allocator, &out, turn.role);
-        try out.appendSlice(allocator, ",\"content\":");
-        if (turn.images.len == 0) {
-            try json_text.appendJsonString(allocator, &out, turn.content);
-        } else {
-            try out.appendSlice(allocator, "[{\"type\":\"text\",\"text\":");
-            try json_text.appendJsonString(allocator, &out, turn.content);
-            try out.append(allocator, '}');
-            for (turn.images) |url| {
-                try out.appendSlice(allocator, ",{\"type\":\"image_url\",\"image_url\":{\"url\":");
-                try json_text.appendJsonString(allocator, &out, url);
-                try out.appendSlice(allocator, "}}");
-            }
-            try out.append(allocator, ']');
-        }
-        if (turn.tool_calls_json) |calls| try out.print(allocator, ",\"tool_calls\":{s}", .{calls});
-        if (turn.tool_call_id) |id| {
-            try out.appendSlice(allocator, ",\"tool_call_id\":");
-            try json_text.appendJsonString(allocator, &out, id);
-        }
-        try out.append(allocator, '}');
-    }
-    try out.appendSlice(allocator, "]}");
-    return out.toOwnedSlice(allocator);
-}
+pub const buildReplChatBody = cli_parse.buildReplChatBody;
+pub const PromptSampling = cli_parse.PromptSampling;
 
 /// The server's own `timings` for a turn; a client cannot time our stream.
 pub const ReplStats = struct {
@@ -2667,14 +2381,13 @@ pub fn runRepl(allocator: std.mem.Allocator, io: std.Io, port: u16, launch: Repl
     var opts = launch;
     const health_url = try std.fmt.allocPrint(allocator, "http://127.0.0.1:{d}/health", .{port});
     defer allocator.free(health_url);
-    var client: std.http.Client = .{ .allocator = allocator, .io = io };
-    defer client.deinit();
     // Big checkpoints take a while to fault in; poll patiently.
     var waited_ms: u64 = 0;
     var ready = false;
     while (waited_ms < 15 * 60 * 1000) {
-        if (client.fetch(.{ .location = .{ .url = health_url }, .keep_alive = false })) |response| {
-            if (response.status == .ok) {
+        if (host_http_call.http_fetch(allocator, io, .{ .method = .GET, .url = health_url, .max_body_bytes = 64 * 1024 })) |response| {
+            defer response.deinit(allocator);
+            if (response.status == 200) {
                 ready = true;
                 break;
             }
@@ -2741,7 +2454,7 @@ pub fn runRepl(allocator: std.mem.Allocator, io: std.Io, port: u16, launch: Repl
     var state_buf: [512]u8 = undefined;
     try writeReadyBanner(w, vision, port, formatPromptStatus(&state_buf, driver.tools.root, homeDirOptional(), opts.tools));
     var version_buf: [64]u8 = undefined;
-    try writeUpdateNotice(w, update.availableVersion(&version_buf), update.homebrewInstall());
+    try writeUpdateNotice(w, host_http_call.updateAvailableVersion(&version_buf), host_http_call.updateHomebrewInstall());
     try w.flush();
 
     var history = std.ArrayList(Turn).empty;
@@ -2822,7 +2535,7 @@ pub fn runRepl(allocator: std.mem.Allocator, io: std.Io, port: u16, launch: Repl
         try history.ensureUnusedCapacity(allocator, 1);
         history.appendAssumeCapacity(.{ .role = "user", .content = try allocator.dupe(u8, trimmed), .images = images });
         driver.requests = 0;
-        runToolTurn(allocator, &history, think, opts.toolsJson(vision), driver.turnDriver()) catch |err| {
+        runToolTurn(allocator, &history, think, replToolsJson(opts, vision), driver.turnDriver()) catch |err| {
             try w.print("\n[error: {s}]\n", .{@errorName(err)});
             try w.flush();
             while (history.items.len > mark) history.pop().?.deinit(allocator);
@@ -2844,7 +2557,7 @@ pub fn writeReadyBanner(w: *std.Io.Writer, vision: bool, port: u16, state: []con
 /// The REPL's line for a newer release found by the daily check; nothing without one.
 pub fn writeUpdateNotice(w: *std.Io.Writer, latest: ?[]const u8, brew: bool) !void {
     const v = latest orelse return;
-    if (brew) return w.print(">>> sushi {s} is available: run {s}\n", .{ v, update.brew_upgrade });
+    if (brew) return w.print(">>> sushi {s} is available: run {s}\n", .{ v, host_http_call.update_brew_upgrade });
     try w.print(">>> sushi {s} is available: /update installs it and restarts this chat on the same model\n", .{v});
 }
 
@@ -2855,26 +2568,26 @@ fn replUpdate(allocator: std.mem.Allocator, io: std.Io, w: *std.Io.Writer) !bool
     defer arena_state.deinit();
     var path_buf: [std.fs.max_path_bytes]u8 = undefined;
     var why_buf: [512]u8 = undefined;
-    if (update.selfInstallRefusal(io, &path_buf, &why_buf)) |why| {
+    if (host_http_call.updateSelfInstallRefusal(io, &path_buf, &why_buf)) |why| {
         try w.print("update: {s}\n", .{why});
         return false;
     }
-    const found = update.checkNow(arena_state.allocator(), io, false) catch {
+    const found = host_http_call.updateCheckNow(arena_state.allocator(), io, false) catch {
         try w.print("update: could not read the release list\n", .{});
         return false;
     };
     const r = found orelse {
-        try w.print("update: no release carries {s}\n", .{update.asset});
+        try w.print("update: no release carries {s}\n", .{host_http_call.update_asset});
         return false;
     };
-    const cur = update.version();
-    if (!update.isNewer(r.version, cur)) {
+    const cur = host_http_call.updateVersion();
+    if (!host_http_call.updateIsNewer(r.version, cur)) {
         try w.print("sushi {s} is up to date\n", .{cur});
         return false;
     }
     try w.print("updating to sushi {s}; this chat restarts on the same model\n", .{r.version});
     try w.flush();
-    update.relaunch_requested.store(true, .release);
+    host_http_call.updateRequestRelaunch();
     return true;
 }
 
@@ -2952,23 +2665,17 @@ fn readSseLine(r: *std.Io.Reader, line_buf: *std.Io.Writer.Allocating, max_bytes
 }
 
 fn fetchReplModels(allocator: std.mem.Allocator, io: std.Io, models_url: []const u8, api_key: ?[]const u8) ?ModelEfforts {
-    var client: std.http.Client = .{ .allocator = allocator, .io = io };
-    defer client.deinit();
     const auth = if (api_key) |k| std.fmt.allocPrint(allocator, "Bearer {s}", .{k}) catch return null else null;
     defer if (auth) |v| allocator.free(v);
-    var models_body: std.Io.Writer.Allocating = .init(allocator);
-    defer models_body.deinit();
-    const res = client.fetch(.{
-        .location = .{ .url = models_url },
-        .keep_alive = false,
-        .redirect_behavior = .unhandled,
-        .headers = .{
-            .authorization = if (auth) |v| .{ .override = v } else .omit,
-        },
-        .response_writer = &models_body.writer,
+    const res = host_http_call.http_fetch(allocator, io, .{
+        .method = .GET,
+        .url = models_url,
+        .authorization = auth,
+        .unhandled_redirects = true,
     }) catch return null;
-    if (res.status != .ok) return null;
-    return parseModelEfforts(allocator, models_body.written()) catch null;
+    defer res.deinit(allocator);
+    if (res.status != 200) return null;
+    return parseModelEfforts(allocator, res.body) catch null;
 }
 
 /// The live `TurnDriver`: streams from the in-process server and prints one
@@ -3020,99 +2727,195 @@ fn streamOneTurn(allocator: std.mem.Allocator, io: std.Io, url: []const u8, body
     return streamOneTurnWithKey(allocator, io, url, body, resolveReplApiKey(null), w);
 }
 
+const ReplLineConsumer = struct {
+    allocator: std.mem.Allocator,
+    w: *std.Io.Writer,
+    full: std.ArrayList(u8) = .empty,
+    calls: std.ArrayList(ToolCall) = .empty,
+    stats: ReplStats = .{},
+    in_thought: bool = false,
+    thought_filter: repl_tools.TermFilter = .{},
+    answer_filter: repl_tools.TermFilter = .{},
+    done: bool = false,
+
+    fn deinitErr(self: *ReplLineConsumer) void {
+        if (self.in_thought) self.w.writeAll("\x1b[0m") catch {};
+        self.full.deinit(self.allocator);
+        for (self.calls.items) |c| c.deinit(self.allocator);
+        self.calls.deinit(self.allocator);
+    }
+
+    fn feedLine(self: *ReplLineConsumer, line: []const u8) !bool {
+        if (line.len == 0) return true;
+        const delta = parseReplLine(self.allocator, line) orelse return true;
+        defer delta.deinit(self.allocator);
+        if (delta.err) |e| {
+            var err_filter: repl_tools.TermFilter = .{};
+            try self.w.writeAll("[server error: ");
+            try err_filter.write(self.w, e);
+            try self.w.writeAll("]");
+            try self.w.flush();
+            self.done = true;
+            return false;
+        }
+        for (delta.tool_calls) |tc| try mergeToolCallDelta(self.allocator, &self.calls, tc);
+        if (delta.reasoning) |t| {
+            if (!self.in_thought) try self.w.writeAll("\x1b[2m");
+            self.in_thought = true;
+            try self.thought_filter.write(self.w, t);
+            try self.w.flush();
+        }
+        if (delta.content.len > 0) {
+            if (self.in_thought) try self.w.writeAll("\x1b[0m\n");
+            self.in_thought = false;
+            try self.answer_filter.write(self.w, delta.content);
+            try self.w.flush();
+            try self.full.appendSlice(self.allocator, delta.content);
+        }
+        if (delta.stats.eval_count > 0 or delta.stats.prompt_n > 0) self.stats = delta.stats;
+        if (delta.done) {
+            var stats_buf: [160]u8 = undefined;
+            const stats_line = formatReplStats(&stats_buf, self.stats);
+            if (stats_line.len > 0) try self.w.print("\n{s}", .{stats_line});
+            self.done = true;
+            return false;
+        }
+        return true;
+    }
+
+    fn finish(self: *ReplLineConsumer) !Reply {
+        if (self.in_thought) {
+            self.w.writeAll("\x1b[0m") catch {};
+            self.in_thought = false;
+        }
+        const content = try self.full.toOwnedSlice(self.allocator);
+        errdefer self.allocator.free(content);
+        return .{ .content = content, .tool_calls = try self.calls.toOwnedSlice(self.allocator) };
+    }
+};
+
 fn streamOneTurnWithKey(allocator: std.mem.Allocator, io: std.Io, url: []const u8, body: []const u8, api_key: ?[]const u8, w: *std.Io.Writer) !Reply {
     const auth = if (api_key) |k| try std.fmt.allocPrint(allocator, "Bearer {s}", .{k}) else null;
     defer if (auth) |v| allocator.free(v);
-    var client: std.http.Client = .{ .allocator = allocator, .io = io };
-    defer client.deinit();
-    var req = try client.request(.POST, try std.Uri.parse(url), .{
-        .keep_alive = false,
-        .redirect_behavior = .unhandled,
-        .headers = .{
-            .content_type = .{ .override = "application/json" },
-            .accept_encoding = .{ .override = "identity" },
-            .authorization = if (auth) |v| .{ .override = v } else .omit,
-        },
+
+    const CbCtx = struct {
+        allocator: std.mem.Allocator,
+        w: *std.Io.Writer,
+        status: u16 = 0,
+        err_detail: std.ArrayList(u8) = .empty,
+        line_buf: std.ArrayList(u8) = .empty,
+        consumer: ReplLineConsumer,
+        err: ?anyerror = null,
+
+        fn onHead(raw: *anyopaque, status_code: u16, notice_ptr: [*]const u8, notice_len: usize) callconv(.c) bool {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            self.status = status_code;
+            if (status_code == 200 and notice_len > 0) {
+                writeEffortNoticeText(self.w, notice_ptr[0..notice_len]) catch |e| {
+                    self.err = e;
+                    return false;
+                };
+            }
+            return true;
+        }
+
+        fn onChunk(raw: *anyopaque, chunk_ptr: [*]const u8, chunk_len: usize) callconv(.c) bool {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            const chunk = chunk_ptr[0..chunk_len];
+            if (self.status != 200) {
+                const cap = 64 * 1024;
+                if (self.err_detail.items.len >= cap) return false;
+                const take = @min(chunk.len, cap - self.err_detail.items.len);
+                self.err_detail.appendSlice(self.allocator, chunk[0..take]) catch |e| {
+                    self.err = e;
+                    return false;
+                };
+                return self.err_detail.items.len < cap;
+            }
+            var start: usize = 0;
+            while (start < chunk.len) {
+                if (std.mem.indexOfScalarPos(u8, chunk, start, '\n')) |nl| {
+                    const seg = chunk[start..nl];
+                    if (self.line_buf.items.len + seg.len > max_sse_line_bytes) {
+                        self.err = error.SseLineTooLong;
+                        return false;
+                    }
+                    self.line_buf.appendSlice(self.allocator, seg) catch |e| {
+                        self.err = e;
+                        return false;
+                    };
+                    const keep = self.consumer.feedLine(self.line_buf.items) catch |e| {
+                        self.err = e;
+                        return false;
+                    };
+                    if (!keep) {
+                        self.line_buf.clearRetainingCapacity();
+                        return false;
+                    }
+                    self.line_buf.clearRetainingCapacity();
+                    start = nl + 1;
+                } else {
+                    const seg = chunk[start..];
+                    if (self.line_buf.items.len + seg.len > max_sse_line_bytes) {
+                        self.err = error.SseLineTooLong;
+                        return false;
+                    }
+                    self.line_buf.appendSlice(self.allocator, seg) catch |e| {
+                        self.err = e;
+                        return false;
+                    };
+                    break;
+                }
+            }
+            return true;
+        }
+    };
+
+    var ctx: CbCtx = .{
+        .allocator = allocator,
+        .w = w,
+        .consumer = .{ .allocator = allocator, .w = w },
+    };
+    defer ctx.err_detail.deinit(allocator);
+    defer ctx.line_buf.deinit(allocator);
+    var committed = false;
+    defer if (!committed) ctx.consumer.deinitErr();
+
+    try host_http_call.http_streamPost(allocator, io, url, body, auth, .{
+        .ctx = @ptrCast(&ctx),
+        .on_head = CbCtx.onHead,
+        .on_chunk = CbCtx.onChunk,
     });
-    defer req.deinit();
-    req.transfer_encoding = .{ .content_length = body.len };
-    var request_body = try req.sendBodyUnflushed(&.{});
-    try request_body.writer.writeAll(body);
-    try request_body.end();
-    try req.connection.?.flush();
-    var head_buffer: [8192]u8 = undefined;
-    var response = try req.receiveHead(&head_buffer);
-    if (response.head.status == .ok) try writeResponseEffortNotice(w, response.head);
-    var out_buf: [64 * 1024]u8 = undefined;
-    const r = response.reader(&out_buf);
-    if (response.head.status != .ok) {
-        const detail = try r.allocRemaining(allocator, .limited(64 * 1024));
-        defer allocator.free(detail);
-        try w.print("[server error HTTP {d}: ", .{@backingInt(response.head.status)});
+    if (ctx.err) |e| return e;
+    if (ctx.status != 200) {
+        try w.print("[server error HTTP {d}: ", .{ctx.status});
         var detail_filter: repl_tools.TermFilter = .{};
-        try detail_filter.write(w, detail);
+        try detail_filter.write(w, ctx.err_detail.items);
         try w.writeAll("]\n");
         try w.flush();
         return error.ReplHttpStatus;
     }
-    return readReplStreamWithLimit(allocator, r, w, max_sse_line_bytes);
+    if (!ctx.consumer.done and ctx.line_buf.items.len > 0) {
+        _ = try ctx.consumer.feedLine(ctx.line_buf.items);
+    }
+    const reply = try ctx.consumer.finish();
+    committed = true;
+    return reply;
 }
 
 fn readReplStreamWithLimit(allocator: std.mem.Allocator, r: *std.Io.Reader, w: *std.Io.Writer, max_line_bytes: usize) !Reply {
-    var full = std.ArrayList(u8).empty;
-    errdefer full.deinit(allocator);
-    var calls = std.ArrayList(ToolCall).empty;
-    errdefer {
-        for (calls.items) |c| c.deinit(allocator);
-        calls.deinit(allocator);
-    }
-    var stats: ReplStats = .{};
-    // The thought prints dim so a thinking turn never looks frozen.
-    var in_thought = false;
-    defer if (in_thought) w.writeAll("\x1b[0m") catch {};
-    // The model's text reaches the terminal only through these: a page it read can steer what it emits.
-    var thought_filter: repl_tools.TermFilter = .{};
-    var answer_filter: repl_tools.TermFilter = .{};
+    var consumer: ReplLineConsumer = .{ .allocator = allocator, .w = w };
+    var committed = false;
+    defer if (!committed) consumer.deinitErr();
     var line_buf: std.Io.Writer.Allocating = .init(allocator);
     defer line_buf.deinit();
 
     while (try readSseLine(r, &line_buf, max_line_bytes)) |line| {
-        if (line.len == 0) continue;
-        const delta = parseReplLine(allocator, line) orelse continue;
-        defer delta.deinit(allocator);
-        if (delta.err) |e| {
-            var err_filter: repl_tools.TermFilter = .{};
-            try w.writeAll("[server error: ");
-            try err_filter.write(w, e);
-            try w.writeAll("]");
-            try w.flush();
-            break;
-        }
-        for (delta.tool_calls) |tc| try mergeToolCallDelta(allocator, &calls, tc);
-        if (delta.reasoning) |t| {
-            if (!in_thought) try w.writeAll("\x1b[2m");
-            in_thought = true;
-            try thought_filter.write(w, t);
-            try w.flush();
-        }
-        if (delta.content.len > 0) {
-            if (in_thought) try w.writeAll("\x1b[0m\n");
-            in_thought = false;
-            try answer_filter.write(w, delta.content);
-            try w.flush();
-            try full.appendSlice(allocator, delta.content);
-        }
-        if (delta.stats.eval_count > 0 or delta.stats.prompt_n > 0) stats = delta.stats;
-        if (delta.done) {
-            var stats_buf: [160]u8 = undefined;
-            const stats_line = formatReplStats(&stats_buf, stats);
-            if (stats_line.len > 0) try w.print("\n{s}", .{stats_line});
-            break;
-        }
+        if (!try consumer.feedLine(line)) break;
     }
-    const content = try full.toOwnedSlice(allocator);
-    errdefer allocator.free(content);
-    return .{ .content = content, .tool_calls = try calls.toOwnedSlice(allocator) };
+    const reply = try consumer.finish();
+    committed = true;
+    return reply;
 }
 
 /// Folds one streamed tool-call delta into the calls so far, by index.
@@ -3140,13 +2943,40 @@ fn mergeToolCallDelta(allocator: std.mem.Allocator, calls: *std.ArrayList(ToolCa
     try calls.append(allocator, .{ .index = tc.index, .id = id, .name = name, .arguments = args });
 }
 
-pub fn isPromptFlag(arg: []const u8) bool {
-    return std.mem.eql(u8, arg, "--prompt") or std.mem.eql(u8, arg, "-p");
-}
+pub const isPromptFlag = cli_parse.isPromptFlag;
+pub const buildPromptBody = cli_parse.buildPromptBody;
 
-pub fn buildPromptBody(allocator: std.mem.Allocator, prompt: []const u8, think: Think, sampling: PromptSampling) ![]u8 {
-    return buildChatBody(allocator, &.{.{ .role = "user", .content = prompt }}, think, null, sampling);
-}
+const PromptLineConsumer = struct {
+    allocator: std.mem.Allocator,
+    w: *std.Io.Writer,
+    in_thought: bool = false,
+    done: bool = false,
+
+    fn feedLine(self: *PromptLineConsumer, line: []const u8) !bool {
+        const delta = parseReplLine(self.allocator, line) orelse return true;
+        defer delta.deinit(self.allocator);
+        if (delta.err) |e| {
+            if (!build_options.test_seams) log.err("prompt: {s}\n", .{e});
+            return error.PromptGenerationFailed;
+        }
+        if (delta.reasoning) |thought| {
+            if (!self.in_thought) try self.w.writeAll("<think>\n");
+            self.in_thought = true;
+            try self.w.writeAll(thought);
+        }
+        if (delta.content.len > 0) {
+            if (self.in_thought) try self.w.writeAll("\n</think>\n\n");
+            self.in_thought = false;
+            try self.w.writeAll(delta.content);
+        }
+        try self.w.flush();
+        if (delta.done) {
+            self.done = true;
+            return false;
+        }
+        return true;
+    }
+};
 
 /// The one-shot client uses the same request and decode policy as the HTTP API.
 /// Buffering changes delivery only; both modes consume the same SSE bytes.
@@ -3155,68 +2985,119 @@ pub fn runPrompt(allocator: std.mem.Allocator, io: std.Io, port: u16, body: []co
     defer allocator.free(url);
     const auth = if (api_key) |key| try std.fmt.allocPrint(allocator, "Bearer {s}", .{key}) else null;
     defer if (auth) |v| allocator.free(v);
-    var client: std.http.Client = .{ .allocator = allocator, .io = io };
-    defer client.deinit();
-    var req = try client.request(.POST, try std.Uri.parse(url), .{
-        .keep_alive = false,
-        .redirect_behavior = .unhandled,
-        .headers = .{
-            .content_type = .{ .override = "application/json" },
-            .accept_encoding = .{ .override = "identity" },
-            .authorization = if (auth) |v| .{ .override = v } else .omit,
-        },
-    });
-    defer req.deinit();
-    req.transfer_encoding = .{ .content_length = body.len };
-    var request_body = try req.sendBodyUnflushed(&.{});
-    try request_body.writer.writeAll(body);
-    try request_body.end();
-    try req.connection.?.flush();
-    var head_buffer: [8192]u8 = undefined;
-    var response = try req.receiveHead(&head_buffer);
+
     var out_buf: [16 * 1024]u8 = undefined;
     var stdout = std.Io.File.stdout().writerStreaming(io, &out_buf);
-    if (response.head.status == .ok) try writeResponseEffortNotice(&stdout.interface, response.head);
-    var read_buffer: [64 * 1024]u8 = undefined;
-    const r = response.reader(&read_buffer);
-    if (response.head.status != .ok) {
-        const detail = try r.allocRemaining(allocator, .limited(64 * 1024));
-        defer allocator.free(detail);
-        log.err("prompt HTTP {d}: {s}\n", .{ @backingInt(response.head.status), detail });
-        return error.PromptHttpStatus;
-    }
+    defer stdout.interface.flush() catch {};
 
     var buffered: std.Io.Writer.Allocating = .init(allocator);
     defer buffered.deinit();
     const target = if (stream) &stdout.interface else &buffered.writer;
-    defer stdout.interface.flush() catch {};
-    try readPromptStream(allocator, r, target);
+
+    const CbCtx = struct {
+        allocator: std.mem.Allocator,
+        stdout_w: *std.Io.Writer,
+        status: u16 = 0,
+        err_detail: std.ArrayList(u8) = .empty,
+        line_buf: std.ArrayList(u8) = .empty,
+        consumer: PromptLineConsumer,
+        err: ?anyerror = null,
+
+        fn onHead(raw: *anyopaque, status_code: u16, notice_ptr: [*]const u8, notice_len: usize) callconv(.c) bool {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            self.status = status_code;
+            if (status_code == 200 and notice_len > 0) {
+                writeEffortNoticeText(self.stdout_w, notice_ptr[0..notice_len]) catch |e| {
+                    self.err = e;
+                    return false;
+                };
+            }
+            return true;
+        }
+
+        fn onChunk(raw: *anyopaque, chunk_ptr: [*]const u8, chunk_len: usize) callconv(.c) bool {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            const chunk = chunk_ptr[0..chunk_len];
+            if (self.status != 200) {
+                const cap = 64 * 1024;
+                if (self.err_detail.items.len >= cap) return false;
+                const take = @min(chunk.len, cap - self.err_detail.items.len);
+                self.err_detail.appendSlice(self.allocator, chunk[0..take]) catch |e| {
+                    self.err = e;
+                    return false;
+                };
+                return self.err_detail.items.len < cap;
+            }
+            var start: usize = 0;
+            while (start < chunk.len) {
+                if (std.mem.indexOfScalarPos(u8, chunk, start, '\n')) |nl| {
+                    const seg = chunk[start..nl];
+                    if (self.line_buf.items.len + seg.len > max_sse_line_bytes) {
+                        self.err = error.SseLineTooLong;
+                        return false;
+                    }
+                    self.line_buf.appendSlice(self.allocator, seg) catch |e| {
+                        self.err = e;
+                        return false;
+                    };
+                    const keep = self.consumer.feedLine(self.line_buf.items) catch |e| {
+                        self.err = e;
+                        return false;
+                    };
+                    if (!keep) {
+                        self.line_buf.clearRetainingCapacity();
+                        return false;
+                    }
+                    self.line_buf.clearRetainingCapacity();
+                    start = nl + 1;
+                } else {
+                    const seg = chunk[start..];
+                    if (self.line_buf.items.len + seg.len > max_sse_line_bytes) {
+                        self.err = error.SseLineTooLong;
+                        return false;
+                    }
+                    self.line_buf.appendSlice(self.allocator, seg) catch |e| {
+                        self.err = e;
+                        return false;
+                    };
+                    break;
+                }
+            }
+            return true;
+        }
+    };
+
+    var ctx: CbCtx = .{
+        .allocator = allocator,
+        .stdout_w = &stdout.interface,
+        .consumer = .{ .allocator = allocator, .w = target },
+    };
+    defer ctx.err_detail.deinit(allocator);
+    defer ctx.line_buf.deinit(allocator);
+
+    try host_http_call.http_streamPost(allocator, io, url, body, auth, .{
+        .ctx = @ptrCast(&ctx),
+        .on_head = CbCtx.onHead,
+        .on_chunk = CbCtx.onChunk,
+    });
+    if (ctx.err) |e| return e;
+    if (ctx.status != 200) {
+        log.err("prompt HTTP {d}: {s}\n", .{ ctx.status, ctx.err_detail.items });
+        return error.PromptHttpStatus;
+    }
+    if (!ctx.consumer.done and ctx.line_buf.items.len > 0) {
+        _ = try ctx.consumer.feedLine(ctx.line_buf.items);
+    }
+    if (!ctx.consumer.done) return error.PromptStreamIncomplete;
     if (!stream) try stdout.interface.writeAll(buffered.written());
 }
 
 fn readPromptStream(allocator: std.mem.Allocator, r: *std.Io.Reader, w: *std.Io.Writer) !void {
-    var in_thought = false;
+    var consumer: PromptLineConsumer = .{ .allocator = allocator, .w = w };
     var line_buf: std.Io.Writer.Allocating = .init(allocator);
     defer line_buf.deinit();
     while (try readSseLine(r, &line_buf, max_sse_line_bytes)) |line| {
-        const delta = parseReplLine(allocator, line) orelse continue;
-        defer delta.deinit(allocator);
-        if (delta.err) |e| {
-            if (!build_options.test_seams) log.err("prompt: {s}\n", .{e});
-            return error.PromptGenerationFailed;
-        }
-        if (delta.reasoning) |thought| {
-            if (!in_thought) try w.writeAll("<think>\n");
-            in_thought = true;
-            try w.writeAll(thought);
-        }
-        if (delta.content.len > 0) {
-            if (in_thought) try w.writeAll("\n</think>\n\n");
-            in_thought = false;
-            try w.writeAll(delta.content);
-        }
-        try w.flush();
-        if (delta.done) return;
+        if (!try consumer.feedLine(line)) return;
     }
     return error.PromptStreamIncomplete;
 }

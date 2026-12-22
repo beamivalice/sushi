@@ -20,8 +20,12 @@ const media_exports = @import("media_exports.zig");
 const server_api_types = @import("server_api_types.zig");
 const server_api_call = @import("server_api_call.zig");
 const server_api_exports = @import("server_api_exports.zig");
-const host_call = @import("host_call.zig");
-const host_exports = @import("host_exports.zig");
+const host_http_call = @import("host_http_call.zig");
+const host_http_exports = @import("host_http_exports.zig");
+const cli_ops_call = @import("cli_ops_call.zig");
+const cli_ops_exports = @import("cli_ops_exports.zig");
+const mcp_call = @import("mcp_call.zig");
+const mcp_exports = @import("mcp_exports.zig");
 const text_chat = @import("text_chat.zig");
 const text_chat_call = @import("text_chat_call.zig");
 const text_chat_exports = @import("text_chat_exports.zig");
@@ -294,10 +298,13 @@ test "media cross-unit ABI: verifySigs, layout parity, and media/vision/WebP err
     try std.testing.expectEqual(@as(usize, 4), skip.rows);
 }
 
-test "server_api cross-unit ABI: verifySigs, TurnModels C-ABI error marshaling, and HTTP/WS error names" {
+test "server_api / host_http / host_cli_ops / mcp cross-unit ABI: verifySigs, TurnModels C-ABI error marshaling, and HTTP/WS/CLI/MCP error names" {
     comptime {
         unit_call.verifySigs(server_api_call.Sigs, server_api_exports.fns);
-        unit_call.verifySigs(host_call.Sigs, host_exports.fns);
+        unit_call.verifySigs(host_http_call.ApiSigs, host_http_exports.api_fns);
+        unit_call.verifySigs(host_http_call.HttpSigs, host_http_exports.http_fns);
+        unit_call.verifySigs(cli_ops_call.Sigs, cli_ops_exports.fns);
+        unit_call.verifySigs(mcp_call.Sigs, mcp_exports.fns);
     }
 
     // Verify TurnModels C-ABI adapter preserves both Known errors and unmapped foreign errors via err_name.

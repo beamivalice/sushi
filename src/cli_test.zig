@@ -812,9 +812,9 @@ test "cli: tools and editing are off by default; --tool, --edit, /tool, /edit an
     try testing.expectEqual(@as(?ToolCommand, null), parseEditCommand("edit on"));
     try testing.expect(!@as(ReplOptions, .{}).edit);
     // The pack the REPL offers grows the write pair only when both switches are on.
-    try testing.expectEqual(@as(?[]const u8, null), @as(ReplOptions, .{}).toolsJson(false));
-    try testing.expect(std.mem.indexOf(u8, @as(ReplOptions, .{ .tools = true }).toolsJson(false).?, "write_file") == null);
-    try testing.expect(std.mem.indexOf(u8, @as(ReplOptions, .{ .tools = true, .edit = true }).toolsJson(false).?, "edit_file") != null);
+    try testing.expectEqual(@as(?[]const u8, null), cli.replToolsJson(.{}, false));
+    try testing.expect(std.mem.indexOf(u8, cli.replToolsJson(.{ .tools = true }, false).?, "write_file") == null);
+    try testing.expect(std.mem.indexOf(u8, cli.replToolsJson(.{ .tools = true, .edit = true }, false).?, "edit_file") != null);
 
     try testing.expectEqualStrings("shot.png", parseImageCommand("/image shot.png").?);
     try testing.expectEqualStrings("", parseImageCommand("/image").?);
@@ -984,7 +984,7 @@ test "cli: the chat body carries tools only while they are on, plus tool turns a
         try testing.expectEqualStrings("1. result", msgs[2].object.get("content").?.string);
     }
     // A REPL started with tools off sends none.
-    const plain = try buildReplChatBody(allocator, history[2..], .model_default, (ReplOptions{}).toolsJson(true));
+    const plain = try buildReplChatBody(allocator, history[2..], .model_default, cli.replToolsJson(.{}, true));
     defer allocator.free(plain);
     try testing.expect(std.mem.indexOf(u8, plain, "\"tools\"") == null);
 }
@@ -2001,9 +2001,9 @@ test "cli: REPL sends Authorization Bearer key to strict local server (L-49)" {
     const srv = try bindLoopbackForReplTest();
     defer _ = std.c.close(srv.fd);
 
-    const old_key = @import("server_state.zig").g_api_key;
-    defer @import("server_state.zig").g_api_key = old_key;
-    @import("server_state.zig").g_api_key = "strict-test-key";
+    const old_key = @import("server_state.zig").shared().g_api_key;
+    defer @import("server_state.zig").shared().g_api_key = old_key;
+    @import("server_state.zig").shared().g_api_key = "strict-test-key";
 
     const Handler = struct {
         fd: c_int,
@@ -2083,7 +2083,7 @@ test "cli: REPL sends Authorization Bearer key to strict local server (L-49)" {
             }
         }
     };
-    @import("server_state.zig").g_api_key = null;
+    @import("server_state.zig").shared().g_api_key = null;
     const old_env_z: ?[:0]u8 = if (std.c.getenv("SUSHI_API_KEY")) |v| try a.dupeSentinel(u8, std.mem.span(v), 0) else null;
     defer {
         if (old_env_z) |z| {

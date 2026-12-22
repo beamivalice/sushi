@@ -4564,14 +4564,14 @@ test "dashboard page: every other method is a 405 and /dashboard/x is not the pa
 
 test "dashboard page: --api-key leaves the page open and keeps the metrics feed behind the key" {
     const t = std.testing;
-    const prev_key = server_state.g_api_key;
-    const prev_strict = server_state.g_api_key_strict;
+    const prev_key = server_state.shared().g_api_key;
+    const prev_strict = server_state.shared().g_api_key_strict;
     defer {
-        server_state.g_api_key = prev_key;
-        server_state.g_api_key_strict = prev_strict;
+        server_state.shared().g_api_key = prev_key;
+        server_state.shared().g_api_key_strict = prev_strict;
     }
-    server_state.g_api_key = "s3cret";
-    server_state.g_api_key_strict = true;
+    server_state.shared().g_api_key = "s3cret";
+    server_state.shared().g_api_key_strict = true;
     const Case = struct { request: []const u8, status: []const u8 };
     for ([_]Case{
         .{ .request = "GET /dashboard HTTP/1.1\r\n\r\n", .status = "HTTP/1.1 200 OK\r\n" },
@@ -4602,20 +4602,20 @@ test "metrics enable: --api-key binds the route, and a foreign Origin is refused
     const t = std.testing;
     instr.shared().process = .{};
     defer instr.shared().process = .{};
-    const prev_key = server_state.g_api_key;
-    const prev_strict = server_state.g_api_key_strict;
-    const old_host = server_state.listen_host;
-    const old_port = server_state.listen_port;
+    const prev_key = server_state.shared().g_api_key;
+    const prev_strict = server_state.shared().g_api_key_strict;
+    const old_host = server_state.shared().listen_host;
+    const old_port = server_state.shared().listen_port;
     defer {
-        server_state.g_api_key = prev_key;
-        server_state.g_api_key_strict = prev_strict;
-        server_state.listen_host = old_host;
-        server_state.listen_port = old_port;
+        server_state.shared().g_api_key = prev_key;
+        server_state.shared().g_api_key_strict = prev_strict;
+        server_state.shared().listen_host = old_host;
+        server_state.shared().listen_port = old_port;
     }
-    server_state.g_api_key = "s3cret";
-    server_state.g_api_key_strict = true;
-    server_state.listen_host = "127.0.0.1";
-    server_state.listen_port = 12345;
+    server_state.shared().g_api_key = "s3cret";
+    server_state.shared().g_api_key_strict = true;
+    server_state.shared().listen_host = "127.0.0.1";
+    server_state.shared().listen_port = 12345;
     const keyless = try serveOneForTest("POST /metrics/enable HTTP/1.1\r\nContent-Length: 0\r\n\r\n");
     defer t.allocator.free(keyless);
     try t.expect(std.mem.startsWith(u8, keyless, "HTTP/1.1 401 "));
@@ -4685,15 +4685,15 @@ test "chat page: the API routes beside it answer as before" {
 
 test "chat page: --api-key leaves the page open and keeps the API behind the key" {
     const t = std.testing;
-    const prev_key = server_state.g_api_key;
-    const prev_strict = server_state.g_api_key_strict;
+    const prev_key = server_state.shared().g_api_key;
+    const prev_strict = server_state.shared().g_api_key_strict;
     defer {
-        server_state.g_api_key = prev_key;
-        server_state.g_api_key_strict = prev_strict;
+        server_state.shared().g_api_key = prev_key;
+        server_state.shared().g_api_key_strict = prev_strict;
     }
     // Strict so the loopback test peer is gated like a network one.
-    server_state.g_api_key = "s3cret";
-    server_state.g_api_key_strict = true;
+    server_state.shared().g_api_key = "s3cret";
+    server_state.shared().g_api_key_strict = true;
     const Case = struct { request: []const u8, status: []const u8 };
     for ([_]Case{
         .{ .request = "GET / HTTP/1.1\r\n\r\n", .status = "HTTP/1.1 200 OK\r\n" },
@@ -4717,14 +4717,14 @@ test "chat page: --api-key leaves the page open and keeps the API behind the key
 
 test "self-update: /v1/update refuses by name over the wire and never shuts the server down" {
     const t = std.testing;
-    const prev_key = server_state.g_api_key;
-    const old_port = server_state.listen_port;
+    const prev_key = server_state.shared().g_api_key;
+    const old_port = server_state.shared().listen_port;
     defer {
-        server_state.g_api_key = prev_key;
-        server_state.listen_port = old_port;
+        server_state.shared().g_api_key = prev_key;
+        server_state.shared().listen_port = old_port;
     }
     // The Origin cases name this port; a server test earlier in the binary leaves its own bound port behind.
-    server_state.listen_port = 12345;
+    server_state.shared().listen_port = 12345;
     // A test binary is no release install, in a checkout's cache or a gate's outside one: refused by the reason its
     // place gives, before asking whether a release is newer.
     var path_buf: [std.fs.max_path_bytes]u8 = undefined;
@@ -4743,7 +4743,7 @@ test "self-update: /v1/update refuses by name over the wire and never shuts the 
         try t.expect(std.mem.indexOf(u8, responseBody(response), c.says) != null);
     }
     // The key binds this route from loopback too: loopback is otherwise exempt.
-    server_state.g_api_key = "s3cret";
+    server_state.shared().g_api_key = "s3cret";
     const keyless = try serveOneForTest("POST /v1/update HTTP/1.1\r\nOrigin: http://localhost:12345\r\n\r\n");
     defer t.allocator.free(keyless);
     try t.expect(std.mem.startsWith(u8, keyless, "HTTP/1.1 401 "));
@@ -4753,14 +4753,14 @@ test "self-update: /v1/update refuses by name over the wire and never shuts the 
 
 test "cross-origin policy: the routes answer 403 over the wire before any model resolves" {
     const t = std.testing;
-    const old_host = server_state.listen_host;
-    const old_port = server_state.listen_port;
+    const old_host = server_state.shared().listen_host;
+    const old_port = server_state.shared().listen_port;
     defer {
-        server_state.listen_host = old_host;
-        server_state.listen_port = old_port;
+        server_state.shared().listen_host = old_host;
+        server_state.shared().listen_port = old_port;
     }
-    server_state.listen_host = "127.0.0.1";
-    server_state.listen_port = 12345;
+    server_state.shared().listen_host = "127.0.0.1";
+    server_state.shared().listen_port = 12345;
     const Case = struct { request: []const u8, status: []const u8 };
     for ([_]Case{
         .{ .request = "POST /v1/load-model HTTP/1.1\r\nOrigin: http://evil.test\r\nContent-Length: 2\r\n\r\n{}", .status = "HTTP/1.1 403 " },
@@ -4775,7 +4775,7 @@ test "cross-origin policy: the routes answer 403 over the wire before any model 
         defer t.allocator.free(response);
         try t.expect(std.mem.startsWith(u8, response, c.status));
     }
-    server_state.listen_host = "0.0.0.0";
+    server_state.shared().listen_host = "0.0.0.0";
     for ([_]Case{
         .{ .request = "POST /v1/models/rescan HTTP/1.1\r\nHost: 192.168.1.5:12345\r\nOrigin: http://192.168.1.5:12345\r\n\r\n", .status = "HTTP/1.1 200 " },
         .{ .request = "POST /v1/models/rescan HTTP/1.1\r\nHost: 192.168.1.5:12345\r\nOrigin: http://evil.test:12345\r\n\r\n", .status = "HTTP/1.1 403 " },
@@ -4835,14 +4835,14 @@ test "count_tokens: routed like /v1/messages, with Anthropic-shaped refusals, be
     try t.expect(http_conn.isTextGenRoute("POST", "/v1/messages/count_tokens"));
     try t.expectEqual(http.Api.anthropic, http.apiOfPath("/v1/messages/count_tokens"));
 
-    const prev_key = server_state.g_api_key;
-    const prev_strict = server_state.g_api_key_strict;
+    const prev_key = server_state.shared().g_api_key;
+    const prev_strict = server_state.shared().g_api_key_strict;
     defer {
-        server_state.g_api_key = prev_key;
-        server_state.g_api_key_strict = prev_strict;
+        server_state.shared().g_api_key = prev_key;
+        server_state.shared().g_api_key_strict = prev_strict;
     }
-    server_state.g_api_key = "s3cret";
-    server_state.g_api_key_strict = true;
+    server_state.shared().g_api_key = "s3cret";
+    server_state.shared().g_api_key_strict = true;
     const keyless = try serveOneForTest("POST /v1/messages/count_tokens?beta=true HTTP/1.1\r\nContent-Length: 2\r\n\r\n{}");
     defer t.allocator.free(keyless);
     try t.expect(std.mem.startsWith(u8, keyless, "HTTP/1.1 401 "));
@@ -4944,16 +4944,16 @@ test "an error on an Anthropic route takes Anthropic's envelope, sent by the req
 
 test "every path under /v1/messages takes Anthropic's envelope, its 401 and its other errors alike" {
     const t = std.testing;
-    const prev_key = server_state.g_api_key;
-    const prev_strict = server_state.g_api_key_strict;
+    const prev_key = server_state.shared().g_api_key;
+    const prev_strict = server_state.shared().g_api_key_strict;
     defer {
-        server_state.g_api_key = prev_key;
-        server_state.g_api_key_strict = prev_strict;
+        server_state.shared().g_api_key = prev_key;
+        server_state.shared().g_api_key_strict = prev_strict;
     }
     var bad: usize = 0;
     for ([_]?[]const u8{ null, "s3cret" }) |key| {
-        server_state.g_api_key = key;
-        server_state.g_api_key_strict = key != null;
+        server_state.shared().g_api_key = key;
+        server_state.shared().g_api_key_strict = key != null;
         for ([_][]const u8{
             "POST /v1/messages/batches HTTP/1.1\r\nContent-Length: 2\r\n\r\n{}",
             "GET /v1/messages/count_tokens HTTP/1.1\r\n\r\n",
@@ -4973,14 +4973,14 @@ test "every path under /v1/messages takes Anthropic's envelope, its 401 and its 
 
 test "the 401 takes the error envelope every other error takes, and a HEAD's 401 carries no body" {
     const t = std.testing;
-    const prev_key = server_state.g_api_key;
-    const prev_strict = server_state.g_api_key_strict;
+    const prev_key = server_state.shared().g_api_key;
+    const prev_strict = server_state.shared().g_api_key_strict;
     defer {
-        server_state.g_api_key = prev_key;
-        server_state.g_api_key_strict = prev_strict;
+        server_state.shared().g_api_key = prev_key;
+        server_state.shared().g_api_key_strict = prev_strict;
     }
-    server_state.g_api_key = "s3cret";
-    server_state.g_api_key_strict = true;
+    server_state.shared().g_api_key = "s3cret";
+    server_state.shared().g_api_key_strict = true;
     const chat = try serveOneForTest("POST /v1/chat/completions HTTP/1.1\r\nContent-Length: 2\r\n\r\n{}");
     defer t.allocator.free(chat);
     try t.expectEqualStrings("{\"error\":{\"message\":\"missing or invalid API key\",\"type\":\"authentication_error\",\"param\":null,\"code\":401}}", responseBody(chat));
@@ -5297,14 +5297,14 @@ test "a message role the surface cannot carry is refused 400 by name on every ge
 
 test "H-06: /v1/responses/{id} and /v1/responses/compact refuse foreign origins and omit wildcard CORS" {
     const t = std.testing;
-    const old_host = server_state.listen_host;
-    const old_port = server_state.listen_port;
+    const old_host = server_state.shared().listen_host;
+    const old_port = server_state.shared().listen_port;
     defer {
-        server_state.listen_host = old_host;
-        server_state.listen_port = old_port;
+        server_state.shared().listen_host = old_host;
+        server_state.shared().listen_port = old_port;
     }
-    server_state.listen_host = "127.0.0.1";
-    server_state.listen_port = 12345;
+    server_state.shared().listen_host = "127.0.0.1";
+    server_state.shared().listen_port = 12345;
     responses_api.initGlobalResponseStore(t.io, t.allocator);
     defer responses_api.deinitGlobalResponseStore();
     for ([_][]const u8{
@@ -5355,20 +5355,20 @@ test "H-06: early readRequestWithin and pre-registry errors omit wildcard CORS o
 
 test "M-11: OPTIONS /v1/tools under --api-key-strict returns empty preflight without tools or wildcard CORS" {
     const t = std.testing;
-    const prev_key = server_state.g_api_key;
-    const prev_strict = server_state.g_api_key_strict;
-    const old_host = server_state.listen_host;
-    const old_port = server_state.listen_port;
+    const prev_key = server_state.shared().g_api_key;
+    const prev_strict = server_state.shared().g_api_key_strict;
+    const old_host = server_state.shared().listen_host;
+    const old_port = server_state.shared().listen_port;
     defer {
-        server_state.g_api_key = prev_key;
-        server_state.g_api_key_strict = prev_strict;
-        server_state.listen_host = old_host;
-        server_state.listen_port = old_port;
+        server_state.shared().g_api_key = prev_key;
+        server_state.shared().g_api_key_strict = prev_strict;
+        server_state.shared().listen_host = old_host;
+        server_state.shared().listen_port = old_port;
     }
-    server_state.listen_host = "127.0.0.1";
-    server_state.listen_port = 12345;
-    server_state.g_api_key = "s3cret";
-    server_state.g_api_key_strict = true;
+    server_state.shared().listen_host = "127.0.0.1";
+    server_state.shared().listen_port = 12345;
+    server_state.shared().g_api_key = "s3cret";
+    server_state.shared().g_api_key_strict = true;
 
     const opt = try serveOneForTest("OPTIONS /v1/tools HTTP/1.1\r\nOrigin: http://localhost:12345\r\nContent-Length: 15\r\n\r\n{\"browse\":true}");
     defer t.allocator.free(opt);
@@ -5398,12 +5398,12 @@ test "M-16: plain GET /v1/responses without Upgrade websocket is rejected before
 
 test "M-48: unauthenticated requests with large Content-Length or chunked bodies get 401 before body allocation or read" {
     const t = std.testing;
-    const prev_key = server_state.g_api_key;
-    const prev_strict = server_state.g_api_key_strict;
+    const prev_key = server_state.shared().g_api_key;
+    const prev_strict = server_state.shared().g_api_key_strict;
     const prev_registry = server_state.shared().global_registry;
     defer {
-        server_state.g_api_key = prev_key;
-        server_state.g_api_key_strict = prev_strict;
+        server_state.shared().g_api_key = prev_key;
+        server_state.shared().g_api_key_strict = prev_strict;
         server_state.shared().global_registry = prev_registry;
     }
 
@@ -5411,7 +5411,7 @@ test "M-48: unauthenticated requests with large Content-Length or chunked bodies
     defer reg.deinit();
     reg.settings_path = "/nonexistent/sushi-test/model-settings.json";
     server_state.shared().global_registry = reg;
-    server_state.g_api_key = "s3cret";
+    server_state.shared().g_api_key = "s3cret";
 
     const Helper = struct {
         /// Sends `raw_head` without closing the client write end and runs `handleConnection`
@@ -5466,7 +5466,7 @@ test "M-48: unauthenticated requests with large Content-Length or chunked bodies
     const remote: std.Io.net.IpAddress = .{ .ip4 = .{ .bytes = .{ 192, 0, 2, 10 }, .port = 12345 } };
 
     // 1. Strict mode: unauthenticated 32 MiB Content-Length (under default 64 MiB cap) with zero body bytes sent.
-    server_state.g_api_key_strict = true;
+    server_state.shared().g_api_key_strict = true;
     {
         const res = try Helper.runCapped(
             loopback,
@@ -5516,7 +5516,7 @@ test "M-48: unauthenticated requests with large Content-Length or chunked bodies
     }
 
     // 5. Non-strict mode: non-loopback peer declaring 32 MiB Content-Length without body bytes gets 401 immediately.
-    server_state.g_api_key_strict = false;
+    server_state.shared().g_api_key_strict = false;
     {
         const res = try Helper.runCapped(
             remote,
@@ -5538,7 +5538,7 @@ test "M-48: unauthenticated requests with large Content-Length or chunked bodies
     }
 
     // 7. Strict mode: authenticated Content-Length and chunked requests still read the full body identically.
-    server_state.g_api_key_strict = true;
+    server_state.shared().g_api_key_strict = true;
     {
         const cl = try serveOneForTest(
             "POST /v1/downloads HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer s3cret\r\nContent-Length: 21\r\n\r\n{\"repo\":\"other/Pack\"}",
@@ -5951,14 +5951,14 @@ test "gemini_api: server route dispatch returns Gemini error envelopes for 401, 
 
     // 401 UNAUTHENTICATED without key under strict auth, and accepted with x-goog-api-key.
     {
-        const prev_key = server_state.g_api_key;
-        const prev_strict = server_state.g_api_key_strict;
+        const prev_key = server_state.shared().g_api_key;
+        const prev_strict = server_state.shared().g_api_key_strict;
         defer {
-            server_state.g_api_key = prev_key;
-            server_state.g_api_key_strict = prev_strict;
+            server_state.shared().g_api_key = prev_key;
+            server_state.shared().g_api_key_strict = prev_strict;
         }
-        server_state.g_api_key = "s3cret";
-        server_state.g_api_key_strict = true;
+        server_state.shared().g_api_key = "s3cret";
+        server_state.shared().g_api_key_strict = true;
 
         const denied = try serveOneForTest(
             "POST /v1beta/models/org/local-model:streamGenerateContent?alt=sse HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: 2\r\n\r\n{}",

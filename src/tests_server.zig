@@ -10,7 +10,9 @@ pub const text_chat_backend = @import("text_chat_backend.zig");
 pub const engram_backend = @import("engram_backend.zig");
 pub const media_backend = @import("media_backend.zig");
 pub const server_api_backend = @import("server_api_backend.zig");
-pub const host_backend = @import("host_backend.zig");
+pub const host_backend = @import("host_http_backend.zig");
+pub const cli_ops_backend = @import("cli_ops_backend.zig");
+pub const mcp_backend = @import("mcp_backend.zig");
 pub const arch_registry_test = @import("arch/registry.zig");
 
 comptime {
@@ -59,6 +61,7 @@ test {
     _ = @import("settings_api.zig");
     _ = @import("sleep_inhibit.zig");
     _ = @import("status.zig");
+    _ = @import("reply_pump.zig");
     _ = @import("stream_pump.zig");
     _ = @import("vision_queue.zig");
     _ = @import("vision_queue_test.zig");

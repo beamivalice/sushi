@@ -33,6 +33,7 @@ const io_util = @import("io_util.zig");
 const reply_mod = @import("text_chat.zig").reply;
 const reply_stream = @import("text_chat.zig").reply_stream;
 const stream_pump = @import("stream_pump.zig");
+const reply_pump = @import("reply_pump.zig");
 const tool_progress = @import("text_chat.zig").tool_progress;
 const tool_syntax = @import("text_chat.zig").tool_syntax;
 const server_state = @import("server_state.zig");
@@ -1058,7 +1059,7 @@ fn handleAnthropicStreaming(
         .prompt_token_count = prompt_token_count,
     };
 
-    var pr = try stream_pump.runSurfaceStream(allocator, stream, job, .{
+    var pr = try reply_pump.runSurfaceStream(allocator, stream, job, .{
         .keepalive_style = .anthropic_ping,
         .tool_progress_policy = .{ .id_prefix = "toolu" },
     }, &rs_opt, &sink);
