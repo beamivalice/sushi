@@ -3,10 +3,10 @@ const msl = @import("kernels/msl/mtp_dense.zig");
 const mlx = @import("tensor.zig");
 
 /// Test hook: false takes MLX's own matmul.
-pub var override: ?bool = null;
+pub var override: if (@import("builtin").is_test) ?bool else void = if (@import("builtin").is_test) null else {};
 
 pub fn enabled() bool {
-    return override orelse true;
+    return if (comptime @import("builtin").is_test) override orelse true else true;
 }
 
 // MLX v0.32.2 GEMV (BM4 BN1 SM1 SN32 TM4 TN4) with up to 4 independent activation rows sharing each weight load.
@@ -28,7 +28,7 @@ const CfgEntry = struct {
 var kernels: [2]?mlx.mlx_fast_metal_kernel = .{ null, null };
 var cfg_cache: [256]CfgEntry = undefined;
 var cfg_count: usize = 0;
-pub var calls: [2]usize = .{ 0, 0 };
+pub var calls: if (@import("builtin").is_test) [2]usize else void = if (@import("builtin").is_test) .{ 0, 0 } else {};
 var logged: [2]bool = .{ false, false };
 
 const CfgHandle = struct {
@@ -106,7 +106,7 @@ pub fn matmul(s: mlx.mlx_stream, x: mlx.mlx_array, w: mlx.mlx_array) !?mlx.mlx_a
     var ov = mlx.mlx_vector_array_new();
     defer _ = mlx.mlx_vector_array_free(ov);
     try mlx.check(mlx.mlx_fast_metal_kernel_apply(&ov, kernels[which].?, iv, entry.cfg, s));
-    calls[which] += 1;
+    if (comptime @import("builtin").is_test) calls[which] += 1;
     if (!@import("builtin").is_test and !logged[which]) {
         logged[which] = true;
         @import("log.zig").info("[mtp-dense-rows] {s} engaged K={d} N={d} rows={d}\n", .{ if (which == 0) "router" else "gate", k, n, rows });

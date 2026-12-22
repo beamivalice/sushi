@@ -7,8 +7,7 @@ const plan = @import("../tensor/plan/plan_api.zig");
 const job = @import("../prefill_job.zig");
 const PrefilledRow = @import("../model_handle.zig").PrefilledRow;
 const model = @import("dsv41_model.zig");
-const state = @import("dsv41_state.zig");
-const serving = @import("dsv41_serving.zig");
+const types = @import("dsv41_types.zig");
 const forward = @import("dsv41_forward.zig");
 const weights = @import("dsv41_weights.zig");
 const store = @import("dsv41_store.zig");
@@ -24,7 +23,7 @@ const max_rows = job.PACKED_GROUP_MAX_ROWS;
 const max_tokens = @as(usize, @intCast(model.Model.ids_rows));
 
 pub fn packedMaxTokens(xfm: *const trunk.Trunk) usize {
-    const m = state.modelOf(xfm) orelse return 0;
+    const m = types.upper.modelOf(xfm) orelse return 0;
     const p = m.plans orelse return 0;
     return tokenLimit(p.region_rows, xfm.config.static_prefill_chunk, model.Model.ids_rows);
 }
@@ -34,7 +33,7 @@ pub fn tokenLimit(region_rows: usize, static_chunk: usize, ids_rows: usize) usiz
 }
 
 pub fn supported(xfm: *const trunk.Trunk) bool {
-    const m = state.modelOf(xfm) orelse return false;
+    const m = types.upper.modelOf(xfm) orelse return false;
     // Offloaded compressed rows need per-request append and resolve windows.
     if (m.kv_offload != null or tp.on() or tp.isLost() or !m.serves_rows or
         m.plans == null or m.vocabSharded() or m.tap != null or m.trace != null or m.profile != null or
@@ -73,7 +72,7 @@ pub fn forwardPrefillRows(
 ) !void {
     const n = token_rows.len;
     if (n == 0 or n > max_rows or n != ctxs.len or n != rows.len or !supported(xfm)) return error.PackedPrefillUnsupported;
-    const m = state.modelOf(xfm).?;
+    const m = types.upper.modelOf(xfm).?;
     var buf: [max_rows]forward.Seg = undefined;
     const segs = buf[0..n];
     var layout: Layout = .{};
@@ -89,7 +88,7 @@ pub fn forwardPrefillRows(
             return error.PackedPrefillUnsupported;
         // Prefix lookup may have completed after the scheduler opened this group.
         if (row.n_spans == 0 and ctx.cache.step != 0) restored = true;
-        const req = state.requestOf(ctx) orelse return error.Dsv41NoLiveState;
+        const req = types.upper.requestOf(ctx) orelse return error.Dsv41NoLiveState;
         if (req.ablation != null) return error.PackedPrefillUnsupported;
         for (segs[0..i]) |other| if (other.request == req) return error.Dsv41RowsSameRequest;
         const ids = host[layout.total..][0..len];
@@ -105,7 +104,7 @@ pub fn forwardPrefillRows(
             },
             else => return error.InvalidDsv41Input,
         }
-        sg.* = .{ .request = req, .ids = ids, .loop_cd = serving.loopCdFor(ctx, req) };
+        sg.* = .{ .request = req, .ids = ids, .loop_cd = types.upper.loopCdFor(ctx, req) };
         layout.append(i, len, if (m.ced_split != null) m.cfg.window else null);
         narrow += @intFromBool(len <= weights.NARROW_ROWS);
     }
@@ -121,7 +120,7 @@ pub fn forwardPrefillRows(
     const mode = packedMode(n, narrow, layout.total, m.servedJoinedRows(), ctxs[0].skip_lm_head);
     if (restored or mode == null) {
         for (token_rows, ctxs, rows, segs) |tokens, ctx, row, sg| {
-            const out = try serving.forwardDsv41With(xfm, ctx, tokens, m);
+            const out = try types.upper.forwardDsv41With(xfm, ctx, tokens, m);
             row.spans[row.n_spans] = .{ .len = sg.ids.len, .logits = out };
             row.n_spans += 1;
         }

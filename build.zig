@@ -230,9 +230,11 @@ pub fn build(b: *std.Build) void {
         // Longest-pole-first (LPT) unit registration so Zig schedules the 6 heaviest poles onto
         // Apple Silicon's 6 Super cores immediately.
         link_mod.addObject(su.host);
+        addSelectedArchObject(link_mod, su.dsv41_forward, archs, "dsv41");
         addSelectedArchObject(link_mod, su.dsv41, archs, "dsv41");
         addSelectedArchObject(link_mod, su.step5, archs, "step5");
         link_mod.addObject(su.engine);
+        addSelectedArchObject(link_mod, su.qwen4_forward, archs, "qwen4");
         addSelectedArchObject(link_mod, su.qwen4, archs, "qwen4");
         link_mod.addObject(su.server_api);
         addSelectedArchObject(link_mod, su.mistral5, archs, "mistral5");
@@ -338,9 +340,11 @@ pub fn build(b: *std.Build) void {
             });
             attachEngineDeps(b, m, webp_obj, native_shims, target, macos_sdk_frameworks);
             m.addObject(su.host);
+            addSelectedArchObject(m, su.dsv41_forward, archs, "dsv41");
             addSelectedArchObject(m, su.dsv41, archs, "dsv41");
             addSelectedArchObject(m, su.step5, archs, "step5");
             m.addObject(su.engine);
+            addSelectedArchObject(m, su.qwen4_forward, archs, "qwen4");
             addSelectedArchObject(m, su.qwen4, archs, "qwen4");
             addSelectedArchObject(m, su.mistral5, archs, "mistral5");
             m.addObject(su.cooler);
@@ -918,7 +922,9 @@ const SharedUnits = struct {
     cooler: *std.Build.Step.Compile,
     trellis: *std.Build.Step.Compile,
     qwen4: ?*std.Build.Step.Compile,
+    qwen4_forward: ?*std.Build.Step.Compile,
     dsv41: ?*std.Build.Step.Compile,
+    dsv41_forward: ?*std.Build.Step.Compile,
     step5: ?*std.Build.Step.Compile,
     mistral5: ?*std.Build.Step.Compile,
     bento: ?*std.Build.Step.Compile,
@@ -987,11 +993,12 @@ fn addArchUnit(
     return b.addObject(.{ .name = name, .root_module = mod });
 }
 
-/// Builds all 18 shared compilation units (`host`, `server_api`, `engine`, `engram`, `media`,
-/// `cooler`, `trellis`, `qwen4`, `dsv41`, `step5`, `mistral5`, and 7 `bento*` units) with zero
-/// inter-unit dependencies so Zig compiles them concurrently in parallel alongside `metallib_resolve`
-/// (19 units total) and shares the exact `.o` objects across `sushi`, `bento`, `libsushi_engine.dylib`,
-/// `sushi-ubench`, and GPU test binaries. None attaches C/ObjC sources (linked once via `native_shims`).
+/// Builds all 21 shared compilation units (`shared_cells`, `host`, `server_api`, `engine`, `engram`,
+/// `media`, `cooler`, `trellis`, `qwen4_forward`, `qwen4`, `dsv41_forward`, `dsv41`, `step5`,
+/// `mistral5`, and 7 `bento*` units) with zero inter-unit dependencies so Zig compiles them
+/// concurrently in parallel alongside `metallib_resolve` (22 units total) and shares the exact `.o`
+/// objects across `sushi`, `bento`, `libsushi_engine.dylib`, `sushi-ubench`, and GPU test binaries.
+/// None attaches C/ObjC sources (linked once via `native_shims`).
 fn addSharedUnits(b: *std.Build, cfg: SharedUnitsCfg) SharedUnits {
     const unit_opts_mod = createUnitBuildOptions(b, cfg.strip);
 
@@ -1153,8 +1160,16 @@ fn addSharedUnits(b: *std.Build, cfg: SharedUnitsCfg) SharedUnits {
         addArchUnit(b, "qwen4", "src/qwen4_unit.zig", unit_opts_mod, cfg)
     else
         null;
+    const qwen4_forward_obj = if (hasFolder(cfg.folders, "qwen4"))
+        addArchUnit(b, "qwen4_forward", "src/qwen4_forward_unit.zig", unit_opts_mod, cfg)
+    else
+        null;
     const dsv41_obj = if (hasFolder(cfg.folders, "dsv41"))
         addArchUnit(b, "dsv41", "src/dsv41_unit.zig", unit_opts_mod, cfg)
+    else
+        null;
+    const dsv41_forward_obj = if (hasFolder(cfg.folders, "dsv41"))
+        addArchUnit(b, "dsv41_forward", "src/dsv41_forward_unit.zig", unit_opts_mod, cfg)
     else
         null;
     const step5_obj = if (hasFolder(cfg.folders, "step5"))
@@ -1256,7 +1271,9 @@ fn addSharedUnits(b: *std.Build, cfg: SharedUnitsCfg) SharedUnits {
         .cooler = cooler_obj,
         .trellis = trellis_obj,
         .qwen4 = qwen4_obj,
+        .qwen4_forward = qwen4_forward_obj,
         .dsv41 = dsv41_obj,
+        .dsv41_forward = dsv41_forward_obj,
         .step5 = step5_obj,
         .mistral5 = mistral5_obj,
         .bento = bento_objs.bento,
@@ -1283,9 +1300,11 @@ fn addSelectedArchObject(
 fn installSharedUnits(b: *std.Build, step: *std.Build.Step, su: SharedUnits) void {
     // Longest-pole-first (LPT) order.
     step.dependOn(&b.addInstallFile(su.host.getEmittedBin(), "units/host.o").step);
+    if (su.dsv41_forward) |o| step.dependOn(&b.addInstallFile(o.getEmittedBin(), "units/dsv41_forward.o").step);
     if (su.dsv41) |o| step.dependOn(&b.addInstallFile(o.getEmittedBin(), "units/dsv41.o").step);
     if (su.step5) |o| step.dependOn(&b.addInstallFile(o.getEmittedBin(), "units/step5.o").step);
     step.dependOn(&b.addInstallFile(su.engine.getEmittedBin(), "units/engine.o").step);
+    if (su.qwen4_forward) |o| step.dependOn(&b.addInstallFile(o.getEmittedBin(), "units/qwen4_forward.o").step);
     if (su.qwen4) |o| step.dependOn(&b.addInstallFile(o.getEmittedBin(), "units/qwen4.o").step);
     step.dependOn(&b.addInstallFile(su.server_api.getEmittedBin(), "units/server_api.o").step);
     if (su.mistral5) |o| step.dependOn(&b.addInstallFile(o.getEmittedBin(), "units/mistral5.o").step);
@@ -1306,9 +1325,11 @@ fn installSharedUnits(b: *std.Build, step: *std.Build.Step, su: SharedUnits) voi
 fn addSharedUnitsCheck(b: *std.Build, step: *std.Build.Step, su: SharedUnits) void {
     // Longest-pole-first (LPT) order.
     step.dependOn(&b.addObject(.{ .name = "host", .root_module = su.host.root_module }).step);
+    if (su.dsv41_forward) |o| step.dependOn(&b.addObject(.{ .name = "dsv41_forward", .root_module = o.root_module }).step);
     if (su.dsv41) |o| step.dependOn(&b.addObject(.{ .name = "dsv41", .root_module = o.root_module }).step);
     if (su.step5) |o| step.dependOn(&b.addObject(.{ .name = "step5", .root_module = o.root_module }).step);
     step.dependOn(&b.addObject(.{ .name = "engine", .root_module = su.engine.root_module }).step);
+    if (su.qwen4_forward) |o| step.dependOn(&b.addObject(.{ .name = "qwen4_forward", .root_module = o.root_module }).step);
     if (su.qwen4) |o| step.dependOn(&b.addObject(.{ .name = "qwen4", .root_module = o.root_module }).step);
     step.dependOn(&b.addObject(.{ .name = "server_api", .root_module = su.server_api.root_module }).step);
     if (su.mistral5) |o| step.dependOn(&b.addObject(.{ .name = "mistral5", .root_module = o.root_module }).step);
@@ -1448,7 +1469,9 @@ fn addBento(
         linkApple(bento_mod, macos_sdk_frameworks);
         if (target.result.os.tag == .macos) bento_mod.linkFramework("Accelerate", .{});
         attachTpShim(bento_mod, native_shims.tp);
+        bento_mod.addObject(su.dsv41_forward.?);
         bento_mod.addObject(su.dsv41.?);
+        bento_mod.addObject(su.qwen4_forward.?);
         bento_mod.addObject(su.qwen4.?);
         bento_mod.addObject(su.bento.?);
         bento_mod.addObject(su.bento_tune.?);
@@ -1526,7 +1549,7 @@ fn addUnitChecks(b: *std.Build, cfg: UnitCheckCfg) void {
     const closure_run = b.addSystemCommand(if (closure_strict)
         &.{ "python3", "scripts/unit_closure.py", "--strict" }
     else
-        &.{ "python3", "scripts/unit_closure.py", "--report", "--enforce", "shared_cells,sushibar,gen-metallib,cooler,trellis,qwen4,dsv41,step5,mistral5,bento,bento_tune,bento_codecs,bento_qwen4,bento_dsv41,bento_step5,bento_mistral5,engram,media,server_api,engine" });
+        &.{ "python3", "scripts/unit_closure.py", "--report", "--enforce", "shared_cells,sushibar,gen-metallib,cooler,trellis,qwen4,qwen4_forward,dsv41,dsv41_forward,step5,mistral5,bento,bento_tune,bento_codecs,bento_qwen4,bento_dsv41,bento_step5,bento_mistral5,engram,media,server_api,engine" });
     closure_run.setCwd(b.path("."));
     closure_run.has_side_effects = true;
     const closure_step = b.step("unit-closure", "Audit per-unit @import closures, SCCs, and cross-unit leaks (scripts/unit_closure.py)");
@@ -1594,9 +1617,11 @@ fn addUnitChecks(b: *std.Build, cfg: UnitCheckCfg) void {
 
     const globals_run = b.addSystemCommand(&.{ "python3", "scripts/unit_globals.py", "--verbose" });
     globals_run.addFileArg(su.host.getEmittedBin());
+    if (su.dsv41_forward) |o| globals_run.addFileArg(o.getEmittedBin());
     if (su.dsv41) |o| globals_run.addFileArg(o.getEmittedBin());
     if (su.step5) |o| globals_run.addFileArg(o.getEmittedBin());
     globals_run.addFileArg(su.engine.getEmittedBin());
+    if (su.qwen4_forward) |o| globals_run.addFileArg(o.getEmittedBin());
     if (su.qwen4) |o| globals_run.addFileArg(o.getEmittedBin());
     globals_run.addFileArg(su.server_api.getEmittedBin());
     if (su.mistral5) |o| globals_run.addFileArg(o.getEmittedBin());

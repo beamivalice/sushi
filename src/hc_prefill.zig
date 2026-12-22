@@ -13,7 +13,9 @@ var kernels: [2]?mlx.mlx_fast_metal_kernel = .{ null, null };
 /// The NAX up projection with the mix in its epilogue (`upMix`), built once.
 var upmix_kernel: ?mlx.mlx_fast_metal_kernel = null;
 /// One a side: an array belongs to the side that made it (1 the engine's, 0 MLX's).
-var sigmoid_tables: @import("sushi_trellis").side_cache.SideCache(void, 1) = .{};
+/// Backed by `sushi_trellis.side_cache.hc_sigmoid_cell` (owned by `trellis.o`) so pre-warming
+/// from `qwen4.o` (`qwen4_plan.prepareSharedCaches`) shares the exact table read in `qwen4_forward.o`.
+const sigmoid_tables_cell = @import("sushi_trellis").side_cache.hc_sigmoid_cell;
 var announced = false;
 var upmix_announced = false;
 
@@ -113,7 +115,8 @@ pub fn norm(s: mlx.mlx_stream, x: mlx.mlx_array, w: mlx.mlx_array, iw: mlx.mlx_a
 // Use MLX sigmoid for every BF16 bit pattern, including rounding-boundary inputs.
 pub fn sigmoidTable(s: mlx.mlx_stream) !mlx.mlx_array {
     const side: u1 = @intFromBool(mlx.engine.isStream(s));
-    if (sigmoid_tables.get(side, {})) |table| return table;
+    const cache = sigmoid_tables_cell.get();
+    if (cache.get(side, {})) |table| return table;
     if (mlx.engine.dryOn() or (mlx.engine.isStream(s) and mlx.engine.planActive())) return error.CacheFillDry;
     const scope = mlx.engine.enter(s);
     defer scope.end();
@@ -127,7 +130,7 @@ pub fn sigmoidTable(s: mlx.mlx_stream) !mlx.mlx_array {
         try mlx.check(mlx.mlx_sigmoid(&t, x, s));
         break :blk t;
     };
-    return sigmoid_tables.put(side, {}, table);
+    return cache.put(side, {}, table);
 }
 
 pub fn mix(s: mlx.mlx_stream, up: mlx.mlx_array, normalized: mlx.mlx_array, batch: c_int, seq: c_int) !?mlx.mlx_array {
@@ -382,7 +385,7 @@ test "hc_prefill: sigmoidTable refuses active arena miss without double-free or 
         try core.beginNarrow();
         errdefer core.abortNarrow();
         try expectError(error.CacheFillDry, sigmoidTable(s));
-        try testing.expect(sigmoid_tables.get(1, {}) == null);
+        try testing.expect(side_cache.hc_sigmoid_cell.get().get(1, {}) == null);
         try core.endNarrow();
     }
     try testing.expectEqual(dr0, core.double_releases);

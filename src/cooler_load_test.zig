@@ -326,7 +326,7 @@ test "cooler contract: the first served DeepSeek request after a Cooler load's w
             const state = &arch_handle.trunk(sv.entry.handle.?).arch_state;
             // A build without DeepSeek (`-Darchs`) has no streamed decoder that lends.
             const is_ledger = @import("billing/ledger_plan.zig").ledgerArch(&ld.config);
-            const lends = if (comptime @hasField(registry.Tag, "dsv41")) (!is_ledger and if (state.get(registry.Mod(.dsv41).State)) |ds| if (ds.stq_experts) |x| x.engine.borrow_from < x.engine.layers.len else false else false) else false;
+            const lends = if (comptime @hasField(registry.Tag, "dsv41")) (!is_ledger and if (state.get(registry.Mod(.dsv41).State)) |ds| ds.stqHasBorrow() else false) else false;
             try testing.expectEqual(lends, LateUnwireHeadroom.borrowed);
             // A headroom read counts MLX's cache and the pool's free buffers as free: the first request starts as the second.
             try testing.expectEqual(starts[1].mlx_cache, starts[0].mlx_cache);

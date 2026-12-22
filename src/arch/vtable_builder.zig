@@ -562,7 +562,7 @@ fn buildPrefixDisk(comptime Disk: type) *const vtable.PrefixDiskVTable {
 
 fn buildPrefix(comptime tag: meta.Tag, comptime Mod: type, comptime host_only: bool) vtable.PrefixVTable {
     _ = tag;
-    const pt = Mod.prefix_traits;
+    const pt = if (host_only and @hasDecl(Mod, "host_prefix_traits")) Mod.host_prefix_traits else Mod.prefix_traits;
     const StateT = Mod.PrefixTypes.State;
     const CacheStateT = Mod.PrefixTypes.CacheState;
     const P = Mod.prefix;
@@ -573,7 +573,6 @@ fn buildPrefix(comptime tag: meta.Tag, comptime Mod: type, comptime host_only: b
         return .{
             .owns_state = has_state,
             .has_cache_state = has_cache,
-            .row_caps = pt.row_caps,
             .checkpoint_max = pt.checkpoint_max,
             .entry_checkpoint_max = pt.entry_checkpoint_max,
             .lean_points = pt.lean_points,
@@ -673,7 +672,7 @@ fn buildPrefix(comptime tag: meta.Tag, comptime Mod: type, comptime host_only: b
 
 fn buildDrafterHost(comptime tag: meta.Tag, comptime Mod: type) vtable.DrafterVTable {
     _ = tag;
-    const st = Mod.spec_traits;
+    const st = if (@hasDecl(Mod, "host_spec_traits")) Mod.host_spec_traits else Mod.spec_traits;
     return .{
         .has_head = Mod.SpecTypes.Head != void,
         .has_cache = Mod.SpecTypes.Cache != void,

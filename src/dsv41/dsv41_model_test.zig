@@ -125,21 +125,9 @@ const restoreState = dsv41_snapshot.restoreState;
 
 const testing = std.testing;
 
-pub fn fixtureDir() ![]const u8 {
-    const raw = std.c.getenv("DSV41_TINY") orelse return error.SkipZigTest;
-    return std.mem.span(raw);
-}
-
-pub fn loadFixture(dir: []const u8, name: []const u8) !model_weights.Weights {
-    const path = try std.fmt.allocPrintSentinel(testing.allocator, "{s}/{s}", .{ dir, name }, 0);
-    defer testing.allocator.free(path);
-    var w = model_weights.Weights.init(testing.allocator);
-    errdefer w.deinit();
-    const s = mlx.engine.stream();
-    defer _ = mlx.mlx_stream_free(s);
-    try model_weights.loadSafetensorsFile(testing.allocator, &w, path.ptr, s, true);
-    return w;
-}
+const fixture_io = @import("dsv41_fixture_io.zig");
+pub const fixtureDir = fixture_io.fixtureDir;
+pub const loadFixture = fixture_io.loadFixture;
 
 pub fn tinyModel(dir: []const u8, opts: Opts, s: S) !*Model {
     const io = std.Io.Threaded.global_single_threaded.io();
@@ -180,12 +168,7 @@ fn compareCos(label: []const u8, got: []const f32, want: []const f32, tol: f32, 
     }
 }
 
-pub fn tokens(sc: *Scope, fx: *model_weights.Weights) ![]u32 {
-    const ids = try sc_mod.hostI32(try sc.astype(fx.get("ids").?, .int32));
-    const out = try testing.allocator.alloc(u32, ids.len);
-    for (ids, out) |v, *o| o.* = @intCast(v);
-    return out;
-}
+pub const tokens = fixture_io.tokens;
 
 const TINY_S = 40;
 

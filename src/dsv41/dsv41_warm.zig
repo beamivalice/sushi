@@ -7,7 +7,7 @@
 const std = @import("std");
 const mlx = @import("../tensor.zig");
 const cfg_mod = @import("dsv41_config.zig");
-const dsv41_borrow = @import("dsv41_borrow.zig");
+const types = @import("dsv41_types.zig");
 const sc_mod = @import("dsv41_scope.zig");
 const kernels = @import("dsv41_kernels.zig");
 const exl3 = @import("sushi_trellis");
@@ -18,7 +18,6 @@ const mla_joined = @import("dsv41_mla_joined.zig");
 const dsv41_model = @import("dsv41_model.zig");
 const dsv41_forward = @import("dsv41_forward.zig");
 const dsv41_snapshot = @import("dsv41_snapshot.zig");
-const dsv41_plan = @import("dsv41_plan.zig");
 const loop_ops = @import("../tensor/loop_ops.zig");
 const core = @import("../tensor/core.zig");
 const plan_api = @import("../tensor/plan/plan_api.zig");
@@ -49,7 +48,7 @@ pub fn canDryWarm(m: *const Model) bool {
 }
 
 /// What a warm runs: everything, or `.mlx` (no-op on Cooler-only loads when the engine's pipelines came from a manifest).
-pub const WarmScope = enum { all, mlx };
+pub const WarmScope = types.WarmScope;
 
 pub fn warmKernelsFor(m: *Model, scope: WarmScope) !void {
     if (scope == .mlx) return;
@@ -154,7 +153,7 @@ fn runDryStage(m: *Model, stage: *plan_api.DryStage, ctx: anytype, comptime body
 /// unrelated stages never re-run across each other's `plan.choose` arms, leaving zero dry tensors on `m`.
 fn warmEngineDry(m: *Model, t1: u32) !void {
     if (m.plans) |p| try p.releaseAliasLease();
-    try dsv41_plan.ensureSpecFixed(m);
+    try types.upper.ensureSpecFixed(m);
     if (m.cfg.layers > 0) {
         const was = dsv41_model.ownBegin(m);
         defer dsv41_model.ownEnd(m, was);
@@ -293,7 +292,7 @@ fn warmEngineDry(m: *Model, t1: u32) !void {
                 try warmOwnRowsPlain(c.m, c.t1, true);
             }
         }.run);
-        if (try dsv41_plan.makeGroupPipelines(m, m.gpa)) return;
+        if (try types.upper.makeGroupPipelines(m, m.gpa)) return;
         try runDryStage(m, &stage, T1Ctx{ .m = m, .t1 = t1 }, struct {
             fn run(c: T1Ctx) !void {
                 try warmOwnRowsOffPlan(c.m, c.t1, true);
@@ -323,7 +322,7 @@ fn warmOwnRows(m: *Model, t1: u32) !void {
     }
     // A load whose plans hold its grouped DSpark ticks makes their pipelines from the plans' own probes, with no
     // forward.
-    if (try dsv41_plan.makeGroupPipelines(m, m.gpa)) return;
+    if (try types.upper.makeGroupPipelines(m, m.gpa)) return;
     try warmOwnRowsOffPlan(m, t1, false);
 }
 
@@ -361,7 +360,7 @@ fn warmOwnRowsPlain(m: *Model, t1: u32, dry: bool) !void {
             defer push.end();
             const armed = m.arm(.rows);
             defer armed.end();
-            dsv41_borrow.enterWarmGroupRows(ones[0..n], seqs[0..n], &m.cfg);
+            types.upper.enterWarmGroupRows(ones[0..n], seqs[0..n], &m.cfg);
             try warmRun(try dsv41_forward.extendRows(m, segs[0..n]));
         }
     }
@@ -400,7 +399,7 @@ fn warmOwnRowsOffPlan(m: *Model, t1: u32, dry: bool) !void {
     var drafts_buf: [store_mod.max_joined_slots]Draft = undefined;
     var warmed_k: [9]bool = @splat(false);
     var total_b: usize = 2;
-    while (total_b <= most) : (total_b = dsv41_plan.GroupTicks.nextCoveringTotal(total_b, most)) {
+    while (total_b <= most) : (total_b = types.nextCoveringTotal(total_b, most)) {
         const k: usize = @max(2, (total_b + block_max - 1) / @max(block_max, 1));
         if (k > req_cap) continue;
         if (k < warmed_k.len) warmed_k[k] = true;
@@ -416,7 +415,7 @@ fn warmOwnRowsOffPlan(m: *Model, t1: u32, dry: bool) !void {
         }
         const armed = m.arm(.rows);
         defer armed.end();
-        dsv41_borrow.enterWarmGroupRows(row_counts[0..k], seqs[0..k], &m.cfg);
+        types.upper.enterWarmGroupRows(row_counts[0..k], seqs[0..k], &m.cfg);
         try dsv41_forward.draftBatch(m, rptrs_buf[0..k], t1s_buf[0..k], widths_buf[0..k], .conf, drafts_buf[0..k]);
         for (drafts_buf[0..k]) |*d| d.deinit();
     }
@@ -430,7 +429,7 @@ fn warmOwnRowsOffPlan(m: *Model, t1: u32, dry: bool) !void {
         }
         const armed = m.arm(.rows);
         defer armed.end();
-        dsv41_borrow.enterWarmRows(seqs[0..k], &m.cfg);
+        types.upper.enterWarmRows(seqs[0..k], &m.cfg);
         try dsv41_forward.draftBatch(m, rptrs_buf[0..k], t1s_buf[0..k], widths_buf[0..k], .conf, drafts_buf[0..k]);
         for (drafts_buf[0..k]) |*d| d.deinit();
     }
@@ -446,7 +445,7 @@ fn warmOwnRowsOffPlan(m: *Model, t1: u32, dry: bool) !void {
         const v_seqs = [2]u64{ reqs[0].position() + 2, reqs[1].position() + 2 };
         const armed = m.arm(.rows);
         defer armed.end();
-        dsv41_borrow.enterWarmGroupRows(&v_rows, &v_seqs, &m.cfg);
+        types.upper.enterWarmGroupRows(&v_rows, &v_seqs, &m.cfg);
         try warmRun(try dsv41_forward.extendRows(m, &v_segs));
         try dsv41_forward.finishVerifyJoined(m, &rptrs, &.{ 0, 1 });
     }
@@ -457,7 +456,7 @@ fn warmOwnRowsOffPlan(m: *Model, t1: u32, dry: bool) !void {
         var v_ids_full: [cfg_mod.ring_slack]u32 = @splat(t1);
         var accepteds: [store_mod.max_joined_slots]usize = @splat(0);
         var total_rows: usize = req_cap + 1;
-        while (total_rows <= most) : (total_rows = dsv41_plan.GroupTicks.nextCoveringTotal(total_rows, most)) {
+        while (total_rows <= most) : (total_rows = types.nextCoveringTotal(total_rows, most)) {
             const k: usize = @max(2, (total_rows + v_max - 1) / v_max);
             if (k > req_cap) continue;
             for ([_]bool{ false, true }) |nax| {
@@ -481,7 +480,7 @@ fn warmOwnRowsOffPlan(m: *Model, t1: u32, dry: bool) !void {
                 defer push.end();
                 const armed = m.arm(.rows);
                 defer armed.end();
-                dsv41_borrow.enterWarmGroupRows(row_counts[0..k], seqs[0..k], &m.cfg);
+                types.upper.enterWarmGroupRows(row_counts[0..k], seqs[0..k], &m.cfg);
                 try warmRun(try dsv41_forward.extendRows(m, segs[0..k]));
                 try dsv41_forward.finishVerifyJoined(m, rptrs_buf[0..k], accepteds[0..k]);
                 opened = 0;
@@ -876,7 +875,7 @@ fn warmOwn(m: *Model, t1: u32, schedules: enum { both, queued }) !void {
             dsv41_model.resetState(m);
         }
         if (m.dspark != null) for (1..cfg_mod.ring_slack + 1) |w| try warmRound(m, t1, w);
-        if (m.lookup_spec and m.dspark == null) for (1..dsv41_plan.verifyMax(m) + 1) |w| try warmVerifyRound(m, t1, w);
+        if (m.lookup_spec and m.dspark == null) for (1..types.verifyMax(m) + 1) |w| try warmVerifyRound(m, t1, w);
         // A round whose rows fall on two sides of an attention split step launches them apart, on pipelines that carry
         // its row count: no context of the warm reaches a step, so the rounds are told to.
         if (m.dspark != null) {
@@ -887,7 +886,7 @@ fn warmOwn(m: *Model, t1: u32, schedules: enum { both, queued }) !void {
         if (m.lookup_spec and m.dspark == null) {
             m.attn_apart = true;
             defer m.attn_apart = false;
-            for (2..dsv41_plan.verifyMax(m) + 1) |w| try warmVerifyRound(m, t1, w);
+            for (2..types.verifyMax(m) + 1) |w| try warmVerifyRound(m, t1, w);
         }
     }
 }
@@ -947,7 +946,7 @@ pub fn warmOwnImages(m: *Model) !void {
 /// While the load's warm runs, the engine budget a request's forward of `rows` at the state's position has.
 pub fn warmBudget(m: *const Model, rows: usize) !void {
     const at = if (try dsv41_model.currentState(m)) |st| st.n else 0;
-    dsv41_borrow.enterWarm(rows, at + rows, &m.cfg);
+    types.upper.enterWarm(rows, at + rows, &m.cfg);
 }
 
 fn warmRun(logits: A) !void {

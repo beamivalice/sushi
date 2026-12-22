@@ -141,10 +141,10 @@ pub fn scopeKey(config: *const ModelConfig) [16]u8 {
 
 const testing = std.testing;
 const mlx = @import("../tensor.zig");
-const dsv41_model = @import("dsv41_model.zig");
-const dsv41_mla = @import("dsv41_mla.zig");
-const dsv41_warm = @import("dsv41_warm.zig");
-const dsv41_model_test = @import("dsv41_model_test.zig");
+const dsv41_model = @import("dsv41_forward_call.zig");
+const dsv41_mla = @import("dsv41_forward_call.zig");
+const dsv41_warm = @import("dsv41_forward_call.zig");
+const dsv41_model_test = @import("dsv41_fixture_io.zig");
 const Plan = shared.Plan;
 const forget = shared.forget;
 const rewriteLate = shared.rewriteLate;

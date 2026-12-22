@@ -9,9 +9,10 @@ const ssm_cache = @import("../ssm_cache.zig");
 const trunk_mod = @import("../trunk.zig");
 const model_mod = @import("../model.zig");
 const qwen4_common = @import("qwen4_common.zig");
-const qwen4_gdn = @import("qwen4_gdn.zig");
+const qwen4_fwd = @import("qwen4_forward_call.zig");
+const qwen4_gdn = qwen4_fwd;
 const qwen4_qsa_state = @import("qwen4_qsa_state.zig");
-const qwen4_qsa_select = @import("qwen4_qsa_select.zig");
+const qwen4_qsa_select = qwen4_fwd;
 const qwen4_state = @import("qwen4_state.zig");
 
 const KVCache = kv_cache.KVCache;

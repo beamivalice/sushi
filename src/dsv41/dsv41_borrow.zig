@@ -14,8 +14,8 @@ const cfg_mod = @import("dsv41_config.zig");
 const ModelConfig = @import("../model.zig").ModelConfig;
 const Config = cfg_mod.Config;
 const Mem = @import("../billing/refusal.zig").Mem;
-const dsv41_model = @import("dsv41_model.zig");
-const dsv41_forward = @import("dsv41_forward.zig");
+const dsv41_model = @import("dsv41_types.zig");
+const dsv41_forward = @import("dsv41_types.zig");
 
 /// The live headroom (`bills.headroomNow`), installed by the server. Unset (tests, `sushi kld`), nothing is ever released.
 pub var headroom_fn: ?*const fn (*const ModelConfig) Headroom = null;

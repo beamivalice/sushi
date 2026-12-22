@@ -1794,9 +1794,9 @@ test "dsv41_mla_joined: attnDecodeSpan matches per-segment attnDecode + concat b
         const device = @import("sushi_device");
         const simd_prof = device.withProfile(device.simdOnly());
         defer simd_prof.end();
-        const prev_smat = kernels.attn_smat_override;
-        kernels.attn_smat_override = true;
-        defer kernels.attn_smat_override = prev_smat;
+        const prev_smat = kernels.shared().attn_smat_override;
+        kernels.shared().attn_smat_override = true;
+        defer kernels.shared().attn_smat_override = prev_smat;
 
         try testing.expect(kernels.attnDecodeSmatFits(H, D, .bfloat16, .bfloat16, false, 0));
         try testing.expect(kernels.attnDecodeSmatFits(H, D, .bfloat16, .bfloat16, true, 16));

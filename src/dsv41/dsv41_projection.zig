@@ -25,7 +25,7 @@ pub const SharedState = struct {
     dir_cache: [2][8]DirEntry = @splat(@splat(.{})),
     dir_cache_next: [2]usize = .{ 0, 0 },
 };
-pub const spans_tls = shared_cell.SharedThreadLocalOwned(.dsv41, SharedState, "dsv41_projection_spans", .{});
+pub const spans_tls = shared_cell.SharedThreadLocalOwned(.dsv41_forward, SharedState, "dsv41_projection_spans", .{});
 pub inline fn shared() *SharedState {
     return spans_tls.get();
 }

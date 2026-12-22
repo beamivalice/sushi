@@ -22,10 +22,9 @@
 
 # Read-once environment caches (every unit reads the same immutable process environment)
 ~(_env$|_env_cached$|\.env_cache$|\.Env\.on$)
-dsv41.dsv41_mla.all_gather_logits_dtype_cache
-dsv41.dsv41_mla.attn_full_span_cache
-dsv41.dsv41_mla.sp_index_auto_cache
-dsv41.dsv41_moe.EngramDiag.env
+policy.smat_min_rows_cached
+policy.shared_smat_min_rows_cached
+qwen4.qwen4_common.standin_cached
 
 # Read-once immutable OS/hardware probe caches (identical value in every unit)
 status.cached_total_mem
@@ -40,19 +39,29 @@ sampler_draw.rej_par_kernels
 sampler_draw.configs
 sampler_draw.reject_configs
 sampler_draw.rej_par_cfgs
+fp8_block.kernels
+fp8_block.cfg_keys
+fp8_block.cfg_vals
+fp8_block.cfg_next
+mtp_dense_rows.kernels
+mtp_dense_rows.cfg_cache
+mtp_dense_rows.cfg_count
+mtp_qmv.kernel
+mtp_qmv.warmed_tile_keys
+mtp_qmv.warmed_tile_count
+mtp_qmv.f32_gemv_keys
+mtp_qmv.f32_gemv_next
+verify_qmm.vqmm_kernels
+verify_qmm.vqmm_msg_kernels
 dsv41.dsv41_qat.hc_split_eps
-
-# Read-once immutable metallib catalog readiness caches (identical across units)
-dsv41.dsv41_kernels.hc_pre_all_nax_cache
-dsv41.dsv41_kernels.hc_pre_nax_cache
-dsv41.dsv41_kernels.rope_tail_v4_cache
-dsv41.dsv41_moe.engram_abl_ready_cache
-dsv41.dsv41_moe.engram_pack_ready_cache
-dsv41.dsv41_moe.gate_nax_ready_cache
-dsv41.dsv41_projection.abl_proj_ready_cache
 
 # One-time log / warning latches and per-unit diagnostic counters
 ~(_logged$|logged_|\.logged$|_warned$|\.warned$|_once$|once_|\.Once$)
+mtp_qmv.engaged
+mtp_qmv.f32_gemv_engaged
+verify_qmm.vqmm_nax_engaged
+verify_qmm.vqmm_mixed_plain_engaged
+verify_qmm.mtp_coarse_nax_engaged
 
 # Monotonic PID-scoped temp-filename counters (unique per PID + atomic sequence; never compared across units)
 expert_stream.bias_auto.tmp_seq

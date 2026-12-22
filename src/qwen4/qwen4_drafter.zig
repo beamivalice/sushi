@@ -1,7 +1,7 @@
 //! Flash-Next's drafters: the in-checkpoint MTP head (`Head`, `Cache`) behind `arch/drafter.zig`.
 const qwen4_cost_profile = @import("qwen4_cost_profile.zig");
 const std = @import("std");
-const qwen4_mtp = @import("qwen4_mtp.zig");
+const qwen4_mtp = @import("qwen4_forward_call.zig");
 const qwen4_state = @import("qwen4_state.zig");
 const mlx = @import("../tensor.zig");
 const trunk_mod = @import("../trunk.zig");
@@ -25,8 +25,6 @@ pub fn headOf(xfm: *Trunk, mtp_enabled: bool, _: ?*anyopaque) ?Head {
     return if (mtp_enabled and qwen4_state.ofConst(xfm).mtp != null) xfm else null;
 }
 
-const qwen4_mtp_batch = @import("qwen4_mtp_batch.zig");
-
 pub fn forwardBatchedStep(
     _: Head,
     target: *Trunk,
@@ -41,7 +39,7 @@ pub fn forwardBatchedStep(
     if (caches.len > states.len) return error.MtpBatchTooWide;
     if (caches.len != rows.len or caches.len != outs.len) return error.MtpBatchLengthMismatch;
     for (caches, states[0..caches.len]) |c, *dst| dst.* = c.batchState();
-    return qwen4_mtp_batch.forwardStep(target, states[0..caches.len], rows, step_idx, to, want, outs);
+    return qwen4_mtp.mtpBatchForwardStep(target, states[0..caches.len], rows, step_idx, to, want, outs);
 }
 
 pub fn draftSelectBatched(_: Head, target: *Trunk, stacked_x: mlx.mlx_array, suppress_mask: ?mlx.mlx_array) !mlx.mlx_array {

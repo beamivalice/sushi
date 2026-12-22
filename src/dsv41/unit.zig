@@ -13,14 +13,6 @@ const chat_mod = @import("dsv41_chat.zig");
 const loop_catalog = &@import("dsv41_loop.zig").catalog_entries;
 
 const dsv41_cells = .{
-    @import("dsv41_model.zig").state_ids_cell,
-    @import("dsv41_model.zig").dry_skip_greedy_choose_tls,
-    @import("dsv41_projection.zig").spans_tls,
-    @import("dsv41_store.zig").state_cell,
-    @import("dsv41_mla.zig").state_cell,
-    @import("dsv41_moe.zig").state_cell,
-    @import("dsv41_weights.zig").state_cell,
-    @import("dsv41_kernels.zig").state_cell,
     @import("dsv41_plan.zig").state_cell,
 };
 

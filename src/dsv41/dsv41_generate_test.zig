@@ -655,7 +655,7 @@ fn wideChunkProof(dir: []const u8, plans: []const []const usize, cache_bytes: u6
         defer weights.deinit();
         var xfm = try Trunk.init(io, a, config, &weights);
         defer xfm.deinit();
-        const hook = dsv41_state.stqExpertsOf(&xfm).?;
+        const hook = @import("dsv41_stream.zig").StqStream.fromOpaque(dsv41_state.stqExpertsOf(&xfm).?);
         for (plans, 0..) |chunks, pi| {
             if (!streamed) {
                 try wants.append(a, try wideRun(a, &xfm, &prompt, chunks, 6));
@@ -2112,7 +2112,7 @@ test "dsv41 engine: an image warm and an image prompt whose routes read experts 
     try dsv41_warm.warmOwnImages(fx.model());
     var got = try imagePromptBytes(a, &fx, image.rows, &.{40}, 3);
     got.deinit(a);
-    try testing.expectEqual(@as(u64, 0), dsv41_state.stqExpertsOf(&fx.xfm).?.mlx_order_routes);
+    try testing.expectEqual(@as(u64, 0), @import("dsv41_stream.zig").StqStream.fromOpaque(dsv41_state.stqExpertsOf(&fx.xfm).?).mlx_order_routes);
     var said: [256]u8 = undefined;
     try testing.expectEqualStrings("", mlx.takeError(&said) orelse "");
 }

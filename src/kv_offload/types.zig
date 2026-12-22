@@ -8,6 +8,7 @@ const shared_cell = @import("../shared_cell.zig");
 /// `expert_io.slab_bytes`). A host-allocated `Pool` adds its backing on init and subtracts it on deinit; whoever
 /// allocates an external `MTLBuffer` for a pool adds and subtracts that buffer's length the same way.
 pub const slab_bytes_cell = shared_cell.SharedOwned(.shared_cells, std.atomic.Value(u64), "kv_offload_slab_bytes", .init(0));
+pub const next_live_instance_id_cell = shared_cell.SharedOwned(.shared_cells, std.atomic.Value(u64), "kv_offload_next_live_instance_id", .init(1));
 pub const slab_bytes = struct {
     pub inline fn load(order: std.builtin.AtomicOrder) u64 {
         return slab_bytes_cell.get().load(order);

@@ -324,9 +324,7 @@ pub fn gdnVerifyFoldFor(seq_len: c_int) bool {
 }
 
 /// Maximum speculative verify width for a Qwen4 config (`mtp.MAX_DEPTH + 1`).
-pub fn maxSpecVerifyRowsFor(_: *const @import("../model.zig").ModelConfig) usize {
-    return @intCast(@import("../mtp.zig").MAX_DEPTH + 1);
-}
+pub const maxSpecVerifyRowsFor = qwen4_state.maxSpecVerifyRowsFor;
 
 /// Exact number of recurrent states `spec_state_fixed` must hold per linear layer for speculative verify.
 /// On standard Qwen4 geometry (kernel=4, dk=dv=128, hv%hk==0, !kda_vector_gate), solo and joined

@@ -6,11 +6,10 @@
 //! and shared core utilities; never imports `dsv41_mla`, `dsv41_moe`, `dsv41_model`,
 //! `dsv41_forward`, `dsv41_snapshot`, `dsv41_warm`, or upper orchestration modules.
 const std = @import("std");
-const shared_cell = @import("../shared_cell.zig");
+const types = @import("dsv41_types.zig");
 const mlx = @import("../tensor.zig");
 const log = @import("../log.zig");
 const cfg_mod = @import("dsv41_config.zig");
-const mlx_pages = @import("../tensor_pages.zig");
 const sc_mod = @import("dsv41_scope.zig");
 const qat_mod = @import("dsv41_qat.zig");
 const kernels = @import("dsv41_kernels.zig");
@@ -24,10 +23,8 @@ const model_weights = @import("../model_weights.zig");
 const exl3 = @import("sushi_trellis");
 const expert_usage = @import("../expert_usage.zig");
 const store_mod = @import("dsv41_store.zig");
-const loop_mod = @import("dsv41_loop.zig");
 const loop_ops = @import("../tensor/loop_ops.zig");
 const plan_api = @import("../tensor/plan/plan_api.zig");
-const tp = @import("../tp.zig");
 
 const A = sc_mod.A;
 const S = sc_mod.S;
@@ -35,7 +32,6 @@ const Scope = sc_mod.Scope;
 const none = sc_mod.none;
 const dim = sc_mod.dim;
 const ci = sc_mod.ci;
-const evalAll = sc_mod.evalAll;
 const Config = cfg_mod.Config;
 const Rows = store_mod.Rows;
 const LState = store_mod.LState;
@@ -43,189 +39,39 @@ const State = store_mod.State;
 
 /// Rows one attention span handles: the compressed rows each query gathers are its largest
 /// transient (`[span, index_topk, head_dim]` in f32).
-pub const SPAN: usize = cfg_mod.attn_span;
+pub const SPAN = types.SPAN;
 
 /// Rows up to which the per-row kernels (router GEMV, hyper-connection stage, Engram gate) serve; a wider chunk
 /// is throughput-bound and keeps the matmul chains.
-pub const NARROW_ROWS: usize = @intCast(cfg_mod.narrow_rows);
+pub const NARROW_ROWS = types.NARROW_ROWS;
 
 /// Maximum total rows in a joined decode/verify pass (`NAX_WIDE_JOINED_MAX`, 192 on M5 NAX).
-pub const JOINED_NARROW_ROWS: usize = @intCast(exl3.policy.NAX_WIDE_JOINED_MAX);
+pub const JOINED_NARROW_ROWS = types.JOINED_NARROW_ROWS;
 
 /// Tests: MLX's quantized matmul rounds its f32 inputs (about 5e-4 relative), so the tight f32 bar
 /// dequantizes the weights and runs a plain matmul instead.
-pub const SharedState = struct {
-    exact_matmul: bool = false,
-    width_probe: ?*Trace = null,
-    async_evals: u64 = 0,
-    read_diag: bool = false,
-    read_n: [read_sites]u64 = @splat(0),
-    read_ns: [read_sites]u64 = @splat(0),
-    read_forwards: u64 = 0,
-    read_total: [read_sites]u64 = @splat(0),
-    settle_site: ReadSite = .settle,
-    index_arrays_built: std.atomic.Value(usize) = .init(0),
-};
-pub const state_cell = shared_cell.SharedOwned(.dsv41, SharedState, "dsv41_weights_state", .{});
-pub inline fn shared() *SharedState {
-    return state_cell.get();
-}
+pub const SharedState = types.WeightsSharedState;
+pub const state_cell = types.weights_state_cell;
+pub const shared = types.weightsShared;
 
-pub fn dequant(sc: *Scope, w: A, s: A, bits: c_int, mode: [*:0]const u8, dt: mlx.mlx_dtype) !A {
-    var o = mlx.mlx_array_new();
-    return sc.res(mlx.mlx_dequantize(&o, w, s, none, mlx.mlx_optional_int.some(32), mlx.mlx_optional_int.some(bits), mode, none, .{ .value = dt, .has_value = true }, sc.s), &o);
-}
+pub const dequant = types.dequant;
 
 /// One linear: a dense `[out, in]` weight, or the release's fp8 as MLX `mxfp8`: e4m3 codes four to a
 /// u32 and one e8m0 scale per 32 columns of every row (the release's 32x32 block scale repeated down
 /// its rows).
-pub const Lin = struct {
-    w: A,
-    s: A = none,
-    /// A trellis bank (`trunk_quant`); `w` and `s` are then unused.
-    stq: ?Stq = null,
-
-    pub fn outDim(self: *const Lin) usize {
-        return if (self.stq) |q| q.outDim() else dim(self.w, 0);
-    }
-
-    pub fn apply(self: *const Lin, sc: *Scope, x: A) !A {
-        if (self.stq) |q| return q.apply(sc, x);
-        if (self.s.ctx == null) return sc.matmul(x, try sc.t2(self.w));
-        if (shared().exact_matmul) return sc.matmul(x, try sc.t2(try dequant(sc, self.w, self.s, 8, "mxfp8", mlx.mlx_array_dtype(x))));
-        if (sc.prefill_int8 and !shared().exact_matmul and !@import("../fp8_block.zig").shared().reference_route) {
-            if (try @import("../fp8_int8_nax.zig").matmulMxfp8(sc.s, x, self.w, self.s)) |out| return sc.keep(out);
-        }
-        var o = mlx.mlx_array_new();
-        return sc.res(mlx.mlx_quantized_matmul(&o, x, self.w, self.s, none, true, mlx.mlx_optional_int.some(32), mlx.mlx_optional_int.some(8), "mxfp8", sc.s), &o);
-    }
-
-    /// Projects `x` returning `.float32`: for STQ keeps `bf16` inputs directly (bit-exact with `astype(f32)` +
-    /// `apply`, zero `astype` dispatch); for dense/mxfp8 casts `x` to `.float32` so non-STQ parity is untouched.
-    pub fn applyF32Out(self: *const Lin, sc: *Scope, x: A) !A {
-        if (self.stq) |q| return q.applyF32Out(sc, x);
-        return self.apply(sc, try sc.astype(x, .float32));
-    }
-
-    pub fn applyShared(sc: *Scope, x: A, lins: []const *const Lin, outs: []A) !bool {
-        if (!sc.prefill_int8 or shared().exact_matmul or @import("../fp8_block.zig").shared().reference_route) return false;
-        if (lins.len < 2 or lins.len > 3 or outs.len < lins.len) return false;
-        var ws: [3]A = undefined;
-        var scs: [3]A = undefined;
-        for (lins, 0..) |l, i| {
-            if (l.stq != null or l.s.ctx == null) return false;
-            ws[i] = l.w;
-            scs[i] = l.s;
-        }
-        var raw: [3]A = .{ none, none, none };
-        if (!(try @import("../fp8_int8_nax.zig").matmulMxfp8Multi(sc.s, x, ws[0..lins.len], scs[0..lins.len], &raw))) {
-            return false;
-        }
-        for (raw[0..lins.len], 0..) |r, i| {
-            outs[i] = sc.keep(r) catch |e| {
-                for (raw[i + 1 .. lins.len]) |rest| if (rest.ctx != null) {
-                    _ = mlx.mlx_array_free(rest);
-                };
-                return e;
-            };
-        }
-        return true;
-    }
-};
+pub const Lin = types.Lin;
 
 /// A trunk weight as a trellis bank: `p.trellis` `[G, in/16, out/16, n]`, G > 1 only for the grouped `wo_a`.
-pub const Stq = struct {
-    p: exl3.Proj,
-    dec: exl3.format.Decode,
-    /// A one-bank weight's non-exact launches (a plain decode's), read once at load.
-    geo: ?*const exl3.linear.Geo = null,
-
-    pub fn outDim(self: Stq) usize {
-        if (self.p.columns) |tiles| return @as(usize, @intCast(tiles.ot)) * 16;
-        return dim(self.p.trellis, 2) * 16;
-    }
-
-    /// `x` `[..., in]` through the one-bank projection, in x's dtype.
-    pub fn apply(self: Stq, sc: *Scope, x: A) !A {
-        const sh = mlx.getShape(x);
-        const in = sh[sh.len - 1];
-        const dt = mlx.mlx_array_dtype(x);
-        const rows: c_int = @intCast(@divExact(mlx.mlx_array_size(x), @as(usize, @intCast(in))));
-        const x2 = if (sh.len == 2) x else try sc.reshape(x, &.{ rows, in });
-        // The geo pins bf16 launches.
-        const bound = if (self.geo != null and dt == .bfloat16) try exl3.linear.linearGeo(sc.s, x2, rows, self.p, self.geo.?, self.dec, .{ .rows = sc.rows }) else null;
-        const y = try sc.keep(bound orelse try exl3.linear.linearWith(sc.s, x2, self.p, self.dec, .{ .rows = sc.rows, .decoded_billed = true, .decoded_max_weights = 1 << 26 }));
-        if (sh.len == 2 and mlx.mlx_array_dtype(y) == dt) return y;
-        var shape: [8]c_int = undefined;
-        @memcpy(shape[0..sh.len], sh);
-        shape[sh.len - 1] = @intCast(self.outDim());
-        return sc.astype(try sc.reshape(y, shape[0..sh.len]), dt);
-    }
-
-    /// `x` `[..., in]` through the one-bank projection, returning exact unrounded `.float32` without casting
-    /// `bf16` inputs first (keeps `Geo` + single-dispatch counted launches on STQ).
-    pub fn applyF32Out(self: Stq, sc: *Scope, x: A) !A {
-        const sh = mlx.getShape(x);
-        const in = sh[sh.len - 1];
-        const dt = mlx.mlx_array_dtype(x);
-        const rows: c_int = @intCast(@divExact(mlx.mlx_array_size(x), @as(usize, @intCast(in))));
-        const x2 = if (sh.len == 2) x else try sc.reshape(x, &.{ rows, in });
-        var rmode = sc.rows;
-        rmode.out_f32 = true;
-        const bound = if (self.geo != null and dt == .bfloat16) try exl3.linear.linearGeo(sc.s, x2, rows, self.p, self.geo.?, self.dec, .{ .rows = rmode }) else null;
-        const y = try sc.keep(bound orelse try exl3.linear.linearWith(sc.s, x2, self.p, self.dec, .{ .rows = rmode, .decoded_billed = true, .decoded_max_weights = 1 << 26 }));
-        if (sh.len == 2 and mlx.mlx_array_dtype(y) == .float32) return y;
-        var shape: [8]c_int = undefined;
-        @memcpy(shape[0..sh.len], sh);
-        shape[sh.len - 1] = @intCast(self.outDim());
-        const yr = try sc.reshape(y, shape[0..sh.len]);
-        return if (mlx.mlx_array_dtype(yr) == .float32) yr else sc.astype(yr, .float32);
-    }
-
-    /// `x` `[G, rows, in]`, bank g serving `x[g]`.
-    pub fn applyGrouped(self: Stq, sc: *Scope, x: A) !A {
-        const dt = mlx.mlx_array_dtype(x);
-        const y = try sc.keep(try exl3.linear.linearGroupedWith(sc.s, x, self.p, self.dec, .{ .rows = sc.rows, .decoded_billed = true, .decoded_max_weights = 1 << 26 }));
-        return if (mlx.mlx_array_dtype(y) == dt) y else sc.astype(y, dt);
-    }
-
-    /// `x` `[G, rows, in]`, bank g serving `x[g]`, returning exact unrounded `.float32` without casting `bf16` inputs.
-    pub fn applyGroupedF32Out(self: Stq, sc: *Scope, x: A) !A {
-        var rmode = sc.rows;
-        rmode.out_f32 = true;
-        const y = try sc.keep(try exl3.linear.linearGroupedWith(sc.s, x, self.p, self.dec, .{ .rows = rmode, .decoded_billed = true, .decoded_max_weights = 1 << 26 }));
-        return if (mlx.mlx_array_dtype(y) == .float32) y else sc.astype(y, .float32);
-    }
-};
+pub const Stq = types.Stq;
 
 /// The embedding as MLX's affine triple, resident on the GPU, gathered by row and dequantized. `ids_a` may be lazy: the
 /// gather runs on the GPU behind whatever computes it.
-pub const Embed = struct {
-    w: A,
-    scales: A = none,
-    biases: A = none,
-    bits: c_int = 0,
-    group: c_int = 0,
-
-    pub fn rows(self: *const Embed, sc: *Scope, ids_a: A, dt: mlx.mlx_dtype) !A {
-        if (self.scales.ctx == null) return sc.take(self.w, ids_a, 0);
-        return self.dequantRows(sc, try sc.take(self.w, ids_a, 0), try sc.take(self.scales, ids_a, 0), try sc.take(self.biases, ids_a, 0), dt);
-    }
-
-    pub fn dequantRows(self: *const Embed, sc: *Scope, wt: A, scales: A, biases: A, dt: mlx.mlx_dtype) !A {
-        var o = mlx.mlx_array_new();
-        return sc.res(mlx.mlx_dequantize(&o, wt, scales, biases, mlx.mlx_optional_int.some(self.group), mlx.mlx_optional_int.some(self.bits), "affine", none, .{ .value = dt, .has_value = true }, sc.s), &o);
-    }
-
-    pub fn vocab(self: *const Embed) usize {
-        return dim(self.w, 0);
-    }
-};
+pub const Embed = types.Embed;
 
 /// Routed experts of one projection stacked `[E, out, in]`, as MLX `mxfp4` (e2m1 codes eight to a u32,
 /// one e8m0 per 32 columns).
-pub const Bank = kernels.Quant;
-pub const BankSet = kernels.Experts;
+pub const Bank = types.Bank;
+pub const BankSet = types.BankSet;
 
 pub fn gatherQmm(sc: *Scope, x: A, b: Bank, idx: A) !A {
     var o = mlx.mlx_array_new();
@@ -239,29 +85,13 @@ pub fn gatherQmm(sc: *Scope, x: A, b: Bank, idx: A) !A {
 }
 
 /// Internal tap kind tag carried downward from `dsv41_model.TapKind` without upward imports.
-pub const TapId = enum(u8) {
-    attn_in,
-    q_lora,
-    index_latent,
-    wo_a_in,
-    wo_b_in,
-    ffn_in,
-    shared_act,
-    engram_in,
-    head_in,
-    dspark_in,
-};
+pub const TapId = types.TapId;
 
 /// Type-erased tap sink bridging `dsv41_model.Tap` down into leaf modules cleanly.
-pub const TapSink = struct {
-    ctx: *anyopaque,
-    input: *const fn (ctx: *anyopaque, layer: usize, kind: TapId, x: A) anyerror!void,
-    routes: *const fn (ctx: *anyopaque, layer: usize, idx: A, wts: A) anyerror!void,
-    expert_act: *const fn (ctx: *anyopaque, layer: usize, act: A, ids: A) anyerror!void,
-};
+pub const TapSink = types.TapSink;
 
 /// The layer `li` and the global expert ids of the picks, for a tap to attribute each row's down-projection input.
-pub const ActTap = struct { tap: TapSink, li: usize, ids: A };
+pub const ActTap = types.ActTap;
 
 /// `x` through the routed experts `idx` (`[L, k]`, ids of `banks`' leading axis) weighted by `wts`
 /// (`[L, k]` f32): the clamped SwiGLU of each, summed over the k in f32.
@@ -294,56 +124,17 @@ pub fn clampedSwiglu(sc: *Scope, gate: A, up: A, limit: f32) !A {
 }
 
 /// The stream `x` `[L, hc, dim]` that a routed sum is expanded into: `hcExpand(x, sum, post, comb)`.
-pub const Expand = struct { x: A, post: A, comb: A };
+pub const Expand = types.Expand;
 
 /// Everything `SharedOp` and `stqRouted*` need to execute a layer's shared expert and optional stream expand.
-pub const SharedLayer = struct {
-    ly: *const Layer,
-    li: usize,
-    act: mlx.mlx_dtype,
-    fused: bool,
-    swiglu_limit: f32,
-    tap: ?TapSink = null,
-    expand: ?Expand = null,
-};
+pub const SharedLayer = types.SharedLayer;
 
 /// Precomputed shared expert output paired with the stream expand to fold into the routed finish reduce.
-pub const SharedExpanded = struct {
-    y: A,
-    expand: Expand,
-};
+pub const SharedExpanded = types.SharedExpanded;
 
 /// The shared expert's `[L, dim]` output, or the layer to run it from: at decode width the routed chain takes the
 /// expert into its own launches, so it is built only where that chain does not apply.
-pub const SharedOp = union(enum) {
-    array: A,
-    array_expand: SharedExpanded,
-    layer: SharedLayer,
-
-    pub fn value(self: SharedOp, sc: *Scope, x: A) !A {
-        return switch (self) {
-            .array => |a| a,
-            .array_expand => |ae| ae.y,
-            .layer => |l| sharedExpert(sc, l, x),
-        };
-    }
-
-    pub fn precomputed(self: SharedOp) ?A {
-        return switch (self) {
-            .array => |a| a,
-            .array_expand => |ae| ae.y,
-            .layer => null,
-        };
-    }
-
-    pub fn expandOf(self: SharedOp) ?Expand {
-        return switch (self) {
-            .array => null,
-            .array_expand => |ae| ae.expand,
-            .layer => |l| l.expand,
-        };
-    }
-};
+pub const SharedOp = types.SharedOp;
 
 pub fn sharedBank(ly: *const Layer) ?exl3.rate_groups.SharedExpert {
     if (sharedLora(ly)) return null;
@@ -466,6 +257,14 @@ fn applyLoraToBase(sc: *Scope, base: A, x: A, pair: ?LoraPair, dt: mlx.mlx_dtype
     return sc.keep(try loop_ops.loraAddInto(sc.s, base, x, lp));
 }
 
+pub fn sharedOpValue(op: types.SharedOp, sc: *Scope, x: A) !A {
+    return switch (op) {
+        .array => |a| a,
+        .array_expand => |ae| ae.y,
+        .layer => |sl| sharedExpert(sc, sl, x),
+    };
+}
+
 pub fn sharedExpert(sc: *Scope, sl: SharedLayer, h: A) !A {
     const ly = sl.ly;
     const ll: ?*const LayerLora = if (sharedLora(ly)) ly.lora.? else null;
@@ -575,235 +374,40 @@ pub fn sharedExpert(sc: *Scope, sl: SharedLayer, h: A) !A {
 }
 
 /// Where a layer's routed experts come from: stacked banks in memory, or the expert stream.
-pub const Experts = union(enum) {
-    resident: []BankSet,
-    hook: Hook,
+pub const Experts = types.Experts;
 
-    pub const Hook = struct {
-        ctx: *anyopaque,
-        resident_views: ?ResidentViews = null,
-        /// The routed sum (f32 `[L, dim]`) of normed `x` over router picks `idx` (`[L, k]`) weighted `wts`, plus `shared`
-        /// (the shared expert's `[L, dim]`) added in f32 when given. `logits` are the router's (`Routes.logits`).
-        /// `local` (none when the router made none): the picks' slots in a resident layer's bank, which `slot_map` gave it.
-        apply: *const fn (ctx: *anyopaque, sc: *Scope, layer: usize, x: A, idx: A, wts: A, logits: A, local: A, shared: ?SharedOp) anyerror!A,
-        /// Layer `layer`'s map from expert id to bank slot (none where it has none), so the router can give the slots with
-        /// the picks: the cache map of a `queued` layer, else the map of a layer whose experts are all resident.
-        slot_map: ?*const fn (ctx: *anyopaque, layer: usize, queued: bool) A = null,
-        /// The layer's picks `idx` (`[L, k]`) made readable as banks, with the ids as slots of those banks. The banks
-        /// stay valid until `release`, which the caller calls once everything reading them is evaluated.
-        lease: *const fn (ctx: *anyopaque, sc: *Scope, layer: usize, idx: A) anyerror!Lease,
-        release: *const fn (ctx: *anyopaque) void,
-        /// Profiling: the stream's cumulative host time (SSD reads and cache copies), in ns.
-        host_ns: ?*const fn (ctx: *anyopaque) u64 = null,
-        /// Experts layer `layer` is expected to pick, read into its pool before its chain is queued: for each of `rows` rows,
-        /// `n` ranked candidates with the predicted pick score of each, of which the first `m` the pool lacks are read.
-        prefetch: ?*const fn (ctx: *anyopaque, layer: usize, cand: []const u16, score: []const f32, rows: usize, n: usize, m: usize) void = null,
-        /// Visit-indexed variant of `prefetch` used under `--loop` when a visit schedule is active.
-        prefetch_visit: ?*const fn (ctx: *anyopaque, visit: usize, cand: []const u16, score: []const f32, rows: usize, n: usize, m: usize) void = null,
-        /// Whether `prefetch` would keep a prediction for `layer`; where not, none is computed.
-        can_prefetch: ?*const fn (ctx: *anyopaque, layer: usize) bool = null,
-        /// Decode widths: the routed chain queued before the host knows the picks, checked one layer late.
-        spec: ?Spec = null,
-        /// Whether every layer routes through its resident slots right now, so no route writes a slab from the host.
-        /// Null: the hook may stream (`streamsExperts`).
-        all_resident: ?*const fn (ctx: *anyopaque) bool = null,
-        /// Whether layer `layer`'s experts are all resident on GPU (skipping CPU `idswait` and host routing).
-        /// Null: defaults to `slot_map(ctx, layer, false) != null` or `all_resident(ctx)`.
-        layer_resident: ?*const fn (ctx: *anyopaque, layer: usize) bool = null,
-        /// The layer's pick-score penalty (`--expert-cache-bias`), f32 `[experts]`, added to the router's bias at decode
-        /// widths. Null leaves the pick exact.
-        penalty: ?*const fn (ctx: *anyopaque, layer: usize) anyerror!?A = null,
-        /// Cooler host-ring cache penalty (`[experts]` f32 written into caller's host slice); false when inactive.
-        penalty_host: ?*const fn (ctx: *anyopaque, layer: usize, out: []f32) anyerror!bool = null,
-        /// Pure predicate: whether `penalty_host` will apply a penalty on `layer` (checked in dry recordings too).
-        has_penalty: ?*const fn (ctx: *anyopaque, layer: usize) bool = null,
-        /// Pure predicate: whether expert cache residency is tight (<50% resident), gating NAX 1-row prefetch.
-        tight_residency: ?*const fn (ctx: *anyopaque) bool = null,
-        /// Host copy of the layer's `--expert-cache-bias` penalty (`[experts]`) for prefetch ranking; false when off or busy.
-        prefetch_penalty: ?*const fn (ctx: *anyopaque, layer: usize, out: []f32) bool = null,
-        /// Fixes GPU cache maps in place at load before dry plan recording.
-        fix_spec: ?*const fn (ctx: *anyopaque) anyerror!void = null,
-        /// `--expert-cache-bias auto` sampler: router scores of a decode-width text forward
-        /// (`rows * experts` f32, host-read by the caller). Null where auto calibration is off.
-        gap_sample: ?*const fn (ctx: *anyopaque, layer: usize, values: []const f32, experts: usize) void = null,
-        /// Whether `gap_sample` wants scores for `layer` on this step (false once full or calibrated).
-        gap_sample_active: ?*const fn (ctx: *anyopaque, layer: usize) bool = null,
-    };
-
-    pub const ResidentViews = struct {
-        /// The immutable TP1 bank, also while another mode is active.
-        full_bank: *const fn (*anyopaque, usize) anyerror!*const exl3.Ragged,
-        pin: ?*const fn (*anyopaque) void = null,
-        warm: *const fn (*anyopaque, *const anyopaque) anyerror!void,
-        /// Borrows one descriptor per layer until the next bind. Null selects TP1.
-        bind: *const fn (*anyopaque, ?[]const exl3.Ragged) anyerror!void,
-    };
-
-    pub const Spec = struct {
-        /// Whether layer `layer` can queue its chain from the stream's cache map.
-        can: *const fn (ctx: *anyopaque, layer: usize) bool,
-        /// The routed sum plus `shared` (as `Hook.apply`) over the slots the map holds for the picks `idx`, with no host
-        /// read; `map` is the host copy of that map, kept until the layer is settled.
-        /// `ride` is submitted with the picks, in the same command buffer; null leaves the picks to the layer's own submit.
-        queue: *const fn (ctx: *anyopaque, sc: *Scope, layer: usize, x: A, idx: A, local: A, wts: A, shared: SharedOp, ride: ?[]const A) anyerror!Queued,
-        /// The host's side of a queued layer: null when every pick sat in the slot the GPU read, else the exact sum.
-        /// `kept` holds the queued chain's planes, which a settle may reuse for the picks that held.
-        settle: *const fn (ctx: *anyopaque, sc: *Scope, layer: usize, x: A, idx: A, wts: A, shared: SharedOp, map: []const i32, kept: exl3.rate_groups.Kept) anyerror!?A,
-    };
-
-    pub const Queued = struct {
-        out: A,
-        /// The picks as int32: the settle reads this array, never a node built after the layer.
-        idx: A,
-        map: []const i32,
-        /// The chain's down planes where it kept them; the caller frees them.
-        kept: exl3.rate_groups.Kept = .{},
-    };
-
-    pub const Lease = struct { banks: BankSet, local: A };
-};
-
-pub const Hc = struct {
-    fn_w: A, // f32 [mix, hc * dim]
-    scale: A, // f32 [3]
-    base: A, // f32 [mix]
-};
+pub const Hc = types.Hc;
 
 /// `shared`: wkv and wgate stacked into one bank (a pooling compressor's two f32 projections of the same rows).
-pub const CompW = struct { wkv: Lin, wgate: ?Lin, norm: A, shared: ?exl3.linear.Shared = null };
-pub const IdxW = struct { wq_b: Lin, weights_proj: Lin, wk: ?Lin, k_norm: A };
+pub const CompW = types.CompW;
+pub const IdxW = types.IdxW;
 
-pub const Layer = struct {
-    attn_norm: A,
-    ffn_norm: A,
-    q_norm: A,
-    kv_norm: A,
-    hc_attn: Hc,
-    hc_ffn: Hc,
-    wq_a: Lin,
-    wq_b: Lin,
-    wkv: Lin,
-    /// Grouped output projection as `[o_groups, o_lora, in]` views.
-    wo_a: Lin,
-    wo_b: Lin,
-    sink: A, // f32 [1, heads, 1]
-    ratio: u8,
-    comp: ?CompW,
-    idx: ?IdxW,
-    gate_w: A, // [E, dim] as stored; the kernels widen it
-    gate_bias: A, // f32 [1, E]
-    /// The bias an image span's rows pick experts by (`noaux_tc_for_vl`); none on a pack without a tower.
-    gate_bias_vl: A = none,
-    gate_bias_non_bos: A = none,
-    gate_bias_vl_non_bos: A = none,
-    shared: [3]Lin, // w1 (gate), w3 (up), w2 (down)
-    /// The trellis shared bank's lane shapes, read once at load.
-    shared_lane: ?exl3.rate_groups.SharedLane = null,
-    /// `--loop`: `shared[0]` (gate) and `shared[1]` (up) stacked non-destructively into one STQ bank for adapted
-    /// passes; `shared[0]`/`shared[1]` keep their original row-contiguous banks for Pass 0 stock `sharedBank`.
-    shared_gu: ?exl3.linear.Shared = null,
-    top_k: usize,
-    /// wq_a and wkv (and a ratio-1 compressor's wkv) stacked into one bank: they all project the attention input.
-    in_shared: ?exl3.linear.Shared = null,
-    /// `--loop`: the adapter this layer runs in the current pass (`runLayers` sets it); null runs the stock layer.
-    lora: ?*const LayerLora = null,
-    /// `--loop`: true while calibrated LDLQ folded trunk projections are swapped into this layer.
-    folded_active: bool = false,
-};
+pub const Layer = types.Layer;
 
 /// Snapshot of a layer's 8 adapted trunk linears plus its stock `in_shared` and `shared_lane` chains.
 /// Swapped into `Layer` on adapted passes (`q >= 1` core / `coda`) when `folded_trunk.safetensors` is active.
-pub const TrunkSlice = struct {
-    wq_a: Lin,
-    wq_b: Lin,
-    wkv: Lin,
-    wo_a: Lin,
-    wo_b: Lin,
-    shared: [3]Lin,
-    shared_lane: ?exl3.rate_groups.SharedLane = null,
-    in_shared: ?exl3.linear.Shared = null,
-
-    pub fn capture(ly: *const Layer) TrunkSlice {
-        return .{
-            .wq_a = ly.wq_a,
-            .wq_b = ly.wq_b,
-            .wkv = ly.wkv,
-            .wo_a = ly.wo_a,
-            .wo_b = ly.wo_b,
-            .shared = ly.shared,
-            .shared_lane = ly.shared_lane,
-            .in_shared = ly.in_shared,
-        };
-    }
-
-    pub fn applyTo(self: *const TrunkSlice, ly: *Layer) void {
-        ly.wq_a = self.wq_a;
-        ly.wq_b = self.wq_b;
-        ly.wkv = self.wkv;
-        ly.wo_a = self.wo_a;
-        ly.wo_b = self.wo_b;
-        ly.shared = self.shared;
-        ly.shared_lane = self.shared_lane;
-        ly.in_shared = self.in_shared;
-    }
-};
+pub const TrunkSlice = types.TrunkSlice;
 
 /// Paired stock + folded `TrunkSlice` for one adapted layer, allowing zero-allocation pass swaps.
-pub const FoldedSlot = struct {
-    stock: TrunkSlice,
-    folded: TrunkSlice,
-};
+pub const FoldedSlot = types.FoldedSlot;
 
-pub const LoraPair = loop_ops.LoraPair;
+pub const LoraPair = types.LoraPair;
 
 /// Pre-stacked shared-input LoRA down-projection `[r0 + r1, dim]` (`wq_a`+`wkv` or `shexp_w1`+`shexp_w3`).
-pub const StackedDown = struct {
-    a_t: A,
-    r0: usize,
-    r1: usize,
-};
+pub const StackedDown = types.StackedDown;
 
 /// One layer's Cooler-native LoRA adapters in one role of the loop (core passes >= 1, or coda).
 /// Null where a site is not adapted or its B is all zero, keeping the stock path bit-identical.
-pub const LayerLora = struct {
-    q: ?LoraPair = null,
-    kv: ?LoraPair = null,
-    qb: ?LoraPair = null,
-    oa: ?LoraPair = null,
-    o: ?LoraPair = null,
-    sh: [3]?LoraPair = .{ null, null, null },
-    attn_in_stack: ?StackedDown = null,
-    ffn_in_stack: ?StackedDown = null,
-
-    pub fn attnIn(self: *const LayerLora) bool {
-        return self.q != null or self.kv != null;
-    }
-    pub fn out(self: *const LayerLora) bool {
-        return self.oa != null or self.o != null;
-    }
-    pub fn shared(self: *const LayerLora) bool {
-        return self.sh[0] != null or self.sh[1] != null or self.sh[2] != null;
-    }
-};
+pub const LayerLora = types.LayerLora;
 
 /// Pre-prepared Cooler workspace entry buffers for one pass slot (`gs` pre-baked as `tanh(gs)` in f32).
-pub const EntryW = struct {
-    bufs: loop_ops.EntryBuffers,
-    zero: bool,
-};
+pub const EntryW = types.EntryW;
 
-pub fn toOpsRound(r: loop_mod.Round) loop_ops.Round {
-    return switch (r) {
-        .trainer => .trainer,
-        .sushi => .sushi,
-    };
-}
+pub const toOpsRound = types.toOpsRound;
 
 /// Whether layer `ly` runs an adapted shared expert this pass: fused chains that fold the shared expert into
 /// routed launches have no insertion point for its deltas, so it runs unfused.
-pub fn sharedLora(ly: *const Layer) bool {
-    return if (ly.lora) |ll| ll.shared() else false;
-}
+pub const sharedLora = types.sharedLora;
 
 /// `lin` over `x` with its fused Cooler LoRA delta (`loraAddInto`, 0-B in-place when sole-owned & same dtype).
 pub fn linLora(sc: *Scope, lin: *const Lin, x: A, pair: ?LoraPair) !A {
@@ -835,82 +439,21 @@ pub fn loraSite(sc: *Scope, lin: *const Lin, x: A, stock: A, pair: ?LoraPair) !A
     return sc.keep(try loop_ops.loraAdd(sc.s, stock, x, lp));
 }
 
-pub const EngramLayer = struct {
-    layer: usize,
-    wkv: Lin,
-    qk: A, // f32 [hc, dim]: q_weight * k_weight
-    table: engram.Table,
-};
+pub const EngramLayer = types.EngramLayer;
 
 /// The DSpark drafter around its stages (`Model.layers[cfg.layers..]`): the projection of the target layers' main
 /// stream, the last stage's norm, the Markov head and the confidence head.
-pub const DsparkW = struct {
-    main_proj: Lin,
-    main_norm: A,
-    norm: A,
-    /// `[vocab, rank]`, the previous token's embedding.
-    markov_embed: A,
-    /// `[vocab, rank]` as stored: the embedding's bigram bias over the vocabulary.
-    markov_head: A,
-    /// f32 `[1, dim + rank]`: the confidence logit over `[collapsed stream, markov embedding]`.
-    conf: A,
-    /// Each stage's routed experts, stacked (FP4), or as trellis banks (`expert_quant`; `banks` then empty).
-    banks: []BankSet,
-    stq: []exl3.Ragged = &.{},
-};
+pub const DsparkW = types.DsparkW;
 
 /// Rotary tables as inverse frequencies `[rope_dim / 2]` f32.
-pub const Rope = struct { freqs: A };
+pub const Rope = types.Rope;
 
-pub const Opts = struct {
-    /// bfloat16 serves; float32 is the tests' tight bar.
-    act: mlx.mlx_dtype = .bfloat16,
-    /// The activation round trips off (plain math, the reference's `DISABLE_FAKE_QUANT`).
-    qat: bool = true,
-    experts: bool = true,
-    /// Load the DSpark drafter's stages (`mtp.*`); their experts are resident.
-    dspark: bool = false,
-    /// Head-less lookup speculation (`lookup_spec.zig`): no stages are loaded, but the state is made as DSpark's (the
-    /// window rings' verify slack) so a verify of many rows rolls back to any accepted prefix.
-    lookup_spec: bool = false,
-    /// `--drop-expert`: the backbone routers never pick these. Read while the layers load.
-    drop: ?*const expert_usage.Drop = null,
-    /// Retained for external callers (`src/bento/dsv41.zig`); dsv41 always runs on Sushi Cooler.
-    on_engine: bool = true,
-    /// Optional load-time tensor parallel slicing plan (zero MLX distributed).
-    tp_plan: ?tp.SlicePlan = null,
-    adaptive_tp: bool = false,
-    engram_policy: ?engram_store.HostPolicy = null,
-};
+pub const Opts = types.Opts;
 
-pub const Want = enum { last, all };
+pub const Want = types.Want;
 
 /// Named intermediates, kept as handles of their own.
-pub const Trace = struct {
-    gpa: std.mem.Allocator,
-    items: std.ArrayList(struct { name: []u8, arr: A }) = .empty,
-
-    pub fn put(self: *Trace, comptime fmt: []const u8, args: anytype, x: A) !void {
-        var o = mlx.mlx_array_new();
-        _ = mlx.mlx_array_set(&o, x);
-        errdefer _ = mlx.mlx_array_free(o);
-        try self.items.ensureUnusedCapacity(self.gpa, 1);
-        self.items.appendAssumeCapacity(.{ .name = try std.fmt.allocPrint(self.gpa, fmt, args), .arr = o });
-    }
-
-    pub fn get(self: *const Trace, name: []const u8) ?A {
-        for (self.items.items) |it| if (std.mem.eql(u8, it.name, name)) return it.arr;
-        return null;
-    }
-
-    pub fn deinit(self: *Trace) void {
-        for (self.items.items) |it| {
-            self.gpa.free(it.name);
-            _ = mlx.mlx_array_free(it.arr);
-        }
-        self.items.deinit(self.gpa);
-    }
-};
+pub const Trace = types.Trace;
 
 /// Diagnostic: each layer's input stream, the block's intermediates and the logits, kept without turning any arm off
 /// (`trace` turns the fused paths off). The width-exactness harness compares a row across verify widths with it.
@@ -918,150 +461,19 @@ pub const Trace = struct {
 
 /// Host wall time of a wide chunk per stage, each stage evaluated before the next is built (so graph building counts
 /// with the GPU work it queues). `routed` includes the expert fill the `[expert-stream]` line splits out.
-pub const Profile = struct {
-    pub const Stage = enum { engram, hc_attn, attn_in, q, kv_row, compress, indexer, core, attn_out, hc_ffn, router, shared, fill, routed, expand, head };
-    ns: [std.enums.values(Stage).len]u64 = @splat(0),
-    /// The CED decoder's layers (from the split on), reported on their own line.
-    dec: [std.enums.values(Stage).len]u64 = @splat(0),
-    decoder: bool = false,
-    io: std.Io,
-    last: std.Io.Timestamp,
-    /// Decode-width chunks (a verify) are timed too, which gives up their submit-without-waiting schedule.
-    narrow: bool = false,
+pub const Profile = types.Profile;
 
-    pub fn init(narrow: bool) Profile {
-        const io = std.Io.Threaded.global_single_threaded.io();
-        return .{ .io = io, .last = std.Io.Timestamp.now(io, .boot), .narrow = narrow };
-    }
-
-    pub fn restart(self: *Profile) void {
-        self.last = std.Io.Timestamp.now(self.io, .boot);
-    }
-
-    /// Evaluates the stage's live outputs; an empty one (`none`, an arm the stage did not take) is skipped.
-    pub fn mark(self: *Profile, stage: Stage, xs: []const A) !void {
-        const vec = mlx.mlx_vector_array_new();
-        defer _ = mlx.mlx_vector_array_free(vec);
-        for (xs) |x| if (x.ctx != null) try mlx.check(mlx.mlx_vector_array_append_value(vec, x));
-        try mlx.check(mlx.mlx_eval(vec));
-        const now = std.Io.Timestamp.now(self.io, .boot);
-        const into = if (self.decoder) &self.dec else &self.ns;
-        into[@backingInt(stage)] += @intCast(self.last.durationTo(now).nanoseconds);
-        self.last = now;
-    }
-
-    /// Moves the expert stream's host time (SSD reads, cache copies) out of the routed stage it was timed in.
-    pub fn hostShare(self: *Profile, host_ns: u64) void {
-        const into = if (self.decoder) &self.dec else &self.ns;
-        const moved = @min(host_ns, into[@backingInt(Stage.routed)]);
-        into[@backingInt(Stage.routed)] -= moved;
-        into[@backingInt(Stage.fill)] += moved;
-    }
-
-    pub fn report(self: *Profile, rows: usize, p0: usize) void {
-        for ([_]*[std.enums.values(Stage).len]u64{ &self.ns, &self.dec }, [_][]const u8{ "", "-dec" }) |arr, tag| {
-            var buf: [768]u8 = undefined;
-            var w = std.Io.Writer.fixed(&buf);
-            var total: u64 = 0;
-            for (arr, 0..) |v, i| {
-                total += v;
-                w.print(" {s}={d:.1}", .{ @tagName(@as(Stage, @fromBackingInt(@intCast(i)))), @as(f64, @floatFromInt(v)) / 1e6 }) catch {};
-            }
-            if (total > 0) log.info("[dsv41-prof{s}] pos={d} rows={d} total_ms={d:.1}{s}\n", .{ tag, p0, rows, @as(f64, @floatFromInt(total)) / 1e6, w.buffered() });
-            arr.* = @splat(0);
-        }
-        self.decoder = false;
-    }
-};
-
-pub fn profFor(profile: ?*Profile, rows: usize) ?*Profile {
-    const p = profile orelse return null;
-    return if (rows > NARROW_ROWS or p.narrow) p else null;
-}
+pub const profFor = types.profFor;
 
 /// The most layers `pipe_depth` keeps in flight.
-pub const pipe_max = 8;
+pub const pipe_max = types.pipe_max;
 
 /// The output streams of the layers in flight, oldest first. It owns the handles it holds.
-pub const Inflight = struct {
-    q: [pipe_max]A = @splat(none),
-    head: usize = 0,
-    n: usize = 0,
+pub const Inflight = types.Inflight;
 
-    /// Adds `x`; once more than `depth` are in flight, the oldest leaves and is returned for the caller to wait on and free.
-    pub fn push(self: *Inflight, depth: usize, x: A) ?A {
-        std.debug.assert(self.n < pipe_max and depth < pipe_max);
-        self.q[(self.head + self.n) % pipe_max] = x;
-        self.n += 1;
-        return if (self.n > depth) self.pop() else null;
-    }
+pub const BuiltBytes = types.BuiltBytes;
 
-    pub fn pop(self: *Inflight) ?A {
-        if (self.n == 0) return null;
-        const x = self.q[self.head];
-        self.q[self.head] = none;
-        self.head = (self.head + 1) % pipe_max;
-        self.n -= 1;
-        return x;
-    }
-};
-
-pub const BuiltBytes = struct { widened: u64 = 0, stacks: u64 = 0, ragged: u64 = 0 };
-
-pub const InitBatch = struct {
-    const max_count: usize = 256;
-    const max_bytes: u64 = 64 << 20;
-
-    pending: std.ArrayList(A) = .empty,
-    pending_bytes: u64 = 0,
-    owned_idx: std.AutoHashMapUnmanaged(usize, usize) = .empty,
-    pending_idx: std.AutoHashMapUnmanaged(usize, usize) = .empty,
-
-    pub fn deinit(self: *InitBatch, gpa: std.mem.Allocator) void {
-        self.pending.deinit(gpa);
-        self.owned_idx.deinit(gpa);
-        self.pending_idx.deinit(gpa);
-    }
-
-    pub fn flush(self: *InitBatch) !void {
-        if (self.pending.items.len == 0) return;
-        defer {
-            self.pending.clearRetainingCapacity();
-            self.pending_idx.clearRetainingCapacity();
-            self.pending_bytes = 0;
-        }
-        try evalAll(self.pending.items);
-    }
-
-    pub fn stage(self: *InitBatch, gpa: std.mem.Allocator, x: A) !void {
-        if (x.ctx == null) return;
-        const key_ptr = @intFromPtr(x.ctx);
-        if (self.pending_idx.contains(key_ptr)) return;
-        const bytes: u64 = @as(u64, mlx.mlx_array_size(x)) * mlx.mlx_array_itemsize(x);
-        if (self.pending.items.len > 0 and (self.pending.items.len >= max_count or self.pending_bytes +| bytes > max_bytes)) {
-            try self.flush();
-        }
-        try self.pending.ensureUnusedCapacity(gpa, 1);
-        try self.pending_idx.ensureUnusedCapacity(gpa, 1);
-        const idx = self.pending.items.len;
-        self.pending.appendAssumeCapacity(x);
-        self.pending_idx.putAssumeCapacityNoClobber(key_ptr, idx);
-        self.pending_bytes +|= bytes;
-    }
-
-    pub fn unstage(self: *InitBatch, x: A) void {
-        if (x.ctx == null) return;
-        const kv = self.pending_idx.fetchRemove(@intFromPtr(x.ctx)) orelse return;
-        const idx = kv.value;
-        const bytes: u64 = @as(u64, mlx.mlx_array_size(x)) * mlx.mlx_array_itemsize(x);
-        self.pending_bytes -|= bytes;
-        _ = self.pending.swapRemove(idx);
-        if (idx < self.pending.items.len) {
-            const moved = self.pending.items[idx];
-            if (self.pending_idx.getPtr(@intFromPtr(moved.ctx))) |slot| slot.* = idx;
-        }
-    }
-};
+pub const InitBatch = types.InitBatch;
 
 // ── async eval & shared pass helpers ────────────────────────────────────
 
@@ -1097,7 +509,7 @@ pub fn submit(x: A) !void {
 }
 
 /// The hc split's three arrays and the prefetch prediction.
-pub const max_ride = 4;
+pub const max_ride = types.max_ride;
 
 /// `submit` with `ride` in the same command buffer: work independent of `x` runs beside it instead of in a buffer of its own.
 pub fn submitWith(x: A, ride: []const A) !void {
@@ -1126,19 +538,9 @@ pub fn appendVerifyArrays(gpa: std.mem.Allocator, ev: *std.ArrayList(A), st: *co
     if (v.pend_gate[li].ctx != null) try ev.append(gpa, v.pend_gate[li]);
 }
 
-pub fn handle(x: A) A {
-    if (x.ctx == null) return none;
-    var o = mlx.mlx_array_new();
-    _ = mlx.mlx_array_set(&o, x);
-    return o;
-}
+pub const handle = types.handle;
 
-pub fn freeHandle(a: *A) void {
-    if (a.ctx != null) {
-        _ = mlx.mlx_array_free(a.*);
-        a.* = none;
-    }
-}
+pub const freeHandle = types.freeHandle;
 
 /// The `k` largest of each row of `x` as int32 indices: ascending with ties to the lower index on the kernel, else
 /// unordered.
@@ -1149,329 +551,41 @@ pub fn topkRows(sc: *Scope, fused: bool, x: A, k: usize) !A {
 
 // ── read-site diagnostics ───────────────────────────────────────────────
 
-pub const ReadSite = enum { settle, settle_last, picks_sync, engram, state, head };
+pub const ReadSite = types.ReadSite;
 const read_sites = std.meta.tags(ReadSite).len;
 
-pub fn setReadDiag(on: bool) void {
-    shared().read_diag = on;
-}
+pub const setReadDiag = types.setReadDiag;
 
 /// Blocking reads booked to `site` since the process began; a test counts a round's.
-pub fn readsAt(site: ReadSite) u64 {
-    return shared().read_total[@backingInt(site)];
-}
+pub const readsAt = types.readsAt;
 
 /// A timestamp for `readDone`, 0 while the diagnostic is off.
-pub fn readStart() u64 {
-    if (!shared().read_diag) return 0;
-    const io = std.Io.Threaded.global_single_threaded.io();
-    return @intCast(std.Io.Timestamp.now(io, .boot).nanoseconds);
-}
+pub const readStart = types.readStart;
 
-pub fn readDone(site: ReadSite, t0: u64) void {
-    const st = shared();
-    st.read_total[@backingInt(site)] += 1;
-    if (!st.read_diag) return;
-    st.read_n[@backingInt(site)] += 1;
-    st.read_ns[@backingInt(site)] += readStart() -| t0;
-}
+pub const readDone = types.readDone;
 
-pub fn reportReads(L: usize) void {
-    const st = shared();
-    if (!st.read_diag or L > exl3.kernels.DECODE_ROWS_MAX) return;
-    st.read_forwards += 1;
-    if (st.read_forwards < 64) return;
-    if (log.isDebug()) {
-        const f: f64 = @floatFromInt(st.read_forwards);
-        inline for (std.meta.tags(ReadSite), 0..) |site, i| {
-            log.debug("[dsv41] reads/forward {s}: {d:.2} blocking, {d:.3} ms (mean of 64)\n", .{ @tagName(site), @as(f64, @floatFromInt(st.read_n[i])) / f, @as(f64, @floatFromInt(st.read_ns[i])) / 1e6 / f });
-        }
-    }
-    st.read_n = @splat(0);
-    st.read_ns = @splat(0);
-    st.read_forwards = 0;
-}
+pub const reportReads = types.reportReads;
 
 // ── shared pass state & index arrays ────────────────────────────────────
 
 /// What `indexArray` builds: `[n]` int32 positions `first + i * step`, or with `lens` the `[n, 1]` group counts
 /// `(first + i + 1) / step` a query at position `first + i` sees at ratio `step`.
-pub const IndexKey = struct { lens: bool, first: usize, n: usize, step: usize };
+pub const IndexKey = types.IndexKey;
 
-pub fn indexArray(sc: *Scope, spec: IndexKey) !A {
-    _ = shared().index_arrays_built.fetchAdd(1, .monotonic);
-    const host = try sc.a.alloc(i32, spec.n);
-    defer sc.a.free(host);
-    for (host, 0..) |*v, i| v.* = @intCast(if (spec.lens) (spec.first + i + 1) / spec.step else spec.first + i * spec.step);
-    const shape: []const c_int = if (spec.lens) &.{ ci(spec.n), 1 } else &.{ci(spec.n)};
-    return sc.ints(host, shape);
-}
+pub const indexArray = types.indexArray;
 
-pub fn posArray(sc: *Scope, first: usize, n: usize, step: usize) !A {
-    return indexArray(sc, .{ .lens = false, .first = first, .n = n, .step = step });
-}
+pub const posArray = types.posArray;
 
 /// A decode-width layer whose routed chain was queued from the stream's cache map before the host read its picks. The
 /// host checks it once the next layer is submitted (`Experts.Spec.settle`); a miss rebuilds the layer from its exact sum
 /// and the successor from there. The arrays are what that rebuild reads.
-pub const Unresolved = struct {
-    li: usize,
-    map: []const i32,
-    h: A,
-    idx: A,
-    wts: A,
-    x1: A = none,
-    post: A = none,
-    comb: A = none,
-    pre: A = none,
-    /// The router logits of layer `pred_layer` over this layer's router input, for the expert prefetch.
-    pred: A = none,
-    pred_layer: usize = 0,
-    pred_bos: BosKind = .all,
-    pred_visit: usize = 0,
-    /// True when `queueOpaque` already submitted `idx` (and `ride`/`pred`) in a committed CB before MoE.
-    early_submitted: bool = false,
-    kept: exl3.rate_groups.Kept = .{},
-
-    pub fn deinit(self: *Unresolved) void {
-        self.kept.deinit();
-        for ([_]*A{ &self.h, &self.idx, &self.wts, &self.x1, &self.post, &self.comb, &self.pre, &self.pred }) |a| freeHandle(a);
-    }
-};
+pub const Unresolved = types.Unresolved;
 
 /// What a successor of an unresolved layer changes that its rebuild does not overwrite: the open pooling group (replaced,
 /// not written in place), the row counts and, for a chunk of several rows, the window ring (a row's write can land on a
 /// slot an earlier row of the chunk still reads). A one-row pass writes only the slot of a position that left the window,
 /// and the rows it appends are written again at the same places.
-pub const Undo = struct {
-    st: *State,
-    li: usize,
-    fixed: bool,
-    /// True when this undo holds narrow-arena `ownedRows` copies (slots 1..3 of a deep speculative ring on Cooler),
-    /// keeping every persistent `State` buffer `sole` without allocating extra `State.spec_undo` rings.
-    arena_copy: bool = false,
-    win_saved: bool = false,
-    win_extra: bool = false,
-    win_copy: A = none,
-    ring: mlx_pages.InPlace = .none,
-    comp_used: usize,
-    idx_used: usize,
-    pend_kv: A = none,
-    pend_gate: A = none,
-    verify_kv: A = none,
-    verify_gate: A = none,
-    pend_kv_rows: usize = 0,
-    pend_gate_rows: usize = 0,
-    verify_kv_rows: usize = 0,
-    verify_gate_rows: usize = 0,
-    s: S,
-    ratio: usize,
-    head_dim: usize,
-
-    pub fn take(c: *const Config, st: *State, li: usize, rows: usize, s: S) !Undo {
-        return takeAt(c, st, li, rows, s, true);
-    }
-
-    /// Snapshots layer `li`'s mutable state before a speculative successor runs.
-    /// - `use_fixed_slot == true`: uses `st.spec_undo` (pre-allocated slot 0) when available.
-    /// - `use_fixed_slot == false` on Cooler (`mlx.engine.isStream(s)`): copies into narrow-arena scratch tensors via
-    ///   `store_mod.ownedRows` so persistent `State` rings/pending buffers stay `sole` and free before `endNarrow()`.
-    pub fn takeAt(c: *const Config, st: *State, li: usize, rows: usize, s: S, use_fixed_slot: bool) !Undo {
-        const ls = &st.layers[li];
-        const v = if (st.verify) |*vv| vv else null;
-        const su_win: ?*store_mod.Ring = if (!use_fixed_slot)
-            null
-        else if (st.spec_undo.win.cap > 0 and st.spec_undo.win.cap == ls.win.cap)
-            &st.spec_undo.win
-        else if (st.spec_undo.win_extra.cap > 0 and st.spec_undo.win_extra.cap == ls.win.cap)
-            &st.spec_undo.win_extra
-        else
-            null;
-        if (su_win) |dst_win| {
-            var su = &st.spec_undo;
-            const win_saved = rows > 1;
-            const use_extra = dst_win == &su.win_extra;
-            if (win_saved) try dst_win.writeAll(ls.win.buf.array, s);
-            const r = c.ratios[li];
-            const hd = c.head_dim;
-            const kv_rows = store_mod.rowsOf(ls.pend_kv);
-            const gate_rows = store_mod.rowsOf(ls.pend_gate);
-            if (kv_rows > 0 and su.pend_kv_buf != null) try store_mod.writeFixed(&su.pend_kv_buf, ls.pend_kv, &.{ ci(su.max_ratio - 1), ci(hd) }, s);
-            if (gate_rows > 0 and su.pend_gate_buf != null) try store_mod.writeFixed(&su.pend_gate_buf, ls.pend_gate, &.{ ci(su.max_ratio - 1), ci(hd) }, s);
-            var v_kv_rows: usize = 0;
-            var v_gate_rows: usize = 0;
-            if (v) |vv| {
-                v_kv_rows = store_mod.rowsOf(vv.pend_kv[li]);
-                v_gate_rows = store_mod.rowsOf(vv.pend_gate[li]);
-                if (v_kv_rows > 0 and su.verify_kv_buf != null) try store_mod.writeFixed(&su.verify_kv_buf, vv.pend_kv[li], &.{ ci(su.max_ratio - 1 + cfg_mod.ring_slack), ci(hd) }, s);
-                if (v_gate_rows > 0 and su.verify_gate_buf != null) try store_mod.writeFixed(&su.verify_gate_buf, vv.pend_gate[li], &.{ ci(su.max_ratio - 1 + cfg_mod.ring_slack), ci(hd) }, s);
-            }
-            return .{
-                .st = st,
-                .li = li,
-                .fixed = true,
-                .win_saved = win_saved,
-                .win_extra = use_extra,
-                .comp_used = if (ls.comp) |rc| rc.used else 0,
-                .idx_used = if (ls.idx_k) |rc| rc.used else 0,
-                .pend_kv_rows = kv_rows,
-                .pend_gate_rows = gate_rows,
-                .verify_kv_rows = v_kv_rows,
-                .verify_gate_rows = v_gate_rows,
-                .s = s,
-                .ratio = r,
-                .head_dim = hd,
-            };
-        }
-        if (!use_fixed_slot) {
-            const win_saved = rows > 1;
-            var win_copy = none;
-            errdefer freeHandle(&win_copy);
-            if (win_saved) win_copy = try store_mod.ownedRows(ls.win.buf.array, ls.win.cap, s);
-            const kv_rows = store_mod.rowsOf(ls.pend_kv);
-            const gate_rows = store_mod.rowsOf(ls.pend_gate);
-            var pend_kv = none;
-            errdefer freeHandle(&pend_kv);
-            var pend_gate = none;
-            errdefer freeHandle(&pend_gate);
-            if (kv_rows > 0) pend_kv = try store_mod.ownedRows(ls.pend_kv, kv_rows, s);
-            if (gate_rows > 0) pend_gate = try store_mod.ownedRows(ls.pend_gate, gate_rows, s);
-            var v_kv_rows: usize = 0;
-            var v_gate_rows: usize = 0;
-            var verify_kv = none;
-            errdefer freeHandle(&verify_kv);
-            var verify_gate = none;
-            errdefer freeHandle(&verify_gate);
-            if (v) |vv| {
-                v_kv_rows = store_mod.rowsOf(vv.pend_kv[li]);
-                v_gate_rows = store_mod.rowsOf(vv.pend_gate[li]);
-                if (v_kv_rows > 0) verify_kv = try store_mod.ownedRows(vv.pend_kv[li], v_kv_rows, s);
-                if (v_gate_rows > 0) verify_gate = try store_mod.ownedRows(vv.pend_gate[li], v_gate_rows, s);
-            }
-            return .{
-                .st = st,
-                .li = li,
-                .fixed = false,
-                .arena_copy = true,
-                .win_saved = win_saved,
-                .win_copy = win_copy,
-                .comp_used = if (ls.comp) |rc| rc.used else 0,
-                .idx_used = if (ls.idx_k) |rc| rc.used else 0,
-                .pend_kv = pend_kv,
-                .pend_gate = pend_gate,
-                .verify_kv = verify_kv,
-                .verify_gate = verify_gate,
-                .pend_kv_rows = kv_rows,
-                .pend_gate_rows = gate_rows,
-                .verify_kv_rows = v_kv_rows,
-                .verify_gate_rows = v_gate_rows,
-                .s = s,
-                .ratio = c.ratios[li],
-                .head_dim = c.head_dim,
-            };
-        }
-        return .{
-            .st = st,
-            .li = li,
-            .fixed = false,
-            .ring = if (rows > 1) ls.win.buf.share() else .none,
-            .comp_used = if (ls.comp) |r| r.used else 0,
-            .idx_used = if (ls.idx_k) |r| r.used else 0,
-            .pend_kv = handle(ls.pend_kv),
-            .pend_gate = handle(ls.pend_gate),
-            .verify_kv = if (v) |vv| handle(vv.pend_kv[li]) else none,
-            .verify_gate = if (v) |vv| handle(vv.pend_gate[li]) else none,
-            .s = s,
-            .ratio = c.ratios[li],
-            .head_dim = c.head_dim,
-        };
-    }
-
-    fn give(slot: *A, saved: *A) void {
-        if (slot.ctx != null) _ = mlx.mlx_array_free(slot.*);
-        slot.* = saved.*;
-        saved.* = none;
-    }
-
-    fn restoreFixedView(dst_view: *A, dst_buf: *?A, src_buf: A, rows_n: usize, cap_rows: usize, hd: usize, s: S) !void {
-        if (dst_view.ctx != null) _ = mlx.mlx_array_free(dst_view.*);
-        dst_view.* = none;
-        if (rows_n == 0) return;
-        const head = try store_mod.headRows(src_buf, rows_n, s);
-        defer _ = mlx.mlx_array_free(head);
-        try store_mod.writeFixed(dst_buf, head, &.{ ci(cap_rows), ci(hd) }, s);
-        dst_view.* = try store_mod.headRows(dst_buf.*.?, rows_n, s);
-    }
-
-    pub fn restore(self: *Undo) !void {
-        const ls = &self.st.layers[self.li];
-        if (ls.comp) |*r| r.used = self.comp_used;
-        if (ls.idx_k) |*r| r.used = self.idx_used;
-        if (self.fixed) {
-            const su = &self.st.spec_undo;
-            if (self.win_saved) {
-                const src_win = if (self.win_extra) &su.win_extra else &su.win;
-                try ls.win.writeAll(src_win.buf.array, self.s);
-            }
-            if (self.ratio > 1) {
-                if (su.pend_kv_buf) |pkv| try restoreFixedView(&ls.pend_kv, &ls.pend_kv_buf, pkv, self.pend_kv_rows, self.ratio - 1, self.head_dim, self.s);
-                if (su.pend_gate_buf) |pg| try restoreFixedView(&ls.pend_gate, &ls.pend_gate_buf, pg, self.pend_gate_rows, self.ratio - 1, self.head_dim, self.s);
-                if (self.st.verify) |*v| {
-                    if (su.verify_kv_buf) |vkv| try restoreFixedView(&v.pend_kv[self.li], &self.st.verify_pend_kv[self.li], vkv, self.verify_kv_rows, self.ratio - 1 + cfg_mod.ring_slack, self.head_dim, self.s);
-                    if (su.verify_gate_buf) |vg| try restoreFixedView(&v.pend_gate[self.li], &self.st.verify_pend_gate[self.li], vg, self.verify_gate_rows, self.ratio - 1 + cfg_mod.ring_slack, self.head_dim, self.s);
-                }
-            }
-            return;
-        }
-        if (self.arena_copy) {
-            if (self.win_saved and self.win_copy.ctx != null) {
-                try ls.win.writeAll(self.win_copy, self.s);
-            }
-            if (self.ratio > 1) {
-                if (ls.pend_kv_buf != null) {
-                    try restoreFixedView(&ls.pend_kv, &ls.pend_kv_buf, self.pend_kv, self.pend_kv_rows, self.ratio - 1, self.head_dim, self.s);
-                } else {
-                    give(&ls.pend_kv, &self.pend_kv);
-                }
-                if (ls.pend_gate_buf != null) {
-                    try restoreFixedView(&ls.pend_gate, &ls.pend_gate_buf, self.pend_gate, self.pend_gate_rows, self.ratio - 1, self.head_dim, self.s);
-                } else {
-                    give(&ls.pend_gate, &self.pend_gate);
-                }
-                if (self.st.verify) |*v| {
-                    if (self.st.verify_pend_kv[self.li] != null) {
-                        try restoreFixedView(&v.pend_kv[self.li], &self.st.verify_pend_kv[self.li], self.verify_kv, self.verify_kv_rows, self.ratio - 1 + cfg_mod.ring_slack, self.head_dim, self.s);
-                    } else {
-                        give(&v.pend_kv[self.li], &self.verify_kv);
-                    }
-                    if (self.st.verify_pend_gate[self.li] != null) {
-                        try restoreFixedView(&v.pend_gate[self.li], &self.st.verify_pend_gate[self.li], self.verify_gate, self.verify_gate_rows, self.ratio - 1 + cfg_mod.ring_slack, self.head_dim, self.s);
-                    } else {
-                        give(&v.pend_gate[self.li], &self.verify_gate);
-                    }
-                }
-            }
-            return;
-        }
-        if (self.ring.array.ctx != null) {
-            ls.win.buf.deinit();
-            ls.win.buf = self.ring;
-            self.ring = .none;
-        }
-        give(&ls.pend_kv, &self.pend_kv);
-        give(&ls.pend_gate, &self.pend_gate);
-        if (self.st.verify) |*v| {
-            give(&v.pend_kv[self.li], &self.verify_kv);
-            give(&v.pend_gate[self.li], &self.verify_gate);
-        }
-    }
-
-    pub fn deinit(self: *Undo) void {
-        self.ring.deinit();
-        self.ring = .none;
-        for ([_]*A{ &self.win_copy, &self.pend_kv, &self.pend_gate, &self.verify_kv, &self.verify_gate }) |a| freeHandle(a);
-    }
-};
+pub const Undo = types.Undo;
 
 fn replaceWithFixed(dst: *A, buf: *?A, cap: c_int, s: S) !void {
     // Store before freeing `dst.*`: callers pass the live handle in `dst` as the source to copy.
@@ -1594,188 +708,12 @@ pub fn adoptFixedUnresolved(pass_fixed: ?*store_mod.PassFixed, turn: *u1, u: *Un
     }
 }
 
-pub const BosKind = cfg_mod.BosKind;
+pub const BosKind = types.BosKind;
 
-pub const BosBias = struct {
-    kind: BosKind = .all,
-    mask: A = none,
-};
+pub const BosBias = types.BosBias;
 
 /// What a chunk's layers hand down, per span: the selected compressed groups and the candidate blocks.
-pub const Shared = struct {
-    bos: BosBias = .{},
-    topk: []A,
-    /// The compression ratio of the indexer that made each `topk`.
-    topk_ratio: []u8,
-    cand: []A,
-    /// Per-span cached unpacked compressed picks for the latest `(src, clen, topk)`, reused across
-    /// non-owner layers sharing the same KV source and indexer top-k.
-    urows: []A,
-    uids: []A,
-    usrc: []usize,
-    uclen: []usize,
-    /// A CED replay's first position: the decoder has no window rows before it, and its compressor already ran.
-    floor: ?usize = null,
-    /// `[L]` bool, the chunk's rows inside an image span (none for text): borrowed from the pass.
-    img: A = none,
-    /// The layer being built queues its routed chain from the cache map, and the record it leaves for `settleRecord`.
-    spec_on: bool = false,
-    /// True when the current speculative streamed layer rides the open multi-layer CB (suppressing `queueOpaque`'s
-    /// mid-layer `submitWith` and trailing `asyncEval` until the `K`-layer CB batch flushes).
-    spec_ride_cb: bool = false,
-    spec: ?Unresolved = null,
-    /// The positions and group counts the layers of the pass have in common.
-    index_keys: [8]IndexKey = undefined,
-    index_arrays: [8]A = @splat(none),
-    index_len: usize = 0,
-    slot: u8 = 0,
-    /// Current logical visit index in the forward pass (`li` when loop is off).
-    visit: usize = 0,
-    /// Active opt-in sliding/capped KV window for extra loop passes (`q >= 1`); 0 = full context.
-    loop_window: u32 = 0,
-    /// Per-span flag: true once `topk[si]` for the current `q >= 1` pass has already been restricted to `loop_window`.
-    topk_windowed: []bool = &.{},
-
-    /// Shared owns the one mixed-row mask across all visits to the chunk.
-    pub fn setBos(self: *Shared, gpa: std.mem.Allocator, s: S, c: *const Config, ids: []const u32) !void {
-        try self.setBosSegments(gpa, s, c, &[_]struct { ids: []const u32 }{.{ .ids = ids }});
-    }
-
-    pub fn setBosSegments(self: *Shared, gpa: std.mem.Allocator, s: S, c: *const Config, segments: anytype) !void {
-        if (!c.non_bos_mask.has_any) return;
-        const token = c.bos_token_id.?;
-        var kind: BosKind = .all;
-        var len: usize = 0;
-        for (segments) |sg| {
-            if (sg.ids.len == 0) continue;
-            const next = BosKind.classify(sg.ids, token);
-            kind = if (len == 0 or kind == next) next else .mixed;
-            len += sg.ids.len;
-        }
-        var mask = none;
-        if (kind == .mixed) {
-            const flags = try gpa.alloc(bool, len);
-            defer gpa.free(flags);
-            var off: usize = 0;
-            for (segments) |sg| {
-                for (sg.ids) |id| {
-                    flags[off] = id == token;
-                    off += 1;
-                }
-            }
-            const host = mlx.engine.enter(s);
-            defer host.end();
-            mask = try mlx.newData(flags.ptr, &.{ci(len)}, .bool_);
-        }
-        freeHandle(&self.bos.mask);
-        self.bos = .{ .kind = kind, .mask = mask };
-    }
-
-    pub fn clearTopkWindowed(self: *Shared) void {
-        @memset(self.topk_windowed, false);
-    }
-
-    /// `indexArray` once per distinct `spec` in the pass; the array is the pass's, not the scope's.
-    pub fn index(self: *Shared, sc: *Scope, spec: IndexKey) !A {
-        if (plan_api.planned()) return indexArray(sc, spec);
-        for (self.index_keys[0..self.index_len], self.index_arrays[0..self.index_len]) |k, a| {
-            if (std.meta.eql(k, spec)) return a;
-        }
-        const made = try indexArray(sc, spec);
-        if (self.index_len < self.index_arrays.len) {
-            self.index_keys[self.index_len] = spec;
-            self.index_arrays[self.index_len] = sc.out(made);
-            self.index_len += 1;
-        }
-        return made;
-    }
-
-    pub fn pos(self: *Shared, sc: *Scope, first: usize, n: usize, step: usize) !A {
-        return self.index(sc, .{ .lens = false, .first = first, .n = n, .step = step });
-    }
-
-    pub fn lens(self: *Shared, sc: *Scope, first: usize, n: usize, ratio: usize) !A {
-        return self.index(sc, .{ .lens = true, .first = first, .n = n, .step = ratio });
-    }
-
-    pub fn clearUnpacked(self: *Shared, si: usize) void {
-        if (self.urows[si].ctx != null) {
-            _ = mlx.mlx_array_free(self.urows[si]);
-            self.urows[si] = none;
-        }
-        if (self.uids[si].ctx != null) {
-            _ = mlx.mlx_array_free(self.uids[si]);
-            self.uids[si] = none;
-        }
-        self.usrc[si] = std.math.maxInt(usize);
-        self.uclen[si] = 0;
-    }
-
-    pub fn clearUnpackedAll(self: *Shared) void {
-        for (0..self.urows.len) |si| self.clearUnpacked(si);
-    }
-
-    pub fn setUnpacked(self: *Shared, si: usize, src: usize, clen: usize, rows: A, ids: A) void {
-        self.clearUnpacked(si);
-        self.urows[si] = rows;
-        self.uids[si] = ids;
-        self.usrc[si] = src;
-        self.uclen[si] = clen;
-    }
-
-    pub fn init(gpa: std.mem.Allocator, spans: usize) !Shared {
-        const t = try gpa.alloc(A, spans);
-        errdefer gpa.free(t);
-        const cd = try gpa.alloc(A, spans);
-        errdefer gpa.free(cd);
-        const tr = try gpa.alloc(u8, spans);
-        errdefer gpa.free(tr);
-        const ur = try gpa.alloc(A, spans);
-        errdefer gpa.free(ur);
-        const ui = try gpa.alloc(A, spans);
-        errdefer gpa.free(ui);
-        const us = try gpa.alloc(usize, spans);
-        errdefer gpa.free(us);
-        const uc = try gpa.alloc(usize, spans);
-        errdefer gpa.free(uc);
-        const tw = try gpa.alloc(bool, spans);
-        @memset(t, none);
-        @memset(cd, none);
-        @memset(tr, 0);
-        @memset(ur, none);
-        @memset(ui, none);
-        @memset(us, std.math.maxInt(usize));
-        @memset(uc, 0);
-        @memset(tw, false);
-        return .{ .topk = t, .topk_ratio = tr, .cand = cd, .urows = ur, .uids = ui, .usrc = us, .uclen = uc, .topk_windowed = tw };
-    }
-
-    pub fn deinit(self: *Shared, gpa: std.mem.Allocator) void {
-        freeHandle(&self.bos.mask);
-        if (self.spec) |*u| u.deinit();
-        for (self.index_arrays[0..self.index_len]) |a| _ = mlx.mlx_array_free(a);
-        for (self.topk) |a| if (a.ctx != null) {
-            _ = mlx.mlx_array_free(a);
-        };
-        for (self.cand) |a| if (a.ctx != null) {
-            _ = mlx.mlx_array_free(a);
-        };
-        for (self.urows) |a| if (a.ctx != null) {
-            _ = mlx.mlx_array_free(a);
-        };
-        for (self.uids) |a| if (a.ctx != null) {
-            _ = mlx.mlx_array_free(a);
-        };
-        gpa.free(self.topk);
-        gpa.free(self.topk_ratio);
-        gpa.free(self.cand);
-        gpa.free(self.urows);
-        gpa.free(self.uids);
-        gpa.free(self.usrc);
-        gpa.free(self.uclen);
-        if (self.topk_windowed.len != 0) gpa.free(self.topk_windowed);
-    }
-};
+pub const Shared = types.Shared;
 
 // ── hyper-connections ───────────────────────────────────────────────────
 
@@ -1887,122 +825,14 @@ pub fn hcPre(sc: *Scope, c: *const Config, fused: bool, hc_mix_nax: bool, x: A, 
 // ── weight loading & ownership ──────────────────────────────────────────
 
 /// Mutable load-time context pointing into `Model`'s weight fields so loaders stay strictly below `dsv41_model.zig`.
-pub const LoadCtx = struct {
-    gpa: std.mem.Allocator,
-    s: S,
-    cfg: *const Config,
-    act: mlx.mlx_dtype,
-    drop: ?*const expert_usage.Drop,
-    owned: *std.ArrayList(A),
-    built: *BuiltBytes,
-    init_batch: ?*InitBatch,
-    layers: *[]Layer,
-    engrams: *[]EngramLayer,
-    hash: *?engram.Hash,
-    token_map: *[]u32,
-    engram_pool: *?*engram.ReadPool,
-    engram_policy: ?engram_store.HostPolicy = null,
-    dspark: *?DsparkW,
+pub const LoadCtx = types.LoadCtx;
 
-    pub fn engramPolicy(self: *const LoadCtx) engram_store.HostPolicy {
-        return self.engram_policy orelse .{
-            .headroom = engram_store.defaultHeadroomBytes(),
-            .options = engram_store.Options.resolve(.{}, .{}, engram_store.envOverrides()),
-        };
-    }
+pub const NameBuf = types.NameBuf;
 
-    pub fn own(self: *LoadCtx, x: A) !A {
-        errdefer _ = mlx.mlx_array_free(x);
-        if (self.init_batch) |b| try b.owned_idx.ensureUnusedCapacity(self.gpa, 1);
-        try self.owned.append(self.gpa, x);
-        if (self.init_batch) |b| {
-            if (x.ctx != null) b.owned_idx.putAssumeCapacity(@intFromPtr(x.ctx), self.owned.items.len - 1);
-        }
-        return x;
-    }
-
-    /// Stages `x` into `init_batch` for chunked `mlx_eval`, or evaluates immediately outside `init`.
-    pub fn stageEval(self: *LoadCtx, x: A) !void {
-        if (self.init_batch) |b| return b.stage(self.gpa, x);
-        try mlx.check(mlx.mlx_array_eval(x));
-    }
-
-    /// The result `o` of the op whose status is `rc`, owned by the model; freed when the op failed.
-    pub fn res(self: *LoadCtx, rc: c_int, o: *const A) !A {
-        mlx.check(rc) catch |e| {
-            _ = mlx.mlx_array_free(o.*);
-            return e;
-        };
-        return self.own(o.*);
-    }
-
-    /// `x` cast to `dt` and staged for eval, owned by the model. Same-dtype tensors share their handle with zero copy;
-    /// a bf16 tensor widened to f32 is built in an owned region.
-    pub fn ownCast(self: *LoadCtx, x: A, dt: mlx.mlx_dtype) !A {
-        if (mlx.mlx_array_dtype(x) == dt and mlx.engine.isOurs(x)) {
-            var made = mlx.mlx_array_new();
-            return self.res(mlx.mlx_array_set(&made, x), &made);
-        }
-        if (dt == .float32) if (try owned_mod.widenF32(x)) |wide| {
-            self.built.widened += mlx.mlx_array_size(wide) * 4;
-            return self.own(wide);
-        };
-        var made = mlx.mlx_array_new();
-        const o = try self.res(mlx.mlx_astype(&made, x, dt, self.s), &made);
-        try self.stageEval(o);
-        return o;
-    }
-
-    /// The view `x[start..stop]`, staged for eval and owned by the model.
-    pub fn ownSlice(self: *LoadCtx, x: A, start: []const c_int, stop: []const c_int) !A {
-        var ones: [4]c_int = @splat(1);
-        var made = mlx.mlx_array_new();
-        const o = try self.res(mlx.mlx_slice(&made, x, start.ptr, start.len, stop.ptr, stop.len, &ones, start.len, self.s), &made);
-        try self.stageEval(o);
-        return o;
-    }
-
-    /// Frees `x`, an array the model owns, ahead of `deinit`.
-    pub fn disown(self: *LoadCtx, x: A) void {
-        if (x.ctx == null) return;
-        if (self.init_batch) |b| {
-            b.unstage(x);
-            if (b.owned_idx.fetchRemove(@intFromPtr(x.ctx))) |kv| {
-                const i = kv.value;
-                _ = mlx.mlx_array_free(self.owned.swapRemove(i));
-                if (i < self.owned.items.len) {
-                    const moved = self.owned.items[i];
-                    if (moved.ctx != null) if (b.owned_idx.getPtr(@intFromPtr(moved.ctx))) |slot| {
-                        slot.* = i;
-                    };
-                }
-                return;
-            }
-        }
-        for (self.owned.items, 0..) |a, i| if (a.ctx == x.ctx) {
-            _ = mlx.mlx_array_free(self.owned.swapRemove(i));
-            return;
-        };
-    }
-
-    pub fn ownReshape(self: *LoadCtx, x: A, shape: []const c_int) !A {
-        var made = mlx.mlx_array_new();
-        const o = try self.res(mlx.mlx_reshape(&made, x, shape.ptr, shape.len, self.s), &made);
-        try self.stageEval(o);
-        return o;
-    }
-};
-
-pub const NameBuf = [192]u8;
-
-pub fn key(buf: *NameBuf, comptime fmt: []const u8, args: anytype) ![]const u8 {
-    return std.fmt.bufPrint(buf, fmt, args) catch error.NameTooLong;
-}
+pub const key = types.key;
 
 /// `<pfx>.<id>.<tail>`: a backbone layer (`layers`) or a DSpark stage (`mtp`).
-pub fn lkey(buf: *NameBuf, pfx: []const u8, id: usize, comptime tail: []const u8) ![]const u8 {
-    return key(buf, "{s}.{d}." ++ tail, .{ pfx, id });
-}
+pub const lkey = types.lkey;
 
 pub fn getW(w: *const model_weights.Weights, name: []const u8) !A {
     return w.get(name) orelse {

@@ -284,11 +284,7 @@ pub fn qwen4MtpMarks(self: *const Trunk) []const QsaHeadMark {
 /// only `.mixed_last_row` fills. The three are distinct spaces: `stream` is
 /// `[B,S,hc*H]`, `mixed` is `[B,1,H]`, and handing the wrong one to the
 /// lm_head is a silent shape error, not a wrong answer.
-pub const Qwen4MtpOut = struct {
-    logits: mlx.mlx_array,
-    stream: mlx.mlx_array,
-    mixed: mlx.mlx_array = .{ .ctx = null },
-};
+pub const Qwen4MtpOut = qwen4_state.Qwen4MtpOut;
 
 /// Owns the rows built so far, so a failure part-way frees exactly them.
 pub const Qwen4MtpOutBuf = struct {
@@ -320,21 +316,7 @@ pub const Qwen4MtpOutBuf = struct {
 /// for `S` of them and slicing (the merged history step after a partial
 /// accept is `1 + accepted` rows wide, of which the drafter wants the
 /// last).
-pub const Qwen4MtpProject = enum {
-    /// Every row's logits + the full `[B,S,hc*H]` stream (fixture oracles).
-    all_rows,
-    /// The LAST row only: `h` is sliced BEFORE the mixer, so `logits` is
-    /// `[B,1,V]` and `stream` is that one row.
-    last_row,
-    /// No logits at all (history append): mixer + lm_head are skipped and
-    /// `logits` comes back null; `stream` is the full `[B,S,hc*H]`.
-    none,
-    /// The LAST row's mixer output in `mixed`, and NO lm_head: the draft
-    /// rerank path shortlists through its own coarse head, so the 248320-
-    /// wide projection — 675 MB, the single biggest read in a draft step —
-    /// never runs. `logits` comes back null; `stream` is the last row.
-    mixed_last_row,
-};
+pub const Qwen4MtpProject = qwen4_state.Qwen4MtpProject;
 
 /// Shrink the MTP head's pooled QSA bank to its live rows so committing a short reply
 /// does not pin the full pre-reserved capacity buffer in the prefix cache
@@ -609,13 +591,7 @@ pub fn qwen4MtpForwardOn(self: *Trunk, st: *Qwen4MtpState, stream_prev: mlx.mlx_
     return qwen4MtpForwardLive(self, m, &live, stream_prev, token_ids_in, pos_offset, mrope_ctx, project);
 }
 
-pub const Qwen4MtpBatchRow = struct {
-    st: *Qwen4MtpState,
-    stream: mlx.mlx_array,
-    token_ids: mlx.mlx_array,
-    pos_offset: c_int,
-    mrope_ctx: ?mrope.PositionContext = null,
-};
+pub const Qwen4MtpBatchRow = qwen4_state.Qwen4MtpBatchRow;
 
 pub fn mtpHeadRowsFit(widths: []const c_int, hc: u32) bool {
     if (widths.len == 0 or widths.len > 16 or hc == 0) return false;

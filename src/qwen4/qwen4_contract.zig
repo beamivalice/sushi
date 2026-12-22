@@ -160,7 +160,7 @@ pub fn greedyRows(a: std.mem.Allocator, xfm: *Trunk, prompts: []const []const u3
             ctxs[i] = &slots[i].ctx;
             toks[i] = got[i].items[got[i].items.len - 1];
         }
-        const out = try @import("qwen4_forward.zig").forwardQwen4DecodeRows(xfm, toks, ctxs, null);
+        const out = try @import("qwen4_forward_call.zig").forwardQwen4DecodeRows(xfm, toks, ctxs, null);
         defer {
             for (out) |o| _ = mlx.mlx_array_free(o);
             a.free(out);

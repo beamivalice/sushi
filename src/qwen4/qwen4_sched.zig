@@ -2,8 +2,8 @@
 const std = @import("std");
 const qwen4_config = @import("qwen4_config.zig");
 const sched_policy = @import("../sched_policy.zig");
-const qwen4_forward = @import("qwen4_forward.zig");
-const qwen4_mtp = @import("qwen4_mtp.zig");
+const qwen4_forward = @import("qwen4_forward_call.zig");
+const qwen4_mtp = qwen4_forward;
 const mlx = @import("../tensor.zig");
 const model = @import("../model.zig");
 const log = @import("../log.zig");
@@ -110,10 +110,9 @@ pub fn packedPrefillEligible(slot: *const sched.SlotConstView) bool {
     const xfm = slot.model.trunk orelse return false;
     if (xfm.expert_stream != null) return false;
     if (qwen4_state.ofConst(xfm).kv_offload != null) {
-        const qwen4_attn = @import("qwen4_attn.zig");
         // Short prompts stay purely on dense KV (no offload slab ownership or split-CB flush),
         // so packed multi-prompt prefill works identically to `--kv-offload off`.
-        if (slot.full_prompt.len > qwen4_attn.offloadDeferTokens(cfg, false)) return false;
+        if (slot.full_prompt.len > qwen4_forward.offloadDeferTokens(cfg, false)) return false;
         if (slot.ssm_entries) |es| {
             for (es) |*e| if (qsa_state.qsaAccelConst(e).offload_bound) return false;
         }

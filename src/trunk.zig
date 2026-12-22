@@ -1066,7 +1066,7 @@ pub const Trunk = struct {
     /// `--mtp-head-kv-quant` opts the qwen4 MTP head's KV into `--kv-quant`; the default
     /// stays dense bf16 (the head is a lossy draft and short prompts dequantize under the
     /// fused-kernel floor). Set once at parse; the override is a test seam.
-    pub var mtp_head_kv_quant_override: ?bool = null;
+    pub var mtp_head_kv_quant_override: if (@import("builtin").is_test) ?bool else void = if (@import("builtin").is_test) null else {};
     pub inline fn mtpHeadKvQuantFlag() *bool {
         return &shared().mtp_head_kv_quant_flag;
     }

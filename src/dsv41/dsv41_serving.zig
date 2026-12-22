@@ -1,14 +1,14 @@
 const trunk_mod = @import("../trunk.zig");
 const std = @import("std");
-const dsv41_model = @import("dsv41_model.zig");
-const dsv41_weights = @import("dsv41_weights.zig");
-const dsv41_forward = @import("dsv41_forward.zig");
-const dsv41_snapshot = @import("dsv41_snapshot.zig");
-const dsv41_warm = @import("dsv41_warm.zig");
+const dsv41_model = @import("dsv41_forward_call.zig");
+const dsv41_weights = @import("dsv41_types.zig");
+const dsv41_forward = @import("dsv41_forward_call.zig");
+const dsv41_snapshot = @import("dsv41_forward_call.zig");
+const dsv41_warm = @import("dsv41_forward_call.zig");
 const dsv41_store = @import("dsv41_store.zig");
 const dsv41_state = @import("dsv41_state.zig");
-const dsv41_stream = @import("dsv41_stream.zig");
-const kernels = @import("dsv41_kernels.zig");
+const dsv41_stream = @import("dsv41_forward_call.zig");
+const kernels = @import("dsv41_types.zig");
 const dsv41_borrow = @import("dsv41_borrow.zig");
 const dsv41_config = @import("dsv41_config.zig");
 const dsv41_offload = @import("dsv41_offload.zig");
@@ -163,13 +163,12 @@ pub fn initDsv41(allocator: std.mem.Allocator, config: ModelConfig, weights: *We
     errdefer if (shell.expert_stream) |eng| {
         if (ds.stq_experts) |st| {
             if (ds.model) |m| m.experts = .{ .resident = &.{} };
-            st.deinit();
-            allocator.destroy(st);
+            dsv41_stream.stqStreamDestroy(allocator, st);
             ds.stq_experts = null;
         }
         if (ds.experts) |st| {
             if (ds.model) |m| m.experts = .{ .resident = &.{} };
-            allocator.destroy(st);
+            dsv41_stream.streamDestroy(allocator, st);
             ds.experts = null;
         }
         eng.deinit();
@@ -340,17 +339,15 @@ pub fn initDsv41(allocator: std.mem.Allocator, config: ModelConfig, weights: *We
     if (stq) {
         // CED runs the decoder over a chunk's last rows, so a prefill can take the decoder's pools for its working set.
         if (mdl.ced_split) |split| engine.borrow_from = @intCast(split);
-        const experts = try allocator.create(dsv41_stream.StqStream);
-        experts.* = .{ .engine = engine, .cfg = &mdl.cfg };
+        const experts = try dsv41_stream.stqStreamCreate(allocator, engine, &mdl.cfg);
         ds.stq_experts = experts;
-        mdl.experts = .{ .hook = experts.hook() };
-        if (adaptive_tp) try @import("dsv41_mode.zig").prewarmAdaptivePsos(mdl);
+        mdl.experts = .{ .hook = dsv41_stream.stqStreamHook(experts) };
+        if (adaptive_tp) try dsv41_model.prewarmAdaptivePsos(mdl);
         try startExpertPrefetch(engine, mdl, config.ssdPrefetchPct(), config.ssdPrefetchAuto());
     } else {
-        const experts = try allocator.create(dsv41_stream.Stream);
-        experts.* = .{ .engine = engine, .cfg = &mdl.cfg, .act = mdl.act };
+        const experts = try dsv41_stream.streamCreate(allocator, engine, &mdl.cfg, mdl.act);
         ds.experts = experts;
-        mdl.experts = .{ .hook = experts.hook() };
+        mdl.experts = .{ .hook = dsv41_stream.streamHook(experts) };
         if (prefetchIgnoredLine(&config)) |line| log.info("{s}\n", .{line});
     }
     if (config.kv_offload_active) {
@@ -406,12 +403,12 @@ pub fn warmAfter(scope: dsv41_warm.WarmScope) struct { sampled_verdict: bool, wi
 /// The warm of a load: with `.mlx` only the forwards on MLX, the engine's pipelines having come from a manifest. Every
 /// forward of the engine runs under the budget a request's forward has (`dsv41_borrow.enterWarm`), and one the bill does
 /// not cover fails the load.
-pub fn warmAll(self: *Trunk, mdl: *dsv41_model.Model, stq: ?*dsv41_stream.StqStream, scope: dsv41_warm.WarmScope) !void {
+pub fn warmAll(self: *Trunk, mdl: *dsv41_model.Model, stq: ?*dsv41_stream.StqStreamOpaque, scope: dsv41_warm.WarmScope) !void {
     return warmAllAt(self, mdl, stq, scope, dsv41_config.warm_width);
 }
 
 /// `warmAll` with the widest wide chunk it runs.
-pub fn warmAllAt(self: *Trunk, mdl: *dsv41_model.Model, stq: ?*dsv41_stream.StqStream, scope: dsv41_warm.WarmScope, width: usize) !void {
+pub fn warmAllAt(self: *Trunk, mdl: *dsv41_model.Model, stq: ?*dsv41_stream.StqStreamOpaque, scope: dsv41_warm.WarmScope, width: usize) !void {
     if (@import("builtin").is_test) @import("../cooler_warm.zig").arch_warm_runs_for_test += 1;
     const on_ledger = mdl.plans != null or self.config.static_ledger != null;
     if (!on_ledger) dsv41_borrow.warm_budget = true;
@@ -426,7 +423,7 @@ pub fn warmAllAt(self: *Trunk, mdl: *dsv41_model.Model, stq: ?*dsv41_stream.StqS
     };
 }
 
-fn warmForwards(self: *Trunk, mdl: *dsv41_model.Model, stq: ?*dsv41_stream.StqStream, scope: dsv41_warm.WarmScope, width: usize) !void {
+fn warmForwards(self: *Trunk, mdl: *dsv41_model.Model, stq: ?*dsv41_stream.StqStreamOpaque, scope: dsv41_warm.WarmScope, width: usize) !void {
     // A warm runs throwaway forwards on the model's own state, whichever request is lent around it.
     const own = dsv41_model.lendOwn(mdl);
     defer own.end();
@@ -445,14 +442,14 @@ fn warmForwards(self: *Trunk, mdl: *dsv41_model.Model, stq: ?*dsv41_stream.StqSt
         else
             expert_trellis_kernels.DECODE_ROWS_MAX;
         if (!on_ledger) dsv41_borrow.enterWarm(warm_rows, warm_rows, &mdl.cfg);
-        try st.warmDecodeFallback(mdl);
+        try dsv41_stream.stqStreamWarmDecodeFallback(st, mdl);
     };
     if (after.wide) {
         var clock = expert_metrics.Clock.init();
         try warmWide(self, mdl, stq, width);
         log.info("[dsv41] wide kernels warmed in {d} ms\n", .{clock.lap() / std.time.ns_per_ms});
         // A prefill that lends decoder pools takes a route no forward over resident pools does (`warmLentRoutes`).
-        if (stq) |st| if (st.engine.borrow_from < st.engine.layers.len) {
+        if (stq) |st| if (dsv41_stream.stqStreamHasBorrow(st)) {
             try dsv41_warm.warmLentRoutes(mdl);
             log.info("[dsv41] lent-route kernels made in {d} ms\n", .{clock.lap() / std.time.ns_per_ms});
         };
@@ -496,14 +493,14 @@ pub fn widePlans(gpa: std.mem.Allocator, width: usize, k: usize, ratios: []const
     return plans.toOwnedSlice(gpa);
 }
 
-pub fn warmWide(self: *Trunk, m: *dsv41_model.Model, stq: ?*dsv41_stream.StqStream, width: usize) !void {
+pub fn warmWide(self: *Trunk, m: *dsv41_model.Model, stq: ?*dsv41_stream.StqStreamOpaque, width: usize) !void {
     // The split chain is a wide chunk's work but no forward: it takes the budget such a chunk has, not the one the
     // decode-width forward before it left.
     const on_ledger = m.plans != null or self.config.static_ledger != null;
     const raw_eff_width = if (m.plans) |p| @min(width, p.reach) else width;
     const eff_width = try tp.minUsize(raw_eff_width);
     if (!on_ledger) dsv41_borrow.enterWarm(eff_width, eff_width, &m.cfg);
-    if (stq) |st| try st.warmSplit(m, eff_width);
+    if (stq) |st| try dsv41_stream.stqStreamWarmSplit(st, m, eff_width);
     const base_plans = try widePlans(m.gpa, eff_width, m.layers[0].top_k, m.cfg.ratios[0..m.cfg.layers]);
     defer m.gpa.free(base_plans);
     var plan_list: std.ArrayList([2]usize) = .empty;
@@ -1276,7 +1273,7 @@ pub fn dsv41DraftBatch(self: *Trunk, reqs: []const *dsv41_model.Request, t1s: []
     const m = dsv41_state.modelOf(self) orelse return error.Dsv41NoDspark;
     ProjectionBudget.trimIfPending();
     if (tp.isLost()) return error.TpLost;
-    const local = if (m.adaptive_tp and tp.isLead() and tp.shared().size > 1 and !@import("dsv41_mode.zig").dsparkSharded(m)) try @import("dsv41_mode.zig").pushLocalFullWidth(m) else null;
+    const local = if (m.adaptive_tp and tp.isLead() and tp.shared().size > 1 and !@import("dsv41_forward_call.zig").dsparkSharded(m)) try @import("dsv41_forward_call.zig").pushLocalFullWidth(m) else null;
     defer if (local) |scope_local| scope_local.end();
     const budget = try ProjectionBudget.group(m, reqs, widths);
     defer budget.end();
@@ -1451,7 +1448,7 @@ fn dsv41DraftMeasuredHeads(
     const scope = try dsv41_model.enterForward(m, req);
     defer scope.endForward();
     if (tp.isLost()) return error.TpLost;
-    const local = if (m.adaptive_tp and tp.isLead() and tp.shared().size > 1 and !@import("dsv41_mode.zig").dsparkSharded(m)) try @import("dsv41_mode.zig").pushLocalFullWidth(m) else null;
+    const local = if (m.adaptive_tp and tp.isLead() and tp.shared().size > 1 and !@import("dsv41_forward_call.zig").dsparkSharded(m)) try @import("dsv41_forward_call.zig").pushLocalFullWidth(m) else null;
     defer if (local) |scope_local| scope_local.end();
     const budget = try ProjectionBudget.one(m, req, limit orelse m.cfg.dspark.block);
     defer budget.end();
@@ -1487,7 +1484,7 @@ pub fn dsv41DraftMeasuredSampled(
     const scope = try dsv41_model.enterForward(m, req);
     defer scope.endForward();
     if (tp.isLost()) return error.TpLost;
-    const local = if (m.adaptive_tp and tp.isLead() and tp.shared().size > 1 and !@import("dsv41_mode.zig").dsparkSharded(m)) try @import("dsv41_mode.zig").pushLocalFullWidth(m) else null;
+    const local = if (m.adaptive_tp and tp.isLead() and tp.shared().size > 1 and !@import("dsv41_forward_call.zig").dsparkSharded(m)) try @import("dsv41_forward_call.zig").pushLocalFullWidth(m) else null;
     defer if (local) |scope_local| scope_local.end();
     const budget = try ProjectionBudget.one(m, req, limit orelse m.cfg.dspark.block);
     defer budget.end();
@@ -1610,7 +1607,7 @@ pub fn dsv41FinishImpl(self: *Trunk, ctx: *ForwardCtx, accepted: usize) !void {
 }
 
 const dsv41_plan = @import("dsv41_plan.zig");
-const dsv41_macro = @import("dsv41_macro.zig");
+const dsv41_macro = @import("dsv41_forward_call.zig");
 
 fn reqIdOf(req: ?*dsv41_model.Request) u64 {
     return if (req) |r| @intFromPtr(r) else 0;
@@ -2419,13 +2416,13 @@ test "dsv41 microbatch: tpMicrobatchEnabledWith and microbatchSplit alignment" {
     try t.expect(!dsv41_model.tpMicrobatchEnabledWith("off"));
     try t.expect(!dsv41_model.tpMicrobatchEnabledWith("FALSE"));
 
-    const saved_force = dsv41_model.force_tp_microbatch_for_test;
-    const saved_min = dsv41_model.tp_microbatch_min_rows_for_test;
-    const saved_sp = dsv41_model.tp_sp_sim_for_test;
+    const saved_force = dsv41_model.force_tp_microbatch_for_test.*;
+    const saved_min = dsv41_model.tp_microbatch_min_rows_for_test.*;
+    const saved_sp = dsv41_model.tp_sp_sim_for_test.*;
     defer {
-        dsv41_model.force_tp_microbatch_for_test = saved_force;
-        dsv41_model.tp_microbatch_min_rows_for_test = saved_min;
-        dsv41_model.tp_sp_sim_for_test = saved_sp;
+        dsv41_model.force_tp_microbatch_for_test.* = saved_force;
+        dsv41_model.tp_microbatch_min_rows_for_test.* = saved_min;
+        dsv41_model.tp_sp_sim_for_test.* = saved_sp;
     }
 
     var m: dsv41_model.Model = undefined;
@@ -2439,12 +2436,12 @@ test "dsv41 microbatch: tpMicrobatchEnabledWith and microbatchSplit alignment" {
     m.borrowable_pools = false;
 
     // TP1 without test force returns null.
-    dsv41_model.force_tp_microbatch_for_test = false;
-    dsv41_model.tp_microbatch_min_rows_for_test = null;
+    dsv41_model.force_tp_microbatch_for_test.* = false;
+    dsv41_model.tp_microbatch_min_rows_for_test.* = null;
     try t.expectEqual(@as(?usize, null), dsv41_model.microbatchSplit(&m, 8192, dsv41_weights.SPAN, 20));
 
     // TP active (via test seam): aligns to 16, ratio=2, and SPAN=256 when L >= 512.
-    dsv41_model.force_tp_microbatch_for_test = true;
+    dsv41_model.force_tp_microbatch_for_test.* = true;
     try t.expectEqual(@as(?usize, null), dsv41_model.microbatchSplit(&m, 1, dsv41_weights.SPAN, 20));
     try t.expectEqual(@as(?usize, null), dsv41_model.microbatchSplit(&m, 16, dsv41_weights.SPAN, 20));
     try t.expectEqual(@as(?usize, null), dsv41_model.microbatchSplit(&m, 1024, dsv41_weights.SPAN, 20));
@@ -2456,9 +2453,9 @@ test "dsv41 microbatch: tpMicrobatchEnabledWith and microbatchSplit alignment" {
 
     // Non-power-of-2 TP shard sizes also align `half` so sharded Engram/indexer splits stay exact.
     {
-        const prev_sim = dsv41_model.tp_sp_sim_for_test;
-        defer dsv41_model.tp_sp_sim_for_test = prev_sim;
-        dsv41_model.tp_sp_sim_for_test = 3;
+        const prev_sim = dsv41_model.tp_sp_sim_for_test.*;
+        defer dsv41_model.tp_sp_sim_for_test.* = prev_sim;
+        dsv41_model.tp_sp_sim_for_test.* = 3;
         const h3 = dsv41_model.microbatchSplit(&m, 2064, dsv41_weights.SPAN, 20) orelse return error.TestUnexpectedResult;
         try t.expectEqual(@as(usize, 0), h3 % 3);
         try t.expectEqual(@as(usize, 0), h3 % 16);
@@ -2661,13 +2658,13 @@ test "dsv41 microbatch: 2-microbatch encoder pass matches unsplit output and KV 
         }
     };
 
-    const saved_force = dsv41_model.force_tp_microbatch_for_test;
-    const saved_min = dsv41_model.tp_microbatch_min_rows_for_test;
-    const saved_sp = dsv41_model.tp_sp_sim_for_test;
+    const saved_force = dsv41_model.force_tp_microbatch_for_test.*;
+    const saved_min = dsv41_model.tp_microbatch_min_rows_for_test.*;
+    const saved_sp = dsv41_model.tp_sp_sim_for_test.*;
     defer {
-        dsv41_model.force_tp_microbatch_for_test = saved_force;
-        dsv41_model.tp_microbatch_min_rows_for_test = saved_min;
-        dsv41_model.tp_sp_sim_for_test = saved_sp;
+        dsv41_model.force_tp_microbatch_for_test.* = saved_force;
+        dsv41_model.tp_microbatch_min_rows_for_test.* = saved_min;
+        dsv41_model.tp_sp_sim_for_test.* = saved_sp;
     }
 
     // Chunk 1 runs encoder-only `extendState` (48 tokens), chunk 2 runs full `extendSpan` (64 tokens)
@@ -2702,9 +2699,9 @@ test "dsv41 microbatch: 2-microbatch encoder pass matches unsplit output and KV 
     const Arm = struct { mb: bool, span: usize = 16, sp: ?usize = null, ablation: ?@import("../ablation.zig").Active = null };
     const runTwoChunks = struct {
         fn run(mod: *dsv41_model.Model, a: std.mem.Allocator, c1: []const u32, c2: []const u32, arm: Arm) !Snapshot {
-            dsv41_model.force_tp_microbatch_for_test = arm.mb;
-            dsv41_model.tp_microbatch_min_rows_for_test = if (arm.mb) 48 else null;
-            dsv41_model.tp_sp_sim_for_test = arm.sp;
+            dsv41_model.force_tp_microbatch_for_test.* = arm.mb;
+            dsv41_model.tp_microbatch_min_rows_for_test.* = if (arm.mb) 48 else null;
+            dsv41_model.tp_sp_sim_for_test.* = arm.sp;
             dsv41_model.resetState(mod);
             (try dsv41_model.ensureState(mod)).ablation = arm.ablation;
             try dsv41_forward.extendState(mod, c1, arm.span, null, &.{});
@@ -2820,9 +2817,9 @@ test "dsv41 microbatch: 2-microbatch encoder pass matches unsplit output and KV 
         var ids_odd2: [65]u32 = undefined;
         for (&ids_odd2, 0..) |*v, i| v.* = @intCast((i * 11 + 3) % cfg.vocab);
         try t.expectEqual(@as(?usize, 32), blk: {
-            dsv41_model.force_tp_microbatch_for_test = true;
-            dsv41_model.tp_microbatch_min_rows_for_test = 48;
-            dsv41_model.tp_sp_sim_for_test = null;
+            dsv41_model.force_tp_microbatch_for_test.* = true;
+            dsv41_model.tp_microbatch_min_rows_for_test.* = 48;
+            dsv41_model.tp_sp_sim_for_test.* = null;
             break :blk dsv41_model.microbatchSplit(m, ids_odd2.len, 16, 2);
         });
 
@@ -2833,9 +2830,9 @@ test "dsv41 microbatch: 2-microbatch encoder pass matches unsplit output and KV 
         try expectSame(ref_eng, got_eng, 5e-3);
 
         // Fault injection mid-encoder during `runEncoderMicrobatch` with `defer_expand = true` (unwinding live pend_a/pend_b/fa/fb).
-        dsv41_model.force_tp_microbatch_for_test = true;
-        dsv41_model.tp_microbatch_min_rows_for_test = 48;
-        dsv41_model.tp_sp_sim_for_test = null;
+        dsv41_model.force_tp_microbatch_for_test.* = true;
+        dsv41_model.tp_microbatch_min_rows_for_test.* = 48;
+        dsv41_model.tp_sp_sim_for_test.* = null;
         var faults_hit: usize = 0;
         for ([_]u64{ 1, 5, 15, 30, 60, 100, 150 }) |k| {
             dsv41_model.resetState(m);
@@ -3696,7 +3693,7 @@ test "dsv41 static TP caches full_markov_head once in bf16 with bit-identical dr
     tp.shared().rank = 0;
     tp.setPlannedSize(2);
     tp.shared().loopback_all_gather_for_test = true;
-    dsv41_forward.markov_head_gathers_for_test = 0;
+    dsv41_forward.markov_head_gathers_for_test.* = 0;
 
     // 1. Leader first draft gathers and caches full_markov_head once in bf16; 2nd draft + draftBatch reuse cache.
     var d1: dsv41_forward.Draft = undefined;
@@ -3705,7 +3702,7 @@ test "dsv41 static TP caches full_markov_head once in bf16 with bit-identical dr
         const scope = try dsv41_model.enterForward(m, &req0);
         defer scope.endForward();
         d1 = try dsv41_forward.draftMeasured(m, 0, .full, 2, null);
-        try t.expectEqual(@as(usize, 1), dsv41_forward.markov_head_gathers_for_test);
+        try t.expectEqual(@as(usize, 1), dsv41_forward.markov_head_gathers_for_test.*);
         try t.expect(m.full_markov_head_cached);
         const cached = m.full_markov_head orelse return error.TestUnexpectedResult;
         try t.expectEqual(mlx.mlx_dtype.bfloat16, mlx.mlx_array_dtype(cached));
@@ -3726,7 +3723,7 @@ test "dsv41 static TP caches full_markov_head once in bf16 with bit-identical dr
         try t.expectEqualSlices(f32, want_half, got_mh[local_vocab * rank_sz .. vocab * rank_sz]);
 
         d2 = try dsv41_forward.draftMeasured(m, 0, .full, 2, null);
-        try t.expectEqual(@as(usize, 1), dsv41_forward.markov_head_gathers_for_test);
+        try t.expectEqual(@as(usize, 1), dsv41_forward.markov_head_gathers_for_test.*);
     }
     defer d1.deinit();
     defer d2.deinit();
@@ -3737,7 +3734,7 @@ test "dsv41 static TP caches full_markov_head once in bf16 with bit-identical dr
     var drafts: [2]dsv41_forward.Draft = undefined;
     try dsv41_forward.draftBatch(m, &.{ &req0, &req1 }, &.{ 0, 2 }, &.{ 2, 2 }, .full, &drafts);
     for (&drafts) |*d| d.deinit();
-    try t.expectEqual(@as(usize, 1), dsv41_forward.markov_head_gathers_for_test);
+    try t.expectEqual(@as(usize, 1), dsv41_forward.markov_head_gathers_for_test.*);
 
     // 2. Follower gathers once, latches full_markov_head_cached without retaining tensor, and skips subsequent gathers.
     m.freeFullMarkovHead();
@@ -3748,13 +3745,13 @@ test "dsv41 static TP caches full_markov_head once in bf16 with bit-identical dr
         defer scope.endForward();
         var f1 = try dsv41_forward.draftMeasured(m, 0, .full, 2, null);
         defer f1.deinit();
-        try t.expectEqual(@as(usize, 2), dsv41_forward.markov_head_gathers_for_test);
+        try t.expectEqual(@as(usize, 2), dsv41_forward.markov_head_gathers_for_test.*);
         try t.expect(m.full_markov_head_cached);
         try t.expect(m.full_markov_head == null);
 
         var f2 = try dsv41_forward.draftMeasured(m, 0, .full, 2, null);
         defer f2.deinit();
-        try t.expectEqual(@as(usize, 2), dsv41_forward.markov_head_gathers_for_test);
+        try t.expectEqual(@as(usize, 2), dsv41_forward.markov_head_gathers_for_test.*);
     }
 
     // 3. Dry-plan recording never captures a transient dry buffer into full_markov_head.

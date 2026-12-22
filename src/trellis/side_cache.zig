@@ -112,12 +112,16 @@ pub fn SideCache(comptime K: type, comptime n: usize) type {
     };
 }
 
-/// Int scalars by value, as kernels take their sizes.
-var ints: SideCache(c_int, 256) = .{};
+/// Int scalars by value, as kernels take their sizes (process-wide cell owned by `trellis.o`).
+pub const ints_cell = mlx.shared_cell.SharedOwned(.trellis, SideCache(c_int, 256), "trellis_side_cache_ints", .{});
+
+/// BF16 sigmoid LUT cache for `src/hc_prefill.zig` (process-wide cell owned by `trellis.o`).
+pub const hc_sigmoid_cell = mlx.shared_cell.SharedOwned(.trellis, SideCache(void, 1), "trellis_side_cache_hc_sigmoid", .{});
 
 /// A 0-d int32 scalar of `v` on `side`, the cache's.
 pub fn int(side: u1, v: c_int) error{ HostArrayRefused, CacheFillDry }!mlx.mlx_array {
-    return ints.get(side, v) orelse ints.put(side, v, mlx.mlx_array_new_int(v));
+    const cache = ints_cell.get();
+    return cache.get(side, v) orelse cache.put(side, v, mlx.mlx_array_new_int(v));
 }
 
 const testing = std.testing;

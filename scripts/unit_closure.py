@@ -6,9 +6,11 @@ Zig keys compilation cache invalidation on every source file reachable through
 stay within its allowed import closure so single-unit edits recompile only that
 unit instead of pulling the monolithic graph.
 
-Planned units:
-  sushibar, gen-metallib, cooler, trellis, qwen4, dsv41, step5,
-  bento, engine, host
+Enforced units (22):
+  shared_cells, sushibar, gen-metallib, cooler, trellis, engram, media,
+  qwen4_forward, qwen4, dsv41_forward, dsv41, step5, mistral5,
+  bento_core, bento_codecs, bento_qwen4, bento_dsv41, bento_step5,
+  bento_mistral5, bento_cli, engine, server_api, host (+ metallib_resolve)
 
 Usage:
   python3 scripts/unit_closure.py --report [unit ...]
@@ -276,13 +278,110 @@ def _is_webp_impl(path):
     return path.startswith("src/webp/")
 
 
-def _make_arch_allow(arch):
+QWEN4_FORWARD_FILES = {
+    "src/qwen4/forward_unit.zig",
+    "src/qwen4/forward_exports.zig",
+    "src/qwen4/forward_host_policy_exports.zig",
+    "src/qwen4/qwen4_forward.zig",
+    "src/qwen4/qwen4_attn.zig",
+    "src/qwen4/qwen4_attn_kernels.zig",
+    "src/qwen4/qwen4_moe.zig",
+    "src/qwen4/qwen4_mtp.zig",
+    "src/qwen4/qwen4_mtp_batch.zig",
+    "src/qwen4/qwen4_hc.zig",
+    "src/qwen4/qwen4_hc_pick.zig",
+    "src/qwen4/qwen4_gdn.zig",
+    "src/qwen4/gdn_decode.zig",
+    "src/qwen4/qwen4_qsa.zig",
+    "src/qwen4/qwen4_qsa_attn.zig",
+    "src/qwen4/qwen4_qsa_gather.zig",
+    "src/qwen4/qwen4_qsa_select.zig",
+    "src/qwen4_forward_unit.zig",
+}
+
+QWEN4_UPPER_FILES = {
+    "src/qwen4/unit.zig",
+    "src/qwen4/arch.zig",
+    "src/qwen4/qwen4_bill.zig",
+    "src/qwen4/qwen4_chat.zig",
+    "src/qwen4/qwen4_contract.zig",
+    "src/qwen4/qwen4_cooler.zig",
+    "src/qwen4/qwen4_cost_profile.zig",
+    "src/qwen4/qwen4_drafter.zig",
+    "src/qwen4/qwen4_encode_plan.zig",
+    "src/qwen4/qwen4_flags.zig",
+    "src/qwen4/qwen4_kld.zig",
+    "src/qwen4/qwen4_load.zig",
+    "src/qwen4/qwen4_media.zig",
+    "src/qwen4/qwen4_plan.zig",
+    "src/qwen4/qwen4_prefix.zig",
+    "src/qwen4/qwen4_sample_plan.zig",
+    "src/qwen4/qwen4_sched.zig",
+    "src/qwen4/qwen_vision.zig",
+    "src/qwen4_unit.zig",
+}
+
+DSV41_FORWARD_FILES = {
+    "src/dsv41/forward_unit.zig",
+    "src/dsv41/forward_exports.zig",
+    "src/dsv41/forward_host_policy_exports.zig",
+    "src/dsv41/dsv41_kernels.zig",
+    "src/dsv41/dsv41_weights.zig",
+    "src/dsv41/dsv41_mla_plan.zig",
+    "src/dsv41/dsv41_mla_joined.zig",
+    "src/dsv41/dsv41_mla.zig",
+    "src/dsv41/dsv41_moe.zig",
+    "src/dsv41/dsv41_model.zig",
+    "src/dsv41/dsv41_forward.zig",
+    "src/dsv41/dsv41_mode.zig",
+    "src/dsv41/dsv41_snapshot.zig",
+    "src/dsv41/dsv41_projection.zig",
+    "src/dsv41/dsv41_stream.zig",
+    "src/dsv41/dsv41_macro.zig",
+    "src/dsv41/dsv41_packed_prefill.zig",
+    "src/dsv41/dsv41_warm.zig",
+    "src/dsv41/dsv41_model_test.zig",
+    "src/dsv41_forward_unit.zig",
+}
+
+DSV41_UPPER_FILES = {
+    "src/dsv41/unit.zig",
+    "src/dsv41/arch.zig",
+    "src/dsv41/dsv41_adaptive.zig",
+    "src/dsv41/dsv41_bill.zig",
+    "src/dsv41/dsv41_borrow.zig",
+    "src/dsv41/dsv41_chat.zig",
+    "src/dsv41/dsv41_contract.zig",
+    "src/dsv41/dsv41_drafter.zig",
+    "src/dsv41/dsv41_dspark.zig",
+    "src/dsv41/dsv41_encode_plan.zig",
+    "src/dsv41/dsv41_flags.zig",
+    "src/dsv41/dsv41_load.zig",
+    "src/dsv41/dsv41_media.zig",
+    "src/dsv41/dsv41_pipelines.zig",
+    "src/dsv41/dsv41_plan.zig",
+    "src/dsv41/dsv41_prefix.zig",
+    "src/dsv41/dsv41_sample_plan.zig",
+    "src/dsv41/dsv41_sched.zig",
+    "src/dsv41/dsv41_serving.zig",
+    "src/dsv41/dsv41_state.zig",
+    "src/dsv41/dsv41_thought_point.zig",
+    "src/dsv41/dsv41_transfer.zig",
+    "src/dsv41/dsv41_vision.zig",
+    "src/dsv41/kld_capture.zig",
+    "src/dsv41_unit.zig",
+}
+
+
+def _make_arch_allow(arch, forbidden_own=()):
     other_arches = tuple(f"src/{a}/" for a in ALL_ARCH_FOLDERS if a != arch)
     other_kernels = tuple(f"src/kernels/{a}/" for a in ALL_ARCH_FOLDERS if a != arch)
 
     def _allow(path):
         if path in COMMON_LEAVES:
             return True
+        if path in forbidden_own:
+            return False
         if path == "src/arch/registry.zig":
             return False
         if path in ENGRAM_IMPL_FILES or path in MEDIA_IMPL_FILES or _is_webp_impl(path):
@@ -518,15 +617,27 @@ UNITS = {
     },
     "qwen4": {
         "root": "src/qwen4/unit.zig",
-        "allow": _make_arch_allow("qwen4"),
+        "allow": _make_arch_allow("qwen4", QWEN4_FORWARD_FILES),
         "tensor_host": "src/trellis_unit_host.zig",
-        "target_note": "isolated arch unit (Wave 2C)",
+        "target_note": "isolated arch model/serving unit (Wave C1a)",
+    },
+    "qwen4_forward": {
+        "root": "src/qwen4/forward_unit.zig",
+        "allow": _make_arch_allow("qwen4", QWEN4_UPPER_FILES),
+        "tensor_host": "src/trellis_unit_host.zig",
+        "target_note": "isolated arch forward compute unit (Wave C1a)",
     },
     "dsv41": {
         "root": "src/dsv41/unit.zig",
-        "allow": _make_arch_allow("dsv41"),
+        "allow": _make_arch_allow("dsv41", DSV41_FORWARD_FILES),
         "tensor_host": "src/trellis_unit_host.zig",
-        "target_note": "isolated arch unit (Wave 2C)",
+        "target_note": "isolated arch model/serving unit (Wave C1a)",
+    },
+    "dsv41_forward": {
+        "root": "src/dsv41/forward_unit.zig",
+        "allow": _make_arch_allow("dsv41", DSV41_UPPER_FILES),
+        "tensor_host": "src/trellis_unit_host.zig",
+        "target_note": "isolated arch forward compute unit (Wave C1a)",
     },
     "step5": {
         "root": "src/step5/unit.zig",
@@ -616,7 +727,9 @@ UNIT_ORDER = (
     "cooler",
     "trellis",
     "qwen4",
+    "qwen4_forward",
     "dsv41",
+    "dsv41_forward",
     "step5",
     "mistral5",
     "bento",

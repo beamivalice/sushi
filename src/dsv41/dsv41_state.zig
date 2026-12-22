@@ -2,8 +2,8 @@
 //! requests, and the streams its routed experts come through. They live in `Trunk.arch_state.dsv41` (`arch/arch_state.zig`).
 const std = @import("std");
 const trunk = @import("../trunk.zig");
-const dsv41_model = @import("dsv41_model.zig");
-const dsv41_stream = @import("dsv41_stream.zig");
+const dsv41_model = @import("dsv41_forward_call.zig");
+const dsv41_stream = @import("dsv41_forward_call.zig");
 const dsv41_borrow = @import("dsv41_borrow.zig");
 const group_spec_policy = @import("../group_spec_policy.zig");
 const mlx = @import("../tensor.zig");
@@ -12,8 +12,8 @@ const Trunk = trunk.Trunk;
 /// The model-lifetime state.
 pub const State = struct {
     model: ?*dsv41_model.Model = null,
-    experts: ?*dsv41_stream.Stream = null,
-    stq_experts: ?*dsv41_stream.StqStream = null,
+    experts: ?*dsv41_stream.StreamOpaque = null,
+    stq_experts: ?*dsv41_stream.StqStreamOpaque = null,
     /// What `lendOwn` replaced, for `endOwn`.
     own_run: ?dsv41_model.Lent = null,
     loader_weights: ?*trunk.Weights = null,
@@ -29,12 +29,11 @@ pub const State = struct {
             self.model = null;
         }
         if (self.experts) |st| {
-            allocator.destroy(st);
+            dsv41_stream.streamDestroy(allocator, st);
             self.experts = null;
         }
         if (self.stq_experts) |st| {
-            st.deinit();
-            allocator.destroy(st);
+            dsv41_stream.stqStreamDestroy(allocator, st);
             self.stq_experts = null;
         }
         self.group_sched = .{};
@@ -73,6 +72,10 @@ pub const State = struct {
         const own: ?dsv41_model.Lent = if (m.serves_rows and m.bound == null) dsv41_model.lendOwn(m) else null;
         defer if (own) |l| l.end();
         dsv41_model.resetState(m);
+    }
+
+    pub fn stqHasBorrow(self: *const State) bool {
+        return if (self.stq_experts) |x| dsv41_model.stqStreamHasBorrow(x) else false;
     }
 };
 
@@ -116,12 +119,12 @@ pub fn modelOf(t: *const Trunk) ?*dsv41_model.Model {
 }
 
 /// The mxfp4 expert stream on `t`; null on an STQ pack or a non-DeepSeek model.
-pub fn expertsOf(t: *const Trunk) ?*dsv41_stream.Stream {
+pub fn expertsOf(t: *const Trunk) ?*dsv41_stream.StreamOpaque {
     return if (t.arch_state.get(State)) |s| s.experts else null;
 }
 
 /// The STQ expert stream on `t`; null on an mxfp4 pack or a non-DeepSeek model.
-pub fn stqExpertsOf(t: *const Trunk) ?*dsv41_stream.StqStream {
+pub fn stqExpertsOf(t: *const Trunk) ?*dsv41_stream.StqStreamOpaque {
     return if (t.arch_state.get(State)) |s| s.stq_experts else null;
 }
 

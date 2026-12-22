@@ -42,6 +42,59 @@ const Arr = mlx.mlx_array;
 
 // ── Shared QSA / MTP / Plans leaf data structures ──
 
+pub const GDN_MAX_SEQ: c_int = 9;
+pub const GdnGeometry = struct { hk: c_int, hv: c_int, dk: c_int, dv: c_int };
+pub const QSA_ATTN_PACKED_MAX_S: c_int = 40;
+pub const QSA_DENSE_REBUILD_MAX_KV: c_int = 65_536;
+pub const QSA_GATHER_MIN_KV_DEFAULT: c_int = 8192;
+pub const QSA_GATHER_MIN_KV_NAX: c_int = 2052;
+
+/// Maximum speculative verify width for a Qwen4 config (`mtp.MAX_DEPTH + 1`).
+pub fn maxSpecVerifyRowsFor(_: *const model.ModelConfig) usize {
+    return @intCast(mtp_mod.MAX_DEPTH + 1);
+}
+
+pub fn offloadDeferTokens(cfg: *const model.ModelConfig, is_mtp: bool) usize {
+    if (std.c.getenv("SUSHI_KV_OFFLOAD_BENCH_HYDRATE_TOKENS")) |raw| {
+        const s = std.mem.sliceTo(raw, 0);
+        if (s.len > 0 and !std.mem.eql(u8, s, "0")) return 256;
+    }
+    const budget: usize = cfg.indexer_budget;
+    if (budget == 0) return 256;
+    const margin: usize = if (is_mtp) 64 else 128;
+    return budget -| margin;
+}
+
+pub const Qwen4MtpOut = struct {
+    logits: mlx.mlx_array,
+    stream: mlx.mlx_array,
+    mixed: mlx.mlx_array = .{ .ctx = null },
+};
+
+pub const Qwen4MtpProject = enum {
+    /// Every row's logits + the full `[B,S,hc*H]` stream (fixture oracles).
+    all_rows,
+    /// The LAST row only: `h` is sliced BEFORE the mixer, so `logits` is
+    /// `[B,1,V]` and `stream` is that one row.
+    last_row,
+    /// No logits at all (history append): mixer + lm_head are skipped and
+    /// `logits` comes back null; `stream` is the full `[B,S,hc*H]`.
+    none,
+    /// The LAST row's mixer output in `mixed`, and NO lm_head: the draft
+    /// rerank path shortlists through its own coarse head, so the 248320-
+    /// wide projection — 675 MB, the single biggest read in a draft step —
+    /// never runs. `logits` comes back null; `stream` is the last row.
+    mixed_last_row,
+};
+
+pub const Qwen4MtpBatchRow = struct {
+    st: *Qwen4MtpState,
+    stream: mlx.mlx_array,
+    token_ids: mlx.mlx_array,
+    pos_offset: c_int,
+    mrope_ctx: ?mrope_mod.PositionContext = null,
+};
+
 /// Which arm served one qwen4_exp full-attention call.
 pub const QsaArm = enum(u2) { mask = 0, decode_gather = 1, verify_gather = 2, prefill_gather = 3 };
 

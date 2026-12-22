@@ -17,8 +17,7 @@ const exl3 = @import("sushi_trellis");
 const GemmScope = exl3.linear.GemmScope;
 
 const dsv41_model = @import("dsv41_model.zig");
-const dsv41_plan = @import("dsv41_plan.zig");
-const dsv41_state = @import("dsv41_state.zig");
+const types = @import("dsv41_types.zig");
 const w_mod = @import("dsv41_weights.zig");
 const sc_mod = @import("dsv41_scope.zig");
 const qat_mod = @import("dsv41_qat.zig");
@@ -178,13 +177,13 @@ pub fn macroAvailFor(live_avail: u64, ledger_room: ?u64, engram_host_bytes: u64)
 pub fn chunkMaxFor(xfm: *const trunk.Trunk, ctx: *const trunk.ForwardCtx, base_step: usize) usize {
     if (!enabled() or base_step < 512 or tp.on()) return base_step;
     const eng = xfm.expert_stream orelse return base_step;
-    const m = dsv41_state.modelOf(xfm) orelse return base_step;
-    const p = dsv41_plan.forwardPlans(m) orelse return base_step;
+    const m = types.upper.modelOf(xfm) orelse return base_step;
+    const p = types.forwardPlans(m) orelse return base_step;
     if (p.region_rows == 0 or base_step != p.region_rows or base_step < m.cfg.window) return base_step;
     if (!staticEligible(m, eng)) return base_step;
     const vision: ?dsv41_model.VisionRows = if (ctx.vision_embeddings) |ve| .{ .rows = ve, .offset = ctx.vision_splice_offset } else null;
     if (!visionReady(m, vision)) return base_step;
-    if (dsv41_state.requestOf(ctx)) |req| {
+    if (types.upper.requestOf(ctx)) |req| {
         if (req.ablation != null) return base_step;
         if (req.state) |*st| {
             if (st.verify != null or m.drafting(st) or st.ablation != null) return base_step;
@@ -261,7 +260,7 @@ fn visionReady(m: *const Model, vision: ?dsv41_model.VisionRows) bool {
 pub fn canRun(m: *const Model, n: usize, vision: ?dsv41_model.VisionRows, engine: ?*expert_stream.Engine) bool {
     if (!enabled() or !visionReady(m, vision)) return false;
     const eng = engine orelse return false;
-    const p = dsv41_plan.forwardPlans(m) orelse return false;
+    const p = types.forwardPlans(m) orelse return false;
     const sub_max = p.region_rows;
     if (sub_max < 512 or sub_max < m.cfg.window or n <= sub_max or n <= m.cfg.window) return false;
     if (!staticEligible(m, eng)) return false;
@@ -386,7 +385,7 @@ pub fn runWithAhead(m: *Model, ids: []const u32, vision: ?dsv41_model.VisionRows
     const gpa = m.gpa;
     const c = &m.cfg;
     const split = m.ced_split orelse return error.Dsv41NoCedSplit;
-    const p = dsv41_plan.forwardPlans(m) orelse return error.Dsv41NoCedSplit;
+    const p = types.forwardPlans(m) orelse return error.Dsv41NoCedSplit;
     const sub_max = p.region_rows;
     const N = ids.len;
     if (sub_max == 0 or N <= sub_max or N <= c.window) return error.Dsv41NoCedSplit;

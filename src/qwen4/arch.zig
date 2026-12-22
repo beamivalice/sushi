@@ -1,17 +1,17 @@
 //! Flash-Next (`qwen4_exp`) as the registry sees it: its one public face.
 const std = @import("std");
-const qwen4_forward = @import("qwen4_forward.zig");
+const qwen4_forward = @import("qwen4_forward_call.zig");
 const qwen4_exp = @import("qwen4_exp.zig");
 const qwen4_common = @import("qwen4_common.zig");
 const mlx = @import("../tensor.zig");
 const trunk = @import("../trunk.zig");
 const qwen4_state = @import("qwen4_state.zig");
 const qwen4_sched = @import("qwen4_sched.zig");
-const qwen4_qsa_select = @import("qwen4_qsa_select.zig");
-const qwen4_qsa_gather = @import("qwen4_qsa_gather.zig");
+const qwen4_qsa_select = qwen4_forward;
+const qwen4_qsa_gather = qwen4_forward;
 const qwen4_qsa_state = @import("qwen4_qsa_state.zig");
-const qwen4_mtp = @import("qwen4_mtp.zig");
-const qwen4_hc = @import("qwen4_hc.zig");
+const qwen4_mtp = qwen4_forward;
+const qwen4_hc = qwen4_forward;
 const qwen4_ssm_group = @import("qwen4_ssm_group.zig");
 const unit_call = @import("../unit_call.zig");
 const layer_weights = @import("../layer_weights.zig");
@@ -73,11 +73,16 @@ const StateHooks = struct {
     }
 };
 
-comptime {
-    unit_call.verifySigs(qwen4_state.HookSigs, StateHooks);
-    if (!@import("build_options").host_tier) {
+pub fn exportStateHooks() void {
+    comptime {
+        unit_call.verifySigs(qwen4_state.HookSigs, StateHooks);
         unit_call.exportAll("sushi_qwen4_state_", StateHooks);
     }
+}
+
+comptime {
+    unit_call.verifySigs(qwen4_state.HookSigs, StateHooks);
+    if (!@import("build_options").host_tier) exportStateHooks();
 }
 
 fn loadState(self: *State, args: arch_handle.InitArgs) anyerror!?Trunk.ExpertStreamParts {
@@ -267,10 +272,10 @@ pub const kv_offload = bill.kv_offload;
 pub const offload = @import("qwen4_offload.zig");
 
 pub const kernels = struct {
-    pub const batchedGatherOn = @import("qwen4_qsa_attn.zig").qsaBatchedGatherOn;
-    pub const batchedGatherFloor = @import("qwen4_qsa_attn.zig").qsaBatchedGatherFloor;
+    pub const batchedGatherOn = qwen4_forward.qsaBatchedGatherOn;
+    pub const batchedGatherFloor = qwen4_forward.qsaBatchedGatherFloor;
     pub const scoreFusedFor = qwen4_qsa_select.qsaScoreFusedActiveFor;
-    pub const warmEnvCaches = @import("qwen4_qsa_attn.zig").warmQsaEnvCaches;
+    pub const warmEnvCaches = qwen4_forward.warmQsaEnvCaches;
     pub const diagArmed = @import("qwen4_profile_env.zig").profileArmed;
 
     pub fn sharedFoldEngaged() void {
@@ -509,7 +514,7 @@ pub const coolerGap = qwen4_cooler.coolerGap;
 /// The pipeline manifest a Qwen load reads and writes (`arch/cooler_pipelines.zig`): kernels follow the pack's shapes
 /// and formats, never its weights, so two packs alike in these share one.
 /// The served warm's packed gather past the indexer's budget (`qwen4_qsa.warmPackedGather`), over the warm's cache.
-pub const warmPackedGather = @import("qwen4_qsa.zig").warmPackedGather;
+pub const warmPackedGather = qwen4_forward.warmPackedGather;
 
 /// Output logit dtypes emitted by forward passes, preserving sample-arena sizing contracts during warm.
 pub const warm_logits_dtypes: []const mlx.mlx_dtype = &.{.bfloat16};
@@ -905,6 +910,12 @@ pub const runtime_traits: traits.RuntimeTraits = traits.make(traits.RuntimeTrait
 });
 
 pub const PrefixTypes = traits.PrefixTraits(void, void);
+pub const host_prefix_traits: PrefixTypes = traits.make(
+    PrefixTypes,
+    .{
+        .disk_layout_key = prefix.diskLayoutKey,
+    },
+);
 pub const prefix_traits: PrefixTypes = traits.make(
     PrefixTypes,
     .{
@@ -918,6 +929,14 @@ pub const prefix_traits: PrefixTypes = traits.make(
 );
 
 pub const SpecTypes = traits.SpecTraits(drafter.Head, drafter.Cache);
+pub const host_spec_traits: SpecTypes = traits.make(
+    SpecTypes,
+    .{
+        .kinds = &drafter.kinds,
+        .head_kind = drafter.head_kind,
+        .batches_head_rows = drafter.batches_head_rows,
+    },
+);
 pub const spec_traits: SpecTypes = traits.make(
     SpecTypes,
     .{

@@ -18,9 +18,9 @@ const dsv41_borrow = @import("dsv41_borrow.zig");
 const thought_point = @import("dsv41_thought_point.zig");
 const dsv41_config = @import("dsv41_config.zig");
 const dsv41_loop = @import("dsv41_loop.zig");
-const dsv41_model = @import("dsv41_model.zig");
-const dsv41_forward = @import("dsv41_forward.zig");
-const dsv41_snapshot = @import("dsv41_snapshot.zig");
+const dsv41_model = @import("dsv41_forward_call.zig");
+const dsv41_forward = @import("dsv41_forward_call.zig");
+const dsv41_snapshot = @import("dsv41_forward_call.zig");
 const dsv41_state = @import("dsv41_state.zig");
 const dsv41_serving = @import("dsv41_serving.zig");
 const log = @import("../log.zig");
@@ -93,7 +93,7 @@ pub fn modelBatches(xfm: *const Trunk) bool {
     return m.serves_rows;
 }
 
-const packed_prefill = @import("dsv41_packed_prefill.zig");
+const packed_prefill = @import("dsv41_forward_call.zig");
 
 pub const packedMaxTokens = packed_prefill.packedMaxTokens;
 pub const forwardPrefillRows = packed_prefill.forwardPrefillRows;
@@ -1475,7 +1475,7 @@ test "an arch whose request state lives in the model restores into it under its 
     var box: TestSlotBox = .{};
     const slot = box.init(&xfm, &xfm.config, null);
     // A model the hooks only name, and read only as a one-row load.
-    const m = try std.testing.allocator.create(@import("dsv41_model.zig").Model);
+    const m = try std.testing.allocator.create(@import("dsv41_types.zig").Model);
     defer std.testing.allocator.destroy(m);
     m.* = .{
         .gpa = std.testing.allocator,
@@ -2353,8 +2353,8 @@ test "dsv41 rows: c = 8 grouped DSpark allocates up to the hardware joined ceili
         var cfg = ModelConfig{ .model_type = "deepseek_v41", .expert_resident = true };
         cfg.setOwnConfig(try dsv41_config.releaseStqForTest());
         const hw = sched.hwJoinedRowsMax();
-        const w_mod = @import("dsv41_weights.zig");
-        const want_rows: usize = if (!w_mod.shared().exact_matmul and @import("sushi_trellis").kernels.gemmNaxOn()) w_mod.JOINED_NARROW_ROWS else hw;
+        const w_mod = @import("dsv41_types.zig");
+        const want_rows: usize = if (!w_mod.weightsShared().exact_matmul and @import("sushi_trellis").kernels.gemmNaxOn()) w_mod.JOINED_NARROW_ROWS else hw;
         try testing.expectEqual(want_rows, coolerRows(&cfg).rows);
         try testing.expectEqual(@as(?usize, sched.hwJoinedRowsMax()), rowCap(&cfg));
         try testing.expectEqual(@as(usize, 64), store_mod.max_joined_slots);

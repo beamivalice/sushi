@@ -5,10 +5,10 @@ const mlx = @import("../tensor.zig");
 const model_mod = @import("../model.zig");
 const model_weights = @import("../model_weights.zig");
 const Trunk = @import("../trunk.zig").Trunk;
-const dsv41_model = @import("dsv41_model.zig");
-const dsv41_forward = @import("dsv41_forward.zig");
+const dsv41_model = @import("dsv41_forward_call.zig");
+const dsv41_forward = @import("dsv41_forward_call.zig");
 const dsv41_store = @import("dsv41_store.zig");
-const dsv41_model_test = @import("dsv41_model_test.zig");
+const dsv41_model_test = @import("dsv41_fixture_io.zig");
 const dsv41_state = @import("dsv41_state.zig");
 const pool_class = @import("../tensor/pool_class.zig");
 const contract_util = @import("../arch/contract_util.zig");
@@ -33,7 +33,7 @@ pub fn prepare(a: std.mem.Allocator, config: *model_mod.ModelConfig, dir: []cons
 /// While on, the load's expand probe serves the arm its parse did not guess (`dsv41_config.Config.wide_arms`), so a
 /// config that kept the guess prices a wide forward the model does not run.
 pub fn armsAgainstParse(on: bool) void {
-    @import("dsv41_kernels.zig").shared().hc_expand_probe_override = if (on) !@import("sushi_trellis").kernels.gemmNaxOn() else null;
+    @import("dsv41_types.zig").kernelsShared().hc_expand_probe_override = if (on) !@import("sushi_trellis").kernels.gemmNaxOn() else null;
 }
 
 /// What each layer's row stores of the state the model runs hold now: the rows of their buffers (0 where a layer keeps

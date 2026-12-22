@@ -7,7 +7,7 @@
 //! MoE/router/Engram/pipeline/settle to `dsv41_moe.zig` (Tier 1). Higher orchestrators live in
 //! `dsv41_forward.zig`, `dsv41_snapshot.zig`, and `dsv41_warm.zig` (Tier 3) with zero facade re-exports.
 const std = @import("std");
-const shared_cell = @import("../shared_cell.zig");
+const types = @import("dsv41_types.zig");
 const mlx = @import("../tensor.zig");
 const arm_trial = @import("../arm_trial.zig");
 const arch_seats = @import("../arch/prefix_controller.zig");
@@ -16,7 +16,6 @@ const timeline = @import("../timeline_trace.zig");
 const builtin = @import("builtin");
 const cfg_mod = @import("dsv41_config.zig");
 pub const cfg_mod_max_engram = cfg_mod.max_engram;
-const mlx_pages = @import("../tensor_pages.zig");
 const sc_mod = @import("dsv41_scope.zig");
 const qat_mod = @import("dsv41_qat.zig");
 const kernels = @import("dsv41_kernels.zig");
@@ -24,16 +23,12 @@ const engram = @import("dsv41_engram.zig");
 const owned_mod = @import("../owned_weights.zig");
 const model_weights = @import("../model_weights.zig");
 const exl3 = @import("sushi_trellis");
-const expert_usage = @import("../expert_usage.zig");
 const transient_peak = @import("../transient_peak.zig");
 const store_mod = @import("dsv41_store.zig");
-const dsv41_offload = @import("dsv41_offload.zig");
 pub const loop_mod = @import("dsv41_loop.zig");
 pub const lora_mod = @import("dsv41_lora.zig");
 const loop_ops = @import("../tensor/loop_ops.zig");
 const plan_api = @import("../tensor/plan/plan_api.zig");
-const plan_host = @import("../tensor/plan/plan_host.zig");
-const fixed_ring = plan_host.fixed_ring;
 const tp = @import("../tp.zig");
 const w_mod = @import("dsv41_weights.zig");
 const mla = @import("dsv41_mla.zig");
@@ -55,19 +50,11 @@ const State = store_mod.State;
 const SPAN = w_mod.SPAN;
 const NARROW_ROWS = w_mod.NARROW_ROWS;
 const Lin = w_mod.Lin;
-const Embed = w_mod.Embed;
 const BankSet = w_mod.BankSet;
-const Experts = w_mod.Experts;
 const Layer = w_mod.Layer;
-const EngramLayer = w_mod.EngramLayer;
-const DsparkW = w_mod.DsparkW;
-const Rope = w_mod.Rope;
 const Opts = w_mod.Opts;
 const Want = w_mod.Want;
-const Trace = w_mod.Trace;
 const Profile = w_mod.Profile;
-const Inflight = w_mod.Inflight;
-const BuiltBytes = w_mod.BuiltBytes;
 const InitBatch = w_mod.InitBatch;
 const Shared = w_mod.Shared;
 const Unresolved = w_mod.Unresolved;
@@ -79,68 +66,10 @@ const AttnSeg = mla.AttnSeg;
 const DsKeys = mla.DsKeys;
 
 /// The inputs a calibration capture reads off a forward, by the linears that consume them.
-pub const TapKind = enum {
-    /// attn_norm output: wq_a, wkv, the compressor projections and the indexer's weights projection.
-    attn_in,
-    /// q_norm output: wq_b and the indexer's wq_b.
-    q_lora,
-    /// The pooled, normed latent the indexer's key projection reads (index-key owners only).
-    index_latent,
-    /// The attention output after its fp8 round trip, `[L, o_groups, group_in]`: wo_a, one input per group.
-    wo_a_in,
-    /// The grouped projection's output `[L, o_groups * o_lora]`: wo_b.
-    wo_b_in,
-    /// ffn_norm output: the routed experts' gate and up, and the shared expert's.
-    ffn_in,
-    /// The shared expert's SwiGLU: its down projection.
-    shared_act,
-    /// The Engram rows `[L, cols * head_dim]`: the Engram wkv.
-    engram_in,
-    /// The final norm output, every row: the head.
-    head_in,
-    /// The mean of the hc copies entering a DSpark target layer `[L, dim]`: what the draft stages' main projection reads.
-    dspark_in,
-};
+pub const TapKind = types.TapKind;
 
 /// Reads a forward without changing it. Handles are valid for the call only; a sink that keeps one copies it.
-pub const Tap = struct {
-    ctx: *anyopaque,
-    input: *const fn (ctx: *anyopaque, layer: usize, kind: TapKind, x: A) anyerror!void,
-    /// The router's picks `idx` (`[L, k]` int32 expert ids) and the weights `wts` (`[L, k]` f32) the layer applies.
-    routes: *const fn (ctx: *anyopaque, layer: usize, idx: A, wts: A) anyerror!void,
-    /// The routed experts' down-projection inputs `act` (`[n, inter]`, route weight applied) with the expert id of each row (`[n, 1]` int32).
-    expert_act: *const fn (ctx: *anyopaque, layer: usize, act: A, ids: A) anyerror!void,
-};
-
-fn tapKindFromId(id: w_mod.TapId) TapKind {
-    return switch (id) {
-        .attn_in => .attn_in,
-        .q_lora => .q_lora,
-        .index_latent => .index_latent,
-        .wo_a_in => .wo_a_in,
-        .wo_b_in => .wo_b_in,
-        .ffn_in => .ffn_in,
-        .shared_act => .shared_act,
-        .engram_in => .engram_in,
-        .head_in => .head_in,
-        .dspark_in => .dspark_in,
-    };
-}
-
-fn tapInputBridge(raw: *anyopaque, layer: usize, id: w_mod.TapId, x: A) anyerror!void {
-    const t: *const Tap = @ptrCast(@alignCast(raw));
-    return t.input(t.ctx, layer, tapKindFromId(id), x);
-}
-
-fn tapRoutesBridge(raw: *anyopaque, layer: usize, idx: A, wts: A) anyerror!void {
-    const t: *const Tap = @ptrCast(@alignCast(raw));
-    return t.routes(t.ctx, layer, idx, wts);
-}
-
-fn tapExpertActBridge(raw: *anyopaque, layer: usize, act: A, ids: A) anyerror!void {
-    const t: *const Tap = @ptrCast(@alignCast(raw));
-    return t.expert_act(t.ctx, layer, act, ids);
-}
+pub const Tap = types.Tap;
 
 /// The profile when it times this chunk (wide chunks only: decode keeps its schedule).
 fn prof(m: *const Model, rows: usize) ?*Profile {
@@ -156,914 +85,83 @@ fn tapInput(m: *const Model, layer: usize, kind: TapKind, x: A) !void {
     if (m.tap) |t| try t.input(t.ctx, layer, kind, x);
 }
 
-pub const Loop = struct {
-    meta: loop_mod.Meta,
-    depth: usize,
-    entries: []w_mod.EntryW,
-    core: []w_mod.LayerLora,
-    coda: []w_mod.LayerLora,
-    core_folded: []?w_mod.FoldedSlot = &.{},
-    coda_folded: []?w_mod.FoldedSlot = &.{},
-    folded_active: bool = false,
-    folded_digest: u64 = 0,
-    folded_rate_n: u32 = 0,
-    folded_dspark_active: bool = false,
-    folded_dspark_has_markov: bool = false,
-    folded_dspark_has_extras: bool = false,
-    folded_dspark_block_size: u32 = 0,
-    folded_dspark_digest: u64 = 0,
-    folded_dspark_rate_n: u32 = 0,
-    digest: u64,
-    resident_bytes: u64 = 0,
-    cd_omega: f32 = 0,
-    cd_ref: loop_mod.CdRef = .prev,
-    /// Single-request forwards apply LoopCD-Hidden iff `cd_on` is true (stamped from request thinking state).
-    cd_on: bool = true,
-    /// Token-level adaptive early-exit threshold (`(0.0, 1.0)` active; `0` = disabled; `1` from CLI/settings/env resolves to `0`).
-    early_exit_cos: f32 = 0,
-    /// Fixed Cooler owner for previous pass hidden state when `use_fixed` is true and early exit is active.
-    early_exit_prev_x: ?A = null,
-    /// Telemetry counters for eligible decode steps and early-exited steps.
-    early_exit_steps: std.atomic.Value(u64) = std.atomic.Value(u64).init(0),
-    early_exit_eligible_steps: std.atomic.Value(u64) = std.atomic.Value(u64).init(0),
-    /// Internal opt-in sliding/capped KV window for extra loop passes (`q >= 1`); 0 = full context (default).
-    ring_window: u32 = 0,
-    /// Conditional Cooler owners for saving `q = 0`'s post-core `Selection` across `q >= 1` when
-    /// `needsCodaSelection` holds (`0` bytes on stock and real DSv4.1 where `core_end` is an index source).
-    coda_sel_topk: [store_mod.max_joined_slots]?A = @splat(null),
-    coda_sel_cand_i32: [store_mod.max_joined_slots]?A = @splat(null),
-    coda_sel_cand_bool: [store_mod.max_joined_slots]?A = @splat(null),
+pub const Loop = types.Loop;
 
-    pub const EarlyExitSummary = struct {
-        exited: u64,
-        eligible: u64,
-        rate_pct: f64,
-    };
+pub const Model = types.Model;
 
-    pub fn earlyExitActive(self: *const Loop) bool {
-        return !tp.on() and self.depth >= 3 and std.math.isFinite(self.early_exit_cos) and self.early_exit_cos > 0.0;
+pub fn deinitModel(self: *Model) void {
+    moe_mod.drainQuietly(self.pipeCtx(), null);
+    projection.dropSide(1);
+    if (self.adaptive_modes) |modes| modes.release(self);
+    if (self.route_stats) |stats| {
+        if (stats.visits != 0) stats.report();
+        self.gpa.free(stats.counts);
+        self.gpa.destroy(stats);
     }
-
-    pub fn earlyExitSummary(self: *const Loop) EarlyExitSummary {
-        const exited = self.early_exit_steps.load(.monotonic);
-        const eligible = self.early_exit_eligible_steps.load(.monotonic);
-        const rate = if (eligible > 0) (@as(f64, @floatFromInt(exited)) * 100.0) / @as(f64, @floatFromInt(eligible)) else 0.0;
-        return .{ .exited = exited, .eligible = eligible, .rate_pct = rate };
+    if (self.profile) |pf| self.gpa.destroy(pf);
+    if (self.dec_state) |*st| st.deinit();
+    if (self.bound) |r| {
+        if (r.state) |*st| st.deinit();
+        r.state = null;
+        r.model = null;
     }
-
-    pub fn resetEarlyExitStats(self: *Loop) void {
-        self.early_exit_steps.store(0, .monotonic);
-        self.early_exit_eligible_steps.store(0, .monotonic);
-    }
-
-    pub fn needsCodaSelection(self: *const Loop, c: *const Config) bool {
-        return self.depth > 1 and self.ring_window > c.window and self.meta.core_end < c.layers and !c.isIndexSource(self.meta.core_end);
-    }
-
-    pub fn cdPass(self: *const Loop) ?usize {
-        return if (self.cd_on) loop_mod.cdRefPass(self.cd_omega, self.cd_ref, self.depth) else null;
-    }
-
-    pub fn cdArmed(self: *const Loop) bool {
-        return loop_mod.cdRefPass(self.cd_omega, self.cd_ref, self.depth) != null;
-    }
-
-    pub fn extraLayers(self: *const Loop) usize {
-        return loop_mod.extraLayers(self.meta, self.depth);
-    }
-};
-
-pub const Model = struct {
-    gpa: std.mem.Allocator,
-    s: S,
-    cfg: Config,
-    lookup_ablation: ?@import("../ablation.zig").Active = null,
-    profile_registry: ?*const @import("../ablation.zig").Registry = null,
-    adaptive_tp: bool = false,
-    adaptive_modes: ?struct { ctx: *anyopaque, full_inter: u32, full_markov_head: A = none, release: *const fn (*Model) void } = null,
-    act: mlx.mlx_dtype,
-    qat_on: bool,
-    embed: Embed,
-    /// f32 `[vocab, dim]`, or a trellis bank.
-    head: Lin,
-    norm: A,
-    layers: []Layer,
-    experts: Experts = .{ .resident = &.{} },
-    engrams: []EngramLayer = &.{},
-    hash: ?engram.Hash = null,
-    token_map: []u32 = &.{},
-    rope_plain: Rope,
-    rope_yarn: Rope,
-    dspark: ?DsparkW = null,
-    /// Set while the backbone layers load (`Opts.drop`).
-    drop: ?*const expert_usage.Drop = null,
-    /// Arrays made at load (casts, views, stacks); freed in `deinit`.
-    owned: std.ArrayList(A) = .empty,
-    /// Bytes this load built in owned regions rather than read from the shards: widened f32 tensors, shared stacks,
-    /// the DSpark ragged storage.
-    built: BuiltBytes = .{},
-    /// The decode state while no request holds it: between requests it is the last one's, parked for the next turn's
-    /// rollback (`dsv41_prefix.Live`). A request takes it at its first forward (`bind`).
-    dec_state: ?State = null,
-    /// The slot request whose state the model runs; null runs `dec_state`.
-    bound: ?*Request = null,
-    /// The request whose prefill runs over released decoder pools (`dsv41_borrow.Lease`): they stay released until its
-    /// own decode-width forward or its end.
-    lessee: ?*const Request = null,
-    /// Tests: the error the next `pipeDrain` returns, its ring left as it was.
-    drain_fault: if (builtin.is_test) ?anyerror else void = if (builtin.is_test) null else {},
-    /// Tests: named intermediates of a chunk.
-    trace: ?*Trace = null,
-    /// A calibration capture's view of the linears' inputs.
-    tap: ?Tap = null,
-    /// The fused Metal kernels of `dsv41_kernels.zig` serve where they apply; off, the op chains they replace
-    /// run (the tests' reference arm). The kernels need the GPU stream either way.
-    fused: bool = true,
-    /// Wide spans take the f16 core (`kernels.attnWide`): faster, and f16 scores change the output, so it is off
-    /// until a KLD run clears it.
-    attn_f16: bool = false,
-    /// The fused attention kernel's products run on the matrix units where the GPU has them (`kernels.attnNaxFits`) and
-    /// the load's trial passed (`setAttnNax`); off, the SIMD kernel serves (the tests' oracle arm).
-    attn_nax: bool = true,
-    /// The decode indexer's packed scans run on the matrix units (`kernels.indexScoresPackedNax`) where the GPU has them and
-    /// the load's trial gave the scalar kernel's bits (`setIndexNax`); off, the scalar kernel serves. Same bytes either way.
-    index_nax: bool = true,
-    /// A wide block's hyper-connection mixes run on the matrix units (`kernels.hcMixNax`) where the stream fits and the
-    /// load's trial passed (`setHcMixNax`); off, the ALU kernel serves, whose mixes are the decode stage's bytes.
-    hc_mix_nax: bool = true,
-    /// Keys from which a one-row packed scan takes the matrix units; the load lowers it to make that pipeline.
-    index_nax_keys: usize = 16384,
-    /// A wide span's attention kernel stores the heads as `wo_a` takes them; off, the op chain does (the tests' oracle).
-    attn_epilogue: bool = true,
-    /// A wide chunk's shared expert rides the routed prefill launches where the trellis chain takes it there; off, it runs
-    /// as a chain of its own (the tests' oracle).
-    shared_fold: bool = true,
-    /// TEMPORARY A/B: a decode-width pass reads its Engram rows ahead (`prefetchEngram`).
-    decode_engram_ahead: bool = true,
-    /// A DSpark round's trunk linears give a row the same bytes at every verify width, a one-row round included, so greedy
-    /// text does not depend on the round mix (`SUSHI_DSV41_DSPARK_EXACT=0` takes the faster arms, which sum by width).
-    dspark_exact: bool = true,
-    /// Head-less lookup speculation (`lookup_spec.zig`, default on for width-exact `--no-mtp` loads): verify rounds from
-    /// lookups, no DSpark stages. Backbone window rings carry `ring_slack` (`hasVerifySlack`) so verify rolls back,
-    /// while `st.ds` and `verify_mh` stay unallocated (`dspark == null`).
-    lookup_spec: bool = false,
-    /// The load joins requests as rows of one decode forward (`extendRows`), so a one-row step takes the exact arm.
-    serves_rows: bool = false,
-    /// Cache-aware joined row ceiling (0 = full hardware `maxJoinedRows`); set on streamed loads with partial expert caches.
-    joined_rows_cap: usize = 0,
-    /// With joined rows, the model's own state is lent (`lendOwn`): a forward that carries no slot request (a warm, a
-    /// test, a tool's run) runs it, as every forward does at one row.
-    own_lent: bool = false,
-    /// The conversations a load that joins rows keeps live between their turns, fixed at load (`setSeats`); none at one
-    /// row, where `dec_state` is the one.
-    seats: []Seat = &.{},
-    /// SSD KV-offload runtime; attached by serving, destroyed after all states free their slots.
-    kv_offload: ?*dsv41_offload.Runtime = null,
-    /// Entry ID whose `.kvp` sidecar was restored inline during the most recent disk lookup
-    /// (verified and consumed by `dsv41_prefix.restoreKvOffloadSidecar` after `restore_end` unbinds).
-    last_kvp_restored_entry: u64 = 0,
-    /// Counts each take and park of a seat (`Seat.used`).
-    seat_clock: u64 = 0,
-    /// The launch mode of the trellis linears of the pass in flight (`arm` sets it).
-    rows: exl3.project_rows.Mode = .{},
-    /// Set on off-ledger forwards (`static_ledger == null`) where `dsv41_borrow.beforeForward` may
-    /// lend a decoder pool on one rank under local headroom pressure, so all ranks stay on whole chunks.
-    borrowable_pools: bool = false,
-    /// Optional override for `rowsOf(.rows).lm_head_nax` (null = `!self.dspark_exact`).
-    /// Callers may opt unseeded non-greedy joined ticks into `lm_head_nax = true` via `pushRowsLmHeadNax`
-    /// without breaking seeded/greedy bit-identity.
-    rows_lm_head_nax: ?bool = null,
-    /// The next chunk's Engram rows, read while this one runs; the next pass takes them when its row ids are the same.
-    engram_ahead: ?*engram.Prefetch = null,
-    /// Table-0 Engram warmup started during solo `draftPass` to populate `engrams[0].table.cache` before Layer 1.
-    /// Kept separate from `engram_ahead` so `prefetchEngram` never cancels or blocks on it before Layer 0 submits.
-    draft_engram_warm: ?*engram.Prefetch = null,
-    /// Persistent worker pool for Engram prefetch and multi-part shard preads.
-    engram_pool: ?*engram.ReadPool = null,
-    engram_ahead_used: u64 = 0,
-    /// Prefill chunks that left state only (`extendState`).
-    state_only_used: u64 = 0,
-    /// A one-row decode hands its logits back unevaluated when the caller asks (`ForwardCtx.lazy_logits`); off, the
-    /// head is waited on as every other pass's is (the tests' oracle).
-    lazy_head: bool = true,
-    /// The next pass's caller evaluates a value computed from its logits at once, so `finishPass` need not wait for them
-    /// (a one-row decode, a DSpark verify).
-    defer_head: bool = false,
-    /// Passes whose logits `finishPass` handed back unevaluated.
-    heads_deferred: u64 = 0,
-    /// `ownBegin`s open on this model, and whether the engine's scope was open before the first of them.
-    own_depth: u32 = 0,
-    own_side: mlx.engine.Makers = .{ .was = false },
-    /// Host time the forwards waited on Engram rows, and the decode forwards since the last report.
-    engram_wait_ns: u64 = 0,
-    engram_forwards: u64 = 0,
-    /// Keys per pass of the streamed index top-k; a test lowers it to stream a tiny context.
-    index_stream_tile: usize = mla.INDEX_STREAM_TILE,
-    /// Tests: false keeps the compressed and index rows in the activation dtype, the packed form's reference.
-    pack_kv: bool = true,
-    route_stats: ?*RouteStats = null,
-    /// Tests: each layer completes on the GPU before the next is built, the decode schedule's reference.
-    sync_layers: bool = false,
-    /// Prefill layers allowed in flight: a layer is submitted, not waited on, and the host waits only for the oldest of
-    /// more than `pipe_depth`. 0 waits on every layer (the tests' reference).
-    pipe_depth: usize = cfg_mod.prefill_pipe_depth,
-    pipe: Inflight = .{},
-    /// TEMPORARY A/B: a decode-width STQ layer queues its routed chain from the stream's cache map before the host
-    /// reads its picks (`Experts.Spec`); off, it waits for them.
-    route_spec: bool = true,
-    /// A decode block's attention launches its first row apart from the rest (`DecodeArgs.apart`): set by the warm.
-    attn_apart: bool = false,
-    /// Layers ahead whose picks a layer's router input predicts for the expert prefetch (`Experts.Hook.prefetch`), for a
-    /// forward of 2 or more rows (a one-row step pays more for the prediction than it saves); 0 turns it off. Each row
-    /// asks for its `prefetch_m` best uncached of its `prefetch_n` ranked.
-    prefetch_lead_rows: u8 = 0,
-    prefetch_n: u8 = 12,
-    prefetch_m: u8 = 1,
-    /// Layers a pass may rebuild, plus a third of the layers built so far, before it stops queueing: a cold pool misses
-    /// on most layers, and each miss costs the successor's work twice.
-    route_spec_rebuilds: u32 = 3,
-    /// Cross-forward speculative routing regime persisted across decode ticks (streamed loads only; zero GPU memory).
-    spec_history: moe_mod.SpecHistory = .{},
-    /// CED: the decoder's first layer (`Config.cedSplit`); null where the layout has none (and in tests, the full
-    /// forward a CED prefill's encoder state is checked against).
-    ced_split: ?usize = null,
-    /// Diagnostic (`SUSHI_DSV41_PREFILL_PROFILE`): a wide chunk evaluates after every stage and logs where its time went.
-    profile: ?*Profile = null,
-    /// Fixed Cooler blocks for logits, input ids, and the empty-slot placeholder (zero pool asks in forwards/captures).
-    logits_fixed: [2]?A = .{ null, null },
-    logits_turn: u1 = 0,
-    pick_fixed: [2]?A = .{ null, null },
-    pick_turn: u1 = 0,
-    logits_rows: c_int = cfg_mod.ring_slack,
-    ids_fixed: ?A = null,
-    placeholder: ?A = null,
-    pass_fixed: ?*store_mod.PassFixed = null,
-    plans: ?*store_mod.Plans = null,
-    recorded: ?*store_mod.Plans = null,
-    /// Transient batching/indexing state alive only during `init` (null once `init` returns).
-    init_batch: ?*InitBatch = null,
-    /// Tensor-parallel head sharding and greedy argmax/logprobs state.
-    skip_head: bool = false,
-    vocab_lo: u32 = 0,
-    vocab_hi: u32 = 0,
-    head_plan: ?tp.SlicePlan = null,
-    greedy_head: bool = false,
-    use_suppress: bool = false,
-    want_logprobs: bool = false,
-    suppress_slice: ?A = null,
-    suppress_src: ?*anyopaque = null,
-    /// Cached full `[vocab, rank]` Markov head for static TP (`adaptive_modes == null`), gathered once
-    /// from sharded `ds.markov_head` via `allGatherVocabNative` (preserving BF16 dtype). Followers latch
-    /// `full_markov_head_cached` without retaining the full tensor so subsequent drafts stay in lockstep.
-    full_markov_head: ?A = null,
-    full_markov_head_src: ?*anyopaque = null,
-    full_markov_head_cached: bool = false,
-    prefill_int8: bool = false,
-    /// `--loop`: attached Cooler-native looped reasoning weights and schedule; null when off (stock path).
-    loop: ?*Loop = null,
-    /// `--loop`: current core pass index `q` while `runLayers` / `runLayersRows` runs the core (0 outside core).
-    /// Read by calibration taps (`dsv41_loop_fold`) to filter adapted visits (`q >= 1` or `coda`).
-    loop_pass: usize = 0,
-    /// Test hook: records every logical visit index executed by `passLayer`.
-    visits_built: if (builtin.is_test) ?*std.ArrayList(usize) else void = if (builtin.is_test) null else {},
-
-    /// Does this load's state carry verify rollback slack (`ring_slack` rows on backbone rings and `verify_pend_*`)?
-    /// True for both DSpark stages and head-less lookup speculation. Stage rings (`st.ds`), `verify_mh`, and
-    /// `PassFixed.targets` are gated on `m.dspark != null` alone.
-    pub fn hasVerifySlack(self: *const Model) bool {
-        return self.dspark != null or self.lookup_spec;
-    }
-
-    /// Are the stages themselves loaded and drafting? What reads a stage's weights or window asks this, not `hasVerifySlack`.
-    pub fn drafting(self: *const Model, st: *const State) bool {
-        return self.dspark != null and st.ds.len > 0;
-    }
-
-    pub fn vocabSharded(self: *const Model) bool {
-        return self.head_plan != null and self.head_plan.?.headShardActive();
-    }
-
-    pub fn localVocab(self: *const Model) usize {
-        return @intCast(self.vocab_hi - self.vocab_lo);
-    }
-
-    /// What a forward is for: it alone picks the arm the trellis linears launch on (`rowsOf`).
-    pub const Forward = enum {
-        /// A prefill chunk, or any forward whose rows no later forward has to repeat bit for bit.
-        prefill,
-        /// One row of decode.
-        step,
-        /// A single request's verify chunk. Joined verification uses `.rows`.
-        verify,
-        /// Requests joined as rows of one decode forward (`extendRows`).
-        rows,
-    };
-
-    /// A step beside a drafter and a verify row are one token by two roads, so both take the arm whose rows have
-    /// their one-row bytes at every width a verify accepts (`Mode.wide`: on a machine with matrix units the rows past
-    /// `PROJECT_ROWS_MAX` stay on that arm). With no drafter there are no rounds, and a step keeps the one-row arm
-    /// that costs less, unless the load joins requests as rows: a joined row is its request's step by two roads too.
-    /// The mode moves the trellis linears only: on a layout that is not `widthExact` the rows still differ by width.
-    pub fn rowsOf(self: *const Model, kind: Forward) exl3.project_rows.Mode {
-        return switch (kind) {
-            .prefill => .{},
-            .step => .{ .exact = (self.hasVerifySlack() and self.dspark_exact) or self.serves_rows, .lm_head_nax_all = self.hasVerifySlack() },
-            .verify => .{ .exact = self.dspark_exact, .wide = true, .lm_head_nax_all = self.hasVerifySlack() },
-            .rows => .{
-                .exact = true,
-                .wide = true,
-                .lm_head_nax = self.rows_lm_head_nax orelse !self.dspark_exact,
-                .lm_head_nax_all = self.hasVerifySlack(),
-                .i8_row32 = !w_mod.shared().exact_matmul,
-            },
-        };
-    }
-
-    /// The most rows one joined forward takes on this GPU: `JOINED_NARROW_ROWS` (192) on NAX (`1..16` BF16 NAX,
-    /// `17..64` `projectRowsI8`, `65..192` dense GEMM + sorted NAX MoE) and `16` on SIMD. Reads no runtime cap field
-    /// so uninitialized-model unit tests remain valid.
-    pub fn maxJoinedRows(self: *const Model) usize {
-        const mode = self.rowsOf(.rows);
-        if (mode.i8_row32 and exl3.kernels.gemmNaxOn()) return w_mod.JOINED_NARROW_ROWS;
-        return @intCast(exl3.project_rows.rowsMax(mode));
-    }
-
-    /// The live joined-row ceiling for this load: `maxJoinedRows()` on resident loads, or `joined_rows_cap` on streamed
-    /// loads with partial expert caches.
-    pub fn servedJoinedRows(self: *const Model) usize {
-        const hw = self.maxJoinedRows();
-        return if (self.joined_rows_cap > 0) @min(hw, self.joined_rows_cap) else hw;
-    }
-
-    /// The widest verify the trellis arm keeps exact: 16 on a machine with matrix units, 8 without, where the trunk
-    /// linears leave the multi-row arm past `PROJECT_ROWS_MAX` for the sorted GEMM and its other sum order. Its rows
-    /// are their one-row step's bits on a `widthExact` layout only.
-    pub fn exactVerifyRows(self: *const Model) usize {
-        return @intCast(@min(exl3.project_rows.rowsMax(self.rowsOf(.verify)), exl3.project_rows.exactRowsMax()));
-    }
-
-    /// The model's forwards are `kind`'s from here to `Armed.end`, which puts back what it found. The one writer of
-    /// `rows` and `defer_head`.
-    pub fn arm(self: *Model, kind: Forward) Armed {
-        const was: Armed = .{ .m = self, .rows = self.rows, .defer_head = self.defer_head, .prefill_int8 = self.prefill_int8 };
-        self.rows = self.rowsOf(kind);
-        self.defer_head = false;
-        self.prefill_int8 = (kind == .prefill);
-        return was;
-    }
-
-    pub const Armed = struct {
-        m: *Model,
-        rows: exl3.project_rows.Mode,
-        defer_head: bool,
-        prefill_int8: bool,
-
-        /// The caller takes its verdict from a value built on the logits, whose evaluation waits for the head.
-        pub fn lazyHead(self: Armed, on: bool) void {
-            self.m.defer_head = on and self.m.lazy_head;
-        }
-
-        pub fn end(self: Armed) void {
-            self.m.rows = self.rows;
-            self.m.defer_head = self.defer_head;
-            self.m.prefill_int8 = self.prefill_int8;
-        }
-    };
-
-    pub const RowsLmHeadNax = arch_seats.ScopedOptBool;
-
-    /// Scoped override of `rowsOf(.rows).lm_head_nax` until `end()`.
-    pub fn pushRowsLmHeadNax(self: *Model, v: ?bool) RowsLmHeadNax {
-        return arch_seats.ScopedOptBool.push(&self.rows_lm_head_nax, v);
-    }
-
-    /// A scope over this model's allocator and stream, launching trellis linears in the mode of the pass in flight.
-    pub fn scope(self: *const Model) Scope {
-        return .{ .a = self.gpa, .s = self.s, .rows = self.rows, .prefill_int8 = self.prefill_int8 };
-    }
-
-    /// Type-erased tap bridge for leaf modules (`dsv41_weights`, `dsv41_mla`, `dsv41_moe`).
-    pub fn tapSink(self: *const Model) ?w_mod.TapSink {
-        const ptr = &(self.tap orelse return null);
-        return .{
-            .ctx = @ptrCast(@constCast(ptr)),
-            .input = tapInputBridge,
-            .routes = tapRoutesBridge,
-            .expert_act = tapExpertActBridge,
-        };
-    }
-
-    pub fn loadCtx(self: *Model) w_mod.LoadCtx {
-        return .{
-            .gpa = self.gpa,
-            .s = self.s,
-            .cfg = &self.cfg,
-            .act = self.act,
-            .drop = self.drop,
-            .owned = &self.owned,
-            .built = &self.built,
-            .init_batch = self.init_batch,
-            .layers = &self.layers,
-            .engrams = &self.engrams,
-            .hash = &self.hash,
-            .token_map = &self.token_map,
-            .engram_pool = &self.engram_pool,
-            .dspark = &self.dspark,
-        };
-    }
-
-    pub fn sharedLayer(self: *const Model, li: usize, expand: ?Expand) w_mod.SharedLayer {
-        return .{
-            .ly = &self.layers[li],
-            .li = li,
-            .act = self.act,
-            .fused = self.fused,
-            .swiglu_limit = self.cfg.swiglu_limit,
-            .tap = self.tapSink(),
-            .expand = expand,
-        };
-    }
-
-    pub fn attnCtx(self: *const Model) mla.AttnCtx {
-        return .{
-            .gpa = self.gpa,
-            .s = self.s,
-            .cfg = &self.cfg,
-            .layers = self.layers,
-            .rope_plain = &self.rope_plain,
-            .rope_yarn = &self.rope_yarn,
-            .act = self.act,
-            .qat_on = self.qat_on,
-            .fused = self.fused,
-            .attn_f16 = self.attn_f16,
-            .attn_nax = self.attn_nax,
-            .index_nax = self.index_nax,
-            .index_nax_keys = self.index_nax_keys,
-            .index_stream_tile = self.index_stream_tile,
-            .attn_epilogue = self.attn_epilogue,
-            .attn_apart = self.attn_apart,
-            .rows = self.rows,
-            .prefill_int8 = self.prefill_int8,
-            .max_joined_rows = self.maxJoinedRows(),
-            .pass_fixed = self.pass_fixed,
-            .trace = self.trace,
-            .tap = self.tapSink(),
-            .profile = self.profile,
-            .kv_offload = self.kv_offload,
-            .sp_index = spIndexRows(),
-        };
-    }
-
-    pub fn moeCtx(self: *const Model) moe_mod.MoeCtx {
-        return .{
-            .gpa = self.gpa,
-            .s = self.s,
-            .cfg = &self.cfg,
-            .layers = self.layers,
-            .experts = &self.experts,
-            .dspark = if (self.dspark) |*ds| ds else null,
-            .act = self.act,
-            .fused = self.fused,
-            .shared_fold = self.shared_fold,
-            .sync_layers = self.sync_layers,
-            .route_spec = self.route_spec,
-            .route_spec_rebuilds = self.route_spec_rebuilds,
-            .prefetch_lead_rows = self.prefetch_lead_rows,
-            .prefetch_n = self.prefetch_n,
-            .prefetch_m = self.prefetch_m,
-            .pipe_depth = self.pipe_depth,
-            .rows = self.rows,
-            .prefill_int8 = self.prefill_int8,
-            .engram_shard = engramShard(),
-            .trace = self.trace,
-            .tap = self.tapSink(),
-            .profile = self.profile,
-            .loop_meta = if (self.loop) |lp| lp.meta else null,
-            .loop_depth = if (self.loop) |lp| lp.depth else 1,
-        };
-    }
-
-    pub fn pipeCtx(self: *Model) moe_mod.PipeCtx {
-        return .{
-            .s = self.s,
-            .pipe = &self.pipe,
-            .pipe_depth = self.pipe_depth,
-            .drain_fault = if (builtin.is_test) &self.drain_fault else {},
-        };
-    }
-
-    /// An STQ layer's structural key at `(li, p0, L)` for `plan.frame` and plan position pruning.
-    pub const LayerKey = struct {
-        layer: usize,
-        rows: usize,
-        exact_rows: bool,
-        wide_rows: bool,
-        first: bool,
-        win_full: bool,
-        win_edge: bool,
-        win_wrap: bool,
-        pooled: bool,
-        open: bool,
-        tail_open: bool,
-        closes: usize,
-        arm: enum { none, dense, straddle, selected },
-        cand_active: bool,
-        cand_pad: bool,
-        index_nax: bool,
-        topk_split: bool,
-        packed_scan: bool,
-        attn_split: bool,
-        attn_straddle: bool,
-        has_img: bool,
-        has_tail: bool,
-        has_verify: bool,
-        has_dspark: bool,
-        attn_apart: bool,
-        route_spec: bool,
-        lora_active: bool,
-        folded_active: bool,
-    };
-
-    pub fn extraRingWindow(self: *const Model) usize {
-        const rw: u32 = if (self.loop) |lp| lp.ring_window else 0;
-        return loop_mod.extraRingWindow(self.cfg.window, rw);
-    }
-
-    pub fn layerKey(self: *const Model, li: usize, p0: usize, L: usize, has_img: bool, has_tail: bool, has_verify: bool, has_dspark: bool) LayerKey {
-        const c = &self.cfg;
-        const r = self.layers[li].ratio;
-        const w: usize = c.window;
-        const ring_cap = w + cfg_mod.ring_slack;
-        const nb = if (r > 0) (p0 + L) / r else 0;
-        const has_idx = self.layers[li].idx != null;
-        const cs = c.cand_source;
-        const cand_active = cs >= 0 and blk: {
-            const csu: usize = @intCast(cs);
-            const r_cs = self.layers[csu].ratio;
-            const nb_cs = if (r_cs > 0) (p0 + L) / r_cs else 0;
-            break :blk (nb_cs + c.cand_block_size - 1) / @max(c.cand_block_size, 1) > c.cand_blocks;
-        };
-        const kk = @min(c.index_topk, nb);
-        const gather_layer = cand_active and cs >= 0 and li > @as(usize, @intCast(cs));
-        const topk_cols = if (gather_layer) c.cand_blocks * c.cand_block_size else nb;
-        const idx_keys = if (gather_layer) @min(nb, topk_cols) else nb;
-        const idx_big = if (gather_layer) (L >= 3 or idx_keys >= self.index_nax_keys) else (L >= 5 or nb >= self.index_nax_keys);
-        const attn_split_fn = if (self.attn_nax or kernels.attnSmatOn()) kernels.attnNaxSplits else kernels.attnSplits;
-        const s0 = attn_split_fn(w + (if (r > 0) @min(c.index_topk, (p0 + 1) / r) else 0));
-        const s_last = attn_split_fn(w + (if (r > 0) @min(c.index_topk, (p0 + L) / r) else 0));
-        return .{
-            .layer = li,
-            .rows = L,
-            .exact_rows = self.rows.exact,
-            .wide_rows = self.rows.wide,
-            .first = p0 == 0,
-            .win_full = p0 + L > w,
-            .win_edge = p0 < w and p0 + L > w,
-            .win_wrap = (p0 % ring_cap) + L > ring_cap,
-            .pooled = r > 0 and p0 >= r,
-            .open = r > 0 and (p0 % r) != 0,
-            .tail_open = r > 1 and ((p0 + L) % r) != 0,
-            .closes = if (r > 0) (p0 + L) / r - p0 / r else 0,
-            .arm = if (r == 0 or nb == 0) .none else if (nb <= c.index_topk) .dense else if (p0 / r < c.index_topk) .straddle else .selected,
-            .cand_active = cand_active,
-            .cand_pad = cs >= 0 and li == @as(usize, @intCast(cs)) and cand_active and c.cand_block_size > 1 and (nb % c.cand_block_size) != 0,
-            .index_nax = has_idx and nb > 0 and self.index_nax and self.qat_on and idx_big,
-            .topk_split = has_idx and nb > 0 and kernels.topkSplits(@intCast(L), @intCast(topk_cols), @intCast(kk)) > 1,
-            .packed_scan = has_idx and nb > 0 and self.layers[li].comp == null and nb <= self.index_stream_tile,
-            .attn_split = s0 > 1,
-            .attn_straddle = s0 != s_last or (self.attn_apart and r > 0 and nb > 0 and L > 1),
-            .has_img = has_img,
-            .has_tail = has_tail,
-            .has_verify = has_verify,
-            .has_dspark = has_dspark,
-            .attn_apart = self.attn_apart,
-            .route_spec = self.route_spec,
-            .lora_active = self.layers[li].lora != null,
-            .folded_active = self.layers[li].folded_active,
-        };
-    }
-
-    pub fn deinit(self: *Model) void {
-        moe_mod.drainQuietly(self.pipeCtx(), null);
-        projection.dropSide(1);
-        if (self.adaptive_modes) |modes| modes.release(self);
-        if (self.route_stats) |stats| {
-            if (stats.visits != 0) stats.report();
-            self.gpa.free(stats.counts);
-            self.gpa.destroy(stats);
-        }
-        if (self.profile) |pf| self.gpa.destroy(pf);
-        if (self.dec_state) |*st| st.deinit();
-        if (self.bound) |r| {
-            if (r.state) |*st| st.deinit();
-            r.state = null;
+    for (self.seats) |*seat| {
+        if (seat.req.state) |*st| st.deinit();
+        // A request that outlives the model frees the state it holds itself, and parks on nothing.
+        if (seat.holder) |r| {
+            // The runtime abandons its open slots on destruction. The holder must not free one later.
+            if (r.state) |*st| {
+                st.offload_slot = null;
+                st.offload_rt = null;
+            }
+            r.seat = null;
             r.model = null;
         }
-        for (self.seats) |*seat| {
-            if (seat.req.state) |*st| st.deinit();
-            // A request that outlives the model frees the state it holds itself, and parks on nothing.
-            if (seat.holder) |r| {
-                // The runtime abandons its open slots on destruction. The holder must not free one later.
-                if (r.state) |*st| {
-                    st.offload_slot = null;
-                    st.offload_rt = null;
-                }
-                r.seat = null;
-                r.model = null;
-            }
-        }
-        self.gpa.free(self.seats);
-        self.seats = &.{};
-        if (self.kv_offload) |rt| {
-            rt.destroy();
-            self.kv_offload = null;
-        }
-        self.dropAhead();
-        if (self.engram_pool) |pool| pool.destroy();
-        for (self.engrams) |*e| w_mod.closeEngram(e);
-        self.gpa.free(self.engrams);
-        self.gpa.free(self.token_map);
-        switch (self.experts) {
-            .resident => |r| self.gpa.free(r),
-            .hook => {},
-        }
-        if (self.dspark) |ds| {
-            self.gpa.free(ds.banks);
-            for (ds.stq) |*rb| rb.deinit();
-            self.gpa.free(ds.stq);
-        }
-        self.freeLogitsBlocks();
-        if (self.suppress_slice) |a| _ = mlx.mlx_array_free(a);
-        self.suppress_slice = null;
-        self.suppress_src = null;
-        self.freeFullMarkovHead();
-        if (self.ids_fixed) |a| _ = mlx.mlx_array_free(a);
-        if (self.placeholder) |a| _ = mlx.mlx_array_free(a);
-        self.freePassFixed();
-        if (self.recorded) |p| {
-            p.deinit();
-            self.gpa.destroy(p);
-            self.recorded = null;
-        }
-        if (self.plans) |p| {
-            p.deinit();
-            self.gpa.destroy(p);
-            self.plans = null;
-        }
-        self.freeLoop();
-        for (self.owned.items) |x| _ = mlx.mlx_array_free(x);
-        self.owned.deinit(self.gpa);
-        self.gpa.free(self.layers);
-        self.gpa.destroy(self);
     }
-
-    pub fn activePassFixed(self: *const Model) ?*store_mod.PassFixed {
-        if (plan_api.current().mode == .wide) return null;
-        return self.pass_fixed;
+    self.gpa.free(self.seats);
+    self.seats = &.{};
+    if (self.kv_offload) |rt| {
+        rt.destroy();
+        self.kv_offload = null;
     }
-
-    pub fn makeLogitsBlocks(self: *Model) !void {
-        self.freeLogitsBlocks();
-        const owned = mlx.engine.widePhase();
-        defer owned.end();
-        try fixed_ring.ensureShapeSlice(&self.logits_fixed, &.{ self.logits_rows, @intCast(self.cfg.vocab) }, .float32, stateStream(self));
-        try fixed_ring.ensureShapeSlice(&self.pick_fixed, &.{self.logits_rows}, .uint32, stateStream(self));
-        self.logits_turn = 0;
-        self.pick_turn = 0;
+    self.dropAhead();
+    if (self.engram_pool) |pool| pool.destroy();
+    for (self.engrams) |*e| w_mod.closeEngram(e);
+    self.gpa.free(self.engrams);
+    self.gpa.free(self.token_map);
+    switch (self.experts) {
+        .resident => |r| self.gpa.free(r),
+        .hook => {},
     }
-
-    pub fn freeLogitsBlocks(self: *Model) void {
-        fixed_ring.freeSlice(&self.logits_fixed);
-        fixed_ring.freeSlice(&self.pick_fixed);
+    if (self.dspark) |ds| {
+        self.gpa.free(ds.banks);
+        for (ds.stq) |*rb| rb.deinit();
+        self.gpa.free(ds.stq);
     }
-
-    pub fn makeRequestLogits(self: *Model, r: *Request) !void {
-        const owned = mlx.engine.widePhase();
-        defer owned.end();
-        try fixed_ring.ensureShapeSlice(&r.logits_fixed, &.{ self.logits_rows, @intCast(self.cfg.vocab) }, .float32, stateStream(self));
-        try fixed_ring.ensureShapeSlice(&r.pick_fixed, &.{self.logits_rows}, .uint32, stateStream(self));
+    self.freeLogitsBlocks();
+    if (self.suppress_slice) |a| _ = mlx.mlx_array_free(a);
+    self.suppress_slice = null;
+    self.suppress_src = null;
+    self.freeFullMarkovHead();
+    if (self.ids_fixed) |a| _ = mlx.mlx_array_free(a);
+    if (self.placeholder) |a| _ = mlx.mlx_array_free(a);
+    self.freePassFixed();
+    if (self.recorded) |p| {
+        p.deinit();
+        self.gpa.destroy(p);
+        self.recorded = null;
     }
-
-    pub fn freeFullMarkovHead(self: *Model) void {
-        if (self.full_markov_head) |a| {
-            _ = mlx.mlx_array_free(a);
-            self.full_markov_head = null;
-        }
-        self.full_markov_head_src = null;
-        self.full_markov_head_cached = false;
+    if (self.plans) |p| {
+        p.deinit();
+        self.gpa.destroy(p);
+        self.plans = null;
     }
-
-    pub fn prepareSuppressSlice(self: *Model, suppress_mask: A) !bool {
-        if (!self.vocabSharded() or suppress_mask.ctx == null) return false;
-        if (mlx.mlx_array_size(suppress_mask) < self.vocab_hi) return false;
-        if (self.suppress_src != suppress_mask.ctx or self.suppress_slice == null) {
-            const mask_bools = mlx.mlx_array_data_bool(suppress_mask) orelse blk: {
-                if (mlx.engine.isOurs(suppress_mask)) {
-                    const h = mlx.engine.enter(stateStream(self));
-                    defer h.end();
-                    try mlx.check(mlx.mlx_array_eval(suppress_mask));
-                } else {
-                    try mlx.check(mlx.mlx_array_eval(suppress_mask));
-                }
-                break :blk mlx.mlx_array_data_bool(suppress_mask) orelse return false;
-            };
-            const mask_bytes: [*]const u8 = @ptrCast(mask_bools);
-            const n = self.localVocab();
-            if (self.suppress_slice) |old| {
-                _ = mlx.mlx_array_free(old);
-                self.suppress_slice = null;
-            }
-            const owned = mlx.engine.widePhase();
-            defer owned.end();
-            const arr = (try mlx_pages.ringBuffer(&.{@intCast(n)}, .uint8, stateStream(self))).array;
-            errdefer _ = mlx.mlx_array_free(arr);
-            const dst = try mlx.engine.hostWritable(arr);
-            @memcpy(dst[0..n], mask_bytes[self.vocab_lo..self.vocab_hi]);
-            self.suppress_slice = arr;
-            self.suppress_src = suppress_mask.ctx;
-        }
-        return self.suppress_slice != null;
-    }
-
-    pub const ids_rows: c_int = @import("../billing/policy.zig").PREFILL_CHUNK_LADDER[0];
-
-    pub fn makeIdsBlock(self: *Model) !void {
-        if (self.ids_fixed == null) {
-            const owned = mlx.engine.widePhase();
-            defer owned.end();
-            try fixed_ring.ensureShape(&self.ids_fixed, &.{ 1, ids_rows }, .uint32, stateStream(self));
-        }
-    }
-
-    /// Active joined-slot count for `PassFixed` / loop coda-selection owners: bounded by live seats
-    /// (`config.max_concurrent` when installed) and the served/hardware joined ceiling so lower-concurrency
-    /// loads do not allocate 64 full `urows` slots (~576 MiB) needlessly.
-    pub fn passFixedSlots(self: *const Model) usize {
-        if (!self.serves_rows) return 1;
-        const cap = @max(@as(usize, 1), @min(self.servedJoinedRows(), store_mod.joinedSlotsCap()));
-        if (self.seats.len > 0) return @max(@as(usize, 1), @min(self.seats.len, cap));
-        return cap;
-    }
-
-    pub fn makePassFixed(self: *Model, reach: usize) !void {
-        self.freePassFixed();
-        const has_spec = self.cfg.expert_dec != null and switch (self.experts) {
-            .hook => |hk| hk.spec != null,
-            .resident => false,
-        };
-        const engram_cols = if (self.hash) |*hs| hs.cols() else 0;
-        const n_slots = self.passFixedSlots();
-        const pf = try self.gpa.create(store_mod.PassFixed);
-        errdefer self.gpa.destroy(pf);
-        var scratch_cfg = self.cfg;
-        if (self.adaptive_modes) |modes| scratch_cfg.moe_inter = modes.full_inter;
-        pf.* = try store_mod.PassFixed.initWithSlots(&scratch_cfg, self.act, self.dspark != null, has_spec, self.hash != null, engram_cols, n_slots, reach, stateStream(self));
-        errdefer pf.deinit();
-        if (self.loop) |lp| {
-            const need_coda = lp.needsCodaSelection(&self.cfg);
-            const active_slots = pf.slot_cap;
-            if (lp.earlyExitActive() or need_coda) {
-                const wide = mlx.engine.widePhase();
-                defer wide.end();
-                const s = stateStream(self);
-                errdefer {
-                    fixed_ring.freeOne(&lp.early_exit_prev_x);
-                    fixed_ring.freeSlice(&lp.coda_sel_topk);
-                    fixed_ring.freeSlice(&lp.coda_sel_cand_i32);
-                    fixed_ring.freeSlice(&lp.coda_sel_cand_bool);
-                }
-                if (lp.earlyExitActive()) try fixed_ring.ensureCap(&lp.early_exit_prev_x, pf.x_cap, self.act, s);
-                if (need_coda) {
-                    if (pf.topk_cap > 0) try fixed_ring.ensureSlice(lp.coda_sel_topk[0..active_slots], pf.topk_cap, .int32, s);
-                    if (pf.cand_i32_cap > 0) try fixed_ring.ensureSlice(lp.coda_sel_cand_i32[0..active_slots], pf.cand_i32_cap, .int32, s);
-                    if (pf.cand_bool_cap > 0) try fixed_ring.ensureSlice(lp.coda_sel_cand_bool[0..active_slots], pf.cand_bool_cap, .bool_, s);
-                    if (active_slots < store_mod.max_joined_slots) {
-                        fixed_ring.freeSlice(lp.coda_sel_topk[active_slots..]);
-                        fixed_ring.freeSlice(lp.coda_sel_cand_i32[active_slots..]);
-                        fixed_ring.freeSlice(lp.coda_sel_cand_bool[active_slots..]);
-                    }
-                }
-            }
-        }
-        self.pass_fixed = pf;
-    }
-
-    pub fn freePassFixed(self: *Model) void {
-        if (self.pass_fixed) |pf| {
-            pf.deinit();
-            self.gpa.destroy(pf);
-            self.pass_fixed = null;
-        }
-    }
-
-    pub fn freeLoop(self: *Model) void {
-        const lp = self.loop orelse return;
-        if (lp.early_exit_cos > 0.0) {
-            const st = lp.earlyExitSummary();
-            if (st.eligible > 0) {
-                log.info("[dsv41] loop early-exit summary: {d}/{d} steps ({d:.1}%, cos>={d:.4})\n", .{
-                    st.exited, st.eligible, st.rate_pct, lp.early_exit_cos,
-                });
-            }
-        }
-        fixed_ring.freeOne(&lp.early_exit_prev_x);
-        fixed_ring.freeSlice(&lp.coda_sel_topk);
-        fixed_ring.freeSlice(&lp.coda_sel_cand_i32);
-        fixed_ring.freeSlice(&lp.coda_sel_cand_bool);
-        restoreLoopStock(self, lp);
-        self.gpa.free(lp.entries);
-        self.gpa.free(lp.core);
-        self.gpa.free(lp.coda);
-        if (lp.core_folded.len > 0) self.gpa.free(lp.core_folded);
-        if (lp.coda_folded.len > 0) self.gpa.free(lp.coda_folded);
-        self.gpa.destroy(lp);
-        self.loop = null;
-        self.loop_pass = 0;
-    }
-
-    pub fn idsInput(self: *Model, ids: []const i32) !A {
-        if (ids.len > ids_rows) return error.Dsv41IdsPastBlock;
-        const dst = self.ids_fixed orelse return error.Dsv41IdsBlockMissing;
-        return fixed_ring.idsInputU32(dst, ids, stateStream(self));
-    }
-
-    pub fn ensurePlaceholder(self: *Model) !A {
-        if (self.placeholder) |p| return p;
-        const owned = mlx.engine.widePhase();
-        defer owned.end();
-        const made = (try mlx_pages.ringBuffer(&.{1}, .uint8, stateStream(self))).array;
-        self.placeholder = made;
-        return made;
-    }
-
-    pub fn dropDraftEngramWarm(self: *Model) void {
-        if (self.draft_engram_warm) |pf| pf.finish();
-        self.draft_engram_warm = null;
-    }
-
-    pub fn dropAhead(self: *Model) void {
-        if (self.engram_ahead) |pf| pf.finish();
-        self.engram_ahead = null;
-        self.dropDraftEngramWarm();
-    }
-
-    /// Whether the loaded pack's linears and experts have one arm at every width: no linear runs a quantized
-    /// product whose plan follows the row count.
-    pub fn widthExactLinears(self: *const Model) bool {
-        if (self.cfg.expert_dec == null) return false;
-        const mlxQuant = struct {
-            fn of(l: Lin) bool {
-                return l.stq == null and l.s.ctx != null;
-            }
-        }.of;
-        if (mlxQuant(self.head)) return false;
-        for (self.layers) |ly| {
-            for ([_]Lin{ ly.wq_a, ly.wq_b, ly.wkv, ly.wo_a, ly.wo_b, ly.shared[0], ly.shared[1], ly.shared[2] }) |l| if (mlxQuant(l)) return false;
-            if (ly.comp) |cw| if (mlxQuant(cw.wkv) or (cw.wgate != null and mlxQuant(cw.wgate.?))) return false;
-            if (ly.idx) |iw| if (mlxQuant(iw.wq_b) or mlxQuant(iw.weights_proj) or (iw.wk != null and mlxQuant(iw.wk.?))) return false;
-        }
-        for (self.engrams) |e| if (mlxQuant(e.wkv)) return false;
-        if (self.dspark) |ds| if (mlxQuant(ds.main_proj)) return false;
-        return true;
-    }
-
-    /// Whether a verify row is bit-exact with its one-row step at every width: trellis linears and experts, no active
-    /// loop early-exit gate (whose batch-wide convergence couples rows), and no `--expert-pick-tolerance`. Lossy
-    /// `--expert-cache-bias` is intentionally allowed to keep adaptive verify widths and copy rounds because
-    /// cache-biased routing is already cache-state-dependent across runs.
-    pub fn widthExact(self: *const Model) bool {
-        if (!self.dspark_exact) return false;
-        if (!self.widthExactLinears()) return false;
-        if (self.loop) |lp| if (lp.earlyExitActive()) return false;
-        switch (self.experts) {
-            .resident => {},
-            .hook => |hk| {
-                const streamed = if (hk.all_resident) |ar| !ar(hk.ctx) else true;
-                if (streamed and @import("../expert_plan.zig").shared().pick_tolerance > 0) return false;
-            },
-        }
-        return true;
-    }
-
-    pub fn isKvSource(self: *const Model, l: usize) bool {
-        return self.cfg.isKvSource(l);
-    }
-    pub fn isIndexSource(self: *const Model, l: usize) bool {
-        return self.cfg.isIndexSource(l);
-    }
-    pub fn ratio(self: *const Model, l: usize) usize {
-        return if (l < self.cfg.layers) self.cfg.ratios[l] else 0;
-    }
-    pub fn ropeFor(self: *const Model, li: usize) *const Rope {
-        return if (self.ratio(li) > 0) &self.rope_yarn else &self.rope_plain;
-    }
-    /// A token's Engram id. The image id takes no part in an n-gram wherever it stands, with a row behind it or as a
-    /// plain token: a restored prefix rebuilds this history from the ids alone.
-    pub fn compressedId(self: *const Model, t: u32) u32 {
-        if (self.cfg.image_token_id != 0 and t == self.cfg.image_token_id) return engram.Hash.DEAD;
-        return if (t < self.token_map.len) self.token_map[t] else 0;
-    }
-};
+    self.freeLoop();
+    for (self.owned.items) |x| _ = mlx.mlx_array_free(x);
+    self.owned.deinit(self.gpa);
+    self.gpa.free(self.layers);
+    self.gpa.destroy(self);
+}
 
 /// Builds the model from `weights` (the resident tensors, `source.loadResident`); `dir_path` holds the
 /// Engram tables. The weight map is emptied of every tensor the model takes.
@@ -1224,12 +322,10 @@ pub fn logMemory(m: *const Model) void {
 }
 
 /// Where a request's state is made, copied and viewed: Cooler's engine stream.
-pub fn stateStream(_: *const Model) S {
-    return mlx.engine.stream();
-}
+pub const stateStream = types.stateStream;
 
 /// The last id a made state took (inference thread).
-pub const state_ids_cell = shared_cell.SharedOwned(.dsv41, u64, "dsv41_model_state_ids", 0);
+pub const state_ids_cell = types.state_ids_cell;
 
 pub fn newState(m: *const Model) !State {
     const c = &m.cfg;
@@ -1286,21 +382,11 @@ pub fn newState(m: *const Model) !State {
 
 // ── transformer block ────────────────────────────────────────────────────
 
-pub const Pair = struct { x: A, pre: A };
+pub const Pair = types.Pair;
 
-pub const PendEx = struct {
-    y: A,
-    post: A,
-    comb: A,
+pub const PendEx = types.PendEx;
 
-    pub fn deinit(self: PendEx) void {
-        if (self.y.ctx != null) _ = mlx.mlx_array_free(self.y);
-        if (self.post.ctx != null) _ = mlx.mlx_array_free(self.post);
-        if (self.comb.ctx != null) _ = mlx.mlx_array_free(self.comb);
-    }
-};
-
-pub const BlockOut = struct { x: A, pre: A, pend_ex: ?PendEx = null };
+pub const BlockOut = types.BlockOut;
 
 /// `segs`, when any, are the requests whose rows the layer joins: the attention runs per request, the rest over all rows.
 pub fn block(sc: *Scope, m: *const Model, st: *State, li: usize, x: A, cpre: A, p0: usize, sh: *Shared, span: usize, ds: ?DsKeys, segs: []const AttnSeg) !Pair {
@@ -1448,174 +534,11 @@ pub fn blockWith(sc: *Scope, m: *const Model, st: *State, li: usize, x: A, in_ex
 /// A slot's DeepSeek request: the decode state while the request runs. At one row one state is resident: the request
 /// takes the model's parked one at its first forward and parks it again at its end, so the next turn rolls back onto it.
 /// With joined rows it runs a seat's conversation (`takeSeat`) and parks the state on that seat at its end.
-pub const Request = struct {
-    session_tag: [32]u8 = @splat(0),
-    ablation: ?@import("../ablation.zig").Active = null,
-    state: ?State = null,
-    /// The model the request is bound to while it holds the state.
-    model: ?*Model = null,
-    /// The seat whose conversation it runs (`Model.seats`); null at one row, and for a request no seat was free for.
-    seat: ?u8 = null,
-    /// With joined rows and no seat, the position its restore took from a stored entry: the rows below it are that
-    /// entry's, so the SSD tier links them (a seat's record and a one-row load's keep it, `dsv41_prefix.Live.base`).
-    rows_base: usize = 0,
-    pending_turn: arch_seats.Turn = .{},
-    logits_fixed: [2]?A = .{ null, null },
-    logits_turn: u1 = 0,
-    pick_fixed: [2]?A = .{ null, null },
-    pick_turn: u1 = 0,
-    tp_led: bool = false,
-    /// Per-request thinking mode used by `--loopcd-omega` (stamped from `Slot.enable_thinking`).
-    thinking: bool = true,
-
-    pub fn init(_: std.mem.Allocator, _: usize) !Request {
-        return .{};
-    }
-
-    fn dropRemote(self: *Request) void {
-        if (!self.tp_led) return;
-        self.tp_led = false;
-        if (!tp.canLeadLive()) return;
-        const rid: u64 = @intFromPtr(self);
-        if (rid != 0) tp.lead(.drop_req, .{ .pos = @truncate(rid), .arg = @truncate(rid >> 32) }, &.{}) catch {};
-    }
-
-    pub fn freeLogits(self: *Request) void {
-        fixed_ring.freeSlice(&self.logits_fixed);
-        self.logits_turn = 0;
-        fixed_ring.freeSlice(&self.pick_fixed);
-        self.pick_turn = 0;
-    }
-
-    /// Parks the state on the model it came from; a request never bound frees its own.
-    pub fn deinit(self: *Request) void {
-        self.dropRemote();
-        self.trimReserve();
-        if (self.seat) |i| if (self.model) |m| if (i < m.seats.len and m.seats[i].holder == self) self.parkSeat(m);
-        self.park();
-        if (self.state) |*st| st.deinit();
-        self.state = null;
-        self.freeLogits();
-    }
-
-    /// Drops this request's decode state cleanly (draining any in-flight pipelined layers first).
-    pub fn dropState(self: *Request) void {
-        if (self.model) |m| moe_mod.drainQuietly(m.pipeCtx(), null);
-        if (self.state) |*st| st.deinit();
-        self.state = null;
-    }
-
-    /// The request ended: its state is the model's again, on its seat with joined rows. A joined request that holds no
-    /// seat keeps no record, so its state goes with it.
-    pub fn reset(self: *Request) void {
-        self.endLease();
-        self.trimReserve();
-        if (self.model) |m| if (m.serves_rows) self.parkSeat(m);
-        self.pending_turn = .{};
-        self.thinking = true;
-        self.park();
-        self.freeLogits();
-        self.dropRemote();
-    }
-
-    /// Gives the state back to the seat it was taken from, for the conversation's next turn.
-    fn parkSeat(self: *Request, m: *Model) void {
-        const seat = &m.seats[self.seat orelse return];
-        std.debug.assert(seat.holder == self);
-        self.endLease();
-        // A failed wait still empties the ring, so nothing in flight reads the state where it moves from.
-        moe_mod.drainQuietly(m.pipeCtx(), "[dsv41] a pipelined layer failed as its request ended: {s}\n");
-        if (m.bound == self) m.bound = null;
-        self.seat = null;
-        self.model = null;
-        self.pending_turn = .{};
-        seat.holder = null;
-        // An empty state (`st.n == 0`) parks nothing; a verify left open is its request's.
-        if (self.state) |*st| {
-            if (st.n == 0) {
-                st.deinit();
-                self.state = null;
-            } else {
-                st.dropVerify();
-            }
-        }
-        seat.req.state = self.state;
-        self.state = null;
-        if (seat.req.state != null) {
-            m.seat_clock += 1;
-            seat.used = m.seat_clock;
-        } else {
-            seat.turn = .{};
-        }
-    }
-
-    pub fn residentBytes(self: *const Request) u64 {
-        const st = &(self.state orelse return 0);
-        if (st.points != null or self.model != null) return store_mod.heldBytes(st);
-        return store_mod.stateBytes(st);
-    }
-
-    pub fn position(self: *const Request) usize {
-        return if (self.state) |st| st.n else 0;
-    }
-
-    /// A request that ends gives its lease back: the next decode-width forward reads the pools back.
-    fn endLease(self: *const Request) void {
-        const m = self.model orelse return;
-        if (m.lessee == self) m.lessee = null;
-    }
-
-    /// The rows the request's stores were made for past those it used go back as it ends (`bindRequest`), whether it ran
-    /// to its last row or stopped early: what parks on the model or stays for the slot is the rows it used and a
-    /// sixteenth over, as a restore leaves them (`Rows.reserve`).
-    fn trimReserve(self: *Request) void {
-        const m = self.model orelse return;
-        const st = &(self.state orelse return);
-        const had = mlx.errorPending();
-        defer mlx.dropLatchedErrorUnless(had);
-        moe_mod.drainQuietly(m.pipeCtx(), "[dsv41] a pipelined layer failed as its request ended: {s}\n");
-        const cap = mlx.engine.uncapped();
-        defer mlx.engine.capped(cap);
-        const owned = mlx.engine.widePhase();
-        defer owned.end();
-        st.reach = 0;
-        for (st.layers) |*ls| {
-            if (ls.idx_k) |*rows| {
-                rows.goal = 0;
-                rows.trim(stateStream(m)) catch |e| log.warn("[dsv41] a row store was not trimmed as its request ended: {s}\n", .{@errorName(e)});
-            }
-            // With SSD KV offload the compressed store lives in the offload runtime, not in
-            // `ls.comp` (its buffer is `.none`); only the index-key store is trimmed here.
-            if (st.offload_rt == null) if (ls.comp) |*rows| {
-                rows.goal = 0;
-                rows.trim(stateStream(m)) catch |e| log.warn("[dsv41] a row store was not trimmed as its request ended: {s}\n", .{@errorName(e)});
-            };
-        }
-    }
-
-    pub fn park(self: *Request) void {
-        self.endLease();
-        const m = self.model orelse return;
-        // A failed wait still empties the ring, so nothing in flight reads the state where it moves from.
-        moe_mod.drainQuietly(m.pipeCtx(), "[dsv41] a pipelined layer failed as its request ended: {s}\n");
-        if (m.bound == self) m.bound = null;
-        self.model = null;
-        var st = self.state orelse return;
-        self.state = null;
-        // A joined request reaches here with no seat (`parkSeat` took a seated one's state): nothing keeps its record.
-        if (m.serves_rows) return st.deinit();
-        // The bound request held the one resident state, so the model parked none (`bind`).
-        if (m.dec_state != null) @panic("dsv41: two decode states resident at one row");
-        // One that never ran parks nothing.
-        if (st.n == 0) return st.deinit();
-        st.dropVerify();
-        m.dec_state = st;
-    }
-};
+pub const Request = types.Request;
 
 /// A conversation a load that joins rows keeps live between its turns: the state its last request left, which the
 /// next turn's request takes over (`takeSeat`). The cache keeps each seat's record (`dsv41_prefix.Lives`).
-pub const Seat = arch_seats.Seat(Request);
+pub const Seat = types.Seat;
 
 /// Fixes the load's seats: `n` conversations stay live between their turns (a load that joins rows: its
 /// `max_concurrent`). Seats fixed before are refitted in place when none is held or parks live state.
@@ -1715,7 +638,7 @@ pub fn lendFor(m: *Model, r: ?*Request) ?Lent {
     return lend(m, r orelse return null);
 }
 
-pub const Lent = arch_seats.Lent(Request);
+pub const Lent = types.Lent;
 
 /// A load that joins rows reads a state only where one is lent, so a hook that lends none reads no other request's.
 pub fn checkLent(m: *const Model) !void {
@@ -1914,95 +837,19 @@ pub fn setDsparkExact(m: *Model, on: bool) void {
 // ── single-request pass & forward ────────────────────────────────────────
 
 /// One in-flight speculative streamed layer in `Pass.spec_ring`.
-pub const SpecEntry = struct {
-    u: Unresolved,
-    /// `Undo` of this entry's layer `u.li` (taken before `u.li` ran, only when an earlier entry existed in the ring).
-    undo: ?w_mod.Undo = null,
-    /// True when `undo` owns `State.spec_undo` (fixed slot 0).
-    uses_fixed_undo: bool = false,
-    /// Logical visit index (`p.sh.visit`) when `u.li` ran (restored on replay).
-    visit: usize = 0,
-    /// True once `u.idx` has been committed in a GPU command buffer.
-    idx_submitted: bool = true,
+pub const SpecEntry = types.SpecEntry;
 
-    pub fn dropUndo(self: *SpecEntry) void {
-        if (self.undo) |*un| un.deinit();
-        self.undo = null;
-    }
-
-    pub fn deinit(self: *SpecEntry) void {
-        self.u.deinit();
-        self.dropUndo();
-    }
-};
-
-pub const SpecRing = moe_mod.SpecRing(SpecEntry);
+pub const SpecRing = types.SpecRing(SpecEntry);
 
 /// One chunk of a request in flight: the residual streams between layers, the Engram rows and what layers hand
 /// down, over the state `st` the chunk extends. `extendSpan` runs every layer in turn; a layer-major capture
 /// holds one `Pass` per window and runs layer `li` of each before any runs `li + 1`.
-pub const Pass = struct {
-    st: *State,
-    ids: []const u32,
-    p0: usize,
-    span: usize,
-    rows: []u32,
-    x: A,
-    cpre: A,
-    sh: Shared,
-    /// DSpark: the mean of the hyper-connection copies entering each target layer, `[L, dim]` apiece.
-    targets: [cfg_mod.max_targets]A = @splat(none),
-    /// CED: the rows the decoder runs over, set by `planCed` (null: every layer runs every row).
-    tail: ?usize = null,
-    /// The chunk's Engram rows read on a thread while the layers before each Engram layer run.
-    engram_pf: ?*engram.Prefetch = null,
-    engram_inputs: [cfg_mod.max_engram]?engram.Table.Input = @splat(null),
-    /// Tokens whose Engram rows this rank reads and applies (its shard of each microbatch); 0: the chunk's whole rows.
-    engram_local_tokens: usize = 0,
-    /// The prompt tokens after this chunk, whose Engram rows are read while the chunk runs (`aheadEngram`).
-    ahead: []const u32 = &.{},
-    ahead_started: bool = false,
-    /// Optional row count reported to `reportChunk` when the pass replays only a CED tail (`dsv41_macro.run`).
-    report_rows: usize = 0,
-    /// `[L]` bool, the rows inside an image span (none for text): they route by the image bias and take no Engram write.
-    img: A = none,
-    /// In-flight speculative streamed layers (`1..4` deep on Cooler without `PassFixed`, else `1`).
-    spec_ring: SpecRing = .{},
-    /// Each Engram layer's rows, read once per pass: a rebuilt layer reuses them.
-    engram_rows: [cfg_mod.max_engram]A = @splat(none),
-    /// Rolling-window speculative routing gate for streamed layers in this pass.
-    spec_gate: moe_mod.SpecGate = .{},
-    x_turn: u1 = 0,
-    cpre_turn: u1 = 0,
-    unres_turn: u1 = 0,
-    targets_fixed: bool = true,
-    pend_ex: ?PendEx = null,
-    /// Current core pass index inside `runLayers` (`0` outside the core or when loop is off).
-    loop_q: usize = 0,
-
-    pub fn deinit(self: *Pass, gpa: std.mem.Allocator) void {
-        if (self.pend_ex) |ex| ex.deinit();
-        self.spec_ring.deinit();
-        for (self.engram_rows) |a| if (a.ctx != null) {
-            _ = mlx.mlx_array_free(a);
-        };
-        for (self.engram_inputs) |input| if (input) |rows| rows.deinit(gpa);
-        if (self.engram_pf) |pf| pf.finish();
-        if (self.img.ctx != null) _ = mlx.mlx_array_free(self.img);
-        gpa.free(self.rows);
-        if (self.x.ctx != null) _ = mlx.mlx_array_free(self.x);
-        if (self.cpre.ctx != null) _ = mlx.mlx_array_free(self.cpre);
-        for (self.targets) |t| if (t.ctx != null) {
-            _ = mlx.mlx_array_free(t);
-        };
-        self.sh.deinit(gpa);
-    }
-};
+pub const Pass = types.Pass;
 
 /// The soft tokens of a request's images, `[1, N, dim]` or `[N, dim]` in prompt order (the tower's whole spans,
 /// delimiters included), and how many earlier chunks consumed: the chunk's `image_token_id` positions take the
 /// next rows.
-pub const VisionRows = struct { rows: A, offset: usize };
+pub const VisionRows = types.VisionRows;
 
 /// The residual streams before layer 0 (the embedding in every hyper-connection copy) and the first pre-mix weights.
 pub fn startStreams(sc: *Scope, m: *const Model, emb: A, L: usize, active: ?@import("../ablation.zig").Active) !struct { A, A } {
@@ -3078,11 +1925,7 @@ pub fn attachLoopWithFolded(
     m.loop = lp;
 }
 
-pub fn verifyMax(m: *const Model) usize {
-    // A head-less lookup load verifies up to its width cap (`lookup_spec.Params.width_cap`), so its plans and arena cover that.
-    if (m.lookup_spec and m.dspark == null) return @max(@as(usize, 1), @min(@as(usize, @import("../lookup_spec.zig").params().width_cap), @min(m.exactVerifyRows(), cfg_mod.ring_slack)));
-    return @min(@max(@as(usize, m.cfg.dspark.block) + 1, m.exactVerifyRows()), cfg_mod.ring_slack);
-}
+pub const verifyMax = types.verifyMax;
 
 /// Reconfigures an already-attached loop adapter in place (`depth`, `cd_omega`, `cd_ref`, `early_exit_cos`)
 /// for zero-reload offline KLD sweeps. Requires all decode state to have been reset (`m.dec_state == null`
@@ -3109,22 +1952,7 @@ pub fn setLoopParams(m: *Model, depth: usize, cd_omega: f32, cd_ref: loop_mod.Cd
 }
 
 /// Restores all stock trunk slices and clears active LoRAs on every backbone layer.
-pub fn restoreLoopStock(m: *Model, lp: *const Loop) void {
-    const cs: usize = lp.meta.core_start;
-    const ce: usize = lp.meta.core_end;
-    for (lp.core_folded, 0..) |opt, j| if (opt) |*sl| {
-        sl.stock.applyTo(&m.layers[cs + j]);
-        m.layers[cs + j].folded_active = false;
-    };
-    for (lp.coda_folded, 0..) |opt, j| if (opt) |*sl| {
-        sl.stock.applyTo(&m.layers[ce + j]);
-        m.layers[ce + j].folded_active = false;
-    };
-    for (0..m.cfg.layers) |li| {
-        m.layers[li].lora = null;
-        m.layers[li].folded_active = false;
-    }
-}
+pub const restoreLoopStock = types.restoreLoopStock;
 
 /// Binds core pass `q` (`q == 0` stock unless `control`; `q >= 1` folded trunk when available else live LoRA).
 pub fn bindCorePass(m: *Model, lp: *const Loop, q: usize) void {
@@ -3491,29 +2319,19 @@ pub const Selection = struct {
 pub const tp_microbatch_min_rows: usize = 2048;
 
 /// Test seams for synthetic small-config GPU parity testing without real RDMA or L=2048.
-pub var force_tp_microbatch_for_test: bool = false;
-pub var tp_microbatch_min_rows_for_test: ?usize = null;
+pub const force_tp_microbatch_for_test = &types.force_tp_microbatch_for_test;
+pub const tp_microbatch_min_rows_for_test = &types.tp_microbatch_min_rows_for_test;
 /// Simulates row-sharded index picks and Engram across this many ranks in one process (`mla.SpRows.sim`).
-pub var tp_sp_sim_for_test: ?usize = null;
+pub const tp_sp_sim_for_test = &types.tp_sp_sim_for_test;
 
 /// Pure parser for `SUSHI_DSV41_TP_MICROBATCH` (default ON; `0`/`off`/`false` disables).
-pub fn tpMicrobatchEnabledWith(env_raw: ?[]const u8) bool {
-    const raw = env_raw orelse return true;
-    const s = std.mem.trim(u8, raw, " \t\r\n");
-    if (s.len == 0) return true;
-    if (std.mem.eql(u8, s, "0") or std.ascii.eqlIgnoreCase(s, "off") or std.ascii.eqlIgnoreCase(s, "false")) return false;
-    return true;
-}
+pub const tpMicrobatchEnabledWith = types.tpMicrobatchEnabledWith;
 
 /// `SUSHI_DSV41_TP_MICROBATCH` kill switch (default ON when `tp.on() and L >= 2048`).
-pub fn tpMicrobatchEnabled() bool {
-    return killSwitchOn("SUSHI_DSV41_TP_MICROBATCH");
-}
+pub const tpMicrobatchEnabled = types.tpMicrobatchEnabled;
 
 /// `SUSHI_DSV41_TP_SP_INDEXER` opt-in switch for row-sharded index-source picks (default OFF; `1`/`on`/`true` enables).
-pub fn tpSpIndexerEnabled() bool {
-    return optInSwitchOn("SUSHI_DSV41_TP_SP_INDEXER");
-}
+pub const tpSpIndexerEnabled = types.tpSpIndexerEnabled;
 
 fn killSwitchOn(comptime name: [:0]const u8) bool {
     const Cache = struct {
@@ -3556,9 +2374,9 @@ fn lcmUsize(a: usize, b: usize) usize {
 /// and that both halves stay strictly above `NARROW_ROWS` (`16`).
 pub fn microbatchSplit(m: *const Model, L: usize, span: usize, end_layer: usize) ?usize {
     if (!tpMicrobatchEnabled()) return null;
-    const forced = if (comptime builtin.is_test) force_tp_microbatch_for_test else false;
+    const forced = if (comptime builtin.is_test) types.force_tp_microbatch_for_test else false;
     if (!tp.on() and !forced) return null;
-    const min_rows: usize = if (comptime builtin.is_test) (tp_microbatch_min_rows_for_test orelse tp_microbatch_min_rows) else tp_microbatch_min_rows;
+    const min_rows: usize = if (comptime builtin.is_test) (types.tp_microbatch_min_rows_for_test orelse tp_microbatch_min_rows) else tp_microbatch_min_rows;
     if (L < min_rows) return null;
     if (m.loop != null or m.tap != null or m.trace != null or w_mod.shared().width_probe != null or prof(m, L) != null) return null;
     if (m.borrowable_pools or moe_mod.streamsExperts(&m.experts)) return null;
@@ -3647,19 +2465,9 @@ fn loadMicrobatchEngram(m: *Model, p: *Pass, ei: usize) !A {
 }
 
 /// The row shards for row-sharded index-source picks (`SUSHI_DSV41_TP_SP_INDEXER`).
-fn spIndexRows() ?mla.SpRows {
-    if (comptime builtin.is_test) if (tp_sp_sim_for_test) |n| return .{ .rank = 0, .size = n, .sim = true };
-    if (!tp.on() or !tpSpIndexerEnabled()) return null;
-    const size = tp.effSize();
-    return if (size > 1) .{ .rank = tp.shared().rank, .size = size } else null;
-}
+const spIndexRows = types.spIndexRows;
 
-fn engramShard() ?moe_mod.EngramShard {
-    if (comptime builtin.is_test) if (tp_sp_sim_for_test) |n| return .{ .rank = 0, .size = n, .sim = true };
-    if (!tp.on()) return null;
-    const size = tp.effSize();
-    return if (size > 1) .{ .rank = tp.shared().rank, .size = size } else null;
-}
+const engramShard = types.engramShard;
 
 /// The `[lo, hi)` token ranges of an `L`-row wide chunk whose Engram rows this rank needs: with `wkv` row-sharded, a rank
 /// applies only its own `L / size` rows of each microbatch (or of the whole chunk), so it reads only those and nothing
@@ -4495,51 +3303,7 @@ pub fn residentRidesCB(layers: usize, li: usize, rows: usize) bool {
     return if (rows <= NARROW_ROWS) (li & 15) != 15 else (li & 3) != 3;
 }
 
-const RouteStats = struct {
-    counts: []u32,
-    visits: u64 = 0,
-    total_rows: u64 = 0,
-    total_slots: u64 = 0,
-    unique_experts: u64 = 0,
-    hits: [4]u64 = @splat(0),
-
-    fn add(self: *RouteStats, rows: usize, ids: []const u32) void {
-        const counts = self.counts;
-        @memset(counts, 0);
-        for (ids) |id| {
-            if (id >= counts.len) return;
-            counts[id] += 1;
-        }
-        self.visits += 1;
-        self.total_rows += rows;
-        self.total_slots += ids.len;
-        for (counts) |n| {
-            if (n == 0) continue;
-            self.unique_experts += 1;
-            self.hits[@min(n, 4) - 1] += 1;
-        }
-    }
-
-    fn record(self: *RouteStats, rows: usize, idx: A) !void {
-        // The fallback router returns i32. A GPU cast here would be absent from the dry plan.
-        try mlx.check(mlx.mlx_array_eval(idx));
-        const ids: []const u32 = if (mlx.mlx_array_dtype(idx) == .int32)
-            @ptrCast(try mlx.hostResult(i32, idx, null))
-        else
-            try mlx.hostResult(u32, idx, null);
-        self.add(rows, ids);
-        if (self.visits == 640) {
-            self.report();
-            self.* = .{ .counts = self.counts };
-        }
-    }
-
-    fn report(self: *const RouteStats) void {
-        log.info("[dsv41-route-stats] visits={d} total_rows={d} total_slots={d} unique_experts={d} hits_eq_1={d} hits_eq_2={d} hits_eq_3={d} hits_ge_4={d}\n", .{
-            self.visits, self.total_rows, self.total_slots, self.unique_experts, self.hits[0], self.hits[1], self.hits[2], self.hits[3],
-        });
-    }
-};
+const RouteStats = types.RouteStats;
 
 fn buildLayer(m: *Model, p: *Pass, li: usize) !BuildOut {
     const gpa = m.gpa;
@@ -4726,7 +3490,7 @@ pub fn waitHead(m: *Model, logits: A, rows: usize) !void {
 pub var dry_greedy_heads_for_test: usize = 0;
 /// Set by `dsv41_plan.recordSweepAt`: `headLogits` runs after all 40 layers on `want == .last` (1 row),
 /// independent of chunk start `p0`. `wideNeed`'s `p0_hi` probe covers both greedy and non-greedy branches.
-pub const dry_skip_greedy_choose_tls = shared_cell.SharedThreadLocalOwned(.dsv41, bool, "dsv41_dry_skip_greedy_choose", false);
+pub const dry_skip_greedy_choose_tls = types.dry_skip_greedy_choose_tls;
 
 fn headLogits(m: *Model, p: *const Pass, want: Want) !A {
     const L = p.ids.len;

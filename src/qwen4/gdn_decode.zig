@@ -96,9 +96,9 @@ pub const K1S_FOLD_SOURCE = arch_msl.gdn_dec.K1S_FOLD_SOURCE;
 
 pub const SPLIT: c_int = 4;
 pub const NT: c_int = 256; // 4 dv rows per simdgroup
-pub const MAX_SEQ: c_int = 9;
+pub const MAX_SEQ: c_int = @import("qwen4_state.zig").GDN_MAX_SEQ;
 
-pub const Geometry = struct { hk: c_int, hv: c_int, dk: c_int, dv: c_int };
+pub const Geometry = @import("qwen4_state.zig").GdnGeometry;
 
 /// The unprojected GDN inputs the chain's prework reads, for S tokens.
 pub const Inputs = struct {

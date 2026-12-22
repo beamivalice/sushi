@@ -1,10 +1,10 @@
 const trunk_mod = @import("../trunk.zig");
-const qwen4_forward = @import("qwen4_forward.zig");
-const qwen4_mtp = @import("qwen4_mtp.zig");
+const qwen4_forward = @import("qwen4_forward_call.zig");
+const qwen4_mtp = qwen4_forward;
 const qwen4_qsa_state = @import("qwen4_qsa_state.zig");
 const qwen4_ssm_group = @import("qwen4_ssm_group.zig");
 const std = @import("std");
-const gdn_decode = @import("gdn_decode.zig");
+const gdn_max_seq = qwen4_forward.GDN_MAX_SEQ;
 const mlx = @import("../tensor.zig");
 const kv_quant = @import("../kv_quant.zig");
 const KVQuantConfig = kv_quant.KVQuantConfig;
@@ -217,7 +217,7 @@ pub fn logicalSsmCapture(s: mlx.mlx_stream, entry: *const SSMCacheEntry) !mlx.ml
     if (entry.spec_state_seq.ctx == null and entry.spec_replay.held()) {
         // A replaying verify: the state after every accepted prefix, rebuilt, then the final state.
         const rows = mlx.getShape(entry.spec_conv_input)[1] - 3;
-        var parts: [gdn_decode.MAX_SEQ]mlx.mlx_array = undefined;
+        var parts: [gdn_max_seq]mlx.mlx_array = undefined;
         var built: usize = 0;
         defer for (parts[0..built]) |part| {
             _ = mlx.mlx_array_free(part);
