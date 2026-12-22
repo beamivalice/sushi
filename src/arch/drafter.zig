@@ -71,6 +71,14 @@ pub const Drafter = struct {
         return if (vtUsesDrafterRounds(d)) d.head_kind else null;
     }
 
+    /// Is this head a head-less lookup-only drafter (no stage/head weights loaded)?
+    pub fn isLookupOnly(self: Drafter) bool {
+        if (self.dvt().lookup_only) |f| return f(self.head);
+        return false;
+    }
+
+    /// Is this head's decode state module-owned (one per model) rather than per-request? Both the scheduler and the
+    /// sticky-serial arm ask this.
     pub fn moduleOwned(self: Drafter) bool {
         if (self.dvt().module_owned) |f| return f(self.head);
         return false;

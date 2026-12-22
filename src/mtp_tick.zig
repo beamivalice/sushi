@@ -1336,6 +1336,7 @@ fn runBatchedMtpHeadTick(sch: *Scheduler, group: []*Slot, plain_riders: []*Slot)
     for (group) |slot| {
         const gen = slot.decodeState().?;
         if (try loopGuardTick(sch, slot, gen)) continue;
+        const tok0_slot: u32 = slot.completion_tokens;
         gen.mtp_group_cap = 0;
         capMtpRoundToThinkBound(gen);
         gen.mtp_batch_head = true;
@@ -1345,7 +1346,11 @@ fn runBatchedMtpHeadTick(sch: *Scheduler, group: []*Slot, plain_riders: []*Slot)
             continue;
         };
         switch (begun) {
-            .done => |r| publishMtpResult(sch, slot, gen, r),
+            .done => |r| {
+                publishMtpResult(sch, slot, gen, r);
+                const d: u64 = slot.completion_tokens -| tok0_slot;
+                if (d > 0) scheduler_mod.noteForwardWeightBytes(sch, slot.model, d);
+            },
             .verify => |st_in| {
                 var state = st_in;
                 defer state.deinit(slot.allocator);
@@ -1354,6 +1359,8 @@ fn runBatchedMtpHeadTick(sch: *Scheduler, group: []*Slot, plain_riders: []*Slot)
                     continue;
                 };
                 mtpFinishPublish(sch, slot, gen, &state);
+                const d: u64 = slot.completion_tokens -| tok0_slot;
+                scheduler_mod.noteForwardWeightBytes(sch, slot.model, @max(d, 1));
             },
             .open => |o| {
                 opens[n] = o;
@@ -1494,6 +1501,15 @@ fn runBatchedMtpHeadTick(sch: *Scheduler, group: []*Slot, plain_riders: []*Slot)
     }
     if (vn == 0) return;
 
+    var tok0: [MAX_BATCH_GROUP]u32 = undefined;
+    for (vlive[0..vn], 0..) |s, i| tok0[i] = s.completion_tokens;
+    var verify_ran = false;
+    defer if (verify_ran) {
+        var delta: u64 = 0;
+        for (vlive[0..vn], 0..) |s, i| delta +|= s.completion_tokens -| tok0[i];
+        // Scale by effective accepted tokens (floored at `vn`) for parity with `runSingleDecodeTickInner`.
+        scheduler_mod.noteForwardWeightBytes(sch, vlive[0].model, @max(delta, @as(u64, vn)));
+    };
     sch.noteJoinedForward(vn);
     for (vgens[0..vn], vlive[0..vn]) |gen, slot| {
         gen.ctx.enable_thinking = slot.enable_thinking;
@@ -1528,6 +1544,7 @@ fn runBatchedMtpHeadTick(sch: *Scheduler, group: []*Slot, plain_riders: []*Slot)
         });
         defer _ = mlx.engine.setPassPhase(prev_v_pp);
         if (mtp_round.mtpGroupVerify(vgens[0..vn], sts[0..vn])) |_| {
+            verify_ran = true;
             mtp_round.mtpGroupAccept(vgens[0..vn], sts[0..vn]) catch |e| return failRows(vlive[0..vn], e);
         } else |e| return failRows(vlive[0..vn], e);
     }

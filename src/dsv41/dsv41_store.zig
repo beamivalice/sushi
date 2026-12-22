@@ -554,6 +554,10 @@ pub const State = struct {
     hist: std.ArrayList(u32) = .empty,
     /// Per DSpark stage: the window of the main stream's keys for the committed positions.
     ds: []Ring = &.{},
+    /// Backbone window rings carry `ring_slack` verify rollback rows (true for both DSpark and head-less lookup verify).
+    verify_slack: bool = false,
+    /// The stage rings hold a commit no pass has submitted yet (`commitMain` lazy); `flushMain` submits it.
+    main_lazy: bool = false,
     verify: ?Verify = null,
     /// Fixed Cooler verify buffers (`r - 1 + ring_slack` rows) and main hidden rows (`ring_slack` rows).
     verify_pend_kv: [cfg_mod.max_layers]?A = @splat(null),
@@ -627,7 +631,7 @@ pub const State = struct {
             for (v_rings[0..v_made]) |*r| r.deinit();
             if (v_rings.len != 0) self.gpa.free(v_rings);
         }
-        if (self.ds.len > 0) {
+        if (self.ds.len > 0 or self.verify_slack) {
             v_rings = try self.gpa.alloc(Ring, count);
             for (v_rings) |*r| {
                 r.* = try Ring.init(cap, width, dt, s);
@@ -1142,6 +1146,10 @@ pub fn slotCountWithExtra(c: *const cfg_mod.Config, dspark: bool, extra_layers: 
 /// sized for a request reaching `reach` tokens. Enters `widePhase()` on Cooler so persistent owner allocations pass a
 /// closed pool cleanly.
 pub fn reserveState(st: *State, c: *const cfg_mod.Config, act: mlx.mlx_dtype, has_dspark: bool, reach: usize, s: S) !void {
+    return reserveStateWith(st, c, act, has_dspark, has_dspark, reach, s);
+}
+
+pub fn reserveStateWith(st: *State, c: *const cfg_mod.Config, act: mlx.mlx_dtype, has_dspark: bool, has_verify_slack: bool, reach: usize, s: S) !void {
     st.reach = reach;
     const owned = mlx.engine.widePhase();
     defer owned.end();
@@ -1157,10 +1165,16 @@ pub fn reserveState(st: *State, c: *const cfg_mod.Config, act: mlx.mlx_dtype, ha
         }
         if (ls.idx_k) |*rows| try rows.reserveFor(goal, s);
     }
-    try ensureFixedOwners(st, c, act, has_dspark, s);
+    try ensureFixedOwnersWith(st, c, act, has_dspark, has_verify_slack, s);
 }
 
 pub fn ensureFixedOwners(st: *State, c: *const cfg_mod.Config, act: mlx.mlx_dtype, has_dspark: bool, s: S) !void {
+    return ensureFixedOwnersWith(st, c, act, has_dspark, has_dspark, s);
+}
+
+pub fn ensureFixedOwnersWith(st: *State, c: *const cfg_mod.Config, act: mlx.mlx_dtype, has_dspark: bool, has_verify_slack: bool, s: S) !void {
+    const slack_on = has_dspark or has_verify_slack;
+    st.verify_slack = slack_on;
     const owned = mlx.engine.widePhase();
     defer owned.end();
     for (st.layers, 0..) |*ls, li| {
@@ -1168,7 +1182,7 @@ pub fn ensureFixedOwners(st: *State, c: *const cfg_mod.Config, act: mlx.mlx_dtyp
         if (c.isKvSource(li) and r > 1) {
             if (ls.pend_kv_buf == null) ls.pend_kv_buf = (try mlx_pages.ringBuffer(&.{ ci(r - 1), ci(c.head_dim) }, .float32, s)).array;
             if (ls.pend_gate_buf == null) ls.pend_gate_buf = (try mlx_pages.ringBuffer(&.{ ci(r - 1), ci(c.head_dim) }, .float32, s)).array;
-            if (has_dspark) {
+            if (slack_on) {
                 if (st.verify_pend_kv[li] == null) st.verify_pend_kv[li] = (try mlx_pages.ringBuffer(&.{ ci(r - 1 + cfg_mod.ring_slack), ci(c.head_dim) }, .float32, s)).array;
                 if (st.verify_pend_gate[li] == null) st.verify_pend_gate[li] = (try mlx_pages.ringBuffer(&.{ ci(r - 1 + cfg_mod.ring_slack), ci(c.head_dim) }, .float32, s)).array;
             }
@@ -1177,7 +1191,7 @@ pub fn ensureFixedOwners(st: *State, c: *const cfg_mod.Config, act: mlx.mlx_dtyp
     if (has_dspark and st.verify_mh == null) {
         st.verify_mh = (try mlx_pages.ringBuffer(&.{ ci(cfg_mod.ring_slack), ci(c.dspark.n_targets * c.dim) }, act, s)).array;
     }
-    const slack: usize = if (has_dspark) cfg_mod.ring_slack else 0;
+    const slack: usize = if (slack_on) cfg_mod.ring_slack else 0;
     const win_cap = c.window + slack;
     if (st.spec_undo.win.cap != win_cap) {
         if (st.spec_undo.win.cap > 0) st.spec_undo.win.deinit();
@@ -1199,7 +1213,7 @@ pub fn ensureFixedOwners(st: *State, c: *const cfg_mod.Config, act: mlx.mlx_dtyp
     if (max_r > 1) {
         if (st.spec_undo.pend_kv_buf == null) st.spec_undo.pend_kv_buf = (try mlx_pages.ringBuffer(&.{ ci(max_r - 1), ci(c.head_dim) }, .float32, s)).array;
         if (st.spec_undo.pend_gate_buf == null) st.spec_undo.pend_gate_buf = (try mlx_pages.ringBuffer(&.{ ci(max_r - 1), ci(c.head_dim) }, .float32, s)).array;
-        if (has_dspark) {
+        if (slack_on) {
             if (st.spec_undo.verify_kv_buf == null) st.spec_undo.verify_kv_buf = (try mlx_pages.ringBuffer(&.{ ci(max_r - 1 + cfg_mod.ring_slack), ci(c.head_dim) }, .float32, s)).array;
             if (st.spec_undo.verify_gate_buf == null) st.spec_undo.verify_gate_buf = (try mlx_pages.ringBuffer(&.{ ci(max_r - 1 + cfg_mod.ring_slack), ci(c.head_dim) }, .float32, s)).array;
         }
@@ -1301,7 +1315,7 @@ pub fn copyCheckpointIntoFixedSlot(st: *State, c: *const cfg_mod.Config, src_slo
         const src_a = src_slots[2 * li];
         const dst_a = &out[2 * li];
         if (!present(src_a[0])) return error.Dsv41CheckpointMismatch;
-        const w = c.window + (if (st.ds.len > 0) cfg_mod.ring_slack else 0);
+        const w = st.layers[li].win.cap;
         try writeFixed(&slot.layers[li][0], src_a[0], &.{ ci(w), ci(c.head_dim) }, s);
         try shareInto(&dst_a[0], slot.layers[li][0].?);
         const r = c.ratios[li];
@@ -1401,6 +1415,10 @@ pub fn rollbackExtraSlots(st: *State, src_extra: []const Slot, s: S) !void {
 /// Empties `st` in place for `restoreBegin`: keeps all ring/row/point/fixed allocations so a subsequent
 /// `DiskTier.beginPoint` writes into `st`'s own buffers with zero pool asks.
 pub fn emptyForRestore(st: *State, c: *const cfg_mod.Config, act: mlx.mlx_dtype, has_dspark: bool, pos: usize, s: S) !void {
+    return emptyForRestoreWith(st, c, act, has_dspark, has_dspark, pos, s);
+}
+
+pub fn emptyForRestoreWith(st: *State, c: *const cfg_mod.Config, act: mlx.mlx_dtype, has_dspark: bool, has_verify_slack: bool, pos: usize, s: S) !void {
     st.reset();
     if (st.offload_rt != null) {
         for (st.layers) |*ls| if (ls.comp) |*r| {
@@ -1412,7 +1430,7 @@ pub fn emptyForRestore(st: *State, c: *const cfg_mod.Config, act: mlx.mlx_dtype,
         };
     }
     const need_reach = @max(pos, st.reach);
-    try reserveState(st, c, act, has_dspark, need_reach, s);
+    try reserveStateWith(st, c, act, has_dspark, has_verify_slack, need_reach, s);
     // Replace any shared live rings so hostWritable writes into sole buffers.
     const owned = mlx.engine.widePhase();
     defer owned.end();

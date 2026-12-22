@@ -190,7 +190,7 @@ fn captureJoinedTargets(sc: *Scope, m: *const Model, ps: []Pass, segs: []const A
     const c = &m.cfg;
     if (!c.isDsparkTarget(li)) return;
     var any = false;
-    for (ps) |*p| if (p.st.ds.len > 0) {
+    for (ps) |*p| if (m.drafting(p.st)) {
         any = true;
         break;
     };
@@ -207,12 +207,12 @@ fn captureJoinedTargets(sc: *Scope, m: *const Model, ps: []Pass, segs: []const A
             };
             const fixed_all = try store_mod.storeFixed(&pf.targets[ti], mean_all, pf.target_cap, sc.s);
             defer _ = mlx.mlx_array_free(fixed_all);
-            for (ps, segs) |*p, sg| if (p.st.ds.len > 0) {
+            for (ps, segs) |*p, sg| if (m.drafting(p.st)) {
                 p.targets[ti] = sc.out(try sc.slice(fixed_all, 0, sg.row, sg.row + sg.rows));
             };
             continue;
         };
-        for (ps, segs) |*p, sg| if (p.st.ds.len > 0) {
+        for (ps, segs) |*p, sg| if (m.drafting(p.st)) {
             if (p.targets[ti].ctx != null) _ = mlx.mlx_array_free(p.targets[ti]);
             p.targets[ti] = sc.out(try sc.slice(mean_all, 0, sg.row, sg.row + sg.rows));
         };
@@ -2264,6 +2264,7 @@ fn testJoinedModel() Model {
 
 pub fn testJoinedTargets(targets: []const u32) !void {
     var m = testJoinedModel();
+    m.dspark = @as(w_mod.DsparkW, undefined);
     m.cfg.dspark.n_targets = @intCast(targets.len);
     @memcpy(m.cfg.dspark.targets[0..targets.len], targets);
     const host = mlx.engine.enter(m.s);

@@ -191,7 +191,8 @@ pub const PrefillHooks = struct {
     adaptive_chunk_width_for: *const fn (admission: services_mod.AdmissionHooks, cfg: ?*const model_mod.ModelConfig) bool = noopAdaptiveWidth,
     has_active_decoders: *const fn (sch: *anyopaque) bool = noopBoolSch,
     thought_grid: *const fn (slot: *anyopaque, gen: *const Generator) ?u32 = noopThoughtGrid,
-    arm_arch_thought_point: *const fn (slot: *anyopaque, gen: *Generator, checkpoints_on: bool) void = noopArmThought,
+    arm_arch_thought_point: *const fn (slot: *anyopaque, gen: *Generator, checkpoints_on: bool) void = noopArmPoint,
+    arm_arch_decode_end_point: *const fn (slot: *anyopaque, gen: *Generator, checkpoints_on: bool) void = noopArmPoint,
 
     fn noopSlotTrunk(_: *anyopaque, _: *Trunk) void {}
     fn noopRestoreTarget(_: *anyopaque, _: *Trunk) ?RestoreTarget {
@@ -234,7 +235,7 @@ pub const PrefillHooks = struct {
     fn noopThoughtGrid(_: *anyopaque, _: *const Generator) ?u32 {
         return null;
     }
-    fn noopArmThought(_: *anyopaque, _: *Generator, _: bool) void {}
+    fn noopArmPoint(_: *anyopaque, _: *Generator, _: bool) void {}
 };
 
 /// Concrete scheduler view consumed by `prefill_driver`.
@@ -1363,6 +1364,7 @@ pub fn SlotPrefillFor(comptime MediaEncode: type) type {
             host.hooks.arm_arch_thought_point(slot.raw, installed, sp.write_through_on and cp_stride > 0);
             armThoughtPoint(slot, installed, cp_stride > 0, host.hooks);
             armDecodeEndPoint(slot, installed, cp_stride > 0);
+            host.hooks.arm_arch_decode_end_point(slot.raw, installed, cp_stride > 0);
             // Stream MTP handover t1 directly without transitioning `exec_phase` while `sp` is still live.
             if (token_sink.handoverToken(
                 installed.specParadigm() == .autoregressive_mtp,

@@ -638,9 +638,10 @@ test "evicted default model parks and keeps serving SSD exports across sidecar l
 
     // Loading a sidecar model B reassigns default_id to B; A's parked exports must survive and stay exportable.
     var cfg_b: @import("model.zig").ModelConfig = .{};
-    const dummy_handle: arch.Handle = undefined;
+    var dummy_trunk_b: @import("trunk.zig").Trunk = undefined;
+    dummy_trunk_b.config = cfg_b;
     model_b.config = &cfg_b;
-    model_b.handle = dummy_handle;
+    model_b.handle = arch.fixtureHandle(&dummy_trunk_b);
     defer {
         model_b.config = null;
         model_b.handle = null;
@@ -723,9 +724,10 @@ test "CE-1: transfer headroom respects default static ledger unseen bytes and pr
     defer sch.registry.deinit();
     const lm = try sch.registry.registerStub("ledger-model", "/m", 1);
     sch.registry.default_id = "ledger-model";
-    const dummy_handle: arch.Handle = undefined;
+    var dummy_trunk: @import("trunk.zig").Trunk = undefined;
+    dummy_trunk.config = cfg_m;
     lm.config = &cfg_m;
-    lm.handle = dummy_handle;
+    lm.handle = arch.fixtureHandle(&dummy_trunk);
     defer {
         lm.config = null;
         lm.handle = null;

@@ -119,6 +119,7 @@ pub fn BorrowFor(comptime Deps: type) type {
                 if (!created_slabs) try newly_built.ensureUnusedCapacity(self.allocator, 1);
                 g.union_ragged = try Ragged.initPoolsAligned(self.s, g.hidden, g.inter, g.pools(true, &pool_buf), g.alignWords(), slabs_mod.slabTriple(self.grouped_union, 0), slabs_mod.slabTriple(self.grouped_union, 1), slabs_mod.slabTriple(self.grouped_union, 2));
                 g.union_ragged.tile_major = g.tile_major;
+                g.union_ragged.model_experts = @intCast(g.expertCount());
                 if (!created_slabs) newly_built.appendAssumeCapacity(@intCast(li));
             }
         }

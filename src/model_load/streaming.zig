@@ -1129,7 +1129,17 @@ test "solveMemoryBudgetForPack: zero gap between planner and all three checks ac
                     return;
                 };
                 const dearest = @max(ev.breakdown.budget_need_bytes, @max(ev.breakdown.fit_need_bytes, ev.breakdown.preflight_need_bytes));
-                testing.expectEqual(dearest + ev.breakdown.cooler_bytes, ev.breakdown.total_need_bytes) catch |e| {
+                const off_ledger_delta: u64 = if (!ctx.on_cooler and ev.config.expert_streaming and ev.breakdown.reserved_chunk > 0) blk: {
+                    var bbuf: [256]u8 = undefined;
+                    const billed_base: u32 = switch (bills_ledger.prefillChunkBounds(&bbuf, &ev.config)) {
+                        .bounds => |b| bills_ledger.perRequestFloorWidth(&ev.config) orelse (if (b.max_given) b.max else b.min),
+                        .refused => bills_policy.PREFILL_CHUNK_LADDER[bills_policy.PREFILL_CHUNK_LADDER.len - 1],
+                    };
+                    if (ev.breakdown.reserved_chunk <= billed_base) break :blk 0;
+                    const kv = bills_policy.defaultKvBits(&ev.config);
+                    break :blk bills_policy.warmChunkPeakBytes(&ev.config, kv, ev.breakdown.reserved_chunk) -| bills_policy.warmChunkPeakBytes(&ev.config, kv, billed_base);
+                } else 0;
+                testing.expectEqual(dearest +| ev.breakdown.cooler_bytes +| off_ledger_delta, ev.breakdown.total_need_bytes) catch |e| {
                     ctx.err = e;
                     return;
                 };
@@ -1236,7 +1246,22 @@ test "solveMemoryBudgetForPack: zero gap between planner and all three checks ac
             .free = tight_B,
         };
         const fits_t = streaming_budget_mod.memoryBudgetThatFits(tight_tenths + 50, &pack, false, 0, false, tight_readings);
-        try testing.expectEqual(tight_tenths, fits_t);
+        // Discrete expert-slot quantization can make `tight_tenths + 1` solve to the exact same slot
+        // count whose `total_need_bytes <= tight_B`; verify `fits_t >= tight_tenths` and strict maximality.
+        try testing.expect(fits_t >= tight_tenths);
+        const fits_ev = (try streaming_budget_mod.solveMemoryBudgetForPack(&pack, streaming_budget_mod.memoryBudgetTenthsToBytes(fits_t), false, 0, false)).fits;
+        try testing.expect(fits_ev.breakdown.total_need_bytes <= tight_B);
+        try testing.expect(streaming_budget_mod.expertCacheRefusal(&fits_ev.config, fits_ev.resident, tight_readings) == null);
+        try testing.expect(!bills_machine.memInsufficientForLoad(fits_ev.resident, tight_B, bills_ledger.loadRequirementBytes(&fits_ev.config, fits_ev.resident, false, 0)));
+        if (streaming_budget_mod.solveMemoryBudgetForPack(&pack, streaming_budget_mod.memoryBudgetTenthsToBytes(fits_t + 1), false, 0, false) catch null) |next_solved| {
+            if (next_solved == .fits) {
+                const ne = next_solved.fits;
+                const next_ok = ne.breakdown.total_need_bytes <= tight_B and
+                    streaming_budget_mod.expertCacheRefusal(&ne.config, ne.resident, tight_readings) == null and
+                    !bills_machine.memInsufficientForLoad(ne.resident, tight_B, bills_ledger.loadRequirementBytes(&ne.config, ne.resident, false, 0));
+                try testing.expect(!next_ok);
+            }
+        }
 
         var line_buf: [512]u8 = undefined;
         const line = streaming_budget_mod.memoryBudgetBreakdownLine(&line_buf, min_tenths + 100, auto_ev.plan, auto_ev.breakdown);

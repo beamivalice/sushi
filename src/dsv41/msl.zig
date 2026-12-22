@@ -1344,6 +1344,306 @@ pub const k = struct {
     pub const ATTN_SPLIT_NAX_RIDE_SOURCE = attnDecNaxSource(false, true, true);
     pub const ATTN_SPLIT_NAX_PACKED_SOURCE = attnDecNaxSource(true, true, false);
     pub const ATTN_SPLIT_NAX_PACKED_RIDE_SOURCE = attnDecNaxSource(true, true, true);
+    pub const ATTN_FUSED_LOAD_ROWS =
+        \\  metal::simdgroup_matrix<T, 8, 8> kv[KC][DT_CAP];
+        \\  metal::simdgroup_matrix<float, 8, 8> s[KC][RT];
+        \\  #pragma clang loop unroll(full)
+        \\  for (int c = 0; c < KC; ++c) {
+        \\    #pragma clang loop unroll(full)
+        \\    for (int r = 0; r < RT; ++r) s[c][r] = metal::make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+        \\    const int src = source_row(c * 8 + fm);
+        \\    const device T* rp = (src >= 0) ? (keys + size_t(src) * D + d0) : ((src < -1) ? (comp + size_t(-2 - src) * D + d0) : nullptr);
+        \\    #pragma clang loop unroll(full)
+        \\    for (int d = 0; d < DT_CAP; ++d) {
+        \\      if (d >= DT) break;
+        \\      const metal::vec<T, 2> pair = rp ? *(const device metal::vec<T, 2>*)(rp + d * 8 + fn) : metal::vec<T, 2>(T(0));
+        \\      kv[c][d].thread_elements()[0] = pair[0];
+        \\      kv[c][d].thread_elements()[1] = pair[1];
+        \\      #pragma clang loop unroll(full)
+        \\      for (int r = 0; r < RT; ++r) metal::simdgroup_multiply_accumulate(s[c][r], kv[c][d], qt[r][d], s[c][r]);
+        \\    }
+        \\  }
+    ;
+
+    /// Direct-to-register tile load + `K * Q^T` scoring from the FP4 compressed store (`ccodes` `[rows, D / 2]`,
+    /// `cscales` `[rows, D / G]`): each picked row is decoded bit-exact with `qat_mod.unpackFp4` directly into `kv`.
+    pub const ATTN_FUSED_LOAD_FP4 =
+        \\  metal::simdgroup_matrix<T, 8, 8> kv[KC][DT_CAP];
+        \\  metal::simdgroup_matrix<float, 8, 8> s[KC][RT];
+        \\  #pragma clang loop unroll(full)
+        \\  for (int c = 0; c < KC; ++c) {
+        \\    #pragma clang loop unroll(full)
+        \\    for (int r = 0; r < RT; ++r) s[c][r] = metal::make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+        \\    const int src = source_row(c * 8 + fm);
+        \\    if (src < -1) {
+        \\      const size_t row = size_t(-2 - src);
+        \\      const device uint8_t* code_row = ccodes + row * (D / 2);
+        \\      const device uint8_t* scale_row = cscales + row * (D / G);
+        \\      #pragma clang loop unroll(full)
+        \\      for (int d = 0; d < DT_CAP; ++d) {
+        \\        if (d >= DT) break;
+        \\        const int ch = d0 + d * 8 + fn;
+        \\        const uint b = uint(code_row[ch / 2]);
+        \\        const float sc = scale_of(uint(scale_row[ch / G]), MODE);
+        \\        const uint c0n = b & 15u, c1n = b >> 4;
+        \\        const float v0 = E2M1[c0n & 7u] * sc;
+        \\        const float v1 = E2M1[c1n & 7u] * sc;
+        \\        kv[c][d].thread_elements()[0] = static_cast<T>((c0n & 8u) ? -v0 : v0);
+        \\        kv[c][d].thread_elements()[1] = static_cast<T>((c1n & 8u) ? -v1 : v1);
+        \\      }
+        \\    } else {
+        \\      const device T* rp = (src >= 0) ? (keys + size_t(src) * D + d0) : nullptr;
+        \\      #pragma clang loop unroll(full)
+        \\      for (int d = 0; d < DT_CAP; ++d) {
+        \\        if (d >= DT) break;
+        \\        const metal::vec<T, 2> pair = rp ? *(const device metal::vec<T, 2>*)(rp + d * 8 + fn) : metal::vec<T, 2>(T(0));
+        \\        kv[c][d].thread_elements()[0] = pair[0];
+        \\        kv[c][d].thread_elements()[1] = pair[1];
+        \\      }
+        \\    }
+        \\    #pragma clang loop unroll(full)
+        \\    for (int d = 0; d < DT_CAP; ++d) {
+        \\      if (d >= DT) break;
+        \\      #pragma clang loop unroll(full)
+        \\      for (int r = 0; r < RT; ++r) metal::simdgroup_multiply_accumulate(s[c][r], kv[c][d], qt[r][d], s[c][r]);
+        \\    }
+        \\  }
+    ;
+    /// Non-NAX `simdgroup_matrix` MQA decode/verify attention (`HB = 16` heads/TG, `NSG = 8`, `KT = 16`), cutting M4 `G16S`
+    /// KV cache DRAM reads and TG count by 16x across `L = 1..16` while keeping FP32 `P * V` accumulation and `dsv41_attn_merge`.
+    fn attnDecSmatSource(comptime packed_comp: bool, comptime split_k: bool, comptime ride: bool) [:0]const u8 {
+        return
+        \\alignas(16) threadgroup float sp[NSG * KT * (HB + 4)];
+        ++ "\n" ++ (if (ride)
+            \\if (threadgroup_position_in_grid.x == uint(q_shape[1] / HB)) {
+            \\#pragma clang fp contract(off)
+            \\  if (simdgroup_index_in_threadgroup != 0u || threadgroup_position_in_grid.z != 0u) return;
+            \\  const int l = threadgroup_position_in_grid.y;
+            \\  threadgroup float* t_zr = sp;
+        ++ "\n" ++ HC_SPLIT_LOAD ++ HC_SPLIT_BODY ++
+            \\  return;
+            \\}
+        else
+            "") ++ "\n" ++
+            \\const uint tid = thread_index_in_threadgroup, sg = simdgroup_index_in_threadgroup;
+            \\const ushort lane = thread_index_in_simdgroup;
+            \\const int l = threadgroup_position_in_grid.y, h0 = threadgroup_position_in_grid.x * HB;
+            \\const int p0 = meta[0], K = meta[2], window = meta[3], cap = meta[4], nc = meta[5];
+            \\const int H = q_shape[1];
+            \\const int pos = p0 + l;
+            \\const int lo = metal::max(0, pos - window + 1);
+            \\const int nw = pos - lo + 1;
+            \\const int Ki = meta[6] > 0 ? metal::min(K, (pos + 1) / meta[6]) : K;
+            \\const int S = int(threadgroups_per_grid.z), sp_idx = threadgroup_position_in_grid.z;
+            \\const int chunk = (nw + Ki + S - 1) / S;
+            \\const int t_lo = sp_idx * chunk, t_hi = metal::min(nw + Ki, t_lo + chunk);
+            \\const auto keys = ring;
+            \\constexpr int RT = HB / 8, KC = KT / 8, NT = NSG * 32, TPH = NT / HB, SP_STRIDE = HB + 4;
+            \\static_assert(NSG == 8 && KT == 16 && HB == 16);
+            \\const int DS = D / NSG, DT = DS / 8;
+            \\#ifdef SUSHI_METALLIB
+            \\constexpr int D_CAP = 512, DT_CAP = D_CAP / (NSG * 8);
+            \\#else
+            \\constexpr int D_CAP = D, DT_CAP = DT;
+            \\#endif
+            \\const int d0 = int(sg) * DS;
+            \\const short qid = short(lane) / 4;
+            \\const short fm = (qid & 4) + ((short(lane) / 2) % 4), fn = (qid & 2) * 2 + (short(lane) % 2) * 2;
+            \\alignas(16) threadgroup float pf[HB * KT];
+            \\threadgroup float cr[HB];
+        ++ (if (split_k)
+            ""
+        else
+            "\n" ++
+                \\threadgroup float rl[HB];
+        ) ++ "\n" ++
+            \\const int hh = int(tid) / TPH, sub = int(tid) % TPH;
+            \\constexpr float LOG2E = 1.4426950408889634f;
+        ++ "\n" ++ (if (split_k)
+            \\constexpr float INV_LOG2E = 0.6931471805599453f;
+            \\float m = -INFINITY, lsum = 0.0f;
+        else
+            \\#ifdef SUSHI_METALLIB
+            \\const float sink_val = sushi_fc_ld(sink, h0 + hh, ST_DT) * LOG2E;
+            \\#else
+            \\const float sink_val = float(sink[h0 + hh]) * LOG2E;
+            \\#endif
+            \\const bool sink_fin = metal::isfinite(sink_val);
+            \\float m = sink_fin ? sink_val : -INFINITY, lsum = sink_fin ? 1.0f : 0.0f;
+        ) ++ "\n" ++
+            \\const float scale = scal[0] * LOG2E;
+            \\metal::simdgroup_matrix<T, 8, 8> qt[RT][DT_CAP];
+            \\metal::simdgroup_matrix<float, 8, 8> o[RT][DT_CAP];
+            \\#pragma clang loop unroll(full)
+            \\for (int r = 0; r < RT; ++r)
+            \\  #pragma clang loop unroll(full)
+            \\  for (int d = 0; d < DT_CAP; ++d) {
+            \\    if (d >= DT) break;
+            \\    metal::simdgroup_load(qt[r][d], q + (size_t(l) * H + h0 + r * 8) * D + d0 + d * 8, D, metal::ulong2(0, 0), true);
+            \\    o[r][d] = metal::make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+            \\  }
+            \\for (int t0 = t_lo; t0 < t_hi; t0 += KT) {
+            \\  const int t = t0 + int(lane % KT);
+            \\  int row_source = -1;
+            \\  if (t < t_hi) {
+            \\    if (t < nw) row_source = (lo + t) % cap;
+            \\    else {
+            \\      const int c = topk[size_t(l) * K + t - nw];
+            \\      if (c >= 0 && c < nc) row_source = -2 - c;
+            \\    }
+            \\  }
+            \\  if (!metal::simd_any(row_source != -1)) continue;
+            \\  auto source_row = [&](int j) { return metal::simd_shuffle(row_source, ushort(j)); };
+        ++ "\n" ++ (if (packed_comp) ATTN_FUSED_LOAD_FP4 else ATTN_FUSED_LOAD_ROWS) ++ "\n" ++
+            \\  #pragma clang loop unroll(full)
+            \\  for (int c = 0; c < KC; ++c)
+            \\    #pragma clang loop unroll(full)
+            \\    for (int r = 0; r < RT; ++r) {
+            \\      const auto e = s[c][r].thread_elements();
+            \\      *(threadgroup float2*)(sp + (int(sg) * KT + c * 8 + fm) * SP_STRIDE + r * 8 + fn) = float2(e[0], e[1]);
+            \\    }
+            \\  threadgroup_barrier(metal::mem_flags::mem_threadgroup);
+            \\  float v = -INFINITY;
+            \\  if (row_source != -1) {
+            \\    float a_sum = 0.0f;
+            \\    #pragma clang loop unroll(full)
+            \\    for (int g = 0; g < NSG; ++g) a_sum += sp[(g * KT + sub) * SP_STRIDE + hh];
+            \\    v = a_sum * scale;
+            \\    if (!metal::isfinite(v)) v = -INFINITY;
+            \\  }
+            \\  float tmax = v;
+            \\  for (int off = TPH / 2; off > 0; off >>= 1) tmax = metal::max(tmax, metal::simd_shuffle_xor(tmax, ushort(off)));
+            \\  const float mn = metal::max(m, tmax), corr = (m > -INFINITY) ? metal::exp2(m - mn) : 0.0f;
+            \\  const float p = (v > -INFINITY) ? metal::exp2(v - mn) : 0.0f;
+            \\  pf[hh * KT + sub] = p;
+            \\  float psum = p;
+            \\  for (int off = TPH / 2; off > 0; off >>= 1) psum += metal::simd_shuffle_xor(psum, ushort(off));
+            \\  lsum = lsum * corr + psum;
+            \\  m = mn;
+            \\  if (sub == 0) cr[hh] = corr;
+            \\  threadgroup_barrier(metal::mem_flags::mem_threadgroup);
+            \\  #pragma clang loop unroll(full)
+            \\  for (int r = 0; r < RT; ++r) {
+            \\    const float c_scale = cr[r * 8 + fm];
+            \\    if (metal::simd_any(c_scale != 1.0f)) {
+            \\      #pragma clang loop unroll(full)
+            \\      for (int d = 0; d < DT_CAP; ++d) {
+            \\        if (d >= DT) break;
+            \\        o[r][d].thread_elements()[0] *= c_scale;
+            \\        o[r][d].thread_elements()[1] *= c_scale;
+            \\      }
+            \\    }
+            \\  }
+            \\  #pragma clang loop unroll(full)
+            \\  for (int c = 0; c < KC; ++c) {
+            \\    metal::simdgroup_matrix<float, 8, 8> af[RT];
+            \\    #pragma clang loop unroll(full)
+            \\    for (int r = 0; r < RT; ++r) metal::simdgroup_load(af[r], pf + r * 8 * KT + c * 8, KT);
+            \\    #pragma clang loop unroll(full)
+            \\    for (int d = 0; d < DT_CAP; ++d) {
+            \\      if (d >= DT) break;
+            \\      metal::simdgroup_matrix<float, 8, 8> vf;
+            \\      vf.thread_elements()[0] = float(kv[c][d].thread_elements()[0]);
+            \\      vf.thread_elements()[1] = float(kv[c][d].thread_elements()[1]);
+            \\      #pragma clang loop unroll(full)
+            \\      for (int r = 0; r < RT; ++r) metal::simdgroup_multiply_accumulate(o[r][d], af[r], vf, o[r][d]);
+            \\    }
+            \\  }
+            \\}
+        ++ "\n" ++ (if (split_k)
+            \\if (sub == 0) {
+            \\  const size_t base = (size_t(l) * H + h0 + hh) * S + sp_idx;
+            \\  pm[base] = (m > -INFINITY) ? (m * INV_LOG2E) : -INFINITY;
+            \\  pl[base] = lsum;
+            \\}
+            \\#pragma clang loop unroll(full)
+            \\for (int r = 0; r < RT; ++r) {
+            \\  const int head = h0 + r * 8 + fm;
+            \\  const size_t base = (size_t(l) * H + head) * S + sp_idx;
+            \\  device float* dst = pacc + base * D + d0 + fn;
+            \\  #pragma clang loop unroll(full)
+            \\  for (int d = 0; d < DT_CAP; ++d) {
+            \\    if (d >= DT) break;
+            \\    const auto e = o[r][d].thread_elements();
+            \\    *(device float2*)(dst + d * 8) = float2(e[0], e[1]);
+            \\  }
+            \\}
+        else
+            \\if (sub == 0) rl[hh] = (lsum > 0.0f) ? (1.0f / lsum) : 0.0f;
+            \\threadgroup_barrier(metal::mem_flags::mem_threadgroup);
+            \\#pragma clang loop unroll(full)
+            \\for (int r = 0; r < RT; ++r) {
+            \\  const float inv = rl[r * 8 + fm];
+            \\  const int head = h0 + r * 8 + fm;
+            \\  float v[DT_CAP][2];
+            \\  #pragma clang loop unroll(full)
+            \\  for (int d = 0; d < DT_CAP; ++d) {
+            \\    if (d >= DT) break;
+            \\    const auto e = o[r][d].thread_elements();
+            \\#ifdef SUSHI_METALLIB
+            \\    v[d][0] = sushi_fc_round(e[0] * inv, OT_DT);
+            \\    v[d][1] = sushi_fc_round(e[1] * inv, OT_DT);
+            \\    const int c = d0 + d * 8 + fn;
+            \\    if (RD > 0 && c >= D - RD) dsv41_rope_pair_fc(v[d][0], v[d][1], pos, freqs[(c - (D - RD)) / 2], OT_DT);
+            \\#else
+            \\    v[d][0] = float(OT(e[0] * inv));
+            \\    v[d][1] = float(OT(e[1] * inv));
+            \\    const int c = d0 + d * 8 + fn;
+            \\    if (RD > 0 && c >= D - RD) dsv41_rope_pair<OT>(v[d][0], v[d][1], pos, freqs[(c - (D - RD)) / 2]);
+            \\#endif
+            \\  }
+            \\  if (QAT) {
+            \\    #pragma clang loop unroll(full)
+            \\    for (int g = 0; g < DT_CAP / 4; ++g) {
+            \\      if (g >= DT / 4) break;
+            \\      float amax = 0.0f;
+            \\      #pragma clang loop unroll(full)
+            \\      for (int d = g * 4; d < g * 4 + 4; ++d) amax = metal::max(amax, metal::max(metal::abs(v[d][0]), metal::abs(v[d][1])));
+            \\      amax = metal::max(amax, metal::simd_shuffle_xor(amax, ushort(1)));
+            \\      amax = metal::max(amax, metal::simd_shuffle_xor(amax, ushort(8)));
+            \\      float sc_q, inv_sc;
+            \\      dsv41_qat_scale0_pair(amax, sc_q, inv_sc);
+            \\      #pragma clang loop unroll(full)
+            \\      for (int d = g * 4; d < g * 4 + 4; d += 2) {
+            \\        const float4 q4 = dsv41_qat_round0_f4(float4(v[d][0], v[d][1], v[d + 1][0], v[d + 1][1]), sc_q, inv_sc);
+            \\#ifdef SUSHI_METALLIB
+            \\        v[d][0] = sushi_fc_round(q4[0], OT_DT);
+            \\        v[d][1] = sushi_fc_round(q4[1], OT_DT);
+            \\        v[d + 1][0] = sushi_fc_round(q4[2], OT_DT);
+            \\        v[d + 1][1] = sushi_fc_round(q4[3], OT_DT);
+            \\#else
+            \\        v[d][0] = float(static_cast<OT>(q4[0]));
+            \\        v[d][1] = float(static_cast<OT>(q4[1]));
+            \\        v[d + 1][0] = float(static_cast<OT>(q4[2]));
+            \\        v[d + 1][1] = float(static_cast<OT>(q4[3]));
+            \\#endif
+            \\      }
+            \\    }
+            \\  }
+            \\  const size_t dst_off = dsv41_head_at(l, head, H, meta[1], OG) * D + d0 + fn;
+            \\  #pragma clang loop unroll(full)
+            \\  for (int d = 0; d < DT_CAP; ++d) {
+            \\    if (d >= DT) break;
+            \\#ifdef SUSHI_METALLIB
+            \\    dsv41_fc_st2(out, dst_off + d * 8, v[d][0], v[d][1], OT_DT);
+            \\#else
+            \\    *(device metal::vec<OT, 2>*)(out + dst_off + d * 8) = metal::vec<OT, 2>(OT(v[d][0]), OT(v[d][1]));
+            \\#endif
+            \\  }
+            \\}
+        );
+    }
+
+    pub const ATTN_DEC_SMAT_HEADER: [:0]const u8 = VEC_LOAD_HEADER;
+    pub const ATTN_DEC_SMAT_EPI_HEADER: [:0]const u8 = VEC_LOAD_HEADER ++ "\n" ++ ATTN_EPI_HEADER ++ "\n" ++ HEAD_AT_HEADER;
+    pub const ATTN_DEC_SMAT_SOURCE: [:0]const u8 = attnDecSmatSource(false, false, false);
+    pub const ATTN_SPLIT_SMAT_SOURCE: [:0]const u8 = attnDecSmatSource(false, true, false);
+    pub const ATTN_DEC_SMAT_RIDE_SOURCE: [:0]const u8 = attnDecSmatSource(false, false, true);
+    pub const ATTN_SPLIT_SMAT_RIDE_SOURCE: [:0]const u8 = attnDecSmatSource(false, true, true);
+    pub const ATTN_DEC_SMAT_PACKED_SOURCE: [:0]const u8 = attnDecSmatSource(true, false, false);
+    pub const ATTN_SPLIT_SMAT_PACKED_SOURCE: [:0]const u8 = attnDecSmatSource(true, true, false);
+    pub const ATTN_DEC_SMAT_PACKED_RIDE_SOURCE: [:0]const u8 = attnDecSmatSource(true, false, true);
+    pub const ATTN_SPLIT_SMAT_PACKED_RIDE_SOURCE: [:0]const u8 = attnDecSmatSource(true, true, true);
     pub const CAND_KEYS_SOURCE =
         \\const int j = thread_position_in_grid.x, l = thread_position_in_grid.y;
         \\const int k = pos_shape[1];
@@ -1673,6 +1973,157 @@ pub const k = struct {
         \\}
     ;
     pub const IDX_NAX_WIDE_HEADER: [:0]const u8 = ATTN_NAX_HEADER ++ ATTN_NAX_FP4_HELPER;
+    /// Bit-exact `simdgroup_matrix<half, 8, 8>` dyadic integer-mantissa indexer for non-NAX Apple GPUs (`G16S` M4):
+    /// uses the exact `qa`/`pq`/`sqr` layout of `dsv41_index_qprep`, producing 0-ULP identical float32 bits to
+    /// `dsv41_index_scores_fp4` and `dsv41_index_scores_nax` (verified by `indexNaxTrials` at model load).
+    const IDX_SMAT_COMMON =
+        \\const uint sg = simdgroup_index_in_threadgroup;
+        \\const ushort lane = thread_index_in_simdgroup;
+        \\const int l0 = threadgroup_position_in_grid.y * RB;
+        \\const int L = qf_shape[0];
+        \\#ifdef SUSHI_METALLIB
+        \\constexpr int NSG_CAP = 6;
+        \\#else
+        \\constexpr int NSG_CAP = RB * SPR;
+        \\#endif
+        \\threadgroup float scr[NSG_CAP * 256];
+        \\const int rs = int(sg) / SPR, ks = int(sg) % SPR, l = l0 + rs;
+        \\if (l >= L) return;
+        \\const short qid = short(lane >> 2);
+        \\const short fm = (qid & 4) + ((short(lane) >> 1) & 3);
+        \\const short fn = (qid & 2) * 2 + (short(lane) & 1) * 2;
+        \\#ifdef SUSHI_METALLIB
+        \\const float weight = (sushi_fc_ld(w, size_t(l) * 32 + lane, W_DT) * wsc[0]) * pq[size_t(l) * 32 + lane];
+        \\#else
+        \\const float weight = (float(w[size_t(l) * 32 + lane]) * wsc[0]) * pq[size_t(l) * 32 + lane];
+        \\#endif
+        \\const int sq = sqr[l];
+        \\const int seen = (meta[0] + l + 1) / meta[1];
+        \\const int it_n = meta[2];
+        \\threadgroup float* sc = scr + sg * 256;
+        \\const int tile0 = threadgroup_position_in_grid.x * (SPR * it_n * 32);
+        \\for (int it = 0; it < it_n; ++it) {
+        \\  const int n0 = tile0 + (it * SPR + ks) * 32;
+        \\  if (n0 >= NC) break;
+        \\  const int n = n0 + int(lane);
+        \\  int mykey;
+        \\  bool myvis;
+        \\  COLUMN(n, myvis, mykey)
+        \\  if (!metal::simd_any(myvis)) {
+        \\    if (n < NC) scores[size_t(l) * NC + n] = -INFINITY;
+        \\    continue;
+        \\  }
+        \\  const uint sc_word = dsv41_load_u32(scales + size_t(mykey) * 4);
+        \\  const uint bg0 = sc_word & 255u, bg1 = (sc_word >> 8) & 255u, bg2 = (sc_word >> 16) & 255u, bg3 = sc_word >> 24;
+        \\  const uint bmin = metal::min(metal::min(bg0, bg1), metal::min(bg2, bg3));
+        \\  const uint bmax = metal::max(metal::max(bg0, bg1), metal::max(bg2, bg3));
+        \\  const bool slow = sq + int(bmax - bmin) > 9 || bmin < 88u || bmax > 168u;
+        \\  const float kscale = as_type<float>((bmax - 1u) << 23);
+        \\  const uint ps0 = ((15u - metal::min(bmax - bg0, 14u)) << 10) | ((15u - metal::min(bmax - bg1, 14u)) << 26);
+        \\  const uint ps1 = ((15u - metal::min(bmax - bg2, 14u)) << 10) | ((15u - metal::min(bmax - bg3, 14u)) << 26);
+        \\  float2 dots[2][4][2];
+        \\  #pragma clang loop unroll(full)
+        \\  for (int u = 0; u < 2; ++u) {
+        \\    int key_p[2][2];
+        \\    float kj_p[2][2];
+        \\    half sv_p[2][2][4];
+        \\    #pragma clang loop unroll(full)
+        \\    for (int kb = 0; kb < 2; ++kb) {
+        \\      #pragma clang loop unroll(full)
+        \\      for (int d = 0; d < 2; ++d) {
+        \\        const ushort col = ushort(16 * u + 8 * kb + fn + d);
+        \\        key_p[kb][d] = metal::simd_shuffle(mykey, col);
+        \\        kj_p[kb][d] = metal::simd_shuffle(kscale, col);
+        \\        const uint s0 = metal::simd_shuffle(ps0, col), s1 = metal::simd_shuffle(ps1, col);
+        \\        sv_p[kb][d][0] = as_type<half>(ushort(s0 & 0xffffu));
+        \\        sv_p[kb][d][1] = as_type<half>(ushort(s0 >> 16));
+        \\        sv_p[kb][d][2] = as_type<half>(ushort(s1 & 0xffffu));
+        \\        sv_p[kb][d][3] = as_type<half>(ushort(s1 >> 16));
+        \\      }
+        \\    }
+        \\    metal::simdgroup_matrix<float, 8, 8> c[4][2];
+        \\    #pragma clang loop unroll(full)
+        \\    for (int hb = 0; hb < 4; ++hb)
+        \\      #pragma clang loop unroll(full)
+        \\      for (int kb = 0; kb < 2; ++kb)
+        \\        c[hb][kb] = metal::make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+        \\    #pragma clang loop unroll(full)
+        \\    for (int g = 0; g < 4; ++g) {
+        \\      metal::simdgroup_matrix<half, 8, 8> b[2][4];
+        \\      #pragma clang loop unroll(full)
+        \\      for (int kb = 0; kb < 2; ++kb) {
+        \\        const ushort pk0 = dsv41_load_u16(codes + size_t(key_p[kb][0]) * 64 + g * 16 + 2 * fm);
+        \\        const ushort pk1 = dsv41_load_u16(codes + size_t(key_p[kb][1]) * 64 + g * 16 + 2 * fm);
+        \\        const half4 hv0 = dsv41_e2m1x2_half4(pk0) * sv_p[kb][0][g];
+        \\        const half4 hv1 = dsv41_e2m1x2_half4(pk1) * sv_p[kb][1][g];
+        \\        b[kb][0].thread_elements()[0] = hv0.x; b[kb][0].thread_elements()[1] = hv1.x;
+        \\        b[kb][1].thread_elements()[0] = hv0.y; b[kb][1].thread_elements()[1] = hv1.y;
+        \\        b[kb][2].thread_elements()[0] = hv0.z; b[kb][2].thread_elements()[1] = hv1.z;
+        \\        b[kb][3].thread_elements()[0] = hv0.w; b[kb][3].thread_elements()[1] = hv1.w;
+        \\      }
+        \\      #pragma clang loop unroll(full)
+        \\      for (int hb = 0; hb < 4; ++hb) {
+        \\        const device half* qbase = qa + ((size_t(l) * 32 + hb * 8 + fm) * 4 + g) * 32 + fn;
+        \\        #pragma clang loop unroll(full)
+        \\        for (int kt = 0; kt < 4; ++kt) {
+        \\          const half2 qpair = *(const device half2*)(qbase + kt * 8);
+        \\          metal::simdgroup_matrix<half, 8, 8> a_mat;
+        \\          a_mat.thread_elements()[0] = qpair.x;
+        \\          a_mat.thread_elements()[1] = qpair.y;
+        \\          metal::simdgroup_multiply_accumulate(c[hb][0], a_mat, b[0][kt], c[hb][0]);
+        \\          metal::simdgroup_multiply_accumulate(c[hb][1], a_mat, b[1][kt], c[hb][1]);
+        \\        }
+        \\      }
+        \\    }
+        \\    #pragma clang loop unroll(full)
+        \\    for (int hb = 0; hb < 4; ++hb)
+        \\      #pragma clang loop unroll(full)
+        \\      for (int kb = 0; kb < 2; ++kb) {
+        \\        const auto e = c[hb][kb].thread_elements();
+        \\        dots[u][hb][kb] = float2(metal::max(e[0] * kj_p[kb][0], 0.0f), metal::max(e[1] * kj_p[kb][1], 0.0f));
+        \\      }
+        \\  }
+        \\  float s = 0.0f;
+        \\  const int swz_fm = (fm & 3) | ((fm & 4) << 2);
+        \\  #pragma clang loop unroll(full)
+        \\  for (int hb = 0; hb < 4; ++hb) {
+        \\    #pragma clang loop unroll(full)
+        \\    for (int u = 0; u < 2; ++u)
+        \\      #pragma clang loop unroll(full)
+        \\      for (int kb = 0; kb < 2; ++kb) {
+        \\        const int col0 = u * 16 + kb * 8 + fn;
+        \\        sc[fm * 32 + (col0 ^ swz_fm)] = dots[u][hb][kb].x;
+        \\        sc[fm * 32 + ((col0 + 1) ^ swz_fm)] = dots[u][hb][kb].y;
+        \\      }
+        \\    metal::simdgroup_barrier(metal::mem_flags::mem_threadgroup);
+        \\    #pragma clang loop unroll(full)
+        \\    for (int h = 0; h < 8; ++h)
+        \\      s += metal::simd_shuffle(weight, ushort(hb * 8 + h)) * sc[h * 32 + (int(lane) ^ ((h & 3) | ((h & 4) << 2)))];
+        \\    metal::simdgroup_barrier(metal::mem_flags::mem_threadgroup);
+        \\  }
+        \\  float res = -INFINITY;
+        \\#ifdef SUSHI_METALLIB
+        \\  if (myvis) res = slow ? dsv41_idx_scalar_fc(qf, codes, scales, w, wsc, l, mykey, W_DT) : s;
+        \\#else
+        \\  if (myvis) res = slow ? dsv41_idx_scalar(qf, codes, scales, w, wsc, l, mykey) : s;
+        \\#endif
+        \\  if (n < NC) scores[size_t(l) * NC + n] = res;
+        \\}
+    ;
+
+    pub const IDX_SMAT_SOURCE: [:0]const u8 =
+        \\const int NC = codes_shape[0];
+        \\#define COLUMN(n, vis, key) { vis = (n) < NC && (n) < seen; key = metal::min((n), NC - 1); }
+        \\
+    ++ IDX_SMAT_COMMON;
+
+    pub const IDX_SMAT_GATHER_SOURCE: [:0]const u8 =
+        \\const int NC = blocks_shape[1] * BS;
+        \\#define COLUMN(n, vis, key) { const int blk = (n) < NC ? blocks[size_t(l) * blocks_shape[1] + (n) / BS] : -1; const int raw_k = blk >= 0 ? blk * BS + (n) % BS : 0; vis = blk >= 0 && raw_k < seen && raw_k < codes_shape[0]; key = vis ? raw_k : 0; }
+        \\
+    ++ IDX_SMAT_COMMON;
+
+    pub const IDX_SMAT_HEADER: [:0]const u8 = VEC_LOAD_HEADER ++ "\n" ++ IDX_NAX_HEADER;
     pub const MARKOV_PICK_SOURCE =
         \\const uint tid = thread_index_in_threadgroup;
         \\const uint lane = thread_index_in_simdgroup, sg = simdgroup_index_in_threadgroup;
@@ -1872,7 +2323,7 @@ pub const k = struct {
     ;
     pub const HC_SPLIT_GLOBAL = "threadgroup float t_zr[64];\n" ++ HC_SPLIT_LOAD;
     pub const HC_SPLIT_LOAD =
-        \\const uint lane = thread_index_in_simdgroup;
+        \\const int lane = int(thread_index_in_simdgroup);
         \\const int hc_mix = (2 + HC) * HC;
         \\if (z_shape[1] == (hc_mix + 1) * (HC + 1)) {
         \\  const device float* zp = z + size_t(l) * size_t(z_shape[1]);
@@ -3100,6 +3551,16 @@ pub const mj = struct {
     pub fn mergeMs4Source(comptime source: [:0]const u8) [:0]const u8 {
         return replaceExact(replaceExact(source, "meta[0] + i", "meta[i * 9]"), "meta[7] + i", "(meta[7] >> 2) + i");
     }
+    pub const ATTN_DEC_SMAT_SPAN_SOURCE: [:0]const u8 = replaceExact(
+        kernels.ATTN_DEC_SMAT_SOURCE,
+        "const size_t dst_off = dsv41_head_at(l, head, H, meta[1], OG) * D + d0 + fn;",
+        "const size_t dst_off = dsv41_head_at(meta[7] + l, head, H, meta[1], OG) * D + d0 + fn;",
+    );
+    pub const ATTN_DEC_SMAT_PACKED_SPAN_SOURCE: [:0]const u8 = replaceExact(
+        kernels.ATTN_DEC_SMAT_PACKED_SOURCE,
+        "const size_t dst_off = dsv41_head_at(l, head, H, meta[1], OG) * D + d0 + fn;",
+        "const size_t dst_off = dsv41_head_at(meta[7] + l, head, H, meta[1], OG) * D + d0 + fn;",
+    );
     pub const TOPK_DEDUP_SOURCE: [:0]const u8 =
         \\const uint tid = thread_index_in_threadgroup;
         \\const uint sg = simdgroup_index_in_threadgroup;

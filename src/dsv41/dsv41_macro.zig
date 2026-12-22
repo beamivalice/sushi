@@ -187,10 +187,10 @@ pub fn chunkMaxFor(xfm: *const trunk.Trunk, ctx: *const trunk.ForwardCtx, base_s
     if (dsv41_state.requestOf(ctx)) |req| {
         if (req.ablation != null) return base_step;
         if (req.state) |*st| {
-            if (st.verify != null or st.ds.len != 0 or st.ablation != null) return base_step;
+            if (st.verify != null or m.drafting(st) or st.ablation != null) return base_step;
         }
     } else if (dsv41_model.currentState(m) catch null) |st| {
-        if (st.verify != null or st.ds.len != 0 or st.ablation != null) return base_step;
+        if (st.verify != null or m.drafting(st) or st.ablation != null) return base_step;
     }
     const cap = macroMaxRows();
     if (cap <= base_step) return base_step;
@@ -268,7 +268,7 @@ pub fn canRun(m: *const Model, n: usize, vision: ?dsv41_model.VisionRows, engine
     const rem = n % sub_max;
     if (rem != 0 and rem <= exl3.kernels.DECODE_ROWS_MAX) return false;
     const st = (dsv41_model.currentState(m) catch null) orelse return false;
-    if (st.verify != null or st.ds.len != 0 or st.ablation != null) return false;
+    if (st.verify != null or m.drafting(st) or st.ablation != null) return false;
     return true;
 }
 

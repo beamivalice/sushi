@@ -146,6 +146,7 @@ pub const PrefixHooks = struct {
     prepare_commit: *const fn (slot: *anyopaque) anyerror!void = noopPrepareCommit,
     prepare_commit_label: *const fn (slot: *anyopaque) []const u8 = defaultLabel,
     publish_live: *const fn (sch: *anyopaque, slot: *anyopaque, hc: *prefix_cache_mod.HotPrefixCache, total_tokens: []const u32) void = noopPublishLive,
+    take_decode_end_point: *const fn (slot: *anyopaque, hc: *prefix_cache_mod.HotPrefixCache, gen: *Generator) ?mtp_plan.EndPoint = noopTakeDecodeEndPoint,
     commit_own: *const fn (hc: *prefix_cache_mod.HotPrefixCache, slot: *anyopaque, gen_opt: ?*Generator, total_tokens: []const u32, ssm_cps: ?[]trunk.SSMCheckpoint, prompt_len: usize) bool = noopCommitOwn,
     mtp_head_commit: *const fn (slot: *anyopaque, t: *trunk.Trunk, own_rows: bool) ?HeadParts = noopMtpHeadCommit,
     handoff_history: *const fn (slot: *anyopaque, cps: []trunk.SSMCheckpoint) void = noopHandoffHistory,
@@ -174,6 +175,9 @@ pub const PrefixHooks = struct {
         return "";
     }
     fn noopPublishLive(_: *anyopaque, _: *anyopaque, _: *prefix_cache_mod.HotPrefixCache, _: []const u32) void {}
+    fn noopTakeDecodeEndPoint(_: *anyopaque, _: *prefix_cache_mod.HotPrefixCache, _: *Generator) ?mtp_plan.EndPoint {
+        return null;
+    }
     fn noopCommitOwn(_: *prefix_cache_mod.HotPrefixCache, _: *anyopaque, _: ?*Generator, _: []const u32, _: ?[]trunk.SSMCheckpoint, _: usize) bool {
         return false;
     }
@@ -512,7 +516,7 @@ pub fn commitSlotIfApplicable(host: PrefixHost, slot: *const PrefixSlot) void {
     @memcpy(total_tokens[slot.full_prompt.len..], gen_ptr.generated_ids.items);
     host.hooks.publish_live(host.raw, slot.raw, hc, total_tokens);
 
-    if (takeDecodeEndPoint(slot, gen_ptr)) |end| {
+    if (host.hooks.take_decode_end_point(slot.raw, hc, gen_ptr) orelse takeDecodeEndPoint(slot, gen_ptr)) |end| {
         hc.commit_end_note = end.label();
         if (end == .taken) {
             log.info("[prefix] decode-end restore point at {d}\n", .{total_len});

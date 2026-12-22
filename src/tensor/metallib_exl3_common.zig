@@ -366,7 +366,7 @@ pub fn buildCodecHeader(a: std.mem.Allocator, opts: CodecHeaderOpts) ![]u8 {
             \\  if (FC_B{d}) {{
             \\    const uint c = cw.y & as_type<uint>(FC_I{d});
             \\    const uint p = c * as_type<uint>(FC_I{d});
-            \\    const half4 h = as_type<half4>(uint2(p & as_type<uint>(FC_I{d}), rotate(p, as_type<uint>(FC_I{d})) & as_type<uint>(FC_I{d})));
+            \\    const half4 h = as_type<half4>(uint2(p & as_type<uint>(FC_I{d}), uint(as_type<ulong>(uint2(p, p)) >> (32u - as_type<uint>(FC_I{d}))) & as_type<uint>(FC_I{d})));
             \\    return h.xz + h.yw;
             \\  }}
             \\  cw &= uint2(as_type<uint>(FC_I{d}));
@@ -452,7 +452,7 @@ pub fn buildCodecHeader(a: std.mem.Allocator, opts: CodecHeaderOpts) ![]u8 {
             \\    constexpr exl3_pair_row r = exl3_pair_row_at(N);
             \\    const uint c = cw.y & EXL3_WIN_MASK_N(N);
             \\    const uint p = c * r.mult;
-            \\    const half4 h = as_type<half4>(uint2(p & r.mask0, rotate(p, r.rot) & r.mask1));
+            \\    const half4 h = as_type<half4>(uint2(p & r.mask0, uint(as_type<ulong>(uint2(p, p)) >> (32u - r.rot)) & r.mask1));
             \\    return h.xz + h.yw;
             \\  }}
             \\  cw &= uint2(as_type<uint>(FC_I{d}));

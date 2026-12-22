@@ -1269,6 +1269,31 @@ pub fn attnDecodeFits(d: usize) bool {
     return d > 0 and d % 32 == 0 and d <= 512;
 }
 
+pub var attn_smat_override: ?bool = null;
+var attn_smat_cache: std.atomic.Value(u8) = .init(0);
+
+/// Opt-in 16-head MQA `simdgroup_matrix` decode/verify attention on non-NAX GPUs (`SUSHI_DSV41_ATTN_SMAT=1` enables; default off).
+pub fn attnSmatOn() bool {
+    if (attn_smat_override) |v| return v;
+    const cached = attn_smat_cache.load(.monotonic);
+    if (cached != 0) return cached == 2;
+    const on = blk: {
+        const raw = std.c.getenv("SUSHI_DSV41_ATTN_SMAT") orelse break :blk false;
+        const s = std.mem.trim(u8, std.mem.span(raw), " \t\r\n");
+        break :blk std.mem.eql(u8, s, "1") or std.ascii.eqlIgnoreCase(s, "on") or std.ascii.eqlIgnoreCase(s, "true");
+    };
+    attn_smat_cache.store(if (on) 2 else 1, .monotonic);
+    return on;
+}
+
+/// Whether `attnDecode` can serve Q·K and P·V over 16-head MQA tiles on `simdgroup_matrix` (`HB = 16`, `NSG = 8`, `KT = 16`).
+pub fn attnDecodeSmatFits(h: usize, d: usize, q_dt: mlx.mlx_dtype, ring_dt: mlx.mlx_dtype, packed_comp: bool, pack_group: usize) bool {
+    if (nax_gate.verifyQmmNaxAvailable() or !attnSmatOn() or h == 0 or h % 16 != 0 or d == 0 or d % (8 * 32) != 0 or d > 512) return false;
+    if (q_dt != .bfloat16 or q_dt != ring_dt) return false;
+    if (packed_comp and (pack_group < 8 or pack_group % 8 != 0 or d % pack_group != 0)) return false;
+    return true;
+}
+
 /// Whether `attnDecode` can serve Q·K and P·V on the NAX matrix units (`HB = 16`, `NSG = 8`, `KT = 16`).
 pub fn attnDecodeNaxFits(h: usize, d: usize, q_dt: mlx.mlx_dtype, ring_dt: mlx.mlx_dtype, packed_comp: bool, pack_group: usize) bool {
     if (!nax_gate.verifyQmmNaxAvailable() or h == 0 or h % 16 != 0 or d == 0 or d % (8 * 32) != 0 or d > 512) return false;
@@ -1297,7 +1322,7 @@ pub fn attnDecode(sc: *Scope, a: DecodeArgs) !A {
     const K = if (a.topk.ctx != null) dim(a.topk, 1) else 0;
     const L = dim(a.q, 0);
     const packed_comp = K > 0 and a.comp_scales.ctx != null;
-    const use_nax = a.nax and attnDecodeNaxFits(dim(a.q, 1), dim(a.q, 2), mlx.mlx_array_dtype(a.q), mlx.mlx_array_dtype(a.ring), packed_comp, a.pack_group);
+    const use_nax = (a.nax and attnDecodeNaxFits(dim(a.q, 1), dim(a.q, 2), mlx.mlx_array_dtype(a.q), mlx.mlx_array_dtype(a.ring), packed_comp, a.pack_group)) or (!a.nax and attnDecodeSmatFits(dim(a.q, 1), dim(a.q, 2), mlx.mlx_array_dtype(a.q), mlx.mlx_array_dtype(a.ring), packed_comp, a.pack_group));
     const parts = try sc.a.alloc(A, L);
     defer sc.a.free(parts);
     var np: usize = 0;
@@ -1347,6 +1372,9 @@ pub fn attnDecodeSplit(sc: *Scope, a: DecodeArgs, splits: usize) !A {
     const ride = a.mixes;
     if (a.nax and attnDecodeNaxFits(H, D, mlx.mlx_array_dtype(a.q), kt, packed_comp, a.pack_group)) {
         return attnDecodeNaxSplit(sc, a, splits, L, H, D, kt, packed_comp, comp, ids, meta, scal, freqs, og, out_shape);
+    }
+    if (!a.nax and mlx.engine.isStream(sc.s) and attnDecodeSmatFits(H, D, mlx.mlx_array_dtype(a.q), kt, packed_comp, a.pack_group)) {
+        return attnDecodeSmatSplit(sc, a, splits, L, H, D, kt, packed_comp, comp, ids, meta, scal, freqs, og, out_shape);
     }
     const grid: Grid = .{ (H + @intFromBool(ride != null)) * attn_dec_nsg * 32, L, splits };
     const tg: Grid = .{ attn_dec_nsg * 32, 1, 1 };
@@ -1491,71 +1519,8 @@ const ATTN_FUSED_HEAD =
 ;
 
 /// Direct-to-register tile load + `K * Q^T` scoring: `comp` holds picked rows as T, `topk` indexing its first `nc`.
-const ATTN_FUSED_LOAD_ROWS =
-    \\  metal::simdgroup_matrix<T, 8, 8> kv[KC][DT_CAP];
-    \\  metal::simdgroup_matrix<float, 8, 8> s[KC][RT];
-    \\  #pragma clang loop unroll(full)
-    \\  for (int c = 0; c < KC; ++c) {
-    \\    #pragma clang loop unroll(full)
-    \\    for (int r = 0; r < RT; ++r) s[c][r] = metal::make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
-    \\    const int src = source_row(c * 8 + fm);
-    \\    const device T* rp = (src >= 0) ? (keys + size_t(src) * D + d0) : ((src < -1) ? (comp + size_t(-2 - src) * D + d0) : nullptr);
-    \\    #pragma clang loop unroll(full)
-    \\    for (int d = 0; d < DT_CAP; ++d) {
-    \\      if (d >= DT) break;
-    \\      const metal::vec<T, 2> pair = rp ? *(const device metal::vec<T, 2>*)(rp + d * 8 + fn) : metal::vec<T, 2>(T(0));
-    \\      kv[c][d].thread_elements()[0] = pair[0];
-    \\      kv[c][d].thread_elements()[1] = pair[1];
-    \\      #pragma clang loop unroll(full)
-    \\      for (int r = 0; r < RT; ++r) metal::simdgroup_multiply_accumulate(s[c][r], kv[c][d], qt[r][d], s[c][r]);
-    \\    }
-    \\  }
-;
-
-/// Direct-to-register tile load + `K * Q^T` scoring from the FP4 compressed store (`ccodes` `[rows, D / 2]`,
-/// `cscales` `[rows, D / G]`): each picked row is decoded bit-exact with `qat_mod.unpackFp4` directly into `kv`.
-const ATTN_FUSED_LOAD_FP4 =
-    \\  metal::simdgroup_matrix<T, 8, 8> kv[KC][DT_CAP];
-    \\  metal::simdgroup_matrix<float, 8, 8> s[KC][RT];
-    \\  #pragma clang loop unroll(full)
-    \\  for (int c = 0; c < KC; ++c) {
-    \\    #pragma clang loop unroll(full)
-    \\    for (int r = 0; r < RT; ++r) s[c][r] = metal::make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
-    \\    const int src = source_row(c * 8 + fm);
-    \\    if (src < -1) {
-    \\      const size_t row = size_t(-2 - src);
-    \\      const device uint8_t* code_row = ccodes + row * (D / 2);
-    \\      const device uint8_t* scale_row = cscales + row * (D / G);
-    \\      #pragma clang loop unroll(full)
-    \\      for (int d = 0; d < DT_CAP; ++d) {
-    \\        if (d >= DT) break;
-    \\        const int ch = d0 + d * 8 + fn;
-    \\        const uint b = uint(code_row[ch / 2]);
-    \\        const float sc = scale_of(uint(scale_row[ch / G]), MODE);
-    \\        const uint c0n = b & 15u, c1n = b >> 4;
-    \\        const float v0 = E2M1[c0n & 7u] * sc;
-    \\        const float v1 = E2M1[c1n & 7u] * sc;
-    \\        kv[c][d].thread_elements()[0] = static_cast<T>((c0n & 8u) ? -v0 : v0);
-    \\        kv[c][d].thread_elements()[1] = static_cast<T>((c1n & 8u) ? -v1 : v1);
-    \\      }
-    \\    } else {
-    \\      const device T* rp = (src >= 0) ? (keys + size_t(src) * D + d0) : nullptr;
-    \\      #pragma clang loop unroll(full)
-    \\      for (int d = 0; d < DT_CAP; ++d) {
-    \\        if (d >= DT) break;
-    \\        const metal::vec<T, 2> pair = rp ? *(const device metal::vec<T, 2>*)(rp + d * 8 + fn) : metal::vec<T, 2>(T(0));
-    \\        kv[c][d].thread_elements()[0] = pair[0];
-    \\        kv[c][d].thread_elements()[1] = pair[1];
-    \\      }
-    \\    }
-    \\    #pragma clang loop unroll(full)
-    \\    for (int d = 0; d < DT_CAP; ++d) {
-    \\      if (d >= DT) break;
-    \\      #pragma clang loop unroll(full)
-    \\      for (int r = 0; r < RT; ++r) metal::simdgroup_multiply_accumulate(s[c][r], kv[c][d], qt[r][d], s[c][r]);
-    \\    }
-    \\  }
-;
+const ATTN_FUSED_LOAD_ROWS = arch_msl.k.ATTN_FUSED_LOAD_ROWS;
+const ATTN_FUSED_LOAD_FP4 = arch_msl.k.ATTN_FUSED_LOAD_FP4;
 
 const ATTN_FUSED_TAIL =
     \\  #pragma clang loop unroll(full)
@@ -2249,6 +2214,85 @@ fn attnDecodeNaxSplit(sc: *Scope, a: DecodeArgs, splits: usize, L: usize, H: usi
     return o[0];
 }
 
+pub const ATTN_DEC_SMAT_HEADER: [:0]const u8 = arch_msl.k.ATTN_DEC_SMAT_HEADER;
+pub const ATTN_DEC_SMAT_EPI_HEADER: [:0]const u8 = arch_msl.k.ATTN_DEC_SMAT_EPI_HEADER;
+pub const ATTN_DEC_SMAT_SOURCE: [:0]const u8 = arch_msl.k.ATTN_DEC_SMAT_SOURCE;
+pub const ATTN_SPLIT_SMAT_SOURCE: [:0]const u8 = arch_msl.k.ATTN_SPLIT_SMAT_SOURCE;
+pub const ATTN_DEC_SMAT_RIDE_SOURCE: [:0]const u8 = arch_msl.k.ATTN_DEC_SMAT_RIDE_SOURCE;
+pub const ATTN_SPLIT_SMAT_RIDE_SOURCE: [:0]const u8 = arch_msl.k.ATTN_SPLIT_SMAT_RIDE_SOURCE;
+pub const ATTN_DEC_SMAT_PACKED_SOURCE: [:0]const u8 = arch_msl.k.ATTN_DEC_SMAT_PACKED_SOURCE;
+pub const ATTN_SPLIT_SMAT_PACKED_SOURCE: [:0]const u8 = arch_msl.k.ATTN_SPLIT_SMAT_PACKED_SOURCE;
+pub const ATTN_DEC_SMAT_PACKED_RIDE_SOURCE: [:0]const u8 = arch_msl.k.ATTN_DEC_SMAT_PACKED_RIDE_SOURCE;
+pub const ATTN_SPLIT_SMAT_PACKED_RIDE_SOURCE: [:0]const u8 = arch_msl.k.ATTN_SPLIT_SMAT_PACKED_RIDE_SOURCE;
+
+var attn_dec_smat_def = Def{ .name = "dsv41_attn_dec_smat", .ins = &.{ "q", "ring", "comp", "topk", "sink", "meta", "scal", "freqs" }, .outs = &.{"out"}, .source = ATTN_DEC_SMAT_SOURCE, .header = ATTN_DEC_SMAT_EPI_HEADER };
+var attn_split_smat_def = Def{ .name = "dsv41_attn_split_smat", .ins = &.{ "q", "ring", "comp", "topk", "meta", "scal" }, .outs = &.{ "pacc", "pm", "pl" }, .source = ATTN_SPLIT_SMAT_SOURCE, .header = ATTN_DEC_SMAT_HEADER };
+var attn_dec_smat_ride_def = Def{ .name = "dsv41_attn_dec_smat_ride", .ins = &.{ "q", "ring", "comp", "topk", "sink", "meta", "scal", "freqs", "z", "eps" }, .outs = &.{ "out", "pre", "post", "comb" }, .source = ATTN_DEC_SMAT_RIDE_SOURCE, .header = ATTN_DEC_SMAT_EPI_HEADER };
+var attn_split_smat_ride_def = Def{ .name = "dsv41_attn_split_smat_ride", .ins = &.{ "q", "ring", "comp", "topk", "meta", "scal", "z", "eps" }, .outs = &.{ "pacc", "pm", "pl", "pre", "post", "comb" }, .source = ATTN_SPLIT_SMAT_RIDE_SOURCE, .header = ATTN_DEC_SMAT_HEADER };
+var attn_dec_smat_packed_def = Def{ .name = "dsv41_attn_dec_smat_packed", .ins = &.{ "q", "ring", "ccodes", "cscales", "topk", "sink", "meta", "scal", "freqs" }, .outs = &.{"out"}, .source = ATTN_DEC_SMAT_PACKED_SOURCE, .header = ATTN_DEC_SMAT_EPI_HEADER ++ "\n" ++ qat_mod.PACK_HEADER };
+var attn_split_smat_packed_def = Def{ .name = "dsv41_attn_split_smat_packed", .ins = &.{ "q", "ring", "ccodes", "cscales", "topk", "meta", "scal" }, .outs = &.{ "pacc", "pm", "pl" }, .source = ATTN_SPLIT_SMAT_PACKED_SOURCE, .header = ATTN_DEC_SMAT_HEADER ++ "\n" ++ qat_mod.PACK_HEADER };
+var attn_dec_smat_packed_ride_def = Def{ .name = "dsv41_attn_dec_smat_packed_ride", .ins = &.{ "q", "ring", "ccodes", "cscales", "topk", "sink", "meta", "scal", "freqs", "z", "eps" }, .outs = &.{ "out", "pre", "post", "comb" }, .source = ATTN_DEC_SMAT_PACKED_RIDE_SOURCE, .header = ATTN_DEC_SMAT_EPI_HEADER ++ "\n" ++ qat_mod.PACK_HEADER };
+var attn_split_smat_packed_ride_def = Def{ .name = "dsv41_attn_split_smat_packed_ride", .ins = &.{ "q", "ring", "ccodes", "cscales", "topk", "meta", "scal", "z", "eps" }, .outs = &.{ "pacc", "pm", "pl", "pre", "post", "comb" }, .source = ATTN_SPLIT_SMAT_PACKED_RIDE_SOURCE, .header = ATTN_DEC_SMAT_HEADER ++ "\n" ++ qat_mod.PACK_HEADER };
+
+fn attnDecodeSmatSplit(sc: *Scope, a: DecodeArgs, splits: usize, L: usize, H: usize, D: usize, kt: mlx.mlx_dtype, packed_comp: bool, comp: A, ids: A, meta: A, scal: A, freqs: A, og: usize, out_shape: []const c_int) !A {
+    const ride = a.mixes;
+    const hb: usize = 16;
+    const nsg: usize = 8;
+    const tile_k: usize = 16;
+    if (D == 0 or D % (nsg * 32) != 0 or D > 512 or H == 0 or H % hb != 0) return error.TensorShape;
+    if (ride) |r| if (r.hc == 0 or r.hc > 5 or r.iters == 0) return error.TensorShape;
+    const head_blocks = H / hb;
+    const eff_splits: usize = if (splits > 1) @max(splits, @min(@as(usize, 16), (@as(usize, 16) + head_blocks - 1) / head_blocks)) else splits;
+    const grid: Grid = .{ (head_blocks + @intFromBool(ride != null)) * nsg * 32, L, eff_splits };
+    const tg: Grid = .{ nsg * 32, 1, 1 };
+    const common = [_]Tmpl{ .{ .name = "D", .v = ci(D) }, .{ .name = "HB", .v = ci(hb) }, .{ .name = "NSG", .v = ci(nsg) }, .{ .name = "KT", .v = ci(tile_k) } };
+    const pack_tm = [_]Tmpl{ .{ .name = "G", .v = ci(a.pack_group) }, .{ .name = "MODE", .v = qat_mod.packMode(a.pack_mode) } };
+    const hc = if (ride) |r| r.hc else 0;
+    const rides = [_]Tmpl{ .{ .name = "HC", .v = ci(hc) }, .{ .name = "ITERS", .v = ci(if (ride) |r| r.iters else 0) } };
+    const split_outs = [_]OutSpec{
+        .{ .shape = &.{ ci(L), ci(hc) }, .dt = .float32 },
+        .{ .shape = &.{ ci(L), ci(hc) }, .dt = .float32 },
+        .{ .shape = &.{ ci(L), ci(hc), ci(hc) }, .dt = .float32 },
+    };
+    if (eff_splits == 1) {
+        const tm = common ++ [_]Tmpl{ .{ .name = "RD", .v = ci(a.rd) }, .{ .name = "QAT", .v = @intFromBool(a.qat_fp8) }, .{ .name = "OG", .v = ci(og) } };
+        const dts: []const TDtype = &.{ .{ .name = "T", .dt = kt }, .{ .name = "OT", .dt = a.out_dt } };
+        const out = [_]OutSpec{.{ .shape = out_shape, .dt = a.out_dt }};
+        var o: [4]A = undefined;
+        if (packed_comp) {
+            if (ride) |r| {
+                try launch(sc, &attn_dec_smat_packed_ride_def, &.{ a.q, a.ring, a.comp, a.comp_scales, ids, a.sink, meta, scal, freqs, r.z, r.eps }, &(out ++ split_outs), grid, tg, &(tm ++ pack_tm ++ rides), dts, &o);
+                if (a.split) |sp| sp.* = .{ .pre = o[1], .post = o[2], .comb = o[3] };
+            } else try launch(sc, &attn_dec_smat_packed_def, &.{ a.q, a.ring, a.comp, a.comp_scales, ids, a.sink, meta, scal, freqs }, &out, grid, tg, &(tm ++ pack_tm), dts, o[0..1]);
+        } else if (ride) |r| {
+            try launch(sc, &attn_dec_smat_ride_def, &.{ a.q, a.ring, comp, ids, a.sink, meta, scal, freqs, r.z, r.eps }, &(out ++ split_outs), grid, tg, &(tm ++ rides), dts, &o);
+            if (a.split) |sp| sp.* = .{ .pre = o[1], .post = o[2], .comb = o[3] };
+        } else try launch(sc, &attn_dec_smat_def, &.{ a.q, a.ring, comp, ids, a.sink, meta, scal, freqs }, &out, grid, tg, &tm, dts, o[0..1]);
+        return o[0];
+    }
+    const part_outs = [_]OutSpec{
+        .{ .shape = &.{ ci(L), ci(H), ci(eff_splits), ci(D) }, .dt = .float32 },
+        .{ .shape = &.{ ci(L), ci(H), ci(eff_splits) }, .dt = .float32 },
+        .{ .shape = &.{ ci(L), ci(H), ci(eff_splits) }, .dt = .float32 },
+    };
+    var parts: [6]A = undefined;
+    if (packed_comp) {
+        if (ride) |r| {
+            try launch(sc, &attn_split_smat_packed_ride_def, &.{ a.q, a.ring, a.comp, a.comp_scales, ids, meta, scal, r.z, r.eps }, &(part_outs ++ split_outs), grid, tg, &(common ++ pack_tm ++ rides), &.{.{ .name = "T", .dt = kt }}, &parts);
+            if (a.split) |sp| sp.* = .{ .pre = parts[3], .post = parts[4], .comb = parts[5] };
+        } else try launch(sc, &attn_split_smat_packed_def, &.{ a.q, a.ring, a.comp, a.comp_scales, ids, meta, scal }, &part_outs, grid, tg, &(common ++ pack_tm), &.{.{ .name = "T", .dt = kt }}, parts[0..3]);
+    } else if (ride) |r| {
+        try launch(sc, &attn_split_smat_ride_def, &.{ a.q, a.ring, comp, ids, meta, scal, r.z, r.eps }, &(part_outs ++ split_outs), grid, tg, &(common ++ rides), &.{.{ .name = "T", .dt = kt }}, &parts);
+        if (a.split) |sp| sp.* = .{ .pre = parts[3], .post = parts[4], .comb = parts[5] };
+    } else try launch(sc, &attn_split_smat_def, &.{ a.q, a.ring, comp, ids, meta, scal }, &part_outs, grid, tg, &common, &.{.{ .name = "T", .dt = kt }}, parts[0..3]);
+    var o: [1]A = undefined;
+    const merge_tg = (D / 2 + 31) / 32 * 32;
+    try launch(sc, &attn_merge_def, &.{ parts[0], parts[1], parts[2], a.sink, meta, freqs }, &.{.{ .shape = out_shape, .dt = a.out_dt }}, .{ merge_tg, H, L }, .{ merge_tg, 1, 1 }, &.{
+        .{ .name = "D", .v = ci(D) }, .{ .name = "RD", .v = ci(a.rd) }, .{ .name = "QAT", .v = @intFromBool(a.qat_fp8) }, .{ .name = "OG", .v = ci(og) },
+    }, &.{.{ .name = "OT", .dt = a.out_dt }}, &o);
+    return o[0];
+}
+
 const fused_hb = 16;
 const fused_nsg = 8;
 const fused_kt = 16;
@@ -2695,7 +2739,11 @@ const IDX_NAX_COMMON =
     \\      for (int j = 0; j < 4; ++j) a[g][hh][i + j] = v[j];
     \\    }
     \\  }
+    \\#ifdef SUSHI_METALLIB
+    \\const float weight = (sushi_fc_ld(w, size_t(l) * 32 + lane, W_DT) * wsc[0]) * pq[size_t(l) * 32 + lane];
+    \\#else
     \\const float weight = (float(w[size_t(l) * 32 + lane]) * wsc[0]) * pq[size_t(l) * 32 + lane];
+    \\#endif
     \\const int sq = sqr[l];
     \\const int seen = (meta[0] + l + 1) / meta[1];
     \\const int it_n = meta[2];
@@ -2784,7 +2832,11 @@ const IDX_NAX_COMMON =
     \\    metal::simdgroup_barrier(metal::mem_flags::mem_threadgroup);
     \\  }
     \\  float res = -INFINITY;
+    \\#ifdef SUSHI_METALLIB
+    \\  if (myvis) res = slow ? dsv41_idx_scalar_fc(qf, codes, scales, w, wsc, l, mykey, W_DT) : s;
+    \\#else
     \\  if (myvis) res = slow ? dsv41_idx_scalar(qf, codes, scales, w, wsc, l, mykey) : s;
+    \\#endif
     \\  if (n < NC) scores[size_t(l) * NC + n] = res;
     \\}
 ;
@@ -2801,14 +2853,37 @@ pub const IDX_NAX_GATHER_SOURCE: [:0]const u8 =
     \\
 ++ IDX_NAX_COMMON;
 
+pub const IDX_SMAT_SOURCE: [:0]const u8 = arch_msl.k.IDX_SMAT_SOURCE;
+pub const IDX_SMAT_GATHER_SOURCE: [:0]const u8 = arch_msl.k.IDX_SMAT_GATHER_SOURCE;
+pub const IDX_SMAT_HEADER: [:0]const u8 = arch_msl.k.IDX_SMAT_HEADER;
+
 var idx_nax_prep_def = Def{ .name = "dsv41_index_qprep", .ins = &.{ "q", "w", "wsc" }, .outs = &.{ "qa", "pq", "sqr" }, .source = IDX_NAX_PREP_SOURCE };
 var idx_nax_def = Def{ .name = "dsv41_index_scores_nax", .ins = &.{ "qa", "pq", "sqr", "qf", "codes", "scales", "w", "meta", "wsc" }, .outs = &.{"scores"}, .source = IDX_NAX_SOURCE, .header = ATTN_NAX_HEADER ++ IDX_NAX_HEADER };
 var idx_nax_gather_def = Def{ .name = "dsv41_index_scores_nax_gather", .ins = &.{ "qa", "pq", "sqr", "qf", "codes", "scales", "w", "meta", "wsc", "blocks" }, .outs = &.{"scores"}, .source = IDX_NAX_GATHER_SOURCE, .header = ATTN_NAX_HEADER ++ IDX_NAX_HEADER };
+var idx_smat_def = Def{ .name = "dsv41_index_scores_smat", .ins = &.{ "qa", "pq", "sqr", "qf", "codes", "scales", "w", "meta", "wsc" }, .outs = &.{"scores"}, .source = IDX_SMAT_SOURCE, .header = IDX_SMAT_HEADER };
+var idx_smat_gather_def = Def{ .name = "dsv41_index_scores_smat_gather", .ins = &.{ "qa", "pq", "sqr", "qf", "codes", "scales", "w", "meta", "wsc", "blocks" }, .outs = &.{"scores"}, .source = IDX_SMAT_GATHER_SOURCE, .header = IDX_SMAT_HEADER };
+
+pub var index_smat_override: ?bool = null;
+var index_smat_cache: std.atomic.Value(u8) = .init(0);
+
+/// Opt-in bit-exact `simdgroup_matrix` indexer on non-NAX GPUs (`SUSHI_DSV41_INDEX_SMAT=1` enables; default off).
+pub fn indexSmatOn() bool {
+    if (index_smat_override) |v| return v;
+    const cached = index_smat_cache.load(.monotonic);
+    if (cached != 0) return cached == 2;
+    const on = blk: {
+        const raw = std.c.getenv("SUSHI_DSV41_INDEX_SMAT") orelse break :blk false;
+        const s = std.mem.trim(u8, std.mem.span(raw), " \t\r\n");
+        break :blk std.mem.eql(u8, s, "1") or std.ascii.eqlIgnoreCase(s, "on") or std.ascii.eqlIgnoreCase(s, "true");
+    };
+    index_smat_cache.store(if (on) 2 else 1, .monotonic);
+    return on;
+}
 
 /// Whether `indexScoresPackedNax` and `indexScoresGatherNax` serve these packed keys: the release's 32 heads of 128
-/// channels, UE8M0 scales over groups of 32, and the matrix units.
+/// channels, UE8M0 scales over groups of 32, and either the NAX matrix units or `simdgroup_matrix<half, 8, 8>`.
 pub fn indexNaxFits(mode: qat_mod.Qat, group: usize, ih: usize, ihd: usize) bool {
-    return mode == .fp4_ue8m0 and group == 32 and ih == 32 and ihd == 128 and nax_gate.verifyQmmNaxAvailable();
+    return mode == .fp4_ue8m0 and group == 32 and ih == 32 and ihd == 128 and (nax_gate.verifyQmmNaxAvailable() or indexSmatOn());
 }
 
 const NaxTiling = struct { rb: usize, spr: usize };
@@ -2862,13 +2937,15 @@ fn naxScores(sc: *Scope, def: *Def, q: A, codes: A, scales: A, w: A, wscale: f32
 /// `indexScoresPacked` on the matrix units, the same bits; `indexNaxFits` must hold and `q` be f32 `[L, 32, 128]`.
 pub fn indexScoresPackedNax(sc: *Scope, q: A, codes: A, scales: A, w: A, wscale: f32, p0: usize, ratio: usize, mode: qat_mod.Qat, group: usize) !A {
     std.debug.assert(indexNaxFits(mode, group, dim(q, 1), dim(q, 2)));
-    return naxScores(sc, &idx_nax_def, q, codes, scales, w, wscale, p0, ratio, null, 0);
+    const def: *Def = if (nax_gate.verifyQmmNaxAvailable()) &idx_nax_def else &idx_smat_def;
+    return naxScores(sc, def, q, codes, scales, w, wscale, p0, ratio, null, 0);
 }
 
 /// `indexScoresGather` on the matrix units, the same bits.
 pub fn indexScoresGatherNax(sc: *Scope, q: A, codes: A, scales: A, w: A, wscale: f32, p0: usize, ratio: usize, mode: qat_mod.Qat, group: usize, blocks: A, bs: usize) !A {
     std.debug.assert(indexNaxFits(mode, group, dim(q, 1), dim(q, 2)));
-    return naxScores(sc, &idx_nax_gather_def, q, codes, scales, w, wscale, p0, ratio, blocks, bs);
+    const def: *Def = if (nax_gate.verifyQmmNaxAvailable()) &idx_nax_gather_def else &idx_smat_gather_def;
+    return naxScores(sc, def, q, codes, scales, w, wscale, p0, ratio, blocks, bs);
 }
 
 /// Direct-FP4 wide NAX prefill indexer (`IH = 32, IHD = 128, fp4_ue8m0 G = 32`):
@@ -2888,7 +2965,7 @@ var idx_nax_wide_def = Def{ .name = "dsv41_index_nax_wide", .ins = &.{ "q", "cod
 var idx_nax_wide_gather_def = Def{ .name = "dsv41_index_nax_wide_gather", .ins = &.{ "q", "codes", "scales", "w", "meta", "wsc", "blocks" }, .outs = &.{"scores"}, .source = IDX_NAX_WIDE_GATHER_SOURCE, .header = IDX_NAX_WIDE_HEADER };
 
 pub fn indexWideOn() bool {
-    return shared().index_wide_override orelse true;
+    return (shared().index_wide_override orelse true) and nax_gate.verifyQmmNaxAvailable();
 }
 
 /// Direct-FP4 wide NAX prefill indexer (`IH = 32, IHD = 128, fp4_ue8m0 G = 32`), scoring `codes`/`scales` starting

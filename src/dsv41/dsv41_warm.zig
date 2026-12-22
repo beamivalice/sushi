@@ -626,6 +626,19 @@ fn warmOwnBlocks(m: *Model, t1: u32) !void {
         break :blk try dsv41_model.extend(m, ctx, .last);
     };
     try warmRun(chunk);
+    // Warm matrix gather `RB=1/2` PSOs (`dsv41_index_scores_{nax,smat}_gather`) even when `few * cand_block_size < index_nax_keys`
+    // or for non-default `cand_block_size` / `W=f32`.
+    if (m.index_nax and m.index_nax_keys > 0) {
+        const saved_keys = m.index_nax_keys;
+        m.index_nax_keys = 0;
+        defer m.index_nax_keys = saved_keys;
+        const own_was = dsv41_model.ownBegin(m);
+        defer dsv41_model.ownEnd(m, own_was);
+        try warmBudget(m, 1);
+        try warmRun(try dsv41_model.extend(m, &.{t1}, .last));
+        try warmBudget(m, 2);
+        try warmRun(try dsv41_model.extend(m, &.{ t1, t1 }, .last));
+    }
     // The indexer's kernels are the same under either schedule of the routed chains.
     try warmOwn(m, t1, .queued);
 }
@@ -863,6 +876,7 @@ fn warmOwn(m: *Model, t1: u32, schedules: enum { both, queued }) !void {
             dsv41_model.resetState(m);
         }
         if (m.dspark != null) for (1..cfg_mod.ring_slack + 1) |w| try warmRound(m, t1, w);
+        if (m.lookup_spec and m.dspark == null) for (1..dsv41_plan.verifyMax(m) + 1) |w| try warmVerifyRound(m, t1, w);
         // A round whose rows fall on two sides of an attention split step launches them apart, on pipelines that carry
         // its row count: no context of the warm reaches a step, so the rounds are told to.
         if (m.dspark != null) {
@@ -870,7 +884,20 @@ fn warmOwn(m: *Model, t1: u32, schedules: enum { both, queued }) !void {
             defer m.attn_apart = false;
             for (2..cfg_mod.ring_slack + 1) |w| try warmRound(m, t1, w);
         }
+        if (m.lookup_spec and m.dspark == null) {
+            m.attn_apart = true;
+            defer m.attn_apart = false;
+            for (2..dsv41_plan.verifyMax(m) + 1) |w| try warmVerifyRound(m, t1, w);
+        }
     }
+}
+
+/// A verify of `w` rows all kept, as a head-less lookup round makes it: `warmRound` without the stage draft.
+fn warmVerifyRound(m: *Model, t1: u32, w: usize) !void {
+    try warmBudget(m, w);
+    var round: [cfg_mod.ring_slack]u32 = @splat(t1);
+    try warmRun(try dsv41_forward.verify(m, round[0..w]));
+    try dsv41_forward.finishVerify(m, w - 1);
 }
 
 /// A DSpark draft from `t1` and a verify of `w` rows, all kept: the draft's, and past the block its last one again,

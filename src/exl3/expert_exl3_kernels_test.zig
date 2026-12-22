@@ -8361,8 +8361,8 @@ test "exl3 GEMM_NAX_KPAR f16_kpar parity across KPAR=8, KPAR=4, odd IT, pack/til
         .{ .it = 16, .ot = 8, .rate_n = 32, .runs = &.{ 1, 5, 16, 17, 25, 32 } },
         // Non-4-multiple rate n=38, both KPAR=8 & KPAR=4 + multi-run windows
         .{ .it = 8, .ot = 8, .rate_n = 38, .runs = &.{ 3, 16, 19, 32 } },
-        // Rate n=48, KPAR=8 + KPAR=4 + multi-run window
-        .{ .it = 16, .ot = 8, .rate_n = 48, .runs = &.{ 1, 14, 17, 24 } },
+        // Rate n=48, KPAR=8 + KPAR=4 + multi-run window + 37-row split (32 + 5 continuation tail on KPAR=4)
+        .{ .it = 16, .ot = 8, .rate_n = 48, .runs = &.{ 1, 14, 17, 37 } },
     };
 
     for ([_]bool{ false, true }) |use_cooler| {
@@ -8392,13 +8392,20 @@ test "exl3 GEMM_NAX_KPAR f16_kpar parity across KPAR=8, KPAR=4, odd IT, pack/til
             var pos: usize = 0;
             for (case.runs, 0..) |rlen, eid| {
                 @memset(eids_h[pos..][0..rlen], @intCast(eid));
-                // Pack adjacent small runs into the same <=32 window when possible so multi-run windows are exercised.
-                if (nwin > 0 and nlives_list[nwin - 1] + rlen <= 32) {
-                    nlives_list[nwin - 1] += @intCast(rlen);
-                } else {
-                    starts_list[nwin] = @intCast(pos);
-                    nlives_list[nwin] = @intCast(rlen);
-                    nwin += 1;
+                var rem = rlen;
+                var cur = pos;
+                while (rem > 0) {
+                    const take = @min(rem, 32);
+                    // Pack adjacent small runs into the same <=32 window when possible so multi-run windows are exercised.
+                    if (rem == rlen and nwin > 0 and nlives_list[nwin - 1] + take <= 32) {
+                        nlives_list[nwin - 1] += @intCast(take);
+                    } else {
+                        starts_list[nwin] = @intCast(cur);
+                        nlives_list[nwin] = @intCast(take);
+                        nwin += 1;
+                    }
+                    cur += take;
+                    rem -= take;
                 }
                 pos += rlen;
             }

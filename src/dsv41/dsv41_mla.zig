@@ -637,9 +637,10 @@ fn indexer(sc: *Scope, ctx: AttnCtx, st: *State, li: usize, x: A, qr: A, p0: usi
         const pk = rows.pack.?;
         const keys = try sc.slice(rows.buf.array, 0, 0, nb);
         const key_scales = try sc.slice(rows.sbuf.array, 0, 0, nb);
+        const gather_nc = dim(cand.*, 1) * bs;
         const scores = if (wide_nax)
             try kernels.indexScoresWideGatherNax(sc, q, keys, key_scales, wts, wscale, p0, r, cand.*, bs)
-        else if (indexNaxOn(ctx, pk, q, nb, true))
+        else if (indexNaxOn(ctx, pk, q, @min(nb, gather_nc), true))
             try kernels.indexScoresGatherNax(sc, q, keys, key_scales, wts, wscale, p0, r, pk.mode, pk.group, cand.*, bs)
         else
             try kernels.indexScoresGather(sc, q, keys, key_scales, wts, wscale, p0, r, pk.mode, pk.group, cand.*, bs);
@@ -727,8 +728,8 @@ fn streamsIndex(sc: *const Scope, ctx: AttnCtx, Ls: usize, nb: usize) bool {
 /// Whether a packed scan of `q` (f32 `[Ls, ih, ihd]`, FP4-rounded where QAT is on) runs on the matrix units.
 fn indexNaxOn(ctx: AttnCtx, pk: Rows.Pack, q: A, nb: usize, gather: bool) bool {
     const rows = dim(q, 0);
-    // The extra launch for q does not pay back on 1..4 rows of a short scan, or on a tiny gather.
-    const big = if (gather) rows >= 3 else rows >= 5 or nb >= ctx.index_nax_keys;
+    // Engage matrix gather scoring at L=1..2 as well whenever candidate keys >= index_nax_keys (e.g. 16,384 keys on layers 24,28,32,36).
+    const big = if (gather) (rows >= 3 or nb >= ctx.index_nax_keys) else (rows >= 5 or nb >= ctx.index_nax_keys);
     return big and ctx.index_nax and ctx.qat_on and kernels.indexNaxFits(pk.mode, pk.group, dim(q, 1), dim(q, 2));
 }
 
@@ -3115,6 +3116,7 @@ test "sparse_select full_scan, padding_example, and skip_mask (SparseSelectSound
     // padding_example (keys_end=4, r=2, q=0 -> nb=2, lens=[0] -> [-1, -1]),
     // and skip_mask (lens >= k matches raw top-k without sentinel slots).
     const s = mlx.gpuStream();
+    try kernels.probeTopk(s);
     var sc = Scope.plain(std.testing.allocator, s);
     defer sc.deinit();
 

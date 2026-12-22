@@ -415,7 +415,7 @@ pub fn record(
     if (drafter) |d| {
         const mtp_d = d.num_layers;
         if (verify_max >= 2) {
-            var vrows_buf: [5]usize = undefined;
+            var vrows_buf: [plan_host.cliffs.verify_buf_len]usize = undefined;
             for (plan_host.cliffs.verifyCliffWidths(verify_max, &vrows_buf)) |vr| {
                 const n_deep = reach -| vr;
                 try measureProbe(m, p, .{ .rows = vr, .readout = .all, .keep_hidden = true, .kv = kv, .n = n_deep });
@@ -478,7 +478,7 @@ pub fn record(
     // 3. Joined decode and joined-groups verify envelopes.
     if (p.joined > 1) {
         const j_depths = [_]usize{ deep_close_clamped, deep };
-        var plain_buf: [4]usize = undefined;
+        var plain_buf: [plan_host.cliffs.plain_joined_buf_len]usize = undefined;
         for (plainJoinedProbeWidths(p.joined, fwd.max_joined_slots, &plain_buf)) |jw| {
             for (j_depths, 0..) |jd, ji| {
                 if (ji > 0 and jd == j_depths[0]) continue;
@@ -535,7 +535,7 @@ pub const group_probe_bf16_cap: usize = plan_host.cliffs.bf16_nax_max;
 
 /// Plain joined decode probe widths covering `max_joined_slots`, full `joined`,
 /// the `9..16`-row BF16 NAX arm (`ROWS_NAX_BF16_MAX`), and the `<= 8`-row SIMD arm (`PROJECT_ROWS_MAX`).
-pub fn plainJoinedProbeWidths(joined: usize, max_joined_slots: usize, out: *[4]usize) []usize {
+pub fn plainJoinedProbeWidths(joined: usize, max_joined_slots: usize, out: []usize) []usize {
     return plan_host.cliffs.plainJoinedArmWidths(joined, max_joined_slots, out);
 }
 
@@ -576,7 +576,7 @@ pub fn regionAt(m: *Model, p: *Plans, rows: usize) !plan.region.Need {
     if (p.wide_cache.get(rows)) |cached| return cached;
     const t0 = @import("../load_clock.zig").now();
     const span = @min(@as(usize, @import("../prefill_plan.zig").final_span_rows), rows);
-    var widths_buf: [9]usize = undefined;
+    var widths_buf: [plan_host.cliffs.wide_buf_len]usize = undefined;
     const widths = plan_host.cliffs.wideCliffWidths(.{
         .rows = rows,
         .span_lm = span,

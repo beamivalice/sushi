@@ -86,6 +86,9 @@ pub const ATTN_DEC_NAX_PACKED_SPAN_SOURCE: [:0]const u8 = replaceExact(
     "device OT* dst_head = out + dsv41_head_at(meta[7] + l, head, H, meta[1], OG) * D + d0 + cc0;",
 );
 
+pub const ATTN_DEC_SMAT_SPAN_SOURCE: [:0]const u8 = arch_msl.mj.ATTN_DEC_SMAT_SPAN_SOURCE;
+pub const ATTN_DEC_SMAT_PACKED_SPAN_SOURCE: [:0]const u8 = arch_msl.mj.ATTN_DEC_SMAT_PACKED_SPAN_SOURCE;
+
 /// Maximum `L * K` entries handled by the single-TG bitonic deduplicator (`dsv41_topk_dedup`)
 /// and the 2-bit-per-key threadgroup visibility mask (`MASK_CAP` = 4096 keys = 1 KB TG memory).
 pub const DEDUP_MAX_KEYS: usize = 4096;
@@ -449,6 +452,8 @@ var attn_split_packed_def = Def{ .name = "dsv41_attn_split_packed", .ins = &.{ "
 var attn_split_nax_def = Def{ .name = "dsv41_attn_split_nax", .ins = &.{ "q", "ring", "comp", "topk", "meta", "scal" }, .outs = &.{ "pacc", "pm", "pl" }, .source = kernels.ATTN_SPLIT_NAX_SOURCE, .header = kernels.ATTN_NAX_HEADER };
 var attn_split_nax_ms4_def = Def{ .name = "dsv41_attn_split_nax_ms4", .ins = &.{ "q", "ring0", "comp0", "topk0", "ring1", "comp1", "topk1", "ring2", "comp2", "topk2", "ring3", "comp3", "topk3", "rows", "scal" }, .outs = &.{ "pacc", "pm", "pl" }, .source = ATTN_SPLIT_NAX_MS4_SOURCE, .header = kernels.ATTN_NAX_HEADER };
 var attn_split_nax_packed_def = Def{ .name = "dsv41_attn_split_nax_packed", .ins = &.{ "q", "ring", "ccodes", "cscales", "topk", "meta", "scal" }, .outs = &.{ "pacc", "pm", "pl" }, .source = kernels.ATTN_SPLIT_NAX_PACKED_SOURCE, .header = kernels.ATTN_NAX_HEADER ++ "\n" ++ kernels.ATTN_NAX_FP4_PACK_HEADER };
+var attn_split_smat_def = Def{ .name = "dsv41_attn_split_smat", .ins = &.{ "q", "ring", "comp", "topk", "meta", "scal" }, .outs = &.{ "pacc", "pm", "pl" }, .source = kernels.ATTN_SPLIT_SMAT_SOURCE, .header = kernels.ATTN_DEC_SMAT_HEADER };
+var attn_split_smat_packed_def = Def{ .name = "dsv41_attn_split_smat_packed", .ins = &.{ "q", "ring", "ccodes", "cscales", "topk", "meta", "scal" }, .outs = &.{ "pacc", "pm", "pl" }, .source = kernels.ATTN_SPLIT_SMAT_PACKED_SOURCE, .header = kernels.ATTN_DEC_SMAT_HEADER ++ "\n" ++ qat_mod.PACK_HEADER };
 
 // Strided-destination output defs registered in `src/dsv41/metallib.zig`.
 var attn_dec_span_def = Def{ .name = "dsv41_attn_decode_span", .ins = &.{ "q", "ring", "comp", "topk", "sink", "meta", "scal", "freqs" }, .outs = &.{"out"}, .source = ATTN_DEC_SPAN_SOURCE, .header = kernels.HEADS_HEADER };
@@ -459,6 +464,8 @@ var attn_dec_nax_span_def = Def{ .name = "dsv41_attn_dec_nax_span", .ins = &.{ "
 var attn_dec_nax_packed_span_def = Def{ .name = "dsv41_attn_dec_nax_packed_span", .ins = &.{ "q", "ring", "ccodes", "cscales", "topk", "sink", "meta", "scal", "freqs" }, .outs = &.{"out"}, .source = ATTN_DEC_NAX_PACKED_SPAN_SOURCE, .header = kernels.ATTN_DEC_NAX_EPI_HEADER ++ "\n" ++ kernels.ATTN_NAX_FP4_PACK_HEADER };
 var attn_dec_nax_span_mq_def = Def{ .name = "dsv41_attn_dec_nax_span_mq", .ins = &.{ "q", "ring", "comp", "topk", "sink", "meta", "scal", "freqs" }, .outs = &.{"out"}, .source = ATTN_DEC_NAX_SPAN_MQ_SOURCE, .header = kernels.ATTN_DEC_NAX_EPI_HEADER };
 var attn_dec_nax_packed_span_mq_def = Def{ .name = "dsv41_attn_dec_nax_packed_span_mq", .ins = &.{ "q", "ring", "ccodes", "cscales", "topk", "sink", "meta", "scal", "freqs" }, .outs = &.{"out"}, .source = ATTN_DEC_NAX_PACKED_SPAN_MQ_SOURCE, .header = kernels.ATTN_DEC_NAX_EPI_HEADER ++ "\n" ++ kernels.ATTN_NAX_FP4_PACK_HEADER };
+var attn_dec_smat_span_def = Def{ .name = "dsv41_attn_dec_smat_span", .ins = &.{ "q", "ring", "comp", "topk", "sink", "meta", "scal", "freqs" }, .outs = &.{"out"}, .source = ATTN_DEC_SMAT_SPAN_SOURCE, .header = kernels.ATTN_DEC_SMAT_EPI_HEADER };
+var attn_dec_smat_packed_span_def = Def{ .name = "dsv41_attn_dec_smat_packed_span", .ins = &.{ "q", "ring", "ccodes", "cscales", "topk", "sink", "meta", "scal", "freqs" }, .outs = &.{"out"}, .source = ATTN_DEC_SMAT_PACKED_SPAN_SOURCE, .header = kernels.ATTN_DEC_SMAT_EPI_HEADER ++ "\n" ++ qat_mod.PACK_HEADER };
 var topk_dedup_def = Def{ .name = "dsv41_topk_dedup", .ins = &.{ "topk", "meta" }, .outs = &.{ "u_ids", "remap", "u_count" }, .source = TOPK_DEDUP_SOURCE };
 var unpack_picks_unique_def = Def{ .name = "dsv41_unpack_picks_unique", .ins = &.{ "codes", "scales", "u_ids", "u_count" }, .outs = &.{"y"}, .source = UNPACK_PICKS_UNIQUE_SOURCE, .header = qat_mod.PACK_HEADER };
 
@@ -695,13 +702,15 @@ pub fn attnDecodeSpan(sc: *Scope, a: kernels.DecodeArgs, dst: SpanDst) !A {
     const K = if (a.topk.ctx != null) dim(a.topk, 1) else 0;
     const packed_comp = K > 0 and a.comp_scales.ctx != null;
     const use_nax = a.nax and kernels.attnDecodeNaxFits(H, dim(a.q, 2), mlx.mlx_array_dtype(a.q), mlx.mlx_array_dtype(a.ring), packed_comp, a.pack_group);
+    const use_smat = !a.nax and kernels.attnDecodeSmatFits(H, dim(a.q, 2), mlx.mlx_array_dtype(a.q), mlx.mlx_array_dtype(a.ring), packed_comp, a.pack_group);
+    const use_mat = use_nax or use_smat;
 
     var cur_into = dst.into;
     var r0: usize = 0;
     while (r0 < L) {
-        const s0 = rowSplits(a, K, r0, dst.rows, H, use_nax);
+        const s0 = rowSplits(a, K, r0, dst.rows, H, use_mat);
         var r1 = r0 + 1;
-        while (r1 < L and rowSplits(a, K, r1, dst.rows, H, use_nax) == s0 and !(a.apart and a.ratio > 0 and K > 0 and r1 == 1)) r1 += 1;
+        while (r1 < L and rowSplits(a, K, r1, dst.rows, H, use_mat) == s0 and !(a.apart and a.ratio > 0 and K > 0 and r1 == 1)) r1 += 1;
         var g = a;
         if (r0 > 0 or r1 < L) {
             g.q = try sc.slice(a.q, 0, r0, r1);
@@ -742,6 +751,9 @@ fn attnDecodeSpanSplit(sc: *Scope, a: kernels.DecodeArgs, splits: usize, dst: Sp
 
     if (a.nax and kernels.attnDecodeNaxFits(H, D, mlx.mlx_array_dtype(a.q), kt, packed_comp, a.pack_group)) {
         return attnDecodeNaxSpanSplit(sc, a, splits, L, H, D, dst.rows, kt, packed_comp, comp, ids, meta, scal, freqs, og, &out_spec);
+    }
+    if (!a.nax and kernels.attnDecodeSmatFits(H, D, mlx.mlx_array_dtype(a.q), kt, packed_comp, a.pack_group)) {
+        return attnDecodeSmatSpanSplit(sc, a, splits, L, H, D, kt, packed_comp, comp, ids, meta, scal, freqs, og, &out_spec);
     }
 
     const grid: Grid = .{ H * attn_dec_nsg * 32, L, splits };
@@ -872,6 +884,63 @@ fn attnDecodeNaxSpanSplit(
         try launch(sc, &attn_split_nax_packed_def, &.{ a.q, a.ring, a.comp, a.comp_scales, ids, meta, scal }, &part_outs, grid, tg, &(common ++ pack_tm), &.{.{ .name = "T", .dt = kt }}, &parts);
     } else {
         try launch(sc, &attn_split_nax_def, &.{ a.q, a.ring, comp, ids, meta, scal }, &part_outs, grid, tg, &common, &.{.{ .name = "T", .dt = kt }}, &parts);
+    }
+    var o: [1]A = undefined;
+    const merge_tg = (D / 2 + 31) / 32 * 32;
+    try launch(sc, &attn_merge_span_def, &.{ parts[0], parts[1], parts[2], a.sink, meta, freqs }, out_spec, .{ merge_tg, H, L }, .{ merge_tg, 1, 1 }, &.{
+        .{ .name = "D", .v = ci(D) }, .{ .name = "RD", .v = ci(a.rd) }, .{ .name = "QAT", .v = @intFromBool(a.qat_fp8) }, .{ .name = "OG", .v = ci(og) },
+    }, &.{.{ .name = "OT", .dt = a.out_dt }}, &o);
+    return o[0];
+}
+
+fn attnDecodeSmatSpanSplit(
+    sc: *Scope,
+    a: kernels.DecodeArgs,
+    splits: usize,
+    L: usize,
+    H: usize,
+    D: usize,
+    kt: mlx.mlx_dtype,
+    packed_comp: bool,
+    comp: A,
+    ids: A,
+    meta: A,
+    scal: A,
+    freqs: A,
+    og: usize,
+    out_spec: []const OutSpec,
+) !A {
+    const hb: usize = 16;
+    const nsg: usize = 8;
+    const tile_k: usize = 16;
+    if (D == 0 or D % (nsg * 32) != 0 or D > 512 or H == 0 or H % hb != 0) return error.TensorShape;
+    const head_blocks = H / hb;
+    const eff_splits: usize = @max(@as(usize, 1), splits);
+    const grid: Grid = .{ head_blocks * nsg * 32, L, eff_splits };
+    const tg: Grid = .{ nsg * 32, 1, 1 };
+    const common = [_]Tmpl{ .{ .name = "D", .v = ci(D) }, .{ .name = "HB", .v = ci(hb) }, .{ .name = "NSG", .v = ci(nsg) }, .{ .name = "KT", .v = ci(tile_k) } };
+    const pack_tm = [_]Tmpl{ .{ .name = "G", .v = ci(a.pack_group) }, .{ .name = "MODE", .v = qat_mod.packMode(a.pack_mode) } };
+    if (eff_splits == 1) {
+        const tm = common ++ [_]Tmpl{ .{ .name = "RD", .v = ci(a.rd) }, .{ .name = "QAT", .v = @intFromBool(a.qat_fp8) }, .{ .name = "OG", .v = ci(og) } };
+        const dts: []const TDtype = &.{ .{ .name = "T", .dt = kt }, .{ .name = "OT", .dt = a.out_dt } };
+        var o: [1]A = undefined;
+        if (packed_comp) {
+            try launch(sc, &attn_dec_smat_packed_span_def, &.{ a.q, a.ring, a.comp, a.comp_scales, ids, a.sink, meta, scal, freqs }, out_spec, grid, tg, &(tm ++ pack_tm), dts, &o);
+        } else {
+            try launch(sc, &attn_dec_smat_span_def, &.{ a.q, a.ring, comp, ids, a.sink, meta, scal, freqs }, out_spec, grid, tg, &tm, dts, &o);
+        }
+        return o[0];
+    }
+    const part_outs = [_]OutSpec{
+        .{ .shape = &.{ ci(L), ci(H), ci(eff_splits), ci(D) }, .dt = .float32 },
+        .{ .shape = &.{ ci(L), ci(H), ci(eff_splits) }, .dt = .float32 },
+        .{ .shape = &.{ ci(L), ci(H), ci(eff_splits) }, .dt = .float32 },
+    };
+    var parts: [3]A = undefined;
+    if (packed_comp) {
+        try launch(sc, &attn_split_smat_packed_def, &.{ a.q, a.ring, a.comp, a.comp_scales, ids, meta, scal }, &part_outs, grid, tg, &(common ++ pack_tm), &.{.{ .name = "T", .dt = kt }}, &parts);
+    } else {
+        try launch(sc, &attn_split_smat_def, &.{ a.q, a.ring, comp, ids, meta, scal }, &part_outs, grid, tg, &common, &.{.{ .name = "T", .dt = kt }}, &parts);
     }
     var o: [1]A = undefined;
     const merge_tg = (D / 2 + 31) / 32 * 32;
@@ -1273,6 +1342,8 @@ test "dsv41_mla_joined: comptime Metal source derivations contain expected span/
     try testing.expect(std.mem.indexOf(u8, ATTN_MERGE_SPAN_SOURCE, "dsv41_head_at(meta[7] + i, h, H, meta[1], OG)") != null);
     try testing.expect(std.mem.indexOf(u8, ATTN_DEC_NAX_SPAN_SOURCE, "dsv41_head_at(meta[7] + l, head, H, meta[1], OG)") != null);
     try testing.expect(std.mem.indexOf(u8, ATTN_DEC_NAX_PACKED_SPAN_SOURCE, "dsv41_head_at(meta[7] + l, head, H, meta[1], OG)") != null);
+    try testing.expect(std.mem.indexOf(u8, ATTN_DEC_SMAT_SPAN_SOURCE, "dsv41_head_at(meta[7] + l, head, H, meta[1], OG)") != null);
+    try testing.expect(std.mem.indexOf(u8, ATTN_DEC_SMAT_PACKED_SPAN_SOURCE, "dsv41_head_at(meta[7] + l, head, H, meta[1], OG)") != null);
     try testing.expect(std.mem.indexOf(u8, ATTN_DEC_NAX_SPAN_MQ_SOURCE, "dsv41_head_at(meta[7] + ql, head, H, meta[1], OG)") != null);
     try testing.expect(std.mem.indexOf(u8, ATTN_DEC_NAX_PACKED_SPAN_MQ_SOURCE, "dsv41_e2m1_half4") != null);
     try testing.expect(std.mem.indexOf(u8, TOPK_DEDUP_SOURCE, "simd_prefix_inclusive_sum") != null);
@@ -1496,6 +1567,8 @@ test "dsv41_mla_joined: metallib catalog resolves all 6 span and batch specs and
         .{ .name = "MODE", .value = .{ .int = 2 } },
     };
     try testing.expect(catalog.resolve("dsv41_attn_dec_nax_packed_span", &dec_pk_ins, &.{.bfloat16}, &nax_pk_targs, &res));
+    try testing.expect(catalog.resolve("dsv41_attn_dec_smat_span", &dec_ins, &.{.bfloat16}, &nax_targs, &res));
+    try testing.expect(catalog.resolve("dsv41_attn_dec_smat_packed_span", &dec_pk_ins, &.{.bfloat16}, &nax_pk_targs, &res));
 
     // Multi-query NAX span specs (`D=512, NSG=16` and `D=256, NSG=8`), plus mismatched NSG rejection.
     const nax_mq_512 = [_]catalog.RuntimeTarg{
@@ -1713,6 +1786,70 @@ test "dsv41_mla_joined: attnDecodeSpan matches per-segment attnDecode + concat b
             max_diff = @max(max_diff, @abs(@as(f64, a_val) - @as(f64, b_val)));
         }
         try testing.expect(max_diff / peak <= 0.015);
+    }
+
+    // Opt-in non-NAX SMAT (`attn_smat_override = true` on `device.simdOnly()`): solo `attnDecode`
+    // and joined `attnDecodeSpan` must execute SMAT identically (bit-exact across single + split-K, unpacked + packed).
+    {
+        const device = @import("sushi_device");
+        const simd_prof = device.withProfile(device.simdOnly());
+        defer simd_prof.end();
+        const prev_smat = kernels.attn_smat_override;
+        kernels.attn_smat_override = true;
+        defer kernels.attn_smat_override = prev_smat;
+
+        try testing.expect(kernels.attnDecodeSmatFits(H, D, .bfloat16, .bfloat16, false, 0));
+        try testing.expect(kernels.attnDecodeSmatFits(H, D, .bfloat16, .bfloat16, true, 16));
+
+        var p_codes: [seg_rows.len]A = undefined;
+        var p_scales: [seg_rows.len]A = undefined;
+        for (0..seg_rows.len) |i| {
+            if (comps[i].ctx != null) {
+                const pk = try qat_mod.packFp4(&sc, comps[i], .fp4_e4m3, 16);
+                p_codes[i] = pk.codes;
+                p_scales[i] = pk.scales;
+            } else {
+                p_codes[i] = sc_mod.none;
+                p_scales[i] = sc_mod.none;
+            }
+        }
+        for ([_]bool{ false, true }) |packed_mode| {
+            for ([_]usize{ og, 0 }) |groups| {
+                var ref_parts: [seg_rows.len]A = undefined;
+                var span_out: A = sc_mod.none;
+                var row_off: usize = 0;
+                for (0..seg_rows.len) |i| {
+                    const q_i = try sc.slice(q_all, 0, row_off, row_off + seg_rows[i]);
+                    const args: kernels.DecodeArgs = .{
+                        .q = q_i,
+                        .ring = rings[i],
+                        .comp = if (packed_mode) p_codes[i] else comps[i],
+                        .comp_scales = if (packed_mode) p_scales[i] else sc_mod.none,
+                        .pack_mode = .fp4_e4m3,
+                        .pack_group = if (packed_mode) 16 else 0,
+                        .topk = topks[i],
+                        .sink = sink,
+                        .p0 = seg_p0s[i],
+                        .window = window,
+                        .scale = scale,
+                        .freqs = freqs,
+                        .rd = rd,
+                        .qat_fp8 = true,
+                        .out_dt = .bfloat16,
+                        .groups = groups,
+                        .nax = false,
+                    };
+                    ref_parts[i] = try kernels.attnDecode(&sc, args);
+                    const out = try attnDecodeSpan(&sc, args, .{ .into = span_out, .first = row_off, .rows = total_rows });
+                    if (span_out.ctx == null) span_out = out;
+                    row_off += seg_rows[i];
+                }
+                const ref_cat = try sc.concat(&ref_parts, if (groups > 0) 1 else 0);
+                const got_f = try sc_mod.hostF32(try sc.astype(span_out, .float32));
+                const ref_f = try sc_mod.hostF32(try sc.astype(ref_cat, .float32));
+                try testing.expectEqualSlices(u8, std.mem.sliceAsBytes(ref_f), std.mem.sliceAsBytes(got_f));
+            }
+        }
     }
 }
 

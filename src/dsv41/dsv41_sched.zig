@@ -1585,8 +1585,9 @@ test "a non-thinking DeepSeek slot under armed LoopCD-Hidden bypasses prefix res
 test "issue 1198: dsv41 commitOwn under ssd_first + kvp_required frees finished turn checkpoints without falling through unbound" {
     const gpa = std.testing.allocator;
     var xfm = testTrunk("deepseek_v41");
-    var lm: @import("../model_registry.zig").LoadedModel = undefined;
-    var slot = sched.testSlot(&xfm, &lm, .{ .model_type = "deepseek_v41" });
+    xfm.config = .{ .model_type = "deepseek_v41" };
+    var box: TestSlotBox = .{};
+    const slot = box.init(&xfm, &xfm.config, null);
     const m = try gpa.create(dsv41_model.Model);
     defer gpa.destroy(m);
     m.gpa = gpa;
@@ -1595,7 +1596,7 @@ test "issue 1198: dsv41 commitOwn under ssd_first + kvp_required frees finished 
     m.own_lent = false;
     m.loop = null;
     m.kv_offload = null;
-    xfm.arch_state.dsv41.model = m;
+    dsv41_state.of(&xfm).model = m;
 
     var tmp = std.testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
@@ -1613,7 +1614,7 @@ test "issue 1198: dsv41 commitOwn under ssd_first + kvp_required frees finished 
     const cps = try gpa.alloc(transformer.SSMCheckpoint, 1);
     cps[0] = .{ .pos = 32, .layers = try gpa.alloc(@import("../ssm_cache.zig").SSMCacheEntrySnapshot, 0) };
     const prompt = [_]u32{ 1, 2, 3, 4 };
-    try std.testing.expect(commitOwn(&hc, &slot, &gen, &prompt, cps, prompt.len));
+    try std.testing.expect(commitOwn(&hc, slot, &gen, &prompt, cps, prompt.len));
     try std.testing.expectEqual(@as(?@import("../kv_disk_cache.zig").RestoredRows, null), hc.commit_restored);
     try std.testing.expectEqual(@as(usize, 0), hc.disk.?.entryCount());
 }

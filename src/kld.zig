@@ -2198,9 +2198,15 @@ test "kld: Engram flags share launch values" {
 }
 
 test "kld resolveKldBudget with ignore_model_settings_budget isolates layer-major capture from saved model-settings" {
+    if (arch_config.ofConfigType("deepseek_v41") == null) return error.SkipZigTest;
     const MiB: u64 = 1 << 20;
     const GiB: u64 = 1 << 30;
-    var cfg = model_mod.ModelConfig{ .model_type = "deepseek_v41" };
+    var cfg = model_mod.ModelConfig{
+        .model_type = "deepseek_v41",
+        .num_experts = 256,
+        .num_experts_per_tok = 8,
+        .moe_intermediate_size = 2048,
+    };
     cfg.overrides.memory_budget_tenths = 400;
     cfg.overrides.weight_budget_tenths = 300;
     cfg.overrides.ssd_budget_gb = 35;

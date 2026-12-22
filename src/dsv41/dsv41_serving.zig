@@ -216,6 +216,7 @@ pub fn initDsv41(allocator: std.mem.Allocator, config: ModelConfig, weights: *We
     const mdl = try dsv41_model.init(allocator, own_cfg, weights, config.expert_source_dir orelse return error.MissingExpertSourceDir, model_stream, .{
         .experts = false,
         .dspark = config.drafterOn(),
+        .lookup_spec = own_cfg.lookupSpecOn(config.drafterOn()),
         .drop = engine.geometry.drop,
         .tp_plan = tp_plan,
         .adaptive_tp = adaptive_tp,
@@ -294,6 +295,18 @@ pub fn initDsv41(allocator: std.mem.Allocator, config: ModelConfig, weights: *We
     }
     if (diagEnvOn("SUSHI_DSV41_NO_DECODE_ENGRAM_AHEAD")) mdl.decode_engram_ahead = false;
     dsv41_model.setDsparkExact(mdl, if (std.c.getenv("SUSHI_DSV41_DSPARK_EXACT")) |v| diagEnvValueOn(v) else true);
+    if (mdl.lookup_spec and mdl.dspark == null) {
+        const lp = @import("../lookup_spec.zig").params();
+        const extra_kb = (mdl.cfg.stateFixedBytesWith(false, true) -| mdl.cfg.stateFixedBytesWith(false, false)) >> 10;
+        log.info("[dsv41] lookup speculation on, no DSpark head (SUSHI_LOOKUP_SPEC): rounds of up to {d} rows, {d} drafts at most, a match of {d}+ tokens; request state +{d} KB (ring slack and fixed verify buffers), past-output index up to {d} tokens{s}\n", .{
+            lp.width_cap,
+            lp.max_draft,
+            lp.min_match,
+            extra_kb,
+            lp.global_tokens,
+            if (mdl.widthExact()) "" else "; this layout is not width-exact, so every round stays one row",
+        });
+    }
     try dsv41_model.setAttnNax(mdl, kernels.attn_nax_bar);
     try dsv41_model.setIndexNax(mdl);
     try dsv41_model.setHcMixNax(mdl, kernels.hc_mix_nax_bar);
@@ -639,7 +652,7 @@ const warm_root: u64 = 1;
 /// kernel's compile here, not inside a request. A seeded and an unseeded request differ in the root only, and the
 /// filters are the kernel's inputs, so one setting warms them all.
 pub fn warmSampledVerdict(mdl: *dsv41_model.Model) !void {
-    if (mdl.dspark == null) return;
+    if (!mdl.hasVerifySlack()) return;
     const s = mlx.engine.stream();
     const vocab: c_int = @intCast(mdl.cfg.vocab);
     var mask = mlx.mlx_array_new();

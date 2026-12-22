@@ -2817,8 +2817,9 @@ test "Sushi transfer capture and attach preserve media identity and chain across
     defer m.deinit();
     var trunk: trunk_mod.Trunk = undefined;
     trunk.arch_state = .{};
-    trunk.arch_state.dsv41.model = m;
-    var cfg: model_mod.ModelConfig = .{ .model_type = "deepseek_v41", .dsv41 = m.cfg, .max_position_embeddings = 128, .config_sha256 = @splat(2), .cache_identity = .{ .pack_identity = @splat(2), .settings_key = @splat(4) } };
+    @import("dsv41_state.zig").of(&trunk).model = m;
+    var cfg: model_mod.ModelConfig = .{ .model_type = "deepseek_v41", .max_position_embeddings = 128, .config_sha256 = @splat(2), .cache_identity = .{ .pack_identity = @splat(2), .settings_key = @splat(4) } };
+    @import("dsv41_config.zig").set(&cfg, m.cfg);
     var lm: @import("../model_registry.zig").LoadedModel = undefined;
     lm.config = &cfg;
     lm.handle = @import("../arch/handle.zig").fixtureHandle(&trunk);
@@ -2993,7 +2994,7 @@ test "issue 1198: attachPrefixCache on DeepSeek-V4.1 with kv_offload_active + di
         try f.init();
         defer f.deinit();
         f.config.model_type = "deepseek_v41";
-        f.config.dsv41 = own;
+        @import("dsv41_config.zig").set(&f.config, own);
         f.config.kv_offload_active = true;
         f.setPlan(true, 2 << 30, 100 << 30);
         var s = prefix_attach.AttachFixture.settings();
@@ -3017,7 +3018,7 @@ test "issue 1198: attachPrefixCache on DeepSeek-V4.1 with kv_offload_active + di
         try f.init();
         defer f.deinit();
         f.config.model_type = "deepseek_v41";
-        f.config.dsv41 = own;
+        @import("dsv41_config.zig").set(&f.config, own);
         f.config.kv_offload_active = false;
         f.setPlan(true, 2 << 30, 100 << 30);
         var s = prefix_attach.AttachFixture.settings();
@@ -3037,7 +3038,7 @@ test "issue 1198: attachPrefixCache on DeepSeek-V4.1 with kv_offload_active + di
         try f.init();
         defer f.deinit();
         f.config.model_type = "deepseek_v41";
-        f.config.dsv41 = own;
+        @import("dsv41_config.zig").set(&f.config, own);
         f.config.kv_offload_active = true;
         f.setPlan(true, 2 << 30, 0);
         var s = prefix_attach.AttachFixture.settings();

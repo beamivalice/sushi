@@ -262,8 +262,9 @@ fn activeExtraLayers(config: *const model_mod.ModelConfig, c: *const dsv41_confi
 }
 
 fn fixedWithLoop(config: *const model_mod.ModelConfig, c: *const dsv41_config.Config) u64 {
-    const drafts = config.drafterOn();
-    return c.stateFixedBytes(drafts) +| loopExtraRingBytesWith(c, activeExtraLayers(config, c), drafts);
+    const has_dspark = config.drafterOn();
+    const has_slack = has_dspark or c.lookupSpecOn(has_dspark);
+    return c.stateFixedBytesWith(has_dspark, has_slack) +| loopExtraRingBytesWith(c, activeExtraLayers(config, c), has_slack);
 }
 
 /// The restore points a DeepSeek prefill holds in RAM while it runs: with a RAM tier the capped list plus the copy
@@ -457,7 +458,9 @@ pub fn neutralChunkWidth(config: *const model_mod.ModelConfig) ?u32 {
 pub fn diskTokenBytes(config: *const model_mod.ModelConfig, kv_bits: u64) ?u64 {
     _ = kv_bits;
     const c = dsv41_config.ofPtr(config) orelse return null;
-    return dsv41_prefix.diskBytesPerTokenWithExtra(c, config.drafterOn(), activeExtraLayers(config, c));
+    const has_dspark = config.drafterOn();
+    const has_slack = has_dspark or c.lookupSpecOn(has_dspark);
+    return dsv41_prefix.diskBytesPerTokenWithExtraSlack(c, has_dspark, has_slack, activeExtraLayers(config, c));
 }
 
 /// DeepSeek's request bill grows with the prompt (the indexer's scores), so off-ledger auto-context searches its
@@ -565,12 +568,13 @@ pub fn ledgerTerms(config: *const model_mod.ModelConfig, kv_bits: u64, chunk: u6
         if (c.isOwner(l)) store_bufs += 2;
     }
     const floors = store_bufs * pool_class.page_bytes +| rate *| dsv41_config.verify_rows;
-    const drafts = config.drafterOn();
-    const slack: u64 = if (drafts) dsv41_config.ring_slack else 0;
+    const has_dspark = config.drafterOn();
+    const has_slack = has_dspark or c.lookupSpecOn(has_dspark);
+    const slack: u64 = if (has_slack) dsv41_config.ring_slack else 0;
     const win_ring_bytes = pooledBufferBytes(@as(u64, c.window) +| slack, c.head_dim, dsv41_config.act_bytes);
     const ds_ring_bytes = pooledBufferBytes(c.window, c.head_dim, dsv41_config.act_bytes);
-    const live_rings = @as(u64, c.layers) *| win_ring_bytes +| (if (drafts) @as(u64, c.n_mtp) *| ds_ring_bytes else 0) +|
-        loopExtraRingBytesWith(c, activeExtraLayers(config, c), drafts);
+    const live_rings = @as(u64, c.layers) *| win_ring_bytes +| (if (has_dspark) @as(u64, c.n_mtp) *| ds_ring_bytes else 0) +|
+        loopExtraRingBytesWith(c, activeExtraLayers(config, c), has_slack);
     var pend_slot_bytes: u64 = 0;
     var owners_fixed: u64 = 0;
     var max_r: u64 = 1;
@@ -582,22 +586,24 @@ pub fn ledgerTerms(config: *const model_mod.ModelConfig, kv_bits: u64, chunk: u6
             const pend_pair = 2 *| pooledBufferBytes(r - 1, c.head_dim, 4);
             pend_slot_bytes +|= pend_pair;
             owners_fixed +|= pend_pair;
-            if (drafts) owners_fixed +|= 2 *| pooledBufferBytes(r - 1 +| dsv41_config.ring_slack, c.head_dim, 4);
+            if (has_slack) owners_fixed +|= 2 *| pooledBufferBytes(r - 1 +| dsv41_config.ring_slack, c.head_dim, 4);
         }
     }
-    if (drafts) {
+    if (has_dspark) {
         owners_fixed +|= pooledBufferBytes(@as(u64, dsv41_config.ring_slack) *| c.dspark.n_targets, c.dim, dsv41_config.act_bytes);
+    }
+    if (has_slack) {
         owners_fixed +|= loopExtraRingBytesWith(c, activeExtraLayers(config, c), true);
     }
     owners_fixed +|= win_ring_bytes;
     const extra_layers_n = activeExtraLayers(config, c);
     const ring_win = @import("dsv41_loop.zig").ringWindow();
     if (extra_layers_n > 0 and @import("dsv41_loop.zig").extraRingWindow(c.window, ring_win) < c.window) {
-        owners_fixed +|= loopExtraRingBytesWithWindow(c, 1, drafts, ring_win);
+        owners_fixed +|= loopExtraRingBytesWithWindow(c, 1, has_slack, ring_win);
     }
     if (max_r > 1) {
         owners_fixed +|= 2 *| pooledBufferBytes(max_r - 1, c.head_dim, 4);
-        if (drafts) owners_fixed +|= 2 *| pooledBufferBytes(max_r - 1 +| dsv41_config.ring_slack, c.head_dim, 4);
+        if (has_slack) owners_fixed +|= 2 *| pooledBufferBytes(max_r - 1 +| dsv41_config.ring_slack, c.head_dim, 4);
     }
     const joined = coolerJoinedMax(config);
     // Per-request `logits_fixed` stays capped at `ring_slack` (`m.logits_rows = 16`): `runJoined` copies only each

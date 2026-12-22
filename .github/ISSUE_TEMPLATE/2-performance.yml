@@ -1,3 +1,4 @@
+# CLI / AI agents: pass --label "perf" when creating this issue via gh issue create.
 name: Performance issue
 description: Slower than expected, regression between releases, memory growth
 labels: ["perf"]

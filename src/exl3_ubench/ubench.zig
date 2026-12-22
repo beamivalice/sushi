@@ -2036,7 +2036,7 @@ fn sampleWoPair(smp: WoPairSample, arm: usize) anyerror!f64 {
 
 fn trunkShape(comptime name: []const u8) TrunkShape {
     inline for (TRUNK_SHAPES) |s| {
-        if (std.mem.eql(u8, s.name, name)) return s;
+        if (comptime std.mem.eql(u8, s.name, name)) return s;
     }
     @compileError("missing TRUNK_SHAPES entry: " ++ name);
 }

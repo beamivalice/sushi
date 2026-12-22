@@ -380,6 +380,13 @@ pub const Config = struct {
         return self.expert_dec != null and self.trunk_dec != null;
     }
 
+    /// Whether head-less lookup speculation (`lookup_spec.zig`) runs on a load without DSpark: requires a width-exact
+    /// layout (where verify rows match serial decode) and `lookup_spec.requested()` (default on; `SUSHI_LOOKUP_SPEC=0`
+    /// opts out). Single source of truth shared by billing, Cooler manifests, and model load.
+    pub fn lookupSpecOn(self: *const Config, has_dspark: bool) bool {
+        return !has_dspark and self.widthExactLayout() and @import("../lookup_spec.zig").requested();
+    }
+
     pub fn isKvSource(self: *const Config, l: usize) bool {
         return l < self.layers and (self.kv_sources >> @intCast(l)) & 1 != 0;
     }
@@ -447,14 +454,22 @@ pub const Config = struct {
     /// What a request holds whatever its length: every layer's window ring and open pooling group, and with DSpark
     /// on its stages' windows and the backbone rings' verify slack.
     pub fn stateFixedBytes(self: *const Config, dspark: bool) u64 {
+        return self.stateFixedBytesWith(dspark, dspark);
+    }
+
+    /// `stateFixedBytes` splitting DSpark stage rings (`has_dspark`) from backbone verify rollback slack (`has_verify_slack`).
+    pub fn stateFixedBytesWith(self: *const Config, has_dspark: bool, has_verify_slack: bool) u64 {
         var pending: u64 = 0;
         for (0..self.layers) |l| {
             // An open pooling group: up to ratio - 1 rows of kv and of gate, f32.
             if (self.isKvSource(l) and self.ratios[l] > 1) pending +|= (@as(u64, self.ratios[l]) - 1) *| self.head_dim *| 4 *| 2;
         }
         const base = @as(u64, self.layers) *| self.window *| self.head_dim *| act_bytes +| pending;
-        if (!dspark) return base;
-        return base +| (@as(u64, self.n_mtp) *| self.window +| @as(u64, self.layers) *| ring_slack) *| self.head_dim *| act_bytes;
+        const slack_on = has_dspark or has_verify_slack;
+        if (!slack_on) return base;
+        const ds_rows: u64 = if (has_dspark) @as(u64, self.n_mtp) *| self.window else 0;
+        const slack_rows: u64 = @as(u64, self.layers) *| ring_slack;
+        return base +| (ds_rows +| slack_rows) *| self.head_dim *| act_bytes;
     }
 
     /// The most one forward of `rows` ending at position `seq` may allocate beyond what is live when it starts: its
@@ -1394,6 +1409,30 @@ test "dsv41 bills: DSpark's stage windows and the backbone's verify slack are bi
     const rings: u64 = 3 * 128 * 512 * 2;
     const slack: u64 = 40 * ring_slack * 512 * 2;
     try testing.expectEqual(c.stateFixedBytes(false) + rings + slack, c.stateFixedBytes(true));
+}
+
+test "dsv41 config: lookupSpecOn defaults on only for width-exact --no-mtp loads and honors opt-out" {
+    const ls = @import("../lookup_spec.zig");
+    const prev = ls.sharedState().requested_override;
+    defer ls.sharedState().requested_override = prev;
+
+    const raw = try parseText(release_config);
+    try testing.expect(!raw.widthExactLayout());
+    const stq = try releaseStqForTest();
+    try testing.expect(stq.widthExactLayout());
+
+    ls.sharedState().requested_override = null;
+    if (std.c.getenv(ls.env_on) == null) {
+        try testing.expect(stq.lookupSpecOn(false));
+        try testing.expect(!stq.lookupSpecOn(true));
+        try testing.expect(!raw.lookupSpecOn(false));
+    }
+    ls.sharedState().requested_override = true;
+    try testing.expect(stq.lookupSpecOn(false));
+    try testing.expect(!stq.lookupSpecOn(true));
+    try testing.expect(!raw.lookupSpecOn(false));
+    ls.sharedState().requested_override = false;
+    try testing.expect(!stq.lookupSpecOn(false));
 }
 
 test "dsv41 config: rejects zero/overflow/non-finite dimensions, excessive n_mtp, and unaligned ratio-1 index owners" {

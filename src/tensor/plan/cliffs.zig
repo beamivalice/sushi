@@ -12,6 +12,12 @@ const exl3_policy = @import("sushi_exl3").policy;
 pub const project_rows_max: usize = @intCast(exl3_policy.PROJECT_ROWS_MAX);
 pub const bf16_nax_max: usize = @intCast(exl3_policy.ROWS_NAX_BF16_MAX);
 
+pub const plain_joined_buf_len: usize = 8;
+pub const narrow_buf_len: usize = 9;
+pub const verify_buf_len: usize = 9;
+pub const wide_buf_len: usize = 13;
+pub const lm_span_buf_len: usize = 9;
+
 fn appendUnique(out: []usize, len: *usize, value: usize, min_val: usize) void {
     if (value < min_val) return;
     for (out[0..len.*]) |prev| if (prev == value) return;
@@ -21,9 +27,27 @@ fn appendUnique(out: []usize, len: *usize, value: usize, min_val: usize) void {
     }
 }
 
+/// When `SUSHI_EXL3_SMAT_MIN_ROWS` or `SUSHI_EXL3_SHARED_SMAT_MIN_ROWS` is overridden away from the default
+/// `project_rows_max + 1` (9) within `1..bf16_nax_max`, append both sides (`min_r - 1` and `min_r`) bounded to
+/// `[min_val .. max_rows]` so D97 envelopes and warmups cover the overridden scalar -> `ROWS_SMAT` cliff.
+fn appendSmatOverrideCliffs(out: []usize, len: *usize, max_rows: usize, min_val: usize) void {
+    const thresholds = [_]c_int{
+        exl3_policy.smatMinRows(),
+        exl3_policy.sharedSmatMinRows(),
+    };
+    for (thresholds) |r_i| {
+        if (r_i <= 0) continue;
+        const min_r: usize = @intCast(r_i);
+        if (min_r == project_rows_max + 1 or min_r > bf16_nax_max) continue;
+        if (min_r > 1 and min_r - 1 <= max_rows) appendUnique(out, len, min_r - 1, min_val);
+        if (min_r <= max_rows) appendUnique(out, len, min_r, min_val);
+    }
+}
+
 /// Deduplicated plain joined decode widths bounded by `min(joined, max_slots)`, covering:
-/// `cap = min(joined, max_slots)`, the BF16 NAX ceiling (`16`), the SIMD ceiling (`8`), and `2`.
-pub fn plainJoinedWidths(joined: usize, max_slots: usize, out: *[4]usize) []usize {
+/// `cap = min(joined, max_slots)`, the BF16 NAX ceiling (`16`), the SIMD ceiling (`8`), `2`,
+/// and any lowered EXL3 SMAT threshold cliffs.
+pub fn plainJoinedWidths(joined: usize, max_slots: usize, out: []usize) []usize {
     const cap = @min(joined, max_slots);
     if (cap <= 1) return out[0..0];
     var len: usize = 0;
@@ -31,18 +55,20 @@ pub fn plainJoinedWidths(joined: usize, max_slots: usize, out: *[4]usize) []usiz
     if (cap > bf16_nax_max) appendUnique(out, &len, bf16_nax_max, 2);
     if (cap > project_rows_max) appendUnique(out, &len, project_rows_max, 2);
     appendUnique(out, &len, 2, 2);
+    appendSmatOverrideCliffs(out, &len, cap, 2);
     return out[0..len];
 }
 
 /// Deduplicated plain joined decode arm widths when dry joined probes also measure full `joined > max_slots`:
-/// `{ min(joined, max_slots), joined, 16 (when joined > 16), 8 (when joined > 8) }`.
-pub fn plainJoinedArmWidths(joined: usize, max_slots: usize, out: *[4]usize) []usize {
+/// `{ min(joined, max_slots), joined, 16 (when joined > 16), 8 (when joined > 8) }` plus any lowered SMAT cliffs.
+pub fn plainJoinedArmWidths(joined: usize, max_slots: usize, out: []usize) []usize {
     if (joined <= 1) return out[0..0];
     var len: usize = 0;
     appendUnique(out, &len, @min(joined, max_slots), 2);
     appendUnique(out, &len, joined, 2);
     if (joined > bf16_nax_max) appendUnique(out, &len, @min(joined, bf16_nax_max), 2);
     if (joined > project_rows_max) appendUnique(out, &len, @min(joined, project_rows_max), 2);
+    appendSmatOverrideCliffs(out, &len, joined, 2);
     return out[0..len];
 }
 
@@ -62,8 +88,8 @@ pub fn draftBatchClampedWidths(slots: usize, n_use: usize, out: *[2]usize) []usi
 }
 
 /// Bounded narrow forward cliff widths covering `{1, 2, 8, 9, max_narrow}` (`PROJECT_ROWS_MAX` 8->9
-/// non-NAX cliff and `DECODE_ROWS_MAX` ceiling).
-pub fn narrowCliffWidths(max_narrow: usize, out: *[5]usize) []usize {
+/// non-NAX cliff and `DECODE_ROWS_MAX` ceiling) plus any lowered EXL3 SMAT threshold cliffs.
+pub fn narrowCliffWidths(max_narrow: usize, out: []usize) []usize {
     if (max_narrow == 0) return out[0..0];
     var len: usize = 0;
     appendUnique(out, &len, 1, 1);
@@ -71,12 +97,13 @@ pub fn narrowCliffWidths(max_narrow: usize, out: *[5]usize) []usize {
     appendUnique(out, &len, @min(project_rows_max, max_narrow), 1);
     appendUnique(out, &len, @min(project_rows_max + 1, max_narrow), 1);
     appendUnique(out, &len, max_narrow, 1);
+    appendSmatOverrideCliffs(out, &len, max_narrow, 1);
     return out[0..len];
 }
 
 /// Deduplicated serial verify probe widths covering `{2, 6, 8, 9, v_max}` (the TP4 `wo_pair`
-/// `L=6` ceiling and both sides of the non-NAX `PROJECT_ROWS_MAX` 8->9 EXL3 cliff).
-pub fn verifyCliffWidths(v_max: usize, out: *[5]usize) []usize {
+/// `L=6` ceiling and both sides of the non-NAX `PROJECT_ROWS_MAX` 8->9 EXL3 cliff) plus any lowered SMAT cliffs.
+pub fn verifyCliffWidths(v_max: usize, out: []usize) []usize {
     if (v_max < 2) return out[0..0];
     var len: usize = 0;
     appendUnique(out, &len, 2, 2);
@@ -84,6 +111,7 @@ pub fn verifyCliffWidths(v_max: usize, out: *[5]usize) []usize {
     appendUnique(out, &len, @min(project_rows_max, v_max), 2);
     appendUnique(out, &len, @min(project_rows_max + 1, v_max), 2);
     appendUnique(out, &len, v_max, 2);
+    appendSmatOverrideCliffs(out, &len, v_max, 2);
     return out[0..len];
 }
 
@@ -100,8 +128,8 @@ pub const WideCliffOpts = struct {
 
 /// Deduplicated wide prefill probe widths covering `{rows, span_lm, rows-1, extra}`, active INT8 NAX
 /// pre-thresholds plus the `rows = 64` Split-K NAX partials cliff (when `nax_avail`), and on non-NAX GPUs
-/// both sides of the `8 -> 9` EXL3 cliff plus the `ROWS_SMAT` 16-row ceiling (`bf16_nax_max`).
-pub fn wideCliffWidths(opts: WideCliffOpts, out: *[9]usize) []usize {
+/// both sides of the `8 -> 9` EXL3 cliff plus the `ROWS_SMAT` 16-row ceiling (`bf16_nax_max`) and any lowered SMAT cliffs.
+pub fn wideCliffWidths(opts: WideCliffOpts, out: []usize) []usize {
     if (opts.rows == 0) return out[0..0];
     var len: usize = 0;
     appendUnique(out, &len, opts.rows, 1);
@@ -122,13 +150,14 @@ pub fn wideCliffWidths(opts: WideCliffOpts, out: *[9]usize) []usize {
             appendUnique(out, &len, @min(project_rows_max + 1, opts.rows), 1);
             appendUnique(out, &len, @min(bf16_nax_max, opts.rows), 1);
         }
+        appendSmatOverrideCliffs(out, &len, opts.rows, 1);
     }
     return out[0..len];
 }
 
 /// Deduplicated wide `skip_lm_head = false` span probe widths covering `{span_lm, extra}` and,
-/// on non-NAX GPUs, both sides of the `8 -> 9` EXL3 cliff plus the `ROWS_SMAT` 16-row ceiling.
-pub fn lmSpanCliffWidths(rows: usize, span_lm: usize, extra: usize, nax_avail: bool, out: *[5]usize) []usize {
+/// on non-NAX GPUs, both sides of the `8 -> 9` EXL3 cliff, the `ROWS_SMAT` 16-row ceiling, and any lowered SMAT cliffs.
+pub fn lmSpanCliffWidths(rows: usize, span_lm: usize, extra: usize, nax_avail: bool, out: []usize) []usize {
     if (rows == 0) return out[0..0];
     var len: usize = 0;
     appendUnique(out, &len, @min(span_lm, rows), 1);
@@ -139,6 +168,7 @@ pub fn lmSpanCliffWidths(rows: usize, span_lm: usize, extra: usize, nax_avail: b
             appendUnique(out, &len, @min(project_rows_max + 1, rows), 1);
             appendUnique(out, &len, @min(bf16_nax_max, rows), 1);
         }
+        appendSmatOverrideCliffs(out, &len, rows, 1);
     }
     return out[0..len];
 }
@@ -212,4 +242,49 @@ test "plan cliffs: wideCliffWidths, lmSpanCliffWidths, and draftBatchClampedWidt
     try t.expectEqualSlices(usize, &.{1}, draftBatchClampedWidths(4, 3, &cbuf));
     try t.expectEqualSlices(usize, &.{ 4, 1 }, draftBatchClampedWidths(3, 5, &cbuf));
     try t.expectEqualSlices(usize, &.{}, draftBatchClampedWidths(2, 3, &cbuf));
+}
+
+test "plan cliffs: lowered SMAT threshold overrides inject min_r - 1 and min_r bounded by valid rows" {
+    const t = std.testing;
+    const prev_smat = exl3_policy.smat_min_rows_override;
+    const prev_shared = exl3_policy.shared_smat_min_rows_override;
+    defer {
+        exl3_policy.smat_min_rows_override = prev_smat;
+        exl3_policy.shared_smat_min_rows_override = prev_shared;
+    }
+
+    exl3_policy.smat_min_rows_override = 5;
+    exl3_policy.shared_smat_min_rows_override = 3;
+
+    var nbuf: [narrow_buf_len]usize = undefined;
+    try t.expectEqualSlices(usize, &.{ 1, 2, 8, 9, 16, 4, 5, 3 }, narrowCliffWidths(16, &nbuf));
+    try t.expectEqualSlices(usize, &.{ 1, 2, 4, 3 }, narrowCliffWidths(4, &nbuf));
+
+    var vbuf: [verify_buf_len]usize = undefined;
+    try t.expectEqualSlices(usize, &.{ 2, 6, 8, 9, 12, 4, 5, 3 }, verifyCliffWidths(12, &vbuf));
+
+    var jbuf: [plain_joined_buf_len]usize = undefined;
+    try t.expectEqualSlices(usize, &.{ 16, 8, 2, 4, 5, 3 }, plainJoinedWidths(16, 16, &jbuf));
+    try t.expectEqualSlices(usize, &.{ 16, 8, 4, 5, 2, 3 }, plainJoinedArmWidths(16, 16, &jbuf));
+
+    var wbuf: [wide_buf_len]usize = undefined;
+    try t.expectEqualSlices(usize, &.{ 512, 17, 511, 31, 8, 9, 16, 4, 5, 2, 3 }, wideCliffWidths(.{ .rows = 512, .span_lm = 17, .extra = 31, .nax_avail = false }, &wbuf));
+    // NAX path ignores SMAT overrides.
+    try t.expectEqualSlices(usize, &.{ 64, 17, 63, 31 }, wideCliffWidths(.{ .rows = 64, .span_lm = 17, .extra = 31, .nax_avail = true }, &wbuf));
+
+    var lbuf: [lm_span_buf_len]usize = undefined;
+    try t.expectEqualSlices(usize, &.{ 17, 31, 8, 9, 16, 4, 5, 2, 3 }, lmSpanCliffWidths(512, 17, 31, false, &lbuf));
+    try t.expectEqualSlices(usize, &.{ 17, 31 }, lmSpanCliffWidths(512, 17, 31, true, &lbuf));
+
+    // Boundary check: min_r == 1 must never emit 0, and min_r == 2 in verify/joined must never emit 1.
+    exl3_policy.smat_min_rows_override = 1;
+    exl3_policy.shared_smat_min_rows_override = 2;
+    try t.expectEqualSlices(usize, &.{ 1, 2, 8, 9, 16 }, narrowCliffWidths(16, &nbuf));
+    try t.expectEqualSlices(usize, &.{ 2, 6, 8, 9, 12 }, verifyCliffWidths(12, &vbuf));
+
+    // Raised thresholds (10..16) must also probe min_r - 1 and min_r so chunked scalar peak widths are covered.
+    exl3_policy.smat_min_rows_override = 14;
+    exl3_policy.shared_smat_min_rows_override = 9;
+    try t.expectEqualSlices(usize, &.{ 1, 2, 8, 9, 16, 13, 14 }, narrowCliffWidths(16, &nbuf));
+    try t.expectEqualSlices(usize, &.{ 16, 8, 2, 13, 14 }, plainJoinedWidths(16, 16, &jbuf));
 }

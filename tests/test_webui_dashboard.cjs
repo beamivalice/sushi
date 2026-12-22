@@ -1677,13 +1677,13 @@ async function main() {
       const { page, errors, context } = await openPage(browser, '/dashboard', { compact: 'decode' });
       const axisTop = (id) => page.evaluate((canvas) => Math.max(0, ...(window.__axis[canvas] ?? []).filter((t) => /^\d+(\.\d+)?k?$/.test(t)).map((t) => parseFloat(t) * (t.endsWith('k') ? 1000 : 1))), id);
       await page.waitForFunction(() => /Live/.test(document.getElementById('dashStatus').textContent));
-      const cards = await page.evaluate(() => [...document.querySelectorAll('#dashCharts .chart canvas')].map((cv) => ({ title: cv.closest('.card').querySelector('h2').firstChild.textContent, legends: cv.closest('.card').querySelectorAll('.legend').length, canvas: cv.id })));
+      const cards = await page.evaluate(() => [...document.querySelectorAll('#dashCharts .chart canvas')].map((cv) => ({ title: cv.closest('.card').querySelector('h2').firstChild.textContent, legends: cv.closest('.card').querySelectorAll('.legend:not([hidden])').length, canvas: cv.id })));
       assert.deepEqual(cards.slice(0, 2).map((card) => card.title), ['Prompt speed (tokens/s)', 'Generation speed (tokens/s)'], 'prompt and generation speed are separate cards');
-      assert.deepEqual(cards.slice(0, 2).map((card) => card.legends), [0, 0], 'a single series needs no legend');
+      assert.deepEqual(cards.slice(0, 2).map((card) => card.legends), [0, 0], 'a single series needs no visible legend');
       assert.equal(new Set(cards.map((card) => card.canvas)).size, cards.length, 'every card draws on its own canvas');
       assert.equal(await page.evaluate(() => /\bdecode\b/i.test(document.getElementById('dashPanel').innerText)), false, 'the dashboard says generation, not decode (that is the technical name in a tooltip)');
-      // The Advanced view draws prefill and decode the way the Compact view does: one dot per finished request, decode on its own scale.
-      assert.deepEqual(await page.evaluate(() => [...document.querySelectorAll('#dashCharts .chart .sub')].map((e) => e.textContent).slice(0, 2)), ['one point per finished request', 'while generating']);
+      // The Advanced view draws prefill and decode the way the Compact view does: prefill live + finished requests, decode on its own scale.
+      assert.deepEqual(await page.evaluate(() => [...document.querySelectorAll('#dashCharts .chart .sub')].map((e) => e.textContent).slice(0, 2)), ['live & finished requests', 'while generating']);
       await page.waitForFunction((id) => (window.__axis[id] ?? []).includes('2k'), cards[0].canvas, { timeout: 15000 });
       await page.waitForFunction((id) => (window.__axis[id] ?? []).length > 5, cards[1].canvas, { timeout: 15000 });
       const axis = await page.evaluate(() => window.__axis.dashCMem ?? []);
@@ -2224,6 +2224,124 @@ async function main() {
       await page.waitForTimeout(200);
       const overflow = await page.evaluate(() => document.getElementById('dashPanel').scrollWidth - document.getElementById('dashPanel').clientWidth);
       assert.ok(overflow <= 0, `390 px Advanced view must not overflow horizontally (${overflow} px)`);
+      assert.deepEqual(errors, []);
+      await context.close();
+    }
+    {
+      // Issue #1374: Prompt speed chart plots live prefill rate line during active prefill (0 finished requests)
+      // matching the Prompt speed tile, and cleanly overlays finished-request dots with legend & hover tooltips.
+      const context = await browser.newContext({ viewport: { width: 1280, height: 900 } });
+      const page = await context.newPage();
+      const errors = [];
+      page.on('pageerror', (e) => errors.push(e.message));
+      await page.route(`${ORIGIN}/**`, (route) => route.fulfill({ status: 200, contentType: 'text/html; charset=utf-8', body: html }));
+      await page.addInitScript(() => {
+        localStorage.setItem('sushi-ui-mode', 'advanced');
+        window.__axis = {};
+        const origText = CanvasRenderingContext2D.prototype.fillText;
+        CanvasRenderingContext2D.prototype.fillText = function (text, x, y, ...rest) {
+          const id = this.canvas?.id;
+          if (id) (window.__axis[id] ??= []).push(String(text));
+          return origText.call(this, text, x, y, ...rest);
+        };
+        const origClear = CanvasRenderingContext2D.prototype.clearRect;
+        CanvasRenderingContext2D.prototype.clearRect = function (...args) {
+          const id = this.canvas?.id;
+          if (id) window.__axis[id] = [];
+          return origClear.apply(this, args);
+        };
+        window.__preStage = 'live-only';
+        const baseT = Date.now();
+        window.fetch = (input) => {
+          const u = typeof input === 'string' ? input : input.url;
+          const path = new URL(u, location.origin).pathname;
+          if (path === '/v1/models') {
+            return Promise.resolve(new Response(JSON.stringify({ data: [{ id: 'org/m', state: 'ready', loaded: true, context_length: 32768 }] }), { status: 200, headers: { 'content-type': 'application/json' } }));
+          }
+          if (path === '/props') {
+            return Promise.resolve(new Response(JSON.stringify({ settings: {}, memory: { total_bytes: 128 * 2 ** 30, available_bytes: 64 * 2 ** 30 } }), { status: 200, headers: { 'content-type': 'application/json' } }));
+          }
+          if (path === '/metrics.json') {
+            const fields = ['t_ms', 'gen_tokens', 'prefill_tokens', 'running', 'waiting', 'prefilling', 'batched', 'gpu_pct', 'memory_mb', 'mlx_active', 'mlx_cache', 'gpu_mhz'];
+            const stage = window.__preStage;
+            if (stage === 'live-only') {
+              return Promise.resolve(new Response(JSON.stringify({
+                history: {
+                  started_ms: baseT - 60_000,
+                  fields,
+                  samples: [
+                    [baseT - 10_000, 0, 0, 1, 0, 1, 0, 88, 16 * 1024, 12e9, 1e9, 1400],
+                    [baseT - 8_000, 0, 2048, 1, 0, 1, 0, 92, 16 * 1024, 12e9, 1e9, 1400],
+                    [baseT - 6_000, 0, 4096, 1, 0, 1, 0, 94, 16 * 1024, 12e9, 1e9, 1400],
+                    [baseT - 4_000, 0, 6144, 1, 0, 1, 0, 95, 16 * 1024, 12e9, 1e9, 1400],
+                    [baseT - 2_000, 0, 8192, 1, 0, 1, 0, 95, 16 * 1024, 12e9, 1e9, 1400],
+                    [baseT, 0, 10240, 1, 0, 1, 0, 96, 16 * 1024, 12e9, 1e9, 1400],
+                  ],
+                },
+                gauges: { requests_running: 1, requests_prefilling: 1, prefill_tokens_live: 10240, prefill_tokens_expected: 32000, gpu_utilization_pct: 96, memory_mb: 16 * 1024 },
+                counters: {}, histograms: {}, requests: [],
+                sessions: [{ request_id: 1, model: 'org/m', phase: 'prefill', context_length: 32768, context_tokens: 10240, prefill: { total: 32000, cache: 0, processed: 10240, time_ms: 10000 } }],
+              }), { status: 200, headers: { 'content-type': 'application/json' } }));
+            }
+            return Promise.resolve(new Response(JSON.stringify({
+              history: {
+                started_ms: baseT - 60_000,
+                fields,
+                samples: [
+                  [baseT + 2_000, 0, 12288, 1, 0, 1, 0, 96, 16 * 1024, 12e9, 1e9, 1400],
+                ],
+              },
+              gauges: { requests_running: 1, requests_prefilling: 1, prefill_tokens_live: 12288, prefill_tokens_expected: 32000, gpu_utilization_pct: 96, memory_mb: 16 * 1024 },
+              counters: { prefill_tokens_total: 4800 }, histograms: {},
+              requests: [{ request_id: 99, model: 'org/m', t_ms: baseT - 40_000, prompt_tokens: 4800, cached_tokens: 0, prefill_seconds: 2, generated_tokens: 20, decode_seconds: 1, outcome: 'ok' }],
+              sessions: [{ request_id: 1, model: 'org/m', phase: 'prefill', context_length: 32768, context_tokens: 12288, prefill: { total: 32000, cache: 0, processed: 12288, time_ms: 12000 } }],
+            }), { status: 200, headers: { 'content-type': 'application/json' } }));
+          }
+          return Promise.resolve(new Response('{}', { status: 200 }));
+        };
+      });
+      await page.goto(`${ORIGIN}/dashboard`, { waitUntil: 'domcontentloaded' });
+      await page.waitForFunction(() => /1,024/.test(document.getElementById('dashTPre')?.textContent || ''));
+      await page.waitForFunction(() => (window.__axis.dashCCpre ?? []).includes('2k'), null, { timeout: 10000 });
+      const liveState = await page.evaluate(() => ({
+        tile: document.getElementById('dashTPre').innerText.replace(/\s+/g, ' ').trim(),
+        tileSub: document.getElementById('dashTPreS').innerText.trim(),
+        pill: document.getElementById('dashCardPillPrefill').innerText.trim(),
+        sub: document.getElementById('dashCmPreSub').innerText.trim(),
+        subHidden: document.getElementById('dashCmPreSub').hidden,
+        legendHidden: document.getElementById('dashCPreLegend').hidden,
+        axis: window.__axis.dashCCpre ?? [],
+      }));
+      assert.equal(liveState.tile, '1,024 tok/s');
+      assert.equal(liveState.tileSub, 'live, 10.2k / 32.0k tokens');
+      assert.equal(liveState.pill, '1,024 tok/s');
+      assert.equal(liveState.sub, 'while reading prompt');
+      assert.equal(liveState.subHidden, false);
+      assert.equal(liveState.legendHidden, true);
+      assert.equal(liveState.axis.some((t) => /No request finished/.test(t)), false, `active prefill must not show empty note (${liveState.axis})`);
+
+      // Keyboard-scrubbing #dashCCpre opens the live prefill tooltip matching 1,024 tokens/s
+      await page.locator('#dashCCpre').focus();
+      await page.keyboard.press('ArrowLeft');
+      await page.waitForFunction(() => document.getElementById('dashTip').style.display === 'block', null, { timeout: 5000 });
+      const liveTip = await page.textContent('#dashTip');
+      assert.match(liveTip, /Live prompt speed.*1,024 tokens\/s/, `live prefill tooltip matches tile (${liveTip})`);
+      await page.keyboard.press('Escape');
+
+      // Transition to mixed state (finished request at 2,400 tok/s + active live prefill at 1,024 tok/s)
+      await page.evaluate(() => { window.__preStage = 'mixed'; });
+      await page.waitForFunction(() => !document.getElementById('dashCPreLegend').hidden, null, { timeout: 10000 });
+      await page.waitForFunction(() => (window.__axis.dashCCpre ?? []).includes('2.5k'), null, { timeout: 10000 });
+      const mixed = await page.evaluate(() => ({
+        legendHidden: document.getElementById('dashCPreLegend').hidden,
+        legendText: document.getElementById('dashCPreLegend').innerText.replace(/\s+/g, ' ').trim(),
+        subHidden: document.getElementById('dashCmPreSub').hidden,
+        axis: window.__axis.dashCCpre ?? [],
+      }));
+      assert.equal(mixed.legendHidden, false, 'legend appears when both live line and finished dots exist');
+      assert.match(mixed.legendText, /live.*finished/);
+      assert.equal(mixed.subHidden, true, 'subtitle hides when legend is visible');
+      assert.ok(mixed.axis.includes('2.5k'), `Y-axis covers finished 2,400 tok/s dot (${mixed.axis})`);
       assert.deepEqual(errors, []);
       await context.close();
     }

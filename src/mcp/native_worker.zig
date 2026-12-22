@@ -399,6 +399,7 @@ pub const NativeWorker = struct {
                 self.tel.setStateLocked(.running);
                 self.tel.run_had_error = false;
                 self.tel.aborted = false;
+                self.tel.clearLastErrorLocked();
             }
         }
 
@@ -490,6 +491,7 @@ pub const NativeWorker = struct {
                     self.tel.setStateLocked(.running);
                     self.tel.run_had_error = false;
                     self.tel.aborted = false;
+                    self.tel.clearLastErrorLocked();
                 }
             }
             msg_owned = null;
@@ -568,6 +570,7 @@ pub const NativeWorker = struct {
                 self.tel.setStateLocked(.running);
                 self.tel.run_had_error = false;
                 self.tel.aborted = false;
+                self.tel.clearLastErrorLocked();
             }
             self.tel.last_event_ms = std.Io.Timestamp.now(self.io, .real).toMilliseconds();
             const ev = std.fmt.allocPrint(
@@ -703,6 +706,7 @@ pub const NativeWorker = struct {
             self.tel.setStateLocked(.running);
             self.tel.run_had_error = false;
             self.tel.aborted = false;
+            self.tel.clearLastErrorLocked();
             self.tel.last_event_ms = std.Io.Timestamp.now(self.io, .real).toMilliseconds();
             self.tel.pushEventLocked("{\"type\":\"resumed\"}");
         }
@@ -1348,6 +1352,8 @@ pub const NativeWorker = struct {
                     self.tel.mu.lockUncancelable(self.io);
                     if (self.tel.state == .running or self.tel.state == .paused) {
                         self.tel.aborted = true;
+                        self.tel.run_had_error = false;
+                        self.tel.clearLastErrorLocked();
                         self.tel.setActiveToolLocked(null);
                         self.tel.thinking_chars = 0;
                         self.tel.clearLiveThinkingLocked();
@@ -1423,7 +1429,7 @@ pub const NativeWorker = struct {
                 if (self.tel.state == .running) {
                     self.tel.setActiveToolLocked(null);
                     self.tel.clearLiveThinkingLocked();
-                    self.tel.setStateLocked(.idle);
+                    self.tel.setStateLocked(if (self.tel.run_had_error) .@"error" else .idle);
                     self.tel.last_event_ms = std.Io.Timestamp.now(self.io, .real).toMilliseconds();
                 }
                 self.tel.mu.unlock(self.io);
@@ -1466,6 +1472,7 @@ pub const NativeWorker = struct {
             self.tel.setStateLocked(.running);
             self.tel.run_had_error = false;
             self.tel.aborted = false;
+            self.tel.clearLastErrorLocked();
             self.tel.thinking_chars = 0;
             self.tel.clearLiveThinkingLocked();
             self.tel.stream_text_buf.clearRetainingCapacity();
@@ -2149,6 +2156,8 @@ pub const NativeWorker = struct {
                     continue;
                 }
                 self.tel.mu.lockUncancelable(self.io);
+                self.tel.run_had_error = false;
+                self.tel.clearLastErrorLocked();
                 self.tel.setStateLocked(.idle);
                 self.tel.last_event_ms = std.Io.Timestamp.now(self.io, .real).toMilliseconds();
                 self.tel.pushEventLocked("{\"type\":\"agent_end\"}");
@@ -2530,6 +2539,8 @@ pub const NativeWorker = struct {
         self.tel.thinking_chars = 0;
         self.tel.clearLiveThinkingLocked();
         self.tel.aborted = true;
+        self.tel.run_had_error = false;
+        self.tel.clearLastErrorLocked();
         self.tel.setActiveToolLocked(null);
         self.tel.stream_text_buf.clearRetainingCapacity();
         if (!has_queued) self.tel.setStateLocked(.idle);

@@ -975,16 +975,17 @@ pub const GEMM_NAX_KPAR_SOURCE: [:0]const u8 =
     \\  while (run_end < end && uint(eids[run_end]) == eid) run_end++;
     \\  const device uint *trellis_e = (const device uint *)(trellis + ((size_t)eid * (size_t)IT * (size_t)OT) * PACKED_HW);
     \\  const device uint *wp_base = trellis_e + (size_t)(output_base / TILE) * PACKED_W;
+    \\  const bool is_cont = (win > 0u && run0 == start && wnlive[win - 1u] > 0u && (wstarts[win - 1u] + wnlive[win - 1u]) == start && uint(eids[run0 - 1u]) == eid);
+    \\  const bool k8 = (max_win <= 16u) || (!is_cont && (run_end - run0) <= 16u);
     \\  uint base_r = run0;
     \\  while (base_r < run_end) {
     \\    const uint chunk = run_end - base_r;
-    \\    const bool k8 = (chunk <= 16u);
     \\    const uint P = k8 ? 8u : 4u;
     \\    const uint R = k8 ? 4u : 2u;
     \\    const uint tile = k8 ? 0u : (sg >> 2u);
     \\    const uint k = k8 ? sg : (sg & 3u);
     \\    const uint m_base = base_r + tile * 16u;
-    \\    const uint m_live = min(16u, run_end - m_base);
+    \\    const uint m_live = (m_base < run_end) ? min(16u, run_end - m_base) : 0u;
     \\    auto left = op.get_left_input_cooperative_tensor<half, half, float>();
     \\    auto right = op.get_right_input_cooperative_tensor<half, half, float>();
     \\    auto d = op.get_destination_cooperative_tensor<metal::remove_addrspace_t<decltype(left)>, metal::remove_addrspace_t<decltype(right)>, float>();
@@ -1060,7 +1061,7 @@ pub const GEMM_NAX_KPAR_SOURCE: [:0]const u8 =
     \\          d[4u * j] += v.x; d[4u * j + 1u] += v.y; d[4u * j + 2u] += v.z; d[4u * j + 3u] += v.w;
     \\        }
     \\      }
-    \\      nax_store(d, y, m_base, uint(ODIM), output_base, origin, m_live);
+    \\      if (m_live > 0u) nax_store(d, y, m_base, uint(ODIM), output_base, origin, m_live);
     \\    }
     \\    base_r += k8 ? chunk : 32u;
     \\    if (base_r < run_end || run_end < end) threadgroup_barrier(mem_flags::mem_threadgroup);

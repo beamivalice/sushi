@@ -1,3 +1,4 @@
+# CLI / AI agents: pass --label "bug" when creating this issue via gh issue create.
 name: Bug report
 description: Crash, wrong output, or API misbehavior
 labels: ["bug"]

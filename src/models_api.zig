@@ -1605,7 +1605,7 @@ fn mlxPropsSettings(lm: *LoadedModel) PropsSettings {
         .prefill_chunk = if (config.static_prefill_chunk != 0) config.static_prefill_chunk else @as(usize, bills_ledger.checkpointStrideBase(config)),
         .prefill_decode_share = scheduler_mod.prefillDecodeShare(),
         .mtp_loaded = request_admission.mtpCapable(lm),
-        .mtp_default_on = request_admission.defaultEnableMtpForStreaming(lm.mtp != null, config.isMoe(), bills_policy.forceMtpFor(config), request_admission.nativeMeasuredMoeHead(lm), model_mod.isServedArch(config.model_type), config.expert_streaming and !config.stream_mtp_head),
+        .mtp_default_on = (if (lm.mtp) |head| head.isLookupOnly() else false) or request_admission.defaultEnableMtpForStreaming(lm.mtp != null, config.isMoe(), bills_policy.forceMtpFor(config), request_admission.nativeMeasuredMoeHead(lm), model_mod.isServedArch(config.model_type), config.expert_streaming and !config.stream_mtp_head),
         .mtp_choice = bills_policy.mtpChoiceFor(config),
         .mtp_depth = lm.mtp_depth,
         .mtp_depth_source = if (mtp_depth_bounds.shared().active.explicit()) "--mtp-min-depth/--mtp-max-depth" else "default",
@@ -2540,6 +2540,13 @@ test "models_api: streamingRowPartWith emits memory_budget_gb and weight_budget_
     cfg.expert_memory_budget_tenths = 530;
     cfg.expert_weight_budget_tenths = 0;
     cfg.expert_ssd_budget_bytes = 42 << 30;
+    var chat_cfg = chat_mod.ChatConfig{
+        .chat_template = "",
+        .bos_token = null,
+        .eos_token = null,
+        .add_bos_token = false,
+        .allocator = t.allocator,
+    };
     var entry = model_registry_mod.LoadedModel{
         .allocator = t.allocator,
         .id = "qwen-mem-only",
@@ -2550,7 +2557,7 @@ test "models_api: streamingRowPartWith emits memory_budget_gb and weight_budget_
         .weights = null,
         .handle = null,
         .tokenizer = null,
-        .chat_config = null,
+        .chat_config = &chat_cfg,
         .vision_encoder = null,
         .drafter_path = "",
         .drafter_block_size = 0,

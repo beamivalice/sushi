@@ -266,6 +266,131 @@ pub fn parseToolCalls(a: std.mem.Allocator, text: []const u8) !?[]chat.ToolCall 
     return try calls.toOwnedSlice(a);
 }
 
+fn isEdgeTrimSpace(c: u8) bool {
+    return c == ' ' or c == '\n' or c == '\r' or c == '\t';
+}
+
+fn hasAddedToken(tok: *const @import("../text/tokenizer.zig").Tokenizer, ids: []const u32) bool {
+    for (ids) |id| if (tok.isAddedId(id)) return true;
+    return false;
+}
+
+fn tokenSliceEdgesClean(allocator: std.mem.Allocator, tok: *const @import("../text/tokenizer.zig").Tokenizer, ids: []const u32) bool {
+    if (ids.len == 0) return false;
+    const first = tok.decode(allocator, ids[0..1]) catch return false;
+    defer allocator.free(first);
+    if (first.len == 0 or isEdgeTrimSpace(first[0])) return false;
+    const last = if (ids.len == 1)
+        first
+    else
+        tok.decode(allocator, ids[ids.len - 1 ..]) catch return false;
+    defer if (ids.len > 1) allocator.free(last);
+    if (last.len == 0 or isEdgeTrimSpace(last[last.len - 1])) return false;
+    return true;
+}
+
+fn canonicalToolCallsSurvive(
+    allocator: std.mem.Allocator,
+    tok: *const @import("../text/tokenizer.zig").Tokenizer,
+    calls_toks: []const u32,
+    call_open_id: u32,
+    args_open_id: u32,
+) bool {
+    if (calls_toks.len == 0 or calls_toks[0] != call_open_id) return false;
+    var arena_state = std.heap.ArenaAllocator.init(allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const tojson = @import("../template/tojson.zig");
+    var meter: @import("../template/value.zig").Meter = .{ .max = 1_000_000 };
+    var rendered: std.ArrayList(u8) = .empty;
+    defer rendered.deinit(arena);
+
+    var i: usize = 0;
+    while (i < calls_toks.len) {
+        if (calls_toks[i] != call_open_id) return false;
+        i += 1;
+        const name_start = i;
+        while (i < calls_toks.len and !tok.isAddedId(calls_toks[i])) : (i += 1) {}
+        if (i == name_start or i >= calls_toks.len or calls_toks[i] != args_open_id) return false;
+        const name_text = tok.decode(allocator, calls_toks[name_start..i]) catch return false;
+        defer allocator.free(name_text);
+        if (!validAtom(name_text)) return false;
+
+        i += 1;
+        const args_start = i;
+        while (i < calls_toks.len and !tok.isAddedId(calls_toks[i])) : (i += 1) {}
+        if (i == args_start) return false;
+        if (i < calls_toks.len and calls_toks[i] != call_open_id) return false;
+
+        const args_text = tok.decode(allocator, calls_toks[args_start..i]) catch return false;
+        defer allocator.free(args_text);
+        if (args_text.len == 0 or args_text[0] != '{') return false;
+        const val = tpl.fromJson(arena, args_text, .input) catch return false;
+        if (val != .dict) return false;
+        rendered.clearRetainingCapacity();
+        tojson.dumps(&meter, &rendered, arena, val, .{ .ensure_ascii = false, .max_len = args_text.len + 64 }, 0) catch return false;
+        if (!std.mem.eql(u8, rendered.items, args_text)) return false;
+    }
+    return true;
+}
+
+/// Does Mistral 5's v15 template repeat `generated` token for token on the next turn?
+/// Handles optional trailing `</s>` (when a drafted EOS was accepted into `generated`),
+/// `[THINK]...[/THINK]` boundaries, content trimming edges, and `[TOOL_CALLS]...[ARGS]{...}` canonical JSON.
+pub fn replyEdgesSurvive(
+    allocator: std.mem.Allocator,
+    tok: *const @import("../text/tokenizer.zig").Tokenizer,
+    full_prompt: []const u32,
+    generated: []const u32,
+    stop: u32,
+    has_tools: bool,
+) bool {
+    if (generated.len == 0) return false;
+    const eos_id = tok.specialTokenId("</s>");
+    const has_trailing_stop = generated[generated.len - 1] == stop;
+    if (has_trailing_stop and (eos_id == null or stop != eos_id.?)) return false;
+    const reply = if (has_trailing_stop) generated[0 .. generated.len - 1] else generated;
+    if (reply.len == 0) return false;
+
+    const think_open_id = tok.specialTokenId(think_open);
+    const think_close_id = tok.specialTokenId(think_close);
+    const call_open_id = tok.specialTokenId(call_opener);
+    const args_open_id = tok.specialTokenId(args_opener);
+    const prompt_opened_think = think_open_id != null and full_prompt.len > 0 and full_prompt[full_prompt.len - 1] == think_open_id.?;
+
+    var after_think: []const u32 = reply;
+    const thought_start: ?usize = if (prompt_opened_think)
+        0
+    else if (think_open_id != null and reply[0] == think_open_id.?)
+        1
+    else
+        null;
+    if (thought_start) |start| {
+        const close_id = think_close_id orelse return false;
+        const close_idx = std.mem.indexOfScalarPos(u32, reply, start, close_id) orelse return false;
+        const thought = reply[start..close_idx];
+        if (thought.len == 0 or hasAddedToken(tok, thought)) return false;
+        if (!tokenSliceEdgesClean(allocator, tok, thought)) return false;
+        after_think = reply[close_idx + 1 ..];
+    }
+
+    if (after_think.len == 0) return true;
+    if (call_open_id) |cid| {
+        if (std.mem.indexOfScalar(u32, after_think, cid)) |call_idx| {
+            if (!has_tools) return false;
+            const prose = after_think[0..call_idx];
+            if (prose.len > 0) {
+                if (hasAddedToken(tok, prose)) return false;
+                if (!tokenSliceEdgesClean(allocator, tok, prose)) return false;
+            }
+            const args_id = args_open_id orelse return false;
+            return canonicalToolCallsSurvive(allocator, tok, after_think[call_idx..], cid, args_id);
+        }
+    }
+    if (hasAddedToken(tok, after_think)) return false;
+    return tokenSliceEdgesClean(allocator, tok, after_think);
+}
+
 test "Mistral v15 effort and prompt bytes" {
     const messages =
         \\[{"role":"system","content":"Be brief."},{"role":"user","content":"Hi"}]
@@ -644,4 +769,187 @@ test "think_tags: prompt tail helpers handle trailing [THINK] consistently" {
     try testing.expectEqual(@as(?[]const u8, null), think_tags.noThinkTailSuffix(prompt, true));
     // Bare `<think>` keeps `</think>`.
     try testing.expectEqualStrings("</think>", think_tags.contentChannelTail("<|im_start|>assistant\n<think>\n"));
+}
+
+test "mistral5 replyEdgesSurvive: validates [THINK], prose, [TOOL_CALLS]/[ARGS], and optional trailing </s>" {
+    const tokenizer_mod = @import("../text/tokenizer.zig");
+    const a = testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    var tok = try tokenizer_mod.byteTokenizerForTests(a, arena.allocator(), &.{
+        "<s>", "</s>", "<|alt_eos|>", "[INST]", "[/INST]", "[TOOL_RESULTS]", "[TOOL_CALLS]", "[ARGS]", "[CALL_ID]", "[THINK]", "[/THINK]",
+    });
+    defer tokenizer_mod.deinitTestTokenizer(&tok);
+    const bos_id = tok.specialTokenId("<s>").?;
+    const eos_id = tok.specialTokenId("</s>").?;
+    const alt_eos_id = tok.specialTokenId("<|alt_eos|>").?;
+    const inst_open_id = tok.specialTokenId("[INST]").?;
+    const inst_close_id = tok.specialTokenId("[/INST]").?;
+    const tool_results_id = tok.specialTokenId("[TOOL_RESULTS]").?;
+    const call_open_id = tok.specialTokenId("[TOOL_CALLS]").?;
+    const args_open_id = tok.specialTokenId("[ARGS]").?;
+    const call_id_tok = tok.specialTokenId("[CALL_ID]").?;
+    const think_open_id = tok.specialTokenId("[THINK]").?;
+    const think_close_id = tok.specialTokenId("[/THINK]").?;
+
+    const appendAscii = struct {
+        fn push(al: std.mem.Allocator, out: *std.ArrayList(u32), s: []const u8) !void {
+            for (s) |c| try out.append(al, c);
+        }
+    }.push;
+
+    const base_prompt = [_]u32{ 'H', 'i', inst_close_id };
+    const think_prompt = [_]u32{ 'H', 'i', inst_close_id, think_open_id };
+
+    // 1. Standard [THINK]reason[/THINK]answer (with and without accepted trailing </s>).
+    {
+        var ids: std.ArrayList(u32) = .empty;
+        defer ids.deinit(a);
+        try ids.append(a, think_open_id);
+        try appendAscii(a, &ids, "plan");
+        try ids.append(a, think_close_id);
+        try appendAscii(a, &ids, "answer.");
+        try testing.expect(replyEdgesSurvive(a, &tok, &base_prompt, ids.items, eos_id, false));
+        try ids.append(a, eos_id);
+        try testing.expect(replyEdgesSurvive(a, &tok, &base_prompt, ids.items, eos_id, false));
+    }
+
+    // 2. Thought-only [THINK]plan[/THINK], plain answer, and prompt-opened [THINK] continuation.
+    {
+        var thought_only: std.ArrayList(u32) = .empty;
+        defer thought_only.deinit(a);
+        try thought_only.append(a, think_open_id);
+        try appendAscii(a, &thought_only, "plan");
+        try thought_only.append(a, think_close_id);
+        try testing.expect(replyEdgesSurvive(a, &tok, &base_prompt, thought_only.items, eos_id, false));
+
+        var plain: std.ArrayList(u32) = .empty;
+        defer plain.deinit(a);
+        try appendAscii(a, &plain, "Hello!");
+        try testing.expect(replyEdgesSurvive(a, &tok, &base_prompt, plain.items, eos_id, false));
+
+        var opened: std.ArrayList(u32) = .empty;
+        defer opened.deinit(a);
+        try appendAscii(a, &opened, "plan");
+        try opened.append(a, think_close_id);
+        try appendAscii(a, &opened, "ok");
+        try testing.expect(replyEdgesSurvive(a, &tok, &think_prompt, opened.items, eos_id, false));
+        // Without prompt-opened [THINK], stray [/THINK] is rejected.
+        try testing.expect(!replyEdgesSurvive(a, &tok, &base_prompt, opened.items, eos_id, false));
+    }
+
+    // 3. Canonical [TOOL_CALLS]...[ARGS]{...} (with thought, preamble, parallel calls, and literal tag in JSON).
+    {
+        var calls: std.ArrayList(u32) = .empty;
+        defer calls.deinit(a);
+        try calls.append(a, think_open_id);
+        try appendAscii(a, &calls, "plan with [TOOL_CALLS] prose");
+        try calls.append(a, think_close_id);
+        try appendAscii(a, &calls, "Checking.");
+        try calls.append(a, call_open_id);
+        try appendAscii(a, &calls, "find");
+        try calls.append(a, args_open_id);
+        try appendAscii(a, &calls, "{\"s\": \"}[TOOL_CALLS]\"}");
+        try calls.append(a, call_open_id);
+        try appendAscii(a, &calls, "next");
+        try calls.append(a, args_open_id);
+        try appendAscii(a, &calls, "{\"n\": [1, 2]}");
+        try testing.expect(replyEdgesSurvive(a, &tok, &base_prompt, calls.items, eos_id, true));
+        // Leaked [TOOL_CALLS] with has_tools=false is stripped on delivery -> must reject.
+        try testing.expect(!replyEdgesSurvive(a, &tok, &base_prompt, calls.items, eos_id, false));
+        // Accepted trailing </s> still survives.
+        try calls.append(a, eos_id);
+        try testing.expect(replyEdgesSurvive(a, &tok, &base_prompt, calls.items, eos_id, true));
+    }
+
+    // 4. Rejections: empty, only </s>, non-</s> trailing stop, unclosed [THINK], empty [THINK][/THINK].
+    try testing.expect(!replyEdgesSurvive(a, &tok, &base_prompt, &.{}, eos_id, false));
+    try testing.expect(!replyEdgesSurvive(a, &tok, &base_prompt, &.{eos_id}, eos_id, false));
+    try testing.expect(!replyEdgesSurvive(a, &tok, &base_prompt, &.{ 'o', 'k', alt_eos_id }, alt_eos_id, false));
+    try testing.expect(!replyEdgesSurvive(a, &tok, &base_prompt, &.{ think_open_id, 'x' }, eos_id, false));
+    try testing.expect(!replyEdgesSurvive(a, &tok, &base_prompt, &.{ think_open_id, think_close_id, 'o', 'k' }, eos_id, false));
+
+    // 5. Rejections: whitespace edges on thought, answer, or preamble before [TOOL_CALLS].
+    try testing.expect(!replyEdgesSurvive(a, &tok, &base_prompt, &.{ think_open_id, ' ', 'x', think_close_id, 'o', 'k' }, eos_id, false));
+    try testing.expect(!replyEdgesSurvive(a, &tok, &base_prompt, &.{ think_open_id, '\n', 'x', think_close_id, 'o', 'k' }, eos_id, false));
+    try testing.expect(!replyEdgesSurvive(a, &tok, &base_prompt, &.{ think_open_id, 'x', ' ', think_close_id, 'o', 'k' }, eos_id, false));
+    try testing.expect(!replyEdgesSurvive(a, &tok, &base_prompt, &.{ think_open_id, 'x', '\n', think_close_id, 'o', 'k' }, eos_id, false));
+    try testing.expect(!replyEdgesSurvive(a, &tok, &base_prompt, &.{ think_open_id, 'x', think_close_id, '\n', 'o', 'k' }, eos_id, false));
+    try testing.expect(!replyEdgesSurvive(a, &tok, &base_prompt, &.{ think_open_id, 'x', think_close_id, 'o', 'k', '\n' }, eos_id, false));
+    try testing.expect(!replyEdgesSurvive(a, &tok, &base_prompt, &.{ ' ', 'o', 'k' }, eos_id, false));
+    try testing.expect(!replyEdgesSurvive(a, &tok, &base_prompt, &.{ 'o', 'k', ' ' }, eos_id, false));
+
+    // 6. Rejections: [CALL_ID], duplicate [ARGS], non-canonical JSON spacing, malformed JSON, preamble tail ws.
+    {
+        var bad_call_id: std.ArrayList(u32) = .empty;
+        defer bad_call_id.deinit(a);
+        try bad_call_id.append(a, call_open_id);
+        try appendAscii(a, &bad_call_id, "f");
+        try bad_call_id.append(a, call_id_tok);
+        try appendAscii(a, &bad_call_id, "c1");
+        try bad_call_id.append(a, args_open_id);
+        try appendAscii(a, &bad_call_id, "{}");
+        try testing.expect(!replyEdgesSurvive(a, &tok, &base_prompt, bad_call_id.items, eos_id, true));
+
+        var dup_args: std.ArrayList(u32) = .empty;
+        defer dup_args.deinit(a);
+        try dup_args.append(a, call_open_id);
+        try appendAscii(a, &dup_args, "f");
+        try dup_args.append(a, args_open_id);
+        try dup_args.append(a, args_open_id);
+        try appendAscii(a, &dup_args, "{}");
+        try testing.expect(!replyEdgesSurvive(a, &tok, &base_prompt, dup_args.items, eos_id, true));
+
+        var compact_json: std.ArrayList(u32) = .empty;
+        defer compact_json.deinit(a);
+        try compact_json.append(a, call_open_id);
+        try appendAscii(a, &compact_json, "f");
+        try compact_json.append(a, args_open_id);
+        try appendAscii(a, &compact_json, "{\"x\":1}");
+        try testing.expect(!replyEdgesSurvive(a, &tok, &base_prompt, compact_json.items, eos_id, true));
+
+        var bad_json: std.ArrayList(u32) = .empty;
+        defer bad_json.deinit(a);
+        try bad_json.append(a, call_open_id);
+        try appendAscii(a, &bad_json, "f");
+        try bad_json.append(a, args_open_id);
+        try appendAscii(a, &bad_json, "{bad");
+        try testing.expect(!replyEdgesSurvive(a, &tok, &base_prompt, bad_json.items, eos_id, true));
+
+        var ws_preamble: std.ArrayList(u32) = .empty;
+        defer ws_preamble.deinit(a);
+        try appendAscii(a, &ws_preamble, "ok\n");
+        try ws_preamble.append(a, call_open_id);
+        try appendAscii(a, &ws_preamble, "f");
+        try ws_preamble.append(a, args_open_id);
+        try appendAscii(a, &ws_preamble, "{}");
+        try testing.expect(!replyEdgesSurvive(a, &tok, &base_prompt, ws_preamble.items, eos_id, true));
+
+        // 7. Rejections: non-listed added tokens (<s>, [INST], [TOOL_RESULTS]) in thought, prose, or tool args.
+        try testing.expect(!replyEdgesSurvive(a, &tok, &base_prompt, &.{ think_open_id, 'a', inst_open_id, 'b', think_close_id, 'o', 'k' }, eos_id, false));
+        try testing.expect(!replyEdgesSurvive(a, &tok, &base_prompt, &.{ 'a', bos_id, 'b' }, eos_id, false));
+        try testing.expect(!replyEdgesSurvive(a, &tok, &base_prompt, &.{ 'a', tool_results_id, call_open_id, 'f', args_open_id, '{', '}' }, eos_id, true));
+        {
+            var added_in_args: std.ArrayList(u32) = .empty;
+            defer added_in_args.deinit(a);
+            try added_in_args.append(a, call_open_id);
+            try appendAscii(a, &added_in_args, "f");
+            try added_in_args.append(a, args_open_id);
+            try appendAscii(a, &added_in_args, "{\"s\": \"");
+            try added_in_args.append(a, inst_open_id);
+            try appendAscii(a, &added_in_args, "\"}");
+            try testing.expect(!replyEdgesSurvive(a, &tok, &base_prompt, added_in_args.items, eos_id, true));
+        }
+
+        // 8. Rejection: swapped delimiter (literal "[ARGS]" in name + real [ARGS] control token inside JSON string).
+        {
+            var swapped: std.ArrayList(u32) = .empty;
+            defer swapped.deinit(a);
+            try swapped.append(a, call_open_id);
+            try appendAscii(a, &swapped, "fn[ARGS]{\"s\": \"");
+            try swapped.append(a, args_open_id);
+            try appendAscii(a, &swapped, "\"}");
+            try testing.expect(!replyEdgesSurvive(a, &tok, &base_prompt, swapped.items, eos_id, true));
+        }
+    }
 }

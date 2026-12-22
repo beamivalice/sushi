@@ -21,7 +21,11 @@ const recipe_env = [_][*:0]const u8{
     "SUSHI_DSV41_HEAD_ROWS",
     "SUSHI_DSV41_STQ_ROUTER_SCALE",
     "SUSHI_DSV41_CAPTURE_LEAN",
+    "SUSHI_DSV41_ATTN_SMAT",
+    "SUSHI_DSV41_INDEX_SMAT",
     "SUSHI_LOOP_LIVE",
+    "SUSHI_LOOKUP_SPEC",
+    "SUSHI_LOOKUP_WIDTH",
 };
 
 /// What a DeepSeek load's pipeline manifest is keyed by: the pack geometry, quant/tile layout, residency, expert drop,
@@ -105,6 +109,10 @@ pub fn scopeKey(config: *const ModelConfig) [16]u8 {
         }) |f| d.addInt(f[0], f[1]);
     }
     for (recipe_env) |name| if (std.c.getenv(name)) |v| d.add(std.mem.span(name), std.mem.span(v));
+    if (c.lookupSpecOn(config.drafterOn())) {
+        d.addInt("lookup spec", 1);
+        d.addInt("lookup width", @import("../lookup_spec.zig").params().width_cap);
+    }
     if (config.loop.spec.isRequested() or config.loop.active) {
         const eff_depth: u32 = if (config.loop.active or config.loop.probed) config.loop.depth else (config.loop.spec.depth orelse 0);
         d.addInt("loop active", 1);

@@ -578,21 +578,37 @@ test "Flash-Next streamed: the ssd budget a fit refusal names passes the preflig
     defer config.deinit(a);
     model_load_settings.applyModelSettings(&config, .{});
     const gib: u64 = 1 << 30;
+    const mib: u64 = 1 << 20;
+    const plan_at = model_load_streaming.BudgetPlanner{ .io = t.io, .allocator = a, .config = &config, .model_dir = dir, .vision = false, .assistant = 0, .beside = 0, .mtp_on = false };
+    var floor_gb: u64 = 1;
+    while (floor_gb <= 32 and plan_at.planAt(floor_gb * gib) == null) floor_gb += 1;
+    const floor_at = plan_at.planAt(floor_gb * gib) orelse return error.TestUnexpectedResult;
+    const floor_need = plan_at.needAt(floor_gb * gib).?;
+    const floor_fit = streaming_budget.expertStreamingFitNeed(&floor_at.config, 0, floor_at.resident);
+    const floor_budget_need = floor_at.config.expert_ssd_budget_bytes +| streaming_budget.expertStreamingBesideBudgetBytes(&floor_at.config);
+    const floor_min = @max(floor_need, @max(floor_fit, floor_budget_need));
+
     const asked: u64 = 30 * gib;
     const plan = try model_load_streaming.planExpertStreamingWith(t.io, a, &config, dir, asked, false, 0);
     var planned = config;
     streaming_budget.applyStreamingPlan(&planned, plan, asked);
     const resident = plan.split.trunk +| plan.split.mtp +| plan.split.vision;
-    // A 32 GB Mac at iogpu.wired_limit_mb 28000 (floor 26976 MB under the 1 GiB margin), its free RAM below the floor.
-    for ([_]u64{ 6, 8 }) |free_gib| {
-        const readings = bills_machine.FitReadings{ .ceiling = .{ .declared = 28000 << 20, .working_set = 28000 << 20, .total_ram = 32 * gib, .margin = gib, .unplanned = gib }, .free = free_gib * gib };
+    // Resident plans clear `expert_ssd_budget_bytes` (#1244), so set the declared floor just below `asked`'s fit need
+    // (above `floor_gb`'s fit and preflight needs) and test free RAM below that floor so preflight still binds.
+    const asked_fit = streaming_budget.expertStreamingFitNeed(&planned, 0, resident);
+    try t.expect(asked_fit > floor_min + 4 * mib);
+    const declared = (((asked_fit - 2 * mib) + gib) / mib) * mib;
+    const floor_cap = declared - gib;
+    const free_lo = floor_need;
+    const free_hi = @min(floor_need + 256 * mib, floor_cap - mib);
+    for ([_]u64{ free_lo, free_hi }) |free_bytes| {
+        const readings = bills_machine.FitReadings{ .ceiling = .{ .declared = declared, .working_set = declared, .total_ram = 32 * gib, .margin = gib, .unplanned = gib }, .free = free_bytes };
         _ = streaming_budget.expertCacheRefusal(&planned, resident, readings) orelse return error.TestExpectedRefusal;
-        const plan_at = model_load_streaming.BudgetPlanner{ .io = t.io, .allocator = a, .config = &config, .model_dir = dir, .vision = false, .assistant = 0, .beside = 0, .mtp_on = false };
         const fits = streaming_budget.streamedBudgetThatFits(asked, 0, model_load_streaming.LoadPlanner{ .plan = plan_at, .readings = readings });
-        try t.expect(fits > 0);
+        try t.expect(fits >= floor_gb);
         const need = plan_at.needAt(fits << 30).?;
         const avail = readings.preflightAvailable().bytes.?;
-        errdefer std.debug.print("free {d} GiB: the fit refusal names --ssd-budget-gb {d}, whose preflight needs {d} MB of {d} MB\n", .{ free_gib, fits, need >> 20, avail >> 20 });
+        errdefer std.debug.print("free {d} MB: the fit refusal names --ssd-budget-gb {d}, whose preflight needs {d} MB of {d} MB\n", .{ free_bytes >> 20, fits, need >> 20, avail >> 20 });
         try t.expect(need <= avail);
     }
 }
@@ -673,7 +689,8 @@ test "Flash-Next streamed: the 32 GB recipe's verdicts at --ssd-budget-gb 17 and
             for ([_]u64{ 17, 18 }) |budget| got.add(planner.needAt(budget * gib).? == 0);
             got.add(streaming_budget.streamedBudgetThatFits(512 * gib, 0, planner));
         }
-        try fixtures.pinEq("the 32 GB recipe", &.{ fp16_bill, fp16_bill, 1, 1, 26, 1, 1, 26, 0, 0, 4 }, got.slice());
+        // Resident plans clear `expert_ssd_budget_bytes` (#1244), so when free RAM covers `fp16_bill` any cap < 512 GiB fits (`511`).
+        try fixtures.pinEq("the 32 GB recipe", &.{ fp16_bill, fp16_bill, 1, 1, 511, 1, 1, 511, 0, 0, 4 }, got.slice());
     }
     // On NAX, opting out of routed MoE INT8 or disabling INT8 restores the FP16 bill.
     {

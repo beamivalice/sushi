@@ -529,6 +529,7 @@ test "list on 16 GB, 24 GB and 32 GB Macs: recommends one pack per family indepe
         var recommended: usize = 0;
         var qwen38_2bpw = false;
         var qwen4_4bpw = false;
+        var nano_2bpw = false;
         while (lines.next()) |line| {
             if (std.mem.indexOf(u8, line, "<- recommended") == null) continue;
             recommended += 1;
@@ -538,10 +539,15 @@ test "list on 16 GB, 24 GB and 32 GB Macs: recommends one pack per family indepe
             } else if (std.mem.startsWith(u8, line, "qwen4-35b-a3b:4bpw")) {
                 qwen4_4bpw = true;
                 try testing.expect(std.mem.indexOf(u8, line, "fits") != null);
+            } else if (std.mem.startsWith(u8, line, "nemochonk-nano:2bpw")) {
+                nano_2bpw = true;
+                try testing.expect(std.mem.indexOf(u8, line, "fits") != null);
             }
         }
+        const has_nano = @hasField(@import("arch/registry.zig").Tag, "mistral5");
         try testing.expect(qwen38_2bpw and qwen4_4bpw);
-        try testing.expectEqual(@as(usize, 2), recommended);
+        try testing.expectEqual(has_nano, nano_2bpw);
+        try testing.expectEqual(@as(usize, if (has_nano) 3 else 2), recommended);
     }
 }
 
@@ -1418,7 +1424,18 @@ test "list: a downloaded pack with a newer published revision gets an update lin
     var w = std.Io.Writer.fixed(&buf);
     try writeCatalog(&w, 96, rows[0..list.len]);
     const out = w.buffered();
-    try testing.expect(std.mem.endsWith(u8, out, "  update available: 2.0 (you have 1.0) — sushi pull example-pack\n"));
+    var name_buf: [64]u8 = undefined;
+    const last = aliases[aliases.len - 1];
+    const last_prefix = try std.fmt.bufPrint(&name_buf, "{s}:{s} ", .{ last.name, last.tag });
+    var lines = std.mem.splitScalar(u8, out, '\n');
+    var saw_row = false;
+    while (lines.next()) |line| {
+        if (!std.mem.startsWith(u8, line, last_prefix)) continue;
+        saw_row = true;
+        try testing.expectEqualStrings("  update available: 2.0 (you have 1.0) — sushi pull example-pack", lines.next().?);
+        break;
+    }
+    try testing.expect(saw_row);
     try testing.expectEqual(std.mem.indexOf(u8, out, "update available"), std.mem.lastIndexOf(u8, out, "update available"));
 }
 

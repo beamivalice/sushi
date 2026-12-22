@@ -176,9 +176,45 @@ fn modelBwSpec(lm: anytype) metrics_mod.ModelBwSpec {
     };
 }
 
+/// Record active weight bytes for one completed decode forward pass (serial or joined batch) of `rows` effective
+/// tokens on `lm`. Dense weights are counted once per forward; MoE experts scale via `expectedDistinctExperts(rows)`.
+pub fn noteForwardWeightBytes(sch: *Scheduler, lm: anytype, rows: u64) void {
+    if (sch.metrics == null or rows == 0) return;
+    const r: u32 = @intCast(@min(rows, std.math.maxInt(u32)));
+    sch.tick_step_weight_bytes +|= metrics_mod.estimateStepWeightBytes(modelBwSpec(lm), r);
+}
+
+/// Fallback per-tick weight-byte estimator when no forward site called `noteForwardWeightBytes` (e.g. unit harnesses).
+/// Attributes speculative tokens past the serial slots to the joined batch rather than capping joined rows to slot count.
+pub fn estimateFallbackTickWeightBytes(specs: []const metrics_mod.ModelBwSpec, joined_raw: u32, emitted: u64) u64 {
+    if (specs.len == 0 or emitted == 0) return 0;
+    const joined: usize = @min(@as(usize, @intCast(joined_raw)), specs.len);
+    var weight_bytes: u64 = 0;
+    if (specs.len == 1) {
+        const rows: u32 = @intCast(@min(emitted, std.math.maxInt(u32)));
+        weight_bytes = metrics_mod.estimateStepWeightBytes(specs[0], rows);
+    } else if (joined >= 2) {
+        const serial: u64 = @intCast(specs.len - joined);
+        const joined_rows: u32 = @intCast(@max(@as(u64, joined), @min(emitted -| serial, std.math.maxInt(u32))));
+        weight_bytes +|= metrics_mod.estimateStepWeightBytes(specs[0], joined_rows);
+        for (specs[joined..]) |sp| {
+            weight_bytes +|= metrics_mod.estimateStepWeightBytes(sp, 1);
+        }
+    } else {
+        const per_slot_rows: u32 = @intCast(@max(@as(u64, 1), @min(emitted / specs.len, std.math.maxInt(u32))));
+        for (specs) |sp| {
+            weight_bytes +|= metrics_mod.estimateStepWeightBytes(sp, per_slot_rows);
+        }
+    }
+    return weight_bytes;
+}
+
 pub fn runDecodeTick(sch: *Scheduler, active: []*Slot) !void {
     if (active.len == 0) return;
     sch.beginTickJoined();
+    // Reset only at the outer decode-step boundary so reentrant hosted narrow ticks (`runHostedNarrowTick` ->
+    // `beginTickJoined`) preserve weight bytes already accumulated across the same `step_sw` wall window.
+    sch.tick_step_weight_bytes = 0;
     defer sch.publishTickJoined();
     defer for (active) |s| s.clearEpochMoved();
 
@@ -201,24 +237,10 @@ pub fn runDecodeTick(sch: *Scheduler, active: []*Slot) !void {
         const emitted = mm.generation_tokens_live.load() -| live_before;
         if (emitted > 0 and cap_n > 0) {
             const step_ns = step_sw.read();
-            const joined: usize = @min(@as(usize, @intCast(sch.tick_joined_rows)), cap_n);
-            var weight_bytes: u64 = 0;
-            if (cap_n == 1) {
-                // One forward pass (plain or speculative verify round): dense weights counted ONCE, never * emitted.
-                const rows: u32 = @intCast(@min(emitted, std.math.maxInt(u32)));
-                weight_bytes = metrics_mod.estimateStepWeightBytes(spec_buf[0], rows);
-            } else if (joined >= 2) {
-                // Joined batch reads model weights ONCE for `joined` slots; remaining serial slots read once each.
-                weight_bytes +|= metrics_mod.estimateStepWeightBytes(spec_buf[0], @intCast(joined));
-                for (spec_buf[joined..cap_n]) |sp| {
-                    weight_bytes +|= metrics_mod.estimateStepWeightBytes(sp, 1);
-                }
-            } else {
-                const per_slot_rows: u32 = @intCast(@max(@as(u64, 1), @min(emitted / cap_n, std.math.maxInt(u32))));
-                for (spec_buf[0..cap_n]) |sp| {
-                    weight_bytes +|= metrics_mod.estimateStepWeightBytes(sp, per_slot_rows);
-                }
-            }
+            const weight_bytes: u64 = if (sch.tick_step_weight_bytes > 0)
+                sch.tick_step_weight_bytes
+            else
+                estimateFallbackTickWeightBytes(spec_buf[0..cap_n], sch.tick_joined_rows, emitted);
             mm.recordDecodeStep(weight_bytes, kv_bytes_before, step_ns);
         }
     }
@@ -481,6 +503,11 @@ pub fn checkDispatchStop(sch: *Scheduler, slot: *Slot, gen: *Generator) !bool {
 /// attributed to the slot whose forward raised it instead of the next request's prefill.
 /// The repetition-loop and thinking-budget guard every decode tick runs first. True = the slot is finished or spent.
 pub fn loopGuardTick(sch: *Scheduler, slot: *Slot, gen: *Generator) !bool {
+    const tok0: u32 = slot.completion_tokens;
+    defer {
+        const delta: u64 = slot.completion_tokens -| tok0;
+        if (delta > 0) noteForwardWeightBytes(sch, slot.model, delta);
+    }
     var target = slot.sinkTarget();
     switch (try token_sink.runLoopGuards(&target, gen, sch.in_hosted_tick, sch.services.thinking, sch.services.spec)) {
         .proceed => return false,
@@ -529,6 +556,11 @@ fn runSingleDecodeTickInner(sch: *Scheduler, slot: *Slot, guards: Guards) !void 
     };
 
     if (guards == .run and try loopGuardTick(sch, slot, gen)) return;
+    const tok0: u32 = slot.completion_tokens;
+    defer {
+        const delta: u64 = slot.completion_tokens -| tok0;
+        if (delta > 0) noteForwardWeightBytes(sch, slot.model, delta);
+    }
     if (Planner.enabled() and slot.plannerForcePlain()) {
         gen.mtp_hidden_stale = true;
     }
@@ -763,9 +795,28 @@ pub fn runBatchedDecodeTickInner(sch: *Scheduler, active: []*Slot) !?*Slot {
     };
     const arm = arm_ready orelse return error.NoBatchedKernel;
     for (batch) |s| s.setFusedSample(null);
+    // Snapshot slots & token counts before `batchedForward`: grouped speculative arches (DSpark / Mistral 5 MTP)
+    // publish verified tokens inside `batchedForward` and shrink `batch` to remaining plain slots.
+    var pre_slots: [sched_policy.MAX_BATCH_GROUP]*Slot = undefined;
+    var tok0: [sched_policy.MAX_BATCH_GROUP]u32 = undefined;
+    const pre_n: usize = @min(batch.len, pre_slots.len);
+    for (batch[0..pre_n], 0..) |s, i| {
+        pre_slots[i] = s;
+        tok0[i] = s.completion_tokens;
+    }
+    const batch_model = batch[0].model;
+    var forward_ran = false;
+    defer if (forward_ran) {
+        var delta: u64 = 0;
+        for (pre_slots[0..pre_n], 0..) |s, i| delta +|= s.completion_tokens -| tok0[i];
+        // Scale by effective accepted tokens (floored at `pre_n`), matching `runSingleDecodeTickInner` so
+        // Zipfian MoE estimates stay consistent across c=1 and c>=2 without crediting rejected drafts.
+        noteForwardWeightBytes(sch, batch_model, @max(delta, @as(u64, pre_n)));
+    };
     sch.noteJoinedForward(batch.len);
     var tick_watch = io_util.Stopwatch.init(active[0].io);
     const logits_arr = try sched.batchedForward(sch, allocator, xfm_ptr, &batch, next_tokens, ctxs, rope_offsets, arm, if (want_hidden) &hidden_rows else null);
+    forward_ran = true;
     defer {
         for (logits_arr) |a| _ = mlx.mlx_array_free(a);
         allocator.free(logits_arr);
@@ -845,7 +896,7 @@ pub fn runBatchedDecodeTickInner(sch: *Scheduler, active: []*Slot) !?*Slot {
         };
         gen.advanceStep(1);
         // The tick forwarded `emit` and nothing past it: the trunk stands right behind the committed tokens.
-        if (gen.end_point_armed) gen.trunk_stands_at = gen.ctx.moe_seq_offset.*;
+        if (gen.end_point_armed) gen.trunk_stands_at = if (arm.moe_positions) gen.ctx.moe_seq_offset.* else gen.ctx.cache.step;
         var target = slot.sinkTarget();
         if (applyEmitOutcome(sch, slot, token_sink.emitBatchedRow(&target, gen, emit, sampled))) continue;
     }

@@ -584,6 +584,7 @@ pub const ExternalWorkerRegistry = struct {
 
         // A late heartbeat revives a TTL-expired (but not aborted/unregistered) worker,
         // unless it reports exited or a replacement live worker has taken its name.
+        var revived_from_ttl = false;
         if (w.state == .exited and w.exit_reason == .ttl) {
             if (req_state == .exited) {
                 w.exit_reason = .unregistered;
@@ -592,6 +593,7 @@ pub const ExternalWorkerRegistry = struct {
                 w.exit_reason = .none;
                 w.state = .running;
                 w.active_started_ms = now_ms;
+                revived_from_ttl = true;
             }
         }
         w.last_heartbeat_ms = now_ms;
@@ -683,8 +685,13 @@ pub const ExternalWorkerRegistry = struct {
                 w.transitionTo(.exited, now_ms);
                 if (w.exit_reason == .none) w.exit_reason = .unregistered;
             } else if (w.state != .exited) {
+                if (!input.has_last_error and (st == .idle or (st == .running and (revived_from_ttl or w.state != .running)))) {
+                    replaceOpt(a, &w.last_error, null, 0);
+                }
                 w.transitionTo(st, now_ms);
             }
+        } else if (revived_from_ttl and !input.has_last_error) {
+            replaceOpt(a, &w.last_error, null, 0);
         }
 
         // Serialize queued commands (FIFO) into the heartbeat response body first,
@@ -786,7 +793,10 @@ pub const ExternalWorkerRegistry = struct {
         try w.commands.append(a, cmd);
         cmd.text = null; // now owned by the queue; errdefer must not free it
         if (kind == .pause) w.transitionTo(.paused, now_ms);
-        if (kind == .resume_cmd) w.transitionTo(.running, now_ms);
+        if (kind == .resume_cmd) {
+            replaceOpt(a, &w.last_error, null, 0);
+            w.transitionTo(.running, now_ms);
+        }
         if (kind == .abort) {
             w.aborted = true;
             w.transitionTo(.exited, now_ms);
@@ -863,6 +873,7 @@ pub const ExternalWorkerRegistry = struct {
         w.max_turns = next_budget;
         var resumed = false;
         if (resume_if_idle and w.state == .idle) {
+            replaceOpt(a, &w.last_error, null, 0);
             w.transitionTo(.running, now_ms);
             resumed = true;
         }
@@ -1595,4 +1606,221 @@ test "external_workers: capacity eviction prefers exited over error and still ev
 
     // With all slots running, capacity rejects with TooManyWorkers.
     try expectError(error.TooManyWorkers, reg.register(.{ .name = "over-3", .ttl_ms = 0 }));
+}
+
+test "external_workers: recovery to running or idle clears stale last_error while error/exited preserves it" {
+    const a = std.testing.allocator;
+    var reg = ExternalWorkerRegistry.init(a, std.testing.io);
+    defer reg.deinit();
+
+    const r1 = try reg.register(.{ .name = "ext-rec", .ttl_ms = 0 });
+    defer a.free(r1);
+    const hb_err = try reg.heartbeat("ext-1", .{
+        .state = "error",
+        .last_error = "tool call cut before completion: read_file",
+        .has_last_error = true,
+    });
+    defer a.free(hb_err);
+
+    // Keepalive without state/last_error preserves the unrecovered error.
+    const hb_keep = try reg.heartbeat("ext-1", .{});
+    defer a.free(hb_keep);
+    const j_err = try reg.workersJson();
+    defer a.free(j_err);
+    try expectContains(j_err, "\"state\":\"error\"");
+    try expectContains(j_err, "\"last_error\":\"tool call cut before completion: read_file\"");
+
+    // Transitioning back to running clears stale last_error even when last_error is omitted.
+    const hb_run = try reg.heartbeat("ext-1", .{ .state = "running" });
+    defer a.free(hb_run);
+    const j_run = try reg.workersJson();
+    defer a.free(j_run);
+    try expectContains(j_run, "\"state\":\"running\"");
+    try std.testing.expect(std.mem.indexOf(u8, j_run, "\"last_error\"") == null);
+
+    // Explicit last_error while running survives a same-state running keepalive, then clears on idle.
+    const hb_warn = try reg.heartbeat("ext-1", .{
+        .state = "running",
+        .last_error = "transient retry",
+        .has_last_error = true,
+    });
+    defer a.free(hb_warn);
+    const hb_run2 = try reg.heartbeat("ext-1", .{ .state = "running" });
+    defer a.free(hb_run2);
+    const j_warn = try reg.workersJson();
+    defer a.free(j_warn);
+    try expectContains(j_warn, "\"last_error\":\"transient retry\"");
+
+    const hb_idle = try reg.heartbeat("ext-1", .{ .state = "idle" });
+    defer a.free(hb_idle);
+    const j_idle = try reg.workersJson();
+    defer a.free(j_idle);
+    try expectContains(j_idle, "\"state\":\"idle\"");
+    try std.testing.expect(std.mem.indexOf(u8, j_idle, "\"last_error\"") == null);
+
+    // Direct error -> idle recovery also clears stale last_error.
+    const hb_err2 = try reg.heartbeat("ext-1", .{
+        .state = "error",
+        .last_error = "tool call cut before completion: read_file",
+        .has_last_error = true,
+    });
+    defer a.free(hb_err2);
+    const hb_idle2 = try reg.heartbeat("ext-1", .{ .state = "idle" });
+    defer a.free(hb_idle2);
+    const j_idle2 = try reg.workersJson();
+    defer a.free(j_idle2);
+    try expectContains(j_idle2, "\"state\":\"idle\"");
+    try std.testing.expect(std.mem.indexOf(u8, j_idle2, "\"last_error\"") == null);
+
+    // Unrecovered error -> exited still preserves last_error.
+    const hb_err3 = try reg.heartbeat("ext-1", .{
+        .state = "error",
+        .last_error = "unrecovered failure",
+        .has_last_error = true,
+    });
+    defer a.free(hb_err3);
+    const hb_exit = try reg.heartbeat("ext-1", .{ .state = "exited", .exit_code = 1 });
+    defer a.free(hb_exit);
+    const j_exit = try reg.workersJson();
+    defer a.free(j_exit);
+    try expectContains(j_exit, "\"state\":\"exited\"");
+    try expectContains(j_exit, "\"last_error\":\"unrecovered failure\"");
+}
+
+test "external_workers: queueCommand resume and updateTurnBudget resume clear stale last_error" {
+    const a = std.testing.allocator;
+    var reg = ExternalWorkerRegistry.init(a, std.testing.io);
+    defer reg.deinit();
+
+    // 1. error -> pause -> resume -> heartbeat("running") must clear last_error immediately and keep it cleared.
+    const r1 = try reg.register(.{ .name = "ext-pause-res", .ttl_ms = 0 });
+    defer a.free(r1);
+    const hb_err = try reg.heartbeat("ext-1", .{
+        .state = "error",
+        .last_error = "tool call cut before completion: read_file",
+        .has_last_error = true,
+    });
+    defer a.free(hb_err);
+    const q_pause = try reg.queueCommand("ext-1", .pause, null);
+    defer a.free(q_pause);
+    const q_res = try reg.queueCommand("ext-1", .resume_cmd, null);
+    defer a.free(q_res);
+    const j_res = try reg.workersJson();
+    defer a.free(j_res);
+    try expectContains(j_res, "\"state\":\"running\"");
+    try std.testing.expect(std.mem.indexOf(u8, j_res, "\"last_error\"") == null);
+
+    const hb_run = try reg.heartbeat("ext-1", .{ .state = "running" });
+    defer a.free(hb_run);
+    const j_run = try reg.workersJson();
+    defer a.free(j_run);
+    try expectContains(j_run, "\"state\":\"running\"");
+    try std.testing.expect(std.mem.indexOf(u8, j_run, "\"last_error\"") == null);
+
+    // 2. idle (with explicit last_error) -> updateTurnBudget(resume_if_idle=true) -> heartbeat("running") clears last_error.
+    const hb_idle_err = try reg.heartbeat("ext-1", .{
+        .state = "idle",
+        .last_error = "stale idle err",
+        .has_last_error = true,
+    });
+    defer a.free(hb_idle_err);
+    const j_before = try reg.workersJson();
+    defer a.free(j_before);
+    try expectContains(j_before, "\"last_error\":\"stale idle err\"");
+
+    const tb = try reg.updateTurnBudget("ext-1", 16, null, true);
+    defer a.free(tb);
+    try expectContains(tb, "\"resumed\":true");
+    const j_tb = try reg.workersJson();
+    defer a.free(j_tb);
+    try expectContains(j_tb, "\"state\":\"running\"");
+    try std.testing.expect(std.mem.indexOf(u8, j_tb, "\"last_error\"") == null);
+
+    const hb_run2 = try reg.heartbeat("ext-1", .{ .state = "running" });
+    defer a.free(hb_run2);
+    const j_run2 = try reg.workersJson();
+    defer a.free(j_run2);
+    try expectContains(j_run2, "\"state\":\"running\"");
+    try std.testing.expect(std.mem.indexOf(u8, j_run2, "\"last_error\"") == null);
+}
+
+test "external_workers: TTL revival via running or bare keepalive clears stale last_error while error/paused preserves it" {
+    const a = std.testing.allocator;
+    var reg = ExternalWorkerRegistry.init(a, std.testing.io);
+    defer reg.deinit();
+
+    // Helper setup: worker 1 expires from error and revives with heartbeat("running").
+    const r1 = try reg.register(.{ .name = "ext-ttl-run", .ttl_ms = 1_000 });
+    defer a.free(r1);
+    const hb_err1 = try reg.heartbeat("ext-1", .{
+        .state = "error",
+        .last_error = "tool call cut before completion: read_file",
+        .has_last_error = true,
+    });
+    defer a.free(hb_err1);
+    {
+        reg.mu.lockUncancelable(reg.io);
+        reg.workers.items[0].last_heartbeat_ms = reg.nowMs() - 5_000;
+        reg.mu.unlock(reg.io);
+    }
+    const j_exp1 = try reg.workersJson();
+    defer a.free(j_exp1);
+    try expectContains(j_exp1, "\"state\":\"exited\"");
+    try expectContains(j_exp1, "\"last_error\":\"tool call cut before completion: read_file\"");
+
+    const hb_rev_run = try reg.heartbeat("ext-1", .{ .state = "running" });
+    defer a.free(hb_rev_run);
+    const j_rev1 = try reg.workersJson();
+    defer a.free(j_rev1);
+    try expectContains(j_rev1, "\"state\":\"running\"");
+    try std.testing.expect(std.mem.indexOf(u8, j_rev1, "\"last_error\"") == null);
+
+    // Worker 2 expires from error and revives with a bare keepalive {}.
+    const r2 = try reg.register(.{ .name = "ext-ttl-keep", .ttl_ms = 1_000 });
+    defer a.free(r2);
+    const hb_err2 = try reg.heartbeat("ext-2", .{
+        .state = "error",
+        .last_error = "cut error before ttl",
+        .has_last_error = true,
+    });
+    defer a.free(hb_err2);
+    {
+        reg.mu.lockUncancelable(reg.io);
+        reg.workers.items[1].last_heartbeat_ms = reg.nowMs() - 5_000;
+        reg.mu.unlock(reg.io);
+    }
+    const j_exp2 = try reg.workersJson();
+    defer a.free(j_exp2);
+    try expectContains(j_exp2, "\"last_error\":\"cut error before ttl\"");
+
+    const hb_rev_keep = try reg.heartbeat("ext-2", .{});
+    defer a.free(hb_rev_keep);
+    const j_rev2 = try reg.workersJson();
+    defer a.free(j_rev2);
+    try std.testing.expect(std.mem.indexOf(u8, j_rev2, "\"last_error\"") == null);
+
+    // Worker 3 expires from error and revives explicitly into error -> preserves last_error.
+    const r3 = try reg.register(.{ .name = "ext-ttl-err", .ttl_ms = 1_000 });
+    defer a.free(r3);
+    const hb_err3 = try reg.heartbeat("ext-3", .{
+        .state = "error",
+        .last_error = "persistent crash",
+        .has_last_error = true,
+    });
+    defer a.free(hb_err3);
+    {
+        reg.mu.lockUncancelable(reg.io);
+        reg.workers.items[2].last_heartbeat_ms = reg.nowMs() - 5_000;
+        reg.mu.unlock(reg.io);
+    }
+    const j_exp3 = try reg.workersJson();
+    defer a.free(j_exp3);
+    try expectContains(j_exp3, "\"last_error\":\"persistent crash\"");
+
+    const hb_rev_err = try reg.heartbeat("ext-3", .{ .state = "error" });
+    defer a.free(hb_rev_err);
+    const j_rev3 = try reg.workersJson();
+    defer a.free(j_rev3);
+    try expectContains(j_rev3, "\"state\":\"error\"");
+    try expectContains(j_rev3, "\"last_error\":\"persistent crash\"");
 }

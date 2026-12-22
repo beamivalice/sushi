@@ -1329,10 +1329,13 @@ test "parseConfigFromJson: a wrong-typed or out-of-range field is a named error,
             fx.goodJson(",\"rope_theta\":\"10000\""),
             fx.goodJson(",\"rope_theta\":[10000.0]"),
             fx.goodJson(",\"rope_parameters\":{\"rope_type\":\"yarn\",\"original_max_position_embeddings\":-1}"),
-            fx.goodJson(",\"rope_parameters\":{\"rope_type\":\"yarn\",\"original_max_position_embeddings\":262144,\"factor\":\"4\"}"),
         }) |doc| {
             try expectError(error.InvalidConfigField, parseConfigFromJson(t.allocator, doc));
         }
+        try expectError(
+            error.InvalidRopeScalingFactor,
+            parseConfigFromJson(t.allocator, fx.goodJson(",\"rope_parameters\":{\"rope_type\":\"yarn\",\"original_max_position_embeddings\":262144,\"factor\":\"4\"}")),
+        );
     }
     if (comptime @hasField(registry.Tag, "step5")) {
         // Step-5 admits array `rope_theta`, never string/bool/object.

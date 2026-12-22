@@ -6,6 +6,7 @@ pub const mlx = @import("mlx.zig");
 pub const timeline = @import("timeline_trace.zig");
 pub const log = @import("log.zig");
 pub const io_util = @import("io_util.zig");
+pub const engine_backend = @import("engine_backend.zig");
 pub const engram_backend = @import("engram_backend.zig");
 pub const media_backend = @import("media_backend.zig");
 pub const has_mistral5 = true;

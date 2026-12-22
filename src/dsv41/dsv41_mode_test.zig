@@ -593,7 +593,7 @@ test "mixed joined ablation projects only the selected row and preserves comb tr
     var too_many: [@import("dsv41_store.zig").max_joined_slots + 1]proj.Span = @splat(.{ .active = null, .rows = 0 });
     proj.shared().spans = &too_many;
     try expectError(error.Dsv41ProjectionShape, proj.write(&sc, emb, null));
-    proj.spans = saved;
+    proj.shared().spans = saved;
 
     // Fused dsv41_abl_proj kernel parity at release D=5120 (vec4 cached path) across f32/bf16/f16 with one dispatch.
     const core = @import("../tensor/core.zig");
@@ -632,9 +632,9 @@ test "mixed joined ablation projects only the selected row and preserves comb tr
         try core.sync();
         core.resetKernelProfile();
         defer core.resetKernelProfile();
-        proj.spans = &.{ .{ .active = act5120, .rows = 2 }, .{ .active = act5120, .rows = 2 } };
+        proj.shared().spans = &.{ .{ .active = act5120, .rows = 2 }, .{ .active = act5120, .rows = 2 } };
         const abl_out = try proj.write(&sc, x_dt, null);
-        proj.spans = saved;
+        proj.shared().spans = saved;
         const got = try scopes.hostF32(try sc.astype(abl_out, .float32));
         try core.sync();
         var dispatches: u64 = 0;
@@ -665,9 +665,9 @@ test "mixed joined ablation projects only the selected row and preserves comb tr
         defer std.testing.allocator.free(want_pair);
         abl.projectRows(want_pair[0 .. 2 * D], D, pair.a.direction, pair.a.strength);
         abl.projectRows(want_pair[2 * D ..], D, pair.b.direction, pair.b.strength);
-        proj.spans = &.{ .{ .active = pair.a, .rows = 2 }, .{ .active = pair.b, .rows = 2 } };
+        proj.shared().spans = &.{ .{ .active = pair.a, .rows = 2 }, .{ .active = pair.b, .rows = 2 } };
         const got_pair = try scopes.hostF32(try proj.write(&sc, x_f32_5120, null));
-        proj.spans = saved;
+        proj.shared().spans = saved;
         for (want_pair, got_pair) |wv, gv| try std.testing.expectApproxEqAbs(wv, gv, 1e-4);
     }
 
@@ -1051,7 +1051,6 @@ test "ablation RideSplit with allow_expand=false preserves TP1 decode, joined, a
         .act = .bfloat16,
         .qat_on = false,
         .fused = true,
-        .on_engine = true,
         .attn_f16 = false,
         .attn_nax = true,
         .index_nax = false,

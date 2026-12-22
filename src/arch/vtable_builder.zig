@@ -682,6 +682,7 @@ fn buildDrafter(comptime tag: meta.Tag, comptime Mod: type) vtable.DrafterVTable
         .uses_drafter_rounds = st.uses_drafter_rounds,
         .batches_head_rows = st.batches_head_rows,
         .head_of = if (has_head) st.head_of else null,
+        .lookup_only = if (has_head) st.lookup_only else null,
         .module_owned = if (has_head) st.module_owned else null,
         .destroy_head = if (has_head) st.destroy_head else null,
         .make_cache = if (has_head and has_cache and st.make_cache != null) &struct {
@@ -962,6 +963,8 @@ fn buildSched(comptime Mod: type, comptime host_only: bool) vtable.SchedVTable {
         .write_through = if (@hasDecl(S, "writeThrough")) &S.writeThrough else null,
         .thought_grid = if (@hasDecl(S, "thoughtGrid")) &S.thoughtGrid else null,
         .arm_thought_point = if (@hasDecl(S, "armThoughtPoint")) &S.armThoughtPoint else null,
+        .arm_decode_end_point = if (@hasDecl(S, "armDecodeEndPoint")) &S.armDecodeEndPoint else null,
+        .take_decode_end_point = if (@hasDecl(S, "takeDecodeEndPoint")) &S.takeDecodeEndPoint else null,
         .after_spec_block = if (@hasDecl(S, "afterSpecBlock")) &S.afterSpecBlock else null,
         .end_request = if (@hasDecl(S, "endRequest")) &S.endRequest else null,
         .reset_for_retry = if (@hasDecl(S, "resetForRetry")) &S.resetForRetry else null,

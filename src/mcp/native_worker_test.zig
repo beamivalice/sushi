@@ -2240,10 +2240,12 @@ test "mcp_native_worker: deliverBoardMessageWithSeqFiltered enforces StateFilter
     tel.state = .@"error";
     tel.run_had_error = true;
     tel.aborted = true;
+    tel.setLastErrorLocked("tool call cut before completion: read_file");
     try std.testing.expectEqual(NativeWorker.DeliverOutcome.skipped, try nw.deliverBoardMessageWithSeqFiltered(3, 0, "ping", .auto, .only_running));
     try std.testing.expectEqual(WorkerState.@"error", tel.state);
     try std.testing.expect(tel.run_had_error);
     try std.testing.expect(tel.aborted);
+    try std.testing.expectEqualStrings("tool call cut before completion: read_file", tel.last_error.?);
     try std.testing.expectEqual(@as(usize, 0), nw.steer_queue.len);
     try std.testing.expectEqual(@as(usize, 0), nw.follow_up_queue.len);
 
@@ -2273,14 +2275,16 @@ test "mcp_native_worker: deliverBoardMessageWithSeqFiltered enforces StateFilter
         try std.testing.expectEqual(@as(usize, 0), p.value.object.get("entries").?.array.items.len);
     }
 
-    // 5. `.only_idle` on `.@"error"` -> `.woken` (resets state/flags and queues follow-up).
+    // 5. `.only_idle` on `.@"error"` -> `.woken` (resets state/flags/last_error and queues follow-up).
     tel.state = .@"error";
     tel.run_had_error = true;
     tel.aborted = true;
+    tel.setLastErrorLocked("tool call cut before completion: read_file");
     try std.testing.expectEqual(NativeWorker.DeliverOutcome.woken, try nw.deliverBoardMessageWithSeqFiltered(7, 0, "wake-err", .auto, .only_idle));
     try std.testing.expectEqual(WorkerState.running, tel.state);
     try std.testing.expect(!tel.run_had_error);
     try std.testing.expect(!tel.aborted);
+    try std.testing.expect(tel.last_error == null);
     try std.testing.expectEqual(@as(usize, 0), nw.steer_queue.len);
     try std.testing.expectEqual(@as(usize, 1), nw.follow_up_queue.len);
 
@@ -2637,6 +2641,7 @@ test "mcp_native_worker: steer and followUp never deadlock, leak, or double-free
         try std.testing.expectEqual(@as(c_int, 0), std.c.pipe(&abort_pipe));
         var tel: Telemetry = .{ .allocator = a, .io = io, .state = .@"error", .run_had_error = true, .aborted = true };
         defer tel.deinit();
+        tel.setLastErrorLocked("tool call cut before completion: read_file");
         var nw: NativeWorker = .{
             .allocator = fa.allocator(),
             .io = io,
@@ -2673,6 +2678,7 @@ test "mcp_native_worker: steer and followUp never deadlock, leak, or double-free
         try std.testing.expectEqual(WorkerState.@"error", tel.state);
         try std.testing.expect(tel.run_had_error);
         try std.testing.expect(tel.aborted);
+        try std.testing.expectEqualStrings("tool call cut before completion: read_file", tel.last_error.?);
         tel.mu.unlock(io);
     }
 }
@@ -4616,4 +4622,121 @@ test "native_worker: terminal SSE errors and cut tools settle without execution 
     }
     try t.expectEqual(WorkerState.idle, waitTelNotRunning(&tel, io, 3000));
     try t.expect(mock.clean.load(.acquire));
+    {
+        tel.mu.lockUncancelable(io);
+        defer tel.mu.unlock(io);
+        try t.expect(!tel.run_had_error);
+        try t.expect(tel.last_error == null);
+    }
+}
+
+test "mcp_native_worker: resuming after tool_call_cut clears last_error while unrecovered error preserves it" {
+    const t = std.testing;
+    const a = t.allocator;
+    const io = t.io;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", a);
+    defer a.free(root);
+
+    const lis = try bindLoopbackListener();
+    defer _ = std.c.close(lis.fd);
+
+    const Mock = struct {
+        fd: posix.socket_t,
+
+        fn run(self: *@This()) void {
+            const responses = [_][]const u8{
+                // Worker 1 (resumes via pause + resumePaused): hits cut read_file, then finishes cleanly.
+                \\data: {"choices":[{"delta":{"tool_calls":[{"id":"c1","function":{"name":"read_file","arguments":""}}]}}]}
+                \\
+                \\data: {"choices":[{"finish_reason":"stop","finish_details":{"type":"tool_call_cut","name":"read_file"}}]}
+                ,
+                \\data: {"choices":[{"delta":{"content":"recovered cleanly"},"finish_reason":"stop"}]}
+                ,
+                // Worker 2 (unrecovered): hits cut read_file and is terminated without resuming.
+                \\data: {"choices":[{"delta":{"tool_calls":[{"id":"c2","function":{"name":"read_file","arguments":""}}]}}]}
+                \\
+                \\data: {"choices":[{"finish_reason":"stop","finish_details":{"type":"tool_call_cut","name":"read_file"}}]}
+                ,
+            };
+            for (responses) |response| {
+                const fd = std.c.accept(self.fd, null, null);
+                if (fd < 0) return;
+                defer _ = std.c.close(fd);
+                var buf: [65536]u8 = undefined;
+                _ = readHttpReqBuf(fd, &buf) orelse return;
+                sendSseHead(fd);
+                sendSseChunk(fd, response);
+                sendSseChunk(fd, "\n\ndata: [DONE]\n\n");
+                sendSseChunk(fd, "");
+            }
+        }
+    };
+    var mock: Mock = .{ .fd = lis.fd };
+    const thread = try std.Thread.spawn(.{}, Mock.run, .{&mock});
+    defer {
+        _ = std.c.shutdown(lis.fd, std.c.SHUT.RDWR);
+        wakeLoopbackListener(lis.addr);
+        thread.join();
+    }
+    const url = try std.fmt.allocPrint(a, "http://127.0.0.1:{d}", .{lis.port});
+    defer a.free(url);
+
+    // 1. Worker hits tool_call_cut, pauses, resumes, and succeeds -> last_error MUST be cleared.
+    var tel1: Telemetry = .{ .allocator = a, .io = io };
+    defer tel1.deinit();
+    const nw1 = try NativeWorker.start(a, io, &tel1, .{
+        .worker_id = "rec-1",
+        .worker_name = "rec-1",
+        .cwd = root,
+        .model = "mock-model",
+        .sushi_url = url,
+        .initial_prompt = "read file",
+    });
+    defer nw1.deinit();
+
+    try t.expectEqual(WorkerState.@"error", waitTelNotRunning(&tel1, io, 3000));
+    {
+        tel1.mu.lockUncancelable(io);
+        defer tel1.mu.unlock(io);
+        try t.expectEqualStrings("tool call cut before completion: read_file", tel1.last_error.?);
+    }
+    try t.expect(nw1.pause());
+    try t.expect(nw1.resumePaused());
+    try t.expectEqual(WorkerState.idle, waitTelNotRunning(&tel1, io, 3000));
+    {
+        tel1.mu.lockUncancelable(io);
+        defer tel1.mu.unlock(io);
+        try t.expect(!tel1.run_had_error);
+        try t.expect(tel1.last_error == null);
+    }
+
+    // 2. Worker hits tool_call_cut and does NOT resume -> last_error stays visible in error and exited states.
+    var tel2: Telemetry = .{ .allocator = a, .io = io };
+    defer tel2.deinit();
+    const nw2 = try NativeWorker.start(a, io, &tel2, .{
+        .worker_id = "err-2",
+        .worker_name = "err-2",
+        .cwd = root,
+        .model = "mock-model",
+        .sushi_url = url,
+        .initial_prompt = "read file",
+    });
+    defer nw2.deinit();
+
+    try t.expectEqual(WorkerState.@"error", waitTelNotRunning(&tel2, io, 3000));
+    {
+        tel2.mu.lockUncancelable(io);
+        defer tel2.mu.unlock(io);
+        try t.expect(tel2.run_had_error);
+        try t.expectEqualStrings("tool call cut before completion: read_file", tel2.last_error.?);
+    }
+    nw2.terminateAndJoin();
+    {
+        tel2.mu.lockUncancelable(io);
+        defer tel2.mu.unlock(io);
+        try t.expectEqual(WorkerState.exited, tel2.state);
+        try t.expectEqualStrings("tool call cut before completion: read_file", tel2.last_error.?);
+    }
 }

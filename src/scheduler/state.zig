@@ -294,6 +294,7 @@ pub const Scheduler = struct {
     prefilling: std.ArrayList(*Slot),
     live_hold: slot_admission.LiveHold = .{},
     tick_joined_rows: u32 = 0,
+    tick_step_weight_bytes: u64 = 0,
     metrics: ?*metrics_mod.Metrics,
     packed_group: ?*anyopaque = null,
     packed_recruit_ctx: PackedRecruitCtx = undefined,

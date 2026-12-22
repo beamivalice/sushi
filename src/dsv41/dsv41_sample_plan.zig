@@ -41,7 +41,7 @@ const Spec = struct {
     }
 
     pub fn rowsMax(m: *const Model, p: *const Plans) u8 {
-        return sample_arena.sampleRowsMax(m.dspark != null, dsv41_plan.verifyMax(m), p.joined, m.logits_rows, Binding.max_group_verdict_rows);
+        return sample_arena.sampleRowsMax(m.hasVerifySlack(), dsv41_plan.verifyMax(m), p.joined, m.logits_rows, Binding.max_group_verdict_rows);
     }
 
     pub fn groupedVerdictSpec(m: *const Model, p: *const Plans) ?sample_binding.GroupedVerdictSpec {

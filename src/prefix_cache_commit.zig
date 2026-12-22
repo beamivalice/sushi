@@ -1866,14 +1866,34 @@ pub fn Ops(comptime HotPrefixCache: type, comptime restoreMoveEnabled: fn () boo
             var new_mtp_bytes = spec_snaps.mtp_bytes;
 
             var new_kv_bytes = snapshotBytes(&new_snap);
-            var new_ssm_bytes: u64 = 0;
-            if (ssm_cps) |cps| {
-                for (cps) |*cp| new_ssm_bytes += ssmCheckpointBytes(cp);
-            }
-            var new_bytes = new_kv_bytes + new_ssm_bytes + new_mtp_bytes + new_ring_bytes;
-            var eff_tokens = tokens;
+            // If an arch shares growing rows across checkpoints (`lean_points`, e.g. Mistral 5
+            // holding both prompt-end and decode-end checkpoints), lean older points before
+            // comparing against `max_kv_bytes` whenever the newest full point alone fits the
+            // budget. Leaving both full here would double-bill the rows, falsely tripping the
+            // oversized trim/lazy-spill path; conversely, skipping lean when the newest full
+            // point itself exceeds `max_kv_bytes` preserves the older full point for trim fallback.
+            const base_bytes = new_kv_bytes + new_mtp_bytes + new_ring_bytes;
             var eff_cps = ssm_cps;
             var eff_cap = ssm_cps_cap;
+            if (self.lean_points != null) if (eff_cps) |cps| {
+                var full_count: usize = 0;
+                var newest_full_bytes: u64 = 0;
+                for (cps) |*cp| {
+                    if (!cp.lean and !cp.isReleased() and cp.layers.len > 0) {
+                        full_count += 1;
+                        newest_full_bytes = ssmCheckpointBytes(cp);
+                    }
+                }
+                if (full_count > 1 and (self.max_kv_bytes == 0 or base_bytes +| newest_full_bytes <= self.max_kv_bytes)) {
+                    leanPointsCapAlloc(self.allocator, self.lean_points, &eff_cps, &eff_cap);
+                }
+            };
+            var new_ssm_bytes: u64 = 0;
+            if (eff_cps) |cps| {
+                for (cps) |*cp| new_ssm_bytes += ssmCheckpointBytes(cp);
+            }
+            var new_bytes = base_bytes + new_ssm_bytes;
+            var eff_tokens = tokens;
             if (self.max_kv_bytes > 0 and new_bytes > self.max_kv_bytes) {
                 // Capture full untrimmed prefix before trimming/declining; do NOT gate on `pending_disk == null`,
                 // so consecutive oversized commits (e.g. two cancels culled in one pass) flush the prior record first.

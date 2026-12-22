@@ -220,6 +220,8 @@ pub const SlotView = struct {
     /// Original index inside the caller's batch slice (used by `arch/sched.batchedForward` to map back).
     orig_idx: u16 = 0,
     model: LoadedView = .{},
+    allocator: std.mem.Allocator = undefined,
+    eos_token_ids: []const u32 = &.{},
     request_id: u64 = 0,
     cache: *trunk.KVCache,
     moe_seq_offset: *usize,
@@ -318,6 +320,8 @@ pub const SlotView = struct {
 pub const SlotConstView = struct {
     orig_idx: u16 = 0,
     model: LoadedView = .{},
+    allocator: std.mem.Allocator = undefined,
+    eos_token_ids: []const u32 = &.{},
     request_id: u64 = 0,
     cache: *const trunk.KVCache,
     moe_seq_offset: *const usize,

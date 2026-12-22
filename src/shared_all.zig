@@ -91,6 +91,7 @@ const reply_tags = @import("reply_tags.zig");
 const tool_calls = @import("tool_calls.zig");
 const control_plane = @import("scheduler/control_plane.zig");
 const spec_types = @import("spec_types.zig");
+const lookup_spec = @import("lookup_spec.zig");
 
 pub const cells = .{
     err_name.last_tls,
@@ -189,6 +190,7 @@ pub const cells = .{
     tool_calls.tls_cell,
     control_plane.state_cell,
     spec_types.state_cell,
+    lookup_spec.state_cell,
 };
 
 comptime {

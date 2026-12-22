@@ -662,7 +662,7 @@ test "dsv41 borrow: a wide chunk on the engine gives the engine's pool the whole
     const Body = struct {
         fn run() anyerror!void {
             var config = try dsv41Config();
-            const c = cfg_mod.ofPtr(&config).?;
+            const c = cfg_mod.ofMut(&config).?;
             for ([_][2]u64{ .{ 2048, 2048 }, .{ 1100, 1 << 20 }, .{ 31, 4096 } }) |chunk| {
                 _ = enterForward(chunk[0], chunk[1], &config, c, PoolProbe.ops);
                 try testing.expectEqual(c.forwardCap(chunk[0], chunk[1]), PoolProbe.own);
@@ -676,7 +676,7 @@ test "dsv41 borrow: a joined decode forward of one request installs that request
     const Body = struct {
         fn run() anyerror!void {
             var config = try dsv41Config();
-            const c = cfg_mod.ofPtr(&config).?;
+            const c = cfg_mod.ofMut(&config).?;
             PoolProbe.reset();
             _ = enterForward(1, 4097, &config, c, PoolProbe.ops);
             const solo = PoolProbe.own;
@@ -696,7 +696,7 @@ test "dsv41 borrow: a forward on the engine runs under its own cap whether or no
     const Body = struct {
         fn run() anyerror!void {
             var config = try dsv41Config();
-            const c = cfg_mod.ofPtr(&config).?;
+            const c = cfg_mod.ofMut(&config).?;
             PoolProbe.own = @import("../arch/handle.zig").restCap(&config);
             _ = enterForward(4097, 4097, &config, c, PoolProbe.ops);
             try testing.expectEqual(c.forwardCap(4097, 4097), PoolProbe.own);
@@ -713,7 +713,7 @@ test "dsv41 borrow: the load's warm gives each engine forward, of any width, the
     const Body = struct {
         fn run() anyerror!void {
             var config = try dsv41Config();
-            const c = cfg_mod.ofPtr(&config).?;
+            const c = cfg_mod.ofMut(&config).?;
             defer {
                 warm_budget = false;
                 warm_budget_set = false;
@@ -779,7 +779,7 @@ test "dsv41 borrow: every forward installs its cap on the engine, request end le
     const Body = struct {
         fn run() anyerror!void {
             var config = try dsv41Config();
-            const c = cfg_mod.ofPtr(&config).?;
+            const c = cfg_mod.ofMut(&config).?;
             _ = enterForward(1, 9_000, &config, c, PoolProbe.ops);
             try testing.expectEqual(c.forwardCap(verify_rows, 9_000), PoolProbe.own);
             _ = enterForward(2048, 225_000, &config, c, PoolProbe.ops);

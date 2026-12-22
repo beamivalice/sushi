@@ -39,6 +39,7 @@ const generate = @import("../generate.zig");
 const prefill_job = @import("../prefill_job.zig");
 const dsv41_dspark = @import("dsv41_dspark.zig");
 const expectError = @import("../test_expect.zig").expectError;
+const dsv41_drafter = @import("dsv41_drafter.zig");
 const DrafterDiag = dsv41_dspark.DrafterDiag;
 const Generator = generate.Generator;
 const SchemaConstraint = decode_constraints.SchemaConstraint;
@@ -1606,7 +1607,7 @@ fn expectOneTextAtEveryCost(fx: *EngineFixture, sampling: SamplingParams) !void 
             try fx.xfm.resetCache();
             var gen = try prefill_job.initWithOptions(io, a, &fx.xfm, &tok, &buf, 12, sampling, &.{}, .{ .drafter_enabled = true });
             defer gen.deinit(a);
-            gen.drafter_policy.cost = if (dear) .{ .plain_ms = 900, .step_ms = 3, .draft_ms = 1, .prior = 3 } else .{ .plain_ms = 5, .step_ms = 40, .draft_ms = 1, .prior = 40 };
+            gen.drafter_policy.cost = if (dear) .{ .plain_ms = 900, .step_ms = 3, .draft_ms = 1, .prior = 3, .streamed = false } else .{ .plain_ms = 5, .step_ms = 40, .draft_ms = 1, .prior = 40, .streamed = false };
             gen.drafter_timing = gen.drafter_policy.cost;
             while (try spec_dispatch.nextDrafterRound(&gen, a)) |r| {
                 defer a.free(r.tokens);
@@ -5736,7 +5737,7 @@ test "dsv41 engine: a seeded sampled request takes the adaptive widths and copy 
         try fx.xfm.resetCache();
         var gen = try prefill_job.initWithOptions(io, a, &fx.xfm, &tok, prompt, want, seeded, &.{}, .{ .drafter_enabled = true });
         defer gen.deinit(a);
-        gen.drafter_policy.cost = if (dear) .{ .plain_ms = 900, .step_ms = 3, .draft_ms = 1, .prior = 3 } else .{ .plain_ms = 5, .step_ms = 40, .draft_ms = 1, .prior = 40 };
+        gen.drafter_policy.cost = if (dear) .{ .plain_ms = 900, .step_ms = 3, .draft_ms = 1, .prior = 3, .streamed = false } else .{ .plain_ms = 5, .step_ms = 40, .draft_ms = 1, .prior = 40, .streamed = false };
         gen.drafter_timing = gen.drafter_policy.cost;
         var got: std.ArrayList(u32) = .empty;
         defer got.deinit(a);
@@ -7317,5 +7318,173 @@ test "dsv41 serving: 64-slot joined decode executes B=20, B=32, B=64 via forward
         };
         try dsv41_serving.forwardRowsViews(&fx.xfm, segs[0..16], false, &views16);
         try mlx.check(mlx.mlx_array_eval(views16[0]));
+    }
+}
+
+test "dsv41 generator: head-less lookup rounds keep greedy text the serial decode's, whole, partly wrong and past-output drafts alike (DSV41_STQ_TINY)" {
+    try mlx.requireGpu();
+    const hfx = try heldStq();
+    const a = testing.allocator;
+    const io = std.Io.Threaded.global_single_threaded.io();
+    const ids = hfx.ids;
+    const xfm = &hfx.xfm;
+    const m = dsv41_state.modelOf(xfm).?;
+    var tok = Tokenizer.initEmpty(a);
+    defer tok.deinit();
+    const greedy = SamplingParams{ .temperature = 0.0 };
+    const prompt = ids[0..30];
+    const want: u32 = 40;
+
+    // The reference: one row a round, with the stages present (the DSpark state of the same build).
+    var serial: std.ArrayList(u32) = .empty;
+    defer serial.deinit(a);
+    {
+        try xfm.resetCache();
+        var gen = try prefill_job.initWithOptions(io, a, xfm, &tok, prompt, want, greedy, &.{}, .{ .drafter_enabled = true });
+        defer gen.deinit(a);
+        gen.drafter_diag = .{ .rows = 1 };
+        while (try spec_dispatch.nextDrafterRound(&gen, a)) |r| {
+            defer a.free(r.tokens);
+            try serial.appendSlice(a, r.tokens);
+        }
+    }
+    try testing.expectEqual(@as(usize, want), serial.items.len);
+
+    // From here the stages are hidden: the load is `--no-mtp` with `SUSHI_LOOKUP_SPEC=1`, the backbone rings carry
+    // verify rollback slack (`hasVerifySlack`) with zero `st.ds` stage rings, and rounds draft from lookups alone.
+    const lookup_spec = @import("../lookup_spec.zig");
+    const head = m.dspark;
+    try testing.expect(head != null);
+    m.dspark = null;
+    m.lookup_spec = true;
+    defer {
+        m.dspark = head;
+        m.lookup_spec = false;
+        lookup_spec.resetForTest();
+        xfm.resetCache() catch {};
+    }
+    try testing.expect(m.hasVerifySlack());
+    try testing.expect(dsv41_drafter.headOf(xfm, false, null) != null);
+    lookup_spec.resetForTest();
+    const prm = lookup_spec.params();
+
+    // One-row rounds with no head: the plain round of a lookup load is the serial decode, byte for byte,
+    // and the rebuilt state holds zero `st.ds` stage rings.
+    {
+        try xfm.resetCache();
+        try testing.expectEqual(@as(usize, 0), (try @import("dsv41_model.zig").ensureState(m)).ds.len);
+        var gen = try prefill_job.initWithOptions(io, a, xfm, &tok, prompt, want, greedy, &.{}, .{ .drafter_enabled = true });
+        defer gen.deinit(a);
+        try testing.expect(gen.drafter_on);
+        gen.drafter_diag = .{ .rows = 1 };
+        var got: std.ArrayList(u32) = .empty;
+        defer got.deinit(a);
+        while (try spec_dispatch.nextDrafterRound(&gen, a)) |r| {
+            defer a.free(r.tokens);
+            try got.appendSlice(a, r.tokens);
+        }
+        try testing.expectEqualSlices(u32, serial.items, got.items);
+    }
+
+    // Lookup rounds: the context is the prompt, the output the model is about to write, and the prompt again, so the
+    // generated tail matches the output's start. `spoil` makes every n-th copied token wrong: a verify that keeps a prefix of
+    // its rows and rolls the rest back, at every width up to the cap. The last case opts in to `global_tokens` and has no
+    // context of its own (`no_ctx`): earlier requests' outputs (published at `deinit`) supply the cross-request index.
+    lookup_spec.resetForTestWith(.{ .global_tokens = 4096 });
+    const Case = struct { spoil: usize, no_ctx: bool = false };
+    for ([_]Case{
+        .{ .spoil = 0 },
+        .{ .spoil = 3 },
+        .{ .spoil = 7 },
+        .{ .spoil = 11 },
+        .{ .spoil = 0, .no_ctx = true },
+    }) |case| {
+        const segment = prompt.len + serial.items.len;
+        const ctx = try a.alloc(u32, segment + prompt.len);
+        defer a.free(ctx);
+        @memcpy(ctx[0..prompt.len], prompt);
+        @memcpy(ctx[prompt.len..][0..serial.items.len], serial.items);
+        if (case.spoil > 0) {
+            ctx[prompt.len + 2] +%= 1;
+            var i: usize = case.spoil;
+            while (i < serial.items.len) : (i += case.spoil) ctx[prompt.len + i] +%= 1;
+        }
+        @memcpy(ctx[segment..], prompt);
+        try xfm.resetCache();
+        var gen = try prefill_job.initWithOptions(io, a, xfm, &tok, prompt, want, greedy, &.{}, .{
+            .drafter_enabled = true,
+            .lookup_prompt = if (case.no_ctx) null else ctx,
+        });
+        defer gen.deinit(a);
+        gen.drafter_copy = true;
+        var got: std.ArrayList(u32) = .empty;
+        defer got.deinit(a);
+        while (try spec_dispatch.nextDrafterRound(&gen, a)) |r| {
+            defer a.free(r.tokens);
+            try got.appendSlice(a, r.tokens);
+        }
+        try testing.expectEqualSlices(u32, serial.items, got.items);
+        try testing.expect(gen.lookup_spec_used);
+        const st = gen.drafter_stats;
+        try testing.expect(st.copy_accepted <= st.copy_drafted);
+        if (case.spoil == 0 and !case.no_ctx) try testing.expect(st.copy_rounds > 0 and st.copy_accepted == st.copy_drafted);
+        // No round is wider than the policy's cap, and none carries more than `max_draft` drafts.
+        if (prm.width_cap + 1 < st.rows_hist.len) for (st.rows_hist[prm.width_cap + 1 ..]) |n| try testing.expectEqual(@as(u32, 0), n);
+    }
+
+    // Cross-mode prefix checkpoint: capture under `--no-mtp + lookup_spec` (main KV rings only, zero `st.ds` slots)
+    // and restore cleanly onto BOTH plain `--no-mtp` (remapping `window + ring_slack -> window`) and `--mtp` (`st.ds`
+    // zeroed) with identical next-token continuation, plus TP pack/unpack round-trip across modes.
+    {
+        const dsv41_model = @import("dsv41_model.zig");
+        try xfm.resetCache();
+        const pref = try dsv41_model.extend(m, prompt, .last);
+        defer _ = mlx.mlx_array_free(pref);
+        try mlx.check(mlx.mlx_array_eval(pref));
+        const st_lookup = try dsv41_model.ensureState(m);
+        try testing.expectEqual(@as(usize, 0), st_lookup.ds.len);
+        try testing.expectEqual(@as(usize, m.cfg.window + dsv41_config.ring_slack), st_lookup.layers[0].win.cap);
+        try testing.expectEqual(@as(usize, 2 * m.cfg.layers), dsv41_snapshot.slotCount(m));
+
+        var cp = try dsv41_prefix.capture(a, m, prompt.len);
+        defer cp.deinit(a);
+        try testing.expectEqual(@as(usize, 4 * m.cfg.layers), cp.layers.len);
+
+        const packed_lookup = try dsv41_snapshot.packRestoredState(a, m, st_lookup);
+        defer a.free(packed_lookup);
+        const hist_copy = try a.dupe(u32, st_lookup.hist.items);
+        defer a.free(hist_copy);
+
+        // 1. Restore onto plain `--no-mtp` (`dspark == null, lookup_spec == false`).
+        m.dspark = null;
+        m.lookup_spec = false;
+        try xfm.resetCache();
+        try dsv41_prefix.restore(m, &cp, prompt);
+        const st_plain = try dsv41_model.ensureState(m);
+        try testing.expectEqual(@as(usize, 0), st_plain.ds.len);
+        try testing.expectEqual(@as(usize, m.cfg.window), st_plain.layers[0].win.cap);
+        const next_plain = try dsv41_model.extend(m, &.{serial.items[0]}, .last);
+        defer _ = mlx.mlx_array_free(next_plain);
+        try mlx.check(mlx.mlx_array_eval(next_plain));
+        // TP pack/unpack from lookup_spec -> plain `--no-mtp`.
+        try dsv41_snapshot.unpackRestoredState(m, prompt.len, prompt.len, hist_copy, packed_lookup);
+
+        // 2. Restore onto `--mtp` (`dspark != null, lookup_spec == false`).
+        m.dspark = head;
+        m.lookup_spec = false;
+        try xfm.resetCache();
+        try dsv41_prefix.restore(m, &cp, prompt);
+        const st_mtp = try dsv41_model.ensureState(m);
+        try testing.expectEqual(@as(usize, m.cfg.n_mtp), st_mtp.ds.len);
+        try testing.expectEqual(@as(usize, m.cfg.window + dsv41_config.ring_slack), st_mtp.layers[0].win.cap);
+        const next_mtp = try dsv41_model.extend(m, &.{serial.items[0]}, .last);
+        defer _ = mlx.mlx_array_free(next_mtp);
+        try mlx.check(mlx.mlx_array_eval(next_mtp));
+        // TP pack/unpack from lookup_spec -> `--mtp`.
+        try dsv41_snapshot.unpackRestoredState(m, prompt.len, prompt.len, hist_copy, packed_lookup);
+
+        // Restore lookup_spec state for defer cleanup.
+        m.dspark = null;
+        m.lookup_spec = true;
     }
 }

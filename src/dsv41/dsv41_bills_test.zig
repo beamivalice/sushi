@@ -1389,12 +1389,16 @@ test "DeepSeek RAM default: per-candidate concurrency honors streamedRowsCap and
     try t.expectEqual(@as(u64, 125_000), d128_short_raised.wired_limit_mb);
     const d128_short_def = streaming_budget.ramDefaultBudgetForPlan(.gb128, resident_need, resBeside(&cfg, res_plan), lim128_def, plan_src, preflight);
     const at128_short_def = plan.planAt(d128_short_def.bytes).?;
+    const short_beside_128 = streaming_budget.plannedRamDefaultBeside(&at128_short_def.config);
     try t.expect(d128_short_def.bytes >= 88 * GiB);
-    try t.expect(d128_short_def.bytes +| streaming_budget.plannedRamDefaultBeside(&at128_short_def.config) <= 96 * GiB);
+    try t.expect(d128_short_def.bytes +| short_beside_128 <= 96 * GiB);
 
     bills_server_state.shared().server_config.max_context_size = 0;
     const d128_auto_def = streaming_budget.ramDefaultBudgetForPlan(.gb128, resident_need, resBeside(&cfg, res_plan), lim128_def, plan_src, preflight);
-    try t.expect(d128_short_def.bytes > d128_auto_def.bytes);
+    const at128_auto_def = plan.planAt(d128_auto_def.bytes).?;
+    const auto_beside_128 = streaming_budget.plannedRamDefaultBeside(&at128_auto_def.config);
+    try t.expect(d128_short_def.bytes >= d128_auto_def.bytes);
+    try t.expect(short_beside_128 < auto_beside_128);
     const d128_auto_raised = streaming_budget.ramDefaultBudgetForPlan(.gb128, resident_need, resBeside(&cfg, res_plan), lim128_raised, plan_src, preflight);
     try t.expect(d128_auto_raised.bytes <= 108 * GiB);
     const at128_auto = plan.planAt(d128_auto_raised.bytes).?;

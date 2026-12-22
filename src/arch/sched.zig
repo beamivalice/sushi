@@ -114,6 +114,8 @@ pub fn slotView(slot: *Slot, orig_idx: u16) SlotView {
         .raw = @ptrCast(slot),
         .orig_idx = orig_idx,
         .model = loadedView(slot.model),
+        .allocator = slot.allocator,
+        .eos_token_ids = slot.eos_token_ids,
         .request_id = slot.request_id,
         .cache = &slot.cache,
         .moe_seq_offset = &slot.moe_seq_offset,
@@ -741,6 +743,23 @@ pub fn armThoughtPoint(slot: *Slot, gen: *Generator, tier_takes_points: bool) vo
         var view = slotView(slot, 0);
         f(&view, gen, tier_takes_points);
     }
+}
+
+/// The arch's own decode-end restore point after prefill.
+pub fn armDecodeEndPoint(slot: *Slot, gen: *Generator, checkpoints_on: bool) void {
+    const tag = tagOfSlot(slot) orelse return;
+    if (vtable.get(tag).sched.arm_decode_end_point) |f| {
+        var view = slotView(slot, 0);
+        f(&view, gen, checkpoints_on);
+    }
+}
+
+/// Captures the arch's own decode-end restore point before commit; null falls through to the shared SSM handover.
+pub fn takeDecodeEndPoint(slot: *Slot, hc: *pc.HotPrefixCache, gen: *Generator) ?@import("../mtp_plan.zig").EndPoint {
+    const tag = tagOfSlot(slot) orelse return null;
+    const f = vtable.get(tag).sched.take_decode_end_point orelse return null;
+    var view = slotView(slot, 0);
+    return f(&view, hc, gen);
 }
 
 /// A speculative block was published.

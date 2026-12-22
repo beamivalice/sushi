@@ -440,6 +440,13 @@ pub const Telemetry = struct {
         self.last_error = self.allocator.dupe(u8, capped) catch null;
     }
 
+    pub fn clearLastErrorLocked(self: *Telemetry) void {
+        if (self.last_error) |old| {
+            self.allocator.free(old);
+            self.last_error = null;
+        }
+    }
+
     pub fn setActiveToolWithArgsLocked(self: *Telemetry, tool_name: ?[]const u8, args_summary: ?[]const u8) void {
         if (self.active_tool) |old| self.allocator.free(old);
         if (self.active_tool_args) |old| self.allocator.free(old);

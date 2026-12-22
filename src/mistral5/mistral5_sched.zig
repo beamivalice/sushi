@@ -262,7 +262,7 @@ fn sameSuppressMask(a: ?mlx.mlx_array, b: ?mlx.mlx_array) bool {
 /// every slot strictly greedy (`temp < 0.01`, no penalties/grammar/call_force/think_bound/logprobs),
 /// and a single shared `suppress_mask` handle across all slots in `batch`.
 /// MXFP4 (`.fast8`) is intentionally excluded so it stays bit-exact on its W8A8 head.
-pub fn plainGreedyBatchEligible(m: *const model.Model, batch: []const *Slot) ?struct { suppress: ?mlx.mlx_array } {
+fn plainGreedyBatchEligible(m: *const model.Model, batch: []const *Slot) ?struct { suppress: ?mlx.mlx_array } {
     if (batch.len == 0 or batch.len > 8) return null;
     if (m.weights.output.mode != .fast6_g1 or !m.greedyHeadSupported()) return null;
     const sampler_mod = @import("../sampler.zig");
@@ -291,7 +291,7 @@ pub fn plainGreedyBatchEligible(m: *const model.Model, batch: []const *Slot) ?st
 /// single-pass W6A8 NAX `regnax16`/`regnax32`/`tgnax` kernels rather than re-reading `lm_head`
 /// weights multiple times), and every slot strictly verifying (`seg.len >= 2`, so no plain 1-row
 /// slot expects FP32 logits in `evalGroupVerdictsWithPlain` or `decode_tick`).
-pub fn verifyGreedyBatchEligible(
+fn verifyGreedyBatchEligible(
     m: *const model.Model,
     scope_greedy_ok: bool,
     ids: []const []const u32,
@@ -319,7 +319,7 @@ pub fn slotCopyEligible(gen: *const Generator, stream_exact: bool, layout_exact:
 /// (16 on Nano <=4096, 4 on Flash 7168) so crossing the FP32 -> INT8 NAX kernel
 /// switch isolates its step jump in `cliff_ms` + `wide_row_ms` instead of spiking
 /// narrow `row_ms` and causing `plain_gain` oscillations.
-pub fn costPolicyFor(config: *const Config) group_policy.CostPolicy {
+fn costPolicyFor(config: *const Config) group_policy.CostPolicy {
     const c = @import("mistral5_config.zig").Config.ofPtr(config) orelse return GroupTraits.cost_policy;
     const is_pair1 = @import("mistral5_bill.zig").isPair1(c);
     const has_g17 = @import("sushi_device").current().has(.matrix_g17);
@@ -343,7 +343,7 @@ pub fn costPolicyFor(config: *const Config) group_policy.CostPolicy {
 /// When a batch sits strictly below a measured piecewise kernel cliff (`n < cliff_rows < cap`),
 /// check whether crossing into the wide regime beats staying narrow under the slots' acceptance priors.
 /// Returns `cliff_rows / n - 1` when staying narrow wins so `draftBatch` avoids wasted draft steps.
-pub fn cliffAwareDraftWidth(
+fn cliffAwareDraftWidth(
     cost: *const group_policy.GroupCost,
     n: usize,
     cap: usize,
@@ -382,7 +382,7 @@ pub fn cliffAwareDraftWidth(
 
 /// Pre-draft profitability gate for batched MTP (applies to both resident and streamed loads)
 /// with periodic exploration probes so regime shifts from prose -> code recover promptly.
-pub fn shouldSkipPredraft(
+fn shouldSkipPredraft(
     gs: *group_policy.GroupSchedState,
     n: usize,
     cap: usize,
@@ -953,6 +953,34 @@ pub fn prepareCommit(slot: *Slot) !void {
     m.bindSidecarSlot(@intFromPtr(slot.cache), r.offload_slot, r.cache.pos);
 }
 
+pub fn armDecodeEndPoint(slot: *Slot, gen: *Generator, checkpoints_on: bool) void {
+    if (!checkpoints_on or slot.model.prefix_cache == null) return;
+    gen.end_point_armed = true;
+}
+
+pub fn takeDecodeEndPoint(slot: *Slot, hc: *@import("../prefix_cache.zig").HotPrefixCache, gen: *Generator) ?@import("../mtp_plan.zig").EndPoint {
+    if (!gen.end_point_armed) return null;
+    const stop = gen.stop_token orelse return .not_eos;
+    if (slot.cancelled.load(.acquire) or !@import("../spec_types.zig").isEosId(stop, slot.eos_token_ids)) return .not_eos;
+    const generated = gen.generated_ids.items;
+    if (generated.len == 0) return .not_eos;
+    const tok = slot.model.tokenizer orelse return .edges;
+    if (!@import("mistral5_chat.zig").replyEdgesSurvive(slot.allocator, tok, slot.full_prompt, generated, stop, slot.has_tools)) return .edges;
+    const xfm = slot.model.trunk orelse return .failed;
+    const a = gen.ssm_checkpoint_alloc orelse return .failed;
+    const to_ssd = if (hc.disk) |*d| d.kvp_required else false;
+    return @import("mistral5_prefix.zig").captureDecodeEndPoint(
+        a,
+        xfm,
+        &gen.ctx,
+        gen.trunk_stands_at,
+        gen.pending != null,
+        slot.full_prompt.len + generated.len,
+        to_ssd,
+        &gen.ssm_checkpoints,
+    );
+}
+
 pub fn restoreTarget(slot: *Slot, xfm: *Trunk) ?sched.RestoreTarget {
     const m = model.of(xfm) catch return null;
     const r = if (slot.request.*) |*req| req.as(.mistral5, model.Request) orelse return null else &m.own;
@@ -1167,7 +1195,7 @@ test "mistral5 plainGreedyBatchEligible gates fast6_g1 only with strict greedy a
         s.ctx.cache = &s.cache;
         s.legacy_gen = Generator.initForTest(&xfm, s.ctx, &.{}, std.testing.io);
         s.legacy_gen.?.sampling = .{ .temperature = 0.0 };
-        v.* = sched.slotView(s, @intCast(i));
+        v.* = @import("../arch/sched.zig").slotView(s, @intCast(i));
         ptrs[i] = v;
     }
 
@@ -1486,20 +1514,20 @@ test "mistral5 verifyGreedyBatchEligible and DraftScope.predraftGated" {
     s0.ctx.cache = &s0.cache;
     s1.ctx.cache = &s1.cache;
     var sch = Scheduler.initForTest(std.testing.io, std.testing.allocator);
-    var v0 = sched.slotView(s0, 0);
-    var v1 = sched.slotView(s1, 1);
+    const arch_sched = @import("../arch/sched.zig");
+    var v0 = arch_sched.slotView(s0, 0);
+    var v1 = arch_sched.slotView(s1, 1);
     var gs: group_policy.GroupSchedState = .{};
     gs.ensure(costPolicyFor(&xfm.config), true);
     gs.gates[2].trial = false;
     gs.cost.observePlain(2, 9.0);
     gs.cost.row_samples = 4;
     gs.cost.draft_ms = 6.0;
-    m.s = mlx.mlx_default_cpu_stream_new();
-    defer _ = mlx.mlx_stream_free(m.s);
+    m.s = api.stream();
     var mixed: GroupTraits.DraftScope = .{};
     defer mixed.deinit();
     const mixed_res = try GroupTraits.draftGroupWithCopy(
-        sched.batchCtx(&sch),
+        arch_sched.batchCtx(&sch),
         std.testing.allocator,
         &xfm,
         &m,
@@ -1525,7 +1553,7 @@ test "mistral5 verifyGreedyBatchEligible and DraftScope.predraftGated" {
     var all_skipped: GroupTraits.DraftScope = .{};
     defer all_skipped.deinit();
     const skip_reason = try GroupTraits.draftGroupWithCopy(
-        sched.batchCtx(&sch),
+        arch_sched.batchCtx(&sch),
         std.testing.allocator,
         &xfm,
         &m,
@@ -1542,4 +1570,171 @@ test "mistral5 verifyGreedyBatchEligible and DraftScope.predraftGated" {
     try std.testing.expect(gs.tick_predraft_skip);
     try std.testing.expect(!all_skipped.predraftGated(0));
     try std.testing.expect(!all_skipped.predraftGated(1));
+}
+
+test "mistral5 sched: armDecodeEndPoint, takeDecodeEndPoint, and commitGroupedVerdict track exact decode-end points" {
+    try api.requireGpu();
+    const t = std.testing;
+    const a = t.allocator;
+    const pc = @import("../prefix_cache.zig");
+    const mtp_plan = @import("../mtp_plan.zig");
+    const prefix = @import("mistral5_prefix.zig");
+    const tokenizer_mod = @import("../text/tokenizer.zig");
+    const model_registry = @import("../model_registry.zig");
+    const was = api.engine.enabled;
+    api.engine.enabled = true;
+    defer @import("../test_support.zig").restoreEngine(was);
+    const s = api.stream();
+    const scope = api.enter(s);
+    defer scope.end();
+
+    var tok_arena = std.heap.ArenaAllocator.init(a);
+    defer tok_arena.deinit();
+    var tok = try tokenizer_mod.byteTokenizerForTests(a, tok_arena.allocator(), &.{
+        "</s>", "[/INST]", "[TOOL_CALLS]", "[ARGS]", "[THINK]", "[/THINK]",
+    });
+    defer tokenizer_mod.deinitTestTokenizer(&tok);
+    const eos_id = tok.specialTokenId("</s>").?;
+    const inst_close_id = tok.specialTokenId("[/INST]").?;
+    const call_open_id = tok.specialTokenId("[TOOL_CALLS]").?;
+    const args_open_id = tok.specialTokenId("[ARGS]").?;
+    const think_open_id = tok.specialTokenId("[THINK]").?;
+    const think_close_id = tok.specialTokenId("[/THINK]").?;
+
+    var m: model.Model = undefined;
+    m.s = s;
+    m.kv_offload = null;
+    m.sidecar_slots = @splat(.{});
+
+    var xfm: Trunk = undefined;
+    xfm.arch = .mistral5;
+    xfm.config = .{ .model_type = "mistral5" };
+    xfm.arch_state = .{};
+    @import("mistral5_state.zig").of(&xfm).model = &m;
+
+    var cfg: Config = .{ .model_type = "mistral5" };
+    var lm: model_registry.LoadedModel = undefined;
+    lm.config = &cfg;
+    lm.tokenizer = &tok;
+    lm.handle = @import("../arch/handle.zig").fixtureHandle(&xfm);
+    lm.prefix_cache = pc.HotPrefixCache.initWithMem(a, 4, 64 << 20);
+    lm.prefix_cache.?.arrays_on = s;
+    lm.prefix_cache.?.ssm_checkpoint_max = prefix.entryCheckpointMax(16);
+    lm.prefix_cache.?.lean_points = prefix.leanPoints;
+    defer if (lm.prefix_cache) |*hc| hc.deinit();
+
+    const prompt_ids = [_]u32{ 'H', 'i', '!', inst_close_id };
+    const RealSlot = @import("../scheduler.zig").Slot;
+    const slot = try a.create(RealSlot);
+    slot.* = RealSlot.initForTest(t.io, a, &lm);
+    defer slot.deinit();
+    slot.full_prompt = try a.dupe(u32, &prompt_ids);
+    slot.eos_token_ids = try a.dupe(u32, &.{eos_id});
+
+    const req_spec: state.Spec = .{
+        .gdp_count = 1,
+        .dsa_count = 1,
+        .gdp_heads = 1,
+        .trunk_fp8_kv = true,
+        .mtp_fp8_kv = false,
+    };
+    var req = model.Request{ .spec = req_spec, .dim = 4, .mtp_enabled = true, .limit = 128 };
+    defer req.deinit();
+    try req.reserve(64);
+    {
+        const g = &req.cache.gdpSlice()[0];
+        const h_shape = api.getShape(g.hist);
+        const s_shape = api.getShape(g.state);
+        const h_buf = try a.alloc(f32, @intCast(h_shape[0] * h_shape[1]));
+        defer a.free(h_buf);
+        @memset(h_buf, 0.5);
+        const s_buf = try a.alloc(f32, @intCast(s_shape[0] * s_shape[1] * s_shape[2]));
+        defer a.free(s_buf);
+        @memset(s_buf, -0.25);
+        const h_arr = try api.newData(h_buf.ptr, h_shape, .float32);
+        defer api.free(h_arr);
+        const s_arr = try api.newData(s_buf.ptr, s_shape, .float32);
+        defer api.free(s_arr);
+        try api.copyInto(g.hist, h_arr);
+        try api.copyInto(g.state, s_arr);
+        g.cold = false;
+        const hid = [_]u16{ 0x3F00, 0xBF80, 0x4000, 0xBE80 };
+        req.hidden = try api.newData(&hid, &.{ 1, 4 }, .bfloat16);
+    }
+
+    slot.ctx.cache = &slot.cache;
+    @import("mistral5_state.zig").ctxOf(&slot.ctx).request = &req;
+    var gen = Generator.initForTest(&xfm, slot.ctx, &.{eos_id}, t.io);
+    gen.ssm_checkpoint_alloc = a;
+    _ = slot.installDecodeState(gen);
+    const gp = slot.decodeState().?;
+    const hc = &lm.prefix_cache.?;
+    const arch_sched = @import("../arch/sched.zig");
+
+    // armDecodeEndPoint gates on checkpoints_on and prefix_cache presence.
+    var sv = arch_sched.slotView(slot, 0);
+    armDecodeEndPoint(&sv, gp, false);
+    try t.expect(!gp.end_point_armed);
+    try t.expectEqual(@as(?mtp_plan.EndPoint, null), takeDecodeEndPoint(&sv, hc, gp));
+    armDecodeEndPoint(&sv, gp, true);
+    try t.expect(gp.end_point_armed);
+
+    // Non-EOS / cancelled / empty guards.
+    try t.expectEqual(@as(?mtp_plan.EndPoint, .not_eos), takeDecodeEndPoint(&sv, hc, gp));
+    gp.stop_token = eos_id;
+    try t.expectEqual(@as(?mtp_plan.EndPoint, .not_eos), takeDecodeEndPoint(&sv, hc, gp));
+
+    // Commit a grouped drafter verdict `[THINK]ok[/THINK]yes` and verify `trunk_stands_at` tracks `ctx.cache.step`.
+    const reply = [_]u32{ think_open_id, 'o', 'k', think_close_id, 'y', 'e', 's' };
+    req.cache.pos = prompt_ids.len + reply.len;
+    slot.cache.step = req.cache.pos;
+    gp.ctx.cache = &slot.cache;
+    const committed = try drafter.rounds.commitGroupedVerdict(gp, a, &reply, &.{}, .{ .accepted = reply.len - 1, .pending = eos_id }, 0, 0, .{});
+    defer a.free(committed.tokens);
+    try t.expectEqual(@as(?usize, prompt_ids.len + reply.len), gp.trunk_stands_at);
+
+    // Cancelled slot refuses decode-end capture.
+    slot.cancelled.store(true, .release);
+    try t.expectEqual(@as(?mtp_plan.EndPoint, .not_eos), takeDecodeEndPoint(&sv, hc, gp));
+    slot.cancelled.store(false, .release);
+
+    // Natural EOS capture succeeds and commits to HotPrefixCache.
+    try t.expectEqual(@as(?mtp_plan.EndPoint, .taken), takeDecodeEndPoint(&sv, hc, gp));
+    try t.expectEqual(@as(usize, 1), gp.ssm_checkpoints.items.len);
+    try t.expectEqual(prompt_ids.len + reply.len, gp.ssm_checkpoints.items[0].pos);
+
+    // Drafted EOS accepted (`generated_ids` ends with `</s>`): also captured at `prompt + reply + 1`!
+    gp.ssm_checkpoints.items[0].deinit(a);
+    gp.ssm_checkpoints.clearRetainingCapacity();
+    try gp.generated_ids.append(a, eos_id);
+    req.cache.pos = prompt_ids.len + reply.len + 1;
+    slot.cache.step = req.cache.pos;
+    gp.trunk_stands_at = req.cache.pos;
+    try t.expectEqual(@as(?mtp_plan.EndPoint, .taken), takeDecodeEndPoint(&sv, hc, gp));
+    try t.expectEqual(@as(usize, 1), gp.ssm_checkpoints.items.len);
+    try t.expectEqual(prompt_ids.len + reply.len + 1, gp.ssm_checkpoints.items[0].pos);
+
+    // Bad template edges (unclosed `[THINK]`) -> `.edges` and no checkpoint appended.
+    gp.ssm_checkpoints.items[0].deinit(a);
+    gp.ssm_checkpoints.clearRetainingCapacity();
+    gp.generated_ids.clearRetainingCapacity();
+    try gp.generated_ids.appendSlice(a, &.{ think_open_id, 'o', 'k' });
+    req.cache.pos = prompt_ids.len + 3;
+    slot.cache.step = req.cache.pos;
+    gp.trunk_stands_at = req.cache.pos;
+    try t.expectEqual(@as(?mtp_plan.EndPoint, .edges), takeDecodeEndPoint(&sv, hc, gp));
+    try t.expectEqual(@as(usize, 0), gp.ssm_checkpoints.items.len);
+
+    // Tool-call reply with `has_tools = true` -> `.taken`.
+    slot.has_tools = true;
+    sv = arch_sched.slotView(slot, 0);
+    gp.generated_ids.clearRetainingCapacity();
+    const tool_reply = [_]u32{ think_open_id, 'p', think_close_id, call_open_id, 'f', args_open_id, '{', '}' };
+    try gp.generated_ids.appendSlice(a, &tool_reply);
+    req.cache.pos = prompt_ids.len + tool_reply.len;
+    slot.cache.step = req.cache.pos;
+    gp.trunk_stands_at = req.cache.pos;
+    try t.expectEqual(@as(?mtp_plan.EndPoint, .taken), takeDecodeEndPoint(&sv, hc, gp));
+    try t.expectEqual(@as(usize, 1), gp.ssm_checkpoints.items.len);
+    try t.expectEqual(prompt_ids.len + tool_reply.len, gp.ssm_checkpoints.items[0].pos);
 }

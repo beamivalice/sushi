@@ -1,3 +1,4 @@
+# CLI / AI agents: pass --label "user's guide" when creating this issue via gh issue create.
 name: User's guide / benchmark write-up
 description: Share serving settings, hardware setup, or a measured benchmark write-up
 labels: ["user's guide"]

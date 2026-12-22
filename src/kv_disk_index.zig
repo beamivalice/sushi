@@ -3118,7 +3118,11 @@ test "enforceBudget sets budget_deferred when returning early on pending writes"
     defer writer.deinit();
     const ep = try EntryPath.init(tier.root, 7);
     writer.inflight_path = ep.dirSlash();
-    defer writer.inflight_path = null;
+    writer.inflight_bytes = 4096;
+    defer {
+        writer.inflight_path = null;
+        writer.inflight_bytes = 0;
+    }
     tier.writer = &writer;
     defer tier.writer = null;
     tier.enforceBudget();
@@ -3161,21 +3165,25 @@ test "selectStoreTarget skips extend_idx for pinned or base .kvp sidecars" {
     try t.expectEqual(@as(?usize, null), tgt_pinned.extend_idx);
     tier.unpinKvpEntry(1);
 
-    // Delta parent base entry must NOT be extended in place.
-    try tier.entries.append(t.allocator, .{
-        .id = 2,
-        .tokens = &.{},
-        .kv_len = 0,
-        .has_tools = false,
-        .quant = .dense,
-        .bytes = 0,
-        .chunk_bytes = &.{},
-        .ssm_positions = &.{},
-        .ssm_bytes = &.{},
-        .last_used = 2,
-        .kvp_bytes = 4096,
-        .kvp_base = 1,
-    });
+    // Delta parent base entry must NOT be extended in place (child branches off the shared prefix).
+    {
+        const child_toks = try t.allocator.dupe(u32, &.{ 1, 2, 3, 4, 9, 10 });
+        errdefer t.allocator.free(child_toks);
+        try tier.entries.append(t.allocator, .{
+            .id = 2,
+            .tokens = child_toks,
+            .kv_len = 6,
+            .has_tools = false,
+            .quant = .dense,
+            .bytes = 0,
+            .chunk_bytes = &.{},
+            .ssm_positions = &.{},
+            .ssm_bytes = &.{},
+            .last_used = 2,
+            .kvp_bytes = 4096,
+            .kvp_base = 1,
+        });
+    }
     const tgt_base = tier.selectStoreTarget(toks2, 6, false, .dense, .{ .key = 0, .start = null }, null, null, &.{});
     try t.expectEqual(@as(?usize, null), tgt_base.extend_idx);
 }
@@ -3241,10 +3249,19 @@ test "refreshDiskBudget enforces deferred sole over-budget entry even when space
         .ssm_bytes = &.{},
         .last_used = 1,
     });
+    var ep = try EntryPath.init(tier.root, 11);
+    try tier.fs.mkdirp(ep.dir());
+    const payload: [4096]u8 = @splat(0xAB);
+    try tier.fs.writeInPlace(try ep.chunk(0), &payload, .kv);
+
     var writer = @import("kv_disk_writer.zig").Writer.init(t.allocator, t.io);
     defer writer.deinit();
-    const ep = try EntryPath.init(tier.root, 11);
     writer.inflight_path = ep.dirSlash();
+    writer.inflight_bytes = 4096;
+    defer {
+        writer.inflight_path = null;
+        writer.inflight_bytes = 0;
+    }
     tier.writer = &writer;
     defer tier.writer = null;
     tier.enforceBudget();
@@ -3253,6 +3270,7 @@ test "refreshDiskBudget enforces deferred sole over-budget entry even when space
 
     // Once the background writer drains, refreshDiskBudgetIfDue must re-run enforcement.
     writer.inflight_path = null;
+    writer.inflight_bytes = 0;
     try t.expect(tier.refreshDiskBudgetIfDue());
     try t.expect(!tier.budget_deferred);
     try t.expectEqual(@as(usize, 0), tier.entryCount());

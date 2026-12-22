@@ -912,7 +912,7 @@ test "dsv41 plan: dry probes start zero Engram prefetches on uncached tables, ca
         defer m.decode_engram_ahead = ahead_was;
         m.decode_engram_ahead = true;
 
-        var saved_caches: [engram.max_modules]?*engram.RowCache = @splat(null);
+        var saved_caches: [engram.max_modules]?*@import("../engram_store_types.zig").RowCache = @splat(null);
         var reads = std.atomic.Value(u64).init(0);
         for (m.engrams, 0..) |*e, i| {
             saved_caches[i] = e.table.cache;
@@ -1606,6 +1606,11 @@ test "dsv41 plan: GroupTicks.covering collapses 3D Cartesian product to 1D ortho
 
 test "dsv41 macro: GPU run() matches chunked wideState+wideAhead for both final and state-only modes, and kv_offload disables macro (DSV41_STQ_TINY)" {
     try mlx.requireGpu();
+    // Pin MoE precision tier so sub_rows=24 (nslots<=16*E) and macro n_total=48/66 (nslots>16*E)
+    // do not straddle the F16 KPAR <-> INT8 boundary on the 256-dim tiny fixture.
+    const prev_i8 = exl3.kernels.int8_moe_force;
+    exl3.kernels.int8_moe_force = true;
+    defer exl3.kernels.int8_moe_force = prev_i8;
     const per_expert: u64 = 256 * 128 * 3 * 64 / 128;
     var pack = try Packed.openWithBudget("DSV41_STQ_TINY", false, 3 * 8 * per_expert);
     defer pack.deinit();
@@ -1800,6 +1805,9 @@ test "dsv41 macro: GPU run() matches chunked wideState+wideAhead for both final 
 
 test "dsv41 macro: GPU cross-sub-batch tail concat (last_sb.len < window) with warm odd p0 matches wideState+wideAhead (DSV41_STQ_TINY)" {
     try mlx.requireGpu();
+    const prev_i8 = exl3.kernels.int8_moe_force;
+    exl3.kernels.int8_moe_force = true;
+    defer exl3.kernels.int8_moe_force = prev_i8;
     const per_expert: u64 = 256 * 128 * 3 * 64 / 128;
     var pack = try Packed.openWithBudget("DSV41_STQ_TINY", false, 3 * 8 * per_expert);
     defer pack.deinit();
@@ -1883,6 +1891,9 @@ test "dsv41 macro: GPU cross-sub-batch tail concat (last_sb.len < window) with w
 
 test "dsv41 macro: GPU vision parity matches chunked wideState+wideAhead across boundary span, warm offset, mixed tail concat, exhausted literal, and state-only (DSV41_STQ_TINY)" {
     try mlx.requireGpu();
+    const prev_i8 = exl3.kernels.int8_moe_force;
+    exl3.kernels.int8_moe_force = true;
+    defer exl3.kernels.int8_moe_force = prev_i8;
     const per_expert: u64 = 256 * 128 * 3 * 64 / 128;
     var pack = try Packed.openWithBudget("DSV41_STQ_TINY", false, 3 * 8 * per_expert);
     defer pack.deinit();
@@ -2264,14 +2275,14 @@ test "dsv41 plan: effectiveHoistMaxNc mirrors FP4 hoist eligibility across geome
     const kernels = @import("dsv41_kernels.zig");
     const offload = @import("dsv41_offload.zig");
 
-    const saved_cap = kernels.hoist_fp4_max_nc_override;
-    const saved_qtile = kernels.attn_qtile_override;
+    const saved_cap = kernels.shared().hoist_fp4_max_nc_override;
+    const saved_qtile = kernels.shared().attn_qtile_override;
     defer {
-        kernels.hoist_fp4_max_nc_override = saved_cap;
-        kernels.attn_qtile_override = saved_qtile;
+        kernels.shared().hoist_fp4_max_nc_override = saved_cap;
+        kernels.shared().attn_qtile_override = saved_qtile;
     }
-    kernels.hoist_fp4_max_nc_override = null;
-    kernels.attn_qtile_override = null;
+    kernels.shared().hoist_fp4_max_nc_override = null;
+    kernels.shared().attn_qtile_override = null;
 
     var m: dsv41_model.Model = undefined;
     m.cfg = try cfg_mod.parseText(cfg_mod.release_config);
@@ -2322,11 +2333,11 @@ test "dsv41 plan: effectiveHoistMaxNc mirrors FP4 hoist eligibility across geome
 
     // Non-NAX path with D = 512 still hoists even if attn_qtile_override is false.
     m.attn_nax = false;
-    kernels.attn_qtile_override = false;
+    kernels.shared().attn_qtile_override = false;
     try testing.expectEqual(@as(usize, 65_536), dsv41_plan.effectiveHoistMaxNc(&m, 512));
 
     // Explicit cap = 0 disables hoisting.
-    kernels.hoist_fp4_max_nc_override = 0;
+    kernels.shared().hoist_fp4_max_nc_override = 0;
     try testing.expectEqual(@as(usize, 0), dsv41_plan.effectiveHoistMaxNc(&m, 512));
 }
 

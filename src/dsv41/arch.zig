@@ -350,6 +350,10 @@ pub fn archWarmMarker(
         d.addInt("kv offload slabs", rt.n_slabs);
     }
     d.addInt("dspark", @intFromBool(m.dspark != null));
+    if (m.lookup_spec and m.dspark == null) {
+        d.addInt("lookup spec", 1);
+        d.addInt("lookup verify max", dsv41_plan.verifyMax(m));
+    }
     if (m.dspark) |ds_w| {
         d.addInt("dspark main_proj", linRateTag(ds_w.main_proj));
         d.addInt("dspark stq", ds_w.stq.len);
@@ -363,7 +367,10 @@ pub fn archWarmMarker(
     d.addInt("spill pools", @intFromBool(m.cfg.spill_pools));
     if (m.cfg.non_bos_mask.has_any) d.addInt("non bos guard", 1);
     d.addInt("lent routes", @intFromBool(if (stq) |st| st.engine.borrow_from < st.engine.layers.len else false));
-    if (m.fused) d.add("hc expand", @tagName(@import("dsv41_kernels.zig").hcExpandMode()));
+    const dsv41_kernels = @import("dsv41_kernels.zig");
+    if (m.fused) d.add("hc expand", @tagName(dsv41_kernels.hcExpandMode()));
+    if (dsv41_kernels.attnSmatOn()) d.addInt("attn smat", 1);
+    if (dsv41_kernels.indexSmatOn()) d.addInt("index smat", 1);
     d.addInt("wide arms", if (m.cfg.wide_arms) |wa|
         (@as(u64, @intFromBool(wa.expand_fused)) | (@as(u64, @intFromBool(wa.engram_fused)) << 1) | (@as(u64, @intFromBool(wa.grouped_heads)) << 2))
     else
@@ -493,7 +500,7 @@ pub fn planBuild(xfm: Model) !void {
     const p = m.recorded.?;
     const chunk = @min(@import("../prefill_plan.zig").widestPrefillWidth(&xfm.config), p.reach);
     _ = try dsv41_plan.regionAt(m, p, chunk);
-    const alias_eng = if (xfm.config.tail_alias_wide_arena)
+    const alias_eng = if (xfm.config.tail_alias_wide_arena or (@import("builtin").is_test and dsv41_plan.force_alias_for_test))
         dsv41_plan.aliasEngineForServing(xfm.expert_stream)
     else
         null;
@@ -640,6 +647,24 @@ test "dsv41 arch: archWarmMarker distinguishes prefill width, joined rows, visio
     var m_guard = m;
     m_guard.cfg.non_bos_mask = config_file.NonBosMask.builtin1214();
     try std.testing.expect(!std.mem.eql(u8, &base, &archWarmMarker(scope, &cfg, &m_guard, null, null, 2048)));
+    {
+        const dsv41_kernels = @import("dsv41_kernels.zig");
+        const prev_attn = dsv41_kernels.attn_smat_override;
+        const prev_idx = dsv41_kernels.index_smat_override;
+        defer {
+            dsv41_kernels.attn_smat_override = prev_attn;
+            dsv41_kernels.index_smat_override = prev_idx;
+        }
+        dsv41_kernels.attn_smat_override = true;
+        dsv41_kernels.index_smat_override = false;
+        const mk_attn = archWarmMarker(scope, &cfg, &m, null, null, 2048);
+        try std.testing.expect(!std.mem.eql(u8, &base, &mk_attn));
+        dsv41_kernels.attn_smat_override = false;
+        dsv41_kernels.index_smat_override = true;
+        const mk_idx = archWarmMarker(scope, &cfg, &m, null, null, 2048);
+        try std.testing.expect(!std.mem.eql(u8, &base, &mk_idx));
+        try std.testing.expect(!std.mem.eql(u8, &mk_attn, &mk_idx));
+    }
 }
 
 test "dsv41 arch: residentExtra keeps the Auto Engram bill stable across --memory-budget-gb on 256/512 GiB Macs" {
@@ -886,6 +911,7 @@ pub const spec_traits: SpecTypes = traits.make(
         .kinds = &drafter.kinds,
         .head_kind = drafter.head_kind,
         .head_of = drafter.headOf,
+        .lookup_only = drafter.lookupOnly,
         .drafter_diag = drafter.drafterDiag,
         .stage_block = drafter.stageBlock,
         .solo_cost_priors = drafter.soloCostPriors,
@@ -998,7 +1024,6 @@ fn checkLoopScheduleFailure(depth: u32, oom: bool) !void {
         .gpa = t.allocator,
         .s = .{},
         .cfg = try config_file.parseText(config_file.release_config),
-        .on_engine = false,
         .act = .bfloat16,
         .qat_on = false,
         .embed = undefined,
@@ -1011,7 +1036,7 @@ fn checkLoopScheduleFailure(depth: u32, oom: bool) !void {
     };
     m.cfg.layers = layers.len;
     m.cfg.setLoopStats(1, 64);
-    xfm.arch_state.dsv41.model = &m;
+    dsv41_state.of(&xfm).model = &m;
     xfm.config.loop = .{ .active = true, .depth = 2, .cd_omega = lp.cd_omega };
     const before = xfm.config.loop;
     var config = xfm.config;
@@ -1033,4 +1058,43 @@ fn checkLoopScheduleFailure(depth: u32, oom: bool) !void {
     try t.expectEqualDeep(before, xfm.config.loop);
     try t.expectEqualDeep(before, config.loop);
     try t.expectEqual(if (oom) @as(usize, 7) else 0, xfm.moe_seq_offset);
+}
+
+test "dsv41 archWarmMarker: toggling lookup_spec and changing width_cap invalidate the warm marker" {
+    const t = std.testing;
+    const dsv41_model = @import("dsv41_model.zig");
+    const lookup_spec = @import("../lookup_spec.zig");
+    lookup_spec.resetForTest();
+    defer lookup_spec.resetForTest();
+
+    var own = try config_file.parseText(config_file.release_config);
+    own.expert_dec = .{ .codebook = .pair1, .window = .w16, .table = null };
+    own.trunk_dec = .{ .codebook = .spec1, .window = .w16, .table = null };
+    var cfg: Config = .{ .model_type = "deepseek_v41" };
+    config_file.set(&cfg, own);
+    var m: dsv41_model.Model = .{
+        .gpa = t.allocator,
+        .s = .{},
+        .cfg = own,
+        .act = .bfloat16,
+        .qat_on = false,
+        .embed = .{ .w = .{ .ctx = null }, .scales = .{ .ctx = null }, .biases = .{ .ctx = null } },
+        .head = .{ .w = .{ .ctx = null } },
+        .norm = .{ .ctx = null },
+        .layers = &.{},
+        .rope_plain = undefined,
+        .rope_yarn = undefined,
+    };
+    m.dspark = null;
+    m.lookup_spec = false;
+    const scope = "5c0pe5c0pe5c0pe5".*;
+
+    const plain_marker = archWarmMarker(scope, &cfg, &m, null, null, 2048);
+    m.lookup_spec = true;
+    const lookup8_marker = archWarmMarker(scope, &cfg, &m, null, null, 2048);
+    try t.expect(!std.mem.eql(u8, &plain_marker, &lookup8_marker));
+
+    lookup_spec.resetForTestWith(.{ .width_cap = 4, .max_draft = 3 });
+    const lookup4_marker = archWarmMarker(scope, &cfg, &m, null, null, 2048);
+    try t.expect(!std.mem.eql(u8, &lookup8_marker, &lookup4_marker));
 }

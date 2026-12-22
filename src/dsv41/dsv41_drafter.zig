@@ -16,8 +16,17 @@ pub const head_kind: spec_kind.Kind = .dspark;
 /// model exclusively (`ownsModuleDecodeState`).
 pub const Head = *Trunk;
 
+/// The head of a load with DSpark's stages, or of a head-less lookup load (`lookup_spec.zig`): its rounds are the same
+/// verify rounds with lookup drafts only, so the scheduler wires them as it wires DSpark's.
 pub fn headOf(xfm: *Trunk, _: bool, _: ?*anyopaque) ?Head {
-    return if (dsv41_state.modelOf(xfm)) |m| (if (m.dspark != null) xfm else null) else null;
+    const m = dsv41_state.modelOf(xfm) orelse return null;
+    return if (m.dspark != null or m.lookup_spec) xfm else null;
+}
+
+/// True when the drafter handle is a head-less lookup-only load (`--no-mtp` on a width-exact pack).
+pub fn lookupOnly(xfm: *Trunk) bool {
+    const m = dsv41_state.modelOf(xfm) orelse return false;
+    return m.lookup_spec and m.dspark == null;
 }
 
 pub const diag_env: [:0]const u8 = "SUSHI_DSV41_DSPARK_ROWS";
