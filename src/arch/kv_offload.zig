@@ -1072,6 +1072,7 @@ pub fn kvpSnapshotPages(
         .max_pages = max_pages_snap,
         .gov = gov,
         .verify_reads = false,
+        .live_instance_id = kv_offload_mod.store.nextLiveInstanceId(),
     });
     defer snap_store.close();
 
@@ -1459,6 +1460,11 @@ pub fn OffloadEngine(comptime Rt: type) type {
                     rt.slot_req_gen[i] = gen;
                     rt.manager.beginRequest(slot, gen, null) catch |e| {
                         rt.slot_free[i] = true;
+                        if (!@import("builtin").is_test) {
+                            @import("../log.zig").err("[kv-offload] beginRequest(slot={d}, gen={d}, dir={s}) failed: {s}\n", .{
+                                slot, gen, rt.manager.opts.dir orelse "<none>", @errorName(e),
+                            });
+                        }
                         return e;
                     };
                     for (0..@as(usize, rt.n_layers)) |k| {

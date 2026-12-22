@@ -859,7 +859,14 @@ pub const Runtime = struct {
         if (base != null and self.direct_lut_active.load(.acquire)) {
             try self.transitionFromDirectLut(api.stream());
         }
-        try self.manager.beginRequest(req_slot, req_gen, base);
+        self.manager.beginRequest(req_slot, req_gen, base) catch |e| {
+            if (!@import("builtin").is_test) {
+                @import("../log.zig").err("[kv-offload] beginRequest(slot={d}, gen={d}, dir={s}) failed: {s}\n", .{
+                    req_slot, req_gen, self.manager.opts.dir orelse "<none>", @errorName(e),
+                });
+            }
+            return e;
+        };
         self.slot_active[req_slot] = true;
         self.slot_gen[req_slot] = req_gen;
         self.last_decode_layer[req_slot] = std.math.maxInt(u8);
