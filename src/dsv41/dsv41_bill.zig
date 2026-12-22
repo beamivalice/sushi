@@ -665,10 +665,13 @@ pub fn ledgerTerms(config: *const model_mod.ModelConfig, kv_bits: u64, chunk: u6
 }
 
 /// Widest default prefill chunk for Cooler static-bill loads when memory budget permits:
-/// allows `chooseLedgerPrefillChunk` to pick 8,192 on high-memory hosts while stepping down cleanly
-/// (`8192 -> 4096 -> 2048 -> 1024 -> 512`) on tighter hosts.
+/// picks 16,384 on >= 192 GiB hosts (where the +4 GiB wide arena fits with headroom and raises
+/// DSv4.1-Flash prefill throughput) and 8,192 on smaller hosts, while stepping down cleanly
+/// along the rung ladder on tighter budgets.
 pub fn ledgerWideChunkMax(config: *const model_mod.ModelConfig) ?u32 {
     _ = config;
+    const total_mem = @import("../status.zig").getTotalMemBytes();
+    if (total_mem >= dsv41_config.wide_chunk_16k_min_mem_bytes) return dsv41_config.widest_chunk;
     return dsv41_config.default_wide_chunk;
 }
 

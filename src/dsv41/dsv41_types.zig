@@ -204,7 +204,7 @@ pub const Stq = struct {
         const rows: c_int = @intCast(@divExact(mlx.mlx_array_size(x), @as(usize, @intCast(in))));
         const x2 = if (sh.len == 2) x else try sc.reshape(x, &.{ rows, in });
         const bound = if (self.geo != null and dt == .bfloat16) try exl3.linear.linearGeo(sc.s, x2, rows, self.p, self.geo.?, self.dec, .{ .rows = sc.rows }) else null;
-        const y = try sc.keep(bound orelse try exl3.linear.linearWith(sc.s, x2, self.p, self.dec, .{ .rows = sc.rows, .decoded_billed = true, .decoded_max_weights = 1 << 26 }));
+        const y = try sc.keep(bound orelse try exl3.linear.linearWith(sc.s, x2, self.p, self.dec, .{ .rows = sc.rows, .decoded_billed = true, .decoded_max_weights = 1 << 27 }));
         if (sh.len == 2 and mlx.mlx_array_dtype(y) == dt) return y;
         var shape: [8]c_int = undefined;
         @memcpy(shape[0..sh.len], sh);

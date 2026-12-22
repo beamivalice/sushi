@@ -478,12 +478,12 @@ pub fn stqProjPeak(prep: u64, dec: u64, out_bytes: u64, fused_i8: bool) u64 {
 }
 
 /// Transient decoded bank allocated once for `Stq.apply` / `Stq.applyGrouped` / `linearGroupedRows`:
-/// 1-byte `int8` via `decodeDenseI8` when dense INT8 fast is active (`L >= DENSE_I8_FAST_MIN_ROWS`, up to `2 * (1 << 26)` weights),
-/// or 2-byte `f16` via `trunk_gemm.decodeDense` on the FP16 path (`L >= DECODED_MIN_ROWS`, up to `1 << 26` weights).
+/// 1-byte `int8` via `decodeDenseI8` when dense INT8 fast is active (`L >= DENSE_I8_FAST_MIN_ROWS`, up to `2 * (1 << 27)` weights),
+/// or 2-byte `f16` via `trunk_gemm.decodeDense` on the FP16 path (`L >= DECODED_MIN_ROWS`, up to `1 << 27` weights).
 pub fn decodedTrunkWeight(c: anytype, L: u64, in_dim: u64, out_dim: u64, groups: u64) u64 {
     const weights = groups * in_dim * out_dim;
-    if (trunkProjInt8Active(c, in_dim, out_dim)) return decodedI8Weight(c, L, weights, 1 << 26);
-    return decodedWeight(c, L, weights, 1 << 26);
+    if (trunkProjInt8Active(c, in_dim, out_dim)) return decodedI8Weight(c, L, weights, 1 << 27);
+    return decodedWeight(c, L, weights, 1 << 27);
 }
 
 /// Transient decoded bank allocated once for `rate_groups.sharedGemm`:
