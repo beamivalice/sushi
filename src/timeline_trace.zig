@@ -114,7 +114,7 @@ var dropped_records: std.atomic.Value(u64) = .init(0);
 
 /// Fast-path check: single acquire load once initialized.
 pub inline fn enabled() bool {
-    if (comptime split.call_cooler_extern) return cooler_call.call("tl_enabled", .{});
+    if (comptime split.call_cooler_extern) return cooler_call.callTyped("tl_enabled", @TypeOf(enabled), .{});
     const s = state.load(.acquire);
     if (s != 0) return s == 2;
     return initFromEnv();
@@ -123,7 +123,7 @@ pub inline fn enabled() bool {
 /// Optional Metal 4 per-dispatch timestamp granularity (`0 = relaxed`, `1 = precise`, `null = disabled`).
 /// Controlled by `SUSHI_TIMELINE_DISPATCH` (`1`/`true`/`precise` -> 1, `relaxed` -> 0) when `SUSHI_TIMELINE_TRACE` is set.
 pub inline fn dispatchGranularity() ?u8 {
-    if (comptime split.call_cooler_extern) return cooler_call.call("tl_dispatchGranularity", .{});
+    if (comptime split.call_cooler_extern) return cooler_call.callTyped("tl_dispatchGranularity", @TypeOf(dispatchGranularity), .{});
     if (!enabled()) return null;
     const d = dispatch_state.load(.acquire);
     if (d != 0) return switch (d) {
@@ -294,18 +294,18 @@ fn flushLocked() void {
 
 /// Number of dropped records/flushes due to buffer overflow or I/O errors since process/test start.
 pub fn droppedCount() u64 {
-    if (comptime split.call_cooler_extern) return cooler_call.call("tl_droppedCount", .{});
+    if (comptime split.call_cooler_extern) return cooler_call.callTyped("tl_droppedCount", @TypeOf(droppedCount), .{});
     return dropped_records.load(.acquire);
 }
 
 pub fn noteDropped() void {
-    if (comptime split.call_cooler_extern) return cooler_call.call("tl_noteDropped", .{});
+    if (comptime split.call_cooler_extern) return cooler_call.callTyped("tl_noteDropped", @TypeOf(noteDropped), .{});
     _ = dropped_records.fetchAdd(1, .monotonic);
 }
 
 /// Flush any buffered JSONL records to disk. Safe to call when disabled.
 pub fn flush() void {
-    if (comptime split.call_cooler_extern) return cooler_call.call("tl_flush", .{});
+    if (comptime split.call_cooler_extern) return cooler_call.callTyped("tl_flush", @TypeOf(flush), .{});
     if (state.load(.acquire) != 2) return;
     _ = std.c.pthread_mutex_lock(&sample_mu);
     flushSamplesLocked();
@@ -317,7 +317,7 @@ pub fn flush() void {
 
 /// Append a pre-formatted batch of complete JSONL lines under a single mutex acquisition.
 pub fn appendBatch(chunk: []const u8) void {
-    if (comptime split.call_cooler_extern) return cooler_call.call("tl_appendBatch", .{chunk});
+    if (comptime split.call_cooler_extern) return cooler_call.callTyped("tl_appendBatch", @TypeOf(appendBatch), .{chunk});
     if (chunk.len == 0 or state.load(.acquire) != 2) return;
     _ = std.c.pthread_mutex_lock(&mu);
     defer _ = std.c.pthread_mutex_unlock(&mu);
@@ -635,7 +635,7 @@ var next_batch_id: std.atomic.Value(u64) = .init(1);
 
 /// Monotonic batch ID for correlating multi-worker FillPool `ssd.pread` spans.
 pub inline fn nextBatchId() u64 {
-    if (comptime split.call_cooler_extern) return cooler_call.call("tl_nextBatchId", .{});
+    if (comptime split.call_cooler_extern) return cooler_call.callTyped("tl_nextBatchId", @TypeOf(nextBatchId), .{});
     return next_batch_id.fetchAdd(1, .monotonic);
 }
 
@@ -1275,7 +1275,7 @@ fn parseCpuSampleUs() u64 {
 /// Registers the calling inference thread for opt-in `CLOCK_UPTIME_RAW` frame-pointer sampling when
 /// `SUSHI_TIMELINE_TRACE` and `SUSHI_TIMELINE_CPU_SAMPLE_US` are set. Zero cost when unset.
 pub fn registerMainThread() void {
-    if (comptime split.call_cooler_extern) return cooler_call.call("tl_registerMainThread", .{});
+    if (comptime split.call_cooler_extern) return cooler_call.callTyped("tl_registerMainThread", @TypeOf(registerMainThread), .{});
     if (comptime builtin.os.tag != .macos or builtin.cpu.arch != .aarch64) return;
     if (!enabled()) return;
     const us = parseCpuSampleUs();
@@ -1322,7 +1322,7 @@ fn stopSampler(exiting: bool) void {
 }
 
 pub fn stopCpuSampler() void {
-    if (comptime split.call_cooler_extern) return cooler_call.call("tl_stopCpuSampler", .{});
+    if (comptime split.call_cooler_extern) return cooler_call.callTyped("tl_stopCpuSampler", @TypeOf(stopCpuSampler), .{});
     stopSampler(false);
 }
 

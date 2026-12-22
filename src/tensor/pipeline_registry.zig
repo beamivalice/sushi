@@ -22,17 +22,17 @@ pub var generation: u64 = 0;
 pub var lost: u32 = 0;
 
 pub fn generationCount() u64 {
-    if (comptime split.call_cooler_extern) return cooler_call.call("reg_generationCount", .{});
+    if (comptime split.call_cooler_extern) return cooler_call.callTyped("reg_generationCount", @TypeOf(generationCount), .{});
     return generation;
 }
 
 pub fn lostCount() u32 {
-    if (comptime split.call_cooler_extern) return cooler_call.call("reg_lostCount", .{});
+    if (comptime split.call_cooler_extern) return cooler_call.callTyped("reg_lostCount", @TypeOf(lostCount), .{});
     return lost;
 }
 
 pub fn recipes() []const Recipe {
-    if (comptime split.call_cooler_extern) return cooler_call.call("reg_recipes", .{});
+    if (comptime split.call_cooler_extern) return cooler_call.callTyped("reg_recipes", @TypeOf(recipes), .{});
     return recorded.items;
 }
 
@@ -94,7 +94,7 @@ fn has(r: Recipe, h: u64) bool {
 }
 
 pub fn record(r: Recipe) void {
-    if (comptime split.call_cooler_extern) return cooler_call.call("reg_record", .{r});
+    if (comptime split.call_cooler_extern) return cooler_call.callTyped("reg_record", @TypeOf(record), .{r});
     const h = recipeHash(r);
     if (has(r, h)) return;
     const owned = dupeRecipe(r) catch {
@@ -115,7 +115,7 @@ pub fn record(r: Recipe) void {
 var stock: std.StringHashMapUnmanaged(struct { pipeline: metal.Pipeline, recipe: Recipe }) = .empty;
 
 pub fn putStock(r: Recipe, pipeline: metal.Pipeline) error{OutOfMemory}!bool {
-    if (comptime split.call_cooler_extern) return cooler_call.call("reg_putStock", .{ r, pipeline });
+    if (comptime split.call_cooler_extern) return cooler_call.callTyped("reg_putStock", @TypeOf(putStock), .{ r, pipeline });
     if (stock.contains(r.key)) return false;
     const owned = try dupeRecipe(r);
     errdefer freeRecipe(owned);
@@ -124,18 +124,18 @@ pub fn putStock(r: Recipe, pipeline: metal.Pipeline) error{OutOfMemory}!bool {
 }
 
 pub fn inStock(key: []const u8) bool {
-    if (comptime split.call_cooler_extern) return cooler_call.call("reg_inStock", .{key});
+    if (comptime split.call_cooler_extern) return cooler_call.callTyped("reg_inStock", @TypeOf(inStock), .{key});
     return stock.contains(key);
 }
 
 /// Tests only: remove a preloaded stock entry so a test can re-exercise preload from a manifest.
 pub fn forgetStock(key: []const u8) void {
-    if (comptime split.call_cooler_extern) return cooler_call.call("reg_forgetStock", .{key});
+    if (comptime split.call_cooler_extern) return cooler_call.callTyped("reg_forgetStock", @TypeOf(forgetStock), .{key});
     if (stock.fetchRemove(key)) |kv| freeRecipe(kv.value.recipe);
 }
 
 pub fn takeStock(key: []const u8) ?metal.Pipeline {
-    if (comptime split.call_cooler_extern) return cooler_call.call("reg_takeStock", .{key});
+    if (comptime split.call_cooler_extern) return cooler_call.callTyped("reg_takeStock", @TypeOf(takeStock), .{key});
     const e = stock.get(key) orelse return null;
     record(e.recipe);
     return e.pipeline;
@@ -147,7 +147,7 @@ var pending_markers: std.ArrayList(Recipe) = .empty;
 var accepted_markers: std.ArrayList(Recipe) = .empty;
 
 pub fn putMarker(r: Recipe) error{OutOfMemory}!void {
-    if (comptime split.call_cooler_extern) return cooler_call.call("reg_putMarker", .{r});
+    if (comptime split.call_cooler_extern) return cooler_call.callTyped("reg_putMarker", @TypeOf(putMarker), .{r});
     try pending_markers.ensureUnusedCapacity(gpa, 1);
     pending_markers.appendAssumeCapacity(try dupeRecipe(r));
 }
@@ -160,7 +160,7 @@ var settled = false;
 
 /// The model of the settled manifest unloaded: a marker recorded from now belongs to the next load's manifest.
 pub fn manifestClosed() void {
-    if (comptime split.call_cooler_extern) return cooler_call.call("reg_manifestClosed", .{});
+    if (comptime split.call_cooler_extern) return cooler_call.callTyped("reg_manifestClosed", @TypeOf(manifestClosed), .{});
     settled = false;
 }
 
@@ -168,7 +168,7 @@ pub fn manifestClosed() void {
 /// dropped. A marker a warm recorded under the last load leaves `recorded` too, so the manifest written next holds
 /// this load's markers only; the early markers are this load's.
 pub fn settleMarkers(trusted: bool) void {
-    if (comptime split.call_cooler_extern) return cooler_call.call("reg_settleMarkers", .{trusted});
+    if (comptime split.call_cooler_extern) return cooler_call.callTyped("reg_settleMarkers", @TypeOf(settleMarkers), .{trusted});
     // Single-pass in-place compaction: the markers of the last load leave `recorded`, the recipes it made keep
     // their exact relative order. `orderedRemove` per marker made this O(R^2) over a load's ~2,300 recipes.
     var write_idx: usize = 0;
@@ -207,14 +207,14 @@ pub fn settleMarkers(trusted: bool) void {
 
 /// Whether a trusted manifest holds the marker `key`: the warm it names was made whole by recipes already made.
 pub fn takeMarker(key: []const u8) bool {
-    if (comptime split.call_cooler_extern) return cooler_call.call("reg_takeMarker", .{key});
+    if (comptime split.call_cooler_extern) return cooler_call.callTyped("reg_takeMarker", @TypeOf(takeMarker), .{key});
     for (accepted_markers.items) |m| if (std.mem.eql(u8, m.key, key)) return true;
     return false;
 }
 
 /// The warm named `key` has run in this process: its recipes are recorded, so this marks them whole.
 pub fn recordMarker(function: []const u8, key: []const u8) void {
-    if (comptime split.call_cooler_extern) return cooler_call.call("reg_recordMarker", .{ function, key });
+    if (comptime split.call_cooler_extern) return cooler_call.callTyped("reg_recordMarker", @TypeOf(recordMarker), .{ function, key });
     const r: Recipe = .{ .kind = .marker, .function = function, .key = key };
     if (settled) return record(r);
     const owned = dupeRecipe(r) catch {

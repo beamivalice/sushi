@@ -37,14 +37,11 @@ pub fn PayloadOf(comptime fns: type, comptime name: []const u8) type {
 }
 
 inline fn decodeError(comptime E: type, comptime sym: []const u8, ename: []const u8) E {
-    @setEvalBranchQuota(50_000);
     const es = @typeInfo(E).error_set;
     if (comptime es.error_names == null) {
         return err_name.toError(ename);
     } else {
-        inline for (es.error_names.?) |item_name| {
-            if (std.mem.eql(u8, ename, item_name)) return @field(E, item_name);
-        }
+        if (err_name.tryToErrorSet(E, ename)) |e| return e;
         if (comptime err_name.setHasEngineFailed(E)) {
             err_name.setLast(ename);
             return @field(E, "EngineFailed");
@@ -162,12 +159,76 @@ pub fn verifySigs(comptime sigs: type, comptime impls: type) void {
     }
 }
 
+fn fnvMixU64(h: *u64, v: u64) void {
+    var x = v;
+    for (0..8) |_| {
+        h.* ^= @as(u8, @truncate(x));
+        h.* *%= 0x100000001b3;
+        x >>= 8;
+    }
+}
+
+/// Fast, non-recursive 32-bit FNV-1a ABI signature fingerprint of `Fn` encoded as 8 lowercase hex
+/// characters. Hashes `Args` size/align, parameter count, each parameter's type-kind/size/align,
+/// return payload type-kind/size/align, and error-union bit so caller/callee signature drift or
+/// copy-paste symbol typos fail immediately at link time.
+pub fn abiSigHex(comptime Fn: type) [8]u8 {
+    return comptime blk: {
+        const fi = @typeInfo(Fn).@"fn";
+        const Ret = fi.return_type.?;
+        const is_err = @typeInfo(Ret) == .error_union;
+        const Payload = switch (@typeInfo(Ret)) {
+            .error_union => |e| e.payload,
+            else => Ret,
+        };
+        const Args = std.meta.ArgsTuple(Fn);
+
+        var h: u64 = 0xcbf29ce484222325;
+        fnvMixU64(&h, @sizeOf(Args));
+        fnvMixU64(&h, @alignOf(Args));
+        fnvMixU64(&h, fi.param_types.len);
+        for (fi.param_types) |pt_opt| {
+            const P = pt_opt.?;
+            fnvMixU64(&h, @intFromEnum(@typeInfo(P)));
+            fnvMixU64(&h, @sizeOf(P));
+            fnvMixU64(&h, @alignOf(P));
+        }
+        fnvMixU64(&h, @intFromBool(is_err));
+        fnvMixU64(&h, @intFromEnum(@typeInfo(Payload)));
+        fnvMixU64(&h, @sizeOf(Payload));
+        fnvMixU64(&h, @alignOf(Payload));
+
+        const folded: u32 = @truncate(h ^ (h >> 32));
+        const alphabet = "0123456789abcdef";
+        var out: [8]u8 = undefined;
+        for (0..8) |i| {
+            const shift: u5 = @intCast((7 - i) * 4);
+            out[i] = alphabet[@as(usize, @intCast((folded >> shift) & 0xf))];
+        }
+        break :blk out;
+    };
+}
+
 /// Exports every declaration in `fns` under `prefix ++ name`. Call from the owning unit's
 /// `comptime` block.
 pub fn exportAll(comptime prefix: []const u8, comptime fns: type) void {
     @setEvalBranchQuota(20000);
     inline for (comptime std.meta.declarations(fns)) |decl_name| {
         @export(&Export(fns, decl_name).run, .{ .name = prefix ++ decl_name, .visibility = .hidden });
+    }
+}
+
+/// Exports every declaration in `fns` under `prefix ++ name ++ "_" ++ abiSigHex(@TypeOf(fn))`.
+/// Pairs with `callTyped(prefix ++ name ++ "_" ++ abiSigHex(Fn), Fn, args)` for link-time ABI
+/// signature enforcement.
+pub fn exportAllHashed(comptime prefix: []const u8, comptime fns: type) void {
+    @setEvalBranchQuota(50_000);
+    inline for (comptime std.meta.declarations(fns)) |decl_name| {
+        const F = FnOf(fns, decl_name);
+        @export(&Export(fns, decl_name).run, .{
+            .name = prefix ++ decl_name ++ "_" ++ abiSigHex(F),
+            .visibility = .hidden,
+        });
     }
 }
 

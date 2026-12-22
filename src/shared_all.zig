@@ -198,10 +198,13 @@ comptime {
     for (cells) |Cell| {
         _ = &Cell.keep;
     }
+    err_name.exportLookup();
+    _ = &err_name.keepLookup;
 }
 
 pub fn keep() void {
     shared_cell.keepAll(cells);
+    err_name.keepLookup();
     arch_vtable.keepRegisterRaw();
     arch_chat_vtable.keepRegisterRaw();
 }
