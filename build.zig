@@ -35,7 +35,7 @@ pub fn build(b: *std.Build) void {
     const optimize = b.standardOptimizeOption(.{});
     const strip_opt = b.option(bool, "strip", "Strip DWARF debug info (default: true for ReleaseFast/ReleaseSmall, false for Debug/ReleaseSafe)");
     const strip = resolveStrip(strip_opt, optimize);
-    const units_opt = b.option(bool, "units", "Compile host, server_api, engine, text_chat, engram, media, cooler, trellis, per-arch, and bento as separate parallel compilation units") orelse (target.result.os.tag == .macos);
+    const units_opt = b.option(bool, "units", "Compile host_http, host_cli_ops, mcp, server_api, engine, text_chat, engram, media, cooler, trellis, per-arch, and bento as separate parallel compilation units") orelse (target.result.os.tag == .macos);
     const no_metallib = b.option(bool, "no-metallib", "Skip compiling/installing sushi.metallib on `sushi` and `engine-dylib` (reuses primary build's sushi.metallib)") orelse false;
 
     const macos_sdk = deps.resolveMacosSdk(b, target);
@@ -201,7 +201,7 @@ pub fn build(b: *std.Build) void {
         break :blk b.addObject(.{ .name = "metallib_resolve_test", .root_module = mr_test_mod });
     } else null;
 
-    const units_step = b.step("units", "Compile host, server_api, engine, text_chat, engram, media, cooler, trellis, per-arch, bento, and metallib_resolve `.o` units (-Dunits=true) without linking");
+    const units_step = b.step("units", "Compile host_http, host_cli_ops, mcp, server_api, engine, text_chat, engram, media, cooler, trellis, per-arch, bento, and metallib_resolve `.o` units (-Dunits=true) without linking");
     if (shared_units) |su| {
         installSharedUnits(b, units_step, su);
         if (metallib_resolve_obj) |mr| {
@@ -238,16 +238,18 @@ pub fn build(b: *std.Build) void {
         const su = shared_units.?;
         // Longest-pole-first (LPT) unit registration so Zig schedules the 6 heaviest poles onto
         // Apple Silicon's 6 Super cores immediately.
-        link_mod.addObject(su.host);
         addSelectedArchObject(link_mod, su.dsv41_forward, archs, "dsv41");
         addSelectedArchObject(link_mod, su.dsv41, archs, "dsv41");
         addSelectedArchObject(link_mod, su.step5, archs, "step5");
         link_mod.addObject(su.engine);
+        link_mod.addObject(su.host_http);
         addSelectedArchObject(link_mod, su.qwen4_forward, archs, "qwen4");
         addSelectedArchObject(link_mod, su.qwen4, archs, "qwen4");
         link_mod.addObject(su.server_api);
         addSelectedArchObject(link_mod, su.mistral5, archs, "mistral5");
+        link_mod.addObject(su.host_cli_ops);
         link_mod.addObject(su.text_chat);
+        link_mod.addObject(su.mcp);
         link_mod.addObject(su.cooler);
         link_mod.addObject(su.trellis);
         link_mod.addObject(su.engram);
@@ -349,11 +351,11 @@ pub fn build(b: *std.Build) void {
                 .imports = dylib_imports,
             });
             attachEngineDeps(b, m, webp_obj, native_shims, target, macos_sdk_frameworks);
-            m.addObject(su.host);
             addSelectedArchObject(m, su.dsv41_forward, archs, "dsv41");
             addSelectedArchObject(m, su.dsv41, archs, "dsv41");
             addSelectedArchObject(m, su.step5, archs, "step5");
             m.addObject(su.engine);
+            m.addObject(su.host_http);
             addSelectedArchObject(m, su.qwen4_forward, archs, "qwen4");
             addSelectedArchObject(m, su.qwen4, archs, "qwen4");
             addSelectedArchObject(m, su.mistral5, archs, "mistral5");
@@ -930,7 +932,9 @@ fn addBuildOptions(
 const SharedUnits = struct {
     unit_opts_mod: *std.Build.Module,
     shared_cells: *std.Build.Step.Compile,
-    host: *std.Build.Step.Compile,
+    host_http: *std.Build.Step.Compile,
+    host_cli_ops: *std.Build.Step.Compile,
+    mcp: *std.Build.Step.Compile,
     server_api: *std.Build.Step.Compile,
     engine: *std.Build.Step.Compile,
     text_chat: *std.Build.Step.Compile,
@@ -1088,8 +1092,8 @@ fn addSharedUnits(b: *std.Build, cfg: SharedUnitsCfg) SharedUnits {
     });
     const trellis_obj = b.addObject(.{ .name = "trellis", .root_module = trellis_unit_mod });
 
-    const host_unit_mod = b.createModule(.{
-        .root_source_file = b.path("src/host_unit.zig"),
+    const host_http_unit_mod = b.createModule(.{
+        .root_source_file = b.path("src/host_http_unit.zig"),
         .target = cfg.target,
         .optimize = cfg.optimize,
         .strip = cfg.strip,
@@ -1101,11 +1105,44 @@ fn addSharedUnits(b: *std.Build, cfg: SharedUnitsCfg) SharedUnits {
             .{ .name = "ibv_shim", .module = cfg.tp_shim_mod },
         },
     });
-    host_unit_mod.addImport("module_root", host_unit_mod);
-    host_unit_mod.addIncludePath(b.path("src/tp"));
-    if (cfg.macos_sdk) |sdk| host_unit_mod.addSystemIncludePath(.{ .cwd_relative = b.fmt("{s}/usr/include", .{sdk}) });
-    _ = addTrellisClientModule(b, host_unit_mod, cfg.device_mod, cfg.trellis_spec_mod, cfg.target, cfg.optimize, cfg.strip);
-    const host_obj = b.addObject(.{ .name = "host", .root_module = host_unit_mod });
+    host_http_unit_mod.addImport("module_root", host_http_unit_mod);
+    host_http_unit_mod.addIncludePath(b.path("src/tp"));
+    if (cfg.macos_sdk) |sdk| host_http_unit_mod.addSystemIncludePath(.{ .cwd_relative = b.fmt("{s}/usr/include", .{sdk}) });
+    _ = addTrellisClientModule(b, host_http_unit_mod, cfg.device_mod, cfg.trellis_spec_mod, cfg.target, cfg.optimize, cfg.strip);
+    const host_http_obj = b.addObject(.{ .name = "host_http", .root_module = host_http_unit_mod });
+
+    const host_cli_ops_unit_mod = b.createModule(.{
+        .root_source_file = b.path("src/host_cli_ops_unit.zig"),
+        .target = cfg.target,
+        .optimize = cfg.optimize,
+        .strip = cfg.strip,
+        .link_libc = true,
+        .imports = &.{
+            .{ .name = "build_options", .module = unit_opts_mod },
+            .{ .name = "sushi_device", .module = cfg.device_mod },
+            .{ .name = "sushi_trellis_spec", .module = cfg.trellis_spec_mod },
+            .{ .name = "ibv_shim", .module = cfg.tp_shim_mod },
+        },
+    });
+    host_cli_ops_unit_mod.addImport("module_root", host_cli_ops_unit_mod);
+    host_cli_ops_unit_mod.addIncludePath(b.path("src/tp"));
+    if (cfg.macos_sdk) |sdk| host_cli_ops_unit_mod.addSystemIncludePath(.{ .cwd_relative = b.fmt("{s}/usr/include", .{sdk}) });
+    _ = addTrellisClientModule(b, host_cli_ops_unit_mod, cfg.device_mod, cfg.trellis_spec_mod, cfg.target, cfg.optimize, cfg.strip);
+    const host_cli_ops_obj = b.addObject(.{ .name = "host_cli_ops", .root_module = host_cli_ops_unit_mod });
+
+    const mcp_unit_mod = b.createModule(.{
+        .root_source_file = b.path("src/mcp_unit.zig"),
+        .target = cfg.target,
+        .optimize = cfg.optimize,
+        .strip = cfg.strip,
+        .link_libc = true,
+        .imports = &.{
+            .{ .name = "build_options", .module = unit_opts_mod },
+            .{ .name = "sushi_device", .module = cfg.device_mod },
+        },
+    });
+    mcp_unit_mod.addImport("module_root", mcp_unit_mod);
+    const mcp_obj = b.addObject(.{ .name = "mcp", .root_module = mcp_unit_mod });
 
     const server_api_unit_mod = b.createModule(.{
         .root_source_file = b.path("src/server_api_unit.zig"),
@@ -1294,7 +1331,9 @@ fn addSharedUnits(b: *std.Build, cfg: SharedUnitsCfg) SharedUnits {
     return .{
         .unit_opts_mod = unit_opts_mod,
         .shared_cells = shared_cells_obj,
-        .host = host_obj,
+        .host_http = host_http_obj,
+        .host_cli_ops = host_cli_ops_obj,
+        .mcp = mcp_obj,
         .server_api = server_api_obj,
         .engine = engine_obj,
         .text_chat = text_chat_obj,
@@ -1331,16 +1370,18 @@ fn addSelectedArchObject(
 
 fn installSharedUnits(b: *std.Build, step: *std.Build.Step, su: SharedUnits) void {
     // Longest-pole-first (LPT) order.
-    step.dependOn(&b.addInstallFile(su.host.getEmittedBin(), "units/host.o").step);
     if (su.dsv41_forward) |o| step.dependOn(&b.addInstallFile(o.getEmittedBin(), "units/dsv41_forward.o").step);
     if (su.dsv41) |o| step.dependOn(&b.addInstallFile(o.getEmittedBin(), "units/dsv41.o").step);
     if (su.step5) |o| step.dependOn(&b.addInstallFile(o.getEmittedBin(), "units/step5.o").step);
     step.dependOn(&b.addInstallFile(su.engine.getEmittedBin(), "units/engine.o").step);
+    step.dependOn(&b.addInstallFile(su.host_http.getEmittedBin(), "units/host_http.o").step);
     if (su.qwen4_forward) |o| step.dependOn(&b.addInstallFile(o.getEmittedBin(), "units/qwen4_forward.o").step);
     if (su.qwen4) |o| step.dependOn(&b.addInstallFile(o.getEmittedBin(), "units/qwen4.o").step);
     step.dependOn(&b.addInstallFile(su.server_api.getEmittedBin(), "units/server_api.o").step);
     if (su.mistral5) |o| step.dependOn(&b.addInstallFile(o.getEmittedBin(), "units/mistral5.o").step);
+    step.dependOn(&b.addInstallFile(su.host_cli_ops.getEmittedBin(), "units/host_cli_ops.o").step);
     step.dependOn(&b.addInstallFile(su.text_chat.getEmittedBin(), "units/text_chat.o").step);
+    step.dependOn(&b.addInstallFile(su.mcp.getEmittedBin(), "units/mcp.o").step);
     if (su.bento) |o| step.dependOn(&b.addInstallFile(o.getEmittedBin(), "units/bento.o").step);
     if (su.bento_tune) |o| step.dependOn(&b.addInstallFile(o.getEmittedBin(), "units/bento_tune.o").step);
     if (su.bento_codecs) |o| step.dependOn(&b.addInstallFile(o.getEmittedBin(), "units/bento_codecs.o").step);
@@ -1357,16 +1398,18 @@ fn installSharedUnits(b: *std.Build, step: *std.Build.Step, su: SharedUnits) voi
 
 fn addSharedUnitsCheck(b: *std.Build, step: *std.Build.Step, su: SharedUnits) void {
     // Longest-pole-first (LPT) order.
-    step.dependOn(&b.addObject(.{ .name = "host", .root_module = su.host.root_module }).step);
     if (su.dsv41_forward) |o| step.dependOn(&b.addObject(.{ .name = "dsv41_forward", .root_module = o.root_module }).step);
     if (su.dsv41) |o| step.dependOn(&b.addObject(.{ .name = "dsv41", .root_module = o.root_module }).step);
     if (su.step5) |o| step.dependOn(&b.addObject(.{ .name = "step5", .root_module = o.root_module }).step);
     step.dependOn(&b.addObject(.{ .name = "engine", .root_module = su.engine.root_module }).step);
+    step.dependOn(&b.addObject(.{ .name = "host_http", .root_module = su.host_http.root_module }).step);
     if (su.qwen4_forward) |o| step.dependOn(&b.addObject(.{ .name = "qwen4_forward", .root_module = o.root_module }).step);
     if (su.qwen4) |o| step.dependOn(&b.addObject(.{ .name = "qwen4", .root_module = o.root_module }).step);
     step.dependOn(&b.addObject(.{ .name = "server_api", .root_module = su.server_api.root_module }).step);
     if (su.mistral5) |o| step.dependOn(&b.addObject(.{ .name = "mistral5", .root_module = o.root_module }).step);
+    step.dependOn(&b.addObject(.{ .name = "host_cli_ops", .root_module = su.host_cli_ops.root_module }).step);
     step.dependOn(&b.addObject(.{ .name = "text_chat", .root_module = su.text_chat.root_module }).step);
+    step.dependOn(&b.addObject(.{ .name = "mcp", .root_module = su.mcp.root_module }).step);
     if (su.bento) |o| step.dependOn(&b.addObject(.{ .name = "bento", .root_module = o.root_module }).step);
     if (su.bento_tune) |o| step.dependOn(&b.addObject(.{ .name = "bento_tune", .root_module = o.root_module }).step);
     if (su.bento_codecs) |o| step.dependOn(&b.addObject(.{ .name = "bento_codecs", .root_module = o.root_module }).step);
@@ -1587,7 +1630,7 @@ fn addUnitChecks(b: *std.Build, cfg: UnitCheckCfg) void {
     const closure_run = b.addSystemCommand(if (closure_strict)
         &.{ "python3", "scripts/unit_closure.py", "--strict" }
     else
-        &.{ "python3", "scripts/unit_closure.py", "--report", "--enforce", "shared_cells,sushibar,gen-metallib,cooler,trellis,text_chat,qwen4,qwen4_forward,dsv41,dsv41_forward,step5,mistral5,bento,bento_tune,bento_codecs,bento_qwen4,bento_dsv41,bento_step5,bento_mistral5,engram,media,server_api,engine" });
+        &.{ "python3", "scripts/unit_closure.py", "--report", "--enforce", "shared_cells,sushibar,gen-metallib,cooler,trellis,text_chat,qwen4,qwen4_forward,dsv41,dsv41_forward,step5,mistral5,bento,bento_tune,bento_codecs,bento_qwen4,bento_dsv41,bento_step5,bento_mistral5,engram,media,server_api,engine,host_cli_ops,mcp" });
     closure_run.setCwd(b.path("."));
     closure_run.has_side_effects = true;
     const closure_step = b.step("unit-closure", "Audit per-unit @import closures, SCCs, and cross-unit leaks (scripts/unit_closure.py)");
@@ -1654,16 +1697,18 @@ fn addUnitChecks(b: *std.Build, cfg: UnitCheckCfg) void {
     };
 
     const globals_run = b.addSystemCommand(&.{ "python3", "scripts/unit_globals.py", "--verbose" });
-    globals_run.addFileArg(su.host.getEmittedBin());
     if (su.dsv41_forward) |o| globals_run.addFileArg(o.getEmittedBin());
     if (su.dsv41) |o| globals_run.addFileArg(o.getEmittedBin());
     if (su.step5) |o| globals_run.addFileArg(o.getEmittedBin());
     globals_run.addFileArg(su.engine.getEmittedBin());
+    globals_run.addFileArg(su.host_http.getEmittedBin());
     if (su.qwen4_forward) |o| globals_run.addFileArg(o.getEmittedBin());
     if (su.qwen4) |o| globals_run.addFileArg(o.getEmittedBin());
     globals_run.addFileArg(su.server_api.getEmittedBin());
     if (su.mistral5) |o| globals_run.addFileArg(o.getEmittedBin());
+    globals_run.addFileArg(su.host_cli_ops.getEmittedBin());
     globals_run.addFileArg(su.text_chat.getEmittedBin());
+    globals_run.addFileArg(su.mcp.getEmittedBin());
     if (su.bento) |o| globals_run.addFileArg(o.getEmittedBin());
     if (su.bento_tune) |o| globals_run.addFileArg(o.getEmittedBin());
     if (su.bento_codecs) |o| globals_run.addFileArg(o.getEmittedBin());

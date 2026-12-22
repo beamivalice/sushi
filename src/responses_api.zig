@@ -29,6 +29,7 @@ const request_admission = @import("request_admission.zig");
 const request_ingress = @import("request_ingress.zig");
 const reply_stream = @import("text_chat.zig").reply_stream;
 const stream_pump = @import("stream_pump.zig");
+const reply_pump = @import("reply_pump.zig");
 const request_media = @import("media_types.zig");
 const request_policy = @import("request_policy.zig");
 const io_util = @import("io_util.zig");
@@ -874,7 +875,7 @@ fn sendResponsesStreamStart(
     try http_conn.sendResponsesEvent(allocator, stream, seq_num, "response.in_progress", ip_payload);
 }
 
-const ResponsesReplyContext = stream_pump.SurfaceReplyContext;
+const ResponsesReplyContext = reply_pump.SurfaceReplyContext;
 
 /// Execute generation for `/v1/responses` (streaming deltas through `ReplyStream` + `ResponsesSink`,
 /// or non-streaming via scheduler). Returns `null` when a streaming client disconnected mid-decode.
@@ -917,7 +918,7 @@ fn runResponsesGeneration(
     };
 
     if (cfg.is_stream) {
-        var pr = try stream_pump.runSurfaceStream(allocator, stream, job, .{
+        var pr = try reply_pump.runSurfaceStream(allocator, stream, job, .{
             .keepalive_style = .sse_comment,
             .capture_token_ids = true,
             .capture_raw_text = true,

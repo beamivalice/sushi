@@ -561,6 +561,33 @@ fn contentLength(head: []const u8) FramingError!?usize {
     return found;
 }
 
+/// True when `url` starts with an `http://` or `https://` scheme (case-insensitive).
+pub fn hasHttpScheme(url: []const u8) bool {
+    return std.ascii.startsWithIgnoreCase(url, "http://") or std.ascii.startsWithIgnoreCase(url, "https://");
+}
+
+/// `ref` resolved against `base` when the result is an http(s) URL; null for
+/// fragments, other schemes (javascript:, mailto:, data:) and unresolvable refs.
+pub fn resolveUrl(allocator: std.mem.Allocator, base: ?[]const u8, ref_raw: []const u8) !?[]u8 {
+    const ref = std.mem.trim(u8, ref_raw, " \t\r\n");
+    if (ref.len == 0 or ref[0] == '#') return null;
+    if (hasHttpScheme(ref)) return try allocator.dupe(u8, ref);
+    const colon = std.mem.indexOfScalar(u8, ref, ':');
+    const delim = std.mem.indexOfAny(u8, ref, "/?#");
+    if (colon != null and (delim == null or colon.? < delim.?)) return null;
+    const b = base orelse return null;
+    if (!hasHttpScheme(b)) return null;
+    const scheme_end = std.mem.indexOf(u8, b, "://").?;
+    if (std.mem.startsWith(u8, ref, "//")) return try std.mem.concat(allocator, u8, &.{ b[0 .. scheme_end + 1], ref });
+    const authority_end = std.mem.indexOfAnyPos(u8, b, scheme_end + 3, "/?#") orelse b.len;
+    if (ref[0] == '/') return try std.mem.concat(allocator, u8, &.{ b[0..authority_end], ref });
+    const path_end = std.mem.indexOfAnyPos(u8, b, authority_end, "?#") orelse b.len;
+    if (ref[0] == '?') return try std.mem.concat(allocator, u8, &.{ b[0..path_end], ref });
+    const slash = std.mem.lastIndexOfScalar(u8, b[authority_end..path_end], '/') orelse
+        return try std.mem.concat(allocator, u8, &.{ b[0..authority_end], "/", ref });
+    return try std.mem.concat(allocator, u8, &.{ b[0 .. authority_end + slash + 1], ref });
+}
+
 test "http_head: a field is found whatever its whitespace and case, by its whole name" {
     const head = "POST /x HTTP/1.1\r\nContent-Length:16\r\nX-Pad:\t a \t\r\nhost: h\r\nContent-Type: t";
     try std.testing.expectEqualStrings("16", value(head, "content-length").?);

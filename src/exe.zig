@@ -17,9 +17,19 @@ pub const std_options: std.Options = .{
 };
 
 extern fn sushi_server_api_entry(idx: u32) callconv(.c) ?unit_call.Entry;
+extern fn sushi_cli_ops_entry(idx: u32) callconv(.c) ?unit_call.Entry;
+extern fn sushi_mcp_entry(idx: u32) callconv(.c) ?unit_call.Entry;
 
 fn linkServerApiEntry(idx: u32) callconv(.c) ?unit_call.Entry {
     return sushi_server_api_entry(idx);
+}
+
+fn linkCliOpsEntry(idx: u32) callconv(.c) ?unit_call.Entry {
+    return sushi_cli_ops_entry(idx);
+}
+
+fn linkMcpEntry(idx: u32) callconv(.c) ?unit_call.Entry {
+    return sushi_mcp_entry(idx);
 }
 
 comptime {
@@ -27,6 +37,8 @@ comptime {
     @import("version_abi.zig").exportProvider(version_options);
     @import("arch/units_link.zig").exportFor(build_options.archs);
     @export(&linkServerApiEntry, .{ .name = "sushi_link_server_api_entry", .visibility = .hidden });
+    @export(&linkCliOpsEntry, .{ .name = "sushi_link_cli_ops_entry", .visibility = .hidden });
+    @export(&linkMcpEntry, .{ .name = "sushi_link_mcp_entry", .visibility = .hidden });
 }
 
 extern fn sushi_host_main(argc: c_int, argv: [*]const [*:0]const u8, envp: [*:null]const ?[*:0]const u8) callconv(.c) u8;

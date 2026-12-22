@@ -13,6 +13,7 @@ const request_admission = @import("request_admission.zig");
 const request_ingress = @import("request_ingress.zig");
 const generation_stream = @import("generation_stream.zig");
 const stream_pump = @import("stream_pump.zig");
+const reply_pump = @import("reply_pump.zig");
 const reply_mod = @import("text_chat.zig").reply;
 const reply_stream = @import("text_chat.zig").reply_stream;
 const tool_progress = @import("text_chat.zig").tool_progress;
@@ -651,7 +652,7 @@ pub fn handleStreamingGeneration(
         .progress = stream_pump.ProgressTracker.init(job.prompt_ids.len),
     };
 
-    var pr = try stream_pump.runSurfaceStream(allocator, stream, job, .{
+    var pr = try reply_pump.runSurfaceStream(allocator, stream, job, .{
         .keepalive_style = .sse_comment,
         .capture_token_ids = include_usage,
         .capture_delivered_reasoning = include_usage,

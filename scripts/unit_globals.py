@@ -23,7 +23,9 @@ DATA_SECTION_RE = re.compile(r"\(__DATA,__(data|bss|common|thread_vars)\)")
 
 DEFAULT_OWNERS = (
     "shared_cells",
-    "host",
+    "host_http",
+    "host_cli_ops",
+    "mcp",
     "server_api",
     "engine",
     "text_chat",

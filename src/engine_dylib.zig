@@ -46,6 +46,7 @@ pub const host_cells = .{
     server_state.refusal_tls,
     metrics_mod.state_cell,
     model_discovery.stub_meta_cache_cell,
+    @import("mcp_types.zig").thinking_watchdog_cell,
 };
 
 pub fn keepUnitSharedCells() void {
