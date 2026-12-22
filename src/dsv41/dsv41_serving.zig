@@ -2477,7 +2477,7 @@ test "dsv41 microbatch: tpMicrobatchEnabledWith and microbatchSplit alignment" {
                 unreachable;
             }
             fn release(_: *anyopaque) void {}
-            fn allResident(ctx: *anyopaque) bool {
+            fn allResident(ctx: *anyopaque) callconv(.c) bool {
                 return @as(*const @This(), @ptrCast(@alignCast(ctx))).resident;
             }
         };

@@ -108,7 +108,7 @@ pub fn routedSumTapped(sc: *Scope, cfg: *const Config, act: mlx.mlx_dtype, x: A,
     const gate = try gatherQmm(sc, xe, banks.gate, uidx); // [L, k, 1, inter]
     const up = try gatherQmm(sc, xe, banks.up, uidx);
     const a = try sc.astype(try sc.mul(try clampedSwiglu(sc, gate, up, cfg.swiglu_limit), try sc.reshape(wts, &.{ ci(L), ci(k), 1, 1 })), act);
-    if (probe) |p| try p.tap.expert_act(p.tap.ctx, p.li, try sc.reshape(a, &.{ ci(L * k), ci(cfg.moe_inter) }), try sc.reshape(try sc.astype(p.ids, .int32), &.{ ci(L * k), 1 }));
+    if (probe) |p| try p.tap.callExpertAct(p.li, try sc.reshape(a, &.{ ci(L * k), ci(cfg.moe_inter) }), try sc.reshape(try sc.astype(p.ids, .int32), &.{ ci(L * k), 1 }));
     const dn = try gatherQmm(sc, a, banks.down, uidx); // [L, k, 1, d]
     return sc.sum(try sc.astype(try sc.reshape(dn, &.{ ci(L), ci(k), ci(d) }), .float32), 1, false);
 }
@@ -291,7 +291,7 @@ pub fn sharedExpert(sc: *Scope, sl: SharedLayer, h: A) !A {
             }
             break :act_blk try sc.astype(try clampedSwiglu(sc, g, u, sl.swiglu_limit), sl.act);
         } else try sc.astype(try clampedSwiglu(sc, g, u, sl.swiglu_limit), sl.act);
-        if (sl.tap) |t| try t.input(t.ctx, sl.li, .shared_act, act);
+        if (sl.tap) |t| try t.callInput(sl.li, .shared_act, act);
         return ly.shared[2].apply(sc, act);
     }
     const l = ll.?;
@@ -369,7 +369,7 @@ pub fn sharedExpert(sc: *Scope, sl: SharedLayer, h: A) !A {
         }
         break :blk try sc.astype(try clampedSwiglu(sc, g, u, sl.swiglu_limit), sl.act);
     };
-    if (sl.tap) |t| try t.input(t.ctx, sl.li, .shared_act, act);
+    if (sl.tap) |t| try t.callInput(sl.li, .shared_act, act);
     return linLora(sc, &ly.shared[2], act, l.sh[2]);
 }
 

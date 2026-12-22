@@ -3021,7 +3021,7 @@ test "dsv41 rows: nine through sixteen joined queries and KV inputs keep their s
             if (kind != .q_lora) return error.UnexpectedTap;
             const dst: *A = @ptrCast(@alignCast(ctx));
             dst.* = w_mod.handle(value);
-            return error.QueryCaptured;
+            return error.Captured;
         }
         fn unexpected(_: *anyopaque, _: usize, _: A, _: A) !void {
             return error.UnexpectedTap;
@@ -3041,8 +3041,8 @@ test "dsv41 rows: nine through sixteen joined queries and KV inputs keep their s
     var verified: [8]A = undefined;
     for (&verified, 9..) |*result, width| {
         var capture = none;
-        m.tap = .{ .ctx = &capture, .input = Capture.query, .routes = Capture.unexpected, .expert_act = Capture.unexpected };
-        try expectError(error.QueryCaptured, attention(&sc, m.attnCtx(), &state, 0, try sc.slice(x, 0, 0, width), 0, &shared, width, null));
+        m.tap = dsv41_model.Tap.init(&capture, Capture.query, Capture.unexpected, Capture.unexpected);
+        try expectError(error.Captured, attention(&sc, m.attnCtx(), &state, 0, try sc.slice(x, 0, 0, width), 0, &shared, width, null));
         result.* = try sc.keep(capture);
     }
     m.tap = null;
@@ -4897,7 +4897,7 @@ test "dsv41 loop: inactive loop (depth=1, control=false) does not block canNextS
             unreachable;
         }
         fn release(_: *anyopaque) void {}
-        fn layerResident(_: *anyopaque, _: usize) bool {
+        fn layerResident(_: *anyopaque, _: usize) callconv(.c) bool {
             return false;
         }
     };

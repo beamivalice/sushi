@@ -135,7 +135,7 @@ const FoldTap = struct {
     total_adapted_rows: u64 = 0,
 
     fn tap(self: *FoldTap) dsv_model.Tap {
-        return .{ .ctx = self, .input = onInput, .routes = onRoutes, .expert_act = onExpertAct };
+        return dsv_model.Tap.init(self, onInput, onRoutes, onExpertAct);
     }
 
     fn onRoutes(_: *anyopaque, _: usize, _: A, _: A) anyerror!void {}

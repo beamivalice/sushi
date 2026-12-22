@@ -3242,10 +3242,10 @@ test "dsv41 moe.residentLayer respects per-layer layer_resident hook and default
             unreachable;
         }
         fn release(_: *anyopaque) void {}
-        fn allRes(ctx: *anyopaque) bool {
+        fn allRes(ctx: *anyopaque) callconv(.c) bool {
             return @as(*const @This(), @ptrCast(@alignCast(ctx))).all;
         }
-        fn layerRes(ctx: *anyopaque, li: usize) bool {
+        fn layerRes(ctx: *anyopaque, li: usize) callconv(.c) bool {
             const self: *const @This() = @ptrCast(@alignCast(ctx));
             return li < self.per_layer.len and self.per_layer[li];
         }
@@ -3405,4 +3405,51 @@ test "dsv41 stream: EV-ZMSC clampVerifyTailOnMiss pads dead tail with cached unu
     try testing.expectEqual(@as(usize, 4), stq.verify_exact_rows);
     try testing.expectEqual(layers_before, stq.ev_zmsc_clamped_layers);
     try testing.expectEqualSlices(u16, &orig2, &host2);
+}
+
+test "dsv41 forward_exports: streamDestroy releases held/pinned Prepared leases and fixSpec forwards hook errors" {
+    const fwd_exports = @import("forward_exports.zig");
+    const types = @import("dsv41_types.zig");
+
+    // 1. streamDestroy must invoke Stream.deinit() so held and pinned Prepared allocations do not leak.
+    const st = try testing.allocator.create(Stream);
+    st.* = .{
+        .engine = undefined,
+        .cfg = undefined,
+        .act = .bfloat16,
+        .held = .{ .allocator = testing.allocator, .remapped = try testing.allocator.alloc(u16, 4) },
+        .pinned = .{ .layer = 0, .prepared = .{ .allocator = testing.allocator, .remapped = try testing.allocator.alloc(u16, 8) } },
+    };
+    fwd_exports.fns.streamDestroy(testing.allocator, @ptrCast(st));
+
+    // 2. fixSpec routes through dsv41_forward.o exports rather than calling hk.fix_spec raw across units.
+    const FixMock = struct {
+        called: bool = false,
+        fail: bool = false,
+        fn apply(_: *anyopaque, _: *Scope, _: usize, _: A, _: A, _: A, _: A, _: A, _: ?w_mod.SharedOp) anyerror!A {
+            unreachable;
+        }
+        fn lease(_: *anyopaque, _: *Scope, _: usize, _: A) anyerror!w_mod.Experts.Lease {
+            unreachable;
+        }
+        fn release(_: *anyopaque) void {}
+        fn fixSpec(raw: *anyopaque) anyerror!void {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            self.called = true;
+            if (self.fail) return error.Dsv41StqSpecMapNotFixed;
+        }
+    };
+    var mock: FixMock = .{};
+    var m: types.Model = undefined;
+    m.experts = .{ .hook = .{
+        .ctx = &mock,
+        .apply = FixMock.apply,
+        .lease = FixMock.lease,
+        .release = FixMock.release,
+        .fix_spec = FixMock.fixSpec,
+    } };
+    try fwd_exports.fns.fixSpec(&m);
+    try testing.expect(mock.called);
+    mock.fail = true;
+    try expectError(error.Dsv41StqSpecMapNotFixed, fwd_exports.fns.fixSpec(&m));
 }

@@ -3345,7 +3345,7 @@ test "dsv41 packed prefill admits cold text with or without LoopCD and respects 
     defer testing.allocator.destroy(m);
     m.serves_rows = true;
     const Hook = struct {
-        fn allResident(ctx: *anyopaque) bool {
+        fn allResident(ctx: *anyopaque) callconv(.c) bool {
             const e: *@import("../expert_stream.zig").Engine = @ptrCast(@alignCast(ctx));
             return e.allResident();
         }
