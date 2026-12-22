@@ -38,6 +38,19 @@ pub fn requestChunkEnd(pos: usize, prefix_len: usize, default_chunk: usize, grid
     const next_grid = ((pos + offset) / grid + 1) * grid - offset;
     return @min(pos + step, next_grid);
 }
+
+/// Reserves the request's rows before its first chunk is priced: the live headroom then holds them.
+pub fn bindRows(xfm: *trunk.Trunk, ctx: *const trunk.ForwardCtx, end: usize) !void {
+    if (end == 0) return;
+    const m = try model.of(xfm);
+    const r = m.request(ctx);
+    const scope = api.enter(m.s);
+    defer scope.end();
+    if (ctx.cache.step == 0) r.reset();
+    try m.ensureOffload(r);
+    try r.reserve(@min(r.limit, end));
+}
+
 // A detached point includes all historical rows. A prefill keeps one plus the incoming replacement.
 pub fn checkpointMax(_: u32) u32 {
     return 1;

@@ -733,6 +733,29 @@ test "mistral5 Nano non-NAX prefill scratch stays below 2229 MiB headroom throug
     try t.expect(prefillScratchBytes(&pair1_nano, 4096) <= warm_headroom);
 }
 
+test "mistral5 a chunk that no longer fits the live headroom steps down to one that does" {
+    const t = std.testing;
+    const policy = @import("../billing/policy.zig");
+    const plan = @import("../billing/ledger_plan.zig");
+    var c = try Config.parseParamsJson(t.allocator, fixtures.flash_config);
+    defer c.deinit(t.allocator);
+    c.pack = .{ .expert_format = .pair1 };
+    var mc: ModelConfig = .{ .model_type = "mistral5", .expert_streaming = true, .stream_mtp_head = true };
+    Config.set(&mc, c);
+    try t.expect(plan.adaptivePrefillChunkEnabled(&mc));
+    const pos = 163_840;
+    const full = policy.adaptiveChunkCost(&mc, 8, 8192, pos, .{}, null);
+    for ([_]struct { headroom: u64, want: u32 }{
+        .{ .headroom = full, .want = 8192 },
+        .{ .headroom = full - 1, .want = 4096 },
+    }) |r| {
+        var st: @import("../mtp_plan.zig").AdaptiveWidthState = .{ .width_min = 8192, .width_max = 8192 };
+        const w = plan.adaptivePrefillWidth(&mc, 8, pos, r.headroom, 8192, 8192, &st);
+        try t.expectEqual(r.want, w);
+        try t.expect(policy.adaptiveChunkCost(&mc, 8, w, pos, .{}, null) <= r.headroom);
+    }
+}
+
 test "mistral5 prefillChunkCap unlocks 2048 on 32 GB @ 100K while stepping down under tight KV or RAM" {
     const t = std.testing;
     const dev = @import("sushi_device");

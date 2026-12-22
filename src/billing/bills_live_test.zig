@@ -617,6 +617,34 @@ test "DeepSeek streamed under a declared wired limit reads the limit's floor as 
     try testing.expectEqual(bills_policy.liveHeadroomFrom(&cfg, 123_976 * MiB, active, 0, live_gpu.engineFree()), bills_policy.headroomNow(&cfg, 0).live);
 }
 
+test "an arch off the ledger prices a chunk in the room its pool cap leaves: the working set less what other processes hold" {
+    try test_note.needArchs(&.{ "mistral5", "qwen4" });
+    const GiB: u64 = 1 << 30;
+    const ceiling_was = bills_machine.staticCeilingOverride().*;
+    const active_was = live_gpu.shared().active_bytes_override;
+    const free_was = live_gpu.shared().engine_free_override;
+    defer {
+        bills_machine.staticCeilingOverride().* = ceiling_was;
+        live_gpu.shared().active_bytes_override = active_was;
+        live_gpu.shared().engine_free_override = free_was;
+    }
+    bills_machine.staticCeilingOverride().* = 107 * GiB;
+    live_gpu.shared().active_bytes_override = 100 * GiB;
+    live_gpu.shared().engine_free_override = 0;
+    // Free RAM that binds first already excludes the other processes: nothing is held off twice.
+    for ([_]struct { arch: []const u8, avail: u64, room: u64 }{
+        .{ .arch = "mistral5", .avail = 20 * GiB, .room = 5 * GiB + GiB / 2 },
+        .{ .arch = "mistral5", .avail = 3 * GiB, .room = 3 * GiB },
+        .{ .arch = "qwen4_exp", .avail = 20 * GiB, .room = 7 * GiB },
+    }) |c| {
+        const was = (Machine{ .total = 128 * GiB, .wired_mb = 0, .margin = 0, .avail = c.avail, .gpu_floor = GiB }).pin();
+        defer _ = was.pin();
+        const cfg: model_mod.ModelConfig = .{ .model_type = c.arch };
+        try testing.expectEqual(c.room, bills_policy.headroomNow(&cfg, 0).bound());
+        try testing.expectEqual(c.room, bills.admissionAvailableNow(&cfg));
+    }
+}
+
 test "a Qwen request commits the cache its admitted width reserves, not the default chunk's" {
     try test_note.needArchs(&.{"qwen4"});
     const cfg = fixtures.qwen4ExpOomConfig();

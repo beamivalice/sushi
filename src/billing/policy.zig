@@ -1265,12 +1265,21 @@ pub fn effectiveCeilingForConfig(config: *const model_mod.ModelConfig, machine_c
     return effectiveCeilingForConfigWithOthers(config, machine_ceiling, otherModelsPromised(config));
 }
 
+/// The ceiling `config`'s live checks and its forwards' pool cap both read. Off the ledger the working set also gives up
+/// what other processes hold of it (`Ceiling.unheld`), so a chunk's width is priced against the room its cap leaves.
+pub fn liveCeiling(config: *const model_mod.ModelConfig, active: u64) u64 {
+    const machine_ceiling = bills_machine.currentGpuMemoryCeiling(active);
+    if (billingOf(config).ledger_terms != null) return effectiveCeilingForConfig(config, machine_ceiling);
+    const c = bills_machine.ceilingNow();
+    return effectiveCeilingForConfig(config, @min(machine_ceiling, c.planning() -| c.unheld()));
+}
+
 /// `headroomFrom` over the live readings, the lent decoder pools held off (`promisedActive`).
 pub const transferBytes = bills_machine.transferBytes;
 
 pub fn headroomNow(config: *const model_mod.ModelConfig, staged_host: u64) Headroom {
     const active_mem: usize = gpu_mem.activeBytes();
-    return headroomFrom(config, effectiveCeilingForConfig(config, bills_machine.currentGpuMemoryCeiling(active_mem)), bills_machine.promisedActive(active_mem, config), staged_host +| transferBytes().load(.acquire), gpu_mem.engineFree());
+    return headroomFrom(config, liveCeiling(config, active_mem), bills_machine.promisedActive(active_mem, config), staged_host +| transferBytes().load(.acquire), gpu_mem.engineFree());
 }
 
 /// Live headroom respecting every resident static ledger's unseen reservation (including `config`'s own, via

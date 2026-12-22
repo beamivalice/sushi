@@ -57,6 +57,15 @@ const wiredLimitFloor = machine.wiredLimitFloor;
 const wiredMarginRefusal = machine.wiredMarginRefusal;
 const wiredUnplannedBytes = machine.wiredUnplannedBytes;
 
+test "Ceiling.unheld: the unplanned bytes count once, in a declared limit's floor or beside the working set" {
+    const t = std.testing;
+    const c: machine.Ceiling = .{ .total_ram = 128 << 30, .unplanned = 2 << 30, .working_set = 107 << 30 };
+    try t.expectEqual(@as(u64, 2 << 30), c.unheld());
+    var declared = c;
+    declared.declared = 110 << 30;
+    try t.expectEqual(@as(u64, 0), declared.unheld());
+}
+
 test "a load with no model resident lowers a GPU floor other processes have released, never raises it" {
     const t = std.testing;
     const mb: u64 = 1 << 20;

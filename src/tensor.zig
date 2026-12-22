@@ -1859,7 +1859,7 @@ fn consumeLatch() LatchError!void {
 }
 
 /// A caught failure settled for its report: the error it is reported as, and the restriction behind it when one was
-/// recorded (the latched MLX message, else the engine's refusal reason).
+/// recorded (the latched MLX message, else the engine's refusal reason, else what Metal said of a failed pass).
 pub const SettledDetail = struct { err: anyerror, detail: ?[]const u8 = null };
 
 /// `settledError` with the restriction behind the failure: consumes the latch and drains the engine's refusal reason,
@@ -1870,7 +1870,14 @@ pub fn settledErrorDetail(err: anyerror, buf: []u8) SettledDetail {
     const refusal = engine.takeRefusal();
     // The engine's pool refused the buffer: the same refusal its latched message names.
     if (err == error.PoolOverBudget) return .{ .err = error.TransientCapExceeded, .detail = msg orelse refusal };
-    const m = msg orelse return .{ .err = err, .detail = refusal };
+    const m = msg orelse said: {
+        // A failed pass latches nothing; Metal's own words are on this thread.
+        const text = if (err == error.MetalCommand and refusal == null) metal.lastError() else "";
+        if (text.len == 0) return .{ .err = err, .detail = refusal };
+        const len = @min(text.len, buf.len);
+        @memcpy(buf[0..len], text[0..len]);
+        break :said buf[0..len];
+    };
     if (mlxErrorIsTransientCap(m)) return .{ .err = error.TransientCapExceeded, .detail = m };
     return .{ .err = if (mlxErrorIsMemory(m)) error.OutOfMemory else err, .detail = m };
 }
@@ -2138,6 +2145,16 @@ test "settledErrorDetail surfaces a refusal reason, drains it, and keeps the lat
     const oom = settledErrorDetail(error.TensorError, &buf);
     try t.expectEqual(error.OutOfMemory, oom.err);
     try t.expect(!errorPending());
+
+    // A pass that failed latched nothing: what Metal said is the detail, and names the memory class.
+    metal.setError("Insufficient Memory (00000008:kIOGPUCommandBufferCallbackErrorOutOfMemory)");
+    const pass = settledErrorDetail(error.MetalCommand, &buf);
+    try t.expectEqual(error.OutOfMemory, pass.err);
+    try t.expectEqualStrings("Insufficient Memory (00000008:kIOGPUCommandBufferCallbackErrorOutOfMemory)", pass.detail.?);
+    metal.setError("the Metal 4 command buffer timed out");
+    const stalled = settledErrorDetail(error.MetalCommand, &buf);
+    try t.expectEqual(error.MetalCommand, stalled.err);
+    try t.expectEqualStrings("the Metal 4 command buffer timed out", stalled.detail.?);
 
     // A pool over-budget is the transient cap, and the drained reason is its detail.
     engine.setRefusal("pool: a buffer past the budget");

@@ -1459,6 +1459,16 @@ fn primeRest(ctx: *const trunk.ForwardCtx) usize {
     return if (ctx.holds_point) 0 else ctx.prefill_rest;
 }
 
+/// Metal counts the pool's free buffers and the bill does not, so a forward wider than a verify block runs under the
+/// headroom its width was priced against: free buffers go before a new one passes it. The next narrow forward lifts
+/// the cap.
+fn capForward(xfm: *trunk.Trunk, n: usize) !void {
+    if (n <= verify_max and !xfm.cooler_budget.wide) return;
+    const room = @import("../billing/policy.zig").headroomNow(&xfm.config, 0).bound();
+    if (n > verify_max) return api.engine.budgetWide(&xfm.cooler_budget, room);
+    return api.engine.liftWide(&xfm.cooler_budget, room);
+}
+
 pub fn forwardTrunk(xfm: *trunk.Trunk, ctx: *trunk.ForwardCtx, ids: Arr) !Arr {
     const m = try of(xfm);
     const r = m.request(ctx);
@@ -1472,6 +1482,7 @@ pub fn forwardTrunk(xfm: *trunk.Trunk, ctx: *trunk.ForwardCtx, ids: Arr) !Arr {
     const flat = try api.astype(ids, .uint32);
     defer api.free(flat);
     const mode = headMode(ctx, m.greedyEnabled(), xfm.suppress_mask != null);
+    try capForward(xfm, @intCast(shape[1]));
     if (ctx.cache.end_tokens > 0) try r.reserve(@min(r.limit, ctx.cache.end_tokens));
     const vision: ?media.VisionRows = if (ctx.vision_embeddings) |ve| .{ .rows = ve, .offset = ctx.vision_splice_offset } else null;
     const prev_pp = @import("../tensor.zig").engine.setPassPhase(.{
@@ -1550,6 +1561,80 @@ test "mistral5 refuses invalid verify widths and context overflow before allocat
     r.limit = 1;
     try expectError(error.Mistral5ContextExceeded, r.beginVerify(&.{ 1, 2 }));
     try std.testing.expectEqual(0, r.residentBytes());
+}
+
+test "mistral5 a forward wider than a verify block runs under a pool cap, which the next narrow one lifts" {
+    try api.requireGpu();
+    const was = api.engine.enabled;
+    api.engine.enabled = true;
+    defer @import("../test_support.zig").restoreEngine(was);
+    const scope = api.enter(api.stream());
+    defer scope.end();
+    const a = std.testing.allocator;
+
+    var m: Model = undefined;
+    m.s = api.stream();
+    m.kv_offload = null;
+    m.mtp_enabled = false;
+    m.greedy_head = false;
+    m.weights = undefined;
+    m.weights.output = .{ .weight = api.none, .mode = .bf16 };
+    m.config = try config.Config.parseParamsJson(a, @import("mistral5_fixtures.zig").config);
+    defer m.config.deinit(a);
+    var r: Request = .{ .limit = 64, .spec = .{ .gdp_count = 0, .dsa_count = 0 } };
+    defer r.deinit();
+    var xfm: trunk.Trunk = undefined;
+    xfm.arch = .mistral5;
+    xfm.config = .{ .model_type = "mistral5" };
+    config.Config.set(&xfm.config, m.config);
+    xfm.arch_state = .{};
+    xfm.suppress_mask = null;
+    xfm.cooler_budget = .{};
+    defer api.engine.forgetSlot(&xfm.cooler_budget);
+    state.of(&xfm).model = &m;
+    var cache = try trunk.KVCache.init(a, 0);
+    defer cache.deinit();
+    var moe_offset: usize = 0;
+    var ctx: trunk.ForwardCtx = .{ .cache = &cache, .moe_seq_offset = &moe_offset, .ssm_entries = null, .capture_hidden = null, .vision_embeddings = null };
+    state.ctxOf(&ctx).request = &r;
+
+    // An id past the vocabulary stops each forward before its first block.
+    const bad: [64]u32 = @splat(m.config.vocab_size);
+    for ([_]struct { n: c_int, wide: bool }{ .{ .n = 64, .wide = true }, .{ .n = 1, .wide = false } }) |c| {
+        const ids = try api.newData(&bad, &.{ 1, c.n }, .uint32);
+        defer api.free(ids);
+        if (forwardTrunk(&xfm, &ctx, ids)) |out| {
+            api.free(out);
+            return error.TestUnexpectedResult;
+        } else |_| {}
+        try std.testing.expectEqual(c.wide, xfm.cooler_budget.wide);
+        try std.testing.expectEqual(c.wide, xfm.cooler_budget.cap != null);
+    }
+}
+
+test "mistral5 a request's rows are reserved when it binds, before its first chunk is priced" {
+    try api.requireGpu();
+    const scope = api.enter(api.stream());
+    defer scope.end();
+    const a = std.testing.allocator;
+    var m: Model = undefined;
+    m.s = api.stream();
+    m.kv_offload = null;
+    var r: Request = .{ .limit = 64, .spec = .{ .gdp_count = 0, .dsa_count = 0 } };
+    defer r.deinit();
+    var xfm: trunk.Trunk = undefined;
+    xfm.arch = .mistral5;
+    xfm.arch_state = .{};
+    state.of(&xfm).model = &m;
+    var cache = try trunk.KVCache.init(a, 0);
+    defer cache.deinit();
+    var moe_offset: usize = 0;
+    var ctx: trunk.ForwardCtx = .{ .cache = &cache, .moe_seq_offset = &moe_offset, .ssm_entries = null, .capture_hidden = null, .vision_embeddings = null };
+    state.ctxOf(&ctx).request = &r;
+    for ([_][2]usize{ .{ 0, 0 }, .{ 48, 48 }, .{ 100, 64 } }) |c| {
+        try @import("../arch/prefix.zig").bindRows(&xfm, &ctx, c[0]);
+        try std.testing.expectEqual(c[1], r.cache.capacity);
+    }
 }
 
 test "mistral5 verify keeps the seed and exactly the accepted drafts" {

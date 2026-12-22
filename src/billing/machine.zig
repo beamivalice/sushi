@@ -181,6 +181,12 @@ pub const Ceiling = struct {
         return wiredLimitFloor(c.declared, c.total_ram, c.unplanned);
     }
 
+    /// The unplanned bytes a live check does not already hold off: all of them where no limit is declared, since the
+    /// working set is shared with the other processes' GPU memory.
+    pub fn unheld(c: Ceiling) u64 {
+        return if (c.floor() == null) c.unplanned else 0;
+    }
+
     /// What sets the unplanned bytes, for a text that names it.
     pub const unplanned_names = [_][]const u8{ "--wired-margin-gib", "the 512 MB slack", "the GPU memory other processes hold, plus 512 MB," };
 

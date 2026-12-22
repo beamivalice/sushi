@@ -18,6 +18,7 @@ earlier history is mlx-serve's, in that project's changelog.
 - **Parallel Compile Units & Build Speedups**:
   - Split `sushi`, `bento`, and `libsushi_engine.dylib` into 20 isolated parallel `.o` compile units (`cooler`, `exl3`, `metallib_resolve`, `engram`, `media`, `server_api`, `engine`, `host`, 4 per-arch units, 7 `bento*` units, `webp`), enforced by `unit-closure` in `tests/hermetic_guards.sh`.
   - Unified C/ObjC shims with `-O3 -fvisibility=hidden`, shared stateless `metallib_resolve_test.o` across GPU test binaries and `sushi-ubench`, and skipped discarded double `sushi.metallib` compilation during CI `engine-dylib` builds (`-Dno-metallib=true`).
+- **Long prompts on Mistral 5 near the memory limit**: a long prefill no longer fails with `MetalCommand` when the pack leaves little GPU memory free, and a failed GPU pass now logs Metal's own reason.
 - **Fixes & Speedups Carried from `main` (`#1373`–`#1382`)**:
   - Mistral 5 decode-end GDP/SSM restore points for append-only follow-ups (`#1373`, `#1378`), board worker stale-error cleanup (`#1379`), Hugging Face cache snapshot settings persistence across revisions (`#1380`), joined speculative effective memory bandwidth accounting (`#1381`), and partial miss-only settle redo on shared-LoRA streamed DeepSeek-V4.1 layers (`#1382`).
 

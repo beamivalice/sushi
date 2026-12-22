@@ -489,7 +489,7 @@ pub fn visionEncodeAvailable(config: *const model_mod.ModelConfig) u64 {
 /// scheduler runs the request at (`requestPrefillChunkNow`) read this one number.
 pub fn admissionAvailableNow(config: *const model_mod.ModelConfig) u64 {
     const active_mem: usize = gpu_mem.activeBytes();
-    return bills_policy.admissionAvailableFor(config, bills_policy.effectiveCeilingForConfig(config, bills_machine.currentGpuMemoryCeiling(active_mem)), bills_machine.promisedActive(active_mem, config), gpu_mem.engineFree());
+    return bills_policy.admissionAvailableFor(config, bills_policy.liveCeiling(config, active_mem), bills_machine.promisedActive(active_mem, config), gpu_mem.engineFree());
 }
 
 /// Does a widen the pre-tick probe chose still fit after the interleave tick allocated for

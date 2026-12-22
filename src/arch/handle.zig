@@ -295,8 +295,7 @@ pub fn lmHeadForDraft(a: Handle, x: mlx.mlx_array) !mlx.mlx_array {
 // Sushi Cooler Lifecycle, Plans, Sampling & Glue (folded from cooler.zig)
 // ============================================================================
 
-/// PURE: the free buffers a request's end leaves the pool at most. Every Cooler arch is on the ledger,
-/// so its pool keeps no free buffer past a request.
+/// PURE: the free buffers a request's end leaves the pool at most: none, on the ledger or off it.
 pub fn restCap(_: *const ModelConfig) u64 {
     return 0;
 }
