@@ -7490,3 +7490,33 @@ test "dsv41 generator: head-less lookup rounds keep greedy text the serial decod
         m.lookup_spec = true;
     }
 }
+
+test "resolveSpecFlags: dsv41 lookup_only activates on lookup-only handles and honors explicit enable_mtp = false" {
+    const arch_drafter = @import("../arch/drafter.zig");
+    const request_ingress = @import("../request_ingress.zig");
+    const model_registry_mod = @import("../model_registry.zig");
+    const dsv41_model = @import("dsv41_model.zig");
+    if (comptime !arch_drafter.Drafter.has("dsv41")) return;
+    var cfg: model_mod.ModelConfig = .{
+        .model_type = "deepseek_v41",
+        .expert_streaming = true,
+        .stream_mtp_head = false,
+        .num_experts = 384,
+    };
+    var m: dsv41_model.Model = undefined;
+    m.dspark = null;
+    m.lookup_spec = true;
+    var xfm: Trunk = undefined;
+    xfm.arch_state = .{};
+    xfm.arch_state.ensure(.dsv41, dsv41_state.State).* = .{ .model = &m };
+    var lm: model_registry_mod.LoadedModel = undefined;
+    lm.config = &cfg;
+    lm.handle = null;
+    lm.mtp = arch_drafter.Drafter.ofName("dsv41", &xfm);
+    try testing.expect(lm.mtp.?.isLookupOnly());
+    const flags = request_ingress.resolveSpecFlags(&cfg, &lm, null, null, null);
+    try testing.expect(flags.enable_mtp);
+    // Explicit request override `enable_mtp: false` still wins.
+    const off = request_ingress.resolveSpecFlags(&cfg, &lm, null, false, null);
+    try testing.expect(!off.enable_mtp);
+}

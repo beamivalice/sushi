@@ -1928,7 +1928,8 @@ test "kld: a capture and a compare run on the cut Qwen pack, each pass bound at 
 
 test "kld load: an --ctx-size above the model's window is refused by name before anything loads" {
     const t = std.testing;
-    const fx = @import("arch/registry.zig").Fixtures("qwen4");
+    const reg = @import("module_root").arch_registry_test;
+    const fx = if (comptime @hasDecl(reg, "Fixtures")) reg.Fixtures("qwen4") else struct {};
     if (!@hasDecl(fx, "shipped")) return error.SkipZigTest;
     const io = std.Io.Threaded.global_single_threaded.io();
     var tmp = t.tmpDir(.{});
@@ -1961,7 +1962,8 @@ extern "c" fn unsetenv(name: [*:0]const u8) c_int;
 
 test "kld load: an --ctx-size above a saved max_kv_tokens is refused by name before anything loads" {
     const t = std.testing;
-    const fx = @import("arch/registry.zig").Fixtures("qwen4");
+    const reg = @import("module_root").arch_registry_test;
+    const fx = if (comptime @hasDecl(reg, "Fixtures")) reg.Fixtures("qwen4") else struct {};
     if (!@hasDecl(fx, "shipped")) return error.SkipZigTest;
     const io = std.Io.Threaded.global_single_threaded.io();
     var tmp = t.tmpDir(.{});
@@ -2162,7 +2164,8 @@ test "kld archFlagRefusal: --loop on a non-loop arch, and --loop-exit-cos where 
 
 test "kld loadModel: --loop on an arch without looped decoding is refused before any weight opens, and the global never leaks" {
     const t = std.testing;
-    const fx = @import("arch/registry.zig").Fixtures("step5");
+    const reg = @import("module_root").arch_registry_test;
+    const fx = if (comptime @hasDecl(reg, "Fixtures")) reg.Fixtures("step5") else struct {};
     if (!@hasDecl(fx, "config")) return error.SkipZigTest;
     const io = std.Io.Threaded.global_single_threaded.io();
     var tmp = t.tmpDir(.{});

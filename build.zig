@@ -20,7 +20,7 @@ comptime {
 pub fn build(b: *std.Build) void {
     // macOS 26.2 deployment target is required by our Metal NAX (M5) kernels.
     // macOS 26.2 on aarch64 requires Apple Silicon (M1+), so default to apple_m1
-    // (ARMv8.5-A: LSE atomics, FP16, dotprod, Apple scheduling) instead of generic
+    // (ARMv8.4-A + LSE atomics, FP16, dotprod, Apple scheduling) instead of generic
     // ARMv8.0 baseline while staying portable across all Apple Silicon Macs.
     // Callers can still override via `-Dcpu=native` (e.g. apple_m5).
     const target = b.standardTargetOptions(.{
@@ -36,6 +36,7 @@ pub fn build(b: *std.Build) void {
     const strip_opt = b.option(bool, "strip", "Strip DWARF debug info (default: true for ReleaseFast/ReleaseSmall, false for Debug/ReleaseSafe)");
     const strip = resolveStrip(strip_opt, optimize);
     const units_opt = b.option(bool, "units", "Compile host, server_api, engine, engram, media, cooler, exl3, per-arch, and bento as separate parallel compilation units") orelse (target.result.os.tag == .macos);
+    const no_metallib = b.option(bool, "no-metallib", "Skip compiling/installing sushi.metallib on engine-dylib (reuses primary build's sushi.metallib)") orelse false;
 
     const macos_sdk = deps.resolveMacosSdk(b, target);
     const macos_sdk_frameworks: ?[]const u8 = if (macos_sdk) |sdk| b.fmt("{s}/System/Library/Frameworks", .{sdk}) else null;
@@ -114,7 +115,7 @@ pub fn build(b: *std.Build) void {
     const exl3_spec_mod = addExl3SpecModule(b, target, optimize, strip);
     const mxfp8_mod = addMxfp8Module(b, target, optimize, strip);
     const webui_mod = webui_gen.addWebuiModule(b, target, optimize, strip);
-    const tp_shim_mod = createTpShimModule(b, target, optimize, strip);
+    const tp_shim_mod = native_shims.tp.mod;
     const metallib_exl3_mod = addMetallibExl3Module(b, device_mod, exl3_spec_mod, target, optimize, strip);
 
     const bento_has_folders = hasFolder(folders, "qwen4") and hasFolder(folders, "dsv41");
@@ -151,6 +152,7 @@ pub fn build(b: *std.Build) void {
     };
 
     const metallib_resolve_obj: ?*std.Build.Step.Compile = if (units) blk: {
+        const mr_opts_mod = if (archs.len == 0 or no_metallib) shared_units.?.unit_opts_mod else build_options_mod;
         const mr_mod = b.createModule(.{
             .root_source_file = b.path("src/metallib_resolve_unit.zig"),
             .target = target,
@@ -158,12 +160,36 @@ pub fn build(b: *std.Build) void {
             .strip = strip,
             .link_libc = true,
             .imports = &.{
-                .{ .name = "build_options", .module = build_options_mod },
+                .{ .name = "build_options", .module = mr_opts_mod },
                 .{ .name = "sushi_device", .module = device_mod },
                 .{ .name = "sushi_exl3", .module = metallib_exl3_mod },
             },
         });
         break :blk b.addObject(.{ .name = "metallib_resolve", .root_module = mr_mod });
+    } else null;
+
+    const metallib_resolve_test_obj: ?*std.Build.Step.Compile = if (units) blk: {
+        const mr_test_opts = b.addOptions();
+        mr_test_opts.addOption([]const []const u8, "archs", archs);
+        mr_test_opts.addOption(bool, "host_tier", false);
+        mr_test_opts.addOption(bool, "metallib_codegen", false);
+        mr_test_opts.addOption(bool, "include_test_kernels", true);
+        mr_test_opts.addOption(bool, "units", true);
+        const mr_test_opts_mod = mr_test_opts.createModule();
+        mr_test_opts_mod.strip = strip;
+        const mr_test_mod = b.createModule(.{
+            .root_source_file = b.path("src/metallib_resolve_unit.zig"),
+            .target = target,
+            .optimize = optimize,
+            .strip = strip,
+            .link_libc = true,
+            .imports = &.{
+                .{ .name = "build_options", .module = mr_test_opts_mod },
+                .{ .name = "sushi_device", .module = device_mod },
+                .{ .name = "sushi_exl3", .module = metallib_exl3_mod },
+            },
+        });
+        break :blk b.addObject(.{ .name = "metallib_resolve_test", .root_module = mr_test_mod });
     } else null;
 
     const units_step = b.step("units", "Compile host, server_api, engine, engram, media, cooler, exl3, per-arch, bento, and metallib_resolve `.o` units (-Dunits=true) without linking");
@@ -199,7 +225,7 @@ pub fn build(b: *std.Build) void {
             .link_libc = true,
             .imports = link_imports,
         });
-        attachEngineDepsWithShim(b, link_mod, null, tp_shim_mod, target, macos_sdk, macos_sdk_frameworks);
+        attachEngineDeps(b, link_mod, webp_obj, native_shims, target, macos_sdk_frameworks);
         const su = shared_units.?;
         link_mod.addObject(su.host);
         link_mod.addObject(su.server_api);
@@ -220,7 +246,7 @@ pub fn build(b: *std.Build) void {
             .imports = serve_imports,
         });
         m.addImport("module_root", m);
-        attachEngineDepsWithShim(b, m, webp_obj, tp_shim_mod, target, macos_sdk, macos_sdk_frameworks);
+        attachEngineDeps(b, m, webp_obj, native_shims, target, macos_sdk_frameworks);
         _ = addExl3Module(b, m, device_mod, exl3_spec_mod, target, optimize, strip);
         if (shared_units) |su| {
             m.addObject(su.cooler);
@@ -292,7 +318,7 @@ pub fn build(b: *std.Build) void {
                 .link_libc = true,
                 .imports = dylib_imports,
             });
-            attachEngineDepsWithShim(b, m, null, tp_shim_mod, target, macos_sdk, macos_sdk_frameworks);
+            attachEngineDeps(b, m, webp_obj, native_shims, target, macos_sdk_frameworks);
             m.addObject(su.host);
             m.addObject(su.engine);
             m.addObject(su.engram);
@@ -305,15 +331,17 @@ pub fn build(b: *std.Build) void {
         } else blk: {
             const m = b.createModule(.{ .root_source_file = b.path("src/engine_dylib_mono.zig"), .target = target, .optimize = optimize, .strip = strip, .imports = serve_imports });
             m.addImport("module_root", m);
-            attachEngineDepsWithShim(b, m, webp_obj, tp_shim_mod, target, macos_sdk, macos_sdk_frameworks);
+            attachEngineDeps(b, m, webp_obj, native_shims, target, macos_sdk_frameworks);
             _ = addExl3Module(b, m, device_mod, exl3_spec_mod, target, optimize, strip);
             break :blk m;
         };
         const engine_lib = b.addLibrary(.{ .linkage = .dynamic, .name = "sushi_engine", .root_module = engine_mod });
         engine_lib.headerpad_max_install_names = true;
         engine_step.dependOn(&b.addInstallArtifact(engine_lib, .{}).step);
-        engine_step.dependOn(&install_metallib.step);
-        engine_step.dependOn(&install_manifest.step);
+        if (!no_metallib) {
+            engine_step.dependOn(&install_metallib.step);
+            engine_step.dependOn(&install_manifest.step);
+        }
     }
 
     const bento_step = b.step("bento", "Compile and install zig-out/bin/bento (standalone zero-MLX converter) and zig-out/lib/sushi.metallib");
@@ -333,7 +361,7 @@ pub fn build(b: *std.Build) void {
             exl3_spec_mod,
             mxfp8_mod,
             metallib_exl3_mod,
-            tp_shim_mod,
+            native_shims,
             shared_units,
             metallib_resolve_obj,
             target,
@@ -378,6 +406,7 @@ pub fn build(b: *std.Build) void {
         .device_mod = device_mod,
         .exl3_spec_mod = exl3_spec_mod,
         .mxfp8_mod = mxfp8_mod,
+        .metallib_resolve_test_obj = metallib_resolve_test_obj,
     };
     const exl3_test_mod = makeTestModule(test_env, "src/tests_exl3_host.zig", false, false, false, null).exl3;
     const bento_ok = bento_has_folders and bento_archs_ok;
@@ -810,7 +839,8 @@ pub fn build(b: *std.Build) void {
     const ubench_step = b.step("ubench", "Build zig-out/bin/sushi-ubench (always ReleaseFast): the microbenches, which no test step builds");
     ubench_step.dependOn(&install_metallib.step);
     ubench_step.dependOn(&install_ubench_metallib.step);
-    ubench_step.dependOn(&b.addInstallArtifact(addUbench(b, ubench_options, &engine_tree, ubench_tp_shim, target, strip_opt, macos_sdk_frameworks), .{}).step);
+    const ubench_mr_test = if (optimize == .fast) metallib_resolve_test_obj else null;
+    ubench_step.dependOn(&b.addInstallArtifact(addUbench(b, ubench_options, archs, &engine_tree, ubench_tp_shim, ubench_mr_test, target, strip_opt, macos_sdk_frameworks), .{}).step);
 
     addLiteGpuTest(b, target, optimize, strip, macos_sdk_frameworks, archs, sushi_metallibs.gen_exe, test_cache);
 
@@ -939,10 +969,11 @@ fn addArchUnit(
     return b.addObject(.{ .name = name, .root_module = mod });
 }
 
-/// Builds all 9 independent compilation units (`host.o`, `engine.o`, `cooler.o`, `exl3.o`,
-/// `qwen4.o`, `dsv41.o`, `step5.o`, `mistral5.o`, `bento.o`) with zero inter-unit dependencies so Zig
-/// compiles them concurrently in parallel and shares the exact same `.o` objects across `sushi`,
-/// `bento`, and `libsushi_engine.dylib`. None attaches C/ObjC sources (linked once on the root).
+/// Builds all 18 shared compilation units (`host`, `server_api`, `engine`, `engram`, `media`,
+/// `cooler`, `exl3`, `qwen4`, `dsv41`, `step5`, `mistral5`, and 7 `bento*` units) with zero
+/// inter-unit dependencies so Zig compiles them concurrently in parallel alongside `metallib_resolve`
+/// (19 units total) and shares the exact `.o` objects across `sushi`, `bento`, `libsushi_engine.dylib`,
+/// `sushi-ubench`, and GPU test binaries. None attaches C/ObjC sources (linked once via `native_shims`).
 fn addSharedUnits(b: *std.Build, cfg: SharedUnitsCfg) SharedUnits {
     const unit_opts_mod = createUnitBuildOptions(b, cfg.strip);
 
@@ -1001,7 +1032,6 @@ fn addSharedUnits(b: *std.Build, cfg: SharedUnitsCfg) SharedUnits {
         },
     });
     host_unit_mod.addImport("module_root", host_unit_mod);
-    host_unit_mod.addIncludePath(.{ .cwd_relative = "/opt/homebrew/include" });
     host_unit_mod.addIncludePath(b.path("src/tp"));
     if (cfg.macos_sdk) |sdk| host_unit_mod.addSystemIncludePath(.{ .cwd_relative = b.fmt("{s}/usr/include", .{sdk}) });
     _ = addExl3Module(b, host_unit_mod, cfg.device_mod, cfg.exl3_spec_mod, cfg.target, cfg.optimize, cfg.strip);
@@ -1042,7 +1072,6 @@ fn addSharedUnits(b: *std.Build, cfg: SharedUnitsCfg) SharedUnits {
         },
     });
     engine_unit_mod.addImport("module_root", engine_unit_mod);
-    engine_unit_mod.addIncludePath(.{ .cwd_relative = "/opt/homebrew/include" });
     engine_unit_mod.addIncludePath(b.path("src/tp"));
     if (cfg.macos_sdk) |sdk| engine_unit_mod.addSystemIncludePath(.{ .cwd_relative = b.fmt("{s}/usr/include", .{sdk}) });
     _ = addExl3Module(b, engine_unit_mod, cfg.device_mod, cfg.exl3_spec_mod, cfg.target, cfg.optimize, cfg.strip);
@@ -1067,13 +1096,6 @@ fn addSharedUnits(b: *std.Build, cfg: SharedUnitsCfg) SharedUnits {
     _ = addExl3Module(b, engram_unit_mod, cfg.device_mod, cfg.exl3_spec_mod, cfg.target, cfg.optimize, cfg.strip);
     const engram_obj = b.addObject(.{ .name = "engram", .root_module = engram_unit_mod });
 
-    const media_webp_mod = b.createModule(.{
-        .root_source_file = b.path("src/webp/unit.zig"),
-        .target = cfg.target,
-        .optimize = cfg.optimize,
-        .strip = cfg.strip,
-        .link_libc = true,
-    });
     const media_unit_mod = b.createModule(.{
         .root_source_file = b.path("src/media_unit.zig"),
         .target = cfg.target,
@@ -1083,7 +1105,7 @@ fn addSharedUnits(b: *std.Build, cfg: SharedUnitsCfg) SharedUnits {
         .imports = &.{
             .{ .name = "build_options", .module = unit_opts_mod },
             .{ .name = "stb", .module = cfg.stb_mod },
-            .{ .name = "webp", .module = media_webp_mod },
+            .{ .name = "webp", .module = cfg.webp_mod },
             .{ .name = "sushi_device", .module = cfg.device_mod },
             .{ .name = "sushi_exl3_spec", .module = cfg.exl3_spec_mod },
             .{ .name = "ibv_shim", .module = cfg.tp_shim_mod },
@@ -1122,63 +1144,63 @@ fn addSharedUnits(b: *std.Build, cfg: SharedUnitsCfg) SharedUnits {
         bento_step5: ?*std.Build.Step.Compile,
         bento_mistral5: ?*std.Build.Step.Compile,
     } = if (cfg.build_bento) blk: {
-        const bento_host_mod = b.createModule(.{
-            .root_source_file = b.path("src/bento_unit_host.zig"),
-            .target = cfg.target,
-            .optimize = cfg.optimize,
-            .strip = cfg.strip,
-            .link_libc = true,
-            .imports = &.{
-                .{ .name = "build_options", .module = unit_opts_mod },
-                .{ .name = "sushi_device", .module = cfg.device_mod },
-                .{ .name = "sushi_exl3_spec", .module = cfg.exl3_spec_mod },
-                .{ .name = "sushi_mxfp8", .module = cfg.mxfp8_mod },
-                .{ .name = "ibv_shim", .module = cfg.tp_shim_mod },
-            },
-        });
-        bento_host_mod.addImport("module_root", bento_host_mod);
-        bento_host_mod.addIncludePath(b.path("src/tp"));
-        if (cfg.macos_sdk) |sdk| bento_host_mod.addSystemIncludePath(.{ .cwd_relative = b.fmt("{s}/usr/include", .{sdk}) });
-        const bento_exl3_mod = addExl3Module(b, bento_host_mod, cfg.device_mod, cfg.exl3_spec_mod, cfg.target, cfg.optimize, cfg.strip);
-        const bento_imports: []const std.Build.Module.Import = &.{
-            .{ .name = "mlx_host", .module = bento_host_mod },
-            .{ .name = "sushi_exl3", .module = bento_exl3_mod },
-            .{ .name = "sushi_device", .module = cfg.device_mod },
-            .{ .name = "sushi_exl3_spec", .module = cfg.exl3_spec_mod },
-            .{ .name = "sushi_mxfp8", .module = cfg.mxfp8_mod },
-            .{ .name = "build_options", .module = unit_opts_mod },
-        };
         const makeBentoObj = struct {
             fn f(
                 bld: *std.Build,
                 obj_name: []const u8,
                 root_file: []const u8,
+                host_file: []const u8,
+                u_opts: *std.Build.Module,
                 scfg: SharedUnitsCfg,
-                imports: []const std.Build.Module.Import,
             ) *std.Build.Step.Compile {
+                const h_mod = bld.createModule(.{
+                    .root_source_file = bld.path(host_file),
+                    .target = scfg.target,
+                    .optimize = scfg.optimize,
+                    .strip = scfg.strip,
+                    .link_libc = true,
+                    .imports = &.{
+                        .{ .name = "build_options", .module = u_opts },
+                        .{ .name = "sushi_device", .module = scfg.device_mod },
+                        .{ .name = "sushi_exl3_spec", .module = scfg.exl3_spec_mod },
+                        .{ .name = "sushi_mxfp8", .module = scfg.mxfp8_mod },
+                        .{ .name = "ibv_shim", .module = scfg.tp_shim_mod },
+                    },
+                });
+                h_mod.addImport("module_root", h_mod);
+                h_mod.addIncludePath(bld.path("src/tp"));
+                if (scfg.macos_sdk) |sdk| h_mod.addSystemIncludePath(.{ .cwd_relative = bld.fmt("{s}/usr/include", .{sdk}) });
+                const h_exl3 = addExl3Module(bld, h_mod, scfg.device_mod, scfg.exl3_spec_mod, scfg.target, scfg.optimize, scfg.strip);
                 const m = bld.createModule(.{
                     .root_source_file = bld.path(root_file),
                     .target = scfg.target,
                     .optimize = scfg.optimize,
                     .strip = scfg.strip,
                     .link_libc = true,
-                    .imports = imports,
+                    .imports = &.{
+                        .{ .name = "mlx_host", .module = h_mod },
+                        .{ .name = "sushi_exl3", .module = h_exl3 },
+                        .{ .name = "sushi_device", .module = scfg.device_mod },
+                        .{ .name = "sushi_exl3_spec", .module = scfg.exl3_spec_mod },
+                        .{ .name = "sushi_mxfp8", .module = scfg.mxfp8_mod },
+                        .{ .name = "build_options", .module = u_opts },
+                    },
                 });
                 return bld.addObject(.{ .name = obj_name, .root_module = m });
             }
         }.f;
         break :blk .{
-            .bento = makeBentoObj(b, "bento", "src/bento/unit.zig", cfg, bento_imports),
-            .bento_tune = makeBentoObj(b, "bento_tune", "src/bento/tune_unit.zig", cfg, bento_imports),
-            .bento_codecs = makeBentoObj(b, "bento_codecs", "src/bento/codecs_unit.zig", cfg, bento_imports),
-            .bento_qwen4 = makeBentoObj(b, "bento_qwen4", "src/bento/arch_qwen4_unit.zig", cfg, bento_imports),
-            .bento_dsv41 = makeBentoObj(b, "bento_dsv41", "src/bento/arch_dsv41_unit.zig", cfg, bento_imports),
+            .bento = makeBentoObj(b, "bento", "src/bento/unit.zig", "src/bento_unit_host_cli.zig", unit_opts_mod, cfg),
+            .bento_tune = makeBentoObj(b, "bento_tune", "src/bento/tune_unit.zig", "src/bento_unit_host_tune.zig", unit_opts_mod, cfg),
+            .bento_codecs = makeBentoObj(b, "bento_codecs", "src/bento/codecs_unit.zig", "src/bento_unit_host_core.zig", unit_opts_mod, cfg),
+            .bento_qwen4 = makeBentoObj(b, "bento_qwen4", "src/bento/arch_qwen4_unit.zig", "src/bento_unit_host_qwen4.zig", unit_opts_mod, cfg),
+            .bento_dsv41 = makeBentoObj(b, "bento_dsv41", "src/bento/arch_dsv41_unit.zig", "src/bento_unit_host_dsv41.zig", unit_opts_mod, cfg),
             .bento_step5 = if (hasFolder(cfg.folders, "step5"))
-                makeBentoObj(b, "bento_step5", "src/bento/arch_step5_unit.zig", cfg, bento_imports)
+                makeBentoObj(b, "bento_step5", "src/bento/arch_step5_unit.zig", "src/bento_unit_host_step5.zig", unit_opts_mod, cfg)
             else
                 null,
             .bento_mistral5 = if (hasFolder(cfg.folders, "mistral5"))
-                makeBentoObj(b, "bento_mistral5", "src/bento/arch_mistral5_unit.zig", cfg, bento_imports)
+                makeBentoObj(b, "bento_mistral5", "src/bento/arch_mistral5_unit.zig", "src/bento_unit_host_mistral5.zig", unit_opts_mod, cfg)
             else
                 null,
         };
@@ -1333,7 +1355,7 @@ fn addBento(
     exl3_spec_mod: *std.Build.Module,
     mxfp8_mod: *std.Build.Module,
     metallib_exl3_mod: *std.Build.Module,
-    tp_shim_mod: *std.Build.Module,
+    native_shims: NativeShims,
     shared_units: ?SharedUnits,
     metallib_resolve_obj: ?*std.Build.Step.Compile,
     target: std.Build.ResolvedTarget,
@@ -1366,7 +1388,7 @@ fn addBento(
                 .{ .name = "sushi_device", .module = device_mod },
                 .{ .name = "sushi_exl3_spec", .module = exl3_spec_mod },
                 .{ .name = "sushi_exl3", .module = metallib_exl3_mod },
-                .{ .name = "ibv_shim", .module = tp_shim_mod },
+                .{ .name = "ibv_shim", .module = native_shims.tp.mod },
             },
         });
         unit_host_mod.addImport("module_root", unit_host_mod);
@@ -1395,10 +1417,10 @@ fn addBento(
             .imports = bento_imports,
         });
         // Zero MLX, zero libc++, zero webp/stb/AVFoundation/ImageIO/webui; zero second compilation of shared units.
-        bento_mod.addCSourceFile(.{ .file = b.path("lib/volume_space.m"), .flags = &.{ "-O2", "-fobjc-arc", "-fvisibility=hidden" } });
+        bento_mod.linkLibrary(native_shims.volume_space);
         linkApple(bento_mod, macos_sdk_frameworks);
         if (target.result.os.tag == .macos) bento_mod.linkFramework("Accelerate", .{});
-        addTpShimWithMod(b, bento_mod, tp_shim_mod, macos_sdk);
+        attachTpShim(bento_mod, native_shims.tp);
         bento_mod.addObject(su.bento.?);
         bento_mod.addObject(su.bento_tune.?);
         bento_mod.addObject(su.bento_codecs.?);
@@ -1436,9 +1458,9 @@ fn addBento(
     });
     host_mod.addImport("module_root", host_mod);
     // Zero MLX, zero libc++, zero webp/stb/AVFoundation/ImageIO/webui.
-    host_mod.addCSourceFile(.{ .file = b.path("lib/volume_space.m"), .flags = &.{ "-O2", "-fobjc-arc", "-fvisibility=hidden" } });
+    host_mod.linkLibrary(native_shims.volume_space);
     linkApple(host_mod, macos_sdk_frameworks);
-    addTpShimWithMod(b, host_mod, tp_shim_mod, macos_sdk);
+    attachTpShim(host_mod, native_shims.tp);
 
     const exl3_mod = addExl3Module(b, host_mod, device_mod, exl3_spec_mod, target, optimize, strip);
     const bento_core_mod = addBentoModule(b, host_mod, exl3_mod, device_mod, mxfp8_mod, target, optimize, strip);
@@ -1479,7 +1501,7 @@ fn addUnitChecks(b: *std.Build, cfg: UnitCheckCfg) void {
     const closure_run = b.addSystemCommand(if (closure_strict)
         &.{ "python3", "scripts/unit_closure.py", "--strict" }
     else
-        &.{ "python3", "scripts/unit_closure.py", "--report", "--enforce", "sushibar,gen-metallib,cooler,exl3,qwen4,dsv41,step5,mistral5,bento,engram,media,server_api,engine" });
+        &.{ "python3", "scripts/unit_closure.py", "--report", "--enforce", "sushibar,gen-metallib,cooler,exl3,dsv41,bento_tune,bento_codecs,bento_qwen4,bento_dsv41,bento_step5,engram,media,server_api,engine" });
     closure_run.setCwd(b.path("."));
     closure_run.has_side_effects = true;
     const closure_step = b.step("unit-closure", "Audit per-unit @import closures, SCCs, and cross-unit leaks (scripts/unit_closure.py)");
@@ -1511,7 +1533,7 @@ fn addUnitChecks(b: *std.Build, cfg: UnitCheckCfg) void {
         const dbg_exl3_spec = addExl3SpecModule(b, cfg.target, dbg_opt, dbg_strip);
         const dbg_mxfp8 = addMxfp8Module(b, cfg.target, dbg_opt, dbg_strip);
         const dbg_webui = webui_gen.addWebuiModule(b, cfg.target, dbg_opt, dbg_strip);
-        const dbg_tp = createTpShimModule(b, cfg.target, dbg_opt, dbg_strip);
+        const dbg_tp = addTpShim(b, cfg.target, dbg_opt, dbg_strip, cfg.macos_sdk).mod;
 
         break :blk addSharedUnits(b, .{
             .target = cfg.target,
@@ -1593,7 +1615,17 @@ fn sushibarModule(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std
     return mod;
 }
 
-fn addUbench(b: *std.Build, build_options: *std.Build.Step.Options, engine_tree: *const engine_digest.TreeHashes, tp_shim: TpShim, target: std.Build.ResolvedTarget, strip_opt: ?bool, macos_sdk_frameworks: ?[]const u8) *std.Build.Step.Compile {
+fn addUbench(
+    b: *std.Build,
+    build_options: *std.Build.Step.Options,
+    archs: []const []const u8,
+    engine_tree: *const engine_digest.TreeHashes,
+    tp_shim: TpShim,
+    metallib_resolve_test_obj: ?*std.Build.Step.Compile,
+    target: std.Build.ResolvedTarget,
+    strip_opt: ?bool,
+    macos_sdk_frameworks: ?[]const u8,
+) *std.Build.Step.Compile {
     const ubench_strip = resolveStrip(strip_opt, .ReleaseFast);
     const stamp_run = b.addSystemCommand(&.{ "sh", "-c", stamp_script });
     stamp_run.setCwd(b.path("."));
@@ -1602,8 +1634,18 @@ fn addUbench(b: *std.Build, build_options: *std.Build.Step.Options, engine_tree:
         .root_source_file = stamp_run.captureStdOut(.{ .basename = "ubench_stamp.zig" }),
         .strip = ubench_strip,
     });
-    const opts_mod = build_options.createModule();
-    opts_mod.strip = ubench_strip;
+    const use_mr = metallib_resolve_test_obj != null;
+    const opts_mod = if (use_mr) blk: {
+        const o = addBuildOptions(b, .{ .tool = "", .units = false }, archs, false, true);
+        o.addOption(bool, "unit_extern_metallib", true);
+        const om = o.createModule();
+        om.strip = ubench_strip;
+        break :blk om;
+    } else blk: {
+        const om = build_options.createModule();
+        om.strip = ubench_strip;
+        break :blk om;
+    };
     const ubench_engine_digest_mod = engine_digest.addOptionsModule(b, engine_tree, .{
         .host_tier = false,
         .include_test_kernels = true,
@@ -1642,6 +1684,7 @@ fn addUbench(b: *std.Build, build_options: *std.Build.Step.Options, engine_tree:
     }));
     linkApple(mod, macos_sdk_frameworks);
     attachTpShim(mod, tp_shim);
+    if (metallib_resolve_test_obj) |mr| mod.addObject(mr);
     return b.addExecutable(.{ .name = "sushi-ubench", .root_module = mod });
 }
 
@@ -1665,34 +1708,10 @@ fn linkVideoFrames(module: *std.Build.Module) void {
     module.linkFramework("CoreGraphics", .{});
 }
 
-fn addVideoFrames(b: *std.Build, module: *std.Build.Module) void {
-    module.addCSourceFile(.{ .file = b.path("lib/video_frames.m"), .flags = &.{ "-O2", "-fobjc-arc", "-fvisibility=hidden" } });
-    linkVideoFrames(module);
-}
-
 fn linkImageIO(module: *std.Build.Module, target: std.Build.ResolvedTarget) void {
     if (target.result.os.tag != .macos) return;
     module.linkFramework("ImageIO", .{});
     module.linkFramework("CoreGraphics", .{});
-}
-
-fn attachEngineDepsWithShim(
-    b: *std.Build,
-    mod: *std.Build.Module,
-    webp_obj: ?*std.Build.Step.Compile,
-    tp_shim_mod: *std.Build.Module,
-    target: std.Build.ResolvedTarget,
-    macos_sdk: ?[]const u8,
-    macos_sdk_frameworks: ?[]const u8,
-) void {
-    mod.addCSourceFile(.{ .file = b.path("lib/stb_image_impl.c"), .flags = &.{ "-O2", "-fvisibility=hidden" } });
-    mod.addCSourceFile(.{ .file = b.path("lib/volume_space.m"), .flags = &.{ "-O2", "-fobjc-arc", "-fvisibility=hidden" } });
-    addVideoFrames(b, mod);
-    linkImageIO(mod, target);
-    mod.addIncludePath(b.path("lib"));
-    if (webp_obj) |wo| mod.addObject(wo);
-    linkApple(mod, macos_sdk_frameworks);
-    addTpShimWithMod(b, mod, tp_shim_mod, macos_sdk);
 }
 
 fn attachEngineDeps(
@@ -1732,6 +1751,7 @@ const TestEnv = struct {
     device_mod: *std.Build.Module,
     exl3_spec_mod: *std.Build.Module,
     mxfp8_mod: *std.Build.Module,
+    metallib_resolve_test_obj: ?*std.Build.Step.Compile,
 };
 
 const TestBundle = struct {
@@ -1749,12 +1769,20 @@ fn makeTestModule(
     scoped_arch: ?[]const u8,
 ) TestBundle {
     const b = env.b;
-    const domain_opts_mod = if (scoped_arch) |arch| blk: {
-        const mod_archs = b.allocator.dupe([]const u8, &.{arch}) catch @panic("OOM");
+    const use_mr = env.metallib_resolve_test_obj != null;
+    const mod_archs = if (scoped_arch) |arch| b.allocator.dupe([]const u8, &.{arch}) catch @panic("OOM") else env.archs;
+    const domain_opts_mod = if (use_mr) blk: {
+        const o = addBuildOptions(b, env.opts_cfg, mod_archs, false, true);
+        o.addOption(bool, "unit_extern_metallib", true);
+        const m_opts = o.createModule();
+        m_opts.strip = env.strip;
+        break :blk m_opts;
+    } else if (scoped_arch != null) blk: {
         const m_opts = addBuildOptions(b, env.opts_cfg, mod_archs, false, true).createModule();
         m_opts.strip = env.strip;
         break :blk m_opts;
     } else env.build_options_mod;
+
     const m = b.createModule(.{
         .root_source_file = b.path(root_path),
         .target = env.target,
@@ -1776,9 +1804,14 @@ fn makeTestModule(
     if (needs_webui) m.addImport("webui_generated", env.webui_mod);
     attachEngineDeps(b, m, env.webp_obj, env.native_shims, env.target, env.macos_sdk_frameworks);
     const exl3 = addExl3Module(b, m, env.device_mod, env.exl3_spec_mod, env.target, env.optimize, env.strip);
+    if (env.metallib_resolve_test_obj) |mr| {
+        m.addObject(mr);
+        exl3.addObject(mr);
+    }
     const bento: ?*std.Build.Module = if (needs_bento) blk: {
         const bm = addBentoModule(b, m, exl3, env.device_mod, env.mxfp8_mod, env.target, env.optimize, env.strip);
         m.addImport("sushi_bento", bm);
+        if (env.metallib_resolve_test_obj) |mr| bm.addObject(mr);
         break :blk bm;
     } else null;
     return .{ .root = m, .exl3 = exl3, .bento = bento };
@@ -2102,15 +2135,16 @@ fn addNativeShims(
     macos_sdk: ?[]const u8,
     macos_sdk_frameworks: ?[]const u8,
 ) NativeShims {
+    const c_opt: []const u8 = if (optimize == .fast) "-O3" else "-O2";
     const volume = addCShimLib(b, "sushi_volume_space", target, optimize, strip);
     if (macos_sdk_frameworks) |fw_path| volume.mod.addFrameworkPath(.{ .cwd_relative = fw_path });
-    volume.mod.addCSourceFile(.{ .file = b.path("lib/volume_space.m"), .flags = &.{ "-O2", "-fobjc-arc" } });
+    volume.mod.addCSourceFile(.{ .file = b.path("lib/volume_space.m"), .flags = &.{ c_opt, "-fobjc-arc", "-fvisibility=hidden" } });
 
     const media = addCShimLib(b, "sushi_media_shims", target, optimize, strip);
     media.mod.addIncludePath(b.path("lib"));
     if (macos_sdk_frameworks) |fw_path| media.mod.addFrameworkPath(.{ .cwd_relative = fw_path });
-    media.mod.addCSourceFile(.{ .file = b.path("lib/stb_image_impl.c"), .flags = &.{"-O2"} });
-    media.mod.addCSourceFile(.{ .file = b.path("lib/video_frames.m"), .flags = &.{ "-O2", "-fobjc-arc" } });
+    media.mod.addCSourceFile(.{ .file = b.path("lib/stb_image_impl.c"), .flags = &.{ c_opt, "-fvisibility=hidden" } });
+    media.mod.addCSourceFile(.{ .file = b.path("lib/video_frames.m"), .flags = &.{ c_opt, "-fobjc-arc", "-fvisibility=hidden" } });
 
     return .{
         .tp = addTpShim(b, target, optimize, strip, macos_sdk),
@@ -2120,11 +2154,12 @@ fn addNativeShims(
 }
 
 fn addTpShim(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builtin.OptimizeMode, strip: bool, macos_sdk: ?[]const u8) TpShim {
+    const c_opt: []const u8 = if (optimize == .fast) "-O3" else "-O2";
     const mod = addCHeaderModule(b, b.path("src/tp/tp_c.h"), b.path("src/tp"), target, optimize, strip);
     const ibv = addCShimLib(b, "sushi_ibv_shim", target, optimize, strip);
     ibv.mod.addIncludePath(b.path("src/tp"));
     if (macos_sdk) |sdk| ibv.mod.addSystemIncludePath(.{ .cwd_relative = b.fmt("{s}/usr/include", .{sdk}) });
-    ibv.mod.addCSourceFile(.{ .file = b.path("src/tp/ibv_shim.c"), .flags = &.{"-O2"} });
+    ibv.mod.addCSourceFile(.{ .file = b.path("src/tp/ibv_shim.c"), .flags = &.{ c_opt, "-fvisibility=hidden" } });
     return .{
         .mod = mod,
         .lib = ibv.lib,
@@ -2134,25 +2169,6 @@ fn addTpShim(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.buil
 fn attachTpShim(module: *std.Build.Module, tp_shim: TpShim) void {
     module.addImport("ibv_shim", tp_shim.mod);
     module.linkLibrary(tp_shim.lib);
-}
-
-fn createTpShimModule(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builtin.OptimizeMode, strip: bool) *std.Build.Module {
-    const translate = b.addTranslateC(.{
-        .root_source_file = b.path("src/tp/tp_c.h"),
-        .target = target,
-        .optimize = optimize,
-    });
-    translate.addIncludePath(b.path("src/tp"));
-    const shim_mod = translate.createModule();
-    shim_mod.strip = strip;
-    return shim_mod;
-}
-
-fn addTpShimWithMod(b: *std.Build, module: *std.Build.Module, shim_mod: *std.Build.Module, macos_sdk: ?[]const u8) void {
-    module.addImport("ibv_shim", shim_mod);
-    module.addIncludePath(b.path("src/tp"));
-    module.addCSourceFile(.{ .file = b.path("src/tp/ibv_shim.c"), .flags = &.{ "-O2", "-fvisibility=hidden" } });
-    if (macos_sdk) |sdk| module.addSystemIncludePath(.{ .cwd_relative = b.fmt("{s}/usr/include", .{sdk}) });
 }
 
 fn testRunner(b: *std.Build) std.Build.Step.Compile.TestRunner {

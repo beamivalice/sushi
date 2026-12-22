@@ -1,9 +1,9 @@
-//! Media, Vision, VisionQueue, and WebP compilation unit (`media.o`) under `-Dunits=true`.
+//! Media, Vision, and VisionQueue compilation unit (`media.o`) under `-Dunits=true`.
 //!
 //! Compiles in parallel with `host.o`, `engine.o`, `engram.o`, `cooler.o`, `exl3.o`,
 //! per-arch `.o` units, and `bento*.o`. Owns `src/request_media.zig`, `src/vision.zig`,
-//! `src/vision_queue.zig`, `src/vision_common.zig`, and `src/webp/**`, exporting hidden
-//! C-ABI `sushi_media_*` and `sushi_webp_*` symbols consumed by `host.o` and `engine.o`.
+//! `src/vision_queue.zig`, and `src/vision_common.zig`, exporting hidden C-ABI
+//! `sushi_media_*` symbols consumed by `host.o` and `engine.o` (`webp.o` links once at root).
 pub const sushi_unit = .media;
 
 // What `sushi_exl3` and `module_root` read from this unit root.
@@ -19,5 +19,4 @@ pub const arch_registry_test = struct {};
 
 comptime {
     @import("media_exports.zig").exportAll();
-    @import("webp").exportAll();
 }

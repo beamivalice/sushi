@@ -128,7 +128,8 @@ jobs:
         run: |
           zig build -Doptimize=ReleaseFast -Dversion=${{ steps.version.outputs.version }} -Dgit-sha=${{ github.sha }}
           # mlx-serve's engine (docs/mlx-serve-integration.md): the serve path of the Cooler archs a host may route, zero MLX.
-          zig build engine-dylib -Doptimize=ReleaseFast -Darchs=qwen4,dsv41,mistral5 -Dversion=${{ steps.version.outputs.version }} -Dgit-sha=${{ github.sha }} -p zig-out/engine
+          # `-Dno-metallib=true` skips rebuilding a second sushi.metallib (packaging ships zig-out/lib/sushi.metallib from step 1).
+          zig build engine-dylib -Doptimize=ReleaseFast -Darchs=qwen4,dsv41,mistral5 -Dno-metallib=true -Dversion=${{ steps.version.outputs.version }} -Dgit-sha=${{ github.sha }} -p zig-out/engine
 
       - name: Smoke test sushi binary
         run: |

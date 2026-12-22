@@ -618,7 +618,7 @@ test "a model-settings kv_quant an arch cannot store is dropped at stamping, nev
 }
 
 test "a saved expert_cache_bias auto on a model without cache_bias_auto falls back to medium (or null without cache_bias)" {
-    if (@import("../arch/registry.zig").ofModelType("hy_v4_flash") != null) {
+    if (@import("../arch/meta.zig").ofModelType("hy_v4_flash") != null) {
         var hy = ModelConfig{ .model_type = "hy_v4_flash", .expert_layout = .exl3_k4 };
         applyModelSettings(&hy, .{ .expert_cache_bias = .{ .preset = .auto } });
         try testing.expectEqual(@as(?model_settings.ExpertCacheBias, .{ .preset = .medium }), hy.overrides.expert_cache_bias);
@@ -628,17 +628,17 @@ test "a saved expert_cache_bias auto on a model without cache_bias_auto falls ba
         applyModelSettings(&hy_bf16, .{ .expert_cache_bias = .{ .preset = .auto } });
         try testing.expect(hy_bf16.overrides.expert_cache_bias == null);
     }
-    if (@import("../arch/registry.zig").ofModelType("step5_vl") != null) {
+    if (@import("../arch/meta.zig").ofModelType("step5_vl") != null) {
         var s5 = ModelConfig{ .model_type = "step5_vl", .expert_layout = .exl3_k4 };
         applyModelSettings(&s5, .{ .expert_cache_bias = .{ .preset = .auto } });
         try testing.expectEqual(@as(?model_settings.ExpertCacheBias, .{ .preset = .medium }), s5.overrides.expert_cache_bias);
     }
-    if (@import("../arch/registry.zig").ofModelType("glm5_next") != null) {
+    if (@import("../arch/meta.zig").ofModelType("glm5_next") != null) {
         var glm = ModelConfig{ .model_type = "glm5_next" };
         applyModelSettings(&glm, .{ .expert_cache_bias = .{ .preset = .auto } });
         try testing.expect(glm.overrides.expert_cache_bias == null);
     }
-    if (@import("../arch/registry.zig").ofModelType("qwen4_exp") != null) {
+    if (@import("../arch/meta.zig").ofModelType("qwen4_exp") != null) {
         var qw = ModelConfig{ .model_type = "qwen4_exp", .expert_layout = .exl3_k4 };
         applyModelSettings(&qw, .{ .expert_cache_bias = .{ .preset = .auto } });
         try testing.expectEqual(@as(?model_settings.ExpertCacheBias, .{ .preset = .auto }), qw.overrides.expert_cache_bias);

@@ -61,6 +61,7 @@ COMMON_LEAVES = (
     "src/unit_call.zig",
     "src/cli_error.zig",
     "src/http_head.zig",
+    "src/test_expect.zig",
 )
 
 ALL_ARCH_FOLDERS = ("qwen4", "dsv41", "step5", "mistral5")
@@ -139,7 +140,7 @@ def _allow_gen_metallib(path):
         return True
     if path.startswith(("src/tensor/metallib", "src/tensor/kernel", "src/kernels/", "src/exl3/")):
         return True
-    if re.match(r"^src/[^/]+/(metallib|msl)\.zig$", path):
+    if re.match(r"^src/[^/]+/(metallib|msl|.*_msl)\.zig$", path):
         return True
     return False
 
@@ -299,6 +300,8 @@ BENTO_ARCH_CLI_ALLOW = {
 
 
 def _allow_bento(path):
+    if path in COMMON_LEAVES:
+        return True
     if path == "src/arch/registry.zig":
         return False
     if _matches_any(path, HOST_ONLY_PREFIXES):
@@ -327,6 +330,8 @@ def _allow_bento(path):
 
 
 def _allow_bento_tune(path):
+    if path in COMMON_LEAVES:
+        return True
     if path == "src/arch/registry.zig":
         return False
     if _matches_any(path, HOST_ONLY_PREFIXES):
@@ -340,6 +345,8 @@ def _allow_bento_tune(path):
 
 
 def _allow_bento_codecs(path):
+    if path in COMMON_LEAVES:
+        return True
     if path == "src/arch/registry.zig":
         return False
     if _matches_any(path, HOST_ONLY_PREFIXES):
@@ -369,6 +376,8 @@ def _make_bento_arch_allow(arch):
     } | {f"src/bento/arch_{a}_unit.zig" for a in BENTO_ARCH_FAMILIES if a != arch}
 
     def _allow(path):
+        if path in COMMON_LEAVES:
+            return True
         if path == "src/arch/registry.zig":
             return False
         if _matches_any(path, HOST_ONLY_PREFIXES):
@@ -467,8 +476,9 @@ UNITS = {
     "gen-metallib": {
         "root": "src/metallib_gen_main.zig",
         "allow": _allow_gen_metallib,
-        "max_files": 74,
-        "target_note": "<= 74 files (Wave 2A)",
+        "mlx_host": "src/metallib_exl3_host.zig",
+        "max_files": 100,
+        "target_note": "<= 100 files (pure MSL + exl3 codegen)",
     },
     "cooler": {
         "root": "src/cooler_unit.zig",
@@ -478,61 +488,73 @@ UNITS = {
     "exl3": {
         "root": "src/exl3/unit.zig",
         "allow": _allow_exl3,
+        "mlx_host": "src/exl3_unit_host.zig",
         "target_note": "exl3/ + cooler ABI (Wave 2B)",
     },
     "qwen4": {
         "root": "src/qwen4/unit.zig",
         "allow": _make_arch_allow("qwen4"),
+        "mlx_host": "src/exl3_unit_host.zig",
         "target_note": "isolated arch unit (Wave 2C)",
     },
     "dsv41": {
         "root": "src/dsv41/unit.zig",
         "allow": _make_arch_allow("dsv41"),
+        "mlx_host": "src/exl3_unit_host.zig",
         "target_note": "isolated arch unit (Wave 2C)",
     },
     "step5": {
         "root": "src/step5/unit.zig",
         "allow": _make_arch_allow("step5"),
+        "mlx_host": "src/exl3_unit_host.zig",
         "target_note": "isolated arch unit (Wave 2C)",
     },
     "mistral5": {
         "root": "src/mistral5/unit.zig",
         "allow": _make_arch_allow("mistral5"),
+        "mlx_host": "src/exl3_unit_host.zig",
         "target_note": "isolated arch unit (Wave 2C)",
     },
     "bento": {
         "root": "src/bento/unit.zig",
         "allow": _allow_bento,
+        "mlx_host": "src/bento_unit_host_cli.zig",
         "target_note": "isolated bento conversion/pack unit",
     },
     "bento_tune": {
         "root": "src/bento/tune_unit.zig",
         "allow": _allow_bento_tune,
+        "mlx_host": "src/bento_unit_host_tune.zig",
         "target_note": "isolated bento tune/trainer unit",
     },
     "bento_codecs": {
         "root": "src/bento/codecs_unit.zig",
         "allow": _allow_bento_codecs,
+        "mlx_host": "src/bento_unit_host_core.zig",
         "target_note": "isolated bento GPU/quant codecs unit",
     },
     "bento_qwen4": {
         "root": "src/bento/arch_qwen4_unit.zig",
         "allow": _make_bento_arch_allow("qwen4"),
+        "mlx_host": "src/bento_unit_host_qwen4.zig",
         "target_note": "isolated bento Qwen4 converter unit",
     },
     "bento_dsv41": {
         "root": "src/bento/arch_dsv41_unit.zig",
         "allow": _make_bento_arch_allow("dsv41"),
+        "mlx_host": "src/bento_unit_host_dsv41.zig",
         "target_note": "isolated bento DeepSeek-V4.1 converter unit",
     },
     "bento_step5": {
         "root": "src/bento/arch_step5_unit.zig",
         "allow": _make_bento_arch_allow("step5"),
+        "mlx_host": "src/bento_unit_host_step5.zig",
         "target_note": "isolated bento Step-5 converter unit",
     },
     "bento_mistral5": {
         "root": "src/bento/arch_mistral5_unit.zig",
         "allow": _make_bento_arch_allow("mistral5"),
+        "mlx_host": "src/bento_unit_host_mistral5.zig",
         "target_note": "isolated bento Mistral-5 converter unit",
     },
     "engram": {
@@ -615,31 +637,39 @@ def strip_line_comments(src):
     return "\n".join(out)
 
 
-_imports_cache = {}
+_raw_imports_cache = {}
 
 
-def file_imports(path):
-    if path in _imports_cache:
-        return _imports_cache[path]
+def _raw_file_imports(path):
+    if path in _raw_imports_cache:
+        return _raw_imports_cache[path]
     try:
         raw = open(path, encoding="utf-8", errors="ignore").read()
     except OSError:
-        _imports_cache[path] = []
+        _raw_imports_cache[path] = []
         return []
     cleaned = strip_line_comments(raw)
-    edges = []
+    specs = []
     for m in IMP_RE.finditer(cleaned):
-        spec = m.group(1)
-        line = cleaned.count("\n", 0, m.start()) + 1
+        specs.append((m.group(1), cleaned.count("\n", 0, m.start()) + 1))
+    _raw_imports_cache[path] = specs
+    return specs
+
+
+def file_imports(path, mlx_host=None):
+    edges = []
+    for spec, line in _raw_file_imports(path):
         if spec.endswith(".zig"):
             target = os.path.normpath(os.path.join(os.path.dirname(path), spec))
             if target.startswith("src/") and os.path.exists(target):
                 edges.append((target, line))
+        elif spec == "mlx_host" and mlx_host is not None:
+            if os.path.exists(mlx_host):
+                edges.append((mlx_host, line))
         elif spec in NAMED_MODULES:
             target = NAMED_MODULES[spec]
             if os.path.exists(target):
                 edges.append((target, line))
-    _imports_cache[path] = edges
     return edges
 
 
@@ -706,6 +736,7 @@ def analyze_unit(name):
     cfg = UNITS[name]
     root = cfg["root"]
     allow = cfg["allow"]
+    mlx_host = cfg.get("mlx_host")
     if not os.path.exists(root):
         return {
             "name": name,
@@ -724,7 +755,7 @@ def analyze_unit(name):
     while stack:
         p = stack.pop()
         targets = []
-        for t, _line in file_imports(p):
+        for t, _line in file_imports(p, mlx_host=mlx_host):
             targets.append(t)
             if t not in full_seen:
                 full_seen.add(t)
@@ -740,7 +771,7 @@ def analyze_unit(name):
     stack = [root]
     while stack:
         p = stack.pop()
-        for t, line in file_imports(p):
+        for t, line in file_imports(p, mlx_host=mlx_host):
             if not allow(t):
                 leaks.append((p, line, t))
                 continue

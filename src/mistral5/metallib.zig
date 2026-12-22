@@ -3,7 +3,7 @@ const std = @import("std");
 const custom = @import("../tensor/metallib_custom.zig");
 const msl = @import("msl.zig");
 const KernelSpec = custom.KernelSpec;
-const pair1 = @import("mistral5_pair1_moe.zig");
+const pair1 = @import("mistral5_pair1_msl.zig");
 const modules = .{
     msl.lossless,
     pair1,

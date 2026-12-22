@@ -24,7 +24,10 @@ const metallib_path = @import("metallib_path.zig");
 
 comptime {
     @import("engine_digest_root.zig").exportRoot(@This(), "");
-    @import("metallib_resolve_root.zig").exportRoot(@This());
+    if (@import("unit_split.zig").call_metallib_extern)
+        _ = &@import("sushi_device").state_cell.keep
+    else
+        @import("metallib_resolve_root.zig").exportRoot(@This());
     @import("arch/registry.zig").exportRoot(@This());
 }
 

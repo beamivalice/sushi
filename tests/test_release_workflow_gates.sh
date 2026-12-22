@@ -273,6 +273,8 @@ for f in ("LICENSE", "LICENSE-APACHE-2.0", "NOTICE"):
 build_run = str(sushi_builds[0].get("run", "")) if sushi_builds else ""
 check(re.search(r"zig build engine-dylib\b.*-Darchs=qwen4,dsv41,mistral5\b.*-p zig-out/engine", build_run) is not None,
       "the release builds the engine dylib for qwen4,dsv41,mistral5 into zig-out/engine")
+check(re.search(r"zig build engine-dylib\b.*-Dno-metallib=true\b", build_run) is not None,
+      "engine-dylib skips compiling a discarded second sushi.metallib")
 check('cp zig-out/engine/lib/libsushi_engine.dylib "$STAGING/lib/"' in package_run, "the engine dylib ships in lib/")
 check("libwebp" not in package_run and "libsharpyuv" not in package_run and "brew --prefix webp" not in package_run,
       "Package CLI binary stages zero libwebp/libsharpyuv dylibs and never runs brew --prefix webp")

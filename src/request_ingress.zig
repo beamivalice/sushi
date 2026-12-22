@@ -821,9 +821,10 @@ test "ablation ingress emits the selected profile on SSE and JSON, including zer
     };
 }
 
-test "resolveSpecFlags: lookup_only activates only on lookup-only handles and never leaks across other streamed MoE archs" {
+test "resolveSpecFlags: lookup_only never leaks across other streamed MoE archs" {
     const arch_drafter = @import("arch/drafter.zig");
     // Any non-dsv41 drafter handle (e.g. qwen4) reports isLookupOnly() == false, so streamed MoE --no-mtp stays off.
+    // The positive dsv41 lookup_spec test lives in src/dsv41/dsv41_generate_test.zig so request_ingress stays arch-free.
     if (comptime arch_drafter.Drafter.has("qwen4")) {
         var cfg: model_mod.ModelConfig = .{
             .model_type = "qwen4_exp",
@@ -839,31 +840,5 @@ test "resolveSpecFlags: lookup_only activates only on lookup-only handles and ne
         try testing.expect(!lm.mtp.?.isLookupOnly());
         const flags = resolveSpecFlags(&cfg, &lm, null, null, null);
         try testing.expect(!flags.enable_mtp);
-    }
-    if (comptime arch_drafter.Drafter.has("dsv41")) {
-        const dsv41_model = @import("dsv41/dsv41_model.zig");
-        const dsv41_state = @import("dsv41/dsv41_state.zig");
-        var cfg: model_mod.ModelConfig = .{
-            .model_type = "deepseek_v41",
-            .expert_streaming = true,
-            .stream_mtp_head = false,
-            .num_experts = 384,
-        };
-        var m: dsv41_model.Model = undefined;
-        m.dspark = null;
-        m.lookup_spec = true;
-        var xfm: @import("trunk.zig").Trunk = undefined;
-        xfm.arch_state = .{};
-        xfm.arch_state.ensure(.dsv41, dsv41_state.State).* = .{ .model = &m };
-        var lm: LoadedModel = undefined;
-        lm.config = &cfg;
-        lm.handle = null;
-        lm.mtp = arch_drafter.Drafter.ofName("dsv41", &xfm);
-        try testing.expect(lm.mtp.?.isLookupOnly());
-        const flags = resolveSpecFlags(&cfg, &lm, null, null, null);
-        try testing.expect(flags.enable_mtp);
-        // Explicit request override `enable_mtp: false` still wins.
-        const off = resolveSpecFlags(&cfg, &lm, null, false, null);
-        try testing.expect(!off.enable_mtp);
     }
 }

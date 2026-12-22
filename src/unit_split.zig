@@ -5,8 +5,10 @@
 //! unit omits `sushi_unit` so `shared_cell.in_unit == false` and it owns all process-wide
 //! `Shared(T)` / `SharedThreadLocal(T)` cells.
 //!
-//! When `-Dunits=false` or `builtin.is_test`, all flags are `false` and every cross-unit
-//! wrapper compiles to a direct local call with zero overhead.
+//! When `-Dunits=false` or `builtin.is_test`, all cross-unit flags are `false` and every wrapper
+//! compiles to a direct local call with zero overhead (so white-box tests never split unit-private
+//! fault injectors or counters), while `call_metallib_extern` lets GPU test binaries and
+//! `sushi-ubench` link the single precompiled stateless `metallib_resolve_test.o`.
 const root = @import("root");
 const builtin = @import("builtin");
 const std = @import("std");
@@ -36,7 +38,11 @@ pub const Unit = enum {
     link,
 };
 
-pub const units_enabled: bool = @hasDecl(build_options, "units") and build_options.units and !builtin.is_test;
+fn optBool(comptime name: []const u8, comptime default: bool) bool {
+    return if (@hasDecl(build_options, name)) @field(build_options, name) else default;
+}
+
+pub const units_enabled: bool = optBool("units", false) and !builtin.is_test;
 
 pub const current: Unit = if (!units_enabled)
     .monolithic
@@ -114,3 +120,6 @@ pub const export_server_api: bool = units_enabled and current == .server_api;
 /// (`sushi_host_api_*`) in `host.o` instead of compiling `update.zig`, `pack_update.zig`, or
 /// `loop_download.zig` locally.
 pub const call_host_extern: bool = units_enabled and current == .server_api;
+
+/// True when a test binary or `sushi-ubench` links precompiled `metallib_resolve_test.o`.
+pub const call_metallib_extern: bool = optBool("unit_extern_metallib", false);

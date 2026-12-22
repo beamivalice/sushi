@@ -12,7 +12,10 @@ pub const arch_registry_test = @import("arch/registry.zig");
 
 comptime {
     @import("engine_digest_root.zig").exportAlways("");
-    @import("metallib_resolve_root.zig").exportAlways();
+    if (@import("unit_split.zig").call_metallib_extern)
+        _ = &@import("sushi_device").state_cell.keep
+    else
+        @import("metallib_resolve_root.zig").exportAlways();
     @import("arch/registry.zig").exportAlways();
     _ = @import("test_rest.zig");
     _ = @import("test_note.zig");
@@ -26,5 +29,5 @@ test {
     _ = @import("cooler_pool_test.zig");
     _ = @import("cooler_prefill_bill_test.zig");
     _ = @import("cooler_load_fault_test.zig");
-    if (comptime @hasField(@import("arch/registry.zig").Tag, "step5")) { _ = @import("step5/step5_late_test.zig"); } // arch:step5
+    if (comptime @hasField(@import("arch/meta.zig").Tag, "step5")) { _ = @import("step5/step5_late_test.zig"); } // arch:step5
 }
