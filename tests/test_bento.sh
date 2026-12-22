@@ -68,7 +68,7 @@ check "sushi serving binary no longer links Accelerate.framework" bash -c '! gre
 # 4. `bento` CLI verb tree, per-command `--help`, `--version`, and retired verb/codebook refusals.
 check "bento (no args) prints concise top-level usage and exits 0" bash -c './zig-out/bin/bento | grep -q "bento — standalone zero-MLX"'
 check "bento --help lists clean verbs and exits 0" bash -c 'out=$(./zig-out/bin/bento --help); echo "$out" | grep -q "^  pack " && echo "$out" | grep -q "^  quant " && echo "$out" | grep -q "^  dequant " && echo "$out" | grep -q "^  verify " && echo "$out" | grep -q "^  fold " && echo "$out" | grep -q "^  vision "'
-check "bento --version reports bento + mlx none" bash -c 'out=$(./zig-out/bin/bento --version); echo "$out" | grep -q "^bento " && echo "$out" | grep -q "^mlx none$"'
+check "bento --version reports bento + engine cooler" bash -c 'out=$(./zig-out/bin/bento --version); echo "$out" | grep -q "^bento " && echo "$out" | grep -q "^engine cooler$"'
 check "bento pack --help prints pack usage and exits 0" bash -c './zig-out/bin/bento pack --help | grep -q "bento pack --model <dir> --out <dir>"'
 check "bento quant --help prints quant usage and exits 0" bash -c './zig-out/bin/bento quant --help | grep -q "bento quant --in <file|dir> --out <file|dir>"'
 check "bento dequant --help prints dequant usage and exits 0" bash -c './zig-out/bin/bento dequant --help | grep -q "bento dequant --in <stq> --out <file|dir>"'

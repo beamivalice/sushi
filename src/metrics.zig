@@ -431,15 +431,14 @@ pub const Metrics = struct {
     /// Post-cache tail the in-flight prefill will forward, same scale as
     /// `prefill_tokens_live`; 0 when idle.
     prefill_tokens_expected: Gauge,
-    // GPU allocator split (`gpu_mem`: MLX's plus the engine's). `memory_mb` above is the whole process footprint;
-    // these two say where it went. `mlx_active_bytes` is memory in USE,
-    // `mlx_cache_bytes` is the reclaimable buffer pool — memory the process
-    // HOLDS but is not using, which MLX only returns to the OS on a
-    // `mlx_clear_cache()` or when its own (enormous) GC limit trips.
+    // GPU allocator split (`gpu_mem`). `memory_mb` above is the whole process footprint;
+    // these two say where it went. `gpu_active_bytes` is memory in USE,
+    // `gpu_cache_bytes` is the reclaimable buffer pool — memory the process
+    // HOLDS but is not using.
     // `memory_mb - active` staying flat while `cache` climbs is the #110
     // signature; without these two the gap has no name on any surface.
-    mlx_active_bytes: Gauge,
-    mlx_cache_bytes: Gauge,
+    gpu_active_bytes: Gauge,
+    gpu_cache_bytes: Gauge,
     // qwen4 background page-cache warm of `ngram_table.bin`: bytes read so far; zero when nothing is warming.
     ngram_warm_bytes: Gauge,
     // Slot-ticks that decoded serial beside live company, per `BatchVerdict` reason.
@@ -478,8 +477,8 @@ pub const Metrics = struct {
             .generation_tokens_live = Gauge.init(),
             .prefill_tokens_live = Gauge.init(),
             .prefill_tokens_expected = Gauge.init(),
-            .mlx_active_bytes = Gauge.init(),
-            .mlx_cache_bytes = Gauge.init(),
+            .gpu_active_bytes = Gauge.init(),
+            .gpu_cache_bytes = Gauge.init(),
             .ngram_warm_bytes = Gauge.init(),
             .batched_group_size = Gauge.init(),
             .max_concurrent = Gauge.init(),
@@ -617,8 +616,8 @@ pub fn renderPrometheus(m: *const Metrics, w: *std.Io.Writer) !void {
     try writeGauge(w, "sushi:prefill_tokens_expected", "Total tokens the in-flight prefill will forward, post-cache tail on the same scale as prefill_tokens_live (0 when idle; the bar's real target)", m.prefill_tokens_expected.load());
     try writeGauge(w, "sushi:requests_prefilling", "Requests currently in the prefill phase", phases.prefilling);
     try writeGauge(w, "sushi:requests_decoding", "Requests currently in the decode phase", phases.decoding);
-    try writeGauge(w, "sushi:mlx_active_bytes", "Bytes MLX's allocator and the engine's pool currently have in use", m.mlx_active_bytes.load());
-    try writeGauge(w, "sushi:mlx_cache_bytes", "Bytes parked in MLX's reclaimable buffer pool and the engine's free pool buffers (held by the process, not in use)", m.mlx_cache_bytes.load());
+    try writeGauge(w, "sushi:gpu_active_bytes", "Bytes the GPU engine allocator currently has in use", m.gpu_active_bytes.load());
+    try writeGauge(w, "sushi:gpu_cache_bytes", "Bytes parked in the GPU engine's reclaimable free buffer pool (held by the process, not in use)", m.gpu_cache_bytes.load());
     try writeGauge(w, "sushi:ngram_warm_bytes", "Bytes of the qwen4 n-gram table read so far by the background page-cache warm (0 when off or done with no table resident)", m.ngram_warm_bytes.load());
     try writeGauge(w, "sushi:batched_group_size", "Slots in the last batched decode group (0 when the last tick batched nothing)", m.batched_group_size.load());
     try writeGauge(w, "sushi:max_concurrent", "Requests the scheduler admits at once (the widest a decode batch may reach)", m.max_concurrent.load());
@@ -821,8 +820,8 @@ pub fn renderJsonWith(m: *const Metrics, sessions: []const Session, history: ?[]
             "\"prefill_tokens_expected\":{d}," ++
             "\"requests_prefilling\":{d}," ++
             "\"requests_decoding\":{d}," ++
-            "\"mlx_active_bytes\":{d}," ++
-            "\"mlx_cache_bytes\":{d}," ++
+            "\"gpu_active_bytes\":{d}," ++
+            "\"gpu_cache_bytes\":{d}," ++
             "\"ngram_warm_bytes\":{d}," ++
             "\"batched_group_size\":{d}," ++
             "\"max_concurrent\":{d}," ++
@@ -842,8 +841,8 @@ pub fn renderJsonWith(m: *const Metrics, sessions: []const Session, history: ?[]
             m.prefill_tokens_expected.load(),
             phases.prefilling,
             phases.decoding,
-            m.mlx_active_bytes.load(),
-            m.mlx_cache_bytes.load(),
+            m.gpu_active_bytes.load(),
+            m.gpu_cache_bytes.load(),
             m.ngram_warm_bytes.load(),
             m.batched_group_size.load(),
             m.max_concurrent.load(),
@@ -1198,6 +1197,8 @@ test "renderPrometheus emits well-formed Prometheus text" {
     m.generation_tokens_total.add(100);
     m.setPhases(.{ .decoding = 3 });
     m.generation_tokens_live.set(137); // 100 completed + 37 in-flight
+    m.gpu_active_bytes.set(4096);
+    m.gpu_cache_bytes.set(2048);
     // Observe one 50ms TTFT (50_000_000 ns) — lands in bucket for 50ms le bound
     m.ttft_ns.observe(50_000_000);
 
@@ -1215,6 +1216,10 @@ test "renderPrometheus emits well-formed Prometheus text" {
     // Real-time live-token gauge present (drives the panel's low-latency tok/s)
     try testing.expect(std.mem.indexOf(u8, out, "# TYPE sushi:generation_tokens_live gauge") != null);
     try testing.expect(std.mem.indexOf(u8, out, "sushi:generation_tokens_live 137") != null);
+    // GPU memory split gauges (clean 2.0 cutover, no legacy sushi:mlx_* names)
+    try testing.expect(std.mem.indexOf(u8, out, "sushi:gpu_active_bytes 4096\n") != null);
+    try testing.expect(std.mem.indexOf(u8, out, "sushi:gpu_cache_bytes 2048\n") != null);
+    try testing.expect(std.mem.indexOf(u8, out, "sushi:mlx_") == null);
     // Histogram has _bucket{le="+Inf"}, _sum, _count lines
     try testing.expect(std.mem.indexOf(u8, out, "vllm:time_to_first_token_seconds_bucket{le=\"+Inf\"}") != null);
     try testing.expect(std.mem.indexOf(u8, out, "vllm:time_to_first_token_seconds_sum ") != null);
@@ -1341,6 +1346,8 @@ test "renderJson emits valid JSON with correct structure" {
     m.requests_success_total.inc();
     m.prompt_tokens_total.add(100);
     m.generation_tokens_live.set(55);
+    m.gpu_active_bytes.set(8192);
+    m.gpu_cache_bytes.set(1024);
     m.ttft_ns.observe(50_000_000); // 50ms
 
     var buf: [64 * 1024]u8 = undefined;
@@ -1358,6 +1365,10 @@ test "renderJson emits valid JSON with correct structure" {
     try testing.expect(std.mem.indexOf(u8, out, "\"requests_success_total\":1") != null);
     try testing.expect(std.mem.indexOf(u8, out, "\"prompt_tokens_total\":100") != null);
     try testing.expect(std.mem.indexOf(u8, out, "\"generation_tokens_live\":55") != null);
+    try testing.expect(std.mem.indexOf(u8, out, "\"gpu_active_bytes\":8192") != null);
+    try testing.expect(std.mem.indexOf(u8, out, "\"gpu_cache_bytes\":1024") != null);
+    try testing.expect(std.mem.indexOf(u8, out, "\"mlx_active_bytes\"") == null);
+    try testing.expect(std.mem.indexOf(u8, out, "\"mlx_cache_bytes\"") == null);
     try testing.expect(std.mem.indexOf(u8, out, "\"time_to_first_token_seconds\"") != null);
     try testing.expect(std.mem.indexOf(u8, out, "\"bucket_counts\"") != null);
 }

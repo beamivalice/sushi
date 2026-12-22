@@ -9,10 +9,9 @@ body:
       label: sushi --version
       description: Full output of `sushi --version` (include the `git` describe line for source builds)
       placeholder: |
-        sushi 1.11.0
-        git v1.11.0
-        mlx 0.32.2
-        mlx-c 56b2d39
+        sushi 2.0.0
+        git v2.0.0
+        engine cooler
         nax on (M5 neural accelerators)
       render: text
     validations:

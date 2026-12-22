@@ -42,7 +42,7 @@ fn encoderUsage() []const u8 {
 fn printVersion(io: std.Io) void {
     const git = if (version_options.git_describe.len == 0) "unknown" else version_options.git_describe;
     var buf: [512]u8 = undefined;
-    const text = std.fmt.bufPrint(&buf, "bento {s}\ngit {s}\nencoder {s}\nmlx none\n", .{
+    const text = std.fmt.bufPrint(&buf, "bento {s}\ngit {s}\nencoder {s}\nengine cooler\n", .{
         version_options.version,
         git,
         encoderVersion(),

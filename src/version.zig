@@ -1,10 +1,7 @@
-//! `sushi --version` report — the versions of the app and every embedded
-//! engine, WITHOUT booting the HTTP server. The macOS app spawns
-//! `sushi --version` as a one-shot subprocess and parses this so Settings
-//! can show engine versions without a running server (Swift side:
-//! `EngineVersions.parse`). Keep this a pure formatter — main.zig gathers the
-//! runtime value (`mlx_version()`) and the build-time pins (`build_options`, `version_options`)
-//! and calls `writeReport`.
+//! `sushi --version` report — the versions of the app and embedded engine,
+//! WITHOUT booting the HTTP server. Keep this a pure formatter — `cli_dispatch`
+//! gathers the build-time pins (`version_options`) and runtime NAX status and
+//! calls `writeReport`.
 
 const std = @import("std");
 
@@ -15,20 +12,16 @@ pub const current: []const u8 = @import("version_options").version;
 /// Build-time `git describe --tags --always --dirty` output (or `-Dgit-describe=`), empty if unavailable.
 pub const git_describe: []const u8 = @import("version_options").git_describe;
 
-/// Every version string surfaced by `--version`. `mlx` comes from the linked
-/// library at runtime; the rest are build-time pins.
+/// Every version string surfaced by `--version`.
 pub const Info = struct {
     /// sushi app version (`version.current`).
     app: []const u8,
     /// Build-time `git describe --tags --always --dirty` output (`version.git_describe`).
     git: []const u8 = "",
-    /// MLX core, from `mlx_version()` at runtime.
-    mlx: []const u8,
-    /// mlx-c C bindings, the pinned submodule revision (no runtime API).
-    mlx_c: []const u8,
+    /// Inference engine name (e.g. `"cooler"`).
+    engine: []const u8,
     /// M5 NAX (neural accelerator) status: "on (...)" / "off (<reason>)",
-    /// from `nax_gate.naxStatus()` (GPU gen + macOS floor; the bundled
-    /// MLX always ships the NAX kernels — asserted at build time).
+    /// from `nax_gate.naxStatus()` (GPU gen + macOS floor).
     nax: []const u8,
 };
 
@@ -40,8 +33,7 @@ pub const Info = struct {
 pub fn writeReport(w: *std.Io.Writer, info: Info) !void {
     try w.print("sushi {s}\n", .{val(info.app)});
     try w.print("git {s}\n", .{val(info.git)});
-    try w.print("mlx {s}\n", .{val(info.mlx)});
-    try w.print("mlx-c {s}\n", .{val(info.mlx_c)});
+    try w.print("engine {s}\n", .{val(info.engine)});
     try w.print("nax {s}\n", .{val(info.nax)});
 }
 
@@ -60,26 +52,24 @@ pub fn report(allocator: std.mem.Allocator, info: Info) ![]u8 {
     return allocator.dupe(u8, out.written());
 }
 
-/// A blank pin reads as `unknown` — never an empty value token, so the Swift
-/// parser always gets `name` + `version`.
+/// A blank pin reads as `unknown` — never an empty value token, so line
+/// parsers always get `name` + `value`.
 fn val(s: []const u8) []const u8 {
     return if (s.len == 0) "unknown" else s;
 }
 
 test "version: report renders one name-value line per component" {
     const s = try report(std.testing.allocator, .{
-        .app = "1.0.0",
-        .git = "v1.0.0-3-gabcdef0",
-        .mlx = "0.32.0",
-        .mlx_c = "0.6.0",
+        .app = "2.0.0",
+        .git = "v2.0.0-3-gabcdef0",
+        .engine = "cooler",
         .nax = "on (M5 neural accelerators)",
     });
     defer std.testing.allocator.free(s);
     try std.testing.expectEqualStrings(
-        \\sushi 1.0.0
-        \\git v1.0.0-3-gabcdef0
-        \\mlx 0.32.0
-        \\mlx-c 0.6.0
+        \\sushi 2.0.0
+        \\git v2.0.0-3-gabcdef0
+        \\engine cooler
         \\nax on (M5 neural accelerators)
         \\
     , s);
@@ -87,18 +77,16 @@ test "version: report renders one name-value line per component" {
 
 test "version: blank pins read as unknown" {
     const s = try report(std.testing.allocator, .{
-        .app = "1.0.0",
+        .app = "2.0.0",
         .git = "",
-        .mlx = "0.32.0",
-        .mlx_c = "", // build.sh couldn't resolve it (dev build)
+        .engine = "",
         .nax = "",
     });
     defer std.testing.allocator.free(s);
     try std.testing.expectEqualStrings(
-        \\sushi 1.0.0
+        \\sushi 2.0.0
         \\git unknown
-        \\mlx 0.32.0
-        \\mlx-c unknown
+        \\engine unknown
         \\nax unknown
         \\
     , s);

@@ -70,7 +70,7 @@ function installStubs(config) {
         const hist = (x) => ({ count: x.count, sum: x.sum, bounds: [1], bucket_counts: [x.count, x.count] });
         return {
           counters: { ...this.c },
-          gauges: { requests_running: this.running, requests_waiting: 0, memory_mb: 50000, mlx_active_bytes: 2 ** 30, mlx_cache_bytes: 2 ** 30 },
+          gauges: { requests_running: this.running, requests_waiting: 0, memory_mb: 50000, gpu_active_bytes: 2 ** 30, gpu_cache_bytes: 2 ** 30 },
           histograms: { prefill_time_seconds: hist(this.h.pre), decode_time_seconds: hist(this.h.dec) }, sessions: [],
           history: { interval_ms: 2000, capacity: 1800, started_ms: this.started, samples: this.samples.filter((r) => r[0] > since) },
           requests: this.reqs.filter((r) => r.t_ms > since),
@@ -114,7 +114,7 @@ function installStubs(config) {
           const hist = (count, sum) => ({ count, sum, bounds: [1], bucket_counts: [count, count] });
           return json({
             counters: { prefill_tokens_total: 40000 + 12000 * done, generation_tokens_total: 9000 },
-            gauges: { requests_running: ['idle', 'waiting'].includes(stub.compact) ? 0 : 1, requests_prefilling: stub.compact === 'prefill' ? 1 : 0, requests_waiting: stub.compact === 'waiting' ? 1 : 0, memory_mb: 106787, mlx_active_bytes: 113 * 2 ** 30, mlx_cache_bytes: 2 ** 28 },
+            gauges: { requests_running: ['idle', 'waiting'].includes(stub.compact) ? 0 : 1, requests_prefilling: stub.compact === 'prefill' ? 1 : 0, requests_waiting: stub.compact === 'waiting' ? 1 : 0, memory_mb: 106787, gpu_active_bytes: 113 * 2 ** 30, gpu_cache_bytes: 2 ** 28 },
             histograms: { prefill_time_seconds: hist(15 + done, 60 + 10 * done), decode_time_seconds: hist(15, 180) }, sessions: [],
             history: { interval_ms: 2000, capacity: 1800, started_ms: now - 3 * 3600e3 - 12 * 60e3, samples: samples.filter((r) => r[0] > since) },
             requests: done ? (stub.reqAt ??= now - 1000) > since ? [{ request_id: 12, model: 'org/test-model', t_ms: stub.reqAt, prompt_tokens: 12000, cached_tokens: 0, prefill_seconds: 10, generated_tokens: 0, decode_seconds: 0, outcome: 'ok' }] : [] : [],
@@ -122,7 +122,7 @@ function installStubs(config) {
         }
         if (stub.history) {
           const since = Number(url.searchParams.get('since') || 0), t0 = Date.now() - 20000;
-          const fields = ['t_ms', 'gen_tokens', 'prefill_tokens', 'running', 'waiting', 'prefilling', 'batched', 'gpu_pct', 'memory_mb', 'mlx_active', 'mlx_cache', 'gpu_mhz'];
+          const fields = ['t_ms', 'gen_tokens', 'prefill_tokens', 'running', 'waiting', 'prefilling', 'batched', 'gpu_pct', 'memory_mb', 'gpu_active', 'gpu_cache', 'gpu_mhz'];
           const samples = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9].map((i) => [t0 + (i < 5 ? i : i + 15) * 1000, i * 40, 0, 1, 0, 0, 0, 50, 4096, 2 ** 30, 2 ** 30, stub.noClock ? 0 : 1200]).map((r) => (r[3] = stub.runningCount ?? 1, r)).filter((r) => r[0] > since);
           const clock = stub.noClock ? { gpu_clock_mhz: 0, gpu_clock_max_mhz: 0 } : { gpu_clock_mhz: 1200, gpu_clock_max_mhz: 1620 };
           return json({ counters: { prompt_tokens_total: 10 }, gauges: { requests_running: 1, gpu_utilization_pct: 50, ...clock }, histograms: {}, sessions: [], history: { interval_ms: 2000, capacity: 1800, fields, samples } });
@@ -835,7 +835,7 @@ async function chartAudit(browser) {
     const compact = await openPage(browser, '/dashboard', { mode: 'compact' });
     await compact.page.waitForSelector('.tiles-cmp .tile[data-tip]');
     expectTerms(await lines(compact.page, '.tiles-cmp'), {
-      'Generation speed': /decode/, 'Prompt speed': /prefill/, Memory: /MLX active.*MLX cache/, 'Prompt cache': /prefix cache/, Requests: /running.*waiting/,
+      'Generation speed': /decode/, 'Prompt speed': /prefill/, Memory: /GPU in use.*GPU cache/, 'Prompt cache': /prefix cache/, Requests: /running.*waiting/,
     }, 'Compact tiles');
     await compact.context.close();
 
@@ -851,7 +851,7 @@ async function chartAudit(browser) {
     assert.deepEqual(await page.$$eval('label[data-tip]:has(#dashInterval, #dashWindow)', (ns) => ns.map((n) => n.dataset.term)), ['poll interval', 'chart window'], 'the Every and Window selects');
     const charts = await page.$$eval('#dashCharts .chart', (cards) => Object.fromEntries(cards.map((c) => [c.dataset.chart, c.querySelector('h2 [data-tip]')?.dataset.term ?? ''])));
     const chartTerms = {
-      prefill: /prefill/, decode: /decode/, gpu: /utilization/, memory: /footprint.*MLX active.*MLX cache/,
+      prefill: /prefill/, decode: /decode/, gpu: /utilization/, memory: /footprint.*GPU in use.*GPU cache/,
       bandwidth: /eff_bw_mbps.*soc_peak_mem_bw_gbps/,
       requests: /prefill.*batched/, latency: /TTFT.*prefill.*decode.*e2e.*requests_.*decode_serial/,
       cachereuse: /prefix cache.*hit.*computed.*evict.*prefix_cache_writes/, length: /prompt_tokens.*output_tokens/,
@@ -1946,7 +1946,7 @@ async function main() {
           if (url.startsWith('/props')) return Promise.resolve(new Response(JSON.stringify({ memory: { available_bytes: 0, peak_bytes: 0 }, settings: { version: '1.9.0' } }), { status: 200, headers: { 'content-type': 'application/json' } }));
           if (url.startsWith('/metrics.json')) return Promise.resolve(new Response(JSON.stringify({
             history: { started_ms: now - 5000, samples: [[now, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]] },
-            gauges: { memory_mb: 0, mlx_active_bytes: 0, mlx_cache_bytes: 0, requests_running: 0, requests_waiting: 0 },
+            gauges: { memory_mb: 0, gpu_active_bytes: 0, gpu_cache_bytes: 0, requests_running: 0, requests_waiting: 0 },
             counters: {}, histograms: {}, requests: [], sessions: [],
           }), { status: 200, headers: { 'content-type': 'application/json' } }));
           return Promise.resolve(new Response('{}', { status: 200 }));
@@ -2039,7 +2039,7 @@ async function main() {
             return Promise.resolve(new Response(JSON.stringify({
               history: {
                 started_ms: now - 10000,
-                fields: ['running', 'waiting', 'prefilling', 'batched', 't_ms', 'gen_tokens', 'prefill_tokens', 'gpu_pct', 'memory_mb', 'mlx_active', 'mlx_cache'],
+                fields: ['running', 'waiting', 'prefilling', 'batched', 't_ms', 'gen_tokens', 'prefill_tokens', 'gpu_pct', 'memory_mb', 'gpu_active', 'gpu_cache'],
                 samples: [
                   [1, 0, 0, 1, now - 2000, 100, 500, 50, 1024, 0, 0],
                   [1, 0, 0, 1, now, 300, 500, 50, 1024, 0, 0],
@@ -2155,7 +2155,7 @@ async function main() {
             return Promise.resolve(new Response(JSON.stringify({
               history: {
                 started_ms: now - 30_000,
-                fields: ['t_ms', 'gen_tokens', 'prefill_tokens', 'running', 'waiting', 'prefilling', 'batched', 'gpu_pct', 'memory_mb', 'mlx_active', 'mlx_cache', 'gpu_mhz', 'eff_bw_mbps', 'ssd_read_mbps'],
+                fields: ['t_ms', 'gen_tokens', 'prefill_tokens', 'running', 'waiting', 'prefilling', 'batched', 'gpu_pct', 'memory_mb', 'gpu_active', 'gpu_cache', 'gpu_mhz', 'eff_bw_mbps', 'ssd_read_mbps'],
                 samples: [
                   [now - 4_000, 50, 0, 1, 0, 0, 1, 90, 32 * 1024, 24 * GiB, 2 * GiB, 1500, 440_000, 4_200],
                   [now - 2_000, 100, 0, 1, 0, 0, 1, 92, 32 * 1024, 24 * GiB, 2 * GiB, 1500, 452_500, 4_800],
@@ -2262,7 +2262,7 @@ async function main() {
             return Promise.resolve(new Response(JSON.stringify({ settings: {}, memory: { total_bytes: 128 * 2 ** 30, available_bytes: 64 * 2 ** 30 } }), { status: 200, headers: { 'content-type': 'application/json' } }));
           }
           if (path === '/metrics.json') {
-            const fields = ['t_ms', 'gen_tokens', 'prefill_tokens', 'running', 'waiting', 'prefilling', 'batched', 'gpu_pct', 'memory_mb', 'mlx_active', 'mlx_cache', 'gpu_mhz'];
+            const fields = ['t_ms', 'gen_tokens', 'prefill_tokens', 'running', 'waiting', 'prefilling', 'batched', 'gpu_pct', 'memory_mb', 'gpu_active', 'gpu_cache', 'gpu_mhz'];
             const stage = window.__preStage;
             if (stage === 'live-only') {
               return Promise.resolve(new Response(JSON.stringify({

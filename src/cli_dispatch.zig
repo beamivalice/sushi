@@ -32,14 +32,12 @@ pub fn printUsage(io: std.Io) void {
     printText(io, help.text());
 }
 
-/// Report app + engine version WITHOUT booting the server
-/// (the macOS app spawns this and parses it — src/version.zig, Swift EngineVersions).
+/// Report app + engine version WITHOUT booting the server.
 pub fn printVersion(io: std.Io, app_version: []const u8) void {
     const info = version_mod.Info{
         .app = app_version,
         .git = version_mod.git_describe,
-        .mlx = "none",
-        .mlx_c = "none",
+        .engine = "cooler",
         .nax = trunk.naxStatus(),
     };
     var ver_buf: [512]u8 = undefined;

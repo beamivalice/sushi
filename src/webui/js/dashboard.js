@@ -61,7 +61,7 @@ const seenReq = new Map();
 let startedMs = 0, srvNow = 0, modelsKnown = false;
 let lastHistT = 0, histPrev = null, preRun = null, lastRates = { gen: 0, pre: 0 }, livePrefillPoint = null;
 const HIST = { t: 0, gen: 1, pre: 2, run: 3, wait: 4, pref: 5, batch: 6, gpu: 7, mem: 8, act: 9, cache: 10, mhz: 11, bw: 12, ssdBw: 13 };
-const HIST_FIELD = { t: 't_ms', gen: 'gen_tokens', pre: 'prefill_tokens', run: 'running', wait: 'waiting', pref: 'prefilling', batch: 'batched', gpu: 'gpu_pct', mem: 'memory_mb', act: 'mlx_active', cache: 'mlx_cache', mhz: 'gpu_mhz', bw: 'eff_bw_mbps', ssdBw: 'ssd_read_mbps' };
+const HIST_FIELD = { t: 't_ms', gen: 'gen_tokens', pre: 'prefill_tokens', run: 'running', wait: 'waiting', pref: 'prefilling', batch: 'batched', gpu: 'gpu_pct', mem: 'memory_mb', act: 'gpu_active', cache: 'gpu_cache', mhz: 'gpu_mhz', bw: 'eff_bw_mbps', ssdBw: 'ssd_read_mbps' };
 let clockMax = 0, socPeakBw = 0;
 const GAP_MS = 3.5 * 2000;
 
@@ -494,7 +494,7 @@ function render({ d, now, gen, pre, writes, experts, bw }) {
  syncMeter($('t-mem-meter'), $('t-mem-bar'), usedGib, ceil?.gib || 0, { warn: 80, err: 92 });
  put($('kpi-hw-meta'), ceil ? `${fmt(ceil.gib, 0)} GiB ${ceil.machine ? 'unified' : 'limit'}` : '');
  lastGauges = g;
- if (serverInfo.free == null) put($('t-mem-s'), `${fmt(gib(g.mlx_active_bytes || 0), 1)} GiB in use, ${fmt(gib(g.mlx_cache_bytes || 0), 1)} reusable cache`);
+ if (serverInfo.free == null) put($('t-mem-s'), `${fmt(gib(g.gpu_active_bytes || 0), 1)} GiB in use, ${fmt(gib(g.gpu_cache_bytes || 0), 1)} reusable cache`);
 
  const bwInfo = bw || computeBandwidth(d, experts, null, now);
  setValue($('t-bw'), bwInfo.effGbps != null ? fmtGbps(bwInfo.effGbps) : '-', bwInfo.effGbps != null ? 'GB/s' : '');
@@ -2067,9 +2067,9 @@ const LABELS = {
  clk: { name: 'GPU clock', fmt: v => v ? `${fmtInt(v * clockMax / 100)} MHz (${fmtInt(v)}%)` : 'idle', help: 'Average GPU clock speed while it was working since the previous sample, as a share of its top speed; idle when the GPU was off.', term: 'gpu_clock_mhz / gpu_clock_max_mhz' },
  gpu: { name: 'Busy', fmt: v => fmtInt(v) + '%', help: 'How busy the whole Mac GPU was, as the Mac reports it (not only sushi).', term: 'gpu_utilization_pct' },
  mem: { name: 'Used by sushi', fmt: gb, help: 'All the memory sushi holds, GPU buffers included.', term: 'process footprint (memory_mb)' },
- act: { name: 'In use', fmt: gb, help: 'Memory in active use: the model, the conversations it is working on and working space.', term: 'MLX active (mlx_active_bytes)' },
- other: { name: 'Other', fmt: gb, help: 'The rest of what sushi holds: neither in use nor reusable cache.', term: 'footprint minus MLX active and MLX cache' },
- cache: { name: 'Reusable cache', fmt: gb, help: 'Freed memory kept ready for the next request. Held by sushi but not in use; a steady climb here explains growing memory use.', term: 'MLX cache (mlx_cache_bytes)' },
+ act: { name: 'In use', fmt: gb, help: 'Memory in active use: the model, the conversations it is working on and working space.', term: 'GPU in use (gpu_active_bytes)' },
+ other: { name: 'Other', fmt: gb, help: 'The rest of what sushi holds: neither in use nor reusable cache.', term: 'footprint minus GPU in use and GPU cache' },
+ cache: { name: 'Reusable cache', fmt: gb, help: 'Freed memory kept ready for the next request. Held by sushi but not in use; a steady climb here explains growing memory use.', term: 'GPU cache (gpu_cache_bytes)' },
  bw: { name: 'Effective memory bandwidth', fmt: v => fmtGbps(v) + ' GB/s', help: 'Estimated active weights and KV read per generation step (not hardware DRAM counters).', term: 'eff_bw_mbps (decode_step_bytes_total / decode_step_ns_total)' },
 };
 
@@ -2440,12 +2440,12 @@ const TILE_TIPS = {
  mem: () => {
   const g = lastGauges, rows = [
    ['Used by sushi', bytes((g.memory_mb || 0) * 1048576)],
-   ['In use', bytes(g.mlx_active_bytes || 0)],
-   ['Reusable cache', bytes(g.mlx_cache_bytes || 0)],
+   ['In use', bytes(g.gpu_active_bytes || 0)],
+   ['Reusable cache', bytes(g.gpu_cache_bytes || 0)],
    ...(serverInfo.free != null ? [['Free for the GPU', bytes(serverInfo.free)]] : []),
    ...(serverInfo.peak ? [['Highest since start', bytes(serverInfo.peak)]] : []),
   ];
-  return ['Memory', rows, 'Free is the room left for the GPU. If little is left, long requests may be refused.', 'process footprint, MLX active, MLX cache, MLX peak'];
+  return ['Memory', rows, 'Free is the room left for the GPU. If little is left, long requests may be refused.', 'process footprint, GPU in use, GPU cache, GPU peak'];
  },
  cache: () => {
   const t = cacheTiers(), d = serverInfo.disk;

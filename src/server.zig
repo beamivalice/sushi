@@ -2345,11 +2345,11 @@ fn sampleGauges(ctx: GaugeSamplerCtx, reset_clock_baseline: bool) bool {
         ctx.metrics.gpu_clock_mhz.set(gpu_clock_live.sampleMhz());
     }
     ctx.metrics.memory_mb.set(@as(u64, metrics.getAppMemFootprintMb()));
-    // The two halves of the GPU allocators (MLX's and the engine's), so `memory_mb`'s gap has a name.
-    const mlx_active = gpu_mem.activeBytes();
-    const mlx_cache = gpu_mem.cacheBytes();
-    ctx.metrics.mlx_active_bytes.set(@as(u64, mlx_active));
-    ctx.metrics.mlx_cache_bytes.set(@as(u64, mlx_cache));
+    // The two halves of the GPU allocator, so `memory_mb`'s gap has a name.
+    const gpu_active = gpu_mem.activeBytes();
+    const gpu_cache = gpu_mem.cacheBytes();
+    ctx.metrics.gpu_active_bytes.set(@as(u64, gpu_active));
+    ctx.metrics.gpu_cache_bytes.set(@as(u64, gpu_cache));
     // qwen4 n-gram table warm (F8) — same lock-free published-atomic pattern.
     const warm_bytes = arch_serve.warmBytes(.monotonic);
     const warm_total = arch_serve.warmTotal(.monotonic);
@@ -2402,8 +2402,8 @@ fn sampleGauges(ctx: GaugeSamplerCtx, reset_clock_baseline: bool) bool {
         .t_ms = io_util.nowMs(ctx.scheduler.io),
         .gen_tokens = ctx.metrics.generation_tokens_live.load(),
         .prefill_tokens = ctx.metrics.prefill_tokens_live.load(),
-        .mlx_active = mlx_active,
-        .mlx_cache = mlx_cache,
+        .gpu_active = gpu_active,
+        .gpu_cache = gpu_cache,
         .memory_mb = @intCast(@min(ctx.metrics.memory_mb.load(), std.math.maxInt(u32))),
         .gpu_pct = @intCast(@min(ctx.metrics.gpu_utilization_pct.load(), 100)),
         .gpu_mhz = @intCast(@min(ctx.metrics.gpu_clock_mhz.load(), std.math.maxInt(u16))),

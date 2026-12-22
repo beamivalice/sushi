@@ -355,7 +355,7 @@ fn bf16NgramShardsValid(allocator: std.mem.Allocator, model_dir: []const u8, met
 /// Empty / non-absolute paths (e.g. headless boot with no --model) return
 /// false — guarded BEFORE `openDirAbsolute`, which ASSERTS the path is
 /// absolute (`unreachable` on "") and in ReleaseFast that's UB that
-/// miscompiles the caller (see the openDirAbsolute rule in docs/engine-mlx-gotchas.md).
+/// miscompiles the caller.
 pub fn isGgufModelPath(io: std.Io, path: []const u8) bool {
     if (path.len == 0 or !std.fs.path.isAbsolute(path)) return false;
     if (std.mem.endsWith(u8, path, ".gguf")) return true;

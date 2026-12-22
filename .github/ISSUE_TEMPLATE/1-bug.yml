@@ -39,10 +39,9 @@ body:
       label: sushi --version
       description: Full output of `sushi --version` (must include the `git` describe line, especially when building from source)
       placeholder: |
-        sushi 1.9.1
-        git v1.9.1-11-g6c1a0a25a
-        mlx 0.32.2
-        mlx-c 56b2d39
+        sushi 2.0.0
+        git v2.0.0
+        engine cooler
         nax on (M5 neural accelerators)
       render: text
     validations:
@@ -59,7 +58,7 @@ body:
     attributes:
       label: Model
       description: Exact HF repo + quant, and any spec settings (MTP / drafter / kv-quant)
-      placeholder: "ddalcu/Qwen3.8-27B-MLX-Serve-8bit, MTP depth 6"
+      placeholder: "beamster/NemoChonk-Nano-95B-A7B-Preview-Sushi-STQ-2bpw, MTP depth 4"
   - type: textarea
     id: what
     attributes:

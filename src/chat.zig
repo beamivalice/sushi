@@ -410,7 +410,7 @@ const Probe = enum {
     call_empty,
     answer,
 
-    const tool_marker = "__mlx_tool_role_probe__";
+    const tool_marker = "__sushi_tool_role_probe__";
     const answer_marker = "__sushi_answer_probe__";
     const late_marker = "__sushi_late_system_probe__";
     const call_tools = [_]ToolCall{.{ .id = "call_probe", .name = probe_name, .arguments = "{\"a\": \"v\"}" }};

@@ -65,7 +65,7 @@ pub fn modelQuantizationLabel(allocator: std.mem.Allocator, config: *const model
         } else try std.fmt.bufPrint(&trunk_buf, "{d}-bit dense", .{config.quant_bits});
         // An STQ pack's config `k` is the highest rate its rate-grouped layers hold, not their mean.
         if (config.expert_quant_codebook.hasTable()) return std.fmt.allocPrint(allocator, "STQ experts up to {s}bpw, {s}", .{ k, dense });
-        return std.fmt.allocPrint(allocator, "EXL3 {s}bpw experts, {s}", .{ k, dense });
+        return std.fmt.allocPrint(allocator, "Trellis {s}bpw experts, {s}", .{ k, dense });
     }
     return std.fmt.allocPrint(allocator, "{d}-bit", .{config.quant_bits});
 }
@@ -1995,7 +1995,7 @@ test "queryModel: GET /props?model=<id> routes to that model, percent-decoded, a
 }
 
 test "settingsPropsJson: /props names the vision choice and a streamed tower's bill" {
-    const frag = try settingsPropsJson(testing.allocator, .{ .engine = "mlx", .kv_quant = "8", .prefill_chunk = 2048, .mtp_loaded = false, .mtp_default_on = false, .mtp_depth = 0, .mtp_adaptive = false, .max_mtp_ctx = 0, .drafter = "none", .max_concurrent = 1, .prefix_cache_mem_bytes = 0, .prefix_cache_disk_bytes = 0, .vision = .{ .loaded = true, .source = "--vision", .tower_bytes = 493_389_824, .encode_bytes = 5_000_000_000 } });
+    const frag = try settingsPropsJson(testing.allocator, .{ .engine = "sushi-cooler", .kv_quant = "8", .prefill_chunk = 2048, .mtp_loaded = false, .mtp_default_on = false, .mtp_depth = 0, .mtp_adaptive = false, .max_mtp_ctx = 0, .drafter = "none", .max_concurrent = 1, .prefix_cache_mem_bytes = 0, .prefix_cache_disk_bytes = 0, .vision = .{ .loaded = true, .source = "--vision", .tower_bytes = 493_389_824, .encode_bytes = 5_000_000_000 } });
     defer testing.allocator.free(frag);
     var config = model_mod.ModelConfig{};
     const body = try renderPropsBody(testing.allocator, &config, "", "4096", 1, 2, 3, 4, 5, 0, .{}, "", frag);
@@ -2021,7 +2021,7 @@ test "settingsPropsJson: prefix_cache.volume names the cache volume, or nulls wh
     }) |c| {
         const vol = try volumePropsJson(a, c.volume);
         defer a.free(vol);
-        const frag = try settingsPropsJson(a, .{ .engine = "mlx", .kv_quant = "8", .prefill_chunk = 1, .mtp_loaded = false, .mtp_default_on = false, .mtp_depth = 0, .mtp_adaptive = false, .max_mtp_ctx = 0, .drafter = "none", .max_concurrent = 1, .prefix_cache_mem_bytes = 0, .prefix_cache_disk_bytes = 1, .prefix_cache_volume_json = vol });
+        const frag = try settingsPropsJson(a, .{ .engine = "sushi-cooler", .kv_quant = "8", .prefill_chunk = 1, .mtp_loaded = false, .mtp_default_on = false, .mtp_depth = 0, .mtp_adaptive = false, .max_mtp_ctx = 0, .drafter = "none", .max_concurrent = 1, .prefix_cache_mem_bytes = 0, .prefix_cache_disk_bytes = 1, .prefix_cache_volume_json = vol });
         defer a.free(frag);
         var parsed = try std.json.parseFromSlice(std.json.Value, a, frag[",\"settings\":".len..], .{});
         defer parsed.deinit();
@@ -2055,7 +2055,7 @@ test "volumePropsJson formats maxInt(u64) free_bytes and total_bytes without ove
 
 test "settingsPropsJson: /props names the effective serving settings a benchmark ran under" {
     const frag = try settingsPropsJson(testing.allocator, .{
-        .engine = "mlx",
+        .engine = "sushi-cooler",
         .kv_quant = "4",
         .kv_cache = trunk.KvCacheChoice.resolve(null, trunk.KVQuantConfig.affine(4)),
         .prefill_chunk = 8192,
@@ -2098,7 +2098,7 @@ test "settingsPropsJson: /props names the effective serving settings a benchmark
     try testing.expectEqual(@as(i64, 4), st.get("max_concurrent").?.integer);
     try testing.expect(st.get("prefix_cache").?.object.get("ram_enabled").?.bool);
 
-    const used = try settingsPropsJson(testing.allocator, .{ .engine = "mlx", .kv_quant = "8", .prefill_chunk = 4096, .mtp_loaded = false, .mtp_default_on = false, .mtp_depth = 0, .mtp_adaptive = false, .max_mtp_ctx = 0, .drafter = "none", .max_concurrent = 1, .prefix_cache_mem_bytes = 0, .prefix_cache_disk_bytes = 20 << 30, .prefix_cache_disk_used_bytes = 3 << 30, .prefix_cache_disk_written_bytes = 7 << 30, .prefix_cache_disk_entries = 5, .prefix_cache_ram_enabled = false });
+    const used = try settingsPropsJson(testing.allocator, .{ .engine = "sushi-cooler", .kv_quant = "8", .prefill_chunk = 4096, .mtp_loaded = false, .mtp_default_on = false, .mtp_depth = 0, .mtp_adaptive = false, .max_mtp_ctx = 0, .drafter = "none", .max_concurrent = 1, .prefix_cache_mem_bytes = 0, .prefix_cache_disk_bytes = 20 << 30, .prefix_cache_disk_used_bytes = 3 << 30, .prefix_cache_disk_written_bytes = 7 << 30, .prefix_cache_disk_entries = 5, .prefix_cache_ram_enabled = false });
     defer testing.allocator.free(used);
     var up = try std.json.parseFromSlice(std.json.Value, testing.allocator, used[",\"settings\":".len..], .{});
     defer up.deinit();
@@ -2108,7 +2108,7 @@ test "settingsPropsJson: /props names the effective serving settings a benchmark
     try testing.expectEqual(@as(i64, 7 << 30), pc.get("disk_written_bytes").?.integer);
     try testing.expectEqual(@as(i64, 5), pc.get("disk_entries").?.integer);
 
-    const exact = try settingsPropsJson(testing.allocator, .{ .engine = "mlx", .kv_quant = "q4", .prefill_chunk = 4096, .mtp_loaded = false, .mtp_default_on = false, .mtp_depth = 3, .mtp_adaptive = false, .max_mtp_ctx = 0, .drafter = "dspark", .max_concurrent = 1, .prefix_cache_mem_bytes = 0, .prefix_cache_disk_bytes = 4096, .prefix_cache_ram_enabled = false });
+    const exact = try settingsPropsJson(testing.allocator, .{ .engine = "sushi-cooler", .kv_quant = "q4", .prefill_chunk = 4096, .mtp_loaded = false, .mtp_default_on = false, .mtp_depth = 3, .mtp_adaptive = false, .max_mtp_ctx = 0, .drafter = "dspark", .max_concurrent = 1, .prefix_cache_mem_bytes = 0, .prefix_cache_disk_bytes = 4096, .prefix_cache_ram_enabled = false });
     defer testing.allocator.free(exact);
     var ep = try std.json.parseFromSlice(std.json.Value, testing.allocator, exact[",\"settings\":".len..], .{});
     defer ep.deinit();
@@ -2339,7 +2339,7 @@ test "/props stays valid JSON when a settings label carries a quote, a backslash
     const t = std.testing;
     const hostile = "--x \"a\\b\x01\"";
     const json = try settingsPropsJson(t.allocator, .{
-        .engine = "mlx",
+        .engine = "sushi-cooler",
         .kv_quant = "8",
         .prefill_chunk = 1,
         .mtp_loaded = false,
@@ -2413,13 +2413,13 @@ fn testQuantizationModelRow(comptime model_type: []const u8, k: ?u8, expected: [
 }
 
 test "model quantization label K3 loaded and unloaded" {
-    try testQuantizationModelRow("qwen4_exp", 3, "EXL3 3bpw experts, 8-bit dense", true);
-    try testQuantizationModelRow("qwen4_exp", 3, "EXL3 3bpw experts, 8-bit dense", false);
+    try testQuantizationModelRow("qwen4_exp", 3, "Trellis 3bpw experts, 8-bit dense", true);
+    try testQuantizationModelRow("qwen4_exp", 3, "Trellis 3bpw experts, 8-bit dense", false);
 }
 
 test "model quantization label K4 loaded and unloaded" {
-    try testQuantizationModelRow("qwen4_exp", 4, "EXL3 4bpw experts, 8-bit dense", true);
-    try testQuantizationModelRow("qwen4_exp", 4, "EXL3 4bpw experts, 8-bit dense", false);
+    try testQuantizationModelRow("qwen4_exp", 4, "Trellis 4bpw experts, 8-bit dense", true);
+    try testQuantizationModelRow("qwen4_exp", 4, "Trellis 4bpw experts, 8-bit dense", false);
 }
 
 fn testStqLabel(trunk_k: ?u8, expected: []const u8) !void {
@@ -2485,7 +2485,7 @@ test "model quantization label affine unchanged" {
 }
 
 test "settingsPropsJson: /props reports the prefill decode share" {
-    const frag = try settingsPropsJson(testing.allocator, .{ .engine = "mlx", .kv_quant = "off", .prefill_chunk = 8192, .mtp_loaded = false, .mtp_default_on = false, .mtp_depth = 0, .mtp_adaptive = false, .max_mtp_ctx = 0, .drafter = "none", .max_concurrent = 8, .max_kv_tokens = 65_536, .reserved_tokens = 1234, .prefix_cache_mem_bytes = 0, .prefix_cache_disk_bytes = 0, .prefill_decode_share = 0.5 });
+    const frag = try settingsPropsJson(testing.allocator, .{ .engine = "sushi-cooler", .kv_quant = "off", .prefill_chunk = 8192, .mtp_loaded = false, .mtp_default_on = false, .mtp_depth = 0, .mtp_adaptive = false, .max_mtp_ctx = 0, .drafter = "none", .max_concurrent = 8, .max_kv_tokens = 65_536, .reserved_tokens = 1234, .prefix_cache_mem_bytes = 0, .prefix_cache_disk_bytes = 0, .prefill_decode_share = 0.5 });
     defer testing.allocator.free(frag);
     var parsed = try std.json.parseFromSlice(std.json.Value, testing.allocator, frag[",\"settings\":".len..], .{});
     defer parsed.deinit();
@@ -3295,7 +3295,7 @@ test "models_api: /props settings.loop and /v1/models meta.loop expose loop stat
     }
 }
 
-test "L-51: /v1/models meta.engine reports cooler for Cooler-served models and mlx otherwise" {
+test "L-51: /v1/models meta.engine reports cooler for Cooler-served models" {
     const a = testing.allocator;
     const io = testing.io;
     if (@import("arch/meta.zig").ofModelType("deepseek_v41") == null) return error.SkipZigTest;
