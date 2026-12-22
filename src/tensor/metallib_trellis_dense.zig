@@ -5,11 +5,11 @@
 const std = @import("std");
 const custom = @import("metallib_custom.zig");
 const common = @import("metallib_trellis_common.zig");
-const trellis_mod = @import("sushi_trellis");
+const trellis_mod = @import("sushi_trellis_sources");
 const src_f16 = trellis_mod.kernels_source_f16;
 const src_i8 = trellis_mod.kernels_source_i8;
 const rg_kernels = trellis_mod.rate_groups_kernels;
-const project_rows = trellis_mod.project_rows;
+const project_rows = trellis_mod.project_rows_source;
 const trunk_gemm = trellis_mod.trunk_gemm;
 const prefill_grid = trellis_mod.prefill_grid;
 const stq_embed = trellis_mod.stq_embed;
@@ -29,7 +29,7 @@ fn srcRows(comptime raw: []const u8, comptime kind: common.RowsSourceKind, compt
                 tr = try common.replaceOnceAlloc(a, tr, "constexpr uint TGT = 8u;", "constexpr uint TGT = 2u * COL_GROUPS;");
                 tr = try common.replaceOnceAlloc(a, tr, "const uint col0 = sg & 3u;", "const uint col0 = sg % COL_GROUPS;");
                 tr = try common.replaceOnceAlloc(a, tr, "const uint kslice = sg >> 2u;", "const uint kslice = sg / COL_GROUPS;");
-                tr = try common.replaceOnceAlloc(a, tr, "const uint NBUF = ((PREP_F > PART_F ? PREP_F : PART_F) >= uint(ROWS) * uint(CHUNK)) ? 2u : 1u;\nalignas(16) threadgroup float tgm[PREP_F > PART_F ? PREP_F : PART_F];", std.fmt.comptimePrint("constexpr uint TGM_F_ = ROW_CAP == 1 ? {d}u : (PREP_F > PART_F ? PREP_F : PART_F);\nconst uint NBUF = (TGM_F_ >= uint(ROWS) * uint(CHUNK)) ? 2u : 1u;\nalignas(16) threadgroup float tgm[TGM_F_];", .{@divExact(project_rows.NAX_WIDE_CHUNK, 2)}));
+                tr = try common.replaceOnceAlloc(a, tr, "const uint NBUF = ((PREP_F > PART_F ? PREP_F : PART_F) >= uint(ROWS) * uint(CHUNK)) ? 2u : 1u;\nalignas(16) threadgroup float tgm[PREP_F > PART_F ? PREP_F : PART_F];", std.fmt.comptimePrint("constexpr uint TGM_F_ = ROW_CAP == 1 ? {d}u : (PREP_F > PART_F ? PREP_F : PART_F);\nconst uint NBUF = (TGM_F_ >= uint(ROWS) * uint(CHUNK)) ? 2u : 1u;\nalignas(16) threadgroup float tgm[TGM_F_];", .{@divExact(trellis_mod.NAX_WIDE_CHUNK, 2)}));
                 tr = try common.replaceOnceAlloc(a, tr, "threadgroup_barrier(mem_flags::mem_threadgroup);\nfor (uint h", "if constexpr (ROW_CAP != 1) { if (FOLD != 0 || KPARTS > 1u) threadgroup_barrier(mem_flags::mem_threadgroup); }\nfor (uint h");
             }
             if (std.mem.eql(u8, raw, project_rows.ROWS_NAX_DYN_SOURCE)) {
@@ -865,13 +865,13 @@ pub const gemm_nax_specs =
     common.codecSpec("sushi_trellis_k4_gemm_nax_kpar_tm", true, common.hdr_codec_nax, common.srcSingleClean(src_f16.foldResidentGemm(src_f16.GEMM_NAX_KPAR_TM_SOURCE, true)), &common.gemm_ins, &common.gemm_outs, &gemm_sorted_folded_p) ++
     common.codecSpec("sushi_trellis_k4_gemm_nax_i8", true, common.hdr_codec_nax, common.srcSingleClean(src_f16.foldResidentGemm(src_i8.GEMM_NAX_I8_SOURCE, false)), &gemm_i8_ins, &common.gemm_outs, &gemm_sorted_i8_folded_p) ++
     common.codecSpec("sushi_trellis_k4_gemm_nax_i8_tm", true, common.hdr_codec_nax, common.srcSingleClean(src_f16.foldResidentGemm(src_i8.GEMM_NAX_I8_TM_SOURCE, true)), &gemm_i8_ins, &common.gemm_outs, &gemm_sorted_i8_folded_p) ++
-    common.codecSpec("sushi_trellis_k4_gemm_nax_i8_bn64", true, common.hdr_codec_nax, common.srcSingleClean(src_f16.foldResidentGemm(trellis_mod.moe_i8_bn64.MOE_GEMM_I8_BN64_PACK_SOURCE, false)), &gemm_i8_ins, &common.gemm_outs, &gemm_sorted_i8_folded_p) ++
-    common.codecSpec("sushi_trellis_k4_gemm_nax_i8_tm_bn64", true, common.hdr_codec_nax, common.srcSingleClean(src_f16.foldResidentGemm(trellis_mod.moe_i8_bn64.MOE_GEMM_I8_BN64_TM_SOURCE, true)), &gemm_i8_ins, &common.gemm_outs, &gemm_sorted_i8_folded_p) ++
+    common.codecSpec("sushi_trellis_k4_gemm_nax_i8_bn64", true, common.hdr_codec_nax, common.srcSingleClean(src_f16.foldResidentGemm(trellis_mod.moe_i8.MOE_GEMM_I8_BN64_PACK_SOURCE, false)), &gemm_i8_ins, &common.gemm_outs, &gemm_sorted_i8_folded_p) ++
+    common.codecSpec("sushi_trellis_k4_gemm_nax_i8_tm_bn64", true, common.hdr_codec_nax, common.srcSingleClean(src_f16.foldResidentGemm(trellis_mod.moe_i8.MOE_GEMM_I8_BN64_TM_SOURCE, true)), &gemm_i8_ins, &common.gemm_outs, &gemm_sorted_i8_folded_p) ++
     common.codecSpec("sushi_trellis_k4_gemm_nax_i8_tm_bn64_4sg", true, common.hdr_codec_nax, common.srcSingleClean(src_f16.foldResidentGemm(rg_kernels.MOE_GEMM_I8_BN64_SOURCE, true)), &gemm_i8_ins, &common.gemm_outs, &gemm_sorted_i8_folded_p) ++
-    common.codecSpec("sushi_trellis_moe_i8_bm32", true, common.hdr_codec_nax, common.srcSingleClean(src_f16.foldResidentGemm(trellis_mod.moe_i8_bm32.MOE_GEMM_I8_BM32_PACK_SOURCE, false)), &gemm_i8_ins, &common.gemm_outs, &gemm_sorted_i8_folded_p) ++
-    common.codecSpec("sushi_trellis_moe_i8_bm32_tm", true, common.hdr_codec_nax, common.srcSingleClean(src_f16.foldResidentGemm(trellis_mod.moe_i8_bm32.MOE_GEMM_I8_BM32_TM_SOURCE, true)), &gemm_i8_ins, &common.gemm_outs, &gemm_sorted_i8_folded_p) ++
-    common.codecSpec("sushi_trellis_moe_i8_bn128", true, common.hdr_codec_nax, common.srcSingleClean(src_f16.foldResidentGemm(trellis_mod.moe_i8_bn128.MOE_GEMM_I8_BN128_PACK_SOURCE, false)), &gemm_i8_ins, &common.gemm_outs, &gemm_sorted_i8_folded_p) ++
-    common.codecSpec("sushi_trellis_moe_i8_bn128_tm", true, common.hdr_codec_nax, common.srcSingleClean(src_f16.foldResidentGemm(trellis_mod.moe_i8_bn128.MOE_GEMM_I8_BN128_TM_SOURCE, true)), &gemm_i8_ins, &common.gemm_outs, &gemm_sorted_i8_folded_p) ++
+    common.codecSpec("sushi_trellis_moe_i8_bm32", true, common.hdr_codec_nax, common.srcSingleClean(src_f16.foldResidentGemm(trellis_mod.moe_i8.MOE_GEMM_I8_BM32_PACK_SOURCE, false)), &gemm_i8_ins, &common.gemm_outs, &gemm_sorted_i8_folded_p) ++
+    common.codecSpec("sushi_trellis_moe_i8_bm32_tm", true, common.hdr_codec_nax, common.srcSingleClean(src_f16.foldResidentGemm(trellis_mod.moe_i8.MOE_GEMM_I8_BM32_TM_SOURCE, true)), &gemm_i8_ins, &common.gemm_outs, &gemm_sorted_i8_folded_p) ++
+    common.codecSpec("sushi_trellis_moe_i8_bn128", true, common.hdr_codec_nax, common.srcSingleClean(src_f16.foldResidentGemm(trellis_mod.moe_i8.MOE_GEMM_I8_BN128_PACK_SOURCE, false)), &gemm_i8_ins, &common.gemm_outs, &gemm_sorted_i8_folded_p) ++
+    common.codecSpec("sushi_trellis_moe_i8_bn128_tm", true, common.hdr_codec_nax, common.srcSingleClean(src_f16.foldResidentGemm(trellis_mod.moe_i8.MOE_GEMM_I8_BN128_TM_SOURCE, true)), &gemm_i8_ins, &common.gemm_outs, &gemm_sorted_i8_folded_p) ++
     common.codecSpec("sushi_trellis_dense_nax_i8", true, common.hdr_codec_nax, common.srcSingleClean(src_i8.DENSE_I8_FOLD_COLUMNS), &.{ common.inSlot("x", common.fix(.int8)), common.inSlot("xs", common.fix(.float32)), common.inSlot("trellis", common.fix(.uint16)) }, &common.gemm_outs, &dense_nax_i8_folded_p) ++
     common.codecSpec("sushi_trellis_dense_i8_decode", true, common.hdr_codec_nax, common.srcSingleClean(src_i8.DENSE_I8_DECODE_SOURCE), &.{common.inSlot("trellis", common.fix(.uint16))}, &.{common.outSlot("y", common.fix(.int8))}, &dense_nax_i8_folded_p) ++
     dense_i8_nax_static_specs ++

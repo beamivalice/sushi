@@ -4,12 +4,12 @@
 const std = @import("std");
 const custom = @import("metallib_custom.zig");
 const common = @import("metallib_trellis_common.zig");
-const trellis_mod = @import("sushi_trellis");
+const trellis_mod = @import("sushi_trellis_sources");
 const src_f16 = trellis_mod.kernels_source_f16;
 const src_i8 = trellis_mod.kernels_source_i8;
 const src_fused = trellis_mod.kernels_source_fused;
 const rg_kernels = trellis_mod.rate_groups_kernels;
-const project_rows = trellis_mod.project_rows;
+const project_rows = trellis_mod.project_rows_source;
 const sorted_windows = trellis_mod.sorted_windows;
 const coop_rows2 = trellis_mod.coop_rows2;
 const shared_trellis = trellis_mod.shared_trellis;
@@ -531,14 +531,14 @@ fn srcCombine(a: std.mem.Allocator, chained: usize) ![]const u8 {
 }
 
 fn srcFzPrefillPrepWith(a: std.mem.Allocator, body_a: []const u8, body_b: []const u8, outs_a: []const [*:0]const u8, outs_b: []const [*:0]const u8) ![]const u8 {
-    const a_part: fuse.Part = .{
-        .launch = .{ .tgs = .{ 1, 1, 1 }, .threads = 128, .ints = &.{ .{ .name = "IDIM", .value = 0 }, .{ .name = "TOPK", .value = 0 } }, .outs = &.{} },
+    const a_part: fuse.SourcePart = .{
+        .ints = &.{ .{ .name = "IDIM", .value = 0 }, .{ .name = "TOPK", .value = 0 } },
         .body = body_a,
         .ins = &.{ "x", "suhg", "suhu", "slots", "order" },
         .outs = outs_a,
     };
-    const b_part: fuse.Part = .{
-        .launch = .{ .tgs = .{ 1, 1, 1 }, .threads = 128, .ints = &.{ .{ .name = "IDIM", .value = 0 }, .{ .name = "TOPK", .value = 0 } }, .outs = &.{} },
+    const b_part: fuse.SourcePart = .{
+        .ints = &.{ .{ .name = "IDIM", .value = 0 }, .{ .name = "TOPK", .value = 0 } },
         .body = body_b,
         .ins = &.{ "x", "suhg", "suhu", "slots" },
         .outs = outs_b,
@@ -564,14 +564,14 @@ fn srcFzPrefillPrepSharedI8(a: std.mem.Allocator, _: usize) ![]const u8 {
 fn srcFzPrefillMidWith(a: std.mem.Allocator, raw_a: []const u8, raw_b: []const u8, outs_a: []const [*:0]const u8, outs_b: []const [*:0]const u8) ![]const u8 {
     const a_body = try common.fcCleanSource(a, raw_a);
     const b_body = try common.fcCleanSource(a, raw_b);
-    const a_part: fuse.Part = .{
-        .launch = .{ .tgs = .{ 1, 1, 1 }, .threads = 128, .ints = &.{ .{ .name = "ODIM", .value = 0 }, .{ .name = "CLAMP_LIMIT", .value = 0 } }, .outs = &.{} },
+    const a_part: fuse.SourcePart = .{
+        .ints = &.{ .{ .name = "ODIM", .value = 0 }, .{ .name = "CLAMP_LIMIT", .value = 0 } },
         .body = a_body,
         .ins = &rg_kernels.MID_PLANES_INS,
         .outs = outs_a,
     };
-    const b_part: fuse.Part = .{
-        .launch = .{ .tgs = .{ 1, 1, 1 }, .threads = 128, .ints = &.{ .{ .name = "ODIM", .value = 0 }, .{ .name = "CLAMP_LIMIT", .value = 0 } }, .outs = &.{} },
+    const b_part: fuse.SourcePart = .{
+        .ints = &.{ .{ .name = "ODIM", .value = 0 }, .{ .name = "CLAMP_LIMIT", .value = 0 } },
         .body = b_body,
         .ins = &.{ "ig", "iu", "svhg", "svhu", "suhd" },
         .outs = outs_b,
@@ -1118,6 +1118,17 @@ const coop_t1_p = common.nhwParams(&.{ .{ .name = "TILES", .kind = .ct_int, .int
 
 const coop_t2_p = common.nhwParams(&.{ .{ .name = "TILES", .kind = .ct_int, .ints = &.{2} }, common.fcInt("IDIM"), common.fcInt("ODIM"), common.fcInt("NSLOTS"), common.fcInt("SERIAL_REDUCTION") });
 
+fn srcGroupedClean(comptime gen: fn (std.mem.Allocator, u32) anyerror![:0]u8, comptime g: u32, comptime x_fc: bool) custom.SourceFn {
+    return struct {
+        fn build(a: std.mem.Allocator, _: usize) ![]const u8 {
+            const raw = try gen(a, g);
+            const clean = try common.fcCleanSource(a, raw);
+            const body = if (x_fc) try transformXLoadFc(a, clean, "xr") else clean;
+            return common.fcSingleRateNhw(a, body);
+        }
+    }.build;
+}
+
 pub const single_simd_specs =
     common.codecSpec("sushi_trellis_k4_gemm_sorted", false, common.hdr_codec, common.srcSingleClean(src_f16.GEMM_SORTED_SOURCE), &common.gemm_ins, &common.gemm_outs, &common.gemm_sorted_p) ++
     common.codecSpec("sushi_trellis_k4_gemm_sorted_tm", false, common.hdr_codec, common.srcSingleClean(src_f16.GEMM_SORTED_TM_SOURCE), &common.gemm_ins, &common.gemm_outs, &common.gemm_sorted_p) ++
@@ -1129,10 +1140,10 @@ pub const single_simd_specs =
     common.codecSpecFiltered("sushi_trellis_pair_gemv", false, common.hdr_codec, srcSingleCleanXFc(src_fused.PAIR_GEMV_SOURCE), &.{ common.inSlot("x", common.par("X")), common.inSlot("suhg", common.fix(.float16)), common.inSlot("suhu", common.fix(.float16)), common.inSlot("tg", common.fix(.uint16)), common.inSlot("tu", common.fix(.uint16)), common.inSlot("slots", common.fix(.uint32)) }, &.{ common.outSlot("yg", common.fix(.float32)), common.outSlot("yu", common.fix(.float32)) }, &pair_gemv_p, common.capPairPrepared) ++
     common.codecSpecFiltered("sushi_trellis_pair_gemv_prepared", false, common.hdr_codec, common.srcSingleClean(src_fused.PAIR_GEMV_PREPARED_SOURCE), &.{ common.inSlot("prep", common.fix(.float16)), common.inSlot("tg", common.fix(.uint16)), common.inSlot("tu", common.fix(.uint16)), common.inSlot("slots", common.fix(.uint32)) }, &.{ common.outSlot("yg", common.fix(.float32)), common.outSlot("yu", common.fix(.float32)) }, &pair_prep_gemv_p, common.capPairPrepared) ++
     common.codecSpecFiltered("sushi_trellis_down_prepared", false, common.hdr_codec, common.srcSingleClean(src_fused.DOWN_PREPARED_SOURCE), &.{ common.inSlot("middle", common.fix(.float16)), common.inSlot("trellis", common.fix(.uint16)), common.inSlot("slots", common.fix(.uint32)) }, &.{common.outSlot("y", common.fix(.float16))}, &down_prep_p, common.capDownPrepared) ++
-    common.codecSpec("sushi_trellis_pair_gemv_grouped_g2", false, common.hdr_codec, if (custom.is_codegen) srcSingleCleanXFc(src_fused.pairGroupedSource(2)) else null, &.{ common.inSlot("x", common.par("X")), common.inSlot("suhg", common.fix(.float16)), common.inSlot("suhu", common.fix(.float16)), common.inSlot("tg", common.fix(.uint16)), common.inSlot("tu", common.fix(.uint16)), common.inSlot("slots", common.fix(.uint32)) }, &.{ common.outSlot("yg", common.fix(.float32)), common.outSlot("yu", common.fix(.float32)) }, &pg_g2_p) ++
-    common.codecSpec("sushi_trellis_pair_gemv_prepared_grouped_g2", false, common.hdr_codec, if (custom.is_codegen) common.srcSingleClean(src_fused.pairPreparedGroupedSource(2)) else null, &.{ common.inSlot("prep", common.fix(.float16)), common.inSlot("tg", common.fix(.uint16)), common.inSlot("tu", common.fix(.uint16)), common.inSlot("slots", common.fix(.uint32)) }, &.{ common.outSlot("yg", common.fix(.float32)), common.outSlot("yu", common.fix(.float32)) }, &ppg_g2_p) ++
-    common.codecSpec("sushi_trellis_pair_gemv_prepared_grouped_g2_lr", false, common.hdr_codec, if (custom.is_codegen) common.srcSingleClean(src_fused.pairPreparedGroupedLowRegSource(2)) else null, &.{ common.inSlot("prep", common.fix(.float16)), common.inSlot("tg", common.fix(.uint16)), common.inSlot("tu", common.fix(.uint16)), common.inSlot("slots", common.fix(.uint32)) }, &.{ common.outSlot("yg", common.fix(.float32)), common.outSlot("yu", common.fix(.float32)) }, &ppg_g2_p) ++
-    common.codecSpec("sushi_trellis_down_prepared_grouped_g2", false, common.hdr_codec, if (custom.is_codegen) common.srcSingleClean(src_fused.downGroupedSource(2)) else null, &.{ common.inSlot("middle", common.fix(.float16)), common.inSlot("trellis", common.fix(.uint16)), common.inSlot("slots", common.fix(.uint32)) }, &.{common.outSlot("y", common.fix(.float16))}, &dpg_g2_p) ++
+    common.codecSpec("sushi_trellis_pair_gemv_grouped_g2", false, common.hdr_codec, if (custom.is_codegen) srcGroupedClean(src_fused.pairGroupedSourceAlloc, 2, true) else null, &.{ common.inSlot("x", common.par("X")), common.inSlot("suhg", common.fix(.float16)), common.inSlot("suhu", common.fix(.float16)), common.inSlot("tg", common.fix(.uint16)), common.inSlot("tu", common.fix(.uint16)), common.inSlot("slots", common.fix(.uint32)) }, &.{ common.outSlot("yg", common.fix(.float32)), common.outSlot("yu", common.fix(.float32)) }, &pg_g2_p) ++
+    common.codecSpec("sushi_trellis_pair_gemv_prepared_grouped_g2", false, common.hdr_codec, if (custom.is_codegen) srcGroupedClean(src_fused.pairPreparedGroupedSourceAlloc, 2, false) else null, &.{ common.inSlot("prep", common.fix(.float16)), common.inSlot("tg", common.fix(.uint16)), common.inSlot("tu", common.fix(.uint16)), common.inSlot("slots", common.fix(.uint32)) }, &.{ common.outSlot("yg", common.fix(.float32)), common.outSlot("yu", common.fix(.float32)) }, &ppg_g2_p) ++
+    common.codecSpec("sushi_trellis_pair_gemv_prepared_grouped_g2_lr", false, common.hdr_codec, if (custom.is_codegen) srcGroupedClean(src_fused.pairPreparedGroupedLowRegSourceAlloc, 2, false) else null, &.{ common.inSlot("prep", common.fix(.float16)), common.inSlot("tg", common.fix(.uint16)), common.inSlot("tu", common.fix(.uint16)), common.inSlot("slots", common.fix(.uint32)) }, &.{ common.outSlot("yg", common.fix(.float32)), common.outSlot("yu", common.fix(.float32)) }, &ppg_g2_p) ++
+    common.codecSpec("sushi_trellis_down_prepared_grouped_g2", false, common.hdr_codec, if (custom.is_codegen) srcGroupedClean(src_fused.downGroupedSourceAlloc, 2, false) else null, &.{ common.inSlot("middle", common.fix(.float16)), common.inSlot("trellis", common.fix(.uint16)), common.inSlot("slots", common.fix(.uint32)) }, &.{common.outSlot("y", common.fix(.float16))}, &dpg_g2_p) ++
     common.codecSpec("sushi_lane_pair", false, common.hdr_codec, common.srcSingleClean(src_fused.LANE_PAIR_SOURCE), &.{ common.inSlot("xg", common.fix(.float16)), common.inSlot("xu", common.fix(.float16)), common.inSlot("tg", common.fix(.uint16)), common.inSlot("tu", common.fix(.uint16)), common.idxSlot("slots") }, &.{ common.outSlot("yg", common.fix(.float16)), common.outSlot("yu", common.fix(.float16)) }, &gemv_idx_p) ++
     common.codecSpec("sushi_lane_pair_one", false, common.hdr_codec, common.srcSingleClean(src_fused.ONE_ROW_PAIR_SOURCE), &.{ common.inSlot("xg", common.fix(.float16)), common.inSlot("xu", common.fix(.float16)), common.inSlot("tg", common.fix(.uint16)), common.inSlot("tu", common.fix(.uint16)), common.idxSlot("slots") }, &.{ common.outSlot("yg", common.fix(.float16)), common.outSlot("yu", common.fix(.float16)) }, &gemv_idx_p) ++
     common.codecSpec("sushi_down_lane_coop", false, common.hdr_codec, common.srcSingleClean(src_fused.DOWN_LANE_COOP_SOURCE), &.{ common.inSlot("x", common.fix(.float16)), common.inSlot("trellis", common.fix(.uint16)), common.idxSlot("slots") }, &.{common.outSlot("y", common.fix(.float16))}, &gemv_idx_p) ++

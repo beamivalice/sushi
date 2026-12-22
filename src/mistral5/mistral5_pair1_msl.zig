@@ -1,7 +1,7 @@
 //! Pure MSL kernel sources and `KernelSpec` descriptors for Mistral 5 resident W16 PAIR1 MoE
 //! (`gen-metallib` leaf — ZERO `../tensor/api.zig`, ZERO `../tensor/core.zig`, ZERO `mistral5_mlp.zig`).
 const std = @import("std");
-const format = @import("sushi_trellis").format;
+const format = @import("sushi_trellis_sources").format;
 const custom = @import("../tensor/metallib_custom.zig");
 const msl = @import("msl.zig");
 

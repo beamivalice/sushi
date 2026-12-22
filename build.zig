@@ -117,7 +117,7 @@ pub fn build(b: *std.Build) void {
     const mxfp8_mod = addMxfp8Module(b, target, optimize, strip);
     const webui_mod = webui_gen.addWebuiModule(b, target, optimize, strip);
     const tp_shim_mod = native_shims.tp.mod;
-    const metallib_trellis_mod = addMetallibTrellisModule(b, device_mod, trellis_spec_mod, target, optimize, strip);
+    const trellis_sources_mod = addTrellisSourcesModule(b, device_mod, trellis_spec_mod, target, optimize, strip);
 
     const bento_has_folders = hasFolder(folders, "qwen4") and hasFolder(folders, "dsv41");
     const shared_units: ?SharedUnits = if (units)
@@ -162,7 +162,7 @@ pub fn build(b: *std.Build) void {
             .imports = &.{
                 .{ .name = "build_options", .module = mr_opts_mod },
                 .{ .name = "sushi_device", .module = device_mod },
-                .{ .name = "sushi_trellis", .module = metallib_trellis_mod },
+                .{ .name = "sushi_trellis_sources", .module = trellis_sources_mod },
             },
         });
         break :blk b.addObject(.{ .name = "metallib_resolve", .root_module = mr_mod });
@@ -186,7 +186,7 @@ pub fn build(b: *std.Build) void {
             .imports = &.{
                 .{ .name = "build_options", .module = mr_test_opts_mod },
                 .{ .name = "sushi_device", .module = device_mod },
-                .{ .name = "sushi_trellis", .module = metallib_trellis_mod },
+                .{ .name = "sushi_trellis_sources", .module = trellis_sources_mod },
             },
         });
         break :blk b.addObject(.{ .name = "metallib_resolve_test", .root_module = mr_test_mod });
@@ -252,7 +252,10 @@ pub fn build(b: *std.Build) void {
         });
         m.addImport("module_root", m);
         attachEngineDeps(b, m, webp_obj, native_shims, target, macos_sdk_frameworks);
-        _ = addTrellisModule(b, m, device_mod, trellis_spec_mod, target, optimize, strip);
+        _ = if (shared_units != null)
+            addTrellisClientModule(b, m, device_mod, trellis_spec_mod, target, optimize, strip)
+        else
+            addTrellisModule(b, m, device_mod, trellis_spec_mod, target, optimize, strip);
         if (shared_units) |su| {
             m.addObject(su.cooler);
             m.addObject(su.trellis);
@@ -569,12 +572,12 @@ pub fn build(b: *std.Build) void {
         }
     }
 
-    // Pure, MLX-free host-tier coverage of `src/trellis/policy.zig` under `zig build test-host`.
+    // Pure, MLX-free host-tier coverage of `src/trellis/sources/policy.zig` under `zig build test-host`.
     runs.registerKnown("test-trellis-policy-host", .{ "test-host", null, null });
-    const run_policy = if (test_filter) |u| tp.fileHasMatchingTest(b, "src/trellis/policy.zig", "policy.", "", u) else true;
+    const run_policy = if (test_filter) |u| tp.fileHasMatchingTest(b, "src/trellis/sources/policy.zig", "policy.", "", u) else true;
     if (run_policy and runs.isSelected("test-trellis-policy-host", .{ "test-host", null, null })) {
         const policy_host_mod = b.createModule(.{
-            .root_source_file = b.path("src/trellis/policy.zig"),
+            .root_source_file = b.path("src/trellis/sources/policy.zig"),
             .target = target,
             .optimize = optimize,
             .strip = strip,
@@ -977,7 +980,7 @@ fn addArchUnit(
     mod.addImport("module_root", mod);
     mod.addIncludePath(b.path("src/tp"));
     if (cfg.macos_sdk) |sdk| mod.addSystemIncludePath(.{ .cwd_relative = b.fmt("{s}/usr/include", .{sdk}) });
-    _ = addTrellisModule(b, mod, cfg.device_mod, cfg.trellis_spec_mod, cfg.target, cfg.optimize, cfg.strip);
+    _ = addTrellisClientModule(b, mod, cfg.device_mod, cfg.trellis_spec_mod, cfg.target, cfg.optimize, cfg.strip);
     return b.addObject(.{ .name = name, .root_module = mod });
 }
 
@@ -1014,6 +1017,7 @@ fn addSharedUnits(b: *std.Build, cfg: SharedUnitsCfg) SharedUnits {
             .{ .name = "sushi_trellis_spec", .module = cfg.trellis_spec_mod },
         },
     });
+    const trellis_unit_sources = addTrellisSourcesModule(b, cfg.device_mod, cfg.trellis_spec_mod, cfg.target, cfg.optimize, cfg.strip);
     const trellis_unit_mod = b.createModule(.{
         .root_source_file = b.path("src/trellis/unit.zig"),
         .target = cfg.target,
@@ -1024,6 +1028,7 @@ fn addSharedUnits(b: *std.Build, cfg: SharedUnitsCfg) SharedUnits {
             .{ .name = "tensor_host", .module = trellis_host_mod },
             .{ .name = "sushi_device", .module = cfg.device_mod },
             .{ .name = "sushi_trellis_spec", .module = cfg.trellis_spec_mod },
+            .{ .name = "sushi_trellis_sources", .module = trellis_unit_sources },
             .{ .name = "build_options", .module = unit_opts_mod },
         },
     });
@@ -1045,7 +1050,7 @@ fn addSharedUnits(b: *std.Build, cfg: SharedUnitsCfg) SharedUnits {
     host_unit_mod.addImport("module_root", host_unit_mod);
     host_unit_mod.addIncludePath(b.path("src/tp"));
     if (cfg.macos_sdk) |sdk| host_unit_mod.addSystemIncludePath(.{ .cwd_relative = b.fmt("{s}/usr/include", .{sdk}) });
-    _ = addTrellisModule(b, host_unit_mod, cfg.device_mod, cfg.trellis_spec_mod, cfg.target, cfg.optimize, cfg.strip);
+    _ = addTrellisClientModule(b, host_unit_mod, cfg.device_mod, cfg.trellis_spec_mod, cfg.target, cfg.optimize, cfg.strip);
     const host_obj = b.addObject(.{ .name = "host", .root_module = host_unit_mod });
 
     const server_api_unit_mod = b.createModule(.{
@@ -1065,7 +1070,7 @@ fn addSharedUnits(b: *std.Build, cfg: SharedUnitsCfg) SharedUnits {
     server_api_unit_mod.addImport("module_root", server_api_unit_mod);
     server_api_unit_mod.addIncludePath(b.path("src/tp"));
     if (cfg.macos_sdk) |sdk| server_api_unit_mod.addSystemIncludePath(.{ .cwd_relative = b.fmt("{s}/usr/include", .{sdk}) });
-    _ = addTrellisModule(b, server_api_unit_mod, cfg.device_mod, cfg.trellis_spec_mod, cfg.target, cfg.optimize, cfg.strip);
+    _ = addTrellisClientModule(b, server_api_unit_mod, cfg.device_mod, cfg.trellis_spec_mod, cfg.target, cfg.optimize, cfg.strip);
     const server_api_obj = b.addObject(.{ .name = "server_api", .root_module = server_api_unit_mod });
 
     const engine_unit_mod = b.createModule(.{
@@ -1084,7 +1089,7 @@ fn addSharedUnits(b: *std.Build, cfg: SharedUnitsCfg) SharedUnits {
     engine_unit_mod.addImport("module_root", engine_unit_mod);
     engine_unit_mod.addIncludePath(b.path("src/tp"));
     if (cfg.macos_sdk) |sdk| engine_unit_mod.addSystemIncludePath(.{ .cwd_relative = b.fmt("{s}/usr/include", .{sdk}) });
-    _ = addTrellisModule(b, engine_unit_mod, cfg.device_mod, cfg.trellis_spec_mod, cfg.target, cfg.optimize, cfg.strip);
+    _ = addTrellisClientModule(b, engine_unit_mod, cfg.device_mod, cfg.trellis_spec_mod, cfg.target, cfg.optimize, cfg.strip);
     const engine_obj = b.addObject(.{ .name = "engine", .root_module = engine_unit_mod });
 
     const engram_unit_mod = b.createModule(.{
@@ -1103,7 +1108,7 @@ fn addSharedUnits(b: *std.Build, cfg: SharedUnitsCfg) SharedUnits {
     engram_unit_mod.addImport("module_root", engram_unit_mod);
     engram_unit_mod.addIncludePath(b.path("src/tp"));
     if (cfg.macos_sdk) |sdk| engram_unit_mod.addSystemIncludePath(.{ .cwd_relative = b.fmt("{s}/usr/include", .{sdk}) });
-    _ = addTrellisModule(b, engram_unit_mod, cfg.device_mod, cfg.trellis_spec_mod, cfg.target, cfg.optimize, cfg.strip);
+    _ = addTrellisClientModule(b, engram_unit_mod, cfg.device_mod, cfg.trellis_spec_mod, cfg.target, cfg.optimize, cfg.strip);
     const engram_obj = b.addObject(.{ .name = "engram", .root_module = engram_unit_mod });
 
     const media_unit_mod = b.createModule(.{
@@ -1125,7 +1130,7 @@ fn addSharedUnits(b: *std.Build, cfg: SharedUnitsCfg) SharedUnits {
     media_unit_mod.addIncludePath(b.path("lib"));
     media_unit_mod.addIncludePath(b.path("src/tp"));
     if (cfg.macos_sdk) |sdk| media_unit_mod.addSystemIncludePath(.{ .cwd_relative = b.fmt("{s}/usr/include", .{sdk}) });
-    _ = addTrellisModule(b, media_unit_mod, cfg.device_mod, cfg.trellis_spec_mod, cfg.target, cfg.optimize, cfg.strip);
+    _ = addTrellisClientModule(b, media_unit_mod, cfg.device_mod, cfg.trellis_spec_mod, cfg.target, cfg.optimize, cfg.strip);
     const media_obj = b.addObject(.{ .name = "media", .root_module = media_unit_mod });
 
     const qwen4_obj = if (hasFolder(cfg.folders, "qwen4"))
@@ -1180,7 +1185,7 @@ fn addSharedUnits(b: *std.Build, cfg: SharedUnitsCfg) SharedUnits {
                 h_mod.addImport("module_root", h_mod);
                 h_mod.addIncludePath(bld.path("src/tp"));
                 if (scfg.macos_sdk) |sdk| h_mod.addSystemIncludePath(.{ .cwd_relative = bld.fmt("{s}/usr/include", .{sdk}) });
-                const h_trellis = addTrellisModule(bld, h_mod, scfg.device_mod, scfg.trellis_spec_mod, scfg.target, scfg.optimize, scfg.strip);
+                const h_trellis = addTrellisClientModule(bld, h_mod, scfg.device_mod, scfg.trellis_spec_mod, scfg.target, scfg.optimize, scfg.strip);
                 const m = bld.createModule(.{
                     .root_source_file = bld.path(root_file),
                     .target = scfg.target,
@@ -1302,7 +1307,7 @@ fn addSharedUnitsCheck(b: *std.Build, step: *std.Build.Step, su: SharedUnits) vo
     step.dependOn(&b.addObject(.{ .name = "media", .root_module = su.media.root_module }).step);
 }
 
-fn addMetallibTrellisModule(
+fn addTrellisSourcesModule(
     b: *std.Build,
     device_mod: *std.Build.Module,
     trellis_spec_mod: *std.Build.Module,
@@ -1310,20 +1315,13 @@ fn addMetallibTrellisModule(
     optimize: std.builtin.OptimizeMode,
     strip: bool,
 ) *std.Build.Module {
-    const trellis_stub = b.createModule(.{
-        .root_source_file = b.path("src/metallib_trellis_host.zig"),
-        .target = target,
-        .optimize = optimize,
-        .strip = strip,
-    });
     return b.createModule(.{
-        .root_source_file = b.path("src/trellis/root.zig"),
+        .root_source_file = b.path("src/trellis/sources/root.zig"),
         .target = target,
         .optimize = optimize,
         .strip = strip,
         .link_libc = true,
         .imports = &.{
-            .{ .name = "tensor_host", .module = trellis_stub },
             .{ .name = "sushi_device", .module = device_mod },
             .{ .name = "sushi_trellis_spec", .module = trellis_spec_mod },
         },
@@ -1400,7 +1398,7 @@ fn addBento(
                 .{ .name = "ibv_shim", .module = native_shims.tp.mod },
             },
         });
-        _ = addTrellisModule(b, unit_host_mod, device_mod, trellis_spec_mod, target, optimize, strip);
+        _ = addTrellisClientModule(b, unit_host_mod, device_mod, trellis_spec_mod, target, optimize, strip);
         unit_host_mod.addImport("module_root", unit_host_mod);
         unit_host_mod.addIncludePath(b.path("src/tp"));
         if (macos_sdk) |sdk| unit_host_mod.addSystemIncludePath(.{ .cwd_relative = b.fmt("{s}/usr/include", .{sdk}) });
@@ -1558,7 +1556,7 @@ fn addUnitChecks(b: *std.Build, cfg: UnitCheckCfg) void {
         const dbg_strip = false;
         const dbg_device = addDeviceModule(b, cfg.target, dbg_opt, dbg_strip);
         const dbg_trellis_spec = addTrellisSpecModule(b, cfg.target, dbg_opt, dbg_strip);
-        const dbg_mr_trellis = addMetallibTrellisModule(b, dbg_device, dbg_trellis_spec, cfg.target, dbg_opt, dbg_strip);
+        const dbg_mr_trellis_sources = addTrellisSourcesModule(b, dbg_device, dbg_trellis_spec, cfg.target, dbg_opt, dbg_strip);
         const dbg_mr_mod = b.createModule(.{
             .root_source_file = b.path("src/metallib_resolve_unit.zig"),
             .target = cfg.target,
@@ -1568,7 +1566,7 @@ fn addUnitChecks(b: *std.Build, cfg: UnitCheckCfg) void {
             .imports = &.{
                 .{ .name = "build_options", .module = su.unit_opts_mod },
                 .{ .name = "sushi_device", .module = dbg_device },
-                .{ .name = "sushi_trellis", .module = dbg_mr_trellis },
+                .{ .name = "sushi_trellis_sources", .module = dbg_mr_trellis_sources },
             },
         });
         break :blk b.addObject(.{ .name = "metallib_resolve", .root_module = dbg_mr_mod });
@@ -1894,9 +1892,10 @@ fn addMxfp8Module(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std
     });
 }
 
-fn addTrellisModule(b: *std.Build, host: *std.Build.Module, device: *std.Build.Module, trellis_spec: *std.Build.Module, target: std.Build.ResolvedTarget, optimize: std.builtin.OptimizeMode, strip: bool) *std.Build.Module {
+fn addTrellisModuleWithRoot(b: *std.Build, root_path: []const u8, host: *std.Build.Module, device: *std.Build.Module, trellis_spec: *std.Build.Module, target: std.Build.ResolvedTarget, optimize: std.builtin.OptimizeMode, strip: bool) *std.Build.Module {
+    const trellis_sources = addTrellisSourcesModule(b, device, trellis_spec, target, optimize, strip);
     const trellis = b.createModule(.{
-        .root_source_file = b.path("src/trellis/root.zig"),
+        .root_source_file = b.path(root_path),
         .target = target,
         .optimize = optimize,
         .strip = strip,
@@ -1905,10 +1904,20 @@ fn addTrellisModule(b: *std.Build, host: *std.Build.Module, device: *std.Build.M
             .{ .name = "tensor_host", .module = host },
             .{ .name = "sushi_device", .module = device },
             .{ .name = "sushi_trellis_spec", .module = trellis_spec },
+            .{ .name = "sushi_trellis_sources", .module = trellis_sources },
         },
     });
+    host.addImport("sushi_trellis_sources", trellis_sources);
     host.addImport("sushi_trellis", trellis);
     return trellis;
+}
+
+fn addTrellisModule(b: *std.Build, host: *std.Build.Module, device: *std.Build.Module, trellis_spec: *std.Build.Module, target: std.Build.ResolvedTarget, optimize: std.builtin.OptimizeMode, strip: bool) *std.Build.Module {
+    return addTrellisModuleWithRoot(b, "src/trellis/root.zig", host, device, trellis_spec, target, optimize, strip);
+}
+
+fn addTrellisClientModule(b: *std.Build, host: *std.Build.Module, device: *std.Build.Module, trellis_spec: *std.Build.Module, target: std.Build.ResolvedTarget, optimize: std.builtin.OptimizeMode, strip: bool) *std.Build.Module {
+    return addTrellisModuleWithRoot(b, "src/trellis/client.zig", host, device, trellis_spec, target, optimize, strip);
 }
 
 fn addLint(b: *std.Build, target: std.Build.ResolvedTarget, strip_opt: ?bool) *std.Build.Step {
@@ -1965,11 +1974,11 @@ fn addLiteGpuTest(
     const lite_opts_mod = lite_opts.createModule();
     lite_opts_mod.strip = strip;
 
-    // `litegpu_main.zig` re-exports `metallib_trellis_host.zig`'s minimal stub so `litegpu-test`
-    // resolves real catalog symbol names & function constants without linking libmlx/libmlxc/libc++,
-    // while keeping `src/tensor/types.zig` owned by one Zig module.
+    // `litegpu-test` resolves real catalog symbol names & function constants via zero-host
+    // `sushi_trellis_sources` without linking libmlx/libmlxc/libc++.
     const lite_device_mod = addDeviceModule(b, target, optimize, strip);
     const lite_trellis_spec_mod = addTrellisSpecModule(b, target, optimize, strip);
+    const lite_trellis_sources_mod = addTrellisSourcesModule(b, lite_device_mod, lite_trellis_spec_mod, target, optimize, strip);
     const lite_mod = b.createModule(.{
         .root_source_file = b.path("src/litegpu_main.zig"),
         .target = target,
@@ -1979,9 +1988,9 @@ fn addLiteGpuTest(
         .imports = &.{
             .{ .name = "build_options", .module = lite_opts_mod },
             .{ .name = "sushi_device", .module = lite_device_mod },
+            .{ .name = "sushi_trellis_sources", .module = lite_trellis_sources_mod },
         },
     });
-    _ = addTrellisModule(b, lite_mod, lite_device_mod, lite_trellis_spec_mod, target, optimize, strip);
     linkApple(lite_mod, macos_sdk_frameworks);
 
     check_step.dependOn(&b.addExecutable(.{ .name = "litegpu-test", .root_module = lite_mod }).step);
@@ -2035,6 +2044,7 @@ fn addArchSlice(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.b
         },
     });
     const trellis = addTrellisModule(b, host, slice_device, slice_trellis_spec, target, optimize, strip);
+    const slice_trellis_sources = host.import_table.get("sushi_trellis_sources").?;
     const folder = b.createModule(.{
         .root_source_file = b.path(root),
         .target = target,
@@ -2044,6 +2054,7 @@ fn addArchSlice(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.b
             .{ .name = "build_options", .module = opts_mod },
             .{ .name = "arch_host", .module = host },
             .{ .name = "sushi_trellis", .module = trellis },
+            .{ .name = "sushi_trellis_sources", .module = slice_trellis_sources },
             .{ .name = "sushi_device", .module = slice_device },
             .{ .name = "sushi_trellis_spec", .module = slice_trellis_spec },
             .{ .name = "sushi_mxfp8", .module = slice_mxfp8 },

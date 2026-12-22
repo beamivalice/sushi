@@ -3,166 +3,20 @@
 const std = @import("std");
 const mlx = @import("tensor_host").tensor;
 const host_side = @import("host_side.zig");
+const sources = @import("sushi_trellis_sources");
+const exl3 = sources.format;
 const base = @import("expert_trellis_kernels.zig");
-const src_fused = @import("kernels_source_fused.zig");
 const support = base.Group2Support;
 const Arr = mlx.mlx_array;
 pub const Reduction = enum { parallel, serial };
 pub const Layout = enum { natural, lane };
 
-fn replace(comptime source: []const u8, comptime old: []const u8, comptime value: []const u8) [:0]const u8 {
-    @setEvalBranchQuota(1000000);
-    const at = comptime std.mem.indexOf(u8, source, old) orelse return source ++ "";
-    return source[0..at] ++ value ++ replace(source[at + old.len ..], old, value);
-}
-const MEMBERS =
-    \\const uint first=uint(threadgroup_position_in_grid.y);
-    \\const uint group_lane=uint(thread_index_in_simdgroup);
-    \\const uint group_eid=uint(slots[first]);
-    \\uint rank=0u, partner=first;
-    \\for(uint b=0u;b<uint(NSLOTS);b+=32u) {
-    \\ const bool hit=b+group_lane<uint(NSLOTS) && uint(slots[b+group_lane])==group_eid;
-    \\ const uint mask=uint(static_cast<simd_vote::vote_t>(simd_ballot(hit)));
-    \\ if(b+32u<=first) rank+=popcount(mask);
-    \\ else if(b<=first) rank+=popcount(mask & ((1u<<(first-b))-1u));
-    \\ const uint low=uint(max(int(first+1u)-int(b),0));
-    \\ const uint after=low>=32u?0u:(mask & (0xffffffffu<<low));
-    \\ if(partner==first && after!=0u) partner=b+ctz(after);
-    \\}
-    \\if((rank&1u)!=0u) return;
-    \\threadgroup float partial[SERIAL_REDUCTION?1024:2048];
-;
-// Three verification rows have 24 routes, so their matching slots fit one ballot.
-const THREE_MEMBERS =
-    \\const uint first=uint(threadgroup_position_in_grid.y);
-    \\const uint group_lane=uint(thread_index_in_simdgroup);
-    \\const uint group_eid=uint(slots[first]);
-    \\const bool hit=group_lane<uint(NSLOTS) && uint(slots[group_lane])==group_eid;
-    \\const uint mask=uint(static_cast<simd_vote::vote_t>(simd_ballot(hit)));
-    \\const uint rank=popcount(mask&((1u<<first)-1u));
-    \\if(rank%3u!=0u)return;
-    \\uint after=first>=31u?0u:(mask&(0xffffffffu<<(first+1u)));
-    \\uint partner=after?ctz(after):first;
-    \\if(after)after&=after-1u;
-    \\uint third=after?ctz(after):first;
-    \\threadgroup float partial[SERIAL_REDUCTION?1024:3072];
-;
-const EPILOGUE =
-    \\if constexpr(SERIAL_REDUCTION) {
-    \\ for(uint j=0u;j<2u;++j) {
-    \\  for(uint si=0u;si<8u;++si) partial[sg*256u+pos[si]]=acc[j][si];
-    \\  threadgroup_barrier(mem_flags::mem_threadgroup);
-    \\  if(lid<16u) {
-    \\   float sum=0.0f;
-    \\   for(uint r=0u;r<16u;++r) for(uint g=0u;g<SGS;++g) sum+=partial[g*256u+r*16u+lid];
-    \\   const uint member=j==0u?first:partner;
-    \\   y[size_t(member)*uint(ODIM)+ot*TILE+lid]=half(trellis_out(sum));
-    \\  }
-    \\  threadgroup_barrier(mem_flags::mem_threadgroup);
-    \\ }
-    \\} else {
-    \\ for(uint j=0u;j<2u;++j) for(uint si=0u;si<8u;++si) partial[j*1024u+sg*256u+pos[si]]=acc[j][si];
-    \\ threadgroup_barrier(mem_flags::mem_threadgroup);
-    \\ if(lid<32u) {
-    \\  const uint j=lid/16u,col=lid%16u;
-    \\  float sum=0.0f;
-    \\  for(uint r=0u;r<16u;++r) for(uint g=0u;g<SGS;++g) sum+=partial[j*1024u+g*256u+r*16u+col];
-    \\  const uint member=j==0u?first:partner;
-    \\  y[size_t(member)*uint(ODIM)+ot*TILE+col]=half(trellis_out(sum));
-    \\ }
-    \\ threadgroup_barrier(mem_flags::mem_threadgroup);
-    \\}
-;
-// Carry two output tiles through the same k-loop to reuse each member's input loads.
-fn tileKLoops(comptime source: []const u8) [:0]const u8 {
-    @setEvalBranchQuota(1000000);
-    const loop = "for (uint tk = tk0 + sg; tk < tk1; tk += SGS) {";
-    const at = std.mem.indexOf(u8, source, loop) orelse return source ++ "";
-    const begin = at + loop.len;
-    var depth: usize = 1;
-    var end = begin;
-    while (depth != 0) : (end += 1) {
-        if (source[end] == '{') depth += 1;
-        if (source[end] == '}') depth -= 1;
-    }
-    return source[0..begin] ++ "\nfor(uint tile=0;tile<uint(TILES);++tile){\nconst uint ot=ot0+tile;\n" ++
-        replace(source[begin .. end - 1], "acc[", "acc[tile][") ++ "\n}\n}" ++ tileKLoops(source[end..]);
-}
-fn outputTiles(comptime source: []const u8, comptime members: usize) [:0]const u8 {
-    @setEvalBranchQuota(1000000);
-    const marker = if (members == 1) "for (uint si = 0u; si < 8u; si++)" else "if constexpr(SERIAL_REDUCTION)";
-    const cut = std.mem.indexOf(u8, source, marker).?;
-    var body = replace(source[0..cut], "uint ot = uint(threadgroup_position_in_grid.x);", "uint ot0=uint(threadgroup_position_in_grid.x)*uint(TILES);");
-    body = if (members == 1)
-        replace(body, "float acc[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};", "float acc[TILES][8] = {};")
-    else
-        replace(body, std.fmt.comptimePrint("float acc[{d}][8] = {{}};", .{members}), std.fmt.comptimePrint("float acc[TILES][{d}][8] = {{}};", .{members}));
-    return tileKLoops(body) ++ "\nfor(uint tile=0;tile<uint(TILES);++tile){\nconst uint ot=ot0+tile;\n" ++
-        replace(source[cut..], "acc[", "acc[tile][") ++ "\nthreadgroup_barrier(mem_flags::mem_threadgroup);\n}\n";
-}
-fn groupedSource(comptime triples: bool, comptime tiled: bool) [:0]const u8 {
-    @setEvalBranchQuota(1000000);
-    const original = replace(src_fused.INDEXED_COOP_SOURCE, "threadgroup float partial[4 * 256];", "");
-    const cut = std.mem.indexOf(u8, original, "for (uint si = 0u; si < 8u; si++)").?;
-    var paired: []const u8 = original[0..cut];
-    paired = replace(paired, "float acc[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};", "float acc[2][8] = {};");
-    paired = replace(paired, "const size_t xb = (size_t)slot * (size_t)(IDIM);", "const size_t xb = size_t(first)*uint(IDIM), xb1=size_t(partner)*uint(IDIM);");
-    for (0..4) |r| {
-        const old = std.fmt.comptimePrint("const float in{d} = float(x[xb + tk * TILE + row{d}]);", .{ r, r });
-        const new = std.fmt.comptimePrint("const float2 in{d} = float2(float(x[xb + tk * TILE + row{d}]),float(x[xb1 + tk * TILE + row{d}]));", .{ r, r, r });
-        paired = replace(paired, old, new);
-    }
-    paired = replace(paired, "const float ins[8]", "const float2 ins[8]");
-    paired = replace(paired, "acc[p * 2u] = fma(ins[p * 2u], w.x, acc[p * 2u]);", "acc[0][p*2u]=fma(ins[p*2u].x,w.x,acc[0][p*2u]); acc[1][p*2u]=fma(ins[p*2u].y,w.x,acc[1][p*2u]);");
-    paired = replace(paired, "acc[p * 2u + 1u] = fma(ins[p * 2u + 1u], w.y, acc[p * 2u + 1u]);", "acc[0][p*2u+1u]=fma(ins[p*2u+1u].x,w.y,acc[0][p*2u+1u]); acc[1][p*2u+1u]=fma(ins[p*2u+1u].y,w.y,acc[1][p*2u+1u]);");
-    if (tiled) return MEMBERS ++ "\nif(partner==first) {\n" ++ outputTiles(original, 1) ++ "\n} else {\n" ++ outputTiles(paired ++ EPILOGUE, 2) ++ "\n}\n";
-    if (!triples) return MEMBERS ++ "\nif(partner==first) {\n" ++ original ++ "\n} else {\n" ++ paired ++ EPILOGUE ++ "\n}\n";
-    var triple = replace(paired, "float acc[2][8]", "float acc[3][8]");
-    triple = replace(triple, "xb1=size_t(partner)*uint(IDIM);", "xb1=size_t(partner)*uint(IDIM), xb2=size_t(third)*uint(IDIM);");
-    for (0..4) |r| {
-        const old = std.fmt.comptimePrint("const float2 in{d} = float2(float(x[xb + tk * TILE + row{d}]),float(x[xb1 + tk * TILE + row{d}]));", .{ r, r, r });
-        const new = std.fmt.comptimePrint("const float3 in{d} = float3(float(x[xb + tk * TILE + row{d}]),float(x[xb1 + tk * TILE + row{d}]),float(x[xb2 + tk * TILE + row{d}]));", .{ r, r, r, r });
-        triple = replace(triple, old, new);
-    }
-    triple = replace(triple, "const float2 ins[8]", "const float3 ins[8]");
-    triple = replace(triple, "acc[1][p*2u]=fma(ins[p*2u].y,w.x,acc[1][p*2u]);", "acc[1][p*2u]=fma(ins[p*2u].y,w.x,acc[1][p*2u]); acc[2][p*2u]=fma(ins[p*2u].z,w.x,acc[2][p*2u]);");
-    triple = replace(triple, "acc[1][p*2u+1u]=fma(ins[p*2u+1u].y,w.y,acc[1][p*2u+1u]);", "acc[1][p*2u+1u]=fma(ins[p*2u+1u].y,w.y,acc[1][p*2u+1u]); acc[2][p*2u+1u]=fma(ins[p*2u+1u].z,w.y,acc[2][p*2u+1u]);");
-    const epilogue = replace(replace(replace(EPILOGUE, "j<2u", "j<3u"), "j==0u?first:partner", "j==0u?first:(j==1u?partner:third)"), "if(lid<32u)", "if(lid<48u)");
-    return THREE_MEMBERS ++ "\nif(partner==first) {\n" ++ outputTiles(original, 1) ++ "\n} else if(third==first) {\n" ++ outputTiles(paired ++ EPILOGUE, 2) ++ "\n} else {\n" ++ outputTiles(triple ++ epilogue, 3) ++ "\n}\n";
-}
-pub const SOURCE = groupedSource(false, false);
-const THREE_SOURCE = groupedSource(true, false);
-const TILED_SOURCE = groupedSource(false, true);
-fn pairSource(comptime source: []const u8) [:0]const u8 {
-    return "const bool upper=threadgroup_position_in_grid.z!=0u;\nconst device half* x=upper?xu:xg;\nconst device ushort* trellis=upper?tu:tg;\ndevice half* y=upper?yu:yg;\n" ++
-        replace(source, "uint split = uint(threadgroup_position_in_grid.z);", "uint split=0u;");
-}
-pub const PAIR_SOURCE = pairSource(SOURCE);
-const TILED_PAIR_SOURCE = pairSource(TILED_SOURCE);
-fn laneSource(comptime source: []const u8) [:0]const u8 {
-    @setEvalBranchQuota(1000000);
-    var result: []const u8 = source;
-    const names = [_][]const u8{ "x", "y", "z", "w" };
-    for (0..4) |r| {
-        const single_old = std.fmt.comptimePrint("const float in{d} = float(x[xb + tk * TILE + row{d}]);", .{ r, r });
-        const single_new = (if (r == 0) "const float4 in4=float4(*((const device half4*)(x+xb+tk*TILE+(lane&3u)*4u)));\n" else "") ++ std.fmt.comptimePrint("const float in{d}=in4.{s};", .{ r, names[r] });
-        result = replace(result, single_old, single_new);
-        const pair_old = std.fmt.comptimePrint("const float2 in{d} = float2(float(x[xb + tk * TILE + row{d}]),float(x[xb1 + tk * TILE + row{d}]));", .{ r, r, r });
-        const pair_new = (if (r == 0) "const float4 in4a=float4(*((const device half4*)(x+xb+tk*TILE+(lane&3u)*4u)));\nconst float4 in4b=float4(*((const device half4*)(x+xb1+tk*TILE+(lane&3u)*4u)));\n" else "") ++ std.fmt.comptimePrint("const float2 in{d}=float2(in4a.{s},in4b.{s});", .{ r, names[r], names[r] });
-        result = replace(result, pair_old, pair_new);
-        const triple_old = std.fmt.comptimePrint("const float3 in{d} = float3(float(x[xb + tk * TILE + row{d}]),float(x[xb1 + tk * TILE + row{d}]),float(x[xb2 + tk * TILE + row{d}]));", .{ r, r, r, r });
-        const triple_new = (if (r == 0) "const float4 in4a=float4(*((const device half4*)(x+xb+tk*TILE+(lane&3u)*4u)));\nconst float4 in4b=float4(*((const device half4*)(x+xb1+tk*TILE+(lane&3u)*4u)));\nconst float4 in4c=float4(*((const device half4*)(x+xb2+tk*TILE+(lane&3u)*4u)));\n" else "") ++ std.fmt.comptimePrint("const float3 in{d}=float3(in4a.{s},in4b.{s},in4c.{s});", .{ r, names[r], names[r], names[r] });
-        result = replace(result, triple_old, triple_new);
-    }
-    return result ++ "";
-}
-pub const LANE_TILED_SOURCE = laneSource(TILED_SOURCE);
-pub const LANE_TILED_PAIR_SOURCE = laneSource(TILED_PAIR_SOURCE);
-pub const LANE_THREE_SOURCE = laneSource(THREE_SOURCE);
-pub const LANE_THREE_PAIR_SOURCE = laneSource(
-    "const bool upper=threadgroup_position_in_grid.z!=0u;\nconst device half* x=upper?xu:xg;\nconst device ushort* trellis=upper?tu:tg;\ndevice half* y=upper?yu:yg;\n" ++
-        replace(THREE_SOURCE, "uint split = uint(threadgroup_position_in_grid.z);", "uint split=0u;"),
-);
+pub const SOURCE = sources.coop_rows2.SOURCE;
+pub const PAIR_SOURCE = sources.coop_rows2.PAIR_SOURCE;
+pub const LANE_TILED_SOURCE = sources.coop_rows2.LANE_TILED_SOURCE;
+pub const LANE_TILED_PAIR_SOURCE = sources.coop_rows2.LANE_TILED_PAIR_SOURCE;
+pub const LANE_THREE_SOURCE = sources.coop_rows2.LANE_THREE_SOURCE;
+pub const LANE_THREE_PAIR_SOURCE = sources.coop_rows2.LANE_THREE_PAIR_SOURCE;
 var three_lane_kernels: support.Slots = support.empty;
 var three_pair_lane_kernels: support.Slots = support.empty;
 var tiled_lane_kernels: support.Slots = support.empty;
@@ -191,7 +45,7 @@ fn config(key: Key) !struct { value: mlx.mlx_fast_metal_kernel_config, cached: b
 }
 /// The packed rates the cooperative reader serves: every rate the format admits.
 pub fn servesRate(n: c_int) bool {
-    return n >= 0 and @import("expert_trellis.zig").kFromPackedDim(@intCast(n)) != null;
+    return n >= 0 and exl3.kFromPackedDim(@intCast(n)) != null;
 }
 fn eligible(x: Arr, bank: Arr, ids: Arr) bool {
     if (x.ctx == null or bank.ctx == null or ids.ctx == null) return false;
@@ -252,18 +106,19 @@ pub fn pairLayout(s: mlx.mlx_stream, xg: Arr, xu: Arr, tg: Arr, tu: Arr, ids: Ar
     return output;
 }
 
+const types = @import("types.zig");
 pub const Down = enum { baseline, grouped };
 var fused_middle_down_calls: usize = 0;
 /// Full routed chain; unsupported inputs return null so the caller falls back to moeClamped.
-pub fn moe(s: mlx.mlx_stream, x: Arr, bank: @import("root.zig").Bank, indices: Arr, scores: Arr, dec: @import("expert_trellis.zig").Decode, reduction: Reduction, down: Down) !?Arr {
+pub fn moe(s: mlx.mlx_stream, x: Arr, bank: types.Bank, indices: Arr, scores: Arr, dec: exl3.Decode, reduction: Reduction, down: Down) !?Arr {
     return moeLayout(s, x, bank, indices, scores, dec, reduction, down, .natural);
 }
-pub fn moeLayout(s: mlx.mlx_stream, x: Arr, bank: @import("root.zig").Bank, indices: Arr, scores: Arr, dec: @import("expert_trellis.zig").Decode, reduction: Reduction, down: Down, layout: Layout) !?Arr {
+pub fn moeLayout(s: mlx.mlx_stream, x: Arr, bank: types.Bank, indices: Arr, scores: Arr, dec: exl3.Decode, reduction: Reduction, down: Down, layout: Layout) !?Arr {
     return moeLayoutShared(s, x, bank, indices, scores, dec, reduction, down, layout, null);
 }
 /// `moeLayout` plus `shared` (x's shape, BF16) added to the stored routed rows in the reduce,
 /// bit for bit the separate BF16 add.
-pub fn moeLayoutShared(s: mlx.mlx_stream, x: Arr, bank: @import("root.zig").Bank, indices: Arr, scores: Arr, dec: @import("expert_trellis.zig").Decode, reduction: Reduction, down: Down, layout: Layout, shared: ?Arr) !?Arr {
+pub fn moeLayoutShared(s: mlx.mlx_stream, x: Arr, bank: types.Bank, indices: Arr, scores: Arr, dec: exl3.Decode, reduction: Reduction, down: Down, layout: Layout, shared: ?Arr) !?Arr {
     if (!mlx.streamIsGpu(s)) return null;
     if (shared) |value| if (mlx.mlx_array_dtype(value) != .bfloat16 or !std.mem.eql(c_int, mlx.getShape(value), mlx.getShape(x))) return null;
     for ([_]Arr{ x, indices, scores, bank.gate.trellis, bank.gate.suh, bank.gate.svh, bank.up.trellis, bank.up.suh, bank.up.svh, bank.down.trellis, bank.down.suh, bank.down.svh }) |value| if (value.ctx == null) return null;
@@ -280,10 +135,9 @@ pub fn moeLayoutShared(s: mlx.mlx_stream, x: Arr, bank: @import("root.zig").Bank
     const idtype = mlx.mlx_array_dtype(indices);
     const scoretype = mlx.mlx_array_dtype(scores);
     if ((idtype != .uint32 and idtype != .int32) or (scoretype != .float32 and scoretype != .float16 and scoretype != .bfloat16)) return null;
-    const api = @import("root.zig");
-    api.validateClampedProjection(bank.gate, gs[0], h, inter) catch return null;
-    api.validateClampedProjection(bank.up, gs[0], h, inter) catch return null;
-    api.validateClampedProjection(bank.down, gs[0], inter, h) catch return null;
+    types.validateClampedProjection(bank.gate, gs[0], h, inter) catch return null;
+    types.validateClampedProjection(bank.up, gs[0], h, inter) catch return null;
+    types.validateClampedProjection(bank.down, gs[0], inter, h) catch return null;
     base.setDecodeParams(dec);
     var flat = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(flat);
@@ -383,8 +237,8 @@ test "GLM group2 routed-chain guards precede any preparation" {
     const s = mlx.gpuStream();
     var owned: Owned = .{};
     defer owned.deinit();
-    const proj = @import("root.zig").Proj{ .trellis = try owned.weights(8, 128, 128, 36, 71), .suh = try owned.floats(&.{ 8, 128 }, .float16, 73, 0.1, s), .svh = try owned.floats(&.{ 8, 128 }, .float16, 77, 0.1, s) };
-    const valid = @import("root.zig").Bank{ .gate = proj, .up = proj, .down = proj };
+    const proj = types.Proj{ .trellis = try owned.weights(8, 128, 128, 36, 71), .suh = try owned.floats(&.{ 8, 128 }, .float16, 73, 0.1, s), .svh = try owned.floats(&.{ 8, 128 }, .float16, 77, 0.1, s) };
+    const valid = types.Bank{ .gate = proj, .up = proj, .down = proj };
     const x = try owned.floats(&.{ 1, 2, 128 }, .bfloat16, 79, 2, s);
     var ids_data: [16]u32 = undefined;
     for (&ids_data, 0..) |*v, i| v.* = @intCast(i % 8);
@@ -392,7 +246,7 @@ test "GLM group2 routed-chain guards precede any preparation" {
     const scores = try owned.floats(&.{ 1, 2, 8 }, .float32, 83, 1, s);
     var malformed = valid;
     malformed.gate.suh = try owned.floats(&.{ 8, 1 }, .float16, 81, 0.1, s);
-    const dec = @import("expert_trellis.zig").Decode{ .codebook = .mcg, .window = .w12 };
+    const dec = exl3.Decode{ .codebook = .mcg, .window = .w12 };
     try std.testing.expect((try moe(s, x, malformed, ids, scores, dec, .parallel, .grouped)) == null);
     const bad_scores = try owned.floats(&.{ 1, 2, 7 }, .float32, 91, 1, s);
     try std.testing.expect((try moe(s, x, valid, ids, bad_scores, dec, .parallel, .grouped)) == null);
@@ -477,18 +331,18 @@ test "GLM group2 keeps the cooperative reader's bytes under PAIR1" {
 }
 
 /// The served routed chain (lane layout, serial reduction, grouped down) folded against the same chain unfolded.
-fn unfoldedChainMatches(dec: @import("expert_trellis.zig").Decode, rate: c_int, rows: c_int, x_scale: f32) !void {
+fn unfoldedChainMatches(dec: exl3.Decode, rate: c_int, rows: c_int, x_scale: f32) !void {
     const s = mlx.gpuStream();
     const e: c_int = 12;
     var owned: Owned = .{};
     defer owned.deinit();
-    var projections: [3]@import("root.zig").Proj = undefined;
+    var projections: [3]types.Proj = undefined;
     for (&projections, 0..) |*p, i| {
         const k: c_int = if (i == 2) 2048 else 4096;
         const n: c_int = if (i == 2) 4096 else 2048;
         p.* = .{ .trellis = try owned.weights(e, k, n, rate, 800 + i), .suh = try owned.floats(&.{ e, k }, .float16, 810 + i, 0.4, s), .svh = try owned.floats(&.{ e, n }, .float16, 820 + i, 0.1, s) };
     }
-    const bank = @import("root.zig").Bank{ .gate = projections[0], .up = projections[1], .down = projections[2] };
+    const bank = types.Bank{ .gate = projections[0], .up = projections[1], .down = projections[2] };
     var id_data: [32]u32 = undefined;
     var score_data: [32]f32 = undefined;
     for (&id_data, &score_data, 0..) |*id, *sc, i| {
@@ -512,33 +366,33 @@ test "GLM serves spec1 on group2's routed chain with the unfolded oracle's bytes
     try mlx.requireGpu();
     defer base.setDecodeParams(.mul1);
     defer base.unfolded_for_test = false;
-    for ([_]c_int{ 3, 4 }) |rows| for ([_]f32{ 0.01, 2 }) |x_scale| try unfoldedChainMatches(@import("expert_trellis.zig").Decode.tabled(.spec1, .w15), 36, rows, x_scale);
+    for ([_]c_int{ 3, 4 }) |rows| for ([_]f32{ 0.01, 2 }) |x_scale| try unfoldedChainMatches(exl3.Decode.tabled(.spec1, .w15), 36, rows, x_scale);
 }
 
 test "GLM serves PAIR1 on group2's routed chain with the unfolded oracle's bytes" {
     try mlx.requireGpu();
     defer base.setDecodeParams(.mul1);
     defer base.unfolded_for_test = false;
-    for ([_]c_int{ 3, 4 }) |rows| for ([_]f32{ 0.01, 2 }) |x_scale| try unfoldedChainMatches(@import("expert_trellis.zig").Decode.tabled(.pair1, .w16), 36, rows, x_scale);
+    for ([_]c_int{ 3, 4 }) |rows| for ([_]f32{ 0.01, 2 }) |x_scale| try unfoldedChainMatches(exl3.Decode.tabled(.pair1, .w16), 36, rows, x_scale);
 }
 
 test "GLM group2 shared expert joined in the reduce equals the separate BF16 add" {
     try mlx.requireGpu();
     const s = mlx.gpuStream();
-    const dec: @import("expert_trellis.zig").Decode = .{ .codebook = .mcg, .window = .w14 };
+    const dec: exl3.Decode = .{ .codebook = .mcg, .window = .w14 };
     defer base.setDecodeParams(.mul1);
     const e: c_int = 12;
     // The reduce is the same at every rate and row count.
     for ([_]c_int{36}) |rate| for ([_]c_int{3}) |rows| {
         var owned: Owned = .{};
         defer owned.deinit();
-        var projections: [3]@import("root.zig").Proj = undefined;
+        var projections: [3]types.Proj = undefined;
         for (&projections, 0..) |*p, i| {
             const k: c_int = if (i == 2) 2048 else 4096;
             const n: c_int = if (i == 2) 4096 else 2048;
             p.* = .{ .trellis = try owned.weights(e, k, n, rate, 700 + i), .suh = try owned.floats(&.{ e, k }, .float16, 710 + i, 0.4, s), .svh = try owned.floats(&.{ e, n }, .float16, 720 + i, 0.1, s) };
         }
-        const bank = @import("root.zig").Bank{ .gate = projections[0], .up = projections[1], .down = projections[2] };
+        const bank = types.Bank{ .gate = projections[0], .up = projections[1], .down = projections[2] };
         const x = try owned.floats(&.{ 1, rows, 4096 }, .bfloat16, 731, 2, s);
         // Shared outputs at the routed magnitudes, so the sum rounds in both directions.
         const shared = try owned.floats(&.{ 1, rows, 4096 }, .bfloat16, 733, 0.5, s);

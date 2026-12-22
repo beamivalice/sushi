@@ -8,7 +8,7 @@
 //! - EXL3 Dense INT8 fused: `sushi_trellis_dense_i8_decode` + `sushi_trellis_dense_i8_gemm_fused` (bf16, M=1,17,32,33, G=1,2)
 const std = @import("std");
 const spec = @import("../tensor/metallib_spec.zig");
-const trellis_fmt = @import("sushi_trellis").format;
+const trellis_fmt = @import("sushi_trellis_sources").format;
 const h = @import("harness.zig");
 const math = @import("math.zig");
 

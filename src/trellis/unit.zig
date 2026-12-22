@@ -6,5 +6,5 @@
 pub const sushi_unit = .trellis;
 
 comptime {
-    @import("call.zig").exportAll();
+    @import("exports.zig").exportAll();
 }

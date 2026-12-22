@@ -2,8 +2,8 @@
 const std = @import("std");
 const mlx = @import("tensor_host").tensor;
 const host_side = @import("host_side.zig");
-const exl3 = @import("expert_trellis.zig");
-const root = @import("root.zig");
+const exl3 = @import("sushi_trellis_sources").format;
+const root = @import("types.zig");
 
 pub fn randomWords(rnd: std.Random, out: []u16) void {
     const w64: []align(1) u64 = std.mem.bytesAsSlice(u64, std.mem.sliceAsBytes(out[0 .. out.len / 4 * 4]));

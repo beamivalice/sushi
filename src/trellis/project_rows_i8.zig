@@ -1,16 +1,17 @@
 //! EXL3 INT8 and FP16/BF16 NAX multi-row projection dispatch, routing policy, and slot scopes.
 const std = @import("std");
-const trellis_call = @import("call.zig");
+const types = @import("types.zig");
 const device = @import("sushi_device");
-const exl3 = @import("expert_trellis.zig");
+const sources = @import("sushi_trellis_sources");
+const exl3 = sources.format;
 const kernel_src = @import("kernel_source.zig");
 const mlx = @import("tensor_host").tensor;
 const host_side = @import("host_side.zig");
 const side_cache = @import("side_cache.zig");
 const kernels = @import("expert_trellis_kernels.zig");
-const src_i8 = @import("kernels_source_i8.zig");
-const policy = @import("policy.zig");
-const src = @import("project_rows_source.zig");
+const src_i8 = sources.kernels_source_i8;
+const policy = sources.policy;
+const src = sources.project_rows_source;
 const finish = @import("project_rows_finish.zig");
 const facade = @import("project_rows.zig");
 
@@ -158,7 +159,6 @@ pub fn projectRowsI8Serves(x: mlx.mlx_array, trellis: mlx.mlx_array, suh: mlx.ml
 }
 
 pub fn projectRowsI8ServesFor(x: mlx.mlx_array, trellis: mlx.mlx_array, suh: mlx.mlx_array, svh: mlx.mlx_array, mode: Mode, dec: exl3.Decode) bool {
-    if (comptime trellis_call.remote) return trellis_call.call("project_rows_i8_projectRowsI8ServesFor", .{x, trellis, suh, svh, mode, dec});
     const xs = mlx.getShape(x);
     const ts = mlx.getShape(trellis);
     if (xs.len != 2 or !(ts.len == 3 or ts.len == 4)) return false;
@@ -259,10 +259,10 @@ var rows_nax_i8_single_cfgs: kernel_src.CfgCache(Row32I8Key, 64) = .{};
 var rows_nax_32_cfgs: kernel_src.CfgCache(Row32F16Key, 64) = .{};
 var rows_nax_32_prep_cfgs: kernel_src.CfgCache(Row32F16Key, 64) = .{};
 
-const Row32SlotsKey = struct { groups: c_int, rows: c_int };
+const Row32SlotsKey = types.Row32SlotsKey;
 var row32_slots_cache: side_cache.SideCache(Row32SlotsKey, 64) = .{};
 
-pub const Row32ScopeList = std.ArrayList(struct { key: Row32SlotsKey, arr: mlx.mlx_array });
+pub const Row32ScopeList = types.Row32ScopeList;
 
 /// Per-execution `projectRowsI8` slot-index table scope (mirrors `linear.GemmScope`): built once per `(groups, rows)`
 /// on the active Cooler arena so dry recording and live narrow execution share identical traces with zero `PlanEscape`.
@@ -805,7 +805,6 @@ pub fn projectRowsI8(
     svh: mlx.mlx_array,
     nsplit_opt: ?c_int,
 ) anyerror!mlx.mlx_array {
-    if (comptime trellis_call.remote) return trellis_call.call("project_rows_i8_projectRowsI8", .{s, x, trellis, suh, svh, nsplit_opt});
     return projectRowsI8As(s, x, trellis, suh, svh, nsplit_opt, null);
 }
 
@@ -882,7 +881,6 @@ pub fn projectRowsI8SinglePass(
     svh: mlx.mlx_array,
     nsplit_opt: ?c_int,
 ) anyerror!mlx.mlx_array {
-    if (comptime trellis_call.remote) return trellis_call.call("project_rows_i8_projectRowsI8SinglePass", .{s, x, trellis, suh, svh, nsplit_opt});
     const xs = mlx.getShape(x);
     const ts = mlx.getShape(trellis);
     if (xs.len != 2 or !(ts.len == 3 or ts.len == 4)) return error.BadTrellisShape;
@@ -946,7 +944,6 @@ pub fn projectRowsNax32(
     svh: mlx.mlx_array,
     nsplit_opt: ?c_int,
 ) anyerror!mlx.mlx_array {
-    if (comptime trellis_call.remote) return trellis_call.call("project_rows_i8_projectRowsNax32", .{s, x, trellis, suh, svh, nsplit_opt});
     const xs = mlx.getShape(x);
     const ts = mlx.getShape(trellis);
     if (xs.len != 2 or !(ts.len == 3 or ts.len == 4)) return error.BadTrellisShape;
@@ -1007,7 +1004,6 @@ pub fn projectRowsNax32Prepared(
     svh: mlx.mlx_array,
     nsplit_opt: ?c_int,
 ) anyerror!mlx.mlx_array {
-    if (comptime trellis_call.remote) return trellis_call.call("project_rows_i8_projectRowsNax32Prepared", .{s, x, trellis, suh, svh, nsplit_opt});
     const xs = mlx.getShape(x);
     const ts = mlx.getShape(trellis);
     if (xs.len != 2 or !(ts.len == 3 or ts.len == 4)) return error.BadTrellisShape;

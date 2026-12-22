@@ -178,7 +178,7 @@ Off by default (except capture head-row flags and correctness kill switches note
 |---|---|---|---|
 | `SUSHI_TRELLIS_GEMM_WIN`, `SUSHI_TRELLIS_WIN_ALIGN` | `src/trellis/expert_trellis_kernels.zig`, `src/arch/cooler_pipelines.zig` | Prefill GEMM window rows (default `32`) and `0` unaligned mode for window-geometry parity tests (legacy aliases `SUSHI_EXL3_*`) | once |
 | `SUSHI_TRELLIS_MOE_SHAPE_GRID` | `src/trellis/expert_trellis_kernels.zig`, `src/arch/cooler_pipelines.zig` | Default on (legacy alias `SUSHI_EXL3_MOE_SHAPE_GRID`): column tiles fastest for `>= 32768` padded window rows; `0` keeps windows fastest everywhere | once |
-| `SUSHI_TRELLIS_SMAT_MIN_ROWS`, `SUSHI_TRELLIS_SHARED_SMAT_MIN_ROWS` | `src/trellis/policy.zig`, `src/arch/cooler_pipelines.zig` | Non-NAX `ROWS_SMAT` row threshold for dense `project_rows` and ungated shared experts (`1..ROWS_SMAT_MAX + 1`, default `9`; legacy aliases `SUSHI_EXL3_*`; keyed in pipeline digest) | once |
+| `SUSHI_TRELLIS_SMAT_MIN_ROWS`, `SUSHI_TRELLIS_SHARED_SMAT_MIN_ROWS` | `src/trellis/sources/policy.zig`, `src/arch/cooler_pipelines.zig` | Non-NAX `ROWS_SMAT` row threshold for dense `project_rows` and ungated shared experts (`1..ROWS_SMAT_MAX + 1`, default `9`; legacy aliases `SUSHI_EXL3_*`; keyed in pipeline digest) | once |
 | `SUSHI_MTP_COST_TABLE` | `src/mtp_policy.zig` | `0` uses priors only (no measured round costs); needed by `tests/test_mtp_equivalence.sh` | once |
 | `SUSHI_MTP_HEAD_PERSIST` | `src/qwen4/qwen4_drafter.zig` | Default on: Qwen4 MTP head history rides the prefix cache; `0` disables | once |
 | `SUSHI_PREFILL_INTERLEAVE` | `src/scheduler/prefill_driver.zig` | Default on: decode streams tick between prefill units; `0` runs each prefill to completion before ticking | once |

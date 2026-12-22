@@ -320,13 +320,14 @@ pub fn mixedGroupedSourceNsg(alloc: std.mem.Allocator, kind: Kind, classes: []co
     const down = kind == .down_prepared;
     const raw_base = if (snax and (group == 2 or group == 4))
         (if (down)
-            (if (group == 2) comptime src_fused.downGroupedSnaxSource(2) else comptime src_fused.downGroupedSnaxSource(4))
+            try src_fused.downGroupedSnaxSourceAlloc(alloc, @intCast(group))
         else
-            (if (group == 2) comptime src_fused.pairPreparedGroupedSnaxSource(2) else comptime src_fused.pairPreparedGroupedSnaxSource(4)))
+            try src_fused.pairPreparedGroupedSnaxSourceAlloc(alloc, @intCast(group)))
     else if (down)
-        try src_fused.downPreparedGroupedText(group)
+        try src_fused.downPreparedGroupedTextAlloc(alloc, group)
     else
-        try src_fused.pairPreparedGroupedTextFor(group, !snax and lowreg);
+        try src_fused.pairPreparedGroupedTextForAlloc(alloc, group, !snax and lowreg);
+    defer alloc.free(raw_base);
     const nsg_base = if (nsg) try src_fused.withNsgAlloc(alloc, raw_base) else null;
     defer if (nsg_base) |nb| alloc.free(nb);
     const base: []const u8 = nsg_base orelse raw_base;

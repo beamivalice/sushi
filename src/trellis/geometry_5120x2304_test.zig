@@ -4,7 +4,7 @@
 //! `src/dsv41/dsv41_stq_real_test.zig`.
 const std = @import("std");
 const mlx = @import("tensor_host").tensor;
-const exl3 = @import("expert_trellis.zig");
+const exl3 = @import("sushi_trellis_sources").format;
 const kernels = @import("expert_trellis_kernels.zig");
 const rate_groups = @import("rate_groups.zig");
 const root = @import("root.zig");

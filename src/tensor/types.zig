@@ -1,8 +1,8 @@
 //! Zero-import C-ABI tensor handle, vector, kernel-handle, dtype, and optional types.
 //!
 //! Tier 0 leaf under `src/tensor/` (`tensor-leaf-import` lint): contains zero `@import`
-//! statements so `mlx.zig`, `tensor/storage.zig`, `tensor/api.zig`, and build-time host stubs
-//! (`metallib_trellis_host.zig`) share one exact nominal ABI with no circular imports.
+//! statements so `mlx.zig`, `tensor/storage.zig`, and `tensor/api.zig` share one exact
+//! nominal ABI with no circular imports.
 
 pub const Array = extern struct { ctx: ?*anyopaque = null };
 pub const Stream = extern struct { ctx: ?*anyopaque = null };

@@ -7,110 +7,120 @@ const src_f16 = @import("kernels_source_f16.zig");
 /// Member capacities a grouped kernel is built for (comptime-checked against `policy.GROUP_BUCKETS`).
 pub const GROUP_BUCKETS = [_]c_int{ 2, 4, 8, 16 };
 
-pub const INDEXED_COOP_SOURCE: [:0]const u8 =
+fn indexedCoopBody(comptime split_decl: []const u8, comptime lane_quad: bool) [:0]const u8 {
+    const load_in = if (lane_quad)
+        "  const float4 in4 = float4(*((const device half4 *)(x + xb + tk * TILE + (lane & 3u) * 4u)));\n" ++
+            "const float in0 = in4.x;\n" ++
+            "  const float in1 = in4.y;\n" ++
+            "  const float in2 = in4.z;\n" ++
+            "  const float in3 = in4.w;\n"
+    else
+        "  const float in0 = float(x[xb + tk * TILE + row0]);\n" ++
+            "  const float in1 = float(x[xb + tk * TILE + row1]);\n" ++
+            "  const float in2 = float(x[xb + tk * TILE + row2]);\n" ++
+            "  const float in3 = float(x[xb + tk * TILE + row3]);\n";
+    const load_in2 = if (lane_quad)
+        "    const float4 in4 = float4(*((const device half4 *)(x + xb + tk * TILE + (lane & 3u) * 4u)));\n" ++
+            "const float in0 = in4.x;\n" ++
+            "    const float in1 = in4.y;\n" ++
+            "    const float in2 = in4.z;\n" ++
+            "    const float in3 = in4.w;\n"
+    else
+        "    const float in0 = float(x[xb + tk * TILE + row0]);\n" ++
+            "    const float in1 = float(x[xb + tk * TILE + row1]);\n" ++
+            "    const float in2 = float(x[xb + tk * TILE + row2]);\n" ++
+            "    const float in3 = float(x[xb + tk * TILE + row3]);\n";
+    return
     \\threadgroup float partial[4 * 256];
     \\uint ot = uint(threadgroup_position_in_grid.x);
     \\uint slot = uint(threadgroup_position_in_grid.y);
-    \\uint split = uint(threadgroup_position_in_grid.z);
-    \\uint sg = uint(simdgroup_index_in_threadgroup);
-    \\uint lane = uint(thread_index_in_simdgroup);
-    \\uint lid = uint(thread_index_in_threadgroup);
-    \\constexpr uint TILE = 16u;
-    \\constexpr uint N = uint(NHW);
-    \\constexpr uint PACKED_HW = N;
-    \\constexpr uint PACKED_W = N / 2u;
-    \\constexpr uint IT = uint(IDIM) / TILE;
-    \\constexpr uint OT = uint(ODIM) / TILE;
-    \\constexpr uint SGS = 4u;
-    \\constexpr uint SPLITS = 1u;
-    \\const uint eid = uint(slots[slot]);
-    \\const uint tiles_per_split = (IT + SPLITS - 1u) / SPLITS;
-    \\const uint tk0 = split * tiles_per_split;
-    \\const uint tk1 = min(tk0 + tiles_per_split, IT);
-    \\const uint prow = (lane & 3u) * 2u;
-    \\const uint pcol = lane >> 2u;
-    \\uint pos[8];
-    \\pos[0] = prow * 16u + pcol;
-    \\pos[1] = (prow + 1u) * 16u + pcol;
-    \\pos[2] = (prow + 8u) * 16u + pcol;
-    \\pos[3] = (prow + 9u) * 16u + pcol;
-    \\pos[4] = prow * 16u + pcol + 8u;
-    \\pos[5] = (prow + 1u) * 16u + pcol + 8u;
-    \\pos[6] = (prow + 8u) * 16u + pcol + 8u;
-    \\pos[7] = (prow + 9u) * 16u + pcol + 8u;
-    \\const uint row0 = pos[0] >> 4u;
-    \\const uint row1 = pos[1] >> 4u;
-    \\const uint row2 = pos[2] >> 4u;
-    \\const uint row3 = pos[3] >> 4u;
-    \\float acc[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
-    \\const size_t xb = (size_t)slot * (size_t)(IDIM);
-    \\const size_t expert_stride = (size_t)IT * (size_t)OT * (size_t)PACKED_HW;
-    \\const device uint* trellis_e = (const device uint*)(trellis + (size_t)eid * expert_stride);
-    \\if (N == 64u) {
-    \\for (uint tk = tk0 + sg; tk < tk1; tk += SGS) {
-    \\  const device uint* words = trellis_e + ((size_t)tk * (size_t)OT + ot) * 32u;
-    \\  const ulong merged = ((ulong)words[(lane + 31u) & 31u] << 32) | (ulong)words[lane];
-    \\  const float in0 = float(x[xb + tk * TILE + row0]);
-    \\  const float in1 = float(x[xb + tk * TILE + row1]);
-    \\  const float in2 = float(x[xb + tk * TILE + row2]);
-    \\  const float in3 = float(x[xb + tk * TILE + row3]);
-    \\  const uint sh[8] = {28u, 24u, 20u, 16u, 12u, 8u, 4u, 0u};
-    \\  const float ins[8] = {in0, in1, in2, in3, in0, in1, in2, in3};
-    \\  for (uint p = 0u; p < 4u; p++) {
-    \\    const uint2 cw = uint2(uint(merged >> sh[p * 2u]), uint(merged >> sh[p * 2u + 1u])) & uint2(TRELLIS_WIN_MASK_N(N));
-    \\    const float2 w = trellis_decode2(cw);
-    \\    acc[p * 2u] = fma(ins[p * 2u], w.x, acc[p * 2u]);
-    \\    acc[p * 2u + 1u] = fma(ins[p * 2u + 1u], w.y, acc[p * 2u + 1u]);
-    \\  }
-    \\}
-    \\} else {
-    \\  for (uint tk = tk0 + sg; tk < tk1; tk += SGS) {
-    \\    const device uint* words = trellis_e + ((size_t)tk * (size_t)OT + ot) * PACKED_W;
-    \\    const auto merged = trellis_lane<N>(words, lane);
-    \\    const float in0 = float(x[xb + tk * TILE + row0]);
-    \\    const float in1 = float(x[xb + tk * TILE + row1]);
-    \\    const float in2 = float(x[xb + tk * TILE + row2]);
-    \\    const float in3 = float(x[xb + tk * TILE + row3]);
-    \\    const float ins[8] = {in0, in1, in2, in3, in0, in1, in2, in3};
-    \\    for (uint p = 0u; p < 4u; p++) {
-    \\      const uint2 cw = uint2(trellis_lane_word(merged, trellis_lane_sh(N, p * 2u)), trellis_lane_word(merged, trellis_lane_sh(N, p * 2u + 1u))) & uint2(TRELLIS_WIN_MASK_N(N));
-    \\      const float2 w = trellis_decode2(cw);
-    \\      acc[p * 2u] = fma(ins[p * 2u], w.x, acc[p * 2u]);
-    \\      acc[p * 2u + 1u] = fma(ins[p * 2u + 1u], w.y, acc[p * 2u + 1u]);
-    \\    }
-    \\  }
-    \\}
-    \\for (uint si = 0u; si < 8u; si++) {
-    \\  partial[sg * 256u + pos[si]] = acc[si];
-    \\}
-    \\threadgroup_barrier(mem_flags::mem_threadgroup);
-    \\if (lid < 16u) {
-    \\  float sum = 0.0f;
-    \\  for (uint r = 0u; r < 16u; r++) {
-    \\    const uint p = r * 16u + lid;
-    \\    for (uint g = 0u; g < SGS; g++) {
-    \\      sum += partial[g * 256u + p];
-    \\    }
-    \\  }
-    \\  y[(size_t)slot * (size_t)(ODIM) + ot * TILE + lid] = half(trellis_out(sum));
-    \\}
-    \\threadgroup_barrier(mem_flags::mem_threadgroup);
-;
-
-pub const INDEXED_PAIR_COOP_SOURCE: [:0]const u8 = blk: {
-    const split = "uint split = uint(threadgroup_position_in_grid.z);";
-    const at = std.mem.indexOf(u8, INDEXED_COOP_SOURCE, split).?;
-    const pointers =
-        \\const bool upper = threadgroup_position_in_grid.z != 0u;
-        \\const device half* x = upper ? xu : xg;
-        \\const device ushort* trellis = upper ? tu : tg;
-        \\device half* y = upper ? yu : yg;
+    \\
+    ++ split_decl ++ "\n" ++
+        \\uint sg = uint(simdgroup_index_in_threadgroup);
+        \\uint lane = uint(thread_index_in_simdgroup);
+        \\uint lid = uint(thread_index_in_threadgroup);
+        \\constexpr uint TILE = 16u;
+        \\constexpr uint N = uint(NHW);
+        \\constexpr uint PACKED_HW = N;
+        \\constexpr uint PACKED_W = N / 2u;
+        \\constexpr uint IT = uint(IDIM) / TILE;
+        \\constexpr uint OT = uint(ODIM) / TILE;
+        \\constexpr uint SGS = 4u;
+        \\constexpr uint SPLITS = 1u;
+        \\const uint eid = uint(slots[slot]);
+        \\const uint tiles_per_split = (IT + SPLITS - 1u) / SPLITS;
+        \\const uint tk0 = split * tiles_per_split;
+        \\const uint tk1 = min(tk0 + tiles_per_split, IT);
+        \\const uint prow = (lane & 3u) * 2u;
+        \\const uint pcol = lane >> 2u;
+        \\uint pos[8];
+        \\pos[0] = prow * 16u + pcol;
+        \\pos[1] = (prow + 1u) * 16u + pcol;
+        \\pos[2] = (prow + 8u) * 16u + pcol;
+        \\pos[3] = (prow + 9u) * 16u + pcol;
+        \\pos[4] = prow * 16u + pcol + 8u;
+        \\pos[5] = (prow + 1u) * 16u + pcol + 8u;
+        \\pos[6] = (prow + 8u) * 16u + pcol + 8u;
+        \\pos[7] = (prow + 9u) * 16u + pcol + 8u;
+        \\const uint row0 = pos[0] >> 4u;
+        \\const uint row1 = pos[1] >> 4u;
+        \\const uint row2 = pos[2] >> 4u;
+        \\const uint row3 = pos[3] >> 4u;
+        \\float acc[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+        \\const size_t xb = (size_t)slot * (size_t)(IDIM);
+        \\const size_t expert_stride = (size_t)IT * (size_t)OT * (size_t)PACKED_HW;
+        \\const device uint* trellis_e = (const device uint*)(trellis + (size_t)eid * expert_stride);
+        \\if (N == 64u) {
+        \\for (uint tk = tk0 + sg; tk < tk1; tk += SGS) {
+        \\  const device uint* words = trellis_e + ((size_t)tk * (size_t)OT + ot) * 32u;
+        \\  const ulong merged = ((ulong)words[(lane + 31u) & 31u] << 32) | (ulong)words[lane];
         \\
+    ++ load_in ++
+        \\  const uint sh[8] = {28u, 24u, 20u, 16u, 12u, 8u, 4u, 0u};
+        \\  const float ins[8] = {in0, in1, in2, in3, in0, in1, in2, in3};
+        \\  for (uint p = 0u; p < 4u; p++) {
+        \\    const uint2 cw = uint2(uint(merged >> sh[p * 2u]), uint(merged >> sh[p * 2u + 1u])) & uint2(TRELLIS_WIN_MASK_N(N));
+        \\    const float2 w = trellis_decode2(cw);
+        \\    acc[p * 2u] = fma(ins[p * 2u], w.x, acc[p * 2u]);
+        \\    acc[p * 2u + 1u] = fma(ins[p * 2u + 1u], w.y, acc[p * 2u + 1u]);
+        \\  }
+        \\}
+        \\} else {
+        \\  for (uint tk = tk0 + sg; tk < tk1; tk += SGS) {
+        \\    const device uint* words = trellis_e + ((size_t)tk * (size_t)OT + ot) * PACKED_W;
+        \\    const auto merged = trellis_lane<N>(words, lane);
+        \\
+    ++ load_in2 ++
+        \\    const float ins[8] = {in0, in1, in2, in3, in0, in1, in2, in3};
+        \\    for (uint p = 0u; p < 4u; p++) {
+        \\      const uint2 cw = uint2(trellis_lane_word(merged, trellis_lane_sh(N, p * 2u)), trellis_lane_word(merged, trellis_lane_sh(N, p * 2u + 1u))) & uint2(TRELLIS_WIN_MASK_N(N));
+        \\      const float2 w = trellis_decode2(cw);
+        \\      acc[p * 2u] = fma(ins[p * 2u], w.x, acc[p * 2u]);
+        \\      acc[p * 2u + 1u] = fma(ins[p * 2u + 1u], w.y, acc[p * 2u + 1u]);
+        \\    }
+        \\  }
+        \\}
+        \\for (uint si = 0u; si < 8u; si++) {
+        \\  partial[sg * 256u + pos[si]] = acc[si];
+        \\}
+        \\threadgroup_barrier(mem_flags::mem_threadgroup);
+        \\if (lid < 16u) {
+        \\  float sum = 0.0f;
+        \\  for (uint r = 0u; r < 16u; r++) {
+        \\    const uint p = r * 16u + lid;
+        \\    for (uint g = 0u; g < SGS; g++) {
+        \\      sum += partial[g * 256u + p];
+        \\    }
+        \\  }
+        \\  y[(size_t)slot * (size_t)(ODIM) + ot * TILE + lid] = half(trellis_out(sum));
+        \\}
+        \\threadgroup_barrier(mem_flags::mem_threadgroup);
     ;
-    // Grid Z selects a projection, never a K split. Keep the original loop
-    // and four-simdgroup reduction exactly as the standalone kernel.
-    break :blk pointers ++ INDEXED_COOP_SOURCE[0..at] ++ "uint split = 0u;" ++ INDEXED_COOP_SOURCE[at + split.len ..];
-};
+}
+
+pub const INDEXED_COOP_SOURCE: [:0]const u8 = indexedCoopBody("uint split = uint(threadgroup_position_in_grid.z);", false);
+
+pub const INDEXED_PAIR_COOP_SOURCE: [:0]const u8 = COOP_PAIR_INPUTS ++ indexedCoopBody("uint split = 0u;", false);
 
 pub const DOWN_FUSED_SOURCE: [:0]const u8 = blk: {
     @setEvalBranchQuota(200000);
@@ -507,18 +517,24 @@ const NSG_G2_NEW = NSG_CAP ++ "alignas(16) threadgroup float partial[SGS_CAP * 1
 const NSG_G0_OLD = "threadgroup float partial[4 * 16 * OTPT_CAP];";
 const NSG_G0_NEW = NSG_CAP ++ "alignas(16) threadgroup float partial[SGS_CAP * 16u * OTPT_CAP];";
 
-/// Rewrites a prepared decode GEMV source (`SGS = 4u`) to take `NSG` in `{4, 6, 8, 16}` as a
-/// template int / function constant while keeping `partial` 16B-aligned and sized to `SGS_CAP`.
-pub fn withNsg(comptime src: [:0]const u8) [:0]const u8 {
-    @setEvalBranchQuota(1000000);
-    const s0 = src_f16.metalReplaceFound(src, NSG_SGS_OLD, NSG_SGS_NEW);
-    return if (std.mem.indexOf(u8, s0, NSG_G2_OLD) != null)
-        src_f16.metalReplaceFound(s0, NSG_G2_OLD, NSG_G2_NEW)
-    else
-        src_f16.metalReplaceFound(s0, NSG_G0_OLD, NSG_G0_NEW);
+fn u32Lit(comptime n: u32) []const u8 {
+    return switch (n) {
+        0 => "0",
+        1 => "1",
+        2 => "2",
+        3 => "3",
+        4 => "4",
+        6 => "6",
+        8 => "8",
+        12 => "12",
+        16 => "16",
+        else => std.fmt.comptimePrint("{d}", .{n}),
+    };
 }
 
-/// Runtime allocator version of `withNsg` for `rate_groups_kernels.zig` and `metallib_trellis_rg.zig`.
+/// Runtime allocator version of `NSG` rewriting for `rate_groups_kernels.zig` and `metallib_trellis_rg.zig`.
+/// Rewrites a prepared decode GEMV source (`SGS = 4u`) to take `NSG` in `{4, 6, 8, 16}` as a
+/// template int / function constant while keeping `partial` 16B-aligned and sized to `SGS_CAP`.
 pub fn withNsgAlloc(alloc: std.mem.Allocator, body: []const u8) ![:0]u8 {
     const at_s = std.mem.indexOf(u8, body, NSG_SGS_OLD) orelse return error.NsgSourceAnchor;
     if (std.mem.indexOfPos(u8, body, at_s + NSG_SGS_OLD.len, NSG_SGS_OLD) != null) return error.NsgSourceAnchor;
@@ -536,16 +552,19 @@ fn unrollO(comptime body: []const u8) []const u8 {
 }
 
 fn unrollJ(comptime M: u32, comptime body: []const u8) []const u8 {
-    return std.fmt.comptimePrint("\n#pragma clang loop unroll(full)\nfor (uint j = 0u; j < {d}u; j++) {s}\n", .{ M, body });
+    return "\n#pragma clang loop unroll(full)\nfor (uint j = 0u; j < " ++ u32Lit(M) ++ "u; j++) " ++ body ++ "\n";
 }
 
 fn pxInit(comptime is_pair: bool, comptime M: u32, comptime tk_expr: []const u8) []const u8 {
     comptime {
-        var out: []const u8 = std.fmt.comptimePrint("const device half *px[{d}u];\n", .{M});
-        for (0..M) |j| out = out ++ (if (is_pair)
-            std.fmt.comptimePrint("px[{d}u] = prep + ((size_t)members[{d}u] * 2u + (size_t)proj) * uint(IDIM) + {s} * TILE + (lane & 3u) * 4u;\n", .{ j, j, tk_expr })
-        else
-            std.fmt.comptimePrint("px[{d}u] = middle + (size_t)members[{d}u] * uint(IDIM) + {s} * TILE + (lane & 3u) * 4u;\n", .{ j, j, tk_expr }));
+        var out: []const u8 = "const device half *px[" ++ u32Lit(M) ++ "u];\n";
+        for (0..M) |j| {
+            const js = u32Lit(@intCast(j));
+            out = out ++ (if (is_pair)
+                "px[" ++ js ++ "u] = prep + ((size_t)members[" ++ js ++ "u] * 2u + (size_t)proj) * uint(IDIM) + " ++ tk_expr ++ " * TILE + (lane & 3u) * 4u;\n"
+            else
+                "px[" ++ js ++ "u] = middle + (size_t)members[" ++ js ++ "u] * uint(IDIM) + " ++ tk_expr ++ " * TILE + (lane & 3u) * 4u;\n");
+        }
         return out;
     }
 }
@@ -592,7 +611,7 @@ fn fastEpilogueMultiReduce(comptime M: u32, comptime store: []const u8) []const 
             4 => "(j == 0u) ? members[0] : (j == 1u) ? members[1] : (j == 2u) ? members[2] : members[3]",
             else => unreachable,
         };
-        return std.fmt.comptimePrint("threadgroup_barrier(mem_flags::mem_threadgroup);\nif (sg == 0u && lane < (4u * {d}u) * uint(OTPT)) {{\n", .{M}) ++
+        return "threadgroup_barrier(mem_flags::mem_threadgroup);\nif (sg == 0u && lane < (4u * " ++ u32Lit(M) ++ "u) * uint(OTPT)) {\n" ++
             "  const uint to = lane >> 2u, j = to / uint(OTPT), o = to % uint(OTPT), q = lane & 3u, mj = " ++ mj ++ ";\n" ++
             "  const threadgroup float *p = partial + to * 16u + q * 4u;\n" ++ sgSumFloat4(false) ++ "  " ++ store ++ "\n}\n";
     }
@@ -627,6 +646,7 @@ fn p1MacStep(comptime M: u32, comptime block2: bool, comptime pi: bool, comptime
 fn p1PreparedArm(comptime is_pair: bool, comptime M: u32, comptime block2: bool, comptime pi: bool, comptime tk_base: []const u8, comptime tk_end: []const u8) []const u8 {
     comptime {
         const ty = if (if (M == 1) pi else !block2) "float2" else "float";
+        const ms = u32Lit(M);
         if (M >= 3) {
             const tk_start = tk_base ++ " + sg";
             const mac_w4 = if (block2)
@@ -636,24 +656,13 @@ fn p1PreparedArm(comptime is_pair: bool, comptime M: u32, comptime block2: bool,
                 "lo[j] = fma(xf.zw, w[1], fma(xf.xy, w[0], lo[j]));\nhi[j] = fma(xf.zw, w[3], fma(xf.xy, w[2], hi[j]));";
             const vx = if (block2) "lo[j]" else "lo[j].x + lo[j].y";
             const vy = if (block2) "hi[j]" else "hi[j].x + hi[j].y";
-            return std.fmt.comptimePrint(
-                "#pragma clang loop unroll(disable)\nfor (uint tile = 0u; tile < uint(OTPT); tile++) {{\n  const device uint *wpt = wp + tile * PACKED_W;\n  {s}  {s} lo[{d}u] = {{}}, hi[{d}u] = {{}};\n" ++
-                    "  #pragma clang loop unroll(disable)\n  for (uint tk = {s}; tk < {s}; tk += SGS) {{\n" ++
-                    "    float2 w[4];\n    trellis_p1_decode_w4<N>(trellis_p1_decode4<N>(trellis_p1_load<N>(wpt, lane), lane), w);\n" ++
-                    "    {s}    if (tk + SGS < {s}) {{ wpt += SGS * kstep_w; {s} }}\n  }}\n  {s}}}\n",
-                .{
-                    pxInit(is_pair, M, if (is_pair) "(tk0 + sg)" else "sg"),
-                    ty,
-                    M,
-                    M,
-                    tk_start,
-                    tk_end,
-                    unrollJ(M, "{ const float4 xf = float4(*((const device half4 *)px[j])); " ++ mac_w4 ++ " }"),
-                    tk_end,
-                    unrollJ(M, "px[j] += SGS * TILE;"),
-                    unrollJ(M, "{\n" ++ partialWritePair("j * uint(OTPT) + tile", vx, vy) ++ "}"),
-                },
-            );
+            return "#pragma clang loop unroll(disable)\nfor (uint tile = 0u; tile < uint(OTPT); tile++) {\n  const device uint *wpt = wp + tile * PACKED_W;\n  " ++
+                pxInit(is_pair, M, if (is_pair) "(tk0 + sg)" else "sg") ++ "  " ++ ty ++ " lo[" ++ ms ++ "u] = {}, hi[" ++ ms ++ "u] = {};\n" ++
+                "  #pragma clang loop unroll(disable)\n  for (uint tk = " ++ tk_start ++ "; tk < " ++ tk_end ++ "; tk += SGS) {\n" ++
+                "    float2 w[4];\n    trellis_p1_decode_w4<N>(trellis_p1_decode4<N>(trellis_p1_load<N>(wpt, lane), lane), w);\n" ++
+                "    " ++ unrollJ(M, "{ const float4 xf = float4(*((const device half4 *)px[j])); " ++ mac_w4 ++ " }") ++
+                "    if (tk + SGS < " ++ tk_end ++ ") { wpt += SGS * kstep_w; " ++ unrollJ(M, "px[j] += SGS * TILE;") ++ " }\n  }\n  " ++
+                unrollJ(M, "{\n" ++ partialWritePair("j * uint(OTPT) + tile", vx, vy) ++ "}") ++ "}\n";
         }
         const tk_init = if (block2) tk_base ++ " + 2u * sg" else tk_base ++ " + sg";
         const tk_cond = if (block2) "tk + 1u < " ++ tk_end else "tk + SGS < " ++ tk_end;
@@ -663,19 +672,19 @@ fn p1PreparedArm(comptime is_pair: bool, comptime M: u32, comptime block2: bool,
             ty ++ " lo[OTPT_CAP] = {}, hi[OTPT_CAP] = {};\n"
         else
             pxInit(is_pair, M, if (is_pair) "(tk0 + tk_off)" else "tk_off") ++
-                std.fmt.comptimePrint("{s} lo[{d}u][OTPT_CAP] = {{}}, hi[{d}u][OTPT_CAP] = {{}};\n", .{ ty, M, M });
+                ty ++ " lo[" ++ ms ++ "u][OTPT_CAP] = {}, hi[" ++ ms ++ "u][OTPT_CAP] = {};\n";
         const main_decode = if (M == 1)
             "const half4 x0 = *((const device half4 *)pp), x1 = *((const device half4 *)(pp + " ++ x1_off ++ "));\n" ++
                 p1MacStep(1, block2, pi, "raw[0][o]", "x0") ++ p1MacStep(1, block2, pi, "raw[1][o]", "x1")
         else
             "#pragma clang loop unroll(full)\nfor (uint u = 0u; u < 2u; u++) {\n" ++
-                std.fmt.comptimePrint("  half4 hx[{d}u];\n", .{M}) ++
+                "  half4 hx[" ++ ms ++ "u];\n" ++
                 unrollJ(M, "hx[j] = *((const device half4 *)(px[j] + u * " ++ x1_off ++ "));") ++
                 p1MacStep(M, block2, pi, "raw[u][o]", "") ++ "}\n";
         const tail_decode = if (M == 1)
             p1MacStep(1, block2, pi, "raw0[o]", "*((const device half4 *)pp)")
         else
-            std.fmt.comptimePrint("  half4 hx[{d}u];\n", .{M}) ++
+            "  half4 hx[" ++ ms ++ "u];\n" ++
                 unrollJ(M, "hx[j] = *((const device half4 *)px[j]);") ++
                 p1MacStep(M, block2, pi, "raw0[o]", "");
         const adv = if (M == 1) "wp += 2u * SGS * kstep_w; pp += 2u * SGS * TILE;" else "wp += 2u * SGS * kstep_w; " ++ unrollJ(M, "px[j] += 2u * SGS * TILE;");
@@ -709,31 +718,21 @@ fn legacyMacTile(comptime M: u32, comptime m_expr: []const u8, comptime acc_ref:
 
 fn legacyPreparedArm(comptime is_pair: bool, comptime M: u32, comptime tk_base: []const u8, comptime tk_end: []const u8) []const u8 {
     comptime {
+        const ms = u32Lit(M);
         if (M >= 3) {
-            return std.fmt.comptimePrint(
-                "#pragma clang loop unroll(disable)\nfor (uint tile = 0u; tile < uint(OTPT); tile++) {{\n  const device uint *wpt = wp + tile * PACKED_W;\n  {s}  float acc[{d}u][4] = {{}};\n" ++
-                    "  for (uint tk = {s} + sg; tk < {s}; tk += SGS) {{\n    const trellis_lane_bits<N> merged0 = trellis_lane<N>(wpt, lane);\n    half4 ins[{d}u];\n    {s}    {s}" ++
-                    "    if (tk + SGS < {s}) {{ wpt += SGS * kstep_w; {s} }}\n  }}\n  {s}}}\n",
-                .{
-                    pxInit(is_pair, M, if (is_pair) "(tk0 + sg)" else "sg"),
-                    M,
-                    tk_base,
-                    tk_end,
-                    M,
-                    unrollJ(M, "ins[j] = *((const device half4 *)px[j]);"),
-                    legacyMacTile(M, "merged0", "acc[j]"),
-                    tk_end,
-                    unrollJ(M, "px[j] += SGS * TILE;"),
-                    unrollJ(M, "{\n" ++ partialWritePair("j * uint(OTPT) + tile", "acc[j][0] + acc[j][1]", "acc[j][2] + acc[j][3]") ++ "}"),
-                },
-            );
+            return "#pragma clang loop unroll(disable)\nfor (uint tile = 0u; tile < uint(OTPT); tile++) {\n  const device uint *wpt = wp + tile * PACKED_W;\n  " ++
+                pxInit(is_pair, M, if (is_pair) "(tk0 + sg)" else "sg") ++ "  float acc[" ++ ms ++ "u][4] = {};\n" ++
+                "  for (uint tk = " ++ tk_base ++ " + sg; tk < " ++ tk_end ++ "; tk += SGS) {\n    const trellis_lane_bits<N> merged0 = trellis_lane<N>(wpt, lane);\n    half4 ins[" ++ ms ++ "u];\n    " ++
+                unrollJ(M, "ins[j] = *((const device half4 *)px[j]);") ++ "    " ++ legacyMacTile(M, "merged0", "acc[j]") ++
+                "    if (tk + SGS < " ++ tk_end ++ ") { wpt += SGS * kstep_w; " ++ unrollJ(M, "px[j] += SGS * TILE;") ++ " }\n  }\n  " ++
+                unrollJ(M, "{\n" ++ partialWritePair("j * uint(OTPT) + tile", "acc[j][0] + acc[j][1]", "acc[j][2] + acc[j][3]") ++ "}") ++ "}\n";
         }
         const decls = if (M > 1)
-            pxInit(is_pair, M, if (is_pair) "(tk0 + tk_off)" else "tk_off") ++ std.fmt.comptimePrint("float acc[{d}u][OTPT_CAP][4] = {{}};\n", .{M})
+            pxInit(is_pair, M, if (is_pair) "(tk0 + tk_off)" else "tk_off") ++ "float acc[" ++ ms ++ "u][OTPT_CAP][4] = {};\n"
         else
             "constexpr uint sh[8] = {trellis_lane_sh(N, 0u), trellis_lane_sh(N, 1u), trellis_lane_sh(N, 2u), trellis_lane_sh(N, 3u), trellis_lane_sh(N, 4u), trellis_lane_sh(N, 5u), trellis_lane_sh(N, 6u), trellis_lane_sh(N, 7u)};\n";
-        const load_x = if (M > 1) std.fmt.comptimePrint("half4 ins[{d}u];\n", .{M}) ++ unrollJ(M, "ins[j] = *((const device half4 *)(px[j] + u * u_step_x));") else "const float4 ins = float4(*((const device half4 *)(pp + u * u_step_x)));\n";
-        const load_x0 = if (M > 1) std.fmt.comptimePrint("half4 ins[{d}u];\n", .{M}) ++ unrollJ(M, "ins[j] = *((const device half4 *)px[j]);") else "const float4 ins = float4(*((const device half4 *)pp));\n";
+        const load_x = if (M > 1) "half4 ins[" ++ ms ++ "u];\n" ++ unrollJ(M, "ins[j] = *((const device half4 *)(px[j] + u * u_step_x));") else "const float4 ins = float4(*((const device half4 *)(pp + u * u_step_x)));\n";
+        const load_x0 = if (M > 1) "half4 ins[" ++ ms ++ "u];\n" ++ unrollJ(M, "ins[j] = *((const device half4 *)px[j]);") else "const float4 ins = float4(*((const device half4 *)pp));\n";
         const acc_ref = if (M > 1) "acc[j][o]" else "acc[o]";
         const adv = if (M > 1) "wp += 2u * SGS * kstep_w; " ++ unrollJ(M, "px[j] += 2u * SGS * TILE;") else "wp += 2u * SGS * kstep_w; pp += 2u * SGS * TILE;";
         const finish = if (M > 1) unrollJ(M, "{\n" ++ unrollO(partialWritePair("j * uint(OTPT) + o", "acc[j][o][0] + acc[j][o][1]", "acc[j][o][2] + acc[j][o][3]")) ++ "}") else "";
@@ -865,208 +864,614 @@ const GROUP_RUNGS = [_]u32{ 1, 2, 3, 4, 6, 8, 12, 16 };
 /// four inputs are not live at once.
 const GROUP_STASH_ABOVE: u32 = 8;
 
-/// `body(size, mc)` for each rung up to bucket `g`; `mc` is the rung's member count as source text.
-fn groupLadder(comptime g: u32, comptime body: fn (comptime u32, comptime []const u8) []const u8) []const u8 {
-    @setEvalBranchQuota(1000000);
-    comptime var out: []const u8 = "if (m == 1u) {\n" ++ body(1, "1u") ++ "}";
-    inline for (GROUP_RUNGS[1..]) |r| {
-        if (r < g) out = out ++ std.fmt.comptimePrint(" else if (m <= {d}u) {{\n", .{r}) ++ body(r, std.fmt.comptimePrint("{d}u", .{r})) ++ "}";
+fn appendU32(out: *std.ArrayList(u8), a: std.mem.Allocator, n: u32) !void {
+    try out.print(a, "{d}", .{n});
+}
+
+fn appendUnrollO(out: *std.ArrayList(u8), a: std.mem.Allocator, body: []const u8) !void {
+    try out.appendSlice(a, "\n#pragma clang loop unroll(full)\nfor (uint o = 0u; o < OTPT_CAP; o++) {\n  if (o >= uint(OTPT)) break;\n");
+    try out.appendSlice(a, body);
+    try out.appendSlice(a, "}\n");
+}
+
+fn appendUnrollJ(out: *std.ArrayList(u8), a: std.mem.Allocator, m: u32, body: []const u8) !void {
+    try out.print(a, "\n#pragma clang loop unroll(full)\nfor (uint j = 0u; j < {d}u; j++) {s}\n", .{ m, body });
+}
+
+fn appendPxInit(out: *std.ArrayList(u8), a: std.mem.Allocator, is_pair: bool, m: u32, tk_expr: []const u8) !void {
+    try out.print(a, "const device half *px[{d}u];\n", .{m});
+    for (0..m) |j| {
+        if (is_pair) {
+            try out.print(a, "px[{d}u] = prep + ((size_t)members[{d}u] * 2u + (size_t)proj) * uint(IDIM) + {s} * TILE + (lane & 3u) * 4u;\n", .{ j, j, tk_expr });
+        } else {
+            try out.print(a, "px[{d}u] = middle + (size_t)members[{d}u] * uint(IDIM) + {s} * TILE + (lane & 3u) * 4u;\n", .{ j, j, tk_expr });
+        }
     }
-    return out ++ " else {\n" ++ body(g, "uint(GROUP)") ++ "}\n";
 }
 
-/// One funnel iteration (two k-tiles, `OTPT` output tiles) over `mc` members; `member_ptr`
-/// points at member j's inputs for this iteration's first k-tile.
-fn groupFunnelStep(comptime size: u32, comptime mc: []const u8, comptime member_ptr: []const u8) []const u8 {
-    const loads = "trellis_lane_bits<N> merged[2][OTPT_CAP];\n" ++
-        \\if constexpr (trellis_use_p2(N)) {
-        \\  uint2 p2raw[2][OTPT_CAP];
-        \\  #pragma clang loop unroll(full)
-        \\  for (uint u = 0u; u < 2u; u++) {
-        \\    #pragma clang loop unroll(full)
-        \\    for (uint o = 0u; o < OTPT_CAP; o++) {
-        \\      if (o >= uint(OTPT)) break;
-        \\      const device uint *words = wp + u * SGS * OT * PACKED_W + o * PACKED_W;
-        \\      p2raw[u][o] = trellis_p2_load<N>(words, lane);
-        \\    }
-        \\  }
-        \\  #pragma clang loop unroll(full)
-        \\  for (uint u = 0u; u < 2u; u++) {
-        \\    #pragma clang loop unroll(full)
-        \\    for (uint o = 0u; o < OTPT_CAP; o++) {
-        \\      if (o >= uint(OTPT)) break;
-        \\      merged[u][o] = trellis_p2_finish<N>(p2raw[u][o], lane);
-        \\    }
-        \\  }
-        \\} else {
-        \\  #pragma clang loop unroll(full)
-        \\  for (uint u = 0u; u < 2u; u++) {
-        \\    #pragma clang loop unroll(full)
-        \\    for (uint o = 0u; o < OTPT_CAP; o++) {
-        \\      if (o >= uint(OTPT)) break;
-        \\      const device uint *words = wp + u * SGS * OT * PACKED_W + o * PACKED_W;
-        \\      merged[u][o] = trellis_lane<N>(words, lane);
-        \\    }
-        \\  }
-        \\}
-        \\
-    ;
-    if (size > GROUP_STASH_ABOVE) return loads ++
-        \\float2 wq[2][OTPT_CAP][4];
-        \\#pragma clang loop unroll(full)
-        \\for (uint u = 0u; u < 2u; u++) {
-        \\  #pragma clang loop unroll(full)
-        \\  for (uint o = 0u; o < OTPT_CAP; o++) {
-        \\    if (o >= uint(OTPT)) break;
-        \\    #pragma clang loop unroll(full)
-        \\    for (uint p = 0u; p < 4u; p++) {
-        \\      wq[u][o][p] = trellis_decode2(uint2(trellis_lane_word(merged[u][o], sh[p * 2u]), trellis_lane_word(merged[u][o], sh[p * 2u + 1u])) & uint2(TRELLIS_WIN_MASK_N(N)));
-        \\    }
-        \\  }
-        \\}
-        \\
-    ++ "#pragma clang loop unroll(full)\nfor (uint j = 0u; j < " ++ mc ++ "; j++) {\n  #pragma clang loop unroll(full)\n  for (uint u = 0u; u < 2u; u++) {\n    const auto q = " ++ member_ptr ++ " + u * SGS * TILE;\n" ++
-        \\    half ins[4];
-        \\    ins[0] = q[prow];
-        \\    ins[1] = q[prow + 1u];
-        \\    ins[2] = q[prow + 8u];
-        \\    ins[3] = q[prow + 9u];
-        \\    #pragma clang loop unroll(full)
-        \\    for (uint o = 0u; o < OTPT_CAP; o++) {
-        \\      if (o >= uint(OTPT)) break;
-        \\      #pragma clang loop unroll(full)
-        \\      for (uint p = 0u; p < 4u; p++) {
-        \\        const uint ai = p & 2u;
-        \\        acc[j][o][ai] = fma(float(ins[(p * 2u) & 3u]), wq[u][o][p].x, acc[j][o][ai]);
-        \\        acc[j][o][ai + 1u] = fma(float(ins[(p * 2u + 1u) & 3u]), wq[u][o][p].y, acc[j][o][ai + 1u]);
-        \\      }
-        \\    }
-        \\  }
-        \\}
-        \\wp += 2u * SGS * OT * PACKED_W;
-        \\
-    ;
-    return loads ++
-        \\#pragma clang loop unroll(full)
-        \\for (uint u = 0u; u < 2u; u++) {
-        \\
-    ++ "  half4 ins[" ++ mc ++ "];\n  #pragma clang loop unroll(full)\n  for (uint j = 0u; j < " ++ mc ++ "; j++) {\n    const auto q = " ++ member_ptr ++ " + u * SGS * TILE;\n" ++
-        \\    ins[j][0] = q[prow];
-        \\    ins[j][1] = q[prow + 1u];
-        \\    ins[j][2] = q[prow + 8u];
-        \\    ins[j][3] = q[prow + 9u];
-        \\  }
-        \\  #pragma clang loop unroll(full)
-        \\  for (uint o = 0u; o < OTPT_CAP; o++) {
-        \\    if (o >= uint(OTPT)) break;
-        \\    #pragma clang loop unroll(full)
-        \\    for (uint p = 0u; p < 4u; p++) {
-        \\      const uint2 cw = uint2(trellis_lane_word(merged[u][o], sh[p * 2u]), trellis_lane_word(merged[u][o], sh[p * 2u + 1u])) & uint2(TRELLIS_WIN_MASK_N(N));
-        \\      const float2 w = trellis_decode2(cw);
-        \\      const uint ai = p & 2u;
-        \\
-    ++ "      #pragma clang loop unroll(full)\n      for (uint j = 0u; j < " ++ mc ++ "; j++) {\n" ++
-        \\        const float2 x = float2((p & 1u) == 0u ? ins[j].xy : ins[j].zw);
-        \\        const float2 sum = fma(x, w, float2(acc[j][o][ai], acc[j][o][ai + 1u]));
-        \\        acc[j][o][ai] = sum.x;
-        \\        acc[j][o][ai + 1u] = sum.y;
-        \\      }
-        \\    }
-        \\  }
-        \\}
-        \\wp += 2u * SGS * OT * PACKED_W;
-        \\
-    ;
+fn appendPartialWritePair(out: *std.ArrayList(u8), a: std.mem.Allocator, idx: []const u8, vx: []const u8, vy: []const u8) !void {
+    try out.print(
+        a,
+        "  float2 v = float2({s}, {s});\n  v += simd_shuffle_xor(v, 1u);\n  v += simd_shuffle_xor(v, 2u);\n" ++
+            "  if ((lane & 3u) == 0u) {{ partial[sg * PLANE + ({s}) * 16u + pcol] = v.x; partial[sg * PLANE + ({s}) * 16u + pcol + 8u] = v.y; }}\n",
+        .{ vx, vy, idx, idx },
+    );
 }
 
-/// The single-slot kernels' tile reduction for each of `mc` members, the first `m` stored. `y_at`
-/// indexes the output with `mj` (member slot), `o` and `e`, the store's index within its 16-wide tile row.
-fn groupEpilogue(comptime size: u32, comptime mc: []const u8, comptime y_at: []const u8, comptime cast: []const u8, comptime trailing_barrier: bool) []const u8 {
-    const mj_expr = if (size == 1)
+fn appendFastEpilogueSingle(out: *std.ArrayList(u8), a: std.mem.Allocator, decl_plane: bool, fixed4: bool, store: []const u8) !void {
+    if (decl_plane) try out.appendSlice(a, "constexpr uint PLANE = 16u * OTPT_CAP;\n");
+    var body: std.ArrayList(u8) = .empty;
+    defer body.deinit(a);
+    try appendPartialWritePair(&body, a, "o", "acc[o][0] + acc[o][1]", "acc[o][2] + acc[o][3]");
+    try appendUnrollO(out, a, body.items);
+    try out.appendSlice(a, "threadgroup_barrier(mem_flags::mem_threadgroup);\nif (sg == 0u && lane < 4u * uint(OTPT)) {\n  const uint o = lane >> 2u, q = lane & 3u;\n  const threadgroup float *p = partial + o * 16u + q * 4u;\n");
+    try out.appendSlice(a, if (fixed4) comptime sgSumFloat4(true) else comptime sgSumFloat4(false));
+    try out.print(a, "  {s}\n}}\n", .{store});
+}
+
+fn appendFastEpilogueMultiReduce(out: *std.ArrayList(u8), a: std.mem.Allocator, m: u32, store: []const u8) !void {
+    const mj: []const u8 = switch (m) {
+        2 => "(j == 0u) ? members[0] : members[1]",
+        3 => "(j == 0u) ? members[0] : (j == 1u) ? members[1] : members[2]",
+        4 => "(j == 0u) ? members[0] : (j == 1u) ? members[1] : (j == 2u) ? members[2] : members[3]",
+        else => unreachable,
+    };
+    try out.print(
+        a,
+        "threadgroup_barrier(mem_flags::mem_threadgroup);\nif (sg == 0u && lane < (4u * {d}u) * uint(OTPT)) {{\n" ++
+            "  const uint to = lane >> 2u, j = to / uint(OTPT), o = to % uint(OTPT), q = lane & 3u, mj = {s};\n" ++
+            "  const threadgroup float *p = partial + to * 16u + q * 4u;\n",
+        .{ m, mj },
+    );
+    try out.appendSlice(a, comptime sgSumFloat4(false));
+    try out.print(a, "  {s}\n}}\n", .{store});
+}
+
+fn appendP1MacStep(out: *std.ArrayList(u8), a: std.mem.Allocator, m: u32, block2: bool, pi: bool, raw_o: []const u8, xf_src: []const u8) !void {
+    if (m == 1) {
+        const mac = if (pi) "trellis_p1_pi_mac8<N>" else "trellis_p1_stream_mac8<N>";
+        try out.print(a, "{{\n  const float4 xf = float4({s});", .{xf_src});
+        var inner: std.ArrayList(u8) = .empty;
+        defer inner.deinit(a);
+        try inner.print(a, "  {s}(trellis_p1_decode4<N>({s}, lane), xf, lo[o], hi[o]);\n", .{ mac, raw_o });
+        try appendUnrollO(out, a, inner.items);
+        try out.appendSlice(a, "}\n");
+        return;
+    }
+    var body: std.ArrayList(u8) = .empty;
+    defer body.deinit(a);
+    try body.print(a, "  const uint4 c16 = trellis_p1_decode4<N>({s}, lane);\n", .{raw_o});
+    const quads = [_][5][]const u8{
+        .{ "x", "lo", "x", "y", "xy" },
+        .{ "y", "lo", "z", "w", "zw" },
+        .{ "z", "hi", "x", "y", "xy" },
+        .{ "w", "hi", "z", "w", "zw" },
+    };
+    for (quads) |q| {
+        var upd: std.ArrayList(u8) = .empty;
+        defer upd.deinit(a);
+        if (block2) {
+            try upd.print(a, "{s}[j][o] = fma(float(hx[j].{s}), w.y, fma(float(hx[j].{s}), w.x, {s}[j][o]));", .{ q[1], q[3], q[2], q[1] });
+        } else {
+            try upd.print(a, "{s}[j][o] = fma(float2(hx[j].{s}), w, {s}[j][o]);", .{ q[1], q[4], q[1] });
+        }
+        try body.print(a, "  {{ const float2 w = trellis_decode2(uint2(0u, c16.{s})); ", .{q[0]});
+        try appendUnrollJ(&body, a, m, upd.items);
+        try body.appendSlice(a, " }\n");
+    }
+    try appendUnrollO(out, a, body.items);
+}
+
+fn appendP1PreparedArm(out: *std.ArrayList(u8), a: std.mem.Allocator, is_pair: bool, m: u32, block2: bool, pi: bool, tk_base: []const u8, tk_end: []const u8) !void {
+    const ty = if (if (m == 1) pi else !block2) "float2" else "float";
+    if (m >= 3) {
+        const mac_w4 = if (block2)
+            "lo[j] = fma(xf.w, w[1].y, fma(xf.z, w[1].x, fma(xf.y, w[0].y, fma(xf.x, w[0].x, lo[j]))));\n" ++
+                "hi[j] = fma(xf.w, w[3].y, fma(xf.z, w[3].x, fma(xf.y, w[2].y, fma(xf.x, w[2].x, hi[j]))));"
+        else
+            "lo[j] = fma(xf.zw, w[1], fma(xf.xy, w[0], lo[j]));\nhi[j] = fma(xf.zw, w[3], fma(xf.xy, w[2], hi[j]));";
+        const vx = if (block2) "lo[j]" else "lo[j].x + lo[j].y";
+        const vy = if (block2) "hi[j]" else "hi[j].x + hi[j].y";
+        try out.appendSlice(a, "#pragma clang loop unroll(disable)\nfor (uint tile = 0u; tile < uint(OTPT); tile++) {\n  const device uint *wpt = wp + tile * PACKED_W;\n  ");
+        try appendPxInit(out, a, is_pair, m, if (is_pair) "(tk0 + sg)" else "sg");
+        try out.print(
+            a,
+            "  {s} lo[{d}u] = {{}}, hi[{d}u] = {{}};\n  #pragma clang loop unroll(disable)\n  for (uint tk = {s} + sg; tk < {s}; tk += SGS) {{\n" ++
+                "    float2 w[4];\n    trellis_p1_decode_w4<N>(trellis_p1_decode4<N>(trellis_p1_load<N>(wpt, lane), lane), w);\n    ",
+            .{ ty, m, m, tk_base, tk_end },
+        );
+        var mac_body: std.ArrayList(u8) = .empty;
+        defer mac_body.deinit(a);
+        try mac_body.print(a, "{{ const float4 xf = float4(*((const device half4 *)px[j])); {s} }}", .{mac_w4});
+        try appendUnrollJ(out, a, m, mac_body.items);
+        try out.print(a, "    if (tk + SGS < {s}) {{ wpt += SGS * kstep_w; ", .{tk_end});
+        try appendUnrollJ(out, a, m, "px[j] += SGS * TILE;");
+        try out.appendSlice(a, " }\n  }\n  ");
+        var pw_body: std.ArrayList(u8) = .empty;
+        defer pw_body.deinit(a);
+        try pw_body.appendSlice(a, "{\n");
+        try appendPartialWritePair(&pw_body, a, "j * uint(OTPT) + tile", vx, vy);
+        try pw_body.appendSlice(a, "}");
+        try appendUnrollJ(out, a, m, pw_body.items);
+        try out.appendSlice(a, "}\n");
+        return;
+    }
+    const w_step = if (block2) "u * kstep_w" else "u * SGS * kstep_w";
+    const x1_off = if (block2) "TILE" else "SGS * TILE";
+    if (m == 1) {
+        try out.print(a, "{s} lo[OTPT_CAP] = {{}}, hi[OTPT_CAP] = {{}};\n", .{ty});
+    } else {
+        try appendPxInit(out, a, is_pair, m, if (is_pair) "(tk0 + tk_off)" else "tk_off");
+        try out.print(a, "{s} lo[{d}u][OTPT_CAP] = {{}}, hi[{d}u][OTPT_CAP] = {{}};\n", .{ ty, m, m });
+    }
+    if (block2) {
+        try out.print(a, "uint tk = {s} + 2u * sg;\n#pragma clang loop unroll(disable)\nfor (; tk + 1u < {s}; tk += 2u * SGS) {{\n", .{ tk_base, tk_end });
+    } else {
+        try out.print(a, "uint tk = {s} + sg;\n#pragma clang loop unroll(disable)\nfor (; tk + SGS < {s}; tk += 2u * SGS) {{\n", .{ tk_base, tk_end });
+    }
+    try out.appendSlice(a, "  uint2 raw[2][OTPT_CAP];\n  #pragma clang loop unroll(full)\n  for (uint u = 0u; u < 2u; u++) {\n");
+    var load_body: std.ArrayList(u8) = .empty;
+    defer load_body.deinit(a);
+    try load_body.print(a, "    raw[u][o] = trellis_p1_load<N>(wp + {s} + o * PACKED_W, lane);\n", .{w_step});
+    try appendUnrollO(out, a, load_body.items);
+    try out.appendSlice(a, "  }\n");
+    if (m == 1) {
+        try out.print(a, "const half4 x0 = *((const device half4 *)pp), x1 = *((const device half4 *)(pp + {s}));\n", .{x1_off});
+        try appendP1MacStep(out, a, 1, block2, pi, "raw[0][o]", "x0");
+        try appendP1MacStep(out, a, 1, block2, pi, "raw[1][o]", "x1");
+    } else {
+        try out.print(a, "#pragma clang loop unroll(full)\nfor (uint u = 0u; u < 2u; u++) {{\n  half4 hx[{d}u];\n", .{m});
+        var hx_body: std.ArrayList(u8) = .empty;
+        defer hx_body.deinit(a);
+        try hx_body.print(a, "hx[j] = *((const device half4 *)(px[j] + u * {s}));", .{x1_off});
+        try appendUnrollJ(out, a, m, hx_body.items);
+        try appendP1MacStep(out, a, m, block2, pi, "raw[u][o]", "");
+        try out.appendSlice(a, "}\n");
+    }
+    try out.print(a, "  if (tk + 2u * SGS < {s}) {{ ", .{tk_end});
+    if (m == 1) {
+        try out.appendSlice(a, "wp += 2u * SGS * kstep_w; pp += 2u * SGS * TILE;");
+    } else {
+        try out.appendSlice(a, "wp += 2u * SGS * kstep_w; ");
+        try appendUnrollJ(out, a, m, "px[j] += 2u * SGS * TILE;");
+    }
+    try out.print(a, " }}\n}}\nif (tk < {s}) {{\n  uint2 raw0[OTPT_CAP];\n", .{tk_end});
+    try appendUnrollO(out, a, "  raw0[o] = trellis_p1_load<N>(wp + o * PACKED_W, lane);\n");
+    if (m == 1) {
+        try appendP1MacStep(out, a, 1, block2, pi, "raw0[o]", "*((const device half4 *)pp)");
+    } else {
+        try out.print(a, "  half4 hx[{d}u];\n", .{m});
+        try appendUnrollJ(out, a, m, "hx[j] = *((const device half4 *)px[j]);");
+        try appendP1MacStep(out, a, m, block2, pi, "raw0[o]", "");
+    }
+    try out.appendSlice(a, "}\n");
+    if (m == 1) {
+        try appendUnrollO(out, a, if (pi)
+            "  acc[o][0] = lo[o].x; acc[o][1] = lo[o].y; acc[o][2] = hi[o].x; acc[o][3] = hi[o].y;\n"
+        else
+            "  acc[o][0] = lo[o]; acc[o][1] = 0.0f; acc[o][2] = hi[o]; acc[o][3] = 0.0f;\n");
+    } else {
+        var fin_o: std.ArrayList(u8) = .empty;
+        defer fin_o.deinit(a);
+        try appendPartialWritePair(&fin_o, a, "j * uint(OTPT) + o", if (block2) "lo[j][o]" else "lo[j][o].x + lo[j][o].y", if (block2) "hi[j][o]" else "hi[j][o].x + hi[j][o].y");
+        var fin_j: std.ArrayList(u8) = .empty;
+        defer fin_j.deinit(a);
+        try fin_j.appendSlice(a, "{\n");
+        try appendUnrollO(&fin_j, a, fin_o.items);
+        try fin_j.appendSlice(a, "}");
+        try appendUnrollJ(out, a, m, fin_j.items);
+    }
+}
+
+fn appendLegacyMacTile(out: *std.ArrayList(u8), a: std.mem.Allocator, m: u32, m_expr: []const u8, acc_ref: []const u8) !void {
+    try out.print(
+        a,
+        "#pragma clang loop unroll(full)\nfor (uint p = 0u; p < 4u; p++) {{\n" ++
+            "  const uint2 cw = uint2(trellis_lane_word({s}, sh[p * 2u]), trellis_lane_word({s}, sh[p * 2u + 1u])) & uint2(TRELLIS_WIN_MASK_N(N));\n" ++
+            "  const float2 w = trellis_decode2(cw); const uint ai = p & 2u;\n",
+        .{ m_expr, m_expr },
+    );
+    if (m == 1) {
+        try out.print(
+            a,
+            "const float2 x = (p & 1u) == 0u ? ins.xy : ins.zw;\nconst float2 sum = fma(x, w, float2({s}[ai], {s}[ai + 1u]));\n{s}[ai] = sum.x; {s}[ai + 1u] = sum.y;\n",
+            .{ acc_ref, acc_ref, acc_ref, acc_ref },
+        );
+    } else {
+        var jb: std.ArrayList(u8) = .empty;
+        defer jb.deinit(a);
+        try jb.print(
+            a,
+            "{{ const float2 x = float2((p & 1u) == 0u ? ins[j].xy : ins[j].zw); const float2 sum = fma(x, w, float2({s}[ai], {s}[ai + 1u])); {s}[ai] = sum.x; {s}[ai + 1u] = sum.y; }}",
+            .{ acc_ref, acc_ref, acc_ref, acc_ref },
+        );
+        try appendUnrollJ(out, a, m, jb.items);
+    }
+    try out.appendSlice(a, "}\n");
+}
+
+fn appendLegacyPreparedArm(out: *std.ArrayList(u8), a: std.mem.Allocator, is_pair: bool, m: u32, tk_base: []const u8, tk_end: []const u8) !void {
+    if (m >= 3) {
+        try out.appendSlice(a, "#pragma clang loop unroll(disable)\nfor (uint tile = 0u; tile < uint(OTPT); tile++) {\n  const device uint *wpt = wp + tile * PACKED_W;\n  ");
+        try appendPxInit(out, a, is_pair, m, if (is_pair) "(tk0 + sg)" else "sg");
+        try out.print(
+            a,
+            "  float acc[{d}u][4] = {{}};\n  for (uint tk = {s} + sg; tk < {s}; tk += SGS) {{\n    const trellis_lane_bits<N> merged0 = trellis_lane<N>(wpt, lane);\n    half4 ins[{d}u];\n    ",
+            .{ m, tk_base, tk_end, m },
+        );
+        try appendUnrollJ(out, a, m, "ins[j] = *((const device half4 *)px[j]);");
+        try out.appendSlice(a, "    ");
+        try appendLegacyMacTile(out, a, m, "merged0", "acc[j]");
+        try out.print(a, "    if (tk + SGS < {s}) {{ wpt += SGS * kstep_w; ", .{tk_end});
+        try appendUnrollJ(out, a, m, "px[j] += SGS * TILE;");
+        try out.appendSlice(a, " }\n  }\n  ");
+        var pw: std.ArrayList(u8) = .empty;
+        defer pw.deinit(a);
+        try pw.appendSlice(a, "{\n");
+        try appendPartialWritePair(&pw, a, "j * uint(OTPT) + tile", "acc[j][0] + acc[j][1]", "acc[j][2] + acc[j][3]");
+        try pw.appendSlice(a, "}");
+        try appendUnrollJ(out, a, m, pw.items);
+        try out.appendSlice(a, "}\n");
+        return;
+    }
+    if (m > 1) {
+        try appendPxInit(out, a, is_pair, m, if (is_pair) "(tk0 + tk_off)" else "tk_off");
+        try out.print(a, "float acc[{d}u][OTPT_CAP][4] = {{}};\n", .{m});
+    } else {
+        try out.appendSlice(a, "constexpr uint sh[8] = {trellis_lane_sh(N, 0u), trellis_lane_sh(N, 1u), trellis_lane_sh(N, 2u), trellis_lane_sh(N, 3u), trellis_lane_sh(N, 4u), trellis_lane_sh(N, 5u), trellis_lane_sh(N, 6u), trellis_lane_sh(N, 7u)};\n");
+    }
+    const acc_ref = if (m > 1) "acc[j][o]" else "acc[o]";
+    try out.print(
+        a,
+        "const size_t u_step_w = (SGS > 4u) ? kstep_w : (SGS * kstep_w);\nconst uint u_step_x = (SGS > 4u) ? TILE : (SGS * TILE);\nconst uint tk_need = (SGS > 4u) ? 1u : SGS;\n" ++
+            "uint tk = {s} + tk_off;\nfor (; tk + tk_need < {s}; tk += 2u * SGS) {{\n  trellis_lane_bits<N> merged[2][OTPT_CAP];\n" ++
+            "  #pragma clang loop unroll(full)\n  for (uint u = 0u; u < 2u; u++) {{\n",
+        .{ tk_base, tk_end },
+    );
+    try appendUnrollO(out, a, "    merged[u][o] = trellis_lane<N>(wp + u * u_step_w + o * PACKED_W, lane);\n");
+    try out.appendSlice(a, "  }\n  #pragma clang loop unroll(full)\n  for (uint u = 0u; u < 2u; u++) {\n");
+    if (m > 1) {
+        try out.print(a, "half4 ins[{d}u];\n", .{m});
+        try appendUnrollJ(out, a, m, "ins[j] = *((const device half4 *)(px[j] + u * u_step_x));");
+    } else {
+        try out.appendSlice(a, "const float4 ins = float4(*((const device half4 *)(pp + u * u_step_x)));\n");
+    }
+    var mac_u: std.ArrayList(u8) = .empty;
+    defer mac_u.deinit(a);
+    try appendLegacyMacTile(&mac_u, a, m, "merged[u][o]", acc_ref);
+    try appendUnrollO(out, a, mac_u.items);
+    try out.print(a, "  }}\n  if (tk + 2u * SGS < {s}) {{ ", .{tk_end});
+    if (m > 1) {
+        try out.appendSlice(a, "wp += 2u * SGS * kstep_w; ");
+        try appendUnrollJ(out, a, m, "px[j] += 2u * SGS * TILE;");
+    } else {
+        try out.appendSlice(a, "wp += 2u * SGS * kstep_w; pp += 2u * SGS * TILE;");
+    }
+    try out.print(a, " }}\n}}\nif (tk < {s}) {{\n  trellis_lane_bits<N> merged0[OTPT_CAP];\n", .{tk_end});
+    try appendUnrollO(out, a, "  merged0[o] = trellis_lane<N>(wp + o * PACKED_W, lane);\n");
+    if (m > 1) {
+        try out.print(a, "half4 ins[{d}u];\n", .{m});
+        try appendUnrollJ(out, a, m, "ins[j] = *((const device half4 *)px[j]);");
+    } else {
+        try out.appendSlice(a, "const float4 ins = float4(*((const device half4 *)pp));\n");
+    }
+    var mac_0: std.ArrayList(u8) = .empty;
+    defer mac_0.deinit(a);
+    try appendLegacyMacTile(&mac_0, a, m, "merged0[o]", acc_ref);
+    try appendUnrollO(out, a, mac_0.items);
+    try out.appendSlice(a, "}\n");
+    if (m > 1) {
+        var fin_o: std.ArrayList(u8) = .empty;
+        defer fin_o.deinit(a);
+        try appendPartialWritePair(&fin_o, a, "j * uint(OTPT) + o", "acc[j][o][0] + acc[j][o][1]", "acc[j][o][2] + acc[j][o][3]");
+        var fin_j: std.ArrayList(u8) = .empty;
+        defer fin_j.deinit(a);
+        try fin_j.appendSlice(a, "{\n");
+        try appendUnrollO(&fin_j, a, fin_o.items);
+        try fin_j.appendSlice(a, "}");
+        try appendUnrollJ(out, a, m, fin_j.items);
+    }
+}
+
+fn appendPreparedFunnelSingle(out: *std.ArrayList(u8), a: std.mem.Allocator, tk_base: []const u8, tk_end: []const u8) !void {
+    try out.appendSlice(a, "if constexpr (trellis_use_p1_4grp(N)) {\n  if (SGS > 4u) {\n    if (N == 32u) {\n");
+    try appendP1PreparedArm(out, a, false, 1, true, true, tk_base, tk_end);
+    try out.appendSlice(a, "    } else {\n");
+    try appendP1PreparedArm(out, a, false, 1, true, false, tk_base, tk_end);
+    try out.appendSlice(a, "    }\n  } else {\n");
+    try appendP1PreparedArm(out, a, false, 1, false, true, tk_base, tk_end);
+    try out.appendSlice(a, "  }\n} else {\n");
+    try appendLegacyPreparedArm(out, a, false, 1, tk_base, tk_end);
+    try out.appendSlice(a, "}\n");
+}
+
+fn appendPreparedFunnelMulti(out: *std.ArrayList(u8), a: std.mem.Allocator, is_pair: bool, m: u32, tk_base: []const u8, tk_end: []const u8) !void {
+    try out.appendSlice(a, "if constexpr (trellis_use_p1_4grp(N)) {\n  if (SGS > 4u) {\n");
+    try appendP1PreparedArm(out, a, is_pair, m, true, false, tk_base, tk_end);
+    try out.appendSlice(a, "  } else {\n");
+    try appendP1PreparedArm(out, a, is_pair, m, false, true, tk_base, tk_end);
+    try out.appendSlice(a, "  }\n} else {\n");
+    try appendLegacyPreparedArm(out, a, is_pair, m, tk_base, tk_end);
+    try out.appendSlice(a, "}\n");
+}
+
+fn appendGroupLadder(
+    out: *std.ArrayList(u8),
+    a: std.mem.Allocator,
+    g: u32,
+    ctx: anytype,
+    comptime body_fn: fn (@TypeOf(ctx), *std.ArrayList(u8), std.mem.Allocator, u32, []const u8) anyerror!void,
+) !void {
+    try out.appendSlice(a, "if (m == 1u) {\n");
+    try body_fn(ctx, out, a, 1, "1u");
+    try out.appendSlice(a, "}");
+    for (GROUP_RUNGS[1..]) |r| {
+        if (r < g) {
+            var rbuf: [16]u8 = undefined;
+            const mc = std.fmt.bufPrint(&rbuf, "{d}u", .{r}) catch unreachable;
+            try out.print(a, " else if (m <= {d}u) {{\n", .{r});
+            try body_fn(ctx, out, a, r, mc);
+            try out.appendSlice(a, "}");
+        }
+    }
+    try out.appendSlice(a, " else {\n");
+    try body_fn(ctx, out, a, g, "uint(GROUP)");
+    try out.appendSlice(a, "}\n");
+}
+
+fn appendGroupFunnelStep(
+    out: *std.ArrayList(u8),
+    a: std.mem.Allocator,
+    size: u32,
+    mc: []const u8,
+    member_ptr: []const u8,
+    lane_quad: bool,
+    single_tile: bool,
+    bound_limit: ?[]const u8,
+    otpt_cap: []const u8,
+    w_tile_off: []const u8,
+) !void {
+    const u_dim = if (single_tile) "1" else "2";
+    const u_lim = if (single_tile) "1u" else "2u";
+    const step_sgs = if (single_tile) "SGS" else "2u * SGS";
+    try out.print(
+        a,
+        "trellis_lane_bits<N> merged[{s}][{s}];\n" ++
+            "if constexpr (trellis_use_p2(N)) {{\n" ++
+            "  uint2 p2raw[2][{s}];\n" ++
+            "  #pragma clang loop unroll(full)\n" ++
+            "  for (uint u = 0u; u < {s}; u++) {{\n" ++
+            "    #pragma clang loop unroll(full)\n" ++
+            "    for (uint o = 0u; o < {s}; o++) {{\n" ++
+            "      if (o >= uint(OTPT)) break;\n" ++
+            "      const device uint *words = wp + u * SGS * OT * PACKED_W{s};\n" ++
+            "      p2raw[u][o] = trellis_p2_load<N>(words, lane);\n" ++
+            "    }}\n" ++
+            "  }}\n" ++
+            "  #pragma clang loop unroll(full)\n" ++
+            "  for (uint u = 0u; u < {s}; u++) {{\n" ++
+            "    #pragma clang loop unroll(full)\n" ++
+            "    for (uint o = 0u; o < {s}; o++) {{\n" ++
+            "      if (o >= uint(OTPT)) break;\n" ++
+            "      merged[u][o] = trellis_p2_finish<N>(p2raw[u][o], lane);\n" ++
+            "    }}\n" ++
+            "  }}\n" ++
+            "}} else {{\n" ++
+            "  #pragma clang loop unroll(full)\n" ++
+            "  for (uint u = 0u; u < {s}; u++) {{\n" ++
+            "    #pragma clang loop unroll(full)\n" ++
+            "    for (uint o = 0u; o < {s}; o++) {{\n" ++
+            "      if (o >= uint(OTPT)) break;\n" ++
+            "      const device uint *words = wp + u * SGS * OT * PACKED_W{s};\n" ++
+            "      merged[u][o] = trellis_lane<N>(words, lane);\n" ++
+            "    }}\n" ++
+            "  }}\n" ++
+            "}}\n",
+        .{ u_dim, otpt_cap, otpt_cap, u_lim, otpt_cap, w_tile_off, u_lim, otpt_cap, u_lim, otpt_cap, w_tile_off },
+    );
+    if (size > GROUP_STASH_ABOVE) {
+        const ins_load = if (lane_quad)
+            "    half ins[4];\n" ++
+                "    const half4 in4 = *((const device half4 *)(q + (lane & 3u) * 4u));\n" ++
+                "    ins[0] = in4.x;\n" ++
+                "    ins[1] = in4.y;\n" ++
+                "    ins[2] = in4.z;\n" ++
+                "    ins[3] = in4.w;\n"
+        else
+            "    half ins[4];\n" ++
+                "    ins[0] = q[prow];\n" ++
+                "    ins[1] = q[prow + 1u];\n" ++
+                "    ins[2] = q[prow + 8u];\n" ++
+                "    ins[3] = q[prow + 9u];\n";
+        try out.print(
+            a,
+            "float2 wq[{s}][{s}][4];\n" ++
+                "#pragma clang loop unroll(full)\n" ++
+                "for (uint u = 0u; u < {s}; u++) {{\n" ++
+                "  #pragma clang loop unroll(full)\n" ++
+                "  for (uint o = 0u; o < {s}; o++) {{\n" ++
+                "    if (o >= uint(OTPT)) break;\n" ++
+                "    #pragma clang loop unroll(full)\n" ++
+                "    for (uint p = 0u; p < 4u; p++) {{\n" ++
+                "      wq[u][o][p] = trellis_decode2(uint2(trellis_lane_word(merged[u][o], sh[p * 2u]), trellis_lane_word(merged[u][o], sh[p * 2u + 1u])) & uint2(TRELLIS_WIN_MASK_N(N)));\n" ++
+                "    }}\n" ++
+                "  }}\n" ++
+                "}}\n" ++
+                "#pragma clang loop unroll(full)\nfor (uint j = 0u; j < {s}; j++) {{\n  #pragma clang loop unroll(full)\n  for (uint u = 0u; u < {s}; u++) {{\n    const auto q = {s} + u * SGS * TILE;\n{s}" ++
+                "    #pragma clang loop unroll(full)\n" ++
+                "    for (uint o = 0u; o < {s}; o++) {{\n" ++
+                "      if (o >= uint(OTPT)) break;\n" ++
+                "      #pragma clang loop unroll(full)\n" ++
+                "      for (uint p = 0u; p < 4u; p++) {{\n" ++
+                "        const uint ai = p & 2u;\n" ++
+                "        acc[j][o][ai] = fma(float(ins[(p * 2u) & 3u]), wq[u][o][p].x, acc[j][o][ai]);\n" ++
+                "        acc[j][o][ai + 1u] = fma(float(ins[(p * 2u + 1u) & 3u]), wq[u][o][p].y, acc[j][o][ai + 1u]);\n" ++
+                "      }}\n" ++
+                "    }}\n" ++
+                "  }}\n" ++
+                "}}\n",
+            .{ u_dim, otpt_cap, u_lim, otpt_cap, mc, u_lim, member_ptr, ins_load, otpt_cap },
+        );
+    } else {
+        const ins_j_load = if (lane_quad)
+            "    const half4 in4 = *((const device half4 *)(q + (lane & 3u) * 4u));\n" ++
+                "    ins[j][0] = in4.x;\n" ++
+                "    ins[j][1] = in4.y;\n" ++
+                "    ins[j][2] = in4.z;\n" ++
+                "    ins[j][3] = in4.w;\n"
+        else
+            "    ins[j][0] = q[prow];\n" ++
+                "    ins[j][1] = q[prow + 1u];\n" ++
+                "    ins[j][2] = q[prow + 8u];\n" ++
+                "    ins[j][3] = q[prow + 9u];\n";
+        try out.print(
+            a,
+            "#pragma clang loop unroll(full)\n" ++
+                "for (uint u = 0u; u < {s}; u++) {{\n" ++
+                "  half4 ins[{s}];\n  #pragma clang loop unroll(full)\n  for (uint j = 0u; j < {s}; j++) {{\n    const auto q = {s} + u * SGS * TILE;\n{s}" ++
+                "  }}\n" ++
+                "  #pragma clang loop unroll(full)\n" ++
+                "  for (uint o = 0u; o < {s}; o++) {{\n" ++
+                "    if (o >= uint(OTPT)) break;\n" ++
+                "    #pragma clang loop unroll(full)\n" ++
+                "    for (uint p = 0u; p < 4u; p++) {{\n" ++
+                "      const uint2 cw = uint2(trellis_lane_word(merged[u][o], sh[p * 2u]), trellis_lane_word(merged[u][o], sh[p * 2u + 1u])) & uint2(TRELLIS_WIN_MASK_N(N));\n" ++
+                "      const float2 w = trellis_decode2(cw);\n" ++
+                "      const uint ai = p & 2u;\n" ++
+                "      #pragma clang loop unroll(full)\n      for (uint j = 0u; j < {s}; j++) {{\n" ++
+                "        const float2 x = float2((p & 1u) == 0u ? ins[j].xy : ins[j].zw);\n" ++
+                "        const float2 sum = fma(x, w, float2(acc[j][o][ai], acc[j][o][ai + 1u]));\n" ++
+                "        acc[j][o][ai] = sum.x;\n" ++
+                "        acc[j][o][ai + 1u] = sum.y;\n" ++
+                "      }}\n" ++
+                "    }}\n" ++
+                "  }}\n" ++
+                "}}\n",
+            .{ u_lim, mc, mc, member_ptr, ins_j_load, otpt_cap, mc },
+        );
+    }
+    if (bound_limit) |lim| {
+        try out.print(a, "if (tk + {s} >= {s}) break; wp += {s} * OT * PACKED_W;\n", .{ step_sgs, lim, step_sgs });
+    } else {
+        try out.print(a, "wp += {s} * OT * PACKED_W;\n", .{step_sgs});
+    }
+}
+
+fn appendGroupEpiloguePartial(out: *std.ArrayList(u8), a: std.mem.Allocator, mc: []const u8, two_tile: bool) !void {
+    if (two_tile) {
+        try out.print(
+            a,
+            "#pragma clang loop unroll(full)\nfor (uint j = 0u; j < {s}; j++) {{\n" ++
+                "  {{\n    const uint o = tile;\n" ++
+                "    float clo = acc[j][0][0] + acc[j][0][1];\n" ++
+                "    float chi = acc[j][0][2] + acc[j][0][3];\n" ++
+                "    clo += simd_shuffle_xor(clo, 1u);\n" ++
+                "    chi += simd_shuffle_xor(chi, 1u);\n" ++
+                "    clo += simd_shuffle_xor(clo, 2u);\n" ++
+                "    chi += simd_shuffle_xor(chi, 2u);\n" ++
+                "    if ((lane & 3u) == 0u) {{\n" ++
+                "      partial[((j * uint(OTPT) + o) * SGS + sg) * 16u + pcol] = clo;\n" ++
+                "      partial[((j * uint(OTPT) + o) * SGS + sg) * 16u + pcol + 8u] = chi;\n" ++
+                "    }}\n" ++
+                "  }}\n" ++
+                "}}\n",
+            .{mc},
+        );
+        return;
+    }
+    try out.print(
+        a,
+        "#pragma clang loop unroll(full)\nfor (uint j = 0u; j < {s}; j++) {{\n" ++
+            "  #pragma clang loop unroll(full)\n" ++
+            "  for (uint o = 0u; o < OTPT_CAP; o++) {{\n" ++
+            "    if (o >= uint(OTPT)) break;\n" ++
+            "    float clo = acc[j][o][0] + acc[j][o][1];\n" ++
+            "    float chi = acc[j][o][2] + acc[j][o][3];\n" ++
+            "    clo += simd_shuffle_xor(clo, 1u);\n" ++
+            "    chi += simd_shuffle_xor(chi, 1u);\n" ++
+            "    clo += simd_shuffle_xor(clo, 2u);\n" ++
+            "    chi += simd_shuffle_xor(chi, 2u);\n" ++
+            "    if ((lane & 3u) == 0u) {{\n" ++
+            "      partial[((j * uint(OTPT) + o) * SGS + sg) * 16u + pcol] = clo;\n" ++
+            "      partial[((j * uint(OTPT) + o) * SGS + sg) * 16u + pcol + 8u] = chi;\n" ++
+            "    }}\n" ++
+            "  }}\n" ++
+            "}}\n",
+        .{mc},
+    );
+}
+
+fn appendGroupEpilogueReduce(out: *std.ArrayList(u8), a: std.mem.Allocator, size: u32, y_at: []const u8, cast: []const u8, trailing_barrier: bool) !void {
+    const mj_expr: []const u8 = if (size == 1)
         "members[0]"
     else if (size == 2)
         "(j == 0u ? members[0] : members[1])"
     else
         "members[j]";
-    return "#pragma clang loop unroll(full)\nfor (uint j = 0u; j < " ++ mc ++ "; j++) {\n" ++
-        \\  #pragma clang loop unroll(full)
-        \\  for (uint o = 0u; o < OTPT_CAP; o++) {
-        \\    if (o >= uint(OTPT)) break;
-        \\    float clo = acc[j][o][0] + acc[j][o][1];
-        \\    float chi = acc[j][o][2] + acc[j][o][3];
-        \\    clo += simd_shuffle_xor(clo, 1u);
-        \\    chi += simd_shuffle_xor(chi, 1u);
-        \\    clo += simd_shuffle_xor(clo, 2u);
-        \\    chi += simd_shuffle_xor(chi, 2u);
-        \\    if ((lane & 3u) == 0u) {
-        \\      partial[((j * uint(OTPT) + o) * SGS + sg) * 16u + pcol] = clo;
-        \\      partial[((j * uint(OTPT) + o) * SGS + sg) * 16u + pcol + 8u] = chi;
-        \\    }
-        \\  }
-        \\}
-        \\threadgroup_barrier(mem_flags::mem_threadgroup);
-        \\for (uint t = lid; t < 16u * uint(OTPT) * m; t += 128u) {
-        \\  const uint j = t / (16u * uint(OTPT));
-        \\  const uint o = (t >> 4u) % uint(OTPT);
-        \\  const uint e = t & 15u;
-        \\  const uint mj = 
-    ++ mj_expr ++ ";\n" ++
-        \\  float sum = 0.0f;
-        \\  #pragma clang loop unroll(full)
-        \\  for (uint g = 0u; g < SGS; g++) {
-        \\    sum += partial[((j * uint(OTPT) + o) * SGS + g) * 16u + e];
-        \\  }
-        \\
-    ++ "  " ++ y_at ++ " = " ++ cast ++ "(trellis_out(sum));\n" ++
-        \\}
-        \\
-    ++ (if (trailing_barrier) "threadgroup_barrier(mem_flags::mem_threadgroup);\n" else "");
+    try out.print(
+        a,
+        "threadgroup_barrier(mem_flags::mem_threadgroup);\n" ++
+            "for (uint t = lid; t < 16u * uint(OTPT) * m; t += 128u) {{\n" ++
+            "  const uint j = t / (16u * uint(OTPT));\n" ++
+            "  const uint o = (t >> 4u) % uint(OTPT);\n" ++
+            "  const uint e = t & 15u;\n" ++
+            "  const uint mj = {s};\n" ++
+            "  float sum = 0.0f;\n" ++
+            "  #pragma clang loop unroll(full)\n" ++
+            "  for (uint g = 0u; g < SGS; g++) {{\n" ++
+            "    sum += partial[((j * uint(OTPT) + o) * SGS + g) * 16u + e];\n" ++
+            "  }}\n" ++
+            "  {s} = {s}(trellis_out(sum));\n" ++
+            "}}\n",
+        .{ mj_expr, y_at, cast },
+    );
+    if (trailing_barrier) try out.appendSlice(a, "threadgroup_barrier(mem_flags::mem_threadgroup);\n");
 }
 
-fn pairFunnelRung(comptime size: u32, comptime mc: []const u8) []const u8 {
-    return "for (uint tk = c0 + sg; tk < c1; tk += 2u * SGS) {\n" ++ groupFunnelStep(size, mc, "(pp + j * CHUNK)") ++
-        \\  pp += 2u * SGS * TILE;
-        \\}
-        \\
-    ;
+fn appendPairFunnelRung(_: void, out: *std.ArrayList(u8), a: std.mem.Allocator, size: u32, mc: []const u8) !void {
+    try out.appendSlice(a, "for (uint tk = c0 + sg; tk < c1; tk += 2u * SGS) {\n");
+    try appendGroupFunnelStep(out, a, size, mc, "(pp + j * CHUNK)", false, false, null, "OTPT_CAP", " + o * PACKED_W");
+    try out.appendSlice(a, "  pp += 2u * SGS * TILE;\n}\n");
 }
 
-fn pairEpilogueRung(comptime size: u32, comptime mc: []const u8) []const u8 {
-    return groupEpilogue(size, mc, "y[(size_t)(mj * uint(NSPLIT) + split) * (size_t)(ODIM) + (ot + o) * TILE + e]", "", true);
+fn appendPairEpilogueRung(_: void, out: *std.ArrayList(u8), a: std.mem.Allocator, size: u32, mc: []const u8) !void {
+    try appendGroupEpiloguePartial(out, a, mc, false);
+    try appendGroupEpilogueReduce(out, a, size, "y[(size_t)(mj * uint(NSPLIT) + split) * (size_t)(ODIM) + (ot + o) * TILE + e]", "", true);
 }
 
 /// `PAIR_GEMV_SOURCE`'s lane-funnel arm, grouped to `g` members. Members' prepared inputs are staged one
 /// projection and one k chunk at a time, so threadgroup memory stays the single-slot 8 KiB.
-pub fn pairGroupedSource(comptime g: u32) [:0]const u8 {
-    @setEvalBranchQuota(1000000);
-    return
-    \\constexpr uint TILE = 16u;
-    \\constexpr uint N = uint(NHW);
-    \\constexpr uint PACKED_W = N / 2u;
-    \\constexpr uint IT = uint(IDIM) / TILE;
-    \\constexpr uint OT = uint(ODIM) / TILE;
-    \\constexpr uint SGS = 4u;
-    \\constexpr uint KSPAN = uint(IDIM) / uint(NSPLIT);
-    \\constexpr uint CHUNK_FIT = (4096u / uint(GROUP)) / 128u * 128u;
-    \\constexpr uint CHUNK = CHUNK_FIT < KSPAN ? CHUNK_FIT : KSPAN;
-    \\#ifdef SUSHI_METALLIB
-    \\constexpr uint OTPT_CAP = (uint(GROUP) <= 2u) ? 2u : 1u;
-    \\#else
-    \\constexpr uint OTPT_CAP = uint(OTPT);
-    \\#endif
-    \\threadgroup float partial[4 * 16 * OTPT_CAP * uint(GROUP)];
-    \\threadgroup half prepared[uint(GROUP) * CHUNK];
-    \\const uint ot = uint(threadgroup_position_in_grid.x) * uint(OTPT);
-    \\const uint first = uint(threadgroup_position_in_grid.y);
-    \\const uint split = uint(threadgroup_position_in_grid.z);
-    \\const uint sg = uint(simdgroup_index_in_threadgroup);
-    \\const uint lane = uint(thread_index_in_simdgroup);
-    \\const uint lid = uint(thread_index_in_threadgroup);
-    \\const uint tiles_per_split = (IT + uint(NSPLIT) - 1u) / uint(NSPLIT);
-    \\const uint tk0 = split * tiles_per_split;
-    \\const uint tk1 = min(tk0 + tiles_per_split, IT);
-    \\const float psc = 0.08838834764831845f;
-    \\
+pub fn pairGroupedSourceAlloc(alloc: std.mem.Allocator, g: u32) ![:0]u8 {
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(alloc);
+    try out.appendSlice(alloc,
+        \\constexpr uint TILE = 16u;
+        \\constexpr uint N = uint(NHW);
+        \\constexpr uint PACKED_W = N / 2u;
+        \\constexpr uint IT = uint(IDIM) / TILE;
+        \\constexpr uint OT = uint(ODIM) / TILE;
+        \\constexpr uint SGS = 4u;
+        \\constexpr uint KSPAN = uint(IDIM) / uint(NSPLIT);
+        \\constexpr uint CHUNK_FIT = (4096u / uint(GROUP)) / 128u * 128u;
+        \\constexpr uint CHUNK = CHUNK_FIT < KSPAN ? CHUNK_FIT : KSPAN;
+        \\#ifdef SUSHI_METALLIB
+        \\constexpr uint OTPT_CAP = (uint(GROUP) <= 2u) ? 2u : 1u;
+        \\#else
+        \\constexpr uint OTPT_CAP = uint(OTPT);
+        \\#endif
+        \\threadgroup float partial[4 * 16 * OTPT_CAP * uint(GROUP)];
+        \\threadgroup half prepared[uint(GROUP) * CHUNK];
+        \\const uint ot = uint(threadgroup_position_in_grid.x) * uint(OTPT);
+        \\const uint first = uint(threadgroup_position_in_grid.y);
+        \\const uint split = uint(threadgroup_position_in_grid.z);
+        \\const uint sg = uint(simdgroup_index_in_threadgroup);
+        \\const uint lane = uint(thread_index_in_simdgroup);
+        \\const uint lid = uint(thread_index_in_threadgroup);
+        \\const uint tiles_per_split = (IT + uint(NSPLIT) - 1u) / uint(NSPLIT);
+        \\const uint tk0 = split * tiles_per_split;
+        \\const uint tk1 = min(tk0 + tiles_per_split, IT);
+        \\const float psc = 0.08838834764831845f;
+        \\
     ++ GROUP_MEMBERS_SOURCE ++
         \\for (uint proj = 0u; proj < 2u; proj++) {
         \\  const device half *suh = (proj == 0u) ? suhg : suhu;
@@ -1114,49 +1519,37 @@ pub fn pairGroupedSource(comptime g: u32) [:0]const u8 {
         \\    threadgroup_barrier(mem_flags::mem_threadgroup);
         \\    const threadgroup half *pp = prepared + sg * TILE;
         \\
-    ++ groupLadder(g, pairFunnelRung) ++
-        \\  }
-        \\
-    ++ groupLadder(g, pairEpilogueRung) ++
-        \\}
-        \\
-    ;
+    );
+    try appendGroupLadder(&out, alloc, g, {}, appendPairFunnelRung);
+    try out.appendSlice(alloc, "  }\n");
+    try appendGroupLadder(&out, alloc, g, {}, appendPairEpilogueRung);
+    try out.appendSlice(alloc, "}\n");
+    return out.toOwnedSliceSentinel(alloc, 0);
 }
 
-/// Consume one K tile before loading the next (non-SNAX grouped kernels).
-fn preparedStep(comptime size: u32, comptime mc: []const u8, comptime limit: []const u8, comptime body: []const u8) []const u8 {
-    const replace = src_f16.metalReplaceFound;
-    // The last stride can form pointers beyond one-past-end for nonzero sg or ot.
-    const bounded = replace(body, "wp += 2u * SGS", "if (tk + 2u * SGS >= " ++ limit ++ ") break; wp += 2u * SGS");
-    if (size == 2 and std.mem.eql(u8, mc, "2u")) return bounded;
-    const step = replace(bounded, "2u * SGS", "SGS");
-    const single = replace(replace(step, "u < 2u", "u < 1u"), "merged[2]", "merged[1]");
-    return if (size > GROUP_STASH_ABOVE) replace(single, "wq[2]", "wq[1]") else single;
+fn appendDownGroupedBody(_: void, out: *std.ArrayList(u8), a: std.mem.Allocator, size: u32, mc: []const u8) !void {
+    const single_tile = !(size == 2 and std.mem.eql(u8, mc, "2u"));
+    const step_sgs = if (single_tile) "SGS" else "2u * SGS";
+    try out.print(
+        a,
+        "float acc[{s}][OTPT_CAP][4] = {{}};\n" ++
+            "const device uint *trellis_e = (const device uint *)(trellis + ((size_t)eid * (size_t)IT * (size_t)OT) * N);\n" ++
+            "const device uint *wp = trellis_e + ((size_t)sg * (size_t)OT + ot) * PACKED_W;\n" ++
+            "const device half *pbase = middle + sg * TILE;\n" ++
+            "uint po[{s}];\n#pragma clang loop unroll(full)\nfor (uint j = 0u; j < {s}; j++) po[j] = members[j] * uint(IDIM);\n" ++
+            "for (uint tk = sg; tk < IT; tk += {s}) {{\n",
+        .{ mc, mc, mc, step_sgs },
+    );
+    try appendGroupFunnelStep(out, a, size, mc, "(pbase + po[j])", true, single_tile, "IT", "OTPT_CAP", " + o * PACKED_W");
+    try out.print(a, "  pbase += {s} * TILE;\n}}\n", .{step_sgs});
+    try appendGroupEpiloguePartial(out, a, mc, false);
+    try appendGroupEpilogueReduce(out, a, size, "y[(size_t)mj * (size_t)(ODIM) + (ot + o) * TILE + e]", "half", false);
 }
 
-fn downGroupedTemplate(comptime size: u32, comptime mc: []const u8) []const u8 {
-    return "float acc[" ++ mc ++ "][OTPT_CAP][4] = {};\n" ++
-        \\const device uint *trellis_e = (const device uint *)(trellis + ((size_t)eid * (size_t)IT * (size_t)OT) * N);
-        \\const device uint *wp = trellis_e + ((size_t)sg * (size_t)OT + ot) * PACKED_W;
-        \\const device half *pbase = middle + sg * TILE;
-        \\
-    ++ "uint po[" ++ mc ++ "];\n#pragma clang loop unroll(full)\nfor (uint j = 0u; j < " ++ mc ++ "; j++) po[j] = members[j] * uint(IDIM);\n" ++
-        \\for (uint tk = sg; tk < IT; tk += 2u * SGS) {
-        \\
-    ++ groupFunnelStep(size, mc, "(pbase + po[j])") ++
-        \\  pbase += 2u * SGS * TILE;
-        \\}
-        \\
-    ++ groupEpilogue(size, mc, "y[(size_t)mj * (size_t)(ODIM) + (ot + o) * TILE + e]", "half", false);
-}
-
-fn downGroupedBody(comptime size: u32, comptime mc: []const u8) []const u8 {
-    return preparedStep(size, mc, "IT", downGroupedTemplate(size, mc));
-}
-
-fn downGroupedWith(comptime g: u32, comptime body: fn (comptime u32, comptime []const u8) []const u8) [:0]const u8 {
-    @setEvalBranchQuota(1000000);
-    return laneQuadReads(
+fn downGroupedWithAlloc(alloc: std.mem.Allocator, g: u32) ![:0]u8 {
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(alloc);
+    try out.appendSlice(alloc,
         \\constexpr uint TILE = 16u;
         \\constexpr uint N = uint(NHW);
         \\constexpr uint PACKED_W = N / 2u;
@@ -1175,139 +1568,130 @@ fn downGroupedWith(comptime g: u32, comptime body: fn (comptime u32, comptime []
         \\const uint lane = uint(thread_index_in_simdgroup);
         \\const uint lid = uint(thread_index_in_threadgroup);
         \\
-    ++ GROUP_MEMBERS_SOURCE ++ groupLadder(g, body));
+    ++ GROUP_MEMBERS_SOURCE);
+    try appendGroupLadder(&out, alloc, g, {}, appendDownGroupedBody);
+    return out.toOwnedSliceSentinel(alloc, 0);
 }
 
-fn groupSelectRegSource(comptime g: u32) []const u8 {
-    comptime {
-        @setEvalBranchQuota(200000);
-        const r = src_f16.metalReplaceFound;
-        const m_ty = if (g == 2) "uint2" else "uint4";
-        const m_ins = if (g == 2) "members[1] = at;" else "if (m == 1u) members[1] = at; else if (m == 2u) members[2] = at; else members[3] = at;";
-        return r(r(r(r(
-            GROUP_MEMBERS_SOURCE,
-            "uint members[GROUP];\n#pragma clang loop unroll(full)\nfor (uint j = 0u; j < uint(GROUP); j++) members[j] = first;",
-            m_ty ++ " members = " ++ m_ty ++ "(first);",
-        ), "uint m = 0u;", "uint m = 1u;"), "const bool hit = ", "const bool hit = i * 32u + lane != first && "), "if constexpr (uint(GROUP) == 2u) {\n      if (m == 0u) members[0] = at; else members[1] = at;\n    } else {\n      members[m] = at;\n    }", m_ins);
-    }
+fn appendGroupSelectRegSource(out: *std.ArrayList(u8), a: std.mem.Allocator, g: u32) !void {
+    const m_ty = if (g == 2) "uint2" else "uint4";
+    const m_ins = if (g == 2) "members[1] = at;" else "if (m == 1u) members[1] = at; else if (m == 2u) members[2] = at; else members[3] = at;";
+    try out.print(
+        a,
+        "const uint grp_nslots = uint(threadgroups_per_grid.y);\n" ++
+            "const uint NW = (grp_nslots + 31u) / 32u;\n" ++
+            "const uint eid = uint(slots[first]);\n" ++
+            "{s} members = {s}(first);\n" ++
+            "uint rank = 0u;\n" ++
+            "uint m = 1u;\n" ++
+            "for (uint i = 0u; i < NW; i++) {{\n" ++
+            "  const bool hit = i * 32u + lane != first && i * 32u + lane < grp_nslots && uint(slots[i * 32u + lane]) == eid;\n" ++
+            "  const uint word = uint(static_cast<simd_vote::vote_t>(simd_ballot(hit)));\n" ++
+            "  const uint below = first >= (i + 1u) * 32u ? 0xffffffffu : (first <= i * 32u ? 0u : (1u << (first - i * 32u)) - 1u);\n" ++
+            "  rank += popcount(word & below);\n" ++
+            "  if (first < (i + 1u) * 32u && rank % uint(GROUP) != 0u) return;\n" ++
+            "  uint rem = word & ~below;\n" ++
+            "  while (rem != 0u && m < uint(GROUP)) {{\n" ++
+            "    const uint at = i * 32u + ctz(rem);\n" ++
+            "    {s}\n" ++
+            "    m++;\n" ++
+            "    rem &= rem - 1u;\n" ++
+            "  }}\n" ++
+            "  if (m == uint(GROUP)) break;\n" ++
+            "}}\n" ++
+            "if (rank % uint(GROUP) != 0u) return;\n" ++
+            "const uint prow = (lane & 3u) * 2u;\n" ++
+            "const uint pcol = lane >> 2u;\n" ++
+            "constexpr uint sh[8] = {{trellis_lane_sh(N, 0u), trellis_lane_sh(N, 1u), trellis_lane_sh(N, 2u), trellis_lane_sh(N, 3u), trellis_lane_sh(N, 4u), trellis_lane_sh(N, 5u), trellis_lane_sh(N, 6u), trellis_lane_sh(N, 7u)}};\n",
+        .{ m_ty, m_ty, m_ins },
+    );
 }
 
-fn g24Rung(comptime is_pair: bool) fn (comptime u32, comptime []const u8) []const u8 {
-    return struct {
-        fn build(comptime size: u32, comptime _: []const u8) []const u8 {
-            comptime {
-                const tk_base = if (is_pair) "tk0" else "0u";
-                const tk_end = if (is_pair) "tk1" else "IT";
-                const tk_expr = if (size >= 3) (if (is_pair) "(tk0 + sg)" else "sg") else (if (is_pair) "(tk0 + tk_off)" else "tk_off");
-                const head = (if (is_pair) "for (uint proj = 0u; proj < 2u; proj++) {\n  const device ushort *trellis = (proj == 0u) ? tg : tu;\n  device float *y = (proj == 0u) ? yg : yu;\n" else "") ++
-                    "const device uint *trellis_e = (const device uint *)(trellis + ((size_t)eid * (size_t)IT * (size_t)OT) * N);\n" ++
-                    (if (size < 3) "const uint tk_off = (SGS > 4u) ? (2u * sg) : sg;\n" else "") ++
-                    "const size_t kstep_w = (size_t)OT * PACKED_W;\nconst device uint *wp = trellis_e + ((size_t)" ++ tk_expr ++ " * (size_t)OT + ot) * PACKED_W;\n";
-                const tail = if (is_pair) "if (proj == 0u) threadgroup_barrier(mem_flags::mem_threadgroup);\n}\n" else "";
-                const idx = if (size == 1) "members[0]" else "mj";
-                const store = if (is_pair)
-                    "*(device float4 *)(y + (size_t)(" ++ idx ++ " * uint(NSPLIT) + split) * (size_t)(ODIM) + (ot + o) * TILE + q * 4u) = float4(trellis_out(sum.x), trellis_out(sum.y), trellis_out(sum.z), trellis_out(sum.w));"
-                else
-                    "*(device half4 *)(y + (size_t)" ++ idx ++ " * (size_t)(ODIM) + (ot + o) * TILE + q * 4u) = half4(trellis_out(sum.x), trellis_out(sum.y), trellis_out(sum.z), trellis_out(sum.w));";
-                if (size == 1) {
-                    const pp = if (is_pair) "prep + ((size_t)members[0] * 2u + (size_t)proj) * uint(IDIM) + " ++ tk_expr ++ " * TILE + (lane & 3u) * 4u" else "middle + (size_t)members[0] * uint(IDIM) + tk_off * TILE + (lane & 3u) * 4u";
-                    return head ++ "float acc[OTPT_CAP][4] = {};\nconst device half *pp = " ++ pp ++ ";\n" ++ preparedFunnelSingle(tk_base, tk_end) ++ fastEpilogueSingle(false, false, store) ++ tail;
-                }
-                return head ++ preparedFunnelMulti(is_pair, size, tk_base, tk_end) ++ fastEpilogueMultiReduce(size, store) ++ tail;
-            }
+fn appendG24Rung(is_pair: bool, out: *std.ArrayList(u8), a: std.mem.Allocator, size: u32, _: []const u8) !void {
+    const tk_base = if (is_pair) "tk0" else "0u";
+    const tk_end = if (is_pair) "tk1" else "IT";
+    const tk_expr = if (size >= 3) (if (is_pair) "(tk0 + sg)" else "sg") else (if (is_pair) "(tk0 + tk_off)" else "tk_off");
+    if (is_pair) try out.appendSlice(a, "for (uint proj = 0u; proj < 2u; proj++) {\n  const device ushort *trellis = (proj == 0u) ? tg : tu;\n  device float *y = (proj == 0u) ? yg : yu;\n");
+    try out.appendSlice(a, "const device uint *trellis_e = (const device uint *)(trellis + ((size_t)eid * (size_t)IT * (size_t)OT) * N);\n");
+    if (size < 3) try out.appendSlice(a, "const uint tk_off = (SGS > 4u) ? (2u * sg) : sg;\n");
+    try out.print(a, "const size_t kstep_w = (size_t)OT * PACKED_W;\nconst device uint *wp = trellis_e + ((size_t){s} * (size_t)OT + ot) * PACKED_W;\n", .{tk_expr});
+    const idx = if (size == 1) "members[0]" else "mj";
+    var store_buf: [256]u8 = undefined;
+    const store = if (is_pair)
+        std.fmt.bufPrint(&store_buf, "*(device float4 *)(y + (size_t)({s} * uint(NSPLIT) + split) * (size_t)(ODIM) + (ot + o) * TILE + q * 4u) = float4(trellis_out(sum.x), trellis_out(sum.y), trellis_out(sum.z), trellis_out(sum.w));", .{idx}) catch unreachable
+    else
+        std.fmt.bufPrint(&store_buf, "*(device half4 *)(y + (size_t){s} * (size_t)(ODIM) + (ot + o) * TILE + q * 4u) = half4(trellis_out(sum.x), trellis_out(sum.y), trellis_out(sum.z), trellis_out(sum.w));", .{idx}) catch unreachable;
+    if (size == 1) {
+        try out.appendSlice(a, "float acc[OTPT_CAP][4] = {};\nconst device half *pp = ");
+        if (is_pair) {
+            try out.print(a, "prep + ((size_t)members[0] * 2u + (size_t)proj) * uint(IDIM) + {s} * TILE + (lane & 3u) * 4u;\n", .{tk_expr});
+        } else {
+            try out.appendSlice(a, "middle + (size_t)members[0] * uint(IDIM) + tk_off * TILE + (lane & 3u) * 4u;\n");
         }
-    }.build;
+        try appendPreparedFunnelSingle(out, a, tk_base, tk_end);
+        try appendFastEpilogueSingle(out, a, false, false, store);
+    } else {
+        try appendPreparedFunnelMulti(out, a, is_pair, size, tk_base, tk_end);
+        try appendFastEpilogueMultiReduce(out, a, size, store);
+    }
+    if (is_pair) try out.appendSlice(a, "if (proj == 0u) threadgroup_barrier(mem_flags::mem_threadgroup);\n}\n");
 }
 
-fn g24Source(comptime g: u32, comptime is_pair: bool) [:0]const u8 {
-    comptime {
-        @setEvalBranchQuota(2000000);
-        return "constexpr uint TILE = 16u;\nconstexpr uint N = uint(NHW);\nconstexpr uint PACKED_W = N / 2u;\nconstexpr uint IT = uint(IDIM) / TILE;\nconstexpr uint OT = uint(ODIM) / TILE;\nconstexpr uint SGS = 4u;\n" ++
-            "#ifdef SUSHI_METALLIB\nconstexpr uint OTPT_CAP = 2u;\n#else\nconstexpr uint OTPT_CAP = uint(OTPT);\n#endif\n" ++
-            "constexpr uint PLANE = 16u * OTPT_CAP * uint(GROUP);\nalignas(16) threadgroup float partial[4 * 16 * OTPT_CAP * uint(GROUP)];\n" ++
-            "const uint ot = uint(threadgroup_position_in_grid.x) * uint(OTPT);\nconst uint first = uint(threadgroup_position_in_grid.y);\n" ++
-            (if (is_pair) "const uint split = uint(threadgroup_position_in_grid.z);\n" else "") ++
-            "const uint sg = uint(simdgroup_index_in_threadgroup);\nconst uint lane = uint(thread_index_in_simdgroup);\nconst uint lid = uint(thread_index_in_threadgroup);\n" ++
-            (if (is_pair) "const uint tiles_per_split = (IT + uint(NSPLIT) - 1u) / uint(NSPLIT);\nconst uint tk0 = split * tiles_per_split;\nconst uint tk1 = min(tk0 + tiles_per_split, IT);\n" else "") ++
-            groupSelectRegSource(g) ++ groupLadder(g, g24Rung(is_pair));
-    }
+fn g24SourceAlloc(alloc: std.mem.Allocator, g: u32, is_pair: bool) ![:0]u8 {
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(alloc);
+    try out.appendSlice(alloc, "constexpr uint TILE = 16u;\nconstexpr uint N = uint(NHW);\nconstexpr uint PACKED_W = N / 2u;\nconstexpr uint IT = uint(IDIM) / TILE;\nconstexpr uint OT = uint(ODIM) / TILE;\nconstexpr uint SGS = 4u;\n" ++
+        "#ifdef SUSHI_METALLIB\nconstexpr uint OTPT_CAP = 2u;\n#else\nconstexpr uint OTPT_CAP = uint(OTPT);\n#endif\n" ++
+        "constexpr uint PLANE = 16u * OTPT_CAP * uint(GROUP);\nalignas(16) threadgroup float partial[4 * 16 * OTPT_CAP * uint(GROUP)];\n" ++
+        "const uint ot = uint(threadgroup_position_in_grid.x) * uint(OTPT);\nconst uint first = uint(threadgroup_position_in_grid.y);\n");
+    if (is_pair) try out.appendSlice(alloc, "const uint split = uint(threadgroup_position_in_grid.z);\n");
+    try out.appendSlice(alloc, "const uint sg = uint(simdgroup_index_in_threadgroup);\nconst uint lane = uint(thread_index_in_simdgroup);\nconst uint lid = uint(thread_index_in_threadgroup);\n");
+    if (is_pair) try out.appendSlice(alloc, "const uint tiles_per_split = (IT + uint(NSPLIT) - 1u) / uint(NSPLIT);\nconst uint tk0 = split * tiles_per_split;\nconst uint tk1 = min(tk0 + tiles_per_split, IT);\n");
+    try appendGroupSelectRegSource(&out, alloc, g);
+    try appendGroupLadder(&out, alloc, g, is_pair, appendG24Rung);
+    return out.toOwnedSliceSentinel(alloc, 0);
 }
 
 /// `DOWN_PREPARED_SOURCE`'s lane-funnel arm, grouped to `g` members; each member reads its own lane-ordered middle.
-pub fn downGroupedSource(comptime g: u32) [:0]const u8 {
-    if (g == 2 or g == 4) return g24Source(g, false);
-    return downGroupedWith(g, downGroupedBody);
+pub fn downGroupedSourceAlloc(alloc: std.mem.Allocator, g: u32) ![:0]u8 {
+    if (g == 2 or g == 4) return g24SourceAlloc(alloc, g, false);
+    return downGroupedWithAlloc(alloc, g);
 }
 
 /// Shared-NAX (`fz_down_g2_snax` / `fz_down_g4_snax`) down GEMV: unified 4-group `block2` + `NSG` + bank-free `PLANE`.
-pub fn downGroupedSnaxSource(comptime g: u32) [:0]const u8 {
-    if (g == 2 or g == 4) return g24Source(g, false);
-    return downGroupedWith(g, downGroupedBody);
-}
-
-/// A decode GEMV source reading its prepared input as one device half4 per lane and k-tile from a
-/// lane-ordered buffer instead of four halves; the values and their order are unchanged.
-fn laneQuadReads(comptime src: [:0]const u8) [:0]const u8 {
-    @setEvalBranchQuota(1000000);
-    var out: [:0]const u8 = src;
-    for ([_][2][]const u8{
-        .{ "pp[u * SGS * TILE + row", "pp + u * SGS * TILE" },
-        .{ "prepared[xb + (tk - tk0) * TILE + row", "prepared + xb + (tk - tk0) * TILE" },
-        .{ "prepared[tk * TILE + row", "prepared + tk * TILE" },
-    }) |r| {
-        if (std.mem.indexOf(u8, out, "const float in0 = float(" ++ r[0] ++ "0]);") == null) continue;
-        out = src_f16.metalReplaceAll(out, "const float in0 = float(" ++ r[0] ++ "0]);", "const float4 in4 = float4(*((const device half4 *)(" ++ r[1] ++ " + (lane & 3u) * 4u)));\nconst float in0 = in4.x;");
-        out = src_f16.metalReplaceFound(out, "const float in1 = float(" ++ r[0] ++ "1]);", "const float in1 = in4.y;");
-        out = src_f16.metalReplaceFound(out, "const float in2 = float(" ++ r[0] ++ "2]);", "const float in2 = in4.z;");
-        out = src_f16.metalReplaceFound(out, "const float in3 = float(" ++ r[0] ++ "3]);", "const float in3 = in4.w;");
-    }
-    if (std.mem.indexOf(u8, out, "ins[j][0] = q[prow];") != null) {
-        out = src_f16.metalReplaceAll(out, "ins[j][0] = q[prow];", "const half4 in4 = *((const device half4 *)(q + (lane & 3u) * 4u));\n    ins[j][0] = in4.x;");
-        out = src_f16.metalReplaceFound(out, "ins[j][1] = q[prow + 1u];", "ins[j][1] = in4.y;");
-        out = src_f16.metalReplaceFound(out, "ins[j][2] = q[prow + 8u];", "ins[j][2] = in4.z;");
-        out = src_f16.metalReplaceFound(out, "ins[j][3] = q[prow + 9u];", "ins[j][3] = in4.w;");
-    }
-    if (std.mem.indexOf(u8, out, "ins[0] = q[prow];") != null) {
-        out = src_f16.metalReplaceAll(out, "ins[0] = q[prow];", "const half4 in4 = *((const device half4 *)(q + (lane & 3u) * 4u));\n    ins[0] = in4.x;");
-        out = src_f16.metalReplaceFound(out, "ins[1] = q[prow + 1u];", "ins[1] = in4.y;");
-        out = src_f16.metalReplaceFound(out, "ins[2] = q[prow + 8u];", "ins[2] = in4.z;");
-        out = src_f16.metalReplaceFound(out, "ins[3] = q[prow + 9u];", "ins[3] = in4.w;");
-    }
-    if (std.mem.indexOf(u8, out, "in4") == null) @compileError("no prepared read was rewritten");
-    if (std.mem.indexOf(u8, out, "row0]") != null or std.mem.indexOf(u8, out, "q[prow]") != null) @compileError("a prepared read kept the natural layout");
-    return out;
+pub fn downGroupedSnaxSourceAlloc(alloc: std.mem.Allocator, g: u32) ![:0]u8 {
+    if (g == 2 or g == 4) return g24SourceAlloc(alloc, g, false);
+    return downGroupedWithAlloc(alloc, g);
 }
 
 /// The prepared pair kernel's source grouped to bucket `group`, for the rate-grouped chain to rewrite per rate class.
-pub fn pairPreparedGroupedText(group: c_int) ![:0]const u8 {
-    inline for (GROUP_BUCKETS) |bucket| {
-        if (group == bucket) return comptime pairPreparedGroupedSource(@intCast(bucket));
+pub fn pairPreparedGroupedTextAlloc(alloc: std.mem.Allocator, group: c_int) ![:0]u8 {
+    for (GROUP_BUCKETS) |bucket| {
+        if (group == bucket) return pairPreparedGroupedSourceAlloc(alloc, @intCast(bucket));
     }
     return error.BadTrellisGroup;
 }
 
-/// `pairPreparedGroupedText` with the low-register body chosen on the 64-GPR cliff GPUs.
-pub fn pairPreparedGroupedTextFor(group: c_int, lowreg: bool) ![:0]const u8 {
-    if (!lowreg) return pairPreparedGroupedText(group);
-    inline for (GROUP_BUCKETS) |bucket| {
-        if (group == bucket) return comptime pairPreparedGroupedLowRegSource(@intCast(bucket));
+/// `pairPreparedGroupedTextAlloc` with the low-register body chosen on the 64-GPR cliff GPUs.
+pub fn pairPreparedGroupedTextForAlloc(alloc: std.mem.Allocator, group: c_int, lowreg: bool) ![:0]u8 {
+    if (!lowreg) return pairPreparedGroupedTextAlloc(alloc, group);
+    for (GROUP_BUCKETS) |bucket| {
+        if (group == bucket) return pairPreparedGroupedLowRegSourceAlloc(alloc, @intCast(bucket));
     }
     return error.BadTrellisGroup;
 }
 
 /// The prepared down kernel's source grouped to bucket `group`.
-pub fn downPreparedGroupedText(group: c_int) ![:0]const u8 {
-    inline for (GROUP_BUCKETS) |bucket| {
-        if (group == bucket) return comptime downGroupedSource(@intCast(bucket));
+pub fn downPreparedGroupedTextAlloc(alloc: std.mem.Allocator, group: c_int) ![:0]u8 {
+    for (GROUP_BUCKETS) |bucket| {
+        if (group == bucket) return downGroupedSourceAlloc(alloc, @intCast(bucket));
     }
     return error.BadTrellisGroup;
 }
 
 /// A slot's Hadamard-prepared input for both projections, `[slot][gate|up][IDIM]` f16: the values
 /// `PAIR_GEMV_SOURCE` otherwise re-derives in every threadgroup of the slot, in lane order.
-pub const PAIR_PREP_SOURCE: [:0]const u8 = src_f16.metalReplaceFound(PAIR_PREP_BODY, "LANE_SLOT", src_f16.LANE_ORDER_SLOT);
-
-const PAIR_PREP_BODY: [:0]const u8 =
+pub const PAIR_PREP_SOURCE: [:0]const u8 =
     \\const uint block = uint(threadgroup_position_in_grid.x);
     \\const uint slot = uint(threadgroup_position_in_grid.y);
     \\const uint lane = uint(thread_index_in_simdgroup);
@@ -1320,7 +1704,8 @@ const PAIR_PREP_BODY: [:0]const u8 =
     \\const float x1 = float(x[xr + lane + 32u]);
     \\const float x2 = float(x[xr + lane + 64u]);
     \\const float x3 = float(x[xr + lane + 96u]);
-    \\const uint lslot = LANE_SLOT;
+    \\const uint lslot = 
+++ src_f16.LANE_ORDER_SLOT ++ ";\n" ++
     \\{
     \\  float4 v = float4(
     \\    x0 * float(suhg[sr + lane]),
@@ -1381,57 +1766,40 @@ const PAIR_PREP_BODY: [:0]const u8 =
 /// preparing its K span in threadgroup memory; every arm reads the same values in the same order.
 pub const PAIR_GEMV_PREPARED_SOURCE: [:0]const u8 = preparedSingleSource(true);
 
-fn pairPreparedGroupedTemplate(comptime size: u32, comptime mc: []const u8) []const u8 {
-    return
-    \\for (uint proj = 0u; proj < 2u; proj++) {
-    \\  const device ushort *trellis = (proj == 0u) ? tg : tu;
-    \\  device float *y = (proj == 0u) ? yg : yu;
-    \\
-    ++ "  float acc[" ++ mc ++ "][OTPT_CAP][4] = {};\n" ++
-        \\  const device uint *trellis_e = (const device uint *)(trellis + ((size_t)eid * (size_t)IT * (size_t)OT) * N);
-        \\  const device uint *wp = trellis_e + ((size_t)(tk0 + sg) * (size_t)OT + ot) * PACKED_W;
-        \\  const device half *pbase = prep + (size_t)proj * uint(IDIM) + (tk0 + sg) * TILE;
+fn appendPairPreparedGroupedBody(two_tile: bool, out: *std.ArrayList(u8), a: std.mem.Allocator, size: u32, mc: []const u8) !void {
+    const single_tile = !(size == 2 and std.mem.eql(u8, mc, "2u"));
+    const step_sgs = if (single_tile) "SGS" else "2u * SGS";
+    const otpt_cap = if (two_tile) "1u" else "OTPT_CAP";
+    const w_tile_off = if (two_tile) " + tile * PACKED_W" else " + o * PACKED_W";
+    const tile_open = if (two_tile) "\n#pragma clang loop unroll(disable)\nfor (uint tile = 0u; tile < uint(OTPT); tile++) {\n" else "";
+    try out.appendSlice(a,
+        \\for (uint proj = 0u; proj < 2u; proj++) {
+        \\  const device ushort *trellis = (proj == 0u) ? tg : tu;
+        \\  device float *y = (proj == 0u) ? yg : yu;
         \\
-    ++ "  uint po[" ++ mc ++ "];\n  #pragma clang loop unroll(full)\n  for (uint j = 0u; j < " ++ mc ++ "; j++) po[j] = members[j] * (2u * uint(IDIM));\n" ++
-        \\  for (uint tk = tk0 + sg; tk < tk1; tk += 2u * SGS) {
-        \\
-    ++ groupFunnelStep(size, mc, "(pbase + po[j])") ++
-        \\    pbase += 2u * SGS * TILE;
-        \\  }
-        \\
-    ++ groupEpilogue(size, mc, "y[(size_t)(mj * uint(NSPLIT) + split) * (size_t)(ODIM) + (ot + o) * TILE + e]", "", true) ++
-        \\}
-        \\
-    ;
+    );
+    try out.print(
+        a,
+        "  {s}float acc[{s}][{s}][4] = {{}};\n" ++
+            "  const device uint *trellis_e = (const device uint *)(trellis + ((size_t)eid * (size_t)IT * (size_t)OT) * N);\n" ++
+            "  const device uint *wp = trellis_e + ((size_t)(tk0 + sg) * (size_t)OT + ot) * PACKED_W;\n" ++
+            "  const device half *pbase = prep + (size_t)proj * uint(IDIM) + (tk0 + sg) * TILE;\n" ++
+            "  uint po[{s}];\n  #pragma clang loop unroll(full)\n  for (uint j = 0u; j < {s}; j++) po[j] = members[j] * (2u * uint(IDIM));\n" ++
+            "  for (uint tk = tk0 + sg; tk < tk1; tk += {s}) {{\n",
+        .{ tile_open, mc, otpt_cap, mc, mc, step_sgs },
+    );
+    try appendGroupFunnelStep(out, a, size, mc, "(pbase + po[j])", true, single_tile, "tk1", otpt_cap, w_tile_off);
+    try out.print(a, "    pbase += {s} * TILE;\n  }}\n", .{step_sgs});
+    try appendGroupEpiloguePartial(out, a, mc, two_tile);
+    if (two_tile) try out.appendSlice(a, "}\n");
+    try appendGroupEpilogueReduce(out, a, size, "y[(size_t)(mj * uint(NSPLIT) + split) * (size_t)(ODIM) + (ot + o) * TILE + e]", "", true);
+    try out.appendSlice(a, "}\n");
 }
 
-fn pairPreparedGroupedBody(comptime size: u32, comptime mc: []const u8) []const u8 {
-    return preparedStep(size, mc, "tk1", pairPreparedGroupedTemplate(size, mc));
-}
-
-/// Reuse one accumulator bank across output tiles. Write each tile to its
-/// original partials before the shared barrier.
-fn pairTwoTileBody(comptime size: u32, comptime mc: []const u8) []const u8 {
-    const body = pairPreparedGroupedBody(size, mc);
-    const start = std.mem.indexOf(u8, body, "float acc[").?;
-    const end = std.mem.indexOf(u8, body, "threadgroup_barrier(").?;
-    const replace = src_f16.metalReplaceFound;
-    const tile = replace(body[start..end], "OTPT_CAP", "1u");
-    const loads = replace(tile, " + o * PACKED_W", " + tile * PACKED_W");
-    const stores = std.mem.indexOf(u8, loads, "    float clo =").?;
-    const loop = std.mem.lastIndexOf(u8, loads[0..stores], "  #pragma clang loop unroll(full)").?;
-    return body[0..start] ++
-        \\
-        \\#pragma clang loop unroll(disable)
-        \\for (uint tile = 0u; tile < uint(OTPT); tile++) {
-        \\
-    ++ loads[0..loop] ++ "  {\n    const uint o = tile;\n" ++
-        replace(loads[stores..], "acc[j][o]", "acc[j][0]") ++ "}\n" ++ body[end..];
-}
-
-fn pairPreparedGroupedWith(comptime g: u32, comptime body: fn (comptime u32, comptime []const u8) []const u8) [:0]const u8 {
-    @setEvalBranchQuota(1000000);
-    return laneQuadReads(
+fn pairPreparedGroupedWithAlloc(alloc: std.mem.Allocator, g: u32, two_tile: bool) ![:0]u8 {
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(alloc);
+    try out.appendSlice(alloc,
         \\constexpr uint TILE = 16u;
         \\constexpr uint N = uint(NHW);
         \\constexpr uint PACKED_W = N / 2u;
@@ -1454,24 +1822,26 @@ fn pairPreparedGroupedWith(comptime g: u32, comptime body: fn (comptime u32, com
         \\const uint tk0 = split * tiles_per_split;
         \\const uint tk1 = min(tk0 + tiles_per_split, IT);
         \\
-    ++ GROUP_MEMBERS_SOURCE ++ groupLadder(g, body));
+    ++ GROUP_MEMBERS_SOURCE);
+    try appendGroupLadder(&out, alloc, g, two_tile, appendPairPreparedGroupedBody);
+    return out.toOwnedSliceSentinel(alloc, 0);
 }
 
-/// `pairGroupedSource` on the prepared input: members read their own prepared rows.
-pub fn pairPreparedGroupedSource(comptime g: u32) [:0]const u8 {
-    if (g == 2 or g == 4) return g24Source(g, true);
-    return pairPreparedGroupedWith(g, pairPreparedGroupedBody);
+/// `pairGroupedSourceAlloc` on the prepared input: members read their own prepared rows.
+pub fn pairPreparedGroupedSourceAlloc(alloc: std.mem.Allocator, g: u32) ![:0]u8 {
+    if (g == 2 or g == 4) return g24SourceAlloc(alloc, g, true);
+    return pairPreparedGroupedWithAlloc(alloc, g, false);
 }
 
 /// Low-register variant for GPUs with the 64-GPR occupancy cliff (generation 17 / Apple10 and later).
-pub fn pairPreparedGroupedLowRegSource(comptime g: u32) [:0]const u8 {
-    return pairPreparedGroupedWith(g, if (g == 2) pairTwoTileBody else pairPreparedGroupedBody);
+pub fn pairPreparedGroupedLowRegSourceAlloc(alloc: std.mem.Allocator, g: u32) ![:0]u8 {
+    return pairPreparedGroupedWithAlloc(alloc, g, g == 2);
 }
 
 /// Shared-NAX (`fz_pair_g2_snax` / `fz_pair_g4_snax`) pair GEMV: unified 4-group `block2` + `NSG` + bank-free `PLANE`.
-pub fn pairPreparedGroupedSnaxSource(comptime g: u32) [:0]const u8 {
-    if (g == 2 or g == 4) return g24Source(g, true);
-    return pairPreparedGroupedWith(g, pairPreparedGroupedBody);
+pub fn pairPreparedGroupedSnaxSourceAlloc(alloc: std.mem.Allocator, g: u32) ![:0]u8 {
+    if (g == 2 or g == 4) return g24SourceAlloc(alloc, g, true);
+    return pairPreparedGroupedWithAlloc(alloc, g, false);
 }
 
 pub const CLAMPED_MIDDLE_DOWN_SOURCE: [:0]const u8 = blk: {
@@ -1519,30 +1889,11 @@ pub const LANE_PREP_SOURCE: [:0]const u8 = blk: {
 
 pub const LANE_PREP_UNSORTED_SOURCE = src_f16.metalReplaceFound(LANE_PREP_SOURCE, "const uint orig = uint(order[slot]);", "const uint orig = slot;");
 
-pub const LANE_PAIR_SOURCE: [:0]const u8 = blk: {
-    @setEvalBranchQuota(1000000);
-    var body = INDEXED_PAIR_COOP_SOURCE;
-    body = src_f16.metalReplaceAll(body, "const float in0 = float(x[xb + tk * TILE + row0]);", "const float4 in4 = float4(*((const device half4 *)(x + xb + tk * TILE + (lane & 3u) * 4u)));\nconst float in0 = in4.x;");
-    body = src_f16.metalReplaceAll(body, "const float in1 = float(x[xb + tk * TILE + row1]);", "const float in1 = in4.y;");
-    body = src_f16.metalReplaceAll(body, "const float in2 = float(x[xb + tk * TILE + row2]);", "const float in2 = in4.z;");
-    body = src_f16.metalReplaceAll(body, "const float in3 = float(x[xb + tk * TILE + row3]);", "const float in3 = in4.w;");
-    break :blk body;
-};
-
-// Lane-ordered half4 reads for the clamped middle and the down projection.
-fn downLaneReads(comptime source: [:0]const u8, comptime space: []const u8) [:0]const u8 {
-    @setEvalBranchQuota(1000000);
-    var body = source;
-    body = src_f16.metalReplaceAll(body, "const float in0 = float(x[xb + tk * TILE + row0]);", "const float4 in4 = float4(*((const " ++ space ++ " half4 *)(x + xb + tk * TILE + (lane & 3u) * 4u)));\nconst float in0 = in4.x;");
-    body = src_f16.metalReplaceAll(body, "const float in1 = float(x[xb + tk * TILE + row1]);", "const float in1 = in4.y;");
-    body = src_f16.metalReplaceAll(body, "const float in2 = float(x[xb + tk * TILE + row2]);", "const float in2 = in4.z;");
-    body = src_f16.metalReplaceAll(body, "const float in3 = float(x[xb + tk * TILE + row3]);", "const float in3 = in4.w;");
-    return body;
-}
+pub const LANE_PAIR_SOURCE: [:0]const u8 = COOP_PAIR_INPUTS ++ indexedCoopBody("uint split = 0u;", true);
 
 pub const DOWN_LANE_MID_SOURCE = src_f16.metalReplaceAll(src_f16.MID_SOURCE, "yd[xb + lane", "yd[xb + " ++ src_f16.LANE_ORDER_SLOT);
 
-pub const DOWN_LANE_COOP_SOURCE = downLaneReads(INDEXED_COOP_SOURCE, "device");
+pub const DOWN_LANE_COOP_SOURCE: [:0]const u8 = indexedCoopBody("uint split = uint(threadgroup_position_in_grid.z);", true);
 
 /// One-row decode GEMV body. A threadgroup carries two output tiles and a simdgroup two k-tiles per
 /// iteration, so four tile reads are in flight and each input quad serves both tiles. Every output cell
@@ -1699,37 +2050,53 @@ pub const ONE_ROW_PAIR_SOURCE: [:0]const u8 = COOP_PAIR_INPUTS ++ ONE_ROW_COOP_S
 
 pub const SHARED_ROWS_PAIR_SOURCE: [:0]const u8 = COOP_PAIR_INPUTS ++ SHARED_ROWS_COOP_SOURCE;
 
-test "pairPreparedGroupedSource keeps the unrolled two-output-tile body for g == 2" {
+test "pairPreparedGroupedSourceAlloc keeps the unrolled two-output-tile body for g == 2" {
     const t = std.testing;
-    const src = comptime pairPreparedGroupedSource(2);
+    const src = try pairPreparedGroupedSourceAlloc(t.allocator, 2);
+    defer t.allocator.free(src);
     try t.expect(std.mem.indexOf(u8, src, "OTPT_CAP") != null);
     try t.expect(std.mem.indexOf(u8, src, "for (uint tile") == null);
     try t.expect(std.mem.indexOf(u8, src, "trellis_use_p1_4grp") != null);
-    const low = comptime pairPreparedGroupedLowRegSource(2);
+    const low = try pairPreparedGroupedLowRegSourceAlloc(t.allocator, 2);
+    defer t.allocator.free(low);
     try t.expect(std.mem.indexOf(u8, low, "for (uint tile") != null);
 }
 
-test "withNsg and withNsgAlloc rewrite all ten prepared g0/g2/g4 sources cleanly" {
+test "withNsgAlloc rewrites all ten prepared g0/g2/g4 sources cleanly" {
     const t = std.testing;
-    const sources = comptime .{
+    const g2d = try downGroupedSourceAlloc(t.allocator, 2);
+    defer t.allocator.free(g2d);
+    const g2ds = try downGroupedSnaxSourceAlloc(t.allocator, 2);
+    defer t.allocator.free(g2ds);
+    const g4d = try downGroupedSourceAlloc(t.allocator, 4);
+    defer t.allocator.free(g4d);
+    const g4ds = try downGroupedSnaxSourceAlloc(t.allocator, 4);
+    defer t.allocator.free(g4ds);
+    const g2p = try pairPreparedGroupedSourceAlloc(t.allocator, 2);
+    defer t.allocator.free(g2p);
+    const g2ps = try pairPreparedGroupedSnaxSourceAlloc(t.allocator, 2);
+    defer t.allocator.free(g2ps);
+    const g4p = try pairPreparedGroupedSourceAlloc(t.allocator, 4);
+    defer t.allocator.free(g4p);
+    const g4ps = try pairPreparedGroupedSnaxSourceAlloc(t.allocator, 4);
+    defer t.allocator.free(g4ps);
+    const sources = [_][]const u8{
         DOWN_PREPARED_SOURCE,
         PAIR_GEMV_PREPARED_SOURCE,
-        downGroupedSource(2),
-        downGroupedSnaxSource(2),
-        downGroupedSource(4),
-        downGroupedSnaxSource(4),
-        pairPreparedGroupedSource(2),
-        pairPreparedGroupedSnaxSource(2),
-        pairPreparedGroupedSource(4),
-        pairPreparedGroupedSnaxSource(4),
+        g2d,
+        g2ds,
+        g4d,
+        g4ds,
+        g2p,
+        g2ps,
+        g4p,
+        g4ps,
     };
-    inline for (sources) |base| {
-        const ct = comptime withNsg(base);
+    for (sources) |base| {
         const rt = try withNsgAlloc(t.allocator, base);
         defer t.allocator.free(rt);
-        try t.expectEqualStrings(ct, rt);
-        try t.expect(std.mem.indexOf(u8, ct, "uint(NSG)") != null);
-        try t.expect(std.mem.indexOf(u8, ct, "SGS_CAP") != null);
-        try t.expect(std.mem.indexOf(u8, ct, "constexpr uint SGS = 4u;") == null);
+        try t.expect(std.mem.indexOf(u8, rt, "uint(NSG)") != null);
+        try t.expect(std.mem.indexOf(u8, rt, "SGS_CAP") != null);
+        try t.expect(std.mem.indexOf(u8, rt, "constexpr uint SGS = 4u;") == null);
     }
 }

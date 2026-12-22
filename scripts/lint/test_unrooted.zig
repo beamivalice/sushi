@@ -30,6 +30,7 @@ const roots = [_][]const u8{
     "tests_host_core.zig",
     "test_rest.zig",
     "trellis/root.zig",
+    "trellis/sources/root.zig",
     "bento/root.zig",
     "bento/codecs/mxfp8.zig",
     "sushibar_main.zig",

@@ -2,16 +2,17 @@
 //! `src/tensor/metallib_trellis*.zig` (no upward, lateral, host/MLX-in-leaf, `expert_trellis.zig`-in-leaf,
 //! or concrete-architecture `@import`s, directly or inside functions/tests):
 //!
-//!   Trellis pure Metal codegen/source leaves (zero `tensor_host`, zero `expert_trellis.zig`, zero policy/dispatch):
-//!     Tier 0: `src/trellis/kernels_source_f16.zig`   -> `std` / `builtin` only
-//!     Tier 1: `src/trellis/kernels_source_i8.zig`    -> Tier 0 (disjoint from `kernels_source_fused.zig`)
-//!             `src/trellis/kernels_source_fused.zig` -> Tier 0 (disjoint from `kernels_source_i8.zig`)
-//!     Tier 2: `src/trellis/rate_groups_kernels.zig`  -> Tiers 0..1 only
-//!             `src/trellis/project_rows_source.zig`  -> Tier 0 (`kernels_source_f16.zig`) and `policy.zig` only
+//!   Trellis pure Metal codegen/source leaves under `src/trellis/sources/` (zero `tensor_host`, zero `sushi_trellis`):
+//!     Tier 0: `src/trellis/sources/kernels_source_f16.zig`   -> `std` / `builtin` only
+//!     Tier 1: `src/trellis/sources/kernels_source_i8.zig`    -> Tier 0 (disjoint from `kernels_source_fused.zig`)
+//!             `src/trellis/sources/kernels_source_fused.zig` -> Tier 0 (disjoint from `kernels_source_i8.zig`)
+//!     Tier 2: `src/trellis/sources/rate_groups_kernels.zig`  -> Tiers 0..1 only
+//!             `src/trellis/sources/project_rows_source.zig`  -> Tier 0 (`kernels_source_f16.zig`) and `policy.zig` only
+//!     Other `src/trellis/sources/*.zig` -> `std`/`builtin`/`sushi_device`/`sushi_trellis_spec` and `src/trellis/sources/*.zig` only
 //!
 //!   Pure host device/policy leaves (MLX-free, zero `expert_trellis.zig`, zero codegen/dispatch):
-//!     `src/device.zig`         -> `std` / `builtin` / `root` (unit-identity introspection only)
-//!     `src/trellis/policy.zig` -> `std` / `builtin` / `sushi_device` only
+//!     `src/device.zig`                 -> `std` / `builtin` / `root` (unit-identity introspection only)
+//!     `src/trellis/sources/policy.zig` -> `std` / `builtin` / `sushi_device` only
 //!
 //!   Trellis host dispatch & rate groups:
 //!     `src/trellis/expert_trellis_kernels.zig` -> never imports `rate_groups*`, `project_rows.zig`, `root.zig`,
@@ -20,8 +21,8 @@
 //!                                                 `fold_gated.zig`, `coop_rows2.zig`, or `prefill_grid.zig`
 //!     Every `src/trellis/*.zig`                -> never imports a `.zig` file outside `src/trellis/` (including arch dirs)
 //!
-//!   Metallib Trellis compilation units (strict 3-tier acyclic DAG):
-//!     Tier 0: `src/tensor/metallib_trellis_common.zig` -> `metallib_custom.zig`, `metallib_spec.zig`, `sushi_trellis`
+//!   Metallib Trellis compilation units (strict 3-tier acyclic DAG, zero runtime `sushi_trellis`):
+//!     Tier 0: `src/tensor/metallib_trellis_common.zig` -> `metallib_custom.zig`, `metallib_spec.zig`, `sushi_trellis_sources`
 //!     Tier 1: `src/tensor/metallib_trellis_{dense,moe,rg}.zig` (mutually disjoint) -> Tier 0 + Tier 0's allowed
 //!     Tier 2: `src/tensor/metallib_trellis.zig`        -> Tiers 0..1 + Tier 0's allowed
 const std = @import("std");
@@ -39,6 +40,7 @@ const Role = enum {
     project_rows_source,
     device_leaf,
     policy_leaf,
+    sources_other,
     kernels_dispatch,
     rate_groups_dispatch,
     other_trellis,
@@ -48,13 +50,14 @@ const Role = enum {
 };
 
 fn roleOf(file: []const u8) ?Role {
-    if (std.mem.eql(u8, file, "src/trellis/kernels_source_f16.zig")) return .source_f16;
-    if (std.mem.eql(u8, file, "src/trellis/kernels_source_i8.zig")) return .source_i8;
-    if (std.mem.eql(u8, file, "src/trellis/kernels_source_fused.zig")) return .source_fused;
-    if (std.mem.eql(u8, file, "src/trellis/rate_groups_kernels.zig")) return .rg_kernels;
-    if (std.mem.eql(u8, file, "src/trellis/project_rows_source.zig")) return .project_rows_source;
+    if (std.mem.eql(u8, file, "src/trellis/sources/kernels_source_f16.zig")) return .source_f16;
+    if (std.mem.eql(u8, file, "src/trellis/sources/kernels_source_i8.zig")) return .source_i8;
+    if (std.mem.eql(u8, file, "src/trellis/sources/kernels_source_fused.zig")) return .source_fused;
+    if (std.mem.eql(u8, file, "src/trellis/sources/rate_groups_kernels.zig")) return .rg_kernels;
+    if (std.mem.eql(u8, file, "src/trellis/sources/project_rows_source.zig")) return .project_rows_source;
     if (std.mem.eql(u8, file, "src/device.zig")) return .device_leaf;
-    if (std.mem.eql(u8, file, "src/trellis/policy.zig")) return .policy_leaf;
+    if (std.mem.eql(u8, file, "src/trellis/sources/policy.zig")) return .policy_leaf;
+    if (std.mem.startsWith(u8, file, "src/trellis/sources/")) return .sources_other;
     if (std.mem.eql(u8, file, "src/trellis/expert_trellis_kernels.zig")) return .kernels_dispatch;
     if (std.mem.eql(u8, file, "src/trellis/rate_groups.zig")) return .rate_groups_dispatch;
     if (std.mem.startsWith(u8, file, "src/trellis/")) return .other_trellis;
@@ -68,32 +71,33 @@ fn roleOf(file: []const u8) ?Role {
 
 const std_only_modules = [_][]const u8{ "std", "builtin" };
 const device_leaf_modules = [_][]const u8{ "std", "builtin", "root" };
+const allowed_sources_modules = [_][]const u8{ "std", "builtin", "sushi_device", "sushi_trellis_spec" };
 
 const allowed_source_tier1 = [_][]const u8{
-    "src/trellis/kernels_source_f16.zig",
+    "src/trellis/sources/kernels_source_f16.zig",
 };
 
 const allowed_rg_kernels = [_][]const u8{
-    "src/trellis/kernels_source_f16.zig",
-    "src/trellis/kernels_source_i8.zig",
-    "src/trellis/kernels_source_fused.zig",
+    "src/trellis/sources/kernels_source_f16.zig",
+    "src/trellis/sources/kernels_source_i8.zig",
+    "src/trellis/sources/kernels_source_fused.zig",
 };
 
 const allowed_project_rows_source = [_][]const u8{
-    "src/trellis/kernels_source_f16.zig",
-    "src/trellis/policy.zig",
+    "src/trellis/sources/kernels_source_f16.zig",
+    "src/trellis/sources/policy.zig",
 };
 
 const allowed_policy_modules = [_][]const u8{ "std", "builtin", "sushi_device" };
 
 const forbidden_kernels_dispatch = [_][]const u8{
     "src/trellis/rate_groups.zig",
-    "src/trellis/rate_groups_kernels.zig",
+    "src/trellis/sources/rate_groups_kernels.zig",
     "src/trellis/rate_groups_test.zig",
     "src/trellis/expert_trellis_kernels_test.zig",
     "src/trellis/geometry_5120x2304_test.zig",
     "src/trellis/project_rows.zig",
-    "src/trellis/project_rows_source.zig",
+    "src/trellis/sources/project_rows_source.zig",
     "src/trellis/project_rows_dispatch.zig",
     "src/trellis/project_rows_finish.zig",
     "src/trellis/project_rows_i8.zig",
@@ -126,7 +130,7 @@ const forbidden_rate_groups_dispatch = [_][]const u8{
     "src/trellis/prefill_grid.zig",
 };
 
-const allowed_metallib_modules = [_][]const u8{ "std", "builtin", "sushi_trellis", "sushi_device" };
+const allowed_metallib_modules = [_][]const u8{ "std", "builtin", "sushi_trellis_sources", "sushi_device" };
 
 const allowed_metallib_common = [_][]const u8{
     "src/tensor/metallib_custom.zig",
@@ -232,6 +236,18 @@ fn violationFor(arena: std.mem.Allocator, role: Role, dir: []const u8, target: [
             }
             return "trellis/policy.zig may only import sushi_device (no .zig, codegen, expert_trellis, dispatch, or arch imports)";
         },
+        .sources_other => {
+            if (!is_zig) {
+                if (!contains(&allowed_sources_modules, target)) {
+                    return "src/trellis/sources/ modules must stay zero-host (only std, builtin, sushi_device, or sushi_trellis_spec)";
+                }
+                return null;
+            }
+            if (!std.mem.startsWith(u8, resolved, "src/trellis/sources/")) {
+                return "src/trellis/sources/ modules cannot import runtime src/trellis/ or external .zig files";
+            }
+            return null;
+        },
         .kernels_dispatch => {
             if (!is_zig) return null;
             if (!std.mem.startsWith(u8, resolved, "src/trellis/")) {
@@ -262,7 +278,7 @@ fn violationFor(arena: std.mem.Allocator, role: Role, dir: []const u8, target: [
         .metallib_common => {
             if (!is_zig) {
                 if (!contains(&allowed_metallib_modules, target)) {
-                    return "metallib_trellis_common.zig may only import std, builtin, or sushi_trellis";
+                    return "metallib_trellis_common.zig may only import std, builtin, sushi_device, or sushi_trellis_sources";
                 }
                 return null;
             }
@@ -274,7 +290,7 @@ fn violationFor(arena: std.mem.Allocator, role: Role, dir: []const u8, target: [
         .metallib_unit => {
             if (!is_zig) {
                 if (!contains(&allowed_metallib_modules, target)) {
-                    return "metallib_trellis compilation unit may only import std, builtin, or sushi_trellis";
+                    return "metallib_trellis compilation unit may only import std, builtin, sushi_device, or sushi_trellis_sources";
                 }
                 return null;
             }
@@ -286,7 +302,7 @@ fn violationFor(arena: std.mem.Allocator, role: Role, dir: []const u8, target: [
         .metallib_top => {
             if (!is_zig) {
                 if (!contains(&allowed_metallib_modules, target)) {
-                    return "metallib_trellis.zig may only import std, builtin, or sushi_trellis";
+                    return "metallib_trellis.zig may only import std, builtin, sushi_device, or sushi_trellis_sources";
                 }
                 return null;
             }

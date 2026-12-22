@@ -3,12 +3,13 @@ const mlx = @import("tensor_host").tensor;
 const host_side = @import("host_side.zig");
 const kernel_src = @import("kernel_source.zig");
 const kernels = @import("expert_trellis_kernels.zig");
-const policy = @import("policy.zig");
-const src = @import("project_rows_source.zig");
-const facade = @import("project_rows.zig");
+const sources = @import("sushi_trellis_sources");
+const policy = sources.policy;
+const src = sources.project_rows_source;
+const types = @import("types.zig");
 
 const RowsGeom = policy.RowsGeom;
-const RowsLaunch = facade.RowsLaunch;
+const RowsLaunch = types.RowsLaunch;
 const rowsFolds = policy.rowsFolds;
 
 const ROWS_HELPERS = src.ROWS_HELPERS;
@@ -69,7 +70,7 @@ var rows_finish_row_major_kernel: ?mlx.mlx_fast_metal_kernel = null;
 
 /// The first columns of a stacked launch's output to leave rms-normed: `w` `[cols]` in the output's dtype, `eps` an
 /// f32 array whose first value is the norm's epsilon.
-pub const Norm = struct { w: mlx.mlx_array, eps: mlx.mlx_array, cols: c_int };
+pub const Norm = types.Norm;
 
 /// Whether `launchRowsNormed` serves `l` under `g` with `bounds` and `norm`: a one-bank launch with a finish, its row
 /// one threadgroup wide, the normed columns its first segment, in `w`'s dtype.
@@ -110,14 +111,14 @@ pub fn rowsFinishRms(s: mlx.mlx_stream, part: mlx.mlx_array, svh: mlx.mlx_array,
 
 /// Tail-RoPE parameters for a query projection (`wq_b`): `hd` head dim (multiple of 128), `rd` rotated tail (multiple
 /// of 32), `freqs` `[rd/2]` f32, `pos` `[rows]` i32.
-pub const Rope = struct { freqs: mlx.mlx_array, pos: mlx.mlx_array, hd: c_int, rd: c_int };
+pub const Rope = types.Rope;
 
 /// Ring-update parameters for `launchRowsNormedRing`: norms + tail-rotates (+ optional fp8 QAT) the `kv` segment
 /// right after `norm.cols` and writes it into `ring` `[cap, kv_dim]` in the same finish dispatch.
 /// When `qout_in_place` is set on the Cooler engine stream, writes `qout` and updates `ring` in place with zero copy.
-pub const KvRing = struct { kw: mlx.mlx_array, freqs: mlx.mlx_array, pos: mlx.mlx_array, ring: mlx.mlx_array, cap: c_int, kv_dim: c_int, rd: c_int, qat: bool, qout_in_place: mlx.mlx_array = .{} };
+pub const KvRing = types.KvRing;
 
-pub const NormedRingOut = struct { q: mlx.mlx_array, ring: mlx.mlx_array, in_place: bool = false };
+pub const NormedRingOut = types.NormedRingOut;
 
 pub fn normedRingFits(l: RowsLaunch, g: RowsGeom, bounds: [3]c_int, norm: Norm, kr: KvRing) bool {
     if (l.thru or !normedFits(l, g, bounds, norm)) return false;
@@ -217,7 +218,7 @@ pub fn rowsFinishRope(s: mlx.mlx_stream, part: mlx.mlx_array, svh: mlx.mlx_array
 
 /// The streams a one-bank launch's row is expanded into by its finish: `x` `[rows, hc, out]` in the output's dtype,
 /// `post` `[rows, hc]` and `comb` `[rows, hc, hc]` in f32. The launch then gives `[rows, hc, out]`.
-pub const Expand = struct { x: mlx.mlx_array, post: mlx.mlx_array, comb: mlx.mlx_array };
+pub const Expand = types.Expand;
 
 /// Most streams a finish expands into.
 pub const EXPAND_MAX_HC: c_int = 8;

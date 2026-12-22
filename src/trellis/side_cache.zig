@@ -5,7 +5,7 @@
 const std = @import("std");
 const mlx = @import("tensor_host").tensor;
 const host_side = @import("host_side.zig");
-const expectError = @import("test_expect.zig").expectError;
+const expectError = @import("sushi_trellis_sources").test_expect.expectError;
 
 const Node = struct {
     drop: ?*const fn (*Node, u1) void = null,

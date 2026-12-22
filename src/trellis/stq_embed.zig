@@ -6,10 +6,10 @@
 //! plus a fused single-token in-register Hadamard kernel (`Gather.rowFromId`, 64× less work and zero 64 KiB
 //! `had_table` upload). Uses ONE shared set of metallib PSOs (`sushi_trellis_stq_embed_*`) for all archs.
 const std = @import("std");
-const trellis_call = @import("call.zig");
 const mlx = @import("tensor_host").tensor;
 const host_side = @import("host_side.zig");
-const format = @import("expert_trellis.zig");
+const sources = @import("sushi_trellis_sources");
+const format = sources.format;
 const trunk_gemm = @import("trunk_gemm.zig");
 const stq_bank = @import("stq_bank.zig");
 const Arr = mlx.mlx_array;
@@ -20,9 +20,9 @@ const block = format.HAD_DIM;
 pub const group_blocks: usize = 32;
 
 /// Canonical shared metallib kernel names (single set across all archs, eliminating per-arch duplicate PSOs).
-pub const COLS_KERNEL_NAME: [:0]const u8 = "sushi_trellis_stq_embed_cols";
-pub const ROWS_KERNEL_NAME: [:0]const u8 = "sushi_trellis_stq_embed_rows";
-pub const ROW_FROM_ID_KERNEL_NAME: [:0]const u8 = "sushi_trellis_stq_embed_row_from_id";
+pub const COLS_KERNEL_NAME = sources.stq_embed.COLS_KERNEL_NAME;
+pub const ROWS_KERNEL_NAME = sources.stq_embed.ROWS_KERNEL_NAME;
+pub const ROW_FROM_ID_KERNEL_NAME = sources.stq_embed.ROW_FROM_ID_KERNEL_NAME;
 
 /// The blocks a group of `n` launches at: a power of two, so the decode's width (a kernel template) takes one of six
 /// values, each warmed at load (`warmKernels`). Rows past `n` repeat its last block and are read by no token.
@@ -30,62 +30,9 @@ pub fn launchBlocks(n: usize) usize {
     return std.math.ceilPowerOfTwoAssert(usize, @max(n, 1));
 }
 
-/// `hadamard128` down a column: each output `c` the sum over `k` ascending of `had[k][c] · v[k]`, one product then
-/// one add a term. Thread (c, o, ch) writes block `o / 128`'s row `ch · 128 + c` at column `o % 128`.
-pub const COLS_SOURCE: [:0]const u8 =
-    \\#pragma clang fp contract(off)
-    \\const uint c = thread_position_in_grid.x, o = thread_position_in_grid.y, ch = thread_position_in_grid.z;
-    \\const device half *col = d + (size_t)o * uint(DIM) + ch * 128u;
-    \\float acc = 0.0f;
-    \\for (uint k = 0; k < 128u; ++k) acc = acc + had[k * 128u + c] * float(col[k]);
-    \\x[((size_t)(o / 128u) * uint(DIM) + ch * 128u + c) * 128u + o % 128u] = acc;
-;
-
-/// `hadamard128` along a row at the token's column, then the row's `suh` times the column's `svh`.
-pub const ROWS_SOURCE: [:0]const u8 =
-    \\#pragma clang fp contract(off)
-    \\const uint i = thread_position_in_grid.x, t = thread_position_in_grid.y;
-    \\if (i >= uint(DIM)) return;
-    \\const uint slot = uint(sel[2u * t]), id = uint(sel[2u * t + 1u]), col = id % 128u;
-    \\const device float *row = x + ((size_t)slot * uint(DIM) + i) * 128u;
-    \\float acc = 0.0f;
-    \\for (uint k = 0; k < 128u; ++k) acc = acc + had[k * 128u + col] * row[k];
-    \\e[(size_t)t * uint(DIM) + i] = acc * (float(suh[i]) * float(svh[id]));
-;
-
-/// Fused single-token Hadamard-128 (`rowFromId`): computes the row Hadamard along `o = 0..127` for the single column
-/// `col = id % 128` first, then the column Hadamard down `k = 0..127`, using `popcount` signs in registers (64× less
-/// work than `COLS_SOURCE` + `ROWS_SOURCE` and zero 64 KiB `had_table` host upload).
-pub const ROW_FROM_ID_SOURCE: [:0]const u8 =
-    \\#pragma clang fp contract(off)
-    \\const uint tid = thread_index_in_threadgroup;
-    \\const uint ch = threadgroup_position_in_grid.x;
-    \\const uint id = uint(id_arr[0]);
-    \\const uint col = id % 128u;
-    \\constexpr float HSCALE = 0.08838834764831845f;
-    \\threadgroup float tmp[128];
-    \\{
-    \\  const uint k = tid;
-    \\  float acc = 0.0f;
-    \\  const device half *col_ptr = d + ch * 128u + k;
-    \\  for (uint o = 0u; o < 128u; ++o) {
-    \\    const float h = ((metal::popcount(o & col) & 1u) ? -HSCALE : HSCALE);
-    \\    acc = acc + h * float(col_ptr[size_t(o) * uint(DIM)]);
-    \\  }
-    \\  tmp[k] = acc;
-    \\}
-    \\threadgroup_barrier(metal::mem_flags::mem_threadgroup);
-    \\{
-    \\  const uint c = tid;
-    \\  float acc = 0.0f;
-    \\  for (uint k = 0u; k < 128u; ++k) {
-    \\    const float h = ((metal::popcount(k & c) & 1u) ? -HSCALE : HSCALE);
-    \\    acc = acc + h * tmp[k];
-    \\  }
-    \\  const uint i = ch * 128u + c;
-    \\  e[i] = acc * (float(suh[i]) * float(svh[id]));
-    \\}
-;
+pub const COLS_SOURCE = sources.stq_embed.COLS_SOURCE;
+pub const ROWS_SOURCE = sources.stq_embed.ROWS_SOURCE;
+pub const ROW_FROM_ID_SOURCE = sources.stq_embed.ROW_FROM_ID_SOURCE;
 
 const KernelDef = struct {
     name: [*:0]const u8,
@@ -298,7 +245,6 @@ pub const Gather = struct {
 
     /// Each id's row, f32 `[ids.len, dim]`, owned by the caller. An id past the vocabulary or malformed bank is refused.
     pub fn rows(self: Gather, gpa: std.mem.Allocator, s: mlx.mlx_stream, ids: []const u32) anyerror!Arr {
-        if (comptime trellis_call.remote) return trellis_call.call("stq_embed_Gather_rows", .{self, gpa, s, ids});
         const b = self.bank;
         const geom = try validateBankShape(b);
         const dim = geom.dim;
@@ -464,7 +410,6 @@ pub const Gather = struct {
     /// takes a device scalar/1-element token id array and returns FP32 `[1, dim]` (64× less work than `rows`,
     /// zero 64 KiB `had_table` upload). Caller owns the returned array.
     pub fn rowFromId(self: Gather, s: mlx.mlx_stream, id: Arr) anyerror!Arr {
-        if (comptime trellis_call.remote) return trellis_call.call("stq_embed_Gather_rowFromId", .{self, s, id});
         const b = self.bank;
         const geom = try validateBankShape(b);
         const dim = geom.dim;

@@ -1,5 +1,5 @@
 # sushi-test: tier=tool
-"""Write src/trellis/fixtures/exl3_pair1_tiles.safetensors: random packed PAIR1 tiles at every even rate from
+"""Write src/trellis/sources/fixtures/exl3_pair1_tiles.safetensors: random packed PAIR1 tiles at every even rate from
 K1.5 to K4, each decoded row-major by sashimi's numpy reference (`decode_packed_tile`). CPU only.
 
     python tests/dump_pair1_fixtures.py --sashimi <sashimi checkout>
@@ -16,7 +16,7 @@ import numpy as np
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument('--sashimi', type=Path, required=True)
-    ap.add_argument('--output', type=Path, default=Path('src/trellis/fixtures/exl3_pair1_tiles.safetensors'))
+    ap.add_argument('--output', type=Path, default=Path('src/trellis/sources/fixtures/exl3_pair1_tiles.safetensors'))
     ap.add_argument('--tiles', type=int, default=3)
     args = ap.parse_args()
     sys.path.insert(0, str(args.sashimi.resolve()))

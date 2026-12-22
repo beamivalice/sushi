@@ -2,16 +2,17 @@
 //! Invoked by thin `test "..."` wrappers in `project_rows.zig` so `build.zig`'s `exl3_test_bins` stays unchanged.
 const std = @import("std");
 const device = @import("sushi_device");
-const policy = @import("policy.zig");
-const exl3 = @import("expert_trellis.zig");
+const sources = @import("sushi_trellis_sources");
+const policy = sources.policy;
+const exl3 = sources.format;
 const mlx = @import("tensor_host").tensor;
 const host_side = @import("host_side.zig");
 const side_cache = @import("side_cache.zig");
 const kernels = @import("expert_trellis_kernels.zig");
-const src = @import("project_rows_source.zig");
+const src = sources.project_rows_source;
 const dispatch = @import("project_rows_dispatch.zig");
 const pr = @import("project_rows.zig");
-const expectError = @import("test_expect.zig").expectError;
+const expectError = sources.test_expect.expectError;
 
 const Mode = pr.Mode;
 const RowsGeom = pr.RowsGeom;

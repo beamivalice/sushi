@@ -142,11 +142,6 @@ pub fn addSushiMetallib(
     // Keep `.Debug`: post-Wave-A0a empirically `.Debug` = 9.7s compile + 3.2s run (12.9s)
     // vs `.ReleaseSafe` = 18.2s compile + 0.4s run (18.6s).
     const gen_opt: std.builtin.OptimizeMode = .Debug;
-    const trellis_host_stub = b.createModule(.{
-        .root_source_file = b.path("src/metallib_trellis_host.zig"),
-        .target = host,
-        .optimize = gen_opt,
-    });
     const gen_device_mod = b.createModule(.{
         .root_source_file = b.path("src/device.zig"),
         .target = host,
@@ -157,12 +152,11 @@ pub fn addSushiMetallib(
         .target = host,
         .optimize = gen_opt,
     });
-    const trellis_gen_mod = b.createModule(.{
-        .root_source_file = b.path("src/trellis/root.zig"),
+    const trellis_sources_gen_mod = b.createModule(.{
+        .root_source_file = b.path("src/trellis/sources/root.zig"),
         .target = host,
         .optimize = gen_opt,
         .imports = &.{
-            .{ .name = "tensor_host", .module = trellis_host_stub },
             .{ .name = "sushi_device", .module = gen_device_mod },
             .{ .name = "sushi_trellis_spec", .module = gen_trellis_spec_mod },
         },
@@ -180,7 +174,7 @@ pub fn addSushiMetallib(
             .optimize = gen_opt,
             .imports = &.{
                 .{ .name = "build_options", .module = gen_options.createModule() },
-                .{ .name = "sushi_trellis", .module = trellis_gen_mod },
+                .{ .name = "sushi_trellis_sources", .module = trellis_sources_gen_mod },
                 .{ .name = "sushi_device", .module = gen_device_mod },
             },
         }),

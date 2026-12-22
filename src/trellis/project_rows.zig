@@ -1,12 +1,12 @@
 //! EXL3 multi-row projection facade: public policy, types, constants, and re-exports over
 //! `project_rows_source.zig`, `project_rows_finish.zig`, `project_rows_i8.zig`, and `project_rows_dispatch.zig`.
 const device = @import("sushi_device");
-const trellis_call = @import("call.zig");
-const policy = @import("policy.zig");
-const mlx = @import("tensor_host").tensor;
+const types = @import("types.zig");
+const sources = @import("sushi_trellis_sources");
+const policy = sources.policy;
 const kernels = @import("expert_trellis_kernels.zig");
 
-pub const source = @import("project_rows_source.zig");
+pub const source = sources.project_rows_source;
 pub const finish = @import("project_rows_finish.zig");
 pub const row32_i8 = @import("project_rows_i8.zig");
 pub const dispatch = @import("project_rows_dispatch.zig");
@@ -22,40 +22,22 @@ const NaxSplit = policy.NaxSplit;
 
 /// What a launch reads in place of finished input rows: the partials of the launch before it, `xsplit` k-split parts a
 /// row of `xodim` columns a bank, finished to `xdt`. `xsplit` 0: plain rows.
-pub const Pending = struct { xsplit: c_int = 0, xodim: c_int = 0, xdt: mlx.mlx_dtype = .float32 };
+pub const Pending = types.Pending;
 
 /// What one multi-row launch reads off its operands: their shapes, the rate and `x`'s dtype.
 /// `in_dt`: explicit input dtype when different from `out_dt` (e.g. `.bfloat16` input with `.float32` output); null means `out_dt`.
 /// `thru`: f32 rows read through bf16 and outputs stored f32 as their bf16 rounding (`Mode.thru_bf16`; `out_dt` f32).
-pub const RowsLaunch = struct {
-    in_dim: c_int,
-    out_dim: c_int,
-    rows: c_int,
-    groups: c_int,
-    n: u32,
-    out_dt: mlx.mlx_dtype,
-    in_dt: ?mlx.mlx_dtype = null,
-    thru: bool = false,
-    ot_stride: c_int = 0,
-    ot_lo: c_int = 0,
-
-    pub fn xDt(self: RowsLaunch) mlx.mlx_dtype {
-        return self.in_dt orelse self.out_dt;
-    }
-};
+pub const RowsLaunch = types.RowsLaunch;
 
 /// Joined rows of a batch (`trunk.joinedRows`): a NAX or SMAT launch of any row total runs one of two pipelines.
 pub var dyn_rows: bool = false;
 pub fn setNaxForce(v: ?bool) void {
-    if (comptime trellis_call.remote) return trellis_call.call("project_rows_setNaxForce", .{v});
     nax_force = v;
 }
 pub fn setNaxGeomForce(v: ?NaxSplit) void {
-    if (comptime trellis_call.remote) return trellis_call.call("project_rows_setNaxGeomForce", .{v});
     nax_geom_force = v;
 }
 pub fn isDynRows() bool {
-    if (comptime trellis_call.remote) return trellis_call.call("project_rows_isDynRows", .{});
     return dyn_rows;
 }
 /// A bench arm: null follows the mode, a value forces the NAX arm on or off at every width.
@@ -70,27 +52,22 @@ pub fn geomRowsMax(g: RowsGeom) c_int {
 }
 
 pub fn exactRowsMax() c_int {
-    if (comptime trellis_call.remote) return trellis_call.call("project_rows_exactRowsMax", .{});
     return policy.exactRowsMax(device.current(), .{ .gemm_nax_failed = kernels.gemm_nax_failed });
 }
 
 pub fn rowsMax(mode: Mode) c_int {
-    if (comptime trellis_call.remote) return trellis_call.call("project_rows_rowsMax", .{mode});
     return policy.rowsMax(mode, device.current(), .{ .gemm_nax_failed = kernels.gemm_nax_failed });
 }
 
 pub fn rowsGeometry(in_dim: c_int, out_dim: c_int, rows: c_int, groups: c_int, n: c_int, mode: Mode) RowsGeom {
-    if (comptime trellis_call.remote) return trellis_call.call("project_rows_rowsGeometry", .{in_dim, out_dim, rows, groups, n, mode});
     return policy.rowsGeometry(in_dim, out_dim, rows, groups, n, mode, device.current(), nax_force, nax_geom_force, .{ .gemm_nax_failed = kernels.gemm_nax_failed, .smat_force = smat_force });
 }
 
 pub fn rowsGeometryArm(in_dim: c_int, out_dim: c_int, rows: c_int, groups: c_int, n: c_int, nax: bool, smat: bool) RowsGeom {
-    if (comptime trellis_call.remote) return trellis_call.call("project_rows_rowsGeometryArm", .{in_dim, out_dim, rows, groups, n, nax, smat});
     return policy.rowsGeometryArm(in_dim, out_dim, rows, groups, n, nax, smat, device.current(), nax_geom_force);
 }
 
 pub fn rowsGeometryFor(in_dim: c_int, out_dim: c_int, rows: c_int, groups: c_int, n: c_int, nax: bool) RowsGeom {
-    if (comptime trellis_call.remote) return trellis_call.call("project_rows_rowsGeometryFor", .{in_dim, out_dim, rows, groups, n, nax});
     return policy.rowsGeometryFor(in_dim, out_dim, rows, groups, n, nax, device.current(), nax_geom_force);
 }
 
