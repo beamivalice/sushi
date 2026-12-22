@@ -294,7 +294,7 @@ pub fn sealFloorBytesImpl(
     terms: ledger.RequestTerms,
     served_ctx: u32,
 ) u64 {
-    const vision_headroom: u64 = if (config.keeps_tower) arch_media.largestImageEncodeBytes(config) else 0;
+    const vision_headroom: u64 = if (config.keeps_tower) arch_media.largestImageEncodeBytes(config) +| config.vision_attach_bytes else 0;
     return @min(budget, model_bill_bytes +| @as(u64, @max(1, config.max_concurrent)) *| terms.at(served_ctx) +| vision_headroom);
 }
 
@@ -345,7 +345,7 @@ pub fn reservation(config: *const ModelConfig, prompt_len: usize, max_tokens: u3
         const in = request_media.mediaInputs(config, d.images, d.videos);
         var rows: usize = 0;
         for (d.blocks) |b| rows += b.rows;
-        r.encode = arch_media.mediaBill(config, in.worst, 0, rows) orelse 0;
+        r.encode = (arch_media.mediaBill(config, in.worst, 0, rows) orelse 0) +| config.vision_attach_bytes;
         r.media = in.input_bytes;
     }
     return r;

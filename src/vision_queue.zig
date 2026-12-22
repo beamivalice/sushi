@@ -143,6 +143,10 @@ pub const MediaEncode = struct {
             // A refusal for memory is the request's own 503, as a prefill's is.
             if (std.mem.eql(u8, name, "TransientCapExceeded")) return error.TransientCapExceeded;
             if (std.mem.eql(u8, name, "OutOfMemory")) return error.OutOfMemory;
+            if (std.mem.eql(u8, name, "VisionWeightsMissing")) {
+                refusal.* = MediaRefusal.init(true, "vision encoding failed: this pack ships no usable vision tower weights", .{});
+                return error.MediaRefused;
+            }
             const fit = if (std.mem.eql(u8, name, vision_headroom_error)) (if (self.ctx.vision.fit_fault) |f| f(cfg, self.images, self.videos, self.rows, req.available_bytes) else null) else null;
             refusal.* = fit orelse MediaRefusal.init(true, "vision encoding failed: {s}", .{name});
             return error.MediaRefused;
@@ -461,6 +465,32 @@ fn encodeVideoGroup(vision_enc: *VisionEncoder, vid: VisionVideoPixels, t: u32) 
     return vision_enc.forwardVideoPatches(pixel_arr, 1, group.grid_h, group.grid_w);
 }
 
+/// True only when every block of `req` is a guaranteed raw-key embedding-cache hit: at least one image, no
+/// video and no audio, and every image undecoded with a planned grid whose cache entry's row count is the one
+/// its grid produces. Anything less certain reports false, so the caller attaches and encodes normally.
+fn everyBlockCached(req: *VisionEncodeRequest, vision_enc: *VisionEncoder) bool {
+    if (req.images.len == 0 or req.videos.len != 0 or req.audio.len != 0) return false;
+    const cfg = req.model.config orelse return false;
+    if (vision_enc.emb_cache.max_bytes == 0) return false;
+    const media_mod = @import("arch/media.zig");
+    const merge = media_mod.preproc(cfg).merge;
+    for (req.images) |im| {
+        if (!im.undecoded or im.grid_h == 0 or im.grid_w == 0) return false;
+        const hit = vision_enc.emb_cache.get(vision_emb_cache.keyEncoded(im.grid_h, im.grid_w, im.pixels)) orelse return false;
+        if (@as(usize, hit.rows) != media_mod.imageRows(cfg, merge, im.grid_h, im.grid_w)) return false;
+    }
+    return true;
+}
+
+/// The `error_name` an attach failure is reported under, keeping the classes `MediaEncode.finish` maps distinct.
+fn attachFailureName(err: anyerror) []const u8 {
+    return switch (err) {
+        error.OutOfMemory => "OutOfMemory",
+        error.MissingVisionWeights => "VisionWeightsMissing",
+        else => "VisionAttachFailed",
+    };
+}
+
 /// One vision encode as a cursor on the inference thread: each `step` encodes one image or one temporal-patch group of
 /// a video inside the encode's bill phase, and the step that says `.done` has set `req.result` or `req.error_name`.
 pub const EncodeRun = struct {
@@ -482,6 +512,7 @@ pub const EncodeRun = struct {
     /// The video frame group the next step encodes, inside the block at the cursor.
     group: u32 = 0,
     state: enum { opening, stepping, over } = .opening,
+    attached: bool = false,
 
     pub const Step = EncodeStep;
 
@@ -499,6 +530,7 @@ pub const EncodeRun = struct {
     pub fn end(self: *EncodeRun) void {
         const turn = arch_serve.turnFor(self.req.model.handle, self.req.model.config);
         defer turn.end();
+        self.releaseAttach();
         for (self.emb_parts.items) |e| freeVisionArray(e);
         self.emb_parts.deinit(self.req.allocator);
         self.emb_parts = .empty;
@@ -508,7 +540,14 @@ pub const EncodeRun = struct {
         self.state = .over;
     }
 
+    fn releaseAttach(self: *EncodeRun) void {
+        if (!self.attached) return;
+        self.attached = false;
+        if (self.req.model.vision_encoder) |ve| ve.detach();
+    }
+
     fn fail(self: *EncodeRun, name: []const u8) Step {
+        self.releaseAttach();
         for (self.emb_parts.items) |e| freeVisionArray(e);
         self.emb_parts.clearRetainingCapacity();
         if (self.media) |md| freeVisionArray(md);
@@ -529,22 +568,32 @@ pub const EncodeRun = struct {
         const vision_enc: *VisionEncoder = @ptrCast(@alignCast(vision_enc_raw));
         // A test's hook stands in for the encoder, whose handle it never reads.
         const hooked = @import("build_options").test_seams and (vision_block_test_hook != null or video_group_test_hook != null);
+        var all_cached = false;
+        var effective_bill = req.bill_bytes;
         if (self.state == .opening) {
             if (req.images.len == 0 and req.videos.len == 0 and req.audio.len == 0) return self.fail("EmptyImages");
-            if (req.bill_bytes > 0) if (self.ctx.vision.encode_available) |available_fn| if (req.model.config) |cfg| if (cfg.static_ledger == null) {
+            all_cached = !hooked and vision_enc.dynamic != null and everyBlockCached(req, vision_enc);
+            if (all_cached) if (req.model.config) |cfg| {
+                effective_bill = req.bill_bytes -| cfg.vision_attach_bytes;
+            };
+            if (effective_bill > 0) if (self.ctx.vision.encode_available) |available_fn| if (req.model.config) |cfg| if (cfg.static_ledger == null) {
                 const available = available_fn(cfg);
-                if (req.bill_bytes > available) {
+                if (effective_bill > available) {
                     req.available_bytes = available;
                     return self.fail(vision_headroom_error);
                 }
             };
             if (req.order.len > 0 and req.order.len != req.images.len + req.videos.len) return self.fail("MediaOrderMismatch");
         }
-        if (req.model.config) |cfg| arch_serve.enterVision(req.bill_bytes, cfg);
+        if (req.model.config) |cfg| arch_serve.enterVision(effective_bill, cfg);
         defer if (req.model.config) |cfg| arch_serve.leaveVision(cfg);
         if (self.state == .opening) {
             self.state = .stepping;
-            if (!hooked and vision_enc.writesMedia()) {
+            if (!hooked and !self.attached and !all_cached) {
+                vision_enc.attach() catch |err| return self.fail(attachFailureName(err));
+                self.attached = true;
+            }
+            if (!hooked and (vision_enc.writesMedia() or (all_cached and vision_enc.tower == null and req.model.config != null and @import("arch/media.zig").writesMediaFor(req.model.config.?)))) {
                 const cfg = req.model.config orelse return self.fail("VisionEncoderNotLoaded");
                 if (req.model.handle == null) return self.fail("VisionEncoderNotLoaded");
                 if (req.audio.len > 0 or (req.videos.len > 0 and !vision_enc.supportsVideo())) return self.fail("NoVideoEncoder");
@@ -552,7 +601,10 @@ pub const EncodeRun = struct {
                 var rows: usize = 0;
                 for (req.images) |img| rows += arch_media.imageRows(cfg, merge, img.grid_h, img.grid_w);
                 for (req.videos) |vid| rows += @as(usize, vid.grid_t) * arch_media.imageRows(cfg, merge, vid.grid_h, vid.grid_w);
-                self.media = vision_enc.tower.?.makeMedia(rows) catch |err| return self.fail(mlx.settledErrorName(err));
+                self.media = blk: {
+                    if (vision_enc.tower) |*t| break :blk t.makeMedia(rows) catch |err| return self.fail(mlx.settledErrorName(err));
+                    break :blk arch_media.makeMediaFor(cfg, rows) catch |err| return self.fail(mlx.settledErrorName(err));
+                };
             }
         }
         const block = self.next_image + self.next_video;
@@ -1035,4 +1087,117 @@ test "EncodeRun caches image embeddings across rolling, duplicate, and video-int
     try testing.expectEqual(EncodeRun.Step.done, enc3.step());
     try @import("test_expect.zig").expectError(error.Cancelled, enc3.finish(&refusal));
     try testing.expect(!mlx.errorPending());
+}
+
+test "everyBlockCached is true only when every image is a guaranteed raw-key cache hit with matching rows" {
+    var cfg = ModelConfig{ .num_hidden_layers = 0, .qv_patch = 16, .qv_temporal_patch = 2 };
+    var encoder: VisionEncoder = .{
+        .allocator = testing.allocator,
+        .s = .{},
+        .emb_cache = vision_emb_cache.VisionEmbCache.init(testing.allocator, 65536),
+    };
+    defer encoder.emb_cache.deinit();
+    const model = EncodeTarget{
+        .config = &cfg,
+        .handle = null,
+        .vision_encoder = @ptrCast(@alignCast(&encoder)),
+    };
+
+    const grid_h: u32 = 32;
+    const grid_w: u32 = 32;
+    const expected_rows = arch_media.imageRows(&cfg, arch_media.preproc(&cfg).merge, grid_h, grid_w);
+    try testing.expect(expected_rows > 0);
+    const dummy_emb: [16]u8 = @splat(0);
+    const dt_raw: u32 = @intCast(@backingInt(mlx.mlx_dtype.float32));
+    encoder.emb_cache.putCopy(vision_emb_cache.keyEncoded(grid_h, grid_w, "cached-image"), @intCast(expected_rows), 4, dt_raw, &dummy_emb);
+
+    const images = [_]VisionImagePixels{.{ .pixels = "cached-image", .width = 32, .height = 32, .grid_h = grid_h, .grid_w = grid_w, .undecoded = true }};
+    var req = VisionEncodeRequest{ .model = model, .images = &images, .allocator = testing.allocator };
+
+    // One undecoded image whose raw-key hit carries exactly its grid's rows: the only true case.
+    try testing.expect(everyBlockCached(&req, &encoder));
+
+    // No images at all: nothing is cached, so the encode must still run.
+    req.images = &.{};
+    try testing.expect(!everyBlockCached(&req, &encoder));
+    req.images = &images;
+
+    // A video block alongside the hit: videos are never served from the raw-key cache here.
+    const videos = [_]VisionVideoPixels{.{ .pixels = "\x00\x00\x00\x00", .grid_t = 1, .grid_h = grid_h, .grid_w = grid_w }};
+    req.videos = &videos;
+    try testing.expect(!everyBlockCached(&req, &encoder));
+    req.videos = &.{};
+
+    // An audio clip alongside the hit: audio is not an image cache hit.
+    const audio_clips = [_][]const u8{"audio"};
+    req.audio = &audio_clips;
+    try testing.expect(!everyBlockCached(&req, &encoder));
+    req.audio = &.{};
+
+    // A disabled cache (max_bytes == 0) can guarantee nothing.
+    encoder.emb_cache.max_bytes = 0;
+    try testing.expect(!everyBlockCached(&req, &encoder));
+    encoder.emb_cache.max_bytes = 65536;
+
+    // An already-decoded image has no raw file bytes for the raw key to match.
+    const decoded_images = [_]VisionImagePixels{.{ .pixels = "cached-image", .width = 32, .height = 32, .grid_h = grid_h, .grid_w = grid_w, .undecoded = false }};
+    req.images = &decoded_images;
+    try testing.expect(!everyBlockCached(&req, &encoder));
+    req.images = &images;
+
+    // A key miss: this file was never cached.
+    const miss_images = [_]VisionImagePixels{.{ .pixels = "miss-image", .width = 32, .height = 32, .grid_h = grid_h, .grid_w = grid_w, .undecoded = true }};
+    req.images = &miss_images;
+    try testing.expect(!everyBlockCached(&req, &encoder));
+    req.images = &images;
+
+    // A hit whose rows disagree with the grid's rows must not skip the encode.
+    encoder.emb_cache.putCopy(vision_emb_cache.keyEncoded(grid_h, grid_w, "cached-image"), @intCast(expected_rows + 1), 4, dt_raw, &dummy_emb);
+    try testing.expect(!everyBlockCached(&req, &encoder));
+}
+
+test "attachFailureName keeps OutOfMemory and missing-weights distinct from generic attach failure" {
+    try testing.expectEqualStrings("OutOfMemory", attachFailureName(error.OutOfMemory));
+    try testing.expectEqualStrings("VisionWeightsMissing", attachFailureName(error.MissingVisionWeights));
+    try testing.expectEqualStrings("VisionAttachFailed", attachFailureName(error.FileNotFound));
+}
+
+test "EncodeRun.fail releases its dynamic attach and a following end does not detach again" {
+    // EncodeRun.begin takes the narrow EncodeContext view, as the other EncodeRun tests in this file build it.
+    const sch = EncodeContext{
+        .allocator = testing.allocator,
+        .io = testing.io,
+    };
+
+    var cfg = ModelConfig{ .num_hidden_layers = 0 };
+    var dir_bytes = [_]u8{ 'u', 'n', 'u', 's', 'e', 'd' };
+    var encoder: VisionEncoder = .{
+        .allocator = testing.allocator,
+        .s = .{},
+        .dynamic = .{ .config = cfg, .model_dir = &dir_bytes, .refs = 1 },
+    };
+    const model = EncodeTarget{
+        .config = &cfg,
+        .handle = null,
+        .vision_encoder = @ptrCast(@alignCast(&encoder)),
+    };
+
+    var req = VisionEncodeRequest{
+        .model = model,
+        .images = &.{},
+        .allocator = testing.allocator,
+    };
+    defer if (req.error_name) |e| testing.allocator.free(e);
+
+    var run = EncodeRun.begin(sch, &req);
+    run.attached = true;
+
+    try testing.expectEqual(EncodeRun.Step.done, run.fail("X"));
+    try testing.expectEqual(@as(u32, 0), encoder.dynamic.?.refs);
+    try testing.expect(!run.attached);
+
+    // end() after fail() must not release the attach a second time.
+    run.end();
+    try testing.expectEqual(@as(u32, 0), encoder.dynamic.?.refs);
+    try testing.expect(!run.attached);
 }

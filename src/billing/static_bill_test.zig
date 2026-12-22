@@ -302,6 +302,8 @@ test "static bill: sealFloorBytes preserves vision headroom when keeps_tower is 
     l.holdWhole(model_bill);
     _ = l.cede(budget);
     try testing.expectEqual(ledger.Verdict.admit, ledger.decide(l.snapshot(), terms.at(ctx) +| media_headroom));
+    cfg.vision_attach_bytes = 123 * mib;
+    try testing.expectEqual(@min(budget, vlm_floor +| cfg.vision_attach_bytes), sealFloorBytes(&cfg, budget, model_bill, terms, ctx));
 }
 
 test "static bill: holdBillProtecting subtracts live-protected parked entries from available headroom" {

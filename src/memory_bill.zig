@@ -64,6 +64,7 @@ pub const Options = struct {
     kv_quant_flag: ?kv_quant.KVQuantConfig = null,
     mtp_head_kv_quant: bool = false,
     vision_flag: ?bool = null,
+    vision_dynamic: ?bool = null,
     vision_bf16: bool = false,
     mtp_flag: ?bool = null,
     prefill_chunk_max: ?u32 = null,
@@ -222,6 +223,7 @@ pub fn parseArgs(args: []const []const u8) ParseResult {
     opts.kv_quant_flag = flags.kv_quant_flag;
     opts.mtp_head_kv_quant = flags.mtp_head_kv_quant;
     opts.vision_flag = if (flags.vision_on) true else if (flags.vision_off) false else null;
+    opts.vision_dynamic = if (flags.vision_dynamic) true else null;
     opts.vision_bf16 = flags.vision_bf16;
     opts.mtp_flag = if (flags.mtp_on) true else if (flags.mtp_off) false else null;
     opts.prefill_chunk_max = flags.prefill_chunk_max;
@@ -1413,7 +1415,10 @@ pub fn compute(
     });
     const resolve_env = resolveEnvFor(opts, machine);
     applyBillOptions(&config, opts, machine, bill_env, resolve_env);
-    load_settings.applyTableCacheSettings(&config, opts.table_cache, model_settings.overrideFor(allocator, io, abs_dir));
+    const model_override = model_settings.overrideFor(allocator, io, abs_dir);
+    load_settings.applyTableCacheSettings(&config, opts.table_cache, model_override);
+    config.overrides.vision = model_override.vision;
+    config.overrides.vision_dynamic = model_override.vision_dynamic;
 
     // Open checkpoint headers in a single pass (zero weight I/O).
     var catalog = try CheckpointCatalog.openWithOptions(allocator, io, abs_dir, .{
@@ -1497,9 +1502,26 @@ pub fn compute(
     // Vision default follows serve rules: on by default unless streaming without `vision_on_streamed`.
     const wants_stream_plan = streaming_layout != null and (opts.memory_budget_tenths > 0 or budget_choice.weight_cap_tenths > 0 or config.expertStreamingRequired());
     const vision_default = config.has_vision and (!wants_stream_plan or arch_config.fact(&config, "vision_on_streamed"));
-    const vision_choice = model_settings.VisionChoice.resolve(opts.vision_flag, null, vision_default);
-    const vision_on = config.has_vision and vision_choice.on;
-    config.keeps_tower = vision_on;
+    // Precedence mirrors serve (`visionChoiceFor`): the dry-load flag outranks the per-model
+    // `model-settings.json` row, which outranks the arch default — for on/off
+    // (`opts.vision_flag` > `model_override.vision`) and for dynamic
+    // (`opts.vision_dynamic` > `model_override.vision_dynamic` > the `vision_dynamic` arch fact).
+    // `opts.vision_dynamic` is `?bool`: null = omitted (the file row applies). A file `false`
+    // explicitly selects the resident tower over a dynamic arch default.
+    const dynamic_setting: ?bool = opts.vision_dynamic orelse model_override.vision_dynamic;
+    const vision_choice = model_settings.VisionChoice.resolve(
+        opts.vision_flag,
+        model_override.vision,
+        vision_default,
+        arch_config.fact(&config, "vision_dynamic"),
+        opts.vision_dynamic orelse false,
+        dynamic_setting,
+    );
+    const dynamic = vision_choice.dynamic and vision_choice.on and config.has_vision and arch_media.supportsDynamicTower(&config);
+    config.vision_dynamic = dynamic;
+    config.vision_attach_bytes = if (dynamic) arch_media.dynamicTowerBytes(&config) else 0;
+    const vision_on = config.has_vision and vision_choice.on and !dynamic;
+    config.keeps_tower = vision_on or dynamic;
     settings_resolve.resolveConcurrencyWith(&config, resolve_env);
     const available = resolve_env.total_mem_bytes orelse status.getTotalMemBytes();
     const kv_offload_budget: u64 = if (given_mem_budget > 0) effective_budget else if (budget_choice.weight_cap_bytes > 0) budget_choice.weight_cap_bytes else effective_budget;
@@ -1526,7 +1548,7 @@ pub fn compute(
         .kv_quant_name = kv_quant_owned.?,
         .engine = if (is_ledger) .cooler_static_bill else .mlx,
         .kv_bits = kv_bits,
-        .vision_on = vision_on,
+        .vision_on = vision_on or dynamic,
         .mtp_on = mtp_on,
         .max_concurrent = @max(1, config.max_concurrent),
         .shard_count = catalog.shards.len,
@@ -1592,7 +1614,7 @@ pub fn compute(
     report.kv_offload_active = config.kv_offload_active;
     report.kv_offload_slab_bytes = config.kv_offload_slab_bytes;
     report.host_restore_points_bytes = if (is_ledger) bills_policy.heldPointsBill(&config) else 0;
-    report.vision_encode_bytes = if (vision_on) arch_media.largestImageEncodeBytes(&config) else 0;
+    report.vision_encode_bytes = if (config.has_vision and vision_choice.on) arch_media.largestImageEncodeBytes(&config) +| config.vision_attach_bytes else 0;
 
     // Resolve chunk bounds (`--prefill-chunk-min` / `--prefill-chunk-max` or arch defaults).
     var bounds_buf: [256]u8 = undefined;

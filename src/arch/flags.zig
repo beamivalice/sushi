@@ -294,6 +294,7 @@ fn settingsFitWith(config: *const model.ModelConfig, stub: bool) model_settings.
         .arch = config.model_type,
         .streams_experts = config.supportsExpertStreaming(),
         .has_vision = config.has_vision,
+        .dynamic_vision = arch_config.fact(config, "vision_dynamic"),
         .engram_geometry = cacheGeometry(config),
         .has_engram = engramKind(config) != .none,
         .has_engram_scales = engramKind(config) == .scaled,

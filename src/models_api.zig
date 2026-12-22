@@ -1582,7 +1582,7 @@ const PropsSettings = struct {
     prefix_cache_volume_json: []const u8 = "",
     prefix_cache_ram_enabled: bool = true,
     /// The byte figures are a streamed load's (0 resident or off).
-    vision: struct { loaded: bool = false, source: []const u8 = "default", tower_bytes: u64 = 0, encode_bytes: u64 = 0 } = .{},
+    vision: struct { loaded: bool = false, source: []const u8 = "default", tower_bytes: u64 = 0, encode_bytes: u64 = 0, dynamic: bool = false, attach_bytes: u64 = 0 } = .{},
     memory_budget_tenths: u32 = 0,
     weight_budget_tenths: u32 = 0,
     loop: LoopProps = .{},
@@ -1594,6 +1594,8 @@ pub fn propsSettingsFor(lm: *LoadedModel) PropsSettings {
     const kv = kv_cache.config;
     // This model's own tier, the four numbers from one publish.
     const disk = lm.disk_stats.snapshot();
+    var vision_choice = model_load.visionChoiceFor(config, config.expert_streaming);
+    if (!config.vision_dynamic) vision_choice.dynamic_applied = false;
     return .{
         .engine = "sushi-cooler",
         .kv_quant = kv.wireName(),
@@ -1620,9 +1622,11 @@ pub fn propsSettingsFor(lm: *LoadedModel) PropsSettings {
         .prefix_cache_disk_written_bytes = disk.written,
         .vision = .{
             .loaded = lm.vision_encoder != null,
-            .source = model_load.visionChoiceFor(config, config.expert_streaming).sourceName(),
+            .source = vision_choice.sourceName(),
             .tower_bytes = config.expert_vision_tower_bytes,
             .encode_bytes = config.expert_vision_encode_bytes,
+            .dynamic = config.vision_dynamic,
+            .attach_bytes = config.vision_attach_bytes,
         },
         .memory_budget_tenths = if (config.expert_memory_budget_tenths > 0) config.expert_memory_budget_tenths else config.overrides.memory_budget_tenths,
         .weight_budget_tenths = if (config.expert_weight_budget_tenths > 0) config.expert_weight_budget_tenths else config.overrides.weight_budget_tenths,
@@ -1643,13 +1647,57 @@ test "/props names the drafter a load drafts with: the arch's own for a DSpark h
     try testing.expectEqualStrings("none", drafterPropsName(null));
 }
 
+test "/props does not claim --vision-dynamic for a load whose config.vision_dynamic is false, and labels a default-dynamic load 'default'" {
+    const t = std.testing;
+    const saved_flag = model_settings.shared().vision_flag;
+    const saved_dynamic = model_settings.shared().vision_dynamic_flag;
+    defer model_settings.shared().vision_flag = saved_flag;
+    defer model_settings.shared().vision_dynamic_flag = saved_dynamic;
+    model_settings.shared().vision_flag = null;
+    model_settings.shared().vision_dynamic_flag = true;
+
+    var cfg = model_mod.ModelConfig{ .model_type = "mistral5", .has_vision = true, .vision_dynamic = false, .static_prefill_chunk = 2048 };
+    var entry = model_registry_mod.LoadedModel{
+        .allocator = t.allocator,
+        .id = "test-pack",
+        .path = "/vision-dynamic-props-test/ready-row",
+        .bytes_on_disk = 0,
+        .arch_hint = .static("mistral5"),
+        .config = &cfg,
+        .weights = null,
+        .handle = null,
+        .tokenizer = null,
+        .chat_config = null,
+        .vision_encoder = null,
+        .drafter_path = "",
+        .drafter_block_size = 0,
+        .prefix_cache = null,
+        .refcount = std.atomic.Value(u32).init(0),
+        .last_used_ns = 0,
+        .bytes_resident = 0,
+        .state = .ready,
+        .error_name = null,
+    };
+    const settings = propsSettingsFor(&entry);
+    try t.expectEqualStrings("default", settings.vision.source);
+    try t.expect(!settings.vision.dynamic);
+
+    // No flag and no per-model setting on a mistral5 load the arch defaults to
+    // dynamic: /props reports dynamic, but its source is the default, not the flag.
+    model_settings.shared().vision_dynamic_flag = false;
+    cfg.vision_dynamic = true;
+    const default_settings = propsSettingsFor(&entry);
+    try t.expectEqualStrings("default", default_settings.vision.source);
+    try t.expect(default_settings.vision.dynamic);
+}
+
 fn js(s: []const u8) json_text.Str {
     return .{ .s = s };
 }
 
 /// The /props "settings" object: leading-comma fragment spliced before the props root close.
 pub fn settingsPropsJson(allocator: std.mem.Allocator, st: PropsSettings) ![]u8 {
-    const vision = try std.fmt.allocPrint(allocator, "{{\"loaded\":{},\"source\":{f},\"streamed_tower_bytes\":{d},\"streamed_encode_bytes\":{d}}}", .{ st.vision.loaded, json_text.Str{ .s = st.vision.source }, st.vision.tower_bytes, st.vision.encode_bytes });
+    const vision = try std.fmt.allocPrint(allocator, "{{\"loaded\":{},\"source\":{f},\"streamed_tower_bytes\":{d},\"streamed_encode_bytes\":{d},\"dynamic\":{},\"attach_bytes\":{d}}}", .{ st.vision.loaded, json_text.Str{ .s = st.vision.source }, st.vision.tower_bytes, st.vision.encode_bytes, st.vision.dynamic, st.vision.attach_bytes });
     defer allocator.free(vision);
     const loop_json = try loopPropsJson(allocator, st.loop);
     defer allocator.free(loop_json);
@@ -1996,7 +2044,7 @@ test "queryModel: GET /props?model=<id> routes to that model, percent-decoded, a
 }
 
 test "settingsPropsJson: /props names the vision choice and a streamed tower's bill" {
-    const frag = try settingsPropsJson(testing.allocator, .{ .engine = "sushi-cooler", .kv_quant = "8", .prefill_chunk = 2048, .mtp_loaded = false, .mtp_default_on = false, .mtp_depth = 0, .mtp_adaptive = false, .max_mtp_ctx = 0, .drafter = "none", .max_concurrent = 1, .prefix_cache_mem_bytes = 0, .prefix_cache_disk_bytes = 0, .vision = .{ .loaded = true, .source = "--vision", .tower_bytes = 493_389_824, .encode_bytes = 5_000_000_000 } });
+    const frag = try settingsPropsJson(testing.allocator, .{ .engine = "sushi-cooler", .kv_quant = "8", .prefill_chunk = 2048, .mtp_loaded = false, .mtp_default_on = false, .mtp_depth = 0, .mtp_adaptive = false, .max_mtp_ctx = 0, .drafter = "none", .max_concurrent = 1, .prefix_cache_mem_bytes = 0, .prefix_cache_disk_bytes = 0, .vision = .{ .loaded = true, .source = "--vision-dynamic", .tower_bytes = 0, .encode_bytes = 5_000_000_000, .dynamic = true, .attach_bytes = 1_697_013_760 } });
     defer testing.allocator.free(frag);
     var config = model_mod.ModelConfig{};
     const body = try renderPropsBody(testing.allocator, &config, "", "4096", 1, 2, 3, 4, 5, 0, .{}, "", frag);
@@ -2005,9 +2053,11 @@ test "settingsPropsJson: /props names the vision choice and a streamed tower's b
     defer parsed.deinit();
     const vision = parsed.value.object.get("settings").?.object.get("vision").?.object;
     try testing.expect(vision.get("loaded").?.bool);
-    try testing.expectEqualStrings("--vision", vision.get("source").?.string);
-    try testing.expectEqual(@as(i64, 493_389_824), vision.get("streamed_tower_bytes").?.integer);
+    try testing.expectEqualStrings("--vision-dynamic", vision.get("source").?.string);
+    try testing.expectEqual(@as(i64, 0), vision.get("streamed_tower_bytes").?.integer);
     try testing.expectEqual(@as(i64, 5_000_000_000), vision.get("streamed_encode_bytes").?.integer);
+    try testing.expect(vision.get("dynamic").?.bool);
+    try testing.expectEqual(@as(i64, 1_697_013_760), vision.get("attach_bytes").?.integer);
 }
 
 test "settingsPropsJson: prefix_cache.volume names the cache volume, or nulls when it is unavailable" {

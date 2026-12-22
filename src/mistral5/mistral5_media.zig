@@ -128,12 +128,29 @@ pub fn initTower(a: Allocator, config: model.ModelConfig, weights: *@import("../
     return .{ .encoder = try vision.Tower.init(a, v, weights) };
 }
 
+pub fn supportsDynamicTower(config: *const model.ModelConfig) bool {
+    return claims(config);
+}
+pub fn dynamicTowerBytes(config: *const model.ModelConfig) u64 {
+    return @import("mistral5_load.zig").visionAttachBytes(config);
+}
+pub fn loadTowerWeights(allocator: Allocator, io: std.Io, model_dir: []const u8, config: *const model.ModelConfig) !@import("../model_weights.zig").Weights {
+    return @import("mistral5_load.zig").visionWeights(io, allocator, model_dir, config);
+}
+
 pub fn scratchBytes(config: *const model.ModelConfig, patches: u64) u64 {
     if (patches == 0) return 0;
     return vision.scratchBytes(patches, config.hidden_size) +| @import("../billing/policy.zig").BILL_MARGIN_BYTES;
 }
 pub fn mediaBill(config: *const model.ModelConfig, worst: u64, input_bytes: u64, rows: usize) u64 {
     return buffers.mediaBytes(config.hidden_size, rows, .bfloat16) +| input_bytes +| scratchBytes(config, worst);
+}
+
+/// The request's Media buffer sized from the config alone (its vision output width), for a fully cached encode
+/// that never attaches the tower; `Tower.makeMedia` with `encoder.v.dim` replaced by that config width.
+pub fn makeMediaFor(config: *const model.ModelConfig, rows: usize) !api.Arr {
+    const dim = if (config.qv_out_hidden != 0) config.qv_out_hidden else config.hidden_size;
+    return buffers.makeMedia(dim, rows, .bfloat16);
 }
 
 pub const Tower = struct {

@@ -292,6 +292,13 @@ pub const Plan = struct {
         return initWithOptions(src, config, load_vision, false);
     }
 
+    /// The vision tower alone, for one `--vision-dynamic` attach: no text schema, no consumed-count check.
+    pub fn initVision(src: *Source, config: *const Config) !Plan {
+        var self = Plan{ .src = src };
+        try schema.describeVision(config, &self);
+        return self;
+    }
+
     pub fn initWithOptions(src: *Source, config: *const Config, load_vision: bool, skip_trunk_experts: bool) !Plan {
         var self = Plan{ .src = src, .skip_trunk_experts = skip_trunk_experts };
         const a = src.arena.allocator();

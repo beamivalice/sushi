@@ -91,7 +91,7 @@ function installStubs(config) {
       case '/v1/models':
         if (stub.modelsDelay) await new Promise((r) => setTimeout(r, stub.modelsDelay));
         return json({ data: stub.noModels ? [] : [{ id: stub.modelId ?? 'org/test-model', state: 'ready', loaded: true, capabilities: ['chat'], context_length: 8192, bytes_resident: 3e9, meta: { kv_quant: 8 } }] });
-      case '/props': return json({ settings: { version: '9.9.9', mtp: {}, prefix_cache: { disk_bytes: 20 * 2 ** 30, disk_used_bytes: 2 * 2 ** 30, disk_written_bytes: 4 * 2 ** 30, disk_entries: 3 } }, memory: { available_bytes: 5e9, total_bytes: 128 * 2 ** 30 }, batching: { supported: true, max_group: 4 }, default_generation_settings: { n_ctx: 8192 } });
+      case '/props': return json({ settings: { version: '9.9.9', mtp: {}, vision: { loaded: true, source: '--vision-dynamic', streamed_tower_bytes: 0, streamed_encode_bytes: 0, dynamic: true, attach_bytes: 1697013760 }, prefix_cache: { disk_bytes: 20 * 2 ** 30, disk_used_bytes: 2 * 2 ** 30, disk_written_bytes: 4 * 2 ** 30, disk_entries: 3 } }, memory: { available_bytes: 5e9, total_bytes: 128 * 2 ** 30 }, batching: { supported: true, max_group: 4 }, default_generation_settings: { n_ctx: 8192 } });
       case '/v1/slots/cancel': return stub.cancelStatus === 404 ? json({ error: { message: 'No in-flight request matches that id' } }, 404) : json({ ok: true });
       case '/v1/tools': return json({ edit_default: false });
       case '/metrics/enable':
@@ -417,6 +417,7 @@ async function dashboardBugs(browser) {
       const box = await page.evaluate(() => { const b = document.getElementById('dashTip').getBoundingClientRect(); return { top: b.top, bottom: b.bottom, left: b.left, right: b.right, bar: document.getElementById('appTopbar').getBoundingClientRect().bottom, w: innerWidth, h: innerHeight }; });
       assert.ok(box.top >= box.bar, `${tile} at ${height}px: the fly-over starts below the top bar (${JSON.stringify(box)})`);
       assert.ok(box.bottom <= box.h && box.left >= 0 && box.right <= box.w, `${tile} at ${height}px: and stays inside the window (${JSON.stringify(box)})`);
+      if (tile === 'mem') assert.match(await textOf(page, 'dashTip'), /Image-reading part.*loaded only while processing images \(1\.58 GiB\)/, 'the memory tile tip names the image-reading part loaded only while processing images, with its size');
       await page.mouse.move(2, height - 2);
     }
     await context.close();

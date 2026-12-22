@@ -941,7 +941,7 @@ pub const LoadPipelines = struct {
         const total = registry.recipes().len;
         const archive_needed = with_archive and l.from_path and (!l.archive_loaded or total > l.archive_recipes);
         const manifest_needed = l.written_gen == null or registry.generationCount() != l.written_gen.?;
-        if (with_archive and !manifest_needed and !archive_needed) return;
+        if (!manifest_needed and !archive_needed) return;
         const opened: ?OpenedRoot = if (l.from_path) reopenRoot(l.io) else .{ .dir = l.root, .owned = false };
         const root = opened orelse {
             log.warn("[pipelines] manifest not written: the manifest root did not open\n", .{});
@@ -950,7 +950,7 @@ pub const LoadPipelines = struct {
         defer if (root.owned) root.dir.close(l.io);
         var dir_buf: [manifest.Key.dir_len]u8 = undefined;
         const dir = l.key.dirName(&dir_buf);
-        if (!with_archive or manifest_needed) {
+        if (manifest_needed) {
             if (!write(l.a, l.io, root.dir, l.key)) return;
             l.written_gen = registry.generationCount();
             log.info("[pipelines] manifest {s} written again with a later warm: {d} recipes\n", .{ dir, total });
@@ -1870,6 +1870,49 @@ test "pipelines: mid-load rewriteLate on warm same load defers disk write until 
         if (r.kind == .marker and std.mem.eql(u8, r.key, "tower/warm-deferred")) has_tower = true;
     }
     try t.expect(has_r1 and has_tower);
+}
+
+test "pipelines: post-load rewriteLate with no new recipe leaves the published manifest untouched, and with one rewrites it" {
+    const t = std.testing;
+    var tmp = t.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    defer registry.resetForTest();
+    registry.resetForTest();
+
+    var lp: LoadPipelines = .{};
+    const key: manifest.Key = .{ .scope = @splat('3'), .build = @splat('c') };
+    const r1: manifest.Recipe = .{ .kind = .stock, .function = "rms_loopedbfloat16", .key = "rms_loopedbfloat16" };
+    const late: manifest.Recipe = .{ .kind = .source, .function = "post_load_k", .text = "kernel void post_load_k() {}\n" };
+    const sentinel_sec: i96 = 1_000_000;
+
+    var p = lp.begin(t.allocator, t.io, tmp.dir, "", key, 0);
+    defer p.deinit();
+    try t.expect(!lp.settle(&p));
+    registry.record(r1);
+    lp.store(&p);
+    try t.expectEqual(key, lp.writtenKey().?);
+
+    var dir_buf: [manifest.Key.dir_len]u8 = undefined;
+    var path_buf: [64]u8 = undefined;
+    const rel_manifest = try std.fmt.bufPrint(&path_buf, "{s}/{s}", .{ key.dirName(&dir_buf), manifest.file_name });
+    try manifest.setWrittenForTest(t.io, tmp.dir, key, @intCast(sentinel_sec));
+
+    // A later warm that made nothing new (a dynamic tower's re-attach): no rewrite.
+    lp.rewriteLate();
+    try t.expectEqual(sentinel_sec, (try tmp.dir.statFile(t.io, rel_manifest, .{})).mtime.toSeconds());
+
+    // A recipe the published manifest does not hold: rewritten with it.
+    registry.record(late);
+    lp.rewriteLate();
+    try t.expect((try tmp.dir.statFile(t.io, rel_manifest, .{})).mtime.toSeconds() != sentinel_sec);
+    var found = try manifest.lookup(t.allocator, t.io, tmp.dir, key);
+    defer found.deinit();
+    try t.expect(found == .same);
+    var has_late = false;
+    for (found.same.recipes) |r| if (r.eql(late)) {
+        has_late = true;
+    };
+    try t.expect(has_late);
 }
 
 test "pipelines: failed, off-root, or write-error second load never contaminates prior published manifest" {

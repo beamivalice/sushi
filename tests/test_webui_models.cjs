@@ -1,7 +1,7 @@
 // sushi-test: tier=hermetic needs=node
 // Pure-Node headless contract tests for the 1.10 Models Page Redesign
 // (`src/webui/js/models.js` + `src/webui/js/admin.js` + `src/webui/body.html` + `src/webui/styles.css`):
-// 100% 27/27 key coverage from `src/settings_schema.zig` across 6 mutually exclusive domains,
+// 100% 29/29 key coverage from `src/settings_schema.zig` across 6 mutually exclusive domains,
 // arch gating, customized/unsaved/locked counts, All vs Customized filter, live SSD resize vs
 // reload Savebar, deprecated `ssd_budget_gb` 1-click remove & migrate, Model Hero meters & preview
 // banner tones, Available catalog filters, and CSS/XSS hygiene.
@@ -39,6 +39,7 @@ const ALL_SPECS = [
   { name: 'ssd_prefetch', type: 'int', min: 0, max: 100 },
   { name: 'preserve_thinking', type: 'bool' },
   { name: 'vision', type: 'bool' },
+  { name: 'vision_dynamic', type: 'bool' },
   { name: 'max_tokens', type: 'int', min: 1, max: 4294967295 },
   { name: 'temperature', type: 'number', min: 0, max: 2 },
   { name: 'top_p', type: 'number', min: 0, max: 1, min_exclusive: true },
@@ -320,7 +321,7 @@ function bootModelsHarness({ models = [], settingsModels = [], previews = [], ca
 }
 
 async function main() {
-  // 1. 100% 28/28 Setting Coverage against `src/settings_schema.zig` (`pub const model_keys`)
+  // 1. 100% 29/29 Setting Coverage against `src/settings_schema.zig` (`pub const model_keys`)
   let schemaKeyCount = 0;
   {
     const block = schemaZig.match(/pub const model_keys = \[_\]KeySpec\{([\s\S]*?)\n\};/);
@@ -328,7 +329,7 @@ async function main() {
     const schemaKeys = [...block[1].matchAll(/\.name\s*=\s*"([^"]+)"/g)].map((m) => m[1]);
     schemaKeyCount = schemaKeys.length;
     assert.ok(schemaKeys.includes('weight_budget_gb'), 'settings_schema.zig model_keys must include weight_budget_gb');
-    assert.equal(schemaKeys.length, 28, `expected 28 model_keys in settings_schema.zig, found ${schemaKeys.length}`);
+    assert.equal(schemaKeys.length, 29, `expected 29 model_keys in settings_schema.zig, found ${schemaKeys.length}`);
     const expectedKeys = schemaKeys;
 
     const ctx = vm.createContext({});
@@ -661,6 +662,30 @@ async function main() {
     assert.match(genD.summary, /Speculative: Off/, '--no-mtp ("off") must decode as Off');
     const runD = doms.find((d) => d.id === 'runtime');
     assert.match(runD.summary, /Vision: Off/, '--no-vision ("off") must decode as Off');
+    const dynModel = {
+      id: 'DynVision', state: 'ready', streaming: true,
+      keys: ['vision', 'vision_dynamic'],
+      settings: allSettings({ vision: keyState({ file: true, source: 'file' }), vision_dynamic: keyState({ file: true, source: 'file' }) }),
+    };
+    const dynDoms = SM.partitionDomains(dynModel, SM.filterVisibleSpecs(ALL_SPECS, dynModel, {}), { streamsExperts: true });
+    assert.match(dynDoms.find((d) => d.id === 'runtime').summary, /Vision: On \(only while processing images\)/, 'vision_dynamic on names loading only while processing images');
+    const defaultDynModel = {
+      id: 'DefaultDynVision', state: 'ready', streaming: true,
+      keys: ['vision', 'vision_dynamic'],
+      defaults: { vision: true, vision_dynamic: true },
+      settings: allSettings({ vision: keyState({ source: 'default' }), vision_dynamic: keyState({ source: 'default' }) }),
+    };
+    const defaultDynDoms = SM.partitionDomains(defaultDynModel, SM.filterVisibleSpecs(ALL_SPECS, defaultDynModel, {}), { streamsExperts: true });
+    assert.match(defaultDynDoms.find((d) => d.id === 'runtime').summary, /Vision: On \(only while processing images\)/, 'Mistral 5 default (defaults.vision_dynamic) resolves to loading only while processing images with no file/flag value');
+    const residentVisionModel = {
+      id: 'ResidentVision', state: 'ready', streaming: true,
+      keys: ['vision', 'vision_dynamic'],
+      defaults: { vision: true, vision_dynamic: true },
+      settings: allSettings({ vision: keyState({ file: true, source: 'file' }), vision_dynamic: keyState({ file: false, source: 'file' }) }),
+    };
+    const residentDoms = SM.partitionDomains(residentVisionModel, SM.filterVisibleSpecs(ALL_SPECS, residentVisionModel, {}), { streamsExperts: true });
+    assert.equal(residentDoms.find((d) => d.id === 'runtime').summary, 'Vision: On', 'explicit vision_dynamic=false overrides the Mistral 5 default and keeps the image part loaded (plain Vision: On)');
+    assert.doesNotMatch(residentDoms.find((d) => d.id === 'runtime').summary, /only while processing images/, 'vision_dynamic off names no temporary loading');
     const pcD = doms.find((d) => d.id === 'prompt-cache');
     assert.equal(pcD.liveTag, null, 'locked prefix_cache_disk_gb must suppress SSD live resize pill');
     assert.doesNotMatch(pcD.summary, /GB GiB|off GiB/i, 'formatted cli_flags size strings must never duplicate GiB');
@@ -1652,6 +1677,34 @@ async function main() {
     assert.equal(SM.keyApplyMode(biasNoCache, 'expert_cache_bias', 'high'), 'now', 'bracket change with no prefix cache applies live');
     const biasUnknownCache = { state: 'ready', loaded_with: { expert_cache_bias: 'low' } };
     assert.equal(SM.keyApplyMode(biasUnknownCache, 'expert_cache_bias', 'high'), 'next-load', 'unknown prefix cache state conservatively offers Save & Reload');
+  }
+
+  // 7b. vision_dynamic plain-language copy, asserted on the rendered Models detail (behavioral; no source-text reads)
+  {
+    const dynCopyModel = {
+      id: 'DynVisionCopy', state: 'unloaded', bytes_on_disk: GiB, context_length: 8192,
+      meta: { architecture: 'mistral5' },
+    };
+    const dynCopySettings = {
+      ...dynCopyModel, path: '/models/DynVisionCopy',
+      keys: ['vision', 'vision_dynamic'],
+      defaults: { vision: true, vision_dynamic: true },
+      settings: allSettings({ vision: keyState({ source: 'default' }), vision_dynamic: keyState({ source: 'default' }) }),
+    };
+    const h = bootModelsHarness({ models: [dynCopyModel], settingsModels: [dynCopySettings] });
+    h.win.sushiAdmin.show('models');
+    await flushMicrotasks();
+    await flushMicrotasks();
+    const row = h.document.querySelector('.set[data-key="vision_dynamic"]');
+    assert.ok(row, 'rendered Models detail must include the vision_dynamic setting row');
+    const label = row.querySelector('.tip-u');
+    assert.equal(label.textContent, 'Free image memory between images', 'vision_dynamic label uses plain language, not tower/per-image jargon');
+    assert.equal(label.getAttribute('data-term'), 'vision_dynamic (--vision-dynamic)', 'vision_dynamic keeps its settings key and --vision-dynamic flag');
+    assert.match(label.getAttribute('data-tip'), /Off keeps the image-reading part loaded/, 'vision_dynamic tip states explicit off keeps the image-reading part loaded');
+    const help = row.querySelector('.help').textContent;
+    assert.match(help, /For Mistral 5 this is on by default\. The part of the model that reads images is loaded only while an image is being processed, then freed/, 'vision_dynamic help states the Mistral 5 default and load-then-free behavior');
+    assert.match(help, /Turn it off to keep that part loaded all the time/, 'vision_dynamic help states explicit off keeps the image part loaded');
+    assert.doesNotMatch(row.textContent, /Vision tower|per image/, 'rendered vision_dynamic row uses no tower/per-image jargon');
   }
 
   // 8. Security & CSS Hygiene

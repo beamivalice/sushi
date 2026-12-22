@@ -58,6 +58,7 @@ pub const config_facts: ac.Facts = .{
     .streams_experts = true,
     .resident_bf16 = true,
     .vision_on_streamed = true,
+    .vision_dynamic = true,
     .fills_slabs_in_place = true,
     .expert_source = .mxfp4_w12,
     .mtp_head_markers = &.{"\"mtp_linear.weight\""},

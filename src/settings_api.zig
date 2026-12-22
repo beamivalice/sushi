@@ -191,6 +191,7 @@ fn loadedWith(config: *const model_mod.ModelConfig) model_settings.Override {
         .engram_resident_scales = config.overrides.engram_resident_scales,
         .preserve_thinking = config.overrides.preserve_thinking,
         .vision = config.overrides.vision,
+        .vision_dynamic = config.overrides.vision_dynamic,
         .max_tokens = config.overrides.max_tokens,
         .temperature = config.overrides.temperature,
         .top_p = config.overrides.top_p,
@@ -228,12 +229,14 @@ pub fn resolvedDefaults(config: *const model_mod.ModelConfig) model_settings.Ove
     var bare = config.snapshot();
     model_load.applyModelSettings(&bare, .{});
     bare.ssd_prefetch = null;
+    const vision_choice = model_settings.VisionChoice.resolve(null, null, model_load.visionDefaultOn(&bare, bare.expert_streaming), arch_config.fact(&bare, "vision_dynamic"), false, null);
     var o: model_settings.Override = .{
         .kv_quant = bills_policy.kvCacheForLaunch(&bare, null).config,
         .mtp = model_load.mtpChoiceFor(null, &bare).on,
         .ssd_prefetch = bare.ssdPrefetchPct(),
         .preserve_thinking = model_settings.default_preserve_thinking,
-        .vision = model_settings.VisionChoice.resolve(null, null, model_load.visionDefaultOn(&bare, bare.expert_streaming)).on,
+        .vision = vision_choice.on,
+        .vision_dynamic = vision_choice.dynamic,
         .max_tokens = request_policy.filledMaxTokensWith(0, bare.defaultMaxTokens()),
         .temperature = cleanF64FromF32(bare.gen_temperature orelse 1.0),
         .top_p = cleanF64FromF32(bare.gen_top_p orelse 1.0),
@@ -1699,7 +1702,7 @@ fn savesSsdTier(plan: Plan) bool {
 pub const reachesLoad = settings_schema.reachesLoad;
 
 test "settings api: every saved key is classified, and the ones a load reads clear a stored load failure" {
-    for ([_][]const u8{ "ctx_size", "kv_quant", "mtp", "vision", "memory_budget_gb", "weight_budget_gb", "ssd_budget_gb", "ssd_prefetch", "engram_cache_rows", "engram_resident_scales", "yarn_factor", "expert_cache_bias", "prefill_chunk_max", "prefill_chunk_min", "max_concurrent", "max_kv_tokens", "models_dir", "prefix_cache_disk_gb", "prefix_cache_mem_gb", "skip_mem_preflight", "wired_margin_gib", "ban_script", "kv_offload", "kv_offload_dir", "loop", "loop_depth", "loop_cd_omega", "loop_cd_ref", "loop_exit_cos" }) |key| {
+    for ([_][]const u8{ "ctx_size", "kv_quant", "mtp", "vision", "vision_dynamic", "memory_budget_gb", "weight_budget_gb", "ssd_budget_gb", "ssd_prefetch", "engram_cache_rows", "engram_resident_scales", "yarn_factor", "expert_cache_bias", "prefill_chunk_max", "prefill_chunk_min", "max_concurrent", "max_kv_tokens", "models_dir", "prefix_cache_disk_gb", "prefix_cache_mem_gb", "skip_mem_preflight", "wired_margin_gib", "ban_script", "kv_offload", "kv_offload_dir", "loop", "loop_depth", "loop_cd_omega", "loop_cd_ref", "loop_exit_cos" }) |key| {
         try std.testing.expect(reachesLoad(key));
     }
     for ([_][]const u8{ "preserve_thinking", "max_tokens", "temperature", "top_p", "top_k", "update_check", "pack_update_check", "port", "mcp_port", "max_request_mb", "continue_after_thought", "hf_cache", "download_connections" }) |key| {
@@ -1719,7 +1722,7 @@ test "settings api: only the SSD size keys re-arm a declined SSD tier, and all r
 }
 
 fn classified(key: []const u8) bool {
-    const known = [_][]const u8{ "ctx_size", "kv_quant", "mtp", "vision", "memory_budget_gb", "weight_budget_gb", "ssd_budget_gb", "ssd_prefetch", "engram_cache_rows", "engram_resident_scales", "yarn_factor", "expert_cache_bias", "prefill_chunk_max", "prefill_chunk_min", "max_concurrent", "max_kv_tokens", "models_dir", "prefix_cache_disk_gb", "prefix_cache_mem_gb", "skip_mem_preflight", "preserve_thinking", "max_tokens", "temperature", "top_p", "top_k", "update_check", "pack_update_check", "port", "mcp_port", "max_request_mb", "wired_margin_gib", "continue_after_thought", "hf_cache", "ban_script", "kv_offload", "kv_offload_dir", "download_connections", "loop", "loop_depth", "loop_cd_omega", "loop_cd_ref", "loop_exit_cos" };
+    const known = [_][]const u8{ "ctx_size", "kv_quant", "mtp", "vision", "vision_dynamic", "memory_budget_gb", "weight_budget_gb", "ssd_budget_gb", "ssd_prefetch", "engram_cache_rows", "engram_resident_scales", "yarn_factor", "expert_cache_bias", "prefill_chunk_max", "prefill_chunk_min", "max_concurrent", "max_kv_tokens", "models_dir", "prefix_cache_disk_gb", "prefix_cache_mem_gb", "skip_mem_preflight", "preserve_thinking", "max_tokens", "temperature", "top_p", "top_k", "update_check", "pack_update_check", "port", "mcp_port", "max_request_mb", "wired_margin_gib", "continue_after_thought", "hf_cache", "ban_script", "kv_offload", "kv_offload_dir", "download_connections", "loop", "loop_depth", "loop_cd_omega", "loop_cd_ref", "loop_exit_cos" };
     for (known) |n| if (std.mem.eql(u8, n, key)) return true;
     return false;
 }
@@ -3505,6 +3508,7 @@ test "settings api: a ready model reports the default each key resolves to; an u
     try testing.expectEqual(@as(i64, 256_000), d.get("max_tokens").?.integer);
     try testing.expect(d.get("mtp").?.bool);
     try testing.expect(d.get("preserve_thinking").?.bool);
+    try testing.expect(!d.get("vision_dynamic").?.bool);
     try testing.expectEqual(@as(i64, 0), d.get("ssd_prefetch").?.integer);
     // Measured at load, so never guessed.
     try testing.expect(d.get("ctx_size") == null);
@@ -3607,12 +3611,13 @@ test "settings api: the removed prefix-cache entry key is refused by name" {
 
 test "settings api: the resolved defaults ignore the file's values the config was stamped with" {
     var stamped = model_mod.ModelConfig{ .model_type = "qwen4_exp", .max_position_embeddings = 262_144 };
-    model_load.applyModelSettings(&stamped, .{ .max_tokens = 999, .mtp = false, .kv_quant = kv_quant_mod.KVQuantConfig.affine(4), .vision = false, .ssd_prefetch = 40 });
+    model_load.applyModelSettings(&stamped, .{ .max_tokens = 999, .mtp = false, .kv_quant = kv_quant_mod.KVQuantConfig.affine(4), .vision = false, .vision_dynamic = true, .ssd_prefetch = 40 });
     const d = resolvedDefaults(&stamped);
     try testing.expectEqual(@as(?u32, request_policy.ENGINE_DEFAULT_MAX_TOKENS), d.max_tokens);
     try testing.expectEqual(@as(?bool, true), d.mtp);
     try testing.expectEqual(@as(u8, 8), d.kv_quant.?.bits);
     try testing.expectEqual(@as(?bool, true), d.vision);
+    try testing.expectEqual(@as(?bool, false), d.vision_dynamic);
     try testing.expectEqual(@as(?u8, 0), d.ssd_prefetch);
     // What it was stamped with is still what the model loaded with.
     try testing.expectEqual(@as(?u32, 999), loadedWith(&stamped).max_tokens);

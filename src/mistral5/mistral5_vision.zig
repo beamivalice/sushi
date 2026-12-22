@@ -889,3 +889,245 @@ test "mistral5 Pixtral warmEngine precompiles all pipelines so post-seal encode 
         try std.testing.expectEqual(late_before, api.engine.latePipelines());
     }
 }
+
+test "mistral5 Pixtral: a tower deinit + init from the same weights encodes byte-identically (dynamic attach)" {
+    try api.requireGpu();
+    const was = api.engine.enabled;
+    api.engine.enabled = true;
+    defer @import("../test_support.zig").restoreEngine(was);
+    const t = std.testing;
+    const a = t.allocator;
+    const v = try VisionConfig.init(3072, eps);
+    var tmp = std.heap.ArenaAllocator.init(a);
+    defer tmp.deinit();
+    const specs = try manifest(tmp.allocator(), v);
+    var weights = mw.Weights.init(a);
+    defer weights.deinit();
+    {
+        const scope = api.enter(api.stream());
+        defer scope.end();
+        for (specs) |*spec| {
+            const arr = try api.zeros(spec.dims(), .bfloat16);
+            errdefer api.free(arr);
+            const key = try a.dupe(u8, spec.name);
+            errdefer a.free(key);
+            try weights.map.putNoClobber(key, arr);
+        }
+    }
+    const patches = blk: {
+        const scope = api.enter(api.stream());
+        defer scope.end();
+        break :blk try api.zeros(&.{ 4, features }, .float32);
+    };
+    defer api.free(patches);
+
+    var tower1 = try Tower.init(a, v, &weights);
+    const out1 = try tower1.encodeBlocks(patches, 2, 2, 1);
+    const got1 = try a.dupe(u16, try api.data(u16, out1));
+    defer a.free(got1);
+    api.free(out1);
+    tower1.deinit();
+
+    // A settled manifest holding this tower's marker, as a later load settles: pipelines are already made.
+    const registry = @import("../tensor/pipeline_registry.zig");
+    var key_buf: [64]u8 = undefined;
+    const marker_key = try a.dupe(u8, try Tower.warmMarkerKey(v, "bf16", &key_buf));
+    defer a.free(marker_key);
+    try registry.putMarker(.{ .kind = .marker, .function = "vision tower", .key = marker_key });
+    registry.settleMarkers(true);
+
+    const warms_before = Tower.warms;
+    var tower2 = try Tower.init(a, v, &weights);
+    defer tower2.deinit();
+    try t.expectEqual(warms_before, Tower.warms);
+    const out2 = try tower2.encodeBlocks(patches, 2, 2, 1);
+    defer api.free(out2);
+    try t.expectEqualSlices(u16, got1, try api.data(u16, out2));
+}
+
+/// One-shard pack holding only the vision tensors `describeVision` emits for the Nano fixture
+/// config, zero-filled past the safetensors header (sparse): enough for a `--vision-dynamic`
+/// attach, which reads the tower alone (`Plan.initVision`), with no trunk tensors on disk.
+fn buildDynamicVisionPack(io: std.Io, aa: Allocator, dir: std.Io.Dir, cfg: anytype) !void {
+    const load = @import("mistral5_load.zig");
+    const schema = @import("mistral5_weights.zig");
+    const store = @import("mistral5_store.zig");
+    const fixtures = @import("mistral5_fixtures.zig");
+    const Config = @import("mistral5_config.zig").Config;
+    cfg.* = try Config.parseParamsJson(aa, fixtures.config);
+    var w = load.TestWriter{ .aa = aa };
+    try w.hdr.appendSlice(aa, "{");
+    try w.idx.appendSlice(aa, "{\"weight_map\":{");
+    try schema.describeVision(cfg, &w);
+    try w.hdr.appendSlice(aa, "}");
+    try w.idx.appendSlice(aa, "}}");
+    try dir.writeFile(io, .{ .sub_path = store.index_name, .data = w.idx.items });
+    var f = try dir.createFile(io, "s.safetensors", .{});
+    defer f.close(io);
+    var len_buf: [8]u8 = undefined;
+    std.mem.writeInt(u64, &len_buf, w.hdr.items.len, .little);
+    try f.writePositionalAll(io, &len_buf, 0);
+    try f.writePositionalAll(io, w.hdr.items, 8);
+    try f.setLength(io, 8 + w.hdr.items.len + w.offset);
+}
+
+/// A valid one-tensor shard with no vision weights at all.
+fn writeDynamicTinyShard(io: std.Io, dir: std.Io.Dir) !void {
+    const header = "{\"norm.weight\":{\"dtype\":\"BF16\",\"shape\":[3072],\"data_offsets\":[0,6144]}}";
+    try dir.writeFile(io, .{ .sub_path = "consolidated.safetensors.index.json", .data = "{\"weight_map\":{\"norm.weight\":\"s.safetensors\"}}" });
+    var f = try dir.createFile(io, "s.safetensors", .{});
+    defer f.close(io);
+    var len_buf: [8]u8 = undefined;
+    std.mem.writeInt(u64, &len_buf, header.len, .little);
+    try f.writePositionalAll(io, &len_buf, 0);
+    try f.writePositionalAll(io, header, 8);
+    try f.setLength(io, 8 + header.len + 6144);
+}
+
+test "mistral5 Pixtral dynamic VisionEncoder attach/detach refcount maps once and releases at zero" {
+    try api.requireGpu();
+    const was = api.engine.enabled;
+    api.engine.enabled = true;
+    defer @import("../test_support.zig").restoreEngine(was);
+    const t = std.testing;
+    const a = t.allocator;
+    const io = t.io;
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const aa = arena.allocator();
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    const MistralConfig = @import("mistral5_config.zig").Config;
+    var cfg: MistralConfig = undefined;
+    try buildDynamicVisionPack(io, aa, tmp.dir, &cfg);
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const pack_dir = try aa.dupe(u8, path_buf[0..try tmp.dir.realPath(io, &path_buf)]);
+    const ModelConfig = @import("../model.zig").ModelConfig;
+    var mcfg = ModelConfig{
+        .model_type = "mistral5",
+        .hidden_size = cfg.dim,
+        .rms_norm_eps = cfg.norm_eps,
+    };
+    MistralConfig.set(&mcfg, cfg);
+    (try VisionConfig.init(cfg.dim, cfg.norm_eps)).apply(&mcfg);
+    const VisionEncoder = @import("../vision.zig").VisionEncoder;
+    var enc = try VisionEncoder.initDetached(a, mcfg, pack_dir);
+    defer enc.deinit();
+    try t.expectEqual(@as(u32, 0), enc.dynamic.?.refs);
+    try t.expect(enc.tower == null);
+    try enc.attach();
+    try t.expectEqual(@as(u32, 1), enc.dynamic.?.refs);
+    try t.expect(enc.tower != null);
+    try t.expect(enc.dynamic.?.weights != null);
+    const first_patch = enc.dynamic.?.weights.?.get("vision_encoder.patch_conv.weight").?;
+    const warms_after_first = Tower.warms;
+    try enc.attach();
+    try t.expectEqual(@as(u32, 2), enc.dynamic.?.refs);
+    // The second attach counts only: no re-map of the weights and no re-warm of the tower.
+    try t.expectEqual(warms_after_first, Tower.warms);
+    try t.expectEqual(first_patch.ctx, enc.dynamic.?.weights.?.get("vision_encoder.patch_conv.weight").?.ctx);
+    enc.detach();
+    try t.expectEqual(@as(u32, 1), enc.dynamic.?.refs);
+    try t.expect(enc.tower != null);
+    try t.expect(enc.dynamic.?.weights != null);
+    enc.detach();
+    try t.expectEqual(@as(u32, 0), enc.dynamic.?.refs);
+    try t.expect(enc.tower == null);
+    try t.expect(enc.dynamic.?.weights == null);
+    // A third detach is a no-op: refs must not underflow and nothing is freed twice.
+    enc.detach();
+    try t.expectEqual(@as(u32, 0), enc.dynamic.?.refs);
+    try t.expect(enc.tower == null);
+    try t.expect(enc.dynamic.?.weights == null);
+}
+
+test "mistral5 Pixtral dynamic VisionEncoder deinit while attached releases refs and weights" {
+    try api.requireGpu();
+    const was = api.engine.enabled;
+    api.engine.enabled = true;
+    defer @import("../test_support.zig").restoreEngine(was);
+    const t = std.testing;
+    const a = t.allocator;
+    const io = t.io;
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const aa = arena.allocator();
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    const MistralConfig = @import("mistral5_config.zig").Config;
+    var cfg: MistralConfig = undefined;
+    try buildDynamicVisionPack(io, aa, tmp.dir, &cfg);
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const pack_dir = try aa.dupe(u8, path_buf[0..try tmp.dir.realPath(io, &path_buf)]);
+    const ModelConfig = @import("../model.zig").ModelConfig;
+    var mcfg = ModelConfig{
+        .model_type = "mistral5",
+        .hidden_size = cfg.dim,
+        .rms_norm_eps = cfg.norm_eps,
+    };
+    MistralConfig.set(&mcfg, cfg);
+    (try VisionConfig.init(cfg.dim, cfg.norm_eps)).apply(&mcfg);
+    const VisionEncoder = @import("../vision.zig").VisionEncoder;
+    var enc = try VisionEncoder.initDetached(a, mcfg, pack_dir);
+    var done = false;
+    defer if (!done) enc.deinit();
+    try enc.attach();
+    try enc.attach();
+    try t.expectEqual(@as(u32, 2), enc.dynamic.?.refs);
+    enc.deinit();
+    done = true;
+    try t.expectEqual(@as(u32, 0), enc.dynamic.?.refs);
+    try t.expect(enc.dynamic.?.weights == null);
+    try t.expect(enc.tower == null);
+}
+
+test "mistral5 Pixtral dynamic VisionEncoder failed attach leaves no tower, weights or refs" {
+    try api.requireGpu();
+    const was = api.engine.enabled;
+    api.engine.enabled = true;
+    defer @import("../test_support.zig").restoreEngine(was);
+    const t = std.testing;
+    const a = t.allocator;
+    const io = t.io;
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const aa = arena.allocator();
+    const fixtures = @import("mistral5_fixtures.zig");
+    const MistralConfig = @import("mistral5_config.zig").Config;
+    const cfg = try MistralConfig.parseParamsJson(aa, fixtures.config);
+    const ModelConfig = @import("../model.zig").ModelConfig;
+    var mcfg = ModelConfig{
+        .model_type = "mistral5",
+        .hidden_size = cfg.dim,
+        .rms_norm_eps = cfg.norm_eps,
+    };
+    MistralConfig.set(&mcfg, cfg);
+    (try VisionConfig.init(cfg.dim, cfg.norm_eps)).apply(&mcfg);
+    const VisionEncoder = @import("../vision.zig").VisionEncoder;
+
+    // A claimed mistral5 pack with no vision tensors: the plan fails before anything is mapped.
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    try writeDynamicTinyShard(io, tmp.dir);
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const tiny_dir = try aa.dupe(u8, path_buf[0..try tmp.dir.realPath(io, &path_buf)]);
+    var enc = try VisionEncoder.initDetached(a, mcfg, tiny_dir);
+    defer enc.deinit();
+    try expectError(error.MissingWeight, enc.attach());
+    try t.expectEqual(@as(u32, 0), enc.dynamic.?.refs);
+    try t.expect(enc.tower == null);
+    try t.expect(enc.dynamic.?.weights == null);
+
+    // No arch claims a default config, so its tower loader refuses with MissingVisionWeights
+    // before touching the directory at all.
+    var tmp2 = t.tmpDir(.{});
+    defer tmp2.cleanup();
+    var path_buf2: [std.fs.max_path_bytes]u8 = undefined;
+    const empty_dir = try aa.dupe(u8, path_buf2[0..try tmp2.dir.realPath(io, &path_buf2)]);
+    var enc2 = try VisionEncoder.initDetached(a, ModelConfig{}, empty_dir);
+    defer enc2.deinit();
+    try expectError(error.MissingVisionWeights, enc2.attach());
+    try t.expectEqual(@as(u32, 0), enc2.dynamic.?.refs);
+    try t.expect(enc2.tower == null);
+    try t.expect(enc2.dynamic.?.weights == null);
+}

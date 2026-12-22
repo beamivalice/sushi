@@ -151,6 +151,9 @@ const shared =
     \\  --vision            Load the vision tower on an SSD-streamed load too (off by
     \\                      default there, except for DeepSeek-V4.1 and
     \\                      Step-5: their weights come out of the expert cache)
+    \\  --vision-dynamic   Load the image-reading part only while processing an
+    \\                      image, then free it (the Mistral 5 default; off keeps
+    \\                      it loaded; mistral5 packs only)
     \\  --no-prevent-sleep  Allow Mac idle sleep during inference and model
     \\                      loads. Display sleep is always allowed.
     \\  --no-continue-after-thought

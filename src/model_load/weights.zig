@@ -295,6 +295,31 @@ pub fn loadVisionEncoder(
     }
 }
 
+/// A `--vision-dynamic` encoder: no tower at rest, attached per image encode. One attach + detach at load
+/// warms the tower's pipelines (the marker makes every later attach skip the warm). On
+/// `error.MissingVisionWeights` the load degrades like the resident path: `clearMissingVisionTower`
+/// drops `keeps_tower`/`vision_dynamic`/`vision_attach_bytes` on both config copies so nothing bills
+/// a tower that will never attach.
+pub fn loadDynamicVisionEncoder(allocator: std.mem.Allocator, config: *ModelConfig, trunk_config: *ModelConfig, model_dir: []const u8) !?*VisionEncoder {
+    const v = try allocator.create(VisionEncoder);
+    v.* = VisionEncoder.initDetached(allocator, config.*, model_dir) catch |err| {
+        allocator.destroy(v);
+        return err;
+    };
+    v.attach() catch |err| {
+        v.deinit();
+        allocator.destroy(v);
+        if (err == error.MissingVisionWeights) {
+            log.warn("Vision weights missing — vision disabled (model may have been quantized without vision tower)\n", .{});
+            settings.clearMissingVisionTower(config, trunk_config);
+            return null;
+        }
+        return err;
+    };
+    v.detach();
+    return v;
+}
+
 /// Restores the persisted speculative round-cost table keyed per (chip, model, quant, OS build).
 pub fn restoreRoundCostTable(
     allocator: std.mem.Allocator,

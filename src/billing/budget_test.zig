@@ -456,29 +456,122 @@ test "streamed vision: the tower comes out of the ssd budget only when asked, re
     var bare = split;
     bare.vision = 0;
     try t.expect(!(try resolveStreamedVision(60 * GiB, &cfg, bare, fused, true)).cost.on);
+    var dyn_cfg = cfg;
+    dyn_cfg.vision_dynamic = true;
+    const dyn_tight = try resolveStreamedVision(tight, &dyn_cfg, split, fused, true);
+    try t.expect(dyn_tight.cost.on);
+    try t.expect(dyn_tight.cost.dynamic);
+    try t.expectEqual(split.vision, dyn_tight.cost.tower_bytes);
+    const without_tight = try resolveStreamedVision(tight, &cfg, split, fused, false);
+    try t.expectEqual(without_tight.resolved.cache_bytes, dyn_tight.resolved.cache_bytes);
+    if (dyn_tight.resolved.ledger) |l| try t.expectEqual(@as(u64, 0), l.vision_bytes);
+}
+
+test "streamed dynamic vision: planFromPack keeps no resident tower at a budget that refuses the resident tower, and applyStreamingPlan bills the attach in the encode reserve" {
+    if (comptime !@hasField(@import("../arch/registry.zig").Tag, "mistral5")) {
+        test_note.notePartSkipped("mistral5: not in this build (-Darchs)");
+        return error.SkipZigTest;
+    }
+    try test_note.needArchs(&.{"mistral5"});
+    const t = testing;
+    const a = t.allocator;
+    var m5 = try @import("../mistral5/mistral5_config.zig").Config.parseParamsJson(a, @import("../mistral5/mistral5_fixtures.zig").config);
+    defer m5.deinit(a);
+    const GiB: u64 = 1 << 30;
+    const fused: u64 = 9_830_400;
+    const split = model_weights.ResidentSplit{ .trunk = 9_900_000_000, .mtp = 0, .vision = 897_862_112 };
+    // The tight budget of the streamed-vision test above: it holds the trunk, the union
+    // workspace and two expert slots per layer, but not the tower beside them.
+    const fixed = split.trunk + 522 * fused + expert_plan.BOUNCE_BYTES;
+    const tight = fixed + 2 * 48 * fused;
+    var cfg = ModelConfig{
+        .model_type = "mistral5",
+        .num_hidden_layers = 48,
+        .num_experts = 512,
+        .num_experts_per_tok = 10,
+        .hidden_size = 2560,
+        .moe_intermediate_size = 640,
+        .has_vision = true,
+        .vision_dynamic = true,
+    };
+    @import("../mistral5/mistral5_config.zig").Config.set(&cfg, m5);
+    const attach = arch_media.dynamicTowerBytes(&cfg);
+    try t.expect(attach > 0);
+
+    // Dynamic at the tight budget: no resident tower in the split, and no refusal for a
+    // tower this load never keeps resident.
+    const dyn_pack = StreamingPack{ .streamed = cfg, .split = split, .per_expert = fused };
+    const dyn_plan = try planFromPack(&dyn_pack, tight, true);
+    try t.expectEqual(@as(u64, 0), dyn_plan.split.vision);
+    try t.expect(dyn_plan.vision.on);
+    try t.expect(dyn_plan.vision.dynamic);
+    var dyn_cfg = dyn_pack.streamed;
+    applyStreamingPlan(&dyn_cfg, dyn_plan, tight);
+    try t.expect(dyn_cfg.keeps_tower);
+    try t.expectEqual(@as(u64, 0), dyn_cfg.expert_vision_tower_bytes);
+    try t.expectEqual(dyn_plan.vision.encode_bytes + attach, dyn_cfg.expert_vision_encode_bytes);
+    try t.expect(dyn_cfg.vision_dynamic);
+    try t.expectEqual(attach, dyn_cfg.vision_attach_bytes);
+
+    // An unstamped planner config (the serve path never stamped `vision_dynamic`) for a
+    // dynamic-tower arch defaults dynamic only when vision is wanted; text-only stays off.
+    var unstamped = cfg;
+    unstamped.vision_dynamic = false;
+    unstamped.overrides.vision_dynamic = null;
+    const unstamped_dyn = try resolveStreamedVision(tight, &unstamped, split, fused, true);
+    try t.expect(unstamped_dyn.cost.on);
+    try t.expect(unstamped_dyn.cost.dynamic);
+    try t.expectEqual(dyn_plan.resolved.cache_bytes, unstamped_dyn.resolved.cache_bytes);
+    if (unstamped_dyn.resolved.ledger) |l| try t.expectEqual(@as(u64, 0), l.vision_bytes);
+    const unstamped_off = try resolveStreamedVision(60 * GiB, &unstamped, split, fused, false);
+    try t.expect(!unstamped_off.cost.on);
+    try t.expect(!unstamped_off.cost.dynamic);
+
+    // The same pack resident: refused by name at the tight budget, and at a budget that
+    // holds it the tower stays in the split with no attach billed.
+    var res_base = cfg;
+    res_base.vision_dynamic = false;
+    res_base.overrides.vision_dynamic = false;
+    const res_pack = StreamingPack{ .streamed = res_base, .split = split, .per_expert = fused };
+    try expectError(error.SsdBudgetBelowVision, planFromPack(&res_pack, tight, true));
+    const res_plan = try planFromPack(&res_pack, 60 * GiB, true);
+    try t.expectEqual(split.vision, res_plan.split.vision);
+    try t.expect(res_plan.vision.on);
+    try t.expect(!res_plan.vision.dynamic);
+    var res_cfg = res_pack.streamed;
+    applyStreamingPlan(&res_cfg, res_plan, 60 * GiB);
+    try t.expect(res_cfg.keeps_tower);
+    try t.expectEqual(res_plan.split.vision, res_cfg.expert_vision_tower_bytes);
+    try t.expectEqual(res_plan.vision.encode_bytes, res_cfg.expert_vision_encode_bytes);
+    try t.expect(!res_cfg.vision_dynamic);
+    try t.expectEqual(@as(u64, 0), res_cfg.vision_attach_bytes);
 }
 
 test "the vision load line names its source, and what --vision would cost a streamed load" {
     const t = testing;
     var buf: [256]u8 = undefined;
     const cost = VisionCost{ .tower_bytes = 900_000_000, .encode_bytes = 1_700_000_000, .slots_without = 103, .slots_with = 101 };
-    const off = visionLoadLine(&buf, .{ .on = false, .source = .default }, true, cost);
+    const off = visionLoadLine(&buf, .{ .on = false, .source = .default }, true, cost, 0);
     try t.expectEqualStrings("[vision] off under expert streaming; pass --vision to load the tower (+0.90 GB, -2 slots/layer)", off);
     var on_cost = cost;
     on_cost.on = true;
-    try t.expectEqualStrings("[vision] on (--vision): tower 0.90 GB in the ssd budget (-2 slots/layer); an image encode up to 1.70 GB is billed per request", visionLoadLine(&buf, .{ .on = true, .source = .flag }, true, on_cost));
+    try t.expectEqualStrings("[vision] on (--vision): tower 0.90 GB in the ssd budget (-2 slots/layer); an image encode up to 1.70 GB is billed per request", visionLoadLine(&buf, .{ .on = true, .source = .flag }, true, on_cost, 0));
     var cache_cost = cost;
     cache_cost.slots_with = null;
     cache_cost.slots_without = 0;
-    try t.expectEqualStrings("[vision] off under expert streaming; pass --vision to load the tower (+0.90 GB resident)", visionLoadLine(&buf, .{ .on = false, .source = .default }, true, cache_cost));
+    try t.expectEqualStrings("[vision] off under expert streaming; pass --vision to load the tower (+0.90 GB resident)", visionLoadLine(&buf, .{ .on = false, .source = .default }, true, cache_cost, 0));
     cache_cost.on = true;
-    try t.expectEqualStrings("[vision] on (model-settings.json): tower 0.90 GB resident beside the expert cache; an image encode up to 1.70 GB is billed per request", visionLoadLine(&buf, .{ .on = true, .source = .model_settings }, true, cache_cost));
+    try t.expectEqualStrings("[vision] on (model-settings.json): tower 0.90 GB resident beside the expert cache; an image encode up to 1.70 GB is billed per request", visionLoadLine(&buf, .{ .on = true, .source = .model_settings }, true, cache_cost, 0));
     cache_cost.on = false;
     cache_cost.slots_without = 103;
-    try t.expectEqualStrings("[vision] off under expert streaming; pass --vision to load the tower (+0.90 GB: more than this ssd budget holds)", visionLoadLine(&buf, .{ .on = false, .source = .default }, true, cache_cost));
-    try t.expectEqualStrings("[vision] off (--no-vision)", visionLoadLine(&buf, .{ .on = false, .source = .flag }, true, cost));
-    try t.expectEqualStrings("[vision] on (default)", visionLoadLine(&buf, .{ .on = true, .source = .default }, false, .{}));
-    try t.expectEqualStrings("[vision] off (model-settings.json)", visionLoadLine(&buf, .{ .on = false, .source = .model_settings }, false, .{}));
+    try t.expectEqualStrings("[vision] off under expert streaming; pass --vision to load the tower (+0.90 GB: more than this ssd budget holds)", visionLoadLine(&buf, .{ .on = false, .source = .default }, true, cache_cost, 0));
+    try t.expectEqualStrings("[vision] off (--no-vision)", visionLoadLine(&buf, .{ .on = false, .source = .flag }, true, cost, 0));
+    try t.expectEqualStrings("[vision] on (default)", visionLoadLine(&buf, .{ .on = true, .source = .default }, false, .{}, 0));
+    try t.expectEqualStrings("[vision] off (model-settings.json)", visionLoadLine(&buf, .{ .on = false, .source = .model_settings }, false, .{}, 0));
+    var dyn_cost = cost;
+    dyn_cost.on = true;
+    dyn_cost.dynamic = true;
+    try t.expectEqualStrings("[vision] dynamic (--vision-dynamic): no resident tower; an image encode attaches 0.90 GB from the checkpoint and bills up to 2.60 GB per request", visionLoadLine(&buf, .{ .on = true, .dynamic = true, .dynamic_applied = true, .source = .flag, .dynamic_source = .flag }, true, dyn_cost, 900_000_000));
 }
 
 test "a load with no flag and no setting takes its RAM tier's budget" {

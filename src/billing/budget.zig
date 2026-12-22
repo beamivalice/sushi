@@ -1094,6 +1094,7 @@ pub const StreamingPlan = struct {
 /// ledger, `slots_with` null = the budget cannot hold the tower.
 pub const VisionCost = struct {
     on: bool = false,
+    dynamic: bool = false,
     tower_bytes: u64 = 0,
     encode_bytes: u64 = 0,
     slots_without: u16 = 0,
@@ -1143,7 +1144,7 @@ pub fn packFromGeometry(
 pub fn planFromPack(pack: *const StreamingPack, budget_bytes: u64, vision: bool) !StreamingPlan {
     var split = pack.split;
     const picked = try resolveStreamedVision(budget_bytes, &pack.streamed, split, pack.per_expert, vision);
-    if (!picked.cost.on) split.vision = 0;
+    if (!picked.cost.on or picked.cost.dynamic) split.vision = 0;
     // A budget of 0 (a RAM default the GPU memory limit left no room for) holds no expert cache.
     if (budget_bytes == 0) return error.SsdBudgetBelowResident;
     var geometry = try pack.streamed.checkedExpertGeometry();
@@ -1806,21 +1807,29 @@ pub fn resolveStreamedVision(budget_bytes: u64, config: *const ModelConfig, spli
         error.SsdBudgetBelowResident => null,
         else => return err,
     };
-    if (want and with == null) return error.SsdBudgetBelowVision;
+    // Stamped choices stand (`config.vision_dynamic`); an unstamped planner config for a
+    // dynamic-tower arch defaults dynamic only when vision is wanted, unless the file
+    // setting explicitly chose resident (`overrides.vision_dynamic == false`).
+    const dynamic = split.vision != 0 and (config.vision_dynamic or
+        (want and config.has_vision and config.overrides.vision_dynamic == null and
+            arch_config.fact(config, "vision_dynamic") and arch_media.supportsDynamicTower(config)));
+    if (want and !dynamic and with == null) return error.SsdBudgetBelowVision;
     const cost = VisionCost{
-        .on = want,
+        .on = want or dynamic,
+        .dynamic = dynamic,
         .tower_bytes = split.vision,
         .encode_bytes = arch_media.largestImageEncodeBytes(config),
         .slots_without = if (without.ledger) |l| l.slots_per_layer else 0,
         .slots_with = if (with) |w| (if (w.ledger) |l| l.slots_per_layer else null) else null,
     };
-    return .{ .resolved = if (want) with.? else without, .cost = cost };
+    return .{ .resolved = if (want and !dynamic) with.? else without, .cost = cost };
 }
 
 /// One `[vision]` line per load: its choice and source, and on a streamed load what the tower costs.
-pub fn visionLoadLine(buf: []u8, choice: model_settings.VisionChoice, streamed: bool, cost: VisionCost) []const u8 {
+pub fn visionLoadLine(buf: []u8, choice: model_settings.VisionChoice, streamed: bool, cost: VisionCost, dynamic_attach_bytes: u64) []const u8 {
     const tower = @as(f64, @floatFromInt(cost.tower_bytes)) / 1e9;
     const encode = @as(f64, @floatFromInt(cost.encode_bytes)) / 1e9;
+    if (cost.dynamic) return std.fmt.bufPrint(buf, "[vision] dynamic ({s}): no resident tower; an image encode attaches {d:.2} GB from the checkpoint and bills up to {d:.2} GB per request", .{ choice.sourceName(), @as(f64, @floatFromInt(dynamic_attach_bytes)) / 1e9, @as(f64, @floatFromInt(cost.encode_bytes +| dynamic_attach_bytes)) / 1e9 }) catch "[vision] dynamic";
     if (!streamed or (!choice.on and choice.source != .default))
         return std.fmt.bufPrint(buf, "[vision] {s} ({s})", .{ if (choice.on) "on" else "off", choice.sourceName() }) catch "[vision]";
     if (cost.tower_bytes == 0) return "[vision] off: this checkpoint ships no vision tower weights";
@@ -1920,8 +1929,11 @@ pub fn applyStreamingPlan(config: *ModelConfig, plan: StreamingPlan, budget_byte
     config.expert_fill_peak_bytes = bills_policy.billedFillPeakBytes(config, plan.cache.prefill_peak_bytes);
     config.expert_borrow_bytes = arch_serve.plannedBorrowBytes(config, plan.layout == .trellis_k4, plan.cache.cache_bytes);
     config.expert_vision_tower_bytes = plan.split.vision;
-    config.expert_vision_encode_bytes = if (plan.vision.on) plan.vision.encode_bytes else 0;
+    const attach = if (plan.vision.dynamic) arch_media.dynamicTowerBytes(config) else 0;
+    config.expert_vision_encode_bytes = if (plan.vision.on) plan.vision.encode_bytes +| attach else 0;
     config.keeps_tower = plan.vision.on and config.has_vision;
+    config.vision_dynamic = plan.vision.dynamic and config.has_vision;
+    config.vision_attach_bytes = if (config.vision_dynamic) attach else 0;
 }
 
 pub const ExpertCacheResolution = struct {

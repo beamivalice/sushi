@@ -457,6 +457,7 @@ pub const model_keys = [_]KeySpec{
     .{ .name = "ssd_prefetch", .kind = .int, .min = 0, .max = 100, .reaches_load = true, .cli_flag = "--ssd-prefetch" },
     .{ .name = "preserve_thinking", .kind = .bool, .reaches_load = false, .cli_flag = "--preserve-thinking" },
     .{ .name = "vision", .kind = .bool, .reaches_load = true, .cli_flag = "--vision", .cli_neg_flag = "--no-vision" },
+    .{ .name = "vision_dynamic", .kind = .bool, .reaches_load = true, .cli_flag = "--vision-dynamic" },
     .{ .name = "max_tokens", .kind = .int, .min = 1, .max = std.math.maxInt(u32), .reaches_load = false, .cli_flag = "--max-tokens" },
     .{ .name = "temperature", .kind = .number, .min = 0, .max = 2, .reaches_load = false, .cli_flag = "--temp" },
     .{ .name = "top_p", .kind = .number, .min = 0, .max = 1, .min_exclusive = true, .reaches_load = false, .cli_flag = "--top-p" },
@@ -686,6 +687,7 @@ pub const BillFlagState = struct {
     vision_on: bool = false,
     vision_off: bool = false,
     vision_bf16: bool = false,
+    vision_dynamic: bool = false,
     mtp_on: bool = false,
     mtp_off: bool = false,
     prefill_chunk_max: ?u32 = null,
@@ -745,6 +747,10 @@ fn setVisionOn(s: *BillFlagState, _: []const u8) bool {
 }
 fn setVisionOff(s: *BillFlagState, _: []const u8) bool {
     s.vision_off = true;
+    return true;
+}
+fn setVisionDynamic(s: *BillFlagState, _: []const u8) bool {
+    s.vision_dynamic = true;
     return true;
 }
 fn setVisionBf16(s: *BillFlagState, _: []const u8) bool {
@@ -938,6 +944,13 @@ pub const memory_bill_flags = [_]BillFlagSpec{
         .apply = setVisionOn,
     },
     .{ .name = "--no-vision", .takes_value = false, .apply = setVisionOff },
+    .{
+        .name = "--vision-dynamic",
+        .takes_value = false,
+        .help_synopsis = "--vision-dynamic",
+        .help_desc = "Load the image-reading part only while processing an image, then free it (the Mistral 5 default; off keeps it loaded; mistral5 packs only)",
+        .apply = setVisionDynamic,
+    },
     .{
         .name = "--vision-bf16",
         .takes_value = false,

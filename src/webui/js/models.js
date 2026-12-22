@@ -46,7 +46,7 @@
       id: "runtime",
       legacyGroup: null,
       title: "Capabilities & Engine",
-      quick: ["vision"],
+      quick: ["vision", "vision_dynamic"],
       tuning: [],
     },
   ];
@@ -840,7 +840,8 @@
       const parts = [];
       if (ctx.specMap.has("vision")) {
         const on = effectiveBool(m, "vision", draft, m.defaults?.vision !== false);
-        parts.push(`Vision: ${on ? "On" : "Off"}`);
+        const dyn = ctx.specMap.has("vision_dynamic") && effectiveBool(m, "vision_dynamic", draft, m.defaults?.vision_dynamic === true);
+        parts.push(`Vision: ${on ? (dyn ? "On (only while processing images)" : "On") : "Off"}`);
       }
       return parts.join(" · ") || "Capabilities";
     }

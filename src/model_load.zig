@@ -14,6 +14,7 @@ const warmup_mod = @import("model_load/warmup.zig");
 const settings_resolve = @import("settings_resolve.zig");
 const server_state = @import("runtime_state.zig");
 const arch_config = @import("arch/config.zig");
+const arch_media = @import("arch/media.zig");
 const arch_kv_offload = @import("arch/kv_offload.zig");
 const arch_handle = @import("arch/handle.zig");
 const arch_load = @import("arch/handle.zig");
@@ -522,7 +523,19 @@ pub fn doLoadOnInferenceThread(sch: *Scheduler, params: anytype) !void {
     const streaming_budget = checked_budget.budget;
     const streamed = checked_budget.streamed;
     const vision_choice = settings.visionChoiceFor(params.config, streamed);
-    var load_vision = params.load_vision and vision_choice.on;
+    const dynamic = vision_choice.dynamic_applied;
+    if (vision_choice.dynamic and !dynamic and vision_choice.dynamic_source != .default) {
+        if (!params.config.has_vision) {
+            log.warn("[vision] --vision-dynamic ignored: this checkpoint has no vision tower\n", .{});
+        } else if (!vision_choice.on) {
+            log.warn("[vision] --vision-dynamic ignored: vision is off for this load ({s})\n", .{vision_choice.sourceName()});
+        } else {
+            log.warn("[vision] --vision-dynamic ignored: this architecture keeps its tower resident\n", .{});
+        }
+    }
+    params.config.vision_dynamic = dynamic;
+    params.config.vision_attach_bytes = if (dynamic) arch_media.dynamicTowerBytes(params.config) else 0;
+    var load_vision = params.load_vision and vision_choice.on and !dynamic;
     var vision_cost: streaming_budget_mod.VisionCost = .{};
     var planned_resident: u64 = 0;
     var planned_assistant: u64 = 0;
@@ -586,7 +599,7 @@ pub fn doLoadOnInferenceThread(sch: *Scheduler, params: anytype) !void {
         streaming_geom = rs.geom;
         planned_pack = rs.pack;
         vision_cost = rs.plan.vision;
-        load_vision = rs.plan.vision.on;
+        load_vision = rs.plan.vision.on and !dynamic;
         streaming_resident_bytes = rs.resident_bytes;
         planned_resident = rs.resident_bytes;
         planned_assistant = rs.assistant_bytes;
@@ -621,12 +634,13 @@ pub fn doLoadOnInferenceThread(sch: *Scheduler, params: anytype) !void {
         else
             try streaming.sushiResidentLoadBytes(sch.io, sch.allocator, params.model_dir, params.config, load_vision, settings.mtpChoiceFor(params.mtp, params.config).on);
     }
+    if (dynamic and !streamed) vision_cost = .{ .on = true, .dynamic = true, .tower_bytes = params.config.vision_attach_bytes, .encode_bytes = arch_media.largestImageEncodeBytes(params.config) };
     if (params.config.has_vision) {
         var line_buf: [256]u8 = undefined;
-        log.info("{s}\n", .{streaming_budget_mod.visionLoadLine(&line_buf, vision_choice, streamed, vision_cost)});
+        log.info("{s}\n", .{streaming_budget_mod.visionLoadLine(&line_buf, vision_choice, streamed, vision_cost, params.config.vision_attach_bytes)});
     } else if (model_settings.shared().vision_flag == true) log.warn("[vision] --vision ignored: this checkpoint has no vision tower\n", .{});
 
-    params.config.keeps_tower = load_vision and params.config.has_vision;
+    params.config.keeps_tower = (load_vision or dynamic) and params.config.has_vision;
 
     if (!scheduler_state.skipMemPreflight()) {
         const weights_bytes = streaming_resident_bytes orelse streaming.modelDiskBytes(sch.io, params.model_dir);
@@ -864,7 +878,7 @@ pub fn doLoadOnInferenceThread(sch: *Scheduler, params: anytype) !void {
     arch_load.warmUbench(sch.allocator, xfm_ptr, kv_quant_config, params.tok);
     try warmup_mod.decodeFwdUbench(sch.allocator, xfm_ptr);
 
-    txn.vision_ptr = try weights_mod.loadVisionEncoder(sch.allocator, params.config, xfm_ptr, weights_ptr, load_vision);
+    txn.vision_ptr = if (dynamic) try weights_mod.loadDynamicVisionEncoder(sch.allocator, params.config, &xfm_ptr.config, params.model_dir) else try weights_mod.loadVisionEncoder(sch.allocator, params.config, xfm_ptr, weights_ptr, load_vision);
     weights_mod.restoreRoundCostTable(sch.allocator, sch.io, params.config, params.model_dir, xfm_ptr);
     sch.drafter_block_size = 0;
 

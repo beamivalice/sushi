@@ -113,9 +113,25 @@ test "settings precedence: vision is flag > file > the load's default" {
         .{ .flag = false, .file = true, .default_on = true, .want = false, .source = .flag },
     };
     for (rows) |r| {
-        const got = model_settings.VisionChoice.resolve(r.flag, r.file, r.default_on);
+        const got = model_settings.VisionChoice.resolve(r.flag, r.file, r.default_on, false, false, null);
         try testing.expectEqual(r.want, got.on);
         try testing.expectEqual(r.source, got.source);
+    }
+}
+
+test "settings precedence: vision_dynamic is flag > file > the arch default" {
+    const rows = [_]struct { dynamic_flag: bool, dynamic_setting: ?bool, default_dynamic: bool, want: bool, source: Source }{
+        .{ .dynamic_flag = false, .dynamic_setting = null, .default_dynamic = true, .want = true, .source = .default },
+        .{ .dynamic_flag = false, .dynamic_setting = null, .default_dynamic = false, .want = false, .source = .default },
+        .{ .dynamic_flag = false, .dynamic_setting = false, .default_dynamic = true, .want = false, .source = .model_settings },
+        .{ .dynamic_flag = false, .dynamic_setting = true, .default_dynamic = false, .want = true, .source = .model_settings },
+        .{ .dynamic_flag = true, .dynamic_setting = false, .default_dynamic = false, .want = true, .source = .flag },
+        .{ .dynamic_flag = true, .dynamic_setting = null, .default_dynamic = true, .want = true, .source = .flag },
+    };
+    for (rows) |r| {
+        const got = model_settings.VisionChoice.resolve(null, null, true, r.default_dynamic, r.dynamic_flag, r.dynamic_setting);
+        try testing.expectEqual(r.want, got.dynamic);
+        try testing.expectEqual(r.source, got.dynamic_source);
     }
 }
 

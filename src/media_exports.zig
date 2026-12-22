@@ -87,9 +87,23 @@ pub const fns = struct {
         return mt.bitReinterpret(mt.VisionEncoder, try vision.VisionEncoder.init(allocator, config, weights));
     }
 
+    pub fn visionEncoder_initDetached(allocator: std.mem.Allocator, config: model_mod.ModelConfig, model_dir: []const u8) anyerror!mt.VisionEncoder {
+        return mt.bitReinterpret(mt.VisionEncoder, try vision.VisionEncoder.initDetached(allocator, config, model_dir));
+    }
+
     pub fn visionEncoder_deinit(self: *mt.VisionEncoder) void {
         const impl: *vision.VisionEncoder = @ptrCast(@alignCast(self));
         impl.deinit();
+    }
+
+    pub fn visionEncoder_attach(self: *mt.VisionEncoder) anyerror!void {
+        const impl: *vision.VisionEncoder = @ptrCast(@alignCast(self));
+        return impl.attach();
+    }
+
+    pub fn visionEncoder_detach(self: *mt.VisionEncoder) void {
+        const impl: *vision.VisionEncoder = @ptrCast(@alignCast(self));
+        impl.detach();
     }
 
     pub fn visionEncoder_forwardPatches(self: *mt.VisionEncoder, patches: mlx.mlx_array, grid_h: u32, grid_w: u32) anyerror!mlx.mlx_array {

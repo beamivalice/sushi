@@ -61,6 +61,7 @@ pub fn applyModelSettings(config: *ModelConfig, o: model_settings.Override) void
     applyTableCacheSettings(config, config.engram_flags, o);
     config.overrides.preserve_thinking = o.preserve_thinking;
     config.overrides.vision = o.vision;
+    config.overrides.vision_dynamic = o.vision_dynamic;
     config.overrides.max_tokens = o.max_tokens;
     config.overrides.temperature = o.temperature;
     config.overrides.top_p = o.top_p;
@@ -360,8 +361,13 @@ pub fn ssdHoldStride(config: *const ModelConfig, stride: u32) u32 {
 /// The load's vision choice: `--vision`/`--no-vision` (process-wide, so cold loads honour it
 /// too) > the per-model `vision` > on, except off on a streamed load that is not DeepSeek-V4.1
 /// (its tower comes out of the expert cache; DeepSeek-V4.1 always streams and keeps images on).
+/// Dynamic is the same ladder over the arch default (`vision_dynamic`, Mistral 5): the flag or
+/// `vision_dynamic: true` in model-settings.json > the arch default, and an explicit
+/// `vision_dynamic: false` keeps the tower resident.
 pub fn visionChoiceFor(config: *const ModelConfig, streamed: bool) model_settings.VisionChoice {
-    return model_settings.VisionChoice.resolve(model_settings.shared().vision_flag, config.overrides.vision, visionDefaultOn(config, streamed));
+    var choice = model_settings.VisionChoice.resolve(model_settings.shared().vision_flag, config.overrides.vision, visionDefaultOn(config, streamed), arch_config.fact(config, "vision_dynamic"), model_settings.shared().vision_dynamic_flag, config.overrides.vision_dynamic);
+    choice.dynamic_applied = choice.dynamic and choice.on and config.has_vision and arch_config.fact(config, "vision_dynamic");
+    return choice;
 }
 
 pub fn visionDefaultOn(config: *const ModelConfig, streamed: bool) bool {
@@ -373,11 +379,17 @@ pub fn coldLoadVision(config: *const ModelConfig, streamed: bool) bool {
     return config.has_vision and visionChoiceFor(config, streamed).on;
 }
 
-/// Clears `keeps_tower` across the load's live `ModelConfig` copies when `VisionEncoder.init` degrades on
-/// `error.MissingVisionWeights` so ledger planning and tower billing match `vision_ptr == null`.
+/// Clears `keeps_tower`, `vision_dynamic` and `vision_attach_bytes` across the load's live `ModelConfig`
+/// copies when a vision encoder degrades on `error.MissingVisionWeights`, so ledger planning and
+/// tower billing (including the static bill's encode+attach reserve) match `vision_ptr == null`
+/// for a dynamic load as well as a resident one.
 pub fn clearMissingVisionTower(config: *ModelConfig, trunk_config: *ModelConfig) void {
     config.keeps_tower = false;
+    config.vision_dynamic = false;
+    config.vision_attach_bytes = 0;
     trunk_config.keeps_tower = false;
+    trunk_config.vision_dynamic = false;
+    trunk_config.vision_attach_bytes = 0;
 }
 
 pub const PreflightServing = struct { serving: ?services_mod.LoadServingBill, needed: u64 };
@@ -996,12 +1008,56 @@ test "load_clock accounts plan_ns and catalog_ns, avoids nested catalog double-c
     try testing.expect(load_clock.shared().load.catalog_ns + load_clock.shared().load.plan_ns <= load_clock.shared().load.total_ns);
 }
 
-test "clearMissingVisionTower clears keeps_tower on both load and trunk configs" {
-    var load_cfg: ModelConfig = .{ .model_type = "step5_vl", .has_vision = true, .keeps_tower = true };
-    var trunk_cfg: ModelConfig = .{ .model_type = "step5_vl", .has_vision = true, .keeps_tower = true };
+test "clearMissingVisionTower clears keeps_tower, vision_dynamic and vision_attach_bytes on both load and trunk configs" {
+    var load_cfg: ModelConfig = .{ .model_type = "step5_vl", .has_vision = true, .keeps_tower = true, .vision_dynamic = true, .vision_attach_bytes = 123 };
+    var trunk_cfg: ModelConfig = .{ .model_type = "step5_vl", .has_vision = true, .keeps_tower = true, .vision_dynamic = true, .vision_attach_bytes = 456 };
     clearMissingVisionTower(&load_cfg, &trunk_cfg);
     try testing.expect(!load_cfg.keeps_tower);
     try testing.expect(!trunk_cfg.keeps_tower);
+    try testing.expect(!load_cfg.vision_dynamic);
+    try testing.expect(!trunk_cfg.vision_dynamic);
+    try testing.expectEqual(@as(u64, 0), load_cfg.vision_attach_bytes);
+    try testing.expectEqual(@as(u64, 0), trunk_cfg.vision_attach_bytes);
+}
+
+test "visionChoiceFor: dynamic applies only on an arch whose tower can attach per image" {
+    const saved_flag = model_settings.shared().vision_flag;
+    const saved_dynamic = model_settings.shared().vision_dynamic_flag;
+    defer model_settings.shared().vision_flag = saved_flag;
+    defer model_settings.shared().vision_dynamic_flag = saved_dynamic;
+    model_settings.shared().vision_flag = null;
+    model_settings.shared().vision_dynamic_flag = true;
+
+    var mistral: ModelConfig = .{ .model_type = "mistral5", .has_vision = true };
+    const mistral_choice = visionChoiceFor(&mistral, false);
+    try testing.expect(mistral_choice.on);
+    try testing.expect(mistral_choice.dynamic);
+    try testing.expect(mistral_choice.dynamic_applied);
+
+    var other: ModelConfig = .{ .model_type = "qwen4_exp", .has_vision = true };
+    const other_choice = visionChoiceFor(&other, false);
+    try testing.expect(other_choice.dynamic);
+    try testing.expect(!other_choice.dynamic_applied);
+
+    // No flag and no per-model setting: Mistral 5 defaults to dynamic (labelled
+    // `default`, not `--vision-dynamic`); an unsupported arch defaults resident.
+    model_settings.shared().vision_dynamic_flag = false;
+    var mistral_default: ModelConfig = .{ .model_type = "mistral5", .has_vision = true };
+    const mistral_default_choice = visionChoiceFor(&mistral_default, false);
+    try testing.expect(mistral_default_choice.dynamic);
+    try testing.expect(mistral_default_choice.dynamic_applied);
+    try testing.expectEqualStrings("default", mistral_default_choice.sourceName());
+
+    var other_default: ModelConfig = .{ .model_type = "qwen4_exp", .has_vision = true };
+    const other_default_choice = visionChoiceFor(&other_default, false);
+    try testing.expect(!other_default_choice.dynamic);
+    try testing.expect(!other_default_choice.dynamic_applied);
+
+    // An explicit per-model `vision_dynamic: false` opts back into resident.
+    var mistral_resident: ModelConfig = .{ .model_type = "mistral5", .has_vision = true, .overrides = .{ .vision_dynamic = false } };
+    const mistral_resident_choice = visionChoiceFor(&mistral_resident, false);
+    try testing.expect(!mistral_resident_choice.dynamic);
+    try testing.expect(!mistral_resident_choice.dynamic_applied);
 }
 
 test "ScopedMtpOverride: restores original overrides.mtp on normal exit and on early error" {

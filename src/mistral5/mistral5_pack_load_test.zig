@@ -11,6 +11,9 @@ const catalogResidentSplit = load.catalogResidentSplit;
 const Config = @import("mistral5_config.zig").Config;
 const ModelConfig = @import("../model.zig").ModelConfig;
 const CheckpointCatalog = @import("../checkpoint_catalog.zig").CheckpointCatalog;
+const arch_config = @import("../arch/config.zig");
+const model_load = @import("../model_load/settings.zig");
+const settings_api = @import("../settings_api.zig");
 
 test "mistral5 Plan prices raw and converted lossless trunks with vision and MTP" {
     const a = testing.allocator;
@@ -63,6 +66,24 @@ test "mistral5 Plan prices raw and converted lossless trunks with vision and MTP
     const bytes_no_vis = try plan_no_vis.residentBytes();
     const bytes_vis = try plan_vis.residentBytes();
     try testing.expect(bytes_vis >= bytes_no_vis);
+    var vision_plan = try store.Plan.initVision(&src, &c_bf16);
+    try testing.expectEqual(@as(usize, 15), vision_plan.outputs.items.len);
+    for (vision_plan.outputs.items) |out| try testing.expect(store.isVisionKey(out.name));
+    const vision_bytes = try vision_plan.residentBytes();
+    var vision_mcfg = ModelConfig{};
+    Config.set(&vision_mcfg, c_bf16);
+    try testing.expectEqual(vision_bytes, load.visionAttachBytes(&vision_mcfg));
+    var vision_weights = try vision_plan.load(a);
+    defer vision_weights.deinit();
+    var vit = vision_weights.map.keyIterator();
+    while (vit.next()) |k| try testing.expect(store.isVisionKey(k.*));
+    var vision_cwd_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const vision_cwd_ptr = std.c.getcwd(&vision_cwd_buf, vision_cwd_buf.len) orelse return error.NoCwd;
+    const vision_cwd = std.mem.span(@as([*:0]const u8, @ptrCast(vision_cwd_ptr)));
+    const src_path = try std.fmt.allocPrint(aa, "{s}/.zig-cache/tmp/{s}", .{ vision_cwd, tmp.sub_path });
+    var vw = try load.visionWeights(io, a, src_path, &vision_mcfg);
+    defer vw.deinit();
+    try testing.expectEqual(@as(usize, 15), vw.map.count());
 
     var c_no_mtp = c_bf16;
     c_no_mtp.mtp = null;
@@ -345,4 +366,13 @@ fn checkPackedPayload(scale: []const u8, codec: @import("../bento/arch/mistral5_
     const split = (try catalogResidentSplit(a, &cat, &mcfg, false, false, false, true)).?;
 
     try testing.expect(split.trunk >= plan_payload);
+}
+
+test "settings api: a mistral5 model's defaults resolve vision_dynamic on from the arch default, ignoring a stamped-off value" {
+    if (arch_config.ofConfigType("mistral5") == null) return error.SkipZigTest;
+    var stamped = ModelConfig{ .model_type = "mistral5", .max_position_embeddings = 262_144 };
+    model_load.applyModelSettings(&stamped, .{ .vision = false, .vision_dynamic = false });
+    const d = settings_api.resolvedDefaults(&stamped);
+    try testing.expectEqual(@as(?bool, true), d.vision);
+    try testing.expectEqual(@as(?bool, true), d.vision_dynamic);
 }

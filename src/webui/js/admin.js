@@ -408,6 +408,8 @@ function downloadConnectionsValue(v, min = 1, max = 16, fallback = 2) {
       "Can help long, multi-step tasks, but fills the context faster. The default follows the model's own chat format.", ""],
     vision: ["Vision (image input)", "Loads the part of the model that reads images. Off saves its memory.", "--vision",
       "Turn it off if you only chat in text and want the memory back.", ""],
+    vision_dynamic: ["Free image memory between images", "For Mistral 5 this is on by default. The part of the model that reads images is loaded only while an image is being processed, then freed, so its memory is available for everything else. Turn it off to keep that part loaded all the time.", "--vision-dynamic",
+      "On — the Mistral 5 default — saves memory between images, though each image may take a little longer to start. Off keeps the image-reading part loaded. Takes effect the next time the model loads.", ""],
     max_tokens: ["Max generated tokens", "The most tokens a request may generate, thinking included, when an app sets no limit of its own. An app's own limit wins.", "--max-tokens",
       "A token is about three quarters of a word. Empty uses the model's default.", ""],
     temperature: ["Temperature", "How much randomness sampling has when an app sets no temperature of its own. 0 is greedy (always the most likely next token); higher is more varied. An app's own value wins, then the --temp launch flag.", "--temp",

@@ -46,6 +46,34 @@ pub fn residentLoadBytes(io: std.Io, allocator: Allocator, model_dir: []const u8
     return (try plan.residentBytes()) +| weight_bill.draftTableBytes(&c);
 }
 
+/// The vision tower's weights read from the checkpoint for one `--vision-dynamic` attach.
+pub fn visionWeights(io: std.Io, allocator: Allocator, model_dir: []const u8, config: *const ModelConfig) !Weights {
+    const c = try selected(config, config.stream_mtp_head);
+    var src = try open(io, allocator, model_dir);
+    defer src.deinit();
+    var plan = try store.Plan.initVision(&src, &c);
+    return try plan.load(allocator);
+}
+
+/// Bytes one attach maps: the vision tensors `Plan.initVision` reads, packed as `Plan.fill` packs them.
+pub fn visionAttachBytes(config: *const ModelConfig) u64 {
+    const c = Config.ofPtr(config) orelse return 0;
+    if (c.vision == null) return 0;
+    const Sizing = struct {
+        sizes: [2048]u64 = undefined,
+        len: usize = 0,
+        pub fn get(self: *@This(), _: []const u8, _: []const u8, shape: []const c_int, kind: schema.Kind) !api.Arr {
+            if (self.len >= self.sizes.len) return error.OutOfMemory;
+            self.sizes[self.len] = try store.outputBytes(shape, kind);
+            self.len += 1;
+            return api.none;
+        }
+    };
+    var reader = Sizing{};
+    schema.describeVision(c, &reader) catch return 0;
+    return model_weights.WeightArena.plannedMappedBytes(reader.sizes[0..reader.len]);
+}
+
 const weight_bill = @import("mistral5_bill.zig");
 
 const api = @import("../tensor/api.zig");

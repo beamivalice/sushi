@@ -124,6 +124,7 @@ pub const LoadOverrides = struct {
     /// model-settings.json `expert_cache_bias`; `expertCacheBias` resolves it under the flag.
     expert_cache_bias: ?model_settings_mod.ExpertCacheBias = null,
     vision: ?bool = null,
+    vision_dynamic: ?bool = null,
     max_tokens: ?u32 = null,
     /// Per-model `temperature` sampling default (f64, cast to f32 at use); null = unset.
     temperature: ?f64 = null,
@@ -669,6 +670,10 @@ pub const ModelConfig = struct {
     has_vision: bool = false,
     /// Whether this load keeps the checkpoint's vision tower: set where the load decides (`--no-vision`, the planner).
     keeps_tower: bool = false,
+    /// Whether this load attaches its vision tower per image encode instead of keeping it resident (`--vision-dynamic`).
+    vision_dynamic: bool = false,
+    /// Bytes one `--vision-dynamic` attach maps from the checkpoint for an encode; 0 = resident tower or none.
+    vision_attach_bytes: u64 = 0,
     image_token_id: u32 = 0, // 0 = no image token
 
     // Flash-Next vision (Qwen3-VL ViT): a fused-qkv ViT with a patch merger, and

@@ -70,6 +70,10 @@ pub inline fn bitReinterpret(comptime Dst: type, src: anytype) Dst {
     return out;
 }
 
+fn fieldTypeMismatch(comptime a_name: []const u8, comptime a_type: type, comptime b_type: type) noreturn {
+    @compileError("media ABI field type mismatch for " ++ a_name ++ ": " ++ @typeName(a_type) ++ " vs " ++ @typeName(b_type));
+}
+
 /// Verifies at comptime that two struct types have identical size, alignment, field names,
 /// field offsets, and layout-compatible field types (exact match or same-width/alignment pointer).
 pub fn assertIdenticalLayout(comptime A: type, comptime B: type) void {
@@ -91,8 +95,21 @@ pub fn assertIdenticalLayout(comptime A: type, comptime B: type) void {
         if (a_type != b_type) {
             if (@typeInfo(a_type) == .@"struct" and @typeInfo(b_type) == .@"struct") {
                 assertIdenticalLayout(a_type, b_type);
+            } else if (@typeInfo(a_type) == .optional and @typeInfo(b_type) == .optional) {
+                // Layout-mirrored optional payload (`?VisionDynamic` vs `?Dynamic`): the wrapper and
+                // the payload must agree in size/alignment and field-for-field.
+                const a_child = @typeInfo(a_type).optional.child;
+                const b_child = @typeInfo(b_type).optional.child;
+                if (@typeInfo(a_child) == .@"struct" and @typeInfo(b_child) == .@"struct") {
+                    if (@sizeOf(a_type) != @sizeOf(b_type) or @alignOf(a_type) != @alignOf(b_type)) {
+                        @compileError("media ABI optional field size mismatch for " ++ a_name ++ ": " ++ @typeName(a_type) ++ " vs " ++ @typeName(b_type));
+                    }
+                    assertIdenticalLayout(a_child, b_child);
+                } else if (!isCompatiblePtrType(a_type, b_type)) {
+                    fieldTypeMismatch(a_name, a_type, b_type);
+                }
             } else if (!isCompatiblePtrType(a_type, b_type)) {
-                @compileError("media ABI field type mismatch for " ++ a_name ++ ": " ++ @typeName(a_type) ++ " vs " ++ @typeName(b_type));
+                fieldTypeMismatch(a_name, a_type, b_type);
             }
         }
     }
@@ -425,15 +442,44 @@ pub const VisionEncoder = struct {
     tower: ?arch_media.Tower = null,
     emb_cache: vision_emb_cache.VisionEmbCache = .{},
 
+    /// `--vision-dynamic` state; null for a resident tower.
+    dynamic: ?VisionDynamic = null,
+
+    /// Layout mirror of `vision.VisionEncoder.Dynamic` (kept unimported here, like the rest of `vision.zig`).
+    pub const VisionDynamic = struct {
+        config: model_mod.ModelConfig,
+        model_dir: []u8,
+        weights: ?model_weights.Weights = null,
+        refs: u32 = 0,
+        mu: std.Io.Mutex = .init,
+    };
+
     pub fn init(allocator: std.mem.Allocator, config: model_mod.ModelConfig, weights: *model_weights.Weights) anyerror!VisionEncoder {
         if (comptime split.call_media_extern) return media_call.visionEncoderInit(allocator, config, weights);
         return bitReinterpret(VisionEncoder, try localMedia().vision.VisionEncoder.init(allocator, config, weights));
+    }
+
+    pub fn initDetached(allocator: std.mem.Allocator, config: model_mod.ModelConfig, model_dir: []const u8) anyerror!VisionEncoder {
+        if (comptime split.call_media_extern) return media_call.visionEncoderInitDetached(allocator, config, model_dir);
+        return bitReinterpret(VisionEncoder, try localMedia().vision.VisionEncoder.initDetached(allocator, config, model_dir));
     }
 
     pub fn deinit(self: *VisionEncoder) void {
         if (comptime split.call_media_extern) return media_call.visionEncoderDeinit(self);
         const impl: *localMedia().vision.VisionEncoder = @ptrCast(@alignCast(self));
         impl.deinit();
+    }
+
+    pub fn attach(self: *VisionEncoder) anyerror!void {
+        if (comptime split.call_media_extern) return media_call.visionEncoderAttach(self);
+        const impl: *localMedia().vision.VisionEncoder = @ptrCast(@alignCast(self));
+        return impl.attach();
+    }
+
+    pub fn detach(self: *VisionEncoder) void {
+        if (comptime split.call_media_extern) return media_call.visionEncoderDetach(self);
+        const impl: *localMedia().vision.VisionEncoder = @ptrCast(@alignCast(self));
+        impl.detach();
     }
 
     pub fn forwardPatches(self: *VisionEncoder, patches: mlx.mlx_array, grid_h: u32, grid_w: u32) anyerror!mlx.mlx_array {

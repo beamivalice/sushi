@@ -862,12 +862,18 @@ fn buildMedia(comptime tag: meta.Tag, comptime Mod: type, comptime host_only: bo
                 return true;
             }
         }.call else null,
+        .writes_media_for = if (@hasDecl(TowerT, "encodeInto") and !@hasDecl(TowerT, "writesMedia")) &struct {
+            fn call(_: *const ModelConfig) bool {
+                return true;
+            }
+        }.call else null,
         .tower_make_media = if (!host_only and @hasDecl(TowerT, "makeMedia")) &struct {
             fn call(raw: *anyopaque, rows: usize) err_name.Result(mlx.mlx_array) {
                 const p: *TowerT = @ptrCast(@alignCast(raw));
                 return .from(p.makeMedia(rows));
             }
         }.call else null,
+        .make_media_for = if (!host_only and @hasDecl(M, "makeMediaFor")) adapt(*const fn (*const ModelConfig, usize) err_name.Result(mlx.mlx_array), M.makeMediaFor) else null,
         .tower_encode_into = if (!host_only and @hasDecl(TowerT, "encodeInto")) &struct {
             fn call(raw: *anyopaque, xfm: *TrunkOpaque, media_arr: *mlx.mlx_array, row0: usize, pixels: []const u8, gh: u32, gw: u32) err_name.Result(void) {
                 const p: *TowerT = @ptrCast(@alignCast(raw));
@@ -878,6 +884,18 @@ fn buildMedia(comptime tag: meta.Tag, comptime Mod: type, comptime host_only: bo
             fn call(raw: *anyopaque, patches: mlx.mlx_array, gt: u32, gh: u32, gw: u32) err_name.Result(mlx.mlx_array) {
                 const p: *TowerT = @ptrCast(@alignCast(raw));
                 return .from(p.forwardVideo(patches, gt, gh, gw));
+            }
+        }.call else null,
+        .supports_dynamic_tower = if (@hasDecl(M, "supportsDynamicTower")) &M.supportsDynamicTower else null,
+        .dynamic_tower_bytes = if (@hasDecl(M, "dynamicTowerBytes")) &M.dynamicTowerBytes else null,
+        .load_tower_weights = if (!host_only and @hasDecl(M, "loadTowerWeights")) &struct {
+            fn call(a: std.mem.Allocator, io: std.Io, model_dir: []const u8, cfg: *const ModelConfig) err_name.Result(*model_weights_types.WeightsOpaque) {
+                const p = a.create(model_weights.Weights) catch |e| return .fail(e);
+                p.* = M.loadTowerWeights(a, io, model_dir, cfg) catch |e| {
+                    a.destroy(p);
+                    return .fail(e);
+                };
+                return .of(p.toOpaque());
             }
         }.call else null,
         .scratch_bytes = &M.scratchBytes,

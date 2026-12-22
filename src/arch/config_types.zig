@@ -56,6 +56,7 @@ pub const Facts = struct {
     no_mtp_head: bool = false,
     mtp_unserved: bool = false,
     vision_on_streamed: bool = false,
+    vision_dynamic: bool = false,
     latent_kv: bool = false,
     kda_state: bool = false,
     sliding_ring: bool = false,

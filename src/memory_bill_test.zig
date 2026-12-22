@@ -8,9 +8,11 @@ const model_parse = @import("model_parse.zig");
 const bills_machine = @import("billing/machine.zig");
 const arch_registry = @import("arch/registry.zig");
 const arch_memory_bill = @import("arch/memory_bill.zig");
+const arch_media = @import("arch/media.zig");
 const expert_plan = @import("expert_plan.zig");
 const pipeline_manifest = @import("pipeline_manifest.zig");
 const pool_class = @import("tensor/pool_class.zig");
+const io_util = @import("io_util.zig");
 const server_state = @import("runtime_state.zig");
 const expectError = @import("test_expect.zig").expectError;
 
@@ -262,6 +264,35 @@ fn createStreamedMoeFixture(allocator: std.mem.Allocator, io: std.Io, dir: std.I
         .all_expert_bytes = all_expert_bytes,
     };
 }
+/// Smallest pack `memory_bill.compute` accepts for the one arch with a dynamic
+/// tower: geometry that passes the arch's own parse gates (dim 3072 for the
+/// fixed Pixtral encoder, head_dim 256, one GDP + one DSA block) plus a sparse
+/// one-tensor shard carrying only `vision_encoder.patch_conv.weight`. The
+/// resident split is schema-derived from the config, so the patch-conv tensor's
+/// presence is the gate `catalogResidentSplit` reads for the vision arm; no
+/// trunk payload is needed on disk for a header-only dry load.
+fn createDynamicVisionFixture(io: std.Io, dir: std.Io.Dir) !void {
+    const cfg =
+        \\{
+        \\"dim": 3072, "n_layers": 4, "head_dim": 256, "hidden_dim": 64,
+        \\"n_heads": 1, "n_kv_heads": 1, "norm_eps": 1e-5, "vocab_size": 64,
+        \\"max_position_embeddings": 128, "nope": "nope",
+        \\"squared_relu_tanh_clamp_scale": 16.0, "unemb_logits_in_fp32": true,
+        \\"dsa": {"topk": 2048, "n_heads": 1, "head_dim": 128, "norm_eps": 1e-6, "sharing": "off,off,full,off", "fp8_indexer": true, "fp8_kv_cache": true},
+        \\"moe": {"num_experts": 2, "num_experts_per_tok": 1, "routed_scale": 3.16, "expert_hidden_dim": 32, "num_shared_experts": 1, "expert_latent_dim": 32, "expert_latent_rms_norm": true, "shortcut_moe_pos1": true, "experts_fake_quant": "mxfp4", "renorm_strategy": "NORMALIZED_SIGMOID", "use_load_balancing_bias": true, "router_bias_space": "logit"},
+        \\"vision_encoder": {"image_token_id": 10, "image_break_token_id": 12, "image_end_token_id": 13, "intermediate_size": 6144, "num_hidden_layers": 30, "num_attention_heads": 16, "mm_projector_id": "patch_merge", "spatial_merge_size": 2, "hidden_size": 2048, "num_channels": 3, "max_image_size": 1540, "patch_size": 14, "rope_theta": 10000.0, "add_pre_mm_projector_layer_norm": true, "adapter_bias": false, "projector_gelu_tanh_approximate": true},
+        \\"hybrid_layer_pattern": "M-*E", "layer_naming_convention": "megatron",
+        \\"ffn_type": "squared_relu",
+        \\"gdp": {"n_qk_heads": 1, "n_v_heads": 1, "qk_head_dim": 128, "v_head_dim": 64, "conv_kernel_size": 4, "decay": {"activation": "softplus", "lower_bound": -20.0}, "num_householder": 3},
+        \\"residual": {"wide_residual": {"num_residuals": 3, "retention": {"max_forget": 0.1}}}
+        \\}
+    ;
+    try dir.writeFile(io, .{ .sub_path = "params.json", .data = cfg });
+    // patch_conv [2048,3,14,14] BF16 = 2048*3*14*14*2 = 2,408,448 bytes, sparse past the header.
+    try writeSparseSafetensors(io, dir, "s.safetensors", "{\"vision_encoder.patch_conv.weight\":{\"dtype\":\"BF16\",\"shape\":[2048,3,14,14],\"data_offsets\":[0,2408448]}}", 2408448);
+    try dir.writeFile(io, .{ .sub_path = "consolidated.safetensors.index.json", .data = "{\"weight_map\":{\"vision_encoder.patch_conv.weight\":\"s.safetensors\"}}" });
+}
+
 
 test "memory-bill: arch-owned CLI flags parse and validate through arch/memory_bill hooks" {
     if (comptime @hasField(arch_registry.Tag, "qwen4")) {
@@ -299,6 +330,7 @@ test "memory-bill: static-bill fixture applies S6 per-GPU margin, vision toggle,
     try testing.expectEqual(bills_machine.MEASURED_G17_BILL_MARGIN_BYTES, r_ultra.margin_bytes);
     try testing.expectEqual(bills_machine.BillMarginSource.measured_g17d, r_ultra.margin_source);
     try testing.expectEqual(@as(u64, 16 * MiB), r_ultra.weights_trunk_bytes);
+    // Omitted dynamic setting on a non-dynamic arch (qwen4) stays resident.
     try testing.expectEqual(@as(u64, 4 * MiB), r_ultra.weights_vision_bytes);
     try testing.expect(r_ultra.admitted_chunk_rows >= 512);
 
@@ -356,6 +388,129 @@ test "memory-bill: static-bill fixture applies S6 per-GPU margin, vision toggle,
     try testing.expect(r_small.refusal_reason != null);
     try testing.expect(r_small.min_budget_tenths != null);
 }
+
+test "memory-bill: dynamic vision dry-load bills no resident tower and adds the attach to the encode bill" {
+    if (comptime !@hasField(arch_registry.Tag, "mistral5")) return error.SkipZigTest;
+    const a = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try createDynamicVisionFixture(io, tmp.dir);
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const dir_path = path_buf[0..try tmp.dir.realPath(io, &path_buf)];
+    const m_ultra = MachineProfile.fromSynthetic("applegpu_g17d", 256 * GiB, 240 * GiB, 240 * GiB);
+
+    var cfg = try model_parse.parseConfig(io, a, dir_path);
+    defer cfg.deinit(a);
+    const encode_bytes = arch_media.largestImageEncodeBytes(&cfg);
+    const attach_bytes = arch_media.dynamicTowerBytes(&cfg);
+    try testing.expect(attach_bytes > 0);
+
+    // Dynamic: no resident tower, vision still on, and the attach rides the
+    // encode bill.
+    var dyn = try compute(a, io, dir_path, .{ .pack = dir_path, .vision_flag = true, .vision_dynamic = true }, m_ultra);
+    defer dyn.deinit(a);
+    try testing.expect(dyn.vision_on);
+    try testing.expectEqual(@as(u64, 0), dyn.weights_vision_bytes);
+    try testing.expectEqual(encode_bytes +| attach_bytes, dyn.vision_encode_bytes);
+
+    // Omitted dynamic setting: mistral5 defaults to dynamic (the arch's
+    // `vision_dynamic` fact), so the same no-resident-tower bill applies
+    // without naming the setting.
+    var defaulted = try compute(a, io, dir_path, .{ .pack = dir_path, .vision_flag = true }, m_ultra);
+    defer defaulted.deinit(a);
+    try testing.expect(defaulted.vision_on);
+    try testing.expectEqual(@as(u64, 0), defaulted.weights_vision_bytes);
+    try testing.expectEqual(encode_bytes +| attach_bytes, defaulted.vision_encode_bytes);
+
+    // Explicit false opts back into resident even on mistral5: tower bytes
+    // resident, zero attach in the encode bill.
+    var res = try compute(a, io, dir_path, .{ .pack = dir_path, .vision_flag = true, .vision_dynamic = false }, m_ultra);
+    defer res.deinit(a);
+    try testing.expect(res.vision_on);
+    try testing.expect(res.weights_vision_bytes > 0);
+    try testing.expectEqual(encode_bytes, res.vision_encode_bytes);
+
+    // Vision off: no tower, no encode bill.
+    var off = try compute(a, io, dir_path, .{ .pack = dir_path, .vision_flag = false }, m_ultra);
+    defer off.deinit(a);
+    try testing.expect(!off.vision_on);
+    try testing.expectEqual(@as(u64, 0), off.weights_vision_bytes);
+    try testing.expectEqual(@as(u64, 0), off.vision_encode_bytes);
+}
+
+extern "c" fn setenv(name: [*:0]const u8, value: [*:0]const u8, overwrite: c_int) c_int;
+extern "c" fn unsetenv(name: [*:0]const u8) c_int;
+
+test "memory-bill: per-model vision_dynamic row opts a dynamic dry-load back to resident, and the dry-load flag beats the row" {
+    if (comptime !@hasField(arch_registry.Tag, "mistral5")) return error.SkipZigTest;
+    const a = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try createDynamicVisionFixture(io, tmp.dir);
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const dir_path = path_buf[0..try tmp.dir.realPath(io, &path_buf)];
+    const m_ultra = MachineProfile.fromSynthetic("applegpu_g17d", 256 * GiB, 240 * GiB, 240 * GiB);
+
+    var cfg = try model_parse.parseConfig(io, a, dir_path);
+    defer cfg.deinit(a);
+    const encode_bytes = arch_media.largestImageEncodeBytes(&cfg);
+    const attach_bytes = arch_media.dynamicTowerBytes(&cfg);
+    try testing.expect(attach_bytes > 0);
+
+    // Point HOME at a scratch home so `overrideFor` reads the row written
+    // below, never the developer's real ~/.sushi/model-settings.json.
+    const home = try std.fmt.allocPrint(a, "{s}/home", .{dir_path});
+    defer a.free(home);
+    const settings_dir = try std.fmt.allocPrint(a, "{s}/.sushi", .{home});
+    defer a.free(settings_dir);
+    try io_util.makeDirPath(io, settings_dir);
+    var old_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const old_home = std.c.getenv("HOME");
+    var had_home = false;
+    if (old_home) |v| {
+        const s = std.mem.span(v);
+        @memcpy(old_buf[0..s.len], s);
+        old_buf[s.len] = 0;
+        had_home = true;
+    }
+    const home_z = try a.allocSentinel(u8, home.len, 0);
+    defer a.free(home_z);
+    @memcpy(home_z[0..home.len], home);
+    _ = setenv("HOME", home_z.ptr, 1);
+    defer if (had_home) {
+        _ = setenv("HOME", @ptrCast(&old_buf), 1);
+    } else {
+        _ = unsetenv("HOME");
+    };
+
+    // No file row: the arch default (dynamic for this fixture's arch) applies.
+    var defaulted = try compute(a, io, dir_path, .{ .pack = dir_path, .vision_flag = true }, m_ultra);
+    defer defaulted.deinit(a);
+    try testing.expect(defaulted.vision_on);
+    try testing.expectEqual(@as(u64, 0), defaulted.weights_vision_bytes);
+    try testing.expectEqual(encode_bytes +| attach_bytes, defaulted.vision_encode_bytes);
+
+    // File row `vision_dynamic: false` opts back into the resident tower.
+    const resident_row = try std.fmt.allocPrint(a, "{{\"{s}\":{{\"vision_dynamic\":false}}}}", .{dir_path});
+    defer a.free(resident_row);
+    try tmp.dir.writeFile(io, .{ .sub_path = "home/.sushi/model-settings.json", .data = resident_row });
+
+    var from_file = try compute(a, io, dir_path, .{ .pack = dir_path, .vision_flag = true }, m_ultra);
+    defer from_file.deinit(a);
+    try testing.expect(from_file.vision_on);
+    try testing.expect(from_file.weights_vision_bytes > 0);
+    try testing.expectEqual(encode_bytes, from_file.vision_encode_bytes);
+
+    // The dry-load flag beats the file row: explicit dynamic stays dynamic.
+    var flagged = try compute(a, io, dir_path, .{ .pack = dir_path, .vision_flag = true, .vision_dynamic = true }, m_ultra);
+    defer flagged.deinit(a);
+    try testing.expect(flagged.vision_on);
+    try testing.expectEqual(@as(u64, 0), flagged.weights_vision_bytes);
+    try testing.expectEqual(encode_bytes +| attach_bytes, flagged.vision_encode_bytes);
+}
+
 
 test "memory-bill: resident BF16 MoE loads resident by default, excludes SSD tables, bills MTP and vision, and streams on explicit budget" {
     if (comptime !@hasField(arch_registry.Tag, "qwen4")) return error.SkipZigTest;

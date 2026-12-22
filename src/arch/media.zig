@@ -117,6 +117,49 @@ pub const Tower = struct {
     }
 };
 
+/// Whether the arch claiming `config` writes media, from the config alone (no tower instance): the fallback of
+/// `Tower.writesMedia` for a tower type with no instance `writesMedia`. A tower whose `writesMedia` reads
+/// instance state reports false here; its caller keeps the tower-attached path.
+pub fn writesMediaFor(config: *const model.ModelConfig) bool {
+    const vt = ofConfig(config) orelse return false;
+    if (vt.media.writes_media_for) |f| return f(config);
+    return false;
+}
+
+/// The request's buffer of `rows` image rows allocated from the config alone, for an encode served without the
+/// tower attached; `error.NoMediaBuffer` when the arch declares no config-only allocator.
+pub fn makeMediaFor(config: *const model.ModelConfig, rows: usize) !mlx.mlx_array {
+    const vt = ofConfig(config) orelse return error.NoMediaBuffer;
+    if (vt.media.make_media_for) |f| return f(config, rows).unwrap();
+    return error.NoMediaBuffer;
+}
+
+/// Whether this arch's tower can attach per encode (`--vision-dynamic`).
+pub fn supportsDynamicTower(config: *const model.ModelConfig) bool {
+    const vt = ofConfig(config) orelse return false;
+    if (vt.media.supports_dynamic_tower) |f| return f(config);
+    return false;
+}
+
+/// Bytes one dynamic attach maps from the checkpoint; 0 for an arch with no dynamic tower.
+pub fn dynamicTowerBytes(config: *const model.ModelConfig) u64 {
+    const vt = ofConfig(config) orelse return 0;
+    if (vt.media.dynamic_tower_bytes) |f| return f(config);
+    return 0;
+}
+
+/// The tower's weights read from `model_dir` for one attach; `error.MissingVisionWeights` for an arch with none.
+pub fn loadTowerWeights(allocator: std.mem.Allocator, io: std.Io, model_dir: []const u8, config: *const model.ModelConfig) !model_weights.Weights {
+    const vt = ofConfig(config) orelse return error.MissingVisionWeights;
+    if (vt.media.load_tower_weights) |f| {
+        const weights_handle = try f(allocator, io, model_dir, config).unwrap();
+        const heap_weights = model_weights.Weights.fromOpaque(weights_handle);
+        const weights = heap_weights.*;
+        allocator.destroy(heap_weights);
+        return weights;
+    }
+    return error.MissingVisionWeights;
+}
 pub fn scratchBytes(config: *const model.ModelConfig, patches: u64) u64 {
     const vt = ofConfig(config) orelse return 0;
     return vt.media.scratch_bytes(config, patches);

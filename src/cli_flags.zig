@@ -102,6 +102,7 @@ pub const LaunchArgs = struct {
     timeout: u32 = 300, // seconds, 0 = no timeout
     no_vision: bool = false,
     vision: bool = false,
+    vision_dynamic: bool = false,
     // `--mtp` / `--no-mtp`, the last one given. `--mtp` also forces the head on where requests do not default to
     // it: an SSD-streamed pack and inherited MoE arches (server.defaultEnableMtp).
     mtp_flag: ?bool = null,
@@ -360,6 +361,7 @@ pub fn tryParseLaunchArgs(
                 },
                 .no_vision => out.no_vision = true,
                 .vision => out.vision = true,
+                .vision_dynamic => out.vision_dynamic = true,
                 .vision_bf16 => @import("vision_common_types.zig").shared().vision_bf16 = true,
                 .no_prevent_sleep => sleep_inhibit_mod.setEnabled(false),
                 .skip_mem_preflight => out.skip_mem_preflight = true,
@@ -751,6 +753,10 @@ pub fn tryValidateAndFinalize(
     model_settings_mod.shared().vision_flag = model_settings_mod.onOffFlagFrom(parsed.vision, parsed.no_vision) catch {
         return .{ .refused = ParseDiagnostic.fmt(.conflict, "--vision and --no-vision conflict; pass one", .{}) };
     };
+    if (parsed.vision_dynamic and parsed.no_vision) {
+        return .{ .refused = ParseDiagnostic.fmt(.conflict, "--vision-dynamic and --no-vision conflict; pass one", .{}) };
+    }
+    model_settings_mod.shared().vision_dynamic_flag = parsed.vision_dynamic;
     if (settings_resolve.shared().launch.prefill_chunk_min) |lo| if (settings_resolve.shared().launch.prefill_chunk_max) |hi| if (lo > hi) {
         return .{ .refused = ParseDiagnostic.fmt(.conflict, "--prefill-chunk-min {d} is above --prefill-chunk-max {d}", .{ lo, hi }) };
     };
@@ -822,6 +828,7 @@ pub fn tryValidateAndFinalize(
         .kv_quant = if (parsed.kv_quant_flag) |q| q.wireName() else null,
         .mtp = parsed.mtp_flag,
         .vision = if (parsed.vision) true else if (parsed.no_vision) false else null,
+        .vision_dynamic = parsed.vision_dynamic,
         .models_dir = parsed.models_root,
         .no_update_check = parsed.no_update_check,
         .skip_mem_preflight = parsed.skip_mem_preflight,
@@ -891,6 +898,7 @@ pub fn pinLaunchFlags(given: struct {
     kv_quant: ?[]const u8,
     mtp: ?bool,
     vision: ?bool,
+    vision_dynamic: bool = false,
     models_dir: ?[]const u8,
     no_update_check: bool,
     skip_mem_preflight: bool = false,
@@ -949,6 +957,7 @@ pub fn pinLaunchFlags(given: struct {
     if (given.top_p_flag) |p| locks.modelMut("top_p").pin("{d}", .{if (p == 0) @as(f32, 0.0) else p});
     if (given.top_k_flag) |k| locks.modelMut("top_k").pin("{d}", .{k});
     if (given.vision) |v| locks.modelMut("vision").pin("{s}", .{if (v) "on" else "off"});
+    if (given.vision_dynamic) locks.modelMut("vision_dynamic").pin("on", .{});
     if (model_parse.configOverridesSetRope()) locks.modelMut("yarn_factor").pin("--config-overrides", .{});
     if (runtime_state.shared().prefix_cache_disk_flag) |disk| {
         var size_buf: [32]u8 = undefined;

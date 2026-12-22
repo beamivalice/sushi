@@ -172,6 +172,8 @@ pub const SharedState = struct {
     preserve_thinking_flag: ?bool = null,
     /// `--vision` (true) / `--no-vision` (false); null = neither given.
     vision_flag: ?bool = null,
+    /// `--vision-dynamic`; false = not given.
+    vision_dynamic_flag: bool = false,
     write_mu: std.Io.Mutex = .init,
     launch_locks: LaunchLocks = .{},
 };
@@ -224,15 +226,25 @@ pub fn onOffFlagFrom(on: bool, off: bool) error{FlagConflict}!?bool {
 /// Whether a load brings up the checkpoint's vision tower, when it has one.
 pub const VisionChoice = struct {
     on: bool,
+    dynamic: bool = false,
     source: Source,
+    dynamic_source: Source = .default,
+    /// Whether this load really attaches the tower per image (arch supports it and vision is on).
+    /// `resolve` seeds it with what was asked; a load path overwrites it with what it applied.
+    dynamic_applied: bool = false,
 
     /// `default_on` is false for a streamed load, whose tower and encode reserve come out of the expert cache.
-    pub fn resolve(flag: ?bool, setting: ?bool, default_on: bool) VisionChoice {
+    /// `default_dynamic` is the arch's default (true for mistral5): it applies only when neither
+    /// `--vision-dynamic` nor an explicit `vision_dynamic` was given, so an explicit `false` in
+    /// `model-settings.json` still selects the resident tower over a true arch default.
+    pub fn resolve(flag: ?bool, setting: ?bool, default_on: bool, default_dynamic: bool, dynamic_flag: bool, dynamic_setting: ?bool) VisionChoice {
         const p = setting_source.resolve(bool, flag, setting, default_on);
-        return .{ .on = p.value, .source = p.source };
+        const d = setting_source.resolve(bool, if (dynamic_flag) true else null, dynamic_setting, default_dynamic);
+        return .{ .on = p.value, .dynamic = d.value, .source = p.source, .dynamic_source = d.source, .dynamic_applied = d.value };
     }
 
     pub fn sourceName(self: VisionChoice) []const u8 {
+        if (self.dynamic and self.dynamic_applied) return setting_source.sourceLabel(self.dynamic_source, "--vision-dynamic");
         return setting_source.sourceLabel(self.source, if (self.on) "--vision" else "--no-vision");
     }
 };
@@ -383,6 +395,7 @@ pub const Override = struct {
     engram_resident_scales: ?bool = null,
     preserve_thinking: ?bool = null,
     vision: ?bool = null,
+    vision_dynamic: ?bool = null,
     /// The omitted-`max_tokens` budget.
     max_tokens: ?u32 = null,
     /// The omitted-`temperature` sampling default (`0` = greedy, stored as f64 to avoid f32->f64 JSON drift).
@@ -896,6 +909,7 @@ pub const Fit = struct {
     arch: []const u8,
     streams_experts: bool,
     has_vision: bool,
+    dynamic_vision: bool = false,
     /// The arch runs a speculative head at all.
     serves_mtp: bool = true,
     /// The pack ships that head.
@@ -1006,6 +1020,10 @@ pub fn unavailable(key: []const u8, fit: Fit) ?[]const u8 {
         return if (fit.stq_experts) null else "This pack has no STQ experts, so there is no expert prefetcher.";
     }
     if (eql(u8, key, "vision")) return if (fit.has_vision) null else "This checkpoint has no vision tower.";
+    if (eql(u8, key, "vision_dynamic")) {
+        if (!fit.has_vision) return "This checkpoint has no image-reading part.";
+        return if (fit.dynamic_vision) null else "This model keeps the image-reading part loaded; it cannot load it only while processing an image.";
+    }
     if (eql(u8, key, "kv_quant")) return if (special) "This model keeps no KV cache to quantize." else null;
     if (eql(u8, key, "mtp")) {
         if (!fit.serves_mtp) return "This model serves without a speculative head.";
@@ -1813,14 +1831,20 @@ test "model_settings: applies: a key shows only for a model the loader would hon
     const dsv: Fit = .{ .arch = "prefetcher", .prefetch = true, .streams_experts = true, .has_vision = true };
     try t.expect(!applies("kv_quant", dsv));
     for ([_][]const u8{ "ssd_budget_gb", "ssd_prefetch", "vision", "mtp", "ctx_size", "preserve_thinking" }) |k| try t.expect(applies(k, dsv));
+    try t.expect(!applies("vision_dynamic", dsv));
 
     const resident: Fit = .{ .arch = "qwen4_exp", .streams_experts = false, .has_vision = false };
     for ([_][]const u8{ "ssd_budget_gb", "ssd_prefetch", "vision" }) |k| try t.expect(!applies(k, resident));
+    try t.expectEqualStrings("This checkpoint has no image-reading part.", unavailable("vision_dynamic", resident).?);
+    try t.expectEqualStrings("This model keeps the image-reading part loaded; it cannot load it only while processing an image.", unavailable("vision_dynamic", dsv).?);
     for ([_][]const u8{ "kv_quant", "mtp", "ctx_size" }) |k| try t.expect(applies(k, resident));
 
     const qwen_streamed: Fit = .{ .arch = "qwen4_exp", .streams_experts = true, .has_vision = true };
     try t.expect(applies("ssd_budget_gb", qwen_streamed));
     try t.expect(!applies("ssd_prefetch", qwen_streamed));
+    try t.expect(!applies("vision_dynamic", qwen_streamed));
+    const dyn_fit: Fit = .{ .arch = "mistral5", .streams_experts = true, .has_vision = true, .dynamic_vision = true };
+    try t.expect(applies("vision_dynamic", dyn_fit));
     for (model_keys) |k| _ = applies(k.name, dsv);
 }
 
@@ -2015,18 +2039,67 @@ test "model_settings: preserve_thinking is a bool, anything else is unset" {
 
 test "vision: a streamed load leaves the tower off unless --vision or the per-model vision asks; resident keeps it on" {
     const t = std.testing;
-    try t.expect(VisionChoice.resolve(null, null, true).on);
-    try t.expect(!VisionChoice.resolve(null, null, false).on);
-    try t.expectEqualStrings("default", VisionChoice.resolve(null, null, false).sourceName());
-    const asked = VisionChoice.resolve(true, null, false);
+    try t.expect(VisionChoice.resolve(null, null, true, false, false, null).on);
+    try t.expect(!VisionChoice.resolve(null, null, false, false, false, null).on);
+    try t.expectEqualStrings("default", VisionChoice.resolve(null, null, false, false, false, null).sourceName());
+    const asked = VisionChoice.resolve(true, null, false, false, false, null);
     try t.expect(asked.on);
     try t.expectEqualStrings("--vision", asked.sourceName());
-    const from_file = VisionChoice.resolve(null, true, false);
+    const from_file = VisionChoice.resolve(null, true, false, false, false, null);
     try t.expect(from_file.on);
     try t.expectEqualStrings("model-settings.json", from_file.sourceName());
-    try t.expect(!VisionChoice.resolve(false, true, true).on);
-    try t.expectEqualStrings("--no-vision", VisionChoice.resolve(false, true, true).sourceName());
-    try t.expect(!VisionChoice.resolve(null, false, true).on);
+    try t.expect(!VisionChoice.resolve(false, true, true, false, false, null).on);
+    try t.expectEqualStrings("--no-vision", VisionChoice.resolve(false, true, true, false, false, null).sourceName());
+    try t.expect(!VisionChoice.resolve(null, false, true, false, false, null).on);
+    try t.expect(VisionChoice.resolve(null, null, true, false, true, null).dynamic);
+    try t.expectEqualStrings("--vision-dynamic", VisionChoice.resolve(null, null, true, false, true, null).sourceName());
+    try t.expect(VisionChoice.resolve(null, null, true, false, false, true).dynamic);
+    try t.expect(!VisionChoice.resolve(null, null, true, false, false, false).dynamic);
+}
+
+test "vision: default_dynamic applies only when neither the flag nor the file speaks, and an explicit false still wins" {
+    const t = std.testing;
+    // No flag and no file value: the arch default applies, with default provenance.
+    const by_default = VisionChoice.resolve(null, null, true, true, false, null);
+    try t.expect(by_default.dynamic);
+    try t.expect(by_default.dynamic_applied);
+    try t.expectEqual(Source.default, by_default.dynamic_source);
+    try t.expect(!VisionChoice.resolve(null, null, true, false, false, null).dynamic);
+    // An explicit file `false` beats an arch default of true: resident tower.
+    const resident = VisionChoice.resolve(null, null, true, true, false, false);
+    try t.expect(!resident.dynamic);
+    try t.expect(!resident.dynamic_applied);
+    try t.expectEqual(Source.model_settings, resident.dynamic_source);
+    // The flag still outranks both the file and the arch default.
+    const flagged = VisionChoice.resolve(null, null, true, false, true, false);
+    try t.expect(flagged.dynamic);
+    try t.expectEqual(Source.flag, flagged.dynamic_source);
+    // An explicit file `true` keeps its own provenance even when the arch default agrees.
+    try t.expectEqual(Source.model_settings, VisionChoice.resolve(null, null, true, true, false, true).dynamic_source);
+}
+
+test "vision: sourceName claims --vision-dynamic only when dynamic was applied" {
+    const t = std.testing;
+    // `resolve` seeds `dynamic_applied` from what was asked.
+    try t.expect(VisionChoice.resolve(null, null, true, false, true, null).dynamic_applied);
+    try t.expect(VisionChoice.resolve(null, null, true, false, false, true).dynamic_applied);
+    try t.expect(!VisionChoice.resolve(null, null, true, false, false, false).dynamic_applied);
+    try t.expect(!VisionChoice.resolve(null, null, true, false, false, null).dynamic_applied);
+    // Asked for dynamic but not applied: fall back to the ordinary vision label.
+    try t.expectEqualStrings("--vision", (VisionChoice{ .on = true, .dynamic = true, .source = .flag, .dynamic_applied = false, }).sourceName());
+    try t.expectEqualStrings("model-settings.json", (VisionChoice{ .on = true, .dynamic = true, .source = .model_settings, .dynamic_applied = false, }).sourceName());
+    try t.expectEqualStrings("default", (VisionChoice{ .on = true, .dynamic = true, .source = .default, .dynamic_applied = false, }).sourceName());
+    try t.expectEqualStrings("--no-vision", (VisionChoice{ .on = false, .dynamic = true, .source = .flag, .dynamic_applied = false, }).sourceName());
+    // Applied: the dynamic label, by its own provenance.
+    try t.expectEqualStrings("--vision-dynamic", (VisionChoice{ .on = true, .dynamic = true, .source = .flag, .dynamic_source = .flag, .dynamic_applied = true, }).sourceName());
+    try t.expectEqualStrings("model-settings.json", (VisionChoice{ .on = true, .dynamic = true, .source = .flag, .dynamic_source = .model_settings, .dynamic_applied = true, }).sourceName());
+    try t.expectEqualStrings("model-settings.json", VisionChoice.resolve(null, null, true, false, false, true).sourceName());
+    // Non-dynamic choices are unchanged, applied flag notwithstanding.
+    try t.expectEqualStrings("--vision", (VisionChoice{ .on = true, .source = .flag, }).sourceName());
+    try t.expectEqualStrings("--vision", (VisionChoice{ .on = true, .dynamic = false, .source = .flag, .dynamic_applied = false, }).sourceName());
+    try t.expectEqualStrings("--vision", (VisionChoice{ .on = true, .dynamic = false, .source = .flag, .dynamic_applied = true, }).sourceName());
+    try t.expectEqualStrings("--no-vision", (VisionChoice{ .on = false, .dynamic = false, .source = .flag, }).sourceName());
+    try t.expectEqualStrings("default", (VisionChoice{ .on = true, .dynamic = false, .source = .default, }).sourceName());
 }
 
 test "a --x / --no-x pair together is refused; either alone is the flag" {

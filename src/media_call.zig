@@ -31,7 +31,10 @@ pub const Sigs = struct {
 
     // vision.VisionEncoder
     pub const visionEncoder_init = fn (std.mem.Allocator, model_mod.ModelConfig, *model_weights.Weights) anyerror!mt.VisionEncoder;
+    pub const visionEncoder_initDetached = fn (std.mem.Allocator, model_mod.ModelConfig, []const u8) anyerror!mt.VisionEncoder;
     pub const visionEncoder_deinit = fn (*mt.VisionEncoder) void;
+    pub const visionEncoder_attach = fn (*mt.VisionEncoder) anyerror!void;
+    pub const visionEncoder_detach = fn (*mt.VisionEncoder) void;
     pub const visionEncoder_forwardPatches = fn (*mt.VisionEncoder, mlx.mlx_array, u32, u32) anyerror!mlx.mlx_array;
     pub const visionEncoder_writesMedia = fn (*const mt.VisionEncoder) bool;
     pub const visionEncoder_forwardVideoPatches = fn (*mt.VisionEncoder, mlx.mlx_array, u32, u32, u32) anyerror!mlx.mlx_array;
@@ -113,8 +116,20 @@ pub fn visionEncoderInit(allocator: std.mem.Allocator, config: model_mod.ModelCo
     return call("visionEncoder_init", .{ allocator, config, weights });
 }
 
+pub fn visionEncoderInitDetached(allocator: std.mem.Allocator, config: model_mod.ModelConfig, model_dir: []const u8) anyerror!mt.VisionEncoder {
+    return call("visionEncoder_initDetached", .{ allocator, config, model_dir });
+}
+
 pub fn visionEncoderDeinit(self: *mt.VisionEncoder) void {
     return call("visionEncoder_deinit", .{self});
+}
+
+pub fn visionEncoderAttach(self: *mt.VisionEncoder) anyerror!void {
+    return call("visionEncoder_attach", .{self});
+}
+
+pub fn visionEncoderDetach(self: *mt.VisionEncoder) void {
+    return call("visionEncoder_detach", .{self});
 }
 
 pub fn visionEncoderForwardPatches(self: *mt.VisionEncoder, patches: mlx.mlx_array, grid_h: u32, grid_w: u32) anyerror!mlx.mlx_array {

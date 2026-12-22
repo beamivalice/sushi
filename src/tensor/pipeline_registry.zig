@@ -200,9 +200,26 @@ pub fn settleMarkers(trusted: bool) void {
     settled = true;
     for (early_markers.items) |m| {
         record(m);
+        // The warm that recorded it ran whole in this process, before this settle: it is this
+        // load's marker, accepted, so a later warm of the same thing in this process skips.
+        acceptMarker(m);
         freeRecipe(m);
     }
     early_markers.clearRetainingCapacity();
+}
+
+/// Adds `r` to the settled manifest's accepted markers, once by key. Recorded here, the warm it
+/// names has run whole in this process, so a later warm in this process may take it and skip.
+fn acceptMarker(r: Recipe) void {
+    for (accepted_markers.items) |m| if (std.mem.eql(u8, m.key, r.key)) return;
+    const owned = dupeRecipe(r) catch {
+        lost += 1;
+        return;
+    };
+    accepted_markers.append(gpa, owned) catch {
+        freeRecipe(owned);
+        lost += 1;
+    };
 }
 
 /// Whether a trusted manifest holds the marker `key`: the warm it names was made whole by recipes already made.
@@ -216,7 +233,11 @@ pub fn takeMarker(key: []const u8) bool {
 pub fn recordMarker(function: []const u8, key: []const u8) void {
     if (comptime split.call_cooler_extern) return cooler_call.callTyped("reg_recordMarker", @TypeOf(recordMarker), .{ function, key });
     const r: Recipe = .{ .kind = .marker, .function = function, .key = key };
-    if (settled) return record(r);
+    if (settled) {
+        record(r);
+        acceptMarker(r);
+        return;
+    }
     const owned = dupeRecipe(r) catch {
         lost += 1;
         return;
@@ -305,15 +326,15 @@ test "pipeline registry: a marker one load's warm recorded is not among the reci
 test "pipeline registry: O(1) indexed record deduplicates identical recipes and advances generation only on additions" {
     resetForTest();
     defer resetForTest();
-    const gen0 = generation;
+    const gen0 = generationCount();
     const r1: Recipe = .{ .kind = .stock, .function = "kern_alpha", .key = "kern_alpha" };
     const r2: Recipe = .{ .kind = .stock, .function = "kern_beta", .key = "kern_beta" };
     record(r1);
-    try testing.expectEqual(gen0 + 1, generation);
+    try testing.expectEqual(gen0 + 1, generationCount());
     record(r1);
-    try testing.expectEqual(gen0 + 1, generation);
+    try testing.expectEqual(gen0 + 1, generationCount());
     record(r2);
-    try testing.expectEqual(gen0 + 2, generation);
+    try testing.expectEqual(gen0 + 2, generationCount());
     try testing.expectEqual(@as(usize, 2), recipes().len);
 }
 
@@ -332,6 +353,27 @@ test "pipeline registry: a marker recorded while no manifest stood settled is th
     settleMarkers(true);
     try testing.expect(!markerRecorded("K"));
     try testing.expect(markerRecorded("T2"));
+}
+
+test "pipeline registry: a warm recorded before or after the settle is taken in this process, so its next warm skips" {
+    resetForTest();
+    defer resetForTest();
+    // A vision tower warms as its weights load, before the settle, and attaches again per image
+    // after it: the second warm takes the marker the first recorded, though no manifest held it.
+    recordMarker("vision tower", "T");
+    settleMarkers(false);
+    try testing.expect(takeMarker("T"));
+    // A warm that runs after the settle (a lazy post-load warm) is taken without another settle.
+    recordMarker("vision tower", "L");
+    try testing.expect(takeMarker("L"));
+    // Recording the same warm again adds nothing: its marker and recipes are already recorded.
+    const gen = generationCount();
+    recordMarker("vision tower", "L");
+    try testing.expectEqual(gen, generationCount());
+    // The next settle drops both: markers are the next manifest's, not this process's forever.
+    settleMarkers(false);
+    try testing.expect(!takeMarker("T"));
+    try testing.expect(!takeMarker("L"));
 }
 
 /// Bytes the registry's allocator holds live, counted over the process's own heap.
@@ -390,9 +432,9 @@ test "pipeline registry: settleMarkers compacts markers in one pass and keeps th
         record(.{ .kind = .stock_flags, .function = n, .key = n ++ "#1" });
         try testing.expect(markerRecorded(n));
     }
-    const gen_before = generation;
+    const gen_before = generationCount();
     settleMarkers(false);
-    try testing.expect(generation > gen_before);
+    try testing.expect(generationCount() > gen_before);
     var kept: usize = 0;
     for (recipes()) |r| {
         try testing.expect(r.kind != .marker);
@@ -413,9 +455,9 @@ test "pipeline registry: settleMarkers advances generation when dropping old mar
     settleMarkers(false);
     recordMarker("served warm", "stale_marker");
     try testing.expect(markerRecorded("stale_marker"));
-    const gen_before = generation;
+    const gen_before = generationCount();
     // Next load drops stale_marker and appends nothing: generation must still advance so manifests rewrite.
     settleMarkers(false);
     try testing.expect(!markerRecorded("stale_marker"));
-    try testing.expect(generation > gen_before);
+    try testing.expect(generationCount() > gen_before);
 }

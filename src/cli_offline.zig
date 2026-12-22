@@ -11,6 +11,7 @@ const cli_flags = @import("cli_flags.zig");
 const offline_opts = @import("offline_opts.zig");
 const split = @import("unit_split.zig");
 const engine_call = @import("engine_call.zig");
+const log = @import("log.zig");
 
 /// Offline single-prompt mode: Cooler ops run on this thread with no scheduler.
 pub fn runOfflinePrompt(
@@ -21,6 +22,7 @@ pub fn runOfflinePrompt(
     tok: *tokenizer_mod.Tokenizer,
     chat_config: *chat_mod.ChatConfig,
 ) !void {
+    if (launch.vision_dynamic) log.warn("[vision] --vision-dynamic applies to served models; this run keeps the tower resident\n", .{});
     const opts: offline_opts.OfflinePromptOpts = .{
         .model_dir = launch.model_dir,
         .kv_quant_flag = launch.kv_quant_flag,

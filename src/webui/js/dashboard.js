@@ -2429,7 +2429,7 @@ const shortName = id => String(id).split('/').pop();
 
 function renderServer(p) {
  const st = p.settings || {}, mem = p.memory || {}, pc = st.prefix_cache || {};
- serverInfo = { free: mem.available_bytes, peak: mem.peak_bytes, total: mem.total_bytes, disk: pc.disk_bytes ? pc : null };
+ serverInfo = { free: mem.available_bytes, peak: mem.peak_bytes, total: mem.total_bytes, disk: pc.disk_bytes ? pc : null, vision: st.vision || null };
  renderCompact();
  if (serverInfo.free != null) put($('t-mem-s'), bytes(serverInfo.free) + ' free');
  drawAll();
@@ -2444,6 +2444,7 @@ const TILE_TIPS = {
    ['Reusable cache', bytes(g.gpu_cache_bytes || 0)],
    ...(serverInfo.free != null ? [['Free for the GPU', bytes(serverInfo.free)]] : []),
    ...(serverInfo.peak ? [['Highest since start', bytes(serverInfo.peak)]] : []),
+   ...(serverInfo.vision?.dynamic ? [['Image-reading part', `loaded only while processing images (${bytes(serverInfo.vision.attach_bytes || 0)})`]] : []),
   ];
   return ['Memory', rows, 'Free is the room left for the GPU. If little is left, long requests may be refused.', 'process footprint, GPU in use, GPU cache, GPU peak'];
  },

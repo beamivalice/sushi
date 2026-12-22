@@ -888,7 +888,7 @@ fn mediaKindRefusal(messages: []const chat_mod.Message, flat: FlatMedia, has_tow
 /// every block's f32 pixels, and three bf16 copies of the soft-token rows.
 pub fn visionEncodeBill(config: *const model_mod.ModelConfig, images: []const chat_mod.ImageData, videos: []const chat_mod.VideoData, rows: usize) mt.EncodeBill {
     const in = mediaInputs(config, images, videos);
-    return .{ .bytes = arch_media.encodeBillFor(config, in.worst, in.input_bytes, rows), .largest_group_patches = in.worst };
+    return .{ .bytes = arch_media.encodeBillFor(config, in.worst, in.input_bytes, rows) +| config.vision_attach_bytes, .largest_group_patches = in.worst };
 }
 
 /// The largest block's patches, and every block's f32 pixels as the host holds them for the encode (decoded, whatever

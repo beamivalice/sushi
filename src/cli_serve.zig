@@ -496,7 +496,7 @@ pub fn initMetalAndLogBoot(io: std.Io, launch: *const cli_flags.LaunchArgs, app_
             launch.host,
             launch.port,
             launch.ctx_size,
-            if (launch.vision) "--vision" else if (launch.no_vision) "--no-vision" else "default",
+            if (launch.vision_dynamic) "--vision-dynamic" else if (launch.vision) "--vision" else if (launch.no_vision) "--no-vision" else "default",
             sleep_inhibit_mod.isEnabled(),
         });
     }
