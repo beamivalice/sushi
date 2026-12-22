@@ -17,7 +17,7 @@
 //! unsuppressed id exists).
 
 const std = @import("std");
-const mlx = @import("mlx.zig");
+const mlx = @import("tensor.zig");
 const metal_keys = @import("metal_keys.zig");
 const log = @import("log.zig");
 const device = @import("sushi_device");
@@ -132,7 +132,7 @@ pub fn routed(logits: Arr, temperature: f32, top_p: f32, top_k: u32, min_p: f32,
         const tg = l.threads();
         return launch(logits, temperature, top_p, top_k, min_p, keys, s, tg) catch |e| {
             // The last rung's refusal keeps its text for the caller: only a rung left to take reads (and clears) it.
-            const refused = l.hasNext() and (e == error.SamplerDrawGroupRefused or (e == error.MlxError and mlx.takeErrorIf("Thread group size")));
+            const refused = l.hasNext() and (e == error.SamplerDrawGroupRefused or (e == error.TensorError and mlx.takeErrorIf("Thread group size")));
             if (refused and l.stepDown()) {
                 log.warn("[engine] sampler draw: this GPU does not grant {d} threads a group; drawing with {d}\n", .{ tg, l.threads() });
                 continue;
@@ -370,7 +370,7 @@ pub fn rejectionVerdict(
         mlx.setExpectedRefusal(if (l.hasNext()) "Thread group size" else null);
         const tg = l.threads();
         return launchReject(v_logits, d_logits, draft_ids, draft_q_rows, temperature, top_p, top_k, min_p, keys, s, tg) catch |e| {
-            const refused = l.hasNext() and (e == error.SamplerDrawGroupRefused or (e == error.MlxError and mlx.takeErrorIf("Thread group size")));
+            const refused = l.hasNext() and (e == error.SamplerDrawGroupRefused or (e == error.TensorError and mlx.takeErrorIf("Thread group size")));
             if (refused and l.stepDown()) {
                 log.warn("[engine] sampler reject: this GPU does not grant {d} threads a group; drawing with {d}\n", .{ tg, l.threads() });
                 continue;

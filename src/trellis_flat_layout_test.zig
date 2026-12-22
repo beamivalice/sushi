@@ -680,7 +680,7 @@ test "EXL3 streaming CPU reads a rate-grouped layer as per-expert spans and bill
     try std.testing.expectEqual(expected, store.perExpertBytes());
 }
 
-fn gpuTrellisBank(arrays: [9]@import("mlx.zig").mlx_array) @import("sushi_trellis").Bank {
+fn gpuTrellisBank(arrays: [9]@import("tensor.zig").mlx_array) @import("sushi_trellis").Bank {
     return .{
         .gate = .{ .trellis = arrays[0], .suh = arrays[1], .svh = arrays[2] },
         .up = .{ .trellis = arrays[3], .suh = arrays[4], .svh = arrays[5] },
@@ -689,7 +689,7 @@ fn gpuTrellisBank(arrays: [9]@import("mlx.zig").mlx_array) @import("sushi_trelli
 }
 
 test "EXL3 streaming GPU slab matches resident decode prefill hits misses and union" {
-    const mlx = @import("mlx.zig");
+    const mlx = @import("tensor.zig");
     try mlx.requireGpu();
     const exl3 = @import("sushi_trellis");
     const stream = @import("expert_stream.zig");
@@ -812,7 +812,7 @@ test "EXL3 streaming GPU slab matches resident decode prefill hits misses and un
 }
 
 test "EXL3 streaming GPU rate-grouped layer matches the resident ragged bank across hits misses and union" {
-    const mlx = @import("mlx.zig");
+    const mlx = @import("tensor.zig");
     try mlx.requireGpu();
     const exl3 = @import("sushi_trellis");
     const stream = @import("expert_stream.zig");
@@ -933,7 +933,7 @@ test "EXL3 streaming GPU rate-grouped layer matches the resident ragged bank acr
 }
 
 test "EXL3 streaming GPU a staged wide route hands each rate group over before the last group's fill joins" {
-    const mlx = @import("mlx.zig");
+    const mlx = @import("tensor.zig");
     const exl3 = @import("sushi_trellis");
     const stream = @import("expert_stream.zig");
     const a = std.testing.allocator;
@@ -1033,7 +1033,7 @@ test "EXL3 streaming GPU mixed grouped and uniform layers stay within the worksp
     const stream = @import("expert_stream.zig");
     const a = std.testing.allocator;
     const io = std.testing.io;
-    const mlx = @import("mlx.zig");
+    const mlx = @import("tensor.zig");
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     var arena = std.heap.ArenaAllocator.init(a);
@@ -1063,7 +1063,7 @@ test "EXL3 streaming GPU the cache penalty reads each layer's map, grouped or un
     const stream = @import("expert_stream.zig");
     const a = std.testing.allocator;
     const io = std.testing.io;
-    const mlx = @import("mlx.zig");
+    const mlx = @import("tensor.zig");
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     var arena = std.heap.ArenaAllocator.init(a);
@@ -1106,7 +1106,7 @@ test "EXL3 streaming GPU a cache profile moves slots to the layer that reuses it
     const stream = @import("expert_stream.zig");
     const a = std.testing.allocator;
     const io = std.testing.io;
-    const mlx = @import("mlx.zig");
+    const mlx = @import("tensor.zig");
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     var arena = std.heap.ArenaAllocator.init(a);

@@ -2,7 +2,7 @@
 //! Cooler-vs-MLX coexistence.
 const std = @import("std");
 const testing = std.testing;
-const mlx = @import("../mlx.zig");
+const mlx = @import("../tensor.zig");
 const model = @import("../model.zig");
 const model_parse = @import("../model_parse.zig");
 const model_weights = @import("../model_weights.zig");

@@ -1,6 +1,6 @@
 //! The side of the host that makes arrays, for the module's process-wide caches of them. A host with an engine of
 //! its own beside MLX (`mlx.engine`) has two; any other host has one, and nothing here asks more of it.
-const mlx = @import("mlx_host").mlx;
+const mlx = @import("tensor_host").tensor;
 
 const two = @hasDecl(mlx, "engine");
 

@@ -6,8 +6,8 @@
 //! metadata and other tensors' bytes as they were); every other file is cloned copy-on-write. The index points the
 //! tower at the new shard and `config.json` gains `vision_quant`. The source pack is never written.
 const std = @import("std");
-const io_util = @import("mlx_host").io_util;
-const host = @import("mlx_host");
+const io_util = @import("tensor_host").io_util;
+const host = @import("tensor_host");
 const source = @import("../core/source.zig");
 const affine = @import("affine.zig");
 const pack = @import("../core/pack.zig");

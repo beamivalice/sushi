@@ -6,7 +6,7 @@
 //! pipelines, 0 PlanEscape, 0 leaks).
 const std = @import("std");
 const testing = std.testing;
-const mlx = @import("../mlx.zig");
+const mlx = @import("../tensor.zig");
 const core = @import("../tensor/core.zig");
 const loop_ops = @import("../tensor/loop_ops.zig");
 const trunk_mod = @import("../trunk.zig");

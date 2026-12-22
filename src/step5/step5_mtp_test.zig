@@ -3,13 +3,13 @@
 //! Fixture-backed tests skip cleanly (`error.SkipZigTest`) when the env var is unset.
 const std = @import("std");
 const testing = std.testing;
-const mlx = @import("../mlx.zig");
+const mlx = @import("../tensor.zig");
 const api = @import("../tensor/api.zig");
 const core = @import("../tensor/core.zig");
 const model_mod = @import("../model.zig");
 const model_weights = @import("../model_weights.zig");
 const kv_quant = @import("../kv_quant.zig");
-const Ops = @import("../mlx_ops.zig").Ops;
+const Ops = @import("../tensor_ops.zig").Ops;
 const trunk_mod = @import("../trunk.zig");
 const KVCache = @import("../kv_cache.zig").KVCache;
 const test_support = @import("../test_support.zig");

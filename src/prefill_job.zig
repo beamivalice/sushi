@@ -2,7 +2,7 @@
 //! `initWithOptions`, `initPricingWidth`, `generate`). Sits above `generate.zig` and `mtp_policy.zig`
 //! so prefill execution stays acyclic and `generate.zig` stays focused on `Generator` decode state.
 const std = @import("std");
-const mlx = @import("mlx.zig");
+const mlx = @import("tensor.zig");
 const gpu_mem = @import("gpu_mem.zig");
 const model_handle = @import("model_handle.zig");
 const trunk = @import("trunk.zig");

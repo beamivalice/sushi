@@ -2,7 +2,7 @@
 //! (`moePrefillClampedSharedFused`, `moePrefillClamped`) against grouped and ungrouped per-pick decode chains
 //! (`moeDecodeClamped`) under correlated 8-agent Zipfian, independent Zipfian, and uniform routing.
 const std = @import("std");
-const mlx = @import("../mlx.zig");
+const mlx = @import("../tensor.zig");
 const report = @import("../ubench_report.zig");
 const dsv_w = @import("dsv41_weights.zig");
 const sc_mod = @import("dsv41_scope.zig");

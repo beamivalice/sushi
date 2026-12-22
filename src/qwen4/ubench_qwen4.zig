@@ -1,7 +1,7 @@
 //! Flash-Next's arm of `shared.shared_expert_fold`: one routed layer with the shared expert separate, folded into the
 //! routed launches, and absent. Run by `sushi-ubench`, never by a test; the fold's bytes are asserted in `qwen4_shared.zig`.
 const std = @import("std");
-const mlx = @import("../mlx.zig");
+const mlx = @import("../tensor.zig");
 const io_util = @import("../io_util.zig");
 const report = @import("../ubench_report.zig");
 const api = @import("sushi_trellis");
@@ -9,7 +9,7 @@ const shared = @import("../ubench_shared.zig");
 const qwen = @import("qwen4_shared.zig");
 
 const Arr = mlx.mlx_array;
-const Ops = @import("../mlx_ops.zig").Ops;
+const Ops = @import("../tensor_ops.zig").Ops;
 
 pub const benches = [_]report.Bench{};
 

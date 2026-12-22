@@ -3,7 +3,7 @@
 const std = @import("std");
 const qwen4_gdn = @import("qwen4_gdn.zig");
 const qwen4_state = @import("qwen4_state.zig");
-const mlx = @import("../mlx.zig");
+const mlx = @import("../tensor.zig");
 const trunk_mod = @import("../trunk.zig");
 const trunk_stq = @import("../trunk_stq.zig");
 const mtp_mod = @import("../mtp.zig");
@@ -26,7 +26,7 @@ const Weights = model_weights.Weights;
 const Linear = @import("../linear.zig").Linear;
 const layer_weights = @import("../layer_weights.zig");
 const bindLinears = layer_weights.bindLinears;
-const mlx_util = @import("../mlx_util.zig");
+const mlx_util = @import("../tensor_util.zig");
 const mtp_policy = @import("../mtp_policy.zig");
 const expectError = @import("../test_expect.zig").expectError;
 

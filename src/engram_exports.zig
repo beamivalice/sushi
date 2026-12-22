@@ -5,7 +5,7 @@
 //! `engram_call.Sigs`, and every shared value-type layout is comptime-checked field-for-field
 //! via `engram_store_types.assertIdenticalLayout`.
 const std = @import("std");
-const mlx = @import("mlx.zig");
+const mlx = @import("tensor.zig");
 const catalog_mod = @import("checkpoint_catalog.zig");
 const unit_call = @import("unit_call.zig");
 const st = @import("engram_store_types.zig");

@@ -6,7 +6,7 @@ const m5 = @import("tune_m5_ops.zig");
 const nax = @import("tune_m5_nax.zig");
 const tune = @import("tune_ops.zig");
 const metal = @import("../core/metal_ctx.zig");
-const host = @import("mlx_host");
+const host = @import("tensor_host");
 const wire = @import("../core/safetensors_dir.zig");
 const optim = @import("tune_optim.zig");
 const pack = @import("../core/pack.zig");
@@ -3065,7 +3065,7 @@ pub fn verifyFast6Gather(a: A, codes: []const u32, sc: f32, x: []const f32) !voi
 }
 
 test "tune_host: M5 Nano and Flash checkpoint geometry" {
-    const fixtures = @import("mlx_host").mistral5_fixtures;
+    const fixtures = @import("tensor_host").mistral5_fixtures;
     for ([_]Bytes{ fixtures.config, fixtures.flash_config }, [_]usize{ 40, 52 }, [_]usize{ 768, 1536 }) |json, blocks, latent| {
         const parsed = try std.json.parseFromSlice(Config, testing.allocator, json, .{ .ignore_unknown_fields = true });
         defer parsed.deinit();

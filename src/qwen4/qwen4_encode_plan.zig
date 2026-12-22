@@ -1,6 +1,6 @@
 //! Qwen3-VL vision encode on the static bill (`docs/bill_redesign.md`, D97), backed by `encode_media`.
 const std = @import("std");
-const mlx = @import("../mlx.zig");
+const mlx = @import("../tensor.zig");
 const plan = @import("../tensor/plan/plan_api.zig");
 const plan_host = @import("../tensor/plan/plan_host.zig");
 const plan_trace = @import("../tensor/plan/plan_trace.zig");

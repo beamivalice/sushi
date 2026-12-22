@@ -1,5 +1,5 @@
 //! Rule `mlx-extern`: no `extern` fn or var named `mlx_*` or `_mlx_*`, or `@extern` of such a name, anywhere in
-//! `src/` (including `src/mlx.zig`). Sushi links zero `libmlx`/`libmlxc`; every tensor op runs on Sushi Cooler.
+//! `src/` (including `src/tensor.zig`). Sushi links zero `libmlx`/`libmlxc`; every tensor op runs on Sushi Cooler.
 //! Parse only, no Sema.
 const std = @import("std");
 const Ast = std.zig.Ast;

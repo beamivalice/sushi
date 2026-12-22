@@ -19,7 +19,7 @@
 //! Runtime (`qwen4_loop_rt`) swaps the folded banks in on adapted passes and runs with
 //! `LayerLoraGpu == null` everywhere folded — zero `loraDown`/`loraUp` dispatches.
 const std = @import("std");
-const host = @import("mlx_host");
+const host = @import("tensor_host");
 const api = @import("sushi_trellis");
 const format = api.format;
 const codecs_call = @import("../codecs/call.zig");

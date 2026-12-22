@@ -1,10 +1,10 @@
-//! Minimal scoped `mlx_host` root for `bento.o` (`src/bento/unit.zig`).
+//! Minimal scoped `tensor_host` root for `bento.o` (`src/bento/unit.zig`).
 //!
 //! Covers only what `bento/unit.zig`, `cli.zig`, `core/*`, `codecs/call.zig`, and
 //! `arch/*_call.zig` read at runtime under `-Dunits=true`: core host leaves + `tokenizer`.
 //! Imports ZERO `dsv41/*`, ZERO `qwen4/*`, ZERO `step5/*`, ZERO `mistral5/*`,
 //! ZERO `kld`, ZERO `imatrix`, ZERO `trunk`, and ZERO `model*`.
-pub const mlx = @import("mlx.zig");
+pub const tensor = @import("tensor.zig");
 pub const metal = @import("metal.zig");
 pub const timeline = @import("timeline_trace.zig");
 pub const log = @import("log.zig");

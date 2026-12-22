@@ -1,6 +1,6 @@
 const std = @import("std");
 const dsv41_state = @import("dsv41_state.zig");
-const mlx = @import("../mlx.zig");
+const mlx = @import("../tensor.zig");
 const trunk_mod = @import("../trunk.zig");
 const tokenizer_mod = @import("../text/tokenizer.zig");
 const model_mod = @import("../model.zig");
@@ -12,7 +12,7 @@ const depth_bounds = @import("../mtp_depth_bounds.zig");
 const Trunk = trunk_mod.Trunk;
 const Tokenizer = tokenizer_mod.Tokenizer;
 const SSMCheckpoint = trunk_mod.SSMCheckpoint;
-const mlx_ops = @import("../mlx_ops.zig");
+const mlx_ops = @import("../tensor_ops.zig");
 const dsv41_prefix = @import("dsv41_prefix.zig");
 const dsv41_serving = @import("dsv41_serving.zig");
 const dsv41_borrow = @import("dsv41_borrow.zig");
@@ -2151,7 +2151,7 @@ test "dsv41 engine: the load's warm runs every engine forward, decode-width and 
     try expectError(error.PoolOverBudget, dsv41_serving.warmAllAt(&xfm, m, stq, .all, 256));
     // And the wide chunks do when the decode-width forwards come from a manifest.
     dsv41_borrow.warm_budget = true;
-    try expectError(error.MlxError, dsv41_serving.warmWide(&xfm, m, stq, 256));
+    try expectError(error.TensorError, dsv41_serving.warmWide(&xfm, m, stq, 256));
     try testing.expect(mlx.takeErrorIf("PoolOverBudget"));
 }
 
@@ -4976,7 +4976,7 @@ test "dsv41 engine: GEMM inputs the pool refused are an error, nothing of them i
     }
     var out = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(out);
-    try expectError(error.MlxError, mlx.check(mlx.mlx_reshape(&out, mlx.mlx_array_new(), &[_]c_int{1}, 1, mlx.engine.stream())));
+    try expectError(error.TensorError, mlx.check(mlx.mlx_reshape(&out, mlx.mlx_array_new(), &[_]c_int{1}, 1, mlx.engine.stream())));
     try testing.expect(mlx.takeErrorIf("TensorNull"));
     try testing.expectEqual(@as(usize, 0), mlx.getShape(mlx.mlx_array_new()).len);
 }

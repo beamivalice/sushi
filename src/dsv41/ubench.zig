@@ -4,7 +4,7 @@
 //! never by a test.
 const std = @import("std");
 const arch_msl = @import("msl.zig");
-const mlx = @import("../mlx.zig");
+const mlx = @import("../tensor.zig");
 const io_util = @import("../io_util.zig");
 const report = @import("../ubench_report.zig");
 const cfg_mod = @import("dsv41_config.zig");

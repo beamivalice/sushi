@@ -7,10 +7,10 @@
 //! `dsv41_forward`, `dsv41_snapshot`, `dsv41_warm`, or upper orchestration modules.
 const std = @import("std");
 const shared_cell = @import("../shared_cell.zig");
-const mlx = @import("../mlx.zig");
+const mlx = @import("../tensor.zig");
 const log = @import("../log.zig");
 const cfg_mod = @import("dsv41_config.zig");
-const mlx_pages = @import("../mlx_pages.zig");
+const mlx_pages = @import("../tensor_pages.zig");
 const sc_mod = @import("dsv41_scope.zig");
 const qat_mod = @import("dsv41_qat.zig");
 const kernels = @import("dsv41_kernels.zig");

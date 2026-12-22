@@ -1,5 +1,5 @@
 const std = @import("std");
-const host = @import("mlx_host");
+const host = @import("tensor_host");
 const use_shared = @hasDecl(host, "shared_cell") and @hasDecl(host, "unit_split") and host.unit_split.units_enabled;
 
 /// Persistent worker threads for `run`: one LDLQ step dispatches two parallel loops, and spawning

@@ -1,7 +1,7 @@
 //! Tensor files on the prefix VFS against the safetensors path the SSD tier writes today.
 
 const std = @import("std");
-const mlx = @import("mlx.zig");
+const mlx = @import("tensor.zig");
 const st = @import("safetensors.zig");
 const vt = @import("prefix_vfs_tensors.zig");
 const prefix_vfs = @import("prefix/store.zig");
@@ -609,7 +609,7 @@ test "tensor files on the vfs: a row-tagged block on a zero-trailing-dim tensor 
     const t = try vfs.hold("bad_row", .replace, .{ .kind = .kv, .segments = segs });
     _ = try vfs.publish(t);
 
-    try expectError(error.MlxError, loadMlx(vfs, "bad_row"));
+    try expectError(error.TensorError, loadMlx(vfs, "bad_row"));
     try expectError(error.VfsCorrupt, vt.regenerate(vfs, ta, "bad_row"));
     var arena = std.heap.ArenaAllocator.init(ta);
     defer arena.deinit();
@@ -619,7 +619,7 @@ test "tensor files on the vfs: a row-tagged block on a zero-trailing-dim tensor 
         }
     };
     var dummy: u8 = 0;
-    try expectError(error.MlxError, vt.readInto(vfs, "bad_row", arena.allocator(), .{ .ctx = &dummy, .dest = EmptySink.dest }));
+    try expectError(error.TensorError, vt.readInto(vfs, "bad_row", arena.allocator(), .{ .ctx = &dummy, .dest = EmptySink.dest }));
 }
 
 test "tensor files on the vfs: a flipped pack byte refuses that file with the tier's MLX error and no other" {
@@ -653,8 +653,8 @@ test "tensor files on the vfs: a flipped pack byte refuses that file with the ti
     }
     var vfs = try Vfs.open(ta, tio, vroot, .{});
     defer vfs.close();
-    try expectError(error.MlxError, loadMlx(vfs, "a"));
-    try expectError(error.MlxError, loadMlx(vfs, "a"));
+    try expectError(error.TensorError, loadMlx(vfs, "a"));
+    try expectError(error.TensorError, loadMlx(vfs, "a"));
     var ok = try loadMlx(vfs, "b");
     defer ok.deinit();
     try expectError(error.FileNotFound, loadMlx(vfs, "missing"));
@@ -903,7 +903,7 @@ test "tensor files on the vfs: a flipped byte in any block of a file, header, fi
         const pl = pf.placed[i];
         vfs.unpinFile(ta, pf, &.{});
         try vfs.testFlipPlacedByte(pl);
-        try expectError(error.MlxError, loadMlx(vfs, "a"));
+        try expectError(error.TensorError, loadMlx(vfs, "a"));
         try vfs.testFlipPlacedByte(pl);
     }
 
@@ -1096,7 +1096,7 @@ test "tensor files on the vfs: a planned read of two files takes its blocks a bo
     _ = try r.add("rows", arena.allocator(), got.sink());
     try testing.expect(try r.step(group_bytes));
     try testing.expect(try r.step(group_bytes));
-    try expectError(error.MlxError, r.step(group_bytes));
+    try expectError(error.TensorError, r.step(group_bytes));
 }
 
 test "prefix_vfs_tensors: Parts.initFromBytes round-trips valid safetensors and rejects malformed headers/offsets" {

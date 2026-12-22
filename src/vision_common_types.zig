@@ -5,7 +5,7 @@
 //! and `cli_flags.zig` never compile or cache-watch `src/vision_common.zig` (~61 KB).
 const std = @import("std");
 const shared_cell = @import("shared_cell.zig");
-const mlx = @import("mlx.zig");
+const mlx = @import("tensor.zig");
 
 /// Qwen3VLImageProcessor fallbacks (processing_qwen3_vl.py:96-98). Checkpoint
 /// processor metadata overrides these when present.

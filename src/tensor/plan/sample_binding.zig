@@ -5,7 +5,7 @@
 //! `record`, grouped verdict probing, and joined sample probing) while keeping each architecture's
 //! logit/head/drafter descriptors as a small typed struct.
 const std = @import("std");
-const mlx = @import("../../mlx.zig");
+const mlx = @import("../../tensor.zig");
 const exl3 = @import("sushi_trellis");
 const sample_arena = @import("sample_arena.zig");
 const sampler = @import("../../sampler.zig");

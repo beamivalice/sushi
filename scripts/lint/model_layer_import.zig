@@ -5,7 +5,7 @@
 //!      - `src/model.zig` (core config & metadata): never `@import`s `model_parse.zig`,
 //!        `model_weights.zig`, `weights_where.zig`, `model_load.zig`, `model_load/*`,
 //!        `server.zig`, `scheduler.zig`, or concrete architecture folders (`src/<arch>/...`).
-//!      - `src/model_parse.zig` (host-tier config parser): never `@import`s `mlx.zig`,
+//!      - `src/model_parse.zig` (host-tier config parser): never `@import`s `tensor.zig`,
 //!        `tensor/core.zig`, `model_weights.zig`, `weights_where.zig`, `model_load.zig`,
 //!        `model_load/*`, `server.zig`, `scheduler.zig`, or concrete architecture folders.
 //!      - `src/model_weights.zig` (weight loader): never `@import`s `model_parse.zig`,
@@ -180,7 +180,7 @@ fn violationFor(role: Role, resolved: []const u8) ?[]const u8 {
         .model_parse => if (std.mem.eql(u8, resolved, "src/model_weights.zig") or
             std.mem.eql(u8, resolved, "src/weights_where.zig"))
             "src/model_parse.zig cannot import model_weights.zig or weights_where.zig"
-        else if (std.mem.eql(u8, resolved, "src/mlx.zig") or
+        else if (std.mem.eql(u8, resolved, "src/tensor.zig") or
             std.mem.eql(u8, resolved, "src/tensor/core.zig") or
             std.mem.startsWith(u8, resolved, "src/litegpu/") or
             std.mem.startsWith(u8, resolved, "src/mcp/"))

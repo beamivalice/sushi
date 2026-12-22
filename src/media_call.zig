@@ -5,7 +5,7 @@
 //! so editing media/vision/WebP implementation files never invalidates caller units' Zig caches.
 //! Every signature in `Sigs` is comptime-checked against `media_exports.fns` via `unit_call.verifySigs`.
 const std = @import("std");
-const mlx = @import("mlx.zig");
+const mlx = @import("tensor.zig");
 const chat_mod = @import("chat.zig");
 const model_mod = @import("model.zig");
 const model_weights = @import("model_weights.zig");

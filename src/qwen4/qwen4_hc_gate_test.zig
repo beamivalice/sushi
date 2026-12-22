@@ -1,7 +1,7 @@
 //! The fused hyper-connection gate's decision on a pack: for every hyper-connection read of the trunk and the MTP head,
 //! the (bits, group size) the fused kernels run it at, or none.
 const std = @import("std");
-const mlx = @import("../mlx.zig");
+const mlx = @import("../tensor.zig");
 const model_parse = @import("../model_parse.zig");
 const model_weights = @import("../model_weights.zig");
 const trunk_mod = @import("../trunk.zig");

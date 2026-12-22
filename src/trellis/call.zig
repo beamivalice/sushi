@@ -7,7 +7,7 @@
 //! Under `-Dunits=false`, tests, and minimal host stubs (`gen-metallib`, `litegpu`), `remote` is
 //! `false` and `call(...)` compiles directly to the local function call.
 const std = @import("std");
-const host = @import("mlx_host");
+const host = @import("tensor_host");
 
 const root = @import("root.zig");
 const fold_gated = @import("fold_gated.zig");

@@ -2,8 +2,8 @@
 //! Splits `N > region_rows` (up to `macroMax()`) into `K` sub-batches of `<= region_rows` inside the existing D97
 //! wide arena, reading each CED encoder layer's split bank once from SSD while overlapping with Attention/embeddings.
 const std = @import("std");
-const mlx = @import("../mlx.zig");
-const mlx_pages = @import("../mlx_pages.zig");
+const mlx = @import("../tensor.zig");
+const mlx_pages = @import("../tensor_pages.zig");
 const core = @import("../tensor/core.zig");
 const plan = @import("../tensor/plan/plan_api.zig");
 const log = @import("../log.zig");

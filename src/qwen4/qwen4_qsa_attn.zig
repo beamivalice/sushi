@@ -13,7 +13,7 @@ const qwen4_qsa_gather = @import("qwen4_qsa_gather.zig");
 const qwen4_state = @import("qwen4_state.zig");
 const std = @import("std");
 const device = @import("sushi_device");
-const mlx = @import("../mlx.zig");
+const mlx = @import("../tensor.zig");
 const kv_quant = @import("../kv_quant.zig");
 const KVQuantConfig = kv_quant.KVQuantConfig;
 const model_mod = @import("../model.zig");
@@ -3857,7 +3857,7 @@ test "takeContig releases `view` exactly once on every faulted op (CPU stream, n
         if (r) |ok| {
             _ = mlx.mlx_array_free(ok);
         } else |err| {
-            try testing.expectEqual(error.MlxError, err);
+            try testing.expectEqual(error.TensorError, err);
             try testing.expect(did);
             fired += 1;
         }

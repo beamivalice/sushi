@@ -1474,12 +1474,12 @@ pub fn forwardTrunk(xfm: *trunk.Trunk, ctx: *trunk.ForwardCtx, ids: Arr) !Arr {
     const mode = headMode(ctx, m.greedyEnabled(), xfm.suppress_mask != null);
     if (ctx.cache.end_tokens > 0) try r.reserve(@min(r.limit, ctx.cache.end_tokens));
     const vision: ?media.VisionRows = if (ctx.vision_embeddings) |ve| .{ .rows = ve, .offset = ctx.vision_splice_offset } else null;
-    const prev_pp = @import("../mlx.zig").engine.setPassPhase(.{
+    const prev_pp = @import("../tensor.zig").engine.setPassPhase(.{
         .kind = if (shape[1] > 1) .prefill else .decode,
         .active_slots = 1,
         .total_rows = @intCast(@min(shape[1], std.math.maxInt(u16))),
     });
-    defer _ = @import("../mlx.zig").engine.setPassPhase(prev_pp);
+    defer _ = @import("../tensor.zig").engine.setPassPhase(prev_pp);
     // A lazy sample is already a vocabulary index. Keep the gather dependent
     // on its device buffer so the next forward need not wait for a host read.
     if (mode == .greedy and ctx.lazy_ids and shape[1] == 1 and vision == null) {
@@ -1860,7 +1860,7 @@ test "mistral5 joined decode matches independent slots and resumes solo MTP" {
     c.fp8_trunk = false;
 
     const Reader = struct {
-        o: @import("../mlx_ops.zig").Ops,
+        o: @import("../tensor_ops.zig").Ops,
         rng: std.Random.DefaultPrng = .init(42),
 
         fn fast6(self: *@This(), n: c_int) !schema.DenseLin {

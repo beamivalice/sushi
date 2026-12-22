@@ -68,7 +68,7 @@ fn specRounds(a: Allocator, xfm: *Trunk, ids: []const u32, n: u32, sampling: Sam
 }
 
 fn argmaxRows(xfm: *Trunk, logits: api.Arr, into: []u32) !void {
-    const mlx = @import("../mlx.zig");
+    const mlx = @import("../tensor.zig");
     var am = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(am);
     try mlx.check(mlx.mlx_argmax_axis(&am, logits, -1, false, xfm.outStream()));
@@ -85,7 +85,7 @@ fn argmaxRows(xfm: *Trunk, logits: api.Arr, into: []u32) !void {
 }
 
 fn forwardIds(xfm: *Trunk, ctx: *@import("../trunk.zig").ForwardCtx, p: []const u32) !api.Arr {
-    const mlx = @import("../mlx.zig");
+    const mlx = @import("../tensor.zig");
     const ids = try std.heap.page_allocator.alloc(i32, p.len);
     defer std.heap.page_allocator.free(ids);
     for (p, ids) |t, *o| o.* = @intCast(t);

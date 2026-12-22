@@ -2,7 +2,7 @@
 //! replace). Under zero-MLX every GPU stream is the Cooler engine's stream (side 1), so a trial that could not run is
 //! the load's error, and verdicts are always stored and read on Cooler side 1 regardless of `engine.isActive()`.
 const std = @import("std");
-const mlx = @import("mlx.zig");
+const mlx = @import("tensor.zig");
 const expectError = @import("test_expect.zig").expectError;
 
 /// `trial(args)` on stream `s` by the rule above: whether the arm is kept.
@@ -62,7 +62,7 @@ const Fake = struct {
     }
     fn cannotRun() !bool {
         mlx.latchError("[test] a trial's launch failed");
-        return error.MlxError;
+        return error.TensorError;
     }
 };
 
@@ -74,7 +74,7 @@ test "a trial on the engine's GPU stream fails the load on launch error; making 
     try testing.expectEqual(@as(u1, 1), making());
     try testing.expect(try run(gpu, Fake.passes, .{}));
     try testing.expect(!try run(gpu, Fake.differs, .{}));
-    try expectError(error.MlxError, run(gpu, Fake.cannotRun, .{}));
+    try expectError(error.TensorError, run(gpu, Fake.cannotRun, .{}));
     var said: [128]u8 = undefined;
     try testing.expect(mlx.takeError(&said) != null);
 

@@ -2,7 +2,7 @@
 
 const std = @import("std");
 const testing = std.testing;
-const mlx = @import("mlx.zig");
+const mlx = @import("tensor.zig");
 const kv_quant = @import("kv_quant.zig");
 const trunk = @import("trunk.zig");
 const write_stats = @import("disk_write_stats.zig");
@@ -1004,7 +1004,7 @@ test "DiskTier: a failed restore drops the latch it raised and keeps a foreign o
 
     var target = try KVCache.init(testing.allocator, 2);
     defer target.deinit();
-    try expectError(error.MlxError, tier.restoreInto(&target, m.idx, s));
+    try expectError(error.TensorError, tier.restoreInto(&target, m.idx, s));
     try testing.expect(!mlx.errorPending());
 
     mlx.latchErrorForTest("foreign pre-existing error");
@@ -2341,7 +2341,7 @@ test "kv_disk_restore: parallel direct-pread refuses symlinks via O_NOFOLLOW and
 
         var bad_cache = try KVCache.init(testing.allocator, 2);
         defer bad_cache.deinit();
-        try expectError(error.MlxError, tier.restorePrefixInto(&bad_cache, 0, 512, s));
+        try expectError(error.TensorError, tier.restorePrefixInto(&bad_cache, 0, 512, s));
         try testing.expectEqual(@as(usize, 0), bad_cache.step);
         try testing.expect(!bad_cache.entries[0].initialized);
     }
@@ -2369,7 +2369,7 @@ test "kv_disk_restore: parallel direct-pread refuses symlinks via O_NOFOLLOW and
 
         var sym_cache = try KVCache.init(testing.allocator, 2);
         defer sym_cache.deinit();
-        try expectError(error.MlxError, tier.restorePrefixInto(&sym_cache, 0, 512, s));
+        try expectError(error.TensorError, tier.restorePrefixInto(&sym_cache, 0, 512, s));
         try testing.expectEqual(@as(usize, 0), sym_cache.step);
         try testing.expect(!sym_cache.entries[0].initialized);
         try testing.expect(kv_disk_restore.shared().parallel_restore_stats.symlink_rejections.load(.monotonic) >= rej_before + 2);

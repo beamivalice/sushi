@@ -2,7 +2,7 @@
 //! the float64 CPU oracle), the scalar trellis search, and the PAIR1 per-rate search plan bench. Run by `sushi-ubench`,
 //! never by a test.
 const std = @import("std");
-const report = @import("mlx_host").report;
+const report = @import("tensor_host").report;
 const format = @import("sushi_trellis").format;
 const codebook_tables = @import("sushi_trellis").codebook_tables;
 const encode = @import("codecs/encode.zig");

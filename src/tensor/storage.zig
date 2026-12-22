@@ -22,7 +22,7 @@ pub const counter_words = 256;
 
 pub const Error = metal.Error || error{
     OutOfMemory,
-    MlxError,
+    TensorError,
     NotEvaluated,
     NotRowContiguous,
     TensorShape,

@@ -1,6 +1,6 @@
 //! DeepSeek-V4.1's samples on the static arena (D97 Everywhere), backed by `sample_binding`.
 const std = @import("std");
-const mlx = @import("../mlx.zig");
+const mlx = @import("../tensor.zig");
 const core = @import("../tensor/core.zig");
 const log = @import("../log.zig");
 const plan = @import("../tensor/plan/plan_api.zig");

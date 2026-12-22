@@ -21,7 +21,7 @@
 //! `layout.json`, and `head-in.f32` beside the fixture: no mlp-in, route, or trunk sums, and none of their GPU work.
 const std = @import("std");
 const api = @import("../tensor/api.zig");
-const Ops = @import("../mlx_ops.zig").Ops;
+const Ops = @import("../tensor_ops.zig").Ops;
 const kld = @import("../kld.zig");
 const fixture_mod = @import("../kld_fixture.zig");
 const util = @import("../kld_capture_util.zig");

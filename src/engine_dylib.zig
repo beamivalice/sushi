@@ -1,4 +1,4 @@
-//! `libsushi_engine.dylib`: Sushi as an engine of mlx-serve (`engine_abi.zig`, exported as `mlx_serve_engine_v1`).
+//! `libsushi_engine.dylib`: Sushi as an embeddable engine (`engine_abi.zig`, exported as `sushi_engine_v1`).
 //! `open` runs `sushi --serve --model` inside the host's process with no listener, its log in its own file and the
 //! host's signals left alone; each request is a thread that reads its slot as a streaming `/v1/completions` connection
 //! does, so the inference thread, the kernels and the speculative arms are the server's own. One model at a time: the
@@ -29,8 +29,8 @@ const sampler = @import("sampler.zig");
 const version_mod = @import("version.zig");
 const expectError = @import("test_expect.zig").expectError;
 
-// The dylib's root is `src/exl3`'s host root, as `main.zig` is the binary's.
-pub const mlx = @import("mlx.zig");
+// The dylib's root is `src/trellis`'s host root, as `main.zig` is the binary's.
+pub const tensor = @import("tensor.zig");
 pub const unit_split = @import("unit_split.zig");
 pub const unit_call = @import("unit_call.zig");
 const shared_all = @import("shared_all.zig");

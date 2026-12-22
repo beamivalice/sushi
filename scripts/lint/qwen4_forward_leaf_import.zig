@@ -2,7 +2,7 @@
 //!
 //!   1. Shared SSM cache leaf (`src/ssm_cache.zig`):
 //!      - Zero QSA, arch, trunk, cache, test_support, or bill imports; allows only pure utility leaves
-//!        (`mlx.zig`, `mlx_util.zig`, `tensor/plan/fixed_ring.zig`, `prefix_policy.zig`).
+//!        (`tensor.zig`, `tensor_util.zig`, `tensor/plan/fixed_ring.zig`, `prefix_policy.zig`).
 //!
 //!   2. 4-tier QSA DAG (`src/qwen4/qwen4_qsa*.zig`):
 //!      - Tier 0 (`qwen4_qsa_state.zig`):  ZERO sibling `src/qwen4/*.zig` imports.
@@ -74,8 +74,8 @@ fn roleOf(file: []const u8) ?Role {
 const allowed_ssm_cache = [_][]const u8{
     "src/err_name.zig",
     "src/shared_cell.zig",
-    "src/mlx.zig",
-    "src/mlx_util.zig",
+    "src/tensor.zig",
+    "src/tensor_util.zig",
     "src/tensor/plan/fixed_ring.zig",
     "src/prefix_policy.zig",
 };

@@ -116,7 +116,7 @@ test "getEffectiveContextLength computes safe default from GPU memory" {
 
 test "GPU memory readings are MLX's plus the engine's pool: tensors in use as active, free buffers as cache" {
     const core = @import("../tensor/core.zig");
-    const mlx = @import("../mlx.zig");
+    const mlx = @import("../tensor.zig");
     const gpu_mem = @import("../gpu_mem.zig");
     _ = @import("../metal.zig").device() catch return error.SkipZigTest;
     try core.sync();
@@ -172,7 +172,7 @@ test "GPU memory readings count a mapping the engine wraps as active, and a pass
 }
 
 test "GPU memory readings are MLX's alone while the engine has made no pool buffer" {
-    const mlx = @import("../mlx.zig");
+    const mlx = @import("../tensor.zig");
     const gpu_mem = @import("../gpu_mem.zig");
     if (mlx.engine.stats().pool_bytes != 0) return error.SkipZigTest;
     var active: usize = 0;
@@ -186,7 +186,7 @@ test "GPU memory readings are MLX's alone while the engine has made no pool buff
 }
 
 test "the peak reading never sits under the active reading, right after a reset too" {
-    const mlx = @import("../mlx.zig");
+    const mlx = @import("../tensor.zig");
     const gpu_mem = @import("../gpu_mem.zig");
     try mlx.requireGpu();
     const s = mlx.gpuStream();
@@ -220,7 +220,7 @@ test "the width the scheduler runs a request at is the one its admission bill wa
 }
 
 test "a model loaded while decoder pools are lent pins its auto-context and prefill chunk with them in use, as admission reads them" {
-    try @import("../mlx.zig").requireGpu();
+    try @import("../tensor.zig").requireGpu();
     const status = @import("../status.zig");
     const avail_was = status.shared().available_mem_override;
     status.shared().available_mem_override = 1 << 40;
@@ -428,7 +428,7 @@ const Machine = struct {
 };
 
 test "a pinned machine's room is the one it names, whatever pool MLX holds beside its active bytes" {
-    const mlx = @import("../mlx.zig");
+    const mlx = @import("../tensor.zig");
     try mlx.requireGpu();
     var cfg = try model_parse.parseConfigFromJson(testing.allocator, @embedFile("../fixtures/model-configs/qwen4_exp.json"));
     defer cfg.deinit(testing.allocator);
@@ -1563,7 +1563,7 @@ test "static bill: aliased PageSlabs over a static arena tail are excluded from 
     const expert_io = @import("../expert_io.zig");
     const gpu_mem = @import("../gpu_mem.zig");
     const metal = @import("../metal.zig");
-    const mlx = @import("../mlx.zig");
+    const mlx = @import("../tensor.zig");
     const static_bill = @import("static_bill.zig");
     try mlx.requireGpu();
     _ = metal.device() catch return error.SkipZigTest;
@@ -1981,7 +1981,7 @@ test "bills: Qwen HC (K=10240) and grouped MoE +16 pad boundary billing on M5" {
 
 test "bills: Trunk.init scans per-tensor affine quant and model_load.initTrunk propagates profile" {
     const affine_int8 = @import("../affine_int8_nax.zig");
-    const mlx = @import("../mlx.zig");
+    const mlx = @import("../tensor.zig");
     const load_weights = @import("../model_load/weights.zig");
     const nax_gate = @import("../nax_gate.zig");
     if (!nax_gate.verifyQmmNaxAvailable()) return error.SkipZigTest;
@@ -2134,7 +2134,7 @@ test "bills: Trunk.init scans per-tensor affine quant and model_load.initTrunk p
 test "issue #469: static_bill.open trims Cooler free pool before measuring heldSince" {
     try test_note.needArchs(&.{"qwen4"});
     const t = testing;
-    const mlx = @import("../mlx.zig");
+    const mlx = @import("../tensor.zig");
     try mlx.requireGpu();
     const MiB: u64 = 1 << 20;
     const static_bill = @import("static_bill.zig");
@@ -2189,7 +2189,7 @@ test "issue #469: static_bill.open trims Cooler free pool before measuring heldS
 test "issue #483: static_bill.budgetFor/budgetShortfall/open ignore trimmed pre-load free pool and never double-charge reused buffers" {
     try test_note.needArchs(&.{"qwen4"});
     const t = testing;
-    const mlx = @import("../mlx.zig");
+    const mlx = @import("../tensor.zig");
     try mlx.requireGpu();
     const MiB: u64 = 1 << 20;
     const static_bill = @import("static_bill.zig");

@@ -3,7 +3,7 @@
 //! take them there. What a point holds is the arch's; a point here is any struct with `pos: usize` and
 //! `disk_id: ?u64`.
 const std = @import("std");
-const mlx = @import("mlx.zig");
+const mlx = @import("tensor.zig");
 const trunk = @import("trunk.zig");
 const kv_quant = @import("kv_quant.zig");
 const kv_disk_cache = @import("kv_disk_cache.zig");

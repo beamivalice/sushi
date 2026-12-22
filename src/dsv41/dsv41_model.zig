@@ -8,7 +8,7 @@
 //! `dsv41_forward.zig`, `dsv41_snapshot.zig`, and `dsv41_warm.zig` (Tier 3) with zero facade re-exports.
 const std = @import("std");
 const shared_cell = @import("../shared_cell.zig");
-const mlx = @import("../mlx.zig");
+const mlx = @import("../tensor.zig");
 const arm_trial = @import("../arm_trial.zig");
 const arch_seats = @import("../arch/prefix_controller.zig");
 const log = @import("../log.zig");
@@ -16,7 +16,7 @@ const timeline = @import("../timeline_trace.zig");
 const builtin = @import("builtin");
 const cfg_mod = @import("dsv41_config.zig");
 pub const cfg_mod_max_engram = cfg_mod.max_engram;
-const mlx_pages = @import("../mlx_pages.zig");
+const mlx_pages = @import("../tensor_pages.zig");
 const sc_mod = @import("dsv41_scope.zig");
 const qat_mod = @import("dsv41_qat.zig");
 const kernels = @import("dsv41_kernels.zig");

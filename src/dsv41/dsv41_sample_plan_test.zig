@@ -2,7 +2,7 @@
 //! planned mixes (suppress, penalties, grammar, verdicts) and forced tokens under a closed pool.
 const std = @import("std");
 const testing = std.testing;
-const mlx = @import("../mlx.zig");
+const mlx = @import("../tensor.zig");
 const core = @import("../tensor/core.zig");
 const plan = @import("../tensor/plan/plan_api.zig");
 const plan_host = @import("../tensor/plan/plan_host.zig");

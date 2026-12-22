@@ -116,7 +116,7 @@ const ingress_bypass_calls = [_][]const u8{
 };
 
 const host_leaf_forbidden_runtime = [_][]const u8{
-    "src/mlx.zig",
+    "src/tensor.zig",
     "src/metal.zig",
     "src/model_handle.zig",
     "src/gpu_mem.zig",

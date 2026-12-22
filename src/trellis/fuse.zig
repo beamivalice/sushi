@@ -3,7 +3,7 @@
 //! the grid changes (A's and B's threadgroups laid end to end), which saves a dispatch and lets B's threadgroups fill
 //! the tail of A's.
 const std = @import("std");
-const mlx = @import("mlx_host").mlx;
+const mlx = @import("tensor_host").tensor;
 
 pub const IntArg = struct { name: [:0]const u8, value: c_int };
 pub const Out = struct { shape: []const c_int, dtype: mlx.mlx_dtype };

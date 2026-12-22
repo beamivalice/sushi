@@ -8,7 +8,7 @@
 //! Under `-Dunits=false` and tests (`!remote`):
 //! - Calls `exports.fns.<name>` directly with zero overhead.
 const std = @import("std");
-const host = @import("mlx_host");
+const host = @import("tensor_host");
 const format = @import("sushi_trellis").format;
 const metal_ctx = @import("../core/metal_ctx.zig");
 const pool_mod = @import("../core/pool.zig");

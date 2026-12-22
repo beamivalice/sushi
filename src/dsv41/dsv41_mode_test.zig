@@ -3,7 +3,7 @@ const mode = @import("dsv41_mode.zig");
 const expectError = @import("../test_expect.zig").expectError;
 
 test "adaptive trunk columns match physically split STQ projections on Cooler" {
-    const mlx = @import("../mlx.zig");
+    const mlx = @import("../tensor.zig");
     const exl3 = @import("sushi_trellis");
     try mlx.requireGpu();
     if (!mlx.engine.matrixUnits()) return error.SkipZigTest;
@@ -79,7 +79,7 @@ test "adaptive TP geometry partitions all weights at static shard boundaries" {
     try expectError(error.SushiTpGeometry, mode.geometry(.{ .size = 2, .rank = 2 }, 64, 8, 2304, 129280));
 }
 
-const mlx_api = @import("../mlx.zig");
+const mlx_api = @import("../tensor.zig");
 const codec = @import("sushi_trellis");
 const W = @import("dsv41_weights.zig");
 const M = @import("dsv41_model.zig").Model;
@@ -504,7 +504,7 @@ test "adaptive four-layer rebind matches physical pack and pair-major expert sha
 }
 
 test "adaptive embedding writes match the projection oracle before hc broadcast" {
-    const mlx = @import("../mlx.zig");
+    const mlx = @import("../tensor.zig");
     const model = @import("dsv41_model.zig");
     const abl = @import("../ablation.zig");
     try mlx.requireGpu();
@@ -541,7 +541,7 @@ test "adaptive embedding writes match the projection oracle before hc broadcast"
 }
 
 test "mixed joined ablation projects only the selected row and preserves comb transport" {
-    const mlx = @import("../mlx.zig");
+    const mlx = @import("../tensor.zig");
     const proj = @import("dsv41_projection.zig");
     const abl = @import("../ablation.zig");
     const scopes = @import("dsv41_scope.zig");
@@ -702,7 +702,7 @@ test "mixed joined ablation projects only the selected row and preserves comb tr
 }
 
 test "ablation projection kernel covers cached tail, uncached/non-vec4, 3D, and 0-row shapes on Cooler" {
-    const mlx = @import("../mlx.zig");
+    const mlx = @import("../tensor.zig");
     const proj = @import("dsv41_projection.zig");
     const abl = @import("../ablation.zig");
     const scopes = @import("dsv41_scope.zig");
@@ -802,7 +802,7 @@ test "ablation projection kernel covers cached tail, uncached/non-vec4, 3D, and 
 }
 
 test "ablation dir_cache warms, drops, and hits read-only under narrow/wide/dry Cooler arenas" {
-    const mlx = @import("../mlx.zig");
+    const mlx = @import("../tensor.zig");
     const proj = @import("dsv41_projection.zig");
     const abl = @import("../ablation.zig");
     const scopes = @import("dsv41_scope.zig");
@@ -895,7 +895,7 @@ test "ablation dir_cache warms, drops, and hits read-only under narrow/wide/dry 
 }
 
 test "ablation RideSplit with allow_expand=false preserves TP1 decode, joined, and DSpark parity" {
-    const mlx = @import("../mlx.zig");
+    const mlx = @import("../tensor.zig");
     const proj = @import("dsv41_projection.zig");
     const abl = @import("../ablation.zig");
     const scopes = @import("dsv41_scope.zig");

@@ -4,7 +4,7 @@
 const dylib = @import("engine_dylib.zig");
 const shared_all = @import("shared_all.zig");
 
-pub const mlx = dylib.mlx;
+pub const tensor = dylib.tensor;
 pub const io_util = dylib.io_util;
 pub const log = dylib.log;
 pub const unit_split = dylib.unit_split;

@@ -388,11 +388,11 @@ test "prefix cache admin: scan: sizes, entries and newest mtime per namespace; a
 }
 
 test "prefix cache admin: scan lists a namespace's entries, bytes and newest manifest alike on plain files and on the content-addressed layer, and leaves a live layer as it was" {
-    try @import("mlx.zig").requireGpu();
+    try @import("tensor.zig").requireGpu();
     const io = testing.io;
     const kv_disk_cache = @import("kv_disk_cache.zig");
     const KVCache = @import("kv_cache.zig").KVCache;
-    const s = @import("mlx.zig").gpuStream();
+    const s = @import("tensor.zig").gpuStream();
     var tmp = testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
     var buf: [512]u8 = undefined;
@@ -606,11 +606,11 @@ test "prefix cache admin: renderList: a loaded model's namespace carries its tie
 }
 
 test "prefix cache admin: clearDisk: the index, the files and the budget agree, and the tier takes a new write afterwards" {
-    try @import("mlx.zig").requireGpu();
+    try @import("tensor.zig").requireGpu();
     const io = testing.io;
     const kv_disk_cache = @import("kv_disk_cache.zig");
     const KVCache = @import("kv_cache.zig").KVCache;
-    const s = @import("mlx.zig").gpuStream();
+    const s = @import("tensor.zig").gpuStream();
     var tmp = testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
     var buf: [512]u8 = undefined;
@@ -753,7 +753,7 @@ test "prefix_cache_admin: a clear drops the tier's held restore points, which ar
 }
 
 test "prefix_cache_admin: a clear waits for every reader of a page sidecar, the listing counts its bytes, and the clear then deletes it" {
-    try @import("mlx.zig").requireGpu();
+    try @import("tensor.zig").requireGpu();
     const io = testing.io;
     const a = testing.allocator;
     const kv_disk_cache = @import("kv_disk_cache.zig");
@@ -761,7 +761,7 @@ test "prefix_cache_admin: a clear waits for every reader of a page sidecar, the 
     const ledger = @import("billing/ledger.zig");
     const kv_store = @import("kv_offload/store.zig");
     const governor = @import("ssd_io_governor.zig");
-    const s = @import("mlx.zig").gpuStream();
+    const s = @import("tensor.zig").gpuStream();
 
     var tmp = testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();

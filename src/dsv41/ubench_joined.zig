@@ -1,5 +1,5 @@
 const std = @import("std");
-const mlx = @import("../mlx.zig");
+const mlx = @import("../tensor.zig");
 const model_parse = @import("../model_parse.zig");
 const model_weights = @import("../model_weights.zig");
 const load_cooler = @import("../model_load/cooler_lifecycle.zig");

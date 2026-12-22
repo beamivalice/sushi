@@ -1,6 +1,6 @@
 const std = @import("std");
 const tune_types = @import("tune/tune_types.zig");
-const host = @import("mlx_host");
+const host = @import("tensor_host");
 const codecs_call = @import("codecs/call.zig");
 const pair_search = codecs_call.pair_search;
 const format = @import("sushi_trellis").format;

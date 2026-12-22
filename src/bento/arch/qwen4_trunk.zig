@@ -3,7 +3,7 @@
 //! order it runs: the attention half (pass A), then the MLP's input side (pass B), then the shared expert's down
 //! projection (pass C), each pass running through the linears the passes before it rounded.
 const std = @import("std");
-const host = @import("mlx_host");
+const host = @import("tensor_host");
 const api = @import("sushi_trellis");
 const format = api.format;
 const codebook_tables = api.codebook_tables;

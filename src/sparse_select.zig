@@ -4,7 +4,7 @@
 const std = @import("std");
 const shared_cell = @import("shared_cell.zig");
 const msl = @import("kernels/msl/sparse.zig");
-const mlx = @import("mlx.zig");
+const mlx = @import("tensor.zig");
 const metal_def = @import("metal_def.zig");
 const nax_gate = @import("nax_gate.zig");
 const log = @import("log.zig");
@@ -345,7 +345,7 @@ pub fn probeTopk(s: mlx.mlx_stream) !void {
         // The floor's refusal is the load's error, logged as one.
         mlx.setExpectedRefusal(if (shared().topk_tg > 32) "Thread group size" else null);
         probeTopkOnce(s) catch |e| {
-            if (e != error.MlxError or shared().topk_tg <= 32 or !mlx.takeErrorIf("Thread group size")) return e;
+            if (e != error.TensorError or shared().topk_tg <= 32 or !mlx.takeErrorIf("Thread group size")) return e;
             shared().topk_tg /= 2;
             continue;
         };

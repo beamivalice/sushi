@@ -1,7 +1,7 @@
 //! The shared expert, its gate logit and the sigmoid-gated add inside the routed EXL3 launches (`exl3/fold_gated.zig`
 //! for a one-bank layer, `exl3/rate_groups.zig` for a rate-grouped one), for any trunk whose MoE layer gates it.
 const std = @import("std");
-const mlx = @import("mlx.zig");
+const mlx = @import("tensor.zig");
 const api = @import("sushi_trellis");
 const trunk_mod = @import("trunk.zig");
 const Arr = mlx.mlx_array;

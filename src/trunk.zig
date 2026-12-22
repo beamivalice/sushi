@@ -9,14 +9,14 @@ const trunk_stq = @import("trunk_stq.zig");
 // so has no head-shaped state of its own. mtp.zig imports this file back for
 // `Trunk`; neither type closes a comptime loop.
 pub const mtp_mod = @import("mtp.zig");
-const mlx = @import("mlx.zig");
+const mlx = @import("tensor.zig");
 const kv_quant = @import("kv_quant.zig");
 
 const kv_cache = @import("kv_cache.zig");
 const model_handle = @import("model_handle.zig");
 pub const CaptureLayers = model_handle.CaptureLayers;
 pub const ForwardCtx = model_handle.ForwardCtx;
-const mlx_util = @import("mlx_util.zig");
+const mlx_util = @import("tensor_util.zig");
 pub const ssm_cache = @import("ssm_cache.zig");
 const prefix_arch = @import("arch/prefix.zig");
 const nax_gate = @import("nax_gate.zig");

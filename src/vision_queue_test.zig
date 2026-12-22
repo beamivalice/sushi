@@ -2,7 +2,7 @@
 //! so `media.o` stays completely free of `scheduler/*`, `model_registry.zig`, and `billing/*`).
 const std = @import("std");
 const test_note = @import("test_note.zig");
-const mlx = @import("mlx.zig");
+const mlx = @import("tensor.zig");
 const trunk = @import("trunk.zig");
 const model_mod = @import("model.zig");
 const chat_mod = @import("chat.zig");
@@ -660,7 +660,7 @@ test "an encode the engine or MLX refused settles its error: the request gets th
         fn tower(_: VisionImagePixels) anyerror!mlx.mlx_array {
             if (latch) |msg| {
                 mlx.latchErrorForTest(msg);
-                return error.MlxError;
+                return error.TensorError;
             }
             const data = [_]f32{ 1, 2, 3, 4 };
             const host = mlx.engine.enter(mlx.engine.stream());
@@ -708,7 +708,7 @@ test "an encode the engine or MLX refused settles its error: the request gets th
     Probe.latch = "[metal] a kernel failed for a reason of its own";
     refusal = null;
     try expectError(error.MediaRefused, encodeMediaAfterRestore(&sch, &model, &media, 0, .{}, &refusal));
-    try testing.expectEqualStrings("vision encoding failed: MlxError", refusal.?.text());
+    try testing.expectEqualStrings("vision encoding failed: TensorError", refusal.?.text());
     try testing.expect(refusal.?.server_error);
     try testing.expect(!mlx.errorPending());
 

@@ -1,6 +1,6 @@
 //! Sparse sorted INT8 MoE. Each simdgroup owns one column pair for every run in the window.
 const std = @import("std");
-const mlx = @import("mlx_host").mlx;
+const mlx = @import("tensor_host").tensor;
 const exl3 = @import("expert_trellis.zig");
 const kernels = @import("expert_trellis_kernels.zig");
 const kernel_src = @import("kernel_source.zig");

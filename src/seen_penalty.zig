@@ -1,5 +1,5 @@
 const std = @import("std");
-const mlx = @import("mlx.zig");
+const mlx = @import("tensor.zig");
 
 /// A repeat penalty of 0 or below, or non-finite (`NaN`, `±inf`, or subnormal whose reciprocal
 /// overflows), is off: it would divide by zero, flip signs, or poison logits.

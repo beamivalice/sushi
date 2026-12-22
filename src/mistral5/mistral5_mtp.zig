@@ -5,7 +5,7 @@ const attn_mod = @import("mistral5_attn.zig");
 const DsaW = @import("mistral5_weights.zig").DsaW;
 const fwd = @import("mistral5_forward.zig");
 const api = @import("../tensor/api.zig");
-const Ops = @import("../mlx_ops.zig").Ops;
+const Ops = @import("../tensor_ops.zig").Ops;
 const Arr = api.Arr;
 const model_mod = @import("mistral5_model.zig");
 const Model = model_mod.Model;
@@ -731,7 +731,7 @@ test "mistral5 draft batch matches independent mixed positions and limits" {
     c.fp8_trunk = false;
 
     const Reader = struct {
-        o: @import("../mlx_ops.zig").Ops,
+        o: @import("../tensor_ops.zig").Ops,
         rng: std.Random.DefaultPrng = .init(42),
 
         pub fn conv(self: *@This(), p: []const u8, dims: [3]c_int, k: c_int) !Arr {

@@ -318,8 +318,8 @@ printf '%s\n' 'const F = fn () callconv(.c) c_int;' 'fn f() *const F {' '    ret
 expect_red "an @extern of an mlx-c name" "src/p.zig:3:[0-9]* \[mlx-extern\] mlx_eval: @extern of 'mlx_eval'"
 
 tree
-printf '%s\n' 'extern "c" fn mlx_array_new() u32;' > "$TMP/t/src/mlx.zig"
-expect_red "an extern fn of mlx-c inside src/mlx.zig itself" "src/mlx.zig:1:[0-9]* \[mlx-extern\] mlx_array_new:"
+printf '%s\n' 'extern "c" fn mlx_array_new() u32;' > "$TMP/t/src/tensor.zig"
+expect_red "an extern fn of mlx-c inside src/tensor.zig itself" "src/tensor.zig:1:[0-9]* \[mlx-extern\] mlx_array_new:"
 
 tree
 printf '%s\n' 'extern "c" fn setenv(name: [*:0]const u8, value: [*:0]const u8, overwrite: c_int) c_int;' 'fn mlx_helper() void {}' \
@@ -338,6 +338,12 @@ printf '%s\n' 'const A = struct { ctx: ?*u8 = null };' 'fn mlx_array_free(a: A) 
   'fn write(up: *A) !Next { return .{ .array = up.* }; }' 'fn put(buf: *A) !void {' '    var up: A = .{};' '    errdefer _ = mlx_array_free(up);' \
   '    const next = try write(&up);' '    buf.* = next.array;' '    try next.landed();' '}' > "$TMP/t/src/p.zig"
 expect_red "a handle written through its address and stored before a try" "src/p.zig:10:5 \[errdefer-handover\] put: 'up' went to its owner on line 9, and the errdefer on line 7"
+
+tree
+printf '%s\n' 'const A = struct { ctx: ?*u8 = null };' 'fn array_free(a: A) c_int { _ = a; return 0; }' 'const Next = struct { array: A, fn landed(_: Next) !void {} };' \
+  'fn write(up: *A) !Next { return .{ .array = up.* }; }' 'fn put(buf: *A) !void {' '    var up: A = .{};' '    errdefer _ = array_free(up);' \
+  '    const next = try write(&up);' '    buf.* = next.array;' '    try next.landed();' '}' > "$TMP/t/src/p.zig"
+expect_red "an unprefixed array_free errdefer handed to an owner before a try" "src/p.zig:10:5 \[errdefer-handover\] put: 'up' went to its owner on line 9, and the errdefer on line 7"
 
 tree
 printf '%s\n' 'const A = struct { ctx: ?*u8 = null };' 'fn mlx_array_free(a: A) c_int { _ = a; return 0; }' 'const InPlace = struct { array: A, fn adopt(a: A) InPlace { return .{ .array = a }; } };' \
@@ -548,53 +554,57 @@ expect_green "arraysStream's fallback, a test and a fn only tests reach, and a f
 # rule in-place-write
 tree
 printf '%s\n' 'fn put(buf: *A, x: A, s: S) !void {' '    var up = mlx.mlx_array_new();' '    try mlx.check(mlx.mlx_slice_update(&up, buf.*, x, &a, 2, &b, 2, &c, 2, s));' '    buf.* = up;' '}' > "$TMP/t/src/p.zig"
-expect_red "a write into a buffer another fn made" "src/p.zig:3:23 \[in-place-write\] put: an in-place write outside mlx_pages"
+expect_red "a write into a buffer another fn made" "src/p.zig:3:23 \[in-place-write\] put: an in-place write outside tensor_pages"
+
+tree
+printf '%s\n' 'fn put(buf: *A, x: A, s: S) !void {' '    var up = tensor.mlx_array_new();' '    try tensor.check(tensor.slice_update(&up, buf.*, x, &a, 2, &b, 2, &c, 2, s));' '    buf.* = up;' '}' > "$TMP/t/src/p.zig"
+expect_red "an unprefixed slice_update write outside tensor_pages" "src/p.zig:3:29 \[in-place-write\] put: an in-place write outside tensor_pages"
 
 tree
 printf '%s\n' 'fn mine(a: A) InPlace {' '    return InPlace{ .array = a };' '}' > "$TMP/t/src/p.zig"
-expect_red "an InPlace literal outside mlx_pages" "src/p.zig:2:12 \[in-place-write\] mine: an InPlace built outside mlx_pages"
+expect_red "an InPlace literal outside tensor_pages" "src/p.zig:2:12 \[in-place-write\] mine: an InPlace built outside tensor_pages"
 
 tree
 printf '%s\n' 'fn mine(a: A) Holder {' '    return .{ .array = a, .capacity_bytes = 0 };' '}' > "$TMP/t/src/p.zig"
-expect_red "a recorded capacity set outside mlx_pages" "src/p.zig:2:28 \[in-place-write\] mine: an InPlace built outside mlx_pages"
+expect_red "a recorded capacity set outside tensor_pages" "src/p.zig:2:28 \[in-place-write\] mine: an InPlace built outside tensor_pages"
 
 tree
 printf '%s\n' 'fn grow(buf: *A, s: S) !void {' '    var z = mlx.mlx_array_new();' '    try mlx.check(mlx.mlx_zeros(&z, &shape, 2, dt, s));' '    try mlx.check(mlx.mlx_slice_update(&up, z, buf.*, &a, 2, &b, 2, &c, 2, s));' '}' > "$TMP/t/src/p.zig"
-expect_red "a buffer made by mlx_zeros and written in the same fn" "src/p.zig:4:23 \[in-place-write\] grow: an in-place write outside mlx_pages"
+expect_red "a buffer made by mlx_zeros and written in the same fn" "src/p.zig:4:23 \[in-place-write\] grow: an in-place write outside tensor_pages"
 
 tree
 printf '%s\n' 'fn ring(sc: *Sc, row: A) !A {' '    var r = try sc.zeros(&.{ 8, 512 }, dt);' '    r = try sc.res(mlx.mlx_slice_update(&up, r, row, &a, 2, &b, 2, &c, 2, sc.s), &up);' '}' > "$TMP/t/src/p.zig"
-expect_red "a scope's slice_update" "\[in-place-write\] ring: an in-place write outside mlx_pages"
+expect_red "a scope's slice_update" "\[in-place-write\] ring: an in-place write outside tensor_pages"
 
 tree
 printf '%s\n' 'const write = mlx.mlx_slice_update;' > "$TMP/t/src/p.zig"
-expect_red "the call taken as a value outside any fn" "src/p.zig:1:19 \[in-place-write\] -: an in-place write outside mlx_pages"
+expect_red "the call taken as a value outside any fn" "src/p.zig:1:19 \[in-place-write\] -: an in-place write outside tensor_pages"
 
 tree
 mkdir -p "$TMP/t/src/tensor"
 printf '%s\n' 'fn fill(z: A, s: S) !void {' '    try mlx.check(mlx.mlx_slice_update(&up, z, x, &a, 2, &b, 2, &c, 2, s));' '}' \
-  'test "t" {' '    try mlx.check(mlx.mlx_slice_update(&up, z, x, &a, 2, &b, 2, &c, 2, s));' '}' > "$TMP/t/src/mlx_pages.zig"
+  'test "t" {' '    try mlx.check(mlx.mlx_slice_update(&up, z, x, &a, 2, &b, 2, &c, 2, s));' '}' > "$TMP/t/src/tensor_pages.zig"
 printf '%s\n' 'pub fn mlx_slice_update(res: *A) c_int {' '    return 0;' '}' > "$TMP/t/src/tensor/route.zig"
-printf '%s\n' 'pub const mlx_slice_update = routed("mlx_slice_update", fn () c_int);' > "$TMP/t/src/mlx.zig"
+printf '%s\n' 'pub const mlx_slice_update = routed("mlx_slice_update", fn () c_int);' > "$TMP/t/src/tensor.zig"
 printf '%s\n' 'fn pad() void {}' 'fn seed(z: A, s: S) !void {' '    try mlx.check(mlx.mlx_slice_update(&up, z, x, &a, 2, &b, 2, &c, 2, s));' '}' 'test "t" {' '    try seed(z, s);' \
   '    try mlx.check(mlx.mlx_slice_update(&up, z, x, &a, 2, &b, 2, &c, 2, s));' '}' > "$TMP/t/src/p.zig"
 printf '%s\n' 'fn f(z: A, s: S) !void {' '    try mlx.check(mlx.mlx_slice_update(&up, z, x, &a, 2, &b, 2, &c, 2, s));' '}' > "$TMP/t/src/kv_test.zig"
 printf '%s\n' 'test "t" {' '    const Run = struct {' '        fn f(z: A, s: S) !void {' '            try mlx.check(mlx.mlx_slice_update(&up, z, x, &a, 2, &b, 2, &c, 2, s));' '        }' '    }.f;' '    _ = Run;' '}' > "$TMP/t/src/r.zig"
 printf '%s\n' 'fn put(buf: *Buf, x: A, s: S) !void {' '    buf.* = try buf.write(&up, x, &a, &b, s);' '    return Buf.adopt(x, .paged).array;' '}' \
-  'fn made(s: S) !mlx_pages.InPlace {' '    return try mlx_pages.inPlaceBuffer(&shape, dt, s);' '}' 'fn two(a: *Buf) [2]*mlx_pages.InPlace {' '    return [_]*mlx_pages.InPlace{ &a.x, &a.y };' '}' > "$TMP/t/src/q.zig"
-expect_green "mlx_pages, the binding, the engine, a test, a fn only tests reach, a _test file, a fn a test declares, a call of write and adopt, a return type and an array of the type"
+  'fn made(s: S) !tensor_pages.InPlace {' '    return try tensor_pages.inPlaceBuffer(&shape, dt, s);' '}' 'fn two(a: *Buf) [2]*tensor_pages.InPlace {' '    return [_]*tensor_pages.InPlace{ &a.x, &a.y };' '}' > "$TMP/t/src/q.zig"
+expect_green "tensor_pages, the binding, the engine, a test, a fn only tests reach, a _test file, a fn a test declares, a call of write and adopt, a return type and an array of the type"
 
 # rule cache-room
 tree
-printf '%s\n' 'fn grow(s: S) !void {' '    mlx.engine.roomFor(&shape, dt);' '    buf = try mlx_pages.inPlaceBuffer(&shape, dt, s);' '}' > "$TMP/t/src/kv_cache.zig"
-expect_red "the engine's room taken beside a constructor" "src/kv_cache.zig:2:16 \[cache-room\] grow: the engine's room taken outside mlx_pages"
+printf '%s\n' 'fn grow(s: S) !void {' '    mlx.engine.roomFor(&shape, dt);' '    buf = try tensor_pages.inPlaceBuffer(&shape, dt, s);' '}' > "$TMP/t/src/kv_cache.zig"
+expect_red "the engine's room taken beside a constructor" "src/kv_cache.zig:2:16 \[cache-room\] grow: the engine's room taken outside tensor_pages"
 
 tree
-printf '%s\n' 'fn zeros(s: S) !A {' '    mlx.engine.roomFor(&shape, dt);' '}' > "$TMP/t/src/mlx_pages.zig"
+printf '%s\n' 'fn zeros(s: S) !A {' '    mlx.engine.roomFor(&shape, dt);' '}' > "$TMP/t/src/tensor_pages.zig"
 mkdir -p "$TMP/t/src/tensor"
 printf '%s\n' 'pub fn roomFor(dims: []const c_int) void {' '    room(dims);' '}' 'fn other() void {' '    roomFor(&shape);' '}' > "$TMP/t/src/tensor/route.zig"
 printf '%s\n' 'test "t" {' '    mlx.engine.roomFor(&shape, dt);' '}' > "$TMP/t/src/p.zig"
-expect_green "mlx_pages, the engine itself and a test"
+expect_green "tensor_pages, the engine itself and a test"
 
 # rule entry-checkout
 tree
@@ -693,6 +703,10 @@ printf '%s\n' 'fn draw(o: *A, l: A, k: A, s: S) void {' '    _ = mlx.mlx_random_
 expect_red "a draw keyed outside the sampler" "src/p.zig:2:13 \[random-draw-seam\] draw: a categorical draw outside src/sampler.zig"
 
 tree
+printf '%s\n' 'fn draw(o: *A, l: A, k: A, s: S) void {' '    _ = tensor.random_categorical(o, l, -1, k, s);' '}' > "$TMP/t/src/p.zig"
+expect_red "an unprefixed random_categorical draw outside the sampler" "src/p.zig:2:16 \[random-draw-seam\] draw: a categorical draw outside src/sampler.zig"
+
+tree
 printf '%s\n' 'fn draw(o: *A, l: A, k: A, s: S) void {' '    _ = mlx.mlx_random_categorical(o, l, -1, k, s);' '}' > "$TMP/t/src/sampler.zig"
 printf '%s\n' 'test "t" {' '    _ = mlx.mlx_random_categorical(o, l, -1, k, s);' '}' > "$TMP/t/src/p.zig"
 expect_green "the sampler itself, and a test"
@@ -741,54 +755,54 @@ printf '%s\n' 'const log = @import("log.zig");' 'fn f() ?u8 {' '    return g() c
 expect_red "a labelled handler" "src/mtp_tick.zig:4:30 \[caught-error-unsettled\] f: @errorName(err)"
 
 tree
-printf '%s\n' 'const mlx = @import("mlx.zig");' 'fn f(slot: anytype) void {' '    g() catch |e| slot.markError(mlx.settledErrorName(e));' '    mlx.checkErrorDecode() catch |e| slot.markError(@errorName(e));' '    g() catch |e| slot.markError(@errorName(error.Other));' '    _ = e2;' '}' 'const e2 = 0;' 'fn g() !void {}' > "$TMP/t/src/scheduler.zig"
+printf '%s\n' 'const mlx = @import("tensor.zig");' 'fn f(slot: anytype) void {' '    g() catch |e| slot.markError(mlx.settledErrorName(e));' '    mlx.checkErrorDecode() catch |e| slot.markError(@errorName(e));' '    g() catch |e| slot.markError(@errorName(error.Other));' '    _ = e2;' '}' 'const e2 = 0;' 'fn g() !void {}' > "$TMP/t/src/scheduler.zig"
 printf '%s\n' 'fn f(slot: anytype) void {' '    g() catch |e| slot.markError(@errorName(e));' '}' 'fn g() !void {}' > "$TMP/t/src/p.zig"
 expect_green "a settled name, a checkpoint's own error, another error's name, and a file off the inference thread"
 
 # rule config-free-stale
 tree
-printf '%s\n' 'const mlx = @import("mlx.zig");' 'var cfg: ?u8 = null;' 'fn f() !void {' '    if (cfg) |c| _ = mlx.mlx_fast_metal_kernel_config_free(c);' '    try build();' '}' 'fn build() !void {}' > "$TMP/t/src/p.zig"
+printf '%s\n' 'const mlx = @import("tensor.zig");' 'var cfg: ?u8 = null;' 'fn f() !void {' '    if (cfg) |c| _ = mlx.mlx_fast_metal_kernel_config_free(c);' '    try build();' '}' 'fn build() !void {}' > "$TMP/t/src/p.zig"
 expect_red "a freed config left in its slot" "src/p.zig:4:5 \[config-free-stale\] f: a kernel config freed and left in its slot"
 
 tree
-printf '%s\n' 'const mlx = @import("mlx.zig");' 'var cfgs: [2]?u8 = .{ null, null };' 'fn f(i: usize) void {' '    if (cfgs[i]) |c| _ = mlx.mlx_fast_metal_kernel_config_free(c);' '    cfgs[i] = null;' '}' \
+printf '%s\n' 'const mlx = @import("tensor.zig");' 'var cfgs: [2]?u8 = .{ null, null };' 'fn f(i: usize) void {' '    if (cfgs[i]) |c| _ = mlx.mlx_fast_metal_kernel_config_free(c);' '    cfgs[i] = null;' '}' \
   'fn g(i: usize, n: u8) void {' '    if (cfgs[i]) |c| _ = mlx.mlx_fast_metal_kernel_config_free(c);' '    cfgs[i] = n;' '}' > "$TMP/t/src/p.zig"
 expect_green "a freed slot nulled or given the new config next"
 
 # rule returned-handle-unguarded
 tree
-printf '%s\n' 'const mlx = @import("mlx.zig");' 'fn f(x: mlx.mlx_array) !mlx.mlx_array {' '    var out = mlx.mlx_array_new();' '    try mlx.check(mlx.mlx_sigmoid(&out, x, null));' '    return out;' '}' > "$TMP/t/src/p.zig"
+printf '%s\n' 'const mlx = @import("tensor.zig");' 'fn f(x: mlx.mlx_array) !mlx.mlx_array {' '    var out = mlx.mlx_array_new();' '    try mlx.check(mlx.mlx_sigmoid(&out, x, null));' '    return out;' '}' > "$TMP/t/src/p.zig"
 expect_red "a returned handle with no errdefer" "src/p.zig:5:5 \[returned-handle-unguarded\] f: 'out' is returned, and an error before it leaks it"
 
 tree
-printf '%s\n' 'const mlx = @import("mlx.zig");' 'fn f(x: mlx.mlx_array) !mlx.mlx_array {' '    var out = mlx.mlx_array_new();' '    errdefer _ = mlx.mlx_array_free(out);' '    try mlx.check(mlx.mlx_sigmoid(&out, x, null));' '    return out;' '}' \
+printf '%s\n' 'const mlx = @import("tensor.zig");' 'fn f(x: mlx.mlx_array) !mlx.mlx_array {' '    var out = mlx.mlx_array_new();' '    errdefer _ = mlx.mlx_array_free(out);' '    try mlx.check(mlx.mlx_sigmoid(&out, x, null));' '    return out;' '}' \
   'fn g(x: mlx.mlx_array) !void {' '    var t = mlx.mlx_array_new();' '    defer _ = mlx.mlx_array_free(t);' '    try mlx.check(mlx.mlx_sigmoid(&t, x, null));' '}' 'fn h() mlx.mlx_array {' '    var e = mlx.mlx_array_new();' '    return e;' '}' > "$TMP/t/src/p.zig" \
-  && printf '%s\n' 'const mlx = @import("mlx.zig");' 'fn k(x: mlx.mlx_array) !mlx.mlx_array {' '    var out = mlx.mlx_array_new();' '    try mlx.check(mlx.mlx_sigmoid(&out, x, null));' '    return out;' '}' > "$TMP/t/src/p_test.zig"
+  && printf '%s\n' 'const mlx = @import("tensor.zig");' 'fn k(x: mlx.mlx_array) !mlx.mlx_array {' '    var out = mlx.mlx_array_new();' '    try mlx.check(mlx.mlx_sigmoid(&out, x, null));' '    return out;' '}' > "$TMP/t/src/p_test.zig"
 expect_green "a guarded returned handle, a deferred local, a return with no try, and a _test file"
 
 # rule array-unowned-across-try
 tree
-printf '%s\n' 'const mlx = @import("mlx.zig");' 'fn f(x: mlx.mlx_array, out: *mlx.mlx_array) !void {' '    var m = mlx.mlx_array_new();' '    try mlx.check(mlx.mlx_sigmoid(&m, x, null));' '    try mlx.check(mlx.mlx_array_eval(m));' '    out.* = m;' '}' \
+printf '%s\n' 'const mlx = @import("tensor.zig");' 'fn f(x: mlx.mlx_array, out: *mlx.mlx_array) !void {' '    var m = mlx.mlx_array_new();' '    try mlx.check(mlx.mlx_sigmoid(&m, x, null));' '    try mlx.check(mlx.mlx_array_eval(m));' '    out.* = m;' '}' \
   'fn g(x: mlx.mlx_array) !mlx.mlx_array {' '    const parts = [_]mlx.mlx_array{' '        try h(x),' '        try h(x),' '    };' '    return parts[0];' '}' 'fn h(x: mlx.mlx_array) !mlx.mlx_array {' '    return x;' '}' > "$TMP/t/src/p.zig"
 expect_red "a filled local across a later try" "src/p.zig:5:5 \[array-unowned-across-try\] f: 'm' holds a filled array across this try"
 expect_red "an array literal of several trys" "src/p.zig:11:9 \[array-unowned-across-try\] g: an array literal of mlx arrays made by several trys"
 
 tree
-printf '%s\n' 'const mlx = @import("mlx.zig");' 'const Sc = struct {' '    fn keep(_: Sc, x: mlx.mlx_array) !mlx.mlx_array {' '        return x;' '    }' '    fn res(_: Sc, rc: c_int, o: *const mlx.mlx_array) !mlx.mlx_array {' '        try mlx.check(rc);' '        return o.*;' '    }' '};' \
+printf '%s\n' 'const mlx = @import("tensor.zig");' 'const Sc = struct {' '    fn keep(_: Sc, x: mlx.mlx_array) !mlx.mlx_array {' '        return x;' '    }' '    fn res(_: Sc, rc: c_int, o: *const mlx.mlx_array) !mlx.mlx_array {' '        try mlx.check(rc);' '        return o.*;' '    }' '};' \
   'fn f(x: mlx.mlx_array, out: *mlx.mlx_array) !void {' '    var m = mlx.mlx_array_new();' '    errdefer _ = mlx.mlx_array_free(m);' '    try mlx.check(mlx.mlx_sigmoid(&m, x, null));' '    try mlx.check(mlx.mlx_array_eval(m));' '    out.* = m;' '}' \
   'fn g(x: mlx.mlx_array, out: *mlx.mlx_array, sc: Sc) !void {' '    var a = mlx.mlx_array_new();' '    try mlx.check(mlx.mlx_sigmoid(&a, x, null));' '    out.* = a;' '    try mlx.check(mlx.mlx_array_eval(x));' \
   '    var b = mlx.mlx_array_new();' '    try mlx.check(mlx.mlx_sigmoid(&b, x, null));' '    _ = try sc.keep(b);' \
   '    var c = mlx.mlx_array_new();' '    const r = try sc.res(mlx.mlx_sigmoid(&c, x, null), &c);' '    try mlx.check(mlx.mlx_array_eval(r));' '}' \
   'fn h(x: mlx.mlx_array, out: *mlx.mlx_array, wide: bool) !void {' '    var d = mlx.mlx_array_new();' '    if (wide) try mlx.check(mlx.mlx_sigmoid(&d, x, null)) else try mlx.check(mlx.mlx_exp(&d, x, null));' '    out.* = d;' '}' > "$TMP/t/src/p.zig" \
-  && printf '%s\n' 'const mlx = @import("mlx.zig");' 'fn k(x: mlx.mlx_array) !void {' '    var m = mlx.mlx_array_new();' '    try mlx.check(mlx.mlx_sigmoid(&m, x, null));' '    try mlx.check(mlx.mlx_array_eval(m));' '}' > "$TMP/t/src/p_test.zig"
+  && printf '%s\n' 'const mlx = @import("tensor.zig");' 'fn k(x: mlx.mlx_array) !void {' '    var m = mlx.mlx_array_new();' '    try mlx.check(mlx.mlx_sigmoid(&m, x, null));' '    try mlx.check(mlx.mlx_array_eval(m));' '}' > "$TMP/t/src/p_test.zig"
 expect_green "a guarded local, a hand-off before the try, a scope's keep and res, fills on two branches, and a _test file"
 
 tree
-printf '%s\n' 'const mlx = @import("mlx.zig");' 'fn take(e: *E, s: mlx.mlx_stream) !void {' '    const own = e.aux;' '    e.aux = .{ .ctx = null };' '    try work(s);' '    e.aux = own;' '}' > "$TMP/t/src/p.zig"
+printf '%s\n' 'const mlx = @import("tensor.zig");' 'fn take(e: *E, s: mlx.mlx_stream) !void {' '    const own = e.aux;' '    e.aux = .{ .ctx = null };' '    try work(s);' '    e.aux = own;' '}' > "$TMP/t/src/p.zig"
 expect_red "a field's array taken out across a try" "src/p.zig:5:5 \[array-unowned-across-try\] take: 'own' holds an array it took from its owner across this try"
 
 tree
-printf '%s\n' 'const mlx = @import("mlx.zig");' 'fn take(e: *E, s: mlx.mlx_stream) !void {' '    const own = e.aux;' '    e.aux = .{ .ctx = null };' '    errdefer e.aux = own;' '    try work(s);' '    e.aux = own;' '}' \
+printf '%s\n' 'const mlx = @import("tensor.zig");' 'fn take(e: *E, s: mlx.mlx_stream) !void {' '    const own = e.aux;' '    e.aux = .{ .ctx = null };' '    errdefer e.aux = own;' '    try work(s);' '    e.aux = own;' '}' \
   'fn give(e: *E, r: *R) !void {' '    const pre = e.state;' '    e.state = .{ .ctx = null };' '    try r.hold(pre);' '}' > "$TMP/t/src/p.zig"
 expect_green "a taken array returned by an errdefer, and one a call takes"
 
@@ -1298,8 +1312,8 @@ expect_green "strictly downward chat-parse-layer DAG imports (L0..L8) and rank-8
 # rule generate-layer-import
 tree
 mkdir -p "$TMP/t/src/text"
-printf '%s\n' 'const mlx = @import("../mlx.zig");' 'pub fn f() void { _ = mlx; }' > "$TMP/t/src/text/decode_constraints.zig"
-expect_red "decode_constraints importing mlx.zig" 'src/text/decode_constraints.zig:1:13 \[generate-layer-import\] -: forbidden runtime @import("../mlx.zig")'
+printf '%s\n' 'const mlx = @import("../tensor.zig");' 'pub fn f() void { _ = mlx; }' > "$TMP/t/src/text/decode_constraints.zig"
+expect_red "decode_constraints importing tensor.zig" 'src/text/decode_constraints.zig:1:13 \[generate-layer-import\] -: forbidden runtime @import("../tensor.zig")'
 
 tree
 mkdir -p "$TMP/t/src/text"
@@ -1397,8 +1411,8 @@ expect_red "tensor pool import of concrete arch folder" 'src/tensor/pool.zig:1:1
 tree
 mkdir -p "$TMP/t/src/tensor"
 printf '%s\n' 'test "root" {' '    _ = @import("tensor/pass.zig");' '}' > "$TMP/t/src/tests.zig"
-printf '%s\n' 'test "bad" {' '    _ = @import("../mlx.zig");' '}' > "$TMP/t/src/tensor/pass.zig"
-expect_red "tensor pass test import of ../mlx.zig" 'src/tensor/pass.zig:2:9 \[tensor-leaf-import\] bad: forbidden leaf @import("../mlx.zig")'
+printf '%s\n' 'test "bad" {' '    _ = @import("../tensor.zig");' '}' > "$TMP/t/src/tensor/pass.zig"
+expect_red "tensor pass test import of ../tensor.zig" 'src/tensor/pass.zig:2:9 \[tensor-leaf-import\] bad: forbidden leaf @import("../tensor.zig")'
 
 tree
 mkdir -p "$TMP/t/src/tensor"
@@ -1407,13 +1421,13 @@ expect_red "tensor pass forbidden import of ../gpu_mem.zig" 'src/tensor/pass.zig
 
 tree
 mkdir -p "$TMP/t/src/tensor"
-printf '%s\n' 'const mlx = @import("../mlx.zig");' 'pub fn f() void { _ = mlx; }' > "$TMP/t/src/tensor/arena.zig"
-expect_red "tensor arena forbidden import of ../mlx.zig" 'src/tensor/arena.zig:1:13 \[tensor-leaf-import\] -: forbidden leaf @import("../mlx.zig")'
+printf '%s\n' 'const mlx = @import("../tensor.zig");' 'pub fn f() void { _ = mlx; }' > "$TMP/t/src/tensor/arena.zig"
+expect_red "tensor arena forbidden import of ../tensor.zig" 'src/tensor/arena.zig:1:13 \[tensor-leaf-import\] -: forbidden leaf @import("../tensor.zig")'
 
 tree
 mkdir -p "$TMP/t/src/tensor"
-printf '%s\n' 'const mlx = @import("../mlx.zig");' 'pub fn f() void { _ = mlx; }' > "$TMP/t/src/tensor/storage.zig"
-expect_red "tensor storage import of ../mlx.zig" 'src/tensor/storage.zig:1:13 \[tensor-leaf-import\] -: forbidden leaf @import("../mlx.zig")'
+printf '%s\n' 'const mlx = @import("../tensor.zig");' 'pub fn f() void { _ = mlx; }' > "$TMP/t/src/tensor/storage.zig"
+expect_red "tensor storage import of ../tensor.zig" 'src/tensor/storage.zig:1:13 \[tensor-leaf-import\] -: forbidden leaf @import("../tensor.zig")'
 
 tree
 mkdir -p "$TMP/t/src/tensor"
@@ -1431,7 +1445,7 @@ printf '%s\n' 'pub const Array = extern struct { ctx: ?*anyopaque = null };' > "
 printf '%s\n' 'const std = @import("std");' 'pub fn ok() usize { return @sizeOf(std.mem.Allocator); }' > "$TMP/t/src/tensor/pool_class.zig"
 printf '%s\n' 'const types = @import("types.zig");' 'const pc = @import("pool_class.zig");' 'const pt = @import("plan/plan_trace.zig");' 'pub fn ok() void { _ = types; _ = pc; _ = pt; }' > "$TMP/t/src/tensor/storage.zig"
 printf '%s\n' 'const storage = @import("storage.zig");' 'const metal = @import("../metal.zig");' 'pub fn ok() void { _ = storage; _ = metal; }' > "$TMP/t/src/tensor/pass.zig"
-printf '%s\n' 'const pass_mod = @import("pass.zig");' 'const mlx = @import("../mlx.zig");' 'pub fn ok() void { _ = pass_mod; _ = mlx; }' > "$TMP/t/src/tensor/pool.zig"
+printf '%s\n' 'const pass_mod = @import("pass.zig");' 'const mlx = @import("../tensor.zig");' 'pub fn ok() void { _ = pass_mod; _ = mlx; }' > "$TMP/t/src/tensor/pool.zig"
 printf '%s\n' 'const pass_mod = @import("pass.zig");' 'const pr = @import("plan/plan_region.zig");' 'pub fn ok() void { _ = pass_mod; _ = pr; }' > "$TMP/t/src/tensor/arena.zig"
 printf '%s\n' 'const core = @import("core.zig");' 'pub fn ok() void { _ = core; }' > "$TMP/t/src/tensor/ops.zig"
 expect_green "valid acyclic tensor core leaf imports and non-leaf tensor import of core.zig"
@@ -1469,8 +1483,8 @@ expect_red "expert_stream leaf import of ../arch/config.zig" 'src/expert_stream/
 
 tree
 mkdir -p "$TMP/t/src/expert_stream"
-printf '%s\n' 'const mlx = @import("../mlx.zig");' 'pub fn f() void { _ = mlx; }' > "$TMP/t/src/expert_stream/cache.zig"
-expect_red "host-tier expert_stream/cache.zig import of ../mlx.zig" 'src/expert_stream/cache.zig:1:13 \[expert-stream-leaf-import\] -: forbidden leaf @import("../mlx.zig")'
+printf '%s\n' 'const mlx = @import("../tensor.zig");' 'pub fn f() void { _ = mlx; }' > "$TMP/t/src/expert_stream/cache.zig"
+expect_red "host-tier expert_stream/cache.zig import of ../tensor.zig" 'src/expert_stream/cache.zig:1:13 \[expert-stream-leaf-import\] -: forbidden leaf @import("../tensor.zig")'
 
 tree
 mkdir -p "$TMP/t/src/expert_stream"
@@ -1511,8 +1525,8 @@ expect_green "expert_stream DAG downward imports and non-leaf expert_stream impo
 # rule kv-offload-leaf-import
 tree
 mkdir -p "$TMP/t/src/kv_offload"
-printf '%s\n' 'const mlx = @import("../mlx.zig");' 'pub fn f() void { _ = mlx; }' > "$TMP/t/src/kv_offload/pool.zig"
-expect_red "kv_offload leaf import of ../mlx.zig" 'src/kv_offload/pool.zig:1:13 \[kv-offload-leaf-import\] -: forbidden leaf @import("../mlx.zig")'
+printf '%s\n' 'const mlx = @import("../tensor.zig");' 'pub fn f() void { _ = mlx; }' > "$TMP/t/src/kv_offload/pool.zig"
+expect_red "kv_offload leaf import of ../tensor.zig" 'src/kv_offload/pool.zig:1:13 \[kv-offload-leaf-import\] -: forbidden leaf @import("../tensor.zig")'
 
 tree
 mkdir -p "$TMP/t/src/kv_offload"
@@ -1663,9 +1677,9 @@ expect_red "ssm_cache leaf importing test_support.zig" 'src/ssm_cache.zig:1:12 \
 
 tree
 mkdir -p "$TMP/t/src/qwen4"
-printf '%s\n' 'const std = @import("std");' 'const mlx = @import("mlx.zig");' 'const fr = @import("tensor/plan/fixed_ring.zig");' 'pub fn ok() void { _ = std; _ = mlx; _ = fr; }' > "$TMP/t/src/ssm_cache.zig"
-printf '%s\n' 'const std = @import("std");' 'const mlx = @import("../mlx.zig");' 'pub fn ok() void { _ = std; _ = mlx; }' > "$TMP/t/src/qwen4/qwen4_common.zig"
-printf '%s\n' 'const mlx = @import("../mlx.zig");' 'pub fn ok() void { _ = mlx; }' > "$TMP/t/src/qwen4/qwen4_attn_kernels.zig"
+printf '%s\n' 'const std = @import("std");' 'const mlx = @import("tensor.zig");' 'const fr = @import("tensor/plan/fixed_ring.zig");' 'pub fn ok() void { _ = std; _ = mlx; _ = fr; }' > "$TMP/t/src/ssm_cache.zig"
+printf '%s\n' 'const std = @import("std");' 'const mlx = @import("../tensor.zig");' 'pub fn ok() void { _ = std; _ = mlx; }' > "$TMP/t/src/qwen4/qwen4_common.zig"
+printf '%s\n' 'const mlx = @import("../tensor.zig");' 'pub fn ok() void { _ = mlx; }' > "$TMP/t/src/qwen4/qwen4_attn_kernels.zig"
 printf '%s\n' 'const sc = @import("../ssm_cache.zig");' 'pub fn ok() void { _ = sc; }' > "$TMP/t/src/qwen4/qwen4_qsa_state.zig"
 printf '%s\n' 'const qs = @import("qwen4_qsa_state.zig");' 'pub fn ok() void { _ = qs; }' > "$TMP/t/src/qwen4/qwen4_qsa_select.zig"
 printf '%s\n' 'const qs = @import("qwen4_qsa_state.zig");' 'pub fn ok() void { _ = qs; }' > "$TMP/t/src/qwen4/qwen4_qsa_gather.zig"
@@ -1689,8 +1703,8 @@ expect_red "trellis Tier-0 source_f16 import of expert_trellis.zig" 'src/trellis
 
 tree
 mkdir -p "$TMP/t/src/trellis"
-printf '%s\n' 'const mlx = @import("mlx_host");' 'pub fn f() void { _ = mlx; }' > "$TMP/t/src/trellis/kernels_source_i8.zig"
-expect_red "trellis Tier-1 source_i8 import of mlx_host" 'src/trellis/kernels_source_i8.zig:1:13 \[trellis-layer-import\] -: forbidden @import("mlx_host")'
+printf '%s\n' 'const mlx = @import("tensor_host");' 'pub fn f() void { _ = mlx; }' > "$TMP/t/src/trellis/kernels_source_i8.zig"
+expect_red "trellis Tier-1 source_i8 import of tensor_host" 'src/trellis/kernels_source_i8.zig:1:13 \[trellis-layer-import\] -: forbidden @import("tensor_host")'
 
 tree
 mkdir -p "$TMP/t/src/trellis"
@@ -1719,8 +1733,8 @@ expect_red "trellis expert_trellis_kernels cycle import of project_rows_dispatch
 
 tree
 mkdir -p "$TMP/t/src/trellis"
-printf '%s\n' 'const mlx = @import("mlx_host");' 'pub fn f() void { _ = mlx; }' > "$TMP/t/src/trellis/project_rows_source.zig"
-expect_red "trellis project_rows_source leaf import of mlx_host" 'src/trellis/project_rows_source.zig:1:13 \[trellis-layer-import\] -: forbidden @import("mlx_host")'
+printf '%s\n' 'const mlx = @import("tensor_host");' 'pub fn f() void { _ = mlx; }' > "$TMP/t/src/trellis/project_rows_source.zig"
+expect_red "trellis project_rows_source leaf import of tensor_host" 'src/trellis/project_rows_source.zig:1:13 \[trellis-layer-import\] -: forbidden @import("tensor_host")'
 
 tree
 mkdir -p "$TMP/t/src/trellis"
@@ -1900,8 +1914,8 @@ expect_red "model_load leaf import of concrete arch folder" 'src/model_load/stre
 
 tree
 mkdir -p "$TMP/t/src/model_load"
-printf '%s\n' 'const mlx = @import("../mlx.zig");' 'pub fn f() void { _ = mlx; }' > "$TMP/t/src/model_load/settings.zig"
-expect_red "host-tier model_load/settings.zig import of ../mlx.zig" 'src/model_load/settings.zig:1:13 \[model-load-leaf-import\] -: forbidden leaf @import("../mlx.zig")'
+printf '%s\n' 'const mlx = @import("../tensor.zig");' 'pub fn f() void { _ = mlx; }' > "$TMP/t/src/model_load/settings.zig"
+expect_red "host-tier model_load/settings.zig import of ../tensor.zig" 'src/model_load/settings.zig:1:13 \[model-load-leaf-import\] -: forbidden leaf @import("../tensor.zig")'
 
 tree
 mkdir -p "$TMP/t/src/model_load"
@@ -1964,8 +1978,8 @@ printf '%s\n' 'test "bad" {' '    _ = @import("http_conn.zig");' '}' > "$TMP/t/s
 expect_red "http test upward import of http_conn.zig" 'src/http.zig:2:9 \[server-ingress-layer\] bad: layer violation @import("http_conn.zig"): rank 1 cannot import rank 2'
 
 tree
-printf '%s\n' 'const mlx = @import("mlx.zig");' 'pub fn f() void { _ = mlx; }' > "$TMP/t/src/request_arm.zig"
-expect_red "request_arm host-leaf MLX import" 'src/request_arm.zig:1:13 \[server-ingress-layer\] -: forbidden runtime @import("mlx.zig"): host-tier leaf src/request_arm.zig must stay MLX/engine-free'
+printf '%s\n' 'const mlx = @import("tensor.zig");' 'pub fn f() void { _ = mlx; }' > "$TMP/t/src/request_arm.zig"
+expect_red "request_arm host-leaf MLX import" 'src/request_arm.zig:1:13 \[server-ingress-layer\] -: forbidden runtime @import("tensor.zig"): host-tier leaf src/request_arm.zig must stay MLX/engine-free'
 
 tree
 printf '%s\n' 'const sched = @import("scheduler.zig");' 'pub fn f() void { _ = sched; }' > "$TMP/t/src/web_tools.zig"
@@ -1981,8 +1995,8 @@ expect_red "http_routes upward import of http_conn.zig" 'src/http_routes.zig:1:1
 
 tree
 mkdir -p "$TMP/t/src/text"
-printf '%s\n' 'const mlx = @import("../mlx.zig");' 'pub fn f() void { _ = mlx; }' > "$TMP/t/src/text/json_text.zig"
-expect_red "json_text host-leaf MLX import" 'src/text/json_text.zig:1:13 \[server-ingress-layer\] -: forbidden runtime @import("../mlx.zig"): host-tier leaf src/text/json_text.zig must stay MLX/engine-free'
+printf '%s\n' 'const mlx = @import("../tensor.zig");' 'pub fn f() void { _ = mlx; }' > "$TMP/t/src/text/json_text.zig"
+expect_red "json_text host-leaf MLX import" 'src/text/json_text.zig:1:13 \[server-ingress-layer\] -: forbidden runtime @import("../tensor.zig"): host-tier leaf src/text/json_text.zig must stay MLX/engine-free'
 
 tree
 printf '%s\n' 'const cc = @import("chat_completions.zig");' 'pub fn f() void { _ = cc; }' > "$TMP/t/src/request_ingress.zig"
@@ -2088,8 +2102,8 @@ printf '%s\n' 'const x = @import("log.zig"); pub fn f() void { _ = x; }' > "$TMP
 expect_red "setting_source importing any .zig file" 'src/setting_source.zig:1:11 \[cache-cycle-layer\] -: forbidden @import("log.zig")'
 
 tree
-printf '%s\n' 'const m = @import("mlx.zig"); pub fn f() void { _ = m; }' > "$TMP/t/src/kv_quant_config.zig"
-expect_red "kv_quant_config importing mlx.zig" 'src/kv_quant_config.zig:1:11 \[cache-cycle-layer\] -: forbidden @import("mlx.zig")'
+printf '%s\n' 'const m = @import("tensor.zig"); pub fn f() void { _ = m; }' > "$TMP/t/src/kv_quant_config.zig"
+expect_red "kv_quant_config importing tensor.zig" 'src/kv_quant_config.zig:1:11 \[cache-cycle-layer\] -: forbidden @import("tensor.zig")'
 
 tree
 printf '%s\n' 'pub fn f() void { _ = @import("settings_resolve.zig"); }' > "$TMP/t/src/kv_quant.zig"
@@ -2171,7 +2185,7 @@ printf '%s\n' \
 printf '%s\n' \
   'pub fn f() void { const S = struct { const c = @import(("chat.zig")); }; _ = S; }' > "$TMP/t/src/think_tags.zig"
 printf '%s\n' \
-  'comptime { _ = @import("../mlx" ++ ".zig"); }' > "$TMP/t/src/text/decode_constraints.zig"
+  'comptime { _ = @import("../tensor" ++ ".zig"); }' > "$TMP/t/src/text/decode_constraints.zig"
 printf '%s\n' \
   'pub fn f() void { _ = @import(("core\x2ezig")); }' > "$TMP/t/src/tensor/storage.zig"
 printf '%s\n' \
@@ -2201,7 +2215,7 @@ expect_red "concatenated string @import in fn body" 'src/scheduler/evade.zig:4:1
 expect_red "non-literal @import fails closed" 'src/scheduler/evade.zig:6:15 \[scheduler-leaf-import\] f: forbidden non-literal @import(...)'
 expect_red "comptime block @import" 'src/scheduler/evade.zig:9:16 \[scheduler-leaf-import\] -: forbidden leaf @import("../scheduler.zig")'
 expect_red "chat-parse-layer nested struct grouped @import in fn body" 'src/think_tags.zig:1:48 \[chat-parse-layer\] f: layer violation @import("chat.zig")'
-expect_red "generate-layer-import comptime concat @import" 'src/text/decode_constraints.zig:1:16 \[generate-layer-import\] -: forbidden runtime @import("../mlx.zig")'
+expect_red "generate-layer-import comptime concat @import" 'src/text/decode_constraints.zig:1:16 \[generate-layer-import\] -: forbidden runtime @import("../tensor.zig")'
 expect_red "tensor-leaf-import grouped escaped @import in fn body" 'src/tensor/storage.zig:1:23 \[tensor-leaf-import\] f: forbidden leaf @import("core.zig")'
 expect_red "expert-stream-leaf-import concat @import in fn body" 'src/expert_stream/store.zig:1:23 \[expert-stream-leaf-import\] f: forbidden leaf @import("../server.zig")'
 expect_red "qwen4-forward-leaf-import comptime grouped @import" 'src/qwen4/qwen4_common.zig:1:16 \[qwen4-forward-leaf-import\] -: forbidden leaf @import("qwen4_forward.zig")'
@@ -2235,10 +2249,10 @@ expect_red "model.zig pub fn forwarder shim" 'src/model.zig:7:8 \[model-layer-im
 
 tree
 mkdir -p "$TMP/t/src/dsv41"
-printf '%s\n' 'const m = @import("mlx.zig");' 'const mw = @import("model_weights.zig");' 'pub fn f() void { _ = m; _ = mw; }' > "$TMP/t/src/model_parse.zig"
+printf '%s\n' 'const m = @import("tensor.zig");' 'const mw = @import("model_weights.zig");' 'pub fn f() void { _ = m; _ = mw; }' > "$TMP/t/src/model_parse.zig"
 printf '%s\n' 'const mp = @import("model_parse.zig");' 'const ww = @import("weights_where.zig");' 'pub fn f() void { _ = mp; _ = ww; }' > "$TMP/t/src/model_weights.zig"
 printf '%s\n' 'const mp = @import("model_parse.zig");' 'const d = @import("dsv41/dsv41_model.zig");' 'pub fn f() void { _ = mp; _ = d; }' > "$TMP/t/src/weights_where.zig"
-expect_red "model_parse.zig MLX import" 'src/model_parse.zig:1:11 \[model-layer-import\] -: forbidden layer @import("mlx.zig")'
+expect_red "model_parse.zig MLX import" 'src/model_parse.zig:1:11 \[model-layer-import\] -: forbidden layer @import("tensor.zig")'
 expect_red "model_parse.zig model_weights import" 'src/model_parse.zig:2:12 \[model-layer-import\] -: forbidden layer @import("model_weights.zig")'
 expect_red "model_weights.zig model_parse import" 'src/model_weights.zig:1:12 \[model-layer-import\] -: forbidden layer @import("model_parse.zig")'
 expect_red "model_weights.zig weights_where import" 'src/model_weights.zig:2:12 \[model-layer-import\] -: forbidden layer @import("weights_where.zig")'
@@ -2273,8 +2287,8 @@ printf '%s\n' 'pub fn f() void { _ = @import("dsv41/" ++ "dsv41_source.zig"); }'
 expect_red "memory_bill concatenated arch import" 'src/memory_bill.zig:1:23 \[memory-bill-arch-seam\] f: forbidden @import("dsv41/dsv41_source.zig")'
 
 tree
-printf '%s\n' 'pub fn f() void { _ = @import("mlx.zig"); }' > "$TMP/t/src/memory_bill.zig"
-expect_red "memory_bill importing mlx.zig" 'src/memory_bill.zig:1:23 \[memory-bill-arch-seam\] f: forbidden @import("mlx.zig")'
+printf '%s\n' 'pub fn f() void { _ = @import("tensor.zig"); }' > "$TMP/t/src/memory_bill.zig"
+expect_red "memory_bill importing tensor.zig" 'src/memory_bill.zig:1:23 \[memory-bill-arch-seam\] f: forbidden @import("tensor.zig")'
 
 tree
 printf '%s\n' 'const reg = @import("arch/registry.zig"); pub fn f() void { _ = reg; }' > "$TMP/t/src/memory_bill.zig"
@@ -2394,8 +2408,8 @@ expect_red "text/decode_constraints cannot import peer row_grammar.zig" 'src/tex
 
 tree
 mkdir -p "$TMP/t/src/text"
-printf '%s\n' 'pub fn f() void { _ = @import("../mlx" ++ ".zig"); }' > "$TMP/t/src/text/tokenizer.zig"
-expect_red "text/tokenizer cannot import mlx.zig (comptime concat)" 'src/text/tokenizer.zig:1:23 \[text-layer-import\] f: forbidden runtime/upper @import("../mlx.zig")'
+printf '%s\n' 'pub fn f() void { _ = @import("../tensor" ++ ".zig"); }' > "$TMP/t/src/text/tokenizer.zig"
+expect_red "text/tokenizer cannot import mlx.zig (comptime concat)" 'src/text/tokenizer.zig:1:23 \[text-layer-import\] f: forbidden runtime/upper @import("../tensor.zig")'
 
 tree
 mkdir -p "$TMP/t/src/text"
@@ -2505,11 +2519,11 @@ expect_red "trunk drafter qwen4_mtp_batch importing mtp_round.zig" 'src/qwen4/qw
 
 tree
 mkdir -p "$TMP/t/src/spec"
-printf '%s\n' 'const mlx = @import("mlx.zig");' 'pub fn f() void { _ = mlx; }' > "$TMP/t/src/spec_kind.zig"
+printf '%s\n' 'const mlx = @import("tensor.zig");' 'pub fn f() void { _ = mlx; }' > "$TMP/t/src/spec_kind.zig"
 printf '%s\n' 'pub fn qwen4Helper() void {}' > "$TMP/t/src/spec_commit.zig"
 printf '%s\n' 'pub const tag = "dsv41";' > "$TMP/t/src/spec_stats.zig"
 printf '%s\n' 'const d = @import("../dsv41/dsv41_forward.zig");' 'pub fn f() void { _ = d; }' > "$TMP/t/src/spec/decode_state.zig"
-expect_red "Rank 0 spec_kind importing mlx.zig" 'src/spec_kind.zig:1:13 \[spec-layer-import\] -: forbidden runtime/arch @import("mlx.zig")'
+expect_red "Rank 0 spec_kind importing tensor.zig" 'src/spec_kind.zig:1:13 \[spec-layer-import\] -: forbidden runtime/arch @import("tensor.zig")'
 expect_red "Rank 2 spec_commit mentioning arch name in identifier" 'src/spec_commit.zig:1:8 \[spec-layer-import\] qwen4Helper: forbidden arch name'
 expect_red "Rank 0 spec_stats mentioning arch name in string literal" 'src/spec_stats.zig:1:17 \[spec-layer-import\] -: forbidden arch name'
 expect_red "spec/decode_state.zig importing concrete arch folder" 'src/spec/decode_state.zig:1:11 \[spec-layer-import\] -: forbidden arch @import("../dsv41/dsv41_forward.zig")'
@@ -2632,42 +2646,42 @@ printf '%s\n' \
   'test "arch tests allowed" { _ = testHelper(); _ = "qwen4_exp"; _ = .dsv41; }' > "$TMP/t/src/cooler_warm.zig"
 expect_green "arch-neutral shared code, generic @hasField(T, param/@tagName), registry, arch folders, tests, testOnly helpers, and encoder stay green"
 
-# cooler-no-mlx-import: tensor/api.zig and step5/** non-test files never import mlx.zig
+# cooler-no-mlx-import: tensor/api.zig and step5/** non-test files never import tensor.zig
 tree
 mkdir -p "$TMP/t/src/tensor" "$TMP/t/src/step5"
-printf '%s\n' 'const mlx = @import("../mlx.zig");' 'pub fn f() void { _ = mlx; }' > "$TMP/t/src/tensor/api.zig"
-expect_red "tensor/api.zig importing mlx.zig" 'src/tensor/api.zig:1:13 \[cooler-no-mlx-import\] -: forbidden @import("../mlx.zig")'
+printf '%s\n' 'const mlx = @import("../tensor.zig");' 'pub fn f() void { _ = mlx; }' > "$TMP/t/src/tensor/api.zig"
+expect_red "tensor/api.zig importing tensor.zig" 'src/tensor/api.zig:1:13 \[cooler-no-mlx-import\] -: forbidden @import("../tensor.zig")'
 
 tree
 mkdir -p "$TMP/t/src/step5"
-printf '%s\n' 'const mlx = @import("../mlx.zig");' 'pub fn f() void { _ = mlx; }' > "$TMP/t/src/step5/step5_forward.zig"
-expect_red "step5 prod file importing mlx.zig" 'src/step5/step5_forward.zig:1:13 \[cooler-no-mlx-import\] -: forbidden @import("../mlx.zig")'
+printf '%s\n' 'const mlx = @import("../tensor.zig");' 'pub fn f() void { _ = mlx; }' > "$TMP/t/src/step5/step5_forward.zig"
+expect_red "step5 prod file importing tensor.zig" 'src/step5/step5_forward.zig:1:13 \[cooler-no-mlx-import\] -: forbidden @import("../tensor.zig")'
 
 tree
 mkdir -p "$TMP/t/src/step5/sub" "$TMP/t/src/tensor"
 printf '%s\n' \
-  'const a = @import("./../step5/../mlx.zig");' \
-  'const b = @import("../" ++ "mlx.zig");' \
-  'const c = @import(' '    \\../mlx.zig' ');' \
-  'const p = "../mlx.zig";' \
+  'const a = @import("./../step5/../tensor.zig");' \
+  'const b = @import("../" ++ "tensor.zig");' \
+  'const c = @import(' '    \\../tensor.zig' ');' \
+  'const p = "../tensor.zig";' \
   'const d = @import(p);' \
-  'const e = @import("../MLX.zig");' \
+  'const e = @import("../TENSOR.zig");' \
   'const f = @import("mlx");' \
   'pub fn use() void { _ = .{ a, b, c, d, e, f }; }' > "$TMP/t/src/step5/step5_bypass.zig"
-printf '%s\n' 'pub fn g() void { _ = @import("../../mlx.zig"); }' > "$TMP/t/src/step5/sub/deep.zig"
-expect_red "normalized relative path bypass blocked" 'src/step5/step5_bypass.zig:1:11 \[cooler-no-mlx-import\] -: forbidden @import("./../step5/../mlx.zig")'
-expect_red "concat bypass blocked" 'src/step5/step5_bypass.zig:2:11 \[cooler-no-mlx-import\] -: forbidden @import("../mlx.zig")'
-expect_red "multiline @import bypass blocked" 'src/step5/step5_bypass.zig:3:11 \[cooler-no-mlx-import\] -: forbidden @import("../mlx.zig")'
+printf '%s\n' 'pub fn g() void { _ = @import("../../tensor.zig"); }' > "$TMP/t/src/step5/sub/deep.zig"
+expect_red "normalized relative path bypass blocked" 'src/step5/step5_bypass.zig:1:11 \[cooler-no-mlx-import\] -: forbidden @import("./../step5/../tensor.zig")'
+expect_red "concat bypass blocked" 'src/step5/step5_bypass.zig:2:11 \[cooler-no-mlx-import\] -: forbidden @import("../tensor.zig")'
+expect_red "multiline @import bypass blocked" 'src/step5/step5_bypass.zig:3:11 \[cooler-no-mlx-import\] -: forbidden @import("../tensor.zig")'
 expect_red "non-literal const alias bypass blocked" 'src/step5/step5_bypass.zig:7:11 \[cooler-no-mlx-import\] -: forbidden non-literal @import'
-expect_red "case-variant bypass blocked" 'src/step5/step5_bypass.zig:8:11 \[cooler-no-mlx-import\] -: forbidden @import("../MLX.zig")'
+expect_red "case-variant bypass blocked" 'src/step5/step5_bypass.zig:8:11 \[cooler-no-mlx-import\] -: forbidden @import("../TENSOR.zig")'
 expect_red "named module mlx bypass blocked" 'src/step5/step5_bypass.zig:9:11 \[cooler-no-mlx-import\] -: forbidden @import("mlx")'
-expect_red "nested subdir fn-body relative mlx import blocked" 'src/step5/sub/deep.zig:1:23 \[cooler-no-mlx-import\] g: forbidden @import("../../mlx.zig")'
+expect_red "nested subdir fn-body relative mlx import blocked" 'src/step5/sub/deep.zig:1:23 \[cooler-no-mlx-import\] g: forbidden @import("../../tensor.zig")'
 
 tree
 mkdir -p "$TMP/t/src/tensor" "$TMP/t/src/step5"
 printf '%s\n' 'const core = @import("core.zig");' 'pub fn f() void { _ = core; }' > "$TMP/t/src/tensor/api.zig"
 printf '%s\n' 'const api = @import("../tensor/api.zig");' 'pub fn f() void { _ = api; }' > "$TMP/t/src/step5/step5_forward.zig"
-printf '%s\n' 'const mlx = @import("../mlx.zig");' 'test "oracle" { _ = mlx; }' > "$TMP/t/src/step5/step5_mtp_test.zig"
+printf '%s\n' 'const mlx = @import("../tensor.zig");' 'test "oracle" { _ = mlx; }' > "$TMP/t/src/step5/step5_mtp_test.zig"
 expect_green "tensor/api.zig, step5 prod on api.zig, and *_test.zig oracle tests stay green"
 
 # arch-test-scope: AST guard over all architectures (including hy4flash, step5, and dynamically discovered arch dirs)

@@ -4,7 +4,7 @@
 
 const std = @import("std");
 const testing = std.testing;
-const mlx = @import("../mlx.zig");
+const mlx = @import("../tensor.zig");
 const tensor_core = @import("../tensor/core.zig");
 const loop_ops = @import("../tensor/loop_ops.zig");
 const loop_spec = @import("../loop_spec.zig");
@@ -1179,7 +1179,7 @@ test "qwen4 loop: T=1 stock parity, T=2 default_t2 math/router/joined/MTP-rollba
                         }
                     }
 
-                    // 4c-3. Corrupt/truncated quantized-KV U8 pack header must be rejected cleanly with `error.MlxError`.
+                    // 4c-3. Corrupt/truncated quantized-KV U8 pack header must be rejected cleanly with `error.TensorError`.
                     {
                         const wp = mlx.engine.widePhase();
                         defer wp.end();
@@ -1198,7 +1198,7 @@ test "qwen4 loop: T=1 stock parity, T=2 default_t2 math/router/joined/MTP-rollba
                         le.pending_b = try mlx.newData(&bad_hdr, &[_]c_int{24}, .uint8);
                         host.end();
                         le.pending_is_qsa = true;
-                        try expectError(error.MlxError, qwen4_qsa_state.unpackPendingLoopExtra(&bad_entry, ld.xfm.s));
+                        try expectError(error.TensorError, qwen4_qsa_state.unpackPendingLoopExtra(&bad_entry, ld.xfm.s));
                     }
 
                     // SSD DiskTier round-trip at MIN_PERSIST_TOKENS (512): also exercises wide-prefill loop kernels!
@@ -1891,7 +1891,7 @@ test "MTP partial-accept rollback rewinds extra-pass GDN and extra_kv when index
 
 test "ensureQsaLayerFixed preserves live entry.qsa_pooled and qa.pooled_blocks on fault" {
     try mlx.requireGpu();
-    const mlx_pages = @import("../mlx_pages.zig");
+    const mlx_pages = @import("../tensor_pages.zig");
     const qwen4_store = @import("qwen4_store.zig");
 
     const s = mlx.engine.stream();
@@ -1966,7 +1966,7 @@ test "ensureQsaLayerFixed preserves live entry.qsa_pooled and qa.pooled_blocks o
         }
         const err_res = qwen4_store.ensureQsaLayerFixed(&entries[0], 1, 128, 4, 4, 1024, &cfg, false, s);
         try testing.expect(!mlx.engine.fault.armed());
-        try expectError(error.MlxError, err_res);
+        try expectError(error.TensorError, err_res);
         try testing.expect(entries[0].qsa_pooled.ctx != null);
         try testing.expectEqual(@as(c_int, 64), mlx.getShape(entries[0].qsa_pooled)[1]);
         try testing.expectEqual(@as(c_int, 64), qa.pooled_blocks);
@@ -1990,7 +1990,7 @@ test "ensureQsaLayerFixed preserves live entry.qsa_pooled and qa.pooled_blocks o
             break;
         }
         fault_sites += 1;
-        try expectError(error.MlxError, res);
+        try expectError(error.TensorError, res);
         try testing.expect(entries[0].qsa_pooled.ctx != null);
         try testing.expectEqual(@as(c_int, 64), mlx.getShape(entries[0].qsa_pooled)[1]);
         try testing.expectEqual(@as(c_int, 64), qa.pooled_blocks);

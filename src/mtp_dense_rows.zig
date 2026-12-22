@@ -1,6 +1,6 @@
 const std = @import("std");
 const msl = @import("kernels/msl/mtp_dense.zig");
-const mlx = @import("mlx.zig");
+const mlx = @import("tensor.zig");
 
 /// Test hook: false takes MLX's own matmul.
 pub var override: ?bool = null;

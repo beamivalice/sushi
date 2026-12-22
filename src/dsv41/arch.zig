@@ -1,6 +1,6 @@
 //! DeepSeek-V4.1-Flash (`deepseek_v41`) as the registry sees it: its one public face.
 const std = @import("std");
-const mlx = @import("../mlx.zig");
+const mlx = @import("../tensor.zig");
 const trunk = @import("../trunk.zig");
 const arch_host = @import("../arch/host.zig");
 const dsv41_state = @import("dsv41_state.zig");

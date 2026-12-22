@@ -5,7 +5,7 @@
 //! Monolithic (`-Dunits=false`) and test builds wire `dsv41_exports.zig` directly via
 //! `src/bento/root.zig`.
 const std = @import("std");
-const host = @import("mlx_host");
+const host = @import("tensor_host");
 const sink_mod = @import("../core/sink.zig");
 const dt = @import("dsv41_types.zig");
 const sigs = @import("dsv41_sigs.zig");

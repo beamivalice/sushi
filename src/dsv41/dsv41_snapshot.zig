@@ -3,8 +3,8 @@
 //! Tier-3 orchestrator of the `src/dsv41/` model split: imports `dsv41_model.zig` and lower leaves;
 //! never imported by `dsv41_weights`, `dsv41_mla`, `dsv41_moe`, or `dsv41_model`.
 const std = @import("std");
-const mlx = @import("../mlx.zig");
-const mlx_pages = @import("../mlx_pages.zig");
+const mlx = @import("../tensor.zig");
+const mlx_pages = @import("../tensor_pages.zig");
 const sc_mod = @import("dsv41_scope.zig");
 const store_mod = @import("dsv41_store.zig");
 const moe_mod = @import("dsv41_moe.zig");

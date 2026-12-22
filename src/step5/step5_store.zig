@@ -9,8 +9,8 @@
 //!   updated in-place with zero per-forward allocations).
 const std = @import("std");
 const api = @import("../tensor/api.zig");
-const mlx_pages = @import("../mlx_pages.zig");
-const Ops = @import("../mlx_ops.zig").Ops;
+const mlx_pages = @import("../tensor_pages.zig");
+const Ops = @import("../tensor_ops.zig").Ops;
 const row_store = @import("../row_store.zig");
 const kv_quant = @import("../kv_quant.zig");
 const pool_class = @import("../tensor/pool_class.zig");

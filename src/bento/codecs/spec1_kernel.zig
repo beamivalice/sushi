@@ -2258,7 +2258,7 @@ test "spec1_kernel: K=7,8 2-stage pull is bit-exact with 1-stage pull on GPU for
     };
 
     const wrapKernel = struct {
-        fn compile(alloc: std.mem.Allocator, c: *metal_ctx.Ctx, key: []const u8, hdr: [:0]const u8, body: [:0]const u8) !@import("mlx_host").metal.Pipeline {
+        fn compile(alloc: std.mem.Allocator, c: *metal_ctx.Ctx, key: []const u8, hdr: [:0]const u8, body: [:0]const u8) !@import("tensor_host").metal.Pipeline {
             const full_src = try std.fmt.allocPrintSentinel(alloc,
                 \\#include <metal_stdlib>
                 \\using namespace metal;
@@ -2292,7 +2292,7 @@ test "spec1_kernel: K=7,8 2-stage pull is bit-exact with 1-stage pull on GPU for
 
     // Build all 8 table sets and compile all 32 Metal pipelines in parallel across worker threads.
     const pull_rates = [_]u32{ 104, 112, 120, 128 };
-    const Pipeline = @import("mlx_host").metal.Pipeline;
+    const Pipeline = @import("tensor_host").metal.Pipeline;
     const Prepared = struct {
         tabs: ?PullTables = null,
         pipe1: Pipeline = undefined,

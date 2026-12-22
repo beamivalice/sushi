@@ -1,9 +1,9 @@
-//! Minimal scoped `mlx_host` root for `bento_tune.o` (`src/bento/tune_unit.zig`).
+//! Minimal scoped `tensor_host` root for `bento_tune.o` (`src/bento/tune_unit.zig`).
 //!
 //! Covers only what `src/bento/tune/*` reads at runtime: core host leaves + `dsv41_config`
 //! and `dsv41_engram` (`tune_dsv41.zig`). Imports ZERO `qwen4/*`, ZERO `step5/*`,
 //! ZERO `mistral5/*`, ZERO `kld`, ZERO `imatrix`, ZERO `trunk`, and ZERO `tokenizer`.
-pub const mlx = @import("mlx.zig");
+pub const tensor = @import("tensor.zig");
 pub const metal = @import("metal.zig");
 pub const timeline = @import("timeline_trace.zig");
 pub const log = @import("log.zig");

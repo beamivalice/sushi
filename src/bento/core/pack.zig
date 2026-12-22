@@ -1,7 +1,7 @@
 const std = @import("std");
 const source = @import("source.zig");
 const shard_mod = @import("shard.zig");
-const io_util = @import("mlx_host").io_util;
+const io_util = @import("tensor_host").io_util;
 const exl3 = @import("sushi_trellis");
 const expectError = @import("test_expect.zig").expectError;
 

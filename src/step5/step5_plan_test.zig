@@ -3,12 +3,12 @@
 //! and SSD prefetch ranking tests.
 const std = @import("std");
 const testing = std.testing;
-const mlx = @import("../mlx.zig");
+const mlx = @import("../tensor.zig");
 const api = @import("../tensor/api.zig");
 const test_support = @import("../test_support.zig");
 const model_mod = @import("../model.zig");
 const model_weights = @import("../model_weights.zig");
-const Ops = @import("../mlx_ops.zig").Ops;
+const Ops = @import("../tensor_ops.zig").Ops;
 const core = @import("../tensor/core.zig");
 const kv_quant = @import("../kv_quant.zig");
 const manifest = @import("../pipeline_manifest.zig");

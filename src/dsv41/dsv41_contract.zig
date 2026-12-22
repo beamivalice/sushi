@@ -1,7 +1,7 @@
 //! What the shared Sushi Cooler contract (`src/cooler_contract_test.zig`) asks of a DeepSeek load: its tiny fixtures
 //! and the reads only this arch can make.
 const std = @import("std");
-const mlx = @import("../mlx.zig");
+const mlx = @import("../tensor.zig");
 const model_mod = @import("../model.zig");
 const model_weights = @import("../model_weights.zig");
 const Trunk = @import("../trunk.zig").Trunk;

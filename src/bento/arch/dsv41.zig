@@ -6,8 +6,8 @@
 //! head to K6, the embedding to affine 4 or 8 bits. The DSpark stages are calibrated in process: their forward runs over
 //! the stored main rows (`dspark-in-LL`), and their experts round to PAIR1 K2, their trunk to the trunk's rate.
 const std = @import("std");
-const io_util = @import("mlx_host").io_util;
-const host = @import("mlx_host");
+const io_util = @import("tensor_host").io_util;
+const host = @import("tensor_host");
 const api = @import("sushi_trellis");
 const format = api.format;
 const codebook_tables = api.codebook_tables;

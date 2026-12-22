@@ -1,8 +1,8 @@
 // Test root for the `deepseek` (`dsv41`) domain (`test-deepseek`).
 // Run with: zig build test -Dtest-step=test-deepseek
 
-// src/exl3 and src/bento/dsv41_loop_fold.zig reach these through `mlx_host`.
-pub const mlx = @import("mlx.zig");
+// src/exl3 and src/bento/dsv41_loop_fold.zig reach these through `tensor_host`.
+pub const tensor = @import("tensor.zig");
 pub const metal = @import("metal.zig");
 pub const timeline = @import("timeline_trace.zig");
 pub const log = @import("log.zig");

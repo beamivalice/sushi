@@ -1,7 +1,7 @@
 //! Callee-side C-ABI exports (`sushi_bento_step5_*`) compiled inside `bento_step5.o`
 //! (`src/bento/arch_step5_unit.zig`) under `-Dunits=true`, and called directly when `-Dunits=false`/tests.
 const std = @import("std");
-const host = @import("mlx_host");
+const host = @import("tensor_host");
 const sink_mod = @import("../core/sink.zig");
 const st = @import("step5_types.zig");
 const sigs = @import("step5_sigs.zig");

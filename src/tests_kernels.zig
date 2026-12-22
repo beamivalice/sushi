@@ -1,8 +1,8 @@
 // Test root for the `kernels` domain (`test-kernels`).
 // Run with: zig build test -Dtest-step=test-kernels
 
-// src/exl3 reaches these through `mlx_host`.
-pub const mlx = @import("mlx.zig");
+// src/exl3 reaches these through `tensor_host`.
+pub const tensor = @import("tensor.zig");
 pub const log = @import("log.zig");
 pub const io_util = @import("io_util.zig");
 pub const engine_backend = @import("engine_backend.zig");
@@ -34,9 +34,9 @@ test {
     _ = @import("linear.zig");
     _ = @import("metal.zig");
     _ = @import("metal_def.zig");
-    _ = @import("mlx.zig");
-    _ = @import("mlx_pages.zig");
-    _ = @import("mlx_util.zig");
+    _ = @import("tensor.zig");
+    _ = @import("tensor_pages.zig");
+    _ = @import("tensor_util.zig");
     _ = @import("moe_gqmv.zig");
     _ = @import("moe_router.zig");
     _ = @import("moe_stream_compute.zig");

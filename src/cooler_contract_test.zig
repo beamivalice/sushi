@@ -7,7 +7,7 @@
 //! it. Loads, requests and unloads take the turns and hooks serve takes.
 const std = @import("std");
 const testing = std.testing;
-const mlx = @import("mlx.zig");
+const mlx = @import("tensor.zig");
 const model_mod = @import("model.zig");
 const model_parse = @import("model_parse.zig");
 const model_weights = @import("model_weights.zig");

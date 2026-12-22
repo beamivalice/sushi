@@ -4,7 +4,7 @@
 //! a thread-safe runtime MSL pipeline cache (`MTLMathModeSafe`), a reusable unified-memory
 //! `MTLBuffer` pool + peak-byte tracking, and zero MLX dependencies.
 const std = @import("std");
-const host = @import("mlx_host");
+const host = @import("tensor_host");
 pub const metal = host.metal;
 const use_shared = @hasDecl(host, "shared_cell") and @hasDecl(host, "unit_split") and host.unit_split.units_enabled;
 

@@ -2,7 +2,7 @@
 //! head, the QSA scratch, the GDN constants and the persistent SSM group. It lives in `Trunk.arch_state.qwen4`
 //! (`arch/arch_state.zig`), loaded after the trunk's own weights and freed before them.
 const std = @import("std");
-const mlx = @import("../mlx.zig");
+const mlx = @import("../tensor.zig");
 const log = @import("../log.zig");
 const mrope_mod = @import("../mrope.zig");
 const layer_weights = @import("../layer_weights.zig");

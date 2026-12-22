@@ -4,7 +4,7 @@
 //! under `-Dunits=true` never watches `src/arch/registry.zig` or concrete `src/<arch>/` files.
 const main_mod = @import("main.zig");
 
-pub const mlx = main_mod.mlx;
+pub const tensor = main_mod.tensor;
 pub const io_util = main_mod.io_util;
 pub const log = main_mod.log;
 pub const unit_split = main_mod.unit_split;

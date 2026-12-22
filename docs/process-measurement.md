@@ -198,4 +198,4 @@ gitignored `docs/private/measurement-raw.md` only — never in a tracked doc.
 - **Zig toolchain (`0.17.1`):** `scripts/fetch-zig.sh` pins `ZIG_VERSION` and SHA-256 hashes (replaces stale
   `.zig-toolchain` links with its own copy). Update both together on a green full suite.
 - **Git worktrees:** Symlink `.zig-toolchain` from the main checkout so worktrees reuse the pinned Zig toolchain without dirtying git status.
-- **Runtime deps:** Image decoding uses `stb_image` and pure-Zig WebP (`src/webp/`); `sushi` links Apple system libraries only (`tests/test_serving_deps.sh`). NAX requires macOS 26.2 (`tests/test_mlx_staged_nax.sh`).
+- **Runtime deps:** Image decoding uses `stb_image` and pure-Zig WebP (`src/webp/`); `sushi` links Apple system libraries only (`tests/test_serving_deps.sh`). NAX requires macOS 26.2 (`tests/test_tensor_staged_nax.sh`).

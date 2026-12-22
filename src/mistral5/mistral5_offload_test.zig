@@ -786,7 +786,7 @@ test "mistral5 offload: MTP drafter logits, draft IDs, and confidence match resi
     const a = testing.allocator;
     const schema = @import("mistral5_weights.zig");
     const mtp_mod = @import("mistral5_mtp.zig");
-    const Ops = @import("../mlx_ops.zig").Ops;
+    const Ops = @import("../tensor_ops.zig").Ops;
 
     const Reader = struct {
         o: Ops,

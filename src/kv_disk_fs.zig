@@ -5,7 +5,7 @@ const std = @import("std");
 const shared_cell = @import("shared_cell.zig");
 const io_util = @import("io_util.zig");
 const builtin = @import("builtin");
-const mlx = @import("mlx.zig");
+const mlx = @import("tensor.zig");
 const log = @import("log.zig");
 const prefix_vfs = @import("prefix/store.zig");
 const vt = @import("prefix_vfs_tensors.zig");
@@ -271,17 +271,17 @@ pub const Fs = struct {
 
     /// Loads a safetensors file directly into Cooler Metal buffers (on Cooler stream) or MLX arrays.
     pub fn loadTensors(self: *const Fs, path: []const u8, s: mlx.mlx_stream) !safetensors.Loaded {
-        const r = self.rel(path) orelse return error.MlxError;
+        const r = self.rel(path) orelse return error.TensorError;
         return vt.loadTensors(self.vfs, r, s) catch |e| switch (e) {
             error.OutOfMemory => e,
-            else => error.MlxError,
+            else => error.TensorError,
         };
     }
 
     /// The tensors of the file at `path` (without its `\x00`) read into the bytes `into` names, no array made; its
     /// metadata, in `aa`. A missing, short or unparsable file fails as `loadTensors` fails on it.
     pub fn readTensorsInto(self: *const Fs, path: []const u8, aa: Allocator, into: vt.Sink) ![]const vt.MetaPair {
-        return vt.readInto(self.vfs, self.rel(path) orelse return error.MlxError, aa, into);
+        return vt.readInto(self.vfs, self.rel(path) orelse return error.TensorError, aa, into);
     }
 
     /// A planned read of several of the tier's tensor files (`addTensors`), stepped by its caller.
@@ -291,7 +291,7 @@ pub const Fs = struct {
 
     /// `readTensorsInto` planned on `r` and read by its steps: here only the file's header is read.
     pub fn addTensors(self: *const Fs, r: *vt.Reader, path: []const u8, aa: Allocator, into: vt.Sink) ![]const vt.MetaPair {
-        return r.add(self.rel(path) orelse return error.MlxError, aa, into);
+        return r.add(self.rel(path) orelse return error.TensorError, aa, into);
     }
 
     /// Writes a tensor file in place on the calling thread. Returns its size. `maps` is empty or parallel to `tensors`.

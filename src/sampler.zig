@@ -1,6 +1,6 @@
 const std = @import("std");
 const sched_policy = @import("sched_policy.zig");
-const mlx = @import("mlx.zig");
+const mlx = @import("tensor.zig");
 const trunk = @import("trunk.zig");
 const tokenizer_mod = @import("text/tokenizer.zig");
 const script_ban = @import("text/script_ban.zig");
@@ -1077,7 +1077,7 @@ pub fn sampleRows(out: []i32, row_logits: []const mlx.mlx_array, params: []Sampl
         try mlx.check(mlx.mlx_array_item_int32(&out[0], lazy));
         return;
     }
-    const data = mlx.mlx_array_data_uint32(lazy) orelse return error.MlxError;
+    const data = mlx.mlx_array_data_uint32(lazy) orelse return error.TensorError;
     for (out, data[0..n]) |*dst, v| dst.* = @intCast(v);
 }
 

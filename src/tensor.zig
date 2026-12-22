@@ -3,18 +3,29 @@
 
 const std = @import("std");
 const builtin = @import("builtin");
-const log = @import("log.zig");
+const log_mod = @import("log.zig");
 const metal = @import("metal.zig");
 const io_util = @import("io_util.zig");
 const metal_minify = @import("metal_minify.zig");
 const expectError = @import("test_expect.zig").expectError;
 const shared_cell = @import("shared_cell.zig");
 const err_name = @import("err_name.zig");
-const split = @import("unit_split.zig");
+const unit_split = @import("unit_split.zig");
 const cooler_call = @import("cooler_call.zig");
 const types = @import("tensor/types.zig");
 
 // ── Opaque handle types (shared zero-import leaf `src/tensor/types.zig`) ──
+pub const Array = types.Array;
+pub const Stream = types.Stream;
+pub const ArrayVec = types.ArrayVec;
+pub const StringVec = types.StringVec;
+pub const MetalKernel = types.MetalKernel;
+pub const MetalKernelConfig = types.MetalKernelConfig;
+pub const Dtype = types.Dtype;
+pub const OptionalInt = types.OptionalInt;
+pub const OptionalFloat = types.OptionalFloat;
+pub const OptionalDtype = types.OptionalDtype;
+// Temporary compatibility aliases until facade retirement (PR R1).
 pub const mlx_array = types.Array;
 pub const mlx_stream = types.Stream;
 pub const mlx_vector_array = types.ArrayVec;
@@ -26,116 +37,121 @@ pub const engine = @import("tensor/route.zig");
 /// (`src/cooler_unit.zig`). Kept explicit instead of scanning `mlx_*` prefixes so renames
 /// can never silently drop a `sushi_cooler_r_*` C-ABI symbol.
 pub const routed_ops = [_][:0]const u8{
-    "_mlx_array_is_available",
-    "mlx_array_free",
-    "mlx_array_strides",
-    "mlx_array_itemsize",
-    "mlx_array_data_bool",
-    "mlx_array_data_float32",
-    "mlx_array_data_float16",
-    "mlx_array_data_bfloat16",
-    "mlx_array_data_int32",
-    "mlx_array_data_uint16",
-    "mlx_array_data_uint32",
-    "mlx_array_data_uint8",
-    "mlx_vector_array_free",
-    "mlx_vector_array_size",
-    "mlx_vector_array_get",
-    "mlx_add",
-    "mlx_subtract",
-    "mlx_multiply",
-    "mlx_divide",
-    "mlx_floor_divide",
-    "mlx_negative",
-    "mlx_maximum",
-    "mlx_floor",
-    "mlx_round",
-    "mlx_sign",
-    "mlx_minimum",
-    "mlx_matmul",
-    "mlx_square",
-    "mlx_sqrt",
-    "mlx_rsqrt",
-    "mlx_exp",
-    "mlx_log",
-    "mlx_abs",
-    "mlx_tanh",
-    "mlx_cos",
-    "mlx_sin",
-    "mlx_erf",
-    "mlx_reshape",
-    "mlx_transpose",
-    "mlx_transpose_axes",
-    "mlx_expand_dims",
-    "mlx_squeeze",
-    "mlx_broadcast_to",
-    "mlx_take",
-    "mlx_take_axis",
-    "mlx_concatenate_axis",
-    "mlx_pad",
-    "mlx_softmax_axis",
-    "mlx_argmax_axis",
-    "mlx_copy",
-    "mlx_view",
-    "mlx_sort_axis",
-    "mlx_argsort_axis",
-    "mlx_topk_axis",
-    "mlx_cumsum",
-    "mlx_mean_axis",
-    "mlx_astype",
-    "mlx_equal",
-    "mlx_array_equal",
-    "mlx_remainder",
-    "mlx_where",
-    "mlx_arange",
-    "mlx_full",
-    "mlx_zeros",
-    "mlx_ones",
-    "mlx_slice",
-    "mlx_slice_update",
-    "mlx_power",
-    "mlx_less",
-    "mlx_greater",
-    "mlx_greater_equal",
-    "mlx_less_equal",
-    "mlx_quantized_matmul",
-    "mlx_gather_qmm",
-    "mlx_gather_mm",
-    "mlx_dequantize",
-    "mlx_quantize",
-    "mlx_sigmoid",
-    "mlx_sum_axis",
-    "mlx_max_axis",
-    "mlx_sum",
-    "mlx_conv1d",
-    "mlx_random_normal",
-    "mlx_argpartition_axis",
-    "mlx_take_along_axis",
-    "mlx_put_along_axis",
-    "mlx_logical_and",
-    "mlx_logical_or",
-    "mlx_repeat_axis",
-    "mlx_tile",
-    "mlx_log1p",
-    "mlx_logaddexp",
-    "mlx_stack_axis",
-    "mlx_split",
-    "mlx_fast_rms_norm",
-    "mlx_fast_layer_norm",
-    "mlx_fast_rope",
-    "mlx_fast_rope_dynamic",
-    "mlx_fast_scaled_dot_product_attention",
-    "mlx_any_axes",
-    "mlx_random_categorical",
-    "mlx_random_uniform",
-    "mlx_random_bits",
-    "mlx_random_randint",
-    "mlx_logsumexp_axis",
-    "mlx_all",
-    "mlx_isfinite",
-    "mlx_contiguous",
-    "mlx_max",
+    "array_is_available",
+    "array_free",
+    "array_strides",
+    "array_itemsize",
+    "array_data_bool",
+    "array_data_float32",
+    "array_data_float16",
+    "array_data_bfloat16",
+    "array_data_int32",
+    "array_data_uint16",
+    "array_data_uint32",
+    "array_data_uint8",
+    "vector_array_free",
+    "vector_array_size",
+    "vector_array_get",
+    "add",
+    "subtract",
+    "multiply",
+    "divide",
+    "floor_divide",
+    "negative",
+    "maximum",
+    "floor",
+    "round",
+    "sign",
+    "minimum",
+    "matmul",
+    "square",
+    "sqrt",
+    "rsqrt",
+    "exp",
+    "log",
+    "abs",
+    "tanh",
+    "cos",
+    "sin",
+    "erf",
+    "reshape",
+    "transpose",
+    "transpose_axes",
+    "expand_dims",
+    "squeeze",
+    "broadcast_to",
+    "take",
+    "take_axis",
+    "concatenate_axis",
+    "pad",
+    "softmax_axis",
+    "argmax_axis",
+    "copy",
+    "view",
+    "sort_axis",
+    "argsort_axis",
+    "topk_axis",
+    "cumsum",
+    "mean_axis",
+    "astype",
+    "equal",
+    "array_equal",
+    "remainder",
+    "where",
+    "arange",
+    "full",
+    "zeros",
+    "ones",
+    "slice",
+    "slice_update",
+    "power",
+    "less",
+    "greater",
+    "greater_equal",
+    "less_equal",
+    "quantized_matmul",
+    "gather_qmm",
+    "gather_mm",
+    "dequantize",
+    "quantize",
+    "sigmoid",
+    "sum_axis",
+    "max_axis",
+    "sum",
+    "conv1d",
+    "random_normal",
+    "argpartition_axis",
+    "take_along_axis",
+    "put_along_axis",
+    "logical_and",
+    "logical_or",
+    "repeat_axis",
+    "tile",
+    "log1p",
+    "logaddexp",
+    "stack_axis",
+    "split",
+    "fast_rms_norm",
+    "fast_layer_norm",
+    "fast_rope",
+    "fast_rope_dynamic",
+    "fast_scaled_dot_product_attention",
+    "any_axes",
+    "random_categorical",
+    "random_uniform",
+    "random_bits",
+    "random_randint",
+    "logsumexp_axis",
+    "all",
+    "isfinite",
+    "contiguous",
+    "max",
 };
+
+fn engineDeclName(comptime name: [:0]const u8) [:0]const u8 {
+    if (comptime std.mem.eql(u8, name, "array_is_available")) return "_mlx_array_is_available";
+    return "mlx_" ++ name;
+}
 
 fn isListedRoutedOp(comptime name: []const u8) bool {
     @setEvalBranchQuota(10_000);
@@ -145,16 +161,23 @@ fn isListedRoutedOp(comptime name: []const u8) bool {
     return false;
 }
 
+fn checkEngineDecl(comptime eng_name: [:0]const u8) void {
+    if (!@hasDecl(engine, eng_name)) {
+        @compileError("routed_ops: engine missing '" ++ eng_name ++ "'");
+    }
+}
+
 /// `name` routed directly to Sushi Cooler (`src/tensor/route.zig`).
 /// Under `-Dunits=true`: `cooler.o` exports `sushi_cooler_r_<name>`; all other units call it via `@extern`.
-fn routed(comptime name: [:0]const u8, comptime F: type) Spread(F, Routed(name, F).go).Fn {
+fn routed(comptime name: [:0]const u8, comptime F: type) Spread(F, Routed(name, engineDeclName(name), F).go).Fn {
     if (comptime !isListedRoutedOp(name)) {
         @compileError("routed: '" ++ name ++ "' is not listed in routed_ops");
     }
-    if (comptime split.export_cooler) {
-        @export(&Routed(name, F).exportRun, .{ .name = "sushi_cooler_r_" ++ name, .visibility = .hidden });
+    const R = Routed(name, engineDeclName(name), F);
+    if (comptime unit_split.export_cooler) {
+        @export(&R.exportRun, .{ .name = "sushi_cooler_r_" ++ name, .visibility = .hidden });
     }
-    return Spread(F, Routed(name, F).go).pick();
+    return Spread(F, R.go).pick();
 }
 
 /// Comptime check that `routed_ops` has zero duplicates and every entry is a real declaration
@@ -171,9 +194,7 @@ fn validateRoutedOps() void {
             if (!@hasDecl(@This(), op_name)) {
                 @compileError("routed_ops: unknown declaration '" ++ op_name ++ "'");
             }
-            if (!@hasDecl(engine, op_name)) {
-                @compileError("routed_ops: engine missing '" ++ op_name ++ "'");
-            }
+            checkEngineDecl(engineDeclName(op_name));
         }
     }
 }
@@ -183,8 +204,8 @@ pub fn exportAllRouted() void {
     comptime {
         validateRoutedOps();
         for (routed_ops) |op_name| {
-            if (std.mem.eql(u8, op_name, "mlx_array_free")) {
-                _ = mlx_array_free_routed;
+            if (std.mem.eql(u8, op_name, "array_free")) {
+                _ = array_free_routed;
             } else {
                 _ = @field(@This(), op_name);
             }
@@ -192,7 +213,7 @@ pub fn exportAllRouted() void {
     }
 }
 
-/// Comptime check that every `routed(...)` declaration in `mlx.zig` is listed in `routed_ops`,
+/// Comptime check that every `routed(...)` declaration in `tensor.zig` is listed in `routed_ops`,
 /// `routed_ops` has zero duplicates or missing entries, and all shared C-ABI types match `tensor/types.zig`.
 pub fn verifyRoutedOps() void {
     comptime {
@@ -200,7 +221,7 @@ pub fn verifyRoutedOps() void {
         for (std.meta.declarations(@This())) |decl_name| {
             _ = &@field(@This(), decl_name);
         }
-        _ = &mlx_array_free_routed;
+        _ = &array_free_routed;
         validateRoutedOps();
 
         if (mlx_array != types.Array) @compileError("mlx_array != types.Array");
@@ -220,7 +241,7 @@ pub fn verifyRoutedOps() void {
 /// A call `fault` may take: one that reports failure by its `c_int` and carries a stream, so it makes a result. A call
 /// on the stream handle itself makes none: a fault there would skip a free and take the fault the next op is owed.
 fn faultable(comptime name: []const u8, comptime F: type) bool {
-    if (std.mem.startsWith(u8, name, "mlx_stream_")) return false;
+    if (std.mem.startsWith(u8, name, "stream_") or std.mem.startsWith(u8, name, "mlx_stream_")) return false;
     const info = @typeInfo(F).@"fn";
     if (info.return_type.? != c_int) return false;
     for (info.param_types) |T| if (T == mlx_stream) return true;
@@ -263,7 +284,7 @@ fn emptyHandle(comptime T: type) fn () T {
     }.f;
 }
 
-fn Routed(comptime name: [:0]const u8, comptime F: type) type {
+fn Routed(comptime name: [:0]const u8, comptime eng_name: [:0]const u8, comptime F: type) type {
     const info = @typeInfo(F).@"fn";
     const R = info.return_type.?;
     return struct {
@@ -282,7 +303,7 @@ fn Routed(comptime name: [:0]const u8, comptime F: type) type {
         }
 
         inline fn go(args: Args) R {
-            if (comptime split.call_cooler_extern) {
+            if (comptime unit_split.call_cooler_extern) {
                 const entry = @extern(*const fn (*const anyopaque, *anyopaque) callconv(.c) void, .{ .name = sym });
                 var dummy_a: u8 = 0;
                 const a_ptr: *const anyopaque = if (comptime @sizeOf(Args) == 0)
@@ -303,14 +324,14 @@ fn Routed(comptime name: [:0]const u8, comptime F: type) type {
 
         inline fn goLocal(args: Args) R {
             if (comptime faultable(name, F)) if (faultAtEntry()) return 1;
-            if (comptime std.mem.eql(u8, name, "mlx_array_free")) {
+            if (comptime std.mem.eql(u8, name, "array_free")) {
                 if (engine.isOurs(args[0])) return engine.mlx_array_free(args[0]);
                 return 0;
             }
             switch (engine.side(args)) {
                 .engine => {
-                    if (@hasDecl(engine, name)) return @call(.auto, @field(engine, name), args);
-                    @compileError("routed: the engine has no " ++ name);
+                    if (@hasDecl(engine, eng_name)) return @call(.auto, @field(engine, eng_name), args);
+                    @compileError("routed: the engine has no " ++ eng_name);
                 },
                 .leak => return if (R == c_int) blk: {
                     engine.traceRefusal();
@@ -436,30 +457,31 @@ pub fn streamIsGpu(s: mlx_stream) bool {
     return engine.isStream(s);
 }
 pub fn mlx_synchronize(s: mlx_stream) c_int {
-    if (comptime split.call_cooler_extern) return cooler_call.call("mlx_synchronize", .{s});
+    if (comptime unit_split.call_cooler_extern) return cooler_call.call("tensor_synchronize", .{s});
     if (engine.isStream(s)) return engine.mlx_synchronize(s);
     return 0;
 }
 
 // Metal
-pub const _mlx_array_is_available = routed("_mlx_array_is_available", fn (res: *bool, arr: mlx_array) callconv(.c) c_int);
+pub const array_is_available = routed("array_is_available", fn (res: *bool, arr: mlx_array) callconv(.c) c_int);
+pub const _mlx_array_is_available = array_is_available;
 
 // Array creation
 pub const mlx_array_new = emptyHandle(mlx_array);
 pub fn mlx_array_new_int(val: c_int) mlx_array {
-    if (comptime split.call_cooler_extern) return cooler_call.call("mlx_array_new_int", .{val});
+    if (comptime unit_split.call_cooler_extern) return cooler_call.call("tensor_array_new_int", .{val});
     return engine.mlx_array_new_int(val);
 }
 pub fn mlx_array_new_float(val: f32) mlx_array {
-    if (comptime split.call_cooler_extern) return cooler_call.call("mlx_array_new_float", .{val});
+    if (comptime unit_split.call_cooler_extern) return cooler_call.call("tensor_array_new_float", .{val});
     return engine.mlx_array_new_float(val);
 }
 pub fn mlx_array_new_bool(val: bool) mlx_array {
-    if (comptime split.call_cooler_extern) return cooler_call.call("mlx_array_new_bool", .{val});
+    if (comptime unit_split.call_cooler_extern) return cooler_call.call("tensor_array_new_bool", .{val});
     return engine.mlx_array_new_bool(val);
 }
 pub fn mlx_array_new_data(data: ?*const anyopaque, shape: [*]const c_int, dim: c_int, dtype: mlx_dtype) mlx_array {
-    if (comptime split.call_cooler_extern) return cooler_call.call("mlx_array_new_data", .{ data, shape, dim, dtype });
+    if (comptime unit_split.call_cooler_extern) return cooler_call.call("tensor_array_new_data", .{ data, shape, dim, dtype });
     return engine.mlx_array_new_data(data, shape, dim, dtype);
 }
 /// An engine maker may fail when its pool refuses a buffer and hands back an empty handle.
@@ -481,14 +503,15 @@ pub fn newFloat(val: f32) HostArrayRefused!mlx_array {
 pub fn newBool(val: bool) HostArrayRefused!mlx_array {
     return made(mlx_array_new_bool(val));
 }
-const mlx_array_free_routed = routed("mlx_array_free", fn (arr: mlx_array) callconv(.c) c_int);
+const array_free_routed = routed("array_free", fn (arr: mlx_array) callconv(.c) c_int);
 
 /// An empty handle holds nothing.
-pub fn mlx_array_free(arr: mlx_array) c_int {
-    return if (arr.ctx == null) 0 else mlx_array_free_routed(arr);
+pub fn array_free(arr: mlx_array) c_int {
+    return if (arr.ctx == null) 0 else array_free_routed(arr);
 }
+pub const mlx_array_free = array_free;
 pub fn mlx_array_set(arr: *mlx_array, src: mlx_array) c_int {
-    if (comptime split.call_cooler_extern) return cooler_call.call("mlx_array_set", .{ arr, src });
+    if (comptime unit_split.call_cooler_extern) return cooler_call.call("tensor_array_set", .{ arr, src });
     if (engine.isOurs(src) or engine.isOurs(arr.*)) return engine.mlx_array_set(arr, src);
     return if (src.ctx == null) 0 else engine.refuse("mlx_array_set", "mlx disabled in this build");
 }
@@ -517,9 +540,10 @@ pub inline fn mlx_array_dtype(arr: mlx_array) mlx_dtype {
     if (engine.isOurs(arr)) return engine.dtypeOf(arr);
     return mlxDisabled("mlx_array_dtype", mlx_dtype);
 }
-pub const mlx_array_strides = routed("mlx_array_strides", fn (arr: mlx_array) callconv(.c) [*]const usize);
+pub const array_strides = routed("array_strides", fn (arr: mlx_array) callconv(.c) [*]const usize);
+pub const mlx_array_strides = array_strides;
 pub fn mlx_array_eval(arr: mlx_array) c_int {
-    if (comptime split.call_cooler_extern) return cooler_call.call("mlx_array_eval", .{arr});
+    if (comptime unit_split.call_cooler_extern) return cooler_call.call("tensor_array_eval", .{arr});
     if (faultAtEntry()) return 1;
     if (arr.ctx == null) {
         latchError("[mlx] eval: an empty handle, the result of an op that failed");
@@ -528,29 +552,38 @@ pub fn mlx_array_eval(arr: mlx_array) c_int {
     if (engine.isOurs(arr)) return engine.mlx_array_eval(arr);
     return engine.refuse("mlx_array_eval", "mlx disabled in this build");
 }
-pub const mlx_array_itemsize = routed("mlx_array_itemsize", fn (arr: mlx_array) callconv(.c) usize);
+pub const array_itemsize = routed("array_itemsize", fn (arr: mlx_array) callconv(.c) usize);
+pub const mlx_array_itemsize = array_itemsize;
 
 // Scalar access
 pub fn mlx_array_item_float32(res: *f32, arr: mlx_array) c_int {
-    if (comptime split.call_cooler_extern) return cooler_call.call("mlx_array_item_float32", .{ res, arr });
+    if (comptime unit_split.call_cooler_extern) return cooler_call.call("tensor_array_item_float32", .{ res, arr });
     if (engine.isOurs(arr)) return engine.item(f32, res, arr);
     return engine.refuse("mlx_array_item_float32", "mlx disabled in this build");
 }
 pub fn mlx_array_item_int32(res: *i32, arr: mlx_array) c_int {
-    if (comptime split.call_cooler_extern) return cooler_call.call("mlx_array_item_int32", .{ res, arr });
+    if (comptime unit_split.call_cooler_extern) return cooler_call.call("tensor_array_item_int32", .{ res, arr });
     if (engine.isOurs(arr)) return engine.item(i32, res, arr);
     return engine.refuse("mlx_array_item_int32", "mlx disabled in this build");
 }
 
 // Data access
-pub const mlx_array_data_bool = routed("mlx_array_data_bool", fn (arr: mlx_array) callconv(.c) ?[*]const bool);
-pub const mlx_array_data_float32 = routed("mlx_array_data_float32", fn (arr: mlx_array) callconv(.c) ?[*]const f32);
-pub const mlx_array_data_float16 = routed("mlx_array_data_float16", fn (arr: mlx_array) callconv(.c) ?[*]const f16);
-pub const mlx_array_data_bfloat16 = routed("mlx_array_data_bfloat16", fn (arr: mlx_array) callconv(.c) ?[*]const u16);
-pub const mlx_array_data_int32 = routed("mlx_array_data_int32", fn (arr: mlx_array) callconv(.c) ?[*]const i32);
-pub const mlx_array_data_uint16 = routed("mlx_array_data_uint16", fn (arr: mlx_array) callconv(.c) ?[*]const u16);
-pub const mlx_array_data_uint32 = routed("mlx_array_data_uint32", fn (arr: mlx_array) callconv(.c) ?[*]const u32);
-pub const mlx_array_data_uint8 = routed("mlx_array_data_uint8", fn (arr: mlx_array) callconv(.c) ?[*]const u8);
+pub const array_data_bool = routed("array_data_bool", fn (arr: mlx_array) callconv(.c) ?[*]const bool);
+pub const mlx_array_data_bool = array_data_bool;
+pub const array_data_float32 = routed("array_data_float32", fn (arr: mlx_array) callconv(.c) ?[*]const f32);
+pub const mlx_array_data_float32 = array_data_float32;
+pub const array_data_float16 = routed("array_data_float16", fn (arr: mlx_array) callconv(.c) ?[*]const f16);
+pub const mlx_array_data_float16 = array_data_float16;
+pub const array_data_bfloat16 = routed("array_data_bfloat16", fn (arr: mlx_array) callconv(.c) ?[*]const u16);
+pub const mlx_array_data_bfloat16 = array_data_bfloat16;
+pub const array_data_int32 = routed("array_data_int32", fn (arr: mlx_array) callconv(.c) ?[*]const i32);
+pub const mlx_array_data_int32 = array_data_int32;
+pub const array_data_uint16 = routed("array_data_uint16", fn (arr: mlx_array) callconv(.c) ?[*]const u16);
+pub const mlx_array_data_uint16 = array_data_uint16;
+pub const array_data_uint32 = routed("array_data_uint32", fn (arr: mlx_array) callconv(.c) ?[*]const u32);
+pub const mlx_array_data_uint32 = array_data_uint32;
+pub const array_data_uint8 = routed("array_data_uint8", fn (arr: mlx_array) callconv(.c) ?[*]const u8);
+pub const mlx_array_data_uint8 = array_data_uint8;
 
 /// `arr`'s evaluated elements for a readback that steers no shape (docs/bill_redesign.md#recorder): in a dry recording
 /// on the engine, made-up ones, each word below `below` when given (`engine.hostResult`); elsewhere its bytes.
@@ -561,151 +594,238 @@ pub fn hostResult(comptime T: type, arr: mlx_array, below: ?u32) ![]const T {
 
 // Vector array
 pub fn mlx_vector_array_new() mlx_vector_array {
-    if (comptime split.call_cooler_extern) return cooler_call.call("mlx_vector_array_new", .{});
+    if (comptime unit_split.call_cooler_extern) return cooler_call.call("tensor_vector_array_new", .{});
     return engine.mlx_vector_array_new();
 }
 pub fn mlx_vector_array_new_data(data: [*]const mlx_array, size: usize) mlx_vector_array {
-    if (comptime split.call_cooler_extern) return cooler_call.call("mlx_vector_array_new_data", .{ data, size });
+    if (comptime unit_split.call_cooler_extern) return cooler_call.call("tensor_vector_array_new_data", .{ data, size });
     return engine.mlx_vector_array_new_data(data, size);
 }
-pub const mlx_vector_array_free = routed("mlx_vector_array_free", fn (vec: mlx_vector_array) callconv(.c) c_int);
-pub const mlx_vector_array_size = routed("mlx_vector_array_size", fn (vec: mlx_vector_array) callconv(.c) usize);
-pub const mlx_vector_array_get = routed("mlx_vector_array_get", fn (res: *mlx_array, vec: mlx_vector_array, idx: usize) callconv(.c) c_int);
+pub const vector_array_free = routed("vector_array_free", fn (vec: mlx_vector_array) callconv(.c) c_int);
+pub const mlx_vector_array_free = vector_array_free;
+pub const vector_array_size = routed("vector_array_size", fn (vec: mlx_vector_array) callconv(.c) usize);
+pub const mlx_vector_array_size = vector_array_size;
+pub const vector_array_get = routed("vector_array_get", fn (res: *mlx_array, vec: mlx_vector_array, idx: usize) callconv(.c) c_int);
+pub const mlx_vector_array_get = vector_array_get;
 pub fn mlx_vector_array_new_value(val: mlx_array) mlx_vector_array {
-    if (comptime split.call_cooler_extern) return cooler_call.call("mlx_vector_array_new_value", .{val});
+    if (comptime unit_split.call_cooler_extern) return cooler_call.call("tensor_vector_array_new_value", .{val});
     return engine.mlx_vector_array_new_value(val);
 }
 pub fn mlx_vector_array_append_value(vec: mlx_vector_array, val: mlx_array) c_int {
-    if (comptime split.call_cooler_extern) return cooler_call.call("mlx_vector_array_append_value", .{ vec, val });
+    if (comptime unit_split.call_cooler_extern) return cooler_call.call("tensor_vector_array_append_value", .{ vec, val });
     if (engine.isVec(vec)) return engine.mlx_vector_array_append_value(vec, val);
     return engine.refuse("mlx_vector_array_append_value", "mlx disabled in this build");
 }
 
 // ── Ops ──
-pub const mlx_add = routed("mlx_add", fn (res: *mlx_array, a: mlx_array, b: mlx_array, s: mlx_stream) callconv(.c) c_int);
-pub const mlx_subtract = routed("mlx_subtract", fn (res: *mlx_array, a: mlx_array, b: mlx_array, s: mlx_stream) callconv(.c) c_int);
-pub const mlx_multiply = routed("mlx_multiply", fn (res: *mlx_array, a: mlx_array, b: mlx_array, s: mlx_stream) callconv(.c) c_int);
-pub const mlx_divide = routed("mlx_divide", fn (res: *mlx_array, a: mlx_array, b: mlx_array, s: mlx_stream) callconv(.c) c_int);
-pub const mlx_floor_divide = routed("mlx_floor_divide", fn (res: *mlx_array, a: mlx_array, b: mlx_array, s: mlx_stream) callconv(.c) c_int);
-pub const mlx_negative = routed("mlx_negative", fn (res: *mlx_array, a: mlx_array, s: mlx_stream) callconv(.c) c_int);
-pub const mlx_maximum = routed("mlx_maximum", fn (res: *mlx_array, a: mlx_array, b: mlx_array, s: mlx_stream) callconv(.c) c_int);
-pub const mlx_floor = routed("mlx_floor", fn (res: *mlx_array, a: mlx_array, s: mlx_stream) callconv(.c) c_int);
-pub const mlx_round = routed("mlx_round", fn (res: *mlx_array, a: mlx_array, decimals: c_int, s: mlx_stream) callconv(.c) c_int);
-pub const mlx_sign = routed("mlx_sign", fn (res: *mlx_array, a: mlx_array, s: mlx_stream) callconv(.c) c_int);
-pub const mlx_minimum = routed("mlx_minimum", fn (res: *mlx_array, a: mlx_array, b: mlx_array, s: mlx_stream) callconv(.c) c_int);
-pub const mlx_matmul = routed("mlx_matmul", fn (res: *mlx_array, a: mlx_array, b: mlx_array, s: mlx_stream) callconv(.c) c_int);
-pub const mlx_square = routed("mlx_square", fn (res: *mlx_array, a: mlx_array, s: mlx_stream) callconv(.c) c_int);
-pub const mlx_sqrt = routed("mlx_sqrt", fn (res: *mlx_array, a: mlx_array, s: mlx_stream) callconv(.c) c_int);
-pub const mlx_rsqrt = routed("mlx_rsqrt", fn (res: *mlx_array, a: mlx_array, s: mlx_stream) callconv(.c) c_int);
-pub const mlx_exp = routed("mlx_exp", fn (res: *mlx_array, a: mlx_array, s: mlx_stream) callconv(.c) c_int);
-pub const mlx_log = routed("mlx_log", fn (res: *mlx_array, a: mlx_array, s: mlx_stream) callconv(.c) c_int);
-pub const mlx_abs = routed("mlx_abs", fn (res: *mlx_array, a: mlx_array, s: mlx_stream) callconv(.c) c_int);
-pub const mlx_tanh = routed("mlx_tanh", fn (res: *mlx_array, a: mlx_array, s: mlx_stream) callconv(.c) c_int);
-pub const mlx_cos = routed("mlx_cos", fn (res: *mlx_array, a: mlx_array, s: mlx_stream) callconv(.c) c_int);
-pub const mlx_sin = routed("mlx_sin", fn (res: *mlx_array, a: mlx_array, s: mlx_stream) callconv(.c) c_int);
-pub const mlx_erf = routed("mlx_erf", fn (res: *mlx_array, a: mlx_array, s: mlx_stream) callconv(.c) c_int);
+pub const add = routed("add", fn (res: *mlx_array, a: mlx_array, b: mlx_array, s: mlx_stream) callconv(.c) c_int);
+pub const mlx_add = add;
+pub const subtract = routed("subtract", fn (res: *mlx_array, a: mlx_array, b: mlx_array, s: mlx_stream) callconv(.c) c_int);
+pub const mlx_subtract = subtract;
+pub const multiply = routed("multiply", fn (res: *mlx_array, a: mlx_array, b: mlx_array, s: mlx_stream) callconv(.c) c_int);
+pub const mlx_multiply = multiply;
+pub const divide = routed("divide", fn (res: *mlx_array, a: mlx_array, b: mlx_array, s: mlx_stream) callconv(.c) c_int);
+pub const mlx_divide = divide;
+pub const floor_divide = routed("floor_divide", fn (res: *mlx_array, a: mlx_array, b: mlx_array, s: mlx_stream) callconv(.c) c_int);
+pub const mlx_floor_divide = floor_divide;
+pub const negative = routed("negative", fn (res: *mlx_array, a: mlx_array, s: mlx_stream) callconv(.c) c_int);
+pub const mlx_negative = negative;
+pub const maximum = routed("maximum", fn (res: *mlx_array, a: mlx_array, b: mlx_array, s: mlx_stream) callconv(.c) c_int);
+pub const mlx_maximum = maximum;
+pub const floor = routed("floor", fn (res: *mlx_array, a: mlx_array, s: mlx_stream) callconv(.c) c_int);
+pub const mlx_floor = floor;
+pub const round = routed("round", fn (res: *mlx_array, a: mlx_array, decimals: c_int, s: mlx_stream) callconv(.c) c_int);
+pub const mlx_round = round;
+pub const sign = routed("sign", fn (res: *mlx_array, a: mlx_array, s: mlx_stream) callconv(.c) c_int);
+pub const mlx_sign = sign;
+pub const minimum = routed("minimum", fn (res: *mlx_array, a: mlx_array, b: mlx_array, s: mlx_stream) callconv(.c) c_int);
+pub const mlx_minimum = minimum;
+pub const matmul = routed("matmul", fn (res: *mlx_array, a: mlx_array, b: mlx_array, s: mlx_stream) callconv(.c) c_int);
+pub const mlx_matmul = matmul;
+pub const square = routed("square", fn (res: *mlx_array, a: mlx_array, s: mlx_stream) callconv(.c) c_int);
+pub const mlx_square = square;
+pub const sqrt = routed("sqrt", fn (res: *mlx_array, a: mlx_array, s: mlx_stream) callconv(.c) c_int);
+pub const mlx_sqrt = sqrt;
+pub const rsqrt = routed("rsqrt", fn (res: *mlx_array, a: mlx_array, s: mlx_stream) callconv(.c) c_int);
+pub const mlx_rsqrt = rsqrt;
+pub const exp = routed("exp", fn (res: *mlx_array, a: mlx_array, s: mlx_stream) callconv(.c) c_int);
+pub const mlx_exp = exp;
+pub const log = routed("log", fn (res: *mlx_array, a: mlx_array, s: mlx_stream) callconv(.c) c_int);
+pub const mlx_log = log;
+pub const abs = routed("abs", fn (res: *mlx_array, a: mlx_array, s: mlx_stream) callconv(.c) c_int);
+pub const mlx_abs = abs;
+pub const tanh = routed("tanh", fn (res: *mlx_array, a: mlx_array, s: mlx_stream) callconv(.c) c_int);
+pub const mlx_tanh = tanh;
+pub const cos = routed("cos", fn (res: *mlx_array, a: mlx_array, s: mlx_stream) callconv(.c) c_int);
+pub const mlx_cos = cos;
+pub const sin = routed("sin", fn (res: *mlx_array, a: mlx_array, s: mlx_stream) callconv(.c) c_int);
+pub const mlx_sin = sin;
+pub const erf = routed("erf", fn (res: *mlx_array, a: mlx_array, s: mlx_stream) callconv(.c) c_int);
+pub const mlx_erf = erf;
 
-pub const mlx_reshape = routed("mlx_reshape", fn (res: *mlx_array, a: mlx_array, shape: [*]const c_int, shape_num: usize, s: mlx_stream) callconv(.c) c_int);
-pub const mlx_transpose = routed("mlx_transpose", fn (res: *mlx_array, a: mlx_array, s: mlx_stream) callconv(.c) c_int);
-pub const mlx_transpose_axes = routed("mlx_transpose_axes", fn (res: *mlx_array, a: mlx_array, axes: [*]const c_int, axes_num: usize, s: mlx_stream) callconv(.c) c_int);
-pub const mlx_expand_dims = routed("mlx_expand_dims", fn (res: *mlx_array, a: mlx_array, axis: c_int, s: mlx_stream) callconv(.c) c_int);
-pub const mlx_squeeze = routed("mlx_squeeze", fn (res: *mlx_array, a: mlx_array, s: mlx_stream) callconv(.c) c_int);
-pub const mlx_broadcast_to = routed("mlx_broadcast_to", fn (res: *mlx_array, a: mlx_array, shape: [*]const c_int, shape_num: usize, s: mlx_stream) callconv(.c) c_int);
+pub const reshape = routed("reshape", fn (res: *mlx_array, a: mlx_array, shape: [*]const c_int, shape_num: usize, s: mlx_stream) callconv(.c) c_int);
+pub const mlx_reshape = reshape;
+pub const transpose = routed("transpose", fn (res: *mlx_array, a: mlx_array, s: mlx_stream) callconv(.c) c_int);
+pub const mlx_transpose = transpose;
+pub const transpose_axes = routed("transpose_axes", fn (res: *mlx_array, a: mlx_array, axes: [*]const c_int, axes_num: usize, s: mlx_stream) callconv(.c) c_int);
+pub const mlx_transpose_axes = transpose_axes;
+pub const expand_dims = routed("expand_dims", fn (res: *mlx_array, a: mlx_array, axis: c_int, s: mlx_stream) callconv(.c) c_int);
+pub const mlx_expand_dims = expand_dims;
+pub const squeeze = routed("squeeze", fn (res: *mlx_array, a: mlx_array, s: mlx_stream) callconv(.c) c_int);
+pub const mlx_squeeze = squeeze;
+pub const broadcast_to = routed("broadcast_to", fn (res: *mlx_array, a: mlx_array, shape: [*]const c_int, shape_num: usize, s: mlx_stream) callconv(.c) c_int);
+pub const mlx_broadcast_to = broadcast_to;
 
-pub const mlx_take = routed("mlx_take", fn (res: *mlx_array, a: mlx_array, indices: mlx_array, s: mlx_stream) callconv(.c) c_int);
-pub const mlx_take_axis = routed("mlx_take_axis", fn (res: *mlx_array, a: mlx_array, indices: mlx_array, axis: c_int, s: mlx_stream) callconv(.c) c_int);
+pub const take = routed("take", fn (res: *mlx_array, a: mlx_array, indices: mlx_array, s: mlx_stream) callconv(.c) c_int);
+pub const mlx_take = take;
+pub const take_axis = routed("take_axis", fn (res: *mlx_array, a: mlx_array, indices: mlx_array, axis: c_int, s: mlx_stream) callconv(.c) c_int);
+pub const mlx_take_axis = take_axis;
 
-pub const mlx_concatenate_axis = routed("mlx_concatenate_axis", fn (res: *mlx_array, arrays: mlx_vector_array, axis: c_int, s: mlx_stream) callconv(.c) c_int);
-pub const mlx_pad = routed("mlx_pad", fn (res: *mlx_array, a: mlx_array, axes: [*]const c_int, axes_num: usize, low_pad: [*]const c_int, low_pad_num: usize, high_pad: [*]const c_int, high_pad_num: usize, pad_value: mlx_array, mode: [*:0]const u8, s: mlx_stream) callconv(.c) c_int);
+pub const concatenate_axis = routed("concatenate_axis", fn (res: *mlx_array, arrays: mlx_vector_array, axis: c_int, s: mlx_stream) callconv(.c) c_int);
+pub const mlx_concatenate_axis = concatenate_axis;
+pub const pad = routed("pad", fn (res: *mlx_array, a: mlx_array, axes: [*]const c_int, axes_num: usize, low_pad: [*]const c_int, low_pad_num: usize, high_pad: [*]const c_int, high_pad_num: usize, pad_value: mlx_array, mode: [*:0]const u8, s: mlx_stream) callconv(.c) c_int);
+pub const mlx_pad = pad;
 
-pub const mlx_softmax_axis = routed("mlx_softmax_axis", fn (res: *mlx_array, a: mlx_array, axis: c_int, precise: bool, s: mlx_stream) callconv(.c) c_int);
-pub const mlx_argmax_axis = routed("mlx_argmax_axis", fn (res: *mlx_array, a: mlx_array, axis: c_int, keepdims: bool, s: mlx_stream) callconv(.c) c_int);
+pub const softmax_axis = routed("softmax_axis", fn (res: *mlx_array, a: mlx_array, axis: c_int, precise: bool, s: mlx_stream) callconv(.c) c_int);
+pub const mlx_softmax_axis = softmax_axis;
+pub const argmax_axis = routed("argmax_axis", fn (res: *mlx_array, a: mlx_array, axis: c_int, keepdims: bool, s: mlx_stream) callconv(.c) c_int);
+pub const mlx_argmax_axis = argmax_axis;
 
-pub const mlx_copy = routed("mlx_copy", fn (res: *mlx_array, a: mlx_array, s: mlx_stream) callconv(.c) c_int);
-pub const mlx_view = routed("mlx_view", fn (res: *mlx_array, a: mlx_array, dtype: mlx_dtype, s: mlx_stream) callconv(.c) c_int);
-pub const mlx_sort_axis = routed("mlx_sort_axis", fn (res: *mlx_array, a: mlx_array, axis: c_int, s: mlx_stream) callconv(.c) c_int);
-pub const mlx_argsort_axis = routed("mlx_argsort_axis", fn (res: *mlx_array, a: mlx_array, axis: c_int, s: mlx_stream) callconv(.c) c_int);
-pub const mlx_topk_axis = routed("mlx_topk_axis", fn (res: *mlx_array, a: mlx_array, k: c_int, axis: c_int, s: mlx_stream) callconv(.c) c_int);
-pub const mlx_cumsum = routed("mlx_cumsum", fn (res: *mlx_array, a: mlx_array, axis: c_int, reverse: bool, inclusive: bool, s: mlx_stream) callconv(.c) c_int);
+pub const copy = routed("copy", fn (res: *mlx_array, a: mlx_array, s: mlx_stream) callconv(.c) c_int);
+pub const mlx_copy = copy;
+pub const view = routed("view", fn (res: *mlx_array, a: mlx_array, dtype: mlx_dtype, s: mlx_stream) callconv(.c) c_int);
+pub const mlx_view = view;
+pub const sort_axis = routed("sort_axis", fn (res: *mlx_array, a: mlx_array, axis: c_int, s: mlx_stream) callconv(.c) c_int);
+pub const mlx_sort_axis = sort_axis;
+pub const argsort_axis = routed("argsort_axis", fn (res: *mlx_array, a: mlx_array, axis: c_int, s: mlx_stream) callconv(.c) c_int);
+pub const mlx_argsort_axis = argsort_axis;
+pub const topk_axis = routed("topk_axis", fn (res: *mlx_array, a: mlx_array, k: c_int, axis: c_int, s: mlx_stream) callconv(.c) c_int);
+pub const mlx_topk_axis = topk_axis;
+pub const cumsum = routed("cumsum", fn (res: *mlx_array, a: mlx_array, axis: c_int, reverse: bool, inclusive: bool, s: mlx_stream) callconv(.c) c_int);
+pub const mlx_cumsum = cumsum;
 
-pub const mlx_mean_axis = routed("mlx_mean_axis", fn (res: *mlx_array, a: mlx_array, axis: c_int, keepdims: bool, s: mlx_stream) callconv(.c) c_int);
+pub const mean_axis = routed("mean_axis", fn (res: *mlx_array, a: mlx_array, axis: c_int, keepdims: bool, s: mlx_stream) callconv(.c) c_int);
+pub const mlx_mean_axis = mean_axis;
 
-pub const mlx_astype = routed("mlx_astype", fn (res: *mlx_array, a: mlx_array, dtype: mlx_dtype, s: mlx_stream) callconv(.c) c_int);
+pub const astype = routed("astype", fn (res: *mlx_array, a: mlx_array, dtype: mlx_dtype, s: mlx_stream) callconv(.c) c_int);
+pub const mlx_astype = astype;
 
-pub const mlx_equal = routed("mlx_equal", fn (res: *mlx_array, a: mlx_array, b: mlx_array, s: mlx_stream) callconv(.c) c_int);
-pub const mlx_array_equal = routed("mlx_array_equal", fn (res: *mlx_array, a: mlx_array, b: mlx_array, equal_nan: bool, s: mlx_stream) callconv(.c) c_int);
-pub const mlx_remainder = routed("mlx_remainder", fn (res: *mlx_array, a: mlx_array, b: mlx_array, s: mlx_stream) callconv(.c) c_int);
-pub const mlx_where = routed("mlx_where", fn (res: *mlx_array, condition: mlx_array, x: mlx_array, y: mlx_array, s: mlx_stream) callconv(.c) c_int);
+pub const equal = routed("equal", fn (res: *mlx_array, a: mlx_array, b: mlx_array, s: mlx_stream) callconv(.c) c_int);
+pub const mlx_equal = equal;
+pub const array_equal = routed("array_equal", fn (res: *mlx_array, a: mlx_array, b: mlx_array, equal_nan: bool, s: mlx_stream) callconv(.c) c_int);
+pub const mlx_array_equal = array_equal;
+pub const remainder = routed("remainder", fn (res: *mlx_array, a: mlx_array, b: mlx_array, s: mlx_stream) callconv(.c) c_int);
+pub const mlx_remainder = remainder;
+pub const where = routed("where", fn (res: *mlx_array, condition: mlx_array, x: mlx_array, y: mlx_array, s: mlx_stream) callconv(.c) c_int);
+pub const mlx_where = where;
 
-pub const mlx_arange = routed("mlx_arange", fn (res: *mlx_array, start: f64, stop: f64, step: f64, dtype: mlx_dtype, s: mlx_stream) callconv(.c) c_int);
-pub const mlx_full = routed("mlx_full", fn (res: *mlx_array, shape: [*]const c_int, shape_num: usize, val: mlx_array, dtype: mlx_dtype, s: mlx_stream) callconv(.c) c_int);
-pub const mlx_zeros = routed("mlx_zeros", fn (res: *mlx_array, shape: [*]const c_int, shape_num: usize, dtype: mlx_dtype, s: mlx_stream) callconv(.c) c_int);
-pub const mlx_ones = routed("mlx_ones", fn (res: *mlx_array, shape: [*]const c_int, shape_num: usize, dtype: mlx_dtype, s: mlx_stream) callconv(.c) c_int);
+pub const arange = routed("arange", fn (res: *mlx_array, start: f64, stop: f64, step: f64, dtype: mlx_dtype, s: mlx_stream) callconv(.c) c_int);
+pub const mlx_arange = arange;
+pub const full = routed("full", fn (res: *mlx_array, shape: [*]const c_int, shape_num: usize, val: mlx_array, dtype: mlx_dtype, s: mlx_stream) callconv(.c) c_int);
+pub const mlx_full = full;
+pub const zeros = routed("zeros", fn (res: *mlx_array, shape: [*]const c_int, shape_num: usize, dtype: mlx_dtype, s: mlx_stream) callconv(.c) c_int);
+pub const mlx_zeros = zeros;
+pub const ones = routed("ones", fn (res: *mlx_array, shape: [*]const c_int, shape_num: usize, dtype: mlx_dtype, s: mlx_stream) callconv(.c) c_int);
+pub const mlx_ones = ones;
 
-pub const mlx_slice = routed("mlx_slice", fn (res: *mlx_array, a: mlx_array, start: [*]const c_int, start_num: usize, stop: [*]const c_int, stop_num: usize, strides: [*]const c_int, strides_num: usize, s: mlx_stream) callconv(.c) c_int);
-pub const mlx_slice_update = routed("mlx_slice_update", fn (res: *mlx_array, src: mlx_array, update: mlx_array, start: [*]const c_int, start_num: usize, stop: [*]const c_int, stop_num: usize, strides: [*]const c_int, strides_num: usize, s: mlx_stream) callconv(.c) c_int);
+pub const slice = routed("slice", fn (res: *mlx_array, a: mlx_array, start: [*]const c_int, start_num: usize, stop: [*]const c_int, stop_num: usize, strides: [*]const c_int, strides_num: usize, s: mlx_stream) callconv(.c) c_int);
+pub const mlx_slice = slice;
+pub const slice_update = routed("slice_update", fn (res: *mlx_array, src: mlx_array, update: mlx_array, start: [*]const c_int, start_num: usize, stop: [*]const c_int, stop_num: usize, strides: [*]const c_int, strides_num: usize, s: mlx_stream) callconv(.c) c_int);
+pub const mlx_slice_update = slice_update;
 
-pub const mlx_power = routed("mlx_power", fn (res: *mlx_array, a: mlx_array, b: mlx_array, s: mlx_stream) callconv(.c) c_int);
-pub const mlx_less = routed("mlx_less", fn (res: *mlx_array, a: mlx_array, b: mlx_array, s: mlx_stream) callconv(.c) c_int);
-pub const mlx_greater = routed("mlx_greater", fn (res: *mlx_array, a: mlx_array, b: mlx_array, s: mlx_stream) callconv(.c) c_int);
-pub const mlx_greater_equal = routed("mlx_greater_equal", fn (res: *mlx_array, a: mlx_array, b: mlx_array, s: mlx_stream) callconv(.c) c_int);
-pub const mlx_less_equal = routed("mlx_less_equal", fn (res: *mlx_array, a: mlx_array, b: mlx_array, s: mlx_stream) callconv(.c) c_int);
+pub const power = routed("power", fn (res: *mlx_array, a: mlx_array, b: mlx_array, s: mlx_stream) callconv(.c) c_int);
+pub const mlx_power = power;
+pub const less = routed("less", fn (res: *mlx_array, a: mlx_array, b: mlx_array, s: mlx_stream) callconv(.c) c_int);
+pub const mlx_less = less;
+pub const greater = routed("greater", fn (res: *mlx_array, a: mlx_array, b: mlx_array, s: mlx_stream) callconv(.c) c_int);
+pub const mlx_greater = greater;
+pub const greater_equal = routed("greater_equal", fn (res: *mlx_array, a: mlx_array, b: mlx_array, s: mlx_stream) callconv(.c) c_int);
+pub const mlx_greater_equal = greater_equal;
+pub const less_equal = routed("less_equal", fn (res: *mlx_array, a: mlx_array, b: mlx_array, s: mlx_stream) callconv(.c) c_int);
+pub const mlx_less_equal = less_equal;
 
 // Quantized matmul
-pub const mlx_quantized_matmul = routed("mlx_quantized_matmul", fn (res: *mlx_array, x: mlx_array, w: mlx_array, scales: mlx_array, biases: mlx_array, transpose_w: bool, group_size: mlx_optional_int, bits: mlx_optional_int, mode: [*:0]const u8, s: mlx_stream) callconv(.c) c_int);
+pub const quantized_matmul = routed("quantized_matmul", fn (res: *mlx_array, x: mlx_array, w: mlx_array, scales: mlx_array, biases: mlx_array, transpose_w: bool, group_size: mlx_optional_int, bits: mlx_optional_int, mode: [*:0]const u8, s: mlx_stream) callconv(.c) c_int);
+pub const mlx_quantized_matmul = quantized_matmul;
 
 // Gathered quantized matmul (for MoE expert dispatch)
-pub const mlx_gather_qmm = routed("mlx_gather_qmm", fn (res: *mlx_array, x: mlx_array, w: mlx_array, scales: mlx_array, biases: mlx_array, lhs_indices: mlx_array, rhs_indices: mlx_array, transpose_w: bool, group_size: mlx_optional_int, bits: mlx_optional_int, mode: [*:0]const u8, sorted_indices: bool, s: mlx_stream) callconv(.c) c_int);
+pub const gather_qmm = routed("gather_qmm", fn (res: *mlx_array, x: mlx_array, w: mlx_array, scales: mlx_array, biases: mlx_array, lhs_indices: mlx_array, rhs_indices: mlx_array, transpose_w: bool, group_size: mlx_optional_int, bits: mlx_optional_int, mode: [*:0]const u8, sorted_indices: bool, s: mlx_stream) callconv(.c) c_int);
+pub const mlx_gather_qmm = gather_qmm;
 // Dense gathered matmul — the unquantized analog of gather_qmm, used for bf16
 // MoE expert dispatch. No transpose flag: `b` must already be [..., in, out].
-pub const mlx_gather_mm = routed("mlx_gather_mm", fn (res: *mlx_array, a: mlx_array, b: mlx_array, lhs_indices: mlx_array, rhs_indices: mlx_array, sorted_indices: bool, s: mlx_stream) callconv(.c) c_int);
+pub const gather_mm = routed("gather_mm", fn (res: *mlx_array, a: mlx_array, b: mlx_array, lhs_indices: mlx_array, rhs_indices: mlx_array, sorted_indices: bool, s: mlx_stream) callconv(.c) c_int);
+pub const mlx_gather_mm = gather_mm;
 
 // Dequantize (fallback)
-pub const mlx_dequantize = routed("mlx_dequantize", fn (res: *mlx_array, w: mlx_array, scales: mlx_array, biases: mlx_array, group_size: mlx_optional_int, bits: mlx_optional_int, mode: [*:0]const u8, global_scale: mlx_array, dtype: mlx_optional_dtype, s: mlx_stream) callconv(.c) c_int);
+pub const dequantize = routed("dequantize", fn (res: *mlx_array, w: mlx_array, scales: mlx_array, biases: mlx_array, group_size: mlx_optional_int, bits: mlx_optional_int, mode: [*:0]const u8, global_scale: mlx_array, dtype: mlx_optional_dtype, s: mlx_stream) callconv(.c) c_int);
+pub const mlx_dequantize = dequantize;
 
 // Quantize (affine group-wise). Returns a vector_array of [q, scales, biases].
 // Used by the KV cache quantization path; see src/kv_quant.zig.
-pub const mlx_quantize = routed("mlx_quantize", fn (res: *mlx_vector_array, w: mlx_array, group_size: mlx_optional_int, bits: mlx_optional_int, mode: [*:0]const u8, global_scale: mlx_array, s: mlx_stream) callconv(.c) c_int);
+pub const quantize = routed("quantize", fn (res: *mlx_vector_array, w: mlx_array, group_size: mlx_optional_int, bits: mlx_optional_int, mode: [*:0]const u8, global_scale: mlx_array, s: mlx_stream) callconv(.c) c_int);
+pub const mlx_quantize = quantize;
 
 // Additional ops for MoE / GatedDeltaNet
-pub const mlx_sigmoid = routed("mlx_sigmoid", fn (res: *mlx_array, a: mlx_array, s: mlx_stream) callconv(.c) c_int);
-pub const mlx_sum_axis = routed("mlx_sum_axis", fn (res: *mlx_array, a: mlx_array, axis: c_int, keepdims: bool, s: mlx_stream) callconv(.c) c_int);
-pub const mlx_max_axis = routed("mlx_max_axis", fn (res: *mlx_array, a: mlx_array, axis: c_int, keepdims: bool, s: mlx_stream) callconv(.c) c_int);
-pub const mlx_sum = routed("mlx_sum", fn (res: *mlx_array, a: mlx_array, keepdims: bool, s: mlx_stream) callconv(.c) c_int);
-pub const mlx_conv1d = routed("mlx_conv1d", fn (res: *mlx_array, input: mlx_array, weight: mlx_array, stride: c_int, padding: c_int, dilation: c_int, groups: c_int, s: mlx_stream) callconv(.c) c_int);
+pub const sigmoid = routed("sigmoid", fn (res: *mlx_array, a: mlx_array, s: mlx_stream) callconv(.c) c_int);
+pub const mlx_sigmoid = sigmoid;
+pub const sum_axis = routed("sum_axis", fn (res: *mlx_array, a: mlx_array, axis: c_int, keepdims: bool, s: mlx_stream) callconv(.c) c_int);
+pub const mlx_sum_axis = sum_axis;
+pub const max_axis = routed("max_axis", fn (res: *mlx_array, a: mlx_array, axis: c_int, keepdims: bool, s: mlx_stream) callconv(.c) c_int);
+pub const mlx_max_axis = max_axis;
+pub const sum = routed("sum", fn (res: *mlx_array, a: mlx_array, keepdims: bool, s: mlx_stream) callconv(.c) c_int);
+pub const mlx_sum = sum;
+pub const conv1d = routed("conv1d", fn (res: *mlx_array, input: mlx_array, weight: mlx_array, stride: c_int, padding: c_int, dilation: c_int, groups: c_int, s: mlx_stream) callconv(.c) c_int);
+pub const mlx_conv1d = conv1d;
 // Seed-exact normal noise: pair with mlx_random_key(seed).
-pub const mlx_random_normal = routed("mlx_random_normal", fn (res: *mlx_array, shape: [*]const c_int, shape_num: usize, dtype: mlx_dtype, loc: f32, scale: f32, key: mlx_array, s: mlx_stream) callconv(.c) c_int);
-pub const mlx_argpartition_axis = routed("mlx_argpartition_axis", fn (res: *mlx_array, a: mlx_array, kth: c_int, axis: c_int, s: mlx_stream) callconv(.c) c_int);
-pub const mlx_take_along_axis = routed("mlx_take_along_axis", fn (res: *mlx_array, a: mlx_array, indices: mlx_array, axis: c_int, s: mlx_stream) callconv(.c) c_int);
-pub const mlx_put_along_axis = routed("mlx_put_along_axis", fn (res: *mlx_array, a: mlx_array, indices: mlx_array, values: mlx_array, axis: c_int, s: mlx_stream) callconv(.c) c_int);
-pub const mlx_logical_and = routed("mlx_logical_and", fn (res: *mlx_array, a: mlx_array, b: mlx_array, s: mlx_stream) callconv(.c) c_int);
-pub const mlx_logical_or = routed("mlx_logical_or", fn (res: *mlx_array, a: mlx_array, b: mlx_array, s: mlx_stream) callconv(.c) c_int);
-pub const mlx_repeat_axis = routed("mlx_repeat_axis", fn (res: *mlx_array, arr: mlx_array, repeats: c_int, axis: c_int, s: mlx_stream) callconv(.c) c_int);
-pub const mlx_tile = routed("mlx_tile", fn (res: *mlx_array, arr: mlx_array, reps: [*]const c_int, reps_num: usize, s: mlx_stream) callconv(.c) c_int);
-pub const mlx_log1p = routed("mlx_log1p", fn (res: *mlx_array, a: mlx_array, s: mlx_stream) callconv(.c) c_int);
-pub const mlx_logaddexp = routed("mlx_logaddexp", fn (res: *mlx_array, a: mlx_array, b: mlx_array, s: mlx_stream) callconv(.c) c_int);
-pub const mlx_stack_axis = routed("mlx_stack_axis", fn (res: *mlx_array, arrays: mlx_vector_array, axis: c_int, s: mlx_stream) callconv(.c) c_int);
-pub const mlx_split = routed("mlx_split", fn (res: *mlx_vector_array, a: mlx_array, num_splits: c_int, axis: c_int, s: mlx_stream) callconv(.c) c_int);
+pub const random_normal = routed("random_normal", fn (res: *mlx_array, shape: [*]const c_int, shape_num: usize, dtype: mlx_dtype, loc: f32, scale: f32, key: mlx_array, s: mlx_stream) callconv(.c) c_int);
+pub const mlx_random_normal = random_normal;
+pub const argpartition_axis = routed("argpartition_axis", fn (res: *mlx_array, a: mlx_array, kth: c_int, axis: c_int, s: mlx_stream) callconv(.c) c_int);
+pub const mlx_argpartition_axis = argpartition_axis;
+pub const take_along_axis = routed("take_along_axis", fn (res: *mlx_array, a: mlx_array, indices: mlx_array, axis: c_int, s: mlx_stream) callconv(.c) c_int);
+pub const mlx_take_along_axis = take_along_axis;
+pub const put_along_axis = routed("put_along_axis", fn (res: *mlx_array, a: mlx_array, indices: mlx_array, values: mlx_array, axis: c_int, s: mlx_stream) callconv(.c) c_int);
+pub const mlx_put_along_axis = put_along_axis;
+pub const logical_and = routed("logical_and", fn (res: *mlx_array, a: mlx_array, b: mlx_array, s: mlx_stream) callconv(.c) c_int);
+pub const mlx_logical_and = logical_and;
+pub const logical_or = routed("logical_or", fn (res: *mlx_array, a: mlx_array, b: mlx_array, s: mlx_stream) callconv(.c) c_int);
+pub const mlx_logical_or = logical_or;
+pub const repeat_axis = routed("repeat_axis", fn (res: *mlx_array, arr: mlx_array, repeats: c_int, axis: c_int, s: mlx_stream) callconv(.c) c_int);
+pub const mlx_repeat_axis = repeat_axis;
+pub const tile = routed("tile", fn (res: *mlx_array, arr: mlx_array, reps: [*]const c_int, reps_num: usize, s: mlx_stream) callconv(.c) c_int);
+pub const mlx_tile = tile;
+pub const log1p = routed("log1p", fn (res: *mlx_array, a: mlx_array, s: mlx_stream) callconv(.c) c_int);
+pub const mlx_log1p = log1p;
+pub const logaddexp = routed("logaddexp", fn (res: *mlx_array, a: mlx_array, b: mlx_array, s: mlx_stream) callconv(.c) c_int);
+pub const mlx_logaddexp = logaddexp;
+pub const stack_axis = routed("stack_axis", fn (res: *mlx_array, arrays: mlx_vector_array, axis: c_int, s: mlx_stream) callconv(.c) c_int);
+pub const mlx_stack_axis = stack_axis;
+pub const split = routed("split", fn (res: *mlx_vector_array, a: mlx_array, num_splits: c_int, axis: c_int, s: mlx_stream) callconv(.c) c_int);
+pub const mlx_split = split;
 
 pub const mlx_optional_dtype = types.OptionalDtype;
 
 // ── Fast ops ──
-pub const mlx_fast_rms_norm = routed("mlx_fast_rms_norm", fn (res: *mlx_array, x: mlx_array, weight: mlx_array, eps: f32, s: mlx_stream) callconv(.c) c_int);
-pub const mlx_fast_layer_norm = routed("mlx_fast_layer_norm", fn (res: *mlx_array, x: mlx_array, weight: mlx_array, bias: mlx_array, eps: f32, s: mlx_stream) callconv(.c) c_int);
-pub const mlx_fast_rope = routed("mlx_fast_rope", fn (res: *mlx_array, x: mlx_array, dims: c_int, traditional: bool, base: mlx_optional_float, scale: f32, offset: c_int, freqs: mlx_array, s: mlx_stream) callconv(.c) c_int);
+pub const fast_rms_norm = routed("fast_rms_norm", fn (res: *mlx_array, x: mlx_array, weight: mlx_array, eps: f32, s: mlx_stream) callconv(.c) c_int);
+pub const mlx_fast_rms_norm = fast_rms_norm;
+pub const fast_layer_norm = routed("fast_layer_norm", fn (res: *mlx_array, x: mlx_array, weight: mlx_array, bias: mlx_array, eps: f32, s: mlx_stream) callconv(.c) c_int);
+pub const mlx_fast_layer_norm = fast_layer_norm;
+pub const fast_rope = routed("fast_rope", fn (res: *mlx_array, x: mlx_array, dims: c_int, traditional: bool, base: mlx_optional_float, scale: f32, offset: c_int, freqs: mlx_array, s: mlx_stream) callconv(.c) c_int);
+pub const mlx_fast_rope = fast_rope;
 // `mlx_fast_rope_dynamic` accepts a per-row offset array (shape [B], int32) so a single
 // kernel launch handles N requests at different KV positions during batched decode.
-pub const mlx_fast_rope_dynamic = routed("mlx_fast_rope_dynamic", fn (res: *mlx_array, x: mlx_array, dims: c_int, traditional: bool, base: mlx_optional_float, scale: f32, offset: mlx_array, freqs: mlx_array, s: mlx_stream) callconv(.c) c_int);
-pub const mlx_fast_scaled_dot_product_attention = routed("mlx_fast_scaled_dot_product_attention", fn (res: *mlx_array, queries: mlx_array, keys: mlx_array, values: mlx_array, scale: f32, mask_mode: [*:0]const u8, mask_arr: mlx_array, sinks: mlx_array, force_fused: bool, s: mlx_stream) callconv(.c) c_int);
+pub const fast_rope_dynamic = routed("fast_rope_dynamic", fn (res: *mlx_array, x: mlx_array, dims: c_int, traditional: bool, base: mlx_optional_float, scale: f32, offset: mlx_array, freqs: mlx_array, s: mlx_stream) callconv(.c) c_int);
+pub const mlx_fast_rope_dynamic = fast_rope_dynamic;
+pub const fast_scaled_dot_product_attention = routed("fast_scaled_dot_product_attention", fn (res: *mlx_array, queries: mlx_array, keys: mlx_array, values: mlx_array, scale: f32, mask_mode: [*:0]const u8, mask_arr: mlx_array, sinks: mlx_array, force_fused: bool, s: mlx_stream) callconv(.c) c_int);
+pub const mlx_fast_scaled_dot_product_attention = fast_scaled_dot_product_attention;
 
 // ── Vector of strings (for custom metal kernels) ──
 pub const mlx_vector_string = types.StringVec;
 pub fn mlx_vector_string_new_data(data: [*]const [*:0]const u8, size: usize) mlx_vector_string {
-    if (comptime split.call_cooler_extern) return cooler_call.call("mlx_vector_string_new_data", .{ data, size });
+    if (comptime unit_split.call_cooler_extern) return cooler_call.call("tensor_vector_string_new_data", .{ data, size });
     return engine.stringsNew(data, size);
 }
 pub fn mlx_vector_string_free(vec: mlx_vector_string) c_int {
-    if (comptime split.call_cooler_extern) return cooler_call.call("mlx_vector_string_free", .{vec});
+    if (comptime unit_split.call_cooler_extern) return cooler_call.call("tensor_vector_string_free", .{vec});
     if (engine.isStrings(vec)) engine.stringsFree(vec);
     return 0;
 }
@@ -713,22 +833,22 @@ pub fn mlx_vector_string_free(vec: mlx_vector_string) c_int {
 // ── Custom Metal kernels ──
 pub const mlx_fast_metal_kernel_config = types.MetalKernelConfig;
 pub fn mlx_fast_metal_kernel_config_new() mlx_fast_metal_kernel_config {
-    if (comptime split.call_cooler_extern) return cooler_call.call("mlx_fast_metal_kernel_config_new", .{});
+    if (comptime unit_split.call_cooler_extern) return cooler_call.call("tensor_fast_metal_kernel_config_new", .{});
     return engine.configNew();
 }
 
 pub fn mlx_fast_metal_kernel_config_free(cls: mlx_fast_metal_kernel_config) c_int {
-    if (comptime split.call_cooler_extern) return cooler_call.call("mlx_fast_metal_kernel_config_free", .{cls});
+    if (comptime unit_split.call_cooler_extern) return cooler_call.call("tensor_fast_metal_kernel_config_free", .{cls});
     if (engine.isConfig(cls)) engine.configFree(cls);
     return 0;
 }
 pub fn mlx_fast_metal_kernel_config_add_output_arg(cls: mlx_fast_metal_kernel_config, shape: [*]const c_int, size: usize, dtype: mlx_dtype) c_int {
-    if (comptime split.call_cooler_extern) return cooler_call.call("mlx_fast_metal_kernel_config_add_output_arg", .{ cls, shape, size, dtype });
+    if (comptime unit_split.call_cooler_extern) return cooler_call.call("tensor_fast_metal_kernel_config_add_output_arg", .{ cls, shape, size, dtype });
     if (engine.isConfig(cls)) return engine.configOutput(cls, shape, size, dtype);
     return engine.refuse("mlx_fast_metal_kernel_config_add_output_arg", "mlx disabled in this build");
 }
 pub fn mlx_fast_metal_kernel_config_set_grid(cls: mlx_fast_metal_kernel_config, g1: c_int, g2: c_int, g3: c_int) c_int {
-    if (comptime split.call_cooler_extern) return cooler_call.call("mlx_fast_metal_kernel_config_set_grid", .{ cls, g1, g2, g3 });
+    if (comptime unit_split.call_cooler_extern) return cooler_call.call("tensor_fast_metal_kernel_config_set_grid", .{ cls, g1, g2, g3 });
     if (engine.isConfig(cls)) {
         engine.configOf(cls).grid = .{ g1, g2, g3 };
         return 0;
@@ -736,7 +856,7 @@ pub fn mlx_fast_metal_kernel_config_set_grid(cls: mlx_fast_metal_kernel_config, 
     return engine.refuse("mlx_fast_metal_kernel_config_set_grid", "mlx disabled in this build");
 }
 pub fn mlx_fast_metal_kernel_config_set_thread_group(cls: mlx_fast_metal_kernel_config, t1: c_int, t2: c_int, t3: c_int) c_int {
-    if (comptime split.call_cooler_extern) return cooler_call.call("mlx_fast_metal_kernel_config_set_thread_group", .{ cls, t1, t2, t3 });
+    if (comptime unit_split.call_cooler_extern) return cooler_call.call("tensor_fast_metal_kernel_config_set_thread_group", .{ cls, t1, t2, t3 });
     if (engine.isConfig(cls)) {
         engine.configOf(cls).group = .{ t1, t2, t3 };
         return 0;
@@ -744,18 +864,19 @@ pub fn mlx_fast_metal_kernel_config_set_thread_group(cls: mlx_fast_metal_kernel_
     return engine.refuse("mlx_fast_metal_kernel_config_set_thread_group", "mlx disabled in this build");
 }
 pub fn mlx_fast_metal_kernel_config_add_template_arg_dtype(cls: mlx_fast_metal_kernel_config, name: [*:0]const u8, dtype: mlx_dtype) c_int {
-    if (comptime split.call_cooler_extern) return cooler_call.call("mlx_fast_metal_kernel_config_add_template_arg_dtype", .{ cls, name, dtype });
+    if (comptime unit_split.call_cooler_extern) return cooler_call.call("tensor_fast_metal_kernel_config_add_template_arg_dtype", .{ cls, name, dtype });
     if (engine.isConfig(cls)) return engine.configTemplate(cls, name, .{ .dtype = dtype });
     return engine.refuse("mlx_fast_metal_kernel_config_add_template_arg_dtype", "mlx disabled in this build");
 }
-pub const mlx_any_axes = routed("mlx_any_axes", fn (res: *mlx_array, a: mlx_array, axes: [*]const c_int, axes_num: usize, keepdims: bool, s: mlx_stream) callconv(.c) c_int);
+pub const any_axes = routed("any_axes", fn (res: *mlx_array, a: mlx_array, axes: [*]const c_int, axes_num: usize, keepdims: bool, s: mlx_stream) callconv(.c) c_int);
+pub const mlx_any_axes = any_axes;
 pub fn mlx_fast_metal_kernel_config_add_template_arg_int(cls: mlx_fast_metal_kernel_config, name: [*:0]const u8, value: c_int) c_int {
-    if (comptime split.call_cooler_extern) return cooler_call.call("mlx_fast_metal_kernel_config_add_template_arg_int", .{ cls, name, value });
+    if (comptime unit_split.call_cooler_extern) return cooler_call.call("tensor_fast_metal_kernel_config_add_template_arg_int", .{ cls, name, value });
     if (engine.isConfig(cls)) return engine.configTemplate(cls, name, .{ .int = value });
     return engine.refuse("mlx_fast_metal_kernel_config_add_template_arg_int", "mlx disabled in this build");
 }
 pub fn mlx_fast_metal_kernel_config_add_template_arg_bool(cls: mlx_fast_metal_kernel_config, name: [*:0]const u8, value: bool) c_int {
-    if (comptime split.call_cooler_extern) return cooler_call.call("mlx_fast_metal_kernel_config_add_template_arg_bool", .{ cls, name, value });
+    if (comptime unit_split.call_cooler_extern) return cooler_call.call("tensor_fast_metal_kernel_config_add_template_arg_bool", .{ cls, name, value });
     if (engine.isConfig(cls)) return engine.configTemplate(cls, name, .{ .boolean = value });
     return engine.refuse("mlx_fast_metal_kernel_config_add_template_arg_bool", "mlx disabled in this build");
 }
@@ -766,7 +887,7 @@ var raw_source_env: ?bool = null;
 /// Every custom kernel enters the engine with its source and header minified once, the header without unused helpers.
 /// `SUSHI_KERNEL_RAW_SOURCE=1` passes them as written, so a Metal compile error names the source lines.
 pub fn mlx_fast_metal_kernel_new(name: [*:0]const u8, input_names: mlx_vector_string, output_names: mlx_vector_string, source: [*:0]const u8, header: [*:0]const u8, ensure_row_contiguous: bool, atomic_outputs: bool) mlx_fast_metal_kernel {
-    if (comptime split.call_cooler_extern) return cooler_call.call("mlx_fast_metal_kernel_new", .{ name, input_names, output_names, source, header, ensure_row_contiguous, atomic_outputs });
+    if (comptime unit_split.call_cooler_extern) return cooler_call.call("tensor_fast_metal_kernel_new", .{ name, input_names, output_names, source, header, ensure_row_contiguous, atomic_outputs });
     if (io_util.diagEnvOnCached(&raw_source_env, "SUSHI_KERNEL_RAW_SOURCE")) return kernelNewSource(name, input_names, output_names, source, header, ensure_row_contiguous, atomic_outputs);
     const alloc = std.heap.page_allocator;
     const text = minifiedText(alloc, source, header) catch return kernelNewSource(name, input_names, output_names, source, header, ensure_row_contiguous, atomic_outputs);
@@ -786,19 +907,19 @@ fn minifiedText(alloc: std.mem.Allocator, source: [*:0]const u8, header: [*:0]co
 
 /// The kernel exactly as given, its strings copied, owned by the Cooler engine.
 pub fn kernelNewSource(name: [*:0]const u8, input_names: mlx_vector_string, output_names: mlx_vector_string, source: [*:0]const u8, header: [*:0]const u8, ensure_row_contiguous: bool, atomic_outputs: bool) mlx_fast_metal_kernel {
-    if (comptime split.call_cooler_extern) return cooler_call.call("mlx_kernelNewSource", .{ name, input_names, output_names, source, header, ensure_row_contiguous, atomic_outputs });
+    if (comptime unit_split.call_cooler_extern) return cooler_call.call("tensor_kernelNewSource", .{ name, input_names, output_names, source, header, ensure_row_contiguous, atomic_outputs });
     return engine.kernelNative(name, input_names, output_names, source, header, ensure_row_contiguous, atomic_outputs);
 }
 
 pub fn mlx_fast_metal_kernel_free(cls: mlx_fast_metal_kernel) c_int {
-    if (comptime split.call_cooler_extern) return cooler_call.call("mlx_fast_metal_kernel_free", .{cls});
+    if (comptime unit_split.call_cooler_extern) return cooler_call.call("tensor_fast_metal_kernel_free", .{cls});
     if (cls.ctx == null) return 0;
     engine.kernelFree(cls);
     return 0;
 }
 /// A kernel's one output written over `into` on the engine's stream (`engine.kernelApplyInto`).
 pub fn kernelApplyInto(outputs: *mlx_vector_array, cls: mlx_fast_metal_kernel, inputs: mlx_vector_array, config: mlx_fast_metal_kernel_config, s: mlx_stream, into: mlx_array) ?c_int {
-    if (comptime split.call_cooler_extern) return cooler_call.call("mlx_kernelApplyInto", .{ outputs, cls, inputs, config, s, into });
+    if (comptime unit_split.call_cooler_extern) return cooler_call.call("tensor_kernelApplyInto", .{ outputs, cls, inputs, config, s, into });
     return switch (engine.side(.{ inputs, config, s })) {
         .engine => if (faultAtEntry()) 1 else engine.kernelApplyInto(outputs, cls, inputs, config, into),
         else => null,
@@ -807,7 +928,7 @@ pub fn kernelApplyInto(outputs: *mlx_vector_array, cls: mlx_fast_metal_kernel, i
 
 /// A custom kernel applied into `dsts` on the engine's stream (`engine.kernelApplyInPlace`).
 pub fn kernelApplyInPlace(cls: mlx_fast_metal_kernel, inputs: mlx_vector_array, config: mlx_fast_metal_kernel_config, s: mlx_stream, dsts: []const mlx_array) ?c_int {
-    if (comptime split.call_cooler_extern) return cooler_call.call("mlx_kernelApplyInPlace", .{ cls, inputs, config, s, dsts });
+    if (comptime unit_split.call_cooler_extern) return cooler_call.call("tensor_kernelApplyInPlace", .{ cls, inputs, config, s, dsts });
     return switch (engine.side(.{ inputs, config, s })) {
         .engine => if (faultAtEntry()) 1 else engine.kernelApplyInPlace(cls, inputs, config, dsts),
         else => null,
@@ -816,7 +937,7 @@ pub fn kernelApplyInPlace(cls: mlx_fast_metal_kernel, inputs: mlx_vector_array, 
 
 /// A kernel whose last output is the engine's counter page on the engine's stream (`engine.kernelApplyCounted`).
 pub fn kernelApplyCounted(outputs: *mlx_vector_array, cls: mlx_fast_metal_kernel, inputs: mlx_vector_array, config: mlx_fast_metal_kernel_config, s: mlx_stream) ?c_int {
-    if (comptime split.call_cooler_extern) return cooler_call.call("mlx_kernelApplyCounted", .{ outputs, cls, inputs, config, s });
+    if (comptime unit_split.call_cooler_extern) return cooler_call.call("tensor_kernelApplyCounted", .{ outputs, cls, inputs, config, s });
     return switch (engine.side(.{ inputs, config, s })) {
         .engine => if (faultAtEntry()) 1 else engine.kernelApplyCounted(outputs, cls, inputs, config),
         else => null,
@@ -824,7 +945,7 @@ pub fn kernelApplyCounted(outputs: *mlx_vector_array, cls: mlx_fast_metal_kernel
 }
 
 pub fn mlx_fast_metal_kernel_apply(outputs: *mlx_vector_array, cls: mlx_fast_metal_kernel, inputs: mlx_vector_array, config: mlx_fast_metal_kernel_config, s: mlx_stream) c_int {
-    if (comptime split.call_cooler_extern) return cooler_call.call("mlx_fast_metal_kernel_apply", .{ outputs, cls, inputs, config, s });
+    if (comptime unit_split.call_cooler_extern) return cooler_call.call("tensor_fast_metal_kernel_apply", .{ outputs, cls, inputs, config, s });
     return switch (engine.side(.{ inputs, config, s })) {
         .engine => if (faultAtEntry()) 1 else engine.mlx_fast_metal_kernel_apply(outputs, cls, inputs, config, s),
         .leak => engine.refuse("mlx_fast_metal_kernel_apply", "an MLX stream inside a forward of the engine"),
@@ -833,36 +954,45 @@ pub fn mlx_fast_metal_kernel_apply(outputs: *mlx_vector_array, cls: mlx_fast_met
 }
 
 // ── Random ──
-pub const mlx_random_categorical = routed("mlx_random_categorical", fn (res: *mlx_array, logits: mlx_array, axis: c_int, key: mlx_array, s: mlx_stream) callconv(.c) c_int);
+pub const random_categorical = routed("random_categorical", fn (res: *mlx_array, logits: mlx_array, axis: c_int, key: mlx_array, s: mlx_stream) callconv(.c) c_int);
+pub const mlx_random_categorical = random_categorical;
 pub fn mlx_random_key(res: *mlx_array, seed: u64) c_int {
-    if (comptime split.call_cooler_extern) return cooler_call.call("mlx_random_key", .{ res, seed });
+    if (comptime unit_split.call_cooler_extern) return cooler_call.call("tensor_random_key", .{ res, seed });
     return engine.mlx_random_key(res, seed);
 }
-pub const mlx_random_uniform = routed("mlx_random_uniform", fn (res: *mlx_array, low: mlx_array, high: mlx_array, shape: [*]const c_int, shape_num: usize, dtype: mlx_dtype, key: mlx_array, s: mlx_stream) callconv(.c) c_int);
-pub const mlx_random_bits = routed("mlx_random_bits", fn (res: *mlx_array, shape: [*]const c_int, shape_num: usize, width: c_int, key: mlx_array, s: mlx_stream) callconv(.c) c_int);
-pub const mlx_random_randint = routed("mlx_random_randint", fn (res: *mlx_array, low: mlx_array, high: mlx_array, shape: [*]const c_int, shape_num: usize, dtype: mlx_dtype, key: mlx_array, s: mlx_stream) callconv(.c) c_int);
+pub const random_uniform = routed("random_uniform", fn (res: *mlx_array, low: mlx_array, high: mlx_array, shape: [*]const c_int, shape_num: usize, dtype: mlx_dtype, key: mlx_array, s: mlx_stream) callconv(.c) c_int);
+pub const mlx_random_uniform = random_uniform;
+pub const random_bits = routed("random_bits", fn (res: *mlx_array, shape: [*]const c_int, shape_num: usize, width: c_int, key: mlx_array, s: mlx_stream) callconv(.c) c_int);
+pub const mlx_random_bits = random_bits;
+pub const random_randint = routed("random_randint", fn (res: *mlx_array, low: mlx_array, high: mlx_array, shape: [*]const c_int, shape_num: usize, dtype: mlx_dtype, key: mlx_array, s: mlx_stream) callconv(.c) c_int);
+pub const mlx_random_randint = random_randint;
 
 // ── Reductions and elementwise ops ──
-pub const mlx_logsumexp_axis = routed("mlx_logsumexp_axis", fn (res: *mlx_array, a: mlx_array, axis: c_int, keepdims: bool, s: mlx_stream) callconv(.c) c_int);
-pub const mlx_all = routed("mlx_all", fn (res: *mlx_array, a: mlx_array, keepdims: bool, s: mlx_stream) callconv(.c) c_int);
-pub const mlx_isfinite = routed("mlx_isfinite", fn (res: *mlx_array, a: mlx_array, s: mlx_stream) callconv(.c) c_int);
-pub const mlx_contiguous = routed("mlx_contiguous", fn (res: *mlx_array, a: mlx_array, allow_col_major: bool, s: mlx_stream) callconv(.c) c_int);
-pub const mlx_max = routed("mlx_max", fn (res: *mlx_array, a: mlx_array, keepdims: bool, s: mlx_stream) callconv(.c) c_int);
+pub const logsumexp_axis = routed("logsumexp_axis", fn (res: *mlx_array, a: mlx_array, axis: c_int, keepdims: bool, s: mlx_stream) callconv(.c) c_int);
+pub const mlx_logsumexp_axis = logsumexp_axis;
+pub const all = routed("all", fn (res: *mlx_array, a: mlx_array, keepdims: bool, s: mlx_stream) callconv(.c) c_int);
+pub const mlx_all = all;
+pub const isfinite = routed("isfinite", fn (res: *mlx_array, a: mlx_array, s: mlx_stream) callconv(.c) c_int);
+pub const mlx_isfinite = isfinite;
+pub const contiguous = routed("contiguous", fn (res: *mlx_array, a: mlx_array, allow_col_major: bool, s: mlx_stream) callconv(.c) c_int);
+pub const mlx_contiguous = contiguous;
+pub const max = routed("max", fn (res: *mlx_array, a: mlx_array, keepdims: bool, s: mlx_stream) callconv(.c) c_int);
+pub const mlx_max = max;
 pub fn mlx_array_item_bool(res: *bool, arr: mlx_array) c_int {
-    if (comptime split.call_cooler_extern) return cooler_call.call("mlx_array_item_bool", .{ res, arr });
+    if (comptime unit_split.call_cooler_extern) return cooler_call.call("tensor_array_item_bool", .{ res, arr });
     if (engine.isOurs(arr)) return engine.item(bool, res, arr);
     return engine.refuse("mlx_array_item_bool", "mlx disabled in this build");
 }
 
 // ── Batch eval ──
 pub fn mlx_eval(outputs: mlx_vector_array) c_int {
-    if (comptime split.call_cooler_extern) return cooler_call.call("mlx_eval", .{outputs});
+    if (comptime unit_split.call_cooler_extern) return cooler_call.call("tensor_eval", .{outputs});
     if (faultAtEntry()) return 1;
     if (engine.isVec(outputs)) return engine.mlx_eval(outputs);
     return engine.refuse("mlx_eval", "mlx disabled in this build");
 }
 pub fn mlx_async_eval(outputs: mlx_vector_array) c_int {
-    if (comptime split.call_cooler_extern) return cooler_call.call("mlx_async_eval", .{outputs});
+    if (comptime unit_split.call_cooler_extern) return cooler_call.call("tensor_async_eval", .{outputs});
     if (faultAtEntry()) return 1;
     if (engine.isVec(outputs)) return engine.mlx_async_eval(outputs);
     return engine.refuse("mlx_async_eval", "mlx disabled in this build");
@@ -896,7 +1026,7 @@ var no_gpu_backend_cache: ?bool = null;
 
 /// True when Metal GPU is unavailable (or `SUSHI_TEST_NO_GPU=1` in tests).
 pub fn noGpuBackend() bool {
-    if (comptime split.call_cooler_extern) return cooler_call.call("mlx_noGpuBackend", .{});
+    if (comptime unit_split.call_cooler_extern) return cooler_call.call("tensor_noGpuBackend", .{});
     if (no_gpu_backend_cache == null) {
         const avail = if (metal.device()) |_| true else |_| false;
         no_gpu_backend_cache = !avail or (builtin.is_test and testNoGpuEnv());
@@ -922,7 +1052,7 @@ pub fn gpuStream() mlx_stream {
 
 /// One synced pass on Cooler's GPU queue when it keeps weights resident.
 pub fn gpuTouch() void {
-    if (comptime split.call_cooler_extern) return cooler_call.call("mlx_gpuTouch", .{});
+    if (comptime unit_split.call_cooler_extern) return cooler_call.call("tensor_gpuTouch", .{});
     engine.touch();
 }
 
@@ -976,7 +1106,7 @@ var dtype_trace_seen: [12]?[]const u8 = @splat(null);
 /// would be a real (if small) tax, and identical repeated lines would bury the
 /// one line that matters.
 pub fn dtypeTraceArm(path: []const u8) bool {
-    if (comptime split.call_cooler_extern) return cooler_call.call("mlx_dtypeTraceArm", .{path});
+    if (comptime unit_split.call_cooler_extern) return cooler_call.call("tensor_dtypeTraceArm", .{path});
     for (&dtype_trace_seen) |*slot| {
         if (slot.*) |seen| {
             if (std.mem.eql(u8, seen, path)) return false;
@@ -1012,7 +1142,7 @@ pub const DtypeTrace = struct {
         const on = dtypeTraceArm(path);
         const d = mlx_array_dtype(h);
         if (on) {
-            log.info("[dtype-trace] {s}: residual in = {s}, first weight = {s}\n", .{
+            log_mod.info("[dtype-trace] {s}: residual in = {s}, first weight = {s}\n", .{
                 path,
                 @tagName(d),
                 if (weight) |w| (if (w.ctx == null) "null" else @tagName(mlx_array_dtype(w))) else "n/a",
@@ -1026,7 +1156,7 @@ pub const DtypeTrace = struct {
         const d = mlx_array_dtype(h);
         const step = dtypeStep(self.last, d);
         if (step == .quiet) return;
-        log.info("[dtype-trace] {s}: residual {s} at layer {d}: {s} -> {s}\n", .{
+        log_mod.info("[dtype-trace] {s}: residual {s} at layer {d}: {s} -> {s}\n", .{
             self.path,
             @tagName(step),
             layer_idx,
@@ -1038,7 +1168,7 @@ pub const DtypeTrace = struct {
 
     pub fn end(self: *DtypeTrace, h: mlx_array) void {
         if (!self.on) return;
-        log.info("[dtype-trace] {s}: residual out = {s}\n", .{ self.path, @tagName(mlx_array_dtype(h)) });
+        log_mod.info("[dtype-trace] {s}: residual out = {s}\n", .{ self.path, @tagName(mlx_array_dtype(h)) });
     }
 };
 
@@ -1047,7 +1177,7 @@ pub const DtypeTrace = struct {
 /// this counts ops ISSUED (not kernels dispatched — MLX fuses some). Only read
 /// by the decode forward probe; the increment is a single relaxed add on a
 /// path that already does an FFI call, so it does not move any benchmark.
-pub const op_count_cell = shared_cell.Shared(std.atomic.Value(u64), "mlx_op_count", .init(0));
+pub const op_count_cell = shared_cell.Shared(std.atomic.Value(u64), "tensor_op_count", .init(0));
 pub const op_count = struct {
     pub inline fn load(comptime order: std.builtin.AtomicOrder) u64 {
         return op_count_cell.get().load(order);
@@ -1119,14 +1249,14 @@ pub const FaultSites = struct {
 
     noinline fn siteHere(self: *const FaultSites, first_addr: usize) u64 {
         var addrs: [256]usize = undefined;
-        const all = std.debug.captureCurrentStackTrace(.{ .first_address = first_addr }, &addrs).return_addresses;
+        const all_addrs = std.debug.captureCurrentStackTrace(.{ .first_address = first_addr }, &addrs).return_addresses;
         const st = switch (self.from) {
-            .leaf => all[0..@min(self.frames, all.len)],
+            .leaf => all_addrs[0..@min(self.frames, all_addrs.len)],
             .root => blk: {
                 // The trampoline's own frame sits just inside the root's return address; the swept code inside that.
-                const at = std.mem.indexOfScalar(usize, all, self.root_ret) orelse all.len;
+                const at = std.mem.indexOfScalar(usize, all_addrs, self.root_ret) orelse all_addrs.len;
                 const below = at -| 1;
-                break :blk all[below -| self.frames..below];
+                break :blk all_addrs[below -| self.frames..below];
             },
         };
         return std.hash.Wyhash.hash(0, std.mem.sliceAsBytes(st));
@@ -1448,11 +1578,11 @@ pub fn latchingFaultFiredForTest() bool {
 
 pub fn check(ret: c_int) !void {
     _ = op_count.fetchAdd(1, .monotonic);
-    if (ret != 0) return error.MlxError;
+    if (ret != 0) return error.TensorError;
     if (comptime builtin.is_test) {
         if (latchFaultHit()) {
             latchMlxError(latch_msg, null);
-            return error.MlxError;
+            return error.TensorError;
         }
     }
 }
@@ -1485,7 +1615,7 @@ fn deviceFacts() ?*const DeviceFacts {
 }
 
 pub fn maxRecommendedWorkingSet() usize {
-    if (comptime split.call_cooler_extern) return cooler_call.call("mlx_maxRecommendedWorkingSet", .{});
+    if (comptime unit_split.call_cooler_extern) return cooler_call.call("tensor_maxRecommendedWorkingSet", .{});
     return (deviceFacts() orelse return 0).working_set;
 }
 
@@ -1506,7 +1636,7 @@ fn unlockErrBuf() void {
 }
 
 /// Opens the message of an allocation the transient cap refused.
-pub const transient_cap_tag = "[mlx-transient-cap]";
+pub const transient_cap_tag = "[tensor-transient-cap]";
 
 /// In the message of an allocation the engine's pool refused under its cap (`engine.fail`).
 pub const pool_cap_tag = "PoolOverBudget";
@@ -1540,7 +1670,7 @@ var memory_raises = std.atomic.Value(u64).init(0);
 /// Refusals for memory so far, MLX's raises and the engine's pool both: a step that saw this move failed for room,
 /// whatever error it returned and whoever settled the latch since.
 pub fn memoryRefusals() u64 {
-    if (comptime split.call_cooler_extern) return cooler_call.call("mlx_memoryRefusals", .{});
+    if (comptime unit_split.call_cooler_extern) return cooler_call.call("tensor_memoryRefusals", .{});
     return memory_raises.load(.monotonic) + engine.poolRefusals();
 }
 
@@ -1557,26 +1687,26 @@ fn latchMlxError(msg: [*:0]const u8, data: ?*anyopaque) callconv(.c) void {
         mlx_error_len = n;
         mlx_error_latched.store(true, .release);
     }
-    log.atLevel(errorLogLevel(span), "[mlx] {s}\n", .{span});
+    log_mod.atLevel(errorLogLevel(span), "[mlx] {s}\n", .{span});
 }
 
 /// Text of the refusal a probe on this thread is about to provoke and will settle itself (it names its step in a
 /// line of its own): MLX's raise of it is logged at debug, not as an error.
-pub const expected_refusal_tls = shared_cell.SharedThreadLocal(?[]const u8, "mlx_expected_refusal", null);
+pub const expected_refusal_tls = shared_cell.SharedThreadLocal(?[]const u8, "tensor_expected_refusal", null);
 pub const side_cache_enrolled_cell = shared_cell.Shared(?*anyopaque, "side_cache_enrolled", null);
 
 pub inline fn setExpectedRefusal(v: ?[]const u8) void {
     expected_refusal_tls.get().* = v;
 }
 
-fn errorLogLevel(span: []const u8) log.Level {
+fn errorLogLevel(span: []const u8) log_mod.Level {
     const want = expected_refusal_tls.get().* orelse return .err;
     return if (std.mem.indexOf(u8, span, want) != null) .debug else .err;
 }
 
 /// True when an MLX call has failed since the last `takeError`.
 pub fn errorPending() bool {
-    if (comptime split.call_cooler_extern) return cooler_call.call("mlx_errorPending", .{});
+    if (comptime unit_split.call_cooler_extern) return cooler_call.call("tensor_errorPending", .{});
     return mlx_error_latched.load(.acquire);
 }
 
@@ -1584,18 +1714,18 @@ pub fn errorPending() bool {
 /// null. A slot finish must not answer 200 over a failed forward, yet must leave the latch
 /// for the decode-tick wrapper that fails the rest of a batched group.
 pub fn peekErrorName() ?[]const u8 {
-    if (comptime split.call_cooler_extern) return cooler_call.call("mlx_peekErrorName", .{});
+    if (comptime unit_split.call_cooler_extern) return cooler_call.call("tensor_peekErrorName", .{});
     if (!mlx_error_latched.load(.acquire)) return null;
     lockErrBuf();
     defer unlockErrBuf();
     const msg = mlx_error_buf[0..mlx_error_len];
     if (mlxErrorIsTransientCap(msg)) return "TransientCapExceeded";
-    return if (mlxErrorIsMemory(msg)) "OutOfMemory" else "MlxFailure";
+    return if (mlxErrorIsMemory(msg)) "OutOfMemory" else "TensorFailure";
 }
 
 /// Consume the latched message into `buf` (copied), clearing the latch.
 pub fn takeError(buf: []u8) ?[]const u8 {
-    if (comptime split.call_cooler_extern) return cooler_call.call("mlx_takeError", .{buf});
+    if (comptime unit_split.call_cooler_extern) return cooler_call.call("tensor_takeError", .{buf});
     if (!mlx_error_latched.load(.acquire)) return null;
     lockErrBuf();
     defer unlockErrBuf();
@@ -1608,13 +1738,13 @@ pub fn takeError(buf: []u8) ?[]const u8 {
 
 /// Whether an error is latched, left for its reader.
 pub fn errorLatched() bool {
-    if (comptime split.call_cooler_extern) return cooler_call.call("mlx_errorLatched", .{});
+    if (comptime unit_split.call_cooler_extern) return cooler_call.call("tensor_errorLatched", .{});
     return mlx_error_latched.load(.acquire);
 }
 
 /// The latched message copied into `buf` without clearing it, for a log line that names the cause of a failure.
 pub fn peekErrorMessage(buf: []u8) ?[]const u8 {
-    if (comptime split.call_cooler_extern) return cooler_call.call("mlx_peekErrorMessage", .{buf});
+    if (comptime unit_split.call_cooler_extern) return cooler_call.call("tensor_peekErrorMessage", .{buf});
     if (!mlx_error_latched.load(.acquire)) return null;
     lockErrBuf();
     defer unlockErrBuf();
@@ -1635,7 +1765,7 @@ pub fn threadgroupLimit(msg: []const u8) ?u32 {
 
 /// Consume the latch and return its limit when it is a threadgroup-size refusal; any other error stays latched.
 pub fn takeThreadgroupLimit() ?u32 {
-    if (comptime split.call_cooler_extern) return cooler_call.call("mlx_takeThreadgroupLimit", .{});
+    if (comptime unit_split.call_cooler_extern) return cooler_call.call("tensor_takeThreadgroupLimit", .{});
     if (!mlx_error_latched.load(.acquire)) return null;
     lockErrBuf();
     defer unlockErrBuf();
@@ -1647,7 +1777,7 @@ pub fn takeThreadgroupLimit() ?u32 {
 
 /// Consume the latch only when its message contains `needle`; any other error stays latched.
 pub fn takeErrorIf(needle: []const u8) bool {
-    if (comptime split.call_cooler_extern) return cooler_call.call("mlx_takeErrorIf", .{needle});
+    if (comptime unit_split.call_cooler_extern) return cooler_call.call("tensor_takeErrorIf", .{needle});
     if (!mlx_error_latched.load(.acquire)) return false;
     lockErrBuf();
     defer unlockErrBuf();
@@ -1659,7 +1789,7 @@ pub fn takeErrorIf(needle: []const u8) bool {
 
 /// Drop a latch a best-effort op raised and its caller already reported, so an
 /// optional write or a diagnostic can never become an unrelated request's
-/// `MlxFailure`. `had_error` is the caller's `errorPending()` from BEFORE the op:
+/// `TensorFailure`. `had_error` is the caller's `errorPending()` from BEFORE the op:
 /// an error that was already latched belongs to someone else and stays.
 pub fn dropLatchedErrorUnless(had_error: bool) void {
     if (!had_error and errorPending()) {
@@ -1688,7 +1818,7 @@ const FaultSite = struct {
             v = std.fmt.parseInt(u64, std.mem.span(pz), 10) catch 0;
         }
         self.at = v;
-        if (v > 0) log.warn("[mlx] FAULT INJECTION armed: {s}=#{d}\n", .{ self.env, v });
+        if (v > 0) log_mod.warn("[mlx] FAULT INJECTION armed: {s}=#{d}\n", .{ self.env, v });
         return v;
     }
 
@@ -1710,7 +1840,7 @@ const FaultSite = struct {
 var fault_chunk = FaultSite{ .env = "SUSHI_TENSOR_FAULT_CHUNK", .legacy_env = "SUSHI_MLX_FAULT_CHUNK", .msg = FAULT_CHUNK_MSG };
 var fault_step = FaultSite{ .env = "SUSHI_TENSOR_FAULT_STEP", .legacy_env = "SUSHI_MLX_FAULT_STEP", .msg = FAULT_STEP_MSG };
 
-pub const LatchError = error{ TransientCapExceeded, OutOfMemory, MlxFailure };
+pub const LatchError = error{ TransientCapExceeded, OutOfMemory, TensorFailure };
 
 comptime {
     err_name.assertKnown(LatchError);
@@ -1718,14 +1848,14 @@ comptime {
 }
 
 /// Consume a latched failure: `error.TransientCapExceeded` for a refused allocation, `error.OutOfMemory`
-/// for the memory class, else `error.MlxFailure`.
+/// for the memory class, else `error.TensorFailure`.
 fn consumeLatch() LatchError!void {
     if (!mlx_error_latched.load(.acquire)) return;
     var buf: [512]u8 = undefined;
     const msg = takeError(&buf) orelse return;
     if (mlxErrorIsTransientCap(msg)) return error.TransientCapExceeded;
     if (mlxErrorIsMemory(msg)) return error.OutOfMemory;
-    return error.MlxFailure;
+    return error.TensorFailure;
 }
 
 /// A caught failure settled for its report: the error it is reported as, and the restriction behind it when one was
@@ -1746,7 +1876,7 @@ pub fn settledErrorDetail(err: anyerror, buf: []u8) SettledDetail {
 }
 
 /// The error a caught failure is reported as, its latch settled whatever the error: on the inference thread a latch
-/// pending at a failure is that failure's cause (`check`'s `MlxError`, an engine maker's `HostArrayRefused`), and left
+/// pending at a failure is that failure's cause (`check`'s `TensorError`, an engine maker's `HostArrayRefused`), and left
 /// set it fails the next request's first checkpoint. A refusal or a Metal out-of-memory behind it is that failure.
 pub fn settledError(err: anyerror) anyerror {
     var buf: [512]u8 = undefined;
@@ -1760,7 +1890,7 @@ pub fn settledErrorName(err: anyerror) []const u8 {
 /// The end of a unit of a request's work that returned no error (a prefill, a decode tick): a latch a step of it left
 /// fails the unit here, not the next request.
 pub fn checkLatch() LatchError!void {
-    if (comptime split.call_cooler_extern) return cooler_call.call("mlx_checkLatch", .{});
+    if (comptime unit_split.call_cooler_extern) return cooler_call.call("tensor_checkLatch", .{});
     return consumeLatch();
 }
 
@@ -1769,12 +1899,12 @@ pub fn checkLatch() LatchError!void {
 pub fn settleHandled(what: []const u8) void {
     var buf: [512]u8 = undefined;
     const msg = takeError(&buf) orelse return;
-    log.warn("{s} left an MLX error, settled: {s}\n", .{ what, msg });
+    log_mod.warn("{s} left an MLX error, settled: {s}\n", .{ what, msg });
 }
 
 /// Prefill checkpoint: once per chunk plus once after the last.
 pub fn checkError() LatchError!void {
-    if (comptime split.call_cooler_extern) return cooler_call.call("mlx_checkError", .{});
+    if (comptime unit_split.call_cooler_extern) return cooler_call.call("tensor_checkError", .{});
     fault_chunk.maybeFire();
     return consumeLatch();
 }
@@ -1782,14 +1912,14 @@ pub fn checkError() LatchError!void {
 /// Decode checkpoint: once per decode tick, after the forward. Without it a failed decode
 /// forward finished 200 with garbage and handed the latch to the NEXT request's prefill.
 pub fn checkErrorDecode() LatchError!void {
-    if (comptime split.call_cooler_extern) return cooler_call.call("mlx_checkErrorDecode", .{});
+    if (comptime unit_split.call_cooler_extern) return cooler_call.call("tensor_checkErrorDecode", .{});
     fault_step.maybeFire();
     return consumeLatch();
 }
 
 /// Latches an error of the engine's own as an mlx-c error is latched.
 pub fn latchError(msg: [:0]const u8) void {
-    if (comptime split.call_cooler_extern) return cooler_call.call("mlx_latchError", .{msg});
+    if (comptime unit_split.call_cooler_extern) return cooler_call.call("tensor_latchError", .{msg});
     latchMlxError(msg.ptr, null);
 }
 
@@ -1807,11 +1937,11 @@ pub fn resetFaultChunkForTest() void {
 test "a refusal the thread's probe expects logs at debug, any other error and an unexpected one as errors" {
     const t = std.testing;
     const refusal = "[engine] Thread group size (1024) is greater than the maximum allowed threads per threadgroup (832).";
-    try t.expectEqual(log.Level.err, errorLogLevel(refusal));
+    try t.expectEqual(log_mod.Level.err, errorLogLevel(refusal));
     setExpectedRefusal("Thread group size");
     defer setExpectedRefusal(null);
-    try t.expectEqual(log.Level.debug, errorLogLevel(refusal));
-    try t.expectEqual(log.Level.err, errorLogLevel("[matmul] Last dimension of first input must match."));
+    try t.expectEqual(log_mod.Level.debug, errorLogLevel(refusal));
+    try t.expectEqual(log_mod.Level.err, errorLogLevel("[matmul] Last dimension of first input must match."));
 }
 
 test "a threadgroup-size refusal names the pipeline limit and only it is consumed" {
@@ -1857,7 +1987,7 @@ test "the latch turns an mlx-c error into a Zig error instead of exiting, once" 
     try checkError();
 
     latchErrorForTest("[matmul] Last dimension of first input must match.");
-    try expectError(error.MlxFailure, checkError());
+    try expectError(error.TensorFailure, checkError());
     try t.expect(!errorPending());
 }
 
@@ -1879,12 +2009,12 @@ test "the injected MLX error costs ONE checkError and the engine keeps working a
     const data = [_]f32{ 1.5, 2.5 };
     const a = mlx_array_new_data(@ptrCast(&data), &shape, 1, .float32);
     defer _ = mlx_array_free(a);
-    var sum = mlx_array_new();
-    defer _ = mlx_array_free(sum);
-    try t.expectEqual(@as(c_int, 0), mlx_sum(&sum, a, false, s));
-    _ = mlx_array_eval(sum);
+    var sum_arr = mlx_array_new();
+    defer _ = mlx_array_free(sum_arr);
+    try t.expectEqual(@as(c_int, 0), mlx_sum(&sum_arr, a, false, s));
+    _ = mlx_array_eval(sum_arr);
     var out: f32 = 0;
-    _ = mlx_array_item_float32(&out, sum);
+    _ = mlx_array_item_float32(&out, sum_arr);
     try t.expectApproxEqAbs(@as(f32, 4.0), out, 1e-6);
     try checkError();
 }
@@ -1904,8 +2034,8 @@ test "peekErrorName names the class WITHOUT consuming the latch" {
     try t.expect(peekErrorName() == null);
 
     latchErrorForTest("[matmul] Last dimension of first input must match.");
-    try t.expectEqualStrings("MlxFailure", peekErrorName().?);
-    try expectError(error.MlxFailure, checkErrorDecode());
+    try t.expectEqualStrings("TensorFailure", peekErrorName().?);
+    try expectError(error.TensorFailure, checkErrorDecode());
     try t.expect(peekErrorName() == null);
 }
 
@@ -1927,12 +2057,12 @@ test "a DECODE-time MLX failure is attributed to the decoding request, not the n
     try t.expect(!errorPending());
 }
 
-test "a failure caught as MlxError settles the latch, so the next request's first checkpoint is clean" {
+test "a failure caught as TensorError settles the latch, so the next request's first checkpoint is clean" {
     const t = std.testing;
     resetFaultChunkForTest();
     defer resetFaultChunkForTest();
 
-    // The real route: a routed op fails, latches, and `check` returns MlxError.
+    // The real route: a routed op fails, latches, and `check` returns TensorError.
     const s = gpuStream();
     defer _ = mlx_stream_free(s);
     const shape = [_]c_int{4};
@@ -1942,21 +2072,21 @@ test "a failure caught as MlxError settles the latch, so the next request's firs
     const bad = [_]c_int{ 3, 3 };
     var out = mlx_array_new();
     defer _ = mlx_array_free(out);
-    try expectError(error.MlxError, check(mlx_reshape(&out, a, &bad, 2, s)));
+    try expectError(error.TensorError, check(mlx_reshape(&out, a, &bad, 2, s)));
     try t.expect(errorPending());
 
-    try t.expectEqualStrings("MlxError", settledErrorName(error.MlxError));
+    try t.expectEqualStrings("TensorError", settledErrorName(error.TensorError));
     try t.expect(!errorPending());
     try checkError();
 }
 
-test "a Metal out-of-memory behind an MlxError is a memory failure and leaves no latch" {
+test "a Metal out-of-memory behind a TensorError is a memory failure and leaves no latch" {
     const t = std.testing;
     resetFaultChunkForTest();
     defer resetFaultChunkForTest();
 
     latchErrorForTest("[METAL] Command buffer execution failed: Insufficient Memory (kIOGPUCommandBufferCallbackErrorOutOfMemory). at transforms.cpp:73");
-    try t.expectEqualStrings("OutOfMemory", settledErrorName(error.MlxError));
+    try t.expectEqualStrings("OutOfMemory", settledErrorName(error.TensorError));
     try t.expect(!errorPending());
     try checkError();
     try checkErrorDecode();
@@ -1967,7 +2097,7 @@ test "settledErrorName takes the latch whatever the error, and names a refusal b
     resetFaultChunkForTest();
     defer resetFaultChunkForTest();
 
-    try t.expectEqualStrings("MlxError", settledErrorName(error.MlxError));
+    try t.expectEqualStrings("TensorError", settledErrorName(error.TensorError));
     try t.expectEqualStrings("Cancelled", settledErrorName(error.Cancelled));
     latchErrorForTest("[matmul] Last dimension of first input must match.");
     try t.expectEqualStrings("Cancelled", settledErrorName(error.Cancelled));
@@ -1999,13 +2129,13 @@ test "settledErrorDetail surfaces a refusal reason, drains it, and keeps the lat
 
     // The latch's mapping is preserved, and its message is the detail.
     latchErrorForTest(transient_cap_tag ++ " Allocating 4096 bytes needs 8192 bytes of transient memory; the limit is 4096.");
-    const cap = settledErrorDetail(error.MlxError, &buf);
+    const cap = settledErrorDetail(error.TensorError, &buf);
     try t.expectEqual(error.TransientCapExceeded, cap.err);
     try t.expect(cap.detail != null);
     try t.expect(!errorPending());
 
     latchErrorForTest("[METAL] Command buffer execution failed: Insufficient Memory (kIOGPUCommandBufferCallbackErrorOutOfMemory). at transforms.cpp:73");
-    const oom = settledErrorDetail(error.MlxError, &buf);
+    const oom = settledErrorDetail(error.TensorError, &buf);
     try t.expectEqual(error.OutOfMemory, oom.err);
     try t.expect(!errorPending());
 
@@ -2039,7 +2169,7 @@ test "a transient-cap refusal is its own failure, at every checkpoint, and is co
     try t.expect(!errorPending());
 
     latchErrorForTest(refusal);
-    try t.expectEqualStrings("TransientCapExceeded", settledErrorName(error.MlxError));
+    try t.expectEqualStrings("TransientCapExceeded", settledErrorName(error.TensorError));
     try t.expect(!errorPending());
 }
 
@@ -2118,7 +2248,7 @@ test "a minified kernel gives the bytes of the same kernel as written" {
         .{ .hdr = min.header, .body = min.source },
     };
     for (variants, 0..) |v, which| {
-        const full = try std.fmt.allocPrintSentinel(alloc,
+        const full_src = try std.fmt.allocPrintSentinel(alloc,
             \\#include <metal_stdlib>
             \\using namespace metal;
             \\{s}
@@ -2130,8 +2260,8 @@ test "a minified kernel gives the bytes of the same kernel as written" {
             \\}}
             \\
         , .{ v.hdr, v.body }, 0);
-        defer alloc.free(full);
-        const lib = try dev.compileSource(full, true);
+        defer alloc.free(full_src);
+        const lib = try dev.compileSource(full_src, true);
         defer lib.release();
         const pipe = try dev.pipelineOf(lib, "sushi_minify_probe");
         defer pipe.release();

@@ -7,7 +7,7 @@
 //! (`mlx`, `log`, `load_clock`, `expert_io`, `io_util`, `expert_quant`, `expert_plan`).
 //! Never imports `expert_stream.zig`, runtime/server callers, or architecture modules.
 const std = @import("std");
-const mlx = @import("../mlx.zig");
+const mlx = @import("../tensor.zig");
 const log = @import("../log.zig");
 const load_clock = @import("../load_clock.zig");
 const io_mod = @import("../expert_io.zig");

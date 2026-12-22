@@ -2,7 +2,7 @@
 //! every arch's fused kernels, so it is named by capability. The launch's outputs belong to the caller.
 const std = @import("std");
 const msl = @import("kernels/msl/metal_def.zig");
-const mlx = @import("mlx.zig");
+const mlx = @import("tensor.zig");
 
 pub const A = mlx.mlx_array;
 pub const Tmpl = struct { name: [*:0]const u8, v: c_int };

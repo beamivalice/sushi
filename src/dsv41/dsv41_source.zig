@@ -3,7 +3,7 @@
 //! and the Engram tables are not part of it; the DSpark stages (`mtp.*`, experts included) and the vision tower
 //! (with the trunk's image routing biases) load only when asked for.
 const std = @import("std");
-const mlx = @import("../mlx.zig");
+const mlx = @import("../tensor.zig");
 const model = @import("../model.zig");
 const model_weights = @import("../model_weights.zig");
 const expert_io = @import("../expert_io.zig");

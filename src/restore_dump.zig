@@ -1,5 +1,5 @@
 const std = @import("std");
-const mlx = @import("mlx.zig");
+const mlx = @import("tensor.zig");
 const st = @import("safetensors.zig");
 const trunk = @import("trunk.zig");
 const log = @import("log.zig");
@@ -53,7 +53,7 @@ pub fn dumpRestoreIfEnabled(
     const dir = dumpRestoreDir() orelse return null;
     const n = dump_seq.fetchAdd(1, .monotonic) + 1;
     // A failed save raises inside mlx and our handler latches it; a diagnostic
-    // must never turn into the request's MlxFailure, so drop what it set.
+    // must never turn into the request's TensorFailure, so drop what it set.
     const had_error = mlx.errorPending();
     dumpRestore(dir, n, cache, ssm, s, meta) catch |err| {
         log.warn("  [hot-cache] restore dump failed: {s}\n", .{@errorName(err)});

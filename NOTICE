@@ -241,7 +241,7 @@ Ported after the 2026-09-17 detach; each site names its upstream pull request:
     each stored capture state to the next token as sushi's capture kernel does;
     the Hadamard norm-gate-rotate kernel is not ported.
   * GDN verify norm-gate and rollback-history folding (`src/qwen4/gdn_decode.zig`,
-    `src/trunk.zig`, `src/mlx.zig`), from mlx-serve #558 by Samuel Reed
+    `src/trunk.zig`, `src/tensor.zig`), from mlx-serve #558 by Samuel Reed
     (@STRML). Modifications: bf16-only with sushi's per-token state rounding;
     the pipeline probe uses independent dummy inputs to preserve deferred PLE,
     and the default dispatch serves two rows only.

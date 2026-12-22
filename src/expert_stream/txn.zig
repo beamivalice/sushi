@@ -5,7 +5,7 @@
 //! low-level modules (`mlx`, `tensor/core`, `fill_marks`, `expert_io`, `expert_quant`, `sushi_trellis`).
 //! Never imports `expert_stream.zig`, `prefetch.zig`, or architecture modules.
 const std = @import("std");
-const mlx = @import("../mlx.zig");
+const mlx = @import("../tensor.zig");
 const core = @import("../tensor/core.zig");
 const fill_marks = @import("../fill_marks.zig");
 const io_mod = @import("../expert_io.zig");

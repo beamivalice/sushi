@@ -2,7 +2,7 @@
 //! Never carries `test` blocks (per `testsuite.md`).
 const std = @import("std");
 const api = @import("../tensor/api.zig");
-const Ops = @import("../mlx_ops.zig").Ops;
+const Ops = @import("../tensor_ops.zig").Ops;
 const step5_attn = @import("step5_attn.zig");
 const fwd = @import("step5_forward.zig");
 const report = @import("../ubench_report.zig");

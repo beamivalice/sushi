@@ -7,7 +7,7 @@
 //! `restore_dump.zig`, or `model.zig`.
 
 const std = @import("std");
-const mlx = @import("mlx.zig");
+const mlx = @import("tensor.zig");
 const trunk_mod = @import("trunk.zig");
 const kv_quant = @import("kv_quant.zig");
 const kv_disk_types = @import("kv_disk_types.zig");

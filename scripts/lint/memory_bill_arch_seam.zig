@@ -4,7 +4,7 @@
 //!
 //! 1. `@import(...)` guard (fail-closed on non-literal imports):
 //!    - Forbids importing any concrete architecture folder (`src/<arch>/...`).
-//!    - Forbids importing `src/mlx.zig` or `src/metal.zig` (host-tier invariant).
+//!    - Forbids importing `src/tensor.zig` or `src/metal.zig` (host-tier invariant).
 //!    - In `src/memory_bill.zig`, forbids importing `src/arch/registry.zig` directly (dispatch must go
 //!      through `src/arch/memory_bill.zig` or other `src/arch/` seams).
 //! 2. Architecture-name guard across identifiers, string literals, multiline string literals, and
@@ -26,7 +26,7 @@ const guarded_files = [_][]const u8{
 };
 
 const forbidden_runtime = [_][]const u8{
-    "src/mlx.zig",
+    "src/tensor.zig",
     "src/metal.zig",
 };
 

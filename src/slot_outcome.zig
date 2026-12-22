@@ -1,7 +1,7 @@
 const std = @import("std");
 const arch_handle = @import("arch/handle.zig");
 const sched_policy = @import("sched_policy.zig");
-const mlx = @import("mlx.zig");
+const mlx = @import("tensor.zig");
 const generate_mod = @import("generate.zig");
 const spec_types = @import("spec_types.zig");
 const spec_dispatch = @import("arch/spec_dispatch.zig");
@@ -661,9 +661,9 @@ test "a finish over a latched MLX failure ends the request as an ERROR, never a 
     try testing.expect(Slot.errorNameIsMemory(poisoned.errored.?));
 
     var shape = Stub{};
-    publishSlotTerminator(shape.sink(), "length", "MlxFailure");
+    publishSlotTerminator(shape.sink(), "length", "TensorFailure");
     try testing.expect(shape.finished == null);
-    try testing.expectEqualStrings("MlxFailure", shape.errored.?);
+    try testing.expectEqualStrings("TensorFailure", shape.errored.?);
     try testing.expect(!Slot.errorNameIsMemory(shape.errored.?));
 }
 
@@ -824,7 +824,7 @@ test "outcome: a normal completion is success once while complete() sets detache
 test "outcome: a mid-decode generation error counts failed and leaves the histograms alone" {
     var m = metrics_mod.Metrics.init();
     var s = OutcomeStub{};
-    s.fail("MlxFailure");
+    s.fail("TensorFailure");
     s.complete();
     recordStubCleanup(&m, &s);
     try expectOutcomes(&m, 0, 0, 1, 0);
@@ -849,7 +849,7 @@ test "outcome: a finish over a latched MLX failure counts failed, not success" {
 test "outcome: an error followed by a client disconnect is one failure, never two outcomes" {
     var m = metrics_mod.Metrics.init();
     var s = OutcomeStub{};
-    s.fail("MlxFailure");
+    s.fail("TensorFailure");
     recordStubCleanup(&m, &s);
     s.complete();
     recordStubCleanup(&m, &s);
@@ -889,7 +889,7 @@ test "outcome: a request ended by its own stop sequence is a success, a disconne
 
     var stop_then_error = OutcomeStub{};
     stop_then_error.stop_hit.store(true, .release);
-    stop_then_error.fail("MlxFailure");
+    stop_then_error.fail("TensorFailure");
     recordStubCleanup(&m, &stop_then_error);
     try expectOutcomes(&m, 1, 1, 1, 0);
 }
@@ -969,7 +969,7 @@ test "outcome: a continuation that fails fails the one request its head began" {
     head.finishHolding(&m, "stop");
     var cont = OutcomeStub{ .request_id = 8, .continuation_of = Head.ofStub(&head, 0) };
     handOverStub(&head);
-    cont.fail("MlxFailure");
+    cont.fail("TensorFailure");
     cont.complete();
     recordStubCleanup(&m, &cont);
     head.complete();
@@ -1080,7 +1080,7 @@ test "outcome: the live gauge counts an EOS finish and an errored one once, each
     const active = [_]*OutcomeStub{ &done, &broke };
     try g.publish(active[0..], 42);
     done.finish(&m, "stop");
-    broke.fail("MlxFailure");
+    broke.fail("TensorFailure");
     try g.publish(active[0..], 0);
     done.complete();
     broke.complete();
@@ -1117,7 +1117,7 @@ test "spec totals: a slot that errors mid-decode keeps its rounds once, in the t
     var m = metrics_mod.Metrics.init();
     const before = spec_stats.shared().process.snapshot().modes[1];
     var s = OutcomeStub{ .legacy_gen = .{ .totals = .{ .rounds = 5, .drafted = 15, .accepted = 11 } } };
-    s.fail("MlxFailure");
+    s.fail("TensorFailure");
     s.complete();
     finishSpecAtCleanupStub(&s);
     recordStubCleanup(&m, &s);
@@ -1158,7 +1158,7 @@ test "request log: a request that ends during prefill logs the tokens it forward
     var cancelled = OutcomeStub{ .request_id = 1, .prompt_tokens = 0, .cached_tokens = 700, .prefill_computed = 4096 };
     cancelled.finish(&m, "cancelled");
     var failed = OutcomeStub{ .request_id = 2, .prompt_tokens = 0, .prefill_computed = 8192 };
-    failed.fail("MlxFailure");
+    failed.fail("TensorFailure");
     failed.complete();
     recordStubCleanup(&m, &failed);
     var refused = OutcomeStub{ .request_id = 3, .prompt_tokens = 0 };
@@ -1202,7 +1202,7 @@ test "request log: a disconnect, an error and a refusal each log once under thei
     gone.complete();
     recordStubCleanup(&m, &gone);
     var failed = OutcomeStub{ .request_id = 2 };
-    failed.fail("MlxFailure");
+    failed.fail("TensorFailure");
     failed.complete();
     recordStubCleanup(&m, &failed);
     recordStubCleanup(&m, &failed);
@@ -1482,7 +1482,7 @@ test "outcome: normal finish or errored complete detaches without setting cancel
 test "finishSlot trims Cooler pool free list on engine stream" {
     try mlx.requireGpu();
     const trunk = @import("trunk.zig");
-    const mlx_pages = @import("mlx_pages.zig");
+    const mlx_pages = @import("tensor_pages.zig");
 
     const s = mlx.engine.stream();
     const eng_was = mlx.engine.enabled;

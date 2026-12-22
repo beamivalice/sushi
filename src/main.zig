@@ -1,7 +1,7 @@
 const std = @import("std");
 const pipeline_manifest = @import("pipeline_manifest.zig");
-// pub: src/exl3 reaches mlx, log, io_util, unit_split, and unit_call through its host root.
-pub const mlx = @import("mlx.zig");
+// pub: src/trellis reaches tensor, log, io_util, unit_split, and unit_call through its host root.
+pub const tensor = @import("tensor.zig");
 const gpu_mem = @import("gpu_mem.zig");
 pub const io_util = @import("io_util.zig");
 pub const unit_split = @import("unit_split.zig");
@@ -29,8 +29,8 @@ pub const removedFlagRefusal = cli_flags.removedFlagRefusal;
 
 /// What a load asks the device, asked once before any load: a load that is the engine's then asks MLX nothing.
 fn settleDeviceReads() void {
-    if (mlx.noGpuBackend()) return;
-    _ = mlx.maxRecommendedWorkingSet();
+    if (tensor.noGpuBackend()) return;
+    _ = tensor.maxRecommendedWorkingSet();
     _ = @import("sushi_device").current();
 }
 
@@ -87,13 +87,13 @@ pub fn initProcess(io: std.Io, uses_gpu: bool) void {
     // Bound MLX's reclaimable buffer pool before anything can allocate. ONCE,
     // above every GPU subcommand branch — a per-serve-path call is how
     // `runHeadlessServe` (the mode the app always launches) silently ate the
-    // launch flags. See server.mlxCacheLimitBytes for why MLX's own default
-    // (~121 GB on a 128 GB Mac) is no defense.
+    // launch flags. See billing/machine.poolFreeCapBytes for why an uncapped
+    // free pool is no defense.
     if (uses_gpu) {
         gpu_mem.applyPoolFreeCap();
         gpu_mem.initGpuMemory();
         // The engine's own reading of the GPU, on the main thread before any other asks.
-        _ = mlx.engine.matrixUnits();
+        _ = tensor.engine.matrixUnits();
         settleDeviceReads();
     }
     // Resolve lazily-cached env reads on the main thread before other threads exist.
@@ -164,16 +164,16 @@ pub fn serveDispatched(allocator: std.mem.Allocator, io: std.Io, dispatch: *cli_
 }
 
 test "the device reads a load makes are asked before it: under a hold they ask MLX nothing" {
-    try mlx.requireGpu();
+    try tensor.requireGpu();
     const trellis_kernels = @import("sushi_trellis").kernels;
-    mlx.forgetDeviceForTest();
+    tensor.forgetDeviceForTest();
     settleDeviceReads();
-    const was = mlx.engine.enabled;
-    mlx.engine.enabled = true;
+    const was = tensor.engine.enabled;
+    tensor.engine.enabled = true;
     defer @import("test_support.zig").restoreEngine(was);
-    mlx.engine.hold();
+    tensor.engine.hold();
     defer @import("arch/handle.zig").engineHoldEnd();
-    try std.testing.expect(!mlx.noGpuBackend());
-    try std.testing.expect(mlx.maxRecommendedWorkingSet() > 0);
+    try std.testing.expect(!tensor.noGpuBackend());
+    try std.testing.expect(tensor.maxRecommendedWorkingSet() > 0);
     _ = trellis_kernels.gemmNaxOn();
 }

@@ -4,7 +4,7 @@
 //! Every exported signature is comptime-checked against `media_call.Sigs`, and every shared
 //! value-type layout is comptime-checked field-for-field via `media_types.assertIdenticalLayout`.
 const std = @import("std");
-const mlx = @import("mlx.zig");
+const mlx = @import("tensor.zig");
 const chat_mod = @import("chat.zig");
 const model_mod = @import("model.zig");
 const model_weights = @import("model_weights.zig");

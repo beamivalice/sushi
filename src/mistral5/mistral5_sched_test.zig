@@ -3,7 +3,7 @@
 //! never pull `src/scheduler.zig` or `src/arch/sched.zig` into their compile closures.
 const std = @import("std");
 const api = @import("../tensor/api.zig");
-const mlx = @import("../mlx.zig");
+const mlx = @import("../tensor.zig");
 const group_policy = @import("../group_spec_policy.zig");
 const generate = @import("../generate.zig");
 const Generator = generate.Generator;

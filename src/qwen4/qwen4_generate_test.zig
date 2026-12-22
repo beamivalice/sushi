@@ -1,7 +1,7 @@
 const std = @import("std");
 const testTrunk = @import("../test_support.zig").testTrunk;
 const cost_profile = @import("qwen4_cost_profile.zig");
-const mlx = @import("../mlx.zig");
+const mlx = @import("../tensor.zig");
 const qwen4_qsa_state = @import("qwen4_qsa_state.zig");
 const trunk = @import("../trunk.zig");
 const qwen4_forward = @import("qwen4_forward.zig");
@@ -716,7 +716,7 @@ test "acceptance failure restores every unfinished row after verify returns" {
     const result = mtp_round.mtpGroupAccept(&gens, &ptrs);
     mlx.fault.disarm();
     try testing.expect(mlx.fault.didFire());
-    try expectError(error.MlxError, result);
+    try expectError(error.TensorError, result);
     for (&states, 0..) |*state, i| {
         state.*.?.deinit(a);
         state.* = null;
@@ -1946,7 +1946,7 @@ test "qwen4MtpStateNew starts with clean QSA reservation metadata instead of inh
 test "qwen4: qwen4MtpShrinkToRows settles and evicts oversized stores under a tight cap, shrinks detached views, and guards empty shapes" {
     try mlx.requireGpu();
     const core = @import("../tensor/core.zig");
-    const mlx_pages = @import("../mlx_pages.zig");
+    const mlx_pages = @import("../tensor_pages.zig");
     defer mlx.engine.budget(std.math.maxInt(u64)) catch {};
 
     const s = mlx.engine.stream();

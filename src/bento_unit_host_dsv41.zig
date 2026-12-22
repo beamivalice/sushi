@@ -1,9 +1,9 @@
-//! Minimal scoped `mlx_host` root for `bento_dsv41.o` (`src/bento/arch_dsv41_unit.zig`).
+//! Minimal scoped `tensor_host` root for `bento_dsv41.o` (`src/bento/arch_dsv41_unit.zig`).
 //!
 //! Exposes core host leaves + DeepSeek-V4.1 convert/fold dependencies (`tokenizer`,
 //! `model_parse`, `model_weights`, `trunk`, `dsv41_{model,state,config,source}`).
 //! Imports ZERO `qwen4/*`, ZERO `step5/*`, ZERO `mistral5/*`, ZERO `kld`, and ZERO `imatrix`.
-pub const mlx = @import("mlx.zig");
+pub const tensor = @import("tensor.zig");
 pub const metal = @import("metal.zig");
 pub const timeline = @import("timeline_trace.zig");
 pub const log = @import("log.zig");

@@ -12,7 +12,7 @@
 //!    (`adapter_core_sha256`, `adapter_coda_sha256`, `base_trunk_sha256`, `codec`, `rate_n`, `quantizer`,
 //!    `lora_scale`, `core_start`, `core_end`, `coda_layers`, `calib_rows`).
 const std = @import("std");
-const host = @import("mlx_host");
+const host = @import("tensor_host");
 const api = @import("sushi_trellis");
 const format = api.format;
 const calib = @import("../core/calib.zig");

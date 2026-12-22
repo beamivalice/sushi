@@ -1,6 +1,6 @@
 const std = @import("std");
 const io_util = @import("io_util.zig");
-const mlx = @import("mlx.zig");
+const mlx = @import("tensor.zig");
 const gpu_mem = @import("gpu_mem.zig");
 const log = @import("log.zig");
 const model_mod = @import("model.zig");

@@ -4,7 +4,7 @@
 //! finish dispatches did moves into the neighbour that reads the partials: the SwiGLU mid is built from the gate/up
 //! partials while the down kernel prepares its input, and the finish reduce sums the down partials.
 const std = @import("std");
-const mlx = @import("mlx_host").mlx;
+const mlx = @import("tensor_host").tensor;
 const exl3 = @import("expert_trellis.zig");
 const kernels = @import("expert_trellis_kernels.zig");
 const src_f16 = @import("kernels_source_f16.zig");

@@ -46,7 +46,7 @@ const layers = [_]Layer{
 };
 
 const host_leaf_forbidden_runtime = [_][]const u8{
-    "src/mlx.zig",
+    "src/tensor.zig",
     "src/trunk.zig",
     "src/model_handle.zig",
     "src/gpu_mem.zig",

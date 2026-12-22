@@ -4,11 +4,11 @@
 //! `Step5ForConditionalGeneration` + `Step5VisionEncoder`). Tests skip cleanly if `STEP5_BF16_TINY` is unset.
 const std = @import("std");
 const testing = std.testing;
-const mlx = @import("../mlx.zig");
+const mlx = @import("../tensor.zig");
 const test_support = @import("../test_support.zig");
 const model_weights = @import("../model_weights.zig");
 const kv_quant = @import("../kv_quant.zig");
-const Ops = @import("../mlx_ops.zig").Ops;
+const Ops = @import("../tensor_ops.zig").Ops;
 const custom = @import("../tensor/metallib_custom.zig");
 const step5_config = @import("step5_config.zig");
 const step5_norm = @import("step5_norm.zig");

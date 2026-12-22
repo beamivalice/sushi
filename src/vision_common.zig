@@ -2,7 +2,7 @@
 //! Pillow-compatible resampling and the Qwen2-VL patch layout.
 
 const std = @import("std");
-const mlx = @import("mlx.zig");
+const mlx = @import("tensor.zig");
 const vt = @import("vision_common_types.zig");
 
 /// Qwen3VLImageProcessor fallbacks (processing_qwen3_vl.py:96-98). Checkpoint

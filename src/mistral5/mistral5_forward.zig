@@ -1,7 +1,7 @@
 //! Hybrid decode. A block owns one mixer and at most one FFN.
 const std = @import("std");
 const api = @import("../tensor/api.zig");
-const Ops = @import("../mlx_ops.zig").Ops;
+const Ops = @import("../tensor_ops.zig").Ops;
 const Arr = api.Arr;
 const cfg = @import("mistral5_config.zig");
 const W = @import("mistral5_weights.zig");

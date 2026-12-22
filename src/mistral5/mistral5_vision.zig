@@ -2,7 +2,7 @@
 const std = @import("std");
 const fast8 = @import("../fast8_dense.zig");
 const api = @import("../tensor/api.zig");
-const Ops = @import("../mlx_ops.zig").Ops;
+const Ops = @import("../tensor_ops.zig").Ops;
 const mw = @import("../model_weights.zig");
 const st = @import("../safetensors.zig");
 const io_util = @import("../io_util.zig");
@@ -232,7 +232,7 @@ fn loadSpecs(io: std.Io, a: Allocator, aa: Allocator, dir: std.Io.Dir, specs: []
                 .offset = shard.header.data_start + e.offset,
                 .slot = try arena.reserve(bytes),
                 .bytes = bytes,
-                .dtype = dtype.toMlx(),
+                .dtype = dtype.toTensor(),
             });
             if (!quantized) break;
             spec = try weight.scaleSpec(aa);

@@ -1,7 +1,7 @@
 //! Per-token log-probability computation (`TokenLogprob`, `LogprobEntry`, exact f64 log-softmax,
 //! and 8-lane SIMD top-k prefilter). Extracted from `src/generate.zig` for modular decode state.
 const std = @import("std");
-const mlx = @import("../mlx.zig");
+const mlx = @import("../tensor.zig");
 
 pub const LogprobEntry = struct {
     token_id: u32,

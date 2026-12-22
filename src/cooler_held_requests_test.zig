@@ -4,7 +4,7 @@
 
 const std = @import("std");
 const testing = std.testing;
-const mlx = @import("mlx.zig");
+const mlx = @import("tensor.zig");
 const arch_handle = @import("arch/handle.zig");
 const test_support = @import("test_support.zig");
 const arch_sched = @import("arch/sched.zig");

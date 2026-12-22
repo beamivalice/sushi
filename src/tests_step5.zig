@@ -1,8 +1,8 @@
 // Test root for the `step5` domain (`test-step5`).
 // Run with: zig build test -Dmodel=step5 -Dtest-step=test-step5
 
-// src/exl3 and src/bento reach these through `mlx_host`.
-pub const mlx = @import("mlx.zig");
+// src/exl3 and src/bento reach these through `tensor_host`.
+pub const tensor = @import("tensor.zig");
 pub const timeline = @import("timeline_trace.zig");
 pub const log = @import("log.zig");
 pub const io_util = @import("io_util.zig");

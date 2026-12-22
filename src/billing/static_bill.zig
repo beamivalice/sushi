@@ -42,13 +42,13 @@ pub const Before = struct {
     /// `kv_offload_types.slab_bytes` at the load's start (the SSD KV-offload slab pool, symmetric with `slots`).
     kv_slab: u64 = 0,
     metal: u64,
-    mlx: u64,
-    /// The active bytes (`gpu_mem.activeBytes`), MLX's and the engine's.
+    tensor: u64,
+    /// The active bytes (`gpu_mem.activeBytes`).
     active: u64,
 
     pub fn now() Before {
         const m = gpu_mem.metalAllocated();
-        return .{ .held = gpu_mem.engineHeld(), .weights = model_mod.shared().owned_bytes.load(.monotonic), .slots = expert_io.shared().slab_bytes.load(.monotonic), .kv_slab = kv_offload_types.slab_bytes.load(.monotonic), .metal = m.metal, .mlx = m.mlx, .active = gpu_mem.activeBytes() };
+        return .{ .held = gpu_mem.engineHeld(), .weights = model_mod.shared().owned_bytes.load(.monotonic), .slots = expert_io.shared().slab_bytes.load(.monotonic), .kv_slab = kv_offload_types.slab_bytes.load(.monotonic), .metal = m.metal, .tensor = m.tensor, .active = gpu_mem.activeBytes() };
     }
 
     /// What Metal allocated for the load past every buffer the engine and MLX count: the pipelines the warm compiled
@@ -64,8 +64,8 @@ pub const Before = struct {
             b.heldSinceFrom(h, model_mod.shared().owned_bytes.load(.monotonic), expert_io.shared().slab_bytes.load(.monotonic), kv_offload_types.slab_bytes.load(.monotonic)),
             b.metal,
             m.metal,
-            b.mlx,
-            m.mlx,
+            b.tensor,
+            m.tensor,
             b.held.free -| h.free,
             b.held.aliased,
             h.aliased,
@@ -170,7 +170,7 @@ pub fn open(config: *ModelConfig, b: Before) error{OutOfMemory}!u64 {
     // Release idle load-time temporary pool buffers (e.g. stacked STQ fuse, ownBuiltWeights, coarse rerank build)
     // before reading `heldSince` so dead freed buffers are not charged against the ledger's prefill/context room.
     if (comptime !@import("build_options").host_tier) {
-        const mlx = @import("../mlx.zig");
+        const mlx = @import("../tensor.zig");
         mlx.engine.close();
         mlx.engine.trim();
     }
@@ -493,7 +493,7 @@ fn releaseParked(entry: *model_registry.LoadedModel, ask: sched.ParkedAsk) void 
     left = ask.bytes -| (before -| parkedBytes(entry));
     if (left == 0) return;
     if (entry.prefix_cache) |*hc| {
-        if (hc.releaseSessions(left, ask.prompt, ask.has_tools, ask.media_limits, ask.kv, ask.protect_ids, "admission") > 0) @import("../mlx.zig").engine.trim();
+        if (hc.releaseSessions(left, ask.prompt, ask.has_tools, ask.media_limits, ask.kv, ask.protect_ids, "admission") > 0) @import("../tensor.zig").engine.trim();
     }
 }
 

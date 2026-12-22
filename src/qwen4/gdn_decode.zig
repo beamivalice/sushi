@@ -11,7 +11,7 @@
 //! norm-gate-rotate kernel is not ported. The verify fold adapts mlx-serve #558.
 const std = @import("std");
 const arch_msl = @import("msl.zig");
-const mlx = @import("../mlx.zig");
+const mlx = @import("../tensor.zig");
 const log = @import("../log.zig");
 const trunk_mod = @import("../trunk.zig");
 const ssm_cache = @import("../ssm_cache.zig");
@@ -846,7 +846,7 @@ fn buildFoldNocapConfig(key: FoldKey, t_len: c_int) !mlx.mlx_fast_metal_kernel_c
 
 fn probeFoldKernel(kernel: mlx.mlx_fast_metal_kernel, cfg: mlx.mlx_fast_metal_kernel_config, ins: []const mlx.mlx_array, s: mlx.mlx_stream, label: []const u8, t_len: c_int, nt: c_int) !bool {
     if (@import("../tensor/core.zig").dryOn()) return false;
-    if (mlx.errorPending()) return error.MlxError;
+    if (mlx.errorPending()) return error.TensorError;
     var dummy: [13]mlx.mlx_array = @splat(.{ .ctx = null });
     defer for (dummy) |a| {
         if (a.ctx != null) _ = mlx.mlx_array_free(a);
@@ -879,7 +879,7 @@ fn probeFoldKernel(kernel: mlx.mlx_fast_metal_kernel, cfg: mlx.mlx_fast_metal_ke
         return false;
     }
     try mlx.check(eval_rc);
-    if (mlx.errorPending()) return error.MlxError;
+    if (mlx.errorPending()) return error.TensorError;
     return true;
 }
 
@@ -1034,7 +1034,7 @@ fn buildFoldDecodeSlotsConfig(key: FoldKey, bn: usize) !mlx.mlx_fast_metal_kerne
 
 fn probeFoldSlotsKernel(kernel: mlx.mlx_fast_metal_kernel, cfg: mlx.mlx_fast_metal_kernel_config, ins: []const mlx.mlx_array, s: mlx.mlx_stream, nt: c_int) !bool {
     if (@import("../tensor/core.zig").dryOn()) return false;
-    if (mlx.errorPending()) return error.MlxError;
+    if (mlx.errorPending()) return error.TensorError;
     var dummy: [19]mlx.mlx_array = @splat(.{ .ctx = null });
     defer for (dummy) |a| {
         if (a.ctx != null) _ = mlx.mlx_array_free(a);
@@ -1066,7 +1066,7 @@ fn probeFoldSlotsKernel(kernel: mlx.mlx_fast_metal_kernel, cfg: mlx.mlx_fast_met
         return false;
     }
     try mlx.check(eval_rc);
-    if (mlx.errorPending()) return error.MlxError;
+    if (mlx.errorPending()) return error.TensorError;
     return true;
 }
 
@@ -1866,7 +1866,7 @@ test "gdn recur FC: TL > 9 resolves via sushi.metallib and matches serial decode
         const fold_rc = mlx.mlx_fast_metal_kernel_apply(&f_out, fk, v13, fcfg, s);
         mlx.setExpectedRefusal(null);
         if (fold_rc != 0) {
-            if (!mlx.takeErrorIf("Thread group size")) return error.MlxError;
+            if (!mlx.takeErrorIf("Thread group size")) return error.TensorError;
             if (!fold_noted) @import("../test_note.zig").notePartSkipped("the verify fold: this GPU grants it fewer than 1,024 threads a group");
             fold_noted = true;
             continue;
@@ -2525,7 +2525,7 @@ test "gdn decode and verify: packed [1, S, 2*Hv] ab matches split (a, b) bit for
 
 test "gdn_decode direct ring writes match fresh outputs bit-for-bit across decode, verify, and step" {
     try mlx.requireGpu();
-    const mlx_pages = @import("../mlx_pages.zig");
+    const mlx_pages = @import("../tensor_pages.zig");
     const s = mlx.engine.stream();
     const scope = mlx.engine.enter(s);
     defer scope.end();
@@ -2712,7 +2712,7 @@ test "gdn_decode direct ring writes match fresh outputs bit-for-bit across decod
 
 test "gdn_decode stepFoldNocapInto direct ab_out: wide (>32, >NT, >K1S_CAP) parity and unpacked safety" {
     try mlx.requireGpu();
-    const mlx_pages = @import("../mlx_pages.zig");
+    const mlx_pages = @import("../tensor_pages.zig");
     const s = mlx.engine.stream();
     const scope = mlx.engine.enter(s);
     defer scope.end();

@@ -7,7 +7,7 @@ const shared_cell = @import("../shared_cell.zig");
 const arch_msl = @import("msl.zig");
 const builtin = @import("builtin");
 const log = @import("../log.zig");
-const mlx = @import("../mlx.zig");
+const mlx = @import("../tensor.zig");
 const sc_mod = @import("dsv41_scope.zig");
 const w_mod = @import("dsv41_weights.zig");
 const qat_mod = @import("dsv41_qat.zig");
@@ -4856,7 +4856,7 @@ pub fn probeHc(gpa: std.mem.Allocator, s: mlx.mlx_stream, hc: usize, D: usize, i
         // The floor's refusal is the load's error, logged as one.
         mlx.setExpectedRefusal(if (hck.shared().hc_tg > 32) "Thread group size" else null);
         probeHcOnce(gpa, s, hc, D, iters) catch |e| {
-            if (e != error.MlxError or hck.shared().hc_tg <= 32 or !mlx.takeErrorIf("Thread group size")) return e;
+            if (e != error.TensorError or hck.shared().hc_tg <= 32 or !mlx.takeErrorIf("Thread group size")) return e;
             hck.shared().hc_tg /= 2;
             continue;
         };

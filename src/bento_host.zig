@@ -1,4 +1,4 @@
-//! `mlx_host` root for the standalone zero-MLX `bento` converter binary.
+//! `tensor_host` root for the standalone zero-MLX `bento` converter binary.
 //!
 //! Exposes only the host modules `sushi_bento`, `sushi_trellis`, and `bento_main.zig` need
 //! (zero HTTP/WebUI/MCP/scheduler/vision-codec/GLM/MiMo/MLX). Compiled with
@@ -8,7 +8,7 @@
 const std = @import("std");
 const registry = @import("arch/registry.zig");
 
-pub const mlx = @import("mlx.zig");
+pub const tensor = @import("tensor.zig");
 pub const metal = @import("metal.zig");
 pub const timeline = @import("timeline_trace.zig");
 pub const log = @import("log.zig");

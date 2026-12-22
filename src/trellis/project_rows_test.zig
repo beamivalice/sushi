@@ -4,7 +4,7 @@ const std = @import("std");
 const device = @import("sushi_device");
 const policy = @import("policy.zig");
 const exl3 = @import("expert_trellis.zig");
-const mlx = @import("mlx_host").mlx;
+const mlx = @import("tensor_host").tensor;
 const host_side = @import("host_side.zig");
 const side_cache = @import("side_cache.zig");
 const kernels = @import("expert_trellis_kernels.zig");
@@ -2898,7 +2898,7 @@ pub fn testCase23() !void {
             var a1 = [_]f32{ 3.0, 4.0 };
             outs[1] = try host_side.made(mlx.mlx_array_new_data(&a1, &.{2}, 1, .float32));
             made = 2;
-            return error.MlxError;
+            return error.TensorError;
         }
     };
 
@@ -2906,7 +2906,7 @@ pub fn testCase23() !void {
     defer for (outs) |a| {
         _ = mlx.mlx_array_free(a);
     };
-    try expectError(error.MlxError, Partial.run(&outs));
+    try expectError(error.TensorError, Partial.run(&outs));
     try t.expect(outs[0].ctx == null);
     try t.expect(outs[1].ctx == null);
     try t.expect(outs[2].ctx == null);

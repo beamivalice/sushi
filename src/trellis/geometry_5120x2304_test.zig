@@ -3,7 +3,7 @@
 //! chain, each scored against a dense f64 product of the host tile decode, the f32 truth. The real-pack cases are
 //! `src/dsv41/dsv41_stq_real_test.zig`.
 const std = @import("std");
-const mlx = @import("mlx_host").mlx;
+const mlx = @import("tensor_host").tensor;
 const exl3 = @import("expert_trellis.zig");
 const kernels = @import("expert_trellis_kernels.zig");
 const rate_groups = @import("rate_groups.zig");

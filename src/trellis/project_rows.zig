@@ -3,7 +3,7 @@
 const device = @import("sushi_device");
 const trellis_call = @import("call.zig");
 const policy = @import("policy.zig");
-const mlx = @import("mlx_host").mlx;
+const mlx = @import("tensor_host").tensor;
 const kernels = @import("expert_trellis_kernels.zig");
 
 pub const source = @import("project_rows_source.zig");

@@ -1,10 +1,10 @@
-//! Minimal scoped `mlx_host` root for `bento_codecs.o` (`src/bento/codecs_unit.zig`).
+//! Minimal scoped `tensor_host` root for `bento_codecs.o` (`src/bento/codecs_unit.zig`).
 //!
 //! Exposes core Metal/timeline/IO/unit-ABI surfaces plus optional Step-5 vision config/census
 //! metadata required by `src/bento/codecs/vision_affine.zig` (`bento vision` on Step-5 packs).
 //! Imports ZERO `kld`, ZERO `imatrix`, ZERO `trunk`, ZERO `model_parse`/`model_weights`,
 //! ZERO `tokenizer`, ZERO `dsv41`, ZERO `qwen4`, and ZERO `mistral5`.
-pub const mlx = @import("mlx.zig");
+pub const tensor = @import("tensor.zig");
 pub const metal = @import("metal.zig");
 pub const timeline = @import("timeline_trace.zig");
 pub const log = @import("log.zig");

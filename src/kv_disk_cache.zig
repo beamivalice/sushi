@@ -51,7 +51,7 @@
 
 const std = @import("std");
 const shared_cell = @import("shared_cell.zig");
-const mlx = @import("mlx.zig");
+const mlx = @import("tensor.zig");
 const trunk = @import("trunk.zig");
 const prefix_arch = @import("arch/prefix.zig");
 const io_util = @import("io_util.zig");

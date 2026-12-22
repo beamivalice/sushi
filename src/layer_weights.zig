@@ -7,8 +7,8 @@ const sushi_trellis = @import("sushi_trellis");
 const trunk_stq = @import("trunk_stq.zig");
 const linear_mod = @import("linear.zig");
 const expert_trellis = sushi_trellis.format;
-const mlx = @import("mlx.zig");
-const mlx_util = @import("mlx_util.zig");
+const mlx = @import("tensor.zig");
+const mlx_util = @import("tensor_util.zig");
 const transposeBf16Weight = mlx_util.transposeBf16Weight;
 const test_support = @import("test_support.zig");
 const attn256RandBf16 = test_support.attn256RandBf16;
@@ -2844,7 +2844,7 @@ test "Cooler indexed switch bank drops each copied group and pins the fourth lay
             mlx.fault.arm(10);
             const result = loadSwitchMlpBankIndexed(&weights, &buf, "model", 3, true, &cfg, stream, &index);
             mlx.fault.disarm();
-            try expectError(error.MlxError, result);
+            try expectError(error.TensorError, result);
             try testing.expect(mlx.fault.didFire());
             try testing.expectEqual(baseline + 9, model_weights.ownedRegionCount());
             for (index.layerEntries(3)) |ref| {

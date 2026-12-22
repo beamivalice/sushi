@@ -3,7 +3,7 @@
 const std = @import("std");
 const shared_cell = @import("shared_cell.zig");
 const msl = @import("kernels/msl/hc.zig");
-const mlx = @import("mlx.zig");
+const mlx = @import("tensor.zig");
 const metal_def = @import("metal_def.zig");
 const nax_gate = @import("nax_gate.zig");
 

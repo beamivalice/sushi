@@ -1,6 +1,6 @@
 //! Tiny safetensors checkpoint and quantized pack writers shared across expert streaming tests.
 const std = @import("std");
-const mlx = @import("mlx.zig");
+const mlx = @import("tensor.zig");
 const quant = @import("expert_quant.zig");
 
 pub fn writeTinyExpertCheckpoint(allocator: std.mem.Allocator, dir: std.Io.Dir, experts: u16, hidden: u32, inter: u32) ![]u8 {

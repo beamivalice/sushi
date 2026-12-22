@@ -3,7 +3,7 @@
 //! canary checking, and tail alias sharing.
 const std = @import("std");
 const testing = std.testing;
-const mlx = @import("../mlx.zig");
+const mlx = @import("../tensor.zig");
 const core = @import("../tensor/core.zig");
 const contract = @import("../cooler_contract_test.zig");
 const dsv41_state = @import("dsv41_state.zig");

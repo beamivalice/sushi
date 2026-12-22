@@ -6,7 +6,7 @@ const std = @import("std");
 const builtin = @import("builtin");
 const stamp = @import("ubench_stamp");
 // pub: src/trellis and src/trellis_ubench reach mlx, log, io_util and the bench types through this host root.
-pub const mlx = @import("mlx.zig");
+pub const tensor = @import("tensor.zig");
 pub const metal = @import("metal.zig");
 pub const timeline = @import("timeline_trace.zig");
 pub const io_util = @import("io_util.zig");
@@ -273,7 +273,7 @@ fn runBenches(a: std.mem.Allocator, io: std.Io, ra: report.RunArgs) !void {
     var refusal_buf: [512]u8 = undefined;
     if (b.refusal(&refusal_buf)) |why| fail(exit_refused, "{s}", .{why});
 
-    if (!mlx.streamIsGpu(mlx.gpuStream())) fail(exit_refused, "no Metal GPU stream", .{});
+    if (!tensor.streamIsGpu(tensor.gpuStream())) fail(exit_refused, "no Metal GPU stream", .{});
     installSignals();
     fan_io = io;
     fan_alloc = a;

@@ -335,7 +335,7 @@ pub fn serve(
 
     try scheduler.awaitStartupLoad();
 
-    arch_serve.install(bills_machine.mlxCacheLimitBytes(metrics.getTotalMemBytes()));
+    arch_serve.install(bills_machine.poolFreeCapBytes(metrics.getTotalMemBytes()));
     arch_hooks_installed = true;
     post_load_hooks_ready = true;
     if (!boots_model) accept_thread = try startAccepting(allocator, io, &listener, host, "", scheduler, post_load_hooks_ready);

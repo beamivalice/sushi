@@ -7,7 +7,7 @@
 //! - Pipeline pre-warming (`warmPipelines`) for `0` late pipelines after `core.seal()`.
 const std = @import("std");
 const log = @import("../log.zig");
-const mlx = @import("../mlx.zig");
+const mlx = @import("../tensor.zig");
 const loop_ops = @import("../tensor/loop_ops.zig");
 const model_mod = @import("../model.zig");
 const qwen4_loop = @import("qwen4_loop.zig");

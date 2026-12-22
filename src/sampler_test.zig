@@ -1,6 +1,6 @@
 // Unit tests extracted from src/sampler.zig.
 const std = @import("std");
-const mlx = @import("mlx.zig");
+const mlx = @import("tensor.zig");
 const tokenizer_mod = @import("text/tokenizer.zig");
 const script_ban = @import("text/script_ban.zig");
 const mtp_mod = @import("mtp.zig");
@@ -1782,7 +1782,7 @@ test "sampler: MLX errors in probsAllPositions, probsAtLastPos, sampleTokenLazy,
             _ = mlx.mlx_array_free(arr);
             return error.TestUnexpectedResult;
         } else |err| {
-            try testing.expectEqual(error.MlxError, err);
+            try testing.expectEqual(error.TensorError, err);
         }
         const latched = mlx.takeError(&msg) orelse return error.MissingLatchedError;
         try testing.expect(std.mem.indexOf(u8, latched, "Insufficient Memory") != null);
@@ -1836,7 +1836,7 @@ test "sampler: MLX errors in probsAllPositions, probsAtLastPos, sampleTokenLazy,
                 _ = mlx.mlx_array_free(arr);
                 return error.TestUnexpectedResult;
             } else |err| {
-                try testing.expectEqual(error.MlxError, err);
+                try testing.expectEqual(error.TensorError, err);
             }
             const latched = mlx.takeError(&msg) orelse return error.MissingLatchedError;
             try testing.expect(std.mem.indexOf(u8, latched, "Insufficient Memory") != null);

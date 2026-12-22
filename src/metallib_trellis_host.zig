@@ -1,11 +1,11 @@
-//! Minimal pure-Zig `mlx_host` stub for the build-time `gen-metallib` tool.
-//! Only provides the three top-level declarations `sushi_trellis` expects (`mlx`, `log`, `io_util`)
+//! Minimal pure-Zig `tensor_host` stub for the build-time `gen-metallib` tool.
+//! Only provides the three top-level declarations `sushi_trellis` expects (`tensor`, `log`, `io_util`)
 //! so `gen-metallib` can read `sushi_trellis`'s Metal source constants and codebook tables with
 //! zero MLX, Metal, or Apple framework linkage.
 
 const types = @import("tensor/types.zig");
 
-pub const mlx = struct {
+pub const tensor = struct {
     pub const mlx_dtype = types.Dtype;
     pub const mlx_array = types.Array;
     pub const mlx_stream = types.Stream;

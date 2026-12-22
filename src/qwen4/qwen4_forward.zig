@@ -5,7 +5,7 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const sushi_trellis = @import("sushi_trellis");
-const mlx = @import("../mlx.zig");
+const mlx = @import("../tensor.zig");
 const trunk_mod = @import("../trunk.zig");
 const trunk_ops = @import("../trunk_ops.zig");
 const linear_mod = @import("../linear.zig");
@@ -1994,7 +1994,7 @@ fn benchHydrateQsaEntry(self: *Trunk, entry: *SSMCacheEntry, ord: u8, target: us
             const src_contig = try api.contiguous(entry.qsa_pooled);
             defer api.free(src_contig);
             try mlx.check(mlx.mlx_array_eval(src_contig));
-            const src_ptr = mlx.mlx_array_data_bfloat16(src_contig) orelse return error.MlxError;
+            const src_ptr = mlx.mlx_array_data_bfloat16(src_contig) orelse return error.TensorError;
 
             const dst = try self.allocator.alloc(u16, target_blocks * idx_hd);
             defer self.allocator.free(dst);

@@ -2,12 +2,12 @@
 //! block or trellis. A projection costs one tag switch, with no dtype query on the weight and no lookup of its
 //! quantization parameters. A `Linear` borrows the arrays it holds: whoever loaded them frees them.
 const std = @import("std");
-const mlx = @import("mlx.zig");
+const mlx = @import("tensor.zig");
 const sushi_trellis = @import("sushi_trellis");
 const fp8_block = @import("fp8_block.zig");
 const fp8_int8_nax = @import("fp8_int8_nax.zig");
 const layer_weights = @import("layer_weights.zig");
-const mlx_util = @import("mlx_util.zig");
+const mlx_util = @import("tensor_util.zig");
 const model_mod = @import("model.zig");
 const verify_moe = @import("verify_moe.zig");
 const affine_int8_nax = @import("affine_int8_nax.zig");

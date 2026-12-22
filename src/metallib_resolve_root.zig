@@ -11,7 +11,7 @@ pub fn exportRoot(comptime Owner: type) void {
     }
 }
 
-/// Unconditionally exports the C-ABI provider symbol (for `mlx_host` roots compiled as
+/// Unconditionally exports the C-ABI provider symbol (for `tensor_host` roots compiled as
 /// dedicated non-root modules such as `tests_bento_host.zig` and `tests_trellis_host.zig`).
 pub fn exportAlways() void {
     comptime abi.exportProvider(catalog);

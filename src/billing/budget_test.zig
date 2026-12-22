@@ -1011,8 +1011,8 @@ test "bill pin: the machine-limit arithmetic" {
     got.add(bills_machine.gpuFloorFrom(28_960 * mb, 28_280 * mb, 60 * mb));
     got.add(bills_machine.gpuCeilingWithWiredFloor(100 * fixtures.pin_gib, 10 * fixtures.pin_gib, 20 * fixtures.pin_gib, null));
     got.add(bills_machine.gpuCeilingWithWiredFloor(100 * fixtures.pin_gib, 10 * fixtures.pin_gib, 20 * fixtures.pin_gib, 90 * fixtures.pin_gib));
-    got.add(bills_machine.mlxCacheLimitBytes(128 * fixtures.pin_gib));
-    got.add(bills_machine.mlxCacheLimitBytes(16 * fixtures.pin_gib));
+    got.add(bills_machine.poolFreeCapBytes(128 * fixtures.pin_gib));
+    got.add(bills_machine.poolFreeCapBytes(16 * fixtures.pin_gib));
     got.add(bills_machine.wireLimitMbFor(100 * fixtures.pin_gib));
     got.add(rowSsdBudgetGb(96 * fixtures.pin_gib, 80));
     got.add(rowSsdBudgetGb(0, 80));

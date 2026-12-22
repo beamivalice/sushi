@@ -1,8 +1,8 @@
 //! Pre-allocated fixed owners and in-place writes for Qwen4 Cooler static-bill execution.
 //! All persistent recurrent/KV/QSA capacity buffers are allocated under `widePhase()` via `reserveFor`
 //! so narrow and wide forwards write strictly into fixed slots or pre-sized `InPlace` buffers.
-const mlx = @import("../mlx.zig");
-const mlx_pages = @import("../mlx_pages.zig");
+const mlx = @import("../tensor.zig");
+const mlx_pages = @import("../tensor_pages.zig");
 const fixed_ring = @import("../tensor/plan/fixed_ring.zig");
 const kv_cache = @import("../kv_cache.zig");
 const ssm_cache = @import("../ssm_cache.zig");

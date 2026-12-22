@@ -4,7 +4,7 @@
 //! become three launches. Every part keeps its own statements, so the output is the bytes of the separate chain.
 const std = @import("std");
 const trellis_call = @import("call.zig");
-const mlx = @import("mlx_host").mlx;
+const mlx = @import("tensor_host").tensor;
 const exl3 = @import("expert_trellis.zig");
 const kernels = @import("expert_trellis_kernels.zig");
 const src_fused = @import("kernels_source_fused.zig");

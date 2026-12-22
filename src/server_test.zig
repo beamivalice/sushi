@@ -4,7 +4,7 @@
 //! what it frees, so a read of freed memory reads the poison instead of the bytes that happened to stay.
 const std = @import("std");
 const testing = std.testing;
-const mlx = @import("mlx.zig");
+const mlx = @import("tensor.zig");
 const server = @import("server.zig");
 const server_state = @import("server_state.zig");
 const runtime_state = @import("runtime_state.zig");

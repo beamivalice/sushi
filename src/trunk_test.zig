@@ -5,7 +5,7 @@ const test_note = @import("test_note.zig");
 const expert_stream_fixtures = @import("expert_stream_fixtures_test.zig");
 const imatrix_capture = @import("imatrix.zig");
 const sushi_trellis = @import("sushi_trellis");
-const mlx = @import("mlx.zig");
+const mlx = @import("tensor.zig");
 const test_support = @import("test_support.zig");
 const TrellisMoeHarness = test_support.TrellisMoeHarness;
 const mlxSettledActiveBytes = test_support.mlxSettledActiveBytes;
@@ -61,7 +61,7 @@ test "batched decode mask at verify width: row j of slot n sees its own causal p
     defer _ = mlx.mlx_array_free(f);
     try mlx.check(mlx.mlx_astype(&f, mask, .float32, xfm.s));
     try mlx.check(mlx.mlx_array_eval(f));
-    const d = mlx.mlx_array_data_float32(f) orelse return error.MlxArrayDataNull;
+    const d = mlx.mlx_array_data_float32(f) orelse return error.TensorArrayDataNull;
     const sh = mlx.getShape(f);
     try t.expectEqual(@as(c_int, 2), sh[0]);
     try t.expectEqual(@as(c_int, 3), sh[2]);
@@ -448,7 +448,7 @@ test "trunk_kernels.ropeAngleRows hands back every array it builds, success path
             if (r) |a| {
                 try mlx.check(mlx.mlx_array_eval(a));
                 _ = mlx.mlx_array_free(a);
-            } else |err| try testing.expectEqual(error.MlxError, err);
+            } else |err| try testing.expectEqual(error.TensorError, err);
             const after = mlxSettledActiveBytes(s);
             if (after != base) std.debug.print(
                 "[angle-rows] mscale={d} k={d}: base {d} after {d}\n",
@@ -769,7 +769,7 @@ test "mlx check fault injection: the ownership shape releases its array on every
         if (r) |ok| {
             _ = mlx.mlx_array_free(ok);
         } else |err| {
-            try testing.expectEqual(error.MlxError, err);
+            try testing.expectEqual(error.TensorError, err);
             try testing.expect(did);
             fired += 1;
         }

@@ -1,7 +1,7 @@
 //! MLX array helpers with no model or architecture knowledge: scalars, views, owned copies, masks. Every
 //! function takes the stream it runs on.
 const std = @import("std");
-const mlx = @import("mlx.zig");
+const mlx = @import("tensor.zig");
 const expectError = @import("test_expect.zig").expectError;
 
 /// Last-axis size of an array, as the input-dimension hint for
@@ -153,7 +153,7 @@ test "a sliding decode mask hides exactly the keys older than the window" {
     defer _ = mlx.mlx_array_free(f);
     try mlx.check(mlx.mlx_astype(&f, mask, .float32, s));
     try mlx.check(mlx.mlx_array_eval(f));
-    const d = mlx.mlx_array_data_float32(f) orelse return error.MlxArrayDataNull;
+    const d = mlx.mlx_array_data_float32(f) orelse return error.TensorArrayDataNull;
     for (0..6) |pos| {
         if (pos < 2) try std.testing.expect(d[pos] == -std.math.inf(f32)) else try std.testing.expectEqual(@as(f32, 0), d[pos]);
     }

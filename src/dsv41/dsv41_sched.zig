@@ -4,7 +4,7 @@
 //! written behind a DSpark round.
 const std = @import("std");
 const testTrunk = @import("../test_support.zig").testTrunk;
-const mlx = @import("../mlx.zig");
+const mlx = @import("../tensor.zig");
 const model = @import("../model.zig");
 const transformer = @import("../trunk.zig");
 const prefix_cache = @import("../prefix_cache.zig");

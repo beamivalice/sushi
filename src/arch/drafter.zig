@@ -2,7 +2,7 @@
 //! dispatched via `arch/vtable.zig` (zero `registry.zig`).
 const std = @import("std");
 const drafter_rows = @import("../drafter_rows.zig");
-const mlx = @import("../mlx.zig");
+const mlx = @import("../tensor.zig");
 const mtp_mod = @import("../mtp.zig");
 const meta = @import("meta.zig");
 const handles = @import("handles.zig");

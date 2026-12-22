@@ -2,7 +2,7 @@
 
 const std = @import("std");
 const shared_cell = @import("shared_cell.zig");
-const mlx = @import("mlx.zig");
+const mlx = @import("tensor.zig");
 const core = @import("tensor/core.zig");
 const log = @import("log.zig");
 const wired_pin = @import("wired_pin.zig");

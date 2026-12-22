@@ -10,7 +10,7 @@
 //!   batch commit/progress loop (`capturePromptsLoop`), and atomic baseline/sums finalization (`finalizeCalibRun`).
 const std = @import("std");
 const builtin = @import("builtin");
-const mlx = @import("mlx.zig");
+const mlx = @import("tensor.zig");
 const kld = @import("kld.zig");
 const fixture_mod = @import("kld_fixture.zig");
 const util = @import("kld_capture_util.zig");
@@ -292,7 +292,7 @@ pub fn submitLayerSums(
         if (x.ctx == null) continue;
         try mlx.check(mlx.mlx_array_eval(x));
         const n = mlx.mlx_array_size(x);
-        const src = mlx.mlx_array_data_float32(x) orelse return error.MlxArrayDataNull;
+        const src = mlx.mlx_array_data_float32(x) orelse return error.TensorArrayDataNull;
         const data = try a.dupe(f32, src[0..n]);
         errdefer a.free(data);
         const shape = try a.alloc(usize, mlx.mlx_array_ndim(x));
@@ -451,7 +451,7 @@ pub fn writeWindowFixture(
     defer _ = mlx.mlx_array_free(wide);
     try mlx.check(mlx.mlx_astype(&wide, logits, .float32, s));
     try mlx.check(mlx.mlx_array_eval(wide));
-    @memcpy(row, (mlx.mlx_array_data_float32(wide) orelse return error.MlxArrayDataNull)[0..row.len]);
+    @memcpy(row, (mlx.mlx_array_data_float32(wide) orelse return error.TensorArrayDataNull)[0..row.len]);
     const scan = util.rowScan(row);
     if (!scan.finite) return nonfinite_logits_err;
     if (comptime zero_norm_err) |zerr| if (!scan.nonzero) return zerr;

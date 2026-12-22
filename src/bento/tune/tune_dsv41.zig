@@ -7,7 +7,7 @@ const std = @import("std");
 const expectError = @import("../core/test_expect.zig").expectError;
 const types = @import("tune_types.zig");
 
-const host = @import("mlx_host");
+const host = @import("tensor_host");
 const Config = host.dsv41_config.Config;
 const eng = host.dsv41_engram;
 const st = @import("../core/safetensors.zig");

@@ -2,7 +2,7 @@
 //! Both narrow decode/verify/MTP/sample passes and wide prefill/vision-encode passes execute over one shared
 //! Metal arena region (`plan_region`) sized at load by worst-case dry probes.
 const std = @import("std");
-const mlx = @import("../mlx.zig");
+const mlx = @import("../tensor.zig");
 const core = @import("../tensor/core.zig");
 const arena_host = @import("../tensor/plan/arena_host.zig");
 const plan = @import("../tensor/plan/plan_api.zig");

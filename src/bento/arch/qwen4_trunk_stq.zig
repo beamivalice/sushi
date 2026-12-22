@@ -421,7 +421,7 @@ test "trunk stq: the config drops the converted bases and gains a trunk_quant bl
 // --- Moved from qwen4_capture.zig to break qwen4_capture <-> qwen4_trunk_stq cycle ---
 const format = api.format;
 const st = @import("../core/safetensors.zig");
-const test_host = @import("mlx_host");
+const test_host = @import("tensor_host");
 const test_io_util = test_host.io_util;
 const test_kld = test_host.kld;
 const test_calib = @import("../core/calib.zig");

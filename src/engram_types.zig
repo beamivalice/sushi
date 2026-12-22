@@ -8,7 +8,7 @@
 //! `sushi_engram_*` symbols into `engram.o`. Under `-Dunits=false`, tests, and inside
 //! `engram.o`, they call `@import("module_root").engram_backend.engram` directly with zero overhead.
 const std = @import("std");
-const mlx = @import("mlx.zig");
+const mlx = @import("tensor.zig");
 const catalog_mod = @import("checkpoint_catalog.zig");
 const split = @import("unit_split.zig");
 const st = @import("engram_store_types.zig");

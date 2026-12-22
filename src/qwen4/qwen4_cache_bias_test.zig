@@ -1,7 +1,7 @@
 //! `--expert-cache-bias` on a streamed Flash-Next STQ load, on the tiny pack (QWEN4_STQ_TINY).
 const std = @import("std");
 const testing = std.testing;
-const mlx = @import("../mlx.zig");
+const mlx = @import("../tensor.zig");
 const model_mod = @import("../model.zig");
 const model_load_streaming = @import("../model_load/streaming.zig");
 const streaming_budget = @import("../billing/budget.zig");

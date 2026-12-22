@@ -9,7 +9,7 @@ const forward_refusal_mod = @import("../forward_refusal.zig");
 const generate_mod = @import("../generate.zig");
 const kv_disk_cache = @import("../kv_disk_cache.zig");
 const log = @import("../log.zig");
-const mlx = @import("../mlx.zig");
+const mlx = @import("../tensor.zig");
 const model_handle = @import("../model_handle.zig");
 const model_mod = @import("../model.zig");
 const model_registry_mod = @import("../model_registry.zig");
@@ -2002,7 +2002,7 @@ test "slot: CancelReason precedence, output channel draining, and finish/error l
 
     try testing.expect(HostSlot.errorNameIsMemory("OutOfMemory"));
     try testing.expect(HostSlot.errorNameIsMemory("InsufficientMemory"));
-    try testing.expect(!HostSlot.errorNameIsMemory("MlxFailure"));
+    try testing.expect(!HostSlot.errorNameIsMemory("TensorFailure"));
 }
 
 test "slot: runFinalizeOnce enforces close->commit->release->terminate ordering and strict idempotency across all terminal paths" {
@@ -2185,7 +2185,7 @@ test "slot: finalizeSlotOnce preserves heldExclusive, record_held/may_continue, 
         finished_q.markFinished("stop");
         var errored_q = HostSlot.initForTest(testing.io, testing.allocator, &excl_model);
         defer if (errored_q.error_code) |c| if (c.ptr != static_error_name.ptr) testing.allocator.free(c);
-        errored_q.markError("MlxFailure");
+        errored_q.markError("TensorFailure");
         runFinalizeOnce(DummyOps.forSlot(&errored_q), .{ .commit = false, .release = true });
 
         // Link cleanup_head: dec_cancelled -> finished_q -> errored_q.

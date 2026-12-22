@@ -1,5 +1,5 @@
 const std = @import("std");
-const mlx = @import("mlx.zig");
+const mlx = @import("tensor.zig");
 const log = @import("log.zig");
 const device = @import("sushi_device");
 const testing = std.testing;
@@ -13,7 +13,7 @@ pub fn verifyQmmEnabled() bool {
 /// Human-readable NAX status for `--version` / the app's Settings ("nax"
 /// line, first token on/off, remainder the reason). Hardware + OS is the
 /// whole story: `sushi.metallib` ships NAX kernels compiled against macOS 26.2+
-/// (`tests/test_mlx_staged_nax.sh` asserts them), gating NAX on GPU gen >= 17
+/// (`tests/test_tensor_staged_nax.sh` asserts them), gating NAX on GPU gen >= 17
 /// and macOS >= 26.2.
 /// Deliberately ignores the verifyQmm-lane QA env switches: those scope
 /// the custom verify-QMM lane, not hardware NAX capability.

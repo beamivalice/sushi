@@ -1574,7 +1574,7 @@ test "step5 plan: envelopeKey normalizes joined and float zeros and separates op
 
 test "step5 plan: dry arch warm discovers kernels and joined/grouped pipelines with zero late PSOs under seal" {
     const t = std.testing;
-    const Ops = @import("../mlx_ops.zig").Ops;
+    const Ops = @import("../tensor_ops.zig").Ops;
     const a = t.allocator;
     const was_en = api.engine.enabled;
     api.engine.enabled = true;

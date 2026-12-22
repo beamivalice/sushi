@@ -94,7 +94,7 @@ fn runCli(init: std.process.Init) !void {
         }
         host.arch_config.warmEnvCaches();
         // Pure Cooler/Metal device probe — zero MLX calls, zero poison-latch.
-        _ = host.mlx.engine.matrixUnits();
+        _ = host.tensor.engine.matrixUnits();
         _ = device.current();
     }
 

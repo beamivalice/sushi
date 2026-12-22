@@ -383,7 +383,7 @@ test "expertPoolBytes: only DeepSeek-V4.1 takes a ledger pool, within the RAM-wi
     if (!fixtures.archBuilt("qwen4") or !fixtures.archBuilt("dsv41")) return error.SkipZigTest;
     const ds = model_mod.ModelConfig{ .model_type = "deepseek_v41" };
     try testing.expect(ds.expertPoolBytes() > 0);
-    try testing.expect(ds.expertPoolBytes() <= bills_machine.mlxCacheLimitBytes(128 << 30));
+    try testing.expect(ds.expertPoolBytes() <= bills_machine.poolFreeCapBytes(128 << 30));
     for ([_][]const u8{"qwen4_exp"}) |arch| {
         const c = model_mod.ModelConfig{ .model_type = arch };
         try testing.expectEqual(@as(u64, 0), c.expertPoolBytes());

@@ -6,9 +6,9 @@
 //! - Automatic lease release on `beginWide()` failure, mid-encode abort (`WideFull` or any error), or `endWide()`
 //!   failure — structurally eliminating the missing-lease / leaked-lease bug class (`5853a0fd`).
 const std = @import("std");
-const mlx = @import("../../mlx.zig");
+const mlx = @import("../../tensor.zig");
 const core = @import("../core.zig");
-const mlx_pages = @import("../../mlx_pages.zig");
+const mlx_pages = @import("../../tensor_pages.zig");
 const log = @import("../../log.zig");
 const plan = @import("plan_api.zig");
 const plan_trace = @import("plan_trace.zig");

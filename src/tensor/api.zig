@@ -169,7 +169,7 @@ pub fn wrapOwned(ptr: [*]u8, dims: []const c_int, dt: Dtype, payload: ?*anyopaqu
 
 /// Checks a C status code returned by a shared boundary helper (e.g. `engine.matmulGrouped`).
 pub fn check(status: c_int) !void {
-    if (status != 0) return error.MlxError;
+    if (status != 0) return error.TensorError;
 }
 
 // ── Array lifecycle & metadata ───────────────────────────────────────────────────────────────────

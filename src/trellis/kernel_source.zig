@@ -1,6 +1,6 @@
 const codebook_tables = @import("codebook_tables.zig");
 const exl3 = @import("expert_trellis.zig");
-const mlx = @import("mlx_host").mlx;
+const mlx = @import("tensor_host").tensor;
 const std = @import("std");
 const kernels = @import("expert_trellis_kernels.zig");
 const src_f16 = @import("kernels_source_f16.zig");

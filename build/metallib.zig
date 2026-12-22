@@ -162,7 +162,7 @@ pub fn addSushiMetallib(
         .target = host,
         .optimize = gen_opt,
         .imports = &.{
-            .{ .name = "mlx_host", .module = trellis_host_stub },
+            .{ .name = "tensor_host", .module = trellis_host_stub },
             .{ .name = "sushi_device", .module = gen_device_mod },
             .{ .name = "sushi_trellis_spec", .module = gen_trellis_spec_mod },
         },

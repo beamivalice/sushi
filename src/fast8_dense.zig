@@ -19,7 +19,7 @@
 
 const std = @import("std");
 const custom = @import("tensor/metallib_custom.zig");
-const mlx = @import("mlx.zig");
+const mlx = @import("tensor.zig");
 const nax_gate = @import("nax_gate.zig");
 const test_support = @import("test_support.zig");
 const testing = std.testing;

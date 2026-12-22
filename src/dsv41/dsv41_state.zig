@@ -6,7 +6,7 @@ const dsv41_model = @import("dsv41_model.zig");
 const dsv41_stream = @import("dsv41_stream.zig");
 const dsv41_borrow = @import("dsv41_borrow.zig");
 const group_spec_policy = @import("../group_spec_policy.zig");
-const mlx = @import("../mlx.zig");
+const mlx = @import("../tensor.zig");
 const Trunk = trunk.Trunk;
 
 /// The model-lifetime state.

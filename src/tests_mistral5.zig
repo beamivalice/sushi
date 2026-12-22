@@ -1,8 +1,8 @@
 // Test root for the `mistral5` domain (`test-mistral5`).
 // Run with: zig build test -Dmodel=mistral5 -Dtest-step=test-mistral5
 
-// src/exl3 and src/encoder reach these through `mlx_host`.
-pub const mlx = @import("mlx.zig");
+// src/exl3 and src/encoder reach these through `tensor_host`.
+pub const tensor = @import("tensor.zig");
 pub const timeline = @import("timeline_trace.zig");
 pub const log = @import("log.zig");
 pub const io_util = @import("io_util.zig");

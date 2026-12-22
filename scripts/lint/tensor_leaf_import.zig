@@ -3,10 +3,10 @@
 //! strictly acyclic and layered:
 //!   Tier 0: `types.zig`      (pure C-ABI tensor handle/enum leaf; zero `@import` statements)
 //!           `pool_class.zig` (pure host size-class math; no sibling/src `.zig` imports)
-//!   Tier 1: `storage.zig`    -> `types.zig`, `pool_class.zig`, `plan/{plan_trace,plan_region}.zig` (no `mlx.zig`)
-//!   Tier 2: `pass.zig`       -> Tier 0-1 (no `mlx.zig`)
+//!   Tier 1: `storage.zig`    -> `types.zig`, `pool_class.zig`, `plan/{plan_trace,plan_region}.zig` (no `tensor.zig`)
+//!   Tier 2: `pass.zig`       -> Tier 0-1 (no `tensor.zig`)
 //!   Tier 3: `pool.zig`       -> Tier 0-2 (disjoint from `arena.zig`)
-//!           `arena.zig`      -> Tier 0-2 (disjoint from `pool.zig`, no `mlx.zig`)
+//!           `arena.zig`      -> Tier 0-2 (disjoint from `pool.zig`, no `tensor.zig`)
 //! None of these leaves may `@import` `core.zig`, `route.zig`, `ops.zig`, `kernel.zig`, `matmul.zig`,
 //! `plan/plan_api.zig`, scheduler/server/bill callers, or any concrete architecture folder, directly,
 //! via relative paths, or in tests.
@@ -61,8 +61,8 @@ const allowed_host_src = [_][]const u8{
     "src/wired_pin.zig",
 };
 
-const allowed_host_src_with_mlx = allowed_host_src ++ [_][]const u8{
-    "src/mlx.zig",
+const allowed_host_src_with_tensor = allowed_host_src ++ [_][]const u8{
+    "src/tensor.zig",
 };
 
 pub fn check(arena: std.mem.Allocator, tree: *const Ast, report: rule.Report) !void {
@@ -97,7 +97,7 @@ fn isForbiddenImport(arena: std.mem.Allocator, leaf: Leaf, dir: []const u8, targ
         .pool_class => true,
         .storage => !contains(&allowed_tier1_tensor, resolved) and !contains(&allowed_host_src, resolved),
         .pass => !contains(&allowed_tier2_tensor, resolved) and !contains(&allowed_host_src, resolved),
-        .pool => !contains(&allowed_tier3_tensor, resolved) and !contains(&allowed_host_src_with_mlx, resolved),
+        .pool => !contains(&allowed_tier3_tensor, resolved) and !contains(&allowed_host_src_with_tensor, resolved),
         .arena => !contains(&allowed_tier3_tensor, resolved) and !contains(&allowed_host_src, resolved),
     };
 }

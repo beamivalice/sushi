@@ -69,7 +69,7 @@ need = [
     "test-trellis-experts-kernels", "test-trellis-experts-kernels-nax",
     "test-trellis-experts-groups", "test-trellis-experts-groups-rows",
     "cooler-requests-fault-spec", "cooler-requests-fault-rows",
-    "cooler-load-fault-mlx", "cooler-load-fault-pool",
+    "cooler-load-fault-tensor", "cooler-load-fault-pool",
 ]
 missing = [s for s in need if s not in plan]
 if missing:
@@ -90,7 +90,7 @@ bad_yes = [s for s in yes_mlib if plan[s].get("metallib") is not True]
 if bad_yes:
     print(f"  FAIL: expected metallib=true for {bad_yes}")
     sys.exit(1)
-no_cut = ["cooler-load", "cooler-manifest", "cooler-prefill-bill", "cooler-requests", "cooler-load-fault-mlx", "cooler-load-fault-pool",
+no_cut = ["cooler-load", "cooler-manifest", "cooler-prefill-bill", "cooler-requests", "cooler-load-fault-tensor", "cooler-load-fault-pool",
           "cooler-requests-fault-spec", "cooler-requests-fault-rows", "cooler-restore", "test-qwen-shared", "test-qwen-qsa",
           "qwen-late-gdn-captured-verify", "qwen-late-gdn-final-state", "qwen-late-vision-tower",
           "qwen-late-qsa-split", "qwen-late-qsa-row-class"]

@@ -15,7 +15,7 @@ const launch_state = @import("../runtime_state.zig");
 ///
 /// `working_set_limit` (Metal's `max_recommended_working_set_size`) is a STATIC
 /// device maximum — it assumes the whole GPU working set is MLX's to claim and
-/// is BLIND to memory held by anything else on the machine. `mlx_footprint`
+/// is BLIND to memory held by anything else on the machine. `tensor_footprint`
 /// (MLX active + reclaimable cache) + `free_system` (physically free RAM) is
 /// what MLX can actually reach RIGHT NOW; when another process holds a big
 /// chunk of unified memory the second term binds and the ceiling collapses.
@@ -29,9 +29,9 @@ const launch_state = @import("../runtime_state.zig");
 /// reject/clamp before that allocation is ever submitted.
 /// With no wired limit declared there is no user contract to respect, so free RAM bounds the ceiling (the #64 guard).
 /// When `free_system == 0` (OS query failed / unread), falls back to `working_set_limit` (matching `sushiAvailable`).
-pub fn physicalMemoryCeiling(working_set_limit: u64, mlx_footprint: u64, free_system: u64) u64 {
+pub fn physicalMemoryCeiling(working_set_limit: u64, tensor_footprint: u64, free_system: u64) u64 {
     if (free_system == 0) return working_set_limit;
-    return @min(working_set_limit, mlx_footprint +| free_system);
+    return @min(working_set_limit, tensor_footprint +| free_system);
 }
 
 /// PURE: the ceiling a declared `iogpu.wired_limit_mb` (`wired_limit`; null when none is declared) sets: the limit, at
@@ -140,12 +140,12 @@ pub fn idleGpuFloor(stored: u64, in_use_system: u64, mlx_active: u64, mlx_cache:
 /// the working-set term is the limit itself, so on a quiet box it would plan into the margin.
 pub fn gpuCeilingWithWiredFloor(
     working_set_limit: u64,
-    mlx_footprint: u64,
+    tensor_footprint: u64,
     free_system: u64,
     wired_floor: ?u64,
 ) u64 {
     if (wired_floor) |f| return f;
-    return physicalMemoryCeiling(working_set_limit, mlx_footprint, free_system);
+    return physicalMemoryCeiling(working_set_limit, tensor_footprint, free_system);
 }
 
 /// `iogpu.wired_limit_mb` in bytes, read ONCE per process: re-reading it per admission would
@@ -472,7 +472,7 @@ pub fn relogCeiling() void {
 /// RAM/16 is big enough for the step-to-step buffer reuse the pool exists for
 /// (8 GB on a 128 GB Mac) and small enough that it can never be the footprint.
 /// The 2 GB floor keeps 8/16 GB machines from thrashing the allocator.
-pub fn mlxCacheLimitBytes(total_ram: u64) u64 {
+pub fn poolFreeCapBytes(total_ram: u64) u64 {
     if (total_ram == 0) return 0;
     const GB: u64 = 1 << 30;
     return @max(2 * GB, @min(8 * GB, total_ram / 16));

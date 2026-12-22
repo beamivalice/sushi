@@ -11,7 +11,7 @@
 //! they call `@import("module_root").media_backend.*` directly with zero overhead.
 const std = @import("std");
 const builtin = @import("builtin");
-const mlx = @import("mlx.zig");
+const mlx = @import("tensor.zig");
 const chat_mod = @import("chat.zig");
 const model_mod = @import("model.zig");
 const model_weights = @import("model_weights.zig");
