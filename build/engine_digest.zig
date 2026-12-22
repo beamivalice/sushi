@@ -602,7 +602,7 @@ fn planDigest(tree: *const TreeHashes, knobs: BuildKnobs, index: usize) [64]u8 {
 const embedded_metal = [_]struct { []const u8, []const u8 }{
     .{ "trellis/sources/project_rows_source.zig", "555b3426f322c779681c9f600933553d224d8d8075a991dca9d3528d0f01b558" },
     .{ "trellis/sources/kernels_source_i8.zig", "e2b40ac9923ae9081d0638e8dff21780a9cdd6f9750b6029f35bf90338d58ce5" },
-    .{ "trellis/sources/rate_groups_kernels.zig", "6b273fadca3c5df000a082dc70c3fe637d312de0267813176b04b3756991f839" },
+    .{ "trellis/sources/rate_groups_kernels.zig", "d23adc0fe7e21fd4668728aa134bdbd5c089bd6edfe08ccfa18c7850e49865ce" },
     .{ "tensor/metallib_trellis_rg.zig", "53d2e07bf7d299a12494be49d95aaf7db228a625c586355bb584328967df396a" },
 };
 
