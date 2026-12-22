@@ -126,7 +126,7 @@ pub fn appendRawToolDump(path: []const u8, tools_json: ?[]const u8, text: []cons
 
     const tools = tools_json orelse "";
     var hdr: [96]u8 = undefined;
-    const h = std.fmt.bufPrint(&hdr, "\n===MLX_RAW_DUMP tools={d} raw={d}===\n", .{ tools.len, text.len }) catch return;
+    const h = std.fmt.bufPrint(&hdr, "\n===SUSHI_RAW_DUMP tools={d} raw={d}===\n", .{ tools.len, text.len }) catch return;
     _ = std.c.write(fd, h.ptr, h.len);
     if (tools.len > 0) _ = std.c.write(fd, tools.ptr, tools.len);
     if (text.len > 0) _ = std.c.write(fd, text.ptr, text.len);

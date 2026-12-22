@@ -135,7 +135,7 @@ pub fn getGpuWorkingSetLimit() u64 {
     return bills_machine.getMetalBufferLimit();
 }
 
-/// Read the floor once, at startup, before MLX holds a model: the only moment the counter is
+/// Read the floor once, at startup, before the engine holds a model: the only moment the counter is
 /// clean both ways: right after a load it lags low while the weights are still being wired, and
 /// after an unload it lags high while freed pages unwire.
 pub fn measureGpuFloor() void {
@@ -144,7 +144,7 @@ pub fn measureGpuFloor() void {
     const in_use = metrics.getGpuInUseSystemMemBytes();
     const floor = bills_machine.gpuFloorFrom(in_use, active, cache);
     bills_machine.gpuFloorBytes().store(floor, .monotonic);
-    log.info("[mem] GPU floor {d} MB (system GPU in use {d} MB, MLX active {d} MB + cache {d} MB)\n", .{
+    log.info("[mem] GPU floor {d} MB (system GPU in use {d} MB, GPU active {d} MB + cache {d} MB)\n", .{
         floor >> 20,
         in_use >> 20,
         active >> 20,
@@ -163,7 +163,7 @@ pub fn refreshIdleGpuFloor() void {
     if (floor == was) return;
     bills_machine.gpuFloorBytes().store(floor, .monotonic);
     bills_machine.wired_floor_logged.store(false, .monotonic);
-    log.info("[mem] GPU floor {d} MB (was {d} MB): system GPU in use {d} MB, MLX active {d} MB + cache {d} MB\n", .{
+    log.info("[mem] GPU floor {d} MB (was {d} MB): system GPU in use {d} MB, GPU active {d} MB + cache {d} MB\n", .{
         floor >> 20,
         was >> 20,
         in_use >> 20,

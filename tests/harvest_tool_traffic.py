@@ -11,7 +11,7 @@ hour of agentic soak into permanent regression coverage.
 Source of truth is `SUSHI_RAW_DUMP_FILE`, which the server writes at the one
 site where the schema and the raw text are both in scope:
 
-    \\n===MLX_RAW_DUMP tools=<T> raw=<N>===\\n<T bytes of tools JSON><N bytes of raw>
+    \\n===SUSHI_RAW_DUMP tools=<T> raw=<N>===\\n<T bytes of tools JSON><N bytes of raw>
 
 Do NOT reconstruct these from the debug log: it truncates lines at 16 KB, so large
 request bodies never re-parse and a scraper silently pairs a model output with an
@@ -27,7 +27,7 @@ Usage:
 from __future__ import annotations
 import argparse, hashlib, json, re, sys, pathlib
 
-HDR = re.compile(rb"\n===MLX_RAW_DUMP tools=(\d+) raw=(\d+)===\n")
+HDR = re.compile(rb"\n===SUSHI_RAW_DUMP tools=(\d+) raw=(\d+)===\n")
 
 
 CALLED_RE = [

@@ -14,7 +14,7 @@ const think_marker = "@@think@@";
 const think_indent: []const u8 = &@as([22]u8, @splat(' '));
 
 const shared =
-    \\sushi — MLX inference server for Apple Silicon
+    \\sushi — Metal inference server for Apple Silicon
     \\
     \\Usage: sushi <command> [options]
     \\       sushi [options]
@@ -76,7 +76,7 @@ const shared =
     \\                      --check  read only: every shard not unstamped
     \\                        carries the config's revision
     \\  memory-bill <pack>  Dry-load memory breakdown from pack headers and
-    \\                      config without waking MLX or loading weights onto
+    \\                      config without waking Metal or loading weights onto
     \\                      GPU. Prints resident/streamed weights, KV cache,
     \\                      arenas/scratch, S6 Metal margin, admitted chunk,
     \\                      and context fit (or refusal breakdown).
@@ -89,7 +89,7 @@ const shared =
     \\                      `sushi update --help` for options
     \\
     \\Options:
-    \\  --model <dir>       Path to MLX model directory
+    \\  --model <dir>       Path to model directory
     \\  --alias <name>      Override the launch model's served model ID in /v1/models,
     \\                      /props, X-Sushi-Model, and response "model" fields (replaces
     \\                      its default folder/discovery ID; requires --model or
@@ -162,7 +162,7 @@ const shared =
     \\                        refuses a load whose weights + warmup headroom
     \\                        look too big for current free memory. The check
     \\                        is conservative (macOS reclaims file cache as
-    \\                        MLX allocates); use this if a load you know fits
+    \\                        Metal allocates); use this if a load you know fits
     \\                        is being refused. A genuine over-commit can
     \\                        hard-crash the server.
     \\  --no-mtp-lookup     Turn off the prompt-lookup drafts inside MTP
@@ -362,7 +362,7 @@ const shared =
     \\                        route waits for and the prefetch's together.
     \\                        0 = no prefetch; 65 is the tuned cap on a fast
     \\                        SSD; lower it to leave the SSD to other programs.
-    \\  --model-dir <dir>   Directory of MLX models to discover at startup.
+    \\  --model-dir <dir>   Directory of models to discover at startup.
     \\                        Discovered siblings appear in /v1/models and
     \\                        can be loaded on-demand via /v1/load-model
     \\                        (or by sending a request with model=<id>).
@@ -379,7 +379,7 @@ const shared =
     \\                        ensureLoaded evicts LRU before exceeding.
     \\  --max-resident-mem <n>{KB,MB,GB}|auto
     \\                      Summed resident-bytes cap across all loaded
-    \\                        models. Default 'auto' = 80% of MLX wired
+    \\                        models. Default 'auto' = 80% of GPU wired
     \\                        limit at startup. Pass 0 to disable.
     \\  --idle-evict-secs <n>
     \\                      Evict .ready entries with refcount==0 if
@@ -537,7 +537,7 @@ const memory_bill_arch_options =
 pub const memory_bill_usage =
     \\usage: sushi memory-bill <pack> [options]
     \\  Offline dry-load memory breakdown (reads config.json, shard headers, and any
-    \\  cached .plan.bin envelope without waking MLX or loading weights onto GPU).
+    \\  cached .plan.bin envelope without waking Metal or loading weights onto GPU).
     \\  Exits 0 when the load fits, 1 on refusal (still printing the full breakdown).
     \\
     \\Options:

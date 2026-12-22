@@ -494,8 +494,8 @@ function collectElements(root, pred, out = []) {
       gpu_clock_mhz: 1398,
       gpu_clock_max_mhz: 1620,
       memory_mb: 218 * 1024,
-      mlx_active_bytes: 180 * GiB,
-      mlx_cache_bytes: 20 * GiB,
+      gpu_active_bytes: 180 * GiB,
+      gpu_cache_bytes: 20 * GiB,
       generation_tokens_live: 1480000,
     },
     counters: {
@@ -1187,7 +1187,7 @@ function collectElements(root, pred, out = []) {
     dash8.update({
       history: {
         started_ms: baseNow - 20_000,
-        fields: ['t_ms', 'gen_tokens', 'prefill_tokens', 'running', 'waiting', 'prefilling', 'batched', 'gpu_pct', 'memory_mb', 'mlx_active', 'mlx_cache', 'gpu_mhz', 'eff_bw_mbps', 'ssd_read_mbps'],
+        fields: ['t_ms', 'gen_tokens', 'prefill_tokens', 'running', 'waiting', 'prefilling', 'batched', 'gpu_pct', 'memory_mb', 'gpu_active', 'gpu_cache', 'gpu_mhz', 'eff_bw_mbps', 'ssd_read_mbps'],
         samples: [
           [baseNow - 6_000, 100, 0, 1, 0, 0, 1, 95, 32 * 1024, 24e9, 2e9, 1500, 452_500, 4_800],
           [baseNow - 4_000, 200, 0, 1, 0, 0, 1, 96, 32 * 1024, 24e9, 2e9, 1500, 468_000, 3_200],
@@ -1212,7 +1212,7 @@ function collectElements(root, pred, out = []) {
     dash8.update({
       history: {
         started_ms: baseNow - 20_000,
-        fields: ['eff_bw_mbps', 'ssd_read_mbps', 't_ms', 'gen_tokens', 'prefill_tokens', 'running', 'waiting', 'prefilling', 'batched', 'gpu_pct', 'memory_mb', 'mlx_active', 'mlx_cache', 'gpu_mhz'],
+        fields: ['eff_bw_mbps', 'ssd_read_mbps', 't_ms', 'gen_tokens', 'prefill_tokens', 'running', 'waiting', 'prefilling', 'batched', 'gpu_pct', 'memory_mb', 'gpu_active', 'gpu_cache', 'gpu_mhz'],
         samples: [
           [512_000, 6_400, baseNow, 250, 0, 0, 0, 0, 0, 8, 32 * 1024, 24e9, 2e9, 0],
         ],
@@ -1233,7 +1233,7 @@ function collectElements(root, pred, out = []) {
     dash8.update({
       history: {
         started_ms: baseNow - 20_000,
-        fields: ['t_ms', 'gen_tokens', 'prefill_tokens', 'running', 'waiting', 'prefilling', 'batched', 'gpu_pct', 'memory_mb', 'mlx_active', 'mlx_cache', 'gpu_mhz'],
+        fields: ['t_ms', 'gen_tokens', 'prefill_tokens', 'running', 'waiting', 'prefilling', 'batched', 'gpu_pct', 'memory_mb', 'gpu_active', 'gpu_cache', 'gpu_mhz'],
         samples: [[baseNow + 2_000, 250, 0, 0, 0, 0, 0, 4, 32 * 1024, 24e9, 2e9, 0]],
       },
       gauges: { requests_running: 0, requests_decoding: 0, requests_waiting: 0, gpu_utilization_pct: 4, memory_mb: 32 * 1024 },
@@ -1249,7 +1249,7 @@ function collectElements(root, pred, out = []) {
 
   // 9. Prompt speed chart live prefill line + finished-request overlay (#1374)
   {
-    const FIELDS = ['t_ms', 'gen_tokens', 'prefill_tokens', 'running', 'waiting', 'prefilling', 'batched', 'gpu_pct', 'memory_mb', 'mlx_active', 'mlx_cache', 'gpu_mhz'];
+    const FIELDS = ['t_ms', 'gen_tokens', 'prefill_tokens', 'running', 'waiting', 'prefilling', 'batched', 'gpu_pct', 'memory_mb', 'gpu_active', 'gpu_cache', 'gpu_mhz'];
     function attachRecorder(doc) {
       const cv = doc.getElementById('dashCCpre');
       cv.offsetWidth = 400;

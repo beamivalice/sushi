@@ -472,7 +472,7 @@ pub fn prepareServeEnv(
 
     // An unsupported file format is refused by name before any config.json read.
     if (isGgufPath(io, launch.model_dir)) {
-        log.err("[load] {s}: unsupported model format. Serve an MLX safetensors checkpoint (" ++ arch_packs.served_types_or ++ ").\n", .{launch.model_dir});
+        log.err("[load] {s}: unsupported model format. Serve a safetensors checkpoint (" ++ arch_packs.served_types_or ++ ").\n", .{launch.model_dir});
         return error.RefusalLogged;
     }
 }

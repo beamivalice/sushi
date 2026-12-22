@@ -28,7 +28,7 @@ Order (owner, 2026-10-31):
 | 2 | **Perf gate** | `tests/bench.sh --version <ver> [--tokens 512] <pack>` (below; `--tokens 512` for Qwen and GLM) on the M5 Ultra: Qwen3.8-Flash-Next-Sushi-STQ-4bpw and DeepSeek-V4.1-Flash-1017-Sushi-STQ-2.7bpw (Hy4-Flash-Sushi-STQ-4bpw from 1.8.0) | each model within noise of its previous `docs/bench/` report, speculative mode engaged; commit `docs/bench/v<ver>/`, append this release's `benchmarks.md` column |
 | 3 | **KLD gate** | `sushi kld compare` 16x512 to first EOS on Qwen Sushi-STQ-4bpw (from 1.7.4; 2.75bpw before) and DeepSeek STQ 1.75bpw, `MLX_ENABLE_TF32=0`, no `--ssd-budget-gb` | within ~1% of its row in `docs/quality-kld.md` |
 | 4 | Live | `test_format_matrix.sh`, `test_smoke_matrix.sh` on the `qwen4`, `glm5` and `dsv41` passes, plus the live test of each area the release changed (step 2's bench covers the rest) | all pass |
-| 5 | CI | `./release.sh` beside steps 2-4: it refuses without step 1's record for origin's main head; `release.yml` builds that commit from the pins on the macOS 26.2 runner, smoke-tests, checks the staged mlx and packages it, and a failure leaves no draft | green, a DRAFT exists |
+| 5 | CI | `./release.sh` beside steps 2-4: it refuses without step 1's record for origin's main head; `release.yml` builds that commit from the pins on the macOS 26.2 runner, smoke-tests, checks staged binary/dylib hygiene and packages it, and a failure leaves no draft | green, a DRAFT exists |
 | 6 | Packs | each HF pack repo holds the shards, `ngram_table.bin` and its model card | card numbers match `docs/quality-kld.md` |
 | 7 | Cross-engine (only before a public claim) | start each engine yourself, `npx -y llmprobe@latest <host:port> -m <id> --bench-only` by hand | recorded in `~/.sushi/runs/bench-<tag>/`, engine named beside every win |
 
@@ -87,8 +87,8 @@ workflow signs with a Developer ID and notarizes only when the `APPLE_*` repo se
    `.sha256` and run its `sushi --version`, then publish it. Right after publishing, run `scripts/bump-tap.sh`: it
    triggers `beamivalice/homebrew-tap`'s bump with this machine's `gh` login (no repo-secret token) and fails unless
    `Formula/sushi.rb` names the new tag. The tap's hourly schedule is the fallback.
-4. mlx-serve runs Sushi as its engine from the tarball's `lib/libsushi_engine.dylib`
-   ([mlx-serve-integration](../../docs/mlx-serve-integration.md)): the tarball and its `.sha256` are all it takes.
+4. Embedded engine hosts load Sushi from the tarball's `lib/libsushi_engine.dylib`
+   ([server-lifecycle](../../docs/server-lifecycle.md)): the tarball and its `.sha256` are all it takes.
 
 ### CHANGELOG style
 
