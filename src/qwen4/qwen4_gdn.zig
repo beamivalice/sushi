@@ -4,7 +4,6 @@ const QsaCfgCache = trunk_mod.QsaCfgCache;
 const qwen4_common = @import("qwen4_common.zig");
 const qwen4_state = @import("qwen4_state.zig");
 const model = @import("../model.zig");
-const mtp_mod = @import("../mtp.zig");
 const trunk_helpers_test = @import("../trunk_helpers_test.zig");
 const ssm_cache = @import("../ssm_cache.zig");
 const fixed_ring = @import("../tensor/plan/fixed_ring.zig");
@@ -33,11 +32,7 @@ const evalToF32 = test_support.evalToF32;
 const qkvExpectBitsEqual = test_support.qkvExpectBitsEqual;
 /// The widest verify block whose rows keep their decode tick's arithmetic: a trellis trunk's linears keep a row's
 /// one-row arm only to `exactRowsMax` rows (`16` NAX, `8` SIMD); an affine trunk's, at every width.
-pub fn verifyRowsMax(config: *const model.ModelConfig) ?usize {
-    if (config.trunk_quant == null) return null;
-    const rows = sushi_trellis.project_rows.exactRowsMax();
-    return @min(mtp_mod.MAX_DEPTH + 1, @as(usize, @intCast(rows)));
-}
+pub const verifyRowsMax = qwen4_state.Ctx.verifyRowsMax;
 
 const GDN_KERNEL_HEADER = trunk_mod.GDN_KERNEL_HEADER;
 const KVCache = trunk_mod.KVCache;
@@ -7033,5 +7028,626 @@ test "stock capture trims to T-1 rows and conv1dWithCache overwrites tail direct
         const eq_warm = try gdnBitEqualFlag(s, e_warm.conv_state, want_tail);
         defer _ = mlx.mlx_array_free(eq_warm);
         try gdnEvalFlags(&.{ eq_cold, eq_warm });
+    }
+}
+
+test "gdn recur FC: TL > 9 resolves via sushi.metallib and matches serial decode bit-for-bit" {
+    const Geometry = gdn_decode.Geometry;
+    const Inputs = gdn_decode.Inputs;
+    const Replay = gdn_decode.Replay;
+    const K1S_SOURCE = gdn_decode.K1S_SOURCE;
+    const K1S_FOLD_SOURCE = gdn_decode.K1S_FOLD_SOURCE;
+    const K1S_NOCAP_SOURCE = gdn_decode.K1S_NOCAP_SOURCE;
+    const SPLIT = gdn_decode.SPLIT;
+    const NT = gdn_decode.NT;
+    const FOLD_NT = gdn_decode.FOLD_NT;
+    const buildConfig = gdn_decode.buildConfig;
+    const buildFoldConfig = gdn_decode.buildFoldConfig;
+    const expectPairsAllEqual = gdn_decode.expectPairsAllEqual;
+    const foldCapFor = gdn_decode.foldCapFor;
+    const makeKernel = gdn_decode.makeKernel;
+    const rowsOf = gdn_decode.rowsOf;
+    const step = gdn_decode.step;
+    const stepFold = gdn_decode.stepFold;
+    const stepFoldDecode = gdn_decode.stepFoldDecode;
+    const stepFoldNocap = gdn_decode.stepFoldNocap;
+    const replayState = gdn_decode.replayState;
+    const qsaArraysAllEqual = test_support.qsaArraysAllEqual;
+    const HEADER = GDN_KERNEL_HEADER;
+    _ = .{ &Geometry, &Inputs, &Replay, &K1S_SOURCE, &K1S_FOLD_SOURCE, &K1S_NOCAP_SOURCE, &SPLIT, &NT, &FOLD_NT, &buildConfig, &buildFoldConfig, &expectPairsAllEqual, &foldCapFor, &makeKernel, &rowsOf, &step, &stepFold, &stepFoldDecode, &stepFoldNocap, &replayState, &qsaArraysAllEqual, &HEADER };
+    try mlx.requireGpu();
+    try testing.expectEqual(@as(c_int, 2), foldCapFor(0));
+    try testing.expectEqual(@as(c_int, 2), foldCapFor(1));
+    try testing.expectEqual(@as(c_int, 2), foldCapFor(2));
+    try testing.expectEqual(@as(c_int, 4), foldCapFor(3));
+    try testing.expectEqual(@as(c_int, 4), foldCapFor(4));
+    try testing.expectEqual(@as(c_int, 9), foldCapFor(5));
+    try testing.expectEqual(@as(c_int, 9), foldCapFor(9));
+    try testing.expectEqual(@as(c_int, 9), foldCapFor(10));
+    try testing.expectEqual(@as(c_int, 9), foldCapFor(19));
+
+    const s = mlx.engine.stream();
+    const scope = mlx.engine.enter(s);
+    defer scope.end();
+    const g: Geometry = .{ .hk = 1, .hv = 2, .dk = 128, .dv = 128 };
+    const c: c_int = 2 * g.hk * g.dk + g.hv * g.dv;
+
+    const randArr = struct {
+        fn make(r: std.Random, shape: []const c_int, dtype: mlx.mlx_dtype, st: mlx.mlx_stream) !mlx.mlx_array {
+            var n: usize = 1;
+            for (shape) |d| n *= @intCast(d);
+            const buf = try testing.allocator.alloc(f32, n);
+            defer testing.allocator.free(buf);
+            for (buf) |*v| v.* = (r.float(f32) - 0.5) * 0.5;
+            const a32 = try mlx.newData(buf.ptr, shape, .float32);
+            defer _ = mlx.mlx_array_free(a32);
+            if (dtype == .float32) {
+                var copy = mlx.mlx_array_new();
+                errdefer _ = mlx.mlx_array_free(copy);
+                try mlx.check(mlx.mlx_astype(&copy, a32, .float32, st));
+                return copy;
+            }
+            var out = mlx.mlx_array_new();
+            errdefer _ = mlx.mlx_array_free(out);
+            try mlx.check(mlx.mlx_astype(&out, a32, dtype, st));
+            return out;
+        }
+    }.make;
+
+    // Cover 2-chunk (TL = 10 = 9+1, TL = 18 = 9+9 exact multiple) and 3-chunk (TL = 19 = 9+9+1),
+    // plus both GATE_F32=1/StT=f32 and GATE_F32=0/StT=bf16.
+    const Case = struct { tl: c_int, state: mlx.mlx_dtype, gate: mlx.mlx_dtype, seed: u64 };
+    const cases = [_]Case{
+        .{ .tl = 19, .state = .float32, .gate = .float32, .seed = 0x71_19 },
+        .{ .tl = 19, .state = .bfloat16, .gate = .bfloat16, .seed = 0x71_1A },
+        .{ .tl = 18, .state = .float32, .gate = .bfloat16, .seed = 0x71_18 },
+        .{ .tl = 10, .state = .bfloat16, .gate = .float32, .seed = 0x71_10 },
+    };
+
+    const k_cap = try makeKernel("sushi_gdn_decode_recur_seq", &.{ "y", "conv_out", "state_out", "state_seq" }, K1S_SOURCE);
+    defer _ = mlx.mlx_fast_metal_kernel_free(k_cap);
+    const k_nocap = try makeKernel("sushi_gdn_decode_recur_seq_nocap", &.{ "y", "conv_out", "state_out" }, K1S_NOCAP_SOURCE);
+    defer _ = mlx.mlx_fast_metal_kernel_free(k_nocap);
+    const f_ins_n = [_][*:0]const u8{ "qkv", "a_in", "b_in", "conv_state", "state_in", "conv_w", "A_log", "dt_bias", "q_scale", "k_scale", "z", "norm_w", "eps" };
+    const f_outs_n = [_][*:0]const u8{ "gated", "conv_out", "state_out", "state_seq", "conv_in" };
+    const fiv = mlx.mlx_vector_string_new_data(&f_ins_n, f_ins_n.len);
+    defer _ = mlx.mlx_vector_string_free(fiv);
+    const fov = mlx.mlx_vector_string_new_data(&f_outs_n, f_outs_n.len);
+    defer _ = mlx.mlx_vector_string_free(fov);
+    const fk = mlx.mlx_fast_metal_kernel_new("sushi_gdn_verify_fold", fiv, fov, K1S_FOLD_SOURCE, HEADER, true, false);
+    if (fk.ctx == null) return error.MetalKernelCompileFailed;
+    defer _ = mlx.mlx_fast_metal_kernel_free(fk);
+
+    var fold_noted = false;
+    for (cases) |tc| {
+        const tl = tc.tl;
+        const tlu: usize = @intCast(tl);
+        var prng = std.Random.DefaultPrng.init(tc.seed);
+        const rnd = prng.random();
+
+        const qkv = try randArr(rnd, &.{ 1, tl, c }, .bfloat16, s);
+        defer _ = mlx.mlx_array_free(qkv);
+        const a_in = try randArr(rnd, &.{ 1, tl, g.hv }, .bfloat16, s);
+        defer _ = mlx.mlx_array_free(a_in);
+        const b_in = try randArr(rnd, &.{ 1, tl, g.hv }, .bfloat16, s);
+        defer _ = mlx.mlx_array_free(b_in);
+        const conv_state = try randArr(rnd, &.{ 1, 3, c }, .bfloat16, s);
+        defer _ = mlx.mlx_array_free(conv_state);
+        const state_in = try randArr(rnd, &.{ 1, g.hv, g.dv, g.dk }, tc.state, s);
+        defer _ = mlx.mlx_array_free(state_in);
+        const conv_w = try randArr(rnd, &.{ c, 4, 1 }, .bfloat16, s);
+        defer _ = mlx.mlx_array_free(conv_w);
+        const A_log = try randArr(rnd, &.{g.hv}, .float32, s);
+        defer _ = mlx.mlx_array_free(A_log);
+        const dt_bias = try randArr(rnd, &.{g.hv}, .bfloat16, s);
+        defer _ = mlx.mlx_array_free(dt_bias);
+        const q_scale = try randArr(rnd, &.{}, .bfloat16, s);
+        defer _ = mlx.mlx_array_free(q_scale);
+        const k_scale = try randArr(rnd, &.{}, .bfloat16, s);
+        defer _ = mlx.mlx_array_free(k_scale);
+        const z = try randArr(rnd, &.{ 1, tl, g.hv * g.dv }, .bfloat16, s);
+        defer _ = mlx.mlx_array_free(z);
+        const norm_w = try randArr(rnd, &.{g.dv}, .bfloat16, s);
+        defer _ = mlx.mlx_array_free(norm_w);
+        const eps = try mlx.newFloat(1e-6);
+        defer _ = mlx.mlx_array_free(eps);
+
+        // Reference: tl serial single-token steps via step(t_len = 1).
+        var cur_conv = mlx.mlx_array_new();
+        try mlx.check(mlx.mlx_array_set(&cur_conv, conv_state));
+        defer _ = mlx.mlx_array_free(cur_conv);
+        var cur_state = mlx.mlx_array_new();
+        try mlx.check(mlx.mlx_array_set(&cur_state, state_in));
+        defer _ = mlx.mlx_array_free(cur_state);
+        var ys: [19]mlx.mlx_array = @splat(.{ .ctx = null });
+        defer for (ys) |arr| if (arr.ctx != null) {
+            _ = mlx.mlx_array_free(arr);
+        };
+        var seq_states: [18]mlx.mlx_array = @splat(.{ .ctx = null });
+        defer for (seq_states) |arr| if (arr.ctx != null) {
+            _ = mlx.mlx_array_free(arr);
+        };
+        for (0..tlu) |ti| {
+            const t_i: c_int = @intCast(ti);
+            const q1 = try rowsOf(qkv, t_i, t_i + 1, s);
+            defer _ = mlx.mlx_array_free(q1);
+            const a1 = try rowsOf(a_in, t_i, t_i + 1, s);
+            defer _ = mlx.mlx_array_free(a1);
+            const b1 = try rowsOf(b_in, t_i, t_i + 1, s);
+            defer _ = mlx.mlx_array_free(b1);
+            var r = (try step(g, 1, .{
+                .qkv = q1,
+                .a = a1,
+                .b = b1,
+                .conv_state = cur_conv,
+                .ssm_state = cur_state,
+                .conv_w = conv_w,
+                .A_log = A_log,
+                .dt_bias = dt_bias,
+                .q_scale = q_scale,
+                .k_scale = k_scale,
+                .gate_dtype = tc.gate,
+            }, false, s)) orelse return error.GdnStepDeclined;
+            defer r.deinit();
+            ys[ti] = r.y;
+            r.y = .{ .ctx = null };
+            _ = mlx.mlx_array_free(cur_conv);
+            cur_conv = r.conv_state;
+            r.conv_state = .{ .ctx = null };
+            _ = mlx.mlx_array_free(cur_state);
+            cur_state = r.ssm_state;
+            r.ssm_state = .{ .ctx = null };
+            if (ti + 1 < tlu) {
+                seq_states[ti] = mlx.mlx_array_new();
+                try mlx.check(mlx.mlx_array_set(&seq_states[ti], cur_state));
+            }
+        }
+        const y_vec = mlx.mlx_vector_array_new_data(&ys, tlu);
+        defer _ = mlx.mlx_vector_array_free(y_vec);
+        var ref_y = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(ref_y);
+        try mlx.check(mlx.mlx_concatenate_axis(&ref_y, y_vec, 1, s));
+
+        const ins10 = [_]mlx.mlx_array{ qkv, a_in, b_in, conv_state, state_in, conv_w, A_log, dt_bias, q_scale, k_scale };
+        const v10 = mlx.mlx_vector_array_new_data(&ins10, ins10.len);
+        defer _ = mlx.mlx_vector_array_free(v10);
+        for ([_]bool{ true, false }) |cap| {
+            const cfg = try buildConfig(g, tl, tc.state, tc.gate, cap, 1);
+            defer _ = mlx.mlx_fast_metal_kernel_config_free(cfg);
+            var ov = mlx.mlx_vector_array_new();
+            defer _ = mlx.mlx_vector_array_free(ov);
+            try mlx.check(mlx.mlx_fast_metal_kernel_apply(&ov, if (cap) k_cap else k_nocap, v10, cfg, s));
+            var got_y = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(got_y);
+            var got_conv = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(got_conv);
+            var got_st = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(got_st);
+            try mlx.check(mlx.mlx_vector_array_get(&got_y, ov, 0));
+            try mlx.check(mlx.mlx_vector_array_get(&got_conv, ov, 1));
+            try mlx.check(mlx.mlx_vector_array_get(&got_st, ov, 2));
+            try testing.expect(try qsaArraysAllEqual(got_y, ref_y, s));
+            try testing.expect(try qsaArraysAllEqual(got_conv, cur_conv, s));
+            try testing.expect(try qsaArraysAllEqual(got_st, cur_state, s));
+            if (cap) {
+                var got_seq = mlx.mlx_array_new();
+                defer _ = mlx.mlx_array_free(got_seq);
+                try mlx.check(mlx.mlx_vector_array_get(&got_seq, ov, 3));
+                // Check every chunk boundary and final captured step: 0, 8, 9, tl-2.
+                for ([_]usize{ 0, 8, 9, tlu - 2 }) |chk| {
+                    if (chk + 1 >= tlu) continue;
+                    const ci: c_int = @intCast(chk);
+                    var sl = mlx.mlx_array_new();
+                    defer _ = mlx.mlx_array_free(sl);
+                    try mlx.check(mlx.mlx_slice(&sl, got_seq, &[_]c_int{ ci, 0, 0, 0, 0 }, 5, &[_]c_int{ ci + 1, 1, g.hv, g.dv, g.dk }, 5, &[_]c_int{ 1, 1, 1, 1, 1 }, 5, s));
+                    var rsh = mlx.mlx_array_new();
+                    defer _ = mlx.mlx_array_free(rsh);
+                    try mlx.check(mlx.mlx_reshape(&rsh, sl, &[_]c_int{ 1, g.hv, g.dv, g.dk }, 4, s));
+                    try testing.expect(try qsaArraysAllEqual(rsh, seq_states[chk], s));
+                }
+            }
+        }
+
+        // Verify fold at TL (CAP = 9 -> 2 or 3 chunks).
+        const fcfg = try buildFoldConfig(.{ .g = g, .swish = true, .nt = FOLD_NT, .state = tc.state, .gate = tc.gate, .a_log = .float32 }, tl);
+        defer _ = mlx.mlx_fast_metal_kernel_config_free(fcfg);
+        const ins13 = [_]mlx.mlx_array{ qkv, a_in, b_in, conv_state, state_in, conv_w, A_log, dt_bias, q_scale, k_scale, z, norm_w, eps };
+        const v13 = mlx.mlx_vector_array_new_data(&ins13, ins13.len);
+        defer _ = mlx.mlx_vector_array_free(v13);
+        var f_out = mlx.mlx_vector_array_new();
+        defer _ = mlx.mlx_vector_array_free(f_out);
+        // A GPU that grants the fold fewer than FOLD_NT threads a group is not served it (`stepFold` declines the
+        // launch there, as an M1 Max's 832 does): the two recurrence kernels are held above, the fold's part said.
+        mlx.setExpectedRefusal("Thread group size");
+        const fold_rc = mlx.mlx_fast_metal_kernel_apply(&f_out, fk, v13, fcfg, s);
+        mlx.setExpectedRefusal(null);
+        if (fold_rc != 0) {
+            if (!mlx.takeErrorIf("Thread group size")) return error.TensorError;
+            if (!fold_noted) @import("../test_note.zig").notePartSkipped("the verify fold: this GPU grants it fewer than 1,024 threads a group");
+            fold_noted = true;
+            continue;
+        }
+        var f_gated = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(f_gated);
+        var f_conv = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(f_conv);
+        var f_st = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(f_st);
+        var f_seq = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(f_seq);
+        var f_cin = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(f_cin);
+        try mlx.check(mlx.mlx_vector_array_get(&f_gated, f_out, 0));
+        try mlx.check(mlx.mlx_vector_array_get(&f_conv, f_out, 1));
+        try mlx.check(mlx.mlx_vector_array_get(&f_st, f_out, 2));
+        try mlx.check(mlx.mlx_vector_array_get(&f_seq, f_out, 3));
+        try mlx.check(mlx.mlx_vector_array_get(&f_cin, f_out, 4));
+        try testing.expect(try qsaArraysAllEqual(f_conv, cur_conv, s));
+        try testing.expect(try qsaArraysAllEqual(f_st, cur_state, s));
+        for ([_]usize{ 0, 8, 9, tlu - 2 }) |chk| {
+            if (chk + 1 >= tlu) continue;
+            const ci: c_int = @intCast(chk);
+            var f_sl = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(f_sl);
+            try mlx.check(mlx.mlx_slice(&f_sl, f_seq, &[_]c_int{ ci, 0, 0, 0, 0 }, 5, &[_]c_int{ ci + 1, 1, g.hv, g.dv, g.dk }, 5, &[_]c_int{ 1, 1, 1, 1, 1 }, 5, s));
+            var f_rsh = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(f_rsh);
+            try mlx.check(mlx.mlx_reshape(&f_rsh, f_sl, &[_]c_int{ 1, g.hv, g.dv, g.dk }, 4, s));
+            try testing.expect(try qsaArraysAllEqual(f_rsh, seq_states[chk], s));
+        }
+        const cin_parts = [_]mlx.mlx_array{ conv_state, qkv };
+        const cin_vec = mlx.mlx_vector_array_new_data(&cin_parts, cin_parts.len);
+        defer _ = mlx.mlx_vector_array_free(cin_vec);
+        var ref_cin = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(ref_cin);
+        try mlx.check(mlx.mlx_concatenate_axis(&ref_cin, cin_vec, 1, s));
+        try testing.expect(try qsaArraysAllEqual(f_cin, ref_cin, s));
+
+        // Verify gated across all chunk boundaries via gdnNormGateFused on ref_y (serial reference),
+        // chunked in <= 9-row slices so every tl (including 10, 18, 19) hits the decode normgate arm.
+        const qgdn = @This();
+        var g_parts: [3]mlx.mlx_array = @splat(.{ .ctx = null });
+        defer for (g_parts) |arr| if (arr.ctx != null) {
+            _ = mlx.mlx_array_free(arr);
+        };
+        var n_parts: usize = 0;
+        var r0: c_int = 0;
+        while (r0 < tl) : (r0 += 9) {
+            const r1 = @min(tl, r0 + 9);
+            var ry = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(ry);
+            try mlx.check(mlx.mlx_slice(&ry, ref_y, &[_]c_int{ 0, r0, 0, 0 }, 4, &[_]c_int{ 1, r1, g.hv, g.dv }, 4, &[_]c_int{ 1, 1, 1, 1 }, 4, s));
+            const rz = try rowsOf(z, r0, r1, s);
+            defer _ = mlx.mlx_array_free(rz);
+            g_parts[n_parts] = (try qgdn.gdnNormGateFused(s, ry, rz, 0, g.hv * g.dv, norm_w, eps, true, g.hv, g.dv, 1, r1 - r0)) orelse return error.FusedDeclined;
+            n_parts += 1;
+        }
+        const gp_vec = mlx.mlx_vector_array_new_data(&g_parts, n_parts);
+        defer _ = mlx.mlx_vector_array_free(gp_vec);
+        var ref_gated = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(ref_gated);
+        try mlx.check(mlx.mlx_concatenate_axis(&ref_gated, gp_vec, 1, s));
+        try testing.expect(try qsaArraysAllEqual(f_gated, ref_gated, s));
+    }
+
+    // Verify maxTotalThreadsPerThreadgroup on the specialized FC pipelines (CAP in {2, 4, 9}, NSG in {1, 8}, HC).
+    const catalog = @import("../metallib_resolve_abi.zig");
+    const stock = @import("../tensor/stock.zig");
+    const metal_mod = @import("../metal.zig");
+    const vf_in = [_]catalog.RuntimeInput{
+        .{ .name = "qkv", .dtype = .bfloat16 },
+        .{ .name = "a_in", .dtype = .bfloat16 },
+        .{ .name = "b_in", .dtype = .bfloat16 },
+        .{ .name = "conv_state", .dtype = .bfloat16 },
+        .{ .name = "state_in", .dtype = .float32 },
+        .{ .name = "conv_w", .dtype = .bfloat16 },
+        .{ .name = "A_log", .dtype = .float32 },
+        .{ .name = "dt_bias", .dtype = .bfloat16 },
+        .{ .name = "q_scale", .dtype = .bfloat16, .scalar = true },
+        .{ .name = "k_scale", .dtype = .bfloat16, .scalar = true },
+        .{ .name = "z", .dtype = .bfloat16 },
+        .{ .name = "norm_w", .dtype = .bfloat16 },
+        .{ .name = "eps", .dtype = .float32, .scalar = true },
+    };
+    const vf_out = [_]catalog.Dtype{ .bfloat16, .bfloat16, .float32, .float32, .bfloat16 };
+    for ([_]i32{ 2, 4, 9 }) |cap_v| {
+        var res: catalog.Resolved = .{};
+        try testing.expect(catalog.resolve("sushi_gdn_verify_fold", &vf_in, &vf_out, &.{
+            .{ .name = "T", .value = .{ .dtype = .bfloat16 } },
+            .{ .name = "StT", .value = .{ .dtype = .float32 } },
+            .{ .name = "GATE_F32", .value = .{ .int = 1 } },
+            .{ .name = "HK", .value = .{ .int = 1 } },
+            .{ .name = "HV", .value = .{ .int = 2 } },
+            .{ .name = "DK", .value = .{ .int = 128 } },
+            .{ .name = "DV", .value = .{ .int = 128 } },
+            .{ .name = "C", .value = .{ .int = 512 } },
+            .{ .name = "NT", .value = .{ .int = FOLD_NT } },
+            .{ .name = "SPLIT", .value = .{ .int = 1 } },
+            .{ .name = "CAP", .value = .{ .int = cap_v } },
+            .{ .name = "TL", .value = .{ .int = cap_v } },
+            .{ .name = "SWISH", .value = .{ .int = 1 } },
+        }, &res));
+        var ints_fc: [catalog.max_fc_ints]metal_mod.IntConstant = undefined;
+        for (res.intSlice(), 0..) |ci, i| ints_fc[i] = .{ .index = ci.index, .value = ci.value };
+        const p = try stock.kernelConstants(res.fnName(), res.hashKey(), &.{}, ints_fc[0..res.n_ints]);
+        try testing.expect(p.max_threads >= 640);
+    }
+    const qp_in = [_]catalog.RuntimeInput{
+        .{ .name = "q", .dtype = .bfloat16 },
+        .{ .name = "k", .dtype = .uint32 },
+        .{ .name = "v", .dtype = .uint32 },
+        .{ .name = "scl", .dtype = .float32 },
+        .{ .name = "blocks", .dtype = .int32 },
+        .{ .name = "ksc", .dtype = .bfloat16 },
+        .{ .name = "kbi", .dtype = .bfloat16 },
+        .{ .name = "vsc", .dtype = .bfloat16 },
+        .{ .name = "vbi", .dtype = .bfloat16 },
+    };
+    const qp_out = [_]catalog.Dtype{.bfloat16};
+    for ([_]i32{ 1, 2, 8 }) |nsg_v| {
+        var res: catalog.Resolved = .{};
+        try testing.expect(catalog.resolve("sushi_attn_qsa256_packed", &qp_in, &qp_out, &.{
+            .{ .name = "T", .value = .{ .dtype = .bfloat16 } },
+            .{ .name = "NSG", .value = .{ .int = nsg_v } },
+            .{ .name = "BK", .value = .{ .int = 32 } },
+            .{ .name = "RATIO", .value = .{ .int = 4 } },
+            .{ .name = "BITS", .value = .{ .int = 3 } },
+            .{ .name = "GS", .value = .{ .int = 64 } },
+        }, &res));
+        var ints_fc: [catalog.max_fc_ints]metal_mod.IntConstant = undefined;
+        for (res.intSlice(), 0..) |ci, i| ints_fc[i] = .{ .index = ci.index, .value = ci.value };
+        const p = try stock.kernelConstants(res.fnName(), res.hashKey(), &.{}, ints_fc[0..res.n_ints]);
+        try testing.expect(p.max_threads >= @as(usize, @intCast(nsg_v)) * 32);
+    }
+
+    // Relocated trunk GDN step kernels: valid Dk + KDA (InT=f32, BT=bf16) + OOB rejection + PSO occupancy.
+    const gdn_ins = [_]catalog.RuntimeInput{
+        .{ .name = "q", .dtype = .float32 },
+        .{ .name = "k", .dtype = .float32 },
+        .{ .name = "v", .dtype = .float32 },
+        .{ .name = "g", .dtype = .float32 },
+        .{ .name = "beta", .dtype = .bfloat16 },
+        .{ .name = "state_in", .dtype = .float32 },
+        .{ .name = "T", .dtype = .int32, .scalar = true },
+    };
+    const gdn_ok = [_]catalog.RuntimeTarg{
+        .{ .name = "InT", .value = .{ .dtype = .float32 } },
+        .{ .name = "StT", .value = .{ .dtype = .float32 } },
+        .{ .name = "OutT", .value = .{ .dtype = .float32 } },
+        .{ .name = "Dk", .value = .{ .int = 128 } },
+        .{ .name = "Dv", .value = .{ .int = 128 } },
+        .{ .name = "Hk", .value = .{ .int = 16 } },
+        .{ .name = "Hv", .value = .{ .int = 48 } },
+    };
+    {
+        var res: catalog.Resolved = .{};
+        try testing.expect(catalog.resolve("gated_delta_step_vec", &gdn_ins, &.{ .float32, .float32 }, &gdn_ok, &res));
+        var ints_fc: [catalog.max_fc_ints]metal_mod.IntConstant = undefined;
+        for (res.intSlice(), 0..) |ci, i| ints_fc[i] = .{ .index = ci.index, .value = ci.value };
+        const p = try stock.kernelConstants(res.fnName(), res.hashKey(), &.{}, ints_fc[0..res.n_ints]);
+        try testing.expect(p.max_threads >= 640);
+    }
+    const gdn_seq_ins = gdn_ins ++ [_]catalog.RuntimeInput{
+        .{ .name = "seq_stride", .dtype = .int32, .scalar = true },
+    };
+    var gdn_seq_ok = gdn_ok;
+    gdn_seq_ok[2] = .{ .name = "OutT", .value = .{ .dtype = .bfloat16 } };
+    {
+        var res: catalog.Resolved = .{};
+        try testing.expect(catalog.resolve("gated_delta_step_seq_vec", &gdn_seq_ins, &.{ .bfloat16, .float32, .float32 }, &gdn_seq_ok, &res));
+        var ints_fc: [catalog.max_fc_ints]metal_mod.IntConstant = undefined;
+        for (res.intSlice(), 0..) |ci, i| ints_fc[i] = .{ .index = ci.index, .value = ci.value };
+        const p = try stock.kernelConstants(res.fnName(), res.hashKey(), &.{}, ints_fc[0..res.n_ints]);
+        try testing.expect(p.max_threads >= 640);
+    }
+    for ([_][3]i32{ .{ 288, 16, 48 }, .{ 48, 16, 48 }, .{ 128, 16, 50 } }) |bad| {
+        var res: catalog.Resolved = .{};
+        const targs = [_]catalog.RuntimeTarg{
+            .{ .name = "InT", .value = .{ .dtype = .float32 } },
+            .{ .name = "StT", .value = .{ .dtype = .float32 } },
+            .{ .name = "OutT", .value = .{ .dtype = .float32 } },
+            .{ .name = "Dk", .value = .{ .int = bad[0] } },
+            .{ .name = "Dv", .value = .{ .int = 128 } },
+            .{ .name = "Hk", .value = .{ .int = bad[1] } },
+            .{ .name = "Hv", .value = .{ .int = bad[2] } },
+        };
+        try testing.expect(!catalog.resolve("gated_delta_step_vec", &gdn_ins, &.{ .float32, .float32 }, &targs, &res));
+    }
+}
+
+test "gdn decode fold and verify nocap fold match unfolded recur + normgate + conv_in bit-for-bit" {
+    const Geometry = gdn_decode.Geometry;
+    const Inputs = gdn_decode.Inputs;
+    const Replay = gdn_decode.Replay;
+    const K1S_SOURCE = gdn_decode.K1S_SOURCE;
+    const K1S_FOLD_SOURCE = gdn_decode.K1S_FOLD_SOURCE;
+    const K1S_NOCAP_SOURCE = gdn_decode.K1S_NOCAP_SOURCE;
+    const SPLIT = gdn_decode.SPLIT;
+    const NT = gdn_decode.NT;
+    const FOLD_NT = gdn_decode.FOLD_NT;
+    const buildConfig = gdn_decode.buildConfig;
+    const buildFoldConfig = gdn_decode.buildFoldConfig;
+    const expectPairsAllEqual = gdn_decode.expectPairsAllEqual;
+    const foldCapFor = gdn_decode.foldCapFor;
+    const makeKernel = gdn_decode.makeKernel;
+    const rowsOf = gdn_decode.rowsOf;
+    const step = gdn_decode.step;
+    const stepFold = gdn_decode.stepFold;
+    const stepFoldDecode = gdn_decode.stepFoldDecode;
+    const stepFoldNocap = gdn_decode.stepFoldNocap;
+    const replayState = gdn_decode.replayState;
+    const qsaArraysAllEqual = test_support.qsaArraysAllEqual;
+    const HEADER = GDN_KERNEL_HEADER;
+    _ = .{ &Geometry, &Inputs, &Replay, &K1S_SOURCE, &K1S_FOLD_SOURCE, &K1S_NOCAP_SOURCE, &SPLIT, &NT, &FOLD_NT, &buildConfig, &buildFoldConfig, &expectPairsAllEqual, &foldCapFor, &makeKernel, &rowsOf, &step, &stepFold, &stepFoldDecode, &stepFoldNocap, &replayState, &qsaArraysAllEqual, &HEADER };
+    try mlx.requireGpu();
+    const qgdn = @This();
+    const allocator = testing.allocator;
+    var prng = std.Random.DefaultPrng.init(0x6D4F01D);
+    const rnd = prng.random();
+
+    const g: Geometry = .{ .hk = 2, .hv = 4, .dk = 128, .dv = 128 };
+    const c: c_int = 2 * g.hk * g.dk + g.hv * g.dv;
+    const randArr = struct {
+        fn f(a: std.mem.Allocator, r: std.Random, st: mlx.mlx_stream, shape: []const c_int, dt: mlx.mlx_dtype, scale: f32, off: f32) !mlx.mlx_array {
+            var n: usize = 1;
+            for (shape) |d| n *= @intCast(d);
+            if (dt == .bfloat16) {
+                const b16 = try a.alloc(u16, n);
+                defer a.free(b16);
+                for (b16) |*v| {
+                    const bits: u32 = @bitCast((r.float(f32) - 0.5) * scale + off);
+                    v.* = @truncate((bits +% 0x7fff +% ((bits >> 16) & 1)) >> 16);
+                }
+                _ = st;
+                return mlx.mlx_array_new_data(b16.ptr, shape.ptr, @intCast(shape.len), .bfloat16);
+            }
+            const buf = try a.alloc(f32, n);
+            defer a.free(buf);
+            for (buf) |*v| v.* = (r.float(f32) - 0.5) * scale + off;
+            _ = st;
+            return mlx.mlx_array_new_data(buf.ptr, shape.ptr, @intCast(shape.len), .float32);
+        }
+    }.f;
+
+    const s = mlx.engine.stream();
+    const dt_arms = [_][2]mlx.mlx_dtype{
+        .{ .bfloat16, .float32 }, // live --qwen-gdn 16 (bf16 state, f32 decay gate)
+        .{ .bfloat16, .bfloat16 },
+        .{ .float32, .float32 },
+    };
+    {
+        const scope = mlx.engine.enter(s);
+        defer scope.end();
+        const q_scale = try randArr(allocator, rnd, s, &.{}, .bfloat16, 0.1, 0.25);
+        defer _ = mlx.mlx_array_free(q_scale);
+        const k_scale = try randArr(allocator, rnd, s, &.{}, .bfloat16, 0.1, 0.5);
+        defer _ = mlx.mlx_array_free(k_scale);
+        const eps = try mlx.newFloat(1e-6);
+        defer _ = mlx.mlx_array_free(eps);
+
+        const conv_state = try randArr(allocator, rnd, s, &.{ 1, 3, c }, .bfloat16, 1.5, 0.0);
+        defer _ = mlx.mlx_array_free(conv_state);
+        const conv_w = try randArr(allocator, rnd, s, &.{ c, 4, 1 }, .bfloat16, 0.5, 0.0);
+        defer _ = mlx.mlx_array_free(conv_w);
+        const a_log = try randArr(allocator, rnd, s, &.{g.hv}, .float32, 1.0, -1.0);
+        defer _ = mlx.mlx_array_free(a_log);
+        const dt_bias = try randArr(allocator, rnd, s, &.{g.hv}, .bfloat16, 0.5, 0.0);
+        defer _ = mlx.mlx_array_free(dt_bias);
+        const norm_w = try randArr(allocator, rnd, s, &.{g.dv}, .bfloat16, 0.5, 1.0);
+        defer _ = mlx.mlx_array_free(norm_w);
+        const ssm_state_bf16 = try randArr(allocator, rnd, s, &.{ 1, g.hv, g.dv, g.dk }, .bfloat16, 0.5, 0.0);
+        defer _ = mlx.mlx_array_free(ssm_state_bf16);
+        const ssm_state_f32 = try randArr(allocator, rnd, s, &.{ 1, g.hv, g.dv, g.dk }, .float32, 0.5, 0.0);
+        defer _ = mlx.mlx_array_free(ssm_state_f32);
+        const qkv1 = try randArr(allocator, rnd, s, &.{ 1, 1, c }, .bfloat16, 1.5, 0.0);
+        defer _ = mlx.mlx_array_free(qkv1);
+        const a1 = try randArr(allocator, rnd, s, &.{ 1, 1, g.hv }, .bfloat16, 1.0, 0.0);
+        defer _ = mlx.mlx_array_free(a1);
+        const b1 = try randArr(allocator, rnd, s, &.{ 1, 1, g.hv }, .bfloat16, 1.0, 0.0);
+        defer _ = mlx.mlx_array_free(b1);
+        const z1 = try randArr(allocator, rnd, s, &.{ 1, 1, g.hv * g.dv }, .bfloat16, 2.0, 0.0);
+        defer _ = mlx.mlx_array_free(z1);
+        const t_lens = [_]c_int{ 2, 3, 4, 9 };
+        var qkv_t: [t_lens.len]mlx.mlx_array = @splat(mlx.mlx_array_new());
+        defer for (qkv_t) |v| {
+            if (v.ctx != null) _ = mlx.mlx_array_free(v);
+        };
+        var a_t: [t_lens.len]mlx.mlx_array = @splat(mlx.mlx_array_new());
+        defer for (a_t) |v| {
+            if (v.ctx != null) _ = mlx.mlx_array_free(v);
+        };
+        var b_t: [t_lens.len]mlx.mlx_array = @splat(mlx.mlx_array_new());
+        defer for (b_t) |v| {
+            if (v.ctx != null) _ = mlx.mlx_array_free(v);
+        };
+        var z_t: [t_lens.len]mlx.mlx_array = @splat(mlx.mlx_array_new());
+        defer for (z_t) |v| {
+            if (v.ctx != null) _ = mlx.mlx_array_free(v);
+        };
+        for (t_lens, 0..) |t_len, ti| {
+            qkv_t[ti] = try randArr(allocator, rnd, s, &.{ 1, t_len, c }, .bfloat16, 1.5, 0.0);
+            a_t[ti] = try randArr(allocator, rnd, s, &.{ 1, t_len, g.hv }, .bfloat16, 1.0, 0.0);
+            b_t[ti] = try randArr(allocator, rnd, s, &.{ 1, t_len, g.hv }, .bfloat16, 1.0, 0.0);
+            z_t[ti] = try randArr(allocator, rnd, s, &.{ 1, t_len, g.hv * g.dv }, .bfloat16, 2.0, 0.0);
+        }
+
+        const nts: []const c_int = &.{ 512, 256 };
+        for (nts) |nt| {
+            gdn_decode.fold_nocap_nt_override = nt;
+            defer gdn_decode.fold_nocap_nt_override = null;
+            for (dt_arms) |dts| {
+                const st_dt = dts[0];
+                const gate_dt = dts[1];
+                for ([_]bool{ false, true }) |swish| {
+                    if (nt == 256 and swish) continue;
+                    const ssm_state = if (st_dt == .bfloat16) ssm_state_bf16 else ssm_state_f32;
+
+                    // S=1 decode fold vs step + gdnNormGateFused
+                    {
+                        const qkv = qkv1;
+                        const a_in = a1;
+                        const b_in = b1;
+                        const z = z1;
+                        const in = Inputs{ .qkv = qkv, .a = a_in, .b = b_in, .conv_state = conv_state, .ssm_state = ssm_state, .conv_w = conv_w, .A_log = a_log, .dt_bias = dt_bias, .q_scale = q_scale, .k_scale = k_scale, .gate_dtype = gate_dt };
+
+                        var ref = (try step(g, 1, in, false, s)) orelse return error.GdnStepDeclined;
+                        defer ref.deinit();
+                        const ref_gated = (try qgdn.gdnNormGateFused(s, ref.y, z, 0, g.hv * g.dv, norm_w, eps, swish, g.hv, g.dv, 1, 1)) orelse return error.GdnNormGateDeclined;
+                        defer _ = mlx.mlx_array_free(ref_gated);
+                        var got = (try stepFoldDecode(g, in, z, norm_w, eps, swish, s)) orelse return error.GdnFoldDecodeDeclined;
+                        defer got.deinit();
+
+                        try expectPairsAllEqual(&.{ .{ ref_gated, got.gated }, .{ ref.conv_state, got.conv_state }, .{ ref.ssm_state, got.ssm_state } }, s);
+                    }
+
+                    // S=2,3,4,9 verify nocap fold vs step(nocap) + gdnNormGateFused + concat2 + replayState
+                    for (t_lens, 0..) |t_len, ti| {
+                        const qkv = qkv_t[ti];
+                        const a_in = a_t[ti];
+                        const b_in = b_t[ti];
+                        const z = z_t[ti];
+                        const in = Inputs{ .qkv = qkv, .a = a_in, .b = b_in, .conv_state = conv_state, .ssm_state = ssm_state, .conv_w = conv_w, .A_log = a_log, .dt_bias = dt_bias, .q_scale = q_scale, .k_scale = k_scale, .gate_dtype = gate_dt };
+
+                        var ref = (try step(g, t_len, in, false, s)) orelse return error.GdnStepDeclined;
+                        defer ref.deinit();
+                        const ref_gated = (try qgdn.gdnNormGateFused(s, ref.y, z, 0, g.hv * g.dv, norm_w, eps, swish, g.hv, g.dv, 1, t_len)) orelse return error.GdnNormGateDeclined;
+                        defer _ = mlx.mlx_array_free(ref_gated);
+                        var ref_cin = mlx.mlx_array_new();
+                        defer _ = mlx.mlx_array_free(ref_cin);
+                        const parts = [_]mlx.mlx_array{ conv_state, qkv };
+                        const pvec = mlx.mlx_vector_array_new_data(&parts, 2);
+                        defer _ = mlx.mlx_vector_array_free(pvec);
+                        try mlx.check(mlx.mlx_concatenate_axis(&ref_cin, pvec, 1, s));
+
+                        var got = (try stepFoldNocap(g, t_len, in, z, norm_w, eps, swish, s)) orelse return error.GdnFoldNocapDeclined;
+                        defer got.deinit();
+
+                        try expectPairsAllEqual(&.{ .{ ref_gated, got.gated }, .{ ref.conv_state, got.conv_state }, .{ ref.ssm_state, got.ssm_state }, .{ ref_cin, got.conv_input } }, s);
+
+                        // Partial-accept rollback via replayState matches cap-step state_seq[1] bit-for-bit.
+                        if (t_len == 4 and nt == 512 and !swish) {
+                            var cap_ref = (try step(g, t_len, in, true, s)) orelse return error.GdnStepDeclined;
+                            defer cap_ref.deinit();
+                            var pre_copy = mlx.mlx_array_new();
+                            errdefer _ = mlx.mlx_array_free(pre_copy);
+                            try mlx.check(mlx.mlx_array_set(&pre_copy, ssm_state));
+                            var rep: Replay = .{};
+                            defer rep.deinit();
+                            try rep.hold(pre_copy, g, in);
+                            pre_copy = .{ .ctx = null };
+                            const replayed = try replayState(rep, got.conv_input, 2, s);
+                            defer _ = mlx.mlx_array_free(replayed);
+                            var want_s2 = mlx.mlx_array_new();
+                            defer _ = mlx.mlx_array_free(want_s2);
+                            try mlx.check(mlx.mlx_slice(&want_s2, cap_ref.state_seq, &.{ 1, 0, 0, 0, 0 }, 5, &.{ 2, 1, g.hv, g.dv, g.dk }, 5, &.{ 1, 1, 1, 1, 1 }, 5, s));
+                            var want_s2_4d = mlx.mlx_array_new();
+                            defer _ = mlx.mlx_array_free(want_s2_4d);
+                            try mlx.check(mlx.mlx_reshape(&want_s2_4d, want_s2, &.{ 1, g.hv, g.dv, g.dk }, 4, s));
+                            try testing.expect(try qsaArraysAllEqual(want_s2_4d, replayed, s));
+                        }
+                    }
+                }
+            }
+        }
     }
 }

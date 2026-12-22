@@ -175,3 +175,79 @@ pub fn need(t: *QwenVision, gpa: std.mem.Allocator, max_patches: u64, alignment:
     defer gpa.free(grids);
     return encode_media.need(gpa, grids, alignment, guard, "[qwen4-plan]", t, specOf, encodeInto);
 }
+
+test "qwen vision: qwen4_encode_plan.run acquires the wide-arena tail lease when encoding past Layout.keep" {
+    try mlx.requireGpu();
+    const a = std.testing.allocator;
+    const core = @import("../tensor/core.zig");
+    const expectError = @import("../test_expect.zig").expectError;
+    const expert_stream = @import("../expert_stream.zig");
+
+    var we = try qwen_vision.tinyTowerOnEngine();
+    defer we.deinit();
+    var cfg = qwen_vision.tinyConfig();
+    cfg.model_type = "qwen4_exp";
+    cfg.expert_layout = .trellis_k4;
+    cfg.expert_quant_codebook = .spec1;
+    var tower = try QwenVision.initWith(a, cfg, &we, false);
+    defer tower.deinit();
+
+    const gh: u32 = 8;
+    const gw: u32 = 6;
+    const n: usize = gh * gw;
+    const merged_rows: usize = (gh / tower.merge) * (gw / tower.merge);
+    const px = try a.alloc(f32, n * 96);
+    defer a.free(px);
+    var prng = std.Random.DefaultPrng.init(0xE4C0_DE01);
+    for (px) |*x| x.* = prng.random().float(f32) * 2 - 1;
+
+    const ref = blk: {
+        const scope = mlx.engine.enter(tower.s);
+        defer scope.end();
+        const patches = try mlx.newData(px.ptr, &[_]c_int{ @intCast(n), 96 }, .float32);
+        defer _ = mlx.mlx_array_free(patches);
+        const out = try tower.forward(patches, gh, gw);
+        errdefer _ = mlx.mlx_array_free(out);
+        try mlx.check(mlx.mlx_array_eval(out));
+        break :blk out;
+    };
+    defer _ = mlx.mlx_array_free(ref);
+
+    const enc_need = try need(&tower, a, n, 256, 0);
+    const wide_need = plan.region.withWideHeadroom(enc_need, 256);
+    const page: u64 = @max(std.heap.pageSize(), std.heap.page_size_max);
+    try std.testing.expect(enc_need.scratch > page);
+    const h: u64 = std.mem.alignForward(u64, @max(wide_need.host, page), page);
+    const keep: u64 = page;
+    const g: u64 = std.mem.alignForward(u64, @max(wide_need.scratch, keep + page), page);
+    try core.arenaFor(.{ .h = h, .g = g, .replicas = 2, .alignment = 256, .keep = keep });
+    defer core.arenaRelease() catch {};
+
+    var eng: expert_stream.Engine = undefined;
+    eng.layers = &.{};
+    eng.pending = @splat(null);
+    eng.s = tower.s;
+    const plans: Plans = .{ .gpa = a, .reach = 1, .host = .{ .alias_engine = &eng, .has_arena = true } };
+    defer plans.releaseAliasLease() catch {};
+
+    try std.testing.expect(core.arenaTail() != null);
+    try std.testing.expect(!core.arenaLeaseHeld());
+
+    var media = try makeMedia(tower.out_hidden, merged_rows);
+    defer _ = mlx.mlx_array_free(media);
+    try run(&plans, &tower, &media, 0, std.mem.sliceAsBytes(px), gh, gw);
+    try std.testing.expect(core.arenaLeaseHeld());
+    try mlx.check(mlx.mlx_array_eval(media));
+    const nbytes: usize = merged_rows * tower.out_hidden * 2;
+    try std.testing.expectEqualSlices(u8, mlx.mlx_array_data_uint8(ref).?[0..nbytes], mlx.mlx_array_data_uint8(media).?[0..nbytes]);
+
+    try plans.releaseAliasLease();
+    try std.testing.expect(!core.arenaLeaseHeld());
+    try expectError(error.InvalidPatchGrid, run(&plans, &tower, &media, 0, &.{}, gh, gw));
+    try std.testing.expect(!core.arenaLeaseHeld());
+
+    try core.beginNarrow();
+    defer core.abortNarrow();
+    try expectError(error.TensorUnsupported, run(&plans, &tower, &media, 0, std.mem.sliceAsBytes(px), gh, gw));
+    try std.testing.expect(!core.arenaLeaseHeld());
+}

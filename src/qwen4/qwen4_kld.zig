@@ -44,7 +44,7 @@ pub fn setLoopArm(allocator: std.mem.Allocator, xfm: *trunk_mod.Trunk, config: *
     try xfm.resetCache();
     const lp = qwen4_state.ofConst(xfm).loop orelse {
         if (arm.depth == 1 and arm.cd_omega == 0) {
-            try qwen4_loop_rt.syncVisitSchedule(allocator, xfm);
+            try qwen4_loop_rt.syncVisitScheduleWith(allocator, xfm, null);
             xfm.config.loop.active = false;
             xfm.config.loop.depth = 1;
             xfm.config.loop.cd_omega = 0;
@@ -65,7 +65,7 @@ pub fn setLoopArm(allocator: std.mem.Allocator, xfm: *trunk_mod.Trunk, config: *
         lp.cd_omega = prev_omega;
         lp.cd_ref = prev_ref;
     }
-    try qwen4_loop_rt.syncVisitSchedule(allocator, xfm);
+    try qwen4_loop_rt.syncVisitScheduleWith(allocator, xfm, lp);
     xfm.config.loop.active = lp.isActive();
     xfm.config.loop.depth = lp.depth;
     xfm.config.loop.cd_omega = lp.cd_omega;

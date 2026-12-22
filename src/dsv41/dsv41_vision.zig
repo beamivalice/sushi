@@ -261,27 +261,18 @@ pub fn preprocess(allocator: std.mem.Allocator, rgb: []const u8, src_h: u32, src
     return .{ .bytes = bytes, .h = plan.h, .w = plan.w, .grid_h = plan.vit_h, .grid_w = plan.vit_w };
 }
 
-pub const QUANT_GROUP: u32 = 128;
+pub const QUANT_GROUP: u32 = cfg_mod.vision_quant_group;
 
 /// Does the tower run the pack tensor `key` quantized? The ViT blocks' and the aligner's bf16 weight matrices
 /// whose input width is whole groups; the patch embedding, norms, biases and delimiters stay as stored.
-pub fn quantizesAtLoad(key: []const u8, bf16: bool, shape: []const u64) bool {
-    if (!bf16 or shape.len != 2 or shape[1] % QUANT_GROUP != 0) return false;
-    if (std.mem.eql(u8, key, "aligner.w1.weight") or std.mem.eql(u8, key, "aligner.w2.weight")) return true;
-    if (!std.mem.startsWith(u8, key, "vision.blocks.")) return false;
-    for ([_][]const u8{ ".attn.wqkv.weight", ".attn.wo.weight", ".mlp.w1.weight", ".mlp.w2.weight" }) |tail|
-        if (std.mem.endsWith(u8, key, tail)) return true;
-    return false;
-}
+pub const quantizesAtLoad = cfg_mod.visionQuantizesAtLoad;
 
 /// Bytes a quantized `[out, in]` weight holds: the codes and a bf16 scale and bias per group.
 pub fn quantizedBytes(out: u64, in: u64) u64 {
     return common.quantizedBytes(out, in, QUANT_GROUP);
 }
 
-pub fn quantizedHeldBytes(out: u64, in: u64) u64 {
-    return common.quantizedHeldBytes(out, in, QUANT_GROUP, true);
-}
+pub const quantizedHeldBytes = cfg_mod.visionQuantizedHeldBytes;
 
 /// The rows the tower sees for the images a processor admits: ViT patches (every ViT linear's rows, and the keys of
 /// every attention call) and aligner cells (the aligner's rows). Read off `planGrid` over image sizes from 1 px to
@@ -459,12 +450,37 @@ pub const Dsv41Vision = struct {
     }
 
     pub fn makeMedia(self: *Dsv41Vision, rows: usize) !A {
-        return @import("dsv41_encode_plan.zig").makeMedia(self.out_dim, rows);
+        return @import("../tensor/plan/plan_host.zig").encode_media.makeMedia(self.out_dim, rows, .bfloat16);
+    }
+
+    pub fn encodeIntoRaw(self: *Dsv41Vision, media: *A, row0: usize, pixels: []const u8, grid_h: u32, grid_w: u32) !void {
+        const s = mlx.engine.stream();
+        const scope = mlx.engine.enter(s);
+        defer scope.end();
+        const n: usize = @as(usize, grid_h) * grid_w;
+        const feat: usize = 3 * @as(usize, self.v.patch) * self.v.patch;
+        if (pixels.len != n * feat * @sizeOf(f32)) return error.InvalidPatchGrid;
+        const patches = try mlx.newData(pixels.ptr, &[_]c_int{ @intCast(n), @intCast(feat) }, .float32);
+        defer _ = mlx.mlx_array_free(patches);
+        const sp = try self.encode(patches, grid_h, grid_w);
+        defer _ = mlx.mlx_array_free(sp);
+        try @import("../tensor/plan/plan_host.zig").encode_media.writeRows(media, row0, sp, self.out_dim, s);
     }
 
     pub fn encodeInto(self: *Dsv41Vision, xfm: *@import("../trunk.zig").Trunk, media: *A, row0: usize, pixels: []const u8, grid_h: u32, grid_w: u32) !void {
         const m = @import("dsv41_state.zig").modelOf(xfm) orelse return error.Dsv41NoModel;
-        return @import("dsv41_encode_plan.zig").run(m.plans, self, media, row0, pixels, grid_h, grid_w);
+        return @import("../tensor/plan/plan_host.zig").encode_media.runInto(
+            *Dsv41Vision,
+            if (m.plans) |p| &p.host else null,
+            "[dsv41-plan]",
+            self,
+            media,
+            row0,
+            pixels,
+            grid_h,
+            grid_w,
+            encodeIntoRaw,
+        );
     }
 
     /// The engine runs this pass: its ops take over and its pool may hold the pass's scratch, or the encode's bill

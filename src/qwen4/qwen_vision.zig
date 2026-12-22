@@ -953,11 +953,28 @@ pub const QwenVision = struct {
     }
 
     pub fn makeMedia(self: *const QwenVision, rows: usize) !mlx.mlx_array {
-        return @import("qwen4_encode_plan.zig").makeMedia(self.out_hidden, rows);
+        return @import("../tensor/plan/plan_host.zig").encode_media.makeMedia(self.out_hidden, rows, .bfloat16);
+    }
+
+    pub fn encodeIntoRaw(self: *QwenVision, media: *mlx.mlx_array, row0: usize, pixels: []const u8, grid_h: u32, grid_w: u32) !void {
+        const encode_media = @import("../tensor/plan/plan_host.zig").encode_media;
+        const s = mlx.engine.stream();
+        const scope = mlx.engine.enter(s);
+        defer scope.end();
+        const n: usize = @as(usize, grid_h) * grid_w;
+        const feat: usize = @intCast(mlx.getShape(self.patch_w)[1]);
+        if (pixels.len != n * feat * @sizeOf(f32)) return error.InvalidPatchGrid;
+        const patches = try mlx.newData(pixels.ptr, &[_]c_int{ @intCast(n), @intCast(feat) }, .float32);
+        defer _ = mlx.mlx_array_free(patches);
+        const sp = try self.forward(patches, grid_h, grid_w);
+        defer _ = mlx.mlx_array_free(sp);
+        try encode_media.writeRows(media, row0, sp, self.out_hidden, s);
     }
 
     pub fn encodeInto(self: *QwenVision, xfm: *@import("../trunk.zig").Trunk, media: *mlx.mlx_array, row0: usize, pixels: []const u8, grid_h: u32, grid_w: u32) !void {
-        return @import("qwen4_encode_plan.zig").run(@import("qwen4_state.zig").ofConst(xfm).plans, self, media, row0, pixels, grid_h, grid_w);
+        const encode_media = @import("../tensor/plan/plan_host.zig").encode_media;
+        const plans = @import("qwen4_state.zig").ofConst(xfm).plans;
+        return encode_media.runInto(*QwenVision, if (plans) |p| &p.host else null, "[qwen4-plan]", self, media, row0, pixels, grid_h, grid_w, encodeIntoRaw);
     }
 
     pub fn forward(self: *QwenVision, patches: mlx.mlx_array, grid_h: u32, grid_w: u32) !mlx.mlx_array {
@@ -1648,7 +1665,7 @@ pub fn tinyTower() !Weights {
     return w;
 }
 
-fn servedTowerConfig(depth: u32, hidden: u32, heads: u32, inter: u32, out_hidden: u32, num_pos: u32) ModelConfig {
+pub fn servedTowerConfig(depth: u32, hidden: u32, heads: u32, inter: u32, out_hidden: u32, num_pos: u32) ModelConfig {
     var cfg: ModelConfig = .{};
     cfg.qv_depth = depth;
     cfg.qv_hidden = hidden;
@@ -1667,7 +1684,7 @@ fn servedTowerConfig(depth: u32, hidden: u32, heads: u32, inter: u32, out_hidden
 }
 
 /// A synthetic Qwen3-VL tower of `cfg`'s widths (zero-filled bf16 tensors; channels-first Conv3d, patch 4, tps 2).
-fn servedTower(cfg: ModelConfig) !Weights {
+pub fn servedTower(cfg: ModelConfig) !Weights {
     const a = std.testing.allocator;
     var w = Weights.init(a);
     errdefer w.deinit();
@@ -1718,18 +1735,26 @@ fn servedTower(cfg: ModelConfig) !Weights {
     var buf: [96]u8 = undefined;
     for (top) |p| {
         const name = try std.fmt.bufPrint(&buf, "vision_tower.{s}", .{p.name});
-        try w.map.put(try a.dupe(u8, name), try mlx.newData(zeros.ptr, p.shape, .bfloat16));
+        const owned = try a.dupe(u8, name);
+        errdefer a.free(owned);
+        const arr = try mlx.newData(zeros.ptr, p.shape, .bfloat16);
+        errdefer _ = mlx.mlx_array_free(arr);
+        try w.map.put(owned, arr);
     }
     for (0..cfg.qv_depth) |b| {
         for (blk) |p| {
             const name = try std.fmt.bufPrint(&buf, "vision_tower.blocks.{d}.{s}", .{ b, p.name });
-            try w.map.put(try a.dupe(u8, name), try mlx.newData(zeros.ptr, p.shape, .bfloat16));
+            const owned = try a.dupe(u8, name);
+            errdefer a.free(owned);
+            const arr = try mlx.newData(zeros.ptr, p.shape, .bfloat16);
+            errdefer _ = mlx.mlx_array_free(arr);
+            try w.map.put(owned, arr);
         }
     }
     return w;
 }
 
-fn servedPatches(n: usize, _: u64) !mlx.mlx_array {
+pub fn servedPatches(n: usize, _: u64) !mlx.mlx_array {
     const a = std.testing.allocator;
     const px = try a.alloc(f32, n * 96);
     defer a.free(px);
@@ -1738,7 +1763,7 @@ fn servedPatches(n: usize, _: u64) !mlx.mlx_array {
 }
 
 /// `tinyTower` with every weight the engine's own tensor, as a Cooler load's weights are.
-fn tinyTowerOnEngine() !Weights {
+pub fn tinyTowerOnEngine() !Weights {
     var w = try tinyTower();
     errdefer w.deinit();
     const run = mlx.engine.makers(true);
@@ -2137,36 +2162,6 @@ test "qwen vision: on the engine an encode's bill is what the pool keeps for it 
     }
 }
 
-test "qwen vision: a Cooler load's tower warms before the seal, so images and videos of any grid compile nothing inside a request" {
-    try mlx.requireGpu();
-    const a = std.testing.allocator;
-    const cfg = servedTowerConfig(1, 1152, 16, 4304, 2560, 2304);
-    var w = try servedTower(cfg);
-    defer w.deinit();
-    var tower = try @import("qwen4_media.zig").initTower(a, cfg, &w);
-    defer tower.deinit();
-    mlx.engine.seal(true);
-    defer mlx.engine.seal(false);
-    const late = mlx.engine.latePipelines();
-    mlx.engine.late_names.clear();
-    // Videos of two to five frame groups: their encodes are joined two, three or four at a time, or part by part past.
-    // From 8,192 patches a block's context product takes another K step, at whole tiles (64x128) or not (92x90).
-    for ([_][3]u32{ .{ 1, 2, 2 }, .{ 1, 4, 4 }, .{ 1, 8, 6 }, .{ 1, 6, 10 }, .{ 1, 16, 16 }, .{ 1, 30, 34 }, .{ 1, 46, 40 }, .{ 1, 64, 128 }, .{ 1, 92, 90 }, .{ 2, 4, 4 }, .{ 3, 8, 6 }, .{ 4, 2, 2 }, .{ 5, 2, 2 } }) |g| {
-        const n: usize = @as(usize, g[0]) * g[1] * g[2];
-        const patches = blk: {
-            const scope = mlx.engine.enter(mlx.engine.stream());
-            defer scope.end();
-            break :blk try servedPatches(n, n);
-        };
-        defer _ = mlx.mlx_array_free(patches);
-        const out = if (g[0] > 1) try tower.forwardVideo(patches, g[0], g[1], g[2]) else try tower.forward(patches, g[1], g[2]);
-        defer _ = mlx.mlx_array_free(out);
-        try mlx.check(mlx.mlx_array_eval(out));
-    }
-    errdefer std.debug.print("qwen vision: compiled after the seal:\n{f}", .{mlx.engine.late_names.snapshot()});
-    try std.testing.expectEqual(late, mlx.engine.latePipelines());
-}
-
 test "qwen vision: a channels-last patch embedding is held once, flattened, and still gives the channels-first tower's bytes" {
     try mlx.requireGpu();
     const a = std.testing.allocator;
@@ -2415,85 +2410,6 @@ test "a Qwen encode on the engine admitted at its bill, with a request's rest of
             try std.testing.expect(peak <= @max(in_use + bill, st0.pool_bytes));
         }
     }
-}
-
-test "qwen vision: qwen4_encode_plan.run acquires the wide-arena tail lease when encoding past Layout.keep" {
-    try mlx.requireGpu();
-    const a = std.testing.allocator;
-    const core = @import("../tensor/core.zig");
-    const encode_plan = @import("qwen4_encode_plan.zig");
-    const qwen4_plan = @import("qwen4_plan_exec.zig");
-    const expert_stream = @import("../expert_stream.zig");
-
-    var we = try tinyTowerOnEngine();
-    defer we.deinit();
-    var cfg = tinyConfig();
-    cfg.model_type = "qwen4_exp";
-    cfg.expert_layout = .trellis_k4;
-    cfg.expert_quant_codebook = .spec1;
-    var tower = try QwenVision.initWith(a, cfg, &we, false);
-    defer tower.deinit();
-
-    const gh: u32 = 8;
-    const gw: u32 = 6;
-    const n: usize = gh * gw;
-    const merged_rows: usize = (gh / tower.merge) * (gw / tower.merge);
-    const px = try a.alloc(f32, n * 96);
-    defer a.free(px);
-    var prng = std.Random.DefaultPrng.init(0xE4C0_DE01);
-    for (px) |*x| x.* = prng.random().float(f32) * 2 - 1;
-
-    const ref = blk: {
-        const scope = mlx.engine.enter(tower.s);
-        defer scope.end();
-        const patches = try mlx.newData(px.ptr, &[_]c_int{ @intCast(n), 96 }, .float32);
-        defer _ = mlx.mlx_array_free(patches);
-        const out = try tower.forward(patches, gh, gw);
-        errdefer _ = mlx.mlx_array_free(out);
-        try mlx.check(mlx.mlx_array_eval(out));
-        break :blk out;
-    };
-    defer _ = mlx.mlx_array_free(ref);
-
-    const enc_need = try encode_plan.need(&tower, a, n, 256, 0);
-    const wide_need = @import("../tensor/plan/plan_api.zig").region.withWideHeadroom(enc_need, 256);
-    const page: u64 = @max(std.heap.pageSize(), std.heap.page_size_max);
-    try std.testing.expect(enc_need.scratch > page);
-    const h: u64 = std.mem.alignForward(u64, @max(wide_need.host, page), page);
-    const keep: u64 = page;
-    const g: u64 = std.mem.alignForward(u64, @max(wide_need.scratch, keep + page), page);
-    try core.arenaFor(.{ .h = h, .g = g, .replicas = 2, .alignment = 256, .keep = keep });
-    defer core.arenaRelease() catch {};
-
-    var eng: expert_stream.Engine = undefined;
-    eng.layers = &.{};
-    eng.pending = @splat(null);
-    eng.s = tower.s;
-    const plans: qwen4_plan.Plans = .{ .gpa = a, .reach = 1, .host = .{ .alias_engine = &eng, .has_arena = true } };
-    defer plans.releaseAliasLease() catch {};
-
-    try std.testing.expect(core.arenaTail() != null);
-    try std.testing.expect(!core.arenaLeaseHeld());
-
-    var media = try encode_plan.makeMedia(tower.out_hidden, merged_rows);
-    defer _ = mlx.mlx_array_free(media);
-    try encode_plan.run(&plans, &tower, &media, 0, std.mem.sliceAsBytes(px), gh, gw);
-    try std.testing.expect(core.arenaLeaseHeld());
-    try mlx.check(mlx.mlx_array_eval(media));
-    const nbytes: usize = merged_rows * tower.out_hidden * 2;
-    try std.testing.expectEqualSlices(u8, mlx.mlx_array_data_uint8(ref).?[0..nbytes], mlx.mlx_array_data_uint8(media).?[0..nbytes]);
-
-    // Mid-encode failure (`abortWide`) MUST release the wide-arena tail lease automatically.
-    try plans.releaseAliasLease();
-    try std.testing.expect(!core.arenaLeaseHeld());
-    try expectError(error.InvalidPatchGrid, encode_plan.run(&plans, &tower, &media, 0, &.{}, gh, gw));
-    try std.testing.expect(!core.arenaLeaseHeld());
-
-    // If `core.beginWide()` fails (nested execution), `run` must unwind the lease it took.
-    try core.beginNarrow();
-    defer core.abortNarrow();
-    try expectError(error.TensorUnsupported, encode_plan.run(&plans, &tower, &media, 0, std.mem.sliceAsBytes(px), gh, gw));
-    try std.testing.expect(!core.arenaLeaseHeld());
 }
 
 test "QwenVision.fillVisionRopeHost matches scalar bit-for-bit across empty, sub-vector, exact, and odd-tail dims" {

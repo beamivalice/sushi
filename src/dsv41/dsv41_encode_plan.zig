@@ -9,7 +9,7 @@ const matmul = @import("../tensor/matmul.zig");
 const cfg_mod = @import("dsv41_config.zig");
 const dsv41_vision = @import("dsv41_vision.zig");
 const Dsv41Vision = dsv41_vision.Dsv41Vision;
-const Plans = @import("dsv41_plan.zig").Plans;
+const Plans = @import("dsv41_store.zig").Plans;
 const Arr = mlx.mlx_array;
 
 pub const Grid = encode_media.Grid;
@@ -187,21 +187,7 @@ pub fn makeMedia(out_dim: u32, rows: usize) !Arr {
 
 /// Encodes one image into `media` starting at row `row0`, running in the measured wide region when `plans != null`.
 pub fn run(plans: ?*const Plans, t: *Dsv41Vision, media: *Arr, row0: usize, pixels: []const u8, grid_h: u32, grid_w: u32) !void {
-    return encode_media.runInto(*Dsv41Vision, if (plans) |p| &p.host else null, "[dsv41-plan]", t, media, row0, pixels, grid_h, grid_w, encodeInto);
-}
-
-fn encodeInto(t: *Dsv41Vision, media: *Arr, row0: usize, pixels: []const u8, grid_h: u32, grid_w: u32) !void {
-    const s = mlx.engine.stream();
-    const scope = mlx.engine.enter(s);
-    defer scope.end();
-    const n: usize = @as(usize, grid_h) * grid_w;
-    const feat: usize = 3 * @as(usize, t.v.patch) * t.v.patch;
-    if (pixels.len != n * feat * @sizeOf(f32)) return error.InvalidPatchGrid;
-    const patches = try mlx.newData(pixels.ptr, &[_]c_int{ @intCast(n), @intCast(feat) }, .float32);
-    defer _ = mlx.mlx_array_free(patches);
-    const sp = try t.encode(patches, grid_h, grid_w);
-    defer _ = mlx.mlx_array_free(sp);
-    try encode_media.writeRows(media, row0, sp, t.out_dim, s);
+    return encode_media.runInto(*Dsv41Vision, if (plans) |p| &p.host else null, "[dsv41-plan]", t, media, row0, pixels, grid_h, grid_w, Dsv41Vision.encodeIntoRaw);
 }
 
 fn specOf(t: *Dsv41Vision, grid: Grid) encode_media.Spec {
@@ -215,14 +201,14 @@ fn specOf(t: *Dsv41Vision, grid: Grid) encode_media.Spec {
 }
 
 pub fn recordChecked(t: *Dsv41Vision, gpa: std.mem.Allocator, grid: Grid) ![]plan_trace.Trace {
-    return encode_media.recordChecked(gpa, specOf(t, grid), "[dsv41-plan]", t, encodeInto);
+    return encode_media.recordChecked(gpa, specOf(t, grid), "[dsv41-plan]", t, Dsv41Vision.encodeIntoRaw);
 }
 
 /// Measures the shared wide region (`scratch`, `host`) across all probe grids up to `max_patches`.
 pub fn need(t: *Dsv41Vision, gpa: std.mem.Allocator, max_patches: u64, alignment: u64, guard: u64) !plan.region.Need {
     const grids = try probeGrids(gpa, t.v, t.out_dim, max_patches);
     defer gpa.free(grids);
-    return encode_media.need(gpa, grids, alignment, guard, "[dsv41-plan]", t, specOf, encodeInto);
+    return encode_media.need(gpa, grids, alignment, guard, "[dsv41-plan]", t, specOf, Dsv41Vision.encodeIntoRaw);
 }
 
 test "dsv41 encode plan: release config probeGrids satisfy patch/span caps and cover chunk, padded, unpadded, and corner regimes" {

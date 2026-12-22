@@ -49,6 +49,9 @@ pub const tests = .{
     @import("qwen4_loop_test.zig"),
     @import("qwen4_offload_test.zig"),
     @import("qwen4_mtp.zig"),
+    @import("qwen4_encode_plan.zig"),
+    @import("qwen4_media.zig"),
+    @import("qwen4_test_support.zig"),
 };
 
 /// The MLX-free test files `src/tests_host.zig` runs for this arch.

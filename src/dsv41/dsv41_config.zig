@@ -635,7 +635,7 @@ pub fn cedCheckpointStride(c: *const Config) usize {
 /// Rows the router scores in one dense product on a prefill chunk (`dsv41_model.gateLogitsWide`): a divisor of every
 /// ladder rung from 2048 up, so those chunks pad nothing. A narrower forward pads one f32 tile a layer at a time (42 MB
 /// at the release width), inside the cap's margin: the measured chunk peaks the cap is fitted to are taken with it.
-pub const gate_tile_rows: u64 = 2048;
+pub const gate_tile_rows: u64 = wide_bytes.gate_tile_rows;
 
 /// The MLX buffer pool in decode, which holds under 1 GB; the ledger bills it.
 pub const dsv41_pool_bytes: u64 = 1 << 30;
@@ -645,21 +645,73 @@ pub const forward_held_bytes: u64 = 123 << 20;
 pub const cap_fixed_bytes: u64 = forward_held_bytes + bills_policy.BILL_MARGIN_BYTES;
 const score_copies: u64 = 3;
 /// Rows of a wide chunk one attention span takes: a span's scores and gathered rows are freed before the next.
-pub const attn_span: u64 = 256;
+pub const attn_span: u64 = wide_bytes.attn_span;
 /// Maximum compressed-KV row count hoisted into one coalesced `dequantCompFp4` BF16 table per layer (`131072` rows =
 /// 128 MiB at D=512).
-pub const default_hoist_fp4_max_nc: u64 = 131072;
+pub const default_hoist_fp4_max_nc: u64 = wide_bytes.default_hoist_fp4_max_nc;
 /// Layers a prefill pass keeps in flight (`Model.pipe_depth`): their output streams stay in use until it waits on them.
-pub const prefill_pipe_depth: usize = 2;
+pub const prefill_pipe_depth: usize = wide_bytes.prefill_pipe_depth;
 const wide_bytes = @import("dsv41_wide_bytes.zig");
 /// Keys one pass of a wide span's streamed index top-k scores, as `dsv41_model` runs them.
-pub const index_stream_tile: u64 = 32768;
+pub const index_stream_tile: u64 = wide_bytes.index_stream_tile;
 /// Rows up to which the indexer scores a block with the scalar kernel, whole rows at a time.
 pub const narrow_rows: u64 = 16;
 /// The widest verify block, `t1` and 16 drafts: up to it a forward is a decode forward.
 pub const verify_rows: u64 = 17;
+/// Compile-time capacity of per-slot fixed owners (`PassFixed` slot arrays).
+pub const max_joined_slots: usize = 64;
 /// A row store grows by its length over this: slack is that fraction of the state, and each growth copies the store.
 pub const rows_grow_div: u64 = 16;
+
+pub const BosKind = enum {
+    none,
+    all,
+    mixed,
+
+    pub fn classify(ids: []const u32, bos: u32) BosKind {
+        var count: usize = 0;
+        for (ids) |id| count += @intFromBool(id == bos);
+        return if (count == ids.len) .all else if (count == 0) .none else .mixed;
+    }
+};
+
+pub fn drafterOn(config: anytype) bool {
+    const c = ofPtr(config) orelse return false;
+    return config.stream_mtp_head and c.dspark.block > 0;
+}
+
+var stochastic_draft_env: ?bool = null;
+/// Test hook: overrides `stochasticDraftEnabled()` when non-null.
+pub var stochastic_draft_for_test: ?bool = null;
+
+/// True unless `SUSHI_DSV41_STOCHASTIC_DRAFT=0` explicitly disables stochastic DSpark drafting.
+pub fn stochasticDraftEnabled() bool {
+    if (comptime @import("builtin").is_test) {
+        if (stochastic_draft_for_test) |v| return v;
+    }
+    if (stochastic_draft_env) |v| return v;
+    const v = if (std.c.getenv("SUSHI_DSV41_STOCHASTIC_DRAFT")) |raw| blk: {
+        const s = std.mem.span(raw);
+        break :blk !(std.mem.eql(u8, s, "0") or std.ascii.eqlIgnoreCase(s, "false") or std.ascii.eqlIgnoreCase(s, "off"));
+    } else true;
+    stochastic_draft_env = v;
+    return v;
+}
+
+pub const vision_quant_group: u32 = 128;
+
+pub fn visionQuantizesAtLoad(key: []const u8, bf16: bool, shape: []const u64) bool {
+    if (!bf16 or shape.len != 2 or shape[1] % vision_quant_group != 0) return false;
+    if (std.mem.eql(u8, key, "aligner.w1.weight") or std.mem.eql(u8, key, "aligner.w2.weight")) return true;
+    if (!std.mem.startsWith(u8, key, "vision.blocks.")) return false;
+    for ([_][]const u8{ ".attn.wqkv.weight", ".attn.wo.weight", ".mlp.w1.weight", ".mlp.w2.weight" }) |tail|
+        if (std.mem.endsWith(u8, key, tail)) return true;
+    return false;
+}
+
+pub fn visionQuantizedHeldBytes(out: u64, in: u64) u64 {
+    return @import("../vision_common.zig").quantizedHeldBytes(out, in, vision_quant_group, true);
+}
 
 /// The rows a row store of `cap` rows that holds `used` has once it appends `n` (`dsv41_model.Rows.append`): as it is
 /// while they fit, else the rows its request ends at (`goal`, the larger when the rows asked pass it) or, for a store no

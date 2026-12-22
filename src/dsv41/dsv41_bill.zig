@@ -4,9 +4,8 @@ const model_mod = @import("../model.zig");
 const bills_policy = @import("../billing/policy.zig");
 const bills_ledger = @import("../billing/ledger_plan.zig");
 const bills_server_state = @import("../runtime_state.zig");
-const dsv41_borrow = @import("dsv41_borrow.zig");
 const dsv41_config = @import("dsv41_config.zig");
-const dsv41_prefix = @import("dsv41_prefix.zig");
+const prefix_controller = @import("../arch/prefix_controller.zig");
 const kv_disk_cache = @import("../kv_disk_cache.zig");
 const prefix_cache_mod = @import("../prefix_cache.zig");
 const ledger = @import("../billing/ledger.zig");
@@ -282,8 +281,8 @@ pub fn checkpointReserve(config: *const model_mod.ModelConfig, seq: u64, chunk: 
     // flight is the writer's bounded host buffer, and the fixed rings each point copies; the deepest few of those
     // stay in RAM as the next turn's rollback points (`dsv41_prefix.Live`).
     if (seq >= kv_disk_cache.MIN_PERSIST_TOKENS and prefix_cache_mod.ssdFirstActive(config, bills_policy.diskTierOn(config), bills_policy.ramTierOn(config)))
-        return @min(bills_server_state.shared().disk_writer_permit_bytes, one) +| (1 + @as(u64, dsv41_prefix.live_point_cap)) *| fixed;
-    const held = @min(@as(u64, dsv41_prefix.checkpointMax(bills_server_state.shared().ssm_checkpoint_max)), seq / stride + 1) + 1;
+        return @min(bills_server_state.shared().disk_writer_permit_bytes, one) +| (1 + @as(u64, prefix_controller.default_live_point_cap)) *| fixed;
+    const held = @min(@as(u64, prefix_controller.checkpointMax(bills_server_state.shared().ssm_checkpoint_max)), seq / stride + 1) + 1;
     return held *| one;
 }
 
@@ -302,8 +301,8 @@ pub fn requestBillWith(config: *const model_mod.ModelConfig, seq: u64, max_token
     // may release or already holds lent (`bills_policy.lendableBytes`, `dsv41_borrow`); a decode forward's never does, and the
     // last runs at the reply's end, its verify block past it. On a Cooler load the engine's pool is the cap itself (its free
     // buffers are inside it).
-    const decode_end = seq +| max_tokens +| dsv41_borrow.verify_rows;
-    const capped = @max(forwardCapWith(c, dsv41_borrow.verify_rows, decode_end, ablated), forwardCapWith(c, bills_ledger.requestForwardRows(config, seq, chunk, warm.matched_tokens), seq, ablated) -| bills_policy.lendableBytes(config));
+    const decode_end = seq +| max_tokens +| dsv41_config.verify_rows;
+    const capped = @max(forwardCapWith(c, dsv41_config.verify_rows, decode_end, ablated), forwardCapWith(c, bills_ledger.requestForwardRows(config, seq, chunk, warm.matched_tokens), seq, ablated) -| bills_policy.lendableBytes(config));
     // A Cooler cap carries the bill's one margin, which `bills_policy.billMargin` adds to the bill: the bill takes the cost.
     const work = capped -| bills_policy.BILL_MARGIN_BYTES;
     const stored = held +| checkpointReserve(config, seq, chunk);
@@ -455,12 +454,44 @@ pub fn neutralChunkWidth(config: *const model_mod.ModelConfig) ?u32 {
     };
 }
 
+/// `diskBytesPerTokenWithExtra` splitting DSpark stage rings (`has_dspark`) from verify rollback slack (`has_verify_slack`).
+pub fn diskBytesPerTokenWithExtraSlack(c: *const dsv41_config.Config, has_dspark: bool, has_verify_slack: bool, extra_layers: usize) u64 {
+    const slack: u64 = if (has_dspark or has_verify_slack) dsv41_config.ring_slack else 0;
+    const extra_win: u64 = @import("dsv41_loop.zig").extraRingWindow(c.window, @import("dsv41_loop.zig").ringWindow());
+    const extra_fixed: u64 = @as(u64, extra_layers) *| (extra_win +| slack) *| @as(u64, c.head_dim) *| 2;
+    const row_span: u32 = prefix_controller.default_row_span;
+    return c.stateBytesPerToken() +| (c.stateFixedBytesWith(has_dspark, has_verify_slack) +| extra_fixed +| row_span - 1) / row_span;
+}
+
+pub fn coolerRows(config: *const model_mod.ModelConfig) sched.CoolerRows {
+    const c = dsv41_config.ofPtr(config);
+    var r = sched.joinedCoolerRows(.{
+        .expert_resident = config.expert_resident,
+        .experts = if (c) |d| d.experts else 0,
+        .top_k = if (c) |d| d.top_k else 0,
+        .cache_slots = config.expert_cache_slots,
+        .on_engine = true,
+        .width_exact = if (c) |d| d.widthExactLayout() else true,
+        .width_exact_why = "its FP8 trunk or FP4 experts give a row other bytes beside other rows",
+        .resident_note = "steps run the exact arm (+~0.6 ms a step on NAX); a conversation's state stays live for its next turn",
+        .streamed_note = "streamed expert cache holds working-set headroom for >= 2 rows; joined rows amortize dense trunk and coalesce SSD fills",
+        .streamed_why = "its routed experts stream from SSD (the expert cache is one request's working set)",
+        .mlx_why = "its decode runs on MLX",
+    });
+    const exl3 = @import("sushi_trellis");
+    const w_mod = @import("dsv41_weights.zig");
+    if (config.expert_resident and r.rows > 1 and !w_mod.shared().exact_matmul and exl3.kernels.gemmNaxOn()) {
+        r.rows = w_mod.JOINED_NARROW_ROWS;
+    }
+    return r;
+}
+
 pub fn diskTokenBytes(config: *const model_mod.ModelConfig, kv_bits: u64) ?u64 {
     _ = kv_bits;
     const c = dsv41_config.ofPtr(config) orelse return null;
     const has_dspark = config.drafterOn();
     const has_slack = has_dspark or c.lookupSpecOn(has_dspark);
-    return dsv41_prefix.diskBytesPerTokenWithExtraSlack(c, has_dspark, has_slack, activeExtraLayers(config, c));
+    return diskBytesPerTokenWithExtraSlack(c, has_dspark, has_slack, activeExtraLayers(config, c));
 }
 
 /// DeepSeek's request bill grows with the prompt (the indexer's scores), so off-ledger auto-context searches its
@@ -533,7 +564,7 @@ pub fn ramCheckpointCount(config: *const model_mod.ModelConfig, chunk: u64) u64 
     if (offloadActive(config, c) and bills_policy.diskTierOn(config)) return 0;
     const base = bills_policy.launchCheckpointStride(config);
     if (bills_ledger.walkStride(config, base, chunk) == 0) return 0;
-    return dsv41_prefix.checkpointMax(bills_server_state.shared().ssm_checkpoint_max);
+    return prefix_controller.checkpointMax(bills_server_state.shared().ssm_checkpoint_max);
 }
 
 /// Full-state `SSMCheckpoint` copies retained on a committed hot-cache entry after `commitImpl`:

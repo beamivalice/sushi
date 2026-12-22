@@ -311,7 +311,7 @@ pub fn initDsv41(allocator: std.mem.Allocator, config: ModelConfig, weights: *We
     try dsv41_model.setIndexNax(mdl);
     try dsv41_model.setHcMixNax(mdl, kernels.hc_mix_nax_bar);
     dsv41_weights.setReadDiag(diagEnvOn("SUSHI_DSV41_READ_DIAG"));
-    try applyRowsWithSlots(mdl, if ((!engine.plan.resident or tp_plan != null) and config.max_concurrent <= 1) 1 else @import("dsv41_sched.zig").coolerRows(&config).rows, engine.plan.resident, engine.plan.slots_per_layer);
+    try applyRowsWithSlots(mdl, if ((!engine.plan.resident or tp_plan != null) and config.max_concurrent <= 1) 1 else dsv41_bill.coolerRows(&config).rows, engine.plan.resident, engine.plan.slots_per_layer);
     // With joined rows a conversation's state stays live between its turns, one seat for each request run at once.
     if (mdl.serves_rows) try dsv41_model.setSeats(mdl, config.max_concurrent);
     if (mdl.ced_split) |split|
@@ -1425,23 +1425,8 @@ pub fn dsv41FinishGroupVerify(self: *Trunk, reqs: []const *dsv41_model.Request, 
     try dsv41_forward.finishVerifyJoined(m, reqs, accepteds);
 }
 
-var stochastic_draft_env: ?bool = null;
-/// Test hook: overrides `stochasticDraftEnabled()` when non-null.
-pub var stochastic_draft_for_test: ?bool = null;
-
 /// True unless `SUSHI_DSV41_STOCHASTIC_DRAFT=0` explicitly disables stochastic DSpark drafting.
-pub fn stochasticDraftEnabled() bool {
-    if (comptime @import("builtin").is_test) {
-        if (stochastic_draft_for_test) |v| return v;
-    }
-    if (stochastic_draft_env) |v| return v;
-    const v = if (std.c.getenv("SUSHI_DSV41_STOCHASTIC_DRAFT")) |raw| blk: {
-        const s = std.mem.span(raw);
-        break :blk !(std.mem.eql(u8, s, "0") or std.ascii.eqlIgnoreCase(s, "false") or std.ascii.eqlIgnoreCase(s, "off"));
-    } else true;
-    stochastic_draft_env = v;
-    return v;
-}
+pub const stochasticDraftEnabled = dsv41_config.stochasticDraftEnabled;
 
 /// DeepSeek-V4.1's DSpark round on the request's state (`ctx.cache.step` mirrors it): the drafter's block from `t1`.
 pub fn dsv41DraftImpl(self: *Trunk, ctx: *ForwardCtx, t1: u32) !dsv41_forward.Draft {
@@ -1869,7 +1854,7 @@ fn leadFinishGroup(gpa: std.mem.Allocator, reqs: []const *dsv41_model.Request, a
     try tp.lead(.finish_group, .{ .rows = @intCast(reqs.len), .flags = @intFromBool(planned) }, body);
 }
 
-fn followerMedia(m: *dsv41_model.Model, bytes: []const u8, rows: usize, dt: mlx.mlx_dtype) !mlx.mlx_array {
+pub fn followerMedia(m: *dsv41_model.Model, bytes: []const u8, rows: usize, dt: mlx.mlx_dtype) !mlx.mlx_array {
     const shape = [_]c_int{ @intCast(rows), @intCast(m.cfg.dim) };
     if (m.plans) |p| {
         const block = p.follower_media orelse return error.Dsv41InvalidTpPayload;
@@ -1889,7 +1874,7 @@ fn followerMedia(m: *dsv41_model.Model, bytes: []const u8, rows: usize, dt: mlx.
     return tensor;
 }
 
-fn resolveFollowerReq(
+pub fn resolveFollowerReq(
     gpa: std.mem.Allocator,
     m: *dsv41_model.Model,
     map: *std.AutoHashMapUnmanaged(u64, *dsv41_model.Request),
@@ -2203,75 +2188,6 @@ fn followInternal(self: *Trunk, stop_on_warm: bool) !void {
     }
 }
 
-test "a TP follower adopts media and provisions existing and fresh request blocks with the pool sealed" {
-    try mlx.requireGpu();
-    const core = @import("../tensor/core.zig");
-    const t = std.testing;
-    const host = mlx.engine.enter(mlx.engine.stream());
-    defer host.end();
-    var m: dsv41_model.Model = undefined;
-    m.cfg = .{ .vocab = 128, .dim = 2, .image_token_id = 3 };
-    m.gpa = t.allocator;
-    m.adaptive_tp = true;
-    var mounted: @import("dsv41_plan.zig").Plans = .{ .gpa = t.allocator, .reach = 20 };
-    m.plans = &mounted;
-    defer mounted.deinit();
-    var layers: [1]dsv41_weights.Layer = undefined;
-    layers[0].gate_bias_vl = .{ .ctx = null };
-    m.layers = &layers;
-    try t.expectEqual(@as(usize, 0), @import("dsv41_plan.zig").followerMediaCapacity(&m, &mounted, 20));
-    layers[0].gate_bias_vl = try mlx.newData(&[_]f32{0}, &.{1}, .float32);
-    defer _ = mlx.mlx_array_free(layers[0].gate_bias_vl);
-    const capacity = @import("dsv41_plan.zig").followerMediaCapacity(&m, &mounted, 20);
-    try t.expectEqual(@as(usize, 20 * 2 * 8), capacity);
-    try mounted.wide_cache.put(t.allocator, 20, .{});
-    var shell: Trunk = undefined;
-    shell.arch_state = .{};
-    dsv41_state.of(&shell).model = &m;
-    m.recorded = null;
-    const priced = (try @import("arch.zig").planArena(&shell, 20)).?;
-    try t.expectEqual(mounted.billedArenaBytesWith(.{}) + @import("../tensor/pool_class.zig").poolBytes(capacity), priced);
-    mounted.follower_media = (try @import("../tensor_pages.zig").ringBuffer(&.{@intCast(capacity)}, .uint8, mlx.engine.stream())).array;
-    m.logits_rows = 2;
-    m.logits_fixed = .{ null, null };
-    m.pick_fixed = .{ null, null };
-    var map: std.AutoHashMapUnmanaged(u64, *dsv41_model.Request) = .empty;
-    defer {
-        var it = map.valueIterator();
-        while (it.next()) |p| {
-            p.*.deinit();
-            t.allocator.destroy(p.*);
-        }
-        map.deinit(t.allocator);
-    }
-    const early = (try resolveFollowerReq(t.allocator, &m, &map, 1)).?;
-    try t.expect(early.logits_fixed[0] == null);
-    try m.makeLogitsBlocks();
-    defer m.freeLogitsBlocks();
-    const gate = core.poolGate();
-    try core.closePool(.refuse);
-    defer core.closePool(gate) catch {};
-    for ([_]u64{ 1, 2 }) |rid| {
-        const r = (try resolveFollowerReq(t.allocator, &m, &map, rid)).?;
-        for (r.logits_fixed) |v| try t.expect(v != null);
-        for (r.pick_fixed) |v| try t.expect(v != null);
-        if (rid == 1) try t.expect(r == early);
-    }
-    const prior = core.uncapped();
-    defer {
-        _ = core.uncapped();
-        core.capped(prior);
-    }
-    try core.budget(0);
-    const expected = [_]f32{ 9, 12 };
-    const tensor = try followerMedia(&m, std.mem.asBytes(&expected), 1, .float32);
-    defer _ = mlx.mlx_array_free(tensor);
-    const values = mlx.mlx_array_data_float32(tensor) orelse return error.Unreadable;
-    try t.expectEqualSlices(f32, &expected, values[0..2]);
-    try t.expectEqualSlices(c_int, &.{ 1, 2 }, mlx.getShape(tensor));
-    try t.expectEqual(@as(core.PoolGate, .refuse), core.poolGate());
-}
-
 test "a non-STQ DeepSeek pack names an ssd_prefetch it ignores, from the flag or the file" {
     var config = ModelConfig{};
     try std.testing.expect(prefetchIgnoredLine(&config) == null);
@@ -2421,138 +2337,8 @@ test "dsv41 loop mode refuses directional ablation while allowing plain requests
     try expectError(error.Dsv41AblationUnsupportedLoop, ProjectionBudget.group(&m, &.{ &plain, &ablated }, &.{ 1, 1 }));
 }
 
-test "dsv41 widthExact and copyArm gate early_exit_cos and pick_tolerance while keeping cache_bias enabled" {
-    const t = std.testing;
-    const dsv41_dspark = @import("dsv41_dspark.zig");
-    const dsv41_scope = @import("dsv41_scope.zig");
-    const expert_plan = @import("../expert_plan.zig");
-    const plan_api = @import("../tensor/plan/plan_api.zig");
-
-    const prev_tol = expert_plan.shared().pick_tolerance;
-    defer expert_plan.shared().pick_tolerance = prev_tol;
-    expert_plan.shared().pick_tolerance = 0;
-
-    const prev_mode = plan_api.current().mode;
-    const prev_planned = tp.shared().planned_size;
-    defer {
-        plan_api.current().mode = prev_mode;
-        tp.shared().planned_size = prev_planned;
-    }
-
-    var m: dsv41_model.Model = undefined;
-    m.cfg = .{
-        .expert_dec = .{ .codebook = .mcg, .window = .w16, .table = null },
-        .dspark = .{ .block = 4 },
-    };
-    m.head = .{ .w = .{ .ctx = null }, .s = .{ .ctx = null }, .stq = null };
-    m.layers = &.{};
-    m.engrams = &.{};
-    m.dspark = null;
-    m.loop = null;
-    m.experts = .{ .resident = &.{} };
-    m.borrowable_pools = false;
-    m.dspark_exact = true;
-
-    var xfm = @import("../test_support.zig").testTrunk("deepseek_v41");
-    dsv41_state.of(&xfm).model = &m;
-
-    // 1. Baseline STQ model with no loop early exit is widthExact and allows copyArm.
-    try t.expect(m.widthExactLinears());
-    try t.expect(m.widthExact());
-    try t.expect(dsv41_dspark.Hooks.widthExact(&xfm));
-    try t.expect(dsv41_dspark.Hooks.copyArm(&xfm) != null);
-
-    // 2. Active loop early exit (depth >= 3, early_exit_cos > 0) disables widthExact and copyArm,
-    //    while widthExactLinears stays true so joined-row load setup still succeeds.
-    var lp: dsv41_model.Loop = .{
-        .meta = undefined,
-        .depth = 3,
-        .entries = &.{},
-        .core = &.{},
-        .coda = &.{},
-        .digest = 0,
-        .early_exit_cos = 0.0,
-    };
-    m.loop = &lp;
-    try t.expect(!lp.earlyExitActive());
-    try t.expect(m.widthExact());
-    try t.expect(dsv41_dspark.Hooks.copyArm(&xfm) != null);
-
-    lp.early_exit_cos = 0.99;
-    try t.expect(lp.earlyExitActive());
-    try t.expect(m.widthExactLinears());
-    try t.expect(!m.widthExact());
-    try t.expect(!dsv41_dspark.Hooks.widthExact(&xfm));
-    try t.expect(dsv41_dspark.Hooks.copyArm(&xfm) == null);
-
-    // Depth 2: early exit is inactive so widthExact stays true.
-    lp.depth = 2;
-    try t.expect(!lp.earlyExitActive());
-    try t.expect(m.widthExact());
-
-    // 3. Under TP (`tp.on()`), earlyExitActive is false so early exit is inert across widthExact/props/cache.
-    lp.depth = 3;
-    plan_api.current().mode = .dry;
-    tp.shared().planned_size = 2;
-    try t.expect(tp.on());
-    try t.expect(!lp.earlyExitActive());
-    try t.expect(m.widthExact());
-    try t.expect(dsv41_dspark.Hooks.copyArm(&xfm) != null);
-
-    // Restore non-TP state and turn off early exit.
-    plan_api.current().mode = prev_mode;
-    tp.shared().planned_size = prev_planned;
-    lp.early_exit_cos = 0.0;
-
-    // 4. Streamed hook with pick_tolerance > 0 disables widthExact & copyArm,
-    //    while lossy --expert-cache-bias (has_penalty) keeps adaptive widths & copyArm enabled.
-    const MockHook = struct {
-        resident: bool = false,
-        penalty: bool = false,
-
-        fn apply(_: *anyopaque, _: *dsv41_scope.Scope, _: usize, _: mlx.mlx_array, _: mlx.mlx_array, _: mlx.mlx_array, _: mlx.mlx_array, _: mlx.mlx_array, _: ?dsv41_weights.SharedOp) anyerror!mlx.mlx_array {
-            unreachable;
-        }
-        fn lease(_: *anyopaque, _: *dsv41_scope.Scope, _: usize, _: mlx.mlx_array) anyerror!dsv41_weights.Experts.Lease {
-            unreachable;
-        }
-        fn release(_: *anyopaque) void {}
-        fn allResident(ctx: *anyopaque) bool {
-            return @as(*const @This(), @ptrCast(@alignCast(ctx))).resident;
-        }
-        fn hasPenalty(ctx: *anyopaque, _: usize) bool {
-            return @as(*const @This(), @ptrCast(@alignCast(ctx))).penalty;
-        }
-    };
-    var mock: MockHook = .{};
-    var dummy_layer: [1]dsv41_weights.Layer = undefined;
-    dummy_layer[0] = std.mem.zeroes(dsv41_weights.Layer);
-    m.layers = &dummy_layer;
-    m.experts = .{ .hook = .{
-        .ctx = &mock,
-        .apply = MockHook.apply,
-        .lease = MockHook.lease,
-        .release = MockHook.release,
-        .all_resident = MockHook.allResident,
-        .has_penalty = MockHook.hasPenalty,
-    } };
-    try t.expect(m.widthExact());
-
-    expert_plan.shared().pick_tolerance = 0.3;
-    try t.expect(!m.widthExact());
-    try t.expect(dsv41_dspark.Hooks.copyArm(&xfm) == null);
-    // Resident hook ignores pick_tolerance.
-    mock.resident = true;
-    try t.expect(m.widthExact());
-    mock.resident = false;
-    expert_plan.shared().pick_tolerance = 0;
-
-    // Streamed --expert-cache-bias penalty keeps widthExact & copyArm enabled (both sampled and greedy).
-    mock.penalty = true;
-    try t.expect(m.widthExact());
-    try t.expect(dsv41_dspark.Hooks.copyArm(&xfm) != null);
-    mock.penalty = false;
-    try t.expect(m.widthExact());
+test "dsv41_serving sampledDraws refuses zero rows" {
+    try expectError(error.SpecDecodeUnsupported, sampledDraws(.{}, .{ .ctx = null }, 0, .{ .ctx = null }));
 }
 
 test "dsv41_bill: Cooler static-bill defaults to 8192 chunk, steps down 8192->4096->2048->1024->512, and honors explicit max" {

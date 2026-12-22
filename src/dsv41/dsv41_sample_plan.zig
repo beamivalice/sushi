@@ -13,14 +13,12 @@ const sampler_draw = @import("../sampler_draw.zig");
 const spec_types = @import("../spec_types.zig");
 const cfg_mod = @import("dsv41_config.zig");
 const dsv41_model = @import("dsv41_model.zig");
+const dsv41_store = @import("dsv41_store.zig");
 const dsv41_dspark = @import("dsv41_dspark.zig");
-const dsv41_plan = @import("dsv41_plan.zig");
-const dsv41_serving = @import("dsv41_serving.zig");
-const expectError = @import("../test_expect.zig").expectError;
 
 const Spec = struct {
     pub const Model = dsv41_model.Model;
-    pub const Plans = dsv41_plan.Plans;
+    pub const Plans = dsv41_store.Plans;
     pub const Rounds = dsv41_dspark;
     pub const max_verdict_rows: usize = cfg_mod.ring_slack;
     pub const max_group_verdict_rows: usize = @intCast(@import("sushi_trellis").policy.NAX_WIDE_JOINED_MAX);
@@ -41,7 +39,7 @@ const Spec = struct {
     }
 
     pub fn rowsMax(m: *const Model, p: *const Plans) u8 {
-        return sample_arena.sampleRowsMax(m.hasVerifySlack(), dsv41_plan.verifyMax(m), p.joined, m.logits_rows, Binding.max_group_verdict_rows);
+        return sample_arena.sampleRowsMax(m.hasVerifySlack(), dsv41_model.verifyMax(m), p.joined, m.logits_rows, Binding.max_group_verdict_rows);
     }
 
     pub fn groupedVerdictSpec(m: *const Model, p: *const Plans) ?sample_binding.GroupedVerdictSpec {
@@ -146,7 +144,7 @@ fn recordRejectionVerdictPass(
     };
 }
 
-fn recordRejectionVerdict(m: *dsv41_model.Model, p: *dsv41_plan.Plans, masks: Masks) !void {
+fn recordRejectionVerdict(m: *dsv41_model.Model, p: *dsv41_store.Plans, masks: Masks) !void {
     const logits_blk = m.logits_fixed[0] orelse return;
     const draft_blk = m.logits_fixed[1] orelse logits_blk;
     const logits_rows: usize = if (m.logits_rows > 0) @intCast(m.logits_rows) else return;
@@ -169,17 +167,16 @@ fn recordRejectionVerdict(m: *dsv41_model.Model, p: *dsv41_plan.Plans, masks: Ma
     p.narrow = p.narrow.max(try plan.region.needWithGuard(p.gpa, &zeros, p.alignment, p.guard));
 }
 
-pub fn record(m: *dsv41_model.Model, p: *dsv41_plan.Plans, masks: Masks) !void {
+pub fn record(m: *dsv41_model.Model, p: *dsv41_store.Plans, masks: Masks) !void {
     try Binding.record(m, p, masks);
     errdefer p.sample.deinit();
-    if (m.dspark != null and dsv41_serving.stochasticDraftEnabled()) {
+    if (m.dspark != null and cfg_mod.stochasticDraftEnabled()) {
         try recordRejectionVerdict(m, p, masks);
     }
 }
 
-test "dsv41 sample plan: State.deinit clears planned flag and sampledDraws rejects zero rows" {
+test "dsv41 sample plan: State.deinit clears planned flag" {
     var st: State = .{ .planned = true };
     st.deinit();
     try std.testing.expect(!st.planned);
-    try expectError(error.SpecDecodeUnsupported, dsv41_serving.sampledDraws(.{}, mlx.mlx_array_new(), 0, mlx.engine.stream()));
 }

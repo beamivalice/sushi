@@ -58,7 +58,7 @@ pub const Hooks = struct {
     pub fn narrowVerifyMax(xfm: *Trunk) ?usize {
         const m = dsv41_state.modelOf(xfm) orelse return null;
         if (m.plans == null) return null;
-        return @import("dsv41_plan.zig").verifyMax(m);
+        return @import("dsv41_model.zig").verifyMax(m);
     }
 
     pub fn drafterWindow(xfm: *Trunk) usize {
@@ -122,4 +122,142 @@ pub fn groupEligible(gen: *const @import("../generate.zig").Generator) bool {
     if (gen.max_tokens <= gen.completion_tokens + 1) return false;
     if (!@import("../mtp.zig").mtpCtxWithinLimit(gen.opts.max_mtp_ctx, gen.mtpKvLen())) return false;
     return !gen.samplesSync();
+}
+
+test "dsv41 widthExact and copyArm gate early_exit_cos and pick_tolerance while keeping cache_bias enabled" {
+    const std = @import("std");
+    const t = std.testing;
+    const mlx = @import("../tensor.zig");
+    const tp = @import("../tp.zig");
+    const dsv41_model = @import("dsv41_model.zig");
+    const dsv41_weights = @import("dsv41_weights.zig");
+    const dsv41_scope = @import("dsv41_scope.zig");
+    const expert_plan = @import("../expert_plan.zig");
+    const plan_api = @import("../tensor/plan/plan_api.zig");
+
+    const prev_tol = expert_plan.shared().pick_tolerance;
+    defer expert_plan.shared().pick_tolerance = prev_tol;
+    expert_plan.shared().pick_tolerance = 0;
+
+    const prev_mode = plan_api.current().mode;
+    const prev_planned = tp.shared().planned_size;
+    defer {
+        plan_api.current().mode = prev_mode;
+        tp.shared().planned_size = prev_planned;
+    }
+
+    var m: dsv41_model.Model = undefined;
+    m.cfg = .{
+        .expert_dec = .{ .codebook = .mcg, .window = .w16, .table = null },
+        .dspark = .{ .block = 4 },
+    };
+    m.head = .{ .w = .{ .ctx = null }, .s = .{ .ctx = null }, .stq = null };
+    m.layers = &.{};
+    m.engrams = &.{};
+    m.dspark = null;
+    m.loop = null;
+    m.experts = .{ .resident = &.{} };
+    m.borrowable_pools = false;
+    m.dspark_exact = true;
+
+    var xfm = @import("../test_support.zig").testTrunk("deepseek_v41");
+    dsv41_state.of(&xfm).model = &m;
+
+    // 1. Baseline STQ model with no loop early exit is widthExact and allows copyArm.
+    try t.expect(m.widthExactLinears());
+    try t.expect(m.widthExact());
+    try t.expect(Hooks.widthExact(&xfm));
+    try t.expect(Hooks.copyArm(&xfm) != null);
+
+    // 2. Active loop early exit (depth >= 3, early_exit_cos > 0) disables widthExact and copyArm,
+    //    while widthExactLinears stays true so joined-row load setup still succeeds.
+    var lp: dsv41_model.Loop = .{
+        .meta = undefined,
+        .depth = 3,
+        .entries = &.{},
+        .core = &.{},
+        .coda = &.{},
+        .digest = 0,
+        .early_exit_cos = 0.0,
+    };
+    m.loop = &lp;
+    try t.expect(!lp.earlyExitActive());
+    try t.expect(m.widthExact());
+    try t.expect(Hooks.copyArm(&xfm) != null);
+
+    lp.early_exit_cos = 0.99;
+    try t.expect(lp.earlyExitActive());
+    try t.expect(m.widthExactLinears());
+    try t.expect(!m.widthExact());
+    try t.expect(!Hooks.widthExact(&xfm));
+    try t.expect(Hooks.copyArm(&xfm) == null);
+
+    // Depth 2: early exit is inactive so widthExact stays true.
+    lp.depth = 2;
+    try t.expect(!lp.earlyExitActive());
+    try t.expect(m.widthExact());
+
+    // 3. Under TP (`tp.on()`), earlyExitActive is false so early exit is inert across widthExact/props/cache.
+    lp.depth = 3;
+    plan_api.current().mode = .dry;
+    tp.shared().planned_size = 2;
+    try t.expect(tp.on());
+    try t.expect(!lp.earlyExitActive());
+    try t.expect(m.widthExact());
+    try t.expect(Hooks.copyArm(&xfm) != null);
+
+    // Restore non-TP state and turn off early exit.
+    plan_api.current().mode = prev_mode;
+    tp.shared().planned_size = prev_planned;
+    lp.early_exit_cos = 0.0;
+
+    // 4. Streamed hook with pick_tolerance > 0 disables widthExact & copyArm,
+    //    while lossy --expert-cache-bias (has_penalty) keeps adaptive widths & copyArm enabled.
+    const MockHook = struct {
+        resident: bool = false,
+        penalty: bool = false,
+
+        fn apply(_: *anyopaque, _: *dsv41_scope.Scope, _: usize, _: mlx.mlx_array, _: mlx.mlx_array, _: mlx.mlx_array, _: mlx.mlx_array, _: mlx.mlx_array, _: ?dsv41_weights.SharedOp) anyerror!mlx.mlx_array {
+            unreachable;
+        }
+        fn lease(_: *anyopaque, _: *dsv41_scope.Scope, _: usize, _: mlx.mlx_array) anyerror!dsv41_weights.Experts.Lease {
+            unreachable;
+        }
+        fn release(_: *anyopaque) void {}
+        fn allResident(ctx: *anyopaque) bool {
+            return @as(*const @This(), @ptrCast(@alignCast(ctx))).resident;
+        }
+        fn hasPenalty(ctx: *anyopaque, _: usize) bool {
+            return @as(*const @This(), @ptrCast(@alignCast(ctx))).penalty;
+        }
+    };
+    var mock: MockHook = .{};
+    var dummy_layer: [1]dsv41_weights.Layer = undefined;
+    dummy_layer[0] = std.mem.zeroes(dsv41_weights.Layer);
+    m.layers = &dummy_layer;
+    m.experts = .{ .hook = .{
+        .ctx = &mock,
+        .apply = MockHook.apply,
+        .lease = MockHook.lease,
+        .release = MockHook.release,
+        .all_resident = MockHook.allResident,
+        .has_penalty = MockHook.hasPenalty,
+    } };
+    try t.expect(m.widthExact());
+
+    expert_plan.shared().pick_tolerance = 0.3;
+    try t.expect(!m.widthExact());
+    try t.expect(Hooks.copyArm(&xfm) == null);
+    // Resident hook ignores pick_tolerance.
+    mock.resident = true;
+    try t.expect(m.widthExact());
+    mock.resident = false;
+    expert_plan.shared().pick_tolerance = 0;
+
+    // Streamed --expert-cache-bias penalty keeps widthExact & copyArm enabled (both sampled and greedy).
+    mock.penalty = true;
+    try t.expect(m.widthExact());
+    try t.expect(Hooks.copyArm(&xfm) != null);
+    mock.penalty = false;
+    try t.expect(m.widthExact());
 }

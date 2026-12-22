@@ -12,7 +12,6 @@ const loop_ops = @import("../tensor/loop_ops.zig");
 const model_mod = @import("../model.zig");
 const qwen4_loop = @import("qwen4_loop.zig");
 const qwen4_common = @import("qwen4_common.zig");
-const qwen4_state = @import("qwen4_state.zig");
 const model_weights = @import("../model_weights.zig");
 const layer_weights = @import("../layer_weights.zig");
 const trunk_mod = @import("../trunk.zig");
@@ -1452,9 +1451,9 @@ fn iterableLoraBytes(loaded: *const qwen4_loop.Loaded, folded: bool) u64 {
 /// Installs or clears the looped visit schedule on `xfm.expert_stream`.
 /// Callers must join any background expert SSD load (`awaitAsyncResidentLoad` / `awaitAsyncWarmCache`)
 /// first, since `Engine.setVisitSchedule` refuses concurrent mutation with `error.AsyncLoadActive`.
-pub fn syncVisitSchedule(allocator: std.mem.Allocator, xfm: *trunk_mod.Trunk) !void {
+pub fn syncVisitScheduleWith(allocator: std.mem.Allocator, xfm: *trunk_mod.Trunk, loop_rt: ?*const LoopRuntime) !void {
     const eng = xfm.expert_stream orelse return;
-    if (qwen4_state.ofConst(xfm).loop) |rt| {
+    if (loop_rt) |rt| {
         if (rt.isActive()) {
             const n_visits = qwen4_loop.visits(rt.meta, xfm.config.num_hidden_layers, rt.depth);
             const sched_layers = try allocator.alloc(u16, n_visits);

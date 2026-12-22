@@ -903,13 +903,8 @@ pub fn qsaAdaptiveNsplit(self: *const Trunk, ctx: ?*const ForwardCtx) bool {
     return true;
 }
 
-pub fn resetQsaPooledRope(self: *Trunk) void {
-    if (self.arch_state.getMut(qwen4_state.State)) |st| st.qsa_pooled_rope.deinit();
-}
-
-pub fn markQsaPooledRopeStale(self: *Trunk) void {
-    if (self.arch_state.getMut(qwen4_state.State)) |st| st.qsa_pooled_rope.stale.store(true, .release);
-}
+pub const resetQsaPooledRope = qwen4_state.resetQsaPooledRope;
+pub const markQsaPooledRopeStale = qwen4_state.markQsaPooledRopeStale;
 
 test "qsa pooled rope: one cos/sin build per forward, not one per full-attention layer" {
     // The tables are a property of the forward, not of the layer.

@@ -41,7 +41,65 @@ pub const point_slots: usize = 12;
 /// Compile-time capacity of per-slot fixed owners (`PassFixed` slot arrays); the live admission is
 /// `joinedSlotsCap()` (hardware-gated), so the arrays are sized for the widest future joined tick
 /// without letting a non-NAX GPU admit more than its row ceiling.
-pub const max_joined_slots: usize = 64;
+pub const max_joined_slots: usize = cfg_mod.max_joined_slots;
+
+pub const SampleState = plan_host.sample_arena.State;
+pub const ArenaHost = plan_host.arena_host.ArenaHost;
+
+pub const UnaliasedKey = struct {
+    rows: usize,
+    p0: usize,
+    ced_skip: bool,
+    bos_kind: cfg_mod.BosKind,
+};
+
+pub const Plans = struct {
+    gpa: std.mem.Allocator,
+    alignment: u64 = plan_api.region.default_alignment,
+    guard: u64 = plan_api.region.test_guard,
+    reach: usize,
+    joined: usize = 0,
+    narrow: plan_api.region.Need = .{},
+    encode: plan_api.region.Need = .{},
+    region: plan_api.region.Need = .{},
+    region_rows: usize = 0,
+    wide_cache: plan_api.probe.WideCache = .empty,
+    unaliased_cache: std.AutoHashMapUnmanaged(UnaliasedKey, plan_api.region.Need) = .empty,
+    unaliased_logged: bool = false,
+    follower_media: ?mlx.mlx_array = null,
+    sample: SampleState = .{},
+    host: ArenaHost = .{},
+    envelope_key: ?[32]u8 = null,
+    envelope_dirty: bool = false,
+
+    pub fn deinit(p: *Plans) void {
+        if (p.follower_media) |a| _ = mlx.mlx_array_free(a);
+        p.host.deinit();
+        p.sample.deinit();
+        p.unaliased_cache.deinit(p.gpa);
+        p.wide_cache.deinit(p.gpa);
+    }
+
+    pub fn layout(p: *const Plans) plan_api.region.Layout {
+        return p.layoutWith(p.region);
+    }
+
+    pub fn layoutWith(p: *const Plans, wide_need: plan_api.region.Need) plan_api.region.Layout {
+        return p.host.layoutFor(p.narrow, wide_need.max(p.encode), p.alignment, p.guard);
+    }
+
+    pub fn billedArenaBytesWith(p: *const Plans, wide_need: plan_api.region.Need) u64 {
+        return p.host.billedArenaBytes(p.narrow, wide_need.max(p.encode), p.alignment, p.guard);
+    }
+
+    pub fn acquireAliasLease(p: *const Plans) !void {
+        try p.host.acquireAliasLease();
+    }
+
+    pub fn releaseAliasLease(p: *const Plans) !void {
+        try p.host.releaseAliasLease();
+    }
+};
 
 /// Compile-time ceiling of one narrow/joined forward pass's fixed owners (`x`, `cpre`, `targets`,
 /// `engram_rows`): sized from `exl3.policy.NAX_WIDE_JOINED_MAX` (192); live per-pass sizes come from `narrowCap()`.

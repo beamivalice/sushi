@@ -24,8 +24,7 @@ const dsv41_projection = @import("dsv41_projection.zig");
 const ablation = @import("../ablation.zig");
 const mla = @import("dsv41_mla.zig");
 const store_mod = @import("dsv41_store.zig");
-const dsv41_sched = @import("dsv41_sched.zig");
-const dsv41_serving = @import("dsv41_serving.zig");
+const dsv41_bill = @import("dsv41_bill.zig");
 const expert_stream = @import("../expert_stream.zig");
 const manifest = @import("../pipeline_manifest.zig");
 const cooler_pipelines = @import("../arch/cooler_pipelines.zig");
@@ -89,69 +88,18 @@ pub fn moeI8Bm32WarmEdges(max_rows: usize, experts: u32, topk: c_int, class: exl
 }
 
 pub fn joinedRows(config: *const model.ModelConfig) usize {
-    return dsv41_sched.coolerRows(config).rows;
+    return dsv41_bill.coolerRows(config).rows;
 }
 
-pub const SampleState = @import("dsv41_sample_plan.zig").State;
+pub const SampleState = store_mod.SampleState;
 const arena_host = plan_host.arena_host;
-pub const ArenaHost = arena_host.ArenaHost;
+pub const ArenaHost = store_mod.ArenaHost;
 
 const max_unaliased_cache_entries: usize = 128;
 
-const UnaliasedKey = struct {
-    rows: usize,
-    p0: usize,
-    ced_skip: bool,
-    bos_kind: dsv41_weights.BosKind,
-};
+const UnaliasedKey = store_mod.UnaliasedKey;
 
-pub const Plans = struct {
-    gpa: std.mem.Allocator,
-    alignment: u64 = plan.region.default_alignment,
-    guard: u64 = plan.region.test_guard,
-    reach: usize,
-    joined: usize = 0,
-    narrow: plan.region.Need = .{},
-    encode: plan.region.Need = .{},
-    region: plan.region.Need = .{},
-    region_rows: usize = 0,
-    wide_cache: plan.probe.WideCache = .empty,
-    unaliased_cache: std.AutoHashMapUnmanaged(UnaliasedKey, plan.region.Need) = .empty,
-    unaliased_logged: bool = false,
-    follower_media: ?mlx.mlx_array = null,
-    sample: SampleState = .{},
-    host: ArenaHost = .{},
-    envelope_key: ?[32]u8 = null,
-    envelope_dirty: bool = false,
-
-    pub fn deinit(p: *Plans) void {
-        if (p.follower_media) |a| _ = mlx.mlx_array_free(a);
-        p.host.deinit();
-        p.sample.deinit();
-        p.unaliased_cache.deinit(p.gpa);
-        p.wide_cache.deinit(p.gpa);
-    }
-
-    pub fn layout(p: *const Plans) plan.region.Layout {
-        return p.layoutWith(p.region);
-    }
-
-    pub fn layoutWith(p: *const Plans, wide_need: plan.region.Need) plan.region.Layout {
-        return p.host.layoutFor(p.narrow, wide_need.max(p.encode), p.alignment, p.guard);
-    }
-
-    pub fn billedArenaBytesWith(p: *const Plans, wide_need: plan.region.Need) u64 {
-        return p.host.billedArenaBytes(p.narrow, wide_need.max(p.encode), p.alignment, p.guard);
-    }
-
-    pub fn acquireAliasLease(p: *const Plans) !void {
-        try p.host.acquireAliasLease();
-    }
-
-    pub fn releaseAliasLease(p: *const Plans) !void {
-        try p.host.releaseAliasLease();
-    }
-};
+pub const Plans = store_mod.Plans;
 
 pub const Ids = plan.probe.Ids;
 
@@ -1099,7 +1047,7 @@ fn narrowNeed(m: *Model, p: *Plans) !plan.region.Need {
                 if (width == block_max) {
                     try measureProbe(m, p, .{ .phase = .draft, .rows = width, .n = n_deep, .draft_heads = .full, .draft_short = n_deep < m.cfg.window });
                     probes += 1;
-                    if (dsv41_serving.stochasticDraftEnabled()) {
+                    if (cfg_mod.stochasticDraftEnabled()) {
                         try measureProbe(m, p, .{ .phase = .draft, .rows = width, .n = n_deep, .draft_heads = .full, .draft_sampled = true, .draft_short = n_deep < m.cfg.window });
                         probes += 1;
                     }
@@ -1270,7 +1218,7 @@ fn narrowNeed(m: *Model, p: *Plans) !plan.region.Need {
                     try measureProbe(m, p, .{ .phase = .draft, .rows = block_max, .n = n_deep, .draft_heads = .full, .draft_short = short_deep, .route_spec = false, .ablated = true });
                     probes += 1;
                 }
-                if (dsv41_serving.stochasticDraftEnabled()) {
+                if (cfg_mod.stochasticDraftEnabled()) {
                     try measureProbe(m, p, .{ .phase = .draft, .rows = block_max, .n = n_deep, .draft_heads = .full, .draft_sampled = true, .draft_short = short_deep, .route_spec = false, .ablated = true });
                     probes += 1;
                 }
@@ -2145,7 +2093,7 @@ pub fn makeArenaWithBorrowBudget(m: *Model, p: *Plans, engine: ?*expert_stream.E
     try ensureSpecFixed(m);
     if (m.logits_fixed[0] == null or m.pick_fixed[0] == null) try m.makeLogitsBlocks();
     if (m.ids_fixed == null) try m.makeIdsBlock();
-    if (p.sample.planned) try @import("dsv41_sample_plan.zig").makeTokens(m, &p.sample);
+    if (p.sample.planned) try plan_host.sample_arena.makeTokens(&p.sample, dsv41_model.stateStream(m));
     const media_bytes = followerMediaCapacity(m, p, p.region_rows);
     if (media_bytes != 0 and p.follower_media == null) {
         const phase = mlx.engine.widePhase();
@@ -2568,11 +2516,7 @@ pub inline fn shared() *SharedState {
 /// The verify rows one solo DSpark round may take on the narrow plans: covers both stage blocks (`block + 1`)
 /// and serial-exact copy rounds (`exactVerifyRows`, capped at `ring_slack`) so copy rounds never enter the wide
 /// arena and thrash tail-aliased streamed expert layers.
-pub fn verifyMax(m: *const Model) usize {
-    // A head-less lookup load verifies up to its width cap (`lookup_spec.Params.width_cap`), so its plans and arena cover that.
-    if (m.lookup_spec and m.dspark == null) return @max(@as(usize, 1), @min(@as(usize, @import("../lookup_spec.zig").params().width_cap), @min(m.exactVerifyRows(), cfg_mod.ring_slack)));
-    return @min(@max(@as(usize, m.cfg.dspark.block) + 1, m.exactVerifyRows()), cfg_mod.ring_slack);
-}
+pub const verifyMax = dsv41_model.verifyMax;
 
 /// The verify rows one request of a grouped tick may take on the plans: a DSpark block behind its first token.
 pub fn groupVerifyMax(m: *const Model) usize {
@@ -3748,7 +3692,7 @@ pub fn envelopeKeyFor(
         .route_spec = m.route_spec,
         // A head-less lookup load measures verify shapes up to its width cap, which a no-drafter load does not: its own key.
         .dspark_block = if (m.dspark != null) m.cfg.dspark.block else if (m.lookup_spec) 0x10000 + @as(u32, @intCast(verifyMax(m))) else null,
-        .stochastic_draft = m.dspark != null and dsv41_serving.stochasticDraftEnabled(),
+        .stochastic_draft = m.dspark != null and cfg_mod.stochasticDraftEnabled(),
         .has_vision = has_vision,
         .guarded_layers = blk: {
             var bits: u64 = 0;
@@ -3831,7 +3775,7 @@ pub fn restoreFromEnvelope(
     gpa: std.mem.Allocator,
     reach: usize,
     joined: usize,
-    masks: @import("dsv41_sample_plan.zig").Masks,
+    masks: plan_host.sample_arena.Masks,
     env: *const manifest.LoadedPlanEnvelope,
 ) !*Plans {
     const t0 = @import("../load_clock.zig").now();
@@ -3849,7 +3793,22 @@ pub fn restoreFromEnvelope(
     };
     errdefer p.deinit();
     try cooler_pipelines.restoreWideEntries(gpa, &p.wide_cache, env.wide);
-    try @import("dsv41_sample_plan.zig").initCached(m, p, masks);
+    if (m.logits_fixed[0] == null) try m.makeLogitsBlocks();
+    const rows_max = plan_host.sample_arena.sampleRowsMax(
+        m.hasVerifySlack(),
+        verifyMax(m),
+        p.joined,
+        m.logits_rows,
+        @intCast(exl3.policy.NAX_WIDE_JOINED_MAX),
+    );
+    try plan_host.sample_arena.initState(
+        .{ .probe_grammar_off = false, .flat_logits = false, .settle_bf16 = false, .log_tag = "[dsv41-plan]" },
+        &p.sample,
+        m.cfg.vocab,
+        dsv41_model.stateStream(m),
+        masks,
+        rows_max,
+    );
 
     cooler_pipelines.logEnvelopeRestored("[dsv41-plan]", p.narrow, p.alignment, env.wide.len, t0, "; skipped dry probes");
     return p;
@@ -4028,18 +3987,18 @@ test "dsv41 plan: envelopeKeyFor invalidates when engine.cache_bias or expert_pl
     try t.expect(!std.mem.eql(u8, &k_bias, &k_tol));
 
     // Stochastic draft toggle invalidates the envelope key iff DSpark is loaded.
-    const saved_stoch = dsv41_serving.stochastic_draft_for_test;
-    defer dsv41_serving.stochastic_draft_for_test = saved_stoch;
-    dsv41_serving.stochastic_draft_for_test = true;
+    const saved_stoch = cfg_mod.stochastic_draft_for_test;
+    defer cfg_mod.stochastic_draft_for_test = saved_stoch;
+    cfg_mod.stochastic_draft_for_test = true;
     const k_no_ds_on = envelopeKeyFor(mk, &m, &eng, 4096, 1024, 4, false, false, 0, false);
-    dsv41_serving.stochastic_draft_for_test = false;
+    cfg_mod.stochastic_draft_for_test = false;
     const k_no_ds_off = envelopeKeyFor(mk, &m, &eng, 4096, 1024, 4, false, false, 0, false);
     try t.expectEqualSlices(u8, &k_no_ds_on, &k_no_ds_off);
 
     m.dspark = @as(dsv41_weights.DsparkW, undefined);
-    dsv41_serving.stochastic_draft_for_test = true;
+    cfg_mod.stochastic_draft_for_test = true;
     const k_ds_on = envelopeKeyFor(mk, &m, &eng, 4096, 1024, 4, false, false, 0, false);
-    dsv41_serving.stochastic_draft_for_test = false;
+    cfg_mod.stochastic_draft_for_test = false;
     const k_ds_off = envelopeKeyFor(mk, &m, &eng, 4096, 1024, 4, false, false, 0, false);
     try t.expect(!std.mem.eql(u8, &k_ds_on, &k_ds_off));
 

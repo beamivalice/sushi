@@ -28,13 +28,11 @@ const Trunk = trunk_mod.Trunk;
 const Linear = linear_mod.Linear;
 const ForwardCtx = trunk_mod.ForwardCtx;
 const HcPending = qwen4_hc.HcPending;
-const HcWeights = trunk_mod.HcWeights;
 const KVCache = trunk_mod.KVCache;
 const KVCacheSnapshot = trunk_mod.KVCacheSnapshot;
 const KVQuantConfig = kv_quant.KVQuantConfig;
 const MAX_BATCH_ROWS = trunk_mod.MAX_BATCH_ROWS;
 const ModelConfig = trunk_mod.ModelConfig;
-const MoeLayerWeights = trunk_mod.MoeLayerWeights;
 const QsaHeadMark = qwen4_qsa_state.QsaHeadMark;
 const QsaHeadMarkSet = qwen4_qsa_state.QsaHeadMarkSet;
 const SSMCacheEntry = trunk_mod.SSMCacheEntry;
@@ -54,8 +52,8 @@ const truncatePooled = trunk_mod.truncatePooled;
 const weightTriple = trunk_mod.weightTriple;
 
 const Qwen4MtpLive = qwen4_common.Qwen4MtpLive;
-const beginMropeChunk = qwen4_common.beginMropeChunk;
-const endMropeChunk = qwen4_common.endMropeChunk;
+const beginMropeChunk = qwen4_state.beginMropeChunk;
+const endMropeChunk = qwen4_state.endMropeChunk;
 const qwen4MtpHeadKvConfig = qwen4_common.qwen4MtpHeadKvConfig;
 
 const qsaHistoryRows = qwen4_qsa_state.qsaHistoryRows;
@@ -66,62 +64,7 @@ const ssmFreeQsaState = qwen4_qsa_state.ssmFreeQsaState;
 ///   x = fc_hidden(rms_{4H}(stream)) per stream + fc_embedding(rms_H(embed))
 ///   → one full-attention decoder layer (own hc/QSA/MoE) → mixer → lm_head.
 /// Keeps its own KV cache (index `num_hidden_layers`) + indexer key history.
-pub const Qwen4Mtp = struct {
-    layer: MoeLayerWeights,
-    pre_norm_emb: mlx.mlx_array,
-    pre_norm_hidden: mlx.mlx_array,
-    fc_emb: Linear,
-    fc_hid: Linear,
-    mixer: HcWeights,
-    owned: []mlx.mlx_array,
-    cache: KVCache,
-    entry: SSMCacheEntry,
-    seq_offset: usize = 0,
-    /// The head's QSA leftovers at the trunk's checkpoint positions
-    /// (`qwen4MtpMarkQsaLeftover`): what a warm clamp reads once the ring has
-    /// moved past them. Per REQUEST — `qwen4MtpReset` clears it and an adopt
-    /// replaces it with the committed set.
-    qsa_marks: QsaHeadMarkSet = .{},
-    /// Absolute position of the head's key row 0 (the first draft position
-    /// after a reset).
-    pos_base: c_int = 0,
-    /// Cross-request EV controller seed — the in-checkpoint head's twin of
-    /// MiMo's `Head.ev_seed_*`: the last HEALTHY request's per-index
-    /// acceptance EMAs and base depth, written by `Generator.deinit` and read
-    /// by the first `nextMtp` round of the next request. Without it every
-    /// request re-warms the controller (MTP_EV_WARMUP_ROUNDS legacy rounds
-    /// plus a +1/round base climb), which is a sizeable share of a short
-    /// generation. Per-LOADED-MODEL state, exactly like the sidecar's: it
-    /// lives on the head, so it dies with the head and can never reach
-    /// another model. `qwen4MtpReset` deliberately does not clear it — a
-    /// reset starts a new REQUEST, which is precisely who should inherit it.
-    ev_seed_accept: ?[mtp_mod.MAX_DEPTH]f32 = null,
-    ev_seed_m_lo: u32 = 1,
-    /// Draft rerank (`mtp.rerankSelect`): a low-bit copy of the TRUNK lm_head
-    /// that shortlists 32 candidates, which the real head then re-scores.
-    /// Built at LOAD by `qwen4BuildDraftRerank` — not in `loadQwen4Mtp`, which
-    /// runs while the Trunk is still under construction and `head.w`
-    /// is not assigned yet, but from the scheduler's load path once it is.
-    /// `tried` makes it (and the refusal) one-shot, so the draft path's own
-    /// ask is a pure read; a null `rerank` after it means the full readout is
-    /// this head's draft path.
-    rerank: ?mtp_mod.RerankCoarse = null,
-    rerank_logged: bool = false,
-    rerank_tried: bool = false,
-
-    /// `allocator` is the one `loadQwen4Mtp` took; the layer's weights are the trunk's `Weights`.
-    pub fn deinit(self: *Qwen4Mtp, allocator: std.mem.Allocator) void {
-        for (self.owned) |a| _ = mlx.mlx_array_free(a);
-        allocator.free(self.owned);
-        self.cache.deinit();
-        trunk_mod.ssm_cache.ssmFreeFixed(&self.entry);
-        _ = mlx.mlx_array_free(self.entry.conv_state);
-        _ = mlx.mlx_array_free(self.entry.ssm_state);
-        ssmFreeQsaState(&self.entry);
-        self.qsa_marks.deinit();
-        if (self.rerank) |*rc| rc.deinit();
-    }
-};
+pub const Qwen4Mtp = qwen4_state.Qwen4Mtp;
 
 /// Load the qwen4_exp MTP head when the pack ships `mtp.*` (null otherwise).
 pub fn loadQwen4Mtp(allocator: std.mem.Allocator, config: ModelConfig, weights: *Weights, name_buf: *[256]u8, s: mlx.mlx_stream) !?Qwen4Mtp {
@@ -194,40 +137,7 @@ pub fn evalQwen4MtpResident(mtp_head: *const Qwen4Mtp) !void {
 /// The head's PER-REQUEST half. Every request owns one and installs it on the
 /// module (`qwen4MtpActivate`) before any head operation; the module's own copy
 /// is whatever the last owner swapped out.
-pub const Qwen4MtpState = struct {
-    cache: KVCache,
-    entry: SSMCacheEntry,
-    seq_offset: usize = 0,
-    qsa_marks: QsaHeadMarkSet = .{},
-    pos_base: c_int = -1,
-
-    pub const Meta = struct {
-        stash_len: usize,
-        origin: c_int,
-        cache_step: usize,
-    };
-
-    pub fn meta(self: *const Qwen4MtpState) Meta {
-        return .{
-            .stash_len = self.seq_offset,
-            .origin = self.pos_base,
-            .cache_step = self.cache.step,
-        };
-    }
-
-    pub fn restoreMeta(self: *Qwen4MtpState, m: Meta) void {
-        self.seq_offset = m.stash_len;
-        self.pos_base = m.origin;
-        self.cache.step = m.cache_step;
-    }
-
-    pub fn deinit(self: *Qwen4MtpState) void {
-        self.cache.deinit();
-        trunk_mod.ssm_cache.ssmFreeFixed(&self.entry);
-        ssmFreeQsaState(&self.entry);
-        self.qsa_marks.deinit();
-    }
-};
+pub const Qwen4MtpState = qwen4_state.Qwen4MtpState;
 
 pub fn qwen4MtpLiveState(st: *Qwen4MtpState) Qwen4MtpLive {
     return .{

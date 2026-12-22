@@ -132,3 +132,17 @@ test "DeepSeek state: an empty state releases and resets as a no-op, twice" {
     state.deinit(std.testing.allocator);
     try std.testing.expect(state.model == null and state.experts == null and state.stq_experts == null);
 }
+
+test "dsv41 borrow: a load's served warm runs its forwards under the warm budget, which its end lifts" {
+    const arch_state = @import("../arch/handle.zig");
+    defer {
+        dsv41_borrow.warm_budget = false;
+        dsv41_borrow.warm_budget_set = false;
+    }
+    var s: arch_state.State = .{};
+    _ = s.ensure(.dsv41, State);
+    arch_state.servedWarmBegin(&s);
+    try std.testing.expect(dsv41_borrow.warm_budget);
+    arch_state.servedWarmEnd(&s);
+    try std.testing.expect(!dsv41_borrow.warm_budget);
+}
