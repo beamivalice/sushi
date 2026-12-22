@@ -190,3 +190,12 @@ test "mistral5 prompt-opened reasoning uses the bracket closer" {
     try testing.expect(ok);
     try testing.expectEqualStrings("[/THINK]", proto.closerText());
 }
+
+test "mistral5 seam: sampling_defaults lives in mistral5_config (single source of truth, no duplicate in mistral5_chat)" {
+    const m5_cfg = @import("mistral5_config.zig");
+    const m5_chat = @import("mistral5_chat.zig");
+    try testing.expect(@hasDecl(m5_cfg, "sampling_defaults"));
+    try testing.expect(@hasDecl(m5_cfg, "samplingDefaults"));
+    try testing.expect(!@hasDecl(m5_chat, "sampling_defaults"));
+    try testing.expect(!@hasDecl(m5_chat, "samplingDefaults"));
+}

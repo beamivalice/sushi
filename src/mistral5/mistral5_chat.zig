@@ -25,13 +25,6 @@ pub const think_close = "[/THINK]";
 pub const call_opener = "[TOOL_CALLS]";
 pub const call_id = "[CALL_ID]";
 pub const args_opener = "[ARGS]";
-pub const sampling_defaults = .{ .temperature = 1.0, .top_p = 1.0, .min_p = 0.005 };
-
-pub fn samplingDefaults(config: anytype) void {
-    if (config.gen_temperature == null) config.gen_temperature = sampling_defaults.temperature;
-    if (config.gen_top_p == null) config.gen_top_p = sampling_defaults.top_p;
-    if (@hasField(@TypeOf(config.*), "gen_min_p") and config.gen_min_p == null) config.gen_min_p = sampling_defaults.min_p;
-}
 
 /// Images reach the template as typed parts, so it places `[IMG]` the way mistral_common does.
 pub const pin: @import("../arch/chat.zig").Pin = .{ .template = release_template };
@@ -453,18 +446,6 @@ test "Mistral v15 settings only on first user, tool history and native ID-less c
     try testing.expectEqualStrings("next", dup_calls[1].name);
     try testing.expectEqualStrings("c2", dup_calls[1].id);
     try testing.expectEqualStrings("{\"n\":2}", dup_calls[1].arguments);
-}
-
-test "Mistral v15 sampling defaults preserve explicit settings" {
-    var config = struct { gen_temperature: ?f32 = null, gen_top_p: ?f32 = null, gen_min_p: ?f32 = null }{};
-    samplingDefaults(&config);
-    try testing.expectEqual(@as(f32, 1), config.gen_temperature.?);
-    try testing.expectEqual(@as(f32, 1), config.gen_top_p.?);
-    try testing.expectEqual(@as(f32, 0.005), config.gen_min_p.?);
-    var existing = struct { gen_temperature: ?f32 = 0, gen_top_p: ?f32 = 0.75 }{};
-    samplingDefaults(&existing);
-    try testing.expectEqual(@as(f32, 0), existing.gen_temperature.?);
-    try testing.expectEqual(@as(f32, 0.75), existing.gen_top_p.?);
 }
 
 test "Mistral v15 chat config loads without tokenizer_config.json and reports dialect/think facts" {

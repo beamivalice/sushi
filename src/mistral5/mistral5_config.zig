@@ -6,6 +6,14 @@ const Allocator = std.mem.Allocator;
 pub const max_blocks: usize = 128;
 pub const max_sublayers: usize = 256;
 
+pub const sampling_defaults = .{ .temperature = 1.0, .top_p = 1.0, .min_p = 0.005 };
+
+pub fn samplingDefaults(config: anytype) void {
+    if (config.gen_temperature == null) config.gen_temperature = sampling_defaults.temperature;
+    if (config.gen_top_p == null) config.gen_top_p = sampling_defaults.top_p;
+    if (@hasField(@TypeOf(config.*), "gen_min_p") and config.gen_min_p == null) config.gen_min_p = sampling_defaults.min_p;
+}
+
 pub const MixerType = enum(u8) { gdp, full_attention };
 pub const FfnType = enum(u8) { none, dense, moe };
 pub const RouterBiasSpace = enum(u8) { score, logit };
@@ -777,4 +785,16 @@ test "M5 hybrid probe marker requires STQ metadata" {
         \\{"sushi_mistral5_pack":{"format":"mistral5_lossless_v1","pack_version":1,"expert_format":"mxfp4","hybrid_probe":true},
     ++ fixture[1..];
     try expectError(error.InvalidMistral5Pack, Config.parseParamsJson(testing.allocator, json));
+}
+
+test "Mistral v15 sampling defaults preserve explicit settings" {
+    var config = struct { gen_temperature: ?f32 = null, gen_top_p: ?f32 = null, gen_min_p: ?f32 = null }{};
+    samplingDefaults(&config);
+    try testing.expectEqual(@as(f32, 1), config.gen_temperature.?);
+    try testing.expectEqual(@as(f32, 1), config.gen_top_p.?);
+    try testing.expectEqual(@as(f32, 0.005), config.gen_min_p.?);
+    var existing = struct { gen_temperature: ?f32 = 0, gen_top_p: ?f32 = 0.75 }{};
+    samplingDefaults(&existing);
+    try testing.expectEqual(@as(f32, 0), existing.gen_temperature.?);
+    try testing.expectEqual(@as(f32, 0.75), existing.gen_top_p.?);
 }
