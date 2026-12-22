@@ -149,6 +149,11 @@ pub const Sigs = struct {
     pub const tpLeadAbortVerify = fn (*const ModelOpaque, *Request) anyerror!void;
     pub const tpLeadBeginGroupVerify = fn (*const ModelOpaque, *Request, []const u32) anyerror!void;
     pub const tpLeadForwardPrefillGroups = fn (*const ModelOpaque, []const Group, []const usize, []const bool, []const u32) anyerror!void;
+    pub const tpOnSnapLean = fn (u64) void;
+    pub const tpReqIdOf = fn (*const ModelOpaque, *const Request) u64;
+    pub const tpLeadSnapTake = fn (*const ModelOpaque, *Request, usize, bool) anyerror!u64;
+    pub const tpSnapHooks = fn () *const trunk.SSMCheckpoint.TpSnapHooks;
+    pub const tpLeadSnapRestore = fn (*Request, u64, u64) anyerror!void;
 
     // Calibration / KLD
     pub const calibRunLoaded = fn (std.mem.Allocator, std.Io, *ModelOpaque, std.Io.Dir, []const u8, []const u8, []const u8, []const []const u32, usize, usize, []const u8, bool, *kld_abi.Out) anyerror!void;
@@ -457,6 +462,22 @@ pub fn tpLeadBeginGroupVerify(m: *const ModelOpaque, r: *Request, ids: []const u
 }
 pub fn tpLeadForwardPrefillGroups(m: *const ModelOpaque, groups: []const Group, goals: []const usize, resets: []const bool, ids: []const u32) anyerror!void {
     return call("tpLeadForwardPrefillGroups", .{ m, groups, goals, resets, ids });
+}
+pub fn tpOnSnapLean(id: u64) void {
+    if (@import("build_options").host_tier) return;
+    return call("tpOnSnapLean", .{id});
+}
+pub fn tpReqIdOf(m: *const ModelOpaque, r: *const Request) u64 {
+    return call("tpReqIdOf", .{ m, r });
+}
+pub fn tpLeadSnapTake(m: *const ModelOpaque, r: *Request, pos: usize, want_kv: bool) anyerror!u64 {
+    return call("tpLeadSnapTake", .{ m, r, pos, want_kv });
+}
+pub fn tpSnapHooks() *const trunk.SSMCheckpoint.TpSnapHooks {
+    return call("tpSnapHooks", .{});
+}
+pub fn tpLeadSnapRestore(r: *Request, cp_snap_id: u64, rows_snap_id: u64) anyerror!void {
+    return call("tpLeadSnapRestore", .{ r, cp_snap_id, rows_snap_id });
 }
 
 // ── Calib / KLD helpers (called by `mistral5_kld_capture.zig` in `mistral5.o`) ──

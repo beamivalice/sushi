@@ -18,6 +18,8 @@ const Arr = api.Arr;
 pub const ModelOpaque = opaque {};
 pub const TowerOpaque = opaque {};
 pub const OffloadRuntimeOpaque = opaque {};
+pub const RequestOpaque = opaque {};
+pub const CheckpointOpaque = opaque {};
 
 // ── Shared constants ──
 pub const mtp_checkpoint_depth: usize = 3;
@@ -460,6 +462,9 @@ pub inline fn callCore(comptime name: []const u8, args: std.meta.ArgsTuple(@fiel
 /// Upper hooks exported by `mistral5.o` (`arch.zig`) and invoked by `mistral5_forward.o`.
 pub const UpperHookSigs = struct {
     pub const unpinKvp = fn (?*anyopaque, u64) void;
+    pub const prefixLeanCheckpoint = fn (*CheckpointOpaque) bool;
+    pub const prefixCaptureRequestWithKv = fn (Allocator, *RequestOpaque, usize, api.Stream, bool, *CheckpointOpaque) anyerror!void;
+    pub const prefixInstall = fn (*RequestOpaque, *const CheckpointOpaque, *const CheckpointOpaque) anyerror!void;
 };
 
 pub inline fn callUpper(comptime name: []const u8, args: std.meta.ArgsTuple(@field(UpperHookSigs, name))) @typeInfo(@field(UpperHookSigs, name)).@"fn".return_type.? {

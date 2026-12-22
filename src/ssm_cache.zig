@@ -1327,6 +1327,17 @@ pub const SSMCheckpoint = struct {
     /// Its growing rows live on a newer checkpoint of the same entry (`PrefixTraits.lean_points`):
     /// it restores only beside that one and is never written to SSD.
     lean: bool = false,
+    /// Optional rank-0 TP mirror ID (0 = none) and lifecycle callbacks so an arch
+    /// (e.g. Mistral 5 TP2) can refcount, lean, and free follower-side RAM snapshots
+    /// across `shareSsmCheckpoint`, `release`, and `deinit` without `ssm_cache.zig`
+    /// importing arch or TP modules.
+    tp_snap_id: u64 = 0,
+    tp_snap_hooks: ?*const TpSnapHooks = null,
+
+    pub const TpSnapHooks = struct {
+        retain: *const fn (snap_id: u64, is_lean: bool) void,
+        release: *const fn (snap_id: u64, is_lean: bool) void,
+    };
 
     /// Frees the recurrent state, keeping the position and clearing `layers.len` to 0 so
     /// low-level layer-count checks can never accept a released checkpoint.
@@ -1334,6 +1345,14 @@ pub const SSMCheckpoint = struct {
         if (self.isReleased()) return;
         self.released_bytes = ssmCheckpointBytes(self);
         self.released = true;
+        if (self.tp_snap_id != 0) {
+            const id = self.tp_snap_id;
+            const was_lean = self.lean;
+            const hooks = self.tp_snap_hooks;
+            self.tp_snap_id = 0;
+            self.tp_snap_hooks = null;
+            if (hooks) |h| h.release(id, was_lean);
+        }
         for (self.layers) |*l| {
             ssmSnapshotDeinit(l);
             l.initialized = false;
@@ -1347,6 +1366,14 @@ pub const SSMCheckpoint = struct {
     }
 
     pub fn deinit(self: *SSMCheckpoint, allocator: std.mem.Allocator) void {
+        if (self.tp_snap_id != 0) {
+            const id = self.tp_snap_id;
+            const was_lean = self.lean;
+            const hooks = self.tp_snap_hooks;
+            self.tp_snap_id = 0;
+            self.tp_snap_hooks = null;
+            if (hooks) |h| h.release(id, was_lean);
+        }
         for (self.layers) |*l| ssmSnapshotDeinit(l);
         if (self.layers.len > 0) allocator.free(self.layers);
         if (self.released_layers.len > 0) allocator.free(self.released_layers);
@@ -1621,7 +1648,20 @@ pub fn shareSsmCheckpoint(allocator: std.mem.Allocator, cp: *const SSMCheckpoint
         layers[i] = out;
         built = i + 1;
     }
-    return .{ .pos = cp.pos, .layers = layers, .released_bytes = cp.released_bytes, .released = cp.released, .lean = cp.lean };
+    const share_snap_id: u64 = if (cp.isReleased()) 0 else cp.tp_snap_id;
+    const share_snap_hooks: ?*const SSMCheckpoint.TpSnapHooks = if (share_snap_id != 0) cp.tp_snap_hooks else null;
+    if (share_snap_id != 0) {
+        if (share_snap_hooks) |h| h.retain(share_snap_id, cp.lean);
+    }
+    return .{
+        .pos = cp.pos,
+        .layers = layers,
+        .released_bytes = cp.released_bytes,
+        .released = cp.released,
+        .lean = cp.lean,
+        .tp_snap_id = share_snap_id,
+        .tp_snap_hooks = share_snap_hooks,
+    };
 }
 
 /// Restore every layer of `ssm_entries` from `cp`. Mirrors the per-layer

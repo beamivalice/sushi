@@ -312,6 +312,21 @@ pub const fns = struct {
     pub fn tpLeadForwardPrefillGroups(op: *const ModelOpaque, groups: []const Group, goals: []const usize, resets: []const bool, ids: []const u32) anyerror!void {
         return m5_tp.leadForwardPrefillGroups(asModelConst(op), groups, goals, resets, ids);
     }
+    pub fn tpOnSnapLean(id: u64) void {
+        m5_tp.onSnapLean(id);
+    }
+    pub fn tpReqIdOf(op: *const ModelOpaque, r: *const Request) u64 {
+        return m5_tp.reqIdOf(asModelConst(op), r);
+    }
+    pub fn tpLeadSnapTake(op: *const ModelOpaque, r: *Request, pos: usize, want_kv: bool) anyerror!u64 {
+        return m5_tp.leadSnapTake(asModelConst(op), r, pos, want_kv);
+    }
+    pub fn tpSnapHooks() *const trunk.SSMCheckpoint.TpSnapHooks {
+        return &m5_tp.snap_hooks;
+    }
+    pub fn tpLeadSnapRestore(r: *Request, cp_snap_id: u64, rows_snap_id: u64) anyerror!void {
+        return m5_tp.leadSnapRestore(r, cp_snap_id, rows_snap_id);
+    }
 
     // ── Calibration / KLD ──
     pub fn calibRunLoaded(

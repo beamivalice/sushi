@@ -132,15 +132,244 @@ pub fn sliceColFast6G1(
 const verify_flag_plain: u32 = 1 << 0;
 const rows_flag_prefill: u32 = 1 << 0;
 
-pub fn reqIdOf(m: *const model.Model, r: *const state.Request) u64 {
-    if (r == &m.own) return 0;
+pub const RestoreSub = enum(u32) {
+    snap_take = 1,
+    snap_restore = 2,
+};
+
+pub const SnapTakeWire = struct {
+    rid: u64,
+    snap_id: u64,
+    pos: usize,
+    want_kv: bool,
+};
+
+pub const SnapRestoreWire = struct {
+    rid: u64,
+    cp_snap_id: u64,
+    rows_snap_id: u64,
+};
+
+pub const SnapBookOp = union(enum) {
+    lean: u64,
+    free: u64,
+};
+
+pub const snap_take_words: usize = 6;
+pub const snap_restore_words: usize = 6;
+
+pub fn encodeSnapTake(w: SnapTakeWire) [snap_take_words]u32 {
+    return .{
+        @truncate(w.rid),
+        @truncate(w.rid >> 32),
+        @truncate(w.snap_id),
+        @truncate(w.snap_id >> 32),
+        @intCast(w.pos),
+        @intFromBool(w.want_kv),
+    };
+}
+
+pub fn decodeSnapTake(payload: []const u32) error{Mistral5InvalidTpPayload}!SnapTakeWire {
+    if (payload.len != snap_take_words) return error.Mistral5InvalidTpPayload;
+    const snap_id: u64 = @as(u64, payload[2]) | (@as(u64, payload[3]) << 32);
+    const pos: usize = payload[4];
+    if (snap_id == 0 or pos == 0 or payload[5] > 1) return error.Mistral5InvalidTpPayload;
+    return .{
+        .rid = @as(u64, payload[0]) | (@as(u64, payload[1]) << 32),
+        .snap_id = snap_id,
+        .pos = pos,
+        .want_kv = payload[5] != 0,
+    };
+}
+
+pub fn encodeSnapRestore(w: SnapRestoreWire) [snap_restore_words]u32 {
+    return .{
+        @truncate(w.rid),
+        @truncate(w.rid >> 32),
+        @truncate(w.cp_snap_id),
+        @truncate(w.cp_snap_id >> 32),
+        @truncate(w.rows_snap_id),
+        @truncate(w.rows_snap_id >> 32),
+    };
+}
+
+pub fn decodeSnapRestore(payload: []const u32) error{Mistral5InvalidTpPayload}!SnapRestoreWire {
+    if (payload.len != snap_restore_words) return error.Mistral5InvalidTpPayload;
+    const cp_snap_id: u64 = @as(u64, payload[2]) | (@as(u64, payload[3]) << 32);
+    const rows_snap_id: u64 = @as(u64, payload[4]) | (@as(u64, payload[5]) << 32);
+    if (cp_snap_id == 0 or rows_snap_id == 0) return error.Mistral5InvalidTpPayload;
+    return .{
+        .rid = @as(u64, payload[0]) | (@as(u64, payload[1]) << 32),
+        .cp_snap_id = cp_snap_id,
+        .rows_snap_id = rows_snap_id,
+    };
+}
+
+pub fn decodeSnapBook(rec: []const u32) error{Mistral5InvalidTpPayload}!SnapBookOp {
+    if (rec.len != tp.rpc.record_words) return error.Mistral5InvalidTpPayload;
+    const kind = tp.rpc.decodeBook(rec[0]) catch return error.Mistral5InvalidTpPayload;
+    const snap_id: u64 = @as(u64, rec[1]) | (@as(u64, rec[2]) << 32);
+    if (snap_id == 0 or rec[3] != 0 or rec[4] != 0) return error.Mistral5InvalidTpPayload;
+    return switch (kind) {
+        .snap_slice => .{ .lean = snap_id },
+        .snap_free => .{ .free = snap_id },
+        else => error.Mistral5InvalidTpPayload,
+    };
+}
+
+// ── Per-Rank RAM Prefix-Cache Mirror Refcount Tracker (Rank 0) ──────────────────────────────────
+
+const SnapRef = struct {
+    total: u32 = 0,
+    full: u32 = 0,
+};
+
+pub const SnapAction = enum { none, lean, free };
+
+pub const SnapTracker = struct {
+    mu: std.c.pthread_mutex_t = .{},
+    next_id: u64 = 1,
+    refs: std.AutoHashMapUnmanaged(u64, SnapRef) = .empty,
+
+    pub fn reserve(self: *SnapTracker, allocator: Allocator) !u64 {
+        _ = std.c.pthread_mutex_lock(&self.mu);
+        defer _ = std.c.pthread_mutex_unlock(&self.mu);
+        const id = self.next_id;
+        self.next_id +%= 1;
+        if (self.next_id == 0) self.next_id = 1;
+        try self.refs.put(allocator, id, .{ .total = 1, .full = 1 });
+        return id;
+    }
+
+    pub fn cancel(self: *SnapTracker, id: u64) void {
+        _ = std.c.pthread_mutex_lock(&self.mu);
+        defer _ = std.c.pthread_mutex_unlock(&self.mu);
+        _ = self.refs.remove(id);
+    }
+
+    pub fn retain(self: *SnapTracker, id: u64, is_lean: bool) void {
+        _ = std.c.pthread_mutex_lock(&self.mu);
+        defer _ = std.c.pthread_mutex_unlock(&self.mu);
+        if (self.refs.getPtr(id)) |entry| {
+            entry.total += 1;
+            if (!is_lean) entry.full += 1;
+        }
+    }
+
+    pub fn markLean(self: *SnapTracker, id: u64) SnapAction {
+        _ = std.c.pthread_mutex_lock(&self.mu);
+        defer _ = std.c.pthread_mutex_unlock(&self.mu);
+        const entry = self.refs.getPtr(id) orelse return .none;
+        if (entry.full == 0) return .none;
+        entry.full -= 1;
+        return if (entry.full == 0) .lean else .none;
+    }
+
+    pub fn release(self: *SnapTracker, id: u64, is_lean: bool) SnapAction {
+        _ = std.c.pthread_mutex_lock(&self.mu);
+        defer _ = std.c.pthread_mutex_unlock(&self.mu);
+        const entry = self.refs.getPtr(id) orelse return .none;
+        entry.total -|= 1;
+        const dropped_full = !is_lean and entry.full > 0;
+        if (dropped_full) entry.full -= 1;
+        if (entry.total == 0) {
+            _ = self.refs.remove(id);
+            return .free;
+        }
+        if (dropped_full and entry.full == 0) return .lean;
+        return .none;
+    }
+
+    pub fn count(self: *SnapTracker) usize {
+        _ = std.c.pthread_mutex_lock(&self.mu);
+        defer _ = std.c.pthread_mutex_unlock(&self.mu);
+        return self.refs.count();
+    }
+
+    pub fn deinitForTest(self: *SnapTracker, allocator: Allocator) void {
+        self.refs.deinit(allocator);
+        self.* = .{};
+    }
+};
+
+var snap_tracker: SnapTracker = .{};
+
+fn queueSnapAction(id: u64, action: SnapAction) void {
+    const lo: u32 = @truncate(id);
+    const hi: u32 = @truncate(id >> 32);
+    switch (action) {
+        .none => {},
+        .lean => tp.queue(.snap_slice, .{ lo, hi, 0, 0 }) catch {},
+        .free => tp.queue(.snap_free, .{ lo, hi, 0, 0 }) catch {},
+    }
+}
+
+fn snapHookRetain(id: u64, is_lean: bool) void {
+    snap_tracker.retain(id, is_lean);
+}
+
+fn snapHookRelease(id: u64, is_lean: bool) void {
+    const action = snap_tracker.release(id, is_lean);
+    queueSnapAction(id, action);
+}
+
+pub const snap_hooks: trunk.SSMCheckpoint.TpSnapHooks = .{
+    .retain = snapHookRetain,
+    .release = snapHookRelease,
+};
+
+pub fn onSnapLean(id: u64) void {
+    if (id == 0) return;
+    const action = snap_tracker.markLean(id);
+    queueSnapAction(id, action);
+}
+
+pub fn reqIdOfReq(r: *const state.Request) u64 {
+    if (r.is_own) return 0;
     return @intFromPtr(r);
+}
+
+pub fn reqIdOf(m: *const model.Model, r: *const state.Request) u64 {
+    if (r == &m.own or r.is_own) return 0;
+    return @intFromPtr(r);
+}
+
+fn markLedReq(r: *state.Request) u64 {
+    const rid = reqIdOfReq(r);
+    if (rid != 0) r.tp_led = true;
+    return rid;
 }
 
 fn markLed(m: *const model.Model, r: *state.Request) u64 {
     const rid = reqIdOf(m, r);
     if (rid != 0) r.tp_led = true;
     return rid;
+}
+
+pub fn leadSnapTake(m: *const model.Model, r: *state.Request, pos: usize, want_kv: bool) !u64 {
+    const pos_u32 = std.math.cast(u32, pos) orelse return error.Mistral5InvalidTpPayload;
+    const rid = reqIdOf(m, r);
+    const tracker = &snap_tracker;
+    const snap_id = try tracker.reserve(std.heap.c_allocator);
+    errdefer tracker.cancel(snap_id);
+    const body = encodeSnapTake(.{
+        .rid = rid,
+        .snap_id = snap_id,
+        .pos = pos_u32,
+        .want_kv = want_kv,
+    });
+    try tp.lead(.restore_state, .{ .flags = @backingInt(RestoreSub.snap_take) }, &body);
+    return snap_id;
+}
+
+pub fn leadSnapRestore(r: *state.Request, cp_snap_id: u64, rows_snap_id: u64) !void {
+    const rid = markLedReq(r);
+    const body = encodeSnapRestore(.{
+        .rid = rid,
+        .cp_snap_id = cp_snap_id,
+        .rows_snap_id = rows_snap_id,
+    });
+    try tp.lead(.restore_state, .{ .flags = @backingInt(RestoreSub.snap_restore) }, &body);
 }
 
 pub fn leadForward(
@@ -369,12 +598,38 @@ fn followInternal(xfm: *trunk.Trunk, stop_on_warm: bool) !void {
         }
         req_map.deinit(gpa);
     }
+    var follower_snaps: std.AutoHashMapUnmanaged(u64, trunk.SSMCheckpoint) = .empty;
+    defer {
+        var it = follower_snaps.valueIterator();
+        while (it.next()) |cp| cp.deinit(gpa);
+        follower_snaps.deinit(gpa);
+    }
     var body: std.ArrayList(u32) = .empty;
     defer body.deinit(gpa);
 
     while (true) {
         const hdr = try tp.follow(gpa, &body);
-        if (hdr.book_words > body.items.len) return error.Mistral5InvalidTpPayload;
+        if (hdr.book_words > body.items.len or hdr.book_words % tp.rpc.record_words != 0)
+            return error.Mistral5InvalidTpPayload;
+        if (hdr.book_words > 0) {
+            const scope = api.enter(m.s);
+            defer scope.end();
+            var bi: usize = 0;
+            while (bi < hdr.book_words) : (bi += tp.rpc.record_words) {
+                const bop = try decodeSnapBook(body.items[bi..][0..tp.rpc.record_words]);
+                switch (bop) {
+                    .lean => |snap_id| {
+                        if (follower_snaps.getPtr(snap_id)) |cp| _ = types.callUpper("prefixLeanCheckpoint", .{@as(*types.CheckpointOpaque, @ptrCast(cp))});
+                    },
+                    .free => |snap_id| {
+                        if (follower_snaps.fetchRemove(snap_id)) |kv| {
+                            var doomed = kv.value;
+                            doomed.deinit(gpa);
+                        }
+                    },
+                }
+            }
+        }
         const payload = body.items[@intCast(hdr.book_words)..];
         const op = try hdr.decodeOp();
         switch (op) {
@@ -540,7 +795,42 @@ fn followInternal(xfm: *trunk.Trunk, stop_on_warm: bool) !void {
                     gpa.destroy(kv.value);
                 }
             },
-            .draft, .draft_batch, .finish_group, .reserve_req, .restore_state => return error.Mistral5InvalidTpPayload,
+            .restore_state => {
+                const sub = std.enums.fromInt(RestoreSub, hdr.flags) orelse return error.Mistral5InvalidTpPayload;
+                const scope = api.enter(m.s);
+                defer scope.end();
+                switch (sub) {
+                    .snap_take => {
+                        const w = try decodeSnapTake(payload);
+                        const r: *state.Request = if (w.rid == 0)
+                            &m.own
+                        else
+                            req_map.get(w.rid) orelse return error.Mistral5InvalidTpPayload;
+                        try follower_snaps.ensureUnusedCapacity(gpa, 1);
+                        var cp: trunk.SSMCheckpoint = undefined;
+                        try types.callUpper("prefixCaptureRequestWithKv", .{ gpa, @as(*types.RequestOpaque, @ptrCast(r)), w.pos, m.s, w.want_kv, @as(*types.CheckpointOpaque, @ptrCast(&cp)) });
+                        if (follower_snaps.fetchPutAssumeCapacity(w.snap_id, cp)) |prev| {
+                            var old = prev.value;
+                            old.deinit(gpa);
+                        }
+                        if (api.streamIsGpu(m.s)) try api.asyncEval(&.{});
+                    },
+                    .snap_restore => {
+                        const w = try decodeSnapRestore(payload);
+                        const cp = follower_snaps.getPtr(w.cp_snap_id) orelse return error.Mistral5InvalidTpPayload;
+                        const rows_cp = if (!cp.lean)
+                            cp
+                        else
+                            follower_snaps.getPtr(w.rows_snap_id) orelse return error.Mistral5InvalidTpPayload;
+                        const r = try resolveFollowerReq(gpa, m, &req_map, w.rid);
+                        r.reset();
+                        try m.ensureOffload(r);
+                        try types.callUpper("prefixInstall", .{ @as(*types.RequestOpaque, @ptrCast(r)), @as(*const types.CheckpointOpaque, @ptrCast(cp)), @as(*const types.CheckpointOpaque, @ptrCast(rows_cp)) });
+                        if (api.streamIsGpu(m.s)) try api.asyncEval(&.{});
+                    },
+                }
+            },
+            .draft, .draft_batch, .finish_group, .reserve_req => return error.Mistral5InvalidTpPayload,
         }
     }
 }
@@ -1028,4 +1318,157 @@ test "mistral5 TP2 Plan.initWithShard and ModelWeights.initWithShard account for
             try t.expectEqual(@as(c_int, 6144), api.getShape(bound.blocks[0].ffn.dense.w1.weight)[0]);
         }
     }
+}
+
+test "mistral5 TP snap_take, snap_restore, and snap_free/snap_lean wire round-trip and validation" {
+    const t = std.testing;
+
+    // snap_take round-trip (64-bit rid, 64-bit snap_id, pos, want_kv).
+    const take_in: SnapTakeWire = .{
+        .rid = 0x1122_3344_5566_7788,
+        .snap_id = 0x99AA_BBCC_DDEE_FF01,
+        .pos = 20245,
+        .want_kv = true,
+    };
+    const take_words = encodeSnapTake(take_in);
+    try t.expectEqual(take_in, try decodeSnapTake(&take_words));
+
+    const take_no_kv: SnapTakeWire = .{ .rid = 0, .snap_id = 1, .pos = 4096, .want_kv = false };
+    const take_no_kv_words = encodeSnapTake(take_no_kv);
+    try t.expectEqual(take_no_kv, try decodeSnapTake(&take_no_kv_words));
+
+    // Invalid snap_take payloads rejected.
+    try expectError(error.Mistral5InvalidTpPayload, decodeSnapTake(take_words[0..5]));
+    var bad_take = take_words;
+    bad_take[2] = 0;
+    bad_take[3] = 0;
+    try expectError(error.Mistral5InvalidTpPayload, decodeSnapTake(&bad_take));
+    bad_take = take_words;
+    bad_take[4] = 0;
+    try expectError(error.Mistral5InvalidTpPayload, decodeSnapTake(&bad_take));
+    bad_take = take_words;
+    bad_take[5] = 2;
+    try expectError(error.Mistral5InvalidTpPayload, decodeSnapTake(&bad_take));
+
+    // snap_restore round-trip (both same-id and lean cp_id != rows_id).
+    const rest_in: SnapRestoreWire = .{
+        .rid = 0xCAFE_BABE_DEAD_BEEF,
+        .cp_snap_id = 0x0000_0001_0000_0003,
+        .rows_snap_id = 0x0000_0001_0000_0007,
+    };
+    const rest_words = encodeSnapRestore(rest_in);
+    try t.expectEqual(rest_in, try decodeSnapRestore(&rest_words));
+
+    // Invalid snap_restore payloads rejected.
+    try expectError(error.Mistral5InvalidTpPayload, decodeSnapRestore(rest_words[0..4]));
+    var bad_rest = rest_words;
+    bad_rest[2] = 0;
+    bad_rest[3] = 0;
+    try expectError(error.Mistral5InvalidTpPayload, decodeSnapRestore(&bad_rest));
+    bad_rest = rest_words;
+    bad_rest[4] = 0;
+    bad_rest[5] = 0;
+    try expectError(error.Mistral5InvalidTpPayload, decodeSnapRestore(&bad_rest));
+
+    // Inline Book records for snap_lean (.snap_slice) and snap_free (.snap_free).
+    const sid: u64 = 0x0000_0002_1234_5678;
+    const lean_rec = [_]u32{ @backingInt(tp.Book.snap_slice), @truncate(sid), @truncate(sid >> 32), 0, 0 };
+    const free_rec = [_]u32{ @backingInt(tp.Book.snap_free), @truncate(sid), @truncate(sid >> 32), 0, 0 };
+    try t.expectEqual(SnapBookOp{ .lean = sid }, try decodeSnapBook(&lean_rec));
+    try t.expectEqual(SnapBookOp{ .free = sid }, try decodeSnapBook(&free_rec));
+
+    // Invalid Book records rejected (wrong length, unknown tag, unsupported book op, zero id, nonzero pad).
+    try expectError(error.Mistral5InvalidTpPayload, decodeSnapBook(free_rec[0..4]));
+    try expectError(error.Mistral5InvalidTpPayload, decodeSnapBook(&.{ 99, 1, 0, 0, 0 }));
+    try expectError(error.Mistral5InvalidTpPayload, decodeSnapBook(&.{ @backingInt(tp.Book.arm), 1, 0, 0, 0 }));
+    try expectError(error.Mistral5InvalidTpPayload, decodeSnapBook(&.{ @backingInt(tp.Book.snap_free), 0, 0, 0, 0 }));
+    try expectError(error.Mistral5InvalidTpPayload, decodeSnapBook(&.{ @backingInt(tp.Book.snap_free), 1, 0, 1, 0 }));
+}
+
+test "mistral5 TP SnapTracker refcounts shared, leaned, released, and freed checkpoints without leaks" {
+    const t = std.testing;
+    const a = t.allocator;
+
+    var tracker: SnapTracker = .{};
+    defer tracker.deinitForTest(a);
+
+    // 1. Single owner: create -> lean -> release -> free.
+    const id1 = try tracker.reserve(a);
+    try t.expectEqual(@as(u64, 1), id1);
+    try t.expectEqual(@as(usize, 1), tracker.count());
+    try t.expectEqual(SnapAction.lean, tracker.markLean(id1));
+    // Leaning twice is a safe no-op.
+    try t.expectEqual(SnapAction.none, tracker.markLean(id1));
+    try t.expectEqual(SnapAction.free, tracker.release(id1, true));
+    try t.expectEqual(@as(usize, 0), tracker.count());
+
+    // 2. Shared full checkpoint (Entry A full, Entry B clones then leans):
+    //    Entry B leaning must NOT lean Rank 1 while Entry A still holds a full copy!
+    const id2 = try tracker.reserve(a);
+    try t.expectEqual(@as(u64, 2), id2);
+    tracker.retain(id2, false); // Entry B shares full copy (total=2, full=2)
+    try t.expectEqual(SnapAction.none, tracker.markLean(id2)); // Entry B leans (total=2, full=1)
+    // Entry A is evicted while Entry B still keeps the lean copy -> drops last full ref, emits .lean!
+    try t.expectEqual(SnapAction.lean, tracker.release(id2, false)); // (total=1, full=0)
+    try t.expectEqual(@as(usize, 1), tracker.count());
+    // Entry B is evicted -> drops last ref, emits .free!
+    try t.expectEqual(SnapAction.free, tracker.release(id2, true));
+    try t.expectEqual(@as(usize, 0), tracker.count());
+
+    // 3. Cancel before send removes without queuing.
+    const id3 = try tracker.reserve(a);
+    try t.expectEqual(@as(usize, 1), tracker.count());
+    tracker.cancel(id3);
+    try t.expectEqual(@as(usize, 0), tracker.count());
+
+    // 4. SSMCheckpoint TpSnapHooks integration: shareSsmCheckpoint, release(), and deinit() never double-release.
+    const HookState = struct {
+        var tr: SnapTracker = .{};
+        var leans: usize = 0;
+        var frees: usize = 0;
+        fn onRetain(id: u64, is_lean: bool) void {
+            tr.retain(id, is_lean);
+        }
+        fn onRelease(id: u64, is_lean: bool) void {
+            switch (tr.release(id, is_lean)) {
+                .none => {},
+                .lean => leans += 1,
+                .free => frees += 1,
+            }
+        }
+        const hooks: trunk.SSMCheckpoint.TpSnapHooks = .{ .retain = onRetain, .release = onRelease };
+    };
+    HookState.tr = .{};
+    HookState.leans = 0;
+    HookState.frees = 0;
+    defer HookState.tr.deinitForTest(a);
+
+    const sid = try HookState.tr.reserve(a);
+    var cp = trunk.SSMCheckpoint{
+        .pos = 128,
+        .layers = try a.alloc(trunk.SSMCacheEntrySnapshot, 0),
+        .tp_snap_id = sid,
+        .tp_snap_hooks = &HookState.hooks,
+    };
+    var cloned = try trunk.shareSsmCheckpoint(a, &cp);
+    try t.expectEqual(sid, cloned.tp_snap_id);
+    try t.expectEqual(@as(usize, 0), HookState.frees);
+
+    // Calling release() then deinit() on `cp` releases once (total 2 -> 1); `cloned` still holds it.
+    cp.release();
+    try t.expectEqual(@as(u64, 0), cp.tp_snap_id);
+    try t.expectEqual(@as(usize, 0), HookState.frees);
+    cp.deinit(a);
+    try t.expectEqual(@as(usize, 0), HookState.frees);
+    try t.expectEqual(@as(usize, 1), HookState.tr.count());
+
+    // Sharing a released checkpoint must NOT retain or copy tp_snap_id.
+    var cloned_rel = try trunk.shareSsmCheckpoint(a, &cp);
+    try t.expectEqual(@as(u64, 0), cloned_rel.tp_snap_id);
+    cloned_rel.deinit(a);
+
+    // Dropping the last live owner frees the snapshot exactly once.
+    cloned.deinit(a);
+    try t.expectEqual(@as(usize, 1), HookState.frees);
+    try t.expectEqual(@as(usize, 0), HookState.tr.count());
 }

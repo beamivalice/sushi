@@ -10,6 +10,7 @@ const disk = @import("../kv_disk_client.zig");
 const fwd_call = @import("mistral5_forward_call.zig");
 const types = @import("mistral5_types.zig");
 const native = @import("mistral5_state.zig");
+const tp = @import("../tp_types.zig");
 const Allocator = std.mem.Allocator;
 const Checkpoint = trunk.SSMCheckpoint;
 const Hash = std.crypto.hash.sha2.Sha256;
@@ -55,22 +56,30 @@ fn holdsRows(cp: *const Checkpoint) bool {
     return !cp.lean and !cp.isReleased() and cp.layers.len > 0;
 }
 
+/// Drops a checkpoint's growing DSA KV/index rows, keeping its fixed GDP state and MTP handover.
+/// Returns true if `cp` transitioned from full to lean.
+pub fn leanCheckpoint(cp: *Checkpoint) bool {
+    if (!holdsRows(cp)) return false;
+    for (cp.layers) |*l| {
+        if (l.ssm_state.ctx == null or api.dtype(l.ssm_state) != .uint8) continue;
+        for ([_]*api.Arr{ &l.conv_state, &l.ssm_state }) |arr| {
+            if (arr.ctx != null) api.free(arr.*);
+            arr.* = api.none;
+        }
+        l.initialized = false;
+    }
+    cp.lean = true;
+    return true;
+}
+
 /// A point's rows are a prefix of every later point's on the same tokens, so an entry holds them once: every
 /// point below the newest row holder drops its attention rows and keeps the fixed GDP state and handover.
 pub fn leanPoints(cps: []Checkpoint) void {
     var i = cps.len;
     while (i > 0 and !holdsRows(&cps[i - 1])) i -= 1;
     for (cps[0..i -| 1]) |*cp| {
-        if (!holdsRows(cp)) continue;
-        for (cp.layers) |*l| {
-            if (l.ssm_state.ctx == null or api.dtype(l.ssm_state) != .uint8) continue;
-            for ([_]*api.Arr{ &l.conv_state, &l.ssm_state }) |arr| {
-                if (arr.ctx != null) api.free(arr.*);
-                arr.* = api.none;
-            }
-            l.initialized = false;
-        }
-        cp.lean = true;
+        if (!leanCheckpoint(cp)) continue;
+        if (cp.tp_snap_id != 0) fwd_call.tpOnSnapLean(cp.tp_snap_id);
     }
 }
 
@@ -117,7 +126,6 @@ pub fn checkpointReserve(config: *const @import("../model.zig").ModelConfig, seq
 }
 
 pub fn restorePointModel(_: *trunk.Trunk) bool {
-    if (@import("../tp_types.zig").on()) return false;
     return true;
 }
 pub fn reset(r: State) void {
@@ -148,7 +156,7 @@ pub fn captureRequestForDisk(a: Allocator, r: State, pos: usize, s: api.Stream) 
     return captureRequestWithKv(a, r, pos, s, r.offload_rt == null);
 }
 
-fn captureRequestWithKv(a: Allocator, r: State, pos: usize, _: api.Stream, include_offloaded_kv: bool) !Checkpoint {
+pub fn captureRequestWithKv(a: Allocator, r: State, pos: usize, _: api.Stream, include_offloaded_kv: bool) !Checkpoint {
     if (pos == 0 or r.cache.pos != pos or r.verify != null) return error.Mistral5CachePositionMismatch;
     if (r.mtp_enabled and r.hidden.ctx == null) return error.Mistral5CheckpointMismatch;
     const gdp_n: usize = r.spec.gdp_count;
@@ -194,8 +202,17 @@ pub fn captureCheckpoint(a: Allocator, xfm: *trunk.Trunk, ctx: *const trunk.Forw
     const m = try fwd_call.of(xfm);
     const r = fwd_call.modelRequest(m, ctx);
     const omit_offloaded_kv = r.offload_rt != null and omitOffloadedKv(&xfm.config, to_ssd);
-    const cp = try captureRequestWithKv(a, r, pos, fwd_call.modelStream(m), !omit_offloaded_kv);
+    var cp = try captureRequestWithKv(a, r, pos, fwd_call.modelStream(m), !omit_offloaded_kv);
+    errdefer cp.deinit(a);
     fwd_call.modelBindSidecarSlot(m, @intFromPtr(ctx.cache), r.offload_slot, pos);
+    if (tp.canLeadLive()) {
+        const rid = fwd_call.tpReqIdOf(m, r);
+        if (rid == 0 or r.tp_led) {
+            const snap_id = try fwd_call.tpLeadSnapTake(m, r, pos, !omit_offloaded_kv);
+            cp.tp_snap_id = snap_id;
+            cp.tp_snap_hooks = fwd_call.tpSnapHooks();
+        }
+    }
     return cp;
 }
 
@@ -257,7 +274,7 @@ fn checkRows(x: api.Arr, n: usize, width: c_int, borrowed: bool) !void {
 }
 
 /// Installs `cp`, its attention rows read from `rows`: `cp` itself, or for a lean point a later row holder.
-fn install(r: State, cp: *const Checkpoint, rows: *const Checkpoint) !void {
+pub fn install(r: State, cp: *const Checkpoint, rows: *const Checkpoint) !void {
     if (cp.isReleased() or cp.pos == 0 or cp.pos > r.limit or cp.layers.len != count(r) or r.verify != null) return error.Mistral5CheckpointMismatch;
     const borrowed = rows != cp;
     if (borrowed != cp.lean or !holdsRows(rows) or rows.pos < cp.pos or rows.layers.len != cp.layers.len) return error.Mistral5CheckpointMismatch;
@@ -299,11 +316,13 @@ fn install(r: State, cp: *const Checkpoint, rows: *const Checkpoint) !void {
 }
 
 pub fn restoreEntry(_: *pc.HotPrefixCache, r: State, e: *pc.Entry, cap: usize, prompt: []const u32) !usize {
-    if (@import("../tp_types.zig").on()) return 0;
+    const tp_live = tp.on();
+    if (tp_live and !tp.canLeadLive()) return 0;
     const cps = e.ssm_checkpoints orelse return 0;
     const cp = pc.HotPrefixCache.highestCheckpointAtOrBelow(cps, @min(cap, prompt.len)) orelse return 0;
     if (cp.isReleased()) return 0;
     const rows = rowHolder(cps, cp) orelse return 0;
+    if (tp_live and (cp.tp_snap_id == 0 or rows.tp_snap_id == 0)) return 0;
     if (r.offload_rt != null) {
         const gdp_n: usize = r.spec.gdp_count;
         const dsa_n: usize = r.spec.dsa_count;
@@ -312,6 +331,10 @@ pub fn restoreEntry(_: *pc.HotPrefixCache, r: State, e: *pc.Entry, cap: usize, p
         }
     }
     try install(r, cp, rows);
+    if (tp_live) {
+        errdefer r.reset();
+        try fwd_call.tpLeadSnapRestore(r, cp.tp_snap_id, rows.tp_snap_id);
+    }
     return cp.pos;
 }
 
@@ -583,7 +606,7 @@ pub fn planDiskRestore(
     tools: bool,
     media: disk.MediaLimits,
 ) ?pc.LookupResult {
-    if (@import("../tp_types.zig").on()) return null;
+    if (tp.on()) return null;
     const match = d.bestHybridMatch(ids, tools, target.config, @intCast(ids.len), media) orelse return null;
     if (match.cp < ram +| disk.MIN_DISK_ADVANTAGE_TOKENS) return null;
     if (r.verify != null or match.cp == 0 or match.cp > r.limit) return null;
@@ -637,7 +660,7 @@ pub fn planDiskRestore(
 }
 
 pub fn restoreDisk(hc: *pc.HotPrefixCache, d: *disk.DiskTier, r: State, target: *trunk.KVCache, ram: usize, ids: []const u32, tools: bool, media: disk.MediaLimits, s: api.Stream) ?pc.LookupResult {
-    if (@import("../tp_types.zig").on()) return null;
+    if (tp.on()) return null;
     const match = d.bestHybridMatch(ids, tools, target.config, @intCast(ids.len), media) orelse return null;
     if (match.cp < ram +| disk.MIN_DISK_ADVANTAGE_TOKENS) return null;
     const old = target.step;

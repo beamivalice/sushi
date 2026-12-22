@@ -745,6 +745,16 @@ pub fn exportUpperHooks() void {
             pub fn unpinKvp(ctx: ?*anyopaque, entry_id: u64) void {
                 prefix.unpinKvp(ctx, entry_id);
             }
+            pub fn prefixLeanCheckpoint(cp: *types.CheckpointOpaque) bool {
+                return prefix.leanCheckpoint(@ptrCast(@alignCast(cp)));
+            }
+            pub fn prefixCaptureRequestWithKv(a: std.mem.Allocator, r: *types.RequestOpaque, pos: usize, s: api.Stream, want_kv: bool, out_cp: *types.CheckpointOpaque) anyerror!void {
+                const dst: *trunk.SSMCheckpoint = @ptrCast(@alignCast(out_cp));
+                dst.* = try prefix.captureRequestWithKv(a, @ptrCast(@alignCast(r)), pos, s, want_kv);
+            }
+            pub fn prefixInstall(r: *types.RequestOpaque, cp: *const types.CheckpointOpaque, rows_cp: *const types.CheckpointOpaque) anyerror!void {
+                return prefix.install(@ptrCast(@alignCast(r)), @ptrCast(@alignCast(cp)), @ptrCast(@alignCast(rows_cp)));
+            }
         };
         unit_call.verifySigs(types.UpperHookSigs, UpperHooks);
         unit_call.exportAll("sushi_mistral5_upper_", UpperHooks);

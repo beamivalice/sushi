@@ -954,6 +954,7 @@ pub const Model = struct {
                 .limit = c.max_pos,
                 .mtp_enabled = c.mtp != null,
                 .offload_rt = if (kv_off) |rt| @ptrCast(rt) else null,
+                .is_own = true,
             },
         };
         w.* = remaining;
