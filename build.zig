@@ -276,7 +276,7 @@ pub fn build(b: *std.Build) void {
 
     // `zig build check`: semantic analysis / type-check with `-fno-emit-bin` (no LLVM codegen).
     // Mirror Compile steps share the exact `root_module` without `installArtifact` or `getEmittedBin`.
-    const check_step = b.step("check", "Type-check sushi, bento, sushibar, gen-metallib, and host tests (-fno-emit-bin, no LLVM codegen)");
+    const check_step = b.step("check", "Type-check sushi, bento, sushibar, gen-metallib, litegpu-test, and host tests (-fno-emit-bin, no LLVM codegen)");
     if (shared_units) |su| {
         addSharedUnitsCheck(b, check_step, su);
         if (metallib_resolve_obj) |mr| {
@@ -360,7 +360,6 @@ pub fn build(b: *std.Build) void {
             device_mod,
             exl3_spec_mod,
             mxfp8_mod,
-            metallib_exl3_mod,
             native_shims,
             shared_units,
             metallib_resolve_obj,
@@ -842,7 +841,7 @@ pub fn build(b: *std.Build) void {
     const ubench_mr_test = if (optimize == .fast) metallib_resolve_test_obj else null;
     ubench_step.dependOn(&b.addInstallArtifact(addUbench(b, ubench_options, archs, &engine_tree, ubench_tp_shim, ubench_mr_test, target, strip_opt, macos_sdk_frameworks), .{}).step);
 
-    addLiteGpuTest(b, target, optimize, strip, macos_sdk_frameworks, archs, sushi_metallibs.gen_exe, test_cache);
+    addLiteGpuTest(b, check_step, target, optimize, strip, macos_sdk_frameworks, archs, sushi_metallibs.gen_exe, test_cache);
 
     addArchSlice(b, target, optimize, strip, build_options);
 
@@ -1354,7 +1353,6 @@ fn addBento(
     device_mod: *std.Build.Module,
     exl3_spec_mod: *std.Build.Module,
     mxfp8_mod: *std.Build.Module,
-    metallib_exl3_mod: *std.Build.Module,
     native_shims: NativeShims,
     shared_units: ?SharedUnits,
     metallib_resolve_obj: ?*std.Build.Step.Compile,
@@ -1387,10 +1385,10 @@ fn addBento(
                 .{ .name = "build_options", .module = bento_link_opts_mod },
                 .{ .name = "sushi_device", .module = device_mod },
                 .{ .name = "sushi_exl3_spec", .module = exl3_spec_mod },
-                .{ .name = "sushi_exl3", .module = metallib_exl3_mod },
                 .{ .name = "ibv_shim", .module = native_shims.tp.mod },
             },
         });
+        _ = addExl3Module(b, unit_host_mod, device_mod, exl3_spec_mod, target, optimize, strip);
         unit_host_mod.addImport("module_root", unit_host_mod);
         unit_host_mod.addIncludePath(b.path("src/tp"));
         if (macos_sdk) |sdk| unit_host_mod.addSystemIncludePath(.{ .cwd_relative = b.fmt("{s}/usr/include", .{sdk}) });
@@ -1944,6 +1942,7 @@ fn countGuard(b: *std.Build, guard: *std.Build.Step.Compile, unit_test: *std.Bui
 
 fn addLiteGpuTest(
     b: *std.Build,
+    check_step: *std.Build.Step,
     target: std.Build.ResolvedTarget,
     optimize: std.builtin.OptimizeMode,
     strip: bool,
@@ -1964,28 +1963,11 @@ fn addLiteGpuTest(
     const lite_opts_mod = lite_opts.createModule();
     lite_opts_mod.strip = strip;
 
-    // Pure-Zig zero-MLX host stub matching `gen-metallib` so `litegpu-test` resolves real
-    // catalog symbol names & function constants without linking libmlx/libmlxc/libc++.
-    const exl3_stub = b.createModule(.{
-        .root_source_file = b.path("src/metallib_exl3_host.zig"),
-        .target = target,
-        .optimize = optimize,
-        .strip = strip,
-    });
+    // `litegpu_main.zig` re-exports `metallib_exl3_host.zig`'s minimal stub so `litegpu-test`
+    // resolves real catalog symbol names & function constants without linking libmlx/libmlxc/libc++,
+    // while keeping `src/tensor/types.zig` owned by one Zig module.
     const lite_device_mod = addDeviceModule(b, target, optimize, strip);
     const lite_exl3_spec_mod = addExl3SpecModule(b, target, optimize, strip);
-    const lite_exl3_mod = b.createModule(.{
-        .root_source_file = b.path("src/exl3/root.zig"),
-        .target = target,
-        .optimize = optimize,
-        .strip = strip,
-        .link_libc = true,
-        .imports = &.{
-            .{ .name = "mlx_host", .module = exl3_stub },
-            .{ .name = "sushi_device", .module = lite_device_mod },
-            .{ .name = "sushi_exl3_spec", .module = lite_exl3_spec_mod },
-        },
-    });
     const lite_mod = b.createModule(.{
         .root_source_file = b.path("src/litegpu_main.zig"),
         .target = target,
@@ -1994,12 +1976,13 @@ fn addLiteGpuTest(
         .link_libc = true,
         .imports = &.{
             .{ .name = "build_options", .module = lite_opts_mod },
-            .{ .name = "sushi_exl3", .module = lite_exl3_mod },
             .{ .name = "sushi_device", .module = lite_device_mod },
         },
     });
+    _ = addExl3Module(b, lite_mod, lite_device_mod, lite_exl3_spec_mod, target, optimize, strip);
     linkApple(lite_mod, macos_sdk_frameworks);
 
+    check_step.dependOn(&b.addExecutable(.{ .name = "litegpu-test", .root_module = lite_mod }).step);
     const lite_exe = b.addExecutable(.{ .name = "litegpu-test", .root_module = lite_mod });
     const install_lite = b.addInstallArtifact(lite_exe, .{});
     const lite_metallib = metallib.addLiteMetallib(b, gen_exe, lite_arch, built_archs);

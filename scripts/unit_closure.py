@@ -62,6 +62,7 @@ COMMON_LEAVES = (
     "src/cli_error.zig",
     "src/http_head.zig",
     "src/test_expect.zig",
+    "src/tensor/types.zig",
 )
 
 ALL_ARCH_FOLDERS = ("qwen4", "dsv41", "step5", "mistral5")
@@ -456,6 +457,8 @@ def _allow_engine(path):
 
 
 def _allow_host(path):
+    if path in COMMON_LEAVES:
+        return True
     if path in ENGRAM_IMPL_FILES or path in MEDIA_IMPL_FILES or path in SERVER_API_IMPL_FILES or path == "src/vision_common.zig" or _is_webp_impl(path):
         return False
     if path.startswith(ARCH_PREFIXES) or path.startswith(ARCH_KERNEL_PREFIXES):

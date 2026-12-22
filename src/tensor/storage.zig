@@ -6,12 +6,12 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const metal = @import("../metal.zig");
-const mlx = @import("../mlx.zig");
+const types = @import("types.zig");
 const plan_trace = @import("plan/plan_trace.zig");
 const pool_class = @import("pool_class.zig");
 
 pub const max_dims = 8;
-pub const Dtype = mlx.mlx_dtype;
+pub const Dtype = types.Dtype;
 pub const phases = 6;
 pub const page_bytes = pool_class.page_bytes;
 

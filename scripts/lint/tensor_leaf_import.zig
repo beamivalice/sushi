@@ -1,8 +1,9 @@
 //! Rule `tensor-leaf-import`: the extracted Cooler core leaf modules under `src/tensor/`
-//! (`pool_class.zig`, `storage.zig`, `pass.zig`, `pool.zig`, `arena.zig`) must remain strictly
-//! acyclic and layered:
-//!   Tier 0: `pool_class.zig` (pure host size-class math; no sibling/src `.zig` imports)
-//!   Tier 1: `storage.zig`    -> `pool_class.zig`, `plan/{plan_trace,plan_region}.zig`
+//! (`types.zig`, `pool_class.zig`, `storage.zig`, `pass.zig`, `pool.zig`, `arena.zig`) must remain
+//! strictly acyclic and layered:
+//!   Tier 0: `types.zig`      (pure C-ABI tensor handle/enum leaf; zero `@import` statements)
+//!           `pool_class.zig` (pure host size-class math; no sibling/src `.zig` imports)
+//!   Tier 1: `storage.zig`    -> `types.zig`, `pool_class.zig`, `plan/{plan_trace,plan_region}.zig` (no `mlx.zig`)
 //!   Tier 2: `pass.zig`       -> Tier 0-1 (no `mlx.zig`)
 //!   Tier 3: `pool.zig`       -> Tier 0-2 (disjoint from `arena.zig`)
 //!           `arena.zig`      -> Tier 0-2 (disjoint from `pool.zig`, no `mlx.zig`)
@@ -17,6 +18,7 @@ pub const name = "tensor-leaf-import";
 pub const reason = "extracted tensor/ core leaves remain strictly acyclic and never @import core.zig, route.zig, higher tensor ops, or architecture modules";
 
 const Leaf = enum {
+    types,
     pool_class,
     storage,
     pass,
@@ -25,6 +27,7 @@ const Leaf = enum {
 };
 
 fn leafOf(file: []const u8) ?Leaf {
+    if (std.mem.eql(u8, file, "src/tensor/types.zig")) return .types;
     if (std.mem.eql(u8, file, "src/tensor/pool_class.zig")) return .pool_class;
     if (std.mem.eql(u8, file, "src/tensor/storage.zig")) return .storage;
     if (std.mem.eql(u8, file, "src/tensor/pass.zig")) return .pass;
@@ -34,6 +37,7 @@ fn leafOf(file: []const u8) ?Leaf {
 }
 
 const allowed_tier1_tensor = [_][]const u8{
+    "src/tensor/types.zig",
     "src/tensor/pool_class.zig",
     "src/tensor/plan/plan_trace.zig",
     "src/tensor/plan/plan_region.zig",
@@ -85,11 +89,13 @@ fn contains(list: []const []const u8, value: []const u8) bool {
 }
 
 fn isForbiddenImport(arena: std.mem.Allocator, leaf: Leaf, dir: []const u8, target: []const u8) !bool {
+    if (leaf == .types) return true;
     if (!std.mem.endsWith(u8, target, ".zig")) return false;
     const resolved = try std.fs.path.resolvePosix(arena, &.{ dir, target });
     return switch (leaf) {
+        .types => unreachable,
         .pool_class => true,
-        .storage => !contains(&allowed_tier1_tensor, resolved) and !contains(&allowed_host_src_with_mlx, resolved),
+        .storage => !contains(&allowed_tier1_tensor, resolved) and !contains(&allowed_host_src, resolved),
         .pass => !contains(&allowed_tier2_tensor, resolved) and !contains(&allowed_host_src, resolved),
         .pool => !contains(&allowed_tier3_tensor, resolved) and !contains(&allowed_host_src_with_mlx, resolved),
         .arena => !contains(&allowed_tier3_tensor, resolved) and !contains(&allowed_host_src, resolved),
