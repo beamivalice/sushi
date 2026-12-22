@@ -565,7 +565,7 @@ UNITS = {
     "media": {
         "root": "src/media_unit.zig",
         "allow": _allow_media,
-        "target_note": "isolated media + vision + vision_queue + webp unit (Wave 3B)",
+        "target_note": "isolated media + vision + vision_queue unit (Wave 3B)",
     },
     "server_api": {
         "root": "src/server_api_unit.zig",

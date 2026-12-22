@@ -138,7 +138,7 @@ def sh(script, *args):
 
 zon = re.search(r'\.version\s*=\s*"([^"]*)"', open("build.zig.zon").read())
 # Between releases the version may carry `-dev[N]` or `-preview[N]`; release.sh and release.yml refuse it until the release step drops it.
-check(zon is not None and sh('is_semver "$1"', re.sub(r"-(dev|preview)[0-9]*$", "", zon.group(1)))[0] == 0,
+check(zon is not None and sh('is_semver "$1"', re.sub(r"-(dev|preview)([1-9][0-9]*)?$", "", zon.group(1)))[0] == 0,
       "build.zig.zon's version is MAJOR.MINOR.PATCH, or that plus -dev[N] or -preview[N]")
 
 with tempfile.TemporaryDirectory() as d:

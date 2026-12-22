@@ -463,7 +463,9 @@ const PrefillBridge = struct {
                 }
             };
         }
-        arch_state.setMrope(&slot.ctx.arch_ctx, slot.mrope.pos, slot.mrope.total, slot.mrope.delta);
+        if (slot.model.config) |cfg| {
+            arch_state.setMrope(cfg, &slot.ctx.arch_ctx, slot.mrope.pos, slot.mrope.total, slot.mrope.delta);
+        }
     }
     fn releaseGroup(xfm: *Trunk, ctx: *ForwardCtx) anyerror!void {
         return arch_state.releaseGroup(xfm, ctx);

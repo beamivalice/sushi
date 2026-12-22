@@ -996,6 +996,12 @@ pub fn outStream(t: *const Trunk, s: mlx.mlx_stream) mlx.mlx_stream {
     return s;
 }
 
+pub fn scanAffinePrefill(s: *const State, cfg: *ModelConfig) !void {
+    const tag = s.tag orelse arch_config.tagOf(cfg) orelse return;
+    const f = vtable.get(tag).state.scan_affine_prefill orelse return;
+    try f(s, cfg).unwrap();
+}
+
 pub fn mropeOf(c: *const Ctx) ?mrope.PositionContext {
     if (c.tag) |tag| {
         if (vtable.get(tag).state.mrope_of) |f| return f(c);
@@ -1003,30 +1009,14 @@ pub fn mropeOf(c: *const Ctx) ?mrope.PositionContext {
     return null;
 }
 
-pub fn setLayerCapture(c: *Ctx, input: ?mlx.mlx_array, skip_ple: bool) void {
-    if (c.tag) |tag| {
-        if (vtable.get(tag).state.set_layer_capture) |f| f(c, input, skip_ple);
-        return;
-    }
-    for (vtable.all()) |vt| {
-        if (vt.state.set_layer_capture) |f| {
-            f(c, input, skip_ple);
-            return;
-        }
-    }
+pub fn setLayerCapture(cfg: *const ModelConfig, c: *Ctx, input: ?mlx.mlx_array, skip_ple: bool) void {
+    const tag = c.tag orelse arch_config.tagOf(cfg) orelse return;
+    if (vtable.get(tag).state.set_layer_capture) |f| f(c, input, skip_ple);
 }
 
-pub fn setMrope(c: *Ctx, pos: ?[]const i32, total: usize, delta: i32) void {
-    if (c.tag) |tag| {
-        if (vtable.get(tag).state.set_mrope) |f| f(c, pos, total, delta);
-        return;
-    }
-    for (vtable.all()) |vt| {
-        if (vt.state.set_mrope) |f| {
-            f(c, pos, total, delta);
-            return;
-        }
-    }
+pub fn setMrope(cfg: *const ModelConfig, c: *Ctx, pos: ?[]const i32, total: usize, delta: i32) void {
+    const tag = c.tag orelse arch_config.tagOf(cfg) orelse return;
+    if (vtable.get(tag).state.set_mrope) |f| f(c, pos, total, delta);
 }
 
 pub fn setVerifyRows(cfg: *const ModelConfig, c: *Ctx, on: bool) void {
@@ -1302,4 +1292,17 @@ test "state: markTablesStale/resetTables never touch another arch's StateBox" {
     resetTables(&xfm);
     try t.expectEqual(@as(?Tag, .dsv41), xfm.arch_state.tag);
     try t.expectEqualSlices(u8, &before, &xfm.arch_state.box.bytes);
+}
+
+test "state: setMrope/setLayerCapture never stamp another arch's CtxBox" {
+    const t = std.testing;
+    if (!@hasField(Tag, "dsv41")) return;
+    var cfg: ModelConfig = .{ .model_type = "deepseek_v3" };
+    var ctx: Ctx = .{};
+    const before = ctx.box.bytes;
+    const pos = [_]i32{ 0, 1, 2 };
+    setMrope(&cfg, &ctx, &pos, pos.len, 0);
+    setLayerCapture(&cfg, &ctx, null, true);
+    try t.expectEqual(@as(?Tag, null), ctx.tag);
+    try t.expectEqualSlices(u8, &before, &ctx.box.bytes);
 }

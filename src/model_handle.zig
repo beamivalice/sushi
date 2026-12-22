@@ -7,6 +7,7 @@ const KVCache = kv_cache.KVCache;
 const SSMCacheEntry = ssm_cache.SSMCacheEntry;
 const trunk = @import("trunk.zig");
 const Trunk = trunk.Trunk;
+const ModelConfig = @import("model.zig").ModelConfig;
 const arch_forward = @import("arch/handle.zig");
 const arch_prefix = @import("arch/prefix.zig");
 const arch_life = @import("arch/handle.zig");
@@ -208,8 +209,8 @@ pub fn outStream(self: *const Trunk) mlx.mlx_stream {
 }
 
 /// `arch_state.setLayerCapture` on `ctx`, for a caller that reaches the engine only through this file.
-pub fn setLayerCapture(ctx: *ForwardCtx, input: ?mlx.mlx_array, skip_ple: bool) void {
-    arch_state.setLayerCapture(&ctx.arch_ctx, input, skip_ple);
+pub fn setLayerCapture(cfg: *const ModelConfig, ctx: *ForwardCtx, input: ?mlx.mlx_array, skip_ple: bool) void {
+    arch_state.setLayerCapture(cfg, &ctx.arch_ctx, input, skip_ple);
 }
 
 /// Whether this model is single-flight at admission (`slot_admission.modelExclusiveDecode`).

@@ -429,7 +429,7 @@ pub fn imageRequest(io: std.Io, a: std.mem.Allocator, xfm: *Trunk, drafter: ?gen
     try xfm.resetCache();
     var ctx = xfm.defaultCtx();
     ctx.vision_embeddings = ve;
-    arch_state.setMrope(&ctx.arch_ctx, pos, len, 0);
+    arch_state.setMrope(&xfm.config, &ctx.arch_ctx, pos, len, 0);
     var tok = Tokenizer.initEmpty(a);
     defer tok.deinit();
     var gen = try prefill_job.initWithOptions(io, a, xfm, &tok, ids, n, sampling, &.{}, .{

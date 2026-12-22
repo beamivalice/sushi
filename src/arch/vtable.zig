@@ -152,6 +152,7 @@ pub const StateVTable = struct {
     flush_deferred: ?*const fn (*Trunk, *ForwardCtx) err_name.Result(void) = null,
     flush_deferred_group: ?*const fn (*Trunk, []const *ForwardCtx) err_name.Result(void) = null,
     discard_deferred: ?*const fn (*Trunk, *ForwardCtx) void = null,
+    scan_affine_prefill: ?*const fn (*const handles.StateBox, *ModelConfig) err_name.Result(void) = null,
     out_stream: ?*const fn (*const handles.StateBox, mlx.mlx_stream) mlx.mlx_stream = null,
     mrope_of: ?*const fn (*const handles.CtxBox) ?mrope.PositionContext = null,
     set_layer_capture: ?*const fn (*handles.CtxBox, ?mlx.mlx_array, bool) void = null,

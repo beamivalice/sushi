@@ -860,6 +860,7 @@ pub const TestMetalKernel = struct {
     pso: id,
 
     pub fn compile(source: [:0]const u8, fn_name: [:0]const u8, metal4: bool) !TestMetalKernel {
+        comptime std.debug.assert(@import("builtin").is_test);
         const dq = try deviceAndQueue();
         const pool = objc_autoreleasePoolPush();
         defer objc_autoreleasePoolPop(pool);
@@ -896,6 +897,7 @@ pub const TestMetalKernel = struct {
     }
 
     pub fn run(self: TestMetalKernel, inputs: []const []const u8, outputs: []const []u8, grid: [3]usize, group: [3]usize) !void {
+        comptime std.debug.assert(@import("builtin").is_test);
         const dq = try deviceAndQueue();
         const pool = objc_autoreleasePoolPush();
         defer objc_autoreleasePoolPop(pool);

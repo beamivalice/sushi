@@ -322,6 +322,12 @@ fn buildState(comptime tag: meta.Tag, comptime Mod: type) vtable.StateVTable {
         .flush_deferred = if (hasDecl(S, "flushDeferred")) adapt(*const fn (*Trunk, *ForwardCtx) err_name.Result(void), S.flushDeferred) else null,
         .flush_deferred_group = if (hasDecl(S, "flushDeferredGroup")) adapt(*const fn (*Trunk, []const *ForwardCtx) err_name.Result(void), S.flushDeferredGroup) else null,
         .discard_deferred = if (hasDecl(S, "discardDeferred")) &S.discardDeferred else null,
+        .scan_affine_prefill = if (hasDecl(S, "scanAffinePrefill")) &struct {
+            fn call(box: *const handles.StateBox, cfg: *ModelConfig) err_name.Result(void) {
+                const st = box.get(S) orelse return err_name.Result(void).of({});
+                return err_name.Result(void).from(st.scanAffinePrefill(cfg));
+            }
+        }.call else null,
         .out_stream = if (hasDecl(S, "outStream")) &struct {
             fn call(box: *const handles.StateBox, s: mlx.mlx_stream) mlx.mlx_stream {
                 const st = box.get(S) orelse return s;

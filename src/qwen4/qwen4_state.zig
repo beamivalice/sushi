@@ -133,6 +133,17 @@ pub const State = struct {
         return load(self, args);
     }
 
+    pub fn scanAffinePrefill(self: *const State, config: *model.ModelConfig) !void {
+        const hidden = Trunk.dimHint(config.hidden_size);
+        if (self.mixer) |*mx| try Trunk.scanHcLinears(config, mx);
+        if (self.mtp) |*mtp| {
+            try Trunk.recordAffineLinear(config, &mtp.fc_emb, hidden);
+            try Trunk.recordAffineLinear(config, &mtp.fc_hid, hidden);
+            try Trunk.scanHcLinears(config, &mtp.mixer);
+            try Trunk.scanLayerLinears(config, &mtp.layer, config.num_hidden_layers);
+        }
+    }
+
     /// No-op on Sushi Cooler (zero MLX JIT closures).
     pub fn clearCompiled(_: *State) void {}
 
@@ -536,4 +547,43 @@ test "qwen4_state: dense Qwen4 load accepts a disabled indexer with zero compres
         .owned_bf16 = &owned,
     });
     try std.testing.expect(state.model != null);
+}
+
+test "qwen4_state: scanAffinePrefill scans mixer affine linears through StateBox" {
+    try mlx.requireGpu();
+    const s = mlx.engine.stream();
+    defer _ = mlx.mlx_stream_free(s);
+    var w = mlx.mlx_array_new();
+    var sc = mlx.mlx_array_new();
+    var b = mlx.mlx_array_new();
+    defer {
+        _ = mlx.mlx_array_free(w);
+        _ = mlx.mlx_array_free(sc);
+        _ = mlx.mlx_array_free(b);
+    }
+    try mlx.check(mlx.mlx_zeros(&w, &[_]c_int{ 64, 4 }, 2, .uint32, s));
+    try mlx.check(mlx.mlx_zeros(&sc, &[_]c_int{ 64, 1 }, 2, .bfloat16, s));
+    try mlx.check(mlx.mlx_zeros(&b, &[_]c_int{ 64, 1 }, 2, .bfloat16, s));
+
+    var box: arch_state.State = .{};
+    var st: State = .{};
+    var solved: @import("../linear.zig").Affine.Solved = .{ .bits = 2, .group = 64, .mode = .affine };
+    const empty: mlx.mlx_array = .{ .ctx = null };
+    const hc: layer_weights.HcWeights = .{
+        .norm_w = empty,
+        .down_w = w,
+        .down_s = sc,
+        .down_b = b,
+        .up_w = empty,
+        .up_s = empty,
+        .up_b = empty,
+        .down = .{ .affine = .{ .w = w, .s = sc, .b = b, .solved = &solved } },
+    };
+    st.mixer = hc;
+    box.set(.qwen4, st);
+
+    var cfg: model.ModelConfig = .{ .model_type = "qwen4_exp", .hidden_size = 64, .hc_count = 1 };
+    try arch_state.scanAffinePrefill(&box, &cfg);
+    try std.testing.expect(cfg.affine_prefill.has_dq_fallback);
+    try std.testing.expect(cfg.affine_prefill.max_dq_weight_bytes > 0);
 }

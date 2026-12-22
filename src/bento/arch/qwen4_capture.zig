@@ -643,7 +643,7 @@ pub const Capture = struct {
             ctx.skip_lm_head = true;
             const input = if (stored) |st| try self.storedBatch(st, b) else if (layer > 0) self.hidden.?.batchArray(b) else cooler_ops.empty();
             defer cooler_ops.free(input);
-            host.model_handle.setLayerCapture(&ctx, if (layer > 0 or stored != null) input else null, layer != info.ple_layer);
+            host.model_handle.setLayerCapture(&loaded.xfm.config, &ctx, if (layer > 0 or stored != null) input else null, layer != info.ple_layer);
             var slot = cooler_ops.empty();
             defer cooler_ops.free(slot);
             const ids = [_]u32{0};
@@ -1100,7 +1100,7 @@ pub const Capture = struct {
         try loaded.xfm.resetCache();
         var ctx = loaded.xfm.defaultCtx();
         ctx.skip_lm_head = true;
-        host.model_handle.setLayerCapture(&ctx, input, layer != info.ple_layer);
+        host.model_handle.setLayerCapture(&loaded.xfm.config, &ctx, input, layer != info.ple_layer);
         var slot = cooler_ops.empty();
         defer cooler_ops.free(slot);
         const ids = [_]u32{0};
@@ -1952,7 +1952,7 @@ test "capture (real Qwen checkpoint, SUSHI_ENCODER_REAL_MODEL=1 and SUSHI_MODELS
     try m.xfm.resetCache();
     var ctx = m.xfm.defaultCtx();
     ctx.skip_lm_head = true;
-    host.model_handle.setLayerCapture(&ctx, stream, true);
+    host.model_handle.setLayerCapture(&m.xfm.config, &ctx, stream, true);
     const out = try m.xfm.forwardWith(&ctx, tok);
     defer cooler_ops.free(out);
     try cooler_ops.eval(out);

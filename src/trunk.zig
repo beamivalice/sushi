@@ -833,11 +833,11 @@ pub const Trunk = struct {
         };
     }
 
-    fn dimHint(v: u32) ?u32 {
+    pub fn dimHint(v: u32) ?u32 {
         return if (v > 0) v else null;
     }
 
-    fn recordAffineLinear(config: *ModelConfig, lin: *const Linear, in_hint: ?u32) !void {
+    pub fn recordAffineLinear(config: *ModelConfig, lin: *const Linear, in_hint: ?u32) !void {
         const info = lin.affinePrefillInfo(config, in_hint);
         if (info.shared_int8_eligible) {
             config.affine_prefill.has_int8_dense = true;
@@ -885,7 +885,7 @@ pub const Trunk = struct {
         }
     }
 
-    fn scanHcLinears(config: *ModelConfig, hc: *const layer_weights.HcWeights) !void {
+    pub fn scanHcLinears(config: *ModelConfig, hc: *const layer_weights.HcWeights) !void {
         const hc_in: ?u32 = if (config.hc_count > 0 and config.hidden_size > 0) config.hc_count *| config.hidden_size else null;
         const down_sh = mlx.getShape(hc.down_w);
         const up_in: ?u32 = if (down_sh.len >= 2 and down_sh[0] > 0) std.math.cast(u32, down_sh[0]) else null;
@@ -894,7 +894,7 @@ pub const Trunk = struct {
         try recordAffineLinear(config, &hc.inject, hc_in);
     }
 
-    fn scanLayerLinears(config: *ModelConfig, lw: *const layer_weights.MoeLayerWeights, layer_idx: u32) !void {
+    pub fn scanLayerLinears(config: *ModelConfig, lw: *const layer_weights.MoeLayerWeights, layer_idx: u32) !void {
         const hidden = dimHint(config.hidden_size);
         if (lw.hc_attn) |*hc| try scanHcLinears(config, hc);
         if (lw.hc_mlp) |*hc| try scanHcLinears(config, hc);
@@ -960,22 +960,7 @@ pub const Trunk = struct {
         for (moe_layers, 0..) |*lw, i| {
             try scanLayerLinears(config, lw, @intCast(i));
         }
-        if (comptime @hasField(arch_state_mod.State, "qwen4")) {
-            const q4 = &state.qwen4;
-            if (comptime @TypeOf(q4.*) != void) {
-                if (@hasField(@TypeOf(q4.*), "mixer")) {
-                    if (q4.mixer) |*mx| try scanHcLinears(config, mx);
-                }
-                if (@hasField(@TypeOf(q4.*), "mtp")) {
-                    if (q4.mtp) |*mtp| {
-                        try recordAffineLinear(config, &mtp.fc_emb, hidden);
-                        try recordAffineLinear(config, &mtp.fc_hid, hidden);
-                        try scanHcLinears(config, &mtp.mixer);
-                        try scanLayerLinears(config, &mtp.layer, config.num_hidden_layers);
-                    }
-                }
-            }
-        }
+        try arch_state_mod.scanAffinePrefill(state, config);
     }
 
     /// The arch-neutral part of `resetCache`: KV cache and SSM entries back to empty.

@@ -1804,14 +1804,10 @@ fn makeTestModule(
     if (needs_webui) m.addImport("webui_generated", env.webui_mod);
     attachEngineDeps(b, m, env.webp_obj, env.native_shims, env.target, env.macos_sdk_frameworks);
     const exl3 = addExl3Module(b, m, env.device_mod, env.exl3_spec_mod, env.target, env.optimize, env.strip);
-    if (env.metallib_resolve_test_obj) |mr| {
-        m.addObject(mr);
-        exl3.addObject(mr);
-    }
+    if (env.metallib_resolve_test_obj) |mr| m.addObject(mr);
     const bento: ?*std.Build.Module = if (needs_bento) blk: {
         const bm = addBentoModule(b, m, exl3, env.device_mod, env.mxfp8_mod, env.target, env.optimize, env.strip);
         m.addImport("sushi_bento", bm);
-        if (env.metallib_resolve_test_obj) |mr| bm.addObject(mr);
         break :blk bm;
     } else null;
     return .{ .root = m, .exl3 = exl3, .bento = bento };
