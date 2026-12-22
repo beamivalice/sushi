@@ -622,3 +622,23 @@ fn keyOf(comptime name: []const u8) TokenizeCache.Key {
     };
     return .{ .hash = name[0], .bytes = &bytes.b };
 }
+
+test "ChatConfig.compile leaves compiled null and leaks nothing on OOM" {
+    const Runner = struct {
+        fn run(gpa: std.mem.Allocator) !void {
+            var cfg = chat_mod.ChatConfig{
+                .chat_template = "{% for m in messages %}{{ m.role }}: {{ m.content }}\n{% endfor %}{% if add_generation_prompt %}assistant: {% endif %}",
+                .bos_token = null,
+                .eos_token = null,
+                .add_bos_token = false,
+                .allocator = gpa,
+            };
+            cfg.compile() catch |e| {
+                try std.testing.expectEqual(@as(?*chat_mod.Compiled, null), cfg.compiled);
+                return e;
+            };
+            cfg.dropCompiled();
+        }
+    };
+    try std.testing.checkAllAllocationFailures(std.testing.allocator, Runner.run, .{});
+}

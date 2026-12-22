@@ -54,6 +54,11 @@ const BoxedTokenBytes = struct {
     tb: real_tmask.TokenBytes,
 };
 
+const BoxedReplyStream = struct {
+    box_gpa: std.mem.Allocator,
+    stream: real_rstream.ReplyStream,
+};
+
 inline fn tbFromOpaque(p: *abi.TokenBytesOpaque) *BoxedTokenBytes {
     return @ptrCast(@alignCast(p));
 }
@@ -79,11 +84,15 @@ inline fn scFromOpaque(p: *abi.SchemaConstraintOpaque) *real_dc.SchemaConstraint
     return @ptrCast(@alignCast(p));
 }
 
-inline fn rsFromOpaque(p: *abi.ReplyStreamOpaque) *real_rstream.ReplyStream {
+inline fn rsBoxFromOpaque(p: *abi.ReplyStreamOpaque) *BoxedReplyStream {
     return @ptrCast(@alignCast(p));
 }
+inline fn rsFromOpaque(p: *abi.ReplyStreamOpaque) *real_rstream.ReplyStream {
+    return &rsBoxFromOpaque(p).stream;
+}
 inline fn rsFromOpaqueConst(p: *const abi.ReplyStreamOpaque) *const real_rstream.ReplyStream {
-    return @ptrCast(@alignCast(p));
+    const box: *const BoxedReplyStream = @ptrCast(@alignCast(p));
+    return &box.stream;
 }
 
 inline fn nfaFromOpaqueConst(p: *const abi.RegexNfaOpaque) *const real_regex.Nfa {
@@ -237,7 +246,7 @@ pub const fns = struct {
     }
 
     pub fn tokenizer_segmentCachePut(p: *abi.TokenizerOpaque, text: []const u8, ids: []const u32) anyerror!void {
-        return real_tok.Tokenizer.fromOpaque(p).segment_cache.?.put(text, ids);
+        if (real_tok.Tokenizer.fromOpaque(p).segment_cache) |c| return c.put(text, ids);
     }
 
     pub fn tokenizer_segmentCacheBytes(p: *const abi.TokenizerOpaque) usize {
@@ -245,7 +254,7 @@ pub const fns = struct {
     }
 
     pub fn tokenizer_promptTokCachePut(p: *abi.TokenizerOpaque, key_hash: u64, bytes: []const u8, ids: []const u32) anyerror!void {
-        return real_tok.Tokenizer.fromOpaque(p).prompt_tok_cache.?.put(key_hash, .{ .bytes = bytes }, ids, &.{}, null);
+        if (real_tok.Tokenizer.fromOpaque(p).prompt_tok_cache) |c| return c.put(key_hash, .{ .bytes = bytes }, ids, &.{}, null);
     }
 
     pub fn tokenizer_promptTokCacheBytes(p: *const abi.TokenizerOpaque) usize {
@@ -879,15 +888,19 @@ pub const fns = struct {
     }
 
     pub fn replyStream_create(allocator: std.mem.Allocator, config: abi.StreamConfig) anyerror!*abi.ReplyStreamOpaque {
-        const box = try allocator.create(real_rstream.ReplyStream);
-        box.* = real_rstream.ReplyStream.init(config);
+        const box = try allocator.create(BoxedReplyStream);
+        box.* = .{
+            .box_gpa = allocator,
+            .stream = real_rstream.ReplyStream.init(config),
+        };
         return @ptrCast(box);
     }
 
     pub fn replyStream_destroy(p: *abi.ReplyStreamOpaque, allocator: std.mem.Allocator) void {
-        const box = rsFromOpaque(p);
-        box.deinit(allocator);
-        allocator.destroy(box);
+        const box = rsBoxFromOpaque(p);
+        const box_gpa = box.box_gpa;
+        box.stream.deinit(allocator);
+        box_gpa.destroy(box);
     }
 
     pub fn replyStream_armsWait(p: *const abi.ReplyStreamOpaque) bool {

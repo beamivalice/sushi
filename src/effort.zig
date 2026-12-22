@@ -61,10 +61,18 @@ pub const Family = enum {
         };
     }
 
-    pub fn spec(f: Family) *const Spec {
+    pub fn trySpec(f: Family) ?*const Spec {
         return switch (f) {
-            inline else => |c| arch_chat.tableSpec(@tagName(c)) orelse unreachable,
+            inline else => |c| arch_chat.tableSpec(@tagName(c)),
         };
+    }
+
+    pub fn registered(f: Family) bool {
+        return f.trySpec() != null;
+    }
+
+    pub fn spec(f: Family) *const Spec {
+        return f.trySpec() orelse unreachable;
     }
 
     /// Its template has a thinking-off switch.
@@ -116,9 +124,7 @@ pub const Arms = effort_types.Arms;
 /// where arch-independent units compile with all `families` enabled at comptime, but only linked
 /// archs register their `ChatVTable` at startup).
 pub fn isRegistered(f: Family) bool {
-    return switch (f) {
-        inline else => |c| arch_chat.tableSpec(@tagName(c)) != null,
-    };
+    return f.registered();
 }
 
 /// A family's engine-own table (its arch's). Its built-in folds are served at a near word, with a notice.
@@ -126,14 +132,32 @@ pub fn builtin(f: Family) Table {
     return f.spec().table;
 }
 
+/// Families whose arch `ChatVTable` is registered at runtime (matches `families` in full builds,
+/// and the `-Darchs=<subset>` slice in subset `-Dunits=true` builds where `text_chat.o` compiles arch-free).
+pub fn activeFamilies(buf: *[family_count]Family) []const Family {
+    var n: usize = 0;
+    for (families) |f| {
+        if (f.registered()) {
+            buf[n] = f;
+            n += 1;
+        }
+    }
+    return buf[0..n];
+}
+
 fn builtinArms() *const [all_families.len]Arms {
     const st = shared();
     if (!st.builtin_arms_ready.load(.acquire)) {
-        for (families) |f| {
-            if (!isRegistered(f)) continue;
-            st.builtin_arms_buf[@backingInt(f)] = builtin(f).offeredArms();
+        lockStore();
+        defer st.store_lock.unlock();
+        if (!st.builtin_arms_ready.load(.monotonic)) {
+            for (families) |f| {
+                if (f.trySpec()) |s| {
+                    st.builtin_arms_buf[@backingInt(f)] = s.table.offeredArms();
+                }
+            }
+            st.builtin_arms_ready.store(true, .release);
         }
-        st.builtin_arms_ready.store(true, .release);
     }
     return &st.builtin_arms_buf;
 }
@@ -879,4 +903,68 @@ test "effort: unregistered arch family under -Dunits -Darchs subset does not pan
     const arms = effortArms("step5_vl") orelse return error.TestUnexpectedResult;
     try testing.expect(arms.len > 0);
     try testing.expect(effortArms("qwen4_exp") == null);
+}
+
+test "effort.builtinArms skips unregistered arch families under subset vtable registration" {
+    const chat_vtable = @import("arch/chat_vtable.zig");
+    chat_vtable.ensureRegistered();
+    const tbl = chat_vtable.table_cell.get();
+    if (tbl.count < 2) return;
+
+    const saved_tbl = tbl.*;
+    const saved_ready = shared().builtin_arms_ready.load(.acquire);
+    const saved_buf = shared().builtin_arms_buf;
+    defer {
+        tbl.* = saved_tbl;
+        shared().builtin_arms_buf = saved_buf;
+        shared().builtin_arms_ready.store(saved_ready, .release);
+    }
+
+    // Simulate `-Dunits=true -Darchs=<subset>`: only the first registered arch's ChatVTable is active,
+    // while `effort.families` still contains every family compiled into arch-free `text_chat.o`.
+    const kept_vt = saved_tbl.ordered[0];
+    tbl.entries = @splat(null);
+    tbl.entries[@intFromEnum(kept_vt.tag)] = kept_vt;
+    tbl.ordered[0] = kept_vt;
+    tbl.count = 1;
+    shared().builtin_arms_buf = @splat(.{});
+    shared().builtin_arms_ready.store(false, .release);
+
+    const model_type = arch_meta.modelTypesOfTag(kept_vt.tag)[0];
+    const arms = effortArms(model_type) orelse return error.ExpectedEffortArms;
+    try testing.expect(arms.len > 0);
+}
+
+test "effort.builtinArms initializes cleanly under concurrent readers" {
+    if (families.len == 0) return;
+    const saved_ready = shared().builtin_arms_ready.load(.acquire);
+    const saved_buf = shared().builtin_arms_buf;
+    defer {
+        shared().builtin_arms_buf = saved_buf;
+        shared().builtin_arms_ready.store(saved_ready, .release);
+    }
+
+    const model_type = @tagName(families[0]);
+    const want = effortArms(model_type) orelse return;
+    const expected_len = want.len;
+
+    const Worker = struct {
+        fn run(mt: []const u8, exp_len: usize, ok: *std.atomic.Value(bool)) void {
+            const got = effortArms(mt) orelse {
+                ok.store(false, .release);
+                return;
+            };
+            if (got.len != exp_len) ok.store(false, .release);
+        }
+    };
+
+    for (0..8) |_| {
+        shared().builtin_arms_buf = @splat(.{});
+        shared().builtin_arms_ready.store(false, .release);
+        var ok = std.atomic.Value(bool).init(true);
+        var threads: [4]std.Thread = undefined;
+        for (&threads) |*t| t.* = try std.Thread.spawn(.{}, Worker.run, .{ model_type, expected_len, &ok });
+        for (&threads) |*t| t.join();
+        try testing.expect(ok.load(.acquire));
+    }
 }

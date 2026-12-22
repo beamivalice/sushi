@@ -1,4 +1,5 @@
 const std = @import("std");
+const build_options = @import("build_options");
 const testing = std.testing;
 const unicode_props = @import("tokenizer_unicode.zig");
 const log = @import("../log.zig");
@@ -3521,6 +3522,7 @@ pub fn parseMergePair(merge_val: std.json.Value) ?Tokenizer.MergePair {
 pub const PackTokenizer = struct { tok: Tokenizer, stops: []const u32 };
 
 pub fn packTokenizerForTests(a: std.mem.Allocator, arena: std.mem.Allocator, pack: []const u8) !PackTokenizer {
+    if (!build_options.test_seams) return error.UnsupportedFormat;
     const parsed = try std.json.parseFromSliceLeaky(std.json.Value, arena, @embedFile("../fixtures/chat_added_tokens.json"), .{});
     const entry = (parsed.object.get(pack) orelse return error.UnknownPack).object;
     const added = entry.get("added").?.array.items;
@@ -3544,6 +3546,7 @@ pub fn packTokenizerForTests(a: std.mem.Allocator, arena: std.mem.Allocator, pac
 
 pub fn byteTokenizerForTests(a: std.mem.Allocator, arena: std.mem.Allocator, specials: []const []const u8) !Tokenizer {
     var tok = Tokenizer.initEmpty(a);
+    errdefer deinitTestTokenizer(&tok);
     for (0..256) |b| {
         var buf: [4]u8 = undefined;
         const n = try std.unicode.utf8Encode(tok.byte_to_unicode[b], &buf);

@@ -186,6 +186,7 @@ pub const ChatConfig = struct {
             return error.ChatTemplateInvalid;
         }
         self.compiled = c;
+        errdefer self.dropCompiled();
         c.turns_arena = std.heap.ArenaAllocator.init(self.allocator);
         c.turns = try assistantTurnRenders(c.turns_arena.?.allocator(), self);
         c.dialect = try probeCallDialect(self.allocator, self);
