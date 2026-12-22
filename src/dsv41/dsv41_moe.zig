@@ -829,7 +829,7 @@ fn stqRoutedEarlyWith(sc: *Scope, dec: exl3.format.Decode, limit: c_int, rb: *co
             if (try routedWithShared(sc, sl, out_dt, limit, rb, x, flat, scores, k, expand, keep, allow_shared_lora)) |y| return sc.reshape(y, if (expand) |e| mlx.getShape(e.x) else &.{ ci(L), ci(dim(x, 1)) });
         }
         const sy = try shared.value(sc, x);
-        const keep_sh_f32: ?A = if (keep != null and L <= exl3.kernels.DECODE_ROWS_MAX and mlx.mlx_array_dtype(x) == .bfloat16)
+        const keep_sh_f32: ?A = if (keep != null and !tp.on() and L <= exl3.kernels.DECODE_ROWS_MAX and mlx.mlx_array_dtype(x) == .bfloat16)
             try sc.astype(sy, .float32)
         else
             null;
@@ -948,7 +948,7 @@ pub fn foldsExpand(ctx: MoeCtx, sh: *const Shared, li: usize, x1: A) bool {
     else
         ctx.dspark != null and ctx.layers[li].shared[0].stq != null;
     const decode_rows = rows <= exl3.kernels.DECODE_ROWS_MAX or (!sh.spec_on and joinedDecodeMoeRow(rows, ctx.layers[li].top_k, ctx.rows));
-    return !tp.on() and ctx.fused and mlx.streamIsGpu(ctx.s) and resident_or_dspark and sh.img.ctx == null and ctx.cfg.expert_dec != null and
+    return !tp.on() and (!w_mod.sharedLora(&ctx.layers[li]) or sh.spec_on or !kernels.hcExpandIsFp32()) and ctx.fused and mlx.streamIsGpu(ctx.s) and resident_or_dspark and sh.img.ctx == null and ctx.cfg.expert_dec != null and
         decode_rows and ctx.trace == null and ctx.tap == null and ctx.prof(rows) == null and
         kernels.hcExpandServes(x1) and mlx.mlx_array_dtype(x1) == ctx.act;
 }
