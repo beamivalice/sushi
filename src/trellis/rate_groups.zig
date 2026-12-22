@@ -501,7 +501,7 @@ fn classesOf(rb: *const Ragged, down: bool, out: *[max_groups]rg_kernels.RateCla
             k += 1;
         }
     }
-    std.mem.sort(rg_kernels.RateClass, out[0..k], {}, struct {
+    std.mem.sortUnstable(rg_kernels.RateClass, out[0..k], {}, struct {
         fn lt(_: void, x: rg_kernels.RateClass, y: rg_kernels.RateClass) bool {
             return x.gate < y.gate or (x.gate == y.gate and x.up < y.up);
         }

@@ -343,9 +343,8 @@ test "step5 stq: step5_embed.Gather uses shared butterfly Hadamard rowFromId wit
     }
 
     try api.requireGpu();
-    const step5_held = @import("step5_held.zig");
     const test_support = @import("../test_support.zig");
-    step5_held.releaseHeld();
+    @import("../test_rest.zig").releaseHeld();
     const was = api.engine.enabled;
     defer test_support.restoreEngine(was);
     api.engine.enabled = true;

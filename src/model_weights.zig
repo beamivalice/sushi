@@ -668,10 +668,11 @@ fn loadWeightsFromCatalogImpl(allocator: std.mem.Allocator, catalog: *const Chec
     }
 
     // Sort by `(fd_idx, file_offset)` for strictly sequential reads across all shards in parallel.
-    std.mem.sort(Pending, pending.items, {}, struct {
+    std.mem.sortUnstable(Pending, pending.items, {}, struct {
         fn lt(_: void, a: Pending, b: Pending) bool {
             if (a.fd_idx != b.fd_idx) return a.fd_idx < b.fd_idx;
-            return a.entry.file_offset < b.entry.file_offset;
+            if (a.entry.file_offset != b.entry.file_offset) return a.entry.file_offset < b.entry.file_offset;
+            return std.mem.lessThan(u8, a.key, b.key);
         }
     }.lt);
 
@@ -1660,9 +1661,10 @@ fn loadSafetensorsFileMode(
     }
     if (pending.items.len == 0) return;
 
-    std.mem.sort(Pending, pending.items, {}, struct {
+    std.mem.sortUnstable(Pending, pending.items, {}, struct {
         fn lt(_: void, a: Pending, b: Pending) bool {
-            return a.entry.offset < b.entry.offset;
+            if (a.entry.offset != b.entry.offset) return a.entry.offset < b.entry.offset;
+            return std.mem.lessThan(u8, a.key, b.key);
         }
     }.lt);
 

@@ -1313,7 +1313,7 @@ pub fn emitSpecListsSharded(
             const order = try a.alloc(usize, entries.items.len);
             defer a.free(order);
             for (order, 0..) |*o, i| o.* = i;
-            std.mem.sort(usize, order, entries.items, struct {
+            std.mem.sortUnstable(usize, order, entries.items, struct {
                 fn gt(items: []const Entry, lhs: usize, rhs: usize) bool {
                     if (items[lhs].weight != items[rhs].weight) return items[lhs].weight > items[rhs].weight;
                     return items[lhs].ns_idx < items[rhs].ns_idx;

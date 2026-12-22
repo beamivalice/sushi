@@ -304,10 +304,11 @@ pub fn streamedSplitFromCatalogWithPlan(allocator: std.mem.Allocator, catalog: *
         }
     }
     if (trunk_slab_entries.items.len > 0) {
-        std.mem.sort(SlabEntry, trunk_slab_entries.items, {}, struct {
+        std.mem.sortUnstable(SlabEntry, trunk_slab_entries.items, {}, struct {
             fn lt(_: void, a: SlabEntry, b: SlabEntry) bool {
                 if (a.shard_idx != b.shard_idx) return a.shard_idx < b.shard_idx;
-                return a.file_offset < b.file_offset;
+                if (a.file_offset != b.file_offset) return a.file_offset < b.file_offset;
+                return a.nbytes < b.nbytes;
             }
         }.lt);
         var sizes = try allocator.alloc(u64, trunk_slab_entries.items.len);

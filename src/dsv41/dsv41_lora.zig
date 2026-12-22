@@ -501,9 +501,9 @@ pub fn parse(gpa: std.mem.Allocator, config_json: []const u8, payload: []const u
         li += 1;
     }
     // The tensors tile the data exactly: no overlap, no gap, nothing past the last.
-    std.mem.sort([2]usize, pl.spans.items, {}, struct {
+    std.mem.sortUnstable([2]usize, pl.spans.items, {}, struct {
         fn less(_: void, x: [2]usize, y: [2]usize) bool {
-            return x[0] < y[0];
+            return if (x[0] != y[0]) x[0] < y[0] else x[1] < y[1];
         }
     }.less);
     var cursor: usize = 0;

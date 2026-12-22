@@ -95,7 +95,7 @@ fn variants(ks: [8]u8, out: *[8][2]u8) struct { count: usize, of: [8]u8 } {
             count += 1;
         }
     }
-    std.mem.sort([2]u8, out[0..count], {}, struct {
+    std.mem.sortUnstable([2]u8, out[0..count], {}, struct {
         fn lt(_: void, a: [2]u8, b: [2]u8) bool {
             return a[0] < b[0] or (a[0] == b[0] and a[1] < b[1]);
         }
@@ -1400,7 +1400,7 @@ pub const PolarGrid = struct {
             w1[cw] = format.f16BitsToF32(h[1]);
             sr[cw] = @sqrt(w0[cw] * w0[cw] + w1[cw] * w1[cw]);
         }
-        std.mem.sort(f32, sr, {}, std.sort.asc(f32));
+        std.mem.sortUnstable(f32, sr, {}, std.sort.asc(f32));
         var radial_bounds: [sphere_grid_g + 1]f32 = undefined;
         for (0..sphere_grid_g + 1) |i| {
             radial_bounds[i] = sr[@min(i * 65536 / sphere_grid_g, 65535)];
@@ -1507,7 +1507,7 @@ pub fn buildSphereScatterTable(allocator: std.mem.Allocator, grid: *const PolarG
                     buf[cw] = .{ .d = dx * dx + dy * dy, .cw = @intCast(cw) };
                 }
                 nthElementDistCw(buf, self.k_cand);
-                std.mem.sort(DistCw, buf[0..self.k_cand], {}, distCwLt);
+                std.mem.sortUnstable(DistCw, buf[0..self.k_cand], {}, distCwLt);
                 const dst = self.out[c * self.k_cand ..][0..self.k_cand];
                 for (dst, buf[0..self.k_cand]) |*d_cw, item| d_cw.* = item.cw;
             }

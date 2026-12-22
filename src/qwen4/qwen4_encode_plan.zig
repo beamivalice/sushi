@@ -113,7 +113,7 @@ pub fn probeGrids(gpa: std.mem.Allocator, t: *const QwenVision, max_patches: u64
     try cells_list.append(gpa, most_cells);
     if (most_cells > 1) try cells_list.append(gpa, most_cells - 1);
 
-    std.mem.sort(u64, cells_list.items, {}, std.sort.asc(u64));
+    std.mem.sortUnstable(u64, cells_list.items, {}, std.sort.asc(u64));
     for (cells_list.items, 0..) |c, i| {
         if (i > 0 and cells_list.items[i - 1] == c) continue;
         try addTargetCellGrids(gpa, &seen, &out, m, max_patches, c);

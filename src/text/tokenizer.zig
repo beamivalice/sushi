@@ -106,7 +106,7 @@ pub const SpecialScan = struct {
             i += 1;
         };
         const cands = all[0..i];
-        std.mem.sort(Cand, cands, {}, struct {
+        std.mem.sortUnstable(Cand, cands, {}, struct {
             fn lessThan(_: void, a: Cand, b: Cand) bool {
                 const a0: u8 = if (a.bytes.len > 0) a.bytes[0] else 0;
                 const b0: u8 = if (b.bytes.len > 0) b.bytes[0] else 0;
@@ -115,7 +115,10 @@ pub const SpecialScan = struct {
                 const a1: u16 = if (a.bytes.len >= 2) a.bytes[1] else 256;
                 const b1: u16 = if (b.bytes.len >= 2) b.bytes[1] else 256;
                 if (a1 != b1) return a1 < b1;
-                return a.bytes.len > b.bytes.len;
+                if (a.bytes.len != b.bytes.len) return a.bytes.len > b.bytes.len;
+                const ord = std.mem.order(u8, a.bytes, b.bytes);
+                if (ord != .eq) return ord == .lt;
+                return a.id < b.id;
             }
         }.lessThan);
         // bucket_start[b]..bucket_start[b+1] = candidates whose first byte is b.
@@ -707,7 +710,7 @@ pub const Tokenizer = struct {
         var out = std.ArrayList(u32).empty;
         errdefer out.deinit(allocator);
         for (seen.keys()) |id| if (!inside.contains(id)) try out.append(allocator, id);
-        std.mem.sort(u32, out.items, {}, std.sort.asc(u32));
+        std.mem.sortUnstable(u32, out.items, {}, std.sort.asc(u32));
         return out.toOwnedSlice(allocator);
     }
 
@@ -724,7 +727,7 @@ pub const Tokenizer = struct {
     }
 
     fn sortUnique(ids: *std.ArrayList(u32)) void {
-        std.mem.sort(u32, ids.items, {}, std.sort.asc(u32));
+        std.mem.sortUnstable(u32, ids.items, {}, std.sort.asc(u32));
         var n: usize = 0;
         for (ids.items) |id| if (n == 0 or ids.items[n - 1] != id) {
             ids.items[n] = id;

@@ -1260,7 +1260,7 @@ pub fn gap(got: mlx.mlx_array, want: mlx.mlx_array, s: mlx.mlx_stream) !Gap {
 }
 
 pub fn median(xs: []f64) f64 {
-    std.mem.sort(f64, xs, {}, std.sort.asc(f64));
+    std.mem.sortUnstable(f64, xs, {}, std.sort.asc(f64));
     return xs[xs.len / 2];
 }
 

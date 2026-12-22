@@ -840,7 +840,7 @@ pub fn qsaVerifyPlanHost(
             w += 1;
         }
     }
-    std.mem.sort(i32, ids, {}, std.sort.asc(i32));
+    std.mem.sortUnstable(i32, ids, {}, std.sort.asc(i32));
 
     const rows = try alloc.alloc(i32, ru);
     errdefer alloc.free(rows);

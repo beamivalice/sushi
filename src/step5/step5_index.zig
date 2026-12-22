@@ -634,7 +634,7 @@ test "step5 index: 131072-region (1M context) multi-split DSA top-k matches sing
     const items = try testing.allocator.alloc(Item, r_total);
     defer testing.allocator.free(items);
     for (0..r_total) |r| items[r] = .{ .sc = sc_host[r], .idx = r };
-    std.mem.sort(Item, items, {}, struct {
+    std.mem.sortUnstable(Item, items, {}, struct {
         fn lt(_: void, a: Item, b: Item) bool {
             return a.sc > b.sc or (a.sc == b.sc and a.idx < b.idx);
         }
@@ -642,7 +642,7 @@ test "step5 index: 131072-region (1M context) multi-split DSA top-k matches sing
     const want_ids = try testing.allocator.alloc(usize, topk);
     defer testing.allocator.free(want_ids);
     for (0..topk) |k| want_ids[k] = items[k].idx;
-    std.mem.sort(usize, want_ids, {}, std.sort.asc(usize));
+    std.mem.sortUnstable(usize, want_ids, {}, std.sort.asc(usize));
     try testing.expectEqual(@as(i32, @intCast(topk + 1)), ct_sp[0]);
     for (0..topk) |k| {
         try testing.expectEqual(@as(i32, @intCast(want_ids[k] | (rsize << 24))), pk_sp[k]);

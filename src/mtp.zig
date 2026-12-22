@@ -2045,7 +2045,7 @@ test "mtp: draftTop32 matches a host top-32 reference (bf16, ties, -inf)" {
         const entries = try allocator.alloc(Entry, un);
         defer allocator.free(entries);
         for (vals, 0..) |v, i| entries[i] = .{ .v = v, .i = @intCast(i) };
-        std.mem.sort(Entry, entries, {}, struct {
+        std.mem.sortUnstable(Entry, entries, {}, struct {
             fn lt(_: void, a: Entry, b: Entry) bool {
                 if (a.v != b.v) return a.v < b.v;
                 return a.i < b.i;

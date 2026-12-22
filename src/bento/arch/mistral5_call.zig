@@ -1,17 +1,14 @@
 //! Cross-unit C-ABI client facade for optional `bento_mistral5.o` (`src/bento/arch_mistral5_unit.zig`).
 //!
-//! Under `-Dunits=true` (`unit_split.call_bento_arch_extern`):
-//! - Resolves entry trampolines via `sushi_bento_link_mistral5_entry` (provided by
-//!   `src/bento_link_host.zig`). When `bento_mistral5.o` is omitted (arch dropped or excluded
-//!   via `-Darchs`), returns `error.ArchitectureNotConvertible` with zero undefined symbols.
-//! Under `-Dunits=false` and tests (`!remote`):
-//! - Calls `mistral5_exports.fns.*` directly with zero overhead.
+//! Resolves entry trampolines via `sushi_bento_link_mistral5_entry` (provided by
+//! `src/bento_link_host.zig`) and never imports `mistral5_exports.zig`. When
+//! `bento_mistral5.o` is omitted (arch dropped or excluded via `-Darchs`), returns
+//! `error.ArchitectureNotConvertible` with zero undefined symbols. Monolithic (`-Dunits=false`)
+//! and test builds wire `mistral5_exports.zig` directly via `src/bento/root.zig`.
 const std = @import("std");
 const host = @import("mlx_host");
 const mt = @import("mistral5_types.zig");
 const sigs = @import("mistral5_sigs.zig");
-
-pub const remote: bool = @hasDecl(host, "unit_split") and host.unit_split.call_bento_arch_extern;
 
 pub const PruneMode = mt.PruneMode;
 pub const DenseCodec = mt.DenseCodec;
@@ -30,16 +27,11 @@ inline fn callOptional(
     comptime name: []const u8,
     args: std.meta.ArgsTuple(@field(sigs.Sigs, name)),
 ) @typeInfo(@field(sigs.Sigs, name)).@"fn".return_type.? {
-    if (comptime remote) {
-        const abi = struct {
-            extern fn sushi_bento_link_mistral5_entry(i: u32) callconv(.c) ?host.unit_call.Entry;
-        };
-        const entry = abi.sushi_bento_link_mistral5_entry(idx) orelse return error.ArchitectureNotConvertible;
-        return host.unit_call.callEntry(@field(sigs.Sigs, name), entry, "sushi_bento_mistral5_" ++ name, args);
-    } else {
-        const exports = @import("mistral5_exports.zig");
-        return @call(.auto, @field(exports.fns, name), args);
-    }
+    const abi = struct {
+        extern fn sushi_bento_link_mistral5_entry(i: u32) callconv(.c) ?host.unit_call.Entry;
+    };
+    const entry = abi.sushi_bento_link_mistral5_entry(idx) orelse return error.ArchitectureNotConvertible;
+    return host.unit_call.callEntry(@field(sigs.Sigs, name), entry, "sushi_bento_mistral5_" ++ name, args);
 }
 
 pub fn convert(gpa: std.mem.Allocator, io: std.Io, source: std.Io.Dir, destination: ?std.Io.Dir, opt: Options) anyerror!Stats {

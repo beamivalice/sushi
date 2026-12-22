@@ -93,7 +93,7 @@ fn sendWebToolFolders(allocator: std.mem.Allocator, stream: *http_conn.Conn, roo
         errdefer allocator.free(name);
         try directories.append(allocator, name);
     }
-    std.mem.sort([]u8, directories.items, {}, struct {
+    std.mem.sortUnstable([]u8, directories.items, {}, struct {
         fn less(_: void, a: []u8, b: []u8) bool {
             return std.mem.lessThan(u8, a, b);
         }

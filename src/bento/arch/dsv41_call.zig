@@ -1,17 +1,14 @@
 //! Cross-unit C-ABI client facade for `bento_dsv41.o` (`src/bento/arch_dsv41_unit.zig`).
 //!
-//! Under `-Dunits=true` (`unit_split.call_bento_arch_extern`):
-//! - Invokes `sushi_bento_dsv41_*` via `unit_call.callTyped`, never evaluating
-//!   `@import("dsv41_exports.zig")` so `bento.o` never compiles DeepSeek-V4.1 converter bodies.
-//! Under `-Dunits=false` and tests (`!remote`):
-//! - Calls `dsv41_exports.fns.*` directly with zero overhead.
+//! Invokes `sushi_bento_dsv41_*` via `unit_call.callTyped` and never imports
+//! `dsv41_exports.zig`, keeping DeepSeek-V4.1 converter bodies strictly out of `bento.o`.
+//! Monolithic (`-Dunits=false`) and test builds wire `dsv41_exports.zig` directly via
+//! `src/bento/root.zig`.
 const std = @import("std");
 const host = @import("mlx_host");
 const sink_mod = @import("../core/sink.zig");
 const dt = @import("dsv41_types.zig");
 const sigs = @import("dsv41_sigs.zig");
-
-pub const remote: bool = @hasDecl(host, "unit_split") and host.unit_split.call_bento_arch_extern;
 
 pub const default_trunk_rate = dt.default_trunk_rate;
 pub const head_rate = dt.head_rate;
@@ -30,12 +27,7 @@ pub const DsparkFoldSummary = dt.DsparkFoldSummary;
 pub const Sink = dt.Sink;
 
 inline fn call(comptime name: []const u8, args: std.meta.ArgsTuple(@field(sigs.Sigs, name))) @typeInfo(@field(sigs.Sigs, name)).@"fn".return_type.? {
-    if (comptime remote) {
-        return host.unit_call.callTyped("sushi_bento_dsv41_" ++ name, @field(sigs.Sigs, name), args);
-    } else {
-        const exports = @import("dsv41_exports.zig");
-        return @call(.auto, @field(exports.fns, name), args);
-    }
+    return host.unit_call.callTyped("sushi_bento_dsv41_" ++ name, @field(sigs.Sigs, name), args);
 }
 
 pub fn run(allocator: std.mem.Allocator, io: std.Io, opts: Options, sink: ?Sink) anyerror!Summary {

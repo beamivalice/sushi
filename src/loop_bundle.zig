@@ -666,7 +666,7 @@ pub fn hashSafetensorsShardHeaders(
     max_hdr_bytes: u64,
     h: *std.crypto.hash.sha2.Sha256,
 ) error{ Missing, OutOfMemory }!void {
-    std.mem.sort([]u8, shards, {}, struct {
+    std.mem.sortUnstable([]u8, shards, {}, struct {
         fn lt(_: void, a: []u8, b: []u8) bool {
             return std.mem.lessThan(u8, a, b);
         }

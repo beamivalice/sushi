@@ -2015,9 +2015,9 @@ test "a streamed quantized slab matches the resident bank through the same kerne
             defer alloc.free(slab_ids);
             const members = [_]u16{ 5, 1, 4 };
             for (order, 0..) |*slot, i| slot.* = (i * members.len) / @as(usize, @intCast(n));
-            std.mem.sort(usize, order, prepared.remapped, struct {
+            std.mem.sortUnstable(usize, order, prepared.remapped, struct {
                 fn less(remap: []const u16, a: usize, b: usize) bool {
-                    return remap[a] < remap[b];
+                    return if (remap[a] != remap[b]) remap[a] < remap[b] else a < b;
                 }
             }.less);
             for (bank_ids, slab_ids, order) |*b, *l, which| {
@@ -2042,9 +2042,9 @@ test "a streamed quantized slab matches the resident bank through the same kerne
                 const inverse = try alloc.alloc(u32, @intCast(n));
                 defer alloc.free(inverse);
                 for (permutation, 0..) |*slot, j| slot.* = @intCast(j);
-                std.mem.sort(u32, permutation, ids_host, struct {
+                std.mem.sortUnstable(u32, permutation, ids_host, struct {
                     fn less(ids_: []const u32, a: u32, b: u32) bool {
-                        return ids_[a] < ids_[b];
+                        return if (ids_[a] != ids_[b]) ids_[a] < ids_[b] else a < b;
                     }
                 }.less);
                 const sorted_ids = try alloc.alloc(u32, @intCast(n));

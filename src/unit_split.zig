@@ -53,17 +53,8 @@ else
 
 pub const is_bento: bool = units_enabled and (current == .bento or std.mem.startsWith(u8, @tagName(current), "bento_"));
 
-/// True when `bento.o` calls `bento_tune.o` via C-ABI (`sushi_bento_tune_run`) instead of
-/// compiling the `tune_*` LoRA/QAT/KD trainer subsystem into `bento.o`.
-pub const call_bento_tune_extern: bool = units_enabled and current == .bento;
-
 /// True when this compile unit (`bento_tune.o`) exports `sushi_bento_tune_run`.
 pub const export_bento_tune: bool = units_enabled and current == .bento_tune;
-
-/// True when `bento.o` calls per-arch bento units (`bento_qwen4.o`, `bento_dsv41.o`,
-/// `bento_step5.o`, `bento_mistral5.o`) via C-ABI `extern` symbols (`sushi_bento_<arch>_*`)
-/// instead of compiling arch implementation bodies locally.
-pub const call_bento_arch_extern: bool = units_enabled and current == .bento;
 
 /// True when this compile unit calls `bento_codecs.o` via C-ABI `extern` symbols
 /// (`sushi_bento_codecs_*`) instead of compiling heavy GPU/quantization codec bodies locally.

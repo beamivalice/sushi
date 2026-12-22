@@ -110,7 +110,7 @@ fn packHashes(a: Allocator, io: std.Io, path: []const u8) !PackHashes {
             try names.append(tmp, name);
         }
     }
-    std.mem.sort([]const u8, names.items, {}, struct {
+    std.mem.sortUnstable([]const u8, names.items, {}, struct {
         fn less(_: void, x: []const u8, y: []const u8) bool {
             return std.mem.lessThan(u8, x, y);
         }
@@ -607,9 +607,11 @@ fn batches(a: Allocator, plan: Ref, start: usize, end: usize, budget: usize, see
 fn batchesOpts(a: Allocator, plan: Ref, start: usize, end: usize, budget: usize, seed: ?u64, rank: usize, world: usize, ragged: bool) ![][]usize {
     const ids = try a.alloc(usize, std.math.divCeil(usize, (end - start) -| rank, world) catch unreachable);
     for (ids, 0..) |*id, i| id.* = start + rank + i * world;
-    std.mem.sort(usize, ids, plan, struct {
+    std.mem.sortUnstable(usize, ids, plan, struct {
         fn less(p: Ref, x: usize, y: usize) bool {
-            return p.windowTokens(p.ptr, x) < p.windowTokens(p.ptr, y);
+            const tx = p.windowTokens(p.ptr, x);
+            const ty = p.windowTokens(p.ptr, y);
+            return if (tx != ty) tx < ty else x < y;
         }
     }.less);
     var rng = std.Random.DefaultPrng.init(seed orelse 0);

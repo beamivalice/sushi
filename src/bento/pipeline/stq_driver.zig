@@ -493,10 +493,11 @@ pub fn pairMajorIndex(a: std.mem.Allocator, entries: []const pack.IndexEntry, pa
     const pad_order = try a.alloc(usize, pads.len);
     defer a.free(pad_order);
     for (pad_order, 0..) |*o, i| o.* = i;
-    // A stable sort by file keeps each shard's pads in data order.
-    std.mem.sort(usize, pad_order, pads, struct {
+    // Order by file, breaking ties by index to keep each shard's pads in data order.
+    std.mem.sortUnstable(usize, pad_order, pads, struct {
         fn lt(p: []const pack.IndexEntry, x: usize, y: usize) bool {
-            return std.mem.lessThan(u8, p[x].file, p[y].file);
+            const ord = std.mem.order(u8, p[x].file, p[y].file);
+            return if (ord != .eq) ord == .lt else x < y;
         }
     }.lt);
     var out = std.ArrayList(u8).empty;

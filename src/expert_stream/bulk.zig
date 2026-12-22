@@ -121,10 +121,12 @@ pub fn BulkFor(comptime Engine: type) type {
                 const batchReadLess = struct {
                     fn less(_: void, a: io_mod.BatchRead, b: io_mod.BatchRead) bool {
                         if (a.fd != b.fd) return a.fd < b.fd;
-                        return a.offset < b.offset;
+                        if (a.offset != b.offset) return a.offset < b.offset;
+                        if (a.dst.len != b.dst.len) return a.dst.len < b.dst.len;
+                        return @intFromPtr(a.dst.ptr) < @intFromPtr(b.dst.ptr);
                     }
                 }.less;
-                std.mem.sort(io_mod.BatchRead, reads.items, {}, batchReadLess);
+                std.mem.sortUnstable(io_mod.BatchRead, reads.items, {}, batchReadLess);
                 const workers = if (self.io_pool) |p| p.opts.workers else FILL_WORKERS;
                 try io_mod.preadBatch(self.allocator, reads.items, workers);
             }
@@ -337,10 +339,12 @@ pub fn BulkFor(comptime Engine: type) type {
             const batchReadLess = struct {
                 fn less(_: void, a: io_mod.BatchRead, b: io_mod.BatchRead) bool {
                     if (a.fd != b.fd) return a.fd < b.fd;
-                    return a.offset < b.offset;
+                    if (a.offset != b.offset) return a.offset < b.offset;
+                    if (a.dst.len != b.dst.len) return a.dst.len < b.dst.len;
+                    return @intFromPtr(a.dst.ptr) < @intFromPtr(b.dst.ptr);
                 }
             }.less;
-            std.mem.sort(io_mod.BatchRead, raw_reads.items, {}, batchReadLess);
+            std.mem.sortUnstable(io_mod.BatchRead, raw_reads.items, {}, batchReadLess);
 
             var coalesced: std.ArrayList(io_mod.BatchRead) = .empty;
             defer coalesced.deinit(self.allocator);

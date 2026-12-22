@@ -1031,7 +1031,7 @@ fn entryDirDigest(io: std.Io, abs_dir: []const u8) ![64]u8 {
         if (ent.is_dir) continue;
         try names.append(testing.allocator, ent.name);
     }
-    std.mem.sort([]u8, names.items, {}, struct {
+    std.mem.sortUnstable([]u8, names.items, {}, struct {
         fn lt(_: void, a: []u8, b: []u8) bool {
             return std.mem.lessThan(u8, a, b);
         }

@@ -1926,13 +1926,13 @@ fn dsaSelectRef(
                     }
                     items[r] = .{ .score = total, .reg = r };
                 }
-                std.mem.sort(ScoreItem, items[0..visible], {}, struct {
+                std.mem.sortUnstable(ScoreItem, items[0..visible], {}, struct {
                     fn less(_: void, a: ScoreItem, b: ScoreItem) bool {
                         return a.score > b.score or (a.score == b.score and a.reg < b.reg);
                     }
                 }.less);
                 for (0..topk) |k| chosen[k] = items[k].reg;
-                std.mem.sort(usize, chosen, {}, std.sort.asc(usize));
+                std.mem.sortUnstable(usize, chosen, {}, std.sort.asc(usize));
                 for (0..topk) |k| {
                     packed_host[row * stride + k] = @intCast(chosen[k] | (rsize << 24));
                 }
@@ -2138,7 +2138,7 @@ fn routeRef(
             const prob = 1.0 / (1.0 + @exp(-x));
             row_items[ei] = .{ .score = prob + bd[ei], .idx = @intCast(ei) };
         }
-        std.mem.sort(Item, row_items, {}, struct {
+        std.mem.sortUnstable(Item, row_items, {}, struct {
             fn less(_: void, a: Item, b: Item) bool {
                 return a.score > b.score or (a.score == b.score and a.idx < b.idx);
             }

@@ -1,10 +1,9 @@
 //! Cross-unit C-ABI client facade for `bento_qwen4.o` (`src/bento/arch_qwen4_unit.zig`).
 //!
-//! Under `-Dunits=true` (`unit_split.call_bento_arch_extern`):
-//! - Invokes `sushi_bento_qwen4_*` via `unit_call.callTyped`, never evaluating
-//!   `@import("qwen4_exports.zig")` so `bento.o` never compiles Qwen4 converter bodies.
-//! Under `-Dunits=false` and tests (`!remote`):
-//! - Calls `qwen4_exports.fns.*` directly with zero overhead.
+//! Invokes `sushi_bento_qwen4_*` via `unit_call.callTyped` and never imports
+//! `qwen4_exports.zig`, keeping Qwen4 converter bodies strictly out of `bento.o`.
+//! Monolithic (`-Dunits=false`) and test builds wire `qwen4_exports.zig` directly via
+//! `src/bento/root.zig`.
 const std = @import("std");
 const host = @import("mlx_host");
 const calib = @import("../core/calib.zig");
@@ -12,8 +11,6 @@ const source = @import("../core/source.zig");
 const sink_mod = @import("../core/sink.zig");
 const qt = @import("qwen4_types.zig");
 const sigs = @import("qwen4_sigs.zig");
-
-pub const remote: bool = @hasDecl(host, "unit_split") and host.unit_split.call_bento_arch_extern;
 
 pub const TrunkMode = qt.TrunkMode;
 pub const Stq = qt.Stq;
@@ -26,12 +23,7 @@ pub const LoopFoldSummary = qt.LoopFoldSummary;
 pub const Sink = qt.Sink;
 
 inline fn call(comptime name: []const u8, args: std.meta.ArgsTuple(@field(sigs.Sigs, name))) @typeInfo(@field(sigs.Sigs, name)).@"fn".return_type.? {
-    if (comptime remote) {
-        return host.unit_call.callTyped("sushi_bento_qwen4_" ++ name, @field(sigs.Sigs, name), args);
-    } else {
-        const exports = @import("qwen4_exports.zig");
-        return @call(.auto, @field(exports.fns, name), args);
-    }
+    return host.unit_call.callTyped("sushi_bento_qwen4_" ++ name, @field(sigs.Sigs, name), args);
 }
 
 pub fn run(

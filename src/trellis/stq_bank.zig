@@ -626,9 +626,9 @@ pub const EmbedGather = struct {
         const order = try gpa.alloc(u32, ids.len);
         defer gpa.free(order);
         for (order, 0..) |*o, i| o.* = @intCast(i);
-        std.mem.sort(u32, order, ids, struct {
+        std.mem.sortUnstable(u32, order, ids, struct {
             fn lt(c: []const u32, a: u32, b: u32) bool {
-                return c[a] < c[b];
+                return if (c[a] != c[b]) c[a] < c[b] else a < b;
             }
         }.lt);
         const ot = self.vocab / 16;

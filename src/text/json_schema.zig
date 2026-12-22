@@ -609,7 +609,7 @@ fn parseObject(ctx: *Ctx, obj: std.json.ObjectMap, depth: usize) ParseError!Node
         props.appendAssumeCapacity(.{ .name = try arena.dupe(u8, name), .schema = extra orelse try ctx.allocNode(.{ .kind = .any }), .required = true });
     }
     // Sorted by bytes: the grammar narrows a key being typed to a run of this list.
-    std.mem.sort(Property, props.items, {}, lessThanProperty);
+    std.mem.sortUnstable(Property, props.items, {}, lessThanProperty);
 
     var open: u32 = 0;
     for (props.items) |p| open += @intFromBool(p.schema.kind != .never);
@@ -657,8 +657,8 @@ fn makeEnum(ctx: *Ctx, items: []const std.json.Value) ParseError!*const Node {
             l += 1;
         }
     }
-    std.mem.sort([]const u8, strings, {}, lessThanBytes);
-    std.mem.sort([]const u8, literals, {}, lessThanBytes);
+    std.mem.sortUnstable([]const u8, strings, {}, lessThanBytes);
+    std.mem.sortUnstable([]const u8, literals, {}, lessThanBytes);
     return ctx.allocNode(.{ .kind = .enum_, .enum_strings = strings, .enum_literals = literals });
 }
 
@@ -708,7 +708,7 @@ fn writeCanonical(ctx: *Ctx, buf: *std.ArrayListUnmanaged(u8), value: std.json.V
             var it = o.iterator();
             var i: usize = 0;
             while (it.next()) |entry| : (i += 1) keys[i] = entry.key_ptr.*;
-            std.mem.sort([]const u8, keys, {}, lessThanBytes);
+            std.mem.sortUnstable([]const u8, keys, {}, lessThanBytes);
             for (keys, 0..) |k, j| {
                 if (j > 0) try buf.append(arena, ',');
                 try writeJsonString(arena, buf, k);

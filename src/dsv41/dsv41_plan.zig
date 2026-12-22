@@ -1860,7 +1860,7 @@ fn sweepRange(
         }
     }
 
-    std.mem.sort(usize, cuts.items, {}, std.sort.asc(usize));
+    std.mem.sortUnstable(usize, cuts.items, {}, std.sort.asc(usize));
     var unique_n: usize = 0;
     for (cuts.items) |k| {
         if (unique_n == 0 or cuts.items[unique_n - 1] != k) {

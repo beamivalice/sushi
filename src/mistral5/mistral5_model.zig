@@ -959,7 +959,7 @@ pub const Model = struct {
 
     fn resolveOffloadDir(io: std.Io, buf: *[std.fs.max_path_bytes]u8) []const u8 {
         var override_buf: [std.fs.max_path_bytes]u8 = undefined;
-        return @import("../disk_placement.zig").kvOffloadDir(@import("../server_state.zig").activeKvOffloadDir(io, &override_buf), buf);
+        return @import("../disk_placement.zig").kvOffloadDir(@import("../runtime_state.zig").activeKvOffloadDir(io, &override_buf), buf);
     }
 
     threadlocal var fail_warmup_for_test = false;

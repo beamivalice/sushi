@@ -276,7 +276,7 @@ fn chooseApplyOutScales(diag: []f32, mode: OutScales, hdiag: ?[]const f32) bool 
     if (forced) |f| return f;
     const damp: f32 = @floatCast(@as(f64, sigma_reg) * mean);
     for (diag, d) |*o, v| o.* = @sqrt(@max(v, 0) + damp);
-    std.mem.sort(f32, diag, {}, std.sort.desc(f32));
+    std.mem.sortUnstable(f32, diag, {}, std.sort.desc(f32));
     const cutoff = @max(1, diag.len / 50);
     var top: f64 = 0;
     var all: f64 = 0;

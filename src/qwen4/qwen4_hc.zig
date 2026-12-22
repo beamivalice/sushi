@@ -1719,8 +1719,8 @@ fn probeAndRecordHcD8Variant(
         samples_nu[round * 2 + 1] = try timeSample(s, k_nu, cfg, &ins);
         samples_full[round * 2 + 1] = try timeSample(s, k_full, cfg, &ins);
     }
-    std.mem.sort(u64, &samples_full, {}, std.sort.asc(u64));
-    std.mem.sort(u64, &samples_nu, {}, std.sort.asc(u64));
+    std.mem.sortUnstable(u64, &samples_full, {}, std.sort.asc(u64));
+    std.mem.sortUnstable(u64, &samples_nu, {}, std.sort.asc(u64));
     const med_full = (samples_full[2] + samples_full[3]) / 2;
     const med_nu = (samples_nu[2] + samples_nu[3]) / 2;
     const winner = hc_d8_pick.decideWinner(med_full, med_nu);

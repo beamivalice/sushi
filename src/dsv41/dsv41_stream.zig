@@ -1655,7 +1655,7 @@ const RouteRow = struct {
     /// The gap between the k-th and the (k+1)-th best scores: a flip between two forwards needs it within the noise.
     fn margin(self: *const RouteRow) f64 {
         var sorted = self.sel;
-        std.mem.sort(f64, sorted[0..self.n], {}, std.sort.desc(f64));
+        std.mem.sortUnstable(f64, sorted[0..self.n], {}, std.sort.desc(f64));
         return sorted[self.k - 1] - sorted[self.k];
     }
 };
@@ -1836,7 +1836,7 @@ const SelRow = struct {
     fn margin(self: *const SelRow) !f64 {
         const sorted = try testing.allocator.dupe(f64, self.scores);
         defer testing.allocator.free(sorted);
-        std.mem.sort(f64, sorted, {}, std.sort.desc(f64));
+        std.mem.sortUnstable(f64, sorted, {}, std.sort.desc(f64));
         const k = self.picks.len;
         if (k == 0 or k >= sorted.len or sorted[k] == -std.math.inf(f64)) return std.math.inf(f64);
         return sorted[k - 1] - sorted[k];

@@ -314,7 +314,7 @@ pub fn stats(vals: []const f64) Stats {
     const n = @min(vals.len, max_rounds);
     const sorted = buf[0..n];
     @memcpy(sorted, vals[0..n]);
-    std.mem.sort(f64, sorted, {}, std.sort.asc(f64));
+    std.mem.sortUnstable(f64, sorted, {}, std.sort.asc(f64));
     const med = if (n % 2 == 1) sorted[n / 2] else (sorted[n / 2 - 1] + sorted[n / 2]) / 2;
     return .{ .median = med, .min = sorted[0], .max = sorted[n - 1] };
 }

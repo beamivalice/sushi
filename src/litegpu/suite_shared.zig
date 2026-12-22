@@ -1322,7 +1322,7 @@ fn sdHostDraw(row: []const f32, temperature: f32, top_p: f32, top_k: u32, min_p:
         }
     };
     const ctx = Ctx{ .row = row, .inv_t = inv_t };
-    std.mem.sort(u32, order, ctx, Ctx.before);
+    std.mem.sortUnstable(u32, order, ctx, Ctx.before);
     var kept: usize = if (top_k > 0 and top_k < row.len) top_k else row.len;
     var margin: f64 = std.math.inf(f64);
     const m = sdVal(row[order[0]], inv_t);
@@ -1751,7 +1751,7 @@ fn sdFilteredProbs(row: []const f32, temp: f32, top_p: f32, top_k: u32, min_p: f
         }
     };
     const ctx = Ctx{ .row = row, .inv_t = inv_t };
-    std.mem.sort(u32, order, ctx, Ctx.before);
+    std.mem.sortUnstable(u32, order, ctx, Ctx.before);
     var kept: usize = if (top_k > 0 and top_k < row.len) top_k else row.len;
     const m = sdVal(row[order[0]], inv_t);
     if (top_p < 1.0 and m > -std.math.inf(f32)) {

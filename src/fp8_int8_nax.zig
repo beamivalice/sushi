@@ -1873,7 +1873,7 @@ test "fp8_int8_nax: gather E > 32 with leading, middle, and trailing empty exper
     for (inds_host, 0..) |*v, i| {
         v.* = if (i < 64) @intCast(3 + (i % 12)) else @intCast(25 + (i % 10));
     }
-    std.mem.sort(u32, inds_host, {}, std.sort.asc(u32));
+    std.mem.sortUnstable(u32, inds_host, {}, std.sort.asc(u32));
     const sorted_inds = mlx.mlx_array_new_data(inds_host.ptr, &.{rows}, 1, .uint32);
     defer _ = mlx.mlx_array_free(sorted_inds);
 

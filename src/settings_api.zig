@@ -1252,9 +1252,10 @@ fn collectRows(allocator: std.mem.Allocator, registry: *model_registry_mod.Model
         }
     }
     for (rows.items) |*row| readPackFacts(io, allocator, row, file.lookup(row.path));
-    std.mem.sort(ModelRow, rows.items, {}, struct {
+    std.mem.sortUnstable(ModelRow, rows.items, {}, struct {
         fn lt(_: void, a: ModelRow, b: ModelRow) bool {
-            return std.mem.lessThan(u8, a.id, b.id);
+            const ord = std.mem.order(u8, a.id, b.id);
+            return if (ord != .eq) ord == .lt else std.mem.lessThan(u8, a.path, b.path);
         }
     }.lt);
     return rows.toOwnedSlice(allocator);

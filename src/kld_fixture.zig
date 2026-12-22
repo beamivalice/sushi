@@ -561,7 +561,7 @@ pub fn loadPrompts(allocator: std.mem.Allocator, io: std.Io, path: []const u8, l
                     names.appendAssumeCapacity(try allocator.dupe(u8, dent.name));
                 }
             }
-            std.mem.sort([]u8, names.items, {}, struct {
+            std.mem.sortUnstable([]u8, names.items, {}, struct {
                 fn lt(_: void, a: []u8, b: []u8) bool {
                     return std.mem.lessThan(u8, a, b);
                 }
@@ -1475,7 +1475,7 @@ fn refTopMass(teacher: []const f32, k: usize) f64 {
     if (teacher.len <= k) return 1.0;
     const sorted = testing.allocator.dupe(f32, teacher) catch @panic("out of memory");
     defer testing.allocator.free(sorted);
-    std.mem.sort(f32, sorted, {}, std.sort.desc(f32));
+    std.mem.sortUnstable(f32, sorted, {}, std.sort.desc(f32));
     const peak: f64 = sorted[0];
     var top: f64 = 0;
     var all: f64 = 0;

@@ -1236,7 +1236,7 @@ pub fn ringTargetPositionsAlloc(allocator: std.mem.Allocator, old: []const RingF
     for (srcs) |src| {
         if (std.mem.indexOfScalar(u32, set.items, src.pos) == null) try set.append(allocator, src.pos);
     }
-    std.mem.sort(u32, set.items, {}, std.sort.asc(u32));
+    std.mem.sortUnstable(u32, set.items, {}, std.sort.asc(u32));
     return allocator.dupe(u32, thinRingPositions(set.items));
 }
 
@@ -2546,7 +2546,7 @@ pub fn Ops(comptime DiskTier: type, comptime prefix_arch: type, comptime chunkSh
                 const p: u32 = @intCast(cp.pos);
                 if (std.mem.indexOfScalar(u32, set.items, p) == null) try set.append(self.allocator, p);
             }
-            std.mem.sort(u32, set.items, {}, std.sort.asc(u32));
+            std.mem.sortUnstable(u32, set.items, {}, std.sort.asc(u32));
             index.dropSuperseded(self, &set, self.landed, keep_pos);
             while (set.items.len > self.ssm_max_per_entry) {
                 const drop = ssmDropIndex(set.items, self.cp_thin, keep_pos) orelse break;
@@ -2763,9 +2763,9 @@ pub fn Ops(comptime DiskTier: type, comptime prefix_arch: type, comptime chunkSh
                 pruneExtendedHeld(self, id, top, &pairs, tokens, has_tools, config, media);
             }
 
-            std.mem.sort(SsmPair, pairs.items, {}, struct {
+            std.mem.sortUnstable(SsmPair, pairs.items, {}, struct {
                 fn lt(_: void, a: SsmPair, b: SsmPair) bool {
-                    return a.pos < b.pos;
+                    return if (a.pos != b.pos) a.pos < b.pos else a.bytes < b.bytes;
                 }
             }.lt);
             const positions = try self.allocator.alloc(u32, pairs.items.len);

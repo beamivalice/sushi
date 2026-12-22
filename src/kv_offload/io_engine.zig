@@ -81,6 +81,14 @@ fn lessThan(_: void, a: ReadReq, b: ReadReq) bool {
     return a.offset < b.offset;
 }
 
+fn lessThanStrict(_: void, a: ReadReq, b: ReadReq) bool {
+    if (a.fd != b.fd) return a.fd < b.fd;
+    if (a.offset != b.offset) return a.offset < b.offset;
+    if (a.tag != b.tag) return a.tag < b.tag;
+    if (a.dst.len != b.dst.len) return a.dst.len < b.dst.len;
+    return @intFromPtr(a.dst.ptr) < @intFromPtr(b.dst.ptr);
+}
+
 /// Largest batch the allocation-free radix path handles (stack scratch); bigger batches fall back to pdq.
 const radix_max: usize = 256;
 /// Below this the O(n^2) insertion sort beats the radix passes' fixed histogram cost.
@@ -88,9 +96,10 @@ const insertion_max: usize = 24;
 const offset_bits: u6 = 45; // offsets >= 32 TiB fall back to the comparison sort
 const max_fds: usize = 8;
 
-/// Sorts `reqs` by `(fd, offset)`, stable, without allocating. Tiny batches use insertion sort (the typical
-/// already-ascending P0 miss list is O(n)); up to `radix_max` an LSD radix sort over packed `rank|offset|index`
-/// u64 keys (O(n) in the key bytes that actually vary, skipping constant digits); anything else falls back to pdq.
+/// Sorts `reqs` by `(fd, offset)` without allocating. Tiny batches (`<= insertion_max`) use stable insertion
+/// sort (O(n) on already-ascending P0 miss lists); batches up to `radix_max` (`<= max_fds`, offsets `< 32 TiB`)
+/// use stable LSD radix sort over packed `rank|offset|index` u64 keys; anything else falls back to unstable pdq
+/// with deterministic `(tag, dst.len, dst.ptr)` tie-breaking.
 pub fn sortReqs(reqs: []ReadReq) void {
     const n = reqs.len;
     if (n < 2) return;
@@ -104,7 +113,7 @@ pub fn sortReqs(reqs: []ReadReq) void {
         }
         return;
     }
-    if (n > radix_max or !radixSortReqs(reqs)) std.mem.sort(ReadReq, reqs, {}, lessThan);
+    if (n > radix_max or !radixSortReqs(reqs)) std.mem.sortUnstable(ReadReq, reqs, {}, lessThanStrict);
 }
 
 /// Returns false (leaving `reqs` untouched) when the batch does not fit the packed key layout.

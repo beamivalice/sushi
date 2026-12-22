@@ -574,7 +574,7 @@ pub fn listDir(
         try names.ensureUnusedCapacity(allocator, 1);
         names.appendAssumeCapacity(try std.mem.concat(allocator, u8, &.{ entry.name, suffix }));
     }
-    std.mem.sort([]u8, names.items, {}, struct {
+    std.mem.sortUnstable([]u8, names.items, {}, struct {
         fn lt(_: void, x: []u8, y: []u8) bool {
             return std.mem.lessThan(u8, x, y);
         }

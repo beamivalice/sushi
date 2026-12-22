@@ -1763,7 +1763,9 @@ pub const Store = struct {
             lo: u64,
             hi: u64,
             fn less(_: void, x: @This(), y: @This()) bool {
-                return x.pack < y.pack or (x.pack == y.pack and x.lo < y.lo);
+                if (x.pack != y.pack) return x.pack < y.pack;
+                if (x.lo != y.lo) return x.lo < y.lo;
+                return x.hi < y.hi;
             }
         };
         const spans = try self.allocator.alloc(Span, self.blocks.count());
@@ -1773,7 +1775,7 @@ pub const Store = struct {
         while (it.next()) |kv| : (n += 1) {
             spans[n] = .{ .pack = kv.value_ptr.pack, .lo = pageDown(kv.value_ptr.off), .hi = pageUp(@as(u64, kv.value_ptr.off) + kv.key_ptr.len) };
         }
-        std.mem.sort(Span, spans, {}, Span.less);
+        std.mem.sortUnstable(Span, spans, {}, Span.less);
         var total: u64 = 0;
         var i: usize = 0;
         while (i < spans.len) {
@@ -1799,9 +1801,9 @@ pub const Store = struct {
                 if (p.dead.by_end.get(kv.value_ptr.*) != kv.key_ptr.*) return error.DeadRunsUnmirrored;
                 runs[n] = .{ kv.key_ptr.*, kv.value_ptr.* };
             }
-            std.mem.sort([2]u32, runs, {}, struct {
+            std.mem.sortUnstable([2]u32, runs, {}, struct {
                 fn less(_: void, x: [2]u32, y: [2]u32) bool {
-                    return x[0] < y[0];
+                    return if (x[0] != y[0]) x[0] < y[0] else x[1] < y[1];
                 }
             }.less);
             var dead: u64 = 0;
@@ -2574,7 +2576,9 @@ pub const Store = struct {
         off: u32,
         end: u32,
         fn less(_: void, x: @This(), y: @This()) bool {
-            return x.pack < y.pack or (x.pack == y.pack and x.off < y.off);
+            if (x.pack != y.pack) return x.pack < y.pack;
+            if (x.off != y.off) return x.off < y.off;
+            return x.end < y.end;
         }
     };
 
@@ -2588,7 +2592,7 @@ pub const Store = struct {
         while (it.next()) |kv| : (n += 1) {
             spans[n] = .{ .pack = kv.value_ptr.pack, .off = kv.value_ptr.off, .end = kv.value_ptr.off +| kv.key_ptr.len };
         }
-        std.mem.sort(LiveSpan, spans, {}, LiveSpan.less);
+        std.mem.sortUnstable(LiveSpan, spans, {}, LiveSpan.less);
         return spans;
     }
 

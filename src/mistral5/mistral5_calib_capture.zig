@@ -444,7 +444,7 @@ fn sourceKey(a: Allocator, io: Io, path: []const u8, inputs_hash: [64]u8, chunk:
             try names.append(a, name);
         }
     }
-    std.mem.sort([]const u8, names.items, {}, struct {
+    std.mem.sortUnstable([]const u8, names.items, {}, struct {
         fn less(_: void, x: []const u8, y: []const u8) bool {
             return std.mem.lessThan(u8, x, y);
         }

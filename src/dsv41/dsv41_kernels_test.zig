@@ -507,7 +507,7 @@ test "dsv41 topk: the picks are the k largest in index order, ties to the lower 
     for (0..3) |l| {
         const w = try testing.allocator.dupe(i32, want[l * k ..][0..k]);
         defer testing.allocator.free(w);
-        std.mem.sort(i32, w, {}, std.sort.asc(i32));
+        std.mem.sortUnstable(i32, w, {}, std.sort.asc(i32));
         try testing.expectEqualSlices(i32, w, got[l * k ..][0..k]);
     }
     // Every score equal but four large ones and a -inf: the large ones, then the lowest indices.
@@ -577,7 +577,7 @@ test "dsv41 topk radix compact: K==0, n==0, all-identical rows, and compaction b
             const ps = try a.alloc(Pair, row.len);
             defer a.free(ps);
             for (row, 0..) |v, i| ps[i] = .{ .key = metal_keys.floatKey(v, .nan_high), .idx = @intCast(i) };
-            std.mem.sort(Pair, ps, {}, struct {
+            std.mem.sortUnstable(Pair, ps, {}, struct {
                 fn less(_: void, lhs: Pair, rhs: Pair) bool {
                     return if (lhs.key != rhs.key) lhs.key > rhs.key else lhs.idx < rhs.idx;
                 }
@@ -585,7 +585,7 @@ test "dsv41 topk radix compact: K==0, n==0, all-identical rows, and compaction b
             const m = @min(k, row.len);
             const out = try a.alloc(i32, m);
             for (out, 0..) |*dst, i| dst.* = ps[i].idx;
-            std.mem.sort(i32, out, {}, std.sort.asc(i32));
+            std.mem.sortUnstable(i32, out, {}, std.sort.asc(i32));
             return out;
         }
     }.call;

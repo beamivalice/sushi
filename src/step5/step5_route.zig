@@ -151,7 +151,7 @@ test "step5 route: release 352 experts top-8 (fast path) and tiny 8 experts top-
                 const biased = sig + b;
                 pairs[i] = .{ .score = biased, .weight = biased - b, .idx = @intCast(i) };
             }
-            std.mem.sort(Pair, pairs, {}, struct {
+            std.mem.sortUnstable(Pair, pairs, {}, struct {
                 fn lt(_: void, a: Pair, b: Pair) bool {
                     return a.score > b.score or (a.score == b.score and a.idx < b.idx);
                 }

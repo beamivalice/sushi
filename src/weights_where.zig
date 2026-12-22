@@ -155,10 +155,11 @@ pub fn loadWhereFromCatalogWithTransientSliced(
     if (matched_shards == 0) return error.NoWeightFiles;
 
     // Sort by `(fd_idx, file_offset)` so every shard is read strictly sequentially.
-    std.mem.sort(Pending, pending.items, {}, struct {
+    std.mem.sortUnstable(Pending, pending.items, {}, struct {
         fn lt(_: void, a: Pending, b: Pending) bool {
             if (a.fd_idx != b.fd_idx) return a.fd_idx < b.fd_idx;
-            return a.entry.file_offset < b.entry.file_offset;
+            if (a.entry.file_offset != b.entry.file_offset) return a.entry.file_offset < b.entry.file_offset;
+            return std.mem.lessThan(u8, a.entry.name, b.entry.name);
         }
     }.lt);
 

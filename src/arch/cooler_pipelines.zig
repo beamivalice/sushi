@@ -1098,7 +1098,7 @@ pub fn collectWideEntries(a: std.mem.Allocator, map: *const WideCache) ![]manife
             .need = .{ .scratch = e.value_ptr.scratch, .host = e.value_ptr.host },
         });
     }
-    std.mem.sort(manifest.WideEntry, list.items, {}, struct {
+    std.mem.sortUnstable(manifest.WideEntry, list.items, {}, struct {
         fn less(_: void, x: manifest.WideEntry, y: manifest.WideEntry) bool {
             return x.rows < y.rows;
         }

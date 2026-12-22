@@ -1059,7 +1059,7 @@ test "downloads: a pack row carries the tier verdict, the recommended pack and i
     const ds64 = try row(arena, .{ .repo = "beamster/DeepSeek-V4.1-Flash-1214-Sushi-STQ-1.75bpw", .size = 1, .installed = "/m/d" }, 64);
     try testing.expect(ds64.streams_experts and ds64.fits.? and ds64.recommended and ds64.tier_gb.? == 64);
     try testing.expectEqualStrings("sushi serve --model '/m/d'", ds64.launch.?);
-    if (comptime @hasField(@import("arch/registry.zig").Tag, "mistral5")) {
+    if (comptime @hasField(@import("arch/meta.zig").Tag, "mistral5")) {
         const nano2 = try row(arena, .{ .repo = "beamster/NemoChonk-Nano-95B-A7B-Preview-Sushi-STQ-2bpw", .size = 1 }, 32);
         try testing.expect(nano2.streams_experts and nano2.fits.? and nano2.recommended and nano2.tier_gb.? == 32);
         try testing.expectEqualStrings("nemochonk-nano", nano2.name);
