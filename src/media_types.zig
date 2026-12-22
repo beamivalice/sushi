@@ -10,7 +10,7 @@
 //! `sushi_media_*` symbols into `media.o`. Under `-Dunits=false`, tests, and inside `media.o`,
 //! they call `@import("module_root").media_backend.*` directly with zero overhead.
 const std = @import("std");
-const builtin = @import("builtin");
+const build_options = @import("build_options");
 const mlx = @import("tensor.zig");
 const chat_mod = @import("chat.zig");
 const model_mod = @import("model.zig");
@@ -409,7 +409,7 @@ pub var slot_vision_free_test_hook: ?*const fn (mlx.mlx_array) void = null;
 
 /// Inference thread only (the sole mlx caller), like every other free of a slot's arrays.
 pub fn freeVisionArray(ve: mlx.mlx_array) void {
-    if (comptime builtin.is_test) {
+    if (comptime build_options.test_seams) {
         if (slot_vision_free_test_hook) |hook| {
             hook(ve);
             return;
@@ -631,7 +631,7 @@ pub const test_png_red = "iVBORw0KGgoAAAANSUhEUgAAAAgAAAAICAIAAABLbSncAAAAEUlEQV
 pub const test_png_blue = "iVBORw0KGgoAAAANSUhEUgAAAAgAAAAICAIAAABLbSncAAAAEElEQVR42mNgYPiPAw0pCQCpcD/B/MtF/AAAAABJRU5ErkJggg==";
 
 pub fn testOpenAiWire(body: []const u8) !struct { parsed: std.json.Parsed(std.json.Value), wire: WireMessages } {
-    if (comptime !builtin.is_test) @compileError("testOpenAiWire is test-only");
+    if (comptime !build_options.test_seams) @compileError("testOpenAiWire is test-only");
     const res = try localMedia().request_media.testOpenAiWire(body);
     return .{ .parsed = res.parsed, .wire = bitReinterpret(WireMessages, res.wire) };
 }

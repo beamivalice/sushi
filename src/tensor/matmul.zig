@@ -4,7 +4,7 @@
 //! ported.
 
 const std = @import("std");
-const builtin = @import("builtin");
+const build_options = @import("build_options");
 const metal = @import("../metal.zig");
 const core = @import("core.zig");
 const plan_api = @import("plan/plan_api.zig");
@@ -125,7 +125,7 @@ pub fn cacheTf32ForTest(v: ?bool) void {
 /// True when f32 products run on TF32 tiles (only a chip with the units has them).
 pub fn rereadTf32() Error!bool {
     if (comptime split.call_cooler_extern) return cooler_call.callTyped("matmul_rereadTf32", @TypeOf(rereadTf32), .{});
-    tf32_known = if (builtin.is_test and mlx_tf32_for_test != null)
+    tf32_known = if (build_options.test_seams and mlx_tf32_for_test != null)
         mlx_tf32_for_test.?
     else
         tf32EnabledFromEnv();

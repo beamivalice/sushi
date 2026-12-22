@@ -13,7 +13,7 @@ const arm_trial = @import("../arm_trial.zig");
 const arch_seats = @import("../arch/prefix_controller.zig");
 const log = @import("../log.zig");
 const timeline = @import("../timeline_trace.zig");
-const builtin = @import("builtin");
+const build_options = @import("build_options");
 const cfg_mod = @import("dsv41_config.zig");
 pub const cfg_mod_max_engram = cfg_mod.max_engram;
 const sc_mod = @import("dsv41_scope.zig");
@@ -479,7 +479,7 @@ pub fn blockWith(sc: *Scope, m: *const Model, st: *State, li: usize, x: A, in_ex
     const x1 = ffn_in.x1;
     const h2 = ffn_in.h2;
     const r = ffn_in.r;
-    if (builtin.is_test) {
+    if (build_options.test_seams) {
         if (route_picks_for_test) |picks| try store_mod.shareInto(&picks[li], r.idx);
     }
     if (m.route_stats) |stats| {
@@ -2374,9 +2374,9 @@ fn lcmUsize(a: usize, b: usize) usize {
 /// and that both halves stay strictly above `NARROW_ROWS` (`16`).
 pub fn microbatchSplit(m: *const Model, L: usize, span: usize, end_layer: usize) ?usize {
     if (!tpMicrobatchEnabled()) return null;
-    const forced = if (comptime builtin.is_test) types.force_tp_microbatch_for_test else false;
+    const forced = if (comptime build_options.test_seams) types.force_tp_microbatch_for_test else false;
     if (!tp.on() and !forced) return null;
-    const min_rows: usize = if (comptime builtin.is_test) (types.tp_microbatch_min_rows_for_test orelse tp_microbatch_min_rows) else tp_microbatch_min_rows;
+    const min_rows: usize = if (comptime build_options.test_seams) (types.tp_microbatch_min_rows_for_test orelse tp_microbatch_min_rows) else tp_microbatch_min_rows;
     if (L < min_rows) return null;
     if (m.loop != null or m.tap != null or m.trace != null or w_mod.shared().width_probe != null or prof(m, L) != null) return null;
     if (m.borrowable_pools or moe_mod.streamsExperts(&m.experts)) return null;
@@ -2730,7 +2730,7 @@ pub fn runEncoderMicrobatch(m: *Model, p: *Pass, end_layer: usize, half: usize) 
     for (0..end_layer) |li| {
         mb_a.sh.visit = li;
         mb_b.sh.visit = li;
-        if (comptime builtin.is_test) if (m.visits_built) |l| try l.append(gpa, li);
+        if (comptime build_options.test_seams) if (m.visits_built) |l| try l.append(gpa, li);
         const eng: ?MicroEngram = if (c.engram.layerAt(li)) |ei| .{ .ei = ei, .table = try loadMicrobatchEngram(m, p, ei), .nc = m.hash.?.cols() } else null;
         const dspark_slot: ?usize = if (m.drafting(p.st)) blk: {
             for (c.dspark.targets[0..c.dspark.n_targets], 0..) |tl, t| if (tl == li) break :blk t;
@@ -3057,7 +3057,7 @@ fn passLayerWithAnchor(m: *Model, p: *Pass, li: usize, anchor_pin: ?AnchorPin) !
             p.sh.spec_on = false;
             p.sh.spec_ride_cb = false;
             p.sh.visit = visitOf(m, p.loop_q, li);
-            if (comptime builtin.is_test) if (m.visits_built) |l| try l.append(m.gpa, p.sh.visit);
+            if (comptime build_options.test_seams) if (m.visits_built) |l| try l.append(m.gpa, p.sh.visit);
             _ = try buildLayer(m, p, li);
             return;
         }
@@ -3070,7 +3070,7 @@ fn passLayerWithAnchor(m: *Model, p: *Pass, li: usize, anchor_pin: ?AnchorPin) !
         p.sh.spec_on = false;
         p.sh.spec_ride_cb = false;
         p.sh.visit = visitOf(m, p.loop_q, li);
-        if (comptime builtin.is_test) if (m.visits_built) |l| try l.append(m.gpa, p.sh.visit);
+        if (comptime build_options.test_seams) if (m.visits_built) |l| try l.append(m.gpa, p.sh.visit);
         _ = try buildLayer(m, p, li);
 
         var prior = p.spec_ring.popFront().?;
@@ -3127,7 +3127,7 @@ fn passLayerWithAnchor(m: *Model, p: *Pass, li: usize, anchor_pin: ?AnchorPin) !
         p.sh.spec_on = false;
         p.sh.spec_ride_cb = false;
         p.sh.visit = visitOf(m, p.loop_q, li);
-        if (comptime builtin.is_test) if (m.visits_built) |l| try l.append(m.gpa, p.sh.visit);
+        if (comptime build_options.test_seams) if (m.visits_built) |l| try l.append(m.gpa, p.sh.visit);
         _ = try buildLayer(m, p, li);
         return;
     }
@@ -3143,7 +3143,7 @@ fn passLayerWithAnchor(m: *Model, p: *Pass, li: usize, anchor_pin: ?AnchorPin) !
             p.sh.spec_on = false;
             p.sh.spec_ride_cb = false;
             p.sh.visit = visitOf(m, p.loop_q, li);
-            if (comptime builtin.is_test) if (m.visits_built) |l| try l.append(m.gpa, p.sh.visit);
+            if (comptime build_options.test_seams) if (m.visits_built) |l| try l.append(m.gpa, p.sh.visit);
             _ = try buildLayer(m, p, li);
             return;
         }
@@ -3167,7 +3167,7 @@ fn passLayerWithAnchor(m: *Model, p: *Pass, li: usize, anchor_pin: ?AnchorPin) !
     p.sh.spec_on = true;
     p.sh.spec_ride_cb = ride_cb;
     p.sh.visit = visitOf(m, p.loop_q, li);
-    if (comptime builtin.is_test) if (m.visits_built) |l| try l.append(m.gpa, p.sh.visit);
+    if (comptime build_options.test_seams) if (m.visits_built) |l| try l.append(m.gpa, p.sh.visit);
     const built = try buildLayer(m, p, li);
     p.sh.spec_ride_cb = false;
 
@@ -3201,7 +3201,7 @@ pub var layer_inputs_for_test: ?*[cfg_mod.max_layers]usize = null;
 
 /// What a request's own rows take before layer `li`'s block: its Engram write and the DSpark targets its state keeps.
 pub fn layerInput(m: *Model, p: *Pass, li: usize, sc: *Scope, ev: *std.ArrayList(A), wait: bool) !void {
-    if (@import("builtin").is_test) {
+    if (build_options.test_seams) {
         if (layer_inputs_for_test) |counts| counts[li] += 1;
     }
     const gpa = m.gpa;
@@ -3504,7 +3504,7 @@ fn headLogits(m: *Model, p: *const Pass, want: Want) !A {
     if (m.vocabSharded() and (want == .last or L == 1 or (m.logits_rows > 0 and rows <= @as(usize, @intCast(m.logits_rows)))) and
         (if (m.adaptive_tp) (!(dry_skip_greedy_choose_tls.get().* and plan_api.current().mode == .dry) and plan_api.choose(@src(), bool, greedy)) else greedy and plan_api.current().mode != .dry))
     {
-        if (@import("builtin").is_test and plan_api.current().mode == .dry) dry_greedy_heads_for_test += 1;
+        if (build_options.test_seams and plan_api.current().mode == .dry) dry_greedy_heads_for_test += 1;
         const mask_opt: ?A = if (m.use_suppress) m.suppress_slice else null;
         const packed_local = try kernels.localMaxIdxMasked(&sc, local, m.vocab_lo, mask_opt);
         const gathered = try tp.allGather(&sc, packed_local);

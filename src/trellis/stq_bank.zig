@@ -7,7 +7,7 @@
 //! - `EmbedGather` host LRU decoded 128-id block gather with full shape validation AND exact
 //!   `+ @sizeOf(Blocks)` cache byte accounting
 const std = @import("std");
-const builtin = @import("builtin");
+const build_options = @import("build_options");
 const mlx = @import("tensor_host").tensor;
 const host_side = @import("host_side.zig");
 const format = @import("sushi_trellis_sources").format;
@@ -595,7 +595,7 @@ pub const EmbedGather = struct {
                 // The block's 8 output tiles over every input tile, in the bank's own order.
                 for (0..d / 16) |tk| @memcpy(sub[tk * 8 * self.n ..][0 .. 8 * self.n], self.words[(tk * ot + b_usize * 8) * self.n ..][0 .. 8 * self.n]);
                 try linear.decodeDense(gpa, sub, self.suh, self.svh[b_usize * 128 ..][0..128], d, 128, self.n, self.dec, into);
-                if (builtin.is_test) blocks_decoded += 1;
+                if (build_options.test_seams) blocks_decoded += 1;
                 if (s) |k| {
                     self.cache.?.block[k] = b;
                     self.cache.?.touch(k);

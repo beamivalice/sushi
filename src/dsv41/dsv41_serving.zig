@@ -153,7 +153,7 @@ pub fn initDsv41(allocator: std.mem.Allocator, config: ModelConfig, weights: *We
     }
     const model_stream = mlx.engine.stream();
     const made_at_init = mlx.engine.pipelinesMade();
-    const skip_warm = if (comptime @import("builtin").is_test) config.test_skip_warm else false;
+    const skip_warm = if (comptime @import("build_options").test_seams) config.test_skip_warm else false;
     var shell = try Trunk.initHost(allocator, config, model_stream);
     errdefer shell.deinitTrunk();
     const ds = dsv41_state.of(&shell);
@@ -409,7 +409,7 @@ pub fn warmAll(self: *Trunk, mdl: *dsv41_model.Model, stq: ?*dsv41_stream.StqStr
 
 /// `warmAll` with the widest wide chunk it runs.
 pub fn warmAllAt(self: *Trunk, mdl: *dsv41_model.Model, stq: ?*dsv41_stream.StqStreamOpaque, scope: dsv41_warm.WarmScope, width: usize) !void {
-    if (@import("builtin").is_test) @import("../cooler_warm.zig").arch_warm_runs_for_test += 1;
+    if (@import("build_options").test_seams) @import("../cooler_warm.zig").arch_warm_runs_for_test += 1;
     const on_ledger = mdl.plans != null or self.config.static_ledger != null;
     if (!on_ledger) dsv41_borrow.warm_budget = true;
     defer if (!on_ledger) dsv41_borrow.endWarm();
@@ -820,7 +820,7 @@ const ProjectionBudget = struct {
         const guard: ProjectionBudget = .{ .previous = core.uncapped() };
         errdefer guard.end();
         try core.budget(bytes);
-        if (@import("builtin").is_test) projection_for_test = .{ .cap = bytes, .inter = inter };
+        if (@import("build_options").test_seams) projection_for_test = .{ .cap = bytes, .inter = inter };
         return guard;
     }
 

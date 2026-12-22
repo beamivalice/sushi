@@ -70,9 +70,9 @@ pub const Options = struct {
     pause_file: []const u8 = "",
     /// `--no-head-rows` (layer-major capture only): omit `calib/head-in.{bf16,f32}` (default: enabled).
     no_head_rows: bool = false,
-    /// Force Sushi Cooler on supported architectures even in `builtin.is_test` builds (e.g. encoder capture).
+    /// Force Sushi Cooler on supported architectures even in `build_options.test_seams` builds (e.g. encoder capture).
     force_cooler: bool = false,
-    /// Skip Cooler warmup probes in `builtin.is_test` builds (light throwaway loads in encoder tests).
+    /// Skip Cooler warmup probes in `build_options.test_seams` builds (light throwaway loads in encoder tests).
     test_skip_warm: bool = false,
     /// Looped-reasoning launch flags (`--loop [<dir>|off]`, `--no-loop`, `--loop-depth`, `--loopcd-omega`,
     /// `--loopcd-ref`, `--loop-exit-cos`) shared with `sushi serve` (`cli_flags.LaunchArgs.loop`).

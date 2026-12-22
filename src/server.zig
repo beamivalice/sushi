@@ -535,7 +535,7 @@ fn startAccepting(allocator: std.mem.Allocator, io: std.Io, listener: *?std.Io.n
     if (listener.* == null) return null;
     log.info("\nServer listening on http://{s}:{d}\n", .{ host, server_state.listen_port });
     if (loading_id.len > 0) log.info("  {s} is loading: the page, /health, /v1/models, /props, /v1/settings and the metrics answer now; generation waits for the model\n", .{loading_id});
-    if (comptime @import("builtin").is_test) accept_spawned_with_hooks = requestHooksReady(scheduler, post_load_hooks_ready);
+    if (comptime @import("build_options").test_seams) accept_spawned_with_hooks = requestHooksReady(scheduler, post_load_hooks_ready);
     return try std.Thread.spawn(.{}, acceptLoop, .{ allocator, io, &listener.*.? });
 }
 
@@ -565,7 +565,7 @@ fn acceptLoop(allocator: std.mem.Allocator, io: std.Io, listener: ?*std.Io.net.S
     const sweep_rdma = if (adaptive.currentPtr().*) |rt| rt.controller.cache_rdma else false;
     const poll_timeout: i32 = if (wake_fd >= 0 and !sweep_rdma) -1 else 1000;
     while (!runtime_state.shared().shutdown_requested.load(.acquire)) {
-        if (comptime @import("builtin").is_test) accept_entered_for_test.store(true, .release);
+        if (comptime @import("build_options").test_seams) accept_entered_for_test.store(true, .release);
         // Block indefinitely when the shutdown self-pipe is active; fall back to 1 s poll only without it.
         const poll_result = std.posix.poll(poll_fds[0..nfds], poll_timeout) catch |err| {
             if (runtime_state.shared().shutdown_requested.load(.acquire)) break;
@@ -608,7 +608,7 @@ fn acceptLoop(allocator: std.mem.Allocator, io: std.Io, listener: ?*std.Io.net.S
 /// Concurrent HTTP connection thread cap. Scales above `DEFAULT_MAX_CONN_THREADS`
 /// when `queue_cap` is configured higher so valid load never starves health/UI sockets.
 pub fn maxConnThreads() u32 {
-    if (comptime @import("builtin").is_test) {
+    if (comptime @import("build_options").test_seams) {
         if (max_conn_threads_for_test) |cap| return cap;
     }
     const queue_cap: u32 = if (server_state.shared().global_scheduler) |sch| sch.queue_cap else 0;
@@ -778,13 +778,13 @@ fn stopServing(io: std.Io, accept_thread: *?std.Thread, listener: *?std.Io.net.S
         downloads_busy = downloads.registryBusy() or loop_download.registryBusy();
     }
     conn_drain_mu.unlock(io);
-    if (comptime @import("builtin").is_test) if (after_drain_loop_for_test) |f| f();
+    if (comptime @import("build_options").test_seams) if (after_drain_loop_for_test) |f| f();
     const waited_ms: u64 = @intCast(@max(0, io_util.nowMsMonotonic(io) - drain_start_ms));
     if (remaining > 0 or downloads_busy) {
         var held_buf: [512]u8 = undefined;
         const held = if (server_state.shared().global_scheduler) |sch| sch.stillHeld(&held_buf) else "nothing the scheduler knows";
         log.warn("shutdown: {d} connection thread(s) and {s} still active after {d}ms, holding {s}: ending without the teardown that would free it\n", .{ remaining, if (downloads_busy) "a downloads thread reading the registry" else "no downloads thread", waited_ms, held });
-        if (comptime @import("builtin").is_test) std.debug.print("shutdown: {d} connection thread(s) and {s} still active after {d}ms, holding {s}\n", .{ remaining, if (downloads_busy) "a downloads thread reading the registry" else "no downloads thread", waited_ms, held });
+        if (comptime @import("build_options").test_seams) std.debug.print("shutdown: {d} connection thread(s) and {s} still active after {d}ms, holding {s}\n", .{ remaining, if (downloads_busy) "a downloads thread reading the registry" else "no downloads thread", waited_ms, held });
         return false;
     }
     return true;

@@ -1,5 +1,5 @@
 //! Packed text prefill, joined plain decode and variable-width grouped MTP with independent GDP and DSA caches.
-const builtin = @import("builtin");
+const build_options = @import("build_options");
 const group_sched = @import("../group_sched.zig");
 const group_policy = @import("../group_spec_policy.zig");
 const state = @import("mistral5_state.zig");
@@ -456,7 +456,7 @@ pub const GroupTraits = struct {
     }
 
     pub fn groupsAllowed(xfm: *const Trunk) bool {
-        return hasDrafter(xfm) and (!builtin.is_test or groupsOnForTest());
+        return hasDrafter(xfm) and (!build_options.test_seams or groupsOnForTest());
     }
 
     pub fn joinedCap(xfm: *const Trunk, _: Model) usize {
@@ -512,7 +512,7 @@ pub const GroupTraits = struct {
     }
 
     pub fn onPlainForwardEnter(_: *group_policy.GroupSchedState, _: usize) void {
-        if (builtin.is_test) state.joined_ticks_for_test += 1;
+        if (build_options.test_seams) state.joined_ticks_for_test += 1;
     }
 
     pub fn forwardPlainSlots(
@@ -788,7 +788,7 @@ pub const GroupTraits = struct {
             gs.resetPlainGain();
             return .proceed;
         }
-        if (comptime !builtin.is_test) {
+        if (comptime !build_options.test_seams) {
             if (!any_forced and n > 0 and n <= max_rows and gs.gates[n].mode != .plain and
                 gs.maybeProbePlainGain(n, cap, max_rows_slot, prob_slices, final_rows))
             {
@@ -797,7 +797,7 @@ pub const GroupTraits = struct {
             }
         }
         return .{ .plain_fallback = .{
-            .allow_plain = !builtin.is_test and !any_forced,
+            .allow_plain = !build_options.test_seams and !any_forced,
             .template_cap_blocked = false,
         } };
     }
@@ -815,11 +815,11 @@ pub const GroupTraits = struct {
         perm: []const usize,
         final_rows: []const usize,
     ) void {
-        if (builtin.is_test) {
+        if (build_options.test_seams) {
             state.joined_ticks_for_test += 1;
             incGroupTicksForTest();
         }
-        if (!builtin.is_test and !gs.group_logged) {
+        if (!build_options.test_seams and !gs.group_logged) {
             gs.group_logged = true;
             var widths: [max_rows]u16 = undefined;
             for (0..n) |k| widths[k] = @intCast(final_rows[perm[k]]);

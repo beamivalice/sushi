@@ -763,7 +763,7 @@ fn initLayerState(c: *const step5_config.Config, l: usize) step5_store.LayerStat
 var interrupt_layers_for_test: ?usize = null;
 
 fn interruptForTest() !void {
-    if (@import("builtin").is_test) if (interrupt_layers_for_test) |*left| {
+    if (@import("build_options").test_seams) if (interrupt_layers_for_test) |*left| {
         if (left.* == 0) return error.TestInterrupted;
         left.* -= 1;
     };

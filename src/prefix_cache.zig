@@ -105,7 +105,7 @@ pub fn ssdFirstActive(config: *const model_mod.ModelConfig, has_disk: bool, ram_
 pub var disk_write_through_override: ?bool = null;
 
 pub fn diskWriteThroughEnabled() bool {
-    if (@import("builtin").is_test) {
+    if (@import("build_options").test_seams) {
         return disk_write_through_override orelse prefix_policy.diskWriteThroughEnv();
     }
     return prefix_policy.diskWriteThroughEnv();

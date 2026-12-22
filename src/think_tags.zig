@@ -1,5 +1,6 @@
 const std = @import("std");
 const builtin = @import("builtin");
+const build_options = @import("build_options");
 const tokenizer_mod = @import("text/tokenizer.zig");
 const Tokenizer = tokenizer_mod.Tokenizer;
 const reply_tags = @import("reply_tags.zig");
@@ -3078,7 +3079,7 @@ pub fn expectIncrementalGatesAgreeWith(raw: []const u8, seed: usize, max_oracle_
 
 const self_mod = @This();
 
-pub const test_hooks = if (builtin.is_test) struct {
+pub const test_hooks = if (build_options.test_seams) struct {
     pub const indexOfThinkOpenTag = self_mod.indexOfThinkOpenTag;
     pub const toolOrInvokeTailHolds = self_mod.toolOrInvokeTailHolds;
     pub const invokeTailHolds = self_mod.invokeTailHolds;

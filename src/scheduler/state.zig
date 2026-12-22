@@ -5,7 +5,7 @@
 //! can hold `*Scheduler`, read lock-guarded gauges/sessions, and call scheduler operations via
 //! `engine_call` (`sushi_engine_*`) without compiling or cache-watching `src/scheduler.zig`.
 const std = @import("std");
-const builtin = @import("builtin");
+const build_options = @import("build_options");
 const io_util = @import("../io_util.zig");
 const metrics_mod = @import("../metrics.zig");
 const mlx = @import("../tensor.zig");
@@ -189,7 +189,7 @@ pub fn prefillDecodeShareFor(n_dec: usize, n_pref: usize) f32 {
 }
 
 pub fn submitTestScheduler(allocator: std.mem.Allocator, max_concurrent: u32) Scheduler {
-    if (comptime !builtin.is_test) @compileError("submitTestScheduler is test-only");
+    if (comptime !build_options.test_seams) @compileError("submitTestScheduler is test-only");
     return @import("module_root").engine_backend.scheduler.submitTestScheduler(allocator, max_concurrent);
 }
 
@@ -605,7 +605,7 @@ pub const Scheduler = struct {
     }
 
     pub fn initForTest(io: std.Io, allocator: std.mem.Allocator) Scheduler {
-        if (comptime !builtin.is_test) @compileError("Scheduler.initForTest is test-only");
+        if (comptime !build_options.test_seams) @compileError("Scheduler.initForTest is test-only");
         return @import("module_root").engine_backend.scheduler.initForTest(io, allocator);
     }
 };

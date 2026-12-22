@@ -2637,7 +2637,7 @@ pub fn kernelApplyInPlace(k: mlx.mlx_fast_metal_kernel, inputs: V, c: mlx.mlx_fa
 }
 
 /// Test-only hooks for `src/tensor/route_test.zig`; empty in non-test builds so private routing state stays hidden.
-pub const test_hooks = if (@import("builtin").is_test) struct {
+pub const test_hooks = if (@import("build_options").test_seams) struct {
     pub fn holdsPtr() *u32 {
         return &holds;
     }

@@ -840,7 +840,7 @@ fn parseVisionQuant(root: std.json.ObjectMap, v: VisionConfig) Error!?VisionQuan
 }
 
 fn refuse(comptime fmt: []const u8, args: anytype) Error {
-    if (!@import("builtin").is_test) log.err("step5: " ++ fmt ++ "\n", args);
+    if (!@import("build_options").test_seams) log.err("step5: " ++ fmt ++ "\n", args);
     return error.UnsupportedStep5Config;
 }
 

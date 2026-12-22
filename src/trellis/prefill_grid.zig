@@ -90,7 +90,7 @@ fn kernelFor(dec: format.Decode) ?mlx.mlx_fast_metal_kernel {
     const slot = &kernels[c][w];
     if (slot.* == null) slot.* = build(dec) catch {
         failed[c][w] = true;
-        if (!@import("builtin").is_test) log.info("[trellis-prefill] prefill grid transpose declined (kernel probe failed); the clamped sorted GEMM serves prefill\n", .{});
+        if (!@import("build_options").test_seams) log.info("[trellis-prefill] prefill grid transpose declined (kernel probe failed); the clamped sorted GEMM serves prefill\n", .{});
         return null;
     };
     return slot.*.?;

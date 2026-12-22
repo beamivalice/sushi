@@ -686,14 +686,14 @@ fn recordOnePassWith(m: *Model, gpa: std.mem.Allocator, probe: Probe, reach: usi
         };
         if (opts.cache) |cache| {
             try cache.prep_stage.recordOne(&prep_driver, .zeros, &ps, prepProbePass);
-            if (comptime @import("builtin").is_test) last_prep_deaths_for_test = cache.prep_stage.rec.deaths;
+            if (comptime @import("build_options").test_seams) last_prep_deaths_for_test = cache.prep_stage.rec.deaths;
         } else {
             var prep_rec = plan.Recorder.begin(gpa);
             defer prep_rec.deinit();
             try core.beginRecording(.{ .dry = .{ .driver = &prep_driver } }, &prep_rec);
             defer core.endRecording() catch {};
             try prepProbePass(&ps);
-            if (comptime @import("builtin").is_test) last_prep_deaths_for_test = prep_rec.deaths;
+            if (comptime @import("build_options").test_seams) last_prep_deaths_for_test = prep_rec.deaths;
         }
     }
 
@@ -865,7 +865,7 @@ fn measureProbe(m: *Model, p: *Plans, probe: Probe) !void {
 fn measureCached(m: *Model, p: *Plans, probe: Probe, cache: ?*DryStateCache) !void {
     // Unsharded adaptive drafts execute locally at full width; sharded STQ drafts probe across TP modes too.
     if (m.adaptive_tp and tp.shared().planned_size > 1 and !@import("dsv41_forward_call.zig").dsparkSharded(m) and (probe.phase == .draft or probe.phase == .draft_batch)) return;
-    if (@import("builtin").is_test and m.adaptive_tp and tp.shared().planned_size > 1) sharded_probes_for_test.getPtr(probe.phase).* += 1;
+    if (@import("build_options").test_seams and m.adaptive_tp and tp.shared().planned_size > 1) sharded_probes_for_test.getPtr(probe.phase).* += 1;
     var passes = try recordCheckedCached(m, p.gpa, probe, p.reach, cache);
     defer passes.deinit();
     try plan.probe.foldNeed(p.gpa, &p.narrow, &passes, p.alignment, p.guard);

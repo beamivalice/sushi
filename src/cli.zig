@@ -17,7 +17,7 @@
 //! in-process HTTP client: spawning curl would fork the resident MLX process.
 
 const std = @import("std");
-const builtin = @import("builtin");
+const build_options = @import("build_options");
 const io_util = @import("io_util.zig");
 const json_text = @import("text/json_text.zig");
 const effort_mod = @import("effort.zig");
@@ -3202,7 +3202,7 @@ fn readPromptStream(allocator: std.mem.Allocator, r: *std.Io.Reader, w: *std.Io.
         const delta = parseReplLine(allocator, line) orelse continue;
         defer delta.deinit(allocator);
         if (delta.err) |e| {
-            if (!@import("builtin").is_test) log.err("prompt: {s}\n", .{e});
+            if (!build_options.test_seams) log.err("prompt: {s}\n", .{e});
             return error.PromptGenerationFailed;
         }
         if (delta.reasoning) |thought| {
@@ -3223,7 +3223,7 @@ fn readPromptStream(allocator: std.mem.Allocator, r: *std.Io.Reader, w: *std.Io.
 
 const self_mod = @This();
 
-pub const test_hooks = if (builtin.is_test) struct {
+pub const test_hooks = if (build_options.test_seams) struct {
     pub const HfEnv = self_mod.HfEnv;
     pub const resolveHfToken = self_mod.resolveHfToken;
     pub const HfAuth = self_mod.HfAuth;

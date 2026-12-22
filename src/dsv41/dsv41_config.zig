@@ -686,7 +686,7 @@ pub var stochastic_draft_for_test: ?bool = null;
 
 /// True unless `SUSHI_DSV41_STOCHASTIC_DRAFT=0` explicitly disables stochastic DSpark drafting.
 pub fn stochasticDraftEnabled() bool {
-    if (comptime @import("builtin").is_test) {
+    if (comptime @import("build_options").test_seams) {
         if (stochastic_draft_for_test) |v| return v;
     }
     if (stochastic_draft_env) |v| return v;

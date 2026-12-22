@@ -48,7 +48,7 @@ fn logWarmFailure(prefix: []const u8, err: anyerror, suffix: []const u8) void {
 /// (`cooler_warm.warmServed`). On MLX a failed step warns and the load serves. On Sushi Cooler a forward that fails in
 /// the warm fails in a request, so the load does not serve; a warm that ends seals the engine.
 pub fn warmLoad(io: std.Io, a: std.mem.Allocator, config: *const ModelConfig, xfm: *Trunk, verify_cap: ?u32, aux_head: ?*anyopaque, kv: trunk.KVQuantConfig) !void {
-    if (comptime @import("builtin").is_test) {
+    if (comptime @import("build_options").test_seams) {
         if (config.test_skip_warm) {
             // A light load still ends with the plans and the seal a served load's warm leaves.
             try arch_cooler.planLoad(xfm);
@@ -65,7 +65,7 @@ pub fn warmLoad(io: std.Io, a: std.mem.Allocator, config: *const ModelConfig, xf
 
 /// `warmLoad` over the manifest `pipelines` the load opened (`cooler_lifecycle.beginPipelines`).
 pub fn warmLoadWith(io: std.Io, a: std.mem.Allocator, config: *const ModelConfig, xfm: *Trunk, verify_cap: ?u32, aux_head: ?*anyopaque, kv: trunk.KVQuantConfig, pipelines: ?*cooler_pipelines.Plan) !void {
-    if (comptime @import("builtin").is_test) {
+    if (comptime @import("build_options").test_seams) {
         if (config.test_skip_warm) {
             try arch_cooler.planLoad(xfm);
             arch_cooler.warmEnded(xfm);

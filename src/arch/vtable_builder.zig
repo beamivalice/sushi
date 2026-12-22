@@ -4,7 +4,7 @@
 //! Zero concrete architecture imports: invoked by `src/arch/registry.zig` in Wave 2C-1
 //! and by each per-arch `src/<arch>/unit.zig` in Wave 2C-2.
 const std = @import("std");
-const builtin = @import("builtin");
+const build_options = @import("build_options");
 const err_name = @import("../err_name.zig");
 const io_util = @import("../io_util.zig");
 const meta = @import("meta.zig");
@@ -220,14 +220,14 @@ fn buildConfig(comptime Mod: type, comptime host_only: bool) vtable.ConfigVTable
         .expert_stream = &Mod.expertStream,
         .tp_slice_plan = if (@hasDecl(Mod, "tpSlicePlan")) adapt(*const fn (*const ModelConfig, u32, u32) err_name.Result(?tp_slice.SlicePlan), Mod.tpSlicePlan) else null,
         .tp_config_digest = if (@hasDecl(Mod, "tpConfigDigest")) &Mod.tpConfigDigest else null,
-        .release_own = if (builtin.is_test and @hasDecl(Mod, "releaseOwn")) &struct {
+        .release_own = if (build_options.test_seams and @hasDecl(Mod, "releaseOwn")) &struct {
             fn call(dst: *handles.OwnConfigBox) err_name.Result(void) {
                 const val = Mod.releaseOwn() catch |e| return .fail(e);
                 dst.set(val);
                 return .of({});
             }
         }.call else null,
-        .release_stq_for_test = if (builtin.is_test and @hasDecl(Mod, "releaseStqForTest")) &struct {
+        .release_stq_for_test = if (build_options.test_seams and @hasDecl(Mod, "releaseStqForTest")) &struct {
             fn call(dst: *handles.OwnConfigBox) err_name.Result(void) {
                 const val = Mod.releaseStqForTest() catch |e| return .fail(e);
                 dst.set(val);
@@ -793,7 +793,7 @@ fn buildDrafter(comptime tag: meta.Tag, comptime Mod: type) vtable.DrafterVTable
         .drafter_diag = st.drafter_diag,
         .stage_block = st.stage_block,
         .solo_cost_priors = st.solo_cost_priors,
-        .test_loop_cost_priors = if (builtin.is_test and @hasDecl(Mod, "drafter") and @hasDecl(Mod.drafter, "testLoopCostPriors")) adapt(*const fn () err_name.Result(void), Mod.drafter.testLoopCostPriors) else null,
+        .test_loop_cost_priors = if (build_options.test_seams and @hasDecl(Mod, "drafter") and @hasDecl(Mod.drafter, "testLoopCostPriors")) adapt(*const fn () err_name.Result(void), Mod.drafter.testLoopCostPriors) else null,
     };
 }
 
@@ -896,7 +896,7 @@ fn buildMedia(comptime tag: meta.Tag, comptime Mod: type, comptime host_only: bo
         .normalize_chw = if (@hasDecl(M, "normalizeChw")) adapt(*const fn (std.mem.Allocator, chat.VisionPreproc, []f32, []const u8, u32, u32, u32, u32, u32) err_name.Result(void), M.normalizeChw) else null,
         .has_video_resize = @hasDecl(M, "videoResize"),
         .video_resize = if (@hasDecl(M, "videoResize")) &M.videoResize else null,
-        .test_config = if (builtin.is_test and @hasDecl(M, "testConfig")) &M.testConfig else null,
+        .test_config = if (build_options.test_seams and @hasDecl(M, "testConfig")) &M.testConfig else null,
         .quant_group_at_load = if (@hasDecl(M, "quantGroupAtLoad")) &M.quantGroupAtLoad else null,
         .expand_image = if (@hasDecl(M, "expandImage")) &struct {
             fn call(a: std.mem.Allocator, out: *std.ArrayList(u32), items: *std.ArrayList(chat.PlacedMedia), cfg: *const ModelConfig, tok: ?*const tokenizer_types.TokenizerOpaque, im: chat.ImageData, token: u32) err_name.Result(usize) {

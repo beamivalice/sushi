@@ -6,6 +6,7 @@
 
 const std = @import("std");
 const builtin = @import("builtin");
+const build_options = @import("build_options");
 const shared_cell = @import("shared_cell.zig");
 const io_util = @import("io_util.zig");
 const xxh3 = @import("xxh3.zig");
@@ -950,7 +951,7 @@ fn tryParallelRestoreKv(
     failed_chunk: *?u32,
     s: mlx.mlx_stream,
 ) !ParallelRestoreOutcome {
-    const gated = if (comptime builtin.is_test) vfs.gate != null else false;
+    const gated = if (comptime build_options.test_seams) vfs.gate != null else false;
     if (n_chunks < 2 or shared().test_force_sequential.load(.acquire) or gated) return .fallback_sequential;
 
     var arena = std.heap.ArenaAllocator.init(allocator);

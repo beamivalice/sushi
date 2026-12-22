@@ -649,7 +649,7 @@ pub fn requestEnded(slot: anytype) void {
         @max(sched.parkedStateBytes(slot.model), sched.modelStateBytes(slot));
     const held = arch_parked +| hotCacheParkedBytes(slot.model);
     if (held > r.state() +| was) {
-        if (@import("builtin").is_test) over_park_alarms_for_test += 1;
+        if (@import("build_options").test_seams) over_park_alarms_for_test += 1;
         log.err("[ledger] the model parks {d} MB, past the {d} MB its request and the state it took over were billed\n", .{ held / mb, (r.state() +| was) / mb });
     }
     l.replaceLine(&.{ .{ .state, r.state() }, .{ .media, r.media } }, .parked, held);

@@ -167,7 +167,7 @@ pub const Runtime = struct {
 
     next_seq: u64 = 0,
     next_seq_atomic: std.atomic.Value(u64) = .init(0),
-    test_exhaust_page: if (@import("builtin").is_test) ?u32 else void = if (@import("builtin").is_test) null else {},
+    test_exhaust_page: if (@import("build_options").test_seams) ?u32 else void = if (@import("build_options").test_seams) null else {},
     layers: []LayerState,
     slot_free: [max_slots_cap]bool = @splat(true),
     slot_req_gen: [max_slots_cap]u32 = @splat(0),
@@ -213,7 +213,7 @@ pub const Runtime = struct {
     }
 
     pub fn shouldInjectPoolExhausted(self: *const Runtime, page: u32) bool {
-        if (@import("builtin").is_test) {
+        if (@import("build_options").test_seams) {
             return self.test_exhaust_page == page and self.direct_lut_enabled;
         }
         return false;
@@ -837,7 +837,7 @@ pub const Runtime = struct {
     }
 
     pub fn logStats(self: *Runtime) void {
-        if (@import("builtin").is_test) return;
+        if (@import("build_options").test_seams) return;
         const s = self.stats();
         const c = self.counters();
         std.debug.print("[dsv41-offload] hits={d} misses={d} evictions={d} preads={d} pwrites={d} free_slabs={d} jobs={d} direct_hits={d} transitions={d} errors={d}\n", .{ s.pool_hits, s.pool_misses, s.evictions, s.preads, s.pwrites, s.free_slabs, c.jobs_resolved, c.direct_lut_hits, c.direct_to_ssd_transitions, c.worker_errors });

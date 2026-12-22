@@ -232,7 +232,7 @@ pub const AsyncCpuPreload = struct {
             workerMain(p);
             break :blk null;
         };
-        if (comptime @import("builtin").is_test) {
+        if (comptime @import("build_options").test_seams) {
             if (on_started_for_test) |on_started| on_started(p);
         }
         return p;
@@ -805,7 +805,7 @@ pub fn doLoadOnInferenceThread(sch: *Scheduler, params: anytype) !void {
     }
 
     txn.armCoolerAbort();
-    const skip_warm = comptime @import("builtin").is_test;
+    const skip_warm = comptime @import("build_options").test_seams;
     txn.pipelines = if (params.warmup_eager and !(skip_warm and params.config.test_skip_warm)) cooler_lifecycle.beginPipelinesAsync(sch.io, sch.allocator, params.config) else null;
 
     if (txn.pipelines) |*pipelines| {
@@ -1167,7 +1167,7 @@ fn waitForUnwire(io: std.Io, wired_before: u64, freed: u64) void {
                 log.warn("[registry] unwire deadline after {d} ms, wired memory fell {d} MiB short of the expected drop\n", .{ waited_ms, short >> 20 });
             break;
         }
-        if (comptime @import("builtin").is_test) _ = unwire_polls_for_test.fetchAdd(1, .acq_rel);
+        if (comptime @import("build_options").test_seams) _ = unwire_polls_for_test.fetchAdd(1, .acq_rel);
         std.Io.sleep(io, .fromMilliseconds(50), .real) catch return;
     }
     if (waited_ms > 0) log.info("[registry] waited {d} ms for the unloaded model's memory to unwire\n", .{waited_ms});

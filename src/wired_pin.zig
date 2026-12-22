@@ -5,6 +5,7 @@
 //! Strictly acyclic Tier-0 host leaf (imports only `std` and `builtin`).
 const std = @import("std");
 const builtin = @import("builtin");
+const build_options = @import("build_options");
 const shared_cell = @import("shared_cell.zig");
 
 const can_mlock = builtin.os.tag == .macos;
@@ -84,7 +85,7 @@ var lock_hook_for_test: ?LockFn = null;
 var unlock_hook_for_test: ?UnlockFn = null;
 
 pub fn setHooksForTest(lock_fn: ?LockFn, unlock_fn: ?UnlockFn) void {
-    if (comptime !builtin.is_test) @compileError("setHooksForTest is test-only");
+    if (comptime !build_options.test_seams) @compileError("setHooksForTest is test-only");
     lock_hook_for_test = lock_fn;
     unlock_hook_for_test = unlock_fn;
 }
@@ -143,11 +144,11 @@ pub fn snapshot() Snapshot {
 }
 
 fn hasActiveBackend() bool {
-    return can_mlock or (builtin.is_test and lock_hook_for_test != null);
+    return can_mlock or (build_options.test_seams and lock_hook_for_test != null);
 }
 
 fn doLock(ptr: [*]const u8, len: usize) i32 {
-    if (comptime builtin.is_test) {
+    if (comptime build_options.test_seams) {
         if (lock_hook_for_test) |f| return f(ptr, len);
     }
     if (comptime !can_mlock) return @intCast(@intFromEnum(std.c.E.NOSYS));
@@ -156,7 +157,7 @@ fn doLock(ptr: [*]const u8, len: usize) i32 {
 }
 
 fn doUnlock(ptr: [*]const u8, len: usize) void {
-    if (comptime builtin.is_test) {
+    if (comptime build_options.test_seams) {
         if (unlock_hook_for_test) |f| {
             f(ptr, len);
             return;

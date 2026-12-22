@@ -76,7 +76,7 @@ pub fn qwen4DecodeLadderStride(raw: ?[]const u8) u32 {
 }
 
 pub fn mtpHeadKvQuantEnabled() bool {
-    if (comptime @import("builtin").is_test) if (Trunk.mtp_head_kv_quant_override) |v| return v;
+    if (comptime @import("build_options").test_seams) if (Trunk.mtp_head_kv_quant_override) |v| return v;
     return Trunk.mtpHeadKvQuantFlag().*;
 }
 
@@ -244,10 +244,10 @@ pub const Qwen4Trace = struct {
 pub const Standin = packed struct(u16) { gdn: bool = false, attn: bool = false, mlp: bool = false, gdn_recur: bool = false, gdn_proj: bool = false, attn_qsa: bool = false, attn_sdpa: bool = false, hc: bool = false, moe_shared: bool = false, moe_router: bool = false, moe_gateup: bool = false, moe_down: bool = false, _pad: u4 = 0 };
 
 pub var standin_cached: ?Standin = null;
-pub var qwen4_standin_override: if (@import("builtin").is_test) ?Standin else void = if (@import("builtin").is_test) null else {};
+pub var qwen4_standin_override: if (@import("build_options").test_seams) ?Standin else void = if (@import("build_options").test_seams) null else {};
 
 pub fn qwen4Standin() Standin {
-    if (comptime @import("builtin").is_test) if (qwen4_standin_override) |v| return v;
+    if (comptime @import("build_options").test_seams) if (qwen4_standin_override) |v| return v;
     if (standin_cached) |v| return v;
     var v = Standin{};
     if (std.c.getenv("QWEN4_STANDIN")) |raw| {

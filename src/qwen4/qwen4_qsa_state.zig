@@ -1955,7 +1955,7 @@ pub fn seedCapBuf(s: mlx.mlx_stream, src: mlx.mlx_array, axis: usize, reserve: u
     errdefer _ = mlx.mlx_array_free(seeded);
     const kept = try grown.write(&seeded, src, start[0..nd], stop[0..nd], s);
     // Not counted in `qsa_cap_buf_allocs`: that counter means "capBufAppend had to grow".
-    if (comptime @import("builtin").is_test) qsa_history_seeds += 1;
+    if (comptime @import("build_options").test_seams) qsa_history_seeds += 1;
     return kept;
 }
 
@@ -2025,7 +2025,7 @@ pub fn capBufAppend(s: mlx.mlx_stream, buf: *mlx_pages.InPlace, view: *mlx.mlx_a
     for (csh, 0..) |d, i| stop[i] = d;
 
     if (plan.new_cap != cap) {
-        if (comptime @import("builtin").is_test) qsa_cap_buf_allocs += 1;
+        if (comptime @import("build_options").test_seams) qsa_cap_buf_allocs += 1;
         try growCapBuf(s, buf, count.*, axis, chunk, plan.new_cap);
     }
     start[axis] = count.*;
@@ -2786,10 +2786,10 @@ pub fn qsaKeyAppendPlan(rows: usize, cap: usize, add: usize, hold: Hold, ratio: 
 }
 
 /// How many times a capacity buffer actually allocated.
-pub var qsa_cap_buf_allocs: if (@import("builtin").is_test) usize else void = if (@import("builtin").is_test) 0 else {};
+pub var qsa_cap_buf_allocs: if (@import("build_options").test_seams) usize else void = if (@import("build_options").test_seams) 0 else {};
 
 /// How many times a QSA history accelerator was re-seeded from its authority (`seedCapBuf`).
-pub var qsa_history_seeds: if (@import("builtin").is_test) usize else void = if (@import("builtin").is_test) 0 else {};
+pub var qsa_history_seeds: if (@import("build_options").test_seams) usize else void = if (@import("build_options").test_seams) 0 else {};
 
 /// Pooled blocks every entry's history buffer has room for: the fewest, and 0 where none holds one (a cold or restored
 /// history grows its first buffer at its first append). What the chunk bill prices the history's next growth from.
@@ -2832,7 +2832,7 @@ fn growCapBufAhead(s: mlx.mlx_stream, buf: *mlx_pages.InPlace, view: *mlx.mlx_ar
     // The view is a slice of the old buffer, which stays alive while it does.
     if (view.ctx != null) _ = mlx.mlx_array_free(view.*);
     view.* = .{ .ctx = null };
-    if (comptime @import("builtin").is_test) qsa_cap_buf_allocs += 1;
+    if (comptime @import("build_options").test_seams) qsa_cap_buf_allocs += 1;
     try growCapBuf(s, buf, count, axis, buf.array, plan.new_cap);
     try mlx.check(mlx.mlx_array_eval(buf.array));
     mlx.engine.trim();

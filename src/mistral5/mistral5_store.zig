@@ -95,7 +95,7 @@ pub const Source = struct {
             }
         }
         if (seen != map.object.count()) {
-            if (!@import("builtin").is_test) @import("../log.zig").err("[mistral5] MissingWeight: seen={d} != index={d}\n", .{ seen, map.object.count() });
+            if (!@import("build_options").test_seams) @import("../log.zig").err("[mistral5] MissingWeight: seen={d} != index={d}\n", .{ seen, map.object.count() });
             return error.MissingWeight;
         }
         return self;
@@ -108,7 +108,7 @@ pub const Source = struct {
 
     fn piece(self: *const Source, name: []const u8, shape: []const c_int, kind: schema.Kind) !Piece {
         const part = self.entries.get(name) orelse {
-            if (!@import("builtin").is_test) @import("../log.zig").err("[mistral5] MissingWeight in Source.piece: {s}\n", .{name});
+            if (!@import("build_options").test_seams) @import("../log.zig").err("[mistral5] MissingWeight in Source.piece: {s}\n", .{name});
             return error.MissingWeight;
         };
         if (!std.mem.eql(c_int, shape, part.entry.shape)) return error.InvalidWeightShape;
@@ -491,7 +491,7 @@ const BankPlan = struct {
 
     fn take(self: *BankPlan, key: []const u8, dt: st.WireDtype, shape: []const c_int) !Piece {
         const part = self.plan.src.entries.get(key) orelse {
-            if (!@import("builtin").is_test) @import("../log.zig").err("[mistral5] MissingWeight in BankPlan.take: {s}\n", .{key});
+            if (!@import("build_options").test_seams) @import("../log.zig").err("[mistral5] MissingWeight in BankPlan.take: {s}\n", .{key});
             return error.MissingWeight;
         };
         if (part.entry.wire_dtype != dt) return error.InvalidWeightDtype;
@@ -580,7 +580,7 @@ const Projection = struct {
         const codes = try b.take(try std.mem.concat(b.a, u8, &.{ s, ".codes" }), .u8, if (frame) &.{ shape[0], @intCast((cols + 3) / 4) } else &.{@intCast((n * cols + 3) / 4)});
         const idx_key = try std.mem.concat(b.a, u8, &.{ s, ".esc_idx" });
         const idx = b.plan.src.entries.get(idx_key) orelse {
-            if (!@import("builtin").is_test) @import("../log.zig").err("[mistral5] MissingWeight in Projection.expert: {s}\n", .{idx_key});
+            if (!@import("build_options").test_seams) @import("../log.zig").err("[mistral5] MissingWeight in Projection.expert: {s}\n", .{idx_key});
             return error.MissingWeight;
         };
         const count = idx.entry.nbytes / 4;

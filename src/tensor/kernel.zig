@@ -3,7 +3,7 @@
 //! with zero runtime Metal source compilation; an unregistered kernel is refused by name.
 
 const std = @import("std");
-const builtin = @import("builtin");
+const build_options = @import("build_options");
 const metal = @import("../metal.zig");
 const log = @import("../log.zig");
 const resolve_abi = @import("../metallib_resolve_abi.zig");
@@ -658,7 +658,7 @@ fn checkThreadGroup(name: []const u8, pipeline: metal.Pipeline, group: [3]c_int)
     if (group[0] <= 0 or group[1] <= 0 or group[2] <= 0) return error.TensorShape;
     const t01 = std.math.mul(usize, @intCast(group[0]), @intCast(group[1])) catch return error.ThreadGroupTooLarge;
     const threads = std.math.mul(usize, t01, @intCast(group[2])) catch return error.ThreadGroupTooLarge;
-    const granted = if (comptime builtin.is_test)
+    const granted = if (comptime build_options.test_seams)
         (if (std.mem.startsWith(u8, name, grant_cap_name)) @min(pipeline.max_threads, grant_cap) else pipeline.max_threads)
     else
         pipeline.max_threads;

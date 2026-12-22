@@ -2,13 +2,13 @@
 //! its cases by that text and feeds it to Python, and the serializer tests pin it; the served binary
 //! never compiles this file (the check below fails any build that does).
 const std = @import("std");
-const builtin = @import("builtin");
+const build_options = @import("build_options");
 const json_text = @import("text/json_text.zig");
 const template_engine = @import("template/template.zig");
 const Value = template_engine.Value;
 
 comptime {
-    if (!builtin.is_test) @compileError("chat_json_test.zig is compiled into test binaries only");
+    if (!build_options.test_seams) @compileError("chat_json_test.zig is compiled into test binaries only");
 }
 
 /// `v` as compact JSON, its keys in field order, a null optional left out, a type with `templateText()` as that text.

@@ -32,7 +32,7 @@
 //! Generation end is signaled by `finished` / `error_code` / `cancelled` plus wakeup.
 
 const std = @import("std");
-const builtin = @import("builtin");
+const build_options = @import("build_options");
 const arch_handle = @import("arch/handle.zig");
 const sched_policy = @import("sched_policy.zig");
 const mlx = @import("tensor.zig");
@@ -68,7 +68,7 @@ pub const queue_ops_mod = @import("scheduler/queue_ops.zig");
 const services_mod = state_mod.services_mod;
 pub const slot_exit = @import("scheduler/slot_exit.zig");
 pub const slot_mod = state_mod.slot_mod;
-pub const test_harness_mod = if (builtin.is_test) @import("scheduler/test_harness.zig") else @compileError("test_harness_mod is test-only");
+pub const test_harness_mod = if (build_options.test_seams) @import("scheduler/test_harness.zig") else @compileError("test_harness_mod is test-only");
 pub const token_sink = state_mod.token_sink;
 const vision_queue = @import("media_types.zig");
 const model_load = @import("model_load.zig");
@@ -617,7 +617,7 @@ const model_lifecycle_ops = model_lifecycle_mod;
 const queue_ops = queue_ops_mod;
 const inference_loop_ops = inference_loop_mod;
 const decode_tick_ops = decode_tick_mod;
-const test_harness_ops = if (builtin.is_test) test_harness_mod else struct {};
+const test_harness_ops = if (build_options.test_seams) test_harness_mod else struct {};
 
 pub fn finishTpFollower(follow_res: anyerror!void) void {
     const tp = @import("tp.zig");
@@ -969,9 +969,9 @@ pub fn batchVerdictImpl(self: *const Scheduler, slot: *const Slot) sched_policy.
     _ = self;
     return decode_tick_ops.batchVerdict(slot);
 }
-pub const initForTest = if (builtin.is_test) test_harness_ops.initForTest else @compileError("Scheduler.initForTest is test-only");
+pub const initForTest = if (build_options.test_seams) test_harness_ops.initForTest else @compileError("Scheduler.initForTest is test-only");
 
-pub const testSlotModel = if (builtin.is_test) test_harness_mod.testSlotModel else @compileError("testSlotModel is test-only");
+pub const testSlotModel = if (build_options.test_seams) test_harness_mod.testSlotModel else @compileError("testSlotModel is test-only");
 
 const ThreadCtx = inference_loop_ops.ThreadCtx;
 
@@ -1198,14 +1198,14 @@ const batchEntryStops = decode_tick_mod.batchEntryStops;
 const serialFallback = decode_tick_ops.serialFallback;
 const runBatchedDecodeTickInner = decode_tick_ops.runBatchedDecodeTickInner;
 
-pub const queue_test_prompt = if (builtin.is_test) &test_harness_mod.queue_test_prompt else @compileError("queue_test_prompt is test-only");
-pub const expectError = if (builtin.is_test) test_harness_mod.expectError else @compileError("expectError is test-only");
-pub const expectOutcomes = if (builtin.is_test) test_harness_mod.expectOutcomes else @compileError("expectOutcomes is test-only");
-pub const submitTestScheduler = if (builtin.is_test) test_harness_ops.submitTestScheduler else @compileError("submitTestScheduler is test-only");
+pub const queue_test_prompt = if (build_options.test_seams) &test_harness_mod.queue_test_prompt else @compileError("queue_test_prompt is test-only");
+pub const expectError = if (build_options.test_seams) test_harness_mod.expectError else @compileError("expectError is test-only");
+pub const expectOutcomes = if (build_options.test_seams) test_harness_mod.expectOutcomes else @compileError("expectOutcomes is test-only");
+pub const submitTestScheduler = if (build_options.test_seams) test_harness_ops.submitTestScheduler else @compileError("submitTestScheduler is test-only");
 
 const self_mod = @This();
 
-pub const test_hooks = if (builtin.is_test) struct {
+pub const test_hooks = if (build_options.test_seams) struct {
     pub const TO_PREFILL_MAX = self_mod.TO_PREFILL_MAX;
     pub const FillWaitCtx = self_mod.FillWaitCtx;
     pub const admitForPrefillLocked = self_mod.admitForPrefillLocked;

@@ -3,7 +3,7 @@
 //! pipeline the warm did not. An arch names its scope (`coolerPipelineScope`: the pack and what selects its kernels).
 //! Every case is one `[pipelines]` line.
 const std = @import("std");
-const builtin = @import("builtin");
+const build_options = @import("build_options");
 const shared_cell = @import("../shared_cell.zig");
 const mlx = @import("../tensor.zig");
 const log = @import("../log.zig");
@@ -149,7 +149,7 @@ pub fn engineDigestFor(arch_name: ?[]const u8) []const u8 {
 /// Independent of Mach-O `LC_UUID` so non-engine or other-arch rebuilds preserve `.same` hits.
 pub fn buildKeyForArch(io: std.Io, arch_name: ?[]const u8) ![16]u8 {
     const digest = engineDigestFor(arch_name);
-    if (!@import("builtin").is_test) {
+    if (!build_options.test_seams) {
         build_key_mu.lockUncancelable(io);
         defer build_key_mu.unlock(io);
         for (cached_build_keys) |slot| {
@@ -161,7 +161,7 @@ pub fn buildKeyForArch(io: std.Io, arch_name: ?[]const u8) ![16]u8 {
     var path_buf: [std.fs.max_path_bytes]u8 = undefined;
     try manifest.addBuild(&d, io, digest, device.archName(&arch_buf), try mlx.engine.metallibPath(&path_buf));
     const key = d.hex();
-    if (!@import("builtin").is_test) {
+    if (!build_options.test_seams) {
         build_key_mu.lockUncancelable(io);
         defer build_key_mu.unlock(io);
         for (cached_build_keys) |slot| {
@@ -184,7 +184,7 @@ pub fn buildKey(_: std.mem.Allocator, io: std.Io) ![16]u8 {
 /// Build digest for `MTLBinaryArchive` (`metallib` SHA-256 + GPU arch + OS build, NO host `LC_UUID`),
 /// so rebuilding `sushi` with an unchanged `sushi.metallib` hits the precompiled binary archive at 100%.
 pub fn archiveBuildKey(io: std.Io) ![16]u8 {
-    if (!@import("builtin").is_test) {
+    if (!build_options.test_seams) {
         build_key_mu.lockUncancelable(io);
         defer build_key_mu.unlock(io);
         if (cached_archive_key) |k| return k;
@@ -194,7 +194,7 @@ pub fn archiveBuildKey(io: std.Io) ![16]u8 {
     var path_buf: [std.fs.max_path_bytes]u8 = undefined;
     try manifest.addArchiveBuild(&d, io, device.archName(&arch_buf), try mlx.engine.metallibPath(&path_buf));
     const key = d.hex();
-    if (!@import("builtin").is_test) {
+    if (!build_options.test_seams) {
         build_key_mu.lockUncancelable(io);
         defer build_key_mu.unlock(io);
         cached_archive_key = key;
@@ -847,16 +847,16 @@ pub const LoadPipelines = struct {
     }
 
     /// True when a warm load may read a verified cached plan envelope (trusted `.same` manifest hit, `SUSHI_VERIFY_PLAN`
-    /// not set, and outside `builtin.is_test` unless explicitly opted in).
+    /// not set, and outside `build_options.test_seams` unless explicitly opted in).
     pub fn planEnvelopeReadAllowed(self: *const LoadPipelines) bool {
-        if (comptime builtin.is_test) if (!plan_envelope_for_test) return false;
+        if (comptime build_options.test_seams) if (!plan_envelope_for_test) return false;
         if (verifyPlanEnabled()) return false;
         const act = self.active orelse return false;
         return act.root != null and act.trusted_warm;
     }
 
     fn planEnvelopeWriteAllowed(self: *const LoadPipelines) bool {
-        if (comptime builtin.is_test) if (!plan_envelope_for_test) return false;
+        if (comptime build_options.test_seams) if (!plan_envelope_for_test) return false;
         const act = self.active orelse return false;
         return act.root != null;
     }
@@ -1018,7 +1018,7 @@ fn reopenRoot(io: std.Io) ?OpenedRoot {
     return .{ .dir = dir, .owned = shared().root_hook == null };
 }
 
-/// TEST-ONLY: in `builtin.is_test` builds, cached plan envelopes stay disabled by default so dry-probe and
+/// TEST-ONLY: in `build_options.test_seams` builds, cached plan envelopes stay disabled by default so dry-probe and
 /// fault-injection tests never silently skip probes. Tests exercising envelope caching opt in explicitly.
 pub var plan_envelope_for_test: bool = false;
 
@@ -1027,7 +1027,7 @@ pub var verify_plan_for_test: bool = false;
 
 /// True when `SUSHI_VERIFY_PLAN=1` is set (forces full dry probes, never reading cached envelopes).
 pub fn verifyPlanEnabled() bool {
-    if (comptime builtin.is_test) if (verify_plan_for_test) return true;
+    if (comptime build_options.test_seams) if (verify_plan_for_test) return true;
     return io_util.diagEnvOn("SUSHI_VERIFY_PLAN");
 }
 
@@ -1054,7 +1054,7 @@ pub fn loadHostPlan(a: std.mem.Allocator, arch: []const u8, key: ?[32]u8) ?manif
     const act = st.active orelse return null;
     if (!act.missing_manifest) return loadPlanEnvelope(a, arch, ek);
     if (act.plan_identity == null) return null;
-    if (verifyPlanEnabled() or (builtin.is_test and !plan_envelope_for_test)) return null;
+    if (verifyPlanEnabled() or (build_options.test_seams and !plan_envelope_for_test)) return null;
     // planBuild atomically publishes the envelope before warm forwards publish the
     // manifest. A retry can recover it by full host digest without trusting any PSOs.
     if (st.readEnvelope(a, arch, ek, act.key)) |hit| return hit;
@@ -1062,7 +1062,7 @@ pub fn loadHostPlan(a: std.mem.Allocator, arch: []const u8, key: ?[32]u8) ?manif
 }
 
 /// True when a warm load may read a verified cached plan envelope (trusted `.same` manifest hit, `SUSHI_VERIFY_PLAN`
-/// not set, and outside `builtin.is_test` unless explicitly opted in).
+/// not set, and outside `build_options.test_seams` unless explicitly opted in).
 pub fn planEnvelopeReadAllowed() bool {
     return shared().state.planEnvelopeReadAllowed();
 }

@@ -664,7 +664,7 @@ const max_batch = 16;
 extern "c" fn sysctlbyname(name: [*:0]const u8, oldp: ?*anyopaque, oldlenp: *usize, newp: ?*anyopaque, newlen: usize) c_int;
 
 fn batchBudgetBytes() usize {
-    if (@import("builtin").os.tag == .macos and !@import("builtin").is_test) {
+    if (@import("builtin").os.tag == .macos and !@import("build_options").test_seams) {
         var mem: u64 = 0;
         var len: usize = @sizeOf(u64);
         if (sysctlbyname("hw.memsize", &mem, &len, null, 0) == 0 and len == @sizeOf(u64)) {
@@ -722,7 +722,7 @@ const PhaseProfile = struct {
 
     fn init(io: Io) PhaseProfile {
         return .{
-            .enabled = !@import("builtin").is_test and search.envEnabled("SUSHI_M5_PROFILE"),
+            .enabled = !@import("build_options").test_seams and search.envEnabled("SUSHI_M5_PROFILE"),
             .io = io,
         };
     }
@@ -1791,7 +1791,7 @@ var test_recipe_override: ?QuantRecipe = null;
 
 fn resolveRecipe() QuantRecipe {
     if (test_recipe_override) |r| return r;
-    const is_test = @import("builtin").is_test;
+    const is_test = @import("build_options").test_seams;
     const prec: gpu_factor.Precision = if (!is_test and search.envEnabled("SUSHI_M5_F64_FACTOR")) .f64 else .f32;
     const full_pin = !is_test and search.envEnabled("SUSHI_M5_FULL_PIN");
     const pin_pass: u32 = if (full_pin) encode.full_pin_pass else encode.default_pin_pass;
@@ -1985,7 +1985,7 @@ pub fn packRange(gpa: Alloc, io: Io, source: Io.Dir, cap: Io.Dir, out: Io.Dir, w
     const l = c.expert_latent_dim;
     const h = c.expert_hidden_dim;
     const flash = l == 1536 and h == 7168;
-    if (!flash and !((l == 768 and h == 4096) or (@import("builtin").is_test and l == 128 and h == 256))) return error.InvalidGeometry;
+    if (!flash and !((l == 768 and h == 4096) or (@import("build_options").test_seams and l == 128 and h == 256))) return error.InvalidGeometry;
     const info = try base.jsonFile(Capture, a, io, cap, "fisher-experts.json");
     if (info.num_layers == 0 or info.num_layers > 256 or info.layers.map.count() != info.num_layers or
         info.num_experts != c.num_experts or info.num_experts == 0 or info.num_experts > 512 or
@@ -2056,7 +2056,7 @@ pub fn packRange(gpa: Alloc, io: Io, source: Io.Dir, cap: Io.Dir, out: Io.Dir, w
     defer gpu_pool.deinit();
     const t_alloc = Io.Timestamp.now(io, .awake);
     try allocate(bg_pool, a, &src, c, layers, info, cfg, dense_bytes);
-    if (!@import("builtin").is_test and search.envEnabled("SUSHI_M5_PROFILE")) {
+    if (!@import("build_options").test_seams and search.envEnabled("SUSHI_M5_PROFILE")) {
         const alloc_s = @import("../pipeline/stq_driver.zig").secondsBetween(t_alloc, Io.Timestamp.now(io, .awake));
         std.debug.print("[mistral5-stq-prof] allocate={d:.2}s base_shards={d} dense_bytes={d}\n", .{ alloc_s, base_shards, dense_bytes });
     }
@@ -2092,7 +2092,7 @@ pub fn packRange(gpa: Alloc, io: Io, source: Io.Dir, cap: Io.Dir, out: Io.Dir, w
         }
         const fresh: ?Metrics = if (fresh_res) |fr| fr.metrics else null;
         var m = fresh orelse prior.get(layer.prefix) orelse {
-            if (!@import("builtin").is_test) std.debug.print("[mistral5-stq] layer {d}/{d} {s} reused | metrics unavailable\n", .{ i + 1, layers.len, layer.prefix });
+            if (!@import("build_options").test_seams) std.debug.print("[mistral5-stq] layer {d}/{d} {s} reused | metrics unavailable\n", .{ i + 1, layers.len, layer.prefix });
             continue;
         };
         running.include(&m);
@@ -2100,7 +2100,7 @@ pub fn packRange(gpa: Alloc, io: Io, source: Io.Dir, cap: Io.Dir, out: Io.Dir, w
             try m.append(a, io, out);
             try prior.put(a, layer.prefix, m);
         }
-        if (!@import("builtin").is_test) {
+        if (!@import("build_options").test_seams) {
             const seconds = @import("../pipeline/stq_driver.zig").secondsBetween(started, Io.Timestamp.now(io, .awake));
             std.debug.print("[mistral5-stq] layer {d}/{d} {s} {s} in {d:.1}s | bpw={d:.2} (n1={d:.2} n2={d:.2}) | " ++
                 "w1_hmse={d:.4} w2_hmse={d:.4} sqrelu={d:.4} (max_w1={d:.4}@e{d} max_w2={d:.4}@e{d}) | cum_sqrelu={d:.4} cum_bpw={d:.2}\n", .{

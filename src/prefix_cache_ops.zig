@@ -173,7 +173,7 @@ pub fn deleteNamespacesImpl(allocator: std.mem.Allocator, io: std.Io, base_abs: 
             continue;
         }
         const bytes = scanNamespace(allocator, io, base_abs, id).bytes;
-        if (comptime @import("builtin").is_test) if (delete_gate_hook_for_test) |hook| hook(io);
+        if (comptime @import("build_options").test_seams) if (delete_gate_hook_for_test) |hook| hook(io);
         base.deleteTree(io, dent.name) catch |err| {
             log.warn("[prefix-cache-admin] could not delete {s}: {s}\n", .{ path, @errorName(err) });
             continue;

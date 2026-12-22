@@ -1547,7 +1547,7 @@ fn splitSlotsImpl(
     if (qsa_attn_engaged_bits.take(8)) {
         log.info("[qsa-attn] engaged (slots={d} S={d} gqa={d} bk={d} nsplit={d})\n", .{ n, ql, geometry.gqa, key.bk, key.nsplit });
     }
-    if (@import("builtin").is_test) qsa_batched_slots_dispatches += 1;
+    if (@import("build_options").test_seams) qsa_batched_slots_dispatches += 1;
     return out;
 }
 

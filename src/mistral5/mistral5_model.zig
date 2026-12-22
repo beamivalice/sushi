@@ -1045,7 +1045,7 @@ pub const Model = struct {
             }
             try warmMoeAndGdpPipelines(s, &c, &bound, has_g17, kv_off != null);
             if (kv_off) |rt| try rt.warmKernels(s);
-        } else if (@import("builtin").is_test and fail_warmup_for_test) {
+        } else if (@import("build_options").test_seams and fail_warmup_for_test) {
             return error.TestWarmupFailed;
         }
         // The shallow copy shares the caller's map until handoff. No fallible work may follow.

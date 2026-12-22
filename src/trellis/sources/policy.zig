@@ -650,8 +650,8 @@ pub fn trellisEnvSlice(comptime suffix: []const u8) ?[]const u8 {
 
 /// Optional test overrides for `SUSHI_TRELLIS_SMAT_MIN_ROWS` and `SUSHI_TRELLIS_SHARED_SMAT_MIN_ROWS`
 /// (legacy `SUSHI_EXL3_*`).
-pub var smat_min_rows_override: if (@import("builtin").is_test) ?c_int else void = if (@import("builtin").is_test) null else {};
-pub var shared_smat_min_rows_override: if (@import("builtin").is_test) ?c_int else void = if (@import("builtin").is_test) null else {};
+pub var smat_min_rows_override: if (@import("build_options").test_seams) ?c_int else void = if (@import("build_options").test_seams) null else {};
+pub var shared_smat_min_rows_override: if (@import("build_options").test_seams) ?c_int else void = if (@import("build_options").test_seams) null else {};
 var smat_min_rows_cached = std.atomic.Value(i32).init(-1);
 var shared_smat_min_rows_cached = std.atomic.Value(i32).init(-1);
 
@@ -675,14 +675,14 @@ fn envMinRows(cache: *std.atomic.Value(i32), comptime suffix: []const u8, defaul
 /// Minimum row count where non-NAX dense `project_rows` switches from scalar SIMD to `ROWS_SMAT`
 /// (`SUSHI_TRELLIS_SMAT_MIN_ROWS`, legacy `SUSHI_EXL3_SMAT_MIN_ROWS`, default `PROJECT_ROWS_MAX + 1 = 9`, clamped to `1..ROWS_SMAT_MAX + 1`).
 pub fn smatMinRows() c_int {
-    if (comptime @import("builtin").is_test) if (smat_min_rows_override) |v| return clampMinRows(v, PROJECT_ROWS_MAX + 1);
+    if (comptime @import("build_options").test_seams) if (smat_min_rows_override) |v| return clampMinRows(v, PROJECT_ROWS_MAX + 1);
     return envMinRows(&smat_min_rows_cached, "SMAT_MIN_ROWS", PROJECT_ROWS_MAX + 1);
 }
 
 /// Minimum row count where non-NAX ungated shared experts switch from scalar SIMD to `ROWS_SMAT`
 /// (`SUSHI_TRELLIS_SHARED_SMAT_MIN_ROWS`, legacy `SUSHI_EXL3_SHARED_SMAT_MIN_ROWS`, default `PROJECT_ROWS_MAX + 1 = 9`, clamped to `1..ROWS_SMAT_MAX + 1`).
 pub fn sharedSmatMinRows() c_int {
-    if (comptime @import("builtin").is_test) if (shared_smat_min_rows_override) |v| return clampMinRows(v, PROJECT_ROWS_MAX + 1);
+    if (comptime @import("build_options").test_seams) if (shared_smat_min_rows_override) |v| return clampMinRows(v, PROJECT_ROWS_MAX + 1);
     return envMinRows(&shared_smat_min_rows_cached, "SHARED_SMAT_MIN_ROWS", PROJECT_ROWS_MAX + 1);
 }
 

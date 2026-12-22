@@ -97,7 +97,7 @@ pub const DECODED_SCRATCH_BYTES: u64 = 2 * DECODED_MAX_WEIGHTS * 2;
 /// bill holds `DECODED_SCRATCH_BYTES`.
 /// Whether a decoded weight can serve on this machine at all: the route is on and the GPU runs MLX's NAX GEMM.
 pub fn decodedCanServe() bool {
-    if (@import("builtin").is_test) if (can_serve_for_test) |v| return v;
+    if (@import("build_options").test_seams) if (can_serve_for_test) |v| return v;
     return enabled and kernels.gemmNaxOn();
 }
 /// Test seam: whether this machine's GPU serves the decoded weight, in place of asking it.

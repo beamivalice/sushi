@@ -1,5 +1,6 @@
 const std = @import("std");
 const builtin = @import("builtin");
+const build_options = @import("build_options");
 const convert = @import("convert.zig");
 const metal_ctx = @import("../core/metal_ctx.zig");
 const codecs_call = @import("../codecs/call.zig");
@@ -224,8 +225,8 @@ pub const RowsHessians = struct {
         if (x.byte_offset > bytes.len or x.rows > (bytes.len - x.byte_offset) / x.dtype.itemsize() / @max(1, x.cols)) return error.HessianBadShape;
         const ctx = try metal_ctx.default();
         const gram = GramPolicy.read();
-        const allow_bf16 = !builtin.is_test and allowTf32();
-        const max_rows: usize = if (!builtin.is_test) blk: {
+        const allow_bf16 = !build_options.test_seams and allowTf32();
+        const max_rows: usize = if (!build_options.test_seams) blk: {
             const raw = std.c.getenv("SUSHI_ENCODER_HESSIAN_MAX_ROWS") orelse break :blk 0;
             break :blk std.fmt.parseInt(usize, std.mem.span(raw), 10) catch 0;
         } else 0;

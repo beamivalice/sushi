@@ -16,7 +16,7 @@
 //! MLX-free and arch-free; zero heap allocation after `create`.
 
 const std = @import("std");
-const builtin = @import("builtin");
+const build_options = @import("build_options");
 pub const types = @import("types.zig");
 pub const pool = @import("pool.zig");
 pub const store = @import("store.zig");
@@ -105,7 +105,7 @@ pub const Manager = struct {
     slots: []SlotState,
     // Under mu, invalidates background plans located before a rollback of this slot and layer.
     layer_trunc_epoch: []u64,
-    test_before_bg_dispatch: if (builtin.is_test) ?*const fn (*Manager) Error!void else void = if (builtin.is_test) null else {},
+    test_before_bg_dispatch: if (build_options.test_seams) ?*const fn (*Manager) Error!void else void = if (build_options.test_seams) null else {},
     mu: std.Io.Mutex = .init,
     flush_cv: std.Io.Condition = .init,
     flush_inflight: u32 = 0,
@@ -673,7 +673,7 @@ pub const Manager = struct {
                 .plan = plan_buf[0..n_located],
                 .runs = run_buf[0..n_runs],
             };
-            if (builtin.is_test) {
+            if (build_options.test_seams) {
                 if (self.test_before_bg_dispatch) |hook| try hook(self);
             }
             self.engine.runBgParts(n_runs, &bg_ctx, BgParallelCtx.runPart);

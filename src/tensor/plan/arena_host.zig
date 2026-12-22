@@ -12,7 +12,7 @@
 //! - `beginNarrow()` runs on this load's dedicated per-model narrow arena (`beginNarrowOn`), releasing any held tail
 //!   alias lease first when not suspended, and returns an RAII `NarrowGuard` that aborts on early exit.
 const std = @import("std");
-const builtin = @import("builtin");
+const build_options = @import("build_options");
 const log = @import("../../log.zig");
 const core = @import("../core.zig");
 const pool_class = @import("../pool_class.zig");
@@ -39,7 +39,7 @@ pub fn aliasEngineForServing(engine: ?*expert_stream.Engine) ?*expert_stream.Eng
 pub fn aliasEngineForServingWith(comptime AliasEngine: type, engine: ?*AliasEngine, extra_force: bool) ?*AliasEngine {
     const eng = engine orelse return null;
     if (!eng.plan.resident) return eng;
-    if (comptime builtin.is_test) if (force_alias_for_test or extra_force) return eng;
+    if (comptime build_options.test_seams) if (force_alias_for_test or extra_force) return eng;
     return null;
 }
 

@@ -783,7 +783,7 @@ pub fn decodeImageChecked(
 /// `arch/media.zig` image-decode seam; logs the underlying error cause instead of swallowing it silently.
 pub fn decodeImage(allocator: std.mem.Allocator, rgb: []const u8, src_h: u32, src_w: u32, vp: chat.VisionPreproc) ?chat.ImageData {
     return decodeImageChecked(allocator, rgb, src_h, src_w, vp) catch |err| {
-        if (!@import("builtin").is_test) log.err("step5: image decode failed ({d}x{d}): {t}\n", .{ src_w, src_h, err });
+        if (!@import("build_options").test_seams) log.err("step5: image decode failed ({d}x{d}): {t}\n", .{ src_w, src_h, err });
         return null;
     };
 }

@@ -8,7 +8,7 @@
 //! `dsv41_snapshot`, `dsv41_projection`, `dsv41_stream`, `dsv41_macro`, `dsv41_packed_prefill`,
 //! `dsv41_warm`).
 const std = @import("std");
-const builtin = @import("builtin");
+const build_options = @import("build_options");
 const shared_cell = @import("../shared_cell.zig");
 const unit_call = @import("../unit_call.zig");
 const mlx = @import("../tensor.zig");
@@ -108,10 +108,10 @@ pub const dry_skip_greedy_choose_tls = shared_cell.SharedThreadLocalOwned(.dsv41
 
 // ── Test-only flags (zero-sized in production `-Dunits=true` builds) ──
 
-pub var force_tp_microbatch_for_test: if (builtin.is_test) bool else void = if (builtin.is_test) false else {};
-pub var tp_microbatch_min_rows_for_test: if (builtin.is_test) ?usize else void = if (builtin.is_test) null else {};
-pub var tp_sp_sim_for_test: if (builtin.is_test) ?usize else void = if (builtin.is_test) null else {};
-pub var markov_head_gathers_for_test: if (builtin.is_test) usize else void = if (builtin.is_test) 0 else {};
+pub var force_tp_microbatch_for_test: if (build_options.test_seams) bool else void = if (build_options.test_seams) false else {};
+pub var tp_microbatch_min_rows_for_test: if (build_options.test_seams) ?usize else void = if (build_options.test_seams) null else {};
+pub var tp_sp_sim_for_test: if (build_options.test_seams) ?usize else void = if (build_options.test_seams) null else {};
+pub var markov_head_gathers_for_test: if (build_options.test_seams) usize else void = if (build_options.test_seams) 0 else {};
 
 // ── Kernel / weight leaf structs ──
 
@@ -1447,7 +1447,7 @@ pub const PipeCtx = struct {
     s: S,
     pipe: *Inflight,
     pipe_depth: usize,
-    drain_fault: if (builtin.is_test) *?anyerror else void,
+    drain_fault: if (build_options.test_seams) *?anyerror else void,
 };
 
 pub const SpecGate = struct {
@@ -1909,14 +1909,14 @@ pub fn tpSpIndexerEnabled() bool {
 }
 
 pub fn spIndexRows() ?SpRows {
-    if (comptime builtin.is_test) if (tp_sp_sim_for_test) |n| return .{ .rank = 0, .size = n, .sim = true };
+    if (comptime build_options.test_seams) if (tp_sp_sim_for_test) |n| return .{ .rank = 0, .size = n, .sim = true };
     if (!tp.on() or !tpSpIndexerEnabled()) return null;
     const size = tp.effSize();
     return if (size > 1) .{ .rank = tp.shared().rank, .size = size } else null;
 }
 
 pub fn engramShard() ?EngramShard {
-    if (comptime builtin.is_test) if (tp_sp_sim_for_test) |n| return .{ .rank = 0, .size = n, .sim = true };
+    if (comptime build_options.test_seams) if (tp_sp_sim_for_test) |n| return .{ .rank = 0, .size = n, .sim = true };
     if (!tp.on()) return null;
     const size = tp.effSize();
     return if (size > 1) .{ .rank = tp.shared().rank, .size = size } else null;
@@ -1983,7 +1983,7 @@ pub const Model = struct {
     dec_state: ?State = null,
     bound: ?*Request = null,
     lessee: ?*const Request = null,
-    drain_fault: if (builtin.is_test) ?anyerror else void = if (builtin.is_test) null else {},
+    drain_fault: if (build_options.test_seams) ?anyerror else void = if (build_options.test_seams) null else {},
     trace: ?*Trace = null,
     tap: ?Tap = null,
     fused: bool = true,
@@ -2060,7 +2060,7 @@ pub const Model = struct {
     prefill_int8: bool = false,
     loop: ?*Loop = null,
     loop_pass: usize = 0,
-    visits_built: if (builtin.is_test) ?*std.ArrayList(usize) else void = if (builtin.is_test) null else {},
+    visits_built: if (build_options.test_seams) ?*std.ArrayList(usize) else void = if (build_options.test_seams) null else {},
 
     pub fn hasVerifySlack(self: *const Model) bool {
         return self.dspark != null or self.lookup_spec;
@@ -2250,7 +2250,7 @@ pub const Model = struct {
             .s = self.s,
             .pipe = &self.pipe,
             .pipe_depth = self.pipe_depth,
-            .drain_fault = if (builtin.is_test) &self.drain_fault else {},
+            .drain_fault = if (build_options.test_seams) &self.drain_fault else {},
         };
     }
 

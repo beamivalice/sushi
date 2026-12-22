@@ -860,7 +860,7 @@ pub const Runtime = struct {
             try self.transitionFromDirectLut(api.stream());
         }
         self.manager.beginRequest(req_slot, req_gen, base) catch |e| {
-            if (!@import("builtin").is_test) {
+            if (!@import("build_options").test_seams) {
                 @import("../log.zig").err("[kv-offload] beginRequest(slot={d}, gen={d}, dir={s}) failed: {s}\n", .{
                     req_slot, req_gen, self.manager.opts.dir orelse "<none>", @errorName(e),
                 });
@@ -1837,7 +1837,7 @@ pub const Runtime = struct {
         self.la_slot_seq[la_idx] = seq;
         try self.q.enqueue(&self.poisoned, job);
         errdefer Engine.abortCallback(self, seq);
-        if (@import("builtin").is_test and self.fail_lookahead_signal) return error.InjectedSignalFailure;
+        if (@import("build_options").test_seams and self.fail_lookahead_signal) return error.InjectedSignalFailure;
         try api.encodeExternalSignal(self.ev_gpu_step, seq);
         return seq;
     }
