@@ -3,7 +3,7 @@
 //! (`FinishDecision`) without importing `scheduler.zig`, `server.zig`, `slot_outcome.zig`, or `control_plane.zig`.
 
 const std = @import("std");
-const builtin = @import("builtin");
+const build_options = @import("build_options");
 const degenerate = @import("../degenerate.zig");
 const decode_constraints = @import("../text/decode_constraints.zig");
 const generate_mod = @import("../generate.zig");
@@ -200,7 +200,7 @@ pub fn plannerOutputClock(target: *Target, gen: *Generator) void {
 
 /// Test-only cap override: turns `"length"` into `"stop"` and stamps `eos_token_ids[0]` as `stop_token`.
 pub fn resolveCapReason(end_turn_at_cap_for_test: bool, eos_token_ids: []const u32, gen: ?*Generator, cap_reason: []const u8) []const u8 {
-    if (comptime !builtin.is_test) return cap_reason;
+    if (comptime !build_options.test_seams) return cap_reason;
     if (!end_turn_at_cap_for_test or !std.mem.eql(u8, cap_reason, "length") or eos_token_ids.len == 0) return cap_reason;
     if (gen) |g| _ = g.rowStop(eos_token_ids[0]);
     return "stop";

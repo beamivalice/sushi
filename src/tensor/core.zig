@@ -13,7 +13,7 @@
 //! One thread drives the engine, the inference thread, as it does MLX.
 
 const std = @import("std");
-const builtin = @import("builtin");
+const build_options = @import("build_options");
 const metal = @import("../metal.zig");
 const mlx = @import("../tensor.zig");
 const wired_pin = @import("../wired_pin.zig");
@@ -1413,7 +1413,7 @@ pub fn isSuspended() bool {
 
 /// TEST-ONLY: resets leaked suspension state so a failing test does not poison subsequent tests.
 pub fn resetSuspendedForTest() void {
-    if (comptime !builtin.is_test) return;
+    if (comptime !build_options.test_seams) return;
     if (!arena_mgr.isSuspended()) return;
     arena_mgr.resetSuspendedForTest();
     plan.current().* = .{};
@@ -1827,7 +1827,7 @@ pub fn pass() Error!metal.Pass {
     const dry = dryOn();
     const prof = kernelProfOn();
     const rec = recordingOn();
-    const dbl = (if (comptime builtin.is_test) kernel_double_hook != null else false) or profiler.double_env != null;
+    const dbl = (if (comptime build_options.test_seams) kernel_double_hook != null else false) or profiler.double_env != null;
     s.sched.pass_flags = .{
         .dry_on = dry,
         .kernel_prof_on = prof,
@@ -1899,7 +1899,7 @@ pub fn dispatch(p: metal.Pass, grid: metal.Size, group: metal.Size) void {
     p.dispatch(grid, group);
     if (flags.doubling_on) {
         @branchHint(.unlikely);
-        const hook = if (comptime builtin.is_test) kernel_double_hook else null;
+        const hook = if (comptime build_options.test_seams) kernel_double_hook else null;
         if (profiler.kernelDoubled(hook, &s.stats)) {
             s.sched.doubledLevel();
             p.dispatch(grid, group);
@@ -1920,7 +1920,7 @@ pub fn dispatchGroups(p: metal.Pass, grid: metal.Size, group: metal.Size) void {
     p.dispatchGroups(grid, group);
     if (flags.doubling_on) {
         @branchHint(.unlikely);
-        const hook = if (comptime builtin.is_test) kernel_double_hook else null;
+        const hook = if (comptime build_options.test_seams) kernel_double_hook else null;
         if (profiler.kernelDoubled(hook, &s.stats)) {
             s.sched.doubledLevel();
             p.dispatchGroups(grid, group);
@@ -1938,7 +1938,7 @@ pub fn madePipeline(name: []const u8, t0: u64, pipeline: metal.Pipeline) void {
     const log = @import("../log.zig");
     if (!sealed) return log.debug("[engine] compiled {s}\n", .{name});
     pipelines_late += 1;
-    if (comptime builtin.is_test) noteLate(name);
+    if (comptime build_options.test_seams) noteLate(name);
     log.warn("[engine] compiled inside a request ({d} ms, {s}): {s}\n", .{ ns / std.time.ns_per_ms, late_where, name });
 }
 
@@ -2154,7 +2154,7 @@ pub fn hostBytes(t: *const Tensor) Error![]u8 {
 }
 
 /// Test-only hooks for `src/tensor/core_test.zig`; empty in non-test builds so private engine state stays hidden.
-pub const test_hooks = if (builtin.is_test) struct {
+pub const test_hooks = if (build_options.test_seams) struct {
     pub fn externalEventAbort() ?ExternalEventAbort {
         return ext_event_abort;
     }

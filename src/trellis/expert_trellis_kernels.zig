@@ -689,7 +689,7 @@ pub fn int8MoeActive() bool {
 
 /// Records a successful INT8 NAX GEMM dispatch for funnel telemetry and NAX health latching.
 pub fn noteNaxI8Dispatch(n: u32) void {
-    if (@import("builtin").is_test) sorted_i8_nax_calls += 1;
+    if (@import("build_options").test_seams) sorted_i8_nax_calls += 1;
     logFunnel(activeDecode().effectiveForRate(.{ .n = n }), funnelReads(n), n, .nax, .int8);
     gemm_nax_worked = true;
 }
@@ -780,7 +780,7 @@ pub fn takeGemmNaxForTest(dec: exl3.Decode, order: TileOrder) TakenGemmNax {
 fn getGemmNaxKernelFor(dec: exl3.Decode, order: TileOrder, s: mlx.mlx_stream) !mlx.mlx_fast_metal_kernel {
     const ref = nax_reference_override and order == .pack;
     const slots = if (ref) &gemm_nax_ref_kernel else if (order == .tile_major) &gemm_nax_tm_kernel else &gemm_nax_kernel;
-    const unfolded = @import("builtin").is_test and kernel_src.foldScale(dec.codebook) != 1 and unfolded_for_test;
+    const unfolded = @import("build_options").test_seams and kernel_src.foldScale(dec.codebook) != 1 and unfolded_for_test;
     const slot = &slots[kernel_src.slotRow(dec, unfolded)][dec.window.index()];
     if (slot.*) |k| return k;
     if (host_side.dry()) return error.TrellisKernelProofDry;
@@ -1294,8 +1294,8 @@ pub fn residentGemmSortedFor(
         if (mlx.mlx_array_dtype(x) != .float16 or win > GEMM_WINDOW_MAX_ROWS) return error.BadTrellisShape;
         break :blk null;
     };
-    const allow_bn128 = !@import("builtin").is_test or bn128.moe_i8_bn128_force != false;
-    const allow_bm32 = !@import("builtin").is_test or bm32.force != false;
+    const allow_bn128 = !@import("build_options").test_seams or bn128.moe_i8_bn128_force != false;
+    const allow_bm32 = !@import("build_options").test_seams or bm32.force != false;
     const pm = order == .tile_major;
     const want_bm16 = xs != null and allow_bn128 and (tab.sparse_verify or tab.moe_i8_schedule == .bm16_bn128);
     if (xs) |scales| {
@@ -1348,7 +1348,7 @@ pub fn residentGemmSortedFor(
         const inputs = [_]mlx.mlx_array{ x, scales, trellis, eids, tab.starts, tab.nlives };
         const out = try applyGemmInputs(s, k, cfg, &inputs, into);
         if (sparse) {
-            if (@import("builtin").is_test) {
+            if (@import("build_options").test_seams) {
                 bn128.calls += 1;
                 if (order == .pack and into != null) pack_i8_into_windows += @intCast(tab.nwin);
             }
@@ -1436,8 +1436,8 @@ fn gemmSortedI8Into(
     const dec = activeDecode().effectiveForRate(rate);
     const ws = exl3.int8WeightScale(dec, rate) orelse return error.BadTrellisShape;
     logGemmSelector(win, aligned, tab.nwin, n);
-    const allow_bn128 = !@import("builtin").is_test or bn128.moe_i8_bn128_force != false;
-    const allow_bm32 = !@import("builtin").is_test or bm32.force != false;
+    const allow_bn128 = !@import("build_options").test_seams or bn128.moe_i8_bn128_force != false;
+    const allow_bm32 = !@import("build_options").test_seams or bm32.force != false;
     if (tab.sparse_verify or (tab.moe_i8_schedule != null and tab.moe_i8_schedule != .bm64_bn32)) {
         const tiles: TileView = .{ .it = tsh[1], .ot = tsh[2] };
         const sched = if (tab.sparse_verify) policy.MoeI8Schedule.bm16_bn128 else tab.moe_i8_schedule.?;
@@ -1466,7 +1466,7 @@ fn gemmSortedI8Into(
     var out = mlx.mlx_array_new();
     errdefer _ = mlx.mlx_array_free(out);
     try mlx.check(mlx.mlx_vector_array_get(&out, outputs, 0));
-    if (@import("builtin").is_test and order == .pack and into != null) pack_i8_into_windows += @intCast(tab.nwin);
+    if (@import("build_options").test_seams and order == .pack and into != null) pack_i8_into_windows += @intCast(tab.nwin);
     noteNaxI8Dispatch(rate.n);
     return out;
 }
@@ -1927,7 +1927,7 @@ fn gemmSortedInto(
                 var nout = mlx.mlx_array_new();
                 errdefer _ = mlx.mlx_array_free(nout);
                 try mlx.check(mlx.mlx_vector_array_get(&nout, noutputs, 0));
-                if (@import("builtin").is_test) sorted_f16_nax_calls += 1;
+                if (@import("build_options").test_seams) sorted_f16_nax_calls += 1;
                 logFunnel(dec, funnelReads(rate.n), rate.n, .nax, mlx.mlx_array_dtype(x));
                 gemm_nax_worked = true;
                 return nout;
@@ -2211,7 +2211,7 @@ pub fn indexedPairCoopF16(s: mlx.mlx_stream, xg: mlx.mlx_array, xu: mlx.mlx_arra
     for (&result, 0..) |*value, i| try mlx.check(mlx.mlx_vector_array_get(value, outputs, i));
     if (!indexed_pair_coop_engaged) {
         indexed_pair_coop_engaged = true;
-        if (!@import("builtin").is_test) log.info("[trellis-decode] paired cooperative gate/up engaged inner=f16 k_splits=1\n", .{});
+        if (!@import("build_options").test_seams) log.info("[trellis-decode] paired cooperative gate/up engaged inner=f16 k_splits=1\n", .{});
     }
     return result;
 }
@@ -3077,7 +3077,7 @@ pub fn moePrefillWith(
         table.sparse_verify = bn128.preferFor(rows, @intCast(gt[0]), topk, .pack);
         table.moe_i8_schedule = if (table.sparse_verify)
             .bm16_bn128
-        else if (@import("builtin").is_test and bm32.force == true)
+        else if (@import("build_options").test_seams and bm32.force == true)
             .bm32_bn64
         else
             policy.moeI8ScheduleFor(rows, @intCast(gt[0]), topk, false, device.current().class);

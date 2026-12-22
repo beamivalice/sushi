@@ -375,7 +375,7 @@ var test_metal_ws_queries: std.atomic.Value(usize) = std.atomic.Value(usize).ini
 
 fn queryGpuWorkingSet(ctx: ?*metal.Ctx) usize {
     if (ctx == null) return 0;
-    if (@import("builtin").is_test) _ = test_metal_ws_queries.fetchAdd(1, .monotonic);
+    if (@import("build_options").test_seams) _ = test_metal_ws_queries.fetchAdd(1, .monotonic);
     return host.metal.Device.recommendedMaxWorkingSetSize();
 }
 
@@ -807,7 +807,7 @@ fn openWithCtx(a: A, io: std.Io, cfg: *const types.TuneConfig, shared_ctx: ?*met
     if (text != .object) return error.InvalidConfig;
     if (root.get("model_type")) |ty| if (ty != .string or !eq(ty.string, "deepseek_v41")) return error.InvalidConfig;
     // parseText is a fixture helper backed by std.testing.allocator.
-    const c = if (@import("builtin").is_test) try host.dsv41_config.parseText(raw) else try host.dsv41_config.parse(text.object, root);
+    const c = if (@import("build_options").test_seams) try host.dsv41_config.parseText(raw) else try host.dsv41_config.parse(text.object, root);
     const expert_tile_order: format.TileOrder = if (root.contains("expert_quant"))
         (try exl3.parseExpertQuant(root)).tile_order
     else

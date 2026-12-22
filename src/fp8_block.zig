@@ -23,10 +23,10 @@ pub const gemv_direct_max_rows: c_int = 8;
 /// The serving projection's matrix-unit tile covers these widths; 0 disables it.
 pub const tile_min_rows: c_int = 9;
 pub const default_tile_max_rows: c_int = 128;
-pub var tile_max_rows: if (@import("builtin").is_test) c_int else void = if (@import("builtin").is_test) default_tile_max_rows else {};
+pub var tile_max_rows: if (@import("build_options").test_seams) c_int else void = if (@import("build_options").test_seams) default_tile_max_rows else {};
 
 inline fn tileMaxRows() c_int {
-    return if (comptime @import("builtin").is_test) tile_max_rows else default_tile_max_rows;
+    return if (comptime @import("build_options").test_seams) tile_max_rows else default_tile_max_rows;
 }
 pub const SharedState = struct {
     tile_nax: bool = false,

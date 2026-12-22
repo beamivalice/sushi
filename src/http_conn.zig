@@ -1,5 +1,5 @@
 const std = @import("std");
-const builtin = @import("builtin");
+const build_options = @import("build_options");
 const http = @import("http.zig");
 const log = @import("log.zig");
 const model_registry_mod = @import("model_registry.zig");
@@ -206,10 +206,10 @@ pub const StreamHeartbeat = struct {
 /// reading with its socket open fails the write, so its request is cancelled and the model it holds is released.
 const SEND_LIMIT_MS: i64 = 30_000;
 /// `SEND_LIMIT_MS`, which a test shortens.
-pub var send_limit_ms: if (builtin.is_test) i64 else void = if (builtin.is_test) SEND_LIMIT_MS else {};
+pub var send_limit_ms: if (build_options.test_seams) i64 else void = if (build_options.test_seams) SEND_LIMIT_MS else {};
 
 inline fn activeSendLimitMs() i64 {
-    return if (builtin.is_test) send_limit_ms else SEND_LIMIT_MS;
+    return if (build_options.test_seams) send_limit_ms else SEND_LIMIT_MS;
 }
 
 /// `std.Io.net.Stream.Writer`'s socket writer, each send bounded by `send_limit_ms` of no progress (`err` is then
@@ -638,7 +638,7 @@ pub const Conn = struct {
     /// sockets can expire with a reset while a slow client is still consuming the body.
     pub fn close(c: *Conn) void {
         if (!c.write_state.hasError()) {
-            if (comptime @import("builtin").is_test) _ = close_flushes_for_test.fetchAdd(1, .acq_rel);
+            if (comptime build_options.test_seams) _ = close_flushes_for_test.fetchAdd(1, .acq_rel);
             c.flush() catch {};
         }
         const fd = c.stream.socket.handle;

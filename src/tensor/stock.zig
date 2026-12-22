@@ -967,7 +967,7 @@ pub fn sign(x: *Tensor) Error!*Tensor {
 }
 
 /// Test-only hooks for `src/tensor/stock_test.zig`; empty in non-test builds so private pipeline installation stays hidden.
-pub const test_hooks = if (@import("builtin").is_test) struct {
+pub const test_hooks = if (@import("build_options").test_seams) struct {
     pub fn installPreloadedIntoForTest(map: *std.StringHashMapUnmanaged(metal.Pipeline), alloc: std.mem.Allocator, key: []const u8, p: metal.Pipeline) Error!metal.Pipeline {
         return installPreloadedInto(map, alloc, key, p);
     }

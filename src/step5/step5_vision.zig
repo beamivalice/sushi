@@ -894,7 +894,7 @@ fn applyLinear(o: *Ops, x: Arr, lin: Lin, bias: ?Arr) !Arr {
 }
 
 fn missingWeight(name: []const u8) error{MissingWeight} {
-    if (!@import("builtin").is_test) log.err("step5: missing vision tensor {s}\n", .{name});
+    if (!@import("build_options").test_seams) log.err("step5: missing vision tensor {s}\n", .{name});
     return error.MissingWeight;
 }
 

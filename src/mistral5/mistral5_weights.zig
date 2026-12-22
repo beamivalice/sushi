@@ -167,7 +167,7 @@ const Reader = struct {
         var buf: [192]u8 = undefined;
         const name = try std.fmt.bufPrint(&buf, "{s}experts.{s}", .{ p, suffix });
         return self.weights.get(name) orelse {
-            if (!@import("builtin").is_test) @import("../log.zig").err("[mistral5] MissingWeight in Reader.field: {s}\n", .{name});
+            if (!@import("build_options").test_seams) @import("../log.zig").err("[mistral5] MissingWeight in Reader.field: {s}\n", .{name});
             return error.MissingWeight;
         };
     }
@@ -216,7 +216,7 @@ const Reader = struct {
         var buf: [192]u8 = undefined;
         const name = try std.fmt.bufPrint(&buf, "{s}{s}", .{ prefix, suffix });
         const arr = self.weights.get(name) orelse {
-            if (!@import("builtin").is_test) @import("../log.zig").err("[mistral5] MissingWeight in Reader.get: {s}\n", .{name});
+            if (!@import("build_options").test_seams) @import("../log.zig").err("[mistral5] MissingWeight in Reader.get: {s}\n", .{name});
             return error.MissingWeight;
         };
         if (api.dtype(arr) != kind.dtype() or !std.mem.eql(c_int, api.getShape(arr), shape)) return error.InvalidWeight;

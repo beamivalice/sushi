@@ -13,7 +13,7 @@
 //! reset on open.
 
 const std = @import("std");
-const builtin = @import("builtin");
+const build_options = @import("build_options");
 const xxh3 = @import("../xxh3.zig");
 const write_stats = @import("../disk_write_stats.zig");
 const io_util = @import("../io_util.zig");
@@ -76,7 +76,7 @@ pub const Options = struct {
     /// Auto-compact journal into snapshot once it exceeds `max(compact_min_bytes, 2 * snapshot_len)`.
     compact_min_bytes: u64 = 4 << 20,
     /// Flush journal/snapshot/format via Darwin-safe `F_FULLFSYNC` (with `E.NOTSUP` -> `fsync` fallback).
-    sync_journal: bool = !builtin.is_test,
+    sync_journal: bool = !build_options.test_seams,
 };
 
 pub const Stat = struct { size: u64, nlink: u32, ino: u64, mtime_ns: i128, is_dir: bool };
@@ -614,11 +614,11 @@ pub const Store = struct {
     pack_delete_failures: std.atomic.Value(u64) = .init(0),
     broken: std.atomic.Value(bool) = .init(false),
 
-    gate: if (builtin.is_test) ?*Gate else void = if (builtin.is_test) null else {},
-    punch_limit: if (builtin.is_test) ?usize else void = if (builtin.is_test) null else {},
-    fail_apply_once: if (builtin.is_test) bool else void = if (builtin.is_test) false else {},
-    fail_rollback_set_length: if (builtin.is_test) bool else void = if (builtin.is_test) false else {},
-    fail_write_substr: if (builtin.is_test) ?[]const u8 else void = if (builtin.is_test) null else {},
+    gate: if (build_options.test_seams) ?*Gate else void = if (build_options.test_seams) null else {},
+    punch_limit: if (build_options.test_seams) ?usize else void = if (build_options.test_seams) null else {},
+    fail_apply_once: if (build_options.test_seams) bool else void = if (build_options.test_seams) false else {},
+    fail_rollback_set_length: if (build_options.test_seams) bool else void = if (build_options.test_seams) false else {},
+    fail_write_substr: if (build_options.test_seams) ?[]const u8 else void = if (build_options.test_seams) null else {},
 
     /// Rebinds `self.io` onto the caller compile unit's `std.Io.Threaded` vtable under `-Dunits=true`
     /// so `engine.o` and arch `.o` units invoking `DiskTier`/`Store` always match their own error table.
@@ -1666,7 +1666,7 @@ pub const Store = struct {
         var freed: u64 = 0;
         var done: usize = 0;
         for (self.holes.items) |h| {
-            if (builtin.is_test) if (self.punch_limit) |n| if (done == n) break;
+            if (build_options.test_seams) if (self.punch_limit) |n| if (done == n) break;
             const p = self.packs.getPtr(h.pack);
             if (self.holes_refused or p == null or !p.?.on_disk) {
                 done += 1;
@@ -1863,7 +1863,7 @@ pub const Store = struct {
     // ------------------------------------------------------------ internal: packs & blocks
 
     fn passGate(self: *Store, at: @FieldType(Gate, "at")) void {
-        if (!builtin.is_test) return;
+        if (!build_options.test_seams) return;
         const g = self.gate orelse return;
         if (g.at != at) return;
         self.gate = null;
@@ -1872,7 +1872,7 @@ pub const Store = struct {
     }
 
     fn checkInjectedWriteFail(self: *const Store, path: []const u8) !void {
-        if (builtin.is_test) {
+        if (build_options.test_seams) {
             if (self.fail_write_substr) |sub| {
                 if (std.mem.indexOf(u8, path, sub) != null) return error.NoSpaceLeft;
             }
@@ -2201,7 +2201,7 @@ pub const Store = struct {
     }
 
     fn rollbackJournalLength(self: *Store, prev_len: u64) !void {
-        if (builtin.is_test and self.fail_rollback_set_length) return error.InputOutput;
+        if (build_options.test_seams and self.fail_rollback_set_length) return error.InputOutput;
         try self.journal.?.setLength(self.localIo(), prev_len);
     }
 
@@ -2274,7 +2274,7 @@ pub const Store = struct {
     }
 
     fn apply(self: *Store, rec: Rec) !void {
-        if (builtin.is_test and self.fail_apply_once) {
+        if (build_options.test_seams and self.fail_apply_once) {
             self.fail_apply_once = false;
             return error.OutOfMemory;
         }

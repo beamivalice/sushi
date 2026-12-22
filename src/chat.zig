@@ -1,5 +1,6 @@
 const std = @import("std");
 const builtin = @import("builtin");
+const build_options = @import("build_options");
 const shared_cell = @import("shared_cell.zig");
 const chat_types = @import("chat_types.zig");
 const effort_mod = @import("effort.zig");
@@ -1223,7 +1224,7 @@ fn renderProbeFresh(allocator: std.mem.Allocator, tpl: *const Tpl, probe: Probe,
 }
 
 /// Tests only: the JSON writer of a template's context (`chat_json_test.zig`), never compiled into the served binary.
-const test_json = if (builtin.is_test) @import("chat_json_test.zig") else struct {};
+const test_json = if (build_options.test_seams) @import("chat_json_test.zig") else struct {};
 
 const ContextTexts = struct { messages: []const u8, tools: ?[]const u8, extra: []const u8 };
 
@@ -1315,7 +1316,7 @@ fn renderEngine(allocator: std.mem.Allocator, tmpl: *const Tpl, context: *const 
     var usage: template_engine.Usage = .{};
     var ctx = context.*;
     if (tmpl.tree == .ok) ctx.facts = &tmpl.tree.ok.facts;
-    const in: template_engine.Inputs = .{ .context = ctx.context(), .add_generation_prompt = add_generation_prompt, .usage = if (builtin.is_test) &usage else null };
+    const in: template_engine.Inputs = .{ .context = ctx.context(), .add_generation_prompt = add_generation_prompt, .usage = if (build_options.test_seams) &usage else null };
     const rendered: ?Spans = switch (tmpl.tree) {
         .bad => |b| blk: {
             failure.* = b;
@@ -1329,7 +1330,7 @@ fn renderEngine(allocator: std.mem.Allocator, tmpl: *const Tpl, context: *const 
             },
         },
     };
-    if (builtin.is_test) if (engine_spy) |spy| {
+    if (build_options.test_seams) if (engine_spy) |spy| {
         var json = std.heap.ArenaAllocator.init(allocator);
         defer json.deinit();
         const texts = contextTexts(json.allocator(), &ctx) catch |e| switch (e) {
@@ -2401,7 +2402,7 @@ fn fallbackFormatChat(
 
 const self_mod = @This();
 
-pub const test_hooks = if (builtin.is_test) struct {
+pub const test_hooks = if (build_options.test_seams) struct {
     pub const Tpl = self_mod.Tpl;
     pub const Probe = self_mod.Probe;
     pub const ProbeMemo = self_mod.ProbeMemo;

@@ -4,13 +4,14 @@
 //! linear host-ring replica cursor, which drops back at each eval wait to the highest live host ask. Pure: host tier.
 const std = @import("std");
 const builtin = @import("builtin");
+const build_options = @import("build_options");
 const trace_mod = @import("plan_trace.zig");
 const Trace = trace_mod.Trace;
 
 pub const Error = error{OutOfMemory};
 
 pub const default_alignment: u64 = 256;
-pub const test_guard: u64 = if (builtin.is_test) default_alignment else 0;
+pub const test_guard: u64 = if (build_options.test_seams) default_alignment else 0;
 
 /// Shape of the shared Metal arena `[host ring x replicas | scratch]`.
 pub const Layout = struct {

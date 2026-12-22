@@ -69,10 +69,10 @@ pub fn build(b: *std.Build) void {
         .tool = tool orelse "",
         .units = false,
     };
-    const build_options = addBuildOptions(b, opts_cfg, archs, false, false);
-    const test_options_mod = addBuildOptions(b, test_opts_cfg, archs, false, true).createModule();
+    const build_options = addBuildOptions(b, opts_cfg, archs, false, false, false);
+    const test_options_mod = addBuildOptions(b, test_opts_cfg, archs, false, true, true).createModule();
     test_options_mod.strip = strip;
-    const ubench_options = addBuildOptions(b, test_opts_cfg, archs, false, true);
+    const ubench_options = addBuildOptions(b, test_opts_cfg, archs, false, true, false);
     const git_describe = b.option([]const u8, "git-describe", "Build-time git describe string for --version (default: git describe --tags --always --dirty)") orelse deps.readGitDescribe(b);
 
     // Keep `.version`, `.git_describe`, and `.git_sha` in a dedicated options module attached
@@ -86,7 +86,7 @@ pub fn build(b: *std.Build) void {
     const version_options_mod = version_options.createModule();
     version_options_mod.strip = strip;
 
-    const host_options_mod = addBuildOptions(b, test_opts_cfg, archs, true, false).createModule();
+    const host_options_mod = addBuildOptions(b, test_opts_cfg, archs, true, false, true).createModule();
     host_options_mod.strip = strip;
     const build_options_mod = build_options.createModule();
     build_options_mod.strip = strip;
@@ -117,7 +117,6 @@ pub fn build(b: *std.Build) void {
     const mxfp8_mod = addMxfp8Module(b, target, optimize, strip);
     const webui_mod = webui_gen.addWebuiModule(b, target, optimize, strip);
     const tp_shim_mod = native_shims.tp.mod;
-    const trellis_sources_mod = addTrellisSourcesModule(b, device_mod, trellis_spec_mod, target, optimize, strip);
 
     const bento_has_folders = hasFolder(folders, "qwen4") and hasFolder(folders, "dsv41");
     const shared_units: ?SharedUnits = if (units)
@@ -138,6 +137,15 @@ pub fn build(b: *std.Build) void {
         })
     else
         null;
+    const trellis_sources_mod = addTrellisSourcesModule(
+        b,
+        if (shared_units) |su| su.unit_opts_mod else build_options_mod,
+        device_mod,
+        trellis_spec_mod,
+        target,
+        optimize,
+        strip,
+    );
 
     const serve_imports: []const std.Build.Module.Import = &.{
         .{ .name = "build_options", .module = build_options_mod },
@@ -174,6 +182,7 @@ pub fn build(b: *std.Build) void {
         mr_test_opts.addOption(bool, "host_tier", false);
         mr_test_opts.addOption(bool, "metallib_codegen", false);
         mr_test_opts.addOption(bool, "include_test_kernels", true);
+        mr_test_opts.addOption(bool, "test_seams", false);
         mr_test_opts.addOption(bool, "units", true);
         const mr_test_opts_mod = mr_test_opts.createModule();
         mr_test_opts_mod.strip = strip;
@@ -588,7 +597,10 @@ pub fn build(b: *std.Build) void {
             .optimize = optimize,
             .strip = strip,
             .link_libc = true,
-            .imports = &.{.{ .name = "sushi_device", .module = device_mod }},
+            .imports = &.{
+                .{ .name = "build_options", .module = host_options_mod },
+                .{ .name = "sushi_device", .module = device_mod },
+            },
         });
         linkApple(policy_host_mod, macos_sdk_frameworks);
         const policy_host_tests = b.addTest(.{
@@ -900,6 +912,7 @@ fn addBuildOptions(
     archs: []const []const u8,
     host_tier: bool,
     include_test_kernels: bool,
+    test_seams: bool,
 ) *std.Build.Step.Options {
     const opts = b.addOptions();
     if (!host_tier) opts.addOption([]const u8, "tool", cfg.tool);
@@ -907,6 +920,7 @@ fn addBuildOptions(
     opts.addOption(bool, "host_tier", host_tier);
     opts.addOption(bool, "metallib_codegen", false);
     opts.addOption(bool, "include_test_kernels", include_test_kernels);
+    opts.addOption(bool, "test_seams", test_seams);
     opts.addOption(bool, "units", cfg.units);
     return opts;
 }
@@ -959,6 +973,7 @@ fn createUnitBuildOptions(b: *std.Build, strip: bool) *std.Build.Module {
     opts.addOption(bool, "host_tier", false);
     opts.addOption(bool, "metallib_codegen", false);
     opts.addOption(bool, "include_test_kernels", false);
+    opts.addOption(bool, "test_seams", false);
     opts.addOption(bool, "units", true);
     const m = opts.createModule();
     m.strip = strip;
@@ -1040,7 +1055,7 @@ fn addSharedUnits(b: *std.Build, cfg: SharedUnitsCfg) SharedUnits {
             .{ .name = "sushi_trellis_spec", .module = cfg.trellis_spec_mod },
         },
     });
-    const trellis_unit_sources = addTrellisSourcesModule(b, cfg.device_mod, cfg.trellis_spec_mod, cfg.target, cfg.optimize, cfg.strip);
+    const trellis_unit_sources = addTrellisSourcesModule(b, unit_opts_mod, cfg.device_mod, cfg.trellis_spec_mod, cfg.target, cfg.optimize, cfg.strip);
     const trellis_unit_mod = b.createModule(.{
         .root_source_file = b.path("src/trellis/unit.zig"),
         .target = cfg.target,
@@ -1349,6 +1364,7 @@ fn addSharedUnitsCheck(b: *std.Build, step: *std.Build.Step, su: SharedUnits) vo
 
 fn addTrellisSourcesModule(
     b: *std.Build,
+    build_options_mod: *std.Build.Module,
     device_mod: *std.Build.Module,
     trellis_spec_mod: *std.Build.Module,
     target: std.Build.ResolvedTarget,
@@ -1362,6 +1378,7 @@ fn addTrellisSourcesModule(
         .strip = strip,
         .link_libc = true,
         .imports = &.{
+            .{ .name = "build_options", .module = build_options_mod },
             .{ .name = "sushi_device", .module = device_mod },
             .{ .name = "sushi_trellis_spec", .module = trellis_spec_mod },
         },
@@ -1419,6 +1436,7 @@ fn addBento(
         bento_link_opts.addOption(bool, "host_tier", false);
         bento_link_opts.addOption(bool, "metallib_codegen", false);
         bento_link_opts.addOption(bool, "include_test_kernels", false);
+        bento_link_opts.addOption(bool, "test_seams", false);
         bento_link_opts.addOption(bool, "units", true);
         bento_link_opts.addOption(bool, "link_bento_step5", link_bento_step5);
         bento_link_opts.addOption(bool, "link_bento_mistral5", link_bento_mistral5);
@@ -1491,7 +1509,7 @@ fn addBento(
     }
 
     const bento_archs: []const []const u8 = &.{ "qwen4", "dsv41" };
-    const bento_opts_mod = addBuildOptions(b, opts_cfg, bento_archs, false, false).createModule();
+    const bento_opts_mod = addBuildOptions(b, opts_cfg, bento_archs, false, false, false).createModule();
     bento_opts_mod.strip = strip;
 
     const host_mod = b.createModule(.{
@@ -1599,7 +1617,7 @@ fn addUnitChecks(b: *std.Build, cfg: UnitCheckCfg) void {
         const dbg_strip = false;
         const dbg_device = addDeviceModule(b, cfg.target, dbg_opt, dbg_strip);
         const dbg_trellis_spec = addTrellisSpecModule(b, cfg.target, dbg_opt, dbg_strip);
-        const dbg_mr_trellis_sources = addTrellisSourcesModule(b, dbg_device, dbg_trellis_spec, cfg.target, dbg_opt, dbg_strip);
+        const dbg_mr_trellis_sources = addTrellisSourcesModule(b, su.unit_opts_mod, dbg_device, dbg_trellis_spec, cfg.target, dbg_opt, dbg_strip);
         const dbg_mr_mod = b.createModule(.{
             .root_source_file = b.path("src/metallib_resolve_unit.zig"),
             .target = cfg.target,
@@ -1680,7 +1698,7 @@ fn addUbench(
     });
     const use_mr = metallib_resolve_test_obj != null;
     const opts_mod = if (use_mr) blk: {
-        const o = addBuildOptions(b, .{ .tool = "", .units = false }, archs, false, true);
+        const o = addBuildOptions(b, .{ .tool = "", .units = false }, archs, false, true, false);
         o.addOption(bool, "unit_extern_metallib", true);
         const om = o.createModule();
         om.strip = ubench_strip;
@@ -1816,13 +1834,13 @@ fn makeTestModule(
     const use_mr = env.metallib_resolve_test_obj != null;
     const mod_archs = if (scoped_arch) |arch| b.allocator.dupe([]const u8, &.{arch}) catch @panic("OOM") else env.archs;
     const domain_opts_mod = if (use_mr) blk: {
-        const o = addBuildOptions(b, env.opts_cfg, mod_archs, false, true);
+        const o = addBuildOptions(b, env.opts_cfg, mod_archs, false, true, true);
         o.addOption(bool, "unit_extern_metallib", true);
         const m_opts = o.createModule();
         m_opts.strip = env.strip;
         break :blk m_opts;
     } else if (scoped_arch != null) blk: {
-        const m_opts = addBuildOptions(b, env.opts_cfg, mod_archs, false, true).createModule();
+        const m_opts = addBuildOptions(b, env.opts_cfg, mod_archs, false, true, true).createModule();
         m_opts.strip = env.strip;
         break :blk m_opts;
     } else env.build_options_mod;
@@ -1939,7 +1957,8 @@ fn addMxfp8Module(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std
 }
 
 fn addTrellisModuleWithRoot(b: *std.Build, root_path: []const u8, host: *std.Build.Module, device: *std.Build.Module, trellis_spec: *std.Build.Module, target: std.Build.ResolvedTarget, optimize: std.builtin.OptimizeMode, strip: bool) *std.Build.Module {
-    const trellis_sources = addTrellisSourcesModule(b, device, trellis_spec, target, optimize, strip);
+    const opts_mod = host.import_table.get("build_options").?;
+    const trellis_sources = addTrellisSourcesModule(b, opts_mod, device, trellis_spec, target, optimize, strip);
     const trellis = b.createModule(.{
         .root_source_file = b.path(root_path),
         .target = target,
@@ -1947,6 +1966,7 @@ fn addTrellisModuleWithRoot(b: *std.Build, root_path: []const u8, host: *std.Bui
         .strip = strip,
         .link_libc = true,
         .imports = &.{
+            .{ .name = "build_options", .module = opts_mod },
             .{ .name = "tensor_host", .module = host },
             .{ .name = "sushi_device", .module = device },
             .{ .name = "sushi_trellis_spec", .module = trellis_spec },
@@ -2016,6 +2036,7 @@ fn addLiteGpuTest(
     lite_opts.addOption(bool, "host_tier", true);
     lite_opts.addOption(bool, "metallib_codegen", false);
     lite_opts.addOption(bool, "include_test_kernels", false);
+    lite_opts.addOption(bool, "test_seams", false);
     lite_opts.addOption(bool, "units", false);
     const lite_opts_mod = lite_opts.createModule();
     lite_opts_mod.strip = strip;
@@ -2024,7 +2045,7 @@ fn addLiteGpuTest(
     // `sushi_trellis_sources` without linking libmlx/libmlxc/libc++.
     const lite_device_mod = addDeviceModule(b, target, optimize, strip);
     const lite_trellis_spec_mod = addTrellisSpecModule(b, target, optimize, strip);
-    const lite_trellis_sources_mod = addTrellisSourcesModule(b, lite_device_mod, lite_trellis_spec_mod, target, optimize, strip);
+    const lite_trellis_sources_mod = addTrellisSourcesModule(b, lite_opts_mod, lite_device_mod, lite_trellis_spec_mod, target, optimize, strip);
     const lite_mod = b.createModule(.{
         .root_source_file = b.path("src/litegpu_main.zig"),
         .target = target,
@@ -2117,6 +2138,7 @@ fn addArchSlice(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.b
 }
 
 fn addBentoModule(b: *std.Build, host: *std.Build.Module, trellis: *std.Build.Module, device: *std.Build.Module, mxfp8: *std.Build.Module, target: std.Build.ResolvedTarget, optimize: std.builtin.OptimizeMode, strip: bool) *std.Build.Module {
+    const opts_mod = host.import_table.get("build_options").?;
     const mod = b.createModule(.{
         .root_source_file = b.path("src/bento/root.zig"),
         .target = target,
@@ -2124,6 +2146,7 @@ fn addBentoModule(b: *std.Build, host: *std.Build.Module, trellis: *std.Build.Mo
         .strip = strip,
         .link_libc = true,
         .imports = &.{
+            .{ .name = "build_options", .module = opts_mod },
             .{ .name = "tensor_host", .module = host },
             .{ .name = "sushi_trellis", .module = trellis },
             .{ .name = "sushi_device", .module = device },

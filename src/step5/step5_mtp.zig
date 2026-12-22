@@ -13,7 +13,7 @@
 //!   with pre-allocated fixed rollback marks (`mark` / `rollback`), committed history sync (`syncCommitted`),
 //!   read-only `draftBlock` (restores tentative ring overwrites atomically), and batched `draftBatch`.
 const std = @import("std");
-const builtin = @import("builtin");
+const build_options = @import("build_options");
 const log = @import("../log.zig");
 const api = @import("../tensor/api.zig");
 const mlx_pages = @import("../tensor_pages.zig");
@@ -411,7 +411,7 @@ pub const Drafter = struct {
         }
         if (!any_present) return null;
         if (count < limit) {
-            if (!builtin.is_test) log.err(
+            if (!build_options.test_seams) log.err(
                 "step5_vl: partial MTP stack: config declares {d} MTP layers, missing model.layers.{d}.eh_proj.{{weight,trellis}} (only {d} contiguous present)\n",
                 .{ limit, cfg.num_hidden_layers + count, count },
             );
@@ -1290,7 +1290,7 @@ fn getReq(w: *const model_weights.Weights, comptime fmt: []const u8, args: anyty
     var buf: [160]u8 = undefined;
     const name = std.fmt.bufPrint(&buf, fmt, args) catch return error.Step5WeightName;
     return w.get(name) orelse {
-        if (!builtin.is_test) log.err("step5_vl: the pack has no MTP tensor {s}\n", .{name});
+        if (!build_options.test_seams) log.err("step5_vl: the pack has no MTP tensor {s}\n", .{name});
         return error.Step5MtpTensorMissing;
     };
 }

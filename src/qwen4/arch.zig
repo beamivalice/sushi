@@ -171,7 +171,7 @@ fn loadState(self: *State, args: arch_handle.InitArgs) anyerror!?Trunk.ExpertStr
             return error.NgramTableMismatch;
         }
     }
-    const skip_warm = if (comptime @import("builtin").is_test) config.test_skip_warm else false;
+    const skip_warm = if (comptime @import("build_options").test_seams) config.test_skip_warm else false;
     var stream: ?Trunk.ExpertStreamParts = null;
     errdefer if (stream) |parts| {
         parts.engine.deinit();

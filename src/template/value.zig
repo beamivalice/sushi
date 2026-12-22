@@ -2,6 +2,7 @@
 //! `repr`, and the conversion of JSON input as `json.loads` reads it.
 const std = @import("std");
 const builtin = @import("builtin");
+const build_options = @import("build_options");
 const utf8_seq = @import("../text/utf8_seq.zig");
 const ast = @import("ast.zig");
 const pyfloat = @import("tojson.zig");
@@ -72,7 +73,7 @@ pub threadlocal var work_bytes: u64 = 0;
 
 pub inline fn spend(n: u64) void {
     @setRuntimeSafety(true);
-    if (builtin.is_test) work +|= n;
+    if (build_options.test_seams) work +|= n;
 }
 
 /// Test builds only: the work done since both counters were zeroed.
@@ -314,7 +315,7 @@ pub const Codepoints = struct {
         if (self.i >= self.bytes.len) return null;
         const want = std.unicode.utf8ByteSequenceLength(self.bytes[self.i]) catch 1;
         const n = @min(want, self.bytes.len - self.i);
-        if (builtin.is_test) work_bytes +|= n;
+        if (build_options.test_seams) work_bytes +|= n;
         defer self.i += n;
         return self.bytes[self.i..][0..n];
     }
@@ -772,7 +773,7 @@ pub threadlocal var stack_low: usize = std.math.maxInt(usize);
 
 pub inline fn noteStack() void {
     @setRuntimeSafety(true);
-    if (builtin.is_test) stack_low = @min(stack_low, @frameAddress());
+    if (build_options.test_seams) stack_low = @min(stack_low, @frameAddress());
 }
 
 fn numberOf(v: Value) ?union(enum) { int: i64, float: f64, big: []const u8 } {
@@ -1347,7 +1348,7 @@ fn writeStrRepr(w: *std.ArrayList(u8), gpa: Allocator, s: []const u8) Failure!vo
     const quote: u8 = if (std.mem.indexOfScalar(u8, s, '\'') != null and std.mem.indexOfScalar(u8, s, '"') == null) '"' else '\'';
     try w.ensureUnusedCapacity(gpa, std.math.add(usize, s.len, 2) catch return error.OutOfMemory);
     try w.append(gpa, quote);
-    if (builtin.is_test) work_bytes +|= s.len;
+    if (build_options.test_seams) work_bytes +|= s.len;
 
     const V16 = @Vector(16, u8);
     const v_space: V16 = @splat(0x20);

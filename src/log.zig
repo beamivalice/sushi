@@ -12,7 +12,7 @@
 //! write is swallowed (logging must never take the server down).
 
 const std = @import("std");
-const builtin = @import("builtin");
+const build_options = @import("build_options");
 const expectError = @import("test_expect.zig").expectError;
 const shared_cell = @import("shared_cell.zig");
 
@@ -43,7 +43,7 @@ const LogState = struct {
     clock_origin_ms: ?u64 = null,
     sink_line_start: bool = true,
     sink_scratch: [line_buf_len + 1024]u8 = @splat(0),
-    stderr_enabled: bool = !builtin.is_test,
+    stderr_enabled: bool = !build_options.test_seams,
 };
 pub const state_cell = shared_cell.SharedOwned(.shared_cells, LogState, "log_state", .{});
 
@@ -83,7 +83,7 @@ fn unlockSink(st: *LogState) void {
 var clock_ms_for_test: ?u64 = null;
 
 fn monotonicMs() u64 {
-    if (builtin.is_test) if (clock_ms_for_test) |t| return t;
+    if (build_options.test_seams) if (clock_ms_for_test) |t| return t;
     var t: std.c.timespec = undefined;
     _ = std.c.clock_gettime(.MONOTONIC, &t);
     return @as(u64, @intCast(t.sec)) * std.time.ms_per_s + @as(u64, @intCast(t.nsec)) / std.time.ns_per_ms;

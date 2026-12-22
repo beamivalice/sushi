@@ -2241,7 +2241,7 @@ fn logEngaged(arm: enum { decode, prefill }, rb: *const Ragged, pair: usize, dow
     if (arm == .prefill) prefill_chains += 1;
     if (engaged[@backingInt(arm)]) return;
     engaged[@backingInt(arm)] = true;
-    if (@import("builtin").is_test) return;
+    if (@import("build_options").test_seams) return;
     switch (arm) {
         .decode => log.info("[trellis-groups] decode engaged groups={d} pair classes={d} down classes={d}\n", .{ rb.count, pair, down }),
         .prefill => log.info("[trellis-groups] prefill engaged groups={d}, one GEMM per group\n", .{rb.count}),
@@ -2816,11 +2816,11 @@ fn gemmPlaneOn(s: mlx.mlx_stream, x: PrepAct, rb: *const Ragged, pi: usize, g: u
             break :blk .{ .it = ts[1], .ot = ts[2] };
         };
         if (x == .i8) {
-            const allow_bn128 = !@import("builtin").is_test or bn128.moe_i8_bn128_force != false;
-            const allow_bm32 = !@import("builtin").is_test or moe_i8_bm32.force != false;
+            const allow_bn128 = !@import("build_options").test_seams or bn128.moe_i8_bn128_force != false;
+            const allow_bm32 = !@import("build_options").test_seams or moe_i8_bm32.force != false;
             if (w.sparse_verify and allow_bn128 and bn128.serves(tiles, order))
                 return kernels.residentGemmSorted(s, x.i8.q, x.i8.scales, trellis, w.local, win, tab, order, tiles, into);
-            if (@import("builtin").is_test and moe_i8_bm32.force == true and moe_i8_bm32.serves(tiles, order))
+            if (@import("build_options").test_seams and moe_i8_bm32.force == true and moe_i8_bm32.serves(tiles, order))
                 return moe_i8_bm32.gemmSorted(s, x.i8.q, x.i8.scales, trellis, w.local, win, tab, order, tiles, into);
             if (int8_bn64_force) |f_bn64| {
                 if (f_bn64 and moe_i8_bn64.serves(tiles, order))
@@ -3061,7 +3061,7 @@ fn moePrefillFromWith(s: mlx.mlx_stream, x: mlx.mlx_array, src: PlaneSource, slo
     logEngaged(.prefill, rb, 0, 0);
     const active_dec = kernels.activeDecode();
     const policy_experts = rb.policyExperts();
-    const test_i8_pin = @import("builtin").is_test and (bn128.moe_i8_bn128_force != null or kernels.int8_prefill_force != null or kernels.int8_moe_force != null or int8_bn64_force != null);
+    const test_i8_pin = @import("build_options").test_seams and (bn128.moe_i8_bn128_force != null or kernels.int8_prefill_force != null or kernels.int8_moe_force != null or int8_bn64_force != null);
     const use_m16_f16 = !test_i8_pin and kernels.gemmNaxOn() and policy.preferM16F16Kpar(device.current().class, active_dec.codebook == .pair1, rb.tile_major, rows, policy_experts, topk, kernels.m16F16KparForce());
     const use_i8 = !force_bf16 and !use_m16_f16 and rateGroupsInt8Serves(rb, active_dec);
     const win = if (use_i8) kernels.GEMM_I8_WINDOW_MAX_ROWS else kernels.gemmWindowRows();
@@ -3396,7 +3396,7 @@ fn moePrefillSharedFusedFromWith(s: mlx.mlx_stream, x: mlx.mlx_array, src: Plane
     const rows = mlx.getShape(x)[0];
     const n = rows * topk;
     const policy_experts = rb.policyExperts();
-    const test_i8_pin = @import("builtin").is_test and (bn128.moe_i8_bn128_force != null or kernels.int8_prefill_force != null or kernels.int8_moe_force != null or int8_bn64_force != null);
+    const test_i8_pin = @import("build_options").test_seams and (bn128.moe_i8_bn128_force != null or kernels.int8_prefill_force != null or kernels.int8_moe_force != null or int8_bn64_force != null);
     const use_m16_f16 = !test_i8_pin and kernels.gemmNaxOn() and policy.preferM16F16Kpar(device.current().class, routed_dec.codebook == .pair1, rb.tile_major, rows, policy_experts, topk, kernels.m16F16KparForce());
     const shared_i8 = !force_bf16 and sharedInt8Serves(se, rb);
     const routed_i8 = !force_bf16 and !use_m16_f16 and rateGroupsInt8Serves(rb, routed_dec) and shared_i8;

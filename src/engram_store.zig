@@ -15,6 +15,7 @@
 //! share one implementation.
 const std = @import("std");
 const builtin = @import("builtin");
+const build_options = @import("build_options");
 const io_util = @import("io_util.zig");
 const status = @import("status.zig");
 const store_types = @import("engram_store_types.zig");
@@ -219,7 +220,7 @@ pub fn envOverrides() EnvOverrides {
     if (std.c.getenv("SUSHI_ENGRAM_CACHE_ROWS")) |p| {
         out.cache_rows = parseEnvRows(std.mem.sliceTo(p, 0));
     }
-    if (comptime builtin.is_test) {
+    if (comptime build_options.test_seams) {
         if (cache_rows_override) |v| out.cache_rows = v;
     }
     return out;
@@ -1618,7 +1619,7 @@ pub const PoolCore = struct {
             const gpa = self.gpa;
             const was_quarantined = self.quarantined.load(.acquire);
             gpa.destroy(self);
-            if (comptime builtin.is_test) if (test_hooks.on_core_destroyed) |cb| cb(was_quarantined);
+            if (comptime build_options.test_seams) if (test_hooks.on_core_destroyed) |cb| cb(was_quarantined);
         }
     }
 
@@ -1731,7 +1732,7 @@ pub const PoolCore = struct {
             if (std.Thread.spawn(.{}, pfWorkerMain, .{self})) |th| {
                 self.pf_threads[self.n_pf_workers] = th;
                 self.n_pf_workers += 1;
-                if (comptime builtin.is_test) _ = self.pf_started_for_test.fetchAdd(1, .monotonic);
+                if (comptime build_options.test_seams) _ = self.pf_started_for_test.fetchAdd(1, .monotonic);
             } else |_| {
                 self.release();
             }
@@ -1968,7 +1969,7 @@ pub const PoolCore = struct {
             const b = self.batch.?;
             b.wake_budget -= 1;
             b.active_workers += 1;
-            if (comptime builtin.is_test) _ = self.workers_entered_for_test.fetchAdd(1, .monotonic);
+            if (comptime build_options.test_seams) _ = self.workers_entered_for_test.fetchAdd(1, .monotonic);
             self.part_mu.unlock(io);
 
             while (!b.stopped()) {
@@ -2038,7 +2039,7 @@ pub const ReadPool = struct {
             }
         }
         if (to_detach) |old| {
-            if (comptime builtin.is_test) if (test_hooks.on_quarantine) |cb| cb();
+            if (comptime build_options.test_seams) if (test_hooks.on_quarantine) |cb| cb();
             old.detachAndShutdown();
         }
     }
@@ -2065,7 +2066,7 @@ pub const ReadPool = struct {
                 break :blk c;
             };
             defer core.release();
-            if (comptime builtin.is_test) if (test_hooks.on_before_submit_prefetch) |cb| cb(self, core);
+            if (comptime build_options.test_seams) if (test_hooks.on_before_submit_prefetch) |cb| cb(self, core);
             node.pool = self.asHandle();
             switch (core.submitPrefetch(node)) {
                 .submitted => return true,
@@ -2581,7 +2582,7 @@ pub fn parseParThreads(raw: []const u8) ?usize {
 
 /// Active thread cap for multi-part Engram / PLE reads (`SUSHI_ENGRAM_THREADS` clamped `1..64`, default `64`).
 pub fn maxParThreads() usize {
-    if (comptime builtin.is_test) {
+    if (comptime build_options.test_seams) {
         if (par_threads_override) |v| return std.math.clamp(v, 1, PAR_THREADS_MAX);
     }
     const cached = cached_par_threads.load(.monotonic);
@@ -2652,8 +2653,8 @@ pub fn pageCacheEligibleWithEnv(free_bytes: u64, table_bytes: u64, override: ?bo
 
 /// The guard with the process override (`SUSHI_ENGRAM_WARM` / test seam) applied.
 pub fn pageCacheEligible(free_bytes: u64, table_bytes: u64) bool {
-    const override = if (comptime builtin.is_test) engram_warm_override else envEngramWarmOverride();
-    if (comptime builtin.is_test) {
+    const override = if (comptime build_options.test_seams) engram_warm_override else envEngramWarmOverride();
+    if (comptime build_options.test_seams) {
         return pageCacheEligibleWithEnv(free_bytes, table_bytes, override orelse envEngramWarmOverride());
     }
     return pageCacheEligibleWithEnv(free_bytes, table_bytes, override);
@@ -2753,7 +2754,7 @@ pub fn runMapGather(pool: ?*ReadPool, gather: *MapGather) bool {
 
 /// Sets or clears `F_NOCACHE` on `fd` on Darwin (notifying `test_hooks.on_fcntl_nocache` in test builds).
 pub fn setFdNoCache(fd: c_int, enable: bool) void {
-    if (comptime builtin.is_test) {
+    if (comptime build_options.test_seams) {
         if (test_hooks.on_fcntl_nocache) |cb| cb(fd, enable);
     }
     if (comptime builtin.os.tag.isDarwin()) {

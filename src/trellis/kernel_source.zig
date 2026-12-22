@@ -251,7 +251,7 @@ fn decodePrefixTable(comptime unfolded: bool) [N_CB][N_WIN][:0]const u8 {
 }
 
 fn decodePrefixFor(cb: exl3.Codebook, win: exl3.Window, unfolded: bool) [:0]const u8 {
-    if (@import("builtin").is_test and unfolded) {
+    if (@import("build_options").test_seams and unfolded) {
         const table = comptime decodePrefixTable(true);
         return table[cbIndex(cb)][win.index()];
     }
@@ -322,7 +322,7 @@ pub fn naxHeaderUnfolded(comptime cb: exl3.Codebook, comptime win: exl3.Window) 
 
 /// Fast zero-allocation lookup for an already-built kernel in `slots`.
 pub fn cachedCodebookKernel(slots: *const KernelSlots, dec: exl3.Decode) ?mlx.mlx_fast_metal_kernel {
-    const unfolded = @import("builtin").is_test and foldScale(dec.codebook) != 1 and kernels.unfolded_for_test;
+    const unfolded = @import("build_options").test_seams and foldScale(dec.codebook) != 1 and kernels.unfolded_for_test;
     return slots[slotRow(dec, unfolded)][dec.window.index()];
 }
 
@@ -333,7 +333,7 @@ pub fn codebookKernel(slots: *KernelSlots, dec: exl3.Decode, base: [:0]const u8,
 
 /// `codebookKernel` with helpers of its own appended to the codebook header.
 pub fn codebookKernelWith(slots: *KernelSlots, dec: exl3.Decode, base: [:0]const u8, ins: []const [*:0]const u8, outs: []const [*:0]const u8, source: [:0]const u8, frags: [:0]const u8) !mlx.mlx_fast_metal_kernel {
-    const unfolded = @import("builtin").is_test and foldScale(dec.codebook) != 1 and kernels.unfolded_for_test;
+    const unfolded = @import("build_options").test_seams and foldScale(dec.codebook) != 1 and kernels.unfolded_for_test;
     const slot = &slots[slotRow(dec, unfolded)][dec.window.index()];
     if (slot.*) |k| return k;
     return tableKernel(slot, dec, base, unfolded, ins, outs, source, frags);
@@ -572,7 +572,7 @@ pub const TestMetalKernel = struct {
     pso: id,
 
     pub fn compile(source: [:0]const u8, fn_name: [:0]const u8, metal4: bool) !TestMetalKernel {
-        comptime std.debug.assert(@import("builtin").is_test);
+        comptime std.debug.assert(@import("build_options").test_seams);
         const dq = try deviceAndQueue();
         const pool = objc_autoreleasePoolPush();
         defer objc_autoreleasePoolPop(pool);
@@ -609,7 +609,7 @@ pub const TestMetalKernel = struct {
     }
 
     pub fn run(self: TestMetalKernel, inputs: []const []const u8, outputs: []const []u8, grid: [3]usize, group: [3]usize) !void {
-        comptime std.debug.assert(@import("builtin").is_test);
+        comptime std.debug.assert(@import("build_options").test_seams);
         const dq = try deviceAndQueue();
         const pool = objc_autoreleasePoolPush();
         defer objc_autoreleasePoolPop(pool);

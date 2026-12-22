@@ -550,7 +550,7 @@ pub fn setRootFromHome(home: []const u8) !void {
 
 /// TEST-ONLY: the process has no root again.
 pub fn clearRootForTest() void {
-    comptime std.debug.assert(@import("builtin").is_test);
+    comptime std.debug.assert(@import("build_options").test_seams);
     state_cell.get().configured_len = 0;
 }
 
@@ -971,7 +971,7 @@ const testing = std.testing;
 
 /// TEST-ONLY: the manifest of `key` written at `second` seconds past the epoch, so a test states which build is newer.
 pub fn setWrittenForTest(io: std.Io, root: std.Io.Dir, key: Key, second: i64) !void {
-    comptime std.debug.assert(@import("builtin").is_test);
+    comptime std.debug.assert(@import("build_options").test_seams);
     var name_buf: [Key.dir_len]u8 = undefined;
     var path_buf: [Key.dir_len + 1 + file_name.len]u8 = undefined;
     const path = std.fmt.bufPrint(&path_buf, "{s}/{s}", .{ key.dirName(&name_buf), file_name }) catch unreachable;

@@ -83,7 +83,7 @@ pub fn parseConfig(io: std.Io, allocator: std.mem.Allocator, model_dir: []const 
                 if (spec.tile_order == .pair_major and !facts.reads_pair_major) return error.TrellisTileOrderUnsupported;
                 if (try expert_quant.tileOrderOfDir(allocator, io, model_dir) != spec.tile_order) return error.TrellisTileOrderMismatch;
                 if (spec.tile_order == .pack and !facts.reads_pack_order) {
-                    if (!@import("builtin").is_test) log.err("[load] {s} stores its routed experts in the pack order, which {s} does not read: run `sushi repack {s}`\n", .{ model_dir, config.model_type, model_dir });
+                    if (!@import("build_options").test_seams) log.err("[load] {s} stores its routed experts in the pack order, which {s} does not read: run `sushi repack {s}`\n", .{ model_dir, config.model_type, model_dir });
                     return error.TrellisTileOrderUnsupported;
                 }
                 config.expert_rate_groups = try sushi_trellis.pack.widestRateGroupsOfDir(allocator, io, model_dir);

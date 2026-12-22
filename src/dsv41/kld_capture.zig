@@ -651,7 +651,7 @@ const Run = struct {
             defer dsv_stream.streamUnpin(self.stream);
             self.capture.begin(li);
             for (windows) |*w| for (w.passes, w.tails) |*p, *tail| {
-                if (@import("builtin").is_test) if (interrupt_layers_for_test) |*left| {
+                if (@import("build_options").test_seams) if (interrupt_layers_for_test) |*left| {
                     if (left.* == 0) return error.TestInterrupted;
                     left.* -= 1;
                 };

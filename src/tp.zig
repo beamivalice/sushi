@@ -4,6 +4,7 @@
 //! recording cleanly under `core.dryOn()`.
 const std = @import("std");
 const builtin = @import("builtin");
+const build_options = @import("build_options");
 const shared_cell = @import("shared_cell.zig");
 const mlx = @import("tensor.zig");
 const metal = @import("metal.zig");
@@ -1283,7 +1284,7 @@ fn execCollective(
     comptime sum_off_passthrough: bool,
 ) !AsyncSum {
     if (isLost()) return error.TpLost;
-    if (comptime builtin.is_test) {
+    if (comptime build_options.test_seams) {
         const ScT = switch (@typeInfo(@TypeOf(sc))) {
             .pointer => |p| p.child,
             else => @TypeOf(sc),

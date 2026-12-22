@@ -554,7 +554,7 @@ pub fn finishSpecAtCleanup(slot: *Slot) void {
 }
 
 pub fn finishSlot(sch: *Scheduler, slot: *Slot, cap_reason: []const u8) void {
-    const reason = if (comptime @import("builtin").is_test) endTurnAtCapForTest(slot, cap_reason) else cap_reason;
+    const reason = if (comptime @import("build_options").test_seams) endTurnAtCapForTest(slot, cap_reason) else cap_reason;
     // Hosted narrow ticks inside another model's fill wait must never run prefix commit, native-state release,
     // parked eviction, SSD disk flush, or mlx_clear_cache. Mark the slot deferred so it stops joining further
     // hosted ticks and is finalized cleanly by `cullDecodingWith` in the top-level inference loop.

@@ -229,7 +229,7 @@ pub fn recordMarker(function: []const u8, key: []const u8) void {
 
 /// TEST-ONLY: the process's recipes forgotten, as a new process has none; pipelines already made stay made.
 pub fn resetForTest() void {
-    comptime std.debug.assert(@import("builtin").is_test);
+    comptime std.debug.assert(@import("build_options").test_seams);
     for (recorded.items) |r| freeRecipe(r);
     recorded.clearRetainingCapacity();
     recorded_index.clearRetainingCapacity();

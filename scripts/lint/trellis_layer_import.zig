@@ -12,7 +12,7 @@
 //!
 //!   Pure host device/policy leaves (MLX-free, zero `expert_trellis.zig`, zero codegen/dispatch):
 //!     `src/device.zig`                 -> `std` / `builtin` / `root` (unit-identity introspection only)
-//!     `src/trellis/sources/policy.zig` -> `std` / `builtin` / `sushi_device` only
+//!     `src/trellis/sources/policy.zig` -> `std` / `builtin` / `build_options` / `sushi_device` only
 //!
 //!   Trellis host dispatch & rate groups:
 //!     `src/trellis/expert_trellis_kernels.zig` -> never imports `rate_groups*`, `project_rows.zig`, `root.zig`,
@@ -88,7 +88,7 @@ const allowed_project_rows_source = [_][]const u8{
     "src/trellis/sources/policy.zig",
 };
 
-const allowed_policy_modules = [_][]const u8{ "std", "builtin", "sushi_device" };
+const allowed_policy_modules = [_][]const u8{ "std", "builtin", "build_options", "sushi_device" };
 
 const forbidden_kernels_dispatch = [_][]const u8{
     "src/trellis/rate_groups.zig",
@@ -230,7 +230,7 @@ fn violationFor(arena: std.mem.Allocator, role: Role, dir: []const u8, target: [
         .policy_leaf => {
             if (!is_zig) {
                 if (!contains(&allowed_policy_modules, target)) {
-                    return "trellis/policy.zig must stay MLX-free (only std/builtin/sushi_device)";
+                    return "trellis/policy.zig must stay MLX-free (only std/builtin/build_options/sushi_device)";
                 }
                 return null;
             }

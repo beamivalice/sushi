@@ -4,7 +4,7 @@
 //! experts are `mxfp4` banks with separate gate and up, the shared expert and the trunk are `mxfp8`.
 const std = @import("std");
 const arch_msl = @import("msl.zig");
-const builtin = @import("builtin");
+const build_options = @import("build_options");
 const log = @import("../log.zig");
 const mlx = @import("../tensor.zig");
 const sc_mod = @import("dsv41_scope.zig");
@@ -5163,7 +5163,7 @@ fn hostOf(sc: *Scope, a: A) ![]const f32 {
 
 const self_mod = @This();
 
-pub const test_hooks = if (builtin.is_test) struct {
+pub const test_hooks = if (build_options.test_seams) struct {
     pub const f32Const = self_mod.f32Const;
     pub const fused_nsg = self_mod.fused_nsg;
     pub const maxRelDiff = self_mod.maxRelDiff;

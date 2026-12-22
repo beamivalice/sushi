@@ -2941,7 +2941,7 @@ pub fn Ops(comptime DiskTier: type, comptime prefix_arch: type, comptime chunkSh
 
         pub fn heldCap(self: *const DiskTier) u64 {
             if (self.writer == null) return 0;
-            if (@import("builtin").is_test) if (self.held_cap_for_test) |c| return c;
+            if (@import("build_options").test_seams) if (self.held_cap_for_test) |c| return c;
             return self.held_cap;
         }
 
@@ -3140,7 +3140,7 @@ pub fn Ops(comptime DiskTier: type, comptime prefix_arch: type, comptime chunkSh
             self.held_bytes -|= h.bytes.len;
             defer self.allocator.free(h.bytes);
             errdefer index.unlistPoint(self, h.id, h.pos);
-            if (@import("builtin").is_test and self.fail_held_flush_for_test) return error.InjectedHeldFlushFailure;
+            if (@import("build_options").test_seams and self.fail_held_flush_for_test) return error.InjectedHeldFlushFailure;
             const path = try std.fmt.allocPrint(self.allocator, "{s}/e{d}/s{d:0>7}.safetensors", .{ self.root, h.id, h.pos });
             const sz = if (self.writer) |w|
                 try self.fs.stageSafetensorsBytes(w, path, h.bytes, .ssm)

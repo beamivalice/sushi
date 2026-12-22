@@ -3,7 +3,7 @@
 //! host tests reach it through `round_cost.zig`.
 
 const std = @import("std");
-const builtin = @import("builtin");
+const build_options = @import("build_options");
 const expectError = @import("test_expect.zig").expectError;
 
 pub const Error = error{MetallibNotFound};
@@ -12,7 +12,7 @@ pub const Error = error{MetallibNotFound};
 /// Homebrew keg (`lib/` beside it), a `zig build` install (`../lib/`), a flat copy beside it. A test binary run from the
 /// Zig cache also probes the checkout's `zig-out/lib/`; a shipped binary never does.
 pub const candidates = [_][]const u8{ "lib/sushi.metallib", "../lib/sushi.metallib", "sushi.metallib" } ++
-    (if (builtin.is_test) [_][]const u8{"../../../zig-out/lib/sushi.metallib"} else [_][]const u8{});
+    (if (build_options.test_seams) [_][]const u8{"../../../zig-out/lib/sushi.metallib"} else [_][]const u8{});
 
 /// The candidates as one line, for the message a binary without its library logs.
 pub const searched = blk: {

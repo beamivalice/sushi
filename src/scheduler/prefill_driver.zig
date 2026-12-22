@@ -6,7 +6,7 @@
 //! scheduler callers, or architecture modules. Consumes concrete slot/host views (`PrefillSlot`,
 //! `PrefillHost`) and function-pointer hook bundles (`PrefillHooks`) with zero `anytype`.
 const std = @import("std");
-const builtin = @import("builtin");
+const build_options = @import("build_options");
 const shared_cell = @import("../shared_cell.zig");
 const arch_drafter = @import("../arch/drafter.zig");
 const arch_handle = @import("../arch/handle.zig");
@@ -47,7 +47,7 @@ pub const Phase = enum { restore, encode, plan, chunks };
 
 /// TEST-ONLY: when true, `phases` records `mlx.engine.fault.sites` only inside `.restore`,
 /// excluding post-restore `sp.plan` (`KVCache.growToReservation`) and `sp.chunk` allocations.
-pub var record_restore_only_for_test: if (builtin.is_test) bool else void = if (builtin.is_test) false else {};
+pub var record_restore_only_for_test: if (build_options.test_seams) bool else void = if (build_options.test_seams) false else {};
 
 /// Where a hot-cache lookup restores an arch whose state is not the slot's SSM entries.
 pub const RestoreTarget = @import("../arch/sched_types.zig").RestoreTarget;
@@ -816,10 +816,10 @@ pub fn SlotPrefillFor(comptime MediaEncode: type) type {
             // In every earlier phase no chunks have run yet: abort before evicting cache, donating checkouts, or encoding media.
             if (shouldAbortEarlyOnCancel(sp.phase, slot.cancelled.load(.acquire))) return error.Cancelled;
             if (sp.phase == .restore) {
-                if (comptime builtin.is_test) if (record_restore_only_for_test) {
+                if (comptime build_options.test_seams) if (record_restore_only_for_test) {
                     mlx.engine.fault.sites.paused = false;
                 };
-                defer if (comptime builtin.is_test) if (record_restore_only_for_test) {
+                defer if (comptime build_options.test_seams) if (record_restore_only_for_test) {
                     mlx.engine.fault.sites.paused = true;
                 };
                 if (try sp.restore(host, slot) == .more) return .more;
@@ -1342,7 +1342,7 @@ pub fn SlotPrefillFor(comptime MediaEncode: type) type {
                 sp.chunks_seen += 1;
                 host.queue_mu.lockUncancelable(host.io);
                 defer host.queue_mu.unlock(host.io);
-                if (comptime builtin.is_test) if (host.cancel_after_chunks_for_test) |n| {
+                if (comptime build_options.test_seams) if (host.cancel_after_chunks_for_test) |n| {
                     if (sp.chunks_seen == n) slot.cancelled.store(true, .release);
                 };
                 host.hooks.publish_live_kv_residency(host.raw);

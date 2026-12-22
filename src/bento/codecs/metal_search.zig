@@ -853,7 +853,7 @@ pub fn envEnabled(name: [*:0]const u8) bool {
 
 fn shareGateUpSuh() bool {
     if (share_gate_up_suh_override) |v| return v;
-    if (builtin.is_test) return false;
+    if (build_options.test_seams) return false;
     return envEnabled("SUSHI_ENCODER_SHARE_GATE_UP_SUH");
 }
 
@@ -4395,6 +4395,7 @@ const LdlqUnpack = struct {
 const ldlq_lanes = 2;
 
 const builtin = @import("builtin");
+const build_options = @import("build_options");
 const cblas_row_major: c_int = 101;
 const cblas_no_trans: c_int = 111;
 const cblas_trans: c_int = 112;

@@ -2,7 +2,7 @@
 // Preserves the `mlx_*` call surface backed directly by Sushi Cooler (`src/tensor/route.zig`).
 
 const std = @import("std");
-const builtin = @import("builtin");
+const build_options = @import("build_options");
 const log_mod = @import("log.zig");
 const metal = @import("metal.zig");
 const io_util = @import("io_util.zig");
@@ -251,7 +251,7 @@ fn faultable(comptime name: []const u8, comptime F: type) bool {
 /// TEST-ONLY: whether the armed `fault` fails this call. It fails at the call's entry, before anything runs, as a
 /// refusal of the engine leaves a result slot unassigned.
 inline fn faultAtEntry() bool {
-    return if (comptime builtin.is_test) fault.hit() else false;
+    return if (comptime build_options.test_seams) fault.hit() else false;
 }
 
 const disabled_shape_sentinel: [8]c_int = @splat(0);
@@ -521,22 +521,22 @@ pub fn mlx_array_set(arr: *mlx_array, src: mlx_array) c_int {
 pub var query_count: u64 = 0;
 
 pub inline fn mlx_array_ndim(arr: mlx_array) usize {
-    if (comptime builtin.is_test) query_count += 1;
+    if (comptime build_options.test_seams) query_count += 1;
     if (engine.isOurs(arr)) return engine.ndim(arr);
     return mlxDisabled("mlx_array_ndim", usize);
 }
 pub inline fn mlx_array_shape(arr: mlx_array) [*]const c_int {
-    if (comptime builtin.is_test) query_count += 1;
+    if (comptime build_options.test_seams) query_count += 1;
     if (engine.isOurs(arr)) return engine.shape(arr);
     return mlxDisabled("mlx_array_shape", [*]const c_int);
 }
 pub inline fn mlx_array_size(arr: mlx_array) usize {
-    if (comptime builtin.is_test) query_count += 1;
+    if (comptime build_options.test_seams) query_count += 1;
     if (engine.isOurs(arr)) return engine.size(arr);
     return mlxDisabled("mlx_array_size", usize);
 }
 pub inline fn mlx_array_dtype(arr: mlx_array) mlx_dtype {
-    if (comptime builtin.is_test) query_count += 1;
+    if (comptime build_options.test_seams) query_count += 1;
     if (engine.isOurs(arr)) return engine.dtypeOf(arr);
     return mlxDisabled("mlx_array_dtype", mlx_dtype);
 }
@@ -1029,7 +1029,7 @@ pub fn noGpuBackend() bool {
     if (comptime unit_split.call_cooler_extern) return cooler_call.callTyped("tensor_noGpuBackend", @TypeOf(noGpuBackend), .{});
     if (no_gpu_backend_cache == null) {
         const avail = if (metal.device()) |_| true else |_| false;
-        no_gpu_backend_cache = !avail or (builtin.is_test and testNoGpuEnv());
+        no_gpu_backend_cache = !avail or (build_options.test_seams and testNoGpuEnv());
     }
     return no_gpu_backend_cache.?;
 }
@@ -1193,7 +1193,7 @@ pub const op_count = struct {
 /// TEST-ONLY fault injection: `fault.arm(k)` makes the k-th SUBSEQUENT op (a call that carries a stream and reports
 /// by its `c_int`) or eval fail at its entry, without running, so an ownership audit can walk every error path of a
 /// function without patching it. The result slot is left as a real failure leaves it: unassigned. Compiled only under
-/// `builtin.is_test`, so a release build carries neither the branch nor the symbols.
+/// `build_options.test_seams`, so a release build carries neither the branch nor the symbols.
 /// TEST-ONLY: a fault's recording, for a sweep by site. While `list` is set, every call the fault counts appends its site
 /// in call order and fails none; between a `disarm` and the next `arm` it notes nothing, as an armed fault counts nothing. A site is the stack of the call, hashed over `frames` frames: from the call itself
 /// (`.leaf`), so each op under each caller is a site, or from the sweep's root down (`.root`), so a site is where in the
@@ -1579,7 +1579,7 @@ pub fn latchingFaultFiredForTest() bool {
 pub fn check(ret: c_int) !void {
     _ = op_count.fetchAdd(1, .monotonic);
     if (ret != 0) return error.TensorError;
-    if (comptime builtin.is_test) {
+    if (comptime build_options.test_seams) {
         if (latchFaultHit()) {
             latchMlxError(latch_msg, null);
             return error.TensorError;

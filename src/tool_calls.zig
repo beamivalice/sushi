@@ -1,7 +1,7 @@
 //! Public facade for multi-dialect tool-call parsing, JSON/XML repair, and `tool_choice` validation.
 //! Rank 6 in the `chat-parse-layer` DAG (peer of `think_tags.zig`).
 const std = @import("std");
-const builtin = @import("builtin");
+const build_options = @import("build_options");
 const log = @import("log.zig");
 const reply_tags = @import("reply_tags.zig");
 const tool_syntax = @import("tool_syntax.zig");
@@ -170,7 +170,7 @@ pub fn validateToolChoice(allocator: std.mem.Allocator, choice: ToolChoice, has_
     return .none;
 }
 
-pub const test_hooks = if (builtin.is_test) struct {
+pub const test_hooks = if (build_options.test_seams) struct {
     const xml_hermes = @import("tool_calls/xml_hermes.zig");
     pub const parseHermesToolCall = xml_hermes.parseHermesToolCall;
     pub const parseSelfClosingToolTag = xml_hermes.parseSelfClosingToolTag;

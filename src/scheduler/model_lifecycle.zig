@@ -11,7 +11,7 @@ const model_load = @import("../model_load.zig");
 const sched = @import("../arch/sched.zig");
 const scheduler_mod = @import("../scheduler.zig");
 const static_bill = @import("../billing/static_bill.zig");
-const builtin = @import("builtin");
+const build_options = @import("build_options");
 const bills_policy = @import("../billing/policy.zig");
 const bills_refusal = @import("../billing/refusal.zig");
 const control_plane = @import("control_plane.zig");
@@ -380,7 +380,7 @@ pub fn ensureLoadedOnce(self: *Scheduler, id_or_empty: []const u8, retry_failed:
 
     // ── Stage 2: build + post LoadRequest, wait for completion.
     const cold_disk = coldLoadDisk(self.services.storage, owned_cfg, self.ssm_checkpoint_stride);
-    if (comptime builtin.is_test) owned_cfg.test_skip_warm = self.test_skip_warm;
+    if (comptime build_options.test_seams) owned_cfg.test_skip_warm = self.test_skip_warm;
     try model_load.attachAsyncCpuPreload(entry, cpu_preload);
     defer model_load.detachAsyncCpuPreload(entry);
     var req = LoadRequest{

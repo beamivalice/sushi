@@ -685,11 +685,11 @@ pub fn Rounds(comptime A: type) type {
                         return @floatCast(@as(f64, @floatFromInt(ns)) / 1e6);
                     }
                 }.of;
-                const draft_ms: f32 = if (comptime @import("builtin").is_test)
+                const draft_ms: f32 = if (comptime @import("build_options").test_seams)
                     if (self.drafter_timing) |c| (if (block != null) c.draft_ms else 0) else ms(draft_ns)
                 else
                     ms(draft_ns);
-                const verify_ms: f32 = if (comptime @import("builtin").is_test)
+                const verify_ms: f32 = if (comptime @import("build_options").test_seams)
                     if (self.drafter_timing) |c| c.verifyMs(@intCast(rows)) else ms(verify_ns)
                 else
                     ms(verify_ns);

@@ -7,6 +7,7 @@
 
 const std = @import("std");
 const builtin = @import("builtin");
+const build_options = @import("build_options");
 const log = @import("log.zig");
 const timeline = @import("timeline_trace.zig");
 const expectError = @import("test_expect.zig").expectError;
@@ -454,7 +455,7 @@ var wired_cap_bytes: usize = 0;
 /// Current total `allocatedSize` bytes in `wired = true` sets (protected by `sets_mu`).
 var wired_bytes: usize = 0;
 var any_dirty: std.atomic.Value(bool) = .init(false);
-const CommitTestHook = if (builtin.is_test) struct {
+const CommitTestHook = if (build_options.test_seams) struct {
     var hook: ?*const fn () void = null;
 } else struct {};
 
@@ -515,7 +516,7 @@ pub fn setResidentCapForTest(bytes: usize) usize {
 /// TEST-ONLY: installs or clears a callback invoked at the start of `commitResident()` / `commitSets()`
 /// to verify commit-before-unmap ordering without GPU work.
 pub fn setCommitResidentHookForTest(hook: ?*const fn () void) ?*const fn () void {
-    if (comptime !builtin.is_test) @compileError("test-only");
+    if (comptime !build_options.test_seams) @compileError("test-only");
     const prev = CommitTestHook.hook;
     CommitTestHook.hook = hook;
     return prev;
@@ -535,7 +536,7 @@ pub fn residentDirty() bool {
 }
 
 fn commitSets() void {
-    if (comptime builtin.is_test) {
+    if (comptime build_options.test_seams) {
         if (CommitTestHook.hook) |hook| hook();
     }
     if (!any_dirty.load(.acquire)) return;
@@ -3733,7 +3734,7 @@ pub const Committed = struct {
     /// TEST-ONLY: marks a profiled Metal 4 `Committed`'s `FeedbackBox` as ready with an error and zero GPU timestamps
     /// (matching a GPU fault reported by `MTL4CommitFeedback`).
     pub fn setTestFeedbackError(c: Committed, msg: []const u8) void {
-        if (comptime !builtin.is_test) @compileError("test-only");
+        if (comptime !build_options.test_seams) @compileError("test-only");
         const slot = c.m4 orelse return;
         const box = slot.fb orelse return;
         if (!box.waitReady(5000 * std.time.ns_per_ms)) return;
@@ -4726,7 +4727,7 @@ test "Metal 4 partial progress keeps a later slot quarantined through replacemen
 }
 
 /// Isolate destructive scheduler recovery tests from the process queue.
-pub const TestQueues = if (builtin.is_test) struct {
+pub const TestQueues = if (build_options.test_seams) struct {
     saved: Device,
 
     pub fn install() !TestQueues {

@@ -8,7 +8,7 @@
 //! `pack_update_check` / `--no-update-check` for automatic upstream checks, and cleans up `.loop-download-tmp`
 //! on any failure while leaving any existing `<model_dir>/loop` untouched.
 const std = @import("std");
-const builtin = @import("builtin");
+const build_options = @import("build_options");
 const arch_flags = @import("arch/flags.zig");
 const download_progress = @import("download_progress.zig");
 const FolderId = @import("folder_identity.zig").FolderId;
@@ -646,7 +646,7 @@ fn matchesWeightProbeCached(
     catalog_idx: usize,
     probe: loop_spec.WeightProbe,
 ) bool {
-    if (comptime builtin.is_test) {
+    if (comptime build_options.test_seams) {
         if (test_weight_probe_override) |v| return v;
     }
     const fid = FolderId.of(io, model_path) catch null;
@@ -1507,7 +1507,7 @@ pub fn handleCheck(allocator: Allocator, stream: *http_conn.Conn, body: []const 
 
 /// Test-only helper: waits for all background loop download workers and upstream checks to settle and resets state.
 pub fn resetForTest() void {
-    if (comptime !builtin.is_test) @compileError("test only");
+    if (comptime !build_options.test_seams) @compileError("test only");
     while (true) {
         lock();
         var any_running = false;

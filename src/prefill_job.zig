@@ -818,7 +818,7 @@ pub const PrefillJob = struct {
         // An MLX failure in a previous chunk latched instead of killing the process (#353);
         // abandon this request, keep the server. No checkpoint salvage: the state failed.
         try mlx.checkError();
-        if (comptime @import("builtin").is_test) {
+        if (comptime @import("build_options").test_seams) {
             // Every buffer the last chunk freed is returned once its passes complete.
             _ = mlx.mlx_synchronize(xfm.s);
             var active: usize = 0;

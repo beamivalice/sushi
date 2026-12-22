@@ -1297,7 +1297,7 @@ pub const ModelConfig = struct {
         h.update("sushi-tp-cfg-v1:");
         h.update(self.model_type);
         h.update(&.{0});
-        const ov = if (comptime @import("builtin").is_test) tp_digest_env_for_test else null;
+        const ov = if (comptime @import("build_options").test_seams) tp_digest_env_for_test else null;
         const tp_sum_raw = if (ov) |o| o.tp_sum else if (std.c.getenv("SUSHI_TP_SUM")) |p| std.mem.sliceTo(p, 0) else null;
         const tp_sum_off: u64 = if (tp_sum_raw) |s| @intFromBool(std.ascii.eqlIgnoreCase(s, "off")) else 0;
         const ordered_rs_raw = if (ov) |o| o.ordered_rs else if (std.c.getenv("JACCL_ORDERED_RS")) |p| std.mem.sliceTo(p, 0) else null;

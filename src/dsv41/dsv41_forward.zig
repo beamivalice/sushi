@@ -1330,7 +1330,7 @@ pub fn ensureFullMarkovHead(m: *Model) !void {
 
     var sc = m.scope();
     defer sc.deinit();
-    if (comptime @import("builtin").is_test) types.markov_head_gathers_for_test += 1;
+    if (comptime @import("build_options").test_seams) types.markov_head_gathers_for_test += 1;
     const mh_t = try sc.transpose(ds.markov_head, &.{ 1, 0 });
     const mh_all = try mla.allGatherVocabNative(&sc, mh_t, m.head_plan.?);
     var full = try sc.transpose(mh_all, &.{ 1, 0 });
@@ -1354,7 +1354,7 @@ fn gatherMarkovHead(sc: *Scope, m: *Model, ds: *const w_mod.DsparkW) !A {
         if (tp.isFollower()) return m.full_markov_head orelse ds.markov_head;
         if (m.full_markov_head) |cached| return cached;
     }
-    if (comptime @import("builtin").is_test) types.markov_head_gathers_for_test += 1;
+    if (comptime @import("build_options").test_seams) types.markov_head_gathers_for_test += 1;
     const mh_t = try sc.transpose(ds.markov_head, &.{ 1, 0 });
     const mh_all = try mla.allGatherVocabNative(sc, mh_t, m.head_plan.?);
     const full = try sc.transpose(mh_all, &.{ 1, 0 });

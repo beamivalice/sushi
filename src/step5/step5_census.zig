@@ -356,7 +356,7 @@ fn oneOf(s: []const u8, prefix: []const u8, names: []const []const u8) bool {
 }
 
 fn refuse(name: []const u8, why: []const u8) Error {
-    if (!@import("builtin").is_test) log.err("step5: tensor {s}: {s}\n", .{ name, why });
+    if (!@import("build_options").test_seams) log.err("step5: tensor {s}: {s}\n", .{ name, why });
     return error.UnknownStep5Tensor;
 }
 

@@ -4,7 +4,6 @@ const qwen4_qsa_state = @import("qwen4_qsa_state.zig");
 const qwen4_state = @import("qwen4_state.zig");
 const arch_msl = @import("msl.zig");
 const hc_d8_pick = @import("qwen4_hc_pick.zig");
-const hc_d8_builtin = @import("builtin");
 const hc_d8_device = @import("sushi_device");
 const hc_d8_metal = @import("../metal.zig");
 const hc_d8_catalog = @import("../metallib_resolve_abi.zig");
@@ -395,7 +394,7 @@ pub fn addVerifyPle(self: *Trunk, row: anytype, pw: *const PleWeights, layer: us
     defer _ = mlx.mlx_array_free(add);
     var with_ple = mlx.mlx_array_new();
     errdefer _ = mlx.mlx_array_free(with_ple);
-    if (comptime @import("builtin").is_test) {
+    if (comptime @import("build_options").test_seams) {
         if (qwen4_common.verify_fault_after_ple_row == index) mlx.fault.arm(1);
     }
     try mlx.check(mlx.mlx_add(&with_ple, row.h, add, self.s));
@@ -537,7 +536,7 @@ pub fn addVerifyPleBatch(self: *Trunk, rows: anytype, pw: *const PleWeights, lay
         defer _ = mlx.mlx_array_free(add);
         var with_ple = mlx.mlx_array_new();
         errdefer _ = mlx.mlx_array_free(with_ple);
-        if (comptime @import("builtin").is_test) {
+        if (comptime @import("build_options").test_seams) {
             if (qwen4_common.verify_fault_after_ple_row == i) mlx.fault.arm(1);
         }
         try mlx.check(mlx.mlx_add(&with_ple, row.h, add, self.s));
@@ -1536,7 +1535,7 @@ fn readHcD8Pick(
         if (readHcD8PickFromJson(a, bytes, want_id, reg_id, gen, want_full, want_nu, true)) |v| return v;
     }
 
-    const allow_shipped = if (comptime hc_d8_builtin.is_test) use_shipped_in_test else true;
+    const allow_shipped = if (comptime @import("build_options").test_seams) use_shipped_in_test else true;
     if (allow_shipped) {
         if (readHcD8PickFromJson(a, hc_d8_pick.shipped_picks_json, want_id, reg_id, gen, want_full, want_nu, false)) |v| return v;
     }

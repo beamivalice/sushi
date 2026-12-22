@@ -5,6 +5,7 @@ const std = @import("std");
 const shared_cell = @import("shared_cell.zig");
 const io_util = @import("io_util.zig");
 const builtin = @import("builtin");
+const build_options = @import("build_options");
 const mlx = @import("tensor.zig");
 const log = @import("log.zig");
 const prefix_vfs = @import("prefix/store.zig");
@@ -58,7 +59,7 @@ pub const Fs = struct {
 
     pub fn open(allocator: Allocator, io: std.Io, root: []const u8) !Fs {
         const vfs = try Vfs.open(allocator, io, root, .{});
-        if (builtin.is_test) testing_layers.append(std.heap.page_allocator, .{ .root = root, .vfs = vfs }) catch {};
+        if (build_options.test_seams) testing_layers.append(std.heap.page_allocator, .{ .root = root, .vfs = vfs }) catch {};
         return .{ .allocator = allocator, .io = io, .root = root, .vfs = vfs };
     }
 
@@ -73,7 +74,7 @@ pub const Fs = struct {
 
     pub fn close(self: *Fs) void {
         if (self.borrowed) return;
-        if (builtin.is_test) {
+        if (build_options.test_seams) {
             for (testing_layers.items, 0..) |l, i| if (l.vfs == self.vfs) {
                 _ = testing_layers.swapRemove(i);
                 break;

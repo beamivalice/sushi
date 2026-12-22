@@ -4,6 +4,7 @@
 //! columns. Ported from mlx-serve's `dsv41_engram.zig` (MIT).
 const std = @import("std");
 const builtin = @import("builtin");
+const build_options = @import("build_options");
 const io_util = @import("io_util.zig");
 const log = @import("log.zig");
 const mlx = @import("tensor.zig");
@@ -1513,7 +1514,7 @@ pub const Table = struct {
         }
 
         fn readRange(self: *Job, start: usize, end: usize, parts: usize) !void {
-            if (comptime builtin.is_test) {
+            if (comptime build_options.test_seams) {
                 if (start == 0) first_readers_for_test = parts;
                 peak_readers_for_test = @max(peak_readers_for_test, parts);
             }
@@ -1837,7 +1838,7 @@ pub const Prefetch = struct {
             .heartbeat_ns = if (pool) |p| p.heartbeat_ns else default_heartbeat_ns,
             .timeout_ns = if (pool) |p| p.timeout_ns else default_timeout_ns,
         };
-        if (comptime builtin.is_test) _ = starts_for_test.fetchAdd(1, .monotonic);
+        if (comptime build_options.test_seams) _ = starts_for_test.fetchAdd(1, .monotonic);
         if (pool) |p| {
             if (priority) ReadPool.markPriority(&self.pf_node);
             if (p.submitPrefetch(&self.pf_node)) return self;
@@ -1866,7 +1867,7 @@ pub const Prefetch = struct {
         gpa.free(self.grids);
         gpa.free(self.tables);
         gpa.destroy(self);
-        if (comptime builtin.is_test) if (engram_store.test_hooks.on_prefetch_destroyed) |cb| cb();
+        if (comptime build_options.test_seams) if (engram_store.test_hooks.on_prefetch_destroyed) |cb| cb();
         if (core) |c| PoolCore.fromHandle(c).release();
     }
 
@@ -1999,7 +2000,7 @@ pub const Prefetch = struct {
     }
 
     fn emitSlowReadWarning(snap: DiagSnap) void {
-        if (comptime builtin.is_test) if (engram_store.test_hooks.on_slow_read) |cb| cb(snap);
+        if (comptime build_options.test_seams) if (engram_store.test_hooks.on_slow_read) |cb| cb(snap);
         log.warn("[engram] slow read: layer={d} offset={d} len={d} elapsed_ms={d} in_flight={d}\n", .{
             snap.layer, snap.offset, snap.len, snap.elapsed_ms, snap.in_flight,
         });
@@ -2023,7 +2024,7 @@ pub const Prefetch = struct {
         self.pf_node.pool = null;
         const core = self.pf_node.core;
 
-        if (comptime builtin.is_test) if (engram_store.test_hooks.on_timeout) |cb| cb(snap);
+        if (comptime build_options.test_seams) if (engram_store.test_hooks.on_timeout) |cb| cb(snap);
         if (pool != null and core != null) {
             if (from_finish) {
                 log.warn("[engram] prefetch finish timed out after {d} ms (layer={d}, offset={d}, len={d}) — quarantining prefetch pool\n", .{
@@ -2243,7 +2244,7 @@ threadlocal var first_readers_for_test: usize = 0;
 threadlocal var peak_readers_for_test: usize = 0;
 
 fn preadAll(fd: c_int, dst: []u8, off: u64) bool {
-    if (comptime builtin.is_test) {
+    if (comptime build_options.test_seams) {
         if (engram_store.test_hooks.pread_fn) |hook| return hook(fd, dst, off);
     }
     expert_io.readExact(fd, dst, off) catch return false;

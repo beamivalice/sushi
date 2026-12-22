@@ -603,7 +603,7 @@ pub const Runtime = struct {
     pub fn beginRequest(self: *Runtime, req_slot: u8, req_gen: u32, base: ?kv_offload.Manager.Base) !void {
         if (req_slot >= self.max_slots) return error.InvalidSlot;
         self.manager.beginRequest(req_slot, req_gen, base) catch |e| {
-            if (!@import("builtin").is_test) {
+            if (!@import("build_options").test_seams) {
                 @import("../log.zig").err("[kv-offload] beginRequest(slot={d}, gen={d}, dir={s}) failed: {s}\n", .{
                     req_slot, req_gen, self.manager.opts.dir orelse "<none>", @errorName(e),
                 });
