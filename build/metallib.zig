@@ -92,29 +92,35 @@ pub fn addSushiMetallib(
         "stock_small_b",
         "rdma_coherent",
     };
-    // Post-FC rebalanced unit layout: heaviest generated shards FIRST so Zig schedules them on P-cores immediately
-    // after `gen-metallib`, while keeping shrunk EXL3 units collapsed (`exl3_fz_nax` 2, `exl3_rows_nax` 2,
-    // `exl3_fz_simd` 2, `exl3_rg_simd` 1, `exl3_simd` 1, `exl3_rows_simd` 1) to avoid redundant `metal` + `air-lld`
-    // launches. Each `.metal` unit compiles directly to its own `.metallib` in parallel, then
-    // `xcrun metallib --split-module-without-linking` stitches all parts.
-    const gen_unit_specs = [_]struct { base: []const u8, shards: usize }{
-        .{ .base = "exl3_fz_simd", .shards = 2 },
-        .{ .base = "exl3_fz_nax", .shards = 2 },
-        .{ .base = "exl3_rows_nax", .shards = 2 },
-        .{ .base = "exl3_rg_simd", .shards = 1 },
-        .{ .base = "nax_small", .shards = 1 },
-        .{ .base = "shared_simd", .shards = 1 },
-        .{ .base = "ops_all", .shards = 1 },
-        .{ .base = "exl3_simd", .shards = 1 },
-        .{ .base = "exl3_rows_simd", .shards = 1 },
+    // LPT-balanced unit layout: shard counts break heavy EXL3/NAX stragglers (`exl3_rg_simd` 48s→17s,
+    // `exl3_fz_nax` 39s→17s, `exl3_fz_simd` 38s→14s [6 avoids stride-4 resonance at 4], `nax_small` 26s→11s).
+    // Generated units are split into small `gen_run` buckets (<= 6 heavy dependants each) so Zig's
+    // `std.Io.Threaded.groupAsync` cannot stall a single 46-dependant loop on a synchronous heavy compile
+    // when `busy_count >= ncpu`. Each `.metal` unit compiles directly to its own `.metallib` in parallel,
+    // then `xcrun metallib --split-module-without-linking` stitches all parts.
+    const GenBucket = enum { fz_nax, rg_simd, fz_simd, nax_small, med_rows, light };
+    const gen_unit_specs = [_]struct { base: []const u8, shards: usize, bucket: GenBucket }{
+        .{ .base = "exl3_fz_nax", .shards = 6, .bucket = .fz_nax },
+        .{ .base = "exl3_rg_simd", .shards = 5, .bucket = .rg_simd },
+        .{ .base = "exl3_fz_simd", .shards = 6, .bucket = .fz_simd },
+        .{ .base = "nax_small", .shards = 2, .bucket = .nax_small },
+        .{ .base = "exl3_rows_nax", .shards = 2, .bucket = .med_rows },
+        .{ .base = "shared_simd", .shards = 1, .bucket = .med_rows },
+        .{ .base = "ops_all", .shards = 1, .bucket = .light },
+        .{ .base = "exl3_simd", .shards = 1, .bucket = .light },
+        .{ .base = "exl3_rows_simd", .shards = 1, .bucket = .light },
     };
-    var gen_units: std.ArrayList([]const u8) = .empty;
+    const GenUnit = struct { name: []const u8, bucket: GenBucket };
+    var gen_units: std.ArrayList(GenUnit) = .empty;
     for (gen_unit_specs) |u| {
         if (u.shards == 1) {
-            gen_units.append(b.allocator, u.base) catch @panic("OOM");
+            gen_units.append(b.allocator, .{ .name = u.base, .bucket = u.bucket }) catch @panic("OOM");
         } else {
             for (0..u.shards) |si| {
-                gen_units.append(b.allocator, b.fmt("{s}_p{d}of{d}", .{ u.base, si, u.shards })) catch @panic("OOM");
+                gen_units.append(b.allocator, .{
+                    .name = b.fmt("{s}_p{d}of{d}", .{ u.base, si, u.shards }),
+                    .bucket = u.bucket,
+                }) catch @panic("OOM");
             }
         }
     }
@@ -126,29 +132,35 @@ pub fn addSushiMetallib(
         }
         const mpath = b.fmt("src/{s}/metallib.zig", .{folder});
         deps.buildRootHandle(b).access(b.graph.io, mpath, .{}) catch continue;
-        gen_units.append(b.allocator, b.fmt("arch_{s}_simd", .{folder})) catch @panic("OOM");
+        gen_units.append(b.allocator, .{
+            .name = b.fmt("arch_{s}_simd", .{folder}),
+            .bucket = .light,
+        }) catch @panic("OOM");
     }
 
     const host = b.graph.host;
+    // Keep `.Debug` until Wave A0a eliminates `gen-metallib` sema/LLVM bloat:
+    // empirically `.Debug` = 19s compile + 4s run (23s) vs `.ReleaseSafe` = 27s compile + 0.4s run (27.4s).
+    const gen_opt: std.builtin.OptimizeMode = .Debug;
     const exl3_host_stub = b.createModule(.{
         .root_source_file = b.path("src/metallib_exl3_host.zig"),
         .target = host,
-        .optimize = .Debug,
+        .optimize = gen_opt,
     });
     const gen_device_mod = b.createModule(.{
         .root_source_file = b.path("src/device.zig"),
         .target = host,
-        .optimize = .Debug,
+        .optimize = gen_opt,
     });
     const gen_trellis_spec_mod = b.createModule(.{
         .root_source_file = b.path("src/trellis_spec.zig"),
         .target = host,
-        .optimize = .Debug,
+        .optimize = gen_opt,
     });
     const trellis_gen_mod = b.createModule(.{
         .root_source_file = b.path("src/trellis/root.zig"),
         .target = host,
-        .optimize = .Debug,
+        .optimize = gen_opt,
         .imports = &.{
             .{ .name = "mlx_host", .module = exl3_host_stub },
             .{ .name = "sushi_device", .module = gen_device_mod },
@@ -165,7 +177,7 @@ pub fn addSushiMetallib(
         .root_module = b.createModule(.{
             .root_source_file = b.path("src/metallib_gen_main.zig"),
             .target = host,
-            .optimize = .Debug,
+            .optimize = gen_opt,
             .imports = &.{
                 .{ .name = "build_options", .module = gen_options.createModule() },
                 .{ .name = "sushi_trellis", .module = trellis_gen_mod },
@@ -173,22 +185,56 @@ pub fn addSushiMetallib(
             },
         }),
     });
-    const gen_run = b.addRunArtifact(gen_exe);
-    gen_run.setName("generate sushi.metallib sources");
+    const bucket_tags = comptime std.meta.tags(GenBucket);
+    var gen_runs: [bucket_tags.len]*std.Build.Step.Run = undefined;
+    inline for (bucket_tags, 0..) |tag, i| {
+        const run = b.addRunArtifact(gen_exe);
+        run.setName(b.fmt("generate sushi.metallib sources ({s})", .{@tagName(tag)}));
+        gen_runs[i] = run;
+    }
+    // Let the 3 heaviest EXL3 buckets (6+5+6 = 17 shards) claim P-cores first, then release medium
+    // (`nax_small`, `med_rows`), then the 24 tiny `light`/stock units (0.05s–5s), preventing
+    // `std.Io.Threaded.groupAsync` from stalling heavy shards behind short jobs or synchronous dispatch.
+    inline for (.{ GenBucket.nax_small, GenBucket.med_rows }) |bkt| {
+        gen_runs[@backingInt(bkt)].step.dependOn(&gen_runs[@backingInt(GenBucket.fz_nax)].step);
+        gen_runs[@backingInt(bkt)].step.dependOn(&gen_runs[@backingInt(GenBucket.rg_simd)].step);
+        gen_runs[@backingInt(bkt)].step.dependOn(&gen_runs[@backingInt(GenBucket.fz_simd)].step);
+    }
+    gen_runs[@backingInt(GenBucket.light)].step.dependOn(&gen_runs[@backingInt(GenBucket.nax_small)].step);
+    gen_runs[@backingInt(GenBucket.light)].step.dependOn(&gen_runs[@backingInt(GenBucket.med_rows)].step);
+    const stock_gate = &gen_runs[@backingInt(GenBucket.light)].step;
 
     const link = b.addSystemCommand(&.{ "xcrun", "-sdk", "macosx", "metallib", "--split-module-without-linking" });
     link.setName("metallib stitch sushi.metallib");
     const link_tests = b.addSystemCommand(&.{ "xcrun", "-sdk", "macosx", "metallib", "--split-module-without-linking" });
     link_tests.setName("metallib stitch sushi.metallib (tests)");
 
-    // Defer static stock shaders behind `gen_run` so their 17 short `xcrun metal` jobs (0.2s–4.8s)
+    // Register generated shards before deferred static stock units so the heaviest EXL3/NAX
+    // shards claim P-cores immediately after `gen_runs` instead of waiting behind 17 short stock jobs.
+    for (gen_units.items) |u| {
+        const gen_run = gen_runs[@backingInt(u.bucket)];
+        gen_run.addArg(u.name);
+        const metal_src = gen_run.addOutputFileArg2(b.fmt("sushi_{s}.metal", .{u.name}), .{});
+        const compile = b.addSystemCommand(&custom_metal_flags);
+        compile.setName(b.fmt("metal sushi_{s}.metal", .{u.name}));
+        if (!std.mem.startsWith(u8, u.name, "ops_")) {
+            compile.addArgs(&custom_warn_suppress);
+        }
+        compile.addFileArg2(metal_src, .{});
+        compile.addArg("-o");
+        const part = compile.addOutputFileArg2(b.fmt("sushi_gen_{s}.metallib", .{u.name}), .{});
+        link.addFileArg2(part, .{});
+        link_tests.addFileArg2(part, .{});
+    }
+
+    // Defer static stock shaders behind `gen_runs[.light]` so their 17 short `xcrun metal` jobs (0.05s–5s)
     // do not flood Wave 1 worker slots and starve heavy 60–80s `.o` compile units (`host`, `dsv41`,
     // `bento`, `step5`, `engine`). They still finish in ~5s alongside the generated shaders, well
-    // before `metallib stitch` runs (~45s).
+    // before `metallib stitch` runs.
     for (sushi_units) |stem| {
         const compile = b.addSystemCommand(&metal_flags);
         compile.setName(b.fmt("metal {s}.metal", .{stem}));
-        compile.step.dependOn(&gen_run.step);
+        compile.step.dependOn(stock_gate);
         compile.addArg("-MMD");
         compile.addArg("-MF");
         _ = compile.addDepFileOutputArg2(b.fmt("sushi_{s}.d", .{stem}), .{});
@@ -199,25 +245,11 @@ pub fn addSushiMetallib(
         link.addFileArg2(part, .{});
         link_tests.addFileArg2(part, .{});
     }
-    for (gen_units.items) |unit| {
-        gen_run.addArg(unit);
-        const metal_src = gen_run.addOutputFileArg2(b.fmt("sushi_{s}.metal", .{unit}), .{});
-        const compile = b.addSystemCommand(&custom_metal_flags);
-        compile.setName(b.fmt("metal sushi_{s}.metal", .{unit}));
-        if (!std.mem.startsWith(u8, unit, "ops_")) {
-            compile.addArgs(&custom_warn_suppress);
-        }
-        compile.addFileArg2(metal_src, .{});
-        compile.addArg("-o");
-        const part = compile.addOutputFileArg2(b.fmt("sushi_gen_{s}.metallib", .{unit}), .{});
-        link.addFileArg2(part, .{});
-        link_tests.addFileArg2(part, .{});
-    }
 
     for (mlx_whole_files) |stem| {
         const compile = b.addSystemCommand(&metal_flags);
         compile.setName(b.fmt("metal mlx/{s}.metal", .{stem}));
-        compile.step.dependOn(&gen_run.step);
+        compile.step.dependOn(stock_gate);
         compile.addArg("-MMD");
         compile.addArg("-MF");
         _ = compile.addDepFileOutputArg2(b.fmt("mlx_{s}.d", .{stem}), .{});

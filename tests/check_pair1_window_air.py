@@ -1,8 +1,10 @@
 #!/usr/bin/env python3
 # sushi-test: tier=tool
-"""Compare PAIR1 window specialization in an emitted sushi_exl3_rg_simd.metal unit.
+"""Compare PAIR1 window specialization in an emitted sushi_exl3_rg_simd[_p0of*].metal unit.
 
-Run with the path to the generated Metal file as the only argument. The offline
+Run with an optional path to the generated Metal file (unsharded
+`sushi_exl3_rg_simd.metal` or shard 0 `sushi_exl3_rg_simd_p0of*.metal`). When
+omitted, locates the newest emitted unit under `.zig-cache/o`. The offline
 compiler sees literal function constants in place of Metal's PSO specialization.
 No device or checkpoint is needed.
 """
@@ -55,8 +57,32 @@ def compile_pair(source, rates, mask, reference=False):
         return re.sub(r"!\d+", "!id", body[1])
 
 
-def main(path):
-    source = Path(path).read_text().split("namespace k_1 {")[0]
+def extract_k0(text):
+    end = "} // namespace k_0"
+    if end in text:
+        return text.split(end, 1)[0] + end + "\n"
+    nxt = re.search(r"^namespace k_(?!0\b)\d+ \{", text, re.M)
+    return text[: nxt.start()] if nxt else text
+
+
+def default_unit_path():
+    repo_root = Path(__file__).resolve().parent.parent
+    cache_o = repo_root / ".zig-cache" / "o"
+    candidates = [
+        *cache_o.glob("*/sushi_exl3_rg_simd_p0of*.metal"),
+        *cache_o.glob("*/sushi_exl3_rg_simd.metal"),
+    ]
+    if not candidates:
+        raise FileNotFoundError(
+            "no emitted sushi_exl3_rg_simd[_p0of*].metal found under .zig-cache/o; "
+            "run `zig build sushi-metallib` or pass a path argument"
+        )
+    return max(candidates, key=lambda p: p.stat().st_mtime)
+
+
+def main(path=None):
+    target = Path(path) if path else default_unit_path()
+    source = extract_k0(target.read_text())
     for rates, mask in [((24,), 0xffff), ((48,), 0x3ffff), ((24, 48), 0x40000)]:
         mixed = compile_pair(source, rates, 0x40000)
         fixed = compile_pair(source, rates, mask, reference=len(rates) == 2)
@@ -68,4 +94,4 @@ def main(path):
 
 
 if __name__ == "__main__":
-    main(sys.argv[1])
+    main(sys.argv[1] if len(sys.argv) > 1 else None)
