@@ -5,9 +5,133 @@
 //! old names for these through re-exports.
 
 const std = @import("std");
+const shared_cell = @import("shared_cell.zig");
+
+/// Monotonic generation counter for `ssm_cache.zig` member identity (owned by `.shared_cells`).
+pub const ssm_cache_member_gen_cell = shared_cell.SharedOwned(.shared_cells, std.atomic.Value(u64), "ssm_cache_member_gen", .init(1));
 
 /// The unnamed SSD budget's default ceiling (20 GiB). Must match `disk_placement.DEFAULT_DISK_CAP`.
 pub const DEFAULT_DISK_CAP: u64 = 20 * 1024 * 1024 * 1024;
+pub const DEFAULT_DISK_SLACK: u64 = 2 * 1024 * 1024 * 1024;
+pub const DISK_FREE_RESERVE: u64 = 4 * 1024 * 1024 * 1024;
+pub const FLUSH_PIECE_BYTES: u64 = 2 * 1024 * 1024 * 1024;
+pub const MAX_FLUSH_PIECES: usize = 64;
+pub const DEFAULT_WRITER_PERMIT_BYTES: u64 = 1024 * 1024 * 1024;
+pub const MIN_WRITER_PERMIT_BYTES: u64 = 128 * 1024 * 1024;
+pub const unlimited_cp_stride_floor: usize = 8192;
+pub const ns_name_len = 16;
+
+pub fn permitForRam(ram: u64) u64 {
+    if (ram == 0) return DEFAULT_WRITER_PERMIT_BYTES;
+    return std.math.clamp(ram / 128, MIN_WRITER_PERMIT_BYTES, DEFAULT_WRITER_PERMIT_BYTES);
+}
+
+pub fn freeDiskRoom(free_bytes: u64) u64 {
+    return free_bytes -| DISK_FREE_RESERVE;
+}
+
+pub fn diskBudgetFromFreeSpace(operator_cap: u64, free_bytes: u64) ?u64 {
+    const avail = freeDiskRoom(free_bytes);
+    const budget = if (operator_cap == 0) avail else @min(operator_cap, avail);
+    if (budget == 0) return null;
+    return budget;
+}
+
+pub const DiskBound = enum {
+    formula,
+    cap,
+    free_disk,
+    flag,
+
+    pub fn label(self: DiskBound) []const u8 {
+        return switch (self) {
+            .formula => "the formula",
+            .cap => "20 GB cap",
+            .free_disk => "free disk - 4 GB",
+            .flag => "the flag",
+        };
+    }
+};
+
+pub const DefaultDiskBudget = struct { bytes: u64, bound: DiskBound, cap: u64 };
+
+pub fn resolveDiskBudget(explicit: bool, ask: u64, entries: u32, context: u64, bytes_per_token: u64, free_bytes: u64, held_bytes: u64) ?DefaultDiskBudget {
+    if (explicit) return if (ask == 0) null else .{ .bytes = ask, .bound = .flag, .cap = ask };
+    const formula = @as(u64, entries) *| context *| bytes_per_token +| DEFAULT_DISK_SLACK;
+    const room = freeDiskRoom(free_bytes +| held_bytes);
+    if (room == 0) return null;
+    const cap = @min(formula, DEFAULT_DISK_CAP);
+    var out: DefaultDiskBudget = .{ .bytes = cap, .bound = if (DEFAULT_DISK_CAP < formula) .cap else .formula, .cap = cap };
+    if (room < cap) out = .{ .bytes = room, .bound = .free_disk, .cap = cap };
+    return out;
+}
+
+fn diskBytesToGb(bytes: u64) f64 {
+    return @as(f64, @floatFromInt(bytes)) / (1024.0 * 1024.0 * 1024.0);
+}
+
+pub fn allocatingDiskLine(buf: []u8, plan: DefaultDiskBudget, entries: u32, context: u64, bytes_per_token: u64, dir: []const u8, ask_source: []const u8) []const u8 {
+    const text = if (plan.bound == .flag)
+        std.fmt.bufPrint(buf, "Allocating {d:.1} GB SSD for the prefix cache ({s}) at {s}", .{ diskBytesToGb(plan.bytes), ask_source, dir })
+    else
+        std.fmt.bufPrint(buf, "Allocating {d:.1} GB SSD for the prefix cache ({d} entries x {d} tokens x {d:.1} KB + 2 GB; bound: {s}) at {s}", .{ diskBytesToGb(plan.bytes), entries, context, @as(f64, @floatFromInt(bytes_per_token)) / 1024.0, plan.bound.label(), dir });
+    return text catch buf[0..0];
+}
+
+pub fn diskUsageLine(buf: []u8, used: u64, budget: u64, entries: u64) []const u8 {
+    return std.fmt.bufPrint(buf, "[disk-cache] usage {d:.2} / {d:.1} GB, {d} entries", .{ diskBytesToGb(used), diskBytesToGb(budget), entries }) catch buf[0..0];
+}
+
+pub fn diskOffLine(buf: []u8, free_bytes: u64, dir: []const u8, off_by: ?[]const u8) []const u8 {
+    if (off_by) |source| return std.fmt.bufPrint(buf, "SSD prefix cache OFF: set to 0 by {s}", .{source}) catch buf[0..0];
+    return std.fmt.bufPrint(buf, "SSD prefix cache OFF: {d:.1} GB free at {s} leaves nothing after the 4 GB reserve", .{ diskBytesToGb(free_bytes), dir }) catch buf[0..0];
+}
+
+pub const VolumeSpace = struct { free: u64, total: u64 };
+pub const SpaceProbeFn = *const fn (path: []const u8) ?VolumeSpace;
+pub const InodeSet = std.AutoHashMap(std.Io.File.INode, void);
+
+pub const CacheVolume = struct {
+    path: []u8,
+    name: ?[]u8 = null,
+    space: ?VolumeSpace = null,
+
+    pub fn deinit(self: CacheVolume, allocator: std.mem.Allocator) void {
+        allocator.free(self.path);
+        if (self.name) |name| allocator.free(name);
+    }
+};
+
+pub fn isEntryDirName(name: []const u8) bool {
+    if (name.len < 2 or name[0] != 'e') return false;
+    for (name[1..]) |c| if (!std.ascii.isDigit(c)) return false;
+    return true;
+}
+
+pub fn isPrivateRootName(name: []const u8) bool {
+    if (name.len < 4 or name[0] != 'p') return false;
+    const dash = std.mem.indexOfScalar(u8, name[1..], '-') orelse return false;
+    if (dash == 0 or dash + 2 >= name.len) return false;
+    for (name[1 .. 1 + dash]) |c| if (!std.ascii.isDigit(c)) return false;
+    for (name[2 + dash ..]) |c| if (!std.ascii.isDigit(c)) return false;
+    return true;
+}
+
+pub fn isNamespaceName(name: []const u8) bool {
+    if (name.len != ns_name_len) return false;
+    for (name) |c| if (!std.ascii.isDigit(c) and (c < 'a' or c > 'f')) return false;
+    return true;
+}
+
+pub fn namespaceId(name: []const u8) ?u64 {
+    if (!isNamespaceName(name)) return null;
+    return std.fmt.parseInt(u64, name, 16) catch null;
+}
+
+pub fn namespaceOfRoot(root: []const u8, private_root: bool) u64 {
+    const dir = if (private_root) std.fs.path.dirname(root) orelse return 0 else root;
+    return namespaceId(std.fs.path.basename(dir)) orelse 0;
+}
 
 /// 4-tier setting provenance (`flag > model_key > server_key > default`).
 pub const TierSource = enum { flag, model_key, server_key, default };

@@ -1,5 +1,5 @@
-//! Re-exports of `expert_store.zig`, the name its importers still use.
-const store = @import("expert_store.zig");
+//! Re-exports of `expert_store_types.zig` (client facade over `expert_io_tp.o`).
+const store = @import("expert_store_types.zig");
 
 pub const expert_trellis = store.expert_trellis;
 pub const rateGroupMetaBytes = store.rateGroupMetaBytes;

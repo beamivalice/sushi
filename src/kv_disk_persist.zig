@@ -8,7 +8,18 @@
 const std = @import("std");
 const mlx = @import("tensor.zig");
 const kv_quant = @import("kv_quant.zig");
-const trunk = @import("trunk.zig");
+const kv_cache = @import("kv_cache.zig");
+const ssm_cache = @import("ssm_cache.zig");
+const prefix_aux_types = @import("arch/prefix_aux_types.zig");
+const trunk = struct {
+    pub const KVCacheEntry = kv_cache.KVCacheEntry;
+    pub const KVCacheSnapshot = kv_cache.KVCacheSnapshot;
+    pub const SSMCacheEntrySnapshot = ssm_cache.SSMCacheEntrySnapshot;
+    pub const SSMCheckpoint = ssm_cache.SSMCheckpoint;
+    pub const ThinPolicy = ssm_cache.ThinPolicy;
+    pub const positionDropIndex = ssm_cache.positionDropIndex;
+    pub const QsaHeadMark = prefix_aux_types.QsaHeadMark;
+};
 const prefix_policy = @import("prefix_policy.zig");
 const io_util = @import("io_util.zig");
 const write_stats = @import("disk_write_stats.zig");
@@ -115,7 +126,7 @@ pub const SpecSidecarResult = struct {
 
 pub const SegPrev = types.SegPrev;
 
-pub const SegResult = struct { segs: []SideSeg = &.{}, inherited: u32 = 0, written: u64 = 0 };
+pub const SegResult = types.SegResult;
 
 /// One staged tensor on the way to a safetensors file. `rows` names its token rows, which the content-addressed
 /// layer stores by absolute position, so a rewrite shares the row groups it keeps; plain files ignore it.

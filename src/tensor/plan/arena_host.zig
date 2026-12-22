@@ -16,7 +16,7 @@ const build_options = @import("build_options");
 const log = @import("../../log.zig");
 const core = @import("../core.zig");
 const pool_class = @import("../pool_class.zig");
-const expert_stream = @import("../../expert_stream.zig");
+const expert_stream = @import("../../expert_stream_types.zig");
 const plan_api = @import("plan_api.zig");
 const region = @import("plan_region.zig");
 

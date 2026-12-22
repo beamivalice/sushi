@@ -1,6 +1,7 @@
-const kd = @import("../kv_disk_cache.zig");
-const kd_fs = @import("../kv_disk_fs.zig");
-const disk_placement = @import("../disk_placement.zig");
+const kd = @import("../kv_disk_client.zig");
+const kd_fs = kd.fs_test;
+const disk_placement = @import("../disk_placement_client.zig");
+const kd_fixtures = @import("../kv_disk_cache_fixtures_test.zig");
 const write_stats = @import("../disk_write_stats.zig");
 const log = @import("../log.zig");
 const std = @import("std");
@@ -21,14 +22,14 @@ const NamedTensor = DiskTier.NamedTensor;
 const QsaHistoryResult = DiskTier.QsaHistoryResult;
 const IndexEntry = kd.IndexEntry;
 const PersistOutcome = kd.PersistOutcome;
-const buildHybridEntries = kd.buildHybridEntries;
-const cacheValueAt = kd.cacheValueAt;
-const chunkShareTokens = kd.chunkShareTokens;
-const fillCache = kd.fillCache;
-const freeHybridEntries = kd.freeHybridEntries;
-const makeArange = kd.makeArange;
-const ssmArrVal = kd.ssmArrVal;
-const tmpRoot = kd.tmpRoot;
+const buildHybridEntries = kd_fixtures.buildHybridEntries;
+const cacheValueAt = kd_fixtures.cacheValueAt;
+const chunkShareTokens = kd_fixtures.chunkShareTokens;
+const fillCache = kd_fixtures.fillCache;
+const freeHybridEntries = kd_fixtures.freeHybridEntries;
+const makeArange = kd_fixtures.makeArange;
+const ssmArrVal = kd_fixtures.ssmArrVal;
+const tmpRoot = kd_fixtures.tmpRoot;
 
 /// A test tensor of `shape` filled with `v` (f32). Owned by the caller.
 fn filledArray(shape: []const c_int, v: f32, s: mlx.mlx_stream) !mlx.mlx_array {
@@ -1241,8 +1242,8 @@ test "DiskTier: a QSA overlay error resets the half-built restore" {
         .{ .conv_state = mlx.mlx_array_new(), .ssm_state = mlx.mlx_array_new(), .initialized = false },
     };
     defer freeHybridEntries(&dst);
-    disk_placement.test_qsa_overlay_mismatch = true;
-    defer disk_placement.test_qsa_overlay_mismatch = false;
+    disk_placement.shared().test_qsa_overlay_mismatch = true;
+    defer disk_placement.shared().test_qsa_overlay_mismatch = false;
     try expectError(error.SsmCheckpointLayerMismatch, tier.restoreIntoHybrid(&cache2, &dst, 0, 256, s));
     try testing.expectEqual(@as(usize, 0), cache2.step);
 }

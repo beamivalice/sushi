@@ -1,5 +1,5 @@
 const std = @import("std");
-const shared_cell = @import("shared_cell.zig");
+const cells = @import("expert_io_tp_cells.zig");
 const io_util = @import("io_util.zig");
 const uncached_read = @import("uncached_read.zig");
 const mlx = @import("tensor.zig");
@@ -925,16 +925,8 @@ pub const Lease = struct {
     id: u64,
 };
 
-pub const SharedState = struct {
-    slab_bytes: std.atomic.Value(u64) = .init(0),
-    failed_pin_mu: std.c.pthread_mutex_t = .{},
-    failed_pin_count: std.atomic.Value(usize) = .init(0),
-    failed_pin_gen: std.atomic.Value(u64) = .init(0),
-    failed_pin_slabs: std.ArrayList(*PageSlab) = .empty,
-    aliased_imports: std.atomic.Value(u64) = .init(0),
-    fallback_imports: std.atomic.Value(u64) = .init(0),
-};
-pub const state_cell = shared_cell.Shared(SharedState, "expert_io_state", .{});
+pub const SharedState = cells.ExpertIoSharedState;
+pub const state_cell = cells.expert_io_state_cell;
 pub inline fn shared() *SharedState {
     return state_cell.get();
 }
@@ -955,7 +947,8 @@ pub fn retryUnpinned() void {
     while (true) {
         lockFailedPins();
         var pick: ?usize = null;
-        for (st.failed_pin_slabs.items, 0..) |slab, idx| {
+        for (st.failed_pin_slabs.items, 0..) |raw_slab, idx| {
+            const slab: *PageSlab = @ptrCast(@alignCast(raw_slab));
             if (slab.last_retry_gen < gen) {
                 pick = idx;
                 break;
@@ -965,7 +958,7 @@ pub fn retryUnpinned() void {
             unlockFailedPins();
             return;
         };
-        const slab = st.failed_pin_slabs.items[idx];
+        const slab: *PageSlab = @ptrCast(@alignCast(st.failed_pin_slabs.items[idx]));
         slab.last_retry_gen = gen;
         if (wired_pin.retryPin(slab.bytes.ptr, slab.bytes.len, &slab.pin_state)) {
             _ = st.failed_pin_slabs.swapRemove(idx);
@@ -1008,7 +1001,7 @@ pub const PageSlab = struct {
         if (pin_state == .failed) {
             lockFailedPins();
             defer unlockFailedPins();
-            if (st.failed_pin_slabs.append(std.heap.c_allocator, slab)) |_| {
+            if (st.failed_pin_slabs.append(std.heap.c_allocator, @ptrCast(slab))) |_| {
                 _ = st.failed_pin_count.fetchAdd(1, .acq_rel);
             } else |_| {}
         }
@@ -1034,7 +1027,7 @@ pub const PageSlab = struct {
                 lockFailedPins();
                 defer unlockFailedPins();
                 for (st.failed_pin_slabs.items, 0..) |s, idx| {
-                    if (s == self) {
+                    if (s == @as(*anyopaque, @ptrCast(self))) {
                         _ = st.failed_pin_slabs.swapRemove(idx);
                         _ = st.failed_pin_count.fetchSub(1, .acq_rel);
                         break;

@@ -23,7 +23,7 @@ pub fn flushResident(entry: sched.LoadedView, why: []const u8) void {
 }
 
 /// A finished request may leave restore points held in RAM: the idle flush is armed.
-pub fn publishLive(sch: sched.PublishCtx, slot: *sched.SlotView, hc: *@import("../prefix_cache.zig").HotPrefixCache, _: []const u32) void {
+pub fn publishLive(sch: sched.PublishCtx, slot: *sched.SlotView, hc: *@import("../prefix_cache_client.zig").HotPrefixCache, _: []const u32) void {
     if (loopCdSkipsPrefixCache(slot)) return;
     if (hc.disk) |*d| if (d.hold_stride != 0) sch.live_unflushed.store(true, .release);
 }
@@ -292,11 +292,11 @@ pub fn restoreTarget(slot: *sched.SlotView, _: *Trunk) ?sched.RestoreTarget {
 
 /// Prevents non-thinking requests under `cd_omega > 0` from writing non-CD checkpoints to SSD.
 pub fn writeThrough(
-    _: *@import("../prefix_cache.zig").HotPrefixCache,
+    _: *@import("../prefix_cache_client.zig").HotPrefixCache,
     slot: *sched.SlotView,
     _: *?u64,
     _: []const u32,
-    _: @import("../prefix_cache.zig").MediaStamp,
+    _: @import("../prefix_cache_client.zig").MediaStamp,
     _: []trunk_mod.SSMCheckpoint,
     _: bool,
     _: mlx.mlx_stream,
@@ -306,7 +306,7 @@ pub fn writeThrough(
 
 /// Prevents non-thinking requests under `cd_omega > 0` from committing non-CD states into RAM/SSD.
 pub fn commitOwn(
-    hc: *@import("../prefix_cache.zig").HotPrefixCache,
+    hc: *@import("../prefix_cache_client.zig").HotPrefixCache,
     slot: *sched.SlotView,
     gen: ?*@import("../generate.zig").Generator,
     _: []const u32,
@@ -422,7 +422,7 @@ test "qwen4_sched: non-thinking requests under LoopCD (cd_omega > 0) skip prefix
     slot.enable_thinking = false;
     try std.testing.expect(loopCdSkipsPrefixCache(&slot));
 
-    var hc = @import("../prefix_cache.zig").HotPrefixCache.initWithMem(std.testing.allocator, 0, 0);
+    var hc = @import("../prefix_cache_client.zig").HotPrefixCache.initWithMem(std.testing.allocator, 0, 0);
     defer hc.deinit();
     var eid: ?u64 = null;
     try std.testing.expect(writeThrough(&hc, &slot, &eid, &.{}, .{}, &.{}, true, .{ .ctx = null }));

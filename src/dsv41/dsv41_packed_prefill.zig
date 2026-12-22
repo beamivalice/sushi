@@ -1,7 +1,7 @@
 //! Cold text spans on the resident Cooler trunk. PackedGroup calls once before
 //! its checkpoint and again for the sampled suffix, possibly with fewer rows.
 const mlx = @import("../tensor.zig");
-const tp = @import("../tp.zig");
+const tp = @import("../tp_types.zig");
 const trunk = @import("../trunk.zig");
 const plan = @import("../tensor/plan/plan_api.zig");
 const job = @import("../prefill_job.zig");

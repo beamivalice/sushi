@@ -959,7 +959,7 @@ pub const Model = struct {
 
     fn resolveOffloadDir(io: std.Io, buf: *[std.fs.max_path_bytes]u8) []const u8 {
         var override_buf: [std.fs.max_path_bytes]u8 = undefined;
-        return @import("../disk_placement.zig").kvOffloadDir(@import("../runtime_state.zig").activeKvOffloadDir(io, &override_buf), buf);
+        return @import("../disk_placement_client.zig").kvOffloadDir(@import("../runtime_state.zig").activeKvOffloadDir(io, &override_buf), buf);
     }
 
     threadlocal var fail_warmup_for_test = false;
@@ -1023,7 +1023,7 @@ pub const Model = struct {
                 .max_slots = max_slots,
                 .max_pages = max_pages,
                 .dir = dir,
-            }) catch |err| return @import("../disk_placement.zig").kvOffloadInitError(dir, err);
+            }) catch |err| return @import("../disk_placement_client.zig").kvOffloadInitError(dir, err);
         } else null;
         errdefer if (kv_off) |rt| rt.destroy();
         if (api.streamIsGpu(s)) {

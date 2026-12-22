@@ -1,7 +1,7 @@
 //! The hyper-connection stage kernels (mix, collapse and norm, split, expand) Sushi Cooler's archs share. Each
 //! launch takes a stream and returns arrays the caller frees.
 const std = @import("std");
-const shared_cell = @import("shared_cell.zig");
+const kernel_cells = @import("kernel_cells.zig");
 const msl = @import("kernels/msl/hc.zig");
 const mlx = @import("tensor.zig");
 const metal_def = @import("metal_def.zig");
@@ -264,13 +264,10 @@ pub const HC_EXPAND_SOURCE =
 var hc_expand_def = Def{ .name = "sushi_hc_expand", .ins = &.{ "x", "y", "post", "comb" }, .outs = &.{"out"}, .source = HC_EXPAND_SOURCE };
 
 /// Threads a hyper-connection threadgroup runs; an arch's probe halves it where the GPU caps register-heavy kernels lower.
-pub const hc_tg_widest: usize = 1024;
-pub const HcMixTile = struct { rows: usize, cols: usize };
-pub const SharedState = struct {
-    hc_tg: usize = hc_tg_widest,
-    hc_mix_tile: HcMixTile = .{ .rows = 2, .cols = 12 },
-};
-pub const state_cell = shared_cell.Shared(SharedState, "hc_kernels_state", .{});
+pub const hc_tg_widest: usize = kernel_cells.hc_tg_widest;
+pub const HcMixTile = kernel_cells.HcMixTile;
+pub const SharedState = kernel_cells.HcKernelsState;
+pub const state_cell = kernel_cells.hc_kernels_state_cell;
 pub inline fn shared() *SharedState {
     return state_cell.get();
 }

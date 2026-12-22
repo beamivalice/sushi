@@ -2,7 +2,6 @@
 //! Every call takes an absolute path under the tier root and routes it through `Store`.
 
 const std = @import("std");
-const shared_cell = @import("shared_cell.zig");
 const io_util = @import("io_util.zig");
 const builtin = @import("builtin");
 const build_options = @import("build_options");
@@ -18,7 +17,7 @@ const expectError = @import("test_expect.zig").expectError;
 const Allocator = std.mem.Allocator;
 const Vfs = prefix_vfs.Store;
 
-pub const delete_failures_cell = shared_cell.Shared(std.atomic.Value(u64), "kv_disk_fs_delete_failures", .init(0));
+pub const delete_failures_cell = @import("kv_cache_io_cells.zig").kv_disk_fs_delete_failures_cell;
 
 /// Number of VFS `unlink` / `deleteTree` failures (excluding `FileNotFound`).
 pub fn deleteFailures() u64 {

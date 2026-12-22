@@ -11,7 +11,7 @@ const plan_trace = @import("../tensor/plan/plan_trace.zig");
 const kv_cache = @import("../kv_cache.zig");
 const ssm_cache = @import("../ssm_cache.zig");
 const kv_quant = @import("../kv_quant.zig");
-const expert_stream = @import("../expert_stream.zig");
+const expert_stream = @import("../expert_stream_types.zig");
 const log = @import("../log.zig");
 const mrope = @import("../mrope.zig");
 const mtp_mod = @import("../mtp.zig");
@@ -1160,7 +1160,7 @@ const DryWarmSession = struct {
 
 fn dryWarmEligible(xfm: *Trunk) ?*Plans {
     const p = qwen4_state.ofConst(xfm).plans orelse qwen4_state.ofConst(xfm).recorded orelse return null;
-    if (core.isSealed() or @import("../tp.zig").on()) return null;
+    if (core.isSealed() or @import("../tp_types.zig").on()) return null;
     if (xfm.moe_layers == null) return null;
     return p;
 }
@@ -3167,7 +3167,7 @@ test "qwen4 plan: envelopeKey normalizes joined, ids_cap, and logits_rows" {
 
 test "qwen4 plan: envelopeKeyFor invalidates when engine.cache_bias or expert_plan.pick_tolerance toggles (N392-03)" {
     const t = std.testing;
-    const expert_plan = @import("../expert_plan.zig");
+    const expert_plan = @import("../expert_plan_types.zig");
     const saved_tol = expert_plan.shared().pick_tolerance;
     defer expert_plan.shared().pick_tolerance = saved_tol;
     expert_plan.shared().pick_tolerance = 0;

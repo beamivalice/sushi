@@ -28,7 +28,7 @@
 //! and nothing is allocated.
 
 const std = @import("std");
-const shared_cell = @import("shared_cell.zig");
+const kernel_cells = @import("kernel_cells.zig");
 const mlx = @import("tensor.zig");
 const safetensors = @import("safetensors.zig");
 const log = @import("log.zig");
@@ -94,10 +94,8 @@ fn imatrixNamingFor(model_type: []const u8) ?Naming {
     return vt.offline.imatrix_naming;
 }
 
-pub const SharedState = struct {
-    rows_request: ?usize = null,
-};
-pub const state_cell = shared_cell.Shared(SharedState, "imatrix_state", .{});
+pub const SharedState = kernel_cells.ImatrixState;
+pub const state_cell = kernel_cells.imatrix_state_cell;
 pub inline fn shared() *SharedState {
     return state_cell.get();
 }

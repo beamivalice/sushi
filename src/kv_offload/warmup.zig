@@ -8,33 +8,11 @@ const std = @import("std");
 const types = @import("types.zig");
 const pool_mod = @import("pool.zig");
 
-pub const budget_percent: u64 = 15;
-
-/// Slabs one request's warm-up may touch: `15% * n_slabs / active_reqs` (`active_reqs == 0` counts as one).
-pub fn budgetSlabs(n_slabs: u32, active_reqs: u32) u32 {
-    const cap = @as(u64, n_slabs) * budget_percent / 100;
-    return @intCast(cap / @max(active_reqs, 1));
-}
-
-pub const TailPlan = struct {
-    /// First page id of the warmed tail (per layer).
-    first_page: u32,
-    /// Pages per layer to warm.
-    pages_per_layer: u32,
-
-    pub fn total(p: TailPlan, layers: u32) u64 {
-        return @as(u64, p.pages_per_layer) * layers;
-    }
-};
-
-/// The tail of a `total_pages`-page prefill across `layers` offloaded layers that fits the warm-up budget.
-pub fn tailPlan(total_pages: u32, layers: u32, n_slabs: u32, active_reqs: u32) TailPlan {
-    const budget = budgetSlabs(n_slabs, active_reqs);
-    const per_layer: u32 = if (layers == 0) 0 else @min(total_pages, budget / layers);
-    return .{ .first_page = total_pages - per_layer, .pages_per_layer = per_layer };
-}
-
-pub const Touch = enum { touched, absent, capped };
+pub const budget_percent = types.warmup_budget_percent;
+pub const budgetSlabs = types.warmupBudgetSlabs;
+pub const TailPlan = types.TailPlan;
+pub const tailPlan = types.warmupTailPlan;
+pub const Touch = types.WarmupTouch;
 
 /// Spends one request's warm-up budget on resident pages. Never reads SSD: an absent page stays absent.
 pub const Warmer = struct {

@@ -14,7 +14,7 @@
 const std = @import("std");
 const api = @import("../tensor/api.zig");
 const arch_kv = @import("../arch/kv_offload.zig");
-const kv_offload = @import("../kv_offload/mod.zig");
+const kv_offload = @import("../kv_offload_client.zig");
 const governor_mod = @import("../ssd_io_governor.zig");
 const mlx = @import("../tensor.zig");
 const metal_def = @import("../metal_def.zig");
@@ -623,7 +623,7 @@ pub const Runtime = struct {
         var need_abort = false;
         errdefer if (need_abort) Engine.abortCallback(self, 0);
         if (!use_prefill) {
-            const ws = try self.manager.ring.acquire(10_000 * std.time.ns_per_ms);
+            const ws = try self.manager.ringPtr().acquire(10_000 * std.time.ns_per_ms);
             need_abort = true;
             win_slot = ws;
             win_idx = ws.index;
@@ -691,10 +691,10 @@ pub const Runtime = struct {
                 fres = try self.manager.fetchPrefill(job.req_slot, job.layer_ord, self.upage_list[0..n_pages], self.upage_phys[0..n_pages], null);
                 const dst_all: [*]u8 = self.prefill_slab_ext.ptr;
                 for (0..n_pages) |pi| {
-                    const src = self.manager.pool.slabBytes(self.upage_phys[pi]);
+                    const src = self.manager.poolPtr().slabBytes(self.upage_phys[pi]);
                     @memcpy(dst_all[pi * @as(usize, self.geometry.page_bytes) ..][0..src.len], src);
                 }
-                for (self.upage_phys[0..n_pages]) |s| self.manager.pool.unpinSlab(s);
+                for (self.upage_phys[0..n_pages]) |s| self.manager.poolPtr().unpinSlab(s);
             }
         } else if (n_pages > 0) {
             fres = try self.manager.fetch(job.req_slot, job.layer_ord, self.upage_list[0..n_pages], self.upage_phys[0..n_pages], job.win_slot);

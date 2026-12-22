@@ -47,7 +47,7 @@ const testing = std.testing;
 const server_state = @import("server_state.zig");
 const runtime_state = @import("runtime_state.zig");
 const json_text = @import("text/json_text.zig");
-const disk_placement = @import("disk_placement.zig");
+const disk_placement = @import("disk_placement_client.zig");
 const http_conn = @import("http_conn.zig");
 const request_policy = @import("request_policy.zig");
 const request_admission = @import("request_admission.zig");
@@ -449,7 +449,7 @@ const ModelRowSnapshot = union(enum) {
     /// Captures everything needed to render `entry` using memory only (`arena` owns every copy).
     /// Caller holds `registry.mutex`.
     fn capture(arena: std.mem.Allocator, entry: *LoadedModel) !ModelRowSnapshot {
-        const tp = @import("tp.zig");
+        const tp = @import("tp_types.zig");
         const tp_lost = tp.isLost() and !tp.leaving();
         if (!tp_lost and entry.state == .ready and entry.config != null and entry.chat_config != null) {
             const config = entry.config.?;
@@ -1025,13 +1025,13 @@ fn estimateForPreview(
             });
             const conc = @max(cfg.max_concurrent, 1);
             const mtp_choice = model_settings.MtpChoice.resolve(if (server_state.shared().global_scheduler) |sch| sch.mtp else null, o.mtp, model_settings.default_mtp);
-            const is_streamed_preview = @import("expert_plan.zig").expertStreamingEngaged(supports_streaming, cfg.expertStreamingRequired(), budget.bytes);
+            const is_streamed_preview = @import("expert_plan_types.zig").expertStreamingEngaged(supports_streaming, cfg.expertStreamingRequired(), budget.bytes);
             cfg.stream_mtp_head = if (mtp_choice.on) blk_mtp: {
                 const ships = arch_serve.shipsHead(io, allocator, cfg, path) orelse sm.has_mtp;
                 if (!ships) break :blk_mtp false;
                 if (is_streamed_preview) {
                     const geometry = cfg.expertGeometry();
-                    const layout = @import("expert_plan.zig").quant.streamingLayoutOfDirRange(allocator, io, cfg.model_type, path, geometry.layers, geometry.first_moe_layer, geometry.last_moe_layer_excl) catch break :blk_mtp false;
+                    const layout = @import("expert_plan_types.zig").quant.streamingLayoutOfDirRange(allocator, io, cfg.model_type, path, geometry.layers, geometry.first_moe_layer, geometry.last_moe_layer_excl) catch break :blk_mtp false;
                     if (!@import("model_load/settings.zig").headLayoutSupported(cfg, layout)) break :blk_mtp false;
                 }
                 break :blk_mtp true;
@@ -3562,7 +3562,7 @@ test "issue #1155: /v1/models, /v1/models/{id}, and /props expose the aliased se
 
 test "renderModelEntry reports state error TpLost instead of ready when tp.isLost() is true" {
     const t = std.testing;
-    const tp = @import("tp.zig");
+    const tp = @import("tp_types.zig");
     const prev_hook = tp.swapOnLostHook(null);
     defer tp.setOnLostHook(prev_hook);
     defer tp.deinit();

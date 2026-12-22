@@ -181,7 +181,7 @@ test "qwen vision: qwen4_encode_plan.run acquires the wide-arena tail lease when
     const a = std.testing.allocator;
     const core = @import("../tensor/core.zig");
     const expectError = @import("../test_expect.zig").expectError;
-    const expert_stream = @import("../expert_stream.zig");
+    const expert_stream = @import("../expert_stream_types.zig");
 
     var we = try qwen_vision.tinyTowerOnEngine();
     defer we.deinit();

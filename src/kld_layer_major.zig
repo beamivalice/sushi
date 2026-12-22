@@ -15,7 +15,7 @@ const kld = @import("kld.zig");
 const fixture_mod = @import("kld_fixture.zig");
 const util = @import("kld_capture_util.zig");
 const calib = @import("kld_calib.zig");
-const expert_metrics = @import("expert_stream/metrics.zig");
+const expert_metrics = @import("expert_stream_types.zig");
 const tokenizer_mod = @import("text_chat.zig").tokenizer;
 const Arr = mlx.mlx_array;
 
@@ -104,7 +104,7 @@ pub fn checkBatch(budget: u64, floor: u64, reserve: u64, carried: u64, rows: u64
 }
 
 pub fn checkDiskSpace(path: []const u8, needed: u64, comptime disk_err: anyerror) !void {
-    if (@import("disk_placement.zig").volumeSpace(path)) |space| if (space.free < needed +| (16 << 30)) {
+    if (@import("disk_placement_client.zig").volumeSpace(path)) |space| if (space.free < needed +| (16 << 30)) {
         @import("log.zig").err("[kld] layer-major: {d} GB still to write, {d} GB free (16 GiB margin)\n", .{
             needed / 1_000_000_000,
             space.free / 1_000_000_000,

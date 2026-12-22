@@ -7,13 +7,27 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const build_options = @import("build_options");
-const shared_cell = @import("shared_cell.zig");
 const io_util = @import("io_util.zig");
 const xxh3 = @import("xxh3.zig");
 const prefix_vfs = @import("prefix/store.zig");
 const mlx = @import("tensor.zig");
 const kv_quant = @import("kv_quant.zig");
-const trunk = @import("trunk.zig");
+const kv_cache = @import("kv_cache.zig");
+const ssm_cache = @import("ssm_cache.zig");
+const prefix_aux_types = @import("arch/prefix_aux_types.zig");
+const trunk = struct {
+    pub const KVCache = kv_cache.KVCache;
+    pub const KVCacheEntry = kv_cache.KVCacheEntry;
+    pub const KVCacheSnapshot = kv_cache.KVCacheSnapshot;
+    pub const newEmptyKVEntry = kv_cache.newEmptyKVEntry;
+    pub const resetKVEntry = kv_cache.resetKVEntry;
+    pub const SSMCacheEntry = ssm_cache.SSMCacheEntry;
+    pub const SSMCacheEntrySnapshot = ssm_cache.SSMCacheEntrySnapshot;
+    pub const SSMCheckpoint = ssm_cache.SSMCheckpoint;
+    pub const restoreSsmCheckpointWith = ssm_cache.restoreSsmCheckpointWith;
+    pub const ssmSnapshotDeinit = ssm_cache.ssmSnapshotDeinit;
+    pub const QsaHeadMarkSet = prefix_aux_types.QsaHeadMarkSet;
+};
 const mlx_pages = @import("tensor_pages.zig");
 const log = @import("log.zig");
 const timeline = @import("timeline_trace.zig");
@@ -23,6 +37,7 @@ const safetensors = @import("safetensors.zig");
 const kv_disk_fs = @import("kv_disk_fs.zig");
 const types = @import("kv_disk_types.zig");
 const kv_disk_index = @import("kv_disk_index.zig");
+const err_name = @import("err_name.zig");
 
 const mod = @This();
 
@@ -42,13 +57,13 @@ const commonPrefixLen = types.commonPrefixLen;
 /// it over.
 pub const PointSink = struct {
     ctx: *anyopaque,
-    dest: *const fn (ctx: *anyopaque, li: usize, field: u1, row: usize, t: vt.Named) anyerror!?[]u8,
+    dest: *const fn (ctx: *anyopaque, li: usize, field: u1, row: usize, t: vt.Named) err_name.Result(?[]u8),
     /// Optional sink for unsegmented `.aux` tensors (e.g. Mistral 5 MTP handover `l0.aux`).
-    aux_dest: ?*const fn (ctx: *anyopaque, li: usize, t: vt.Named) anyerror!?[]u8 = null,
+    aux_dest: ?*const fn (ctx: *anyopaque, li: usize, t: vt.Named) err_name.Result(?[]u8) = null,
     /// Optional alternate snapshot layer count accepted from the point file (e.g. DSV4.1 with vs without DSpark stages).
     alt_n_layers: ?usize = null,
     /// Optional metadata callback invoked once the point file's `layers` header is validated.
-    on_meta: ?*const fn (ctx: *anyopaque, file_layers: usize) anyerror!void = null,
+    on_meta: ?*const fn (ctx: *anyopaque, file_layers: usize) err_name.Result(void) = null,
 };
 
 /// A read's stream, and the handles a read makes without one (maps, vectors) on that stream's side until `end`. Every
@@ -100,7 +115,7 @@ pub const PointRead = struct {
             return error.DiskCacheSsmLayerMismatch;
         }
         r.file_layers = recorded;
-        if (r.sink.on_meta) |cb| try cb(r.sink.ctx, recorded);
+        if (r.sink.on_meta) |cb| try cb(r.sink.ctx, recorded).unwrap();
         const k = metaValue(pairs, "grown") orelse "0";
         r.grown = std.fmt.parseInt(u32, k, 10) catch return error.DiskCacheCorruptSsm;
     }
@@ -116,7 +131,7 @@ pub const PointRead = struct {
         if (std.mem.eql(u8, name, "aux")) {
             if (r.segment > 0) return error.DiskCacheCorruptSsm;
             const cb = r.sink.aux_dest orelse return error.DiskCacheCorruptSsm;
-            return cb(r.sink.ctx, li, t);
+            return cb(r.sink.ctx, li, t).unwrap();
         }
         const field: u1 = if (std.mem.eql(u8, name, "conv")) 0 else if (std.mem.eql(u8, name, "ssm")) 1 else return error.DiskCacheCorruptSsm;
         // A growing array's rows past the segments sit in the point's own file (`encodePoint`); a fixed one is whole.
@@ -133,7 +148,7 @@ pub const PointRead = struct {
             const span_off = std.math.mul(usize, @as(usize, grown), r.span) catch return error.DiskCacheCorruptSsm;
             break :blk span_off / div;
         } else 0;
-        return r.sink.dest(r.sink.ctx, li, field, row, t);
+        return r.sink.dest(r.sink.ctx, li, field, row, t).unwrap();
     }
 };
 
@@ -492,20 +507,10 @@ const MAX_PARALLEL_RESTORE_WORKERS: usize = 8;
 const VFS_AXIS_SHIFT: u5 = 24;
 const VFS_MAX_TENSORS_MASK: u32 = (1 << 24) - 1;
 
-/// Test-visible observability counters for parallel direct-pread DiskTier restores.
-pub const ParallelRestoreStats = struct {
-    waves: std.atomic.Value(u64) = .init(0),
-    nocache_fds: std.atomic.Value(u64) = .init(0),
-    readahead_off_fds: std.atomic.Value(u64) = .init(0),
-    symlink_rejections: std.atomic.Value(u64) = .init(0),
-    emfile_fallbacks: std.atomic.Value(u64) = .init(0),
-};
-pub const SharedState = struct {
-    parallel_restore_stats: ParallelRestoreStats = .{},
-    test_force_sequential: std.atomic.Value(bool) = .init(false),
-    test_force_emfile: std.atomic.Value(bool) = .init(false),
-};
-pub const state_cell = shared_cell.Shared(SharedState, "kv_disk_restore_state", .{});
+const kv_cells = @import("kv_cache_io_cells.zig");
+pub const ParallelRestoreStats = kv_cells.ParallelRestoreStats;
+pub const SharedState = kv_cells.KvDiskRestoreSharedState;
+pub const state_cell = kv_cells.kv_disk_restore_state_cell;
 pub inline fn shared() *SharedState {
     return state_cell.get();
 }
@@ -1851,13 +1856,13 @@ pub fn Ops(comptime DiskTier: type, comptime prefix_arch: type) type {
                     } else |_| return error.DiskCacheQsaHistoryGap;
                 }
             }
-            if (disk_placement.test_qsa_overlay_mismatch) {
+            if (disk_placement.shared().test_qsa_overlay_mismatch) {
                 if (qsa_overlay) |*q| q.deinit(self.allocator);
                 qsa_overlay = .{ .pos = 0, .layers = try self.allocator.alloc(trunk.SSMCacheEntrySnapshot, 0) };
             }
             try restoreKvInto(self, cache, e, cp_pos, s);
             errdefer cache.truncate(0, s) catch {};
-            try trunk.restoreSsmCheckpoint(ssm_entries, &cp, s);
+            try trunk.restoreSsmCheckpointWith(ssm_entries, &cp, s, prefix_arch.aux.ssmHooks());
             errdefer {
                 for (ssm_entries) |*ent| {
                     _ = mlx.mlx_array_free(ent.conv_state);
@@ -1903,7 +1908,7 @@ pub fn Ops(comptime DiskTier: type, comptime prefix_arch: type) type {
             defer cp.deinit(self.allocator);
             try restoreKvInto(self, cache, e, cp_pos, s);
             errdefer cache.truncate(0, s) catch {};
-            try trunk.restoreSsmCheckpoint(ssm_entries, &cp, s);
+            try trunk.restoreSsmCheckpointWith(ssm_entries, &cp, s, prefix_arch.aux.ssmHooks());
             e.last_used = index.bump(self);
             e.meta_dirty = true;
             return cp_pos;
@@ -1970,6 +1975,18 @@ pub fn Ops(comptime DiskTier: type, comptime prefix_arch: type) type {
 
             pub fn bytesLeft(job: *const PointJob) u64 {
                 return job.reader.left;
+            }
+
+            pub fn bytesTotal(job: *const PointJob) u64 {
+                return job.bytes;
+            }
+
+            pub fn pointPos(job: *const PointJob) u32 {
+                return job.pos;
+            }
+
+            pub fn entryId(job: *const PointJob) u64 {
+                return job.id;
             }
 
             pub fn deinit(job: *PointJob) void {

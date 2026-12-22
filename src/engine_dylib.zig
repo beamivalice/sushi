@@ -33,7 +33,6 @@ const expectError = @import("test_expect.zig").expectError;
 pub const tensor = @import("tensor.zig");
 pub const unit_split = @import("unit_split.zig");
 pub const unit_call = @import("unit_call.zig");
-const shared_all = @import("shared_all.zig");
 const shared_cell = @import("shared_cell.zig");
 const metrics_mod = @import("metrics.zig");
 const model_discovery = @import("model_discovery.zig");
@@ -50,7 +49,6 @@ pub const host_cells = .{
 };
 
 pub fn keepUnitSharedCells() void {
-    shared_all.keep();
     shared_cell.keepAll(host_cells);
     if (comptime unit_split.units_enabled) {
         if (comptime !unit_split.isLocal(.shared_cells)) {
@@ -64,6 +62,18 @@ pub fn keepUnitSharedCells() void {
         if (comptime !unit_split.isLocal(.cooler)) {
             const keep_cooler = @extern(*const fn () callconv(.c) void, .{ .name = "sushi_cooler_keep_shared" });
             keep_cooler();
+        }
+        if (comptime !unit_split.isLocal(.trellis)) {
+            const keep_trellis = @extern(*const fn () callconv(.c) void, .{ .name = "sushi_trellis_keep_shared" });
+            keep_trellis();
+        }
+        if (comptime !unit_split.isLocal(.kv_cache_io)) {
+            const keep_kv = @extern(*const fn () callconv(.c) void, .{ .name = "sushi_kv_cache_io_keep_shared" });
+            keep_kv();
+        }
+        if (comptime !unit_split.isLocal(.expert_io_tp)) {
+            const keep_exp = @extern(*const fn () callconv(.c) void, .{ .name = "sushi_expert_io_tp_keep_shared" });
+            keep_exp();
         }
         if (comptime !unit_split.isLocal(.scheduler)) {
             const keep_scheduler = @extern(*const fn () callconv(.c) void, .{ .name = "sushi_scheduler_keep_shared" });

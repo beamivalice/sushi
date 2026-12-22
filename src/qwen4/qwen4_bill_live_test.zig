@@ -291,14 +291,14 @@ test "SSD-first is gated on a DISK TIER: with --prefix-cache-disk off, qwen4_exp
     defer bills_machine.staticCeilingOverride().* = orig_ceiling;
     bills_machine.staticCeilingOverride().* = 109_395 * (1 << 20);
 
-    try t.expect(!prefix_cache_mod.ssdFirstActive(&cfg, false, true));
-    try t.expect(prefix_cache_mod.ssdFirstActive(&cfg, true, true));
+    try t.expect(!bills_policy.ssdFirstActive(&cfg, false, true));
+    try t.expect(bills_policy.ssdFirstActive(&cfg, true, true));
     var dense = model_mod.ModelConfig{};
     dense.model_type = "not_a_served_arch";
-    try t.expect(!prefix_cache_mod.ssdFirstActive(&dense, true, true));
-    try t.expect(prefix_cache_mod.ssdFirstActive(&dense, true, false));
+    try t.expect(!bills_policy.ssdFirstActive(&dense, true, true));
+    try t.expect(bills_policy.ssdFirstActive(&dense, true, false));
     prefix_cache_mod.shared().ssd_first_override = false;
-    try t.expect(!prefix_cache_mod.ssdFirstActive(&cfg, true, true));
+    try t.expect(!bills_policy.ssdFirstActive(&cfg, true, true));
     prefix_cache_mod.shared().ssd_first_override = true;
 
     // The SSD arm floors at one session's KV, the RAM arm is a residual bounded by the ask.

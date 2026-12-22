@@ -1,7 +1,7 @@
 //! Where a launch flag, a `model-settings.json` value and a default meet: an explicit flag outranks the file, which
 //! outranks the default. A flag the operator did not pass is null, never a value beside a "given" bit.
 const std = @import("std");
-const shared_cell = @import("shared_cell.zig");
+const runtime_cells = @import("runtime_cells.zig");
 const setting_source = @import("setting_source.zig");
 const model_mod = @import("model.zig");
 const arch_config = @import("arch/config.zig");
@@ -10,7 +10,7 @@ const cooler_side = @import("cooler_side.zig");
 const sched_policy = @import("sched_policy.zig");
 const prefill_chunk_policy = @import("prefill_chunk_policy.zig");
 const prefix_policy = @import("prefix_policy.zig");
-const disk_placement = @import("disk_placement.zig");
+const disk_placement = @import("disk_placement_client.zig");
 const loop_spec = @import("loop_spec.zig");
 const status = @import("status.zig");
 const server_state = @import("runtime_state.zig");
@@ -26,16 +26,10 @@ pub const resolve = setting_source.resolve;
 pub const sourceLabel = setting_source.sourceLabel;
 
 /// The launch flags no load params carry: set once by `main` before the first load, null = not given.
-pub const Launch = struct {
-    /// `--prefill-chunk-max` / `--prefill-chunk-min`: the rows every model's prefill chunk is chosen within.
-    prefill_chunk_max: ?u32 = null,
-    prefill_chunk_min: ?u32 = null,
-};
+pub const Launch = runtime_cells.SettingsResolveLaunch;
 
-pub const SharedState = struct {
-    launch: Launch = .{},
-};
-pub const state_cell = shared_cell.Shared(SharedState, "settings_resolve_state", .{});
+pub const SharedState = runtime_cells.SettingsResolveState;
+pub const state_cell = runtime_cells.settings_resolve_state_cell;
 pub inline fn shared() *SharedState {
     return state_cell.get();
 }

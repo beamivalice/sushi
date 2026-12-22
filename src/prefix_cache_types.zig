@@ -8,8 +8,7 @@
 
 const std = @import("std");
 const mlx = @import("tensor.zig");
-const trunk_mod = @import("trunk.zig");
-const trunk_types = @import("trunk_types.zig");
+const kv_cache = @import("kv_cache.zig");
 const ssm_cache = @import("ssm_cache.zig");
 const kv_quant = @import("kv_quant.zig");
 const kv_disk_types = @import("kv_disk_types.zig");
@@ -17,13 +16,15 @@ const prefix_cache_abi = @import("prefix_cache_abi.zig");
 const disk_format = @import("disk_format.zig");
 const log = @import("log.zig");
 const err_name = @import("err_name.zig");
-const arch_vtable = @import("arch/vtable.zig");
+const arch_meta = @import("arch/meta.zig");
+const prefix_aux_types = @import("arch/prefix_aux_types.zig");
+const prefix_vtable = @import("arch/prefix_vtable.zig");
 const prefix_policy = @import("prefix_policy.zig");
 
-const KVCache = trunk_types.KVCache;
-const KVCacheSnapshot = trunk_types.KVCacheSnapshot;
-const SSMCacheEntry = trunk_types.SSMCacheEntry;
-const SSMCheckpoint = trunk_types.SSMCheckpoint;
+const KVCache = kv_cache.KVCache;
+const KVCacheSnapshot = kv_cache.KVCacheSnapshot;
+const SSMCacheEntry = ssm_cache.SSMCacheEntry;
+const SSMCheckpoint = ssm_cache.SSMCheckpoint;
 
 pub const MIN_CANCELLED_COMMIT_TOKENS: usize = 256;
 
@@ -204,9 +205,9 @@ pub const SlotRingCps = struct {
 
     pub fn bytes(self: *const SlotRingCps) u64 {
         var total: u64 = 0;
-        if (self.fork) |*c| total += trunk_mod.kvEntriesBytes(c.entries);
-        if (self.prompt_end) |*c| total += trunk_mod.kvEntriesBytes(c.entries);
-        for (self.marks[0..self.n_marks]) |*c| total += trunk_mod.kvEntriesBytes(c.entries);
+        if (self.fork) |*c| total += ssm_cache.kvEntriesBytes(c.entries);
+        if (self.prompt_end) |*c| total += ssm_cache.kvEntriesBytes(c.entries);
+        for (self.marks[0..self.n_marks]) |*c| total += ssm_cache.kvEntriesBytes(c.entries);
         return total;
     }
 };
@@ -329,7 +330,7 @@ pub const Entry = struct {
 };
 
 /// Where a hybrid restore puts its recurrent state: the slot's SSM entries, or the state an arch owns.
-pub const Recurrent = trunk_types.Recurrent;
+pub const Recurrent = prefix_vtable.Recurrent;
 
 pub const RamMatch = prefix_cache_abi.RamMatch;
 
@@ -375,9 +376,9 @@ pub const SpecSnap = struct {
 
     snapshot: KVCacheSnapshot,
     base_pos: usize,
-    head_aux: ?trunk_mod.SSMCacheEntrySnapshot = null,
+    head_aux: ?ssm_cache.SSMCacheEntrySnapshot = null,
     head_pos_base: c_int = 0,
-    head_marks: trunk_mod.QsaHeadMarkSet = .{},
+    head_marks: prefix_aux_types.QsaHeadMarkSet = .{},
 
     pub fn ofCommit(c: SpecCommit, snapshot: KVCacheSnapshot, s: mlx.mlx_stream) SpecSnap {
         const owned_wide = if (mlx.engine.isStream(s)) mlx.engine.widePhase() else null;
@@ -385,15 +386,15 @@ pub const SpecSnap = struct {
         return .{
             .snapshot = snapshot,
             .base_pos = c.base_pos,
-            .head_aux = if (c.head) |h| trunk_mod.ssmSnapshot(h, s) else null,
+            .head_aux = if (c.head) |h| ssm_cache.ssmSnapshotWith(h, s, prefix_vtable.aux.ssmHooks()) else null,
             .head_pos_base = c.head_pos_base,
-            .head_marks = trunk_mod.QsaHeadMarkSet.share(c.head_marks),
+            .head_marks = prefix_aux_types.QsaHeadMarkSet.share(c.head_marks),
         };
     }
 
     pub fn deinit(self: *SpecSnap) void {
         self.snapshot.deinit();
-        if (self.head_aux) |*a| trunk_mod.ssmSnapshotDeinit(a);
+        if (self.head_aux) |*a| ssm_cache.ssmSnapshotDeinit(a);
         self.head_aux = null;
         self.head_marks.deinit();
     }
@@ -405,14 +406,15 @@ pub const SpecCommit = struct {
     base_pos: usize,
     head: ?*const SSMCacheEntry = null,
     head_pos_base: c_int = 0,
-    head_marks: []const trunk_mod.QsaHeadMark = &.{},
+    head_marks: []const prefix_aux_types.QsaHeadMark = &.{},
 };
 
 /// Where `lookupAndRestore` puts a restored MTP history cache.
 pub const SpecTarget = struct {
     cache: *KVCache,
     base_pos: *usize,
-    head: ?*trunk_mod.Trunk = null,
+    head_arch: ?arch_meta.Tag = null,
+    head_ptr: ?*prefix_vtable.TrunkOpaque = null,
 };
 
 /// What `evictLruToAdmit` gave up, and whether it was enough.
@@ -457,6 +459,22 @@ pub const RestoreKey = struct {
     media_chain: []const MediaSpan,
     quant_config: kv_quant.KVQuantConfig,
     require_ssm_checkpoint: bool = false,
+};
+
+pub const RestoreMatch = struct { id: u64 = 0, tokens: u64 = 0 };
+
+/// Output of `HotPrefixCache.respelledPromptWithMedia`: the spliced prompt token sequence along with
+/// relocated media coordinates (`media_chain` is non-null iff the input `media.chain.len > 0`).
+/// Caller owns `tokens` and `media_chain` (when non-null).
+pub const RespelledPrompt = struct {
+    tokens: []u32,
+    media_chain: ?[]prefix_policy.MediaSpan = null,
+    media_start: ?usize = null,
+
+    pub fn deinit(self: RespelledPrompt, a: std.mem.Allocator) void {
+        a.free(self.tokens);
+        if (self.media_chain) |c| a.free(c);
+    }
 };
 
 /// The stream the cache's arrays live on: the engine's on Sushi Cooler, MLX's otherwise.
@@ -539,7 +557,7 @@ pub fn thinRingCps(allocator: std.mem.Allocator, cps: []KVCacheSnapshot, max_len
     for (cps, 0..) |cp, idx| live.appendAssumeCapacity(.{ .idx = idx, .cp = cp });
     var freed: u64 = 0;
     while (live.items.len > 0 and (live.items.len > max_len or freed < need_free)) {
-        const k = trunk_mod.spanPreservingDropIndex(Item, live.items, Item.stepOf, .min_span_recency, null);
+        const k = ssm_cache.spanPreservingDropIndex(Item, live.items, Item.stepOf, .min_span_recency, null);
         freed +|= snapshotBytes(&live.items[k].cp);
         _ = live.orderedRemove(k);
     }
@@ -613,7 +631,7 @@ pub fn resetSsmEntries(entries: []SSMCacheEntry) void {
         ssm.conv_state = mlx.mlx_array_new();
         ssm.ssm_state = mlx.mlx_array_new();
         ssm.initialized = false;
-        if (arch_vtable.prefixAux()) |aux| aux.ssm_free_qsa_state(ssm);
+        if (prefix_vtable.prefixAux()) |aux| aux.ssm_free_qsa_state(ssm);
         ssm.ple_prev_valid = false;
     }
     ssm_cache.ssmDetachFromGroup(entries);
@@ -621,7 +639,7 @@ pub fn resetSsmEntries(entries: []SSMCacheEntry) void {
 
 pub fn takeCpsIfQsaBankCap(allocator: std.mem.Allocator, qsa_history_required: bool, cps: []SSMCheckpoint, cps_cap: usize) ?[]SSMCheckpoint {
     if (!qsa_history_required) return cps;
-    if (if (arch_vtable.prefixAux()) |aux| aux.checkpoint_list_has_qsa_pooled(cps) else false) return cps;
+    if (if (prefix_vtable.prefixAux()) |aux| aux.checkpoint_list_has_qsa_pooled(cps) else false) return cps;
     for (cps) |*cp| cp.deinit(allocator);
     const full = disk_format.fullSlice(SSMCheckpoint, cps, cps_cap);
     if (full.len > 0) allocator.free(full);

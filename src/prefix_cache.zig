@@ -14,13 +14,12 @@
 //! `HotPrefixCache.shouldUse(config)` returns false for those archs.
 
 const std = @import("std");
-const shared_cell = @import("shared_cell.zig");
 const mlx = @import("tensor.zig");
-const trunk_mod = @import("trunk.zig");
-const model_mod = @import("model.zig");
+const kv_cache = @import("kv_cache.zig");
+const ssm_cache = @import("ssm_cache.zig");
 const kv_disk_cache = @import("kv_disk_cache.zig");
 const log = @import("log.zig");
-const prefix_arch = @import("arch/prefix_aux.zig");
+const prefix_vtable = @import("arch/prefix_vtable.zig");
 const arch_handles = @import("arch/handles.zig");
 const prefix_policy = @import("prefix_policy.zig");
 const cache_stats = @import("cache_stats.zig");
@@ -28,7 +27,6 @@ const prefix_cache_types = @import("prefix_cache_types.zig");
 const prefix_cache_index = @import("prefix_cache_index.zig");
 const prefix_cache_evict = @import("prefix_cache_evict.zig");
 const prefix_cache_commit = @import("prefix_cache_commit.zig");
-const prefix_cache_helpers_test = @import("prefix_cache_helpers_test.zig");
 
 pub const MIN_CANCELLED_COMMIT_TOKENS = prefix_cache_types.MIN_CANCELLED_COMMIT_TOKENS;
 pub const MIN_TRIMMED_VICTIM_TOKENS = prefix_cache_types.MIN_TRIMMED_VICTIM_TOKENS;
@@ -50,7 +48,7 @@ pub const SlotRingCps = prefix_cache_types.SlotRingCps;
 
 /// `prefix_policy.ringMarkPositions` with the model's prompt-end backoff.
 pub fn ringMarkPositions(prompt: []const u32, restored: usize, mark_id: u32, out: *[RING_MARKS_MAX]usize) []usize {
-    return prefix_policy.ringMarkPositions(prompt, restored, mark_id, model_mod.ModelConfig.SWA_RING_CHECKPOINT_BACKOFF, out);
+    return prefix_policy.ringMarkPositions(prompt, restored, mark_id, prefix_policy.SWA_RING_CHECKPOINT_BACKOFF, out);
 }
 
 pub const MediaSpan = prefix_cache_types.MediaSpan;
@@ -70,12 +68,11 @@ pub const CHECKPOINT_HOT_KEPT = prefix_cache_types.CHECKPOINT_HOT_KEPT;
 pub const SpecAdopt = prefix_cache_types.SpecAdopt;
 pub const specAdoptPlan = prefix_cache_types.specAdoptPlan;
 
+const kv_cells = @import("kv_cache_io_cells.zig");
 /// Test seam: forces SSD-first mode off (or on); null = on, armed only where
 /// `ModelConfig.ssdFirstCapable()`.
-pub const SharedState = struct {
-    ssd_first_override: ?bool = null,
-};
-pub const state_cell = shared_cell.Shared(SharedState, "prefix_cache_state", .{});
+pub const SharedState = kv_cells.PrefixCacheSharedState;
+pub const state_cell = kv_cells.prefix_cache_state_cell;
 pub inline fn shared() *SharedState {
     return state_cell.get();
 }
@@ -84,29 +81,21 @@ pub fn ssdFirstEnabled() bool {
     return shared().ssd_first_override orelse true;
 }
 
-/// Test seam: forces the refcount share (false) whose first append copies the whole prefix;
-/// null = restore by move, armed where `HotPrefixCache.ssd_first` is, or on demand when a share
-/// does not fit (`checkoutRestored`).
-pub var restore_move_override: ?bool = null;
-
 pub fn restoreMoveEnabled() bool {
-    return restore_move_override orelse true;
+    return shared().restore_move_override orelse true;
 }
 
 /// The SSD-first predicate: arch, the mode switch, AND a disk tier.
 /// Active KV-offload (`config.kv_offload_active`) stores offloaded KV pages on SSD via `.kvp` sidecars
 /// (`kvp_disk_only` in `commitImpl`), so any disk-backed offloaded load runs SSD-first even when
 /// `--prefix-cache-mem` is set.
-pub fn ssdFirstActive(config: *const model_mod.ModelConfig, has_disk: bool, ram_enabled: bool) bool {
-    return has_disk and ssdFirstEnabled() and (config.ssdFirstCapable() or config.kv_offload_active or !ram_enabled);
+pub fn ssdFirstActive(ssd_first_capable: bool, kv_offload_active: bool, has_disk: bool, ram_enabled: bool) bool {
+    return has_disk and ssdFirstEnabled() and (ssd_first_capable or kv_offload_active or !ram_enabled);
 }
-
-/// Test seam: forces eager SSD write-through on (true) or off (false); null = read `SUSHI_PREFIX_DISK_WRITE_THROUGH`.
-pub var disk_write_through_override: ?bool = null;
 
 pub fn diskWriteThroughEnabled() bool {
     if (@import("build_options").test_seams) {
-        return disk_write_through_override orelse prefix_policy.diskWriteThroughEnv();
+        return shared().disk_write_through_override orelse prefix_policy.diskWriteThroughEnv();
     }
     return prefix_policy.diskWriteThroughEnv();
 }
@@ -209,9 +198,9 @@ pub const HotPrefixCache = struct {
     /// every turn of an agent conversation — gains one checkpoint per turn for
     /// the life of the session. 0 = unlimited.
     ssm_checkpoint_max: u32 = 0,
-    /// The arch's row sharing between an entry's checkpoints (`prefix_arch.leanPoints`), run on every
+    /// The arch's row sharing between an entry's checkpoints (`prefix_vtable.LeanPoints`), run on every
     /// list a commit gives an entry; null where each checkpoint holds its own rows.
-    lean_points: ?prefix_arch.LeanPoints = null,
+    lean_points: ?prefix_vtable.LeanPoints = null,
     /// The next commit's `Entry.end_note`, set by the committer right before it; `takeCommitMeta` consumes it.
     commit_end_note: []const u8 = "",
     /// The next commit's SSD restore source (`LookupResult.disk_restore`); `takeCommitMeta` consumes it.
@@ -258,7 +247,7 @@ pub const HotPrefixCache = struct {
     qsa_history_required: bool = false,
     /// Checkpoint-retention policy, mirrored once at wiring from `ModelConfig.longCtxGated()`
     /// (this struct never sees a ModelConfig). The default is the previous behaviour.
-    cp_thin: trunk_mod.ThinPolicy = .min_span,
+    cp_thin: ssm_cache.ThinPolicy = .min_span,
     /// Deprecated 1.x no-op kept for out-of-scope arch test compatibility; removed in 2.0.
     hybrid: bool = false,
     /// Whether completed requests retain reusable KV in RAM. The live slot still owns its
@@ -349,12 +338,12 @@ pub const HotPrefixCache = struct {
     /// the rest are GatedDeltaNet": the model has SSM layers, so the
     /// SSM-checkpoint gate applies.
     pub fn shouldUse(
-        config: *const model_mod.ModelConfig,
+        checkpoints_required: bool,
+        has_ssm_layers: bool,
         enable_ssm_checkpoints: bool,
     ) bool {
         // An arch whose request state is a checkpoint restores nothing without them.
-        if (prefix_arch.checkpointsRequired(config)) return enable_ssm_checkpoints;
-        const has_ssm_layers = config.full_attention_interval > 0;
+        if (checkpoints_required) return enable_ssm_checkpoints;
         if (has_ssm_layers and !enable_ssm_checkpoints) return false;
         return true;
     }
@@ -613,6 +602,7 @@ pub const HotPrefixCache = struct {
     pub const SHED_SIM_MAX = prefix_cache_evict.SHED_SIM_MAX;
     pub const trimmedCheckpointBytes = prefix_cache_evict.trimmedCheckpointBytes;
     pub const shedSurvivorBytes = prefix_cache_evict.shedSurvivorBytes;
+    pub const sheddableCheckpointBytes = evict_ops.sheddableCheckpointBytes;
     pub const trimLenForBudgetPure = prefix_cache_evict.trimLenForBudgetPure;
     pub const trimBillArm = prefix_cache_evict.trimBillArm;
     pub const trimLenBillingAllLower = prefix_cache_evict.trimLenBillingAllLower;
@@ -716,228 +706,18 @@ pub fn restoreLogLine(buf: []u8, tag: []const u8, matched: usize, prompt_len: us
     return std.fmt.bufPrint(buf, "{s} reused {d} of {d} prompt tokens from {s}, prefilling {d}; lookup and restore {d} ms", .{ tag, matched, prompt_len, tier, prompt_len - matched, restore_ms });
 }
 
-// ── Shared test helper re-exports (prefix_cache_helpers_test.zig) ──
-pub const testWriteCacheLayer = prefix_cache_helpers_test.testWriteCacheLayer;
-pub const testFillCache = prefix_cache_helpers_test.testFillCache;
-pub const conv_shape_pc = prefix_cache_helpers_test.conv_shape_pc;
-pub const pcArange = prefix_cache_helpers_test.pcArange;
-pub const pcSsmVal = prefix_cache_helpers_test.pcSsmVal;
-pub const pcBuildHybrid = prefix_cache_helpers_test.pcBuildHybrid;
-pub const pcFreeHybrid = prefix_cache_helpers_test.pcFreeHybrid;
-pub const pcEmptySsm = prefix_cache_helpers_test.pcEmptySsm;
-pub const pcRowBytes = prefix_cache_helpers_test.pcRowBytes;
-pub const pcFreeQsaHybrid = prefix_cache_helpers_test.pcFreeQsaHybrid;
-pub const pcQsaSliceAxis1 = prefix_cache_helpers_test.pcQsaSliceAxis1;
-pub const pcQsaExpectViewEqual = prefix_cache_helpers_test.pcQsaExpectViewEqual;
-pub const pcArrEqual = prefix_cache_helpers_test.pcArrEqual;
-pub const mediaTurnTokens = prefix_cache_helpers_test.mediaTurnTokens;
-
 // ── Pinned domain-routing smoke test (tests/test_test_bins.sh) ──
 const testing = std.testing;
 test "HotPrefixCache: shouldUse gates hybrid by enable_ssm_checkpoints" {
-    var cfg = model_mod.ModelConfig{};
     // Plain attention: always allowed.
-    try testing.expect(HotPrefixCache.shouldUse(&cfg, false));
-    try testing.expect(HotPrefixCache.shouldUse(&cfg, true));
+    try testing.expect(HotPrefixCache.shouldUse(false, false, false));
+    try testing.expect(HotPrefixCache.shouldUse(false, false, true));
     // full_attention_interval-marks-hybrid: only with checkpoints enabled.
-    cfg.full_attention_interval = 4;
-    try testing.expect(!HotPrefixCache.shouldUse(&cfg, false));
-    try testing.expect(HotPrefixCache.shouldUse(&cfg, true));
-}
-
-test "HotPrefixCache: spillIdleEntries skips active session_floor entries and spills only past the floor" {
-    const io = std.testing.io;
-    const cpu = mlx.engine.stream();
-    defer _ = mlx.mlx_stream_free(cpu);
-
-    var tokens: [5][600]u32 = undefined;
-    for (&tokens, 0..) |*row, k| for (row, 0..) |*t, i| {
-        t.* = @intCast(i + 17 + k * 50_000);
-    };
-
-    var cache = try trunk_mod.KVCache.init(testing.allocator, 1);
-    defer cache.deinit();
-    try testFillCache(&cache, cpu, 1, 600);
-
-    var tmp = std.testing.tmpDir(.{ .iterate = true });
-    defer tmp.cleanup();
-    var buf: [512]u8 = undefined;
-    const root_len = try tmp.dir.realPath(io, &buf);
-
-    var hc = HotPrefixCache.initWithMem(testing.allocator, 8, 0);
-    hc.arrays_on = cpu;
-    hc.ssd_first = true;
-    hc.session_floor = 4;
-    hc.ssd_idle_mem = 0;
-    hc.disk = try kv_disk_cache.DiskTier.init(testing.allocator, io, buf[0..root_len], "fp-floor-nospill", 0, 128);
-    defer hc.deinit();
-    hc.disk.?.arrays_on = cpu;
-    hc.disk.?.ssd_first = true;
-
-    // Four active concurrent sessions inside session_floor = 4, unflushed: spillIdleEntries must
-    // NOT eagerly persist any of them to SSD.
-    for (tokens[0..4]) |*row| {
-        _ = try prefix_cache_helpers_test.commitUnflushed(&hc, &cache, row);
-    }
-    try testing.expectEqual(@as(usize, 4), hc.entryCount());
-    hc.spillIdleEntries(cpu);
-    try testing.expectEqual(@as(usize, 0), hc.disk.?.entryCount());
-    try testing.expectEqual(@as(usize, 4), hc.entryCount());
-
-    // A 5th session pushes tokens[0] outside session_floor: ONLY tokens[0] is spilled & evicted
-    // (when ssd_idle_mem == 0), while the 4 active sessions stay in RAM untouched on disk.
-    _ = try prefix_cache_helpers_test.commitUnflushed(&hc, &cache, &tokens[4]);
-    try testing.expectEqual(@as(usize, 5), hc.entryCount());
-    hc.spillIdleEntries(cpu);
-    try testing.expectEqual(@as(usize, 1), hc.disk.?.entryCount());
-    try testing.expectEqual(@as(usize, 4), hc.entryCount());
-    for (hc.entries.items) |*e| try testing.expect(!std.mem.eql(u32, &tokens[0], e.tokens));
-}
-
-test "HotPrefixCache: DiskTier prunes superseded diverged reply-tip held points on forked turns without touching siblings" {
-    const io = std.testing.io;
-    const cpu = mlx.engine.stream();
-    defer _ = mlx.mlx_stream_free(cpu);
-
-    var tmp = std.testing.tmpDir(.{ .iterate = true });
-    defer tmp.cleanup();
-    var buf: [512]u8 = undefined;
-    const base = buf[0..try tmp.dir.realPath(io, &buf)];
-
-    var cache = try trunk_mod.KVCache.init(testing.allocator, 2);
-    defer cache.deinit();
-    try testFillCache(&cache, cpu, 2, 1000);
-
-    // Worker A turn 1: shared prompt [0..600) + thinking/reply [600..720).
-    // Worker A turn 2 (stripped thinking): matches [0..600), diverges at 600, extends to 950.
-    var tok_a1: [720]u32 = undefined;
-    for (&tok_a1, 0..) |*t, i| t.* = @intCast(10_000 + i);
-    var tok_a2: [950]u32 = undefined;
-    @memcpy(tok_a2[0..600], tok_a1[0..600]);
-    for (tok_a2[600..], 0..) |*t, i| t.* = @intCast(20_000 + i);
-    // Worker B (unrelated conversation).
-    var tok_b1: [720]u32 = undefined;
-    for (&tok_b1, 0..) |*t, i| t.* = @intCast(50_000 + i);
-
-    var srcs: [6][3]trunk_mod.SSMCacheEntry = undefined;
-    for (&srcs, 0..) |*sr, i| {
-        const f: f64 = @floatFromInt(i + 1);
-        sr.* = pcBuildHybrid(cpu, 10.0 * f, 20.0 * f);
-    }
-    defer for (&srcs) |*sr| pcFreeHybrid(sr);
-
-    var tier = try kv_disk_cache.DiskTier.init(testing.allocator, io, base, "fp-fork-held-prune", 0, 128);
-    defer tier.deinit();
-    tier.arrays_on = cpu;
-    tier.ssd_first = true;
-    tier.hold_stride = 256;
-    tier.enableBackgroundWriter();
-    tier.armTestSpace(1 << 40, 2 << 40);
-    tier.held_cap_for_test = 1 << 30;
-
-    // Commit Worker A turn 1 with off-grid prompt_end (570) and decode_end (720).
-    var cps_a1 = [_]trunk_mod.SSMCheckpoint{
-        try trunk_mod.captureSsmCheckpoint(testing.allocator, &srcs[0], 570, cpu),
-        try trunk_mod.captureSsmCheckpoint(testing.allocator, &srcs[1], 720, cpu),
-    };
-    defer for (&cps_a1) |*cp| cp.deinit(testing.allocator);
-    _ = try tier.appendCommit(cache.entries, tok_a1.len, cache.config, &tok_a1, false, &cps_a1, cpu);
-    const id_a1 = tier.last_store_id.?;
-    tier.drainWriter();
-    const one = tier.held.items[0].bytes.len;
-    // Cap at 4 points (2 per worker for 2 workers) + 1 point slack: exact c=2 budget.
-    tier.held_cap_for_test = 4 * one;
-    tier.held_slack = one;
-
-    // Commit Worker B turn 1 with off-grid prompt_end (580) and decode_end (710).
-    var cps_b1 = [_]trunk_mod.SSMCheckpoint{
-        try trunk_mod.captureSsmCheckpoint(testing.allocator, &srcs[2], 580, cpu),
-        try trunk_mod.captureSsmCheckpoint(testing.allocator, &srcs[3], 710, cpu),
-    };
-    defer for (&cps_b1) |*cp| cp.deinit(testing.allocator);
-    _ = try tier.appendCommit(cache.entries, tok_b1.len, cache.config, &tok_b1, false, &cps_b1, cpu);
-    const id_b1 = tier.last_store_id.?;
-    tier.drainWriter();
-    try testing.expectEqual(@as(usize, 4), tier.held.items.len);
-    try testing.expectEqual(@as(u64, 0), tier.point_bytes_written);
-
-    // Commit Worker A turn 2 (forked at 600, off-grid prompt_end 820 & decode_end 950):
-    // A1's diverged decode_end (720) and superseded prompt_end (570) must both be pruned unwritten,
-    // leaving 4 held points (B1's 2 + A2's 2) and ZERO bytes flushed to SSD!
-    var cps_a2 = [_]trunk_mod.SSMCheckpoint{
-        try trunk_mod.captureSsmCheckpoint(testing.allocator, &srcs[4], 820, cpu),
-        try trunk_mod.captureSsmCheckpoint(testing.allocator, &srcs[5], 950, cpu),
-    };
-    defer for (&cps_a2) |*cp| cp.deinit(testing.allocator);
-    _ = try tier.appendCommit(cache.entries, tok_a2.len, cache.config, &tok_a2, false, &cps_a2, cpu);
-    const id_a2 = tier.last_store_id.?;
-    tier.drainWriter();
-
-    try testing.expectEqual(@as(u64, 0), tier.point_bytes_written);
-    try testing.expectEqual(@as(usize, 4), tier.held.items.len);
-    try testing.expect(tier.heldIndex(id_a1, 720) == null);
-    try testing.expect(!tier.holdsPoint(id_a1, 720));
-    try testing.expect(tier.heldIndex(id_a2, 820) != null);
-    try testing.expect(tier.heldIndex(id_a2, 950) != null);
-    // Unrelated Worker B's held points remain completely intact.
-    try testing.expect(tier.heldIndex(id_b1, 580) != null);
-    try testing.expect(tier.heldIndex(id_b1, 710) != null);
-}
-
-test "HotPrefixCache: insert path enforces ssm_checkpoint_max and keepNewestCheckpoints skips released placeholders" {
-    const cpu = mlx.engine.stream();
-    defer _ = mlx.mlx_stream_free(cpu);
-
-    var tokens: [600]u32 = undefined;
-    for (&tokens, 0..) |*t, i| t.* = @intCast(300 + i);
-
-    var src = pcBuildHybrid(cpu, 7.0, 11.0);
-    defer pcFreeHybrid(&src);
-
-    // 1. Fresh insert without a donor must still honor ssm_checkpoint_max.
-    {
-        var hc = HotPrefixCache.initWithMem(testing.allocator, 4, 0);
-        hc.arrays_on = cpu;
-        hc.ssm_checkpoint_max = 2;
-        defer hc.deinit();
-
-        var cache = try trunk_mod.KVCache.init(testing.allocator, 3);
-        defer cache.deinit();
-        try testFillCache(&cache, cpu, 3, 600);
-
-        const cps = try testing.allocator.alloc(trunk_mod.SSMCheckpoint, 5);
-        for (cps, 0..) |*cp, i| {
-            cp.* = try trunk_mod.captureSsmCheckpoint(testing.allocator, &src, 100 + i * 100, cpu);
-        }
-        _ = try hc.commitWithSsm(&cache, &tokens, false, cps, null);
-        const kept = hc.entries.items[0].ssm_checkpoints.?;
-        try testing.expectEqual(@as(usize, 2), kept.len);
-        try testing.expectEqual(@as(usize, 100), kept[0].pos);
-        try testing.expectEqual(@as(usize, 500), kept[1].pos);
-        var sum: u64 = 0;
-        for (kept) |*cp| sum += trunk_mod.ssmCheckpointBytes(cp);
-        try testing.expectEqual(sum, hc.entries.items[0].ssm_bytes);
-    }
-
-    // 2. keepNewestCheckpoints drops released placeholders and retains CHECKPOINT_HOT_KEPT live checkpoints.
-    {
-        var list: ?[]trunk_mod.SSMCheckpoint = try testing.allocator.alloc(trunk_mod.SSMCheckpoint, 4);
-        list.?[0] = try trunk_mod.captureSsmCheckpoint(testing.allocator, &src, 100, cpu);
-        list.?[1] = try trunk_mod.captureSsmCheckpoint(testing.allocator, &src, 200, cpu);
-        list.?[2] = try trunk_mod.captureSsmCheckpoint(testing.allocator, &src, 300, cpu);
-        list.?[3] = .{ .pos = 400, .layers = try testing.allocator.alloc(trunk_mod.SSMCacheEntrySnapshot, 0) };
-        list.?[3].release();
-        var cap: usize = 0;
-        defer if (list) |l| {
-            for (l) |*cp| cp.deinit(testing.allocator);
-            testing.allocator.free(l);
-        };
-        prefix_cache_commit.keepNewestCheckpointsCapAlloc(testing.allocator, &list, &cap, 600);
-        const kept = list.?;
-        try testing.expectEqual(@as(usize, CHECKPOINT_HOT_KEPT), kept.len);
-        try testing.expectEqual(@as(usize, 200), kept[0].pos);
-        try testing.expectEqual(@as(usize, 300), kept[1].pos);
-    }
+    try testing.expect(!HotPrefixCache.shouldUse(false, true, false));
+    try testing.expect(HotPrefixCache.shouldUse(false, true, true));
+    // Checkpoints-required archs: only with checkpoints enabled.
+    try testing.expect(!HotPrefixCache.shouldUse(true, false, false));
+    try testing.expect(HotPrefixCache.shouldUse(true, false, true));
 }
 
 test "HotPrefixCache: commit insert path tracks ssm_checkpoints_cap on OOM compaction" {
@@ -945,7 +725,7 @@ test "HotPrefixCache: commit insert path tracks ssm_checkpoints_cap on OOM compa
     defer _ = mlx.mlx_stream_free(cpu);
 
     var tokens = [_]u32{ 10, 20, 30, 40, 50, 60 };
-    var cache = try trunk_mod.KVCache.init(testing.allocator, 0);
+    var cache = try kv_cache.KVCache.init(testing.allocator, 0);
     defer cache.deinit();
 
     var failing = testing.FailingAllocator.init(testing.allocator, .{});
@@ -956,7 +736,7 @@ test "HotPrefixCache: commit insert path tracks ssm_checkpoints_cap on OOM compa
     defer hc.deinit();
     try hc.entries.ensureTotalCapacity(fa, 1);
 
-    const cps = try fa.alloc(trunk_mod.SSMCheckpoint, 4);
+    const cps = try fa.alloc(ssm_cache.SSMCheckpoint, 4);
     for (cps, 0..) |*cp, i| cp.* = .{ .pos = 100 * (i + 1), .layers = &.{} };
 
     // Allow `tokens_owned = dupe(...)` to succeed, then fail `boundCheckpointListCapAlloc`'s
@@ -971,17 +751,17 @@ test "HotPrefixCache: commit insert path tracks ssm_checkpoints_cap on OOM compa
 }
 
 test "highestCoveringCheckpoint: skips dangling lean checkpoints with no row holder above" {
-    var dummy_layer = [_]trunk_mod.SSMCacheEntrySnapshot{.{ .conv_state = .{ .ctx = null }, .ssm_state = .{ .ctx = null }, .initialized = false }};
-    const dangling = [_]trunk_mod.SSMCheckpoint{
+    var dummy_layer = [_]ssm_cache.SSMCacheEntrySnapshot{.{ .conv_state = .{ .ctx = null }, .ssm_state = .{ .ctx = null }, .initialized = false }};
+    const dangling = [_]ssm_cache.SSMCheckpoint{
         .{ .pos = 560, .layers = &dummy_layer, .lean = true },
     };
     try testing.expect(prefix_cache_index.highestCoveringCheckpoint(&dangling, 600) == null);
-    const trailing_released = [_]trunk_mod.SSMCheckpoint{
+    const trailing_released = [_]ssm_cache.SSMCheckpoint{
         .{ .pos = 560, .layers = &dummy_layer, .lean = true },
         .{ .pos = 680, .layers = &dummy_layer, .released = true, .lean = false },
     };
     try testing.expect(prefix_cache_index.highestCoveringCheckpoint(&trailing_released, 600) == null);
-    const backed = [_]trunk_mod.SSMCheckpoint{
+    const backed = [_]ssm_cache.SSMCheckpoint{
         .{ .pos = 560, .layers = &dummy_layer, .lean = true },
         .{ .pos = 680, .layers = &dummy_layer, .lean = false },
     };

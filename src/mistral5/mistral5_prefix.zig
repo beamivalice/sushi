@@ -3,10 +3,10 @@ const std = @import("std");
 const api = @import("../tensor/api.zig");
 const mlx = @import("../tensor.zig");
 const log = @import("../log.zig");
-const vt = @import("../prefix_vfs_tensors.zig");
+const vt = @import("../safetensors.zig");
 const trunk = @import("../trunk.zig");
-const pc = @import("../prefix_cache.zig");
-const disk = @import("../kv_disk_cache.zig");
+const pc = @import("../prefix_cache_client.zig");
+const disk = @import("../kv_disk_client.zig");
 const model = @import("mistral5_model.zig");
 const native = @import("mistral5_state.zig");
 const offload = @import("mistral5_offload.zig");
@@ -333,7 +333,11 @@ const DiskInto = struct {
         return t.dtype == dt and std.mem.eql(c_int, t.shape, api.getShape(arr));
     }
 
-    fn dest(ctx: *anyopaque, li: usize, field: u1, row: usize, t: vt.Named) anyerror!?[]u8 {
+    fn dest(ctx: *anyopaque, li: usize, field: u1, row: usize, t: vt.Named) @import("../err_name.zig").Result(?[]u8) {
+        return .from(destInner(ctx, li, field, row, t));
+    }
+
+    fn destInner(ctx: *anyopaque, li: usize, field: u1, row: usize, t: vt.Named) anyerror!?[]u8 {
         const self: *DiskInto = @ptrCast(@alignCast(ctx));
         const r = self.r;
         const gdp_n: usize = r.spec.gdp_count;
@@ -365,7 +369,11 @@ const DiskInto = struct {
         return raw[byte_off..][0..byte_len];
     }
 
-    fn auxDest(ctx: *anyopaque, li: usize, t: vt.Named) anyerror!?[]u8 {
+    fn auxDest(ctx: *anyopaque, li: usize, t: vt.Named) @import("../err_name.zig").Result(?[]u8) {
+        return .from(auxDestInner(ctx, li, t));
+    }
+
+    fn auxDestInner(ctx: *anyopaque, li: usize, t: vt.Named) anyerror!?[]u8 {
         const self: *DiskInto = @ptrCast(@alignCast(ctx));
         const r = self.r;
         if (li != 0 or !r.mtp_enabled or r.hidden.ctx == null) return self.fail(error.Mistral5CheckpointMismatch);
@@ -542,17 +550,17 @@ const DiskJob = struct {
             job.d.endPoint(job.point, job.target, job.s) catch |e| break :blk e;
             job.into.validate() catch |e| break :blk e;
             if (job.d.kvp_required and job.r.offload_rt != null) {
-                restoreOffloadKvp(job.r, job.d, job.entry_id, job.point.pos) catch |e| break :blk e;
+                restoreOffloadKvp(job.r, job.d, job.entry_id, job.point.pointPos()) catch |e| break :blk e;
             }
             for (job.r.cache.gdpSlice()) |*g| g.cold = false;
-            job.r.cache.pos = job.point.pos;
-            job.target.step = job.point.pos;
+            job.r.cache.pos = job.point.pointPos();
+            job.target.step = job.point.pointPos();
             job.hc.last_restored_disk_id = job.entry_id;
             return .{
-                .matched = job.point.pos,
+                .matched = job.point.pointPos(),
                 .full_match = false,
                 .slot_owned = true,
-                .disk_restore = .{ .id = job.entry_id, .rows = job.point.pos },
+                .disk_restore = .{ .id = job.entry_id, .rows = job.point.pointPos() },
             };
         };
         failDiskRestore(job.d, job.r, job.target, job.old_step, job.entry_id, err, refusals, had_error);
@@ -649,7 +657,7 @@ pub fn restoreDisk(hc: *pc.HotPrefixCache, d: *disk.DiskTier, r: State, target: 
 }
 
 pub fn stateDigest(r: State, h: *Hash, s: api.Stream) !void {
-    const feed = @import("../restore_dump.zig").feedArray;
+    const feed = @import("../restore_dump_client.zig").feedArray;
     h.update(std.mem.asBytes(&std.mem.nativeToLittle(u64, r.cache.pos)));
     if (r.cache.pos == 0) return;
     for (r.cache.gdpConst()) |g| {
@@ -1159,12 +1167,7 @@ test "mistral5 prefix: a turn's point outlives a request that extends its entry"
         // `sheddableCheckpointBytes` must NOT count the 680 row holder as sheddable.
         const e0 = &hc1.entries.items[0];
         const e0_cps = e0.ssm_checkpoints.?;
-        const EvictOps = @import("../prefix_cache_evict.zig").Ops(pc.HotPrefixCache, struct {
-            fn enabled() bool {
-                return false;
-            }
-        }.enabled);
-        try t.expectEqual(e0.ssm_bytes - trunk.ssmCheckpointBytes(&e0_cps[e0_cps.len - 1]), EvictOps.sheddableCheckpointBytes(e0));
+        try t.expectEqual(e0.ssm_bytes - trunk.ssmCheckpointBytes(&e0_cps[e0_cps.len - 1]), pc.HotPrefixCache.sheddableCheckpointBytes(e0));
 
         var fork_prompt: [620]u32 = undefined;
         @memcpy(fork_prompt[0..600], tokens[0..600]);
@@ -1382,7 +1385,7 @@ test "mistral5 prefix: oversized RAM-only commit and replace never corrupt resid
 /// (and `pick_tolerance == 0`, since pick tolerance suppresses cache bias on Mistral 5), so exact,
 /// raw scalar, and each auto-calibrated bracket stay strictly isolated.
 pub fn diskLayoutKey(allocator: std.mem.Allocator, config: *const @import("../model.zig").ModelConfig, _: []const u8, _: *trunk.Trunk) !?[]u8 {
-    if (@import("../expert_plan.zig").shared().pick_tolerance > 0) return null;
+    if (@import("../expert_plan_types.zig").shared().pick_tolerance > 0) return null;
     return @import("../arch/prefix_controller.zig").cacheBiasDiskLayoutKey(allocator, config);
 }
 

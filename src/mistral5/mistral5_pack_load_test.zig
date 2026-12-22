@@ -132,7 +132,7 @@ test "mistral5 Plan prices raw and converted lossless trunks with vision and MTP
         };
         Config.set(&mcfg, config);
         const expert_store = @import("../expert_store.zig");
-        const expert_plan = @import("../expert_plan.zig");
+        const expert_plan = @import("../expert_plan_types.zig");
         const geom = mcfg.expertGeometry();
         try testing.expectEqual(@as(u16, 1), expert_store.moeLayerCount(geom));
         const ragged_layout = try expert_store.streamingLayoutOfCatalogRange(&dest_cat, mcfg.model_type, geom.layers, geom.first_moe_layer, geom.last_moe_layer_excl);
@@ -210,7 +210,7 @@ test "mistral5 Plan prices raw and converted lossless trunks with vision and MTP
     };
     Config.set(&dense_cfg, c_bf16);
     const expert_store = @import("../expert_store.zig");
-    const expert_plan = @import("../expert_plan.zig");
+    const expert_plan = @import("../expert_plan_types.zig");
     const arch_cfg = @import("../arch/config.zig");
     const dgeom = dense_cfg.expertGeometry();
     const dense_layout = try expert_store.streamingLayoutOfCatalogRange(&dense_cat, dense_cfg.model_type, dgeom.layers, dgeom.first_moe_layer, dgeom.last_moe_layer_excl);

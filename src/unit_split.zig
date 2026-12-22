@@ -27,6 +27,8 @@ pub const Unit = enum {
     trunk_kld,
     engram,
     media,
+    kv_cache_io,
+    expert_io_tp,
     server_api,
     cooler,
     trellis,
@@ -130,6 +132,22 @@ pub const call_engram_extern: bool = units_enabled and !isLocal(.engram);
 
 /// True when this compile unit (`engram.o` or a test binary keeping `engram` local) exports Engram C-ABI symbols.
 pub const export_engram: bool = units_enabled and isLocal(.engram);
+
+/// True when this compile unit calls KV cache / prefix cache / SSD tier / KV offload via C-ABI
+/// `extern` symbols (`sushi_kv_cache_io_*`) instead of compiling the 21 KV impl files locally.
+pub const call_kv_cache_io_extern: bool = units_enabled and !isLocal(.kv_cache_io);
+
+/// True when this compile unit (`kv_cache_io.o` or a test binary keeping `kv_cache_io` local)
+/// exports `sushi_kv_cache_io_*` C-ABI symbols.
+pub const export_kv_cache_io: bool = units_enabled and isLocal(.kv_cache_io);
+
+/// True when this compile unit calls expert I/O, streaming, planning, or TP via C-ABI `extern`
+/// symbols (`sushi_expert_io_tp_*`) instead of compiling the 27 expert/TP impl files locally.
+pub const call_expert_io_tp_extern: bool = units_enabled and !isLocal(.expert_io_tp);
+
+/// True when this compile unit (`expert_io_tp.o` or a test binary keeping `expert_io_tp` local)
+/// exports `sushi_expert_io_tp_*` C-ABI symbols.
+pub const export_expert_io_tp: bool = units_enabled and isLocal(.expert_io_tp);
 
 /// True when this compile unit calls Media / Vision / VisionQueue via C-ABI `extern` symbols
 /// (`sushi_media_*`) instead of compiling `src/request_media.zig`, `src/vision.zig`, and

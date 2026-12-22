@@ -9,6 +9,7 @@ const shared_cell = @import("tensor_host").tensor.shared_cell;
 const trellis_cells = .{
     @import("side_cache.zig").ints_cell,
     @import("side_cache.zig").hc_sigmoid_cell,
+    @import("side_cache.zig").swiglu_sig_tables_cell,
 };
 
 fn keepShared() callconv(.c) void {

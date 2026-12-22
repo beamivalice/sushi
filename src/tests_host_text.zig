@@ -6,6 +6,8 @@ pub const tokenizer = @import("text/tokenizer.zig");
 pub const arch_registry_test = @import("arch/chat_registry.zig");
 pub const engram_backend = @import("engram_backend.zig");
 pub const text_chat_backend = @import("text_chat_backend.zig");
+pub const kv_cache_io_backend = @import("kv_cache_io_backend.zig");
+pub const expert_io_tp_backend = @import("expert_io_tp_backend.zig");
 
 comptime {
     @import("engine_digest_root.zig").exportAlways("");

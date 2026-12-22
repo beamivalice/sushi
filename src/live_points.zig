@@ -6,8 +6,8 @@ const std = @import("std");
 const mlx = @import("tensor.zig");
 const trunk = @import("trunk.zig");
 const kv_quant = @import("kv_quant.zig");
-const kv_disk_cache = @import("kv_disk_cache.zig");
-const pc = @import("prefix_cache.zig");
+const kv_disk_cache = @import("kv_disk_client.zig");
+const pc = @import("prefix_cache_client.zig");
 const prefix_controller = @import("arch/prefix_controller.zig");
 
 const DiskTier = kv_disk_cache.DiskTier;

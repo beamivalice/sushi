@@ -129,7 +129,7 @@ pub fn scopeKey(config: *const ModelConfig) [16]u8 {
             (config.loop.exit_cos > 0 and config.loop.exit_cos < @import("../loop_spec.zig").default_exit_cos)
         else
             dsv41_loop.resolveEarlyExitCos(config.loop.spec) > 0;
-        if (!@import("../tp.zig").on() and eff_depth >= 3 and early_exit_active) d.addInt("loop early exit", 1);
+        if (!@import("../tp_types.zig").on() and eff_depth >= 3 and early_exit_active) d.addInt("loop early exit", 1);
         const rw = dsv41_loop.ringWindow();
         if (rw != 0) d.addInt("loop ring window", rw);
     }

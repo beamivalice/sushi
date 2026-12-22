@@ -1,6 +1,6 @@
 //! The live GPU readings behind the bill: MLX's own counters and Metal's working-set limit.
 const std = @import("std");
-const shared_cell = @import("shared_cell.zig");
+const runtime_cells = @import("runtime_cells.zig");
 const log = @import("log.zig");
 const metrics = @import("status.zig");
 const mlx = @import("tensor.zig");
@@ -15,15 +15,8 @@ fn liveRead() noreturn {
 }
 
 /// Tests only: stand in for the bytes a loaded pack holds, which a test never loads.
-pub const SharedState = struct {
-    active_bytes_override: ?usize = null,
-    cache_bytes_override: ?usize = null,
-    engine_free_override: ?usize = null,
-    working_set_at_start: std.atomic.Value(u64) = .init(0),
-    gpu_floor_bytes: std.atomic.Value(u64) = .init(0),
-    lent_total: std.atomic.Value(u64) align(std.atomic.cache_line) = .init(0),
-};
-pub const state_cell = shared_cell.Shared(SharedState, "gpu_mem_state", .{});
+pub const SharedState = runtime_cells.GpuMemState;
+pub const state_cell = runtime_cells.gpu_mem_state_cell;
 pub inline fn shared() *SharedState {
     return state_cell.get();
 }

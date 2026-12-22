@@ -5,7 +5,7 @@ const trunk_helpers_test = @import("trunk_helpers_test.zig");
 const mlx_util = @import("tensor_util.zig");
 pub const sliceAttentionSeq = mlx_util.sliceAttentionSeq;
 const std = @import("std");
-const shared_cell = @import("shared_cell.zig");
+const kernel_cells = @import("kernel_cells.zig");
 const mlx = @import("tensor.zig");
 const side_cache = @import("sushi_trellis").side_cache;
 const kv_quant = @import("kv_quant.zig");
@@ -204,11 +204,8 @@ fn attnPdNaxProbeCase(s: mlx.mlx_stream, banded: bool, had_error: bool) bool {
 }
 
 /// Test seam: `fused256_override = false` forces the composed path on both arms (the parity oracle).
-pub const SharedState = struct {
-    fused256_override: ?bool = null,
-    sliding_prefill_fused_override: ?bool = null,
-};
-pub const state_cell = shared_cell.Shared(SharedState, "attn_kernels_state", .{});
+pub const SharedState = kernel_cells.AttnKernelsState;
+pub const state_cell = kernel_cells.attn_kernels_state_cell;
 pub inline fn shared() *SharedState {
     return state_cell.get();
 }

@@ -21,7 +21,7 @@ const split = @import("unit_split.zig");
 const billing_call = @import("billing/engine_call.zig");
 const arch_state = @import("arch/handle.zig");
 const manifest = @import("pipeline_manifest.zig");
-const expert_stream = @import("expert_stream.zig");
+const expert_stream = @import("expert_stream_types.zig");
 
 /// Every chunk width to twice a verify block's rows: kernels take a narrow width as a template value, and a prompt
 /// runs one row fewer than its length before its last token.

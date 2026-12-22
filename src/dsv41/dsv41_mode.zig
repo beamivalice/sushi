@@ -282,7 +282,7 @@ pub fn rebindTpMode(m: *model.Model, rank: u32, size: u32) !void {
 pub const LocalWidth = @import("dsv41_types.zig").LocalWidth;
 
 pub fn endLocalFullWidth(m: *model.Model, prior: usize, prior_local: bool) void {
-    _ = @import("../tp.zig").setLocalForward(prior_local);
+    _ = @import("../tp_types.zig").setLocalForward(prior_local);
     const modes: *Modes = @ptrCast(@alignCast(m.adaptive_modes.?.ctx));
     switchTo(m, modes, prior) catch @panic("lost resident bank during local draft");
     modes.local_depth -= 1;
@@ -293,7 +293,7 @@ pub fn pushLocalFullWidth(m: *model.Model) !LocalWidth {
     const prior = modes.active;
     try switchTo(m, modes, 0);
     modes.local_depth += 1;
-    return .{ .m = m, .prior = prior, .prior_local = @import("../tp.zig").setLocalForward(true) };
+    return .{ .m = m, .prior = prior, .prior_local = @import("../tp_types.zig").setLocalForward(true) };
 }
 
 pub fn releaseModes(m: *model.Model) void {

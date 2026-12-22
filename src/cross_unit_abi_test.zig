@@ -749,3 +749,27 @@ test "scheduler, model_load_billing, and trunk_kld cross-unit ABI: verifySigs an
         try std.testing.expectEqual(tc.err, err_name.toError(tc.name));
     }
 }
+
+test "kv_cache_io and expert_io_tp: verifySigs parity and comptime layout verification" {
+    const kv_call = @import("kv_cache_io_call.zig");
+    const kv_exports = @import("kv_cache_io_exports.zig");
+    const exp_call = @import("expert_io_tp_call.zig");
+    const exp_exports = @import("expert_io_tp_exports.zig");
+    comptime {
+        unit_call.verifySigs(kv_call.Sigs, kv_exports.fns);
+        unit_call.verifySigs(exp_call.Sigs, exp_exports.Impl);
+        err_name.assertNoRawErrors(kv_call.PointSink);
+        err_name.assertNoRawErrors(kv_call.AbiSpeller);
+    }
+    // Verify `expert_usage.Error` variants marshal faithfully across `expert_io_tp.o`.
+    for ([_]struct { name: []const u8, err: anyerror }{
+        .{ .name = "DropExpertTooMany", .err = error.DropExpertTooMany },
+        .{ .name = "DropRouterTooWide", .err = error.DropRouterTooWide },
+        .{ .name = "ExpertUsageMalformed", .err = error.ExpertUsageMalformed },
+        .{ .name = "ExpertUsageMissing", .err = error.ExpertUsageMissing },
+        .{ .name = "ExpertUsageShape", .err = error.ExpertUsageShape },
+        .{ .name = "ExpertUsageVersion", .err = error.ExpertUsageVersion },
+    }) |tc| {
+        try std.testing.expectEqual(tc.err, err_name.toError(tc.name));
+    }
+}

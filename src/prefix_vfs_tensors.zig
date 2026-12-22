@@ -39,8 +39,7 @@ const AXIS_SHIFT = 24;
 const MAX_TENSORS: usize = 1 << AXIS_SHIFT;
 const MAX_AXIS = 16;
 
-/// Which axis of a tensor holds rows, the absolute token position of row 0, and the tokens one row covers.
-pub const RowMap = struct { axis: u8, pos0: u64 = 0, per_row: u32 = 1 };
+pub const RowMap = @import("kv_disk_types.zig").RowMap;
 
 /// The byte size of the safetensors file for `tensors` and `meta`, without reading any array back.
 pub fn encodedSize(allocator: Allocator, tensors: []const Tensor, meta: []const MetaPair) !u64 {

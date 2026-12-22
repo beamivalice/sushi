@@ -20,7 +20,7 @@
 //! - Honors `plan.Mode.dry` (`api.core_mod.dryOn()`) as strict no-ops.
 const std = @import("std");
 const api = @import("../tensor/api.zig");
-const kv_offload = @import("../kv_offload/mod.zig");
+const kv_offload = @import("../kv_offload_client.zig");
 const kv_quant = @import("../kv_quant.zig");
 const governor_mod = @import("../ssd_io_governor.zig");
 const timeline = @import("../timeline_trace.zig");
@@ -527,7 +527,7 @@ pub const Runtime = struct {
         self.q_mu.lockUncancelable(io_);
         defer self.q_mu.unlock(io_);
         if (self.worker_busy.load(.acquire) or self.q_len > 0) return true;
-        return self.manager.ring.heldPins() > 0;
+        return self.manager.ringPtr().heldPins() > 0;
     }
 
     fn drainCallback(raw: *anyopaque) void {
@@ -559,7 +559,7 @@ pub const Runtime = struct {
         self.ev_gpu_step.setSignaledValue(base_seq);
         self.ev_cpu_ready.setSignaledValue(base_seq);
         self.worker_errors.store(0, .release);
-        self.manager.ring.reset(base_seq);
+        self.manager.ringPtr().reset(base_seq);
         self.listener.resetAbort();
         self.poisoned.store(false, .release);
         self.q_done_seq = base_seq;
@@ -605,7 +605,7 @@ pub const Runtime = struct {
         self.manager.beginRequest(req_slot, req_gen, base) catch |e| {
             if (!@import("build_options").test_seams) {
                 @import("../log.zig").err("[kv-offload] beginRequest(slot={d}, gen={d}, dir={s}) failed: {s}\n", .{
-                    req_slot, req_gen, self.manager.opts.dir orelse "<none>", @errorName(e),
+                    req_slot, req_gen, self.manager.dir() orelse "<none>", @errorName(e),
                 });
             }
             return e;
@@ -878,7 +878,7 @@ pub const Runtime = struct {
                 }
                 const slab = try self.manager.allocTail(req_slot, @intCast(l), pb.page_id);
                 errdefer self.manager.releaseTail(slab);
-                @memcpy(self.manager.pool.slabBytes(slab), buf);
+                @memcpy(self.manager.poolPtr().slabBytes(slab), buf);
                 try pb.tails.?.append(.{ .page_id = pb.page_id, .slab = slab, .write_seq = 0 });
             }
         }
@@ -901,7 +901,7 @@ pub const Runtime = struct {
         if (h == .absent) return false;
         const slab = try self.manager.allocTail(req_slot, sparse_layer, page_id);
         errdefer self.manager.releaseTail(slab);
-        @memcpy(self.manager.pool.slabBytes(slab), tmp);
+        @memcpy(self.manager.poolPtr().slabBytes(slab), tmp);
         try tails.append(.{ .page_id = page_id, .slab = slab, .write_seq = 0 });
         return true;
     }
@@ -951,7 +951,7 @@ pub const Runtime = struct {
         }
 
         // 2. Acquire the next window slot from `W_INFLIGHT = 32` (blocks only if all 32 windows are in flight).
-        const win_slot = try self.manager.ring.acquire(10_000 * std.time.ns_per_ms);
+        const win_slot = try self.manager.ringPtr().acquire(10_000 * std.time.ns_per_ms);
         errdefer abortCallback(self, 0);
         const win_idx = win_slot.index;
 
@@ -980,7 +980,7 @@ pub const Runtime = struct {
         const seq = self.next_seq + 1;
         // Pins taken for window `seq` remain pinned until `ev_gpu_step` reaches `seq + 1`
         // (guaranteed strictly after Encoder 2 of this layer finishes on the FIFO GPU queue).
-        try self.manager.ring.commit(win_slot, seq, seq + 1);
+        try self.manager.ringPtr().commit(win_slot, seq, seq + 1);
         self.next_seq = seq;
         self.next_seq_atomic.store(seq, .release);
 
@@ -1048,7 +1048,7 @@ pub const Runtime = struct {
         }
         if (self.poisoned.load(.acquire)) return error.Poisoned;
         if (self.worker_errors.load(.acquire) != 0) return error.Step5OffloadWorkerError;
-        if (timeline.enabled()) timeline.recordKvPoolSnapshot(-1, self.manager.pool.traceSnap());
+        if (timeline.enabled()) timeline.recordKvPoolSnapshot(-1, self.manager.poolPtr().traceSnap());
     }
 
     pub fn stats(self: *Runtime) kv_offload.OffloadStats {
@@ -1126,7 +1126,7 @@ pub const Runtime = struct {
         }
 
         // (A) Lock-free unpin of prior completed windows & seal any ready deferred tail slabs.
-        self.manager.ring.observeGpuStep(job.seq);
+        self.manager.ringPtr().observeGpuStep(job.seq);
         self.drainReadyDeferredSeals(job.seq);
 
         if (job.drain_only) return;
@@ -1166,7 +1166,7 @@ pub const Runtime = struct {
             const dur = if (tl_sig_ts > tl_t0) tl_sig_ts - tl_t0 else 0;
             timeline.recordKvResolve(tl_t0, dur, layer_id, false, job_hits_tl, job_misses_tl, tl_sig_ts);
             if (job.n_reqs > 0 and job.reqs[0].sparse_layer + 1 == self.geometry.offloaded_layers) {
-                timeline.recordKvPoolSnapshot(layer_id, self.manager.pool.traceSnap());
+                timeline.recordKvPoolSnapshot(layer_id, self.manager.poolPtr().traceSnap());
             }
         }
         _ = self.jobs_resolved.fetchAdd(1, .acq_rel);
@@ -1178,7 +1178,7 @@ pub const Runtime = struct {
             _ = self.prefetches_skipped_expert.fetchAdd(1, .acq_rel);
             if (tl_on) {
                 const layer_id: i32 = if (job.n_reqs > 0) @intCast(job.reqs[0].sparse_layer) else -1;
-                timeline.recordKvP1Prefetch(timeline.nowNs(), 0, layer_id, 0, 0, self.manager.st.devLabel(), "expert_active");
+                timeline.recordKvP1Prefetch(timeline.nowNs(), 0, layer_id, 0, 0, self.manager.devLabel(), "expert_active");
             }
             return;
         }

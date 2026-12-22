@@ -22,36 +22,12 @@ const io_util = @import("../io_util.zig");
 const expectError = @import("../test_expect.zig").expectError;
 
 pub const SlabId = types.SlabId;
-pub const W_INFLIGHT: usize = 32;
+pub const W_INFLIGHT = types.W_INFLIGHT;
 
-pub const Health = enum { running, poisoned, aborted };
-pub const SlotState = enum { free, encoding, committed };
-
-pub const Error = error{
-    Poisoned,
-    Timeout,
-    /// A slot still being encoded was asked for again: more than `W_INFLIGHT` windows open at once.
-    WindowStillEncoding,
-    /// The slot's `unpin_seq` is beyond the last committed signal: waiting would never end.
-    UnpinNotCommitted,
-    CommitSeqNotMonotonic,
-    TooManyPins,
-    TooManyPhys,
-    OutOfMemory,
-};
-
-pub const Slot = struct {
-    index: u32 = 0,
-    state: SlotState = .free,
-    commit_seq: u64 = 0,
-    unpin_seq: u64 = 0,
-    /// Slabs pinned for this window (released together).
-    pins: []SlabId = &.{},
-    n_pins: u32 = 0,
-    /// The remapped physical slab ids the layer's kernel reads.
-    phys: []u32 = &.{},
-    n_phys: u32 = 0,
-};
+pub const Health = types.WindowHealth;
+pub const SlotState = types.WindowSlotState;
+pub const Error = types.WindowError;
+pub const Slot = types.WindowSlot;
 
 pub const Options = struct {
     pins_per_window: u32,
@@ -258,6 +234,87 @@ pub const Ring = struct {
         var n: u32 = 0;
         for (&self.slots) |*s| n += s.n_pins;
         return n;
+    }
+
+    /// Commits deferred-unpin slots (`unpin_seq == maxInt(u64)`) to `unpin_seq` and broadcasts waiters.
+    pub fn commitDeferredSlots(self: *Ring, slots: []const *Slot, unpin_seq: u64) void {
+        const io_ = io();
+        self.mu.lockUncancelable(io_);
+        defer self.mu.unlock(io_);
+        for (slots) |ws| {
+            if (ws.state == .committed and ws.unpin_seq == std.math.maxInt(u64)) {
+                ws.unpin_seq = unpin_seq;
+            }
+        }
+        if (unpin_seq > self.last_commit_seq) {
+            self.last_commit_seq = unpin_seq;
+        }
+        self.cv.broadcast(io_);
+    }
+
+    /// Advances `next_window` past any deferred-unpin slot (`unpin_seq == maxInt(u64)`).
+    /// Returns true if the caller should flush the GPU epoch and call `reselectFreeSlot()` before `acquire()`.
+    pub fn prepareNonDeferredSlot(self: *Ring) Error!bool {
+        const io_ = io();
+        self.mu.lockUncancelable(io_);
+        defer self.mu.unlock(io_);
+        const start: usize = @intCast(self.next_window % W_INFLIGHT);
+        const s0 = &self.slots[start];
+        if (s0.state == .committed and s0.unpin_seq == std.math.maxInt(u64)) {
+            var free_idx: ?usize = null;
+            var retired_idx: ?usize = null;
+            var flush_idx: ?usize = null;
+            const now_gpu = self.gpu_step.load(.acquire);
+            for (1..W_INFLIGHT) |off| {
+                const idx = (start + off) % W_INFLIGHT;
+                const cand = &self.slots[idx];
+                switch (cand.state) {
+                    .free => {
+                        free_idx = idx;
+                        break;
+                    },
+                    .committed => {
+                        if (cand.unpin_seq == std.math.maxInt(u64)) continue;
+                        if (cand.unpin_seq <= now_gpu) {
+                            if (retired_idx == null) retired_idx = idx;
+                        } else if (flush_idx == null) {
+                            flush_idx = idx;
+                        }
+                    },
+                    .encoding => {},
+                }
+            }
+            if (free_idx) |idx| {
+                self.next_window = idx;
+                return false;
+            } else if (retired_idx) |idx| {
+                self.next_window = idx;
+                return false;
+            } else if (flush_idx) |idx| {
+                self.next_window = idx;
+                return true;
+            } else {
+                return error.UnpinNotCommitted;
+            }
+        }
+        return false;
+    }
+
+    /// After an epoch flush requested by `prepareNonDeferredSlot`, move `next_window` to any free slot if still blocked.
+    pub fn reselectFreeSlot(self: *Ring) void {
+        const io_ = io();
+        self.mu.lockUncancelable(io_);
+        defer self.mu.unlock(io_);
+        const start: usize = @intCast(self.next_window % W_INFLIGHT);
+        if (self.slots[start].state == .committed and self.slots[start].unpin_seq == std.math.maxInt(u64)) {
+            for (1..W_INFLIGHT) |off| {
+                const idx = (start + off) % W_INFLIGHT;
+                if (self.slots[idx].state == .free) {
+                    self.next_window = idx;
+                    break;
+                }
+            }
+        }
     }
 };
 

@@ -2,7 +2,7 @@ const std = @import("std");
 const kv_quant_config = @import("kv_quant_config.zig");
 const test_note = @import("test_note.zig");
 const io_mod = @import("expert_io.zig");
-const arch_config = @import("arch/config.zig");
+const arch_meta = @import("arch/meta.zig");
 const expert_geometry = @import("expert_geometry.zig");
 const expert_usage = @import("expert_usage.zig");
 const catalog_mod = @import("checkpoint_catalog.zig");
@@ -48,8 +48,8 @@ pub fn mxfp4GeomFromShapes(
     return geom;
 }
 
-fn expertSourceOf(model_type: []const u8) arch_config.ExpertSource {
-    return (arch_config.servedFactsOfType(model_type) orelse return .none).expert_source;
+fn expertSourceOf(model_type: []const u8) arch_meta.ExpertSource {
+    return arch_meta.expertSourceOfModelType(model_type);
 }
 
 pub fn isExpertStreamingArch(model_type: []const u8) bool {
@@ -174,7 +174,7 @@ pub fn streamingLayoutOfCatalog(catalog: *const CheckpointCatalog, model_type: [
 pub fn streamingLayoutOfCatalogRange(catalog: *const CheckpointCatalog, model_type: []const u8, layers: u16, first_moe_layer: u16, last_moe_layer_excl: ?u16) !Layout {
     if (!catalog.has_index) return if (catalog.index_raw != null) error.InvalidSafetensorsIndex else error.FileNotFound;
     const wm = WeightMap.fromCatalog(&catalog.weight_map);
-    if (!(arch_config.servedFactsOfType(model_type) orelse arch_config.Facts{}).streams_rate_groups)
+    if (!arch_meta.streamsRateGroupsOfModelType(model_type))
         try rejectTrellisRateGroups(wm);
     return layoutOfWeightMapRange(model_type, wm, layers, first_moe_layer, last_moe_layer_excl) orelse
         error.ExpertStreamingUnsupportedLayout;
@@ -201,7 +201,7 @@ pub fn streamingLayoutOfDirRange(allocator: std.mem.Allocator, io: std.Io, model
     const map = parsed.value.object.get("weight_map") orelse return error.InvalidSafetensorsIndex;
     if (map != .object) return error.InvalidSafetensorsIndex;
     const wm = WeightMap.fromJson(&map.object);
-    if (!(arch_config.servedFactsOfType(model_type) orelse arch_config.Facts{}).streams_rate_groups) try rejectTrellisRateGroups(wm);
+    if (!arch_meta.streamsRateGroupsOfModelType(model_type)) try rejectTrellisRateGroups(wm);
     return layoutOfWeightMapRange(model_type, wm, layers, first_moe_layer, last_moe_layer_excl) orelse error.ExpertStreamingUnsupportedLayout;
 }
 
@@ -859,7 +859,7 @@ fn layoutOfWeightMapRange(model_type: []const u8, map: WeightMap, layers: u16, f
 
 /// Resolves a checkpoint's routed-expert `Layout` from its weight map for a given `ExpertSource` capability
 /// and active MoE layer span `[first_moe_layer .. last_moe_layer_excl orelse layers)`.
-pub fn layoutOfWeightMapForSource(source: arch_config.ExpertSource, map: WeightMap, layers: u16, first_moe_layer: u16, last_moe_layer_excl: ?u16) ?Layout {
+pub fn layoutOfWeightMapForSource(source: arch_meta.ExpertSource, map: WeightMap, layers: u16, first_moe_layer: u16, last_moe_layer_excl: ?u16) ?Layout {
     if (source == .none) return null;
     const moe_end = last_moe_layer_excl orelse layers;
     if (moe_end > layers) return null;
@@ -1159,7 +1159,7 @@ pub fn mxfp4RaggedResidentBytes(catalog: *const CheckpointCatalog, entry: *const
     return bytes;
 }
 
-const Pair1Layer = struct {
+pub const Pair1Layer = struct {
     sizes: [7]u64 = @splat(0),
     layout: @import("pair1_slots.zig").Layer = .{},
 };

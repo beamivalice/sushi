@@ -14,7 +14,7 @@ const api = @import("../tensor/api.zig");
 const plan = @import("../tensor/plan/plan_api.zig");
 const Ops = @import("../tensor_ops.zig").Ops;
 const kv_quant = @import("../kv_quant.zig");
-const kv_disk_cache = @import("../kv_disk_cache.zig");
+const kv_disk_cache = @import("../kv_disk_client.zig");
 const governor_mod = @import("../ssd_io_governor.zig");
 const trunk = @import("../trunk.zig");
 const step5_config = @import("step5_config.zig");
@@ -742,7 +742,7 @@ test "step5 offload: Two-FD .kvp commit + restore + #640 unaligned prefix trunca
 
     const restored_tail = states_b[0].dsa.offload.?.tails.frames[0].slab;
     const snapshot_tail = m.own.state[0].dsa.offload.?.tails.frames[0].slab;
-    try testing.expectEqualSlices(u8, rt.manager.pool.slabBytes(restored_tail), rt.manager.pool.slabBytes(snapshot_tail));
+    try testing.expectEqualSlices(u8, rt.manager.poolPtr().slabBytes(restored_tail), rt.manager.poolPtr().slabBytes(snapshot_tail));
     m.own.state[0].dsa.detachOffload();
     _ = try rt.endRequest(0, null);
     try testing.expect(!other.isKvpPinned(2));

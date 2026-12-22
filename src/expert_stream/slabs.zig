@@ -6,11 +6,11 @@
 //! `txn.zig`, `prefetch.zig`, `tensor/core.zig`, or architecture modules.
 const std = @import("std");
 const build_options = @import("build_options");
-const shared_cell = @import("../shared_cell.zig");
+const cells = @import("../expert_io_tp_cells.zig");
 const mlx = @import("../tensor.zig");
 const log = @import("../log.zig");
 const io_mod = @import("../expert_io.zig");
-const quant = @import("../expert_quant.zig");
+const quant = @import("../expert_store.zig");
 const plan_mod = @import("../expert_plan.zig");
 const sushi_trellis = @import("sushi_trellis");
 const cache_mod = @import("cache.zig");
@@ -27,10 +27,8 @@ const Ragged = sushi_trellis.Ragged;
 pub const HELD_MAX: usize = 2 * quant.component_count;
 pub const PENDING_READERS_MAX: usize = 2 * HELD_MAX;
 
-pub const SharedState = struct {
-    slab_release_timeouts: std.atomic.Value(u64) = .init(0),
-};
-pub const state_cell = shared_cell.Shared(SharedState, "expert_stream_slabs_state", .{});
+pub const SharedState = cells.ExpertStreamSlabsSharedState;
+pub const state_cell = cells.expert_stream_slabs_state_cell;
 pub inline fn shared() *SharedState {
     return state_cell.get();
 }

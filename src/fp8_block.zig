@@ -6,7 +6,7 @@
 //! widths sum those same bf16 weights on the matrix units (`projectServing`).
 
 const std = @import("std");
-const shared_cell = @import("shared_cell.zig");
+const kernel_cells = @import("kernel_cells.zig");
 const msl = @import("kernels/msl/fp8_block.zig");
 const mlx = @import("tensor.zig");
 const log = @import("log.zig");
@@ -28,11 +28,8 @@ pub var tile_max_rows: if (@import("build_options").test_seams) c_int else void 
 inline fn tileMaxRows() c_int {
     return if (comptime @import("build_options").test_seams) tile_max_rows else default_tile_max_rows;
 }
-pub const SharedState = struct {
-    tile_nax: bool = false,
-    reference_route: bool = false,
-};
-pub const state_cell = shared_cell.Shared(SharedState, "fp8_block_state", .{});
+pub const SharedState = kernel_cells.Fp8BlockState;
+pub const state_cell = kernel_cells.fp8_block_state_cell;
 pub inline fn shared() *SharedState {
     return state_cell.get();
 }

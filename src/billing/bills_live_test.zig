@@ -1356,17 +1356,17 @@ test "static bill: DSV4.1 admit + requestEnded keeps committed <= budget across 
 
     const saved_cp_max = server_state.shared().ssm_checkpoint_max;
     const saved_cp_stride = server_state.shared().ssm_checkpoint_stride;
-    const saved_wt = pc.disk_write_through_override;
+    const saved_wt = pc.shared().disk_write_through_override;
     const saved_alarms = static_bill.over_park_alarms_for_test;
     defer {
         server_state.shared().ssm_checkpoint_max = saved_cp_max;
         server_state.shared().ssm_checkpoint_stride = saved_cp_stride;
-        pc.disk_write_through_override = saved_wt;
+        pc.shared().disk_write_through_override = saved_wt;
         static_bill.over_park_alarms_for_test = saved_alarms;
         _ = forward_refusal.take();
     }
     server_state.shared().ssm_checkpoint_stride = 4096;
-    pc.disk_write_through_override = false;
+    pc.shared().disk_write_through_override = false;
 
     const Scenario = struct { disk_on: bool, cp_max: u32 };
     const scenarios = [_]Scenario{

@@ -7,8 +7,8 @@ const std = @import("std");
 const mlx = @import("tensor.zig");
 const trunk = @import("trunk.zig");
 const tape = @import("restore_tape.zig");
-const restore_dump = @import("restore_dump.zig");
-const pc = @import("prefix_cache.zig");
+const restore_dump = @import("restore_dump_client.zig");
+const pc = @import("prefix_cache_client.zig");
 const prefix_arch = @import("arch/prefix.zig");
 const generate_mod = @import("generate.zig");
 

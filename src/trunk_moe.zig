@@ -1,10 +1,10 @@
 // Sparse MoE routing, shared/streamed/verify execution, and layer weight init extracted from trunk.zig.
 
 const std = @import("std");
-const expert_plan = @import("expert_plan.zig");
-const expert_stream_mod = @import("expert_stream.zig");
-const expert_cache = @import("expert_stream/cache.zig");
-const expert_metrics = @import("expert_stream/metrics.zig");
+const expert_plan = @import("expert_plan_types.zig");
+const expert_stream_mod = @import("expert_stream_types.zig");
+const expert_cache = @import("expert_stream_types.zig");
+const expert_metrics = @import("expert_stream_types.zig");
 const sushi_trellis = @import("sushi_trellis");
 const chains = @import("tensor/chains.zig");
 const mlx = @import("tensor.zig");

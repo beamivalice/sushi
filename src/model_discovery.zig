@@ -12,17 +12,17 @@
 //! On-demand load + LRU eviction live in plan 05 phases 2-5 and depend on
 //! plan 01 Phase 0 (detangling Trunk state).
 
-const disk_placement = @import("disk_placement.zig");
+const disk_placement = @import("disk_placement_client.zig");
 const FolderId = @import("folder_identity.zig").FolderId;
 const std = @import("std");
 const test_note = @import("test_note.zig");
 const log = @import("log.zig");
 const pack_state = @import("pack_state.zig");
 const model_settings = @import("model_settings.zig");
-const expert_stream_store = @import("expert_stream/store.zig");
+const expert_stream_store = @import("expert_stream_types.zig");
 const ngram_store = @import("ngram_store.zig");
 const expert_quant = @import("expert_quant.zig");
-const expert_io = @import("expert_io.zig");
+const expert_io = @import("expert_io_types.zig");
 const sushi_trellis = @import("sushi_trellis");
 const arch_config = @import("arch/config.zig");
 const model_mod = @import("model.zig");

@@ -7,7 +7,7 @@ const testTrunk = @import("../test_support.zig").testTrunk;
 const mlx = @import("../tensor.zig");
 const model = @import("../model.zig");
 const transformer = @import("../trunk.zig");
-const prefix_cache = @import("../prefix_cache.zig");
+const prefix_cache = @import("../prefix_cache_client.zig");
 const prefix_arch = @import("../arch/prefix.zig");
 const generate = @import("../generate.zig");
 const sched = @import("../arch/sched_types.zig");
@@ -1608,7 +1608,7 @@ test "issue 1198: dsv41 commitOwn under ssd_first + kvp_required frees finished 
     var hc = prefix_cache.HotPrefixCache.initWithMem(gpa, 0, 0);
     defer hc.deinit();
     hc.ssd_first = true;
-    hc.disk = try @import("../kv_disk_cache.zig").DiskTier.init(gpa, std.testing.io, base, "dsv41-commitown-kvp", 0, 128);
+    hc.disk = try @import("../kv_disk_client.zig").DiskTier.init(gpa, std.testing.io, base, "dsv41-commitown-kvp", 0, 128);
     hc.disk.?.kvp_required = true;
     hc.commit_restored = .{ .id = 9, .rows = 64 };
 
@@ -1618,7 +1618,7 @@ test "issue 1198: dsv41 commitOwn under ssd_first + kvp_required frees finished 
     cps[0] = .{ .pos = 32, .layers = try gpa.alloc(@import("../ssm_cache.zig").SSMCacheEntrySnapshot, 0) };
     const prompt = [_]u32{ 1, 2, 3, 4 };
     try std.testing.expect(commitOwn(&hc, slot, &gen, &prompt, cps, prompt.len));
-    try std.testing.expectEqual(@as(?@import("../kv_disk_cache.zig").RestoredRows, null), hc.commit_restored);
+    try std.testing.expectEqual(@as(?@import("../kv_disk_client.zig").RestoredRows, null), hc.commit_restored);
     try std.testing.expectEqual(@as(usize, 0), hc.disk.?.entryCount());
 }
 
@@ -3338,7 +3338,7 @@ test "dsv41 packed prefill admits cold text with or without LoopCD and respects 
     xfm.config = .{ .model_type = "deepseek_v41", .static_prefill_chunk = 8192 };
     var box: TestSlotBox = .{};
     const slot = box.init(&xfm, &xfm.config, null);
-    var engine: @import("../expert_stream.zig").Engine = undefined;
+    var engine: @import("../expert_stream_types.zig").Engine = undefined;
     engine.layers = &.{};
     xfm.expert_stream = &engine;
     const m = try testing.allocator.create(dsv41_model.Model);
@@ -3346,7 +3346,7 @@ test "dsv41 packed prefill admits cold text with or without LoopCD and respects 
     m.serves_rows = true;
     const Hook = struct {
         fn allResident(ctx: *anyopaque) callconv(.c) bool {
-            const e: *@import("../expert_stream.zig").Engine = @ptrCast(@alignCast(ctx));
+            const e: *@import("../expert_stream_types.zig").Engine = @ptrCast(@alignCast(ctx));
             return e.allResident();
         }
     };

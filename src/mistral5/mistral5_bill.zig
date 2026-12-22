@@ -37,7 +37,7 @@ pub fn heldTensorBytes(catalog: *const CheckpointCatalog, entry: *const @import(
         // expert_h entry charges the expanded ragged bank and its tables.
         const field = k[at + ".experts.".len ..];
         if (isPair1(c) and (std.mem.eql(u8, field, "pair1_meta") or std.mem.startsWith(u8, field, "g"))) return entry.nbytes;
-        return @import("../expert_store.zig").mxfp4RaggedResidentBytes(catalog, entry);
+        return @import("../expert_store_types.zig").mxfp4RaggedResidentBytes(catalog, entry);
     };
     if (isWidenedKey(k) and entry.wire_dtype == .bf16) return entry.nbytes * 2;
     if (c.fp8_trunk) {
@@ -944,7 +944,7 @@ fn expectOffloadedPoints(c: Config, gdp: usize, dsa: usize) !void {
     const width: usize = @import("mistral5_state.zig").index_width;
     var config: ModelConfig = .{ .stream_mtp_head = true, .kv_offload_active = true };
     Config.set(&config, c);
-    var tier: @import("../kv_disk_cache.zig").DiskTier = undefined;
+    var tier: @import("../kv_disk_client.zig").DiskTier = undefined;
     tier.allocator = a;
     tier.grown = null;
     defer if (tier.grown) |g| a.free(g.divs);

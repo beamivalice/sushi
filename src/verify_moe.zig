@@ -2,7 +2,7 @@ const mlx_util = @import("tensor_util.zig");
 const msl = @import("kernels/msl/verify_moe.zig");
 const moe_gqmv = @import("moe_gqmv.zig");
 const std = @import("std");
-const shared_cell = @import("shared_cell.zig");
+const kernel_cells = @import("kernel_cells.zig");
 const mlx = @import("tensor.zig");
 const kv_quant = @import("kv_quant.zig");
 const test_support = @import("tensor_helpers_test.zig");
@@ -53,11 +53,8 @@ pub fn prefillDqGemmTakes(rows: usize, bits: u32) bool {
 }
 
 /// Test seam: forces the route on/off without the environment.
-pub const SharedState = struct {
-    prefill_dq_gemm_override: ?bool = null,
-    group_rows: usize = 1,
-};
-pub const state_cell = shared_cell.Shared(SharedState, "verify_moe_state", .{});
+pub const SharedState = kernel_cells.VerifyMoeState;
+pub const state_cell = kernel_cells.verify_moe_state_cell;
 pub inline fn shared() *SharedState {
     return state_cell.get();
 }

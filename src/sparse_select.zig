@@ -2,7 +2,7 @@
 //! thread a key, or a matrix tile for a wide block) and the top-k of each row (one threadgroup a row, or split in
 //! chunks and merged; ties to the lower index). Each launch takes a stream and returns an array the caller frees.
 const std = @import("std");
-const shared_cell = @import("shared_cell.zig");
+const kernel_cells = @import("kernel_cells.zig");
 const msl = @import("kernels/msl/sparse.zig");
 const mlx = @import("tensor.zig");
 const metal_def = @import("metal_def.zig");
@@ -326,10 +326,8 @@ pub const IDX_TILE_NAX_SOURCE =
 var idx_tile_nax_def = Def{ .name = "sushi_index_tile_nax", .ins = &.{ "q", "keys", "w", "meta", "wsc" }, .outs = &.{"scores"}, .source = IDX_TILE_NAX_SOURCE, .header = metal_def.NAX_HEADER };
 
 /// Threads a top-k threadgroup runs; `probeTopk` halves it where the GPU caps a kernel lower.
-pub const SharedState = struct {
-    topk_tg: usize = 1024,
-};
-pub const state_cell = shared_cell.Shared(SharedState, "sparse_select_state", .{});
+pub const SharedState = kernel_cells.SparseSelectState;
+pub const state_cell = kernel_cells.sparse_select_state_cell;
 pub inline fn shared() *SharedState {
     return state_cell.get();
 }

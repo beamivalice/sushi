@@ -29,7 +29,7 @@ pub const loop_mod = @import("dsv41_loop.zig");
 pub const lora_mod = @import("dsv41_lora.zig");
 const loop_ops = @import("../tensor/loop_ops.zig");
 const plan_api = @import("../tensor/plan/plan_api.zig");
-const tp = @import("../tp.zig");
+const tp = @import("../tp_types.zig");
 const w_mod = @import("dsv41_weights.zig");
 const mla = @import("dsv41_mla.zig");
 const moe_mod = @import("dsv41_moe.zig");
@@ -448,7 +448,7 @@ pub fn blockWith(sc: *Scope, m: *const Model, st: *State, li: usize, x: A, in_ex
     const K = ly.top_k;
     const mctx = m.moeCtx();
     const seg_max_rows: usize = 8;
-    const tp1_stream_seg = !tp.on() and c.expert_dec != null and @import("../expert_plan.zig").shared().pick_tolerance == 0 and (expanded or kernels.hcExpandProbed());
+    const tp1_stream_seg = !tp.on() and c.expert_dec != null and @import("../expert_plan_types.zig").shared().pick_tolerance == 0 and (expanded or kernels.hcExpandProbed());
     const seg_ok = (tp.on() or tp1_stream_seg) and fusedOn(sc, m) and sh.img.ctx == null and !moe_mod.needsRowBias(ly, sh.bos.kind) and rows <= seg_max_rows and
         c.dim >= 512 and c.dim % 512 == 0 and
         m.trace == null and m.tap == null and w_mod.shared().width_probe == null and prof(m, rows) == null and

@@ -1,5 +1,5 @@
 const std = @import("std");
-const shared_cell = @import("shared_cell.zig");
+const cooler_cells = @import("cooler_cells.zig");
 const msl = @import("kernels/msl/mtp_qmv.zig");
 const mlx = @import("tensor.zig");
 const side_cache = @import("sushi_trellis").side_cache;
@@ -14,7 +14,7 @@ pub const SOURCE = msl.SOURCE;
 // row's per-lane block chain being qmv's. SPLIT pairs simdgroups on the same outputs, MT rows each.
 pub const STREAM_SOURCE = msl.STREAM_SOURCE;
 
-const Arm = enum { tile, s1x4, p4x8, p2x8 };
+const Arm = cooler_cells.MtpQmvArm;
 
 // Measured per shape on the Flash-Next trunk and head (docs/qwen4-perf.md#verify-rows8): the tile arm above is
 // flat to 4 rows, then pays a second tile. At seven rows s1x4 wins only where the GPU has matrix units (`matrix`).
@@ -47,14 +47,9 @@ var stream_kernel: ?mlx.mlx_fast_metal_kernel = null;
 var kernel: ?mlx.mlx_fast_metal_kernel = null;
 var engaged = false;
 /// `side`: an entry's scalars belong to the side that made them (1 the engine's, 0 MLX's).
-const Key = struct { dims: [8]c_int = @splat(0), ndim: usize, n: c_int, gs: c_int, side: u1 };
-const Entry = struct { key: Key, arm: Arm, cfg: mlx.mlx_fast_metal_kernel_config, k: c_int, tick: u64 };
-const ConfigTable = struct {
-    entries: [256]Entry = undefined,
-    count: usize = 0,
-    tick: u64 = 0,
-};
-pub const config_table_cell = shared_cell.Shared(ConfigTable, "mtp_qmv_config_table", .{});
+const Key = cooler_cells.MtpQmvKey;
+const Entry = cooler_cells.MtpQmvEntry;
+pub const config_table_cell = cooler_cells.mtp_qmv_config_table_cell;
 
 fn configuration(s: mlx.mlx_stream, xs: []const c_int, n: c_int, k: c_int, m: c_int, gs: c_int) !*const Entry {
     const tbl = config_table_cell.get();
