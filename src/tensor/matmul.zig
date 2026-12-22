@@ -28,13 +28,53 @@ pub const Gpu = struct { class: device.Class, gen: u32, nax: bool, tf32: bool };
 /// and its tiles follow the chip, so the chip's units decide how it is read, not what the profile withholds.
 pub var tf32_known: ?bool = null;
 
-fn atoi(text: []const u8) i64 {
-    var end: usize = 0;
-    while (end < text.len and (std.ascii.isDigit(text[end]) or (end == 0 and (text[end] == '-' or text[end] == '+')))) end += 1;
-    return std.fmt.parseInt(i64, text[0..end], 10) catch 0;
+extern "c" fn setenv(name: [*:0]const u8, value: [*:0]const u8, overwrite: c_int) c_int;
+
+/// Errors raised when teacher KLD capture enforces exact IEEE FP32 (TF32 disabled).
+pub const KldTf32Error = error{ KldNeedsTf32Off, KldEnvironmentFailed, KldTf32AlreadyRead };
+
+/// Parses a TF32 env var string with C `atoi != 0` semantics: skips leading ASCII whitespace
+/// and an optional sign, then returns true iff the leading decimal digit run is non-zero.
+pub fn parseTf32EnvValue(text: []const u8) bool {
+    var i: usize = 0;
+    while (i < text.len and std.ascii.isWhitespace(text[i])) : (i += 1) {}
+    if (i < text.len and (text[i] == '-' or text[i] == '+')) i += 1;
+    var nonzero = false;
+    while (i < text.len and std.ascii.isDigit(text[i])) : (i += 1) {
+        if (text[i] != '0') nonzero = true;
+    }
+    return nonzero;
 }
 
-/// Inside `exactF32`, an f32 product takes MLX's f32 tiles whatever its TF32 reading (what `MLX_ENABLE_TF32=0` gives).
+/// Raw process TF32 override: canonical `SUSHI_ENABLE_TF32` wins when set, else legacy `MLX_ENABLE_TF32`.
+pub fn tf32EnvRaw() ?[]const u8 {
+    const raw = std.c.getenv("SUSHI_ENABLE_TF32") orelse std.c.getenv("MLX_ENABLE_TF32") orelse return null;
+    return std.mem.span(raw);
+}
+
+/// Whether TF32 is enabled by process environment (default on when both `SUSHI_ENABLE_TF32` and
+/// legacy `MLX_ENABLE_TF32` are unset; canonical wins if set).
+pub fn tf32EnabledFromEnv() bool {
+    return if (tf32EnvRaw()) |raw| parseTf32EnvValue(raw) else true;
+}
+
+/// Enforces exact IEEE FP32 for KLD teacher captures before model load:
+/// refuses if either `SUSHI_ENABLE_TF32` or legacy `MLX_ENABLE_TF32` is set to a non-zero value,
+/// sets `SUSHI_ENABLE_TF32=0` when unset, and re-reads TF32 state to catch an already-latched TF32 process.
+pub fn enforceExactF32ForKld() (Error || KldTf32Error)!void {
+    if (std.c.getenv("SUSHI_ENABLE_TF32")) |v| {
+        if (!std.mem.eql(u8, std.mem.span(v), "0")) return error.KldNeedsTf32Off;
+    }
+    if (std.c.getenv("MLX_ENABLE_TF32")) |v| {
+        if (!std.mem.eql(u8, std.mem.span(v), "0")) return error.KldNeedsTf32Off;
+    }
+    if (std.c.getenv("SUSHI_ENABLE_TF32") == null) {
+        if (setenv("SUSHI_ENABLE_TF32", "0", 0) != 0) return error.KldEnvironmentFailed;
+    }
+    if (try rereadTf32()) return error.KldTf32AlreadyRead;
+}
+
+/// Inside `exactF32`, an f32 product takes exact f32 tiles whatever its TF32 reading (what `SUSHI_ENABLE_TF32=0` gives).
 var exact_f32: bool = false;
 
 /// For a forward whose f32 products are held to f32: every product, gathered product and attention of f32 operands
@@ -69,7 +109,7 @@ pub fn gpu() Error!Gpu {
     if (comptime split.call_cooler_extern) return cooler_call.call("matmul_gpu", .{});
     const p = device.current();
     if (tf32_known == null) {
-        tf32_known = if (std.c.getenv("MLX_ENABLE_TF32")) |v| atoi(std.mem.span(v)) != 0 else true;
+        tf32_known = tf32EnabledFromEnv();
     }
     return .{ .class = p.class, .gen = p.generation, .nax = p.has(.matrix_g17), .tf32 = tf32_known.? and !exact_f32 };
 }
@@ -81,15 +121,14 @@ pub fn cacheTf32ForTest(v: ?bool) void {
     tf32_known = v;
 }
 
-/// Reads TF32 again from `MLX_ENABLE_TF32`. True when f32 products run on TF32 tiles (only a chip with the units has them).
+/// Reads TF32 again from `SUSHI_ENABLE_TF32` (legacy `MLX_ENABLE_TF32`).
+/// True when f32 products run on TF32 tiles (only a chip with the units has them).
 pub fn rereadTf32() Error!bool {
     if (comptime split.call_cooler_extern) return cooler_call.call("matmul_rereadTf32", .{});
     tf32_known = if (builtin.is_test and mlx_tf32_for_test != null)
         mlx_tf32_for_test.?
-    else if (std.c.getenv("MLX_ENABLE_TF32")) |v|
-        atoi(std.mem.span(v)) != 0
     else
-        true;
+        tf32EnabledFromEnv();
     const g = try gpu();
     return g.nax and g.tf32;
 }
@@ -98,6 +137,12 @@ pub fn rereadTf32() Error!bool {
 pub fn matrixUnits() bool {
     if (comptime split.call_cooler_extern) return cooler_call.call("matmul_matrixUnits", .{});
     return (gpu() catch return false).nax;
+}
+
+/// Whether TF32 is permitted by process state (`SUSHI_ENABLE_TF32` / `MLX_ENABLE_TF32` and `!exact_f32`),
+/// independent of whether the current GPU profile exposes NAX matrix units.
+pub fn tf32Enabled() bool {
+    return (gpu() catch return false).tf32;
 }
 
 /// Whether f32 products run on the matrix units' TF32 tiles.

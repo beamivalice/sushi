@@ -52,13 +52,13 @@ pub var gemm_xy_min_padded_rows: c_int = 32768;
 
 var shape_grid_env: ?bool = null;
 
-/// Test seam for `SUSHI_EXL3_MOE_SHAPE_GRID` (`null` reads the env var, default ON).
+/// Test seam for `SUSHI_TRELLIS_MOE_SHAPE_GRID` (legacy `SUSHI_EXL3_MOE_SHAPE_GRID`; `null` reads env, default ON).
 pub var shape_grid_override: ?bool = null;
 
 fn shapeGridOn() bool {
     if (shape_grid_override) |v| return v;
     if (shape_grid_env) |v| return v;
-    const raw = std.c.getenv("SUSHI_EXL3_MOE_SHAPE_GRID");
+    const raw = policy.trellisEnv("MOE_SHAPE_GRID");
     const v = if (raw) |r| (r[0] != 0 and r[0] != '0') else true;
     shape_grid_env = v;
     return v;
@@ -183,7 +183,7 @@ fn groupedKernel(
 
 fn stageProfileOn() bool {
     if (stage_profile_env) |v| return v;
-    const v = diagEnvValueOn(std.c.getenv("SUSHI_EXL3_STAGE_PROFILE"));
+    const v = diagEnvValueOn(policy.trellisEnv("STAGE_PROFILE"));
     stage_profile_env = v;
     return v;
 }
@@ -205,7 +205,7 @@ fn stageEval(a: mlx.mlx_array, name: []const u8) !void {
 
 fn swigluMaxabsOn() bool {
     if (swiglu_maxabs_env) |v| return v;
-    const v = diagEnvValueOn(std.c.getenv("SUSHI_EXL3_SWIGLU_MAXABS"));
+    const v = diagEnvValueOn(policy.trellisEnv("SWIGLU_MAXABS"));
     swiglu_maxabs_env = v;
     return v;
 }
@@ -265,7 +265,7 @@ var union_hist_env: ?bool = null;
 
 fn unionHistOn() bool {
     if (union_hist_env) |v| return v;
-    const v = diagEnvValueOn(std.c.getenv("SUSHI_EXL3_UNION_HIST"));
+    const v = diagEnvValueOn(policy.trellisEnv("UNION_HIST"));
     union_hist_env = v;
     return v;
 }
@@ -423,10 +423,9 @@ pub fn gemmWindowRows() c_int {
     if (comptime exl3_call.remote) return exl3_call.call("kernels_gemmWindowRows", .{});
     if (gemm_win_cached) |v| return v;
     const v = blk: {
-        const p = std.c.getenv("SUSHI_EXL3_GEMM_WIN") orelse break :blk GEMM_WINDOW_ROWS;
-        const raw = std.mem.span(p);
+        const raw = policy.trellisEnvSlice("GEMM_WIN") orelse break :blk GEMM_WINDOW_ROWS;
         if (resolveGemmWindowRows(raw)) |n| break :blk n;
-        log.warn("[exl3] SUSHI_EXL3_GEMM_WIN={s} is not a window in 1..{d}; keeping {d}\n", .{ raw, GEMM_WINDOW_MAX_ROWS, GEMM_WINDOW_ROWS });
+        log.warn("[exl3] SUSHI_TRELLIS_GEMM_WIN={s} is not a window in 1..{d}; keeping {d}\n", .{ raw, GEMM_WINDOW_MAX_ROWS, GEMM_WINDOW_ROWS });
         break :blk GEMM_WINDOW_ROWS;
     };
     gemm_win_cached = v;
@@ -437,8 +436,7 @@ pub fn gemmWindowAligned() bool {
     if (comptime exl3_call.remote) return exl3_call.call("kernels_gemmWindowAligned", .{});
     if (gemm_align_cached) |v| return v;
     var on = true;
-    if (std.c.getenv("SUSHI_EXL3_WIN_ALIGN")) |p| {
-        const v = std.mem.span(p);
+    if (policy.trellisEnvSlice("WIN_ALIGN")) |v| {
         if (v.len > 0 and v[0] == '0') on = false;
     }
     gemm_align_cached = on;
@@ -493,7 +491,7 @@ pub var gemm_nax_failed: bool = false;
 
 pub var gemm_nax_i8_failed: bool = false;
 
-/// Test and bench seam: force int8 NAX prefill on (true) or off (false); null reads `SUSHI_EXL3_INT8_PREFILL` (default on).
+/// Test and bench seam: force int8 NAX prefill on (true) or off (false); null reads `SUSHI_TRELLIS_INT8_PREFILL` (legacy `SUSHI_EXL3_INT8_PREFILL`, default on).
 pub var int8_prefill_force: ?bool = null;
 
 var int8_prefill_env: ?bool = null;
@@ -512,8 +510,13 @@ pub const EnvBool = struct {
     }
 
     pub fn get(self: *@This(), comptime name: [*:0]const u8) ?bool {
+        return self.getDual(name, null);
+    }
+
+    pub fn getDual(self: *@This(), comptime canonical: [*:0]const u8, comptime legacy: ?[*:0]const u8) ?bool {
         if (!self.loaded.load(.acquire)) {
-            const parsed = parse(if (std.c.getenv(name)) |raw| std.mem.span(raw) else null);
+            const raw = std.c.getenv(canonical) orelse if (legacy) |leg| std.c.getenv(leg) else null;
+            const parsed = parse(if (raw) |r| std.mem.span(r) else null);
             self.val.store(parsed, .release);
             self.loaded.store(true, .release);
         }
@@ -527,9 +530,9 @@ pub const EnvBool = struct {
 
 var env_m16_f16_kpar: EnvBool = .{};
 
-/// Runtime env override `SUSHI_EXL3_M16_F16` (`null` = policy default: ON for Class.d PAIR1 tile_major `nslots <= 16*E`).
+/// Runtime env override `SUSHI_TRELLIS_M16_F16` (legacy `SUSHI_EXL3_M16_F16`; `null` = policy default: ON for Class.d PAIR1 tile_major `nslots <= 16*E`).
 pub fn m16F16KparForce() ?bool {
-    return env_m16_f16_kpar.get("SUSHI_EXL3_M16_F16");
+    return env_m16_f16_kpar.getDual("SUSHI_TRELLIS_M16_F16", "SUSHI_EXL3_M16_F16");
 }
 
 /// Test seam: force decode-once dense INT8 NAX GEMM (`BM=64, BN=128` unfused / `BM=32, BN=128` fused) on/off (`null` = ON).
@@ -545,7 +548,7 @@ pub const DENSE_I8_FAST_DEFAULT_MAX_WEIGHTS: usize = 1 << 26;
 /// Observable counter of `decodeDenseI8` dispatches (tests assert bypass on unbilled / oversized banks).
 pub var dense_i8_decode_calls: usize = 0;
 
-/// Test and bench seam: force int8 NAX routed MoE prefill on (true) or off (false); null reads `SUSHI_EXL3_INT8_MOE` (default on).
+/// Test and bench seam: force int8 NAX routed MoE prefill on (true) or off (false); null reads `SUSHI_TRELLIS_INT8_MOE` (legacy `SUSHI_EXL3_INT8_MOE`, default on).
 pub var int8_moe_force: ?bool = null;
 
 var int8_moe_env: ?bool = null;
@@ -554,10 +557,10 @@ pub fn int8PrefillEnabled() bool {
     if (comptime exl3_call.remote) return exl3_call.call("kernels_int8PrefillEnabled", .{});
     if (int8_prefill_force) |v| return v;
     if (int8_prefill_env) |v| return v;
-    const off = if (std.c.getenv("SUSHI_EXL3_INT8_PREFILL")) |raw| blk: {
-        const s = std.mem.span(raw);
-        break :blk std.mem.eql(u8, s, "0") or std.ascii.eqlIgnoreCase(s, "false");
-    } else false;
+    const off = if (policy.trellisEnvSlice("INT8_PREFILL")) |s|
+        std.mem.eql(u8, s, "0") or std.ascii.eqlIgnoreCase(s, "false")
+    else
+        false;
     int8_prefill_env = !off;
     return !off;
 }
@@ -591,10 +594,10 @@ pub fn int8MoeEnabled() bool {
     if (comptime exl3_call.remote) return exl3_call.call("kernels_int8MoeEnabled", .{});
     if (int8_moe_force) |v| return v;
     if (int8_moe_env) |v| return v;
-    const off = if (std.c.getenv("SUSHI_EXL3_INT8_MOE")) |raw| blk: {
-        const s = std.mem.span(raw);
-        break :blk std.mem.eql(u8, s, "0") or std.ascii.eqlIgnoreCase(s, "false");
-    } else false;
+    const off = if (policy.trellisEnvSlice("INT8_MOE")) |s|
+        std.mem.eql(u8, s, "0") or std.ascii.eqlIgnoreCase(s, "false")
+    else
+        false;
     int8_moe_env = !off;
     return !off;
 }
@@ -2841,10 +2844,10 @@ pub fn decodeGroupFor(prepared: bool, hidden: c_int, inter: c_int, rows: c_int, 
 }
 
 var routed_nax_off_env: ?bool = null;
-/// Test seam overriding `SUSHI_EXL3_ROUTED_NAX_OFF` without mutating process env.
+/// Test seam overriding `SUSHI_TRELLIS_ROUTED_NAX_OFF` (legacy `SUSHI_EXL3_ROUTED_NAX_OFF`) without mutating process env.
 pub var routed_nax_off_override: ?bool = null;
 
-/// Pure parser for `SUSHI_EXL3_ROUTED_NAX_OFF` values.
+/// Pure parser for `SUSHI_TRELLIS_ROUTED_NAX_OFF` values.
 pub fn routedNaxOffFor(raw: ?[*:0]const u8) bool {
     if (comptime exl3_call.remote) return exl3_call.call("kernels_routedNaxOffFor", .{raw});
     return diagEnvValueOn(raw);
@@ -2855,7 +2858,7 @@ pub fn routedNaxOff() bool {
     if (comptime exl3_call.remote) return exl3_call.call("kernels_routedNaxOff", .{});
     if (routed_nax_off_override) |off| return off;
     if (routed_nax_off_env) |off| return off;
-    const off = routedNaxOffFor(std.c.getenv("SUSHI_EXL3_ROUTED_NAX_OFF"));
+    const off = routedNaxOffFor(policy.trellisEnv("ROUTED_NAX_OFF"));
     routed_nax_off_env = off;
     return off;
 }

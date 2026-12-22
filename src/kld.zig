@@ -679,7 +679,7 @@ pub fn capturedSsdBudgetGb(config: *const model_mod.ModelConfig, flag_bytes: u64
     return flag_bytes >> 30;
 }
 
-/// Whether TF32 tiles are active on this process (`false` under `MLX_ENABLE_TF32=0` or on non-NAX GPUs).
+/// Whether TF32 tiles are active on this process (`false` under `SUSHI_ENABLE_TF32=0` / legacy `MLX_ENABLE_TF32=0` or on non-NAX GPUs).
 pub fn captureTf32Enabled() bool {
     return @import("tensor/matmul.zig").tf32Units();
 }
@@ -1885,11 +1885,18 @@ test "kld: a capture and a compare run on the cut Qwen pack, each pass bound at 
     try mlx.requireGpu();
     const t = std.testing;
     const dir = std.mem.span(std.c.getenv("QWEN4_TEST_MODEL") orelse return error.SkipZigTest);
-    // Earlier tests in the shared `test-load` binary may already have latched MLX's process-wide TF32 flag;
-    // isolate this test's `MLX_ENABLE_TF32` and Cooler TF32 reading so capture runs with TF32 off and restores state.
+    // Earlier tests in the shared `test-load` binary may already have latched the process-wide TF32 flag;
+    // isolate this test's `SUSHI_ENABLE_TF32` / `MLX_ENABLE_TF32` and Cooler TF32 reading so capture runs with TF32 off and restores state.
     const matmul = @import("tensor/matmul.zig");
-    const saved_env = if (std.c.getenv("MLX_ENABLE_TF32")) |v| try t.allocator.dupeSentinel(u8, std.mem.span(v), 0) else null;
-    defer if (saved_env) |v| {
+    const saved_canon = if (std.c.getenv("SUSHI_ENABLE_TF32")) |v| try t.allocator.dupeSentinel(u8, std.mem.span(v), 0) else null;
+    defer if (saved_canon) |v| {
+        _ = setenv("SUSHI_ENABLE_TF32", v, 1);
+        t.allocator.free(v);
+    } else {
+        _ = unsetenv("SUSHI_ENABLE_TF32");
+    };
+    const saved_legacy = if (std.c.getenv("MLX_ENABLE_TF32")) |v| try t.allocator.dupeSentinel(u8, std.mem.span(v), 0) else null;
+    defer if (saved_legacy) |v| {
         _ = setenv("MLX_ENABLE_TF32", v, 1);
         t.allocator.free(v);
     } else {
@@ -1901,6 +1908,7 @@ test "kld: a capture and a compare run on the cut Qwen pack, each pass bound at 
         matmul.mlx_tf32_for_test = saved_test_tf32;
         matmul.cacheTf32ForTest(saved_tf32);
     }
+    _ = unsetenv("SUSHI_ENABLE_TF32");
     _ = unsetenv("MLX_ENABLE_TF32");
     matmul.mlx_tf32_for_test = false;
     var tmp = t.tmpDir(.{});

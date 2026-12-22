@@ -1012,6 +1012,7 @@ test "hashModelsDirState returns null when absent and fails closed on dangling r
 }
 
 test "isRelevantEnvName filters volatile runner controls and keeps test-behavior vars" {
+    try std.testing.expect(isRelevantEnvName("SUSHI_ENABLE_TF32"));
     try std.testing.expect(isRelevantEnvName("MLX_ENABLE_TF32"));
     try std.testing.expect(isRelevantEnvName("MTL_SHADER_VALIDATION"));
     try std.testing.expect(isRelevantEnvName("METAL_CAPTURE_ENABLED"));

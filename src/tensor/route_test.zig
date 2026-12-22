@@ -2082,6 +2082,78 @@ test "matmul: the TF32 reading takes no armed fault, which the call under test i
     try std.testing.expectEqual(first.tf32, again.tf32);
 }
 
+test "matmul: SUSHI_ENABLE_TF32 reads canonical with MLX_ENABLE_TF32 fallback, canonical precedence, and KLD exact-FP32 guard" {
+    const t = std.testing;
+    const matmul = @import("matmul.zig");
+    const env = struct {
+        extern "c" fn setenv(name: [*:0]const u8, value: [*:0]const u8, overwrite: c_int) c_int;
+        extern "c" fn unsetenv(name: [*:0]const u8) c_int;
+    };
+    const saved_canon = if (std.c.getenv("SUSHI_ENABLE_TF32")) |v| try t.allocator.dupeSentinel(u8, std.mem.span(v), 0) else null;
+    defer if (saved_canon) |v| {
+        _ = env.setenv("SUSHI_ENABLE_TF32", v, 1);
+        t.allocator.free(v);
+    } else {
+        _ = env.unsetenv("SUSHI_ENABLE_TF32");
+    };
+    const saved_legacy = if (std.c.getenv("MLX_ENABLE_TF32")) |v| try t.allocator.dupeSentinel(u8, std.mem.span(v), 0) else null;
+    defer if (saved_legacy) |v| {
+        _ = env.setenv("MLX_ENABLE_TF32", v, 1);
+        t.allocator.free(v);
+    } else {
+        _ = env.unsetenv("MLX_ENABLE_TF32");
+    };
+    const saved_known = matmul.tf32_known;
+    const saved_test = matmul.mlx_tf32_for_test;
+    defer {
+        matmul.cacheTf32ForTest(saved_known);
+        matmul.mlx_tf32_for_test = saved_test;
+    }
+
+    // Both unset -> default on.
+    _ = env.unsetenv("SUSHI_ENABLE_TF32");
+    _ = env.unsetenv("MLX_ENABLE_TF32");
+    try t.expect(matmul.tf32EnabledFromEnv());
+
+    // Legacy-only fallback.
+    _ = env.setenv("MLX_ENABLE_TF32", "0", 1);
+    try t.expect(!matmul.tf32EnabledFromEnv());
+    _ = env.setenv("MLX_ENABLE_TF32", "1", 1);
+    try t.expect(matmul.tf32EnabledFromEnv());
+
+    // Canonical beats legacy in both directions.
+    _ = env.setenv("SUSHI_ENABLE_TF32", "0", 1);
+    _ = env.setenv("MLX_ENABLE_TF32", "1", 1);
+    try t.expect(!matmul.tf32EnabledFromEnv());
+    _ = env.setenv("SUSHI_ENABLE_TF32", "1", 1);
+    _ = env.setenv("MLX_ENABLE_TF32", "0", 1);
+    try t.expect(matmul.tf32EnabledFromEnv());
+
+    // Canonical-only.
+    _ = env.unsetenv("MLX_ENABLE_TF32");
+    _ = env.setenv("SUSHI_ENABLE_TF32", "0", 1);
+    try t.expect(!matmul.tf32EnabledFromEnv());
+    _ = env.setenv("SUSHI_ENABLE_TF32", " 1", 1);
+    try t.expect(matmul.tf32EnabledFromEnv());
+
+    // KLD guard refuses if either env var is non-zero, even if the other is "0".
+    _ = env.setenv("SUSHI_ENABLE_TF32", "0", 1);
+    _ = env.setenv("MLX_ENABLE_TF32", "1", 1);
+    try expectError(error.KldNeedsTf32Off, matmul.enforceExactF32ForKld());
+    _ = env.setenv("SUSHI_ENABLE_TF32", "1", 1);
+    _ = env.setenv("MLX_ENABLE_TF32", "0", 1);
+    try expectError(error.KldNeedsTf32Off, matmul.enforceExactF32ForKld());
+
+    // When both unset, sets SUSHI_ENABLE_TF32=0 and clears tf32 state.
+    _ = env.unsetenv("SUSHI_ENABLE_TF32");
+    _ = env.unsetenv("MLX_ENABLE_TF32");
+    matmul.mlx_tf32_for_test = null;
+    matmul.cacheTf32ForTest(true);
+    try matmul.enforceExactF32ForKld();
+    try t.expectEqualStrings("0", std.mem.span(std.c.getenv("SUSHI_ENABLE_TF32").?));
+    try t.expect(!matmul.tf32Enabled());
+}
+
 test "matmul: under a plan, split-K asks its partials at their most partitions whatever the product's sizes, so the largest product a probe records holds every smaller one" {
     try mlx.requireGpu();
     const Ops = @import("../mlx_ops.zig").Ops;

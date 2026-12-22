@@ -19,27 +19,39 @@ const ModelConfig = @import("../model.zig").ModelConfig;
 const cache = mlx.engine.pipeline_cache;
 const registry = mlx.engine.pipeline_registry;
 
-/// Variables of the shared kernels that select which ones the engine makes or what their source says.
-const recipe_env = [_][*:0]const u8{
-    "SUSHI_EXL3_GEMM_WIN",
-    "SUSHI_EXL3_WIN_ALIGN",
-    "SUSHI_EXL3_MOE_SHAPE_GRID",
-    "SUSHI_EXL3_SWIGLU_MAXABS",
-    "SUSHI_EXL3_ROUTED_NAX_OFF",
-    "SUSHI_EXL3_M16_F16",
-    "SUSHI_EXL3_PAIR_NSG",
-    "SUSHI_EXL3_DOWN_NSG",
-    "SUSHI_EXL3_PAIR_NSPLIT",
-    "SUSHI_EXL3_SMAT_MIN_ROWS",
-    "SUSHI_EXL3_SHARED_SMAT_MIN_ROWS",
-    "SUSHI_FORCE_GPU_FAMILY_FALLBACK",
-    "MLX_METAL_GPU_ARCH",
-    "MLX_ENABLE_TF32",
-    "METAL_XRAY_PICK_CACHE",
+const RecipeEnv = struct {
+    canonical: [*:0]const u8,
+    legacy: ?[*:0]const u8 = null,
 };
 
+/// Variables of the shared kernels that select which ones the engine makes or what their source says.
+/// Canonical and legacy aliases resolve with canonical precedence and hash under the canonical key so
+/// either name invalidates Cooler manifests identically.
+const recipe_env = [_]RecipeEnv{
+    .{ .canonical = "SUSHI_TRELLIS_GEMM_WIN", .legacy = "SUSHI_EXL3_GEMM_WIN" },
+    .{ .canonical = "SUSHI_TRELLIS_WIN_ALIGN", .legacy = "SUSHI_EXL3_WIN_ALIGN" },
+    .{ .canonical = "SUSHI_TRELLIS_MOE_SHAPE_GRID", .legacy = "SUSHI_EXL3_MOE_SHAPE_GRID" },
+    .{ .canonical = "SUSHI_TRELLIS_SWIGLU_MAXABS", .legacy = "SUSHI_EXL3_SWIGLU_MAXABS" },
+    .{ .canonical = "SUSHI_TRELLIS_ROUTED_NAX_OFF", .legacy = "SUSHI_EXL3_ROUTED_NAX_OFF" },
+    .{ .canonical = "SUSHI_TRELLIS_M16_F16", .legacy = "SUSHI_EXL3_M16_F16" },
+    .{ .canonical = "SUSHI_TRELLIS_PAIR_NSG", .legacy = "SUSHI_EXL3_PAIR_NSG" },
+    .{ .canonical = "SUSHI_TRELLIS_DOWN_NSG", .legacy = "SUSHI_EXL3_DOWN_NSG" },
+    .{ .canonical = "SUSHI_TRELLIS_PAIR_NSPLIT", .legacy = "SUSHI_EXL3_PAIR_NSPLIT" },
+    .{ .canonical = "SUSHI_TRELLIS_SMAT_MIN_ROWS", .legacy = "SUSHI_EXL3_SMAT_MIN_ROWS" },
+    .{ .canonical = "SUSHI_TRELLIS_SHARED_SMAT_MIN_ROWS", .legacy = "SUSHI_EXL3_SHARED_SMAT_MIN_ROWS" },
+    .{ .canonical = "SUSHI_FORCE_GPU_FAMILY_FALLBACK" },
+    .{ .canonical = "SUSHI_ENABLE_TF32", .legacy = "MLX_ENABLE_TF32" },
+    .{ .canonical = "METAL_XRAY_PICK_CACHE" },
+};
+
+const gpu_arch_digest_key = "SUSHI_METAL_GPU_ARCH";
+
 pub fn addRecipeEnv(d: *manifest.Digest) void {
-    for (recipe_env) |name| if (std.c.getenv(name)) |v| d.add(std.mem.span(name), std.mem.span(v));
+    for (recipe_env) |entry| {
+        const val = std.c.getenv(entry.canonical) orelse if (entry.legacy) |leg| std.c.getenv(leg) else null;
+        if (val) |v| d.add(std.mem.span(entry.canonical), std.mem.span(v));
+    }
+    if (device.gpuArchEnv()) |arch| d.add(gpu_arch_digest_key, arch);
     d.addInt("int8_prefill", @intFromBool(@import("sushi_exl3").kernels.int8PrefillActive()));
     d.addInt("int8_moe", @intFromBool(@import("sushi_exl3").kernels.int8MoeActive()));
     d.addInt("routed_nax_off", @intFromBool(@import("sushi_exl3").kernels.routedNaxOff()));
@@ -2232,22 +2244,60 @@ test "addRecipeEnv invalidates manifest digest when routed_nax_off toggles" {
         extern "c" fn setenv(name: [*:0]const u8, value: [*:0]const u8, overwrite: c_int) c_int;
         extern "c" fn unsetenv(name: [*:0]const u8) c_int;
     };
-    for ([_][*:0]const u8{
-        "SUSHI_EXL3_M16_F16",
-        "SUSHI_EXL3_PAIR_NSG",
-        "SUSHI_EXL3_DOWN_NSG",
-        "SUSHI_EXL3_PAIR_NSPLIT",
-    }) |key| {
-        const saved = if (std.c.getenv(key)) |v| try t.allocator.dupeSentinel(u8, std.mem.span(v), 0) else null;
-        defer if (saved) |v| t.allocator.free(v);
-        defer _ = if (saved) |v| env.setenv(key, v, 1) else env.unsetenv(key);
-        try t.expectEqual(@as(c_int, 0), env.setenv(key, "1", 1));
-        var d1: manifest.Digest = .{};
-        addRecipeEnv(&d1);
-        const h1 = d1.hex();
-        try t.expectEqual(@as(c_int, 0), env.setenv(key, "8", 1));
-        var d2: manifest.Digest = .{};
-        addRecipeEnv(&d2);
-        try t.expect(!std.mem.eql(u8, &h1, &d2.hex()));
+    const Pair = struct { canon: [*:0]const u8, legacy: [*:0]const u8, a: [*:0]const u8, b: [*:0]const u8 };
+    for ([_]Pair{
+        .{ .canon = "SUSHI_TRELLIS_M16_F16", .legacy = "SUSHI_EXL3_M16_F16", .a = "1", .b = "8" },
+        .{ .canon = "SUSHI_TRELLIS_PAIR_NSG", .legacy = "SUSHI_EXL3_PAIR_NSG", .a = "1", .b = "8" },
+        .{ .canon = "SUSHI_TRELLIS_DOWN_NSG", .legacy = "SUSHI_EXL3_DOWN_NSG", .a = "1", .b = "8" },
+        .{ .canon = "SUSHI_TRELLIS_PAIR_NSPLIT", .legacy = "SUSHI_EXL3_PAIR_NSPLIT", .a = "1", .b = "8" },
+        .{ .canon = "SUSHI_ENABLE_TF32", .legacy = "MLX_ENABLE_TF32", .a = "0", .b = "1" },
+        .{ .canon = "SUSHI_METAL_GPU_ARCH", .legacy = "MLX_METAL_GPU_ARCH", .a = "applegpu_g13s", .b = "applegpu_g17s" },
+    }) |p| {
+        const saved_c = if (std.c.getenv(p.canon)) |v| try t.allocator.dupeSentinel(u8, std.mem.span(v), 0) else null;
+        defer if (saved_c) |v| t.allocator.free(v);
+        defer _ = if (saved_c) |v| env.setenv(p.canon, v, 1) else env.unsetenv(p.canon);
+        const saved_l = if (std.c.getenv(p.legacy)) |v| try t.allocator.dupeSentinel(u8, std.mem.span(v), 0) else null;
+        defer if (saved_l) |v| t.allocator.free(v);
+        defer _ = if (saved_l) |v| env.setenv(p.legacy, v, 1) else env.unsetenv(p.legacy);
+
+        // Canonical-only vs legacy-only produce the identical digest.
+        _ = env.unsetenv(p.legacy);
+        try t.expectEqual(@as(c_int, 0), env.setenv(p.canon, p.a, 1));
+        var d_canon_a: manifest.Digest = .{};
+        addRecipeEnv(&d_canon_a);
+        const h_canon_a = d_canon_a.hex();
+
+        _ = env.unsetenv(p.canon);
+        try t.expectEqual(@as(c_int, 0), env.setenv(p.legacy, p.a, 1));
+        var d_legacy_a: manifest.Digest = .{};
+        addRecipeEnv(&d_legacy_a);
+        try t.expectEqualStrings(&h_canon_a, &d_legacy_a.hex());
+
+        // Canonical beats legacy when both are set.
+        try t.expectEqual(@as(c_int, 0), env.setenv(p.canon, p.b, 1));
+        var d_both: manifest.Digest = .{};
+        addRecipeEnv(&d_both);
+        const h_both = d_both.hex();
+        try t.expect(!std.mem.eql(u8, &h_canon_a, &h_both));
+
+        _ = env.unsetenv(p.legacy);
+        var d_canon_b: manifest.Digest = .{};
+        addRecipeEnv(&d_canon_b);
+        try t.expectEqualStrings(&h_both, &d_canon_b.hex());
+
+        // Empty canonical SUSHI_METAL_GPU_ARCH="" suppresses legacy fallback and matches unset.
+        if (std.mem.eql(u8, std.mem.span(p.canon), gpu_arch_digest_key)) {
+            _ = env.unsetenv(p.canon);
+            _ = env.unsetenv(p.legacy);
+            var d_unset: manifest.Digest = .{};
+            addRecipeEnv(&d_unset);
+            const h_unset = d_unset.hex();
+
+            try t.expectEqual(@as(c_int, 0), env.setenv(p.canon, "", 1));
+            try t.expectEqual(@as(c_int, 0), env.setenv(p.legacy, p.a, 1));
+            var d_empty_canon: manifest.Digest = .{};
+            addRecipeEnv(&d_empty_canon);
+            try t.expectEqualStrings(&h_unset, &d_empty_canon.hex());
+        }
     }
 }

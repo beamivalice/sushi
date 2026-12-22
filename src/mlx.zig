@@ -1668,14 +1668,15 @@ pub fn dropLatchedErrorUnless(had_error: bool) void {
     }
 }
 
-/// Release-build fault injection: `SUSHI_MLX_FAULT_CHUNK=<n>` latches a synthetic Metal
-/// OOM at the n-th `checkError` of the process, then disarms.
-const FAULT_CHUNK_MSG = "[METAL] Command buffer execution failed: Insufficient Memory (injected by SUSHI_MLX_FAULT_CHUNK). at transforms.cpp:15";
-const FAULT_STEP_MSG = "[METAL] Command buffer execution failed: Insufficient Memory (injected by SUSHI_MLX_FAULT_STEP). at transforms.cpp:15";
+/// Release-build fault injection: `SUSHI_TENSOR_FAULT_CHUNK=<n>` (legacy `SUSHI_MLX_FAULT_CHUNK=<n>`)
+/// latches a synthetic Metal OOM at the n-th `checkError` of the process, then disarms.
+const FAULT_CHUNK_MSG = "[METAL] Command buffer execution failed: Insufficient Memory (injected by SUSHI_TENSOR_FAULT_CHUNK). at transforms.cpp:15";
+const FAULT_STEP_MSG = "[METAL] Command buffer execution failed: Insufficient Memory (injected by SUSHI_TENSOR_FAULT_STEP). at transforms.cpp:15";
 
 /// One armed, self-disarming injector; prefill and decode checkpoints count separately.
 const FaultSite = struct {
     env: [:0]const u8,
+    legacy_env: [:0]const u8,
     msg: [:0]const u8,
     at: ?u64 = null,
     seen: u64 = 0,
@@ -1683,7 +1684,7 @@ const FaultSite = struct {
     fn target(self: *FaultSite) u64 {
         if (self.at) |v| return v;
         var v: u64 = 0;
-        if (std.c.getenv(self.env.ptr)) |pz| {
+        if (std.c.getenv(self.env.ptr) orelse std.c.getenv(self.legacy_env.ptr)) |pz| {
             v = std.fmt.parseInt(u64, std.mem.span(pz), 10) catch 0;
         }
         self.at = v;
@@ -1706,8 +1707,8 @@ const FaultSite = struct {
     }
 };
 
-var fault_chunk = FaultSite{ .env = "SUSHI_MLX_FAULT_CHUNK", .msg = FAULT_CHUNK_MSG };
-var fault_step = FaultSite{ .env = "SUSHI_MLX_FAULT_STEP", .msg = FAULT_STEP_MSG };
+var fault_chunk = FaultSite{ .env = "SUSHI_TENSOR_FAULT_CHUNK", .legacy_env = "SUSHI_MLX_FAULT_CHUNK", .msg = FAULT_CHUNK_MSG };
+var fault_step = FaultSite{ .env = "SUSHI_TENSOR_FAULT_STEP", .legacy_env = "SUSHI_MLX_FAULT_STEP", .msg = FAULT_STEP_MSG };
 
 pub const LatchError = error{ TransientCapExceeded, OutOfMemory, MlxFailure };
 
@@ -2282,4 +2283,57 @@ test "mlx_random_randint strictly stays in [low, high) with no float32 rounding 
 test "routed_ops table matches every routed declaration and shared tensor/types ABI" {
     verifyRoutedOps();
     try std.testing.expectEqual(@as(usize, 109), routed_ops.len);
+}
+
+test "SUSHI_TENSOR_FAULT_{CHUNK,STEP} reads canonical with SUSHI_MLX_FAULT_* fallback and canonical precedence" {
+    const t = std.testing;
+    const env = struct {
+        extern "c" fn setenv(name: [*:0]const u8, value: [*:0]const u8, overwrite: c_int) c_int;
+        extern "c" fn unsetenv(name: [*:0]const u8) c_int;
+    };
+    const pairs = [_]struct { site: *FaultSite, canon: [:0]const u8, legacy: [:0]const u8 }{
+        .{ .site = &fault_chunk, .canon = "SUSHI_TENSOR_FAULT_CHUNK", .legacy = "SUSHI_MLX_FAULT_CHUNK" },
+        .{ .site = &fault_step, .canon = "SUSHI_TENSOR_FAULT_STEP", .legacy = "SUSHI_MLX_FAULT_STEP" },
+    };
+    for (pairs) |p| {
+        const saved_c = if (std.c.getenv(p.canon.ptr)) |v| try t.allocator.dupeSentinel(u8, std.mem.span(v), 0) else null;
+        defer if (saved_c) |v| {
+            _ = env.setenv(p.canon.ptr, v, 1);
+            t.allocator.free(v);
+        } else {
+            _ = env.unsetenv(p.canon.ptr);
+        };
+        const saved_l = if (std.c.getenv(p.legacy.ptr)) |v| try t.allocator.dupeSentinel(u8, std.mem.span(v), 0) else null;
+        defer if (saved_l) |v| {
+            _ = env.setenv(p.legacy.ptr, v, 1);
+            t.allocator.free(v);
+        } else {
+            _ = env.unsetenv(p.legacy.ptr);
+        };
+        defer p.site.reset();
+
+        _ = env.unsetenv(p.canon.ptr);
+        _ = env.unsetenv(p.legacy.ptr);
+        p.site.reset();
+        try t.expectEqual(@as(u64, 0), p.site.target());
+
+        // Legacy-only fallback.
+        _ = env.setenv(p.legacy.ptr, "3", 1);
+        p.site.reset();
+        try t.expectEqual(@as(u64, 3), p.site.target());
+
+        // Canonical beats legacy (including canonical=0 disabling legacy).
+        _ = env.setenv(p.canon.ptr, "7", 1);
+        p.site.reset();
+        try t.expectEqual(@as(u64, 7), p.site.target());
+        _ = env.setenv(p.canon.ptr, "0", 1);
+        p.site.reset();
+        try t.expectEqual(@as(u64, 0), p.site.target());
+
+        // Canonical-only.
+        _ = env.unsetenv(p.legacy.ptr);
+        _ = env.setenv(p.canon.ptr, "5", 1);
+        p.site.reset();
+        try t.expectEqual(@as(u64, 5), p.site.target());
+    }
 }

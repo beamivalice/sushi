@@ -5947,17 +5947,31 @@ test "exl3 EnvU32 parses and caches atomically with release/acquire" {
     try t.expectEqual(@as(u64, 16), rg.EnvU32.parse("16"));
     try t.expectEqual(@as(u64, std.math.maxInt(u32)), rg.EnvU32.parse("4294967295"));
 
-    const key = "SUSHI_TEST_EXL3_ENV_U32";
-    defer _ = env.unsetenv(key);
+    const canon = "SUSHI_TEST_TRELLIS_ENV_U32";
+    const legacy = "SUSHI_TEST_EXL3_ENV_U32";
+    defer _ = env.unsetenv(canon);
+    defer _ = env.unsetenv(legacy);
 
-    _ = env.unsetenv(key);
+    _ = env.unsetenv(canon);
+    _ = env.unsetenv(legacy);
     var c_unset: rg.EnvU32 = .{};
-    try t.expectEqual(@as(?u32, null), c_unset.get(key));
+    try t.expectEqual(@as(?u32, null), c_unset.getDual(canon, legacy));
 
-    try t.expectEqual(@as(c_int, 0), env.setenv(key, "16", 1));
+    // Legacy-only fallback.
+    try t.expectEqual(@as(c_int, 0), env.setenv(legacy, "8", 1));
+    var c_legacy: rg.EnvU32 = .{};
+    try t.expectEqual(@as(?u32, 8), c_legacy.getDual(canon, legacy));
+
+    // Canonical beats legacy.
+    try t.expectEqual(@as(c_int, 0), env.setenv(canon, "16", 1));
     var c_set: rg.EnvU32 = .{};
-    try t.expectEqual(@as(?u32, 16), c_set.get(key));
+    try t.expectEqual(@as(?u32, 16), c_set.getDual(canon, legacy));
     // Cached after first load even if env mutates.
-    try t.expectEqual(@as(c_int, 0), env.setenv(key, "8", 1));
-    try t.expectEqual(@as(?u32, 16), c_set.get(key));
+    try t.expectEqual(@as(c_int, 0), env.setenv(canon, "4", 1));
+    try t.expectEqual(@as(?u32, 16), c_set.getDual(canon, legacy));
+
+    // Canonical-only.
+    _ = env.unsetenv(legacy);
+    var c_canon: rg.EnvU32 = .{};
+    try t.expectEqual(@as(?u32, 4), c_canon.get(canon));
 }

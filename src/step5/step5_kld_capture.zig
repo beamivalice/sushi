@@ -1,6 +1,6 @@
 //! What `sushi kld` asks of Step-5-Preview (`arch.zig` `kld`, reached through `src/arch/offline.zig`).
 //! - `sushi kld capture --kv-quant off --tokens 512`: runs the generic streamed capture over `bf16_split` +
-//!   `step5_expert_mv` with `MLX_ENABLE_TF32=0` enforced before load.
+//!   `step5_expert_mv` with `SUSHI_ENABLE_TF32=0` enforced before load.
 //! - `sushi kld capture --layer-major --tokens 1`: handled by `tryRun` -> `step5_layer_major.runLoaded`, keeping the
 //!   expert cache at the two-slot-per-MoE-layer floor + full 352-expert union workspace while spending the rest of the
 //!   budget on window batches.
@@ -37,17 +37,17 @@ pub fn refuse(config: *const model.ModelConfig, opts: kld.Options) !void {
     if (opts.drop_expert != 0) return error.Step5DropExpertUnsupported;
 }
 
-extern "c" fn setenv(name: [*:0]const u8, value: [*:0]const u8, overwrite: c_int) c_int;
-
 /// Pre-load setup for `sushi kld` on Step-5:
-/// - Forces `MLX_ENABLE_TF32=0` for lossless FP32 residual / router / Gram arithmetic and refuses a process where MLX
-///   already ran a matmul with TF32 enabled.
+/// - Forces exact FP32 (`SUSHI_ENABLE_TF32=0`, legacy `MLX_ENABLE_TF32`) for lossless FP32 residual / router / Gram
+///   arithmetic and refuses a process where either var is non-zero or TF32 was already read enabled.
 /// - Disables `expert_union_within_cache` on `--layer-major` so each MoE layer pins its full expert union once per batch.
 pub fn beforeLoad(config: *model.ModelConfig, opts: kld.Options) !void {
-    if (std.c.getenv("MLX_ENABLE_TF32")) |v| {
-        if (!std.mem.eql(u8, std.mem.span(v), "0")) return error.Step5KldNeedsTf32Off;
-    } else if (setenv("MLX_ENABLE_TF32", "0", 0) != 0) return error.Step5KldEnvironmentFailed;
-    if (try @import("../tensor/matmul.zig").rereadTf32()) return error.Step5KldTf32AlreadyRead;
+    @import("../tensor/matmul.zig").enforceExactF32ForKld() catch |e| return switch (e) {
+        error.KldNeedsTf32Off => error.Step5KldNeedsTf32Off,
+        error.KldEnvironmentFailed => error.Step5KldEnvironmentFailed,
+        error.KldTf32AlreadyRead => error.Step5KldTf32AlreadyRead,
+        else => e,
+    };
     if (opts.layer_major) layerMajorLoad(config);
 }
 
@@ -209,6 +209,7 @@ pub fn captureFloorForConfig(io: std.Io, a: std.mem.Allocator, c: *const step5_c
 // ── tests ────────────────────────────────────────────────────────────────────────────────────────
 
 const testing = std.testing;
+extern "c" fn setenv(name: [*:0]const u8, value: [*:0]const u8, overwrite: c_int) c_int;
 extern "c" fn unsetenv(name: [*:0]const u8) c_int;
 
 test "kld: step5_vl takes its supported KV widths (off, kv8/6/4 group 64) and refuses unsupported options by name" {
@@ -229,32 +230,47 @@ test "kld: step5_vl takes its supported KV widths (off, kv8/6/4 group 64) and re
 
 test "kld: step5 beforeLoad refuses TF32=1, sets TF32=0 cleanly, and disables expert_union_within_cache on layer-major" {
     const a = testing.allocator;
-    const saved = if (std.c.getenv("MLX_ENABLE_TF32")) |v| try a.dupeSentinel(u8, std.mem.span(v), 0) else null;
-    defer if (saved) |v| {
+    const saved_canon = if (std.c.getenv("SUSHI_ENABLE_TF32")) |v| try a.dupeSentinel(u8, std.mem.span(v), 0) else null;
+    defer if (saved_canon) |v| {
+        _ = setenv("SUSHI_ENABLE_TF32", v, 1);
+        a.free(v);
+    } else {
+        _ = unsetenv("SUSHI_ENABLE_TF32");
+    };
+    const saved_legacy = if (std.c.getenv("MLX_ENABLE_TF32")) |v| try a.dupeSentinel(u8, std.mem.span(v), 0) else null;
+    defer if (saved_legacy) |v| {
         _ = setenv("MLX_ENABLE_TF32", v, 1);
         a.free(v);
     } else {
         _ = unsetenv("MLX_ENABLE_TF32");
     };
-    _ = setenv("MLX_ENABLE_TF32", "1", 1);
     var config = model.ModelConfig{ .model_type = "step5_vl", .expert_union_within_cache = true };
+    _ = unsetenv("SUSHI_ENABLE_TF32");
+    _ = setenv("MLX_ENABLE_TF32", "1", 1);
+    try expectError(error.Step5KldNeedsTf32Off, beforeLoad(&config, .{}));
+
+    _ = unsetenv("MLX_ENABLE_TF32");
+    _ = setenv("SUSHI_ENABLE_TF32", "1", 1);
     try expectError(error.Step5KldNeedsTf32Off, beforeLoad(&config, .{}));
 
     const matmul = @import("../tensor/matmul.zig");
+    defer {
+        matmul.cacheTf32ForTest(null);
+        matmul.mlx_tf32_for_test = null;
+    }
     if ((try matmul.gpu()).nax) {
-        defer {
-            matmul.cacheTf32ForTest(null);
-            matmul.mlx_tf32_for_test = null;
-        }
+        _ = unsetenv("SUSHI_ENABLE_TF32");
         _ = unsetenv("MLX_ENABLE_TF32");
         matmul.cacheTf32ForTest(true);
         matmul.mlx_tf32_for_test = true;
         try expectError(error.Step5KldTf32AlreadyRead, beforeLoad(&config, .{}));
 
+        _ = unsetenv("SUSHI_ENABLE_TF32");
         _ = unsetenv("MLX_ENABLE_TF32");
         matmul.cacheTf32ForTest(true);
         matmul.mlx_tf32_for_test = false;
         try beforeLoad(&config, .{ .command = .capture, .layer_major = true });
+        try testing.expectEqualStrings("0", std.mem.span(std.c.getenv("SUSHI_ENABLE_TF32").?));
         try testing.expect(!(try matmul.gpu()).tf32);
         try testing.expect(!config.expert_union_within_cache);
         afterUnload(&config);

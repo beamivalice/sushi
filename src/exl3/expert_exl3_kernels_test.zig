@@ -8220,21 +8220,38 @@ test "exl3 EnvBool parses and caches atomically with release/acquire" {
     for ([_][]const u8{ "0", "f", "False", "n", "NO" }) |s| try t.expectEqual(@as(u8, 1), kernels.EnvBool.parse(s));
     for ([_][]const u8{ "1", "true", "Y", "on" }) |s| try t.expectEqual(@as(u8, 2), kernels.EnvBool.parse(s));
 
-    const key = "SUSHI_TEST_EXL3_ENV_BOOL";
-    defer _ = env.unsetenv(key);
+    const canon = "SUSHI_TEST_TRELLIS_ENV_BOOL";
+    const legacy = "SUSHI_TEST_EXL3_ENV_BOOL";
+    defer _ = env.unsetenv(canon);
+    defer _ = env.unsetenv(legacy);
 
-    _ = env.unsetenv(key);
+    _ = env.unsetenv(canon);
+    _ = env.unsetenv(legacy);
     var c_unset: kernels.EnvBool = .{};
-    try t.expectEqual(@as(?bool, null), c_unset.get(key));
+    try t.expectEqual(@as(?bool, null), c_unset.getDual(canon, legacy));
 
-    try t.expectEqual(@as(c_int, 0), env.setenv(key, "0", 1));
+    // Legacy-only fallback.
+    try t.expectEqual(@as(c_int, 0), env.setenv(legacy, "0", 1));
+    var c_legacy: kernels.EnvBool = .{};
+    try t.expectEqual(@as(?bool, false), c_legacy.getDual(canon, legacy));
+
+    // Canonical beats legacy.
+    try t.expectEqual(@as(c_int, 0), env.setenv(canon, "1", 1));
+    var c_prec: kernels.EnvBool = .{};
+    try t.expectEqual(@as(?bool, true), c_prec.getDual(canon, legacy));
+    // Cached after first load even if env mutates.
+    try t.expectEqual(@as(c_int, 0), env.setenv(canon, "0", 1));
+    try t.expectEqual(@as(?bool, true), c_prec.getDual(canon, legacy));
+
+    // Canonical-only.
+    _ = env.unsetenv(legacy);
     var c_false: kernels.EnvBool = .{};
-    try t.expectEqual(@as(?bool, false), c_false.get(key));
-    try t.expectEqual(@as(c_int, 0), env.setenv(key, "1", 1));
-    try t.expectEqual(@as(?bool, false), c_false.get(key));
+    try t.expectEqual(@as(?bool, false), c_false.get(canon));
+    try t.expectEqual(@as(c_int, 0), env.setenv(canon, "1", 1));
+    try t.expectEqual(@as(?bool, false), c_false.get(canon));
 
     var c_true: kernels.EnvBool = .{};
-    try t.expectEqual(@as(?bool, true), c_true.get(key));
+    try t.expectEqual(@as(?bool, true), c_true.get(canon));
 }
 
 test "exl3 GEMM_NAX_KPAR f16_kpar parity across KPAR=8, KPAR=4, odd IT, pack/tile_major, and Cooler" {

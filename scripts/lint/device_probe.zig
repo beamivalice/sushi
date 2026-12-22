@@ -10,7 +10,7 @@ pub const reason = "the GPU's name, the OS version and the QA switch are read by
 
 const owner_file = "src/device.zig";
 const owner_suffix = "/src/device.zig";
-const probes = [_][]const u8{ "\"SUSHI_FORCE_GPU_FAMILY_FALLBACK\"", "\"MLX_METAL_GPU_ARCH\"", "\"kern.osproductversion\"", "\"architecture\"" };
+const probes = [_][]const u8{ "\"SUSHI_FORCE_GPU_FAMILY_FALLBACK\"", "\"SUSHI_METAL_GPU_ARCH\"", "\"MLX_METAL_GPU_ARCH\"", "\"kern.osproductversion\"", "\"architecture\"" };
 
 /// The token is an argument of a call: the nearest opener that encloses it is a parenthesis, not a brace or a bracket.
 fn inCall(tree: *const Ast, token: u32) bool {

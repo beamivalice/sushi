@@ -1368,13 +1368,21 @@ test "hessians: post-SiLU clamping differs from pre-SiLU clamping and matches St
 test "hessians: direct-Metal FP32 Grams are immune to MLX_ENABLE_TF32=1" {
     try metal_ctx.requireGpu();
     const t = std.testing;
-    const saved = if (std.c.getenv("MLX_ENABLE_TF32")) |v| try t.allocator.dupeSentinel(u8, std.mem.span(v), 0) else null;
+    const saved_canon = if (std.c.getenv("SUSHI_ENABLE_TF32")) |v| try t.allocator.dupeSentinel(u8, std.mem.span(v), 0) else null;
     defer {
-        if (saved) |v| {
+        if (saved_canon) |v| {
+            _ = setenv("SUSHI_ENABLE_TF32", v, 1);
+            t.allocator.free(v);
+        } else _ = unsetenv("SUSHI_ENABLE_TF32");
+    }
+    const saved_legacy = if (std.c.getenv("MLX_ENABLE_TF32")) |v| try t.allocator.dupeSentinel(u8, std.mem.span(v), 0) else null;
+    defer {
+        if (saved_legacy) |v| {
             _ = setenv("MLX_ENABLE_TF32", v, 1);
             t.allocator.free(v);
         } else _ = unsetenv("MLX_ENABLE_TF32");
     }
+    _ = setenv("SUSHI_ENABLE_TF32", "1", 1);
     _ = setenv("MLX_ENABLE_TF32", "1", 1);
 
     const n: usize = 64;
