@@ -2541,3 +2541,232 @@ test "splithunt3-siblings: dtype-preserving masks, tryNucleus NaN/+inf, batched 
         try testing.expectApproxEqAbs(@as(f32, 1.0), pv[2], 1e-3);
     }
 }
+
+test "proof-anchored SamplerFilters: out-of-range min_p, zero-temp probs, invalid-row fallback, and k_one_draw" {
+    const a = testing.allocator;
+    const inf = std.math.inf(f32);
+    const nan = std.math.nan(f32);
+
+    {
+        const row01 = [_]f32{ 0.0, 1.0 };
+        var order2: [2]u32 = undefined;
+        for ([_]f32{ 2.0, inf }) |q| {
+            const d = sampler_draw.hostDraw(&row01, &order2, 1.0, 1.0, 0, q, .{ 3, 5 });
+            try testing.expectEqual(@as(u32, 1), d.id);
+            try testing.expectEqual(@as(usize, 1), d.kept);
+        }
+        const d_nan = sampler_draw.hostDraw(&row01, &order2, 1.0, 1.0, 0, nan, .{ 3, 5 });
+        try testing.expectEqual(@as(usize, 2), d_nan.kept);
+
+        const sup0_nan1 = [_]f32{ -inf, nan };
+        try testing.expectEqual(@as(u32, 1), sampler_draw.hostDraw(&sup0_nan1, &order2, 1.0, 1.0, 0, 0, .{ 1, 2 }).id);
+        const nan0_sup1 = [_]f32{ nan, -inf };
+        try testing.expectEqual(@as(u32, 0), sampler_draw.hostDraw(&nan0_sup1, &order2, 1.0, 1.0, 0, 0, .{ 1, 2 }).id);
+        const sup0_underflow1 = [_]f32{ -inf, -1e38 };
+        try testing.expectEqual(@as(u32, 1), sampler_draw.hostDraw(&sup0_underflow1, &order2, 0.05, 1.0, 0, 0, .{ 1, 2 }).id);
+        const all_sup = [_]f32{ -inf, -inf };
+        try testing.expectEqual(@as(u32, 0), sampler_draw.hostDraw(&all_sup, &order2, 1.0, 1.0, 0, 0, .{ 1, 2 }).id);
+
+        const tied = [_]f32{ 5.0, 5.0 };
+        const d_k1 = sampler_draw.hostDraw(&tied, &order2, 1.0, 0.5, 1, 2.0, .{ 7, 9 });
+        try testing.expectEqual(@as(u32, 0), d_k1.id);
+        try testing.expectEqual(@as(usize, 1), d_k1.kept);
+    }
+
+    try mlx.requireGpu();
+    const had_error = mlx.errorPending();
+    errdefer mlx.dropLatchedErrorUnless(had_error);
+    const s = mlx.gpuStream();
+
+    {
+        const row01 = [_]f32{ 0.0, 1.0 };
+        const l3 = try mlx.newData(&row01, &[_]c_int{ 1, 1, 2 }, .float32);
+        defer _ = mlx.mlx_array_free(l3);
+        for ([_]f32{ 2.0, inf, nan }) |q| {
+            const sp = SamplingParams{ .temperature = 1.0, .top_p = 1.0, .top_k = 0, .min_p = q };
+            const p_last = try probsAtLastPos(l3, sp, s);
+            defer _ = mlx.mlx_array_free(p_last);
+            const host_p = try proposalTestRead(a, p_last, 2, s);
+            defer a.free(host_p);
+            try testing.expect(std.math.isFinite(host_p[0]) and std.math.isFinite(host_p[1]));
+            try testing.expectApproxEqAbs(@as(f32, 1.0), host_p[0] + host_p[1], 1e-5);
+            if (q > 1.0) {
+                try testing.expectEqual(@as(f32, 0.0), host_p[0]);
+                try testing.expectApproxEqAbs(@as(f32, 1.0), host_p[1], 1e-5);
+            }
+        }
+        const was = mlx.engine.enabled;
+        mlx.engine.enabled = true;
+        defer @import("tensor_helpers_test.zig").restoreEngine(was);
+        const es = mlx.engine.stream();
+        const got_minp = try sampler_draw.drawHost(a, es, &row01, 1, 2, .float32, 1.0, 1.0, 0, 2.0, &.{.{ 3, 5 }});
+        defer a.free(got_minp);
+        try testing.expectEqual(@as(u32, 1), got_minp[0]);
+
+        const sup0_nan1 = [_]f32{ -inf, nan };
+        const got_nan = try sampler_draw.drawHost(a, es, &sup0_nan1, 1, 2, .float32, 1.0, 1.0, 0, 0, &.{.{ 1, 2 }});
+        defer a.free(got_nan);
+        try testing.expectEqual(@as(u32, 1), got_nan[0]);
+
+        const sup0_uf1 = [_]f32{ -inf, -1e38 };
+        const got_uf = try sampler_draw.drawHost(a, es, &sup0_uf1, 1, 2, .float32, 0.05, 1.0, 0, 0, &.{.{ 1, 2 }});
+        defer a.free(got_uf);
+        try testing.expectEqual(@as(u32, 1), got_uf[0]);
+
+        const l2 = try mlx.newData(&row01, &[_]c_int{ 1, 2 }, .float32);
+        defer _ = mlx.mlx_array_free(l2);
+        try expectError(error.SamplerDrawUnsupported, sampler_draw.routed(l2, inf, 1.0, 0, 0, &.{.{ 1, 2 }}, es));
+
+        const got_k1 = try sampler_draw.drawHost(a, es, &row01, 1, 2, .float32, 1.0, 0.5, 1, 2.0, &.{.{ 7, 9 }});
+        defer a.free(got_k1);
+        try testing.expectEqual(@as(u32, 1), got_k1[0]);
+        const tied = [_]f32{ 5.0, 5.0 };
+        const got_tie = try sampler_draw.drawHost(a, es, &tied, 1, 2, .float32, 1.0, 0.5, 1, 2.0, &.{.{ 7, 9 }});
+        defer a.free(got_tie);
+        try testing.expectEqual(@as(u32, 0), got_tie[0]);
+
+        {
+            const scope = mlx.engine.enter(es);
+            defer scope.end();
+            const v_rows = [_]f32{
+                -inf, nan, -inf, -inf, -inf, -inf, -inf, -inf,
+                0.0,  1.0, -inf, -inf, -inf, -inf, -inf, -inf,
+            };
+            const d_rows = [_]f32{ -inf, nan, -inf, -inf, -inf, -inf, -inf, -inf };
+            const v_arr = try mlx.newData(&v_rows, &[_]c_int{ 2, 8 }, .float32);
+            defer _ = mlx.mlx_array_free(v_arr);
+            const d_arr = try mlx.newData(&d_rows, &[_]c_int{ 1, 8 }, .float32);
+            defer _ = mlx.mlx_array_free(d_arr);
+            const rkeys = [_][6]u32{ .{ 1, 2, 3, 4, 5, 6 }, .{ 7, 8, 9, 10, 11, 12 } };
+            const out_arr = try sampler_draw.rejectionVerdict(v_arr, d_arr, &.{ 0, 0 }, 1, 1.0, 1.0, 0, 2.0, &rkeys, es);
+            defer _ = mlx.mlx_array_free(out_arr);
+            try mlx.check(mlx.mlx_array_eval(out_arr));
+            const res = try mlx.hostResult(u32, out_arr, null);
+            try testing.expectEqual(@as(u32, 0), res[0]);
+            try testing.expectEqual(@as(u32, 1), res[1]);
+            try testing.expectEqual(@as(u32, 0), res[2]);
+            try testing.expectEqual(@as(u32, 1), res[3]);
+        }
+    }
+
+    {
+        const row01 = [_]f32{ 0.0, 1.0 };
+        const l3 = try mlx.newData(&row01, &[_]c_int{ 1, 1, 2 }, .float32);
+        defer _ = mlx.mlx_array_free(l3);
+        for ([_]f32{ 0.0, -1.0, 0.005, nan }) |temp| {
+            const sp = SamplingParams{ .temperature = temp, .top_p = 0.9, .top_k = 2, .min_p = 0.1 };
+            const p_all = try probsAllPositions(l3, sp, s);
+            defer _ = mlx.mlx_array_free(p_all);
+            const h_all = try proposalTestRead(a, p_all, 2, s);
+            defer a.free(h_all);
+            try testing.expectEqual(@as(f32, 0.0), h_all[0]);
+            try testing.expectApproxEqAbs(@as(f32, 1.0), h_all[1], 1e-5);
+
+            const p_last = try probsAtLastPos(l3, sp, s);
+            defer _ = mlx.mlx_array_free(p_last);
+            const h_last = try proposalTestRead(a, p_last, 2, s);
+            defer a.free(h_last);
+            try testing.expectEqual(@as(f32, 0.0), h_last[0]);
+            try testing.expectApproxEqAbs(@as(f32, 1.0), h_last[1], 1e-5);
+        }
+
+        const tied = [_]f32{ 5.0, 5.0 };
+        const lt3 = try mlx.newData(&tied, &[_]c_int{ 1, 1, 2 }, .float32);
+        defer _ = mlx.mlx_array_free(lt3);
+        const p_k1 = try probsAtLastPos(lt3, .{ .temperature = 1.0, .top_k = 1, .top_p = 0.5, .min_p = 2.0 }, s);
+        defer _ = mlx.mlx_array_free(p_k1);
+        const h_k1 = try proposalTestRead(a, p_k1, 2, s);
+        defer a.free(h_k1);
+        try testing.expectApproxEqAbs(@as(f32, 1.0), h_k1[0], 1e-5);
+        try testing.expectEqual(@as(f32, 0.0), h_k1[1]);
+    }
+}
+
+test "splithunt repro: sampler filteredProbsRows produces NaN on +inf temperature with suppressed logits" {
+    const a = testing.allocator;
+    const inf = std.math.inf(f32);
+
+    try mlx.requireGpu();
+    const had_error = mlx.errorPending();
+    errdefer mlx.dropLatchedErrorUnless(had_error);
+    const s = mlx.gpuStream();
+
+    const row = [_]f32{ -inf, 1.0 };
+    const l3 = try mlx.newData(&row, &[_]c_int{ 1, 1, 2 }, .float32);
+    defer _ = mlx.mlx_array_free(l3);
+
+    const p_inf = try probsAtLastPos(l3, .{ .temperature = inf, .top_p = 1.0, .top_k = 0, .min_p = 0.0 }, s);
+    defer _ = mlx.mlx_array_free(p_inf);
+    const h_inf = try proposalTestRead(a, p_inf, 2, s);
+    defer a.free(h_inf);
+    try testing.expect(std.math.isFinite(h_inf[0]) and std.math.isFinite(h_inf[1]));
+    try testing.expectEqual(@as(f32, 0.0), h_inf[0]);
+    try testing.expectApproxEqAbs(@as(f32, 1.0), h_inf[1], 1e-5);
+}
+
+test "splithunt repro: sampler sampleTokenLazy bypasses greedy guard on NaN/+inf temperature" {
+    const inf = std.math.inf(f32);
+    const nan = std.math.nan(f32);
+
+    try mlx.requireGpu();
+    const had_error = mlx.errorPending();
+    errdefer mlx.dropLatchedErrorUnless(had_error);
+    const s = mlx.gpuStream();
+
+    const row_hi1 = [_]f32{ -inf, 1.0 };
+    const l3_hi1 = try mlx.newData(&row_hi1, &[_]c_int{ 1, 1, 2 }, .float32);
+    defer _ = mlx.mlx_array_free(l3_hi1);
+    const row_hi0 = [_]f32{ 1.0, -inf };
+    const l3_hi0 = try mlx.newData(&row_hi0, &[_]c_int{ 1, 1, 2 }, .float32);
+    defer _ = mlx.mlx_array_free(l3_hi0);
+
+    for ([_]f32{ nan, inf }) |bad_t| {
+        const tok1_arr = try sampleTokenLazy(l3_hi1, .{ .temperature = bad_t, .seed = 7 }, s);
+        defer _ = mlx.mlx_array_free(tok1_arr);
+        try mlx.check(mlx.mlx_array_eval(tok1_arr));
+        var tok1: i32 = -1;
+        try mlx.check(mlx.mlx_array_item_int32(&tok1, tok1_arr));
+        try testing.expectEqual(@as(i32, 1), tok1);
+
+        const tok0_arr = try sampleTokenLazy(l3_hi0, .{ .temperature = bad_t, .seed = 7 }, s);
+        defer _ = mlx.mlx_array_free(tok0_arr);
+        try mlx.check(mlx.mlx_array_eval(tok0_arr));
+        var tok0: i32 = -1;
+        try mlx.check(mlx.mlx_array_item_int32(&tok0, tok0_arr));
+        try testing.expectEqual(@as(i32, 0), tok0);
+    }
+}
+
+test "sampler draw: isGreedyTemperature and sampleRows handle non-finite temperatures as greedy" {
+    const inf = std.math.inf(f32);
+    const nan = std.math.nan(f32);
+
+    try testing.expect(sut.isGreedyTemperature(nan));
+    try testing.expect(sut.isGreedyTemperature(inf));
+    try testing.expect(sut.isGreedyTemperature(-inf));
+    try testing.expect(sut.isGreedyTemperature(-1.0));
+    try testing.expect(sut.isGreedyTemperature(0.0));
+    try testing.expect(sut.isGreedyTemperature(0.009));
+    try testing.expect(!sut.isGreedyTemperature(0.01));
+    try testing.expect(!sut.isGreedyTemperature(1.0));
+
+    try mlx.requireGpu();
+    const had_error = mlx.errorPending();
+    errdefer mlx.dropLatchedErrorUnless(had_error);
+    const s = mlx.gpuStream();
+
+    const row0 = [_]f32{ -inf, 1.0 };
+    const row1 = [_]f32{ 1.0, -inf };
+    const l0 = try mlx.newData(&row0, &[_]c_int{ 1, 1, 2 }, .float32);
+    defer _ = mlx.mlx_array_free(l0);
+    const l1 = try mlx.newData(&row1, &[_]c_int{ 1, 1, 2 }, .float32);
+    defer _ = mlx.mlx_array_free(l1);
+    const rows_in = [_]mlx.mlx_array{ l0, l1 };
+    for ([_]f32{ nan, inf }) |bad_t| {
+        var params = [_]SamplingParams{ .{ .temperature = bad_t }, .{ .temperature = bad_t } };
+        var out = [_]i32{ -1, -1 };
+        try sampleRows(&out, &rows_in, &params, s);
+        try testing.expectEqual(@as(i32, 1), out[0]);
+        try testing.expectEqual(@as(i32, 0), out[1]);
+    }
+}

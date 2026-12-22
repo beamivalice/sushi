@@ -54,6 +54,7 @@ const layers = [_]Layer{
     .{ .path = "src/text/pretok_json.zig", .rank = 0, .kind = .std_only },
     .{ .path = "src/text/tokenizer_unicode.zig", .rank = 0, .kind = .std_only },
     .{ .path = "src/text/tokenizer_nfc_tables.zig", .rank = 0, .kind = .std_only },
+    .{ .path = "src/text/tokenizer_types.zig", .rank = 0, .kind = .std_only },
     .{ .path = "src/text/segment_cache.zig", .rank = 0, .kind = .segment_cache },
     .{ .path = "src/text/tokenizer_nfc.zig", .rank = 1, .kind = .text_only },
     .{ .path = "src/text/tokenizer_deepseek.zig", .rank = 1, .kind = .text_only },

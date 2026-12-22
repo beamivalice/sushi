@@ -12,6 +12,8 @@ const prompt_tok_cache_mod = @import("prompt_tok_cache.zig");
 const utf8_seq = @import("utf8_seq.zig");
 const nfc = @import("tokenizer_nfc.zig");
 const tekken_mod = @import("tokenizer_tekken.zig");
+const tokenizer_types = @import("tokenizer_types.zig");
+pub const TokenizerOpaque = tokenizer_types.TokenizerOpaque;
 
 /// What a compiled chat template may print (`reservedOutputIds`).
 pub const TemplateFacts = template_engine.Facts;
@@ -26,10 +28,8 @@ pub const TemplatePrinting = struct {
     outside: []const []const u8,
 };
 
-pub const WordRules = enum { legacy, letters, letters_marks };
-
-/// An added token flagged `special: true` in tokenizer.json.
-pub const FlaggedSpecial = struct { id: u32, content: []const u8 };
+pub const WordRules = tokenizer_types.WordRules;
+pub const FlaggedSpecial = tokenizer_types.FlaggedSpecial;
 
 /// The ids a sampler must never draw: added tokens flagged `special: true`,
 /// MINUS the ones that are legitimate output. Legitimacy is DERIVED, never a
@@ -254,6 +254,25 @@ pub const SpecialScan = struct {
 };
 
 pub const Tokenizer = struct {
+    pub inline fn toOpaque(self: *Tokenizer) *TokenizerOpaque {
+        return @ptrCast(self);
+    }
+    pub inline fn toOpaqueConst(self: *const Tokenizer) *const TokenizerOpaque {
+        return @ptrCast(self);
+    }
+    pub inline fn fromOpaque(p: *TokenizerOpaque) *Tokenizer {
+        return @ptrCast(@alignCast(p));
+    }
+    pub inline fn fromOpaqueConst(p: *const TokenizerOpaque) *const Tokenizer {
+        return @ptrCast(@alignCast(p));
+    }
+    pub inline fn toOpaqueConstOpt(self: ?*const Tokenizer) ?*const TokenizerOpaque {
+        return if (self) |p| p.toOpaqueConst() else null;
+    }
+    pub inline fn fromOpaqueConstOpt(p: ?*const TokenizerOpaque) ?*const Tokenizer {
+        return if (p) |q| fromOpaqueConst(q) else null;
+    }
+
     /// The BPE model's own token string -> id (`model.vocab`): an added token is never in it, so client text that
     /// spells one is read as text.
     vocab: std.StringHashMap(u32),

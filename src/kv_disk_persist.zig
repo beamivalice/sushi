@@ -113,14 +113,7 @@ pub const SpecSidecarResult = struct {
     written: u64 = 0,
 };
 
-/// The segments a commit may keep or link instead of writing: the entry's own and a donor's.
-pub const SegPrev = struct {
-    id: u64 = 0,
-    own: []const SideSeg = &.{},
-    own_inherited: u32 = 0,
-    donor_id: ?u64 = null,
-    donor: []const SideSeg = &.{},
-};
+pub const SegPrev = types.SegPrev;
 
 pub const SegResult = struct { segs: []SideSeg = &.{}, inherited: u32 = 0, written: u64 = 0 };
 

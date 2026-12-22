@@ -328,3 +328,170 @@ test "spec_commit: rejectionSampleVerdict handles q==0, p==0, top_k/top_p/min_p 
     try testing.expectEqual(@as(usize, 1), sz_full.entries().len);
     try testing.expectEqual(@as(u32, 0), sz_full.entries()[0].id);
 }
+
+test "sampler draw rejectionVerdict: Q == P accepts 100%, p==0/q==0/point-mass/bonus match exact rules, and mismatched Q recovers P on GPU" {
+    const mlx = @import("tensor.zig");
+    try mlx.requireGpu();
+    const had_error = mlx.errorPending();
+    errdefer mlx.dropLatchedErrorUnless(had_error);
+    const sampler_draw = @import("sampler_draw.zig");
+    const random = @import("tensor/random.zig");
+    const expectError = @import("test_expect.zig").expectError;
+    const a = testing.allocator;
+    const was = mlx.engine.enabled;
+    mlx.engine.enabled = true;
+    defer @import("tensor_helpers_test.zig").restoreEngine(was);
+    const s = mlx.engine.stream();
+    const scope = mlx.engine.enter(s);
+    defer scope.end();
+
+    {
+        const V: usize = 8;
+        const flat = [_]f32{ 1.2, 1.1, 1.0, 0.9, 0.8, 0.7, 0.6, 0.5 };
+        const bonus = [_]f32{ -10.0, -10.0, -10.0, -10.0, -10.0, -10.0, -10.0, 10.0 };
+        const v_data = flat ++ flat ++ flat ++ bonus;
+        const d_data = flat ++ flat ++ flat;
+        const v_arr = try mlx.newData(&v_data, &[_]c_int{ 4, V }, .float32);
+        defer _ = mlx.mlx_array_free(v_arr);
+        const d_arr = try mlx.newData(&d_data, &[_]c_int{ 3, V }, .float32);
+        defer _ = mlx.mlx_array_free(d_arr);
+
+        const inf_keys = [_][6]u32{ .{ 1, 2, 3, 4, 5, 6 }, .{ 1, 2, 3, 4, 5, 6 }, .{ 1, 2, 3, 4, 5, 6 }, .{ 1, 2, 3, 4, 5, 6 } };
+        try expectError(error.SamplerDrawUnsupported, sampler_draw.rejectionVerdict(v_arr, d_arr, &.{ 0, 0, 0, 0 }, 3, std.math.inf(f32), 1.0, 0, 0, &inf_keys, s));
+
+        for (0..32) |t| {
+            const root: u64 = 0x7777_0000 + t;
+            var d_ids = [_]u32{ 0, 0, 0, 0 };
+            for (0..3) |k| d_ids[k] = try sampleFromLogits(a, &flat, null, .{ .temperature = 1.0, .top_p = 0.95 }, root, k);
+            var keys: [4][6]u32 = undefined;
+            for (0..4) |r| {
+                const ak = random.drawKey(root ^ ACCEPT_DRAW_SALT, r);
+                const rk = random.drawKey(root ^ RESIDUAL_DRAW_SALT, r);
+                const bk = random.drawKey(root ^ BONUS_DRAW_SALT, r);
+                keys[r] = .{ ak[0], ak[1], rk[0], rk[1], bk[0], bk[1] };
+            }
+            const out_arr = try sampler_draw.rejectionVerdict(v_arr, d_arr, &d_ids, 3, 1.0, 0.95, 0, 0, &keys, s);
+            defer _ = mlx.mlx_array_free(out_arr);
+            try mlx.check(mlx.mlx_array_eval(out_arr));
+            const res = try mlx.hostResult(u32, out_arr, null);
+            for (0..3) |k| {
+                try testing.expectEqual(@as(u32, 1), res[k * 2]);
+                try testing.expectEqual(d_ids[k], res[k * 2 + 1]);
+            }
+            try testing.expectEqual(@as(u32, 0), res[6]);
+            try testing.expectEqual(@as(u32, 7), res[7]);
+        }
+    }
+
+    {
+        const V: usize = 6;
+        const p_row0 = [_]f32{ 5.0, 4.0, 0.0, 0.0, -5.0, -5.0 };
+        const q_row0 = [_]f32{ 0.0, 0.0, 5.0, 4.0, -5.0, -5.0 };
+        const p_row1 = [_]f32{ -10.0, -10.0, 10.0, -10.0, -10.0, -10.0 };
+        const bonus_row = [_]f32{ -10.0, -10.0, -10.0, -10.0, 10.0, -10.0 };
+        const v3 = p_row0 ++ p_row1 ++ bonus_row;
+        const v_arr = try mlx.newData(&v3, &[_]c_int{ 3, V }, .float32);
+        defer _ = mlx.mlx_array_free(v_arr);
+        const d_arr = try mlx.newData(&q_row0, &[_]c_int{ 1, V }, .float32);
+        defer _ = mlx.mlx_array_free(d_arr);
+
+        var keys: [3][6]u32 = undefined;
+        for (0..3) |r| {
+            const ak = random.drawKey(0xBEEF ^ ACCEPT_DRAW_SALT, r);
+            const rk = random.drawKey(0xBEEF ^ RESIDUAL_DRAW_SALT, r);
+            const bk = random.drawKey(0xBEEF ^ BONUS_DRAW_SALT, r);
+            keys[r] = .{ ak[0], ak[1], rk[0], rk[1], bk[0], bk[1] };
+        }
+        {
+            const out_arr = try sampler_draw.rejectionVerdict(v_arr, d_arr, &.{ 2, 2, 0 }, 1, 1.0, 1.0, 2, 0, &keys, s);
+            defer _ = mlx.mlx_array_free(out_arr);
+            try mlx.check(mlx.mlx_array_eval(out_arr));
+            const res = try mlx.hostResult(u32, out_arr, null);
+            try testing.expectEqual(@as(u32, 0), res[0]);
+            try testing.expect(res[1] == 0 or res[1] == 1);
+            try testing.expectEqual(@as(u32, 1), res[2]);
+            try testing.expectEqual(@as(u32, 2), res[3]);
+            try testing.expectEqual(@as(u32, 0), res[4]);
+            try testing.expectEqual(@as(u32, 4), res[5]);
+        }
+        {
+            const out_arr = try sampler_draw.rejectionVerdict(v_arr, d_arr, &.{ 0, 1, 0 }, 1, 1.0, 1.0, 2, 0, &keys, s);
+            defer _ = mlx.mlx_array_free(out_arr);
+            try mlx.check(mlx.mlx_array_eval(out_arr));
+            const res = try mlx.hostResult(u32, out_arr, null);
+            try testing.expectEqual(@as(u32, 1), res[0]);
+            try testing.expectEqual(@as(u32, 0), res[1]);
+            try testing.expectEqual(@as(u32, 0), res[2]);
+            try testing.expectEqual(@as(u32, 2), res[3]);
+        }
+    }
+
+    {
+        const V: usize = 8;
+        const p_logits = [_]f32{ 2.1, 1.4, 0.9, 0.2, -std.math.inf(f32), -1.0, 1.8, -0.7 };
+        const q_logits = [_]f32{ 0.5, 2.3, 1.6, -0.1, -std.math.inf(f32), -0.5, 0.3, 1.1 };
+        const batch_n: usize = 15;
+        const rounds: usize = 800;
+        const v_batch = try a.alloc(f32, (batch_n + 1) * V);
+        defer a.free(v_batch);
+        const d_batch = try a.alloc(f32, batch_n * V);
+        defer a.free(d_batch);
+        for (0..batch_n + 1) |r| @memcpy(v_batch[r * V .. (r + 1) * V], &p_logits);
+        for (0..batch_n) |r| @memcpy(d_batch[r * V .. (r + 1) * V], &q_logits);
+        const v_arr = try mlx.newData(v_batch.ptr, &[_]c_int{ batch_n + 1, V }, .float32);
+        defer _ = mlx.mlx_array_free(v_arr);
+        const d_arr = try mlx.newData(d_batch.ptr, &[_]c_int{ batch_n, V }, .float32);
+        defer _ = mlx.mlx_array_free(d_arr);
+
+        const cases = [_]struct { temp: f32, top_p: f32, top_k: u32, min_p: f32 }{
+            .{ .temp = 0.9, .top_p = 1.0, .top_k = 0, .min_p = 0.0 },
+            .{ .temp = 0.8, .top_p = 0.9, .top_k = 5, .min_p = 0.0 },
+            .{ .temp = 0.7, .top_p = 0.95, .top_k = 0, .min_p = 0.1 },
+        };
+        for (cases, 0..) |tc, ci| {
+            const sp = sampler.SamplingParams{ .temperature = tc.temp, .top_p = tc.top_p, .top_k = tc.top_k, .min_p = tc.min_p };
+            var p_ref = try FilteredRow.init(a, &p_logits, null, sp);
+            defer p_ref.deinit(a);
+            var q_ref = try FilteredRow.init(a, &q_logits, null, sp);
+            defer q_ref.deinit(a);
+
+            var counts: [V]usize = @splat(0);
+            var accepted_n: usize = 0;
+            var d_ids: [batch_n + 1]u32 = @splat(0);
+            var keys: [batch_n + 1][6]u32 = undefined;
+            for (0..rounds) |ri| {
+                for (0..batch_n) |r| {
+                    const trial_root: u64 = 0x3000_0001 + @as(u64, ci) * 0x100_000 + @as(u64, ri) * batch_n + r;
+                    d_ids[r] = try sampleFromLogits(a, &q_logits, null, sp, trial_root, 0);
+                    const ak = random.drawKey(trial_root ^ ACCEPT_DRAW_SALT, 0);
+                    const rk = random.drawKey(trial_root ^ RESIDUAL_DRAW_SALT, 0);
+                    const bk = random.drawKey(trial_root ^ BONUS_DRAW_SALT, 0);
+                    keys[r] = .{ ak[0], ak[1], rk[0], rk[1], bk[0], bk[1] };
+                }
+                keys[batch_n] = .{ 1, 2, 3, 4, 5, 6 };
+                const out_arr = try sampler_draw.rejectionVerdict(v_arr, d_arr, &d_ids, batch_n, tc.temp, tc.top_p, tc.top_k, tc.min_p, &keys, s);
+                defer _ = mlx.mlx_array_free(out_arr);
+                try mlx.check(mlx.mlx_array_eval(out_arr));
+                const res = try mlx.hostResult(u32, out_arr, null);
+                for (0..batch_n) |r| {
+                    if (res[r * 2] != 0) accepted_n += 1;
+                    counts[res[r * 2 + 1]] += 1;
+                }
+            }
+            const total_trials: f64 = @floatFromInt(rounds * batch_n);
+            var expected_acc: f64 = 0.0;
+            var l1: f64 = 0.0;
+            for (0..V) |id| {
+                const p_i = p_ref.probOf(&p_logits, null, @intCast(id));
+                const q_i = q_ref.probOf(&q_logits, null, @intCast(id));
+                expected_acc += @min(p_i, q_i);
+                const emp = @as(f64, @floatFromInt(counts[id])) / total_trials;
+                if (p_i == 0.0) try testing.expectEqual(@as(usize, 0), counts[id]);
+                l1 += @abs(emp - p_i);
+            }
+            const emp_acc = @as(f64, @floatFromInt(accepted_n)) / total_trials;
+            try testing.expectApproxEqAbs(expected_acc, emp_acc, 0.02);
+            try testing.expect(l1 < 0.035);
+        }
+    }
+}

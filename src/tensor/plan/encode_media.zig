@@ -316,3 +316,93 @@ pub fn need(
     }
     return most;
 }
+
+test "fixed_ring.writeFixed and encode_media.writeRows drop unsettled pending refs on failed landed inside arena" {
+    const t = std.testing;
+    const fixed_ring = @import("fixed_ring.zig");
+    const expectError = @import("../../test_expect.zig").expectError;
+    try mlx.requireGpu();
+    const s = mlx.engine.stream();
+    const eng_was = mlx.engine.enabled;
+    mlx.engine.enable();
+    defer mlx.engine.enabled = eng_was;
+    const scope = mlx.engine.enter(s);
+    defer scope.end();
+
+    const page: u64 = 1 << 20;
+    try core.arenaFor(.{ .g = page, .h = page });
+    defer core.arenaRelease() catch {};
+
+    // Create an escaped arena array from a deliberately aborted wide arena to force `next.landed(s)` to fail.
+    const escaped_src: Arr = blk: {
+        try core.beginWide();
+        const vals = [_]f32{ 1, 2, 3, 4 };
+        const arr = try mlx.newData(&vals, &[_]c_int{ 2, 2 }, .float32);
+        core.abortWide();
+        break :blk arr;
+    };
+    defer _ = mlx.mlx_array_free(escaped_src);
+
+    var slot: ?Arr = null;
+    defer fixed_ring.freeOne(&slot);
+    var media: Arr = .{ .ctx = null };
+    defer if (media.ctx != null) {
+        _ = mlx.mlx_array_free(media);
+    };
+    {
+        const w = core.widePhase();
+        defer w.end();
+        try fixed_ring.ensureShape(&slot, &.{ 2, 2 }, .float32, s);
+        media = (try mlx_pages.ringBuffer(&.{ 1, 2, 2 }, .float32, s)).array;
+    }
+    const slot_ptr0 = mlx.engine.storePointer(slot.?);
+    const media_ptr0 = mlx.engine.storePointer(media);
+    var media_alias = mlx.mlx_array_new();
+    defer if (media_alias.ctx != null) {
+        _ = mlx.mlx_array_free(media_alias);
+    };
+    try mlx.check(mlx.mlx_array_set(&media_alias, media));
+
+    {
+        try core.beginWide();
+        errdefer core.abortWide();
+        {
+            // 1. writeFixed passes sole() check, then next.landed(s) fails on escaped_src: pending must be dropped.
+            try expectError(error.PlanEscape, fixed_ring.writeFixed(&slot, escaped_src, &.{ 2, 2 }, s));
+            _ = core.takeRefusal();
+            try t.expect(slot != null);
+            try t.expectEqual(slot_ptr0, mlx.engine.storePointer(slot.?));
+
+            // 2. encode_media.writeRows on non-sole media inside active arena refuses without leaving pending arena ref.
+            const rvals = [_]f32{ 9, 8, 7, 6 };
+            const rows = try mlx.newData(&rvals, &[_]c_int{ 1, 2, 2 }, .float32);
+            defer _ = mlx.mlx_array_free(rows);
+            try expectError(error.PlanEscape, writeRows(&media, 0, rows, 2, s));
+            _ = core.takeRefusal();
+            try t.expectEqual(media_ptr0, mlx.engine.storePointer(media));
+        }
+        try core.endWide();
+    }
+
+    // Both persistent buffers remain clean and writable in subsequent executions.
+    _ = mlx.mlx_array_free(media_alias);
+    media_alias = .{ .ctx = null };
+    const good_vals = [_]f32{ 11, 12, 13, 14 };
+    {
+        try core.beginWide();
+        errdefer core.abortWide();
+        {
+            const good = try mlx.newData(&good_vals, &[_]c_int{ 2, 2 }, .float32);
+            defer _ = mlx.mlx_array_free(good);
+            try fixed_ring.writeFixed(&slot, good, &.{ 2, 2 }, s);
+            const good3 = try mlx.newData(&good_vals, &[_]c_int{ 1, 2, 2 }, .float32);
+            defer _ = mlx.mlx_array_free(good3);
+            try writeRows(&media, 0, good3, 2, s);
+        }
+        try core.endWide();
+    }
+    try mlx.check(mlx.mlx_array_eval(slot.?));
+    try t.expectEqualSlices(f32, &good_vals, mlx.mlx_array_data_float32(slot.?).?[0..4]);
+    try mlx.check(mlx.mlx_array_eval(media));
+    try t.expectEqualSlices(f32, &good_vals, mlx.mlx_array_data_float32(media).?[0..4]);
+}

@@ -4,6 +4,8 @@ const log = @import("log.zig");
 const device = @import("sushi_device");
 const testing = std.testing;
 
+pub const AttnPdArm = enum { simd, nax };
+
 pub var verify_qmm_override: ?bool = null;
 
 pub fn verifyQmmEnabled() bool {

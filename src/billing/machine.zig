@@ -10,6 +10,7 @@ const metrics = @import("../status.zig");
 const gpu_mem = @import("../gpu_mem.zig");
 const ledger_mod = @import("ledger.zig");
 const launch_state = @import("../runtime_state.zig");
+const wired_pin = @import("../wired_pin.zig");
 
 /// PURE (unit-testable): the real ceiling a NEW MLX allocation must fit under.
 ///
@@ -77,9 +78,7 @@ pub fn parseWiredMarginGib(raw: []const u8) error{InvalidWiredMargin}!u64 {
 /// resident (`refreshIdleGpuFloor`). A command buffer fails once MLX's peak
 /// passes the wired limit less this floor; above it the counter is elastic.
 pub const SharedState = struct {
-    gpu_floor_bytes: std.atomic.Value(u64) = .init(0),
     transfer_bytes: std.atomic.Value(u64) = .init(0),
-    wired_limit_mb_override: ?u64 = null,
     wired_limit_bytes_cached: std.atomic.Value(u64) = std.atomic.Value(u64).init(0),
     wired_limit_read: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
     bill_margin_override: ?u64 = null,
@@ -90,17 +89,13 @@ pub inline fn shared() *SharedState {
     return state_cell.get();
 }
 
-pub inline fn gpuFloorBytes() *std.atomic.Value(u64) {
-    return &shared().gpu_floor_bytes;
-}
+pub const gpuFloorBytes = gpu_mem.gpuFloorBytes;
 
 pub inline fn transferBytes() *std.atomic.Value(u64) {
     return &shared().transfer_bytes;
 }
 
-pub inline fn wiredLimitMbOverride() *?u64 {
-    return &shared().wired_limit_mb_override;
-}
+pub const wiredLimitMbOverride = wired_pin.wiredLimitMbOverride;
 
 pub inline fn billMarginOverride() *?u64 {
     return &shared().bill_margin_override;
@@ -121,19 +116,8 @@ pub fn wiredUnplannedBytes(margin: u64, gpu_floor: u64) u64 {
     return @max(margin, gpu_floor +| GPU_FLOOR_SLACK_BYTES);
 }
 
-/// PURE: the floor from one idle reading; 0 when IOKit gave nothing.
-pub fn gpuFloorFrom(in_use_system: u64, mlx_active: u64, mlx_cache: u64) u64 {
-    if (in_use_system == 0) return 0;
-    return in_use_system -| (mlx_active +| mlx_cache);
-}
-
-/// PURE: the stored floor after a reading with no model resident. It only lowers: a reading just
-/// after an unload runs high while freed pages unwire, and a higher floor would make contexts
-/// differ from boot to boot.
-pub fn idleGpuFloor(stored: u64, in_use_system: u64, mlx_active: u64, mlx_cache: u64) u64 {
-    if (in_use_system == 0) return stored;
-    return @min(stored, gpuFloorFrom(in_use_system, mlx_active, mlx_cache));
-}
+pub const gpuFloorFrom = gpu_mem.gpuFloorFrom;
+pub const idleGpuFloor = gpu_mem.idleGpuFloor;
 
 /// PURE: the ceiling with the wired-limit floor applied. No floor (null) returns
 /// `physicalMemoryCeiling` byte for byte. A declared limit IS the ceiling, its margin included:
@@ -152,7 +136,7 @@ pub fn gpuCeilingWithWiredFloor(
 /// let the ceiling move under a live request. 0 when the OID is absent. Read through `ceilingNow`.
 pub fn wiredLimitBytes() u64 {
     const st = shared();
-    if (st.wired_limit_mb_override) |mb| return mb *| (1024 * 1024);
+    if (wiredLimitMbOverride().*) |mb| return mb *| (1024 * 1024);
     if (st.wired_limit_read.load(.acquire)) return st.wired_limit_bytes_cached.load(.monotonic);
     var v: u32 = 0;
     var len: usize = @sizeOf(u32);
@@ -230,7 +214,7 @@ pub const Ceiling = struct {
 /// The ceiling at this reading; the first reading under a declared limit logs it.
 pub fn ceilingNow() Ceiling {
     const margin = launch_state.wiredMarginBytes();
-    const gpu_floor = shared().gpu_floor_bytes.load(.monotonic);
+    const gpu_floor = gpuFloorBytes().load(.monotonic);
     const c: Ceiling = .{
         .declared = declaredWiredLimit(),
         .total_ram = metrics.getTotalMemBytes(),
@@ -360,19 +344,8 @@ pub fn wireLimitsCommand(buf: []u8, mb: u64) []const u8 {
     return std.fmt.bufPrint(buf, "sudo sysctl iogpu.wired_limit_mb={d} vm.global_user_wire_limit={d} vm.user_wire_limit={d}", .{ mb, bytes, bytes }) catch "";
 }
 
-/// The three limits `wireLimitsCommand` sets, as the sysctls read now (0 = unreadable, or the GPU limit undeclared).
-pub const WireLimits = struct { iogpu_mb: u64 = 0, global_user_bytes: u64 = 0, user_bytes: u64 = 0 };
-
-/// Read fresh on every call, unlike `wiredLimitBytes`: the model page shows a limit raised since sushi started.
-pub fn wireLimitsNow() WireLimits {
-    var mb: u32 = 0;
-    var len: usize = @sizeOf(u32);
-    return .{
-        .iogpu_mb = if (sysctlbyname("iogpu.wired_limit_mb", @ptrCast(&mb), &len, null, 0) == 0) mb else 0,
-        .global_user_bytes = readSysctlU64("vm.global_user_wire_limit"),
-        .user_bytes = readSysctlU64("vm.user_wire_limit"),
-    };
-}
+pub const WireLimits = wired_pin.WireLimits;
+pub const wireLimitsNow = wired_pin.wireLimitsNow;
 
 /// PURE: the standard `iogpu.wired_limit_mb` the model page offers: all of `total_ram` but 4 GiB for macOS and
 /// other apps. 0 when the RAM is unknown.
@@ -395,11 +368,7 @@ pub fn wiredLimitMbThatFits(needed: u64, beside: u64, total_ram: u64) ?u64 {
     return mb;
 }
 
-pub fn readSysctlU64(name: [*:0]const u8) u64 {
-    var v: u64 = 0;
-    var len: usize = @sizeOf(u64);
-    return if (sysctlbyname(name, @ptrCast(&v), &len, null, 0) == 0 and len == @sizeOf(u64)) v else 0;
-}
+pub const readSysctlU64 = wired_pin.readSysctlU64;
 
 /// What bounds a default budget: the residency limit and the user-wire cap, each with the bytes kept unplanned under it.
 pub const BudgetLimits = struct {
@@ -449,34 +418,14 @@ pub fn defaultBudgetLimits() BudgetLimits {
     return defaultBudgetLimitsFor(false);
 }
 
-var wired_floor_logged_storage = std.atomic.Value(bool).init(false);
-pub const wired_floor_logged: *std.atomic.Value(bool) = &wired_floor_logged_storage;
+pub const wired_floor_logged = gpu_mem.wired_floor_logged;
 
 /// The next reading logs its `[mem] ceiling` line again, after an input of the ceiling (the margin) moved.
 pub fn relogCeiling() void {
     wired_floor_logged.store(false, .monotonic);
 }
 
-/// PURE (unit-testable): the cap to put on MLX's reclaimable buffer pool for a
-/// machine with `total_ram` bytes of physical memory. 0 when the RAM query
-/// failed — never clamp on bad data.
-///
-/// MLX's own default is `min(1.5 x working_set, 0.95 x RAM)` with a GC limit at
-/// `0.95 x working_set` (`backend/metal/allocator.cpp`) — ~121 GB / ~91 GB on a
-/// 128 GB Mac, i.e. it does not trim until the machine is already dead. Freed
-/// buffers are parked in that pool instead of going back to the OS, so anything
-/// that frees never-repeating sizes in a loop (KV growth, decode transients)
-/// grows the process footprint without moving `active_bytes` at all. Issue #110:
-/// 81.4 GB in Activity Monitor against 19.6 GB in the panel.
-///
-/// RAM/16 is big enough for the step-to-step buffer reuse the pool exists for
-/// (8 GB on a 128 GB Mac) and small enough that it can never be the footprint.
-/// The 2 GB floor keeps 8/16 GB machines from thrashing the allocator.
-pub fn poolFreeCapBytes(total_ram: u64) u64 {
-    if (total_ram == 0) return 0;
-    const GB: u64 = 1 << 30;
-    return @max(2 * GB, @min(8 * GB, total_ram / 16));
-}
+pub const poolFreeCapBytes = gpu_mem.poolFreeCapBytes;
 
 /// Metal's recommended working set, the ceiling's term that does not move with free RAM.
 /// Tests only: stand in for the machine's working-set limit (CI runners have 7 GB).
@@ -638,14 +587,7 @@ extern "c" fn sel_registerName(name: [*:0]const u8) ?*anyopaque;
 extern "c" fn objc_autoreleasePoolPush() ?*anyopaque;
 extern "c" fn objc_autoreleasePoolPop(pool: ?*anyopaque) void;
 
-/// Get the Metal max buffer allocation limit (~75% of system unified memory).
-pub fn getMetalBufferLimit() u64 {
-    var mem: u64 = 0;
-    var len: usize = @sizeOf(u64);
-    _ = sysctlbyname("hw.memsize", @ptrCast(&mem), &len, null, 0);
-    if (mem == 0) return 8 * 1024 * 1024 * 1024; // fallback 8GB
-    return mem * 75 / 100;
-}
+pub const getMetalBufferLimit = gpu_mem.getMetalBufferLimit;
 
 /// Metal's `recommendedMaxWorkingSetSize` queried directly from the default `MTLDevice` without
 /// initializing MLX or Cooler's command queue. Falls back to `getMetalBufferLimit()` when unavailable.

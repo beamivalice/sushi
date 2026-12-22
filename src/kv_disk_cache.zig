@@ -53,7 +53,7 @@ const std = @import("std");
 const shared_cell = @import("shared_cell.zig");
 const mlx = @import("tensor.zig");
 const trunk = @import("trunk.zig");
-const prefix_arch = @import("arch/prefix.zig");
+const prefix_arch = @import("arch/prefix_aux.zig");
 const io_util = @import("io_util.zig");
 const disk_writer = @import("kv_disk_writer.zig");
 const write_stats = @import("disk_write_stats.zig");
@@ -64,7 +64,7 @@ const kv_disk_types = @import("kv_disk_types.zig");
 const kv_disk_restore = @import("kv_disk_restore.zig");
 const kv_disk_persist = @import("kv_disk_persist.zig");
 const kv_disk_index = @import("kv_disk_index.zig");
-const kv_disk_helpers_test = @import("kv_disk_helpers_test.zig");
+const kv_disk_helpers_test = @import("kv_disk_cache_fixtures_test.zig");
 
 pub const MIN_DISK_ADVANTAGE_TOKENS = kv_disk_types.MIN_DISK_ADVANTAGE_TOKENS;
 pub const MIN_PERSIST_TOKENS = kv_disk_types.MIN_PERSIST_TOKENS;
@@ -105,6 +105,13 @@ pub const specFileBytes = kv_disk_persist.specFileBytes;
 pub const sliceAxis = kv_disk_persist.sliceAxis;
 
 pub const DiskTier = struct {
+    pub inline fn toOpaque(self: *DiskTier) *kv_disk_types.DiskTierOpaque {
+        return @ptrCast(self);
+    }
+    pub inline fn fromOpaque(p: *kv_disk_types.DiskTierOpaque) *DiskTier {
+        return @ptrCast(@alignCast(p));
+    }
+
     allocator: std.mem.Allocator,
     io: std.Io,
     /// Where a read makes and joins its arrays when the model's state is not MLX's: the stream the model's arch names

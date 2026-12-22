@@ -523,13 +523,13 @@ pub fn joinedRows(io: std.Io, a: std.mem.Allocator, xfm: *Trunk, ids: []const u3
         }
         const batch_arm_fn = vt.sched.batch_arm orelse return error.WarmRowsNotReady;
         const rows_fwd_fn = vt.sched.rows_forward orelse return error.NoBatchedKernel;
-        const arm = batch_arm_fn(xfm, ctxs[0..n]) orelse return error.WarmRowsNotReady;
+        const arm = batch_arm_fn(xfm.toOpaque(), ctxs[0..n]) orelse return error.WarmRowsNotReady;
         var hidden: ?[]mlx.mlx_array = null;
         defer if (hidden) |rows| {
             for (rows) |r| _ = mlx.mlx_array_free(r);
             xfm.allocator.free(rows);
         };
-        const out = try rows_fwd_fn(xfm, toks[0..n], ctxs[0..n], offsets[0..n], arm, if (capture) &hidden else null).unwrap();
+        const out = try rows_fwd_fn(xfm.toOpaque(), toks[0..n], ctxs[0..n], offsets[0..n], arm, if (capture) &hidden else null).unwrap();
         defer {
             for (out) |o| _ = mlx.mlx_array_free(o);
             xfm.allocator.free(out);
@@ -628,7 +628,7 @@ fn narrowAfterOn(xfm: *Trunk, ids: []const u32) !void {
 /// Dry-discovers Metal pipelines for architectures providing `warmDryPipelines`; returns false otherwise.
 fn archWarmDryPipelines(xfm: *Trunk, chunk: u32, beside: u32) !bool {
     const f = @import("arch/vtable.zig").get(xfm.arch).runtime.warm_dry_pipelines orelse return false;
-    return f(xfm, chunk, beside).unwrap();
+    return f(xfm.toOpaque(), chunk, beside).unwrap();
 }
 
 /// Output logit dtypes emitted by `xfm`'s architecture forward path, preserving sample-arena sizing contracts.
@@ -1086,7 +1086,7 @@ pub fn warmSamplerPipelines(a: std.mem.Allocator, xfm: *Trunk, spec: Spec) !void
 /// What a prompt restored from the prefix cache past a sparse indexer's budget reads that no cold chunk does (the
 /// cached keys in their stored form), made over the keys `narrowAfterOn` left in the cache, by the arch that has it.
 fn archWarmPackedGather(xfm: *Trunk) !void {
-    if (@import("arch/vtable.zig").get(xfm.arch).runtime.warm_packed_gather) |f| try f(xfm).unwrap();
+    if (@import("arch/vtable.zig").get(xfm.arch).runtime.warm_packed_gather) |f| try f(xfm.toOpaque()).unwrap();
 }
 
 const Spec = struct {

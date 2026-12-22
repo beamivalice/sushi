@@ -465,7 +465,8 @@ fn appendSlice(buf: []u8, pos: *usize, src: []const u8) void {
 }
 
 fn appendThinkRefusalFor(buf: []u8, pos: *usize, vt: *const vtable.ArchVTable) void {
-    const eff = vt.chat.effort orelse return;
+    const cvt = @import("arch/chat_vtable.zig").getOpt(vt.tag) orelse return;
+    const eff = cvt.effort orelse return;
     switch (eff) {
         .table => |table| {
             appendSlice(buf, pos, table.label);

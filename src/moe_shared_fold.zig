@@ -3,14 +3,15 @@
 const std = @import("std");
 const mlx = @import("tensor.zig");
 const api = @import("sushi_trellis");
-const trunk_mod = @import("trunk.zig");
+const layer_weights = @import("layer_weights.zig");
+const trunk_kernels = @import("trunk_kernels.zig");
 const Arr = mlx.mlx_array;
 
 var logged = false;
 
 /// The stored geometry of the layer for `x`'s row count, or null where none was bound: the gate's logit must be handed
 /// in or computed by the fold as the load assumed.
-fn storedGeo(mw: *const trunk_mod.MoeMlpWeights, x: Arr, own_logit: bool) ?*const api.riders_gated.Geometry {
+fn storedGeo(mw: *const layer_weights.MoeMlpWeights, x: Arr, own_logit: bool) ?*const api.riders_gated.Geometry {
     if (mw.shared_expert_gate == .absent) return null;
     if (own_logit != (mw.shared_expert_gate.scales().ctx != null)) return null;
     const shape = mlx.getShape(x);
@@ -21,11 +22,11 @@ fn storedGeo(mw: *const trunk_mod.MoeMlpWeights, x: Arr, own_logit: bool) ?*cons
 /// The layer output with the shared expert folded into the routed launches, for one to sixteen rows of `x` [1, rows, hidden];
 /// null where the separate chain runs. `router_logit` is the shared-expert gate logit when the router kernel already
 /// computed it (null ctx otherwise: the fold computes it). `trunk_dec` decodes a trellis shared expert.
-pub fn folded(s: mlx.mlx_stream, x: Arr, mw: *const trunk_mod.MoeMlpWeights, inds: Arr, scores: Arr, dec: api.format.Decode, trunk_dec: ?api.format.Decode, router_logit: Arr) !?Arr {
+pub fn folded(s: mlx.mlx_stream, x: Arr, mw: *const layer_weights.MoeMlpWeights, inds: Arr, scores: Arr, dec: api.format.Decode, trunk_dec: ?api.format.Decode, router_logit: Arr) !?Arr {
     if (mw.shared_expert_gate == .absent) return null;
     const own_logit = router_logit.ctx == null;
     const geo = storedGeo(mw, x, own_logit);
-    const shared = mw.foldShared(try trunk_mod.swigluSigTable(s, .bfloat16, std.heap.c_allocator), trunk_dec, own_logit, geo != null) orelse return null;
+    const shared = mw.foldShared(try trunk_kernels.swigluSigTable(s, .bfloat16, std.heap.c_allocator), trunk_dec, own_logit, geo != null) orelse return null;
     const gate: ?Arr = if (own_logit) null else router_logit;
     const result = if (mw.trellis_ragged) |*rb|
         (if (geo) |g| try api.rate_groups.moeGatedSharedFoldedGeo(s, x, rb, inds, scores, dec, shared, gate, g) else try api.rate_groups.moeGatedSharedFolded(s, x, rb, inds, scores, dec, shared, gate))

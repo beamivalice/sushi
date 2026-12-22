@@ -1,17 +1,14 @@
-const trunk = @import("trunk.zig");
-const trunk_helpers_test = @import("trunk_helpers_test.zig");
 const std = @import("std");
 const test_note = @import("test_note.zig");
-const imatrix_capture = @import("imatrix.zig");
 const sushi_trellis = @import("sushi_trellis");
 const trunk_stq = @import("trunk_stq.zig");
+const trunk_kernels = @import("trunk_kernels.zig");
 const linear_mod = @import("linear.zig");
 const expert_trellis = sushi_trellis.format;
 const mlx = @import("tensor.zig");
 const mlx_util = @import("tensor_util.zig");
 const transposeBf16Weight = mlx_util.transposeBf16Weight;
-const test_support = @import("test_support.zig");
-const attn256RandBf16 = test_support.attn256RandBf16;
+const test_support = @import("tensor_helpers_test.zig");
 const model_mod = @import("model.zig");
 const model_weights = @import("model_weights.zig");
 const log = @import("log.zig");
@@ -19,8 +16,6 @@ const ModelConfig = model_mod.ModelConfig;
 const QuantMode = model_mod.QuantMode;
 const Weights = model_weights.Weights;
 const testing = std.testing;
-const Trunk = trunk.Trunk;
-const seFillBf16 = trunk_helpers_test.seFillBf16;
 
 pub const expert_trellis_kernels = sushi_trellis.kernels;
 
@@ -342,7 +337,7 @@ pub fn bindSharedGeometry(mw: *MoeMlpWeights, config: *const ModelConfig, s: mlx
     if (mw.shared_expert_gate == .absent) return;
     if (config.expert_layout != .trellis_k4) return;
     if (!mlx.streamIsGpu(s)) return;
-    const sigmoid = try trunk.swigluSigTable(s, .bfloat16, std.heap.c_allocator);
+    const sigmoid = try trunk_kernels.swigluSigTable(s, .bfloat16, std.heap.c_allocator);
     const sh = mw.foldShared(sigmoid, config.trunk_quant, mw.shared_expert_gate.scales().ctx != null, false) orelse return;
     for (&mw.shared_geo, 1..) |*slot, rows| slot.* = sushi_trellis.riders_gated.geometry(sh, @intCast(config.hidden_size), @intCast(rows));
     mw.routed_shape = routedShapeOf(mw, config);
@@ -362,7 +357,7 @@ pub fn routedShapeOf(mw: *const MoeMlpWeights, config: *const ModelConfig) ?sush
 // matching the perf commit's intent of "eliminate per-call detect overhead" while
 // supporting mixed-precision quantization (per-layer bits).
 pub const BITS_CACHE_CAP: usize = 1024; // plenty for 60 layers × ~10 quant weights × factor
-pub const QuantParams = struct { bits: u32, group_size: u32, mode: QuantMode = .affine };
+pub const QuantParams = linear_mod.QuantParams;
 
 const QuantParamsCache = struct {
     keys: [BITS_CACHE_CAP]?*anyopaque = @splat(null),
@@ -678,174 +673,9 @@ pub fn appendHybridMlpWeights(vec: mlx.mlx_vector_array, hw: *const HybridMlpWei
     }
 }
 
-fn isValidAffineBits(bits: u64) bool {
-    return switch (bits) {
-        2, 3, 4, 5, 6, 8 => true,
-        else => false,
-    };
-}
-
-fn isValidAffineGroupSize(gs: u64) bool {
-    return switch (gs) {
-        32, 64, 128 => true,
-        else => false,
-    };
-}
-
-fn invalidQuantParams(comptime fmt: []const u8, args: anytype) error{InvalidQuantParams} {
-    log.err("[quant] invalid quantization parameters: " ++ fmt ++ "\n", args);
-    return error.InvalidQuantParams;
-}
-
-fn validateQuantShapes(w: mlx.mlx_array, sc: mlx.mlx_array) error{InvalidQuantParams}!struct { w_cols: u64, s_cols: u64, packed_bits: u64 } {
-    const w_shape = mlx.getShape(w);
-    const s_shape = mlx.getShape(sc);
-    if (w_shape.len < 2 or s_shape.len < 2) {
-        return invalidQuantParams("expected >=2D weight/scales (got w ndim={d}, sc ndim={d})", .{ w_shape.len, s_shape.len });
-    }
-    if (w_shape.len != s_shape.len or !std.mem.eql(c_int, w_shape[0 .. w_shape.len - 1], s_shape[0 .. s_shape.len - 1])) {
-        return invalidQuantParams("weight/scales leading shape mismatch (w ndim={d}, sc ndim={d})", .{ w_shape.len, s_shape.len });
-    }
-    const w_cols = std.math.cast(u64, w_shape[w_shape.len - 1]) orelse return invalidQuantParams("negative weight columns ({d})", .{w_shape[w_shape.len - 1]});
-    const s_cols = std.math.cast(u64, s_shape[s_shape.len - 1]) orelse return invalidQuantParams("negative scales columns ({d})", .{s_shape[s_shape.len - 1]});
-    if (w_cols == 0 or s_cols == 0) {
-        return invalidQuantParams("zero columns (w_cols={d}, s_cols={d})", .{ w_cols, s_cols });
-    }
-    const packed_bits = std.math.mul(u64, w_cols, 32) catch return invalidQuantParams("packed bit count overflow (w_cols={d})", .{w_cols});
-    return .{ .w_cols = w_cols, .s_cols = s_cols, .packed_bits = packed_bits };
-}
-
-/// Solve an unhinted affine weight from `ratio = (w_cols * 32) / s_cols = bits * group_size`.
-/// Prefers `preferred_gs` when it yields a valid bit width; otherwise accepts an alternative valid group size in
-/// `{32, 64, 128}` only when `ratio` determines a unique valid `(bits, group_size)` pair.
-fn solveAffineUnhinted(w_cols: u64, s_cols: u64, preferred_gs: u32) error{InvalidQuantParams}!QuantParams {
-    const packed_bits = std.math.mul(u64, w_cols, 32) catch return invalidQuantParams("packed bit count overflow (w_cols={d})", .{w_cols});
-    if (packed_bits % s_cols != 0) {
-        return invalidQuantParams("w_cols*32 ({d}) not divisible by s_cols ({d})", .{ packed_bits, s_cols });
-    }
-    const ratio = packed_bits / s_cols;
-    if (isValidAffineGroupSize(preferred_gs) and ratio % preferred_gs == 0) {
-        const bits = ratio / preferred_gs;
-        if (isValidAffineBits(bits)) {
-            return .{ .bits = @intCast(bits), .group_size = preferred_gs, .mode = .affine };
-        }
-    }
-    var match: ?QuantParams = null;
-    inline for ([_]u32{ 32, 64, 128 }) |gs| {
-        if (ratio % gs == 0) {
-            const bits = ratio / gs;
-            if (isValidAffineBits(bits)) {
-                if (match != null) {
-                    return invalidQuantParams("ambiguous unhinted affine ratio={d} (w_cols={d}, s_cols={d}, preferred_gs={d})", .{ ratio, w_cols, s_cols, preferred_gs });
-                }
-                match = .{ .bits = @intCast(bits), .group_size = gs, .mode = .affine };
-            }
-        }
-    }
-    return match orelse invalidQuantParams("no valid affine (bits, gs) for ratio={d} (w_cols={d}, s_cols={d}, preferred_gs={d})", .{ ratio, w_cols, s_cols, preferred_gs });
-}
-
-/// True when an embedding/lm_head TABLE is stored dense (float dtype) even
-/// though the config declares global quantization. Mixed checkpoints quantize
-/// per-tensor — a 2-bit pack can ship a bf16 embed_tokens beside 2-bit experts —
-/// so scales-presence must be decided by the WEIGHT's dtype, never the
-/// config's bits (a packed uint32 table missing scales still crashes
-/// honestly at the mandatory fetch).
-pub fn floatDtypeTable(dtype: mlx.mlx_dtype) bool {
-    return dtype == .bfloat16 or dtype == .float16 or dtype == .float32;
-}
-
-/// Solve an affine weight's exact (bits, group_size) from packed-column
-/// geometry when the input dimension is known:
-///   bits = w_cols * 32 / in_dim,  group_size = in_dim / s_cols
-/// Returns null unless both divide EXACTLY and land on values MLX's affine
-/// packing supports.
-pub fn affineParamsFromGeometry(w: mlx.mlx_array, sc: mlx.mlx_array, in_dim: u32) ?QuantParams {
-    if (sc.ctx == null) return null;
-    const w_shape = mlx.getShape(w);
-    const s_shape = mlx.getShape(sc);
-    if (w_shape.len < 2 or s_shape.len < 2) return null;
-    const w_cols = std.math.cast(u64, w_shape[w_shape.len - 1]) orelse return null;
-    const s_cols = std.math.cast(u64, s_shape[s_shape.len - 1]) orelse return null;
-    const geom = expert_quant_mod.affineGeomFromShapes(w_cols, s_cols, in_dim) orelse return null;
-    return .{ .bits = geom.bits, .group_size = geom.group_size, .mode = .affine };
-}
-
-/// The fp mode a solved (bits, group_size) pair belongs to. Each format
-/// DEFINES its block size — MXFP8/MXFP4 are 32 — so the pair
-/// names exactly one of them. Anything else is a layout we don't serve.
-fn fpQuantModeFor(bits: u64, group_size: u64) ?QuantMode {
-    if (bits == 8 and group_size == 32) return .mxfp8;
-    if (bits == 4 and group_size == 32) return .mxfp4;
-    return null;
-}
-
-/// Detect and strictly validate a quantized weight's `(bits, group_size, mode)` from its scales tensor,
-/// packed geometry, optional input-dimension hint, and model config.
-///
-/// - uint8 scales → fp8-family (`mxfp4` / `mxfp8`). With `in_dim`, exact packed geometry resolves per-tensor
-///   fp overrides (e.g. an mxfp8 embed under an mxfp4 config) and rejects non-divisible/unsupported shapes.
-///   Without `in_dim`, validates exact ratio divisibility and valid fp parameters.
-/// - float scales → `affine`. With `in_dim`, solves exact `(bits, group_size)` against `in_dim` (handling
-///   off-config sidecars and affine overrides inside mxfp models) and refuses invalid/corrupt geometry.
-///   Without `in_dim`, resolves via `solveAffineUnhinted` against the config's group size (or 64 for affine
-///   overrides inside non-affine models) and refuses non-divisible or unsupported `(bits, group_size)`.
-pub fn computeQuantParams(config: *const ModelConfig, w: mlx.mlx_array, sc: mlx.mlx_array, in_dim: ?u32) error{InvalidQuantParams}!QuantParams {
-    const dims = try validateQuantShapes(w, sc);
-    const w_cols = dims.w_cols;
-    const s_cols = dims.s_cols;
-    const packed_bits = dims.packed_bits;
-    const sc_dtype = mlx.mlx_array_dtype(sc);
-
-    if (sc_dtype == .uint8) {
-        if (in_dim) |in| {
-            if (in == 0) return invalidQuantParams("zero in_dim for fp weight (w_cols={d}, s_cols={d})", .{ w_cols, s_cols });
-            if (packed_bits % in != 0 or in % s_cols != 0) {
-                return invalidQuantParams("fp geometry mismatch (w_cols={d}, s_cols={d}, in_dim={d})", .{ w_cols, s_cols, in });
-            }
-            const bits = packed_bits / in;
-            const gs = in / s_cols;
-            const mode = fpQuantModeFor(bits, gs) orelse {
-                return invalidQuantParams("unsupported fp quant (bits={d}, gs={d}, w_cols={d}, s_cols={d}, in_dim={d})", .{ bits, gs, w_cols, s_cols, in });
-            };
-            if (config.quant_mode != .affine and bits == config.quant_bits and gs == config.quant_group_size) {
-                return .{ .bits = config.quant_bits, .group_size = config.quant_group_size, .mode = config.quant_mode };
-            }
-            return .{ .bits = @intCast(bits), .group_size = @intCast(gs), .mode = mode };
-        }
-        if (packed_bits % s_cols != 0) {
-            return invalidQuantParams("fp w_cols*32 ({d}) not divisible by s_cols ({d})", .{ packed_bits, s_cols });
-        }
-        const ratio = packed_bits / s_cols;
-        if (config.quant_mode != .affine and fpQuantModeFor(config.quant_bits, config.quant_group_size) != config.quant_mode) {
-            return invalidQuantParams("invalid config fp quant (mode={s}, bits={d}, gs={d})", .{ @tagName(config.quant_mode), config.quant_bits, config.quant_group_size });
-        }
-        // Unhinted fp tensor: ratio uniquely identifies mxfp4 (4*32) or mxfp8 (8*32) regardless of config default.
-        if (ratio == 4 * 32) return .{ .bits = 4, .group_size = 32, .mode = .mxfp4 };
-        if (ratio == 8 * 32) return .{ .bits = 8, .group_size = 32, .mode = .mxfp8 };
-        return invalidQuantParams("invalid fp ratio={d} (w_cols={d}, s_cols={d})", .{ ratio, w_cols, s_cols });
-    }
-
-    if (!floatDtypeTable(sc_dtype)) {
-        return invalidQuantParams("unsupported scales dtype={s} (w_cols={d}, s_cols={d})", .{ @tagName(sc_dtype), w_cols, s_cols });
-    }
-
-    // Float scales → affine quantization.
-    if (in_dim) |in| {
-        if (in == 0) return invalidQuantParams("zero in_dim for affine weight (w_cols={d}, s_cols={d})", .{ w_cols, s_cols });
-        const geom = expert_quant_mod.affineGeomFromShapes(w_cols, s_cols, in) orelse {
-            return invalidQuantParams("invalid affine geometry (w_cols={d}, s_cols={d}, in_dim={d})", .{ w_cols, s_cols, in });
-        };
-        return .{ .bits = geom.bits, .group_size = geom.group_size, .mode = .affine };
-    }
-
-    if (config.quant_mode == .affine) {
-        return solveAffineUnhinted(w_cols, s_cols, config.quant_group_size);
-    }
-
-    // Affine override inside a non-affine (mxfp4/mxfp8) model, unhinted: prefer mlx-lm's override gs=64.
-    return solveAffineUnhinted(w_cols, s_cols, 64);
-}
+pub const floatDtypeTable = linear_mod.floatDtypeTable;
+pub const affineParamsFromGeometry = linear_mod.affineParamsFromGeometry;
+pub const computeQuantParams = linear_mod.computeQuantParams;
 
 pub fn getWeightFmt(weights: *const Weights, buf: *[256]u8, comptime fmt: []const u8, prefix: []const u8) error{ MissingWeight, NameTooLong }!mlx.mlx_array {
     const name = try fmtName(buf, fmt, .{prefix});
@@ -1253,43 +1083,6 @@ fn getLayerBias(weights: *const Weights, buf: *[256]u8, prefix: []const u8, laye
     if (config.quant_bits == 0) return mlx.mlx_array_new();
     if (config.quant_mode.hasBiases()) return try getLayerWeight(weights, buf, prefix, layer, suffix);
     return getLayerWeightOpt(weights, buf, prefix, layer, suffix) orelse mlx.mlx_array_new();
-}
-
-test "initHost names its arch from birth without GPU scalar allocations or cells" {
-    try mlx.requireGpu();
-    const arch_meta = @import("arch/meta.zig");
-    const arch_handle = @import("arch/handle.zig");
-    const tag = arch_meta.ofModelType("deepseek_v41") orelse return error.SkipZigTest;
-    var shell = try Trunk.initHost(std.testing.allocator, .{ .model_type = "deepseek_v41" }, mlx.gpuStream());
-    defer shell.deinit();
-    try std.testing.expectEqual(tag, arch_handle.handleOf(&shell).tag);
-    try std.testing.expect(shell.scalars.one.ctx == null);
-    try std.testing.expect(shell.scalars.rms_eps_arr.ctx == null);
-    try std.testing.expect(shell.cells.bits_cache == null);
-    try std.testing.expect(shell.cells.consts == null);
-}
-
-/// [E, out, in] affine-4/g64 expert bank — the stand-in for a streamed MXFP4
-/// slab, which reaches the same quantized arms through the routing override.
-fn imxQuantBank(s: mlx.mlx_stream, alloc: std.mem.Allocator, rnd: std.Random, e: c_int, out_dim: c_int, in_dim: c_int, owned: *std.ArrayList(mlx.mlx_array)) ![3]mlx.mlx_array {
-    const buf = try alloc.alloc(f32, @intCast(e * out_dim * in_dim));
-    defer alloc.free(buf);
-    for (buf) |*v| v.* = (rnd.float(f32) - 0.5) * 0.4;
-    const a32 = try mlx.newData(buf.ptr, &[_]c_int{ e, out_dim, in_dim }, .float32);
-    defer _ = mlx.mlx_array_free(a32);
-    var bf = mlx.mlx_array_new();
-    defer _ = mlx.mlx_array_free(bf);
-    try mlx.check(mlx.mlx_astype(&bf, a32, .bfloat16, s));
-    var triple = mlx.mlx_vector_array_new();
-    defer _ = mlx.mlx_vector_array_free(triple);
-    try mlx.check(mlx.mlx_quantize(&triple, bf, mlx.mlx_optional_int.some(64), mlx.mlx_optional_int.some(4), "affine", .{}, s));
-    var out: [3]mlx.mlx_array = undefined;
-    for (&out, 0..) |*a, i| {
-        a.* = mlx.mlx_array_new();
-        try mlx.check(mlx.mlx_vector_array_get(a, triple, i));
-        try owned.append(alloc, a.*);
-    }
-    return out;
 }
 
 test "floatDtypeTable: float tables are dense, packed/quantized ones are not" {
@@ -1813,207 +1606,6 @@ test "appendHybridMlpWeights skips dense fields with null ctx (UD dense bf16)" {
     try testing.expectEqual(@as(usize, 3), mlx.mlx_vector_array_size(vec));
 }
 
-test "imatrix capture on the streamed QUANTIZED MoE path keys the routing's global ids" {
-    const alloc = std.testing.allocator;
-    const s = mlx.gpuStream();
-    if (!mlx.streamIsGpu(s)) return error.SkipZigTest;
-    const hidden: c_int = 128;
-    const inter: c_int = 64;
-    const u: c_int = 4; // experts the slab holds; global id = slot + u
-    const experts: c_int = 8;
-    const topk: c_int = 2;
-    var prng = std.Random.DefaultPrng.init(0x515A);
-    const rnd = prng.random();
-
-    var owned: std.ArrayList(mlx.mlx_array) = .empty;
-    defer {
-        for (owned.items) |a| _ = mlx.mlx_array_free(a);
-        owned.deinit(alloc);
-    }
-    const gate = try imxQuantBank(s, alloc, rnd, u, inter, hidden, &owned);
-    const up = try imxQuantBank(s, alloc, rnd, u, inter, hidden, &owned);
-    const down = try imxQuantBank(s, alloc, rnd, u, hidden, inter, &owned);
-    const none = mlx.mlx_array{ .ctx = null };
-    const one = mlx.mlx_array_new_float(1.0);
-    try owned.append(alloc, one);
-    const mw = MoeMlpWeights{
-        .switch_gate_w = gate[0],
-        .switch_gate_s = gate[1],
-        .switch_gate_b = gate[2],
-        .switch_up_w = up[0],
-        .switch_up_s = up[1],
-        .switch_up_b = up[2],
-        .switch_down_w = down[0],
-        .switch_down_s = down[1],
-        .switch_down_b = down[2],
-        .shared_gate_w = none,
-        .shared_gate_s = none,
-        .shared_gate_b = none,
-        .shared_up_w = none,
-        .shared_up_s = none,
-        .shared_up_b = none,
-        .shared_down_w = none,
-        .shared_down_s = none,
-        .shared_down_b = none,
-    };
-
-    const col = try imatrix_capture.Collector.init(alloc, s, "/dev/null", 2, experts, .{ .layer_prefix = "model.layers." });
-    defer col.deinit();
-    var xfm: Trunk = undefined;
-    xfm.s = s;
-    xfm.config = .{
-        .model_type = "synthetic_moe",
-        .num_experts = @intCast(experts),
-        .num_experts_per_tok = @intCast(topk),
-        .hidden_size = hidden,
-        .moe_intermediate_size = inter,
-        .quant_bits = 4,
-        .quant_group_size = 64,
-        .quant_mode = .affine,
-        .hidden_act = .silu,
-    };
-    xfm.scalars = .{ .one = one };
-    xfm.cells = .{};
-    xfm.arch_state = .{};
-    xfm.spec = .{};
-    xfm.imatrix = col;
-
-    // Slots DESCEND, so the sorted arm's row order is not the routing's: a
-    // statistic folded in sorted order lands on the wrong expert. Token 0 is
-    // all zeros, so the experts it routes to (and only those) owe zero mass.
-    for ([_]c_int{ 2, 1 }) |rows| {
-        const layer: u16 = if (rows == 2) 1 else 0;
-        const x_host = try alloc.alloc(u16, @intCast(rows * hidden));
-        defer alloc.free(x_host);
-        seFillBf16(rnd, x_host);
-        if (rows == 2) @memset(x_host[0..@intCast(hidden)], 0);
-        const x = mlx.mlx_array_new_data(x_host.ptr, &[_]c_int{ 1, rows, hidden }, 3, .bfloat16);
-        defer _ = mlx.mlx_array_free(x);
-        const slots_host = try alloc.alloc(i32, @intCast(rows * topk));
-        defer alloc.free(slots_host);
-        const globals_host = try alloc.alloc(i32, slots_host.len);
-        defer alloc.free(globals_host);
-        for (slots_host, 0..) |*slot, i| {
-            slot.* = @intCast(u - 1 - @as(i32, @intCast(i)));
-            globals_host[i] = slot.* + u;
-        }
-        const slab_inds = mlx.mlx_array_new_data(slots_host.ptr, &[_]c_int{ 1, rows, topk }, 3, .int32);
-        defer _ = mlx.mlx_array_free(slab_inds);
-        const globals = mlx.mlx_array_new_data(globals_host.ptr, &[_]c_int{ rows, topk }, 2, .int32);
-        defer _ = mlx.mlx_array_free(globals);
-        const w_host = try alloc.alloc(u16, @intCast(rows * topk));
-        defer alloc.free(w_host);
-        seFillBf16(rnd, w_host);
-        const scores = mlx.mlx_array_new_data(w_host.ptr, &[_]c_int{ 1, rows, topk }, 3, .bfloat16);
-        defer _ = mlx.mlx_array_free(scores);
-
-        const out = try xfm.moeMLP2WithRouter(x, x, &mw, null, false, null, .{
-            .inds = slab_inds,
-            .norm_scores = scores,
-            .imatrix = .{ .collector = col, .layer = layer, .global_ids = globals },
-        });
-        defer _ = mlx.mlx_array_free(out);
-        try mlx.check(mlx.mlx_array_eval(out));
-
-        const slot = &col.layers[layer];
-        try std.testing.expectEqual(@as(u64, @intCast(rows)), slot.tokens);
-        try std.testing.expect(slot.gu.ctx != null and slot.down.ctx != null and slot.rows.ctx != null);
-        try std.testing.expectEqualSlices(c_int, &[_]c_int{ experts, hidden }, mlx.getShape(slot.gu));
-        try std.testing.expectEqualSlices(c_int, &[_]c_int{ experts, inter }, mlx.getShape(slot.down));
-        try mlx.check(mlx.mlx_array_eval(slot.rows));
-        try mlx.check(mlx.mlx_array_eval(slot.gu));
-        try mlx.check(mlx.mlx_array_eval(slot.down));
-        const routed = mlx.mlx_array_data_float32(slot.rows).?;
-        const gu_acc = mlx.mlx_array_data_float32(slot.gu).?;
-        const dn_acc = mlx.mlx_array_data_float32(slot.down).?;
-        // Nothing lands on a slab SLOT id, everything on the global id.
-        for (0..@intCast(u)) |e| try std.testing.expectEqual(@as(f32, 0), routed[e]);
-        for (0..@intCast(u * hidden)) |i| try std.testing.expectEqual(@as(f32, 0), gu_acc[i]);
-        for (0..@intCast(u * inter)) |i| try std.testing.expectEqual(@as(f32, 0), dn_acc[i]);
-        var high: f32 = 0;
-        for (@intCast(u)..@intCast(experts)) |e| high += routed[e];
-        try std.testing.expectEqual(@as(f32, @floatFromInt(rows * topk)), high);
-        // Row order: token 0's experts (the two HIGHEST global ids, slots
-        // descend) carry the zero row, every other routed expert real mass.
-        for (@intCast(u)..@intCast(experts)) |e| {
-            if (routed[e] == 0) continue;
-            var mass: f32 = 0;
-            for (0..@intCast(inter)) |c| mass += dn_acc[e * @as(usize, @intCast(inter)) + c];
-            const zero_row = rows == 2 and e >= @as(usize, @intCast(experts - topk));
-            if (zero_row) try std.testing.expectEqual(@as(f32, 0), mass) else try std.testing.expect(mass > 0);
-        }
-    }
-}
-
-test "exl3 shared add releases routed output study3" {
-    const s = mlx.gpuStream();
-    if (!mlx.streamIsGpu(s)) return error.SkipZigTest;
-    var xfm: Trunk = undefined;
-    xfm.config = .{};
-    xfm.arch_state = .{};
-    xfm.cells = .{};
-    xfm.spec = .{};
-    xfm.spec_capture_ssm = false;
-    xfm.expert_stream = null;
-    xfm.imatrix = null;
-    xfm.allocator = testing.allocator;
-    xfm.s = s;
-    xfm.config.expert_layout = .trellis_k4;
-    xfm.config.hidden_act = .silu;
-    xfm.config.quant_bits = 4;
-    xfm.config.quant_group_size = 64;
-    xfm.config.moe_intermediate_size = 128;
-    var rng = std.Random.DefaultPrng.init(1103);
-    const x = try attn256RandBf16(rng.random(), &.{ 1, 64, 128 }, s);
-    defer _ = mlx.mlx_array_free(x);
-    const shared = try attn256RandBf16(rng.random(), &.{ 128, 128 }, s);
-    defer _ = mlx.mlx_array_free(shared);
-    const gate = try attn256RandBf16(rng.random(), &.{ 128, 1 }, s);
-    defer _ = mlx.mlx_array_free(gate);
-    const trh: [8 * 8 * 64]u16 = @splat(1234);
-    const tr = mlx.mlx_array_new_data(&trh, &.{ 1, 8, 8, 64 }, 4, .uint16);
-    defer _ = mlx.mlx_array_free(tr);
-    const sh: [128]u16 = @splat(0x3c00);
-    const scale = mlx.mlx_array_new_data(&sh, &.{ 1, 128 }, 2, .float16);
-    defer _ = mlx.mlx_array_free(scale);
-    const ih: [64]u32 = @splat(0);
-    const inds = mlx.mlx_array_new_data(&ih, &.{ 1, 64, 1 }, 3, .uint32);
-    defer _ = mlx.mlx_array_free(inds);
-    const sc: [64]u16 = @splat(0x3f80);
-    const scores = mlx.mlx_array_new_data(&sc, &.{ 1, 64, 1 }, 3, .bfloat16);
-    defer _ = mlx.mlx_array_free(scores);
-    var mw = std.mem.zeroInit(MoeMlpWeights, .{});
-    mw.switch_gate_w = tr;
-    mw.switch_up_w = tr;
-    mw.switch_down_w = tr;
-    mw.switch_gate_s = scale;
-    mw.switch_up_s = scale;
-    mw.switch_down_s = scale;
-    mw.switch_gate_b = scale;
-    mw.switch_up_b = scale;
-    mw.switch_down_b = scale;
-    mw.shared_gate_w = shared;
-    mw.shared_up_w = shared;
-    mw.shared_down_w = shared;
-    mw.shared_expert_gate = .{ .dense = gate };
-    try bindLinears(&mw, &xfm.config);
-    var before: usize = 0;
-    var after: usize = 0;
-    for (0..5) |rep| {
-        const out = try xfm.moeMLP2WithRouter(x, x, &mw, null, false, null, .{ .inds = inds, .norm_scores = scores });
-        try mlx.check(mlx.mlx_array_eval(out));
-        _ = mlx.mlx_array_free(out);
-        try mlx.check(mlx.mlx_synchronize(s));
-        _ = mlx.mlx_clear_cache();
-        if (rep == 0) try mlx.check(mlx.mlx_get_active_memory(&before));
-    }
-    try mlx.check(mlx.mlx_get_active_memory(&after));
-    if (after > before + 4096) {
-        std.debug.print("[study3 ownership] before={d} after={d} retained={d}\n", .{ before, after, after -| before });
-        return error.TestUnexpectedResult;
-    }
-}
-
 test "sushi coder uniform qwen4 and mimo banks preserve stored handles" {
     const t = std.testing;
     const s = mlx.engine.stream();
@@ -2255,88 +1847,6 @@ test "the trellis count of a layer set is its banks outside the routed experts a
     const counts = TrunkCounts.of(&layers);
     try testing.expectEqual(@as(usize, 6), counts.banks);
     try testing.expectEqual(@as(usize, 2), counts.stacks);
-}
-
-fn quantizedExperts(s: mlx.mlx_stream, rnd: std.Random, experts: c_int, out_dim: c_int, in_dim: c_int, bits: u32, group: u32) ![3]mlx.mlx_array {
-    const dense = try attn256RandBf16(rnd, &.{ experts, out_dim, in_dim }, s);
-    defer _ = mlx.mlx_array_free(dense);
-    var parts = mlx.mlx_vector_array_new();
-    defer _ = mlx.mlx_vector_array_free(parts);
-    try mlx.check(mlx.mlx_quantize(&parts, dense, .{ .value = @intCast(group), .has_value = true }, .{ .value = @intCast(bits), .has_value = true }, "affine", .{ .ctx = null }, s));
-    var out: [3]mlx.mlx_array = undefined;
-    for (&out, 0..) |*a, i| {
-        a.* = mlx.mlx_array_new();
-        try mlx.check(mlx.mlx_vector_array_get(a, parts, i));
-        try mlx.check(mlx.mlx_array_eval(a.*));
-    }
-    return out;
-}
-
-fn routedParamsCase(bits: u32, group: u32, rows: c_int) !void {
-    const s = mlx.gpuStream();
-    const hidden: c_int = 256;
-    const inter: c_int = 128;
-    const experts: c_int = 4;
-    var rng = std.Random.DefaultPrng.init(0x5017 + bits * 31 + @as(u64, @intCast(rows)));
-    const rnd = rng.random();
-    var xfm: Trunk = undefined;
-    xfm.config = .{ .hidden_size = hidden, .moe_intermediate_size = inter, .quant_bits = 4, .quant_group_size = 64, .hidden_act = .silu, .num_experts = experts, .num_experts_per_tok = 2 };
-    xfm.arch_state = .{};
-    xfm.cells = .{};
-    xfm.allocator = testing.allocator;
-    xfm.s = s;
-    xfm.expert_stream = null;
-    xfm.imatrix = null;
-    xfm.spec = .{};
-    xfm.spec_capture_ssm = false;
-    const gate = try quantizedExperts(s, rnd, experts, inter, hidden, bits, group);
-    const up = try quantizedExperts(s, rnd, experts, inter, hidden, bits, group);
-    const down = try quantizedExperts(s, rnd, experts, hidden, inter, bits, group);
-    defer for ([_][3]mlx.mlx_array{ gate, up, down }) |t| for (t) |a| {
-        _ = mlx.mlx_array_free(a);
-    };
-    const none = mlx.mlx_array{ .ctx = null };
-    var mw = std.mem.zeroInit(MoeMlpWeights, .{});
-    mw.switch_gate_w, mw.switch_gate_s, mw.switch_gate_b = gate;
-    mw.switch_up_w, mw.switch_up_s, mw.switch_up_b = up;
-    mw.switch_down_w, mw.switch_down_s, mw.switch_down_b = down;
-    inline for (.{ "shared_gate", "shared_up", "shared_down" }) |p| inline for (.{ "_w", "_s", "_b" }) |k| {
-        @field(mw, p ++ k) = none;
-    };
-    try bindLinears(&mw, &xfm.config);
-    const x = try attn256RandBf16(rnd, &.{ 1, rows, hidden }, s);
-    defer _ = mlx.mlx_array_free(x);
-    var ids: [16]u32 = undefined;
-    var probs: [16]u16 = undefined;
-    for (0..@intCast(rows)) |r| {
-        ids[2 * r] = @intCast(r % 4);
-        ids[2 * r + 1] = @intCast((r + 2) % 4);
-        probs[2 * r] = 0x3f00;
-        probs[2 * r + 1] = 0x3e80;
-    }
-    const inds = try mlx.newData(&ids, &.{ 1, rows, 2 }, .uint32);
-    defer _ = mlx.mlx_array_free(inds);
-    const scores = try mlx.newData(&probs, &.{ 1, rows, 2 }, .bfloat16);
-    defer _ = mlx.mlx_array_free(scores);
-
-    const probed = try xfm.moeMLP2WithRouter(x, x, &mw, null, false, null, .{ .inds = inds, .norm_scores = scores });
-    defer _ = mlx.mlx_array_free(probed);
-    try bindSwitchParams(&mw, &xfm.config);
-    const qps = mw.switch_qp.?;
-    for (qps) |qp| try testing.expectEqual(QuantParams{ .bits = bits, .group_size = group, .mode = .affine }, qp);
-    const bound = try xfm.moeMLP2WithRouter(x, x, &mw, null, false, null, .{ .inds = inds, .norm_scores = scores });
-    defer _ = mlx.mlx_array_free(bound);
-    var eq = mlx.mlx_array_new();
-    defer _ = mlx.mlx_array_free(eq);
-    try mlx.check(mlx.mlx_array_equal(&eq, probed, bound, false, s));
-    var same = false;
-    try mlx.check(mlx.mlx_array_item_bool(&same, eq));
-    try testing.expect(same);
-}
-
-test "routed bank parameters solved at load give the bytes of the per-call solve, and the same parameters" {
-    if (!mlx.streamIsGpu(mlx.gpuStream())) return error.SkipZigTest;
-    for ([_][2]u32{ .{ 4, 64 }, .{ 8, 64 }, .{ 4, 32 } }) |p| for ([_]c_int{ 1, 3, 8 }) |rows| try routedParamsCase(p[0], p[1], rows);
 }
 
 test "a streamed layer holds no routed bank, so it has no routed shape and raises no MLX error" {

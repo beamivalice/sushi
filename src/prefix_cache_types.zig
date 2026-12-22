@@ -9,18 +9,21 @@
 const std = @import("std");
 const mlx = @import("tensor.zig");
 const trunk_mod = @import("trunk.zig");
+const trunk_types = @import("trunk_types.zig");
+const ssm_cache = @import("ssm_cache.zig");
 const kv_quant = @import("kv_quant.zig");
 const kv_disk_types = @import("kv_disk_types.zig");
+const prefix_cache_abi = @import("prefix_cache_abi.zig");
 const disk_format = @import("disk_format.zig");
 const log = @import("log.zig");
 const err_name = @import("err_name.zig");
-const prefix_arch = @import("arch/prefix.zig");
+const arch_vtable = @import("arch/vtable.zig");
 const prefix_policy = @import("prefix_policy.zig");
 
-const KVCache = trunk_mod.KVCache;
-const KVCacheSnapshot = trunk_mod.KVCacheSnapshot;
-const SSMCacheEntry = trunk_mod.SSMCacheEntry;
-const SSMCheckpoint = trunk_mod.SSMCheckpoint;
+const KVCache = trunk_types.KVCache;
+const KVCacheSnapshot = trunk_types.KVCacheSnapshot;
+const SSMCacheEntry = trunk_types.SSMCacheEntry;
+const SSMCheckpoint = trunk_types.SSMCheckpoint;
 
 pub const MIN_CANCELLED_COMMIT_TOKENS: usize = 256;
 
@@ -152,23 +155,10 @@ comptime {
     err_name.assertNoRawErrors(PendingRestore);
 }
 
-/// Result of a cache lookup.
-pub const LookupResult = struct {
-    matched: usize,
-    full_match: bool,
-    mtp_base: ?usize = null,
-    checked_out: bool = false,
-    slot_owned: bool = false,
-    entry_id: u64 = 0,
-    whole_entry: bool = false,
-    disk_restore: ?kv_disk_types.RestoredRows = null,
-    pending: bool = false,
-
-    /// Are the restored rows the slot's own? Only those the admission bill credits (`WarmPrefix.will_donate`).
-    pub fn ownsRestoredRows(self: LookupResult) bool {
-        return self.checked_out or self.slot_owned;
-    }
-};
+pub const HotPrefixCacheOpaque = prefix_cache_abi.HotPrefixCacheOpaque;
+pub const EntryOpaque = prefix_cache_abi.EntryOpaque;
+pub const SpecSnapOpaque = prefix_cache_abi.SpecSnapOpaque;
+pub const LookupResult = prefix_cache_abi.LookupResult;
 
 /// A ringed slot's restore points (`KVCache.ringCheckpoint`), handed to the commit that owns them from then on.
 pub const SlotRingCps = struct {
@@ -285,6 +275,13 @@ pub fn entryHead(tokens: []const u32) EntryHead {
 }
 
 pub const Entry = struct {
+    pub inline fn toOpaque(self: *Entry) *EntryOpaque {
+        return @ptrCast(self);
+    }
+    pub inline fn fromOpaque(p: *EntryOpaque) *Entry {
+        return @ptrCast(@alignCast(p));
+    }
+
     tokens: []u32,
     /// The first `head_len` ids of `tokens`, kept inline so the lookup's head compare never chases `tokens.ptr`.
     /// Every writer of `tokens` restamps it (`stampHead`); `HEAD_UNSET` means never stamped.
@@ -332,28 +329,9 @@ pub const Entry = struct {
 };
 
 /// Where a hybrid restore puts its recurrent state: the slot's SSM entries, or the state an arch owns.
-pub const Recurrent = union(enum) {
-    none,
-    ssm: []SSMCacheEntry,
-    arch: prefix_arch.State,
+pub const Recurrent = trunk_types.Recurrent;
 
-    pub fn hybrid(self: Recurrent) bool {
-        return self != .none;
-    }
-    pub fn ssmEntries(self: Recurrent) ?[]SSMCacheEntry {
-        return if (self == .ssm) self.ssm else null;
-    }
-    pub fn reset(self: Recurrent) void {
-        switch (self) {
-            .none => {},
-            .ssm => |entries| resetSsmEntries(entries),
-            .arch => |state| prefix_arch.reset(state),
-        }
-    }
-};
-
-/// The RAM entry a lookup matched: its index and the tokens it shares with the prompt.
-pub const RamMatch = struct { idx: usize, shared: usize };
+pub const RamMatch = prefix_cache_abi.RamMatch;
 
 /// What the live cache held at commit time, captured before the RAM byte-budget trim.
 pub const PendingDiskFlush = struct {
@@ -388,6 +366,13 @@ pub const PendingDiskFlush = struct {
 
 /// A committed speculative-side cache (MTP committed-history cache).
 pub const SpecSnap = struct {
+    pub inline fn toOpaqueConst(self: *const SpecSnap) *const SpecSnapOpaque {
+        return @ptrCast(self);
+    }
+    pub inline fn fromOpaqueConst(p: *const SpecSnapOpaque) *const SpecSnap {
+        return @ptrCast(@alignCast(p));
+    }
+
     snapshot: KVCacheSnapshot,
     base_pos: usize,
     head_aux: ?trunk_mod.SSMCacheEntrySnapshot = null,
@@ -622,21 +607,21 @@ pub fn highestCheckpointAtOrBelow(cps: []const SSMCheckpoint, limit: usize) ?*co
 /// Reset every SSM entry to the uninitialized (cold) state.
 pub fn resetSsmEntries(entries: []SSMCacheEntry) void {
     for (entries) |*ssm| {
-        trunk_mod.ssm_cache.ssmFreeFixed(ssm);
+        ssm_cache.ssmFreeFixed(ssm);
         _ = mlx.mlx_array_free(ssm.conv_state);
         _ = mlx.mlx_array_free(ssm.ssm_state);
         ssm.conv_state = mlx.mlx_array_new();
         ssm.ssm_state = mlx.mlx_array_new();
         ssm.initialized = false;
-        prefix_arch.aux.ssmFreeQsaState(ssm);
+        if (arch_vtable.prefixAux()) |aux| aux.ssm_free_qsa_state(ssm);
         ssm.ple_prev_valid = false;
     }
-    trunk_mod.ssmDetachFromGroup(entries);
+    ssm_cache.ssmDetachFromGroup(entries);
 }
 
 pub fn takeCpsIfQsaBankCap(allocator: std.mem.Allocator, qsa_history_required: bool, cps: []SSMCheckpoint, cps_cap: usize) ?[]SSMCheckpoint {
     if (!qsa_history_required) return cps;
-    if (prefix_arch.aux.checkpointListHasQsaPooled(cps)) return cps;
+    if (if (arch_vtable.prefixAux()) |aux| aux.checkpoint_list_has_qsa_pooled(cps) else false) return cps;
     for (cps) |*cp| cp.deinit(allocator);
     const full = disk_format.fullSlice(SSMCheckpoint, cps, cps_cap);
     if (full.len > 0) allocator.free(full);

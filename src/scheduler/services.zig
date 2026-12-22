@@ -34,6 +34,8 @@ pub const MemoryBill = struct {
     held: u64 = 0,
 };
 
+pub const LiveHold = struct { requests: u32 = 0, bytes: u64 = 0 };
+
 /// Serving memory requirement summary computed during model preflight/load.
 pub const LoadServingBill = @import("../arch/sched_types.zig").LoadServingBill;
 

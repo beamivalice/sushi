@@ -58,7 +58,7 @@ pub fn sampleJoinedRows(
     out: []i32,
 ) !bool {
     const p = qwen4_state.ofConst(xfm).plans orelse return false;
-    return @import("../arch/handle.zig").sampleJoinedRows(xfm, &p.sample, 0, gens, rows, params, out);
+    return @import("../arch/sample_rows.zig").sampleJoinedRows(xfm, &p.sample, 0, gens, rows, params, out);
 }
 
 /// Joined decode row ceiling: 64 on Sushi Cooler (M5 NAX), 16 on SIMD.

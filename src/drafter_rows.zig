@@ -2,9 +2,8 @@
 //! cost model, and width picker live in `src/spec/{types,cost_model,planner}.zig`.
 const std = @import("std");
 const cost_model = @import("spec/cost_model.zig");
-const mtp_plan = @import("mtp_plan.zig");
 const planner = @import("spec/planner.zig");
-const sampler = @import("sampler.zig");
+const sampler_types = @import("sampler_types.zig");
 const spec_cost_gate = @import("spec_cost_gate.zig");
 const spec_types = @import("spec/types.zig");
 
@@ -17,8 +16,8 @@ pub const Resume = spec_types.Resume;
 /// A block drafter drafts argmax tokens, a point mass the verify rows accept exactly at any temperature. Penalties
 /// shift the rows as in an MTP round, and a thinking bound fires between rounds (`thinkBoundTick`), after which the
 /// request decodes serially.
-pub fn eligible(sampling: sampler.SamplingParams) bool {
-    return !mtp_plan.mtpUnsupported(sampling);
+pub fn eligible(sampling: sampler_types.SamplingParams) bool {
+    return !sampler_types.mtpUnsupported(sampling);
 }
 
 pub const Cost = cost_model.SoloCost;

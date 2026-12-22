@@ -6,7 +6,7 @@ const mlx = @import("../tensor.zig");
 const model_handle = @import("../model_handle.zig");
 const trunk = @import("../trunk.zig");
 const hidden_capture = @import("../hidden_capture.zig");
-const imatrix = @import("../imatrix.zig");
+const imatrix = @import("../imatrix_types.zig");
 const kld = @import("../kld_types.zig");
 const meta = @import("meta.zig");
 const vtable = @import("vtable.zig");
@@ -43,12 +43,12 @@ pub fn tryRun(allocator: std.mem.Allocator, io: std.Io, opts: kld.Options, out: 
 }
 
 pub fn afterLoad(xfm: *trunk.Trunk, config: model.ModelConfig, kv: trunk.KVQuantConfig) !void {
-    if (vtable.get(xfm.arch).offline.after_load) |f| try f(xfm, config, kv).unwrap();
+    if (vtable.get(xfm.arch).offline.after_load) |f| try f(xfm.toOpaque(), config, kv).unwrap();
 }
 
 pub fn setLoopArm(allocator: std.mem.Allocator, xfm: *trunk.Trunk, config: *model.ModelConfig, arm: @import("../loop_spec.zig").SweepArm) !void {
     if (vtable.get(xfm.arch).offline.set_loop_arm) |f| {
-        try f(allocator, xfm, config, arm).unwrap();
+        try f(allocator, xfm.toOpaque(), config, arm).unwrap();
         return;
     }
     return error.LoopSweepUnsupported;
@@ -63,7 +63,7 @@ pub fn capturePrompt(
     chunk: usize,
 ) !?mlx.mlx_array {
     const tag = arch_config.tagOf(&l.config) orelse return null;
-    if (vtable.get(tag).offline.capture_prompt_chunks) |f| return try f(allocator, l, ctx, ids, writer, chunk).unwrap();
+    if (vtable.get(tag).offline.capture_prompt_chunks) |f| return try f(allocator, l.toOpaque(), ctx, ids, writer, chunk).unwrap();
     return null;
 }
 

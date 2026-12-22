@@ -4,20 +4,22 @@
 //! (`exe.zig`, `bento_main.zig`, `engine_dylib_root.zig`).
 pub const sushi_unit = .qwen4;
 
+const chat_vtable = @import("../arch/chat_vtable.zig");
 const vtable = @import("../arch/vtable.zig");
 const vtable_builder = @import("../arch/vtable_builder.zig");
 const arch_mod = @import("arch.zig");
 const chat_mod = @import("qwen4_chat.zig");
 const loop_catalog = &@import("qwen4_loop.zig").catalog_entries;
 
-const arch_vtable: vtable.ArchVTable = vtable_builder.build(.qwen4, arch_mod, chat_mod, loop_catalog);
+const arch_vtable: vtable.ArchVTable = vtable_builder.build(.qwen4, arch_mod, loop_catalog);
+const arch_chat_vtable: chat_vtable.ChatVTable = chat_vtable.build(.qwen4, chat_mod);
 
 fn archVtable() callconv(.c) *const anyopaque {
     return @ptrCast(&arch_vtable);
 }
 
 fn chatVtable() callconv(.c) *const anyopaque {
-    return @ptrCast(&arch_vtable.chat);
+    return @ptrCast(&arch_chat_vtable);
 }
 
 comptime {

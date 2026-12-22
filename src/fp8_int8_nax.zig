@@ -16,7 +16,7 @@ const log = @import("log.zig");
 const nax_gate = @import("nax_gate.zig");
 const affine_int8_nax = @import("affine_int8_nax.zig");
 const fp8_block = @import("fp8_block.zig");
-const test_support = @import("test_support.zig");
+const test_support = @import("tensor_helpers_test.zig");
 const expectError = @import("test_expect.zig").expectError;
 const testing = std.testing;
 

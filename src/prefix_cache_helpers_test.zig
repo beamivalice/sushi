@@ -3,17 +3,15 @@
 const std = @import("std");
 const testing = std.testing;
 const mlx = @import("tensor.zig");
-const trunk_mod = @import("trunk.zig");
-const trunk_helpers_test = @import("trunk_helpers_test.zig");
+const kv_cache = @import("kv_cache.zig");
+const ssm_cache = @import("ssm_cache.zig");
 const kv_quant = @import("kv_quant.zig");
+const trunk_helpers_test = @import("trunk_helpers_test.zig");
 const log = @import("log.zig");
-const pc = @import("prefix_cache.zig");
 
-const KVCache = trunk_mod.KVCache;
-const KVCacheSnapshot = trunk_mod.KVCacheSnapshot;
-const SSMCacheEntry = trunk_mod.SSMCacheEntry;
-const HotPrefixCache = pc.HotPrefixCache;
-const CommitStatus = pc.CommitStatus;
+const KVCache = kv_cache.KVCache;
+const KVCacheSnapshot = kv_cache.KVCacheSnapshot;
+const SSMCacheEntry = ssm_cache.SSMCacheEntry;
 
 
 pub fn testWriteCacheLayer(cache: *KVCache, s: mlx.mlx_stream, layer: u32, written: u32, step: u32) !void {
@@ -44,7 +42,7 @@ pub fn testFillCache(cache: *KVCache, s: mlx.mlx_stream, n_layers: u32, tokens: 
 
 /// One layer's chunk at absolute rows `[written, written+step)`, handed the
 /// `max_seq` its attention would ask for: non-zero IS the ring predicate.
-pub fn ringWriteLayer(cache: *KVCache, s: mlx.mlx_stream, layer: u32, written: u32, step: u32, window: u32) !trunk_mod.DenseKVView {
+pub fn ringWriteLayer(cache: *KVCache, s: mlx.mlx_stream, layer: u32, written: u32, step: u32, window: u32) !kv_cache.DenseKVView {
     cache.bound(@max(cache.end_tokens, written + step));
     var flat = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(flat);
@@ -55,7 +53,7 @@ pub fn ringWriteLayer(cache: *KVCache, s: mlx.mlx_stream, layer: u32, written: u
     defer _ = mlx.mlx_array_free(k);
     const shape = [_]c_int{ 1, 1, @intCast(step), 8 };
     try mlx.check(mlx.mlx_reshape(&k, flat, &shape, 4, s));
-    const span: u32 = if (layer == 0) 0 else trunk_mod.slidingTailSpan(window, step, trunk_mod.SLIDING_TRIM_UNBOUNDED);
+    const span: u32 = if (layer == 0) 0 else kv_cache.slidingTailSpan(window, step, kv_cache.SLIDING_TRIM_UNBOUNDED);
     return cache.update(layer, k, k, s, span);
 }
 
@@ -162,7 +160,7 @@ pub fn pcEmptySsm() [3]SSMCacheEntry {
 // ── Issue #330: the oversized-entry decline is a cliff, not a cap ──
 
 /// Test-local: dense per-token KV bytes of a snapshot (k + v across layers).
-pub fn pcRowBytes(snap: *const trunk_mod.KVCacheSnapshot) u64 {
+pub fn pcRowBytes(snap: *const KVCacheSnapshot) u64 {
     var total: u64 = 0;
     for (snap.entries) |e| {
         if (!e.initialized) continue;
@@ -288,7 +286,7 @@ pub fn pcArrEqual(s: mlx.mlx_stream, a: mlx.mlx_array, b: mlx.mlx_array) !void {
 }
 
 /// A commit whose SSD flush never ran, so `spillIdleEntries` is the tier's only writer.
-pub fn commitUnflushed(hc: *HotPrefixCache, cache: *const KVCache, tokens: []const u32) !CommitStatus {
+pub fn commitUnflushed(hc: anytype, cache: *const KVCache, tokens: []const u32) !@typeInfo(@TypeOf(hc.commit(cache, tokens, false))).error_union.payload {
     const r = try hc.commit(cache, tokens, false);
     if (hc.pending_disk) |*p| p.deinit(hc.allocator);
     hc.pending_disk = null;
@@ -296,7 +294,7 @@ pub fn commitUnflushed(hc: *HotPrefixCache, cache: *const KVCache, tokens: []con
     return r;
 }
 
-pub fn testCheckoutCache(hc: *HotPrefixCache, s: mlx.mlx_stream, tokens: []const u32, reserve: usize) !void {
+pub fn testCheckoutCache(hc: anytype, s: mlx.mlx_stream, tokens: []const u32, reserve: usize) !void {
     var donor = try KVCache.init(testing.allocator, 1);
     defer donor.deinit();
     donor.reserve(reserve);
@@ -305,11 +303,11 @@ pub fn testCheckoutCache(hc: *HotPrefixCache, s: mlx.mlx_stream, tokens: []const
 }
 
 /// A resident entry a live slot holds: eviction can never take it.
-pub fn pcAppendCheckedOut(hc: *HotPrefixCache, tokens: []const u32, kv_bytes: u64, used: u64) !void {
+pub fn pcAppendCheckedOut(hc: anytype, tokens: []const u32, kv_bytes: u64, used: u64) !void {
     try hc.entries.append(testing.allocator, .{
         .tokens = try testing.allocator.dupe(u32, tokens),
         .has_tools = false,
-        .snapshot = .{ .entries = try testing.allocator.alloc(trunk_mod.KVCacheEntry, 0), .step = 0, .allocator = testing.allocator, .config = trunk_mod.KVQuantConfig.dense },
+        .snapshot = .{ .entries = try testing.allocator.alloc(kv_cache.KVCacheEntry, 0), .step = 0, .allocator = testing.allocator, .config = kv_quant.KVQuantConfig.dense },
         .last_used = used,
         .quant_config = kv_quant.KVQuantConfig.dense,
         .kv_bytes = kv_bytes,

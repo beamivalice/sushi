@@ -12,7 +12,6 @@ const arch_config = @import("arch/config.zig");
 const msl = @import("kernels/msl/mtp.zig");
 const std = @import("std");
 const mlx = @import("tensor.zig");
-const mrope = @import("mrope.zig");
 const model_mod = @import("model.zig");
 const transformer_mod = @import("trunk.zig");
 const moe_gqmv = @import("moe_gqmv.zig");
@@ -36,7 +35,8 @@ const Trunk = transformer_mod.Trunk;
 /// Users can cap rounds with `--mtp-max-depth`; the Generator's adaptive
 /// controller demotes/promotes within [1, configured].
 pub const DEFAULT_DEPTH: u32 = 3;
-pub const MAX_DEPTH: u32 = @import("mtp_depth_bounds.zig").default_max_depth;
+const mtp_types = @import("mtp_types.zig");
+pub const MAX_DEPTH: u32 = mtp_types.MAX_DEPTH;
 
 /// `--max-mtp-ctx`: MTP stays off past this many prompt tokens (inclusive; 0 = unlimited).
 /// A machine limit: `enable_mtp:true` in the body does not lift it. MTP only.
@@ -367,21 +367,7 @@ fn rerankMaskCoarse(s: mlx.mlx_stream, logits: *mlx.mlx_array, suppress_mask: ?m
 
 /// The exact re-scored shortlist behind every rerank draft: the coarse head's
 /// top-32 candidate ids plus their trunk-head logits. A greedy draft is the
-/// argmax over `exact`; a sampled draft is drawn from the filtered softmax over
-/// it, so q's support is exactly these ids.
-pub const Shortlist = struct {
-    /// `[32]` uint32 vocab ids.
-    cands: mlx.mlx_array,
-    /// `[.., 32]` trunk-head logits for those ids.
-    exact: mlx.mlx_array,
-    /// The head's vocab rows — the width a dense proposal row must have.
-    rows: c_int,
-
-    pub fn deinit(self: *Shortlist) void {
-        _ = mlx.mlx_array_free(self.cands);
-        _ = mlx.mlx_array_free(self.exact);
-    }
-};
+pub const Shortlist = mtp_types.Shortlist;
 
 /// Frees the coarse head and leaves null in its one owner, so every reader sees it gone.
 pub fn retireCoarse(coarse: *?RerankCoarse) void {
@@ -1098,35 +1084,9 @@ fn headQuantParams(config: *const model_mod.ModelConfig, w: mlx.mlx_array, sc: m
     return transformer_mod.computeQuantParams(config, w, sc, config.hidden_size);
 }
 
-pub const StepOut = struct {
-    /// `[1, 1, vocab]` LAST-row logits, or `.ctx == null` when the caller did
-    /// not ask for `.logits` (multi-row calls never project the history rows —
-    /// only the last row feeds the draft chain).
-    logits: mlx.mlx_array,
-    /// MTP post-norm hidden — the next depth's `hidden` input. `[1, 1, H]`
-    /// (last row) under `.logits`, the full `[1, L, H]` otherwise.
-    hidden_next: mlx.mlx_array,
-    /// The vector the TARGET's lm_head consumes, for `.mixed` steps. Null on
-    /// every arm where that is just `hidden_next`; non-null on
-    /// qwen4_exp, whose `hidden_next` is the PRE-mixer stream and whose
-    /// lm_head input is the mixer output. Owned by the caller when non-null.
-    rerank_x: mlx.mlx_array = .{ .ctx = null },
-};
-
-/// What a head step owes its caller. `want_logits: bool` could not tell the
-/// two zero-logits cases apart: a history append wants nothing past the
-/// stream, while a rerank draft still needs the vector the lm_head consumes.
-pub const StepWant = enum {
-    /// Last-row logits (and the last-row hidden).
-    logits,
-    /// No logits, but the lm_head's INPUT vector for the last row — the
-    /// rerank draft path.
-    mixed,
-    /// Nothing past the stream: committed-history appends.
-    none,
-};
-
-pub const MropeContext = mrope.PositionContext;
+pub const StepOut = mtp_types.StepOut;
+pub const StepWant = mtp_types.StepWant;
+pub const MropeContext = mtp_types.MropeContext;
 
 // ── Draft-rerank shortlist (port of the mlx.fast challenge draft-rerank
 // scheme, submission 942e5ab2 in mlx.fast-qwen-3.8-mtp-challenge) ──
@@ -1875,7 +1835,7 @@ test "mtp: on the engine's stream a coarse build or a shortlist refused at any c
     try mlx.requireGpu();
     const was = mlx.engine.enabled;
     mlx.engine.enabled = true;
-    defer @import("test_support.zig").restoreEngine(was);
+    defer @import("tensor_helpers_test.zig").restoreEngine(was);
     defer mlx.fault.disarm();
     const es = mlx.engine.stream();
     var fx = try RerankFixture.init(es, TOP32_MIN_ROWS + 96, 256, 8, 64, 0xFA17);
@@ -2247,7 +2207,7 @@ test "rerankCoarseRows: 2-bit batched readout matches per-row qmm" {
     for ([_]bool{true}) |on_engine| {
         const was = mlx.engine.enabled;
         mlx.engine.enabled = on_engine;
-        defer @import("test_support.zig").restoreEngine(was);
+        defer @import("tensor_helpers_test.zig").restoreEngine(was);
         const s = if (on_engine) mlx.engine.stream() else mlx.gpuStream();
         const scope = mlx.engine.enter(s);
         defer scope.end();
@@ -2410,7 +2370,7 @@ test "mtp: dense BF16 lm_head coarse rerank matches exact top-32 logits and argm
     for ([_]bool{true}) |on_engine| {
         const was = mlx.engine.enabled;
         mlx.engine.enabled = on_engine;
-        defer @import("test_support.zig").restoreEngine(was);
+        defer @import("tensor_helpers_test.zig").restoreEngine(was);
         const s = if (on_engine) mlx.engine.stream() else mlx.gpuStream();
 
         const shape = [_]c_int{ vocab, hidden };
@@ -2561,7 +2521,7 @@ test "mtp: 4D STQ trellis lm_head coarse rerank matches exact top-32 logits and 
 
         const was = mlx.engine.enabled;
         mlx.engine.enabled = tc.on_engine;
-        defer @import("test_support.zig").restoreEngine(was);
+        defer @import("tensor_helpers_test.zig").restoreEngine(was);
         const s = if (tc.on_engine) mlx.engine.stream() else mlx.gpuStream();
 
         const head = try bank.triple(s);
@@ -2811,4 +2771,81 @@ test "rerankCoarseRows accepts MAX_BATCH_ROWS input rows" {
     defer _ = mlx.mlx_array_free(x_wide);
     try mlx.check(mlx.mlx_zeros(&x_wide, &.{ N + 1, 1, K }, 3, .bfloat16, s));
     try expectError(error.MtpRerankBatchTooWide, rerankCoarseRows(s, x_wide, &rc));
+}
+
+test "row kernel declines scales and biases with another dtype" {
+    const s = mlx.gpuStream();
+    var fx = try RerankFixture.init(s, 512, 2560, 4, 64, 11);
+    defer fx.deinit();
+    var prng = std.Random.DefaultPrng.init(12);
+    const x = try @import("tensor_helpers_test.zig").attn256RandBf16(prng.random(), &.{ 2, 2560 }, s);
+    defer _ = mlx.mlx_array_free(x);
+    var sc32 = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(sc32);
+    var bi32 = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(bi32);
+    try mlx.check(mlx.mlx_astype(&sc32, fx.xfm.head.s, .float32, s));
+    try mlx.check(mlx.mlx_astype(&bi32, fx.xfm.head.b, .float32, s));
+    for ([_][2]mlx.mlx_array{ .{ sc32, fx.xfm.head.b }, .{ fx.xfm.head.s, bi32 } }) |pair| {
+        const got = try moe_gqmv.msvQmvRows(s, x, fx.xfm.head.w, pair[0], pair[1], 4, 64);
+        defer if (got) |y| {
+            _ = mlx.mlx_array_free(y);
+        };
+        try testing.expect(got == null);
+    }
+}
+
+test "row kernel cache reuses alternating full-shape configurations" {
+    try mlx.requireGpu();
+    const s = mlx.gpuStream();
+    var fx = try RerankFixture.init(s, 512, 2560, 8, 64, 11);
+    defer fx.deinit();
+    var prng = std.Random.DefaultPrng.init(12);
+    const before = moe_gqmv.sushi_qmv_rows_cfgs.builds;
+    for ([_]c_int{ 3, 5, 3 }) |rows| {
+        const x = try @import("tensor_helpers_test.zig").attn256RandBf16(prng.random(), &.{ rows, 2560 }, s);
+        defer _ = mlx.mlx_array_free(x);
+        const y = (try moe_gqmv.msvQmvRows(s, x, fx.xfm.head.w, fx.xfm.head.s, fx.xfm.head.b, 8, 64)) orelse return error.HeadRowsDeclined;
+        defer _ = mlx.mlx_array_free(y);
+        try mlx.check(mlx.mlx_array_eval(y));
+    }
+    try testing.expectEqual(@as(usize, 2), moe_gqmv.sushi_qmv_rows_cfgs.builds - before);
+}
+
+test "MTP coarse pairs preserve row-kernel logits (MTP_LMHEAD_TEST_FILE)" {
+    const path = std.c.getenv("MTP_LMHEAD_TEST_FILE") orelse return error.SkipZigTest;
+    const verify_moe = @import("verify_moe.zig");
+    if (mlx.noGpuBackend() or !verify_moe.verifySharedHardware()) return error.SkipZigTest;
+    const s = mlx.gpuStream();
+    const model_weights = @import("model_weights.zig");
+    const test_support = @import("tensor_helpers_test.zig");
+    var weights = try model_weights.loadWeightsSingleFile(testing.allocator, std.mem.span(path));
+    defer weights.deinit();
+    const w = weights.get("language_model.lm_head.weight") orelse return error.MissingLmHead;
+    const sc = weights.get("language_model.lm_head.scales") orelse return error.MissingLmHead;
+    const bi = weights.get("language_model.lm_head.biases") orelse return error.MissingLmHead;
+    var coarse = try requantizeRows(s, w, sc, bi, 64, 8, "affine", 64, 3, 32768);
+    defer coarse.deinit();
+    var prng = std.Random.DefaultPrng.init(0xC0A45E);
+    for ([_]c_int{ 2, 3, 4, 8 }) |rows| {
+        const x = try test_support.attn256RandBf16(prng.random(), &.{ rows, 1, 2560 }, s);
+        defer _ = mlx.mlx_array_free(x);
+        const reference = (try moe_gqmv.msvQmvRows(s, x, coarse.w, coarse.s, coarse.b, 3, 64)) orelse return error.HeadRowsDeclined;
+        defer _ = mlx.mlx_array_free(reference);
+        const actual = (try verify_moe.mtpCoarsePairs(s, x, coarse.w, coarse.s, coarse.b, 3, 64)) orelse return error.CoarsePairsDeclined;
+        defer _ = mlx.mlx_array_free(actual);
+        try testing.expect(try test_support.qsaArraysAllEqual(reference, actual, s));
+        if (rows == 4) {
+            try testing.expect((try verify_moe.mtpCoarsePairs(s, x, coarse.w, coarse.s, .{}, 3, 64)) == null);
+            try testing.expect((try verify_moe.mtpCoarsePairs(s, x, coarse.w, coarse.s, coarse.b, 2, 64)) == null);
+            var wide = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(wide);
+            try mlx.check(mlx.mlx_reshape(&wide, x, &.{ 2, 2, 2560 }, 3, s));
+            try testing.expect((try verify_moe.mtpCoarsePairs(s, wide, coarse.w, coarse.s, coarse.b, 3, 64)) == null);
+            var x32 = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(x32);
+            try mlx.check(mlx.mlx_astype(&x32, x, .float32, s));
+            try testing.expect((try verify_moe.mtpCoarsePairs(s, x32, coarse.w, coarse.s, coarse.b, 3, 64)) == null);
+        }
+    }
 }

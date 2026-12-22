@@ -15,16 +15,10 @@ const model_mod = @import("model.zig");
 const model_registry_mod = @import("model_registry.zig");
 const tokenizer_mod = @import("text/tokenizer.zig");
 const chat_mod = @import("chat.zig");
-const trunk = @import("trunk.zig");
-const prefix_cache_ops = @import("prefix_cache_ops.zig");
+const prefix_cache_ops = @import("prefix_cache_ops_types.zig");
 const offline_opts = @import("offline_opts.zig");
-const billing_policy = @import("billing/policy.zig");
-const billing_ledger = @import("billing/ledger.zig");
-const billing_ledger_plan = @import("billing/ledger_plan.zig");
-const vision_queue = @import("media_types.zig");
-const request_media = @import("media_types.zig");
-const billing_types = @import("billing/types.zig");
-const adaptive_serving = @import("adaptive_serving.zig");
+const billing_call = @import("billing/engine_call.zig");
+const adaptive_serving_types = @import("adaptive_serving_types.zig");
 const cache_transfer = @import("cache_transfer.zig");
 
 const Scheduler = state.Scheduler;
@@ -77,23 +71,23 @@ pub const Sigs = struct {
     pub const prefix_ops_deleteNamespaces = fn (std.mem.Allocator, std.Io, []const u8, []const u64, ?u64) prefix_cache_ops.Deleted;
     pub const prefix_ops_deleteUnusedKvp = fn (std.mem.Allocator, std.Io, []const u8, []const u64) prefix_cache_ops.Deleted;
 
-    pub const billing_pinAutoContext = fn (*ModelConfig) u32;
-    pub const billing_prefillAdmissionBill = fn (*const ModelConfig, ?*LoadedModel, usize, u32, ?trunk.KVQuantConfig, bool, ?[]const u32, billing_policy.WarmPrefix) billing_types.AdmissionBill;
-    pub const billing_requestContextRefusal = fn (*const ModelConfig, usize, u32, trunk.KVQuantConfig, billing_types.AdmissionBill, billing_policy.WarmPrefix) ?model_registry_mod.MemoryContextRefusal;
-    pub const billing_memoryContextRefusalMessage = fn (std.mem.Allocator, model_registry_mod.MemoryContextRefusal) anyerror![]u8;
-    pub const billing_memoryRefusalMessage = fn (std.mem.Allocator, usize, u32, u32, billing_types.AdmissionBill, bool) anyerror![]u8;
-    pub const billing_logAdmissionDecision = fn (billing_types.AdmissionBill) void;
+    pub const billing_pinAutoContext = billing_call.Sigs.billing_pinAutoContext;
+    pub const billing_prefillAdmissionBill = billing_call.Sigs.billing_prefillAdmissionBill;
+    pub const billing_requestContextRefusal = billing_call.Sigs.billing_requestContextRefusal;
+    pub const billing_memoryContextRefusalMessage = billing_call.Sigs.billing_memoryContextRefusalMessage;
+    pub const billing_memoryRefusalMessage = billing_call.Sigs.billing_memoryRefusalMessage;
+    pub const billing_logAdmissionDecision = billing_call.Sigs.billing_logAdmissionDecision;
 
-    pub const static_bill_kvRefusal = fn ([]u8, *const ModelConfig, trunk.KVQuantConfig) anyerror!?[]const u8;
-    pub const static_bill_check = fn (*const ModelConfig, usize, u32, ?*const vision_queue.DeferredMedia) billing_types.StaticCheck;
-    pub const static_bill_offLedgerMediaFault = fn (*const ModelConfig, *const vision_queue.DeferredMedia) ?request_media.MediaFault;
-    pub const static_bill_sealContext = fn (*const ModelConfig, u64, billing_ledger.RequestTerms) billing_types.SealContext;
-    pub const static_bill_sealFloorBytes = fn (*const ModelConfig, u64, u64, billing_ledger.RequestTerms, u32) u64;
-    pub const static_bill_syncParked = fn (*LoadedModel) void;
-    pub const static_bill_propsJson = fn (std.mem.Allocator, *const ModelConfig) anyerror!?[]u8;
+    pub const static_bill_kvRefusal = billing_call.Sigs.static_bill_kvRefusal;
+    pub const static_bill_check = billing_call.Sigs.static_bill_check;
+    pub const static_bill_offLedgerMediaFault = billing_call.Sigs.static_bill_offLedgerMediaFault;
+    pub const static_bill_sealContext = billing_call.Sigs.static_bill_sealContext;
+    pub const static_bill_sealFloorBytes = billing_call.Sigs.static_bill_sealFloorBytes;
+    pub const static_bill_syncParked = billing_call.Sigs.static_bill_syncParked;
+    pub const static_bill_propsJson = billing_call.Sigs.static_bill_propsJson;
 
-    pub const adaptive_initServices = fn (*adaptive_serving.Runtime, *Scheduler) void;
-    pub const adaptive_service = fn (*adaptive_serving.Runtime) cache_transfer.Service;
+    pub const adaptive_initServices = fn (*adaptive_serving_types.RuntimeOpaque, *Scheduler) void;
+    pub const adaptive_service = fn (*adaptive_serving_types.RuntimeOpaque) cache_transfer.Service;
 };
 
 inline fn call(comptime name: []const u8, args: std.meta.ArgsTuple(@field(Sigs, name))) @typeInfo(@field(Sigs, name)).@"fn".return_type.? {
@@ -205,54 +199,24 @@ pub fn prefixOpsDeleteUnusedKvp(allocator: std.mem.Allocator, io: std.Io, base_a
     return call("prefix_ops_deleteUnusedKvp", .{ allocator, io, base_abs, keep });
 }
 
-pub fn billingPinAutoContext(config: *ModelConfig) u32 {
-    return call("billing_pinAutoContext", .{config});
-}
-pub fn billingPrefillAdmissionBill(config: *const ModelConfig, model: ?*LoadedModel, prompt_len: usize, max_tokens: u32, kv_override: ?trunk.KVQuantConfig, unchunked_prefill: bool, prompt_tokens: ?[]const u32, warm: billing_policy.WarmPrefix) billing_types.AdmissionBill {
-    return call("billing_prefillAdmissionBill", .{ config, model, prompt_len, max_tokens, kv_override, unchunked_prefill, prompt_tokens, warm });
-}
-pub fn billingRequestContextRefusal(config: *const ModelConfig, prompt_len: usize, max_tokens: u32, kv: trunk.KVQuantConfig, bill: billing_types.AdmissionBill, warm: billing_policy.WarmPrefix) ?model_registry_mod.MemoryContextRefusal {
-    return call("billing_requestContextRefusal", .{ config, prompt_len, max_tokens, kv, bill, warm });
-}
-pub fn billingMemoryContextRefusalMessage(allocator: std.mem.Allocator, refusal: model_registry_mod.MemoryContextRefusal) anyerror![]u8 {
-    return call("billing_memoryContextRefusalMessage", .{ allocator, refusal });
-}
-pub fn billingMemoryRefusalMessage(allocator: std.mem.Allocator, prompt_len: usize, max_tokens: u32, fitting_max_tokens: u32, bill: billing_types.AdmissionBill, carries_cache: bool) anyerror![]u8 {
-    return call("billing_memoryRefusalMessage", .{ allocator, prompt_len, max_tokens, fitting_max_tokens, bill, carries_cache });
-}
-pub fn billingLogAdmissionDecision(bill: billing_types.AdmissionBill) void {
-    return call("billing_logAdmissionDecision", .{bill});
-}
+pub const billingPinAutoContext = billing_call.billingPinAutoContext;
+pub const billingPrefillAdmissionBill = billing_call.billingPrefillAdmissionBill;
+pub const billingRequestContextRefusal = billing_call.billingRequestContextRefusal;
+pub const billingMemoryContextRefusalMessage = billing_call.billingMemoryContextRefusalMessage;
+pub const billingMemoryRefusalMessage = billing_call.billingMemoryRefusalMessage;
+pub const billingLogAdmissionDecision = billing_call.billingLogAdmissionDecision;
 
-pub fn staticBillKvRefusal(buf: []u8, config: *const ModelConfig, kv: trunk.KVQuantConfig) anyerror!?[]const u8 {
-    return call("static_bill_kvRefusal", .{ buf, config, kv });
-}
-pub fn staticBillCheck(config: *const ModelConfig, prompt_len: usize, max_tokens: u32, media: ?*const vision_queue.DeferredMedia) billing_types.StaticCheck {
-    return call("static_bill_check", .{ config, prompt_len, max_tokens, media });
-}
-pub fn staticBillOffLedgerMediaFault(config: *const ModelConfig, media: *const vision_queue.DeferredMedia) ?request_media.MediaFault {
-    return call("static_bill_offLedgerMediaFault", .{ config, media });
-}
-pub fn staticBillSealContext(config: *const ModelConfig, room: u64, terms: billing_ledger.RequestTerms) billing_types.SealContext {
-    return call("static_bill_sealContext", .{ config, room, terms });
-}
-pub fn staticBillSealFloorBytes(config: *const ModelConfig, budget: u64, model_bill_bytes: u64, terms: billing_ledger.RequestTerms, context: u32) u64 {
-    return call("static_bill_sealFloorBytes", .{ config, budget, model_bill_bytes, terms, context });
-}
-pub fn staticBillSyncParked(entry: *LoadedModel) void {
-    return call("static_bill_syncParked", .{entry});
-}
-pub fn staticBillPropsJson(allocator: std.mem.Allocator, config: *const ModelConfig) anyerror!?[]u8 {
-    return call("static_bill_propsJson", .{ allocator, config });
-}
+pub const staticBillKvRefusal = billing_call.staticBillKvRefusal;
+pub const staticBillCheck = billing_call.staticBillCheck;
+pub const staticBillOffLedgerMediaFault = billing_call.staticBillOffLedgerMediaFault;
+pub const staticBillSealContext = billing_call.staticBillSealContext;
+pub const staticBillSealFloorBytes = billing_call.staticBillSealFloorBytes;
+pub const staticBillSyncParked = billing_call.staticBillSyncParked;
+pub const staticBillPropsJson = billing_call.staticBillPropsJson;
 
-pub fn adaptiveInitServices(rt: *adaptive_serving.Runtime, sch: *Scheduler) void {
+pub fn adaptiveInitServices(rt: *adaptive_serving_types.RuntimeOpaque, sch: *Scheduler) void {
     return call("adaptive_initServices", .{ rt, sch });
 }
-pub fn adaptiveService(rt: *adaptive_serving.Runtime) cache_transfer.Service {
+pub fn adaptiveService(rt: *adaptive_serving_types.RuntimeOpaque) cache_transfer.Service {
     return call("adaptive_service", .{rt});
-}
-
-comptime {
-    _ = billing_ledger_plan;
 }

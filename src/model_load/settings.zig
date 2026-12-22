@@ -26,6 +26,7 @@ const streaming_budget_mod = @import("../billing/budget.zig");
 const services_mod = @import("../arch/sched_types.zig");
 const load_clock = @import("../load_clock.zig");
 const loop_spec = @import("../loop_spec.zig");
+const loop_catalog = @import("../loop_catalog.zig");
 const log = @import("../log.zig");
 const expectError = @import("../test_expect.zig").expectError;
 
@@ -283,7 +284,7 @@ pub fn launchRefusalFor(buf: []u8, config: *const ModelConfig, kv_quant: ?KVQuan
 pub fn stampLoopAvailability(io: std.Io, config: *ModelConfig, model_dir: []const u8) void {
     const supported = arch_flags.supportsLoop(config);
     config.loop.baked_available = if (supported)
-        loop_spec.hasBakedAdapter(io, model_dir)
+        loop_catalog.hasBakedAdapter(io, model_dir)
     else
         false;
     if (!config.loop.active) {

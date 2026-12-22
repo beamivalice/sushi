@@ -680,18 +680,6 @@ test "kv_quant: packedWords/unpackedDim and KVCache.rowBytes avoid c_int overflo
     try testing.expectEqual(@as(c_int, 268_435_456), unpackedDim(67_108_864, 8));
     try testing.expectEqual(@as(c_int, 268_435_456), unpackedDim(33_554_432, 4));
     try testing.expectEqual(@as(c_int, 536_870_912), unpackedDim(100_663_296, 6));
-
-    // B * heads * last = 65536 * 512 * 64 = 2^31 overflows c_int unless widened to u64 before multiply.
-    const kv_cache = @import("kv_cache.zig");
-    try testing.expectEqual(@as(u64, 65536) * 512 * 64 * 2, kv_cache.KVCache.rowBytes(65536, 512, 64, .bfloat16));
-
-    // Cold preallocation validates D % group_size == 0 before any @divExact or GPU allocation.
-    var cache = try kv_cache.KVCache.initWithConfig(testing.allocator, 1, KVQuantConfig.affine(8));
-    defer cache.deinit();
-    cache.bound(16);
-    const dummy_stream: mlx.mlx_stream = .{ .ctx = null };
-    try expectError(error.TensorShape, cache.preallocateGlobalLayer(0, 1, 2, 65, 64, .bfloat16, dummy_stream));
-    try expectError(error.TensorShape, cache.preallocateGlobalLayer(0, 1, 2, 64, 96, .bfloat16, dummy_stream));
 }
 
 test "appendAffineInPlace: constant 2^110, opposite +-2^127, and NaN groups stay finite (proof/sdpa-kvq/KvAffine.lean: scale_nonzero, code_range)" {
@@ -758,19 +746,6 @@ test "appendAffineInPlace: constant 2^110, opposite +-2^127, and NaN groups stay
     for (0..64) |i| {
         try testing.expectEqual(big_const, out[i]);
     }
-}
-
-test "splithunt: KVCache.preallocateGlobalLayer rejects unsupported group_size that truncates packedWords to 0" {
-    try mlx.requireGpu();
-    const kv_cache = @import("kv_cache.zig");
-    var cache = try kv_cache.KVCache.initWithConfig(testing.allocator, 1, .{
-        .scheme = .affine,
-        .bits = 4,
-        .group_size = 4, // unsupported group_size: k_dim=4 % 4 == 0, bits==4 skips %32 check -> packedWords(4, 4) == 0!
-    });
-    defer cache.deinit();
-    cache.bound(16);
-    try expectError(error.TensorShape, cache.preallocateGlobalLayer(0, 1, 2, 4, 4, .bfloat16, mlx.gpuStream()));
 }
 
 test "splithunt2: quantizeAffine on engine stream (affine_fc.h) keeps constant 2^110 and +-2^127 groups finite (parity with appendAffineInPlace / KvAffine.lean)" {

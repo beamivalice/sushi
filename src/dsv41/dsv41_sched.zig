@@ -71,7 +71,7 @@ pub fn sampleJoinedRows(
 ) !bool {
     const m = dsv41_state.modelOf(xfm) orelse return false;
     const p = m.plans orelse return false;
-    return @import("../arch/handle.zig").sampleJoinedRows(xfm, &p.sample, 0, gens, rows, params, out);
+    return @import("../arch/sample_rows.zig").sampleJoinedRows(xfm, &p.sample, 0, gens, rows, params, out);
 }
 
 /// Compile-time capacity of concurrent request slots (decoupled from the grouped DSpark verify

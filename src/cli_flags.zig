@@ -1480,7 +1480,7 @@ test "launch flags: in-process parser accepts --ssd-prefetch, key-file flags, an
             .ok => {},
             else => return error.TestUnexpectedResult,
         }
-        try std.testing.expectEqual(@as(?model_mod.SsdPrefetchMode, .{ .pct = c.want }), model_mod.shared().ssd_prefetch);
+        try std.testing.expectEqual(@as(?@import("model_settings.zig").SsdPrefetchMode, .{ .pct = c.want }), model_mod.shared().ssd_prefetch);
     }
 
     // Repeated flags: the last one wins, and `auto` survives as the adaptive mode.
@@ -1488,12 +1488,12 @@ test "launch flags: in-process parser accepts --ssd-prefetch, key-file flags, an
         .ok => {},
         else => return error.TestUnexpectedResult,
     }
-    try std.testing.expectEqual(@as(?model_mod.SsdPrefetchMode, .{ .pct = 0 }), model_mod.shared().ssd_prefetch);
+    try std.testing.expectEqual(@as(?@import("model_settings.zig").SsdPrefetchMode, .{ .pct = 0 }), model_mod.shared().ssd_prefetch);
     switch (tryParseLaunchArgs(a, io, &.{ "sushi", "--ssd-prefetch", "40", "--ssd-prefetch", "auto" }, 1)) {
         .ok => {},
         else => return error.TestUnexpectedResult,
     }
-    try std.testing.expectEqual(@as(?model_mod.SsdPrefetchMode, .auto), model_mod.shared().ssd_prefetch);
+    try std.testing.expectEqual(@as(?@import("model_settings.zig").SsdPrefetchMode, .auto), model_mod.shared().ssd_prefetch);
 
     switch (tryParseLaunchArgs(a, io, &.{
         "sushi",

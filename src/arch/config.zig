@@ -1,13 +1,14 @@
 //! The config side of the arch seam: the arch a parsed config carries, each arch's parse, and what a config states
 //! about its arch without loading it. Dispatches via `arch/vtable.zig` and `arch/meta.zig` (zero `registry.zig`).
 const std = @import("std");
-const expert_quant = @import("../expert_quant.zig");
+const expert_geometry = @import("../expert_geometry.zig");
 const model = @import("../model.zig");
 const model_settings = @import("../model_settings.zig");
-const model_weights = @import("../model_weights.zig");
+const model_weights_types = @import("../model_weights_types.zig");
 const meta = @import("meta.zig");
 const handles = @import("handles.zig");
 const config_types = @import("config_types.zig");
+const chat_vtable = @import("chat_vtable.zig");
 const vtable = @import("vtable.zig");
 const traits = @import("traits.zig");
 
@@ -280,7 +281,7 @@ pub fn drafterOn(config: *const model.ModelConfig) bool {
     return false;
 }
 
-pub fn streamedResidentSplit(io: std.Io, allocator: std.mem.Allocator, model_dir: []const u8, config: *const model.ModelConfig) !?model_weights.ResidentSplit {
+pub fn streamedResidentSplit(io: std.Io, allocator: std.mem.Allocator, model_dir: []const u8, config: *const model.ModelConfig) !?model_weights_types.ResidentSplit {
     const tag = tagOf(config) orelse return null;
     if (vtable.get(tag).config.streamed_resident_split) |f| return try f(io, allocator, model_dir, config).unwrap();
     return null;
@@ -300,8 +301,8 @@ pub fn packLayout(config: *const model.ModelConfig) PackLayout {
 /// The committed config of the arch registered as `name` (`fixtures.config` in its chat face); null when omitted.
 pub fn fixtureConfig(comptime name: []const u8) ?[]const u8 {
     if (comptime !@hasField(Tag, name)) return null;
-    const vt = vtable.getOpt(@field(Tag, name)) orelse return null;
-    return vt.chat.fixture_config;
+    const cvt = chat_vtable.getOpt(@field(Tag, name)) orelse return null;
+    return cvt.fixture_config;
 }
 
 pub const unbuilt_config = "{\"model_type\":\"unbuilt\",\"hidden_size\":64,\"vocab_size\":32}";
@@ -346,7 +347,7 @@ pub fn residentExtra(config: *const model.ModelConfig) u64 {
     return 0;
 }
 
-pub fn streamedMtpHead(config: *const model.ModelConfig, layout: expert_quant.Layout) bool {
+pub fn streamedMtpHead(config: *const model.ModelConfig, layout: expert_geometry.Layout) bool {
     const tag = tagOf(config) orelse return false;
     if (vtable.get(tag).config.streamed_mtp_supported) |f| return f(layout);
     return false;
@@ -362,20 +363,32 @@ pub fn cacheBiasScale(config: *const model.ModelConfig) ?model_settings.CacheBia
     return vtable.get(tag).config.cache_bias_scale;
 }
 
+/// Returns the typed `BillingTraits` contract for `config`'s architecture, or an all-null default when unclaimed.
+pub fn billingFor(config: *const model.ModelConfig) traits.BillingTraits {
+    const tag = tagOf(config) orelse return .{};
+    return vtable.get(tag).billing;
+}
+
+/// Returns the typed `KernelTraits` contract for `config`'s architecture, or an all-null default when unclaimed.
+pub fn kernelsFor(config: *const model.ModelConfig) traits.KernelTraits {
+    const tag = tagOf(config) orelse return .{};
+    return vtable.get(tag).kernels;
+}
+
 // ============================================================================
 // Kernel-sizing & diagnostic hooks (typed via KernelTraits)
 // ============================================================================
 
 pub fn batchedGatherOn(config: *const model.ModelConfig, seq_len: c_int) bool {
-    return if (traits.kernelsFor(config).batched_gather_on) |f| f(seq_len) else false;
+    return if (kernelsFor(config).batched_gather_on) |f| f(seq_len) else false;
 }
 
 pub fn batchedGatherFloor(config: *const model.ModelConfig, seq_len: c_int, quantized: bool) c_int {
-    return if (traits.kernelsFor(config).batched_gather_floor) |f| f(seq_len, quantized) else 0;
+    return if (kernelsFor(config).batched_gather_floor) |f| f(seq_len, quantized) else 0;
 }
 
 pub fn scoreFusedFor(config: *const model.ModelConfig, batch: c_int, n_idx: c_int, idx_hd: c_int) bool {
-    return if (traits.kernelsFor(config).score_fused_for) |f| f(batch, n_idx, idx_hd) else false;
+    return if (kernelsFor(config).score_fused_for) |f| f(batch, n_idx, idx_hd) else false;
 }
 
 pub fn moeStandin() MoeStandin {
@@ -401,6 +414,14 @@ pub fn diagArmed() bool {
 pub fn warmEnvCaches() void {
     for (vtable.all()) |vt| {
         if (vt.kernels.warm_env_caches) |f| f();
+    }
+}
+
+test "traits: every enabled architecture exposes MLX-free BillingTraits and KernelTraits" {
+    for (vtable.all()) |vt| {
+        const bt: traits.BillingTraits = vt.billing;
+        const kt: traits.KernelTraits = vt.kernels;
+        _ = .{ bt, kt };
     }
 }
 

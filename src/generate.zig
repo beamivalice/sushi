@@ -1,4 +1,6 @@
 const std = @import("std");
+const generate_types = @import("generate_types.zig");
+pub const GeneratorOpaque = generate_types.GeneratorOpaque;
 const shared_cell = @import("shared_cell.zig");
 const test_note = @import("test_note.zig");
 const mlx = @import("tensor.zig");
@@ -161,6 +163,19 @@ pub fn reserveRequestCapacity(cache: *KVCache, config: *const model_mod.ModelCon
 /// built as a single lazy computation graph, async_eval'd together. The GPU
 /// never idles between token generation steps.
 pub const Generator = struct {
+    pub inline fn toOpaque(self: *Generator) *GeneratorOpaque {
+        return @ptrCast(self);
+    }
+    pub inline fn toOpaqueConst(self: *const Generator) *const GeneratorOpaque {
+        return @ptrCast(self);
+    }
+    pub inline fn fromOpaque(p: *GeneratorOpaque) *Generator {
+        return @ptrCast(@alignCast(p));
+    }
+    pub inline fn fromOpaqueConst(p: *const GeneratorOpaque) *const Generator {
+        return @ptrCast(@alignCast(p));
+    }
+
     xfm: *Trunk,
     /// Forward-pass context. Stores per-request KVCache pointer, moe_seq_offset
     /// pointer, ssm_entries slice, vision_embeddings handle, and capture_hidden
@@ -1595,15 +1610,7 @@ pub const Generator = struct {
     }
 
     /// Result of one speculative step: the tokens to emit and how many drafts landed.
-    pub const DrafterStepResult = struct {
-        /// Tokens to emit this step. On a full accept this is
-        /// `[t1, ...all_drafts]` (length `block_size`); on partial accept j
-        /// it is `[t1, draft[0..j]]` (length `1+j`). The corrected fallback
-        /// becomes `next_token_id` for the next call.
-        tokens: []const u32,
-        /// Number of *drafted* tokens accepted (excludes always-accepted t1).
-        accepted_tokens: u32,
-    };
+    pub const DrafterStepResult = generate_types.DrafterStepResult;
 
     /// Decision for a pending grammar-constrained token before committing it.
     pub const DrafterPending = union(enum) { commit, stop, forced: u32 };

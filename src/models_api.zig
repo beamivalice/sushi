@@ -28,6 +28,7 @@ const bills_refusal = @import("billing/refusal.zig");
 const streaming_budget = @import("billing/budget.zig");
 const model_settings = @import("model_settings.zig");
 const loop_spec = @import("loop_spec.zig");
+const loop_catalog = @import("loop_catalog.zig");
 const host_call = @import("host_call.zig");
 const metrics = @import("status.zig");
 const arch_config = @import("arch/config.zig");
@@ -581,7 +582,7 @@ fn renderModelSnapshot(
             defer allocator.free(pack_update_part);
             var ready_loop = s.loop_props;
             if (ready_loop.supported) {
-                if (!ready_loop.baked_available) ready_loop.baked_available = loop_spec.hasBakedAdapter(io, s.path);
+                if (!ready_loop.baked_available) ready_loop.baked_available = loop_catalog.hasBakedAdapter(io, s.path);
                 host_call.loopDownloadPopulateLoopProps(
                     allocator,
                     io,
@@ -1501,7 +1502,7 @@ pub fn stubLoopPropsFor(io: std.Io, arch: []const u8, sm: *const model_discovery
     return .{
         .supported = supported,
         .exit_supported = arch_flags.supportsLoopExit(&probe),
-        .baked_available = if (supported) loop_spec.hasBakedAdapter(io, model_dir) else false,
+        .baked_available = if (supported) loop_catalog.hasBakedAdapter(io, model_dir) else false,
         .default_depth = arch_flags.defaultLoopDepth(&probe),
         .default_cd_omega = arch_flags.defaultLoopCdOmega(&probe),
     };
@@ -1769,7 +1770,7 @@ pub fn handleProps(allocator: std.mem.Allocator, stream: *Conn, lm: *LoadedModel
     defer allocator.free(volume_json);
     var settings = propsSettingsFor(lm);
     if (settings.loop.supported) {
-        if (!settings.loop.baked_available) settings.loop.baked_available = loop_spec.hasBakedAdapter(stream.io, lm.path);
+        if (!settings.loop.baked_available) settings.loop.baked_available = loop_catalog.hasBakedAdapter(stream.io, lm.path);
         host_call.loopDownloadPopulateLoopProps(
             allocator,
             stream.io,

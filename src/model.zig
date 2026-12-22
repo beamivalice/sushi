@@ -2,7 +2,7 @@ const std = @import("std");
 const shared_cell = @import("shared_cell.zig");
 const mlx = @import("tensor.zig");
 const log = @import("log.zig");
-const expert_quant = @import("expert_quant.zig");
+const expert_quant = @import("expert_geometry.zig");
 const pack_revision_mod = @import("pack_stamp.zig");
 const trellis_spec = @import("sushi_trellis_spec");
 const expert_trellis = trellis_spec;
@@ -51,7 +51,7 @@ pub fn parseSsdPrefetch(value: []const u8) ?u8 {
     return if (pct <= 100) pct else null;
 }
 
-pub const SsdPrefetchMode = union(enum) { pct: u8, auto };
+const SsdPrefetchMode = model_settings_mod.SsdPrefetchMode;
 
 /// `--ssd-prefetch` value: an integer 0..100, or `auto` for the adaptive credit.
 pub fn parseSsdPrefetchMode(value: []const u8) ?SsdPrefetchMode {
@@ -1012,7 +1012,7 @@ pub const ModelConfig = struct {
         const hd = @as(u64, self.indexer_head_dim);
         // Native GLM retains only the incomplete pool's key/gate pairs.
         if (self.fact("latent_kv")) return n * (@as(u64, self.indexer_compress_ratio) -| 1) * hd * 2 * 2;
-        const rows = @as(u64, @intCast(@import("trunk.zig").QSA_RING_ROWS));
+        const rows = @as(u64, @intCast(@import("arch/prefix_aux_types.zig").QSA_RING_ROWS));
         return n * rows * hd * 2 * @as(u64, if (self.fact("latent_kv")) 2 else 1);
     }
 
@@ -1234,7 +1234,8 @@ pub const ModelConfig = struct {
     /// its precision: both the dense HF layout and an MLX pack's per-projection
     /// banks stream. The disk-side half of the answer is the discovery layout probe.
     pub fn supportsExpertStreaming(self: *const ModelConfig) bool {
-        return !arch_config.expertStream(self).resident_only and expert_quant.isExpertStreamingArch(self.model_type) and
+        const is_streaming_arch = (arch_config.servedFactsOfType(self.model_type) orelse arch_config.Facts{}).expert_source != .none;
+        return !arch_config.expertStream(self).resident_only and is_streaming_arch and
             self.expertLayerCount() > 0 and self.num_experts > 0 and
             self.num_experts_per_tok > 0 and self.hidden_size > 0 and self.moe_intermediate_size > 0;
     }
@@ -1312,12 +1313,12 @@ pub const ModelConfig = struct {
             const r2 = if (std.c.getenv("MLX_JACCL_RING")) |p| std.mem.eql(u8, std.mem.sliceTo(p, 0), "1") else false;
             break :blk @intFromBool(r1 or r2);
         };
-        const bills_machine = @import("billing/machine.zig");
+        const wired_pin = @import("wired_pin.zig");
         const server_state = @import("runtime_state.zig");
         const wired_limit_mb: u64 = if (ov) |o|
-            (o.wired_limit_mb orelse (bills_machine.wiredLimitMbOverride().* orelse bills_machine.wireLimitsNow().iogpu_mb))
+            (o.wired_limit_mb orelse (wired_pin.wiredLimitMbOverride().* orelse wired_pin.wireLimitsNow().iogpu_mb))
         else
-            (bills_machine.wiredLimitMbOverride().* orelse bills_machine.wireLimitsNow().iogpu_mb);
+            (wired_pin.wiredLimitMbOverride().* orelse wired_pin.wireLimitsNow().iogpu_mb);
         const wired_limit_bytes: u64 = wired_limit_mb *| (1024 * 1024);
         const wired_margin_bytes: u64 = if (ov) |o|
             (if (o.wired_margin_gib) |gib| gib *| (1024 * 1024 * 1024) else server_state.staticWiredMarginBytes())

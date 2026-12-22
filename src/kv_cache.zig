@@ -1,15 +1,16 @@
 const mlx_util = @import("tensor_util.zig");
 const shared_cell = @import("shared_cell.zig");
-const trunk = @import("trunk.zig");
+const ssm_cache = @import("ssm_cache.zig");
 const std = @import("std");
 const mlx = @import("tensor.zig");
 const kv_quant = @import("kv_quant.zig");
 const mlx_pages = @import("tensor_pages.zig");
 const KVQuantConfig = kv_quant.KVQuantConfig;
-const model_mod = @import("model.zig");
+const prefix_policy = @import("prefix_policy.zig");
 const log = @import("log.zig");
-const ModelConfig = model_mod.ModelConfig;
-const kvEntriesBytes = trunk.kvEntriesBytes;
+const SWA_RING_SLACK: u64 = 512;
+const SWA_RING_CHECKPOINT_BACKOFF: u64 = prefix_policy.SWA_RING_CHECKPOINT_BACKOFF;
+const kvEntriesBytes = ssm_cache.kvEntriesBytes;
 const materializedOwnedCopy = mlx_util.materializedOwnedCopy;
 const sliceAttentionSeq = mlx_util.sliceAttentionSeq;
 
@@ -262,7 +263,7 @@ pub var verify_fail_after_flush: ?usize = null;
 pub var deferred_ple_group_syncs: u64 = 0;
 /// Slots one batched forward carries (twin of `sched_policy.MAX_BATCH_GROUP`).
 pub const MAX_BATCH_ROWS = 64;
-pub fn slidingViewFor(cfg: *const ModelConfig, total_kv: c_int, seq_len: c_int) SlidingView {
+pub fn slidingViewFor(cfg: anytype, total_kv: c_int, seq_len: c_int) SlidingView {
     const span: u32 = if (cfg.has_sliding_window)
         slidingTailSpan(cfg.sliding_window, @intCast(seq_len), SLIDING_TRIM_UNBOUNDED)
     else
@@ -338,14 +339,14 @@ pub const KVCache = struct {
 
     /// Rows a ringed entry may hold before it compacts.
     pub fn ringCap(window: u32) usize {
-        return @as(usize, window) + ModelConfig.SWA_RING_SLACK;
+        return @as(usize, window) + SWA_RING_SLACK;
     }
 
     /// Rows a compaction keeps. The gap below `ringCap` is rewind headroom:
     /// a full-reuse restore clamps back a token and a prefix match lands
     /// wherever the histories diverged, and neither may fall off the ring.
     pub fn ringKeep(window: u32) usize {
-        return @as(usize, window) + ModelConfig.SWA_RING_SLACK / 2;
+        return @as(usize, window) + SWA_RING_SLACK / 2;
     }
 
     /// Absolute tokens this layer's state describes, rings included.
@@ -552,7 +553,7 @@ pub const KVCache = struct {
     /// (or every row from 0). Null when the ring does not hold them (yet, or any more).
     fn ringRowsAt(self: *const KVCache, src: *const KVCacheEntry, pos: usize) ?usize {
         if (pos < src.base or pos > src.base + src.offset) return null;
-        const want: usize = @as(usize, self.swa_ring_window) + ModelConfig.SWA_RING_CHECKPOINT_BACKOFF;
+        const want: usize = @as(usize, self.swa_ring_window) + SWA_RING_CHECKPOINT_BACKOFF;
         const rows = @min(pos - src.base, want);
         if (rows < @min(pos, @as(usize, self.swa_ring_window))) return null;
         return rows;

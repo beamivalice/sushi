@@ -115,8 +115,8 @@ test "fused SwiGLU is bit-identical to the sigmoid+multiply+multiply chain" {
     const allocator = testing.allocator;
     var prng = std.Random.DefaultPrng.init(0x51117001);
     const rnd = prng.random();
-    trunk.swiglu_fused_override = true;
-    defer trunk.swiglu_fused_override = null;
+    trunk_kernels.swiglu_fused_override = true;
+    defer trunk_kernels.swiglu_fused_override = null;
 
     // Sizes that are and are not multiples of the threadgroup, so the grid
     // round-up and the kernel's bound check are both exercised.
@@ -184,8 +184,8 @@ test "fused SwiGLU config cache keys on the SHAPE, not the element count (restor
     // must be the full shape; equal products are not equal shapes.
     const s = mlx.gpuStream();
     const allocator = testing.allocator;
-    trunk.swiglu_fused_override = true;
-    defer trunk.swiglu_fused_override = null;
+    trunk_kernels.swiglu_fused_override = true;
+    defer trunk_kernels.swiglu_fused_override = null;
 
     const shapes = [2][3]c_int{ .{ 1, 16, 512 }, .{ 1, 1, 8192 } };
     for (shapes) |sh| {
@@ -214,8 +214,8 @@ test "fused SwiGLU matches the chain on EVERY finite bf16 gate value" {
     // bit patterns, which is the whole domain of the activation.
     const s = mlx.gpuStream();
     const allocator = testing.allocator;
-    trunk.swiglu_fused_override = true;
-    defer trunk.swiglu_fused_override = null;
+    trunk_kernels.swiglu_fused_override = true;
+    defer trunk_kernels.swiglu_fused_override = null;
 
     const N: usize = 1 << 16;
     const sh = [_]c_int{@intCast(N)};
@@ -277,8 +277,8 @@ test "fused SwiGLU matches the chain on EVERY finite bf16 gate value" {
 
 test "fused SwiGLU declines mismatched shapes rather than reading out of bounds" {
     const s = mlx.gpuStream();
-    trunk.swiglu_fused_override = true;
-    defer trunk.swiglu_fused_override = null;
+    trunk_kernels.swiglu_fused_override = true;
+    defer trunk_kernels.swiglu_fused_override = null;
     const g_sh = [_]c_int{ 4, 8 };
     const u_sh = [_]c_int{ 4, 4 };
     var gbuf: [32]f32 = @splat(0.5);
@@ -1181,4 +1181,447 @@ test "trunk_ops: maskScalars never captures arena stores into TrunkConsts under 
         }
         try core.endNarrow();
     }
+}
+
+test "prefillEvalCadence: small transients keep the coarse cadence" {
+    const t = std.testing;
+    const attn_kernels = @import("attn_kernels.zig");
+    attn_kernels.shared().fused256_override = false;
+    defer attn_kernels.shared().fused256_override = null;
+    try t.expectEqual(@as(u32, 4), trunk.Trunk.prefillEvalCadence(4, 256, 16, 8, 2048, 2048, false));
+    try t.expectEqual(@as(u32, 4), trunk.Trunk.prefillEvalCadence(4, 256, 16, 8, 5140, 5140, false));
+    try t.expectEqual(@as(u32, 48), trunk.Trunk.prefillEvalCadence(48, 128, 8, 8, 8192, 500_000, false));
+}
+
+test "prefillEvalCadence: fused hd-256 kernel drops the score term" {
+    const t = std.testing;
+    const attn_kernels = @import("attn_kernels.zig");
+    attn_kernels.shared().fused256_override = true;
+    defer attn_kernels.shared().fused256_override = null;
+    try t.expectEqual(@as(u32, 4), trunk.Trunk.prefillEvalCadence(4, 256, 16, 8, 8192, 102_448, false));
+    try t.expectEqual(@as(u32, 1), trunk.Trunk.prefillEvalCadence(4, 256, 16, 8, 8192, 400_000, true));
+}
+
+test "prefillEvalCadence: big unfused score tensor forces eval-per-layer" {
+    const t = std.testing;
+    const attn_kernels = @import("attn_kernels.zig");
+    attn_kernels.shared().fused256_override = false;
+    defer attn_kernels.shared().fused256_override = null;
+    try t.expectEqual(@as(u32, 1), trunk.Trunk.prefillEvalCadence(4, 256, 16, 8, 8192, 16384, false));
+    try t.expectEqual(@as(u32, 4), trunk.Trunk.prefillEvalCadence(4, 256, 16, 8, 8192, 8192, false));
+    try t.expectEqual(@as(u32, 1), trunk.Trunk.prefillEvalCadence(4, 256, 16, 8, 1024, 102_448, false));
+}
+
+test "verify_moe: moeSharedDown .qmatmul reuses INT8 NAX across shared gate/up/down at M=256" {
+    try mlx.requireGpu();
+    const nax_gate = @import("nax_gate.zig");
+    if (!nax_gate.verifyQmmNaxAvailable()) return error.SkipZigTest;
+    const s = mlx.gpuStream();
+    const Linear = @import("linear.zig").Linear;
+    const trunk_ops = @import("trunk_ops.zig");
+    const affine_int8_nax = @import("affine_int8_nax.zig");
+    const th = @import("tensor_helpers_test.zig");
+    var prng = std.Random.DefaultPrng.init(0x5A12);
+    const rnd = prng.random();
+
+    const M: c_int = @intCast(affine_int8_nax.MIN_M);
+    const hidden: c_int = 512;
+    const inter: c_int = 512;
+
+    const x = try th.attn256RandBf16Scaled(rnd, &.{ 1, M, hidden }, 1.0, s);
+    defer _ = mlx.mlx_array_free(x);
+
+    const g_dense = try th.attn256RandBf16Scaled(rnd, &.{ inter, hidden }, 1.0, s);
+    defer _ = mlx.mlx_array_free(g_dense);
+    const u_dense = try th.attn256RandBf16Scaled(rnd, &.{ inter, hidden }, 1.0, s);
+    defer _ = mlx.mlx_array_free(u_dense);
+    const d_dense = try th.attn256RandBf16Scaled(rnd, &.{ hidden, inter }, 1.0, s);
+    defer _ = mlx.mlx_array_free(d_dense);
+
+    var tg = mlx.mlx_vector_array_new();
+    defer _ = mlx.mlx_vector_array_free(tg);
+    var tu = mlx.mlx_vector_array_new();
+    defer _ = mlx.mlx_vector_array_free(tu);
+    var td = mlx.mlx_vector_array_new();
+    defer _ = mlx.mlx_vector_array_free(td);
+    try mlx.check(mlx.mlx_quantize(&tg, g_dense, mlx.mlx_optional_int.some(64), mlx.mlx_optional_int.some(4), "affine", .{}, s));
+    try mlx.check(mlx.mlx_quantize(&tu, u_dense, mlx.mlx_optional_int.some(64), mlx.mlx_optional_int.some(8), "affine", .{}, s));
+    try mlx.check(mlx.mlx_quantize(&td, d_dense, mlx.mlx_optional_int.some(64), mlx.mlx_optional_int.some(6), "affine", .{}, s));
+
+    var gw: [3]mlx.mlx_array = undefined;
+    var uw: [3]mlx.mlx_array = undefined;
+    var dw: [3]mlx.mlx_array = undefined;
+    for (0..3) |i| {
+        gw[i] = mlx.mlx_array_new();
+        uw[i] = mlx.mlx_array_new();
+        dw[i] = mlx.mlx_array_new();
+        try mlx.check(mlx.mlx_vector_array_get(&gw[i], tg, i));
+        try mlx.check(mlx.mlx_vector_array_get(&uw[i], tu, i));
+        try mlx.check(mlx.mlx_vector_array_get(&dw[i], td, i));
+    }
+    defer for (0..3) |i| {
+        _ = mlx.mlx_array_free(gw[i]);
+        _ = mlx.mlx_array_free(uw[i]);
+        _ = mlx.mlx_array_free(dw[i]);
+    };
+
+    var xfm: trunk.Trunk = undefined;
+    xfm.s = s;
+    xfm.config = .{
+        .quant_bits = 4,
+        .quant_group_size = 64,
+        .quant_mode = .affine,
+        .hidden_act = .silu,
+    };
+    xfm.scalars = .{};
+    xfm.cells = .{};
+    xfm.spec = .{};
+    xfm.spec_capture_ssm = false;
+
+    const mw = std.mem.zeroInit(trunk.MoeMlpWeights, .{
+        .shared_gate = try Linear.bind(&xfm.config, gw[0], gw[1], gw[2]),
+        .shared_up = try Linear.bind(&xfm.config, uw[0], uw[1], uw[2]),
+        .shared_down = try Linear.bind(&xfm.config, dw[0], dw[1], dw[2]),
+    });
+
+    const before_shared = affine_int8_nax.shared().engaged;
+    const before_shared_q = affine_int8_nax.shared().quant_calls;
+    const before_shared_sw = affine_int8_nax.shared().fused_swiglu_quant_calls;
+    const got = (try xfm.moeSharedDown(.qmatmul, x, &mw, &.{})).?;
+    defer _ = mlx.mlx_array_free(got);
+    try testing.expectEqual(before_shared + 3, affine_int8_nax.shared().engaged);
+    try testing.expectEqual(before_shared_q + 1, affine_int8_nax.shared().quant_calls);
+    try testing.expectEqual(before_shared_sw + 1, affine_int8_nax.shared().fused_swiglu_quant_calls);
+
+    const before_ref = affine_int8_nax.shared().engaged;
+    const before_ref_q = affine_int8_nax.shared().quant_calls;
+    const ref_gate = try xfm.qmatmul(x, &mw.shared_gate);
+    defer _ = mlx.mlx_array_free(ref_gate);
+    const ref_up = try xfm.qmatmul(x, &mw.shared_up);
+    defer _ = mlx.mlx_array_free(ref_up);
+    try testing.expect(!(try th.qsaArraysAllEqual(ref_gate, ref_up, s)));
+    const ref_act = try trunk_ops.computeGeglu(&xfm, ref_gate, ref_up);
+    defer _ = mlx.mlx_array_free(ref_act);
+    const want = try xfm.qmatmul(ref_act, &mw.shared_down);
+    defer _ = mlx.mlx_array_free(want);
+    try testing.expectEqual(before_ref + 3, affine_int8_nax.shared().engaged);
+    try testing.expectEqual(before_ref_q + 3, affine_int8_nax.shared().quant_calls);
+
+    try testing.expect(try th.qsaArraysAllEqual(got, want, s));
+}
+
+test "initHost names its arch from birth without GPU scalar allocations or cells" {
+    try mlx.requireGpu();
+    const arch_meta = @import("arch/meta.zig");
+    const arch_handle = @import("arch/handle.zig");
+    const tag = arch_meta.ofModelType("deepseek_v41") orelse return error.SkipZigTest;
+    var shell = try trunk.Trunk.initHost(std.testing.allocator, .{ .model_type = "deepseek_v41" }, mlx.gpuStream());
+    defer shell.deinit();
+    try std.testing.expectEqual(tag, arch_handle.handleOf(&shell).tag);
+    try std.testing.expect(shell.scalars.one.ctx == null);
+    try std.testing.expect(shell.scalars.rms_eps_arr.ctx == null);
+    try std.testing.expect(shell.cells.bits_cache == null);
+    try std.testing.expect(shell.cells.consts == null);
+}
+
+fn imxQuantBank(s: mlx.mlx_stream, alloc: std.mem.Allocator, rnd: std.Random, e: c_int, out_dim: c_int, in_dim: c_int, owned: *std.ArrayList(mlx.mlx_array)) ![3]mlx.mlx_array {
+    const buf = try alloc.alloc(f32, @intCast(e * out_dim * in_dim));
+    defer alloc.free(buf);
+    for (buf) |*v| v.* = (rnd.float(f32) - 0.5) * 0.4;
+    const a32 = try mlx.newData(buf.ptr, &[_]c_int{ e, out_dim, in_dim }, .float32);
+    defer _ = mlx.mlx_array_free(a32);
+    var bf = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(bf);
+    try mlx.check(mlx.mlx_astype(&bf, a32, .bfloat16, s));
+    var triple = mlx.mlx_vector_array_new();
+    defer _ = mlx.mlx_vector_array_free(triple);
+    try mlx.check(mlx.mlx_quantize(&triple, bf, mlx.mlx_optional_int.some(64), mlx.mlx_optional_int.some(4), "affine", .{}, s));
+    var out: [3]mlx.mlx_array = undefined;
+    for (&out, 0..) |*a, i| {
+        a.* = mlx.mlx_array_new();
+        try mlx.check(mlx.mlx_vector_array_get(a, triple, i));
+        try owned.append(alloc, a.*);
+    }
+    return out;
+}
+
+test "imatrix capture on the streamed QUANTIZED MoE path keys the routing's global ids" {
+    const alloc = std.testing.allocator;
+    const s = mlx.gpuStream();
+    if (!mlx.streamIsGpu(s)) return error.SkipZigTest;
+    const seFillBf16 = @import("trunk_helpers_test.zig").seFillBf16;
+    const hidden: c_int = 128;
+    const inter: c_int = 64;
+    const u: c_int = 4;
+    const experts: c_int = 8;
+    const topk: c_int = 2;
+    var prng = std.Random.DefaultPrng.init(0x515A);
+    const rnd = prng.random();
+
+    var owned: std.ArrayList(mlx.mlx_array) = .empty;
+    defer {
+        for (owned.items) |a| _ = mlx.mlx_array_free(a);
+        owned.deinit(alloc);
+    }
+    const gate = try imxQuantBank(s, alloc, rnd, u, inter, hidden, &owned);
+    const up = try imxQuantBank(s, alloc, rnd, u, inter, hidden, &owned);
+    const down = try imxQuantBank(s, alloc, rnd, u, inter, hidden, &owned);
+    const none = mlx.mlx_array{ .ctx = null };
+    const one = mlx.mlx_array_new_float(1.0);
+    try owned.append(alloc, one);
+    const mw = trunk.MoeMlpWeights{
+        .switch_gate_w = gate[0],
+        .switch_gate_s = gate[1],
+        .switch_gate_b = gate[2],
+        .switch_up_w = up[0],
+        .switch_up_s = up[1],
+        .switch_up_b = up[2],
+        .switch_down_w = down[0],
+        .switch_down_s = down[1],
+        .switch_down_b = down[2],
+        .shared_gate_w = none,
+        .shared_gate_s = none,
+        .shared_gate_b = none,
+        .shared_up_w = none,
+        .shared_up_s = none,
+        .shared_up_b = none,
+        .shared_down_w = none,
+        .shared_down_s = none,
+        .shared_down_b = none,
+    };
+
+    const col = try imatrix_capture.Collector.init(alloc, s, "/dev/null", 2, experts, .{ .layer_prefix = "model.layers." });
+    defer col.deinit();
+    var xfm: trunk.Trunk = undefined;
+    xfm.s = s;
+    xfm.config = .{
+        .model_type = "synthetic_moe",
+        .num_experts = @intCast(experts),
+        .num_experts_per_tok = @intCast(topk),
+        .hidden_size = hidden,
+        .moe_intermediate_size = inter,
+        .quant_bits = 4,
+        .quant_group_size = 64,
+        .quant_mode = .affine,
+        .hidden_act = .silu,
+    };
+    xfm.scalars = .{ .one = one };
+    xfm.cells = .{};
+    xfm.arch_state = .{};
+    xfm.spec = .{};
+    xfm.imatrix = col;
+
+    for ([_]c_int{ 2, 1 }) |rows| {
+        const layer: u16 = if (rows == 2) 1 else 0;
+        const x_host = try alloc.alloc(u16, @intCast(rows * hidden));
+        defer alloc.free(x_host);
+        seFillBf16(rnd, x_host);
+        if (rows == 2) @memset(x_host[0..@intCast(hidden)], 0);
+        const x = mlx.mlx_array_new_data(x_host.ptr, &[_]c_int{ 1, rows, hidden }, 3, .bfloat16);
+        defer _ = mlx.mlx_array_free(x);
+        const slots_host = try alloc.alloc(i32, @intCast(rows * topk));
+        defer alloc.free(slots_host);
+        const globals_host = try alloc.alloc(i32, slots_host.len);
+        defer alloc.free(globals_host);
+        for (slots_host, 0..) |*slot, i| {
+            slot.* = @intCast(u - 1 - @as(i32, @intCast(i)));
+            globals_host[i] = slot.* + u;
+        }
+        const slab_inds = mlx.mlx_array_new_data(slots_host.ptr, &[_]c_int{ 1, rows, topk }, 3, .int32);
+        defer _ = mlx.mlx_array_free(slab_inds);
+        const globals = mlx.mlx_array_new_data(globals_host.ptr, &[_]c_int{ rows, topk }, 2, .int32);
+        defer _ = mlx.mlx_array_free(globals);
+        const w_host = try alloc.alloc(u16, @intCast(rows * topk));
+        defer alloc.free(w_host);
+        seFillBf16(rnd, w_host);
+        const scores = mlx.mlx_array_new_data(w_host.ptr, &[_]c_int{ 1, rows, topk }, 3, .bfloat16);
+        defer _ = mlx.mlx_array_free(scores);
+
+        const out = try xfm.moeMLP2WithRouter(x, x, &mw, null, false, null, .{
+            .inds = slab_inds,
+            .norm_scores = scores,
+            .imatrix = .{ .collector = col, .layer = layer, .global_ids = globals },
+        });
+        defer _ = mlx.mlx_array_free(out);
+        try mlx.check(mlx.mlx_array_eval(out));
+
+        const slot = &col.layers[layer];
+        try std.testing.expectEqual(@as(u64, @intCast(rows)), slot.tokens);
+        try std.testing.expect(slot.gu.ctx != null and slot.down.ctx != null and slot.rows.ctx != null);
+        try std.testing.expectEqualSlices(c_int, &[_]c_int{ experts, hidden }, mlx.getShape(slot.gu));
+        try std.testing.expectEqualSlices(c_int, &[_]c_int{ experts, inter }, mlx.getShape(slot.down));
+        try mlx.check(mlx.mlx_array_eval(slot.rows));
+        try mlx.check(mlx.mlx_array_eval(slot.gu));
+        try mlx.check(mlx.mlx_array_eval(slot.down));
+        const routed = mlx.mlx_array_data_float32(slot.rows).?;
+        const gu_acc = mlx.mlx_array_data_float32(slot.gu).?;
+        const dn_acc = mlx.mlx_array_data_float32(slot.down).?;
+        for (0..@intCast(u)) |e| try std.testing.expectEqual(@as(f32, 0), routed[e]);
+        for (0..@intCast(u * hidden)) |i| try std.testing.expectEqual(@as(f32, 0), gu_acc[i]);
+        for (0..@intCast(u * inter)) |i| try std.testing.expectEqual(@as(f32, 0), dn_acc[i]);
+        var high: f32 = 0;
+        for (@intCast(u)..@intCast(experts)) |e| high += routed[e];
+        try std.testing.expectEqual(@as(f32, @floatFromInt(rows * topk)), high);
+        for (@intCast(u)..@intCast(experts)) |e| {
+            if (routed[e] == 0) continue;
+            var mass: f32 = 0;
+            for (0..@intCast(inter)) |c| mass += dn_acc[e * @as(usize, @intCast(inter)) + c];
+            const zero_row = rows == 2 and e >= @as(usize, @intCast(experts - topk));
+            if (zero_row) try std.testing.expectEqual(@as(f32, 0), mass) else try std.testing.expect(mass > 0);
+        }
+    }
+}
+
+test "exl3 shared add releases routed output study3" {
+    const s = mlx.gpuStream();
+    if (!mlx.streamIsGpu(s)) return error.SkipZigTest;
+    const layer_weights = @import("layer_weights.zig");
+    const th = @import("tensor_helpers_test.zig");
+    var xfm: trunk.Trunk = undefined;
+    xfm.config = .{};
+    xfm.arch_state = .{};
+    xfm.cells = .{};
+    xfm.spec = .{};
+    xfm.spec_capture_ssm = false;
+    xfm.expert_stream = null;
+    xfm.imatrix = null;
+    xfm.allocator = std.testing.allocator;
+    xfm.s = s;
+    xfm.config.expert_layout = .trellis_k4;
+    xfm.config.hidden_act = .silu;
+    xfm.config.quant_bits = 4;
+    xfm.config.quant_group_size = 64;
+    xfm.config.moe_intermediate_size = 128;
+    var rng = std.Random.DefaultPrng.init(1103);
+    const x = try th.attn256RandBf16(rng.random(), &.{ 1, 64, 128 }, s);
+    defer _ = mlx.mlx_array_free(x);
+    const shared = try th.attn256RandBf16(rng.random(), &.{ 128, 128 }, s);
+    defer _ = mlx.mlx_array_free(shared);
+    const gate = try th.attn256RandBf16(rng.random(), &.{ 128, 1 }, s);
+    defer _ = mlx.mlx_array_free(gate);
+    const trh: [8 * 8 * 64]u16 = @splat(1234);
+    const tr = mlx.mlx_array_new_data(&trh, &.{ 1, 8, 8, 64 }, 4, .uint16);
+    defer _ = mlx.mlx_array_free(tr);
+    const sh: [128]u16 = @splat(0x3c00);
+    const scale = mlx.mlx_array_new_data(&sh, &.{ 1, 128 }, 2, .float16);
+    defer _ = mlx.mlx_array_free(scale);
+    const ih: [64]u32 = @splat(0);
+    const inds = mlx.mlx_array_new_data(&ih, &.{ 1, 64, 1 }, 3, .uint32);
+    defer _ = mlx.mlx_array_free(inds);
+    const sc: [64]u16 = @splat(0x3f80);
+    const scores = mlx.mlx_array_new_data(&sc, &.{ 1, 64, 1 }, 3, .bfloat16);
+    defer _ = mlx.mlx_array_free(scores);
+    var mw = std.mem.zeroInit(trunk.MoeMlpWeights, .{});
+    mw.switch_gate_w = tr;
+    mw.switch_up_w = tr;
+    mw.switch_down_w = tr;
+    mw.switch_gate_s = scale;
+    mw.switch_up_s = scale;
+    mw.switch_down_s = scale;
+    mw.switch_gate_b = scale;
+    mw.switch_up_b = scale;
+    mw.switch_down_b = scale;
+    mw.shared_gate_w = shared;
+    mw.shared_up_w = shared;
+    mw.shared_down_w = shared;
+    mw.shared_expert_gate = .{ .dense = gate };
+    try layer_weights.bindLinears(&mw, &xfm.config);
+    var before: usize = 0;
+    var after: usize = 0;
+    for (0..5) |rep| {
+        const out = try xfm.moeMLP2WithRouter(x, x, &mw, null, false, null, .{ .inds = inds, .norm_scores = scores });
+        try mlx.check(mlx.mlx_array_eval(out));
+        _ = mlx.mlx_array_free(out);
+        try mlx.check(mlx.mlx_synchronize(s));
+        _ = mlx.mlx_clear_cache();
+        if (rep == 0) try mlx.check(mlx.mlx_get_active_memory(&before));
+    }
+    try mlx.check(mlx.mlx_get_active_memory(&after));
+    if (after > before + 4096) {
+        std.debug.print("[study3 ownership] before={d} after={d} retained={d}\n", .{ before, after, after -| before });
+        return error.TestUnexpectedResult;
+    }
+}
+
+fn quantizedExperts(s: mlx.mlx_stream, rnd: std.Random, experts: c_int, out_dim: c_int, in_dim: c_int, bits: u32, group: u32) ![3]mlx.mlx_array {
+    const dense = try @import("tensor_helpers_test.zig").attn256RandBf16(rnd, &.{ experts, out_dim, in_dim }, s);
+    defer _ = mlx.mlx_array_free(dense);
+    var parts = mlx.mlx_vector_array_new();
+    defer _ = mlx.mlx_vector_array_free(parts);
+    try mlx.check(mlx.mlx_quantize(&parts, dense, .{ .value = @intCast(group), .has_value = true }, .{ .value = @intCast(bits), .has_value = true }, "affine", .{ .ctx = null }, s));
+    var out: [3]mlx.mlx_array = undefined;
+    for (&out, 0..) |*a, i| {
+        a.* = mlx.mlx_array_new();
+        try mlx.check(mlx.mlx_vector_array_get(a, parts, i));
+        try mlx.check(mlx.mlx_array_eval(a.*));
+    }
+    return out;
+}
+
+fn routedParamsCase(bits: u32, group: u32, rows: c_int) !void {
+    const s = mlx.gpuStream();
+    const layer_weights = @import("layer_weights.zig");
+    const hidden: c_int = 256;
+    const inter: c_int = 128;
+    const experts: c_int = 4;
+    var rng = std.Random.DefaultPrng.init(0x5017 + bits * 31 + @as(u64, @intCast(rows)));
+    const rnd = rng.random();
+    var xfm: trunk.Trunk = undefined;
+    xfm.config = .{ .hidden_size = hidden, .moe_intermediate_size = inter, .quant_bits = 4, .quant_group_size = 64, .hidden_act = .silu, .num_experts = experts, .num_experts_per_tok = 2 };
+    xfm.arch_state = .{};
+    xfm.cells = .{};
+    xfm.allocator = testing.allocator;
+    xfm.s = s;
+    xfm.expert_stream = null;
+    xfm.imatrix = null;
+    xfm.spec = .{};
+    xfm.spec_capture_ssm = false;
+    const gate = try quantizedExperts(s, rnd, experts, inter, hidden, bits, group);
+    const up = try quantizedExperts(s, rnd, experts, inter, hidden, bits, group);
+    const down = try quantizedExperts(s, rnd, experts, hidden, inter, bits, group);
+    defer for ([_][3]mlx.mlx_array{ gate, up, down }) |t| for (t) |a| {
+        _ = mlx.mlx_array_free(a);
+    };
+    const none = mlx.mlx_array{ .ctx = null };
+    var mw = std.mem.zeroInit(trunk.MoeMlpWeights, .{});
+    mw.switch_gate_w, mw.switch_gate_s, mw.switch_gate_b = gate;
+    mw.switch_up_w, mw.switch_up_s, mw.switch_up_b = up;
+    mw.switch_down_w, mw.switch_down_s, mw.switch_down_b = down;
+    inline for (.{ "shared_gate", "shared_up", "shared_down" }) |p| inline for (.{ "_w", "_s", "_b" }) |k| {
+        @field(mw, p ++ k) = none;
+    };
+    try layer_weights.bindLinears(&mw, &xfm.config);
+    const x = try @import("tensor_helpers_test.zig").attn256RandBf16(rnd, &.{ 1, rows, hidden }, s);
+    defer _ = mlx.mlx_array_free(x);
+    var ids: [16]u32 = undefined;
+    var probs: [16]u16 = undefined;
+    for (0..@intCast(rows)) |r| {
+        ids[2 * r] = @intCast(r % 4);
+        ids[2 * r + 1] = @intCast((r + 2) % 4);
+        probs[2 * r] = 0x3f00;
+        probs[2 * r + 1] = 0x3e80;
+    }
+    const inds = try mlx.newData(&ids, &.{ 1, rows, 2 }, .uint32);
+    defer _ = mlx.mlx_array_free(inds);
+    const scores = try mlx.newData(&probs, &.{ 1, rows, 2 }, .bfloat16);
+    defer _ = mlx.mlx_array_free(scores);
+
+    const probed = try xfm.moeMLP2WithRouter(x, x, &mw, null, false, null, .{ .inds = inds, .norm_scores = scores });
+    defer _ = mlx.mlx_array_free(probed);
+    try layer_weights.bindSwitchParams(&mw, &xfm.config);
+    const qps = mw.switch_qp.?;
+    for (qps) |qp| try testing.expectEqual(trunk.QuantParams{ .bits = bits, .group_size = group, .mode = .affine }, qp);
+    const bound = try xfm.moeMLP2WithRouter(x, x, &mw, null, false, null, .{ .inds = inds, .norm_scores = scores });
+    defer _ = mlx.mlx_array_free(bound);
+    var eq = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(eq);
+    try mlx.check(mlx.mlx_array_equal(&eq, probed, bound, false, s));
+    var same = false;
+    try mlx.check(mlx.mlx_array_item_bool(&same, eq));
+    try testing.expect(same);
+}
+
+test "routed bank parameters solved at load give the bytes of the per-call solve, and the same parameters" {
+    if (!mlx.streamIsGpu(mlx.gpuStream())) return error.SkipZigTest;
+    for ([_][2]u32{ .{ 4, 64 }, .{ 8, 64 }, .{ 4, 32 } }) |p| for ([_]c_int{ 1, 3, 8 }) |rows| try routedParamsCase(p[0], p[1], rows);
 }

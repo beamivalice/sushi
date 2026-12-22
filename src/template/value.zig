@@ -81,22 +81,9 @@ pub fn workDone() u64 {
     return work +| work_bytes / 64;
 }
 
-/// Who wrote a string's bytes, from least to most guarded: the template's own text, an assistant message (the model's
-/// earlier output), any other text a request brings. The tokenizer reads a special token's text as that token only
-/// where its bytes' origin allows (`Tokenizer.encodeSpans`).
-pub const Origin = enum(u8) {
-    template,
-    assistant,
-    input,
-
-    pub fn strictest(a: Origin, b: Origin) Origin {
-        @setRuntimeSafety(true);
-        return @fromBackingInt(@intCast(@max(@backingInt(a), @backingInt(b))));
-    }
-};
-
-/// The bytes from the previous run's end up to `end` are `origin`'s.
-pub const Run = struct { end: usize, origin: Origin };
+const origin_mod = @import("origin.zig");
+pub const Origin = origin_mod.Origin;
+pub const Run = origin_mod.Run;
 
 /// A string's bytes and who wrote them: every byte `origin`'s when `runs` is empty, else the runs in order, the last
 /// ending at `bytes.len`, and `origin` the strictest of them.

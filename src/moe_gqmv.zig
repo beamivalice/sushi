@@ -1,6 +1,6 @@
 const trunk_helpers_test = @import("trunk_helpers_test.zig");
 const msl = @import("kernels/msl/moe_gqmv.zig");
-const trunk = @import("trunk.zig");
+const trunk_kernels = @import("trunk_kernels.zig");
 const arch_kernels = @import("arch/config.zig");
 const std = @import("std");
 const shared_cell = @import("shared_cell.zig");
@@ -8,7 +8,7 @@ const expert_plan = @import("expert_plan.zig");
 const expert_stream_mod = @import("expert_stream.zig");
 const expert_stream_fixtures = @import("expert_stream_fixtures_test.zig");
 const mlx = @import("tensor.zig");
-const test_support = @import("test_support.zig");
+const test_support = @import("tensor_helpers_test.zig");
 const attn256MaxDiff = test_support.attn256MaxDiff;
 const attn256RandBf16 = test_support.attn256RandBf16;
 const testRandWeightBf16 = test_support.testRandWeightBf16;
@@ -21,12 +21,12 @@ const attn_kernels = @import("attn_kernels.zig");
 const QsaCfgCache = attn_kernels.QsaCfgCache;
 const verify_qmm = @import("verify_qmm.zig");
 const cachedScalarInt = verify_qmm.cachedScalarInt;
-const fusedSwiGLU = trunk.fusedSwiGLU;
-const gatherExpertMm = trunk.gatherExpertMm;
+const fusedSwiGLU = trunk_kernels.fusedSwiGLU;
+const gatherExpertMm = verify_qmm.gatherExpertMm;
 const moeRowsAffineBank = trunk_helpers_test.moeRowsAffineBank;
 const moeRowsSliceRow = trunk_helpers_test.moeRowsSliceRow;
 const seHash = trunk_helpers_test.seHash;
-const swigluSigTable = trunk.swigluSigTable;
+const swigluSigTable = trunk_kernels.swigluSigTable;
 
 
 
@@ -726,7 +726,7 @@ pub const SUSHI_QMV_ROWS_SOURCE = msl.SUSHI_QMV_ROWS_SOURCE;
 
 pub var sushi_qmv_rows_kernel: ?mlx.mlx_fast_metal_kernel = null;
 const MsvQmvRowsCfgKey = struct { nrows: c_int, n: c_int, k: c_int, bits: u32, gs: u32, rpt: c_int, dtype: mlx.mlx_dtype };
-var sushi_qmv_rows_cfgs = QsaCfgCache(MsvQmvRowsCfgKey, 1){};
+pub var sushi_qmv_rows_cfgs = QsaCfgCache(MsvQmvRowsCfgKey, 1){};
 var sushi_qmv_rows_logged = false;
 pub const SharedState = struct {
     mtp_head_row_dispatches: usize = 0,
@@ -1102,8 +1102,8 @@ test "fused gate+up+SwiGLU expert kernel is bit-identical to the split gatherQmv
     const rnd = prng.random();
     gqmv_gateup_override = true;
     defer gqmv_gateup_override = null;
-    trunk.swiglu_fused_override = true;
-    defer trunk.swiglu_fused_override = null;
+    trunk_kernels.swiglu_fused_override = true;
+    defer trunk_kernels.swiglu_fused_override = null;
 
     const E: c_int = 8;
     const N: c_int = 64;
@@ -1602,7 +1602,7 @@ test "sushi_qmv_rows partial-tail rows (3,5,7,9,13) match M=1 qmv bit-for-bit on
             const cooler_bits = blk_c: {
                 const was_eng = mlx.engine.enabled;
                 mlx.engine.enabled = true;
-                defer @import("test_support.zig").restoreEngine(was_eng);
+                defer @import("tensor_helpers_test.zig").restoreEngine(was_eng);
                 const host = mlx.engine.enter(es);
                 defer host.end();
                 const ew = try mlx.newData(mlx.mlx_array_data_uint32(w), mlx.getShape(w), .uint32);
@@ -1716,7 +1716,7 @@ test "sushi_qmv_rows float16 and unaligned view offsets (x: 2/4/6B, w: 4B) match
             }
             const was_eng = mlx.engine.enabled;
             mlx.engine.enabled = true;
-            defer @import("test_support.zig").restoreEngine(was_eng);
+            defer @import("tensor_helpers_test.zig").restoreEngine(was_eng);
             const host = mlx.engine.enter(es);
             defer host.end();
             const ex = try mlx.newData(mlx.mlx_array_data_float16(x), mlx.getShape(x), .float16);
@@ -1799,7 +1799,7 @@ test "sushi_qmv_rows float16 and unaligned view offsets (x: 2/4/6B, w: 4B) match
 
                 const was_eng = mlx.engine.enabled;
                 mlx.engine.enabled = true;
-                defer @import("test_support.zig").restoreEngine(was_eng);
+                defer @import("tensor_helpers_test.zig").restoreEngine(was_eng);
                 const host = mlx.engine.enter(es);
                 defer host.end();
                 const eflat = try mlx.newData(mlx.mlx_array_data_bfloat16(flat), mlx.getShape(flat), .bfloat16);
@@ -1894,45 +1894,6 @@ test "moe down+reduce fused: declines outside its envelope" {
     const scq = try attn256RandBf16(rnd, &s_shape, s);
     defer _ = mlx.mlx_array_free(scq);
     try std.testing.expect((try gatherQmvDownReduce(s, x, w, scq, scq, inds, scores_f32, 4, 32, .affine)) == null);
-}
-
-test "row kernel declines scales and biases with another dtype" {
-    const s = mlx.gpuStream();
-    var fx = try @import("mtp.zig").RerankFixture.init(s, 512, 2560, 4, 64, 11);
-    defer fx.deinit();
-    var prng = std.Random.DefaultPrng.init(12);
-    const x = try attn256RandBf16(prng.random(), &.{ 2, 2560 }, s);
-    defer _ = mlx.mlx_array_free(x);
-    var sc32 = mlx.mlx_array_new();
-    defer _ = mlx.mlx_array_free(sc32);
-    var bi32 = mlx.mlx_array_new();
-    defer _ = mlx.mlx_array_free(bi32);
-    try mlx.check(mlx.mlx_astype(&sc32, fx.xfm.head.s, .float32, s));
-    try mlx.check(mlx.mlx_astype(&bi32, fx.xfm.head.b, .float32, s));
-    for ([_][2]mlx.mlx_array{ .{ sc32, fx.xfm.head.b }, .{ fx.xfm.head.s, bi32 } }) |pair| {
-        const got = try msvQmvRows(s, x, fx.xfm.head.w, pair[0], pair[1], 4, 64);
-        defer if (got) |y| {
-            _ = mlx.mlx_array_free(y);
-        };
-        try testing.expect(got == null);
-    }
-}
-
-test "row kernel cache reuses alternating full-shape configurations" {
-    try mlx.requireGpu();
-    const s = mlx.gpuStream();
-    var fx = try @import("mtp.zig").RerankFixture.init(s, 512, 2560, 8, 64, 11);
-    defer fx.deinit();
-    var prng = std.Random.DefaultPrng.init(12);
-    const before = sushi_qmv_rows_cfgs.builds;
-    for ([_]c_int{ 3, 5, 3 }) |rows| {
-        const x = try attn256RandBf16(prng.random(), &.{ rows, 2560 }, s);
-        defer _ = mlx.mlx_array_free(x);
-        const y = (try msvQmvRows(s, x, fx.xfm.head.w, fx.xfm.head.s, fx.xfm.head.b, 8, 64)) orelse return error.HeadRowsDeclined;
-        defer _ = mlx.mlx_array_free(y);
-        try mlx.check(mlx.mlx_array_eval(y));
-    }
-    try testing.expectEqual(@as(usize, 2), sushi_qmv_rows_cfgs.builds - before);
 }
 
 test "a streamed quantized slab matches the resident bank through the same kernels" {

@@ -8,6 +8,9 @@ const mlx = @import("tensor.zig");
 const log = @import("log.zig");
 const io_util = @import("io_util.zig");
 
+/// Maximum rows handled by the fused GPU sampler draw kernel (`sampler_draw.max_rows`).
+pub const max_verify_rows: usize = 16;
+
 pub const Phase = enum {
     decode,
     verify,
@@ -27,7 +30,7 @@ pub const Phase = enum {
 
     /// A forward's phase by its rows: one is a decode step, a verify block's are a verify, wider is a prefill chunk.
     pub fn ofRows(rows: usize) Phase {
-        return if (rows <= 1) .decode else if (rows <= @import("sampler_draw.zig").max_rows) .verify else .prefill_chunk;
+        return if (rows <= 1) .decode else if (rows <= max_verify_rows) .verify else .prefill_chunk;
     }
 };
 

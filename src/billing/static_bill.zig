@@ -14,22 +14,21 @@ const gpu_mem = @import("../gpu_mem.zig");
 const model_mod = @import("../model.zig");
 const expert_io = @import("../expert_io.zig");
 const kv_offload_types = @import("../kv_offload/types.zig");
-const sched = @import("../arch/sched.zig");
+const sched = @import("../arch/sched_parked.zig");
 const log = @import("../log.zig");
 const metrics = @import("../status.zig");
-const scheduler_mod = @import("../scheduler/slot.zig");
 const forward_refusal = @import("../forward_refusal.zig");
 const request_media = @import("../media_types.zig");
 const vision_queue = @import("../media_types.zig");
 const arch_media = @import("../arch/media.zig");
-const slot_admission = @import("../slot_admission.zig");
+const services_mod = @import("../scheduler/services.zig");
 const model_registry = @import("../model_registry.zig");
 const kv_quant = @import("../kv_quant.zig");
 const pc = @import("../prefix_cache.zig");
 const arch_flags = @import("../arch/flags.zig");
 const billing_types = @import("types.zig");
 const split = @import("../unit_split.zig");
-const engine_call = @import("../engine_call.zig");
+const engine_call = @import("engine_call.zig");
 
 const ModelConfig = model_mod.ModelConfig;
 pub const mb: u64 = 1 << 20;
@@ -336,33 +335,7 @@ pub fn kvRefusalImpl(buf: []u8, config: *const ModelConfig, kv: kv_quant.KVQuant
 
 /// What a request reserves on its load's ledger, priced once by `reservation`: every reader of a request's bill (its
 /// admission, the connection thread's check, the scheduler's hold, a refusal's figures) reads this.
-pub const Reservation = struct {
-    /// The load's terms at the request's reach (prompt and max_tokens), device.
-    reach: u64,
-    projection: u64 = 0,
-    /// The rows its images' encode writes, device.
-    encode: u64 = 0,
-    /// Its images' decoded pixels, host.
-    media: u64 = 0,
-
-    /// What goes on the ledger's `state` line.
-    pub fn state(r: Reservation) u64 {
-        return r.reach +| r.encode +| r.projection;
-    }
-
-    pub fn total(r: Reservation) u64 {
-        return r.state() +| r.media;
-    }
-
-    fn take(r: Reservation, l: *ledger.Ledger, why: *ledger.Refusal) error{OverBudget}!void {
-        try l.reserveMany(&.{ .{ .state, r.state() }, .{ .media, r.media } }, why);
-    }
-
-    fn give(r: Reservation, l: *ledger.Ledger) void {
-        l.release(.state, r.state());
-        l.release(.media, r.media);
-    }
-};
+pub const Reservation = ledger.Reservation;
 
 /// A request's bill on a load on the ledger, from the terms the load fixed (`Ledger.terms`) and the media it brings.
 pub fn reservation(config: *const ModelConfig, prompt_len: usize, max_tokens: u32, media: ?*const vision_queue.DeferredMedia) Reservation {
@@ -445,7 +418,7 @@ pub fn holdBillProtecting(
     max_tokens: u32,
     media: ?*const vision_queue.DeferredMedia,
     protect_ids: []const u64,
-) ?slot_admission.MemoryBill {
+) ?services_mod.MemoryBill {
     const l = config.static_ledger orelse return null;
     const r = reservation(config, prompt_len, max_tokens, media);
     const protected = if (model) |m| protectedParkedBytes(m, protect_ids) else 0;
@@ -597,11 +570,11 @@ pub fn syncParkedImpl(entry: *model_registry.LoadedModel) void {
 /// the reservation taken, and free RAM checked as an advisory warning only (never refuses a request within budget;
 /// macOS may compress or swap other apps' memory, #109). Inference thread, before the request allocates anything, its
 /// encode included.
-pub fn admit(slot: *scheduler_mod.Slot) error{PrefillDoesNotFit}!void {
+pub fn admit(slot: anytype) error{PrefillDoesNotFit}!void {
     return admitProtecting(slot, &.{});
 }
 
-pub fn admitProtecting(slot: *scheduler_mod.Slot, protect_ids: []const u64) error{PrefillDoesNotFit}!void {
+pub fn admitProtecting(slot: anytype, protect_ids: []const u64) error{PrefillDoesNotFit}!void {
     const config = slot.model.config orelse return;
     const l = config.static_ledger orelse return;
     // A slot holds one reservation: a prefill run again (a retry) is admitted again from nothing.
@@ -660,7 +633,7 @@ pub var over_park_alarms_for_test: u64 = 0;
 /// that left mid-decode never reaches the first): its reservation and the state it took over give way to what the model
 /// now parks for the next one (`parkedBytes`), in one step. A slot that holds no reservation (never
 /// admitted, or already ended) changes nothing. State held past the bill is said, by name.
-pub fn requestEnded(slot: *scheduler_mod.Slot) void {
+pub fn requestEnded(slot: anytype) void {
     const config = slot.model.config orelse return;
     const l = config.static_ledger orelse return;
     const r = slot.ledger orelse return;

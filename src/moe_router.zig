@@ -1,26 +1,26 @@
 const mlx_util = @import("tensor_util.zig");
 const msl = @import("kernels/msl/moe_router.zig");
-const trunk = @import("trunk.zig");
+const trunk_types = @import("trunk_types.zig");
 const std = @import("std");
 const mlx = @import("tensor.zig");
-const test_support = @import("test_support.zig");
+const test_support = @import("tensor_helpers_test.zig");
 const testReadF32 = test_support.testReadF32;
 const log = @import("log.zig");
 const testing = std.testing;
 const verify_moe = @import("verify_moe.zig");
 const qmatmulBits = verify_moe.qmatmulBits;
-const Trunk = trunk.Trunk;
+const MoeRouting = trunk_types.MoeRouting;
 const transposeBf16Weight = mlx_util.transposeBf16Weight;
 
 const routerRefRow = test_support.routerRefRow;
 
-pub fn moeRoutingChain(router_logits: mlx.mlx_array, k: c_int, s: mlx.mlx_stream) !Trunk.MoeRouting {
+pub fn moeRoutingChain(router_logits: mlx.mlx_array, k: c_int, s: mlx.mlx_stream) !MoeRouting {
     return moeRoutingChainOn(router_logits, router_logits, k, s);
 }
 
 /// `moeRoutingChain` with the top-k picked on `select` while the weights stay the softmax of `router_logits`
 /// (renormalized over the picked experts): a pick that leans on something the weights must not.
-pub fn moeRoutingChainOn(router_logits: mlx.mlx_array, select: mlx.mlx_array, k: c_int, s: mlx.mlx_stream) !Trunk.MoeRouting {
+pub fn moeRoutingChainOn(router_logits: mlx.mlx_array, select: mlx.mlx_array, k: c_int, s: mlx.mlx_stream) !MoeRouting {
     var neg_logits = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(neg_logits);
     try mlx.check(mlx.mlx_negative(&neg_logits, select, s));
@@ -152,16 +152,7 @@ fn moeRouterThreadGroup(num_experts: c_int) c_int {
 /// decode (1,1,8192) — and the mislabeled activation killed the server in the
 /// dense down-proj matmul. Every cached config key whose config bakes an
 /// input-derived shape uses this instead of derived products.
-pub const ShapeKey = struct {
-    dims: [8]c_int = @splat(0),
-    len: u8 = 0,
-    pub fn from(sh: []const c_int) ShapeKey {
-        var key = ShapeKey{};
-        for (sh, 0..) |d, i| key.dims[i] = d;
-        key.len = @intCast(sh.len);
-        return key;
-    }
-};
+pub const ShapeKey = trunk_types.ShapeKey;
 
 const RouterCfgKey = struct {
     shape: ShapeKey,
@@ -201,7 +192,7 @@ pub fn moeRouterTopK(
     out_dtype: mlx.mlx_dtype,
     n_group: c_int,
     topk_group: c_int,
-) !?Trunk.MoeRouting {
+) !?MoeRouting {
     return moeRouterTopKGate(s, logits, bias, k, mode, route_norm, route_scale, out_dtype, n_group, topk_group, null);
 }
 
@@ -217,7 +208,7 @@ pub fn moeRouterTopKGate(
     n_group: c_int,
     topk_group: c_int,
     gate: ?RouterGate,
-) !?Trunk.MoeRouting {
+) !?MoeRouting {
     if (!moeRouterFusedEnabled()) return null;
     _ = bias;
     _ = route_scale;

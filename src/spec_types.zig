@@ -3,14 +3,14 @@
 const std = @import("std");
 const shared_cell = @import("shared_cell.zig");
 const mlx = @import("tensor.zig");
-const mtp_mod = @import("mtp.zig");
 const depth_bounds = @import("mtp_depth_bounds.zig");
+const mtp_types = @import("mtp_types.zig");
 const spec_cost_gate = @import("spec_cost_gate.zig");
 const spec_kind = @import("spec_kind.zig");
 const spec_core = @import("spec/types.zig");
 
 /// A head's last healthy acceptance surface; it dies with the head, so a seed never crosses models.
-pub const EvSeed = struct { accept: [mtp_mod.MAX_DEPTH]f32, m_lo: u32 };
+pub const EvSeed = struct { accept: [depth_bounds.default_max_depth]f32, m_lo: u32 };
 
 /// Optional local-window cap on an MTP head's committed history (e.g. RAM-only MTP under SSD KV offload):
 /// `prompt_prime` prompt tail rows kept during prefill, `max_tokens` ceiling before resetting the head window.
@@ -203,8 +203,8 @@ pub const MtpTrace = struct {
     accepted: u64 = 0,
     extended: u32 = 0,
     /// Per draft index: rounds that drafted index i / accepted it.
-    drafted_idx: [mtp_mod.MAX_DEPTH]u32 = @splat(0),
-    accepted_idx: [mtp_mod.MAX_DEPTH]u32 = @splat(0),
+    drafted_idx: [mtp_types.MAX_DEPTH]u32 = @splat(0),
+    accepted_idx: [mtp_types.MAX_DEPTH]u32 = @splat(0),
 
     pub fn add(self: *MtpTrace, phase: Phase, dur_ns: u64) void {
         self.ns[@backingInt(phase)] += dur_ns;
@@ -222,7 +222,7 @@ pub const MtpTrace = struct {
         self.accepted += accepted_n;
         if (was_extended) self.extended += 1;
         var i: usize = 0;
-        while (i < drafted_n and i < mtp_mod.MAX_DEPTH) : (i += 1) {
+        while (i < drafted_n and i < mtp_types.MAX_DEPTH) : (i += 1) {
             self.drafted_idx[i] += 1;
             if (i < accepted_n) self.accepted_idx[i] += 1;
         }
@@ -233,7 +233,7 @@ pub const MtpTrace = struct {
     pub fn accIdxStr(self: *const MtpTrace, buf: []u8) []const u8 {
         var w: std.Io.Writer = .fixed(buf);
         var i: usize = 0;
-        while (i < mtp_mod.MAX_DEPTH and self.drafted_idx[i] > 0) : (i += 1) {
+        while (i < mtp_types.MAX_DEPTH and self.drafted_idx[i] > 0) : (i += 1) {
             w.print("{s}{d:.2}", .{ if (i == 0) "" else "/", @as(f64, @floatFromInt(self.accepted_idx[i])) / @as(f64, @floatFromInt(self.drafted_idx[i])) }) catch break;
         }
         return w.buffered();
@@ -334,7 +334,7 @@ pub const MtpHistStash = struct {
     /// stale draft tail past it.
     off0: usize,
     /// `ids` on the host (the MiMo head records committed tokens).
-    host_ids: [mtp_mod.MAX_DEPTH + 1]u32 = undefined,
+    host_ids: [mtp_types.MAX_DEPTH + 1]u32 = undefined,
 
     pub fn deinit(self: *MtpHistStash) void {
         _ = mlx.mlx_array_free(self.ids);
@@ -374,7 +374,7 @@ pub const MtpPreDraft = struct {
     /// Host draft ids, filled at the Phase 4b sync. len = plan.m_hi.
     drafts: []u32,
     /// Lazy `[1]` int32 draft ids; [0..n_drafted) valid.
-    draft_arrs: [mtp_mod.MAX_DEPTH]mlx.mlx_array,
+    draft_arrs: [mtp_types.MAX_DEPTH]mlx.mlx_array,
     n_drafted: u32,
     /// Rows the head's first step reads (the stash plus t1); 0 for a lookup chain.
     head_input_rows: u32 = 1,

@@ -1422,7 +1422,7 @@ test "--ssd-prefetch is an integer 0..100, the flag outranks the model setting a
     for ([_][]const u8{ "0", "65", "100", "065" }) |ok| try t.expect(parseSsdPrefetch(ok) != null);
     try t.expectEqual(@as(?u8, 65), parseSsdPrefetch("65"));
     for ([_][]const u8{ "101", "-1", "abc", "", "6.5", "+5", " 5", "1000", "256" }) |bad| try t.expectEqual(@as(?u8, null), parseSsdPrefetch(bad));
-    try t.expectEqual(model.SsdPrefetchMode.auto, model.parseSsdPrefetchMode("auto").?);
+    try t.expectEqual(@import("model_settings.zig").SsdPrefetchMode.auto, model.parseSsdPrefetchMode("auto").?);
     try t.expectEqual(@as(u8, 65), model.parseSsdPrefetchMode("65").?.pct);
     try t.expect(model.parseSsdPrefetchMode("auto65") == null);
     var c = ModelConfig{};

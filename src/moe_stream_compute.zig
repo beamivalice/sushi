@@ -1,20 +1,22 @@
 const mlx_util = @import("tensor_util.zig");
 const msl = @import("kernels/msl/moe_stream_compute.zig");
-const trunk = @import("trunk.zig");
+const layer_weights = @import("layer_weights.zig");
+const trunk_kernels = @import("trunk_kernels.zig");
+const verify_qmm = @import("verify_qmm.zig");
 const trunk_helpers_test = @import("trunk_helpers_test.zig");
 const std = @import("std");
 const expert_plan = @import("expert_plan.zig");
 const imatrix_capture = @import("imatrix.zig");
 const mlx = @import("tensor.zig");
-const test_support = @import("test_support.zig");
+const test_support = @import("tensor_helpers_test.zig");
 const testReadF32 = test_support.testReadF32;
 const model_mod = @import("model.zig");
 const log = @import("log.zig");
 const QuantMode = model_mod.QuantMode;
 const testing = std.testing;
-const MoeMlpWeights = trunk.MoeMlpWeights;
+const MoeMlpWeights = layer_weights.MoeMlpWeights;
 const SeErr = trunk_helpers_test.SeErr;
-const fusedSwiGLU = trunk.fusedSwiGLU;
+const fusedSwiGLU = trunk_kernels.fusedSwiGLU;
 const seBf16 = trunk_helpers_test.seBf16;
 const seFillBf16 = trunk_helpers_test.seFillBf16;
 const seHash = trunk_helpers_test.seHash;
@@ -469,39 +471,8 @@ pub fn streamedExpertCompute(s: mlx.mlx_stream, op: StreamedExpertOperands, rows
     return streamedExpertWeightedReduce(s, down_out, op.weights);
 }
 
-fn isMxfp8Compat(mode: QuantMode, bi: mlx.mlx_array, bits: u32, group_size: u32) bool {
-    return mode == .mxfp8 or (mode == .affine and bi.ctx == null and bits == 8 and group_size == 32);
-}
-
-pub fn gatherExpertMm(res: *mlx.mlx_array, x: mlx.mlx_array, w: mlx.mlx_array, sc: mlx.mlx_array, bi: mlx.mlx_array, lhs_idx: mlx.mlx_array, rhs_idx: mlx.mlx_array, bits: u32, group_size: u32, mode: QuantMode, sorted: bool, s: mlx.mlx_stream) !void {
-    if (sc.ctx == null) {
-        // mlx 0.31.2's `mlx_gather_mm` returns WRONG results with sorted_indices=true
-        // for the dense (non-quantized) path — the quantized `mlx_gather_qmm` honors
-        // the flag correctly, but the dense kernel does not. The sorted-indices flag is
-        // only a performance hint (rhs_indices ARE sorted here), so forcing false is
-        // always numerically correct; it just forgoes the sorted-stream optimization.
-        // Without this, dense bf16 MoE prefill (the sorted path, S>1) produced fluent
-        // but semantically-wrong output (e.g. a bf16 MoE calling clean prompts
-        // "jumbled"). Verified byte-identical to mlx-lm once forced false. `sorted` is
-        // still honored by the quantized branch below, where gather_qmm handles it
-        // correctly.
-        try mlx.check(mlx.mlx_gather_mm(res, x, w, lhs_idx, rhs_idx, false, s));
-    } else {
-        if (mode == .affine and bi.ctx != null) {
-            if (try affine_int8_nax.gatherMatmul(s, x, w, sc, bi, lhs_idx, rhs_idx, bits, group_size, sorted)) |gy| {
-                defer _ = mlx.mlx_array_free(gy);
-                try mlx.check(mlx.mlx_array_set(res, gy));
-                return;
-            }
-        } else if (!@import("fp8_block.zig").shared().reference_route and sorted and lhs_idx.ctx == null and isMxfp8Compat(mode, bi, bits, group_size)) {
-            if (try @import("fp8_int8_nax.zig").gatherMxfp8Matmul(s, x, w, sc, lhs_idx, rhs_idx, sorted)) |out| {
-                res.* = out;
-                return;
-            }
-        }
-        try mlx.check(mlx.mlx_gather_qmm(res, x, w, sc, bi, lhs_idx, rhs_idx, true, mlx.mlx_optional_int.some(@intCast(group_size)), mlx.mlx_optional_int.some(@intCast(bits)), mode.cstr(), sorted, s));
-    }
-}
+const isMxfp8Compat = verify_qmm.isMxfp8Compat;
+pub const gatherExpertMm = verify_qmm.gatherExpertMm;
 
 pub fn gatherPairExpertMm(
     res0: *mlx.mlx_array,

@@ -4,113 +4,33 @@
 //! `src/arch/vtable.zig`, and `src/arch/sched.zig`. NEVER imports `src/scheduler.zig`,
 //! `src/scheduler/*`, `src/model_registry.zig`, `src/arch/registry.zig`, or any `src/<arch>/`.
 const std = @import("std");
-const handles = @import("handles.zig");
-const meta = @import("meta.zig");
-const prefix_aux = @import("prefix_aux_types.zig");
+const sched_abi = @import("sched_abi.zig");
 const model = @import("../model.zig");
 const trunk = @import("../trunk.zig");
 const model_handle = @import("../model_handle.zig");
 const generate = @import("../generate.zig");
 const pc = @import("../prefix_cache.zig");
 const kv_disk_cache = @import("../kv_disk_cache.zig");
-const kv_quant = @import("../kv_quant.zig");
 const prefix_policy = @import("../prefix_policy.zig");
 const sampler = @import("../sampler.zig");
-const sched_policy = @import("../sched_policy.zig");
 
-pub const Tag = meta.Tag;
-pub const NativeRequest = handles.SlotRequest;
-pub const TickClass = sched_policy.TickClass;
-
-/// Whether and when an arch records a thought restore point behind `</think>`.
-pub const ThoughtPoint = enum {
-    off,
-    always,
-    /// Only a request that runs the arch's MTP head.
-    with_mtp,
-};
-
-/// Per-config facts the scheduler reads on every tick, so a slot holds them from admission (`Slot.facts`).
-pub const Facts = struct {
-    /// Batched rows pad to the attention layers' true kv length, and the pad-waste cap sorts by it.
-    long_ctx: bool = false,
-    /// With an SSD tier behind the cache, a request lists at most `SSM_RESIDENT_MAX` checkpoints.
-    caps_ssm_checkpoints: bool = false,
-    thought_point: ThoughtPoint = .off,
-    /// Admission bills the request's recurrent checkpoints, and fewer where they do not fit.
-    bills_checkpoints: bool = false,
-    /// A write-through prefill moves each checkpoint to SSD and drops its RAM copy.
-    releases_checkpoints: bool = false,
-    /// A restore point is a full copy of the state, so it goes to SSD however short the new span.
-    always_write_through: bool = false,
-    /// The rows one batched forward carries, when the arch bounds it (`rowCap`).
-    row_cap: ?usize = null,
-    /// A batched group's forward pads every slot to the longest (`padsBatch`).
-    pads_batch: bool = true,
-};
-
-/// The batched kernel a group takes this tick. `arm` is the arch's own id for it, handed back to `batchedForward`.
-pub const BatchArm = struct {
-    arm: u8 = 0,
-    /// Rows are positioned by each slot's `moe_seq_offset`, not by `cache.step`.
-    moe_positions: bool = true,
-    /// The batched forward leaves each slot's `moe_seq_offset` where it was; the tick moves it by one.
-    advances_offset: bool = true,
-};
-
-/// Where a hot-cache lookup restores an arch whose state is not the slot's SSM entries.
-pub const RestoreTarget = struct {
-    rec: pc.Recurrent,
-    /// The restore carries the MTP head's history.
-    takes_mtp: bool = false,
-    /// The restore log line's prefix.
-    log_tag: []const u8 = "[prefix]",
-};
-
-/// Serving memory requirement summary computed during model preflight/load.
-pub const LoadServingBill = struct {
-    requested_context: u32,
-    needed: u64,
-    max_context: u32,
-    kv_bits: u64,
-    chunk: u64,
-};
-
-/// Callback computing a model's serving memory requirement at a given budget.
-pub const LoadServingBillFn = *const fn (config: *const model.ModelConfig, budget: u64) ?LoadServingBill;
-
-/// What a loaded model's cold-load bill needs from the loader.
-pub const ColdLoad = struct {
-    io: std.Io,
-    allocator: std.mem.Allocator,
-    config: *model.ModelConfig,
-    path: []const u8,
-    load_vision: bool,
-    mtp_on: bool,
-    load_serving_bill: ?LoadServingBillFn = null,
-};
-
-/// The committed MTP head of an arch whose head rides the trunk's own cache.
-pub const HeadParts = struct {
-    entry: ?*const trunk.SSMCacheEntry = null,
-    pos_base: c_int = 0,
-    marks: []const prefix_aux.QsaHeadMark = &.{},
-};
-
-/// What one forward of a Sushi Cooler load carries: its rows, and at one, why.
-pub const CoolerRows = struct {
-    rows: usize,
-    /// Why the load serves one row; null when it serves more.
-    why: ?[]const u8 = null,
-    /// What serving more rows costs or changes, for the load line; null when nothing.
-    note: ?[]const u8 = null,
-};
-
-/// An arch-explicit decode row cap below the hardware joined-row ceiling (`hwJoinedRowsMax`), with the reason.
-pub const RowCapOverride = struct {
-    rows: usize,
-    why: []const u8,
-};
+pub const Tag = sched_abi.Tag;
+pub const NativeRequest = sched_abi.NativeRequest;
+pub const TickClass = sched_abi.TickClass;
+pub const BatchCtxOpaque = sched_abi.BatchCtxOpaque;
+pub const LoadedViewOpaque = sched_abi.LoadedViewOpaque;
+pub const SlotViewOpaque = sched_abi.SlotViewOpaque;
+pub const SlotConstViewOpaque = sched_abi.SlotConstViewOpaque;
+pub const ThoughtPoint = sched_abi.ThoughtPoint;
+pub const Facts = sched_abi.Facts;
+pub const BatchArm = sched_abi.BatchArm;
+pub const RestoreTarget = sched_abi.RestoreTarget;
+pub const LoadServingBill = sched_abi.LoadServingBill;
+pub const LoadServingBillFn = sched_abi.LoadServingBillFn;
+pub const ColdLoad = sched_abi.ColdLoad;
+pub const HeadParts = sched_abi.HeadParts;
+pub const CoolerRows = sched_abi.CoolerRows;
+pub const RowCapOverride = sched_abi.RowCapOverride;
 
 /// Hardware ceiling on joined decode rows:
 /// 64 with matrix units (NAX; EXL3 chunks 17..64 over its 16-row BF16 / 32-row INT8 arms), 16 without (SIMD).
@@ -165,25 +85,15 @@ pub fn joinedCoolerRows(spec: JoinedRowsSpec) CoolerRows {
     };
 }
 
-/// What admission asks a model's parked state for: the bytes a waiting request is short of, and its prompt, whose own
-/// conversation an arch that parks several gives up last.
-pub const ParkedAsk = struct {
-    bytes: u64 = std.math.maxInt(u64),
-    prompt: []const u32 = &.{},
-    has_tools: bool = false,
-    media_limits: kv_disk_cache.MediaLimits = .{},
-    kv: ?kv_quant.KVQuantConfig = null,
-    protect_ids: []const u64 = &.{},
-};
-
-/// Minimal scheduler context passed to arch `publishLive` hooks without exposing `*Scheduler`.
-pub const PublishCtx = struct {
-    io: std.Io,
-    live_unflushed: *std.atomic.Value(bool),
-};
+pub const ParkedAsk = sched_abi.ParkedAsk;
+pub const PublishCtx = sched_abi.PublishCtx;
 
 /// Minimal scheduler context passed to arch `batchedForward` hooks without exposing `*Scheduler`.
 pub const BatchCtx = struct {
+    pub inline fn toOpaqueConst(self: *const BatchCtx) *const BatchCtxOpaque {
+        return @ptrCast(self);
+    }
+
     io: std.Io,
     sch_raw: ?*anyopaque = null,
     publish_spec_block_fn: ?*const fn (sch_raw: *anyopaque, slot_raw: *anyopaque, gen: *generate.Generator, tokens: []const u32) void = null,
@@ -197,6 +107,10 @@ pub const BatchCtx = struct {
 
 /// Minimal view of a `model_registry.LoadedModel` passed across the arch boundary without importing `model_registry.zig`.
 pub const LoadedView = struct {
+    pub inline fn toOpaqueConst(self: *const LoadedView) *const LoadedViewOpaque {
+        return @ptrCast(self);
+    }
+
     raw: ?*anyopaque = null,
     config: ?*const model.ModelConfig = null,
     trunk: ?*trunk.Trunk = null,
@@ -215,6 +129,9 @@ pub const LoadedView = struct {
 /// Arch schedulers and `group_sched` operate purely on `*SlotView` / `*const SlotView`,
 /// never importing `src/scheduler.zig`, `src/scheduler/*`, or `src/model_registry.zig`.
 pub const SlotView = struct {
+    pub inline fn toOpaque(self: *SlotView) *SlotViewOpaque {
+        return @ptrCast(self);
+    }
     /// Underlying `*Slot` pointer (opaque identity for checkout/owner comparison).
     raw: *anyopaque,
     /// Original index inside the caller's batch slice (used by `arch/sched.batchedForward` to map back).
@@ -318,6 +235,9 @@ pub const SlotView = struct {
 
 /// Read-only view of a `Slot` constructed from `*const Slot` without `@constCast`.
 pub const SlotConstView = struct {
+    pub inline fn toOpaqueConst(self: *const SlotConstView) *const SlotConstViewOpaque {
+        return @ptrCast(self);
+    }
     orig_idx: u16 = 0,
     model: LoadedView = .{},
     allocator: std.mem.Allocator = undefined,
@@ -366,14 +286,4 @@ pub const SlotConstView = struct {
     }
 };
 
-pub const RequestChunkFn = *const fn (
-    config: *const model.ModelConfig,
-    prompt_len: usize,
-    max_tokens: u32,
-    kv_cfg: trunk.KVQuantConfig,
-    unchunked_prefill: bool,
-    warm_matched: u64,
-    warm_capacity: u64,
-    warm_will_donate: bool,
-    enable_mtp: bool,
-) u32;
+pub const RequestChunkFn = sched_abi.RequestChunkFn;

@@ -10,8 +10,8 @@ const chains = @import("tensor/chains.zig");
 const mlx = @import("tensor.zig");
 const arch_kernels = @import("arch/config.zig");
 const kv_cache = @import("kv_cache.zig");
-const model_handle = @import("model_handle.zig");
-const ForwardCtx = model_handle.ForwardCtx;
+const trunk_types = @import("trunk_types.zig");
+const ForwardCtx = trunk_types.ForwardCtx;
 const mlx_util = @import("tensor_util.zig");
 const ssm_cache = @import("ssm_cache.zig");
 const verify_moe = @import("verify_moe.zig");
@@ -97,7 +97,7 @@ const trunk_ops = @import("trunk_ops.zig");
 
 /// Result type for the MoE routing helpers. Both fields are owned arrays —
 /// caller is responsible for freeing them.
-pub const MoeRouting = struct { inds: mlx.mlx_array, norm_scores: mlx.mlx_array, gate_logit: mlx.mlx_array = .{ .ctx = null } };
+pub const MoeRouting = trunk_types.MoeRouting;
 
 /// Reference implementation of the MoE routing chain (used both as fallback
 /// and as the body the compiled closure traces). Returns owned `inds` +
@@ -1456,7 +1456,7 @@ pub fn moeMLP2WithRouterMode(self: *Trunk, router_x: mlx.mlx_array, expert_x_in:
             defer _ = mlx.mlx_array_free(k_arr);
             try mlx.check(mlx.mlx_floor_divide(&lhs_idx, order, k_arr, self.s));
         } else {
-            trunk.mtp_verify_kernel_calls[2] +%= 1;
+            verify_moe.mtp_verify_kernel_calls[2] +%= 1;
             const Once = struct {
                 var logged = false;
             };

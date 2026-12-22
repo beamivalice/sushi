@@ -33,13 +33,13 @@ fn vtUsesDrafterRounds(vt: *const vtable.ArchVTable) bool {
 /// One `drafter_round.Rounds` step (DSpark / Step-5 MTP-3), dispatched via `ArchVTable`.
 pub fn nextDrafterRound(gen: *Generator, allocator: std.mem.Allocator) !?Generator.DrafterStepResult {
     const f = vtable.get(gen.xfm.arch).spec_rounds.next_drafter_round orelse return error.SpecDecodeUnsupported;
-    return f(gen, allocator).unwrap();
+    return f(gen.toOpaque(), allocator).unwrap();
 }
 
 /// Resumes a `drafter_round.Rounds` slot after a forced commit (e.g. think-bound closer).
 pub fn drafterResumeAfterForced(gen: *Generator, allocator: std.mem.Allocator) !drafter_rows.Resume {
     const f = vtable.get(gen.xfm.arch).spec_rounds.drafter_resume_after_forced orelse return .refused;
-    return f(gen, allocator).unwrap();
+    return f(gen.toOpaque(), allocator).unwrap();
 }
 
 /// One autoregressive MTP round.

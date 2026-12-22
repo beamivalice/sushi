@@ -21,6 +21,8 @@ pub inline fn currentPtr() *?*Runtime {
     return current_cell.get();
 }
 
+pub const RuntimeOpaque = @import("adaptive_serving_types.zig").RuntimeOpaque;
+
 pub const Runtime = struct {
     scheduler: *Scheduler,
     config: cfg.Config,
@@ -32,6 +34,14 @@ pub const Runtime = struct {
     group_model: ?*Loaded = null,
     serving_group: std.atomic.Value(?*Loaded) = .init(null),
 
+    pub inline fn toOpaque(self: *Runtime) *RuntimeOpaque {
+        return @ptrCast(self);
+    }
+
+    pub inline fn fromOpaque(raw: *RuntimeOpaque) *Runtime {
+        return @ptrCast(@alignCast(raw));
+    }
+
     pub fn init(self: *Runtime, sch: *Scheduler, config: cfg.Config) void {
         self.config = config;
         self.initServices(sch);
@@ -40,7 +50,7 @@ pub const Runtime = struct {
     /// Initializes the runtime around an already-populated `self.config` in place, so pointers to
     /// `self.config.profiles` published ahead of `Scheduler.init` remain stable.
     pub fn initServices(self: *Runtime, sch: *Scheduler) void {
-        if (comptime split.call_engine_extern) return @import("engine_call.zig").adaptiveInitServices(self, sch);
+        if (comptime split.call_engine_extern) return @import("engine_call.zig").adaptiveInitServices(self.toOpaque(), sch);
         return initServicesImpl(self, sch);
     }
 
@@ -98,7 +108,7 @@ pub const Runtime = struct {
             @import("log.zig").warn("[cache-transfer] parkExportsForUnload setup failed: {s}\n", .{@errorName(err)});
             return;
         };
-        const n = arch.parkAll(arch_sched.loadedView(entry), self.scheduler.allocator, io, &self.parked_exports, .{ .ctx = self, .acquire = reserveParkCb, .relinquish = relinquish });
+        const n = arch_sched.parkAll(arch_sched.loadedView(entry), self.scheduler.allocator, io, &self.parked_exports, .{ .ctx = self, .acquire = reserveParkCb, .relinquish = relinquish });
         if (n == 0) {
             self.parked_exports.clear(io);
         } else {
@@ -355,7 +365,7 @@ fn onAbortCb(ctx: *anyopaque, n: u64) err_name.Result(void) {
 }
 
 pub fn service(rt: *Runtime) transfer.Service {
-    if (comptime split.call_engine_extern) return @import("engine_call.zig").adaptiveService(rt);
+    if (comptime split.call_engine_extern) return @import("engine_call.zig").adaptiveService(rt.toOpaque());
     return serviceImpl(rt);
 }
 
@@ -458,9 +468,9 @@ const SnapshotWork = struct {
         const lm = try w.rt.holdDefault();
         defer w.rt.scheduler.registry.releaseStatus(lm);
         if (w.input) |view| {
-            try arch.attach(arch_sched.loadedView(lm), w.session, view, budget(w.rt), if (w.rt.config.profiles) |*reg| reg else null);
+            try arch_sched.attach(arch_sched.loadedView(lm), w.session, view, budget(w.rt), if (w.rt.config.profiles) |*reg| reg else null);
             @import("module_root").engine_backend.scheduler.publishHotCacheResidency(w.rt.scheduler);
-        } else w.output = try arch.capture(arch_sched.loadedView(lm), w.allocator, w.session, budget(w.rt));
+        } else w.output = try arch_sched.capture(arch_sched.loadedView(lm), w.allocator, w.session, budget(w.rt));
     }
 
     fn run(ctx: *anyopaque) void {

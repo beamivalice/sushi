@@ -549,7 +549,7 @@ test "settingsFit: arch borrows the config's model_type, so a row keeps its own 
 
 test "--ssd-prefetch is refused where there is no expert prefetcher, before the weights load, and its model setting is ignored there" {
     if (!built("deepseek_v41")) return error.SkipZigTest;
-    for ([_]model.SsdPrefetchMode{ .{ .pct = 50 }, .auto }) |mode| {
+    for ([_]@import("../model_settings.zig").SsdPrefetchMode{ .{ .pct = 50 }, .auto }) |mode| {
         const use = LaunchFlagUse{ .ssd_prefetch = true };
         var dsv41 = model.ModelConfig{ .model_type = "deepseek_v41", .ssd_prefetch = mode };
         dsv41.overrides.ssd_prefetch = 30;

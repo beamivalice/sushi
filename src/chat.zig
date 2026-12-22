@@ -1,7 +1,7 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const shared_cell = @import("shared_cell.zig");
-const media_mode = @import("arch/chat.zig");
+const chat_types = @import("chat_types.zig");
 const effort_mod = @import("effort.zig");
 const arch_chat = @import("arch/chat.zig");
 const template_engine = @import("template/template.zig");
@@ -15,72 +15,12 @@ const tool_syntax = @import("tool_syntax.zig");
 const Tokenizer = tokenizer_mod.Tokenizer;
 const think_tags = @import("think_tags.zig");
 
-pub const ToolCall = struct {
-    id: []const u8,
-    name: []const u8,
-    arguments: []const u8, // JSON string
-};
-
-/// Client-requested image detail level (`image_url.detail` / `input_image.detail`).
-pub const ImageDetail = enum { auto, low, high };
-
-/// Raw image pixel data for vision encoder (float32, CHW format).
-pub const ImageData = struct {
-    pixels: []const u8, // merge-order patches [N*1536*4] for a patch-grid tower.
-    width: u32,
-    height: u32,
-    // Full patch grid (h=resized_H/patch, w=resized_W/patch): `pixels` holds the
-    // processor's merge-order pixel_values. Every served processor plans one.
-    grid_h: u32 = 0,
-    grid_w: u32 = 0,
-    /// `pixels` is still the encoded file (JPEG/PNG/WebP) and `width`/`height`/`grid_*` are the plan the
-    /// processor will reach; the tower's turn decodes it, so a request holds the compressed bytes only.
-    undecoded: bool = false,
-    /// Client-requested detail level (`"low"` skips Step-5 local sub-crops; `"high"` / `"auto"` use full tiling).
-    detail: ImageDetail = .auto,
-};
-
-/// Per-request image preprocessing selector, derived from the loaded model's
-/// config. Threaded into `parseImageUrlContent`/`decodeImageToPixels` so decode
-/// stays race-safe (no global state) under `--max-concurrent ≥ 2`.
-pub const VisionPreproc = struct {
-    /// Which processor produced `ImageData.pixels`: `none` when no enabled arch claims the config, else one of the
-    /// patch-grid towers (each with its own resize + patch order).
-    mode: media_mode.Mode = .none,
-    patch: u32 = 16,
-    tps: u32 = 2,
-    merge: u32 = 2,
-    min_pixels: u32 = 0,
-    max_pixels: u32 = 0,
-    /// Resize cap and floor are on MERGED tokens rather than raw pixels when non-zero.
-    max_tokens: u32 = 0,
-    max_video_tokens: u32 = 0,
-    min_tokens: u32 = 0,
-    /// dsv41: an image wider than this many heights is stretched into the capped canvas (0 = no cap).
-    max_wh_ratio: u32 = 0,
-};
-
-/// Raw mono 16 kHz audio samples for a unified audio embedder.
-/// Bytes are little-endian float32 PCM; an encoder frames them into 640-sample
-/// tokens (40 ms @ 16 kHz) and projects each straight into language-model space.
-pub const AudioData = struct {
-    samples: []const u8, // Raw float32-LE bytes (n_samples * 4)
-};
-
-/// Qwen3-VL video: pre-patchified pixel_values for ALL `grid_t` temporal-patch
-/// groups, concatenated (see `vision_common.buildPixelValuesVideo` /
-/// `QwenVision.forwardVideo`) — the video-equivalent of `ImageData.pixels`'s
-/// Qwen merge-order layout. `grid_t` is a TEMPORAL PATCH count (raw sampled
-/// frames grouped `tps`-at-a-time), not a raw frame count; `grid_h`/`grid_w`
-/// are the shared per-frame patch grid every frame in the video was resized to.
-pub const VideoData = struct {
-    pixels: []const u8, // merge-order patches [grid_t*(grid_h*grid_w)*feat*4]
-    grid_t: u32,
-    grid_h: u32,
-    grid_w: u32,
-    /// Rate of the pre-sampled input frames. GLM uses it for frame timestamps.
-    fps: f64 = 24,
-};
+pub const ToolCall = chat_types.ToolCall;
+pub const ImageDetail = chat_types.ImageDetail;
+pub const ImageData = chat_types.ImageData;
+pub const VisionPreproc = chat_types.VisionPreproc;
+pub const AudioData = chat_types.AudioData;
+pub const VideoData = chat_types.VideoData;
 
 /// Every role a chat or Responses request may give a message; `canonicalRole` reads each as a template role.
 pub const request_roles = [_][]const u8{ "system", "developer", "user", "assistant", "tool", "function" };
@@ -173,22 +113,8 @@ pub fn foldSystemMessages(allocator: std.mem.Allocator, messages: *std.ArrayList
 /// The most images one request may carry, counted across every message.
 pub const MAX_REQUEST_IMAGES: usize = 1024;
 
-/// Where one image or video sits in `Message.content`: the template renders
-/// its placeholder at byte offset `at`. Parts of a kind consume the message's
-/// `images` / `videos` in order.
-pub const MediaPart = struct {
-    at: usize,
-    kind: Kind,
-
-    pub const Kind = enum { image, video };
-};
-
-pub const PlacedMedia = struct {
-    kind: MediaPart.Kind,
-    start: usize,
-    rows: usize,
-    token_len: usize = 0,
-};
+pub const MediaPart = chat_types.MediaPart;
+pub const PlacedMedia = chat_types.PlacedMedia;
 
 pub const JoinedText = struct { text: []const u8, owned: bool };
 
@@ -229,57 +155,27 @@ pub const TextJoin = struct {
     }
 };
 
-pub const Message = struct {
-    role: []const u8,
-    content: []const u8,
-    tool_calls: ?[]const ToolCall = null,
-    tool_call_id: ?[]const u8 = null,
-    images: ?[]const ImageData = null, // Preprocessed image data for vision
-    videos: ?[]const VideoData = null, // Preprocessed video data for vision
-    audio: ?[]const AudioData = null, // Raw PCM for the unified audio embedder
-    media_parts: ?[]const MediaPart = null,
-    /// Reasoning the client round-trips on assistant HISTORY messages
-    /// (`reasoning_content`/`reasoning` on chat completions, `thinking`
-    /// blocks on /v1/messages). Templates that persist reasoning across
-    /// turns read it; templates that strip history reasoning
-    /// never reference the field and render unchanged.
-    reasoning_content: ?[]const u8 = null,
-    /// DeepSeek-V4.1's quick instruction (`action`, `query`, `authority`, ...): the template opens this message's
-    /// transition with the instruction's own token instead of a plain assistant turn.
-    task: ?[]const u8 = null,
-    /// Who wrote each byte of `content` when the server put it together from its own text and the client's (the tool
-    /// fallbacks); null when all of it is the role's.
-    content_origins: ?[]const template_engine.Run = null,
+pub const Message = chat_types.Message;
 
-    /// A message a client sent with nothing in it: no text, call, media or reasoning. Every surface's reader drops
-    /// one, so a conversation renders the same prompt on each; a tool result is kept, empty or not, and so is a
-    /// reminder turn, whose header is all it carries.
-    pub fn carriesNothing(self: Message) bool {
-        return self.content.len == 0 and self.tool_calls == null and self.images == null and self.videos == null and
-            self.audio == null and self.reasoning_content == null and self.task == null and
-            !std.mem.eql(u8, self.role, "tool") and !std.mem.eql(u8, self.role, "latest_reminder");
-    }
-
-    /// This message as `role`, its content `before ++ content ++ after`: every other field is carried, and its media
-    /// moves with the text it sat in.
-    pub fn derive(self: Message, arena: std.mem.Allocator, role: []const u8, before: []const template_engine.Str, after: []const template_engine.Str) !Message {
-        var b: template_engine.Builder = .{};
-        for (before) |p| try b.append(arena, p);
-        const shift = b.bytes.items.len;
-        try b.append(arena, contentSpans(self));
-        for (after) |p| try b.append(arena, p);
-        var out = self;
-        out.role = role;
-        out.content = b.bytes.items;
-        out.content_origins = b.runs.items;
-        if (self.media_parts) |parts| if (shift > 0) {
-            const moved = try arena.alloc(MediaPart, parts.len);
-            for (parts, moved) |p, *m| m.* = .{ .at = p.at + shift, .kind = p.kind };
-            out.media_parts = moved;
-        };
-        return out;
-    }
-};
+/// `msg` as `role`, its content `before ++ content ++ after`: every other field is carried, and its media
+/// moves with the text it sat in.
+fn deriveMessage(msg: Message, arena: std.mem.Allocator, role: []const u8, before: []const template_engine.Str, after: []const template_engine.Str) !Message {
+    var b: template_engine.Builder = .{};
+    for (before) |p| try b.append(arena, p);
+    const shift = b.bytes.items.len;
+    try b.append(arena, contentSpans(msg));
+    for (after) |p| try b.append(arena, p);
+    var out = msg;
+    out.role = role;
+    out.content = b.bytes.items;
+    out.content_origins = b.runs.items;
+    if (msg.media_parts) |parts| if (shift > 0) {
+        const moved = try arena.alloc(MediaPart, parts.len);
+        for (parts, moved) |p, *m| m.* = .{ .at = p.at + shift, .kind = p.kind };
+        out.media_parts = moved;
+    };
+    return out;
+}
 
 /// Only a template that reads `preserve_thinking` is handed the switch; `--preserve-thinking` and the per-model key do nothing elsewhere.
 pub fn templateTakesPreserveThinking(chat_config: *const ChatConfig) bool {
@@ -1666,7 +1562,7 @@ fn appendTurnInstruction(arena: std.mem.Allocator, messages: []const Message, te
     @memcpy(out[0..messages.len], messages);
     if (messages.len > 0 and std.mem.eql(u8, messages[messages.len - 1].role, "user")) {
         const last = &out[messages.len - 1];
-        last.* = try last.derive(arena, "user", &.{}, if (last.content.len == 0) &.{instruction} else &.{ server("\n\n"), instruction });
+        last.* = try deriveMessage(last.*, arena, "user", &.{}, if (last.content.len == 0) &.{instruction} else &.{ server("\n\n"), instruction });
         return out[0..messages.len];
     }
     out[messages.len] = try synthesized(arena, "user", &.{instruction});
@@ -1724,14 +1620,14 @@ pub fn synthesizeToolFallbackMessages(
     for (messages, 0..) |msg, i| {
         if (tool_prompt) |tp| {
             if (!injected and i == 0 and std.mem.eql(u8, msg.role, "system")) {
-                try out.append(arena, try msg.derive(arena, "system", &.{}, if (msg.content.len > 0) &.{ server("\n\n"), tp } else &.{tp}));
+                try out.append(arena, try deriveMessage(msg, arena, "system", &.{}, if (msg.content.len > 0) &.{ server("\n\n"), tp } else &.{tp}));
                 injected = true;
                 continue;
             }
         }
 
         if (rewrite_tool_role and std.mem.eql(u8, msg.role, "tool")) {
-            try out.append(arena, try msg.derive(arena, "user", &.{server("<tool_response>\n")}, &.{server("\n</tool_response>")}));
+            try out.append(arena, try deriveMessage(msg, arena, "user", &.{server("<tool_response>\n")}, &.{server("\n</tool_response>")}));
             continue;
         }
 
@@ -1749,7 +1645,7 @@ pub fn synthesizeToolFallbackMessages(
                 }) |p| try b.append(arena, p);
             }
             // The calls are inlined as text, so the turn carries them no more.
-            var rewritten = try msg.derive(arena, "assistant", &.{}, &.{b.str()});
+            var rewritten = try deriveMessage(msg, arena, "assistant", &.{}, &.{b.str()});
             rewritten.tool_calls = null;
             try out.append(arena, rewritten);
             continue;

@@ -188,7 +188,7 @@ test "dense rows match MLX on Cooler and on misaligned/strided views, and declin
     try mlx.requireGpu();
     const was = mlx.engine.enabled;
     mlx.engine.enabled = true;
-    defer @import("test_support.zig").restoreEngine(was);
+    defer @import("tensor_helpers_test.zig").restoreEngine(was);
     const a = std.testing.allocator;
     var prng = std.Random.DefaultPrng.init(0x9a11e);
     const rng = prng.random();

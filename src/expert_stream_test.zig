@@ -3031,7 +3031,7 @@ test "expert stream isolates lent_total and Engine.hosted_ticks_total on dedicat
     const t = std.testing;
     const cl = std.atomic.cache_line;
 
-    try t.expectEqual(@as(usize, 0), @intFromPtr(&sut.shared().lent_total) % cl);
+    try t.expectEqual(@as(usize, 0), @intFromPtr(sut.lentTotal()) % cl);
     try t.expect(@alignOf(Engine) >= cl);
     const ticks_line = @offsetOf(Engine, "hosted_ticks_total") / cl;
     inline for (.{

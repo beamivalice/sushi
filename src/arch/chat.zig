@@ -3,13 +3,12 @@
 const std = @import("std");
 const meta = @import("meta.zig");
 const chat_vtable = @import("chat_vtable.zig");
-const config_types = @import("config_types.zig");
-const effort = @import("../effort.zig");
-const chat = @import("../chat.zig");
+const effort = @import("../effort_types.zig");
+const chat = @import("../chat_types.zig");
 
 /// A chat template the arch serves instead of the one in the checkpoint (which does not parse in the engine), and the
 /// atom an image becomes when that template reads `content` as a string.
-pub const Pin = config_types.ChatPin;
+pub const Pin = chat_vtable.ChatPin;
 
 fn tagOfType(model_type: []const u8) ?meta.Tag {
     const tag = meta.ofModelType(model_type) orelse meta.ofConfigType(model_type) orelse return null;

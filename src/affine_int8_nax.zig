@@ -13,7 +13,7 @@ const msl = @import("kernels/msl/affine_int8.zig");
 const mlx = @import("tensor.zig");
 const log = @import("log.zig");
 const nax_gate = @import("nax_gate.zig");
-const test_support = @import("test_support.zig");
+const test_support = @import("tensor_helpers_test.zig");
 const expectError = @import("test_expect.zig").expectError;
 const testing = std.testing;
 

@@ -3,7 +3,7 @@ const kv_quant_config = @import("kv_quant_config.zig");
 const test_note = @import("test_note.zig");
 const io_mod = @import("expert_io.zig");
 const arch_config = @import("arch/config.zig");
-const expert_drop = @import("expert_drop.zig");
+const expert_geometry = @import("expert_geometry.zig");
 const expert_usage = @import("expert_usage.zig");
 const catalog_mod = @import("checkpoint_catalog.zig");
 const expectError = @import("test_expect.zig").expectError;
@@ -19,76 +19,9 @@ pub fn rateGroupMetaBytes(key: []const u8, experts: u64) u64 {
     return experts * rate_group_meta_bytes;
 }
 
-/// What a streamed store bills beyond its mean expert.
-pub const StoreShape = struct {
-    pair1_slabs: ?@import("pair1_slots.zig").Slabs = null,
-    /// The least a layer's cache can hold: one expert of every rate group, in the widest grouped layer.
-    layer_floor_bytes: u64 = 0,
-    /// The engine keeps one union workspace for the grouped layers and one for the uniform ones.
-    union_sets: u8 = 1,
-    /// Each grouped layer's union `Ragged` meta table.
-    union_meta_bytes: u64 = 0,
-    /// Every routed expert with each layer's cache meta table, when every routed layer is rate-grouped; else 0. A
-    /// budget that holds it beside the trunk serves the pack resident (`expert_plan.budgetLedger`).
-    all_bytes: u64 = 0,
-    /// MLX's freed-buffer pool, capped for the load and billed beside the resident terms (`Config.expertPoolBytes`).
-    pool_bytes: u64 = 0,
-    /// The scale vectors of every expert of the rate-grouped layers: what `expert_stream.KeptScales` holds at most.
-    scale_bytes: u64 = 0,
-    /// `scale_bytes` where the load keeps them in host memory (`Config.expertKeepsScales`), billed beside the cache.
-    kept_bytes: u64 = 0,
-};
-
-pub const TpMoeSlice = struct { lo: u32, hi: u32, grains: u32 };
-
-pub const Geometry = struct {
-    layers: u16,
-    experts: u16,
-    hidden: u32,
-    intermediate: u32,
-    /// Absolute layer at which routed expert banks begin; earlier layers stay
-    /// addressable but get no bank (dense prefix).
-    first_moe_layer: u16 = 0,
-    /// Exclusive upper bound on routed expert layers (`[first_moe_layer .. moeEnd())`);
-    /// null defaults to `layers` (no trailing dense layers).
-    last_moe_layer_excl: ?u16 = null,
-    /// Exact count of routed MoE layers when MoE blocks are non-contiguous inside `[first_moe_layer .. moeEnd())`.
-    moe_layer_count: ?u16 = null,
-    /// The arch never asks one route for more distinct experts than a layer's cache holds (it routes in groups of at
-    /// most the cache's slots): the store keeps no union workspace and the fill peak is the cache's.
-    union_within_cache: bool = false,
-    /// The fused BF16 banks' tensor names: `<prefix><layer>.mlp.experts.{gate_up,down}_proj` (Qwen's checkpoint by
-    /// default; some models use `model.layers.`).
-    fused_prefix: []const u8 = "model.language_model.layers.",
-    /// EXL3 halfwords per packed tile (K = n/16); ignored by every other layout.
-    trellis_n: u32 = 64,
-    /// The bank rates the config names decoders for (`Spec.rates`); null admits any up to `trellis_n`.
-    trellis_rates: ?u128 = null,
-    shape: StoreShape = .{},
-    /// `--drop-expert`: experts a layer left unloaded, and which they are (`drop.n == drop_n`; the store refuses one
-    /// without the other).
-    drop_n: u16 = 0,
-    drop: ?*const expert_drop.DropSet = null,
-    /// `expert_quant.tile_order`: the order the pack's routed trellis tensors are stored in.
-    tile_order: expert_trellis.TileOrder = .pack,
-    /// When set, the shard holds unsplit routed experts and the store slices `[lo, hi)` of `grains` on the fly.
-    tp_moe_slice: ?TpMoeSlice = null,
-
-    /// Exclusive upper bound on routed MoE layers (`last_moe_layer_excl orelse layers`).
-    pub fn moeEnd(self: Geometry) u16 {
-        return self.last_moe_layer_excl orelse self.layers;
-    }
-
-    /// True when `layer` carries routed expert banks (`first_moe_layer <= layer < moeEnd()`).
-    pub fn isMoeLayer(self: Geometry, layer: u16) bool {
-        return layer < self.layers and layer >= self.first_moe_layer and layer < self.moeEnd();
-    }
-
-    /// Routed experts a layer that can still be picked.
-    pub fn kept(self: Geometry) u16 {
-        return self.experts - self.drop_n;
-    }
-};
+pub const StoreShape = expert_geometry.StoreShape;
+pub const TpMoeSlice = expert_geometry.TpMoeSlice;
+pub const Geometry = expert_geometry.Geometry;
 
 pub const SourceSpan = pack.SourceSpan;
 
@@ -131,7 +64,7 @@ pub fn isExpertStreamingArch(model_type: []const u8) bool {
 /// with routed experts in every layer.
 /// `mxfp4_w12` and `mxfp4_w12_ragged` are two-matrix MXFP4 routed experts (`layers.S.experts.E.w{1,2}.weight`
 /// or compacted ragged `layers.S.experts.expert_h` + `.offsets`).
-pub const Layout = enum { bf16_individual, bf16_fused, bf16_split, quantized_split, trellis_k4, mxfp4_split, mxfp4_individual, mxfp4_w123, mxfp4_w12, mxfp4_w12_ragged, fp8_individual, pair1_w12 };
+pub const Layout = expert_geometry.Layout;
 
 pub const Component = pack.Component;
 pub const component_count = pack.component_count;
@@ -1297,7 +1230,7 @@ fn pair1Bill(allocator: std.mem.Allocator, catalog: *const CheckpointCatalog, ge
     const sizes = try allocator.alloc(u64, layers * 7);
     defer allocator.free(sizes);
     for (banks, 0..) |bank, i| sizes[i * 7 ..][0..7].* = bank.sizes;
-    const resident = @import("model_weights.zig").WeightArena.plannedMappedBytes(sizes);
+    const resident = @import("model_weights_types.zig").plannedMappedBytesWithPage(sizes, @intCast(io_mod.pageSize()));
     return .{ .expert_bytes = widest, .shape = .{ .union_sets = 0, .all_bytes = resident, .pair1_slabs = slabs } };
 }
 
@@ -2619,4 +2552,52 @@ pub fn testPair1Markers() !void {
     _ = map.remove("layers.13.experts.offsets");
     try map.put(t.allocator, "layers.13.router_biases", "s");
     try t.expectEqual(null, detectW12Layout(wm));
+}
+
+test "bf16_split byte billing and trailing dense layer planning" {
+    const t = std.testing;
+    const ep = @import("expert_plan.zig");
+
+    // 92 layers: dense 0..2 and trailing dense 91 -> 88 routed layers, 36 MiB per expert.
+    const release_geo = Geometry{
+        .layers = 92,
+        .experts = 352,
+        .hidden = 4096,
+        .intermediate = 1536,
+        .first_moe_layer = 3,
+        .last_moe_layer_excl = 91,
+    };
+    const per_release = try ep.expertBytes(2 * release_geo.intermediate, release_geo.hidden, release_geo.intermediate);
+    try t.expectEqual(@as(u64, 36 * 1024 * 1024), per_release);
+    try t.expectEqual(@as(u16, 88), ep.moeLayerCount(release_geo));
+    const plan_release = try ep.cachePlanBytesForGeometry(88 * 16 * per_release, release_geo, per_release);
+    try t.expectEqual(@as(u16, 16), plan_release.slots_per_layer);
+    try t.expectEqual(@as(u64, 88 * 16 * per_release), plan_release.cache_bytes);
+    try t.expectEqual(@as(u64, 352 * per_release), plan_release.workspace_bytes);
+
+    // End-to-end catalog and directory billing on a tiny bf16_split checkpoint with dense prefix + trailing dense.
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    const tiny_geo = Geometry{
+        .layers = 5,
+        .experts = 4,
+        .hidden = 32,
+        .intermediate = 16,
+        .first_moe_layer = 1,
+        .last_moe_layer_excl = 4,
+    };
+    const raw = try writeTinyBf16SplitCheckpoint(t.allocator, tmp.dir, tiny_geo);
+    defer t.allocator.free(raw);
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const path = path_buf[0..try tmp.dir.realPath(t.io, &path_buf)];
+
+    var cat = try CheckpointCatalog.open(t.allocator, t.io, path);
+    defer cat.deinit();
+    const bill_cat = try ep.expertBillFromCatalog(t.allocator, &cat, tiny_geo, .bf16_split);
+    const bill_dir = try ep.expertBillFor(t.allocator, path, tiny_geo, .bf16_split);
+    const expected_bytes: u64 = 3 * 16 * 32 * 2;
+    try t.expectEqual(expected_bytes, bill_cat.expert_bytes);
+    try t.expectEqual(expected_bytes, bill_dir.expert_bytes);
+    try t.expectEqual(@as(u8, 1), bill_cat.shape.union_sets);
+    try t.expectEqual(@as(u16, 3), ep.moeLayerCount(tiny_geo));
 }

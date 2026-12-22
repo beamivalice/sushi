@@ -2,7 +2,7 @@ const trunk_helpers_test = @import("trunk_helpers_test.zig");
 const msl = @import("kernels/msl/verify_qmm.zig");
 const std = @import("std");
 const mlx = @import("tensor.zig");
-const test_support = @import("test_support.zig");
+const test_support = @import("tensor_helpers_test.zig");
 const testRandWeightBf16 = test_support.testRandWeightBf16;
 const log = @import("log.zig");
 const io_util_mod = @import("io_util.zig");
@@ -14,6 +14,32 @@ const verifyQmmNaxAvailable = nax_gate.verifyQmmNaxAvailable;
 const verifyQmmNaxEnabled = nax_gate.verifyQmmNaxEnabled;
 const VerifyQmmParity = trunk_helpers_test.VerifyQmmParity;
 const verifyQmmParityVerdict = trunk_helpers_test.verifyQmmParityVerdict;
+const QuantMode = @import("model.zig").QuantMode;
+const affine_int8_nax = @import("affine_int8_nax.zig");
+
+pub fn isMxfp8Compat(mode: QuantMode, bi: mlx.mlx_array, bits: u32, group_size: u32) bool {
+    return mode == .mxfp8 or (mode == .affine and bi.ctx == null and bits == 8 and group_size == 32);
+}
+
+pub fn gatherExpertMm(res: *mlx.mlx_array, x: mlx.mlx_array, w: mlx.mlx_array, sc: mlx.mlx_array, bi: mlx.mlx_array, lhs_idx: mlx.mlx_array, rhs_idx: mlx.mlx_array, bits: u32, group_size: u32, mode: QuantMode, sorted: bool, s: mlx.mlx_stream) !void {
+    if (sc.ctx == null) {
+        try mlx.check(mlx.mlx_gather_mm(res, x, w, lhs_idx, rhs_idx, false, s));
+    } else {
+        if (mode == .affine and bi.ctx != null) {
+            if (try affine_int8_nax.gatherMatmul(s, x, w, sc, bi, lhs_idx, rhs_idx, bits, group_size, sorted)) |gy| {
+                defer _ = mlx.mlx_array_free(gy);
+                try mlx.check(mlx.mlx_array_set(res, gy));
+                return;
+            }
+        } else if (!@import("fp8_block.zig").shared().reference_route and sorted and lhs_idx.ctx == null and isMxfp8Compat(mode, bi, bits, group_size)) {
+            if (try @import("fp8_int8_nax.zig").gatherMxfp8Matmul(s, x, w, sc, lhs_idx, rhs_idx, sorted)) |out| {
+                res.* = out;
+                return;
+            }
+        }
+        try mlx.check(mlx.mlx_gather_qmm(res, x, w, sc, bi, lhs_idx, rhs_idx, true, mlx.mlx_optional_int.some(@intCast(group_size)), mlx.mlx_optional_int.some(@intCast(bits)), mode.cstr(), sorted, s));
+    }
+}
 
 /// Runtime codegen of the per-M split-K kernel body. The row loads, weight
 /// loads, and dequant+FMA chains are emitted as NAMED SCALARS with LITERAL

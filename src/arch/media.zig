@@ -2,7 +2,7 @@
 //! Type-erased `Tower` handle dispatched via `arch/vtable.zig` (zero `registry.zig`).
 const std = @import("std");
 const mlx = @import("../tensor.zig");
-const chat = @import("../chat.zig");
+const chat = @import("../chat_types.zig");
 const model = @import("../model.zig");
 const model_parse = @import("../model_parse.zig");
 const model_weights = @import("../model_weights.zig");
@@ -12,10 +12,9 @@ const meta = @import("meta.zig");
 const handles = @import("handles.zig");
 const config_types = @import("config_types.zig");
 const vtable = @import("vtable.zig");
-const media_mode = @import("chat.zig");
 
-pub const Mode = media_mode.Mode;
-pub const modeNamed = media_mode.modeNamed;
+pub const Mode = meta.Mode;
+pub const modeNamed = meta.modeNamed;
 pub const ImagePlan = config_types.ImagePlan;
 pub const Mrope = config_types.Mrope;
 
@@ -52,12 +51,19 @@ pub fn preproc(config: *const model.ModelConfig) chat.VisionPreproc {
 
 /// Type-erased resident image tower of a served model, owning its weights and GPU stream.
 pub const Tower = struct {
+    pub inline fn toOpaque(self: *Tower) *handles.MediaTowerOpaque {
+        return @ptrCast(self);
+    }
+    pub inline fn fromOpaque(p: *handles.MediaTowerOpaque) *Tower {
+        return @ptrCast(@alignCast(p));
+    }
+
     handle: handles.MediaTowerHandle,
 
     /// `error.MissingVisionWeights` when no arch claims the config.
     pub fn init(allocator: std.mem.Allocator, config: model.ModelConfig, weights: *model_weights.Weights) !Tower {
         const vt = ofConfig(&config) orelse return error.MissingVisionWeights;
-        const ptr = try vt.media.init_tower(allocator, config, weights).unwrap();
+        const ptr = try vt.media.init_tower(allocator, config, weights.toOpaque()).unwrap();
         return .{ .handle = .{ .tag = vt.tag, .ptr = ptr, .allocator = allocator } };
     }
 
@@ -97,7 +103,7 @@ pub const Tower = struct {
     }
 
     pub fn encodeInto(self: *Tower, xfm: *@import("../trunk.zig").Trunk, media: *mlx.mlx_array, row0: usize, pixels: []const u8, grid_h: u32, grid_w: u32) !void {
-        if (vtable.get(self.handle.tag).media.tower_encode_into) |f| return f(self.handle.ptr, xfm, media, row0, pixels, grid_h, grid_w).unwrap();
+        if (vtable.get(self.handle.tag).media.tower_encode_into) |f| return f(self.handle.ptr, xfm.toOpaque(), media, row0, pixels, grid_h, grid_w).unwrap();
         return error.NoMediaBuffer;
     }
 
@@ -183,7 +189,7 @@ pub fn expandVideo(
     token: u32,
 ) !void {
     const vt = ofConfig(config) orelse return out.appendNTimes(allocator, token, rows);
-    if (vt.media.expand_video) |f| return f(allocator, out, config, tokenizer, video, rows).unwrap();
+    if (vt.media.expand_video) |f| return f(allocator, out, config, if (tokenizer) |t| t.toOpaqueConst() else null, video, rows).unwrap();
     return out.appendNTimes(allocator, token, rows);
 }
 
@@ -271,7 +277,7 @@ pub fn expandImage(
     token: u32,
 ) !?usize {
     const vt = ofConfig(config) orelse return null;
-    if (vt.media.expand_image) |f| return try f(allocator, out, items, config, tokenizer, im, token).unwrap();
+    if (vt.media.expand_image) |f| return try f(allocator, out, items, config, if (tokenizer) |t| t.toOpaqueConst() else null, im, token).unwrap();
     return null;
 }
 
