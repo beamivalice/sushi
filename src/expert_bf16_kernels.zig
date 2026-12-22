@@ -2123,8 +2123,20 @@ test "bf16 resident fused MoE declines outside its contract and supports packed 
     try testing.expect((try downReduceStreamed(s, empty, dw_raw, inds, wbf)) == null);
 }
 
+fn benchSwiGLU(s: mlx.mlx_stream, g: mlx.mlx_array, u: mlx.mlx_array) !mlx.mlx_array {
+    var sig = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(sig);
+    try mlx.check(mlx.mlx_sigmoid(&sig, g, s));
+    var silu = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(silu);
+    try mlx.check(mlx.mlx_multiply(&silu, g, sig, s));
+    var out = mlx.mlx_array_new();
+    errdefer _ = mlx.mlx_array_free(out);
+    try mlx.check(mlx.mlx_multiply(&out, silu, u, s));
+    return out;
+}
+
 fn benchStockResUnsorted(s: mlx.mlx_stream, x: mlx.mlx_array, gw: mlx.mlx_array, uw: mlx.mlx_array, dw: mlx.mlx_array, inds: mlx.mlx_array, w: mlx.mlx_array, R: c_int, topk: c_int, H: c_int) !mlx.mlx_array {
-    const trunk_kernels = @import("trunk_kernels.zig");
     const no_idx = mlx.mlx_array{ .ctx = null };
     var x5 = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(x5);
@@ -2144,7 +2156,7 @@ fn benchStockResUnsorted(s: mlx.mlx_stream, x: mlx.mlx_array, gw: mlx.mlx_array,
     var u = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(u);
     try mlx.check(mlx.mlx_squeeze(&u, up5, s));
-    const act = (try trunk_kernels.fusedSwiGLU(s, g, u)).?;
+    const act = try benchSwiGLU(s, g, u);
     defer _ = mlx.mlx_array_free(act);
     var act_exp = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(act_exp);
@@ -2171,7 +2183,6 @@ fn benchStockResUnsorted(s: mlx.mlx_stream, x: mlx.mlx_array, gw: mlx.mlx_array,
 }
 
 fn benchStockResSorted(s: mlx.mlx_stream, x: mlx.mlx_array, gw: mlx.mlx_array, uw: mlx.mlx_array, dw: mlx.mlx_array, inds: mlx.mlx_array, w: mlx.mlx_array, R: c_int, topk: c_int, H: c_int) !mlx.mlx_array {
-    const trunk_kernels = @import("trunk_kernels.zig");
     const no_idx = mlx.mlx_array{ .ctx = null };
     const total: c_int = R * topk;
     var flat_inds = mlx.mlx_array_new();
@@ -2209,7 +2220,7 @@ fn benchStockResSorted(s: mlx.mlx_stream, x: mlx.mlx_array, gw: mlx.mlx_array, u
     var u = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(u);
     try mlx.check(mlx.mlx_squeeze(&u, up3, s));
-    const act = (try trunk_kernels.fusedSwiGLU(s, g, u)).?;
+    const act = try benchSwiGLU(s, g, u);
     defer _ = mlx.mlx_array_free(act);
     var act_exp = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(act_exp);

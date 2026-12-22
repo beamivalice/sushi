@@ -3965,3 +3965,412 @@ test "issue 1198: extending an entry with an adopted kvp sidecar releases old kv
     try testing.expectEqual(kvp_1024, tier.kvp_live_bytes);
     try testing.expect(tier.bestHybridMatch(&toks, false, .dense, 1024, .{}) != null);
 }
+
+test "kvp budget: oversized sole sidecar is evicted before async metadata is staged" {
+    const t = std.testing;
+    var tmp = t.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    var buf: [512]u8 = undefined;
+    var tier = try util.growTier(t.io, try util.tmpRoot(&tmp, t.io, &buf), "kvp-async", false, true);
+    defer tier.deinit();
+    const writer = tier.writer orelse return error.NoBackgroundWriter;
+    writer.setPaused(true);
+    defer writer.setPaused(false);
+    tier.kvp_required = true;
+    tier.max_bytes = 1;
+    var store = try kv_store.Store.open(t.allocator, tier.root, .{ .page_bytes = 4096, .layers = 1, .max_pages = 1 });
+    defer store.close();
+    for ([_]bool{ false, true }, 1..) |pending, id| {
+        try tier.entries.append(t.allocator, .{
+            .id = id,
+            .tokens = &.{},
+            .kv_len = 0,
+            .has_tools = false,
+            .quant = .dense,
+            .bytes = 0,
+            .chunk_bytes = &.{},
+            .ssm_positions = &.{},
+            .ssm_bytes = &.{},
+            .last_used = 0,
+        });
+        if (pending) try tier.writeMeta(tier.entries.items[0]);
+        const delta = try store.createDelta(0, @intCast(id), null, 0);
+        defer delta.destroy();
+        _ = try delta.seal(id);
+        try tier.adoptSealedKvp(id, null, 0, 0);
+        try t.expectEqual(0, tier.entryCount());
+        try t.expectEqual(0, tier.kvp_live_bytes);
+        try t.expectEqual(0, writer.pendingBytes());
+    }
+}
+
+test "proof(DiskRestoreLedger.scan_link_fault): failed entry append leaves shared inode unbilled for surviving sibling" {
+    // proof/prefix-cooler/DiskRestoreLedger.lean: scan_link_fault
+    const t = std.testing;
+    const kv_disk_index = @import("kv_disk_index.zig");
+    const EntryPath = @import("kv_disk_index.zig").EntryPath;
+    var tmp = t.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    var buf: [512]u8 = undefined;
+    var tier = try util.growTier(t.io, try util.tmpRoot(&tmp, t.io, &buf), "scan-link-fault", false, false);
+    defer tier.deinit();
+
+    const id_a = try tier.claimEntryId();
+    const id_b = try tier.claimEntryId();
+    var ep_a = try EntryPath.init(tier.root, id_a);
+    var ep_b = try EntryPath.init(tier.root, id_b);
+    const chunk_payload: [4096]u8 = @splat(0x5A);
+    try tier.fs.writeInPlace(try ep_a.chunk(0), &chunk_payload, .kv);
+    try tier.fs.hardLink(try ep_a.chunk(0), try ep_b.chunk(0));
+
+    var e_a: IndexEntry = .{
+        .id = id_a,
+        .tokens = &.{},
+        .kv_len = 128,
+        .has_tools = false,
+        .quant = .dense,
+        .bytes = 0,
+        .chunk_bytes = &.{},
+        .ssm_positions = &.{},
+        .ssm_bytes = &.{},
+        .last_used = 0,
+    };
+    var e_b: IndexEntry = .{
+        .id = id_b,
+        .tokens = &.{},
+        .kv_len = 128,
+        .has_tools = false,
+        .quant = .dense,
+        .bytes = 0,
+        .chunk_bytes = &.{},
+        .ssm_positions = &.{},
+        .ssm_bytes = &.{},
+        .last_used = 0,
+    };
+
+    var seen = std.AutoHashMap(u64, void).init(t.allocator);
+    defer seen.deinit();
+
+    const TierOps = kv_disk_index.Ops(@TypeOf(tier));
+    var fail_alloc = t.FailingAllocator.init(t.allocator, .{ .fail_index = 0 });
+    const real_alloc = tier.allocator;
+    tier.allocator = fail_alloc.allocator();
+    const admitted_a = TierOps.admitScannedEntry(&tier, &e_a, &seen);
+    tier.allocator = real_alloc;
+
+    try t.expect(!admitted_a);
+    try t.expectEqual(@as(usize, 0), seen.count());
+    try t.expectEqual(@as(usize, 0), tier.entryCount());
+    try t.expectEqual(@as(u64, 0), tier.total_bytes);
+
+    try t.expect(TierOps.admitScannedEntry(&tier, &e_b, &seen));
+    try t.expectEqual(@as(usize, 1), tier.entryCount());
+    try t.expectEqual(@as(u64, 4096), tier.entries.items[0].bytes);
+    try t.expectEqual(@as(u64, 4096), tier.total_bytes);
+}
+
+test "proof(DiskRestoreLedger.clear_during_restore, poison_bypass): invalidateAll and dropPoisonedEntries spare restoring and pinned entries" {
+    // proof/prefix-cooler/DiskRestoreLedger.lean: clear_during_restore, poison_bypass
+    const t = std.testing;
+    var tmp = t.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    var buf: [512]u8 = undefined;
+    var tier = try util.growTier(t.io, try util.tmpRoot(&tmp, t.io, &buf), "clear-poison-guard", false, false);
+    defer tier.deinit();
+
+    try tier.entries.append(t.allocator, .{
+        .id = 7,
+        .tokens = &.{},
+        .kv_len = 512,
+        .has_tools = false,
+        .quant = .dense,
+        .bytes = 0,
+        .chunk_bytes = &.{},
+        .ssm_positions = &.{},
+        .ssm_bytes = &.{},
+        .last_used = 1,
+    });
+    try tier.entries.append(t.allocator, .{
+        .id = 8,
+        .tokens = &.{},
+        .kv_len = 512,
+        .has_tools = false,
+        .quant = .dense,
+        .bytes = 0,
+        .chunk_bytes = &.{},
+        .ssm_positions = &.{},
+        .ssm_bytes = &.{},
+        .last_used = 2,
+    });
+    tier.restoring = .{ .id = 7, .pos = 512 };
+    tier.invalidateAll();
+    try t.expectEqual(@as(usize, 1), tier.entryCount());
+    try t.expectEqual(@as(u64, 7), tier.entries.items[0].id);
+
+    var store = try kv_store.Store.open(t.allocator, tier.root, .{ .page_bytes = 4096, .layers = 1, .max_pages = 1 });
+    defer store.close();
+    try tier.entries.append(t.allocator, .{
+        .id = 9,
+        .tokens = &.{},
+        .kv_len = 512,
+        .has_tools = false,
+        .quant = .dense,
+        .bytes = 0,
+        .chunk_bytes = &.{},
+        .ssm_positions = &.{},
+        .ssm_bytes = &.{},
+        .last_used = 3,
+    });
+    const delta = try store.createDelta(0, 9, null, 0);
+    defer delta.destroy();
+    _ = try delta.seal(9);
+    try tier.adoptSealedKvp(9, null, 0, 0);
+    try tier.pinKvpEntry(9);
+    _ = tier.poisonAll("unattributed-test");
+
+    tier.dropPoisonedEntries();
+    try t.expectEqual(@as(usize, 2), tier.entryCount());
+
+    tier.restoring = null;
+    tier.dropPoisonedEntries();
+    try t.expectEqual(@as(usize, 1), tier.entryCount());
+    try t.expectEqual(@as(u64, 9), tier.entries.items[0].id);
+
+    tier.unpinKvpEntry(9);
+    tier.dropPoisonedEntries();
+    try t.expectEqual(@as(usize, 0), tier.entryCount());
+    try t.expectEqual(@as(u64, 0), tier.kvp_live_bytes);
+}
+
+test "proof(DiskRestoreLedger.last_owner_retry): worker final unpin triggers deferred budget retry on next owner unpin" {
+    // proof/prefix-cooler/DiskRestoreLedger.lean: last_owner_retry
+    const t = std.testing;
+    var tmp = t.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    var buf: [512]u8 = undefined;
+    var tier = try util.growTier(t.io, try util.tmpRoot(&tmp, t.io, &buf), "worker-retry", false, false);
+    defer tier.deinit();
+
+    var store = try kv_store.Store.open(t.allocator, tier.root, .{ .page_bytes = 4096, .layers = 1, .max_pages = 2 });
+    defer store.close();
+    for ([_]u64{ 1, 2 }) |id| {
+        try tier.entries.append(t.allocator, .{
+            .id = id,
+            .tokens = &.{},
+            .kv_len = 128,
+            .has_tools = false,
+            .quant = .dense,
+            .bytes = 0,
+            .chunk_bytes = &.{},
+            .ssm_positions = &.{},
+            .ssm_bytes = &.{},
+            .last_used = id,
+        });
+        const delta = try store.createDelta(0, @intCast(id), null, 0);
+        defer delta.destroy();
+        _ = try delta.seal(id);
+        try tier.adoptSealedKvp(id, null, 0, 0);
+    }
+    const one_kvp = tier.entries.items[0].kvp_bytes;
+    tier.max_bytes = one_kvp;
+    try tier.pinKvpEntry(1);
+    try tier.pinKvpEntry(2);
+    try tier.pinKvpEntry(2);
+    tier.enforceBudget();
+    try t.expect(tier.budget_deferred);
+    try t.expectEqual(@as(usize, 2), tier.entryCount());
+
+    const worker = try std.Thread.spawn(.{}, @TypeOf(tier).unpinKvpEntry, .{ &tier, @as(u64, 1) });
+    worker.join();
+    try t.expect(tier.budget_deferred);
+    try t.expect(!tier.isKvpPinned(1));
+    try t.expect(tier.kvp_pins.worker_unpinned.load(.acquire));
+    try t.expectEqual(@as(usize, 2), tier.entryCount());
+
+    tier.unpinKvpEntry(2);
+    try t.expect(!tier.kvp_pins.worker_unpinned.load(.acquire));
+    try t.expect(!tier.budget_deferred);
+    try t.expectEqual(@as(usize, 1), tier.entryCount());
+    try t.expectEqual(@as(u64, 2), tier.entries.items[0].id);
+
+    tier.unpinKvpEntry(2);
+}
+
+test "enforceBudget sets budget_deferred when returning early on pending writes" {
+    const t = std.testing;
+    const EntryPath = @import("kv_disk_index.zig").EntryPath;
+    var tmp = t.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    var pbuf: [512]u8 = undefined;
+    var tier = try util.growTier(t.io, try util.tmpRoot(&tmp, t.io, &pbuf), "pending-defer", false, false);
+    defer tier.deinit();
+    try tier.entries.append(t.allocator, .{
+        .id = 7,
+        .tokens = &.{},
+        .kv_len = 0,
+        .has_tools = false,
+        .quant = .dense,
+        .bytes = 4096,
+        .chunk_bytes = &.{},
+        .ssm_positions = &.{},
+        .ssm_bytes = &.{},
+        .last_used = 1,
+    });
+    tier.total_bytes = 4096;
+    tier.max_bytes = 1;
+    var writer = @import("kv_disk_writer.zig").Writer.init(t.allocator, t.io);
+    defer writer.deinit();
+    const ep = try EntryPath.init(tier.root, 7);
+    writer.inflight_path = ep.dirSlash();
+    writer.inflight_bytes = 4096;
+    defer {
+        writer.inflight_path = null;
+        writer.inflight_bytes = 0;
+    }
+    tier.writer = &writer;
+    defer tier.writer = null;
+    tier.enforceBudget();
+    try t.expect(tier.budget_deferred);
+    try t.expectEqual(@as(usize, 1), tier.entryCount());
+}
+
+test "selectStoreTarget skips extend_idx for pinned or base .kvp sidecars" {
+    const t = std.testing;
+    var tmp = t.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    var pbuf: [512]u8 = undefined;
+    var tier = try util.growTier(t.io, try util.tmpRoot(&tmp, t.io, &pbuf), "kvp-no-extend", false, false);
+    defer tier.deinit();
+
+    const toks1 = try t.allocator.dupe(u32, &.{ 1, 2, 3, 4 });
+    const toks2 = try t.allocator.dupe(u32, &.{ 1, 2, 3, 4, 5, 6 });
+    defer t.allocator.free(toks2);
+    try tier.entries.append(t.allocator, .{
+        .id = 1,
+        .tokens = toks1,
+        .kv_len = 4,
+        .has_tools = false,
+        .quant = .dense,
+        .bytes = 0,
+        .chunk_bytes = &.{},
+        .ssm_positions = &.{},
+        .ssm_bytes = &.{},
+        .last_used = 1,
+        .kvp_bytes = 4096,
+    });
+    const tgt_open = tier.selectStoreTarget(toks2, 6, false, .dense, .{ .key = 0, .start = null }, null, null, &.{});
+    try t.expectEqual(@as(?usize, 0), tgt_open.extend_idx);
+
+    try tier.pinKvpEntry(1);
+    const tgt_pinned = tier.selectStoreTarget(toks2, 6, false, .dense, .{ .key = 0, .start = null }, null, null, &.{});
+    try t.expectEqual(@as(?usize, null), tgt_pinned.extend_idx);
+    tier.unpinKvpEntry(1);
+
+    {
+        const child_toks = try t.allocator.dupe(u32, &.{ 1, 2, 3, 4, 9, 10 });
+        errdefer t.allocator.free(child_toks);
+        try tier.entries.append(t.allocator, .{
+            .id = 2,
+            .tokens = child_toks,
+            .kv_len = 6,
+            .has_tools = false,
+            .quant = .dense,
+            .bytes = 0,
+            .chunk_bytes = &.{},
+            .ssm_positions = &.{},
+            .ssm_bytes = &.{},
+            .last_used = 2,
+            .kvp_bytes = 4096,
+            .kvp_base = 1,
+        });
+    }
+    const tgt_base = tier.selectStoreTarget(toks2, 6, false, .dense, .{ .key = 0, .start = null }, null, null, &.{});
+    try t.expectEqual(@as(?usize, null), tgt_base.extend_idx);
+}
+
+test "selectStoreTarget does not supersede kvp_required entry missing its .kvp sidecar" {
+    const t = std.testing;
+    var tmp = t.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    var pbuf: [512]u8 = undefined;
+    var tier = try util.growTier(t.io, try util.tmpRoot(&tmp, t.io, &pbuf), "kvp-req-retry", false, false);
+    defer tier.deinit();
+    tier.kvp_required = true;
+
+    const toks = try t.allocator.dupe(u32, &.{ 10, 20, 30, 40 });
+    try tier.entries.append(t.allocator, .{
+        .id = 9,
+        .tokens = toks,
+        .kv_len = 4,
+        .has_tools = false,
+        .quant = .dense,
+        .bytes = 0,
+        .chunk_bytes = &.{},
+        .ssm_positions = &.{},
+        .ssm_bytes = &.{},
+        .last_used = 1,
+        .kvp_bytes = 0,
+    });
+    const tgt = tier.selectStoreTarget(toks, 4, false, .dense, .{ .key = 0, .start = null }, null, null, &.{});
+    try t.expect(!tgt.superseded);
+    try t.expectEqual(@as(?usize, 0), tgt.ssm_only_idx);
+
+    tier.entries.items[0].kvp_bytes = 4096;
+    const tgt_ok = tier.selectStoreTarget(toks, 4, false, .dense, .{ .key = 0, .start = null }, null, null, &.{});
+    try t.expect(tgt_ok.superseded);
+}
+
+test "refreshDiskBudget enforces deferred sole over-budget entry even when space probe returns null" {
+    const t = std.testing;
+    const EntryPath = @import("kv_disk_index.zig").EntryPath;
+    const disk_placement = @import("disk_placement.zig");
+    const NullProbe = struct {
+        fn probe(_: []const u8) ?disk_placement.VolumeSpace {
+            return null;
+        }
+    };
+    var tmp = t.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    var pbuf: [512]u8 = undefined;
+    var tier = try util.growTier(t.io, try util.tmpRoot(&tmp, t.io, &pbuf), "defer-drain", false, false);
+    defer tier.deinit();
+    tier.space_probe = NullProbe.probe;
+    tier.max_bytes = 1;
+    tier.total_bytes = 4096;
+    try tier.entries.append(t.allocator, .{
+        .id = 11,
+        .tokens = &.{},
+        .kv_len = 0,
+        .has_tools = false,
+        .quant = .dense,
+        .bytes = 4096,
+        .chunk_bytes = &.{},
+        .ssm_positions = &.{},
+        .ssm_bytes = &.{},
+        .last_used = 1,
+    });
+    var ep = try EntryPath.init(tier.root, 11);
+    try tier.fs.mkdirp(ep.dir());
+    const payload: [4096]u8 = @splat(0xAB);
+    try tier.fs.writeInPlace(try ep.chunk(0), &payload, .kv);
+
+    var writer = @import("kv_disk_writer.zig").Writer.init(t.allocator, t.io);
+    defer writer.deinit();
+    writer.inflight_path = ep.dirSlash();
+    writer.inflight_bytes = 4096;
+    defer {
+        writer.inflight_path = null;
+        writer.inflight_bytes = 0;
+    }
+    tier.writer = &writer;
+    defer tier.writer = null;
+    tier.enforceBudget();
+    try t.expect(tier.budget_deferred);
+    try t.expectEqual(@as(usize, 1), tier.entryCount());
+
+    writer.inflight_path = null;
+    writer.inflight_bytes = 0;
+    try t.expect(tier.refreshDiskBudgetIfDue());
+    try t.expect(!tier.budget_deferred);
+    try t.expectEqual(@as(usize, 0), tier.entryCount());
+}

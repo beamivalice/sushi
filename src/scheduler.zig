@@ -332,7 +332,8 @@ const PrefixBridge = struct {
         sched.releaseState(@ptrCast(@alignCast(slot_raw)));
     }
     fn requestEnded(slot_raw: *anyopaque) void {
-        @import("billing/static_bill.zig").requestEnded(@ptrCast(@alignCast(slot_raw)));
+        const s: *Slot = @ptrCast(@alignCast(slot_raw));
+        @import("billing/static_bill.zig").requestEnded(s);
     }
     fn syncParked(model: *LoadedModel) void {
         @import("billing/static_bill.zig").syncParked(model);

@@ -112,14 +112,14 @@ pub fn exportChatAlways() void {
 
 fn vtableFor(comptime tag: Tag) *const vtable.ArchVTable {
     const Holder = struct {
-        const entry: vtable.ArchVTable = vtable_builder.build(tag, Mod(tag), Chat(tag), loopCatalogOf(tag));
+        const entry: vtable.ArchVTable = vtable_builder.build(tag, Mod(tag), loopCatalogOf(tag));
     };
     return &Holder.entry;
 }
 
 fn hostVtableFor(comptime tag: Tag) *const vtable.ArchVTable {
     const Holder = struct {
-        const entry: vtable.ArchVTable = vtable_builder.buildHost(tag, Mod(tag), Chat(tag), loopCatalogOf(tag));
+        const entry: vtable.ArchVTable = vtable_builder.buildHost(tag, Mod(tag), loopCatalogOf(tag));
     };
     return &Holder.entry;
 }

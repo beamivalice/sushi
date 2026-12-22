@@ -12,7 +12,10 @@ const kv_disk_cache = @import("kv_disk_cache.zig");
 const io_util = @import("io_util.zig");
 const log = @import("log.zig");
 const restore_dump = @import("restore_dump.zig");
-const prefix_arch = @import("arch/prefix.zig");
+const prefix_arch = @import("arch/prefix_aux.zig");
+const arch_handles = @import("arch/handles.zig");
+const arch_traits = @import("arch/traits.zig");
+const arch_vtable = @import("arch/vtable.zig");
 const prefix_policy = @import("prefix_policy.zig");
 const types = @import("prefix_cache_types.zig");
 const prefix_cache_evict = @import("prefix_cache_evict.zig");
@@ -52,6 +55,21 @@ pub const reclaimableFromDigests = types.reclaimableFromDigests;
 pub const highestCheckpointAtOrBelow = types.highestCheckpointAtOrBelow;
 pub const resetSsmEntries = types.resetSsmEntries;
 
+fn resetRecurrent(rec: Recurrent) void {
+    switch (rec) {
+        .none => {},
+        .ssm => |entries| resetSsmEntries(entries),
+        .arch => |state| arch_vtable.get(state.tag).prefix.reset.?(state.ptr),
+    }
+}
+
+fn liveRecordOf(cs: *const arch_handles.PrefixCacheState, i: usize) ?arch_traits.LiveRecord {
+    const tag = cs.tag orelse return null;
+    const ptr = cs.ptr orelse return null;
+    const f = arch_vtable.get(tag).prefix.live_record orelse return null;
+    return f(ptr, i);
+}
+
 /// Restore a committed MTP history cache into the caller's cache, clamped to
 /// the trunk's restored length. Returns the base position on success, null when
 /// there is nothing to restore, the snap starts PAST what the trunk actually
@@ -67,7 +85,10 @@ pub fn restoreSpecSnap(snap_opt: ?*const SpecSnap, target: ?SpecTarget, matched:
         return null;
     }
     // An in-checkpoint head adopts its KV and aux halves together or not at all.
-    if (t.head) |xfm| return prefix_arch.adoptSpecHead(xfm, plan, snap, t.base_pos);
+    if (t.head) |xfm| {
+        if (arch_vtable.get(xfm.arch).prefix.adopt_spec_head) |f| return f(xfm.toOpaque(), plan, snap.toOpaqueConst(), t.base_pos);
+        return null;
+    }
     const want = plan.kv_only;
     const had_error = mlx.errorPending();
     t.cache.restore(&snap.snapshot) catch |err| {
@@ -514,11 +535,15 @@ pub fn Ops(comptime HotPrefixCache: type, comptime restoreMoveEnabled: fn () boo
             self.last_restored_disk_id = null;
             self.last_restored_held = false;
             self.last_restored_live = false;
-            if (rec == .arch) try prefix_arch.checkLent(rec.arch);
+            if (rec == .arch) {
+                if (arch_vtable.get(rec.arch.tag).prefix.check_lent) |f| try f(rec.arch.ptr).unwrap();
+            }
             if (skip) {
-                if (rec == .arch) prefix_arch.handover(self, rec.arch, s);
+                if (rec == .arch) {
+                    if (arch_vtable.get(rec.arch.tag).prefix.handover) |f| f(self.toOpaque(), rec.arch.ptr, s);
+                }
                 try target_cache.truncate(0, s);
-                rec.reset();
+                resetRecurrent(rec);
                 target_moe_seq_offset.* = 0;
                 return .{ .matched = 0, .full_match = false };
             }
@@ -531,11 +556,13 @@ pub fn Ops(comptime HotPrefixCache: type, comptime restoreMoveEnabled: fn () boo
             // pixels.
             const media_rule: MediaRule = .{ .vision_key = vision_key, .media_start = media_start, .chain = media_chain };
             const media_limits = media_rule.limits();
-            if (rec == .arch and prefix_arch.liveVariant(rec.arch)) {
-                if (prefix_arch.rollbackLive(self, rec.arch, target_cache, target_moe_seq_offset, s, prompt_ids, has_tools, media_limits, null)) |res| return res;
-                prefix_arch.handover(self, rec.arch, s);
+            if (rec == .arch and (if (arch_vtable.get(rec.arch.tag).prefix.live_variant) |f| f(rec.arch.ptr) else false)) {
+                if (arch_vtable.get(rec.arch.tag).prefix.rollback_live) |f| {
+                    if (f(self.toOpaque(), rec.arch.ptr, target_cache, target_moe_seq_offset, s, prompt_ids, has_tools, media_limits, null)) |res| return res;
+                }
+                if (arch_vtable.get(rec.arch.tag).prefix.handover) |f| f(self.toOpaque(), rec.arch.ptr, s);
                 try target_cache.truncate(0, s);
-                rec.reset();
+                resetRecurrent(rec);
                 target_moe_seq_offset.* = 0;
                 return .{ .matched = 0, .full_match = false };
             }
@@ -553,7 +580,9 @@ pub fn Ops(comptime HotPrefixCache: type, comptime restoreMoveEnabled: fn () boo
             );
 
             if (rec == .arch) {
-                if (prefix_arch.rollbackLive(self, rec.arch, target_cache, target_moe_seq_offset, s, prompt_ids, has_tools, media_limits, match)) |res| return res;
+                if (arch_vtable.get(rec.arch.tag).prefix.rollback_live) |f| {
+                    if (f(self.toOpaque(), rec.arch.ptr, target_cache, target_moe_seq_offset, s, prompt_ids, has_tools, media_limits, match)) |res| return res;
+                }
             }
 
             // ── SSD tier: consult when it can beat the RAM match meaningfully
@@ -568,7 +597,12 @@ pub fn Ops(comptime HotPrefixCache: type, comptime restoreMoveEnabled: fn () boo
                         const cp = highestCoveringCheckpoint(cps, clampLen(m.shared, prompt_ids.len)) orelse break :blk 0;
                         break :blk cp.pos;
                     } else 0;
-                    if (prefix_arch.restoreDisk(self, d, rec.arch, target_cache, ram_eff, prompt_ids, has_tools, media_limits, s, disk_arm == .stepped)) |res| {
+                    const pv = arch_vtable.get(rec.arch.tag).prefix;
+                    const disk_res = if (disk_arm == .stepped and pv.plan_disk_restore != null)
+                        pv.plan_disk_restore.?(self.toOpaque(), d.toOpaque(), rec.arch.ptr, target_cache, ram_eff, prompt_ids, has_tools, media_limits)
+                    else
+                        pv.restore_disk.?(self.toOpaque(), d.toOpaque(), rec.arch.ptr, target_cache, ram_eff, prompt_ids, has_tools, media_limits, s);
+                    if (disk_res) |res| {
                         if (!res.pending) target_moe_seq_offset.* = res.matched;
                         return res;
                     }
@@ -708,7 +742,7 @@ pub fn Ops(comptime HotPrefixCache: type, comptime restoreMoveEnabled: fn () boo
 
             if (match == null) {
                 try target_cache.truncate(0, s);
-                rec.reset();
+                resetRecurrent(rec);
                 target_moe_seq_offset.* = 0;
                 // The filter dropped every candidate. This arm used to be silent,
                 // so a 393k-token prompt that the cache almost had cold-prefilled
@@ -733,7 +767,7 @@ pub fn Ops(comptime HotPrefixCache: type, comptime restoreMoveEnabled: fn () boo
             const deliverable = entryDeliverableShare(e, rec.hybrid(), m.shared, prompt_ids.len);
             if (self.ssd_first and restoreWouldPinEntry(e.kv_bytes, self.restore_pin_min_bytes, e.tokens.len, deliverable)) {
                 try target_cache.truncate(0, s);
-                rec.reset();
+                resetRecurrent(rec);
                 target_moe_seq_offset.* = 0;
                 log.info("  [hot-cache] declined a {d}-token restore ({d} deliverable) from a {d}-token entry ({d} MB): the share is a lien on the whole entry; cold prefill\n", .{
                     m.shared,
@@ -746,7 +780,7 @@ pub fn Ops(comptime HotPrefixCache: type, comptime restoreMoveEnabled: fn () boo
             // A full reuse re-forwards the last token; a one-token prompt has nothing before it.
             if (prompt_ids.len == 1) {
                 try target_cache.truncate(0, s);
-                rec.reset();
+                resetRecurrent(rec);
                 target_moe_seq_offset.* = 0;
                 return .{ .matched = 0, .full_match = false };
             }
@@ -756,7 +790,7 @@ pub fn Ops(comptime HotPrefixCache: type, comptime restoreMoveEnabled: fn () boo
                     self.last_restored_entry_id = e.id;
                     self.last_restored_snapshot_gen = e.snapshot_gen;
                     target_cache.truncate(0, s) catch {};
-                    rec.reset();
+                    resetRecurrent(rec);
                     target_moe_seq_offset.* = 0;
                     return error.QsaHistoryGap;
                 }
@@ -772,7 +806,7 @@ pub fn Ops(comptime HotPrefixCache: type, comptime restoreMoveEnabled: fn () boo
             // failed restore must hand back an EMPTY cache, never a half-bound one.
             errdefer {
                 target_cache.truncate(0, s) catch {};
-                rec.reset();
+                resetRecurrent(rec);
                 target_moe_seq_offset.* = 0;
                 self.last_restored_entry_id = 0;
                 self.last_restored_snapshot_gen = 0;
@@ -788,8 +822,8 @@ pub fn Ops(comptime HotPrefixCache: type, comptime restoreMoveEnabled: fn () boo
             var dump = restore_dump.RestoreDumpMeta{ .kind = "restore", .pos = 0 };
             var effective_matched: usize = restore_cap;
             if (rec == .arch) {
-                effective_matched = try prefix_arch.restoreEntry(self, rec.arch, e, restore_cap, prompt_ids);
-                if (effective_matched == 0) rec.reset();
+                effective_matched = try arch_vtable.get(rec.arch.tag).prefix.restore_entry.?(self.toOpaque(), rec.arch.ptr, e.toOpaque(), restore_cap, prompt_ids).unwrap();
+                if (effective_matched == 0) resetRecurrent(rec);
             } else if (rec.ssmEntries()) |entries| {
                 if (e.ssm_checkpoints) |cps| {
                     if (highestCoveringCheckpoint(cps, restore_cap)) |cp| {
@@ -882,7 +916,7 @@ pub fn Ops(comptime HotPrefixCache: type, comptime restoreMoveEnabled: fn () boo
                 // and the request cold-prefills.
                 log.warn("  [hot-cache] clamp to {d} declined: {s}; cold prefill\n", .{ final_len, @errorName(err) });
                 try target_cache.truncate(0, s);
-                rec.reset();
+                resetRecurrent(rec);
                 target_moe_seq_offset.* = 0;
                 self.last_restored_entry_id = 0;
                 self.last_restored_snapshot_gen = 0;
@@ -1052,15 +1086,15 @@ pub fn Ops(comptime HotPrefixCache: type, comptime restoreMoveEnabled: fn () boo
             if (self.pending_disk) |*p| add(&h, p.tokens, if (p.tokens_hash != 0) p.tokens_hash else null, true, p.has_tools, p.snapshot.config, p.media.key, if (p.media.start) |m| @as(usize, m) else null, 0, 0);
             if (self.disk) |*d| for (d.entries.items) |*e| add(&h, e.tokens, e.tokensHash(), !e.poisoned, e.has_tools, e.quant, e.vision_key, if (e.media_start) |m| @as(usize, m) else null, e.id, 0);
             var i: usize = 0;
-            while (prefix_arch.liveRecord(&self.arch, i)) |r| : (i += 1) {
+            while (liveRecordOf(&self.arch, i)) |r| : (i += 1) {
                 add(&h, r.tokens, liveTokensHash(&self.arch, i), r.ready, r.has_tools, r.quant, r.vision_key, r.media_start, 0, 0);
             }
             return h.final();
         }
 
-        fn liveTokensHash(cs: *const prefix_arch.CacheState, idx: usize) ?u64 {
+        fn liveTokensHash(cs: *const arch_handles.PrefixCacheState, idx: usize) ?u64 {
             var at = idx;
-            const sinfo = @typeInfo(prefix_arch.CacheState).@"struct";
+            const sinfo = @typeInfo(arch_handles.PrefixCacheState).@"struct";
             inline for (sinfo.field_names, sinfo.field_types) |fname, FType| {
                 if (comptime FType != void and @typeInfo(FType) == .@"struct" and @hasField(FType, "recs")) {
                     const recs = &@field(cs, fname).recs;
@@ -1150,7 +1184,7 @@ pub fn Ops(comptime HotPrefixCache: type, comptime restoreMoveEnabled: fn () boo
                 }
             };
             var i: usize = 0;
-            while (prefix_arch.liveRecord(&self.arch, i)) |r| : (i += 1) {
+            while (liveRecordOf(&self.arch, i)) |r| : (i += 1) {
                 if (r.ready and std.meta.eql(r.quant, quant)) {
                     if (try consider(&best, &scratch, a, prompt, media, r.tokens, r.vision_key, r.media_start, sp)) return null;
                 }

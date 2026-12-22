@@ -1,16 +1,16 @@
 const std = @import("std");
-const trunk = @import("trunk.zig");
+const trunk = @import("trunk_types.zig");
 const rp_mod = @import("reasoning_protocol.zig");
 const testing = std.testing;
 const decode_constraints = @import("text/decode_constraints.zig");
 const drafter_rows = @import("drafter_rows.zig");
-const sampler = @import("sampler.zig");
+const generate_types = @import("generate_types.zig");
+const sampler_types = @import("sampler_types.zig");
 const spec_kind = @import("spec_kind.zig");
 const CallForce = decode_constraints.CallForce;
 const Constraint = decode_constraints.Constraint;
-const SamplingParams = sampler.SamplingParams;
+const SamplingParams = sampler_types.SamplingParams;
 const drafterEligible = drafter_rows.eligible;
-const penaltyActive = sampler.penaltyActive;
 
 /// Per-prefill state for the adaptive width; lives on `runPrefill`'s stack. The policy is
 /// `server.adaptivePrefillWidth`.
@@ -104,28 +104,7 @@ pub fn thoughtEdgesSurvive(style: CloserStyle, first: []const u8, tail: []const 
     };
 }
 
-/// A finished request's restore point at the end of its reply, or why its entry has none
-/// ([engine-prefix-cache](../docs/engine-prefix-cache.md#decode-end-points)).
-pub const EndPoint = enum {
-    taken,
-    /// The last tokens came from serial decode, whose trunk runs ahead of what it committed.
-    serial_finish,
-    /// No end-of-turn token: a length cut, a stop string or a cancel; the next prompt does not repeat the reply as generated.
-    not_eos,
-    /// The template re-renders an edge of the reply differently.
-    edges,
-    failed,
-
-    pub fn label(self: EndPoint) []const u8 {
-        return switch (self) {
-            .taken => "taken",
-            .serial_finish => "serial-finish",
-            .not_eos => "not-eos",
-            .edges => "edges",
-            .failed => "failed",
-        };
-    }
-};
+pub const EndPoint = generate_types.EndPoint;
 
 /// The state stands right behind the committed tokens only where a path that forwards nothing past them left it
 /// (`stands_at`: an MTP round's end, a joined plain tick's end): serial decode forwards the token it samples before
@@ -172,24 +151,9 @@ pub fn specDecodeUnsupported(sampling: SamplingParams) bool {
     return draftsRefused(sampling);
 }
 
-/// MTP rounds shift every verify row for a repeat, presence or frequency penalty (`penaltyShiftRows`), so
-/// only what a draft run cannot honour keeps them off.
-pub fn mtpUnsupported(sampling: SamplingParams) bool {
-    return mtpRefusal(sampling) != null;
-}
-
-/// Why a request runs without MTP, for the log; null when MTP may run.
-pub fn mtpRefusal(sampling: SamplingParams) ?[]const u8 {
-    if (sampling.constraint) |c| if (!c.rowsDraftable()) return "grammar-constrained output";
-    if (sampling.call_force != null) return "forced tool call";
-    return null;
-}
-
-/// A grammar mask or a forced tool call decides tokens a draft run would skip past, and a
-/// repeat, presence or frequency penalty reads ids no verify row has committed yet; only MTP shifts the rows.
-pub fn draftsRefused(sampling: SamplingParams) bool {
-    return sampling.constraint != null or sampling.call_force != null or penaltyActive(sampling);
-}
+pub const mtpUnsupported = sampler_types.mtpUnsupported;
+pub const mtpRefusal = sampler_types.mtpRefusal;
+pub const draftsRefused = sampler_types.draftsRefused;
 
 /// Verify rows that end a round at the first `id` among `ids`; the trunk's own token after it is still the pending one.
 pub fn rowsThroughId(ids: []const u32, id: ?u32) usize {

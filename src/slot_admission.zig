@@ -999,7 +999,7 @@ fn slotOutstandingGrowth(s: *const Slot) u64 {
 
 /// The requests admitted and not yet freed, and the bytes their bills priced them to hold
 /// (`Slot.admission.admitted_held`): what comes back once every one of them has finished.
-pub const LiveHold = struct { requests: u32 = 0, bytes: u64 = 0 };
+pub const LiveHold = services_mod.LiveHold;
 
 /// Connection thread: `Scheduler.live_hold`, under `queue_mu`.
 pub fn liveHold(sch: *Scheduler) LiveHold {

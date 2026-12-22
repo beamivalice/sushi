@@ -5,8 +5,7 @@ const std = @import("std");
 const log = @import("log.zig");
 const disk_placement = @import("disk_placement.zig");
 const prefix_store = @import("prefix/store.zig");
-const model_registry_mod = @import("model_registry.zig");
-const prefix_policy = @import("prefix_policy.zig");
+const prefix_cache_ops_types = @import("prefix_cache_ops_types.zig");
 const split = @import("unit_split.zig");
 const engine_call = @import("engine_call.zig");
 
@@ -15,21 +14,7 @@ pub const isNamespaceName = disk_placement.isNamespaceName;
 pub const namespaceId = disk_placement.namespaceId;
 pub const namespaceOfRoot = disk_placement.namespaceOfRoot;
 
-pub const Namespace = struct {
-    id: u64,
-    bytes: u64 = 0,
-    kvp_bytes: u64 = 0,
-    /// Complete entries (a directory holding `meta.json`).
-    entries: u32 = 0,
-    /// Newest `meta.json` mtime, unix nanoseconds; 0 with no entry.
-    newest_ns: i128 = 0,
-
-    pub fn nameBuf(self: Namespace) [ns_name_len]u8 {
-        var b: [ns_name_len]u8 = undefined;
-        _ = std.fmt.bufPrint(&b, "{x:0>16}", .{self.id}) catch unreachable;
-        return b;
-    }
-};
+pub const Namespace = prefix_cache_ops_types.Namespace;
 
 /// Bytes and entries under one tier root (`e<id>` directories), a hard-linked file counted once. A content-addressed
 /// layer (`v/`) lists the same way (`scanLayer`).
@@ -134,14 +119,7 @@ pub fn scanImpl(allocator: std.mem.Allocator, io: std.Io, base_abs: []const u8) 
     return list.toOwnedSlice(allocator);
 }
 
-pub const Deleted = struct {
-    namespaces: u32 = 0,
-    bytes: u64 = 0,
-    /// Namespaces another process's live tier holds the lock of.
-    skipped_live: u32 = 0,
-    /// Namespace-named symlinks, left alone.
-    refused_links: u32 = 0,
-};
+pub const Deleted = prefix_cache_ops_types.Deleted;
 
 /// Deletes every namespace directory whose id is not in `keep`. Each namespace's gate and root lock are held across its
 /// delete, so a tier that loads meanwhile waits for the gate and then takes a fresh root, and one another process holds
@@ -283,23 +261,8 @@ pub fn deleteUnusedKvpImpl(allocator: std.mem.Allocator, io: std.Io, base_abs: [
     return res;
 }
 
-pub const ClearOutcome = enum { cleared, busy, not_loaded };
-
-pub const ClearRequest = struct {
-    entry: *model_registry_mod.LoadedModel,
-    action: enum { clear, set_cap, clear_kvp } = .clear,
-    /// `set_cap`: the new operator ceiling; the tier re-derives its budget and evicts down to it.
-    cap_bytes: u64 = 0,
-    /// `set_cap`: when set, published atomically onto `entry.config.prefix_cache` on the inference thread.
-    disk_ask: ?prefix_policy.DiskCacheAsk = null,
-    outcome: ClearOutcome = .not_loaded,
-    freed_bytes: u64 = 0,
-    entries_removed: u32 = 0,
-    shutdown: bool = false,
-    done: bool = false,
-    done_mu: std.Io.Mutex = .init,
-    done_cond: std.Io.Condition = .init,
-};
+pub const ClearOutcome = prefix_cache_ops_types.ClearOutcome;
+pub const ClearRequest = prefix_cache_ops_types.ClearRequest;
 
 /// Inference thread. A model with a request holding it is busy: the clear is refused rather than queued behind it.
 pub fn runClear(io: std.Io, req: *ClearRequest) void {

@@ -229,7 +229,7 @@ pub fn workspaceBytes(experts: u16, expert_bytes: u64, shape: quant.StoreShape) 
     return std.math.add(u64, try std.math.mul(u64, one, shape.union_sets), shape.union_meta_bytes);
 }
 
-pub const MTP_UNSUPPORTED: []const u8 = @import("arch/config.zig").mtp_unsupported;
+pub const MTP_UNSUPPORTED: []const u8 = @import("arch/meta.zig").mtp_unsupported;
 
 /// A streamed load of a supported pack keeps the MTP head, with its own experts, resident and
 /// verifies on the streamed decode path.
@@ -1209,54 +1209,6 @@ test "expert cache profile: the load line names the split" {
     var buf: [128]u8 = undefined;
     try t.expectEqualStrings("[expert-stream] slots per layer: profile (212..374)\n", cacheSplitLine(&buf, true, 212, 374));
     try t.expectEqualStrings("[expert-stream] slots per layer: uniform (234)\n", cacheSplitLine(&buf, false, 234, 234));
-}
-
-test "bf16_split byte billing and trailing dense layer planning" {
-    const t = std.testing;
-    const store_mod = @import("expert_store.zig");
-
-    // 92 layers: dense 0..2 and trailing dense 91 -> 88 routed layers, 36 MiB per expert.
-    const release_geo = Geometry{
-        .layers = 92,
-        .experts = 352,
-        .hidden = 4096,
-        .intermediate = 1536,
-        .first_moe_layer = 3,
-        .last_moe_layer_excl = 91,
-    };
-    const per_release = try expertBytes(2 * release_geo.intermediate, release_geo.hidden, release_geo.intermediate);
-    try t.expectEqual(@as(u64, 36 * 1024 * 1024), per_release);
-    try t.expectEqual(@as(u16, 88), moeLayerCount(release_geo));
-    const plan_release = try cachePlanBytesForGeometry(88 * 16 * per_release, release_geo, per_release);
-    try t.expectEqual(@as(u16, 16), plan_release.slots_per_layer);
-    try t.expectEqual(@as(u64, 88 * 16 * per_release), plan_release.cache_bytes);
-    try t.expectEqual(@as(u64, 352 * per_release), plan_release.workspace_bytes);
-
-    // End-to-end catalog and directory billing on a tiny bf16_split checkpoint with dense prefix + trailing dense.
-    var tmp = t.tmpDir(.{});
-    defer tmp.cleanup();
-    const tiny_geo = Geometry{
-        .layers = 5,
-        .experts = 4,
-        .hidden = 32,
-        .intermediate = 16,
-        .first_moe_layer = 1,
-        .last_moe_layer_excl = 4,
-    };
-    const raw = try store_mod.writeTinyBf16SplitCheckpoint(t.allocator, tmp.dir, tiny_geo);
-    defer t.allocator.free(raw);
-    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
-    const path = path_buf[0..try tmp.dir.realPath(t.io, &path_buf)];
-
-    var cat = try CheckpointCatalog.open(t.allocator, t.io, path);
-    defer cat.deinit();
-    const bill_cat = try expertBillFromCatalog(t.allocator, &cat, tiny_geo, .bf16_split);
-    const bill_dir = try expertBillFor(t.allocator, path, tiny_geo, .bf16_split);
-    const expected_bytes: u64 = 3 * 16 * 32 * 2;
-    try t.expectEqual(expected_bytes, bill_cat.expert_bytes);
-    try t.expectEqual(expected_bytes, bill_dir.expert_bytes);
-    try t.expectEqual(@as(u8, 1), bill_cat.shape.union_sets);
-    try t.expectEqual(@as(u16, 3), moeLayerCount(tiny_geo));
 }
 
 test "R4M-09: parseCacheProfile rejects zero experts and a profile for the wrong layer count" {

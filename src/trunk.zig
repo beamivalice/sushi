@@ -1,14 +1,11 @@
 const std = @import("std");
+const trunk_types = @import("trunk_types.zig");
+pub const TrunkOpaque = trunk_types.TrunkOpaque;
 const shared_cell = @import("shared_cell.zig");
 const expert_stream_mod = @import("expert_stream.zig");
 const imatrix_capture = @import("imatrix.zig");
 const fp8_block = @import("fp8_block.zig");
 const trunk_stq = @import("trunk_stq.zig");
-// The qwen4_exp MTP head shares the sidecar head's draft-rerank scheme
-// (`mtp.rerankSelect` + `QLinear`), which reads only the TARGET's lm_head and
-// so has no head-shaped state of its own. mtp.zig imports this file back for
-// `Trunk`; neither type closes a comptime loop.
-pub const mtp_mod = @import("mtp.zig");
 const mlx = @import("tensor.zig");
 const kv_quant = @import("kv_quant.zig");
 
@@ -18,7 +15,7 @@ pub const CaptureLayers = model_handle.CaptureLayers;
 pub const ForwardCtx = model_handle.ForwardCtx;
 const mlx_util = @import("tensor_util.zig");
 pub const ssm_cache = @import("ssm_cache.zig");
-const prefix_arch = @import("arch/prefix.zig");
+const prefix_arch = @import("arch/prefix_aux.zig");
 const nax_gate = @import("nax_gate.zig");
 const attn_kernels = @import("attn_kernels.zig");
 const verify_qmm = @import("verify_qmm.zig");
@@ -235,12 +232,10 @@ const trunk_moe = @import("trunk_moe.zig");
 pub const SingleVerifyFeature = trunk_kernels.SingleVerifyFeature;
 pub const SINGLE_VERIFY_ROWS_MAX = trunk_kernels.SINGLE_VERIFY_ROWS_MAX;
 pub var single_verify_test_features: [3]bool = @splat(true);
-pub var mtp_coarse_pair_dispatches: u64 = 0;
 pub var mtp_verify_indexed_input_calls: u64 = 0;
 pub var mtp_verify_expert_reduce_calls: u64 = 0;
 pub var mtp_verify_expert_pairs_calls: u64 = 0;
 pub var mtp_verify_expert_rows_calls: u64 = 0;
-pub var mtp_verify_kernel_calls: [3]u64 = @splat(0);
 pub const SharedState = struct {
     linear_tap: ?LinearTap = null,
     mtp_head_kv_quant_flag: bool = false,
@@ -332,9 +327,8 @@ pub const ropeAngleRows = trunk_kernels.ropeAngleRows;
 pub const GDN_KERNEL_HEADER = trunk_kernels.GDN_KERNEL_HEADER;
 pub const SWIGLU_SOURCE = trunk_kernels.SWIGLU_SOURCE;
 pub const swigluSigTable = trunk_kernels.swigluSigTable;
-pub var swiglu_fused_override: ?bool = null;
 pub const fusedSwiGLU = trunk_kernels.fusedSwiGLU;
-pub const decodeProfReport = trunk_kernels.decodeProfReport;
+pub const decodeProfReport = forward_diag.decodeProfReport;
 pub const initMoeLayers = trunk_moe.initMoeLayers;
 
 /// Persistence key of `round_cost` (empty = not persisted).
@@ -409,6 +403,19 @@ pub const SpecState = struct {
 };
 
 pub const Trunk = struct {
+    pub inline fn toOpaque(self: *Trunk) *TrunkOpaque {
+        return @ptrCast(self);
+    }
+    pub inline fn toOpaqueConst(self: *const Trunk) *const TrunkOpaque {
+        return @ptrCast(self);
+    }
+    pub inline fn fromOpaque(p: *TrunkOpaque) *Trunk {
+        return @ptrCast(@alignCast(p));
+    }
+    pub inline fn fromOpaqueConst(p: *const TrunkOpaque) *const Trunk {
+        return @ptrCast(@alignCast(p));
+    }
+
     /// The arch this model was loaded as, stamped once by `life.init`; every dispatch reads it.
     arch: arch_meta.Tag = undefined,
     /// The arch's own model-lifetime state (`arch/arch_state.zig`): a field per enabled arch.

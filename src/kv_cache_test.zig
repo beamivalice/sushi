@@ -3217,3 +3217,28 @@ test "issue #1053: PersistentSsmGroup fixed-ring rollback inside narrow arena pa
     try testing.expectEqualSlices(f32, &.{ 5, 6, 7, 8, 9, 10, 11, 12, 2, 2, 2, 2, 2, 2, 2, 2 }, got_c);
     try testing.expectEqualSlices(f32, &.{ 77, 78, 79, 80, 20, 20, 20, 20 }, got_s);
 }
+
+test "KVCache: rowBytes widens to u64 and preallocateGlobalLayer validates affine group geometry" {
+    // B * heads * last = 65536 * 512 * 64 = 2^31 overflows c_int unless widened to u64 before multiply.
+    try testing.expectEqual(@as(u64, 65536) * 512 * 64 * 2, KVCache.rowBytes(65536, 512, 64, .bfloat16));
+
+    // Cold preallocation validates D % group_size == 0 before any @divExact or GPU allocation.
+    var cache = try KVCache.initWithConfig(testing.allocator, 1, KVQuantConfig.affine(8));
+    defer cache.deinit();
+    cache.bound(16);
+    const dummy_stream: mlx.mlx_stream = .{ .ctx = null };
+    try expectError(error.TensorShape, cache.preallocateGlobalLayer(0, 1, 2, 65, 64, .bfloat16, dummy_stream));
+    try expectError(error.TensorShape, cache.preallocateGlobalLayer(0, 1, 2, 64, 96, .bfloat16, dummy_stream));
+}
+
+test "splithunt: KVCache.preallocateGlobalLayer rejects unsupported group_size that truncates packedWords to 0" {
+    try mlx.requireGpu();
+    var cache = try KVCache.initWithConfig(std.testing.allocator, 1, .{
+        .scheme = .affine,
+        .bits = 4,
+        .group_size = 4, // unsupported group_size: k_dim=4 % 4 == 0, bits==4 skips %32 check -> packedWords(4, 4) == 0!
+    });
+    defer cache.deinit();
+    cache.bound(16);
+    try expectError(error.TensorShape, cache.preallocateGlobalLayer(0, 1, 2, 4, 4, .bfloat16, mlx.gpuStream()));
+}

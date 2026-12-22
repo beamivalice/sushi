@@ -4,7 +4,8 @@ const shared_cell = @import("shared_cell.zig");
 const log = @import("log.zig");
 const metrics = @import("status.zig");
 const mlx = @import("tensor.zig");
-const bills_machine = @import("billing/machine.zig");
+
+extern "c" fn sysctlbyname(name: [*:0]const u8, oldp: ?*anyopaque, oldlenp: *usize, newp: ?*const anyopaque, newlen: usize) c_int;
 
 // The host test root links no MLX: a read of the live GPU there is a bug in the test, not a number.
 const host_tier = @import("build_options").host_tier;
@@ -19,10 +20,47 @@ pub const SharedState = struct {
     cache_bytes_override: ?usize = null,
     engine_free_override: ?usize = null,
     working_set_at_start: std.atomic.Value(u64) = .init(0),
+    gpu_floor_bytes: std.atomic.Value(u64) = .init(0),
+    lent_total: std.atomic.Value(u64) align(std.atomic.cache_line) = .init(0),
 };
 pub const state_cell = shared_cell.Shared(SharedState, "gpu_mem_state", .{});
 pub inline fn shared() *SharedState {
     return state_cell.get();
+}
+
+pub inline fn gpuFloorBytes() *std.atomic.Value(u64) {
+    return &shared().gpu_floor_bytes;
+}
+
+var wired_floor_logged_storage = std.atomic.Value(bool).init(false);
+pub const wired_floor_logged: *std.atomic.Value(bool) = &wired_floor_logged_storage;
+
+/// PURE: the floor from one idle reading; 0 when IOKit gave nothing.
+pub fn gpuFloorFrom(in_use_system: u64, mlx_active: u64, mlx_cache: u64) u64 {
+    if (in_use_system == 0) return 0;
+    return in_use_system -| (mlx_active +| mlx_cache);
+}
+
+/// PURE: the stored floor after a reading with no model resident. It only lowers.
+pub fn idleGpuFloor(stored: u64, in_use_system: u64, mlx_active: u64, mlx_cache: u64) u64 {
+    if (in_use_system == 0) return stored;
+    return @min(stored, gpuFloorFrom(in_use_system, mlx_active, mlx_cache));
+}
+
+/// PURE (unit-testable): the cap to put on MLX's reclaimable buffer pool for a machine with `total_ram` bytes.
+pub fn poolFreeCapBytes(total_ram: u64) u64 {
+    if (total_ram == 0) return 0;
+    const GB: u64 = 1 << 30;
+    return @max(2 * GB, @min(8 * GB, total_ram / 16));
+}
+
+/// Get the Metal max buffer allocation limit (~75% of system unified memory).
+pub fn getMetalBufferLimit() u64 {
+    var mem: u64 = 0;
+    var len: usize = @sizeOf(u64);
+    _ = sysctlbyname("hw.memsize", @ptrCast(&mem), &len, null, 0);
+    if (mem == 0) return 8 * 1024 * 1024 * 1024; // fallback 8GB
+    return mem * 75 / 100;
 }
 
 /// Bytes the Cooler engine has in use: its pool buffers bound to live tensors, the mappings it wraps (weights) and
@@ -41,10 +79,10 @@ pub fn engineFree() usize {
     return mlx.engine.poolFree();
 }
 
-/// The decoder pools lent out of the active bytes, which their lessee's read-back takes back (`expert_stream.lent_total`).
+/// The decoder pools lent out of the active bytes, which their lessee's read-back takes back (`lent_total`).
 pub fn lentBytes() u64 {
     if (host_tier) return liveRead();
-    return @import("expert_stream.zig").shared().lent_total.load(.monotonic);
+    return shared().lent_total.load(.monotonic);
 }
 
 /// Tests only: stand in for the pool `cacheBytes` reads, which GPU completions fill when no test is looking.
@@ -132,7 +170,7 @@ pub fn getGpuWorkingSetLimit() u64 {
     if (host_tier) return liveRead();
     const max_rec = mlx.maxRecommendedWorkingSet();
     if (max_rec > 0) return @as(u64, max_rec);
-    return bills_machine.getMetalBufferLimit();
+    return getMetalBufferLimit();
 }
 
 /// Read the floor once, at startup, before the engine holds a model: the only moment the counter is
@@ -142,8 +180,8 @@ pub fn measureGpuFloor() void {
     const active = activeBytes();
     const cache = cacheBytes();
     const in_use = metrics.getGpuInUseSystemMemBytes();
-    const floor = bills_machine.gpuFloorFrom(in_use, active, cache);
-    bills_machine.gpuFloorBytes().store(floor, .monotonic);
+    const floor = gpuFloorFrom(in_use, active, cache);
+    gpuFloorBytes().store(floor, .monotonic);
     log.info("[mem] GPU floor {d} MB (system GPU in use {d} MB, GPU active {d} MB + cache {d} MB)\n", .{
         floor >> 20,
         in_use >> 20,
@@ -153,16 +191,16 @@ pub fn measureGpuFloor() void {
 }
 
 /// Inference thread, no model resident: other processes may have released GPU memory since
-/// startup. Lowers the floor, never raises it (`bills_machine.idleGpuFloor`).
+/// startup. Lowers the floor, never raises it (`idleGpuFloor`).
 pub fn refreshIdleGpuFloor() void {
     const active = activeBytes();
     const cache = cacheBytes();
     const in_use = metrics.getGpuInUseSystemMemBytes();
-    const was = bills_machine.gpuFloorBytes().load(.monotonic);
-    const floor = bills_machine.idleGpuFloor(was, in_use, active, cache);
+    const was = gpuFloorBytes().load(.monotonic);
+    const floor = idleGpuFloor(was, in_use, active, cache);
     if (floor == was) return;
-    bills_machine.gpuFloorBytes().store(floor, .monotonic);
-    bills_machine.wired_floor_logged.store(false, .monotonic);
+    gpuFloorBytes().store(floor, .monotonic);
+    wired_floor_logged.store(false, .monotonic);
     log.info("[mem] GPU floor {d} MB (was {d} MB): system GPU in use {d} MB, GPU active {d} MB + cache {d} MB\n", .{
         floor >> 20,
         was >> 20,
@@ -183,7 +221,7 @@ pub fn initGpuMemory() void {
 /// hand-rolled per-path config is exactly how `runHeadlessServe` (the mode the
 /// app always launches) came to silently eat launch flags.
 pub fn applyPoolFreeCap() void {
-    const cap = bills_machine.poolFreeCapBytes(metrics.getTotalMemBytes());
+    const cap = poolFreeCapBytes(metrics.getTotalMemBytes());
     if (cap == 0) return;
     mlx.engine.setFreeCap(cap);
 }

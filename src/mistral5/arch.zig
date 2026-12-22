@@ -474,13 +474,13 @@ test "mistral5 fixture retains the Nano layout and separates MTP cache keys" {
     try std.testing.expectEqual(@as(u32, 3072), config.qv_out_hidden);
     var xfm: trunk.Trunk = undefined;
     xfm.config = config;
-    try std.testing.expectEqual(@as(?@import("../drafter_rows.zig").CostPriors, null), spec_traits.solo_cost_priors.?(&xfm));
+    try std.testing.expectEqual(@as(?@import("../drafter_rows.zig").CostPriors, null), spec_traits.solo_cost_priors.?(xfm.toOpaqueConst()));
     xfm.config.expert_resident = true;
     const device = @import("sushi_device");
     {
         const nax_scope = device.withProfile(device.Profile.from("applegpu_g17s", .{ .major = 26, .minor = 4 }, false));
         defer nax_scope.end();
-        const priors = spec_traits.solo_cost_priors.?(&xfm).?;
+        const priors = spec_traits.solo_cost_priors.?(xfm.toOpaqueConst()).?;
         try std.testing.expectEqual(@as(f32, 0.7), priors.step_ms);
         try std.testing.expect(!priors.streamed);
         const policy = @import("../drafter_rows.zig").Policy.initWithPriors(.{}, drafter.stageBlock(&xfm), priors);
@@ -490,7 +490,7 @@ test "mistral5 fixture retains the Nano layout and separates MTP cache keys" {
     {
         const non_nax_scope = device.withProfile(device.simdOnly());
         defer non_nax_scope.end();
-        const priors = spec_traits.solo_cost_priors.?(&xfm).?;
+        const priors = spec_traits.solo_cost_priors.?(xfm.toOpaqueConst()).?;
         try std.testing.expectEqual(@as(f32, 3.0), priors.step_ms);
         try std.testing.expect(!priors.streamed);
     }
@@ -543,20 +543,20 @@ test "mistral5 parseConfig accepts Flash-422B and wires Pixtral 30L vision" {
     try std.testing.expectEqual(@as(u32, 5632), config.qv_out_hidden);
     var xfm: trunk.Trunk = undefined;
     xfm.config = config;
-    try std.testing.expectEqual(@as(?@import("../drafter_rows.zig").CostPriors, null), spec_traits.solo_cost_priors.?(&xfm));
+    try std.testing.expectEqual(@as(?@import("../drafter_rows.zig").CostPriors, null), spec_traits.solo_cost_priors.?(xfm.toOpaqueConst()));
     xfm.config.expert_resident = true;
     const device = @import("sushi_device");
     {
         const nax_scope = device.withProfile(device.Profile.from("applegpu_g17s", .{ .major = 26, .minor = 4 }, false));
         defer nax_scope.end();
-        const priors = spec_traits.solo_cost_priors.?(&xfm).?;
+        const priors = spec_traits.solo_cost_priors.?(xfm.toOpaqueConst()).?;
         try std.testing.expectEqual(@as(f32, 2.2), priors.step_ms);
         try std.testing.expect(!priors.streamed);
     }
     {
         const non_nax_scope = device.withProfile(device.simdOnly());
         defer non_nax_scope.end();
-        const priors = spec_traits.solo_cost_priors.?(&xfm).?;
+        const priors = spec_traits.solo_cost_priors.?(xfm.toOpaqueConst()).?;
         try std.testing.expectEqual(@as(f32, 7.5), priors.step_ms);
         try std.testing.expect(!priors.streamed);
     }

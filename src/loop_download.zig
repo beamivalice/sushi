@@ -1122,7 +1122,7 @@ pub fn startDownload(
     var canon_buf: [std.fs.max_path_bytes]u8 = undefined;
     const canon_path = canonicalizeDirInto(io, model_path, &canon_buf);
     const folder = try FolderId.of(io, canon_path);
-    const already_baked = !is_update and loop_spec.hasBakedAdapter(io, canon_path);
+    const already_baked = !is_update and loop_catalog.hasBakedAdapter(io, canon_path);
 
     const job = try reserveDownloadJob(io, model_id, canon_path, folder, entry, is_update, already_baked) orelse {
         return if (already_baked) .already_installed else .already_downloading;
@@ -1248,7 +1248,7 @@ fn startDownloadIfListed(
     if (blockedReason(gpa, io, canon_path, false)) |reason| {
         return if (std.mem.eql(u8, reason, "hf_cache")) error.HfCacheReadOnly else error.DownloadBlocked;
     }
-    const already_baked = !is_update and loop_spec.hasBakedAdapter(io, canon_path);
+    const already_baked = !is_update and loop_catalog.hasBakedAdapter(io, canon_path);
 
     const job: ?*Job = blk: {
         registry.mutex.lockUncancelable(io);
@@ -1381,7 +1381,7 @@ pub fn handleDownload(allocator: Allocator, stream: *http_conn.Conn, body: []con
         return http_conn.sendErrorResponse(allocator, stream, "400 Bad Request", "download_blocked", "Loop adapter installation is blocked for this model folder", 400);
     }
 
-    const baked = loop_spec.hasBakedAdapter(stream.io, rm.path);
+    const baked = loop_catalog.hasBakedAdapter(stream.io, rm.path);
     var is_update = false;
     if (baked) {
         const latest = latestFor(stream.io, cat_entry, false);
@@ -1473,7 +1473,7 @@ pub fn handleCheck(allocator: Allocator, stream: *http_conn.Conn, body: []const 
                 };
             }
             const latest = latestFor(stream.io, entry, false);
-            const baked = loop_spec.hasBakedAdapter(stream.io, rm.path);
+            const baked = loop_catalog.hasBakedAdapter(stream.io, rm.path);
             const inst = if (baked) loop_spec.readInstalledInfo(arena, stream.io, rm.path, entry) else null;
             const update_available = if (inst) |in_info| !std.ascii.eqlIgnoreCase(&in_info.fingerprint, &latest.fingerprint) else false;
             try std.json.Stringify.value(.{
@@ -1815,7 +1815,7 @@ test "loop_download: end-to-end loopback download, SHA-256 failure cleanup, .sus
     stub.mode.store(0, .release);
     try testing.expectEqual(StartOutcome.started, try startDownload(io, "test-qwen", model_dir, entry, false));
     waitJobDone();
-    try testing.expect(!loop_spec.hasBakedAdapter(io, model_dir));
+    try testing.expect(!loop_catalog.hasBakedAdapter(io, model_dir));
     try expectError(error.FileNotFound, tmp.dir.openDir(io, loop_spec.staged_subdir, .{}));
     {
         var st = statusFor(a, io, model_dir, false, false);
@@ -1828,7 +1828,7 @@ test "loop_download: end-to-end loopback download, SHA-256 failure cleanup, .sus
     stub.mode.store(1, .release);
     try testing.expectEqual(StartOutcome.started, try startDownload(io, "test-qwen", model_dir, entry, false));
     waitJobDone();
-    try testing.expect(loop_spec.hasBakedAdapter(io, model_dir));
+    try testing.expect(loop_catalog.hasBakedAdapter(io, model_dir));
     try expectError(error.FileNotFound, tmp.dir.openDir(io, loop_spec.staged_subdir, .{}));
     _ = try tmp.dir.statFile(io, "loop/" ++ loop_spec.meta_filename, .{});
     const inst_v1 = loop_spec.readInstalledInfo(a, io, model_dir, entry).?;
@@ -1845,7 +1845,7 @@ test "loop_download: end-to-end loopback download, SHA-256 failure cleanup, .sus
     stub.mode.store(2, .release);
     try testing.expectEqual(StartOutcome.started, try startDownload(io, "test-qwen", model_dir, entry, true));
     waitJobDone();
-    try testing.expect(loop_spec.hasBakedAdapter(io, model_dir));
+    try testing.expect(loop_catalog.hasBakedAdapter(io, model_dir));
     try expectError(error.FileNotFound, tmp.dir.openDir(io, loop_spec.staged_subdir, .{}));
     const still_v1 = loop_spec.readInstalledInfo(a, io, model_dir, entry).?;
     try testing.expectEqualSlices(u8, &sha_v1, &still_v1.fingerprint);
@@ -1855,7 +1855,7 @@ test "loop_download: end-to-end loopback download, SHA-256 failure cleanup, .sus
     stub.mode.store(3, .release);
     try testing.expectEqual(StartOutcome.started, try startDownload(io, "test-qwen", model_dir, entry, true));
     waitJobDone();
-    try testing.expect(loop_spec.hasBakedAdapter(io, model_dir));
+    try testing.expect(loop_catalog.hasBakedAdapter(io, model_dir));
     try expectError(error.FileNotFound, tmp.dir.openDir(io, loop_spec.prev_subdir, .{}));
     const inst_v2 = loop_spec.readInstalledInfo(a, io, model_dir, entry).?;
     try testing.expectEqualSlices(u8, &sha_v2, &inst_v2.fingerprint);
@@ -1923,8 +1923,8 @@ test "loop_download: an empty /loop manifest reads as not installed, and a stray
     // A 0-byte manifest is no install: Download is offered again rather than answering already_installed.
     try tmp.dir.createDirPath(io, "loop");
     try tmp.dir.writeFile(io, .{ .sub_path = "loop/loop_adapter_mlx.json", .data = "" });
-    try testing.expect(!loop_spec.hasBakedAdapter(io, dir));
-    var empty: loop_spec.LoopProps = .{ .supported = true, .baked_available = loop_spec.hasBakedAdapter(io, dir) };
+    try testing.expect(!loop_catalog.hasBakedAdapter(io, dir));
+    var empty: loop_spec.LoopProps = .{ .supported = true, .baked_available = loop_catalog.hasBakedAdapter(io, dir) };
     populateLoopProps(a, io, &empty, "qwen4_moe", 40, 2048, dir, false);
     try testing.expect(empty.installed_fingerprint.slice() == null);
     try testing.expectEqual(loop_spec.DownloadState.idle, empty.download_state);
@@ -1933,7 +1933,7 @@ test "loop_download: an empty /loop manifest reads as not installed, and a stray
     const sha = "abababababababababababababababababababababababababababababababab";
     try tmp.dir.writeFile(io, .{ .sub_path = "loop/loop_adapter_mlx.json", .data = "{\"sha256\":\"" ++ sha ++ "\",\"num_passes\":3}" });
     try tmp.dir.writeFile(io, .{ .sub_path = "loop/loop.json", .data = "{}" });
-    try testing.expect(loop_spec.hasBakedAdapter(io, dir));
+    try testing.expect(loop_catalog.hasBakedAdapter(io, dir));
     var shadowed: loop_spec.LoopProps = .{ .supported = true, .baked_available = true };
     populateLoopProps(a, io, &shadowed, "qwen4_moe", 40, 2048, dir, false);
     try testing.expectEqualStrings(sha, shadowed.installed_fingerprint.slice().?);

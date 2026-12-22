@@ -57,6 +57,12 @@ pub fn catalogIndexOf(entry: *const CatalogEntry) ?usize {
     return null;
 }
 
+/// True iff `<model_dir>/loop/` holds a valid baked loop manifest that is not known incompatible with `model_dir`
+/// under `officialCatalog()`'s weight probes.
+pub fn hasBakedAdapter(io: std.Io, model_dir: []const u8) bool {
+    return loop_spec.hasBakedAdapterWithCatalog(io, model_dir, officialCatalog());
+}
+
 /// Atomically installs a verified `<model_dir>/.loop-download-tmp` into `<model_dir>/loop`
 /// using `officialCatalog()` to recognize safe-to-replace adapter filenames.
 pub fn installStagedDir(io: std.Io, model_dir: []const u8, allow_replace: bool) !void {

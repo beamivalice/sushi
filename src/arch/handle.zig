@@ -5,40 +5,33 @@
 const std = @import("std");
 const shared_cell = @import("../shared_cell.zig");
 const ablation_mod = @import("../ablation.zig");
-const cache_transfer = @import("../cache_transfer.zig");
 const core = @import("../tensor/core.zig");
-const decode_constraints = @import("../text/decode_constraints.zig");
 const err_name = @import("../err_name.zig");
-const generate = @import("../generate.zig");
 const kv_quant_config = @import("../kv_quant_config.zig");
 const mlx = @import("../tensor.zig");
 const model = @import("../model.zig");
-const model_handle = @import("../model_handle.zig");
 const model_weights = @import("../model_weights.zig");
 const mrope = @import("../mrope.zig");
-const mtp = @import("../mtp.zig");
+const mtp = @import("../mtp_types.zig");
 const plan = @import("../tensor/plan/plan_api.zig");
-const sample_arena = @import("../tensor/plan/sample_arena.zig");
-const sampler = @import("../sampler.zig");
-const sampler_draw = @import("../sampler_draw.zig");
+const sampler = @import("../sampler_types.zig");
 const sushi_trellis = @import("sushi_trellis");
 const tokenizer_mod = @import("../text/tokenizer.zig");
 const transient_peak = @import("../transient_peak.zig");
 const trunk_mod = @import("../trunk.zig");
+const trunk_types = @import("../trunk_types.zig");
 const arch_config = @import("config.zig");
 const config_types = @import("config_types.zig");
 const handles = @import("handles.zig");
 const meta = @import("meta.zig");
-const sched_types = @import("sched_types.zig");
 const traits = @import("traits.zig");
 const expectError = @import("../test_expect.zig").expectError;
 const vtable = @import("vtable.zig");
 
 const Trunk = trunk_mod.Trunk;
-const ForwardCtx = trunk_mod.ForwardCtx;
+const ForwardCtx = trunk_types.ForwardCtx;
 const ModelConfig = model.ModelConfig;
 const Weights = model_weights.Weights;
-const Generator = generate.Generator;
 
 pub const Tag = meta.Tag;
 pub const Handle = struct {
@@ -73,7 +66,7 @@ pub fn trunk(h: Handle) *Trunk {
 /// Resizes an arch's live conversation seats in place when idle (`true` when applied or arch uses no seat array).
 pub fn reconfigSeats(h: Handle, n: u32) bool {
     const f = vtable.get(h.tag).runtime.reconfig_seats orelse return true;
-    return f(h.ptr, n);
+    return f(h.ptr.toOpaque(), n);
 }
 
 /// Reconfigures an already-loaded loop adapter's scalar/pass parameters in place when idle (`true` when applied).
@@ -87,7 +80,7 @@ pub fn reconfigLoopParams(
     exit_cos: ?f64,
 ) bool {
     const f = vtable.get(h.tag).runtime.reconfig_loop_params orelse return false;
-    return f(allocator, h.ptr, cfg, depth, cd_omega, cd_ref, exit_cos);
+    return f(allocator, h.ptr.toOpaque(), cfg, depth, cd_omega, cd_ref, exit_cos);
 }
 
 /// Expert prefetch lead-row count for this arch (0 when arch does not use rate-grouped SSD prefetch).
@@ -145,7 +138,7 @@ pub fn config(h: Handle) *const ModelConfig {
 
 /// Whether the model keeps decode state of its own, so admission lets one request in at a time.
 pub fn ownsModuleDecodeState(h: Handle) bool {
-    return vtable.get(h.tag).runtime.owns_module_decode_state(h.ptr);
+    return vtable.get(h.tag).runtime.owns_module_decode_state(h.ptr.toOpaque());
 }
 
 /// Module archs run only their own MTP head; PLD and drafters stay off (`model_handle.moduleSpecWiring`).
@@ -186,7 +179,8 @@ pub fn init(io: std.Io, allocator: std.mem.Allocator, cfg: ModelConfig, w: *trun
     const scope = try LoadScope.build(&cfg);
     errdefer scope.fail();
     defer scope.end();
-    var m = try vtable.get(tag).runtime.init(io, allocator, cfg, w, s).unwrap();
+    var m: Trunk = undefined;
+    try vtable.get(tag).runtime.init(io, allocator, cfg, w.toOpaque(), s, m.toOpaque()).unwrap();
     m.arch = tag;
     m.warm_seal = scope.seal;
     m.engine_held = scope.held;
@@ -201,7 +195,7 @@ pub fn deinit(a: Handle) void {
     const seal = m.warm_seal;
     const light = m.warm_skipped;
     m.warm_skipped = false;
-    vtable.get(a.tag).runtime.deinit(m);
+    vtable.get(a.tag).runtime.deinit(m.toOpaque());
     warmAbandoned(seal);
     if (light) mlx.engine.warmSkippedEnd();
     // The hold `init`'s load scope took is the model's to here (`LoadScope.build`).
@@ -210,12 +204,12 @@ pub fn deinit(a: Handle) void {
 
 /// Empties every cache for a new request.
 pub fn resetCache(a: Handle) !void {
-    return vtable.get(a.tag).runtime.reset_cache(a.ptr).unwrap();
+    return vtable.get(a.tag).runtime.reset_cache(a.ptr.toOpaque()).unwrap();
 }
 
 /// Pre-faults the weights and compiles the first-touch kernels with throwaway forwards, then resets.
 pub fn warmup(a: Handle) !void {
-    return vtable.get(a.tag).runtime.warmup(a.ptr).unwrap();
+    return vtable.get(a.tag).runtime.warmup(a.ptr.toOpaque()).unwrap();
 }
 
 /// The late-compile line's words for the forward in flight (`engine.lateWhere`).
@@ -229,7 +223,7 @@ pub inline fn shared() *SharedState {
 }
 
 /// One prefill chunk, decode step or verify block, as `ctx` says.
-pub fn forward(a: Handle, ctx: *model_handle.ForwardCtx, ids: mlx.mlx_array) !mlx.mlx_array {
+pub fn forward(a: Handle, ctx: *ForwardCtx, ids: mlx.mlx_array) !mlx.mlx_array {
     const peak_on = transient_peak.enabled();
     const rows: u64 = if (peak_on) blk: {
         const shape = mlx.getShape(ids);
@@ -243,7 +237,7 @@ pub fn forward(a: Handle, ctx: *model_handle.ForwardCtx, ids: mlx.mlx_array) !ml
     defer if (peak_on) transient_peak.end(.ofRows(rows), rows, null);
     const one = if (shared().recordings) |r| try r.begin(ids) else null;
     defer if (one) |o| shared().recordings.?.end(o);
-    return vtable.get(a.tag).runtime.forward(a.ptr, ctx, ids).unwrap();
+    return vtable.get(a.tag).runtime.forward(a.ptr.toOpaque(), ctx, ids).unwrap();
 }
 
 /// While set, every forward is recorded as an execution of its own on the pool (docs/bill_redesign.md, stage 1).
@@ -294,7 +288,7 @@ pub const Recordings = struct {
 
 /// Draft logits: the hidden state through the trunk's bare head.
 pub fn lmHeadForDraft(a: Handle, x: mlx.mlx_array) !mlx.mlx_array {
-    return vtable.get(a.tag).runtime.lm_head_for_draft(a.ptr, x).unwrap();
+    return vtable.get(a.tag).runtime.lm_head_for_draft(a.ptr.toOpaque(), x).unwrap();
 }
 
 // ============================================================================
@@ -346,18 +340,24 @@ pub fn warmAbandoned(seal: ?mlx.engine.Seal) void {
 pub fn planLoad(xfm: *Trunk) !void {
     mlx.engine.close();
     mlx.engine.trim();
-    if (vtable.get(xfm.arch).runtime.plan_build) |f| try f(xfm).unwrap();
+    if (vtable.get(xfm.arch).runtime.plan_build) |f| try f(xfm.toOpaque()).unwrap();
 }
 
 /// A load on the ledger records its plans before its warm (D98).
-pub fn planRecord(xfm: *Trunk, tower: ?*@import("media.zig").Tower) !void {
-    if (vtable.get(xfm.arch).runtime.plan_record) |f| try f(xfm, tower).unwrap();
+pub fn planRecord(xfm: *Trunk, tower: anytype) !void {
+    const raw: ?*handles.MediaTowerOpaque = if (comptime @TypeOf(tower) == @TypeOf(null))
+        null
+    else if (tower) |t|
+        t.toOpaque()
+    else
+        null;
+    if (vtable.get(xfm.arch).runtime.plan_record) |f| try f(xfm.toOpaque(), raw).unwrap();
 }
 
 /// The arena the plans of `xfm` hold with prefill chunks of `chunk` rows, as Metal allocates it (whole pages).
 pub fn planArena(xfm: *Trunk, chunk: u32) !?u64 {
     if (vtable.get(xfm.arch).runtime.plan_arena) |f| {
-        const bytes = (try f(xfm, chunk).unwrap()) orelse return null;
+        const bytes = (try f(xfm.toOpaque(), chunk).unwrap()) orelse return null;
         return std.mem.alignForward(u64, bytes, @import("../tensor/pool_class.zig").page_bytes);
     }
     return null;
@@ -370,46 +370,46 @@ pub const Sample = struct {
 
     pub fn end(run: Sample) !void {
         if (!run.on) return;
-        if (vtable.get(run.xfm.arch).runtime.sample_end) |f| return f(run.xfm).unwrap();
+        if (vtable.get(run.xfm.arch).runtime.sample_end) |f| return f(run.xfm.toOpaque()).unwrap();
     }
 
     pub fn token(run: Sample, lazy: mlx.mlx_array) !mlx.mlx_array {
         if (!run.on) return lazy;
-        if (vtable.get(run.xfm.arch).runtime.sample_token) |f| return f(run.xfm, lazy).unwrap();
+        if (vtable.get(run.xfm.arch).runtime.sample_token) |f| return f(run.xfm.toOpaque(), lazy).unwrap();
         return lazy;
     }
 
     pub fn fail(run: Sample) void {
         if (!run.on) return;
-        if (vtable.get(run.xfm.arch).runtime.sample_fail) |f| f(run.xfm);
+        if (vtable.get(run.xfm.arch).runtime.sample_fail) |f| f(run.xfm.toOpaque());
     }
 };
 
 pub fn forwardIds(xfm: *Trunk, ids: []const i32) !?mlx.mlx_array {
-    if (vtable.get(xfm.arch).runtime.forward_ids) |f| return f(xfm, ids).unwrap();
+    if (vtable.get(xfm.arch).runtime.forward_ids) |f| return f(xfm.toOpaque(), ids).unwrap();
     return null;
 }
 
 /// Macro-prefill chunk ceiling for architectures that stream encoder layers across multiple sub-batches.
 /// Returns `base_step` when the architecture does not use macro prefill.
-pub fn macroPrefillChunkMax(xfm: *Trunk, ctx: *const model_handle.ForwardCtx, base_step: usize) usize {
-    if (vtable.get(xfm.arch).runtime.macro_prefill_chunk_max) |f| return f(xfm, ctx, base_step);
+pub fn macroPrefillChunkMax(xfm: *Trunk, ctx: *const ForwardCtx, base_step: usize) usize {
+    if (vtable.get(xfm.arch).runtime.macro_prefill_chunk_max) |f| return f(xfm.toOpaque(), ctx, base_step);
     return base_step;
 }
 
 /// Forwards a host token-ID slice for macro-prefill architectures that split the span into sub-batches internally.
-pub fn forwardMacroPrefillIds(xfm: *Trunk, ctx: *model_handle.ForwardCtx, ids: []const i32) !?mlx.mlx_array {
-    if (vtable.get(xfm.arch).runtime.forward_macro_prefill_ids) |f| return try f(xfm, ctx, ids).unwrap();
+pub fn forwardMacroPrefillIds(xfm: *Trunk, ctx: *ForwardCtx, ids: []const i32) !?mlx.mlx_array {
+    if (vtable.get(xfm.arch).runtime.forward_macro_prefill_ids) |f| return try f(xfm.toOpaque(), ctx, ids).unwrap();
     return null;
 }
 
 pub fn forcedToken(xfm: *Trunk, id: u32) !?mlx.mlx_array {
-    if (vtable.get(xfm.arch).runtime.sample_forced) |f| return f(xfm, id).unwrap();
+    if (vtable.get(xfm.arch).runtime.sample_forced) |f| return f(xfm.toOpaque(), id).unwrap();
     return null;
 }
 
 pub fn beginSample(xfm: *Trunk, mix: sampler.Mix) !Sample {
-    if (vtable.get(xfm.arch).runtime.sample_begin) |f| return .{ .xfm = xfm, .on = try f(xfm, mix).unwrap() };
+    if (vtable.get(xfm.arch).runtime.sample_begin) |f| return .{ .xfm = xfm, .on = try f(xfm.toOpaque(), mix).unwrap() };
     return .{ .xfm = xfm, .on = false };
 }
 
@@ -420,23 +420,23 @@ pub const Glue = struct {
 
     pub fn keep(g: Glue, arr: *mlx.mlx_array) !void {
         if (!g.on or arr.ctx == null) return;
-        if (vtable.get(g.xfm.arch).runtime.glue_keep) |f| return f(g.xfm, arr).unwrap();
+        if (vtable.get(g.xfm.arch).runtime.glue_keep) |f| return f(g.xfm.toOpaque(), arr).unwrap();
     }
 
     pub fn end(g: Glue) !void {
         if (!g.on) return;
-        if (vtable.get(g.xfm.arch).runtime.glue_end) |f| return f(g.xfm).unwrap();
+        if (vtable.get(g.xfm.arch).runtime.glue_end) |f| return f(g.xfm.toOpaque()).unwrap();
     }
 
     pub fn abort(g: Glue) void {
         if (!g.on) return;
-        if (vtable.get(g.xfm.arch).runtime.glue_abort) |f| f(g.xfm);
+        if (vtable.get(g.xfm.arch).runtime.glue_abort) |f| f(g.xfm.toOpaque());
     }
 };
 
 pub fn beginGlue(xfm: *Trunk) !Glue {
     if (vtable.get(xfm.arch).runtime.glue_begin) |f| {
-        return .{ .xfm = xfm, .on = try f(xfm).unwrap() };
+        return .{ .xfm = xfm, .on = try f(xfm.toOpaque()).unwrap() };
     }
     return .{ .xfm = xfm, .on = false };
 }
@@ -461,7 +461,7 @@ pub fn warmEnded(xfm: *Trunk) void {
     mlx.engine.seal(true);
     mlx.engine.close();
     mlx.engine.trim();
-    xfm.cooler_budget.gate = if (@import("../billing/ledger_plan.zig").ledgerArch(&xfm.config)) .refuse else .open;
+    xfm.cooler_budget.gate = if (arch_config.hasLedgerTerms(&xfm.config) and @import("../cooler_side.zig").formatGap(&xfm.config) == null) .refuse else .open;
 }
 
 /// What a load on the engine of our own owes the engine while it reads its weights and builds its model.
@@ -495,98 +495,6 @@ pub const LoadScope = struct {
         if (self.held) engineHoldEnd();
     }
 };
-
-/// True when all joined rows are homogeneous, finite, unseeded, unconstrained, and have no active history penalties.
-pub fn sampleRowsBatchable(gens: []const *const Generator, params: []const sampler.SamplingParams) bool {
-    if (gens.len == 0 or gens.len != params.len) return false;
-    const p0 = params[0];
-    if (!std.math.isFinite(p0.temperature) or !std.math.isFinite(p0.top_p) or !std.math.isFinite(p0.min_p)) return false;
-    if (sampler.sampleRowsAnySeed(params) or !sampler.sampleRowsHomogeneous(params)) return false;
-    for (gens, params) |gen, sp| {
-        if (gen.sampling.constraint != null or sp.constraint != null) return false;
-        if (sampler.penaltyActive(sp) and gen.generated_ids.items.len > 0) return false;
-    }
-    return true;
-}
-
-/// Shared Cooler joined-row sampler across planned Cooler architectures.
-pub fn sampleJoinedRows(
-    xfm: *Trunk,
-    sample: *const sample_arena.State,
-    batch_cap: usize,
-    gens: []const *Generator,
-    rows: []const mlx.mlx_array,
-    params: []sampler.SamplingParams,
-    out: []i32,
-) !bool {
-    if (!sample.planned) return false;
-    std.debug.assert(gens.len == rows.len and rows.len == params.len and out.len == rows.len);
-    if (rows.len == 0) return true;
-
-    const s = xfm.outStream();
-    if (batch_cap >= 2 and rows.len <= sampler_draw.max_rows and rows.len <= batch_cap and sampleRowsBatchable(gens, params)) {
-        const use_verdict_root = sample.rows_max >= rows.len;
-        const run = try beginSample(xfm, .{
-            .entry = if (use_verdict_root) .verdict else .step,
-            .rows = if (use_verdict_root) @intCast(rows.len) else 1,
-            .suppress = params[0].suppress_mask != null,
-            .greedy = sampler.isGreedyTemperature(params[0].temperature),
-        });
-        var run_done = !run.on;
-        errdefer if (!run_done) run.fail();
-        {
-            const lazy = try sampler.sampleRowsLazy(rows, params, s);
-            defer _ = mlx.mlx_array_free(lazy);
-            try mlx.check(mlx.mlx_array_eval(lazy));
-            if (rows.len == 1) {
-                try mlx.check(mlx.mlx_array_item_int32(&out[0], lazy));
-            } else {
-                const data = mlx.mlx_array_data_uint32(lazy) orelse return error.TensorError;
-                for (out, data[0..rows.len]) |*dst, v| dst.* = @intCast(v);
-            }
-        }
-        if (!run_done) {
-            run_done = true;
-            try run.end();
-        }
-        for (params) |*sp| sp.draw +%= 1;
-        return true;
-    }
-
-    const chunk_max = sample_arena.token_slots / 2;
-    var base: usize = 0;
-    while (base < rows.len) {
-        const count = @min(chunk_max, rows.len - base);
-        var kept: [chunk_max]mlx.mlx_array = undefined;
-        var made: usize = 0;
-        defer for (kept[0..made]) |k| {
-            _ = mlx.mlx_array_free(k);
-        };
-        for (0..count) |j| {
-            const i = base + j;
-            const step = gens[i].stepFor(rows[i]);
-            const run = try beginSample(xfm, step.mix());
-            const lazy = sampler.sampleStep(std.heap.page_allocator, step, s) catch |e| {
-                run.fail();
-                return e;
-            };
-            kept[j] = try run.token(lazy);
-            made = j + 1;
-        }
-        const vec = mlx.mlx_vector_array_new_data(&kept, made);
-        defer _ = mlx.mlx_vector_array_free(vec);
-        try mlx.check(mlx.mlx_eval(vec));
-        for (0..count) |j| {
-            const i = base + j;
-            var token: i32 = 0;
-            try mlx.check(mlx.mlx_array_item_int32(&token, kept[j]));
-            out[i] = token;
-            params[i].draw +%= 1;
-        }
-        base += count;
-    }
-    return true;
-}
 
 pub fn making(on: bool) ?mlx.engine.Seal {
     return if (on) mlx.engine.unsealed() else null;
@@ -662,7 +570,7 @@ pub fn loadLines(cfg: *const ModelConfig, ctx: LoadLog) void {
 
 pub fn followLoop(handle: ?Handle) anyerror!void {
     const h = handle orelse return;
-    if (vtable.get(h.tag).runtime.follow_loop) |f| return f(h.ptr).unwrap();
+    if (vtable.get(h.tag).runtime.follow_loop) |f| return f(h.ptr.toOpaque()).unwrap();
 }
 
 // ============================================================================
@@ -672,12 +580,18 @@ pub fn followLoop(handle: ?Handle) anyerror!void {
 pub fn weights(io: std.Io, allocator: std.mem.Allocator, model_dir: []const u8, cfg: *const ModelConfig, load_vision: bool) !?Weights {
     const tag = arch_config.tagOf(cfg) orelse return null;
     const f = vtable.get(tag).runtime.load_weights orelse return null;
-    return try f(io, allocator, model_dir, cfg, load_vision).unwrap();
+    var out: Weights = undefined;
+    if (try f(io, allocator, model_dir, cfg, load_vision, out.toOpaque()).unwrap()) return out;
+    return null;
 }
 
 pub fn individualExpertWeights(io: std.Io, allocator: std.mem.Allocator, model_dir: []const u8, vision: bool) !?Weights {
     for (vtable.all()) |vt| {
-        if (vt.runtime.load_individual_expert_weights) |f| return try f(io, allocator, model_dir, vision).unwrap();
+        if (vt.runtime.load_individual_expert_weights) |f| {
+            var out: Weights = undefined;
+            if (try f(io, allocator, model_dir, vision, out.toOpaque()).unwrap()) return out;
+            return null;
+        }
     }
     return null;
 }
@@ -704,7 +618,7 @@ pub fn fusedStreamFoldsNorm(key: []const u8) bool {
 
 pub fn warmVerify(cfg: *const ModelConfig, xfm: *Trunk, max_width: u32, kv_config: trunk_mod.KVQuantConfig) !void {
     const tag = arch_config.tagOf(cfg) orelse return;
-    if (vtable.get(tag).runtime.load_warm_verify) |f| try f(cfg, xfm, max_width, kv_config).unwrap();
+    if (vtable.get(tag).runtime.load_warm_verify) |f| try f(cfg, xfm.toOpaque(), max_width, kv_config).unwrap();
 }
 
 pub fn checkPlePlacement(cfg: *const ModelConfig, has_ple: []const bool) !void {
@@ -721,7 +635,7 @@ pub fn shipsHead(io: std.Io, allocator: std.mem.Allocator, cfg: *const ModelConf
 pub fn loadHead(io: std.Io, allocator: std.mem.Allocator, model_dir: []const u8, cfg: *const ModelConfig, xfm: *Trunk, mtp_enabled: bool) ?*anyopaque {
     const tag = arch_config.tagOf(cfg) orelse return null;
     const f = vtable.get(tag).runtime.load_head orelse return null;
-    return f(io, allocator, model_dir, cfg, xfm, mtp_enabled);
+    return f(io, allocator, model_dir, cfg, xfm.toOpaque(), mtp_enabled);
 }
 
 pub fn freeHead(cfg: *const ModelConfig, allocator: std.mem.Allocator, head: *anyopaque) void {
@@ -737,16 +651,16 @@ pub fn headDepthCap(cfg: *const ModelConfig, head: *anyopaque) ?u32 {
 
 pub fn prepare(cfg: *const ModelConfig, xfm: *Trunk) void {
     const tag = arch_config.tagOf(cfg) orelse return;
-    if (vtable.get(tag).runtime.load_prepare) |f| f(cfg, xfm);
+    if (vtable.get(tag).runtime.load_prepare) |f| f(cfg, xfm.toOpaque());
 }
 
 pub fn warmSpec(io: std.Io, cfg: *const ModelConfig, xfm: *Trunk, head: ?*anyopaque, kv_config: trunk_mod.KVQuantConfig) void {
     const tag = arch_config.tagOf(cfg) orelse return;
-    if (vtable.get(tag).runtime.load_warm_spec) |f| f(io, cfg, xfm, head, kv_config);
+    if (vtable.get(tag).runtime.load_warm_spec) |f| f(io, cfg, xfm.toOpaque(), head, kv_config);
 }
 
 pub fn followUntilWarmDone(xfm: *Trunk) !void {
-    if (vtable.get(xfm.arch).runtime.load_follow_until_warm_done) |f| try f(xfm).unwrap();
+    if (vtable.get(xfm.arch).runtime.load_follow_until_warm_done) |f| try f(xfm.toOpaque()).unwrap();
 }
 
 /// The HTTP text a built arch gives a typed `RefusalKind`; null when none does.
@@ -773,20 +687,20 @@ pub fn logLoad(cfg: *const ModelConfig, kv: trunk_mod.KVQuantConfig, mtp_on: boo
 }
 
 pub fn warmUbench(allocator: std.mem.Allocator, xfm: *Trunk, kv: trunk_mod.KVQuantConfig, tok: *tokenizer_mod.Tokenizer) void {
-    if (vtable.get(xfm.arch).runtime.load_warm_ubench) |f| f(allocator, xfm, kv, tok);
+    if (vtable.get(xfm.arch).runtime.load_warm_ubench) |f| f(allocator, xfm.toOpaque(), kv, tok.toOpaque());
 }
 
 pub fn ubenchMark(xfm: *Trunk) !bool {
     const f = vtable.get(xfm.arch).runtime.load_ubench_mark orelse return false;
-    return try f(xfm).unwrap();
+    return try f(xfm.toOpaque()).unwrap();
 }
 
 pub fn ubenchRollback(xfm: *Trunk, ctx: *ForwardCtx) !void {
-    if (vtable.get(xfm.arch).runtime.load_ubench_rollback) |f| try f(xfm, ctx).unwrap();
+    if (vtable.get(xfm.arch).runtime.load_ubench_rollback) |f| try f(xfm.toOpaque(), ctx).unwrap();
 }
 
 pub fn ubenchDropMark(xfm: *Trunk) void {
-    if (vtable.get(xfm.arch).runtime.load_ubench_drop_mark) |f| f(xfm);
+    if (vtable.get(xfm.arch).runtime.load_ubench_drop_mark) |f| f(xfm.toOpaque());
 }
 
 // ============================================================================
@@ -799,7 +713,7 @@ pub fn ubenchDropMark(xfm: *Trunk) void {
 pub fn applyCacheBias(t: *Trunk, bias: f32, label: ?[]const u8, auto: bool, adaptive: bool, layout_key: f32, has_disk_prefix: bool) ?bool {
     const tag = arch_config.tagOf(&t.config) orelse return null;
     const f = vtable.get(tag).runtime.apply_cache_bias orelse return null;
-    return f(t, bias, label, auto, adaptive, layout_key, has_disk_prefix);
+    return f(t.toOpaque(), bias, label, auto, adaptive, layout_key, has_disk_prefix);
 }
 
 // ============================================================================
@@ -808,25 +722,25 @@ pub fn applyCacheBias(t: *Trunk, bias: f32, label: ?[]const u8, auto: bool, adap
 
 pub fn enabled(t: *Trunk) bool {
     const f = vtable.get(t.arch).runtime.adaptive_enabled orelse return false;
-    return f(t);
+    return f(t.toOpaque());
 }
 
 pub fn attachProfiles(t: *Trunk, reg: ?*const ablation.Registry) void {
-    if (vtable.get(t.arch).runtime.adaptive_attach_profiles) |f| f(t, reg);
+    if (vtable.get(t.arch).runtime.adaptive_attach_profiles) |f| f(t.toOpaque(), reg);
 }
 
 pub fn rebind(t: *Trunk, rank: u32, size: u32) !void {
     const f = vtable.get(t.arch).runtime.adaptive_rebind orelse return error.UnsupportedModel;
-    return f(t, rank, size).unwrap();
+    return f(t.toOpaque(), rank, size).unwrap();
 }
 
 pub fn follow(t: *Trunk) !void {
     const f = vtable.get(t.arch).runtime.adaptive_follow orelse return error.UnsupportedModel;
-    return f(t).unwrap();
+    return f(t.toOpaque()).unwrap();
 }
 
 pub fn stampIdentity(c: *ModelConfig, t: *Trunk, quant: kv_quant_config.KVQuantConfig) void {
-    if (vtable.get(t.arch).runtime.adaptive_stamp_identity) |f| f(c, t, quant);
+    if (vtable.get(t.arch).runtime.adaptive_stamp_identity) |f| f(c, t.toOpaque(), quant);
 }
 
 pub fn served(c: *const ModelConfig) ablation.Served {
@@ -845,24 +759,6 @@ pub fn stamp(req: *SlotRequest, active: ?ablation.Active, session: [32]u8) void 
     if (vtable.get(req.tag).state.stamp_request) |f| f(req.ptr, active, session);
 }
 
-pub fn capture(lm: sched_types.LoadedView, a: std.mem.Allocator, session: []const u8, budget: cache_transfer.Budget) !cache_transfer.Snapshot {
-    const t = lm.trunk orelse return error.UnsupportedModel;
-    const f = vtable.get(t.arch).runtime.adaptive_capture orelse return error.UnsupportedModel;
-    return f(lm, a, session, budget).unwrap();
-}
-
-pub fn parkAll(lm: sched_types.LoadedView, a: std.mem.Allocator, io: std.Io, dst: *cache_transfer.ParkedExportStore, budget: cache_transfer.Budget) usize {
-    const t = lm.trunk orelse return 0;
-    const f = vtable.get(t.arch).runtime.adaptive_park_all orelse return 0;
-    return f(lm, a, io, dst, budget);
-}
-
-pub fn attach(lm: sched_types.LoadedView, session: []const u8, view: cache_transfer.Decoded, budget: cache_transfer.Budget, reg: ?*const ablation.Registry) !void {
-    const t = lm.trunk orelse return error.UnsupportedModel;
-    const f = vtable.get(t.arch).runtime.adaptive_attach orelse return error.UnsupportedModel;
-    return f(lm, session, view, budget, reg).unwrap();
-}
-
 // ============================================================================
 // Per-Arch State, Forward Context & Slot Requests (type-erased handles)
 // ============================================================================
@@ -872,7 +768,15 @@ pub const State = handles.StateBox;
 /// `ForwardCtx.arch_ctx`: opaque inline storage for the active arch's per-forward context.
 pub const Ctx = handles.CtxBox;
 pub const CompileSet = config_types.CompileSet;
-pub const InitArgs = vtable.InitArgs;
+pub const InitArgs = struct {
+    allocator: std.mem.Allocator,
+    config: *const ModelConfig,
+    weights: *model_weights.Weights,
+    prefix: []const u8,
+    name_buf: *[256]u8,
+    s: mlx.mlx_stream,
+    owned_bf16: *?[]mlx.mlx_array,
+};
 pub const SlotRequest = handles.SlotRequest;
 pub const RequestRef = handles.RequestRef;
 
@@ -915,29 +819,29 @@ fn stateTag(t: *const Trunk) ?Tag {
 
 pub fn compile(t: *Trunk, set: CompileSet) void {
     const tag = stateTag(t) orelse return;
-    if (vtable.get(tag).state.compile) |f| f(t, set);
+    if (vtable.get(tag).state.compile) |f| f(t.toOpaque(), set);
 }
 
 pub fn applyHeadKvQuant(t: *Trunk, kv: trunk_mod.KVQuantConfig) !void {
     const tag = stateTag(t) orelse return;
-    if (vtable.get(tag).state.apply_head_kv_quant) |f| try f(t, kv).unwrap();
+    if (vtable.get(tag).state.apply_head_kv_quant) |f| try f(t.toOpaque(), kv).unwrap();
 }
 
 pub fn buildDraftRerank(t: *Trunk) !bool {
     const tag = stateTag(t) orelse return false;
-    if (vtable.get(tag).state.build_draft_rerank) |f| return try f(t).unwrap();
+    if (vtable.get(tag).state.build_draft_rerank) |f| return try f(t.toOpaque()).unwrap();
     return false;
 }
 
 pub fn draftShortlists(t: *Trunk, x: mlx.mlx_array, suppress: ?mlx.mlx_array, out: []mtp.Shortlist) !bool {
     const tag = stateTag(t) orelse return error.NoMtpHead;
-    if (vtable.get(tag).state.draft_shortlists) |f| return f(t, x, suppress, out).unwrap();
+    if (vtable.get(tag).state.draft_shortlists) |f| return f(t.toOpaque(), x, suppress, out).unwrap();
     return error.NoMtpHead;
 }
 
 pub fn markHeadCheckpoint(t: *Trunk, row: usize) !void {
     const tag = stateTag(t) orelse return;
-    if (vtable.get(tag).state.mark_head_checkpoint) |f| try f(t, row).unwrap();
+    if (vtable.get(tag).state.mark_head_checkpoint) |f| try f(t.toOpaque(), row).unwrap();
 }
 
 pub fn markHeadCheckpointLogged(t: *Trunk, row: usize) void {
@@ -950,37 +854,37 @@ pub fn markHeadCheckpointLogged(t: *Trunk, row: usize) void {
 
 pub fn markTablesStale(t: *Trunk) void {
     const tag = stateTag(t) orelse return;
-    if (vtable.get(tag).state.mark_tables_stale) |f| f(t);
+    if (vtable.get(tag).state.mark_tables_stale) |f| f(t.toOpaque());
 }
 
 pub fn resetTables(t: *Trunk) void {
     const tag = stateTag(t) orelse return;
-    if (vtable.get(tag).state.reset_tables) |f| f(t);
+    if (vtable.get(tag).state.reset_tables) |f| f(t.toOpaque());
 }
 
 pub fn releaseGroup(t: *Trunk, ctx: *ForwardCtx) !void {
     const tag = stateTag(t) orelse return;
-    if (vtable.get(tag).state.release_group) |f| try f(t, ctx).unwrap();
+    if (vtable.get(tag).state.release_group) |f| try f(t.toOpaque(), ctx).unwrap();
 }
 
 pub fn dropGroup(t: *Trunk, entries: []trunk_mod.SSMCacheEntry) !void {
     const tag = stateTag(t) orelse return;
-    if (vtable.get(tag).state.drop_group) |f| try f(t, entries).unwrap();
+    if (vtable.get(tag).state.drop_group) |f| try f(t.toOpaque(), entries).unwrap();
 }
 
 pub fn flushDeferred(t: *Trunk, ctx: *ForwardCtx) !void {
     const tag = stateTag(t) orelse return;
-    if (vtable.get(tag).state.flush_deferred) |f| try f(t, ctx).unwrap();
+    if (vtable.get(tag).state.flush_deferred) |f| try f(t.toOpaque(), ctx).unwrap();
 }
 
 pub fn flushDeferredGroup(t: *Trunk, ctxs: []const *ForwardCtx) !void {
     const tag = stateTag(t) orelse return;
-    if (vtable.get(tag).state.flush_deferred_group) |f| try f(t, ctxs).unwrap();
+    if (vtable.get(tag).state.flush_deferred_group) |f| try f(t.toOpaque(), ctxs).unwrap();
 }
 
 pub fn discardDeferred(t: *Trunk, ctx: *ForwardCtx) void {
     const tag = stateTag(t) orelse return;
-    if (vtable.get(tag).state.discard_deferred) |f| f(t, ctx);
+    if (vtable.get(tag).state.discard_deferred) |f| f(t.toOpaque(), ctx);
 }
 
 pub fn outStream(t: *const Trunk, s: mlx.mlx_stream) mlx.mlx_stream {
@@ -1060,13 +964,13 @@ pub fn headEntry(s: *State) ?*trunk_mod.SSMCacheEntry {
 
 pub fn verifyRowsGrouped(t: *Trunk, token_rows: []const mlx.mlx_array, ctxs: []const *ForwardCtx) bool {
     const tag = stateTag(t) orelse return false;
-    if (vtable.get(tag).state.verify_rows_grouped) |f| return f(t, token_rows, ctxs);
+    if (vtable.get(tag).state.verify_rows_grouped) |f| return f(t.toOpaque(), token_rows, ctxs);
     return false;
 }
 
 pub fn forwardVerifyRowsGrouped(t: *Trunk, token_rows: []const mlx.mlx_array, ctxs: []const *ForwardCtx, logits: []mlx.mlx_array, last: []mlx.mlx_array, all: []mlx.mlx_array) !void {
     const tag = stateTag(t) orelse return error.NoGroupedVerify;
-    if (vtable.get(tag).state.forward_verify_rows_grouped) |f| return f(t, token_rows, ctxs, logits, last, all).unwrap();
+    if (vtable.get(tag).state.forward_verify_rows_grouped) |f| return f(t.toOpaque(), token_rows, ctxs, logits, last, all).unwrap();
     return error.NoGroupedVerify;
 }
 
@@ -1074,7 +978,7 @@ pub fn forwardVerifyRowsGrouped(t: *Trunk, token_rows: []const mlx.mlx_array, ct
 /// for already-known tokens (`t1` + prompt-lookup drafts) while GPU runs `mtp_draft`.
 pub fn warmDraftTokens(t: *Trunk, ctxs: []const *ForwardCtx, tokens: []const []const u32) void {
     const tag = stateTag(t) orelse return;
-    if (vtable.get(tag).state.warm_draft_tokens) |f| f(t, ctxs, tokens);
+    if (vtable.get(tag).state.warm_draft_tokens) |f| f(t.toOpaque(), ctxs, tokens);
 }
 
 pub fn rawEmbedding(s: *const State, ids: mlx.mlx_array) !?mlx.mlx_array {
@@ -1087,12 +991,25 @@ pub fn rawEmbedding(s: *const State, ids: mlx.mlx_array) !?mlx.mlx_array {
 pub fn initState(s: *State, args: InitArgs) !?Trunk.ExpertStreamParts {
     const tag = arch_config.tagOf(args.config) orelse return null;
     const f = vtable.get(tag).state.init_state orelse return null;
-    return try f(s, args).unwrap();
+    const raw_args: vtable.InitArgs = .{
+        .allocator = args.allocator,
+        .config = args.config,
+        .weights = args.weights.toOpaque(),
+        .prefix = args.prefix,
+        .name_buf = args.name_buf,
+        .s = args.s,
+        .owned_bf16 = args.owned_bf16,
+    };
+    const res = (try f(s, raw_args).unwrap()) orelse return null;
+    return .{
+        .engine = @ptrCast(@alignCast(res.engine)),
+        .imatrix = if (res.imatrix) |im| @ptrCast(@alignCast(im)) else null,
+    };
 }
 
 pub fn headShortlist(t: *const Trunk, x: mlx.mlx_array) !?mlx.mlx_array {
     if (t.arch_state.tag) |tag| {
-        if (vtable.get(tag).state.head_shortlist) |f| return try f(t, x).unwrap();
+        if (vtable.get(tag).state.head_shortlist) |f| return try f(t.toOpaqueConst(), x).unwrap();
     }
     return null;
 }
@@ -1163,93 +1080,6 @@ test "an arch that declares no load hooks takes every default" {
     var cfg = ModelConfig{ .model_type = "not_a_served_arch" };
     try std.testing.expect((try weights(std.testing.io, std.testing.allocator, "", &cfg, false)) == null);
     try std.testing.expect((try residentLoadBytes(std.testing.io, std.testing.allocator, "", &cfg, false, false)) == null);
-}
-
-test "cooler: sampleRowsBatchable checks emptiness, seeds, homogeneity, constraints, and penalty history" {
-    const t = std.testing;
-    try t.expect(!sampleRowsBatchable(&.{}, &.{}));
-
-    var g0: Generator = undefined;
-    g0.sampling = .{ .temperature = 0.7 };
-    g0.generated_ids = .empty;
-    var g1: Generator = undefined;
-    g1.sampling = .{ .temperature = 0.7 };
-    g1.generated_ids = .empty;
-    const gens = [_]*const Generator{ &g0, &g1 };
-
-    const homo = [_]sampler.SamplingParams{ .{ .temperature = 0.7 }, .{ .temperature = 0.7 } };
-    try t.expect(sampleRowsBatchable(&gens, &homo));
-
-    const seeded = [_]sampler.SamplingParams{ .{ .temperature = 0.7, .seed = 42 }, .{ .temperature = 0.7 } };
-    try t.expect(!sampleRowsBatchable(&gens, &seeded));
-
-    const hetero = [_]sampler.SamplingParams{ .{ .temperature = 0.7 }, .{ .temperature = 0.0 } };
-    try t.expect(!sampleRowsBatchable(&gens, &hetero));
-
-    const pen = [_]sampler.SamplingParams{
-        .{ .temperature = 0.7, .repeat_penalty = 1.1 },
-        .{ .temperature = 0.7, .repeat_penalty = 1.1 },
-    };
-    try t.expect(sampleRowsBatchable(&gens, &pen));
-    defer g1.generated_ids.deinit(t.allocator);
-    try g1.generated_ids.append(t.allocator, 42);
-    try t.expect(!sampleRowsBatchable(&gens, &pen));
-    g1.generated_ids.clearRetainingCapacity();
-
-    var dummy_constraint: decode_constraints.Constraint = undefined;
-    g0.sampling.constraint = &dummy_constraint;
-    try t.expect(!sampleRowsBatchable(&gens, &homo));
-    g0.sampling.constraint = null;
-    try t.expect(sampleRowsBatchable(&gens, &homo));
-    const direct_constrained = [_]sampler.SamplingParams{
-        .{ .temperature = 0.7 },
-        .{ .temperature = 0.7, .constraint = &dummy_constraint },
-    };
-    try t.expect(!sampleRowsBatchable(&gens, &direct_constrained));
-}
-
-test "cooler: sampleRowsBatchable rejects non-finite temperature, top_p, and min_p at len == 1 and len >= 2" {
-    const t = std.testing;
-    const nan = std.math.nan(f32);
-    const inf = std.math.inf(f32);
-
-    var g0: Generator = undefined;
-    g0.sampling = .{ .temperature = 0.7 };
-    g0.generated_ids = .empty;
-    var g1: Generator = undefined;
-    g1.sampling = .{ .temperature = 0.7 };
-    g1.generated_ids = .empty;
-    const gens1 = [_]*const Generator{&g0};
-    const gens2 = [_]*const Generator{ &g0, &g1 };
-
-    const finite1 = [_]sampler.SamplingParams{.{ .temperature = 0.7 }};
-    try t.expect(sampleRowsBatchable(&gens1, &finite1));
-
-    const bad_params = [_]sampler.SamplingParams{
-        .{ .temperature = nan },
-        .{ .temperature = inf },
-        .{ .temperature = -inf },
-        .{ .temperature = 0.7, .top_p = nan },
-        .{ .temperature = 0.7, .top_p = inf },
-        .{ .temperature = 0.7, .min_p = nan },
-        .{ .temperature = 0.7, .min_p = -inf },
-    };
-    for (bad_params) |bad| {
-        const p1 = [_]sampler.SamplingParams{bad};
-        const p2 = [_]sampler.SamplingParams{ bad, bad };
-        try t.expect(!sampleRowsBatchable(&gens1, &p1));
-        try t.expect(!sampleRowsBatchable(&gens2, &p2));
-    }
-}
-
-test "cooler: sampleJoinedRows returns false when unplanned and true on empty rows" {
-    const t = std.testing;
-    var xfm: Trunk = undefined;
-    var sample: sample_arena.State = .{};
-    try t.expect(!try sampleJoinedRows(&xfm, &sample, 4, &.{}, &.{}, &.{}, &.{}));
-
-    sample.planned = true;
-    try t.expect(try sampleJoinedRows(&xfm, &sample, 4, &.{}, &.{}, &.{}, &.{}));
 }
 
 test "cooler: warmLogitsDtypes dispatches each enabled arch's declaration or default" {

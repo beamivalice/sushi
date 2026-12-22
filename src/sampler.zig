@@ -11,67 +11,17 @@ const random = @import("tensor/random.zig");
 const sampler_draw = @import("sampler_draw.zig");
 const Trunk = trunk.Trunk;
 const Tokenizer = tokenizer_mod.Tokenizer;
-const decode_constraints = @import("text/decode_constraints.zig");
+const sampler_types = @import("sampler_types.zig");
 const spec_types = @import("spec_types.zig");
-pub const CallForce = decode_constraints.CallForce;
-pub const Constraint = decode_constraints.Constraint;
-const ThinkBound = decode_constraints.ThinkBound;
+pub const CallForce = sampler_types.CallForce;
+pub const Constraint = sampler_types.Constraint;
 pub const verifyArgmax = spec_types.verifyArgmax;
 
 pub const effectiveMinP = sampler_draw.effectiveMinP;
 
-pub fn isGreedyTemperature(temperature: f32) bool {
-    return !std.math.isFinite(temperature) or !(temperature >= 0.01);
-}
-
-/// Sampling parameters for token generation.
-pub const SamplingParams = struct {
-    temperature: f32 = 1.0,
-    top_p: f32 = 1.0,
-    top_k: u32 = 0, // 0 = disabled
-    /// Keeps an id whose probability after temperature, top-k and top-p is at least this share of the top one's; 0 = off.
-    min_p: f32 = 0,
-    repeat_penalty: f32 = 1.0,
-    presence_penalty: f32 = 0.0, // 0.0 = disabled
-    /// OpenAI's: subtracted once per earlier occurrence of a token (0.0 = disabled).
-    frequency_penalty: f32 = 0.0,
-    seed: ?u64 = null,
-    /// Draw index under `seed`: every sample takes a fresh key. It is the generated position the draw predicts.
-    draw: u64 = 0,
-    /// The root of the engine's draw keys (`random.drawKey(root, draw)`): the seed, else one number from the OS taken
-    /// once per request. Set by the generator on a load whose decode runs on the engine; MLX's draws never read it.
-    draw_root: ?u64 = null,
-    /// When non-null, generation is constrained to outputs that satisfy the
-    /// grammar at byte level. Forces a synchronous sampling path (no lazy
-    /// pipeline) since grammar advancement requires the realized token id.
-    constraint: ?*Constraint = null,
-    /// In-stream thinking budget (`ThinkBound`), owned by the request handler
-    /// like `constraint`; null = no bound.
-    think_bound: ?*ThinkBound = null,
-    /// Forced tool call (`CallForce`), owned by the request handler like
-    /// `think_bound`; null = the model chooses whether to call.
-    call_force: ?*CallForce = null,
-    /// Reserved-token suppression mask: `[vocab]` bool, true = the sampler
-    /// must never draw this id (reserved specials like `<|fim_hole|>`, which
-    /// a degenerate distribution can rank top-5 at a collapsed position — a
-    /// reserved marker in chat output is always a bug). Model-lifetime,
-    /// OWNED by the Trunk (`suppress_mask`), non-owning here; wired by
-    /// `Generator.initWithOptions` so every sampling path inherits it.
-    /// Applied by both samplers and both stochastic-verify filters, fully
-    /// lazy (`mlx_where` + -inf, no host sync). Null = no suppression (kill switch, no-template
-    /// models, every non-suppressing arch).
-    suppress_mask: ?mlx.mlx_array = null,
-};
-
-/// Whether a request consumes only each position's argmax: greedy (or top-1), no logit-moving
-/// penalty, no grammar or forced call choosing among ids. Only then may a
-/// forward serve pruned or shortlisted logits.
-pub fn argmaxOnlyRequest(sampling: SamplingParams) bool {
-    return (isGreedyTemperature(sampling.temperature) or sampling.top_k == 1) and
-        !penaltyActive(sampling) and
-        sampling.constraint == null and
-        sampling.call_force == null;
-}
+pub const isGreedyTemperature = sampler_types.isGreedyTemperature;
+pub const SamplingParams = sampler_types.SamplingParams;
+pub const argmaxOnlyRequest = sampler_types.argmaxOnlyRequest;
 
 /// Build the `[vocab]` bool suppression mask (true = never sample) on the
 /// host, once per model load. Caller owns the returned array.
@@ -297,13 +247,8 @@ pub fn applySuppressMask(out: *mlx.mlx_array, logits: mlx.mlx_array, mask: mlx.m
 
 /// Only the synchronous serial sampler (`sampleToken`) applies these penalties. A repeat
 /// penalty of 0 or below is off: it would divide by zero or flip signs.
-pub fn penaltyActive(sampling: SamplingParams) bool {
-    return penaltiesOf(sampling).active();
-}
-
-pub fn penaltiesOf(sampling: SamplingParams) seen_penalty.Penalties {
-    return .{ .repeat = sampling.repeat_penalty, .presence = sampling.presence_penalty, .frequency = sampling.frequency_penalty };
-}
+pub const penaltyActive = sampler_types.penaltyActive;
+pub const penaltiesOf = sampler_types.penaltiesOf;
 
 /// Sample a token lazily from logits — returns a lazy MLX array (no eval).
 /// Handles temperature scaling, top-k, and top-p, but defers materialization.
@@ -833,30 +778,7 @@ pub fn drawRowsLogProbs(logp2d: mlx.mlx_array, sampling: SamplingParams, s: mlx.
 
 const row_salt: u64 = 0xD1B5_4A32_D192_ED03;
 
-/// What decides a sample's structure, from the logits to the token (docs/bill_redesign.md, D24): the root of its
-/// execution on a load that plans its samples. The temperature's value, top-k, top-p, min-p and the seed are not in it:
-/// the engine's draw takes them as arguments (`engineDraws`) and its keys come from the host.
-pub const Mix = struct {
-    entry: Entry,
-    /// A verdict's rows; 1 for every other entry.
-    rows: u8 = 1,
-    suppress: bool = false,
-    greedy: bool = false,
-    /// The repeat penalty, and the presence and frequency penalties, which apply as one sum (`seen_penalty.apply`).
-    repeat: bool = false,
-    additive: bool = false,
-    /// The grammar's mask: one row's (`step`), or each verify row's (`verdict`).
-    grammar: bool = false,
-
-    /// `step`: a lazy draw (`sampleStep`); `sync`: the serial draw that reads its token back (`sampleToken`); `verdict`:
-    /// a verify block's draws judged against its drafts.
-    pub const Entry = enum(u8) { step, sync, verdict };
-
-    pub fn penalties(m: *Mix, pen: seen_penalty.Penalties) void {
-        m.repeat = seen_penalty.repeatOn(pen.repeat);
-        m.additive = pen.additiveActive();
-    }
-};
+pub const Mix = sampler_types.Mix;
 
 /// A lazy draw: the grammar's mask, the penalties over `generated`, then `sampleTokenLazy`.
 pub const Step = struct {

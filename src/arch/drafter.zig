@@ -32,7 +32,7 @@ pub const Drafter = struct {
     pub fn fromModel(model: *Trunk, mtp_enabled: bool, aux: ?*anyopaque) ?Drafter {
         for (vtable.all()) |vt| {
             if (vt.drafter.head_of) |f| {
-                if (f(model, mtp_enabled, aux)) |h| return .{ .tag = vt.tag, .head = h };
+                if (f(model.toOpaque(), mtp_enabled, aux)) |h| return .{ .tag = vt.tag, .head = Trunk.fromOpaque(h) };
             }
         }
         return null;
@@ -73,14 +73,14 @@ pub const Drafter = struct {
 
     /// Is this head a head-less lookup-only drafter (no stage/head weights loaded)?
     pub fn isLookupOnly(self: Drafter) bool {
-        if (self.dvt().lookup_only) |f| return f(self.head);
+        if (self.dvt().lookup_only) |f| return f(self.head.toOpaque());
         return false;
     }
 
     /// Is this head's decode state module-owned (one per model) rather than per-request? Both the scheduler and the
     /// sticky-serial arm ask this.
     pub fn moduleOwned(self: Drafter) bool {
-        if (self.dvt().module_owned) |f| return f(self.head);
+        if (self.dvt().module_owned) |f| return f(self.head.toOpaque());
         return false;
     }
 
@@ -102,7 +102,7 @@ pub const Drafter = struct {
         var raw_caches: [trunk.MAX_BATCH_ROWS]*const handles.DraftCacheHandle = undefined;
         if (caches.len > raw_caches.len) return error.MtpBatchTooWide;
         for (caches, raw_caches[0..caches.len]) |c, *dst| dst.* = &c.handle;
-        return f(self.head, target, raw_caches[0..caches.len], rows, step, to, want, outs).unwrap();
+        return f(self.head.toOpaque(), target.toOpaque(), raw_caches[0..caches.len], rows, step, to, want, outs).unwrap();
     }
 
     pub fn draftSelectBatched(
@@ -112,16 +112,16 @@ pub const Drafter = struct {
         suppress_mask: ?mlx.mlx_array,
     ) !mlx.mlx_array {
         const f = self.dvt().draft_select_batched orelse return error.DrafterHasNoBatchedRows;
-        return f(self.head, target, stacked_x, suppress_mask).unwrap();
+        return f(self.head.toOpaque(), target.toOpaque(), stacked_x, suppress_mask).unwrap();
     }
 
     pub fn destroyHead(self: Drafter, allocator: std.mem.Allocator) void {
-        if (self.dvt().destroy_head) |f| f(self.head, allocator);
+        if (self.dvt().destroy_head) |f| f(self.head.toOpaque(), allocator);
     }
 
     pub fn makeCache(self: Drafter, allocator: std.mem.Allocator) !Cache {
         const f = self.dvt().make_cache orelse return error.DrafterHasNoHeadCache;
-        return .{ .handle = try f(self.head, allocator).unwrap() };
+        return .{ .handle = try f(self.head.toOpaque(), allocator).unwrap() };
     }
 
     pub fn forward(
@@ -136,7 +136,7 @@ pub const Drafter = struct {
         host_ids: ?[]const u32,
     ) !mtp_mod.StepOut {
         const f = self.dvt().forward orelse return error.DrafterHasNoHeadStep;
-        return f(self.head, target, &cache.handle, id_arr, hidden, rope_offset, want, mrope_ctx, host_ids).unwrap();
+        return f(self.head.toOpaque(), target.toOpaque(), &cache.handle, id_arr, hidden, rope_offset, want, mrope_ctx, host_ids).unwrap();
     }
 
     pub fn appendHistory(
@@ -150,40 +150,40 @@ pub const Drafter = struct {
         allocator: std.mem.Allocator,
     ) !void {
         const f = self.dvt().append_history orelse return error.DrafterHasNoHeadStep;
-        return f(self.head, target, &cache.handle, token_ids, hidden, rope_offset, mrope_ctx, allocator).unwrap();
+        return f(self.head.toOpaque(), target.toOpaque(), &cache.handle, token_ids, hidden, rope_offset, mrope_ctx, allocator).unwrap();
     }
 
     pub fn canRerankDrafts(self: Drafter) bool {
-        if (self.dvt().can_rerank_drafts) |f| return f(self.head);
+        if (self.dvt().can_rerank_drafts) |f| return f(self.head.toOpaque());
         return false;
     }
 
     pub fn draftSelect(self: Drafter, target: *Trunk, x: mlx.mlx_array, suppress_mask: ?mlx.mlx_array) !mlx.mlx_array {
         const f = self.dvt().draft_select orelse return error.DrafterHasNoHeadStep;
-        return f(self.head, target, x, suppress_mask).unwrap();
+        return f(self.head.toOpaque(), target.toOpaque(), x, suppress_mask).unwrap();
     }
 
     pub fn draftShortlist(self: Drafter, target: *Trunk, x: mlx.mlx_array, suppress_mask: ?mlx.mlx_array) !?mtp_mod.Shortlist {
-        if (self.dvt().draft_shortlist) |f| return f(self.head, target, x, suppress_mask).unwrap();
+        if (self.dvt().draft_shortlist) |f| return f(self.head.toOpaque(), target.toOpaque(), x, suppress_mask).unwrap();
         return null;
     }
 
     pub fn costSurface(self: Drafter, target: *const Trunk, kv: trunk.KVQuantConfig) spec_kind.MtpCostSurface {
-        if (self.dvt().cost_surface) |f| return f(self.head, target, kv);
+        if (self.dvt().cost_surface) |f| return f(self.head.toOpaque(), target.toOpaqueConst(), kv);
         return .generic;
     }
 
     pub fn evSeed(self: Drafter) ?spec_types.EvSeed {
-        if (self.dvt().ev_seed) |f| return f(self.head);
+        if (self.dvt().ev_seed) |f| return f(self.head.toOpaque());
         return null;
     }
 
     pub fn setEvSeed(self: Drafter, accept: [mtp_mod.MAX_DEPTH]f32, m_lo: u32) void {
-        if (self.dvt().set_ev_seed) |f| f(self.head, accept, m_lo);
+        if (self.dvt().set_ev_seed) |f| f(self.head.toOpaque(), accept, m_lo);
     }
 
     pub fn localHistoryWindow(self: Drafter, target: *const Trunk) ?spec_types.LocalHistoryWindow {
-        if (self.dvt().local_history_window) |f| return f(self.head, target);
+        if (self.dvt().local_history_window) |f| return f(self.head.toOpaque(), target.toOpaqueConst());
         return null;
     }
 };
@@ -221,7 +221,7 @@ pub const DraftCache = struct {
     }
 
     pub fn head(self: *const DraftCache) ?*Trunk {
-        if (self.dvt().cache_head) |f| return f(&self.handle);
+        if (self.dvt().cache_head) |f| return if (f(&self.handle)) |h| Trunk.fromOpaque(h) else null;
         return null;
     }
 
@@ -264,12 +264,12 @@ pub fn drafterDiag(xfm: *const Trunk) drafter_rows.Diag {
 }
 
 pub fn stageBlock(xfm: *const Trunk) u32 {
-    if (vtable.get(xfm.arch).drafter.stage_block) |f| return f(xfm);
+    if (vtable.get(xfm.arch).drafter.stage_block) |f| return f(xfm.toOpaqueConst());
     return default_block;
 }
 
 pub fn soloCostPriors(xfm: *const Trunk) ?drafter_rows.CostPriors {
-    if (vtable.get(xfm.arch).drafter.solo_cost_priors) |f| return f(xfm);
+    if (vtable.get(xfm.arch).drafter.solo_cost_priors) |f| return f(xfm.toOpaqueConst());
     return null;
 }
 

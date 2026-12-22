@@ -29,7 +29,7 @@ const sampler_par_msl = @import("kernels/msl/sampler_par.zig");
 const Arr = mlx.mlx_array;
 
 /// Rows of one launch: a verify block's.
-pub const max_rows = 16;
+pub const max_rows = @import("transient_peak.zig").max_verify_rows;
 /// A row's threadgroup sizes, the widest first. A GPU may grant a register-heavy kernel fewer threads than it asks (an
 /// M1 grants this one 768): a launch it refuses for size takes the next rung for the process, and the draw is the
 /// rule's at every rung.
@@ -810,7 +810,7 @@ fn testRow(out: []f32, seed: u64, ties: bool) void {
 /// Rows a test's draws sent down each route, by filter: none, top-k, the nucleus, both.
 var test_routes: [4][3]usize = @splat(@splat(0));
 
-fn drawHost(a: std.mem.Allocator, s: mlx.mlx_stream, flat: []const f32, n_rows: usize, vocab: usize, dtype: mlx.mlx_dtype, temperature: f32, top_p: f32, top_k: u32, min_p: f32, keys: []const [2]u32) ![]u32 {
+pub fn drawHost(a: std.mem.Allocator, s: mlx.mlx_stream, flat: []const f32, n_rows: usize, vocab: usize, dtype: mlx.mlx_dtype, temperature: f32, top_p: f32, top_k: u32, min_p: f32, keys: []const [2]u32) ![]u32 {
     const scope = mlx.engine.enter(s);
     defer scope.end();
     const f32_arr = try mlx.newData(flat.ptr, &[_]c_int{ @intCast(n_rows), @intCast(vocab) }, .float32);
@@ -848,7 +848,7 @@ test "sampler draw: the kernel draws what the rule draws, at every filter, with 
     test_routes = @splat(@splat(0));
     const was = mlx.engine.enabled;
     mlx.engine.enabled = true;
-    defer @import("test_support.zig").restoreEngine(was);
+    defer @import("tensor_helpers_test.zig").restoreEngine(was);
     for ([_]bool{ true, false }) |own| for ([_]bool{ false, true }) |ties| {
         const s = if (own) mlx.engine.stream() else mlx.gpuStream();
         for (0..n_rows) |r| testRow(flat[r * vocab ..][0..vocab], 0x5a17 + r + @as(u64, @intFromBool(ties)) * 100, ties);
@@ -891,7 +891,7 @@ test "sampler draw: a row's draw is the same alone, beside other rows and at any
     const a = testing.allocator;
     const was = mlx.engine.enabled;
     mlx.engine.enabled = true;
-    defer @import("test_support.zig").restoreEngine(was);
+    defer @import("tensor_helpers_test.zig").restoreEngine(was);
     const s = mlx.engine.stream();
     const vocab = 4099;
     const flat = try a.alloc(f32, max_rows * vocab);
@@ -926,7 +926,7 @@ test "sampler draw: an id at -inf is never drawn, one at +inf always is, top-k 1
     const a = testing.allocator;
     const was = mlx.engine.enabled;
     mlx.engine.enabled = true;
-    defer @import("test_support.zig").restoreEngine(was);
+    defer @import("tensor_helpers_test.zig").restoreEngine(was);
     const s = mlx.engine.stream();
     const vocab = 2500;
     const row = try a.alloc(f32, vocab);
@@ -980,7 +980,7 @@ test "sampler draw: a repeat penalty that pushes a seen id to +inf draws that id
     const a = testing.allocator;
     const was = mlx.engine.enabled;
     mlx.engine.enabled = true;
-    defer @import("test_support.zig").restoreEngine(was);
+    defer @import("tensor_helpers_test.zig").restoreEngine(was);
     const s = mlx.engine.stream();
     const seen_penalty = @import("seen_penalty.zig");
     const vocab = 3000;
@@ -1015,7 +1015,7 @@ test "sampler draw: at the edges of width, row count, special values and filters
     const a = testing.allocator;
     const was = mlx.engine.enabled;
     mlx.engine.enabled = true;
-    defer @import("test_support.zig").restoreEngine(was);
+    defer @import("tensor_helpers_test.zig").restoreEngine(was);
     const s = mlx.engine.stream();
     const inf = std.math.inf(f32);
     var checked: usize = 0;
@@ -1088,7 +1088,7 @@ test "sampler draw: at served vocabularies, over a plateau and a slope, the kern
     const a = testing.allocator;
     const was = mlx.engine.enabled;
     mlx.engine.enabled = true;
-    defer @import("test_support.zig").restoreEngine(was);
+    defer @import("tensor_helpers_test.zig").restoreEngine(was);
     const s = mlx.engine.stream();
     var checked: usize = 0;
     var close: usize = 0;
@@ -1218,7 +1218,7 @@ test "sampler draw: over many keys the kept ids come out at their share of the k
     const a = testing.allocator;
     const was = mlx.engine.enabled;
     mlx.engine.enabled = true;
-    defer @import("test_support.zig").restoreEngine(was);
+    defer @import("tensor_helpers_test.zig").restoreEngine(was);
     const s = mlx.engine.stream();
     const vocab = 3000;
     const draws = 16 * 250;
@@ -1286,7 +1286,7 @@ test "sampler draw: min_p keeps each id whose probability after temperature is a
     errdefer mlx.dropLatchedErrorUnless(had_error);
     const was = mlx.engine.enabled;
     mlx.engine.enabled = true;
-    defer @import("test_support.zig").restoreEngine(was);
+    defer @import("tensor_helpers_test.zig").restoreEngine(was);
     const s = mlx.engine.stream();
     for (cases) |c| {
         var seen: [row.len]bool = @splat(false);
@@ -1311,7 +1311,7 @@ test "sampler draw: under min_p the kernel draws what the rule draws on both rou
     const a = testing.allocator;
     const was = mlx.engine.enabled;
     mlx.engine.enabled = true;
-    defer @import("test_support.zig").restoreEngine(was);
+    defer @import("tensor_helpers_test.zig").restoreEngine(was);
     const s = mlx.engine.stream();
     const vocab = 4099;
     const n_rows = 5;
@@ -1401,7 +1401,7 @@ test "sampler draw: a key that maxes a negligible id's hash still draws the like
     errdefer mlx.dropLatchedErrorUnless(had_error);
     const was = mlx.engine.enabled;
     mlx.engine.enabled = true;
-    defer @import("test_support.zig").restoreEngine(was);
+    defer @import("tensor_helpers_test.zig").restoreEngine(was);
     for ([_]mlx.mlx_dtype{ .float32, .bfloat16 }) |dtype| {
         const got = try drawHost(a, mlx.engine.stream(), row, 1, vocab, dtype, 1.0, 1.0, 0, 0, &.{key});
         defer a.free(got);
@@ -1416,7 +1416,7 @@ test "sampler draw: at a served vocabulary an unfiltered row never draws an id o
     const a = testing.allocator;
     const was = mlx.engine.enabled;
     mlx.engine.enabled = true;
-    defer @import("test_support.zig").restoreEngine(was);
+    defer @import("tensor_helpers_test.zig").restoreEngine(was);
     const s = mlx.engine.stream();
     const vocab = 129_280;
     const flat = try a.alloc(f32, max_rows * vocab);
@@ -1441,7 +1441,7 @@ test "sampler draw: at every thread rung the kernel draws what the rule draws, a
     const a = testing.allocator;
     const was = mlx.engine.isEnabled();
     _ = mlx.engine.setEnabled(true);
-    defer @import("test_support.zig").restoreEngine(was);
+    defer @import("tensor_helpers_test.zig").restoreEngine(was);
     const s = mlx.engine.stream();
     const st = ladder_cell.get();
     const saved = st.ladder;
@@ -1522,178 +1522,6 @@ test "metal_keys: floatKey canonicalizes signed zero and respects NanPolicy" {
     try testing.expect(metal_keys.floatKey(@as(f32, 0.0), .nan_high) < metal_keys.floatKey(@as(f32, 1.0), .nan_high));
 }
 
-test "sampler draw rejectionVerdict: Q == P accepts 100%, p==0/q==0/point-mass/bonus match exact rules, and mismatched Q recovers P on GPU" {
-    try mlx.requireGpu();
-    const had_error = mlx.errorPending();
-    errdefer mlx.dropLatchedErrorUnless(had_error);
-    const spec_commit = @import("spec_commit.zig");
-    const random = @import("tensor/random.zig");
-    const a = testing.allocator;
-    const was = mlx.engine.enabled;
-    mlx.engine.enabled = true;
-    defer @import("test_support.zig").restoreEngine(was);
-    const s = mlx.engine.stream();
-    const scope = mlx.engine.enter(s);
-    defer scope.end();
-
-    // 1. Q == P on flat 8-token vocab across 4 rows (3 drafts + 1 bonus): 100% acceptance, bonus == 7.
-    {
-        const V: usize = 8;
-        const flat = [_]f32{ 1.2, 1.1, 1.0, 0.9, 0.8, 0.7, 0.6, 0.5 };
-        const bonus = [_]f32{ -10.0, -10.0, -10.0, -10.0, -10.0, -10.0, -10.0, 10.0 };
-        const v_data = flat ++ flat ++ flat ++ bonus;
-        const d_data = flat ++ flat ++ flat;
-        const v_arr = try mlx.newData(&v_data, &[_]c_int{ 4, V }, .float32);
-        defer _ = mlx.mlx_array_free(v_arr);
-        const d_arr = try mlx.newData(&d_data, &[_]c_int{ 3, V }, .float32);
-        defer _ = mlx.mlx_array_free(d_arr);
-
-        // Non-finite temperature (+inf) is rejected defensively before launch.
-        const inf_keys = [_][6]u32{ .{ 1, 2, 3, 4, 5, 6 }, .{ 1, 2, 3, 4, 5, 6 }, .{ 1, 2, 3, 4, 5, 6 }, .{ 1, 2, 3, 4, 5, 6 } };
-        try expectError(error.SamplerDrawUnsupported, rejectionVerdict(v_arr, d_arr, &.{ 0, 0, 0, 0 }, 3, std.math.inf(f32), 1.0, 0, 0, &inf_keys, s));
-
-        for (0..32) |t| {
-            const root: u64 = 0x7777_0000 + t;
-            var d_ids = [_]u32{ 0, 0, 0, 0 };
-            for (0..3) |k| d_ids[k] = try spec_commit.sampleFromLogits(a, &flat, null, .{ .temperature = 1.0, .top_p = 0.95 }, root, k);
-            var keys: [4][6]u32 = undefined;
-            for (0..4) |r| {
-                const ak = random.drawKey(root ^ spec_commit.ACCEPT_DRAW_SALT, r);
-                const rk = random.drawKey(root ^ spec_commit.RESIDUAL_DRAW_SALT, r);
-                const bk = random.drawKey(root ^ spec_commit.BONUS_DRAW_SALT, r);
-                keys[r] = .{ ak[0], ak[1], rk[0], rk[1], bk[0], bk[1] };
-            }
-            const out_arr = try rejectionVerdict(v_arr, d_arr, &d_ids, 3, 1.0, 0.95, 0, 0, &keys, s);
-            defer _ = mlx.mlx_array_free(out_arr);
-            try mlx.check(mlx.mlx_array_eval(out_arr));
-            const res = try mlx.hostResult(u32, out_arr, null);
-            for (0..3) |k| {
-                try testing.expectEqual(@as(u32, 1), res[k * 2]);
-                try testing.expectEqual(d_ids[k], res[k * 2 + 1]);
-            }
-            try testing.expectEqual(@as(u32, 0), res[6]);
-            try testing.expectEqual(@as(u32, 7), res[7]);
-        }
-    }
-
-    // 2. Edge cases: p==0 rejects into target support, q==0 with p>0 accepts, point-mass suffix + bonus work.
-    {
-        const V: usize = 6;
-        const p_row0 = [_]f32{ 5.0, 4.0, 0.0, 0.0, -5.0, -5.0 };
-        const q_row0 = [_]f32{ 0.0, 0.0, 5.0, 4.0, -5.0, -5.0 };
-        const p_row1 = [_]f32{ -10.0, -10.0, 10.0, -10.0, -10.0, -10.0 };
-        const bonus_row = [_]f32{ -10.0, -10.0, -10.0, -10.0, 10.0, -10.0 };
-        const v3 = p_row0 ++ p_row1 ++ bonus_row;
-        const v_arr = try mlx.newData(&v3, &[_]c_int{ 3, V }, .float32);
-        defer _ = mlx.mlx_array_free(v_arr);
-        const d_arr = try mlx.newData(&q_row0, &[_]c_int{ 1, V }, .float32);
-        defer _ = mlx.mlx_array_free(d_arr);
-
-        var keys: [3][6]u32 = undefined;
-        for (0..3) |r| {
-            const ak = random.drawKey(0xBEEF ^ spec_commit.ACCEPT_DRAW_SALT, r);
-            const rk = random.drawKey(0xBEEF ^ spec_commit.RESIDUAL_DRAW_SALT, r);
-            const bk = random.drawKey(0xBEEF ^ spec_commit.BONUS_DRAW_SALT, r);
-            keys[r] = .{ ak[0], ak[1], rk[0], rk[1], bk[0], bk[1] };
-        }
-        // Row 0: draft=2 (p==0, q>0) -> reject into {0, 1}; row 1: point-mass draft=2 -> accept; row 2: bonus=4.
-        {
-            const out_arr = try rejectionVerdict(v_arr, d_arr, &.{ 2, 2, 0 }, 1, 1.0, 1.0, 2, 0, &keys, s);
-            defer _ = mlx.mlx_array_free(out_arr);
-            try mlx.check(mlx.mlx_array_eval(out_arr));
-            const res = try mlx.hostResult(u32, out_arr, null);
-            try testing.expectEqual(@as(u32, 0), res[0]);
-            try testing.expect(res[1] == 0 or res[1] == 1);
-            try testing.expectEqual(@as(u32, 1), res[2]);
-            try testing.expectEqual(@as(u32, 2), res[3]);
-            try testing.expectEqual(@as(u32, 0), res[4]);
-            try testing.expectEqual(@as(u32, 4), res[5]);
-        }
-        // Row 0: draft=0 (q==0, p>0) -> accept; row 1: point-mass draft=1 (mismatch) -> reject with 2.
-        {
-            const out_arr = try rejectionVerdict(v_arr, d_arr, &.{ 0, 1, 0 }, 1, 1.0, 1.0, 2, 0, &keys, s);
-            defer _ = mlx.mlx_array_free(out_arr);
-            try mlx.check(mlx.mlx_array_eval(out_arr));
-            const res = try mlx.hostResult(u32, out_arr, null);
-            try testing.expectEqual(@as(u32, 1), res[0]);
-            try testing.expectEqual(@as(u32, 0), res[1]);
-            try testing.expectEqual(@as(u32, 0), res[2]);
-            try testing.expectEqual(@as(u32, 2), res[3]);
-        }
-    }
-
-    // 3. Statistical exactness on GPU: mismatched Q + GPU rejection + Gumbel-max residual recovers exact P
-    //    across unfiltered, top_k+top_p, and min_p+masked cases (matching CPU FilteredRow reference).
-    {
-        const V: usize = 8;
-        const p_logits = [_]f32{ 2.1, 1.4, 0.9, 0.2, -std.math.inf(f32), -1.0, 1.8, -0.7 };
-        const q_logits = [_]f32{ 0.5, 2.3, 1.6, -0.1, -std.math.inf(f32), -0.5, 0.3, 1.1 };
-        const batch_n: usize = 15; // 15 independent trials per GPU launch (15 draft rows + 1 bonus row = 16).
-        const rounds: usize = 800; // 12,000 samples per filter case.
-        const v_batch = try a.alloc(f32, (batch_n + 1) * V);
-        defer a.free(v_batch);
-        const d_batch = try a.alloc(f32, batch_n * V);
-        defer a.free(d_batch);
-        for (0..batch_n + 1) |r| @memcpy(v_batch[r * V .. (r + 1) * V], &p_logits);
-        for (0..batch_n) |r| @memcpy(d_batch[r * V .. (r + 1) * V], &q_logits);
-        const v_arr = try mlx.newData(v_batch.ptr, &[_]c_int{ batch_n + 1, V }, .float32);
-        defer _ = mlx.mlx_array_free(v_arr);
-        const d_arr = try mlx.newData(d_batch.ptr, &[_]c_int{ batch_n, V }, .float32);
-        defer _ = mlx.mlx_array_free(d_arr);
-
-        const cases = [_]struct { temp: f32, top_p: f32, top_k: u32, min_p: f32 }{
-            .{ .temp = 0.9, .top_p = 1.0, .top_k = 0, .min_p = 0.0 },
-            .{ .temp = 0.8, .top_p = 0.9, .top_k = 5, .min_p = 0.0 },
-            .{ .temp = 0.7, .top_p = 0.95, .top_k = 0, .min_p = 0.1 },
-        };
-        for (cases, 0..) |tc, ci| {
-            const sp = @import("sampler.zig").SamplingParams{ .temperature = tc.temp, .top_p = tc.top_p, .top_k = tc.top_k, .min_p = tc.min_p };
-            var p_ref = try spec_commit.FilteredRow.init(a, &p_logits, null, sp);
-            defer p_ref.deinit(a);
-            var q_ref = try spec_commit.FilteredRow.init(a, &q_logits, null, sp);
-            defer q_ref.deinit(a);
-
-            var counts: [V]usize = @splat(0);
-            var accepted_n: usize = 0;
-            var d_ids: [batch_n + 1]u32 = @splat(0);
-            var keys: [batch_n + 1][6]u32 = undefined;
-            for (0..rounds) |ri| {
-                for (0..batch_n) |r| {
-                    const trial_root: u64 = 0x3000_0001 + @as(u64, ci) * 0x100_000 + @as(u64, ri) * batch_n + r;
-                    d_ids[r] = try spec_commit.sampleFromLogits(a, &q_logits, null, sp, trial_root, 0);
-                    const ak = random.drawKey(trial_root ^ spec_commit.ACCEPT_DRAW_SALT, 0);
-                    const rk = random.drawKey(trial_root ^ spec_commit.RESIDUAL_DRAW_SALT, 0);
-                    const bk = random.drawKey(trial_root ^ spec_commit.BONUS_DRAW_SALT, 0);
-                    keys[r] = .{ ak[0], ak[1], rk[0], rk[1], bk[0], bk[1] };
-                }
-                keys[batch_n] = .{ 1, 2, 3, 4, 5, 6 };
-                const out_arr = try rejectionVerdict(v_arr, d_arr, &d_ids, batch_n, tc.temp, tc.top_p, tc.top_k, tc.min_p, &keys, s);
-                defer _ = mlx.mlx_array_free(out_arr);
-                try mlx.check(mlx.mlx_array_eval(out_arr));
-                const res = try mlx.hostResult(u32, out_arr, null);
-                for (0..batch_n) |r| {
-                    if (res[r * 2] != 0) accepted_n += 1;
-                    counts[res[r * 2 + 1]] += 1;
-                }
-            }
-            const total_trials: f64 = @floatFromInt(rounds * batch_n);
-            var expected_acc: f64 = 0.0;
-            var l1: f64 = 0.0;
-            for (0..V) |id| {
-                const p_i = p_ref.probOf(&p_logits, null, @intCast(id));
-                const q_i = q_ref.probOf(&q_logits, null, @intCast(id));
-                expected_acc += @min(p_i, q_i);
-                const emp = @as(f64, @floatFromInt(counts[id])) / total_trials;
-                if (p_i == 0.0) try testing.expectEqual(@as(usize, 0), counts[id]);
-                l1 += @abs(emp - p_i);
-            }
-            const emp_acc = @as(f64, @floatFromInt(accepted_n)) / total_trials;
-            try testing.expectApproxEqAbs(expected_acc, emp_acc, 0.02);
-            try testing.expect(l1 < 0.035);
-        }
-    }
-}
-
 test "sampler draw: top_k=128 top_p=1.0 at V=4096 draws what the rule draws (do_k && !do_p shortlist)" {
     try mlx.requireGpu();
     const had_error = mlx.errorPending();
@@ -1701,7 +1529,7 @@ test "sampler draw: top_k=128 top_p=1.0 at V=4096 draws what the rule draws (do_
     const a = testing.allocator;
     const was = mlx.engine.enabled;
     mlx.engine.enabled = true;
-    defer @import("test_support.zig").restoreEngine(was);
+    defer @import("tensor_helpers_test.zig").restoreEngine(was);
     const s = mlx.engine.stream();
     const vocab = 4096;
     const n_rows = 4;
@@ -1731,7 +1559,7 @@ test "sampler draw rejectionVerdict: V=4096 forced reject recovers residual id 1
     const a = testing.allocator;
     const was = mlx.engine.enabled;
     mlx.engine.enabled = true;
-    defer @import("test_support.zig").restoreEngine(was);
+    defer @import("tensor_helpers_test.zig").restoreEngine(was);
     const s = mlx.engine.stream();
     const scope = mlx.engine.enter(s);
     defer scope.end();
@@ -1925,262 +1753,6 @@ test "sampler draw rejectionVerdict: V=4096 forced reject recovers residual id 1
             try testing.expectEqual(want_m, res_dm[1]);
             try testing.expectEqual(want_m, res_dm[3]);
         }
-    }
-}
-
-test "proof-anchored SamplerFilters: out-of-range min_p, zero-temp probs, invalid-row fallback, and k_one_draw" {
-    // Anchored to `proof/sampler-stop/SamplerFilters.lean`: `bad_min_singleton`, `minP_head`,
-    // `zero_draw`, `all_invalid`, `k_one_draw`, `tie_one`.
-    const sampler = @import("sampler.zig");
-    const a = testing.allocator;
-    const inf = std.math.inf(f32);
-    const nan = std.math.nan(f32);
-
-    // 1. Host pure checks (<1 ms): min_p > 1 / +inf / NaN, invalid-row fallback, k_one_draw.
-    {
-        const row01 = [_]f32{ 0.0, 1.0 };
-        var order2: [2]u32 = undefined;
-        // `bad_min_singleton` / `minP_head`: q > 1 clamps to 1.0 so max token (id 1) survives.
-        for ([_]f32{ 2.0, inf }) |q| {
-            const d = hostDraw(&row01, &order2, 1.0, 1.0, 0, q, .{ 3, 5 });
-            try testing.expectEqual(@as(u32, 1), d.id);
-            try testing.expectEqual(@as(usize, 1), d.kept);
-        }
-        // NaN min_p disables min_p (keeps all finite entries).
-        const d_nan = hostDraw(&row01, &order2, 1.0, 1.0, 0, nan, .{ 3, 5 });
-        try testing.expectEqual(@as(usize, 2), d_nan.kept);
-
-        // `all_invalid` / fallback: suppressed `-inf` id 0 must not win while an unsuppressed token exists.
-        const sup0_nan1 = [_]f32{ -inf, nan };
-        try testing.expectEqual(@as(u32, 1), hostDraw(&sup0_nan1, &order2, 1.0, 1.0, 0, 0, .{ 1, 2 }).id);
-        const nan0_sup1 = [_]f32{ nan, -inf };
-        try testing.expectEqual(@as(u32, 0), hostDraw(&nan0_sup1, &order2, 1.0, 1.0, 0, 0, .{ 1, 2 }).id);
-        const sup0_underflow1 = [_]f32{ -inf, -1e38 };
-        try testing.expectEqual(@as(u32, 1), hostDraw(&sup0_underflow1, &order2, 0.05, 1.0, 0, 0, .{ 1, 2 }).id);
-        const all_sup = [_]f32{ -inf, -inf };
-        try testing.expectEqual(@as(u32, 0), hostDraw(&all_sup, &order2, 1.0, 1.0, 0, 0, .{ 1, 2 }).id);
-
-        // `k_one_draw` + `tie_one`: top_k = 1 keeps only rank-0 (lowest id on tie) regardless of top_p/min_p.
-        const tied = [_]f32{ 5.0, 5.0 };
-        const d_k1 = hostDraw(&tied, &order2, 1.0, 0.5, 1, 2.0, .{ 7, 9 });
-        try testing.expectEqual(@as(u32, 0), d_k1.id);
-        try testing.expectEqual(@as(usize, 1), d_k1.kept);
-    }
-
-    // 2. GPU / MLX checks on tiny 2-4 element tensors (<1 ms).
-    try mlx.requireGpu();
-    const had_error = mlx.errorPending();
-    errdefer mlx.dropLatchedErrorUnless(had_error);
-    const s = mlx.gpuStream();
-
-    // `bad_min_singleton` / `minP_head` on MLX probsAtLastPos, probsAllPositions, and GPU sampler_draw.
-    {
-        const row01 = [_]f32{ 0.0, 1.0 };
-        const l3 = try mlx.newData(&row01, &[_]c_int{ 1, 1, 2 }, .float32);
-        defer _ = mlx.mlx_array_free(l3);
-        for ([_]f32{ 2.0, inf, nan }) |q| {
-            const sp = sampler.SamplingParams{ .temperature = 1.0, .top_p = 1.0, .top_k = 0, .min_p = q };
-            const p_last = try sampler.probsAtLastPos(l3, sp, s);
-            defer _ = mlx.mlx_array_free(p_last);
-            const host_p = try sampler.proposalTestRead(a, p_last, 2, s);
-            defer a.free(host_p);
-            try testing.expect(std.math.isFinite(host_p[0]) and std.math.isFinite(host_p[1]));
-            try testing.expectApproxEqAbs(@as(f32, 1.0), host_p[0] + host_p[1], 1e-5);
-            if (q > 1.0) {
-                try testing.expectEqual(@as(f32, 0.0), host_p[0]);
-                try testing.expectApproxEqAbs(@as(f32, 1.0), host_p[1], 1e-5);
-            }
-        }
-        // Engine GPU draw with min_p = 2.0 keeps id 1 (never falls back to id 0).
-        const was = mlx.engine.enabled;
-        mlx.engine.enabled = true;
-        defer @import("test_support.zig").restoreEngine(was);
-        const es = mlx.engine.stream();
-        const got_minp = try drawHost(a, es, &row01, 1, 2, .float32, 1.0, 1.0, 0, 2.0, &.{.{ 3, 5 }});
-        defer a.free(got_minp);
-        try testing.expectEqual(@as(u32, 1), got_minp[0]);
-
-        // `all_invalid` fallback on GPU `routed`: suppressed `-inf` id 0 loses to unsuppressed NaN / underflowed id 1.
-        const sup0_nan1 = [_]f32{ -inf, nan };
-        const got_nan = try drawHost(a, es, &sup0_nan1, 1, 2, .float32, 1.0, 1.0, 0, 0, &.{.{ 1, 2 }});
-        defer a.free(got_nan);
-        try testing.expectEqual(@as(u32, 1), got_nan[0]);
-
-        const sup0_uf1 = [_]f32{ -inf, -1e38 };
-        const got_uf = try drawHost(a, es, &sup0_uf1, 1, 2, .float32, 0.05, 1.0, 0, 0, &.{.{ 1, 2 }});
-        defer a.free(got_uf);
-        try testing.expectEqual(@as(u32, 1), got_uf[0]);
-
-        // GPU `routed` rejects +inf temperature cleanly.
-        const l2 = try mlx.newData(&row01, &[_]c_int{ 1, 2 }, .float32);
-        defer _ = mlx.mlx_array_free(l2);
-        try expectError(error.SamplerDrawUnsupported, routed(l2, inf, 1.0, 0, 0, &.{.{ 1, 2 }}, es));
-
-        // `k_one_draw` on GPU `routed`: top_k = 1 with top_p = 0.5 and min_p = 2.0 picks id 1 on [0, 1] and id 0 on [5, 5].
-        const got_k1 = try drawHost(a, es, &row01, 1, 2, .float32, 1.0, 0.5, 1, 2.0, &.{.{ 7, 9 }});
-        defer a.free(got_k1);
-        try testing.expectEqual(@as(u32, 1), got_k1[0]);
-        const tied = [_]f32{ 5.0, 5.0 };
-        const got_tie = try drawHost(a, es, &tied, 1, 2, .float32, 1.0, 0.5, 1, 2.0, &.{.{ 7, 9 }});
-        defer a.free(got_tie);
-        try testing.expectEqual(@as(u32, 0), got_tie[0]);
-
-        // GPU `rejectionVerdict`: suppressed `-inf` id 0 vs unsuppressed NaN id 1 rejects draft 0 and picks 1,
-        // and bonus row with min_p = 2.0 keeps max id 1 (using V=8 to reuse cached PSO).
-        {
-            const scope = mlx.engine.enter(es);
-            defer scope.end();
-            const v_rows = [_]f32{
-                -inf, nan, -inf, -inf, -inf, -inf, -inf, -inf,
-                0.0,  1.0, -inf, -inf, -inf, -inf, -inf, -inf,
-            };
-            const d_rows = [_]f32{ -inf, nan, -inf, -inf, -inf, -inf, -inf, -inf };
-            const v_arr = try mlx.newData(&v_rows, &[_]c_int{ 2, 8 }, .float32);
-            defer _ = mlx.mlx_array_free(v_arr);
-            const d_arr = try mlx.newData(&d_rows, &[_]c_int{ 1, 8 }, .float32);
-            defer _ = mlx.mlx_array_free(d_arr);
-            const rkeys = [_][6]u32{ .{ 1, 2, 3, 4, 5, 6 }, .{ 7, 8, 9, 10, 11, 12 } };
-            const out_arr = try rejectionVerdict(v_arr, d_arr, &.{ 0, 0 }, 1, 1.0, 1.0, 0, 2.0, &rkeys, es);
-            defer _ = mlx.mlx_array_free(out_arr);
-            try mlx.check(mlx.mlx_array_eval(out_arr));
-            const res = try mlx.hostResult(u32, out_arr, null);
-            try testing.expectEqual(@as(u32, 0), res[0]); // draft 0 (suppressed) rejected
-            try testing.expectEqual(@as(u32, 1), res[1]); // fallback selects unsuppressed id 1
-            try testing.expectEqual(@as(u32, 0), res[2]); // bonus row
-            try testing.expectEqual(@as(u32, 1), res[3]); // min_p=2.0 clamped to 1.0 keeps max id 1
-        }
-    }
-
-    // `zero_draw` / `zero_greedy`: direct stochastic prob helpers guard temperature <= 0 / NaN (no 0/0 or 1/0).
-    {
-        const row01 = [_]f32{ 0.0, 1.0 };
-        const l3 = try mlx.newData(&row01, &[_]c_int{ 1, 1, 2 }, .float32);
-        defer _ = mlx.mlx_array_free(l3);
-        for ([_]f32{ 0.0, -1.0, 0.005, nan }) |temp| {
-            const sp = sampler.SamplingParams{ .temperature = temp, .top_p = 0.9, .top_k = 2, .min_p = 0.1 };
-            const p_all = try sampler.probsAllPositions(l3, sp, s);
-            defer _ = mlx.mlx_array_free(p_all);
-            const h_all = try sampler.proposalTestRead(a, p_all, 2, s);
-            defer a.free(h_all);
-            try testing.expectEqual(@as(f32, 0.0), h_all[0]);
-            try testing.expectApproxEqAbs(@as(f32, 1.0), h_all[1], 1e-5);
-
-            const p_last = try sampler.probsAtLastPos(l3, sp, s);
-            defer _ = mlx.mlx_array_free(p_last);
-            const h_last = try sampler.proposalTestRead(a, p_last, 2, s);
-            defer a.free(h_last);
-            try testing.expectEqual(@as(f32, 0.0), h_last[0]);
-            try testing.expectApproxEqAbs(@as(f32, 1.0), h_last[1], 1e-5);
-        }
-
-        // `k_one_draw` on MLX `probsAtLastPos` matches `applyTopK(1)` with top_p < 1 and min_p > 0.
-        const tied = [_]f32{ 5.0, 5.0 };
-        const lt3 = try mlx.newData(&tied, &[_]c_int{ 1, 1, 2 }, .float32);
-        defer _ = mlx.mlx_array_free(lt3);
-        const p_k1 = try sampler.probsAtLastPos(lt3, .{ .temperature = 1.0, .top_k = 1, .top_p = 0.5, .min_p = 2.0 }, s);
-        defer _ = mlx.mlx_array_free(p_k1);
-        const h_k1 = try sampler.proposalTestRead(a, p_k1, 2, s);
-        defer a.free(h_k1);
-        try testing.expectApproxEqAbs(@as(f32, 1.0), h_k1[0], 1e-5);
-        try testing.expectEqual(@as(f32, 0.0), h_k1[1]);
-    }
-}
-
-test "splithunt repro: sampler filteredProbsRows produces NaN on +inf temperature with suppressed logits" {
-    // Anchored to `proof/sampler-stop/SamplerFilters.lean:zero_draw,prepared_support` and parity with
-    // `sampler_draw.zig:953` (`!std.math.isFinite(temperature)`).
-    const sampler = @import("sampler.zig");
-    const a = testing.allocator;
-    const inf = std.math.inf(f32);
-
-    try mlx.requireGpu();
-    const had_error = mlx.errorPending();
-    errdefer mlx.dropLatchedErrorUnless(had_error);
-    const s = mlx.gpuStream();
-
-    const row = [_]f32{ -inf, 1.0 };
-    const l3 = try mlx.newData(&row, &[_]c_int{ 1, 1, 2 }, .float32);
-    defer _ = mlx.mlx_array_free(l3);
-
-    // `probsAtLastPos` / `filteredProbsRows` with `temperature = +inf`: `-inf / +inf = NaN` poisons entire softmax row.
-    const p_inf = try sampler.probsAtLastPos(l3, .{ .temperature = inf, .top_p = 1.0, .top_k = 0, .min_p = 0.0 }, s);
-    defer _ = mlx.mlx_array_free(p_inf);
-    const h_inf = try sampler.proposalTestRead(a, p_inf, 2, s);
-    defer a.free(h_inf);
-    try testing.expect(std.math.isFinite(h_inf[0]) and std.math.isFinite(h_inf[1]));
-    try testing.expectEqual(@as(f32, 0.0), h_inf[0]);
-    try testing.expectApproxEqAbs(@as(f32, 1.0), h_inf[1], 1e-5);
-}
-
-test "splithunt repro: sampler sampleTokenLazy bypasses greedy guard on NaN/+inf temperature" {
-    // Anchored to `proof/sampler-stop/SamplerFilters.lean:zero_draw,prepared_support`.
-    // `sampleTokenLazy` checks `isGreedyTemperature(t)` (`t < 0.01`), which is false for NaN and +inf,
-    // dividing logits by NaN / +inf (`-inf / +inf = NaN`) and letting categorical pick suppressed token 0.
-    const sampler = @import("sampler.zig");
-    const inf = std.math.inf(f32);
-    const nan = std.math.nan(f32);
-
-    try mlx.requireGpu();
-    const had_error = mlx.errorPending();
-    errdefer mlx.dropLatchedErrorUnless(had_error);
-    const s = mlx.gpuStream();
-
-    const row_hi1 = [_]f32{ -inf, 1.0 };
-    const l3_hi1 = try mlx.newData(&row_hi1, &[_]c_int{ 1, 1, 2 }, .float32);
-    defer _ = mlx.mlx_array_free(l3_hi1);
-    const row_hi0 = [_]f32{ 1.0, -inf };
-    const l3_hi0 = try mlx.newData(&row_hi0, &[_]c_int{ 1, 1, 2 }, .float32);
-    defer _ = mlx.mlx_array_free(l3_hi0);
-
-    for ([_]f32{ nan, inf }) |bad_t| {
-        const tok1_arr = try sampler.sampleTokenLazy(l3_hi1, .{ .temperature = bad_t, .seed = 7 }, s);
-        defer _ = mlx.mlx_array_free(tok1_arr);
-        try mlx.check(mlx.mlx_array_eval(tok1_arr));
-        var tok1: i32 = -1;
-        try mlx.check(mlx.mlx_array_item_int32(&tok1, tok1_arr));
-        try testing.expectEqual(@as(i32, 1), tok1);
-
-        const tok0_arr = try sampler.sampleTokenLazy(l3_hi0, .{ .temperature = bad_t, .seed = 7 }, s);
-        defer _ = mlx.mlx_array_free(tok0_arr);
-        try mlx.check(mlx.mlx_array_eval(tok0_arr));
-        var tok0: i32 = -1;
-        try mlx.check(mlx.mlx_array_item_int32(&tok0, tok0_arr));
-        try testing.expectEqual(@as(i32, 0), tok0);
-    }
-}
-
-test "sampler draw: isGreedyTemperature and sampleRows handle non-finite temperatures as greedy" {
-    const sampler = @import("sampler.zig");
-    const inf = std.math.inf(f32);
-    const nan = std.math.nan(f32);
-
-    try testing.expect(sampler.isGreedyTemperature(nan));
-    try testing.expect(sampler.isGreedyTemperature(inf));
-    try testing.expect(sampler.isGreedyTemperature(-inf));
-    try testing.expect(sampler.isGreedyTemperature(-1.0));
-    try testing.expect(sampler.isGreedyTemperature(0.0));
-    try testing.expect(sampler.isGreedyTemperature(0.009));
-    try testing.expect(!sampler.isGreedyTemperature(0.01));
-    try testing.expect(!sampler.isGreedyTemperature(1.0));
-
-    try mlx.requireGpu();
-    const had_error = mlx.errorPending();
-    errdefer mlx.dropLatchedErrorUnless(had_error);
-    const s = mlx.gpuStream();
-
-    const row0 = [_]f32{ -inf, 1.0 };
-    const row1 = [_]f32{ 1.0, -inf };
-    const l0 = try mlx.newData(&row0, &[_]c_int{ 1, 1, 2 }, .float32);
-    defer _ = mlx.mlx_array_free(l0);
-    const l1 = try mlx.newData(&row1, &[_]c_int{ 1, 1, 2 }, .float32);
-    defer _ = mlx.mlx_array_free(l1);
-    const rows_in = [_]mlx.mlx_array{ l0, l1 };
-    for ([_]f32{ nan, inf }) |bad_t| {
-        var params = [_]sampler.SamplingParams{ .{ .temperature = bad_t }, .{ .temperature = bad_t } };
-        var out = [_]i32{ -1, -1 };
-        try sampler.sampleRows(&out, &rows_in, &params, s);
-        try testing.expectEqual(@as(i32, 1), out[0]);
-        try testing.expectEqual(@as(i32, 0), out[1]);
     }
 }
 
@@ -2777,7 +2349,7 @@ test "sampler draw rejectionVerdict: REJ_P1..P5 edge cases (V=4099 bf16/f16, all
     const a = testing.allocator;
     const was = mlx.engine.enabled;
     mlx.engine.enabled = true;
-    defer @import("test_support.zig").restoreEngine(was);
+    defer @import("tensor_helpers_test.zig").restoreEngine(was);
     const s = mlx.engine.stream();
     const scope = mlx.engine.enter(s);
     defer scope.end();

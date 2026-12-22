@@ -5,7 +5,7 @@
 //! or any concrete `src/<arch>/`.
 const std = @import("std");
 const meta = @import("meta.zig");
-const effort = @import("../effort.zig");
+const chat_vtable = @import("chat_vtable.zig");
 const loop_spec = @import("../loop_spec.zig");
 const model = @import("../model.zig");
 const round_cost = @import("../round_cost.zig");
@@ -132,17 +132,8 @@ pub const ExpertStreamTraits = struct {
     resident_only: bool = false,
 };
 
-/// A chat template the arch serves instead of the one in the checkpoint.
-pub const ChatPin = struct {
-    template: []const u8,
-    image_placeholder: ?[]const u8 = null,
-};
-
-/// Per-`model_type` effort override entry inside a multi-type arch's chat face.
-pub const ModelEffort = struct {
-    model_type: []const u8,
-    offer: effort.Offer,
-};
+pub const ChatPin = chat_vtable.ChatPin;
+pub const ModelEffort = chat_vtable.ModelEffort;
 
 /// The launch flags a load can be refused for, as the process was started.
 pub const LaunchFlagUse = struct {

@@ -22,6 +22,7 @@ comptime {
 }
 
 test {
+    _ = @import("arch/sample_rows.zig");
     _ = @import("arm_trial.zig");
     _ = @import("degenerate.zig");
     _ = @import("drafter_round.zig");

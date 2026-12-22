@@ -682,7 +682,7 @@ test "denseMatmul declines rows==1 to native gemv/dot_product and serves multi-r
 
 test "Cooler affine8 tile pre-warms sibling M=2..64 PSOs before seal (zero late pipelines)" {
     try mlx.requireGpu();
-    const test_support = @import("test_support.zig");
+    const test_support = @import("tensor_helpers_test.zig");
     const was = mlx.engine.enabled;
     mlx.engine.enabled = true;
     defer test_support.restoreEngine(was);

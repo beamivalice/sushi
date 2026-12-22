@@ -96,14 +96,17 @@ pub const Options = struct {
 /// Every engine's lent decoder pools (`Engine.lentOutstanding`), the process's: a promise that outlives a lease counts
 /// them in use (`gpu_mem.lentBytes`). Written only by `Engine.publishLent`.
 pub const SharedState = struct {
-    lent_total: std.atomic.Value(u64) align(std.atomic.cache_line) = .init(0),
+    _reserved: u8 = 0,
 };
 pub const state_cell = shared_cell.Shared(SharedState, "expert_stream_state", .{});
 pub inline fn shared() *SharedState {
     return state_cell.get();
 }
+pub inline fn lentTotal() *std.atomic.Value(u64) {
+    return &gpu_mem.shared().lent_total;
+}
 fn lentTotalPtr() *std.atomic.Value(u64) {
-    return &shared().lent_total;
+    return lentTotal();
 }
 
 /// Admission's own reading of what a release frees (`bills.admissionAvailableFor`), on either engine: the active bytes,

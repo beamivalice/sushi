@@ -32,7 +32,8 @@ const shared_cell = @import("shared_cell.zig");
 const mlx = @import("tensor.zig");
 const safetensors = @import("safetensors.zig");
 const log = @import("log.zig");
-const offline = @import("arch/offline.zig");
+const arch_meta = @import("arch/meta.zig");
+const arch_vtable = @import("arch/vtable.zig");
 const expectError = @import("test_expect.zig").expectError;
 
 fn writeAll(fd: std.c.fd_t, bytes: []const u8) !void {
@@ -84,14 +85,14 @@ fn bytesOf(elems: usize, width: usize) !usize {
     return std.math.mul(usize, elems, width) catch error.ImatrixStateCorrupt;
 }
 
-/// How the SOURCE checkpoint names a decoder layer and the layer's expert block. The converter looks the imatrix up
-/// by those names, never by the engine's internal module names, and they differ per checkpoint. An arch declares
-/// its own (`imatrix_naming` in its `kld` module).
-pub const Naming = struct {
-    layer_prefix: []const u8,
-    /// What follows the layer index in the name of the layer's expert block.
-    experts_infix: []const u8 = ".mlp.experts.",
-};
+const imatrix_types = @import("imatrix_types.zig");
+pub const Naming = imatrix_types.Naming;
+
+fn imatrixNamingFor(model_type: []const u8) ?Naming {
+    const tag = arch_meta.ofModelType(model_type) orelse return null;
+    const vt = arch_vtable.getOpt(tag) orelse return null;
+    return vt.offline.imatrix_naming;
+}
 
 pub const SharedState = struct {
     rows_request: ?usize = null,
@@ -207,7 +208,7 @@ pub const Collector = struct {
     /// has no expert-naming contract.
     pub fn forModel(allocator: std.mem.Allocator, s: mlx.mlx_stream, model_type: []const u8, num_layers: usize, experts: c_int) !?*Collector {
         const path = envPath() orelse (if (shared().rows_request != null) "" else return null);
-        const naming = offline.imatrixNaming(model_type) orelse {
+        const naming = imatrixNamingFor(model_type) orelse {
             log.warn("[imatrix] no expert naming contract for model_type {s}: capture off\n", .{model_type});
             return null;
         };
@@ -835,7 +836,7 @@ test "imatrix writes the converter's keys, shapes and layer-normalized values" {
 
 test "imatrix capture is off without the environment variable" {
     try testing.expect(envPath() == null);
-    if (offline.imatrixNaming("qwen4_exp") == null) return error.SkipZigTest;
+    if (imatrixNamingFor("qwen4_exp") == null) return error.SkipZigTest;
     const alloc = testing.allocator;
     try testing.expect(try Collector.forModel(alloc, mlx.gpuStream(), "qwen4_exp", 4, 8) == null);
 }
@@ -1015,7 +1016,7 @@ test "an encoder request arms the rows tap without the environment variable, and
     const alloc = testing.allocator;
     defer shared().rows_request = null;
     shared().rows_request = 2;
-    if (offline.imatrixNaming("qwen4_exp") == null) return error.SkipZigTest;
+    if (imatrixNamingFor("qwen4_exp") == null) return error.SkipZigTest;
     const col = (try Collector.forModel(alloc, mlx.gpuStream(), "qwen4_exp", 3, 4)) orelse return error.TestExpectedCollector;
     defer col.deinit();
     try testing.expectEqual(@as(usize, 2), col.rows_tap.?.layer);

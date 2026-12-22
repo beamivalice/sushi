@@ -37,6 +37,19 @@ pub const SSM_DISK_MAX_PER_ENTRY: usize = 160;
 pub const SIDE_SEG_SPAN: u32 = 8192;
 pub const SideSeg = disk_format.SideSeg;
 
+/// Type-erased handle to `kv_disk_cache.DiskTier` across vtable and unit boundaries
+/// (keeps `kv_disk_types.zig` 100% MLX/Tensor-free at Rank 2).
+pub const DiskTierOpaque = opaque {};
+
+/// The segments a commit may keep or link instead of writing: the entry's own and a donor's.
+pub const SegPrev = struct {
+    id: u64 = 0,
+    own: []const SideSeg = &.{},
+    own_inherited: u32 = 0,
+    donor_id: ?u64 = null,
+    donor: []const SideSeg = &.{},
+};
+
 /// The cap every arch outside the long-context gate keeps.
 pub const SSM_DISK_MAX_PER_ENTRY_LEGACY: usize = 8;
 

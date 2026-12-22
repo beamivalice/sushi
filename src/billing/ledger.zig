@@ -30,8 +30,44 @@ pub const Line = enum {
 
 const lines = std.enums.values(Line).len;
 
+/// The load ends or fails: its ledger goes with it.
+pub fn close(config: anytype) void {
+    const l = config.static_ledger orelse return;
+    config.static_ledger = null;
+    l.letGo();
+    std.heap.c_allocator.destroy(l);
+}
+
 /// What `reserve` refused: the ask against what was committed under what budget.
 pub const Refusal = struct { line: Line, asked: u64, committed: u64, budget: u64 };
+
+pub const Reservation = struct {
+    /// The load's terms at the request's reach (prompt and max_tokens), device.
+    reach: u64,
+    projection: u64 = 0,
+    /// The rows its images' encode writes, device.
+    encode: u64 = 0,
+    /// Its images' decoded pixels, host.
+    media: u64 = 0,
+
+    /// What goes on the ledger's `state` line.
+    pub fn state(r: Reservation) u64 {
+        return r.reach +| r.encode +| r.projection;
+    }
+
+    pub fn total(r: Reservation) u64 {
+        return r.state() +| r.media;
+    }
+
+    pub fn take(r: Reservation, l: *Ledger, why: *Refusal) error{OverBudget}!void {
+        try l.reserveMany(&.{ .{ .state, r.state() }, .{ .media, r.media } }, why);
+    }
+
+    pub fn give(r: Reservation, l: *Ledger) void {
+        l.release(.state, r.state());
+        l.release(.media, r.media);
+    }
+};
 
 pub const Snapshot = struct {
     budget: u64,
@@ -689,3 +725,38 @@ pub fn writeJson(s: Snapshot, w: *std.Io.Writer) std.Io.Writer.Error!void {
     for (std.enums.values(Line), 0..) |line, i| try w.print("{s}\"{t}\":{d}", .{ if (i == 0) "" else ",", line, s.of(line) });
     try w.print("}},\"budget\":{d},\"committed\":{d}}}", .{ s.budget, s.committed });
 }
+
+/// What a warm turn already holds. A RAM hot-cache restore hands the slot the entry's KV
+/// buffers without allocating another copy, so `available` is already net of them.
+pub const WarmPrefix = struct {
+    ablated: bool = false,
+    /// Prompt rows the hot cache restored. 0 = cold.
+    matched_tokens: u64 = 0,
+    /// Tokens of capacity the restored buffers hold (`KVCache.residentCapacityTokens`).
+    capacity_tokens: u64 = 0,
+    /// Did the restore check out its entry (`prefix_cache.upFrontTakeEligible`, or `checkoutRestored`)?
+    will_donate: bool = false,
+    mtp_on: bool = false,
+    /// Recurrent checkpoints a request keeps for the prefix cache.
+    checkpoints: u32 = 0,
+    /// The prefill moves each checkpoint to SSD as it is produced and frees the RAM copy.
+    released: bool = false,
+    /// The request takes a thought point mid-decode: one more checkpoint state, held to its commit.
+    thought: bool = false,
+
+    pub fn creditedRows(self: WarmPrefix, reserved: u64) u64 {
+        if (!self.will_donate) return 0;
+        if (self.matched_tokens == 0) return 0;
+        return @min(self.capacity_tokens, reserved);
+    }
+
+    pub fn grows(self: WarmPrefix, seq: u64) bool {
+        if (!self.will_donate or self.matched_tokens == 0) return false;
+        return seq > self.capacity_tokens;
+    }
+
+    pub fn decodeOutgrows(self: WarmPrefix, seq: u64, reserved: u64) bool {
+        if (self.matched_tokens == 0) return false;
+        return seq <= self.capacity_tokens and reserved > self.capacity_tokens;
+    }
+};

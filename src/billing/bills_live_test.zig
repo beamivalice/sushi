@@ -238,7 +238,7 @@ test "a model loaded while decoder pools are lent pins its auto-context and pref
     const rest = pin(&qwen);
     // A lease that publishes all but 512 MiB of what admission holds free (`Engine.publishLent`).
     const lent = rest.admission -| (512 << 20);
-    const lent_total = &@import("../expert_stream.zig").shared().lent_total;
+    const lent_total = @import("../expert_stream.zig").lentTotal();
     _ = lent_total.fetchAdd(lent, .monotonic);
     defer _ = lent_total.fetchSub(lent, .monotonic);
     const now = pin(&qwen);

@@ -759,8 +759,8 @@ pub fn findManifest(io: std.Io, dir_path: []const u8) ?[]const u8 {
 
 /// True iff `<model_dir>/loop/` contains a recognized baked loop manifest (`loop.json` or `loop_adapter_mlx.json`)
 /// that is non-empty (<= 1 MiB) and parses as a valid JSON object (zero heap allocations for <= 16 KiB shallow manifests),
-/// and is not an official adapter known to be incompatible with `model_dir` (e.g. `1017` adapter inside a `1214` pack).
-pub fn hasBakedAdapter(io: std.Io, model_dir: []const u8) bool {
+/// and is not an official adapter in `catalog` known to be incompatible with `model_dir` (e.g. `1017` adapter inside a `1214` pack).
+pub fn hasBakedAdapterWithCatalog(io: std.Io, model_dir: []const u8, catalog: []const CatalogEntry) bool {
     if (model_dir.len == 0) return false;
     var found = false;
     {
@@ -776,9 +776,10 @@ pub fn hasBakedAdapter(io: std.Io, model_dir: []const u8) bool {
         }
     }
     if (!found) return false;
+    if (catalog.len == 0) return true;
     var buf: [std.fs.max_path_bytes]u8 = undefined;
     const loop_dir = std.fmt.bufPrint(&buf, "{s}/{s}", .{ std.mem.trimEnd(u8, model_dir, "/"), baked_subdir }) catch return true;
-    for (@import("loop_catalog.zig").officialCatalog()) |*entry| {
+    for (catalog) |*entry| {
         const wp = entry.weight_probe orelse continue;
         if (wp.incompatible_sha256s.len == 0) continue;
         if (isOfficialAdapterIncompatibleWithModel(std.heap.page_allocator, io, model_dir, loop_dir, entry, true)) {
@@ -786,6 +787,11 @@ pub fn hasBakedAdapter(io: std.Io, model_dir: []const u8) bool {
         }
     }
     return true;
+}
+
+/// Pure manifest check without an official catalog probe (call `loop_catalog.hasBakedAdapter` when enforcing catalog weight probes).
+pub fn hasBakedAdapter(io: std.Io, model_dir: []const u8) bool {
+    return hasBakedAdapterWithCatalog(io, model_dir, &.{});
 }
 
 /// Resolves the loop adapter directory to load:
@@ -1643,7 +1649,7 @@ pub fn installStagedDirWithCatalog(io: std.Io, model_dir: []const u8, allow_repl
 
     if (!allow_replace) {
         if (root.rename(staged_subdir, root, baked_subdir, io)) |_| return else |err| {
-            if (hasBakedAdapter(io, model_dir)) {
+            if (hasBakedAdapterWithCatalog(io, model_dir, catalog)) {
                 root.deleteTree(io, staged_subdir) catch {};
                 return;
             }

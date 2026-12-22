@@ -14,13 +14,21 @@ const safetensors = @import("safetensors.zig");
 const catalog_mod = @import("checkpoint_catalog.zig");
 const CheckpointCatalog = catalog_mod.CheckpointCatalog;
 const arch_config = @import("arch/config.zig");
-const arch_media = @import("arch/media.zig");
-const arch_load = @import("arch/handle.zig");
+const arch_vtable = @import("arch/vtable.zig");
 const model = @import("model.zig");
 const ModelConfig = model.ModelConfig;
 
 /// Holds all loaded weights as mlx arrays, keyed by name.
+const model_weights_types = @import("model_weights_types.zig");
+pub const WeightsOpaque = model_weights_types.WeightsOpaque;
+
 pub const Weights = struct {
+    pub inline fn toOpaque(self: *Weights) *WeightsOpaque {
+        return @ptrCast(self);
+    }
+    pub inline fn fromOpaque(p: *WeightsOpaque) *Weights {
+        return @ptrCast(@alignCast(p));
+    }
     map: std.StringHashMap(mlx.mlx_array),
     allocator: std.mem.Allocator,
 
@@ -154,6 +162,41 @@ pub fn resolveWeightPrefix(config: *ModelConfig, weights: *const Weights) void {
     }
 }
 
+fn archFusedStreamKey(buf: []u8, key: []const u8) ?[]const u8 {
+    for (arch_vtable.all()) |vt| {
+        if (vt.billing.load_fused_stream_key) |f| return f(buf, key);
+    }
+    return key;
+}
+
+fn archFusedStreamFoldsNorm(key: []const u8) bool {
+    for (arch_vtable.all()) |vt| {
+        if (vt.billing.load_fused_stream_folds_norm) |f| return f(key);
+    }
+    return false;
+}
+
+fn archLoadWeights(io: std.Io, allocator: std.mem.Allocator, model_dir: []const u8, cfg: *const ModelConfig, load_vision: bool) !?Weights {
+    const tag = arch_config.tagOf(cfg) orelse return null;
+    const f = arch_vtable.get(tag).runtime.load_weights orelse return null;
+    var out: Weights = undefined;
+    if (try f(io, allocator, model_dir, cfg, load_vision, out.toOpaque()).unwrap()) return out;
+    return null;
+}
+
+fn archIndividualExpertWeights(io: std.Io, allocator: std.mem.Allocator, model_dir: []const u8, vision: bool) !?Weights {
+    for (arch_vtable.all()) |vt| {
+        if (vt.runtime.load_individual_expert_weights) |f| {
+            var out: Weights = undefined;
+            if (try f(io, allocator, model_dir, vision, out.toOpaque()).unwrap()) return out;
+            return null;
+        }
+    }
+    return null;
+}
+
+const arch_cooler = @import("arch/cooler.zig");
+
 pub fn streamingWeightKey(layout: expert_quant.Layout, buf: []u8, key: []const u8) ?[]const u8 {
     if (expert_quant.isRoutedExpertKey(layout, key)) return null;
     if (std.mem.indexOf(u8, key, ".ple.ple_embedding.ngram_embedding.shard_") != null) return null;
@@ -162,7 +205,7 @@ pub fn streamingWeightKey(layout: expert_quant.Layout, buf: []u8, key: []const u
         return key;
     }
     if (layout == .quantized_split or layout == .trellis_k4) return key;
-    return arch_load.fusedStreamKey(buf, key);
+    return archFusedStreamKey(buf, key);
 }
 
 fn foldDeltaNorm(value: mlx.mlx_array, s: mlx.mlx_stream) !mlx.mlx_array {
@@ -303,21 +346,7 @@ pub fn streamedResidentKey(load: StreamingLoad, buf: []u8, key: []const u8) ?[]c
     return streamingWeightKey(load.layout, buf, key);
 }
 
-/// `vision`: the tower's bytes, kept apart from `trunk` where a streamed load decides on it.
-/// `stq_head`: the pack stores the lm_head as a trellis bank, which keeps no coarse rerank copy.
-pub const ResidentSplit = struct {
-    trunk: u64,
-    mtp: u64,
-    vision: u64 = 0,
-    stq_head: bool = false,
-    /// Incremental mapped bytes when routed weights share the trunk arena.
-    resident_experts: ?struct { text: u64, vision: u64 } = null,
-
-    pub fn expertCharge(self: ResidentSplit, vision: bool, fallback: u64) u64 {
-        const delta = self.resident_experts orelse return fallback;
-        return if (vision and self.vision != 0) delta.vision else delta.text;
-    }
-};
+pub const ResidentSplit = model_weights_types.ResidentSplit;
 
 /// Resident Sushi EXL3 packs have a measured load envelope and exact component bills.
 pub fn usesSushiQuantMemoryBill(config: *const ModelConfig) bool {
@@ -327,7 +356,10 @@ pub fn usesSushiQuantMemoryBill(config: *const ModelConfig) bool {
 
 /// The quantization group a built arch's vision tower requantizes this matrix to at load; null keeps its stored bytes.
 pub fn towerQuantGroupAtLoad(key: []const u8, bf16: bool, dims: []const u64) ?u32 {
-    return arch_media.quantGroupAtLoad(key, bf16, dims);
+    for (arch_vtable.all()) |vt| {
+        if (vt.media.quant_group_at_load) |f| if (f(key, bf16, dims)) |g| return g;
+    }
+    return null;
 }
 
 /// Declarative role of a checkpoint tensor key for generic/index-driven loaders and byte bills.
@@ -368,7 +400,7 @@ fn classifyWeightKeyMode(
     const canonical = if (streaming) |load|
         streamedResidentKey(load, key_buf, key_raw) orelse return .{ .role = .skipped }
     else if (native_fused)
-        arch_load.fusedStreamKey(key_buf, key_raw) orelse return .{ .role = .skipped }
+        archFusedStreamKey(key_buf, key_raw) orelse return .{ .role = .skipped }
     else
         key_raw;
     if (std.mem.startsWith(u8, canonical, "language_model.mtp.")) return .{ .role = .mtp, .canonical = canonical };
@@ -490,9 +522,9 @@ pub fn loadWeightsForConfigWithCatalog(
     }
     if (config.expert_layout == .trellis_k4) try @import("pack_index.zig").validateTileOrderCatalog(catalog, config.expert_tile_order, config.expertGeometry().hidden, config.moe_intermediate_size);
     if (config.expert_layout == .trellis_k4 and !(arch_config.facts(config) orelse arch_config.Facts{}).reads_own_source) try @import("pack_index.zig").validateTrellisCatalog(catalog, allocator, config);
-    const scope = try @import("arch/handle.zig").LoadScope.weights(config);
-    defer scope.end();
-    if (try arch_load.weights(io, allocator, catalog.dir_path, config, load_vision)) |weights| return weights;
+    const load_scope = try arch_cooler.WeightsScope.begin(config);
+    defer load_scope.end();
+    if (try archLoadWeights(io, allocator, catalog.dir_path, config, load_vision)) |weights| return weights;
     return loadWeightsGenericFromCatalog(io, allocator, catalog, config, load_vision);
 }
 
@@ -541,7 +573,7 @@ pub fn loadWeightsStreamingFromCatalog(io: std.Io, allocator: std.mem.Allocator,
     if (layout == .mxfp4_individual) {
         const cat_scope = catalog.enter();
         defer cat_scope.end();
-        return (try arch_load.individualExpertWeights(io, allocator, catalog.dir_path, vision)) orelse error.ExpertLayoutUnsupported;
+        return (try archIndividualExpertWeights(io, allocator, catalog.dir_path, vision)) orelse error.ExpertLayoutUnsupported;
     }
     return loadWeightsFromCatalogMode(allocator, catalog, vision, .{ .layout = layout, .keep_mtp = keep_mtp }, false);
 }
@@ -550,7 +582,7 @@ pub fn loadWeightsStreaming(io: std.Io, allocator: std.mem.Allocator, model_dir:
     if (CheckpointCatalog.currentFor(model_dir)) |cat| {
         return loadWeightsStreamingFromCatalog(io, allocator, cat, layout, vision, keep_mtp);
     }
-    if (layout == .mxfp4_individual) return (try arch_load.individualExpertWeights(io, allocator, model_dir, vision)) orelse error.ExpertLayoutUnsupported;
+    if (layout == .mxfp4_individual) return (try archIndividualExpertWeights(io, allocator, model_dir, vision)) orelse error.ExpertLayoutUnsupported;
     var cat = try CheckpointCatalog.openWithOptions(allocator, io, model_dir, .{ .tolerate_bad_index = true });
     defer cat.deinit();
     return loadWeightsStreamingFromCatalog(io, allocator, &cat, layout, vision, keep_mtp);
@@ -888,7 +920,7 @@ fn isTransientLoadedTensor(key_str: []const u8, ndim: usize, dtype: mlx.mlx_dtyp
         return true;
     if (!fused_streaming) return false;
     if (std.mem.endsWith(u8, key_str, ".mlp.experts.gate_up_proj")) return true;
-    if (arch_load.fusedStreamFoldsNorm(key_str)) return true;
+    if (archFusedStreamFoldsNorm(key_str)) return true;
     if (std.mem.endsWith(u8, key_str, "conv1d.weight") and ndim == 3) return true;
     return false;
 }
@@ -1309,29 +1341,7 @@ pub const WeightArena = struct {
 
     /// Computes exact total mapped bytes produced by planned slab packing of `sizes` (for byte bills).
     pub fn plannedMappedBytes(sizes: []const u64) u64 {
-        const page: u64 = @intCast(expert_io.pageSize());
-        const roundUp = struct {
-            fn f(n: u64, p: u64) u64 {
-                if (n > std.math.maxInt(u64) - (p - 1)) return std.math.maxInt(u64);
-                return expert_io.pageRoundUp(n);
-            }
-        }.f;
-        var total: u64 = 0;
-        var cur: u64 = 0;
-        for (sizes) |nbytes| {
-            if (nbytes == 0) continue;
-            const aligned = if (nbytes > std.math.maxInt(u64) - (suballoc_align - 1))
-                std.math.maxInt(u64)
-            else
-                std.mem.alignForward(u64, nbytes, suballoc_align);
-            if (cur > 0 and (cur > max_slab_bytes or aligned > max_slab_bytes - cur)) {
-                total +|= roundUp(cur, page);
-                cur = 0;
-            }
-            cur +|= aligned;
-        }
-        if (cur > 0) total +|= roundUp(cur, page);
-        return total;
+        return model_weights_types.plannedMappedBytesWithPage(sizes, @intCast(expert_io.pageSize()));
     }
 };
 
@@ -1590,7 +1600,7 @@ fn installLoadedTensor(allocator: std.mem.Allocator, weights: *Weights, key_str:
         try putLoadedWeight(allocator, weights, down_key, final_value);
         return;
     }
-    if (fused_transforms and arch_load.fusedStreamFoldsNorm(key_str)) {
+    if (fused_transforms and archFusedStreamFoldsNorm(key_str)) {
         const folded = try foldDeltaNorm(final_value, s);
         _ = mlx.mlx_array_free(final_value);
         final_value = folded;

@@ -52,7 +52,8 @@ const bills_refusal = @import("billing/refusal.zig");
 const streaming_budget_mod = @import("billing/budget.zig");
 const static_bill = @import("billing/static_bill.zig");
 const slot_admission = @import("slot_admission.zig");
-const scheduler_mod = @import("scheduler.zig");
+const scheduler_state = @import("scheduler/state.zig");
+const control_plane = @import("scheduler/control_plane.zig");
 const expectError = @import("test_expect.zig").expectError;
 
 const Trunk = trunk.Trunk;
@@ -61,9 +62,9 @@ const Tokenizer = tokenizer_mod.Tokenizer;
 const ChatConfig = chat_mod.ChatConfig;
 const ModelRegistry = model_registry_mod.ModelRegistry;
 const LoadedModel = model_registry_mod.LoadedModel;
-const LoadRequest = scheduler_mod.LoadRequest;
-const Scheduler = scheduler_mod.Scheduler;
-const UnloadRequest = scheduler_mod.UnloadRequest;
+const LoadRequest = scheduler_state.LoadRequest;
+const Scheduler = scheduler_state.Scheduler;
+const UnloadRequest = scheduler_state.UnloadRequest;
 const testing = std.testing;
 
 pub const LoadParams = @import("model_load/params.zig").LoadParams;
@@ -627,7 +628,7 @@ pub fn doLoadOnInferenceThread(sch: *Scheduler, params: anytype) !void {
 
     params.config.keeps_tower = load_vision and params.config.has_vision;
 
-    if (!scheduler_mod.skipMemPreflight()) {
+    if (!scheduler_state.skipMemPreflight()) {
         const weights_bytes = streaming_resident_bytes orelse streaming.modelDiskBytes(sch.io, params.model_dir);
         var reader = streaming.PreflightReader{ .io = sch.io, .config = params.config };
         var avail_bytes = reader.read();
@@ -782,7 +783,7 @@ pub fn doLoadOnInferenceThread(sch: *Scheduler, params: anytype) !void {
         const ssd_bill = arch_kv_offload.loadSpillBill(params.config, kv_bits, target_ctx, conc, free_bytes, !explicit_ctx);
         const auto_capped_to = if (ssd_bill.context_tokens < target_ctx) ssd_bill.context_tokens else 0;
         if (auto_capped_to != 0) params.config.kv_offload_ssd_ctx_cap = auto_capped_to;
-        if (!ssd_bill.fits and !scheduler_mod.skipMemPreflight()) {
+        if (!ssd_bill.fits and !scheduler_state.skipMemPreflight()) {
             var text_buf: [2048]u8 = undefined;
             const text = bills_refusal.kvOffloadDiskRefusalText(&text_buf, ssd_bill, offload_dir);
             log.err("{s}\n", .{text});
@@ -976,7 +977,7 @@ pub fn doLoadOnInferenceThread(sch: *Scheduler, params: anytype) !void {
     sch.registry.mutex.unlock(sch.io);
 
     sch.current_model = entry;
-    scheduler_mod.publishHotCacheResidency(sch);
+    control_plane.publishHotCacheResidency(sch.residencyTarget());
     load_clock.end();
     {
         var line_buf: [512]u8 = undefined;
@@ -1030,7 +1031,7 @@ fn applySyncedPrefillChunk(load_cfg: *ModelConfig, xfm_cfg: *ModelConfig, synced
 /// Takes a resident model out of memory, inside its job turn: its restore points not on SSD are written while the
 /// state they lean on is still there, then its arrays and its arch's process-wide state go.
 fn retire(entry: *LoadedModel, why: []const u8) void {
-    scheduler_mod.flushLiveState(entry, why);
+    control_plane.flushLiveState(entry, why, arch_sched.flushResident, static_bill.syncParked);
     if (std.mem.eql(u8, why, "unload") or std.mem.eql(u8, why, "evict")) {
         if (@import("adaptive_serving.zig").currentPtr().*) |rt| rt.parkExportsForUnload(entry);
     }
@@ -1042,7 +1043,7 @@ fn retire(entry: *LoadedModel, why: []const u8) void {
 fn dropViewsOf(sch: *Scheduler, entry: *LoadedModel) void {
     if (sch.current_model != entry) return;
     sch.current_model = null;
-    scheduler_mod.publishHotCacheResidency(sch);
+    control_plane.publishHotCacheResidency(sch.residencyTarget());
 }
 
 fn flushEviction(evicted_cooler: bool) void {
@@ -1140,7 +1141,7 @@ pub fn runUnloadRequest(sch: *Scheduler, req: *UnloadRequest) void {
     sch.registry.finalizeEvictionLocked(entry);
     const left = sch.registry.countLoadedLocked();
     sch.registry.mutex.unlock(sch.io);
-    scheduler_mod.publishDiskStats(sch);
+    control_plane.publishDiskStats(sch.io, sch.registry, sch.services.storage, &sch.tiers_declined);
 
     if (left > 0) weights_mod.retryWiredPin();
     if (!(was_cooler and left == 0)) weights_mod.logWiredPolicy();

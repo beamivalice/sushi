@@ -20,7 +20,8 @@ const trunk_mod = @import("trunk.zig");
 const model_mod = @import("model.zig");
 const kv_disk_cache = @import("kv_disk_cache.zig");
 const log = @import("log.zig");
-const prefix_arch = @import("arch/prefix.zig");
+const prefix_arch = @import("arch/prefix_aux.zig");
+const arch_handles = @import("arch/handles.zig");
 const prefix_policy = @import("prefix_policy.zig");
 const cache_stats = @import("cache_stats.zig");
 const prefix_cache_types = @import("prefix_cache_types.zig");
@@ -185,6 +186,13 @@ pub const HotCacheGauge = struct {
 pub const unlimited_entries = prefix_cache_types.unlimited_entries;
 
 pub const HotPrefixCache = struct {
+    pub inline fn toOpaque(self: *HotPrefixCache) *prefix_cache_types.HotPrefixCacheOpaque {
+        return @ptrCast(self);
+    }
+    pub inline fn fromOpaque(p: *prefix_cache_types.HotPrefixCacheOpaque) *HotPrefixCache {
+        return @ptrCast(@alignCast(p));
+    }
+
     entries: std.ArrayList(Entry),
     /// Conversations kept, oldest evicted past it; `unlimited_entries` keeps all. A served cache holds its model's
     /// `max_concurrent`, on top of `max_kv_bytes` and admission's reclaim.
@@ -243,7 +251,7 @@ pub const HotPrefixCache = struct {
     /// The last lookup rolled the model's live state back instead of restoring a stored point.
     last_restored_live: bool = false,
     /// What each arch keeps beside the entries (the points of a live state it can be rolled back to).
-    arch: prefix_arch.CacheState = .{},
+    arch: arch_handles.PrefixCacheState = .{},
     /// The arch keeps a QSA indexer history beside its SSM state.
     /// A restore that leaves the live entries without it cannot prefill —
     /// `qsaMaskFromQk` errors on every turn on that prefix — so it is a MISS.
@@ -323,7 +331,7 @@ pub const HotPrefixCache = struct {
         self.deferred_evicts.deinit(self.allocator);
         if (self.pending_disk) |*p| p.deinit(self.allocator);
         self.pending_disk = null;
-        prefix_arch.deinitCacheState(&self.arch, self.allocator);
+        self.arch.deinit(self.allocator);
         if (self.disk) |*d| d.deinit();
         self.disk = null;
     }

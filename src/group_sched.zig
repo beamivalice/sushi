@@ -381,7 +381,7 @@ pub fn sampleJoinedRowsWithCap(
     out: []i32,
 ) !bool {
     const batch_cap = sample_arena.joinedSampleCap(joined, logits_rows, sample.rows_max, sample_cap);
-    return arch_cooler.sampleJoinedRows(xfm, sample, batch_cap, gens, rows, params, out);
+    return @import("arch/sample_rows.zig").sampleJoinedRows(xfm, sample, batch_cap, gens, rows, params, out);
 }
 
 /// Per-slot maximum draft token count for grouped drafting under block length, verify ceiling,

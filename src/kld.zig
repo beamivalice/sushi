@@ -1768,12 +1768,12 @@ test "kld: --qwen-gdn 16 stores the GDN state in bf16, 32 is the default width" 
 }
 
 test "kld: --ssd-prefetch is an integer 0..100" {
-    try testing.expectEqual(@as(?model_mod.SsdPrefetchMode, null), (try parseArgs(&.{ "compare", "--model", "/m", "--fixture", "/f" })).ssd_prefetch);
+    try testing.expectEqual(@as(?@import("model_settings.zig").SsdPrefetchMode, null), (try parseArgs(&.{ "compare", "--model", "/m", "--fixture", "/f" })).ssd_prefetch);
     for ([_][]const u8{ "0", "65", "100" }) |ok| {
         const o = try parseArgs(&.{ "compare", "--model", "/m", "--fixture", "/f", "--ssd-prefetch", ok });
-        try testing.expectEqual(@as(?model_mod.SsdPrefetchMode, .{ .pct = try std.fmt.parseInt(u8, ok, 10) }), o.ssd_prefetch);
+        try testing.expectEqual(@as(?@import("model_settings.zig").SsdPrefetchMode, .{ .pct = try std.fmt.parseInt(u8, ok, 10) }), o.ssd_prefetch);
     }
-    try testing.expectEqual(@as(?model_mod.SsdPrefetchMode, .auto), (try parseArgs(&.{ "compare", "--model", "/m", "--fixture", "/f", "--ssd-prefetch", "auto" })).ssd_prefetch);
+    try testing.expectEqual(@as(?@import("model_settings.zig").SsdPrefetchMode, .auto), (try parseArgs(&.{ "compare", "--model", "/m", "--fixture", "/f", "--ssd-prefetch", "auto" })).ssd_prefetch);
     for ([_][]const u8{ "101", "-1", "abc", "auto65", "" }) |bad|
         try expectError(error.BadFlagValue, parseArgs(&.{ "compare", "--model", "/m", "--fixture", "/f", "--ssd-prefetch", bad }));
 }

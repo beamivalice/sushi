@@ -134,7 +134,7 @@ test "ArchVTable.state.init_request cleans up allocated request on SlotRequest.c
     if (comptime !@hasField(arch_meta.Tag, "step5")) return;
     const vt = arch_vtable.getOpt(.step5) orelse return;
     const init_req = vt.state.init_request orelse return;
-    const fixture_json = vt.chat.fixture_config orelse return;
+    const fixture_json = (@import("arch/chat_vtable.zig").getOpt(.step5) orelse return).fixture_config orelse return;
 
     var cfg = try model_parse.parseConfigFromJson(std.testing.allocator, fixture_json);
     defer cfg.deinit(std.testing.allocator);

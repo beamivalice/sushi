@@ -2,101 +2,16 @@ const std = @import("std");
 const shared_cell = @import("shared_cell.zig");
 const test_note = @import("test_note.zig");
 const settings_resolve = @import("settings_resolve.zig");
+const prefill_chunk_policy = @import("prefill_chunk_policy.zig");
 const trunk = @import("trunk.zig");
 const attn_kernels = @import("attn_kernels.zig");
 const model_mod = @import("model.zig");
 const SSMCheckpoint = trunk.SSMCheckpoint;
 const testing = std.testing;
 
-/// One layer's materialized-score budget for unfused-SDPA prefill (see
-/// boundedPrefillChunk). 4 GiB keeps the full 8K chunk for every context up
-/// to ~16K on 16-head models (further on fewer heads) and degrades gradually
-/// to the 512 floor as heads × context grows toward 262K.
-pub const PREFILL_SCORES_BUDGET_BYTES: u64 = 4 << 30;
-
-/// Lower bound for the auto-capped prefill chunk; also its rounding grain
-/// (repeating chunk sizes let the MLX allocator cache reuse score buffers).
-pub const PREFILL_CHUNK_FLOOR: usize = 512;
-
-/// MLX's fused SDPA kernels cover head_dim <= 128. A head_dim=256 trunk
-/// falls back to the
-/// composed path that MATERIALIZES a [heads, chunk, total_kv] bf16 score
-/// tensor per layer — at an 8K chunk × 255K ctx × 16 heads that is ~67 GB
-/// and an uncatchable Metal command-buffer OOM. Cap the chunk so ONE layer's
-/// score tensor stays within PREFILL_SCORES_BUDGET_BYTES at this prompt's
-/// FINAL KV length (the last chunk attends to everything). Fused head dims
-/// and short contexts return `base_chunk` untouched, so typical traffic
-/// keeps full prefill throughput; the cap only bites when heads × total_ctx
-/// actually outgrows the budget. Never raises a caller-lowered base.
-///
-/// DELIBERATELY ignores the sushi_attn_p256 fused kernel (unlike
-/// prefillEvalCadence / prefillMemoryNeeded, which drop their score term via
-/// transformer.prefillHeadDimFused): the fused kernel removes the SCORE
-/// transient, but a big chunk still scales the OTHER per-chunk transients
-/// (MoE gather buffers, per-chunk KV concat): +3% speed is not worth
-/// +22 GB peak (a 64 GB Mac dies), so the cap stays keyed on raw head_dim.
-///
-/// `sliding_band_arch` (config.has_sliding_window) picks the policy family:
-/// archs WITHOUT sliding-band layers (GDN + full attention)
-/// additionally cap the auto chunk at 2048 — composed-causal prefill
-/// measured strictly faster and ~9 GB lighter there (see the inline
-/// comment). Sliding-band archs keep the formula-only policy for their fused band layers.
-/// `score_head_dim` is the width the SCORE tensor is contracted at
-/// (`ModelConfig.prefillScoreHeadDim`) — not necessarily `head_dim`. An MLA arch
-/// scores at 192 while storing 128-wide values, and reading `head_dim` there
-/// silently exempted the one arch in the tree whose composed path materializes
-/// the biggest score tensors. The two hd-256 policy branches below stay keyed
-/// on 256 exactly: both were measured on hd-256 checkpoints and neither
-/// generalizes (the fused kernel is hd-256-only; the 2048 composed cap was
-/// tuned against a 27B's own prefill ladder).
-pub fn boundedPrefillChunk(base_chunk: usize, score_head_dim: u32, n_heads: u32, total_ctx: usize, sliding_band_arch: bool, is_moe: bool, long_ctx_gated: bool) usize {
-    const head_dim = score_head_dim;
-    if (head_dim <= 128 or n_heads == 0 or total_ctx == 0) return base_chunk;
-    // qk 192 (asymmetric QK/V global layers, MLA): `sushi_attn_pd` builds no score
-    // tensor, so the budget formula below — which would pin the floor 512 at
-    // any context past ~256k — measures nothing. What still scales with the
-    // chunk is the MoE gather and the ringed-SWA staging, and those are what
-    // `server.resolvePrefillChunk` prices against this machine; the 4096 cap
-    // is the measured MoE lesson carried over as a ceiling only
-    // (`effectivePrefillChunk` holds the 2048 width a load takes with no bound named).
-    if (head_dim == 192 and trunk.prefillHeadDimFused(head_dim)) {
-        return @min(base_chunk, @as(usize, 4096));
-    }
-    // Non-sliding hd-256 archs under FUSED causal (the default since the
-    // budgeted-dispatch flip): no score tensor exists, so the scores-budget
-    // formula below is moot — and its old shrink (1024 at 64K on 24 heads)
-    // starved the dequant+GEMM qmm route, which needs M >= 2048 to engage
-    // (the 64K rung was the ladder's weakest for exactly this reason).
-    // MoE keeps the 4096 cap: expert-gather transients scale with the chunk
-    // (+3% speed for +22 GB peak is a bad trade).
-    // DENSE hybrids have no gather transients and a full-size chunk halves
-    // the per-chunk dequant sweeps: chunk 8192 measured +1.4% over 4096 at
-    // the 8K rung, flat at 32K.
-    // Never raises a caller-lowered base.
-    if (head_dim == 256 and !sliding_band_arch and trunk.fused256CausalMode() == .all) {
-        // A long-context-gated MoE prices wide rungs per request in `chooseRequestPrefillChunk`
-        // (+8% prefill for +3 GB peak at 8192; up to `max_chunk_rung` when explicitly requested);
-        // every other MoE keeps the measured 4096 cap.
-        return @min(base_chunk, if (is_moe and !long_ctx_gated) @as(usize, 4096) else @as(usize, settings_resolve.max_chunk_rung));
-    }
-    // Composed-causal fallback (the parity oracle, `fused256_override = false`): SMALL chunks
-    // measured strictly faster AND lighter on the 27B (2026-07-12 ladder,
-    // M4 Max): 8K 225 -> 235.8 tok/s and peak 28.9 -> 19.8 GB at chunk
-    // 2048; 32K 205.4 -> 209.3. Chunk boundaries ARE block-level causal
-    // skipping for composed attention. Sliding-band archs keep big
-    // chunks — their local layers run the fused band kernel, which
-    // block-skips in-kernel and wants the fewest KV re-walks (26B@99K:
-    // 712 tok/s at the formula chunk).
-    const causal_cap: usize = if (sliding_band_arch or head_dim != 256) base_chunk else @min(base_chunk, 2048);
-    const per_row: u64 = @as(u64, n_heads) * @as(u64, total_ctx) * 2;
-    const max_chunk: u64 = PREFILL_SCORES_BUDGET_BYTES / per_row;
-    if (max_chunk >= causal_cap) return causal_cap;
-    const floored = @max(
-        @as(u64, PREFILL_CHUNK_FLOOR),
-        max_chunk - (max_chunk % PREFILL_CHUNK_FLOOR),
-    );
-    return @intCast(@min(floored, @as(u64, causal_cap)));
-}
+pub const PREFILL_SCORES_BUDGET_BYTES = prefill_chunk_policy.PREFILL_SCORES_BUDGET_BYTES;
+pub const PREFILL_CHUNK_FLOOR = prefill_chunk_policy.PREFILL_CHUNK_FLOOR;
+pub const boundedPrefillChunk = prefill_chunk_policy.boundedPrefillChunk;
 
 /// The prefill chunk `initWithOptions` will actually use for a request: the model's max, capped by boundedPrefillChunk.
 /// Exported so server.zig's admission guard (checkAttentionMemory) models the SAME chunk the prefill will run with —

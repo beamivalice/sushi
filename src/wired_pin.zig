@@ -11,6 +11,7 @@ const can_mlock = builtin.os.tag == .macos;
 
 extern "c" fn mlock(addr: *const anyopaque, len: usize) c_int;
 extern "c" fn munlock(addr: *const anyopaque, len: usize) c_int;
+extern "c" fn sysctlbyname(name: [*:0]const u8, oldp: ?*anyopaque, oldlenp: *usize, newp: ?*const anyopaque, newlen: usize) c_int;
 
 pub const Mode = enum(u8) {
     auto = 0,
@@ -48,8 +49,33 @@ const PinGlobals = struct {
     pinned_bytes_atomic: std.atomic.Value(u64) = .init(0),
     unpinned_bytes_atomic: std.atomic.Value(u64) = .init(0),
     last_errno_atomic: std.atomic.Value(i32) = .init(0),
+    wired_limit_mb_override: ?u64 = null,
 };
 pub const state_cell = shared_cell.SharedOwned(.shared_cells, PinGlobals, "wired_pin_state", .{});
+
+pub inline fn wiredLimitMbOverride() *?u64 {
+    return &state_cell.get().wired_limit_mb_override;
+}
+
+/// The three limits `wireLimitsCommand` sets, as the sysctls read now (0 = unreadable, or the GPU limit undeclared).
+pub const WireLimits = struct { iogpu_mb: u64 = 0, global_user_bytes: u64 = 0, user_bytes: u64 = 0 };
+
+pub fn readSysctlU64(name: [*:0]const u8) u64 {
+    var v: u64 = 0;
+    var len: usize = @sizeOf(u64);
+    return if (sysctlbyname(name, @ptrCast(&v), &len, null, 0) == 0 and len == @sizeOf(u64)) v else 0;
+}
+
+/// Read fresh on every call, unlike `wiredLimitBytes`: the model page shows a limit raised since sushi started.
+pub fn wireLimitsNow() WireLimits {
+    var mb: u32 = 0;
+    var len: usize = @sizeOf(u32);
+    return .{
+        .iogpu_mb = if (sysctlbyname("iogpu.wired_limit_mb", @ptrCast(&mb), &len, null, 0) == 0) mb else 0,
+        .global_user_bytes = readSysctlU64("vm.global_user_wire_limit"),
+        .user_bytes = readSysctlU64("vm.user_wire_limit"),
+    };
+}
 
 /// TEST-ONLY hooks to simulate `mlock`/`munlock` outcomes (e.g. `EAGAIN` / `ENOMEM`) deterministically.
 pub const LockFn = *const fn (ptr: [*]const u8, len: usize) i32;

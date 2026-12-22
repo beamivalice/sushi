@@ -42,6 +42,7 @@ pub const board_max_turns_min = settings_schema.board_max_turns_min;
 pub const board_max_turns_max = settings_schema.board_max_turns_max;
 pub const board_access_choices = settings_schema.board_access_choices;
 pub const default_board_access = settings_schema.default_board_access;
+pub const SsdPrefetchMode = union(enum) { pct: u8, auto };
 
 /// Cross-model `--expert-cache-bias` preset names; each arch maps them to native router score units.
 pub const CacheBiasPreset = enum {

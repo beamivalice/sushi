@@ -2,21 +2,22 @@
 
 const std = @import("std");
 const msl = @import("kernels/msl/trunk.zig");
-const mtp_mod = @import("mtp.zig");
+const mtp_mod = @import("mtp_types.zig");
 const mlx = @import("tensor.zig");
 const mrope = @import("mrope.zig");
 const attn_kernels = @import("attn_kernels.zig");
 const verify_qmm = @import("verify_qmm.zig");
-const moe_router = @import("moe_router.zig");
+const trunk_types = @import("trunk_types.zig");
 const forward_diag = @import("forward_diag.zig");
 const QsaCfgCache = attn_kernels.QsaCfgCache;
-const ShapeKey = moe_router.ShapeKey;
+const ShapeKey = trunk_types.ShapeKey;
 const cachedScalarInt = verify_qmm.cachedScalarInt;
 const model_mod = @import("model.zig");
-const trunk = @import("trunk.zig");
 const log = @import("log.zig");
 const io_util_mod = @import("io_util.zig");
 const ModelConfig = model_mod.ModelConfig;
+
+pub var swiglu_fused_override: ?bool = null;
 
 // ── GatedDeltaNet fused Metal kernel ──
 // Ported from mlx-lm/models/gated_delta.py: `_make_gated_delta_kernel(has_mask=False, vectorized=False)`.
@@ -272,7 +273,7 @@ var swiglu_kernel: ?mlx.mlx_fast_metal_kernel = null;
 var swiglu_engaged: bool = false;
 
 fn swigluFusedEnabled() bool {
-    return trunk.swiglu_fused_override orelse true;
+    return swiglu_fused_override orelse true;
 }
 
 fn getSwigluKernel() !mlx.mlx_fast_metal_kernel {
@@ -381,21 +382,4 @@ pub fn dispatchProbeCount() usize {
     return n;
 }
 
-pub fn decodeProfReport() void {
-    const n = forward_diag.shared().decode_prof.calls;
-    if (n == 0) return;
-    const per = struct {
-        fn ms(ns: u64, calls: u64) f64 {
-            return @as(f64, @floatFromInt(ns)) / @as(f64, @floatFromInt(calls)) / 1.0e6;
-        }
-    };
-    const e = per.ms(forward_diag.shared().decode_prof.embed_ns, n);
-    const a = per.ms(forward_diag.shared().decode_prof.attn_ns, n);
-    const m = per.ms(forward_diag.shared().decode_prof.mlp_ns, n);
-    const l = per.ms(forward_diag.shared().decode_prof.lmhead_ns, n);
-    const mr = per.ms(forward_diag.shared().decode_prof.moe_router_ns, n);
-    const mx_ = per.ms(forward_diag.shared().decode_prof.moe_experts_ns, n);
-    const ms_ = per.ms(forward_diag.shared().decode_prof.moe_shared_ns, n);
-    log.info("[decode-prof] n={d} serial/tok={d:.2}ms  embed={d:.2} attn={d:.2} mlp={d:.2} lmhead={d:.2} ms | moe: router={d:.2} experts={d:.2} shared={d:.2} ms\n", .{ n, e + a + m + l, e, a, m, l, mr, mx_, ms_ });
-    forward_diag.shared().decode_prof = .{};
-}
+pub const decodeProfReport = forward_diag.decodeProfReport;

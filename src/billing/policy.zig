@@ -27,7 +27,7 @@ const ledger_mod = @import("ledger.zig");
 
 /// Typed compile-time billing hook table for `config`'s architecture (`arch/traits.zig`).
 pub fn billingOf(config: *const model_mod.ModelConfig) arch_traits.BillingTraits {
-    return arch_traits.billingFor(config);
+    return arch_config.billingFor(config);
 }
 
 /// Per-token KV bit width for `config`'s MTP head, falling back to `defaultKvBits(config)`.
@@ -907,49 +907,7 @@ pub fn priceAblation(active: bool) bool {
 /// billing them again refused a 786k warm turn whose own entry was resident. KV only: the
 /// QSA history is privatised on restore. Credited only while the prefix fits the destination
 /// capacity (a grow allocates a fresh buffer beside the protected entry).
-pub const WarmPrefix = struct {
-    ablated: bool = false,
-    /// Prompt rows the hot cache restored. 0 = cold.
-    matched_tokens: u64 = 0,
-    /// Tokens of capacity the restored buffers hold (`KVCache.residentCapacityTokens`). The
-    /// connection thread passes 0 and defers the warm decision to the inference thread.
-    capacity_tokens: u64 = 0,
-    /// Did the restore check out its entry (`prefix_cache.upFrontTakeEligible`, or `checkoutRestored`)? A shared restore
-    /// is copied whole by the first append, so crediting it is an under-bill.
-    will_donate: bool = false,
-    mtp_on: bool = false,
-    /// Recurrent checkpoints a request keeps for the prefix cache. Only the inference thread's
-    /// admission pass bills them, and it keeps fewer rather than refuse.
-    checkpoints: u32 = 0,
-    /// The prefill moves each checkpoint to SSD as it is produced and frees the RAM copy.
-    released: bool = false,
-    /// The request takes a thought point mid-decode: one more checkpoint state, held to its commit.
-    thought: bool = false,
-
-    /// Rows of KV this request will not allocate: the capacity of the buffers it takes over, which it writes in place
-    /// past the rows it shares (a partial take's too: the record drops the rows past its keep, the slot keeps the
-    /// buffers), up to its reservation. The cache bills those buffers until the slot ends. The grow's own cost is
-    /// `reserved - credited` plus `PrefillRequestTerms.grow_coexist_bytes`. `will_donate` gates the whole credit.
-    pub fn creditedRows(self: WarmPrefix, reserved: u64) u64 {
-        if (!self.will_donate) return 0;
-        if (self.matched_tokens == 0) return 0;
-        return @min(self.capacity_tokens, reserved);
-    }
-
-    /// Does this append grow the buffers at all? The per-layer grow fires on `offset + new_len
-    /// > capacity`; a reservation above the prompt allocates nothing by itself.
-    pub fn grows(self: WarmPrefix, seq: u64) bool {
-        if (!self.will_donate or self.matched_tokens == 0) return false;
-        return seq > self.capacity_tokens;
-    }
-
-    /// Does the reservation outgrow restored buffers that hold the whole prompt? Then no append
-    /// in the prefill grows them; `KVCache.growToReservation` does, before the first chunk.
-    pub fn decodeOutgrows(self: WarmPrefix, seq: u64, reserved: u64) bool {
-        if (self.matched_tokens == 0) return false;
-        return seq <= self.capacity_tokens and reserved > self.capacity_tokens;
-    }
-};
+pub const WarmPrefix = ledger_mod.WarmPrefix;
 
 /// Whether a request's bill holds the MTP head's cache: it runs MTP, or MTP is forced.
 pub fn headBilled(config: *const model_mod.ModelConfig, warm: WarmPrefix) bool {

@@ -542,7 +542,7 @@ pub const LoadedModel = struct {
             self.chat_config = null;
         }
         if (self.config) |c| {
-            @import("billing/static_bill.zig").close(c);
+            @import("billing/ledger.zig").close(c);
             c.deinit(self.allocator);
             self.allocator.destroy(c);
             self.config = null;
@@ -610,7 +610,7 @@ pub const LoadedModel = struct {
             c.interleave_prefill_chunk = 0;
             c.tail_alias_wide_arena = true;
             @atomicStore(u64, &c.off_ledger_resident_bytes, 0, .release);
-            @import("billing/static_bill.zig").close(c);
+            @import("billing/ledger.zig").close(c);
         }
     }
 };

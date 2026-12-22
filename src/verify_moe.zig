@@ -1,20 +1,17 @@
 const mlx_util = @import("tensor_util.zig");
 const msl = @import("kernels/msl/verify_moe.zig");
-const trunk = @import("trunk.zig");
 const moe_gqmv = @import("moe_gqmv.zig");
 const std = @import("std");
 const shared_cell = @import("shared_cell.zig");
-const mtp_mod = @import("mtp.zig");
 const mlx = @import("tensor.zig");
 const kv_quant = @import("kv_quant.zig");
-const test_support = @import("test_support.zig");
+const test_support = @import("tensor_helpers_test.zig");
 const attn256RandBf16 = test_support.attn256RandBf16;
 const qkvExpectBitsEqual = test_support.qkvExpectBitsEqual;
 const qkvIdentityArray = test_support.qkvIdentityArray;
 const qsaArraysAllEqual = test_support.qsaArraysAllEqual;
 const testRandWeightBf16 = test_support.testRandWeightBf16;
 const model_mod = @import("model.zig");
-const model_weights = @import("model_weights.zig");
 const log = @import("log.zig");
 const QuantMode = model_mod.QuantMode;
 const testing = std.testing;
@@ -32,10 +29,13 @@ const mixedNaxShapeEnabled = verify_qmm.mixedNaxShapeEnabled;
 const mixedPlainEnabled = verify_qmm.mixedPlainEnabled;
 const verifyQmm = verify_qmm.verifyQmm;
 const verifyQmmEnabled = verify_qmm.verifyQmmEnabled;
-const gatherExpertMm = trunk.gatherExpertMm;
+const gatherExpertMm = verify_qmm.gatherExpertMm;
 const lastDim = mlx_util.lastDim;
-const msvQmvRows = trunk.msvQmvRows;
+const msvQmvRows = moe_gqmv.msvQmvRows;
 const transposeBf16Weight = mlx_util.transposeBf16Weight;
+
+pub var mtp_coarse_pair_dispatches: u64 = 0;
+pub var mtp_verify_kernel_calls: [3]u64 = @splat(0);
 
 const bf16Trunc = test_support.bf16Trunc;
 const evalToF32 = test_support.evalToF32;
@@ -232,7 +232,7 @@ pub fn mtpCoarsePairs(s: mlx.mlx_stream, x: mlx.mlx_array, w: mlx.mlx_array, sc:
     var result = mlx.mlx_array_new();
     errdefer _ = mlx.mlx_array_free(result);
     try mlx.check(mlx.mlx_vector_array_get(&result, ov, 0));
-    trunk.mtp_coarse_pair_dispatches +%= 1;
+    mtp_coarse_pair_dispatches +%= 1;
     const Once = struct {
         var logged = false;
     };
@@ -361,7 +361,7 @@ pub fn verifyJoinedProjection(s: mlx.mlx_stream, x: mlx.mlx_array, w: mlx.mlx_ar
     }
     if (total != xs[1] or total > 64) return null;
     const value = (try @import("mtp_qmv.zig").matmul(s, x, w, sc, bi)) orelse return error.Affine8SerialProjectionUnsupported;
-    trunk.mtp_verify_kernel_calls[0] +%= 1;
+    mtp_verify_kernel_calls[0] +%= 1;
     return value;
 }
 
@@ -1325,41 +1325,6 @@ test "verify indexed expert inputs preserve projections without activation copie
     }
 }
 
-test "MTP coarse pairs preserve row-kernel logits (MTP_LMHEAD_TEST_FILE)" {
-    const path = std.c.getenv("MTP_LMHEAD_TEST_FILE") orelse return error.SkipZigTest;
-    if (mlx.noGpuBackend() or !verifySharedHardware()) return error.SkipZigTest;
-    const s = mlx.gpuStream();
-    var weights = try model_weights.loadWeightsSingleFile(testing.allocator, std.mem.span(path));
-    defer weights.deinit();
-    const w = weights.get("language_model.lm_head.weight") orelse return error.MissingLmHead;
-    const sc = weights.get("language_model.lm_head.scales") orelse return error.MissingLmHead;
-    const bi = weights.get("language_model.lm_head.biases") orelse return error.MissingLmHead;
-    var coarse = try mtp_mod.requantizeRows(s, w, sc, bi, 64, 8, "affine", 64, 3, 32768);
-    defer coarse.deinit();
-    var prng = std.Random.DefaultPrng.init(0xC0A45E);
-    for ([_]c_int{ 2, 3, 4, 8 }) |rows| {
-        const x = try attn256RandBf16(prng.random(), &.{ rows, 1, 2560 }, s);
-        defer _ = mlx.mlx_array_free(x);
-        const reference = (try msvQmvRows(s, x, coarse.w, coarse.s, coarse.b, 3, 64)) orelse return error.HeadRowsDeclined;
-        defer _ = mlx.mlx_array_free(reference);
-        const actual = (try mtpCoarsePairs(s, x, coarse.w, coarse.s, coarse.b, 3, 64)) orelse return error.CoarsePairsDeclined;
-        defer _ = mlx.mlx_array_free(actual);
-        try testing.expect(try qsaArraysAllEqual(reference, actual, s));
-        if (rows == 4) {
-            try testing.expect((try mtpCoarsePairs(s, x, coarse.w, coarse.s, .{}, 3, 64)) == null);
-            try testing.expect((try mtpCoarsePairs(s, x, coarse.w, coarse.s, coarse.b, 2, 64)) == null);
-            var wide = mlx.mlx_array_new();
-            defer _ = mlx.mlx_array_free(wide);
-            try mlx.check(mlx.mlx_reshape(&wide, x, &.{ 2, 2, 2560 }, 3, s));
-            try testing.expect((try mtpCoarsePairs(s, wide, coarse.w, coarse.s, coarse.b, 3, 64)) == null);
-            var x32 = mlx.mlx_array_new();
-            defer _ = mlx.mlx_array_free(x32);
-            try mlx.check(mlx.mlx_astype(&x32, x, .float32, s));
-            try testing.expect((try mtpCoarsePairs(s, x32, coarse.w, coarse.s, coarse.b, 3, 64)) == null);
-        }
-    }
-}
-
 test "mtpCoarsePairs 2/4-row tiles, partial tails, and unaligned views match stock M=1 qmv bit-for-bit on MLX and Cooler" {
     try mlx.requireGpu();
     if (!verifySharedHardware()) return error.SkipZigTest;
@@ -1418,7 +1383,7 @@ test "mtpCoarsePairs 2/4-row tiles, partial tails, and unaligned views match sto
     // Non-zero unaligned view offsets (1, 2, 3 bf16 elements = 2, 4, 6 bytes) anchored to stock M=1 qmv on MLX and Cooler.
     const was_eng = mlx.engine.enabled;
     mlx.engine.enabled = true;
-    defer @import("test_support.zig").restoreEngine(was_eng);
+    defer @import("tensor_helpers_test.zig").restoreEngine(was_eng);
     const es = mlx.engine.stream();
     const ew = blk: {
         const host = mlx.engine.enter(es);
@@ -1623,10 +1588,10 @@ test "Cooler affine8 and dense projections are row-identical at 33, 48 and 64 ro
             const total: usize = c.slots * @as(usize, @intCast(c.width));
             const gx = try mlx.newData(gxh.ptr, &.{ 1, @intCast(total), gk }, .bfloat16);
             defer _ = mlx.mlx_array_free(gx);
-            const calls_before = trunk.mtp_verify_kernel_calls[0];
+            const calls_before = mtp_verify_kernel_calls[0];
             const joined = (try verifyJoinedProjection(s, gx, gw, gsc, gbi, wts[0..c.slots], .gdn)) orelse return error.VerifyJoinedDeclined;
             defer _ = mlx.mlx_array_free(joined);
-            try testing.expect(trunk.mtp_verify_kernel_calls[0] > calls_before);
+            try testing.expect(mtp_verify_kernel_calls[0] > calls_before);
             const gx4 = try mlx.newData(gxh.ptr, &.{ 1, 1, @intCast(total), gk }, .bfloat16);
             defer _ = mlx.mlx_array_free(gx4);
             const serial_g4 = try serialRows(s, gx4, gw, gsc, gbi, 8, 64, total);
@@ -1773,100 +1738,4 @@ test "verify_moe: uncovered and narrow standalone prefillAffine falls back clean
         }
         try testing.expect(routed_err <= 1.5 * stock_err + 5e-3);
     }
-}
-
-test "verify_moe: moeSharedDown .qmatmul reuses INT8 NAX across shared gate/up/down at M=256" {
-    try mlx.requireGpu();
-    if (!verifyQmmNaxAvailable()) return error.SkipZigTest;
-    const s = mlx.gpuStream();
-    const Linear = @import("linear.zig").Linear;
-    const trunk_ops = @import("trunk_ops.zig");
-    var prng = std.Random.DefaultPrng.init(0x5A12);
-    const rnd = prng.random();
-
-    const M: c_int = @intCast(affine_int8_nax.MIN_M);
-    const hidden: c_int = 512;
-    const inter: c_int = 512;
-
-    const x = try test_support.attn256RandBf16Scaled(rnd, &.{ 1, M, hidden }, 1.0, s);
-    defer _ = mlx.mlx_array_free(x);
-
-    const g_dense = try test_support.attn256RandBf16Scaled(rnd, &.{ inter, hidden }, 1.0, s);
-    defer _ = mlx.mlx_array_free(g_dense);
-    const u_dense = try test_support.attn256RandBf16Scaled(rnd, &.{ inter, hidden }, 1.0, s);
-    defer _ = mlx.mlx_array_free(u_dense);
-    const d_dense = try test_support.attn256RandBf16Scaled(rnd, &.{ hidden, inter }, 1.0, s);
-    defer _ = mlx.mlx_array_free(d_dense);
-
-    var tg = mlx.mlx_vector_array_new();
-    defer _ = mlx.mlx_vector_array_free(tg);
-    var tu = mlx.mlx_vector_array_new();
-    defer _ = mlx.mlx_vector_array_free(tu);
-    var td = mlx.mlx_vector_array_new();
-    defer _ = mlx.mlx_vector_array_free(td);
-    try mlx.check(mlx.mlx_quantize(&tg, g_dense, mlx.mlx_optional_int.some(64), mlx.mlx_optional_int.some(4), "affine", .{}, s));
-    try mlx.check(mlx.mlx_quantize(&tu, u_dense, mlx.mlx_optional_int.some(64), mlx.mlx_optional_int.some(8), "affine", .{}, s));
-    try mlx.check(mlx.mlx_quantize(&td, d_dense, mlx.mlx_optional_int.some(64), mlx.mlx_optional_int.some(6), "affine", .{}, s));
-
-    var gw: [3]mlx.mlx_array = undefined;
-    var uw: [3]mlx.mlx_array = undefined;
-    var dw: [3]mlx.mlx_array = undefined;
-    for (0..3) |i| {
-        gw[i] = mlx.mlx_array_new();
-        uw[i] = mlx.mlx_array_new();
-        dw[i] = mlx.mlx_array_new();
-        try mlx.check(mlx.mlx_vector_array_get(&gw[i], tg, i));
-        try mlx.check(mlx.mlx_vector_array_get(&uw[i], tu, i));
-        try mlx.check(mlx.mlx_vector_array_get(&dw[i], td, i));
-    }
-    defer for (0..3) |i| {
-        _ = mlx.mlx_array_free(gw[i]);
-        _ = mlx.mlx_array_free(uw[i]);
-        _ = mlx.mlx_array_free(dw[i]);
-    };
-
-    var xfm: trunk.Trunk = undefined;
-    xfm.s = s;
-    xfm.config = .{
-        .quant_bits = 4,
-        .quant_group_size = 64,
-        .quant_mode = .affine,
-        .hidden_act = .silu,
-    };
-    xfm.scalars = .{};
-    xfm.cells = .{};
-    xfm.spec = .{};
-    xfm.spec_capture_ssm = false;
-
-    const mw = std.mem.zeroInit(trunk.MoeMlpWeights, .{
-        .shared_gate = try Linear.bind(&xfm.config, gw[0], gw[1], gw[2]),
-        .shared_up = try Linear.bind(&xfm.config, uw[0], uw[1], uw[2]),
-        .shared_down = try Linear.bind(&xfm.config, dw[0], dw[1], dw[2]),
-    });
-
-    const before_shared = affine_int8_nax.shared().engaged;
-    const before_shared_q = affine_int8_nax.shared().quant_calls;
-    const before_shared_sw = affine_int8_nax.shared().fused_swiglu_quant_calls;
-    const got = (try xfm.moeSharedDown(.qmatmul, x, &mw, &.{})).?;
-    defer _ = mlx.mlx_array_free(got);
-    try testing.expectEqual(before_shared + 3, affine_int8_nax.shared().engaged);
-    // Shared gate + up quantize x once; shared_down fuses SwiGLU -> int8 directly (1 standalone + 1 fused).
-    try testing.expectEqual(before_shared_q + 1, affine_int8_nax.shared().quant_calls);
-    try testing.expectEqual(before_shared_sw + 1, affine_int8_nax.shared().fused_swiglu_quant_calls);
-
-    const before_ref = affine_int8_nax.shared().engaged;
-    const before_ref_q = affine_int8_nax.shared().quant_calls;
-    const ref_gate = try xfm.qmatmul(x, &mw.shared_gate);
-    defer _ = mlx.mlx_array_free(ref_gate);
-    const ref_up = try xfm.qmatmul(x, &mw.shared_up);
-    defer _ = mlx.mlx_array_free(ref_up);
-    try testing.expect(!(try qsaArraysAllEqual(ref_gate, ref_up, s)));
-    const ref_act = try trunk_ops.computeGeglu(&xfm, ref_gate, ref_up);
-    defer _ = mlx.mlx_array_free(ref_act);
-    const want = try xfm.qmatmul(ref_act, &mw.shared_down);
-    defer _ = mlx.mlx_array_free(want);
-    try testing.expectEqual(before_ref + 3, affine_int8_nax.shared().engaged);
-    try testing.expectEqual(before_ref_q + 3, affine_int8_nax.shared().quant_calls);
-
-    try testing.expect(try qsaArraysAllEqual(got, want, s));
 }

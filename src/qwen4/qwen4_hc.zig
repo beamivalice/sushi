@@ -575,7 +575,7 @@ pub fn hcReadVerifyRows(self: *Trunk, rows: anytype, w: *const HcWeights) !?[]Hc
             row.pending = null;
         }
     }
-    trunk.mtp_verify_kernel_calls[1] +%= 1;
+    @import("../verify_moe.zig").mtp_verify_kernel_calls[1] +%= 1;
     const Once = struct {
         var logged = false;
     };

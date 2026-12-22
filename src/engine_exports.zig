@@ -259,11 +259,11 @@ pub const fns = struct {
         return static_bill.propsJsonImpl(allocator, config);
     }
 
-    pub fn adaptive_initServices(rt: *adaptive_serving.Runtime, sch: *Scheduler) void {
-        return rt.initServicesImpl(sch);
+    pub fn adaptive_initServices(rt: *adaptive_serving.RuntimeOpaque, sch: *Scheduler) void {
+        return adaptive_serving.Runtime.fromOpaque(rt).initServicesImpl(sch);
     }
-    pub fn adaptive_service(rt: *adaptive_serving.Runtime) cache_transfer.Service {
-        return adaptive_serving.serviceImpl(rt);
+    pub fn adaptive_service(rt: *adaptive_serving.RuntimeOpaque) cache_transfer.Service {
+        return adaptive_serving.serviceImpl(adaptive_serving.Runtime.fromOpaque(rt));
     }
 };
 

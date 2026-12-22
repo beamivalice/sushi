@@ -12,10 +12,9 @@ const mlx = @import("../tensor.zig");
 const model_mod = @import("../model.zig");
 const model_registry_mod = @import("../model_registry.zig");
 const prefix_cache_mod = @import("../prefix_cache.zig");
-const prefix_cache_ops = @import("../prefix_cache_ops.zig");
+const prefix_cache_ops = @import("../prefix_cache_ops_types.zig");
 const runtime_state = @import("../runtime_state.zig");
 const sched_policy = @import("../sched_policy.zig");
-const slot_admission = @import("../slot_admission.zig");
 const streaming_budget = @import("../billing/budget.zig");
 const tokenizer_mod = @import("../text/tokenizer.zig");
 const trunk = @import("../trunk.zig");
@@ -292,7 +291,7 @@ pub const Scheduler = struct {
     orphan_vision: [vision_queue.orphan_vision_cap]mlx.mlx_array,
     orphan_vision_n: usize,
     prefilling: std.ArrayList(*Slot),
-    live_hold: slot_admission.LiveHold = .{},
+    live_hold: services_mod.LiveHold = .{},
     tick_joined_rows: u32 = 0,
     tick_step_weight_bytes: u64 = 0,
     metrics: ?*metrics_mod.Metrics,

@@ -1193,7 +1193,7 @@ const WidthProbe = struct {
     }
 };
 /// A cache of 1.5 MB is under the tiny pack's experts, so the load streams; 64 MB holds them all.
-fn prefetchAt(dir: []const u8, budget_gb: u64, mode: ?model_mod.SsdPrefetchMode, cache_bytes: u64) !bool {
+fn prefetchAt(dir: []const u8, budget_gb: u64, mode: ?@import("../model_settings.zig").SsdPrefetchMode, cache_bytes: u64) !bool {
     try mlx.requireGpu();
     const a = testing.allocator;
     const io = std.Io.Threaded.global_single_threaded.io();

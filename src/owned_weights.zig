@@ -565,7 +565,7 @@ test "owned weights: a stack whose wrap fails gives its region back once on the 
         _ = mlx.mlx_array_free(p);
     };
     const was_enabled = mlx.engine.isEnabled();
-    defer @import("test_support.zig").restoreEngine(was_enabled);
+    defer @import("tensor_helpers_test.zig").restoreEngine(was_enabled);
     mlx.engine.enabled = true;
     mlx.engine.setOwnWeights(true);
     defer mlx.engine.setOwnWeights(false);

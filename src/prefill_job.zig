@@ -255,7 +255,7 @@ pub const PackedGroup = struct {
         };
         const vt = arch_vtable.ofModelType(xfm.config.model_type) orelse return error.PackedPrefillUnsupported;
         const f = vt.sched.forward_prefill_rows orelse return error.PackedPrefillUnsupported;
-        try f(xfm, tokens[0..m], ctxs[0..m], rows[0..m]).unwrap();
+        try f(xfm.toOpaque(), tokens[0..m], ctxs[0..m], rows[0..m]).unwrap();
     }
 
     pub fn deinit(group: *PackedGroup) void {

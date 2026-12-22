@@ -6,7 +6,8 @@ const mlx = @import("tensor.zig");
 const sushi_trellis = @import("sushi_trellis");
 const fp8_block = @import("fp8_block.zig");
 const fp8_int8_nax = @import("fp8_int8_nax.zig");
-const layer_weights = @import("layer_weights.zig");
+const expert_quant_mod = @import("expert_quant.zig");
+const log = @import("log.zig");
 const mlx_util = @import("tensor_util.zig");
 const model_mod = @import("model.zig");
 const verify_moe = @import("verify_moe.zig");
@@ -17,6 +18,147 @@ const expectError = @import("test_expect.zig").expectError;
 const trellis_trunk = sushi_trellis.trunk;
 const ModelConfig = model_mod.ModelConfig;
 const QuantMode = model_mod.QuantMode;
+
+pub const QuantParams = struct { bits: u32, group_size: u32, mode: QuantMode = .affine };
+
+fn isValidAffineBits(bits: u64) bool {
+    return switch (bits) {
+        2, 3, 4, 5, 6, 8 => true,
+        else => false,
+    };
+}
+
+fn isValidAffineGroupSize(gs: u64) bool {
+    return switch (gs) {
+        32, 64, 128 => true,
+        else => false,
+    };
+}
+
+fn invalidQuantParams(comptime fmt: []const u8, args: anytype) error{InvalidQuantParams} {
+    log.err("[quant] invalid quantization parameters: " ++ fmt ++ "\n", args);
+    return error.InvalidQuantParams;
+}
+
+fn validateQuantShapes(w: mlx.mlx_array, sc: mlx.mlx_array) error{InvalidQuantParams}!struct { w_cols: u64, s_cols: u64, packed_bits: u64 } {
+    const w_shape = mlx.getShape(w);
+    const s_shape = mlx.getShape(sc);
+    if (w_shape.len < 2 or s_shape.len < 2) {
+        return invalidQuantParams("expected >=2D weight/scales (got w ndim={d}, sc ndim={d})", .{ w_shape.len, s_shape.len });
+    }
+    if (w_shape.len != s_shape.len or !std.mem.eql(c_int, w_shape[0 .. w_shape.len - 1], s_shape[0 .. s_shape.len - 1])) {
+        return invalidQuantParams("weight/scales leading shape mismatch (w ndim={d}, sc ndim={d})", .{ w_shape.len, s_shape.len });
+    }
+    const w_cols = std.math.cast(u64, w_shape[w_shape.len - 1]) orelse return invalidQuantParams("negative weight columns ({d})", .{w_shape[w_shape.len - 1]});
+    const s_cols = std.math.cast(u64, s_shape[s_shape.len - 1]) orelse return invalidQuantParams("negative scales columns ({d})", .{s_shape[s_shape.len - 1]});
+    if (w_cols == 0 or s_cols == 0) {
+        return invalidQuantParams("zero columns (w_cols={d}, s_cols={d})", .{ w_cols, s_cols });
+    }
+    const packed_bits = std.math.mul(u64, w_cols, 32) catch return invalidQuantParams("packed bit count overflow (w_cols={d})", .{w_cols});
+    return .{ .w_cols = w_cols, .s_cols = s_cols, .packed_bits = packed_bits };
+}
+
+fn solveAffineUnhinted(w_cols: u64, s_cols: u64, preferred_gs: u32) error{InvalidQuantParams}!QuantParams {
+    const packed_bits = std.math.mul(u64, w_cols, 32) catch return invalidQuantParams("packed bit count overflow (w_cols={d})", .{w_cols});
+    if (packed_bits % s_cols != 0) {
+        return invalidQuantParams("w_cols*32 ({d}) not divisible by s_cols ({d})", .{ packed_bits, s_cols });
+    }
+    const ratio = packed_bits / s_cols;
+    if (isValidAffineGroupSize(preferred_gs) and ratio % preferred_gs == 0) {
+        const bits = ratio / preferred_gs;
+        if (isValidAffineBits(bits)) {
+            return .{ .bits = @intCast(bits), .group_size = preferred_gs, .mode = .affine };
+        }
+    }
+    var match: ?QuantParams = null;
+    inline for ([_]u32{ 32, 64, 128 }) |gs| {
+        if (ratio % gs == 0) {
+            const bits = ratio / gs;
+            if (isValidAffineBits(bits)) {
+                if (match != null) {
+                    return invalidQuantParams("ambiguous unhinted affine ratio={d} (w_cols={d}, s_cols={d}, preferred_gs={d})", .{ ratio, w_cols, s_cols, preferred_gs });
+                }
+                match = .{ .bits = @intCast(bits), .group_size = gs, .mode = .affine };
+            }
+        }
+    }
+    return match orelse invalidQuantParams("no valid affine (bits, gs) for ratio={d} (w_cols={d}, s_cols={d}, preferred_gs={d})", .{ ratio, w_cols, s_cols, preferred_gs });
+}
+
+pub fn floatDtypeTable(dtype: mlx.mlx_dtype) bool {
+    return dtype == .bfloat16 or dtype == .float16 or dtype == .float32;
+}
+
+pub fn affineParamsFromGeometry(w: mlx.mlx_array, sc: mlx.mlx_array, in_dim: u32) ?QuantParams {
+    if (sc.ctx == null) return null;
+    const w_shape = mlx.getShape(w);
+    const s_shape = mlx.getShape(sc);
+    if (w_shape.len < 2 or s_shape.len < 2) return null;
+    const w_cols = std.math.cast(u64, w_shape[w_shape.len - 1]) orelse return null;
+    const s_cols = std.math.cast(u64, s_shape[s_shape.len - 1]) orelse return null;
+    const geom = expert_quant_mod.affineGeomFromShapes(w_cols, s_cols, in_dim) orelse return null;
+    return .{ .bits = geom.bits, .group_size = geom.group_size, .mode = .affine };
+}
+
+fn fpQuantModeFor(bits: u64, group_size: u64) ?QuantMode {
+    if (bits == 8 and group_size == 32) return .mxfp8;
+    if (bits == 4 and group_size == 32) return .mxfp4;
+    return null;
+}
+
+pub fn computeQuantParams(config: *const ModelConfig, w: mlx.mlx_array, sc: mlx.mlx_array, in_dim: ?u32) error{InvalidQuantParams}!QuantParams {
+    const dims = try validateQuantShapes(w, sc);
+    const w_cols = dims.w_cols;
+    const s_cols = dims.s_cols;
+    const packed_bits = dims.packed_bits;
+    const sc_dtype = mlx.mlx_array_dtype(sc);
+
+    if (sc_dtype == .uint8) {
+        if (in_dim) |in| {
+            if (in == 0) return invalidQuantParams("zero in_dim for fp weight (w_cols={d}, s_cols={d})", .{ w_cols, s_cols });
+            if (packed_bits % in != 0 or in % s_cols != 0) {
+                return invalidQuantParams("fp geometry mismatch (w_cols={d}, s_cols={d}, in_dim={d})", .{ w_cols, s_cols, in });
+            }
+            const bits = packed_bits / in;
+            const gs = in / s_cols;
+            const mode = fpQuantModeFor(bits, gs) orelse {
+                return invalidQuantParams("unsupported fp quant (bits={d}, gs={d}, w_cols={d}, s_cols={d}, in_dim={d})", .{ bits, gs, w_cols, s_cols, in });
+            };
+            if (config.quant_mode != .affine and bits == config.quant_bits and gs == config.quant_group_size) {
+                return .{ .bits = config.quant_bits, .group_size = config.quant_group_size, .mode = config.quant_mode };
+            }
+            return .{ .bits = @intCast(bits), .group_size = @intCast(gs), .mode = mode };
+        }
+        if (packed_bits % s_cols != 0) {
+            return invalidQuantParams("fp w_cols*32 ({d}) not divisible by s_cols ({d})", .{ packed_bits, s_cols });
+        }
+        const ratio = packed_bits / s_cols;
+        if (config.quant_mode != .affine and fpQuantModeFor(config.quant_bits, config.quant_group_size) != config.quant_mode) {
+            return invalidQuantParams("invalid config fp quant (mode={s}, bits={d}, gs={d})", .{ @tagName(config.quant_mode), config.quant_bits, config.quant_group_size });
+        }
+        if (ratio == 4 * 32) return .{ .bits = 4, .group_size = 32, .mode = .mxfp4 };
+        if (ratio == 8 * 32) return .{ .bits = 8, .group_size = 32, .mode = .mxfp8 };
+        return invalidQuantParams("invalid fp ratio={d} (w_cols={d}, s_cols={d})", .{ ratio, w_cols, s_cols });
+    }
+
+    if (!floatDtypeTable(sc_dtype)) {
+        return invalidQuantParams("unsupported scales dtype={s} (w_cols={d}, s_cols={d})", .{ @tagName(sc_dtype), w_cols, s_cols });
+    }
+
+    if (in_dim) |in| {
+        if (in == 0) return invalidQuantParams("zero in_dim for affine weight (w_cols={d}, s_cols={d})", .{ w_cols, s_cols });
+        const geom = expert_quant_mod.affineGeomFromShapes(w_cols, s_cols, in) orelse {
+            return invalidQuantParams("invalid affine geometry (w_cols={d}, s_cols={d}, in_dim={d})", .{ w_cols, s_cols, in });
+        };
+        return .{ .bits = geom.bits, .group_size = geom.group_size, .mode = .affine };
+    }
+
+    if (config.quant_mode == .affine) {
+        return solveAffineUnhinted(w_cols, s_cols, config.quant_group_size);
+    }
+
+    return solveAffineUnhinted(w_cols, s_cols, 64);
+}
 
 pub const Affine = struct {
     w: mlx.mlx_array,
@@ -32,19 +174,19 @@ pub const Affine = struct {
     pub const Solved = struct { bits: u32 = 0, group: u32 = 0, mode: QuantMode = .affine };
 
     /// The bank's (bits, group size, mode), solved on the first call from the activation `x` it is applied to.
-    pub fn params(self: *const Affine, ctx: Ctx, x: mlx.mlx_array) !layer_weights.QuantParams {
+    pub fn params(self: *const Affine, ctx: Ctx, x: mlx.mlx_array) !QuantParams {
         return self.solvedParams() orelse try self.solve(ctx.config, mlx_util.lastDim(x));
     }
 
     /// The parameters for an activation `in_dim` wide, solved now unless a projection already did.
-    pub fn solve(self: *const Affine, config: *const ModelConfig, in_dim: ?u32) !layer_weights.QuantParams {
+    pub fn solve(self: *const Affine, config: *const ModelConfig, in_dim: ?u32) !QuantParams {
         if (self.solvedParams()) |qp| return qp;
-        const qp = try layer_weights.computeQuantParams(config, self.w, self.s, in_dim);
+        const qp = try computeQuantParams(config, self.w, self.s, in_dim);
         self.solved.* = .{ .bits = qp.bits, .group = qp.group_size, .mode = qp.mode };
         return qp;
     }
 
-    pub fn solvedParams(self: *const Affine) ?layer_weights.QuantParams {
+    pub fn solvedParams(self: *const Affine) ?QuantParams {
         const cell = self.solved;
         if (cell.bits == 0) return null;
         return .{ .bits = cell.bits, .group_size = cell.group, .mode = cell.mode };
@@ -681,7 +823,7 @@ const expert_trellis = sushi_trellis.format;
 const test_rows = [_]c_int{ 1, 2, 5, 8 };
 
 fn randBf16(rnd: std.Random, shape: []const c_int, scale: f32, s: mlx.mlx_stream) !mlx.mlx_array {
-    return @import("test_support.zig").attn256RandBf16Scaled(rnd, shape, scale, s);
+    return @import("tensor_helpers_test.zig").attn256RandBf16Scaled(rnd, shape, scale, s);
 }
 
 fn bitsEqual(s: mlx.mlx_stream, a: mlx.mlx_array, b: mlx.mlx_array) !bool {
@@ -699,7 +841,7 @@ fn tripleOracle(s: mlx.mlx_stream, config: *const ModelConfig, x: mlx.mlx_array,
     if (mlx.mlx_array_dtype(w) == .uint8) return fp8_block.linearServing(s, x, w, sc);
     if (mlx.mlx_array_dtype(w) == .uint16) return trellis_trunk.matmul(s, x, w, sc, bi, config.trunk_quant.?, false);
     if (sc.ctx == null) return verify_moe.qmatmulBits(x, w, sc, bi, config.quant_bits, config.quant_group_size, config.quant_mode, s);
-    const qp = try layer_weights.computeQuantParams(config, w, sc, mlx_util.lastDim(x));
+    const qp = try computeQuantParams(config, w, sc, mlx_util.lastDim(x));
     return verify_moe.qmatmulBits(x, w, sc, bi, qp.bits, qp.group_size, qp.mode, s);
 }
 
@@ -758,7 +900,7 @@ fn affineCase(bits: u32, group: u32) !void {
     try testing.expect(lin == .affine);
     try expectSameBytes(s, &config, &lin, rnd, q[0], q[1], q[2], 256);
     // Resolved by the first projection, and to what the triple path solves.
-    const qp = try layer_weights.computeQuantParams(&config, q[0], q[1], 256);
+    const qp = try computeQuantParams(&config, q[0], q[1], 256);
     try testing.expectEqual(qp.bits, lin.affine.solved.bits);
     try testing.expectEqual(qp.group_size, lin.affine.solved.group);
 }
@@ -1073,9 +1215,9 @@ test "linear: INT8 NAX affine scratchBytes bills only quantized activation scrat
     try testing.expect(try bitsEqual(s, shared_5_outs[2], direct_b));
     const rel5 = blk: {
         const n_el = mlx.mlx_array_size(direct_5);
-        const gf = try @import("test_support.zig").evalToF32(testing.allocator, shared_5_outs[1], n_el, s);
+        const gf = try @import("tensor_helpers_test.zig").evalToF32(testing.allocator, shared_5_outs[1], n_el, s);
         defer testing.allocator.free(gf);
-        const rf = try @import("test_support.zig").evalToF32(testing.allocator, direct_5, n_el, s);
+        const rf = try @import("tensor_helpers_test.zig").evalToF32(testing.allocator, direct_5, n_el, s);
         defer testing.allocator.free(rf);
         var num: f64 = 0;
         var den: f64 = 0;
@@ -1175,9 +1317,9 @@ test "linear: INT8 NAX affine scratchBytes bills only quantized activation scrat
         defer _ = mlx.mlx_array_free(ref_out);
         const rel = blk: {
             const n_el = mlx.mlx_array_size(ref_out);
-            const gf = try @import("test_support.zig").evalToF32(testing.allocator, mo, n_el, s);
+            const gf = try @import("tensor_helpers_test.zig").evalToF32(testing.allocator, mo, n_el, s);
             defer testing.allocator.free(gf);
-            const rf = try @import("test_support.zig").evalToF32(testing.allocator, ref_out, n_el, s);
+            const rf = try @import("tensor_helpers_test.zig").evalToF32(testing.allocator, ref_out, n_el, s);
             defer testing.allocator.free(rf);
             var num: f64 = 0;
             var den: f64 = 0;
@@ -1418,9 +1560,9 @@ test "linear: PreQuantPlan and applyPreQuant/applySharedPreQuant match apply acr
         _ = mlx.mlx_array_free(o);
     };
     for (0..2) |i| {
-        const gf = try @import("test_support.zig").evalToF32(testing.allocator, pq_outs[i], @intCast(m * n), s);
+        const gf = try @import("tensor_helpers_test.zig").evalToF32(testing.allocator, pq_outs[i], @intCast(m * n), s);
         defer testing.allocator.free(gf);
-        const rf = try @import("test_support.zig").evalToF32(testing.allocator, ref_outs[i], @intCast(m * n), s);
+        const rf = try @import("tensor_helpers_test.zig").evalToF32(testing.allocator, ref_outs[i], @intCast(m * n), s);
         defer testing.allocator.free(rf);
         var num: f64 = 0;
         var den: f64 = 0;

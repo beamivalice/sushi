@@ -47,6 +47,7 @@ const bills_machine = @import("billing/machine.zig");
 const prefix_policy = @import("prefix_policy.zig");
 const settings_resolve = @import("settings_resolve.zig");
 const loop_spec = @import("loop_spec.zig");
+const loop_catalog = @import("loop_catalog.zig");
 const host_call = @import("host_call.zig");
 const status_mod = @import("status.zig");
 const script_ban = @import("text/script_ban.zig");
@@ -1131,7 +1132,7 @@ fn readPackFacts(io: std.Io, allocator: std.mem.Allocator, row: *ModelRow, overr
     else
         @import("module_root").engine_backend.model_load.packShipsMtpHead(io, allocator, arch, row.path);
     if (row.fit.supports_loop) {
-        const baked = loop_spec.hasBakedAdapter(io, row.path);
+        const baked = loop_catalog.hasBakedAdapter(io, row.path);
         if (row.loaded == null) {
             row.loop = .{ .supported = true, .exit_supported = row.fit.supports_loop_exit, .baked_available = baked };
         } else {

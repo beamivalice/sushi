@@ -56,6 +56,7 @@ test {
     _ = @import("tensor/metallib_trellis_test.zig");
     _ = @import("tensor/pipeline_cache_test.zig");
     _ = @import("tensor/pipeline_registry.zig");
+    _ = @import("tensor/plan/encode_media.zig");
     _ = @import("tensor/plan/fixed_ring.zig");
     _ = @import("tensor/route_test.zig");
     _ = @import("tensor/stock_test.zig");

@@ -1,4 +1,5 @@
-const trunk = @import("trunk.zig");
+const kv_cache = @import("kv_cache.zig");
+const trunk_types = @import("trunk_types.zig");
 const msl = @import("kernels/msl/attn.zig");
 const trunk_helpers_test = @import("trunk_helpers_test.zig");
 const mlx_util = @import("tensor_util.zig");
@@ -8,7 +9,7 @@ const shared_cell = @import("shared_cell.zig");
 const mlx = @import("tensor.zig");
 const side_cache = @import("sushi_trellis").side_cache;
 const kv_quant = @import("kv_quant.zig");
-const test_support = @import("test_support.zig");
+const test_support = @import("tensor_helpers_test.zig");
 const attn256MaxAbs = test_support.attn256MaxAbs;
 const attn256MaxDiff = test_support.attn256MaxDiff;
 const attn256RandBf16 = test_support.attn256RandBf16;
@@ -26,20 +27,19 @@ const qsaProbeCorruptFirst = nax_gate.qsaProbeCorruptFirst;
 const qsaProbeLcgBf16 = nax_gate.qsaProbeLcgBf16;
 const qsaProbeMaxAbsDiff = nax_gate.qsaProbeMaxAbsDiff;
 const verifyQmmNaxAvailable = nax_gate.verifyQmmNaxAvailable;
-const DenseKVView = trunk.DenseKVView;
-const KVCache = trunk.KVCache;
+const DenseKVView = kv_cache.DenseKVView;
+const KVCache = kv_cache.KVCache;
 const SWA_TEST_WINDOW = trunk_helpers_test.SWA_TEST_WINDOW;
-const ShapeKey = trunk.ShapeKey;
+const ShapeKey = trunk_types.ShapeKey;
 const SwaGeom = trunk_helpers_test.SwaGeom;
 const TestQuantView = trunk_helpers_test.TestQuantView;
-const Trunk = trunk.Trunk;
 const absMax = trunk_helpers_test.absMax;
 const attnPdCausalTruth = trunk_helpers_test.attnPdCausalTruth;
 const attnPdTestArms = trunk_helpers_test.attnPdTestArms;
 const attnPdTruthF32 = trunk_helpers_test.attnPdTruthF32;
 const expectAttnPdNoWorse = trunk_helpers_test.expectAttnPdNoWorse;
 const sliceSeq = trunk_helpers_test.sliceSeq;
-const slidingViewFor = trunk.slidingViewFor;
+const slidingViewFor = kv_cache.slidingViewFor;
 const swaBandMask = trunk_helpers_test.swaBandMask;
 const swaHostF32 = trunk_helpers_test.swaHostF32;
 const swaMaxErr = trunk_helpers_test.swaMaxErr;
@@ -66,7 +66,7 @@ pub const ATTN_PD_KERNEL_SOURCE = msl.ATTN_PD_KERNEL_SOURCE;
 
 /// Which kernel a `sushi_attn_pd` dispatch runs: the SIMD-matrix kernel above, or
 /// `sushi_attn_pd_nax` (src/kernels/attn_pd_nax.metal) on the M5 matrix units.
-pub const AttnPdArm = enum { simd, nax };
+pub const AttnPdArm = nax_gate.AttnPdArm;
 
 /// [simd, nax]
 var attn_pd_kernels: [2]?mlx.mlx_fast_metal_kernel = .{ null, null };
@@ -2165,47 +2165,6 @@ fn attnPdGlobalCase(seed: u64, hq: c_int, hkv: c_int, q_len: c_int, kv_len: c_in
     }
 }
 
-test "prefillEvalCadence: small transients keep the coarse cadence" {
-    const t = std.testing;
-    shared().fused256_override = false;
-    defer shared().fused256_override = null;
-    // 26B geometry, short prompt: 16 heads x 2048 chunk x 2048 kv x 2B = 128 MB
-    // of unfused scores — well inside the budget, keep today's cadence.
-    try t.expectEqual(@as(u32, 4), Trunk.prefillEvalCadence(4, 256, 16, 8, 2048, 2048, false));
-    // The LIVE-measured no-regression point: a 5,140-token agent prompt
-    // (845 MB scores) must keep cadence 4 — flipping it cost a measured 4.5%
-    // prefill for zero memory benefit (peak 18.1 GB both ways).
-    try t.expectEqual(@as(u32, 4), Trunk.prefillEvalCadence(4, 256, 16, 8, 5140, 5140, false));
-    // Fused head dim + dense KV: no transient at all, keep even the 48 default.
-    try t.expectEqual(@as(u32, 48), Trunk.prefillEvalCadence(48, 128, 8, 8, 8192, 500_000, false));
-}
-
-test "prefillEvalCadence: fused hd-256 kernel drops the score term" {
-    const t = std.testing;
-    // With sushi_attn_p256 active (the default) the score transient never
-    // exists — hd 256 keeps the coarse cadence at any context, exactly like
-    // hd 128. The dequant term must still fire under --kv-quant.
-    shared().fused256_override = true;
-    defer shared().fused256_override = null;
-    try t.expectEqual(@as(u32, 4), Trunk.prefillEvalCadence(4, 256, 16, 8, 8192, 102_448, false));
-    try t.expectEqual(@as(u32, 1), Trunk.prefillEvalCadence(4, 256, 16, 8, 8192, 400_000, true));
-}
-
-test "prefillEvalCadence: big unfused score tensor forces eval-per-layer" {
-    const t = std.testing;
-    shared().fused256_override = false;
-    defer shared().fused256_override = null;
-    // 16 heads x 8192 chunk x 16384 kv x 2B = 4 GiB > 2 GiB budget: bounds a
-    // ~13 GB windowed transient to ~4 GB. (8192 chunk x 8192 kv sits exactly
-    // ON the 2 GiB budget and deliberately keeps the coarse cadence.)
-    try t.expectEqual(@as(u32, 1), Trunk.prefillEvalCadence(4, 256, 16, 8, 8192, 16384, false));
-    try t.expectEqual(@as(u32, 4), Trunk.prefillEvalCadence(4, 256, 16, 8, 8192, 8192, false));
-    // The capped 1024 chunk at 102K ctx still materializes 3.4 GB — the chunk
-    // cap (generate.zig) does NOT restore the coarse cadence at long context.
-    // (Live: this cadence measured peak 27.0 GB and +14% prefill vs baseline.)
-    try t.expectEqual(@as(u32, 1), Trunk.prefillEvalCadence(4, 256, 16, 8, 1024, 102_448, false));
-}
-
 test "fusedSdpaPrefill: causal parity vs composed SDPA (GQA, ragged shapes, chunk offset)" {
     try mlx.requireGpu();
     const s = mlx.gpuStream();
@@ -2908,7 +2867,7 @@ test "attn256 base alignment of an engine view is read off its offset, whether o
     try mlx.requireGpu();
     const was = mlx.engine.enabled;
     mlx.engine.enabled = true;
-    defer @import("test_support.zig").restoreEngine(was);
+    defer @import("tensor_helpers_test.zig").restoreEngine(was);
     const s = mlx.engine.stream();
     var base = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(base);
@@ -2931,7 +2890,7 @@ test "split-K attention on Sushi Cooler: where the GPU grants the split pass few
     try mlx.requireGpu();
     const was = mlx.engine.enabled;
     mlx.engine.enabled = true;
-    defer @import("test_support.zig").restoreEngine(was);
+    defer @import("tensor_helpers_test.zig").restoreEngine(was);
     const s = mlx.engine.stream();
     const scope = mlx.engine.enter(s);
     defer scope.end();
@@ -2975,7 +2934,7 @@ test "split-K attention: swizzled KVs holds Cooler/MLX bit-identity across all s
     try mlx.requireGpu();
     const was = mlx.engine.enabled;
     mlx.engine.enabled = true;
-    defer @import("test_support.zig").restoreEngine(was);
+    defer @import("tensor_helpers_test.zig").restoreEngine(was);
     const s_eng = mlx.engine.stream();
     const s_mlx = mlx.gpuStream();
     forgetQsaGrants();
@@ -3214,7 +3173,7 @@ test "attn_kernels: scalar SideCache helpers allocate on Cooler under planActive
     const s = mlx.engine.stream();
     const was_enabled = mlx.engine.enabled;
     mlx.engine.enable();
-    defer @import("test_support.zig").restoreEngine(was_enabled);
+    defer @import("tensor_helpers_test.zig").restoreEngine(was_enabled);
 
     try testing.expect(!mlx.engine.active);
     attn_dummy_bools.drop(1);
@@ -3327,7 +3286,7 @@ fn checkDenseQuantSlots(s: mlx.mlx_stream, bits: u8, gs: u32) !void {
                 try mlx.check(mlx.mlx_slice(&qn, q, &.{ 0, 0, 0, 0 }, 4, &.{ @intCast(n), h, ql, 256 }, 4, &.{ 1, 1, 1, 1 }, 4, s));
                 const got = (try splitKAttnBatchedDispatch(s, qn, &.{}, arrays[0..n], lengths[0..n], scale, key)) orelse return error.SplitKDeclined;
                 defer _ = mlx.mlx_array_free(got);
-                const want = try Trunk.concatAxis0(s, solos[0..n]);
+                const want = try mlx_util.concatAxis0(s, solos[0..n]);
                 defer _ = mlx.mlx_array_free(want);
                 try test_support.qkvExpectBitsEqual(s, want, got);
             }

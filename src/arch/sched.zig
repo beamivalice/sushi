@@ -11,7 +11,10 @@ const arch_handle = @import("handle.zig");
 const arch_prefix = @import("prefix.zig");
 const meta = @import("meta.zig");
 const sched_types = @import("sched_types.zig");
+const sched_parked = @import("sched_parked.zig");
 const vtable = @import("vtable.zig");
+const ablation = @import("../ablation.zig");
+const cache_transfer = @import("../cache_transfer.zig");
 const generate = @import("../generate.zig");
 const kv_quant = @import("../kv_quant.zig");
 const mlx = @import("../tensor.zig");
@@ -216,14 +219,14 @@ pub fn packedPrefillEligible(slot: *const Slot) bool {
     const tag = tagOfSlot(slot) orelse return false;
     const f = vtable.get(tag).sched.packed_prefill_eligible orelse return false;
     const view = slotViewConst(slot);
-    return f(&view);
+    return f(view.toOpaqueConst());
 }
 
 /// Maximum total tokens one packed prefill group may pack for `xfm` without exceeding Cooler's wide arena / ids cap.
 pub fn packedMaxTokens(xfm: *const Trunk) usize {
     const tag = tagOfModel(xfm) orelse return 0;
     const f = vtable.get(tag).sched.packed_max_tokens orelse return 0;
-    return f(xfm);
+    return f(xfm.toOpaqueConst());
 }
 
 /// Packed multi-prompt prefill dispatch routed through the model's arch.
@@ -235,7 +238,7 @@ pub fn forwardPrefillRows(
 ) !void {
     const tag = tagOfModel(xfm) orelse return error.PackedPrefillUnsupported;
     const f = vtable.get(tag).sched.forward_prefill_rows orelse return error.PackedPrefillUnsupported;
-    return f(xfm, token_rows, ctxs, rows).unwrap();
+    return f(xfm.toOpaque(), token_rows, ctxs, rows).unwrap();
 }
 
 pub fn facts(config: *const ModelConfig) Facts {
@@ -336,7 +339,7 @@ pub fn rowCap(config: *const ModelConfig) ?usize {
 pub fn modelBatches(xfm: *const Trunk) bool {
     const tag = tagOfModel(xfm) orelse return false;
     const f = vtable.get(tag).sched.model_batches orelse return false;
-    if (!f(xfm)) return false;
+    if (!f(xfm.toOpaqueConst())) return false;
     return coolerBatches(true, coolerRows(&xfm.config), true);
 }
 
@@ -344,7 +347,7 @@ pub fn modelBatches(xfm: *const Trunk) bool {
 pub fn readyToBatch(xfm: *const Trunk, ctx: *ForwardCtx) bool {
     const tag = tagOfModel(xfm) orelse return true;
     const f = vtable.get(tag).sched.ready_to_batch orelse return true;
-    return f(xfm, ctx);
+    return f(xfm.toOpaqueConst(), ctx);
 }
 
 /// A batched group's slots each carry their own length; the forward pads them to the longest unless the arch's
@@ -359,7 +362,7 @@ pub fn padsBatch(config: *const ModelConfig) bool {
 pub fn batchArm(xfm: *Trunk, ctxs: []const *ForwardCtx) ?BatchArm {
     const tag = tagOfModel(xfm) orelse return null;
     const f = vtable.get(tag).sched.batch_arm orelse return null;
-    return f(xfm, ctxs);
+    return f(xfm.toOpaque(), ctxs);
 }
 
 /// One batched forward over `batch`. Returns each remaining row's logits, in the order of the (possibly shortened)
@@ -388,7 +391,8 @@ pub fn batchedForward(
         view_ptrs_storage[i] = &views_storage[i];
     }
     var view_batch: []*SlotView = view_ptrs_storage[0..n];
-    const logits = try f(batchCtx(sch), allocator, xfm, &view_batch, next_tokens, ctxs, rope_offsets, arm, hidden_rows).unwrap();
+    const bctx = batchCtx(sch);
+    const logits = try f(bctx.toOpaqueConst(), allocator, xfm.toOpaque(), @ptrCast(&view_batch), next_tokens, ctxs, rope_offsets, arm, hidden_rows).unwrap();
     for (view_batch, 0..) |v, i| {
         batch.*[i] = orig_slots[v.orig_idx];
     }
@@ -401,13 +405,14 @@ pub fn batchedForward(
 pub fn sampleJoinedRows(xfm: *Trunk, gens: []const *generate.Generator, rows: []const mlx.mlx_array, params: []sampler.SamplingParams, out: []i32) !bool {
     const tag = tagOfModel(xfm) orelse return false;
     const f = vtable.get(tag).sched.sample_joined_rows orelse return false;
-    return f(xfm, gens, rows, params, out).unwrap();
+    const opaque_gens: []const *generate.GeneratorOpaque = @as([*]const *generate.GeneratorOpaque, @ptrCast(gens.ptr))[0..gens.len];
+    return f(xfm.toOpaque(), opaque_gens, rows, params, out).unwrap();
 }
 
 /// Completes batched tick cost/gate observation after sampling and token-sink emit finish.
 pub fn observeBatchedTick(xfm: *Trunk, tick_ns: u64) void {
     const tag = tagOfModel(xfm) orelse return;
-    if (vtable.get(tag).sched.observe_batched_tick) |f| f(xfm, tick_ns);
+    if (vtable.get(tag).sched.observe_batched_tick) |f| f(xfm.toOpaque(), tick_ns);
 }
 
 /// Whether the arch runs joined decode rows outside a scheduler (`rowsForward`); one whose rows need a request's
@@ -422,21 +427,21 @@ pub fn hasRowsForward(xfm: *const Trunk) bool {
 pub fn rowsForward(xfm: *Trunk, next_tokens: []const u32, ctxs: []const *ForwardCtx, rope_offsets: []const u32, arm: BatchArm, hidden_rows: ?*?[]mlx.mlx_array) ![]mlx.mlx_array {
     const tag = tagOfModel(xfm) orelse return error.NoBatchedKernel;
     const f = vtable.get(tag).sched.rows_forward orelse return error.NoBatchedKernel;
-    return f(xfm, next_tokens, ctxs, rope_offsets, arm, hidden_rows).unwrap();
+    return f(xfm.toOpaque(), next_tokens, ctxs, rope_offsets, arm, hidden_rows).unwrap();
 }
 
 /// Plain decode rows are priced by the grouped-MTP planner as they run (its cost table learns from them).
 pub fn plannerObservesPlainRows(xfm: *const Trunk) bool {
     const tag = tagOfModel(xfm) orelse return false;
     const f = vtable.get(tag).sched.planner_observes_plain_rows orelse return false;
-    return f(xfm);
+    return f(xfm.toOpaqueConst());
 }
 
 pub fn tickClass(slot: *const Slot) TickClass {
     const tag = tagOfSlot(slot) orelse return .none;
     const f = vtable.get(tag).sched.tick_class orelse return .none;
     const view = slotViewConst(slot);
-    return f(&view);
+    return f(view.toOpaqueConst());
 }
 
 /// Can this slot's MTP round join the grouped verify?
@@ -444,7 +449,7 @@ pub fn mtpGroupable(slot: *const Slot) bool {
     const tag = tagOfSlot(slot) orelse return false;
     const f = vtable.get(tag).sched.mtp_groupable orelse return false;
     const view = slotViewConst(slot);
-    return f(&view);
+    return f(view.toOpaqueConst());
 }
 
 /// Whether this slot's next decode tick is strictly narrow (never invokes `beginWide` or wide-phase fallback) and
@@ -453,7 +458,7 @@ pub fn allowsHostedNarrow(slot: *const Slot) bool {
     const tag = tagOfSlot(slot) orelse return true;
     const f = vtable.get(tag).sched.allows_hosted_narrow orelse return true;
     const view = slotViewConst(slot);
-    return f(&view);
+    return f(view.toOpaqueConst());
 }
 
 /// Does another slot of this one's model decode this tick (a drafting slot or a plain batchable one)?
@@ -503,35 +508,19 @@ pub fn requestBytes(slot: *const Slot) u64 {
 }
 
 /// Bytes of request state that live in the model, not in the slot.
-pub fn modelStateBytes(slot: *const Slot) u64 {
-    const tag = tagOfSlot(slot) orelse return 0;
-    const f = vtable.get(tag).sched.model_state_bytes orelse return 0;
-    const view = slotViewConst(slot);
-    return f(&view);
-}
+pub const modelStateBytes = sched_parked.modelStateBytes;
 
 /// Bytes of the state a model keeps between requests for the next one to take over; a live slot of the model bills
 /// them as `modelStateBytes`.
-pub fn parkedStateBytes(entry: *model_registry.LoadedModel) u64 {
-    const tag = tagOfConfig(entry.config) orelse return 0;
-    const f = vtable.get(tag).sched.parked_state_bytes orelse return 0;
-    return f(loadedView(entry));
-}
+pub const parkedStateBytes = sched_parked.parkedStateBytes;
 
 /// Admission takes the room of the state a model parks: it reaches SSD where it keeps restore points, and is released.
 /// An arch that parks several conversations (`arch/seats.zig`) releases the least recently used until `ask.bytes` went.
-pub fn releaseParked(entry: *model_registry.LoadedModel, ask: ParkedAsk) void {
-    const tag = tagOfConfig(entry.config) orelse return;
-    if (vtable.get(tag).sched.release_parked) |f| f(loadedView(entry), ask);
-}
+pub const releaseParked = sched_parked.releaseParked;
 
 /// What the model parks beside its running requests, which none of them bills (`modelStateBytes`): the other
 /// conversations of a load that keeps one a request. 0 for a model that parks one state, which its request takes.
-pub fn parkedBesideLive(entry: *model_registry.LoadedModel) u64 {
-    const tag = tagOfConfig(entry.config) orelse return 0;
-    const f = vtable.get(tag).sched.parked_beside_live orelse return 0;
-    return f(loadedView(entry));
-}
+pub const parkedBesideLive = sched_parked.parkedBesideLive;
 
 fn configOfSlot(slot: *const Slot) ?*const ModelConfig {
     if (slot.model.handle) |h| return &arch_handle.trunk(h).config;
@@ -579,7 +568,7 @@ pub fn releaseState(slot: *Slot) void {
     if (tagOfSlot(slot)) |tag| {
         if (vtable.get(tag).sched.park_state) |f| {
             var view = slotView(slot, 0);
-            f(&view);
+            f(view.toOpaque());
         }
     }
     if (slot.request) |*request| request.reset();
@@ -597,7 +586,7 @@ pub fn commitsAtCull(slot: *const Slot) bool {
     const tag = tagOfSlot(slot) orelse return false;
     const f = vtable.get(tag).sched.commits_at_cull orelse return false;
     const view = slotViewConst(slot);
-    return f(&view);
+    return f(view.toOpaqueConst());
 }
 
 /// Readies the slot's state for a commit; an error leaves the request uncommitted.
@@ -605,7 +594,7 @@ pub fn prepareCommit(slot: *Slot) !void {
     const tag = tagOfSlot(slot) orelse return;
     if (vtable.get(tag).sched.prepare_commit) |f| {
         var view = slotView(slot, 0);
-        try f(&view).unwrap();
+        try f(view.toOpaque()).unwrap();
     }
 }
 
@@ -614,7 +603,7 @@ pub fn publishLive(sch: *Scheduler, slot: *Slot, hc: *pc.HotPrefixCache, tokens:
     const tag = tagOfSlot(slot) orelse return;
     if (vtable.get(tag).sched.publish_live) |f| {
         var view = slotView(slot, 0);
-        f(publishCtx(sch), &view, hc, tokens);
+        f(publishCtx(sch), view.toOpaque(), hc.toOpaque(), tokens);
     }
 }
 
@@ -631,7 +620,7 @@ pub fn commitOwn(
     const tag = tagOfSlot(slot) orelse return false;
     const f = vtable.get(tag).sched.commit_own orelse return false;
     var view = slotView(slot, 0);
-    return f(hc, &view, gen, tokens, cps, prompt_len);
+    return f(hc.toOpaque(), view.toOpaque(), if (gen) |g| g.toOpaque() else null, tokens, cps, prompt_len);
 }
 
 /// A prefill the client cancelled keeps nothing unless it salvaged checkpoints.
@@ -664,7 +653,7 @@ pub fn handoffHistory(slot: *Slot, cps: []trunk.SSMCheckpoint) void {
     const tag = tagOfSlot(slot) orelse return;
     if (vtable.get(tag).sched.handoff_history) |f| {
         var view = slotView(slot, 0);
-        f(&view, cps);
+        f(view.toOpaque(), cps);
     }
 }
 
@@ -672,7 +661,7 @@ pub fn handoffHistory(slot: *Slot, cps: []trunk.SSMCheckpoint) void {
 pub fn mtpHeadCommit(slot: *const Slot, head: *Trunk, own_rows: bool) ?HeadParts {
     const tag = tagOfSlot(slot) orelse return .{};
     const f = vtable.get(tag).sched.mtp_head_commit orelse return .{};
-    return f(head, own_rows);
+    return f(head.toOpaque(), own_rows);
 }
 
 /// Where the lookup restores this slot's state, when the arch keeps it outside the SSM entries.
@@ -680,7 +669,7 @@ pub fn restoreTarget(slot: *Slot, xfm: *Trunk) ?RestoreTarget {
     const tag = tagOfSlot(slot) orelse return null;
     const f = vtable.get(tag).sched.restore_target orelse return null;
     var view = slotView(slot, 0);
-    return f(&view, xfm);
+    return f(view.toOpaque(), xfm.toOpaque());
 }
 
 /// The restore `restoreTarget` named is over: an arch that lent it a state takes the lend back.
@@ -688,7 +677,7 @@ pub fn restoreEnd(slot: *Slot, xfm: *Trunk) void {
     const tag = tagOfModel(xfm) orelse return;
     if (vtable.get(tag).sched.restore_end) |f| {
         var view = slotView(slot, 0);
-        f(&view, xfm);
+        f(view.toOpaque(), xfm.toOpaque());
     }
 }
 
@@ -698,7 +687,7 @@ pub fn restorePause(slot: *Slot, xfm: *Trunk) void {
     const tag = tagOfModel(xfm) orelse return;
     if (vtable.get(tag).sched.restore_pause) |f| {
         var view = slotView(slot, 0);
-        f(&view, xfm);
+        f(view.toOpaque(), xfm.toOpaque());
     }
 }
 
@@ -707,7 +696,7 @@ pub fn restoreResume(slot: *Slot, xfm: *Trunk) void {
     const tag = tagOfModel(xfm) orelse return;
     if (vtable.get(tag).sched.restore_resume) |f| {
         var view = slotView(slot, 0);
-        f(&view, xfm);
+        f(view.toOpaque(), xfm.toOpaque());
     }
 }
 
@@ -726,14 +715,14 @@ pub fn writeThrough(
     const tag = tagOfSlot(slot) orelse return false;
     const f = vtable.get(tag).sched.write_through orelse return false;
     var view = slotView(slot, 0);
-    return f(hc, &view, entry_id, prompt, media, cps, prompt_end, s);
+    return f(hc.toOpaque(), view.toOpaque(), entry_id, prompt, media, cps, prompt_end, s);
 }
 
 /// The pool grid of the arch's thought point; null leaves the head-driven grid.
 pub fn thoughtGrid(slot: *const Slot, gen: *const Generator) ?u32 {
     const tag = tagOfSlot(slot) orelse return null;
     const f = vtable.get(tag).sched.thought_grid orelse return null;
-    return f(gen);
+    return f(gen.toOpaqueConst());
 }
 
 /// The arch's own thought point after prefill.
@@ -741,7 +730,7 @@ pub fn armThoughtPoint(slot: *Slot, gen: *Generator, tier_takes_points: bool) vo
     const tag = tagOfSlot(slot) orelse return;
     if (vtable.get(tag).sched.arm_thought_point) |f| {
         var view = slotView(slot, 0);
-        f(&view, gen, tier_takes_points);
+        f(view.toOpaque(), gen.toOpaque(), tier_takes_points);
     }
 }
 
@@ -750,7 +739,7 @@ pub fn armDecodeEndPoint(slot: *Slot, gen: *Generator, checkpoints_on: bool) voi
     const tag = tagOfSlot(slot) orelse return;
     if (vtable.get(tag).sched.arm_decode_end_point) |f| {
         var view = slotView(slot, 0);
-        f(&view, gen, checkpoints_on);
+        f(view.toOpaque(), gen.toOpaque(), checkpoints_on);
     }
 }
 
@@ -759,7 +748,7 @@ pub fn takeDecodeEndPoint(slot: *Slot, hc: *pc.HotPrefixCache, gen: *Generator) 
     const tag = tagOfSlot(slot) orelse return null;
     const f = vtable.get(tag).sched.take_decode_end_point orelse return null;
     var view = slotView(slot, 0);
-    return f(&view, hc, gen);
+    return f(view.toOpaque(), hc.toOpaque(), gen.toOpaque());
 }
 
 /// A speculative block was published.
@@ -767,7 +756,7 @@ pub fn afterSpecBlock(slot: *Slot, gen: *Generator, block: []const u32) void {
     const tag = tagOfSlot(slot) orelse return;
     if (vtable.get(tag).sched.after_spec_block) |f| {
         var view = slotView(slot, 0);
-        f(&view, gen, block);
+        f(view.toOpaque(), gen.toOpaque(), block);
     }
 }
 
@@ -789,14 +778,35 @@ pub fn resetForRetry(slot: *const Slot, xfm: *Trunk) void {
     const tag = tagOfSlot(slot) orelse return;
     if (vtable.get(tag).sched.reset_for_retry) |f| {
         const view = slotViewConst(slot);
-        f(&view, xfm);
+        f(view.toOpaqueConst(), xfm.toOpaque());
     }
 }
 
 /// The live restore points of a resident model reach SSD.
 pub fn flushResident(entry: *model_registry.LoadedModel, why: []const u8) void {
     const tag = tagOfConfig(entry.config) orelse return;
-    if (vtable.get(tag).sched.flush_resident) |f| f(loadedView(entry), why);
+    if (vtable.get(tag).sched.flush_resident) |f| {
+        const lv = loadedView(entry);
+        f(lv.toOpaqueConst(), why);
+    }
+}
+
+pub fn capture(lm: LoadedView, a: std.mem.Allocator, session: []const u8, budget: cache_transfer.Budget) !cache_transfer.Snapshot {
+    const t = lm.trunk orelse return error.UnsupportedModel;
+    const f = vtable.get(t.arch).runtime.adaptive_capture orelse return error.UnsupportedModel;
+    return f(lm.toOpaqueConst(), a, session, budget).unwrap();
+}
+
+pub fn parkAll(lm: LoadedView, a: std.mem.Allocator, io: std.Io, dst: *cache_transfer.ParkedExportStore, budget: cache_transfer.Budget) usize {
+    const t = lm.trunk orelse return 0;
+    const f = vtable.get(t.arch).runtime.adaptive_park_all orelse return 0;
+    return f(lm.toOpaqueConst(), a, io, dst, budget);
+}
+
+pub fn attach(lm: LoadedView, session: []const u8, view: cache_transfer.Decoded, budget: cache_transfer.Budget, reg: ?*const ablation.Registry) !void {
+    const t = lm.trunk orelse return error.UnsupportedModel;
+    const f = vtable.get(t.arch).runtime.adaptive_attach orelse return error.UnsupportedModel;
+    return f(lm.toOpaqueConst(), session, view, budget, reg).unwrap();
 }
 
 /// A slot of `config` over a transformer, for a face's own test.

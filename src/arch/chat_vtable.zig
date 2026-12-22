@@ -7,16 +7,27 @@ const err_name = @import("../err_name.zig");
 const shared_cell = @import("../shared_cell.zig");
 const unit_split = @import("../unit_split.zig");
 const meta = @import("meta.zig");
-const config_types = @import("config_types.zig");
-const effort = @import("../effort.zig");
-const chat = @import("../chat.zig");
+const effort = @import("../effort_types.zig");
+const chat = @import("../chat_types.zig");
 
 pub const Tag = meta.Tag;
+
+/// A chat template the arch serves instead of the one in the checkpoint.
+pub const ChatPin = struct {
+    template: []const u8,
+    image_placeholder: ?[]const u8 = null,
+};
+
+/// Per-`model_type` effort override entry inside a multi-type arch's chat face.
+pub const ModelEffort = struct {
+    model_type: []const u8,
+    offer: effort.Offer,
+};
 
 pub const ChatVTable = struct {
     tag: Tag,
     effort: ?effort.Offer = null,
-    model_efforts: []const config_types.ModelEffort = &.{},
+    model_efforts: []const ModelEffort = &.{},
     think_off_refusal: ?[]const u8 = null,
     reminder_role: ?[]const u8 = null,
     tasks: ?[]const []const u8 = null,
@@ -25,7 +36,7 @@ pub const ChatVTable = struct {
     late_system_template: ?*const fn (std.mem.Allocator, []const u8) err_name.Result(?[]const u8) = null,
     video_template: ?*const fn (std.mem.Allocator, []const u8) err_name.Result(?[]const u8) = null,
     order_messages: ?*const fn ([]chat.Message) void = null,
-    pin: ?config_types.ChatPin = null,
+    pin: ?ChatPin = null,
     pretok_style: ?meta.PretokStyle = null,
     pretok_matches: ?*const fn (std.json.Value) bool = null,
     pretok_split: ?*const fn (std.mem.Allocator, []const u8, *std.ArrayList([]const u8)) err_name.Result(void) = null,
@@ -133,9 +144,9 @@ pub fn all() []const *const ChatVTable {
 
 /// Builds a `ChatVTable` from a concrete `<arch>_chat.zig` module (MLX-free).
 pub fn build(comptime tag: Tag, comptime Chat: type) ChatVTable {
-    const model_efforts: []const config_types.ModelEffort = if (@hasDecl(Chat, "model_efforts")) blk: {
+    const model_efforts: []const ModelEffort = if (@hasDecl(Chat, "model_efforts")) blk: {
         const src = Chat.model_efforts;
-        var arr: [src.len]config_types.ModelEffort = undefined;
+        var arr: [src.len]ModelEffort = undefined;
         for (src, &arr) |e, *dst| dst.* = .{ .model_type = e.model_type, .offer = e.offer };
         const final = arr;
         break :blk &final;

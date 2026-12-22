@@ -1,14 +1,32 @@
-const trunk = @import("trunk.zig");
 const std = @import("std");
 const shared_cell = @import("shared_cell.zig");
 const mlx = @import("tensor.zig");
 const model_mod = @import("model.zig");
 const io_util_mod = @import("io_util.zig");
+const log = @import("log.zig");
 const expectError = @import("test_expect.zig").expectError;
 const ModelConfig = model_mod.ModelConfig;
 const diagEnvOn = io_util_mod.diagEnvOn;
 const testing = std.testing;
-const decodeProfReport = trunk.decodeProfReport;
+
+pub fn decodeProfReport() void {
+    const n = shared().decode_prof.calls;
+    if (n == 0) return;
+    const per = struct {
+        fn ms(ns: u64, calls: u64) f64 {
+            return @as(f64, @floatFromInt(ns)) / @as(f64, @floatFromInt(calls)) / 1.0e6;
+        }
+    };
+    const e = per.ms(shared().decode_prof.embed_ns, n);
+    const a = per.ms(shared().decode_prof.attn_ns, n);
+    const m = per.ms(shared().decode_prof.mlp_ns, n);
+    const l = per.ms(shared().decode_prof.lmhead_ns, n);
+    const mr = per.ms(shared().decode_prof.moe_router_ns, n);
+    const mx_ = per.ms(shared().decode_prof.moe_experts_ns, n);
+    const ms_ = per.ms(shared().decode_prof.moe_shared_ns, n);
+    log.info("[decode-prof] n={d} serial/tok={d:.2}ms  embed={d:.2} attn={d:.2} mlp={d:.2} lmhead={d:.2} ms | moe: router={d:.2} experts={d:.2} shared={d:.2} ms\n", .{ n, e + a + m + l, e, a, m, l, mr, mx_, ms_ });
+    shared().decode_prof = .{};
+}
 
 const DecodeProf = struct {
     calls: u64 = 0,
@@ -378,7 +396,7 @@ test "constTableAs and standinOnes never capture arena stores under planActive" 
     const core = @import("tensor/core.zig");
     const was = mlx.engine.enabled;
     mlx.engine.enable();
-    defer @import("test_support.zig").restoreEngine(was);
+    defer @import("tensor_helpers_test.zig").restoreEngine(was);
     const s = mlx.engine.stream();
     const scope = mlx.engine.enter(s);
     defer scope.end();

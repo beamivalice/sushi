@@ -3541,7 +3541,7 @@ test "dsv41 loop: 1017 official adapter guard matches 1214 constant, refuses non
     try tmp.dir.deleteFile(io, "model/model-trunk-00.safetensors");
     try testing.expect(!isIncompatible1017AdapterForModel(a, io, model_dir, loop_dir));
     try testing.expect(hasBakedAdapter(io, model_dir));
-    try testing.expect(loop_spec.hasBakedAdapter(io, model_dir));
+    try testing.expect(@import("../loop_catalog.zig").hasBakedAdapter(io, model_dir));
 
     // 3. Synthetic catalog entry proves both require_known_incompatible=true (hasBakedAdapter)
     //    and require_known_incompatible=false (load guard) distinguish good (1017) vs bad (1214).
