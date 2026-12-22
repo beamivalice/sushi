@@ -2156,16 +2156,7 @@ const qwen4_offload_vtable: qwen4_qsa.OffloadVTable = .{
 /// safely before sparse QSA activates at `budget + ratio`.
 /// MTP head (`is_mtp == true`) crosses 64 tokens later than trunk so trunk is always bound first
 /// (matching `bindSlotForMtp` deterministically by `trunk_key` under multi-slot concurrency).
-pub fn offloadDeferTokens(cfg: *const trunk_mod.ModelConfig, is_mtp: bool) usize {
-    if (std.c.getenv("SUSHI_KV_OFFLOAD_BENCH_HYDRATE_TOKENS")) |raw| {
-        const s = std.mem.sliceTo(raw, 0);
-        if (s.len > 0 and !std.mem.eql(u8, s, "0")) return 256;
-    }
-    const budget: usize = cfg.indexer_budget;
-    if (budget == 0) return 256;
-    const margin: usize = if (is_mtp) 64 else 128;
-    return budget -| margin;
-}
+pub const offloadDeferTokens = qwen4_state.offloadDeferTokens;
 
 /// Whether a QSA layer entry at `(pos0, seq_len)` needs an offload slab slot.
 /// Short requests (`pos0 + seq_len <= offloadDeferTokens(cfg, is_mtp)`) stay dense even when

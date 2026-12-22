@@ -69,7 +69,7 @@ pub fn soloCostPriors(xfm: *const Trunk) ?drafter_rows.CostPriors {
 }
 
 pub fn testLoopCostPriors() !void {
-    const model = @import("dsv41_model.zig");
+    const model = @import("dsv41_types.zig");
     var xfm: Trunk = undefined;
     xfm.config = .{ .expert_resident = true };
     xfm.arch_state = .{};

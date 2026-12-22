@@ -1682,7 +1682,7 @@ pub fn forwardQwen4With(self: *Trunk, ctx: *ForwardCtx, token_ids: mlx.mlx_array
         }
         if (ctx.capture_hidden_all) |target_all| try capturePrefillHidden(self.s, target_all, h, settle);
 
-        const lm_logits_cap: ?c_int = if (ex.plans) |p| p.logits_rows else qwen4_plan.dry_logits_cap;
+        const lm_logits_cap: ?c_int = if (ex.plans) |p| p.logits_rows else qwen4_plan.dryLogitsCap().*;
         const lm_last_only = !ctx.skip_lm_head and seq_len > 1 and (if (lm_logits_cap) |cap| seq_len > cap else false);
         var head_seq_len = seq_len;
         if (lm_last_only) {
@@ -2311,7 +2311,7 @@ pub fn forwardQwen4PrefillRows(
             _ = mlx.mlx_array_free(logits);
         };
         var vocab: c_int = 0;
-        const logits_cap = if (ex.plans) |p| p.logits_rows else qwen4_plan.dry_logits_cap;
+        const logits_cap = if (ex.plans) |p| p.logits_rows else qwen4_plan.dryLogitsCap().*;
         var split_head = false;
         if (!all_skip_lm_head and self.head.linear == .trellis) {
             const joined_gemm = sushi_trellis.trunk.gemmRows(n, self.wideRows());

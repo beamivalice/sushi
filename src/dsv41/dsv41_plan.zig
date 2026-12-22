@@ -15,14 +15,14 @@ const log = @import("../log.zig");
 const model = @import("../model.zig");
 const tp = @import("../tp.zig");
 const cfg_mod = @import("dsv41_config.zig");
-const dsv41_model = @import("dsv41_model.zig");
-const dsv41_weights = @import("dsv41_weights.zig");
-const dsv41_moe = @import("dsv41_moe.zig");
-const dsv41_forward = @import("dsv41_forward.zig");
-const dsv41_kernels = @import("dsv41_kernels.zig");
-const dsv41_projection = @import("dsv41_projection.zig");
+const dsv41_model = @import("dsv41_forward_call.zig");
+const dsv41_weights = @import("dsv41_types.zig");
+const dsv41_moe = @import("dsv41_forward_call.zig");
+const dsv41_forward = @import("dsv41_forward_call.zig");
+const dsv41_kernels = @import("dsv41_forward_call.zig");
+const dsv41_projection = @import("dsv41_forward_call.zig");
 const ablation = @import("../ablation.zig");
-const mla = @import("dsv41_mla.zig");
+const mla = @import("dsv41_forward_call.zig");
 const store_mod = @import("dsv41_store.zig");
 const dsv41_bill = @import("dsv41_bill.zig");
 const expert_stream = @import("../expert_stream.zig");
@@ -864,7 +864,7 @@ fn measureProbe(m: *Model, p: *Plans, probe: Probe) !void {
 
 fn measureCached(m: *Model, p: *Plans, probe: Probe, cache: ?*DryStateCache) !void {
     // Unsharded adaptive drafts execute locally at full width; sharded STQ drafts probe across TP modes too.
-    if (m.adaptive_tp and tp.shared().planned_size > 1 and !@import("dsv41_mode.zig").dsparkSharded(m) and (probe.phase == .draft or probe.phase == .draft_batch)) return;
+    if (m.adaptive_tp and tp.shared().planned_size > 1 and !@import("dsv41_forward_call.zig").dsparkSharded(m) and (probe.phase == .draft or probe.phase == .draft_batch)) return;
     if (@import("builtin").is_test and m.adaptive_tp and tp.shared().planned_size > 1) sharded_probes_for_test.getPtr(probe.phase).* += 1;
     var passes = try recordCheckedCached(m, p.gpa, probe, p.reach, cache);
     defer passes.deinit();
@@ -895,7 +895,7 @@ pub fn record(m: *Model, gpa: std.mem.Allocator, reach: usize, chunk_max: usize,
 pub fn measureModes(m: *Model, args: anytype, comptime measure: anytype) !plan.region.Need {
     if (!m.adaptive_tp) return @call(.auto, measure, .{m} ++ args);
     if (tp.configured()) return error.Dsv41AdaptiveBusy;
-    const mode = @import("dsv41_mode.zig");
+    const mode = @import("dsv41_forward_call.zig");
     const saved = tp.shared().planned_size;
     defer tp.setPlannedSize(saved);
     try mode.rebindTpMode(m, 0, 1);
@@ -3612,7 +3612,7 @@ fn modelFlagsMask(m: *const Model, cache_bias_on: bool, tight_residency: bool) u
         m.fused and dsv41_kernels.hcExpandMode() == .fp32,
         m.fused and dsv41_kernels.hcExpandMode() == .tf32,
         m.fused and dsv41_kernels.hcExpandProbed(),
-        m.fused and !dsv41_kernels.shared().seg_ffn_in_off,
+        m.fused and !dsv41_kernels.kernelsShared().seg_ffn_in_off,
         m.prefetch_lead_rows > 0 and dsv41_moe.prefetchRow1OnFor(cache_bias_on, tight_residency),
         m.prefetch_lead_rows > 0 and dsv41_moe.prefetchRow1Early(),
         !m.attn_nax and dsv41_kernels.attnSmatOn(),
@@ -3938,18 +3938,24 @@ test "dsv41 plan: envelopeKeyFor invalidates when engine.cache_bias or expert_pl
     const mk: manifest.Key = .{ .scope = @splat('d'), .build = @splat('3') };
 
     {
-        const hooks = dsv41_kernels.test_hooks;
-        const tf32 = hooks.hcExpandTf32();
-        const fp32 = hooks.hcExpandFp32();
-        defer hooks.setHcExpand(tf32, fp32);
+        const kst = dsv41_kernels.kernelsShared();
+        const tf32 = kst.hc_expand_tf32;
+        const fp32 = kst.hc_expand_fp32;
+        defer {
+            kst.hc_expand_tf32 = tf32;
+            kst.hc_expand_fp32 = fp32;
+        }
         m.fused = true;
         defer m.fused = false;
-        hooks.setHcExpand(false, false);
+        kst.hc_expand_tf32 = false;
+        kst.hc_expand_fp32 = false;
         const chain = envelopeKeyFor(mk, &m, &eng, 4096, 1024, 4, false, false, 0, false);
-        hooks.setHcExpand(false, true);
+        kst.hc_expand_tf32 = false;
+        kst.hc_expand_fp32 = true;
         const wide_key = envelopeKeyFor(mk, &m, &eng, 4096, 1024, 4, false, false, 0, false);
         try t.expect(!std.mem.eql(u8, &chain, &wide_key));
-        hooks.setHcExpand(true, false);
+        kst.hc_expand_tf32 = true;
+        kst.hc_expand_fp32 = false;
         try t.expect(!std.mem.eql(u8, &wide_key, &envelopeKeyFor(mk, &m, &eng, 4096, 1024, 4, false, false, 0, false)));
     }
 
@@ -4004,20 +4010,22 @@ test "dsv41 plan: envelopeKeyFor invalidates when engine.cache_bias or expert_pl
 
     // Opt-in SMAT toggles invalidate envelopeKeyFor on non-NAX paths.
     {
-        const prev_attn = dsv41_kernels.attn_smat_override;
-        const prev_idx = dsv41_kernels.index_smat_override;
+        const attn_override = dsv41_kernels.attnSmatOverridePtr();
+        const idx_override = dsv41_kernels.indexSmatOverridePtr();
+        const prev_attn = attn_override.*;
+        const prev_idx = idx_override.*;
         defer {
-            dsv41_kernels.attn_smat_override = prev_attn;
-            dsv41_kernels.index_smat_override = prev_idx;
+            attn_override.* = prev_attn;
+            idx_override.* = prev_idx;
         }
-        dsv41_kernels.attn_smat_override = false;
-        dsv41_kernels.index_smat_override = false;
+        attn_override.* = false;
+        idx_override.* = false;
         const k_smat_off = envelopeKeyFor(mk, &m, &eng, 4096, 1024, 4, false, false, 0, false);
-        dsv41_kernels.attn_smat_override = true;
+        attn_override.* = true;
         const k_attn_smat = envelopeKeyFor(mk, &m, &eng, 4096, 1024, 4, false, false, 0, false);
         try t.expect(!std.mem.eql(u8, &k_smat_off, &k_attn_smat));
-        dsv41_kernels.attn_smat_override = false;
-        dsv41_kernels.index_smat_override = true;
+        attn_override.* = false;
+        idx_override.* = true;
         const k_idx_smat = envelopeKeyFor(mk, &m, &eng, 4096, 1024, 4, false, false, 0, false);
         try t.expect(!std.mem.eql(u8, &k_smat_off, &k_idx_smat));
         try t.expect(!std.mem.eql(u8, &k_attn_smat, &k_idx_smat));
@@ -4088,7 +4096,7 @@ test "dsv41 plan: per-mode fixed_sizes keeps CED-only large fixed asks from trig
 test "dsv41 engram: row-sharded TP2 and TP4 match unsharded bit-exact (plain and ablated)" {
     const t = std.testing;
     const sc_mod = @import("dsv41_scope.zig");
-    const w_mod = @import("dsv41_weights.zig");
+    const w_mod = @import("dsv41_types.zig");
     try mlx.requireGpu();
 
     const s = mlx.gpuStream();

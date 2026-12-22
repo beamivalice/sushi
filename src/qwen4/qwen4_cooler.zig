@@ -755,7 +755,7 @@ test "qwen4_store: ensureQsaLayerFixed trims replaced pooled and score buffers o
     const trunk_mod = @import("../trunk.zig");
     const qwen4_store = @import("qwen4_store.zig");
     const qwen4_qsa_state = @import("qwen4_qsa_state.zig");
-    const qwen4_qsa_select = @import("qwen4_qsa_select.zig");
+    const qwen4_fwd = @import("qwen4_forward_call.zig");
 
     const s = mlx.engine.stream();
     const scope = mlx.engine.enter(s);
@@ -764,9 +764,10 @@ test "qwen4_store: ensureQsaLayerFixed trims replaced pooled and score buffers o
     defer wide.end();
 
     // Force composed score bank path (non-NAX geometry) so score_buf replacement is also exercised.
-    const fused_was = qwen4_qsa_select.qsa_score_fused_override;
-    qwen4_qsa_select.qsa_score_fused_override = false;
-    defer qwen4_qsa_select.qsa_score_fused_override = fused_was;
+    const fused_ptr = qwen4_fwd.qsaScoreFusedOverridePtr();
+    const fused_was = fused_ptr.*;
+    fused_ptr.* = false;
+    defer fused_ptr.* = fused_was;
 
     const cfg: ModelConfig = .{ .model_type = "qwen4_exp", .indexer_head_dim = 128, .indexer_n_heads = 4, .indexer_compress_ratio = 4, .indexer_budget = 2048 };
     var entries: [3]trunk_mod.SSMCacheEntry = undefined;

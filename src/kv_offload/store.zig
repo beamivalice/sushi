@@ -26,6 +26,7 @@ const builtin = @import("builtin");
 const io_util = @import("../io_util.zig");
 const governor_mod = @import("../ssd_io_governor.zig");
 const timeline = @import("../timeline_trace.zig");
+const types = @import("types.zig");
 const expectError = @import("../test_expect.zig").expectError;
 
 const c = std.c;
@@ -75,12 +76,11 @@ pub const Options = struct {
     live_instance_id: u64 = 0,
 };
 
-var next_live_instance_id: std.atomic.Value(u64) = .init(1);
-
 /// Returns a process-unique non-zero instance tag for namespaced live delta files.
 pub fn nextLiveInstanceId() u64 {
-    const id = next_live_instance_id.fetchAdd(1, .monotonic);
-    return if (id == 0) next_live_instance_id.fetchAdd(1, .monotonic) else id;
+    const counter = types.next_live_instance_id_cell.get();
+    const id = counter.fetchAdd(1, .monotonic);
+    return if (id == 0) counter.fetchAdd(1, .monotonic) else id;
 }
 
 fn currentPid() u32 {

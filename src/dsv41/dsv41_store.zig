@@ -26,7 +26,7 @@ pub const ci = sc_mod.ci;
 pub const SharedState = struct {
     store_grows: u64 = 0,
 };
-pub const state_cell = shared_cell.SharedOwned(.dsv41, SharedState, "dsv41_store_state", .{});
+pub const state_cell = shared_cell.SharedOwned(.dsv41_forward, SharedState, "dsv41_store_state", .{});
 pub inline fn shared() *SharedState {
     return state_cell.get();
 }

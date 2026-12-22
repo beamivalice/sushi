@@ -610,7 +610,7 @@ test "qwen4 STQ MTP cost surface covers NAX and non-NAX, reranked and unreranked
     // Live resolver covers both `qwen4_exp` (512E/top10) and `qwen4_moe` (256E/top8) on NAX and non-NAX.
     if (!mlx.noGpuBackend()) {
         const s = mlx.gpuStream();
-        var mtp_stub: @import("qwen4_mtp.zig").Qwen4Mtp = undefined;
+        var mtp_stub: qwen4_state.Qwen4Mtp = undefined;
         mtp_stub.rerank = .{
             .q = .{ .w = .{}, .s = .{}, .b = .{} },
             .bits = 2,
@@ -658,7 +658,7 @@ test "qwen4 loop-aware cost prior scales draft and sync by base_layers / loop_vi
 
     if (!mlx.noGpuBackend()) {
         const s = mlx.gpuStream();
-        var mtp_stub: @import("qwen4_mtp.zig").Qwen4Mtp = undefined;
+        var mtp_stub: qwen4_state.Qwen4Mtp = undefined;
         mtp_stub.rerank = .{
             .q = .{ .w = .{}, .s = .{}, .b = .{} },
             .bits = 2,

@@ -1827,7 +1827,7 @@ test "dsv41 loop wire: shared-folded LoRA rides resident adapted layers (shared_
 
         try loop_ops.warmLoopPipelines(dsv41_model.stateStream(m), m.act);
         try dsv41_warm.warmKernelsFor(m, .all);
-        if (dsv41_state.stqExpertsOf(&served.xfm)) |st| try st.warmDecodeFallback(m);
+        if (dsv41_state.stqExpertsOf(&served.xfm)) |st| try @import("dsv41_stream.zig").StqStream.fromOpaque(st).warmDecodeFallback(m);
 
         const li: usize = lp.meta.core_start;
         const ly = &m.layers[li];
@@ -1913,7 +1913,7 @@ test "dsv41 loop wire: shared-folded LoRA rides resident adapted layers (shared_
             try testing.expectEqualSlices(f32, got_sum_exp, got_folded);
 
             // 3. Unfused sharedExpert + moeDecodeClampedWith reference (via stqRoutedNoLora) matches within tight tolerance.
-            const stq_stream = dsv41_state.stqExpertsOf(&served.xfm).?;
+            const stq_stream = @import("dsv41_stream.zig").StqStream.fromOpaque(dsv41_state.stqExpertsOf(&served.xfm).?);
             const rb = &stq_stream.engine.layers[li].grouped.?.cache_ragged;
             const map = stq_stream.engine.layers[li].resident_map;
             const local = try sc.take(map, try sc.astype(r.idx, .int32), 0);

@@ -279,7 +279,7 @@ test "dsv41 plan: borrow-as-alias shares arena tail across wide prefill and narr
     const m = pack.mdl;
     try testing.expect(m.cfg.layers > 4);
     const stq = dsv41_state.stqExpertsOf(pack.loaded.xfm) orelse return error.MissingExpertStream;
-    const engine = stq.engine;
+    const engine = @import("dsv41_forward_call.zig").stqStreamEngine(stq);
     engine.borrow_from = 4;
 
     const own = dsv41_model.ownBegin(m);
@@ -440,7 +440,7 @@ test "dsv41 plan: resident planBuild skips tail aliasing and performs zero SSD f
         const m = pack.mdl;
         try testing.expect(m.cfg.layers > 4);
         const stq = dsv41_state.stqExpertsOf(pack.loaded.xfm) orelse return error.MissingExpertStream;
-        const engine = stq.engine;
+        const engine = @import("dsv41_forward_call.zig").stqStreamEngine(stq);
         try testing.expect(engine.plan.resident);
         engine.borrow_from = 4;
 
@@ -526,7 +526,7 @@ test "dsv41 plan: mid-wide abort and sample_plan.begin both release the wide-are
         const m = pack.mdl;
         try testing.expect(m.cfg.layers > 4);
         const stq = dsv41_state.stqExpertsOf(pack.loaded.xfm) orelse return error.MissingExpertStream;
-        const engine = stq.engine;
+        const engine = @import("dsv41_forward_call.zig").stqStreamEngine(stq);
         engine.borrow_from = 4;
 
         const own = dsv41_model.ownBegin(m);
@@ -1265,7 +1265,7 @@ test "dsv41 plan: streamed STQ wide split-bank dry recording covers two-chunk wi
     defer pack.deinit();
     const m = pack.mdl;
     const stq = dsv41_state.stqExpertsOf(pack.loaded.xfm) orelse return error.MissingExpertStream;
-    const engine = stq.engine;
+    const engine = @import("dsv41_forward_call.zig").stqStreamEngine(stq);
     try testing.expect(!engine.plan.resident);
     const gl0 = engine.layers[0].grouped orelse return error.MissingExpertStream;
     try testing.expect(gl0.cache_ragged.count > 1);
@@ -1616,7 +1616,7 @@ test "dsv41 macro: GPU run() matches chunked wideState+wideAhead for both final 
     defer pack.deinit();
     const m = pack.mdl;
     const stq = dsv41_state.stqExpertsOf(pack.loaded.xfm) orelse return error.MissingExpertStream;
-    const engine = stq.engine;
+    const engine = @import("dsv41_forward_call.zig").stqStreamEngine(stq);
     try testing.expect(!engine.plan.resident);
     const split = m.ced_split orelse return error.SkipZigTest;
     try testing.expect(split > 0 and split < m.cfg.layers);
@@ -1813,7 +1813,7 @@ test "dsv41 macro: GPU cross-sub-batch tail concat (last_sb.len < window) with w
     defer pack.deinit();
     const m = pack.mdl;
     const stq = dsv41_state.stqExpertsOf(pack.loaded.xfm) orelse return error.MissingExpertStream;
-    const engine = stq.engine;
+    const engine = @import("dsv41_forward_call.zig").stqStreamEngine(stq);
     try testing.expect(!engine.plan.resident);
     const split = m.ced_split orelse return error.SkipZigTest;
     try testing.expect(split > 0 and split < m.cfg.layers);
@@ -1899,7 +1899,7 @@ test "dsv41 macro: GPU vision parity matches chunked wideState+wideAhead across 
     defer pack.deinit();
     const m = pack.mdl;
     const stq = dsv41_state.stqExpertsOf(pack.loaded.xfm) orelse return error.MissingExpertStream;
-    const engine = stq.engine;
+    const engine = @import("dsv41_forward_call.zig").stqStreamEngine(stq);
     try testing.expect(!engine.plan.resident);
     const split = m.ced_split orelse return error.SkipZigTest;
     try testing.expect(split > 0 and split < m.cfg.layers);
@@ -2137,7 +2137,7 @@ test "dsv41 plan: dry-measured unaliased wideAhead and wideState skip tail lease
     const m = pack.mdl;
     try testing.expect(m.cfg.layers > 4);
     const stq = dsv41_state.stqExpertsOf(pack.loaded.xfm) orelse return error.MissingExpertStream;
-    const engine = stq.engine;
+    const engine = @import("dsv41_forward_call.zig").stqStreamEngine(stq);
     engine.borrow_from = 4;
 
     const own = dsv41_model.ownBegin(m);

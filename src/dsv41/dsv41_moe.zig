@@ -21,6 +21,7 @@ const prefetch_cand_max = prefetch_mod.Prefetcher.cand_max;
 const loop_mod = @import("dsv41_loop.zig");
 const loop_ops = @import("../tensor/loop_ops.zig");
 const w_mod = @import("dsv41_weights.zig");
+const types = @import("dsv41_types.zig");
 const projection = @import("dsv41_projection.zig");
 const catalog = @import("../metallib_resolve_abi.zig");
 const metal_def = @import("../metal_def.zig");
@@ -159,7 +160,6 @@ fn engramPackMetallibReadyUncached(odt: catalog.Dtype, kdt: catalog.Dtype, ablat
 }
 
 const A = sc_mod.A;
-const S = sc_mod.S;
 const Scope = sc_mod.Scope;
 const none = sc_mod.none;
 const dim = sc_mod.dim;
@@ -169,7 +169,6 @@ const Config = cfg_mod.Config;
 const Bank = w_mod.Bank;
 const Layer = w_mod.Layer;
 const EngramLayer = w_mod.EngramLayer;
-const DsparkW = w_mod.DsparkW;
 const Experts = w_mod.Experts;
 const Expand = w_mod.Expand;
 const SharedLayer = w_mod.SharedLayer;
@@ -177,9 +176,6 @@ const SharedOp = w_mod.SharedOp;
 const Shared = w_mod.Shared;
 const HcMix = w_mod.HcMix;
 const Unresolved = w_mod.Unresolved;
-const Inflight = w_mod.Inflight;
-const Trace = w_mod.Trace;
-const Profile = w_mod.Profile;
 const TapSink = w_mod.TapSink;
 const NARROW_ROWS = w_mod.NARROW_ROWS;
 const JOINED_NARROW_ROWS = w_mod.JOINED_NARROW_ROWS;
@@ -195,81 +191,14 @@ pub const SharedState = struct {
     prefetch_predicted: u64 = 0,
     engram_diag_last: std.Io.Timestamp = .{ .nanoseconds = 0 },
 };
-pub const state_cell = shared_cell.SharedOwned(.dsv41, SharedState, "dsv41_moe_state", .{});
+pub const state_cell = shared_cell.SharedOwned(.dsv41_forward, SharedState, "dsv41_moe_state", .{});
 pub inline fn shared() *SharedState {
     return state_cell.get();
 }
 
-pub const EngramShard = struct {
-    rank: usize,
-    size: usize,
-    sim: bool = false,
-    /// The Engram rows handed in are this rank's own shard (`L / size` rows of the shard's span, in span order), not
-    /// the whole span's. A caller that cannot shard then has no rows to apply and gets `error.EngramShard`.
-    rows_local: bool = false,
-};
-
-/// Read-only view of `Model` carried into router, MoE, Engram, and speculative settle operations so
-/// `dsv41_moe.zig` stays strictly below `dsv41_model.zig`.
-pub const MoeCtx = struct {
-    ablation: ?@import("../ablation.zig").Active = null,
-    gpa: std.mem.Allocator,
-    s: S,
-    cfg: *const Config,
-    layers: []const Layer,
-    experts: *const Experts,
-    dspark: ?*const DsparkW,
-    act: mlx.mlx_dtype,
-    fused: bool,
-    shared_fold: bool,
-    sync_layers: bool,
-    route_spec: bool,
-    route_spec_rebuilds: u32,
-    prefetch_lead_rows: u8,
-    prefetch_n: u8,
-    prefetch_m: u8,
-    pipe_depth: usize,
-    rows: exl3.project_rows.Mode,
-    prefill_int8: bool,
-    engram_shard: ?EngramShard = null,
-    trace: ?*Trace,
-    tap: ?TapSink,
-    profile: ?*Profile,
-    loop_meta: ?loop_mod.Meta = null,
-    loop_depth: usize = 1,
-
-    pub fn scope(self: MoeCtx) Scope {
-        return .{ .a = self.gpa, .s = self.s, .rows = self.rows, .prefill_int8 = self.prefill_int8 };
-    }
-
-    pub fn fusedOn(self: MoeCtx, sc: *const Scope) bool {
-        return self.fused and mlx.streamIsGpu(sc.s);
-    }
-
-    pub fn prof(self: MoeCtx, rows_n: usize) ?*Profile {
-        return w_mod.profFor(self.profile, rows_n);
-    }
-
-    pub fn sharedLayer(self: MoeCtx, li: usize, expand: ?Expand) SharedLayer {
-        return .{
-            .ly = &self.layers[li],
-            .li = li,
-            .act = self.act,
-            .fused = self.fused,
-            .swiglu_limit = self.cfg.swiglu_limit,
-            .tap = self.tap,
-            .expand = expand,
-        };
-    }
-};
-
-/// Mutable pipeline ring view for async layer submission and draining.
-pub const PipeCtx = struct {
-    s: S,
-    pipe: *Inflight,
-    pipe_depth: usize,
-    drain_fault: if (builtin.is_test) *?anyerror else void,
-};
+pub const EngramShard = types.EngramShard;
+pub const MoeCtx = types.MoeCtx;
+pub const PipeCtx = types.PipeCtx;
 
 pub const BosKind = w_mod.BosKind;
 pub const BosBias = w_mod.BosBias;
@@ -830,7 +759,7 @@ fn stqRoutedEarlyWith(sc: *Scope, dec: exl3.format.Decode, limit: c_int, rb: *co
             const out_dt: mlx.mlx_dtype = if (tp.on()) sl.act else .float32;
             if (try routedWithShared(sc, sl, out_dt, limit, rb, x, flat, scores, k, expand, keep, allow_shared_lora)) |y| return sc.reshape(y, if (expand) |e| mlx.getShape(e.x) else &.{ ci(L), ci(dim(x, 1)) });
         }
-        const sy = try sh_op.value(sc, x);
+        const sy = try w_mod.sharedOpValue(sh_op, sc, x);
         const keep_sh_f32: ?A = if (keep != null and !tp.on() and L <= exl3.kernels.DECODE_ROWS_MAX and mlx.mlx_array_dtype(x) == .bfloat16)
             try sc.astype(sy, .float32)
         else
@@ -847,7 +776,7 @@ fn stqRoutedEarlyWith(sc: *Scope, dec: exl3.format.Decode, limit: c_int, rb: *co
     if (sh_op == .layer) {
         if (try prefillWithShared(sc, sh_op.layer, limit, rb, x, flat, scores, k, early)) |y| return y;
     }
-    const sy = try sh_op.value(sc, x);
+    const sy = try w_mod.sharedOpValue(sh_op, sc, x);
     exl3.kernels.setDecodeParams(dec);
     const y = try sc.astype(try sc.keep(try exl3.rate_groups.moePrefillEarly(sc.s, x, rb, flat, scores, k, limit, early)), .float32);
     return sc.add(y, try sc.astype(sy, .float32));
@@ -869,7 +798,7 @@ pub fn stqRoutedStaged(sc: *Scope, dec: exl3.format.Decode, limit: c_int, x: A, 
             if (try exl3.rate_groups.moePrefillSharedFusedStagedTo(sc.s, x, flat, scores, k, limit, se, stages, out_dt)) |y| return try sc.keep(y);
         }
     }
-    const sy = try sh_op.value(sc, x);
+    const sy = try w_mod.sharedOpValue(sh_op, sc, x);
     exl3.kernels.setDecodeParams(dec);
     const y = try sc.astype(try sc.keep(try exl3.rate_groups.moePrefillStaged(sc.s, x, flat, scores, k, limit, stages)), .float32);
     return sc.add(y, try sc.astype(sy, .float32));
@@ -1068,318 +997,10 @@ pub fn moe(sc: *Scope, ctx: MoeCtx, li: usize, h: A, sh: *Shared, r: kernels.Rou
 ///     with a full subsequent 2-layer CB flying on the GPU before settling the prior CB).
 ///   - Isolated single miss soft-decays `D = 4 -> D = 3` instead of collapsing subsequent layers to `D = 1`.
 /// - Independent of layer index `li`, so Loop-3 core pass wraparound (`35 -> 24`) never shrinks the budget.
-pub const SpecGate = struct {
-    pub const window_len: u8 = 10;
-    pub const cooldown_init: u8 = 8;
-    pub const cooldown_max: u8 = 32;
-    pub const resident_reset_run: u8 = 4;
-    pub const max_spec_depth: usize = 4;
-    pub const warm_spec_depth: usize = 3;
-    pub const warm_min_samples: u8 = 4;
-    pub const deep_streak_min: u8 = 8;
-    pub const deep_cb_stride: usize = 2;
-    pub const ema_window: u8 = 16;
-    pub const ema_scale: u16 = 16384;
-    /// ~20.0% miss rate (`3277 / 16384 = 20.001%`): upper bound for `D = 3, K = 1`.
-    pub const warm_miss_max_q14: u16 = 3277;
-    /// ~4.0% miss rate (`655 / 16384 = 3.998%`): strict upper bound for `D = 4, K = 2`.
-    pub const hot_miss_max_q14: u16 = 655;
-    /// Short-term burst guards: `>= 3` misses in last `<= 10` layers or `>= 2` back-to-back misses drop to `D = 1`.
-    pub const burst_window_misses: u8 = 3;
-    pub const burst_miss_streak: u8 = 2;
-
-    /// Bitmask of the last `window_n` settled speculative layers (bit 0 = newest; 1 = miss/rollback, 0 = hit).
-    window: u16 = 0,
-    window_n: u8 = 0,
-    /// Total rollbacks observed in this forward.
-    rollbacks: u32 = 0,
-    /// Total speculative hits settled in this forward.
-    settled_hits: u32 = 0,
-    /// Streamed layers still to skip before probing speculation again (`0` = active).
-    cooldown: u8 = 0,
-    /// Next cooldown length if a probe misses (`cooldown_init`, doubling up to `cooldown_max`).
-    next_cooldown: u8 = cooldown_init,
-    /// True after a cooldown expires until the single probe layer settles.
-    probing: bool = false,
-    /// Consecutive resident layers observed while cooled down.
-    resident_run: u8 = 0,
-    /// Consecutive speculative hits since cold start or the last miss (carried across forwards via `SpecHistory`).
-    hit_streak: u8 = 0,
-    /// Consecutive speculative misses in this forward (triggers burst drop to `D = 1` at `burst_miss_streak`).
-    miss_streak: u8 = 0,
-    /// Expanding-mean (`samples < ema_window`) -> EMA (`alpha = 1 / ema_window`) layer-miss rate in `0..ema_scale`.
-    miss_ema: u16 = 0,
-    /// Settled layer sample count capped at `ema_window` (`0..ema_window`).
-    samples: u8 = 0,
-
-    fn updateEma(self: *SpecGate, is_miss: bool) void {
-        if (self.samples < ema_window) self.samples += 1;
-        const denom: u32 = self.samples;
-        const cur: u32 = self.miss_ema;
-        if (is_miss) {
-            const diff: u32 = @as(u32, ema_scale) - cur;
-            if (diff > 0) {
-                const step: u32 = @max(@as(u32, 1), (diff + denom / 2) / denom);
-                self.miss_ema = @intCast(@min(@as(u32, ema_scale), cur + step));
-            }
-        } else if (cur > 0) {
-            const step: u32 = @max(@as(u32, 1), (cur + denom / 2) / denom);
-            self.miss_ema = @intCast(cur -| step);
-        }
-    }
-
-    /// Pure query (side-effect-free): whether the current streamed layer may queue speculatively.
-    pub fn canSpec(self: *const SpecGate, limit: usize) bool {
-        if (plan_api.current().mode == .dry) return true;
-        if (limit == 0) return false;
-        if (limit == std.math.maxInt(u32) or limit == std.math.maxInt(usize)) return true;
-        return self.cooldown == 0;
-    }
-
-    /// Adaptive speculative pipeline depth (`1`, `3`, or `max_spec_depth = 4`):
-    /// - `.dry` mode always returns `max_spec_depth` (`4`) so D97 static-bill planning measures the exact peak.
-    /// - Cold start (`samples < 4`), cooldown/probe, burst misses, or high miss rate (`> 20%`): `1` (`K = 1`).
-    /// - Warm streamed regime (`<= 20%` EMA, including soft decay after an isolated miss): `3` (`K = 1`).
-    /// - Ultra-hot near-0-miss regime (`< 4%` EMA and `hit_streak >= 8`): `4` (`K = 2`).
-    pub fn targetDepth(self: *const SpecGate) usize {
-        if (plan_api.current().mode == .dry) return max_spec_depth;
-        if (self.cooldown > 0 or self.probing) return 1;
-        if (self.samples < warm_min_samples) return 1;
-        if (self.miss_streak >= burst_miss_streak) return 1;
-        if (@popCount(self.window) >= burst_window_misses) return 1;
-        if (self.miss_ema > warm_miss_max_q14) return 1;
-        if (self.miss_ema < hot_miss_max_q14 and self.hit_streak >= deep_streak_min) return max_spec_depth;
-        return warm_spec_depth;
-    }
-
-    /// Multi-layer CB coalescing stride `K` (`1` or `deep_cb_stride = 2`) for streamed speculative layers.
-    /// Coalescing `K` layers per CB requires `eff >= 2 * K` ring slots so a complete subsequent `K`-layer CB is
-    /// submitted and flying on the GPU before settling the oldest entry of the prior CB (avoiding GPU queue drains).
-    pub fn cbStride(self: *const SpecGate, max_depth: usize) usize {
-        const eff = @min(self.targetDepth(), max_depth);
-        return if (eff >= 2 * deep_cb_stride) deep_cb_stride else 1;
-    }
-
-    /// Records a settled speculative layer that kept its queued output (no rollback).
-    pub fn noteHit(self: *SpecGate) void {
-        self.resident_run = 0;
-        self.settled_hits +|= 1;
-        self.hit_streak +|= 1;
-        self.miss_streak = 0;
-        self.updateEma(false);
-        if (self.probing) {
-            self.probing = false;
-            self.next_cooldown = cooldown_init;
-            self.window = 0;
-            self.window_n = 1;
-            return;
-        }
-        const mask: u16 = (@as(u16, 1) << window_len) - 1;
-        self.window = (self.window << 1) & mask;
-        if (self.window_n < window_len) self.window_n += 1;
-    }
-
-    /// Records a settled speculative layer that missed the cache map and required an exact settle/rebuild.
-    pub fn noteMiss(self: *SpecGate, limit: usize) void {
-        self.rollbacks +|= 1;
-        self.resident_run = 0;
-        self.hit_streak = 0;
-        self.miss_streak +|= 1;
-        self.updateEma(true);
-        if (plan_api.current().mode == .dry or limit == std.math.maxInt(u32) or limit == std.math.maxInt(usize)) return;
-        if (limit == 0) {
-            self.cooldown = cooldown_max;
-            return;
-        }
-        if (self.probing) {
-            self.probing = false;
-            self.cooldown = self.next_cooldown;
-            self.next_cooldown = @min(cooldown_max, self.next_cooldown *| 2);
-            return;
-        }
-        const mask: u16 = (@as(u16, 1) << window_len) - 1;
-        self.window = ((self.window << 1) | 1) & mask;
-        if (self.window_n < window_len) self.window_n += 1;
-        const miss_cap: u8 = @intCast(@min(@as(usize, window_len), limit + 2));
-        if (self.rollbacks >= limit and @popCount(self.window) >= miss_cap) {
-            self.cooldown = self.next_cooldown;
-            self.next_cooldown = @min(cooldown_max, self.next_cooldown *| 2);
-            const win_rate: u16 = @intCast((@as(u32, @popCount(self.window)) * ema_scale) / @max(@as(u32, self.window_n), 1));
-            if (win_rate > self.miss_ema) self.miss_ema = win_rate;
-        }
-    }
-
-    /// Advances cooldown by one skipped streamed layer; arms a single-layer probe when cooldown reaches zero.
-    pub fn noteSkipped(self: *SpecGate) void {
-        if (self.cooldown > 0) {
-            self.cooldown -= 1;
-            if (self.cooldown == 0) self.probing = true;
-        }
-    }
-
-    /// Records a resident layer (`residentLayer == true`): crossing a resident band (`>= resident_reset_run` layers)
-    /// clears stale prelude cooldown so the next streamed band (e.g. coda) gets a fresh recovery probe.
-    pub fn noteResident(self: *SpecGate) void {
-        if (self.cooldown > 0) {
-            self.resident_run +|= 1;
-            if (self.resident_run >= resident_reset_run) {
-                self.cooldown = 0;
-                self.probing = true;
-                self.next_cooldown = cooldown_init;
-                self.resident_run = 0;
-            }
-        }
-    }
-};
-
-/// Cross-forward speculative routing history persisted on `Model` (streamed loads only; zero GPU memory).
-/// Seeds each forward's `SpecGate` with the smoothed layer-miss regime (`miss_ema`, `samples`, `hit_streak`) while
-/// keeping per-forward `rollbacks = 0`, `cooldown = 0`, `probing = false`, `window = 0`, and `miss_streak = 0` so
-/// steady-state forwards start immediately at `D = 3` or `D = 4` on Layer 0 and cold prompt shifts recover cleanly.
-pub const SpecHistory = struct {
-    miss_ema: u16 = 0,
-    samples: u8 = 0,
-    hit_streak: u8 = 0,
-
-    pub fn seed(self: SpecHistory) SpecGate {
-        return .{
-            .miss_ema = self.miss_ema,
-            .samples = self.samples,
-            .hit_streak = self.hit_streak,
-        };
-    }
-
-    pub fn record(self: *SpecHistory, sg: *const SpecGate) void {
-        if (plan_api.current().mode == .dry) return;
-        if (sg.settled_hits == 0 and sg.rollbacks == 0) return;
-        self.miss_ema = sg.miss_ema;
-        self.samples = sg.samples;
-        self.hit_streak = sg.hit_streak;
-    }
-
-    pub fn reset(self: *SpecHistory) void {
-        self.* = .{};
-    }
-};
-
-/// Whether a speculative streamed layer rides the open multi-layer CB instead of committing its own CB:
-/// active when `cb_stride > 1`, not the last layer of the `K`-layer batch, and the immediately following
-/// layer is also eligible to continue speculation without a drain boundary.
-pub fn shouldRideSpecCB(cb_stride: usize, batch_pos: usize, next_can_spec: bool) bool {
-    return cb_stride > 1 and (batch_pos + 1) < cb_stride and next_can_spec;
-}
-
-/// Fixed-capacity FIFO ring (`SpecGate.max_spec_depth`) of in-flight speculative layers with LIFO rollback
-/// (`popBack`), fixed `State.spec_undo` slot-0 arbitration, and multi-layer CB batch tracking.
-pub fn SpecRing(comptime Entry: type) type {
-    return struct {
-        const Self = @This();
-        pub const cap: usize = SpecGate.max_spec_depth;
-
-        entries: [cap]Entry = undefined,
-        head: usize = 0,
-        len: usize = 0,
-        /// True while some live entry in `entries` currently owns `State.spec_undo` (fixed slot 0).
-        fixed_undo_busy: bool = false,
-        /// Count of consecutive speculative layers currently riding the open CB (`0..cb_stride-1`).
-        cb_batch_pos: usize = 0,
-
-        pub fn isEmpty(self: *const Self) bool {
-            return self.len == 0;
-        }
-
-        pub fn front(self: *Self) ?*Entry {
-            if (self.len == 0) return null;
-            return &self.entries[self.head];
-        }
-
-        pub fn frontConst(self: *const Self) ?*const Entry {
-            if (self.len == 0) return null;
-            return &self.entries[self.head];
-        }
-
-        pub fn back(self: *Self) ?*Entry {
-            if (self.len == 0) return null;
-            return &self.entries[(self.head + self.len - 1) % cap];
-        }
-
-        pub fn backConst(self: *const Self) ?*const Entry {
-            if (self.len == 0) return null;
-            return &self.entries[(self.head + self.len - 1) % cap];
-        }
-
-        pub fn atConst(self: *const Self, idx: usize) *const Entry {
-            std.debug.assert(idx < self.len);
-            return &self.entries[(self.head + idx) % cap];
-        }
-
-        /// Reserves fixed `State.spec_undo` slot 0 if free; returns true iff caller owns slot 0.
-        pub fn acquireFixedUndo(self: *Self) bool {
-            if (self.fixed_undo_busy) return false;
-            self.fixed_undo_busy = true;
-            return true;
-        }
-
-        /// Releases fixed `State.spec_undo` slot 0 when `used` is true.
-        pub fn releaseFixedUndo(self: *Self, used: bool) void {
-            if (used) self.fixed_undo_busy = false;
-        }
-
-        pub fn push(self: *Self, entry: Entry) void {
-            std.debug.assert(self.len < cap);
-            self.entries[(self.head + self.len) % cap] = entry;
-            self.len += 1;
-        }
-
-        pub fn popFront(self: *Self) ?Entry {
-            if (self.len == 0) return null;
-            const e = self.entries[self.head];
-            self.head = (self.head + 1) % cap;
-            self.len -= 1;
-            if (e.uses_fixed_undo) self.fixed_undo_busy = false;
-            if (self.len == 0) self.cb_batch_pos = 0;
-            return e;
-        }
-
-        pub fn popBack(self: *Self) ?Entry {
-            if (self.len == 0) return null;
-            self.len -= 1;
-            const e = self.entries[(self.head + self.len) % cap];
-            if (e.uses_fixed_undo) self.fixed_undo_busy = false;
-            if (self.len == 0) self.cb_batch_pos = 0;
-            return e;
-        }
-
-        /// Drops the `Undo` held by `front()` once it becomes the oldest live entry (nothing earlier can roll it back).
-        pub fn dropFrontUndo(self: *Self) void {
-            const e = self.front() orelse return;
-            if (e.uses_fixed_undo) {
-                self.fixed_undo_busy = false;
-                e.uses_fixed_undo = false;
-            }
-            e.dropUndo();
-        }
-
-        /// Marks every live entry's `idx` as submitted once the open CB commits, resetting `cb_batch_pos`.
-        pub fn markAllSubmitted(self: *Self) void {
-            for (0..self.len) |i| {
-                self.entries[(self.head + i) % cap].idx_submitted = true;
-            }
-            self.cb_batch_pos = 0;
-        }
-
-        pub fn deinit(self: *Self) void {
-            while (self.popBack()) |entry| {
-                var e = entry;
-                e.deinit();
-            }
-            self.head = 0;
-            self.len = 0;
-            self.fixed_undo_busy = false;
-            self.cb_batch_pos = 0;
-        }
-    };
-}
+pub const SpecGate = types.SpecGate;
+pub const SpecHistory = types.SpecHistory;
+pub const shouldRideSpecCB = types.shouldRideSpecCB;
+pub const SpecRing = types.SpecRing;
 
 /// Resident layers a streamed forward coalesces into one command buffer before handing it over: `12` layers per CB is
 /// one uninterrupted burst through a Loop-3 core pass instead of three, and the GPU DVFS governor ramps on a queue that

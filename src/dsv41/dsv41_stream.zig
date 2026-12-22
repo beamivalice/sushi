@@ -70,7 +70,7 @@ pub const Stream = struct {
     fn applyOpaque(ctx: *anyopaque, sc: *Scope, layer: usize, x: A, idx: A, wts: A, _: A, _: A, shared: ?w_mod.SharedOp) anyerror!A {
         const self: *Stream = @ptrCast(@alignCast(ctx));
         const y = try self.apply(sc, layer, x, idx, wts);
-        return if (shared) |op| sc.add(y, try sc.astype(try op.value(sc, x), .float32)) else y;
+        return if (shared) |op| sc.add(y, try sc.astype(try w_mod.sharedOpValue(op, sc, x), .float32)) else y;
     }
 
     fn leaseOpaque(ctx: *anyopaque, sc: *Scope, layer: usize, idx: A) anyerror!w_mod.Experts.Lease {
@@ -233,6 +233,10 @@ pub const StqStream = struct {
     verify_row_surv: [cfg_mod.ring_slack]f32 = ([1]f32{1.0} ++ @as([cfg_mod.ring_slack - 1]f32, @splat(0.0))),
     ev_zmsc_clamped_rounds: u64 = 0,
     ev_zmsc_clamped_layers: u64 = 0,
+
+    pub fn fromOpaque(op: *@import("dsv41_types.zig").StqStreamOpaque) *StqStream {
+        return @ptrCast(@alignCast(op));
+    }
 
     pub fn deinit(self: *StqStream) void {
         self.picks.deinit(self.engine.allocator);

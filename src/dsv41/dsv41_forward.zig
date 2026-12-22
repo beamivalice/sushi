@@ -19,7 +19,6 @@ const loop_mod = @import("dsv41_loop.zig");
 const loop_ops = @import("../tensor/loop_ops.zig");
 const plan_api = @import("../tensor/plan/plan_api.zig");
 const tp = @import("../tp.zig");
-const sampler = @import("../sampler.zig");
 const sampler_draw = @import("../sampler_draw.zig");
 const spec_commit = @import("../spec_commit.zig");
 const random = @import("../tensor/random.zig");
@@ -52,7 +51,8 @@ const VisionRows = dsv41_model.VisionRows;
 /// One request in a joined forward: its own state, the ids it steps by, and whether LoopCD-Hidden applies to its rows.
 const projection = @import("dsv41_projection.zig");
 
-pub const Seg = struct { request: *Request, ids: []const u32, loop_cd: bool = true };
+const types = @import("dsv41_types.zig");
+pub const Seg = types.Seg;
 
 /// Advances each request of `segs` by its `ids` (1 row for plain decode, or `1..ring_slack` rows for grouped DSpark
 /// verify) in one forward, and returns the logits of every row (f32 `[sum(sg.ids.len), vocab]` in `segs` order; the
@@ -1239,26 +1239,10 @@ fn commitMainJoined(sc: *Scope, m: *Model, passes: []Pass) !bool {
 /// A drafted block: `ids[0]` the token the draft started from and `ids[1..]` its `block` picks; with the heads' rows
 /// on the host when asked for (`logits` `[block, vocab]`, the Markov-biased scores each pick came from; `logits_gpu`
 /// `[block, vocab]` f32 on GPU for zero-copy stochastic verification; `conf` `[block]`, the confidence head's logit of each).
-pub const Draft = struct {
-    gpa: std.mem.Allocator,
-    ids: []u32,
-    logits: []f32,
-    logits_gpu: A = none,
-    conf: []f32,
-
-    pub fn deinit(self: *Draft) void {
-        self.gpa.free(self.ids);
-        self.gpa.free(self.logits);
-        if (self.logits_gpu.ctx != null) {
-            _ = mlx.mlx_array_free(self.logits_gpu);
-            self.logits_gpu = none;
-        }
-        self.gpa.free(self.conf);
-    }
-};
+pub const Draft = types.Draft;
 
 /// What `draft` hands back besides the picks: the confidence logits only (serving), or also the biased scores (tests).
-pub const Heads = enum { none, conf, full };
+pub const Heads = types.Heads;
 
 pub fn draft(m: *Model, t1: u32, with_heads: bool) !Draft {
     return draftHeads(m, t1, if (with_heads) .full else .none);
@@ -1273,11 +1257,7 @@ pub fn draftHeads(m: *Model, t1: u32, heads_wanted: Heads) !Draft {
 
 /// Stochastic drafting parameters for `draftMeasuredSampled`: samples each Markov token `d_k ~ Q_k`
 /// using the request's sampling filters and feeds the sampled token into Markov step `k + 1`.
-pub const DraftSample = struct {
-    sampling: sampler.SamplingParams,
-    draw_root: u64,
-    draw_base: u64,
-};
+pub const DraftSample = types.DraftSample;
 
 pub fn draftMeasured(m: *Model, t1: u32, heads_wanted: Heads, limit: ?u32, meter: ?*@import("../round_meter.zig").RoundMeter) !Draft {
     return draftMeasuredWith(m, t1, heads_wanted, limit, meter, true);
@@ -1316,7 +1296,7 @@ pub fn draftStart(sc: *Scope, m: *const Model, emb: A, rows: usize, active: ?@im
     return sc.keep(start.out(x));
 }
 
-pub var markov_head_gathers_for_test: if (@import("builtin").is_test) usize else void = if (@import("builtin").is_test) 0 else {};
+pub const markov_head_gathers_for_test = &types.markov_head_gathers_for_test;
 
 /// Whether a DSpark draft with `with_heads` needs the full `[vocab, rank]` `markov_head` on static TP
 /// (vocab-sharded, sharded `markov_head`, no `adaptive_modes.full_markov_head`, and `!use_packed`).
@@ -1350,7 +1330,7 @@ pub fn ensureFullMarkovHead(m: *Model) !void {
 
     var sc = m.scope();
     defer sc.deinit();
-    if (comptime @import("builtin").is_test) markov_head_gathers_for_test += 1;
+    if (comptime @import("builtin").is_test) types.markov_head_gathers_for_test += 1;
     const mh_t = try sc.transpose(ds.markov_head, &.{ 1, 0 });
     const mh_all = try mla.allGatherVocabNative(&sc, mh_t, m.head_plan.?);
     var full = try sc.transpose(mh_all, &.{ 1, 0 });
@@ -1374,7 +1354,7 @@ fn gatherMarkovHead(sc: *Scope, m: *Model, ds: *const w_mod.DsparkW) !A {
         if (tp.isFollower()) return m.full_markov_head orelse ds.markov_head;
         if (m.full_markov_head) |cached| return cached;
     }
-    if (comptime @import("builtin").is_test) markov_head_gathers_for_test += 1;
+    if (comptime @import("builtin").is_test) types.markov_head_gathers_for_test += 1;
     const mh_t = try sc.transpose(ds.markov_head, &.{ 1, 0 });
     const mh_all = try mla.allGatherVocabNative(sc, mh_t, m.head_plan.?);
     const full = try sc.transpose(mh_all, &.{ 1, 0 });

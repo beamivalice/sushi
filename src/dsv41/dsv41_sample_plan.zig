@@ -12,7 +12,7 @@ const sampler = @import("../sampler.zig");
 const sampler_draw = @import("../sampler_draw.zig");
 const spec_types = @import("../spec_types.zig");
 const cfg_mod = @import("dsv41_config.zig");
-const dsv41_model = @import("dsv41_model.zig");
+const dsv41_model = @import("dsv41_types.zig");
 const dsv41_store = @import("dsv41_store.zig");
 const dsv41_dspark = @import("dsv41_dspark.zig");
 

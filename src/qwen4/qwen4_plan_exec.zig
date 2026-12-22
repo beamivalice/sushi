@@ -4,6 +4,7 @@
 //! Pure leaf below `qwen4_forward`, `qwen4_mtp`, `qwen4_sample_plan`, `qwen4_encode_plan`,
 //! and `qwen4_plan` so forward/MTP/sample/encode paths never import `qwen4_plan.zig`.
 const std = @import("std");
+const shared_cell = @import("../shared_cell.zig");
 const mlx = @import("../tensor.zig");
 const core = @import("../tensor/core.zig");
 const plan = @import("../tensor/plan/plan_api.zig");
@@ -54,7 +55,10 @@ pub fn narrowMaxRows(xfm: *const Trunk) c_int {
 /// Active planned `logits_rows` cap during dry recording (`qwen4_plan.recordPass`), mirroring
 /// `ex.plans.logits_rows` during live execution so wide `skip_lm_head = false` probes past
 /// `logits_rows` slice to last-row logits identically in both dry and live paths.
-pub var dry_logits_cap: ?c_int = null;
+pub const dry_logits_cap_cell = shared_cell.SharedOwned(.qwen4, ?c_int, "qwen4_dry_logits_cap", null);
+pub inline fn dryLogitsCap() *?c_int {
+    return dry_logits_cap_cell.get();
+}
 
 /// Active Cooler execution guard on `qwen4`: opens `plan_host.dispatch.enterArena` when not already
 /// inside a plan/recording session, automatically unwinding the tail alias lease on abort or `endWide` error.

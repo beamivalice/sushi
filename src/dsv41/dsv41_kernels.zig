@@ -3,12 +3,12 @@
 //! Ported from mlx-serve's `deepseek_v41.zig` (MIT) and adapted to the original checkpoint layout: routed
 //! experts are `mxfp4` banks with separate gate and up, the shared expert and the trunk are `mxfp8`.
 const std = @import("std");
-const shared_cell = @import("../shared_cell.zig");
 const arch_msl = @import("msl.zig");
 const builtin = @import("builtin");
 const log = @import("../log.zig");
 const mlx = @import("../tensor.zig");
 const sc_mod = @import("dsv41_scope.zig");
+const types = @import("dsv41_types.zig");
 const qat_mod = @import("dsv41_qat.zig");
 const nax_gate = @import("../nax_gate.zig");
 const device = @import("sushi_device");
@@ -143,10 +143,9 @@ var moe_combine_def = Def{ .name = "dsv41_moe_combine", .ins = &.{ "dn", "inv", 
 const moe_rps = 2;
 
 /// An mxfp4 bank (`w` u32 `[E, N, K / 8]`, `s` u8 `[E, N, K / 32]`) or an mxfp8 linear (`w` u32 `[N, K / 4]`).
-pub const Quant = struct { w: A, s: A };
-
-pub const Experts = struct { gate: Quant, up: Quant, down: Quant };
-pub const SharedLins = struct { gate: Quant, up: Quant, down: Quant };
+pub const Quant = types.Quant;
+pub const Experts = types.BankSet;
+pub const SharedLins = types.SharedLins;
 
 /// Whether the decode MoE kernels serve this geometry.
 pub fn moeDecodeFits(k_in: usize, inter: usize) bool {
@@ -387,22 +386,9 @@ pub const GATE_LOGITS_NAX_SOURCE = arch_msl.k.GATE_LOGITS_NAX_SOURCE;
 var gate_logits_nax_def = Def{ .name = "dsv41_gate_logits_nax", .ins = &.{ "x", "w" }, .outs = &.{"logits"}, .source = GATE_LOGITS_NAX_SOURCE, .header = metal_def.NAX_HEADER ++ "\n" ++ VEC_LOAD_HEADER };
 
 /// Test seam for the NAX wide router logits kernel (`null` = ON).
-pub const SharedState = struct {
-    gate_nax_override: ?bool = null,
-    attn_qtile_override: ?bool = null,
-    hoist_fp4_max_nc_override: ?usize = null,
-    index_wide_override: ?bool = null,
-    seg_ffn_in_off: bool = false,
-    seg_ffn_rg_max: usize = 3,
-    hc_fast_override: ?bool = null,
-    hc_expand_tf32: bool = false,
-    hc_expand_fp32: bool = false,
-    hc_expand_probe_override: ?bool = null,
-};
-pub const state_cell = shared_cell.SharedOwned(.dsv41, SharedState, "dsv41_kernels_state", .{});
-pub inline fn shared() *SharedState {
-    return state_cell.get();
-}
+pub const SharedState = types.KernelsSharedState;
+pub const state_cell = types.kernels_state_cell;
+pub const shared = types.kernelsShared;
 
 pub fn gateNaxOn() bool {
     return shared().gate_nax_override orelse true;
@@ -1217,15 +1203,8 @@ var attn_softmax_def = Def{ .name = "dsv41_attn_softmax", .ins = &.{ "lw", "lc",
 const attn_dec_nsg = 8;
 
 /// Threadgroups a (row, head) splits its `rows` (window + selected) into: one per 160 rows.
-pub fn attnSplits(rows: usize) usize {
-    return @max(1, @min(8, rows / 160));
-}
-
-/// Threadgroups a (row, 16-head NAX block) splits its `rows` into: 10 full 16-row tiles per split at 640 rows
-/// (4 splits → 16 TGs at L=1, 64 TGs at L=4, 128 TGs at L=8) and 1 split on 128-row window-only layers.
-pub fn attnNaxSplits(rows: usize) usize {
-    return @max(1, @min(16, (rows + 159) / 160));
-}
+pub const attnSplits = types.attnSplits;
+pub const attnNaxSplits = types.attnNaxSplits;
 
 pub const DecodeArgs = struct {
     /// `[L, H, D]` roped queries.
@@ -1278,12 +1257,11 @@ pub fn attnDecodeFits(d: usize) bool {
     return d > 0 and d % 32 == 0 and d <= 512;
 }
 
-pub var attn_smat_override: ?bool = null;
 var attn_smat_cache: std.atomic.Value(u8) = .init(0);
 
 /// Opt-in 16-head MQA `simdgroup_matrix` decode/verify attention on non-NAX GPUs (`SUSHI_DSV41_ATTN_SMAT=1` enables; default off).
 pub fn attnSmatOn() bool {
-    if (attn_smat_override) |v| return v;
+    if (shared().attn_smat_override) |v| return v;
     const cached = attn_smat_cache.load(.monotonic);
     if (cached != 0) return cached == 2;
     const on = blk: {
@@ -2342,7 +2320,7 @@ pub fn attnQtileOn() bool {
 
 /// Maximum compressed-KV row count hoisted into one coalesced `dequantCompFp4` BF16 table per layer (`131072` rows =
 /// 128 MiB at D=512). Tests override via `hoist_fp4_max_nc_override` (`0` forces inline FP4 decode).
-pub const default_hoist_fp4_max_nc: usize = @intCast(@import("dsv41_config.zig").default_hoist_fp4_max_nc);
+pub const default_hoist_fp4_max_nc: usize = types.default_hoist_fp4_max_nc;
 pub fn hoistFp4MaxNc() usize {
     return shared().hoist_fp4_max_nc_override orelse default_hoist_fp4_max_nc;
 }
@@ -2457,7 +2435,7 @@ fn attnFusedLaunch(sc: *Scope, def: *Def, sink: A, q: A, keys: A, comp: []const 
 
 /// How far the matrix-unit arm's heads may sit from the SIMD arm's in the load's trial, as a fraction of the peak: both
 /// are within 1.3e-5 of the f32 truth.
-pub const attn_nax_bar: f64 = 3e-5;
+pub const attn_nax_bar: f64 = types.attn_nax_bar;
 
 fn maxRelDiff(got: []const f32, want: []const f32) f64 {
     var peak: f64 = 1e-30;
@@ -2872,12 +2850,11 @@ var idx_nax_gather_def = Def{ .name = "dsv41_index_scores_nax_gather", .ins = &.
 var idx_smat_def = Def{ .name = "dsv41_index_scores_smat", .ins = &.{ "qa", "pq", "sqr", "qf", "codes", "scales", "w", "meta", "wsc" }, .outs = &.{"scores"}, .source = IDX_SMAT_SOURCE, .header = IDX_SMAT_HEADER };
 var idx_smat_gather_def = Def{ .name = "dsv41_index_scores_smat_gather", .ins = &.{ "qa", "pq", "sqr", "qf", "codes", "scales", "w", "meta", "wsc", "blocks" }, .outs = &.{"scores"}, .source = IDX_SMAT_GATHER_SOURCE, .header = IDX_SMAT_HEADER };
 
-pub var index_smat_override: ?bool = null;
 var index_smat_cache: std.atomic.Value(u8) = .init(0);
 
 /// Opt-in bit-exact `simdgroup_matrix` indexer on non-NAX GPUs (`SUSHI_DSV41_INDEX_SMAT=1` enables; default off).
 pub fn indexSmatOn() bool {
-    if (index_smat_override) |v| return v;
+    if (shared().index_smat_override) |v| return v;
     const cached = index_smat_cache.load(.monotonic);
     if (cached != 0) return cached == 2;
     const on = blk: {
@@ -4356,7 +4333,7 @@ pub fn hcMixNax(sc: *Scope, x: A, hw: HcWeights, eps: A) !A {
 
 /// How far the matrix-unit mixes may sit from the ALU kernel's in the load's trial, as a fraction of the peak: both are
 /// within 1e-6 of the f64 truth.
-pub const hc_mix_nax_bar: f64 = 5e-6;
+pub const hc_mix_nax_bar: f64 = types.hc_mix_nax_bar;
 
 /// Whether the matrix-unit mix stays within `bar` of the ALU kernel on stream `s`, the one the forwards run on. An
 /// error is a trial that could not run.
@@ -4658,7 +4635,7 @@ pub fn hcPreExNax(sc: *Scope, x: A, y_in: A, spost: A, scomb: A, cpre: A, norm_w
 }
 
 /// Outside TP, the FP32 probe can enable wide expansion even when hcExpandProbed is false.
-pub fn hcExpandMode() enum { chain, tf32, fp32 } {
+pub fn hcExpandMode() types.HcExpandMode {
     const st = shared();
     return if (st.hc_expand_tf32) .tf32 else if (st.hc_expand_fp32) .fp32 else .chain;
 }

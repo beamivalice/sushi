@@ -26,13 +26,13 @@ const model_parse = @import("../model_parse.zig");
 const model_weights = @import("../model_weights.zig");
 const kld = @import("../kld.zig");
 const fixture_mod = @import("../kld_fixture.zig");
-const dsv = @import("dsv41_model.zig");
-const dsv_fwd = @import("dsv41_forward.zig");
-const dsv_w = @import("dsv41_weights.zig");
+const dsv = @import("dsv41_forward_call.zig");
+const dsv_fwd = @import("dsv41_forward_call.zig");
+const dsv_w = @import("dsv41_types.zig");
 const dsv_store = @import("dsv41_store.zig");
-const dsv_test = @import("dsv41_model_test.zig");
+const dsv_test = @import("dsv41_fixture_io.zig");
 const dsv_cfg = @import("dsv41_config.zig");
-const dsv_stream = @import("dsv41_stream.zig");
+const dsv_stream = @import("dsv41_forward_call.zig");
 const dsv_source = @import("dsv41_source.zig");
 const sc_mod = @import("dsv41_scope.zig");
 const imatrix_capture = @import("../imatrix.zig");
@@ -568,7 +568,7 @@ const Run = struct {
     a: std.mem.Allocator,
     io: std.Io,
     m: *dsv.Model,
-    stream: *dsv_stream.Stream,
+    stream: *dsv_stream.StreamOpaque,
     staging: []const u8,
     calib: []const u8,
     prompts: []const fixture_mod.Prompt,
@@ -612,7 +612,7 @@ const Run = struct {
     fn runBatch(self: *Run, first: usize, end: usize, results: []Result) !BatchStats {
         const a = self.a;
         const m = self.m;
-        const engine = self.stream.engine;
+        const engine = dsv_stream.streamEngine(self.stream);
         const fill_bytes = engine.fill_bytes_total;
         const fill_ns = engine.fill_ns_total;
         const pin_ns = self.pin_ns;
@@ -646,9 +646,9 @@ const Run = struct {
         }
         for (0..m.cfg.layers) |li| {
             const pin_started = std.Io.Timestamp.now(self.io, .awake);
-            try self.stream.pin(li);
+            try dsv_stream.streamPin(self.stream, li);
             self.pin_ns += @intCast(pin_started.untilNow(self.io, .awake).nanoseconds);
-            defer self.stream.unpin();
+            defer dsv_stream.streamUnpin(self.stream);
             self.capture.begin(li);
             for (windows) |*w| for (w.passes, w.tails) |*p, *tail| {
                 if (@import("builtin").is_test) if (interrupt_layers_for_test) |*left| {
@@ -1431,7 +1431,7 @@ test "deepseek_v41 layer-major capture equals the window-major forward byte for 
             }
         }
     }
-    try testing.expect(dsv41_state.expertsOf(&tiny.loaded.xfm).?.pinned_leases > 0);
+    try testing.expect(dsv_stream.streamPinnedLeases(dsv41_state.expertsOf(&tiny.loaded.xfm).?) > 0);
 }
 
 test "deepseek_v41 layer-major logits are the generic window-major capture's fixture, file for file (DSV41_TINY)" {
@@ -1960,8 +1960,8 @@ test "kld: a deepseek_v41 load with no budget takes the RAM default, and a box o
 test "kld: a deepseek_v41 teacher captures and compare reads it back (DSV41_TINY)" {
     const allocator = testing.allocator;
     const io = std.Io.Threaded.global_single_threaded.io();
-    const dsv41_model = @import("dsv41_model.zig");
-    const dsv41_stream = @import("dsv41_stream.zig");
+    const dsv41_model = @import("dsv41_forward_call.zig");
+    const dsv41_stream = @import("dsv41_forward_call.zig");
     const dir = try dsv_test.fixtureDir();
     try mlx.requireGpu();
     var tmp = testing.tmpDir(.{});

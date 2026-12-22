@@ -16,13 +16,18 @@ const expectError = @import("test_expect.zig").expectError;
 pub const BLOCK: u32 = 128;
 
 /// Widest input the GEMV serves; a wider one dequantizes into scratch.
-pub var gemv_max_rows: c_int = 16;
+pub const gemv_max_rows: c_int = 16;
 /// Widest input that reads x straight from device memory; wider stages it. Every row of a
 /// direct input keeps its one-row arithmetic, so this bounds a MiMo verify's width.
-pub var gemv_direct_max_rows: c_int = 8;
+pub const gemv_direct_max_rows: c_int = 8;
 /// The serving projection's matrix-unit tile covers these widths; 0 disables it.
-pub var tile_min_rows: c_int = 9;
-pub var tile_max_rows: c_int = 128;
+pub const tile_min_rows: c_int = 9;
+pub const default_tile_max_rows: c_int = 128;
+pub var tile_max_rows: if (@import("builtin").is_test) c_int else void = if (@import("builtin").is_test) default_tile_max_rows else {};
+
+inline fn tileMaxRows() c_int {
+    return if (comptime @import("builtin").is_test) tile_max_rows else default_tile_max_rows;
+}
 pub const SharedState = struct {
     tile_nax: bool = false,
     reference_route: bool = false,
@@ -392,7 +397,7 @@ fn projectRoute(
     }
     if (m <= 0) return error.Fp8ShapeMismatch;
 
-    if (tile and x_dtype == .bfloat16 and tile_min_rows > 0 and m >= tile_min_rows and m <= tile_max_rows) {
+    if (tile and x_dtype == .bfloat16 and tile_min_rows > 0 and m >= tile_min_rows and m <= tileMaxRows()) {
         const plan = tilePlan(m);
         var rows = mlx.mlx_array_new();
         defer _ = mlx.mlx_array_free(rows);

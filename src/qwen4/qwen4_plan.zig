@@ -19,11 +19,11 @@ const prefill_plan = @import("../prefill_plan.zig");
 const sampler = @import("../sampler.zig");
 const spec_types = @import("../spec_types.zig");
 const trunk_mod = @import("../trunk.zig");
-const qwen4_forward = @import("qwen4_forward.zig");
+const qwen4_forward = @import("qwen4_forward_call.zig");
 const qwen4_common = @import("qwen4_common.zig");
-const qwen4_mtp = @import("qwen4_mtp.zig");
+const qwen4_mtp = qwen4_forward;
 const qwen4_plan_exec = @import("qwen4_plan_exec.zig");
-const qwen4_qsa_gather = @import("qwen4_qsa_gather.zig");
+const qwen4_qsa_gather = qwen4_forward;
 const qwen4_ssm_group = @import("qwen4_ssm_group.zig");
 const qwen4_store = @import("qwen4_store.zig");
 const qwen4_sample_plan = @import("qwen4_sample_plan.zig");
@@ -453,9 +453,9 @@ fn runOneDryProbe(xfm: *Trunk, p: *Plans, gpa: std.mem.Allocator, probe: Probe, 
         p.freeFixedBlocks();
         p.restoreFixedSnapshot(saved_fixed);
     }
-    const prev_dry_logits_cap = qwen4_plan_exec.dry_logits_cap;
-    qwen4_plan_exec.dry_logits_cap = saved_fixed.logits_rows;
-    defer qwen4_plan_exec.dry_logits_cap = prev_dry_logits_cap;
+    const prev_dry_logits_cap = qwen4_plan_exec.dryLogitsCap().*;
+    qwen4_plan_exec.dryLogitsCap().* = saved_fixed.logits_rows;
+    defer qwen4_plan_exec.dryLogitsCap().* = prev_dry_logits_cap;
 
     var tok_ids_arr = mlx.mlx_array{ .ctx = null };
     defer if (tok_ids_arr.ctx != null) {
@@ -924,8 +924,8 @@ const DryWarmSession = struct {
     fn init(xfm: *Trunk, p: *Plans, gpa: std.mem.Allocator, max_rows: usize) !DryWarmSession {
         if (qwen4_state.ofConst(xfm).plans != null) try p.host.releaseAliasLease();
         const saved_fixed = p.takeFixedSnapshot();
-        const prev_dry_logits_cap = qwen4_plan_exec.dry_logits_cap;
-        qwen4_plan_exec.dry_logits_cap = saved_fixed.logits_rows;
+        const prev_dry_logits_cap = qwen4_plan_exec.dryLogitsCap().*;
+        qwen4_plan_exec.dryLogitsCap().* = saved_fixed.logits_rows;
         @import("../forward_diag.zig").shared().moe_dump_warmup_depth += 1;
 
         var self: DryWarmSession = .{
@@ -973,7 +973,7 @@ const DryWarmSession = struct {
         }
         self.p.freeFixedBlocks();
         self.p.restoreFixedSnapshot(self.saved_fixed);
-        qwen4_plan_exec.dry_logits_cap = self.prev_dry_logits_cap;
+        qwen4_plan_exec.dryLogitsCap().* = self.prev_dry_logits_cap;
         self.xfm.moe_seq_offset = self.old_offset;
         self.run_stage.deinit();
         self.prep_stage.deinit();
@@ -1175,7 +1175,7 @@ pub fn coveringWarmWideWidths(
     wide_cliffs: []const usize,
     buf: *[18]usize,
 ) []const usize {
-    const qsa_packed_max: usize = @intCast(@import("qwen4_qsa_attn.zig").QSA_ATTN_PACKED_MAX_S);
+    const qsa_packed_max: usize = @intCast(qwen4_forward.QSA_ATTN_PACKED_MAX_S);
     const fixed = [_]usize{
         qsa_packed_max,
         qsa_packed_max + 1,
@@ -1211,7 +1211,7 @@ pub fn warmTrunkDry(xfm: *Trunk, kv: KVQuantConfig) !bool {
     const p = dryWarmEligible(xfm) orelse return false;
     if (p.reach == 0) return false;
     if (!std.meta.eql(kv, p.kv) or !std.meta.eql(xfm.cache.config, p.kv)) return false;
-    @import("qwen4_qsa_attn.zig").warmQsaEnvCaches();
+    qwen4_forward.warmQsaEnvCaches();
     if (qwen4_state.ofConst(xfm).loop) |lp| if (lp.isActive()) {
         try lp.warmPipelines(xfm.s, if (qwen4_state.ofConst(xfm).stream_f32) .float32 else .bfloat16);
     };
@@ -1403,7 +1403,7 @@ pub fn makeWarmPipelines(xfm: *Trunk, chunk: usize, beside: usize) !bool {
     if (wide_chunk == 0) return false;
     const beside_use: usize = if (beside > 0 and beside < wide_chunk) beside else 0;
 
-    @import("qwen4_qsa_attn.zig").warmQsaEnvCaches();
+    qwen4_forward.warmQsaEnvCaches();
     if (core.poolGate() == .open) {
         try warmWideMlpRows(xfm, wide_chunk, p.reach);
         if (beside_use > 0) try warmWideMlpRows(xfm, beside_use, p.reach);
@@ -1419,7 +1419,7 @@ pub fn makeWarmPipelines(xfm: *Trunk, chunk: usize, beside: usize) !bool {
     const t0 = @import("../load_clock.zig").now();
     const session_max_rows: usize = @min(
         p.reach,
-        @max(wide_chunk, @max(mtp_mod.MAX_DEPTH + 2, @import("qwen4_gdn.zig").maxSpecVerifyRowsFor(cfg))),
+        @max(wide_chunk, @max(mtp_mod.MAX_DEPTH + 2, qwen4_forward.maxSpecVerifyRowsFor(cfg))),
     );
     var session = try DryWarmSession.init(xfm, p, xfm.allocator, session_max_rows);
     defer session.deinit();
@@ -1614,9 +1614,9 @@ pub fn makeWarmPipelines(xfm: *Trunk, chunk: usize, beside: usize) !bool {
         const qsa_ceilings = [_]usize{
             @as(usize, @intCast(qwen4_qsa_gather.QSA_GATHER_MIN_KV_NAX)),
             @as(usize, @intCast(qwen4_qsa_gather.QSA_GATHER_MIN_KV_DEFAULT)),
-            @as(usize, @intCast(@import("qwen4_qsa_attn.zig").QSA_DENSE_REBUILD_MAX_KV)),
+            @as(usize, @intCast(qwen4_forward.QSA_DENSE_REBUILD_MAX_KV)),
         };
-        const qsa_tail_rows: usize = @as(usize, @intCast(@import("qwen4_qsa_attn.zig").QSA_ATTN_PACKED_MAX_S)) + 1;
+        const qsa_tail_rows: usize = @as(usize, @intCast(qwen4_forward.QSA_ATTN_PACKED_MAX_S)) + 1;
         const qsa_probe_rows = [_]usize{ wide_chunk, if (qsa_tail_rows <= wide_chunk and qsa_tail_rows != wide_chunk) qsa_tail_rows else 0 };
         for (qsa_probe_rows) |rw| {
             if (rw == 0) continue;
@@ -1885,10 +1885,9 @@ fn prepareSharedCaches(xfm: *Trunk, joined: usize) !void {
     _ = try @import("../hc_prefill.zig").sigmoidTable(s);
     _ = try trunk_mod.swigluSigTable(s, .bfloat16, xfm.allocator);
     _ = try trunk_mod.swigluSigTable(s, .float16, xfm.allocator);
-    try @import("qwen4_hc.zig").prepareSharedCache(s, cfg.rms_norm_eps);
-    try @import("qwen4_gdn.zig").prepareSharedConstants(xfm);
+    try qwen4_forward.prepareSharedCache(s, cfg.rms_norm_eps);
+    try qwen4_forward.prepareSharedConstants(xfm);
     if (qwen4_state.ofConst(xfm).gdn_q_scale) |qs| {
-        const gdn_dec = @import("gdn_decode.zig");
         const a_log_dtype: mlx.mlx_dtype = blk: {
             if (xfm.moe_layers) |layers| {
                 for (layers) |*lw| {
@@ -1899,12 +1898,12 @@ fn prepareSharedCaches(xfm: *Trunk, joined: usize) !void {
             }
             break :blk .float32;
         };
-        try gdn_dec.prepareFoldAndReplay(.{
+        try qwen4_forward.prepareFoldAndReplay(.{
             .hk = @intCast(cfg.linear_num_key_heads),
             .hv = @intCast(cfg.linear_num_value_heads),
             .dk = @intCast(cfg.linear_key_head_dim),
             .dv = @intCast(cfg.linear_value_head_dim),
-        }, @intCast(@min(mtp_mod.MAX_DEPTH + 1, gdn_dec.MAX_SEQ)), cfg.gdnStateDtype(), cfg.gdnGateDtype(), a_log_dtype, !cfg.kda_sigmoid_out_gate, qs, qwen4_state.ofConst(xfm).gdn_k_scale.?, qwen4_state.ofConst(xfm).gdn_eps.?, s);
+        }, @intCast(@min(mtp_mod.MAX_DEPTH + 1, qwen4_forward.GDN_MAX_SEQ)), cfg.gdnStateDtype(), cfg.gdnGateDtype(), a_log_dtype, !cfg.kda_sigmoid_out_gate, qs, qwen4_state.ofConst(xfm).gdn_k_scale.?, qwen4_state.ofConst(xfm).gdn_eps.?, s);
     }
     if (xfm.yarn.mscale) |ym| _ = try trunk_mod.constTableAs(ym, .bfloat16, &xfm.yarn.mscale_cast, s);
     const rope_dims: c_int = @intFromFloat(@as(f32, @floatFromInt(cfg.head_dim)) * cfg.partial_rotary_factor);
@@ -1946,11 +1945,11 @@ fn prepareSharedCaches(xfm: *Trunk, joined: usize) !void {
             }
         }
     }
-    try @import("qwen4_qsa_select.zig").qsaScoreFusedArm(s);
-    try @import("qwen4_qsa_gather.zig").qsaNaxArm(s);
+    try qwen4_forward.qsaScoreFusedArm(s);
+    try qwen4_forward.qsaNaxArm(s);
     if (cfg.indexer_compress_ratio > 0 and cfg.indexer_budget >= cfg.indexer_compress_ratio) {
         const kb: c_int = @intCast(cfg.indexer_budget / cfg.indexer_compress_ratio);
-        try @import("qwen4_qsa_select.zig").makeSelectAhead(s, kb);
+        try qwen4_forward.makeSelectAhead(s, kb);
     }
     // Warm every Cooler-native loop PSO before `core.seal()` so looped forwards compile `0` late pipelines.
     if (qwen4_state.ofConst(xfm).loop) |lp| if (lp.isActive()) {
@@ -2164,8 +2163,8 @@ pub fn record(xfm: *Trunk, gpa: std.mem.Allocator, reach: usize, kv: KVQuantConf
     try prepareSharedCaches(xfm, joined);
     const cfg = &xfm.config;
     {
-        const qsa_attn = @import("qwen4_qsa_attn.zig");
-        const qhc = @import("qwen4_hc.zig");
+        const qsa_attn = qwen4_forward;
+        const qhc = qwen4_forward;
         const scope = mlx.engine.enter(xfm.s);
         defer scope.end();
         try qsa_attn.settleQsaAttnWidth(xfm.s, cfg, kv);
@@ -2611,12 +2610,12 @@ pub fn wideInteriorProbeDepths(
     }.add;
 
     const ratio: usize = @max(@as(usize, cfg.indexer_compress_ratio), 1);
-    const qsa_select = @import("qwen4_qsa_select.zig");
+    const qsa_select = qwen4_forward;
     if (cfg.indexer_budget > 0) {
         const qsa_ceilings = [_]usize{
             @as(usize, @intCast(qwen4_qsa_gather.QSA_GATHER_MIN_KV_DEFAULT)),
             @as(usize, @intCast(qwen4_qsa_gather.QSA_GATHER_MIN_KV_NAX)),
-            @as(usize, @intCast(@import("qwen4_qsa_attn.zig").QSA_DENSE_REBUILD_MAX_KV)),
+            @as(usize, @intCast(qwen4_forward.QSA_DENSE_REBUILD_MAX_KV)),
         };
         for (qsa_ceilings) |cap| pushKv(buf, &len, cap, r_use, reach, n_deep);
 
@@ -2699,7 +2698,7 @@ pub fn regionAt(xfm: *Trunk, p: *Plans, rows: usize) !plan.region.Need {
     const use_mrope = cfg.mrope_section[0] != 0;
     const probe_img = cfg.qwen_vision and cfg.image_token_id != 0 and r_use > 4;
     {
-        const qsa_select = @import("qwen4_qsa_select.zig");
+        const qsa_select = qwen4_forward;
         const qsa_fused = cfg.indexer_budget > 0 and
             qsa_select.qsaScoreFusedActiveFor(1, @intCast(cfg.indexer_n_heads), @intCast(cfg.indexer_head_dim)) and
             mlx.streamIsGpu(xfm.s);
@@ -3046,12 +3045,12 @@ pub fn envelopeKeyForOffload(
         .kv_offload_mtp_offloaded = if (runtime) |rt| rt.mtp_layer_ord != null else false,
         .stream_f32 = qs.stream_f32 or trunk_mod.diagEnvOn("QWEN4_STREAM_F32"),
         .decode_async_ladder = qs.decode_async_ladder,
-        .qsa_gather_flags = @as(u8, @intFromBool(@import("qwen4_qsa_attn.zig").qsaBatchedGatherOn(1))) |
-            (@as(u8, @intFromBool(@import("qwen4_qsa_attn.zig").qsaBatchedGatherOn(2))) << 1),
+        .qsa_gather_flags = @as(u8, @intFromBool(qwen4_forward.qsaBatchedGatherOn(1))) |
+            (@as(u8, @intFromBool(qwen4_forward.qsaBatchedGatherOn(2))) << 1),
         .qsa_nax_enabled = qwen4_qsa_gather.qsaNaxEnabled(),
         .int8_nax_flags = int8NaxFlags(),
-        .qsa_score_sheet_budget = @import("qwen4_qsa_select.zig").qsaScoreSheetBudget(),
-        .qsa_score_fused_configured = @import("qwen4_qsa_select.zig").qsaScoreFusedConfigured(),
+        .qsa_score_sheet_budget = qwen4_forward.qsaScoreSheetBudget(),
+        .qsa_score_fused_configured = qwen4_forward.qsaScoreFusedConfigured(),
         .num_experts_per_tok = cfg.num_experts_per_tok,
         .partial_rotary_bits = @bitCast(cfg.partial_rotary_factor),
         .layer_types_hash = layerTypesHash(xfm),
@@ -3081,8 +3080,8 @@ pub fn restoreFromEnvelope(
     try prepareSharedCaches(xfm, joined);
     const cfg = &xfm.config;
     {
-        const qsa_attn = @import("qwen4_qsa_attn.zig");
-        const qhc = @import("qwen4_hc.zig");
+        const qsa_attn = qwen4_forward;
+        const qhc = qwen4_forward;
         const scope = mlx.engine.enter(xfm.s);
         defer scope.end();
         try qsa_attn.settleQsaAttnWidth(xfm.s, cfg, kv);
@@ -3506,14 +3505,15 @@ test "qwen4 plan: isAffine8Linear distinguishes 8-bit affine from 4-bit and 2-bi
 
 test "1165 qwen4 plan: wideInteriorProbeDepths covers QSA sawtooth peaks, cadence cliff, and envelope invalidation" {
     const t = std.testing;
-    const qsa_select = @import("qwen4_qsa_select.zig");
-    const saved_sheet = qsa_select.qsa_score_sheet_mb_override;
-    const saved_fused = qsa_select.qsa_score_fused_override;
+    const sheet_ptr = qwen4_forward.qsaScoreSheetMbOverridePtr();
+    const fused_ptr = qwen4_forward.qsaScoreFusedOverridePtr();
+    const saved_sheet = sheet_ptr.*;
+    const saved_fused = fused_ptr.*;
     defer {
-        qsa_select.qsa_score_sheet_mb_override = saved_sheet;
-        qsa_select.qsa_score_fused_override = saved_fused;
+        sheet_ptr.* = saved_sheet;
+        fused_ptr.* = saved_fused;
     }
-    qsa_select.qsa_score_sheet_mb_override = 256;
+    sheet_ptr.* = 256;
 
     // Exact issue #1165 model config: Qwen3.8-Flash-Next (qwen4_exp, 48L, QSA 2048/4, reach=786432, rows=2048).
     const cfg: trunk_mod.ModelConfig = .{
@@ -3579,14 +3579,14 @@ test "1165 qwen4 plan: regionAt covers sushi_qsa_score_simd and NAX sawtooth pea
     const device = @import("sushi_device");
     const arch_meta = @import("../arch/meta.zig");
     const lw_mod = @import("../layer_weights.zig");
-    const qsa_select = @import("qwen4_qsa_select.zig");
+    const sheet_ptr = qwen4_forward.qsaScoreSheetMbOverridePtr();
 
     const s = mlx.engine.stream();
     const scope = mlx.engine.enter(s);
     defer scope.end();
 
-    const saved_sheet = qsa_select.qsa_score_sheet_mb_override;
-    defer qsa_select.qsa_score_sheet_mb_override = saved_sheet;
+    const saved_sheet = sheet_ptr.*;
+    defer sheet_ptr.* = saved_sheet;
 
     // Self-contained 1-layer full-attention QSA Qwen4 trunk (hidden=64, H=16, KV_H=2, D=256,
     // QSA budget 2048/4, n_idx=4, idx_hd=128) matching Qwen3.8-Flash-Next's QSA geometry.
@@ -3740,7 +3740,7 @@ test "1165 qwen4 plan: regionAt covers sushi_qsa_score_simd and NAX sawtooth pea
 
         // Part A: Exact #1165 dry-mode reproduction at reach=786432, rows=2048, budget=256 MiB.
         {
-            qsa_select.qsa_score_sheet_mb_override = 256;
+            sheet_ptr.* = 256;
             const reach: usize = 786_432;
             const p = try record(xfm, t.allocator, reach, kv, 0);
             defer {
@@ -3777,7 +3777,7 @@ test "1165 qwen4 plan: regionAt covers sushi_qsa_score_simd and NAX sawtooth pea
         // nb=19968), rows_per=1664 -> 126.75 MiB sheet, exceeding even `withWideHeadroom(at_reach)`
         // and proving `regionAt` prevents live `WideFull` inside `sushi_qsa_score_simd` / `sushi_qsa_score`.
         {
-            qsa_select.qsa_score_sheet_mb_override = 128;
+            sheet_ptr.* = 128;
             const reach: usize = 393_216;
             const peak_pos: usize = 77_824;
             const p = try record(xfm, t.allocator, reach, kv, 0);

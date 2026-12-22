@@ -6362,15 +6362,15 @@ test "dsv41 attnFused non-NAX: direct-reg FP32-PV <= 3e-5 vs FP32 ref, inline==h
 }
 
 test "dsv41 smat: attnSmatOn and indexSmatOn default off and honor overrides + profile gates" {
-    const prev_attn = kernels.attn_smat_override;
-    const prev_idx = kernels.index_smat_override;
+    const prev_attn = kernels.shared().attn_smat_override;
+    const prev_idx = kernels.shared().index_smat_override;
     defer {
-        kernels.attn_smat_override = prev_attn;
-        kernels.index_smat_override = prev_idx;
+        kernels.shared().attn_smat_override = prev_attn;
+        kernels.shared().index_smat_override = prev_idx;
     }
 
-    kernels.attn_smat_override = null;
-    kernels.index_smat_override = null;
+    kernels.shared().attn_smat_override = null;
+    kernels.shared().index_smat_override = null;
     if (std.c.getenv("SUSHI_DSV41_ATTN_SMAT") == null) try testing.expect(!kernels.attnSmatOn());
     if (std.c.getenv("SUSHI_DSV41_INDEX_SMAT") == null) try testing.expect(!kernels.indexSmatOn());
 
@@ -6378,15 +6378,15 @@ test "dsv41 smat: attnSmatOn and indexSmatOn default off and honor overrides + p
     const simd_only = device.withProfile(device.simdOnly());
     defer simd_only.end();
 
-    kernels.attn_smat_override = false;
-    kernels.index_smat_override = false;
+    kernels.shared().attn_smat_override = false;
+    kernels.shared().index_smat_override = false;
     try testing.expect(!kernels.attnSmatOn());
     try testing.expect(!kernels.indexSmatOn());
     try testing.expect(!kernels.attnDecodeSmatFits(64, 512, .bfloat16, .bfloat16, false, 0));
     try testing.expect(!kernels.indexNaxFits(.fp4_ue8m0, 32, 32, 128));
 
-    kernels.attn_smat_override = true;
-    kernels.index_smat_override = true;
+    kernels.shared().attn_smat_override = true;
+    kernels.shared().index_smat_override = true;
     try testing.expect(kernels.attnSmatOn());
     try testing.expect(kernels.indexSmatOn());
     try testing.expect(kernels.attnDecodeSmatFits(64, 512, .bfloat16, .bfloat16, false, 0));
@@ -6405,11 +6405,11 @@ test "dsv41 smat: GPU parity for ATTN_SMAT vs scalar SIMD and 0-ULP bit-exactnes
     const simd_only = device.withProfile(device.simdOnly());
     defer simd_only.end();
 
-    const prev_attn = kernels.attn_smat_override;
-    const prev_idx = kernels.index_smat_override;
+    const prev_attn = kernels.shared().attn_smat_override;
+    const prev_idx = kernels.shared().index_smat_override;
     defer {
-        kernels.attn_smat_override = prev_attn;
-        kernels.index_smat_override = prev_idx;
+        kernels.shared().attn_smat_override = prev_attn;
+        kernels.shared().index_smat_override = prev_idx;
     }
 
     const s = mlx.engine.stream();
@@ -6463,16 +6463,16 @@ test "dsv41 smat: GPU parity for ATTN_SMAT vs scalar SIMD and 0-ULP bit-exactnes
             .groups = tc.og,
             .nax = false,
         };
-        kernels.attn_smat_override = false;
+        kernels.shared().attn_smat_override = false;
         const ref_out = try sc_mod.hostF32(try sc.astype(try kernels.attnDecode(&sc, args), .float32));
-        kernels.attn_smat_override = true;
+        kernels.shared().attn_smat_override = true;
         const smat_out = try sc_mod.hostF32(try sc.astype(try kernels.attnDecode(&sc, args), .float32));
         const bar: f64 = if (tc.out_dt == .float32) 1e-3 else 0.02;
         try expectLe("ATTN_SMAT vs SIMD max_rel", maxRelDiff(smat_out, ref_out), bar);
     }
 
     // 2. INDEX_SMAT vs scalar indexer: 0-ULP bit-exact across full scan + gather, L = 1..4, W = bf16/f32.
-    kernels.index_smat_override = true;
+    kernels.shared().index_smat_override = true;
     const nb: usize = 96;
     const bs: usize = 8;
     const keys_raw = try trialValues(&sc, &.{ nb, 128 }, .float32, 0x5b01, 1.0);

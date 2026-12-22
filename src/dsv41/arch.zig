@@ -291,7 +291,7 @@ pub fn coolerPipelineScope(config: *const Config) [16]u8 {
     return @import("dsv41_pipelines.zig").scopeKey(config);
 }
 
-fn linRateTag(l: @import("dsv41_weights.zig").Lin) u64 {
+fn linRateTag(l: @import("dsv41_types.zig").Lin) u64 {
     if (l.stq) |q| {
         const sh = mlx.getShape(q.p.trellis);
         return if (sh.len > 0) 2 + @as(u64, @intCast(sh[sh.len - 1])) else 2;
@@ -305,9 +305,9 @@ fn linRateTag(l: @import("dsv41_weights.zig").Lin) u64 {
 pub fn archWarmMarker(
     scope: [16]u8,
     config: *const Config,
-    m: *const @import("dsv41_model.zig").Model,
+    m: *const @import("dsv41_types.zig").Model,
     engine: ?*const @import("../expert_stream.zig").Engine,
-    stq: ?*const @import("dsv41_stream.zig").StqStream,
+    stq: ?*const @import("dsv41_types.zig").StqStreamOpaque,
     width: usize,
 ) [16]u8 {
     const manifest = @import("../pipeline_manifest.zig");
@@ -328,7 +328,7 @@ pub fn archWarmMarker(
     d.addInt("embed group", @intCast(@max(m.embed.group, 0)));
     d.addInt("head lin", linRateTag(m.head));
     for (m.layers) |*ly| {
-        for ([_]@import("dsv41_weights.zig").Lin{
+        for ([_]@import("dsv41_types.zig").Lin{
             ly.wq_a,      ly.wq_b,      ly.wkv,       ly.wo_a, ly.wo_b,
             ly.shared[0], ly.shared[1], ly.shared[2],
         }) |l| d.addInt("trunk lin", linRateTag(l));
@@ -365,8 +365,8 @@ pub fn archWarmMarker(
     }
     d.addInt("spill pools", @intFromBool(m.cfg.spill_pools));
     if (m.cfg.non_bos_mask.has_any) d.addInt("non bos guard", 1);
-    d.addInt("lent routes", @intFromBool(if (stq) |st| st.engine.borrow_from < st.engine.layers.len else false));
-    const dsv41_kernels = @import("dsv41_kernels.zig");
+    d.addInt("lent routes", @intFromBool(if (stq) |st| @import("dsv41_forward_call.zig").stqStreamHasBorrow(st) else false));
+    const dsv41_kernels = @import("dsv41_forward_call.zig");
     if (m.fused) d.add("hc expand", @tagName(dsv41_kernels.hcExpandMode()));
     if (dsv41_kernels.attnSmatOn()) d.addInt("attn smat", 1);
     if (dsv41_kernels.indexSmatOn()) d.addInt("index smat", 1);
@@ -541,7 +541,7 @@ pub fn forward(xfm: Model, ctx: *trunk.ForwardCtx, ids: mlx.mlx_array) !mlx.mlx_
 }
 
 pub fn macroPrefillChunkMax(xfm: Model, ctx: *const trunk.ForwardCtx, base_step: usize) usize {
-    return @import("dsv41_macro.zig").chunkMaxFor(xfm, ctx, base_step);
+    return @import("dsv41_forward_call.zig").chunkMaxFor(xfm, ctx, base_step);
 }
 
 pub fn forwardMacroPrefillIds(xfm: Model, ctx: *trunk.ForwardCtx, ids: []const i32) !mlx.mlx_array {
@@ -608,7 +608,7 @@ test "a model stamped as dsv41 is dispatched to dsv41" {
 test "dsv41 arch: archWarmMarker distinguishes prefill width, joined rows, vision, spill pools, wide arms, embed quant and dtype" {
     const own = try config_file.parseText(config_file.release_config);
     const none: mlx.mlx_array = .{ .ctx = null };
-    var m: @import("dsv41_model.zig").Model = undefined;
+    var m: @import("dsv41_types.zig").Model = undefined;
     m.cfg = own;
     m.cfg.spill_pools = false;
     m.cfg.wide_arms = config_file.WideArms.kernels;
@@ -647,19 +647,21 @@ test "dsv41 arch: archWarmMarker distinguishes prefill width, joined rows, visio
     m_guard.cfg.non_bos_mask = config_file.NonBosMask.builtin1214();
     try std.testing.expect(!std.mem.eql(u8, &base, &archWarmMarker(scope, &cfg, &m_guard, null, null, 2048)));
     {
-        const dsv41_kernels = @import("dsv41_kernels.zig");
-        const prev_attn = dsv41_kernels.attn_smat_override;
-        const prev_idx = dsv41_kernels.index_smat_override;
+        const dsv41_kernels = @import("dsv41_forward_call.zig");
+        const attn_override = dsv41_kernels.attnSmatOverridePtr();
+        const idx_override = dsv41_kernels.indexSmatOverridePtr();
+        const prev_attn = attn_override.*;
+        const prev_idx = idx_override.*;
         defer {
-            dsv41_kernels.attn_smat_override = prev_attn;
-            dsv41_kernels.index_smat_override = prev_idx;
+            attn_override.* = prev_attn;
+            idx_override.* = prev_idx;
         }
-        dsv41_kernels.attn_smat_override = true;
-        dsv41_kernels.index_smat_override = false;
+        attn_override.* = true;
+        idx_override.* = false;
         const mk_attn = archWarmMarker(scope, &cfg, &m, null, null, 2048);
         try std.testing.expect(!std.mem.eql(u8, &base, &mk_attn));
-        dsv41_kernels.attn_smat_override = false;
-        dsv41_kernels.index_smat_override = true;
+        attn_override.* = false;
+        idx_override.* = true;
         const mk_idx = archWarmMarker(scope, &cfg, &m, null, null, 2048);
         try std.testing.expect(!std.mem.eql(u8, &base, &mk_idx));
         try std.testing.expect(!std.mem.eql(u8, &mk_attn, &mk_idx));
@@ -698,7 +700,7 @@ test "dsv41 arch: residentExtra keeps the Auto Engram bill stable across --memor
 }
 
 pub fn reconfigSeats(xfm: Model, n: u32) bool {
-    const dsv41_model = @import("dsv41_model.zig");
+    const dsv41_model = @import("dsv41_forward_call.zig");
     const m = dsv41_state.modelOf(xfm) orelse return true;
     if (m.kv_offload) |rt| {
         const pool_bytes = @as(u64, rt.n_slabs) * rt.geometry.page_bytes;
@@ -724,7 +726,7 @@ pub fn reconfigLoopParams(
 ) bool {
     const loop_spec = @import("../loop_spec.zig");
     const dsv41_loop = @import("dsv41_loop.zig");
-    const dsv41_model = @import("dsv41_model.zig");
+    const dsv41_model = @import("dsv41_forward_call.zig");
     const m = dsv41_state.modelOf(xfm) orelse return false;
     const lp = m.loop orelse return false;
     const spec: loop_spec.LoopSpec = .{
@@ -838,7 +840,7 @@ pub const runtime_traits: traits.RuntimeTraits = traits.make(traits.RuntimeTrait
     .forward = forward,
     .lm_head_for_draft = lmHeadForDraft,
     .owns_module_decode_state = ownsModuleDecodeState,
-    .drop_host_arrays = @import("dsv41_projection.zig").dropSide,
+    .drop_host_arrays = @import("dsv41_forward_call.zig").dropSide,
     .follow_loop = followLoop,
     .warm_dry_pipelines = warmDryPipelines,
     .warm_logits_dtypes = warm_logits_dtypes,
@@ -878,6 +880,14 @@ pub const runtime_traits: traits.RuntimeTraits = traits.make(traits.RuntimeTrait
 });
 
 pub const PrefixTypes = traits.PrefixTraits(prefix.State, prefix.CacheState);
+pub const host_prefix_traits: PrefixTypes = traits.make(
+    PrefixTypes,
+    .{
+        .checkpoint_max = prefix.checkpointMax,
+        .disk_checkpoint_cap = prefix.disk_checkpoint_cap,
+        .disk_layout_key = prefix.diskLayoutKey,
+    },
+);
 pub const prefix_traits: PrefixTypes = traits.make(
     PrefixTypes,
     .{
@@ -903,6 +913,14 @@ pub const prefix_traits: PrefixTypes = traits.make(
 );
 
 pub const SpecTypes = traits.SpecTraits(drafter.Head, void);
+pub const host_spec_traits: SpecTypes = traits.make(
+    SpecTypes,
+    .{
+        .kinds = &drafter.kinds,
+        .head_kind = drafter.head_kind,
+        .solo_cost_priors = drafter.soloCostPriors,
+    },
+);
 pub const spec_traits: SpecTypes = traits.make(
     SpecTypes,
     .{
@@ -923,7 +941,7 @@ pub const spec_round_traits: traits.SpecRoundTraits = traits.make(traits.SpecRou
 
 test "dsv41 arch: reconfigSeats enforces joined plan and PassFixed slot_cap bounds and makePassFixed OOM leaves pass_fixed null" {
     const t = std.testing;
-    const dsv41_model = @import("dsv41_model.zig");
+    const dsv41_model = @import("dsv41_forward_call.zig");
     const dsv41_store = @import("dsv41_store.zig");
     const test_support = @import("../test_support.zig");
 
@@ -988,13 +1006,13 @@ test "dsv41 arch: reconfigLoopParams rolls back schedule install and clear durin
 
 fn checkLoopScheduleFailure(depth: u32, oom: bool) !void {
     const t = std.testing;
-    const dsv41_model = @import("dsv41_model.zig");
+    const dsv41_model = @import("dsv41_forward_call.zig");
     const expert_stream = @import("../expert_stream.zig");
     var xfm = @import("../test_support.zig").testTrunk("deepseek_v41");
     xfm.cache = try @import("../kv_cache.zig").KVCache.init(t.allocator, 0);
     defer xfm.cache.deinit();
     xfm.moe_seq_offset = 7;
-    var layers: [3]@import("dsv41_weights.zig").Layer = undefined;
+    var layers: [3]@import("dsv41_types.zig").Layer = undefined;
     var lp: dsv41_model.Loop = .{
         .meta = .{
             .core_start = 1,
@@ -1060,7 +1078,7 @@ fn checkLoopScheduleFailure(depth: u32, oom: bool) !void {
 
 test "dsv41 archWarmMarker: toggling lookup_spec and changing width_cap invalidate the warm marker" {
     const t = std.testing;
-    const dsv41_model = @import("dsv41_model.zig");
+    const dsv41_model = @import("dsv41_forward_call.zig");
     const lookup_spec = @import("../lookup_spec.zig");
     lookup_spec.resetForTest();
     defer lookup_spec.resetForTest();
@@ -1100,8 +1118,8 @@ test "dsv41 archWarmMarker: toggling lookup_spec and changing width_cap invalida
 test "a TP follower adopts media and provisions existing and fresh request blocks with the pool sealed" {
     try mlx.requireGpu();
     const core = @import("../tensor/core.zig");
-    const dsv41_model = @import("dsv41_model.zig");
-    const dsv41_weights = @import("dsv41_weights.zig");
+    const dsv41_model = @import("dsv41_forward_call.zig");
+    const dsv41_weights = @import("dsv41_types.zig");
     const t = std.testing;
     const host = mlx.engine.enter(mlx.engine.stream());
     defer host.end();
@@ -1303,4 +1321,47 @@ test "dsv41 pipelines: coolerPipelineScope distinguishes DSpark, residency, expe
     runtime_tweak.loop.spec.cd_omega = 0.35;
     runtime_tweak.loop.spec.dir = "/alt/loop/path";
     try testing.expectEqualSlices(u8, &s_loop_false, &coolerPipelineScope(&runtime_tweak));
+}
+
+pub fn exportUpperHooks() void {
+    comptime {
+        const types = @import("dsv41_types.zig");
+        const unit_call = @import("../unit_call.zig");
+        const borrow = @import("dsv41_borrow.zig");
+        const UpperHooks = struct {
+            pub fn ensureSpecFixed(m: *types.Model) anyerror!void {
+                return dsv41_plan.ensureSpecFixed(m);
+            }
+            pub fn makeGroupPipelines(m: *types.Model, gpa: std.mem.Allocator) anyerror!bool {
+                return dsv41_plan.makeGroupPipelines(m, gpa);
+            }
+            pub fn enterWarm(rows: u64, seq: u64, c: *const config_file.Config) void {
+                borrow.enterWarm(rows, seq, c);
+            }
+            pub fn enterWarmRows(seqs: []const u64, c: *const config_file.Config) void {
+                borrow.enterWarmRows(seqs, c);
+            }
+            pub fn enterWarmGroupRows(rows: []const u64, seqs: []const u64, c: *const config_file.Config) void {
+                borrow.enterWarmGroupRows(rows, seqs, c);
+            }
+            pub fn modelOf(t: *const Trunk) ?*types.Model {
+                return dsv41_state.modelOf(t);
+            }
+            pub fn requestOf(ctx: *const trunk.ForwardCtx) ?*types.Request {
+                return dsv41_state.requestOf(ctx);
+            }
+            pub fn loopCdFor(ctx: *const trunk.ForwardCtx, req: ?*types.Request) bool {
+                return serving.loopCdFor(ctx, req);
+            }
+            pub fn forwardDsv41With(xfm: *Trunk, ctx: *trunk.ForwardCtx, tokens: mlx.mlx_array, m: *types.Model) anyerror!mlx.mlx_array {
+                return serving.forwardDsv41With(xfm, ctx, tokens, m);
+            }
+        };
+        unit_call.verifySigs(types.UpperHookSigs, UpperHooks);
+        unit_call.exportAll("sushi_dsv41_upper_", UpperHooks);
+    }
+}
+
+comptime {
+    if (!@import("build_options").host_tier) exportUpperHooks();
 }

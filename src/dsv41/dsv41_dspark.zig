@@ -3,7 +3,7 @@
 const drafter_round = @import("../drafter_round.zig");
 const dsv41_config = @import("dsv41_config.zig");
 const dsv41_drafter = @import("dsv41_drafter.zig");
-const dsv41_forward = @import("dsv41_forward.zig");
+const dsv41_forward = @import("dsv41_types.zig");
 const dsv41_serving = @import("dsv41_serving.zig");
 const dsv41_state = @import("dsv41_state.zig");
 const Trunk = @import("../trunk.zig").Trunk;
@@ -58,7 +58,7 @@ pub const Hooks = struct {
     pub fn narrowVerifyMax(xfm: *Trunk) ?usize {
         const m = dsv41_state.modelOf(xfm) orelse return null;
         if (m.plans == null) return null;
-        return @import("dsv41_model.zig").verifyMax(m);
+        return @import("dsv41_types.zig").verifyMax(m);
     }
 
     pub fn drafterWindow(xfm: *Trunk) usize {
@@ -68,12 +68,12 @@ pub const Hooks = struct {
 
     pub fn beginLookupVerify(xfm: *Trunk, rows: usize, row_surv: []const f32) void {
         if (@import("../tp.zig").on()) return;
-        if (dsv41_state.stqExpertsOf(xfm)) |stq| stq.beginVerifyRows(rows, row_surv);
+        if (dsv41_state.stqExpertsOf(xfm)) |stq| @import("dsv41_forward_call.zig").stqStreamBeginVerifyRows(stq, rows, row_surv);
     }
 
     pub fn endLookupVerify(xfm: *Trunk, rows: usize) usize {
         if (@import("../tp.zig").on()) return rows;
-        if (dsv41_state.stqExpertsOf(xfm)) |stq| return @min(rows, stq.endVerifyRows());
+        if (dsv41_state.stqExpertsOf(xfm)) |stq| return @min(rows, @import("dsv41_forward_call.zig").stqStreamEndVerifyRows(stq));
         return rows;
     }
 };
@@ -129,8 +129,8 @@ test "dsv41 widthExact and copyArm gate early_exit_cos and pick_tolerance while 
     const t = std.testing;
     const mlx = @import("../tensor.zig");
     const tp = @import("../tp.zig");
-    const dsv41_model = @import("dsv41_model.zig");
-    const dsv41_weights = @import("dsv41_weights.zig");
+    const dsv41_model = @import("dsv41_types.zig");
+    const dsv41_weights = @import("dsv41_types.zig");
     const dsv41_scope = @import("dsv41_scope.zig");
     const expert_plan = @import("../expert_plan.zig");
     const plan_api = @import("../tensor/plan/plan_api.zig");

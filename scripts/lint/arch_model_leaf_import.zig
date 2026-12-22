@@ -86,6 +86,7 @@ const allowed_dsv_weights = [_][]const u8{
     "src/dsv41/dsv41_scope.zig",
     "src/dsv41/dsv41_source.zig",
     "src/dsv41/dsv41_store.zig",
+    "src/dsv41/dsv41_types.zig",
 };
 
 const allowed_dsv_mla = [_][]const u8{
@@ -98,6 +99,7 @@ const allowed_dsv_mla = [_][]const u8{
     "src/dsv41/dsv41_qat.zig",
     "src/dsv41/dsv41_scope.zig",
     "src/dsv41/dsv41_store.zig",
+    "src/dsv41/dsv41_types.zig",
     "src/dsv41/dsv41_weights.zig",
 };
 
@@ -110,6 +112,7 @@ const allowed_dsv_moe = [_][]const u8{
     "src/dsv41/dsv41_lora.zig",
     "src/dsv41/dsv41_qat.zig",
     "src/dsv41/dsv41_scope.zig",
+    "src/dsv41/dsv41_types.zig",
     "src/dsv41/dsv41_weights.zig",
 };
 
@@ -127,6 +130,7 @@ const allowed_dsv_model = [_][]const u8{
     "src/dsv41/dsv41_qat.zig",
     "src/dsv41/dsv41_scope.zig",
     "src/dsv41/dsv41_store.zig",
+    "src/dsv41/dsv41_types.zig",
     "src/dsv41/dsv41_weights.zig",
 };
 
@@ -143,6 +147,7 @@ const allowed_dsv_forward = [_][]const u8{
     "src/dsv41/dsv41_offload.zig",
     "src/dsv41/dsv41_scope.zig",
     "src/dsv41/dsv41_store.zig",
+    "src/dsv41/dsv41_types.zig",
     "src/dsv41/dsv41_weights.zig",
 };
 
@@ -153,6 +158,7 @@ const allowed_dsv_snapshot = [_][]const u8{
     "src/dsv41/dsv41_offload.zig",
     "src/dsv41/dsv41_scope.zig",
     "src/dsv41/dsv41_store.zig",
+    "src/dsv41/dsv41_types.zig",
     "src/dsv41/dsv41_weights.zig",
 };
 

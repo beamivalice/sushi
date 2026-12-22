@@ -37,6 +37,7 @@ pub const cells = .{
     fill_marks.state_cell,
     io_util.call_id_seq_cell,
     kv_offload_types.slab_bytes_cell,
+    kv_offload_types.next_live_instance_id_cell,
     billing_ledger.unseen_total_cell,
     billing_ledger.held_budget_total_cell,
     cache_stats.state_cell,

@@ -1,7 +1,7 @@
 //! Flash-Next on the offline tools: the names its source checkpoint gives the imatrix, the width of a hidden-capture
 //! row, and the state it sets up once a KLD model is loaded.
 const std = @import("std");
-const qwen4_mtp = @import("qwen4_mtp.zig");
+const qwen4_mtp = @import("qwen4_forward_call.zig");
 const qwen4_state = @import("qwen4_state.zig");
 const model = @import("../model.zig");
 const imatrix = @import("../imatrix.zig");

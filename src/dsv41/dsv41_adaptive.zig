@@ -18,7 +18,7 @@ pub fn attachProfiles(t: *Trunk, reg: ?*const ablation.Registry) void {
 
 pub fn rebind(t: *Trunk, rank: u32, size: u32) !void {
     const m = ds.modelOf(t) orelse return error.UnsupportedModel;
-    try @import("dsv41_mode.zig").rebindTpMode(m, rank, size);
+    try @import("dsv41_forward_call.zig").rebindTpMode(m, rank, size);
 }
 
 pub fn stampIdentity(config: *ModelConfig, t: *Trunk, quant: @import("../kv_quant_config.zig").KVQuantConfig) void {

@@ -19,6 +19,7 @@ const plan_api = @import("../tensor/plan/plan_api.zig");
 const core = @import("../tensor/core.zig");
 const tp = @import("../tp.zig");
 const w_mod = @import("dsv41_weights.zig");
+const types = @import("dsv41_types.zig");
 const dsv41_offload = @import("dsv41_offload.zig");
 
 const A = sc_mod.A;
@@ -35,9 +36,7 @@ const Lin = w_mod.Lin;
 const Layer = w_mod.Layer;
 const Rope = w_mod.Rope;
 const Trace = w_mod.Trace;
-const Profile = w_mod.Profile;
 const Shared = w_mod.Shared;
-const TapSink = w_mod.TapSink;
 const TapId = w_mod.TapId;
 const NARROW_ROWS = w_mod.NARROW_ROWS;
 const JOINED_NARROW_ROWS = w_mod.JOINED_NARROW_ROWS;
@@ -50,12 +49,12 @@ fn scratch(comptime T: type, allocator: std.mem.Allocator, local: []T, n: usize)
 /// Index keys scored per matmul: `[rows, index_heads, tile]` in f32.
 const INDEX_TILE: usize = 4096;
 /// Keys one pass of a wide span's streamed top-k scores (`indexStream`).
-pub const INDEX_STREAM_TILE: usize = @intCast(cfg_mod.index_stream_tile);
+pub const INDEX_STREAM_TILE: usize = types.INDEX_STREAM_TILE;
 pub const SharedState = struct {
     index_streams: std.atomic.Value(usize) = .init(0),
     attn_full_span_override: ?bool = null,
 };
-pub const state_cell = shared_cell.SharedOwned(.dsv41, SharedState, "dsv41_mla_state", .{});
+pub const state_cell = shared_cell.SharedOwned(.dsv41_forward, SharedState, "dsv41_mla_state", .{});
 pub inline fn shared() *SharedState {
     return state_cell.get();
 }
@@ -75,64 +74,7 @@ pub fn indexStreamTileMin(cfg: *const Config, act: mlx.mlx_dtype) usize {
 }
 
 /// Read-only view of `Model` carried into attention and indexer operations so `dsv41_mla.zig` stays strictly below `dsv41_model.zig`.
-pub const AttnCtx = struct {
-    gpa: std.mem.Allocator,
-    s: S,
-    cfg: *const Config,
-    layers: []const Layer,
-    rope_plain: *const Rope,
-    rope_yarn: *const Rope,
-    act: mlx.mlx_dtype,
-    qat_on: bool,
-    fused: bool,
-    attn_f16: bool,
-    attn_nax: bool,
-    index_nax: bool,
-    index_nax_keys: usize,
-    index_stream_tile: usize,
-    attn_epilogue: bool,
-    attn_apart: bool,
-    rows: exl3.project_rows.Mode,
-    prefill_int8: bool,
-    max_joined_rows: usize,
-    pass_fixed: ?*store_mod.PassFixed,
-    trace: ?*Trace,
-    tap: ?TapSink,
-    profile: ?*Profile,
-    /// Row-sharded index picks across TP ranks (`SUSHI_DSV41_TP_SP_INDEXER`).
-    sp_index: ?SpRows = null,
-    /// SSD KV-offload runtime (model-owned); null keeps compressed rows in `ls.comp`.
-    kv_offload: ?*dsv41_offload.Runtime = null,
-
-    pub fn scope(self: AttnCtx) Scope {
-        return .{ .a = self.gpa, .s = self.s, .rows = self.rows, .prefill_int8 = self.prefill_int8 };
-    }
-
-    pub fn ratio(self: AttnCtx, l: usize) usize {
-        return if (l < self.cfg.layers) self.cfg.ratios[l] else 0;
-    }
-
-    pub fn ropeFor(self: AttnCtx, li: usize) *const Rope {
-        return if (self.ratio(li) > 0) self.rope_yarn else self.rope_plain;
-    }
-
-    pub fn activePassFixed(self: AttnCtx) ?*store_mod.PassFixed {
-        if (plan_api.current().mode == .wide) return null;
-        return self.pass_fixed;
-    }
-
-    pub fn maxJoinedRows(self: AttnCtx) usize {
-        return self.max_joined_rows;
-    }
-
-    pub fn fusedOn(self: AttnCtx, sc: *const Scope) bool {
-        return self.fused and mlx.streamIsGpu(sc.s);
-    }
-
-    pub fn prof(self: AttnCtx, rows_n: usize) ?*Profile {
-        return w_mod.profFor(self.profile, rows_n);
-    }
-};
+pub const AttnCtx = types.AttnCtx;
 
 fn tapInput(ctx: AttnCtx, layer: usize, kind: TapId, x: A) !void {
     if (ctx.tap) |t| try t.input(t.ctx, layer, kind, x);
@@ -908,34 +850,11 @@ pub const max_sp_shards = 8;
 
 /// Row shards across TP ranks: shard `s` of `size` owns rows `[s * n / size, (s + 1) * n / size)` of each span.
 /// A live rank computes its own shard; `sim` computes every shard in one process, stacked in shard order.
-pub const SpRows = struct {
-    rank: usize,
-    size: usize,
-    sim: bool = false,
-
-    pub fn shards(self: SpRows) usize {
-        return self.size;
-    }
-
-    pub fn first(self: SpRows) usize {
-        return if (self.sim) 0 else self.rank;
-    }
-
-    pub fn count(self: SpRows) usize {
-        return if (self.sim) self.size else 1;
-    }
-
-    pub fn gather(self: SpRows, sc: *Scope, x: A) !A {
-        if (self.sim) return x;
-        var h = try tp.allGatherBegin(sc, x);
-        errdefer h.deinit();
-        return tp.allGatherAwait(sc, &h);
-    }
-};
+pub const SpRows = types.SpRows;
 
 /// The chunk start from which a TP encoder row-shards its index picks when `SUSHI_DSV41_TP_SP_INDEXER` is unset:
 /// past it one wide scan costs more than the gather that joins the shards.
-pub const sp_index_auto_p0: usize = 8192;
+pub const sp_index_auto_p0: usize = types.sp_index_auto_p0;
 
 var sp_index_auto_cache: std.atomic.Value(u8) = .init(0);
 
