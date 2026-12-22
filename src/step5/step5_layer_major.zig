@@ -934,7 +934,7 @@ fn namesIn(arena: std.mem.Allocator, io: std.Io, path: []const u8) ![]const []co
     var names: std.ArrayList([]const u8) = .empty;
     var it = dir.iterate();
     while (try it.next(io)) |entry| try names.append(arena, try arena.dupe(u8, entry.name));
-    std.mem.sort([]const u8, names.items, {}, struct {
+    std.mem.sortUnstable([]const u8, names.items, {}, struct {
         fn less(_: void, x: []const u8, y: []const u8) bool {
             return std.mem.lessThan(u8, x, y);
         }

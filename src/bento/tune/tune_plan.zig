@@ -182,14 +182,16 @@ pub const Plan = struct {
     }
 
     fn shorter(self: *const Plan, x: usize, y: usize) bool {
-        return self.windows[x].tokens < self.windows[y].tokens;
+        const tx = self.windows[x].tokens;
+        const ty = self.windows[y].tokens;
+        return if (tx != ty) tx < ty else x < y;
     }
 
     pub fn batches(self: *const Plan, a: std.mem.Allocator, indices: []const usize, batch_tokens: usize, seed: u64) ![][]usize {
         for (indices) |i| if (i >= self.windows.len) return error.InvalidBatch;
         const order = try a.dupe(usize, indices);
         defer a.free(order);
-        std.mem.sort(usize, order, self, shorter);
+        std.mem.sortUnstable(usize, order, self, shorter);
         var rng = std.Random.DefaultPrng.init(seed);
         var out: std.ArrayList([]usize) = .empty;
         errdefer {

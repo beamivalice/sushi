@@ -1508,7 +1508,7 @@ fn addUnitChecks(b: *std.Build, cfg: UnitCheckCfg) void {
     const closure_run = b.addSystemCommand(if (closure_strict)
         &.{ "python3", "scripts/unit_closure.py", "--strict" }
     else
-        &.{ "python3", "scripts/unit_closure.py", "--report", "--enforce", "sushibar,gen-metallib,cooler,trellis,dsv41,bento_tune,bento_codecs,bento_qwen4,bento_dsv41,bento_step5,engram,media,server_api,engine" });
+        &.{ "python3", "scripts/unit_closure.py", "--report", "--enforce", "sushibar,gen-metallib,cooler,trellis,qwen4,dsv41,step5,mistral5,bento,bento_tune,bento_codecs,bento_qwen4,bento_dsv41,bento_step5,bento_mistral5,engram,media,server_api,engine" });
     closure_run.setCwd(b.path("."));
     closure_run.has_side_effects = true;
     const closure_step = b.step("unit-closure", "Audit per-unit @import closures, SCCs, and cross-unit leaks (scripts/unit_closure.py)");

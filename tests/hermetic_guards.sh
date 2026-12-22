@@ -16,7 +16,7 @@ for t in test_release test_gate test_release_workflow_gates test_brewfile_covers
   bash "tests/$t.sh" || note "tests/$t.sh failed (exit $?)"
 done
 python3 tests/test_shell_guards.py || note "tests/test_shell_guards.py failed"
-python3 scripts/unit_closure.py --enforce sushibar,gen-metallib,cooler,trellis,dsv41,bento_tune,bento_codecs,bento_qwen4,bento_dsv41,bento_step5,engram,media,server_api,engine > /dev/null || note "scripts/unit_closure.py failed"
+python3 scripts/unit_closure.py --enforce sushibar,gen-metallib,cooler,trellis,qwen4,dsv41,step5,mistral5,bento,bento_tune,bento_codecs,bento_qwen4,bento_dsv41,bento_step5,bento_mistral5,engram,media,server_api,engine > /dev/null || note "scripts/unit_closure.py failed"
 bash tests/run.sh --check || note "tests/run.sh --check failed"
 TEST_STEP=test-host bash tests/test_test_runner_quiet.sh || note "tests/test_test_runner_quiet.sh failed"
 exit $fail

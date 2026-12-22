@@ -225,7 +225,7 @@ test "a 300k slot beside a 1k slot groups on the sparse bill" {
     try testing.expectEqual(@as(u32, 2052), billed[0]);
     try testing.expectEqual(@as(u32, 1_000), billed[1]);
     var billed_asc = billed;
-    std.mem.sort(u32, &billed_asc, {}, std.sort.asc(u32));
+    std.mem.sortUnstable(u32, &billed_asc, {}, std.sort.asc(u32));
     try testing.expectEqual(@as(usize, 2), batchedKvKeepCount(&billed_asc));
 }
 

@@ -1293,7 +1293,7 @@ fn pair1Bill(allocator: std.mem.Allocator, catalog: *const CheckpointCatalog, ge
     // Every declared column was looked up above. Any remainder is undeclared.
     if (actual != expected) return error.UnknownWeight;
     if (layers != banks.len) return error.InvalidExpertGeometry;
-    std.mem.sort(Bank, banks, {}, Bank.before);
+    std.mem.sortUnstable(Bank, banks, {}, Bank.before);
     const sizes = try allocator.alloc(u64, layers * 7);
     defer allocator.free(sizes);
     for (banks, 0..) |bank, i| sizes[i * 7 ..][0..7].* = bank.sizes;

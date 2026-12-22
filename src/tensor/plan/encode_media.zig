@@ -21,7 +21,7 @@ pub const Grid = struct { h: u32, w: u32 };
 
 /// Sorts probe grids deterministically by patch count (`h * w`), then `h`, then `w`.
 pub fn sortGrids(grids: []Grid) void {
-    std.mem.sort(Grid, grids, {}, struct {
+    std.mem.sortUnstable(Grid, grids, {}, struct {
         fn less(_: void, a: Grid, b: Grid) bool {
             const pa = @as(u64, a.h) * a.w;
             const pb = @as(u64, b.h) * b.w;

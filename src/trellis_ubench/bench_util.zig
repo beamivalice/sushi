@@ -64,7 +64,7 @@ pub fn linkOnly(_: void, s: mlx.mlx_stream, _: usize, x: mlx.mlx_array) anyerror
 }
 
 pub fn median(times: []u64) f64 {
-    std.mem.sort(u64, times, {}, std.sort.asc(u64));
+    std.mem.sortUnstable(u64, times, {}, std.sort.asc(u64));
     return @floatFromInt(times[times.len / 2]);
 }
 

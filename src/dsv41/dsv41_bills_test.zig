@@ -505,7 +505,7 @@ test "DeepSeek: an admitted prompt is never refused by a forward's borrow, at th
                 n_pts += 1;
             }
         }
-        std.mem.sort(u64, points[0..n_pts], {}, std.sort.asc(u64));
+        std.mem.sortUnstable(u64, points[0..n_pts], {}, std.sort.asc(u64));
         var n_unique: usize = 0;
         for (points[0..n_pts]) |p| {
             if (n_unique == 0 or points[n_unique - 1] != p) {

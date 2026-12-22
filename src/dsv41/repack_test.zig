@@ -239,7 +239,7 @@ const Snapshot = struct {
         var names: std.ArrayList([]u8) = .empty;
         var it = d.iterate();
         while (try it.next(io())) |entry| try names.append(a, try a.dupe(u8, entry.name));
-        std.mem.sort([]u8, names.items, {}, struct {
+        std.mem.sortUnstable([]u8, names.items, {}, struct {
             fn lt(_: void, x: []u8, y: []u8) bool {
                 return std.mem.lessThan(u8, x, y);
             }
@@ -310,9 +310,10 @@ fn expectRepacked(a: std.mem.Allocator, legacy: Snapshot, dir: []const u8) !void
             if (std.mem.eql(u8, k, "__metadata__")) continue;
             try ents.append(a, .{ .key = k, .start = @intCast(v.object.get("data_offsets").?.array.items[0].integer) });
         }
-        std.mem.sort(Ent, ents.items, {}, struct {
+        std.mem.sortUnstable(Ent, ents.items, {}, struct {
             fn lt(_: void, x: Ent, y: Ent) bool {
-                return x.start < y.start;
+                if (x.start != y.start) return x.start < y.start;
+                return std.mem.lessThan(u8, x.key, y.key);
             }
         }.lt);
         for (ents.items) |e| {

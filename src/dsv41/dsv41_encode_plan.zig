@@ -124,7 +124,7 @@ pub fn probeGrids(gpa: std.mem.Allocator, v: cfg_mod.Vision, out_dim: u32, max_p
     try counts.append(gpa, max_patches);
     try counts.append(gpa, max_patches -| 1);
 
-    std.mem.sort(u64, counts.items, {}, std.sort.asc(u64));
+    std.mem.sortUnstable(u64, counts.items, {}, std.sort.asc(u64));
     for (counts.items, 0..) |n, i| {
         if (i > 0 and counts.items[i - 1] == n) continue;
         try addTargetCountGrids(gpa, &seen, &out, v, max_patches, n);

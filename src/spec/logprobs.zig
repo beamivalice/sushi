@@ -253,7 +253,7 @@ pub fn computeTokenLogprobFromSlice(
     }
     while (idx < valid_vocab) : (idx += 1) offerTopK(raw_logits, idx, k, heap);
 
-    std.mem.sort(Cand, heap, {}, struct {
+    std.mem.sortUnstable(Cand, heap, {}, struct {
         fn lessThan(_: void, a: Cand, b: Cand) bool {
             return isBetter(a, b);
         }

@@ -1,6 +1,115 @@
 //! The STQ/EXL3 encoder behind `bento`. Imports `sushi_trellis` for the codebooks and decoders.
+const std = @import("std");
+const host = @import("mlx_host");
+const cli_mod = @import("cli.zig");
+const sink_mod = @import("core/sink.zig");
+const qwen4_exports = @import("arch/qwen4_exports.zig");
+const dsv41_exports = @import("arch/dsv41_exports.zig");
+const mistral5_exports = @import("arch/mistral5_exports.zig");
+
+const LocalBackends = struct {
+    pub const qwen4 = struct {
+        pub fn run(
+            allocator: std.mem.Allocator,
+            io: std.Io,
+            opts: @import("arch/qwen4_types.zig").Options,
+            windows: ?*const calib.Windows,
+            src: ?*const source.SafetensorsSource,
+            capture_budget_bytes: u64,
+            sink: ?@import("arch/qwen4_types.zig").Sink,
+        ) anyerror!@import("arch/qwen4_types.zig").Summary {
+            var adapter = sink_mod.Adapter{};
+            return qwen4_exports.fns.run(allocator, io, opts, windows, src, capture_budget_bytes, adapter.bind(sink));
+        }
+
+        pub fn runTrunkStq(
+            allocator: std.mem.Allocator,
+            io: std.Io,
+            opts: @import("arch/qwen4_types.zig").TrunkStqOptions,
+            windows: *const calib.Windows,
+            src: *const source.SafetensorsSource,
+            capture_budget_bytes: u64,
+            sink: ?@import("arch/qwen4_types.zig").Sink,
+        ) anyerror!@import("arch/qwen4_types.zig").TrunkStqSummary {
+            var adapter = sink_mod.Adapter{};
+            return qwen4_exports.fns.runTrunkStq(allocator, io, opts, windows, src, capture_budget_bytes, adapter.bind(sink));
+        }
+
+        pub fn runLoopFold(
+            allocator: std.mem.Allocator,
+            io: std.Io,
+            opts: @import("arch/qwen4_types.zig").LoopFoldOptions,
+            sink: ?@import("arch/qwen4_types.zig").Sink,
+        ) anyerror!@import("arch/qwen4_types.zig").LoopFoldSummary {
+            var adapter = sink_mod.Adapter{};
+            return qwen4_exports.fns.runLoopFold(allocator, io, opts, adapter.bind(sink));
+        }
+    };
+
+    pub const dsv41 = struct {
+        pub fn run(
+            allocator: std.mem.Allocator,
+            io: std.Io,
+            opts: @import("arch/dsv41_types.zig").Options,
+            sink: ?@import("arch/dsv41_types.zig").Sink,
+        ) anyerror!@import("arch/dsv41_types.zig").Summary {
+            var adapter = sink_mod.Adapter{};
+            return dsv41_exports.fns.run(allocator, io, opts, adapter.bind(sink));
+        }
+
+        pub fn runLoopFold(
+            allocator: std.mem.Allocator,
+            io: std.Io,
+            opts: @import("arch/dsv41_types.zig").LoopFoldOptions,
+            sink: ?@import("arch/dsv41_types.zig").Sink,
+        ) anyerror!@import("arch/dsv41_types.zig").LoopFoldSummary {
+            var adapter = sink_mod.Adapter{};
+            return dsv41_exports.fns.runLoopFold(allocator, io, opts, adapter.bind(sink));
+        }
+
+        pub fn runDsparkFold(
+            allocator: std.mem.Allocator,
+            io: std.Io,
+            opts: @import("arch/dsv41_types.zig").DsparkFoldOptions,
+            sink: ?@import("arch/dsv41_types.zig").Sink,
+        ) anyerror!@import("arch/dsv41_types.zig").DsparkFoldSummary {
+            var adapter = sink_mod.Adapter{};
+            return dsv41_exports.fns.runDsparkFold(allocator, io, opts, adapter.bind(sink));
+        }
+    };
+
+    pub const step5 = struct {
+        pub fn run(
+            allocator: std.mem.Allocator,
+            io: std.Io,
+            opts: @import("arch/step5_types.zig").Options,
+            sink: ?@import("arch/step5_types.zig").Sink,
+        ) anyerror!@import("arch/step5_types.zig").Summary {
+            if (comptime !@hasDecl(host, "has_step5") or host.has_step5) {
+                var adapter = sink_mod.Adapter{};
+                return @import("arch/step5_exports.zig").fns.run(allocator, io, opts, adapter.bind(sink));
+            }
+            return error.ArchitectureNotConvertible;
+        }
+    };
+
+    pub const mistral5 = mistral5_exports.fns;
+
+    pub fn runTune(allocator: std.mem.Allocator, io: std.Io, cfg: *const tune_types.TuneConfig) !void {
+        return tune_trainer.run(allocator, io, cfg);
+    }
+};
+
 // Top-level entrypoints
-pub const cli = @import("cli.zig");
+pub const cli = struct {
+    pub const version = cli_mod.version;
+    pub const USAGE = cli_mod.USAGE;
+    pub const skipsMetalBoot = cli_mod.skipsMetalBoot;
+
+    pub fn cmdConvert(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8) !void {
+        return cli_mod.cmdConvertWith(LocalBackends, allocator, io, args);
+    }
+};
 /// The microbench bodies `sushi-ubench` runs; its host root supplies `report`.
 pub const ubench = @import("ubench.zig");
 
@@ -88,7 +197,7 @@ test {
     _ = safetensors_dir;
     _ = capture;
     _ = calib;
-    _ = cli;
+    _ = cli_mod;
     _ = convert;
     _ = cooler_ops;
     _ = driver;
@@ -142,7 +251,6 @@ test {
 }
 
 test "tune_host: M5 FAST6 gather reverses the global signed rotation" {
-    const std = @import("std");
     var rng = std.Random.DefaultPrng.init(16);
     var x: [256]f32 = undefined;
     for (&x) |*v| v.* = rng.random().floatNorm(f32);

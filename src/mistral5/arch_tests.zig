@@ -19,6 +19,7 @@ pub const tests = .{
     @import("mistral5_mtp.zig"),
     @import("mistral5_drafter.zig"),
     @import("mistral5_sched.zig"),
+    @import("mistral5_sched_test.zig"),
     @import("mistral5_prefix.zig"),
     @import("mistral5_offload_test.zig"),
     @import("mistral5_vision.zig"),

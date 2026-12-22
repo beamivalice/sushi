@@ -475,7 +475,7 @@ fn addPackImpl(d: *Digest, a: std.mem.Allocator, io: std.Io, dir_path: []const u
             else => {},
         }
     }
-    std.mem.sort(ShardInfo, shards.items, {}, struct {
+    std.mem.sortUnstable(ShardInfo, shards.items, {}, struct {
         fn less(_: void, x: ShardInfo, y: ShardInfo) bool {
             return std.mem.lessThan(u8, x.name, y.name);
         }

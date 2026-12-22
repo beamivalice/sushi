@@ -2628,9 +2628,9 @@ test "engram: wide row-cache batches split over threads return exact payload byt
             s[i] = patternByte(1, id, 0);
         }
         for (missed, 0..) |*pos, i| pos.* = @intCast(i);
-        if (round % 2 == 1) std.mem.sort(u32, missed, @as([]const u32, ids), struct {
+        if (round % 2 == 1) std.mem.sortUnstable(u32, missed, @as([]const u32, ids), struct {
             fn less(by: []const u32, x: u32, y: u32) bool {
-                return by[x] < by[y];
+                return if (by[x] != by[y]) by[x] < by[y] else x < y;
             }
         }.less);
         cache.insert(ids, missed, w, s);
@@ -2717,7 +2717,7 @@ test "engram: a wide TP exchange puts every rank's rows at each position of thei
     defer want.deinit(gpa);
     const uniq = try gpa.dupe(u32, ids);
     defer gpa.free(uniq);
-    std.mem.sort(u32, uniq, {}, std.sort.asc(u32));
+    std.mem.sortUnstable(u32, uniq, {}, std.sort.asc(u32));
     var distinct: usize = 0;
     for (uniq, 0..) |id, i| if (i == 0 or id != uniq[i - 1]) {
         uniq[distinct] = id;

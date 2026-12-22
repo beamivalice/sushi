@@ -79,7 +79,7 @@ fn medianOf(a: std.mem.Allocator, vals: []const f64) !f64 {
     if (vals.len == 0) return 0;
     const sorted = try a.dupe(f64, vals);
     defer a.free(sorted);
-    std.mem.sort(f64, sorted, {}, std.sort.asc(f64));
+    std.mem.sortUnstable(f64, sorted, {}, std.sort.asc(f64));
     const n = sorted.len;
     return if (n % 2 == 1) sorted[n / 2] else (sorted[n / 2 - 1] + sorted[n / 2]) / 2;
 }

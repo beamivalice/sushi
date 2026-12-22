@@ -146,7 +146,9 @@ pub fn failureError(reason: FailureReason) anyerror {
 
 fn spanLess(_: void, a: FillSpan, b: FillSpan) bool {
     if (a.file != b.file) return a.file < b.file;
-    return a.offset < b.offset;
+    if (a.offset != b.offset) return a.offset < b.offset;
+    if (a.len != b.len) return a.len < b.len;
+    return @intFromPtr(a.dst) < @intFromPtr(b.dst);
 }
 
 fn onPages(s: FillSpan) bool {
@@ -263,7 +265,7 @@ pub const FillPlan = struct {
     ) !FillPlan {
         const spans = try allocator.dupe(FillSpan, spans_in);
         errdefer allocator.free(spans);
-        std.mem.sort(FillSpan, spans, {}, spanLess);
+        std.mem.sortUnstable(FillSpan, spans, {}, spanLess);
         const jobs = try coalesceSpans(allocator, spans, effectiveCoalesceBound(spans, max_bytes));
         errdefer allocator.free(jobs);
         const page: u64 = @intCast(pageSize());
@@ -1821,7 +1823,9 @@ pub const ReadOp = BatchRead;
 
 fn readOpLess(_: void, a: ReadOp, b: ReadOp) bool {
     if (a.fd != b.fd) return a.fd < b.fd;
-    return a.offset < b.offset;
+    if (a.offset != b.offset) return a.offset < b.offset;
+    if (a.dst.len != b.dst.len) return a.dst.len < b.dst.len;
+    return @intFromPtr(a.dst.ptr) < @intFromPtr(b.dst.ptr);
 }
 
 /// Persistent worker pool for sequential offset-sorted, page-aligned `F_NOCACHE` reads.
@@ -2027,7 +2031,7 @@ pub const IoPool = struct {
         }
 
         if (self.chunks.items.len > 1) {
-            std.mem.sort(ReadOp, self.chunks.items, {}, readOpLess);
+            std.mem.sortUnstable(ReadOp, self.chunks.items, {}, readOpLess);
         }
 
         if (self.chunks.items.len == 1 or self.max_threads == 0) {

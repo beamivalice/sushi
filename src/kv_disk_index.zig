@@ -828,7 +828,7 @@ fn buildTrimmedQsaSafetensors(
     }
     if (slices.items.len == 0) return null;
 
-    std.mem.sort(Slice, slices.items, {}, struct {
+    std.mem.sortUnstable(Slice, slices.items, {}, struct {
         fn lt(_: void, a: Slice, b: Slice) bool {
             return std.mem.lessThan(u8, a.key, b.key);
         }

@@ -2906,7 +2906,7 @@ fn topKReference(allocator: std.mem.Allocator, raw_logits: []const f32, top_n: u
             }
         }
     }
-    std.mem.sort(Cand, heap, {}, struct {
+    std.mem.sortUnstable(Cand, heap, {}, struct {
         fn lessThan(_: void, a: Cand, b: Cand) bool {
             return isBetter(a, b);
         }

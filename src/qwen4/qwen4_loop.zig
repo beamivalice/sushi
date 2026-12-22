@@ -1029,7 +1029,7 @@ pub fn computeBaseTrunkSha256Qwen4(
 
     const sorted_layers = try gpa.dupe(u32, adapted_layers);
     defer gpa.free(sorted_layers);
-    std.mem.sort(u32, sorted_layers, {}, std.sort.asc(u32));
+    std.mem.sortUnstable(u32, sorted_layers, {}, std.sort.asc(u32));
 
     // Try invariant anchor fingerprint (v2) first; fail closed on malformed/corrupt shards.
     if (computeInvariantAnchorSha256Qwen4(gpa, io, dir, sorted_layers) catch |e| return switch (e) {
@@ -1059,7 +1059,7 @@ fn matchesBaseTrunkSha256Qwen4(
 
     const sorted_layers = try gpa.dupe(u32, adapted_layers);
     defer gpa.free(sorted_layers);
-    std.mem.sort(u32, sorted_layers, {}, std.sort.asc(u32));
+    std.mem.sortUnstable(u32, sorted_layers, {}, std.sort.asc(u32));
 
     const v2_opt = computeInvariantAnchorSha256Qwen4(gpa, io, dir, sorted_layers) catch |e| return switch (e) {
         error.OutOfMemory => error.OutOfMemory,

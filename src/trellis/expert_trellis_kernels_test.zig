@@ -1794,7 +1794,7 @@ test "exl3 sorted GEMM: tile-major tiles write the pack order's bytes in the NAX
                 for ([_]usize{40}) |rows| {
                     const ids = try alloc.alloc(u32, rows);
                     for (ids) |*v| v.* = rnd.uintLessThan(u32, @intCast(experts));
-                    std.mem.sort(u32, ids, {}, std.sort.asc(u32));
+                    std.mem.sortUnstable(u32, ids, {}, std.sort.asc(u32));
                     const eids = try host_side.made(mlx.mlx_array_new_data(ids.ptr, &[_]c_int{@intCast(rows)}, 1, .uint32));
                     defer _ = mlx.mlx_array_free(eids);
                     const xh = try alloc.alloc(u16, rows * shape[0]);
@@ -5718,7 +5718,7 @@ test "exl3 int8 nax parity matches f16 nax across codebooks, rates, shapes, and 
         for (all_row_counts, row_inputs) |rows, *ri| {
             const ids = try alloc.alloc(u32, rows);
             for (ids) |*v| v.* = rnd.uintLessThan(u32, @intCast(experts));
-            std.mem.sort(u32, ids, {}, std.sort.asc(u32));
+            std.mem.sortUnstable(u32, ids, {}, std.sort.asc(u32));
             const xh = try alloc.alloc(u16, rows * shape[0]);
             for (xh) |*v| {
                 const f = (rnd.float(f32) + rnd.float(f32) + rnd.float(f32) - 1.5) * 0.5;

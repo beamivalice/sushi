@@ -687,7 +687,10 @@ const BlockOp = struct {
 
     fn before(_: void, a: BlockOp, b: BlockOp) bool {
         if (a.pack != b.pack) return a.pack < b.pack;
-        return a.off < b.off;
+        if (a.off != b.off) return a.off < b.off;
+        if (a.len != b.len) return a.len < b.len;
+        if (a.dst_base != b.dst_base) return @intFromPtr(a.dst_base) < @intFromPtr(b.dst_base);
+        return a.dst_row_off < b.dst_row_off;
     }
 };
 
@@ -1208,7 +1211,7 @@ fn tryParallelRestoreKv(
                 }
             }
         }
-        std.mem.sort(BlockOp, ops.items, {}, BlockOp.before);
+        std.mem.sortUnstable(BlockOp, ops.items, {}, BlockOp.before);
         per_chunk_ops[ci_usize] = ops.items;
     }
 

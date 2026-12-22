@@ -136,7 +136,9 @@ fn writeSpecMeta(w: *std.Io.Writer, key: []const u8, m: ?disk_format.SpecMeta) !
 }
 
 fn lessLastUsed(entries: []const disk_format.IndexEntry, a: usize, b: usize) bool {
-    return entries[a].last_used < entries[b].last_used;
+    const la = entries[a].last_used;
+    const lb = entries[b].last_used;
+    return if (la != lb) la < lb else a < b;
 }
 
 /// The tier after a flush: every record, then the ids oldest-used first (the eviction order).
@@ -158,7 +160,7 @@ pub fn writeTier(w: *std.Io.Writer, allocator: std.mem.Allocator, request: u64, 
     const order = try allocator.alloc(usize, entries.len);
     defer allocator.free(order);
     for (order, 0..) |*o, i| o.* = i;
-    std.mem.sort(usize, order, entries, lessLastUsed);
+    std.mem.sortUnstable(usize, order, entries, lessLastUsed);
     try w.writeAll("],\"lru\":[");
     for (order, 0..) |o, i| try w.print("{s}{d}", .{ if (i == 0) "" else ",", entries[o].id });
     try w.writeAll("]}\n");

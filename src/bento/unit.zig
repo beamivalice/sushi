@@ -34,7 +34,7 @@ fn bentoCmdConvert(
 ) callconv(.c) bool {
     const local_io = host.io_util.local(io_ptr.*);
     codecs_call.keepShared();
-    cli.cmdConvert(alloc_ptr.*, local_io, args_ptr[0..args_len]) catch |err| {
+    cli.cmdConvertWith(cli.RemoteBackends, alloc_ptr.*, local_io, args_ptr[0..args_len]) catch |err| {
         const name = host.unit_call.err_name.format(err);
         err_ptr.* = name.ptr;
         err_len.* = name.len;

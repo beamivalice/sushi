@@ -315,7 +315,7 @@ pub const Gather = struct {
         const blocks = try gpa.alloc(u32, ids.len);
         defer gpa.free(blocks);
         for (ids, blocks) |id, *k| k.* = id / @as(u32, block);
-        std.mem.sort(u32, blocks, {}, std.sort.asc(u32));
+        std.mem.sortUnstable(u32, blocks, {}, std.sort.asc(u32));
         var nb_all: usize = 0;
         for (blocks) |k| {
             if (nb_all > 0 and blocks[nb_all - 1] == k) continue;
@@ -334,7 +334,7 @@ pub const Gather = struct {
                 blocks[k] = other;
                 k += 1;
             }
-            std.mem.sort(u32, blocks[0..planned], {}, std.sort.asc(u32));
+            std.mem.sortUnstable(u32, blocks[0..planned], {}, std.sort.asc(u32));
             nb_all = planned;
         }
         // What a forward asks follows its rows alone, never how its ids fall in the blocks (a dry recording's ids are

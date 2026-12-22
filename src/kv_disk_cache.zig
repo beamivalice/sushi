@@ -484,9 +484,9 @@ pub const DiskTier = struct {
             e.meta_dirty = false;
         }
         if (to_touch.items.len == 0) return;
-        std.mem.sort(Item, to_touch.items, {}, struct {
+        std.mem.sortUnstable(Item, to_touch.items, {}, struct {
             fn lt(_: void, a: Item, b: Item) bool {
-                return a.last_used < b.last_used;
+                return if (a.last_used != b.last_used) a.last_used < b.last_used else a.id < b.id;
             }
         }.lt);
         const base_ns: i128 = self.fs.vfs.nowNs();

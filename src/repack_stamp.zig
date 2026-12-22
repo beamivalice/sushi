@@ -358,7 +358,7 @@ fn listShards(a: std.mem.Allocator, io: std.Io, dir: []const u8) ![]Shard {
         try out.ensureUnusedCapacity(a, 1);
         out.appendAssumeCapacity(.{ .name = try a.dupe(u8, entry.name), .link = std.c.S.ISLNK(st.mode), .size = @intCast(@max(st.size, 0)) });
     }
-    std.mem.sort(Shard, out.items, {}, struct {
+    std.mem.sortUnstable(Shard, out.items, {}, struct {
         fn lt(_: void, x: Shard, y: Shard) bool {
             return std.mem.lessThan(u8, x.name, y.name);
         }

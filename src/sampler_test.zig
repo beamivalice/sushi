@@ -1005,9 +1005,9 @@ test "sampler: on the engine a draft off a shortlist holding the target's kept i
         // The row's 32 largest ids, the top-k's 20 among them, listed out of order as a coarse readout lists them.
         const row: []const f32 = flat[r * V ..][0..V];
         for (order, 0..) |*o, i| o.* = @intCast(i);
-        std.mem.sort(u32, order, row, struct {
+        std.mem.sortUnstable(u32, order, row, struct {
             fn above(x: []const f32, i: u32, j: u32) bool {
-                return x[i] > x[j];
+                return if (x[i] != x[j]) x[i] > x[j] else i < j;
             }
         }.above);
         var ids: [32]u32 = order[0..32].*;
@@ -1270,7 +1270,7 @@ fn samplerTestExactKeep(allocator: std.mem.Allocator, row: []const f32, top_p: f
     const sorted = try allocator.alloc(f64, row.len);
     defer allocator.free(sorted);
     for (row, sorted) |x, *d| d.* = @floatCast(x);
-    std.mem.sort(f64, sorted, {}, comptime std.sort.desc(f64));
+    std.mem.sortUnstable(f64, sorted, {}, comptime std.sort.desc(f64));
     const mx = sorted[0];
     var z: f64 = 0;
     for (sorted) |d| z += @exp(d - mx);

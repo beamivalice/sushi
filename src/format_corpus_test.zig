@@ -73,7 +73,7 @@ test "format corpus: concurrent completion IDs stay distinct within one millisec
     }
     var flattened: [ids.len * ids[0].len]i64 = undefined;
     for (ids, 0..) |row, i| @memcpy(flattened[i * row.len ..][0..row.len], &row);
-    std.mem.sort(i64, &flattened, {}, std.sort.asc(i64));
+    std.mem.sortUnstable(i64, &flattened, {}, std.sort.asc(i64));
     for (flattened[1..], flattened[0 .. flattened.len - 1]) |current, previous| {
         try testing.expect(current != previous);
     }

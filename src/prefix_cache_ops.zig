@@ -126,9 +126,9 @@ pub fn scanImpl(allocator: std.mem.Allocator, io: std.Io, base_abs: []const u8) 
         const id = namespaceId(dent.name) orelse continue;
         try list.append(allocator, scanNamespace(allocator, io, base_abs, id));
     }
-    std.mem.sort(Namespace, list.items, {}, struct {
+    std.mem.sortUnstable(Namespace, list.items, {}, struct {
         fn gt(_: void, a: Namespace, b: Namespace) bool {
-            return a.bytes > b.bytes;
+            return if (a.bytes != b.bytes) a.bytes > b.bytes else a.id < b.id;
         }
     }.gt);
     return list.toOwnedSlice(allocator);

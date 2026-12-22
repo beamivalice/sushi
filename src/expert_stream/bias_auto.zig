@@ -149,7 +149,7 @@ pub const Calibrator = struct {
             medians[li] = 0;
             if (self.counts[li] < samples_per_layer) continue;
             const s = self.samples[li * samples_per_layer ..][0..samples_per_layer];
-            std.mem.sort(f32, s, {}, std.sort.asc(f32));
+            std.mem.sortUnstable(f32, s, {}, std.sort.asc(f32));
             medians[li] = s[samples_per_layer / 2];
             try profiled.append(self.allocator, medians[li]);
         }

@@ -411,9 +411,9 @@ pub const Pool = struct {
     /// Of free buffers `pending` (the last pass that binds each, its bytes), the oldest pass after whose end releasing
     /// them brings `held` to `bytes`; null when all of them do not.
     pub fn passFreeing(pending: [][2]u64, held: u64, bytes: u64) ?u64 {
-        std.mem.sort([2]u64, pending, {}, struct {
+        std.mem.sortUnstable([2]u64, pending, {}, struct {
             fn lt(_: void, a: [2]u64, b: [2]u64) bool {
-                return a[0] < b[0];
+                return if (a[0] != b[0]) a[0] < b[0] else a[1] < b[1];
             }
         }.lt);
         var left = held;

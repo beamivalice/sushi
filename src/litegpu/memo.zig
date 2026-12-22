@@ -123,7 +123,7 @@ pub fn computeKey(gpa: Allocator, inputs: KeyInputs) KeyError![digest_len]u8 {
     if (inputs.extra_env.len > 0) {
         const sorted = try gpa.dupe(EnvPair, inputs.extra_env);
         defer gpa.free(sorted);
-        std.mem.sort(EnvPair, sorted, {}, EnvPair.lessThan);
+        std.mem.sortUnstable(EnvPair, sorted, {}, EnvPair.lessThan);
         for (sorted[1..], 0..) |pair, idx| {
             if (std.mem.eql(u8, sorted[idx].name, pair.name)) return error.DuplicateEnvName;
         }

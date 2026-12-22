@@ -1326,7 +1326,7 @@ pub const NgramTable = struct {
             n_in += 1;
         }
         if (n_in == 0) return false;
-        std.mem.sort(i64, sorted[0..n_in], {}, std.sort.asc(i64));
+        std.mem.sortUnstable(i64, sorted[0..n_in], {}, std.sort.asc(i64));
         var uniq: [MAX_WARM_ROWS]i64 = undefined;
         var n_uniq: usize = 0;
         for (sorted[0..n_in]) |r| {

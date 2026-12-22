@@ -148,7 +148,7 @@ pub fn planMoe(gpa: std.mem.Allocator, ids: []const u32, t: usize, top_k: usize)
     const order = try gpa.alloc(u32, p_len);
     defer gpa.free(order);
     for (order, 0..) |*o, i| o.* = @intCast(i);
-    std.mem.sort(u32, order, ids, struct {
+    std.mem.sortUnstable(u32, order, ids, struct {
         fn less(bank_rows: []const u32, a: u32, b: u32) bool {
             return bank_rows[a] < bank_rows[b] or (bank_rows[a] == bank_rows[b] and a < b);
         }

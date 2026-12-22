@@ -918,7 +918,7 @@ pub const Ops = struct {
                     picks[0] = @intCast(j);
                     sift(line, picks, 0);
                 };
-                std.mem.sort(u32, picks, {}, std.sort.asc(u32));
+                std.mem.sortUnstable(u32, picks, {}, std.sort.asc(u32));
             }
         }
     }

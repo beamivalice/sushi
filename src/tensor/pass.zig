@@ -373,9 +373,10 @@ pub const KernelProfiler = struct {
         self.profile_view.clearRetainingCapacity();
         var it = self.profile.valueIterator();
         while (it.next()) |e| self.profile_view.append(gpa, e.*) catch break;
-        std.mem.sort(KernelStat, self.profile_view.items, {}, struct {
+        std.mem.sortUnstable(KernelStat, self.profile_view.items, {}, struct {
             fn longer(_: void, a: KernelStat, b: KernelStat) bool {
-                return a.total_ns > b.total_ns;
+                if (a.total_ns != b.total_ns) return a.total_ns > b.total_ns;
+                return std.mem.lessThan(u8, a.name, b.name);
             }
         }.longer);
         return self.profile_view.items;

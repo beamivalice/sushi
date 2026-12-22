@@ -552,7 +552,7 @@ pub fn run(a: std.mem.Allocator, io: std.Io, raw_opts: Options, sink: ?Sink) !Su
     if (ex.core) |ad| for (ad.layers) |al| try adapted_layers.append(a, al.index);
     if (ex.coda) |ad| for (ad.layers) |al| try adapted_layers.append(a, al.index);
     if (adapted_layers.items.len == 0) return error.NoAdaptedLayers;
-    std.mem.sort(u32, adapted_layers.items, {}, std.sort.asc(u32));
+    std.mem.sortUnstable(u32, adapted_layers.items, {}, std.sort.asc(u32));
 
     var layer_to_slot = try a.alloc(?usize, dcfg.layers);
     defer a.free(layer_to_slot);

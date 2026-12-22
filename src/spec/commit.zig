@@ -1009,7 +1009,7 @@ pub const FilteredRow = struct {
             }
         }
         if (n_cands == 0) return degenerate(logits, suppress);
-        std.mem.sort(Cand, cands[0..n_cands], {}, candBefore);
+        std.mem.sortUnstable(Cand, cands[0..n_cands], {}, candBefore);
 
         var kept: usize = if (comptime do_k) @min(n_cands, sampling.top_k) else n_cands;
         if (comptime do_p) {
@@ -1045,7 +1045,7 @@ pub const FilteredRow = struct {
         for (cands[0..kept], dst) |c, *o| {
             o.* = .{ .id = c.id, .prob = @floatCast(c.exp_w * inv_z) };
         }
-        std.mem.sort(ProbEntry, dst, {}, entryById);
+        std.mem.sortUnstable(ProbEntry, dst, {}, entryById);
         return row;
     }
 
@@ -1182,7 +1182,7 @@ pub const FilteredRow = struct {
             const w: f64 = if (diff < 89.0) @exp(-diff) else 0.0;
             o.* = .{ .id = id, .prob = @floatCast(w * inv_z) };
         }
-        std.mem.sort(ProbEntry, dst, {}, entryById);
+        std.mem.sortUnstable(ProbEntry, dst, {}, entryById);
         return row;
     }
 

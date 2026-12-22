@@ -2156,7 +2156,7 @@ test "dsv41_mla_joined: topk_dedup bitset multi-chunk (nc>8192), boundary nc=655
                 }
                 if (!seen) try uniq.append(a, c);
             }
-            std.mem.sort(i32, uniq.items, {}, std.sort.asc(i32));
+            std.mem.sortUnstable(i32, uniq.items, {}, std.sort.asc(i32));
             try testing.expectEqual(@as(i32, @intCast(uniq.items.len)), u_count);
             for (0..uniq.items.len) |i| try testing.expectEqual(uniq.items[i], u_ids[i]);
             for (uniq.items.len..u_ids.len) |i| try testing.expectEqual(@as(i32, -1), u_ids[i]);

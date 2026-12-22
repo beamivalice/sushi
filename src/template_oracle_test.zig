@@ -1145,7 +1145,7 @@ fn poisonSpecials(arena: std.mem.Allocator, tok: *const tokenizer_mod.Tokenizer,
 fn specialIds(a: std.mem.Allocator, ids: []const u32) ![]u32 {
     var out = std.ArrayList(u32).empty;
     for (ids) |id| if (id >= 256) try out.append(a, id);
-    std.mem.sort(u32, out.items, {}, std.sort.asc(u32));
+    std.mem.sortUnstable(u32, out.items, {}, std.sort.asc(u32));
     return out.toOwnedSlice(a);
 }
 

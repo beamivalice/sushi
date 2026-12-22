@@ -252,7 +252,7 @@ fn variants(ks: [8]u8, out: *[8][2]u8) struct { count: usize, of: [8]u8 } {
             count += 1;
         }
     }
-    std.mem.sort([2]u8, out[0..count], {}, struct {
+    std.mem.sortUnstable([2]u8, out[0..count], {}, struct {
         fn lt(_: void, a: [2]u8, b: [2]u8) bool {
             return a[0] < b[0] or (a[0] == b[0] and a[1] < b[1]);
         }

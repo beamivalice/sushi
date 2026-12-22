@@ -165,9 +165,10 @@ const Info = struct {
             if (lo != .integer or hi != .integer or lo.integer < 0 or hi.integer < lo.integer) return error.InvalidSafetensorsHeader;
             try entries.append(a, .{ .key = key, .dtype = dtype.string, .shape = dims, .start = @intCast(lo.integer), .end = @intCast(hi.integer) });
         }
-        std.mem.sort(Entry, entries.items, {}, struct {
+        std.mem.sortUnstable(Entry, entries.items, {}, struct {
             fn lt(_: void, x: Entry, y: Entry) bool {
-                return x.start < y.start;
+                if (x.start != y.start) return x.start < y.start;
+                return std.mem.lessThan(u8, x.key, y.key);
             }
         }.lt);
         return .{ .meta = meta.items, .entries = entries.items, .data_start = header.data_start, .file_size = try fileSize(fd) };
@@ -300,7 +301,7 @@ fn buildPlan(a: std.mem.Allocator, marker: []const u8, info: Info, stem: []const
         if (ordinal == prefixes.items.len) try prefixes.append(a, r.prefix);
         try routed.append(a, .{ .entry = e, .ordinal = ordinal, .name = r.name });
     }
-    std.mem.sort(RoutedEntry, routed.items, {}, struct {
+    std.mem.sortUnstable(RoutedEntry, routed.items, {}, struct {
         fn lt(_: void, x: RoutedEntry, y: RoutedEntry) bool {
             if (x.ordinal != y.ordinal) return x.ordinal < y.ordinal;
             if (x.name.projection != y.name.projection) return x.name.projection < y.name.projection;
@@ -544,7 +545,7 @@ fn indexShards(a: std.mem.Allocator, index: std.json.ObjectMap) ![][]const u8 {
         for (names.items) |n| known = known or std.mem.eql(u8, n, v.string);
         if (!known) try names.append(a, v.string);
     }
-    std.mem.sort([]const u8, names.items, {}, struct {
+    std.mem.sortUnstable([]const u8, names.items, {}, struct {
         fn lt(_: void, x: []const u8, y: []const u8) bool {
             return std.mem.lessThan(u8, x, y);
         }

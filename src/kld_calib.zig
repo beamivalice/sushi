@@ -111,7 +111,7 @@ pub fn sourceStatSha(a: std.mem.Allocator, io: std.Io, dir_path: []const u8) ![6
         try names.ensureUnusedCapacity(a, 1);
         names.appendAssumeCapacity(try a.dupe(u8, entry.name));
     }
-    std.mem.sort([]u8, names.items, {}, struct {
+    std.mem.sortUnstable([]u8, names.items, {}, struct {
         fn less(_: void, x: []u8, y: []u8) bool {
             return std.mem.lessThan(u8, x, y);
         }

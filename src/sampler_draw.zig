@@ -562,7 +562,7 @@ fn hostSortOrder(row: []const f32, order: []u32, temperature: f32) void {
     const ctx = Ctx{ .row = row, .inv_t = inv_t };
     for (order, 0..) |*o, i| o.* = @intCast(i);
     if (order.len < 512) {
-        std.mem.sort(u32, order, ctx, Ctx.before);
+        std.mem.sortUnstable(u32, order, ctx, Ctx.before);
         return;
     }
     // Exact 4-pass 8-bit LSD radix sort on ~keyOf(val(i)) (ascending on the
@@ -571,17 +571,17 @@ fn hostSortOrder(row: []const f32, order: []u32, temperature: f32) void {
     // `ka > kb or (ka == kb and a < b)`.
     const n = order.len;
     const keys = std.heap.page_allocator.alloc(u32, n) catch {
-        std.mem.sort(u32, order, ctx, Ctx.before);
+        std.mem.sortUnstable(u32, order, ctx, Ctx.before);
         return;
     };
     defer std.heap.page_allocator.free(keys);
     const order_tmp = std.heap.page_allocator.alloc(u32, n) catch {
-        std.mem.sort(u32, order, ctx, Ctx.before);
+        std.mem.sortUnstable(u32, order, ctx, Ctx.before);
         return;
     };
     defer std.heap.page_allocator.free(order_tmp);
     const keys_tmp = std.heap.page_allocator.alloc(u32, n) catch {
-        std.mem.sort(u32, order, ctx, Ctx.before);
+        std.mem.sortUnstable(u32, order, ctx, Ctx.before);
         return;
     };
     defer std.heap.page_allocator.free(keys_tmp);

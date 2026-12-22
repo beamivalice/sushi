@@ -1157,7 +1157,7 @@ pub fn hostPredict(prev_pages: []const u32, page_count: u32, out: []u32) usize {
             }
         }
     }
-    std.mem.sort(u32, out[0..n], {}, std.sort.asc(u32));
+    std.mem.sortUnstable(u32, out[0..n], {}, std.sort.asc(u32));
     var w: usize = 0;
     for (out[0..n]) |q| {
         if (w == 0 or out[w - 1] != q) {

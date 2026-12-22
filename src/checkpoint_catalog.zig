@@ -514,9 +514,9 @@ fn openFilteredDirImpl(
         }
     }
 
-    std.mem.sort([]const u8, shard_names_list.items, {}, stringLess);
-    std.mem.sort([]const u8, subdir_names_list.items, {}, stringLess);
-    std.mem.sort([]const u8, missing_list.items, {}, stringLess);
+    std.mem.sortUnstable([]const u8, shard_names_list.items, {}, stringLess);
+    std.mem.sortUnstable([]const u8, subdir_names_list.items, {}, stringLess);
+    std.mem.sortUnstable([]const u8, missing_list.items, {}, stringLess);
     cat.missing_shards = missing_list.items;
 
     const shard_count = shard_names_list.items.len;

@@ -150,6 +150,10 @@ const internal_sched_exports = [_][]const u8{
     "groupCostPolicy",
     "PackedLayout",
     "slotCopyEligible",
+    "plainGreedyBatchEligible",
+    "verifyGreedyBatchEligible",
+    "costPolicyFor",
+    "GroupTraits",
 };
 
 fn isKnownSchedDecl(comptime name: []const u8) bool {

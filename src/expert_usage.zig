@@ -93,7 +93,7 @@ pub fn rank(allocator: std.mem.Allocator, counts: []const u64) ![]u16 {
             return if (ctx.counts[a] != ctx.counts[b]) ctx.counts[a] < ctx.counts[b] else a < b;
         }
     };
-    std.mem.sort(u16, order, By{ .counts = counts }, By.less);
+    std.mem.sortUnstable(u16, order, By{ .counts = counts }, By.less);
     return order;
 }
 

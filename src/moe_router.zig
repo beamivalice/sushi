@@ -407,9 +407,9 @@ test "fused MoE router reproduces the softmax routing chain's top-K and beats it
         // The chain's order is argpartition's, so compare it as a SET.
         var chain_set: [8]usize = undefined;
         for (0..@intCast(K)) |j| chain_set[j] = @intFromFloat(c_ids[r * @as(usize, @intCast(K)) + j]);
-        std.mem.sort(usize, &chain_set, {}, std.sort.asc(usize));
+        std.mem.sortUnstable(usize, &chain_set, {}, std.sort.asc(usize));
         var ref_sorted = ref_ids;
-        std.mem.sort(usize, &ref_sorted, {}, std.sort.asc(usize));
+        std.mem.sortUnstable(usize, &ref_sorted, {}, std.sort.asc(usize));
         try testing.expectEqualSlices(usize, &ref_sorted, &chain_set);
 
         // fp64 reference weights: softmax over the selected logits.

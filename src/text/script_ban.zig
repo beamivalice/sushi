@@ -143,7 +143,7 @@ pub fn collectIds(
             try out.append(allocator, id);
         }
     }
-    std.mem.sort(u32, out.items, {}, std.sort.asc(u32));
+    std.mem.sortUnstable(u32, out.items, {}, std.sort.asc(u32));
     return out.toOwnedSlice(allocator);
 }
 

@@ -1705,7 +1705,33 @@ pub fn skipsMetalBoot(args: []const []const u8) bool {
         (opts.subcommand == .tune and (opts.tune.mode == .preflight or opts.tune.mode == .write));
 }
 
-pub fn cmdConvert(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8) !void {
+pub const RemoteBackends = struct {
+    pub const qwen4 = @import("arch/qwen4_call.zig");
+    pub const dsv41 = @import("arch/dsv41_call.zig");
+    pub const step5 = @import("arch/step5_call.zig");
+    pub const mistral5 = @import("arch/mistral5_call.zig");
+
+    pub fn runTune(allocator: std.mem.Allocator, io: std.Io, cfg: *const tune_types.TuneConfig) !void {
+        const abi = struct {
+            extern fn sushi_bento_tune_run(
+                alloc_ptr: *const anyopaque,
+                io_ptr: *const anyopaque,
+                cfg_ptr: *const anyopaque,
+                err_ptr: *[*]const u8,
+                err_len: *usize,
+            ) callconv(.c) bool;
+        };
+        var err_ptr: [*]const u8 = "";
+        var err_len: usize = 0;
+        if (!abi.sushi_bento_tune_run(&allocator, &io, cfg, &err_ptr, &err_len)) {
+            const name = err_ptr[0..err_len];
+            if (std.mem.eql(u8, name, "TunePaused")) return error.TunePaused;
+            return host.unit_call.err_name.toError(name);
+        }
+    }
+};
+
+pub fn cmdConvertWith(comptime Backends: type, allocator: std.mem.Allocator, io: std.Io, args: []const []const u8) !void {
     var diag = Diag{};
     const opts = parseArgs(args, &diag) catch |err| {
         const label = subcommandLabel(diag.subcommand);
@@ -1733,15 +1759,15 @@ pub fn cmdConvert(allocator: std.mem.Allocator, io: std.Io, args: []const []cons
     if (opts.subcommand == .backfill_mistral5_tokens) {
         const dir = try std.Io.Dir.cwd().openDir(io, opts.capture, .{});
         defer dir.close(io);
-        return mistral5.backfillTokens(allocator, io, opts.model, opts.prompts, dir);
+        return Backends.mistral5.backfillTokens(allocator, io, opts.model, opts.prompts, dir);
     }
-    if (opts.subcommand == .probe_mistral5_stq) return mistral5.probeRun(allocator, io, opts.probe);
+    if (opts.subcommand == .probe_mistral5_stq) return Backends.mistral5.probeRun(allocator, io, opts.probe);
     if (opts.subcommand == .pack_mistral5 or opts.subcommand == .pack_mistral5_stq or opts.subcommand == .vision_mistral5) {
         const root = std.Io.Dir.cwd();
         const model = try root.openDir(io, opts.model, .{});
         defer model.close(io);
         if (opts.subcommand == .vision_mistral5) {
-            const s = try mistral5.repackVisionFast8(allocator, io, model, opts.m5.workers);
+            const s = try Backends.mistral5.repackVisionFast8(allocator, io, model, opts.m5.workers);
             const saved = (@as(f64, @floatFromInt(s.bytes_before)) - @as(f64, @floatFromInt(s.bytes_after))) / 1e9;
             printOut("{d} shards rewritten, {d} vision matrices quantized, {d} -> {d} bytes ({d:.3} GB saved)\n", .{ s.shards_rewritten, s.vision_matrices_quantized, s.bytes_before, s.bytes_after, saved });
             return;
@@ -1753,13 +1779,13 @@ pub fn cmdConvert(allocator: std.mem.Allocator, io: std.Io, args: []const []cons
         const s = if (opts.subcommand == .pack_mistral5_stq) blk: {
             const cap = try root.openDir(io, opts.capture, .{});
             defer cap.close(io);
-            break :blk try mistral5.packRange(allocator, io, model, cap, out, opts.m5.workers, opts.resuming, opts.m5_rates, opts.m5_layer_range);
-        } else try mistral5.convert(allocator, io, model, out, opts.m5);
+            break :blk try Backends.mistral5.packRange(allocator, io, model, cap, out, opts.m5.workers, opts.resuming, opts.m5_rates, opts.m5_layer_range);
+        } else try Backends.mistral5.convert(allocator, io, model, out, opts.m5);
         printOut("{d} shards, {d} experts, {d} FAST6-G1 and {d} FAST8 matrices, {d} -> {d} bytes\n", .{ s.shards, s.experts, s.fast6_matrices, s.fast8_matrices, s.input_bytes, s.output_bytes });
         return;
     }
     if (opts.subcommand == .tune) {
-        runTune(allocator, io, &opts.tune) catch |err| {
+        Backends.runTune(allocator, io, &opts.tune) catch |err| {
             if (err == error.TunePaused) {
                 host.log.info("[tune] paused with state saved. Remove PAUSE or free memory and rerun to resume.\n", .{});
                 std.process.exit(75);
@@ -1770,8 +1796,8 @@ pub fn cmdConvert(allocator: std.mem.Allocator, io: std.Io, args: []const []cons
     }
     if (opts.subcommand == .vision) return convertVisionAffine(allocator, io, opts);
     if (opts.subcommand == .quant or opts.subcommand == .dequant or opts.subcommand == .verify) return convertStq(allocator, io, opts);
-    if (opts.subcommand == .fold_loop) return convertFoldLoop(allocator, io, opts);
-    if (opts.subcommand == .fold_dspark) return convertFoldDspark(allocator, io, opts);
+    if (opts.subcommand == .fold_loop) return convertFoldLoop(Backends, allocator, io, opts);
+    if (opts.subcommand == .fold_dspark) return convertFoldDspark(Backends, allocator, io, opts);
     const cwd = std.Io.Dir.cwd();
     if (missingFile(io, cwd, opts)) |missing| {
         printOut("bento pack: {s}: {s}\n", .{ missing.path, argMessage(missing.err) });
@@ -1820,12 +1846,12 @@ pub fn cmdConvert(allocator: std.mem.Allocator, io: std.Io, args: []const []cons
     }
     if (arch == .step5_vl) {
         if (comptime !@hasDecl(host, "has_step5") or host.has_step5) {
-            return convertStep5(allocator, io, opts, model_abs, if (plan) |*p| p else null);
+            return convertStep5(Backends, allocator, io, opts, model_abs, if (plan) |*p| p else null);
         }
         return error.ArchitectureNotConvertible;
     }
-    if (arch == .deepseek_v41) return convertDsv41(allocator, io, opts, model_abs, if (plan) |*p| p else null);
-    if (opts.trunk == .stq) return convertStqTrunk(allocator, io, opts, model_abs, arch, trunk_abs);
+    if (arch == .deepseek_v41) return convertDsv41(Backends, allocator, io, opts, model_abs, if (plan) |*p| p else null);
+    if (opts.trunk == .stq) return convertStqTrunk(Backends, allocator, io, opts, model_abs, arch, trunk_abs);
 
     var windows: ?calib.Windows = null;
     defer if (windows) |*w| w.deinit();
@@ -1849,7 +1875,7 @@ pub fn cmdConvert(allocator: std.mem.Allocator, io: std.Io, args: []const []cons
     }
 
     pool.setCpuCap(opts.cpu_threads);
-    const summary = qwen4.run(allocator, io, .{
+    const summary = Backends.qwen4.run(allocator, io, .{
         .model_dir = model_abs,
         .out_dir = opts.out,
         .rate = .{ .n = opts.experts_n },
@@ -1976,7 +2002,7 @@ fn foldLoopQwen4Refusal(opts: Options) ?[]const u8 {
     return null;
 }
 
-fn convertStqTrunk(allocator: std.mem.Allocator, io: std.Io, opts: Options, model_abs: []const u8, arch: source.Arch, trunk_abs: ?[]const u8) !void {
+fn convertStqTrunk(comptime Backends: type, allocator: std.mem.Allocator, io: std.Io, opts: Options, model_abs: []const u8, arch: source.Arch, trunk_abs: ?[]const u8) !void {
     const fail = struct {
         fn with(err: anyerror, why: []const u8) anyerror {
             printConvertError(err, why);
@@ -1995,7 +2021,7 @@ fn convertStqTrunk(allocator: std.mem.Allocator, io: std.Io, opts: Options, mode
     pool.setCpuCap(opts.cpu_threads);
     // Dev lever: round only the first N layers (a timing run); the pack is left without `config.json`.
     const only: ?u32 = if (std.c.getenv("SUSHI_ENCODER_STQ_LAYERS")) |raw| try std.fmt.parseInt(u32, std.mem.span(raw), 10) else null;
-    const summary = qwen4.runTrunkStq(allocator, io, .{
+    const summary = Backends.qwen4.runTrunkStq(allocator, io, .{
         .model_dir = model_abs,
         .base_dir = base_abs,
         .out_dir = opts.out,
@@ -2007,29 +2033,6 @@ fn convertStqTrunk(allocator: std.mem.Allocator, io: std.Io, opts: Options, mode
         .only_layers = only,
     }, &windows, &src, capture_budget_bytes, .{ .write = progress }) catch |err| return fail(err, "qwen4_exp");
     printOut("rounded {d} layers ({d} resumed) and {d} banks into {s}\n", .{ summary.layers_written, summary.layers_resumed, summary.banks, opts.out });
-}
-
-fn runTune(allocator: std.mem.Allocator, io: std.Io, cfg: *const tune_types.TuneConfig) !void {
-    if (comptime @hasDecl(host, "unit_split") and host.unit_split.call_bento_tune_extern) {
-        const abi = struct {
-            extern fn sushi_bento_tune_run(
-                alloc_ptr: *const anyopaque,
-                io_ptr: *const anyopaque,
-                cfg_ptr: *const anyopaque,
-                err_ptr: *[*]const u8,
-                err_len: *usize,
-            ) callconv(.c) bool;
-        };
-        var err_ptr: [*]const u8 = "";
-        var err_len: usize = 0;
-        if (!abi.sushi_bento_tune_run(&allocator, &io, cfg, &err_ptr, &err_len)) {
-            const name = err_ptr[0..err_len];
-            if (std.mem.eql(u8, name, "TunePaused")) return error.TunePaused;
-            return host.unit_call.err_name.toError(name);
-        }
-        return;
-    }
-    return @import("tune/tune_trainer.zig").run(allocator, io, cfg);
 }
 
 fn formatErrName(err: anyerror) []const u8 {
@@ -2058,7 +2061,7 @@ fn isQwen4Pack(io: std.Io, allocator: std.mem.Allocator, pack_dir: []const u8) b
         std.mem.eql(u8, mt.string, "qwen4_moe") or std.mem.eql(u8, mt.string, "qwen4_moe_text");
 }
 
-fn convertFoldLoop(allocator: std.mem.Allocator, io: std.Io, opts: Options) !void {
+fn convertFoldLoop(comptime Backends: type, allocator: std.mem.Allocator, io: std.Io, opts: Options) !void {
     // Auto-detect: Qwen4 packs (`qwen4_exp`/`qwen4_moe` in config.json) fold via the
     // Qwen4 encoder; everything else runs the proven DeepSeek-V4.1 fold.
     if (isQwen4Pack(io, allocator, opts.fold_loop.pack_dir)) {
@@ -2068,7 +2071,7 @@ fn convertFoldLoop(allocator: std.mem.Allocator, io: std.Io, opts: Options) !voi
         }
         var q_opts = opts.qwen4_fold_loop;
         q_opts.version = version;
-        const s = qwen4.runLoopFold(allocator, io, q_opts, .{ .write = progress }) catch |err| {
+        const s = Backends.qwen4.runLoopFold(allocator, io, q_opts, .{ .write = progress }) catch |err| {
             printOut("bento fold loop (qwen4): {s}\n", .{formatErrName(err)});
             return err;
         };
@@ -2086,7 +2089,7 @@ fn convertFoldLoop(allocator: std.mem.Allocator, io: std.Io, opts: Options) !voi
     }
     var fl_opts = opts.fold_loop;
     fl_opts.version = version;
-    const s = dsv41.runLoopFold(allocator, io, fl_opts, .{ .write = progress }) catch |err| {
+    const s = Backends.dsv41.runLoopFold(allocator, io, fl_opts, .{ .write = progress }) catch |err| {
         printOut("bento fold loop: {s}\n", .{formatErrName(err)});
         return err;
     };
@@ -2100,10 +2103,10 @@ fn convertFoldLoop(allocator: std.mem.Allocator, io: std.Io, opts: Options) !voi
     });
 }
 
-fn convertFoldDspark(allocator: std.mem.Allocator, io: std.Io, opts: Options) !void {
+fn convertFoldDspark(comptime Backends: type, allocator: std.mem.Allocator, io: std.Io, opts: Options) !void {
     var fd_opts = opts.fold_dspark;
     fd_opts.version = version;
-    const s = dsv41.runDsparkFold(allocator, io, fd_opts, .{ .write = progress }) catch |err| {
+    const s = Backends.dsv41.runDsparkFold(allocator, io, fd_opts, .{ .write = progress }) catch |err| {
         printOut("bento fold dspark: {s}\n", .{formatErrName(err)});
         return err;
     };
@@ -2149,7 +2152,7 @@ fn convertStq(allocator: std.mem.Allocator, io: std.Io, opts: Options) !void {
     }
 }
 
-fn convertStep5(allocator: std.mem.Allocator, io: std.Io, opts: Options, model_abs: []const u8, plan: ?*const rate_plan.Plan) !void {
+fn convertStep5(comptime Backends: type, allocator: std.mem.Allocator, io: std.Io, opts: Options, model_abs: []const u8, plan: ?*const rate_plan.Plan) !void {
     const given = @as(u32, @intFromBool(opts.synthetic_codes)) + @intFromBool(opts.identity_hessian) + @intFromBool(opts.capture.len > 0);
     if (given != 1) {
         printOut("bento pack: Step5NeedsCodes (a step5_vl checkpoint converts with exactly one of --capture <calib dir>, --identity-hessian and --synthetic-codes)\n", .{});
@@ -2180,7 +2183,7 @@ fn convertStep5(allocator: std.mem.Allocator, io: std.Io, opts: Options, model_a
     }
     pool.setCpuCap(opts.cpu_threads);
     const started = std.Io.Timestamp.now(io, .awake);
-    const summary = step5.run(allocator, io, .{
+    const summary = Backends.step5.run(allocator, io, .{
         .model_dir = model_abs,
         .out_dir = opts.out,
         .rate = .{ .n = opts.experts_n },
@@ -2216,7 +2219,7 @@ fn dsv41Rates(opts: Options) Dsv41Rates {
     };
 }
 
-fn convertDsv41(allocator: std.mem.Allocator, io: std.Io, opts: Options, model_abs: []const u8, plan: ?*const rate_plan.Plan) !void {
+fn convertDsv41(comptime Backends: type, allocator: std.mem.Allocator, io: std.Io, opts: Options, model_abs: []const u8, plan: ?*const rate_plan.Plan) !void {
     if (opts.capture.len == 0) {
         printOut("bento pack: CaptureMissing (a deepseek_v41 checkpoint converts from --capture <calib dir>)\n", .{});
         return error.CaptureMissing;
@@ -2241,7 +2244,7 @@ fn convertDsv41(allocator: std.mem.Allocator, io: std.Io, opts: Options, model_a
     }
     pool.setCpuCap(opts.cpu_threads);
     const rates = dsv41Rates(opts);
-    const summary = dsv41.run(allocator, io, .{
+    const summary = Backends.dsv41.run(allocator, io, .{
         .model_dir = model_abs,
         .out_dir = opts.out,
         .capture_dir = cap_abs,

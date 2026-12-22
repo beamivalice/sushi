@@ -72,7 +72,9 @@ const Cut = struct {
     to: usize,
 
     fn lessThan(_: void, a: Cut, b: Cut) bool {
-        return if (a.group != b.group) a.group < b.group else a.tensor < b.tensor;
+        if (a.group != b.group) return a.group < b.group;
+        if (a.tensor != b.tensor) return a.tensor < b.tensor;
+        return a.from < b.from;
     }
 };
 
@@ -133,7 +135,7 @@ fn planPieces(allocator: Allocator, row_maps: []const ?RowMap, conts: []const ml
             try cutRows(&cuts, allocator, ti, map, @intCast(shape[map.axis]));
         }
     }
-    std.mem.sort(Cut, cuts.items, {}, Cut.lessThan);
+    std.mem.sortUnstable(Cut, cuts.items, {}, Cut.lessThan);
     for (cuts.items) |c| {
         const arr = conts[c.tensor];
         const map = row_maps[c.tensor].?;
@@ -510,7 +512,7 @@ fn loadPinned(src: *Source, s: mlx.mlx_stream) !Loaded {
             var dsts: std.ArrayList([]u8) = .empty;
             defer dsts.deinit(ctx.src.vfs.allocator);
             try queueEntry(&items, ctx.src.vfs.allocator, ctx.src, ctx.e, dst);
-            std.mem.sort(Item, items.items, {}, Item.before);
+            std.mem.sortUnstable(Item, items.items, {}, Item.before);
             var at: usize = 0;
             var bad: usize = 0;
             while (at < items.items.len) at = try readRunOf(ctx.src.vfs, &dsts, items.items, at, std.math.maxInt(u64), &bad);
@@ -710,7 +712,7 @@ pub const Reader = struct {
     fn stepOr(self: *Reader, max_bytes: u64) !bool {
         const items = self.items.items;
         if (!self.sorted) {
-            std.mem.sort(Item, items, {}, Item.before);
+            std.mem.sortUnstable(Item, items, {}, Item.before);
             self.sorted = true;
         }
         var budget = max_bytes;

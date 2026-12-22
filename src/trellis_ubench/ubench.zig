@@ -1464,7 +1464,7 @@ fn runMoeLayer(run: *report.Run) anyerror!void {
             if (set == 0) {
                 first_sorted = try a.alloc(i32, slots);
                 for (first_sorted, ids) |*d, v| d.* = @intCast(v);
-                std.mem.sort(i32, first_sorted, {}, std.sort.asc(i32));
+                std.mem.sortUnstable(i32, first_sorted, {}, std.sort.asc(i32));
             }
         }
         defer for (routes) |r| {
@@ -1647,7 +1647,7 @@ fn runPrefillGemm(run: *report.Run) anyerror!void {
                     const slots = try std.fmt.parseInt(usize, run.axis("slots")[ri], 10);
                     ids = try a.alloc(u32, slots);
                     for (ids) |*v| v.* = rnd.uintLessThan(u32, @intCast(sh.experts));
-                    std.mem.sort(u32, ids, {}, std.sort.asc(u32));
+                    std.mem.sortUnstable(u32, ids, {}, std.sort.asc(u32));
                     label = try std.fmt.allocPrint(run.a, "{s} n{d} slots {d}", .{ sh.name, n, slots });
                 }
                 const nslots: c_int = @intCast(ids.len);
@@ -2891,7 +2891,7 @@ fn runMoeI8Prefill(run: *report.Run) anyerror!void {
             const ids = try std.heap.page_allocator.alloc(u32, @intCast(nslots));
             defer std.heap.page_allocator.free(ids);
             for (ids) |*v| v.* = rnd.uintLessThan(u32, @intCast(sh.experts));
-            std.mem.sort(u32, ids, {}, std.sort.asc(u32));
+            std.mem.sortUnstable(u32, ids, {}, std.sort.asc(u32));
             const eids = mlx.mlx_array_new_data(ids.ptr, &[_]c_int{nslots}, 1, .uint32);
             defer _ = mlx.mlx_array_free(eids);
             const tab_f16 = try kernels.gemmWindowTable(s, eids, nslots, 32, true);

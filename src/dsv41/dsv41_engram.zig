@@ -233,7 +233,7 @@ test "dsv41 engram: row reuse by cache capacity over a token file (SUSHI_DSV41_E
             for (0..doc) |t| @memcpy(gathered[t * nc ..][0..nc], rows[(t * h.n_layers + l) * nc ..][0..nc]);
             const k = batch[l].lookup(gathered, &.{}, &.{}, batch_missed);
             for (batch_missed[0..k], miss_ids[0..k]) |i, *o| o.* = gathered[i];
-            std.mem.sort(u32, miss_ids[0..k], {}, std.sort.asc(u32));
+            std.mem.sortUnstable(u32, miss_ids[0..k], {}, std.sort.asc(u32));
             var distinct: u64 = 0;
             for (miss_ids[0..k], 0..) |id, i| distinct += @intFromBool(i == 0 or miss_ids[i - 1] != id);
             batch_reads[l][0] += k;

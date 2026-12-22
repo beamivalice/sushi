@@ -284,7 +284,7 @@ fn billSweepPoints(buf: *[96]u64, ctx: u64, chunk: u64, edge: u64) []const u64 {
         buf[n] = p;
         n += 1;
     }
-    std.mem.sort(u64, buf[0..n], {}, std.sort.asc(u64));
+    std.mem.sortUnstable(u64, buf[0..n], {}, std.sort.asc(u64));
     var w: usize = 0;
     for (buf[0..n]) |v| {
         if (w == 0 or buf[w - 1] != v) {

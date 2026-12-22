@@ -45,9 +45,12 @@ fn freeAll(arrs: []const Arr) void {
 }
 
 fn sortReadOps(ops: []expert_io.ReadOp) void {
-    std.mem.sort(expert_io.ReadOp, ops, {}, struct {
+    std.mem.sortUnstable(expert_io.ReadOp, ops, {}, struct {
         fn lt(_: void, a: expert_io.ReadOp, b: expert_io.ReadOp) bool {
-            return if (a.fd != b.fd) a.fd < b.fd else a.offset < b.offset;
+            if (a.fd != b.fd) return a.fd < b.fd;
+            if (a.offset != b.offset) return a.offset < b.offset;
+            if (a.dst.len != b.dst.len) return a.dst.len < b.dst.len;
+            return @intFromPtr(a.dst.ptr) < @intFromPtr(b.dst.ptr);
         }
     }.lt);
 }

@@ -425,7 +425,7 @@ pub const Board = struct {
         const sorted = try allocator.alloc(u64, seqs.len);
         defer allocator.free(sorted);
         @memcpy(sorted, seqs);
-        std.mem.sort(u64, sorted, {}, std.sort.asc(u64));
+        std.mem.sortUnstable(u64, sorted, {}, std.sort.asc(u64));
         for (sorted) |seq| {
             if (last_seq) |prev| if (prev == seq) continue;
             last_seq = seq;
