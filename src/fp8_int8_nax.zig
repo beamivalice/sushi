@@ -2335,7 +2335,7 @@ test "fp8_int8_nax: Cooler metallib engine parity across all 6 fused producers a
     defer scope.end();
     const al = testing.allocator;
 
-    const side_cache = @import("sushi_exl3").side_cache;
+    const side_cache = @import("sushi_trellis").side_cache;
     const core = @import("tensor/core.zig");
     const plan = @import("tensor/plan/plan_api.zig");
     side_cache.dropAll(1);

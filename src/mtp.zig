@@ -17,7 +17,7 @@ const model_mod = @import("model.zig");
 const transformer_mod = @import("trunk.zig");
 const moe_gqmv = @import("moe_gqmv.zig");
 const log = @import("log.zig");
-const sushi_exl3 = @import("sushi_exl3");
+const sushi_trellis = @import("sushi_trellis");
 const trunk_stq = @import("trunk_stq.zig");
 const expectError = @import("test_expect.zig").expectError;
 const Linear = @import("linear.zig").Linear;
@@ -169,7 +169,7 @@ pub const RerankCoarse = struct {
     }
 };
 
-fn headTrellisDecode(target: *const Trunk) ?sushi_exl3.format.Decode {
+fn headTrellisDecode(target: *const Trunk) ?sushi_trellis.format.Decode {
     return switch (target.head.linear) {
         .trellis => |t| t.dec,
         else => target.config.trunk_quant,
@@ -921,7 +921,7 @@ pub fn requantizeStqRows(
     trellis: mlx.mlx_array,
     suh: mlx.mlx_array,
     svh: mlx.mlx_array,
-    dec: sushi_exl3.format.Decode,
+    dec: sushi_trellis.format.Decode,
     to_gs: u32,
     to_bits: u32,
     chunk_rows: c_int,
@@ -939,7 +939,7 @@ pub fn requantizeStqRows(
     const groups = @divExact(in_dim, 128);
 
     // Keep temporary grouped-GEMM window tables scoped to this build so none leak into global cache.
-    const gemm_scope: ?sushi_exl3.linear.GemmScope = sushi_exl3.linear.GemmScope.begin() catch |err| switch (err) {
+    const gemm_scope: ?sushi_trellis.linear.GemmScope = sushi_trellis.linear.GemmScope.begin() catch |err| switch (err) {
         error.GemmScopeOpen => null,
     };
     defer if (gemm_scope) |gs| gs.end();
@@ -1009,7 +1009,7 @@ pub fn requantizeStqRows(
             try mlx.check(mlx.mlx_repeat_axis(&svh_g, svh_slice, groups, 0, s));
         }
 
-        const y = try sushi_exl3.linear.linearGrouped(s, x_eye, .{ .trellis = tr_g, .suh = suh_g, .svh = svh_g }, dec);
+        const y = try sushi_trellis.linear.linearGrouped(s, x_eye, .{ .trellis = tr_g, .suh = suh_g, .svh = svh_g }, dec);
         defer _ = mlx.mlx_array_free(y);
 
         var wt_chunk = mlx.mlx_array_new();
@@ -2155,7 +2155,7 @@ test "mtp: row-axis coarse logits equal each solo readout" {
     // Pass 2 (on NAX hardware): pin bit-for-bit parity for both SIMD and the per-row fallback.
     for ([_]bool{ false, true }) |force_off_nax| {
         if (force_off_nax and !nax_hw) continue;
-        const off = if (force_off_nax) sushi_exl3.device.forceMatrix(false) else null;
+        const off = if (force_off_nax) sushi_trellis.device.forceMatrix(false) else null;
         defer if (off) |guard| guard.end();
         const use_nax = nax_hw and !force_off_nax;
 
@@ -2544,7 +2544,7 @@ test "mtp: 4D STQ trellis lm_head coarse rerank matches exact top-32 logits and 
     const allocator = testing.allocator;
     const vocab: c_int = TOP32_MIN_ROWS + 128; // 16512 = 129 * 128
     const hidden: c_int = 256;
-    const dec = sushi_exl3.format.Decode.tabled(.spec1, .w15);
+    const dec = sushi_trellis.format.Decode.tabled(.spec1, .w15);
 
     var arena = std.heap.ArenaAllocator.init(allocator);
     defer arena.deinit();
@@ -2556,7 +2556,7 @@ test "mtp: 4D STQ trellis lm_head coarse rerank matches exact top-32 logits and 
         .{ .on_engine = true, .force_no_nax = false },
         .{ .on_engine = true, .force_no_nax = true },
     }) |tc| {
-        const no_nax_scope = if (tc.force_no_nax) sushi_exl3.device.forceMatrix(false) else null;
+        const no_nax_scope = if (tc.force_no_nax) sushi_trellis.device.forceMatrix(false) else null;
         defer if (no_nax_scope) |sc| sc.end();
 
         const was = mlx.engine.enabled;
@@ -2715,7 +2715,7 @@ test "mtp: 4D STQ trellis lm_head declines coarse build at <= 2.5 bpw" {
     xfm.config = .{};
     xfm.config.hidden_size = 256;
     xfm.config.vocab_size = @intCast(vocab);
-    xfm.config.trunk_quant = sushi_exl3.format.Decode.tabled(.spec1, .w15);
+    xfm.config.trunk_quant = sushi_trellis.format.Decode.tabled(.spec1, .w15);
     xfm.s = s;
     xfm.head = .{
         .w = head.w,

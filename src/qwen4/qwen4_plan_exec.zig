@@ -494,13 +494,13 @@ pub const Exec = struct {
     guard: plan_host.dispatch.Guard = .{},
     plans: ?*Plans = null,
     xfm: ?*Trunk = null,
-    gemm_scope: ?@import("sushi_exl3").linear.GemmScope = null,
+    gemm_scope: ?@import("sushi_trellis").linear.GemmScope = null,
 };
 
 pub fn beginExec(xfm: *Trunk, wide: bool) !Exec {
     const p = qwen4_state.ofConst(xfm).plans orelse return .{};
     if (plan.current().mode != .off) return .{};
-    const gs = try @import("sushi_exl3").linear.GemmScope.begin();
+    const gs = try @import("sushi_trellis").linear.GemmScope.begin();
     errdefer gs.end();
     const kind: plan_host.dispatch.ExecKind = if (wide) .wide else .narrow;
     const guard = try plan_host.dispatch.enterArena(&p.host, kind, 0);

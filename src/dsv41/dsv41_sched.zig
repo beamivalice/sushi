@@ -59,7 +59,7 @@ pub fn coolerRows(config: *const ModelConfig) sched.CoolerRows {
         .streamed_why = "its routed experts stream from SSD (the expert cache is one request's working set)",
         .mlx_why = "its decode runs on MLX",
     });
-    const exl3 = @import("sushi_exl3");
+    const exl3 = @import("sushi_trellis");
     const w_mod = @import("dsv41_weights.zig");
     if (config.expert_resident and r.rows > 1 and !w_mod.shared().exact_matmul and exl3.kernels.gemmNaxOn()) {
         r.rows = w_mod.JOINED_NARROW_ROWS;
@@ -181,7 +181,7 @@ const cost_policy: group_policy.CostPolicy = .{
         .base_ms = 35.0,
         .row_ms = 5.0,
         .draft_ms = 5.0,
-        .cliff_rows = @import("sushi_exl3").kernels.DECODE_ROWS_MAX,
+        .cliff_rows = @import("sushi_trellis").kernels.DECODE_ROWS_MAX,
         .plain_row_drift = 0.08,
         .outlier_cap_mult = 2.0,
     },
@@ -2005,9 +2005,9 @@ test "dsv41 State.group_sched isolates per-model gates/cost, pins cost_policy pr
     try std.testing.expect(cost_policy.require_measured_plain);
     try std.testing.expect(cost_policy.guard_sparse_verify);
     try std.testing.expectEqual(@as(usize, 0), cost_policy.resident.cliff_rows);
-    try std.testing.expectEqual(@as(usize, @import("sushi_exl3").kernels.DECODE_ROWS_MAX), cost_policy.streamed.cliff_rows);
+    try std.testing.expectEqual(@as(usize, @import("sushi_trellis").kernels.DECODE_ROWS_MAX), cost_policy.streamed.cliff_rows);
     try std.testing.expectEqual(@as(usize, 0), st_resident.group_sched.cost.cliff_rows);
-    try std.testing.expectEqual(@as(usize, @import("sushi_exl3").kernels.DECODE_ROWS_MAX), st_streamed.group_sched.cost.cliff_rows);
+    try std.testing.expectEqual(@as(usize, @import("sushi_trellis").kernels.DECODE_ROWS_MAX), st_streamed.group_sched.cost.cliff_rows);
     try std.testing.expectEqual(group_policy.RowAlpha{ .bounded = .{ .prior_weight = 3, .max_denom = 24 } }, cost_policy.row_alpha);
     try std.testing.expect(GroupTraits.deferred_tick_obs);
     try std.testing.expectEqual(@as(u32, 1), st_resident.group_sched.gates[0].reprobe_scale);
@@ -2208,7 +2208,7 @@ test "allocateDraftWidths handles non-finite and extreme priors and guard cases 
 
 test "dsv41 grouped .rows pushRowsLmHeadNax eligibility predicate requires unseeded non-greedy slots and > 8 rows" {
     const testing = std.testing;
-    const exl3 = @import("sushi_exl3");
+    const exl3 = @import("sushi_trellis");
     const prof = exl3.device.withProfile(exl3.device.Profile.from("g17d", .{ .major = 26, .minor = 2 }, false));
     defer prof.end();
 
@@ -2369,13 +2369,13 @@ test "dsv41 rows: c = 8 grouped DSpark allocates up to the hardware joined ceili
     // On matrix hardware, resident DSv4.1 joins up to `JOINED_NARROW_ROWS` (192) verify rows across at most
     // `hwJoinedRowsMax()` (64) concurrent slots; on SIMD both stay at 16.
     {
-        const scope = @import("sushi_exl3").device.forceMatrix(true);
+        const scope = @import("sushi_trellis").device.forceMatrix(true);
         defer scope.end();
         var cfg = ModelConfig{ .model_type = "deepseek_v41", .expert_resident = true };
         cfg.setOwnConfig(try dsv41_config.releaseStqForTest());
         const hw = sched.hwJoinedRowsMax();
         const w_mod = @import("dsv41_weights.zig");
-        const want_rows: usize = if (!w_mod.shared().exact_matmul and @import("sushi_exl3").kernels.gemmNaxOn()) w_mod.JOINED_NARROW_ROWS else hw;
+        const want_rows: usize = if (!w_mod.shared().exact_matmul and @import("sushi_trellis").kernels.gemmNaxOn()) w_mod.JOINED_NARROW_ROWS else hw;
         try testing.expectEqual(want_rows, coolerRows(&cfg).rows);
         try testing.expectEqual(@as(?usize, sched.hwJoinedRowsMax()), rowCap(&cfg));
         try testing.expectEqual(@as(usize, 64), store_mod.max_joined_slots);
@@ -2384,7 +2384,7 @@ test "dsv41 rows: c = 8 grouped DSpark allocates up to the hardware joined ceili
     }
     {
         // SIMD fallback: no matrix units, so admission stays at the 16-slot ceiling.
-        const scope = @import("sushi_exl3").device.forceMatrix(false);
+        const scope = @import("sushi_trellis").device.forceMatrix(false);
         defer scope.end();
         var cfg = ModelConfig{ .model_type = "deepseek_v41", .expert_resident = true };
         cfg.setOwnConfig(try dsv41_config.releaseStqForTest());

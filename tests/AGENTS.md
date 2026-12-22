@@ -89,7 +89,7 @@ CPU/GPU, no server), `live:<profile>` (attaches to a shared boot), `own <pack> �
 | `tests/test_lint.sh` | herm | `scripts/lint/`: a red probe per rule, the allowlist, a stale entry, the real tree. Compile only. |
 | `tests/test_test_count_guard.sh` | herm | `scripts/test_count_guard.zig`: a test binary with no tests fails by name. |
 | `tests/test_test_runner_quiet.sh` | host | A passing test prints nothing on stdout or stderr (`TEST_STEP=` picks the step). |
-| `tests/test_test_bins.sh` | host | One MLX test binary per `test_domains` entry; a test file in no domain fails configure; exl3 binaries per area. |
+| `tests/test_test_bins.sh` | host | One MLX test binary per `test_domains` entry; a test file in no domain fails configure; trellis binaries per area. |
 | `tests/test_release.sh` | herm | `release.sh`: SemVer parse, zon/CHANGELOG agreement gate, gate record required for the commit it cuts. |
 | `tests/test_release_workflow_gates.sh` | herm | `.github/workflows/release.yml` event gating: never on a pull request, runs no test tier. |
 | `tests/test_bench_lock_refusal.sh` | herm | A refused second `bench.sh` never clears QUIET, resets fans or releases a lock it did not take. |
@@ -147,7 +147,7 @@ CPU/GPU, no server), `live:<profile>` (attaches to a shared boot), `own <pack> �
 | `tests/test_sushibar.sh` | host | Menu bar app: refusals, no MLX link, start/stop of its own server, foreign-server confirm path, update notice. |
 | `tests/test_webui.sh` | host | `GET /`, `/chat`, `/dashboard` serve the build-time page; other methods 405; matches `tests/lib/webui_html.cjs`. |
 | `tests/test_bench_inprocess.sh` | host | `sushi bench --model` in process on the tiny DeepSeek fixture: rungs, decode, prefix-cache restore. |
-| `tests/test_exl3_launchers.py` | host | The standalone launcher scripts in `scripts/`, without a model. |
+| `tests/test_trellis_launchers.py` | host | The standalone launcher scripts in `scripts/`, without a model. |
 | `tests/test_dsh_launch.py` | host | `sushi launch dsh` against a stub `/v1/models`; the user's own patch layer stays byte-identical. |
 | `tests/test_zcode_launch.py` | host | ZCode launch contract; `--zcode` adds the real-client leg. |
 | `tests/test_opencode_compat.py` | host | Generated launch scripts against both OpenCode CLI flag contracts. |
@@ -235,7 +235,7 @@ CPU/GPU, no server), `live:<profile>` (attaches to a shared boot), `own <pack> �
 |---|---|---|
 | `tests/test_cold_load.sh` | own default ×3 | `/v1/load-model`, launch-flag carry-over, `model-settings.json`, default re-point and idle eviction. |
 | `tests/test_first_request_streamed.sh` | own default ×1 | First chat after a streamed load answers 200 and the load logs no `[mlx]` error. |
-| `tests/test_exl3_streaming.sh` | own default ×2 | EXL3/STQ pack resident vs streamed (`SUSHI_TEST_STREAM_BUDGET_GB`): same greedy bytes, warm cache, MTP head resident. |
+| `tests/test_trellis_streaming.sh` | own default ×2 | Trellis/STQ pack resident vs streamed (`SUSHI_TEST_STREAM_BUDGET_GB`): same greedy bytes, warm cache, MTP head resident. |
 | `tests/test_sushi_memory_billing.py` | own qwen4 ×4 | Memory billing, KV override and context refusal on the default Qwen pack. |
 | `tests/test_streamed_vision.sh` | own qwen4 ×2 | Vision under SSD streaming: refusal without `--vision`, billed tower, image and video answers, cold reload. |
 | `tests/test_tokenizer_reference.sh` | pack each | Pack tokenizer JSONs against HF `tokenizers` (CPU, no server). |

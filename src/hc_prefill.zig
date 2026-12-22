@@ -13,7 +13,7 @@ var kernels: [2]?mlx.mlx_fast_metal_kernel = .{ null, null };
 /// The NAX up projection with the mix in its epilogue (`upMix`), built once.
 var upmix_kernel: ?mlx.mlx_fast_metal_kernel = null;
 /// One a side: an array belongs to the side that made it (1 the engine's, 0 MLX's).
-var sigmoid_tables: @import("sushi_exl3").side_cache.SideCache(void, 1) = .{};
+var sigmoid_tables: @import("sushi_trellis").side_cache.SideCache(void, 1) = .{};
 var announced = false;
 var upmix_announced = false;
 
@@ -279,7 +279,7 @@ test "hc prefill up+mix: bit-equal to the quantized up projection then the mix, 
         try testing.expect((try upMix(s, act, q[0], q[1], q[2], normed, bits, 32, batch, seq)) == null);
         // Non-NAX / mismatched normalized seq decline cleanly.
         try testing.expect((try upMix(s, act, q[0], q[1], q[2], normed, bits, 64, batch, seq + 1)) == null);
-        const no_nax = @import("sushi_exl3").device.forceMatrix(false);
+        const no_nax = @import("sushi_trellis").device.forceMatrix(false);
         defer no_nax.end();
         try testing.expect((try upMix(s, act, q[0], q[1], q[2], normed, bits, 64, batch, seq)) == null);
     }
@@ -364,7 +364,7 @@ test "hc prefill: B=32 and B=64 S=1 batched decode match unfused hcGroupNorm + m
 test "hc_prefill: sigmoidTable refuses active arena miss without double-free or capture" {
     try mlx.requireGpu();
     const core = @import("tensor/core.zig");
-    const side_cache = @import("sushi_exl3").side_cache;
+    const side_cache = @import("sushi_trellis").side_cache;
     const was = mlx.engine.enabled;
     mlx.engine.enable();
     defer @import("test_support.zig").restoreEngine(was);

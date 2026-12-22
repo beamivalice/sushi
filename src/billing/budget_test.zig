@@ -350,7 +350,7 @@ test "resolveStreamedColdLoadGate: total_memory keeps ev.breakdown.total_need_by
     const per_expert: u64 = 1_600_000;
     const assistant_bytes: u64 = 750 * 1024 * 1024;
     const geom: StreamingGeometry = .{
-        .layout = .exl3_k4,
+        .layout = .trellis_k4,
         .raw_split = .{ .trunk = 12 * gib, .mtp = 0, .vision = 0 },
         .bill = .{
             .expert_bytes = per_expert,
@@ -840,7 +840,7 @@ test "EXL3 streaming CPU settings budget engages the EXL3 loader" {
         .num_experts_per_tok = 2,
         .hidden_size = 128,
         .moe_intermediate_size = 128,
-        .expert_layout = .exl3_k4,
+        .expert_layout = .trellis_k4,
     };
     q4.overrides.ssd_budget_gb = 60;
     try t.expect(q4.supportsExpertStreaming());
@@ -891,7 +891,7 @@ fn syntheticQwenPack(io: std.Io, allocator: std.mem.Allocator, _: bool, with_all
     var path_buf: [std.fs.max_path_bytes]u8 = undefined;
     const root = path_buf[0..try tmp.dir.realPath(io, &path_buf)];
     var cfg = try model_parse.parseConfig(io, allocator, root);
-    cfg.expert_layout = .exl3_k4;
+    cfg.expert_layout = .trellis_k4;
     cfg.expert_quant_codebook = .spec1;
     cfg.has_vision = vision_bytes > 0;
     const layers: u64 = cfg.expertLayerCount();
@@ -1137,7 +1137,7 @@ test "issue #469: packFromGeometry bills streamedRerankCoarseBill for Qwen4 MTP 
     const experts: u64 = base.streamed.keptExperts();
     const per_expert: u64 = 1_240_000;
     const geom: StreamingGeometry = .{
-        .layout = .exl3_k4,
+        .layout = .trellis_k4,
         .raw_split = .{ .trunk = 3_790 * MiB, .mtp = 1_300 * MiB, .vision = 0 },
         .bill = .{
             .expert_bytes = per_expert,
@@ -1382,7 +1382,7 @@ test "streamed expert budget and preflight account for kv_offload_slab_bytes exa
         .linear_key_head_dim = 128,
         .linear_value_head_dim = 128,
         .linear_conv_kernel_dim = 4,
-        .expert_layout = .exl3_k4,
+        .expert_layout = .trellis_k4,
         .expert_quant_codebook = .spec1,
         .stream_mtp_head = true,
         .expert_streaming = true,
@@ -1680,7 +1680,7 @@ test "resident-expert priority shrinks auto kv_offload_slab_bytes before spillin
         .linear_key_head_dim = 128,
         .linear_value_head_dim = 128,
         .linear_conv_kernel_dim = 4,
-        .expert_layout = .exl3_k4,
+        .expert_layout = .trellis_k4,
         .expert_quant_codebook = .spec1,
         .stream_mtp_head = true,
         .max_concurrent = 1,
@@ -1696,7 +1696,7 @@ test "resident-expert priority shrinks auto kv_offload_slab_bytes before spillin
     const per_expert: u64 = 950_000; // ~19.45 GB total across 40 × 512 experts
     const all_experts: u64 = per_expert * 40 * 512;
     const geom: StreamingGeometry = .{
-        .layout = .exl3_k4,
+        .layout = .trellis_k4,
         .raw_split = .{ .trunk = 5 * GiB, .mtp = 1 * GiB, .vision = 0 },
         .bill = .{ .expert_bytes = per_expert, .shape = .{ .all_bytes = all_experts } },
     };
@@ -1745,7 +1745,7 @@ test "applyStreamingPlan clears expert_ssd_budget_bytes on resident plans even w
     // applyStreamingPlan clears expert_ssd_budget_bytes on resident plans even when ledger is non-null.
     var cfg: ModelConfig = .{ .model_type = "qwen4_exp", .num_hidden_layers = 48, .num_experts = 512, .num_experts_per_tok = 8 };
     const res_plan: budget_mod.StreamingPlan = .{
-        .layout = .exl3_k4,
+        .layout = .trellis_k4,
         .split = .{ .trunk = 4 * GiB, .mtp = 0 },
         .vision = .{},
         .resolved = .{

@@ -5,7 +5,7 @@ const std = @import("std");
 const expectError = @import("../core/test_expect.zig").expectError;
 const mc = @import("../core/metal_ctx.zig");
 const common = @import("tune_metal_common.zig");
-const fmt = @import("sushi_exl3").format;
+const fmt = @import("sushi_trellis").format;
 
 pub const GpuBuf = common.GpuBuf;
 const GpuArena = common.GpuArena;

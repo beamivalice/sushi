@@ -35,7 +35,7 @@ const core = @import("../tensor/core.zig");
 const arch_host = @import("host.zig");
 const arch_prefix = @import("prefix.zig");
 const arch_sched = @import("sched_types.zig");
-const exl3 = @import("sushi_exl3");
+const exl3 = @import("sushi_trellis");
 
 pub const catalog_loader = @import("catalog_loader.zig");
 pub const Bucket = catalog_loader.Bucket;
@@ -496,8 +496,8 @@ pub fn PlanExec(comptime Spec: type) type {
             var d: manifest.Digest = .{};
             const n_layers = Spec.layerCount(m);
             if (m.experts) |eng| {
-                d.addInt("trellis n", eng.geometry.exl3_n);
-                const mask = eng.geometry.exl3_rates orelse 0;
+                d.addInt("trellis n", eng.geometry.trellis_n);
+                const mask = eng.geometry.trellis_rates orelse 0;
                 d.addInt("trellis rates lo", @truncate(mask));
                 d.addInt("trellis rates hi", @truncate(mask >> 64));
                 for (0..n_layers) |l| {

@@ -1,6 +1,6 @@
 //! `mlx_host` root for the standalone zero-MLX `bento` converter binary.
 //!
-//! Exposes only the host modules `sushi_bento`, `sushi_exl3`, and `bento_main.zig` need
+//! Exposes only the host modules `sushi_bento`, `sushi_trellis`, and `bento_main.zig` need
 //! (zero HTTP/WebUI/MCP/scheduler/vision-codec/GLM/MiMo/MLX). Compiled with
 //! `archs = &.{ "qwen4", "dsv41" }`, while directly exposing pure-host `step5_*`
 //! config/census leaves so `bento` converts all supported model families without pulling their

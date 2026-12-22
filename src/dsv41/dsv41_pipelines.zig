@@ -439,7 +439,7 @@ test "dsv41 pipelines: coolerPipelineScope distinguishes DSpark, residency, expe
     const base: ModelConfig = (ModelConfig{
         .model_type = "deepseek_v41",
         .expert_streaming = true,
-        .expert_layout = .exl3_k4,
+        .expert_layout = .trellis_k4,
         .expert_tile_order = .pair_major,
         .expert_resident = true,
         .stream_mtp_head = true,

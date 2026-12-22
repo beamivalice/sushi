@@ -3333,7 +3333,7 @@ test "qsa score kernel: NAX kernel is never built without NAX" {
     const saved_simd_trial = qsa_score_simd_trial;
     defer qsa_score_simd_trial = saved_simd_trial;
     qsa_score_simd_trial.reset();
-    const no_nax = @import("sushi_exl3").device.forceMatrix(false);
+    const no_nax = @import("sushi_trellis").device.forceMatrix(false);
     defer no_nax.end();
     const saved = qsa_score_kernel_cached;
     qsa_score_kernel_cached = null;
@@ -3437,7 +3437,7 @@ test "qsa score fused: the bill follows the predicate" {
     const saved_sheet = qsa_score_sheet_mb_override;
     const saved_nax_trial = qsa_score_nax_trial;
     const saved_simd_trial = qsa_score_simd_trial;
-    var matrix = @import("sushi_exl3").device.forceMatrix(false);
+    var matrix = @import("sushi_trellis").device.forceMatrix(false);
     defer {
         qsa_score_fused_override = saved_fused;
         matrix.end();
@@ -3491,7 +3491,7 @@ test "qsa score fused: the bill follows the predicate" {
 
     // Native arm (NAX on G17+, SIMD otherwise): same fused bill and zero score_bank.
     matrix.end();
-    matrix = @import("sushi_exl3").device.forceMatrix(null);
+    matrix = @import("sushi_trellis").device.forceMatrix(null);
     try qsaScoreFusedArm(mlx.gpuStream());
     if (qsaScoreFusedActive()) {
         const fused_rows = qsaScoreRowsPerChunk(n_idx, nb, fwd, 128);
@@ -3537,7 +3537,7 @@ test "qsa score fused: sizing policy" {
     try testing.expectEqual(@as(u32, 1024), qsaScoreNsh(1024));
     const saved_fused = qsa_score_fused_override;
     const saved_sheet = qsa_score_sheet_mb_override;
-    const matrix = @import("sushi_exl3").device.forceMatrix(null);
+    const matrix = @import("sushi_trellis").device.forceMatrix(null);
     defer {
         qsa_score_fused_override = saved_fused;
         matrix.end();
@@ -3710,7 +3710,7 @@ test "qsa score fused: no bank is built under the fused arm" {
     try qwen4_qsa_state.qsaAppendPooled(&xfm, &entry, pooled, 0);
     const saved_fused = qsa_score_fused_override;
     const saved_simd_trial = qsa_score_simd_trial;
-    var matrix = @import("sushi_exl3").device.forceMatrix(false);
+    var matrix = @import("sushi_trellis").device.forceMatrix(false);
     defer {
         qsa_score_fused_override = saved_fused;
         qsa_score_simd_trial = saved_simd_trial;
@@ -3736,7 +3736,7 @@ test "qsa score fused: no bank is built under the fused arm" {
 
     // Native arm (NAX on G17+, SIMD otherwise): no FP32 score_bank is built.
     matrix.end();
-    matrix = @import("sushi_exl3").device.forceMatrix(null);
+    matrix = @import("sushi_trellis").device.forceMatrix(null);
     try qsaScoreFusedArm(mlx.gpuStream());
     if (qsaScoreFusedActive()) {
         _ = try qwen4_qsa_state.qsaScoreOperand(&xfm, &entry, 1, nb, hd, true);
@@ -3945,7 +3945,7 @@ test "qsa score simd: arm policy, probe pass, and mismatch latch under forceMatr
     const saved_nax_trial = qsa_score_nax_trial;
     const saved_simd_trial = qsa_score_simd_trial;
     const saved_nax_kernel = qsa_score_kernel_cached;
-    const no_nax = @import("sushi_exl3").device.forceMatrix(false);
+    const no_nax = @import("sushi_trellis").device.forceMatrix(false);
     defer {
         no_nax.end();
         qsa_score_fused_override = saved_override;
@@ -4010,7 +4010,7 @@ test "qsa score simd: FP32 parity vs host reference and composed across HD=128|2
     const saved_override = qsa_score_fused_override;
     const saved_arm = qsa_score_simd_arm_override;
     const saved_simd_trial = qsa_score_simd_trial;
-    const no_nax = @import("sushi_exl3").device.forceMatrix(false);
+    const no_nax = @import("sushi_trellis").device.forceMatrix(false);
     defer {
         no_nax.end();
         qsa_score_fused_override = saved_override;
@@ -4139,7 +4139,7 @@ test "qsa score simd: causal top-k block ids match composed for HD=128 and HD=25
 
     const saved_override = qsa_score_fused_override;
     const saved_simd_trial = qsa_score_simd_trial;
-    const no_nax = @import("sushi_exl3").device.forceMatrix(false);
+    const no_nax = @import("sushi_trellis").device.forceMatrix(false);
     defer {
         no_nax.end();
         qsa_score_fused_override = saved_override;
@@ -4196,7 +4196,7 @@ test "qsa score simd: Cooler sealed path compiles 0 late pipelines off-NAX" {
     const saved_override = qsa_score_fused_override;
     const saved_arm = qsa_score_simd_arm_override;
     const saved_simd_trial = qsa_score_simd_trial;
-    const no_nax = @import("sushi_exl3").device.forceMatrix(false);
+    const no_nax = @import("sushi_trellis").device.forceMatrix(false);
     defer {
         no_nax.end();
         qsa_score_fused_override = saved_override;

@@ -2,9 +2,9 @@
 
 const std = @import("std");
 const testing = std.testing;
-const sushi_exl3 = @import("sushi_exl3");
-const expert_exl3 = sushi_exl3.format;
-const expert_exl3_kernels = sushi_exl3.kernels;
+const sushi_trellis = @import("sushi_trellis");
+const expert_trellis = sushi_trellis.format;
+const expert_trellis_kernels = sushi_trellis.kernels;
 const mlx = @import("../mlx.zig");
 const kv_quant = @import("../kv_quant.zig");
 const trunk_mod = @import("../trunk.zig");
@@ -64,7 +64,7 @@ const qwen4BatchedPleForward = qwen4_test_support.qwen4BatchedPleForward;
 const qwen4ExpectMoeBitsEqual = qwen4_test_support.qwen4ExpectMoeBitsEqual;
 
 const testTrunk = test_support.testTrunk;
-const Exl3MoeHarness = test_support.Exl3MoeHarness;
+const TrellisMoeHarness = test_support.TrellisMoeHarness;
 const attn256MaxDiff = test_support.attn256MaxDiff;
 const attn256RandBf16 = test_support.attn256RandBf16;
 const attn256RandBf16Scaled = test_support.attn256RandBf16Scaled;
@@ -603,12 +603,12 @@ test "qwen4 MTP head: two requests keep their own state through activate/release
     try t.expect(qwen4_state.ofConst(&xfm).mtp_owner == null);
 }
 
-test "exl3 MTP rows wider than the decode arm refuse by Exl3MtpRowsExceedDecode" {
+test "exl3 MTP rows wider than the decode arm refuse by TrellisMtpRowsExceedDecode" {
     const s = mlx.gpuStream();
     var xfm: Trunk = undefined;
     xfm.s = s;
     xfm.config = .{
-        .expert_layout = .exl3_k4,
+        .expert_layout = .trellis_k4,
         .num_experts = 4,
         .num_experts_per_tok = 4,
         .hidden_size = 8,
@@ -659,14 +659,14 @@ test "exl3 MTP rows wider than the decode arm refuse by Exl3MtpRowsExceedDecode"
     var x = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(x);
     try mlx.check(mlx.mlx_zeros(&x, &shape, 3, .float16, s));
-    try expectError(error.Exl3MtpRowsExceedDecode, mtpMoeRows(&xfm, x, &mw));
+    try expectError(error.TrellisMtpRowsExceedDecode, mtpMoeRows(&xfm, x, &mw));
 }
 
 test "exl3 MTP fused rows match N solo calls on the same kernel" {
     const t = std.testing;
     const s = mlx.gpuStream();
     if (!mlx.streamIsGpu(s)) return error.SkipZigTest;
-    const exl3 = expert_exl3;
+    const exl3 = expert_trellis;
     const fixture = exl3.fixtures.k4;
     var arena = std.heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();
@@ -709,7 +709,7 @@ test "exl3 MTP fused rows match N solo calls on the same kernel" {
     var xfm: Trunk = undefined;
     xfm.s = s;
     xfm.config = .{
-        .expert_layout = .exl3_k4,
+        .expert_layout = .trellis_k4,
         .num_experts = @intCast(E),
         .num_experts_per_tok = @intCast(E),
         .hidden_size = @intCast(dim),
@@ -784,12 +784,12 @@ test "exl3 MTP fused rows match N solo calls on the same kernel" {
     try mlx.check(mlx.mlx_array_eval(sh_down));
     try mlx.check(mlx.mlx_array_eval(sh_eg));
     try mlx.check(mlx.mlx_array_eval(x_arr));
-    expert_exl3_kernels.resetFusedDispatchCount();
-    expert_exl3_kernels.setPairSplitsForTest(1);
-    defer expert_exl3_kernels.setPairSplitsForTest(null);
+    expert_trellis_kernels.resetFusedDispatchCount();
+    expert_trellis_kernels.setPairSplitsForTest(1);
+    defer expert_trellis_kernels.setPairSplitsForTest(null);
     const fused = try mtpMoeRows(&xfm, x_arr, &mw);
     defer _ = mlx.mlx_array_free(fused);
-    const n_disp = expert_exl3_kernels.fusedDispatchCount();
+    const n_disp = expert_trellis_kernels.fusedDispatchCount();
     var c_f = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(c_f);
     try mlx.check(mlx.mlx_contiguous(&c_f, fused, false, s));
@@ -821,13 +821,13 @@ test "exl3 MoE prefill chunks return live mlx bytes to baseline" {
     if (!mlx.streamIsGpu(s)) return error.SkipZigTest;
     var arena = std.heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();
-    var h = try Exl3MoeHarness.init(arena.allocator(), s, expert_exl3_kernels.DECODE_ROWS_MAX * 2, 53);
+    var h = try TrellisMoeHarness.init(arena.allocator(), s, expert_trellis_kernels.DECODE_ROWS_MAX * 2, 53);
     defer h.deinit();
     const prev_st = qwen4_common.qwen4_standin_override;
     qwen4_common.qwen4_standin_override = .{};
     defer qwen4_common.qwen4_standin_override = prev_st;
     const chunk = struct {
-        fn run(hh: *Exl3MoeHarness) !void {
+        fn run(hh: *TrellisMoeHarness) !void {
             const y = try hh.xfm.moeMLP(hh.x, &hh.mw);
             defer _ = mlx.mlx_array_free(y);
             try mlx.check(mlx.mlx_array_eval(y));
@@ -856,25 +856,25 @@ test "exl3 MoE taps the layer's input rows and routing for a calibration capture
     var arena = std.heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();
     const rows: usize = 6;
-    var h = try Exl3MoeHarness.init(arena.allocator(), s, rows, 61);
+    var h = try TrellisMoeHarness.init(arena.allocator(), s, rows, 61);
     defer h.deinit();
     const prev_st = qwen4_common.qwen4_standin_override;
     defer qwen4_common.qwen4_standin_override = prev_st;
     qwen4_common.qwen4_standin_override = .{};
-    const col = try imatrix_capture.Collector.init(t.allocator, s, "/dev/null", 1, Exl3MoeHarness.E, @import("qwen4_kld.zig").imatrix_naming);
+    const col = try imatrix_capture.Collector.init(t.allocator, s, "/dev/null", 1, TrellisMoeHarness.E, @import("qwen4_kld.zig").imatrix_naming);
     defer col.deinit();
     col.armRows(0);
 
-    var ids_host: [rows * Exl3MoeHarness.E]i32 = undefined;
-    var w_host: [rows * Exl3MoeHarness.E]u16 = undefined;
-    for (0..rows) |r| for (0..Exl3MoeHarness.E) |k| {
-        ids_host[r * Exl3MoeHarness.E + k] = @intCast((r + k) % Exl3MoeHarness.E);
-        w_host[r * Exl3MoeHarness.E + k] = expert_exl3.f32ToF16Bits(0.25);
+    var ids_host: [rows * TrellisMoeHarness.E]i32 = undefined;
+    var w_host: [rows * TrellisMoeHarness.E]u16 = undefined;
+    for (0..rows) |r| for (0..TrellisMoeHarness.E) |k| {
+        ids_host[r * TrellisMoeHarness.E + k] = @intCast((r + k) % TrellisMoeHarness.E);
+        w_host[r * TrellisMoeHarness.E + k] = expert_trellis.f32ToF16Bits(0.25);
     };
-    const shape3 = [_]c_int{ 1, rows, Exl3MoeHarness.E };
+    const shape3 = [_]c_int{ 1, rows, TrellisMoeHarness.E };
     const inds = mlx.mlx_array_new_data(&ids_host, &shape3, 3, .int32);
     defer _ = mlx.mlx_array_free(inds);
-    const globals = mlx.mlx_array_new_data(&ids_host, &[_]c_int{ rows, Exl3MoeHarness.E }, 2, .int32);
+    const globals = mlx.mlx_array_new_data(&ids_host, &[_]c_int{ rows, TrellisMoeHarness.E }, 2, .int32);
     defer _ = mlx.mlx_array_free(globals);
     const scores = mlx.mlx_array_new_data(&w_host, &shape3, 3, .float16);
     defer _ = mlx.mlx_array_free(scores);
@@ -889,8 +889,8 @@ test "exl3 MoE taps the layer's input rows and routing for a calibration capture
     const taken = try col.takeRows();
     defer _ = mlx.mlx_array_free(taken.x);
     defer t.allocator.free(taken.ids);
-    try t.expectEqualSlices(c_int, &[_]c_int{ rows, Exl3MoeHarness.dim }, mlx.getShape(taken.x));
-    try t.expectEqual(@as(usize, Exl3MoeHarness.E), taken.topk);
+    try t.expectEqualSlices(c_int, &[_]c_int{ rows, TrellisMoeHarness.dim }, mlx.getShape(taken.x));
+    try t.expectEqual(@as(usize, TrellisMoeHarness.E), taken.topk);
     try t.expectEqualSlices(i32, &ids_host, taken.ids);
 }
 
@@ -900,7 +900,7 @@ test "exl3 MoE answers the shared-expert standin with the routed sum" {
     if (!mlx.streamIsGpu(s)) return error.SkipZigTest;
     var arena = std.heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();
-    var h = try Exl3MoeHarness.init(arena.allocator(), s, expert_exl3_kernels.DECODE_ROWS_MAX * 2, 59);
+    var h = try TrellisMoeHarness.init(arena.allocator(), s, expert_trellis_kernels.DECODE_ROWS_MAX * 2, 59);
     defer h.deinit();
     const prev_st = qwen4_common.qwen4_standin_override;
     defer qwen4_common.qwen4_standin_override = prev_st;
@@ -920,7 +920,7 @@ test "exl3 MoE answers the shared-expert standin with the routed sum" {
     try mlx.check(mlx.mlx_array_eval(c_g));
     const pr = mlx.mlx_array_data_float16(c_r) orelse return error.F16Unreadable;
     const pg = mlx.mlx_array_data_float16(c_g) orelse return error.F16Unreadable;
-    const n = Exl3MoeHarness.dim * expert_exl3_kernels.DECODE_ROWS_MAX * 2;
+    const n = TrellisMoeHarness.dim * expert_trellis_kernels.DECODE_ROWS_MAX * 2;
     for (0..n) |i| {
         const a: u16 = @bitCast(pr[i]);
         const b: u16 = @bitCast(pg[i]);
@@ -940,16 +940,16 @@ test "exl3 loop LoRA MoE: a router + shared-expert LoRA wide prefill keeps the p
     defer arena.deinit();
     const a = arena.allocator();
     const gpu = mlx.gpuStream();
-    const rows: usize = expert_exl3_kernels.DECODE_ROWS_MAX * 2 + 8;
-    var h = try Exl3MoeHarness.initDtype(a, gpu, rows, 97, .bfloat16);
+    const rows: usize = expert_trellis_kernels.DECODE_ROWS_MAX * 2 + 8;
+    var h = try TrellisMoeHarness.initDtype(a, gpu, rows, 97, .bfloat16);
     defer h.deinit();
     h.xfm.allocator = t.allocator;
     const es = mlx.engine.stream();
     h.xfm.s = es;
     defer h.xfm.s = gpu;
 
-    const D: c_int = @intCast(Exl3MoeHarness.dim);
-    const E: c_int = @intCast(Exl3MoeHarness.E);
+    const D: c_int = @intCast(TrellisMoeHarness.dim);
+    const E: c_int = @intCast(TrellisMoeHarness.E);
     const r: c_int = 4;
     const Mk = struct {
         fn bf16(st: mlx.mlx_stream, data: []const f32, shape: []const c_int) !mlx.mlx_array {
@@ -1010,10 +1010,10 @@ test "exl3 resident decode folds the shared-expert gate tail into the finish red
     for ([_]u64{ 71, 72, 73 }) |seed| {
         var arena = std.heap.ArenaAllocator.init(t.allocator);
         defer arena.deinit();
-        var h = try Exl3MoeHarness.initDtype(arena.allocator(), s, 1, seed, .bfloat16);
+        var h = try TrellisMoeHarness.initDtype(arena.allocator(), s, 1, seed, .bfloat16);
         defer h.deinit();
         var rng = std.Random.DefaultPrng.init(seed);
-        const seg = try attn256RandBf16Scaled(rng.random(), &.{ Exl3MoeHarness.dim, 1 }, 8.0, s);
+        const seg = try attn256RandBf16Scaled(rng.random(), &.{ TrellisMoeHarness.dim, 1 }, 8.0, s);
         defer _ = mlx.mlx_array_free(seg);
         h.mw.shared_expert_gate = .{ .dense = seg };
 
@@ -1049,17 +1049,17 @@ test "exl3 MoE given its route folds the shared-expert gate tail as when it rout
     for ([_]usize{ 1, 7 }) |rows| {
         var arena = std.heap.ArenaAllocator.init(t.allocator);
         defer arena.deinit();
-        var h = try Exl3MoeHarness.initDtype(arena.allocator(), s, rows, 80 + rows, .bfloat16);
+        var h = try TrellisMoeHarness.initDtype(arena.allocator(), s, rows, 80 + rows, .bfloat16);
         defer h.deinit();
         var rng = std.Random.DefaultPrng.init(rows);
-        const seg = try attn256RandBf16Scaled(rng.random(), &.{ Exl3MoeHarness.dim, 1 }, 8.0, s);
+        const seg = try attn256RandBf16Scaled(rng.random(), &.{ TrellisMoeHarness.dim, 1 }, 8.0, s);
         defer _ = mlx.mlx_array_free(seg);
         h.mw.shared_expert_gate = .{ .dense = seg };
         const k: usize = @intCast(h.xfm.config.num_experts_per_tok);
         const ids = try arena.allocator().alloc(u32, rows * k);
         const probs = try arena.allocator().alloc(u16, rows * k);
         for (0..rows) |r| for (0..k) |j| {
-            ids[r * k + j] = @intCast((r + j) % Exl3MoeHarness.E);
+            ids[r * k + j] = @intCast((r + j) % TrellisMoeHarness.E);
             probs[r * k + j] = 0x3e80 + @as(u16, @intCast(j)) * 0x40;
         };
         const inds = try mlx.newData(ids.ptr, &.{ 1, @intCast(rows), @intCast(k) }, .uint32);
@@ -1170,17 +1170,17 @@ test "exl3 MoE on the engine past one row adds the shared expert's gated tail as
     for ([_]usize{ 7, 64 }) |rows| {
         var arena = std.heap.ArenaAllocator.init(t.allocator);
         defer arena.deinit();
-        var h = try Exl3MoeHarness.initDtype(arena.allocator(), gpu, rows, 90 + rows, .bfloat16);
+        var h = try TrellisMoeHarness.initDtype(arena.allocator(), gpu, rows, 90 + rows, .bfloat16);
         defer h.deinit();
         var rng = std.Random.DefaultPrng.init(rows);
-        const seg = try attn256RandBf16Scaled(rng.random(), &.{ Exl3MoeHarness.dim, 1 }, 8.0, gpu);
+        const seg = try attn256RandBf16Scaled(rng.random(), &.{ TrellisMoeHarness.dim, 1 }, 8.0, gpu);
         defer _ = mlx.mlx_array_free(seg);
         h.mw.shared_expert_gate = .{ .dense = seg };
         const k: usize = @intCast(h.xfm.config.num_experts_per_tok);
         const ids = try arena.allocator().alloc(u32, rows * k);
         const probs = try arena.allocator().alloc(u16, rows * k);
         for (0..rows) |r| for (0..k) |j| {
-            ids[r * k + j] = @intCast((r + j) % Exl3MoeHarness.E);
+            ids[r * k + j] = @intCast((r + j) % TrellisMoeHarness.E);
             probs[r * k + j] = 0x3e80 + @as(u16, @intCast(j)) * 0x40;
         };
         const inds = try mlx.newData(ids.ptr, &.{ 1, @intCast(rows), @intCast(k) }, .uint32);
@@ -1204,7 +1204,7 @@ test "exl3 MoE on the engine past one row adds the shared expert's gated tail as
         const got = try h.xfm.moeMLP2WithRouter(h.x, h.x, &h.mw, null, false, null, .{ .inds = inds, .norm_scores = scores });
         defer _ = mlx.mlx_array_free(got);
         // The finish reduce folds the gated tail across decode/verify rows (`<= DECODE_ROWS_MAX`); wider prefill runs one tail kernel.
-        const want_dispatches = if (rows <= sushi_exl3.kernels.DECODE_ROWS_MAX) parts else parts + 1;
+        const want_dispatches = if (rows <= sushi_trellis.kernels.DECODE_ROWS_MAX) parts else parts + 1;
         try t.expectEqual(want_dispatches, mlx.engine.stats().dispatches - d1);
         try qwen4ExpectMoeBitsEqual(want, got);
         h.xfm.s = gpu;
@@ -3056,7 +3056,7 @@ test "attnGatePreQuant: bit-exact parity across GATED 0/1/2, affine/fp8/mxfp8, b
             try testing.expect((try qwen4_attn_kernels.attnGatePreQuant(s, attn_out, gate_contig, q_gate_r, true, .none)) == null);
             try testing.expect((try qwen4_attn_kernels.attnGatePreQuant(s, attn_out, .{ .ctx = null }, null, true, .affine_g64)) == null);
             {
-                const no_nax = sushi_exl3.device.forceMatrix(false);
+                const no_nax = sushi_trellis.device.forceMatrix(false);
                 defer no_nax.end();
                 try testing.expect((try qwen4_attn_kernels.attnGatePreQuant(s, attn_out, gate_contig, q_gate_r, true, .affine_g64)) == null);
             }
@@ -3539,7 +3539,7 @@ test "qwen4 prefill producer -> int8 fusion: end-to-end parity across affine, fp
             // 4. Non-NAX fallback (`forceMatrix(false)`): 0 fused calls across every site, and
             // byte-equal to the unfused non-NAX forward (Cooler's stock matmul also switches to SIMD under forceMatrix(false)).
             {
-                const no_nax = sushi_exl3.device.forceMatrix(false);
+                const no_nax = sushi_trellis.device.forceMatrix(false);
                 defer no_nax.end();
                 layers[1].attn.full.idx_qk = saved_idx_lin;
                 const fb_ref_slot = try Qwen4TestSlot.init(testing.allocator, 2);

@@ -7,7 +7,7 @@ const arch_config = @import("../arch/config.zig");
 const arch_traits = @import("../arch/traits.zig");
 const arch_vtable = @import("../arch/vtable.zig");
 const settings_resolve = @import("../settings_resolve.zig");
-const sushi_exl3 = @import("sushi_exl3");
+const sushi_trellis = @import("sushi_trellis");
 const trunk = @import("../trunk.zig");
 const model_mod = @import("../model.zig");
 const model_weights = @import("../model_weights.zig");
@@ -778,16 +778,16 @@ pub fn qsaMaskBytes(config: *const model_mod.ModelConfig, fwd: u64, kv: u64) u64
 /// sorted row. MLX, or a streamed bank, holds a down plane per pool and their combine where there is more than one;
 /// a streamed bank serves a group as two pools.
 pub fn rateGroupedPrefillBytesPerRow(config: *const model_mod.ModelConfig) u64 {
-    if (config.expert_layout != .exl3_k4) return 0;
+    if (config.expert_layout != .trellis_k4) return 0;
     const groups: u64 = config.expert_rate_groups;
-    const pools: u64 = if (config.expert_streaming) @min(2 * groups, sushi_exl3.group_layout.max_groups) else groups;
+    const pools: u64 = if (config.expert_streaming) @min(2 * groups, sushi_trellis.group_layout.max_groups) else groups;
     // On the engine a resident bank's groups write one plane (`rate_groups.groupedGemm`); a streamed bank's are planes.
     const one_plane = !config.expert_streaming;
     const down: u64 = if (one_plane or pools == 1) 1 else pools + 1;
     const top_k: u64 = @max(@as(u64, config.num_experts_per_tok), 1);
     const h: u64 = config.hidden_size;
     const i: u64 = config.moe_intermediate_size;
-    if (sushi_exl3.kernels.int8MoeActive() and @rem(h, 128) == 0 and @rem(i, 128) == 0) {
+    if (sushi_trellis.kernels.int8MoeActive() and @rem(h, 128) == 0 and @rem(i, 128) == 0) {
         return top_k * (2 * (h + h / 32) + down * h * 2 + 2 * i * 2 + (i + i / 32));
     }
     return top_k * 2 * (h * (2 + down) + 3 * i);
@@ -851,7 +851,7 @@ pub fn affineInt8ScratchBytes(config: *const model_mod.ModelConfig, fwd: u64) u6
     } else {
         const base_int8 = (config.quant_mode == .affine and affine_int8.covers(config.quant_bits, config.quant_group_size)) or config.affine_prefill.has_int8_dense;
         dense_possible = base_int8;
-        moe_possible = base_int8 and config.isMoe() and !config.expert_streaming and config.expert_layout != .exl3_k4;
+        moe_possible = base_int8 and config.isMoe() and !config.expert_streaming and config.expert_layout != .trellis_k4;
         if (dense_possible) dense_in = maxDenseAffineInDim(config);
         if (moe_possible) moe_in = @max(@max(@as(u64, config.hidden_size), @as(u64, config.expert_hidden)), @as(u64, config.moe_intermediate_size));
     }
@@ -1382,12 +1382,12 @@ pub fn slidingBandScoreBytes(config: *const model_mod.ModelConfig, fwd: u64) u64
 /// eliminating the decoded f16 weight scratch (`DECODED_SCRATCH_BYTES`).
 fn trunkInt8ServesConfig(config: *const model_mod.ModelConfig) bool {
     const dec = config.trunk_quant orelse return false;
-    if (!sushi_exl3.kernels.int8PrefillActive()) return false;
-    const rate: sushi_exl3.format.Rate = config.trunk_quant_rate orelse blk: {
-        if (dec.table) |ti| if (ti < sushi_exl3.codebook_tables.tables.len) break :blk sushi_exl3.codebook_tables.tables[ti].rateOf(0);
+    if (!sushi_trellis.kernels.int8PrefillActive()) return false;
+    const rate: sushi_trellis.format.Rate = config.trunk_quant_rate orelse blk: {
+        if (dec.table) |ti| if (ti < sushi_trellis.codebook_tables.tables.len) break :blk sushi_trellis.codebook_tables.tables[ti].rateOf(0);
         break :blk .{ .n = 64 };
     };
-    if (sushi_exl3.format.int8WeightScale(dec, rate) == null) return false;
+    if (sushi_trellis.format.int8WeightScale(dec, rate) == null) return false;
     const h: u64 = config.hidden_size;
     if (h == 0 or @rem(h, 128) != 0) return false;
     const v_hd: u64 = if (config.v_head_dim != 0) config.v_head_dim else config.head_dim;
@@ -1408,7 +1408,7 @@ fn trunkInt8ServesConfig(config: *const model_mod.ModelConfig) bool {
     for (dims) |d| {
         if (d == 0) continue;
         const dc = std.math.cast(c_int, d) orelse return false;
-        if (!sushi_exl3.kernels.int8NaxServes(dec, rate, dc)) return false;
+        if (!sushi_trellis.kernels.int8NaxServes(dec, rate, dc)) return false;
     }
     return true;
 }
@@ -1417,19 +1417,19 @@ fn trunkInt8ServesConfig(config: *const model_mod.ModelConfig) bool {
 pub fn trunkDecodeScratchBytes(config: *const model_mod.ModelConfig, fwd: u64) u64 {
     if (config.trunk_quant == null) return 0;
     if (trunkInt8ServesConfig(config)) {
-        if (!sushi_exl3.kernels.denseI8FastEnabled()) return 0;
-        if (fwd < @as(u64, @intCast(sushi_exl3.kernels.DENSE_I8_FAST_MIN_ROWS))) return 0;
-        return sushi_exl3.trunk_gemm.DECODED_SCRATCH_BYTES;
+        if (!sushi_trellis.kernels.denseI8FastEnabled()) return 0;
+        if (fwd < @as(u64, @intCast(sushi_trellis.kernels.DENSE_I8_FAST_MIN_ROWS))) return 0;
+        return sushi_trellis.trunk_gemm.DECODED_SCRATCH_BYTES;
     }
-    if (sushi_exl3.kernels.int8PrefillActive() and sushi_exl3.kernels.denseI8FastEnabled() and
-        fwd >= @as(u64, @intCast(sushi_exl3.kernels.DENSE_I8_FAST_MIN_ROWS)) and
+    if (sushi_trellis.kernels.int8PrefillActive() and sushi_trellis.kernels.denseI8FastEnabled() and
+        fwd >= @as(u64, @intCast(sushi_trellis.kernels.DENSE_I8_FAST_MIN_ROWS)) and
         config.hidden_size != 0 and @rem(config.hidden_size, 128) == 0)
     {
-        return sushi_exl3.trunk_gemm.DECODED_SCRATCH_BYTES;
+        return sushi_trellis.trunk_gemm.DECODED_SCRATCH_BYTES;
     }
-    if (fwd < @as(u64, @intCast(sushi_exl3.trunk_gemm.DECODED_MIN_ROWS))) return 0;
-    if (!sushi_exl3.trunk_gemm.decodedCanServe()) return 0;
-    return sushi_exl3.trunk_gemm.DECODED_SCRATCH_BYTES;
+    if (fwd < @as(u64, @intCast(sushi_trellis.trunk_gemm.DECODED_MIN_ROWS))) return 0;
+    if (!sushi_trellis.trunk_gemm.decodedCanServe()) return 0;
+    return sushi_trellis.trunk_gemm.DECODED_SCRATCH_BYTES;
 }
 
 /// Dense bytes one layer's `KVCache.denseView` rebuild costs at this prompt length.

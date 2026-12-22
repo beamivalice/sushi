@@ -305,7 +305,7 @@ pub const HC_SPLIT_SOURCE = arch_msl.qat.HC_SPLIT_SOURCE;
 
 var hc_split_kernel: ?mlx.mlx_fast_metal_kernel = null;
 var hc_split_cfgs: metal_def.CfgCache = .{};
-var hc_split_eps: @import("sushi_exl3").side_cache.SideCache(u32, 4) = .{};
+var hc_split_eps: @import("sushi_trellis").side_cache.SideCache(u32, 4) = .{};
 
 fn getHcSplitEps(sc: *Scope, eps: f32) !A {
     const key: u32 = @bitCast(eps);

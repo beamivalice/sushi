@@ -6,7 +6,7 @@ const Ops = @import("../mlx_ops.zig").Ops;
 const step5_attn = @import("step5_attn.zig");
 const fwd = @import("step5_forward.zig");
 const report = @import("../ubench_report.zig");
-const bench = @import("sushi_exl3_ubench").bench_util;
+const bench = @import("sushi_trellis_ubench").bench_util;
 
 const Arr = api.Arr;
 

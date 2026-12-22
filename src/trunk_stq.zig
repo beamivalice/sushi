@@ -4,7 +4,7 @@ const std = @import("std");
 const mlx = @import("mlx.zig");
 const log = @import("log.zig");
 const model_weights = @import("model_weights.zig");
-const exl3 = @import("sushi_exl3");
+const exl3 = @import("sushi_trellis");
 const expectError = @import("test_expect.zig").expectError;
 const trunk = exl3.trunk;
 
@@ -70,7 +70,7 @@ pub fn load(
     const bank_dec = dec.?;
     if (bank_dec.codebook.tabledHashMask() and bank_dec.hashMask(.{ .n = @intCast(tsh[2]) }) == null) {
         log.err("{s} is a rate the trunk_quant codebook table has no row for\n", .{base});
-        return error.Exl3CodebookTableRateMissing;
+        return error.TrellisCodebookTableRateMissing;
     }
     return .{
         .w = try view(owned, allocator, tr, &.{ 1, tsh[0], tsh[1], tsh[2] }, s),
@@ -180,7 +180,7 @@ test "trunk_stq: load refuses a bank at a rate the codebook table has no row for
     try putBank(&weights, "w", &try TestBank.init(arena.allocator(), prng.random(), 256, 384, 96));
     var owned: std.ArrayList(mlx.mlx_array) = .empty;
     defer owned.deinit(testing.allocator);
-    try expectError(error.Exl3CodebookTableRateMissing, load(&weights, "w", exl3.format.Decode.tabled(.std1, .w15), &owned, testing.allocator, s));
+    try expectError(error.TrellisCodebookTableRateMissing, load(&weights, "w", exl3.format.Decode.tabled(.std1, .w15), &owned, testing.allocator, s));
     try testing.expect((try load(&weights, "w", exl3.format.Decode.tabled(.spec1, .w15), &owned, testing.allocator, s)) != null);
     try testing.expectEqual(@as(usize, 3), owned.items.len);
     for (owned.items) |a| _ = mlx.mlx_array_free(a);

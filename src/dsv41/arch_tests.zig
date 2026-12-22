@@ -31,7 +31,7 @@ pub const tests = .{
     @import("dsv41_serving.zig"),
     @import("dsv41_pipelines.zig"),
     @import("dsv41_query_count_test.zig"),
-    @import("dsv41_exl3_real_test.zig"),
+    @import("dsv41_stq_real_test.zig"),
     @import("dsv41_kernels_test.zig"),
     @import("dsv41_mla_joined.zig"),
     @import("kld_capture.zig"),

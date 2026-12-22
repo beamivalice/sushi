@@ -17,7 +17,7 @@ const qwen4_qsa_select = @import("qwen4_qsa_select.zig");
 const settings_resolve = @import("../settings_resolve.zig");
 const slot_admission = @import("../slot_admission.zig");
 const std = @import("std");
-const sushi_exl3 = @import("sushi_exl3");
+const sushi_trellis = @import("sushi_trellis");
 const trunk = @import("../trunk.zig");
 const request_policy = @import("../request_policy.zig");
 const clampMaxTokens = request_policy.clampMaxTokens;
@@ -677,7 +677,7 @@ test "Flash-Next streamed: the 32 GB recipe's verdicts at --ssd-budget-gb 17 and
     // On resident Cooler, `rateGroupedPrefillBytesPerRow` fits inside `fitted` (`qwen4_bill_test`), so INT8 MoE does not lower the bill.
     const int8_moe_bill: u64 = fp16_bill;
     {
-        const no_nax = sushi_exl3.device.forceMatrix(false);
+        const no_nax = sushi_trellis.device.forceMatrix(false);
         defer no_nax.end();
         var got = fixtures.PinGot{};
         for ([_]u64{ 17, 18 }) |budget| got.add(plan_at.needAt(budget * gib).?);
@@ -694,17 +694,17 @@ test "Flash-Next streamed: the 32 GB recipe's verdicts at --ssd-budget-gb 17 and
     }
     // On NAX, opting out of routed MoE INT8 or disabling INT8 restores the FP16 bill.
     {
-        const nax = sushi_exl3.device.forceMatrix(true);
+        const nax = sushi_trellis.device.forceMatrix(true);
         defer nax.end();
-        const was_i8 = sushi_exl3.kernels.int8_prefill_force;
-        defer sushi_exl3.kernels.int8_prefill_force = was_i8;
-        const was_moe = sushi_exl3.kernels.int8_moe_force;
-        defer sushi_exl3.kernels.int8_moe_force = was_moe;
-        sushi_exl3.kernels.int8_prefill_force = true;
-        sushi_exl3.kernels.int8_moe_force = false;
+        const was_i8 = sushi_trellis.kernels.int8_prefill_force;
+        defer sushi_trellis.kernels.int8_prefill_force = was_i8;
+        const was_moe = sushi_trellis.kernels.int8_moe_force;
+        defer sushi_trellis.kernels.int8_moe_force = was_moe;
+        sushi_trellis.kernels.int8_prefill_force = true;
+        sushi_trellis.kernels.int8_moe_force = false;
         try t.expectEqual(fp16_bill, plan_at.needAt(17 * gib).?);
         try t.expectEqual(fp16_bill, plan_at.needAt(18 * gib).?);
-        sushi_exl3.kernels.int8_moe_force = true;
+        sushi_trellis.kernels.int8_moe_force = true;
         try t.expectEqual(int8_moe_bill, plan_at.needAt(17 * gib).?);
         try t.expectEqual(int8_moe_bill, plan_at.needAt(18 * gib).?);
         if (nax_gate.verifyQmmNaxAvailable()) {
@@ -715,7 +715,7 @@ test "Flash-Next streamed: the 32 GB recipe's verdicts at --ssd-budget-gb 17 and
             try t.expectEqual(int8_moe_bill, plan_at.needAt(18 * gib).?);
             affine_int8.shared().override = false;
         }
-        sushi_exl3.kernels.int8_prefill_force = false;
+        sushi_trellis.kernels.int8_prefill_force = false;
         try t.expectEqual(fp16_bill, plan_at.needAt(17 * gib).?);
         try t.expectEqual(fp16_bill, plan_at.needAt(18 * gib).?);
     }
@@ -902,7 +902,7 @@ test "Flash-Next prefill reserve: producer -> int8 fusion credits NAX+INT8 activ
 
     // 1. Non-NAX (`forceMatrix(false)`): fusion credit is strictly 0 and reserve is byte-identical.
     {
-        const no_nax = sushi_exl3.device.forceMatrix(false);
+        const no_nax = sushi_trellis.device.forceMatrix(false);
         defer no_nax.end();
         affine_int8.shared().override = true;
         try t.expectEqual(@as(u64, 0), qwen4_bill.qwen4ProducerFusionSavedBytes(&cfg, 1024));
@@ -914,7 +914,7 @@ test "Flash-Next prefill reserve: producer -> int8 fusion credits NAX+INT8 activ
     //    - MTP-off strictly lowers `prefillTransientReserveAtKv` while staying >= the `affine_int8.override = false`
     //      floor, and stays strictly monotone across the 255 -> 256 `MIN_M` boundary through 4096.
     if (nax_gate.verifyQmmNaxAvailable()) {
-        const nax = sushi_exl3.device.forceMatrix(true);
+        const nax = sushi_trellis.device.forceMatrix(true);
         defer nax.end();
 
         affine_int8.shared().override = true;
@@ -981,7 +981,7 @@ test "a thought point is one more checkpoint state in the bill: every Qwen reque
 
     var qwen = try model_parse.parseConfigFromJson(t.allocator, @embedFile("../fixtures/model-configs/qwen4_exp.json"));
     defer qwen.deinit(t.allocator);
-    qwen.expert_layout = .exl3_k4;
+    qwen.expert_layout = .trellis_k4;
     const q_per = qwen.ssmCheckpointBytes() +| qwen.pleCheckpointBytes();
     try t.expect(q_per > 0);
     try t.expectEqual(q_per, bills_policy.thoughtPointBytes(&qwen, .{ .thought = true }));

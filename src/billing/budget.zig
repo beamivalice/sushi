@@ -1918,7 +1918,7 @@ pub fn applyStreamingPlan(config: *ModelConfig, plan: StreamingPlan, budget_byte
     config.expert_workspace_bytes = plan.cache.workspace_bytes;
     config.expert_bounce_bytes = plan.cache.bounce_bytes;
     config.expert_fill_peak_bytes = bills_policy.billedFillPeakBytes(config, plan.cache.prefill_peak_bytes);
-    config.expert_borrow_bytes = arch_serve.plannedBorrowBytes(config, plan.layout == .exl3_k4, plan.cache.cache_bytes);
+    config.expert_borrow_bytes = arch_serve.plannedBorrowBytes(config, plan.layout == .trellis_k4, plan.cache.cache_bytes);
     config.expert_vision_tower_bytes = plan.split.vision;
     config.expert_vision_encode_bytes = if (plan.vision.on) plan.vision.encode_bytes else 0;
     config.keeps_tower = plan.vision.on and config.has_vision;

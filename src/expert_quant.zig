@@ -1,7 +1,7 @@
 //! Re-exports of `expert_store.zig`, the name its importers still use.
 const store = @import("expert_store.zig");
 
-pub const expert_exl3 = store.expert_exl3;
+pub const expert_trellis = store.expert_trellis;
 pub const rateGroupMetaBytes = store.rateGroupMetaBytes;
 pub const StoreShape = store.StoreShape;
 pub const TpMoeSlice = store.TpMoeSlice;
@@ -24,7 +24,7 @@ pub const weightOf = store.weightOf;
 pub const scalesOf = store.scalesOf;
 pub const biasesOf = store.biasesOf;
 pub const tensorKey = store.tensorKey;
-pub const exl3TensorKey = store.exl3TensorKey;
+pub const trellisTensorKey = store.trellisTensorKey;
 pub const streamingLayoutOfCatalogRange = store.streamingLayoutOfCatalogRange;
 pub const streamingLayoutOfDir = store.streamingLayoutOfDir;
 pub const streamingLayoutOfDirRange = store.streamingLayoutOfDirRange;
@@ -41,7 +41,7 @@ pub const layoutFromIndexJson = store.layoutFromIndexJson;
 pub const layoutOfCatalogRange = store.layoutOfCatalogRange;
 pub const layoutOfDirWithFirstMoe = store.layoutOfDirWithFirstMoe;
 pub const layoutOfDirRange = store.layoutOfDirRange;
-pub const hasGroupedExl3Index = store.hasGroupedExl3Index;
+pub const hasGroupedTrellisIndex = store.hasGroupedTrellisIndex;
 pub const layoutOfDir = store.layoutOfDir;
 pub const moeLayerCount = store.moeLayerCount;
 pub const mxfp4W12ExpertBytes = store.mxfp4W12ExpertBytes;

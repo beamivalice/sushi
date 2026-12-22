@@ -7,7 +7,7 @@ const mlx = @import("../mlx.zig");
 const loop_ops = @import("../tensor/loop_ops.zig");
 const trunk_mod = @import("../trunk.zig");
 const trunk_stq = @import("../trunk_stq.zig");
-const sushi_exl3 = @import("sushi_exl3");
+const sushi_trellis = @import("sushi_trellis");
 const Linear = @import("../linear.zig").Linear;
 const kv_quant = @import("../kv_quant.zig");
 const moe_gqmv = @import("../moe_gqmv.zig");
@@ -35,7 +35,7 @@ pub const SIMD_JOINED_MAX_ROWS: c_int = 32;
 
 /// Joined-row ceiling on Sushi Cooler: 64 on NAX, 32 on SIMD.
 pub inline fn joinedMaxRows(_: mlx.mlx_stream) c_int {
-    return if (sushi_exl3.device.current().has(.matrix_g17)) JOIN_LMHEAD_MAX_ROWS else SIMD_JOINED_MAX_ROWS;
+    return if (sushi_trellis.device.current().has(.matrix_g17)) JOIN_LMHEAD_MAX_ROWS else SIMD_JOINED_MAX_ROWS;
 }
 
 // ── Shared instrumentation counters & test seams ──
@@ -503,7 +503,7 @@ pub const FoldedSlice = struct {
     shared_up: Linear = .absent,
     shared_down: Linear = .absent,
     shared_gate_up_stack: ?trunk_stq.Shared = null,
-    shared_geo: [@intCast(sushi_exl3.policy.GATED_FOLD_MAX_ROWS)]?sushi_exl3.riders_gated.Geometry = @splat(null),
+    shared_geo: [@intCast(sushi_trellis.policy.GATED_FOLD_MAX_ROWS)]?sushi_trellis.riders_gated.Geometry = @splat(null),
     has_gdn: bool = false,
     has_attn: bool = false,
 

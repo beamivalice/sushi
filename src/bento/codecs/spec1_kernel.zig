@@ -6,7 +6,7 @@
 //!
 //! Zero format changes and 100% `--resume` / `policyKey` hot-swap compatible.
 const std = @import("std");
-const format = @import("sushi_exl3").format;
+const format = @import("sushi_trellis").format;
 const encode = @import("encode.zig");
 
 const tg_bytes: u64 = 32768;
@@ -2047,7 +2047,7 @@ fn pullScaleSourceMode(allocator: std.mem.Allocator, rate: format.Rate, window: 
 
 test "spec1_kernel: every spec1-w15 and spec1-w16 rate produces a valid plan fitting 32 KiB TG SRAM" {
     const t = std.testing;
-    const codebook_tables = @import("sushi_exl3").codebook_tables;
+    const codebook_tables = @import("sushi_trellis").codebook_tables;
     const decs = [_]format.Decode{
         .{ .codebook = .spec1, .window = .w15, .table = codebook_tables.indexOf("spec1-w15") },
         .{ .codebook = .spec1, .window = .w16, .table = codebook_tables.indexOf("spec1-w16") },
@@ -2073,7 +2073,7 @@ test "spec1_kernel: every spec1-w15 and spec1-w16 rate produces a valid plan fit
 
 test "spec1_kernel: generated FP-WAVA and fallback sources include mem_device fence before traceback" {
     const t = std.testing;
-    const codebook_tables = @import("sushi_exl3").codebook_tables;
+    const codebook_tables = @import("sushi_trellis").codebook_tables;
     const dec = format.Decode{ .codebook = .spec1, .window = .w15, .table = codebook_tables.indexOf("spec1-w15") };
     for ([_]u32{ 24, 32, 48, 64, 80, 96, 128 }) |n| {
         const rate = format.Rate{ .n = n };
@@ -2093,7 +2093,7 @@ test "spec1_kernel: generated FP-WAVA and fallback sources include mem_device fe
 
 test "spec1_kernel: 1D Sorted Pull table sorting, 128-bin LUT bounds, and TG SRAM invariants hold across K=5..8 w15/w16" {
     const t = std.testing;
-    const codebook_tables = @import("sushi_exl3").codebook_tables;
+    const codebook_tables = @import("sushi_trellis").codebook_tables;
     const decs = [_]format.Decode{
         .{ .codebook = .spec1, .window = .w15, .table = codebook_tables.indexOf("spec1-w15") },
         .{ .codebook = .spec1, .window = .w16, .table = codebook_tables.indexOf("spec1-w16") },
@@ -2189,7 +2189,7 @@ test "spec1_kernel: 1D Sorted Pull table sorting, 128-bin LUT bounds, and TG SRA
 // `Spec1PullQuantile.lean` (`spec1Bin128_exact`, `pullWindowStart_mono_and_bounded`).
 test "spec1_kernel: tightened defaultWarmup and dead-clamp removal match Lean proofs" {
     const t = std.testing;
-    const codebook_tables = @import("sushi_exl3").codebook_tables;
+    const codebook_tables = @import("sushi_trellis").codebook_tables;
     try t.expectEqual(@as(u32, 48), defaultWarmup(.{ .n = 24 }));
     try t.expectEqual(@as(u32, 48), defaultWarmup(.{ .n = 30 }));
     try t.expectEqual(@as(u32, 32), defaultWarmup(.{ .n = 32 }));
@@ -2221,7 +2221,7 @@ test "spec1_kernel: K=7,8 2-stage pull is bit-exact with 1-stage pull on GPU for
     const metal_ctx = @import("../core/metal_ctx.zig");
     try metal_ctx.requireGpu();
     const t = std.testing;
-    const codebook_tables = @import("sushi_exl3").codebook_tables;
+    const codebook_tables = @import("sushi_trellis").codebook_tables;
     const ctx = try metal_ctx.default();
 
     const n_tiles: usize = 64;

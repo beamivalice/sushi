@@ -278,8 +278,8 @@ pub const AddRmsNormQuant = struct {
     }
 };
 
-pub const swiglu_sig_tables_cell = shared_cell.Shared(@import("sushi_exl3").side_cache.SideCache(mlx.mlx_dtype, 2), "affine_int8_nax_swiglu_sig_tables", .{});
-inline fn swigluSigTables() *@import("sushi_exl3").side_cache.SideCache(mlx.mlx_dtype, 2) {
+pub const swiglu_sig_tables_cell = shared_cell.Shared(@import("sushi_trellis").side_cache.SideCache(mlx.mlx_dtype, 2), "affine_int8_nax_swiglu_sig_tables", .{});
+inline fn swigluSigTables() *@import("sushi_trellis").side_cache.SideCache(mlx.mlx_dtype, 2) {
     return swiglu_sig_tables_cell.get();
 }
 
@@ -290,7 +290,7 @@ pub fn swigluSigTableCached(side: u1, dt: mlx.mlx_dtype) bool {
 
 /// Bit-exact 65536-entry `mlx_sigmoid` LUT over every 16-bit pattern of `dt`
 /// (one 128 KB resident table per stream side `{MLX, Cooler}` x `{bf16, f16}`),
-/// shared with `trunk_kernels.swigluSigTable` and backed by `sushi_exl3.side_cache.SideCache`
+/// shared with `trunk_kernels.swigluSigTable` and backed by `sushi_trellis.side_cache.SideCache`
 /// so Cooler unloads reclaim it via `side_cache.dropAll(1)` and uncached dry probes return
 /// `error.CacheFillDry`.
 pub fn swigluSigTable(s: mlx.mlx_stream, dt: mlx.mlx_dtype, allocator: std.mem.Allocator) !mlx.mlx_array {
@@ -2646,7 +2646,7 @@ test "affine_int8_nax: fused producer edge cases (zero, tiny_grp subnormal, NaN,
 test "affine_int8_nax: swigluSigTable refuses active arena miss without double-free or capture" {
     try mlx.requireGpu();
     const core = @import("tensor/core.zig");
-    const side_cache = @import("sushi_exl3").side_cache;
+    const side_cache = @import("sushi_trellis").side_cache;
     const was = mlx.engine.enabled;
     mlx.engine.enable();
     defer test_support.restoreEngine(was);

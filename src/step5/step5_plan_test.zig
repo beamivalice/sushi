@@ -89,7 +89,7 @@ test "step5 plan: coolerPipelineScope, archWarmMarker, and envelopeKey distingui
         .has_vision = true,
         .keeps_tower = true,
         .expert_streaming = true,
-        .expert_layout = .exl3_k4,
+        .expert_layout = .trellis_k4,
         .expert_tile_order = .pair_major,
         .trunk_quant_rate = .{ .n = 80 }, // K5
         .expert_quant_rate = .{ .n = 40 }, // K2.5
@@ -233,7 +233,7 @@ test "step5 plan: coolerPipelineScope, archWarmMarker, and envelopeKey distingui
         m.stq_experts = @splat(null);
         var eng: expert_stream.Engine = undefined;
         eng.layers = &.{};
-        eng.geometry = .{ .layers = 2, .experts = 64, .hidden = 64, .intermediate = 64, .exl3_n = 40 };
+        eng.geometry = .{ .layers = 2, .experts = 64, .hidden = 64, .intermediate = 64, .trellis_n = 40 };
         eng.plan = .{ .slots_per_layer = 16, .expert_bytes = 0, .cache_bytes = 0, .workspace_bytes = 0, .bounce_bytes = 0, .layer_bytes = 0, .prefill_peak_bytes = 0, .resident = false };
         eng.cache_bias = 0;
         eng.borrow_from = std.math.maxInt(u16);
@@ -606,7 +606,7 @@ test "step5 plan: joinedRowsCap matches step5_sched.coolerRows and step5_plan.jo
         .model_type = "step5_vl",
         .vocab_size = own.vocab_size,
         .expert_streaming = true,
-        .expert_layout = .exl3_k4,
+        .expert_layout = .trellis_k4,
     }).withOwnConfig(own);
 
     // 1. Streamed with multi-row working-set headroom: joined decode allowed up to joinedRowsCap.
@@ -738,7 +738,7 @@ test "step5 streamed prefill split: keep_acc_live mirrors live prefillSplitAsync
 
 test "step5 plan: joined decode, draftBatch, and joined-groups verify cover 9..16 BF16 NAX and <=8 SIMD arms (N392-06)" {
     const group_policy = @import("../group_spec_policy.zig");
-    const exl3 = @import("sushi_exl3");
+    const exl3 = @import("sushi_trellis");
     const bf16_cap: usize = @intCast(exl3.project_rows.ROWS_NAX_BF16_MAX);
     const simd_cap: usize = @intCast(exl3.project_rows.PROJECT_ROWS_MAX);
     try testing.expectEqual(bf16_cap, step5_plan.group_probe_bf16_cap);
@@ -1045,7 +1045,7 @@ test "R4P-09 step5_plan: envelopeKeyFor invalidates on expert_plan.pick_toleranc
     m.stq_experts = @splat(null);
     var eng: expert_stream.Engine = undefined;
     eng.layers = &.{};
-    eng.geometry = .{ .layers = 2, .experts = 64, .hidden = 64, .intermediate = 64, .exl3_n = 40 };
+    eng.geometry = .{ .layers = 2, .experts = 64, .hidden = 64, .intermediate = 64, .trellis_n = 40 };
     eng.plan = .{ .slots_per_layer = 16, .expert_bytes = 0, .cache_bytes = 0, .workspace_bytes = 0, .bounce_bytes = 0, .layer_bytes = 0, .prefill_peak_bytes = 0, .resident = false };
     eng.cache_bias = 0.5;
     eng.borrow_from = std.math.maxInt(u16);
@@ -1296,7 +1296,7 @@ test "tensor api: null/non-Cooler guards, unary/binary promotion, floor_divide, 
 }
 
 test "step5 stq: step5_embed.Gather uses shared butterfly Hadamard rowFromId with parity and eliminates duplicate embed PSOs" {
-    const exl3 = @import("sushi_exl3");
+    const exl3 = @import("sushi_trellis");
     const step5_embed = @import("step5_embed.zig");
     const step5_metallib = @import("metallib.zig");
 
@@ -1374,6 +1374,6 @@ test "step5 stq: step5_embed.Gather uses shared butterfly Hadamard rowFromId wit
 
     const bad_suh_f32 = try o.zeros(&.{ 1, @intCast(dim) }, .float32);
     const bad_gpu: step5_embed.Gather = .{ .bank = .{ .w = w, .suh = bad_suh_f32, .svh = svh, .dec = dec } };
-    try expectError(error.BadExl3Shape, bad_gpu.rows(a, es, &.{0}));
+    try expectError(error.BadTrellisShape, bad_gpu.rows(a, es, &.{0}));
     try expectError(error.TokenOutOfRange, gpu.rows(a, es, &.{ 0, vocab }));
 }

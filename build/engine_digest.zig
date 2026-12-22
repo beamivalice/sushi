@@ -27,7 +27,7 @@ const all_domain = "sushi-engine-all-v1\x00";
 pub const excluded_top_dirs = [_][]const u8{
     "assets",
     "bento",
-    "exl3_ubench",
+    "trellis_ubench",
     "fixtures",
     "litegpu",
     "mcp",
@@ -580,10 +580,10 @@ fn planDigest(tree: *const TreeHashes, knobs: BuildKnobs, index: usize) [64]u8 {
 // Pin the Zig surrounding the audited Metal runs. A new multiline host
 // value (e.g. a parsed tile size) must be hashed until the module is re-audited.
 const embedded_metal = [_]struct { []const u8, []const u8 }{
-    .{ "exl3/project_rows_source.zig", "d19aed2c502b3416e46b2476629f6364b654f61ec1fc0175f32accd39a24a19e" },
-    .{ "exl3/kernels_source_i8.zig", "e2b40ac9923ae9081d0638e8dff21780a9cdd6f9750b6029f35bf90338d58ce5" },
-    .{ "exl3/rate_groups_kernels.zig", "cf4b9c47b0fe8777703731ac4d950ef0a64026c398c5c57db2aca270c242812d" },
-    .{ "tensor/metallib_exl3_rg.zig", "e72506f7af3d695cc96c455da2b72b5618c08fd500b58a31ed03c322636ffe83" },
+    .{ "trellis/project_rows_source.zig", "d19aed2c502b3416e46b2476629f6364b654f61ec1fc0175f32accd39a24a19e" },
+    .{ "trellis/kernels_source_i8.zig", "e2b40ac9923ae9081d0638e8dff21780a9cdd6f9750b6029f35bf90338d58ce5" },
+    .{ "trellis/rate_groups_kernels.zig", "cf4b9c47b0fe8777703731ac4d950ef0a64026c398c5c57db2aca270c242812d" },
+    .{ "tensor/metallib_exl3_rg.zig", "0024a5a7c3e4ebddb81e3016f69c8a1a7d1606e3d73d7f0116eb36c06cca1ef9" },
 };
 
 fn hashHostFile(host: *Sha256, rel: []const u8, bytes: []u8) void {
@@ -903,17 +903,17 @@ test "host plan digest separates embedded Metal from host dispatch in the same Z
     const a = std.testing.allocator;
     const io = std.testing.io;
     for ([_][]const u8{
-        "src/exl3/project_rows_source.zig",
-        "src/exl3/kernels_source_i8.zig",
-        "src/exl3/rate_groups_kernels.zig",
+        "src/trellis/project_rows_source.zig",
+        "src/trellis/kernels_source_i8.zig",
+        "src/trellis/rate_groups_kernels.zig",
         "src/tensor/metallib_exl3_rg.zig",
-        "src/exl3/unknown_source.zig",
+        "src/trellis/unknown_source.zig",
     }) |path| {
         var tmp = std.testing.tmpDir(.{ .iterate = true });
         defer tmp.cleanup();
         try writeTestFile(io, tmp.dir, "src/dsv41/arch.zig", "");
         const unknown = std.mem.endsWith(u8, path, "unknown_source.zig");
-        const before = try std.Io.Dir.cwd().readFileAlloc(io, if (unknown) "src/exl3/project_rows_source.zig" else path, a, .limited(1 << 20));
+        const before = try std.Io.Dir.cwd().readFileAlloc(io, if (unknown) "src/trellis/project_rows_source.zig" else path, a, .limited(1 << 20));
         defer a.free(before);
         const at = std.mem.indexOf(u8, before, "\\\\") orelse return error.MissingShader;
         const after = try std.mem.concat(a, u8, &.{ before[0..at], "\\\\// shader edit\n    ", before[at..] });
@@ -947,7 +947,7 @@ test "host plan digest retains unaudited multiline scratch sizing in a shader mo
     for ([_][]const u8{ "16", "128" }, 0..) |size, i| {
         const data = try std.fmt.allocPrint(a, "const size =\n    \\\\{s}\n;\npub const scratch = @import(\"std\").fmt.parseInt(usize, size, 10) catch unreachable;\n", .{size});
         defer a.free(data);
-        try writeTestFile(io, tmp.dir, "src/exl3/project_rows_source.zig", data);
+        try writeTestFile(io, tmp.dir, "src/trellis/project_rows_source.zig", data);
         var tree = try computeTree(io, a, tmp.dir);
         defer tree.deinit(a);
         plans[i] = tree.plan_common;

@@ -8,7 +8,7 @@
 //! - `StqWriter(ArchSpec)`: unified checkpoint-to-STQ writer for architectures with per-layer expert + trunk
 //!   shards, synthetic / identity-Hessian / capture modes, batched trunk LDLQ rounding, and atomic synced publish.
 const std = @import("std");
-const api = @import("sushi_exl3");
+const api = @import("sushi_trellis");
 const format = api.format;
 const codebook_tables = api.codebook_tables;
 const sink_mod = @import("../core/sink.zig");

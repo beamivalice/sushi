@@ -210,7 +210,7 @@ fn kvBufsPerLayer(kv_bits: u64) u64 {
 
 /// MLX-free joined-rows cap matching `step5_plan.joinedRows` (`32` on NAX, `16` on SIMD).
 pub fn joinedRowsCap(config: *const model_mod.ModelConfig) u64 {
-    const exl3 = @import("sushi_exl3");
+    const exl3 = @import("sushi_trellis");
     const hw_max: usize = if (exl3.kernels.gemmNaxOn()) @intCast(exl3.policy.NAX_ROWS_MAX) else @intCast(exl3.policy.ROWS_SMAT_MAX);
     if (config.expert_resident) return hw_max;
     const c = step5_config.ofPtr(config) orelse return 1;
@@ -701,7 +701,7 @@ test "step5 bill: ledgerTerms upper-bounds pool-classed stateBytes + logitsBytes
 
     // `joinedRowsCap` matches NAX = 64 vs SIMD = 16 (and streamed cache scaling).
     {
-        const exl3 = @import("sushi_exl3");
+        const exl3 = @import("sushi_trellis");
         var cfg = (model_mod.ModelConfig{ .model_type = "step5_vl", .expert_resident = true }).withOwnConfig(release);
         {
             const scope = exl3.device.forceMatrix(true);

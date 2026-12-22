@@ -11,7 +11,7 @@ const engram = @import("dsv41_engram.zig");
 const source = @import("dsv41_source.zig");
 const model_mod = @import("../model.zig");
 const model_weights = @import("../model_weights.zig");
-const exl3 = @import("sushi_exl3");
+const exl3 = @import("sushi_trellis");
 const expert_usage = @import("../expert_usage.zig");
 const store_mod = @import("dsv41_store.zig");
 const w_mod = @import("dsv41_weights.zig");
@@ -3459,10 +3459,10 @@ test "dsv41 fused normedRing and linearRope match ropeKvRing bit-for-bit at r=1 
     const qr1 = try mkU16.gauss(&sc, &.{ 1, tp4_in }, 0xA600, .bfloat16);
     var bad_svh = tp4_p;
     bad_svh.svh = try sc.slice(tp4_svh, 1, 0, tp4_out - 16);
-    try expectError(error.BadExl3Shape, exl3.linear.linearRope(s, qr1, bad_svh, dec, .{ .rows = .{ .exact = false } }, .{ .freqs = tp4_freqs, .pos = pos1, .hd = kv_dim, .rd = @intCast(rd) }));
+    try expectError(error.BadTrellisShape, exl3.linear.linearRope(s, qr1, bad_svh, dec, .{ .rows = .{ .exact = false } }, .{ .freqs = tp4_freqs, .pos = pos1, .hd = kv_dim, .rd = @intCast(rd) }));
     var bad_tr = tp4_p;
     bad_tr.trellis = try sc.astype(tp4_tr, .float16);
-    try expectError(error.BadExl3Shape, exl3.linear.linearRope(s, qr1, bad_tr, dec, .{ .rows = .{ .exact = false } }, .{ .freqs = tp4_freqs, .pos = pos1, .hd = kv_dim, .rd = @intCast(rd) }));
+    try expectError(error.BadTrellisShape, exl3.linear.linearRope(s, qr1, bad_tr, dec, .{ .rows = .{ .exact = false } }, .{ .freqs = tp4_freqs, .pos = pos1, .hd = kv_dim, .rd = @intCast(rd) }));
 }
 
 test "dsv41 column-sliced linearRope matches linearWith+ropeTail bit-for-bit on Cooler (folded and split-K)" {
@@ -4904,7 +4904,7 @@ test "dsv41 loop: inactive loop (depth=1, control=false) does not block canNextS
         fn queue(_: *anyopaque, _: *Scope, _: usize, _: A, _: A, _: A, _: A, _: w_mod.SharedOp, _: ?[]const A) anyerror!w_mod.Experts.Queued {
             unreachable;
         }
-        fn settle(_: *anyopaque, _: *Scope, _: usize, _: A, _: A, _: A, _: w_mod.SharedOp, _: []const i32, _: @import("sushi_exl3").rate_groups.Kept) anyerror!?A {
+        fn settle(_: *anyopaque, _: *Scope, _: usize, _: A, _: A, _: A, _: w_mod.SharedOp, _: []const i32, _: @import("sushi_trellis").rate_groups.Kept) anyerror!?A {
             unreachable;
         }
         fn apply(_: *anyopaque, _: *Scope, _: usize, _: A, _: A, _: A, _: A, _: A, _: ?w_mod.SharedOp) anyerror!A {

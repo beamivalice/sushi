@@ -163,7 +163,7 @@ pub fn serveDispatched(allocator: std.mem.Allocator, io: std.Io, dispatch: *cli_
 
 test "the device reads a load makes are asked before it: under a hold they ask MLX nothing" {
     try mlx.requireGpu();
-    const exl3_kernels = @import("sushi_exl3").kernels;
+    const trellis_kernels = @import("sushi_trellis").kernels;
     mlx.forgetDeviceForTest();
     settleDeviceReads();
     const was = mlx.engine.enabled;
@@ -173,5 +173,5 @@ test "the device reads a load makes are asked before it: under a hold they ask M
     defer @import("arch/handle.zig").engineHoldEnd();
     try std.testing.expect(!mlx.noGpuBackend());
     try std.testing.expect(mlx.maxRecommendedWorkingSet() > 0);
-    _ = exl3_kernels.gemmNaxOn();
+    _ = trellis_kernels.gemmNaxOn();
 }

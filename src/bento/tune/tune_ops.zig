@@ -8,7 +8,7 @@ const metal = metal_ctx.metal;
 const tune_nax = @import("tune_nax.zig");
 const types = @import("tune_types.zig");
 const Pool = @import("../core/pool.zig").Pool;
-const exl3 = @import("sushi_exl3");
+const exl3 = @import("sushi_trellis");
 const fmt = exl3.format;
 
 pub const Bound = metal_common.Bound;

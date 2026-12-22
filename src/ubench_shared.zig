@@ -9,15 +9,15 @@ const std = @import("std");
 const mlx = @import("mlx.zig");
 const io_util = @import("io_util.zig");
 const report = @import("ubench_report.zig");
-const api = @import("sushi_exl3");
+const api = @import("sushi_trellis");
 const fp8_block = @import("fp8_block.zig");
 const fp8_int8_nax = @import("fp8_int8_nax.zig");
 const affine_int8_nax = @import("affine_int8_nax.zig");
 
 const Arr = mlx.mlx_array;
 const kernels = api.kernels;
-const exl3_ubench = @import("sushi_exl3_ubench");
-const bench = exl3_ubench.bench_util;
+const trellis_ubench = @import("sushi_trellis_ubench");
+const bench = trellis_ubench.bench_util;
 
 pub const benches = [_]report.Bench{ shared_expert_fold, kernel_launch, trunk_prefill, read_bandwidth, gemm_peak, fp8_int8_prefill, int8_producer_fusion };
 
@@ -72,7 +72,7 @@ fn runFold(run: *report.Run) anyerror!void {
     for (shared_expert_fold.axes[0].values) |model| if (listed(models, model)) for (shared_fold_entries) |e| {
         if (std.mem.eql(u8, model, e.name)) try e.run(run, s, layouts);
     };
-    if (listed(run.axis("shared"), "affine") and listed(models, "dsv41") and listed(layouts, "grouped")) try exl3_ubench.ubench.sharedFoldDsv41(run);
+    if (listed(run.axis("shared"), "affine") and listed(models, "dsv41") and listed(layouts, "grouped")) try trellis_ubench.ubench.sharedFoldDsv41(run);
 }
 
 // ── custom-kernel launch: the host's side of `mlx_fast_metal_kernel_apply` and of its eval ──

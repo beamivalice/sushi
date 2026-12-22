@@ -1,6 +1,6 @@
 //! Exports `sushi_metallib_resolve` from link roots so `cooler.o` resolves custom kernels
 //! against `metallib_catalog.resolve` without importing `metallib_catalog.zig`, any arch
-//! `metallib.zig`, or `sushi_exl3`.
+//! `metallib.zig`, or `sushi_trellis`.
 const catalog = @import("metallib_catalog.zig");
 const abi = @import("metallib_resolve_abi.zig");
 

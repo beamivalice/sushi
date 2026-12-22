@@ -3,7 +3,7 @@
 //! Deliberately imports ONLY `core/`, `codecs/types.zig`, and `pipeline/rate_plan.zig` —
 //! never `step5.zig` or `host.step5_*` — so `bento.o` compiles cleanly even when `src/step5/`
 //! is dropped or excluded from `-Darchs`.
-const api = @import("sushi_exl3");
+const api = @import("sushi_trellis");
 const format = api.format;
 const codebook_tables = api.codebook_tables;
 const codecs_types = @import("../codecs/types.zig");

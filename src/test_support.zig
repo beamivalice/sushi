@@ -1,7 +1,7 @@
 const trunk = @import("trunk.zig");
 const std = @import("std");
-const sushi_exl3 = @import("sushi_exl3");
-const expert_exl3 = sushi_exl3.format;
+const sushi_trellis = @import("sushi_trellis");
+const expert_trellis = sushi_trellis.format;
 const mlx = @import("mlx.zig");
 const testing = std.testing;
 const KVCacheSnapshot = trunk.KVCacheSnapshot;
@@ -43,12 +43,12 @@ pub fn openTurn(h: ?@import("arch/handle.zig").Handle, config: *const @import("m
 pub fn restoreEngine(was: bool) void {
     mlx.engine.enabled = was;
     if (!was) {
-        sushi_exl3.dropHostArrays(0);
-        if (!mlx.engine.holding()) sushi_exl3.dropHostArrays(1);
+        sushi_trellis.dropHostArrays(0);
+        if (!mlx.engine.holding()) sushi_trellis.dropHostArrays(1);
     }
 }
 
-pub const Exl3MoeHarness = struct {
+pub const TrellisMoeHarness = struct {
     xfm: Trunk,
     x: mlx.mlx_array,
     mw: MoeMlpWeights,
@@ -57,13 +57,13 @@ pub const Exl3MoeHarness = struct {
     pub const E: usize = 4;
     pub const dim: usize = 128;
 
-    pub fn init(alloc: std.mem.Allocator, s: mlx.mlx_stream, rows: usize, seed: u64) !Exl3MoeHarness {
+    pub fn init(alloc: std.mem.Allocator, s: mlx.mlx_stream, rows: usize, seed: u64) !TrellisMoeHarness {
         return initDtype(alloc, s, rows, seed, .float16);
     }
 
     /// `act_dtype` is the dtype of x and of every dense weight; the EXL3 scale vectors stay f16.
-    pub fn initDtype(alloc: std.mem.Allocator, s: mlx.mlx_stream, rows: usize, seed: u64, act_dtype: mlx.mlx_dtype) !Exl3MoeHarness {
-        const exl3 = expert_exl3;
+    pub fn initDtype(alloc: std.mem.Allocator, s: mlx.mlx_stream, rows: usize, seed: u64, act_dtype: mlx.mlx_dtype) !TrellisMoeHarness {
+        const exl3 = expert_trellis;
         const fixture = exl3.fixtures.k4;
         const header_len = std.mem.readInt(u64, fixture[0..8], .little);
         const header = fixture[8 .. 8 + header_len];
@@ -113,7 +113,7 @@ pub const Exl3MoeHarness = struct {
         const x = mlx.mlx_array_new_data(xh.ptr, &[_]c_int{ 1, @intCast(rows), @intCast(dim) }, 3, .float16);
         const one = mlx.mlx_array_new_float(1.0);
         const none = mlx.mlx_array{ .ctx = null };
-        var h: Exl3MoeHarness = .{
+        var h: TrellisMoeHarness = .{
             .xfm = undefined,
             .x = x,
             .owned = .{ tr, suh, svh, router, sh_gate, sh_up, sh_down, sh_eg, x, one },
@@ -142,7 +142,7 @@ pub const Exl3MoeHarness = struct {
         };
         h.xfm.s = s;
         h.xfm.config = .{
-            .expert_layout = .exl3_k4,
+            .expert_layout = .trellis_k4,
             .num_experts = @intCast(E),
             .num_experts_per_tok = @intCast(E),
             .hidden_size = @intCast(dim),
@@ -175,7 +175,7 @@ pub const Exl3MoeHarness = struct {
         return h;
     }
 
-    pub fn deinit(self: *Exl3MoeHarness) void {
+    pub fn deinit(self: *TrellisMoeHarness) void {
         for (self.owned) |a| _ = mlx.mlx_array_free(a);
     }
 };

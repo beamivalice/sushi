@@ -521,7 +521,7 @@ test "engine dylib: the table is the one mlx-serve reads, under its entry symbol
 }
 
 test "engine dylib: a host is routed only a guest model type that loads on Sushi Cooler" {
-    const stq: model.ModelConfig = .{ .model_type = "qwen4_exp", .expert_layout = .exl3_k4, .expert_quant_codebook = .spec1 };
+    const stq: model.ModelConfig = .{ .model_type = "qwen4_exp", .expert_layout = .trellis_k4, .expert_quant_codebook = .spec1 };
     const ds: model.ModelConfig = .{ .model_type = "deepseek_v41" };
     for ([_]*const model.ModelConfig{ &stq, &ds }) |c| {
         const guest = for (registry.guest_model_types) |m| {

@@ -6195,7 +6195,7 @@ test "settings api: expert_cache_bias hot-swap rescales cached ratios across pre
 
     var cfg: model_mod.ModelConfig = .{
         .model_type = "deepseek_v41",
-        .expert_layout = .exl3_k4,
+        .expert_layout = .trellis_k4,
     };
     cfg.overrides.expert_cache_bias = .{ .preset = .medium };
     var xfm: trunk_mod.Trunk = undefined;
@@ -6297,7 +6297,7 @@ test "settings api: expert_cache_bias hot-swap rescales cached ratios across pre
             entry.prefix_cache = null;
         }
         cfg.model_type = "deepseek_v41";
-        cfg.expert_layout = .exl3_k4;
+        cfg.expert_layout = .trellis_k4;
         cfg.overrides.expert_cache_bias = .{ .preset = .medium };
         xfm.config = cfg;
         eng.cache_bias = 0.70;
@@ -6331,7 +6331,7 @@ test "settings api: expert_cache_bias hot-swap rescales cached ratios across pre
         eng.cache_bias = 0.50;
         eng.cache_bias_label = "medium";
         cfg.model_type = "deepseek_v41";
-        cfg.expert_layout = .exl3_k4;
+        cfg.expert_layout = .trellis_k4;
         cfg.overrides.expert_cache_bias = .{ .preset = .medium };
         xfm.config = cfg;
         try testing.expectEqual(@as(usize, 0), applyModelEditsOnEntry(a, entry, &.{.{ .key = "expert_cache_bias", .value = .{ .string = "off" } }}, &empty_locks).applied);
@@ -6373,7 +6373,7 @@ test "settings api: expert_cache_bias hot-swap rescales cached ratios across pre
     //     `refreshSpec` rollback restores `old_adaptive`, and `pick_tolerance > 0` / `tp.on()` suppress it.
     {
         cfg.model_type = "deepseek_v41";
-        cfg.expert_layout = .exl3_k4;
+        cfg.expert_layout = .trellis_k4;
         cfg.overrides.expert_cache_bias = .{ .preset = .medium };
         xfm.config = cfg;
         eng.cache_bias = 0.70;

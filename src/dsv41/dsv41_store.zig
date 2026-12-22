@@ -12,7 +12,7 @@ const cfg_mod = @import("dsv41_config.zig");
 const sc_mod = @import("dsv41_scope.zig");
 const qat_mod = @import("dsv41_qat.zig");
 const dsv41_offload = @import("dsv41_offload.zig");
-const exl3 = @import("sushi_exl3");
+const exl3 = @import("sushi_trellis");
 const expectError = @import("../test_expect.zig").expectError;
 
 pub const A = sc_mod.A;

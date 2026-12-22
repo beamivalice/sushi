@@ -5,7 +5,7 @@
 //! input is the previous layer's output through the new trunk and the pack's experts (`Capture.stqLayer`). What a
 //! 128 trellis tile cannot hold (the GDN `a` and `b` gates, the hyper-connection mixes) stays as the pack stores it.
 const std = @import("std");
-const api = @import("sushi_exl3");
+const api = @import("sushi_trellis");
 const capture_mod = @import("qwen4_capture.zig");
 const driver = @import("qwen4.zig");
 const encode = @import("../codecs/call.zig").encode;
@@ -555,7 +555,7 @@ test "capture (real Qwen checkpoint, SUSHI_ENCODER_REAL_MODEL=1 and SUSHI_MODELS
             .model_dir = slice_abs,
             .out_dir = base_abs,
             .rate = .{ .n = 24 },
-            .dec = .{ .codebook = .spec1, .window = .w12, .table = @import("sushi_exl3").codebook_tables.indexOf("spec1-w15") },
+            .dec = .{ .codebook = .spec1, .window = .w12, .table = @import("sushi_trellis").codebook_tables.indexOf("spec1-w15") },
             .calib_sha256 = &windows.sha256,
             .calib_tokens = windows.tokens(),
             .version = "sushi-encoder-test",

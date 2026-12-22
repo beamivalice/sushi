@@ -20,7 +20,7 @@
 //! `LayerLoraGpu == null` everywhere folded — zero `loraDown`/`loraUp` dispatches.
 const std = @import("std");
 const host = @import("mlx_host");
-const api = @import("sushi_exl3");
+const api = @import("sushi_trellis");
 const format = api.format;
 const codecs_call = @import("../codecs/call.zig");
 const affine = codecs_call.affine;

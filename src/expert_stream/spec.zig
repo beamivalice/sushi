@@ -3,7 +3,7 @@
 //!
 //! Kept strictly acyclic under `src/expert_stream/`: imports only lower `expert_stream/`
 //! leaves (`cache`, `slabs`) and shared low-level modules (`mlx`, `fill_marks`, `log`,
-//! `expert_quant`, `expert_plan`, `expert_usage`, `sushi_exl3`). Never imports
+//! `expert_quant`, `expert_plan`, `expert_usage`, `sushi_trellis`). Never imports
 //! `expert_stream.zig`, runtime/server callers, or architecture modules.
 const std = @import("std");
 const fill_marks = @import("../fill_marks.zig");
@@ -12,14 +12,14 @@ const mlx = @import("../mlx.zig");
 const log = @import("../log.zig");
 const quant = @import("../expert_quant.zig");
 const plan_mod = @import("../expert_plan.zig");
-const sushi_exl3 = @import("sushi_exl3");
+const sushi_trellis = @import("sushi_trellis");
 const expert_usage = @import("../expert_usage.zig");
 const cache_mod = @import("cache.zig");
 const slabs_mod = @import("slabs.zig");
 
 const GroupCache = cache_mod.GroupCache;
 const LayerState = slabs_mod.LayerState;
-const Ragged = sushi_exl3.Ragged;
+const Ragged = sushi_trellis.Ragged;
 
 pub const SpecRoute = struct {
     /// int32 [experts]: the slot per expert, 0 where the host map says -1.

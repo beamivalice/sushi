@@ -6,7 +6,7 @@
 //! `sushi_media_*` symbols consumed by `host.o` and `engine.o` (`webp.o` links once at root).
 pub const sushi_unit = .media;
 
-// What `sushi_exl3` and `module_root` read from this unit root.
+// What `sushi_trellis` and `module_root` read from this unit root.
 pub const mlx = @import("mlx.zig");
 pub const io_util = @import("io_util.zig");
 pub const log = @import("log.zig");

@@ -2,7 +2,7 @@
 //! for a one-bank layer, `exl3/rate_groups.zig` for a rate-grouped one), for any trunk whose MoE layer gates it.
 const std = @import("std");
 const mlx = @import("mlx.zig");
-const api = @import("sushi_exl3");
+const api = @import("sushi_trellis");
 const trunk_mod = @import("trunk.zig");
 const Arr = mlx.mlx_array;
 
@@ -27,7 +27,7 @@ pub fn folded(s: mlx.mlx_stream, x: Arr, mw: *const trunk_mod.MoeMlpWeights, ind
     const geo = storedGeo(mw, x, own_logit);
     const shared = mw.foldShared(try trunk_mod.swigluSigTable(s, .bfloat16, std.heap.c_allocator), trunk_dec, own_logit, geo != null) orelse return null;
     const gate: ?Arr = if (own_logit) null else router_logit;
-    const result = if (mw.exl3_ragged) |*rb|
+    const result = if (mw.trellis_ragged) |*rb|
         (if (geo) |g| try api.rate_groups.moeGatedSharedFoldedGeo(s, x, rb, inds, scores, dec, shared, gate, g) else try api.rate_groups.moeGatedSharedFolded(s, x, rb, inds, scores, dec, shared, gate))
     else blk: {
         const bank = mw.routedBank();

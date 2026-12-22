@@ -5,7 +5,7 @@ const log = @import("log.zig");
 const rope_facts = @import("rope_facts.zig");
 const expert_quant = @import("expert_quant.zig");
 const pack_revision_mod = @import("pack_stamp.zig");
-const sushi_exl3 = @import("sushi_exl3");
+const sushi_trellis = @import("sushi_trellis");
 const model_settings_mod = @import("model_settings.zig");
 const arch_config = @import("arch/config.zig");
 const arch_meta = @import("arch/meta.zig");
@@ -66,12 +66,12 @@ pub fn parseConfig(io: std.Io, allocator: std.mem.Allocator, model_dir: []const 
                 config.quant_bits = 4;
                 config.quant_group_size = 32;
             }
-            if (layout == .exl3_k4) {
+            if (layout == .trellis_k4) {
                 const parsed = std.json.parseFromSlice(std.json.Value, allocator, content, .{}) catch return error.ExpertLayoutUnsupported;
                 defer parsed.deinit();
                 if (parsed.value != .object) return error.ExpertLayoutUnsupported;
-                const spec = try sushi_exl3.parseExpertQuant(parsed.value.object);
-                try sushi_exl3.admitTopK(config.num_experts_per_tok);
+                const spec = try sushi_trellis.parseExpertQuant(parsed.value.object);
+                try sushi_trellis.admitTopK(config.num_experts_per_tok);
                 config.expert_quant_rate = spec.rate;
                 config.expert_quant_codebook = spec.codebook;
                 config.expert_quant_window = spec.window;
@@ -80,18 +80,18 @@ pub fn parseConfig(io: std.Io, allocator: std.mem.Allocator, model_dir: []const 
                 config.expert_tile_order = spec.tile_order;
                 // An arch reads the orders its facts name; the index must name the order the config does.
                 const facts = arch_config.facts(&config) orelse arch_config.Facts{};
-                if (spec.tile_order == .pair_major and !facts.reads_pair_major) return error.Exl3TileOrderUnsupported;
-                if (try expert_quant.tileOrderOfDir(allocator, io, model_dir) != spec.tile_order) return error.Exl3TileOrderMismatch;
+                if (spec.tile_order == .pair_major and !facts.reads_pair_major) return error.TrellisTileOrderUnsupported;
+                if (try expert_quant.tileOrderOfDir(allocator, io, model_dir) != spec.tile_order) return error.TrellisTileOrderMismatch;
                 if (spec.tile_order == .pack and !facts.reads_pack_order) {
                     if (!@import("builtin").is_test) log.err("[load] {s} stores its routed experts in the pack order, which {s} does not read: run `sushi repack {s}`\n", .{ model_dir, config.model_type, model_dir });
-                    return error.Exl3TileOrderUnsupported;
+                    return error.TrellisTileOrderUnsupported;
                 }
-                config.expert_rate_groups = try sushi_exl3.pack.widestRateGroupsOfDir(allocator, io, model_dir);
+                config.expert_rate_groups = try sushi_trellis.pack.widestRateGroupsOfDir(allocator, io, model_dir);
                 var k_buf: [8]u8 = undefined;
                 log.info("[expert-exl3] engaged K={s} codebook={s} window={s}\n", .{ spec.rate.kText(&k_buf), @tagName(spec.codebook), spec.window.text() });
             }
             arch_config.adoptLayout(&config);
-        } else if (expert_quant.hasGroupedExl3Index(allocator, io, model_dir)) {
+        } else if (expert_quant.hasGroupedTrellisIndex(allocator, io, model_dir)) {
             return error.ExpertLayoutUnsupported;
         }
     }

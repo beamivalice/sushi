@@ -575,7 +575,7 @@ test "ModelRegistry: a refused load is unloaded, any other failure is stored, an
     var reg = try ModelRegistry.init(testing.allocator, std.Io.Threaded.global_single_threaded.io(), null, 3, 0, null);
     defer reg.deinit();
     const stub = try reg.registerStub("m", "/path/to/m", 1024);
-    inline for (refusals ++ [_][]const u8{ "FileNotFound", "LoadFailed", "Exl3ShardStampMismatch" }) |name| {
+    inline for (refusals ++ [_][]const u8{ "FileNotFound", "LoadFailed", "TrellisShardStampMismatch" }) |name| {
         var attempt = reg.beginAttempt(stub);
         reg.mutex.lockUncancelable(reg.io);
         try attempt.claimLocked();
@@ -590,7 +590,7 @@ test "ModelRegistry: a refused load is unloaded, any other failure is stored, an
         try testing.expectEqual(if (refused) LoadState.unloaded else LoadState.error_state, stub.state);
         try testing.expectEqual(refused, stub.error_name == null);
     }
-    try expectError(error.Exl3ShardStampMismatch, reg.ensureLoaded("m"));
+    try expectError(error.TrellisShardStampMismatch, reg.ensureLoaded("m"));
 }
 
 test "ModelRegistry: a settings change that reaches loading forgets the stored failure, so the next request loads again" {

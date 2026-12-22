@@ -6,8 +6,8 @@
 //! per-arch units) stay completely decoupled from heavy codec bodies.
 const std = @import("std");
 const builtin = @import("builtin");
-const format = @import("sushi_exl3").format;
-const codebook_tables = @import("sushi_exl3").codebook_tables;
+const format = @import("sushi_trellis").format;
+const codebook_tables = @import("sushi_trellis").codebook_tables;
 const metal_ctx = @import("../core/metal_ctx.zig");
 const source = @import("../core/source.zig");
 const encode_common = @import("encode_common.zig");
@@ -429,7 +429,7 @@ pub const stq_tensor = struct {
         Pair1WindowNot16,
         Pair1RateUnsupported,
         PinPassUnsupported,
-        Exl3CodebookTableUnknown,
+        TrellisCodebookTableUnknown,
         MlxError,
         SyncFailed,
         OutOfMemory,

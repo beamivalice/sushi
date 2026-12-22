@@ -49,7 +49,7 @@ pub const discovery_types = model_types;
 pub const streamed_mtp_head = struct {
     pub const phrase = "DeepSeek-V4.1-Flash";
     pub fn supported(layout: @import("../expert_quant.zig").Layout) bool {
-        return layout == .mxfp4_w123 or layout == .exl3_k4;
+        return layout == .mxfp4_w123 or layout == .trellis_k4;
     }
 };
 /// The pool parked beside the model between requests: the Cooler engine's free buffers under the decode cap.
@@ -565,7 +565,7 @@ pub const cache_bias_scale: @import("../model_settings.zig").CacheBiasScale = .{
 };
 
 pub fn expertStream(config: *const Config) admission.ExpertStreamTraits {
-    const stq = config.expert_layout == .exl3_k4;
+    const stq = config.expert_layout == .trellis_k4;
     return .{ .drop_expert = true, .prefetch = true, .cache_bias = stq, .cache_bias_auto = stq, .tile_major = stq, .stq_experts = if (config_file.ofPtr(config)) |c| c.expert_dec != null else false };
 }
 

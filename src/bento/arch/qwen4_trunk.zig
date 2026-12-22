@@ -4,7 +4,7 @@
 //! projection (pass C), each pass running through the linears the passes before it rounded.
 const std = @import("std");
 const host = @import("mlx_host");
-const api = @import("sushi_exl3");
+const api = @import("sushi_trellis");
 const format = api.format;
 const codebook_tables = api.codebook_tables;
 const codecs_call = @import("../codecs/call.zig");

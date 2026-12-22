@@ -13,7 +13,7 @@
 //!    `lora_scale`, `core_start`, `core_end`, `coda_layers`, `calib_rows`).
 const std = @import("std");
 const host = @import("mlx_host");
-const api = @import("sushi_exl3");
+const api = @import("sushi_trellis");
 const format = api.format;
 const calib = @import("../core/calib.zig");
 const cooler_ops = @import("../pipeline/cooler_ops.zig");

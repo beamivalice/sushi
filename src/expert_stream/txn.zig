@@ -2,7 +2,7 @@
 //! `FillScratch`, `AliasTransaction`).
 //!
 //! Kept strictly acyclic under `src/expert_stream/`: imports `cache.zig`, `slabs.zig`, and shared
-//! low-level modules (`mlx`, `tensor/core`, `fill_marks`, `expert_io`, `expert_quant`, `sushi_exl3`).
+//! low-level modules (`mlx`, `tensor/core`, `fill_marks`, `expert_io`, `expert_quant`, `sushi_trellis`).
 //! Never imports `expert_stream.zig`, `prefetch.zig`, or architecture modules.
 const std = @import("std");
 const mlx = @import("../mlx.zig");
@@ -10,7 +10,7 @@ const core = @import("../tensor/core.zig");
 const fill_marks = @import("../fill_marks.zig");
 const io_mod = @import("../expert_io.zig");
 const quant = @import("../expert_quant.zig");
-const sushi_exl3 = @import("sushi_exl3");
+const sushi_trellis = @import("sushi_trellis");
 const cache_mod = @import("cache.zig");
 const slabs_mod = @import("slabs.zig");
 const expectError = @import("../test_expect.zig").expectError;
@@ -25,7 +25,7 @@ const ScaleRead = slabs_mod.ScaleRead;
 const GroupedLayer = slabs_mod.GroupedLayer;
 const LayerState = slabs_mod.LayerState;
 const HELD_MAX = slabs_mod.HELD_MAX;
-const Ragged = sushi_exl3.Ragged;
+const Ragged = sushi_trellis.Ragged;
 
 /// Reusable per-route fill staging buffers paired with `cache.RouteScratch`.
 pub const FillScratch = struct {

@@ -3,7 +3,7 @@
 //!
 //! Kept strictly acyclic under `src/expert_stream/`: imports only lower `expert_stream/`
 //! leaves (`slabs`, `txn`) and shared low-level modules (`mlx`, `tensor/core`,
-//! `tensor/pool_class`, `log`, `expert_io`, `expert_quant`, `sushi_exl3`). Never imports
+//! `tensor/pool_class`, `log`, `expert_io`, `expert_quant`, `sushi_trellis`). Never imports
 //! `expert_stream.zig`, runtime/server callers, or architecture modules.
 const std = @import("std");
 const mlx = @import("../mlx.zig");
@@ -12,7 +12,7 @@ const pool_class = @import("../tensor/pool_class.zig");
 const log = @import("../log.zig");
 const io_mod = @import("../expert_io.zig");
 const quant = @import("../expert_quant.zig");
-const sushi_exl3 = @import("sushi_exl3");
+const sushi_trellis = @import("sushi_trellis");
 const slabs_mod = @import("slabs.zig");
 const txn_mod = @import("txn.zig");
 
@@ -21,7 +21,7 @@ const GroupedLayer = slabs_mod.GroupedLayer;
 const LayerState = slabs_mod.LayerState;
 const rate_groups_pool = slabs_mod.rate_groups_pool;
 const AliasTransaction = txn_mod.AliasTransaction;
-const Ragged = sushi_exl3.Ragged;
+const Ragged = sushi_trellis.Ragged;
 
 pub const AliasPlan = struct {
     borrow_from: u16,
@@ -86,7 +86,7 @@ pub fn BorrowFor(comptime Deps: type) type {
                 }
                 if (li >= self.borrow_from) metas += 1;
             }
-            return .{ .slabs = slabs, .meta = @as(u64, self.geometry.kept()) * sushi_exl3.rate_groups.META_WORDS * 4, .metas = metas };
+            return .{ .slabs = slabs, .meta = @as(u64, self.geometry.kept()) * sushi_trellis.rate_groups.META_WORDS * 4, .metas = metas };
         }
 
         /// What a resident pack's first release must first pay for the union workspace; 0 once it exists.

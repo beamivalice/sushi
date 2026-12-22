@@ -308,7 +308,7 @@ test "splithunt3: tpConfigDigest distinguishes EXL3 quant rate/codebook/trunk ra
         .quant_bits = 4,
         .quant_group_size = 64,
         .quant_mode = .affine,
-        .expert_layout = .exl3_k4,
+        .expert_layout = .trellis_k4,
         .expert_quant_rate = .{ .n = 40 }, // 2.5-bit EXL3
         .expert_quant_codebook = .pair1,
         .trunk_quant_rate = .{ .n = 64 }, // 4.0-bit trunk
@@ -371,7 +371,7 @@ test "splithunt3-siblings: tpConfigDigest distinguishes expert_quant_window and 
         .quant_bits = 4,
         .quant_group_size = 64,
         .quant_mode = .affine,
-        .expert_layout = .exl3_k4,
+        .expert_layout = .trellis_k4,
         .expert_quant_window = .w16,
         .quant_overrides_hash = 0x1111,
     };

@@ -18,7 +18,7 @@ const test_support = @import("../test_support.zig");
 const model_registry = @import("../model_registry.zig");
 const prefix_cache = @import("../prefix_cache.zig");
 const sched = @import("../arch/sched.zig");
-const exl3 = @import("sushi_exl3");
+const exl3 = @import("sushi_trellis");
 
 const arch = @import("arch.zig");
 const dsv41_bill = @import("dsv41_bill.zig");

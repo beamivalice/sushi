@@ -20,7 +20,7 @@ const dsv41_plan = @import("dsv41_plan.zig");
 const dsv41_dspark = @import("dsv41_dspark.zig");
 const dsv41_sched = @import("dsv41_sched.zig");
 const sample_plan = @import("dsv41_sample_plan.zig");
-const exl3 = @import("sushi_exl3");
+const exl3 = @import("sushi_trellis");
 const expectError = @import("../test_expect.zig").expectError;
 
 const Packed = struct {

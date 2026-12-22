@@ -1,7 +1,7 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const pool_mod = @import("../core/pool.zig");
-const format = @import("sushi_exl3").format;
+const format = @import("sushi_trellis").format;
 const encode = @import("encode.zig");
 const st = @import("../core/safetensors.zig");
 const types = @import("types.zig");
@@ -1364,7 +1364,7 @@ test "quantize: the whole tensor quantizes cleanly with SPEC1 and places its glo
     defer t.allocator.free(h);
     const sign_in = try fx.get(f32, "sign_in_r256", .{});
     const sign_out = try fx.get(f32, "sign_out", .{});
-    const dec = format.Decode{ .codebook = .spec1, .window = .w12, .table = @import("sushi_exl3").codebook_tables.indexOf("spec1-w15") };
+    const dec = format.Decode{ .codebook = .spec1, .window = .w12, .table = @import("sushi_trellis").codebook_tables.indexOf("spec1-w15") };
     const rate = format.Rate{ .n = 32 };
     var q = try quantizeTensor(t.allocator, w, h, fx_in, fx_out, sign_in, sign_out, rate, dec, .auto);
     defer q.deinit(t.allocator);
@@ -1403,7 +1403,7 @@ test "quantize: sign vectors are a pure function of seed and tensor name" {
 
 test "quantize: in, out, rate, window and slice length are refused before any buffer is walked" {
     const t = std.testing;
-    const spec1_tid = @import("sushi_exl3").codebook_tables.indexOf("spec1-w15");
+    const spec1_tid = @import("sushi_trellis").codebook_tables.indexOf("spec1-w15");
     const dec = format.Decode{ .codebook = .spec1, .window = .w12, .table = spec1_tid };
     const w = try t.allocator.alloc(f32, 128 * 128);
     defer t.allocator.free(w);
@@ -2265,7 +2265,7 @@ test "quantize: dead-diagonal damping and LDLQ are scale-invariant across c = 1e
     defer t.allocator.free(inner);
     for (inner) |*v| v.* = r.floatNorm(f32) * 0.8;
 
-    const dec = format.Decode{ .codebook = .spec1, .window = .w12, .table = @import("sushi_exl3").codebook_tables.indexOf("spec1-w15") };
+    const dec = format.Decode{ .codebook = .spec1, .window = .w12, .table = @import("sushi_trellis").codebook_tables.indexOf("spec1-w15") };
     const rate = format.Rate{ .n = 32 };
 
     // Factor H_base and all 3 scaled Hessians, then run full-width `ldlq` (which internally parallelizes
@@ -2425,7 +2425,7 @@ test "quantize: low-level ldlFactorDamped and ldlq reject empty, unaligned, and 
     try expectError(error.GeometryUnsupported, ldlFactorDamped(t.allocator, &h17, 17, 1.0));
     try expectError(error.ShapeMismatch, ldlFactorDamped(t.allocator, h17[0..10], 16, 1.0));
 
-    const dec = format.Decode{ .codebook = .spec1, .window = .w12, .table = @import("sushi_exl3").codebook_tables.indexOf("spec1-w15") };
+    const dec = format.Decode{ .codebook = .spec1, .window = .w12, .table = @import("sushi_trellis").codebook_tables.indexOf("spec1-w15") };
     var enc = try encode.Encoder.init(t.allocator, .{ .n = 32 }, dec);
     defer enc.deinit();
 

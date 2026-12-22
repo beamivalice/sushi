@@ -1,8 +1,8 @@
 #!/bin/bash
 # sushi-test: tier=host
 # test_test_bins.sh — the MLX tests run in one binary per domain of build.zig's `test_domains` (`test-cooler`,
-# `test-qwen`, ...), and a test file no domain holds fails the configure; the exl3 tests run in one binary per area,
-# `test-exl3-experts`, `-trunk` and `-format`, each holding the tests of the files build.zig lists for it, and
+# `test-qwen`, ...), and a test file no domain holds fails the configure; the trellis tests run in one binary per area,
+# `test-trellis-experts`, `-trunk` and `-format`, each holding the tests of the files build.zig lists for it, and
 # `test-encoder` builds only when the filter selects one of its tests. One test per binary, read back from -Dtest-log.
 #
 # Usage: ./tests/test_test_bins.sh
@@ -26,12 +26,12 @@ steps() { awk -F'\t' '$3 != "DONE" && $5 !~ /\.test_[0-9]+$/ {print $2 " " $3 " 
 
 while [ -e "$QUIET" ]; do sleep 5; done
 taskpolicy -a "$ZIG" build test -Doptimize=ReleaseFast "-Dtest-filter=$EXPERTS" "-Dtest-filter=$TRUNK" \
-  "-Dtest-filter=$FORMAT" "-Dtest-log=$TMP/exl3.tsv" >"$TMP/out" 2>&1 || fail "the three exl3 filters run green"
-want="test-exl3-experts-groups PASS expert_exl3.test.$EXPERTS
-test-exl3-format PASS layout.test.$FORMAT
-test-exl3-trunk PASS trunk_gemm.test.$TRUNK"
-[ "$(steps "$TMP/exl3.tsv")" = "$want" ] || fail "each exl3 test runs in its area's binary; got: $(steps "$TMP/exl3.tsv")"
-grep -q $'\ttest-encoder\t' "$TMP/exl3.tsv" && fail "a filter that selects no encoder test builds no test-encoder"
+  "-Dtest-filter=$FORMAT" "-Dtest-log=$TMP/trellis.tsv" >"$TMP/out" 2>&1 || fail "the three trellis filters run green"
+want="test-trellis-experts-groups PASS expert_trellis.test.$EXPERTS
+test-trellis-format PASS layout.test.$FORMAT
+test-trellis-trunk PASS trunk_gemm.test.$TRUNK"
+[ "$(steps "$TMP/trellis.tsv")" = "$want" ] || fail "each trellis test runs in its area's binary; got: $(steps "$TMP/trellis.tsv")"
+grep -q $'\ttest-encoder\t' "$TMP/trellis.tsv" && fail "a filter that selects no encoder test builds no test-encoder"
 
 while [ -e "$QUIET" ]; do sleep 5; done
 taskpolicy -a "$ZIG" build test -Doptimize=ReleaseFast "-Dtest-filter=$ENCODER" "-Dtest-log=$TMP/enc.tsv" \

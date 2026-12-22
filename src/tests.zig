@@ -29,7 +29,7 @@ test {
     _ = @import("cooler_side.zig");
     _ = @import("cooler_warm.zig");
     _ = @import("engram.zig");
-    _ = @import("exl3_flat_layout_test.zig");
+    _ = @import("trellis_flat_layout_test.zig");
     _ = @import("expert_io.zig");
     _ = @import("uncached_read.zig");
     _ = @import("expert_store.zig");

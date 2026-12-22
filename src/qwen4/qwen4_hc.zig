@@ -15,7 +15,7 @@ const trunk = @import("../trunk.zig");
 const io_util_mod = @import("../io_util.zig");
 const Trunk = trunk.Trunk;
 const std = @import("std");
-const sushi_exl3 = @import("sushi_exl3");
+const sushi_trellis = @import("sushi_trellis");
 const chains = @import("../tensor/chains.zig");
 const fixed_ring = @import("../tensor/plan/fixed_ring.zig");
 const mlx = @import("../mlx.zig");
@@ -1935,7 +1935,7 @@ pub var hc_fused_cfg_builds: usize = 0;
 pub const HC_ROW_GROUP: c_int = 8;
 
 /// One a side: an array belongs to the side that made it (1 the engine's, 0 MLX's).
-var hc_fused_eps: @import("sushi_exl3").side_cache.SideCache(f32, 1) = .{};
+var hc_fused_eps: @import("sushi_trellis").side_cache.SideCache(f32, 1) = .{};
 
 pub fn prepareSharedCache(s: mlx.mlx_stream, eps: f32) !void {
     const side: u1 = 1;
@@ -3529,7 +3529,7 @@ test "qwen4 hc: Cooler joined read scales to 32 total rows (8x4) bit-identically
         // Verify off-NAX (`forceMatrix(false)`) also engages pure-SIMD `hcReadJoined` bit-identically
         // against per-slot SIMD `hcReadFused`, while NAX matches SIMD (`stream` bit-exact, `mixed`/`inj` tight BF16 parity).
         {
-            const simd = sushi_exl3.device.forceMatrix(false);
+            const simd = sushi_trellis.device.forceMatrix(false);
             defer simd.end();
             const joined_simd = (try hcReadJoined(a, s, &inputs, w, width, 1e-6, &pending)) orelse return error.JoinedRead32SimdDeclined;
             defer {
@@ -5648,7 +5648,7 @@ test "qwen4 hc: sushi_hc_read_u8_nax Cooler multi-tile (rows=1,16,17) 0-ULP widt
     hc_d8_core.sealed = false;
     for ([_]c_int{ 0, 1 }) |inj| {
         try warmHcU8NaxCoolerPso(H, R, inj, .bfloat16);
-        const simd_warm = sushi_exl3.device.forceMatrix(false);
+        const simd_warm = sushi_trellis.device.forceMatrix(false);
         defer simd_warm.end();
         var x_sub = mlx.mlx_array_new();
         defer _ = mlx.mlx_array_free(x_sub);
@@ -5754,7 +5754,7 @@ test "qwen4 hc: sushi_hc_read_u8_nax Cooler multi-tile (rows=1,16,17) 0-ULP widt
             try testing.expect((try attn256MaxDiff(o17.mixed, o17_forced.mixed, s)) <= 0.02);
             if (use_inj) try testing.expect((try attn256MaxDiff(o17.inj, o17_forced.inj, s)) <= 0.01);
         }
-        const simd = sushi_exl3.device.forceMatrix(false);
+        const simd = sushi_trellis.device.forceMatrix(false);
         defer simd.end();
         const o17_simd = (try hcReadFused(s, x_all, 1, N, nw, down[0], down[1], down[2], up[0], up[1], up[2], iw_arg, eps, HC, H, 8, gs, null)) orelse return error.HcFusedDeclined;
         defer {
@@ -5817,7 +5817,7 @@ test "qwen4 hc: sealed Cooler NAX reads at 33, 48 and 64 rows match single rows 
                 defer _ = mlx.mlx_array_free(sub);
                 try mlx.check(mlx.mlx_slice(&sub, x, &.{ 0, start, 0 }, 3, &.{ 1, start + rows, k }, 3, &.{ 1, 1, 1 }, 3, s));
                 if (rows == 33 and inj == 0) {
-                    const simd = sushi_exl3.device.forceMatrix(false);
+                    const simd = sushi_trellis.device.forceMatrix(false);
                     defer simd.end();
                     try testing.expectEqual(@as(c_int, 32), hcFusedMaxRows(s));
                     try testing.expect((try hcReadFused(s, sub, 1, rows, nw, down[0], down[1], down[2], up[0], up[1], up[2], inject, 1e-6, 4, h, 8, 64, null)) == null);

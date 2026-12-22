@@ -6,7 +6,7 @@
 //! logit/head/drafter descriptors as a small typed struct.
 const std = @import("std");
 const mlx = @import("../../mlx.zig");
-const exl3 = @import("sushi_exl3");
+const exl3 = @import("sushi_trellis");
 const sample_arena = @import("sample_arena.zig");
 const sampler = @import("../../sampler.zig");
 

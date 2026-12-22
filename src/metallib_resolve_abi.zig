@@ -1,5 +1,5 @@
 //! Link-root ABI for `metallib_catalog.resolve` so `cooler.o` (`src/tensor/kernel.zig`)
-//! never imports `src/metallib_catalog.zig`, `src/arch/metallib_registry.zig`, or `sushi_exl3`.
+//! never imports `src/metallib_catalog.zig`, `src/arch/metallib_registry.zig`, or `sushi_trellis`.
 //!
 //! Link roots (`main.zig`, `host_unit.zig`, `tool_root.zig`, `bento_main.zig`, `engine_dylib.zig`,
 //! `ubench_main.zig`, and engine/GPU `tests*.zig`) emit the C-ABI provider symbol via

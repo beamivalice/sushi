@@ -1681,85 +1681,85 @@ printf '%s\n' 'const qk = @import("qwen4_attn_kernels.zig");' 'pub fn ok() void 
 printf '%s\n' 'const qf = @import("qwen4_forward.zig");' 'pub fn ok() void { _ = qf; }' > "$TMP/t/src/qwen4/qwen4_sched.zig"
 expect_green "valid acyclic ssm_cache, 4-tier QSA DAG, plan_exec, and qwen4 forward leaf DAG"
 
-# rule exl3-layer-import
+# rule trellis-layer-import
 tree
-mkdir -p "$TMP/t/src/exl3"
-printf '%s\n' 'const exl3 = @import("expert_exl3.zig");' 'pub fn f() void { _ = exl3; }' > "$TMP/t/src/exl3/kernels_source_f16.zig"
-expect_red "exl3 Tier-0 source_f16 import of expert_exl3.zig" 'src/exl3/kernels_source_f16.zig:1:14 \[exl3-layer-import\] -: forbidden @import("expert_exl3.zig")'
+mkdir -p "$TMP/t/src/trellis"
+printf '%s\n' 'const trellis = @import("expert_trellis.zig");' 'pub fn f() void { _ = trellis; }' > "$TMP/t/src/trellis/kernels_source_f16.zig"
+expect_red "trellis Tier-0 source_f16 import of expert_trellis.zig" 'src/trellis/kernels_source_f16.zig:1:17 \[trellis-layer-import\] -: forbidden @import("expert_trellis.zig")'
 
 tree
-mkdir -p "$TMP/t/src/exl3"
-printf '%s\n' 'const mlx = @import("mlx_host");' 'pub fn f() void { _ = mlx; }' > "$TMP/t/src/exl3/kernels_source_i8.zig"
-expect_red "exl3 Tier-1 source_i8 import of mlx_host" 'src/exl3/kernels_source_i8.zig:1:13 \[exl3-layer-import\] -: forbidden @import("mlx_host")'
+mkdir -p "$TMP/t/src/trellis"
+printf '%s\n' 'const mlx = @import("mlx_host");' 'pub fn f() void { _ = mlx; }' > "$TMP/t/src/trellis/kernels_source_i8.zig"
+expect_red "trellis Tier-1 source_i8 import of mlx_host" 'src/trellis/kernels_source_i8.zig:1:13 \[trellis-layer-import\] -: forbidden @import("mlx_host")'
 
 tree
-mkdir -p "$TMP/t/src/exl3"
-printf '%s\n' 'const i8s = @import("kernels_source_i8.zig");' 'pub fn f() void { _ = i8s; }' > "$TMP/t/src/exl3/kernels_source_fused.zig"
-expect_red "exl3 Tier-1 source_fused lateral import of source_i8" 'src/exl3/kernels_source_fused.zig:1:13 \[exl3-layer-import\] -: forbidden @import("kernels_source_i8.zig")'
+mkdir -p "$TMP/t/src/trellis"
+printf '%s\n' 'const i8s = @import("kernels_source_i8.zig");' 'pub fn f() void { _ = i8s; }' > "$TMP/t/src/trellis/kernels_source_fused.zig"
+expect_red "trellis Tier-1 source_fused lateral import of source_i8" 'src/trellis/kernels_source_fused.zig:1:13 \[trellis-layer-import\] -: forbidden @import("kernels_source_i8.zig")'
 
 tree
-mkdir -p "$TMP/t/src/exl3"
-printf '%s\n' 'const rg = @import("rate_groups.zig");' 'pub fn f() void { _ = rg; }' > "$TMP/t/src/exl3/rate_groups_kernels.zig"
-expect_red "exl3 rate_groups_kernels upward import of rate_groups.zig" 'src/exl3/rate_groups_kernels.zig:1:12 \[exl3-layer-import\] -: forbidden @import("rate_groups.zig")'
+mkdir -p "$TMP/t/src/trellis"
+printf '%s\n' 'const rg = @import("rate_groups.zig");' 'pub fn f() void { _ = rg; }' > "$TMP/t/src/trellis/rate_groups_kernels.zig"
+expect_red "trellis rate_groups_kernels upward import of rate_groups.zig" 'src/trellis/rate_groups_kernels.zig:1:12 \[trellis-layer-import\] -: forbidden @import("rate_groups.zig")'
 
 tree
-mkdir -p "$TMP/t/src/exl3"
-printf '%s\n' 'const exl3 = @import("expert_exl3.zig");' 'pub fn f() void { _ = exl3; }' > "$TMP/t/src/exl3/policy.zig"
-expect_red "exl3 policy leaf import of expert_exl3.zig" 'src/exl3/policy.zig:1:14 \[exl3-layer-import\] -: forbidden @import("expert_exl3.zig")'
+mkdir -p "$TMP/t/src/trellis"
+printf '%s\n' 'const trellis = @import("expert_trellis.zig");' 'pub fn f() void { _ = trellis; }' > "$TMP/t/src/trellis/policy.zig"
+expect_red "trellis policy leaf import of expert_trellis.zig" 'src/trellis/policy.zig:1:17 \[trellis-layer-import\] -: forbidden @import("expert_trellis.zig")'
 
 tree
-mkdir -p "$TMP/t/src/exl3"
-printf '%s\n' 'const pr = @import("project_rows.zig");' 'pub fn f() void { _ = pr; }' > "$TMP/t/src/exl3/expert_exl3_kernels.zig"
-expect_red "exl3 expert_exl3_kernels cycle import of project_rows.zig" 'src/exl3/expert_exl3_kernels.zig:1:12 \[exl3-layer-import\] -: forbidden @import("project_rows.zig")'
+mkdir -p "$TMP/t/src/trellis"
+printf '%s\n' 'const pr = @import("project_rows.zig");' 'pub fn f() void { _ = pr; }' > "$TMP/t/src/trellis/expert_trellis_kernels.zig"
+expect_red "trellis expert_trellis_kernels cycle import of project_rows.zig" 'src/trellis/expert_trellis_kernels.zig:1:12 \[trellis-layer-import\] -: forbidden @import("project_rows.zig")'
 
 tree
-mkdir -p "$TMP/t/src/exl3"
-printf '%s\n' 'const prd = @import("project_rows_dispatch.zig");' 'pub fn f() void { _ = prd; }' > "$TMP/t/src/exl3/expert_exl3_kernels.zig"
-expect_red "exl3 expert_exl3_kernels cycle import of project_rows_dispatch.zig" 'src/exl3/expert_exl3_kernels.zig:1:13 \[exl3-layer-import\] -: forbidden @import("project_rows_dispatch.zig")'
+mkdir -p "$TMP/t/src/trellis"
+printf '%s\n' 'const prd = @import("project_rows_dispatch.zig");' 'pub fn f() void { _ = prd; }' > "$TMP/t/src/trellis/expert_trellis_kernels.zig"
+expect_red "trellis expert_trellis_kernels cycle import of project_rows_dispatch.zig" 'src/trellis/expert_trellis_kernels.zig:1:13 \[trellis-layer-import\] -: forbidden @import("project_rows_dispatch.zig")'
 
 tree
-mkdir -p "$TMP/t/src/exl3"
-printf '%s\n' 'const mlx = @import("mlx_host");' 'pub fn f() void { _ = mlx; }' > "$TMP/t/src/exl3/project_rows_source.zig"
-expect_red "exl3 project_rows_source leaf import of mlx_host" 'src/exl3/project_rows_source.zig:1:13 \[exl3-layer-import\] -: forbidden @import("mlx_host")'
+mkdir -p "$TMP/t/src/trellis"
+printf '%s\n' 'const mlx = @import("mlx_host");' 'pub fn f() void { _ = mlx; }' > "$TMP/t/src/trellis/project_rows_source.zig"
+expect_red "trellis project_rows_source leaf import of mlx_host" 'src/trellis/project_rows_source.zig:1:13 \[trellis-layer-import\] -: forbidden @import("mlx_host")'
 
 tree
-mkdir -p "$TMP/t/src/exl3"
-printf '%s\n' 'const prt = @import("project_rows_test.zig");' 'pub fn f() void { _ = prt; }' > "$TMP/t/src/exl3/rate_groups.zig"
-expect_red "exl3 rate_groups import of project_rows_test.zig" 'src/exl3/rate_groups.zig:1:13 \[exl3-layer-import\] -: forbidden @import("project_rows_test.zig")'
+mkdir -p "$TMP/t/src/trellis"
+printf '%s\n' 'const prt = @import("project_rows_test.zig");' 'pub fn f() void { _ = prt; }' > "$TMP/t/src/trellis/rate_groups.zig"
+expect_red "trellis rate_groups import of project_rows_test.zig" 'src/trellis/rate_groups.zig:1:13 \[trellis-layer-import\] -: forbidden @import("project_rows_test.zig")'
 
 tree
-mkdir -p "$TMP/t/src/exl3"
-printf '%s\n' 'const m = @import("../qwen4/qwen4_model.zig");' 'pub fn f() void { _ = m; }' > "$TMP/t/src/exl3/rate_groups.zig"
-expect_red "exl3 rate_groups import of arch folder" 'src/exl3/rate_groups.zig:1:11 \[exl3-layer-import\] -: forbidden @import("../qwen4/qwen4_model.zig")'
+mkdir -p "$TMP/t/src/trellis"
+printf '%s\n' 'const m = @import("../qwen4/qwen4_model.zig");' 'pub fn f() void { _ = m; }' > "$TMP/t/src/trellis/rate_groups.zig"
+expect_red "trellis rate_groups import of arch folder" 'src/trellis/rate_groups.zig:1:11 \[trellis-layer-import\] -: forbidden @import("../qwen4/qwen4_model.zig")'
 
 tree
 mkdir -p "$TMP/t/src/tensor"
 printf '%s\n' 'const rg = @import("metallib_exl3_rg.zig");' 'pub fn f() void { _ = rg; }' > "$TMP/t/src/tensor/metallib_exl3_dense.zig"
-expect_red "metallib_exl3_dense lateral import of metallib_exl3_rg.zig" 'src/tensor/metallib_exl3_dense.zig:1:12 \[exl3-layer-import\] -: forbidden @import("metallib_exl3_rg.zig")'
+expect_red "metallib_exl3_dense lateral import of metallib_exl3_rg.zig" 'src/tensor/metallib_exl3_dense.zig:1:12 \[trellis-layer-import\] -: forbidden @import("metallib_exl3_rg.zig")'
 
 tree
 mkdir -p "$TMP/t/src/tensor"
 printf '%s\n' 'const top = @import("metallib_exl3.zig");' 'pub fn f() void { _ = top; }' > "$TMP/t/src/tensor/metallib_exl3_common.zig"
-expect_red "metallib_exl3_common upward import of metallib_exl3.zig" 'src/tensor/metallib_exl3_common.zig:1:13 \[exl3-layer-import\] -: forbidden @import("metallib_exl3.zig")'
+expect_red "metallib_exl3_common upward import of metallib_exl3.zig" 'src/tensor/metallib_exl3_common.zig:1:13 \[trellis-layer-import\] -: forbidden @import("metallib_exl3.zig")'
 
 tree
 mkdir -p "$TMP/t/src/tensor"
 printf '%s\n' 'const arch = @import("../dsv41/metallib.zig");' 'pub fn f() void { _ = arch; }' > "$TMP/t/src/tensor/metallib_exl3.zig"
-expect_red "metallib_exl3 import of arch metallib" 'src/tensor/metallib_exl3.zig:1:14 \[exl3-layer-import\] -: forbidden @import("../dsv41/metallib.zig")'
+expect_red "metallib_exl3 import of arch metallib" 'src/tensor/metallib_exl3.zig:1:14 \[trellis-layer-import\] -: forbidden @import("../dsv41/metallib.zig")'
 
 tree
-mkdir -p "$TMP/t/src/exl3" "$TMP/t/src/tensor"
-printf '%s\n' 'const std = @import("std");' 'pub fn ok() usize { return @sizeOf(std.mem.Allocator); }' > "$TMP/t/src/exl3/kernels_source_f16.zig"
-printf '%s\n' 'const f16 = @import("kernels_source_f16.zig");' 'pub fn ok() void { _ = f16; }' > "$TMP/t/src/exl3/kernels_source_i8.zig"
-printf '%s\n' 'const f16 = @import("kernels_source_f16.zig");' 'pub fn ok() void { _ = f16; }' > "$TMP/t/src/exl3/kernels_source_fused.zig"
-printf '%s\n' 'const f16 = @import("kernels_source_f16.zig");' 'const i8s = @import("kernels_source_i8.zig");' 'const fsd = @import("kernels_source_fused.zig");' 'pub fn ok() void { _ = f16; _ = i8s; _ = fsd; }' > "$TMP/t/src/exl3/rate_groups_kernels.zig"
-printf '%s\n' 'const dev = @import("sushi_device");' 'pub fn ok() void { _ = dev; }' > "$TMP/t/src/exl3/policy.zig"
-printf '%s\n' 'const f16 = @import("kernels_source_f16.zig");' 'const pol = @import("policy.zig");' 'pub fn ok() void { _ = f16; _ = pol; }' > "$TMP/t/src/exl3/expert_exl3_kernels.zig"
-printf '%s\n' 'const rgk = @import("rate_groups_kernels.zig");' 'const k = @import("expert_exl3_kernels.zig");' 'pub fn ok() void { _ = rgk; _ = k; }' > "$TMP/t/src/exl3/rate_groups.zig"
-printf '%s\n' 'const c = @import("metallib_custom.zig");' 'const e = @import("sushi_exl3");' 'pub fn ok() void { _ = c; _ = e; }' > "$TMP/t/src/tensor/metallib_exl3_common.zig"
+mkdir -p "$TMP/t/src/trellis" "$TMP/t/src/tensor"
+printf '%s\n' 'const std = @import("std");' 'pub fn ok() usize { return @sizeOf(std.mem.Allocator); }' > "$TMP/t/src/trellis/kernels_source_f16.zig"
+printf '%s\n' 'const f16 = @import("kernels_source_f16.zig");' 'pub fn ok() void { _ = f16; }' > "$TMP/t/src/trellis/kernels_source_i8.zig"
+printf '%s\n' 'const f16 = @import("kernels_source_f16.zig");' 'pub fn ok() void { _ = f16; }' > "$TMP/t/src/trellis/kernels_source_fused.zig"
+printf '%s\n' 'const f16 = @import("kernels_source_f16.zig");' 'const i8s = @import("kernels_source_i8.zig");' 'const fsd = @import("kernels_source_fused.zig");' 'pub fn ok() void { _ = f16; _ = i8s; _ = fsd; }' > "$TMP/t/src/trellis/rate_groups_kernels.zig"
+printf '%s\n' 'const dev = @import("sushi_device");' 'pub fn ok() void { _ = dev; }' > "$TMP/t/src/trellis/policy.zig"
+printf '%s\n' 'const f16 = @import("kernels_source_f16.zig");' 'const pol = @import("policy.zig");' 'pub fn ok() void { _ = f16; _ = pol; }' > "$TMP/t/src/trellis/expert_trellis_kernels.zig"
+printf '%s\n' 'const rgk = @import("rate_groups_kernels.zig");' 'const k = @import("expert_trellis_kernels.zig");' 'pub fn ok() void { _ = rgk; _ = k; }' > "$TMP/t/src/trellis/rate_groups.zig"
+printf '%s\n' 'const c = @import("metallib_custom.zig");' 'const e = @import("sushi_trellis");' 'pub fn ok() void { _ = c; _ = e; }' > "$TMP/t/src/tensor/metallib_exl3_common.zig"
 printf '%s\n' 'const cm = @import("metallib_exl3_common.zig");' 'pub fn ok() void { _ = cm; }' > "$TMP/t/src/tensor/metallib_exl3_dense.zig"
 printf '%s\n' 'const cm = @import("metallib_exl3_common.zig");' 'const d = @import("metallib_exl3_dense.zig");' 'pub fn ok() void { _ = cm; _ = d; }' > "$TMP/t/src/tensor/metallib_exl3.zig"
-expect_green "valid acyclic EXL3 source/policy/dispatch/rate_groups and metallib_exl3 DAG imports"
+expect_green "valid acyclic Trellis source/policy/dispatch/rate_groups and metallib_exl3 DAG imports"
 
 # rule bills-leaf-import
 tree
@@ -2157,7 +2157,7 @@ expect_green "allowed downward DAG imports in cache-cycle-layer stay green"
 
 # full-AST import evasion probes across all layering rules (fn body, comptime, grouped, escaped, concat, non-literal)
 tree
-mkdir -p "$TMP/t/src/scheduler" "$TMP/t/src/tensor" "$TMP/t/src/expert_stream" "$TMP/t/src/qwen4" "$TMP/t/src/exl3" "$TMP/t/src/model_load" "$TMP/t/src/dsv41" "$TMP/t/src/text"
+mkdir -p "$TMP/t/src/scheduler" "$TMP/t/src/tensor" "$TMP/t/src/expert_stream" "$TMP/t/src/qwen4" "$TMP/t/src/trellis" "$TMP/t/src/model_load" "$TMP/t/src/dsv41" "$TMP/t/src/text"
 printf '%s\n' \
   'pub fn f() void {' \
   '    const a = @import(("../server.zig"));' \
@@ -2179,7 +2179,7 @@ printf '%s\n' \
 printf '%s\n' \
   'comptime { _ = @import(("qwen4_forward.zig")); }' > "$TMP/t/src/qwen4/qwen4_common.zig"
 printf '%s\n' \
-  'pub fn f() void { _ = @import("expert_" ++ "exl3.zig"); }' > "$TMP/t/src/exl3/policy.zig"
+  'pub fn f() void { _ = @import("expert_" ++ "trellis.zig"); }' > "$TMP/t/src/trellis/policy.zig"
 mkdir -p "$TMP/t/src/billing"
 printf '%s\n' \
   'pub fn f() void { const p = "root.zig"; _ = @import(p); }' > "$TMP/t/src/billing/policy.zig"
@@ -2205,7 +2205,7 @@ expect_red "generate-layer-import comptime concat @import" 'src/text/decode_cons
 expect_red "tensor-leaf-import grouped escaped @import in fn body" 'src/tensor/storage.zig:1:23 \[tensor-leaf-import\] f: forbidden leaf @import("core.zig")'
 expect_red "expert-stream-leaf-import concat @import in fn body" 'src/expert_stream/store.zig:1:23 \[expert-stream-leaf-import\] f: forbidden leaf @import("../server.zig")'
 expect_red "qwen4-forward-leaf-import comptime grouped @import" 'src/qwen4/qwen4_common.zig:1:16 \[qwen4-forward-leaf-import\] -: forbidden leaf @import("qwen4_forward.zig")'
-expect_red "exl3-layer-import concat @import in fn body" 'src/exl3/policy.zig:1:23 \[exl3-layer-import\] f: forbidden @import("expert_exl3.zig")'
+expect_red "trellis-layer-import concat @import in fn body" 'src/trellis/policy.zig:1:23 \[trellis-layer-import\] f: forbidden @import("expert_trellis.zig")'
 expect_red "bills-leaf-import non-literal @import in fn body" 'src/billing/policy.zig:1:45 \[bills-leaf-import\] f: forbidden non-literal @import(...)'
 expect_red "model-load-leaf-import comptime escaped @import" 'src/model_load/weights.zig:1:16 \[model-load-leaf-import\] -: forbidden leaf @import("../model_load.zig")'
 expect_red "server-ingress-layer grouped concat @import in fn body" 'src/http_conn.zig:1:23 \[server-ingress-layer\] f: layer violation @import("server.zig")'
@@ -2708,17 +2708,17 @@ expect_green "arch-test-scope allows own folders, dynamic arch folder, encoder, 
 taskpolicy -a "$ZIG" test scripts/lint/bench_no_tests.zig >"$TMP/out" 2>&1 || fail "scripts/lint/bench_no_tests.zig unit tests pass"
 
 tree
-mkdir -p "$TMP/t/src/qwen4" "$TMP/t/src/hy4flash" "$TMP/t/src/exl3_ubench"
+mkdir -p "$TMP/t/src/qwen4" "$TMP/t/src/hy4flash" "$TMP/t/src/trellis_ubench"
 printf '%s\n' 'test "named bench test" {}' 'test {}' 'test ident_bench_test {}' > "$TMP/t/src/ubench_shared.zig"
 printf '\ttest "tabbed bench test" {}\n' > "$TMP/t/src/qwen4/ubench_qwen4.zig"
 printf '%s\n' 'const S = struct { test "nested bench test" {} };' > "$TMP/t/src/hy4flash/ubench.zig"
-printf '%s\n' 'test "util bench test" {}' > "$TMP/t/src/exl3_ubench/bench_util.zig"
+printf '%s\n' 'test "util bench test" {}' > "$TMP/t/src/trellis_ubench/bench_util.zig"
 expect_red "bench-no-tests catches named test in ubench_shared.zig" 'src/ubench_shared.zig:1:1 \[bench-no-tests\] named_bench_test:'
 expect_red "bench-no-tests catches unnamed test {} in ubench_shared.zig" 'src/ubench_shared.zig:2:1 \[bench-no-tests\] (unnamed):'
 expect_red "bench-no-tests catches identifier test in ubench_shared.zig" 'src/ubench_shared.zig:3:1 \[bench-no-tests\] ident_bench_test:'
 expect_red "bench-no-tests catches tabbed test in arch ubench" 'src/qwen4/ubench_qwen4.zig:1:2 \[bench-no-tests\] tabbed_bench_test:'
 expect_red "bench-no-tests catches nested struct test in hy4flash ubench" 'src/hy4flash/ubench.zig:1:20 \[bench-no-tests\] nested_bench_test:'
-expect_red "bench-no-tests catches test inside exl3_ubench/" 'src/exl3_ubench/bench_util.zig:1:1 \[bench-no-tests\] util_bench_test:'
+expect_red "bench-no-tests catches test inside trellis_ubench/" 'src/trellis_ubench/bench_util.zig:1:1 \[bench-no-tests\] util_bench_test:'
 
 tree
 mkdir -p "$TMP/t/src/custom"

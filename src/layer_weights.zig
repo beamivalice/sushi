@@ -3,10 +3,10 @@ const trunk_helpers_test = @import("trunk_helpers_test.zig");
 const std = @import("std");
 const test_note = @import("test_note.zig");
 const imatrix_capture = @import("imatrix.zig");
-const sushi_exl3 = @import("sushi_exl3");
+const sushi_trellis = @import("sushi_trellis");
 const trunk_stq = @import("trunk_stq.zig");
 const linear_mod = @import("linear.zig");
-const expert_exl3 = sushi_exl3.format;
+const expert_trellis = sushi_trellis.format;
 const mlx = @import("mlx.zig");
 const mlx_util = @import("mlx_util.zig");
 const transposeBf16Weight = mlx_util.transposeBf16Weight;
@@ -22,7 +22,7 @@ const testing = std.testing;
 const Trunk = trunk.Trunk;
 const seFillBf16 = trunk_helpers_test.seFillBf16;
 
-pub const expert_exl3_kernels = sushi_exl3.kernels;
+pub const expert_trellis_kernels = sushi_trellis.kernels;
 
 pub const Linear = linear_mod.Linear;
 
@@ -176,10 +176,10 @@ pub const DenseMlpWeights = struct {
 
 pub const MoeMlpWeights = struct {
     /// A rate-grouped EXL3 layer's banks; its handles are the transformer's to free.
-    exl3_ragged: ?sushi_exl3.Ragged = null,
+    trellis_ragged: ?sushi_trellis.Ragged = null,
     /// Per-layer EXL3/STQ decoder (allows an MTP head to carry a different codebook/window than the trunk);
     /// null falls back to `config.expertDecode()`.
-    exl3_decode: ?expert_exl3.Decode = null,
+    trellis_decode: ?expert_trellis.Decode = null,
     switch_gate_w: mlx.mlx_array,
     switch_gate_s: mlx.mlx_array,
     switch_gate_b: mlx.mlx_array,
@@ -204,9 +204,9 @@ pub const MoeMlpWeights = struct {
     shared_gate_up_stack: ?trunk_stq.Shared = null,
     /// The folded shared expert's launch geometry per row count (index rows - 1). L-qwen4 fills it once at load, so the
     /// launches take it instead of reading the arrays again on every token; null until then.
-    shared_geo: [@intCast(sushi_exl3.policy.GATED_FOLD_MAX_ROWS)]?sushi_exl3.riders_gated.Geometry = @splat(null),
+    shared_geo: [@intCast(sushi_trellis.policy.GATED_FOLD_MAX_ROWS)]?sushi_trellis.riders_gated.Geometry = @splat(null),
     /// A one-bank EXL3 layer's routed launch shape, read at load for the shared-expert fold.
-    routed_shape: ?sushi_exl3.fold_gated.BankShape = null,
+    routed_shape: ?sushi_trellis.fold_gated.BankShape = null,
     /// The routed gate, up and down banks' (bits, group size, mode), solved at load from the arrays above. Null for a
     /// bank built by hand or a streamed slab's copy, which solve per call.
     switch_qp: ?[3]QuantParams = null,
@@ -218,7 +218,7 @@ pub const MoeMlpWeights = struct {
     shared_expert_gate: Linear = .absent,
 
     /// The routed gate, up and down banks as one EXL3 bank.
-    pub fn routedBank(self: *const MoeMlpWeights) sushi_exl3.Bank {
+    pub fn routedBank(self: *const MoeMlpWeights) sushi_trellis.Bank {
         return .{
             .gate = .{ .trellis = self.switch_gate_w, .suh = self.switch_gate_s, .svh = self.switch_gate_b },
             .up = .{ .trellis = self.switch_up_w, .suh = self.switch_up_s, .svh = self.switch_up_b },
@@ -229,9 +229,9 @@ pub const MoeMlpWeights = struct {
     /// The shared expert as the fold's riders read it. `own_logit`: the fold computes the gate logit from an affine gate
     /// bank rather than being handed it. `down_known_stq` skips the dtype read of a down weight already bound as trellis.
     /// Null where there is no fold to run: no gate, or a trellis stack with no trunk decode.
-    pub fn foldShared(self: *const MoeMlpWeights, sigmoid: mlx.mlx_array, trunk_dec: ?expert_exl3.Decode, own_logit: bool, down_known_stq: bool) ?sushi_exl3.riders_gated.Shared {
+    pub fn foldShared(self: *const MoeMlpWeights, sigmoid: mlx.mlx_array, trunk_dec: ?expert_trellis.Decode, own_logit: bool, down_known_stq: bool) ?sushi_trellis.riders_gated.Shared {
         if (self.shared_expert_gate == .absent) return null;
-        const trellis: ?sushi_exl3.shared_trellis.Banks = if (self.shared_gate_up_stack) |stack| blk: {
+        const trellis: ?sushi_trellis.shared_trellis.Banks = if (self.shared_gate_up_stack) |stack| blk: {
             if (stack.count != 2 or !(down_known_stq or trunk_stq.isStq(self.shared_down_w))) break :blk null;
             break :blk .{
                 .gate_up = stack.p,
@@ -322,7 +322,7 @@ fn solveQuantParams(config: *const ModelConfig, w: mlx.mlx_array, sc: mlx.mlx_ar
 /// Solves the routed banks' parameters once: gate and up read the `hidden`-wide rows, down the expert intermediate.
 /// Skips EXL3 trellis banks and streamed (null-handle) layers, neither of which use affine/mxfp quant params.
 pub fn bindSwitchParams(mw: *MoeMlpWeights, config: *const ModelConfig) error{InvalidQuantParams}!void {
-    if (config.expert_layout == .exl3_k4 or mw.switch_gate_w.ctx == null or trunk_stq.isStq(mw.switch_gate_w)) return;
+    if (config.expert_layout == .trellis_k4 or mw.switch_gate_w.ctx == null or trunk_stq.isStq(mw.switch_gate_w)) return;
     const hidden: ?u32 = if (config.hidden_size > 0) config.hidden_size else null;
     const inter: ?u32 = if (config.moe_intermediate_size > 0) config.moe_intermediate_size else null;
     mw.switch_qp = .{
@@ -332,7 +332,7 @@ pub fn bindSwitchParams(mw: *MoeMlpWeights, config: *const ModelConfig) error{In
     };
 }
 
-fn foldAffine(w: mlx.mlx_array, s: ?mlx.mlx_array, b: ?mlx.mlx_array) sushi_exl3.riders_gated.Affine {
+fn foldAffine(w: mlx.mlx_array, s: ?mlx.mlx_array, b: ?mlx.mlx_array) sushi_trellis.riders_gated.Affine {
     return .{ .weight = w, .scales = s orelse .{ .ctx = null }, .biases = b orelse .{ .ctx = null } };
 }
 
@@ -340,18 +340,18 @@ fn foldAffine(w: mlx.mlx_array, s: ?mlx.mlx_array, b: ?mlx.mlx_array) sushi_exl3
 /// A dense gate's logit is handed to the fold, an affine gate's computed by it, and the geometry follows that.
 pub fn bindSharedGeometry(mw: *MoeMlpWeights, config: *const ModelConfig, s: mlx.mlx_stream) !void {
     if (mw.shared_expert_gate == .absent) return;
-    if (config.expert_layout != .exl3_k4) return;
+    if (config.expert_layout != .trellis_k4) return;
     if (!mlx.streamIsGpu(s)) return;
     const sigmoid = try trunk.swigluSigTable(s, .bfloat16, std.heap.c_allocator);
     const sh = mw.foldShared(sigmoid, config.trunk_quant, mw.shared_expert_gate.scales().ctx != null, false) orelse return;
-    for (&mw.shared_geo, 1..) |*slot, rows| slot.* = sushi_exl3.riders_gated.geometry(sh, @intCast(config.hidden_size), @intCast(rows));
+    for (&mw.shared_geo, 1..) |*slot, rows| slot.* = sushi_trellis.riders_gated.geometry(sh, @intCast(config.hidden_size), @intCast(rows));
     mw.routed_shape = routedShapeOf(mw, config);
 }
 
 /// A one-bank EXL3 layer's routed launch shape; null for a ragged layer and for a streamed one, whose bank is empty.
-pub fn routedShapeOf(mw: *const MoeMlpWeights, config: *const ModelConfig) ?sushi_exl3.fold_gated.BankShape {
-    if (mw.exl3_ragged != null or mw.switch_gate_w.ctx == null) return null;
-    return sushi_exl3.fold_gated.bankShape(mw.routedBank(), @intCast(config.hidden_size));
+pub fn routedShapeOf(mw: *const MoeMlpWeights, config: *const ModelConfig) ?sushi_trellis.fold_gated.BankShape {
+    if (mw.trellis_ragged != null or mw.switch_gate_w.ctx == null) return null;
+    return sushi_trellis.fold_gated.bankShape(mw.routedBank(), @intCast(config.hidden_size));
 }
 
 // ── Quantization params cache ──
@@ -664,10 +664,10 @@ pub fn appendHybridMlpWeights(vec: mlx.mlx_vector_array, hw: *const HybridMlpWei
     // so they don't pollute the eval batch. Mirrors `appendLinearAttnWeights`.
     switch (hw.*) {
         .moe => |*mw| {
-            if (mw.exl3_ragged) |*rb| {
+            if (mw.trellis_ragged) |*rb| {
                 for (rb.storage()) |arr| _ = mlx.mlx_vector_array_append_value(vec, arr);
                 for (rb.views[0..rb.count]) |bank| {
-                    for ([_]sushi_exl3.Proj{ bank.gate, bank.up, bank.down }) |proj| {
+                    for ([_]sushi_trellis.Proj{ bank.gate, bank.up, bank.down }) |proj| {
                         for ([_]mlx.mlx_array{ proj.trellis, proj.suh, proj.svh }) |arr| _ = mlx.mlx_vector_array_append_value(vec, arr);
                     }
                 }
@@ -856,9 +856,9 @@ pub fn getWeightFmt(weights: *const Weights, buf: *[256]u8, comptime fmt: []cons
 }
 
 /// The 4-expert 128x128 pack the synthetic switch_mlp binds answer to.
-fn exl3SwitchBankConfig(rate: expert_exl3.Rate) ModelConfig {
+fn trellisSwitchBankConfig(rate: expert_trellis.Rate) ModelConfig {
     return .{
-        .expert_layout = .exl3_k4,
+        .expert_layout = .trellis_k4,
         .expert_quant_rate = rate,
         .num_experts = 4,
         .hidden_size = 128,
@@ -868,7 +868,7 @@ fn exl3SwitchBankConfig(rate: expert_exl3.Rate) ModelConfig {
 
 /// Bind an EXL3 switch_mlp bank whose three trellises carry `trellis`, against
 /// a config that names `rate`.
-fn bindExl3SwitchBank(st: mlx.mlx_stream, trellis: []const c_int, rate: expert_exl3.Rate) !SwitchMlpBank {
+fn bindTrellisSwitchBank(st: mlx.mlx_stream, trellis: []const c_int, rate: expert_trellis.Rate) !SwitchMlpBank {
     var w = Weights.init(std.testing.allocator);
     defer w.deinit();
     const scales = [_]c_int{ 4, 128 };
@@ -886,7 +886,7 @@ fn bindExl3SwitchBank(st: mlx.mlx_stream, trellis: []const c_int, rate: expert_e
         }
     }
     var buf: [256]u8 = undefined;
-    const config = exl3SwitchBankConfig(rate);
+    const config = trellisSwitchBankConfig(rate);
     return loadSwitchMlpBank(&w, &buf, "language_model.mtp", 0, true, &config, mlx.gpuStream());
 }
 
@@ -1027,7 +1027,7 @@ pub fn layerProj(
 }
 
 pub const SwitchMlpBank = struct {
-    ragged: ?sushi_exl3.Ragged = null,
+    ragged: ?sushi_trellis.Ragged = null,
     gate_w: mlx.mlx_array,
     gate_s: mlx.mlx_array,
     gate_b: mlx.mlx_array,
@@ -1041,7 +1041,7 @@ pub const SwitchMlpBank = struct {
 
 /// Single O(T) layer-bucketed index of `{prefix}.layers.{L}.mlp.switch_mlp.{suffix}` tensors in `weights.map`.
 /// Eliminates repeated O(L * T) full map scans across MoE layers in `loadSwitchMlpBankIndexed`.
-pub const Exl3LayerIndex = struct {
+pub const TrellisLayerIndex = struct {
     pub const EntryRef = struct {
         key: []const u8,
         suffix: []const u8,
@@ -1050,8 +1050,8 @@ pub const Exl3LayerIndex = struct {
     allocator: std.mem.Allocator,
     buckets: std.AutoHashMapUnmanaged(u32, std.ArrayList(EntryRef)) = .empty,
 
-    pub fn build(allocator: std.mem.Allocator, weights: *const Weights, prefix: []const u8) !Exl3LayerIndex {
-        var self: Exl3LayerIndex = .{ .allocator = allocator };
+    pub fn build(allocator: std.mem.Allocator, weights: *const Weights, prefix: []const u8) !TrellisLayerIndex {
+        var self: TrellisLayerIndex = .{ .allocator = allocator };
         errdefer self.deinit();
         const layers_mid = ".layers.";
         const switch_mid = ".mlp.switch_mlp.";
@@ -1077,31 +1077,31 @@ pub const Exl3LayerIndex = struct {
         return self;
     }
 
-    pub fn deinit(self: *Exl3LayerIndex) void {
+    pub fn deinit(self: *TrellisLayerIndex) void {
         var it = self.buckets.valueIterator();
         while (it.next()) |list| list.deinit(self.allocator);
         self.buckets.deinit(self.allocator);
     }
 
-    pub fn layerEntries(self: *const Exl3LayerIndex, layer: u32) []const EntryRef {
+    pub fn layerEntries(self: *const TrellisLayerIndex, layer: u32) []const EntryRef {
         const list = self.buckets.get(layer) orelse return &.{};
         return list.items;
     }
 };
 
-fn addExl3SwitchEntry(
-    plan: *sushi_exl3.GroupLayout,
-    groups: *[sushi_exl3.group_layout.max_groups]sushi_exl3.Bank,
-    matched_ptrs: *[sushi_exl3.group_layout.max_groups][3][3]?*mlx.mlx_array,
+fn addTrellisSwitchEntry(
+    plan: *sushi_trellis.GroupLayout,
+    groups: *[sushi_trellis.group_layout.max_groups]sushi_trellis.Bank,
+    matched_ptrs: *[sushi_trellis.group_layout.max_groups][3][3]?*mlx.mlx_array,
     suffix: []const u8,
     value_ptr: *mlx.mlx_array,
 ) !void {
     const arr = value_ptr.*;
     const shape = mlx.getShape(arr);
-    if (shape.len > 4) return error.Exl3TrellisGeometry;
+    if (shape.len > 4) return error.TrellisGeometry;
     var dims: [4]u64 = undefined;
     for (shape, 0..) |d, i| {
-        if (d <= 0) return error.Exl3TrellisGeometry;
+        if (d <= 0) return error.TrellisGeometry;
         dims[i] = @intCast(d);
     }
     const name = plan.add(suffix, dims[0..shape.len], switch (mlx.mlx_array_dtype(arr)) {
@@ -1109,7 +1109,7 @@ fn addExl3SwitchEntry(
         .float16 => .f16,
         else => .other,
     }) catch |err| {
-        if (err == error.Exl3GroupGeometry) return error.Exl3TrellisGeometry;
+        if (err == error.TrellisGroupGeometry) return error.TrellisGeometry;
         return err;
     };
     const bank = &groups[name.group];
@@ -1134,19 +1134,19 @@ pub fn loadSwitchMlpBank(weights: *const Weights, buf: *[256]u8, prefix: []const
     return loadSwitchMlpBankIndexed(weights, buf, prefix, layer, exl3, config, s, null);
 }
 
-/// Like `loadSwitchMlpBank`, using a prebuilt `Exl3LayerIndex` (when non-null) to avoid scanning
+/// Like `loadSwitchMlpBank`, using a prebuilt `TrellisLayerIndex` (when non-null) to avoid scanning
 /// all of `weights.map` per layer, and updating grouped views directly from captured value pointers.
-pub fn loadSwitchMlpBankIndexed(weights: *const Weights, buf: *[256]u8, prefix: []const u8, layer: u32, exl3: bool, config: *const ModelConfig, s: mlx.mlx_stream, exl3_index: ?*const Exl3LayerIndex) !SwitchMlpBank {
+pub fn loadSwitchMlpBankIndexed(weights: *const Weights, buf: *[256]u8, prefix: []const u8, layer: u32, exl3: bool, config: *const ModelConfig, s: mlx.mlx_stream, trellis_index: ?*const TrellisLayerIndex) !SwitchMlpBank {
     if (exl3) {
         // The experts' own width (`expertGeometry`).
-        var plan = sushi_exl3.GroupLayout.init(config.expertGeometry().hidden, config.moe_intermediate_size, config.expert_quant_rate);
+        var plan = sushi_trellis.GroupLayout.init(config.expertGeometry().hidden, config.moe_intermediate_size, config.expert_quant_rate);
         plan.rates = config.expert_quant_rates;
-        var groups: [sushi_exl3.group_layout.max_groups]sushi_exl3.Bank = undefined;
-        var matched_ptrs: [sushi_exl3.group_layout.max_groups][3][3]?*mlx.mlx_array = @splat(@splat(@splat(null)));
-        if (exl3_index) |idx| {
+        var groups: [sushi_trellis.group_layout.max_groups]sushi_trellis.Bank = undefined;
+        var matched_ptrs: [sushi_trellis.group_layout.max_groups][3][3]?*mlx.mlx_array = @splat(@splat(@splat(null)));
+        if (trellis_index) |idx| {
             for (idx.layerEntries(layer)) |ref| {
                 const val_ptr = weights.map.getPtr(ref.key) orelse continue;
-                try addExl3SwitchEntry(&plan, &groups, &matched_ptrs, ref.suffix, val_ptr);
+                try addTrellisSwitchEntry(&plan, &groups, &matched_ptrs, ref.suffix, val_ptr);
             }
         } else {
             var start_buf: [256]u8 = undefined;
@@ -1154,19 +1154,19 @@ pub fn loadSwitchMlpBankIndexed(weights: *const Weights, buf: *[256]u8, prefix: 
             var it = weights.map.iterator();
             while (it.next()) |entry| {
                 if (!std.mem.startsWith(u8, entry.key_ptr.*, start)) continue;
-                try addExl3SwitchEntry(&plan, &groups, &matched_ptrs, entry.key_ptr.*[start.len..], entry.value_ptr);
+                try addTrellisSwitchEntry(&plan, &groups, &matched_ptrs, entry.key_ptr.*[start.len..], entry.value_ptr);
             }
         }
         const router = getLayerWeightOpt(weights, buf, prefix, layer, "mlp.gate.weight");
         var experts = config.num_experts;
         if (router) |r| {
             const sh = mlx.getShape(r);
-            if (sh.len != 2 or sh[0] <= 0) return error.Exl3RouterWidthMismatch;
+            if (sh.len != 2 or sh[0] <= 0) return error.TrellisRouterWidthMismatch;
             experts = @intCast(sh[0]);
         }
         try plan.finish(experts, config.num_experts_per_tok, config.expert_streaming, config.num_experts);
-        if (config.moe_n_group > 1 and (plan.grouped.? or experts != config.num_experts)) return error.Exl3RouterGroupsUnsupported;
-        var ragged: ?sushi_exl3.Ragged = null;
+        if (config.moe_n_group > 1 and (plan.grouped.? or experts != config.num_experts)) return error.TrellisRouterGroupsUnsupported;
+        var ragged: ?sushi_trellis.Ragged = null;
         if (plan.grouped.?) {
             // A Cooler load's storage is owned regions, never an op's result in the engine's pool.
             const cooler = mlx.engine.isStream(s);
@@ -1188,7 +1188,7 @@ pub fn loadSwitchMlpBankIndexed(weights: *const Weights, buf: *[256]u8, prefix: 
                     .run = Drop.group,
                 })
             else
-                try sushi_exl3.Ragged.init(s, groups[0..plan.count]);
+                try sushi_trellis.Ragged.init(s, groups[0..plan.count]);
             errdefer ragged.?.deinit();
             if (cooler and layer % 4 == 3) {
                 @import("metal.zig").commitResident();
@@ -1364,7 +1364,7 @@ test "exl3 MTP switch_mlp binds restacked trellis/suh/svh under the head prefix"
         try put(&w, vk, .float16, &svh, s);
     }
     var buf: [256]u8 = undefined;
-    const config = exl3SwitchBankConfig(.{ .n = 64 });
+    const config = trellisSwitchBankConfig(.{ .n = 64 });
     const bank = try loadSwitchMlpBank(&w, &buf, "language_model.mtp", 0, true, &config, mlx.gpuStream());
     try t.expectEqual(@as(usize, 4), mlx.getShape(bank.gate_w).len);
     try t.expectEqual(@as(c_int, 4), mlx.getShape(bank.gate_w)[0]);
@@ -1397,31 +1397,31 @@ test "exl3 MTP switch_mlp refuses a missing restacked tensor by MissingWeight" {
         try put(&w, vk, .float16, &svh, s);
     }
     var buf: [256]u8 = undefined;
-    const config = exl3SwitchBankConfig(.{ .n = 64 });
+    const config = trellisSwitchBankConfig(.{ .n = 64 });
     try expectError(error.MissingWeight, loadSwitchMlpBank(&w, &buf, "language_model.mtp", 0, true, &config, mlx.gpuStream()));
 }
 
 test "exl3 a trellis the kernels cannot decode refuses at load" {
     const s = mlx.gpuStream();
-    _ = try bindExl3SwitchBank(s, &[_]c_int{ 4, 8, 8, 48 }, .{ .n = 48 });
-    _ = try bindExl3SwitchBank(s, &[_]c_int{ 4, 8, 8, 40 }, .{ .n = 40 });
-    _ = try bindExl3SwitchBank(s, &[_]c_int{ 4, 8, 8, 44 }, .{ .n = 44 });
-    try expectError(error.Exl3TrellisGeometry, bindExl3SwitchBank(s, &[_]c_int{ 4, 8, 8, 130 }, .{ .n = 130 }));
-    try expectError(error.Exl3TrellisGeometry, bindExl3SwitchBank(s, &[_]c_int{ 4, 8, 8, 14 }, .{ .n = 14 }));
-    try expectError(error.Exl3TrellisGeometry, bindExl3SwitchBank(s, &[_]c_int{ 4, 8, 8, 41 }, .{ .n = 41 }));
-    try expectError(error.Exl3TrellisGeometry, bindExl3SwitchBank(s, &[_]c_int{ 4, 8, 64 }, .{ .n = 64 }));
+    _ = try bindTrellisSwitchBank(s, &[_]c_int{ 4, 8, 8, 48 }, .{ .n = 48 });
+    _ = try bindTrellisSwitchBank(s, &[_]c_int{ 4, 8, 8, 40 }, .{ .n = 40 });
+    _ = try bindTrellisSwitchBank(s, &[_]c_int{ 4, 8, 8, 44 }, .{ .n = 44 });
+    try expectError(error.TrellisGeometry, bindTrellisSwitchBank(s, &[_]c_int{ 4, 8, 8, 130 }, .{ .n = 130 }));
+    try expectError(error.TrellisGeometry, bindTrellisSwitchBank(s, &[_]c_int{ 4, 8, 8, 14 }, .{ .n = 14 }));
+    try expectError(error.TrellisGeometry, bindTrellisSwitchBank(s, &[_]c_int{ 4, 8, 8, 41 }, .{ .n = 41 }));
+    try expectError(error.TrellisGeometry, bindTrellisSwitchBank(s, &[_]c_int{ 4, 8, 64 }, .{ .n = 64 }));
 }
 
 test "exl3 a trellis the config's rate or expert geometry does not name refuses at load" {
     const s = mlx.gpuStream();
     // The streaming bill prices n from the config, so a shard WIDER than the
     // config names must never load; a narrower one is over-billed, not wrong.
-    try expectError(error.Exl3TrellisGeometry, bindExl3SwitchBank(s, &[_]c_int{ 4, 8, 8, 48 }, .{ .n = 40 }));
-    _ = try bindExl3SwitchBank(s, &[_]c_int{ 4, 8, 8, 40 }, .{ .n = 48 });
-    try expectError(error.Exl3TrellisGeometry, bindExl3SwitchBank(s, &[_]c_int{ 8, 8, 8, 64 }, .{ .n = 64 }));
-    try expectError(error.Exl3TrellisGeometry, bindExl3SwitchBank(s, &[_]c_int{ 4, 4, 8, 64 }, .{ .n = 64 }));
-    try expectError(error.Exl3TrellisGeometry, bindExl3SwitchBank(s, &[_]c_int{ 4, 8, 16, 64 }, .{ .n = 64 }));
-    _ = try bindExl3SwitchBank(s, &[_]c_int{ 4, 8, 8, 64 }, .{ .n = 64 });
+    try expectError(error.TrellisGeometry, bindTrellisSwitchBank(s, &[_]c_int{ 4, 8, 8, 48 }, .{ .n = 40 }));
+    _ = try bindTrellisSwitchBank(s, &[_]c_int{ 4, 8, 8, 40 }, .{ .n = 48 });
+    try expectError(error.TrellisGeometry, bindTrellisSwitchBank(s, &[_]c_int{ 8, 8, 8, 64 }, .{ .n = 64 }));
+    try expectError(error.TrellisGeometry, bindTrellisSwitchBank(s, &[_]c_int{ 4, 4, 8, 64 }, .{ .n = 64 }));
+    try expectError(error.TrellisGeometry, bindTrellisSwitchBank(s, &[_]c_int{ 4, 8, 16, 64 }, .{ .n = 64 }));
+    _ = try bindTrellisSwitchBank(s, &[_]c_int{ 4, 8, 8, 64 }, .{ .n = 64 });
 }
 
 test "affineParamsFromGeometry: exact per-weight solve for off-config sidecar quants" {
@@ -1958,7 +1958,7 @@ test "exl3 shared add releases routed output study3" {
     xfm.imatrix = null;
     xfm.allocator = testing.allocator;
     xfm.s = s;
-    xfm.config.expert_layout = .exl3_k4;
+    xfm.config.expert_layout = .trellis_k4;
     xfm.config.hidden_act = .silu;
     xfm.config.quant_bits = 4;
     xfm.config.quant_group_size = 64;
@@ -2031,7 +2031,7 @@ test "sushi coder uniform qwen4 and mimo banks preserve stored handles" {
                 try w.map.put(key, arr);
             }
         }
-        const cfg = exl3SwitchBankConfig(.{ .n = 48 });
+        const cfg = trellisSwitchBankConfig(.{ .n = 48 });
         const bank = try loadSwitchMlpBank(&w, &buf, prefix, 0, true, &cfg, mlx.gpuStream());
         const key = try std.fmt.bufPrint(&buf, "{s}.layers.0.mlp.switch_mlp.gate_proj.trellis", .{prefix});
         try t.expectEqual(w.get(key).?.ctx, bank.gate_w.ctx);
@@ -2061,7 +2061,7 @@ test "sushi coder GPU grouped binders cover qwen mimo and MTP" {
                 }
             }
         }
-        var cfg = exl3SwitchBankConfig(.{ .n = 64 });
+        var cfg = trellisSwitchBankConfig(.{ .n = 64 });
         cfg.num_experts = 512;
         cfg.num_experts_per_tok = 2;
         var bank = try loadSwitchMlpBank(&w, &buf, prefix, 0, true, &cfg, mlx.gpuStream());
@@ -2073,7 +2073,7 @@ test "sushi coder GPU grouped binders cover qwen mimo and MTP" {
         const key = try std.fmt.bufPrint(&buf, "{s}.layers.0.mlp.switch_mlp.down_proj.g1.trellis", .{prefix});
         try t.expectEqualSlices(c_int, &.{ 2, 8, 8, 32 }, mlx.getShape(w.get(key).?));
         cfg.num_experts_per_tok = 4;
-        try expectError(error.Exl3TopKExceedsExperts, loadSwitchMlpBank(&w, &buf, prefix, 0, true, &cfg, mlx.gpuStream()));
+        try expectError(error.TrellisTopKExceedsExperts, loadSwitchMlpBank(&w, &buf, prefix, 0, true, &cfg, mlx.gpuStream()));
     }
 }
 
@@ -2101,7 +2101,7 @@ test "sushi coder GPU a loaded grouped layer keeps its stored bytes resident onc
             }
         }
     }
-    var cfg = exl3SwitchBankConfig(.{ .n = 64 });
+    var cfg = trellisSwitchBankConfig(.{ .n = 64 });
     cfg.hidden_size = 256;
     cfg.moe_intermediate_size = 256;
     cfg.num_experts = 128;
@@ -2110,14 +2110,14 @@ test "sushi coder GPU a loaded grouped layer keeps its stored bytes resident onc
     defer bank.ragged.?.deinit();
     const vec = mlx.mlx_vector_array_new();
     defer _ = mlx.mlx_vector_array_free(vec);
-    var hw: HybridMlpWeights = .{ .moe = std.mem.zeroInit(MoeMlpWeights, .{ .exl3_ragged = bank.ragged }) };
+    var hw: HybridMlpWeights = .{ .moe = std.mem.zeroInit(MoeMlpWeights, .{ .trellis_ragged = bank.ragged }) };
     appendHybridMlpWeights(vec, &hw);
     try mlx.check(mlx.mlx_eval(vec));
     try mlx.check(mlx.mlx_synchronize(s));
     var after: usize = 0;
     try mlx.check(mlx.mlx_get_active_memory(&after));
     // The stored bytes once (9 page-aligned owned regions), plus the per-expert meta table rounded to Cooler's pool class; the loaded originals are gone.
-    try t.expectEqual(stored + @import("tensor/pool_class.zig").poolBytes(128 * sushi_exl3.rate_groups.META_WORDS * 4), after - before);
+    try t.expectEqual(stored + @import("tensor/pool_class.zig").poolBytes(128 * sushi_trellis.rate_groups.META_WORDS * 4), after - before);
 }
 
 fn liveArrays(comptime n: usize, s: mlx.mlx_stream) ![n]mlx.mlx_array {
@@ -2677,13 +2677,13 @@ test "loadHcWeights drops consumed scaled sources from Weights while preserving 
     try testing.expectApproxEqAbs(@as(f32, 0.25), mlx.mlx_array_data_float32(qb_f32).?[0], 1e-3);
 }
 
-test "L7 differential parity: Exl3LayerIndex + loadSwitchMlpBankIndexed matches unindexed loadSwitchMlpBank" {
+test "L7 differential parity: TrellisLayerIndex + loadSwitchMlpBankIndexed matches unindexed loadSwitchMlpBank" {
     const t = std.testing;
     const alloc = t.allocator;
     const s = mlx.engine.stream();
     defer _ = mlx.mlx_stream_free(s);
 
-    var cfg = exl3SwitchBankConfig(.{ .n = 64 });
+    var cfg = trellisSwitchBankConfig(.{ .n = 64 });
     cfg.num_experts = 3;
     cfg.num_experts_per_tok = 1;
 
@@ -2740,17 +2740,17 @@ test "L7 differential parity: Exl3LayerIndex + loadSwitchMlpBankIndexed matches 
     defer w_idx.deinit();
     try populate(&w_idx, s);
 
-    var exl3_idx = try Exl3LayerIndex.build(alloc, &w_idx, "model");
-    defer exl3_idx.deinit();
-    try t.expectEqual(@as(usize, 9), exl3_idx.layerEntries(0).len);
-    try t.expectEqual(@as(usize, 18), exl3_idx.layerEntries(3).len);
-    try t.expectEqual(@as(usize, 0), exl3_idx.layerEntries(1).len);
+    var trellis_idx = try TrellisLayerIndex.build(alloc, &w_idx, "model");
+    defer trellis_idx.deinit();
+    try t.expectEqual(@as(usize, 9), trellis_idx.layerEntries(0).len);
+    try t.expectEqual(@as(usize, 18), trellis_idx.layerEntries(3).len);
+    try t.expectEqual(@as(usize, 0), trellis_idx.layerEntries(1).len);
 
     var buf: [256]u8 = undefined;
     // Layer 0 (ungrouped)
     var ref0 = try loadSwitchMlpBank(&w_ref, &buf, "model", 0, true, &cfg, s);
     defer if (ref0.ragged) |*rb| rb.deinit();
-    var got0 = try loadSwitchMlpBankIndexed(&w_idx, &buf, "model", 0, true, &cfg, s, &exl3_idx);
+    var got0 = try loadSwitchMlpBankIndexed(&w_idx, &buf, "model", 0, true, &cfg, s, &trellis_idx);
     defer if (got0.ragged) |*rb| rb.deinit();
     try t.expect(ref0.ragged == null and got0.ragged == null);
     try t.expectEqualSlices(c_int, mlx.getShape(ref0.gate_w), mlx.getShape(got0.gate_w));
@@ -2759,7 +2759,7 @@ test "L7 differential parity: Exl3LayerIndex + loadSwitchMlpBankIndexed matches 
     // Layer 3 (grouped ragged + in-place view replacement in weights.map)
     var ref3 = try loadSwitchMlpBank(&w_ref, &buf, "model", 3, true, &cfg, s);
     defer if (ref3.ragged) |*rb| rb.deinit();
-    var got3 = try loadSwitchMlpBankIndexed(&w_idx, &buf, "model", 3, true, &cfg, s, &exl3_idx);
+    var got3 = try loadSwitchMlpBankIndexed(&w_idx, &buf, "model", 3, true, &cfg, s, &trellis_idx);
     defer if (got3.ragged) |*rb| rb.deinit();
     try t.expect(ref3.ragged != null and got3.ragged != null);
     try t.expectEqual(ref3.ragged.?.count, got3.ragged.?.count);
@@ -2779,7 +2779,7 @@ test "L7 differential parity: Exl3LayerIndex + loadSwitchMlpBankIndexed matches 
     // Missing layer returns identical error.
     try t.expectEqual(
         loadSwitchMlpBank(&w_ref, &buf, "model", 1, true, &cfg, s),
-        loadSwitchMlpBankIndexed(&w_idx, &buf, "model", 1, true, &cfg, s, &exl3_idx),
+        loadSwitchMlpBankIndexed(&w_idx, &buf, "model", 1, true, &cfg, s, &trellis_idx),
     );
 }
 
@@ -2815,7 +2815,7 @@ test "Cooler indexed switch bank drops each copied group and pins the fourth lay
     pin.setHooksForTest(Pins.lock, Pins.unlock);
     defer pin.setHooksForTest(null, null);
     const baseline = model_weights.ownedRegionCount();
-    var cfg = exl3SwitchBankConfig(.{ .n = 64 });
+    var cfg = trellisSwitchBankConfig(.{ .n = 64 });
     cfg.num_experts_per_tok = 1;
     var buf: [256]u8 = undefined;
     for ([_]bool{ true, false }) |fail_second| {
@@ -2836,7 +2836,7 @@ test "Cooler indexed switch bank drops each copied group and pins the fourth lay
                 }
             }
         }
-        var index = try Exl3LayerIndex.build(testing.allocator, &weights, "model");
+        var index = try TrellisLayerIndex.build(testing.allocator, &weights, "model");
         defer index.deinit();
         try testing.expectEqual(baseline + 18, model_weights.ownedRegionCount());
         if (fail_second) {

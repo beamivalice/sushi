@@ -4,7 +4,7 @@
 
 const std = @import("std");
 const builtin = @import("builtin");
-const sushi_exl3 = @import("sushi_exl3");
+const sushi_trellis = @import("sushi_trellis");
 const mlx = @import("../mlx.zig");
 const trunk_mod = @import("../trunk.zig");
 const trunk_ops = @import("../trunk_ops.zig");
@@ -477,12 +477,12 @@ fn verifyRowsJoinedMixed(
         total += shape[1];
     }
     if (total < 2 or total > max_rows) return null;
-    if (trellis and sushi_exl3.trunk.gemmRows(@intCast(total), self.wideRows())) return null;
+    if (trellis and sushi_trellis.trunk.gemmRows(@intCast(total), self.wideRows())) return null;
 
     const ones: [MAX_BATCH_ROWS]c_int = @splat(1);
     const total_u: usize = @intCast(total);
-    const joined_was = sushi_exl3.trunk.joinedRows(trellis);
-    defer _ = sushi_exl3.trunk.joinedRows(joined_was);
+    const joined_was = sushi_trellis.trunk.joinedRows(trellis);
+    defer _ = sushi_trellis.trunk.joinedRows(joined_was);
 
     const joined = try concatAxis1(self.s, inputs);
     defer _ = mlx.mlx_array_free(joined);
@@ -880,8 +880,8 @@ pub fn forwardQwen4VerifyRows(
             // Keep whole slots together and leave LoopCD's token offsets unchanged.
             var first: usize = 0;
             while (first < initialized) {
-                const end = if (loop_rt != null and cfg.expert_layout == .exl3_k4)
-                    first + qwen4_loop.moeGroupLen(rows[first..initialized], sushi_exl3.kernels.DECODE_ROWS_MAX)
+                const end = if (loop_rt != null and cfg.expert_layout == .trellis_k4)
+                    first + qwen4_loop.moeGroupLen(rows[first..initialized], sushi_trellis.kernels.DECODE_ROWS_MAX)
                 else
                     initialized;
                 const mlp = try qwen4_moe.moeRowsWithLora(self, inputs[first..end], mw, vi.lora);
@@ -960,10 +960,10 @@ pub fn forwardQwen4VerifyRows(
             defer _ = mlx.mlx_array_free(joined);
             try mlx.check(mlx.mlx_concatenate_axis(&joined, vec, 1, self.s));
             const joined_logits_opt: ?mlx.mlx_array = if (self.head.linear == .trellis and self.head.s.ctx != null) blk: {
-                if (sushi_exl3.trunk.gemmRows(@intCast(lmhead_total), self.wideRows())) break :blk null;
+                if (sushi_trellis.trunk.gemmRows(@intCast(lmhead_total), self.wideRows())) break :blk null;
                 if (comptime builtin.is_test) trunk_mod.head_rows_for_test +%= @intCast(lmhead_total);
-                const joined_was = sushi_exl3.trunk.joinedRows(true);
-                defer _ = sushi_exl3.trunk.joinedRows(joined_was);
+                const joined_was = sushi_trellis.trunk.joinedRows(true);
+                defer _ = sushi_trellis.trunk.joinedRows(joined_was);
                 break :blk try self.qmatmulJoinedTrellis(joined, &self.head.linear);
             } else (try verifyLmHeadProjection(self.s, joined, self.head.w, self.head.s, self.head.b, lmhead_widths[0..initialized])) orelse blk_aff: {
                 const ones: [MAX_BATCH_ROWS]c_int = @splat(1);
@@ -1260,10 +1260,10 @@ pub fn forwardQwen4DecodeRows(
             defer _ = mlx.mlx_array_free(joined);
             try mlx.check(mlx.mlx_concatenate_axis(&joined, vec, 1, self.s));
             if (self.head.linear == .trellis and self.head.s.ctx != null) {
-                if (!sushi_exl3.trunk.gemmRows(@intCast(n), self.wideRows())) {
+                if (!sushi_trellis.trunk.gemmRows(@intCast(n), self.wideRows())) {
                     if (comptime builtin.is_test) trunk_mod.head_rows_for_test +%= n;
-                    const joined_was = sushi_exl3.trunk.joinedRows(true);
-                    defer _ = sushi_exl3.trunk.joinedRows(joined_was);
+                    const joined_was = sushi_trellis.trunk.joinedRows(true);
+                    defer _ = sushi_trellis.trunk.joinedRows(joined_was);
                     joined_logits = try self.qmatmulJoinedTrellis(joined, &self.head.linear);
                 }
             } else {
@@ -2179,9 +2179,9 @@ pub fn forwardQwen4PrefillRows(
     // A joined prefill can outgrow both the shared trellis row kernel and
     // the routed decode kernel while an individual prompt still fits.
     const shortest = std.mem.min(c_int, seqs[0..n]);
-    const split_moe = cfg.expert_layout == .exl3_k4 and
-        ((shortest <= sushi_exl3.kernels.DECODE_ROWS_MAX and total > sushi_exl3.kernels.DECODE_ROWS_MAX) or
-            (cfg.trunk_quant != null and shortest <= sushi_exl3.trunk.SHARED_ROWS_MAX and total > sushi_exl3.trunk.SHARED_ROWS_MAX));
+    const split_moe = cfg.expert_layout == .trellis_k4 and
+        ((shortest <= sushi_trellis.kernels.DECODE_ROWS_MAX and total > sushi_trellis.kernels.DECODE_ROWS_MAX) or
+            (cfg.trunk_quant != null and shortest <= sushi_trellis.trunk.SHARED_ROWS_MAX and total > sushi_trellis.trunk.SHARED_ROWS_MAX));
     // Check before advancing any row, including callers outside PackedGroup.arrive.
     const verify_max: c_int = @intCast(mtp_mod.MAX_DEPTH + 1);
     const all_fit_small = std.mem.max(c_int, seqs[0..n]) <= verify_max;
@@ -2315,10 +2315,10 @@ pub fn forwardQwen4PrefillRows(
         const logits_cap = if (ex.plans) |p| p.logits_rows else qwen4_plan.dry_logits_cap;
         var split_head = false;
         if (!all_skip_lm_head and self.head.linear == .trellis) {
-            const joined_gemm = sushi_exl3.trunk.gemmRows(n, self.wideRows());
+            const joined_gemm = sushi_trellis.trunk.gemmRows(n, self.wideRows());
             for (seqs[0..n]) |seq| {
                 const width = if (logits_cap) |cap| (if (seq > cap) 1 else seq) else seq;
-                if (sushi_exl3.trunk.gemmRows(@intCast(width), self.wideRows()) != joined_gemm) {
+                if (sushi_trellis.trunk.gemmRows(@intCast(width), self.wideRows()) != joined_gemm) {
                     split_head = true;
                     break;
                 }

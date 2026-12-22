@@ -8,7 +8,7 @@
 //! - EXL3 Dense INT8 fused: `sushi_exl3_dense_i8_decode` + `sushi_exl3_dense_i8_gemm_fused` (bf16, M=1,17,32,33, G=1,2)
 const std = @import("std");
 const spec = @import("../tensor/metallib_spec.zig");
-const exl3_fmt = @import("sushi_exl3").format;
+const trellis_fmt = @import("sushi_trellis").format;
 const h = @import("harness.zig");
 const math = @import("math.zig");
 
@@ -28,20 +28,20 @@ fn packToPairMajor(src: []const u16, dst: []u16, in_tiles: usize, out_tiles: usi
 }
 
 /// Decodes an EXL3 trellis to inner f16 weights `[in_dim, out_dim]` and multiplies prepared f16 rows `[rows, in_dim]`.
-fn cpuExl3InnerMatmul(
+fn cpuTrellisInnerMatmul(
     a: std.mem.Allocator,
     prep_linear_f16: []const u16,
     trellis_pack: []const u16,
     rows: usize,
     in_dim: usize,
     out_dim: usize,
-    rate: exl3_fmt.Rate,
-    dec: exl3_fmt.Decode,
+    rate: trellis_fmt.Rate,
+    dec: trellis_fmt.Decode,
     out_f32: []f32,
 ) !void {
     const w_inner = try a.alloc(u16, in_dim * out_dim);
     defer a.free(w_inner);
-    exl3_fmt.reconstructInner(trellis_pack, in_dim, out_dim, rate, dec, w_inner);
+    trellis_fmt.reconstructInner(trellis_pack, in_dim, out_dim, rate, dec, w_inner);
     for (0..rows) |r| {
         const pr = prep_linear_f16[r * in_dim ..][0..in_dim];
         for (0..out_dim) |o| {
@@ -350,8 +350,8 @@ fn testExl3GatedFoldPair(ctx: *Context) !void {
     const TOPK: usize = 2;
     const nslots: usize = rows * TOPK;
     const NHW: usize = 64;
-    const rate: exl3_fmt.Rate = .{ .n = NHW };
-    const dec: exl3_fmt.Decode = .{ .codebook = .mcg, .window = .w16 };
+    const rate: trellis_fmt.Rate = .{ .n = NHW };
+    const dec: trellis_fmt.Decode = .{ .codebook = .mcg, .window = .w16 };
     const IT = IDIM / 16;
     const OT = ODIM / 16;
 
@@ -512,9 +512,9 @@ fn testExl3GatedFoldPair(ctx: *Context) !void {
         const row = sl / TOPK;
         const e_stride = IT * OT * NHW;
         cpuPrepareBf16Rows(x_bf[row * IDIM ..][0..IDIM], suhg[eid * IDIM ..][0..IDIM], 1, IDIM, prep_one);
-        try cpuExl3InnerMatmul(a, prep_one, tg[eid * e_stride ..][0..e_stride], 1, IDIM, ODIM, rate, dec, ref_g[sl * ODIM ..][0..ODIM]);
+        try cpuTrellisInnerMatmul(a, prep_one, tg[eid * e_stride ..][0..e_stride], 1, IDIM, ODIM, rate, dec, ref_g[sl * ODIM ..][0..ODIM]);
         cpuPrepareBf16Rows(x_bf[row * IDIM ..][0..IDIM], suhu[eid * IDIM ..][0..IDIM], 1, IDIM, prep_one);
-        try cpuExl3InnerMatmul(a, prep_one, tu[eid * e_stride ..][0..e_stride], 1, IDIM, ODIM, rate, dec, ref_u[sl * ODIM ..][0..ODIM]);
+        try cpuTrellisInnerMatmul(a, prep_one, tu[eid * e_stride ..][0..e_stride], 1, IDIM, ODIM, rate, dec, ref_u[sl * ODIM ..][0..ODIM]);
     }
     try ctx.expectStats(math.compareF32(byg.payloadConstAs(f32), ref_g, 5e-3, 5e-3), "gated_fold_pair Part A yg");
     try ctx.expectStats(math.compareF32(byu.payloadConstAs(f32), ref_u, 5e-3, 5e-3), "gated_fold_pair Part A yu");
@@ -566,9 +566,9 @@ fn testExl3FzPairG2Snax(ctx: *Context) !void {
     const slots = snax_slots;
     const nslots = slots.len;
     const S_ROWS: usize = slots.len / 2;
-    const rate_a: exl3_fmt.Rate = .{ .n = 32 };
-    const rate_b: exl3_fmt.Rate = .{ .n = 64 };
-    const dec: exl3_fmt.Decode = .{ .codebook = .pair1, .window = .w16 };
+    const rate_a: trellis_fmt.Rate = .{ .n = 32 };
+    const rate_b: trellis_fmt.Rate = .{ .n = 64 };
+    const dec: trellis_fmt.Decode = .{ .codebook = .pair1, .window = .w16 };
     const IT = IDIM / 16;
     const OT = ODIM / 16;
 
@@ -619,13 +619,13 @@ fn testExl3FzPairG2Snax(ctx: *Context) !void {
     const ref_yu = try a.alloc(f32, nslots * ODIM);
     for (0..nslots) |sl| {
         const eid = slots[sl];
-        try cpuExl3InnerMatmul(a, prep_lin[(sl * 2 + 0) * IDIM ..][0..IDIM], tg_pack[eid * e_hw ..][0..e_hw], 1, IDIM, ODIM, rate_a, dec, ref_yg[sl * ODIM ..][0..ODIM]);
-        try cpuExl3InnerMatmul(a, prep_lin[(sl * 2 + 1) * IDIM ..][0..IDIM], tu_pack[eid * e_hw ..][0..e_hw], 1, IDIM, ODIM, rate_a, dec, ref_yu[sl * ODIM ..][0..ODIM]);
+        try cpuTrellisInnerMatmul(a, prep_lin[(sl * 2 + 0) * IDIM ..][0..IDIM], tg_pack[eid * e_hw ..][0..e_hw], 1, IDIM, ODIM, rate_a, dec, ref_yg[sl * ODIM ..][0..ODIM]);
+        try cpuTrellisInnerMatmul(a, prep_lin[(sl * 2 + 1) * IDIM ..][0..IDIM], tu_pack[eid * e_hw ..][0..e_hw], 1, IDIM, ODIM, rate_a, dec, ref_yu[sl * ODIM ..][0..ODIM]);
     }
     const ref_syg = try a.alloc(f32, S_ROWS * ODIM);
     const ref_syu = try a.alloc(f32, S_ROWS * ODIM);
-    try cpuExl3InnerMatmul(a, s_xg, s_tg, S_ROWS, IDIM, ODIM, rate_b, dec, ref_syg);
-    try cpuExl3InnerMatmul(a, s_xu, s_tu, S_ROWS, IDIM, ODIM, rate_b, dec, ref_syu);
+    try cpuTrellisInnerMatmul(a, s_xg, s_tg, S_ROWS, IDIM, ODIM, rate_b, dec, ref_syg);
+    try cpuTrellisInnerMatmul(a, s_xu, s_tu, S_ROWS, IDIM, ODIM, rate_b, dec, ref_syu);
 
     const bprep = try ctx.allocInputSlice(u16, prep_lane);
     defer bprep.release();
@@ -761,9 +761,9 @@ fn testExl3FzDownG2Snax(ctx: *Context) !void {
     const nslots = slots.len;
     const S_ROWS: usize = slots.len / 2;
     // Rate n=46 (PAIR1 w16, W=23, full=true) exercises the packed_uint2 + simd_shuffle_rotate_up branch in `exl3_p2_finish_fc`.
-    const rate_a: exl3_fmt.Rate = .{ .n = 46 };
-    const rate_b: exl3_fmt.Rate = .{ .n = 64 };
-    const dec: exl3_fmt.Decode = .{ .codebook = .pair1, .window = .w16 };
+    const rate_a: trellis_fmt.Rate = .{ .n = 46 };
+    const rate_b: trellis_fmt.Rate = .{ .n = 64 };
+    const dec: trellis_fmt.Decode = .{ .codebook = .pair1, .window = .w16 };
     const IT = IDIM / 16;
     const OT = ODIM / 16;
 
@@ -809,10 +809,10 @@ fn testExl3FzDownG2Snax(ctx: *Context) !void {
     const ref_y = try a.alloc(f32, nslots * ODIM);
     for (0..nslots) |sl| {
         const eid = slots[sl];
-        try cpuExl3InnerMatmul(a, mid_lin[sl * IDIM ..][0..IDIM], td_pack[eid * e_hw ..][0..e_hw], 1, IDIM, ODIM, rate_a, dec, ref_y[sl * ODIM ..][0..ODIM]);
+        try cpuTrellisInnerMatmul(a, mid_lin[sl * IDIM ..][0..IDIM], td_pack[eid * e_hw ..][0..e_hw], 1, IDIM, ODIM, rate_a, dec, ref_y[sl * ODIM ..][0..ODIM]);
     }
     const ref_sy = try a.alloc(f32, S_ROWS * ODIM);
-    try cpuExl3InnerMatmul(a, s_x, s_td, S_ROWS, IDIM, ODIM, rate_b, dec, ref_sy);
+    try cpuTrellisInnerMatmul(a, s_x, s_td, S_ROWS, IDIM, ODIM, rate_b, dec, ref_sy);
 
     const bmid = try ctx.allocInputSlice(u16, mid_lane);
     defer bmid.release();
@@ -922,8 +922,8 @@ fn runRowsNaxCheck(ctx: *Context, kph: usize, row_list: []const usize, seed: u64
     const IDIM: usize = 256; // 16 k-tiles -> divisible by UNR*KPH for KPH=1,2,4 (2,4,8)
     const ODIM: usize = 128; // 1 TG in X
     const NHW: usize = 48;
-    const rate: exl3_fmt.Rate = .{ .n = NHW };
-    const dec: exl3_fmt.Decode = .{ .codebook = .pair1, .window = .w16 };
+    const rate: trellis_fmt.Rate = .{ .n = NHW };
+    const dec: trellis_fmt.Decode = .{ .codebook = .pair1, .window = .w16 };
     const max_L: usize = 16;
     const hd: usize = 128;
     const rd: usize = 64;
@@ -950,7 +950,7 @@ fn runRowsNaxCheck(ctx: *Context, kph: usize, row_list: []const usize, seed: u64
     const prep_all = try a.alloc(u16, max_L * IDIM);
     cpuPrepareBf16Rows(x_bf, suh, max_L, IDIM, prep_all);
     const raw_all = try a.alloc(f32, max_L * ODIM);
-    try cpuExl3InnerMatmul(a, prep_all, trellis, max_L, IDIM, ODIM, rate, dec, raw_all);
+    try cpuTrellisInnerMatmul(a, prep_all, trellis, max_L, IDIM, ODIM, rate, dec, raw_all);
     const folded_all = try a.alloc(f32, max_L * ODIM);
     cpuFinishH128(
         raw_all,
@@ -1113,9 +1113,9 @@ fn testExl3DenseI8GemmFusedBf16(ctx: *Context) !void {
     const IDIM: usize = 128;
     const ODIM: usize = 128;
     const NHW: usize = 64;
-    const rate: exl3_fmt.Rate = .{ .n = NHW };
-    const dec: exl3_fmt.Decode = .{ .codebook = .mcg, .window = .w16 };
-    const wscale = exl3_fmt.int8WeightScale(dec, rate) orelse return error.InvalidScale;
+    const rate: trellis_fmt.Rate = .{ .n = NHW };
+    const dec: trellis_fmt.Decode = .{ .codebook = .mcg, .window = .w16 };
+    const wscale = trellis_fmt.int8WeightScale(dec, rate) orelse return error.InvalidScale;
     const inv_sw_h: f16 = @bitCast(wscale.inv_sw_h_bits);
 
     var rng = math.Rng.init(0x54A0_000B);
@@ -1132,7 +1132,7 @@ fn testExl3DenseI8GemmFusedBf16(ctx: *Context) !void {
     const w_i8_cpu = try a.alloc(i8, max_G * IDIM * ODIM);
     const w_inner = try a.alloc(u16, IDIM * ODIM);
     for (0..max_G) |g| {
-        exl3_fmt.reconstructInner(trellis[g * e_hw ..][0..e_hw], IDIM, ODIM, rate, dec, w_inner);
+        trellis_fmt.reconstructInner(trellis[g * e_hw ..][0..e_hw], IDIM, ODIM, rate, dec, w_inner);
         for (0..IDIM * ODIM) |idx| {
             const wf: f16 = @bitCast(w_inner[idx]);
             const qh: f16 = @mulAdd(f16, wf, inv_sw_h, @as(f16, 1536.0));
@@ -1482,9 +1482,9 @@ fn testExl3K4GemmBn64(ctx: *Context) !void {
     const NHW: usize = 64;
     const ROWS: usize = 4;
     const E: usize = 1;
-    const rate: exl3_fmt.Rate = .{ .n = NHW };
-    const dec: exl3_fmt.Decode = .{ .codebook = .mcg, .window = .w16 };
-    const wscale = exl3_fmt.int8WeightScale(dec, rate) orelse return error.InvalidScale;
+    const rate: trellis_fmt.Rate = .{ .n = NHW };
+    const dec: trellis_fmt.Decode = .{ .codebook = .mcg, .window = .w16 };
+    const wscale = trellis_fmt.int8WeightScale(dec, rate) orelse return error.InvalidScale;
     const IT = IDIM / 16;
     const OT = ODIM / 16;
     const e_hw = IT * OT * NHW;
@@ -1504,7 +1504,7 @@ fn testExl3K4GemmBn64(ctx: *Context) !void {
         }
     }
     const w_inner = try a.alloc(u16, IDIM * ODIM);
-    exl3_fmt.reconstructInner(trellis_pack, IDIM, ODIM, rate, dec, w_inner);
+    trellis_fmt.reconstructInner(trellis_pack, IDIM, ODIM, rate, dec, w_inner);
     const inv_sw_h: f16 = @bitCast(wscale.inv_sw_h_bits);
     const w_i8 = try a.alloc(i8, IDIM * ODIM);
     for (w_inner, 0..) |wb, idx| {
@@ -1611,10 +1611,10 @@ fn testExl3Pair1NaxTiers(ctx: *Context) !void {
         .{ .label = "bn64_8sg_pack_n56_m65", .kernel = "sushi_exl3_k4_gemm_nax_i8_bn64_pair1", .tile_major = false, .tg_threads = 256, .bn = 64, .nhw = 56, .idim = 384, .odim = 128, .rows = 65, .seed = 0x54A0_1503 },
         .{ .label = "bn64_8sg_tm_n40_m64", .kernel = "sushi_exl3_k4_gemm_nax_i8_tm_bn64_pair1", .tile_major = true, .tg_threads = 256, .bn = 64, .nhw = 40, .idim = 256, .odim = 128, .rows = 64, .seed = 0x54A0_1504 },
     };
-    const dec: exl3_fmt.Decode = .{ .codebook = .pair1, .window = .w16 };
+    const dec: trellis_fmt.Decode = .{ .codebook = .pair1, .window = .w16 };
     for (cases_list) |c| {
-        const rate: exl3_fmt.Rate = .{ .n = @intCast(c.nhw) };
-        const wscale = exl3_fmt.int8WeightScale(dec, rate) orelse return error.InvalidScale;
+        const rate: trellis_fmt.Rate = .{ .n = @intCast(c.nhw) };
+        const wscale = trellis_fmt.int8WeightScale(dec, rate) orelse return error.InvalidScale;
         const it = c.idim / 16;
         const ot = c.odim / 16;
         const kb = c.idim / 128;
@@ -1630,7 +1630,7 @@ fn testExl3Pair1NaxTiers(ctx: *Context) !void {
         } else trellis_pack;
 
         const w_inner = try a.alloc(u16, c.idim * c.odim);
-        exl3_fmt.reconstructInner(trellis_pack, c.idim, c.odim, rate, dec, w_inner);
+        trellis_fmt.reconstructInner(trellis_pack, c.idim, c.odim, rate, dec, w_inner);
         const inv_sw_h: f16 = @bitCast(wscale.inv_sw_h_bits);
         const w_i8 = try a.alloc(i8, c.idim * c.odim);
         for (w_inner, 0..) |wb, idx| {

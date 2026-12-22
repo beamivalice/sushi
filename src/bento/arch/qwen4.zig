@@ -1,6 +1,6 @@
 const std = @import("std");
 const timeline = @import("mlx_host").timeline;
-const api = @import("sushi_exl3");
+const api = @import("sushi_trellis");
 const format = api.format;
 const convert = @import("../pipeline/convert.zig");
 const metal_ctx = @import("../core/metal_ctx.zig");
@@ -2127,7 +2127,7 @@ test "layer_stage: one layer of a pack becomes a one-layer model whose names, in
     var root_buf: [std.fs.max_path_bytes]u8 = undefined;
     const root_abs = root_buf[0..try root.realPath(io, &root_buf)];
     try layer_stage.writeGlobals(t.allocator, io, &map, root);
-    try layer_stage.writePlaceholderExperts(t.allocator, io, root, .{ .experts = @as(usize, 2), .hidden = @as(usize, 128), .inter = @as(usize, 128) }, .{ .n = 32 }, .{ .codebook = .spec1, .window = .w12, .table = @import("sushi_exl3").codebook_tables.indexOf("spec1-w15") });
+    try layer_stage.writePlaceholderExperts(t.allocator, io, root, .{ .experts = @as(usize, 2), .hidden = @as(usize, 128), .inter = @as(usize, 128) }, .{ .n = 32 }, .{ .codebook = .spec1, .window = .w12, .table = @import("sushi_trellis").codebook_tables.indexOf("spec1-w15") });
 
     try layer_stage.stageLayer(t.allocator, io, &map, root, "real", fixtureStage(&fx, 1, .full, .{ .shard = "layer-1.safetensors" }, root_abs));
     var stage = try root.openDir(io, "real", .{ .iterate = true });

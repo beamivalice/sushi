@@ -105,7 +105,7 @@ test "hc mix -> int8: bit-exact parity across HC 1..8, affine/fp8/mxfp8, tiny/Na
     const linear_mod = @import("../linear.zig");
     const affine_int8 = @import("../affine_int8_nax.zig");
     const fp8_int8 = @import("../fp8_int8_nax.zig");
-    const sushi_exl3 = @import("sushi_exl3");
+    const sushi_trellis = @import("sushi_trellis");
 
     const s = mlx.engine.stream();
     const plans = [_]linear_mod.PreQuantPlan{ .affine_g64, .affine_g128, .fp8_block_g128, .mxfp8_g32 };
@@ -212,7 +212,7 @@ test "hc mix -> int8: bit-exact parity across HC 1..8, affine/fp8/mxfp8, tiny/Na
             try testing.expect((try qwen4_hc.hcMixPreQuant(s, up4, n4, batch, seq + 1, .affine_g64)) == null);
             try testing.expect((try qwen4_hc.hcMixPreQuant(s, up4, n4, batch, seq, .none)) == null);
             {
-                const no_nax = sushi_exl3.device.forceMatrix(false);
+                const no_nax = sushi_trellis.device.forceMatrix(false);
                 defer no_nax.end();
                 try testing.expect((try qwen4_hc.hcMixPreQuant(s, up4, n4, batch, seq, .affine_g64)) == null);
             }

@@ -7,7 +7,7 @@ stay within its allowed import closure so single-unit edits recompile only that
 unit instead of pulling the monolithic graph.
 
 Planned units:
-  sushibar, gen-metallib, cooler, exl3, qwen4, dsv41, step5,
+  sushibar, gen-metallib, cooler, trellis, qwen4, dsv41, step5,
   bento, engine, host
 
 Usage:
@@ -27,8 +27,8 @@ IMP_RE = re.compile(r'@import\(\s*"([^"]+)"\s*\)')
 
 # Named Zig build modules mapped to their src/ entrypoints when resolving edges.
 NAMED_MODULES = {
-    "sushi_exl3": "src/exl3/root.zig",
-    "sushi_exl3_spec": "src/exl3_spec.zig",
+    "sushi_trellis": "src/trellis/root.zig",
+    "sushi_trellis_spec": "src/trellis_spec.zig",
     "sushi_device": "src/device.zig",
     "sushi_mxfp8": "src/bento/codecs/mxfp8.zig",
     "sushi_bento": "src/bento/root.zig",
@@ -53,7 +53,7 @@ COMMON_LEAVES = (
     "src/uncached_read.zig",
     "src/folder_identity.zig",
     "src/metal_minify.zig",
-    "src/exl3_spec.zig",
+    "src/trellis_spec.zig",
     "src/engine_digest_abi.zig",
     "src/metallib_resolve_abi.zig",
     "src/metallib_path.zig",
@@ -139,7 +139,7 @@ def _allow_gen_metallib(path):
         "src/timeline_trace.zig",
     ):
         return True
-    if path.startswith(("src/tensor/metallib", "src/tensor/kernel", "src/kernels/", "src/exl3/")):
+    if path.startswith(("src/tensor/metallib", "src/tensor/kernel", "src/kernels/", "src/trellis/")):
         return True
     if re.match(r"^src/[^/]+/(metallib|msl|.*_msl)\.zig$", path):
         return True
@@ -167,17 +167,17 @@ def _allow_cooler(path):
     return False
 
 
-def _allow_exl3(path):
+def _allow_trellis(path):
     if path in COMMON_LEAVES:
         return True
-    if path.startswith(("src/exl3/", "src/tensor/")):
+    if path.startswith(("src/trellis/", "src/tensor/")):
         return True
     if path in (
         "src/metal.zig",
         "src/timeline_trace.zig",
         "src/mlx.zig",
         "src/cooler_call.zig",
-        "src/exl3_unit_host.zig",
+        "src/trellis_unit_host.zig",
         "src/kv_offload/types.zig",
         "src/pipeline_manifest.zig",
         "src/cooler_pipelines.zig",
@@ -463,7 +463,7 @@ def _allow_host(path):
         return False
     if path.startswith(ARCH_PREFIXES) or path.startswith(ARCH_KERNEL_PREFIXES):
         return False
-    if path.startswith(("src/tensor/", "src/exl3/", "src/bento/")):
+    if path.startswith(("src/tensor/", "src/trellis/", "src/bento/")):
         return False
     return True
 
@@ -488,34 +488,34 @@ UNITS = {
         "allow": _allow_cooler,
         "target_note": "tensor/ + metal + timeline (Wave 2B)",
     },
-    "exl3": {
-        "root": "src/exl3/unit.zig",
-        "allow": _allow_exl3,
-        "mlx_host": "src/exl3_unit_host.zig",
-        "target_note": "exl3/ + cooler ABI (Wave 2B)",
+    "trellis": {
+        "root": "src/trellis/unit.zig",
+        "allow": _allow_trellis,
+        "mlx_host": "src/trellis_unit_host.zig",
+        "target_note": "trellis/ + cooler ABI (Wave 2B)",
     },
     "qwen4": {
         "root": "src/qwen4/unit.zig",
         "allow": _make_arch_allow("qwen4"),
-        "mlx_host": "src/exl3_unit_host.zig",
+        "mlx_host": "src/trellis_unit_host.zig",
         "target_note": "isolated arch unit (Wave 2C)",
     },
     "dsv41": {
         "root": "src/dsv41/unit.zig",
         "allow": _make_arch_allow("dsv41"),
-        "mlx_host": "src/exl3_unit_host.zig",
+        "mlx_host": "src/trellis_unit_host.zig",
         "target_note": "isolated arch unit (Wave 2C)",
     },
     "step5": {
         "root": "src/step5/unit.zig",
         "allow": _make_arch_allow("step5"),
-        "mlx_host": "src/exl3_unit_host.zig",
+        "mlx_host": "src/trellis_unit_host.zig",
         "target_note": "isolated arch unit (Wave 2C)",
     },
     "mistral5": {
         "root": "src/mistral5/unit.zig",
         "allow": _make_arch_allow("mistral5"),
-        "mlx_host": "src/exl3_unit_host.zig",
+        "mlx_host": "src/trellis_unit_host.zig",
         "target_note": "isolated arch unit (Wave 2C)",
     },
     "bento": {
@@ -591,7 +591,7 @@ UNIT_ORDER = (
     "sushibar",
     "gen-metallib",
     "cooler",
-    "exl3",
+    "trellis",
     "qwen4",
     "dsv41",
     "step5",

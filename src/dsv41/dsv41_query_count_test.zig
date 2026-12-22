@@ -2,7 +2,7 @@
 //! fixtures: a trellis trunk linear, the shared expert riding the routed chain, and a whole token.
 const std = @import("std");
 const mlx = @import("../mlx.zig");
-const exl3 = @import("sushi_exl3");
+const exl3 = @import("sushi_trellis");
 const trunk_mod = @import("../trunk.zig");
 const model_parse = @import("../model_parse.zig");
 const model_weights = @import("../model_weights.zig");

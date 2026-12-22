@@ -10,7 +10,7 @@ const model_weights = @import("../model_weights.zig");
 const catalog_mod = @import("../checkpoint_catalog.zig");
 const log = @import("../log.zig");
 const expectError = @import("../test_expect.zig").expectError;
-const pad_prefix = @import("sushi_exl3").group_layout.pad_prefix;
+const pad_prefix = @import("sushi_trellis").group_layout.pad_prefix;
 
 const CheckpointCatalog = catalog_mod.CheckpointCatalog;
 const TensorEntry = catalog_mod.TensorEntry;

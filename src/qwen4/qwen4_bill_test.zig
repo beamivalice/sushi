@@ -607,7 +607,7 @@ test "qsaMaskBytes: a qwen4_exp twin bills the QSA mask and steps a rung the sam
     qwen4_qsa_gather.qsa_gather_override = true;
     defer qwen4_qsa_gather.qsa_gather_override = null;
     const saved_fused = qwen4_qsa_select.qsa_score_fused_override;
-    var matrix = @import("sushi_exl3").device.forceMatrix(false);
+    var matrix = @import("sushi_trellis").device.forceMatrix(false);
     defer {
         qwen4_qsa_select.qsa_score_fused_override = saved_fused;
         matrix.end();
@@ -618,7 +618,7 @@ test "qsaMaskBytes: a qwen4_exp twin bills the QSA mask and steps a rung the sam
     try t.expect(gathered_composed < 4 * 4096 * 250_000);
     try t.expectEqual(qwen4_qsa_select.qsaPrefillTransientBytesEngineFor(4, 4096, 250_000, 4, 128, 2048), gathered_composed);
     matrix.end();
-    matrix = @import("sushi_exl3").device.forceMatrix(null);
+    matrix = @import("sushi_trellis").device.forceMatrix(null);
     qwen4_qsa_select.qsa_score_fused_override = true;
     const gathered_fused = qsaMaskBytes(&gathering, 4096, 250_000);
     try t.expectEqual(qwen4_qsa_select.qsaPrefillTransientBytesEngineFor(4, 4096, 250_000, 4, 128, 2048), gathered_fused);
@@ -627,7 +627,7 @@ test "qsaMaskBytes: a qwen4_exp twin bills the QSA mask and steps a rung the sam
     }
     qwen4_qsa_select.qsa_score_fused_override = false;
     matrix.end();
-    matrix = @import("sushi_exl3").device.forceMatrix(false);
+    matrix = @import("sushi_trellis").device.forceMatrix(false);
     const gathered = qsaMaskBytes(&gathering, 4096, 250_000);
     try t.expectEqual(gathered_composed, gathered);
     const twin_bill = prefillTransientReserve(&twin, 16, 8192);
@@ -2074,7 +2074,7 @@ test "on Sushi Cooler qwen4 ledgerTerms produces closed-form per-token, fixed, a
     if (!archBuilt("qwen4")) return error.SkipZigTest;
     const t = std.testing;
     var cfg = coolerFlashNext();
-    cfg.expert_layout = .exl3_k4;
+    cfg.expert_layout = .trellis_k4;
     cfg.expert_quant_codebook = .spec1;
     const qb = @import("qwen4_bill.zig");
     const terms = qb.ledgerTerms(&cfg, 8, 4096) orelse return error.TestUnexpectedResult;
@@ -2266,7 +2266,7 @@ test "a request refused by its bill names the bill, what is available and the la
     defer no_tier.restore();
     // The live session's request on an STQ pack.
     var cfg = fixtures.qwen4ExpLive364kConfig();
-    cfg.expert_layout = .exl3_k4;
+    cfg.expert_layout = .trellis_k4;
     const kv = trunk.KVQuantConfig.affine(8);
     const seq: usize = 364_509;
     const asked: u32 = 421_923;
@@ -2299,7 +2299,7 @@ test "a rate-grouped Flash-Next prefill chunk bills every plane its widest layer
     const t = std.testing;
     var cfg = try model_parse.parseConfigFromJson(t.allocator, @embedFile("../fixtures/model-configs/qwen4_exp.json"));
     defer cfg.deinit(t.allocator);
-    cfg.expert_layout = .exl3_k4;
+    cfg.expert_layout = .trellis_k4;
     var dense = cfg;
     dense.num_experts = 0;
     // The served STQ 2.75 pack: its widest layer spans 11 rate groups, and its warm's widest chunk is 8162 rows.
@@ -2309,7 +2309,7 @@ test "a rate-grouped Flash-Next prefill chunk bills every plane its widest layer
     // At the combine the chain holds int8+scale gate/up/mid inputs beside f16 gate/up and per-group+combined down planes.
     const h: u64 = cfg.hidden_size;
     const i: u64 = cfg.moe_intermediate_size;
-    const exl3 = @import("sushi_exl3");
+    const exl3 = @import("sushi_trellis");
     const was_i8 = exl3.kernels.int8_prefill_force;
     defer exl3.kernels.int8_prefill_force = was_i8;
     const was_moe = exl3.kernels.int8_moe_force;
@@ -2413,7 +2413,7 @@ test "Flash-Next: a resident load the free-RAM preflight admits at its edge leav
     var config = try model_parse.parseConfigFromJson(t.allocator, @embedFile("../fixtures/model-configs/qwen4_exp.json"));
     defer config.deinit(t.allocator);
     // An STQ pack: the format Sushi Cooler loads, whose load runs the served warm.
-    config.expert_layout = .exl3_k4;
+    config.expert_layout = .trellis_k4;
     config.expert_quant_codebook = .spec1;
     try t.expect(@import("../cooler_side.zig").formatGap(&config) == null);
     const MiB: u64 = 1 << 20;
@@ -2509,7 +2509,7 @@ fn connBillAt(cfg: *const model_mod.ModelConfig, seq: u64, max_tokens: u32, kv_b
 
 pub fn coolerFlashNext() model_mod.ModelConfig {
     var cfg = fixtures.qwen4ExpLive364kConfig();
-    cfg.expert_layout = .exl3_k4;
+    cfg.expert_layout = .trellis_k4;
     cfg.expert_quant_codebook = .spec1;
     cfg.trunk_quant = null;
     cfg.quant_bits = 0;
@@ -3223,7 +3223,7 @@ test "on Sushi Cooler qwen4 ledgerTerms covers every Metal pool buffer reserveFo
     defer launch_state.shared().ssm_checkpoint_max = saved_cp;
 
     var cfg = coolerFlashNext();
-    cfg.expert_layout = .exl3_k4;
+    cfg.expert_layout = .trellis_k4;
     cfg.expert_quant_codebook = .spec1;
     const has_mtp = bills_policy.mtpHeadDefaultOn(&cfg);
 
@@ -3314,7 +3314,7 @@ test "qwen4 bill: producer -> int8 unfused dim preconditions and non-NAX/host in
     try t.expectEqual(bills_policy.prefillFfnWidth(&bad_act), qb.qwen4UnfusedDenseInDim(&bad_act, false));
 
     // Non-NAX / host tier: affine fusion savings are strictly 0 and `transientReserveCredit` declines cleanly.
-    const no_nax = @import("sushi_exl3").device.forceMatrix(false);
+    const no_nax = @import("sushi_trellis").device.forceMatrix(false);
     defer no_nax.end();
     try t.expectEqual(@as(u64, 0), qb.qwen4ProducerFusionSavedBytes(&cfg, 4096));
     try t.expectEqual(@as(?u64, null), qb.transientReserveCredit(&cfg, 4096));
@@ -3505,7 +3505,7 @@ test "qwen4_bill: rerankCoarseBill covers BF16 and 4D STQ heads on both qwen4_ex
     try t.expectEqual(@as(u64, 0), bills_policy.rerankCoarseBill(bf16_split, &moe_bf16, false, 3));
 
     // 2. Qwen3.8-Flash-Next (`qwen4_exp`) 4D STQ lm_head (248320 x 2560) -> 3-bit default (2-bit override).
-    var exp_stq = model_mod.ModelConfig{ .model_type = "qwen4_exp", .expert_layout = .exl3_k4, .expert_quant_codebook = .spec1 };
+    var exp_stq = model_mod.ModelConfig{ .model_type = "qwen4_exp", .expert_layout = .trellis_k4, .expert_quant_codebook = .spec1 };
     exp_stq.vocab_size = 248320;
     exp_stq.hidden_size = 2560;
     exp_stq.quant_bits = 8;
@@ -3632,7 +3632,7 @@ test "qwen4 cooler: host-tier EXL3/STQ/BF16 routing, config, flags, contract, an
         .moe_intermediate_size = 640,
         .quant_bits = 8,
         .quant_group_size = 64,
-        .expert_layout = .exl3_k4,
+        .expert_layout = .trellis_k4,
         .expert_quant_codebook = .mcg,
         .expert_quant_window = .w15,
         .expert_quant_rate = .{ .n = 32 },
@@ -3690,8 +3690,8 @@ test "qwen4 cooler: host-tier EXL3/STQ/BF16 routing, config, flags, contract, an
     try t.expect(parsed_mcg.trunk_quant == null);
     try t.expectEqual(@as(u32, 64), parsed_mcg.mtp_expert_quant.?.rate.n);
     try t.expectEqual(@as(@TypeOf(parsed_mcg.expert_quant_codebook), .mcg), parsed_mcg.mtp_expert_quant.?.codebook);
-    // Simulate directory-level `parseConfig` adoption of `.exl3_k4` + `expert_quant` fields from the safetensors index.
-    parsed_mcg.expert_layout = .exl3_k4;
+    // Simulate directory-level `parseConfig` adoption of `.trellis_k4` + `expert_quant` fields from the safetensors index.
+    parsed_mcg.expert_layout = .trellis_k4;
     parsed_mcg.expert_quant_codebook = .mcg;
     parsed_mcg.expert_quant_window = .w15;
     parsed_mcg.expert_quant_rate = .{ .n = 32 };
@@ -3728,7 +3728,7 @@ test "qwen4 cooler: host-tier EXL3/STQ/BF16 routing, config, flags, contract, an
     try t.expect(cfg_mixed_a.quant_overrides_hash != 0);
     try t.expectEqual(cfg_mixed_a.quant_overrides_hash, cfg_mixed_b.quant_overrides_hash);
     for ([_]*model_mod.ModelConfig{ &cfg_mixed_a, &cfg_mixed_b }) |m| {
-        m.expert_layout = .exl3_k4;
+        m.expert_layout = .trellis_k4;
         m.expert_quant_codebook = .mcg;
         m.expert_quant_window = .w15;
         m.expert_quant_rate = .{ .n = 32 };
@@ -3788,7 +3788,7 @@ test "chooseLedgerPrefillChunk: Qwen3.8-Flash-Next L3 c=4 picks 4096 at 71 GiB r
     launch_state.shared().ssm_checkpoint_max = 4;
 
     var cfg = fixtures.qwen4DeployedTestConfig();
-    cfg.expert_layout = .exl3_k4;
+    cfg.expert_layout = .trellis_k4;
     cfg.expert_quant_codebook = .spec1;
     cfg.max_position_embeddings = 1_048_576;
     cfg.max_concurrent = 4;
@@ -3920,7 +3920,7 @@ test "qwen4_bill: --kv-offload on lets D97 size the slab pool, accept or refuse 
     launch_state.shared().kv_offload_flag = null;
 
     var cfg = fixtures.qwen4DeployedTestConfig();
-    cfg.expert_layout = .exl3_k4;
+    cfg.expert_layout = .trellis_k4;
     cfg.expert_quant_codebook = .spec1;
     cfg.max_position_embeddings = 1_048_576;
     cfg.max_concurrent = 1;

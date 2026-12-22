@@ -76,10 +76,10 @@ test "a non-qwen4 checkpoint never engages streaming: the flag is dropped, the p
 }
 
 test "a resident qwen4_exp decodes rows of one forward without padding; a streamed one stays serial on Cooler" {
-    const hw_cap: usize = @intCast(@import("sushi_exl3").project_rows.rowsMax(.{ .exact = true, .wide = true }));
+    const hw_cap: usize = @intCast(@import("sushi_trellis").project_rows.rowsMax(.{ .exact = true, .wide = true }));
     var cfg = std.mem.zeroes(model_mod.ModelConfig);
     cfg.model_type = "qwen4_exp";
-    cfg.expert_layout = .exl3_k4;
+    cfg.expert_layout = .trellis_k4;
     cfg.expert_quant_codebook = .spec1;
     try testing.expect(qwen4_config.supportsBatchedRows(&cfg));
     // Cooler STQ load widens to full hardware joined-row cap (64 on M5 NAX, 16 on SIMD).
@@ -467,7 +467,7 @@ test "releaseRequestState frees grouped Cooler slot SSM/QSA state, detaches grou
         .model_type = "qwen4_exp",
         .num_hidden_layers = 2,
         .full_attention_interval = 2,
-        .expert_layout = .exl3_k4,
+        .expert_layout = .trellis_k4,
         .expert_quant_codebook = .spec1,
     };
 

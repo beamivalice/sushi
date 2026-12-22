@@ -527,7 +527,7 @@ test "a 64 GB Mac at a declared 59,000 MB serves the 2.75 pack at kv8 to 262,144
     if (!fixtures.archBuilt("qwen4")) return error.SkipZigTest;
     var cfg = try model_parse.parseConfigFromJson(testing.allocator, @embedFile("../fixtures/model-configs/qwen4_exp.json"));
     defer cfg.deinit(testing.allocator);
-    cfg.expert_layout = .exl3_k4;
+    cfg.expert_layout = .trellis_k4;
     cfg.gdn_state_f32 = false; // --qwen-gdn 16
     const MiB: u64 = 1 << 20;
     const saved = .{ trunk.Trunk.mtpHeadKvQuantFlag().*, launch_state.shared().server_config.max_context_size, launch_state.shared().configured_kv_quant, launch_state.shared().configured_mtp, live_gpu.shared().active_bytes_override };
@@ -2152,7 +2152,7 @@ test "issue #469: static_bill.open trims Cooler free pool before measuring heldS
     var cfg = try model_parse.parseConfigFromJson(t.allocator, @embedFile("../fixtures/model-configs/qwen4_exp.json"));
     defer cfg.deinit(t.allocator);
     const cooler_side = @import("../cooler_side.zig");
-    cfg.expert_layout = .exl3_k4;
+    cfg.expert_layout = .trellis_k4;
     cfg.expert_quant_codebook = .spec1;
     try t.expect(cooler_side.formatGap(&cfg) == null);
     cfg.expert_streaming = true;
@@ -2206,7 +2206,7 @@ test "issue #483: static_bill.budgetFor/budgetShortfall/open ignore trimmed pre-
 
     var cfg = try model_parse.parseConfigFromJson(t.allocator, @embedFile("../fixtures/model-configs/qwen4_exp.json"));
     defer cfg.deinit(t.allocator);
-    cfg.expert_layout = .exl3_k4;
+    cfg.expert_layout = .trellis_k4;
     cfg.expert_quant_codebook = .spec1;
     cfg.expert_streaming = true;
     cfg.expert_memory_budget_tenths = 0; // RAM-ceiling budget so `budgetFor(before)` sets ledger budget directly

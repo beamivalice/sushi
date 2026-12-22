@@ -13,7 +13,7 @@ const dsv41_forward = @import("dsv41_forward.zig");
 const dsv41_contract = @import("dsv41_contract.zig");
 const dsv41_plan = @import("dsv41_plan.zig");
 const dsv41_macro = @import("dsv41_macro.zig");
-const exl3 = @import("sushi_exl3");
+const exl3 = @import("sushi_trellis");
 const expectError = @import("../test_expect.zig").expectError;
 
 const Packed = struct {

@@ -2,7 +2,7 @@
 //! so a layer's graph is built with `try sc.op(...)` and no per-array bookkeeping.
 const std = @import("std");
 const mlx = @import("../mlx.zig");
-const exl3 = @import("sushi_exl3");
+const exl3 = @import("sushi_trellis");
 
 pub const A = mlx.mlx_array;
 pub const S = mlx.mlx_stream;

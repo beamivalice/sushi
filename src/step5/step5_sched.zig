@@ -182,7 +182,7 @@ test "step5 rows: resident Cooler joins up to joinedRowsMax, streamed joins with
 
     // On M5 NAX, Step-5 joins up to 64 total rows (c = 16 x 4 or 16 x 2 MTP-3 at the 32-row worked examples below) while capping concurrent slots at 16.
     {
-        const scope = @import("sushi_exl3").device.forceMatrix(true);
+        const scope = @import("sushi_trellis").device.forceMatrix(true);
         defer scope.end();
         var na_cfg = model.ModelConfig{ .model_type = "step5_vl", .expert_resident = true };
         try std.testing.expectEqual(@as(usize, 64), arch_sched.hwJoinedRowsMax());
@@ -207,7 +207,7 @@ test "step5 rows: resident Cooler joins up to joinedRowsMax, streamed joins with
 
     // SIMD machines join up to 16 rows and 16 concurrent slots via ROWS_SMAT.
     {
-        const scope = @import("sushi_exl3").device.forceMatrix(false);
+        const scope = @import("sushi_trellis").device.forceMatrix(false);
         defer scope.end();
         var simd_cfg = model.ModelConfig{ .model_type = "step5_vl", .expert_resident = true };
         try std.testing.expectEqual(@as(usize, 16), arch_sched.hwJoinedRowsMax());

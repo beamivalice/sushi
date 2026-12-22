@@ -1,5 +1,5 @@
 const std = @import("std");
-const api = @import("sushi_exl3");
+const api = @import("sushi_trellis");
 const format = api.format;
 const pack = @import("../core/pack.zig");
 const shard = @import("../core/shard.zig");

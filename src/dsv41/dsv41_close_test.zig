@@ -368,7 +368,7 @@ test "dsv41 plans: the pipelines made for grouped DSpark ticks from the plans co
 }
 
 test "dsv41 close: past the seal, served STQ text requests greedy, sampled, under penalties and in DSpark rounds ask the closed pool nothing and match plans-off tokens (DSV41_STQ_TINY)" {
-    if (!@import("sushi_exl3").kernels.gemmNaxOn()) return error.SkipZigTest;
+    if (!@import("sushi_trellis").kernels.gemmNaxOn()) return error.SkipZigTest;
     try checkCloseFixture("DSV41_STQ_TINY");
 }
 
@@ -378,7 +378,7 @@ test "dsv41 close: past the seal, served FP8/MXFP4 text requests ask the closed 
 
 test "dsv41 ledger: static ledger admits, releases at end, clears parked state, and refuses oversized context naming fitting max_tokens (DSV41_STQ_TINY)" {
     try mlx.requireGpu();
-    if (!@import("sushi_exl3").kernels.gemmNaxOn()) return error.SkipZigTest;
+    if (!@import("sushi_trellis").kernels.gemmNaxOn()) return error.SkipZigTest;
     const raw = std.c.getenv("DSV41_STQ_TINY") orelse return error.SkipZigTest;
     const dir = std.mem.span(raw);
     const a = testing.allocator;
@@ -425,7 +425,7 @@ test "dsv41 ledger: static ledger admits, releases at end, clears parked state, 
 
 test "dsv41 ledger: a joined request's end parks its state on its seat at the bytes the pool holds for it, the next turn takes the seat off the parked line, and admission's release gives every byte back (DSV41_STQ_TINY)" {
     try mlx.requireGpu();
-    if (!@import("sushi_exl3").kernels.gemmNaxOn()) return error.SkipZigTest;
+    if (!@import("sushi_trellis").kernels.gemmNaxOn()) return error.SkipZigTest;
     const raw = std.c.getenv("DSV41_STQ_TINY") orelse return error.SkipZigTest;
     const dir = std.mem.span(raw);
     const a = testing.allocator;
@@ -496,7 +496,7 @@ test "dsv41 ledger: a joined request's end parks its state on its seat at the by
 
 test "dsv41 ledger: cold miss on a taken larger LRU seat resets the evicted state at restoreEnd and cancelling before first forward parks zero bytes (DSV41_STQ_TINY)" {
     try mlx.requireGpu();
-    if (!@import("sushi_exl3").kernels.gemmNaxOn()) return error.SkipZigTest;
+    if (!@import("sushi_trellis").kernels.gemmNaxOn()) return error.SkipZigTest;
     const raw = std.c.getenv("DSV41_STQ_TINY") orelse return error.SkipZigTest;
     const dir = std.mem.span(raw);
     const a = testing.allocator;
@@ -555,7 +555,7 @@ test "dsv41 ledger: cold miss on a taken larger LRU seat resets the evicted stat
 
 test "dsv41 seats: empty st.n==0 and unpublished or short SSD-only requests park zero bytes, clear turn and orphan live, and never evict a healthy parked seat (DSV41_STQ_TINY)" {
     try mlx.requireGpu();
-    if (!@import("sushi_exl3").kernels.gemmNaxOn()) return error.SkipZigTest;
+    if (!@import("sushi_trellis").kernels.gemmNaxOn()) return error.SkipZigTest;
     const raw = std.c.getenv("DSV41_STQ_TINY") orelse return error.SkipZigTest;
     const dir = std.mem.span(raw);
     const a = testing.allocator;
@@ -653,7 +653,7 @@ test "dsv41 seats: empty st.n==0 and unpublished or short SSD-only requests park
 
 test "dsv41 ledger: restoreEnd resets a taken deep seat on lookup miss and trims on shorter rollback before dropping parked (DSV41_STQ_TINY)" {
     try mlx.requireGpu();
-    if (!@import("sushi_exl3").kernels.gemmNaxOn()) return error.SkipZigTest;
+    if (!@import("sushi_trellis").kernels.gemmNaxOn()) return error.SkipZigTest;
     const raw = std.c.getenv("DSV41_STQ_TINY") orelse return error.SkipZigTest;
     const dir = std.mem.span(raw);
     const a = testing.allocator;
@@ -819,7 +819,7 @@ test "dsv41 ledger: restoreEnd resets a taken deep seat on lookup miss and trims
 
 test "dsv41 ledger: a one-row Cooler load bills its parked state at heldBytes (point_slots, fixed owners, and pool size classes) matching engineHeld pool (DSV41_STQ_TINY)" {
     try mlx.requireGpu();
-    if (!@import("sushi_exl3").kernels.gemmNaxOn()) return error.SkipZigTest;
+    if (!@import("sushi_trellis").kernels.gemmNaxOn()) return error.SkipZigTest;
     const raw = std.c.getenv("DSV41_STQ_TINY") orelse return error.SkipZigTest;
     const dir = std.mem.span(raw);
     const a = testing.allocator;
@@ -858,7 +858,7 @@ test "dsv41 ledger: a one-row Cooler load bills its parked state at heldBytes (p
 
 test "dsv41 ledger: restoreEnd shrinks shorter live in-place rollbacks and drops unshrinkable oversized reserves to cold fallback (DSV41_STQ_TINY)" {
     try mlx.requireGpu();
-    if (!@import("sushi_exl3").kernels.gemmNaxOn()) return error.SkipZigTest;
+    if (!@import("sushi_trellis").kernels.gemmNaxOn()) return error.SkipZigTest;
     const raw = std.c.getenv("DSV41_STQ_TINY") orelse return error.SkipZigTest;
     const dir = std.mem.span(raw);
     const a = testing.allocator;
@@ -959,7 +959,7 @@ test "dsv41 ledger: restoreEnd shrinks shorter live in-place rollbacks and drops
 
 test "dsv41 parkState syncs before trimming so an in-flight async buffer is evicted and poolFree returns 0 (DSV41_STQ_TINY)" {
     try mlx.requireGpu();
-    if (!@import("sushi_exl3").kernels.gemmNaxOn()) return error.SkipZigTest;
+    if (!@import("sushi_trellis").kernels.gemmNaxOn()) return error.SkipZigTest;
     const raw = std.c.getenv("DSV41_STQ_TINY") orelse return error.SkipZigTest;
     const dir = std.mem.span(raw);
     const a = testing.allocator;
@@ -1017,7 +1017,7 @@ test "dsv41 parkState syncs before trimming so an in-flight async buffer is evic
 
 test "dsv41 restoreEnd single-row: cold miss and unshrinkable cold fallback clear live record and points (DSV41_STQ_TINY)" {
     try mlx.requireGpu();
-    if (!@import("sushi_exl3").kernels.gemmNaxOn()) return error.SkipZigTest;
+    if (!@import("sushi_trellis").kernels.gemmNaxOn()) return error.SkipZigTest;
     const raw = std.c.getenv("DSV41_STQ_TINY") orelse return error.SkipZigTest;
     const dir = std.mem.span(raw);
     const a = testing.allocator;
@@ -1105,7 +1105,7 @@ test "dsv41 restoreEnd single-row: cold miss and unshrinkable cold fallback clea
 
 test "dsv41 restoreEnd single-row: held > bill fallback reads dec_state even when slot.request is non-null (DSV41_STQ_TINY)" {
     try mlx.requireGpu();
-    if (!@import("sushi_exl3").kernels.gemmNaxOn()) return error.SkipZigTest;
+    if (!@import("sushi_trellis").kernels.gemmNaxOn()) return error.SkipZigTest;
     const raw = std.c.getenv("DSV41_STQ_TINY") orelse return error.SkipZigTest;
     const dir = std.mem.span(raw);
     const a = testing.allocator;

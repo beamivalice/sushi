@@ -3,7 +3,7 @@
 
 const std = @import("std");
 const testing = std.testing;
-const sushi_exl3 = @import("sushi_exl3");
+const sushi_trellis = @import("sushi_trellis");
 const mlx = @import("../mlx.zig");
 const api = @import("../tensor/api.zig");
 const attn_kernels = @import("../attn_kernels.zig");
@@ -1882,11 +1882,11 @@ pub fn projectJoinedStack(self: *Trunk, comptime kind: VerifyRowsKind, joined: m
     const shape = mlx.getShape(joined);
     const loop = qwen4_state.ofConst(self).loop;
     var outs: [names.len]mlx.mlx_array = undefined;
-    if (shape[1] > sushi_exl3.project_rows.ROWS_NAX_BF16_MAX and loop != null and loop.?.isActive()) {
+    if (shape[1] > sushi_trellis.project_rows.ROWS_NAX_BF16_MAX and loop != null and loop.?.isActive()) {
         var flat = mlx.mlx_array_new();
         defer _ = mlx.mlx_array_free(flat);
         try mlx.check(mlx.mlx_reshape(&flat, joined, &.{ shape[1], shape[2] }, 2, self.s));
-        try sushi_exl3.linear.linearSharedWith(self.s, flat, stack, dec, &outs, .{
+        try sushi_trellis.linear.linearSharedWith(self.s, flat, stack, dec, &outs, .{
             .rows = .{ .exact = true, .wide = true, .i8_row32 = false },
         });
         defer for (outs) |out| {
@@ -1940,10 +1940,10 @@ pub fn verifyRowsJoined(
     }
     if (total > max_rows) return null;
     // Past the rows launch the trellis GEMM serves, in other bytes than a row's own tick.
-    if (trellis and sushi_exl3.trunk.gemmRows(@intCast(total), self.wideRows())) return null;
+    if (trellis and sushi_trellis.trunk.gemmRows(@intCast(total), self.wideRows())) return null;
     // Joined trellis groups run every row total through one pipeline so n=3..15 compiles nothing late.
-    const joined_was = sushi_exl3.trunk.joinedRows(trellis);
-    defer _ = sushi_exl3.trunk.joinedRows(joined_was);
+    const joined_was = sushi_trellis.trunk.joinedRows(trellis);
+    defer _ = sushi_trellis.trunk.joinedRows(joined_was);
     const vec = mlx.mlx_vector_array_new_data(inputs.ptr, inputs.len);
     defer _ = mlx.mlx_vector_array_free(vec);
     var joined = mlx.mlx_array_new();

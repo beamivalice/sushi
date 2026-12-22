@@ -52,9 +52,9 @@ pub fn addRecipeEnv(d: *manifest.Digest) void {
         if (val) |v| d.add(std.mem.span(entry.canonical), std.mem.span(v));
     }
     if (device.gpuArchEnv()) |arch| d.add(gpu_arch_digest_key, arch);
-    d.addInt("int8_prefill", @intFromBool(@import("sushi_exl3").kernels.int8PrefillActive()));
-    d.addInt("int8_moe", @intFromBool(@import("sushi_exl3").kernels.int8MoeActive()));
-    d.addInt("routed_nax_off", @intFromBool(@import("sushi_exl3").kernels.routedNaxOff()));
+    d.addInt("int8_prefill", @intFromBool(@import("sushi_trellis").kernels.int8PrefillActive()));
+    d.addInt("int8_moe", @intFromBool(@import("sushi_trellis").kernels.int8MoeActive()));
+    d.addInt("routed_nax_off", @intFromBool(@import("sushi_trellis").kernels.routedNaxOff()));
 }
 
 /// Adds the KV quantization triple (`scheme`, `bits`, `group_size`) to a pipeline scope or warm-marker digest.
@@ -1115,7 +1115,7 @@ pub fn restoreWideEntries(a: std.mem.Allocator, map: *WideCache, entries: []cons
 }
 
 /// Encodes an optional STQ `Decode` descriptor into a stable `u32` for plan-envelope digest keys.
-pub fn stqDecodeCode(dec: ?@import("sushi_exl3").format.Decode) u32 {
+pub fn stqDecodeCode(dec: ?@import("sushi_trellis").format.Decode) u32 {
     const v = dec orelse return 0;
     const cb: u32 = @backingInt(v.codebook);
     const win: u32 = @backingInt(v.window);
@@ -1976,7 +1976,7 @@ test "pipelines: failed, off-root, or write-error second load never contaminates
 
 test "pipelines: stqDecodeCode, beginEnvelopeDigest, and hashStruct distinguish codes, joined clamps, KV, streaming, optionals, and unions" {
     const t = std.testing;
-    const format = @import("sushi_exl3").format;
+    const format = @import("sushi_trellis").format;
     const kv_cfg = @import("../kv_quant_config.zig").KVQuantConfig;
 
     try t.expectEqual(@as(u32, 0), stqDecodeCode(null));
@@ -2221,7 +2221,7 @@ test "pipelines: takeWarmMarker, recordWarmMarker, vision markers, and addCommon
 
 test "addRecipeEnv invalidates manifest digest when routed_nax_off toggles" {
     const t = std.testing;
-    const kernels = @import("sushi_exl3").kernels;
+    const kernels = @import("sushi_trellis").kernels;
     const prev = kernels.routed_nax_off_override;
     defer kernels.routed_nax_off_override = prev;
 

@@ -132,7 +132,7 @@ fn solo(xfm: *Trunk, req: *dsv.Request, ids: []const u32) !mlx.mlx_array {
     return xfm.forwardWith(&ctx, input);
 }
 
-const max_total_rows: usize = @intCast(@import("sushi_exl3").policy.NAX_WIDE_JOINED_MAX);
+const max_total_rows: usize = @intCast(@import("sushi_trellis").policy.NAX_WIDE_JOINED_MAX);
 
 const Sample = struct {
     xfm: *Trunk,
@@ -196,7 +196,7 @@ const Sample = struct {
         for (self.reqs[0..self.n_reqs], segs[0..self.n_reqs], 0..) |*req, *sg, i| {
             sg.* = .{ .request = req, .ids = ids[i * self.width ..][0..self.width] };
         }
-        const push_nax = if (self.nax_on and self.totalRows() > @as(usize, @intCast(@import("sushi_exl3").project_rows.PROJECT_ROWS_MAX))) self.m.pushRowsLmHeadNax(true) else null;
+        const push_nax = if (self.nax_on and self.totalRows() > @as(usize, @intCast(@import("sushi_trellis").project_rows.PROJECT_ROWS_MAX))) self.m.pushRowsLmHeadNax(true) else null;
         defer if (push_nax) |p| p.end();
         return serving.forwardRows(self.xfm, segs[0..self.n_reqs]);
     }
@@ -538,7 +538,7 @@ fn parseShape(v: []const u8) !struct { n: usize, w: usize } {
     const x = std.mem.indexOfScalar(u8, v, 'x') orelse return error.BadOpt;
     const n = try std.fmt.parseUnsigned(usize, v[0..x], 10);
     const w = try std.fmt.parseUnsigned(usize, v[x + 1 ..], 10);
-    const max_total: usize = @intCast(@import("sushi_exl3").policy.NAX_WIDE_JOINED_MAX);
+    const max_total: usize = @intCast(@import("sushi_trellis").policy.NAX_WIDE_JOINED_MAX);
     if (n == 0 or w == 0 or n > @import("dsv41_store.zig").max_joined_slots or n * w > max_total) return error.Dsv41RowsWidth;
     return .{ .n = n, .w = w };
 }

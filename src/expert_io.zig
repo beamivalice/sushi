@@ -11,7 +11,7 @@ const timeline = @import("timeline_trace.zig");
 const safetensors = @import("safetensors.zig");
 const catalog_mod = @import("checkpoint_catalog.zig");
 const expectError = @import("test_expect.zig").expectError;
-const layout = @import("sushi_exl3").group_layout;
+const layout = @import("sushi_trellis").group_layout;
 
 pub const align_bytes: usize = std.heap.page_size_max;
 
@@ -82,7 +82,7 @@ pub fn openFailureLine(buf: []u8, path: [:0]const u8, e: std.posix.E) []const u8
 pub const TileShape = struct { it: u32, ot: u32, n: u32 };
 
 /// Strided intra-span slice for on-the-fly TP slicing (`outer` strips of `piece` bytes spaced by `stride` bytes).
-pub const Strided = @import("sushi_exl3").pack.Strided;
+pub const Strided = @import("sushi_trellis").pack.Strided;
 
 pub const FillSpan = struct {
     file: u16,

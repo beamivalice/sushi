@@ -11,7 +11,7 @@ const host = @import("mlx_host");
 const Config = host.dsv41_config.Config;
 const eng = host.dsv41_engram;
 const st = @import("../core/safetensors.zig");
-const exl3 = @import("sushi_exl3");
+const exl3 = @import("sushi_trellis");
 const format = exl3.format;
 const tune = @import("tune_ops.zig");
 const tune_nax = @import("tune_nax.zig");
@@ -535,11 +535,11 @@ const Model = struct {
         const ot = b.output / 16;
         switch (b.order) {
             .pair_major => {
-                if (!std.mem.endsWith(u8, t.name, ".trellis_pm")) return error.Exl3TileOrderMismatch;
+                if (!std.mem.endsWith(u8, t.name, ".trellis_pm")) return error.TrellisTileOrderMismatch;
                 try t.check("U16", &.{ b.groups, ot / 2, it, 2, n });
             },
             .pack => {
-                if (!std.mem.endsWith(u8, t.name, ".trellis")) return error.Exl3TileOrderMismatch;
+                if (!std.mem.endsWith(u8, t.name, ".trellis")) return error.TrellisTileOrderMismatch;
                 try t.check("U16", if (grouped) &.{ b.groups, it, ot, n } else &.{ it, ot, n });
             },
         }
@@ -562,9 +562,9 @@ const Model = struct {
             const t = entry.value_ptr.*;
             try shard_holds.put(m.a, t.shard, {});
             if (parsed.pair_major) seen_major = true else seen_pack = true;
-            if (seen_major and seen_pack) return error.Exl3TileOrderMixed;
-            if (parsed.tileOrder() != order) return error.Exl3TileOrderMismatch;
-            if (t.shape.len > 5) return error.Exl3GroupGeometry;
+            if (seen_major and seen_pack) return error.TrellisTileOrderMixed;
+            if (parsed.tileOrder() != order) return error.TrellisTileOrderMismatch;
+            if (t.shape.len > 5) return error.TrellisGroupGeometry;
             var shape64: [5]u64 = undefined;
             for (t.shape, 0..) |dim, idx| shape64[idx] = dim;
             _ = try exl3.group_layout.trellisRate(
@@ -583,10 +583,10 @@ const Model = struct {
     fn code(m: *Model, base: Bytes) !?*Tensor {
         const pm = m.index.get(try fmt(m.alloc(), "{s}.trellis_pm", .{base}));
         const pk = m.index.get(try fmt(m.alloc(), "{s}.trellis", .{base}));
-        if (pm != null and pk != null) return error.Exl3TileOrderMixed;
+        if (pm != null and pk != null) return error.TrellisTileOrderMixed;
         return switch (m.expert_tile_order) {
-            .pair_major => if (pk != null) error.Exl3TileOrderMismatch else pm,
-            .pack => if (pm != null) error.Exl3TileOrderMismatch else pk,
+            .pair_major => if (pk != null) error.TrellisTileOrderMismatch else pm,
+            .pack => if (pm != null) error.TrellisTileOrderMismatch else pk,
         };
     }
     fn experts(m: *Model, l: usize, budget: *usize) ![]Group {
@@ -3419,13 +3419,13 @@ test "tune_host: DSv4.1 routed-code tile_order and shard stamp validation" {
         want: anyerror,
     };
     const cases = [_]Fault{
-        .{ .shard_tile_order = null, .want = error.Exl3ShardStampMismatch },
-        .{ .shard_tile_order = "pack", .want = error.Exl3ShardStampMismatch },
-        .{ .mix_expert_order = true, .want = error.Exl3TileOrderMixed },
-        .{ .expert_pack_order = true, .want = error.Exl3TileOrderMismatch },
-        .{ .expert_tile_order = null, .shard_tile_order = null, .want = error.Exl3TileOrderMismatch },
-        .{ .expert_tile_order = "rowmajor", .want = error.Exl3TileOrderUnsupported },
-        .{ .expert_tile_order = null, .expert_pack_order = true, .shard_tile_order = "pair_major", .want = error.Exl3ShardStampMismatch },
+        .{ .shard_tile_order = null, .want = error.TrellisShardStampMismatch },
+        .{ .shard_tile_order = "pack", .want = error.TrellisShardStampMismatch },
+        .{ .mix_expert_order = true, .want = error.TrellisTileOrderMixed },
+        .{ .expert_pack_order = true, .want = error.TrellisTileOrderMismatch },
+        .{ .expert_tile_order = null, .shard_tile_order = null, .want = error.TrellisTileOrderMismatch },
+        .{ .expert_tile_order = "rowmajor", .want = error.TrellisTileOrderUnsupported },
+        .{ .expert_tile_order = null, .expert_pack_order = true, .shard_tile_order = "pair_major", .want = error.TrellisShardStampMismatch },
     };
     const FaultJob = struct {
         tc: Fault,

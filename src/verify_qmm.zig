@@ -199,7 +199,7 @@ fn getVerifyQmmKernel(m: c_int, bn: c_int) !mlx.mlx_fast_metal_kernel {
 
 /// The int32 scalar `v` cached on Cooler's side (side 1, always reclaimed by `dropHostArrays(1)`).
 pub fn cachedScalarInt(v: c_int) error{ HostArrayRefused, CacheFillDry }!mlx.mlx_array {
-    return @import("sushi_exl3").side_cache.int(1, v);
+    return @import("sushi_trellis").side_cache.int(1, v);
 }
 
 pub const verifyQmmEnabled = nax_gate.verifyQmmEnabled;

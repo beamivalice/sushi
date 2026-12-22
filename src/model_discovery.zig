@@ -24,7 +24,7 @@ const expert_stream_store = @import("expert_stream/store.zig");
 const ngram_store = @import("ngram_store.zig");
 const expert_quant = @import("expert_quant.zig");
 const expert_io = @import("expert_io.zig");
-const sushi_exl3 = @import("sushi_exl3");
+const sushi_trellis = @import("sushi_trellis");
 const arch_config = @import("arch/config.zig");
 const model_mod = @import("model.zig");
 const shared_cell = @import("shared_cell.zig");
@@ -265,8 +265,8 @@ pub fn streamingIndexComplete(io: std.Io, allocator: std.mem.Allocator, model_di
         .intermediate = meta.moe_intermediate_size,
         .first_moe_layer = @intCast(meta.first_moe_layer),
         .last_moe_layer_excl = meta.last_moe_layer_excl,
-        .exl3_n = if (meta.expert_quant_rate) |r| r.n else 64,
-        .exl3_rates = meta.expert_quant_rates,
+        .trellis_n = if (meta.expert_quant_rate) |r| r.n else 64,
+        .trellis_rates = meta.expert_quant_rates,
         .tile_order = meta.expert_tile_order,
     };
     var dir = std.Io.Dir.openDirAbsolute(io, model_dir, .{}) catch return null;
@@ -322,7 +322,7 @@ pub fn streamingIndexComplete(io: std.Io, allocator: std.mem.Allocator, model_di
             var experts = expert_quant.QuantStore.openForLayout(allocator, model_dir, geometry, layout) catch return null;
             experts.deinit();
         },
-        .exl3_k4 => {
+        .trellis_k4 => {
             if (meta.has_ple and factsOf(meta.modelType()).expert_source == .language_model_banks) {
                 const has_bf16_shards = (ple_shards == 0 or fusedPleShardsComplete(allocator, raw, ple_shards)) and
                     bf16NgramShardsValid(allocator, model_dir, meta);
@@ -1194,15 +1194,15 @@ pub const StubMeta = struct {
     context_cap: u32 = 0,
     quant_bits: u32 = 0,
     expert_quant_present: bool = false,
-    expert_quant_rate: ?expert_quant.expert_exl3.Rate = null,
-    expert_quant_codebook: ?expert_quant.expert_exl3.Codebook = null,
+    expert_quant_rate: ?expert_quant.expert_trellis.Rate = null,
+    expert_quant_codebook: ?expert_quant.expert_trellis.Codebook = null,
     expert_quant_rates: ?u128 = null,
-    expert_tile_order: expert_quant.expert_exl3.TileOrder = .pack,
+    expert_tile_order: expert_quant.expert_trellis.TileOrder = .pack,
     trunk_quant_present: bool = false,
-    trunk_quant_rate: ?expert_quant.expert_exl3.Rate = null,
-    trunk_quant_codebook: ?expert_quant.expert_exl3.Codebook = null,
+    trunk_quant_rate: ?expert_quant.expert_trellis.Rate = null,
+    trunk_quant_codebook: ?expert_quant.expert_trellis.Codebook = null,
     mtp_quant_present: bool = false,
-    mtp_quant_codebook: ?expert_quant.expert_exl3.Codebook = null,
+    mtp_quant_codebook: ?expert_quant.expert_trellis.Codebook = null,
     /// The pack carries an `expert_quant` block: its routed experts are already
     /// packed, at widths this config does not state one number for.
     quantized_experts: bool = false,
@@ -1302,30 +1302,30 @@ pub fn parseStubMeta(allocator: std.mem.Allocator, config_json: []const u8, has_
         meta.expert_quant_present = true;
         meta.quantized_experts = q == .object;
     };
-    if (meta.quantized_experts) if (sushi_exl3.parseExpertQuant(root)) |spec| {
+    if (meta.quantized_experts) if (sushi_trellis.parseExpertQuant(root)) |spec| {
         meta.expert_quant_rate = spec.rate;
         meta.expert_quant_codebook = spec.codebook;
         meta.expert_quant_rates = spec.rates;
         meta.expert_tile_order = spec.tile_order;
     } else |_| {};
     if (root.get("expert_tile_order")) |to| {
-        if (to == .string) if (expert_quant.expert_exl3.TileOrder.fromName(to.string)) |ord| {
+        if (to == .string) if (expert_quant.expert_trellis.TileOrder.fromName(to.string)) |ord| {
             meta.expert_tile_order = ord;
         };
     }
     if (root.get("trunk_quant")) |b| if (b != .null) {
         meta.trunk_quant_present = true;
-        if (sushi_exl3.parseQuantBlock(b)) |spec| {
+        if (sushi_trellis.parseQuantBlock(b)) |spec| {
             meta.trunk_quant_rate = spec.rate;
             meta.trunk_quant_codebook = spec.codebook;
         } else |_| {}
     };
     if (root.get("mtp_quant")) |b| if (b != .null) {
         meta.mtp_quant_present = true;
-        if (sushi_exl3.parseQuantBlock(b)) |spec| {
+        if (sushi_trellis.parseQuantBlock(b)) |spec| {
             const tile_ok = if (b.object.get("tile_order")) |v| blk: {
                 if (v != .string) break :blk false;
-                const ord = expert_quant.expert_exl3.TileOrder.fromName(v.string) orelse break :blk false;
+                const ord = expert_quant.expert_trellis.TileOrder.fromName(v.string) orelse break :blk false;
                 break :blk ord != .pair_major;
             } else true;
             if (tile_ok) meta.mtp_quant_codebook = spec.codebook;
@@ -1611,7 +1611,7 @@ pub fn clearStubMetaCache(io: std.Io) void {
 pub fn applyStubQuantFields(cfg: *model_mod.ModelConfig, sm: *const StubMeta) void {
     if (sm.expert_quant_present) {
         if (sm.expert_quant_codebook) |cb| {
-            cfg.expert_layout = .exl3_k4;
+            cfg.expert_layout = .trellis_k4;
             cfg.expert_quant_codebook = cb;
         } else {
             cfg.expert_layout = .quantized_split;
@@ -2359,35 +2359,35 @@ test "parseStubMeta records presence and fails closed on legacy/invalid expert_q
     {
         const m = parseStubMeta(a, "{\"model_type\":\"qwen4_exp\",\"expert_quant\":{\"format\":\"exs\",\"k\":2.5,\"codebook\":\"spec1\"}}", true);
         try testing.expect(m.found and m.expert_quant_present and m.quantized_experts);
-        try testing.expectEqual(@as(?expert_quant.expert_exl3.Codebook, null), m.expert_quant_codebook);
+        try testing.expectEqual(@as(?expert_quant.expert_trellis.Codebook, null), m.expert_quant_codebook);
     }
     // Non-object expert_quant sets expert_quant_present with null codebook.
     {
         const m = parseStubMeta(a, "{\"model_type\":\"qwen4_exp\",\"expert_quant\":4}", true);
         try testing.expect(m.found and m.expert_quant_present and !m.quantized_experts);
-        try testing.expectEqual(@as(?expert_quant.expert_exl3.Codebook, null), m.expert_quant_codebook);
+        try testing.expectEqual(@as(?expert_quant.expert_trellis.Codebook, null), m.expert_quant_codebook);
     }
     // Invalid trunk_quant sets trunk_quant_present with null codebook (must not masquerade as affine trunk).
     {
         const m = parseStubMeta(a, "{\"model_type\":\"qwen4_exp\",\"trunk_quant\":{\"format\":\"stq\"}}", true);
         try testing.expect(m.found and m.trunk_quant_present);
-        try testing.expectEqual(@as(?expert_quant.expert_exl3.Codebook, null), m.trunk_quant_codebook);
+        try testing.expectEqual(@as(?expert_quant.expert_trellis.Codebook, null), m.trunk_quant_codebook);
     }
     // Valid EXL3 mtp_quant records codebook; pair_major and invalid mtp_quant leave codebook null with present=true.
     {
         const m = parseStubMeta(a, "{\"model_type\":\"qwen4_exp\",\"mtp_quant\":{\"format\":\"exl3\",\"k\":4,\"codebook\":\"mcg\",\"window\":15}}", true);
         try testing.expect(m.found and m.mtp_quant_present);
-        try testing.expectEqual(@as(?expert_quant.expert_exl3.Codebook, .mcg), m.mtp_quant_codebook);
+        try testing.expectEqual(@as(?expert_quant.expert_trellis.Codebook, .mcg), m.mtp_quant_codebook);
     }
     {
         const m = parseStubMeta(a, "{\"model_type\":\"qwen4_exp\",\"mtp_quant\":{\"format\":\"exl3\",\"k\":4,\"codebook\":\"alpha\",\"window\":15}}", true);
         try testing.expect(m.found and m.mtp_quant_present);
-        try testing.expectEqual(@as(?expert_quant.expert_exl3.Codebook, .alpha), m.mtp_quant_codebook);
+        try testing.expectEqual(@as(?expert_quant.expert_trellis.Codebook, .alpha), m.mtp_quant_codebook);
     }
     {
         const m = parseStubMeta(a, "{\"model_type\":\"qwen4_exp\",\"mtp_quant\":{\"format\":\"stq\",\"k\":4,\"codebook\":\"spec1\",\"window\":15,\"codebook_table\":\"spec1-w15\",\"codebook_digest\":\"37f72431\",\"tile_order\":\"pair_major\"}}", true);
         try testing.expect(m.found and m.mtp_quant_present);
-        try testing.expectEqual(@as(?expert_quant.expert_exl3.Codebook, null), m.mtp_quant_codebook);
+        try testing.expectEqual(@as(?expert_quant.expert_trellis.Codebook, null), m.mtp_quant_codebook);
     }
 }
 
@@ -3020,8 +3020,8 @@ test "streamingIndexComplete accepts Step-5 pair_major STQ pack without ngram_ta
     const pack_abs = try std.fmt.allocPrint(a, "{s}/step5-stq", .{root_abs});
     defer a.free(pack_abs);
 
-    // No ngram_table.bin present — Step-5 STQ must still discover as complete .exl3_k4.
-    try std.testing.expectEqual(@as(?expert_quant.Layout, .exl3_k4), streamingIndexComplete(io, a, pack_abs));
+    // No ngram_table.bin present — Step-5 STQ must still discover as complete .trellis_k4.
+    try std.testing.expectEqual(@as(?expert_quant.Layout, .trellis_k4), streamingIndexComplete(io, a, pack_abs));
     var res = try discoverModels(io, a, root_abs);
     defer res.deinit();
     try std.testing.expectEqual(@as(usize, 1), res.models.len);

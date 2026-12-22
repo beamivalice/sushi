@@ -1,4 +1,4 @@
-//! Manifest-driven test domain, host bucket, EXL3 area, and test-plan scheduling.
+//! Manifest-driven test domain, host bucket, Trellis area, and test-plan scheduling.
 //!
 //! Unfiltered configures (`-Dtest-filter` unset) never scrape implementation `.zig` files:
 //! each host bucket and MLX domain derives its file list solely from its own `src/tests*.zig`
@@ -17,7 +17,7 @@ pub const TestProfile = enum { auto, @"32g", @"80g", @"200g", off };
 
 pub const SlotCaps = struct { gpu: u32 = 0, pso: u32 = 0 };
 
-pub const TestModel = enum { qwen4, dsv41, step5, mistral5, exl3, enc };
+pub const TestModel = enum { qwen4, dsv41, step5, mistral5, trellis, enc };
 
 /// Steps with `weight >= long_pole_min_weight` launch in Wave 1 at t=0 (before `lint_step` finishes), so their RSS
 /// claim precedes fast/alone steps under `Maker.zig`'s shuffled graph and LIFO `memory_blocked_steps` stack.
@@ -100,7 +100,7 @@ pub const HostBucket = struct {
     run_gib: u64 = host_run_gib,
 };
 
-pub const Exl3Bin = struct {
+pub const TrellisBin = struct {
     area: []const u8,
     compile_gib: u64,
     run_gib: u64,
@@ -279,24 +279,24 @@ pub const alone_tests = [_]AloneTest{
     .{ .step = "kernels-late-by-size", .domain = "kernels", .file = "tensor/route_test", .name = "engine kernels a request's lengths pick by size:" },
 };
 
-const exl3_experts_kernels_nax_tests = [_]TestRef{
-    .{ .file = "expert_exl3_kernels_test", .name = "exl3 int8 nax parity matches f16 nax" },
-    .{ .file = "expert_exl3_kernels_test", .name = "exl3 row32 i8 & bf16: parity across tail M=1..32" },
-    .{ .file = "expert_exl3_kernels_test", .name = "exl3 row32 i8 & bf16: groups > 1 (4 and 8)" },
+const trellis_experts_kernels_nax_tests = [_]TestRef{
+    .{ .file = "expert_trellis_kernels_test", .name = "exl3 int8 nax parity matches f16 nax" },
+    .{ .file = "expert_trellis_kernels_test", .name = "exl3 row32 i8 & bf16: parity across tail M=1..32" },
+    .{ .file = "expert_trellis_kernels_test", .name = "exl3 row32 i8 & bf16: groups > 1 (4 and 8)" },
 };
 
-pub const exl3_test_bins = [_]Exl3Bin{
+pub const trellis_test_bins = [_]TrellisBin{
     .{
         .area = "experts",
         .compile_gib = 4,
         .run_gib = 6,
         .lane = .pso,
-        .files = &.{ "expert_exl3_kernels_test", "expert_exl3", "rate_groups_test", "project_rows", "coop_rows2", "prefill_grid", "sorted_windows", "geometry_5120x2304_test" },
+        .files = &.{ "expert_trellis_kernels_test", "expert_trellis", "rate_groups_test", "project_rows", "coop_rows2", "prefill_grid", "sorted_windows", "geometry_5120x2304_test" },
         .steps = &.{
-            .{ .name = "test-exl3-experts-groups", .group = "test-exl3-experts-groups", .rest = true, .run_gib = 3, .weight = 20 },
-            .{ .name = "test-exl3-experts-groups-rows", .group = "test-exl3-experts-groups", .files = &.{ "rate_groups_test", "project_rows" }, .run_gib = 6, .weight = 48 },
-            .{ .name = "test-exl3-experts-kernels", .group = "test-exl3-experts-kernels", .files = &.{"expert_exl3_kernels_test"}, .exclude_tests = &exl3_experts_kernels_nax_tests, .run_gib = 4, .weight = 42 },
-            .{ .name = "test-exl3-experts-kernels-nax", .group = "test-exl3-experts-kernels", .files = &.{"expert_exl3_kernels_test"}, .tests = &exl3_experts_kernels_nax_tests, .run_gib = 3, .weight = 24 },
+            .{ .name = "test-trellis-experts-groups", .group = "test-trellis-experts-groups", .rest = true, .run_gib = 3, .weight = 20 },
+            .{ .name = "test-trellis-experts-groups-rows", .group = "test-trellis-experts-groups", .files = &.{ "rate_groups_test", "project_rows" }, .run_gib = 6, .weight = 48 },
+            .{ .name = "test-trellis-experts-kernels", .group = "test-trellis-experts-kernels", .files = &.{"expert_trellis_kernels_test"}, .exclude_tests = &trellis_experts_kernels_nax_tests, .run_gib = 4, .weight = 42 },
+            .{ .name = "test-trellis-experts-kernels-nax", .group = "test-trellis-experts-kernels", .files = &.{"expert_trellis_kernels_test"}, .tests = &trellis_experts_kernels_nax_tests, .run_gib = 3, .weight = 24 },
         },
     },
     .{ .area = "trunk", .compile_gib = 2, .run_gib = 4, .cut = true, .weight = 26, .files = &.{ "linear", "trunk", "trunk_gemm" } },
@@ -778,14 +778,14 @@ pub fn planDomainSteps(
     return out.items;
 }
 
-/// Plans all run steps for one EXL3 area binary from `area.files` (zero `src/exl3` scraping on unfiltered runs).
-pub fn planExl3Steps(b: *std.Build, area: Exl3Bin, user: ?[]const []const u8, known: ?*TestRuns) []const PlannedStep {
-    const bin_name = b.fmt("test-exl3-{s}", .{area.area});
+/// Plans all run steps for one Trellis area binary from `area.files` (zero `src/trellis` scraping on unfiltered runs).
+pub fn planTrellisSteps(b: *std.Build, area: TrellisBin, user: ?[]const []const u8, known: ?*TestRuns) []const PlannedStep {
+    const bin_name = b.fmt("test-trellis-{s}", .{area.area});
     var planned: std.ArrayList(PlannedStep) = .empty;
     if (area.steps.len == 0) {
         if (known) |r| r.registerKnown(bin_name, .{ null, null, null });
         if (user) |u| {
-            if (!filesMatchUserFilter(b, "src/exl3", area.files, "", u)) return &.{};
+            if (!filesMatchUserFilter(b, "src/trellis", area.files, "", u)) return &.{};
         }
         planned.append(b.allocator, .{
             .name = bin_name,
@@ -799,7 +799,7 @@ pub fn planExl3Steps(b: *std.Build, area: Exl3Bin, user: ?[]const []const u8, kn
 
     var rest_count: usize = 0;
     for (area.steps) |s| {
-        if (s.again) std.debug.panic("{s}'s step {s}: exl3 run steps do not support .again", .{ bin_name, s.name });
+        if (s.again) std.debug.panic("{s}'s step {s}: trellis run steps do not support .again", .{ bin_name, s.name });
         if (s.rest) rest_count += 1;
         var select_buf: std.ArrayList(u8) = .empty;
         var step_files: std.ArrayList([]const u8) = .empty;
@@ -820,7 +820,7 @@ pub fn planExl3Steps(b: *std.Build, area: Exl3Bin, user: ?[]const []const u8, kn
         if (step_files.items.len == 0) continue;
         if (known) |r| r.registerKnown(s.name, .{ s.group, bin_name, null });
         if (user) |u| {
-            if (!filesMatchUserFilter(b, "src/exl3", step_files.items, select_buf.items, u)) continue;
+            if (!filesMatchUserFilter(b, "src/trellis", step_files.items, select_buf.items, u)) continue;
         }
         planned.append(b.allocator, .{
             .name = s.name,
@@ -1009,11 +1009,11 @@ test "split steps claim listed files while .rest claims the rest, and -Dtest-ste
 
     // Registered host-only or filter-pruned steps remain known to -Dtest-step / -Dtest-skip-step validation
     // while typos are still rejected.
-    var known_runs: TestRuns = .{ .b = undefined, .log = null, .fixture_cut = false, .skip = &.{"test-qwen"}, .only = &.{"test-exl3-policy-host"} };
+    var known_runs: TestRuns = .{ .b = undefined, .log = null, .fixture_cut = false, .skip = &.{"test-qwen"}, .only = &.{"test-trellis-policy-host"} };
     defer known_runs.known.deinit(std.testing.allocator);
-    known_runs.registerKnownAlloc(std.testing.allocator, "test-exl3-policy-host", .{ "test-host", null, null });
+    known_runs.registerKnownAlloc(std.testing.allocator, "test-trellis-policy-host", .{ "test-host", null, null });
     known_runs.registerKnownAlloc(std.testing.allocator, "test-qwen-core", .{ "test-qwen-core", "test-qwen", null });
-    try std.testing.expect(known_runs.isKnownStep("test-exl3-policy-host"));
+    try std.testing.expect(known_runs.isKnownStep("test-trellis-policy-host"));
     try std.testing.expect(known_runs.isKnownStep("test-host"));
     try std.testing.expect(known_runs.isKnownStep("test-qwen"));
     try std.testing.expect(!known_runs.isKnownStep("no-such-step"));
@@ -1102,7 +1102,7 @@ test "wave-1 long-pole steps balance pso/gpu lanes and fit within the 72 GiB M5 
             if (t.lane == .pso) wave1_pso += 1 else if (t.lane == .gpu) wave1_gpu += 1;
         }
     }
-    for (exl3_test_bins) |a| {
+    for (trellis_test_bins) |a| {
         if (a.steps.len == 0) {
             if (a.weight >= long_pole_min_weight) {
                 wave1_gib += if (a.cut) cut_run_gib else a.run_gib;
@@ -1140,7 +1140,7 @@ test "resolveSlotCaps maps profiles, single-step auto bypass, and explicit overr
     try std.testing.expectEqual(SlotCaps{ .gpu = 4, .pso = 0 }, resolveSlotCaps(.auto, 4, null, true));
 }
 
-test "resource lanes classify pso and gpu steps accurately across domains, alone_tests, and exl3" {
+test "resource lanes classify pso and gpu steps accurately across domains, alone_tests, and trellis" {
     for (alone_tests) |t| try std.testing.expectEqual(Lane.pso, t.lane);
     for (test_domains) |d| {
         const expected_domain: Lane = if (std.mem.eql(u8, d.name, "cooler") or
@@ -1158,7 +1158,7 @@ test "resource lanes classify pso and gpu steps accurately across domains, alone
             }
         }
     }
-    for (exl3_test_bins) |a| {
+    for (trellis_test_bins) |a| {
         if (std.mem.eql(u8, a.area, "trunk")) {
             try std.testing.expectEqual(Lane.gpu, a.lane);
         } else {

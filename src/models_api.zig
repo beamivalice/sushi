@@ -53,7 +53,7 @@ const request_admission = @import("request_admission.zig");
 const Conn = http_conn.Conn;
 
 pub fn modelQuantizationLabel(allocator: std.mem.Allocator, config: *const model_mod.ModelConfig) ![]u8 {
-    if (config.expert_layout == .exl3_k4) {
+    if (config.expert_layout == .trellis_k4) {
         var rate_buf: [8]u8 = undefined;
         var trunk_buf: [40]u8 = undefined;
         const k = config.expert_quant_rate.kText(&rate_buf);
@@ -751,7 +751,7 @@ fn renderModelSnapshot(
             const dims_part: []const u8 = if (sm.found) blk: {
                 const quantization = try modelQuantizationLabel(allocator, &.{
                     .quant_bits = sm.quant_bits,
-                    .expert_layout = if (sm.expert_quant_rate != null) .exl3_k4 else .bf16_fused,
+                    .expert_layout = if (sm.expert_quant_rate != null) .trellis_k4 else .bf16_fused,
                     .expert_quant_rate = sm.expert_quant_rate orelse .{ .n = 64 },
                     .expert_quant_codebook = sm.expert_quant_codebook orelse .mul1,
                     .trunk_quant_rate = sm.trunk_quant_rate,
@@ -2377,7 +2377,7 @@ fn testQuantizationModelRow(comptime model_type: []const u8, k: ?u8, expected: [
     const raw = try std.fmt.allocPrint(t.allocator, "{{\"model_type\":\"{s}\",\"quantization\":{{\"bits\":8,\"group_size\":64}}{s}}}", .{ model_type, expert });
     defer t.allocator.free(raw);
     try tmp.dir.writeFile(io, .{ .sub_path = "config.json", .data = raw });
-    const cfg = model_mod.ModelConfig{ .model_type = model_type, .quant_bits = 8, .expert_layout = if (k != null) .exl3_k4 else .quantized_split, .expert_quant_rate = .{ .n = if (k) |rate| rate * 16 else 64 } };
+    const cfg = model_mod.ModelConfig{ .model_type = model_type, .quant_bits = 8, .expert_layout = if (k != null) .trellis_k4 else .quantized_split, .expert_quant_rate = .{ .n = if (k) |rate| rate * 16 else 64 } };
     if (loaded) {
         const label = try modelQuantizationLabel(t.allocator, &cfg);
         defer t.allocator.free(label);
@@ -2438,7 +2438,7 @@ fn testStqLabel(trunk_k: ?u8, expected: []const u8) !void {
     const cfg = model_mod.ModelConfig{
         .model_type = "qwen4_exp",
         .quant_bits = 8,
-        .expert_layout = .exl3_k4,
+        .expert_layout = .trellis_k4,
         .expert_quant_rate = .{ .n = 80 },
         .expert_quant_codebook = .spec1,
         .trunk_quant_rate = if (trunk_k) |k| .{ .n = @as(u32, k) * 16 } else null,
@@ -3247,7 +3247,7 @@ test "models_api: /props settings.loop and /v1/models meta.loop expose loop stat
         var exl3_cfg = model_mod.ModelConfig{
             .model_type = "qwen4_exp",
             .quant_bits = 8,
-            .expert_layout = .exl3_k4,
+            .expert_layout = .trellis_k4,
             .expert_quant_codebook = .mcg,
             .loop = .{ .baked_available = true },
         };

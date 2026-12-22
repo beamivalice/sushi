@@ -829,7 +829,7 @@ test "step5 mtp: step5_drafter slot contract, Rounds instantiation, and rollback
 
 test "step5 drafter: widthExact and copyArm stay enabled under --expert-cache-bias" {
     try mlx.requireGpu();
-    const exl3 = @import("sushi_exl3");
+    const exl3 = @import("sushi_trellis");
     const was = api.engine.enabled;
     api.engine.enabled = true;
     defer test_support.restoreEngine(was);
@@ -908,7 +908,7 @@ test "step5 mtp: 32-row grouped MTP-3 verify (8x4 and 16x2) and 24-row draftBatc
 
     const m = step5_state.ofConst(cooler.xfm).model.?;
     const joined = @import("step5_plan.zig").joinedRows(&cooler.config);
-    const on_nax = @import("sushi_exl3").kernels.gemmNaxOn();
+    const on_nax = @import("sushi_trellis").kernels.gemmNaxOn();
     try testing.expectEqual(@as(usize, if (on_nax) 64 else 16), joined);
     try testing.expectEqual(@as(?usize, fwd.max_joined_slots), @import("step5_sched.zig").rowCap(&cooler.config));
     try testing.expectEqual(@as(c_int, fwd.max_joined_slots), m.logits_rows);
@@ -1535,7 +1535,7 @@ test "step5 mtp: end-to-end Cooler speculative rounds and grouped MTP-3 match se
             contract.Served.scheduler.cullDecoding(&sv.sch);
         }
         try testing.expect(step5_state.group_ticks_for_test > group_ticks0);
-        const on_nax = @import("sushi_exl3").kernels.gemmNaxOn();
+        const on_nax = @import("sushi_trellis").kernels.gemmNaxOn();
         for (slots[0..made], [_][]const u32{ serial_greedy.items, serial_p2.items, serial_p3.items }) |s, want| {
             try testing.expect(s.error_code == null);
             const g = &s.legacy_gen.?;
@@ -2099,13 +2099,13 @@ test "step5 mtp: resident joinedRows is 64 on NAX and 16 on SIMD while rowCap st
     var cfg = @import("../model.zig").ModelConfig{ .model_type = "step5_vl" };
     cfg.expert_resident = true;
     {
-        const scope = @import("sushi_exl3").device.forceMatrix(false);
+        const scope = @import("sushi_trellis").device.forceMatrix(false);
         defer scope.end();
         try testing.expectEqual(@as(usize, 16), @import("step5_plan.zig").joinedRows(&cfg));
         try testing.expectEqual(@as(?usize, fwd.max_joined_slots), @import("step5_sched.zig").rowCap(&cfg));
     }
     {
-        const scope = @import("sushi_exl3").device.forceMatrix(true);
+        const scope = @import("sushi_trellis").device.forceMatrix(true);
         defer scope.end();
         try testing.expectEqual(@as(usize, 64), @import("step5_plan.zig").joinedRows(&cfg));
         try testing.expectEqual(@as(?usize, fwd.max_joined_slots), @import("step5_sched.zig").rowCap(&cfg));

@@ -1270,12 +1270,12 @@ pub fn mtpProjectionRows(self: *Trunk, x: mlx.mlx_array, lin: *const Linear, lm_
             }
         },
         .trellis => {
-            if (n >= 2 and !@import("sushi_exl3").trunk.gemmRows(n, self.wideRows())) {
+            if (n >= 2 and !@import("sushi_trellis").trunk.gemmRows(n, self.wideRows())) {
                 if (comptime @import("builtin").is_test) {
                     if (lm_head) trunk.head_rows_for_test +%= trunk_kernels.rowsOf(x);
                 }
-                const joined_was = @import("sushi_exl3").trunk.joinedRows(true);
-                defer _ = @import("sushi_exl3").trunk.joinedRows(joined_was);
+                const joined_was = @import("sushi_trellis").trunk.joinedRows(true);
+                defer _ = @import("sushi_trellis").trunk.joinedRows(joined_was);
                 return try self.qmatmul(x, lin);
             }
         },

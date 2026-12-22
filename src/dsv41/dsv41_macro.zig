@@ -13,7 +13,7 @@ const bills_machine = @import("../billing/machine.zig");
 const bills_policy = @import("../billing/policy.zig");
 const transient_peak = @import("../transient_peak.zig");
 const expert_stream = @import("../expert_stream.zig");
-const exl3 = @import("sushi_exl3");
+const exl3 = @import("sushi_trellis");
 const GemmScope = exl3.linear.GemmScope;
 
 const dsv41_model = @import("dsv41_model.zig");

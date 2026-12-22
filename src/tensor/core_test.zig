@@ -3906,7 +3906,7 @@ test "core: Tensor.row_contiguous cached flag matches computeRowContiguous acros
 
 test "SideCache.put refuses arena-active modes so D97 arena stores never escape into process caches" {
     const t = std.testing;
-    const exl3 = @import("sushi_exl3");
+    const exl3 = @import("sushi_trellis");
     var cache: exl3.side_cache.SideCache(u32, 2) = .{};
     defer cache.deinit();
 
@@ -3935,7 +3935,7 @@ test "SideCache.put refuses arena-active modes so D97 arena stores never escape 
 test "exl3 linear.gemmInputs refuses arena-active cache miss without GemmScope and allows GemmScope inside wide arena" {
     const t = std.testing;
     try mlx.requireGpu();
-    const exl3 = @import("sushi_exl3");
+    const exl3 = @import("sushi_trellis");
     const was = mlx.engine.enabled;
     mlx.engine.enable();
     defer {

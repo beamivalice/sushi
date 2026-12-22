@@ -409,7 +409,7 @@ pub fn modelDiskBytesFromCatalog(catalog: *const CheckpointCatalog) u64 {
 pub fn openLoadCatalog(io: std.Io, allocator: std.mem.Allocator, model_dir: []const u8, config: *const ModelConfig) ?CheckpointCatalog {
     return CheckpointCatalog.openWithOptions(allocator, io, model_dir, .{
         .scan_subdirs = config.pack_revision != null,
-        .tolerate_bad_index = config.expert_layout != .exl3_k4,
+        .tolerate_bad_index = config.expert_layout != .trellis_k4,
     }) catch null;
 }
 
@@ -553,7 +553,7 @@ test "a drafting head streams beside the experts only for the layouts its arch r
         if (@import("../arch/vtable.zig").ofModelType(r.model_type) == null) continue;
         const config = ModelConfig{ .model_type = r.model_type };
         for (std.enums.values(expert_plan.quant.Layout)) |layout| {
-            const want = (layout == .exl3_k4 and r.exl3) or (layout == .mxfp4_w123 and r.mxfp4_w123);
+            const want = (layout == .trellis_k4 and r.exl3) or (layout == .mxfp4_w123 and r.mxfp4_w123);
             try testing.expectEqual(want, headLayoutSupported(&config, layout));
         }
     }
@@ -619,7 +619,7 @@ test "a model-settings kv_quant an arch cannot store is dropped at stamping, nev
 
 test "a saved expert_cache_bias auto on a model without cache_bias_auto falls back to medium (or null without cache_bias)" {
     if (@import("../arch/meta.zig").ofModelType("hy_v4_flash") != null) {
-        var hy = ModelConfig{ .model_type = "hy_v4_flash", .expert_layout = .exl3_k4 };
+        var hy = ModelConfig{ .model_type = "hy_v4_flash", .expert_layout = .trellis_k4 };
         applyModelSettings(&hy, .{ .expert_cache_bias = .{ .preset = .auto } });
         try testing.expectEqual(@as(?model_settings.ExpertCacheBias, .{ .preset = .medium }), hy.overrides.expert_cache_bias);
         applyModelSettings(&hy, .{ .expert_cache_bias = .{ .preset = .low } });
@@ -629,7 +629,7 @@ test "a saved expert_cache_bias auto on a model without cache_bias_auto falls ba
         try testing.expect(hy_bf16.overrides.expert_cache_bias == null);
     }
     if (@import("../arch/meta.zig").ofModelType("step5_vl") != null) {
-        var s5 = ModelConfig{ .model_type = "step5_vl", .expert_layout = .exl3_k4 };
+        var s5 = ModelConfig{ .model_type = "step5_vl", .expert_layout = .trellis_k4 };
         applyModelSettings(&s5, .{ .expert_cache_bias = .{ .preset = .auto } });
         try testing.expectEqual(@as(?model_settings.ExpertCacheBias, .{ .preset = .medium }), s5.overrides.expert_cache_bias);
     }
@@ -639,7 +639,7 @@ test "a saved expert_cache_bias auto on a model without cache_bias_auto falls ba
         try testing.expect(glm.overrides.expert_cache_bias == null);
     }
     if (@import("../arch/meta.zig").ofModelType("qwen4_exp") != null) {
-        var qw = ModelConfig{ .model_type = "qwen4_exp", .expert_layout = .exl3_k4 };
+        var qw = ModelConfig{ .model_type = "qwen4_exp", .expert_layout = .trellis_k4 };
         applyModelSettings(&qw, .{ .expert_cache_bias = .{ .preset = .auto } });
         try testing.expectEqual(@as(?model_settings.ExpertCacheBias, .{ .preset = .auto }), qw.overrides.expert_cache_bias);
     }
@@ -1125,7 +1125,7 @@ test "model_load/settings: loop launch flags refuse non-loop arches end-to-end, 
             var exl3_cfg = ModelConfig{
                 .model_type = "qwen4_exp",
                 .quant_bits = 8,
-                .expert_layout = .exl3_k4,
+                .expert_layout = .trellis_k4,
                 .expert_quant_codebook = cb,
             };
             try testing.expect(arch_flags.supportsLoop(&exl3_cfg));
@@ -1140,7 +1140,7 @@ test "model_load/settings: loop launch flags refuse non-loop arches end-to-end, 
         server_state.shared().loop_flag = .{};
         var stq = ModelConfig{
             .model_type = "qwen4_exp",
-            .expert_layout = .exl3_k4,
+            .expert_layout = .trellis_k4,
             .expert_quant_codebook = .spec1,
         };
         try testing.expect(arch_flags.supportsLoop(&stq));

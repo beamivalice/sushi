@@ -17,8 +17,8 @@
 # `device.state_cell` inline consumer cache (same pattern as `Shared(T).cached` in standalone `sushi_device` module)
 ~^device\.state_cell\.cached$
 
-# Pure deterministic mathematical memoization tables for `expert_exl3.maxAbsWeight(dec, rate)`
-~^expert_exl3\.max_abs_(scalar|pair1|tabled)_cache$
+# Pure deterministic mathematical memoization tables for `expert_trellis.maxAbsWeight(dec, rate)`
+~^expert_trellis\.max_abs_(scalar|pair1|tabled)_cache$
 
 # Read-once environment caches (every unit reads the same immutable process environment)
 ~(_env$|_env_cached$|\.env_cache$|\.Env\.on$)

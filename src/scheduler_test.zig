@@ -2980,7 +2980,7 @@ test "an explicit load of a failed model refused at its claim keeps the stored f
     defer reg.deinit();
     const target = try reg.registerStub("b", dir, 10);
     reg.mutex.lockUncancelable(io);
-    reg.markErrorLocked(target, "Exl3ShardStampMismatch");
+    reg.markErrorLocked(target, "TrellisShardStampMismatch");
     reg.mutex.unlock(io);
     var sch = coldLoadTestScheduler(reg);
     defer sch.admin.deinit(testing.allocator);
@@ -2997,7 +2997,7 @@ test "an explicit load of a failed model refused at its claim keeps the stored f
     reg.load_gate = Gate.check;
     try expectError(error.PackDownloading, sch.ensureLoadedFresh("b", null));
     try testing.expectEqual(model_registry_mod.LoadState.error_state, target.state);
-    try testing.expectEqualStrings("Exl3ShardStampMismatch", target.error_name.?);
+    try testing.expectEqualStrings("TrellisShardStampMismatch", target.error_name.?);
     try testing.expectEqual(@as(u32, 0), target.refcount.load(.acquire));
 }
 
@@ -3107,7 +3107,7 @@ test "an explicit retry whose load turns ready before it is marked posted frees 
     defer reg.deinit();
     const target = try reg.registerStub("b", dir, 10);
     reg.mutex.lockUncancelable(io);
-    reg.markErrorLocked(target, "Exl3ShardStampMismatch");
+    reg.markErrorLocked(target, "TrellisShardStampMismatch");
     reg.mutex.unlock(io);
     var sch = coldLoadTestScheduler(reg);
     defer sch.admin.deinit(testing.allocator);
@@ -3212,7 +3212,7 @@ test "a setting saved while an explicit retry holds its claim ends the stored fa
     defer reg.deinit();
     const target = try reg.registerStub("b", dir, 10);
     reg.mutex.lockUncancelable(io);
-    reg.markErrorLocked(target, "Exl3ShardStampMismatch");
+    reg.markErrorLocked(target, "TrellisShardStampMismatch");
     reg.mutex.unlock(io);
     var sch = coldLoadTestScheduler(reg);
     defer sch.admin.deinit(testing.allocator);
@@ -5947,7 +5947,7 @@ test "releaseRequestState frees Cooler slot KV, SSM/QSA, and Generator GPU state
         .model_type = "qwen4_exp",
         .num_hidden_layers = 2,
         .full_attention_interval = 2,
-        .expert_layout = .exl3_k4,
+        .expert_layout = .trellis_k4,
         .expert_quant_codebook = .spec1,
     };
     cfg.static_ledger = &led;

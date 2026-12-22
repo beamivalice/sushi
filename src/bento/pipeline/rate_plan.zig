@@ -3,8 +3,8 @@
 //! widest pair first (gate/up, then down), each group's experts in ascending id order, so the group order and
 //! the router's row order are a function of the plan alone.
 const std = @import("std");
-const format = @import("sushi_exl3").format;
-const max_groups = @import("sushi_exl3").group_layout.max_groups;
+const format = @import("sushi_trellis").format;
+const max_groups = @import("sushi_trellis").group_layout.max_groups;
 const convert = @import("convert.zig");
 const encode = @import("../codecs/call.zig").encode;
 const expectError = @import("../core/test_expect.zig").expectError;

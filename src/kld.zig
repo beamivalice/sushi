@@ -1713,7 +1713,7 @@ test "kld: the argument parser reads every flag and refuses an unknown one" {
         defer model_settings_mod.shared().expert_cache_bias_flag = saved;
         model_settings_mod.shared().expert_cache_bias_flag = null;
         if (explicit_off.cache_bias) |b| model_settings_mod.shared().expert_cache_bias_flag = b;
-        const cfg = model_mod.ModelConfig{ .model_type = "deepseek_v41", .expert_layout = .exl3_k4, .overrides = .{ .expert_cache_bias = .{ .preset = .medium } } };
+        const cfg = model_mod.ModelConfig{ .model_type = "deepseek_v41", .expert_layout = .trellis_k4, .overrides = .{ .expert_cache_bias = .{ .preset = .medium } } };
         try testing.expectEqual(@as(f32, 0), cfg.effectiveExpertCacheBias());
     }
     try expectError(error.BadFlagValue, parseArgs(&.{ "compare", "--model", "/m", "--fixture", "/f", "--expert-cache-bias", "med" }));

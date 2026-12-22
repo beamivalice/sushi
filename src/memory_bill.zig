@@ -430,7 +430,7 @@ pub const Report = struct {
 
 // ── Pure MLX-Free Catalog Weight Accounting ──
 
-const pad_prefix = @import("sushi_exl3").group_layout.pad_prefix;
+const pad_prefix = @import("sushi_trellis").group_layout.pad_prefix;
 
 fn unindexedCatalogSplit(
     catalog: *const CheckpointCatalog,

@@ -33,7 +33,7 @@ pub fn prepare(a: std.mem.Allocator, config: *model_mod.ModelConfig, dir: []cons
 /// While on, the load's expand probe serves the arm its parse did not guess (`dsv41_config.Config.wide_arms`), so a
 /// config that kept the guess prices a wide forward the model does not run.
 pub fn armsAgainstParse(on: bool) void {
-    @import("dsv41_kernels.zig").shared().hc_expand_probe_override = if (on) !@import("sushi_exl3").kernels.gemmNaxOn() else null;
+    @import("dsv41_kernels.zig").shared().hc_expand_probe_override = if (on) !@import("sushi_trellis").kernels.gemmNaxOn() else null;
 }
 
 /// What each layer's row stores of the state the model runs hold now: the rows of their buffers (0 where a layer keeps

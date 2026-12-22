@@ -4,8 +4,8 @@ const mlx = @import("mlx.zig");
 const log = @import("log.zig");
 const expert_quant = @import("expert_quant.zig");
 const pack_revision_mod = @import("pack_stamp.zig");
-const exl3_spec = @import("sushi_exl3_spec");
-const expert_exl3 = exl3_spec;
+const trellis_spec = @import("sushi_trellis_spec");
+const expert_trellis = trellis_spec;
 const tokenizer_mod = @import("text/tokenizer.zig");
 const kv_quant_mod = @import("kv_quant.zig");
 const engram_store = @import("engram_store_types.zig");
@@ -363,22 +363,22 @@ pub const ModelConfig = struct {
     expert_key_prefix: ?[]const u8 = null,
     /// The arch routes in groups of at most a layer's cache slots (`expert_store.Geometry.union_within_cache`).
     expert_union_within_cache: bool = false,
-    expert_quant_rate: expert_exl3.Rate = .{ .n = 64 },
-    expert_quant_codebook: expert_exl3.Codebook = .mul1,
-    expert_quant_window: expert_exl3.Window = .w16,
+    expert_quant_rate: expert_trellis.Rate = .{ .n = 64 },
+    expert_quant_codebook: expert_trellis.Codebook = .mul1,
+    expert_quant_window: expert_trellis.Window = .w16,
     expert_quant_table: ?u8 = null,
     /// The bank rates the pack's codebook table has a row for (bit n/2); null admits every rate.
     expert_quant_rates: ?u128 = null,
-    expert_tile_order: expert_exl3.TileOrder = .pack,
+    expert_tile_order: expert_trellis.TileOrder = .pack,
     /// The most rate groups one layer's routed experts span (`<proj>.g<i>` in the pack index); 1 for an ungrouped pack.
     expert_rate_groups: u8 = 1,
     /// How the trunk projections a pack stores as trellis banks decode (`trunk_quant`); null for an all-affine trunk.
-    trunk_quant: ?expert_exl3.Decode = null,
+    trunk_quant: ?expert_trellis.Decode = null,
     /// The trunk banks' rate (`trunk_quant.k`), for the pack's label; null for an all-affine trunk.
-    trunk_quant_rate: ?expert_exl3.Rate = null,
+    trunk_quant_rate: ?expert_trellis.Rate = null,
     /// Optional routed-expert quantization spec for the MTP head when its banks differ from `expert_quant`
     /// (e.g. a K=4 `spec1` MTP head beside K=2.5 `pair1` trunk experts); null inherits `expert_quant`.
-    mtp_expert_quant: ?exl3_spec.Spec = null,
+    mtp_expert_quant: ?trellis_spec.Spec = null,
     expert_source_dir: ?[]u8 = null,
     /// `SUSHI_NGRAM_BF16_DIR`: serve the PLE n-gram table from the ORIGINAL bf16
     /// shards in this HF checkpoint dir instead of the pack's quantized `ngram_table.bin`
@@ -1415,8 +1415,8 @@ pub const ModelConfig = struct {
             .first_moe_layer = first_moe,
             .last_moe_layer_excl = self.last_moe_layer_excl,
             .moe_layer_count = if (self.moe_layer_count) |n| (std.math.cast(u16, n) orelse return error.InvalidExpertGeometry) else null,
-            .exl3_n = self.expert_quant_rate.n,
-            .exl3_rates = self.expert_quant_rates,
+            .trellis_n = self.expert_quant_rate.n,
+            .trellis_rates = self.expert_quant_rates,
             .tile_order = self.expert_tile_order,
             .shape = self.expert_shape,
             .drop_n = self.drop_expert,
@@ -1445,8 +1445,8 @@ pub const ModelConfig = struct {
             .first_moe_layer = std.math.cast(u16, self.first_k_dense_replace) orelse std.math.maxInt(u16),
             .last_moe_layer_excl = self.last_moe_layer_excl,
             .moe_layer_count = if (self.moe_layer_count) |n| std.math.cast(u16, n) else null,
-            .exl3_n = self.expert_quant_rate.n,
-            .exl3_rates = self.expert_quant_rates,
+            .trellis_n = self.expert_quant_rate.n,
+            .trellis_rates = self.expert_quant_rates,
             .tile_order = self.expert_tile_order,
             .shape = self.expert_shape,
             .drop_n = self.drop_expert,
@@ -1477,7 +1477,7 @@ pub const ModelConfig = struct {
         const facts = arch_config.facts(self) orelse arch_config.Facts{};
         if (arch_config.expertStream(self).resident_only) return false;
         if (facts.streams_experts) return true;
-        if (self.expert_layout == .exl3_k4) return false;
+        if (self.expert_layout == .trellis_k4) return false;
         if (!self.supportsExpertStreaming()) return false;
         if (self.expert_layout == .mxfp4_individual or self.expert_layout == .mxfp4_w123) return true;
         return self.quant_bits == 0 and !facts.resident_bf16;
@@ -1485,12 +1485,12 @@ pub const ModelConfig = struct {
 
     /// A MiMo checkpoint keeps its trunk in the source FP8 layout beside source
     /// MXFP4 or EXL3 experts, so both take the source loader.
-    pub fn expertDecode(self: *const ModelConfig) expert_exl3.Decode {
+    pub fn expertDecode(self: *const ModelConfig) expert_trellis.Decode {
         return .{ .codebook = self.expert_quant_codebook, .window = self.expert_quant_window, .table = self.expert_quant_table };
     }
 
     /// Routed-expert decoder for the MTP head: `mtp_expert_quant` when present, else `expertDecode()`.
-    pub fn mtpExpertDecode(self: *const ModelConfig) expert_exl3.Decode {
+    pub fn mtpExpertDecode(self: *const ModelConfig) expert_trellis.Decode {
         if (self.mtp_expert_quant) |m| {
             return .{ .codebook = m.codebook, .window = m.window, .table = m.table };
         }

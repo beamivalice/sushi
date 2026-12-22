@@ -2,7 +2,7 @@
 //! Anything the forward does not implement is refused here by name.
 const std = @import("std");
 const log = @import("../log.zig");
-const sushi_exl3 = @import("sushi_exl3");
+const sushi_trellis = @import("sushi_trellis");
 const pool_class = @import("../tensor/pool_class.zig");
 const engram = @import("../engram_store_types.zig");
 const bills_policy = @import("../billing/policy.zig");
@@ -340,8 +340,8 @@ pub const Config = struct {
 
     /// An STQ pack's routed experts (`expert_quant`) and trunk banks (`trunk_quant`); null for the release's own
     /// FP4 experts and FP8 trunk.
-    expert_dec: ?sushi_exl3.format.Decode = null,
-    trunk_dec: ?sushi_exl3.format.Decode = null,
+    expert_dec: ?sushi_trellis.format.Decode = null,
+    trunk_dec: ?sushi_trellis.format.Decode = null,
     /// The most rate groups one layer's routed experts span in an STQ pack (`ModelConfig.expert_rate_groups`, set
     /// once the pack's layout is read); 1 for an ungrouped pack.
     rate_groups: u8 = 1,
@@ -797,7 +797,7 @@ pub fn set(c: anytype, v: ?Config) void {
 pub fn parseFamily(config: anytype, root: std.json.ObjectMap, cfg_obj: std.json.ObjectMap) !void {
     var c = try parse(cfg_obj, root);
     // What a planner bills before the load probes its arms: the fused expand serves on the matrix-unit (NAX) GPUs.
-    c.wide_arms = .of(true, sushi_exl3.kernels.gemmNaxOn());
+    c.wide_arms = .of(true, sushi_trellis.kernels.gemmNaxOn());
     config.model_type = "deepseek_v41";
     config.weight_prefix = "";
     config.text_prompt_bos = config.bos_token_id;
@@ -820,7 +820,7 @@ pub fn parseFamily(config: anytype, root: std.json.ObjectMap, cfg_obj: std.json.
         config.qv_merge = v.downsample;
         config.qv_temporal_patch = 1;
     }
-    if (root.get("trunk_quant")) |b| config.trunk_quant_rate = (try sushi_exl3.parseQuantBlock(b)).rate;
+    if (root.get("trunk_quant")) |b| config.trunk_quant_rate = (try sushi_trellis.parseQuantBlock(b)).rate;
     config.setOwnConfig(c);
     config.serve_defaults = Config.serveDefaults(@TypeOf(config.serve_defaults));
 }
@@ -1005,8 +1005,8 @@ pub fn parse(text: std.json.ObjectMap, root: std.json.ObjectMap) !Config {
     return c;
 }
 
-fn stqDecode(block: std.json.Value) !sushi_exl3.format.Decode {
-    const spec = try sushi_exl3.parseQuantBlock(block);
+fn stqDecode(block: std.json.Value) !sushi_trellis.format.Decode {
+    const spec = try sushi_trellis.parseQuantBlock(block);
     if (!spec.codebook.hasTable()) return refuse("a quant block names {s}, not an STQ codebook", .{@tagName(spec.codebook)});
     return .{ .codebook = spec.codebook, .window = spec.window, .table = spec.table };
 }
@@ -1041,11 +1041,11 @@ test "dsv41 forward cap: a wide forward's row term is the shape sum of its wides
     tiny.rate_groups = 3;
     const rel_stq = try releaseStqForTest();
     const rel = try parseText(release_config);
-    const exl3_kernels = @import("sushi_exl3").kernels;
-    const was_i8 = exl3_kernels.int8_prefill_force;
-    defer exl3_kernels.int8_prefill_force = was_i8;
-    const was_moe = exl3_kernels.int8_moe_force;
-    defer exl3_kernels.int8_moe_force = was_moe;
+    const trellis_kernels = @import("sushi_trellis").kernels;
+    const was_i8 = trellis_kernels.int8_prefill_force;
+    defer trellis_kernels.int8_prefill_force = was_i8;
+    const was_moe = trellis_kernels.int8_moe_force;
+    defer trellis_kernels.int8_moe_force = was_moe;
     const Case = struct { c: *const Config, rows: u64, shapes: u64, i8_shapes: u64 };
     // At `parseText`'s arms, the served kernels'. The tiny: layer 2 (Engram, KV source and index owner) at its routed chain over six pools; its trace at three
     // pools reads these less the three spill pools. The release: layer 14 (the same roles) over ten pools (the STQ
@@ -1060,13 +1060,13 @@ test "dsv41 forward cap: a wide forward's row term is the shape sum of its wides
         .{ .c = &rel_stq, .rows = 8192, .shapes = 8_787_296_256, .i8_shapes = 8_109_916_160 },
         .{ .c = &rel, .rows = 2048, .shapes = 1_257_570_304, .i8_shapes = 1_207_369_728 },
     };
-    const exl3_dev = @import("sushi_exl3").device;
+    const exl3_dev = @import("sushi_trellis").device;
     for (cases) |k| {
         {
             const nax = exl3_dev.forceMatrix(true);
             defer nax.end();
-            exl3_kernels.int8_prefill_force = true;
-            exl3_kernels.int8_moe_force = true;
+            trellis_kernels.int8_prefill_force = true;
+            trellis_kernels.int8_moe_force = true;
             const got_i8 = k.c.forwardCap(k.rows, k.rows) - bills_policy.BILL_MARGIN_BYTES;
             errdefer std.debug.print("{d} rows i8: shape sum {d}\n", .{ k.rows, got_i8 });
             try testing.expectEqual(k.i8_shapes, got_i8);
@@ -1074,8 +1074,8 @@ test "dsv41 forward cap: a wide forward's row term is the shape sum of its wides
         {
             const no_nax = exl3_dev.forceMatrix(false);
             defer no_nax.end();
-            exl3_kernels.int8_prefill_force = true;
-            exl3_kernels.int8_moe_force = true;
+            trellis_kernels.int8_prefill_force = true;
+            trellis_kernels.int8_moe_force = true;
             const got_nonax = k.c.forwardCap(k.rows, k.rows) - bills_policy.BILL_MARGIN_BYTES;
             errdefer std.debug.print("{d} rows non-nax: shape sum {d}\n", .{ k.rows, got_nonax });
             try testing.expectEqual(k.shapes, got_nonax);
@@ -1083,8 +1083,8 @@ test "dsv41 forward cap: a wide forward's row term is the shape sum of its wides
         {
             const no_nax = exl3_dev.forceMatrix(false);
             defer no_nax.end();
-            exl3_kernels.int8_prefill_force = false;
-            exl3_kernels.int8_moe_force = false;
+            trellis_kernels.int8_prefill_force = false;
+            trellis_kernels.int8_moe_force = false;
             const got_f16 = k.c.forwardCap(k.rows, k.rows) - bills_policy.BILL_MARGIN_BYTES;
             errdefer std.debug.print("{d} rows f16: shape sum {d}\n", .{ k.rows, got_f16 });
             try testing.expectEqual(k.shapes, got_f16);
@@ -1096,11 +1096,11 @@ test "dsv41 forward cap: a resident plan's route makes no spill pool, so its wid
     var tiny = try parseText(stq_tiny_config);
     tiny.rate_groups = 3;
     var rel_stq = try releaseStqForTest();
-    const exl3_kernels = @import("sushi_exl3").kernels;
-    const was_i8 = exl3_kernels.int8_prefill_force;
-    defer exl3_kernels.int8_prefill_force = was_i8;
-    const was_moe = exl3_kernels.int8_moe_force;
-    defer exl3_kernels.int8_moe_force = was_moe;
+    const trellis_kernels = @import("sushi_trellis").kernels;
+    const was_i8 = trellis_kernels.int8_prefill_force;
+    defer trellis_kernels.int8_prefill_force = was_i8;
+    const was_moe = trellis_kernels.int8_moe_force;
+    defer trellis_kernels.int8_moe_force = was_moe;
     const Case = struct { c: *Config, rows: u64, shapes: u64, i8_shapes: u64, attn_wins_streamed: bool = false };
     const cases = [_]Case{
         .{ .c = &tiny, .rows = 512, .shapes = 18_890_752, .i8_shapes = 18_841_600, .attn_wins_streamed = true },
@@ -1111,12 +1111,12 @@ test "dsv41 forward cap: a resident plan's route makes no spill pool, so its wid
         .{ .c = &rel_stq, .rows = 4096, .shapes = 2_650_472_448, .i8_shapes = 2_513_911_808 },
         .{ .c = &rel_stq, .rows = 8192, .shapes = 5_293_359_104, .i8_shapes = 5_028_085_760 },
     };
-    const exl3_dev = @import("sushi_exl3").device;
+    const exl3_dev = @import("sushi_trellis").device;
     for ([_]bool{ true, false }) |i8_on| {
         const nax = exl3_dev.forceMatrix(i8_on);
         defer nax.end();
-        exl3_kernels.int8_prefill_force = i8_on;
-        exl3_kernels.int8_moe_force = i8_on;
+        trellis_kernels.int8_prefill_force = i8_on;
+        trellis_kernels.int8_moe_force = i8_on;
         for (cases) |k| {
             k.c.spill_pools = true;
             const streamed = k.c.forwardCap(k.rows, k.rows) - bills_policy.BILL_MARGIN_BYTES;
@@ -1351,10 +1351,10 @@ test "dsv41 config: an STQ pack names its expert and trunk codebooks, and a frac
     const json = try std.mem.replaceOwned(u8, testing.allocator, release_config, "\"dtype\": \"bfloat16\",", stq ++ "\"dtype\": \"bfloat16\",");
     defer testing.allocator.free(json);
     const c = try parseText(json);
-    try testing.expectEqual(sushi_exl3.format.Codebook.pair1, c.expert_dec.?.codebook);
-    try testing.expectEqual(sushi_exl3.format.Window.w16, c.expert_dec.?.window);
-    try testing.expectEqual(sushi_exl3.format.Codebook.spec1, c.trunk_dec.?.codebook);
-    try testing.expectEqual(sushi_exl3.format.Window.w15, c.trunk_dec.?.window);
+    try testing.expectEqual(sushi_trellis.format.Codebook.pair1, c.expert_dec.?.codebook);
+    try testing.expectEqual(sushi_trellis.format.Window.w16, c.expert_dec.?.window);
+    try testing.expectEqual(sushi_trellis.format.Codebook.spec1, c.trunk_dec.?.codebook);
+    try testing.expectEqual(sushi_trellis.format.Window.w15, c.trunk_dec.?.window);
     try testing.expect(c.trunk_dec.?.table != null);
     try testing.expect((try parseText(release_config)).trunk_dec == null);
     const frac = try std.mem.replaceOwned(u8, testing.allocator, json, "\"swiglu_limit\": 10.0", "\"swiglu_limit\": 7.5");

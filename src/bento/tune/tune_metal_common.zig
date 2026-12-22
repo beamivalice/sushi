@@ -5,7 +5,7 @@
 const std = @import("std");
 const expectError = @import("../core/test_expect.zig").expectError;
 const metal_ctx = @import("../core/metal_ctx.zig");
-const exl3 = @import("sushi_exl3");
+const exl3 = @import("sushi_trellis");
 const fmt = exl3.format;
 
 pub const metal = metal_ctx.metal;
@@ -1231,7 +1231,7 @@ test "tune_metal_common: unscaleElemF32 exact 53-bit IEEE-754 RNE edge cases" {
     try testing.expectEqual(@as(f32, @floatCast(@as(f64, 5.0) / 3.0)), unscaleElemF32(5.0, 3.0));
 }
 
-test "tune_metal_common: pair1_books_msl covers all 21 even rates 24..64 and matches sushi_exl3" {
+test "tune_metal_common: pair1_books_msl covers all 21 even rates 24..64 and matches sushi_trellis" {
     try testing.expectEqual(@as(usize, 21), pair1_books.len);
     // Reject odd and out-of-range rates.
     try testing.expectEqual(@as(?Pair1BookEntry, null), pair1Book(22));
@@ -1239,7 +1239,7 @@ test "tune_metal_common: pair1_books_msl covers all 21 even rates 24..64 and mat
     try testing.expectEqual(@as(?Pair1BookEntry, null), pair1Book(63));
     try testing.expectEqual(@as(?Pair1BookEntry, null), pair1Book(66));
 
-    // Every even rate 24..64 matches sushi_exl3.format.pair1Pair and int8WeightScale exactly,
+    // Every even rate 24..64 matches sushi_trellis.format.pair1Pair and int8WeightScale exactly,
     // and appears verbatim in pair1_books_msl.
     for (0..pair1_rate_count) |idx| {
         const rate: u32 = pair1_min_rate + @as(u32, @intCast(idx)) * 2;

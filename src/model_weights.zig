@@ -161,7 +161,7 @@ pub fn streamingWeightKey(layout: expert_quant.Layout, buf: []u8, key: []const u
         if (std.mem.startsWith(u8, key, "mtp.") or std.mem.startsWith(u8, key, "model.mtp.")) return null;
         return key;
     }
-    if (layout == .quantized_split or layout == .exl3_k4) return key;
+    if (layout == .quantized_split or layout == .trellis_k4) return key;
     return arch_load.fusedStreamKey(buf, key);
 }
 
@@ -321,7 +321,7 @@ pub const ResidentSplit = struct {
 
 /// Resident Sushi EXL3 packs have a measured load envelope and exact component bills.
 pub fn usesSushiQuantMemoryBill(config: *const ModelConfig) bool {
-    return config.expert_layout == .exl3_k4 and !config.expert_streaming and
+    return config.expert_layout == .trellis_k4 and !config.expert_streaming and
         config.fact("sushi_quant_memory_bill");
 }
 
@@ -488,8 +488,8 @@ pub fn loadWeightsForConfigWithCatalog(
             try pack_revision_mod.verify(io, allocator, catalog.dir_path, rev);
         }
     }
-    if (config.expert_layout == .exl3_k4) try @import("pack_index.zig").validateTileOrderCatalog(catalog, config.expert_tile_order, config.expertGeometry().hidden, config.moe_intermediate_size);
-    if (config.expert_layout == .exl3_k4 and !(arch_config.facts(config) orelse arch_config.Facts{}).reads_own_source) try @import("pack_index.zig").validateExl3Catalog(catalog, allocator, config);
+    if (config.expert_layout == .trellis_k4) try @import("pack_index.zig").validateTileOrderCatalog(catalog, config.expert_tile_order, config.expertGeometry().hidden, config.moe_intermediate_size);
+    if (config.expert_layout == .trellis_k4 and !(arch_config.facts(config) orelse arch_config.Facts{}).reads_own_source) try @import("pack_index.zig").validateTrellisCatalog(catalog, allocator, config);
     const scope = try @import("arch/handle.zig").LoadScope.weights(config);
     defer scope.end();
     if (try arch_load.weights(io, allocator, catalog.dir_path, config, load_vision)) |weights| return weights;
@@ -512,7 +512,7 @@ pub fn loadWeightsForConfig(
     }
     const open_opts: catalog_mod.OpenOptions = .{
         .scan_subdirs = config.pack_revision != null,
-        .tolerate_bad_index = config.expert_layout != .exl3_k4,
+        .tolerate_bad_index = config.expert_layout != .trellis_k4,
     };
     var cat = CheckpointCatalog.openWithOptions(allocator, io, model_dir, open_opts) catch |err| blk: {
         // Resident loads with MTP off skip MTP tensors without reading their payload bytes;
@@ -872,7 +872,7 @@ pub fn isStackedStqProjection(key_str: []const u8) bool {
 pub fn isGroupedSwitchSource(key_str: []const u8) bool {
     const marker = ".mlp.switch_mlp.";
     const at = std.mem.indexOf(u8, key_str, marker) orelse return false;
-    const name = @import("sushi_exl3").group_layout.Name.parse(key_str[at + marker.len ..]) catch return false;
+    const name = @import("sushi_trellis").group_layout.Name.parse(key_str[at + marker.len ..]) catch return false;
     return name.grouped;
 }
 

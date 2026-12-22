@@ -578,7 +578,7 @@ test "a cache bias on a model whose router has no cache-favoring pick is ignored
     model_settings.shared().expert_cache_bias_flag = null;
     for ([_][]const u8{ "deepseek_v41", "qwen4_exp", "qwen4_moe", "step5_vl" }) |arch| {
         if (!built(arch)) continue;
-        var cfg = model.ModelConfig{ .model_type = arch, .expert_layout = .exl3_k4 };
+        var cfg = model.ModelConfig{ .model_type = arch, .expert_layout = .trellis_k4 };
         try testing.expect(expertCacheBiasIgnoredLine(&cfg) == null);
         cfg.overrides.expert_cache_bias = .{ .raw = 0.5 };
         const applies = admission.expertStream(&cfg).cache_bias;
@@ -607,7 +607,7 @@ test "--expert-cache-bias auto is refused without cache_bias_auto and tailored w
     // `cache_bias = true, cache_bias_auto = false`: suggest picking a fixed preset.
     for ([_][]const u8{"step5_vl"}) |arch| {
         if (!built(arch)) continue;
-        const cfg = model.ModelConfig{ .model_type = arch, .expert_layout = .exl3_k4 };
+        const cfg = model.ModelConfig{ .model_type = arch, .expert_layout = .trellis_k4 };
         const why = archFlagRefusal(&cfg, .{}) orelse return error.TestExpectedRefusal;
         try testing.expect(std.mem.indexOf(u8, why, "no per-layer auto calibration") != null);
         try testing.expect(std.mem.indexOf(u8, why, "pick a fixed preset") != null);
@@ -622,7 +622,7 @@ test "--expert-cache-bias auto is refused without cache_bias_auto and tailored w
     // `cache_bias_auto = true`: allowed.
     for ([_][]const u8{ "deepseek_v41", "qwen4_exp" }) |arch| {
         if (!built(arch)) continue;
-        const cfg = model.ModelConfig{ .model_type = arch, .expert_layout = .exl3_k4 };
+        const cfg = model.ModelConfig{ .model_type = arch, .expert_layout = .trellis_k4 };
         try testing.expect(archFlagRefusal(&cfg, .{}) == null);
     }
 }
@@ -632,7 +632,7 @@ test "--drop-expert is refused on every pack but a quantized one whose experts s
     const why = "--drop-expert has no effect on this model: only a quantized pack whose experts stream drops them; drop the flag";
     if (built("deepseek_v41")) try testing.expect(archFlagRefusal(&model.ModelConfig{ .model_type = "deepseek_v41" }, use) == null);
     if (built("qwen4_exp")) {
-        try testing.expect(archFlagRefusal(&model.ModelConfig{ .model_type = "qwen4_exp", .expert_layout = .exl3_k4 }, use) == null);
+        try testing.expect(archFlagRefusal(&model.ModelConfig{ .model_type = "qwen4_exp", .expert_layout = .trellis_k4 }, use) == null);
         try testing.expectEqualStrings(why, archFlagRefusal(&model.ModelConfig{ .model_type = "qwen4_exp", .expert_layout = .bf16_fused }, use) orelse return error.TestExpectedRefusal);
     }
 }
