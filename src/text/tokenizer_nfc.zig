@@ -14,175 +14,19 @@ const t_count = 28;
 const n_count = v_count * t_count;
 const s_count = l_count * n_count;
 
-const min_decomp_cp: u21 = blk: {
-    @setEvalBranchQuota(10_000);
-    var m: u21 = std.math.maxInt(u21);
-    for (tables.decomp) |d| {
-        if (d.cp < m) m = d.cp;
-    }
-    break :blk m;
-};
-
-const min_pair_second: u21 = blk: {
-    @setEvalBranchQuota(10_000);
-    var m: u21 = @min(v_base, t_base + 1);
-    for (tables.pairs) |p| {
-        if (p.second < m) m = p.second;
-    }
-    break :blk m;
-};
+const min_decomp_cp: u21 = tables.min_decomp_cp;
+const min_pair_second: u21 = tables.min_pair_second;
 
 comptime {
     std.debug.assert(min_decomp_cp < 0x300);
 }
 
-const NfcSafeTables = struct {
-    /// Bit `cp` is 1 iff `cp < 0x10000` is NOT an NFC-isolated-safe starter.
-    bmp_unsafe: [1024]u64,
-    /// Sorted list of supplementary (`>= 0x10000`) codepoints that are NOT NFC-isolated-safe starters.
-    supp_unsafe: []const u21,
-};
-
-/// Comptime-verified table of codepoints that cannot be skipped by `quickCheckNfc`.
-/// A codepoint `cp` is NFC-isolated-safe iff:
-///   1. `ccc(cp) == 0`,
-///   2. `cp` is not a Hangul V/T jamo and not `p.second` in `tables.pairs`, and
-///   3. either `cp` has no canonical decomposition, or its decomposition starts with
-///      a non-pair-second starter and `reorder + compose` round-trips it to `[cp]`.
-/// A valid UTF-8 string whose codepoints are all NFC-isolated-safe is mathematically
-/// guaranteed to be in NFC.
-const nfc_safe_tables: NfcSafeTables = blk: {
-    @setEvalBranchQuota(2_000_000);
-    var bmp: [1024]u64 = @splat(0);
-    var supp_buf: [2048]u21 = undefined;
-    var supp_len: usize = 0;
-
-    var second_bmp: [1024]u64 = @splat(0);
-    var second_supp_buf: [512]u21 = undefined;
-    var second_supp_len: usize = 0;
-
-    const mark = struct {
-        fn setBit(bits: *[1024]u64, cp: u21) void {
-            bits[cp >> 6] |= @as(u64, 1) << @intCast(cp & 63);
-        }
-        fn hasBit(bits: *const [1024]u64, cp: u21) bool {
-            return (bits[cp >> 6] >> @intCast(cp & 63)) & 1 != 0;
-        }
-        fn addSupp(buf: []u21, len: *usize, cp: u21) void {
-            for (buf[0..len.*]) |x| if (x == cp) return;
-            buf[len.*] = cp;
-            len.* += 1;
-        }
-        fn hasSupp(buf: []const u21, cp: u21) bool {
-            for (buf) |x| if (x == cp) return true;
-            return false;
-        }
-        fn isPairSecond(sbmp: *const [1024]u64, ssupp: []const u21, cp: u21) bool {
-            if (cp >= v_base and cp < v_base + v_count) return true;
-            if (cp > t_base and cp < t_base + t_count) return true;
-            if (cp < 0x10000) return hasBit(sbmp, cp);
-            return hasSupp(ssupp, cp);
-        }
-        fn comptimeReorder(entries: []Entry) void {
-            var i: usize = 0;
-            while (i < entries.len) {
-                if (entries[i].ccc == 0) {
-                    i += 1;
-                    continue;
-                }
-                const start = i;
-                i += 1;
-                while (i < entries.len and entries[i].ccc != 0) : (i += 1) {}
-                // Stable insertion sort for tiny canonical decomposition runs (len <= 4).
-                var j = start + 1;
-                while (j < i) : (j += 1) {
-                    const key = entries[j];
-                    var k = j;
-                    while (k > start and entries[k - 1].ccc > key.ccc) : (k -= 1) {
-                        entries[k] = entries[k - 1];
-                    }
-                    entries[k] = key;
-                }
-            }
-        }
-    };
-
-    for (tables.ccc) |e| {
-        if (e.cp < 0x10000) mark.setBit(&bmp, e.cp) else mark.addSupp(&supp_buf, &supp_len, e.cp);
-    }
-    for (tables.pairs) |p| {
-        if (p.second < 0x10000) {
-            mark.setBit(&second_bmp, p.second);
-            mark.setBit(&bmp, p.second);
-        } else {
-            mark.addSupp(&second_supp_buf, &second_supp_len, p.second);
-            mark.addSupp(&supp_buf, &supp_len, p.second);
-        }
-    }
-    for (@as(usize, v_base)..@as(usize, v_base + v_count)) |c| mark.setBit(&bmp, @intCast(c));
-    for (@as(usize, t_base + 1)..@as(usize, t_base + t_count)) |c| mark.setBit(&bmp, @intCast(c));
-
-    // Verify Hangul L jamo never appear as pair.second or non-starters (Hangul syllables are safe).
-    for (@as(usize, l_base)..@as(usize, l_base + l_count)) |c| {
-        std.debug.assert(!mark.isPairSecond(&second_bmp, second_supp_buf[0..second_supp_len], @intCast(c)));
-        std.debug.assert(combiningClass(@intCast(c)) == 0);
-    }
-
-    for (tables.decomp) |d| {
-        const already_unsafe = if (d.cp < 0x10000)
-            mark.hasBit(&bmp, d.cp)
-        else
-            mark.hasSupp(supp_buf[0..supp_len], d.cp);
-        if (already_unsafe) continue;
-
-        const seq = tables.decomp_cps[d.at..][0..d.len];
-        var safe = seq.len > 0;
-        if (safe) {
-            const first_cp = seq[0];
-            if (combiningClass(first_cp) != 0 or mark.isPairSecond(&second_bmp, second_supp_buf[0..second_supp_len], first_cp)) {
-                safe = false;
-            }
-        }
-        if (safe) {
-            var buf: [16]Entry = undefined;
-            std.debug.assert(seq.len <= buf.len);
-            for (seq, 0..) |c, idx| {
-                buf[idx] = .{ .cp = c, .ccc = combiningClass(c) };
-            }
-            mark.comptimeReorder(buf[0..seq.len]);
-            const n = compose(buf[0..seq.len]);
-            if (n != 1 or buf[0].cp != d.cp) safe = false;
-        }
-        if (!safe) {
-            if (d.cp < 0x10000) mark.setBit(&bmp, d.cp) else mark.addSupp(&supp_buf, &supp_len, d.cp);
-        }
-    }
-
-    const supp_slice = supp_buf[0..supp_len];
-    if (supp_slice.len > 1) {
-        for (1..supp_slice.len) |i| {
-            const key = supp_slice[i];
-            var j = i;
-            while (j > 0 and supp_slice[j - 1] > key) : (j -= 1) {
-                supp_slice[j] = supp_slice[j - 1];
-            }
-            supp_slice[j] = key;
-        }
-    }
-
-    const final_supp = supp_buf[0..supp_len].*;
-    break :blk .{
-        .bmp_unsafe = bmp,
-        .supp_unsafe = &final_supp,
-    };
-};
-
 inline fn isNfcSafeStarter(cp: u21) bool {
     if (cp < min_decomp_cp) return true;
     if (cp < 0x10000) {
-        return (nfc_safe_tables.bmp_unsafe[cp >> 6] >> @intCast(cp & 63)) & 1 == 0;
+        return (tables.nfc_bmp_unsafe[cp >> 6] >> @intCast(cp & 63)) & 1 == 0;
     }
-    const supp = nfc_safe_tables.supp_unsafe;
+    const supp = &tables.nfc_supp_unsafe;
     const i = branchlessLowerBound(u21, supp, cp, struct {
         fn lt(a: u21, b: u21) bool {
             return a < b;
@@ -671,4 +515,100 @@ test "nfc: quickCheckNfc & guarded decompose/composite exact parity on tricky NF
     try std.testing.expectEqual(QuickResult.nfc_or_invalid, quickCheckNfc(&big));
     try std.testing.expect((try normalize(a, &big)) == null);
     try std.testing.expect((try normalizeRef(a, &big)) == null);
+}
+
+test "nfc: precomputed quick-check tables match full runtime derivation" {
+    var derived_min_decomp: u21 = std.math.maxInt(u21);
+    for (tables.decomp) |d| {
+        if (d.cp < derived_min_decomp) derived_min_decomp = d.cp;
+    }
+    try std.testing.expectEqual(derived_min_decomp, tables.min_decomp_cp);
+
+    var derived_min_pair_second: u21 = @min(v_base, t_base + 1);
+    for (tables.pairs) |p| {
+        if (p.second < derived_min_pair_second) derived_min_pair_second = p.second;
+    }
+    try std.testing.expectEqual(derived_min_pair_second, tables.min_pair_second);
+
+    var bmp: [1024]u64 = @splat(0);
+    var supp_buf: [2048]u21 = undefined;
+    var supp_len: usize = 0;
+    var second_bmp: [1024]u64 = @splat(0);
+    var second_supp_buf: [512]u21 = undefined;
+    var second_supp_len: usize = 0;
+
+    const mark = struct {
+        fn setBit(bits: *[1024]u64, cp: u21) void {
+            bits[cp >> 6] |= @as(u64, 1) << @intCast(cp & 63);
+        }
+        fn hasBit(bits: *const [1024]u64, cp: u21) bool {
+            return (bits[cp >> 6] >> @intCast(cp & 63)) & 1 != 0;
+        }
+        fn addSupp(buf: []u21, len: *usize, cp: u21) void {
+            for (buf[0..len.*]) |x| if (x == cp) return;
+            buf[len.*] = cp;
+            len.* += 1;
+        }
+        fn hasSupp(buf: []const u21, cp: u21) bool {
+            for (buf) |x| if (x == cp) return true;
+            return false;
+        }
+        fn isPairSecond(sbmp: *const [1024]u64, ssupp: []const u21, cp: u21) bool {
+            if (cp >= v_base and cp < v_base + v_count) return true;
+            if (cp > t_base and cp < t_base + t_count) return true;
+            if (cp < 0x10000) return hasBit(sbmp, cp);
+            return hasSupp(ssupp, cp);
+        }
+    };
+
+    for (tables.ccc) |e| {
+        if (e.cp < 0x10000) mark.setBit(&bmp, e.cp) else mark.addSupp(&supp_buf, &supp_len, e.cp);
+    }
+    for (tables.pairs) |p| {
+        if (p.second < 0x10000) {
+            mark.setBit(&second_bmp, p.second);
+            mark.setBit(&bmp, p.second);
+        } else {
+            mark.addSupp(&second_supp_buf, &second_supp_len, p.second);
+            mark.addSupp(&supp_buf, &supp_len, p.second);
+        }
+    }
+    for (@as(usize, v_base)..@as(usize, v_base + v_count)) |c| mark.setBit(&bmp, @intCast(c));
+    for (@as(usize, t_base + 1)..@as(usize, t_base + t_count)) |c| mark.setBit(&bmp, @intCast(c));
+    for (@as(usize, l_base)..@as(usize, l_base + l_count)) |c| {
+        try std.testing.expect(!mark.isPairSecond(&second_bmp, second_supp_buf[0..second_supp_len], @intCast(c)));
+        try std.testing.expectEqual(@as(u8, 0), combiningClass(@intCast(c)));
+    }
+
+    for (tables.decomp) |d| {
+        const already_unsafe = if (d.cp < 0x10000)
+            mark.hasBit(&bmp, d.cp)
+        else
+            mark.hasSupp(supp_buf[0..supp_len], d.cp);
+        if (already_unsafe) continue;
+
+        const seq = tables.decomp_cps[d.at..][0..d.len];
+        var safe = seq.len > 0;
+        if (safe) {
+            const first_cp = seq[0];
+            if (combiningClass(first_cp) != 0 or mark.isPairSecond(&second_bmp, second_supp_buf[0..second_supp_len], first_cp)) {
+                safe = false;
+            }
+        }
+        if (safe) {
+            var buf: [16]Entry = undefined;
+            for (seq, 0..) |c, idx| buf[idx] = .{ .cp = c, .ccc = combiningClass(c) };
+            reorder(buf[0..seq.len]);
+            const n = compose(buf[0..seq.len]);
+            if (n != 1 or buf[0].cp != d.cp) safe = false;
+        }
+        if (!safe) {
+            if (d.cp < 0x10000) mark.setBit(&bmp, d.cp) else mark.addSupp(&supp_buf, &supp_len, d.cp);
+        }
+    }
+
+    const supp_slice = supp_buf[0..supp_len];
+    std.mem.sort(u21, supp_slice, {}, std.sort.asc(u21));
+    try std.testing.expectEqualSlices(u64, &bmp, &tables.nfc_bmp_unsafe);
+    try std.testing.expectEqualSlices(u21, supp_slice, &tables.nfc_supp_unsafe);
 }

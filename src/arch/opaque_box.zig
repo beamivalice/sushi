@@ -8,8 +8,8 @@ const std = @import("std");
 const shared_cell = @import("../shared_cell.zig");
 
 /// Fixed-capacity aligned value slot storing an optional type-erased `T` in place.
-/// `type_hash` records `shared_cell.layoutHash(T)` when populated so debug/safe builds
-/// assert exact type identity on every typed read.
+/// `type_hash` records `shared_cell.typeIdentityHash(T)` when populated so debug/safe builds
+/// assert exact type identity on every typed read without recursive layout hashing.
 pub fn OpaqueBox(comptime max_bytes: usize, comptime alignment: usize) type {
     return struct {
         const Self = @This();
@@ -49,13 +49,13 @@ pub fn OpaqueBox(comptime max_bytes: usize, comptime alignment: usize) type {
 
         pub fn isType(self: *const Self, comptime T: type) bool {
             comptime assertFits(T);
-            return self.present and self.type_hash == comptime shared_cell.layoutHash(T);
+            return self.present and self.type_hash == comptime shared_cell.typeIdentityHash(T);
         }
 
         /// Returns a const pointer to the stored `T`, or null when empty or holding another type.
         pub fn get(self: *const Self, comptime T: type) ?*const T {
             comptime assertFits(T);
-            const expected = comptime shared_cell.layoutHash(T);
+            const expected = comptime shared_cell.typeIdentityHash(T);
             if (!self.present or self.type_hash != expected) return null;
             return @ptrCast(@alignCast(&self.bytes));
         }
@@ -63,7 +63,7 @@ pub fn OpaqueBox(comptime max_bytes: usize, comptime alignment: usize) type {
         /// Returns a mutable pointer to the stored `T`, or null when empty or holding another type.
         pub fn getMut(self: *Self, comptime T: type) ?*T {
             comptime assertFits(T);
-            const expected = comptime shared_cell.layoutHash(T);
+            const expected = comptime shared_cell.typeIdentityHash(T);
             if (!self.present or self.type_hash != expected) return null;
             return @ptrCast(@alignCast(&self.bytes));
         }
@@ -71,7 +71,7 @@ pub fn OpaqueBox(comptime max_bytes: usize, comptime alignment: usize) type {
         /// Returns a mutable pointer to `T`, default-initializing `T{}` in place when empty.
         pub fn ensure(self: *Self, comptime T: type) *T {
             comptime assertFits(T);
-            const expected = comptime shared_cell.layoutHash(T);
+            const expected = comptime shared_cell.typeIdentityHash(T);
             if (!self.present) {
                 self.set(T{});
             } else {
@@ -87,7 +87,7 @@ pub fn OpaqueBox(comptime max_bytes: usize, comptime alignment: usize) type {
             const dst: *T = @ptrCast(@alignCast(&self.bytes));
             dst.* = val;
             self.present = true;
-            self.type_hash = comptime shared_cell.layoutHash(T);
+            self.type_hash = comptime shared_cell.typeIdentityHash(T);
         }
 
         /// Clears the stored value (marks empty).

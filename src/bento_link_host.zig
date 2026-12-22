@@ -16,6 +16,7 @@ pub const pipeline_manifest = @import("pipeline_manifest.zig");
 pub const arch_config = @import("arch/config.zig");
 pub const cli_error = @import("cli_error.zig");
 pub const engine_digest_abi = @import("engine_digest_abi.zig");
+pub const version_abi = @import("version_abi.zig");
 pub const shared_all = @import("shared_all.zig");
 pub const bento_cli = @import("bento_abi.zig").cli;
 

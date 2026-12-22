@@ -16,6 +16,7 @@ fn linkServerApiEntry(_: u32) callconv(.c) ?unit_call.Entry {
 
 comptime {
     @import("engine_digest_root.zig").exportRoot(@This(), version_options.git_sha);
+    @import("version_abi.zig").exportProvider(version_options);
     @import("arch/units_link.zig").exportFor(build_options.archs);
     @export(&linkServerApiEntry, .{ .name = "sushi_link_server_api_entry", .visibility = .hidden });
 }

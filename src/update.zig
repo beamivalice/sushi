@@ -6,12 +6,15 @@
 const std = @import("std");
 const io_util = @import("io_util.zig");
 const log = @import("log.zig");
+const version_abi = @import("version_abi.zig");
 const expectError = @import("test_expect.zig").expectError;
 
 const Allocator = std.mem.Allocator;
 const eql = std.mem.eql;
 
-pub const version: []const u8 = @import("version_options").version;
+pub fn version() []const u8 {
+    return version_abi.current();
+}
 const repo = "beamivalice/sushi";
 pub const asset = "sushi-bin-macos-arm64.tar.gz";
 const asset_sha = asset ++ ".sha256";
@@ -308,7 +311,7 @@ pub fn applyFetch(c: *Cache, arena: Allocator, status: u16, body: []const u8, et
     }
     c.checked_at = now;
     // A failed update is moot once the release list has nothing newer than this install.
-    if (!isNewer(c.latest, version)) c.@"error" = "";
+    if (!isNewer(c.latest, version())) c.@"error" = "";
     return true;
 }
 
@@ -373,9 +376,9 @@ pub fn propsJson(allocator: Allocator) ![]u8 {
     defer out.deinit();
     try out.writer.writeAll(",\"update\":");
     try std.json.Stringify.value(.{
-        .current = version,
+        .current = version(),
         .latest = nonEmpty(p.latest),
-        .available = isNewer(p.latest, version),
+        .available = isNewer(p.latest, version()),
         .checked_at = if (p.checked_at > 0) @as(?i64, p.checked_at) else null,
         .url = nonEmpty(p.url),
         .@"error" = nonEmpty(p.@"error"),
@@ -389,7 +392,7 @@ pub fn propsJson(allocator: Allocator) ![]u8 {
 pub fn availableVersion(buf: []u8) ?[]const u8 {
     _ = std.c.pthread_mutex_lock(&published_mu);
     defer _ = std.c.pthread_mutex_unlock(&published_mu);
-    if (!isNewer(published.latest, version)) return null;
+    if (!isNewer(published.latest, version())) return null;
     const n = @min(buf.len, published.latest.len);
     @memcpy(buf[0..n], published.latest[0..n]);
     return buf[0..n];
@@ -498,7 +501,7 @@ fn checkOnce(io: std.Io) i64 {
         } else |err| log.debug("[update] check failed: {t}\n", .{err});
     }
     publish(c);
-    if (isNewer(c.latest, version)) log.info("sushi {s} is available: run `{s}`\n", .{ c.latest, upgradeCommand() });
+    if (isNewer(c.latest, version())) log.info("sushi {s} is available: run `{s}`\n", .{ c.latest, upgradeCommand() });
     return wait;
 }
 
@@ -546,10 +549,12 @@ fn fetchNow(arena: Allocator, io: std.Io, url: []const u8, etag: []const u8) any
         .{ .name = "accept", .value = "application/vnd.github+json" },
         .{ .name = "if-none-match", .value = etag },
     };
+    var ua_buf: [128]u8 = undefined;
+    const ua = std.fmt.bufPrint(&ua_buf, "sushi/{s}", .{version()}) catch "sushi";
     var req = try client.request(.GET, try std.Uri.parse(url), .{
         .keep_alive = false,
         .headers = .{
-            .user_agent = .{ .override = "sushi/" ++ version },
+            .user_agent = .{ .override = ua },
             .accept_encoding = .{ .override = "identity" },
         },
         .extra_headers = headers[0..if (etag.len > 0) 2 else 1],
@@ -852,15 +857,16 @@ fn logStart(io: std.Io) void {
     const yd = es.getEpochDay().calculateYearDay();
     const md = yd.calculateMonthDay();
     const ds = es.getDaySeconds();
-    log.info("── sushi {s} update, {d}-{d:0>2}-{d:0>2} {d:0>2}:{d:0>2} UTC\n", .{ version, yd.year, md.month.numeric(), md.day_index + 1, ds.getHoursIntoDay(), ds.getMinutesIntoHour() });
+    log.info("── sushi {s} update, {d}-{d:0>2}-{d:0>2} {d:0>2}:{d:0>2} UTC\n", .{ version(), yd.year, md.month.numeric(), md.day_index + 1, ds.getHoursIntoDay(), ds.getMinutesIntoHour() });
 }
 
 fn check(arena: Allocator, io: std.Io, opts: Options) !void {
     const r = try checkNow(arena, io, opts.pre) orelse return fail("no release carries {s}", .{asset});
-    if (isNewer(r.version, version)) {
-        log.info("sushi {s} is available (this is {s}): run `{s}`\n  {s}\n", .{ r.version, version, upgradeCommand(), r.page });
+    const cur = version();
+    if (isNewer(r.version, cur)) {
+        log.info("sushi {s} is available (this is {s}): run `{s}`\n  {s}\n", .{ r.version, cur, upgradeCommand(), r.page });
     } else {
-        log.info("sushi {s} is up to date (latest release {s})\n", .{ version, r.version });
+        log.info("sushi {s} is up to date (latest release {s})\n", .{ cur, r.version });
     }
 }
 
@@ -888,11 +894,12 @@ fn locate(arena: Allocator, io: std.Io, opts: Options) !Install {
 fn update(arena: Allocator, io: std.Io, opts: Options) !void {
     const inst = try locate(arena, io, opts);
     const r = try checkNow(arena, io, opts.pre) orelse return fail("no release carries {s}", .{asset});
-    if (!isNewer(r.version, version)) {
-        log.info("sushi {s} is up to date (latest release {s})\n", .{ version, r.version });
+    const cur = version();
+    if (!isNewer(r.version, cur)) {
+        log.info("sushi {s} is up to date (latest release {s})\n", .{ cur, r.version });
         return;
     }
-    log.info("found sushi {s} (this is {s}): {s}\n", .{ r.version, version, r.page });
+    log.info("found sushi {s} (this is {s}): {s}\n", .{ r.version, cur, r.page });
 
     const tarball = try std.fmt.allocPrint(arena, "{s}/sushi-{s}.tar.gz", .{ inst.work, r.version });
     const sha_file = try std.fmt.allocPrint(arena, "{s}/{s}", .{ inst.work, asset_sha });
@@ -940,7 +947,7 @@ fn update(arena: Allocator, io: std.Io, opts: Options) !void {
     } else |err| {
         log.warn("update: could not keep the old install as .previous ({t}); old install remains at {s}\n", .{ err, incoming });
     }
-    log.info("updated {s} -> {s}\n", .{ version, r.version });
+    log.info("updated {s} -> {s}\n", .{ cur, r.version });
 }
 
 fn download(arena: Allocator, io: std.Io, url: []const u8, dest: []const u8) !void {
@@ -1031,7 +1038,7 @@ fn rollbackInstall(arena: Allocator, io: std.Io, inst: Install) !void {
         swapPaths(io, inst.dir, prev) catch |err| return fail("the previous install does not run, and restoring this install failed ({t}): it is at {s}", .{ err, prev });
         return fail("the previous install does not run; kept this one", .{});
     }
-    log.info("rolled back {s} -> {s}\n", .{ version, first["sushi ".len..] });
+    log.info("rolled back {s} -> {s}\n", .{ version(), first["sushi ".len..] });
 }
 
 /// The argv as one log line with `--api-key` and `--admin-key` secrets replaced; exec still takes the real argv.
@@ -1370,7 +1377,7 @@ test "update: a successful check clears the failure of an update the install no 
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    const current = comptime "[" ++ releaseJson("v" ++ version, "", both_assets) ++ "]";
+    const current = try std.fmt.allocPrint(arena, "[{{\"tag_name\":\"v{s}\",\"html_url\":\"https://example.test/v{s}\",\"body\":null,\"assets\":[{s}]}}]", .{ version(), version(), both_assets });
     var c: Cache = .{ .@"error" = "SHA-256 mismatch" };
     try testing.expect(try applyFetch(&c, arena, 200, current, "e", 100));
     try testing.expectEqualStrings("", c.@"error");
@@ -1384,12 +1391,16 @@ test "update: /props carries null fields until a check answers, then the newer r
     defer publish(.{});
     const empty = try propsJson(testing.allocator);
     defer testing.allocator.free(empty);
-    try testing.expectEqualStrings(",\"update\":{\"current\":\"" ++ version ++ "\",\"latest\":null,\"available\":false,\"checked_at\":null,\"url\":null,\"error\":null,\"command\":null}", empty);
+    const want_empty = try std.fmt.allocPrint(testing.allocator, ",\"update\":{{\"current\":\"{s}\",\"latest\":null,\"available\":false,\"checked_at\":null,\"url\":null,\"error\":null,\"command\":null}}", .{version()});
+    defer testing.allocator.free(want_empty);
+    try testing.expectEqualStrings(want_empty, empty);
 
     publish(.{ .checked_at = 1_790_000_000, .latest = "999.0.0", .url = "https://example.test/v999.0.0", .etag = "e", .@"error" = "SHA-256 mismatch" });
     const found = try propsJson(testing.allocator);
     defer testing.allocator.free(found);
-    try testing.expectEqualStrings(",\"update\":{\"current\":\"" ++ version ++ "\",\"latest\":\"999.0.0\",\"available\":true,\"checked_at\":1790000000,\"url\":\"https://example.test/v999.0.0\",\"error\":\"SHA-256 mismatch\",\"command\":null}", found);
+    const want_found = try std.fmt.allocPrint(testing.allocator, ",\"update\":{{\"current\":\"{s}\",\"latest\":\"999.0.0\",\"available\":true,\"checked_at\":1790000000,\"url\":\"https://example.test/v999.0.0\",\"error\":\"SHA-256 mismatch\",\"command\":null}}", .{version()});
+    defer testing.allocator.free(want_found);
+    try testing.expectEqualStrings(want_found, found);
     homebrew.store(true, .release);
     defer homebrew.store(false, .release);
     const brew = try propsJson(testing.allocator);
@@ -1397,7 +1408,7 @@ test "update: /props carries null fields until a check answers, then the newer r
     try testing.expect(std.mem.endsWith(u8, brew, ",\"command\":\"brew upgrade sushi\"}"));
     var buf: [32]u8 = undefined;
     try testing.expectEqualStrings("999.0.0", availableVersion(&buf).?);
-    publish(.{ .checked_at = 1, .latest = version });
+    publish(.{ .checked_at = 1, .latest = version() });
     try testing.expect(availableVersion(&buf) == null);
 }
 

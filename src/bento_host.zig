@@ -52,5 +52,6 @@ pub const pipeline_manifest = @import("pipeline_manifest.zig");
 pub const arch_config = @import("arch/config.zig");
 pub const cli_error = @import("cli_error.zig");
 pub const engine_digest_abi = @import("engine_digest_abi.zig");
+pub const version_abi = @import("version_abi.zig");
 pub const metallib_resolve_root = @import("metallib_resolve_root.zig");
 pub const arch_registry_root = @import("arch/registry.zig");

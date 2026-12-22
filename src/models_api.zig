@@ -1663,7 +1663,7 @@ pub fn settingsPropsJson(allocator: std.mem.Allocator, st: PropsSettings) ![]u8 
         bw.print(",\"weight_budget_gb\":{s}", .{bills_refusal.formatTenthsGb(&wbuf, st.weight_budget_tenths)}) catch {};
     }
     return std.fmt.allocPrint(allocator, ",\"settings\":{{\"version\":{f},\"engine\":{f},\"kv_quant\":{f},\"kv_cache\":{{\"scheme\":{f},\"source\":{f}}},\"prefill_chunk\":{d},\"mtp\":{{\"loaded\":{},\"default_on\":{},\"source\":{f},\"depth\":{d},\"depth_source\":{f},\"adaptive\":{},\"max_ctx\":{d}}},\"drafter\":{f},\"max_concurrent\":{d},\"max_kv_tokens\":{d},\"reserved_tokens\":{d},\"prefill_decode_share\":{d},\"prefix_cache\":{{\"ram_enabled\":{},\"mem_bytes\":{d},\"disk_bytes\":{d},\"disk_used_bytes\":{d},\"disk_written_bytes\":{d},\"disk_entries\":{d}{s}}},\"vision\":{s},\"loop\":{s}{s}}}", .{
-        js(version_mod.current),            js(st.engine),
+        js(version_mod.current()),          js(st.engine),
         js(st.kv_quant),                    js(st.kv_cache.label()),
         js(st.kv_cache.sourceName()),       st.prefill_chunk,
         st.mtp_loaded,                      st.mtp_default_on,
@@ -2079,7 +2079,7 @@ test "settingsPropsJson: /props names the effective serving settings a benchmark
     var parsed = try std.json.parseFromSlice(std.json.Value, testing.allocator, body, .{});
     defer parsed.deinit();
     const st = (parsed.value.object.get("settings") orelse return error.MissingSettings).object;
-    try testing.expectEqualStrings(version_mod.current, st.get("version").?.string);
+    try testing.expectEqualStrings(version_mod.current(), st.get("version").?.string);
     try testing.expectEqualStrings("4", st.get("kv_quant").?.string);
     const kv_cache = st.get("kv_cache").?.object;
     try testing.expectEqualStrings("kv4", kv_cache.get("scheme").?.string);

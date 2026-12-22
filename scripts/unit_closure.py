@@ -55,6 +55,7 @@ COMMON_LEAVES = (
     "src/metal_minify.zig",
     "src/trellis_spec.zig",
     "src/engine_digest_abi.zig",
+    "src/version_abi.zig",
     "src/metallib_resolve_abi.zig",
     "src/metallib_path.zig",
     "src/unit_split.zig",

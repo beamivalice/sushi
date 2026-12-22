@@ -70,7 +70,7 @@ pub const merge_source = arch_msl.step5_attn.merge_source;
 // a single `pread` lands every plane a sparse attention tile needs. Planes sit at fixed byte offsets inside the slab,
 // token-major within each plane exactly like the all-RAM row store (`[8, hkv * head_dim]` BF16, or `[8, words]` U32 +
 // `[8, groups]` BF16 scale/bias per K and V). The slab kernels are the RAM sparse kernels with ONLY the K/V addressing
-// and the region guard swapped (see `slabify*`): identical softmax/MMA code, hence bit-identical results.
+// and the region guard swapped (via `#ifdef S5_SLAB` in `src/step5/msl.zig`): identical softmax/MMA code, hence bit-identical results.
 
 pub const SlabLayout = slab_layout.SlabLayout;
 

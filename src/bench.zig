@@ -86,7 +86,7 @@ pub const Options = struct {
     out_dir: []const u8 = "",
     log_path: []const u8 = "",
     report: []const u8 = "",
-    version: []const u8 = version_mod.current,
+    version: []const u8 = "",
     stamp: []const u8 = "",
     decode_tokens: u32 = 256,
     rungs: []const usize = &default_rungs,
@@ -150,7 +150,7 @@ pub fn parseRungs(allocator: std.mem.Allocator, text: []const u8) error{ BadValu
 /// a pack to load here, and every flag the bench does not own is left in `serve_args` for the serve parser.
 pub fn parseArgs(allocator: std.mem.Allocator, args: []const []const u8) (ParseError || std.mem.Allocator.Error)!Options {
     rejected_flag = "";
-    var o: Options = .{};
+    var o: Options = .{ .version = version_mod.current() };
     var rest: std.ArrayList([]const u8) = .empty;
     var code_only = false;
     var prose_only = false;
@@ -1758,7 +1758,7 @@ test "bench args: --rungs takes a k suffix, sorts, and refuses a rung the ladder
 }
 
 test "bench args: the report's version is this binary's unless --version names another, and --version needs no value" {
-    const own = version_mod.current;
+    const own = version_mod.current();
     try testing.expectEqualStrings(own, (try parseTest(&.{ "--model", "m" })).version);
     try testing.expectEqualStrings("9.9.9", (try parseTest(&.{ "--model", "m", "--version", "9.9.9" })).version);
     try testing.expectEqualStrings(own, (try parseTest(&.{ "--model", "m", "--version" })).version);

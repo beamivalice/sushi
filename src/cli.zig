@@ -2867,8 +2867,9 @@ fn replUpdate(allocator: std.mem.Allocator, io: std.Io, w: *std.Io.Writer) !bool
         try w.print("update: no release carries {s}\n", .{update.asset});
         return false;
     };
-    if (!update.isNewer(r.version, update.version)) {
-        try w.print("sushi {s} is up to date\n", .{update.version});
+    const cur = update.version();
+    if (!update.isNewer(r.version, cur)) {
+        try w.print("sushi {s} is up to date\n", .{cur});
         return false;
     }
     try w.print("updating to sushi {s}; this chat restarts on the same model\n", .{r.version});

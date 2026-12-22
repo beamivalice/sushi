@@ -16,6 +16,7 @@
 const std = @import("std");
 const err_name = @import("../err_name.zig");
 const shared_cell = @import("../shared_cell.zig");
+const unit_split = @import("../unit_split.zig");
 const meta = @import("meta.zig");
 const handles = @import("handles.zig");
 const chat_vtable = @import("chat_vtable.zig");
@@ -469,7 +470,9 @@ pub const ArchVTable = struct {
 };
 
 comptime {
-    err_name.assertNoRawErrors(ArchVTable);
+    if (@import("builtin").is_test or !unit_split.units_enabled or shared_cell.isUnitOwner(.host)) {
+        err_name.assertNoRawErrors(ArchVTable);
+    }
 }
 
 pub const max_aliases: usize = 64;

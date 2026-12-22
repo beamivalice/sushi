@@ -36,7 +36,7 @@ pub fn build(b: *std.Build) void {
     const strip_opt = b.option(bool, "strip", "Strip DWARF debug info (default: true for ReleaseFast/ReleaseSmall, false for Debug/ReleaseSafe)");
     const strip = resolveStrip(strip_opt, optimize);
     const units_opt = b.option(bool, "units", "Compile host, server_api, engine, engram, media, cooler, trellis, per-arch, and bento as separate parallel compilation units") orelse (target.result.os.tag == .macos);
-    const no_metallib = b.option(bool, "no-metallib", "Skip compiling/installing sushi.metallib on engine-dylib (reuses primary build's sushi.metallib)") orelse false;
+    const no_metallib = b.option(bool, "no-metallib", "Skip compiling/installing sushi.metallib on `sushi` and `engine-dylib` (reuses primary build's sushi.metallib)") orelse false;
 
     const macos_sdk = deps.resolveMacosSdk(b, target);
     const macos_sdk_frameworks: ?[]const u8 = if (macos_sdk) |sdk| b.fmt("{s}/System/Library/Frameworks", .{sdk}) else null;
@@ -76,8 +76,9 @@ pub fn build(b: *std.Build) void {
     const git_describe = b.option([]const u8, "git-describe", "Build-time git describe string for --version (default: git describe --tags --always --dirty)") orelse deps.readGitDescribe(b);
 
     // Keep `.version`, `.git_describe`, and `.git_sha` in a dedicated options module attached
-    // ONLY to host/link roots (`sushi`, `engine-dylib`, `bento`, `test-host-core`, `test-server`)
-    // so bumping `.version`, committing, or passing `-Dgit-sha` never taints shared engine/cooler/arch units.
+    // ONLY to thin link roots (`exe`, `engine_dylib_root`, `bento_main`) and monolithic/test roots
+    // (`test-host-core`, `test-server`) so bumping `.version`, clean/dirty `git_describe` flips, or
+    // passing `-Dgit-sha` never taints any shared `.o` unit (`host.o`, `server_api.o`, engine, cooler, arch).
     const version_options = b.addOptions();
     version_options.addOption([]const u8, "version", version);
     version_options.addOption([]const u8, "git_describe", git_describe);
@@ -126,7 +127,6 @@ pub fn build(b: *std.Build) void {
             .strip = strip,
             .folders = folders,
             .build_bento = bento_has_folders,
-            .version_options_mod = version_options_mod,
             .webui_mod = webui_mod,
             .stb_mod = stb_mod,
             .webp_mod = webp_abi_mod,
@@ -227,15 +227,20 @@ pub fn build(b: *std.Build) void {
         });
         attachEngineDeps(b, link_mod, webp_obj, native_shims, target, macos_sdk_frameworks);
         const su = shared_units.?;
+        // Longest-pole-first (LPT) unit registration so Zig schedules the 6 heaviest poles onto
+        // Apple Silicon's 6 Super cores immediately.
         link_mod.addObject(su.host);
-        link_mod.addObject(su.server_api);
+        addSelectedArchObject(link_mod, su.dsv41, archs, "dsv41");
+        addSelectedArchObject(link_mod, su.step5, archs, "step5");
         link_mod.addObject(su.engine);
-        link_mod.addObject(su.engram);
-        link_mod.addObject(su.media);
+        addSelectedArchObject(link_mod, su.qwen4, archs, "qwen4");
+        link_mod.addObject(su.server_api);
+        addSelectedArchObject(link_mod, su.mistral5, archs, "mistral5");
         link_mod.addObject(su.cooler);
         link_mod.addObject(su.trellis);
+        link_mod.addObject(su.engram);
+        link_mod.addObject(su.media);
         link_mod.addObject(metallib_resolve_obj.?);
-        addSelectedArchObjects(link_mod, su, archs);
         break :blk link_mod;
     } else blk: {
         const m = b.createModule(.{
@@ -270,7 +275,16 @@ pub fn build(b: *std.Build) void {
     metallib_step.dependOn(&install_metallib.step);
     metallib_step.dependOn(&install_manifest.step);
 
-    b.installArtifact(exe);
+    const install_exe = b.addInstallArtifact(exe, .{});
+    b.getInstallStep().dependOn(&install_exe.step);
+
+    const sushi_step = b.step("sushi", "Compile and install zig-out/bin/sushi and zig-out/lib/sushi.metallib (omits bento and sushibar)");
+    sushi_step.dependOn(&install_exe.step);
+    if (!no_metallib) {
+        sushi_step.dependOn(&install_metallib.step);
+        sushi_step.dependOn(&install_manifest.step);
+    }
+
     const sushibar_mod = sushibarModule(b, target, optimize, strip, macos_sdk_frameworks);
     b.installArtifact(b.addExecutable(.{ .name = "sushibar", .root_module = sushibar_mod }));
 
@@ -320,13 +334,16 @@ pub fn build(b: *std.Build) void {
             });
             attachEngineDeps(b, m, webp_obj, native_shims, target, macos_sdk_frameworks);
             m.addObject(su.host);
+            addSelectedArchObject(m, su.dsv41, archs, "dsv41");
+            addSelectedArchObject(m, su.step5, archs, "step5");
             m.addObject(su.engine);
-            m.addObject(su.engram);
-            m.addObject(su.media);
+            addSelectedArchObject(m, su.qwen4, archs, "qwen4");
+            addSelectedArchObject(m, su.mistral5, archs, "mistral5");
             m.addObject(su.cooler);
             m.addObject(su.trellis);
+            m.addObject(su.engram);
+            m.addObject(su.media);
             m.addObject(metallib_resolve_obj.?);
-            addSelectedArchObjects(m, su, archs);
             break :blk m;
         } else blk: {
             const m = b.createModule(.{ .root_source_file = b.path("src/engine_dylib_mono.zig"), .target = target, .optimize = optimize, .strip = strip, .imports = serve_imports });
@@ -849,9 +866,6 @@ pub fn build(b: *std.Build) void {
         .target = target,
         .folders = folders,
         .build_bento = bento_has_folders,
-        .version = version,
-        .git_describe = git_describe,
-        .git_sha = git_sha,
         .macos_sdk = macos_sdk,
         .reuse_units = if (units and optimize == .debug and !strip) shared_units else null,
         .reuse_metallib_resolve = if (units and optimize == .debug and !strip) metallib_resolve_obj else null,
@@ -916,7 +930,6 @@ const SharedUnitsCfg = struct {
     strip: bool,
     folders: []const []const u8,
     build_bento: bool,
-    version_options_mod: *std.Build.Module,
     webui_mod: *std.Build.Module,
     stb_mod: *std.Build.Module,
     webp_mod: *std.Build.Module,
@@ -1024,7 +1037,6 @@ fn addSharedUnits(b: *std.Build, cfg: SharedUnitsCfg) SharedUnits {
         .link_libc = true,
         .imports = &.{
             .{ .name = "build_options", .module = unit_opts_mod },
-            .{ .name = "version_options", .module = cfg.version_options_mod },
             .{ .name = "sushi_device", .module = cfg.device_mod },
             .{ .name = "sushi_trellis_spec", .module = cfg.trellis_spec_mod },
             .{ .name = "ibv_shim", .module = cfg.tp_shim_mod },
@@ -1044,7 +1056,6 @@ fn addSharedUnits(b: *std.Build, cfg: SharedUnitsCfg) SharedUnits {
         .link_libc = true,
         .imports = &.{
             .{ .name = "build_options", .module = unit_opts_mod },
-            .{ .name = "version_options", .module = cfg.version_options_mod },
             .{ .name = "webui_generated", .module = cfg.webui_mod },
             .{ .name = "sushi_device", .module = cfg.device_mod },
             .{ .name = "sushi_trellis_spec", .module = cfg.trellis_spec_mod },
@@ -1236,58 +1247,59 @@ fn addSharedUnits(b: *std.Build, cfg: SharedUnitsCfg) SharedUnits {
     };
 }
 
-fn addSelectedArchObjects(mod: *std.Build.Module, su: SharedUnits, archs: []const []const u8) void {
-    const want = struct {
-        fn f(selected: []const []const u8, name: []const u8) bool {
-            return selected.len == 0 or hasFolder(selected, name);
-        }
-    }.f;
-    if (want(archs, "qwen4")) if (su.qwen4) |o| mod.addObject(o);
-    if (want(archs, "dsv41")) if (su.dsv41) |o| mod.addObject(o);
-    if (want(archs, "step5")) if (su.step5) |o| mod.addObject(o);
-    if (want(archs, "mistral5")) if (su.mistral5) |o| mod.addObject(o);
+fn addSelectedArchObject(
+    mod: *std.Build.Module,
+    obj: ?*std.Build.Step.Compile,
+    archs: []const []const u8,
+    name: []const u8,
+) void {
+    if (archs.len == 0 or hasFolder(archs, name)) {
+        if (obj) |o| mod.addObject(o);
+    }
 }
 
 fn installSharedUnits(b: *std.Build, step: *std.Build.Step, su: SharedUnits) void {
+    // Longest-pole-first (LPT) order.
     step.dependOn(&b.addInstallFile(su.host.getEmittedBin(), "units/host.o").step);
-    step.dependOn(&b.addInstallFile(su.server_api.getEmittedBin(), "units/server_api.o").step);
-    step.dependOn(&b.addInstallFile(su.engine.getEmittedBin(), "units/engine.o").step);
-    step.dependOn(&b.addInstallFile(su.engram.getEmittedBin(), "units/engram.o").step);
-    step.dependOn(&b.addInstallFile(su.media.getEmittedBin(), "units/media.o").step);
-    step.dependOn(&b.addInstallFile(su.cooler.getEmittedBin(), "units/cooler.o").step);
-    step.dependOn(&b.addInstallFile(su.trellis.getEmittedBin(), "units/trellis.o").step);
-    if (su.qwen4) |o| step.dependOn(&b.addInstallFile(o.getEmittedBin(), "units/qwen4.o").step);
     if (su.dsv41) |o| step.dependOn(&b.addInstallFile(o.getEmittedBin(), "units/dsv41.o").step);
     if (su.step5) |o| step.dependOn(&b.addInstallFile(o.getEmittedBin(), "units/step5.o").step);
+    step.dependOn(&b.addInstallFile(su.engine.getEmittedBin(), "units/engine.o").step);
+    if (su.qwen4) |o| step.dependOn(&b.addInstallFile(o.getEmittedBin(), "units/qwen4.o").step);
+    step.dependOn(&b.addInstallFile(su.server_api.getEmittedBin(), "units/server_api.o").step);
     if (su.mistral5) |o| step.dependOn(&b.addInstallFile(o.getEmittedBin(), "units/mistral5.o").step);
     if (su.bento) |o| step.dependOn(&b.addInstallFile(o.getEmittedBin(), "units/bento.o").step);
     if (su.bento_tune) |o| step.dependOn(&b.addInstallFile(o.getEmittedBin(), "units/bento_tune.o").step);
     if (su.bento_codecs) |o| step.dependOn(&b.addInstallFile(o.getEmittedBin(), "units/bento_codecs.o").step);
-    if (su.bento_qwen4) |o| step.dependOn(&b.addInstallFile(o.getEmittedBin(), "units/bento_qwen4.o").step);
     if (su.bento_dsv41) |o| step.dependOn(&b.addInstallFile(o.getEmittedBin(), "units/bento_dsv41.o").step);
+    if (su.bento_qwen4) |o| step.dependOn(&b.addInstallFile(o.getEmittedBin(), "units/bento_qwen4.o").step);
     if (su.bento_step5) |o| step.dependOn(&b.addInstallFile(o.getEmittedBin(), "units/bento_step5.o").step);
     if (su.bento_mistral5) |o| step.dependOn(&b.addInstallFile(o.getEmittedBin(), "units/bento_mistral5.o").step);
+    step.dependOn(&b.addInstallFile(su.cooler.getEmittedBin(), "units/cooler.o").step);
+    step.dependOn(&b.addInstallFile(su.trellis.getEmittedBin(), "units/trellis.o").step);
+    step.dependOn(&b.addInstallFile(su.engram.getEmittedBin(), "units/engram.o").step);
+    step.dependOn(&b.addInstallFile(su.media.getEmittedBin(), "units/media.o").step);
 }
 
 fn addSharedUnitsCheck(b: *std.Build, step: *std.Build.Step, su: SharedUnits) void {
+    // Longest-pole-first (LPT) order.
     step.dependOn(&b.addObject(.{ .name = "host", .root_module = su.host.root_module }).step);
-    step.dependOn(&b.addObject(.{ .name = "server_api", .root_module = su.server_api.root_module }).step);
-    step.dependOn(&b.addObject(.{ .name = "engine", .root_module = su.engine.root_module }).step);
-    step.dependOn(&b.addObject(.{ .name = "engram", .root_module = su.engram.root_module }).step);
-    step.dependOn(&b.addObject(.{ .name = "media", .root_module = su.media.root_module }).step);
-    step.dependOn(&b.addObject(.{ .name = "cooler", .root_module = su.cooler.root_module }).step);
-    step.dependOn(&b.addObject(.{ .name = "trellis", .root_module = su.trellis.root_module }).step);
-    if (su.qwen4) |o| step.dependOn(&b.addObject(.{ .name = "qwen4", .root_module = o.root_module }).step);
     if (su.dsv41) |o| step.dependOn(&b.addObject(.{ .name = "dsv41", .root_module = o.root_module }).step);
     if (su.step5) |o| step.dependOn(&b.addObject(.{ .name = "step5", .root_module = o.root_module }).step);
+    step.dependOn(&b.addObject(.{ .name = "engine", .root_module = su.engine.root_module }).step);
+    if (su.qwen4) |o| step.dependOn(&b.addObject(.{ .name = "qwen4", .root_module = o.root_module }).step);
+    step.dependOn(&b.addObject(.{ .name = "server_api", .root_module = su.server_api.root_module }).step);
     if (su.mistral5) |o| step.dependOn(&b.addObject(.{ .name = "mistral5", .root_module = o.root_module }).step);
     if (su.bento) |o| step.dependOn(&b.addObject(.{ .name = "bento", .root_module = o.root_module }).step);
     if (su.bento_tune) |o| step.dependOn(&b.addObject(.{ .name = "bento_tune", .root_module = o.root_module }).step);
     if (su.bento_codecs) |o| step.dependOn(&b.addObject(.{ .name = "bento_codecs", .root_module = o.root_module }).step);
-    if (su.bento_qwen4) |o| step.dependOn(&b.addObject(.{ .name = "bento_qwen4", .root_module = o.root_module }).step);
     if (su.bento_dsv41) |o| step.dependOn(&b.addObject(.{ .name = "bento_dsv41", .root_module = o.root_module }).step);
+    if (su.bento_qwen4) |o| step.dependOn(&b.addObject(.{ .name = "bento_qwen4", .root_module = o.root_module }).step);
     if (su.bento_step5) |o| step.dependOn(&b.addObject(.{ .name = "bento_step5", .root_module = o.root_module }).step);
     if (su.bento_mistral5) |o| step.dependOn(&b.addObject(.{ .name = "bento_mistral5", .root_module = o.root_module }).step);
+    step.dependOn(&b.addObject(.{ .name = "cooler", .root_module = su.cooler.root_module }).step);
+    step.dependOn(&b.addObject(.{ .name = "trellis", .root_module = su.trellis.root_module }).step);
+    step.dependOn(&b.addObject(.{ .name = "engram", .root_module = su.engram.root_module }).step);
+    step.dependOn(&b.addObject(.{ .name = "media", .root_module = su.media.root_module }).step);
 }
 
 fn addMetallibTrellisModule(
@@ -1419,19 +1431,19 @@ fn addBento(
         linkApple(bento_mod, macos_sdk_frameworks);
         if (target.result.os.tag == .macos) bento_mod.linkFramework("Accelerate", .{});
         attachTpShim(bento_mod, native_shims.tp);
+        bento_mod.addObject(su.dsv41.?);
+        bento_mod.addObject(su.qwen4.?);
         bento_mod.addObject(su.bento.?);
         bento_mod.addObject(su.bento_tune.?);
         bento_mod.addObject(su.bento_codecs.?);
-        bento_mod.addObject(su.bento_qwen4.?);
         bento_mod.addObject(su.bento_dsv41.?);
+        bento_mod.addObject(su.bento_qwen4.?);
         if (link_bento_step5) bento_mod.addObject(su.bento_step5.?);
         if (link_bento_mistral5) bento_mod.addObject(su.bento_mistral5.?);
-        bento_mod.addObject(su.engram);
         bento_mod.addObject(su.cooler);
         bento_mod.addObject(su.trellis);
+        bento_mod.addObject(su.engram);
         bento_mod.addObject(metallib_resolve_obj.?);
-        bento_mod.addObject(su.qwen4.?);
-        bento_mod.addObject(su.dsv41.?);
         const exe = b.addExecutable(.{ .name = "bento", .root_module = bento_mod });
         exe.stack_size = 32 * 1024 * 1024;
         return .{ .exe = exe, .check_mod = check_mod };
@@ -1486,9 +1498,6 @@ const UnitCheckCfg = struct {
     target: std.Build.ResolvedTarget,
     folders: []const []const u8,
     build_bento: bool,
-    version: []const u8,
-    git_describe: []const u8,
-    git_sha: []const u8,
     macos_sdk: ?[]const u8,
     reuse_units: ?SharedUnits,
     reuse_metallib_resolve: ?*std.Build.Step.Compile,
@@ -1519,12 +1528,6 @@ fn addUnitChecks(b: *std.Build, cfg: UnitCheckCfg) void {
     const su = cfg.reuse_units orelse blk: {
         const dbg_opt: std.builtin.OptimizeMode = .debug;
         const dbg_strip = false;
-        const dbg_ver = b.addOptions();
-        dbg_ver.addOption([]const u8, "version", cfg.version);
-        dbg_ver.addOption([]const u8, "git_describe", cfg.git_describe);
-        dbg_ver.addOption([]const u8, "git_sha", cfg.git_sha);
-        const dbg_ver_mod = dbg_ver.createModule();
-        dbg_ver_mod.strip = dbg_strip;
         const dbg_stb = addCHeaderModule(b, b.path("lib/stb_image.h"), b.path("lib"), cfg.target, dbg_opt, dbg_strip);
         const dbg_webp = addWebpAbiModule(b, cfg.target, dbg_opt, dbg_strip);
         const dbg_device = addDeviceModule(b, cfg.target, dbg_opt, dbg_strip);
@@ -1539,7 +1542,6 @@ fn addUnitChecks(b: *std.Build, cfg: UnitCheckCfg) void {
             .strip = dbg_strip,
             .folders = cfg.folders,
             .build_bento = cfg.build_bento,
-            .version_options_mod = dbg_ver_mod,
             .webui_mod = dbg_webui,
             .stb_mod = dbg_stb,
             .webp_mod = dbg_webp,
@@ -1574,23 +1576,23 @@ fn addUnitChecks(b: *std.Build, cfg: UnitCheckCfg) void {
 
     const globals_run = b.addSystemCommand(&.{ "python3", "scripts/unit_globals.py", "--verbose" });
     globals_run.addFileArg(su.host.getEmittedBin());
-    globals_run.addFileArg(su.server_api.getEmittedBin());
-    globals_run.addFileArg(su.engine.getEmittedBin());
-    globals_run.addFileArg(su.engram.getEmittedBin());
-    globals_run.addFileArg(su.media.getEmittedBin());
-    globals_run.addFileArg(su.cooler.getEmittedBin());
-    globals_run.addFileArg(su.trellis.getEmittedBin());
-    if (su.qwen4) |o| globals_run.addFileArg(o.getEmittedBin());
     if (su.dsv41) |o| globals_run.addFileArg(o.getEmittedBin());
     if (su.step5) |o| globals_run.addFileArg(o.getEmittedBin());
+    globals_run.addFileArg(su.engine.getEmittedBin());
+    if (su.qwen4) |o| globals_run.addFileArg(o.getEmittedBin());
+    globals_run.addFileArg(su.server_api.getEmittedBin());
     if (su.mistral5) |o| globals_run.addFileArg(o.getEmittedBin());
     if (su.bento) |o| globals_run.addFileArg(o.getEmittedBin());
     if (su.bento_tune) |o| globals_run.addFileArg(o.getEmittedBin());
     if (su.bento_codecs) |o| globals_run.addFileArg(o.getEmittedBin());
-    if (su.bento_qwen4) |o| globals_run.addFileArg(o.getEmittedBin());
     if (su.bento_dsv41) |o| globals_run.addFileArg(o.getEmittedBin());
+    if (su.bento_qwen4) |o| globals_run.addFileArg(o.getEmittedBin());
     if (su.bento_step5) |o| globals_run.addFileArg(o.getEmittedBin());
     if (su.bento_mistral5) |o| globals_run.addFileArg(o.getEmittedBin());
+    globals_run.addFileArg(su.cooler.getEmittedBin());
+    globals_run.addFileArg(su.trellis.getEmittedBin());
+    globals_run.addFileArg(su.engram.getEmittedBin());
+    globals_run.addFileArg(su.media.getEmittedBin());
     globals_run.addFileArg(dbg_mr.getEmittedBin());
     globals_run.setCwd(b.path("."));
     globals_run.has_side_effects = true;

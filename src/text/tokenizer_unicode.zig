@@ -3,81 +3,645 @@
 pub const Category = enum { other, letter, mark, number, punct, symbol };
 const Range = struct { first: u21, last: u21, category: Category };
 
-const BmpLut = struct {
-    stage1: [256]u8,
-    stage2: []const [256]Category,
-    supp_ranges: []const Range,
+/// Precomputed 2-stage 256-codepoint BMP lookup table (`bmp_stage1` + deduplicated `bmp_stage2`
+/// blocks) plus the supplementary-plane (`>= 0x10000`) tail of `ranges` (verified across all
+/// `0x000000..0x10FFFF` against `categoryBinarySearchRef` in `tokenizer_test.zig`).
+const supp_start: usize = 923;
+comptime {
+    if (ranges[supp_start - 1].last >= 0x10000 or ranges[supp_start].first < 0x10000) {
+        @compileError("tokenizer_unicode: supp_start out of sync with ranges");
+    }
+}
+const supp_ranges: []const Range = ranges[supp_start..];
+
+const bmp_stage1 = [256]u8{
+    0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15,
+    16, 1, 17, 18, 19, 1, 20, 21, 22, 23, 24, 25, 26, 27, 1, 28,
+    29, 30, 31, 32, 33, 31, 31, 34, 31, 35, 31, 36, 37, 38, 39, 40,
+    41, 42, 43, 31, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1,
+    1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 44, 1, 1,
+    1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1,
+    1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1,
+    1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1,
+    1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1,
+    1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1,
+    1, 1, 1, 1, 45, 1, 46, 47, 48, 49, 50, 51, 1, 1, 1, 1,
+    1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1,
+    1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1,
+    1, 1, 1, 1, 1, 1, 1, 52, 53, 53, 53, 53, 53, 53, 53, 53,
+    53, 53, 53, 53, 53, 53, 53, 53, 53, 53, 53, 53, 53, 53, 53, 53,
+    53, 53, 53, 53, 53, 53, 53, 53, 53, 1, 54, 55, 1, 56, 57, 58,
 };
 
-/// Comptime 2-stage 256-codepoint BMP lookup table (`stage1` + deduplicated `stage2` blocks)
-/// plus the supplementary-plane (`>= 0x10000`) tail of `ranges`.
-const bmp_lut: BmpLut = blk: {
-    @setEvalBranchQuota(5_000_000);
-    var blocks: [256][256]Category = @splat(@splat(.other));
-    var first_supp_idx: usize = ranges.len;
-    for (ranges, 0..) |r, idx| {
-        if (r.first >= 0x10000) {
-            first_supp_idx = idx;
-            break;
-        }
-        const end: u32 = @min(@as(u32, r.last), 0xFFFF);
-        var cp: u32 = r.first;
-        while (cp <= end) : (cp += 1) {
-            blocks[cp >> 8][cp & 0xFF] = r.category;
-        }
-    }
+const O: Category = .other;
+const L: Category = .letter;
+const M: Category = .mark;
+const N: Category = .number;
+const P: Category = .punct;
+const S: Category = .symbol;
 
-    var stage1: [256]u8 = undefined;
-    var unique_buf: [256][256]Category = undefined;
-    var unique_count: usize = 0;
-
-    for (0..256) |b| {
-        var found: ?usize = null;
-        for (0..unique_count) |u| {
-            var eq = true;
-            for (0..256) |k| {
-                if (unique_buf[u][k] != blocks[b][k]) {
-                    eq = false;
-                    break;
-                }
-            }
-            if (eq) {
-                found = u;
-                break;
-            }
-        }
-        if (found) |u| {
-            stage1[b] = @intCast(u);
-        } else {
-            unique_buf[unique_count] = blocks[b];
-            stage1[b] = @intCast(unique_count);
-            unique_count += 1;
-        }
-    }
-
-    var supp_start: usize = first_supp_idx;
-    if (supp_start > 0 and ranges[supp_start - 1].last >= 0x10000) {
-        supp_start -= 1;
-    }
-
-    const final_stage2 = unique_buf[0..unique_count].*;
-    const final_supp = ranges[supp_start..].*;
-    break :blk .{
-        .stage1 = stage1,
-        .stage2 = &final_stage2,
-        .supp_ranges = &final_supp,
-    };
+const bmp_stage2 = [59][256]Category{
+    .{
+        O, O, O, O, O, O, O, O, O, O, O, O, O, O, O, O, O, O, O, O, O, O, O, O, O, O, O, O, O, O, O, O,
+        O, P, P, P, S, P, P, P, P, P, P, S, P, P, P, P, N, N, N, N, N, N, N, N, N, N, P, P, S, S, S, P,
+        P, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, P, P, P, S, P,
+        S, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, P, S, P, S, O,
+        O, O, O, O, O, O, O, O, O, O, O, O, O, O, O, O, O, O, O, O, O, O, O, O, O, O, O, O, O, O, O, O,
+        O, P, S, S, S, S, S, P, S, S, L, P, S, O, S, S, S, S, N, N, S, L, P, P, S, N, L, P, N, N, N, P,
+        L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, S, L, L, L, L, L, L, L, L,
+        L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, S, L, L, L, L, L, L, L, L,
+    },
+    .{
+        L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L,
+        L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L,
+        L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L,
+        L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L,
+        L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L,
+        L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L,
+        L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L,
+        L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L,
+    },
+    .{
+        L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L,
+        L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L,
+        L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L,
+        L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L,
+        L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L,
+        L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L,
+        L, L, S, S, S, S, L, L, L, L, L, L, L, L, L, L, L, L, S, S, S, S, S, S, S, S, S, S, S, S, S, S,
+        L, L, L, L, L, S, S, S, S, S, S, S, L, S, L, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S,
+    },
+    .{
+        M, M, M, M, M, M, M, M, M, M, M, M, M, M, M, M, M, M, M, M, M, M, M, M, M, M, M, M, M, M, M, M,
+        M, M, M, M, M, M, M, M, M, M, M, M, M, M, M, M, M, M, M, M, M, M, M, M, M, M, M, M, M, M, M, M,
+        M, M, M, M, M, M, M, M, M, M, M, M, M, M, M, M, M, M, M, M, M, M, M, M, M, M, M, M, M, M, M, M,
+        M, M, M, M, M, M, M, M, M, M, M, M, M, M, M, M, L, L, L, L, L, S, L, L, O, O, L, L, L, L, P, L,
+        O, O, O, O, S, S, L, P, L, L, L, O, L, O, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L,
+        L, L, O, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L,
+        L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L,
+        L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, S, L, L, L, L, L, L, L, L, L,
+    },
+    .{
+        L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L,
+        L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L,
+        L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L,
+        L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L,
+        L, L, S, M, M, M, M, M, M, M, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L,
+        L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L,
+        L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L,
+        L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L,
+    },
+    .{
+        L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L,
+        L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, O, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L,
+        L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, O, O, L, P, P, P, P, P, P,
+        L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L,
+        L, L, L, L, L, L, L, L, L, P, P, O, O, S, S, S, O, M, M, M, M, M, M, M, M, M, M, M, M, M, M, M,
+        M, M, M, M, M, M, M, M, M, M, M, M, M, M, M, M, M, M, M, M, M, M, M, M, M, M, M, M, M, M, P, M,
+        P, M, M, P, M, M, P, M, O, O, O, O, O, O, O, O, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L,
+        L, L, L, L, L, L, L, L, L, L, L, O, O, O, O, L, L, L, L, P, P, O, O, O, O, O, O, O, O, O, O, O,
+    },
+    .{
+        O, O, O, O, O, O, S, S, S, P, P, S, P, P, S, S, M, M, M, M, M, M, M, M, M, M, M, P, O, P, P, P,
+        L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L,
+        L, L, L, L, L, L, L, L, L, L, L, M, M, M, M, M, M, M, M, M, M, M, M, M, M, M, M, M, M, M, M, M,
+        N, N, N, N, N, N, N, N, N, N, P, P, P, P, L, L, M, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L,
+        L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L,
+        L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L,
+        L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, P, L, M, M, M, M, M, M, M, O, S, M,
+        M, M, M, M, M, L, L, M, M, S, M, M, M, M, L, L, N, N, N, N, N, N, N, N, N, N, L, L, L, S, S, L,
+    },
+    .{
+        P, P, P, P, P, P, P, P, P, P, P, P, P, P, O, O, L, M, L, L, L, L, L, L, L, L, L, L, L, L, L, L,
+        L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, M, M, M, M, M, M, M, M, M, M, M, M, M, M, M, M,
+        M, M, M, M, M, M, M, M, M, M, M, O, O, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L,
+        L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L,
+        L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L,
+        L, L, L, L, L, L, M, M, M, M, M, M, M, M, M, M, M, L, O, O, O, O, O, O, O, O, O, O, O, O, O, O,
+        N, N, N, N, N, N, N, N, N, N, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L,
+        L, L, L, L, L, L, L, L, L, L, L, M, M, M, M, M, M, M, M, M, L, L, S, P, P, P, L, O, O, M, S, S,
+    },
+    .{
+        L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, M, M, M, M, L, M, M, M, M, M,
+        M, M, M, M, L, M, M, M, L, M, M, M, M, M, O, O, P, P, P, P, P, P, P, P, P, P, P, P, P, P, P, O,
+        L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, M, M, M, O, O, P, O,
+        L, L, L, L, L, L, L, L, L, L, L, O, O, O, O, O, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L,
+        L, L, L, L, L, L, L, L, S, L, L, L, L, L, L, O, O, O, O, O, O, O, O, M, M, M, M, M, M, M, M, M,
+        L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L,
+        L, L, L, L, L, L, L, L, L, L, M, M, M, M, M, M, M, M, M, M, M, M, M, M, M, M, M, M, M, M, M, M,
+        M, M, O, M, M, M, M, M, M, M, M, M, M, M, M, M, M, M, M, M, M, M, M, M, M, M, M, M, M, M, M, M,
+    },
+    .{
+        M, M, M, M, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L,
+        L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, M, M, M, L, M, M,
+        M, M, M, M, M, M, M, M, M, M, M, M, M, M, M, M, L, M, M, M, M, M, M, M, L, L, L, L, L, L, L, L,
+        L, L, M, M, P, P, N, N, N, N, N, N, N, N, N, N, P, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L,
+        L, M, M, M, O, L, L, L, L, L, L, L, L, O, O, L, L, O, O, L, L, L, L, L, L, L, L, L, L, L, L, L,
+        L, L, L, L, L, L, L, L, L, O, L, L, L, L, L, L, L, O, L, O, O, O, L, L, L, L, O, O, M, L, M, M,
+        M, M, M, M, M, O, O, M, M, O, O, M, M, M, L, O, O, O, O, O, O, O, O, M, O, O, O, O, L, L, O, L,
+        L, L, M, M, O, O, N, N, N, N, N, N, N, N, N, N, L, L, S, S, N, N, N, N, N, N, S, S, L, P, M, O,
+    },
+    .{
+        O, M, M, M, O, L, L, L, L, L, L, O, O, O, O, L, L, O, O, L, L, L, L, L, L, L, L, L, L, L, L, L,
+        L, L, L, L, L, L, L, L, L, O, L, L, L, L, L, L, L, O, L, L, O, L, L, O, L, L, O, O, M, O, M, M,
+        M, M, M, O, O, O, O, M, M, O, O, M, M, M, O, O, O, M, O, O, O, O, O, O, O, L, L, L, L, O, L, O,
+        O, O, O, O, O, O, N, N, N, N, N, N, N, N, N, N, M, M, L, L, L, M, P, O, O, O, O, O, O, O, O, O,
+        O, M, M, M, O, L, L, L, L, L, L, L, L, L, O, L, L, L, O, L, L, L, L, L, L, L, L, L, L, L, L, L,
+        L, L, L, L, L, L, L, L, L, O, L, L, L, L, L, L, L, O, L, L, O, L, L, L, L, L, O, O, M, L, M, M,
+        M, M, M, M, M, M, O, M, M, M, O, M, M, M, O, O, L, O, O, O, O, O, O, O, O, O, O, O, O, O, O, O,
+        L, L, M, M, O, O, N, N, N, N, N, N, N, N, N, N, P, S, O, O, O, O, O, O, O, L, M, M, M, M, M, M,
+    },
+    .{
+        O, M, M, M, O, L, L, L, L, L, L, L, L, O, O, L, L, O, O, L, L, L, L, L, L, L, L, L, L, L, L, L,
+        L, L, L, L, L, L, L, L, L, O, L, L, L, L, L, L, L, O, L, L, O, L, L, L, L, L, O, O, M, L, M, M,
+        M, M, M, M, M, O, O, M, M, O, O, M, M, M, O, O, O, O, O, O, O, M, M, M, O, O, O, O, L, L, O, L,
+        L, L, M, M, O, O, N, N, N, N, N, N, N, N, N, N, S, L, N, N, N, N, N, N, O, O, O, O, O, O, O, O,
+        O, O, M, L, O, L, L, L, L, L, L, O, O, O, L, L, L, O, L, L, L, L, O, O, O, L, L, O, L, O, L, L,
+        O, O, O, L, L, O, O, O, L, L, L, O, O, O, L, L, L, L, L, L, L, L, L, L, L, L, O, O, O, O, M, M,
+        M, M, M, O, O, O, M, M, M, O, M, M, M, M, O, O, L, O, O, O, O, O, O, M, O, O, O, O, O, O, O, O,
+        O, O, O, O, O, O, N, N, N, N, N, N, N, N, N, N, N, N, N, S, S, S, S, S, S, S, S, O, O, O, O, O,
+    },
+    .{
+        M, M, M, M, M, L, L, L, L, L, L, L, L, O, L, L, L, O, L, L, L, L, L, L, L, L, L, L, L, L, L, L,
+        L, L, L, L, L, L, L, L, L, O, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, O, O, M, L, M, M,
+        M, M, M, M, M, O, M, M, M, O, M, M, M, M, O, O, O, O, O, O, O, M, M, O, L, L, L, O, O, L, O, O,
+        L, L, M, M, O, O, N, N, N, N, N, N, N, N, N, N, O, O, O, O, O, O, O, P, N, N, N, N, N, N, N, S,
+        L, M, M, M, P, L, L, L, L, L, L, L, L, O, L, L, L, O, L, L, L, L, L, L, L, L, L, L, L, L, L, L,
+        L, L, L, L, L, L, L, L, L, O, L, L, L, L, L, L, L, L, L, L, O, L, L, L, L, L, O, O, M, L, M, M,
+        M, M, M, M, M, O, M, M, M, O, M, M, M, M, O, O, O, O, O, O, O, M, M, O, O, O, O, O, O, L, L, O,
+        L, L, M, M, O, O, N, N, N, N, N, N, N, N, N, N, O, L, L, M, O, O, O, O, O, O, O, O, O, O, O, O,
+    },
+    .{
+        M, M, M, M, L, L, L, L, L, L, L, L, L, O, L, L, L, O, L, L, L, L, L, L, L, L, L, L, L, L, L, L,
+        L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, M, M, L, M, M,
+        M, M, M, M, M, O, M, M, M, O, M, M, M, M, L, S, O, O, O, O, L, L, L, M, N, N, N, N, N, N, N, L,
+        L, L, M, M, O, O, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, S, L, L, L, L, L, L,
+        O, M, M, M, O, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, O, O, O, L, L, L, L, L, L,
+        L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, O, L, L, L, L, L, L, L, L, L, O, L, O, O,
+        L, L, L, L, L, L, L, O, O, O, M, O, O, O, O, M, M, M, M, M, M, O, M, O, M, M, M, M, M, M, M, M,
+        O, O, O, O, O, O, N, N, N, N, N, N, N, N, N, N, O, O, M, M, P, O, O, O, O, O, O, O, O, O, O, O,
+    },
+    .{
+        O, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L,
+        L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, M, L, L, M, M, M, M, M, M, M, O, O, O, O, S,
+        L, L, L, L, L, L, L, M, M, M, M, M, M, M, M, P, N, N, N, N, N, N, N, N, N, N, P, P, O, O, O, O,
+        O, O, O, O, O, O, O, O, O, O, O, O, O, O, O, O, O, O, O, O, O, O, O, O, O, O, O, O, O, O, O, O,
+        O, L, L, O, L, O, L, L, L, L, L, O, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L,
+        L, L, L, L, O, L, O, L, L, L, L, L, L, L, L, L, L, M, L, L, M, M, M, M, M, M, M, M, M, L, O, O,
+        L, L, L, L, L, O, L, O, M, M, M, M, M, M, M, O, N, N, N, N, N, N, N, N, N, N, O, O, L, L, L, L,
+        O, O, O, O, O, O, O, O, O, O, O, O, O, O, O, O, O, O, O, O, O, O, O, O, O, O, O, O, O, O, O, O,
+    },
+    .{
+        L, S, S, S, P, P, P, P, P, P, P, P, P, P, P, P, P, P, P, S, P, S, S, S, M, M, S, S, S, S, S, S,
+        N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, S, M, S, M, S, M, P, P, P, P, M, M,
+        L, L, L, L, L, L, L, L, O, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L,
+        L, L, L, L, L, L, L, L, L, L, L, L, L, O, O, O, O, M, M, M, M, M, M, M, M, M, M, M, M, M, M, M,
+        M, M, M, M, M, P, M, M, L, L, L, L, L, M, M, M, M, M, M, M, M, M, M, M, O, M, M, M, M, M, M, M,
+        M, M, M, M, M, M, M, M, M, M, M, M, M, M, M, M, M, M, M, M, M, M, M, M, M, M, M, M, M, O, S, S,
+        S, S, S, S, S, S, M, S, S, S, S, S, S, O, S, S, P, P, P, P, P, S, S, S, S, P, P, O, O, O, O, O,
+        O, O, O, O, O, O, O, O, O, O, O, O, O, O, O, O, O, O, O, O, O, O, O, O, O, O, O, O, O, O, O, O,
+    },
+    .{
+        L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L,
+        L, L, L, L, L, L, L, L, L, L, L, M, M, M, M, M, M, M, M, M, M, M, M, M, M, M, M, M, M, M, M, L,
+        N, N, N, N, N, N, N, N, N, N, P, P, P, P, P, P, L, L, L, L, L, L, M, M, M, M, L, L, L, L, M, M,
+        M, L, M, M, M, L, L, M, M, M, M, M, M, M, L, L, L, M, M, M, M, L, L, L, L, L, L, L, L, L, L, L,
+        L, L, M, M, M, M, M, M, M, M, M, M, M, M, L, M, N, N, N, N, N, N, N, N, N, N, M, M, M, M, S, S,
+        L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L,
+        L, L, L, L, L, L, O, L, O, O, O, O, O, L, O, O, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L,
+        L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, P, L, L, L, L,
+    },
+    .{
+        L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L,
+        L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L,
+        L, L, L, L, L, L, L, L, L, O, L, L, L, L, O, O, L, L, L, L, L, L, L, O, L, O, L, L, L, L, O, O,
+        L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L,
+        L, L, L, L, L, L, L, L, L, O, L, L, L, L, O, O, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L,
+        L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, O, L, L, L, L, O, O, L, L, L, L, L, L, L, O,
+        L, O, L, L, L, L, O, O, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, O, L, L, L, L, L, L, L, L,
+        L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L,
+    },
+    .{
+        L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, O, L, L, L, L, O, O, L, L, L, L, L, L, L, L,
+        L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L,
+        L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, O, O, M, M, M,
+        P, P, P, P, P, P, P, P, P, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, O, O, O,
+        L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, S, S, S, S, S, S, S, S, S, S, O, O, O, O, O, O,
+        L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L,
+        L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L,
+        L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, O, O, L, L, L, L, L, L, O, O,
+    },
+    .{
+        P, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L,
+        L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L,
+        L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L,
+        L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L,
+        L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L,
+        L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L,
+        L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L,
+        L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L,
+    },
+    .{
+        L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L,
+        L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L,
+        L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L,
+        L, L, L, L, L, L, L, L, L, L, L, L, L, S, P, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L,
+        O, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, P, P, O, O, O,
+        L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L,
+        L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L,
+        L, L, L, L, L, L, L, L, L, L, L, P, P, P, N, N, N, L, L, L, L, L, L, L, L, O, O, O, O, O, O, O,
+    },
+    .{
+        L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, M, M, M, M, O, O, O, O, O, O, O, O, O, L,
+        L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, M, M, M, P, P, O, O, O, O, O, O, O, O, O,
+        L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, M, M, O, O, O, O, O, O, O, O, O, O, O, O,
+        L, L, L, L, L, L, L, L, L, L, L, L, L, O, L, L, L, O, M, M, O, O, O, O, O, O, O, O, O, O, O, O,
+        L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L,
+        L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, M, M, M, M, M, M, M, M, M, M, M, M,
+        M, M, M, M, M, M, M, M, M, M, M, M, M, M, M, M, M, M, M, M, P, P, P, L, P, P, P, S, L, M, O, O,
+        N, N, N, N, N, N, N, N, N, N, O, O, O, O, O, O, N, N, N, N, N, N, N, N, N, N, O, O, O, O, O, O,
+    },
+    .{
+        P, P, P, P, P, P, P, P, P, P, P, M, M, M, O, M, N, N, N, N, N, N, N, N, N, N, O, O, O, O, O, O,
+        L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L,
+        L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L,
+        L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, O, O, O, O, O, O, O,
+        L, L, L, L, L, M, M, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L,
+        L, L, L, L, L, L, L, L, L, M, L, O, O, O, O, O, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L,
+        L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L,
+        L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, O, O, O, O, O, O, O, O, O, O,
+    },
+    .{
+        L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, O,
+        M, M, M, M, M, M, M, M, M, M, M, M, O, O, O, O, M, M, M, M, M, M, M, M, M, M, M, M, O, O, O, O,
+        S, O, O, O, P, P, N, N, N, N, N, N, N, N, N, N, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L,
+        L, L, L, L, L, L, L, L, L, L, L, L, L, L, O, O, L, L, L, L, L, O, O, O, O, O, O, O, O, O, O, O,
+        L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L,
+        L, L, L, L, L, L, L, L, L, L, L, L, O, O, O, O, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L,
+        L, L, L, L, L, L, L, L, L, L, O, O, O, O, O, O, N, N, N, N, N, N, N, N, N, N, N, O, O, O, S, S,
+        S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S,
+    },
+    .{
+        L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, M, M, M, M, M, O, O, P, P,
+        L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L,
+        L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, M, M, M, M, M, M, M, M, M, M, O,
+        M, M, M, M, M, M, M, M, M, M, M, M, M, M, M, M, M, M, M, M, M, M, M, M, M, M, M, M, M, O, O, M,
+        N, N, N, N, N, N, N, N, N, N, O, O, O, O, O, O, N, N, N, N, N, N, N, N, N, N, O, O, O, O, O, O,
+        P, P, P, P, P, P, P, L, P, P, P, P, P, P, O, O, M, M, M, M, M, M, M, M, M, M, M, M, M, M, M, M,
+        M, M, M, M, M, M, M, M, M, M, M, M, M, M, M, O, O, O, O, O, O, O, O, O, O, O, O, O, O, O, O, O,
+        O, O, O, O, O, O, O, O, O, O, O, O, O, O, O, O, O, O, O, O, O, O, O, O, O, O, O, O, O, O, O, O,
+    },
+    .{
+        M, M, M, M, M, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L,
+        L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, M, M, M, M, M, M, M, M, M, M, M, M,
+        M, M, M, M, M, L, L, L, L, L, L, L, L, O, P, P, N, N, N, N, N, N, N, N, N, N, P, P, P, P, P, P,
+        P, S, S, S, S, S, S, S, S, S, S, M, M, M, M, M, M, M, M, M, S, S, S, S, S, S, S, S, S, P, P, P,
+        M, M, M, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L,
+        L, M, M, M, M, M, M, M, M, M, M, M, M, M, L, L, N, N, N, N, N, N, N, N, N, N, L, L, L, L, L, L,
+        L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L,
+        L, L, L, L, L, L, M, M, M, M, M, M, M, M, M, M, M, M, M, M, O, O, O, O, O, O, O, O, P, P, P, P,
+    },
+    .{
+        L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L,
+        L, L, L, L, M, M, M, M, M, M, M, M, M, M, M, M, M, M, M, M, M, M, M, M, O, O, O, P, P, P, P, P,
+        N, N, N, N, N, N, N, N, N, N, O, O, O, L, L, L, N, N, N, N, N, N, N, N, N, N, L, L, L, L, L, L,
+        L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, P, P,
+        L, L, L, L, L, L, L, L, L, L, L, O, O, O, O, O, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L,
+        L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, O, O, L, L, L,
+        P, P, P, P, P, P, P, P, O, O, O, O, O, O, O, O, M, M, M, P, M, M, M, M, M, M, M, M, M, M, M, M,
+        M, M, M, M, M, M, M, M, M, L, L, L, L, M, L, L, L, L, L, L, M, L, L, M, M, M, L, O, O, O, O, O,
+    },
+    .{
+        L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L,
+        L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L,
+        L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L,
+        L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L,
+        L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L,
+        L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L,
+        M, M, M, M, M, M, M, M, M, M, M, M, M, M, M, M, M, M, M, M, M, M, M, M, M, M, M, M, M, M, M, M,
+        M, M, M, M, M, M, M, M, M, M, M, M, M, M, M, M, M, M, M, M, M, M, M, M, M, M, M, M, M, M, M, M,
+    },
+    .{
+        L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, O, O, L, L, L, L, L, L, O, O,
+        L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L,
+        L, L, L, L, L, L, O, O, L, L, L, L, L, L, O, O, L, L, L, L, L, L, L, L, O, L, O, L, O, L, O, L,
+        L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, O, O,
+        L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L,
+        L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, O, L, L, L, L, L, L, L, S, L, S,
+        S, S, L, L, L, O, L, L, L, L, L, L, L, S, S, S, L, L, L, L, O, O, L, L, L, L, L, L, O, S, S, S,
+        L, L, L, L, L, L, L, L, L, L, L, L, L, S, S, S, O, O, L, L, L, O, L, L, L, L, L, L, L, S, S, O,
+    },
+    .{
+        O, O, O, O, O, O, O, O, O, O, O, O, O, O, O, O, P, P, P, P, P, P, P, P, P, P, P, P, P, P, P, P,
+        P, P, P, P, P, P, P, P, O, O, O, O, O, O, O, O, P, P, P, P, P, P, P, P, P, P, P, P, P, P, P, P,
+        P, P, P, P, S, P, P, P, P, P, P, P, P, P, P, P, P, P, S, P, P, P, P, P, P, P, P, P, P, P, P, O,
+        O, O, O, O, O, O, O, O, O, O, O, O, O, O, O, O, N, L, O, O, N, N, N, N, N, N, S, S, S, P, P, L,
+        N, N, N, N, N, N, N, N, N, N, S, S, S, P, P, O, L, L, L, L, L, L, L, L, L, L, L, L, L, O, O, O,
+        S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S,
+        S, O, O, O, O, O, O, O, O, O, O, O, O, O, O, O, M, M, M, M, M, M, M, M, M, M, M, M, M, M, M, M,
+        M, M, M, M, M, M, M, M, M, M, M, M, M, M, M, M, M, O, O, O, O, O, O, O, O, O, O, O, O, O, O, O,
+    },
+    .{
+        S, S, L, S, S, S, S, L, S, S, L, L, L, L, L, L, L, L, L, L, S, L, S, S, S, L, L, L, L, L, S, S,
+        S, S, S, S, L, S, L, S, L, S, L, L, L, L, S, L, L, L, L, L, L, L, L, L, L, L, S, S, L, L, L, L,
+        S, S, S, S, S, L, L, L, L, L, S, S, S, S, L, S, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N,
+        N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N,
+        N, N, N, L, L, N, N, N, N, N, S, S, O, O, O, O, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S,
+        S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S,
+        S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S,
+        S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S,
+    },
+    .{
+        S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S,
+        S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S,
+        S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S,
+        S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S,
+        S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S,
+        S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S,
+        S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S,
+        S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S,
+    },
+    .{
+        S, S, S, S, S, S, S, S, P, P, P, P, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S,
+        S, S, S, S, S, S, S, S, S, P, P, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S,
+        S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S,
+        S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S,
+        S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S,
+        S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S,
+        S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S,
+        S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S,
+    },
+    .{
+        S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S,
+        S, S, S, S, S, S, S, S, S, S, O, O, O, O, O, O, O, O, O, O, O, O, O, O, O, O, O, O, O, O, O, O,
+        S, S, S, S, S, S, S, S, S, S, S, O, O, O, O, O, O, O, O, O, O, O, O, O, O, O, O, O, O, O, O, O,
+        N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N,
+        N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, S, S, S, S,
+        S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S,
+        S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S,
+        S, S, S, S, S, S, S, S, S, S, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N,
+    },
+    .{
+        S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S,
+        S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S,
+        S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S,
+        S, S, S, S, S, S, S, S, P, P, P, P, P, P, P, P, P, P, P, P, P, P, N, N, N, N, N, N, N, N, N, N,
+        N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, S, S, S, S, S, S, S, S, S, S, S, S,
+        S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S,
+        S, S, S, S, S, P, P, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S,
+        S, S, S, S, S, S, P, P, P, P, P, P, P, P, P, P, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S,
+    },
+    .{
+        S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S,
+        S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S,
+        S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S,
+        S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S,
+        S, S, S, P, P, P, P, P, P, P, P, P, P, P, P, P, P, P, P, P, P, P, P, P, P, S, S, S, S, S, S, S,
+        S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S,
+        S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, P, P, P, P, S, S, S, S,
+        S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, P, P, S, S,
+    },
+    .{
+        S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S,
+        S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S,
+        S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S,
+        S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, O, O, S, S, S, S, S, S, S, S, S, S,
+        S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, O, S, S, S, S, S, S, S, S, S,
+        S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S,
+        S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S,
+        S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S,
+    },
+    .{
+        L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L,
+        L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L,
+        L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L,
+        L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L,
+        L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L,
+        L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L,
+        L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L,
+        L, L, L, L, L, S, S, S, S, S, S, L, L, L, L, M, M, M, L, L, O, O, O, O, O, P, P, P, P, N, P, P,
+    },
+    .{
+        L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L,
+        L, L, L, L, L, L, O, L, O, O, O, O, O, L, O, O, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L,
+        L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L,
+        L, L, L, L, L, L, L, L, O, O, O, O, O, O, O, L, P, O, O, O, O, O, O, O, O, O, O, O, O, O, O, M,
+        L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, O, O, O, O, O, O, O, O, O,
+        L, L, L, L, L, L, L, O, L, L, L, L, L, L, L, O, L, L, L, L, L, L, L, O, L, L, L, L, L, L, L, O,
+        L, L, L, L, L, L, L, O, L, L, L, L, L, L, L, O, L, L, L, L, L, L, L, O, L, L, L, L, L, L, L, O,
+        M, M, M, M, M, M, M, M, M, M, M, M, M, M, M, M, M, M, M, M, M, M, M, M, M, M, M, M, M, M, M, M,
+    },
+    .{
+        P, P, P, P, P, P, P, P, P, P, P, P, P, P, P, P, P, P, P, P, P, P, P, P, P, P, P, P, P, P, P, P,
+        P, P, P, P, P, P, P, P, P, P, P, P, P, P, P, L, P, P, P, P, P, P, P, P, P, P, P, P, P, P, P, P,
+        P, P, P, P, P, P, P, P, P, P, P, P, P, P, P, P, S, S, P, P, P, P, P, P, P, P, P, P, P, P, O, O,
+        O, O, O, O, O, O, O, O, O, O, O, O, O, O, O, O, O, O, O, O, O, O, O, O, O, O, O, O, O, O, O, O,
+        S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, O, S, S, S, S, S,
+        S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S,
+        S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S,
+        S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, O, O, O, O, O, O, O, O, O, O, O, O,
+    },
+    .{
+        S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S,
+        S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S,
+        S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S,
+        S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S,
+        S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S,
+        S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S,
+        S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, O, O, O, O, O, O, O, O, O, O,
+        O, O, O, O, O, O, O, O, O, O, O, O, O, O, O, O, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S,
+    },
+    .{
+        O, P, P, P, S, L, L, N, P, P, P, P, P, P, P, P, P, P, S, S, P, P, P, P, P, P, P, P, P, P, P, P,
+        S, N, N, N, N, N, N, N, N, N, M, M, M, M, M, M, P, L, L, L, L, L, S, S, N, N, N, L, L, P, S, S,
+        O, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L,
+        L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L,
+        L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, O, O, M, M, S, S, L, L, L,
+        P, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L,
+        L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L,
+        L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, P, L, L, L, L,
+    },
+    .{
+        O, O, O, O, O, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L,
+        L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, O, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L,
+        L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L,
+        L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L,
+        L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, O, S, S, N, N, N, N, S, S, S, S, S, S, S, S, S, S,
+        L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L,
+        S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S,
+        S, S, S, S, S, S, O, O, O, O, O, O, O, O, O, S, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L,
+    },
+    .{
+        S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, O,
+        N, N, N, N, N, N, N, N, N, N, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S,
+        S, S, S, S, S, S, S, S, N, N, N, N, N, N, N, N, S, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N,
+        S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S,
+        N, N, N, N, N, N, N, N, N, N, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S,
+        S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N,
+        S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S,
+        S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S,
+    },
+    .{
+        L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L,
+        L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L,
+        L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L,
+        L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L,
+        L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L,
+        L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L,
+        S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S,
+        S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S,
+    },
+    .{
+        L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L,
+        L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L,
+        L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L,
+        L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L,
+        L, L, L, L, L, L, L, L, L, L, L, L, L, O, O, O, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S,
+        S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S,
+        S, S, S, S, S, S, S, O, O, O, O, O, O, O, O, O, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L,
+        L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, P, P,
+    },
+    .{
+        L, L, L, L, L, L, L, L, L, L, L, L, L, P, P, P, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L,
+        N, N, N, N, N, N, N, N, N, N, L, L, O, O, O, O, O, O, O, O, O, O, O, O, O, O, O, O, O, O, O, O,
+        L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L,
+        L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, M, M, M, M, P, M, M, M, M, M, M, M, M, M, M, P, L,
+        L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, M, M,
+        L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L,
+        L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L,
+        L, L, L, L, L, L, N, N, N, N, N, N, N, N, N, N, M, M, P, P, P, P, P, P, O, O, O, O, O, O, O, O,
+    },
+    .{
+        S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, L, L, L, L, L, L, L, L, L,
+        S, S, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L,
+        L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L,
+        L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L,
+        L, L, L, L, L, L, L, L, L, S, S, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L,
+        L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L,
+        L, L, L, L, L, L, L, L, L, L, L, L, L, L, O, O, L, L, O, L, O, L, L, L, L, L, L, L, L, O, O, O,
+        O, O, O, O, O, O, O, O, O, O, O, O, O, O, O, O, O, O, L, L, L, L, L, L, L, L, L, L, L, L, L, L,
+    },
+    .{
+        L, L, M, L, L, L, M, L, L, L, L, M, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L,
+        L, L, L, M, M, M, M, M, S, S, S, S, M, O, O, O, N, N, N, N, N, N, S, S, S, S, O, O, O, O, O, O,
+        L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L,
+        L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, P, P, P, P, O, O, O, O, O, O, O, O,
+        M, M, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L,
+        L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, M, M, M, M, M, M, M, M, M, M, M, M,
+        M, M, M, M, M, M, O, O, O, O, O, O, O, O, P, P, N, N, N, N, N, N, N, N, N, N, O, O, O, O, O, O,
+        M, M, M, M, M, M, M, M, M, M, M, M, M, M, M, M, M, M, L, L, L, L, L, L, P, P, P, L, P, L, L, M,
+    },
+    .{
+        N, N, N, N, N, N, N, N, N, N, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L,
+        L, L, L, L, L, L, M, M, M, M, M, M, M, M, P, P, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L,
+        L, L, L, L, L, L, L, M, M, M, M, M, M, M, M, M, M, M, M, M, O, O, O, O, O, O, O, O, O, O, O, P,
+        L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, O, O, O,
+        M, M, M, M, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L,
+        L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, M, M, M, M, M, M, M, M, M, M, M, M, M,
+        M, P, P, P, P, P, P, P, P, P, P, P, P, P, O, L, N, N, N, N, N, N, N, N, N, N, O, O, O, O, P, P,
+        L, L, L, L, L, M, L, L, L, L, L, L, L, L, L, L, N, N, N, N, N, N, N, N, N, N, L, L, L, L, L, O,
+    },
+    .{
+        L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L,
+        L, L, L, L, L, L, L, L, L, M, M, M, M, M, M, M, M, M, M, M, M, M, M, O, O, O, O, O, O, O, O, O,
+        L, L, L, M, L, L, L, L, L, L, L, L, M, M, O, O, N, N, N, N, N, N, N, N, N, N, O, O, P, P, P, P,
+        L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, S, S, S, L, M, M, M, L, L,
+        L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L,
+        L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, M, L, M, M, M, L, L, M, M, L, L, L, L, L, M, M,
+        L, M, L, O, O, O, O, O, O, O, O, O, O, O, O, O, O, O, O, O, O, O, O, O, O, O, O, L, L, L, P, P,
+        L, L, L, L, L, L, L, L, L, L, L, M, M, M, M, M, P, P, L, L, L, M, M, O, O, O, O, O, O, O, O, O,
+    },
+    .{
+        O, L, L, L, L, L, L, O, O, L, L, L, L, L, L, O, O, L, L, L, L, L, L, O, O, O, O, O, O, O, O, O,
+        L, L, L, L, L, L, L, O, L, L, L, L, L, L, L, O, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L,
+        L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, S, L, L, L, L,
+        L, L, L, L, L, L, L, L, L, L, S, S, O, O, O, O, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L,
+        L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L,
+        L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L,
+        L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L,
+        L, L, L, M, M, M, M, M, M, M, M, P, M, M, O, O, N, N, N, N, N, N, N, N, N, N, O, O, O, O, O, O,
+    },
+    .{
+        L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L,
+        L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L,
+        L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L,
+        L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L,
+        L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L,
+        L, L, L, L, O, O, O, O, O, O, O, O, O, O, O, O, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L,
+        L, L, L, L, L, L, L, O, O, O, O, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L,
+        L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, O, O, O, O,
+    },
+    .{
+        O, O, O, O, O, O, O, O, O, O, O, O, O, O, O, O, O, O, O, O, O, O, O, O, O, O, O, O, O, O, O, O,
+        O, O, O, O, O, O, O, O, O, O, O, O, O, O, O, O, O, O, O, O, O, O, O, O, O, O, O, O, O, O, O, O,
+        O, O, O, O, O, O, O, O, O, O, O, O, O, O, O, O, O, O, O, O, O, O, O, O, O, O, O, O, O, O, O, O,
+        O, O, O, O, O, O, O, O, O, O, O, O, O, O, O, O, O, O, O, O, O, O, O, O, O, O, O, O, O, O, O, O,
+        O, O, O, O, O, O, O, O, O, O, O, O, O, O, O, O, O, O, O, O, O, O, O, O, O, O, O, O, O, O, O, O,
+        O, O, O, O, O, O, O, O, O, O, O, O, O, O, O, O, O, O, O, O, O, O, O, O, O, O, O, O, O, O, O, O,
+        O, O, O, O, O, O, O, O, O, O, O, O, O, O, O, O, O, O, O, O, O, O, O, O, O, O, O, O, O, O, O, O,
+        O, O, O, O, O, O, O, O, O, O, O, O, O, O, O, O, O, O, O, O, O, O, O, O, O, O, O, O, O, O, O, O,
+    },
+    .{
+        L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L,
+        L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L,
+        L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L,
+        L, L, L, L, L, L, L, L, L, L, L, L, L, L, O, O, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L,
+        L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L,
+        L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L,
+        L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, O, O, O, O, O, O,
+        O, O, O, O, O, O, O, O, O, O, O, O, O, O, O, O, O, O, O, O, O, O, O, O, O, O, O, O, O, O, O, O,
+    },
+    .{
+        L, L, L, L, L, L, L, O, O, O, O, O, O, O, O, O, O, O, O, L, L, L, L, L, O, O, O, O, O, L, M, L,
+        L, L, L, L, L, L, L, L, L, S, L, L, L, L, L, L, L, L, L, L, L, L, L, O, L, L, L, L, L, O, L, O,
+        L, L, O, L, L, O, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L,
+        L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L,
+        L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L,
+        L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, S, S, S, S, S, S, S, S, S, S, S, S, S, S,
+        S, S, S, O, O, O, O, O, O, O, O, O, O, O, O, O, O, O, O, L, L, L, L, L, L, L, L, L, L, L, L, L,
+        L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L,
+    },
+    .{
+        L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L,
+        L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, P, P,
+        S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L,
+        L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L,
+        L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, O, O, L, L, L, L, L, L, L, L, L, L, L, L, L, L,
+        L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L,
+        L, L, L, L, L, L, L, L, O, O, O, O, O, O, O, S, O, O, O, O, O, O, O, O, O, O, O, O, O, O, O, O,
+        O, O, O, O, O, O, O, O, O, O, O, O, O, O, O, O, L, L, L, L, L, L, L, L, L, L, L, L, S, S, S, S,
+    },
+    .{
+        M, M, M, M, M, M, M, M, M, M, M, M, M, M, M, M, P, P, P, P, P, P, P, P, P, P, O, O, O, O, O, O,
+        M, M, M, M, M, M, M, M, M, M, M, M, M, M, M, M, P, P, P, P, P, P, P, P, P, P, P, P, P, P, P, P,
+        P, P, P, P, P, P, P, P, P, P, P, P, P, P, P, P, P, P, P, O, P, P, P, P, P, P, P, P, P, P, P, P,
+        P, P, S, P, S, S, S, O, P, S, P, P, O, O, O, O, L, L, L, L, L, O, L, L, L, L, L, L, L, L, L, L,
+        L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L,
+        L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L,
+        L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L,
+        L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, O, O, O,
+    },
+    .{
+        O, P, P, P, S, P, P, P, P, P, P, S, P, P, P, P, N, N, N, N, N, N, N, N, N, N, P, P, S, S, S, P,
+        P, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, P, P, P, S, P,
+        S, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, P, S, P, S, P,
+        P, P, P, P, P, P, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L,
+        L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L,
+        L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, O,
+        O, O, L, L, L, L, L, L, O, O, L, L, L, L, L, L, O, O, L, L, L, L, L, L, O, O, L, L, L, O, O, O,
+        S, S, S, S, S, S, S, O, S, S, S, S, S, S, S, O, O, O, O, O, O, O, O, O, O, O, O, O, S, S, O, O,
+    },
 };
 
 pub fn category(cp: u21) Category {
     if (cp < 0x10000) {
-        return bmp_lut.stage2[bmp_lut.stage1[cp >> 8]][cp & 0xFF];
+        return bmp_stage2[bmp_stage1[cp >> 8]][cp & 0xFF];
     }
     var lo: usize = 0;
-    var hi: usize = bmp_lut.supp_ranges.len;
+    var hi: usize = supp_ranges.len;
     while (lo < hi) {
         const mid = lo + (hi - lo) / 2;
-        const r = bmp_lut.supp_ranges[mid];
+        const r = supp_ranges[mid];
         if (cp < r.first) hi = mid else if (cp > r.last) lo = mid + 1 else return r.category;
     }
     return .other;
@@ -1681,5 +2245,5 @@ pub fn categoryBinarySearchRef(cp: u21) Category {
 
 /// Number of deduplicated 256-codepoint BMP blocks in the 2-stage LUT.
 pub fn bmpUniqueBlockCount() usize {
-    return bmp_lut.stage2.len;
+    return bmp_stage2.len;
 }

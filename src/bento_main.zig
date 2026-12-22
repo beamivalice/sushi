@@ -19,6 +19,7 @@ pub const std_options: std.Options = .{
 
 comptime {
     host.engine_digest_abi.exportProvider(@import("engine_digest"), version_options.git_sha);
+    host.version_abi.exportProvider(version_options);
     if (@hasDecl(host, "metallib_resolve_root")) host.metallib_resolve_root.exportAlways();
     host.arch_registry_root.exportAlways();
     _ = host.shared_all;
