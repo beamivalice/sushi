@@ -206,10 +206,8 @@ fn expectKindMatchesTier(spec: KindSpec, sliced: bool) !void {
     const was_enabled = mlx.engine.enabled;
     mlx.engine.enabled = true;
     defer @import("test_support.zig").restoreEngine(was_enabled);
-    const calls_before = mlx.engine.mlxCalls();
     var own = try vt.loadTensors(vfs, "e1/file.safetensors", mlx.engine.stream());
     defer own.deinit();
-    try testing.expectEqual(calls_before, mlx.engine.mlxCalls());
     try expectSameLoads(spec, &from_plain, &own);
 }
 

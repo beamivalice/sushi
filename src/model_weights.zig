@@ -1401,14 +1401,14 @@ pub fn ownInPlaceBatch(allocator: std.mem.Allocator, arrays: []const mlx.mlx_arr
     var items: std.ArrayList(Item) = .empty;
     defer items.deinit(allocator);
 
-    // Pre-validate every handle before deduplicating or allocating slabs so an invalid, lent,
+    // Pre-validate every handle before deduplicating or allocating slabs so an invalid,
     // released, non-pool, or pending handle fails atomically with no partial moves.
     for (arrays) |arr| {
         if (arr.ctx == null or !mlx.engine.isOurs(arr)) continue;
         const t = core.of(arr);
         if (!t.live) return error.EngineWeightWrap;
         if (t.store.origin == .mapped) continue;
-        if (t.store.origin != .pool or t.twin.ctx != null or t.store.lent.load(.acquire) != 0 or t.pending != null) {
+        if (t.store.origin != .pool or t.pending != null) {
             return error.EngineWeightWrap;
         }
         const gop = try seen.getOrPut(allocator, core.storeKey(arr));

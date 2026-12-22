@@ -918,7 +918,6 @@ test "exl3 a NAX GEMM source the Metal toolchain rejects is declined at the prob
     const t = std.testing;
     const s = mlx.gpuStream();
     if (!mlx.streamIsGpu(s)) return error.SkipZigTest;
-    mlx.installErrorHandler();
     try t.expect(!mlx.errorPending());
     try t.expect(kernels.buildNaxGemmKernel("this is not metal;", "", "sushi_exl3_probe_bad", mlx.gpuStream()) == null);
     // On Cooler (`host_side.of(s) == 1`), a failed probe preserves its latched error for the caller.
@@ -7226,13 +7225,9 @@ test "exl3 int8 sorted gemm rejects zero rows or zero out_dim and Cooler NAX pro
     try expectError(error.BadExl3Shape, kernels.innerGemmSortedTableOrderedI8(s, .{ .q = xq_one, .scales = xs_one }, tr_zero, eids, 32, true, tab, .pack));
 
     // 2. Cooler-stream NAX probe and window-table builders enter host_side.enter(es) themselves so calls without an
-    // outer mlx.engine.enter(es) scope never touch MLX or fail under mlx_at_rest.
+    // outer mlx.engine.enter(es) scope stay on the engine side.
     const was_eng = mlx.engine.enabled;
-    const was_rest = mlx.engine.mlx_at_rest.on.load(.acquire);
-    defer {
-        mlx.engine.mlx_at_rest.on.store(was_rest, .release);
-        mlx.engine.enabled = was_eng;
-    }
+    defer mlx.engine.enabled = was_eng;
     mlx.engine.enabled = true;
     const es = mlx.engine.stream();
     var eids_e: mlx.mlx_array = .{};
@@ -7250,8 +7245,6 @@ test "exl3 int8 sorted gemm rejects zero rows or zero out_dim and Cooler NAX pro
     defer off_scope.end();
     try t.expect(!mlx.engine.isActive());
     try t.expectEqual(@as(u1, 1), host_side.making());
-    mlx.engine.mlx_at_rest.on.store(true, .release);
-    const breaks_before = mlx.rest_breaks.load(.acquire);
 
     const tab_aligned = try kernels.gemmWindowTable(es, eids_e, 4, 32, true);
     defer _ = mlx.mlx_array_free(tab_aligned.starts);
@@ -7271,7 +7264,6 @@ test "exl3 int8 sorted gemm rejects zero rows or zero out_dim and Cooler NAX pro
         try kernels.prepareGemmNax(dec, .pack, es);
         try kernels.prepareGemmNaxI8(dec, .pack, es);
     }
-    try t.expectEqual(breaks_before, mlx.rest_breaks.load(.acquire));
 }
 
 test "exl3 dense i8 fast: decode-once BM=32 BN=128 bit-exact inner and fused epilogue across dense and grouped shapes" {

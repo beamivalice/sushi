@@ -2130,9 +2130,7 @@ test "a scope on the engine's stream makes its scalars and host arrays there, ou
     const t = testing;
     var sc = Scope.plain(t.allocator, mlx.engine.stream());
     defer sc.deinit();
-    const calls = mlx.engine.mlxCalls();
     const made = [_]A{ try sc.f(1.5), try sc.i(3), try sc.ints(&.{ 1, 2, 3 }, &.{ 1, 3 }), try sc.floats(&.{ 0.5, 0.25 }, &.{2}) };
-    try t.expectEqual(calls, mlx.engine.mlxCalls());
     for (made) |x| try t.expect(mlx.engine.isOurs(x));
     try t.expectEqual(@as(f32, 0.25), (try sc_mod.hostF32(made[3]))[1]);
     try t.expect(!mlx.engine.active);

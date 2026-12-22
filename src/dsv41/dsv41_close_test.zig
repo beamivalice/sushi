@@ -83,7 +83,7 @@ fn checkCloseFixture(env_name: [:0]const u8) !void {
 
     var ld: contract.Load = undefined;
     try ld.openLight(dsv41_contract, dir, true);
-    defer _ = ld.close();
+    defer ld.close();
     const m = dsv41_state.modelOf(ld.xfm).?;
     try testing.expect(ld.config.static_ledger != null);
     try testing.expect(m.plans != null);
@@ -125,7 +125,7 @@ test "dsv41 plans: the pipelines made for grouped DSpark ticks from the plans co
     const dir = std.mem.span(std.c.getenv("DSV41_STQ_TINY") orelse return error.SkipZigTest);
     var ld: contract.Load = undefined;
     try ld.openLight(dsv41_contract, dir, true);
-    defer _ = ld.close();
+    defer ld.close();
     const m = dsv41_state.modelOf(ld.xfm).?;
     const p = m.plans orelse return error.SkipZigTest;
     if (m.dspark == null or p.joined < 3) return error.SkipZigTest;
@@ -387,7 +387,7 @@ test "dsv41 ledger: static ledger admits, releases at end, clears parked state, 
 
     var ld: contract.Load = undefined;
     try ld.openLight(dsv41_contract, dir, true);
-    defer _ = ld.close();
+    defer ld.close();
     const l = ld.config.static_ledger orelse return error.TestUnexpectedResult;
 
     var sv: contract.Served = undefined;
@@ -434,7 +434,7 @@ test "dsv41 ledger: a joined request's end parks its state on its seat at the by
 
     var ld: contract.Load = undefined;
     try ld.openLight(dsv41_contract, dir, true);
-    defer _ = ld.close();
+    defer ld.close();
     const l = ld.config.static_ledger orelse return error.TestUnexpectedResult;
     const m = dsv41_state.modelOf(arch_handle.trunk(ld.h)).?;
     try testing.expect(m.serves_rows and m.seats.len > 0);
@@ -505,7 +505,7 @@ test "dsv41 ledger: cold miss on a taken larger LRU seat resets the evicted stat
 
     var ld: contract.Load = undefined;
     try ld.openLight(dsv41_contract, dir, true);
-    defer _ = ld.close();
+    defer ld.close();
     const l = ld.config.static_ledger orelse return error.TestUnexpectedResult;
     const xfm = arch_handle.trunk(ld.h);
     const m = dsv41_state.modelOf(xfm).?;
@@ -567,7 +567,7 @@ test "dsv41 seats: empty st.n==0 and unpublished or short SSD-only requests park
     ld.config.test_skip_warm = true;
     ld.config.max_concurrent = 2;
     try ld.loadServed(dir);
-    defer _ = ld.close();
+    defer ld.close();
     const l = ld.config.static_ledger orelse return error.TestUnexpectedResult;
     const xfm = arch_handle.trunk(ld.h);
     const m = dsv41_state.modelOf(xfm).?;
@@ -662,7 +662,7 @@ test "dsv41 ledger: restoreEnd resets a taken deep seat on lookup miss and trims
 
     var ld: contract.Load = undefined;
     try ld.openLight(dsv41_contract, dir, true);
-    defer _ = ld.close();
+    defer ld.close();
     const l = ld.config.static_ledger orelse return error.TestUnexpectedResult;
     const xfm = arch_handle.trunk(ld.h);
     const m = dsv41_state.modelOf(xfm).?;
@@ -828,7 +828,7 @@ test "dsv41 ledger: a one-row Cooler load bills its parked state at heldBytes (p
 
     var ld: contract.Load = undefined;
     try ld.openLight(dsv41_contract, dir, true);
-    defer _ = ld.close();
+    defer ld.close();
     const l = ld.config.static_ledger orelse return error.TestUnexpectedResult;
     const m = dsv41_state.modelOf(arch_handle.trunk(ld.h)).?;
     const rows_was = m.serves_rows;
@@ -867,7 +867,7 @@ test "dsv41 ledger: restoreEnd shrinks shorter live in-place rollbacks and drops
 
     var ld: contract.Load = undefined;
     try ld.openLight(dsv41_contract, dir, true);
-    defer _ = ld.close();
+    defer ld.close();
     const l = ld.config.static_ledger orelse return error.TestUnexpectedResult;
     const xfm = arch_handle.trunk(ld.h);
     const m = dsv41_state.modelOf(xfm).?;
@@ -968,7 +968,7 @@ test "dsv41 parkState syncs before trimming so an in-flight async buffer is evic
 
     var ld: contract.Load = undefined;
     try ld.openLight(dsv41_contract, dir, true);
-    defer _ = ld.close();
+    defer ld.close();
     const xfm = arch_handle.trunk(ld.h);
     const m = dsv41_state.modelOf(xfm).?;
     try testing.expect(m.serves_rows and m.seats.len > 0);
@@ -1026,7 +1026,7 @@ test "dsv41 restoreEnd single-row: cold miss and unshrinkable cold fallback clea
 
     var ld: contract.Load = undefined;
     try ld.openLight(dsv41_contract, dir, true);
-    defer _ = ld.close();
+    defer ld.close();
     const xfm = arch_handle.trunk(ld.h);
     const m = dsv41_state.modelOf(xfm).?;
     const serves_was = m.serves_rows;
@@ -1114,7 +1114,7 @@ test "dsv41 restoreEnd single-row: held > bill fallback reads dec_state even whe
 
     var ld: contract.Load = undefined;
     try ld.openLight(dsv41_contract, dir, true);
-    defer _ = ld.close();
+    defer ld.close();
     const xfm = arch_handle.trunk(ld.h);
     const m = dsv41_state.modelOf(xfm).?;
     const serves_was = m.serves_rows;

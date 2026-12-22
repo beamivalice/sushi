@@ -386,7 +386,6 @@ test "DiskTier: a token record that differs from the index poisons the entry and
 }
 
 test "DiskTier: a restore that finds a chunk file missing or short drops the entry so the prompt stores again" {
-    mlx.installErrorHandler();
     const io = std.testing.io;
     const s = mlx.gpuStream();
     for ([_]bool{ true, false }) |delete| {
@@ -941,7 +940,6 @@ test "DiskTier hybrid lookup leaves a prompt token to compute logits" {
 
 test "DiskTier: a restore wider than the fd limit closes each chunk as it goes" {
     // Restoring more chunk files than the soft RLIMIT_NOFILE allows open at once succeeds.
-    mlx.installErrorHandler();
     const io = std.testing.io;
     const s = mlx.gpuStream();
     var tmp = std.testing.tmpDir(.{ .iterate = true });
@@ -982,7 +980,6 @@ test "DiskTier: a restore wider than the fd limit closes each chunk as it goes" 
 test "DiskTier: a failed restore drops the latch it raised and keeps a foreign one" {
     try mlx.requireGpu();
     // The caller's cold-prefill fallback must not inherit this restore's MLX error.
-    mlx.installErrorHandler();
     const io = std.testing.io;
     const s = mlx.gpuStream();
     var tmp = std.testing.tmpDir(.{ .iterate = true });
@@ -1019,7 +1016,6 @@ test "DiskTier: a failed restore drops the latch it raised and keeps a foreign o
 test "DiskTier: a restore fills its buffers chunk by chunk, never holding every chunk beside the result" {
     // The restore runs before the inference thread's admission bill sees it; a concatenation at
     // the end held every loaded chunk beside the result, twice the restored KV.
-    mlx.installErrorHandler();
     const io = std.testing.io;
     const s = mlx.gpuStream();
     var tmp = std.testing.tmpDir(.{ .iterate = true });

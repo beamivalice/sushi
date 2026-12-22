@@ -4929,7 +4929,6 @@ test "GDN blocked-seq and pipelined kernels: no worse than stock vs f64 ground t
     defer _ = mlx.mlx_array_free(beta);
     const st = try mlx.newData(sd.ptr, &[_]c_int{ B, Hv, Dv, Dk }, .float32);
     defer _ = mlx.mlx_array_free(st);
-    const mlx_before = mlx.engine.mlxCalls();
     for ([_]mlx.mlx_array{ gbf, g32 }) |g_arr| {
         for ([_]GdnRoute{ .blocked, .pipelined }) |route| {
             const got = try gdnRunYState(route, 16, q, kk, v, g_arr, beta, st, B, T, Hk, Hv, Dk, Dv, es);
@@ -4943,7 +4942,6 @@ test "GDN blocked-seq and pipelined kernels: no worse than stock vs f64 ground t
             try testing.expect(maxAbsDiff(got_st, ref.state) < 0.05);
         }
     }
-    try testing.expectEqual(mlx_before, mlx.engine.mlxCalls());
 }
 
 test "GDN blocked-seq kernel: chunk-boundary state continuity (split run == full run)" {
@@ -5318,7 +5316,6 @@ test "gdn gate at f32: graph chain and prework kernel agree far inside a bf16 st
 
 test "gdn verify fold: output and every rollback state remain bit-identical" {
     try mlx.requireGpu();
-    mlx.installErrorHandler();
     const s = mlx.gpuStream();
     gdn_prework_override = true;
     defer gdn_prework_override = null;
@@ -5336,7 +5333,6 @@ test "gdn verify fold: output and every rollback state remain bit-identical" {
 
 test "gdn verify fold: unsupported threadgroup declines without poisoning later work" {
     try mlx.requireGpu();
-    mlx.installErrorHandler();
     const s = mlx.gpuStream();
     gdn_prework_override = true;
     defer gdn_prework_override = null;

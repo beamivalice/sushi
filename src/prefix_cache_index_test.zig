@@ -1955,7 +1955,6 @@ test "HotPrefixCache: mtp snapshots survive the SSD tier across a restart" {
 }
 
 test "HotPrefixCache: an SSD entry that fails to restore is poisoned, not retried" {
-    mlx.installErrorHandler();
     const io = std.testing.io;
     const s = mlx.gpuStream();
     var tmp = std.testing.tmpDir(.{ .iterate = true });
@@ -1998,7 +1997,6 @@ test "HotPrefixCache: an SSD entry that fails to restore is poisoned, not retrie
 }
 
 test "HotPrefixCache: an SSD restore refused for memory keeps its entry, and the next lookup restores it" {
-    mlx.installErrorHandler();
     const io = std.testing.io;
     const s = mlx.gpuStream();
     var tmp = std.testing.tmpDir(.{ .iterate = true });
@@ -2041,7 +2039,6 @@ test "HotPrefixCache: an SSD restore refused for memory keeps its entry, and the
 }
 
 test "HotPrefixCache: a rotted tensor block of an SSD chunk refuses the restore, poisons the entry and the request prefills" {
-    mlx.installErrorHandler();
     const io = std.testing.io;
     const s = mlx.gpuStream();
     var tmp = std.testing.tmpDir(.{ .iterate = true });

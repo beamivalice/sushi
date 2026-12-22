@@ -93,7 +93,7 @@ pub fn HeldFixture(comptime Hooks: type) type {
             var tower = try Hooks.loadProfile(smp, ld, profile, dir);
             errdefer {
                 if (tower) |*t| t.deinit();
-                _ = ld.close();
+                ld.close();
             }
 
             const name = try smp.dupe(u8, dir);
@@ -128,7 +128,7 @@ pub fn HeldFixture(comptime Hooks: type) type {
             const rest = @import("../test_rest.zig");
             if (held_state) |*h| {
                 if (h.tower) |*t| t.deinit();
-                _ = h.ld.close();
+                h.ld.close();
                 smp.destroy(h.ld);
                 smp.free(h.dir);
                 held_state = null;

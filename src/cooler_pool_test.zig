@@ -85,7 +85,7 @@ test "cooler contract: a Cooler request ends with its pass closed and at most it
             var ld: Load = undefined;
             try ld.openLight(C, dir, true);
             {
-                errdefer _ = ld.close();
+                errdefer ld.close();
                 // Lengths rising: each new one takes buffers of new sizes, which a pool without an owner keeps.
                 var long: [1500]u32 = undefined;
                 for (&long, 0..) |*t, i| t.* = ids[i % ids.len];
@@ -99,7 +99,7 @@ test "cooler contract: a Cooler request ends with its pass closed and at most it
                     try testing.expect(st.pool_free <= rest);
                 }
             }
-            _ = ld.close();
+            ld.close();
             const st = mlx.engine.stats();
             errdefer std.debug.print("cooler contract: after the unload the pool holds {d} B, {d} B of them free, {d} B in use before the load\n", .{ st.pool_bytes, st.pool_free, before.in_use });
             try testing.expectEqual(@as(u64, 0), st.pool_free);
@@ -153,7 +153,7 @@ test "cooler contract: a contract load bills a chunk from what its trunk serves,
             defer C.armsAgainstParse(false);
             var ld: Load = undefined;
             try ld.openLight(C, dir, true);
-            defer _ = ld.close();
+            defer ld.close();
             const bills_policy = @import("billing/policy.zig");
             const kv = bills_policy.configuredKvQuantFor(&ld.config);
             const bits: u64 = if (kv.scheme == .off) 16 else kv.bits;
@@ -190,7 +190,7 @@ fn headPrefillWithinStorage(comptime Q: type, dir: []const u8) !void {
     defer a.free(ids);
     var ld: Load = undefined;
     try ld.openLight(Q, dir, false);
-    defer _ = ld.close();
+    defer ld.close();
     const c = &ld.config;
     const chunk: usize = 1024;
     const kv = bills_policy.configuredKvQuantFor(c);
@@ -366,7 +366,7 @@ test "cooler contract: a DeepSeek prefill that releases decoder pools keeps them
     defer a.free(ids);
     var ld: Load = undefined;
     try ld.openLight(D, dir, true);
-    defer _ = ld.close();
+    defer ld.close();
     if ((arch_sched.rowCap(&ld.config) orelse 1) < 2) return error.SkipZigTest;
     const borrow = @import("dsv41/dsv41_borrow.zig");
     const xfm = arch_handle.trunk(ld.h);
@@ -487,7 +487,7 @@ const LentLease = struct {
     fn open(self: *LentLease, dir: []const u8, cooler: bool) !void {
         const D = ContractOf("dsv41");
         try self.ld.openLight(D, dir, cooler);
-        errdefer _ = self.ld.close();
+        errdefer self.ld.close();
         const status = @import("status.zig");
         self.avail_was = status.shared().available_mem_override;
         status.shared().available_mem_override = 1 << 40;
@@ -510,7 +510,7 @@ const LentLease = struct {
     fn close(self: *LentLease) void {
         self.sv.deinit();
         @import("status.zig").shared().available_mem_override = self.avail_was;
-        _ = self.ld.close();
+        self.ld.close();
     }
 };
 
@@ -813,7 +813,7 @@ fn twoLessees(dir: []const u8, dir2: []const u8, cooler: bool) !void {
     defer lease.close();
     var other: Load = undefined;
     try other.openLight(ContractOf("dsv41"), dir2, cooler);
-    defer _ = other.close();
+    defer other.close();
     const e = lease.engine;
     if (e.layers.len - e.borrow_from < 3) return error.SkipZigTest;
     const last: u16 = @intCast(e.layers.len - 1);
@@ -882,7 +882,7 @@ test "cooler contract: a DeepSeek decode whose read-back of a released pool is r
     defer a.free(ids);
     var ld: Load = undefined;
     try ld.openLight(D, dir, true);
-    defer _ = ld.close();
+    defer ld.close();
     const borrow = @import("dsv41/dsv41_borrow.zig");
     const xfm = arch_handle.trunk(ld.h);
     const engine = xfm.expert_stream.?;
@@ -1003,7 +1003,7 @@ test "cooler contract: a DeepSeek layer left released with no union workspace is
     defer a.free(ids);
     var ld: Load = undefined;
     try ld.openLight(D, dir, true);
-    defer _ = ld.close();
+    defer ld.close();
     const borrow = @import("dsv41/dsv41_borrow.zig");
     const engine = arch_handle.trunk(ld.h).expert_stream.?;
     var sv: Served = undefined;
@@ -1079,7 +1079,7 @@ test "cooler contract: a DeepSeek decode forward reads back every pool its prefi
     defer a.free(ids);
     var ld: Load = undefined;
     try ld.openLight(D, dir, true);
-    defer _ = ld.close();
+    defer ld.close();
     const borrow = @import("dsv41/dsv41_borrow.zig");
     const pool_class = @import("tensor/pool_class.zig");
     const xfm = arch_handle.trunk(ld.h);
@@ -1732,7 +1732,7 @@ test "cooler contract: a DeepSeek prefill holds no more than the needed and the 
             const bills_policy = @import("billing/policy.zig");
             var ld: Load = undefined;
             try ld.openLight(D, dir, true);
-            defer _ = ld.close();
+            defer ld.close();
             // Wide enough that the prefill's cap, not the decode forward's, is the term the bill nets the lendable from.
             const rows: usize = 8192;
             const prompt = try a.alloc(u32, rows);
@@ -2287,7 +2287,7 @@ fn oneTokenRequestHeld(comptime Q: type, cooler: bool) !void {
         break :blk &own_ld;
     };
     defer if (!cooler) {
-        _ = own_ld.close();
+        own_ld.close();
     };
     const bills_policy = @import("billing/policy.zig");
     const bills_ledger = @import("billing/ledger_plan.zig");
@@ -2352,7 +2352,7 @@ test "cooler contract: a speculative commit peak across trunk KV, MTP head KV, h
                 trunk.Trunk.mtp_head_kv_quant_override = head_quant;
                 var ld: Load = undefined;
                 try ld.openLight(Q, dir, true);
-                defer _ = ld.close();
+                defer ld.close();
                 const kv = bills_policy.kvCacheForLaunch(&ld.config, null).config;
                 try @import("arch/handle.zig").applyHeadKvQuant(ld.xfm, kv);
 

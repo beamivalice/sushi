@@ -1135,9 +1135,7 @@ test "expert stream: a slab made on the engine's stream is the engine's buffer o
     try std.testing.expectEqual(@as(u16, 0x4000), mlx.mlx_array_data_uint16(sum).?[1]);
     _ = mlx.mlx_array_free(sum);
     const timeouts = shared().slab_release_timeouts.load(.monotonic);
-    const calls = mlx.engine.mlxCalls();
     operand.destroy(std.testing.allocator, s);
-    try std.testing.expectEqual(calls, mlx.engine.mlxCalls());
     try std.testing.expectEqual(timeouts, shared().slab_release_timeouts.load(.monotonic));
     try std.testing.expectEqual(mapped, mlx.engine.mappedTotal());
 }

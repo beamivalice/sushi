@@ -2519,7 +2519,6 @@ pub fn drawRoot(io: std.Io, seed: ?u64) !u64 {
 
 const gpuShareLine = spec_decode.gpuShareLine;
 const logEngineStats = spec_decode.logEngineStats;
-pub const logMlxCalls = spec_decode.logMlxCalls;
 
 /// Between prefill chunks and before decode: the free buffers no pass still binds go back, on either side.
 pub fn clearPool(xfm: *const Trunk) void {

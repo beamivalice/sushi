@@ -44,7 +44,7 @@ test "cooler contract: a Cooler load that drops experts by usage serves, routing
             };
             ld.config.drop_expert = n;
             try ld.load(root);
-            defer _ = ld.close();
+            defer ld.close();
             try testing.expect(ld.isCoolerStream());
             // Every expert the router can pick is resident: a one-row request reads no route on the host.
             const engine = ld.xfm.expert_stream orelse return error.TestExpectedExpertStream;
@@ -71,7 +71,7 @@ test "cooler contract: a Cooler load runs on the engine and holds every weight i
         fn run(comptime C: type, dir: []const u8, _: []const u32) !void {
             var cooler: Load = undefined;
             try cooler.openLight(C, dir, true);
-            defer _ = cooler.close();
+            defer cooler.close();
             try testing.expect(cooler.isCoolerStream());
             try testing.expectEqual(@as(usize, 0), try C.weightsOutsideRegions(cooler.xfm));
             if (!cooler.config.expert_streaming or cooler.config.stream_mtp_head) try testing.expect(C.headLoaded(cooler.xfm));
@@ -88,7 +88,7 @@ test "cooler contract: a Cooler load opens under whatever engine cap was in forc
             defer mlx.engine.budget(std.math.maxInt(u64)) catch {};
             var ld: Load = undefined;
             try ld.openLight(C, dir, true);
-            _ = ld.close();
+            ld.close();
             try testing.expectEqual(base, Sheet.now());
         }
     }.run);
@@ -126,7 +126,7 @@ fn besideSealed(comptime ta: registry.Tag) !bool {
     } else {
         try first.loadServed(da);
     }
-    defer _ = first.close();
+    defer first.close();
     try testing.expect(mlx.engine.sealed());
     var ran = false;
     var refused_once = false;
@@ -147,7 +147,7 @@ fn besideSealed(comptime ta: registry.Tag) !bool {
                 mlx.engine.late_names.clear();
                 var second: Load = undefined;
                 try second.open(B, db, true);
-                defer _ = second.close();
+                defer second.close();
                 errdefer std.debug.print("cooler contract: the second load's warm ({s} beside {s}) counted late:\n{f}", .{ B.fixtures[0], A.fixtures[0], mlx.engine.late_names.snapshot() });
                 try testing.expectEqual(late, mlx.engine.latePipelines());
                 try testing.expect(mlx.engine.sealed());
@@ -201,7 +201,7 @@ test "cooler contract: a Cooler load whose widest served request holds more than
             defer cooler_warm.bill_for_test = null;
             var cooler: Load = undefined;
             if (cooler.open(Q, dir, true)) |_| {
-                _ = cooler.close();
+                cooler.close();
                 return error.TestUnexpectedResult;
             } else |e| try testing.expectEqual(error.WarmOverBill, e);
             var msg: [512]u8 = undefined;
@@ -236,7 +236,7 @@ test "cooler contract: a Cooler load under each KV precision and context extensi
                             return;
                         }
                         try ld.loadLight(d);
-                        defer _ = ld.close();
+                        defer ld.close();
                         errdefer std.debug.print("cooler contract: {s} is offered for this model and did not take effect\n", .{row});
                         if (comptime std.mem.eql(u8, r[1], "kv_quant")) {
                             try testing.expect(ld.config.overrides.kv_quant != null);
@@ -291,7 +291,7 @@ test "cooler contract: the first served DeepSeek request after a Cooler load's w
             const a = testing.allocator;
             var ld: Load = undefined;
             try ld.open(C, dir, true);
-            defer _ = ld.close();
+            defer ld.close();
             const borrow = @import("dsv41/dsv41_borrow.zig");
             const was_fn = borrow.headroom_fn;
             borrow.headroom_fn = &LateUnwireHeadroom.headroom;
@@ -419,7 +419,7 @@ test "cooler contract: a Cooler load beside a sealed one that the load cannot fi
             var first: Load = undefined;
             try first.openLight(C, dir, true);
             const l = first.config.static_ledger orelse {
-                _ = first.close();
+                first.close();
                 return error.SkipZigTest;
             };
             const bill = l.snapshot().modelBill();
@@ -429,7 +429,7 @@ test "cooler contract: a Cooler load beside a sealed one that the load cannot fi
             const floor = l.floorBytes();
             if (!(bill * 4 < cap and floor + bill < cap and l.budget() > cap)) {
                 std.debug.print("a sealed Cooler tiny bills {d} MB (floor {d} MB) under a budget of {d} MB\n", .{ bill >> 20, floor >> 20, l.budget() >> 20 });
-                _ = first.close();
+                first.close();
                 return error.TestUnexpectedResult;
             }
             const reg = try registry_mod.ModelRegistry.init(a, io, null, 3, cap, null);
@@ -456,7 +456,7 @@ test "cooler contract: a Cooler load beside a sealed one that the load cannot fi
             reg.mutex.unlock(io);
             // What the eviction does to the first: its unload, then the entry's bookkeeping.
             resident.config = null;
-            _ = first.close();
+            first.close();
             reg.mutex.lockUncancelable(io);
             if (n) |count| for (victims[0..count]) |v| reg.finalizeEvictionLocked(v);
             reg.mutex.unlock(io);
@@ -465,7 +465,7 @@ test "cooler contract: a Cooler load beside a sealed one that the load cannot fi
             try testing.expectEqualStrings("first", victims[0].id);
             var next: Load = undefined;
             try next.openLight(C, dir, true);
-            _ = next.close();
+            next.close();
         }
     }.run);
 }
@@ -543,7 +543,7 @@ test "cooler contract: two co-resident planned Cooler loads keep disjoint narrow
     try dsv.loadLight(dsv_dir);
     var dsv_open = true;
     defer if (dsv_open) {
-        _ = dsv.close();
+        dsv.close();
     };
 
     const dsv_plans = dsv.xfm.arch_state.get(registry.Mod(.dsv41).State).?.model.?.plans orelse return error.TestUnexpectedResult;
@@ -560,7 +560,7 @@ test "cooler contract: two co-resident planned Cooler loads keep disjoint narrow
     try qwen.loadLight(qwen_dir);
     var qwen_open = true;
     defer if (qwen_open) {
-        _ = qwen.close();
+        qwen.close();
     };
 
     const qwen_plans = qwen.xfm.arch_state.get(registry.Mod(.qwen4).State).?.plans orelse return error.TestUnexpectedResult;
@@ -573,14 +573,14 @@ test "cooler contract: two co-resident planned Cooler loads keep disjoint narrow
 
     // Unloading Qwen4 frees only Qwen4's narrow arena, leaving DSv41's narrow arena and shared wide arena intact.
     const wide_both = mlx.engine.wideArenaTotal();
-    _ = qwen.close();
+    qwen.close();
     qwen_open = false;
     try testing.expectEqual(dsv_narrow, mlx.engine.narrowArenaTotal());
     try testing.expectEqual(wide_both, mlx.engine.wideArenaTotal());
     try testing.expectEqual(wide_both + dsv_narrow, gpu_mem.engineHeld().arena);
 
     // Unloading DSv41 returns the remaining narrow arena and shared wide arena cleanly.
-    _ = dsv.close();
+    dsv.close();
     dsv_open = false;
     try testing.expectEqual(@as(u64, 0), mlx.engine.narrowArenaTotal());
     try testing.expectEqual(@as(u64, 0), mlx.engine.wideArenaTotal());

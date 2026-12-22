@@ -669,8 +669,6 @@ const SlotSpec = struct {
     rows_held: usize = 0,
     row_bytes: usize = 0,
     dst_buf: []u8 = &.{},
-    /// Heap staging buffer used only on the MLX stream; empty on Cooler (where `dst_buf` writes straight into the Metal buffer).
-    owned_stage: []u8 = &.{},
 };
 
 const BlockOp = struct {
@@ -967,11 +965,6 @@ fn tryParallelRestoreKv(
 
     const slots = try aa.alloc(SlotSpec, n_layers * kinds.len);
     @memset(slots, .{});
-    defer {
-        for (slots) |*sl| {
-            if (sl.owned_stage.len > 0) allocator.free(sl.owned_stage);
-        }
-    }
 
     // ── Phase 1: pre-scan all chunk headers with peak 1 open FD and validate everything before allocating ──
     var key_buf: [32]u8 = undefined;
@@ -1130,21 +1123,13 @@ fn tryParallelRestoreKv(
     failed_chunk.* = null;
 
     // ── Destination allocation (once per (layer, kind), zero intermediate chunk buffers) ──
-    const on_cooler = mlx.engine.isStream(s);
-    const dst_scope = if (on_cooler) mlx.engine.enter(s) else null;
-    defer if (dst_scope) |sc| sc.end();
+    if (!mlx.engine.isStream(s)) return error.MlxError;
+    const dst_scope = mlx.engine.enter(s);
+    defer dst_scope.end();
 
     for (0..n_layers) |li| {
         if (!present[li]) continue;
-        const rows_held_u64: u64 = if (on_cooler) limit else blk: {
-            var parts: [6]u64 = @splat(0);
-            for (0..kinds.len) |ki| {
-                const sl = &slots[li * kinds.len + ki];
-                parts[ki] = std.math.mul(u64, @as(u64, sl.heads), @as(u64, sl.row_bytes)) catch return error.DiskCacheCorruptChunk;
-            }
-            break :blk trunk.KVCache.heldRows(0, limit, .{ .end = limit }, parts[0..kinds.len]);
-        };
-        const rows_held: usize = std.math.cast(usize, rows_held_u64) orelse return error.DiskCacheCorruptChunk;
+        const rows_held: usize = std.math.cast(usize, limit) orelse return error.DiskCacheCorruptChunk;
         const rows_held_c: c_int = std.math.cast(c_int, rows_held) orelse return error.DiskCacheCorruptChunk;
 
         for (0..kinds.len) |ki| {
@@ -1153,27 +1138,13 @@ fn tryParallelRestoreKv(
             sl.rows_held = rows_held;
             const head_stride = std.math.mul(usize, rows_held, sl.row_bytes) catch return error.DiskCacheCorruptChunk;
             const total_bytes = std.math.mul(usize, sl.heads, head_stride) catch return error.DiskCacheCorruptChunk;
-            if (on_cooler) {
-                const shape = [_]c_int{ 1, @intCast(sl.heads), rows_held_c, @intCast(sl.dim) };
-                const made = try mlx_pages.reserveBuffer(&shape, sl.dtype, s);
-                dsts[idx].deinit();
-                dsts[idx] = made;
-                const bytes = mlx.engine.hostWritable(dsts[idx].array) catch return error.MlxError;
-                if (bytes.len != total_bytes) return error.DiskCacheCorruptChunk;
-                sl.dst_buf = bytes;
-            } else {
-                const stage = try allocator.alloc(u8, total_bytes);
-                sl.owned_stage = stage;
-                sl.dst_buf = stage;
-                // Zero only the unused capacity tail `[limit, rows_held)` per head.
-                if (rows_held > limit) {
-                    const tail_off = @as(usize, limit) * sl.row_bytes;
-                    const tail_len = (rows_held - limit) * sl.row_bytes;
-                    for (0..sl.heads) |h| {
-                        @memset(stage[h * head_stride + tail_off ..][0..tail_len], 0);
-                    }
-                }
-            }
+            const shape = [_]c_int{ 1, @intCast(sl.heads), rows_held_c, @intCast(sl.dim) };
+            const made = try mlx_pages.reserveBuffer(&shape, sl.dtype, s);
+            dsts[idx].deinit();
+            dsts[idx] = made;
+            const bytes = mlx.engine.hostWritable(dsts[idx].array) catch return error.MlxError;
+            if (bytes.len != total_bytes) return error.DiskCacheCorruptChunk;
+            sl.dst_buf = bytes;
         }
     }
 
@@ -1246,28 +1217,6 @@ fn tryParallelRestoreKv(
         .ok => {},
         .symlink_rejected, .corrupt => return error.MlxError,
         .emfile, .io_failed => return .fallback_sequential,
-    }
-
-    // On MLX, wrap the filled flat staging buffers once into page-grid InPlace arrays and run one checked eval
-    // so any MLX memory-budget error surfaces cleanly before `installRestoredKv`.
-    if (!on_cooler) {
-        const mk = mlx.engine.makers(false);
-        defer mk.end();
-        const vec = mlx.mlx_vector_array_new();
-        defer _ = mlx.mlx_vector_array_free(vec);
-        for (0..n_layers) |li| {
-            if (!present[li]) continue;
-            for (0..kinds.len) |ki| {
-                const idx = li * kinds.len + ki;
-                const sl = &slots[idx];
-                const shape = [_]c_int{ 1, @intCast(sl.heads), @intCast(sl.rows_held), @intCast(sl.dim) };
-                const arr = mlx.newData(sl.dst_buf.ptr, &shape, sl.dtype) catch return error.MlxError;
-                dsts[idx].deinit();
-                dsts[idx] = mlx_pages.InPlace.adopt(arr, .paged);
-                _ = mlx.mlx_vector_array_append_value(vec, arr);
-            }
-        }
-        if (mlx.mlx_vector_array_size(vec) > 0) try mlx.check(mlx.mlx_eval(vec));
     }
 
     mark_verified = true;

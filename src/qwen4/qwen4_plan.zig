@@ -3438,7 +3438,7 @@ test "R4P-03 qwen4 plan: wide forward with skip_lm_head=false past logits_rows r
     try ld.prepare(qwen4_contract, dir, true);
     ld.config.test_skip_warm = true;
     try ld.load(dir);
-    defer _ = ld.close();
+    defer ld.close();
 
     const xfm = ld.xfm;
     const reach: usize = 256;
@@ -3491,7 +3491,7 @@ test "R4P-02 qwen4 plan: capture_layers retains slices in fixed ring without Pla
     try ld.prepare(qwen4_contract, dir, true);
     ld.config.test_skip_warm = true;
     try ld.load(dir);
-    defer _ = ld.close();
+    defer ld.close();
 
     const xfm = ld.xfm;
     const reach: usize = 128;
@@ -3616,7 +3616,7 @@ test "851 qwen4 plan: wide region sized with M-RoPE covers live multimodal prefi
     try ld.prepare(qwen4_contract, dir, true);
     ld.config.test_skip_warm = true;
     try ld.load(dir);
-    defer _ = ld.close();
+    defer ld.close();
 
     const xfm = ld.xfm;
     // Drive the vision+M-RoPE sizing/live paths on the tiny pack, whose

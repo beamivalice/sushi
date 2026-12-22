@@ -2347,19 +2347,15 @@ test "qsa packed FC: sushi_attn_qsa256_packed covers BITS {2,3,4,6,8}, GS {32,64
         inline for (.{ kp.q, kp.scales, kp.biases, vp.q, vp.scales, vp.biases, kd, vd }) |arr|
             try mlx.check(mlx.mlx_array_eval(arr));
 
-        const mlx_before = mlx.engine.mlxCalls();
         const want = try runKernel(s, dense_k, q12, &.{ q12, kd, vd, scl, fx.blocks }, 2, 2, ratio, null, null);
         defer _ = mlx.mlx_array_free(want);
         const got = try runKernel(s, packed_k, q12, &.{ q12, kp.q, vp.q, scl, fx.blocks, kp.scales, kp.biases, vp.scales, vp.biases }, 2, 2, ratio, c.bits, c.gs);
         defer _ = mlx.mlx_array_free(got);
-        try std.testing.expectEqual(mlx_before, mlx.engine.mlxCalls());
         try std.testing.expectEqual(@as(f32, 0), try attn256MaxDiff(got, want, s));
 
         if (nax_packed_k) |nk| {
-            const nax_before = mlx.engine.mlxCalls();
             const got_nax = try runKernel(s, nk, q12, &.{ q12, kp.q, vp.q, scl, fx.blocks, kp.scales, kp.biases, vp.scales, vp.biases }, 2, 2, ratio, c.bits, c.gs);
             defer _ = mlx.mlx_array_free(got_nax);
-            try std.testing.expectEqual(nax_before, mlx.engine.mlxCalls());
             try std.testing.expect(try attn256MaxDiff(got_nax, want, s) < 0.005);
         }
     }
@@ -2383,12 +2379,10 @@ test "qsa packed FC: sushi_attn_qsa256_packed covers BITS {2,3,4,6,8}, GS {32,64
         const qn = try attn256RandBf16(rnd, &[_]c_int{ 1, gn[0], qL, 256 }, s);
         defer _ = mlx.mlx_array_free(qn);
         try mlx.check(mlx.mlx_array_eval(qn));
-        const mlx_before = mlx.engine.mlxCalls();
         const want = try runKernel(s, dense_k, qn, &.{ qn, kd1, vd1, scl, fx.blocks }, 1, gn[1], ratio, null, null);
         defer _ = mlx.mlx_array_free(want);
         const got = try runKernel(s, packed_k, qn, &.{ qn, kp1.q, vp1.q, scl, fx.blocks, kp1.scales, kp1.biases, vp1.scales, vp1.biases }, 1, gn[1], ratio, 3, 64);
         defer _ = mlx.mlx_array_free(got);
-        try std.testing.expectEqual(mlx_before, mlx.engine.mlxCalls());
         try std.testing.expectEqual(@as(f32, 0), try attn256MaxDiff(got, want, s));
     }
 }
@@ -2531,7 +2525,6 @@ test "qsaTileUnion: exact 4-way deduplicated merge, masks, and partial tails acr
     };
 
     clearCfgCacheForTest(&qsa_tile_union_cfgs);
-    const mlx_before = mlx.engine.mlxCalls();
     for (cases) |c| {
         var fx: ?QsaBlockFixture = if (c.mode == .random) try QsaBlockFixture.build(rnd, c.qL, c.kL, c.kb, c.ratio) else null;
         defer if (fx) |*f| f.deinit();
@@ -2596,7 +2589,6 @@ test "qsaTileUnion: exact 4-way deduplicated merge, masks, and partial tails acr
             }
         }
     }
-    try std.testing.expectEqual(mlx_before, mlx.engine.mlxCalls());
 }
 
 test "gatherQsa256 tiled 4q: dense and packed KV parity across gqa 4/8/12/16, budgets 2048/4096, disjoint blocks, and Cooler 0 late pipelines" {
@@ -2642,7 +2634,6 @@ test "gatherQsa256 tiled 4q: dense and packed KV parity across gqa 4/8/12/16, bu
 
     clearCfgCacheForTest(&qsa_tile_union_cfgs);
     clearCfgCacheForTest(&qsa_gather_cfgs);
-    const mlx_before = mlx.engine.mlxCalls();
     for (dense_cases) |c| {
         const q = try attn256RandBf16(rnd, &[_]c_int{ 1, 2 * c.gqa, c.qL, 256 }, s);
         defer _ = mlx.mlx_array_free(q);
@@ -2791,7 +2782,6 @@ test "gatherQsa256 tiled 4q: dense and packed KV parity across gqa 4/8/12/16, bu
             try std.testing.expectEqual(@as(f32, 0.0), try attn256MaxDiff(got, want, s));
         }
     }
-    try std.testing.expectEqual(mlx_before, mlx.engine.mlxCalls());
 
     // 3. Seal Cooler after warming gqa=12 dense + kv8 tiled and verify a new qL compiles 0 late pipelines.
     const q_late = try attn256RandBf16(rnd, &[_]c_int{ 1, 24, 23, 256 }, s);

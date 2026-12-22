@@ -178,21 +178,17 @@ pub const Load = struct {
         return mlx.engine.isStream(arch_handle.stream(self.h));
     }
 
-    /// The unload serve runs (`model_load.retire`, in the model's job): the model, its weights, its arch's hook. Returns
-    /// the MLX calls the teardown made before the job's end.
-    pub fn close(self: *Load) u64 {
-        const calls = mlx.engine.mlxCalls();
-        const asked = blk: {
+    /// The unload serve runs (`model_load.retire`, in the model's job): the model, its weights, its arch's hook.
+    pub fn close(self: *Load) void {
+        {
             const job = JobTurn.begin(self.h, &self.config);
             defer job.end();
             arch_handle.destroy(self.h, self.a);
             self.weights.deinit();
             arch_serve.unloadModel(&self.config);
-            break :blk mlx.engine.mlxCalls() - calls;
-        };
+        }
         static_bill.close(&self.config);
         self.config.deinit(self.a);
-        return asked;
     }
 };
 
@@ -217,7 +213,7 @@ pub fn heldLoad(comptime C: type, dir: []const u8) !*Load {
     try ld.prepareOn(a, C, dir, true);
     ld.config.test_skip_warm = true;
     try ld.loadServed(dir);
-    errdefer _ = ld.close();
+    errdefer ld.close();
     const name = try a.dupe(u8, dir);
     held_loads[held_count] = .{ .dir = name, .ld = ld, .config_hash = configHash(&ld.config) };
     held_count += 1;
@@ -272,7 +268,7 @@ pub fn expectRefusedBesideLedger(comptime C: type, dir: []const u8) !void {
             if (e == r) break true;
         } else false);
     };
-    _ = second.close();
+    second.close();
     return error.TestUnexpectedResult;
 }
 
@@ -288,7 +284,7 @@ pub fn unloadHeldOnLedger() void {
             continue;
         }
         const ws = h.ld.xfm.warm_skipped;
-        _ = h.ld.close();
+        h.ld.close();
         std.heap.smp_allocator.destroy(h.ld);
         std.heap.smp_allocator.free(h.dir);
         std.mem.copyForwards(Held, held_loads[i .. held_count - 1], held_loads[i + 1 .. held_count]);
@@ -313,7 +309,7 @@ pub fn unloadHeldDir(dir: []const u8) void {
             continue;
         }
         const ws = h.ld.xfm.warm_skipped;
-        _ = h.ld.close();
+        h.ld.close();
         std.heap.smp_allocator.destroy(h.ld);
         std.heap.smp_allocator.free(h.dir);
         std.mem.copyForwards(Held, held_loads[i .. held_count - 1], held_loads[i + 1 .. held_count]);
@@ -373,7 +369,7 @@ fn heldClose(w: *std.Io.Writer) bool {
     while (held_count > 0) {
         held_count -= 1;
         const h = held_loads[held_count];
-        _ = h.ld.close();
+        h.ld.close();
         std.heap.smp_allocator.destroy(h.ld);
         std.heap.smp_allocator.free(h.dir);
     }
@@ -715,7 +711,7 @@ test "cooler contract: test_skip_warm skips the warm on a light load and never r
                 const light_arch_before = cooler_warm.arch_warm_runs_for_test;
                 var light: Load = undefined;
                 try light.openLight(C, dir, true);
-                defer _ = light.close();
+                defer light.close();
                 try testing.expectEqual(light_before, cooler_warm.runs_for_test);
                 try testing.expectEqual(light_arch_before, cooler_warm.arch_warm_runs_for_test);
                 const l = light.config.static_ledger orelse return error.TestUnexpectedResult;
@@ -736,7 +732,7 @@ test "cooler contract: test_skip_warm skips the warm on a light load and never r
             {
                 var served: Load = undefined;
                 try served.open(C, dir, true);
-                defer _ = served.close();
+                defer served.close();
                 try testing.expectEqual(false, served.config.test_skip_warm);
                 try testing.expectEqual(served_before + 1, cooler_warm.runs_for_test);
                 if (@import("arch/config.zig").isOf(&served.config, "dsv41"))
@@ -749,7 +745,7 @@ test "cooler contract: test_skip_warm skips the warm on a light load and never r
             const light_arch_before = cooler_warm.arch_warm_runs_for_test;
             var light: Load = undefined;
             try light.openLight(C, dir, true);
-            defer _ = light.close();
+            defer light.close();
             try testing.expectEqual(light_before, cooler_warm.runs_for_test);
             try testing.expectEqual(light_arch_before, cooler_warm.arch_warm_runs_for_test);
             try testing.expectEqual(served_ledger, light.config.static_ledger != null);

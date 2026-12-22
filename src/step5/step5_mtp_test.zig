@@ -903,7 +903,7 @@ test "step5 mtp: 32-row grouped MTP-3 verify (8x4 and 16x2) and 24-row draftBatc
 
     var cooler: contract.Load = undefined;
     try cooler.open(ResidentStep5Mtp, dir, true);
-    defer _ = cooler.close();
+    defer cooler.close();
     stage = "checks";
 
     const m = step5_state.ofConst(cooler.xfm).model.?;
@@ -1832,7 +1832,7 @@ test "step5 mtp: plain rounds pipeline without hidden save or 3-layer MTP sync, 
         };
         var ld: contract.Load = undefined;
         try ld.openLight(NoMtpLoad, dir_copy, true);
-        defer _ = ld.close();
+        defer ld.close();
         const turn = arch_handle.turnFor(ld.h, &ld.config);
         defer turn.end();
         defer arch_handle.endRequest(&ld.config);
@@ -1913,7 +1913,7 @@ test "step5 stq widthExact: every verify width 2..4 matches single-row serial de
 
     var cooler: contract.Load = undefined;
     try cooler.open(ResidentStep5Mtp, dir, true);
-    defer _ = cooler.close();
+    defer cooler.close();
 
     stage = "widthExact_flag";
     try testing.expect(step5_drafter.Hooks.widthExact(cooler.xfm));

@@ -826,7 +826,7 @@ test "ablation dir_cache warms, drops, and hits read-only under narrow/wide/dry 
     const act_a: abl.Active = .{ .direction = &dir_a, .strength = 0.5, .hash = 0x4001, .profile_idx = 0 };
     const act_b: abl.Active = .{ .direction = &dir_b, .strength = 0.5, .hash = 0x4002, .profile_idx = 1 };
 
-    // Populate side 1 (Cooler engine) and verify dropSide(1) clears it cleanly without triggering mlx.rest_breaks.
+    // Populate side 1 (Cooler engine) and verify dropSide(1) clears it cleanly.
     const s_eng = mlx.engine.stream();
     {
         const host = mlx.engine.enter(s_eng);
@@ -835,11 +835,7 @@ test "ablation dir_cache warms, drops, and hits read-only under narrow/wide/dry 
         try t.expectEqual(@as(usize, 0), proj.dirCacheCountForTest(0));
         try t.expectEqual(@as(usize, 1), proj.dirCacheCountForTest(1));
 
-        const was_rest = mlx.engine.mlx_at_rest.on.swap(true, .acq_rel);
-        defer mlx.engine.mlx_at_rest.on.store(was_rest, .release);
-        const breaks0 = mlx.rest_breaks.load(.monotonic);
         proj.dropSide(1);
-        try t.expectEqual(breaks0, mlx.rest_breaks.load(.monotonic));
         try t.expectEqual(@as(usize, 0), proj.dirCacheCountForTest(0));
         try t.expectEqual(@as(usize, 0), proj.dirCacheCountForTest(1));
 

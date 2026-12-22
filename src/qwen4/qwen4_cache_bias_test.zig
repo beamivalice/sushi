@@ -129,7 +129,7 @@ test "qwen4 cache bias: bias 0 routes as no flag, a bias favours cached experts 
                 ld.config.overrides.expert_cache_bias = .off;
             }
             try ld.loadServed(dir);
-            defer _ = ld.close();
+            defer ld.close();
 
             var exact = try runOnLoaded(&ld, dir, ids);
             defer exact.deinit();
@@ -218,7 +218,7 @@ test "qwen4 plan: cached plan envelope matches cold probe bit-for-bit and runs f
             try ld.prepare(Q, dir, true);
             ld.config.test_skip_warm = true;
             try ld.load(dir);
-            defer _ = ld.close();
+            defer ld.close();
             const turn = arch_handle.turnFor(ld.h, &ld.config);
             defer turn.end();
             defer arch_sched.endRequest(&ld.config);

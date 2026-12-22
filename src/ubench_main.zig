@@ -273,7 +273,6 @@ fn runBenches(a: std.mem.Allocator, io: std.Io, ra: report.RunArgs) !void {
     var refusal_buf: [512]u8 = undefined;
     if (b.refusal(&refusal_buf)) |why| fail(exit_refused, "{s}", .{why});
 
-    mlx.installErrorHandler();
     if (!mlx.streamIsGpu(mlx.gpuStream())) fail(exit_refused, "no Metal GPU stream", .{});
     installSignals();
     fan_io = io;

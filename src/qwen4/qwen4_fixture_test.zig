@@ -3042,7 +3042,7 @@ test "qwen4 cooler: where the GPU grants the QSA split pass 384 threads a group,
         fn tokens(comptime C: type, dir: []const u8, prompt: []const u32) !std.ArrayList(u32) {
             var ld: contract.Load = undefined;
             try ld.openLight(C, dir, true);
-            defer _ = ld.close();
+            defer ld.close();
             return contract.greedy(&ld, prompt, 12);
         }
 
@@ -3090,7 +3090,7 @@ test "qwen4 plan: resident planBuild skips wide-arena tail aliasing (QWEN4_STQ_T
                 ld.config.test_skip_warm = true;
             }
             try ld.loadServed(dir);
-            defer _ = ld.close();
+            defer ld.close();
             const eng = ld.xfm.expert_stream orelse return error.MissingExpertStream;
             try testing.expect(eng.layers.len > 0);
 
@@ -3234,7 +3234,7 @@ fn checkCoolerRow32OnFixture(comptime fixture_env: [:0]const u8, comptime verify
             try ld.prepare(C, dir, true);
             const verify_cap: ?usize = if (@hasDecl(C, "specTokens")) mtp_policy.mtpVerifyDraftsMax(&ld.config) else null;
             try ld.loadServedWith(dir, verify_cap);
-            defer _ = ld.close();
+            defer ld.close();
 
             const cap = arch_sched.hwJoinedRowsMax();
             try testing.expectEqual(@as(?usize, cap), arch_sched.rowCap(&ld.config));
@@ -3398,7 +3398,7 @@ test "qwen4 plan: non-NAX without MTP routes multi-row forwards (2..9) to wide a
 
             var ld: contract.Load = undefined;
             try ld.openLight(C, dir, true);
-            defer _ = ld.close();
+            defer ld.close();
 
             // Simulate a non-NAX pack with no MTP head (`has_mtp = false`) and rebuild plans via `planBuild`.
             if (qwen4_state.of(ld.xfm).mtp) |*m| {
@@ -3647,7 +3647,7 @@ test "qwen4 cooler: batched MTP head (s_max=1 fused mixer + unpadded per-slot SD
             try ld.prepare(C, dir, true);
             const verify_cap: ?usize = if (@hasDecl(C, "specTokens")) mtp_policy.mtpVerifyDraftsMax(&ld.config) else null;
             try ld.loadServedWith(dir, verify_cap);
-            defer _ = ld.close();
+            defer ld.close();
 
             const xfm = ld.xfm;
             const s = xfm.s;
@@ -3915,7 +3915,7 @@ test "R4P-03 qwen4 plan: wide forward with skip_lm_head=false past logits_rows r
     try ld.prepare(qwen4_contract, dir, true);
     ld.config.test_skip_warm = true;
     try ld.load(dir);
-    defer _ = ld.close();
+    defer ld.close();
 
     const xfm = ld.xfm;
     const reach: usize = 256;
@@ -3973,7 +3973,7 @@ test "R4P-02 qwen4 plan: capture_layers retains slices in fixed ring without Pla
     try ld.prepare(qwen4_contract, dir, true);
     ld.config.test_skip_warm = true;
     try ld.load(dir);
-    defer _ = ld.close();
+    defer ld.close();
 
     const xfm = ld.xfm;
     const reach: usize = 128;
@@ -4097,7 +4097,7 @@ test "851 qwen4 plan: wide region sized with M-RoPE covers live multimodal prefi
     try ld.prepare(qwen4_contract, dir, true);
     ld.config.test_skip_warm = true;
     try ld.load(dir);
-    defer _ = ld.close();
+    defer ld.close();
 
     const xfm = ld.xfm;
     const saved_img = xfm.config.image_token_id;

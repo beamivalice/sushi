@@ -20,7 +20,7 @@ test "cooler contract: a Cooler prefill's chunks before the tail project no logi
             if (comptime @hasDecl(C, "reads_out_last_row_only")) return error.SkipZigTest;
             var ld: Load = undefined;
             try ld.openLight(C, dir, true);
-            defer _ = ld.close();
+            defer ld.close();
             var long: [700]u32 = undefined;
             for (&long, 0..) |*t, i| t.* = ids[i % ids.len];
             const before = @import("trunk.zig").head_rows_for_test;
@@ -112,7 +112,7 @@ test "cooler contract: a hybrid prefill with the prefix cache off takes no check
         fn run(comptime Q: type, dir: []const u8, ids: []const u32) !void {
             var ld: Load = undefined;
             try ld.openLight(Q, dir, true);
-            defer _ = ld.close();
+            defer ld.close();
             const per_cp = ld.config.ssmCheckpointBytes();
             if (per_cp == 0) return error.SkipZigTest;
             for ([_]CacheLaunch{

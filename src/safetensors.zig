@@ -789,14 +789,10 @@ fn roundTripOnStream(s: mlx.mlx_stream) !void {
     defer a.free(serialized);
     try testing.expectEqual(@as(u64, serialized.len), written);
 
-    const calls_before = mlx.engine.mlxCalls();
     var from_file = try loadFile(a, io, path, s);
     defer from_file.deinit();
     var from_bytes = try loadBytes(a, serialized, s);
     defer from_bytes.deinit();
-    if (mlx.engine.isStream(s)) {
-        try testing.expectEqual(calls_before, mlx.engine.mlxCalls());
-    }
 
     for ([_]*Loaded{ &from_file, &from_bytes }) |loaded| {
         try testing.expectEqual(@as(usize, tensors.len), loaded.count());

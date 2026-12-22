@@ -625,7 +625,6 @@ pub const ExecEnv = struct {
     profiler: *KernelProfiler,
     retired: *std.ArrayList(*Store),
     mapped_counters: *storage.MappedCounters,
-    take_back_fn: *const fn () void,
     release_tail_borrow_fn: ?*const fn (*storage.ArenaHandle) void = null,
     kv_offload_active: bool = false,
     ext_abort: ?ExternalEventAbort = null,
@@ -832,10 +831,8 @@ pub const Scheduler = struct {
     pass_flags: PassFlags = .{},
     /// True only when an RDMA transport is configured (or RDMA fences were recorded), skipping per-bind RDMA checks on single-node.
     rdma_active: bool = false,
-    /// True while `commitPassWithSignal` holds an uncommitted `open` pass off `self.pass`,
-    /// so its nested `waitFor` defers `take_back_fn` until `open` is committed or discarded.
+    /// True while `commitPassWithSignal` holds an uncommitted `open` pass off `self.pass`.
     committing_open: bool = false,
-    deferred_take_back: bool = false,
     /// Submitted and not yet waited on, oldest first.
     flying: std.ArrayList(Flying) = .empty,
     /// The pass being encoded; a submit moves it on.
@@ -1410,11 +1407,6 @@ pub const Scheduler = struct {
         const marks = fill_marks.snapshot();
         const read: Range, const mark: [2]usize = blk: {
             for (self.pass_mapped.items) |range| if (marks.met(range.ptr, range.len)) |m| break :blk .{ range, m };
-            // An import is of one MLX array, so its store is the range it reads; a pool buffer is never a host fill's.
-            for (self.pass_binds.items) |store| if (store.origin == .mlx) {
-                const range: Range = .{ .ptr = @intFromPtr(store.ptr), .len = store.len };
-                if (marks.met(range.ptr, range.len)) |m| break :blk .{ range, m };
-            };
             return;
         };
         refused_fill.* = .{ .read = read.ptr, .read_len = read.len, .fill = mark[0], .fill_len = mark[1] - mark[0], .dispatches = self.pass_dispatches };
@@ -1491,10 +1483,6 @@ pub const Scheduler = struct {
     pub fn commitPassWithSignal(self: *Scheduler, open: metal.Pass, env: ExecEnv, rdma_src: ?*const Tensor, rdma_sig: u64, ext_sig: ?metal.EventPoint) Error!void {
         if (fill_marks.liveCount() != 0) try self.refuseFillingReads(open, env.refused_fill, env.rdma_cfg, env.ext_abort);
         const was_committing = self.committing_open;
-        defer if (!was_committing and self.deferred_take_back) {
-            self.deferred_take_back = false;
-            env.take_back_fn();
-        };
         defer self.committing_open = was_committing;
         errdefer self.discardOpenPassInner(open, env.rdma_cfg, env.ext_abort);
         self.committing_open = true;
@@ -1859,12 +1847,7 @@ pub const Scheduler = struct {
         if (upto <= self.done) {
             if (!keep_warm and self.idle()) self.resetKickAfter();
             self.drainRetired(env);
-            if (self.committing_open) {
-                self.deferred_take_back = true;
-            } else {
-                env.take_back_fn();
-                metal.commitResident();
-            }
+            if (!self.committing_open) metal.commitResident();
             if (commit_err) |e| return e;
             return;
         }
@@ -1951,7 +1934,7 @@ pub const Scheduler = struct {
         self.flying.shrinkRetainingCapacity(kept);
         self.reclaimRetiringFences();
         self.readGpuSpans(env.stats, env.profiler, if (failed != null) 0 else 64);
-        // Roll back the old encoder before take-back can recycle any of its stores.
+        // Roll back the old encoder before drainRetired can recycle any of its stores.
         if (failed != null) {
             if (self.pass) |open| {
                 self.pass = null;
@@ -1960,11 +1943,6 @@ pub const Scheduler = struct {
         }
         if (kept == 0) self.writers.clearRetainingCapacity();
         self.drainRetired(env);
-        if (self.committing_open) {
-            self.deferred_take_back = true;
-        } else {
-            env.take_back_fn();
-        }
         metal.commitResident();
         if (failed) |e| {
             if (e == error.MetalCommand) metal.recoverStalledQueue();
@@ -2593,206 +2571,6 @@ test "pass Scheduler preserves bind_seq dedup across arena spare reuse, discardO
     }
 }
 
-test "pass Scheduler commitPassWithSignal defers take_back_fn until open pass commits so OOM dropStore cannot skip open pass" {
-    const t = std.testing;
-    const dev = metal.device() catch return error.SkipZigTest;
-
-    const target_store = try t.allocator.create(Store);
-    var target_released = false;
-    errdefer if (!target_released) t.allocator.destroy(target_store);
-    const buf = try dev.alloc(64);
-    errdefer if (!target_released) buf.release();
-    target_store.* = .{
-        .buffer = buf,
-        .at = 0,
-        .ptr = buf.bytes().ptr,
-        .len = 64,
-        .origin = .held,
-    };
-    const target_ten: Tensor = .{
-        .store = target_store,
-        .offset = 0,
-        .dtype = .float32,
-        .ndim = 1,
-        .shape = .{ 16, 0, 0, 0, 0, 0, 0, 0 },
-        .strides = .{ 1, 0, 0, 0, 0, 0, 0, 0 },
-    };
-
-    var sched: Scheduler = .{};
-    var stats: Stats = .{};
-    var profiler: KernelProfiler = .{};
-    var refused_fill: RefusedFill = .{};
-    var retired: std.ArrayList(*Store) = .empty;
-    var mapped_counters: storage.MappedCounters = .{};
-
-    const Ctx = struct {
-        var active: bool = false;
-        var sched_ptr: *Scheduler = undefined;
-        var env_ptr: *ExecEnv = undefined;
-        var store_ptr: *Store = undefined;
-        var released_ptr: *bool = undefined;
-        var take_back_calls: usize = 0;
-        var pass_binds_at_drop: usize = 0;
-        var done_at_drop: u64 = 0;
-        var seq_at_drop: u64 = 0;
-
-        fn takeBack() void {
-            if (!active) return;
-            take_back_calls += 1;
-            active = false;
-            var failing = std.testing.FailingAllocator.init(t.allocator, .{ .fail_index = 0 });
-            var spare: std.ArrayList(*Store) = .empty;
-            defer spare.deinit(failing.allocator());
-            pass_binds_at_drop = sched_ptr.pass_binds.items.len;
-            seq_at_drop = store_ptr.seq;
-            spare.append(failing.allocator(), store_ptr) catch {
-                if (store_ptr.seq > sched_ptr.done) {
-                    sched_ptr.waitFor(store_ptr.seq, env_ptr.*) catch {};
-                }
-                done_at_drop = sched_ptr.done;
-                _ = sched_ptr.writers.remove(store_ptr);
-                store_ptr.buffer.release();
-                released_ptr.* = true;
-                t.allocator.destroy(store_ptr);
-            };
-        }
-    };
-
-    var env: ExecEnv = .{
-        .dev = dev,
-        .stats = &stats,
-        .narrow_mode = true,
-        .pass_bounds = .{ .dispatches = 512, .passes = 2 },
-        .phase = 0,
-        .rdma_cfg = null,
-        .use_input_coherent = false,
-        .rdma_cb_stride = 0,
-        .refused_fill = &refused_fill,
-        .counters = null,
-        .profiler = &profiler,
-        .retired = &retired,
-        .mapped_counters = &mapped_counters,
-        .take_back_fn = Ctx.takeBack,
-    };
-
-    defer {
-        Ctx.active = false;
-        sched.syncState(env) catch {};
-        sched.releaseFencePool();
-        for (sched.untimed.items) |u| u.cmd.release();
-        sched.untimed.deinit(gpa);
-        sched.flying.deinit(gpa);
-        sched.next_in.deinit(gpa);
-        sched.next_out.deinit(gpa);
-        sched.pass_binds.deinit(gpa);
-        sched.pass_writes.deinit(gpa);
-        sched.pass_mapped.deinit(gpa);
-        sched.writers.deinit(gpa);
-        sched.rec.cmds.deinit(std.heap.c_allocator);
-        sched.rec.binds.deinit(std.heap.c_allocator);
-        sched.rec.byte_recs.deinit(std.heap.c_allocator);
-        sched.rec.arena.deinit(std.heap.c_allocator);
-        sched.rec.order.deinit(std.heap.c_allocator);
-        sched.rec.counts.deinit(std.heap.c_allocator);
-        retired.deinit(gpa);
-    }
-
-    // Submit 2 passes so flying.items.len == pass_cap (2) under narrow_mode.
-    _ = try sched.openPass(env, false);
-    try sched.submit(env);
-    _ = try sched.openPass(env, false);
-    try sched.submit(env);
-    try t.expectEqual(@as(usize, 2), sched.flying.items.len);
-    try t.expectEqual(@as(u64, 3), sched.seq);
-
-    // Open pass 3 and bind target_store (seq=3).
-    const p3 = try sched.openPass(env, false);
-    sched.bindOut(p3, &target_ten, 0, false, false, null);
-    var dry_rec: metal.Recorder = .{};
-    sched.beforeDispatch(&stats, false, &dry_rec, null, false, 0, false, &profiler);
-    try t.expectEqual(@as(u64, 3), target_store.seq);
-    try t.expectEqual(@as(usize, 1), sched.pass_binds.items.len);
-
-    // Arm OOM dropStore inside take_back_fn and submit pass 3:
-    // commitPassWithSignal must wait on flying[0] (pass 1) before committing pass 3.
-    Ctx.sched_ptr = &sched;
-    Ctx.env_ptr = &env;
-    Ctx.store_ptr = target_store;
-    Ctx.released_ptr = &target_released;
-    Ctx.take_back_calls = 0;
-    Ctx.pass_binds_at_drop = 999;
-    Ctx.done_at_drop = 0;
-    Ctx.seq_at_drop = 0;
-    Ctx.active = true;
-
-    try sched.submit(env);
-
-    try t.expectEqual(@as(usize, 1), Ctx.take_back_calls);
-    try t.expect(target_released);
-    // When take_back_fn dropped target_store, pass 3 must already be committed (pass_binds empty)
-    // and waited to completion (done >= 3) before target_store was destroyed.
-    try t.expectEqual(@as(usize, 0), Ctx.pass_binds_at_drop);
-    try t.expect(Ctx.done_at_drop >= Ctx.seq_at_drop);
-    try t.expectEqual(@as(u64, 3), Ctx.seq_at_drop);
-    try t.expect(!sched.writers.contains(target_store));
-
-    // Also verify the error-rollback path: when `commitPassWithSignal` OOMs in `writers.ensureUnusedCapacity`
-    // after `waitFor(older_seq)` ran, `errdefer discardOpenPass` must run BEFORE deferred `take_back_fn`
-    // so `pass_binds` is cleared and `store.seq` is rolled back cleanly before `take_back_fn` drops the store.
-    try sched.syncState(env);
-    sched.writers.clearAndFree(gpa);
-    const err_store = try t.allocator.create(Store);
-    var err_released = false;
-    errdefer if (!err_released) t.allocator.destroy(err_store);
-    const err_buf = try dev.alloc(64);
-    errdefer if (!err_released) err_buf.release();
-    err_store.* = .{
-        .buffer = err_buf,
-        .at = 0,
-        .ptr = err_buf.bytes().ptr,
-        .len = 64,
-        .origin = .held,
-    };
-    const err_ten: Tensor = .{
-        .store = err_store,
-        .offset = 0,
-        .dtype = .float32,
-        .ndim = 1,
-        .shape = .{ 16, 0, 0, 0, 0, 0, 0, 0 },
-        .strides = .{ 1, 0, 0, 0, 0, 0, 0, 0 },
-    };
-
-    _ = try sched.openPass(env, false);
-    try sched.submit(env);
-    _ = try sched.openPass(env, false);
-    try sched.submit(env);
-    try t.expectEqual(@as(usize, 2), sched.flying.items.len);
-    const seq_before_err_pass = sched.seq;
-
-    const pe = try sched.openPass(env, false);
-    sched.bindOut(pe, &err_ten, 0, false, false, null);
-    sched.beforeDispatch(&stats, false, &dry_rec, null, false, 0, false, &profiler);
-
-    Ctx.store_ptr = err_store;
-    Ctx.released_ptr = &err_released;
-    Ctx.take_back_calls = 0;
-    Ctx.pass_binds_at_drop = 999;
-    Ctx.done_at_drop = 0;
-    Ctx.seq_at_drop = 0;
-    Ctx.active = true;
-    {
-        storage.test_host_alloc.fail_alloc = true;
-        defer storage.test_host_alloc.fail_alloc = false;
-        try t.expectError(error.OutOfMemory, sched.waitFor(seq_before_err_pass, env));
-    }
-    try t.expectEqual(@as(usize, 1), Ctx.take_back_calls);
-    try t.expect(err_released);
-    try t.expectEqual(@as(usize, 0), Ctx.pass_binds_at_drop);
-    try t.expectEqual(seq_before_err_pass - 1, Ctx.seq_at_drop);
-    try t.expect(Ctx.done_at_drop >= Ctx.seq_at_drop);
-    try t.expect(!sched.writers.contains(err_store));
-}
-
 test "pass Scheduler pools Metal 3 fences safely across overlapping passes and elides MTLFence on Metal 4" {
     const t = std.testing;
     const dev = metal.device() catch return error.SkipZigTest;
@@ -2803,9 +2581,6 @@ test "pass Scheduler pools Metal 3 fences safely across overlapping passes and e
     var refused_fill: RefusedFill = .{};
     var retired: std.ArrayList(*Store) = .empty;
     var mapped_counters: storage.MappedCounters = .{};
-    const Ctx = struct {
-        fn takeBack() void {}
-    };
     const env: ExecEnv = .{
         .dev = dev,
         .stats = &stats,
@@ -2820,7 +2595,6 @@ test "pass Scheduler pools Metal 3 fences safely across overlapping passes and e
         .profiler = &profiler,
         .retired = &retired,
         .mapped_counters = &mapped_counters,
-        .take_back_fn = Ctx.takeBack,
     };
     defer {
         sched.syncState(env) catch {};
@@ -2981,7 +2755,6 @@ test "pass Scheduler.waitUpto runs full recovery when a piggybacked ended pass f
     const Ctx = struct {
         discard_calls: usize = 0,
         wait_calls: usize = 0,
-        fn takeBack() void {}
         fn discard(raw: *anyopaque, _: u64) void {
             const self: *@This() = @ptrCast(@alignCast(raw));
             self.discard_calls += 1;
@@ -3021,7 +2794,6 @@ test "pass Scheduler.waitUpto runs full recovery when a piggybacked ended pass f
         .profiler = &profiler,
         .retired = &retired,
         .mapped_counters = &mapped_counters,
-        .take_back_fn = Ctx.takeBack,
     };
     defer {
         sched.syncState(env) catch {};
@@ -3184,9 +2956,6 @@ test "pass Scheduler recovers a stalled wait, drains timing, and switches to Met
     var refused_fill: RefusedFill = .{};
     var retired: std.ArrayList(*Store) = .empty;
     var mapped_counters: storage.MappedCounters = .{};
-    const Ctx = struct {
-        fn takeBack() void {}
-    };
     const env: ExecEnv = .{
         .dev = dev,
         .stats = &stats,
@@ -3201,7 +2970,6 @@ test "pass Scheduler recovers a stalled wait, drains timing, and switches to Met
         .profiler = &profiler,
         .retired = &retired,
         .mapped_counters = &mapped_counters,
-        .take_back_fn = Ctx.takeBack,
     };
     defer {
         sched.syncState(env) catch {};

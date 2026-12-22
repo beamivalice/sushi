@@ -85,7 +85,7 @@ fn checkLateFixture(comptime C: type, dir: []const u8, ids: []const u32) !void {
     const verify_cap: ?usize = if (@hasDecl(C, "specTokens")) mtp_policy.mtpVerifyDraftsMax(&cooler.config) else null;
     const warms = @import("cooler_warm.zig").runs_for_test;
     try cooler.loadServedWith(dir, verify_cap);
-    defer _ = cooler.close();
+    defer cooler.close();
     // A served warm that ran its requests ran one chunk at the width a prefill takes beside a decoding request.
     const beside = cooler.config.interleave_prefill_chunk;
     if (@import("cooler_warm.zig").runs_for_test != warms and beside != 0 and beside < cooler.config.static_prefill_chunk)
@@ -454,7 +454,7 @@ fn checkLateDenseFollowUp(comptime C: type, dir: []const u8, ids: []const u32) !
     cooler.config.overrides.kv_quant = @import("kv_quant.zig").KVQuantConfig.dense;
     cooler.config.overrides.mtp = false;
     try cooler.loadServedWith(dir, null);
-    defer _ = cooler.close();
+    defer cooler.close();
 
     const late = mlx.engine.latePipelines();
     mlx.engine.late_names.clear();
@@ -594,7 +594,7 @@ test "cooler contract: after a Cooler load's warm, and after one whose served wa
                 const runs = cooler_warm.runs_for_test;
                 var ld: Load = undefined;
                 try ld.open(C, dir, true);
-                defer _ = ld.close();
+                defer ld.close();
                 try testing.expectEqual(@as(u32, if (load == 0) 1 else 0), cooler_warm.runs_for_test - runs);
                 const r = (try lendingPrefill(&ld, dir, ids)) orelse return error.SkipZigTest;
                 errdefer std.debug.print("cooler contract: load {d}: a prefill that lent {d} pools compiled:\n{f}", .{ load, r.released, mlx.engine.late_names.snapshot() });

@@ -42,7 +42,7 @@ const Packed = struct {
     }
 
     fn deinit(self: *Packed) void {
-        _ = self.loaded.close();
+        self.loaded.close();
     }
 };
 

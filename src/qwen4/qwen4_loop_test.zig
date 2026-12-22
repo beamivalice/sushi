@@ -798,7 +798,7 @@ test "qwen4 loop: T=1 stock parity, T=2 default_t2 math/router/joined/MTP-rollba
                 try ld.prepare(Q, dir, true);
                 geom = geomOfConfig(&ld.config);
                 try ld.loadServed(dir);
-                defer _ = ld.close();
+                defer ld.close();
 
                 try testing.expect(!ld.config.loop.active);
                 try testing.expectEqual(@as(u32, 1), ld.config.loop.depth);
@@ -837,7 +837,7 @@ test "qwen4 loop: T=1 stock parity, T=2 default_t2 math/router/joined/MTP-rollba
                 ld.config.loop.spec = .{ .dir = adapter_dir, .depth = 1 };
                 ld.config.loop.source = .flag;
                 try ld.loadServed(dir);
-                defer _ = ld.close();
+                defer ld.close();
 
                 try testing.expect(!ld.config.loop.active);
                 try testing.expectEqual(@as(u32, 1), ld.config.loop.depth);
@@ -870,7 +870,7 @@ test "qwen4 loop: T=1 stock parity, T=2 default_t2 math/router/joined/MTP-rollba
                 ld.config.loop.spec = .{ .dir = adapter_no_router_dir, .depth = 2 };
                 ld.config.loop.source = .flag;
                 try ld.loadServed(dir);
-                defer _ = ld.close();
+                defer ld.close();
 
                 norouter_key = (try prefix_arch.diskLayoutKey(a, &ld.config, dir, ld.xfm)).?;
                 const turn = arch_handle.turnFor(ld.h, &ld.config);
@@ -897,7 +897,7 @@ test "qwen4 loop: T=1 stock parity, T=2 default_t2 math/router/joined/MTP-rollba
             try ld.loadServed(dir);
             var closed = false;
             defer if (!closed) {
-                _ = ld.close();
+                ld.close();
             };
 
             try testing.expect(ld.isCoolerStream());
@@ -1325,11 +1325,10 @@ test "qwen4 loop: T=1 stock parity, T=2 default_t2 math/router/joined/MTP-rollba
                 try testing.expect(solo_plans.narrow.scratch > 0);
             }
 
-            // 4f. Assert 0 late pipelines after sealLedger and 0 MLX calls on teardown!
+            // 4f. Assert 0 late pipelines after sealLedger!
             try testing.expectEqual(late_before, tensor_core.pipelines_late);
             closed = true;
-            const mlx_calls = ld.close();
-            try testing.expectEqual(@as(u64, 0), mlx_calls);
+            ld.close();
         }
     }.run);
 }
@@ -1386,7 +1385,7 @@ test "qwen4 loop: T=3 sft_v21_t3 (rms_match + layer_tap + per_stream + F16 adapt
                 try ld.loadServed(dir);
                 var closed = false;
                 defer if (!closed) {
-                    _ = ld.close();
+                    ld.close();
                 };
 
                 try testing.expect(ld.isCoolerStream());
@@ -1494,7 +1493,7 @@ test "qwen4 loop: T=3 sft_v21_t3 (rms_match + layer_tap + per_stream + F16 adapt
 
                 try testing.expectEqual(late_before, tensor_core.pipelines_late);
                 closed = true;
-                try testing.expectEqual(@as(u64, 0), ld.close());
+                ld.close();
             }
 
             // T = 4 (> trained_passes = 3): pass weights clamp to pass 2, distinct diskLayoutKey, distinct output!
@@ -1504,7 +1503,7 @@ test "qwen4 loop: T=3 sft_v21_t3 (rms_match + layer_tap + per_stream + F16 adapt
                 ld.config.loop.spec = .{ .dir = adapter_dir, .depth = 4 };
                 ld.config.loop.source = .flag;
                 try ld.loadServed(dir);
-                defer _ = ld.close();
+                defer ld.close();
 
                 try testing.expectEqual(@as(u32, 4), ld.config.loop.depth);
                 try testing.expectEqual(@as(u32, 3), ld.config.loop.trained_passes);
@@ -1611,7 +1610,7 @@ test "qwen4 loop: v4 delta_rms_match entry/mixer parity (L=1, L=4, L=36), acc==0
                 try ld.loadServed(dir);
                 var closed = false;
                 defer if (!closed) {
-                    _ = ld.close();
+                    ld.close();
                 };
 
                 try testing.expect(ld.isCoolerStream());
@@ -1719,7 +1718,7 @@ test "qwen4 loop: v4 delta_rms_match entry/mixer parity (L=1, L=4, L=36), acc==0
 
                 try testing.expectEqual(late_before, tensor_core.pipelines_late);
                 closed = true;
-                try testing.expectEqual(@as(u64, 0), ld.close());
+                ld.close();
             }
 
             // 3. Served Cooler load on `mlx/default_t3`: MUST match `sushi/default_t3` BIT-FOR-BIT!
@@ -1731,7 +1730,7 @@ test "qwen4 loop: v4 delta_rms_match entry/mixer parity (L=1, L=4, L=36), acc==0
                 try ld.loadServed(dir);
                 var closed = false;
                 defer if (!closed) {
-                    _ = ld.close();
+                    ld.close();
                 };
 
                 const late_before = tensor_core.pipelines_late;
@@ -1753,7 +1752,7 @@ test "qwen4 loop: v4 delta_rms_match entry/mixer parity (L=1, L=4, L=36), acc==0
 
                 try testing.expectEqual(late_before, tensor_core.pipelines_late);
                 closed = true;
-                try testing.expectEqual(@as(u64, 0), ld.close());
+                ld.close();
             }
 
             // 4. Zero-guard (`acc == 0` via `entry_b_t == 0` / `mix_b_t == 0`): zero NaN/Inf and exact CPU reference match!
@@ -1765,7 +1764,7 @@ test "qwen4 loop: v4 delta_rms_match entry/mixer parity (L=1, L=4, L=36), acc==0
                 try ld.loadServed(dir);
                 var closed = false;
                 defer if (!closed) {
-                    _ = ld.close();
+                    ld.close();
                 };
 
                 {
@@ -1814,7 +1813,7 @@ test "qwen4 loop: v4 delta_rms_match entry/mixer parity (L=1, L=4, L=36), acc==0
                     try testing.expect(maxAbsDiff(cpu_mix, gpu_mix_f32) < 2e-2);
                 }
                 closed = true;
-                try testing.expectEqual(@as(u64, 0), ld.close());
+                ld.close();
             }
         }
     }.run);
@@ -2411,7 +2410,7 @@ test "qwen4 loop: direct-dest applyEntryIntoPrev & applyLoopCdInto (global + per
                 try ld.loadServed(dir);
                 var closed = false;
                 defer if (!closed) {
-                    _ = ld.close();
+                    ld.close();
                 };
 
                 const late_before = tensor_core.pipelines_late;
@@ -2478,7 +2477,7 @@ test "qwen4 loop: direct-dest applyEntryIntoPrev & applyLoopCdInto (global + per
 
                 try testing.expectEqual(late_before, tensor_core.pipelines_late);
                 closed = true;
-                try testing.expectEqual(@as(u64, 0), ld.close());
+                ld.close();
             }
 
             // 2. Batched `forwardQwen4VerifyRows` with L3 `omega=0.15`:
@@ -2493,7 +2492,7 @@ test "qwen4 loop: direct-dest applyEntryIntoPrev & applyLoopCdInto (global + per
                 try ld.loadServed(dir);
                 var closed = false;
                 defer if (!closed) {
-                    _ = ld.close();
+                    ld.close();
                 };
 
                 const late_before = tensor_core.pipelines_late;
@@ -2638,7 +2637,7 @@ test "qwen4 loop: direct-dest applyEntryIntoPrev & applyLoopCdInto (global + per
 
                 try testing.expectEqual(late_before, tensor_core.pipelines_late);
                 closed = true;
-                try testing.expectEqual(@as(u64, 0), ld.close());
+                ld.close();
             }
         }
     }.run);

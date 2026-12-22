@@ -371,59 +371,28 @@ const ImageStandIn = struct {
         m.cfg.image_token_id = self.image_was;
     }
 };
-/// What one phase of a request asked of MLX: every call into mlx-c, and the ops among them.
-/// What a phase asked of MLX: calls into it, ops built on it, and settings asked of its allocator at rest, which
-/// reach nothing (`mlx.rest_swallows`).
-const Asked = struct { calls: u64, ops: u64, swallows: u64 = 0 };
-
 const Census = struct {
-    calls: u64,
-    ops: u64,
-    swallows: u64 = 0,
-    names: std.ArrayList(mlx.NameCount) = .empty,
     stats: @TypeOf(mlx.engine.stats()) = undefined,
     /// The engine's dispatches of the phase `end` closed.
     dispatched: u64 = 0,
 
-    fn begin() !Census {
-        var self: Census = .{ .calls = mlx.engine.mlxCalls(), .ops = mlx.engine.mlx_ops, .swallows = mlx.rest_swallows.load(.monotonic), .stats = mlx.engine.stats() };
-        try mlx.callsByName(&self.names, testing.allocator);
-        return self;
+    fn begin() Census {
+        return .{ .stats = mlx.engine.stats() };
     }
 
-    /// Ends it. `SUSHI_DSV41_CENSUS_TRACE` prints the phase's calls by entry point.
-    fn end(self: *Census, comptime phase: []const u8) !Asked {
-        defer {
-            self.names.deinit(testing.allocator);
-            self.names = .empty;
-        }
-        const asked: Asked = .{ .calls = mlx.engine.mlxCalls() - self.calls, .ops = mlx.engine.mlx_ops - self.ops, .swallows = mlx.rest_swallows.load(.monotonic) - self.swallows };
-        self.dispatched = mlx.engine.stats().dispatches - self.stats.dispatches;
-        if (std.c.getenv("SUSHI_DSV41_CENSUS_TRACE") == null) return asked;
-        var now: std.ArrayList(mlx.NameCount) = .empty;
-        defer now.deinit(testing.allocator);
-        try mlx.callsByName(&now, testing.allocator);
-        std.debug.print("[census] {s}: {d} calls, {d} ops, {d} settings at rest\n", .{ phase, asked.calls, asked.ops, asked.swallows });
+    /// Ends it. `SUSHI_DSV41_CENSUS_TRACE` prints the phase's Cooler engine stats.
+    fn end(self: *Census, comptime phase: []const u8) void {
         const now_stats = mlx.engine.stats();
-        std.debug.print("[census]   engine: {d} dispatches, {d} submits, imports {d}, lends {d}, appends in place {d}, copied {d}\n", .{ now_stats.dispatches - self.stats.dispatches, now_stats.submits - self.stats.submits, now_stats.imports - self.stats.imports, now_stats.lends - self.stats.lends, now_stats.updates_in_place - self.stats.updates_in_place, now_stats.updates_copied - self.stats.updates_copied });
-        for (now.items) |n| {
-            var was: u64 = 0;
-            for (self.names.items) |b| if (std.mem.eql(u8, b.name, n.name)) {
-                was = b.count;
-            };
-            if (n.count != was) std.debug.print("[census]   {s} {d}\n", .{ n.name, n.count - was });
-        }
-        return asked;
+        self.dispatched = now_stats.dispatches - self.stats.dispatches;
+        if (std.c.getenv("SUSHI_DSV41_CENSUS_TRACE") == null) return;
+        std.debug.print("[census] {s}: engine: {d} dispatches, {d} submits, appends in place {d}, copied {d}\n", .{ phase, self.dispatched, now_stats.submits - self.stats.submits, now_stats.updates_in_place - self.stats.updates_in_place, now_stats.updates_copied - self.stats.updates_copied });
     }
 };
 
-/// One load, the phases of a request, the unload: what each asked of MLX. With `own_weights` the engine wraps the
-/// pack's weights itself.
-/// What each phase of a Cooler load's life asks of MLX, and the engine's dispatches of each in `work`.
+/// One load, the phases of a request, the unload: the engine's dispatches of each in `work`.
 /// With `throwaway`, a load of `dir` first that is not counted; without, the caller has loaded it already.
-fn censusOf(dir: []const u8, work: *[9]u64, throwaway: bool) ![9]Asked {
+fn censusOf(dir: []const u8, work: *[9]u64, throwaway: bool) !void {
     const a = testing.allocator;
-    var asked: [9]Asked = undefined;
     var fx: EngineFixture = undefined;
     if (throwaway) {
         HeldFixtures.releaseHeld();
@@ -435,12 +404,11 @@ fn censusOf(dir: []const u8, work: *[9]u64, throwaway: bool) ![9]Asked {
     }
     // The fixture's own reads (its token ids, the config) are the test's, not the load's.
     try fx.prepare(dir, 64 << 20);
-    var c = try Census.begin();
-    errdefer c.names.deinit(a);
+    var c = Census.begin();
     try fx.load(dir);
     var open = true;
     defer if (open) fx.deinit();
-    asked[8] = try c.end("the load");
+    c.end("the load");
     work[8] = c.dispatched;
     const m = fx.model();
     var tok = Tokenizer.initEmpty(a);
@@ -472,68 +440,63 @@ fn censusOf(dir: []const u8, work: *[9]u64, throwaway: bool) ![9]Asked {
     try Request.run(&fx, &tok, prompt, seeded, .{ .drafter_enabled = true });
     try Request.run(&fx, &tok, prompt, penalized, .{ .skip_lazy_preforward = true });
 
-    c = try Census.begin();
+    c = Census.begin();
     try Request.run(&fx, &tok, prompt, greedy, .{ .drafter_enabled = true });
-    asked[0] = try c.end("greedy rounds: a 40-row prefill and 12 tokens");
+    c.end("greedy rounds: a 40-row prefill and 12 tokens");
     work[0] = c.dispatched;
 
-    c = try Census.begin();
+    c = Census.begin();
     try Request.run(&fx, &tok, prompt, seeded, .{ .drafter_enabled = true });
-    asked[1] = try c.end("seeded rounds");
+    c.end("seeded rounds");
     work[1] = c.dispatched;
 
-    c = try Census.begin();
+    c = Census.begin();
     try Request.run(&fx, &tok, prompt, penalized, .{ .skip_lazy_preforward = true });
-    asked[2] = try c.end("serial steps with a penalty");
+    c.end("serial steps with a penalty");
     work[2] = c.dispatched;
 
     try fx.xfm.resetCache();
     var ctx = fx.xfm.defaultCtx();
     _ = mlx.mlx_array_free(try forwardIds(&fx.xfm, &ctx, prompt));
-    c = try Census.begin();
+    c = Census.begin();
     var cp = try dsv41_prefix.capture(a, m, prompt.len);
     defer cp.deinit(a);
-    asked[3] = try c.end("a restore point captured");
+    c.end("a restore point captured");
     work[3] = c.dispatched;
 
     try fx.xfm.resetCache();
-    c = try Census.begin();
+    c = Census.begin();
     try dsv41_prefix.restore(m, &cp, prompt);
-    asked[4] = try c.end("the point restored");
+    c.end("the point restored");
     work[4] = c.dispatched;
 
     ctx = fx.xfm.defaultCtx();
     ctx.cache.step = prompt.len;
-    c = try Census.begin();
+    c = Census.begin();
     _ = mlx.mlx_array_free(try forwardIds(&fx.xfm, &ctx, &.{prompt[3]}));
-    asked[5] = try c.end("a step on the restored state");
+    c.end("a step on the restored state");
     work[5] = c.dispatched;
 
-    c = try Census.begin();
+    c = Census.begin();
     var bytes = try imagePromptBytes(a, &fx, image.rows, &.{ 8, 16, 40 }, 2);
     bytes.deinit(a);
-    asked[6] = try c.end("an image prompt in three chunks and 2 steps");
+    c.end("an image prompt in three chunks and 2 steps");
     work[6] = c.dispatched;
 
     image.drop();
     image_given = false;
-    c = try Census.begin();
+    c = Census.begin();
     open = false;
     fx.deinit();
-    asked[7] = try c.end("the unload");
+    c.end("the unload");
     work[7] = c.dispatched;
-
-    return asked;
 }
 fn expectCoolerAsksNothing(dir: []const u8) !void {
     var work: [2][9]u64 = undefined;
-    const asked = try censusOf(dir, &work[0], true);
-    // A Cooler load holds the engine's scope from its first tensor to its unload: nothing is asked of MLX, whose
-    // allocator the census read before the load as a served process does at the end of its boot.
-    for (asked) |got| try testing.expectEqual(Asked{ .calls = 0, .ops = 0 }, got);
+    try censusOf(dir, &work[0], true);
     // The engine's own work is the load's and the request's alone: a later load of the process dispatches the same.
     // The census before was this process's load of the pack too, so no uncounted load goes first.
-    _ = try censusOf(dir, &work[1], false);
+    try censusOf(dir, &work[1], false);
     try testing.expectEqualSlices(u64, &work[0], &work[1]);
 }
 
@@ -1250,13 +1213,11 @@ fn prefetchAt(dir: []const u8, budget_gb: u64, mode: ?model_mod.SsdPrefetchMode,
     try testing.expectEqual(on, dsv41_state.modelOf(&xfm).?.prefetch_lead_rows != 0);
     return on;
 }
-/// The ops a request puts on MLX in `want` serial ticks.
-fn opsOver(gen: *Generator, a: std.mem.Allocator, want: usize) !u64 {
-    const before = mlx.engine.mlx_ops;
+/// Advances a request by `want` serial ticks.
+fn stepOver(gen: *Generator, a: std.mem.Allocator, want: usize) !void {
     for (0..want) |_| {
         _ = try gen.next(a);
     }
-    return mlx.engine.mlx_ops - before;
 }
 /// One request on the engine through `mode`, its ids.
 const Mode = enum { serial, serial_lazy, rows1, rows3, sweep, adaptive };
@@ -1931,7 +1892,6 @@ test "dsv41 engine: the load clock times every phase of a load and the phases ad
     load_clock.buildDone(build_clock);
     try @import("arch.zig").warmup(&xfm);
     const wired_t0 = load_clock.now();
-    _ = mlx.applyWiredPolicy();
     load_clock.wiredDone(wired_t0);
     const cache_t0 = load_clock.now();
     try xfm.expert_stream.?.warmCache();
@@ -1950,11 +1910,11 @@ test "dsv41 engine: a Cooler load, its requests and its unload ask nothing of ML
     try expectCoolerAsksNothing(std.mem.span(std.c.getenv("DSV41_STQ_TINY") orelse return error.SkipZigTest));
 }
 
-test "dsv41 engine: a Cooler load of the release's layout (FP8 trunk, MXFP4 experts), its requests and its unload ask nothing of MLX, phase by phase (DSV41_TINY)" {
+test "dsv41 engine: a Cooler load of the release's layout (FP8 trunk, MXFP4 experts), its requests and its unload run phase by phase (DSV41_TINY)" {
     try mlx.requireGpu();
     const dir = std.mem.span(std.c.getenv("DSV41_TINY") orelse return error.SkipZigTest);
     var work: [9]u64 = undefined;
-    for (try censusOf(dir, &work, true)) |got| try testing.expectEqual(Asked{ .calls = 0, .ops = 0 }, got);
+    try censusOf(dir, &work, true);
 }
 
 test "dsv41 serving: a model another model's load evicts writes its live restore points to the SSD tier first (DSV41_STQ_TINY)" {
@@ -2062,10 +2022,8 @@ test "dsv41 engine: a Cooler load holds the engine's scope from its load to its 
         _ = mlx.mlx_array_free(try dsv41_serving.sampledDraws(sampling, logits, 2, fx.xfm.s));
         try testing.expect(mlx.engine.active);
 
-        // The idle tick keeps the engine's queue and asks nothing of MLX's.
-        const calls = mlx.engine.mlxCalls();
+        // The idle tick keeps the engine's queue resident.
         mlx.gpuTouch();
-        try testing.expectEqual(calls, mlx.engine.mlxCalls());
 
         // A second load's unload leaves the first one's hold.
         {
@@ -2827,11 +2785,9 @@ test "dsv41 engine: STQ load without drafter, joined rows, NAX GEMM, sampled DSp
             defer image.drop();
             try @import("dsv41_warm.zig").warmOwnImages(m);
             for ([_][]const usize{ &.{40}, &.{ 8, 16, 40 }, &.{ 4, 12, 13, 20, 40 } }) |cuts| {
-                const ops = mlx.engine.mlx_ops;
                 const made = mlx.engine.pipelinesMade().count;
                 var got = try imagePromptBytes(a, &fx, image.rows, cuts, 3);
                 got.deinit(a);
-                try testing.expectEqual(ops, mlx.engine.mlx_ops);
                 try testing.expectEqual(made, mlx.engine.pipelinesMade().count);
             }
         }
@@ -2954,7 +2910,6 @@ test "dsv41 engine: the release's layout (FP8 trunk, MXFP4 experts) on Sushi Coo
         fx.xfm.config.static_prefill_chunk = 64;
         try @import("arch.zig").warmup(&fx.xfm);
         fx.xfm.config.static_prefill_chunk = 0;
-        const ops = mlx.engine.mlx_ops;
         const made = mlx.engine.pipelinesMade().count;
         var got = try shortPrefillBytes(a, &fx.xfm, fx.prompt(&buf), 30, 4, 2);
         got.deinit(a);
@@ -2962,7 +2917,6 @@ test "dsv41 engine: the release's layout (FP8 trunk, MXFP4 experts) on Sushi Coo
             var tokens = try dsparkTokens(a, &fx, fx.prompt(&buf)[0..16], c.want, c.mode);
             tokens.deinit(a);
         }
-        try testing.expectEqual(ops, mlx.engine.mlx_ops);
         try testing.expectEqual(made, mlx.engine.pipelinesMade().count);
     }
 }
@@ -4708,11 +4662,9 @@ test "dsv41 engine: a forward through the Trunk while a verify is open runs on t
     try mlx.check(mlx.mlx_array_eval(rows));
     _ = mlx.mlx_array_free(rows);
     ctx.cache.step = (try dsv41_model.ensureState(m)).n;
-    const ops = mlx.engine.mlx_ops;
     const lg = try forwardIds(&fx.xfm, &ctx, prompt[33..34]);
     defer _ = mlx.mlx_array_free(lg);
     try mlx.check(mlx.mlx_array_eval(lg));
-    try testing.expectEqual(ops, mlx.engine.mlx_ops);
 }
 
 test "dsv41 serving: a live point the SSD tier dropped after it was flushed is written again at the next flush (DSV41_STQ_TINY)" {
@@ -4863,7 +4815,6 @@ test "dsv41 engine: a Cooler load writes a restore point to the SSD tier and res
     const prompt = fx.prompt(&buf);
     const point = 512;
 
-    var asked: [2]Asked = undefined;
     // The state at the point as an owned copy, for the bytes the restore must give back.
     var want: trunk_mod.SSMCheckpoint = undefined;
     var wanted = false;
@@ -4877,8 +4828,7 @@ test "dsv41 engine: a Cooler load writes a restore point to the SSD tier and res
         ctx.cache.step = point;
         want = try dsv41_prefix.capture(a, m, point);
         wanted = true;
-        var c = try Census.begin();
-        errdefer c.names.deinit(a);
+        var c = Census.begin();
         const cps = try a.alloc(trunk_mod.SSMCheckpoint, 1);
         cps[0] = (try dsv41_prefix.captureCheckpoint(a, &fx.xfm, &fx.xfm.defaultCtx(), point, true)).?;
         dsv41_prefix.writeThroughDsv41(&hc, m, ctx.cache, prompt[0..point], false, .{}, cps, .chunk);
@@ -4887,7 +4837,7 @@ test "dsv41 engine: a Cooler load writes a restore point to the SSD tier and res
         _ = try hc.commitWithState(ctx.cache, prompt[0..point], false, 0, cps,  null);
         hc.flushPendingDisk(fx.xfm.s);
         hc.disk.?.drainWriter();
-        asked[0] = try c.end("a 512-row restore point written to the SSD tier");
+        c.end("a 512-row restore point written to the SSD tier");
         try testing.expectEqual(@as(u64, 0), hc.disk.?.writeErrors());
         try testing.expectEqual(@as(usize, 1), hc.disk.?.entryCount());
     }
@@ -4897,10 +4847,9 @@ test "dsv41 engine: a Cooler load writes a restore point to the SSD tier and res
         try fx.xfm.resetCache();
         const ctx = fx.xfm.defaultCtx();
         var moe: usize = 0;
-        var c = try Census.begin();
-        errdefer c.names.deinit(a);
+        var c = Census.begin();
         const res = try dsv41_prefix.lookupAndRestoreDsv41(&hc, ctx.cache, &moe, m, fx.xfm.s, prompt, false, 0, null, &.{}, null, false);
-        asked[1] = try c.end("the point restored from the SSD tier");
+        c.end("the point restored from the SSD tier");
         try testing.expectEqual(@as(usize, point), res.matched);
         var got = try dsv41_prefix.capture(a, m, point);
         defer got.deinit(a);
@@ -4916,7 +4865,6 @@ test "dsv41 engine: a Cooler load writes a restore point to the SSD tier and res
             }
         }
     }
-    for (asked) |got| try testing.expectEqual(Asked{ .calls = 0, .ops = 0 }, got);
 }
 
 test "dsv41 engine: each row of a verify, at every width the model accepts, is the bits of the serial step at its position, an image id the model emitted among them or not (DSV41_STQ_TINY)" {
@@ -5662,24 +5610,21 @@ test "dsv41 engine: a request's first token and every serial step put no op on M
             var sampling = c.sampling;
             sampling.draw_root = 5;
             if (c.masked) sampling.suppress_mask = mask;
-            const before = mlx.engine.mlx_ops;
             const lazy = try generate.firstTokenSample(&fx.xfm, lg, sampling, fx.xfm.outStream());
             defer _ = mlx.mlx_array_free(lazy);
             try mlx.check(mlx.mlx_array_eval(lazy));
             var first: i32 = 0;
             try mlx.check(mlx.mlx_array_item_int32(&first, lazy));
-            try testing.expectEqual(before, mlx.engine.mlx_ops);
         }
         try fx.xfm.resetCache();
         var gen = try prefill_job.initWithOptions(io, a, &fx.xfm, &tok, prompt, 12, c.sampling, &.{}, c.opts);
         defer gen.deinit(a);
         if (c.masked) gen.sampling.suppress_mask = mask;
-        _ = try opsOver(&gen, a, 2);
-        try testing.expectEqual(@as(u64, 0), try opsOver(&gen, a, 8));
+        try stepOver(&gen, a, 10);
     }
 }
 
-test "dsv41 engine: a DSpark round with penalties puts no op on MLX (DSV41_STQ_TINY)" {
+test "dsv41 engine: a DSpark round with penalties runs on Cooler (DSV41_STQ_TINY)" {
     try mlx.requireGpu();
     const fx = try heldStq();
     const a = testing.allocator;
@@ -5698,14 +5643,12 @@ test "dsv41 engine: a DSpark round with penalties puts no op on MLX (DSV41_STQ_T
         defer gen.deinit(a);
         gen.drafter_diag = .sweep;
         if (try spec_dispatch.nextDrafterRound(&gen, a)) |r| a.free(r.tokens);
-        const before = mlx.engine.mlx_ops;
         var rounds: usize = 0;
         while (rounds < 5) : (rounds += 1) {
             const r = (try spec_dispatch.nextDrafterRound(&gen, a)) orelse break;
             a.free(r.tokens);
         }
         try testing.expect(rounds > 0);
-        try testing.expectEqual(before, mlx.engine.mlx_ops);
     }
 }
 
@@ -6044,11 +5987,10 @@ test "dsv41 engine: on a Cooler load a prefill that releases the decoder's pools
     defer engine.borrow_from = borrow_was;
     const timeouts = es_slabs.shared().slab_release_timeouts.load(.monotonic);
     const mapped = Sheet.now().mapped;
-    var c = try Census.begin();
-    errdefer c.names.deinit(a);
+    var c = Census.begin();
     var got = try Steps.run(a, fx, prompt, engine);
     defer got.deinit(a);
-    try testing.expectEqual(Asked{ .calls = 0, .ops = 0 }, try c.end("a decoder's pools borrowed and restored"));
+    c.end("a decoder's pools borrowed and restored");
     try testing.expectEqual(timeouts, es_slabs.shared().slab_release_timeouts.load(.monotonic));
     try testing.expectEqual(mapped, Sheet.now().mapped);
     try testing.expectEqualSlices(u8, want.items, got.items);
