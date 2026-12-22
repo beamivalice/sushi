@@ -591,7 +591,8 @@ pub const StqStream = struct {
             const LoraWarmKey = struct {
                 dec: exl3.format.Decode,
                 sn: [3]c_int,
-                routed_mask: u128,
+                rates: @FieldType(exl3.Ragged, "rates"),
+                tile_major: bool,
                 w_dt: mlx.mlx_dtype,
                 has_down: bool,
             };
@@ -615,16 +616,11 @@ pub const StqStream = struct {
                     const q2 = m.layers[li].shared[2].stq orelse continue;
                     const w_dt: mlx.mlx_dtype = if (ll.sh[0]) |p| mlx.mlx_array_dtype(p.b) else if (ll.sh[1]) |p| mlx.mlx_array_dtype(p.b) else if (ll.sh[2]) |p| mlx.mlx_array_dtype(p.b) else continue;
                     const has_down = if (ll.sh[2]) |p| (!p.zero and p.scale != 0.0) else false;
-                    var rmask: u128 = 0;
-                    for (0..rb.count) |g| {
-                        for (rb.rates[g]) |n| if (n < 128) {
-                            rmask |= @as(u128, 1) << @intCast(n);
-                        };
-                    }
                     const lkey: LoraWarmKey = .{
                         .dec = q0.dec,
                         .sn = .{ mlx.getShape(q0.p.trellis)[3], mlx.getShape(q1.p.trellis)[3], mlx.getShape(q2.p.trellis)[3] },
-                        .routed_mask = rmask,
+                        .rates = rb.rates,
+                        .tile_major = rb.tile_major,
                         .w_dt = w_dt,
                         .has_down = has_down,
                     };
@@ -656,6 +652,10 @@ pub const StqStream = struct {
                         sl.ly = &tmp_ly;
                         const out = try moe_mod.stqRouted(&sc, self.cfg.expert_dec.?, @intFromFloat(self.cfg.swiglu_limit), rb, x, slots, wts, .{ .layer = sl });
                         try sc_mod.evalAll(&.{out});
+                        var warm_kept: exl3.rate_groups.Kept = .{};
+                        defer warm_kept.deinit();
+                        var sl_k = m.sharedLayer(li, null);
+                        sl_k.ly = &tmp_ly;
                         if (self.cfg.hc_mult == 4) {
                             const x1 = try sc.zeros(&.{ @intCast(rows), 4, @intCast(self.cfg.dim) }, .bfloat16);
                             const post = try sc.zeros(&.{ @intCast(rows), 4 }, .float32);
@@ -663,6 +663,21 @@ pub const StqStream = struct {
                             sl.expand = .{ .x = x1, .post = post, .comb = comb };
                             const out_e = try moe_mod.stqRouted(&sc, self.cfg.expert_dec.?, @intFromFloat(self.cfg.swiglu_limit), rb, x, slots, wts, .{ .layer = sl });
                             try sc_mod.evalAll(&.{out_e});
+                            sl_k.expand = sl.expand;
+                            const out_ke = try moe_mod.stqRoutedKept(&sc, self.cfg.expert_dec.?, @intFromFloat(self.cfg.swiglu_limit), rb, x, slots, wts, .{ .layer = sl_k }, &warm_kept);
+                            try sc_mod.evalAll(&.{out_ke});
+                            sl_k.expand = null;
+                        }
+                        const out_k = try moe_mod.stqRoutedKept(&sc, self.cfg.expert_dec.?, @intFromFloat(self.cfg.swiglu_limit), rb, x, slots, wts, .{ .layer = sl_k }, &warm_kept);
+                        try sc_mod.evalAll(&.{out_k});
+                        if (warm_kept.down.ctx != null) {
+                            const host_u16 = try engine.allocator.alloc(u16, rows * k);
+                            defer engine.allocator.free(host_u16);
+                            for (host_u16, 0..) |*hu, hi| hu.* = @intCast(hi % rb.experts);
+                            const bad_one = [_]u32{0};
+                            if (try moe_mod.stqRoutedRedo(&sc, self.cfg.expert_dec.?, @intFromFloat(self.cfg.swiglu_limit), rb, x, slots, host_u16, wts, .{ .layer = sl_k }, warm_kept, &bad_one)) |out_r| {
+                                try sc_mod.evalAll(&.{out_r});
+                            }
                         }
                     }
                 }

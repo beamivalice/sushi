@@ -1649,6 +1649,21 @@ pub const REDUCE_SHARED_SOURCE: [:0]const u8 = blk: {
     );
 };
 
+pub const REDUCE_SHARED_REDO_SOURCE: [:0]const u8 = metalReplaceFound(
+    REDUCE_SHARED_SOURCE,
+    \\const size_t xb = (size_t)slot * (size_t)(ODIM) + base;
+    \\const size_t sb = (size_t)eid * (size_t)(ODIM) + base;
+    \\const float scv = 0.08838834764831845f;
+    \\float4 v = float4(float(inner[xb + lane]), float(inner[xb + lane + 32u]), float(inner[xb + lane + 64u]), float(inner[xb + lane + 96u]));
+,
+    \\const int at = redo[slot];
+    \\const device half *rows_in = at >= 0 ? part : inner;
+    \\const size_t xb = (size_t)(at >= 0 ? uint(at) : slot) * (size_t)(ODIM) + base;
+    \\const size_t sb = (size_t)eid * (size_t)(ODIM) + base;
+    \\const float scv = 0.08838834764831845f;
+    \\float4 v = float4(float(rows_in[xb + lane]), float(rows_in[xb + lane + 32u]), float(rows_in[xb + lane + 64u]), float(rows_in[xb + lane + 96u]));
+);
+
 /// `REDUCE_SHARED_SOURCE` fused with 4-copy hyper-connection stream expand (`[rows, 4, ODIM]`, element type `XT`):
 /// rounds `T(float(T(a)) + float(shared[...]))` to `XT`, then writes
 /// `XT(post[k] * yv + ((c0 * x0 + c1 * x1) + (c2 * x2 + c3 * x3)))` with 10-bit mantissa-truncated `x1` and `comb`,

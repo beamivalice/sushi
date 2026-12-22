@@ -1512,6 +1512,7 @@ pub const Kept = struct {
     down: mlx.mlx_array = .{ .ctx = null },
     shared: mlx.mlx_array = .{ .ctx = null },
     shared_nsplit: c_int = 1,
+    pre_shared: bool = false,
 
     pub fn deinit(self: *Kept) void {
         for ([_]mlx.mlx_array{ self.down, self.shared }) |a| if (a.ctx != null) {
@@ -1521,12 +1522,27 @@ pub const Kept = struct {
     }
 
     fn hold(self: *Kept, down: mlx.mlx_array, shared: mlx.mlx_array, shared_nsplit: c_int) void {
+        var next_down = mlx.mlx_array_new();
+        var next_shared = mlx.mlx_array_new();
+        _ = mlx.mlx_array_set(&next_down, down);
+        _ = mlx.mlx_array_set(&next_shared, shared);
         self.deinit();
-        self.down = mlx.mlx_array_new();
-        self.shared = mlx.mlx_array_new();
+        self.down = next_down;
+        self.shared = next_shared;
         self.shared_nsplit = shared_nsplit;
-        _ = mlx.mlx_array_set(&self.down, down);
-        _ = mlx.mlx_array_set(&self.shared, shared);
+        self.pre_shared = false;
+    }
+
+    pub fn holdPreShared(self: *Kept, down: mlx.mlx_array, shared_f32: mlx.mlx_array) void {
+        var next_down = mlx.mlx_array_new();
+        var next_shared = mlx.mlx_array_new();
+        _ = mlx.mlx_array_set(&next_down, down);
+        _ = mlx.mlx_array_set(&next_shared, shared_f32);
+        self.deinit();
+        self.down = next_down;
+        self.shared = next_shared;
+        self.shared_nsplit = 1;
+        self.pre_shared = true;
     }
 };
 
@@ -1871,7 +1887,7 @@ pub fn moeDecodeClampedSharedFusedWith(s: mlx.mlx_stream, x: mlx.mlx_array, rb: 
 pub fn moeDecodeClampedSharedRedo(s: mlx.mlx_stream, x: mlx.mlx_array, rb: *const Ragged, slots: mlx.mlx_array, host_slots: []const u16, scores: mlx.mlx_array, topk: c_int, out_dtype: mlx.mlx_dtype, se: SharedExpert, limit: c_int, kept: Kept, bad: []const u32) !?mlx.mlx_array {
     const geo = raggedGeometry(rb, topk);
     const ov = raggedOverrides();
-    if (kept.down.ctx == null or bad.len == 0 or topk < 1 or !policy.modeAdmitsBank(.ungated_fused, geo, ov) or mlx.mlx_array_dtype(x) != .bfloat16) return null;
+    if (kept.pre_shared or kept.down.ctx == null or kept.shared.ctx == null or bad.len == 0 or topk < 1 or !policy.modeAdmitsBank(.ungated_fused, geo, ov) or mlx.mlx_array_dtype(x) != .bfloat16) return null;
     const rows = mlx.getShape(x)[0];
     const n = host_slots.len;
     const max_slots = kernels.DECODE_ROWS_MAX * @as(usize, @intCast(kernels.REDUCE_MAX_TOPK));
@@ -1912,6 +1928,59 @@ pub fn moeDecodeClampedSharedRedo(s: mlx.mlx_stream, x: mlx.mlx_array, rb: *cons
     const part = try downPreparedMixed(s, middle, rb, slots_b, downs, 0, dp.down_sgs);
     defer _ = mlx.mlx_array_free(part);
     return try reduceFused(s, kept.down, rb, slots, scores, kept.shared, se, rows, topk, out_dtype, null, .{ .part = part, .at = redo_at }, kept.shared_nsplit);
+}
+
+/// Miss-only partial redo for chains whose shared-expert output (including any shared-expert LoRA) was precomputed
+/// and retained in `kept.shared` (`kept.pre_shared == true`): recomputes only `bad` routed picks and finishes with
+/// `downFinishReduceSharedRedo`, matching `moeDecodeClampedWith` bit-for-bit without re-running `sharedExpert`.
+pub fn moeDecodeClampedPreSharedRedo(s: mlx.mlx_stream, x: mlx.mlx_array, rb: *const Ragged, slots: mlx.mlx_array, host_slots: []const u16, scores: mlx.mlx_array, topk: c_int, out_dtype: mlx.mlx_dtype, limit: c_int, kept: Kept, bad: []const u32) !?mlx.mlx_array {
+    const geo = raggedGeometry(rb, topk);
+    const ov = raggedOverrides();
+    if (!kept.pre_shared or kept.down.ctx == null or kept.shared.ctx == null or bad.len == 0 or topk < 1 or limit < -128 or limit > 128 or rb.prefill_only or mlx.mlx_array_dtype(x) != .bfloat16) return null;
+    if (!policy.tileMajorAdmitted(geo, ov.funnel_off)) return null;
+    const rows = mlx.getShape(x)[0];
+    if (rows < 1 or rows > @as(c_int, @intCast(kernels.DECODE_ROWS_MAX))) return null;
+    const n = host_slots.len;
+    const max_slots = kernels.DECODE_ROWS_MAX * @as(usize, @intCast(kernels.REDUCE_MAX_TOPK));
+    const hidden_u: usize = @intCast(rb.hidden);
+    if (n != @as(usize, @intCast(rows * topk)) or n > max_slots or bad.len > n or mlx.mlx_array_size(kept.down) != n * hidden_u or mlx.mlx_array_size(kept.shared) != @as(usize, @intCast(rows)) * hidden_u) return null;
+    const dp = policy.decodePolicy(.none, geo, rows, @intCast(n), device.current(), false, ov);
+    if (!dp.eligible or !dp.prepared) return null;
+    var pc: [max_groups]rg_kernels.RateClass = undefined;
+    var dc: [max_groups]rg_kernels.RateClass = undefined;
+    const pair = classesOf(rb, false, &pc);
+    const downs = classesOf(rb, true, &dc);
+    var bad_slots: [max_slots]u32 = undefined;
+    var bad_rows: [max_slots]i32 = undefined;
+    var at: [max_slots]i32 = @splat(-1);
+    for (bad, 0..) |p, j| {
+        if (p >= n) return null;
+        bad_slots[j] = host_slots[p];
+        bad_rows[j] = @intCast(p / @as(u32, @intCast(topk)));
+        at[p] = @intCast(j);
+    }
+    const nb: c_int = @intCast(bad.len);
+    const slots_b = try host_side.made(mlx.mlx_array_new_data(&bad_slots, &[_]c_int{nb}, 1, .uint32));
+    defer _ = mlx.mlx_array_free(slots_b);
+    const rows_b = try host_side.made(mlx.mlx_array_new_data(&bad_rows, &[_]c_int{nb}, 1, .int32));
+    defer _ = mlx.mlx_array_free(rows_b);
+    const redo_at = try host_side.made(mlx.mlx_array_new_data(&at, &[_]c_int{@intCast(n)}, 1, .int32));
+    defer _ = mlx.mlx_array_free(redo_at);
+    var xr = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(xr);
+    try mlx.check(mlx.mlx_take_axis(&xr, x, rows_b, 0, s));
+    const prep = try kernels.pairPrepare(s, xr, rb.suh[0], rb.suh[1], slots_b, rb.hidden, nb, 1);
+    defer _ = mlx.mlx_array_free(prep);
+    const pair_nsplit: c_int = @intCast(dp.pair_nsplit);
+    const inner = try pairPreparedMixed(s, prep, rb, slots_b, 1, pair, 0, pair_nsplit, dp.pair_sgs);
+    defer for (inner) |a| {
+        _ = mlx.mlx_array_free(a);
+    };
+    const middle = try midMixedSlots(s, inner, rb, slots_b, nb, limit, pair_nsplit);
+    defer _ = mlx.mlx_array_free(middle);
+    const part = try downPreparedMixed(s, middle, rb, slots_b, downs, 0, dp.down_sgs);
+    defer _ = mlx.mlx_array_free(part);
+    return try kernels.downFinishReduceSharedRedo(s, kept.down, part, redo_at, rb.svh[2], slots, scores, rb.hidden, rows, topk, out_dtype, kept.shared);
 }
 
 pub const GatedFoldMode = policy.GatedFoldMode;
@@ -2255,6 +2324,9 @@ pub const DecodeOpts = struct {
     nax_out_dtype: ?mlx.mlx_dtype = null,
     /// Optional 4-copy hyper-connection stream expand folded into `finishSortedInverseSharedExpand` or `downFinishReduceSharedExpand` (requires `shared != null` and `gate == null`).
     expand: ?StreamExpand = null,
+    /// Optional retention of `(down, keep_shared_f32)` for `moeDecodeClampedPreSharedRedo` on adapted streamed layers.
+    keep: ?*Kept = null,
+    keep_shared_f32: ?mlx.mlx_array = null,
 };
 
 /// `moeDecode` with the SwiGLU clamped at signed `limit`: `0` unclamped, `1..128` pre-SiLU (`silu(min(g, L)) * clamp(u, -L, L)`),
@@ -2372,6 +2444,9 @@ pub fn moeDecodeClampedWith(s: mlx.mlx_stream, x: mlx.mlx_array, rb: *const Ragg
         break :blk try downPreparedMixed(s, middle, rb, slots, downs, group, dp.down_sgs);
     } else try downMixed(s, inner, rb, slots, downs, limit, pair_nsplit);
     defer _ = mlx.mlx_array_free(down);
+    if (opts.keep) |k| if (opts.keep_shared_f32) |sh_f32| if (prepared and gate == null and shared != null) {
+        k.holdPreShared(down, sh_f32);
+    };
     if (opts.expand) |e| {
         return kernels.downFinishReduceSharedExpandWith(s, down, rb.svh[2], slots, scores, rb.hidden, rows, topk, out_dtype, shared.?, e.x, e.post, e.comb, e.fp32);
     }
