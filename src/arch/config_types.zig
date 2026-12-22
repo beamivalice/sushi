@@ -73,6 +73,10 @@ pub const Facts = struct {
     reads_yarn: bool = false,
     ssd_first_capable: bool = false,
     interleave_chunk: u32 = 0,
+    /// Under tensor parallelism, routed experts stay replicated (not intermediate-sliced) across ranks.
+    tp_replicates_experts: bool = false,
+    /// Under tensor parallelism, only rank 0 loads the vision tower and broadcasts projected vision rows.
+    tp_vision_rank0_only: bool = false,
 };
 
 /// What `sushi repack` needs of an arch whose STQ packs can be pair-major.

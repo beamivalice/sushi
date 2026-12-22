@@ -1,6 +1,8 @@
 const std = @import("std");
 const store = @import("mistral5_store.zig");
 const schema = @import("mistral5_weights.zig");
+const tp_m5 = @import("mistral5_tp.zig");
+const trunk_mod = @import("../trunk.zig");
 const fixtures = @import("mistral5_fixtures.zig");
 const testing = std.testing;
 const Config = @import("mistral5_config.zig").Config;
@@ -28,19 +30,26 @@ fn selected(config: *const ModelConfig, mtp_on: bool) !Config {
 }
 
 pub fn weights(io: std.Io, allocator: Allocator, model_dir: []const u8, config: *const ModelConfig, load_vision: bool) !?Weights {
-    const c = try selected(config, config.stream_mtp_head);
+    const shard = try tp_m5.ShardInfo.fromModelConfig(config);
+    const c = try selected(config, config.stream_mtp_head and !shard.isFollower());
     var src = try open(io, allocator, model_dir);
     defer src.deinit();
-    var plan = try store.Plan.initWithOptions(&src, &c, load_vision, isStreamingActive(config));
+    var plan = try store.Plan.initWithShard(&src, &c, load_vision and !shard.isFollower(), isStreamingActive(config), shard);
     return try plan.load(allocator);
 }
 
 pub fn residentLoadBytes(io: std.Io, allocator: Allocator, model_dir: []const u8, config: *const ModelConfig, load_vision: bool, mtp_on: bool) !?u64 {
-    const c = try selected(config, mtp_on);
+    const shard = try tp_m5.ShardInfo.fromModelConfig(config);
+    const c = try selected(config, mtp_on and !shard.isFollower());
     var src = try open(io, allocator, model_dir);
     defer src.deinit();
-    const plan = try store.Plan.initWithOptions(&src, &c, load_vision, isStreamingActive(config));
-    return (try plan.residentBytes()) +| weight_bill.draftTableBytes(&c);
+    const plan = try store.Plan.initWithShard(&src, &c, load_vision and !shard.isFollower(), isStreamingActive(config), shard);
+    const draft_bytes: u64 = if (shard.isFollower()) 0 else weight_bill.draftTableBytes(&c);
+    return (try plan.residentBytes()) +| draft_bytes;
+}
+
+pub fn followUntilWarmDone(xfm: *trunk_mod.Trunk) !void {
+    return tp_m5.followUntilWarmDone(xfm);
 }
 
 const weight_bill = @import("mistral5_bill.zig");
@@ -163,10 +172,10 @@ const ArenaBill = struct {
         return .{ self.partial.items.len, self.full.items.len };
     }
 
-    fn describe(self: *ArenaBill, reader: anytype, streamed: bool, vision: bool) !ResidentSplit {
-        _ = try schema.describe(self.a, self.config, reader, false);
+    fn describe(self: *ArenaBill, reader: anytype, streamed: bool, vision: bool, shard: tp_m5.ShardInfo) !ResidentSplit {
+        _ = try schema.describeWithShard(self.a, self.config, reader, false, shard);
         const end = self.lengths();
-        if (vision and self.catalog.hasWeight("vision_encoder.patch_conv.weight")) try schema.describeVision(self.config, reader);
+        if (vision and !shard.isFollower() and self.catalog.hasWeight("vision_encoder.patch_conv.weight")) try schema.describeVision(self.config, reader);
         return self.split(streamed, end);
     }
 
@@ -202,16 +211,17 @@ pub fn catalogResidentSplit(
     _: bool,
 ) !?ResidentSplit {
     var c = Config.of(config) orelse return null;
+    const shard = try tp_m5.ShardInfo.fromModelConfig(config);
     var arena = std.heap.ArenaAllocator.init(allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    if (!mtp_on or !catalog.hasWeight("mtp_linear.weight")) c.mtp = null;
+    if (!mtp_on or shard.isFollower() or !catalog.hasWeight("mtp_linear.weight")) c.mtp = null;
     var bill = ArenaBill{ .a = a, .catalog = catalog, .config = &c };
     if (c.pack == null) {
         var raw = RawArenaBill{ .bill = &bill };
-        return try bill.describe(&raw, streamed, want_vision);
+        return try bill.describe(&raw, streamed, want_vision, shard);
     }
-    return try bill.describe(&bill, streamed and !c.hybridProbe(), want_vision);
+    return try bill.describe(&bill, streamed and !c.hybridProbe(), want_vision, shard);
 }
 
 pub fn streamedSplit(io: std.Io, allocator: Allocator, model_dir: []const u8, config: *const ModelConfig) !?ResidentSplit {

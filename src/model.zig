@@ -1339,7 +1339,7 @@ pub const ModelConfig = struct {
             @backingInt(self.expert_quant_window),
             trunk_quant_rate_enc,
             self.drop_expert,
-            @intFromBool(self.keeps_tower),
+            @intFromBool(if (self.fact("tp_vision_rank0_only")) (self.has_vision and (self.overrides.vision orelse true)) else self.keeps_tower),
             @intFromBool(self.drafterOn()),
             self.max_concurrent,
             @intFromBool(self.adaptive_tp),
@@ -1378,11 +1378,13 @@ pub const ModelConfig = struct {
         const first_moe = std.math.cast(u16, self.first_k_dense_replace) orelse return error.InvalidExpertGeometry;
         var inter = self.moe_intermediate_size;
         var tp_moe: ?expert_quant.TpMoeSlice = null;
-        if (self.tpSlicePlan() catch null) |pl| {
-            if (pl.moeRange()) |mr| {
-                inter = (mr.hi - mr.lo) * 128;
-                tp_moe = .{ .lo = mr.lo, .hi = mr.hi, .grains = pl.moe_grains };
-            } else |_| {}
+        if (!self.fact("tp_replicates_experts")) {
+            if (self.tpSlicePlan() catch null) |pl| {
+                if (pl.moeRange()) |mr| {
+                    inter = (mr.hi - mr.lo) * 128;
+                    tp_moe = .{ .lo = mr.lo, .hi = mr.hi, .grains = pl.moe_grains };
+                } else |_| {}
+            }
         }
         return .{
             .layers = layers,
@@ -1408,11 +1410,13 @@ pub const ModelConfig = struct {
         if (self.checkedExpertGeometry()) |g| return g else |_| {}
         var inter = self.moe_intermediate_size;
         var tp_moe: ?expert_quant.TpMoeSlice = null;
-        if (self.tpSlicePlan() catch null) |pl| {
-            if (pl.moeRange()) |mr| {
-                inter = (mr.hi - mr.lo) * 128;
-                tp_moe = .{ .lo = mr.lo, .hi = mr.hi, .grains = pl.moe_grains };
-            } else |_| {}
+        if (!self.fact("tp_replicates_experts")) {
+            if (self.tpSlicePlan() catch null) |pl| {
+                if (pl.moeRange()) |mr| {
+                    inter = (mr.hi - mr.lo) * 128;
+                    tp_moe = .{ .lo = mr.lo, .hi = mr.hi, .grains = pl.moe_grains };
+                } else |_| {}
+            }
         }
         return .{
             .layers = std.math.cast(u16, self.num_hidden_layers) orelse std.math.maxInt(u16),

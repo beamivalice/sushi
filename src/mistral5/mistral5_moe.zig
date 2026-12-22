@@ -183,6 +183,35 @@ pub fn routedLatent(latent: A, logits: A, bias: A, bank: Bank, norm: A, eps: f32
     return routedLatentRotated(latent, logits, bias, bank, norm, eps, opts, false);
 }
 
+pub fn routedLatentPartialFromRoutes(latent: A, routes: [2]A, n_exp: c_int, bank: Bank, opts: RouteOpts) !A {
+    const l_dims = api.getShape(latent);
+    if (l_dims.len != 2 or l_dims[0] <= 0 or l_dims[1] <= 0 or l_dims[1] > max_latent_dim or @rem(l_dims[1], 32) != 0 or api.dtype(latent) != .bfloat16)
+        return error.TensorShape;
+    if (!(opts.clamp_scale > 0) or !std.math.isFinite(opts.clamp_scale)) return error.TensorShape;
+    const t = l_dims[0];
+    const latent_dim = l_dims[1];
+    const ids = routes[0];
+    const topk: c_int = @intCast(opts.top_k);
+    if (bank == .ragged and api.size(bank.ragged.expert_h) != n_exp) return error.TensorShape;
+    if (bank == .pair1 and bank.pair1.experts != n_exp) return error.TensorShape;
+    const w1_dims = if (bank == .dense) api.getShape(bank.dense.w1) else &[_]c_int{};
+
+    const use_nax = bank == .dense and mxfp4_nax.isAvailable(@intCast(t)) and
+        @rem(latent_dim, 64) == 0 and
+        w1_dims.len == 3 and w1_dims[1] > 0 and @rem(w1_dims[1], 64) == 0;
+    if (bank == .pair1)
+        return @import("mistral5_pair1_moe.zig").forwardPair1Moe(latent, ids, routes[1], bank.pair1, topk);
+    if (bank == .ragged)
+        return lossless.forwardRagged(latent, ids, routes[1], bank.ragged, opts.clamp_scale);
+    if (use_nax)
+        return mxfp4_nax.forwardRoutedNax(latent, ids, routes[1], bank.dense.w1, bank.dense.w1_scale, bank.dense.w2, bank.dense.w2_scale, opts.clamp_scale);
+    const x = try api.astype(latent, .float32);
+    defer api.free(x);
+    const pairs = try expertPairs(x, bank.dense.w1, bank.dense.w1_scale, bank.dense.w2, bank.dense.w2_scale, ids, n_exp, topk, opts.clamp_scale);
+    defer api.free(pairs);
+    return mxfp4_nax.mixPairs(lossless.specs[5], pairs, routes[1]);
+}
+
 pub fn routedLatentFromRoutes(latent: A, routes: [2]A, n_exp: c_int, bank: Bank, norm: A, eps: f32, opts: RouteOpts, rotate: bool) !A {
     const l_dims = api.getShape(latent);
     if (l_dims.len != 2 or l_dims[0] <= 0 or l_dims[1] <= 0 or l_dims[1] > max_latent_dim or @rem(l_dims[1], 32) != 0 or api.dtype(latent) != .bfloat16)

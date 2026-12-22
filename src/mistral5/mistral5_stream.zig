@@ -1303,6 +1303,206 @@ pub const StreamEngine = struct {
         return moe_mod.mixNorm(pairs, routes[1], norm, eps, latent_dim, topk_i);
     }
 
+    /// Evaluates a local top-k subset of routed experts for TP, returning the weighted FP32 `[T, latent_dim]`
+    /// partial sum prior to AllReduce and `mixNormRotated`. Caller supplies deterministic `(local_ids, local_weights)`.
+    pub fn routedLatentPartial(
+        self: *StreamEngine,
+        moe_idx: usize,
+        latent: Arr,
+        local_ids: Arr,
+        local_weights: Arr,
+        clamp_scale: f32,
+    ) !Arr {
+        if (moe_idx >= self.layers.len) return error.InvalidGeometry;
+        const l_dims = api.getShape(latent);
+        const id_dims = api.getShape(local_ids);
+        if (l_dims.len != 2 or id_dims.len != 2 or l_dims[0] <= 0 or l_dims[0] != id_dims[0] or
+            l_dims[1] != @as(c_int, @intCast(self.latent_dim)) or api.dtype(latent) != .bfloat16)
+            return error.TensorShape;
+        const t: usize = @intCast(l_dims[0]);
+        const topk_i: c_int = id_dims[1];
+        if (topk_i <= 0) return error.TensorShape;
+        const topk: usize = @intCast(topk_i);
+        const total_pairs = t * topk;
+
+        const lc = &self.layers[moe_idx];
+        self.fwd_rows = t;
+
+        const dense_use_nax = self.layout == .dense and mxfp4_nax.isAvailable(t) and
+            (self.latent_dim % 64 == 0) and (self.max_hidden_dim % 64 == 0);
+
+        const full = lc.spec_ready == self.num_experts;
+        const speculate = self.route_spec and lc.spec_ready >= topk and (full or t <= 7);
+        const host_ids = if (speculate) blk: {
+            if (!full) try api.asyncEval(&.{ local_ids, local_weights });
+            const local = api.core_mod.handle(try api.ops_mod.take(api.core_mod.of(lc.spec_map), api.core_mod.of(local_ids), 0));
+            defer api.free(local);
+            const out = try self.singleWavePartial(lc, latent, local, local_weights, clamp_scale, dense_use_nax);
+            if (full) {
+                self.recordSpecHit(lc, total_pairs);
+                return out;
+            }
+            errdefer api.free(out);
+            try api.asyncEval(&.{out});
+            try api.engine.waitWritten(local_ids);
+            const ids = try api.data(u32, local_ids);
+            if (ids.len != total_pairs) return error.TensorShape;
+            if (self.confirmSpec(lc, ids)) return out;
+            try api.eval(out);
+            api.free(out);
+            if (!lc.pinned) self.spec_redos += 1;
+            break :blk ids;
+        } else blk: {
+            try api.eval(local_ids);
+            break :blk try api.data(u32, local_ids);
+        };
+        if (host_ids.len != total_pairs) return error.TensorShape;
+
+        var cached_mask: [512]bool = @splat(false);
+        var seen_mask: [512]bool = @splat(false);
+        var unique_buf: [512]u16 = undefined;
+        lc.cache.cachedMask(cached_mask[0..self.num_experts]);
+        const unique_count = try collectHitsFirst(
+            host_ids,
+            self.num_experts,
+            cached_mask[0..self.num_experts],
+            seen_mask[0..self.num_experts],
+            unique_buf[0..self.num_experts],
+        );
+        const unique = unique_buf[0..unique_count];
+
+        var hits: usize = 0;
+        while (hits < unique_count and cached_mask[unique[hits]]) hits += 1;
+        if (lc.pinned and hits != unique_count) return error.PinnedLayerMiss;
+        const split = self.layout != .pair1 and hits > 0 and hits < @min(unique_count, lc.slots);
+        if (!split and unique_count <= lc.slots and lc.slots >= topk) {
+            _ = try self.resolveAndFillWave(moe_idx, unique, false);
+            self.total_waves += 1;
+
+            const remapped_host = try self.allocator.alloc(u32, total_pairs);
+            defer self.allocator.free(remapped_host);
+            for (host_ids, remapped_host) |e, *dst| {
+                const s = lc.cache.expert_to_slot[e];
+                std.debug.assert(s >= 0 and lc.cache.ready[@intCast(s)]);
+                dst.* = @intCast(s);
+            }
+            const remapped = try api.newData(remapped_host.ptr, &.{ @intCast(t), topk_i }, .uint32);
+            defer api.free(remapped);
+
+            return self.singleWavePartial(lc, latent, remapped, local_weights, clamp_scale, dense_use_nax);
+        }
+
+        if (lc.bank == .pair1) {
+            const ids = try self.allocator.alloc(u32, total_pairs);
+            defer self.allocator.free(ids);
+            var sum = api.none;
+            errdefer api.free(sum);
+            var start: usize = 0;
+            while (start < unique.len) : (start += lc.slots) {
+                const wave = unique[start..@min(start + lc.slots, unique.len)];
+                _ = try self.resolveAndFillWave(moe_idx, wave, false);
+                self.total_waves += 1;
+                remapPair1Wave(host_ids, wave, lc.cache.expert_to_slot, lc.slots, ids);
+                const local = try api.newData(ids.ptr, &.{ @intCast(t), topk_i }, .uint32);
+                defer api.free(local);
+                const values = try pair1_moe.forwardPair1Moe(latent, local, local_weights, lc.bank.pair1.asBank(), topk_i);
+                defer api.free(values);
+                const next = if (start == 0) try api.retain(values) else try api.binary(.add, sum, values);
+                api.free(sum);
+                sum = next;
+                if (start + lc.slots < unique.len) try api.eval(sum);
+            }
+            return sum;
+        }
+
+        const num_waves = (unique_count + lc.slots - 1) / lc.slots + @as(usize, @intFromBool(split));
+        const wave_outs = try self.allocator.alloc(Arr, num_waves);
+        @memset(wave_outs, api.none);
+        defer {
+            for (wave_outs) |w| api.free(w);
+            self.allocator.free(wave_outs);
+        }
+        const scratch = try self.allocator.alloc(u32, 3 * total_pairs);
+        defer self.allocator.free(scratch);
+        const inv_perm = scratch[0..total_pairs];
+        const wave_tokens = scratch[total_pairs .. 2 * total_pairs];
+        const wave_slots = scratch[2 * total_pairs ..];
+        const pair_shape = [_]c_int{ @intCast(total_pairs), 1 };
+        const pair_weights = if (dense_use_nax) blk: {
+            const ones = try self.allocator.alloc(f32, total_pairs);
+            defer self.allocator.free(ones);
+            @memset(ones, 1);
+            break :blk try api.newData(ones.ptr, &pair_shape, .float32);
+        } else if (self.layout == .ragged) try api.reshape(local_weights, &pair_shape) else api.none;
+        defer api.free(pair_weights);
+
+        const nax_rows: usize = @intCast(lossless.naxMinRows());
+        const has_nax = @import("sushi_device").current().has(.matrix_g17);
+        const ragged_want_sorted = self.layout == .ragged and lossless.needsSort(t, total_pairs, nax_rows);
+        const dense_allow_mma = t >= @as(usize, @intCast(moe_mod.mma_min_rows));
+        var in_wave: [512]bool = @splat(false);
+        var out_cursor: u32 = 0;
+
+        for (0..num_waves) |w| {
+            const hit_wave = split and w == 0;
+            const block = if (split) w -| 1 else w;
+            const start = block * lc.slots;
+            const end = @min(start + lc.slots, unique_count);
+            const wave_experts = if (hit_wave) unique[0..hits] else if (split and w == 1) unique[hits..end] else unique[start..end];
+            if (!hit_wave) _ = try self.resolveAndFillWave(moe_idx, unique[start..end], false);
+            self.total_waves += 1;
+
+            for (wave_experts) |e| in_wave[e] = true;
+            defer for (wave_experts) |e| {
+                in_wave[e] = false;
+            };
+
+            var p_count: usize = 0;
+            for (host_ids, 0..) |raw_e, pair_idx| {
+                if (!in_wave[raw_e]) continue;
+                const slot = lc.cache.expert_to_slot[raw_e];
+                std.debug.assert(slot >= 0 and lc.cache.ready[@intCast(slot)]);
+                wave_tokens[p_count] = @intCast(pair_idx / topk);
+                wave_slots[p_count] = @intCast(slot);
+                inv_perm[pair_idx] = out_cursor;
+                out_cursor += 1;
+                p_count += 1;
+            }
+            std.debug.assert(p_count > 0);
+
+            wave_outs[w] = try self.runWave(
+                lc,
+                latent,
+                wave_tokens[0..p_count],
+                wave_slots[0..p_count],
+                pair_weights,
+                clamp_scale,
+                dense_use_nax,
+                dense_allow_mma,
+                ragged_want_sorted,
+                has_nax,
+            );
+            if (hit_wave) {
+                try api.asyncEval(&.{wave_outs[w]});
+            } else if (w + 1 < num_waves) {
+                try api.eval(wave_outs[w]);
+            }
+        }
+        std.debug.assert(out_cursor == total_pairs);
+
+        const stacked = if (num_waves == 1)
+            try api.retain(wave_outs[0])
+        else
+            try api.concat(wave_outs, 0);
+        defer api.free(stacked);
+
+        const inv_idx = try api.newData(inv_perm.ptr, &.{@intCast(total_pairs)}, .uint32);
+        defer api.free(inv_idx);
+        const pairs = api.core_mod.handle(try api.ops_mod.take(api.core_mod.of(stacked), api.core_mod.of(inv_idx), 0));
+        defer api.free(pairs);
+        return mxfp4_nax.mixPairs(lossless.specs[5], pairs, local_weights);
+    }
+
     // Only shift selection keys at decode widths (`t <= decode_bias_max_rows`); wide prefill chunks stay exact.
     // The router still weights picks from the original logits.
     fn routeTokens(self: *StreamEngine, lc: *const LayerCache, logits: Arr, bias: Arr, eff_bias: f32, opts: moe_mod.RouteOpts) ![2]Arr {
@@ -1323,6 +1523,23 @@ pub const StreamEngine = struct {
         const adjusted = try api.binary(.add, bias, delta);
         defer api.free(adjusted);
         return moe_mod.router(logits, adjusted, opts);
+    }
+
+    fn singleWavePartial(_: *const StreamEngine, lc: *const LayerCache, latent: Arr, remapped: Arr, weights: Arr, clamp_scale: f32, dense_use_nax: bool) !Arr {
+        const topk_i = api.getShape(remapped)[1];
+        return switch (lc.bank) {
+            .pair1 => |b| try pair1_moe.forwardPair1Moe(latent, remapped, weights, b.asBank(), topk_i),
+            .ragged => |b| try lossless.forwardRagged(latent, remapped, weights, b.bank, clamp_scale),
+            .dense => |b| if (dense_use_nax)
+                try mxfp4_nax.forwardRoutedNax(latent, remapped, weights, b.w1, b.w1_scale, b.w2, b.w2_scale, clamp_scale)
+            else blk: {
+                const x = try api.astype(latent, .float32);
+                defer api.free(x);
+                const pairs = try moe_mod.expertPairs(x, b.w1, b.w1_scale, b.w2, b.w2_scale, remapped, @intCast(lc.slots), topk_i, clamp_scale);
+                defer api.free(pairs);
+                break :blk try mxfp4_nax.mixPairs(lossless.specs[5], pairs, weights);
+            },
+        };
     }
 
     fn singleWave(self: *const StreamEngine, lc: *const LayerCache, latent: Arr, remapped: Arr, weights: Arr, norm: Arr, eps: f32, clamp_scale: f32, dense_use_nax: bool) !Arr {

@@ -10,6 +10,8 @@ const mtp = @import("mistral5_mtp.zig");
 const fwd = @import("mistral5_forward.zig");
 const stream_mod = @import("mistral5_stream.zig");
 const offload = @import("mistral5_offload.zig");
+const tp = @import("../tp_types.zig");
+const tp_m5 = @import("mistral5_tp.zig");
 const expectError = @import("../test_expect.zig").expectError;
 const Arr = api.Arr;
 const Allocator = std.mem.Allocator;
@@ -263,6 +265,7 @@ fn warmMoeAndGdpPipelines(
     bound: *const schema.ModelWeights,
     has_g17: bool,
     has_kv_offload: bool,
+    shard: tp_m5.ShardInfo,
 ) !void {
     const scope = api.enter(s);
     defer scope.end();
@@ -396,58 +399,66 @@ fn warmMoeAndGdpPipelines(
     if (first_pair1) |bank| {
         const pair1 = @import("mistral5_pair1_moe.zig");
         const l: c_int = bank.width;
-        const topk: c_int = @intCast(c.moe.top_k);
-        const t_int8: c_int = if (has_g17) pair1.decodeTokensG17(@intCast(bank.max_h)) + 1 else 0;
-        const max_t: usize = @intCast(@max(1, t_int8));
-        var id_buf = try std.heap.c_allocator.alloc(u32, max_t * @as(usize, @intCast(topk)));
-        defer std.heap.c_allocator.free(id_buf);
-        for (0..max_t) |row| {
-            for (0..@as(usize, @intCast(topk))) |k| {
-                id_buf[row * @as(usize, @intCast(topk)) + k] = @intCast(k % @as(usize, @intCast(bank.experts)));
-            }
-        }
-        const widths: [2]c_int = .{ 1, t_int8 };
-        for (widths) |t| {
-            if (t <= 0) continue;
-            const tu: usize = @intCast(t);
-            const ku: usize = @intCast(topk);
-            const latent = try api.zeros(&.{ t, l }, .bfloat16);
-            defer api.free(latent);
-            const ids = try api.newData(id_buf[0 .. tu * ku].ptr, &.{ t, topk }, .uint32);
-            defer api.free(ids);
-            const weights = try api.zeros(&.{ t, topk }, .float32);
-            defer api.free(weights);
-            const out = try pair1.forwardPair1Moe(latent, ids, weights, bank, topk);
-            defer api.free(out);
-            try api.evalAll(&.{out});
-        }
-    }
-
-    // 3. MXFP4 ragged MoE: warm decode (m=1), grouped decode (m=2), and sorted GEMM (m=naxMinRows) for every unique bank shape.
-    if (ragged_count > 0) {
-        const l: c_int = @intCast(c.moe.latent_dim);
-        const topk: c_int = @intCast(c.moe.top_k);
-        const ku: usize = @intCast(topk);
-        const sorted_t: c_int = ragged_mod.naxMinRows();
-        const max_t: usize = @intCast(@max(2, sorted_t));
-        var id_buf = try std.heap.c_allocator.alloc(u32, max_t * ku);
-        defer std.heap.c_allocator.free(id_buf);
-        for (ragged_banks[0..ragged_count]) |bank| {
-            const e: usize = api.size(bank.expert_h);
+        const warm_topks = [_]u32{ c.moe.top_k, if (shard.isActive()) shard.localTopK() else 0 };
+        for (warm_topks, 0..) |tk_u, ti| {
+            if (tk_u == 0 or (ti == 1 and tk_u == warm_topks[0])) continue;
+            const topk: c_int = @intCast(tk_u);
+            const t_int8: c_int = if (has_g17) pair1.decodeTokensG17(@intCast(bank.max_h)) + 1 else 0;
+            const max_t: usize = @intCast(@max(1, t_int8));
+            const id_buf = try std.heap.c_allocator.alloc(u32, max_t * @as(usize, @intCast(topk)));
+            defer std.heap.c_allocator.free(id_buf);
             for (0..max_t) |row| {
-                for (0..ku) |k| id_buf[row * ku + k] = @intCast(k % e);
+                for (0..@as(usize, @intCast(topk))) |k| {
+                    id_buf[row * @as(usize, @intCast(topk)) + k] = @intCast(k % @as(usize, @intCast(bank.experts)));
+                }
             }
-            for ([_]c_int{ 1, 2, sorted_t }) |t| {
+            const widths: [2]c_int = .{ 1, t_int8 };
+            for (widths) |t| {
+                if (t <= 0) continue;
                 const tu: usize = @intCast(t);
+                const ku: usize = @intCast(topk);
                 const latent = try api.zeros(&.{ t, l }, .bfloat16);
                 defer api.free(latent);
                 const ids = try api.newData(id_buf[0 .. tu * ku].ptr, &.{ t, topk }, .uint32);
                 defer api.free(ids);
                 const weights = try api.zeros(&.{ t, topk }, .float32);
                 defer api.free(weights);
-                const out = try ragged_mod.forwardRagged(latent, ids, weights, bank, c.clamp_scale);
+                const out = try pair1.forwardPair1Moe(latent, ids, weights, bank, topk);
                 defer api.free(out);
                 try api.evalAll(&.{out});
+            }
+        }
+    }
+
+    // 3. MXFP4 ragged MoE: warm decode (m=1), grouped decode (m=2), and sorted GEMM (m=naxMinRows) for every unique bank shape.
+    if (ragged_count > 0) {
+        const l: c_int = @intCast(c.moe.latent_dim);
+        const warm_topks = [_]u32{ c.moe.top_k, if (shard.isActive()) shard.localTopK() else 0 };
+        const sorted_t: c_int = ragged_mod.naxMinRows();
+        const max_t: usize = @intCast(@max(2, sorted_t));
+        for (warm_topks, 0..) |tk_u, ti| {
+            if (tk_u == 0 or (ti == 1 and tk_u == warm_topks[0])) continue;
+            const topk: c_int = @intCast(tk_u);
+            const ku: usize = @intCast(topk);
+            const id_buf = try std.heap.c_allocator.alloc(u32, max_t * ku);
+            defer std.heap.c_allocator.free(id_buf);
+            for (ragged_banks[0..ragged_count]) |bank| {
+                const e: usize = api.size(bank.expert_h);
+                for (0..max_t) |row| {
+                    for (0..ku) |k| id_buf[row * ku + k] = @intCast(k % e);
+                }
+                for ([_]c_int{ 1, 2, sorted_t }) |t| {
+                    const tu: usize = @intCast(t);
+                    const latent = try api.zeros(&.{ t, l }, .bfloat16);
+                    defer api.free(latent);
+                    const ids = try api.newData(id_buf[0 .. tu * ku].ptr, &.{ t, topk }, .uint32);
+                    defer api.free(ids);
+                    const weights = try api.zeros(&.{ t, topk }, .float32);
+                    defer api.free(weights);
+                    const out = try ragged_mod.forwardRagged(latent, ids, weights, bank, c.clamp_scale);
+                    defer api.free(out);
+                    try api.evalAll(&.{out});
+                }
             }
         }
     }
@@ -575,7 +586,7 @@ fn warmMoeAndGdpPipelines(
         try warmHeads(c.n_heads, row_bytes);
         if (c.mtp) |m| {
             const mtp_rb: c_int = if (m.dsa.fp8_kv_cache) attn_mod.fp8_row_bytes else attn_mod.bf16_row_bytes;
-            if (mtp_rb != row_bytes) try warmHeads(c.n_heads, mtp_rb);
+            if (mtp_rb != row_bytes or shard.full_n_heads != c.n_heads) try warmHeads(shard.full_n_heads, mtp_rb);
         }
 
         const warmIndexWave = struct {
@@ -734,6 +745,8 @@ pub const GroupSpec = state.GroupSpec;
 pub const Model = struct {
     allocator: Allocator,
     config: config.Config,
+    shard: tp_m5.ShardInfo = .{},
+    tp_sign_fix: fwd.TpSignFix = .{},
     storage: trunk.Weights,
     weights: schema.ModelWeights,
     stream: ?*stream_mod.StreamEngine = null,
@@ -799,9 +812,40 @@ pub const Model = struct {
 
     threadlocal var fail_warmup_for_test = false;
 
+    fn makeSignFixVec(a: Allocator, k_lo: usize, local_k: usize) !Arr {
+        if (k_lo == 0 or local_k == 0) return api.none;
+        const buf = try a.alloc(u16, local_k);
+        defer a.free(buf);
+        tp_m5.fillSignFixBf16(buf, k_lo);
+        return api.newData(buf.ptr, &.{ 1, @intCast(local_k) }, .bfloat16);
+    }
+
+    fn buildSignFix(s: api.Stream, a: Allocator, c_full: *const config.Config, shard: tp_m5.ShardInfo) !fwd.TpSignFix {
+        if (!shard.isFollower() or !api.streamIsGpu(s)) return .{};
+        const scope = api.enter(s);
+        defer scope.end();
+        var sf: fwd.TpSignFix = .{};
+        errdefer sf.deinit();
+        sf.gdp_wo = try makeSignFixVec(a, @as(usize, shard.gdp_head_lo) * c_full.gdp.v_head_dim, @as(usize, shard.local_gdp_heads) * c_full.gdp.v_head_dim);
+        sf.dsa_wo = try makeSignFixVec(a, @as(usize, shard.q_head_lo) * c_full.head_dim, @as(usize, shard.local_n_heads) * c_full.head_dim);
+        sf.dense_w2 = try makeSignFixVec(a, shard.hidden_lo, shard.local_hidden_dim);
+        sf.shared_w2 = try makeSignFixVec(a, shard.shared_lo, shard.local_shared_hidden);
+        return sf;
+    }
+
     pub fn init(a: Allocator, cfg: *const @import("../model.zig").ModelConfig, w: *trunk.Weights, s: api.Stream) !*Model {
-        var c = config.Config.of(cfg) orelse return error.Mistral5ConfigMissing;
-        if (!cfg.stream_mtp_head) c.mtp = null;
+        const shard = try tp_m5.ShardInfo.fromModelConfig(cfg);
+        var c_full = config.Config.of(cfg) orelse return error.Mistral5ConfigMissing;
+        if (!cfg.stream_mtp_head or shard.isFollower()) c_full.mtp = null;
+        const c = shard.localConfig(c_full);
+        if (shard.isActive()) {
+            tp.setPlannedSize(shard.size);
+            @import("../log.zig").info("[mistral5] tensor parallel: planned rank {d}/{d} (q_heads={d}, gdp_heads={d}, hidden={d}, shared={d}, topk=[{d}..{d}))\n", .{
+                shard.rank,            shard.size,             shard.local_n_heads,
+                shard.local_gdp_heads, shard.local_hidden_dim, shard.local_shared_hidden,
+                shard.topk_lo,         shard.topk_hi,
+            });
+        }
         const streaming = types.isStreamingActive(cfg);
         const m = try a.create(Model);
         errdefer a.destroy(m);
@@ -817,8 +861,10 @@ pub const Model = struct {
         var remaining = trunk.Weights.init(w.allocator);
         errdefer remaining.deinit();
         try remaining.map.ensureTotalCapacity(@intCast(vision_keys.items.len));
-        var bound = try schema.ModelWeights.initOpt(a, &c, w, cfg.has_vision, streaming);
+        var bound = try schema.ModelWeights.initWithShard(a, &c_full, w, cfg.has_vision and !shard.isFollower(), streaming, shard);
         errdefer bound.deinit(a);
+        var tp_sign_fix = try buildSignFix(s, a, &c_full, shard);
+        errdefer tp_sign_fix.deinit();
         const expert_stream: ?*stream_mod.StreamEngine = if (streaming) blk: {
             const dir = cfg.expert_source_dir orelse return error.MissingExpertSourceDir;
             const slots = if (cfg.expert_cache_slots > 0) cfg.expert_cache_slots else 2;
@@ -878,7 +924,7 @@ pub const Model = struct {
             } else {
                 try warmNonNaxLatePipelines(s, &c, bound.output.mode == .fast6_g1, hasFast6G1LargeTrunk(&bound));
             }
-            try warmMoeAndGdpPipelines(s, &c, &bound, has_g17, kv_off != null);
+            try warmMoeAndGdpPipelines(s, &c, &bound, has_g17, kv_off != null, shard);
             if (kv_off) |rt| try rt.warmKernels(s);
         } else if (@import("build_options").test_seams and fail_warmup_for_test) {
             return error.TestWarmupFailed;
@@ -893,6 +939,8 @@ pub const Model = struct {
         m.* = .{
             .allocator = a,
             .config = c,
+            .shard = shard,
+            .tp_sign_fix = tp_sign_fix,
             .storage = storage,
             .weights = bound,
             .stream = expert_stream,
@@ -916,6 +964,7 @@ pub const Model = struct {
         self.own.deinit();
         if (self.kv_offload) |rt| rt.destroy();
         if (self.stream) |st| st.deinit();
+        self.tp_sign_fix.deinit();
         self.weights.deinit(self.allocator);
         self.storage.deinit();
         self.allocator.destroy(self);
@@ -1010,7 +1059,7 @@ pub const Model = struct {
         return self.join(groups, true);
     }
 
-    fn joinHidden(self: *Model, groups: []const GroupSpec, keep_plain: bool) !Arr {
+    pub fn joinHidden(self: *Model, groups: []const GroupSpec, keep_plain: bool) !Arr {
         if (groups.len == 0 or groups.len > max_batch) return error.InvalidMistral5Input;
         var ids: [max_group_rows]u32 = undefined;
         var batch: [max_batch]fwd.Group = undefined;
@@ -1028,6 +1077,8 @@ pub const Model = struct {
             batch[i] = .{ .req = r, .rows = n };
             total += n;
         }
+        if (tp.isLost()) return error.TpLost;
+        if (tp.canLeadLive()) try tp_m5.leadForwardGroups(self, groups);
         for (groups) |g| {
             try self.ensureOffload(g.req);
             try g.req.reserve(g.req.cache.pos + g.ids.len);
@@ -1295,13 +1346,15 @@ fn primeRest(ctx: *const trunk.ForwardCtx) usize {
 }
 
 pub fn forwardTrunk(xfm: *trunk.Trunk, ctx: *trunk.ForwardCtx, ids: Arr) !Arr {
+    if (tp.isLost()) return error.TpLost;
     const m = try of(xfm);
     const r = m.request(ctx);
     const shape = api.getShape(ids);
     if (shape.len != 2 or shape[0] != 1 or shape[1] <= 0) return error.InvalidMistral5Input;
     const scope = api.enter(m.s);
     defer scope.end();
-    if (ctx.cache.step == 0) r.reset();
+    const reset_needed = ctx.cache.step == 0;
+    if (reset_needed) r.reset();
     if (r.cache.pos != ctx.cache.step or r.verify != null) return error.Mistral5CachePositionMismatch;
     try m.ensureOffload(r);
     const flat = try api.astype(ids, .uint32);
@@ -1317,7 +1370,8 @@ pub fn forwardTrunk(xfm: *trunk.Trunk, ctx: *trunk.ForwardCtx, ids: Arr) !Arr {
     defer _ = @import("../tensor.zig").engine.setPassPhase(prev_pp);
     // A lazy sample is already a vocabulary index. Keep the gather dependent
     // on its device buffer so the next forward need not wait for a host read.
-    if (mode == .greedy and ctx.lazy_ids and shape[1] == 1 and vision == null) {
+    // Under TP, the leader must read host token IDs to broadcast them to followers.
+    if (!tp.on() and mode == .greedy and ctx.lazy_ids and shape[1] == 1 and vision == null) {
         try m.reserveForward(r, 1);
         const idx = try api.reshape(flat, &.{1});
         defer api.free(idx);
@@ -1328,6 +1382,7 @@ pub fn forwardTrunk(xfm: *trunk.Trunk, ctx: *trunk.ForwardCtx, ids: Arr) !Arr {
         return out;
     }
     const tokens = try api.hostResult(u32, flat, m.config.vocab_size);
+    if (tp.canLeadLive()) try tp_m5.leadForward(m, r, reset_needed, ctx.cache.end_tokens, tokens, vision);
     const out = try m.forwardChunk(r, tokens, vision, mode, primeRest(ctx), xfm.suppress_mask);
     ctx.cache.step = r.cache.pos;
     if (vision != null) {

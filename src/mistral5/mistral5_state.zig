@@ -50,6 +50,7 @@ pub const Request = struct {
     offload_rt: ?*OffloadRuntimeOpaque = null,
     offload_slot: ?u8 = null,
     last_kvp_restored_entry: u64 = 0,
+    tp_led: bool = false,
 
     pub fn init(_: Allocator, _: usize) !Request {
         return .{};
@@ -142,6 +143,10 @@ pub const Request = struct {
     }
 
     pub fn deinit(self: *Request) void {
+        if (self.tp_led) {
+            types.callCore("tpLeadDropReq", .{@intFromPtr(self)});
+            self.tp_led = false;
+        }
         self.reset();
         self.cache.deinit();
     }

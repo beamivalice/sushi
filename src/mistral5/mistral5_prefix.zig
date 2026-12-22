@@ -117,6 +117,7 @@ pub fn checkpointReserve(config: *const @import("../model.zig").ModelConfig, seq
 }
 
 pub fn restorePointModel(_: *trunk.Trunk) bool {
+    if (@import("../tp_types.zig").on()) return false;
     return true;
 }
 pub fn reset(r: State) void {
@@ -298,6 +299,7 @@ fn install(r: State, cp: *const Checkpoint, rows: *const Checkpoint) !void {
 }
 
 pub fn restoreEntry(_: *pc.HotPrefixCache, r: State, e: *pc.Entry, cap: usize, prompt: []const u32) !usize {
+    if (@import("../tp_types.zig").on()) return 0;
     const cps = e.ssm_checkpoints orelse return 0;
     const cp = pc.HotPrefixCache.highestCheckpointAtOrBelow(cps, @min(cap, prompt.len)) orelse return 0;
     if (cp.isReleased()) return 0;
@@ -581,6 +583,7 @@ pub fn planDiskRestore(
     tools: bool,
     media: disk.MediaLimits,
 ) ?pc.LookupResult {
+    if (@import("../tp_types.zig").on()) return null;
     const match = d.bestHybridMatch(ids, tools, target.config, @intCast(ids.len), media) orelse return null;
     if (match.cp < ram +| disk.MIN_DISK_ADVANTAGE_TOKENS) return null;
     if (r.verify != null or match.cp == 0 or match.cp > r.limit) return null;
@@ -634,6 +637,7 @@ pub fn planDiskRestore(
 }
 
 pub fn restoreDisk(hc: *pc.HotPrefixCache, d: *disk.DiskTier, r: State, target: *trunk.KVCache, ram: usize, ids: []const u32, tools: bool, media: disk.MediaLimits, s: api.Stream) ?pc.LookupResult {
+    if (@import("../tp_types.zig").on()) return null;
     const match = d.bestHybridMatch(ids, tools, target.config, @intCast(ids.len), media) orelse return null;
     if (match.cp < ram +| disk.MIN_DISK_ADVANTAGE_TOKENS) return null;
     const old = target.step;
@@ -1388,6 +1392,15 @@ test "mistral5 prefix: oversized RAM-only commit and replace never corrupt resid
 /// (and `pick_tolerance == 0`, since pick tolerance suppresses cache bias on Mistral 5), so exact,
 /// raw scalar, and each auto-calibrated bracket stay strictly isolated.
 pub fn diskLayoutKey(allocator: std.mem.Allocator, config: *const @import("../model.zig").ModelConfig, _: []const u8, _: *trunk.Trunk) !?[]u8 {
-    if (@import("../expert_plan_types.zig").shared().pick_tolerance > 0) return null;
-    return @import("../arch/prefix_controller.zig").cacheBiasDiskLayoutKey(allocator, config);
+    const tp_size: u32 = if (config.tpSlicePlan() catch null) |pl| pl.size else 1;
+    const base = if (@import("../expert_plan_types.zig").shared().pick_tolerance > 0)
+        null
+    else
+        try @import("../arch/prefix_controller.zig").cacheBiasDiskLayoutKey(allocator, config);
+    if (tp_size <= 1) return base;
+    defer if (base) |b| allocator.free(b);
+    return if (base) |b|
+        try std.fmt.allocPrint(allocator, "{s}-tp{d}", .{ b, tp_size })
+    else
+        try std.fmt.allocPrint(allocator, "tp{d}", .{tp_size});
 }
