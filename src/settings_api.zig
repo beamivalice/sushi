@@ -1,5 +1,5 @@
 //! `GET/POST /v1/settings`: the settings file (`~/.sushi/model-settings.json`) as the web UI edits it. Server-wide keys
-//! live under its `"server"` object, a model's under its absolute path. A launch flag outranks the file, so a key
+//! live under its `"server"` object, a model's under its absolute path (or `org/name` for a Hugging Face cache snapshot). A launch flag outranks the file, so a key
 //! a flag pins is reported locked; the file still takes the write, for the next start without that flag.
 const std = @import("std");
 const io_util = @import("io_util.zig");
@@ -7073,4 +7073,58 @@ test "settings api: live prefix_cache_mem_gb configures and clears checkpoint st
         try testing.expect(entry.prefix_cache == null);
         try testing.expectEqual(@as(u32, 0), entry.ssm_checkpoint_stride);
     }
+}
+
+test "settings api: Hugging Face cache snapshot settings persist across revisions through save and render" {
+    const a = testing.allocator;
+    const io = testing.io;
+    const saved = SavedGlobals.take();
+    defer saved.restore();
+    model_settings.launch_locks = .{};
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var dir_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const dir = dir_buf[0..try tmp.dir.realPath(io, &dir_buf)];
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const path = try std.fmt.bufPrint(&path_buf, "{s}/model-settings.json", .{dir});
+
+    var arena_state = std.heap.ArenaAllocator.init(a);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const rev1 = "/hub/models--org--pack/snapshots/rev1";
+    const rev2 = "/hub/models--org--pack/snapshots/rev2";
+    const fit: model_settings.Fit = .{ .arch = "qwen4_exp", .streams_experts = false, .has_vision = false };
+    const view: ServerView = .{ .default_models_dir = "/models", .boot_roots = &.{}, .ask_bytes = 20 << 30 };
+
+    var host: TestHost = .{ .io = io, .path = path };
+    try testing.expect(try save(&host, arena, io, path, parseRequest(arena, "{\"model\":\"org/pack\",\"set\":{\"ctx_size\":8192}}").ok, rev1, fit) == .saved);
+
+    // Render for a newer snapshot revision reads the repo-id section saved under rev1.
+    {
+        var file = model_settings.load(a, io, path);
+        defer file.deinit();
+        const rows = [_]ModelRow{.{ .id = "org/pack", .path = rev2, .state = "unloaded", .bytes = 100, .fit = fit, .from_hf_cache = true }};
+        const body = try render(a, path, &file, &rows, &model_settings.launch_locks, view);
+        defer a.free(body);
+        var parsed = try std.json.parseFromSlice(std.json.Value, a, body, .{});
+        defer parsed.deinit();
+        const ctx = parsed.value.object.get("models").?.array.items[0].object.get("settings").?.object.get("ctx_size").?.object;
+        try testing.expectEqual(@as(i64, 8192), ctx.get("file").?.integer);
+        try testing.expectEqualStrings("file", ctx.get("source").?.string);
+    }
+
+    // Saving on rev2 updates the repo-id section in place and clearing removes it cleanly.
+    try testing.expect(try save(&host, arena, io, path, parseRequest(arena, "{\"model\":\"org/pack\",\"set\":{\"mtp\":false}}").ok, rev2, fit) == .saved);
+    {
+        var file = model_settings.load(a, io, path);
+        defer file.deinit();
+        try testing.expectEqual(@as(usize, 1), file.parsed.?.value.object.count());
+        try testing.expectEqual(@as(?u32, 8192), file.lookup(rev2).ctx_size);
+        try testing.expectEqual(@as(?bool, false), file.lookup(rev2).mtp);
+    }
+    try testing.expect(try save(&host, arena, io, path, parseRequest(arena, "{\"model\":\"org/pack\",\"set\":{\"ctx_size\":null,\"mtp\":null}}").ok, rev2, fit) == .saved);
+    var cleared = model_settings.load(a, io, path);
+    defer cleared.deinit();
+    try testing.expectEqual(@as(usize, 0), cleared.parsed.?.value.object.count());
 }
