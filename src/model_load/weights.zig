@@ -82,11 +82,6 @@ pub fn initTrunk(io: std.Io, allocator: std.mem.Allocator, config: *ModelConfig,
     return t;
 }
 
-/// The MLX message behind a failed load step, for its log line.
-pub fn latchedCause(buf: *[512]u8) []const u8 {
-    return mlx.peekErrorMessage(buf) orelse "no MLX message";
-}
-
 /// An MLX error the load raised and nothing handled is said once and cleared, so it cannot become the first request's
 /// `MlxFailure`. A step whose result matters returns `error.MlxError` through `mlx.check` and stops the load; what is
 /// latched here came from a call nobody checked, after the weights bound and the warmups ran.

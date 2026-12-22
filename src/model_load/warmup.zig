@@ -2,7 +2,6 @@
 //! drivers (`SUSHI_PREFILL_UBENCH`, `SUSHI_DECODE_FWD_UBENCH`).
 const std = @import("std");
 const settings = @import("settings.zig");
-const weights_mod = @import("weights.zig");
 const cooler_lifecycle = @import("cooler_lifecycle.zig");
 const mlx = @import("../mlx.zig");
 const trunk = @import("../trunk.zig");
@@ -33,6 +32,24 @@ fn processCpuNs() u64 {
     var ts: std.c.timespec = undefined;
     _ = std.c.clock_gettime(.PROCESS_CPUTIME_ID, &ts);
     return @as(u64, @intCast(ts.sec)) * std.time.ns_per_s + @as(u64, @intCast(ts.nsec));
+}
+
+fn logWarmFailure(prefix: []const u8, err: anyerror, suffix: []const u8) void {
+    var cause: [512]u8 = undefined;
+    if (mlx.peekErrorMessage(&cause)) |msg| if (msg.len > 0) {
+        log.err("{s} ({s}: {s}); {s}\n", .{ prefix, @errorName(err), msg, suffix });
+        return;
+    };
+    log.err("{s} ({s}); {s}\n", .{ prefix, @errorName(err), suffix });
+}
+
+fn logWarmWarning(prefix: []const u8, err: anyerror, suffix: []const u8) void {
+    var cause: [512]u8 = undefined;
+    if (mlx.peekErrorMessage(&cause)) |msg| if (msg.len > 0) {
+        log.warn("{s} ({s}: {s}); {s}\n", .{ prefix, @errorName(err), msg, suffix });
+        return;
+    };
+    log.warn("{s} ({s}); {s}\n", .{ prefix, @errorName(err), suffix });
 }
 
 /// The load's warm: faults weight pages and compiles the decode path's kernels with throwaway forwards on this thread's
@@ -92,12 +109,11 @@ pub fn warmLoadWith(io: std.Io, a: std.mem.Allocator, config: *const ModelConfig
     defer if (xfm.expert_stream) |eng| eng.setWarming(prev_warming);
     if (on_engine) arch_cooler.warmBegins(xfm);
     xfm.warmup() catch |err| {
-        var cause: [512]u8 = undefined;
         if (on_engine) {
-            log.err("Warmup failed ({s}: {s}); a load on Sushi Cooler does not serve without it\n", .{ @errorName(err), weights_mod.latchedCause(&cause) });
+            logWarmFailure("Warmup failed", err, "a load on Sushi Cooler does not serve without it");
             return err;
         }
-        log.warn("Warmup failed ({s}: {s}); continuing without it — first request may be slow.\n", .{ @errorName(err), weights_mod.latchedCause(&cause) });
+        logWarmWarning("Warmup failed", err, "continuing without it — first request may be slow.");
     };
     const warmup_ns: u64 = @intCast(warmup_start.untilNow(io, .awake).nanoseconds);
     log.info("Warmup complete ({d} ms).\n", .{warmup_ns / std.time.ns_per_ms});
@@ -106,12 +122,11 @@ pub fn warmLoadWith(io: std.Io, a: std.mem.Allocator, config: *const ModelConfig
         tp_warm_done = true;
     } else {
         if (verify_cap) |cap| arch_load.warmVerify(config, xfm, cap, kv) catch |err| {
-            var cause: [512]u8 = undefined;
             if (on_engine) {
-                log.err("[spec-warmup] failed ({s}: {s}); a load on Sushi Cooler does not serve without it\n", .{ @errorName(err), weights_mod.latchedCause(&cause) });
+                logWarmFailure("[spec-warmup] failed", err, "a load on Sushi Cooler does not serve without it");
                 return err;
             }
-            log.warn("[spec-warmup] failed ({s}: {s}); the first round at each width pays its kernel compile inside the round.\n", .{ @errorName(err), weights_mod.latchedCause(&cause) });
+            logWarmWarning("[spec-warmup] failed", err, "the first round at each width pays its kernel compile inside the round.");
         };
         arch_load.warmSpec(io, config, xfm, aux_head, kv);
         if (!on_engine) {
@@ -123,8 +138,7 @@ pub fn warmLoadWith(io: std.Io, a: std.mem.Allocator, config: *const ModelConfig
         // shape has made every one, and the warm skips its requests (`cooler_warm.warmServed`); a request that compiles one
         // late writes it in for the next load.
         cooler_warm.warmServed(io, a, xfm, generate_mod.MtpHeadRef.fromModel(xfm, verify_cap != null, aux_head)) catch |err| {
-            var cause: [512]u8 = undefined;
-            log.err("[warm] a served request failed ({s}: {s}); a load on Sushi Cooler does not serve without it\n", .{ @errorName(err), weights_mod.latchedCause(&cause) });
+            logWarmFailure("[warm] a served request failed", err, "a load on Sushi Cooler does not serve without it");
             return err;
         };
         if (tp.on() and tp.isLead()) try tp.lead(.warm, .{ .arg = 1 }, &.{});
@@ -132,8 +146,7 @@ pub fn warmLoadWith(io: std.Io, a: std.mem.Allocator, config: *const ModelConfig
     }
     if (!on_engine) return;
     arch_cooler.planLoad(xfm) catch |err| {
-        var cause: [512]u8 = undefined;
-        log.err("[plan] the load's plans were not built ({s}: {s}); a load on the static bill does not serve without them\n", .{ @errorName(err), weights_mod.latchedCause(&cause) });
+        logWarmFailure("[plan] the load's plans were not built", err, "a load on the static bill does not serve without them");
         return err;
     };
     arch_cooler.warmEnded(xfm);
