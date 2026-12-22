@@ -1,6 +1,7 @@
 //! SSD page store: the spill tier of KV offload, living in `<dir>/kvp/`.
 //!
-//! One *delta* file per live request slot is append-only and sequential (`live_r<slot>_g<gen>.kvp`): sealed pages
+//! One *delta* file per live request slot is append-only and sequential (`live_r<slot>_g<gen>.kvp`, or
+//! PID+instance-scoped `live_r<slot>_g<gen>_p<pid>_i<inst>.kvp` when `Options.live_instance_id != 0`): sealed pages
 //! are written once, coalesced to at most `ssd_io_governor.max_pwrite_bytes` per `pwritev`, only while the governor
 //! says no P0/expert read is in flight. A request restored from a cached prefix reads that prefix straight from the
 //! immutable sealed *base* (`e<id>.kvp`) and appends only new pages to its own delta: no page is ever copied.
@@ -67,7 +68,33 @@ pub const Options = struct {
     gov: ?*governor_mod.Governor = null,
     /// Check each page's CRC32C on read (tests and `--paranoid`; ~1 GB/s of CRC otherwise sits on the miss path).
     verify_reads: bool = false,
+    /// Non-zero scopes live delta files as `live_r<slot>_g<gen>_p<pid>_i<id>.kvp` so multiple
+    /// resident models (`--max-resident-models > 1`), concurrent processes, and crash-stranded
+    /// legacy `live_r<slot>_g<gen>.kvp` files in a shared `kvp/` directory never collide on
+    /// `O_CREAT | O_EXCL`. `0` keeps bare `live_r<slot>_g<gen>.kvp` for direct `Store` callers.
+    live_instance_id: u64 = 0,
 };
+
+var next_live_instance_id: std.atomic.Value(u64) = .init(1);
+
+/// Returns a process-unique non-zero instance tag for namespaced live delta files.
+pub fn nextLiveInstanceId() u64 {
+    const id = next_live_instance_id.fetchAdd(1, .monotonic);
+    return if (id == 0) next_live_instance_id.fetchAdd(1, .monotonic) else id;
+}
+
+fn currentPid() u32 {
+    const pid = c.getpid();
+    return if (pid > 0) @intCast(pid) else 1;
+}
+
+fn isPidAlive(pid: u32) bool {
+    if (pid == 0 or pid > std.math.maxInt(c.pid_t)) return false;
+    const rc = c.kill(@intCast(pid), @enumFromInt(0));
+    if (rc == 0) return true;
+    // Fail closed: only unlink when the kernel confirms the PID does not exist (ESRCH).
+    return errnoOf(rc) != .SRCH;
+}
 
 /// Where a page lives: descriptor, byte offset, and the CRC32C recorded when it was written.
 pub const Loc = struct {
@@ -336,15 +363,45 @@ pub fn statSealed(dir_fd: c_int, entry_id: u64) Error!SealedInfo {
     };
 }
 
-/// True for a live page-file name `live_r<slot>_g<gen>.kvp`: no path separators, nothing else.
-pub fn isLiveName(name: []const u8) bool {
-    if (!std.mem.startsWith(u8, name, "live_r") or !std.mem.endsWith(u8, name, ".kvp")) return false;
-    if (std.mem.indexOfScalar(u8, name, '/') != null) return false;
+pub const ParsedLiveName = struct {
+    req_slot: u8,
+    req_gen: u32,
+    pid: ?u32 = null,
+    instance_id: ?u64 = null,
+};
+
+fn parseAsciiUnsigned(comptime T: type, s: []const u8) ?T {
+    if (s.len == 0) return null;
+    for (s) |ch| if (ch < '0' or ch > '9') return null;
+    return std.fmt.parseInt(T, s, 10) catch null;
+}
+
+/// Parses a live page-file name (`live_r<slot>_g<gen>.kvp` or
+/// `live_r<slot>_g<gen>_p<pid>_i<inst>.kvp`). Rejects path separators and malformed suffixes.
+pub fn parseLiveName(name: []const u8) ?ParsedLiveName {
+    if (!std.mem.startsWith(u8, name, "live_r") or !std.mem.endsWith(u8, name, ".kvp")) return null;
+    if (std.mem.indexOfScalar(u8, name, '/') != null) return null;
     const body = name["live_r".len .. name.len - ".kvp".len];
-    const g = std.mem.indexOf(u8, body, "_g") orelse return false;
-    _ = std.fmt.parseInt(u8, body[0..g], 10) catch return false;
-    _ = std.fmt.parseInt(u32, body[g + 2 ..], 10) catch return false;
-    return true;
+    const g = std.mem.indexOf(u8, body, "_g") orelse return null;
+    const slot = parseAsciiUnsigned(u8, body[0..g]) orelse return null;
+    const rest = body[g + 2 ..];
+    if (std.mem.indexOf(u8, rest, "_p")) |p| {
+        const gen = parseAsciiUnsigned(u32, rest[0..p]) orelse return null;
+        const after_p = rest[p + 2 ..];
+        const i_pos = std.mem.indexOf(u8, after_p, "_i") orelse return null;
+        const pid = parseAsciiUnsigned(u32, after_p[0..i_pos]) orelse return null;
+        const inst = parseAsciiUnsigned(u64, after_p[i_pos + 2 ..]) orelse return null;
+        if (pid == 0 or inst == 0) return null;
+        return .{ .req_slot = slot, .req_gen = gen, .pid = pid, .instance_id = inst };
+    }
+    const gen = parseAsciiUnsigned(u32, rest) orelse return null;
+    return .{ .req_slot = slot, .req_gen = gen };
+}
+
+/// True for a live page-file name (`live_r<slot>_g<gen>.kvp` or
+/// `live_r<slot>_g<gen>_p<pid>_i<inst>.kvp`): no path separators, nothing else.
+pub fn isLiveName(name: []const u8) bool {
+    return parseLiveName(name) != null;
 }
 
 /// Promotes a live page file to sealed entry `<entry_id>` by `rename()` inside the kvp directory (same volume, zero
@@ -409,6 +466,8 @@ pub const Store = struct {
     max_pages: u32,
     gov: *governor_mod.Governor,
     verify_reads: bool,
+    live_instance_id: std.atomic.Value(u64) = .init(0),
+    live_pid: u32 = 0,
     bytes_written: std.atomic.Value(u64) = .init(0),
     pwrites: std.atomic.Value(u64) = .init(0),
     pwrite_yields: std.atomic.Value(u64) = .init(0),
@@ -439,6 +498,8 @@ pub const Store = struct {
             .max_pages = opts.max_pages,
             .gov = opts.gov orelse governor_mod.global(),
             .verify_reads = opts.verify_reads,
+            .live_instance_id = .init(opts.live_instance_id),
+            .live_pid = if (opts.live_instance_id != 0) currentPid() else 0,
             .dev_buf = dev_buf,
             .dev_len = dev_len,
         };
@@ -470,6 +531,8 @@ pub const Store = struct {
             .max_pages = opts.max_pages,
             .gov = opts.gov orelse governor_mod.global(),
             .verify_reads = opts.verify_reads,
+            .live_instance_id = .init(opts.live_instance_id),
+            .live_pid = if (opts.live_instance_id != 0) currentPid() else 0,
             .dev_buf = dev_buf,
             .dev_len = dev_len,
         };
@@ -537,11 +600,34 @@ pub const Store = struct {
             .base_limit = if (base != null) base_limit else 0,
             .base_limits = base_limits,
         };
-        const nm = try nameZ(&d.name, "live_r{d}_g{d}.kvp", .{ req_slot, req_gen });
-        d.fd = try self.openNoFollow(nm, .{ .ACCMODE = .RDWR, .CREAT = true, .EXCL = true });
+        const base_inst = self.live_instance_id.load(.monotonic);
+        if (base_inst == 0) {
+            const nm = try nameZ(&d.name, "live_r{d}_g{d}.kvp", .{ req_slot, req_gen });
+            d.name_len = @intCast(nm.len);
+            d.fd = try self.openNoFollow(nm, .{ .ACCMODE = .RDWR, .CREAT = true, .EXCL = true });
+        } else {
+            // Retry with a fresh instance id if a stale file from a reused PID occupies the name,
+            // preserving `O_CREAT | O_EXCL | O_NOFOLLOW` so existing files and symlinks are never touched.
+            var attempt: usize = 0;
+            while (true) : (attempt += 1) {
+                const inst = if (attempt == 0) base_inst else nextLiveInstanceId();
+                const nm = try nameZ(&d.name, "live_r{d}_g{d}_p{d}_i{d}.kvp", .{ req_slot, req_gen, self.live_pid, inst });
+                d.name_len = @intCast(nm.len);
+                const fd = self.openNoFollow(nm, .{ .ACCMODE = .RDWR, .CREAT = true, .EXCL = true }) catch |err| switch (err) {
+                    error.FileExists => {
+                        if (attempt >= 63) return error.FileExists;
+                        continue;
+                    },
+                    else => return err,
+                };
+                d.fd = fd;
+                if (attempt != 0) self.live_instance_id.store(inst, .monotonic);
+                break;
+            }
+        }
         errdefer {
             _ = c.close(d.fd);
-            self.unlinkName(nm);
+            self.unlinkName(d.liveName());
         }
         try d.writeHeader(false);
         return d;
@@ -815,7 +901,42 @@ pub const Store = struct {
     pub fn gc(self: *Store, live: []const LiveRef, keep_entries: ?[]const u64) Error!GcStats {
         return gcDir(self.gpa, self.dir_fd, live, keep_entries, false);
     }
+
+    /// Removes PID-scoped `live_r<slot>_g<gen>_p<pid>_i<inst>.kvp` files whose owning PID is dead.
+    /// Safe to run concurrently with sibling resident models and other live `sushi` processes.
+    pub fn sweepDeadLive(self: *Store) u32 {
+        return sweepDeadLiveDir(self.gpa, self.dir_fd, if (self.live_pid != 0) self.live_pid else currentPid(), isPidAlive);
+    }
 };
+
+/// Removes PID-scoped `live_r<slot>_g<gen>_p<pid>_i<inst>.kvp` files whose owning PID is no longer
+/// alive (`pid != current_pid and !pid_alive_fn(pid)`). Never touches files owned by `current_pid`
+/// (sibling resident models in this process), another live PID, or unscoped legacy files.
+pub fn sweepDeadLiveDir(gpa: std.mem.Allocator, dir_fd: c_int, current_pid: u32, pid_alive_fn: *const fn (u32) bool) u32 {
+    var names: std.ArrayList([]u8) = .empty;
+    defer {
+        for (names.items) |n| gpa.free(n);
+        names.deinit(gpa);
+    }
+    const io = ioNow();
+    const dir: std.Io.Dir = .{ .handle = dir_fd };
+    var it = dir.iterate();
+    while (it.next(io) catch return 0) |ent| {
+        const parsed = parseLiveName(ent.name) orelse continue;
+        const pid = parsed.pid orelse continue;
+        if (pid == current_pid or pid_alive_fn(pid)) continue;
+        queueName(gpa, &names, ent.name) catch break;
+    }
+    var removed: u32 = 0;
+    for (names.items) |n| {
+        var z: NameBuf = undefined;
+        if (n.len >= z.len) continue;
+        @memcpy(z[0..n.len], n);
+        z[n.len] = 0;
+        if (c.unlinkat(dir_fd, z[0..n.len :0].ptr, 0) == 0) removed += 1;
+    }
+    return removed;
+}
 
 /// Removes what no live request or known entry owns in the kvp directory `dir_fd`: `*.tmp` leftovers, live files
 /// whose request is not in `live`, and sealed halves (`.kvp` without `.kvi` or the reverse). With `keep_entries`
@@ -839,7 +960,7 @@ pub fn gcDir(gpa: std.mem.Allocator, dir_fd: c_int, live: []const LiveRef, keep_
         if (std.mem.endsWith(u8, n, ".tmp")) {
             try queueName(gpa, &names, n);
             stats.removed_tmp += 1;
-        } else if (std.mem.startsWith(u8, n, "live_r") and std.mem.endsWith(u8, n, ".kvp")) {
+        } else if (parseLiveName(n) != null) {
             if (sweep_live and !liveOwns(live, n)) {
                 try queueName(gpa, &names, n);
                 stats.removed_live += 1;
@@ -881,12 +1002,8 @@ fn queueName(gpa: std.mem.Allocator, names: *std.ArrayList([]u8), name: []const 
 }
 
 fn liveOwns(live: []const LiveRef, name: []const u8) bool {
-    // live_r<slot>_g<gen>.kvp
-    const body = name["live_r".len .. name.len - ".kvp".len];
-    const g = std.mem.indexOf(u8, body, "_g") orelse return false;
-    const slot = std.fmt.parseInt(u8, body[0..g], 10) catch return false;
-    const gen = std.fmt.parseInt(u32, body[g + 2 ..], 10) catch return false;
-    for (live) |l| if (l.req_slot == slot and l.req_gen == gen) return true;
+    const parsed = parseLiveName(name) orelse return false;
+    for (live) |l| if (l.req_slot == parsed.req_slot and l.req_gen == parsed.req_gen) return true;
     return false;
 }
 
@@ -945,6 +1062,7 @@ pub const Delta = struct {
     req_slot: u8,
     req_gen: u32,
     name: NameBuf = undefined,
+    name_len: u8 = 0,
     /// `(layer, page)` -> file page + 1 (`0` = absent), and the page's CRC32C beside it.
     index: []u32,
     index_crc: []u32,
@@ -988,12 +1106,14 @@ pub const Delta = struct {
         self.base_limit = lo;
     }
 
+    pub fn liveName(self: *const Delta) [:0]const u8 {
+        return self.name[0..self.name_len :0];
+    }
+
     /// Deletes the live file (the request ended without committing) and releases everything.
     pub fn abandon(self: *Delta) void {
-        if (!self.sealed) {
-            var nb: NameBuf = undefined;
-            const nm = nameZ(&nb, "live_r{d}_g{d}.kvp", .{ self.req_slot, self.req_gen }) catch unreachable;
-            self.store.unlinkName(nm);
+        if (!self.sealed and self.name_len > 0) {
+            self.store.unlinkName(self.liveName());
         }
         self.destroy();
     }
@@ -1261,9 +1381,7 @@ pub const Delta = struct {
         if (!fullFsync(self.fd)) return error.IoFailed;
         var nb3: NameBuf = undefined;
         const kvp_name = try nameZ(&nb3, "e{d}.kvp", .{entry_id});
-        var live_nb: NameBuf = undefined;
-        const live_name = try nameZ(&live_nb, "live_r{d}_g{d}.kvp", .{ self.req_slot, self.req_gen });
-        try s.renameName(live_name, kvp_name);
+        try s.renameName(self.liveName(), kvp_name);
         errdefer s.unlinkName(kvp_name);
         try s.renameName(tmp_name, kvi_name);
         tmp_alive = false;
@@ -2060,4 +2178,148 @@ test "store: Delta.lowerBaseLimit materializes inherited suffix before lowering 
     try testing.expectEqualSlices(u8, &pages[2], &out);
     try d2.readAt(d2.locate(0, 3).?, &out);
     try testing.expectEqualSlices(u8, &pages[3], &out);
+}
+
+test "store: namespaced live deltas isolate concurrent stores, survive stale files/symlinks, seal and abandon cleanly" {
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    var rbuf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = try tmpRoot(&tmp, &rbuf);
+    var gov: governor_mod.Governor = .{};
+
+    // Seed a crash-stranded legacy `live_r0_g1.kvp` and a symlink squatting on a PID-reused namespaced name.
+    var seed = try testStore(root, &gov);
+    defer seed.close();
+    const legacy = try seed.createDelta(0, 1, null, 0);
+    legacy.destroy(); // intentionally leaked without abandon
+    try testing.expect(pathExists(root, "live_r0_g1.kvp"));
+
+    var victim_b: [std.fs.max_path_bytes:0]u8 = undefined;
+    const victim = try std.fmt.bufPrintSentinel(&victim_b, "{s}/victim_ns.bin", .{root}, 0);
+    const vfd = c.open(victim.ptr, .{ .ACCMODE = .WRONLY, .CREAT = true }, @as(c.mode_t, 0o600));
+    try testing.expect(vfd >= 0);
+    _ = c.close(vfd);
+
+    const inst1 = nextLiveInstanceId();
+    const inst2 = nextLiveInstanceId();
+    var squat_b: [std.fs.max_path_bytes:0]u8 = undefined;
+    const squat = try std.fmt.bufPrintSentinel(&squat_b, "{s}/kvp/live_r0_g1_p{d}_i{d}.kvp", .{ root, currentPid(), inst1 }, 0);
+    try testing.expectEqual(@as(c_int, 0), c.symlink(victim.ptr, squat.ptr));
+
+    var st1 = try Store.open(testing.allocator, root, .{
+        .page_bytes = page_bytes,
+        .layers = 3,
+        .max_pages = 64,
+        .gov = &gov,
+        .verify_reads = true,
+        .live_instance_id = inst1,
+    });
+    defer st1.close();
+    var st2 = try Store.open(testing.allocator, root, .{
+        .page_bytes = page_bytes,
+        .layers = 3,
+        .max_pages = 64,
+        .gov = &gov,
+        .verify_reads = true,
+        .live_instance_id = inst2,
+    });
+    defer st2.close();
+
+    // Both stores open (slot=0, gen=1) simultaneously despite legacy file and symlink collision.
+    const d1 = try st1.createDelta(0, 1, null, 0);
+    const d2 = try st2.createDelta(0, 1, null, 0);
+    const n1 = try testing.allocator.dupe(u8, d1.liveName());
+    defer testing.allocator.free(n1);
+    const n2 = try testing.allocator.dupe(u8, d2.liveName());
+    defer testing.allocator.free(n2);
+    try testing.expect(isLiveName(n1));
+    try testing.expect(isLiveName(n2));
+    try testing.expect(!std.mem.eql(u8, n1, n2));
+    try testing.expect(pathExists(root, n1));
+    try testing.expect(pathExists(root, n2));
+
+    // Symlink victim was never written to.
+    const vr = c.open(victim.ptr, .{ .ACCMODE = .RDONLY }, @as(c.mode_t, 0));
+    defer _ = c.close(vr);
+    try testing.expectEqual(@as(u64, 0), fileLen(vr).?);
+
+    // Abandon removes d1's namespaced file; seal promotes d2's namespaced file to e7.kvp.
+    d1.abandon();
+    try testing.expect(!pathExists(root, n1));
+    try testing.expect(pathExists(root, n2));
+
+    var page: [page_bytes]u8 = undefined;
+    fillPage(&page, 1, 2);
+    var crc: [1]u32 = undefined;
+    const wr = try d2.appendPages(&.{&page}, &crc, true);
+    d2.commit(1, 2, wr.first_file_idx, crc[0]);
+    _ = try d2.seal(7);
+    d2.destroy();
+    try testing.expect(!pathExists(root, n2));
+    try testing.expect(pathExists(root, "e7.kvp") and pathExists(root, "e7.kvi"));
+
+    // Legacy stranded file is untouched by namespaced abandon/seal, and swept by gcDir(sweep_live=true).
+    try testing.expect(pathExists(root, "live_r0_g1.kvp"));
+    const gc_stats = try gcDir(testing.allocator, st1.dir_fd, &.{}, &.{7}, true);
+    try testing.expectEqual(@as(u32, 2), gc_stats.removed_live); // legacy + squatting symlink
+    try testing.expect(!pathExists(root, "live_r0_g1.kvp"));
+    try testing.expect(pathExists(root, "e7.kvp"));
+}
+
+test "store: parseLiveName and sweepDeadLiveDir sweep only dead-PID scoped files" {
+    try testing.expect(parseLiveName("live_r0_g1.kvp") != null);
+    const scoped = parseLiveName("live_r2_g9_p1234_i56.kvp").?;
+    try testing.expectEqual(@as(u8, 2), scoped.req_slot);
+    try testing.expectEqual(@as(u32, 9), scoped.req_gen);
+    try testing.expectEqual(@as(?u32, 1234), scoped.pid);
+    try testing.expectEqual(@as(?u64, 56), scoped.instance_id);
+    try testing.expect(parseLiveName("live_r0_g1_p0_i1.kvp") == null);
+    try testing.expect(parseLiveName("live_r0_g1_p1_i0.kvp") == null);
+    try testing.expect(parseLiveName("live_r0_g1_p12.kvp") == null);
+    try testing.expect(parseLiveName("live_r0_g1_p12_i3/x.kvp") == null);
+    try testing.expect(parseLiveName("live_r0_g1_p9999999999999999999_i1.kvp") == null);
+    try testing.expect(parseLiveName("live_r0_g1_p-1_i1.kvp") == null);
+    try testing.expect(parseLiveName("live_r0_g1_p+1_i1.kvp") == null);
+    try testing.expect(parseLiveName("live_r0_g1_p1_2_i1.kvp") == null);
+    try testing.expect(parseLiveName("live_r+0_g1.kvp") == null);
+    try testing.expect(parseLiveName("live_r0_g1_0.kvp") == null);
+    try testing.expect(parseLiveName("live_r0_g1_p12_i3x.kvp") == null);
+
+    try testing.expect(!isPidAlive(0));
+    try testing.expect(isPidAlive(1));
+    try testing.expect(isPidAlive(currentPid()));
+    try testing.expect(!isPidAlive(std.math.maxInt(u32)));
+
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    var rbuf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = try tmpRoot(&tmp, &rbuf);
+    var gov: governor_mod.Governor = .{};
+    var st = try testStore(root, &gov);
+    defer st.close();
+
+    inline for (.{
+        "live_r0_g1.kvp",
+        "live_r0_g1_p100_i1.kvp", // current_pid -> keep
+        "live_r0_g1_p200_i2.kvp", // other live pid -> keep
+        "live_r0_g1_p300_i3.kvp", // dead pid -> sweep
+        "live_r1_g4_p301_i9.kvp", // dead pid -> sweep
+    }) |n| {
+        var nb: NameBuf = undefined;
+        const fd = try st.openNoFollow(try nameZ(&nb, "{s}", .{n}), .{ .ACCMODE = .WRONLY, .CREAT = true });
+        _ = c.close(fd);
+    }
+
+    const FakePid = struct {
+        fn alive(pid: u32) bool {
+            return pid == 200;
+        }
+    };
+    const removed = sweepDeadLiveDir(testing.allocator, st.dir_fd, 100, FakePid.alive);
+    try testing.expectEqual(@as(u32, 2), removed);
+    try testing.expect(pathExists(root, "live_r0_g1.kvp"));
+    try testing.expect(pathExists(root, "live_r0_g1_p100_i1.kvp"));
+    try testing.expect(pathExists(root, "live_r0_g1_p200_i2.kvp"));
+    try testing.expect(!pathExists(root, "live_r0_g1_p300_i3.kvp"));
+    try testing.expect(!pathExists(root, "live_r1_g4_p301_i9.kvp"));
 }
