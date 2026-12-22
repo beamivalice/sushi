@@ -364,14 +364,14 @@ fn isFnPtrType(comptime T: type) bool {
     };
 }
 
-fn opaqueMatches(comptime OpaqueT: type, comptime ConcreteT: type) bool {
+fn opaqueMatchesMut(comptime OpaqueT: type, comptime ConcreteT: type) bool {
     if (OpaqueT == anyopaque) return false;
     if (@typeInfo(OpaqueT) != .@"opaque") return false;
     const ti = @typeInfo(ConcreteT);
     if (ti != .@"struct" and ti != .@"union" and ti != .@"enum") return false;
-    // Require a pointer-returning `fromOpaque`/`fromOpaqueConst` proving layout identity
-    // (a boxed wrapper holding `*OpaqueT` has only a by-value handle constructor and must
-    // NOT be `@ptrCast` from `*OpaqueT`!).
+    // Mutable coercion requires a pointer-returning `fromOpaque(*OpaqueT) *ConcreteT` proving
+    // layout identity and mutable ownership (read-only views declaring only `fromOpaqueConst`
+    // and boxed handle wrappers must NOT be cast to `*ConcreteT`).
     if (@hasDecl(ConcreteT, "fromOpaque")) {
         const FnT = @TypeOf(ConcreteT.fromOpaque);
         if (@typeInfo(FnT) == .@"fn") {
@@ -379,6 +379,15 @@ fn opaqueMatches(comptime OpaqueT: type, comptime ConcreteT: type) bool {
             if (f.param_types.len == 1 and f.param_types[0] == *OpaqueT and f.return_type == *ConcreteT) return true;
         }
     }
+    return false;
+}
+
+fn opaqueMatchesConst(comptime OpaqueT: type, comptime ConcreteT: type) bool {
+    if (opaqueMatchesMut(OpaqueT, ConcreteT)) return true;
+    if (OpaqueT == anyopaque) return false;
+    if (@typeInfo(OpaqueT) != .@"opaque") return false;
+    const ti = @typeInfo(ConcreteT);
+    if (ti != .@"struct" and ti != .@"union" and ti != .@"enum") return false;
     if (@hasDecl(ConcreteT, "fromOpaqueConst")) {
         const FnT = @TypeOf(ConcreteT.fromOpaqueConst);
         if (@typeInfo(FnT) == .@"fn") {
@@ -457,8 +466,15 @@ fn coerceField(comptime Dst: type, comptime val: anytype) Dst {
 }
 
 fn paramHasIo(comptime T: type) bool {
-    if (T == std.Io) return true;
-    return @typeInfo(T) == .@"struct" and @hasField(T, "io") and @FieldType(T, "io") == std.Io;
+    return comptime blk: {
+        if (T == std.Io or T == ?std.Io) break :blk true;
+        if (@typeInfo(T) == .@"struct") {
+            for (@typeInfo(T).@"struct".field_types) |ft| {
+                if (ft == std.Io or ft == ?std.Io) break :blk true;
+            }
+        }
+        break :blk false;
+    };
 }
 
 fn hasIoParams(comptime params: []const ?type) bool {
@@ -468,32 +484,44 @@ fn hasIoParams(comptime params: []const ?type) bool {
     return false;
 }
 
-inline fn rebindIoArg(arg: anytype) @TypeOf(arg) {
+inline fn rebindIoArgIf(comptime enabled: bool, arg: anytype) @TypeOf(arg) {
     const T = @TypeOf(arg);
-    if (comptime T == std.Io) return io_util.local(arg);
-    if (comptime @typeInfo(T) == .@"struct" and @hasField(T, "io") and @FieldType(T, "io") == std.Io) {
+    if (comptime T == std.Io) return io_util.localIf(enabled, arg);
+    if (comptime T == ?std.Io) return if (arg) |io| io_util.localIf(enabled, io) else null;
+    if (comptime paramHasIo(T)) {
+        const s = @typeInfo(T).@"struct";
         var copy = arg;
-        copy.io = io_util.local(copy.io);
+        inline for (s.field_names, s.field_types) |fname, ftype| {
+            if (comptime ftype == std.Io) {
+                @field(copy, fname) = io_util.localIf(enabled, @field(copy, fname));
+            } else if (comptime ftype == ?std.Io) {
+                @field(copy, fname) = if (@field(copy, fname)) |io| io_util.localIf(enabled, io) else null;
+            }
+        }
         return copy;
     }
     return arg;
 }
 
+inline fn rebindIoArg(arg: anytype) @TypeOf(arg) {
+    return rebindIoArgIf(comptime io_util.unitsEnabled(), arg);
+}
+
 inline fn coerceArg(comptime SrcT: type, arg: anytype) SrcT {
     const DstT = @TypeOf(arg);
     if (comptime DstT == SrcT) return rebindIoArg(arg);
-    if (comptime isOpaquePtr(DstT, false) and (isSinglePtr(SrcT, false) or isSinglePtr(SrcT, true)) and
-        opaqueMatches(@typeInfo(DstT).pointer.child, @typeInfo(SrcT).pointer.child))
+    if (comptime isOpaquePtr(DstT, false) and isSinglePtr(SrcT, false) and
+        opaqueMatchesMut(@typeInfo(DstT).pointer.child, @typeInfo(SrcT).pointer.child))
     {
         return @ptrCast(@alignCast(arg));
     }
-    if (comptime isOpaquePtr(DstT, true) and isSinglePtr(SrcT, true) and
-        opaqueMatches(@typeInfo(DstT).pointer.child, @typeInfo(SrcT).pointer.child))
+    if (comptime (isOpaquePtr(DstT, false) or isOpaquePtr(DstT, true)) and isSinglePtr(SrcT, true) and
+        opaqueMatchesConst(@typeInfo(DstT).pointer.child, @typeInfo(SrcT).pointer.child))
     {
         return @ptrCast(@alignCast(arg));
     }
     if (comptime isOpaquePtr(DstT, true) and @typeInfo(SrcT) == .@"struct" and
-        opaqueMatches(@typeInfo(DstT).pointer.child, SrcT))
+        opaqueMatchesConst(@typeInfo(DstT).pointer.child, SrcT))
     {
         const ptr: *const SrcT = @ptrCast(@alignCast(arg));
         return rebindIoArg(ptr.*);
@@ -507,16 +535,18 @@ inline fn coerceArg(comptime SrcT: type, arg: anytype) SrcT {
         const SrcElem = @typeInfo(SrcT).pointer.child;
         const dst_elem_const = @typeInfo(DstElem).pointer.attrs.@"const";
         const src_elem_const = @typeInfo(SrcElem).pointer.attrs.@"const";
-        if (comptime (!dst_elem_const or src_elem_const) and
-            opaqueMatches(@typeInfo(DstElem).pointer.child, @typeInfo(SrcElem).pointer.child))
-        {
+        const matched = comptime if (src_elem_const)
+            opaqueMatchesConst(@typeInfo(DstElem).pointer.child, @typeInfo(SrcElem).pointer.child)
+        else
+            opaqueMatchesMut(@typeInfo(DstElem).pointer.child, @typeInfo(SrcElem).pointer.child);
+        if (comptime (!dst_elem_const or src_elem_const) and matched) {
             return @as([*]const SrcElem, @ptrCast(arg.ptr))[0..arg.len];
         }
     }
     if (comptime isPtrToMutSliceOfOpaquePtr(DstT) and isPtrToMutSliceOfSinglePtr(SrcT)) {
         const DstElem = @typeInfo(@typeInfo(DstT).pointer.child).pointer.child;
         const SrcElem = @typeInfo(@typeInfo(SrcT).pointer.child).pointer.child;
-        if (comptime opaqueMatches(@typeInfo(DstElem).pointer.child, @typeInfo(SrcElem).pointer.child)) {
+        if (comptime opaqueMatchesMut(@typeInfo(DstElem).pointer.child, @typeInfo(SrcElem).pointer.child)) {
             return @ptrCast(arg);
         }
     }
@@ -534,12 +564,12 @@ inline fn coerceRet(comptime DstPayload: type, raw: anytype) DstPayload {
         return @as(DstPayload, coerceRet(DstChild, raw));
     }
     if (comptime isOpaquePtr(DstPayload, false) and isSinglePtr(SrcRet, false) and
-        opaqueMatches(@typeInfo(DstPayload).pointer.child, @typeInfo(SrcRet).pointer.child))
+        opaqueMatchesMut(@typeInfo(DstPayload).pointer.child, @typeInfo(SrcRet).pointer.child))
     {
         return @ptrCast(raw);
     }
     if (comptime isOpaquePtr(DstPayload, true) and (isSinglePtr(SrcRet, true) or isSinglePtr(SrcRet, false)) and
-        opaqueMatches(@typeInfo(DstPayload).pointer.child, @typeInfo(SrcRet).pointer.child))
+        opaqueMatchesConst(@typeInfo(DstPayload).pointer.child, @typeInfo(SrcRet).pointer.child))
     {
         return @ptrCast(raw);
     }
@@ -590,7 +620,7 @@ pub fn adaptFn(comptime FnPtr: type, comptime f_in: anytype) FnPtr {
                     } else @call(.auto, f, call_args);
                     const OutOpaqueT = @typeInfo(@TypeOf(out_ptr)).pointer.child;
                     if (comptime Payload == void) {
-                        if (comptime !opaqueMatches(OutOpaqueT, @TypeOf(raw))) {
+                        if (comptime !opaqueMatchesMut(OutOpaqueT, @TypeOf(raw))) {
                             @compileError("traits.adaptFn: out-ptr mismatch " ++ @typeName(@TypeOf(raw)) ++ " -> *" ++ @typeName(OutOpaqueT));
                         }
                         const dst: *@TypeOf(raw) = @ptrCast(@alignCast(out_ptr));
@@ -599,7 +629,7 @@ pub fn adaptFn(comptime FnPtr: type, comptime f_in: anytype) FnPtr {
                     } else if (comptime Payload == bool) {
                         if (comptime @typeInfo(@TypeOf(raw)) == .optional) {
                             const ValT = @typeInfo(@TypeOf(raw)).optional.child;
-                            if (comptime !opaqueMatches(OutOpaqueT, ValT)) {
+                            if (comptime !opaqueMatchesMut(OutOpaqueT, ValT)) {
                                 @compileError("traits.adaptFn: out-ptr mismatch " ++ @typeName(ValT) ++ " -> *" ++ @typeName(OutOpaqueT));
                             }
                             if (raw) |v| {
@@ -609,7 +639,7 @@ pub fn adaptFn(comptime FnPtr: type, comptime f_in: anytype) FnPtr {
                             }
                             return Ret.of(false);
                         } else {
-                            if (comptime !opaqueMatches(OutOpaqueT, @TypeOf(raw))) {
+                            if (comptime !opaqueMatchesMut(OutOpaqueT, @TypeOf(raw))) {
                                 @compileError("traits.adaptFn: out-ptr mismatch " ++ @typeName(@TypeOf(raw)) ++ " -> *" ++ @typeName(OutOpaqueT));
                             }
                             const dst: *@TypeOf(raw) = @ptrCast(@alignCast(out_ptr));
@@ -748,4 +778,41 @@ test "traits: make validates defaults, exact pass-through, widens non-optional r
     try testing.expectEqual(@as(?u64, 7), try d.g.?(&cfg));
     try testing.expectEqualStrings("low budget", d.refs.ssd_budget_below_vision.?);
     try testing.expectEqual(@as(?[]const u8, null), d.refs.trellis_rate_groups_unsupported);
+}
+
+test "traits: paramHasIo detects optional std.Io and structs carrying std.Io fields, and opaqueMatches enforces constness" {
+    const WithOptIo = struct { io: ?std.Io = null, x: u32 = 0 };
+    const WithNamedIo = struct { clock_io: std.Io, x: u32 = 0 };
+    try std.testing.expect(paramHasIo(std.Io));
+    try std.testing.expect(paramHasIo(?std.Io));
+    try std.testing.expect(paramHasIo(WithOptIo));
+    try std.testing.expect(paramHasIo(WithNamedIo));
+    try std.testing.expect(!paramHasIo(u32));
+
+    const io = std.testing.io;
+    var foreign_vt: std.Io.VTable = io.vtable.*;
+    const foreign_io: std.Io = .{ .userdata = io.userdata, .vtable = &foreign_vt };
+    const opt_rebound = rebindIoArgIf(true, @as(?std.Io, foreign_io));
+    try std.testing.expectEqual(io.vtable, opt_rebound.?.vtable);
+    const named_rebound = rebindIoArgIf(true, WithNamedIo{ .clock_io = foreign_io, .x = 5 });
+    try std.testing.expectEqual(io.vtable, named_rebound.clock_io.vtable);
+    try std.testing.expectEqual(@as(u32, 5), named_rebound.x);
+
+    const ViewOpaque = opaque {};
+    const ReadOnlyView = struct {
+        v: u32 = 0,
+        pub fn fromOpaqueConst(p: *const ViewOpaque) *const @This() {
+            return @ptrCast(@alignCast(p));
+        }
+    };
+    const BoxedHandle = struct {
+        ptr: *ViewOpaque,
+        pub fn fromOpaqueHandle(p: *ViewOpaque) @This() {
+            return .{ .ptr = p };
+        }
+    };
+    try std.testing.expect(comptime opaqueMatchesConst(ViewOpaque, ReadOnlyView));
+    try std.testing.expect(comptime !opaqueMatchesMut(ViewOpaque, ReadOnlyView));
+    try std.testing.expect(comptime !opaqueMatchesConst(ViewOpaque, BoxedHandle));
+    try std.testing.expect(comptime !opaqueMatchesMut(ViewOpaque, BoxedHandle));
 }
