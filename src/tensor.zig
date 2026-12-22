@@ -457,7 +457,7 @@ pub fn streamIsGpu(s: mlx_stream) bool {
     return engine.isStream(s);
 }
 pub fn mlx_synchronize(s: mlx_stream) c_int {
-    if (comptime unit_split.call_cooler_extern) return cooler_call.call("tensor_synchronize", .{s});
+    if (comptime unit_split.call_cooler_extern) return cooler_call.callTyped("tensor_synchronize", @TypeOf(mlx_synchronize), .{s});
     if (engine.isStream(s)) return engine.mlx_synchronize(s);
     return 0;
 }
@@ -469,19 +469,19 @@ pub const _mlx_array_is_available = array_is_available;
 // Array creation
 pub const mlx_array_new = emptyHandle(mlx_array);
 pub fn mlx_array_new_int(val: c_int) mlx_array {
-    if (comptime unit_split.call_cooler_extern) return cooler_call.call("tensor_array_new_int", .{val});
+    if (comptime unit_split.call_cooler_extern) return cooler_call.callTyped("tensor_array_new_int", @TypeOf(mlx_array_new_int), .{val});
     return engine.mlx_array_new_int(val);
 }
 pub fn mlx_array_new_float(val: f32) mlx_array {
-    if (comptime unit_split.call_cooler_extern) return cooler_call.call("tensor_array_new_float", .{val});
+    if (comptime unit_split.call_cooler_extern) return cooler_call.callTyped("tensor_array_new_float", @TypeOf(mlx_array_new_float), .{val});
     return engine.mlx_array_new_float(val);
 }
 pub fn mlx_array_new_bool(val: bool) mlx_array {
-    if (comptime unit_split.call_cooler_extern) return cooler_call.call("tensor_array_new_bool", .{val});
+    if (comptime unit_split.call_cooler_extern) return cooler_call.callTyped("tensor_array_new_bool", @TypeOf(mlx_array_new_bool), .{val});
     return engine.mlx_array_new_bool(val);
 }
 pub fn mlx_array_new_data(data: ?*const anyopaque, shape: [*]const c_int, dim: c_int, dtype: mlx_dtype) mlx_array {
-    if (comptime unit_split.call_cooler_extern) return cooler_call.call("tensor_array_new_data", .{ data, shape, dim, dtype });
+    if (comptime unit_split.call_cooler_extern) return cooler_call.callTyped("tensor_array_new_data", @TypeOf(mlx_array_new_data), .{ data, shape, dim, dtype });
     return engine.mlx_array_new_data(data, shape, dim, dtype);
 }
 /// An engine maker may fail when its pool refuses a buffer and hands back an empty handle.
@@ -511,7 +511,7 @@ pub fn array_free(arr: mlx_array) c_int {
 }
 pub const mlx_array_free = array_free;
 pub fn mlx_array_set(arr: *mlx_array, src: mlx_array) c_int {
-    if (comptime unit_split.call_cooler_extern) return cooler_call.call("tensor_array_set", .{ arr, src });
+    if (comptime unit_split.call_cooler_extern) return cooler_call.callTyped("tensor_array_set", @TypeOf(mlx_array_set), .{ arr, src });
     if (engine.isOurs(src) or engine.isOurs(arr.*)) return engine.mlx_array_set(arr, src);
     return if (src.ctx == null) 0 else engine.refuse("mlx_array_set", "mlx disabled in this build");
 }
@@ -543,7 +543,7 @@ pub inline fn mlx_array_dtype(arr: mlx_array) mlx_dtype {
 pub const array_strides = routed("array_strides", fn (arr: mlx_array) callconv(.c) [*]const usize);
 pub const mlx_array_strides = array_strides;
 pub fn mlx_array_eval(arr: mlx_array) c_int {
-    if (comptime unit_split.call_cooler_extern) return cooler_call.call("tensor_array_eval", .{arr});
+    if (comptime unit_split.call_cooler_extern) return cooler_call.callTyped("tensor_array_eval", @TypeOf(mlx_array_eval), .{arr});
     if (faultAtEntry()) return 1;
     if (arr.ctx == null) {
         latchError("[mlx] eval: an empty handle, the result of an op that failed");
@@ -557,12 +557,12 @@ pub const mlx_array_itemsize = array_itemsize;
 
 // Scalar access
 pub fn mlx_array_item_float32(res: *f32, arr: mlx_array) c_int {
-    if (comptime unit_split.call_cooler_extern) return cooler_call.call("tensor_array_item_float32", .{ res, arr });
+    if (comptime unit_split.call_cooler_extern) return cooler_call.callTyped("tensor_array_item_float32", @TypeOf(mlx_array_item_float32), .{ res, arr });
     if (engine.isOurs(arr)) return engine.item(f32, res, arr);
     return engine.refuse("mlx_array_item_float32", "mlx disabled in this build");
 }
 pub fn mlx_array_item_int32(res: *i32, arr: mlx_array) c_int {
-    if (comptime unit_split.call_cooler_extern) return cooler_call.call("tensor_array_item_int32", .{ res, arr });
+    if (comptime unit_split.call_cooler_extern) return cooler_call.callTyped("tensor_array_item_int32", @TypeOf(mlx_array_item_int32), .{ res, arr });
     if (engine.isOurs(arr)) return engine.item(i32, res, arr);
     return engine.refuse("mlx_array_item_int32", "mlx disabled in this build");
 }
@@ -594,11 +594,11 @@ pub fn hostResult(comptime T: type, arr: mlx_array, below: ?u32) ![]const T {
 
 // Vector array
 pub fn mlx_vector_array_new() mlx_vector_array {
-    if (comptime unit_split.call_cooler_extern) return cooler_call.call("tensor_vector_array_new", .{});
+    if (comptime unit_split.call_cooler_extern) return cooler_call.callTyped("tensor_vector_array_new", @TypeOf(mlx_vector_array_new), .{});
     return engine.mlx_vector_array_new();
 }
 pub fn mlx_vector_array_new_data(data: [*]const mlx_array, size: usize) mlx_vector_array {
-    if (comptime unit_split.call_cooler_extern) return cooler_call.call("tensor_vector_array_new_data", .{ data, size });
+    if (comptime unit_split.call_cooler_extern) return cooler_call.callTyped("tensor_vector_array_new_data", @TypeOf(mlx_vector_array_new_data), .{ data, size });
     return engine.mlx_vector_array_new_data(data, size);
 }
 pub const vector_array_free = routed("vector_array_free", fn (vec: mlx_vector_array) callconv(.c) c_int);
@@ -608,11 +608,11 @@ pub const mlx_vector_array_size = vector_array_size;
 pub const vector_array_get = routed("vector_array_get", fn (res: *mlx_array, vec: mlx_vector_array, idx: usize) callconv(.c) c_int);
 pub const mlx_vector_array_get = vector_array_get;
 pub fn mlx_vector_array_new_value(val: mlx_array) mlx_vector_array {
-    if (comptime unit_split.call_cooler_extern) return cooler_call.call("tensor_vector_array_new_value", .{val});
+    if (comptime unit_split.call_cooler_extern) return cooler_call.callTyped("tensor_vector_array_new_value", @TypeOf(mlx_vector_array_new_value), .{val});
     return engine.mlx_vector_array_new_value(val);
 }
 pub fn mlx_vector_array_append_value(vec: mlx_vector_array, val: mlx_array) c_int {
-    if (comptime unit_split.call_cooler_extern) return cooler_call.call("tensor_vector_array_append_value", .{ vec, val });
+    if (comptime unit_split.call_cooler_extern) return cooler_call.callTyped("tensor_vector_array_append_value", @TypeOf(mlx_vector_array_append_value), .{ vec, val });
     if (engine.isVec(vec)) return engine.mlx_vector_array_append_value(vec, val);
     return engine.refuse("mlx_vector_array_append_value", "mlx disabled in this build");
 }
@@ -821,11 +821,11 @@ pub const mlx_fast_scaled_dot_product_attention = fast_scaled_dot_product_attent
 // ── Vector of strings (for custom metal kernels) ──
 pub const mlx_vector_string = types.StringVec;
 pub fn mlx_vector_string_new_data(data: [*]const [*:0]const u8, size: usize) mlx_vector_string {
-    if (comptime unit_split.call_cooler_extern) return cooler_call.call("tensor_vector_string_new_data", .{ data, size });
+    if (comptime unit_split.call_cooler_extern) return cooler_call.callTyped("tensor_vector_string_new_data", @TypeOf(mlx_vector_string_new_data), .{ data, size });
     return engine.stringsNew(data, size);
 }
 pub fn mlx_vector_string_free(vec: mlx_vector_string) c_int {
-    if (comptime unit_split.call_cooler_extern) return cooler_call.call("tensor_vector_string_free", .{vec});
+    if (comptime unit_split.call_cooler_extern) return cooler_call.callTyped("tensor_vector_string_free", @TypeOf(mlx_vector_string_free), .{vec});
     if (engine.isStrings(vec)) engine.stringsFree(vec);
     return 0;
 }
@@ -833,22 +833,22 @@ pub fn mlx_vector_string_free(vec: mlx_vector_string) c_int {
 // ── Custom Metal kernels ──
 pub const mlx_fast_metal_kernel_config = types.MetalKernelConfig;
 pub fn mlx_fast_metal_kernel_config_new() mlx_fast_metal_kernel_config {
-    if (comptime unit_split.call_cooler_extern) return cooler_call.call("tensor_fast_metal_kernel_config_new", .{});
+    if (comptime unit_split.call_cooler_extern) return cooler_call.callTyped("tensor_fast_metal_kernel_config_new", @TypeOf(mlx_fast_metal_kernel_config_new), .{});
     return engine.configNew();
 }
 
 pub fn mlx_fast_metal_kernel_config_free(cls: mlx_fast_metal_kernel_config) c_int {
-    if (comptime unit_split.call_cooler_extern) return cooler_call.call("tensor_fast_metal_kernel_config_free", .{cls});
+    if (comptime unit_split.call_cooler_extern) return cooler_call.callTyped("tensor_fast_metal_kernel_config_free", @TypeOf(mlx_fast_metal_kernel_config_free), .{cls});
     if (engine.isConfig(cls)) engine.configFree(cls);
     return 0;
 }
 pub fn mlx_fast_metal_kernel_config_add_output_arg(cls: mlx_fast_metal_kernel_config, shape: [*]const c_int, size: usize, dtype: mlx_dtype) c_int {
-    if (comptime unit_split.call_cooler_extern) return cooler_call.call("tensor_fast_metal_kernel_config_add_output_arg", .{ cls, shape, size, dtype });
+    if (comptime unit_split.call_cooler_extern) return cooler_call.callTyped("tensor_fast_metal_kernel_config_add_output_arg", @TypeOf(mlx_fast_metal_kernel_config_add_output_arg), .{ cls, shape, size, dtype });
     if (engine.isConfig(cls)) return engine.configOutput(cls, shape, size, dtype);
     return engine.refuse("mlx_fast_metal_kernel_config_add_output_arg", "mlx disabled in this build");
 }
 pub fn mlx_fast_metal_kernel_config_set_grid(cls: mlx_fast_metal_kernel_config, g1: c_int, g2: c_int, g3: c_int) c_int {
-    if (comptime unit_split.call_cooler_extern) return cooler_call.call("tensor_fast_metal_kernel_config_set_grid", .{ cls, g1, g2, g3 });
+    if (comptime unit_split.call_cooler_extern) return cooler_call.callTyped("tensor_fast_metal_kernel_config_set_grid", @TypeOf(mlx_fast_metal_kernel_config_set_grid), .{ cls, g1, g2, g3 });
     if (engine.isConfig(cls)) {
         engine.configOf(cls).grid = .{ g1, g2, g3 };
         return 0;
@@ -856,7 +856,7 @@ pub fn mlx_fast_metal_kernel_config_set_grid(cls: mlx_fast_metal_kernel_config, 
     return engine.refuse("mlx_fast_metal_kernel_config_set_grid", "mlx disabled in this build");
 }
 pub fn mlx_fast_metal_kernel_config_set_thread_group(cls: mlx_fast_metal_kernel_config, t1: c_int, t2: c_int, t3: c_int) c_int {
-    if (comptime unit_split.call_cooler_extern) return cooler_call.call("tensor_fast_metal_kernel_config_set_thread_group", .{ cls, t1, t2, t3 });
+    if (comptime unit_split.call_cooler_extern) return cooler_call.callTyped("tensor_fast_metal_kernel_config_set_thread_group", @TypeOf(mlx_fast_metal_kernel_config_set_thread_group), .{ cls, t1, t2, t3 });
     if (engine.isConfig(cls)) {
         engine.configOf(cls).group = .{ t1, t2, t3 };
         return 0;
@@ -864,19 +864,19 @@ pub fn mlx_fast_metal_kernel_config_set_thread_group(cls: mlx_fast_metal_kernel_
     return engine.refuse("mlx_fast_metal_kernel_config_set_thread_group", "mlx disabled in this build");
 }
 pub fn mlx_fast_metal_kernel_config_add_template_arg_dtype(cls: mlx_fast_metal_kernel_config, name: [*:0]const u8, dtype: mlx_dtype) c_int {
-    if (comptime unit_split.call_cooler_extern) return cooler_call.call("tensor_fast_metal_kernel_config_add_template_arg_dtype", .{ cls, name, dtype });
+    if (comptime unit_split.call_cooler_extern) return cooler_call.callTyped("tensor_fast_metal_kernel_config_add_template_arg_dtype", @TypeOf(mlx_fast_metal_kernel_config_add_template_arg_dtype), .{ cls, name, dtype });
     if (engine.isConfig(cls)) return engine.configTemplate(cls, name, .{ .dtype = dtype });
     return engine.refuse("mlx_fast_metal_kernel_config_add_template_arg_dtype", "mlx disabled in this build");
 }
 pub const any_axes = routed("any_axes", fn (res: *mlx_array, a: mlx_array, axes: [*]const c_int, axes_num: usize, keepdims: bool, s: mlx_stream) callconv(.c) c_int);
 pub const mlx_any_axes = any_axes;
 pub fn mlx_fast_metal_kernel_config_add_template_arg_int(cls: mlx_fast_metal_kernel_config, name: [*:0]const u8, value: c_int) c_int {
-    if (comptime unit_split.call_cooler_extern) return cooler_call.call("tensor_fast_metal_kernel_config_add_template_arg_int", .{ cls, name, value });
+    if (comptime unit_split.call_cooler_extern) return cooler_call.callTyped("tensor_fast_metal_kernel_config_add_template_arg_int", @TypeOf(mlx_fast_metal_kernel_config_add_template_arg_int), .{ cls, name, value });
     if (engine.isConfig(cls)) return engine.configTemplate(cls, name, .{ .int = value });
     return engine.refuse("mlx_fast_metal_kernel_config_add_template_arg_int", "mlx disabled in this build");
 }
 pub fn mlx_fast_metal_kernel_config_add_template_arg_bool(cls: mlx_fast_metal_kernel_config, name: [*:0]const u8, value: bool) c_int {
-    if (comptime unit_split.call_cooler_extern) return cooler_call.call("tensor_fast_metal_kernel_config_add_template_arg_bool", .{ cls, name, value });
+    if (comptime unit_split.call_cooler_extern) return cooler_call.callTyped("tensor_fast_metal_kernel_config_add_template_arg_bool", @TypeOf(mlx_fast_metal_kernel_config_add_template_arg_bool), .{ cls, name, value });
     if (engine.isConfig(cls)) return engine.configTemplate(cls, name, .{ .boolean = value });
     return engine.refuse("mlx_fast_metal_kernel_config_add_template_arg_bool", "mlx disabled in this build");
 }
@@ -887,7 +887,7 @@ var raw_source_env: ?bool = null;
 /// Every custom kernel enters the engine with its source and header minified once, the header without unused helpers.
 /// `SUSHI_KERNEL_RAW_SOURCE=1` passes them as written, so a Metal compile error names the source lines.
 pub fn mlx_fast_metal_kernel_new(name: [*:0]const u8, input_names: mlx_vector_string, output_names: mlx_vector_string, source: [*:0]const u8, header: [*:0]const u8, ensure_row_contiguous: bool, atomic_outputs: bool) mlx_fast_metal_kernel {
-    if (comptime unit_split.call_cooler_extern) return cooler_call.call("tensor_fast_metal_kernel_new", .{ name, input_names, output_names, source, header, ensure_row_contiguous, atomic_outputs });
+    if (comptime unit_split.call_cooler_extern) return cooler_call.callTyped("tensor_fast_metal_kernel_new", @TypeOf(mlx_fast_metal_kernel_new), .{ name, input_names, output_names, source, header, ensure_row_contiguous, atomic_outputs });
     if (io_util.diagEnvOnCached(&raw_source_env, "SUSHI_KERNEL_RAW_SOURCE")) return kernelNewSource(name, input_names, output_names, source, header, ensure_row_contiguous, atomic_outputs);
     const alloc = std.heap.page_allocator;
     const text = minifiedText(alloc, source, header) catch return kernelNewSource(name, input_names, output_names, source, header, ensure_row_contiguous, atomic_outputs);
@@ -907,19 +907,19 @@ fn minifiedText(alloc: std.mem.Allocator, source: [*:0]const u8, header: [*:0]co
 
 /// The kernel exactly as given, its strings copied, owned by the Cooler engine.
 pub fn kernelNewSource(name: [*:0]const u8, input_names: mlx_vector_string, output_names: mlx_vector_string, source: [*:0]const u8, header: [*:0]const u8, ensure_row_contiguous: bool, atomic_outputs: bool) mlx_fast_metal_kernel {
-    if (comptime unit_split.call_cooler_extern) return cooler_call.call("tensor_kernelNewSource", .{ name, input_names, output_names, source, header, ensure_row_contiguous, atomic_outputs });
+    if (comptime unit_split.call_cooler_extern) return cooler_call.callTyped("tensor_kernelNewSource", @TypeOf(kernelNewSource), .{ name, input_names, output_names, source, header, ensure_row_contiguous, atomic_outputs });
     return engine.kernelNative(name, input_names, output_names, source, header, ensure_row_contiguous, atomic_outputs);
 }
 
 pub fn mlx_fast_metal_kernel_free(cls: mlx_fast_metal_kernel) c_int {
-    if (comptime unit_split.call_cooler_extern) return cooler_call.call("tensor_fast_metal_kernel_free", .{cls});
+    if (comptime unit_split.call_cooler_extern) return cooler_call.callTyped("tensor_fast_metal_kernel_free", @TypeOf(mlx_fast_metal_kernel_free), .{cls});
     if (cls.ctx == null) return 0;
     engine.kernelFree(cls);
     return 0;
 }
 /// A kernel's one output written over `into` on the engine's stream (`engine.kernelApplyInto`).
 pub fn kernelApplyInto(outputs: *mlx_vector_array, cls: mlx_fast_metal_kernel, inputs: mlx_vector_array, config: mlx_fast_metal_kernel_config, s: mlx_stream, into: mlx_array) ?c_int {
-    if (comptime unit_split.call_cooler_extern) return cooler_call.call("tensor_kernelApplyInto", .{ outputs, cls, inputs, config, s, into });
+    if (comptime unit_split.call_cooler_extern) return cooler_call.callTyped("tensor_kernelApplyInto", @TypeOf(kernelApplyInto), .{ outputs, cls, inputs, config, s, into });
     return switch (engine.side(.{ inputs, config, s })) {
         .engine => if (faultAtEntry()) 1 else engine.kernelApplyInto(outputs, cls, inputs, config, into),
         else => null,
@@ -928,7 +928,7 @@ pub fn kernelApplyInto(outputs: *mlx_vector_array, cls: mlx_fast_metal_kernel, i
 
 /// A custom kernel applied into `dsts` on the engine's stream (`engine.kernelApplyInPlace`).
 pub fn kernelApplyInPlace(cls: mlx_fast_metal_kernel, inputs: mlx_vector_array, config: mlx_fast_metal_kernel_config, s: mlx_stream, dsts: []const mlx_array) ?c_int {
-    if (comptime unit_split.call_cooler_extern) return cooler_call.call("tensor_kernelApplyInPlace", .{ cls, inputs, config, s, dsts });
+    if (comptime unit_split.call_cooler_extern) return cooler_call.callTyped("tensor_kernelApplyInPlace", @TypeOf(kernelApplyInPlace), .{ cls, inputs, config, s, dsts });
     return switch (engine.side(.{ inputs, config, s })) {
         .engine => if (faultAtEntry()) 1 else engine.kernelApplyInPlace(cls, inputs, config, dsts),
         else => null,
@@ -937,7 +937,7 @@ pub fn kernelApplyInPlace(cls: mlx_fast_metal_kernel, inputs: mlx_vector_array, 
 
 /// A kernel whose last output is the engine's counter page on the engine's stream (`engine.kernelApplyCounted`).
 pub fn kernelApplyCounted(outputs: *mlx_vector_array, cls: mlx_fast_metal_kernel, inputs: mlx_vector_array, config: mlx_fast_metal_kernel_config, s: mlx_stream) ?c_int {
-    if (comptime unit_split.call_cooler_extern) return cooler_call.call("tensor_kernelApplyCounted", .{ outputs, cls, inputs, config, s });
+    if (comptime unit_split.call_cooler_extern) return cooler_call.callTyped("tensor_kernelApplyCounted", @TypeOf(kernelApplyCounted), .{ outputs, cls, inputs, config, s });
     return switch (engine.side(.{ inputs, config, s })) {
         .engine => if (faultAtEntry()) 1 else engine.kernelApplyCounted(outputs, cls, inputs, config),
         else => null,
@@ -945,7 +945,7 @@ pub fn kernelApplyCounted(outputs: *mlx_vector_array, cls: mlx_fast_metal_kernel
 }
 
 pub fn mlx_fast_metal_kernel_apply(outputs: *mlx_vector_array, cls: mlx_fast_metal_kernel, inputs: mlx_vector_array, config: mlx_fast_metal_kernel_config, s: mlx_stream) c_int {
-    if (comptime unit_split.call_cooler_extern) return cooler_call.call("tensor_fast_metal_kernel_apply", .{ outputs, cls, inputs, config, s });
+    if (comptime unit_split.call_cooler_extern) return cooler_call.callTyped("tensor_fast_metal_kernel_apply", @TypeOf(mlx_fast_metal_kernel_apply), .{ outputs, cls, inputs, config, s });
     return switch (engine.side(.{ inputs, config, s })) {
         .engine => if (faultAtEntry()) 1 else engine.mlx_fast_metal_kernel_apply(outputs, cls, inputs, config, s),
         .leak => engine.refuse("mlx_fast_metal_kernel_apply", "an MLX stream inside a forward of the engine"),
@@ -957,7 +957,7 @@ pub fn mlx_fast_metal_kernel_apply(outputs: *mlx_vector_array, cls: mlx_fast_met
 pub const random_categorical = routed("random_categorical", fn (res: *mlx_array, logits: mlx_array, axis: c_int, key: mlx_array, s: mlx_stream) callconv(.c) c_int);
 pub const mlx_random_categorical = random_categorical;
 pub fn mlx_random_key(res: *mlx_array, seed: u64) c_int {
-    if (comptime unit_split.call_cooler_extern) return cooler_call.call("tensor_random_key", .{ res, seed });
+    if (comptime unit_split.call_cooler_extern) return cooler_call.callTyped("tensor_random_key", @TypeOf(mlx_random_key), .{ res, seed });
     return engine.mlx_random_key(res, seed);
 }
 pub const random_uniform = routed("random_uniform", fn (res: *mlx_array, low: mlx_array, high: mlx_array, shape: [*]const c_int, shape_num: usize, dtype: mlx_dtype, key: mlx_array, s: mlx_stream) callconv(.c) c_int);
@@ -979,20 +979,20 @@ pub const mlx_contiguous = contiguous;
 pub const max = routed("max", fn (res: *mlx_array, a: mlx_array, keepdims: bool, s: mlx_stream) callconv(.c) c_int);
 pub const mlx_max = max;
 pub fn mlx_array_item_bool(res: *bool, arr: mlx_array) c_int {
-    if (comptime unit_split.call_cooler_extern) return cooler_call.call("tensor_array_item_bool", .{ res, arr });
+    if (comptime unit_split.call_cooler_extern) return cooler_call.callTyped("tensor_array_item_bool", @TypeOf(mlx_array_item_bool), .{ res, arr });
     if (engine.isOurs(arr)) return engine.item(bool, res, arr);
     return engine.refuse("mlx_array_item_bool", "mlx disabled in this build");
 }
 
 // ── Batch eval ──
 pub fn mlx_eval(outputs: mlx_vector_array) c_int {
-    if (comptime unit_split.call_cooler_extern) return cooler_call.call("tensor_eval", .{outputs});
+    if (comptime unit_split.call_cooler_extern) return cooler_call.callTyped("tensor_eval", @TypeOf(mlx_eval), .{outputs});
     if (faultAtEntry()) return 1;
     if (engine.isVec(outputs)) return engine.mlx_eval(outputs);
     return engine.refuse("mlx_eval", "mlx disabled in this build");
 }
 pub fn mlx_async_eval(outputs: mlx_vector_array) c_int {
-    if (comptime unit_split.call_cooler_extern) return cooler_call.call("tensor_async_eval", .{outputs});
+    if (comptime unit_split.call_cooler_extern) return cooler_call.callTyped("tensor_async_eval", @TypeOf(mlx_async_eval), .{outputs});
     if (faultAtEntry()) return 1;
     if (engine.isVec(outputs)) return engine.mlx_async_eval(outputs);
     return engine.refuse("mlx_async_eval", "mlx disabled in this build");
@@ -1026,7 +1026,7 @@ var no_gpu_backend_cache: ?bool = null;
 
 /// True when Metal GPU is unavailable (or `SUSHI_TEST_NO_GPU=1` in tests).
 pub fn noGpuBackend() bool {
-    if (comptime unit_split.call_cooler_extern) return cooler_call.call("tensor_noGpuBackend", .{});
+    if (comptime unit_split.call_cooler_extern) return cooler_call.callTyped("tensor_noGpuBackend", @TypeOf(noGpuBackend), .{});
     if (no_gpu_backend_cache == null) {
         const avail = if (metal.device()) |_| true else |_| false;
         no_gpu_backend_cache = !avail or (builtin.is_test and testNoGpuEnv());
@@ -1052,7 +1052,7 @@ pub fn gpuStream() mlx_stream {
 
 /// One synced pass on Cooler's GPU queue when it keeps weights resident.
 pub fn gpuTouch() void {
-    if (comptime unit_split.call_cooler_extern) return cooler_call.call("tensor_gpuTouch", .{});
+    if (comptime unit_split.call_cooler_extern) return cooler_call.callTyped("tensor_gpuTouch", @TypeOf(gpuTouch), .{});
     engine.touch();
 }
 
@@ -1106,7 +1106,7 @@ var dtype_trace_seen: [12]?[]const u8 = @splat(null);
 /// would be a real (if small) tax, and identical repeated lines would bury the
 /// one line that matters.
 pub fn dtypeTraceArm(path: []const u8) bool {
-    if (comptime unit_split.call_cooler_extern) return cooler_call.call("tensor_dtypeTraceArm", .{path});
+    if (comptime unit_split.call_cooler_extern) return cooler_call.callTyped("tensor_dtypeTraceArm", @TypeOf(dtypeTraceArm), .{path});
     for (&dtype_trace_seen) |*slot| {
         if (slot.*) |seen| {
             if (std.mem.eql(u8, seen, path)) return false;
@@ -1615,7 +1615,7 @@ fn deviceFacts() ?*const DeviceFacts {
 }
 
 pub fn maxRecommendedWorkingSet() usize {
-    if (comptime unit_split.call_cooler_extern) return cooler_call.call("tensor_maxRecommendedWorkingSet", .{});
+    if (comptime unit_split.call_cooler_extern) return cooler_call.callTyped("tensor_maxRecommendedWorkingSet", @TypeOf(maxRecommendedWorkingSet), .{});
     return (deviceFacts() orelse return 0).working_set;
 }
 
@@ -1670,7 +1670,7 @@ var memory_raises = std.atomic.Value(u64).init(0);
 /// Refusals for memory so far, MLX's raises and the engine's pool both: a step that saw this move failed for room,
 /// whatever error it returned and whoever settled the latch since.
 pub fn memoryRefusals() u64 {
-    if (comptime unit_split.call_cooler_extern) return cooler_call.call("tensor_memoryRefusals", .{});
+    if (comptime unit_split.call_cooler_extern) return cooler_call.callTyped("tensor_memoryRefusals", @TypeOf(memoryRefusals), .{});
     return memory_raises.load(.monotonic) + engine.poolRefusals();
 }
 
@@ -1706,7 +1706,7 @@ fn errorLogLevel(span: []const u8) log_mod.Level {
 
 /// True when an MLX call has failed since the last `takeError`.
 pub fn errorPending() bool {
-    if (comptime unit_split.call_cooler_extern) return cooler_call.call("tensor_errorPending", .{});
+    if (comptime unit_split.call_cooler_extern) return cooler_call.callTyped("tensor_errorPending", @TypeOf(errorPending), .{});
     return mlx_error_latched.load(.acquire);
 }
 
@@ -1714,7 +1714,7 @@ pub fn errorPending() bool {
 /// null. A slot finish must not answer 200 over a failed forward, yet must leave the latch
 /// for the decode-tick wrapper that fails the rest of a batched group.
 pub fn peekErrorName() ?[]const u8 {
-    if (comptime unit_split.call_cooler_extern) return cooler_call.call("tensor_peekErrorName", .{});
+    if (comptime unit_split.call_cooler_extern) return cooler_call.callTyped("tensor_peekErrorName", @TypeOf(peekErrorName), .{});
     if (!mlx_error_latched.load(.acquire)) return null;
     lockErrBuf();
     defer unlockErrBuf();
@@ -1725,7 +1725,7 @@ pub fn peekErrorName() ?[]const u8 {
 
 /// Consume the latched message into `buf` (copied), clearing the latch.
 pub fn takeError(buf: []u8) ?[]const u8 {
-    if (comptime unit_split.call_cooler_extern) return cooler_call.call("tensor_takeError", .{buf});
+    if (comptime unit_split.call_cooler_extern) return cooler_call.callTyped("tensor_takeError", @TypeOf(takeError), .{buf});
     if (!mlx_error_latched.load(.acquire)) return null;
     lockErrBuf();
     defer unlockErrBuf();
@@ -1738,13 +1738,13 @@ pub fn takeError(buf: []u8) ?[]const u8 {
 
 /// Whether an error is latched, left for its reader.
 pub fn errorLatched() bool {
-    if (comptime unit_split.call_cooler_extern) return cooler_call.call("tensor_errorLatched", .{});
+    if (comptime unit_split.call_cooler_extern) return cooler_call.callTyped("tensor_errorLatched", @TypeOf(errorLatched), .{});
     return mlx_error_latched.load(.acquire);
 }
 
 /// The latched message copied into `buf` without clearing it, for a log line that names the cause of a failure.
 pub fn peekErrorMessage(buf: []u8) ?[]const u8 {
-    if (comptime unit_split.call_cooler_extern) return cooler_call.call("tensor_peekErrorMessage", .{buf});
+    if (comptime unit_split.call_cooler_extern) return cooler_call.callTyped("tensor_peekErrorMessage", @TypeOf(peekErrorMessage), .{buf});
     if (!mlx_error_latched.load(.acquire)) return null;
     lockErrBuf();
     defer unlockErrBuf();
@@ -1765,7 +1765,7 @@ pub fn threadgroupLimit(msg: []const u8) ?u32 {
 
 /// Consume the latch and return its limit when it is a threadgroup-size refusal; any other error stays latched.
 pub fn takeThreadgroupLimit() ?u32 {
-    if (comptime unit_split.call_cooler_extern) return cooler_call.call("tensor_takeThreadgroupLimit", .{});
+    if (comptime unit_split.call_cooler_extern) return cooler_call.callTyped("tensor_takeThreadgroupLimit", @TypeOf(takeThreadgroupLimit), .{});
     if (!mlx_error_latched.load(.acquire)) return null;
     lockErrBuf();
     defer unlockErrBuf();
@@ -1777,7 +1777,7 @@ pub fn takeThreadgroupLimit() ?u32 {
 
 /// Consume the latch only when its message contains `needle`; any other error stays latched.
 pub fn takeErrorIf(needle: []const u8) bool {
-    if (comptime unit_split.call_cooler_extern) return cooler_call.call("tensor_takeErrorIf", .{needle});
+    if (comptime unit_split.call_cooler_extern) return cooler_call.callTyped("tensor_takeErrorIf", @TypeOf(takeErrorIf), .{needle});
     if (!mlx_error_latched.load(.acquire)) return false;
     lockErrBuf();
     defer unlockErrBuf();
@@ -1890,7 +1890,7 @@ pub fn settledErrorName(err: anyerror) []const u8 {
 /// The end of a unit of a request's work that returned no error (a prefill, a decode tick): a latch a step of it left
 /// fails the unit here, not the next request.
 pub fn checkLatch() LatchError!void {
-    if (comptime unit_split.call_cooler_extern) return cooler_call.call("tensor_checkLatch", .{});
+    if (comptime unit_split.call_cooler_extern) return cooler_call.callTyped("tensor_checkLatch", @TypeOf(checkLatch), .{});
     return consumeLatch();
 }
 
@@ -1904,7 +1904,7 @@ pub fn settleHandled(what: []const u8) void {
 
 /// Prefill checkpoint: once per chunk plus once after the last.
 pub fn checkError() LatchError!void {
-    if (comptime unit_split.call_cooler_extern) return cooler_call.call("tensor_checkError", .{});
+    if (comptime unit_split.call_cooler_extern) return cooler_call.callTyped("tensor_checkError", @TypeOf(checkError), .{});
     fault_chunk.maybeFire();
     return consumeLatch();
 }
@@ -1912,14 +1912,14 @@ pub fn checkError() LatchError!void {
 /// Decode checkpoint: once per decode tick, after the forward. Without it a failed decode
 /// forward finished 200 with garbage and handed the latch to the NEXT request's prefill.
 pub fn checkErrorDecode() LatchError!void {
-    if (comptime unit_split.call_cooler_extern) return cooler_call.call("tensor_checkErrorDecode", .{});
+    if (comptime unit_split.call_cooler_extern) return cooler_call.callTyped("tensor_checkErrorDecode", @TypeOf(checkErrorDecode), .{});
     fault_step.maybeFire();
     return consumeLatch();
 }
 
 /// Latches an error of the engine's own as an mlx-c error is latched.
 pub fn latchError(msg: [:0]const u8) void {
-    if (comptime unit_split.call_cooler_extern) return cooler_call.call("tensor_latchError", .{msg});
+    if (comptime unit_split.call_cooler_extern) return cooler_call.callTyped("tensor_latchError", @TypeOf(latchError), .{msg});
     latchMlxError(msg.ptr, null);
 }
 

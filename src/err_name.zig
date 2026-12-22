@@ -705,25 +705,243 @@ pub fn setHasEngineFailed(comptime E: type) bool {
     return false;
 }
 
+const known_count: usize = @typeInfo(Known).error_set.error_names.?.len;
+const unknown_known_index: u16 = std.math.maxInt(u16);
+
+comptime {
+    if (known_count >= unknown_known_index) {
+        @compileError("err_name.Known exceeds u16 index capacity");
+    }
+}
+
+fn comptimeOrderLess(a: []const u8, b: []const u8) bool {
+    return std.mem.order(u8, a, b) == .lt;
+}
+
+fn siftDown(comptime T: type, items: []T, start: usize, end: usize, comptime getKey: fn (T) []const u8) void {
+    var root = start;
+    while (root * 2 + 1 < end) {
+        var child = root * 2 + 1;
+        if (child + 1 < end and comptimeOrderLess(getKey(items[child]), getKey(items[child + 1]))) {
+            child += 1;
+        }
+        if (comptimeOrderLess(getKey(items[root]), getKey(items[child]))) {
+            const tmp = items[root];
+            items[root] = items[child];
+            items[child] = tmp;
+            root = child;
+        } else {
+            return;
+        }
+    }
+}
+
+fn comptimeHeapSort(comptime T: type, items: []T, comptime getKey: fn (T) []const u8) void {
+    const n = items.len;
+    if (n <= 1) return;
+    var start: usize = n / 2;
+    while (start > 0) {
+        start -= 1;
+        siftDown(T, items, start, n, getKey);
+    }
+    var end: usize = n;
+    while (end > 1) {
+        end -= 1;
+        const tmp = items[0];
+        items[0] = items[end];
+        items[end] = tmp;
+        siftDown(T, items, 0, end, getKey);
+    }
+}
+
+fn strIdentity(s: []const u8) []const u8 {
+    return s;
+}
+
+/// Canonical lexicographically-sorted `Known` error-name list (comptime-only helper).
+/// Zig's `@typeInfo(Known).error_set.error_names` order depends on each compile unit's global error
+/// table, so sorting at comptime establishes a single deterministic index (`0..raw_known_names.len - 1`)
+/// shared identically across every `.o` unit. Kept as a comptime function so consumer `.o` units
+/// never materialize the ~575-entry string-slice table in `.rodata`.
+fn sortedKnownNames() [known_count][]const u8 {
+    comptime {
+        @setEvalBranchQuota(500_000);
+        const raw = @typeInfo(Known).error_set.error_names.?;
+        var arr: [known_count][]const u8 = undefined;
+        for (raw, 0..) |ename, i| {
+            arr[i] = ename;
+        }
+        comptimeHeapSort([]const u8, &arr, strIdentity);
+        return arr;
+    }
+}
+
+/// Deterministic 64-bit FNV-1a hash of canonical `sortedKnownNames()` so any cross-unit skew
+/// between `sushi_err_name_known_idx_*` producer and consumer fails at link time.
+const known_table_hash: u64 = blk: {
+    @setEvalBranchQuota(500_000);
+    var h: u64 = 0xcbf29ce484222325;
+    for (sortedKnownNames()) |ename| {
+        for (ename) |b| {
+            h ^= b;
+            h *%= 0x100000001b3;
+        }
+        h ^= 0xff;
+        h *%= 0x100000001b3;
+    }
+    break :blk h;
+};
+
+fn hex16(comptime val: u64) [16]u8 {
+    const alphabet = "0123456789abcdef";
+    var out: [16]u8 = undefined;
+    for (0..16) |i| {
+        const shift: u6 = @intCast((15 - i) * 4);
+        out[i] = alphabet[@as(usize, @intCast((val >> shift) & 0xf))];
+    }
+    return out;
+}
+
+const known_lookup_symbol: [:0]const u8 = "sushi_err_name_known_idx_" ++ hex16(known_table_hash);
+
+/// Per-unit mapping from canonical sorted `Known` index (`0..known_count - 1`) to this
+/// compile unit's local `Known` error ID (`[known_count]u16` in `.rodata`, zero executable code).
+const known_values: [known_count]Known = blk: {
+    @setEvalBranchQuota(500_000);
+    var vals: [known_count]Known = undefined;
+    for (sortedKnownNames(), 0..) |ename, i| {
+        vals[i] = @field(Known, ename);
+    }
+    break :blk vals;
+};
+
+/// Non-generic binary search over a comptime-sorted error-name slice table.
+/// Shared by every `tryToErrorSet(E, ...)` / `toErrorSet(E, ...)` / `unit_call.decodeError`
+/// instantiation so per-error-set callers emit only a tiny table load + call (~24 bytes `__text`)
+/// instead of an unrolled `inline for` string-comparison chain.
+fn findNameSorted(names: []const []const u8, target: []const u8) ?usize {
+    var lo: usize = 0;
+    var hi: usize = names.len;
+    while (lo < hi) {
+        const mid = lo + (hi - lo) / 2;
+        switch (std.mem.order(u8, target, names[mid])) {
+            .lt => hi = mid,
+            .gt => lo = mid + 1,
+            .eq => return mid,
+        }
+    }
+    return null;
+}
+
+/// Single-owner centralized `Known` error-name table & binary search (`!shared_cell.in_unit`).
+/// Consumer `.o` units never instantiate `OwnerKnownLookup` and never emit the ~575-entry string
+/// table into `__const`/`__cstring`; they call `sushi_err_name_known_idx_<hash>` and index `known_values[idx]`.
+const OwnerKnownLookup = struct {
+    const names: [known_count][]const u8 = sortedKnownNames();
+
+    fn lookup(ptr: [*]const u8, len: usize) callconv(.c) u16 {
+        const idx = findNameSorted(&names, ptr[0..len]) orelse return unknown_known_index;
+        return @intCast(idx);
+    }
+
+    comptime {
+        if (!shared_cell.in_unit) {
+            @export(&lookup, .{ .name = known_lookup_symbol, .visibility = .hidden });
+        }
+    }
+};
+
+/// Owner-unit comptime hook: ensures `OwnerKnownLookup`'s `@export` is analyzed whenever
+/// `shared_all` is referenced (`_ = shared_all;`), matching `Shared.keep`.
+pub fn exportLookup() void {
+    comptime {
+        if (!shared_cell.in_unit) {
+            _ = OwnerKnownLookup;
+        }
+    }
+}
+
+/// Force-retains the centralized `Known` lookup symbol in the owner unit against dead-stripping.
+pub inline fn keepLookup() void {
+    if (comptime !shared_cell.in_unit) {
+        std.mem.doNotOptimizeAway(&OwnerKnownLookup.lookup);
+    }
+}
+
+/// Returns the canonical index (`0..known_names.len - 1`) of `name` inside `Known`, or
+/// `std.math.maxInt(u16)` when `name` is not a member of `Known`.
+pub fn lookupKnownIndex(name: []const u8) u16 {
+    if (comptime !shared_cell.in_unit) {
+        return OwnerKnownLookup.lookup(name.ptr, name.len);
+    }
+    const f = @extern(*const fn ([*]const u8, usize) callconv(.c) u16, .{ .name = known_lookup_symbol });
+    return f(name.ptr, name.len);
+}
+
+fn SortedErrorTable(comptime E: type) type {
+    const info = @typeInfo(E);
+    const err_names = switch (info) {
+        .error_set => |es| es.error_names orelse @compileError("SortedErrorTable requires a concrete error set, not anyerror"),
+        else => @compileError("SortedErrorTable requires an error set type"),
+    };
+    const Pair = struct { name: []const u8, err: E };
+    return struct {
+        const built = blk: {
+            @setEvalBranchQuota(200_000);
+            var pairs: [err_names.len]Pair = undefined;
+            for (err_names, 0..) |ename, i| {
+                pairs[i] = .{ .name = ename, .err = @field(E, ename) };
+            }
+            comptimeHeapSort(Pair, &pairs, struct {
+                fn key(p: Pair) []const u8 {
+                    return p.name;
+                }
+            }.key);
+            var out_names: [err_names.len][]const u8 = undefined;
+            var out_errs: [err_names.len]E = undefined;
+            for (pairs, 0..) |p, i| {
+                out_names[i] = p.name;
+                out_errs[i] = p.err;
+            }
+            break :blk .{ .names = out_names, .errs = out_errs };
+        };
+        const names: [err_names.len][]const u8 = built.names;
+        const errs: [err_names.len]E = built.errs;
+    };
+}
+
+/// Reverse-maps `name` into concrete error set `E`, returning `null` when `name` is not in `E`.
+/// Does not mutate `last_tls`.
+pub fn tryToErrorSet(comptime E: type, name: []const u8) ?E {
+    if (comptime E == Known) {
+        const idx = lookupKnownIndex(name);
+        return if (idx < known_values.len) known_values[idx] else null;
+    }
+    const info = @typeInfo(E);
+    const err_names = switch (info) {
+        .error_set => |es| es.error_names orelse @compileError("tryToErrorSet requires a concrete error set, not anyerror"),
+        else => @compileError("tryToErrorSet requires an error set type"),
+    };
+    if (comptime err_names.len == 0) return null;
+    const tbl = SortedErrorTable(E);
+    const idx = findNameSorted(&tbl.names, name) orelse return null;
+    return tbl.errs[idx];
+}
+
 /// Reverse-maps `name` into the caller's error set `E` (plus `error.EngineFailed`).
 /// If `name` does not match any error in `E`, stores `name` in `last_tls` and returns `error.EngineFailed`.
 pub fn toErrorSet(comptime E: type, name: []const u8) (E || error{EngineFailed}) {
-    @setEvalBranchQuota(50_000);
-    const info = @typeInfo(E);
-    const err_names = switch (info) {
-        .error_set => |es| es.error_names orelse @compileError("toErrorSet requires a concrete error set, not anyerror"),
-        else => @compileError("toErrorSet requires an error set type"),
-    };
-    inline for (err_names) |ename| {
-        if (std.mem.eql(u8, name, ename)) return @field(E, ename);
-    }
+    if (tryToErrorSet(E, name)) |e| return e;
     setLast(name);
     return error.EngineFailed;
 }
 
 /// Reverse-maps `name` into `Known`. Unknown names record into `last()` and return `error.EngineFailed`.
 pub fn toError(name: []const u8) Known {
-    return toErrorSet(Known, name);
+    const idx = lookupKnownIndex(name);
+    if (idx < known_values.len) return known_values[idx];
+    setLast(name);
+    return error.EngineFailed;
 }
 
 /// Turns an optional error name (`null` = success) into `Known!void`.
@@ -780,12 +998,7 @@ pub fn Result(comptime T: type) type {
         pub inline fn unwrapExact(self: @This(), comptime E: type) E!T {
             if (self.ok) return self.value;
             const name = self.err_ptr[0..self.err_len];
-            @setEvalBranchQuota(50_000);
-            const es = @typeInfo(E).error_set;
-            const err_names = es.error_names orelse @compileError("unwrapExact requires a concrete error set");
-            inline for (err_names) |ename| {
-                if (std.mem.eql(u8, name, ename)) return @field(E, ename);
-            }
+            if (tryToErrorSet(E, name)) |e| return e;
             if (comptime setHasEngineFailed(E)) {
                 setLast(name);
                 return @field(E, "EngineFailed");
@@ -802,10 +1015,10 @@ pub fn assertKnown(comptime E: type) void {
         @setEvalBranchQuota(500_000);
         const es = @typeInfo(E).error_set;
         const names = es.error_names orelse @compileError("assertKnown requires a concrete error set");
-        const known_names = @typeInfo(Known).error_set.error_names.?;
+        const known_raw = @typeInfo(Known).error_set.error_names.?;
         for (names) |ename| {
             var found = false;
-            for (known_names) |kname| {
+            for (known_raw) |kname| {
                 if (std.mem.eql(u8, ename, kname)) {
                     found = true;
                     break;

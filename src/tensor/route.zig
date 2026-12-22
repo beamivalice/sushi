@@ -37,39 +37,39 @@ const gpa = std.heap.c_allocator;
 pub var enabled: bool = true;
 
 pub fn enable() void {
-    if (comptime split.call_cooler_extern) return cooler_call.call("route_enable", .{});
+    if (comptime split.call_cooler_extern) return cooler_call.callTyped("route_enable", @TypeOf(enable), .{});
     enabled = true;
 }
 
 pub fn isEnabled() bool {
-    if (comptime split.call_cooler_extern) return cooler_call.call("route_isEnabled", .{});
+    if (comptime split.call_cooler_extern) return cooler_call.callTyped("route_isEnabled", @TypeOf(isEnabled), .{});
     return enabled;
 }
 
 pub fn setEnabled(on: bool) bool {
-    if (comptime split.call_cooler_extern) return cooler_call.call("route_setEnabled", .{on});
+    if (comptime split.call_cooler_extern) return cooler_call.callTyped("route_setEnabled", @TypeOf(setEnabled), .{on});
     const prev = enabled;
     enabled = on;
     return prev;
 }
 
 pub fn isActive() bool {
-    if (comptime split.call_cooler_extern) return cooler_call.call("route_isActive", .{});
+    if (comptime split.call_cooler_extern) return cooler_call.callTyped("route_isActive", @TypeOf(isActive), .{});
     return active;
 }
 
 pub fn ownWeights() bool {
-    if (comptime split.call_cooler_extern) return cooler_call.call("route_ownWeights", .{});
+    if (comptime split.call_cooler_extern) return cooler_call.callTyped("route_ownWeights", @TypeOf(ownWeights), .{});
     return own_weights;
 }
 
 pub fn setOwnWeights(on: bool) void {
-    if (comptime split.call_cooler_extern) return cooler_call.call("route_setOwnWeights", .{on});
+    if (comptime split.call_cooler_extern) return cooler_call.callTyped("route_setOwnWeights", @TypeOf(setOwnWeights), .{on});
     own_weights = on;
 }
 
 pub fn refusalCount() u64 {
-    if (comptime split.call_cooler_extern) return cooler_call.call("route_refusalCount", .{});
+    if (comptime split.call_cooler_extern) return cooler_call.callTyped("route_refusalCount", @TypeOf(refusalCount), .{});
     return refusals;
 }
 
@@ -93,7 +93,7 @@ pub var active: bool = false;
 /// The makers that take no stream make the engine's objects (`own`) or MLX's from here to `Makers.end`, whatever the
 /// scope around: a forward of ours inside a turn of MLX's, or a read of MLX's own arrays inside a forward of ours.
 pub fn makers(own: bool) Makers {
-    if (comptime split.call_cooler_extern) return cooler_call.call("route_makers", .{own});
+    if (comptime split.call_cooler_extern) return cooler_call.callTyped("route_makers", @TypeOf(makers), .{own});
     const was = active;
     active = own;
     return .{ .was = was };
@@ -103,7 +103,7 @@ pub const Makers = struct {
     was: bool,
 
     pub fn end(self: Makers) void {
-        if (comptime split.call_cooler_extern) return cooler_call.call("route_Makers_end", .{self});
+        if (comptime split.call_cooler_extern) return cooler_call.callTyped("route_Makers_end", @TypeOf(end), .{self});
         active = self.was;
     }
 };
@@ -111,7 +111,7 @@ pub const Makers = struct {
 /// Host arrays and vectors made between `enter` and `Scope.end` are the engine's when `s` is its stream, and make no
 /// call into MLX. On any other stream it changes nothing.
 pub fn enter(s: S) Scope {
-    if (comptime split.call_cooler_extern) return cooler_call.call("route_enter", .{s});
+    if (comptime split.call_cooler_extern) return cooler_call.callTyped("route_enter", @TypeOf(enter), .{s});
     const own = core.isStream(s);
     const was = active;
     if (own) active = true;
@@ -124,7 +124,7 @@ pub const Scope = struct {
     held: bool,
 
     pub fn end(self: Scope) void {
-        if (comptime split.call_cooler_extern) return cooler_call.call("route_Scope_end", .{self});
+        if (comptime split.call_cooler_extern) return cooler_call.callTyped("route_Scope_end", @TypeOf(end), .{self});
         if (!self.own) return;
         // The last hold may have gone inside the scope (the model's unload): the engine's scope went with it.
         active = self.was and !(self.held and holds == 0);
@@ -136,7 +136,7 @@ var holds: u32 = 0;
 /// A load that is the engine's alone holds the engine's scope open from its first tensor to its unload: every host
 /// array and vector made for it is the engine's, and an op on an MLX stream is refused by name.
 pub fn hold() void {
-    if (comptime split.call_cooler_extern) return cooler_call.call("route_hold", .{});
+    if (comptime split.call_cooler_extern) return cooler_call.callTyped("route_hold", @TypeOf(hold), .{});
     // A hold is the engine's own load: the engine exists from the first one on.
     enabled = true;
     holds += 1;
@@ -144,7 +144,7 @@ pub fn hold() void {
 }
 
 pub fn unhold() void {
-    if (comptime split.call_cooler_extern) return cooler_call.call("route_unhold", .{});
+    if (comptime split.call_cooler_extern) return cooler_call.callTyped("route_unhold", @TypeOf(unhold), .{});
     holds -= 1;
     if (holds != 0) return;
     active = false;
@@ -153,17 +153,17 @@ pub fn unhold() void {
 }
 
 pub fn holding() bool {
-    if (comptime split.call_cooler_extern) return cooler_call.call("route_holding", .{});
+    if (comptime split.call_cooler_extern) return cooler_call.callTyped("route_holding", @TypeOf(holding), .{});
     return holds > 0;
 }
 
 pub fn holdCount() u32 {
-    if (comptime split.call_cooler_extern) return cooler_call.call("route_holdCount", .{});
+    if (comptime split.call_cooler_extern) return cooler_call.callTyped("route_holdCount", @TypeOf(holdCount), .{});
     return holds;
 }
 
 pub fn turnIdle() bool {
-    if (comptime split.call_cooler_extern) return cooler_call.call("route_turnIdle", .{});
+    if (comptime split.call_cooler_extern) return cooler_call.callTyped("route_turnIdle", @TypeOf(turnIdle), .{});
     return depth == 0 and turn_slot == null;
 }
 
@@ -172,7 +172,7 @@ pub fn turnIdle() bool {
 /// `kept`: the holds of the loads a run step keeps across tests (`test_rest.held`), which are not left.
 /// `kept_lights`: how many of those kept loads sealed without a warm (`test_skip_warm`).
 pub fn leftByTest(w: *std.Io.Writer, kept: u32, kept_lights: usize) bool {
-    if (comptime split.call_cooler_extern) return cooler_call.call("route_leftByTest", .{w, kept, kept_lights});
+    if (comptime split.call_cooler_extern) return cooler_call.callTyped("route_leftByTest", @TypeOf(leftByTest), .{w, kept, kept_lights});
     var left = false;
     if (holds > kept) {
         w.print(" {d} Sushi Cooler hold(s) open;", .{holds - kept}) catch {};
@@ -251,7 +251,7 @@ pub fn leftByTest(w: *std.Io.Writer, kept: u32, kept_lights: usize) bool {
 /// holds, the engine's scope is for the engine's own models alone: a turn to any other model steps out for its span,
 /// and `end` gives back what the turn found. In a process no load holds, a turn is nothing.
 pub fn turnTo(own: bool) Turn {
-    if (comptime split.call_cooler_extern) return cooler_call.call("route_turnTo", .{own});
+    if (comptime split.call_cooler_extern) return cooler_call.callTyped("route_turnTo", @TypeOf(turnTo), .{own});
     return turnToModel(own, null);
 }
 
@@ -281,7 +281,7 @@ var depth: usize = 0;
 /// back at its end; at the top level the cap stays, for the next turn to install its own. The pool's gate is the
 /// model's (`BudgetSlot.gate`), open for a turn of no model, and every turn's end gives back the gate it found.
 pub fn turnToModel(own: bool, slot: ?*BudgetSlot) Turn {
-    if (comptime split.call_cooler_extern) return cooler_call.call("route_turnToModel", .{own, slot});
+    if (comptime split.call_cooler_extern) return cooler_call.callTyped("route_turnToModel", @TypeOf(turnToModel), .{own, slot});
     if (holds == 0) return .{};
     if (depth == frames.len) @panic("engine: turns nested past 32");
     frames[depth] = .{ .turn = turn_slot, .found = budget_slot, .gate = core.poolGate() };
@@ -320,7 +320,7 @@ fn capInForce() bool {
 
 /// A model that goes: no turn, open or to come, and no cap in force keeps its slot.
 pub fn forgetSlot(slot: *BudgetSlot) void {
-    if (comptime split.call_cooler_extern) return cooler_call.call("route_forgetSlot", .{slot});
+    if (comptime split.call_cooler_extern) return cooler_call.callTyped("route_forgetSlot", @TypeOf(forgetSlot), .{slot});
     for (frames[0..depth]) |*f| {
         if (f.turn == slot) f.turn = null;
         if (f.found == slot) f.found = null;
@@ -334,7 +334,7 @@ pub const Turn = struct {
     active: bool = false,
 
     pub fn end(self: Turn) void {
-        if (comptime split.call_cooler_extern) return cooler_call.call("route_Turn_end", .{self});
+        if (comptime split.call_cooler_extern) return cooler_call.callTyped("route_Turn_end", @TypeOf(end), .{self});
         if (!self.took) return;
         depth -= 1;
         const found = frames[depth];
@@ -354,7 +354,7 @@ pub var own_weights: bool = false;
 /// The mapping at `ptr` as a tensor of the engine's (`core.wrapMapped`); a null handle, the reason latched, when it
 /// cannot be wrapped.
 pub fn wrapMapped(ptr: [*]u8, dims: []const c_int, dtype: mlx.mlx_dtype, payload: ?*anyopaque, release: core.MappedRelease) A {
-    if (comptime split.call_cooler_extern) return cooler_call.call("route_wrapMapped", .{ptr, dims, dtype, payload, release});
+    if (comptime split.call_cooler_extern) return cooler_call.callTyped("route_wrapMapped", @TypeOf(wrapMapped), .{ptr, dims, dtype, payload, release});
     const t = core.wrapMapped(ptr, dtype, dims, payload, release) catch |e| {
         _ = fail("wrap_mapped", e);
         return .{};
@@ -365,7 +365,7 @@ pub fn wrapMapped(ptr: [*]u8, dims: []const c_int, dtype: mlx.mlx_dtype, payload
 /// Like `wrapMapped`, for pages already backed by another Metal buffer (`core.wrapMappedAliased`); a null handle, the
 /// reason latched, when it cannot be wrapped.
 pub fn wrapMappedAliased(ptr: [*]u8, dims: []const c_int, dtype: mlx.mlx_dtype, payload: ?*anyopaque, release: core.MappedRelease) A {
-    if (comptime split.call_cooler_extern) return cooler_call.call("route_wrapMappedAliased", .{ptr, dims, dtype, payload, release});
+    if (comptime split.call_cooler_extern) return cooler_call.callTyped("route_wrapMappedAliased", @TypeOf(wrapMappedAliased), .{ptr, dims, dtype, payload, release});
     const t = core.wrapMappedAliased(ptr, dtype, dims, payload, release) catch |e| {
         _ = fail("wrap_mapped_aliased", e);
         return .{};
@@ -375,7 +375,7 @@ pub fn wrapMappedAliased(ptr: [*]u8, dims: []const c_int, dtype: mlx.mlx_dtype, 
 
 /// Like `wrapMapped`, for streaming `PageSlab` mappings whose bytes may be filled under `fill_marks`.
 pub fn wrapMappedFillable(ptr: [*]u8, dims: []const c_int, dtype: mlx.mlx_dtype, payload: ?*anyopaque, release: core.MappedRelease) A {
-    if (comptime split.call_cooler_extern) return cooler_call.call("route_wrapMappedFillable", .{ptr, dims, dtype, payload, release});
+    if (comptime split.call_cooler_extern) return cooler_call.callTyped("route_wrapMappedFillable", @TypeOf(wrapMappedFillable), .{ptr, dims, dtype, payload, release});
     const t = core.wrapMappedFillable(ptr, dtype, dims, payload, release) catch |e| {
         _ = fail("wrap_mapped_fillable", e);
         return .{};
@@ -385,7 +385,7 @@ pub fn wrapMappedFillable(ptr: [*]u8, dims: []const c_int, dtype: mlx.mlx_dtype,
 
 /// Like `wrapMappedAliased`, for streaming `PageSlab` mappings whose bytes may be filled under `fill_marks`.
 pub fn wrapMappedAliasedFillable(ptr: [*]u8, dims: []const c_int, dtype: mlx.mlx_dtype, payload: ?*anyopaque, release: core.MappedRelease) A {
-    if (comptime split.call_cooler_extern) return cooler_call.call("route_wrapMappedAliasedFillable", .{ptr, dims, dtype, payload, release});
+    if (comptime split.call_cooler_extern) return cooler_call.callTyped("route_wrapMappedAliasedFillable", @TypeOf(wrapMappedAliasedFillable), .{ptr, dims, dtype, payload, release});
     const t = core.wrapMappedAliasedFillable(ptr, dtype, dims, payload, release) catch |e| {
         _ = fail("wrap_mapped_aliased_fillable", e);
         return .{};
@@ -396,7 +396,7 @@ pub fn wrapMappedAliasedFillable(ptr: [*]u8, dims: []const c_int, dtype: mlx.mlx
 /// `core.wrapOwned`: a state owner's mapping, written in place while it is sole; a null handle, the reason latched, when
 /// it cannot be wrapped.
 pub fn wrapOwned(ptr: [*]u8, dims: []const c_int, dtype: mlx.mlx_dtype, payload: ?*anyopaque, release: core.MappedRelease) A {
-    if (comptime split.call_cooler_extern) return cooler_call.call("route_wrapOwned", .{ptr, dims, dtype, payload, release});
+    if (comptime split.call_cooler_extern) return cooler_call.callTyped("route_wrapOwned", @TypeOf(wrapOwned), .{ptr, dims, dtype, payload, release});
     const t = core.wrapOwned(ptr, dtype, dims, payload, release) catch |e| {
         _ = fail("wrap_owned", e);
         return .{};
@@ -406,7 +406,7 @@ pub fn wrapOwned(ptr: [*]u8, dims: []const c_int, dtype: mlx.mlx_dtype, payload:
 
 /// `core.moveToMapped` of tensor `a`; false (the error latched) when the engine refused it.
 pub fn moveToMapped(a: A, ptr: [*]u8, len: usize, payload: ?*anyopaque, release: core.MappedRelease) bool {
-    if (comptime split.call_cooler_extern) return cooler_call.call("route_moveToMapped", .{a, ptr, len, payload, release});
+    if (comptime split.call_cooler_extern) return cooler_call.callTyped("route_moveToMapped", @TypeOf(moveToMapped), .{a, ptr, len, payload, release});
     core.moveToMapped(core.of(a), ptr, len, payload, release) catch |e| {
         _ = fail("move_to_mapped", e);
         return false;
@@ -443,7 +443,7 @@ pub var refusals: u64 = 0;
 
 /// A call the engine does not answer, by name.
 pub fn refuseRuntime(msg: [:0]const u8) c_int {
-    if (comptime split.call_cooler_extern) return cooler_call.call("route_refuseRuntime", .{msg});
+    if (comptime split.call_cooler_extern) return cooler_call.callTyped("route_refuseRuntime", @TypeOf(refuseRuntime), .{msg});
     refusals += 1;
     mlx.latchError(msg);
     return 1;
@@ -457,7 +457,7 @@ var refusal_trace_env: ?bool = null;
 
 /// `SUSHI_ENGINE_REFUSAL_TRACE`: the stack of every op the engine fails or refuses, to find the call that reached it.
 pub fn traceRefusal() void {
-    if (comptime split.call_cooler_extern) return cooler_call.call("route_traceRefusal", .{});
+    if (comptime split.call_cooler_extern) return cooler_call.callTyped("route_traceRefusal", @TypeOf(traceRefusal), .{});
     if (@import("../io_util.zig").diagEnvOnCached(&refusal_trace_env, "SUSHI_ENGINE_REFUSAL_TRACE")) std.debug.dumpCurrentStackTrace(.{});
 }
 
@@ -528,7 +528,7 @@ fn op2(comptime what: []const u8, res: *A, a: A, b: A, f: anytype, extra: anytyp
 // ── Arrays ──
 
 pub fn mlx_array_free(a: A) c_int {
-    if (comptime split.call_cooler_extern) return cooler_call.call("route_array_free", .{a});
+    if (comptime split.call_cooler_extern) return cooler_call.callTyped("route_array_free", @TypeOf(mlx_array_free), .{a});
     if (core.isOurs(a)) {
         core.release(core.of(a));
         return 0;
@@ -537,7 +537,7 @@ pub fn mlx_array_free(a: A) c_int {
 }
 
 pub fn mlx_array_set(dst: *A, src: A) c_int {
-    if (comptime split.call_cooler_extern) return cooler_call.call("route_array_set", .{dst, src});
+    if (comptime split.call_cooler_extern) return cooler_call.callTyped("route_array_set", @TypeOf(mlx_array_set), .{dst, src});
     if (!core.isOurs(src)) {
         if (core.isOurs(dst.*)) {
             core.release(core.of(dst.*));
@@ -551,7 +551,7 @@ pub fn mlx_array_set(dst: *A, src: A) c_int {
 }
 
 pub fn mlx_array_new_data(host: ?*const anyopaque, dims: [*]const c_int, dim: c_int, dtype: mlx.mlx_dtype) A {
-    if (comptime split.call_cooler_extern) return cooler_call.call("route_array_new_data", .{host, dims, dim, dtype});
+    if (comptime split.call_cooler_extern) return cooler_call.callTyped("route_array_new_data", @TypeOf(mlx_array_new_data), .{host, dims, dim, dtype});
     if (dim < 0 or dim > core.max_dims) {
         _ = fail("array_new_data", error.TensorShape);
         return .{};
@@ -584,7 +584,7 @@ pub fn mlx_array_new_data(host: ?*const anyopaque, dims: [*]const c_int, dim: c_
 
 /// An array of ours over a buffer no pass binds, and its bytes for the caller to fill before any op reads it.
 pub fn hostFilled(dtype: mlx.mlx_dtype, dims: []const c_int, bytes: *[]u8) ?A {
-    if (comptime split.call_cooler_extern) return cooler_call.call("route_hostFilled", .{dtype, dims, bytes});
+    if (comptime split.call_cooler_extern) return cooler_call.callTyped("route_hostFilled", @TypeOf(hostFilled), .{dtype, dims, bytes});
     const t = core.freshHost(dtype, dims) catch |e| {
         _ = fail("host_array", e);
         return null;
@@ -739,7 +739,7 @@ pub fn mlx_array_data_uint8(a: A) ?[*]const u8 {
 
 /// `a`'s bytes as `T` for a readback that steers no shape (`core.hostResult`): made up in a dry recording.
 pub fn hostResultBytes(a: A, below: ?u32) error{HostRead}![]const u8 {
-    if (comptime split.call_cooler_extern) return cooler_call.call("route_hostResultBytes", .{ a, below });
+    if (comptime split.call_cooler_extern) return cooler_call.callTyped("route_hostResultBytes", @TypeOf(hostResultBytes), .{ a, below });
     // As `data`: a failure is latched by name, the caller's error a host read's.
     const t = core.ready(a) catch |e| {
         _ = fail("array_data", e);
@@ -758,13 +758,13 @@ pub fn hostResult(comptime T: type, a: A, below: ?u32) error{HostRead}![]const T
 
 /// `a`'s pending slice update written now (`core.ready`).
 pub fn settleNow(a: A) core.Error!void {
-    if (comptime split.call_cooler_extern) return cooler_call.call("route_settleNow", .{a});
+    if (comptime split.call_cooler_extern) return cooler_call.callTyped("route_settleNow", @TypeOf(settleNow), .{a});
     _ = try core.ready(a);
 }
 
 /// Drops any pending slice update on `a`, releasing its update tensor without applying it.
 pub fn dropPending(a: A) void {
-    if (comptime split.call_cooler_extern) return cooler_call.call("route_dropPending", .{a});
+    if (comptime split.call_cooler_extern) return cooler_call.callTyped("route_dropPending", @TypeOf(dropPending), .{a});
     if (a.ctx != null and core.isOurs(a)) core.dropPending(core.of(a));
 }
 
@@ -782,14 +782,14 @@ pub const gatePool = core.gatePool;
 
 /// `a`'s bytes for the host to write, once every pass that binds them has run (`core.hostBytes`).
 pub fn hostWritable(a: A) core.Error![]u8 {
-    if (comptime split.call_cooler_extern) return cooler_call.call("route_hostWritable", .{a});
+    if (comptime split.call_cooler_extern) return cooler_call.callTyped("route_hostWritable", @TypeOf(hostWritable), .{a});
     return core.hostBytes(core.of(a));
 }
 
 /// Whether a write into `a`'s bytes lands in place: no other handle reads them (`core.sole`; MLX's donation rule for
 /// its own arrays).
 pub fn sole(a: A) core.Error!bool {
-    if (comptime split.call_cooler_extern) return cooler_call.call("route_sole", .{a});
+    if (comptime split.call_cooler_extern) return cooler_call.callTyped("route_sole", @TypeOf(sole), .{a});
     if (!core.isOurs(a)) return false;
     return core.sole(core.of(a).store);
 }
@@ -799,7 +799,7 @@ pub fn sole(a: A) core.Error!bool {
 /// is non-null on a different store so callers syncing a live view with its backing buffer re-sync
 /// cleanly without destroying `view` first.
 pub fn soleWithView(a: A, view: A) core.Error!bool {
-    if (comptime split.call_cooler_extern) return cooler_call.call("route_soleWithView", .{a, view});
+    if (comptime split.call_cooler_extern) return cooler_call.callTyped("route_soleWithView", @TypeOf(soleWithView), .{a, view});
     if (view.ctx == null or a.ctx == view.ctx) return sole(a);
     if (!core.isOurs(a) or !core.isOurs(view)) return false;
     const sa = core.of(a).store;
@@ -815,7 +815,7 @@ pub fn storeLen(a: A) usize {
 /// Whether `a` is an engine pool-owned, sole-owner, contiguous, offset-0, tight tensor that can be
 /// transferred directly without copying.
 pub fn canMoveTight(a: A) bool {
-    if (comptime split.call_cooler_extern) return cooler_call.call("route_canMoveTight", .{a});
+    if (comptime split.call_cooler_extern) return cooler_call.callTyped("route_canMoveTight", @TypeOf(canMoveTight), .{a});
     if (!core.isOurs(a)) return false;
     const t = core.of(a);
     if (t.pending != null) return false;
@@ -833,7 +833,7 @@ pub const trimFreeAbove = core.trimFreeAbove;
 pub const fault = core.fault;
 pub const poison = core.poison;
 pub fn poolRefusals() u64 {
-    if (comptime split.call_cooler_extern) return cooler_call.call("route_poolRefusals", .{});
+    if (comptime split.call_cooler_extern) return cooler_call.callTyped("route_poolRefusals", @TypeOf(poolRefusals), .{});
     return core.pool_refusals;
 }
 pub const poolPeak = core.poolPeak;
@@ -843,13 +843,13 @@ pub const logPoolPeakTrace = core.logPoolPeakTrace;
 
 /// The engine's pool keeps no more free bytes than `bytes`, the limit MLX's cache was given beside it.
 pub fn setFreeCap(bytes: u64) void {
-    if (comptime split.call_cooler_extern) return cooler_call.call("route_setFreeCap", .{bytes});
+    if (comptime split.call_cooler_extern) return cooler_call.callTyped("route_setFreeCap", @TypeOf(setFreeCap), .{bytes});
     core.free_cap = bytes;
 }
 
 /// What the pool refused last for its budget (`core.refused_budget`).
 pub fn refusedBudget() pool_mod.RefusedBudget {
-    if (comptime split.call_cooler_extern) return cooler_call.call("route_refusedBudget", .{});
+    if (comptime split.call_cooler_extern) return cooler_call.callTyped("route_refusedBudget", @TypeOf(refusedBudget), .{});
     return core.refused_budget;
 }
 pub const mappedTotal = core.mappedTotal;
@@ -873,7 +873,7 @@ pub const allocExternalSlab = core.allocExternalSlab;
 pub const freeExternalSlab = core.freeExternalSlab;
 
 pub fn wrapExternalSlab(slab: *ExternalSlab, offset: usize, dims: []const c_int, dtype: mlx.mlx_dtype) A {
-    if (comptime split.call_cooler_extern) return cooler_call.call("route_wrapExternalSlab", .{slab, offset, dims, dtype});
+    if (comptime split.call_cooler_extern) return cooler_call.callTyped("route_wrapExternalSlab", @TypeOf(wrapExternalSlab), .{slab, offset, dims, dtype});
     const t = core.wrapExternalSlabTensor(slab, offset, dtype, dims) catch |e| {
         _ = fail("wrap_external_slab", e);
         return .{};
@@ -894,20 +894,20 @@ pub const touchSync = core.touchSync;
 
 /// Custom-kernel launches that built their instance key since the process began.
 pub fn kernelKeyBuilds() u64 {
-    if (comptime split.call_cooler_extern) return cooler_call.call("route_kernelKeyBuilds", .{});
+    if (comptime split.call_cooler_extern) return cooler_call.callTyped("route_kernelKeyBuilds", @TypeOf(kernelKeyBuilds), .{});
     return kernel.key_builds;
 }
 /// Installs the engine's budget (`core.budget`) and records it as the cap of the model whose turn it is, which a
 /// turn to that model installs again (`turnToModel`).
 pub fn budget(bytes: u64) core.Error!void {
-    if (comptime split.call_cooler_extern) return cooler_call.call("route_budget", .{bytes});
+    if (comptime split.call_cooler_extern) return cooler_call.callTyped("route_budget", @TypeOf(budget), .{bytes});
     return installFor(.{ .cap = bytes });
 }
 
 /// `budget` of a forward wider than a verify block of the model of `slot`, whatever turn it runs in: the cap stays
 /// that model's until its next narrow forward lifts it (`liftWide`), whatever turns run between.
 pub fn budgetWide(slot: *BudgetSlot, bytes: u64) core.Error!void {
-    if (comptime split.call_cooler_extern) return cooler_call.call("route_budgetWide", .{slot, bytes});
+    if (comptime split.call_cooler_extern) return cooler_call.callTyped("route_budgetWide", @TypeOf(budgetWide), .{slot, bytes});
     slot.cap = bytes;
     slot.wide = true;
     budget_slot = slot;
@@ -918,7 +918,7 @@ pub fn budgetWide(slot: *BudgetSlot, bytes: u64) core.Error!void {
 /// that model's or none, the free buffers past `bytes` go and no cap stays; the slot keeps no wide cap, so no later
 /// turn of the model installs it again. The slot is cleared only once the trim has run.
 pub fn liftWide(slot: *BudgetSlot, bytes: u64) core.Error!void {
-    if (comptime split.call_cooler_extern) return cooler_call.call("route_liftWide", .{slot, bytes});
+    if (comptime split.call_cooler_extern) return cooler_call.callTyped("route_liftWide", @TypeOf(liftWide), .{slot, bytes});
     if (!slot.wide) return;
     if (budget_slot == slot or budget_slot == null) {
         try core.budget(bytes);
@@ -943,7 +943,7 @@ fn installFor(cap: BudgetSlot) core.Error!void {
 /// `core.room`, recorded as part of the cap of the model whose turn it is when that cap is in force, which a turn
 /// back to that model installs again. A turn of no model records it in no slot.
 pub fn room(lens: []const usize) void {
-    if (comptime split.call_cooler_extern) return cooler_call.call("route_room", .{lens});
+    if (comptime split.call_cooler_extern) return cooler_call.callTyped("route_room", @TypeOf(room), .{lens});
     const before = core.poolLimit() orelse return;
     core.room(lens);
     const owner = turn_slot orelse return;
@@ -953,7 +953,7 @@ pub fn room(lens: []const usize) void {
 /// `room` for one tensor of `dims` and `dtype` about to be made: a request's cache buffer a forward grows, which
 /// admission bills as the request's commit, not the forward's cap as its scratch.
 pub fn roomFor(dims: []const c_int, dtype: mlx.mlx_dtype) void {
-    if (comptime split.call_cooler_extern) return cooler_call.call("route_roomFor", .{dims, dtype});
+    if (comptime split.call_cooler_extern) return cooler_call.callTyped("route_roomFor", @TypeOf(roomFor), .{dims, dtype});
     var bytes: usize = core.itemSize(dtype);
     for (dims) |d| bytes *= @intCast(d);
     room(&.{bytes});
@@ -970,13 +970,13 @@ pub const PassPhase = timeline.PassPhase;
 /// Names what the host builds from here (0 other, 1 a forward, 2 a draft, 3 a verify, 4 a round's end): the debug
 /// line charges each GPU pause to the phase whose pass ended it.
 pub fn phase(now: u8) void {
-    if (comptime split.call_cooler_extern) return cooler_call.call("route_phase", .{now});
+    if (comptime split.call_cooler_extern) return cooler_call.callTyped("route_phase", @TypeOf(phase), .{now});
     core.phase = now;
 }
 
 /// Sets rich per-pass phase + batch shape metadata for `SUSHI_TIMELINE_TRACE`, returning the previous value.
 pub fn setPassPhase(now: PassPhase) PassPhase {
-    if (comptime split.call_cooler_extern) return cooler_call.call("route_setPassPhase", .{now});
+    if (comptime split.call_cooler_extern) return cooler_call.callTyped("route_setPassPhase", @TypeOf(setPassPhase), .{now});
     const prev = core.pass_phase;
     core.pass_phase = now;
     return prev;
@@ -988,7 +988,7 @@ pub const nowNs = core.nowNs;
 
 /// A model's load has run every forward a request can (true), or a load begins (false).
 pub fn seal(on: bool) void {
-    if (comptime split.call_cooler_extern) return cooler_call.call("route_seal", .{on});
+    if (comptime split.call_cooler_extern) return cooler_call.callTyped("route_seal", @TypeOf(seal), .{on});
     core.sealed = on;
     // A request's GPU time starts after the load's own forwards.
     if (on) _ = core.gpuTimeTaken();
@@ -999,7 +999,7 @@ pub const gpuTimeTaken = core.gpuTimeTaken;
 /// Pipelines may be made from here to `Seal.end`, which seals again if it found the engine sealed: a warm inside a
 /// load, or a tower's own.
 pub fn unsealed() Seal {
-    if (comptime split.call_cooler_extern) return cooler_call.call("route_unsealed", .{});
+    if (comptime split.call_cooler_extern) return cooler_call.callTyped("route_unsealed", @TypeOf(unsealed), .{});
     const was = core.sealed;
     core.sealed = false;
     return .{ .was = was };
@@ -1009,13 +1009,13 @@ pub const Seal = struct {
     was: bool,
 
     pub fn end(self: Seal) void {
-        if (comptime split.call_cooler_extern) return cooler_call.call("route_Seal_end", .{self});
+        if (comptime split.call_cooler_extern) return cooler_call.callTyped("route_Seal_end", @TypeOf(end), .{self});
         core.sealed = self.was;
     }
 };
 
 pub fn sealed() bool {
-    if (comptime split.call_cooler_extern) return cooler_call.call("route_sealed", .{});
+    if (comptime split.call_cooler_extern) return cooler_call.callTyped("route_sealed", @TypeOf(sealed), .{});
     return core.sealed;
 }
 
@@ -1029,13 +1029,13 @@ pub const metallibPath = stock.metallibPath;
 
 /// Pipelines launches took from those a manifest made ahead.
 pub fn preloadedPipelines() u64 {
-    if (comptime split.call_cooler_extern) return cooler_call.call("route_preloadedPipelines", .{});
+    if (comptime split.call_cooler_extern) return cooler_call.callTyped("route_preloadedPipelines", @TypeOf(preloadedPipelines), .{});
     return core.pipelines_preloaded;
 }
 
 /// Pipelines made while sealed: each was a stall inside a request.
 pub fn latePipelines() u64 {
-    if (comptime split.call_cooler_extern) return cooler_call.call("route_latePipelines", .{});
+    if (comptime split.call_cooler_extern) return cooler_call.callTyped("route_latePipelines", @TypeOf(latePipelines), .{});
     return core.pipelines_late;
 }
 
@@ -1046,30 +1046,30 @@ pub const allowLatePipelines = core.allowLate;
 /// A test's load sealed without its warm: its requests make their pipelines, and none of them is a warm's miss,
 /// until it unloads (`warmSkippedEnd`).
 pub fn warmSkipped() void {
-    if (comptime split.call_cooler_extern) return cooler_call.call("route_warmSkipped", .{});
+    if (comptime split.call_cooler_extern) return cooler_call.callTyped("route_warmSkipped", @TypeOf(warmSkipped), .{});
     core.warmSkipped();
 }
 
 pub fn warmSkippedEnd() void {
-    if (comptime split.call_cooler_extern) return cooler_call.call("route_warmSkippedEnd", .{});
+    if (comptime split.call_cooler_extern) return cooler_call.callTyped("route_warmSkippedEnd", @TypeOf(warmSkippedEnd), .{});
     core.warmSkippedEnd();
 }
 
 pub fn warmSkippedLoads() usize {
-    if (comptime split.call_cooler_extern) return cooler_call.call("route_warmSkippedLoads", .{});
+    if (comptime split.call_cooler_extern) return cooler_call.callTyped("route_warmSkippedLoads", @TypeOf(warmSkippedLoads), .{});
     return core.warmSkippedLoads();
 }
 
 /// Names the step the inference thread is in for the late-compile line; returns the step it replaces.
 pub fn lateWhere(text: []const u8) []const u8 {
-    if (comptime split.call_cooler_extern) return cooler_call.call("route_lateWhere", .{text});
+    if (comptime split.call_cooler_extern) return cooler_call.callTyped("route_lateWhere", @TypeOf(lateWhere), .{text});
     defer core.late_where = text;
     return core.late_where;
 }
 
 /// Pipelines the engine has made in this process and the time they took.
 pub fn pipelinesMade() struct { count: u64, ns: u64 } {
-    if (comptime split.call_cooler_extern) return cooler_call.call("route_pipelinesMade", .{});
+    if (comptime split.call_cooler_extern) return cooler_call.callTyped("route_pipelinesMade", @TypeOf(pipelinesMade), .{});
     return .{ .count = core.pipelines, .ns = core.pipeline_ns };
 }
 pub const isStream = core.isStream;
@@ -1222,31 +1222,31 @@ pub fn mlx_async_eval(v: V) c_int {
 
 /// Hands the open pass to the GPU without waiting, for a host about to block on something that is not the GPU.
 pub fn submit() core.Error!void {
-    if (comptime split.call_cooler_extern) return cooler_call.call("route_submit", .{});
+    if (comptime split.call_cooler_extern) return cooler_call.callTyped("route_submit", @TypeOf(submit), .{});
     if (enabled) try core.submit();
 }
 
 /// Waits for every submitted and open engine pass to finish on the GPU.
 pub fn sync() core.Error!void {
-    if (comptime split.call_cooler_extern) return cooler_call.call("route_sync", .{});
+    if (comptime split.call_cooler_extern) return cooler_call.callTyped("route_sync", @TypeOf(sync), .{});
     if (enabled) try core.sync();
 }
 
 /// Hands the open pass to the GPU signaling `gpu_done_ev` for RDMA overlap without draining the host thread.
 pub fn submitForRdma(src: *const core.Tensor, dst: *core.Tensor, rdma_seq: u64) core.Error!void {
-    if (comptime split.call_cooler_extern) return cooler_call.call("route_submitForRdma", .{src, dst, rdma_seq});
+    if (comptime split.call_cooler_extern) return cooler_call.callTyped("route_submitForRdma", @TypeOf(submitForRdma), .{src, dst, rdma_seq});
     if (enabled) try core.submitForRdma(src, dst, rdma_seq);
 }
 
 /// Records RDMA watermarks after a host-synchronized `hostRead` of `src` (wide/unaligned fallback).
 pub fn recordHostSyncedRdma(src: *const core.Tensor, dst: *core.Tensor, rdma_seq: u64) void {
-    if (comptime split.call_cooler_extern) return cooler_call.call("route_recordHostSyncedRdma", .{src, dst, rdma_seq});
+    if (comptime split.call_cooler_extern) return cooler_call.callTyped("route_recordHostSyncedRdma", @TypeOf(recordHostSyncedRdma), .{src, dst, rdma_seq});
     if (enabled) core.recordHostSyncedRdma(src, dst, rdma_seq);
 }
 
 /// Waits only until the submitted pass that last wrote `a` completes, leaving later submitted passes running.
 pub fn waitWritten(a: A) core.Error!void {
-    if (comptime split.call_cooler_extern) return cooler_call.call("route_waitWritten", .{a});
+    if (comptime split.call_cooler_extern) return cooler_call.callTyped("route_waitWritten", @TypeOf(waitWritten), .{a});
     if (!enabled) return;
     const t = try core.ready(a);
     try core.waitWritten(t);
@@ -1254,7 +1254,7 @@ pub fn waitWritten(a: A) core.Error!void {
 
 /// Dispatches encoded and not yet handed over.
 pub fn openDispatches() u32 {
-    if (comptime split.call_cooler_extern) return cooler_call.call("route_openDispatches", .{});
+    if (comptime split.call_cooler_extern) return cooler_call.callTyped("route_openDispatches", @TypeOf(openDispatches), .{});
     return if (enabled) core.openDispatches() else 0;
 }
 
@@ -1318,7 +1318,7 @@ pub fn mlx_copy(res: *A, a: A, _: S) c_int {
 
 /// A copy of `a` in a buffer of its own, where `mlx_copy` gives a share of `a`'s.
 pub fn copyOwned(res: *A, a: A) c_int {
-    if (comptime split.call_cooler_extern) return cooler_call.call("route_copyOwned", .{res, a});
+    if (comptime split.call_cooler_extern) return cooler_call.callTyped("route_copyOwned", @TypeOf(copyOwned), .{res, a});
     return op1("copy_owned", res, a, ops.contiguousCopy, .{});
 }
 
@@ -1425,7 +1425,7 @@ fn runFusedChain(comptime c: chains.Chain, s: S, inputs: []const A) error{Tensor
 }
 
 pub fn fusedChainByTag(tag: []const u8, s: S, inputs: []const A) error{TensorError}!?A {
-    if (comptime split.call_cooler_extern) return cooler_call.call("route_fusedChainByTag", .{ tag, s, inputs });
+    if (comptime split.call_cooler_extern) return cooler_call.callTyped("route_fusedChainByTag", @TypeOf(fusedChainByTag), .{ tag, s, inputs });
     inline for (.{
         chains.sigmoid_gated_add,
         chains.twice_sigmoid,
@@ -1851,25 +1851,25 @@ fn matmulOf(a: *Tensor, b: *Tensor) core.Error!*Tensor {
 /// `mlx_matmul` of two matrices on the engine, its kernel and tile chosen as for `rows_as` rows of `a`
 /// (`matmul.matmulRowsAs`).
 pub fn matmulRowsAs(res: *A, a: A, b: A, rows_as: usize) c_int {
-    if (comptime split.call_cooler_extern) return cooler_call.call("route_matmulRowsAs", .{res, a, b, rows_as});
+    if (comptime split.call_cooler_extern) return cooler_call.callTyped("route_matmulRowsAs", @TypeOf(matmulRowsAs), .{res, a, b, rows_as});
     return op2("matmul", res, a, b, @import("matmul.zig").matmulRowsAs, .{rows_as});
 }
 
 pub fn matmulGrouped(res: *A, a: A, b: A, transposed_b: bool) c_int {
-    if (comptime split.call_cooler_extern) return cooler_call.call("route_matmulGrouped", .{res, a, b, transposed_b});
+    if (comptime split.call_cooler_extern) return cooler_call.callTyped("route_matmulGrouped", @TypeOf(matmulGrouped), .{res, a, b, transposed_b});
     return op2("matmul", res, a, b, @import("matmul.zig").matmulGrouped, .{transposed_b});
 }
 
 /// A new engine buffer of `dims`, unwritten (no dispatch): the result a block's rows fill through `matmulInto`.
 pub fn freshArray(res: *A, dims: []const c_int, dtype: mlx.mlx_dtype) c_int {
-    if (comptime split.call_cooler_extern) return cooler_call.call("route_freshArray", .{res, dims, dtype});
+    if (comptime split.call_cooler_extern) return cooler_call.callTyped("route_freshArray", @TypeOf(freshArray), .{res, dims, dtype});
     return put(res, core.fresh(dtype, dims) catch |e| return fail("fresh", e));
 }
 
 /// Writes `update` into engine-owned `dst.*` at `[start, stop)` (unit strides) in place and settles immediately so
 /// pending group scratch does not accumulate across groups. Engine-only: refuses non-engine destinations.
 pub fn writeSlice(dst: *A, update: A, start: []const c_int, stop: []const c_int) anyerror!void {
-    if (comptime split.call_cooler_extern) return cooler_call.call("route_writeSlice", .{dst, update, start, stop});
+    if (comptime split.call_cooler_extern) return cooler_call.callTyped("route_writeSlice", @TypeOf(writeSlice), .{dst, update, start, stop});
     if (!core.isOurs(dst.*)) return core.refusing("a slice write into a non-engine destination", error.TensorUnsupported);
     const up = blk: {
         var next = mlx.mlx_array_new();
@@ -1887,7 +1887,7 @@ pub fn writeSlice(dst: *A, update: A, start: []const c_int, stop: []const c_int)
 
 /// `matmul(a, b)` into `dst` (`matmul.matmulInto`).
 pub fn matmulInto(a: A, b: A, dst: A) c_int {
-    if (comptime split.call_cooler_extern) return cooler_call.call("route_matmulInto", .{a, b, dst});
+    if (comptime split.call_cooler_extern) return cooler_call.callTyped("route_matmulInto", @TypeOf(matmulInto), .{a, b, dst});
     const ta = core.take(a) catch |e| return fail("matmulInto", e);
     defer core.release(ta);
     const tb = core.take(b) catch |e| return fail("matmulInto", e);
@@ -2338,7 +2338,7 @@ pub fn mlx_put_along_axis(res: *A, a: A, indices: A, values: A, axis: c_int, _: 
 
 /// `mlx_put_along_axis` written into `a`'s own bytes (`ops.putAlongInPlace`): its caller holds the only handle of `a`.
 pub fn putAlongInPlace(a: A, indices: A, values: A, axis: c_int) core.Error!void {
-    if (comptime split.call_cooler_extern) return cooler_call.call("route_putAlongInPlace", .{a, indices, values, axis});
+    if (comptime split.call_cooler_extern) return cooler_call.callTyped("route_putAlongInPlace", @TypeOf(putAlongInPlace), .{a, indices, values, axis});
     const t = try core.take(a);
     defer core.release(t);
     const idx = try core.take(indices);
@@ -2394,13 +2394,13 @@ pub fn mlx_zeros(res: *A, dims: [*]const c_int, n: usize, dtype: mlx.mlx_dtype, 
 
 /// A buffer whose rows the caller writes before it reads them (`ops.reserve`): `mlx_zeros` without the fill.
 pub fn reserve(res: *A, dims: []const c_int, dtype: mlx.mlx_dtype) c_int {
-    if (comptime split.call_cooler_extern) return cooler_call.call("route_reserve", .{res, dims, dtype});
+    if (comptime split.call_cooler_extern) return cooler_call.callTyped("route_reserve", @TypeOf(reserve), .{res, dims, dtype});
     return put(res, ops.reserve(dims, dtype) catch |e| return fail("reserve", e));
 }
 
 /// `mlx_zeros` written on the GPU (`ops.zerosOnGpu`), off the host ring.
 pub fn zerosOnGpu(res: *A, dims: []const c_int, dtype: mlx.mlx_dtype) c_int {
-    if (comptime split.call_cooler_extern) return cooler_call.call("route_zerosOnGpu", .{res, dims, dtype});
+    if (comptime split.call_cooler_extern) return cooler_call.callTyped("route_zerosOnGpu", @TypeOf(zerosOnGpu), .{res, dims, dtype});
     return put(res, ops.zerosOnGpu(dims, dtype) catch |e| return fail("zeros_gpu", e));
 }
 

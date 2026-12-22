@@ -479,3 +479,59 @@ test "mlx.routed_ops and shared tensor/types ABI match across mlx, storage, api,
         if (@typeInfo(metallib_host.tensor.mlx_dtype).@"enum".tag_type != c_int) @compileError("metallib_trellis_host.mlx_dtype backing int != c_int");
     }
 }
+
+test "cooler_call: 1-to-1 symbol_names parity with cooler_unit.fns (496 entries) and abiSigHex discrimination" {
+    const cooler_call = @import("cooler_call.zig");
+    const cooler_unit = @import("cooler_unit.zig");
+
+    comptime cooler_unit.verifyExports();
+    const sym_decls = comptime std.meta.declarations(cooler_call.symbol_names);
+    const fn_decls = comptime std.meta.declarations(cooler_unit.fns);
+    try std.testing.expectEqual(@as(usize, 496), sym_decls.len);
+    try std.testing.expectEqual(sym_decls.len, fn_decls.len);
+
+    // `unit_call.abiSigHex` is deterministic and discriminates param count, param layout, return
+    // payload, and error-union status.
+    try std.testing.expectEqualStrings(&unit_call.abiSigHex(fn (u32) void), &unit_call.abiSigHex(fn (u32) void));
+    try std.testing.expect(!std.mem.eql(u8, &unit_call.abiSigHex(fn (u32) void), &unit_call.abiSigHex(fn (u64) void)));
+    try std.testing.expect(!std.mem.eql(u8, &unit_call.abiSigHex(fn (u32) void), &unit_call.abiSigHex(fn (u32, u32) void)));
+    try std.testing.expect(!std.mem.eql(u8, &unit_call.abiSigHex(fn (u32) u32), &unit_call.abiSigHex(fn (u32) anyerror!u32)));
+    try std.testing.expect(!std.mem.eql(u8, &unit_call.abiSigHex(fn (u32) u32), &unit_call.abiSigHex(fn (u32) u64)));
+}
+
+test "err_name: centralized Known binary-search lookup round-trips every Known error and handles edge cases" {
+    @setEvalBranchQuota(50_000);
+    err_name.clearLast();
+    const all_known = comptime @typeInfo(err_name.Known).error_set.error_names.?;
+    var seen_indices: [all_known.len]bool = @splat(false);
+    inline for (all_known) |ename| {
+        const expected = @field(err_name.Known, ename);
+        const idx = err_name.lookupKnownIndex(ename);
+        try std.testing.expect(idx < all_known.len);
+        try std.testing.expect(!seen_indices[idx]);
+        seen_indices[idx] = true;
+        try std.testing.expectEqual(expected, err_name.toError(ename));
+        try std.testing.expectEqual(@as(?err_name.Known, expected), err_name.tryToErrorSet(err_name.Known, ename));
+    }
+    for (seen_indices) |s| try std.testing.expect(s);
+    try std.testing.expectEqualStrings("", err_name.last());
+
+    // Empty and unknown names map to EngineFailed and preserve exact name in last().
+    try std.testing.expectEqual(std.math.maxInt(u16), err_name.lookupKnownIndex(""));
+    try std.testing.expectEqual(std.math.maxInt(u16), err_name.lookupKnownIndex("AaaBeforeFirst"));
+    try std.testing.expectEqual(std.math.maxInt(u16), err_name.lookupKnownIndex("ZzzAfterLast"));
+    try std.testing.expectEqual(@as(?err_name.Known, null), err_name.tryToErrorSet(err_name.Known, "NonExistentErr"));
+    try std.testing.expectEqualStrings("", err_name.last());
+
+    // 1-element SortedErrorTable boundary cases.
+    const OnlyOne = error{OnlyOne};
+    try std.testing.expectEqual(@as(?OnlyOne, null), err_name.tryToErrorSet(OnlyOne, ""));
+    try std.testing.expectEqual(@as(?OnlyOne, null), err_name.tryToErrorSet(OnlyOne, "Aaa"));
+    try std.testing.expectEqual(@as(?OnlyOne, error.OnlyOne), err_name.tryToErrorSet(OnlyOne, "OnlyOne"));
+    try std.testing.expectEqual(@as(?OnlyOne, null), err_name.tryToErrorSet(OnlyOne, "Zzz"));
+    try std.testing.expectEqualStrings("", err_name.last());
+
+    const empty_set_res = err_name.toErrorSet(error{}, "AnyError");
+    try std.testing.expectEqual(error.EngineFailed, empty_set_res);
+    try std.testing.expectEqualStrings("AnyError", err_name.last());
+}

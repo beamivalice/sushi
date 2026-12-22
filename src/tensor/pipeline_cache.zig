@@ -38,13 +38,13 @@ pub const Archive = metal.BinaryArchive;
 var archive_temp_seq = std.atomic.Value(u32).init(0);
 
 pub fn openArchive(path: [:0]const u8) metal.Error!Archive {
-    if (comptime split.call_cooler_extern) return cooler_call.call("pc_openArchive", .{path});
+    if (comptime split.call_cooler_extern) return cooler_call.callTyped("pc_openArchive", @TypeOf(openArchive), .{path});
     const dev = try metal.device();
     return dev.newBinaryArchive(path);
 }
 
 pub fn lastMetalError() []const u8 {
-    if (comptime split.call_cooler_extern) return cooler_call.call("pc_lastMetalError", .{});
+    if (comptime split.call_cooler_extern) return cooler_call.callTyped("pc_lastMetalError", @TypeOf(lastMetalError), .{});
     return metal.lastError();
 }
 
@@ -62,7 +62,7 @@ fn serializeMetalArchive(archive: Archive, tmp_path: [:0]const u8) !void {
 
 /// Builds and atomically writes an `MTLBinaryArchive` at `path` for every stock/specialized recipe in `recipes`.
 pub fn writeArchive(io_in: std.Io, recipes: []const Recipe, path: [:0]const u8) anyerror!usize {
-    if (comptime split.call_cooler_extern) return cooler_call.call("pc_writeArchive", .{ io_in, recipes, path });
+    if (comptime split.call_cooler_extern) return cooler_call.callTyped("pc_writeArchive", @TypeOf(writeArchive), .{ io_in, recipes, path });
     const io = io_util.local(io_in);
     const dev = try metal.device();
     const lib = try stock.lib(dev);
@@ -145,14 +145,14 @@ pub const Job = struct {
 
 /// Starts making the pipelines of `recipes` on up to `threads` threads. The recipes outlive `finish`.
 pub fn start(recipes: []const Recipe, threads: usize) anyerror!*Job {
-    if (comptime split.call_cooler_extern) return cooler_call.call("pc_start", .{ recipes, threads });
+    if (comptime split.call_cooler_extern) return cooler_call.callTyped("pc_start", @TypeOf(start), .{ recipes, threads });
     return startWithArchive(recipes, threads, null);
 }
 
 /// `start` backed by an optional `MTLBinaryArchive` (`archive` must outlive `finish`).
 /// Recipes already loaded in `stock` are skipped before spawning workers so in-process reloads avoid duplicate Metal work.
 pub fn startWithArchive(recipes: []const Recipe, threads: usize, archive: ?Archive) anyerror!*Job {
-    if (comptime split.call_cooler_extern) return cooler_call.call("pc_startWithArchive", .{ recipes, threads, archive });
+    if (comptime split.call_cooler_extern) return cooler_call.callTyped("pc_startWithArchive", @TypeOf(startWithArchive), .{ recipes, threads, archive });
     const dev = try metal.device();
     const skip = try gpa.alloc(bool, recipes.len);
     errdefer gpa.free(skip);
@@ -187,7 +187,7 @@ pub fn startWithArchive(recipes: []const Recipe, threads: usize, archive: ?Archi
 
 /// Waits for the workers and installs what they made. A recipe that did not make is counted and named, not installed.
 pub fn finish(job: *Job) Report {
-    if (comptime split.call_cooler_extern) return cooler_call.call("pc_finish", .{job});
+    if (comptime split.call_cooler_extern) return cooler_call.callTyped("pc_finish", @TypeOf(finish), .{job});
     for (job.handles[0..job.started]) |t| t.join();
     defer {
         gpa.free(job.handles);
@@ -226,7 +226,7 @@ pub fn finish(job: *Job) Report {
 
 /// Cancels/joins a running job without installing its pipelines (for error unwind paths).
 pub fn abort(job: *Job) void {
-    if (comptime split.call_cooler_extern) return cooler_call.call("pc_abort", .{job});
+    if (comptime split.call_cooler_extern) return cooler_call.callTyped("pc_abort", @TypeOf(abort), .{job});
     for (job.handles[0..job.started]) |t| t.join();
     for (job.pipelines) |made| if (made) |p| p.release();
     gpa.free(job.handles);

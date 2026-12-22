@@ -80,7 +80,7 @@ var exact_f32: bool = false;
 /// For a forward whose f32 products are held to f32: every product, gathered product and attention of f32 operands
 /// the engine runs until `ExactF32.end` keeps f32 tiles.
 pub fn exactF32() ExactF32 {
-    if (comptime split.call_cooler_extern) return cooler_call.call("matmul_exactF32", .{});
+    if (comptime split.call_cooler_extern) return cooler_call.callTyped("matmul_exactF32", @TypeOf(exactF32), .{});
     const was = exact_f32;
     exact_f32 = true;
     return .{ .was = was };
@@ -90,7 +90,7 @@ pub const ExactF32 = struct {
     was: bool,
 
     pub fn end(self: ExactF32) void {
-        if (comptime split.call_cooler_extern) return cooler_call.call("matmul_exactF32End", .{self});
+        if (comptime split.call_cooler_extern) return cooler_call.callTyped("matmul_exactF32End", @TypeOf(end), .{self});
         exact_f32 = self.was;
     }
 };
@@ -98,7 +98,7 @@ pub const ExactF32 = struct {
 /// Replaces `exact_f32` with `on` and returns its previous value (used by `core.suspendExecution`/`resumeExecution`
 /// so a suspended forward's `exactF32` scope never leaks into hosted narrow executions).
 pub fn swapExactF32(on: bool) bool {
-    if (comptime split.call_cooler_extern) return cooler_call.call("matmul_swapExactF32", .{on});
+    if (comptime split.call_cooler_extern) return cooler_call.callTyped("matmul_swapExactF32", @TypeOf(swapExactF32), .{on});
     const was = exact_f32;
     exact_f32 = on;
     return was;
@@ -106,7 +106,7 @@ pub fn swapExactF32(on: bool) bool {
 
 /// The GPU as the profile gives it, so a withheld unit or a test's profile is the engine's too.
 pub fn gpu() Error!Gpu {
-    if (comptime split.call_cooler_extern) return cooler_call.call("matmul_gpu", .{});
+    if (comptime split.call_cooler_extern) return cooler_call.callTyped("matmul_gpu", @TypeOf(gpu), .{});
     const p = device.current();
     if (tf32_known == null) {
         tf32_known = tf32EnabledFromEnv();
@@ -124,7 +124,7 @@ pub fn cacheTf32ForTest(v: ?bool) void {
 /// Reads TF32 again from `SUSHI_ENABLE_TF32` (legacy `MLX_ENABLE_TF32`).
 /// True when f32 products run on TF32 tiles (only a chip with the units has them).
 pub fn rereadTf32() Error!bool {
-    if (comptime split.call_cooler_extern) return cooler_call.call("matmul_rereadTf32", .{});
+    if (comptime split.call_cooler_extern) return cooler_call.callTyped("matmul_rereadTf32", @TypeOf(rereadTf32), .{});
     tf32_known = if (builtin.is_test and mlx_tf32_for_test != null)
         mlx_tf32_for_test.?
     else
@@ -135,7 +135,7 @@ pub fn rereadTf32() Error!bool {
 
 /// Whether the GPU has the matrix units NAX kernels run on.
 pub fn matrixUnits() bool {
-    if (comptime split.call_cooler_extern) return cooler_call.call("matmul_matrixUnits", .{});
+    if (comptime split.call_cooler_extern) return cooler_call.callTyped("matmul_matrixUnits", @TypeOf(matrixUnits), .{});
     return (gpu() catch return false).nax;
 }
 
@@ -147,7 +147,7 @@ pub fn tf32Enabled() bool {
 
 /// Whether f32 products run on the matrix units' TF32 tiles.
 pub fn tf32Units() bool {
-    if (comptime split.call_cooler_extern) return cooler_call.call("matmul_tf32Units", .{});
+    if (comptime split.call_cooler_extern) return cooler_call.callTyped("matmul_tf32Units", @TypeOf(tf32Units), .{});
     const g = gpu() catch return false;
     return g.nax and g.tf32;
 }
@@ -241,7 +241,7 @@ fn letter(yes: bool) u8 {
 /// `a @ b` as MLX's `matmul` gives it: a 1-D operand is a row or a column for the product, batch axes broadcast,
 /// and a batched `a` against one matrix is flattened into rows.
 pub fn matmul(a_in: *Tensor, b_in: *Tensor) Error!*Tensor {
-    if (comptime split.call_cooler_extern) return cooler_call.call("matmul_matmul", .{ a_in, b_in });
+    if (comptime split.call_cooler_extern) return cooler_call.callTyped("matmul_matmul", @TypeOf(matmul), .{ a_in, b_in });
     return matmulImpl(a_in, b_in, null);
 }
 
