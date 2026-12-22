@@ -294,7 +294,7 @@ pub fn linearExpanded(s: mlx.mlx_stream, x: mlx.mlx_array, p: root.Proj, dec: ex
 }
 
 /// Projects `x` `[rows, in]` (`17..32` rows) through two independent one-bank STQ linears `(a, b)` sharing `dec`,
-/// deduplicating `prepareIndexedI8(x)` into one `sushi_exl3_token_pair_unsorted_i8` dispatch.
+/// deduplicating `prepareIndexedI8(x)` into one `sushi_trellis_token_pair_unsorted_i8` dispatch.
 /// Returns null, with nothing launched, when the row-32 INT8 pair path does not serve `(a, b)`.
 pub fn linearPairSharedI8(s: mlx.mlx_stream, x: mlx.mlx_array, a: root.Proj, b: root.Proj, dec_a: exl3.Decode, dec_b: exl3.Decode, opts: Opts) anyerror!?[2]mlx.mlx_array {
     if (comptime trellis_call.remote) return trellis_call.call("linear_linearPairSharedI8", .{s, x, a, b, dec_a, dec_b, opts});

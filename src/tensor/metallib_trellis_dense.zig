@@ -1,18 +1,18 @@
 //! EXL3 dense / trunk / multi-row metallib compilation units:
-//!   - `exl3_rows_simd`: `project_rows` SIMD kernels + all 7 `rows_finish*` kernels
-//!   - `exl3_gemm_nax`:  NAX prefill GEMMs (`gemm_nax[_tm|_ref|_i8]`, `trunk_dense_nax[_i8]`, `prefill_grid_transpose`)
-//!   - `exl3_rows_nax`:  `project_rows` NAX kernels (`rows_nax`, `_dyn`, `_pend`, `_thru`, `_thru_counted*`)
+//!   - `trellis_rows_simd`: `project_rows` SIMD kernels + all 7 `rows_finish*` kernels
+//!   - `trellis_gemm_nax`:  NAX prefill GEMMs (`gemm_nax[_tm|_ref|_i8]`, `trunk_dense_nax[_i8]`, `prefill_grid_transpose`)
+//!   - `trellis_rows_nax`:  `project_rows` NAX kernels (`rows_nax`, `_dyn`, `_pend`, `_thru`, `_thru_counted*`)
 const std = @import("std");
 const custom = @import("metallib_custom.zig");
-const common = @import("metallib_exl3_common.zig");
-const exl3_mod = @import("sushi_trellis");
-const src_f16 = exl3_mod.kernels_source_f16;
-const src_i8 = exl3_mod.kernels_source_i8;
-const rg_kernels = exl3_mod.rate_groups_kernels;
-const project_rows = exl3_mod.project_rows;
-const trunk_gemm = exl3_mod.trunk_gemm;
-const prefill_grid = exl3_mod.prefill_grid;
-const stq_embed = exl3_mod.stq_embed;
+const common = @import("metallib_trellis_common.zig");
+const trellis_mod = @import("sushi_trellis");
+const src_f16 = trellis_mod.kernels_source_f16;
+const src_i8 = trellis_mod.kernels_source_i8;
+const rg_kernels = trellis_mod.rate_groups_kernels;
+const project_rows = trellis_mod.project_rows;
+const trunk_gemm = trellis_mod.trunk_gemm;
+const prefill_grid = trellis_mod.prefill_grid;
+const stq_embed = trellis_mod.stq_embed;
 const KernelSpec = custom.KernelSpec;
 const InputSlot = custom.InputSlot;
 const CtVal = custom.CtVal;
@@ -40,13 +40,13 @@ fn srcRows(comptime raw: []const u8, comptime kind: common.RowsSourceKind, compt
                 tr = try common.replaceOnceAlloc(a, tr,
                     \\        for (uint c = 0u; c < 4u; c++) {
                     \\          const uint col = col0 * 32u + ct * 16u + uint(origin.x) + c;
-                    \\          exl3_store(y + (size_t)(row * uint(NSPLIT) + split) * uint(ODIM) + ot0 * TILE + col, exl3_out(float(destination[ct * 8u + 4u * h + c])));
+                    \\          trellis_store(y + (size_t)(row * uint(NSPLIT) + split) * uint(ODIM) + ot0 * TILE + col, trellis_out(float(destination[ct * 8u + 4u * h + c])));
                     \\        }
                 ,
                     \\        const uint col = col0 * 32u + ct * 16u + uint(origin.x);
                     \\        const size_t off = (size_t)(row * uint(NSPLIT) + split) * uint(ODIM) + ot0 * TILE + col;
                     \\        float4 v;
-                    \\        for (uint c = 0u; c < 4u; c++) v[c] = exl3_out(float(destination[ct * 8u + 4u * h + c]));
+                    \\        for (uint c = 0u; c < 4u; c++) v[c] = trellis_out(float(destination[ct * 8u + 4u * h + c]));
                     \\        ((device float4 *)y)[off >> 2u] = v;
                 );
             }
@@ -116,24 +116,24 @@ fn srcRowsFinishFc(comptime raw: []const u8, comptime kind: RowsFinishFcKind) ?c
                         \\const float o3 = sushi_fc_round(v.w * psc * float(svh[b + 96u]), OutT_DT);
                     );
                     s = try common.replaceOnceAlloc(a, s,
-                        \\  device OutT *yr = y + exl3_seg_at(r, b, uint(ROWS), uint(ODIM), uint(SB1), uint(SB2), uint(SB3));
+                        \\  device OutT *yr = y + trellis_seg_at(r, b, uint(ROWS), uint(ODIM), uint(SB1), uint(SB2), uint(SB3));
                         \\  yr[0] = o0;
                         \\  yr[32] = o1;
                         \\  yr[64] = o2;
                         \\  yr[96] = o3;
                     ,
-                        \\  const size_t yoff = exl3_seg_at(r, b, uint(ROWS), uint(ODIM), uint(SB1), uint(SB2), uint(SB3));
+                        \\  const size_t yoff = trellis_seg_at(r, b, uint(ROWS), uint(ODIM), uint(SB1), uint(SB2), uint(SB3));
                         \\  sushi_fc_st(y, yoff, o0, OutT_DT);
                         \\  sushi_fc_st(y, yoff + 32u, o1, OutT_DT);
                         \\  sushi_fc_st(y, yoff + 64u, o2, OutT_DT);
                         \\  sushi_fc_st(y, yoff + 96u, o3, OutT_DT);
                     );
                     s = try common.replaceOnceAlloc(a, s,
-                        \\  device OutT *yr = y + exl3_seg_at(r, c0, uint(ROWS), uint(ODIM), uint(SB1), uint(SB2), uint(SB3));
+                        \\  device OutT *yr = y + trellis_seg_at(r, c0, uint(ROWS), uint(ODIM), uint(SB1), uint(SB2), uint(SB3));
                         \\  for (int i = 0; i < 4; i++) yr[i] = w[c0 + uint(i)] * OutT(tx[i] * inv_mean[0]);
                     ,
-                        \\  const size_t yoff = exl3_seg_at(r, c0, uint(ROWS), uint(ODIM), uint(SB1), uint(SB2), uint(SB3));
-                        \\  for (int i = 0; i < 4; i++) sushi_fc_st(y, yoff + uint(i), exl3_fc_mul_round(sushi_fc_ld(w, c0 + uint(i), OutT_DT), tx[i] * inv_mean[0], OutT_DT), OutT_DT);
+                        \\  const size_t yoff = trellis_seg_at(r, c0, uint(ROWS), uint(ODIM), uint(SB1), uint(SB2), uint(SB3));
+                        \\  for (int i = 0; i < 4; i++) sushi_fc_st(y, yoff + uint(i), trellis_fc_mul_round(sushi_fc_ld(w, c0 + uint(i), OutT_DT), tx[i] * inv_mean[0], OutT_DT), OutT_DT);
                     );
                 },
                 .rms_thru => {
@@ -145,7 +145,7 @@ fn srcRowsFinishFc(comptime raw: []const u8, comptime kind: RowsFinishFcKind) ?c
                     );
                 },
                 .rms_ring => {
-                    s = try common.replaceOptAlloc(a, s, "sizeof(OutT)", "exl3_dt_bytes(OutT_DT)");
+                    s = try common.replaceOptAlloc(a, s, "sizeof(OutT)", "trellis_dt_bytes(OutT_DT)");
                     s = try common.replaceOnceAlloc(
                         a,
                         s,
@@ -157,13 +157,13 @@ fn srcRowsFinishFc(comptime raw: []const u8, comptime kind: RowsFinishFcKind) ?c
                         \\  for (int i = 0; i < 4; i++) qr[i] = w[c0 + uint(i)] * OutT(tx[i] * inv_mean[0]);
                     ,
                         \\  const size_t qoff = (size_t)r * uint(NORM) + c0;
-                        \\  for (int i = 0; i < 4; i++) sushi_fc_st(qout, qoff + uint(i), exl3_fc_mul_round(sushi_fc_ld(w, c0 + uint(i), OutT_DT), tx[i] * inv_mean[0], OutT_DT), OutT_DT);
+                        \\  for (int i = 0; i < 4; i++) sushi_fc_st(qout, qoff + uint(i), trellis_fc_mul_round(sushi_fc_ld(w, c0 + uint(i), OutT_DT), tx[i] * inv_mean[0], OutT_DT), OutT_DT);
                     );
                     s = try common.replaceOnceAlloc(
                         a,
                         s,
                         "for (int i = 0; i < 4; i++) kv[i] = float(kw[kt * 4u + uint(i)] * OutT(tx[i] * inv));",
-                        "for (int i = 0; i < 4; i++) kv[i] = exl3_fc_mul_round(sushi_fc_ld(kw, kt * 4u + uint(i), OutT_DT), tx[i] * inv, OutT_DT);",
+                        "for (int i = 0; i < 4; i++) kv[i] = trellis_fc_mul_round(sushi_fc_ld(kw, kt * 4u + uint(i), OutT_DT), tx[i] * inv, OutT_DT);",
                     );
                     s = try common.replaceOnceAlloc(a, s,
                         \\      kv[i] = float(OutT(x1 * cs - x2 * sn));
@@ -188,13 +188,13 @@ fn srcRowsFinishFc(comptime raw: []const u8, comptime kind: RowsFinishFcKind) ?c
 
 fn srcDenseRow32I8Fc(a: std.mem.Allocator, _: usize) ![]const u8 {
     const clean = try common.fcCleanSource(a, src_i8.DENSE_ROW32_I8_FOLD_COLUMNS);
-    const fc_y = try common.replaceExl3StoreFc(a, clean, "Y_DT");
+    const fc_y = try common.replaceTrellisStoreFc(a, clean, "Y_DT");
     return common.fcSingleRateNhw(a, fc_y);
 }
 
 pub const rows_finish_specs = [_]KernelSpec{
     .{
-        .name = "sushi_exl3_rows_finish",
+        .name = "sushi_trellis_rows_finish",
         .header = common.ROWS_HELPERS_FC,
         .source_fn = srcRowsFinishFc(project_rows.ROWS_FINISH_SOURCE, .plain),
         .inputs = &.{ common.inSlot("part", common.fix(.float32)), common.inSlot("svh", common.fix(.float16)) },
@@ -202,7 +202,7 @@ pub const rows_finish_specs = [_]KernelSpec{
         .params = &.{ .{ .name = "OutT", .kind = .fc_dtype, .dtypes = &common.floats }, common.fcInt("ODIM"), common.fcInt("ROWS"), common.fcInt("NSPLIT"), common.fcInt("SB1"), common.fcInt("SB2"), common.fcInt("SB3") },
     },
     .{
-        .name = "sushi_exl3_rows_finish_thru",
+        .name = "sushi_trellis_rows_finish_thru",
         .header = common.ROWS_HELPERS_FC,
         .source = project_rows.ROWS_FINISH_THRU_SOURCE,
         .inputs = &.{ common.inSlot("part", common.fix(.float32)), common.inSlot("svh", common.fix(.float16)) },
@@ -210,7 +210,7 @@ pub const rows_finish_specs = [_]KernelSpec{
         .params = &.{ .{ .name = "OutT", .kind = .ct_dtype, .dtypes = &.{.bfloat16} }, common.fcInt("ODIM"), common.fcInt("ROWS"), common.fcInt("NSPLIT"), common.fcInt("SB1"), common.fcInt("SB2"), common.fcInt("SB3") },
     },
     .{
-        .name = "sushi_exl3_rows_finish_dyn",
+        .name = "sushi_trellis_rows_finish_dyn",
         .header = common.ROWS_HELPERS_FC,
         .source_fn = srcRowsFinishFc(project_rows.ROWS_FINISH_DYN_SOURCE, .plain),
         .inputs = &.{ common.inSlot("part", common.fix(.float32)), common.inSlot("svh", common.fix(.float16)) },
@@ -218,7 +218,7 @@ pub const rows_finish_specs = [_]KernelSpec{
         .params = &.{ .{ .name = "OutT", .kind = .fc_dtype, .dtypes = &common.floats }, common.fcInt("ODIM"), common.fcInt("ROWS"), common.fcInt("NSPLIT"), common.fcInt("SB1"), common.fcInt("SB2"), common.fcInt("SB3") },
     },
     .{
-        .name = "sushi_exl3_rows_finish_rms",
+        .name = "sushi_trellis_rows_finish_rms",
         .header = common.ROWS_HELPERS_FC,
         .source_fn = srcRowsFinishFc(project_rows.ROWS_FINISH_RMS_SOURCE, .rms),
         .inputs = &.{ common.inSlot("part", common.fix(.float32)), common.inSlot("svh", common.fix(.float16)), common.inSlot("w", common.par("OutT")), common.inSlot("eps", common.fix(.float32)) },
@@ -227,7 +227,7 @@ pub const rows_finish_specs = [_]KernelSpec{
         .fc_filter = common.capRmsNorm,
     },
     .{
-        .name = "sushi_exl3_rows_finish_rms_thru",
+        .name = "sushi_trellis_rows_finish_rms_thru",
         .header = common.ROWS_HELPERS_FC,
         .source_fn = srcRowsFinishFc(project_rows.ROWS_FINISH_RMS_THRU_SOURCE, .rms_thru),
         .inputs = &.{ common.inSlot("part", common.fix(.float32)), common.inSlot("svh", common.fix(.float16)), common.inSlot("w", common.par("W")), common.inSlot("eps", common.fix(.float32)) },
@@ -236,7 +236,7 @@ pub const rows_finish_specs = [_]KernelSpec{
         .fc_filter = common.capRmsNorm,
     },
     .{
-        .name = "sushi_exl3_rows_finish_rms_ring",
+        .name = "sushi_trellis_rows_finish_rms_ring",
         .header = common.ROWS_RING_HELPERS_FC,
         .source_fn = srcRowsFinishFc(project_rows.ROWS_FINISH_RMS_RING_SOURCE, .rms_ring),
         .inputs = &.{
@@ -254,7 +254,7 @@ pub const rows_finish_specs = [_]KernelSpec{
         .fc_filter = common.capRmsRing,
     },
     .{
-        .name = "sushi_exl3_rows_finish_rms_ring_ip",
+        .name = "sushi_trellis_rows_finish_rms_ring_ip",
         .header = if (custom.is_codegen) common.ROWS_RING_HELPERS_FC else "",
         .source_fn = srcRowsFinishFc(project_rows.ROWS_FINISH_RMS_RING_IP_SOURCE, .rms_ring),
         .inputs = &.{
@@ -271,7 +271,7 @@ pub const rows_finish_specs = [_]KernelSpec{
         .fc_filter = common.capRmsRing,
     },
     .{
-        .name = "sushi_exl3_rows_finish_rope",
+        .name = "sushi_trellis_rows_finish_rope",
         .header = common.ROWS_HELPERS_FC,
         .source_fn = srcRowsFinishFc(project_rows.ROWS_FINISH_ROPE_SOURCE, .rope),
         .inputs = &.{ common.inSlot("part", common.fix(.float32)), common.inSlot("svh", common.fix(.float16)), common.inSlot("freqs", common.fix(.float32)), common.inSlot("pos", common.fix(.int32)) },
@@ -279,7 +279,7 @@ pub const rows_finish_specs = [_]KernelSpec{
         .params = &.{ .{ .name = "OutT", .kind = .fc_dtype, .dtypes = &common.floats }, common.fcInt("ODIM"), common.fcInt("NSPLIT"), common.fcInt("HD"), common.fcInt("RD") },
     },
     .{
-        .name = "sushi_exl3_rows_finish_row_major",
+        .name = "sushi_trellis_rows_finish_row_major",
         .header = common.ROWS_HELPERS_FC,
         .source_fn = srcRowsFinishFc(project_rows.ROWS_FINISH_ROW_MAJOR_SOURCE, .plain),
         .inputs = &.{ common.inSlot("part", common.fix(.float32)), common.inSlot("svh", common.fix(.float16)) },
@@ -287,7 +287,7 @@ pub const rows_finish_specs = [_]KernelSpec{
         .params = &.{ .{ .name = "OutT", .kind = .fc_dtype, .dtypes = &common.floats }, common.fcInt("ODIM"), common.fcInt("ROWS"), common.fcInt("NSPLIT"), common.fcInt("SB1"), common.fcInt("SB2"), common.fcInt("SB3"), common.fcInt("GRP") },
     },
     .{
-        .name = "sushi_exl3_rows_finish_expand",
+        .name = "sushi_trellis_rows_finish_expand",
         .header = common.ROWS_HELPERS_FC,
         .source_fn = srcRowsFinishFc(project_rows.ROWS_FINISH_EXPAND_SOURCE, .expand),
         .inputs = &.{ common.inSlot("part", common.fix(.float32)), common.inSlot("svh", common.fix(.float16)), common.inSlot("x", common.par("OutT")), common.inSlot("post", common.fix(.float32)), common.inSlot("comb", common.fix(.float32)) },
@@ -297,7 +297,7 @@ pub const rows_finish_specs = [_]KernelSpec{
     },
 };
 
-/// Shared STQ embedding gather kernels (`src/exl3/stq_embed.zig`): one set of PSOs across all STQ archs.
+/// Shared STQ embedding gather kernels (`src/trellis/stq_embed.zig`): one set of PSOs across all STQ archs.
 pub const stq_embed_specs = [_]KernelSpec{
     .{
         .name = stq_embed.COLS_KERNEL_NAME,
@@ -461,11 +461,11 @@ fn foldColumnRowsSpecs(comptime list: []const KernelSpec, comptime bases: []cons
     return result;
 }
 
-pub const rows_simd_specs = foldColumnRowsSpecs(&rows_simd_base, &.{"sushi_exl3_rows"});
+pub const rows_simd_specs = foldColumnRowsSpecs(&rows_simd_base, &.{"sushi_trellis_rows"});
 const rows_simd_base = [_]KernelSpec{
     .{
-        .name = "sushi_exl3_rows",
-        .header_fn = custom.codegenFn(common.exl3HeaderFn),
+        .name = "sushi_trellis_rows",
+        .header_fn = custom.codegenFn(common.trellisHeaderFn),
         .source_arg = common.hdr_codec_rows_simd,
         .source_fn = srcRows(project_rows.ROWS_SOURCE, .simd, false, .{ .x_dt = "OutT_DT", .y_dt = "Y_DT", .out_dt = "OutT_DT" }),
         .inputs = &rows_ins,
@@ -491,8 +491,8 @@ const rows_simd_base = [_]KernelSpec{
         .filter = rowsSimdFilter,
     },
     .{
-        .name = "sushi_exl3_rows_pend",
-        .header_fn = custom.codegenFn(common.exl3HeaderFn),
+        .name = "sushi_trellis_rows_pend",
+        .header_fn = custom.codegenFn(common.trellisHeaderFn),
         .source_arg = common.hdr_codec_rows_simd,
         .source_fn = srcRows(project_rows.ROWS_PEND_SOURCE, .simd, false, .{ .y_dt = "Y_DT", .out_dt = "OutT_DT", .xt_dt = "XT_DT" }),
         .inputs = &rows_pend_ins,
@@ -521,8 +521,8 @@ const rows_simd_base = [_]KernelSpec{
         .filter = rowsSimdPendFilter,
     },
     .{
-        .name = "sushi_exl3_rows_thru",
-        .header_fn = custom.codegenFn(common.exl3HeaderFn),
+        .name = "sushi_trellis_rows_thru",
+        .header_fn = custom.codegenFn(common.trellisHeaderFn),
         .source_arg = common.hdr_codec_rows_simd,
         .source_fn = srcRows(project_rows.ROWS_THRU_SOURCE, .simd, false, .{ .x_dt = "X_DT" }),
         .inputs = &rows_thru_ins,
@@ -548,8 +548,8 @@ const rows_simd_base = [_]KernelSpec{
         .filter = rowsSimdThruFilter,
     },
     .{
-        .name = "sushi_exl3_rows_thru_counted",
-        .header_fn = custom.codegenFn(common.exl3HeaderFn),
+        .name = "sushi_trellis_rows_thru_counted",
+        .header_fn = custom.codegenFn(common.trellisHeaderFn),
         .source_arg = common.hdr_codec_rows_simd_cnt,
         .source_fn = srcRows(project_rows.ROWS_THRU_COUNTED_SOURCE, .simd, true, .{ .x_dt = "X_DT", .out_dt = "OutT_DT", .fin_dt = "FIN_DT" }),
         .inputs = &rows_cnt_x_ins,
@@ -576,8 +576,8 @@ const rows_simd_base = [_]KernelSpec{
         .filter = rowsSimdCountedFilter,
     },
     .{
-        .name = "sushi_exl3_rows_thru_counted_rms",
-        .header_fn = custom.codegenFn(common.exl3HeaderFn),
+        .name = "sushi_trellis_rows_thru_counted_rms",
+        .header_fn = custom.codegenFn(common.trellisHeaderFn),
         .source_arg = common.hdr_codec_rows_simd_cnt,
         .source_fn = srcRows(project_rows.ROWS_THRU_COUNTED_RMS_SOURCE, .simd, true, .{ .w_dt = "W_DT" }),
         .inputs = &rows_cnt_rms_ins,
@@ -603,8 +603,8 @@ const rows_simd_base = [_]KernelSpec{
         .filter = rowsSimdCountedFilter,
     },
     .{
-        .name = "sushi_exl3_rows_thru_counted_pair",
-        .header_fn = custom.codegenFn(common.exl3HeaderFn),
+        .name = "sushi_trellis_rows_thru_counted_pair",
+        .header_fn = custom.codegenFn(common.trellisHeaderFn),
         .source_arg = common.hdr_codec_rows_simd_cnt,
         .source_fn = srcRows(project_rows.ROWS_THRU_COUNTED_PAIR_SOURCE, .simd, true, .{}),
         .inputs = &rows_cnt_pair_ins,
@@ -630,8 +630,8 @@ const rows_simd_base = [_]KernelSpec{
     },
     // Pure-SIMD `simdgroup_matrix<half,8,8>` dense multi-row kernels (1..16 rows, TGRP=4, KPH=1)
     .{
-        .name = "sushi_exl3_rows_smat",
-        .header_fn = custom.codegenFn(common.exl3HeaderFn),
+        .name = "sushi_trellis_rows_smat",
+        .header_fn = custom.codegenFn(common.trellisHeaderFn),
         .source_arg = common.hdr_codec_rows_smat,
         .source_fn = srcRows(project_rows.ROWS_SMAT_SOURCE, .smat, false, .{ .x_dt = "OutT_DT", .y_dt = "Y_DT", .out_dt = "OutT_DT" }),
         .inputs = &rows_ins,
@@ -656,8 +656,8 @@ const rows_simd_base = [_]KernelSpec{
         },
     },
     .{
-        .name = "sushi_exl3_rows_smat_dyn",
-        .header_fn = custom.codegenFn(common.exl3HeaderFn),
+        .name = "sushi_trellis_rows_smat_dyn",
+        .header_fn = custom.codegenFn(common.trellisHeaderFn),
         .source_arg = common.hdr_codec_rows_smat,
         .source_fn = srcRows(project_rows.ROWS_SMAT_DYN_SOURCE, .smat, false, .{ .x_dt = "OutT_DT", .y_dt = "Y_DT", .out_dt = "OutT_DT" }),
         .inputs = &rows_ins,
@@ -682,8 +682,8 @@ const rows_simd_base = [_]KernelSpec{
         },
     },
     .{
-        .name = "sushi_exl3_rows_smat_pend",
-        .header_fn = custom.codegenFn(common.exl3HeaderFn),
+        .name = "sushi_trellis_rows_smat_pend",
+        .header_fn = custom.codegenFn(common.trellisHeaderFn),
         .source_arg = common.hdr_codec_rows_smat,
         .source_fn = srcRows(project_rows.ROWS_SMAT_PEND_SOURCE, .smat, false, .{ .y_dt = "Y_DT" }),
         .inputs = &rows_pend_ins,
@@ -711,8 +711,8 @@ const rows_simd_base = [_]KernelSpec{
         },
     },
     .{
-        .name = "sushi_exl3_rows_smat_thru",
-        .header_fn = custom.codegenFn(common.exl3HeaderFn),
+        .name = "sushi_trellis_rows_smat_thru",
+        .header_fn = custom.codegenFn(common.trellisHeaderFn),
         .source_arg = common.hdr_codec_rows_smat,
         .source_fn = srcRows(project_rows.ROWS_SMAT_THRU_SOURCE, .smat, false, .{ .x_dt = "X_DT" }),
         .inputs = &rows_thru_ins,
@@ -737,8 +737,8 @@ const rows_simd_base = [_]KernelSpec{
         },
     },
     .{
-        .name = "sushi_exl3_rows_smat_thru_counted",
-        .header_fn = custom.codegenFn(common.exl3HeaderFn),
+        .name = "sushi_trellis_rows_smat_thru_counted",
+        .header_fn = custom.codegenFn(common.trellisHeaderFn),
         .source_arg = common.hdr_codec_rows_smat_cnt,
         .source_fn = srcRows(project_rows.ROWS_SMAT_THRU_COUNTED_SOURCE, .smat, true, .{ .out_dt = "OutT_DT", .fin_dt = "OutT_DT" }),
         .inputs = &rows_cnt_x_ins,
@@ -824,7 +824,7 @@ const dense_row32_i8_folded_p = dense_row32_i8_p ++ [_]custom.ParamSpec{ common.
 
 pub const dense_i8_nax_static_specs = [_]KernelSpec{
     .{
-        .name = "sushi_exl3_dense_i8_gemm",
+        .name = "sushi_trellis_dense_i8_gemm",
         .nax = true,
         .header = if (custom.is_codegen) src_i8.GEMM_NAX_I8_HEADER else "",
         .source_fn = common.srcClean(src_i8.GEMM_NAX_I8_FAST_SOURCE),
@@ -837,7 +837,7 @@ pub const dense_i8_nax_static_specs = [_]KernelSpec{
         .params = &.{ common.fcInt("IDIM"), common.fcInt("ODIM"), common.fcInt("INV_SW_H") },
     },
     .{
-        .name = "sushi_exl3_dense_i8_gemm_fused",
+        .name = "sushi_trellis_dense_i8_gemm_fused",
         .nax = true,
         .header = if (custom.is_codegen) src_i8.GEMM_NAX_I8_HEADER else "",
         .source_fn = common.srcClean(src_i8.GEMM_NAX_I8_FAST_FUSED_SOURCE),
@@ -859,25 +859,25 @@ pub const dense_i8_nax_static_specs = [_]KernelSpec{
 };
 
 pub const gemm_nax_specs =
-    common.codecSpec("sushi_exl3_k4_gemm_nax", true, common.hdr_codec_nax, common.srcSingleClean(src_f16.foldResidentGemm(src_f16.GEMM_NAX_SOURCE, false)), &common.gemm_ins, &common.gemm_outs, &gemm_sorted_folded_p) ++
-    common.codecSpec("sushi_exl3_k4_gemm_nax_tm", true, common.hdr_codec_nax, common.srcSingleClean(src_f16.foldResidentGemm(src_f16.GEMM_NAX_TM_SOURCE, true)), &common.gemm_ins, &common.gemm_outs, &gemm_sorted_folded_p) ++
-    common.codecSpec("sushi_exl3_k4_gemm_nax_kpar", true, common.hdr_codec_nax, common.srcSingleClean(src_f16.foldResidentGemm(src_f16.GEMM_NAX_KPAR_SOURCE, false)), &common.gemm_ins, &common.gemm_outs, &gemm_sorted_folded_p) ++
-    common.codecSpec("sushi_exl3_k4_gemm_nax_kpar_tm", true, common.hdr_codec_nax, common.srcSingleClean(src_f16.foldResidentGemm(src_f16.GEMM_NAX_KPAR_TM_SOURCE, true)), &common.gemm_ins, &common.gemm_outs, &gemm_sorted_folded_p) ++
-    common.codecSpec("sushi_exl3_k4_gemm_nax_i8", true, common.hdr_codec_nax, common.srcSingleClean(src_f16.foldResidentGemm(src_i8.GEMM_NAX_I8_SOURCE, false)), &gemm_i8_ins, &common.gemm_outs, &gemm_sorted_i8_folded_p) ++
-    common.codecSpec("sushi_exl3_k4_gemm_nax_i8_tm", true, common.hdr_codec_nax, common.srcSingleClean(src_f16.foldResidentGemm(src_i8.GEMM_NAX_I8_TM_SOURCE, true)), &gemm_i8_ins, &common.gemm_outs, &gemm_sorted_i8_folded_p) ++
-    common.codecSpec("sushi_exl3_k4_gemm_nax_i8_bn64", true, common.hdr_codec_nax, common.srcSingleClean(src_f16.foldResidentGemm(exl3_mod.moe_i8_bn64.MOE_GEMM_I8_BN64_PACK_SOURCE, false)), &gemm_i8_ins, &common.gemm_outs, &gemm_sorted_i8_folded_p) ++
-    common.codecSpec("sushi_exl3_k4_gemm_nax_i8_tm_bn64", true, common.hdr_codec_nax, common.srcSingleClean(src_f16.foldResidentGemm(exl3_mod.moe_i8_bn64.MOE_GEMM_I8_BN64_TM_SOURCE, true)), &gemm_i8_ins, &common.gemm_outs, &gemm_sorted_i8_folded_p) ++
-    common.codecSpec("sushi_exl3_k4_gemm_nax_i8_tm_bn64_4sg", true, common.hdr_codec_nax, common.srcSingleClean(src_f16.foldResidentGemm(rg_kernels.MOE_GEMM_I8_BN64_SOURCE, true)), &gemm_i8_ins, &common.gemm_outs, &gemm_sorted_i8_folded_p) ++
-    common.codecSpec("sushi_exl3_moe_i8_bm32", true, common.hdr_codec_nax, common.srcSingleClean(src_f16.foldResidentGemm(exl3_mod.moe_i8_bm32.MOE_GEMM_I8_BM32_PACK_SOURCE, false)), &gemm_i8_ins, &common.gemm_outs, &gemm_sorted_i8_folded_p) ++
-    common.codecSpec("sushi_exl3_moe_i8_bm32_tm", true, common.hdr_codec_nax, common.srcSingleClean(src_f16.foldResidentGemm(exl3_mod.moe_i8_bm32.MOE_GEMM_I8_BM32_TM_SOURCE, true)), &gemm_i8_ins, &common.gemm_outs, &gemm_sorted_i8_folded_p) ++
-    common.codecSpec("sushi_exl3_moe_i8_bn128", true, common.hdr_codec_nax, common.srcSingleClean(src_f16.foldResidentGemm(exl3_mod.moe_i8_bn128.MOE_GEMM_I8_BN128_PACK_SOURCE, false)), &gemm_i8_ins, &common.gemm_outs, &gemm_sorted_i8_folded_p) ++
-    common.codecSpec("sushi_exl3_moe_i8_bn128_tm", true, common.hdr_codec_nax, common.srcSingleClean(src_f16.foldResidentGemm(exl3_mod.moe_i8_bn128.MOE_GEMM_I8_BN128_TM_SOURCE, true)), &gemm_i8_ins, &common.gemm_outs, &gemm_sorted_i8_folded_p) ++
-    common.codecSpec("sushi_exl3_dense_nax_i8", true, common.hdr_codec_nax, common.srcSingleClean(src_i8.DENSE_I8_FOLD_COLUMNS), &.{ common.inSlot("x", common.fix(.int8)), common.inSlot("xs", common.fix(.float32)), common.inSlot("trellis", common.fix(.uint16)) }, &common.gemm_outs, &dense_nax_i8_folded_p) ++
-    common.codecSpec("sushi_exl3_dense_i8_decode", true, common.hdr_codec_nax, common.srcSingleClean(src_i8.DENSE_I8_DECODE_SOURCE), &.{common.inSlot("trellis", common.fix(.uint16))}, &.{common.outSlot("y", common.fix(.int8))}, &dense_nax_i8_folded_p) ++
+    common.codecSpec("sushi_trellis_k4_gemm_nax", true, common.hdr_codec_nax, common.srcSingleClean(src_f16.foldResidentGemm(src_f16.GEMM_NAX_SOURCE, false)), &common.gemm_ins, &common.gemm_outs, &gemm_sorted_folded_p) ++
+    common.codecSpec("sushi_trellis_k4_gemm_nax_tm", true, common.hdr_codec_nax, common.srcSingleClean(src_f16.foldResidentGemm(src_f16.GEMM_NAX_TM_SOURCE, true)), &common.gemm_ins, &common.gemm_outs, &gemm_sorted_folded_p) ++
+    common.codecSpec("sushi_trellis_k4_gemm_nax_kpar", true, common.hdr_codec_nax, common.srcSingleClean(src_f16.foldResidentGemm(src_f16.GEMM_NAX_KPAR_SOURCE, false)), &common.gemm_ins, &common.gemm_outs, &gemm_sorted_folded_p) ++
+    common.codecSpec("sushi_trellis_k4_gemm_nax_kpar_tm", true, common.hdr_codec_nax, common.srcSingleClean(src_f16.foldResidentGemm(src_f16.GEMM_NAX_KPAR_TM_SOURCE, true)), &common.gemm_ins, &common.gemm_outs, &gemm_sorted_folded_p) ++
+    common.codecSpec("sushi_trellis_k4_gemm_nax_i8", true, common.hdr_codec_nax, common.srcSingleClean(src_f16.foldResidentGemm(src_i8.GEMM_NAX_I8_SOURCE, false)), &gemm_i8_ins, &common.gemm_outs, &gemm_sorted_i8_folded_p) ++
+    common.codecSpec("sushi_trellis_k4_gemm_nax_i8_tm", true, common.hdr_codec_nax, common.srcSingleClean(src_f16.foldResidentGemm(src_i8.GEMM_NAX_I8_TM_SOURCE, true)), &gemm_i8_ins, &common.gemm_outs, &gemm_sorted_i8_folded_p) ++
+    common.codecSpec("sushi_trellis_k4_gemm_nax_i8_bn64", true, common.hdr_codec_nax, common.srcSingleClean(src_f16.foldResidentGemm(trellis_mod.moe_i8_bn64.MOE_GEMM_I8_BN64_PACK_SOURCE, false)), &gemm_i8_ins, &common.gemm_outs, &gemm_sorted_i8_folded_p) ++
+    common.codecSpec("sushi_trellis_k4_gemm_nax_i8_tm_bn64", true, common.hdr_codec_nax, common.srcSingleClean(src_f16.foldResidentGemm(trellis_mod.moe_i8_bn64.MOE_GEMM_I8_BN64_TM_SOURCE, true)), &gemm_i8_ins, &common.gemm_outs, &gemm_sorted_i8_folded_p) ++
+    common.codecSpec("sushi_trellis_k4_gemm_nax_i8_tm_bn64_4sg", true, common.hdr_codec_nax, common.srcSingleClean(src_f16.foldResidentGemm(rg_kernels.MOE_GEMM_I8_BN64_SOURCE, true)), &gemm_i8_ins, &common.gemm_outs, &gemm_sorted_i8_folded_p) ++
+    common.codecSpec("sushi_trellis_moe_i8_bm32", true, common.hdr_codec_nax, common.srcSingleClean(src_f16.foldResidentGemm(trellis_mod.moe_i8_bm32.MOE_GEMM_I8_BM32_PACK_SOURCE, false)), &gemm_i8_ins, &common.gemm_outs, &gemm_sorted_i8_folded_p) ++
+    common.codecSpec("sushi_trellis_moe_i8_bm32_tm", true, common.hdr_codec_nax, common.srcSingleClean(src_f16.foldResidentGemm(trellis_mod.moe_i8_bm32.MOE_GEMM_I8_BM32_TM_SOURCE, true)), &gemm_i8_ins, &common.gemm_outs, &gemm_sorted_i8_folded_p) ++
+    common.codecSpec("sushi_trellis_moe_i8_bn128", true, common.hdr_codec_nax, common.srcSingleClean(src_f16.foldResidentGemm(trellis_mod.moe_i8_bn128.MOE_GEMM_I8_BN128_PACK_SOURCE, false)), &gemm_i8_ins, &common.gemm_outs, &gemm_sorted_i8_folded_p) ++
+    common.codecSpec("sushi_trellis_moe_i8_bn128_tm", true, common.hdr_codec_nax, common.srcSingleClean(src_f16.foldResidentGemm(trellis_mod.moe_i8_bn128.MOE_GEMM_I8_BN128_TM_SOURCE, true)), &gemm_i8_ins, &common.gemm_outs, &gemm_sorted_i8_folded_p) ++
+    common.codecSpec("sushi_trellis_dense_nax_i8", true, common.hdr_codec_nax, common.srcSingleClean(src_i8.DENSE_I8_FOLD_COLUMNS), &.{ common.inSlot("x", common.fix(.int8)), common.inSlot("xs", common.fix(.float32)), common.inSlot("trellis", common.fix(.uint16)) }, &common.gemm_outs, &dense_nax_i8_folded_p) ++
+    common.codecSpec("sushi_trellis_dense_i8_decode", true, common.hdr_codec_nax, common.srcSingleClean(src_i8.DENSE_I8_DECODE_SOURCE), &.{common.inSlot("trellis", common.fix(.uint16))}, &.{common.outSlot("y", common.fix(.int8))}, &dense_nax_i8_folded_p) ++
     dense_i8_nax_static_specs ++
-    common.codecSpec("sushi_exl3_dense_row32_i8", true, common.hdr_codec_rows_nax, custom.codegenFn(srcDenseRow32I8Fc), &dense_row32_i8_ins, &.{common.outSlot("y", common.par("Y"))}, &dense_row32_i8_folded_p) ++
-    common.codecSpec("sushi_exl3_k4_gemm_nax_ref", true, common.hdr_codec_nax, common.srcSingleClean(src_f16.GEMM_NAX_REFERENCE_SOURCE), &common.gemm_ins, &common.gemm_outs, &common.gemm_sorted_p) ++
-    common.codecSpecFiltered("sushi_exl3_trunk_dense_nax", true, common.hdr_codec_nax, common.srcSingleClean(trunk_gemm.DENSE_FOLD_COLUMNS_SOURCE), &.{common.inSlot("trellis", common.fix(.uint16))}, &.{common.outSlot("y", common.fix(.float16))}, &dense_columns_p, trunkDenseColumnsFit) ++
+    common.codecSpec("sushi_trellis_dense_row32_i8", true, common.hdr_codec_rows_nax, custom.codegenFn(srcDenseRow32I8Fc), &dense_row32_i8_ins, &.{common.outSlot("y", common.par("Y"))}, &dense_row32_i8_folded_p) ++
+    common.codecSpec("sushi_trellis_k4_gemm_nax_ref", true, common.hdr_codec_nax, common.srcSingleClean(src_f16.GEMM_NAX_REFERENCE_SOURCE), &common.gemm_ins, &common.gemm_outs, &common.gemm_sorted_p) ++
+    common.codecSpecFiltered("sushi_trellis_trunk_dense_nax", true, common.hdr_codec_nax, common.srcSingleClean(trunk_gemm.DENSE_FOLD_COLUMNS_SOURCE), &.{common.inSlot("trellis", common.fix(.uint16))}, &.{common.outSlot("y", common.fix(.float16))}, &dense_columns_p, trunkDenseColumnsFit) ++
     common.codecSpec("sushi_prefill_grid_transpose", true, common.hdr_codec_nax, common.srcSingleClean(prefill_grid.SOURCE), &common.gemm_ins, &common.gemm_outs, &common.gemm_sorted_p);
 
 fn rowsNaxFilter(vals: []const CtVal) bool {
@@ -932,12 +932,12 @@ fn rowsNaxCountedFilter(vals: []const CtVal) bool {
     return unr == 2;
 }
 
-pub const rows_nax_specs = foldColumnRowsSpecs(&rows_nax_base, &.{ "sushi_exl3_rows_nax", "sushi_exl3_rows_nax_rope" });
+pub const rows_nax_specs = foldColumnRowsSpecs(&rows_nax_base, &.{ "sushi_trellis_rows_nax", "sushi_trellis_rows_nax_rope" });
 const rows_nax_base = [_]KernelSpec{
     .{
-        .name = "sushi_exl3_rows_nax",
+        .name = "sushi_trellis_rows_nax",
         .nax = true,
-        .header_fn = custom.codegenFn(common.exl3HeaderFn),
+        .header_fn = custom.codegenFn(common.trellisHeaderFn),
         .source_arg = common.hdr_codec_rows_nax,
         .source_fn = srcRows(project_rows.ROWS_NAX_SOURCE, .nax, false, .{ .x_dt = "OutT_DT", .y_dt = "Y_DT", .out_dt = "OutT_DT" }),
         .inputs = &rows_ins,
@@ -966,9 +966,9 @@ const rows_nax_base = [_]KernelSpec{
         .filter = rowsNaxFilter,
     },
     .{
-        .name = "sushi_exl3_rows_nax_rope",
+        .name = "sushi_trellis_rows_nax_rope",
         .nax = true,
-        .header_fn = custom.codegenFn(common.exl3HeaderFn),
+        .header_fn = custom.codegenFn(common.trellisHeaderFn),
         .source_arg = common.hdr_codec_rows_nax,
         .source_fn = srcRows(project_rows.ROWS_NAX_ROPE_SOURCE, .nax, false, .{ .x_dt = "OutT_DT", .y_dt = "OutT_DT", .out_dt = "OutT_DT", .is_rope = true }),
         .inputs = &rows_rope_ins,
@@ -998,9 +998,9 @@ const rows_nax_base = [_]KernelSpec{
         .filter = rowsNaxThruFilter,
     },
     .{
-        .name = "sushi_exl3_rows_nax_dyn",
+        .name = "sushi_trellis_rows_nax_dyn",
         .nax = true,
-        .header_fn = custom.codegenFn(common.exl3HeaderFn),
+        .header_fn = custom.codegenFn(common.trellisHeaderFn),
         .source_arg = common.hdr_codec_rows_nax,
         .source_fn = srcRows(project_rows.ROWS_NAX_DYN_SOURCE, .nax, false, .{ .x_dt = "OutT_DT", .y_dt = "Y_DT", .out_dt = "OutT_DT" }),
         .inputs = &rows_ins,
@@ -1029,9 +1029,9 @@ const rows_nax_base = [_]KernelSpec{
         .filter = rowsNaxDynFilter,
     },
     .{
-        .name = "sushi_exl3_rows_nax_pend",
+        .name = "sushi_trellis_rows_nax_pend",
         .nax = true,
-        .header_fn = custom.codegenFn(common.exl3HeaderFn),
+        .header_fn = custom.codegenFn(common.trellisHeaderFn),
         .source_arg = common.hdr_codec_rows_nax,
         .source_fn = srcRows(project_rows.ROWS_NAX_PEND_SOURCE, .nax, false, .{ .y_dt = "Y_DT", .out_dt = "OutT_DT", .xt_dt = "XT_DT" }),
         .inputs = &rows_pend_ins,
@@ -1063,9 +1063,9 @@ const rows_nax_base = [_]KernelSpec{
         .filter = rowsNaxPendFilter,
     },
     .{
-        .name = "sushi_exl3_rows_nax_thru",
+        .name = "sushi_trellis_rows_nax_thru",
         .nax = true,
-        .header_fn = custom.codegenFn(common.exl3HeaderFn),
+        .header_fn = custom.codegenFn(common.trellisHeaderFn),
         .source_arg = common.hdr_codec_rows_nax,
         .source_fn = srcRows(project_rows.ROWS_NAX_THRU_SOURCE, .nax, false, .{ .x_dt = "X_DT" }),
         .inputs = &rows_thru_ins,
@@ -1094,9 +1094,9 @@ const rows_nax_base = [_]KernelSpec{
         .filter = rowsNaxThruFilter,
     },
     .{
-        .name = "sushi_exl3_rows_nax_thru_counted",
+        .name = "sushi_trellis_rows_nax_thru_counted",
         .nax = true,
-        .header_fn = custom.codegenFn(common.exl3HeaderFn),
+        .header_fn = custom.codegenFn(common.trellisHeaderFn),
         .source_arg = common.hdr_codec_rows_nax_cnt,
         .source_fn = srcRows(project_rows.ROWS_NAX_THRU_COUNTED_SOURCE, .nax, true, .{ .x_dt = "X_DT", .out_dt = "OutT_DT", .fin_dt = "FIN_DT" }),
         .inputs = &rows_cnt_x_ins,
@@ -1126,9 +1126,9 @@ const rows_nax_base = [_]KernelSpec{
         .filter = rowsNaxCountedFilter,
     },
     .{
-        .name = "sushi_exl3_rows_nax_thru_counted_rms",
+        .name = "sushi_trellis_rows_nax_thru_counted_rms",
         .nax = true,
-        .header_fn = custom.codegenFn(common.exl3HeaderFn),
+        .header_fn = custom.codegenFn(common.trellisHeaderFn),
         .source_arg = common.hdr_codec_rows_nax_cnt,
         .source_fn = srcRows(project_rows.ROWS_NAX_THRU_COUNTED_RMS_SOURCE, .nax, true, .{ .w_dt = "W_DT" }),
         .inputs = &rows_cnt_rms_ins,
@@ -1157,9 +1157,9 @@ const rows_nax_base = [_]KernelSpec{
         .filter = rowsNaxCountedFilter,
     },
     .{
-        .name = "sushi_exl3_rows_nax_thru_counted_pair",
+        .name = "sushi_trellis_rows_nax_thru_counted_pair",
         .nax = true,
-        .header_fn = custom.codegenFn(common.exl3HeaderFn),
+        .header_fn = custom.codegenFn(common.trellisHeaderFn),
         .source_arg = common.hdr_codec_rows_nax_cnt,
         .source_fn = srcRows(project_rows.ROWS_NAX_THRU_COUNTED_PAIR_SOURCE, .nax, true, .{}),
         .inputs = &rows_cnt_pair_ins,

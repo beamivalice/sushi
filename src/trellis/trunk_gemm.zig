@@ -111,9 +111,9 @@ pub fn decodeDenseColumnsFor(s: mlx.mlx_stream, trellis: mlx.mlx_array, ot_lo: c
     };
     const header = src_f16.GEMM_NAX_INCLUDES ++ src_f16.GEMM_NAX_FRAGS;
     const k = if (strided)
-        try kernel_src.codebookKernelWith(&dense_columns_slots, dec, "sushi_exl3_trunk_columns_nax", &.{"trellis"}, &.{"y"}, DENSE_COLUMNS_SOURCE, header)
+        try kernel_src.codebookKernelWith(&dense_columns_slots, dec, "sushi_trellis_trunk_columns_nax", &.{"trellis"}, &.{"y"}, DENSE_COLUMNS_SOURCE, header)
     else
-        try kernel_src.codebookKernelWith(&dense_slots, dec, "sushi_exl3_trunk_dense_nax", &.{"trellis"}, &.{"y"}, DENSE_SOURCE, header);
+        try kernel_src.codebookKernelWith(&dense_slots, dec, "sushi_trellis_trunk_dense_nax", &.{"trellis"}, &.{"y"}, DENSE_SOURCE, header);
     const ov = try kernels.applyOuts(s, k, &.{trellis}, cfg, 1);
     defer _ = mlx.mlx_vector_array_free(ov);
     var out = mlx.mlx_array_new();

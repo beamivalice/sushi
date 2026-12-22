@@ -131,7 +131,7 @@ def _allow_gen_metallib(path):
     if path in (
         "src/metallib_gen_main.zig",
         "src/metallib_catalog.zig",
-        "src/metallib_exl3_host.zig",
+        "src/metallib_trellis_host.zig",
         "src/arch/meta.zig",
         "src/arch/metallib_registry.zig",
         "src/metal.zig",
@@ -480,9 +480,9 @@ UNITS = {
     "gen-metallib": {
         "root": "src/metallib_gen_main.zig",
         "allow": _allow_gen_metallib,
-        "mlx_host": "src/metallib_exl3_host.zig",
+        "mlx_host": "src/metallib_trellis_host.zig",
         "max_files": 100,
-        "target_note": "<= 100 files (pure MSL + exl3 codegen)",
+        "target_note": "<= 100 files (pure MSL + trellis codegen)",
     },
     "cooler": {
         "root": "src/cooler_unit.zig",

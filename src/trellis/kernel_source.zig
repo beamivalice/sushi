@@ -62,8 +62,8 @@ pub fn cbSuffix(cb: exl3.Codebook) [:0]const u8 {
     };
 }
 
-/// The power of two `exl3_decode2` and `exl3_mma_pairh` leave out of a codebook's weights: a hash-mask or PAIR1
-/// codebook's scale, restored by `exl3_out` once per stored sum instead of once per decoded pair.
+/// The power of two `trellis_decode2` and `trellis_mma_pairh` leave out of a codebook's weights: a hash-mask or PAIR1
+/// codebook's scale, restored by `trellis_out` once per stored sum instead of once per decoded pair.
 pub fn foldScale(cb: exl3.Codebook) u32 {
     return if (cb.isHashMask()) exl3.hash_mask_scale else if (cb == .pair1) PAIR1_SCALE else 1;
 }
@@ -74,26 +74,26 @@ const PAIR1_SCALE: u32 = 4096;
 /// The one decode every weight kernel calls, two codewords to two halves. A
 /// pack whose search hashed a narrower window masks the sliding window down to
 /// it first; w16 masks nothing and emits the source it always did.
-/// `exl3_pairh` is the weight itself, an MMA operand. `exl3_decode1`/`exl3_decode2` are the weight
+/// `trellis_pairh` is the weight itself, an MMA operand. `trellis_decode1`/`trellis_decode2` are the weight
 /// over `foldScale`, and a kernel that reads them passes every f32 sum it stores through
-/// `exl3_out`: a power of two, so its sums and stored bytes are the unfolded ones.
+/// `trellis_out`: a power of two, so its sums and stored bytes are the unfolded ones.
 pub fn codebookHelpers(comptime cb: exl3.Codebook, comptime win: exl3.Window) [:0]const u8 {
     return decodeHelpers(cb, win, foldScale(cb));
 }
 
 pub const WINDOW_MACROS =
     \\// Mixed 16+18 keeps n44 (2.75 bpw) on 2-word W16; W18 needs 35 > 34 bits there and hits a 3rd-word cliff.
-    \\#define EXL3_WIN_MASK_N(N) (EXL3_WIN_MASK == 0x40000u ? ((N) >= 48u ? 0x3ffffu : 0xffffu) : EXL3_WIN_MASK)
-    \\static inline constexpr uint exl3_mask_width(uint m) {
+    \\#define TRELLIS_WIN_MASK_N(N) (TRELLIS_WIN_MASK == 0x40000u ? ((N) >= 48u ? 0x3ffffu : 0xffffu) : TRELLIS_WIN_MASK)
+    \\static inline constexpr uint trellis_mask_width(uint m) {
     \\  return m > 0xffffu ? 18u : m > 0x7fffu ? 16u : m > 0x3fffu ? 15u : m > 0x1fffu ? 14u : m > 0x0fffu ? 13u : m > 0x07ffu ? 12u : m > 0x03ffu ? 11u : m > 0x01ffu ? 10u : m > 0x00ffu ? 9u : 8u;
     \\}
-    \\#define EXL3_WIDTH_N(N) exl3_mask_width(EXL3_WIN_MASK_N(N))
+    \\#define TRELLIS_WIDTH_N(N) trellis_mask_width(TRELLIS_WIN_MASK_N(N))
     \\
 ;
 
 /// Reusable PAIR1 4-group (`G1..G4`) M=1 loader, decoder, and MAC helpers (`N = 24..64` step 2, w16).
 /// `fc = false`: template `<uint N>` for JIT (`HELPERS_TAIL`) and AOT `mixed_rate`.
-/// `fc = true`: function-constant `(uint N, ...)` for AOT single-rate `fc_nhw` (`metallib_exl3_common.zig`).
+/// `fc = true`: function-constant `(uint N, ...)` for AOT single-rate `fc_nhw` (`metallib_trellis_common.zig`).
 pub fn p14grpHelpers(comptime fc: bool) [:0]const u8 {
     comptime {
         const tn = if (fc) "" else "template<uint N>\n";
@@ -115,24 +115,24 @@ pub fn p14grpHelpers(comptime fc: bool) [:0]const u8 {
                         q[2] ++ " = fma(xv." ++ q[1] ++ ".y, v.y, fma(xv." ++ q[1] ++ ".x, v.x, " ++ q[2] ++ "));"
                     else
                         q[2] ++ " = fma(xv." ++ q[1] ++ ", v, " ++ q[2] ++ ");";
-                    inner = inner ++ "    { const float2 v = exl3_decode2" ++ sfx ++ "(uint2(0u, c16." ++ q[0] ++ ")" ++ de ++ "; " ++ upd ++ " }\n";
+                    inner = inner ++ "    { const float2 v = trellis_decode2" ++ sfx ++ "(uint2(0u, c16." ++ q[0] ++ ")" ++ de ++ "; " ++ upd ++ " }\n";
                 }
-                return tex ++ "__attribute__((always_inline)) static inline void exl3_p1_" ++ name ++ "_mac8" ++ sfx ++ "(" ++ na ++ "uint4 c16, float4 xv, thread " ++ ty ++ " &lo, thread " ++ ty ++ " &hi) {\n" ++
+                return tex ++ "__attribute__((always_inline)) static inline void trellis_p1_" ++ name ++ "_mac8" ++ sfx ++ "(" ++ na ++ "uint4 c16, float4 xv, thread " ++ ty ++ " &lo, thread " ++ ty ++ " &hi) {\n" ++
                     wrap("return;", "  if constexpr (Exact) {\n    #pragma clang fp reassociate(off)\n" ++ inner ++ "  } else {\n" ++ inner ++ "  }\n") ++ "}\n";
             }
         };
-        return tn ++ "__attribute__((always_inline)) static inline uint2 exl3_p1_load" ++ sfx ++ "(" ++ na ++ "const device uint *words, uint lane) {\n" ++
+        return tn ++ "__attribute__((always_inline)) static inline uint2 trellis_p1_load" ++ sfx ++ "(" ++ na ++ "const device uint *words, uint lane) {\n" ++
             guard.wrap("return uint2(0u);", "  " ++ cv ++ " uint W = N / 2u;\n" ++
                 "  " ++ cif ++ " (N == 32u) return uint2(((const device ushort *)words)[lane ^ 1u], 0u);\n" ++
                 "  else " ++ cif ++ " (N == 64u) return uint2(words[lane], words[(lane + 31u) & 31u]);\n" ++
                 "  else " ++ cif ++ " (N <= 44u) {\n    const uint last = (W * lane + W - 1u) >> 5u;\n    return uint2(*(const device packed_uint2 *)(words + (last == 0u ? 0u : last - 1u)));\n  } else {\n" ++
                 "    const uint last = (W * lane + W - 1u) >> 5u;\n    return uint2(words[last], words[last == 0u ? (W - 1u) : (last - 1u)]);\n  }\n") ++
             "}\n" ++
-            tn ++ "__attribute__((always_inline)) static inline uint4 exl3_p1_decode4" ++ sfx ++ "(" ++ na ++ "uint2 raw, uint lane) {\n" ++
+            tn ++ "__attribute__((always_inline)) static inline uint4 trellis_p1_decode4" ++ sfx ++ "(" ++ na ++ "uint2 raw, uint lane) {\n" ++
             guard.wrap("return uint4(0u);", "  " ++ cv ++ " uint W = N / 2u;\n" ++
                 "  " ++ cif ++ " (N == 32u) {\n    const uint a = raw.x, v = (simd_shuffle_rotate_up(a, 1u) << 16u) | a;\n    return uint4(extract_bits(v, 12u, 16u), extract_bits(v, 8u, 16u), extract_bits(v, 4u, 16u), a);\n  } else " ++
                 cif ++ " (N == 64u) {\n    const uint curr = raw.x, prev = raw.y;\n    return uint4(((prev << 8u) | (curr >> 24u)) & 0xFFFFu, curr >> 16u, extract_bits(curr, 8u, 16u), curr & 0xFFFFu);\n  } else {\n" ++
-                "    " ++ cv ++ " uint sh1 = exl3_lane_sh(N, 1u), sh3 = exl3_lane_sh(N, 3u), sh5 = exl3_lane_sh(N, 5u);\n" ++
+                "    " ++ cv ++ " uint sh1 = trellis_lane_sh(N, 1u), sh3 = trellis_lane_sh(N, 3u), sh5 = trellis_lane_sh(N, 5u);\n" ++
                 "    " ++ cv ++ " uint low = W & (0u - W);\n    " ++ cv ++ " bool pk1 = (sh1 + 16u <= 32u);\n" ++
                 "    " ++ cv ++ " bool full = (sh1 + 16u > 32u + (low < 32u ? low : 32u));\n" ++
                 "    const uint end = W * lane + W, s = (0u - end) & 31u;\n    uint a, b;\n" ++
@@ -145,11 +145,11 @@ pub fn p14grpHelpers(comptime fc: bool) [:0]const u8 {
             "}\n" ++
             guard.mac8("stream", "float", true) ++
             guard.mac8("pi", "float2", false) ++
-            tn ++ "__attribute__((always_inline)) static inline void exl3_p1_decode_w4" ++ sfx ++ "(" ++ na ++ "uint4 c16, thread float2 (&w)[4]) {\n" ++
-            guard.wrap("w[0] = w[1] = w[2] = w[3] = float2(0.0f);", "  w[0] = exl3_decode2" ++ sfx ++ "(uint2(0u, c16.x)" ++ de ++ ";\n" ++
-                "  w[1] = exl3_decode2" ++ sfx ++ "(uint2(0u, c16.y)" ++ de ++ ";\n" ++
-                "  w[2] = exl3_decode2" ++ sfx ++ "(uint2(0u, c16.z)" ++ de ++ ";\n" ++
-                "  w[3] = exl3_decode2" ++ sfx ++ "(uint2(0u, c16.w)" ++ de ++ ";\n") ++
+            tn ++ "__attribute__((always_inline)) static inline void trellis_p1_decode_w4" ++ sfx ++ "(" ++ na ++ "uint4 c16, thread float2 (&w)[4]) {\n" ++
+            guard.wrap("w[0] = w[1] = w[2] = w[3] = float2(0.0f);", "  w[0] = trellis_decode2" ++ sfx ++ "(uint2(0u, c16.x)" ++ de ++ ";\n" ++
+                "  w[1] = trellis_decode2" ++ sfx ++ "(uint2(0u, c16.y)" ++ de ++ ";\n" ++
+                "  w[2] = trellis_decode2" ++ sfx ++ "(uint2(0u, c16.z)" ++ de ++ ";\n" ++
+                "  w[3] = trellis_decode2" ++ sfx ++ "(uint2(0u, c16.w)" ++ de ++ ";\n") ++
             "}\n";
     }
 }
@@ -158,11 +158,11 @@ pub const P1_4GRP_TEMPLATE_HELPERS: [:0]const u8 = p14grpHelpers(false);
 
 pub const HELPERS_TAIL: [:0]const u8 =
     \\// Eight weights span N/2 whole bits, so weight j of an eight-weight group
-    \\// ends exl3_end(N, j) bits past the group's first bit.
-    \\static inline constexpr uint exl3_end(uint N, uint j) { return ((j + 1u) * N) >> 4u; }
+    \\// ends trellis_end(N, j) bits past the group's first bit.
+    \\static inline constexpr uint trellis_end(uint N, uint j) { return ((j + 1u) * N) >> 4u; }
     \\// The 64 stream bits ending at bit `end` of a tile of `nwords` words (the tile
     \\// wraps). Two words carry only the last 32 + end % 32 of them; `full` reads a third.
-    \\__attribute__((always_inline)) static inline ulong exl3_window(const device uint *words, uint end, uint nwords, bool full) {
+    \\__attribute__((always_inline)) static inline ulong trellis_window(const device uint *words, uint end, uint nwords, bool full) {
     \\  const uint last = (end - 1u) >> 5u;
     \\  const uint prev = last == 0u ? nwords - 1u : last - 1u;
     \\  const uint s = (0u - end) & 31u;
@@ -171,27 +171,27 @@ pub const HELPERS_TAIL: [:0]const u8 =
     \\  return bits;
     \\}
     \\// Lane l reads weights 8l..8l+7 from the bits ending at its group's last bit; weight
-    \\// j's codeword ends exl3_lane_sh(N, j) bits before that. The least nonzero end % 32 is
+    \\// j's codeword ends trellis_lane_sh(N, j) bits before that. The least nonzero end % 32 is
     \\// W's lowest set bit, so a longer first codeword takes the third word.
-    \\static inline constexpr uint exl3_lane_sh(uint N, uint j) { return N / 2u - exl3_end(N, j); }
+    \\static inline constexpr uint trellis_lane_sh(uint N, uint j) { return N / 2u - trellis_end(N, j); }
     \\// The first codeword a codebook decodes: a pair codec that reads only odd weights skips weight 0's.
-    \\#ifndef EXL3_WIN_MASK
-    \\#define EXL3_WIN_MASK 0xffffu
+    \\#ifndef TRELLIS_WIN_MASK
+    \\#define TRELLIS_WIN_MASK 0xffffu
     \\#endif
     \\
 ++ WINDOW_MACROS ++
-    \\#ifndef EXL3_LANE_FIRST
-    \\#define EXL3_LANE_FIRST 0u
+    \\#ifndef TRELLIS_LANE_FIRST
+    \\#define TRELLIS_LANE_FIRST 0u
     \\#endif
-    \\template<bool Wide, bool Funnel = false, uint PairKind = 0u> struct exl3_lane_type {
+    \\template<bool Wide, bool Funnel = false, uint PairKind = 0u> struct trellis_lane_type {
     \\  using type = ulong;
     \\  __attribute__((always_inline)) static inline type read(const device uint *words, uint end, uint W, bool full) {
-    \\    return exl3_window(words, end, W, full);
+    \\    return trellis_window(words, end, W, full);
     \\  }
     \\};
-    \\// exl3_window's bits with a third word, built as two 32-bit funnels of adjacent words
+    \\// trellis_window's bits with a third word, built as two 32-bit funnels of adjacent words
     \\// (s < 32): OR-ing the third word into a 64-bit shift costs the ALU-bound decode GEMV far more.
-    \\template<> struct exl3_lane_type<false, true, 0u> {
+    \\template<> struct trellis_lane_type<false, true, 0u> {
     \\  using type = ulong;
     \\  __attribute__((always_inline)) static inline type read(const device uint *words, uint end, uint W, bool) {
     \\    const uint last = (end - 1u) >> 5u;
@@ -204,8 +204,8 @@ pub const HELPERS_TAIL: [:0]const u8 =
     \\    return as_type<ulong>(uint2(uint((((ulong)b << 32u) | (ulong)a) >> s), uint((((ulong)c << 32u) | (ulong)b) >> s)));
     \\  }
     \\};
-    \\// PAIR1 narrow (N <= 42, EXL3_LANE_FIRST == 1u): all 4 odd codewords lie in bits 0..31 -> single 32-bit uint.
-    \\template<> struct exl3_lane_type<false, false, 1u> {
+    \\// PAIR1 narrow (N <= 42, TRELLIS_LANE_FIRST == 1u): all 4 odd codewords lie in bits 0..31 -> single 32-bit uint.
+    \\template<> struct trellis_lane_type<false, false, 1u> {
     \\  using type = uint;
     \\  __attribute__((always_inline)) static inline type read(const device uint *words, uint end, uint W, bool) {
     \\    const uint last = (end - 1u) >> 5u;
@@ -215,7 +215,7 @@ pub const HELPERS_TAIL: [:0]const u8 =
     \\  }
     \\};
     \\// PAIR1 uses a funnel when the shifted window crosses bit 32.
-    \\template<> struct exl3_lane_type<false, false, 2u> {
+    \\template<> struct trellis_lane_type<false, false, 2u> {
     \\  using type = uint2;
     \\  __attribute__((always_inline)) static inline type read(const device uint *words, uint end, uint W, bool) {
     \\    const uint last = (end - 1u) >> 5u;
@@ -226,7 +226,7 @@ pub const HELPERS_TAIL: [:0]const u8 =
     \\    return uint2(uint((((ulong)b << 32u) | (ulong)a) >> s), b >> s);
     \\  }
     \\};
-    \\template<> struct exl3_lane_type<false, true, 2u> {
+    \\template<> struct trellis_lane_type<false, true, 2u> {
     \\  using type = uint2;
     \\  __attribute__((always_inline)) static inline type read(const device uint *words, uint end, uint W, bool) {
     \\    const uint last = (end - 1u) >> 5u;
@@ -240,8 +240,8 @@ pub const HELPERS_TAIL: [:0]const u8 =
     \\  }
     \\};
     \\// Wide lane read (N > 108, up to 72 bits spanning 3 words when 64 + low >= sh0 + 16, else 4 words):
-    \\// uint3 holds bits [0..95] with 3-4 loads and 2-3 hardware funnels instead of double 64-bit exl3_window.
-    \\template<> struct exl3_lane_type<true, false, 0u> {
+    \\// uint3 holds bits [0..95] with 3-4 loads and 2-3 hardware funnels instead of double 64-bit trellis_window.
+    \\template<> struct trellis_lane_type<true, false, 0u> {
     \\  using type = uint3;
     \\  __attribute__((always_inline)) static inline type read(const device uint *words, uint end, uint W, bool) {
     \\    const uint last = (end - 1u) >> 5u;
@@ -254,7 +254,7 @@ pub const HELPERS_TAIL: [:0]const u8 =
     \\    return uint3(uint((((ulong)b << 32u) | (ulong)a) >> s), uint((((ulong)c << 32u) | (ulong)b) >> s), c >> s);
     \\  }
     \\};
-    \\template<> struct exl3_lane_type<true, true, 0u> {
+    \\template<> struct trellis_lane_type<true, true, 0u> {
     \\  using type = uint3;
     \\  __attribute__((always_inline)) static inline type read(const device uint *words, uint end, uint W, bool) {
     \\    const uint last = (end - 1u) >> 5u;
@@ -269,46 +269,46 @@ pub const HELPERS_TAIL: [:0]const u8 =
     \\    return uint3(uint((((ulong)b << 32u) | (ulong)a) >> s), uint((((ulong)c << 32u) | (ulong)b) >> s), uint((((ulong)d << 32u) | (ulong)c) >> s));
     \\  }
     \\};
-    \\static inline constexpr uint exl3_pair_kind(uint N) {
-    \\  return (EXL3_LANE_FIRST == 1u && exl3_lane_sh(N, 0u) + EXL3_WIDTH_N(N) <= 64u)
-    \\    ? (exl3_lane_sh(N, 1u) + EXL3_WIDTH_N(N) <= 32u ? 1u : 2u)
-    \\    : (exl3_lane_sh(N, 0u) + EXL3_WIDTH_N(N) <= 32u ? 1u : 0u);
+    \\static inline constexpr uint trellis_pair_kind(uint N) {
+    \\  return (TRELLIS_LANE_FIRST == 1u && trellis_lane_sh(N, 0u) + TRELLIS_WIDTH_N(N) <= 64u)
+    \\    ? (trellis_lane_sh(N, 1u) + TRELLIS_WIDTH_N(N) <= 32u ? 1u : 2u)
+    \\    : (trellis_lane_sh(N, 0u) + TRELLIS_WIDTH_N(N) <= 32u ? 1u : 0u);
     \\}
-    \\template<uint N> using exl3_lane_bits = typename exl3_lane_type<(exl3_lane_sh(N, 0u) + EXL3_WIDTH_N(N) > 64u), false, exl3_pair_kind(N)>::type;
-    \\__attribute__((always_inline)) static inline uint exl3_lane_word_impl(uint N, uint bits, uint sh) {
-    \\  if (EXL3_LANE_FIRST == 1u && EXL3_WIDTH_N(N) == 16u && __builtin_constant_p(sh) && sh < 16u) {
+    \\template<uint N> using trellis_lane_bits = typename trellis_lane_type<(trellis_lane_sh(N, 0u) + TRELLIS_WIDTH_N(N) > 64u), false, trellis_pair_kind(N)>::type;
+    \\__attribute__((always_inline)) static inline uint trellis_lane_word_impl(uint N, uint bits, uint sh) {
+    \\  if (TRELLIS_LANE_FIRST == 1u && TRELLIS_WIDTH_N(N) == 16u && __builtin_constant_p(sh) && sh < 16u) {
     \\    return sh == 0u ? (bits & 0xFFFFu) : extract_bits(bits, sh, 16u);
     \\  }
     \\  return bits >> sh;
     \\}
-    \\__attribute__((always_inline)) static inline uint exl3_lane_word_impl(uint N, uint2 bits, uint sh) {
-    \\  if (EXL3_LANE_FIRST == 1u && EXL3_WIDTH_N(N) == 16u && __builtin_constant_p(sh) && sh <= 16u) {
+    \\__attribute__((always_inline)) static inline uint trellis_lane_word_impl(uint N, uint2 bits, uint sh) {
+    \\  if (TRELLIS_LANE_FIRST == 1u && TRELLIS_WIDTH_N(N) == 16u && __builtin_constant_p(sh) && sh <= 16u) {
     \\    return sh == 0u ? (bits.x & 0xFFFFu) : (sh == 16u ? (bits.x >> 16u) : extract_bits(bits.x, sh, 16u));
     \\  }
-    \\  return sh <= 32u - EXL3_WIDTH_N(N) ? (bits.x >> sh) : uint(as_type<ulong>(bits) >> sh);
+    \\  return sh <= 32u - TRELLIS_WIDTH_N(N) ? (bits.x >> sh) : uint(as_type<ulong>(bits) >> sh);
     \\}
-    \\__attribute__((always_inline)) static inline uint exl3_lane_word_impl(uint N, ulong bits, uint sh) { return uint(bits >> sh); }
-    \\__attribute__((always_inline)) static inline uint exl3_lane_word_impl(uint N, uint3 bits, uint sh) {
-    \\  return sh <= 64u - EXL3_WIDTH_N(N) ? uint(as_type<ulong>(uint2(bits.x, bits.y)) >> sh) : uint(as_type<ulong>(uint2(bits.y, bits.z)) >> (sh - 32u));
+    \\__attribute__((always_inline)) static inline uint trellis_lane_word_impl(uint N, ulong bits, uint sh) { return uint(bits >> sh); }
+    \\__attribute__((always_inline)) static inline uint trellis_lane_word_impl(uint N, uint3 bits, uint sh) {
+    \\  return sh <= 64u - TRELLIS_WIDTH_N(N) ? uint(as_type<ulong>(uint2(bits.x, bits.y)) >> sh) : uint(as_type<ulong>(uint2(bits.y, bits.z)) >> (sh - 32u));
     \\}
-    \\#define exl3_lane_word(bits, sh) exl3_lane_word_impl(N, bits, sh)
-    \\static inline constexpr bool exl3_use_p2(uint N) {
-    \\  return EXL3_LANE_FIRST == 1u && N >= 24u && N <= 44u && N != 32u;
+    \\#define trellis_lane_word(bits, sh) trellis_lane_word_impl(N, bits, sh)
+    \\static inline constexpr bool trellis_use_p2(uint N) {
+    \\  return TRELLIS_LANE_FIRST == 1u && N >= 24u && N <= 44u && N != 32u;
     \\}
-    \\static inline constexpr bool exl3_use_p1_4grp(uint N) {
-    \\  return EXL3_LANE_FIRST == 1u && EXL3_WIDTH_N(N) == 16u && N >= 24u && N <= 64u && (N & 1u) == 0u;
+    \\static inline constexpr bool trellis_use_p1_4grp(uint N) {
+    \\  return TRELLIS_LANE_FIRST == 1u && TRELLIS_WIDTH_N(N) == 16u && N >= 24u && N <= 64u && (N & 1u) == 0u;
     \\}
     \\template<uint N>
-    \\__attribute__((always_inline)) static inline uint2 exl3_p2_load(const device uint *words, uint lane) {
+    \\__attribute__((always_inline)) static inline uint2 trellis_p2_load(const device uint *words, uint lane) {
     \\  constexpr uint W = N / 2u;
     \\  const uint end = W * lane + W;
     \\  const uint last = (end - 1u) >> 5u;
     \\  return uint2(*(const device packed_uint2 *)(words + (last == 0u ? 0u : last - 1u)));
     \\}
     \\template<uint N>
-    \\__attribute__((always_inline)) static inline exl3_lane_bits<N> exl3_p2_finish(uint2 ab, uint lane) {
+    \\__attribute__((always_inline)) static inline trellis_lane_bits<N> trellis_p2_finish(uint2 ab, uint lane) {
     \\  constexpr uint W = N / 2u;
-    \\  constexpr uint pk = exl3_pair_kind(N);
+    \\  constexpr uint pk = trellis_pair_kind(N);
     \\  const uint end = W * lane + W;
     \\  const uint last = (end - 1u) >> 5u;
     \\  const uint s = (0u - end) & 31u;
@@ -320,7 +320,7 @@ pub const HELPERS_TAIL: [:0]const u8 =
     \\    return w0;
     \\  } else {
     \\    constexpr uint low = W & (0u - W);
-    \\    constexpr bool full = (exl3_lane_sh(N, EXL3_LANE_FIRST) + EXL3_WIDTH_N(N) > 32u + low);
+    \\    constexpr bool full = (trellis_lane_sh(N, TRELLIS_LANE_FIRST) + TRELLIS_WIDTH_N(N) > 32u + low);
     \\    if constexpr (full) {
     \\      const uint prior = simd_shuffle_rotate_up(w0, 1u);
     \\      return uint2(w0, prior >> (32u - W));
@@ -330,48 +330,48 @@ pub const HELPERS_TAIL: [:0]const u8 =
     \\  }
     \\}
     \\template<uint N>
-    \\__attribute__((always_inline)) static inline exl3_lane_bits<N> exl3_lane(const device uint *words, uint lane) {
+    \\__attribute__((always_inline)) static inline trellis_lane_bits<N> trellis_lane(const device uint *words, uint lane) {
     \\  constexpr uint W = N / 2u;
     \\  constexpr uint low = W & (0u - W);
-    \\  constexpr bool wide = exl3_lane_sh(N, 0u) + EXL3_WIDTH_N(N) > 64u;
-    \\  constexpr uint pk = exl3_pair_kind(N);
+    \\  constexpr bool wide = trellis_lane_sh(N, 0u) + TRELLIS_WIDTH_N(N) > 64u;
+    \\  constexpr uint pk = trellis_pair_kind(N);
     \\  constexpr bool full = wide
-    \\    ? (exl3_lane_sh(N, EXL3_LANE_FIRST) + EXL3_WIDTH_N(N) > 64u + (low < 32u ? low : 32u))
-    \\    : (exl3_lane_sh(N, EXL3_LANE_FIRST) + EXL3_WIDTH_N(N) > 32u + (low < 32u ? low : 32u));
-    \\  if constexpr (EXL3_LANE_FIRST == 1u && N == 32u && pk == 1u) {
+    \\    ? (trellis_lane_sh(N, TRELLIS_LANE_FIRST) + TRELLIS_WIDTH_N(N) > 64u + (low < 32u ? low : 32u))
+    \\    : (trellis_lane_sh(N, TRELLIS_LANE_FIRST) + TRELLIS_WIDTH_N(N) > 32u + (low < 32u ? low : 32u));
+    \\  if constexpr (TRELLIS_LANE_FIRST == 1u && N == 32u && pk == 1u) {
     \\    const uint a = ((const device ushort *)words)[lane ^ 1u];
     \\    return (simd_shuffle_rotate_up(a, 1u) << 16u) | a;
     \\  }
-    \\  if constexpr (EXL3_LANE_FIRST == 1u && N == 64u && pk == 2u) {
+    \\  if constexpr (TRELLIS_LANE_FIRST == 1u && N == 64u && pk == 2u) {
     \\    return uint2(words[lane], words[(lane + 31u) & 31u]);
     \\  }
-    \\  if constexpr (exl3_use_p2(N)) {
-    \\    return exl3_p2_finish<N>(exl3_p2_load<N>(words, lane), lane);
+    \\  if constexpr (trellis_use_p2(N)) {
+    \\    return trellis_p2_finish<N>(trellis_p2_load<N>(words, lane), lane);
     \\  }
     \\  const uint end = W * lane + W;
     \\  // Whenever a PAIR1 lane needs a third word and W < 32, the W bits under its 32-bit window are
     \\  // the high W bits of the preceding lane's window, so a shuffle stands in for the third load and
     \\  // second funnel. Every caller runs the simdgroup in step.
-    \\  if constexpr (EXL3_LANE_FIRST == 1u && full && W < 32u && exl3_lane_sh(N, 1u) + EXL3_WIDTH_N(N) <= W + 32u) {
-    \\    const uint low_bits = uint(exl3_window(words, end, W, false));
+    \\  if constexpr (TRELLIS_LANE_FIRST == 1u && full && W < 32u && trellis_lane_sh(N, 1u) + TRELLIS_WIDTH_N(N) <= W + 32u) {
+    \\    const uint low_bits = uint(trellis_window(words, end, W, false));
     \\    const uint prior = simd_shuffle_rotate_up(low_bits, 1u);
     \\    return uint2(low_bits, prior >> (32u - W));
     \\  }
-    \\  return exl3_lane_type<wide, full, pk>::read(words, end, W, full);
+    \\  return trellis_lane_type<wide, full, pk>::read(words, end, W, full);
     \\}
     \\
 ++ P1_4GRP_TEMPLATE_HELPERS ++
     \\// Weight t's codeword is the window ending at floor((t+1)*K), with
     \\// K = N/16; the pair (t0, t0+1) shares one 32-bit funnel read.
-    \\struct exl3_win { uint i0; uint i1; uint sh; uint fresh; };
-    \\__attribute__((always_inline)) static inline exl3_win exl3_pair_window(uint t0, uint N) {
+    \\struct trellis_win { uint i0; uint i1; uint sh; uint fresh; };
+    \\__attribute__((always_inline)) static inline trellis_win trellis_pair_window(uint t0, uint N) {
     \\  const uint e0 = ((t0 + 1u) * N) >> 4u;
     \\  const uint e1 = ((t0 + 2u) * N) >> 4u;
-    \\  const uint b0 = e0 + 16u * N - EXL3_WIDTH_N(N);
+    \\  const uint b0 = e0 + 16u * N - TRELLIS_WIDTH_N(N);
     \\  const uint b2 = e1 + 16u * N;
     \\  const uint j0 = b0 >> 5u;
     \\  const uint j1 = (b2 - 1u) >> 5u;
-    \\  exl3_win w;
+    \\  trellis_win w;
     \\  w.i0 = j0 % (N >> 1u);
     \\  w.i1 = j1 % (N >> 1u);
     \\  w.sh = (j1 + 1u) * 32u - b2;
@@ -416,61 +416,61 @@ fn helpersWithBody(comptime prefix: [:0]const u8, comptime body: [:0]const u8, c
     const win_def: [:0]const u8 = comptime winMaskDefine(win);
     const mask: [:0]const u8 = comptime windowMask(win);
     const pair = comptime if (hash_scale) |scale|
-        win_def ++ prefix ++ "static inline half2 exl3_unscaled(uint2 cw) {\n" ++ mask ++ body ++ "\n}\n" ++
-            std.fmt.comptimePrint("static inline half2 exl3_pairh(uint2 cw) {{ return exl3_unscaled(cw) * half2({d}.0h); }}\n", .{scale})
+        win_def ++ prefix ++ "static inline half2 trellis_unscaled(uint2 cw) {\n" ++ mask ++ body ++ "\n}\n" ++
+            std.fmt.comptimePrint("static inline half2 trellis_pairh(uint2 cw) {{ return trellis_unscaled(cw) * half2({d}.0h); }}\n", .{scale})
     else
-        win_def ++ prefix ++ "static inline half2 exl3_pairh(uint2 cw) {\n" ++ mask ++ body ++ "\n}\n";
+        win_def ++ prefix ++ "static inline half2 trellis_pairh(uint2 cw) {\n" ++ mask ++ body ++ "\n}\n";
     const decode = comptime if (fold == 1)
-        \\#define EXL3_FOLD4096 0u
-        \\static inline half2 exl3_mma_pairh(uint2 cw) { return exl3_pairh(cw); }
-        \\static inline float2 exl3_decode2(uint2 cw) { return float2(exl3_pairh(cw)); }
-        \\static inline float exl3_out(float v) { return v; }
+        \\#define TRELLIS_FOLD4096 0u
+        \\static inline half2 trellis_mma_pairh(uint2 cw) { return trellis_pairh(cw); }
+        \\static inline float2 trellis_decode2(uint2 cw) { return float2(trellis_pairh(cw)); }
+        \\static inline float trellis_out(float v) { return v; }
         \\
     else if (hash_scale != null and fold == hash_scale.?)
-        (if (fold == 4096) "#define EXL3_FOLD4096 1u\n" else "#define EXL3_FOLD4096 0u\n") ++
-            \\static inline half2 exl3_mma_pairh(uint2 cw) { return exl3_unscaled(cw); }
-            \\static inline float2 exl3_decode2(uint2 cw) { return float2(exl3_unscaled(cw)); }
+        (if (fold == 4096) "#define TRELLIS_FOLD4096 1u\n" else "#define TRELLIS_FOLD4096 0u\n") ++
+            \\static inline half2 trellis_mma_pairh(uint2 cw) { return trellis_unscaled(cw); }
+            \\static inline float2 trellis_decode2(uint2 cw) { return float2(trellis_unscaled(cw)); }
             \\
-        ++ std.fmt.comptimePrint("static inline float exl3_out(float v) {{ return v * {d}.0f; }}\n", .{fold})
+        ++ std.fmt.comptimePrint("static inline float trellis_out(float v) {{ return v * {d}.0f; }}\n", .{fold})
     else
         @compileError("a fold is the hash-mask scale or none");
     return comptime pair ++ decode ++
-        \\static inline float exl3_decode1(uint cw) { return exl3_decode2(uint2(cw, 0u)).x; }
+        \\static inline float trellis_decode1(uint cw) { return trellis_decode2(uint2(cw, 0u)).x; }
         \\// A generic reader's weight `slot` of a tile's unpacked codewords.
-        \\static inline float exl3_slot(thread const ushort *cw, uint slot) { return exl3_decode1(uint(cw[slot])); }
+        \\static inline float trellis_slot(thread const ushort *cw, uint slot) { return trellis_decode1(uint(cw[slot])); }
         \\
     ;
 }
 
-/// What the row-driven codebooks (SPEC1, PAIR1) build over their `exl3_unscaled_n<N>`: the weight, the decode that
+/// What the row-driven codebooks (SPEC1, PAIR1) build over their `trellis_unscaled_n<N>`: the weight, the decode that
 /// leaves `scale` out or keeps it, `slot` (a generic reader's weight), and the macros that hand every kernel's rate
 /// `N` to them, so each row constant is a compile-time immediate of its own kernel instance.
 fn rowedHelpers(comptime fold: u32, comptime scale: u32, comptime slot: [:0]const u8) [:0]const u8 {
     const out: [:0]const u8 = comptime if (fold == 1)
-        "#define EXL3_FOLD4096 0u\n" ++
-            "template<uint N> static inline half2 exl3_mma_pairh_n(uint2 cw) { return exl3_pairh_n<N>(cw); }\n" ++
-            "template<uint N> static inline float2 exl3_decode2_n(uint2 cw) { return float2(exl3_pairh_n<N>(cw)); }\n" ++
-            "static inline float exl3_out(float v) { return v; }\n"
+        "#define TRELLIS_FOLD4096 0u\n" ++
+            "template<uint N> static inline half2 trellis_mma_pairh_n(uint2 cw) { return trellis_pairh_n<N>(cw); }\n" ++
+            "template<uint N> static inline float2 trellis_decode2_n(uint2 cw) { return float2(trellis_pairh_n<N>(cw)); }\n" ++
+            "static inline float trellis_out(float v) { return v; }\n"
     else if (fold == scale)
-        (if (fold == 4096) "#define EXL3_FOLD4096 1u\n" else "#define EXL3_FOLD4096 0u\n") ++
-            "template<uint N> static inline half2 exl3_mma_pairh_n(uint2 cw) { return exl3_unscaled_n<N>(cw); }\n" ++
-            "template<uint N> static inline float2 exl3_decode2_n(uint2 cw) { return float2(exl3_unscaled_n<N>(cw)); }\n" ++
-            std.fmt.comptimePrint("static inline float exl3_out(float v) {{ return v * {d}.0f; }}\n", .{fold})
+        (if (fold == 4096) "#define TRELLIS_FOLD4096 1u\n" else "#define TRELLIS_FOLD4096 0u\n") ++
+            "template<uint N> static inline half2 trellis_mma_pairh_n(uint2 cw) { return trellis_unscaled_n<N>(cw); }\n" ++
+            "template<uint N> static inline float2 trellis_decode2_n(uint2 cw) { return float2(trellis_unscaled_n<N>(cw)); }\n" ++
+            std.fmt.comptimePrint("static inline float trellis_out(float v) {{ return v * {d}.0f; }}\n", .{fold})
     else
         @compileError("a fold is the codebook's scale or none");
-    return comptime std.fmt.comptimePrint("template<uint N> static inline half2 exl3_pairh_n(uint2 cw) {{ return exl3_unscaled_n<N>(cw) * half2({d}.0h); }}\n", .{scale}) ++
+    return comptime std.fmt.comptimePrint("template<uint N> static inline half2 trellis_pairh_n(uint2 cw) {{ return trellis_unscaled_n<N>(cw) * half2({d}.0h); }}\n", .{scale}) ++
         out ++ slot ++
-        "#define exl3_pairh(cw) exl3_pairh_n<N>((cw))\n" ++
-        "#define exl3_mma_pairh(cw) exl3_mma_pairh_n<N>((cw))\n" ++
-        "#define exl3_decode2(cw) exl3_decode2_n<N>((cw))\n" ++
-        "#define exl3_slot(cw, slot) exl3_slot_n<N>((cw), (slot))\n";
+        "#define trellis_pairh(cw) trellis_pairh_n<N>((cw))\n" ++
+        "#define trellis_mma_pairh(cw) trellis_mma_pairh_n<N>((cw))\n" ++
+        "#define trellis_decode2(cw) trellis_decode2_n<N>((cw))\n" ++
+        "#define trellis_slot(cw, slot) trellis_slot_n<N>((cw), (slot))\n";
 }
 
 fn winMaskDefine(comptime win: exl3.Window) [:0]const u8 {
     return if (win == .w16_18)
-        "#define EXL3_WIN_MASK 0x40000u\n"
+        "#define TRELLIS_WIN_MASK 0x40000u\n"
     else
-        std.fmt.comptimePrint("#define EXL3_WIN_MASK 0x{X}u\n", .{win.mask()});
+        std.fmt.comptimePrint("#define TRELLIS_WIN_MASK 0x{X}u\n", .{win.mask()});
 }
 
 fn windowMask(comptime win: exl3.Window) [:0]const u8 {
@@ -479,7 +479,7 @@ fn windowMask(comptime win: exl3.Window) [:0]const u8 {
 
 /// PAIR1's pair decode: weights 2j and 2j+1 both come from the window of weight 2j+1 (`cw.y`; `cw.x` is
 /// never read). A bank's rate is the kernel's `N`, which the macros of `rowedHelpers` look the constants up by in
-/// `exl3_pair_row_at`; the row table is generated from `exl3.pair1Pair`, the one definition the host decodes with.
+/// `trellis_pair_row_at`; the row table is generated from `exl3.pair1Pair`, the one definition the host decodes with.
 fn pair1Helpers(comptime win: exl3.Window, comptime fold: u32) [:0]const u8 {
     comptime {
         @setEvalBranchQuota(2_000_000);
@@ -494,30 +494,30 @@ fn pair1Helpers(comptime win: exl3.Window, comptime fold: u32) [:0]const u8 {
             "  const uint c = cw.y & (N >= 48u ? 0x3ffffu : 0xffffu);\n"
         else
             std.fmt.comptimePrint("  const uint c = cw.y & 0x{X}u;\n", .{win.mask()});
-        return winMaskDefine(win) ++ "#define EXL3_LANE_FIRST 1u\nstruct exl3_pair_row { uint mult; uint rot; uint mask0; uint mask1; };\n" ++
-            "static inline constexpr exl3_pair_row exl3_pair_row_at(uint n) {\n  switch (n) {\n" ++ rows ++
+        return winMaskDefine(win) ++ "#define TRELLIS_LANE_FIRST 1u\nstruct trellis_pair_row { uint mult; uint rot; uint mask0; uint mask1; };\n" ++
+            "static inline constexpr trellis_pair_row trellis_pair_row_at(uint n) {\n  switch (n) {\n" ++ rows ++
             "  }\n  return {0u, 0u, 0u, 0u};\n}\n" ++
-            "template<uint N> static inline half2 exl3_unscaled_n(uint2 cw) {\n" ++
-            "  constexpr exl3_pair_row r = exl3_pair_row_at(N);\n" ++
+            "template<uint N> static inline half2 trellis_unscaled_n(uint2 cw) {\n" ++
+            "  constexpr trellis_pair_row r = trellis_pair_row_at(N);\n" ++
             "  static_assert(r.mult != 0u, \"PAIR1 has no pair row at this rate\");\n" ++ mask_y ++
             "  const uint p = c * r.mult;\n" ++
             "  const half4 h = as_type<half4>(uint2(p & r.mask0, uint(as_type<ulong>(uint2(p, p)) >> (32u - r.rot)) & r.mask1));\n" ++
             "  return h.xz + h.yw;\n}\n" ++
-            rowedHelpers(fold, PAIR1_SCALE, "template<uint N> static inline float exl3_slot_n(thread const ushort *cw, uint slot) {\n" ++
-                "  const float2 w = exl3_decode2_n<N>(uint2(0u, uint(cw[slot | 1u])));\n" ++
+            rowedHelpers(fold, PAIR1_SCALE, "template<uint N> static inline float trellis_slot_n(thread const ushort *cw, uint slot) {\n" ++
+                "  const float2 w = trellis_decode2_n<N>(uint2(0u, uint(cw[slot | 1u])));\n" ++
                 "  return (slot & 1u) != 0u ? w.y : w.x;\n}\n");
     }
 }
 
-/// SPEC1's hash-mask decode with the (multiplier, mask) of the bank's rate: `exl3_hash_row_at(N)` is the table's row
+/// SPEC1's hash-mask decode with the (multiplier, mask) of the bank's rate: `trellis_hash_row_at(N)` is the table's row
 /// lookup, which `withTableRows` puts ahead of this text because the rows are the pack's data, not the kernel's.
 fn tabledHelpers(comptime win: exl3.Window, comptime fold: u32) [:0]const u8 {
-    return comptime winMaskDefine(win) ++ "#undef EXL3_LANE_FIRST\ntemplate<uint N> static inline half2 exl3_unscaled_n(uint2 cw) {\n" ++
-        "  constexpr exl3_hash_row r = exl3_hash_row_at(N);\n" ++
+    return comptime winMaskDefine(win) ++ "#undef TRELLIS_LANE_FIRST\ntemplate<uint N> static inline half2 trellis_unscaled_n(uint2 cw) {\n" ++
+        "  constexpr trellis_hash_row r = trellis_hash_row_at(N);\n" ++
         "  static_assert(r.mult != 0u, \"the codebook table has no row at this rate\");\n" ++ windowMask(win) ++
         "  const half4 h = as_type<half4>((cw * uint2(r.mult)) & uint2(r.mask));\n" ++
         "  return half2(h.x + h.y, h.z + h.w);\n}\n" ++
-        rowedHelpers(fold, exl3.hash_mask_scale, "template<uint N> static inline float exl3_slot_n(thread const ushort *cw, uint slot) { return exl3_decode2_n<N>(uint2(uint(cw[slot]), 0u)).x; }\n");
+        rowedHelpers(fold, exl3.hash_mask_scale, "template<uint N> static inline float trellis_slot_n(thread const ushort *cw, uint slot) { return trellis_decode2_n<N>(uint2(uint(cw[slot]), 0u)).x; }\n");
 }
 
 /// The row lookup `tabledHelpers` reads, generated from SPEC1 table `which`.
@@ -525,7 +525,7 @@ fn tableRowsText(alloc: std.mem.Allocator, which: u8) ![:0]u8 {
     var out: std.ArrayList(u8) = .empty;
     errdefer out.deinit(alloc);
     const table = &codebook_tables.tables[which];
-    try out.print(alloc, "struct exl3_hash_row {{ uint mult; uint mask; }};\nstatic inline constexpr exl3_hash_row exl3_hash_row_at(uint n) {{\n  switch (n) {{\n", .{});
+    try out.print(alloc, "struct trellis_hash_row {{ uint mult; uint mask; }};\nstatic inline constexpr trellis_hash_row trellis_hash_row_at(uint n) {{\n  switch (n) {{\n", .{});
     for (table.rows, 0..) |r, i| try out.print(alloc, "    case {d}u: return {{0x{X}u, 0x{X}u}};\n", .{ table.rateOf(i).n, r[0], r[1] });
     try out.print(alloc, "  }}\n  return {{0u, 0u}};\n}}\n", .{});
     return out.toOwnedSliceSentinel(alloc, 0);
@@ -999,10 +999,10 @@ fn weightReaderBatchAt(
                 ,
                 .lane =>
                 \\    const device uint *words = (const device uint *)trellis + tile * (N / 2u);
-                \\    const auto bits = exl3_lane<N>(words, lane);
+                \\    const auto bits = trellis_lane<N>(words, lane);
                 \\    for (uint j = 0u; j < 8u; j += 2u) {
-                \\      const uint2 cw = uint2(exl3_lane_word(bits, exl3_lane_sh(N, j)), exl3_lane_word(bits, exl3_lane_sh(N, j + 1u)));
-                \\      const half2 h = exl3_pairh(cw);
+                \\      const uint2 cw = uint2(trellis_lane_word(bits, trellis_lane_sh(N, j)), trellis_lane_word(bits, trellis_lane_sh(N, j + 1u)));
+                \\      const half2 h = trellis_pairh(cw);
                 \\      dst[j] = as_type<ushort>(h.x);
                 \\      dst[j + 1u] = as_type<ushort>(h.y);
                 \\    }
@@ -1018,11 +1018,11 @@ fn weightReaderBatchAt(
         break :blk buf ++ "}\n";
     };
     const identity =
-        \\static inline half2 exl3_raw_pair(uint2 cw) { return as_type<half2>(ushort2(cw & uint2(EXL3_WIN_MASK))); }
-        \\#undef exl3_pairh
-        \\#undef exl3_mma_pairh
-        \\#define exl3_pairh exl3_raw_pair
-        \\#define exl3_mma_pairh exl3_raw_pair
+        \\static inline half2 trellis_raw_pair(uint2 cw) { return as_type<half2>(ushort2(cw & uint2(TRELLIS_WIN_MASK))); }
+        \\#undef trellis_pairh
+        \\#undef trellis_mma_pairh
+        \\#define trellis_pairh trellis_raw_pair
+        \\#define trellis_mma_pairh trellis_raw_pair
         \\
     ;
     const header = comptime (if (has_nax_or_lane) src_f16.GEMM_NAX_INCLUDES else "") ++
@@ -1037,12 +1037,12 @@ fn weightReaderBatchAt(
     const hdr = try withTableRows(alloc, dec, header);
     const full_src = try std.fmt.allocPrintSentinel(
         alloc,
-        "#include <metal_stdlib>\nusing namespace metal;\n{s}\nkernel void exl3_test_batch(\n  const device ushort *trellis [[buffer(0)]],\n  device uint *result [[buffer(1)]],\n  uint3 thread_position_in_grid [[thread_position_in_grid]]) {{\n{s}\n}}\n",
+        "#include <metal_stdlib>\nusing namespace metal;\n{s}\nkernel void trellis_test_batch(\n  const device ushort *trellis [[buffer(0)]],\n  device uint *result [[buffer(1)]],\n  uint3 thread_position_in_grid [[thread_position_in_grid]]) {{\n{s}\n}}\n",
         .{ hdr, source },
         0,
     );
     _ = tag;
-    const mk = try TestMetalKernel.compile(full_src, "exl3_test_batch", has_nax_or_lane);
+    const mk = try TestMetalKernel.compile(full_src, "trellis_test_batch", has_nax_or_lane);
     defer mk.deinit();
 
     const max_n = comptime blk: {
@@ -1134,23 +1134,23 @@ fn weightReaderMulti(comptime tag: [:0]const u8, comptime specs: []const MultiRe
         break :blk false;
     };
     const identity =
-        \\static inline half2 exl3_raw_pair(uint2 cw) { return as_type<half2>(ushort2(cw & uint2(EXL3_WIN_MASK))); }
-        \\#undef exl3_pairh
-        \\#undef exl3_mma_pairh
-        \\#define exl3_pairh exl3_raw_pair
-        \\#define exl3_mma_pairh exl3_raw_pair
+        \\static inline half2 trellis_raw_pair(uint2 cw) { return as_type<half2>(ushort2(cw & uint2(TRELLIS_WIN_MASK))); }
+        \\#undef trellis_pairh
+        \\#undef trellis_mma_pairh
+        \\#define trellis_pairh trellis_raw_pair
+        \\#define trellis_mma_pairh trellis_raw_pair
         \\
     ;
     const undefs =
-        \\#undef EXL3_FOLD4096
-        \\#undef EXL3_LANE_FIRST
-        \\#undef EXL3_WIN_MASK
-        \\#undef EXL3_WIN_MASK_N
-        \\#undef EXL3_WIDTH_N
-        \\#undef exl3_pairh
-        \\#undef exl3_mma_pairh
-        \\#undef exl3_decode2
-        \\#undef exl3_slot
+        \\#undef TRELLIS_FOLD4096
+        \\#undef TRELLIS_LANE_FIRST
+        \\#undef TRELLIS_WIN_MASK
+        \\#undef TRELLIS_WIN_MASK_N
+        \\#undef TRELLIS_WIDTH_N
+        \\#undef trellis_pairh
+        \\#undef trellis_mma_pairh
+        \\#undef trellis_decode2
+        \\#undef trellis_slot
         \\
     ;
     const header = comptime blk: {
@@ -1169,10 +1169,10 @@ fn weightReaderMulti(comptime tag: [:0]const u8, comptime specs: []const MultiRe
                 ,
                 .lane =>
                 \\    const device uint *words = (const device uint *)trellis + tile * (N / 2u);
-                \\    const auto bits = exl3_lane<N>(words, lane);
+                \\    const auto bits = trellis_lane<N>(words, lane);
                 \\    for (uint j = 0u; j < 8u; j += 2u) {
-                \\      const uint2 cw = uint2(exl3_lane_word(bits, exl3_lane_sh(N, j)), exl3_lane_word(bits, exl3_lane_sh(N, j + 1u)));
-                \\      const half2 h = exl3_pairh(cw);
+                \\      const uint2 cw = uint2(trellis_lane_word(bits, trellis_lane_sh(N, j)), trellis_lane_word(bits, trellis_lane_sh(N, j + 1u)));
+                \\      const half2 h = trellis_pairh(cw);
                 \\      dst[j] = as_type<ushort>(h.x);
                 \\      dst[j + 1u] = as_type<ushort>(h.y);
                 \\    }
@@ -1189,7 +1189,7 @@ fn weightReaderMulti(comptime tag: [:0]const u8, comptime specs: []const MultiRe
                 .nax => src_f16.GEMM_NAX_FRAGS,
                 .lane => "",
             };
-            buf = buf ++ std.fmt.comptimePrint("namespace exl3_case_{d} {{\n", .{ci}) ++
+            buf = buf ++ std.fmt.comptimePrint("namespace trellis_case_{d} {{\n", .{ci}) ++
                 codebookHelpers(sp.cb, sp.win) ++
                 (if (sp.raw) identity else "") ++
                 frags ++
@@ -1213,7 +1213,7 @@ fn weightReaderMulti(comptime tag: [:0]const u8, comptime specs: []const MultiRe
             \\
         ;
         for (0..specs.len) |ci| {
-            buf = buf ++ std.fmt.comptimePrint("  case {d}u: exl3_case_{d}::run(trellis, dst, tile, lane); break;\n", .{ ci, ci });
+            buf = buf ++ std.fmt.comptimePrint("  case {d}u: trellis_case_{d}::run(trellis, dst, tile, lane); break;\n", .{ ci, ci });
         }
         break :blk buf ++ "}\n";
     };
@@ -1221,9 +1221,9 @@ fn weightReaderMulti(comptime tag: [:0]const u8, comptime specs: []const MultiRe
     _ = tag;
     const full_src = comptime "#include <metal_stdlib>\nusing namespace metal;\n" ++
         header ++
-        "\nkernel void exl3_test_multi(\n  const device ushort *trellis [[buffer(0)]],\n  device uint *result [[buffer(1)]],\n  uint3 thread_position_in_grid [[thread_position_in_grid]]) {\n" ++
+        "\nkernel void trellis_test_multi(\n  const device ushort *trellis [[buffer(0)]],\n  device uint *result [[buffer(1)]],\n  uint3 thread_position_in_grid [[thread_position_in_grid]]) {\n" ++
         source ++ "\n}\n";
-    const mk = try TestMetalKernel.compile(full_src, "exl3_test_multi", has_nax_or_lane);
+    const mk = try TestMetalKernel.compile(full_src, "trellis_test_multi", has_nax_or_lane);
     defer mk.deinit();
 
     const max_n = comptime blk: {
@@ -1262,8 +1262,8 @@ fn weightReaderMulti(comptime tag: [:0]const u8, comptime specs: []const MultiRe
     }
 }
 
-// Both helpers, every codeword: the MMA operand `exl3_pairh`, and a GEMV's `exl3_decode2` as its
-// f32 sums carry it (the weight over the fold) and as `exl3_out` stores it, each against the host
+// Both helpers, every codeword: the MMA operand `trellis_pairh`, and a GEMV's `trellis_decode2` as its
+// f32 sums carry it (the weight over the fold) and as `trellis_out` stores it, each against the host
 // decode. Alpha's and spec1's halves are often subnormal; spec1's half sum rounds, alike on both.
 /// The host decode of one codeword at the probe rate n40.
 fn hostWeight(cw: u16, dec: exl3.Decode) u16 {
@@ -1322,9 +1322,9 @@ test "exl3 MCG, spec1 and std1 decode every codeword, masked and unmasked, throu
         \\constexpr uint N = 40u;
         \\const uint i = thread_position_in_grid.x;
         \\const uint2 cw = uint2(codes[i], codes[65535u - i]);
-        \\pairs[i] = as_type<uint>(exl3_pairh(cw));
-        \\const float2 w = exl3_decode2(cw);
-        \\stored[i] = as_type<uint>(half2(half(exl3_out(w.x)), half(exl3_out(w.y))));
+        \\pairs[i] = as_type<uint>(trellis_pairh(cw));
+        \\const float2 w = trellis_decode2(cw);
+        \\stored[i] = as_type<uint>(half2(half(trellis_out(w.x)), half(trellis_out(w.y))));
         \\carried[i] = as_type<uint>(w.x);
     ;
     const codes = try t.allocator.alloc(u32, 65536);
@@ -1344,11 +1344,11 @@ test "exl3 MCG, spec1 and std1 decode every codeword, masked and unmasked, throu
         const hdr = try withTableRows(arena.allocator(), dec, comptime codebookHelpers(cb, win));
         const full_src = try std.fmt.allocPrintSentinel(
             arena.allocator(),
-            "#include <metal_stdlib>\nusing namespace metal;\n{s}\nkernel void exl3_half_pairs(\n  const device uint *codes [[buffer(0)]],\n  device uint *pairs [[buffer(1)]],\n  device uint *stored [[buffer(2)]],\n  device uint *carried [[buffer(3)]],\n  uint3 thread_position_in_grid [[thread_position_in_grid]]) {{\n{s}\n}}\n",
+            "#include <metal_stdlib>\nusing namespace metal;\n{s}\nkernel void trellis_half_pairs(\n  const device uint *codes [[buffer(0)]],\n  device uint *pairs [[buffer(1)]],\n  device uint *stored [[buffer(2)]],\n  device uint *carried [[buffer(3)]],\n  uint3 thread_position_in_grid [[thread_position_in_grid]]) {{\n{s}\n}}\n",
             .{ hdr, source },
             0,
         );
-        const mk = try TestMetalKernel.compile(full_src, "exl3_half_pairs", false);
+        const mk = try TestMetalKernel.compile(full_src, "trellis_half_pairs", false);
         defer mk.deinit();
         try mk.run(
             &.{std.mem.sliceAsBytes(codes)},
@@ -1391,9 +1391,9 @@ test "exl3 PAIR1 decodes every codeword at every rate through both decode helper
             buf = buf ++ std.fmt.comptimePrint(
                 \\  case {d}u: {{
                 \\    constexpr uint N = {d}u;
-                \\    pairs[o] = as_type<uint>(exl3_pairh(cw));
-                \\    const float2 w = exl3_decode2(cw);
-                \\    stored[o] = as_type<uint>(half2(half(exl3_out(w.x)), half(exl3_out(w.y))));
+                \\    pairs[o] = as_type<uint>(trellis_pairh(cw));
+                \\    const float2 w = trellis_decode2(cw);
+                \\    stored[o] = as_type<uint>(half2(half(trellis_out(w.x)), half(trellis_out(w.y))));
                 \\    carried[o] = as_type<uint>(w.x);
                 \\    break;
                 \\  }}
@@ -1413,9 +1413,9 @@ test "exl3 PAIR1 decodes every codeword at every rate through both decode helper
     defer t.allocator.free(out_carried);
     const full_src = comptime "#include <metal_stdlib>\nusing namespace metal;\n" ++
         codebookHelpers(.pair1, .w16) ++
-        "\nkernel void exl3_pair1_pairs_all_rates(\n  const device uint *codes [[buffer(0)]],\n  device uint *pairs [[buffer(1)]],\n  device uint *stored [[buffer(2)]],\n  device uint *carried [[buffer(3)]],\n  uint3 thread_position_in_grid [[thread_position_in_grid]]) {\n" ++
+        "\nkernel void trellis_pair1_pairs_all_rates(\n  const device uint *codes [[buffer(0)]],\n  device uint *pairs [[buffer(1)]],\n  device uint *stored [[buffer(2)]],\n  device uint *carried [[buffer(3)]],\n  uint3 thread_position_in_grid [[thread_position_in_grid]]) {\n" ++
         source ++ "\n}\n";
-    const mk = try TestMetalKernel.compile(full_src, "exl3_pair1_pairs_all_rates", false);
+    const mk = try TestMetalKernel.compile(full_src, "trellis_pair1_pairs_all_rates", false);
     defer mk.deinit();
     try mk.run(
         &.{std.mem.sliceAsBytes(codes)},
@@ -1452,8 +1452,8 @@ test "exl3 n48 funnel readers preserve codewords and weights" {
     try weightReaderMulti("n48_funnel", &specs);
 }
 
-// PAIR1's pair reads the odd weight's window alone; every reader hands exl3_pairh a trellis-adjacent
-// (even, odd) pair. Covers every structural leaf-arm boundary across nax_wfrag_k, smat_group, and exl3_lane:
+// PAIR1's pair reads the odd weight's window alone; every reader hands trellis_pairh a trellis-adjacent
+// (even, odd) pair. Covers every structural leaf-arm boundary across nax_wfrag_k, smat_group, and trellis_lane:
 // 24 (2-word K1.5), 32 (K2 special), 36 (3-word wrap upper), 38 (N>=38 lower), 42 (smat<=42 & lane narrow upper),
 // 44 (smat>42 & lane uint2 full=0), 46 (lane simd_shuffle lower, odd W), 56 (DS41 K3.5 simd_shuffle, even W), 64 (K4 special).
 test "exl3 PAIR1 weight readers decode K1.5 to K4 exactly" {
@@ -1499,9 +1499,9 @@ test "exl3 SPEC1 below K1.5 and above K4: every reader decodes every rate with i
     try weightReaderBatchAt("spec1_wide", &specs, .spec1, dec.window, false, dec.table);
 }
 
-// Exhaustive hardware fidelity gate: verifies that subnormal half weights from `exl3_mma_pairh`
+// Exhaustive hardware fidelity gate: verifies that subnormal half weights from `trellis_mma_pairh`
 // pass through BOTH `simdgroup_matrix<half, 8, 8>` (M1-M5) and NAX `matmul2d(relaxed_precision=true)`
-// (M5+) without flush-to-zero, matching unfolded `exl3_pairh` bit-for-bit across all 32,768 w15
+// (M5+) without flush-to-zero, matching unfolded `trellis_pairh` bit-for-bit across all 32,768 w15
 // codewords and K=256 accumulated random dot products at K5.
 test "exl3 MMA subnormal fold is bit-exact across all 32768 w15 codewords on simdgroup_matrix and NAX" {
     const t = std.testing;
@@ -1523,15 +1523,15 @@ test "exl3 MMA subnormal fold is bit-exact across all 32768 w15 codewords on sim
         \\simdgroup_load(a, eye, 8u);
         \\const uint base = tg * 64u + lane * 2u;
         \\const uint2 cw = uint2(base, base + 1u);
-        \\const half2 wf = exl3_mma_pairh(cw);
-        \\const half2 wu = exl3_pairh(cw);
+        \\const half2 wf = trellis_mma_pairh(cw);
+        \\const half2 wu = trellis_pairh(cw);
         \\bf.thread_elements()[0] = wf.x; bf.thread_elements()[1] = wf.y;
         \\bu.thread_elements()[0] = wu.x; bu.thread_elements()[1] = wu.y;
         \\simdgroup_multiply_accumulate(af, a, bf, af);
         \\simdgroup_multiply_accumulate(au, a, bu, au);
         \\uint diffs = 0u;
-        \\if (as_type<uint>(exl3_out(af.thread_elements()[0])) != as_type<uint>(au.thread_elements()[0])) diffs++;
-        \\if (as_type<uint>(exl3_out(af.thread_elements()[1])) != as_type<uint>(au.thread_elements()[1])) diffs++;
+        \\if (as_type<uint>(trellis_out(af.thread_elements()[0])) != as_type<uint>(au.thread_elements()[0])) diffs++;
+        \\if (as_type<uint>(trellis_out(af.thread_elements()[1])) != as_type<uint>(au.thread_elements()[1])) diffs++;
         \\// K=256 accumulated dot products across 3 activation scales (1e-3, 1.0, 50.0)
         \\if (tg < 3u) {
         \\  const float scales[3] = { 1e-3f, 1.0f, 50.0f };
@@ -1545,15 +1545,15 @@ test "exl3 MMA subnormal fold is bit-exact across all 32768 w15 codewords on sim
         \\    a.thread_elements()[1] = half((float(int(h1 & 0xFFFFu) - 32768) / 32768.0f) * sc);
         \\    const uint cbase = ((k * 1024u + tg * 64u + lane * 2u) & 0x7FFEu);
         \\    const uint2 kcw = uint2(cbase, cbase + 1u);
-        \\    const half2 kwf = exl3_mma_pairh(kcw);
-        \\    const half2 kwu = exl3_pairh(kcw);
+        \\    const half2 kwf = trellis_mma_pairh(kcw);
+        \\    const half2 kwu = trellis_pairh(kcw);
         \\    bf.thread_elements()[0] = kwf.x; bf.thread_elements()[1] = kwf.y;
         \\    bu.thread_elements()[0] = kwu.x; bu.thread_elements()[1] = kwu.y;
         \\    simdgroup_multiply_accumulate(af, a, bf, af);
         \\    simdgroup_multiply_accumulate(au, a, bu, au);
         \\  }
-        \\  if (as_type<uint>(exl3_out(af.thread_elements()[0])) != as_type<uint>(au.thread_elements()[0])) diffs++;
-        \\  if (as_type<uint>(exl3_out(af.thread_elements()[1])) != as_type<uint>(au.thread_elements()[1])) diffs++;
+        \\  if (as_type<uint>(trellis_out(af.thread_elements()[0])) != as_type<uint>(au.thread_elements()[0])) diffs++;
+        \\  if (as_type<uint>(trellis_out(af.thread_elements()[1])) != as_type<uint>(au.thread_elements()[1])) diffs++;
         \\}
         \\out[tg * 32u + lane] = diffs;
     ;
@@ -1579,8 +1579,8 @@ test "exl3 MMA subnormal fold is bit-exact across all 32768 w15 codewords on sim
         \\const uint base = tg * 512u + lane * 16u;
         \\for (uint p = 0u; p < 8u; p++) {
         \\  const uint2 cw = uint2(base + 2u * p, base + 2u * p + 1u);
-        \\  const half2 wf = exl3_mma_pairh(cw);
-        \\  const half2 wu = exl3_pairh(cw);
+        \\  const half2 wf = trellis_mma_pairh(cw);
+        \\  const half2 wu = trellis_pairh(cw);
         \\  rf[2u * p] = wf.x; rf[2u * p + 1u] = wf.y;
         \\  ru[2u * p] = wu.x; ru[2u * p + 1u] = wu.y;
         \\}
@@ -1588,7 +1588,7 @@ test "exl3 MMA subnormal fold is bit-exact across all 32768 w15 codewords on sim
         \\op.run(left, ru, du);
         \\uint diffs = 0u;
         \\for (uint s = 0u; s < df.get_capacity(); s++) {
-        \\  if (as_type<uint>(exl3_out(float(df[s]))) != as_type<uint>(float(du[s]))) diffs++;
+        \\  if (as_type<uint>(trellis_out(float(df[s]))) != as_type<uint>(float(du[s]))) diffs++;
         \\}
         \\if (tg < 3u) {
         \\  const float scales[3] = { 1e-3f, 1.0f, 50.0f };
@@ -1603,8 +1603,8 @@ test "exl3 MMA subnormal fold is bit-exact across all 32768 w15 codewords on sim
         \\    for (uint p = 0u; p < 8u; p++) {
         \\      const uint cbase = ((k * 2048u + tg * 512u + lane * 16u + 2u * p) & 0x7FFEu);
         \\      const uint2 kcw = uint2(cbase, cbase + 1u);
-        \\      const half2 kwf = exl3_mma_pairh(kcw);
-        \\      const half2 kwu = exl3_pairh(kcw);
+        \\      const half2 kwf = trellis_mma_pairh(kcw);
+        \\      const half2 kwu = trellis_pairh(kcw);
         \\      rf[2u * p] = kwf.x; rf[2u * p + 1u] = kwf.y;
         \\      ru[2u * p] = kwu.x; ru[2u * p + 1u] = kwu.y;
         \\    }
@@ -1612,7 +1612,7 @@ test "exl3 MMA subnormal fold is bit-exact across all 32768 w15 codewords on sim
         \\    op.run(left, ru, du);
         \\  }
         \\  for (uint s = 0u; s < df.get_capacity(); s++) {
-        \\    if (as_type<uint>(exl3_out(float(df[s]))) != as_type<uint>(float(du[s]))) diffs++;
+        \\    if (as_type<uint>(trellis_out(float(df[s]))) != as_type<uint>(float(du[s]))) diffs++;
         \\  }
         \\}
         \\out[tg * 32u + lane] = diffs;
@@ -1628,11 +1628,11 @@ test "exl3 MMA subnormal fold is bit-exact across all 32768 w15 codewords on sim
         const header = try withTableRows(alloc, dec, comptime codebookHelpers(.spec1, .w15));
         const full_src = try std.fmt.allocPrintSentinel(
             alloc,
-            "#include <metal_stdlib>\nusing namespace metal;\n{s}\nkernel void exl3_subnormal_smat(\n  const device uint *dummy [[buffer(0)]],\n  device uint *out [[buffer(1)]],\n  uint3 threadgroup_position_in_grid [[threadgroup_position_in_grid]],\n  uint thread_index_in_simdgroup [[thread_index_in_simdgroup]]) {{\n  (void)dummy;\n  constexpr int NHW = 80;\n{s}\n}}\n",
+            "#include <metal_stdlib>\nusing namespace metal;\n{s}\nkernel void trellis_subnormal_smat(\n  const device uint *dummy [[buffer(0)]],\n  device uint *out [[buffer(1)]],\n  uint3 threadgroup_position_in_grid [[threadgroup_position_in_grid]],\n  uint thread_index_in_simdgroup [[thread_index_in_simdgroup]]) {{\n  (void)dummy;\n  constexpr int NHW = 80;\n{s}\n}}\n",
             .{ header, smat_src },
             0,
         );
-        const mk = try TestMetalKernel.compile(full_src, "exl3_subnormal_smat", false);
+        const mk = try TestMetalKernel.compile(full_src, "trellis_subnormal_smat", false);
         defer mk.deinit();
         const got = try alloc.alloc(u32, 512 * 32);
         try mk.run(&.{std.mem.sliceAsBytes(&dummy_data)}, &.{std.mem.sliceAsBytes(got)}, .{ 512 * 32, 1, 1 }, .{ 32, 1, 1 });
@@ -1644,11 +1644,11 @@ test "exl3 MMA subnormal fold is bit-exact across all 32768 w15 codewords on sim
         const header = try withTableRows(alloc, dec, comptime naxHeader(.spec1, .w15));
         const full_src = try std.fmt.allocPrintSentinel(
             alloc,
-            "#include <metal_stdlib>\nusing namespace metal;\n{s}\nkernel void exl3_subnormal_nax(\n  const device uint *dummy [[buffer(0)]],\n  device uint *out [[buffer(1)]],\n  uint3 threadgroup_position_in_grid [[threadgroup_position_in_grid]],\n  uint thread_index_in_simdgroup [[thread_index_in_simdgroup]]) {{\n  (void)dummy;\n  constexpr int NHW = 80;\n{s}\n}}\n",
+            "#include <metal_stdlib>\nusing namespace metal;\n{s}\nkernel void trellis_subnormal_nax(\n  const device uint *dummy [[buffer(0)]],\n  device uint *out [[buffer(1)]],\n  uint3 threadgroup_position_in_grid [[threadgroup_position_in_grid]],\n  uint thread_index_in_simdgroup [[thread_index_in_simdgroup]]) {{\n  (void)dummy;\n  constexpr int NHW = 80;\n{s}\n}}\n",
             .{ header, nax_src },
             0,
         );
-        const mk = try TestMetalKernel.compile(full_src, "exl3_subnormal_nax", true);
+        const mk = try TestMetalKernel.compile(full_src, "trellis_subnormal_nax", true);
         defer mk.deinit();
         const got = try alloc.alloc(u32, 64 * 32);
         try mk.run(&.{std.mem.sliceAsBytes(&dummy_data)}, &.{std.mem.sliceAsBytes(got)}, .{ 64 * 32, 1, 1 }, .{ 32, 1, 1 });
@@ -1657,7 +1657,7 @@ test "exl3 MMA subnormal fold is bit-exact across all 32768 w15 codewords on sim
 }
 
 test "exl3 all rate-tier readers match host across w16 and w15 boundaries" {
-    // One rate per distinct structural leaf arm and boundary across nax_wfrag_k, smat_group, and exl3_lane at w16
+    // One rate per distinct structural leaf arm and boundary across nax_wfrag_k, smat_group, and trellis_lane at w16
     // (n=42 three-word L=5 funnel is covered in the n42 funnel reader test above).
     const mcg_specs = comptime allThreeReaders(&.{ 16, 32, 36, 38, 58, 62, 64, 66, 80, 86, 96, 100, 110, 126, 128 });
     try weightReaderBatch("rate_tiers_mcg", &mcg_specs, .mcg, .w16, false);
@@ -1670,7 +1670,7 @@ test "exl3 all rate-tier readers match host across w16 and w15 boundaries" {
 test "exl3 tableKernelName and withTableRows handle tabled and non-tabled codebooks at runtime" {
     const t = std.testing;
 
-    const base: [:0]const u8 = "sushi_exl3_unit_probe";
+    const base: [:0]const u8 = "sushi_trellis_unit_probe";
     const hdr: [:0]const u8 = "// header-body\n";
 
     // Non-tabled codebooks return the original slices untouched with no allocation.
@@ -1684,7 +1684,7 @@ test "exl3 tableKernelName and withTableRows handle tabled and non-tabled codebo
         try t.expectEqualStrings(hdr, got_hdr);
     }
 
-    // Tabled codebooks (SPEC1, STD1) append `_t<digest>` and prepend `exl3_hash_row_at` ahead of `hdr`,
+    // Tabled codebooks (SPEC1, STD1) append `_t<digest>` and prepend `trellis_hash_row_at` ahead of `hdr`,
     // without touching any global decode state.
     for ([_]exl3.Decode{ kernels.SPEC1_W15, kernels.SPEC1_PER_RATE, kernels.STD1_W15 }) |dec| {
         const tbl = &codebook_tables.tables[dec.table.?];
@@ -1697,7 +1697,7 @@ test "exl3 tableKernelName and withTableRows handle tabled and non-tabled codebo
 
         const got_hdr = try withTableRows(t.allocator, dec, hdr);
         defer t.allocator.free(got_hdr);
-        try t.expect(std.mem.startsWith(u8, got_hdr, "struct exl3_hash_row { uint mult; uint mask; };\n"));
+        try t.expect(std.mem.startsWith(u8, got_hdr, "struct trellis_hash_row { uint mult; uint mask; };\n"));
         try t.expect(std.mem.endsWith(u8, got_hdr, hdr));
         const first_row = try std.fmt.allocPrint(t.allocator, "case {d}u: return {{0x{X}u, 0x{X}u}};", .{ tbl.rateOf(0).n, tbl.rows[0][0], tbl.rows[0][1] });
         defer t.allocator.free(first_row);
@@ -1817,13 +1817,13 @@ test "exl3 PAIR1 4-group helpers and p2<=44 cutoff are emitted in codebookHelper
     const t = std.testing;
     const comptime_hdr = comptime codebookHelpers(.pair1, .w16);
     try t.expect(std.mem.indexOf(u8, comptime_hdr, "N >= 24u && N <= 44u && N != 32u") != null);
-    try t.expect(std.mem.indexOf(u8, comptime_hdr, "exl3_use_p1_4grp(uint N)") != null);
+    try t.expect(std.mem.indexOf(u8, comptime_hdr, "trellis_use_p1_4grp(uint N)") != null);
     inline for (.{
-        "exl3_p1_load(",
-        "exl3_p1_decode4(",
-        "exl3_p1_stream_mac8(",
-        "exl3_p1_pi_mac8(",
-        "exl3_p1_decode_w4(",
+        "trellis_p1_load(",
+        "trellis_p1_decode4(",
+        "trellis_p1_stream_mac8(",
+        "trellis_p1_pi_mac8(",
+        "trellis_p1_decode_w4(",
     }) |needle| {
         try t.expect(std.mem.indexOf(u8, comptime_hdr, needle) != null);
     }
@@ -1856,31 +1856,31 @@ test "exl3 PAIR1 4-group helpers match host decodePair across all 21 rates" {
                 \\  case {d}u: {{
                 \\    constexpr uint N = {d}u;
                 \\    const device uint *words = (const device uint *)trellis + tile * (N / 2u);
-                \\    const uint2 raw = exl3_p1_load<N>(words, lane);
-                \\    const uint4 c16 = exl3_p1_decode4<N>(raw, lane);
+                \\    const uint2 raw = trellis_p1_load<N>(words, lane);
+                \\    const uint4 c16 = trellis_p1_decode4<N>(raw, lane);
                 \\    float2 w4[4];
-                \\    exl3_p1_decode_w4<N>(c16, w4);
+                \\    trellis_p1_decode_w4<N>(c16, w4);
                 \\    for (uint p = 0u; p < 4u; p++) {{
-                \\      dst[2u * p] = as_type<ushort>(half(exl3_out(w4[p].x)));
-                \\      dst[2u * p + 1u] = as_type<ushort>(half(exl3_out(w4[p].y)));
+                \\      dst[2u * p] = as_type<ushort>(half(trellis_out(w4[p].x)));
+                \\      dst[2u * p + 1u] = as_type<ushort>(half(trellis_out(w4[p].y)));
                 \\    }}
                 \\    float slo = 0.0f, shi = 0.0f;
-                \\    exl3_p1_stream_mac8<N, true>(c16, xv, slo, shi);
+                \\    trellis_p1_stream_mac8<N, true>(c16, xv, slo, shi);
                 \\    float ref_lo = fma(xv.w, w4[1].y, fma(xv.z, w4[1].x, fma(xv.y, w4[0].y, fma(xv.x, w4[0].x, 0.0f))));
                 \\    float ref_hi = fma(xv.w, w4[3].y, fma(xv.z, w4[3].x, fma(xv.y, w4[2].y, fma(xv.x, w4[2].x, 0.0f))));
                 \\    if (as_type<uint>(slo) != as_type<uint>(ref_lo) || as_type<uint>(shi) != as_type<uint>(ref_hi)) bad++;
                 \\    float2 plo = 0.0f, phi = 0.0f;
-                \\    exl3_p1_pi_mac8<N, true>(c16, xv, plo, phi);
+                \\    trellis_p1_pi_mac8<N, true>(c16, xv, plo, phi);
                 \\    float2 ref_plo = fma(xv.zw, w4[1], fma(xv.xy, w4[0], float2(0.0f)));
                 \\    float2 ref_phi = fma(xv.zw, w4[3], fma(xv.xy, w4[2], float2(0.0f)));
                 \\    if (as_type<uint>(plo.x) != as_type<uint>(ref_plo.x) || as_type<uint>(plo.y) != as_type<uint>(ref_plo.y) ||
                 \\        as_type<uint>(phi.x) != as_type<uint>(ref_phi.x) || as_type<uint>(phi.y) != as_type<uint>(ref_phi.y)) bad++;
-                \\    const auto lb = exl3_lane<N>(words, lane);
+                \\    const auto lb = trellis_lane<N>(words, lane);
                 \\    const uint4 lcw = uint4(
-                \\      exl3_lane_word(lb, exl3_lane_sh(N, 1u)) & 0xFFFFu,
-                \\      exl3_lane_word(lb, exl3_lane_sh(N, 3u)) & 0xFFFFu,
-                \\      exl3_lane_word(lb, exl3_lane_sh(N, 5u)) & 0xFFFFu,
-                \\      exl3_lane_word(lb, exl3_lane_sh(N, 7u)) & 0xFFFFu);
+                \\      trellis_lane_word(lb, trellis_lane_sh(N, 1u)) & 0xFFFFu,
+                \\      trellis_lane_word(lb, trellis_lane_sh(N, 3u)) & 0xFFFFu,
+                \\      trellis_lane_word(lb, trellis_lane_sh(N, 5u)) & 0xFFFFu,
+                \\      trellis_lane_word(lb, trellis_lane_sh(N, 7u)) & 0xFFFFu);
                 \\    if (any(lcw != c16)) bad++;
                 \\    break;
                 \\  }}
@@ -1892,9 +1892,9 @@ test "exl3 PAIR1 4-group helpers match host decodePair across all 21 rates" {
 
     const full_src = comptime "#include <metal_stdlib>\nusing namespace metal;\n" ++
         codebookHelpers(.pair1, .w16) ++
-        "\nkernel void exl3_pair1_4grp_all21(\n  const device ushort *trellis [[buffer(0)]],\n  device uint *result [[buffer(1)]],\n  device uint *errs [[buffer(2)]],\n  uint3 thread_position_in_grid [[thread_position_in_grid]]) {\n" ++
+        "\nkernel void trellis_pair1_4grp_all21(\n  const device ushort *trellis [[buffer(0)]],\n  device uint *result [[buffer(1)]],\n  device uint *errs [[buffer(2)]],\n  uint3 thread_position_in_grid [[thread_position_in_grid]]) {\n" ++
         source ++ "\n}\n";
-    const mk = try TestMetalKernel.compile(full_src, "exl3_pair1_4grp_all21", false);
+    const mk = try TestMetalKernel.compile(full_src, "trellis_pair1_4grp_all21", false);
     defer mk.deinit();
 
     const trellis_data = try t.allocator.alloc(u16, 16 * 64);

@@ -82,7 +82,7 @@ pub fn roundF16(x: f32) f32 {
     return f16BitsToF32(f32ToF16Bits(x));
 }
 
-/// Normalized 128-point Walsh-Hadamard transform (`H128 * (1/sqrt(128))`), matching `exl3_h128` * `HAD_SCALE`.
+/// Normalized 128-point Walsh-Hadamard transform (`H128 * (1/sqrt(128))`), matching `trellis_h128` * `HAD_SCALE`.
 pub fn hadamard128(v: *[had_dim]f32) void {
     var step: usize = 1;
     while (step < had_dim) : (step <<= 1) {

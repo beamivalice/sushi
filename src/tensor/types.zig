@@ -2,7 +2,7 @@
 //!
 //! Tier 0 leaf under `src/tensor/` (`tensor-leaf-import` lint): contains zero `@import`
 //! statements so `mlx.zig`, `tensor/storage.zig`, `tensor/api.zig`, and build-time host stubs
-//! (`metallib_exl3_host.zig`) share one exact nominal ABI with no circular imports.
+//! (`metallib_trellis_host.zig`) share one exact nominal ABI with no circular imports.
 
 pub const Array = extern struct { ctx: ?*anyopaque = null };
 pub const Stream = extern struct { ctx: ?*anyopaque = null };

@@ -1,7 +1,7 @@
 //! Build-time Metal source generator for Sushi Cooler's precompiled kernels (`sushi.metallib`).
 //! Invoked by `build.zig:addSushiMetallib`: writes one `.metal` file per requested `(unit_name, out_path)`
 //! pair, derived directly from `src/tensor/metallib_spec.zig` (ops/chains) and `src/metallib_catalog.zig`
-//! (shared, EXL3, and enabled arch custom kernels).
+//! (shared, Trellis, and enabled arch custom kernels).
 //!
 //! Usage: gen-metallib <unit_name> <out_path> [<unit_name> <out_path> ...]
 
@@ -662,7 +662,7 @@ fn emitSingleKernelFile(io: std.Io, gpa: std.mem.Allocator, host_name: []const u
     const a = arena.allocator();
     const cwd = std.Io.Dir.cwd();
 
-    // 1) Try custom/EXL3/shared/arch kernel specs first (fast 4-15 KB single-instantiation slice).
+    // 1) Try custom/Trellis/shared/arch kernel specs first (fast 4-15 KB single-instantiation slice).
     var buf: std.ArrayList(u8) = .empty;
     defer buf.deinit(a);
     if (try catalog.emitSingleKernel(&buf, a, host_name)) {

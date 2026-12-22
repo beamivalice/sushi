@@ -64,7 +64,7 @@ pub fn buildGpuWindowTable(s: mlx.mlx_stream, eids: mlx.mlx_array, order: mlx.ml
     const nn: u32 = @intCast(n);
     const count = try host_side.made(mlx.mlx_array_new_data(&nn, &.{1}, 1, .uint32));
     defer _ = mlx.mlx_array_free(count);
-    const kernel = try kernels.getNamedKernel(&gpu_window_kernel, "sushi_exl3_gpu_windows", &.{ "eids", "order", "count" }, &.{ "starts", "nlives", "inverse" }, GPU_WINDOW_SOURCE, "");
+    const kernel = try kernels.getNamedKernel(&gpu_window_kernel, "sushi_trellis_gpu_windows", &.{ "eids", "order", "count" }, &.{ "starts", "nlives", "inverse" }, GPU_WINDOW_SOURCE, "");
     const outputs = try kernels.applyOuts(s, kernel, &.{ eids, order, count }, cfg, 3);
     defer _ = mlx.mlx_vector_array_free(outputs);
     var starts = mlx.mlx_array_new();
@@ -78,7 +78,7 @@ pub fn buildGpuWindowTable(s: mlx.mlx_stream, eids: mlx.mlx_array, order: mlx.ml
     try mlx.check(mlx.mlx_vector_array_get(&inverse, outputs, 2));
     if (!gpu_window_engaged) {
         gpu_window_engaged = true;
-        if (!@import("builtin").is_test) log.info("[exl3-prefill] GPU window metadata engaged experts={d} win={d}\n", .{ experts, win });
+        if (!@import("builtin").is_test) log.info("[trellis-prefill] GPU window metadata engaged experts={d} win={d}\n", .{ experts, win });
     }
     return .{ .table = .{ .starts = starts, .nlives = nlives, .nwin = capacity }, .inverse = inverse };
 }
@@ -193,7 +193,7 @@ pub fn finishSortedInverse(s: mlx.mlx_stream, inner: mlx.mlx_array, inverse: mlx
         sorted_inverse_cfgs.put(key, c);
         break :blk c;
     };
-    const kernel = try kernels.getNamedKernel(&sorted_inverse_kernel, "sushi_exl3_sorted_inverse_reduce", &.{ "inner", "inverse", "svh", "slots", "sc" }, &.{"y"}, SORTED_INVERSE_SOURCE, "");
+    const kernel = try kernels.getNamedKernel(&sorted_inverse_kernel, "sushi_trellis_sorted_inverse_reduce", &.{ "inner", "inverse", "svh", "slots", "sc" }, &.{"y"}, SORTED_INVERSE_SOURCE, "");
     const outputs = try kernels.applyOuts(s, kernel, &.{ inner, inverse, svh, slots, scores }, cfg, 1);
     defer _ = mlx.mlx_vector_array_free(outputs);
     var y = mlx.mlx_array_new();
@@ -201,7 +201,7 @@ pub fn finishSortedInverse(s: mlx.mlx_stream, inner: mlx.mlx_array, inverse: mlx
     try mlx.check(mlx.mlx_vector_array_get(&y, outputs, 0));
     if (!sorted_inverse_engaged) {
         sorted_inverse_engaged = true;
-        if (!@import("builtin").is_test) log.info("[exl3-prefill] sorted finish/reduce engaged dtype={s}\n", .{@tagName(dtype)});
+        if (!@import("builtin").is_test) log.info("[trellis-prefill] sorted finish/reduce engaged dtype={s}\n", .{@tagName(dtype)});
     }
     return y;
 }
@@ -222,7 +222,7 @@ pub fn finishSortedInverseShared(s: mlx.mlx_stream, inner: mlx.mlx_array, invers
         sorted_inverse_shared_cfgs.put(key, c);
         break :blk c;
     };
-    const kernel = try kernels.getNamedKernel(&sorted_inverse_shared_kernel, "sushi_exl3_sorted_inverse_reduce_shared", &.{ "inner", "inverse", "svh", "slots", "sc", "shared" }, &.{"y"}, SORTED_INVERSE_SHARED_SOURCE, "");
+    const kernel = try kernels.getNamedKernel(&sorted_inverse_shared_kernel, "sushi_trellis_sorted_inverse_reduce_shared", &.{ "inner", "inverse", "svh", "slots", "sc", "shared" }, &.{"y"}, SORTED_INVERSE_SHARED_SOURCE, "");
     const outputs = try kernels.applyOuts(s, kernel, &.{ inner, inverse, svh, slots, scores, shared }, cfg, 1);
     defer _ = mlx.mlx_vector_array_free(outputs);
     var y = mlx.mlx_array_new();
@@ -230,7 +230,7 @@ pub fn finishSortedInverseShared(s: mlx.mlx_stream, inner: mlx.mlx_array, invers
     try mlx.check(mlx.mlx_vector_array_get(&y, outputs, 0));
     if (!sorted_inverse_engaged) {
         sorted_inverse_engaged = true;
-        if (!@import("builtin").is_test) log.info("[exl3-prefill] sorted finish/reduce engaged dtype={s}\n", .{@tagName(dtype)});
+        if (!@import("builtin").is_test) log.info("[trellis-prefill] sorted finish/reduce engaged dtype={s}\n", .{@tagName(dtype)});
     }
     return y;
 }
@@ -259,9 +259,9 @@ pub fn finishSortedInverseSharedExpandWith(s: mlx.mlx_stream, inner: mlx.mlx_arr
         break :blk c;
     };
     const kernel = if (fp32)
-        try kernels.getNamedKernel(&sorted_inverse_shared_expand_fp32_kernel, "sushi_exl3_sorted_inverse_reduce_shared_expand_fp32", &.{ "inner", "inverse", "svh", "slots", "sc", "shared", "x1", "post", "comb" }, &.{"y"}, SORTED_INVERSE_SHARED_EXPAND_FP32_SOURCE, "")
+        try kernels.getNamedKernel(&sorted_inverse_shared_expand_fp32_kernel, "sushi_trellis_sorted_inverse_reduce_shared_expand_fp32", &.{ "inner", "inverse", "svh", "slots", "sc", "shared", "x1", "post", "comb" }, &.{"y"}, SORTED_INVERSE_SHARED_EXPAND_FP32_SOURCE, "")
     else
-        try kernels.getNamedKernel(&sorted_inverse_shared_expand_kernel, "sushi_exl3_sorted_inverse_reduce_shared_expand", &.{ "inner", "inverse", "svh", "slots", "sc", "shared", "x1", "post", "comb" }, &.{"y"}, SORTED_INVERSE_SHARED_EXPAND_SOURCE, "");
+        try kernels.getNamedKernel(&sorted_inverse_shared_expand_kernel, "sushi_trellis_sorted_inverse_reduce_shared_expand", &.{ "inner", "inverse", "svh", "slots", "sc", "shared", "x1", "post", "comb" }, &.{"y"}, SORTED_INVERSE_SHARED_EXPAND_SOURCE, "");
     const outputs = try kernels.applyOuts(s, kernel, &.{ inner, inverse, svh, slots, scores, shared, x1, post, comb }, cfg, 1);
     defer _ = mlx.mlx_vector_array_free(outputs);
     var y = mlx.mlx_array_new();
@@ -269,7 +269,7 @@ pub fn finishSortedInverseSharedExpandWith(s: mlx.mlx_stream, inner: mlx.mlx_arr
     try mlx.check(mlx.mlx_vector_array_get(&y, outputs, 0));
     if (!sorted_inverse_engaged) {
         sorted_inverse_engaged = true;
-        if (!@import("builtin").is_test) log.info("[exl3-prefill] sorted finish/reduce engaged dtype={s}\n", .{@tagName(dtype)});
+        if (!@import("builtin").is_test) log.info("[trellis-prefill] sorted finish/reduce engaged dtype={s}\n", .{@tagName(dtype)});
     }
     return y;
 }

@@ -1,6 +1,6 @@
 //! Minimal pure-Zig `mlx_host` stub for the build-time `gen-metallib` tool.
-//! Only provides the three top-level declarations `sushi_exl3` expects (`mlx`, `log`, `io_util`)
-//! so `gen-metallib` can read `sushi_exl3`'s Metal source constants and codebook tables with
+//! Only provides the three top-level declarations `sushi_trellis` expects (`mlx`, `log`, `io_util`)
+//! so `gen-metallib` can read `sushi_trellis`'s Metal source constants and codebook tables with
 //! zero MLX, Metal, or Apple framework linkage.
 
 const types = @import("tensor/types.zig");

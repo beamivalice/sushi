@@ -80,7 +80,7 @@ pub fn normedFits(l: RowsLaunch, g: RowsGeom, bounds: [3]c_int, norm: Norm) bool
         w_ok and mlx.mlx_array_size(norm.w) == @as(usize, @intCast(norm.cols)) and norm.cols == @min(bounds[0], l.out_dim);
 }
 
-/// `rowsFinish` with rms-norm folded into the first `norm.cols` columns (`sushi_exl3_rows_finish_rms[_thru]`).
+/// `rowsFinish` with rms-norm folded into the first `norm.cols` columns (`sushi_trellis_rows_finish_rms[_thru]`).
 pub fn rowsFinishRms(s: mlx.mlx_stream, part: mlx.mlx_array, svh: mlx.mlx_array, l: RowsLaunch, nsplit: c_int, bounds: [3]c_int, norm: Norm) !mlx.mlx_array {
     const fkey = RowsFinishRmsKey{ .out_dim = l.out_dim, .rows = l.rows, .nsplit = nsplit, .out_dt = l.out_dt, .bounds = bounds, .norm = norm.cols, .thru = l.thru };
     const fcfg = rows_finish_rms_cfgs.get(fkey) orelse blk: {
@@ -97,9 +97,9 @@ pub fn rowsFinishRms(s: mlx.mlx_stream, part: mlx.mlx_array, svh: mlx.mlx_array,
         break :blk c;
     };
     const fk = if (l.thru)
-        try kernels.getNamedKernel(&rows_finish_rms_thru_kernel, "sushi_exl3_rows_finish_rms_thru", &.{ "part", "svh", "w", "eps" }, &.{"y"}, ROWS_FINISH_RMS_THRU_SOURCE, ROWS_HELPERS)
+        try kernels.getNamedKernel(&rows_finish_rms_thru_kernel, "sushi_trellis_rows_finish_rms_thru", &.{ "part", "svh", "w", "eps" }, &.{"y"}, ROWS_FINISH_RMS_THRU_SOURCE, ROWS_HELPERS)
     else
-        try kernels.getNamedKernel(&rows_finish_rms_kernel, "sushi_exl3_rows_finish_rms", &.{ "part", "svh", "w", "eps" }, &.{"y"}, ROWS_FINISH_RMS_SOURCE, ROWS_HELPERS);
+        try kernels.getNamedKernel(&rows_finish_rms_kernel, "sushi_trellis_rows_finish_rms", &.{ "part", "svh", "w", "eps" }, &.{"y"}, ROWS_FINISH_RMS_SOURCE, ROWS_HELPERS);
     const ov = try kernels.applyOuts(s, fk, &.{ part, svh, norm.w, norm.eps }, fcfg, 1);
     defer _ = mlx.mlx_vector_array_free(ov);
     var y = mlx.mlx_array_new();
@@ -146,7 +146,7 @@ pub fn rowsFinishRmsRing(s: mlx.mlx_stream, part: mlx.mlx_array, svh: mlx.mlx_ar
             rows_finish_rms_ring_ip_cfgs.put(fkey, c);
             break :blk c;
         };
-        const fk_ip = try kernels.getNamedKernel(&rows_finish_rms_ring_ip_kernel, "sushi_exl3_rows_finish_rms_ring_ip", &.{ "part", "svh", "w", "eps", "kw", "freqs", "pos" }, &.{ "qout", "rout" }, ROWS_FINISH_RMS_RING_IP_SOURCE, ROWS_RING_HELPERS);
+        const fk_ip = try kernels.getNamedKernel(&rows_finish_rms_ring_ip_kernel, "sushi_trellis_rows_finish_rms_ring_ip", &.{ "part", "svh", "w", "eps", "kw", "freqs", "pos" }, &.{ "qout", "rout" }, ROWS_FINISH_RMS_RING_IP_SOURCE, ROWS_RING_HELPERS);
         const ins = [_]mlx.mlx_array{ part, svh, norm.w, norm.eps, kr.kw, kr.freqs, kr.pos };
         const iv = mlx.mlx_vector_array_new_data(&ins, ins.len);
         defer _ = mlx.mlx_vector_array_free(iv);
@@ -172,7 +172,7 @@ pub fn rowsFinishRmsRing(s: mlx.mlx_stream, part: mlx.mlx_array, svh: mlx.mlx_ar
         rows_finish_rms_ring_cfgs.put(fkey, c);
         break :blk c;
     };
-    const fk = try kernels.getNamedKernel(&rows_finish_rms_ring_kernel, "sushi_exl3_rows_finish_rms_ring", &.{ "part", "svh", "w", "eps", "kw", "freqs", "pos", "ring" }, &.{ "qout", "rout" }, ROWS_FINISH_RMS_RING_SOURCE, ROWS_RING_HELPERS);
+    const fk = try kernels.getNamedKernel(&rows_finish_rms_ring_kernel, "sushi_trellis_rows_finish_rms_ring", &.{ "part", "svh", "w", "eps", "kw", "freqs", "pos", "ring" }, &.{ "qout", "rout" }, ROWS_FINISH_RMS_RING_SOURCE, ROWS_RING_HELPERS);
     const ov = try kernels.applyOuts(s, fk, &.{ part, svh, norm.w, norm.eps, kr.kw, kr.freqs, kr.pos, kr.ring }, fcfg, 2);
     defer _ = mlx.mlx_vector_array_free(ov);
     var qout = mlx.mlx_array_new();
@@ -191,7 +191,7 @@ pub fn ropeDimsFit(out_dim: c_int, rp: Rope) bool {
     return true;
 }
 
-/// `rowsFinish` with tail RoPE folded into the output store (`sushi_exl3_rows_finish_rope`).
+/// `rowsFinish` with tail RoPE folded into the output store (`sushi_trellis_rows_finish_rope`).
 pub fn rowsFinishRope(s: mlx.mlx_stream, part: mlx.mlx_array, svh: mlx.mlx_array, l: RowsLaunch, nsplit: c_int, rp: Rope) !mlx.mlx_array {
     const fkey = RowsFinishRopeKey{ .out_dim = l.out_dim, .rows = l.rows, .nsplit = nsplit, .out_dt = l.out_dt, .hd = rp.hd, .rd = rp.rd };
     const fcfg = rows_finish_rope_cfgs.get(fkey) orelse blk: {
@@ -206,7 +206,7 @@ pub fn rowsFinishRope(s: mlx.mlx_stream, part: mlx.mlx_array, svh: mlx.mlx_array
         rows_finish_rope_cfgs.put(fkey, c);
         break :blk c;
     };
-    const fk = try kernels.getNamedKernel(&rows_finish_rope_kernel, "sushi_exl3_rows_finish_rope", &.{ "part", "svh", "freqs", "pos" }, &.{"y"}, ROWS_FINISH_ROPE_SOURCE, ROWS_HELPERS);
+    const fk = try kernels.getNamedKernel(&rows_finish_rope_kernel, "sushi_trellis_rows_finish_rope", &.{ "part", "svh", "freqs", "pos" }, &.{"y"}, ROWS_FINISH_ROPE_SOURCE, ROWS_HELPERS);
     const ov = try kernels.applyOuts(s, fk, &.{ part, svh, rp.freqs, rp.pos }, fcfg, 1);
     defer _ = mlx.mlx_vector_array_free(ov);
     var y = mlx.mlx_array_new();
@@ -234,7 +234,7 @@ pub fn rowsFinishRowMajor(s: mlx.mlx_stream, part: mlx.mlx_array, svh: mlx.mlx_a
         rows_finish_row_major_cfgs.put(key, c);
         break :blk c;
     };
-    const kernel = try kernels.getNamedKernel(&rows_finish_row_major_kernel, "sushi_exl3_rows_finish_row_major", &.{ "part", "svh" }, &.{"y"}, ROWS_FINISH_ROW_MAJOR_SOURCE, ROWS_HELPERS);
+    const kernel = try kernels.getNamedKernel(&rows_finish_row_major_kernel, "sushi_trellis_rows_finish_row_major", &.{ "part", "svh" }, &.{"y"}, ROWS_FINISH_ROW_MAJOR_SOURCE, ROWS_HELPERS);
     const ov = try kernels.applyOuts(s, kernel, &.{ part, svh }, cfg, 1);
     defer _ = mlx.mlx_vector_array_free(ov);
     var flat = mlx.mlx_array_new();
@@ -282,7 +282,7 @@ pub fn rowsFinishExpand(s: mlx.mlx_stream, part: mlx.mlx_array, svh: mlx.mlx_arr
         rows_finish_expand_cfgs.put(key, c);
         break :blk c;
     };
-    const kernel = try kernels.getNamedKernel(&rows_finish_expand_kernel, "sushi_exl3_rows_finish_expand", &.{ "part", "svh", "x", "post", "comb" }, &.{"y"}, ROWS_FINISH_EXPAND_SOURCE, ROWS_HELPERS);
+    const kernel = try kernels.getNamedKernel(&rows_finish_expand_kernel, "sushi_trellis_rows_finish_expand", &.{ "part", "svh", "x", "post", "comb" }, &.{"y"}, ROWS_FINISH_EXPAND_SOURCE, ROWS_HELPERS);
     const ov = try kernels.applyOuts(s, kernel, &.{ part, svh, e.x, e.post, e.comb }, cfg, 1);
     defer _ = mlx.mlx_vector_array_free(ov);
     var y = mlx.mlx_array_new();
@@ -313,9 +313,9 @@ pub fn rowsFinish(s: mlx.mlx_stream, part: mlx.mlx_array, svh: mlx.mlx_array, l:
         break :blk c;
     };
     const kernel = if (l.thru)
-        try kernels.getNamedKernel(&rows_finish_thru_kernel, "sushi_exl3_rows_finish_thru", &.{ "part", "svh" }, &.{"y"}, ROWS_FINISH_THRU_SOURCE, ROWS_HELPERS)
+        try kernels.getNamedKernel(&rows_finish_thru_kernel, "sushi_trellis_rows_finish_thru", &.{ "part", "svh" }, &.{"y"}, ROWS_FINISH_THRU_SOURCE, ROWS_HELPERS)
     else
-        try kernels.getNamedKernel(&rows_finish_kernel, "sushi_exl3_rows_finish", &.{ "part", "svh" }, &.{"y"}, ROWS_FINISH_SOURCE, ROWS_HELPERS);
+        try kernels.getNamedKernel(&rows_finish_kernel, "sushi_trellis_rows_finish", &.{ "part", "svh" }, &.{"y"}, ROWS_FINISH_SOURCE, ROWS_HELPERS);
     const ov = try kernels.applyOuts(s, kernel, &.{ part, svh }, cfg, 1);
     defer _ = mlx.mlx_vector_array_free(ov);
     var y = mlx.mlx_array_new();
@@ -331,7 +331,7 @@ pub fn rowsFinishDyn(s: mlx.mlx_stream, part: mlx.mlx_array, svh: mlx.mlx_array,
         rows_finish_dyn_cfgs.put(fkey, c);
         break :blk c;
     };
-    const fk = try kernels.getNamedKernel(&rows_finish_dyn_kernel, "sushi_exl3_rows_finish_dyn", &.{ "part", "svh" }, &.{"y"}, ROWS_FINISH_DYN_SOURCE, ROWS_HELPERS);
+    const fk = try kernels.getNamedKernel(&rows_finish_dyn_kernel, "sushi_trellis_rows_finish_dyn", &.{ "part", "svh" }, &.{"y"}, ROWS_FINISH_DYN_SOURCE, ROWS_HELPERS);
     const fv = try kernels.applyOuts(s, fk, &.{ part, svh }, fcfg, 1);
     defer _ = mlx.mlx_vector_array_free(fv);
     var out = mlx.mlx_array_new();

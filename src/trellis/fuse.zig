@@ -51,8 +51,8 @@ fn isIdent(c: u8) bool {
     return std.ascii.isAlphanumeric(c) or c == '_';
 }
 
-/// `src` with each identifier of `names` prefixed by `prefix`, `grid` swapped for `fz_tgp`, and every `exl3_` /
-/// `EXL3_` identifier prefixed by `sx_`: B's codec helpers, which would otherwise redefine A's. A member (`v.x`) is
+/// `src` with each identifier of `names` prefixed by `prefix`, `grid` swapped for `fz_tgp`, and every `trellis_` /
+/// `TRELLIS_` identifier prefixed by `sx_`: B's codec helpers, which would otherwise redefine A's. A member (`v.x`) is
 /// never renamed.
 fn renameB(alloc: std.mem.Allocator, src: []const u8, names: []const []const u8, ints: []const IntArg) ![]u8 {
     var out: std.ArrayList(u8) = .empty;
@@ -79,9 +79,6 @@ fn renameB(alloc: std.mem.Allocator, src: []const u8, names: []const []const u8,
             try out.appendSlice(alloc, word);
         } else if (std.mem.eql(u8, word, "threadgroup_position_in_grid")) {
             try out.appendSlice(alloc, "fz_tgp");
-        } else if (std.mem.startsWith(u8, word, "exl3_") or std.mem.startsWith(u8, word, "EXL3_")) {
-            try out.appendSlice(alloc, "sx_");
-            try out.appendSlice(alloc, word);
         } else if (io_hit: for (names) |n| {
             if (std.mem.eql(u8, n, word)) break :io_hit true;
             inline for (.{ "_shape", "_strides", "_ndim" }) |suffix| {
@@ -94,6 +91,9 @@ fn renameB(alloc: std.mem.Allocator, src: []const u8, names: []const []const u8,
             if (std.mem.eql(u8, n.name, word)) break true;
         } else false) {
             try out.appendSlice(alloc, shared_int_prefix);
+            try out.appendSlice(alloc, word);
+        } else if (std.mem.startsWith(u8, word, "trellis_") or std.mem.startsWith(u8, word, "TRELLIS_")) {
+            try out.appendSlice(alloc, "sx_");
             try out.appendSlice(alloc, word);
         } else try out.appendSlice(alloc, word);
     }

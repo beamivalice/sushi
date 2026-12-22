@@ -978,7 +978,7 @@ pub const ParsedShard = struct {
     count: usize = 1,
 };
 
-/// Parses an optional `_p<idx>of<count>` shard suffix from a unit name (e.g. `exl3_fz_simd_p3of8`).
+/// Parses an optional `_p<idx>of<count>` shard suffix from a unit name (e.g. `trellis_fz_simd_p3of8`).
 pub fn parseShardUnit(unit_name: []const u8) ParsedShard {
     const p_pos = std.mem.lastIndexOf(u8, unit_name, "_p") orelse return .{ .base = unit_name };
     const tail = unit_name[p_pos + 2 ..];

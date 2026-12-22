@@ -2537,7 +2537,7 @@ pub fn testCase20() !void {
             try t.expectEqualSlices(f32, (mlx.mlx_array_data_float32(y_ref) orelse return error.Unreadable)[0 .. 2 * 256], (mlx.mlx_array_data_float32(y_got) orelse return error.Unreadable)[0 .. 2 * 256]);
         }
 
-        // 4D: Folded NAX tail-RoPE on .pair1 (`sushi_exl3_rows_nax_rope_pair1`, KPH=1 & KPH=4, ROW_CAP=8 & 16, bf16 & f32).
+        // 4D: Folded NAX tail-RoPE on .pair1 (`sushi_trellis_rows_nax_rope_pair1`, KPH=1 & KPH=4, ROW_CAP=8 & 16, bf16 & f32).
         if (kernels.gemmNaxOn()) {
             kernels.setDecodeParams(.{ .codebook = .pair1, .window = .w16 });
             defer kernels.setDecodeParams(dec);
@@ -2872,7 +2872,7 @@ pub fn testCase22() !void {
         defer pr.nax_force = null;
         try t.expectEqual(Row32Route.fallback, row32I8Route(5120, 1280, 24, 1, 80, .bfloat16, mode_on, dec, true));
     }
-    // 5. Column-slice TileView validation for sushi_exl3_dense_row32_i8_columns (bounds, alignment, full input range).
+    // 5. Column-slice TileView validation for sushi_trellis_dense_row32_i8_columns (bounds, alignment, full input range).
     try t.expect(tileViewFitsRow32(.{ .it_lo = 0, .ot_lo = 0, .it = 320, .ot = 80 }, 320, 112));
     try t.expect(tileViewFitsRow32(.{ .it_lo = 0, .ot_lo = 80, .it = 320, .ot = 32 }, 320, 112));
     try t.expect(!tileViewFitsRow32(.{ .it_lo = 0, .ot_lo = -8, .it = 320, .ot = 32 }, 320, 112));
@@ -2932,7 +2932,7 @@ pub fn testCase24() !void {
     try t.expect(std.mem.indexOf(u8, src.ROWS_NAX_DYN_SOURCE, "prep + (buf * RN + r) * uint(CHUNK) + b;") != null);
     try t.expect(std.mem.indexOf(u8, src.ROWS_NAX_DYN_SOURCE, "prep + (buf * RN + xrow) * uint(CHUNK);") != null);
     try t.expect(std.mem.indexOf(u8, src.ROWS_NAX_ROPE_SOURCE, "if constexpr (NBUF == 1u) {") != null);
-    try t.expect(std.mem.indexOf(u8, src.ROWS_NAX_ROPE_SOURCE, "exl3_rope_lane<OutT>") != null);
+    try t.expect(std.mem.indexOf(u8, src.ROWS_NAX_ROPE_SOURCE, "trellis_rope_lane<OutT>") != null);
 }
 
 pub fn testCase25() !void {

@@ -2,10 +2,10 @@
 //!
 //! Covers:
 //! - Shared ops: `sushi_ops_bin_same_v_f32` (vec4 + scalar broadcast), `sushi_ops_copy_into_bf16` (aligned vec4 + strided)
-//! - EXL3 MoE utilities & folded pair: `sushi_exl3_token_pair_prepare`, `sushi_gated_fold_pair` (lane-order half4 prepared loads)
+//! - EXL3 MoE utilities & folded pair: `sushi_trellis_token_pair_prepare`, `sushi_gated_fold_pair` (lane-order half4 prepared loads)
 //! - EXL3 MoE SNAX: pair and down (g2 pack & pair-major, g4 pair-major, m=1..4)
 //! - EXL3 Dense NAX rows: `rows_nax_16_1_2`, `rows_nax_16_2_2`, `rows_nax_rope_16_2_2`, `rows_nax_8_4_2` (L=1,2,8,16 & KPH parity)
-//! - EXL3 Dense INT8 fused: `sushi_exl3_dense_i8_decode` + `sushi_exl3_dense_i8_gemm_fused` (bf16, M=1,17,32,33, G=1,2)
+//! - EXL3 Dense INT8 fused: `sushi_trellis_dense_i8_decode` + `sushi_trellis_dense_i8_gemm_fused` (bf16, M=1,17,32,33, G=1,2)
 const std = @import("std");
 const spec = @import("../tensor/metallib_spec.zig");
 const trellis_fmt = @import("sushi_trellis").format;
@@ -271,7 +271,7 @@ fn testExl3TokenPairPrepare(ctx: *Context) !void {
     const order = [_]u32{ 0, 4, 2, 1, 5, 3 };
 
     const res = try ctx.resolveCatalog(
-        "sushi_exl3_token_pair_prepare",
+        "sushi_trellis_token_pair_prepare",
         &.{
             .{ .name = "x", .dtype = .bfloat16 },
             .{ .name = "suhg", .dtype = .float16 },
@@ -658,11 +658,11 @@ fn testExl3FzPairG2Snax(ctx: *Context) !void {
 
     for ([_]i32{ 2, 2, 4 }, [_]bool{ false, true, true }) |group, tile_major| {
         const kname = if (group == 4)
-            "sushi_exl3_fz_pair_pair1_w16_spair1_w16_n64_32x32_g4_snax_tm"
+            "sushi_trellis_fz_pair_pair1_w16_spair1_w16_n64_32x32_g4_snax_tm"
         else if (tile_major)
-            "sushi_exl3_fz_pair_pair1_w16_spair1_w16_n64_32x32_g2_snax_tm"
+            "sushi_trellis_fz_pair_pair1_w16_spair1_w16_n64_32x32_g2_snax_tm"
         else
-            "sushi_exl3_fz_pair_pair1_w16_spair1_w16_n64_32x32_g2_snax";
+            "sushi_trellis_fz_pair_pair1_w16_spair1_w16_n64_32x32_g2_snax";
         const res = try ctx.resolveCatalog(
             kname,
             &.{
@@ -760,7 +760,7 @@ fn testExl3FzDownG2Snax(ctx: *Context) !void {
     const slots = snax_slots;
     const nslots = slots.len;
     const S_ROWS: usize = slots.len / 2;
-    // Rate n=46 (PAIR1 w16, W=23, full=true) exercises the packed_uint2 + simd_shuffle_rotate_up branch in `exl3_p2_finish_fc`.
+    // Rate n=46 (PAIR1 w16, W=23, full=true) exercises the packed_uint2 + simd_shuffle_rotate_up branch in `trellis_p2_finish_fc`.
     const rate_a: trellis_fmt.Rate = .{ .n = 46 };
     const rate_b: trellis_fmt.Rate = .{ .n = 64 };
     const dec: trellis_fmt.Decode = .{ .codebook = .pair1, .window = .w16 };
@@ -836,11 +836,11 @@ fn testExl3FzDownG2Snax(ctx: *Context) !void {
 
     for ([_]i32{ 2, 2, 4 }, [_]bool{ false, true, true }) |group, tile_major| {
         const kname = if (group == 4)
-            "sushi_exl3_fz_down_pair1_w16_spair1_w16_n64_46x0_g4_snax_tm"
+            "sushi_trellis_fz_down_pair1_w16_spair1_w16_n64_46x0_g4_snax_tm"
         else if (tile_major)
-            "sushi_exl3_fz_down_pair1_w16_spair1_w16_n64_46x0_g2_snax_tm"
+            "sushi_trellis_fz_down_pair1_w16_spair1_w16_n64_46x0_g2_snax_tm"
         else
-            "sushi_exl3_fz_down_pair1_w16_spair1_w16_n64_46x0_g2_snax";
+            "sushi_trellis_fz_down_pair1_w16_spair1_w16_n64_46x0_g2_snax";
         const res = try ctx.resolveCatalog(
             kname,
             &.{
@@ -985,7 +985,7 @@ fn runRowsNaxCheck(ctx: *Context, kph: usize, row_list: []const usize, seed: u64
             const by = try ctx.allocOutput(out_bytes);
             defer by.release();
 
-            const kname = if (with_rope) "sushi_exl3_rows_nax_rope_pair1" else "sushi_exl3_rows_nax_pair1";
+            const kname = if (with_rope) "sushi_trellis_rows_nax_rope_pair1" else "sushi_trellis_rows_nax_pair1";
             var res: h.Resolved = undefined;
             if (with_rope) {
                 res = try ctx.resolveCatalog(
@@ -1146,9 +1146,9 @@ fn testExl3DenseI8GemmFusedBf16(ctx: *Context) !void {
     for (x_i8) |*v| v.* = rng.nextI8(60);
     for (xs) |*v| v.* = 0.005 + @abs(rng.nextF32(0.01));
 
-    // Resolve and run `sushi_exl3_dense_i8_decode_mcg` once for G=2 -> swizzled NAX int8 weights.
+    // Resolve and run `sushi_trellis_dense_i8_decode_mcg` once for G=2 -> swizzled NAX int8 weights.
     const dec_res = try ctx.resolveCatalog(
-        "sushi_exl3_dense_i8_decode_mcg",
+        "sushi_trellis_dense_i8_decode_mcg",
         &.{.{ .name = "trellis", .dtype = .uint16 }},
         &.{.int8},
         &.{
@@ -1175,7 +1175,7 @@ fn testExl3DenseI8GemmFusedBf16(ctx: *Context) !void {
         _ = try ctx.commitAndVerify(pass, &.{ bt, bw_i8 });
     }
 
-    // Run `sushi_exl3_dense_i8_gemm_fused` (bf16) across tiny & tile-crossing shapes.
+    // Run `sushi_trellis_dense_i8_gemm_fused` (bf16) across tiny & tile-crossing shapes.
     const Cases = [_]struct { M: usize, G: usize, row_major: i32 }{
         .{ .M = 1, .G = 1, .row_major = 0 },
         .{ .M = 17, .G = 1, .row_major = 0 },
@@ -1187,7 +1187,7 @@ fn testExl3DenseI8GemmFusedBf16(ctx: *Context) !void {
     for (Cases) |c| {
         const total_rows = c.G * c.M;
         const res = try ctx.resolveCatalog(
-            "sushi_exl3_dense_i8_gemm_fused",
+            "sushi_trellis_dense_i8_gemm_fused",
             &.{
                 .{ .name = "x", .dtype = .int8 },
                 .{ .name = "xs", .dtype = .float32 },
@@ -1471,7 +1471,7 @@ fn testSamplerDrawF32(ctx: *Context) !void {
     }
 }
 
-// ── Test 14: sushi_exl3_k4_gemm_nax_i8_tm_bn64 (cT0 lower 16 cols + cT1 upper 16 cols) ──
+// ── Test 14: sushi_trellis_k4_gemm_nax_i8_tm_bn64 (cT0 lower 16 cols + cT1 upper 16 cols) ──
 // BM=64/BN=64 pair-major INT8 NAX window GEMM: one 64-wide threadgroup over ODIM=64,
 // validating BOTH 32-col halves against a tiny host reference (any accumulator/store
 // mismatch between cT0/cT1 shows up here in <10 ms instead of only in MLX GPU tests).
@@ -1522,7 +1522,7 @@ fn testExl3K4GemmBn64(ctx: *Context) !void {
     const wnlive = [_]u32{ROWS};
 
     const res = try ctx.resolveCatalog(
-        "sushi_exl3_k4_gemm_nax_i8_tm_bn64_mcg",
+        "sushi_trellis_k4_gemm_nax_i8_tm_bn64_mcg",
         &.{
             .{ .name = "x", .dtype = .int8 },
             .{ .name = "xs", .dtype = .float32 },
@@ -1606,10 +1606,10 @@ fn testExl3Pair1NaxTiers(ctx: *Context) !void {
         seed: u64,
     };
     const cases_list = [_]Case{
-        .{ .label = "bm32_pack_n28_m17", .kernel = "sushi_exl3_moe_i8_bm32_pair1", .tile_major = false, .tg_threads = 128, .bn = 64, .nhw = 28, .idim = 256, .odim = 128, .rows = 17, .seed = 0x54A0_1501 },
-        .{ .label = "bm32_tm_n40_m33", .kernel = "sushi_exl3_moe_i8_bm32_tm_pair1", .tile_major = true, .tg_threads = 128, .bn = 64, .nhw = 40, .idim = 384, .odim = 128, .rows = 33, .seed = 0x54A0_1502 },
-        .{ .label = "bn64_8sg_pack_n56_m65", .kernel = "sushi_exl3_k4_gemm_nax_i8_bn64_pair1", .tile_major = false, .tg_threads = 256, .bn = 64, .nhw = 56, .idim = 384, .odim = 128, .rows = 65, .seed = 0x54A0_1503 },
-        .{ .label = "bn64_8sg_tm_n40_m64", .kernel = "sushi_exl3_k4_gemm_nax_i8_tm_bn64_pair1", .tile_major = true, .tg_threads = 256, .bn = 64, .nhw = 40, .idim = 256, .odim = 128, .rows = 64, .seed = 0x54A0_1504 },
+        .{ .label = "bm32_pack_n28_m17", .kernel = "sushi_trellis_moe_i8_bm32_pair1", .tile_major = false, .tg_threads = 128, .bn = 64, .nhw = 28, .idim = 256, .odim = 128, .rows = 17, .seed = 0x54A0_1501 },
+        .{ .label = "bm32_tm_n40_m33", .kernel = "sushi_trellis_moe_i8_bm32_tm_pair1", .tile_major = true, .tg_threads = 128, .bn = 64, .nhw = 40, .idim = 384, .odim = 128, .rows = 33, .seed = 0x54A0_1502 },
+        .{ .label = "bn64_8sg_pack_n56_m65", .kernel = "sushi_trellis_k4_gemm_nax_i8_bn64_pair1", .tile_major = false, .tg_threads = 256, .bn = 64, .nhw = 56, .idim = 384, .odim = 128, .rows = 65, .seed = 0x54A0_1503 },
+        .{ .label = "bn64_8sg_tm_n40_m64", .kernel = "sushi_trellis_k4_gemm_nax_i8_tm_bn64_pair1", .tile_major = true, .tg_threads = 256, .bn = 64, .nhw = 40, .idim = 256, .odim = 128, .rows = 64, .seed = 0x54A0_1504 },
     };
     const dec: trellis_fmt.Decode = .{ .codebook = .pair1, .window = .w16 };
     for (cases_list) |c| {

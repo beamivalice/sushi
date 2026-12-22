@@ -154,8 +154,8 @@ pub const MOE_GEMM_I8_BM32_TM_SOURCE = src_f16.metalReplaceFound(
 pub const RESIDENT_PACK_SOURCE = src_f16.residentGemm(MOE_GEMM_I8_BM32_PACK_SOURCE, false);
 pub const RESIDENT_TM_SOURCE = src_f16.residentGemm(MOE_GEMM_I8_BM32_TM_SOURCE, true);
 
-pub const pack_name = "sushi_exl3_moe_i8_bm32";
-pub const tm_name = "sushi_exl3_moe_i8_bm32_tm";
+pub const pack_name = "sushi_trellis_moe_i8_bm32";
+pub const tm_name = "sushi_trellis_moe_i8_bm32_tm";
 
 const Key = struct {
     tiles: kernels.TileView,

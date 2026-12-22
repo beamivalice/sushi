@@ -30,7 +30,7 @@ const Norm = finish.Norm;
 pub const ROW32_I8_MAX: c_int = 32;
 
 /// Pure host-verifiable check that a column-slice `TileView` fits a `[1, it_stride, ot_stride, n]` bank for
-/// `sushi_exl3_dense_row32_i8_columns` (full input range, valid 128-col-aligned output slice within `ot_stride`).
+/// `sushi_trellis_dense_row32_i8_columns` (full input range, valid 128-col-aligned output slice within `ot_stride`).
 pub fn tileViewFitsRow32(tiles: kernels.TileView, it_stride: c_int, ot_stride: c_int) bool {
     return tiles.fits(it_stride, ot_stride) and tiles.it_lo == 0 and tiles.it == it_stride;
 }
@@ -75,7 +75,7 @@ pub const Row32Epilogue = enum {
 };
 
 /// Pure host-verifiable check for whether `(in_dim, out_dim, rows, groups, rate_n, x_dt)` routes through
-/// precompiled `sushi_exl3_dense_row32_i8` (either folded or k-split for finish epilogues).
+/// precompiled `sushi_trellis_dense_row32_i8` (either folded or k-split for finish epilogues).
 pub fn row32I8Route(
     in_dim: c_int,
     out_dim: c_int,
@@ -102,7 +102,7 @@ pub fn row32I8Route(
 }
 
 /// Pure host-verifiable check for whether a row-32 INT8 launch can fuse `epilogue` into its precompiled
-/// `sushi_exl3_rows_finish_*` dispatch (requires an explicit split launch).
+/// `sushi_trellis_rows_finish_*` dispatch (requires an explicit split launch).
 pub fn row32EpilogueFits(
     epilogue: Row32Epilogue,
     in_dim: c_int,
@@ -152,7 +152,7 @@ pub fn segmentedRow32I8Fits(
     return true;
 }
 
-/// Whether a `17..64`-row projection can route through the precompiled `sushi_exl3_dense_row32_i8` kernel.
+/// Whether a `17..64`-row projection can route through the precompiled `sushi_trellis_dense_row32_i8` kernel.
 pub fn projectRowsI8Serves(x: mlx.mlx_array, trellis: mlx.mlx_array, suh: mlx.mlx_array, svh: mlx.mlx_array, mode: Mode) bool {
     return projectRowsI8ServesFor(x, trellis, suh, svh, mode, kernels.activeDecode());
 }
@@ -200,7 +200,7 @@ pub fn projectRowsSegmentedI8ServesFor(x: mlx.mlx_array, trellis: mlx.mlx_array,
 }
 
 /// Whether two independent one-bank projections `(a, b)` over the same `17..32`-row input `x` can share one
-/// `sushi_exl3_token_pair_unsorted_i8` activation-quantization dispatch instead of two `prepareIndexedI8` dispatches.
+/// `sushi_trellis_token_pair_unsorted_i8` activation-quantization dispatch instead of two `prepareIndexedI8` dispatches.
 pub fn projectRowsPairI8Serves(
     x: mlx.mlx_array,
     a_trellis: mlx.mlx_array,
@@ -392,7 +392,7 @@ fn buildRow32F16Cfg(key: Row32F16Key) !mlx.mlx_fast_metal_kernel_config {
 }
 
 /// Projects L2-resident pre-quantized `PreparedI8` (`[groups * rows, in_dim]`, `1 <= rows <= 32`) via the
-/// precompiled `sushi_exl3_dense_row32_i8` kernel with fused `H128 * svh` epilogue when `nsplit == 1`, or
+/// precompiled `sushi_trellis_dense_row32_i8` kernel with fused `H128 * svh` epilogue when `nsplit == 1`, or
 /// `rowsFinish` when `nsplit > 1`.
 pub fn projectRowsI8Prepared(
     s: mlx.mlx_stream,
@@ -405,7 +405,7 @@ pub fn projectRowsI8Prepared(
     return projectRowsI8PreparedView(s, prepared, trellis, svh, out_dt, nsplit_opt, null);
 }
 
-/// Raw `sushi_exl3_dense_row32_i8[_columns]` dispatch: returns finished `[groups * rows, out_dim]` in `out_dt`
+/// Raw `sushi_trellis_dense_row32_i8[_columns]` dispatch: returns finished `[groups * rows, out_dim]` in `out_dt`
 /// when `nsplit == 1` (`FOLD = 1`), or f32 partials `[groups * rows * nsplit, out_dim]` when `nsplit > 1` (`FOLD = 0`).
 fn launchDenseRow32I8(
     s: mlx.mlx_stream,
@@ -464,7 +464,7 @@ fn launchDenseRow32I8(
     const kernel = try kernel_src.codebookKernelWith(
         if (columns != null) &columns_row32_i8_kernel else &dense_row32_i8_kernel,
         dec,
-        if (columns != null) "sushi_exl3_dense_row32_i8_columns" else "sushi_exl3_dense_row32_i8",
+        if (columns != null) "sushi_trellis_dense_row32_i8_columns" else "sushi_trellis_dense_row32_i8",
         &.{ "x", "xs", "trellis", "svh" },
         &.{"y"},
         if (columns != null) src_i8.DENSE_ROW32_I8_COLUMNS else src_i8.DENSE_ROW32_I8_SOURCE,
@@ -481,7 +481,7 @@ fn launchDenseRow32I8(
     };
 }
 
-/// Launches `prepareIndexedI8` + `sushi_exl3_dense_row32_i8[_columns]` leaving f32 k-split partials
+/// Launches `prepareIndexedI8` + `sushi_trellis_dense_row32_i8[_columns]` leaving f32 k-split partials
 /// `[groups * rows * nsplit, out_dim]` for `rowsFinishRowMajor`, `rowsFinishExpand`, `rowsFinishRope`, or `rowsFinishRms`.
 pub fn launchRowsI8Parts(
     s: mlx.mlx_stream,
@@ -648,8 +648,8 @@ pub fn projectRowsSegmentedI8Outs(
 }
 
 /// Projects `x` `[rows, in_dim]` (`1..32` rows) through a stacked segmented bank in a single read of each
-/// weight column (`sushi_exl3_dense_row32_i8[_columns]`), pairing `prepareIndexedI8` across adjacent segments
-/// via `sushi_exl3_token_pair_unsorted_i8` and optionally fusing `norm_opt` (`q_norm`) into segment 0's finish.
+/// weight column (`sushi_trellis_dense_row32_i8[_columns]`), pairing `prepareIndexedI8` across adjacent segments
+/// via `sushi_trellis_token_pair_unsorted_i8` and optionally fusing `norm_opt` (`q_norm`) into segment 0's finish.
 fn segmentedTile(
     s: mlx.mlx_stream,
     x: mlx.mlx_array,
@@ -761,8 +761,8 @@ fn segmentedTile(
 }
 
 /// Projects `x` `[rows, in_dim]` (`17..32` rows) through two independent one-bank weights `(a, b)` using a single
-/// `sushi_exl3_token_pair_unsorted_i8` activation quantization dispatch (reading `x` once) followed by two
-/// `sushi_exl3_dense_row32_i8[_columns]` runs.
+/// `sushi_trellis_token_pair_unsorted_i8` activation quantization dispatch (reading `x` once) followed by two
+/// `sushi_trellis_dense_row32_i8[_columns]` runs.
 pub fn projectRowsPairI8(
     s: mlx.mlx_stream,
     x: mlx.mlx_array,
@@ -796,7 +796,7 @@ pub fn projectRowsPairI8(
     return .{ y0, y1 };
 }
 
-/// Single-bank 1..64 or grouped 1..32 INT8 NAX projection (`prepareIndexedI8` -> `sushi_exl3_dense_row32_i8` [-> `rowsFinish` if `nsplit > 1`]).
+/// Single-bank 1..64 or grouped 1..32 INT8 NAX projection (`prepareIndexedI8` -> `sushi_trellis_dense_row32_i8` [-> `rowsFinish` if `nsplit > 1`]).
 pub fn projectRowsI8(
     s: mlx.mlx_stream,
     x: mlx.mlx_array,
@@ -917,7 +917,7 @@ pub fn projectRowsI8SinglePass(
     const kernel = try kernel_src.codebookKernelWith(
         &rows_nax_i8_single_kernel,
         dec,
-        "sushi_exl3_rows_nax_i8_single",
+        "sushi_trellis_rows_nax_i8_single",
         &ROWS_INS,
         &.{"y"},
         src_i8.ROWS_NAX_I8_SINGLE_SOURCE,
@@ -978,7 +978,7 @@ pub fn projectRowsNax32(
     const kernel = try kernel_src.codebookKernelWith(
         &rows_nax_32_kernel,
         kernels.activeDecode().effectiveForRate(rate),
-        "sushi_exl3_rows_nax_32",
+        "sushi_trellis_rows_nax_32",
         &ROWS_INS,
         &.{"y"},
         ROWS_NAX_32_SOURCE,
@@ -1045,7 +1045,7 @@ pub fn projectRowsNax32Prepared(
     const kernel = try kernel_src.codebookKernelWith(
         &rows_nax_32_prep_kernel,
         kernels.activeDecode().effectiveForRate(rate),
-        "sushi_exl3_rows_nax_32_prep",
+        "sushi_trellis_rows_nax_32_prep",
         &.{ "x", "trellis", "svh" },
         &.{"y"},
         ROWS_NAX_32_PREPARED_SOURCE,

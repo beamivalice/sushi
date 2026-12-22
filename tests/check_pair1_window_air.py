@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
 # sushi-test: tier=tool
-"""Compare PAIR1 window specialization in an emitted sushi_exl3_rg_simd[_p0of*].metal unit.
+"""Compare PAIR1 window specialization in an emitted sushi_trellis_rg_simd[_p0of*].metal unit.
 
 Run with an optional path to the generated Metal file (unsharded
-`sushi_exl3_rg_simd.metal` or shard 0 `sushi_exl3_rg_simd_p0of*.metal`). When
+`sushi_trellis_rg_simd.metal` or shard 0 `sushi_trellis_rg_simd_p0of*.metal`). When
 omitted, locates the newest emitted unit under `.zig-cache/o`. The offline
 compiler sees literal function constants in place of Metal's PSO specialization.
 No device or checkpoint is needed.
@@ -35,8 +35,8 @@ def compile_pair(source, rates, mask, reference=False):
     if reference:
         # Independent fixed masks for the two surviving switch cases.
         code = re.sub(
-            r"#define EXL3_WIN_MASK_N\(N\).*",
-            "#define EXL3_WIN_MASK_N(N) ((N) == 24u ? 0xffffu : 0x3ffffu)",
+            r"#define TRELLIS_WIN_MASK_N\(N\).*",
+            "#define TRELLIS_WIN_MASK_N(N) ((N) == 24u ? 0xffffu : 0x3ffffu)",
             code,
         )
     with tempfile.TemporaryDirectory() as tmp:
@@ -49,7 +49,7 @@ def compile_pair(source, rates, mask, reference=False):
             str(path), "-o", str(ir),
         ], check=True)
         body = re.search(
-            r"^define [^\n]*@sushi_k_sushi_exl3_rg_pair__[^\n]*\n(.*?)^}",
+            r"^define [^\n]*@sushi_k_sushi_trellis_rg_pair__[^\n]*\n(.*?)^}",
             ir.read_text(), re.M | re.S,
         )
         if not body:
@@ -69,12 +69,12 @@ def default_unit_path():
     repo_root = Path(__file__).resolve().parent.parent
     cache_o = repo_root / ".zig-cache" / "o"
     candidates = [
-        *cache_o.glob("*/sushi_exl3_rg_simd_p0of*.metal"),
-        *cache_o.glob("*/sushi_exl3_rg_simd.metal"),
+        *cache_o.glob("*/sushi_trellis_rg_simd_p0of*.metal"),
+        *cache_o.glob("*/sushi_trellis_rg_simd.metal"),
     ]
     if not candidates:
         raise FileNotFoundError(
-            "no emitted sushi_exl3_rg_simd[_p0of*].metal found under .zig-cache/o; "
+            "no emitted sushi_trellis_rg_simd[_p0of*].metal found under .zig-cache/o; "
             "run `zig build sushi-metallib` or pass a path argument"
         )
     return max(candidates, key=lambda p: p.stat().st_mtime)

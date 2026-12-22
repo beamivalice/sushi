@@ -73,7 +73,7 @@ pub fn gemmGridYx(in_dim: c_int, out_dim: c_int, nwin: c_int, win: c_int) bool {
 }
 
 /// Maximum `2 * (IDIM / NSPLIT)` half-elements held by `PAIR_GEMV_SOURCE`'s FC-folded
-/// `threadgroup half prepared[7680]` buffer (`metallib_exl3.tg_caps.pair_prepared`).
+/// `threadgroup half prepared[7680]` buffer (`metallib_trellis.tg_caps.pair_prepared`).
 pub const PAIR_PREPARED_CAP: u32 = policy.PAIR_PREPARED_CAP;
 
 /// A pair-GEMV threadgroup prepares its own slice of x, so the split must cut
@@ -149,7 +149,7 @@ pub fn logGroupedEngaged(group: c_int) void {
     grouped_widest = @max(grouped_widest, group);
     if (grouped_engaged) return;
     grouped_engaged = true;
-    log.info("[exl3-decode] expert-grouped rows engaged group={d}\n", .{group});
+    log.info("[trellis-decode] expert-grouped rows engaged group={d}\n", .{group});
 }
 
 const GroupedSlots = [GROUP_BUCKETS.len]kernel_src.KernelSlots;
@@ -199,8 +199,8 @@ fn stageEval(a: mlx.mlx_array, name: []const u8) !void {
     var sw = io_util.Stopwatch.init(io);
     try mlx.check(mlx.mlx_array_eval(a));
     const ns = sw.read();
-    stagePrint("[exl3-stage] {s} {d:.3} ms\n", .{ name, @as(f64, @floatFromInt(ns)) / 1e6 });
-    log.info("[exl3-stage] {s} {d:.3} ms\n", .{ name, @as(f64, @floatFromInt(ns)) / 1e6 });
+    stagePrint("[trellis-stage] {s} {d:.3} ms\n", .{ name, @as(f64, @floatFromInt(ns)) / 1e6 });
+    log.info("[trellis-stage] {s} {d:.3} ms\n", .{ name, @as(f64, @floatFromInt(ns)) / 1e6 });
 }
 
 fn swigluMaxabsOn() bool {
@@ -220,7 +220,7 @@ fn dumpAbsMax(s: mlx.mlx_stream, a: mlx.mlx_array, name: []const u8) !void {
     try mlx.check(mlx.mlx_array_eval(mx));
     var v: f32 = 0;
     try mlx.check(mlx.mlx_array_item_float32(&v, mx));
-    log.info("[exl3-maxabs] {s} {d:.6}\n", .{ name, v });
+    log.info("[trellis-maxabs] {s} {d:.6}\n", .{ name, v });
 }
 
 pub const DECODE_ROWS_MAX: usize = policy.DECODE_ROWS_MAX;
@@ -291,13 +291,13 @@ pub fn dumpUnionHist(slots_u: mlx.mlx_array, S: usize, K: usize) !void {
         if (c >= 2) shared += 1;
         if (c > max_m) max_m = c;
     }
-    log.info("[exl3-union] S={d} K={d} assignments={d} unique={d} shared={d} max_mult={d}\n", .{ S, K, n, unique, shared, max_m });
+    log.info("[trellis-union] S={d} K={d} assignments={d} unique={d} shared={d} max_mult={d}\n", .{ S, K, n, unique, shared, max_m });
     if (S <= DECODE_ROWS_MAX) return;
     // A prefill layer's per-expert row counts, the input `SUSHI_EXL3_GEMM_COUNTS` replays.
     var buf: [UNION_EXPERTS * 6]u8 = undefined;
     var used: usize = 0;
     for (counts) |c| used += (std.fmt.bufPrint(buf[used..], "{d},", .{c}) catch break).len;
-    log.info("[exl3-counts] {s}\n", .{buf[0..used]});
+    log.info("[trellis-counts] {s}\n", .{buf[0..used]});
 }
 
 /// Rows a routed-expert call sees: the product of every leading dim, never the
@@ -425,7 +425,7 @@ pub fn gemmWindowRows() c_int {
     const v = blk: {
         const raw = policy.trellisEnvSlice("GEMM_WIN") orelse break :blk GEMM_WINDOW_ROWS;
         if (resolveGemmWindowRows(raw)) |n| break :blk n;
-        log.warn("[exl3] SUSHI_TRELLIS_GEMM_WIN={s} is not a window in 1..{d}; keeping {d}\n", .{ raw, GEMM_WINDOW_MAX_ROWS, GEMM_WINDOW_ROWS });
+        log.warn("[trellis] SUSHI_TRELLIS_GEMM_WIN={s} is not a window in 1..{d}; keeping {d}\n", .{ raw, GEMM_WINDOW_MAX_ROWS, GEMM_WINDOW_ROWS });
         break :blk GEMM_WINDOW_ROWS;
     };
     gemm_win_cached = v;
@@ -571,8 +571,8 @@ pub fn denseI8FastEnabled() bool {
 }
 
 /// Whether the decode-once dense INT8 NAX path (`BM=64, BN=128` 8-SG unfused / `BM=32, BN=128` 4-SG fused) can serve
-/// stream `s`. Cooler (`host_side.of(s) == 1`) requires `sushi_exl3_dense_i8_decode` / `sushi_exl3_dense_i8_gemm` /
-/// `sushi_exl3_dense_i8_gemm_fused` registered in `metallib_exl3_dense.zig`.
+/// stream `s`. Cooler (`host_side.of(s) == 1`) requires `sushi_trellis_dense_i8_decode` / `sushi_trellis_dense_i8_gemm` /
+/// `sushi_trellis_dense_i8_gemm_fused` registered in `metallib_trellis_dense.zig`.
 pub fn denseI8FastServes(s: mlx.mlx_stream) bool {
     if (comptime trellis_call.remote) return trellis_call.call("kernels_denseI8FastServes", .{s});
     return denseI8FastEnabled() and int8PrefillActive();
@@ -800,13 +800,13 @@ fn getGemmNaxKernelFor(dec: exl3.Decode, order: TileOrder, s: mlx.mlx_stream) !m
     defer arena.deinit();
     const alloc = arena.allocator();
     const header = try kernel_src.codebookHeader(alloc, dec, unfolded, src_f16.GEMM_NAX_INCLUDES, src_f16.GEMM_NAX_FRAGS);
-    const base: [:0]const u8 = if (ref) "sushi_exl3_k4_gemm_nax_ref" else if (order == .tile_major) "sushi_exl3_k4_gemm_nax_tm" else "sushi_exl3_k4_gemm_nax";
+    const base: [:0]const u8 = if (ref) "sushi_trellis_k4_gemm_nax_ref" else if (order == .tile_major) "sushi_trellis_k4_gemm_nax_tm" else "sushi_trellis_k4_gemm_nax";
     const source: [:0]const u8 = if (ref) src_f16.GEMM_NAX_REFERENCE_SOURCE else if (order == .tile_major) src_f16.GEMM_NAX_TM_SOURCE else src_f16.GEMM_NAX_SOURCE;
     const name = try kernel_src.codebookKernelName(alloc, dec, base, unfolded);
     const kernel = buildNaxGemmKernel(source, header, name.ptr, s) orelse {
         if (host_side.of(s) == 1) return error.MetalKernelCompileFailed;
         gemm_nax_failed = true;
-        log.info("[exl3-gemm] NAX arm declined (kernel probe failed); the sorted GEMM serves prefill\n", .{});
+        log.info("[trellis-gemm] NAX arm declined (kernel probe failed); the sorted GEMM serves prefill\n", .{});
         return error.MetalKernelCompileFailed;
     };
     slot.* = kernel;
@@ -822,7 +822,7 @@ fn getGemmNaxI8KernelFor(dec: exl3.Decode, order: TileOrder, s: mlx.mlx_stream) 
     defer arena.deinit();
     const alloc = arena.allocator();
     const header = try kernel_src.codebookHeader(alloc, dec, false, src_f16.GEMM_NAX_INCLUDES, src_f16.GEMM_NAX_FRAGS);
-    const base: [:0]const u8 = if (order == .tile_major) "sushi_exl3_k4_gemm_nax_i8_tm" else "sushi_exl3_k4_gemm_nax_i8";
+    const base: [:0]const u8 = if (order == .tile_major) "sushi_trellis_k4_gemm_nax_i8_tm" else "sushi_trellis_k4_gemm_nax_i8";
     const name = try kernel_src.codebookKernelName(alloc, dec, base, false);
     const source = if (order == .tile_major) src_i8.GEMM_NAX_I8_TM_SOURCE else src_i8.GEMM_NAX_I8_SOURCE;
     const kernel = buildNaxI8GemmKernel(dec, source, header, name.ptr, s) orelse {
@@ -967,8 +967,8 @@ fn getGemmSortedKernel(dec: exl3.Decode, order: TileOrder) !mlx.mlx_fast_metal_k
     const ins = [_][*:0]const u8{ "x", "trellis", "eids", "wstarts", "wnlive" };
     const outs = [_][*:0]const u8{"y"};
     return switch (order) {
-        .pack => kernel_src.codebookKernel(&gemm_sorted_kernel, dec, "sushi_exl3_k4_gemm_sorted", &ins, &outs, src_f16.GEMM_SORTED_SOURCE),
-        .tile_major => kernel_src.codebookKernel(&gemm_sorted_tm_kernel, dec, "sushi_exl3_k4_gemm_sorted_tm", &ins, &outs, src_f16.GEMM_SORTED_TM_SOURCE),
+        .pack => kernel_src.codebookKernel(&gemm_sorted_kernel, dec, "sushi_trellis_k4_gemm_sorted", &ins, &outs, src_f16.GEMM_SORTED_SOURCE),
+        .tile_major => kernel_src.codebookKernel(&gemm_sorted_tm_kernel, dec, "sushi_trellis_k4_gemm_sorted_tm", &ins, &outs, src_f16.GEMM_SORTED_TM_SOURCE),
     };
 }
 
@@ -976,8 +976,8 @@ fn getGemmSimdmatKernel(dec: exl3.Decode, order: TileOrder) !mlx.mlx_fast_metal_
     const ins = [_][*:0]const u8{ "x", "trellis", "eids", "wstarts", "wnlive" };
     const outs = [_][*:0]const u8{"y"};
     return switch (order) {
-        .pack => kernel_src.codebookKernelWith(&gemm_simdmat_kernel, dec, "sushi_exl3_k4_gemm_simdmat", &ins, &outs, src_f16.GEMM_SIMDMAT_SOURCE, src_f16.GEMM_SIMDMAT_FRAGS),
-        .tile_major => kernel_src.codebookKernelWith(&gemm_simdmat_tm_kernel, dec, "sushi_exl3_k4_gemm_simdmat_tm", &ins, &outs, src_f16.GEMM_SIMDMAT_TM_SOURCE, src_f16.GEMM_SIMDMAT_FRAGS),
+        .pack => kernel_src.codebookKernelWith(&gemm_simdmat_kernel, dec, "sushi_trellis_k4_gemm_simdmat", &ins, &outs, src_f16.GEMM_SIMDMAT_SOURCE, src_f16.GEMM_SIMDMAT_FRAGS),
+        .tile_major => kernel_src.codebookKernelWith(&gemm_simdmat_tm_kernel, dec, "sushi_trellis_k4_gemm_simdmat_tm", &ins, &outs, src_f16.GEMM_SIMDMAT_TM_SOURCE, src_f16.GEMM_SIMDMAT_FRAGS),
     };
 }
 
@@ -1028,7 +1028,7 @@ fn logGemmSelector(win: c_int, aligned: bool, nwin: c_int, n: c_int) void {
     if (n < 2048) return;
     if (gemm_sel_logged) return;
     gemm_sel_logged = true;
-    log.info("[exl3-gemm] win={d} aligned={d} nwin={d} mixed={d} n={d}\n", .{
+    log.info("[trellis-gemm] win={d} aligned={d} nwin={d} mixed={d} n={d}\n", .{
         win,
         @intFromBool(aligned),
         nwin,
@@ -1098,7 +1098,7 @@ pub fn buildWindowTableHost(s: mlx.mlx_stream, eids: mlx.mlx_array, n: c_int, wi
     errdefer _ = mlx.mlx_array_free(starts);
     const nlives = try host_side.made(mlx.mlx_array_new_data(lh.ptr, &[_]c_int{@intCast(nwin_u)}, 1, .uint32));
     if (stageProfileOn()) {
-        stagePrint("[exl3-stage] win_table_host nwin={d} n={d} win={d} eval=eids\n", .{ nwin_u, n, win });
+        stagePrint("[trellis-stage] win_table_host nwin={d} n={d} win={d} eval=eids\n", .{ nwin_u, n, win });
     }
     return .{ .starts = starts, .nlives = nlives, .nwin = @intCast(nwin_u) };
 }
@@ -1121,7 +1121,7 @@ fn buildStrideTable(n: c_int, win: c_int) !WindowTable {
     errdefer _ = mlx.mlx_array_free(starts);
     const nlives = try host_side.made(mlx.mlx_array_new_data(lh.ptr, &[_]c_int{@intCast(nwin_u)}, 1, .uint32));
     if (stageProfileOn()) {
-        stagePrint("[exl3-stage] win_table_stride nwin={d} n={d} win={d}\n", .{ nwin_u, n, win });
+        stagePrint("[trellis-stage] win_table_stride nwin={d} n={d} win={d}\n", .{ nwin_u, n, win });
     }
     return .{ .starts = starts, .nlives = nlives, .nwin = @intCast(nwin_u) };
 }
@@ -1266,7 +1266,7 @@ var resident_gemm_slots: [2][2]kernel_src.KernelSlots = @splat(@splat(kernel_src
 var resident_gemm_kpar_slots: [2]kernel_src.KernelSlots = @splat(kernel_src.no_kernels);
 
 pub fn residentGemmVariant(comptime i8_act: bool, comptime pm: bool) struct { slots: *kernel_src.KernelSlots, name: [:0]const u8 } {
-    const name = "sushi_exl3_resident_gemm" ++ (if (i8_act) "_i8" else "") ++ (if (pm) "_pm" else "");
+    const name = "sushi_trellis_resident_gemm" ++ (if (i8_act) "_i8" else "") ++ (if (pm) "_pm" else "");
     return .{ .slots = &resident_gemm_slots[@intFromBool(i8_act)][@intFromBool(pm)], .name = name };
 }
 
@@ -1282,7 +1282,7 @@ fn residentGemmKernel(dec: exl3.Decode, comptime i8_act: bool, comptime pm: bool
 
 fn residentGemmKparKernel(dec: exl3.Decode, comptime pm: bool) !mlx.mlx_fast_metal_kernel {
     const raw = if (pm) src_f16.GEMM_NAX_KPAR_TM_SOURCE else src_f16.GEMM_NAX_KPAR_SOURCE;
-    const name = if (pm) "sushi_exl3_resident_gemm_kpar_pm" else "sushi_exl3_resident_gemm_kpar";
+    const name = if (pm) "sushi_trellis_resident_gemm_kpar_pm" else "sushi_trellis_resident_gemm_kpar";
     return kernel_src.codebookKernelWith(&resident_gemm_kpar_slots[@intFromBool(pm)], dec, name, &.{ "x", "trellis", "eids", "wstarts", "wnlive" }, &.{"y"}, src_f16.residentGemm(raw, pm), src_f16.GEMM_NAX_INCLUDES ++ src_f16.GEMM_NAX_FRAGS);
 }
 
@@ -1520,7 +1520,7 @@ fn getDenseNaxI8KernelFor(dec: exl3.Decode, s: mlx.mlx_stream) !mlx.mlx_fast_met
     defer arena.deinit();
     const alloc = arena.allocator();
     const header = try kernel_src.codebookHeader(alloc, dec, false, src_f16.GEMM_NAX_INCLUDES, src_f16.GEMM_NAX_FRAGS);
-    const name = try kernel_src.codebookKernelName(alloc, dec, "sushi_exl3_dense_nax_i8", false);
+    const name = try kernel_src.codebookKernelName(alloc, dec, "sushi_trellis_dense_nax_i8", false);
     const kernel = buildDenseNaxI8Kernel(dec, src_i8.GEMM_NAX_I8_DENSE_SOURCE, header, name.ptr, s) orelse {
         if (host_side.of(s) == 1) return error.MetalKernelCompileFailed;
         gemm_nax_i8_failed = true;
@@ -1644,7 +1644,7 @@ pub fn innerDenseNaxI8OnTheFlyFor(s: mlx.mlx_stream, x: PreparedI8, trellis: mlx
     const grid_y = std.math.cast(c_int, @divFloor(@as(i64, rows) + 127, 128)) orelse return error.BadTrellisShape;
     const ws = exl3.int8WeightScale(dec, rate) orelse return error.BadTrellisShape;
     const k = if (columns != null)
-        try kernel_src.codebookKernelWith(&resident_dense_i8_kernel, dec, "sushi_exl3_dense_nax_i8_columns", &.{ "x", "xs", "trellis" }, &.{"y"}, src_i8.DENSE_I8_COLUMNS, src_f16.GEMM_NAX_INCLUDES ++ src_f16.GEMM_NAX_FRAGS)
+        try kernel_src.codebookKernelWith(&resident_dense_i8_kernel, dec, "sushi_trellis_dense_nax_i8_columns", &.{ "x", "xs", "trellis" }, &.{"y"}, src_i8.DENSE_I8_COLUMNS, src_f16.GEMM_NAX_INCLUDES ++ src_f16.GEMM_NAX_FRAGS)
     else
         try getDenseNaxI8KernelFor(dec, s);
     const key = DenseNaxI8Key{ .stride = if (columns != null) tsh[2] else 0, .lo = if (columns) |col| col.ot_lo else 0, .in_dim = in_dim, .out_dim = out_dim, .rows = total_rows, .groups = groups, .n = rate.n, .inv_sw_h_bits = ws.inv_sw_h_bits };
@@ -1735,7 +1735,7 @@ pub fn decodeDenseI8For(s: mlx.mlx_stream, trellis: mlx.mlx_array, columns: ?Til
         dense_i8_decode_cfgs.put(key, c);
         break :blk c;
     };
-    const k = try kernel_src.codebookKernelWith(&dense_i8_decode_slots, dec, "sushi_exl3_dense_i8_decode", &.{"trellis"}, &.{"y"}, src_i8.DENSE_I8_DECODE_SOURCE, src_f16.GEMM_NAX_INCLUDES ++ src_f16.GEMM_NAX_FRAGS);
+    const k = try kernel_src.codebookKernelWith(&dense_i8_decode_slots, dec, "sushi_trellis_dense_i8_decode", &.{"trellis"}, &.{"y"}, src_i8.DENSE_I8_DECODE_SOURCE, src_f16.GEMM_NAX_INCLUDES ++ src_f16.GEMM_NAX_FRAGS);
     const ov = try applyOuts(s, k, &.{trellis}, cfg, 1);
     defer _ = mlx.mlx_vector_array_free(ov);
     var out = mlx.mlx_array_new();
@@ -1804,7 +1804,7 @@ pub fn innerDenseNaxI8FastW(s: mlx.mlx_stream, x: PreparedI8, a: DenseI8Args, w:
     if (a.rows <= 0 or a.groups <= 0 or a.in_dim <= 0 or @rem(a.in_dim, 128) != 0 or a.out_dim <= 0 or @rem(a.out_dim, @as(c_int, @intCast(tile.bn()))) != 0) return error.BadTrellisShape;
     const grid_x = std.math.cast(c_int, @divExact(@as(i64, a.out_dim), tile.bn()) * tile.threads()) orelse return error.BadTrellisShape;
     const grid_y = std.math.cast(c_int, @divFloor(@as(i64, a.rows) + tile.bm() - 1, tile.bm())) orelse return error.BadTrellisShape;
-    const k = try getDenseI8FastKernel(&dense_i8_fast_kernel, "sushi_exl3_dense_i8_gemm", &.{ "x", "xs", "w" }, src_i8.GEMM_NAX_I8_FAST_SOURCE);
+    const k = try getDenseI8FastKernel(&dense_i8_fast_kernel, "sushi_trellis_dense_i8_gemm", &.{ "x", "xs", "w" }, src_i8.GEMM_NAX_I8_FAST_SOURCE);
     const key = DenseI8FastKey{ .in_dim = a.in_dim, .out_dim = a.out_dim, .rows = a.total_rows, .groups = a.groups, .inv_sw_h_bits = a.inv_sw_h_bits };
     const cfg = dense_i8_fast_cfgs.get(key) orelse blk: {
         const c = mlx.mlx_fast_metal_kernel_config_new();
@@ -1868,7 +1868,7 @@ pub fn denseNaxI8FastFusedW(s: mlx.mlx_stream, x: PreparedI8, a: DenseI8Args, w:
     if (a.rows <= 0 or a.groups <= 0 or a.in_dim <= 0 or @rem(a.in_dim, 128) != 0 or a.out_dim <= 0 or @rem(a.out_dim, @as(c_int, @intCast(tile.bn()))) != 0) return error.BadTrellisShape;
     const grid_x = std.math.cast(c_int, @divExact(@as(i64, a.out_dim), tile.bn()) * tile.threads()) orelse return error.BadTrellisShape;
     const grid_y = std.math.cast(c_int, @divFloor(@as(i64, a.rows) + tile.bm() - 1, tile.bm())) orelse return error.BadTrellisShape;
-    const k = try getDenseI8FastKernel(&dense_i8_fast_fused_kernel, "sushi_exl3_dense_i8_gemm_fused", &.{ "x", "xs", "w", "svh" }, src_i8.GEMM_NAX_I8_FAST_FUSED_SOURCE);
+    const k = try getDenseI8FastKernel(&dense_i8_fast_fused_kernel, "sushi_trellis_dense_i8_gemm_fused", &.{ "x", "xs", "w", "svh" }, src_i8.GEMM_NAX_I8_FAST_FUSED_SOURCE);
     const key = DenseI8FastFusedKey{
         .in_dim = a.in_dim,
         .out_dim = a.out_dim,
@@ -1993,7 +1993,7 @@ fn gemmSortedInto(
         const out = try applySortedGemm(s, try getGemmSimdmatKernel(dec, order), cfg, x, trellis, eids, tab, into);
         if (!gemm_simdmat_engaged) {
             gemm_simdmat_engaged = true;
-            log.info("[exl3-gemm] simdgroup-matrix body engaged n={d}\n", .{rate.n});
+            log.info("[trellis-gemm] simdgroup-matrix body engaged n={d}\n", .{rate.n});
         }
         logFunnel(dec, funnelReads(rate.n), rate.n, .simdmat, mlx.mlx_array_dtype(x));
         return out;
@@ -2012,7 +2012,7 @@ fn getPrepareI8Kernel() !mlx.mlx_fast_metal_kernel {
     const out_vec = mlx.mlx_vector_string_new_data(&output_names, output_names.len);
     defer _ = mlx.mlx_vector_string_free(out_vec);
     const kernel = mlx.mlx_fast_metal_kernel_new(
-        "sushi_exl3_prepare_h128_i8",
+        "sushi_trellis_prepare_h128_i8",
         in_vec,
         out_vec,
         src_i8.PREPARE_I8_SOURCE,
@@ -2087,7 +2087,7 @@ fn getPrepareKernel() !mlx.mlx_fast_metal_kernel {
     const out_vec = mlx.mlx_vector_string_new_data(&output_names, output_names.len);
     defer _ = mlx.mlx_vector_string_free(out_vec);
     const kernel = mlx.mlx_fast_metal_kernel_new(
-        "sushi_exl3_prepare_h128",
+        "sushi_trellis_prepare_h128",
         in_vec,
         out_vec,
         src_f16.PREPARE_SOURCE,
@@ -2109,7 +2109,7 @@ fn getFinishKernel() !mlx.mlx_fast_metal_kernel {
     const out_vec = mlx.mlx_vector_string_new_data(&output_names, output_names.len);
     defer _ = mlx.mlx_vector_string_free(out_vec);
     const kernel = mlx.mlx_fast_metal_kernel_new(
-        "sushi_exl3_finish_h128",
+        "sushi_trellis_finish_h128",
         in_vec,
         out_vec,
         src_f16.FINISH_SOURCE,
@@ -2211,7 +2211,7 @@ var indexed_coop_kernel: kernel_src.KernelSlots = kernel_src.no_kernels;
 fn getIndexedCoopKernel(dec: exl3.Decode) !mlx.mlx_fast_metal_kernel {
     const ins = [_][*:0]const u8{ "x", "trellis", "slots" };
     const outs = [_][*:0]const u8{"y"};
-    return kernel_src.codebookKernel(&indexed_coop_kernel, dec, "sushi_exl3_k4_mul1_gemv_indexed", &ins, &outs, src_fused.INDEXED_COOP_SOURCE);
+    return kernel_src.codebookKernel(&indexed_coop_kernel, dec, "sushi_trellis_k4_mul1_gemv_indexed", &ins, &outs, src_fused.INDEXED_COOP_SOURCE);
 }
 
 var indexed_pair_coop_kernel: kernel_src.KernelSlots = kernel_src.no_kernels;
@@ -2248,7 +2248,7 @@ pub fn indexedPairCoopF16(s: mlx.mlx_stream, xg: mlx.mlx_array, xu: mlx.mlx_arra
         indexed_pair_coop_cfgs.put(key, c);
         break :blk c;
     };
-    const kernel = try kernel_src.codebookKernel(&indexed_pair_coop_kernel, activeDecode().effectiveForRate(rate), "sushi_exl3_indexed_pair_coop", &.{ "xg", "xu", "tg", "tu", "slots" }, &.{ "yg", "yu" }, src_fused.INDEXED_PAIR_COOP_SOURCE);
+    const kernel = try kernel_src.codebookKernel(&indexed_pair_coop_kernel, activeDecode().effectiveForRate(rate), "sushi_trellis_indexed_pair_coop", &.{ "xg", "xu", "tg", "tu", "slots" }, &.{ "yg", "yu" }, src_fused.INDEXED_PAIR_COOP_SOURCE);
     const outputs = try applyOuts(s, kernel, &.{ xg, xu, tg, tu, slots }, cfg, 2);
     defer _ = mlx.mlx_vector_array_free(outputs);
     var result = [2]mlx.mlx_array{ mlx.mlx_array_new(), mlx.mlx_array_new() };
@@ -2258,7 +2258,7 @@ pub fn indexedPairCoopF16(s: mlx.mlx_stream, xg: mlx.mlx_array, xu: mlx.mlx_arra
     for (&result, 0..) |*value, i| try mlx.check(mlx.mlx_vector_array_get(value, outputs, i));
     if (!indexed_pair_coop_engaged) {
         indexed_pair_coop_engaged = true;
-        if (!@import("builtin").is_test) log.info("[exl3-decode] paired cooperative gate/up engaged inner=f16 k_splits=1\n", .{});
+        if (!@import("builtin").is_test) log.info("[trellis-decode] paired cooperative gate/up engaged inner=f16 k_splits=1\n", .{});
     }
     return result;
 }
@@ -2339,7 +2339,7 @@ pub fn downGemvFusedMid(
     const ins = [_][*:0]const u8{ "ig", "iu", "trellis", "svhg", "svhu", "suhd", "slots" };
     const outs = [_][*:0]const u8{"y"};
     const dec = activeDecode().effectiveForRate(rate);
-    const kernel = try kernel_src.codebookKernel(&down_fused_kernel, dec, "sushi_exl3_k4_down_fused", &ins, &outs, src_fused.DOWN_FUSED_SOURCE);
+    const kernel = try kernel_src.codebookKernel(&down_fused_kernel, dec, "sushi_trellis_k4_down_fused", &ins, &outs, src_fused.DOWN_FUSED_SOURCE);
     const ov = try applyOuts(s, kernel, &.{ ig, iu, trellis, svhg, svhu, suhd, slots }, cfg, 1);
     logFunnel(dec, layout.funnel, rate.n, .fused_mid_down, mlx.mlx_array_dtype(ig));
     defer _ = mlx.mlx_vector_array_free(ov);
@@ -2369,7 +2369,7 @@ pub var funnel_engaged: [5]bool = @splat(false);
 fn logFunnel(dec: exl3.Decode, on: bool, n: u32, arm: FunnelArm, dtype: mlx.mlx_dtype) void {
     if (!on or funnel_engaged[@backingInt(arm)]) return;
     funnel_engaged[@backingInt(arm)] = true;
-    log.info("[exl3] n{d} funnel engaged arm={s} codebook={s} dtype={s} window={s}\n", .{ n, @tagName(arm), @tagName(dec.codebook), @tagName(dtype), dec.window.text() });
+    log.info("[trellis] n{d} funnel engaged arm={s} codebook={s} dtype={s} window={s}\n", .{ n, @tagName(arm), @tagName(dec.codebook), @tagName(dtype), dec.window.text() });
 }
 
 var pair_gemv_kernel: kernel_src.KernelSlots = kernel_src.no_kernels;
@@ -2483,9 +2483,9 @@ pub fn pairGemv(s: mlx.mlx_stream, x: mlx.mlx_array, suhg: mlx.mlx_array, suhu: 
     const outs = [_][*:0]const u8{ "yg", "yu" };
     const dec = activeDecode().effectiveForRate(rate);
     const kernel = if (group > 0)
-        try groupedKernel(&pair_gemv_grouped_kernel, null, dec, "sushi_exl3_pair_gemv_grouped", &ins, &outs, src_fused.pairGroupedSource, null, group)
+        try groupedKernel(&pair_gemv_grouped_kernel, null, dec, "sushi_trellis_pair_gemv_grouped", &ins, &outs, src_fused.pairGroupedSource, null, group)
     else
-        try kernel_src.codebookKernel(&pair_gemv_kernel, dec, "sushi_exl3_pair_gemv", &ins, &outs, src_fused.PAIR_GEMV_SOURCE);
+        try kernel_src.codebookKernel(&pair_gemv_kernel, dec, "sushi_trellis_pair_gemv", &ins, &outs, src_fused.PAIR_GEMV_SOURCE);
     logGroupedEngaged(group);
     const ov = try applyOuts(s, kernel, &.{ x, suhg, suhu, tg, tu, slots }, cfg, 2);
     logFunnel(dec, layout.funnel, rate.n, .pair, mlx.mlx_array_dtype(x));
@@ -2532,7 +2532,7 @@ pub fn midWithScaleView(s: mlx.mlx_stream, ig: mlx.mlx_array, iu: mlx.mlx_array,
     };
     const ins = [_][*:0]const u8{ "ig", "iu", "svhg", "svhu", "suhd", "slots" };
     const outs = [_][*:0]const u8{"yd"};
-    const kernel = if (stride != 0) try getNamedKernel(&resident_mid_kernel, "sushi_exl3_mid_swiglu_resident", &ins, &outs, src_f16.residentMid(src_f16.MID_MULTI_SOURCE), "") else try getNamedKernel(&mid_kernel, "sushi_exl3_mid_swiglu", &ins, &outs, src_f16.MID_MULTI_SOURCE, "");
+    const kernel = if (stride != 0) try getNamedKernel(&resident_mid_kernel, "sushi_trellis_mid_swiglu_resident", &ins, &outs, src_f16.residentMid(src_f16.MID_MULTI_SOURCE), "") else try getNamedKernel(&mid_kernel, "sushi_trellis_mid_swiglu", &ins, &outs, src_f16.MID_MULTI_SOURCE, "");
     const ov = try applyOuts(s, kernel, &.{ ig, iu, svhg, svhu, suhd, slots }, cfg, 1);
     defer _ = mlx.mlx_vector_array_free(ov);
     var a = mlx.mlx_array_new();
@@ -2566,7 +2566,7 @@ pub fn midWithScaleViewI8(s: mlx.mlx_stream, ig: mlx.mlx_array, iu: mlx.mlx_arra
     };
     const ins = [_][*:0]const u8{ "ig", "iu", "svhg", "svhu", "suhd", "slots" };
     const outs = [_][*:0]const u8{ "yd", "yd_s" };
-    const kernel = if (stride != 0) try getNamedKernel(&resident_mid_i8_kernel, "sushi_exl3_mid_swiglu_i8_resident", &ins, &outs, src_f16.residentMid(src_i8.MID_MULTI_I8_SOURCE), "") else try getNamedKernel(&mid_i8_kernel, "sushi_exl3_mid_swiglu_i8", &ins, &outs, src_i8.MID_MULTI_I8_SOURCE, "");
+    const kernel = if (stride != 0) try getNamedKernel(&resident_mid_i8_kernel, "sushi_trellis_mid_swiglu_i8_resident", &ins, &outs, src_f16.residentMid(src_i8.MID_MULTI_I8_SOURCE), "") else try getNamedKernel(&mid_i8_kernel, "sushi_trellis_mid_swiglu_i8", &ins, &outs, src_i8.MID_MULTI_I8_SOURCE, "");
     const ov = try applyOuts(s, kernel, &.{ ig, iu, svhg, svhu, suhd, slots }, cfg, 2);
     defer _ = mlx.mlx_vector_array_free(ov);
     var q = mlx.mlx_array_new();
@@ -2610,20 +2610,20 @@ pub fn downFinishReduceWithShared(s: mlx.mlx_stream, inner: mlx.mlx_array, svh: 
     const ov = if (shared) |value| blk: {
         if (gate) |logit| {
             const gated_ins = ins ++ [_][*:0]const u8{ "shared", "gate" };
-            const kernel = try getNamedKernel(&reduce_gated_shared_kernel, "sushi_exl3_down_reduce_gated_shared", &gated_ins, &outs, src_f16.REDUCE_GATED_SHARED_SOURCE, "");
+            const kernel = try getNamedKernel(&reduce_gated_shared_kernel, "sushi_trellis_down_reduce_gated_shared", &gated_ins, &outs, src_f16.REDUCE_GATED_SHARED_SOURCE, "");
             break :blk try applyOuts(s, kernel, &.{ inner, svh, slots, scores, value, logit }, cfg, 1);
         }
         if (shared_leads) {
             // MLX encodes inputs in order: a serial decode layer then runs its shared chain before the routed one.
             const lead_ins = [_][*:0]const u8{"shared"} ++ ins;
-            const kernel = try getNamedKernel(&reduce_shared_lead_kernel, "sushi_exl3_down_reduce_shared_lead", &lead_ins, &outs, src_f16.REDUCE_SHARED_SOURCE, "");
+            const kernel = try getNamedKernel(&reduce_shared_lead_kernel, "sushi_trellis_down_reduce_shared_lead", &lead_ins, &outs, src_f16.REDUCE_SHARED_SOURCE, "");
             break :blk try applyOuts(s, kernel, &.{ value, inner, svh, slots, scores }, cfg, 1);
         }
         const shared_ins = ins ++ [_][*:0]const u8{"shared"};
-        const kernel = try getNamedKernel(&reduce_shared_kernel, "sushi_exl3_down_reduce_shared", &shared_ins, &outs, src_f16.REDUCE_SHARED_SOURCE, "");
+        const kernel = try getNamedKernel(&reduce_shared_kernel, "sushi_trellis_down_reduce_shared", &shared_ins, &outs, src_f16.REDUCE_SHARED_SOURCE, "");
         break :blk try applyOuts(s, kernel, &.{ inner, svh, slots, scores, value }, cfg, 1);
     } else blk: {
-        const kernel = try getNamedKernel(&reduce_kernel, "sushi_exl3_down_reduce", &ins, &outs, src_f16.REDUCE_SOURCE, "");
+        const kernel = try getNamedKernel(&reduce_kernel, "sushi_trellis_down_reduce", &ins, &outs, src_f16.REDUCE_SOURCE, "");
         break :blk try applyOuts(s, kernel, &.{ inner, svh, slots, scores }, cfg, 1);
     };
     defer _ = mlx.mlx_vector_array_free(ov);
@@ -2657,7 +2657,7 @@ pub fn downFinishReduceSharedRedo(s: mlx.mlx_stream, inner: mlx.mlx_array, part:
     };
     const ins = [_][*:0]const u8{ "inner", "part", "redo", "svh", "slots", "sc", "shared" };
     const outs = [_][*:0]const u8{"y"};
-    const kernel = try getNamedKernel(&reduce_shared_redo_kernel, "sushi_exl3_down_reduce_shared_redo", &ins, &outs, src_f16.REDUCE_SHARED_REDO_SOURCE, "");
+    const kernel = try getNamedKernel(&reduce_shared_redo_kernel, "sushi_trellis_down_reduce_shared_redo", &ins, &outs, src_f16.REDUCE_SHARED_REDO_SOURCE, "");
     const ov = try applyOuts(s, kernel, &.{ inner, part, redo, svh, slots, scores, shared }, cfg, 1);
     defer _ = mlx.mlx_vector_array_free(ov);
     var a = mlx.mlx_array_new();
@@ -2693,9 +2693,9 @@ pub fn downFinishReduceSharedExpandWith(s: mlx.mlx_stream, inner: mlx.mlx_array,
     const ins = [_][*:0]const u8{ "inner", "svh", "slots", "sc", "shared", "x1", "post", "comb" };
     const outs = [_][*:0]const u8{"y"};
     const kernel = if (fp32)
-        try getNamedKernel(&reduce_shared_expand_fp32_kernel, "sushi_exl3_down_reduce_shared_expand_fp32", &ins, &outs, src_f16.REDUCE_SHARED_EXPAND_FP32_SOURCE, "")
+        try getNamedKernel(&reduce_shared_expand_fp32_kernel, "sushi_trellis_down_reduce_shared_expand_fp32", &ins, &outs, src_f16.REDUCE_SHARED_EXPAND_FP32_SOURCE, "")
     else
-        try getNamedKernel(&reduce_shared_expand_kernel, "sushi_exl3_down_reduce_shared_expand", &ins, &outs, src_f16.REDUCE_SHARED_EXPAND_SOURCE, "");
+        try getNamedKernel(&reduce_shared_expand_kernel, "sushi_trellis_down_reduce_shared_expand", &ins, &outs, src_f16.REDUCE_SHARED_EXPAND_SOURCE, "");
     const ov = try applyOuts(s, kernel, &.{ inner, svh, slots, scores, shared, x1, post, comb }, cfg, 1);
     defer _ = mlx.mlx_vector_array_free(ov);
     var a = mlx.mlx_array_new();
@@ -2728,9 +2728,9 @@ pub fn pairPrepareFromTokens(s: mlx.mlx_stream, x: mlx.mlx_array, suhg: mlx.mlx_
     const ins = [_][*:0]const u8{ "x", "suhg", "suhu", "slots", "order" };
     const outs = [_][*:0]const u8{ "yg", "yu" };
     const kernel = if (order != null)
-        try getNamedKernel(&token_pair_prepare_kernel, "sushi_exl3_token_pair_prepare", &ins, &outs, src_f16.TOKEN_PAIR_PREPARE_MULTI_SOURCE, "")
+        try getNamedKernel(&token_pair_prepare_kernel, "sushi_trellis_token_pair_prepare", &ins, &outs, src_f16.TOKEN_PAIR_PREPARE_MULTI_SOURCE, "")
     else
-        try getNamedKernel(&token_pair_unsorted_kernel, "sushi_exl3_token_pair_unsorted", ins[0..4], &outs, src_f16.metalReplaceFound(src_f16.TOKEN_PAIR_PREPARE_MULTI_SOURCE, "const uint orig = uint(order[slot]);", "const uint orig = slot;"), "");
+        try getNamedKernel(&token_pair_unsorted_kernel, "sushi_trellis_token_pair_unsorted", ins[0..4], &outs, src_f16.metalReplaceFound(src_f16.TOKEN_PAIR_PREPARE_MULTI_SOURCE, "const uint orig = uint(order[slot]);", "const uint orig = slot;"), "");
     const ov = if (order) |sorted|
         try applyOuts(s, kernel, &.{ x, suhg, suhu, slots, sorted }, cfg, 2)
     else
@@ -2773,9 +2773,9 @@ pub fn pairPrepareFromTokensI8(s: mlx.mlx_stream, x: mlx.mlx_array, suhg: mlx.ml
     const ins = [_][*:0]const u8{ "x", "suhg", "suhu", "slots", "order" };
     const outs = [_][*:0]const u8{ "yg", "yg_s", "yu", "yu_s" };
     const kernel = if (order != null)
-        try getNamedKernel(&token_pair_prepare_i8_kernel, "sushi_exl3_token_pair_prepare_i8", &ins, &outs, src_i8.TOKEN_PAIR_PREPARE_MULTI_I8_SOURCE, "")
+        try getNamedKernel(&token_pair_prepare_i8_kernel, "sushi_trellis_token_pair_prepare_i8", &ins, &outs, src_i8.TOKEN_PAIR_PREPARE_MULTI_I8_SOURCE, "")
     else
-        try getNamedKernel(&token_pair_unsorted_i8_kernel, "sushi_exl3_token_pair_unsorted_i8", ins[0..4], &outs, src_f16.metalReplaceFound(src_i8.TOKEN_PAIR_PREPARE_MULTI_I8_SOURCE, "const uint orig = uint(order[slot]);", "const uint orig = slot;"), "");
+        try getNamedKernel(&token_pair_unsorted_i8_kernel, "sushi_trellis_token_pair_unsorted_i8", ins[0..4], &outs, src_f16.metalReplaceFound(src_i8.TOKEN_PAIR_PREPARE_MULTI_I8_SOURCE, "const uint orig = uint(order[slot]);", "const uint orig = slot;"), "");
     const ov = if (order) |sorted|
         try applyOuts(s, kernel, &.{ x, suhg, suhu, slots, sorted }, cfg, 4)
     else
@@ -2811,7 +2811,7 @@ pub fn scatterSorted(s: mlx.mlx_stream, x: mlx.mlx_array, order: mlx.mlx_array, 
     };
     const ins = [_][*:0]const u8{ "x", "order" };
     const outs = [_][*:0]const u8{"y"};
-    const kernel = try getNamedKernel(&token_scatter_kernel, "sushi_exl3_token_scatter", &ins, &outs, src_f16.TOKEN_SCATTER_SOURCE, "");
+    const kernel = try getNamedKernel(&token_scatter_kernel, "sushi_trellis_token_scatter", &ins, &outs, src_f16.TOKEN_SCATTER_SOURCE, "");
     const ov = try applyOuts(s, kernel, &.{ x, order }, cfg, 1);
     defer _ = mlx.mlx_vector_array_free(ov);
     var a = mlx.mlx_array_new();
@@ -2942,7 +2942,7 @@ pub fn moeSwigluFusedWithShared(
         const y = try downGemvPreparedMid(s, inners[0], inners[1], down_t, gate_svh, up_svh, down_suh, slots, inter, hidden, nslots, group);
         if (!prepared_mid_engaged) {
             prepared_mid_engaged = true;
-            log.info("[exl3-decode] prepared mid engaged dtype=bfloat16 middle=f16 after down-input Hadamard\n", .{});
+            log.info("[trellis-decode] prepared mid engaged dtype=bfloat16 middle=f16 after down-input Hadamard\n", .{});
         }
         break :blk y;
     } else try downGemvFusedMid(s, inners[0], inners[1], down_t, gate_svh, up_svh, down_suh, slots, inter, hidden, nslots);
@@ -2963,7 +2963,7 @@ pub fn moeSwigluFusedWithShared(
             if (apply_host_dumps < 8) {
                 const ms = @as(f64, @floatFromInt(apply_host_ns)) / 1e6;
                 const n: f64 = @floatFromInt(@max(apply_host_n, 1));
-                log.info("[exl3-apply] host {d:.3} ms n={d} us/apply={d:.1}\n", .{
+                log.info("[trellis-apply] host {d:.3} ms n={d} us/apply={d:.1}\n", .{
                     ms,
                     apply_host_n,
                     (ms * 1e3) / n,
@@ -3642,7 +3642,7 @@ pub fn pairPrepare(s: mlx.mlx_stream, x: mlx.mlx_array, suhg: mlx.mlx_array, suh
         pair_prep_cfgs.put(key, c);
         break :blk c;
     };
-    const kernel = try getNamedKernel(&pair_prep_kernel, "sushi_exl3_pair_prepare", &.{ "x", "suhg", "suhu", "slots" }, &.{"prep"}, src_fused.PAIR_PREP_SOURCE, "");
+    const kernel = try getNamedKernel(&pair_prep_kernel, "sushi_trellis_pair_prepare", &.{ "x", "suhg", "suhu", "slots" }, &.{"prep"}, src_fused.PAIR_PREP_SOURCE, "");
     const ov = try applyOuts(s, kernel, &.{ x, suhg, suhu, slots }, cfg, 1);
     defer _ = mlx.mlx_vector_array_free(ov);
     var prep = mlx.mlx_array_new();
@@ -3664,9 +3664,9 @@ pub fn pairGemvPrepared(s: mlx.mlx_stream, prep: mlx.mlx_array, tg: mlx.mlx_arra
     const outs = [_][*:0]const u8{ "yg", "yu" };
     const dec = activeDecode().effectiveForRate(rate);
     const kernel = if (group > 0)
-        try groupedKernel(&pair_gemv_prepared_grouped_kernel, &pair_gemv_prepared_grouped_g2_lr_kernel, dec, "sushi_exl3_pair_gemv_prepared_grouped", &ins, &outs, src_fused.pairPreparedGroupedSource, src_fused.pairPreparedGroupedLowRegSource, group)
+        try groupedKernel(&pair_gemv_prepared_grouped_kernel, &pair_gemv_prepared_grouped_g2_lr_kernel, dec, "sushi_trellis_pair_gemv_prepared_grouped", &ins, &outs, src_fused.pairPreparedGroupedSource, src_fused.pairPreparedGroupedLowRegSource, group)
     else
-        try kernel_src.codebookKernel(&pair_gemv_prepared_kernel, dec, "sushi_exl3_pair_gemv_prepared", &ins, &outs, src_fused.PAIR_GEMV_PREPARED_SOURCE);
+        try kernel_src.codebookKernel(&pair_gemv_prepared_kernel, dec, "sushi_trellis_pair_gemv_prepared", &ins, &outs, src_fused.PAIR_GEMV_PREPARED_SOURCE);
     logGroupedEngaged(group);
     const ov = try applyOuts(s, kernel, &.{ prep, tg, tu, slots }, cfg, 2);
     logFunnel(dec, layout.funnel, rate.n, .pair, .float16);
@@ -3709,7 +3709,7 @@ pub fn prepareDecodeMid(s: mlx.mlx_stream, ig: mlx.mlx_array, iu: mlx.mlx_array,
         decode_mid_cfgs.put(key, c);
         break :blk c;
     };
-    const kernel = try getNamedKernel(&decode_mid_kernel, "sushi_exl3_decode_mid", &.{ "ig", "iu", "svhg", "svhu", "suhd", "slots" }, &.{"prepared"}, src_fused.DECODE_MID_SOURCE, "");
+    const kernel = try getNamedKernel(&decode_mid_kernel, "sushi_trellis_decode_mid", &.{ "ig", "iu", "svhg", "svhu", "suhd", "slots" }, &.{"prepared"}, src_fused.DECODE_MID_SOURCE, "");
     const outputs = try applyOuts(s, kernel, &.{ ig, iu, svhg, svhu, suhd, slots }, cfg, 1);
     defer _ = mlx.mlx_vector_array_free(outputs);
     var middle = mlx.mlx_array_new();
@@ -3745,9 +3745,9 @@ fn downGemvPreparedMid(s: mlx.mlx_stream, ig: mlx.mlx_array, iu: mlx.mlx_array, 
     };
     const dec = activeDecode().effectiveForRate(rate);
     const kernel = if (group > 0)
-        try groupedKernel(&down_prepared_grouped_kernel, null, dec, "sushi_exl3_down_prepared_grouped", &.{ "middle", "trellis", "slots" }, &.{"y"}, src_fused.downGroupedSource, null, group)
+        try groupedKernel(&down_prepared_grouped_kernel, null, dec, "sushi_trellis_down_prepared_grouped", &.{ "middle", "trellis", "slots" }, &.{"y"}, src_fused.downGroupedSource, null, group)
     else
-        try kernel_src.codebookKernel(&down_prepared_kernel, dec, "sushi_exl3_down_prepared", &.{ "middle", "trellis", "slots" }, &.{"y"}, src_fused.DOWN_PREPARED_SOURCE);
+        try kernel_src.codebookKernel(&down_prepared_kernel, dec, "sushi_trellis_down_prepared", &.{ "middle", "trellis", "slots" }, &.{"y"}, src_fused.DOWN_PREPARED_SOURCE);
     logGroupedEngaged(group);
     const outputs = try applyOuts(s, kernel, &.{ middle, trellis, slots }, cfg, 1);
     logFunnel(dec, layout.funnel, rate.n, .prepared_down, mlx.mlx_array_dtype(middle));
@@ -3927,7 +3927,7 @@ fn clampedMiddleDownCoop(s: mlx.mlx_stream, ig: mlx.mlx_array, iu: mlx.mlx_array
         clamped_middle_cfgs.put(key, c);
         break :blk c;
     };
-    const k = try kernel_src.codebookKernel(&clamped_middle_kernels, activeDecode().effectiveForRate(rate), "sushi_exl3_clamped_middle_down", &.{ "ig", "iu", "trellis", "svhg", "svhu", "suhd", "slots" }, &.{"y"}, src_fused.CLAMPED_MIDDLE_DOWN_SOURCE);
+    const k = try kernel_src.codebookKernel(&clamped_middle_kernels, activeDecode().effectiveForRate(rate), "sushi_trellis_clamped_middle_down", &.{ "ig", "iu", "trellis", "svhg", "svhu", "suhd", "slots" }, &.{"y"}, src_fused.CLAMPED_MIDDLE_DOWN_SOURCE);
     const outputs = try applyOuts(s, k, &.{ ig, iu, down, svhg, svhu, suhd, slots }, cfg, 1);
     defer _ = mlx.mlx_vector_array_free(outputs);
     var result = mlx.mlx_array_new();
@@ -4075,7 +4075,7 @@ pub const PrefillGridSupport = struct {
 
 pub var lane_decode_dispatches: usize = 0;
 
-/// The GLM lane kernels read through `exl3_lane`, whose words and shifts follow from n.
+/// The GLM lane kernels read through `trellis_lane`, whose words and shifts follow from n.
 pub fn laneServesRate(n: c_int) bool {
     return n >= 0 and exl3.kFromPackedDim(@intCast(n)) != null;
 }
@@ -4175,7 +4175,7 @@ fn countOneRow(n: u32) void {
     one_row_coop_dispatches += 1;
     if (one_row_coop_logged) return;
     one_row_coop_logged = true;
-    log.info("[exl3-decode] one-row coop GEMV engaged n{d}\n", .{n});
+    log.info("[trellis-decode] one-row coop GEMV engaged n{d}\n", .{n});
 }
 
 /// Whole H128 blocks give 8k-tile iterations; an even tile count gives the tile pairs.

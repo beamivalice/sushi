@@ -331,9 +331,9 @@ var cfgs_4sg: kernel_src.CfgCache(Key, 64) = .{};
 var kernel_slots: [2]kernel_src.KernelSlots = @splat(kernel_src.no_kernels);
 var kernel_slots_4sg: kernel_src.KernelSlots = kernel_src.no_kernels;
 
-pub const pack_name = "sushi_exl3_resident_gemm_i8_bn64";
-pub const tm_name = "sushi_exl3_resident_gemm_i8_pm_bn64";
-pub const tm_4sg_name = "sushi_exl3_resident_gemm_i8_pm_bn64_4sg";
+pub const pack_name = "sushi_trellis_resident_gemm_i8_bn64";
+pub const tm_name = "sushi_trellis_resident_gemm_i8_pm_bn64";
+pub const tm_4sg_name = "sushi_trellis_resident_gemm_i8_pm_bn64_4sg";
 pub const kernel_name = tm_name;
 
 /// Whether the 4-SG (`128`t) pair-major `BM=64, BN=64` kernel can run this GEMM.

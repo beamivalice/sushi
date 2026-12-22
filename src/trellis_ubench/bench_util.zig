@@ -20,7 +20,7 @@ const LINK_SOURCE: [:0]const u8 =
 
 /// A copy of `x0` that waits on `y`: the next step's input, so steps run one after another.
 pub fn link(s: mlx.mlx_stream, x0: mlx.mlx_array, y: mlx.mlx_array) !mlx.mlx_array {
-    const k = try kernels.getNamedKernel(&link_kernel, "sushi_exl3_bench_link", &.{ "a", "d" }, &.{"out"}, LINK_SOURCE, "");
+    const k = try kernels.getNamedKernel(&link_kernel, "sushi_trellis_bench_link", &.{ "a", "d" }, &.{"out"}, LINK_SOURCE, "");
     const sh = mlx.getShape(x0);
     const len: c_int = @intCast(mlx.mlx_array_size(x0));
     const cfg = mlx.mlx_fast_metal_kernel_config_new();

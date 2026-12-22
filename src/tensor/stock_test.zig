@@ -543,32 +543,32 @@ test "stock metallib: all 57 admitted scalar rates and 21 PAIR1 rates resolve to
         for (scalar_cases) |sc| {
             const want = n >= sc.min_n and n <= sc.max_n;
 
-            const g_nax = try std.fmt.bufPrint(&nbuf, "sushi_exl3_k4_gemm_nax{s}", .{sc.suf});
+            const g_nax = try std.fmt.bufPrint(&nbuf, "sushi_trellis_k4_gemm_nax{s}", .{sc.suf});
             try testing.expectEqual(want, catalog.resolve(g_nax, &gemm_ins, &.{.float16}, &gemm_targs, &res));
             if (want) try testing.expect(have.contains(res.fnName()));
 
-            const g_smat = try std.fmt.bufPrint(&nbuf, "sushi_exl3_k4_gemm_simdmat{s}", .{sc.suf});
+            const g_smat = try std.fmt.bufPrint(&nbuf, "sushi_trellis_k4_gemm_simdmat{s}", .{sc.suf});
             try testing.expectEqual(want, catalog.resolve(g_smat, &gemm_ins, &.{.float16}, &gemm_targs, &res));
             if (want) try testing.expect(have.contains(res.fnName()));
 
-            const r_nax = try std.fmt.bufPrint(&nbuf, "sushi_exl3_rows_nax{s}", .{sc.suf});
+            const r_nax = try std.fmt.bufPrint(&nbuf, "sushi_trellis_rows_nax{s}", .{sc.suf});
             try testing.expectEqual(want, catalog.resolve(r_nax, &rows_ins, &.{.bfloat16}, &rows_nax_targs, &res));
             if (want) try testing.expect(have.contains(res.fnName()));
 
-            const r_simd = try std.fmt.bufPrint(&nbuf, "sushi_exl3_rows{s}", .{sc.suf});
+            const r_simd = try std.fmt.bufPrint(&nbuf, "sushi_trellis_rows{s}", .{sc.suf});
             try testing.expectEqual(want, catalog.resolve(r_simd, &rows_ins, &.{.bfloat16}, &rows_simd_targs, &res));
             if (want) try testing.expect(have.contains(res.fnName()));
 
-            const p_gemv = try std.fmt.bufPrint(&nbuf, "sushi_exl3_pair_gemv{s}", .{sc.suf});
+            const p_gemv = try std.fmt.bufPrint(&nbuf, "sushi_trellis_pair_gemv{s}", .{sc.suf});
             try testing.expectEqual(want, catalog.resolve(p_gemv, &pair_ins, &.{ .float32, .float32 }, &pair_targs, &res));
             if (want) try testing.expect(have.contains(res.fnName()));
         }
 
         // PAIR1 admits 24..64 even only.
         const p1_ok = n >= 24 and n <= 64;
-        try testing.expectEqual(p1_ok, catalog.resolve("sushi_exl3_k4_gemm_nax_pair1_w15", &gemm_ins, &.{.float16}, &gemm_targs, &res));
+        try testing.expectEqual(p1_ok, catalog.resolve("sushi_trellis_k4_gemm_nax_pair1_w15", &gemm_ins, &.{.float16}, &gemm_targs, &res));
         if (p1_ok) try testing.expect(have.contains(res.fnName()));
-        try testing.expectEqual(p1_ok, catalog.resolve("sushi_exl3_pair_gemv_pair1_w15", &pair_ins, &.{ .float32, .float32 }, &pair_targs, &res));
+        try testing.expectEqual(p1_ok, catalog.resolve("sushi_trellis_pair_gemv_pair1_w15", &pair_ins, &.{ .float32, .float32 }, &pair_targs, &res));
         if (p1_ok) try testing.expect(have.contains(res.fnName()));
     }
 
@@ -580,7 +580,7 @@ test "stock metallib: all 57 admitted scalar rates and 21 PAIR1 rates resolve to
             .{ .name = "ODIM", .value = .{ .int = 512 } },
             .{ .name = "WIN", .value = .{ .int = 32 } },
         };
-        try testing.expect(!catalog.resolve("sushi_exl3_k4_gemm_nax_spec1_w15_t37f72431", &gemm_ins, &.{.float16}, &bad_targs, &res));
+        try testing.expect(!catalog.resolve("sushi_trellis_k4_gemm_nax_spec1_w15_t37f72431", &gemm_ins, &.{.float16}, &bad_targs, &res));
     }
 
     // Removed test-only spec1-test-per-rate (`a2f2fe40`) is never resolved.
@@ -590,7 +590,7 @@ test "stock metallib: all 57 admitted scalar rates and 21 PAIR1 rates resolve to
         .{ .name = "ODIM", .value = .{ .int = 512 } },
         .{ .name = "WIN", .value = .{ .int = 32 } },
     };
-    try testing.expect(!catalog.resolve("sushi_exl3_k4_gemm_nax_spec1_w12_ta2f2fe40", &gemm_ins, &.{.float16}, &removed_targs, &res));
+    try testing.expect(!catalog.resolve("sushi_trellis_k4_gemm_nax_spec1_w12_ta2f2fe40", &gemm_ins, &.{.float16}, &removed_targs, &res));
 
     // `_unfolded` test-seam names resolve to the same precompiled functions with FC_B12 = false.
     const unfold_targs = [_]catalog.RuntimeTarg{
@@ -600,12 +600,12 @@ test "stock metallib: all 57 admitted scalar rates and 21 PAIR1 rates resolve to
         .{ .name = "WIN", .value = .{ .int = 32 } },
     };
     for ([_][]const u8{
-        "sushi_exl3_k4_gemm_nax_spec1_unfolded_w15_t37f72431",
-        "sushi_exl3_k4_gemm_nax_tm_spec1_unfolded_w15_t37f72431",
-        "sushi_exl3_k4_gemm_nax_ref_spec1_unfolded_w15_t37f72431",
-        "sushi_exl3_k4_gemm_simdmat_spec1_unfolded_w15_t37f72431",
-        "sushi_exl3_k4_gemm_nax_pair1_unfolded",
-        "sushi_exl3_k4_gemm_nax_tm_pair1_unfolded",
+        "sushi_trellis_k4_gemm_nax_spec1_unfolded_w15_t37f72431",
+        "sushi_trellis_k4_gemm_nax_tm_spec1_unfolded_w15_t37f72431",
+        "sushi_trellis_k4_gemm_nax_ref_spec1_unfolded_w15_t37f72431",
+        "sushi_trellis_k4_gemm_simdmat_spec1_unfolded_w15_t37f72431",
+        "sushi_trellis_k4_gemm_nax_pair1_unfolded",
+        "sushi_trellis_k4_gemm_nax_tm_pair1_unfolded",
     }) |uname| {
         try testing.expect(catalog.resolve(uname, &gemm_ins, &.{.float16}, &unfold_targs, &res));
         try testing.expect(have.contains(res.fnName()));
@@ -645,10 +645,10 @@ test "stock metallib: all 57 admitted scalar rates and 21 PAIR1 rates resolve to
             .{ .name = "ODIM", .value = .{ .int = 512 } },
             .{ .name = "WIN", .value = .{ .int = 32 } },
         };
-        try testing.expect(catalog.resolve("sushi_exl3_k4_gemm_simdmat_spec1_w15_t37f72431", &gemm_ins, &.{.float16}, &smat_targs, &res));
+        try testing.expect(catalog.resolve("sushi_trellis_k4_gemm_simdmat_spec1_w15_t37f72431", &gemm_ins, &.{.float16}, &smat_targs, &res));
         try pso_batch.addResolved(testing.allocator, &res, 256);
     }
-    // One rate per distinct exl3_lane_fc arm + exl3_lane_word_fc shift bucket (6 scalar).
+    // One rate per distinct trellis_lane_fc arm + trellis_lane_word_fc shift bucket (6 scalar).
     for ([_]i32{ 16, 38, 42, 80, 110, 126 }) |n_lane| {
         const rsimd_targs = [_]catalog.RuntimeTarg{
             .{ .name = "OutT", .value = .{ .dtype = .bfloat16 } },
@@ -666,7 +666,7 @@ test "stock metallib: all 57 admitted scalar rates and 21 PAIR1 rates resolve to
             .{ .name = "SB2", .value = .{ .int = 512 } },
             .{ .name = "SB3", .value = .{ .int = 512 } },
         };
-        try testing.expect(catalog.resolve("sushi_exl3_rows_spec1_w15_t37f72431", &rows_ins, &.{.bfloat16}, &rsimd_targs, &res));
+        try testing.expect(catalog.resolve("sushi_trellis_rows_spec1_w15_t37f72431", &rows_ins, &.{.bfloat16}, &rsimd_targs, &res));
         try pso_batch.addResolved(testing.allocator, &res, 256);
 
         const p_targs = [_]catalog.RuntimeTarg{
@@ -678,7 +678,7 @@ test "stock metallib: all 57 admitted scalar rates and 21 PAIR1 rates resolve to
             .{ .name = "TOPK", .value = .{ .int = 8 } },
             .{ .name = "FUNNEL", .value = .{ .int = 1 } },
         };
-        try testing.expect(catalog.resolve("sushi_exl3_pair_gemv_spec1_w15_t37f72431", &pair_ins, &.{ .float32, .float32 }, &p_targs, &res));
+        try testing.expect(catalog.resolve("sushi_trellis_pair_gemv_spec1_w15_t37f72431", &pair_ins, &.{ .float32, .float32 }, &p_targs, &res));
         try pso_batch.addResolved(testing.allocator, &res, 256);
 
         const d_targs = [_]catalog.RuntimeTarg{
@@ -689,7 +689,7 @@ test "stock metallib: all 57 admitted scalar rates and 21 PAIR1 rates resolve to
             .{ .name = "NSPLIT", .value = .{ .int = 1 } },
             .{ .name = "FUNNEL", .value = .{ .int = 1 } },
         };
-        try testing.expect(catalog.resolve("sushi_exl3_k4_down_fused_spec1_w15_t37f72431", &down_ins, &.{.float16}, &d_targs, &res));
+        try testing.expect(catalog.resolve("sushi_trellis_k4_down_fused_spec1_w15_t37f72431", &down_ins, &.{.float16}, &d_targs, &res));
         try pso_batch.addResolved(testing.allocator, &res, 256);
 
         const coop_targs = [_]catalog.RuntimeTarg{
@@ -700,7 +700,7 @@ test "stock metallib: all 57 admitted scalar rates and 21 PAIR1 rates resolve to
             .{ .name = "NSLOTS", .value = .{ .int = 16 } },
             .{ .name = "SERIAL_REDUCTION", .value = .{ .int = 1 } },
         };
-        try testing.expect(catalog.resolve("sushi_exl3_group2_spec1_w15_t37f72431", &coop_ins, &.{.float16}, &coop_targs, &res));
+        try testing.expect(catalog.resolve("sushi_trellis_group2_spec1_w15_t37f72431", &coop_ins, &.{.float16}, &coop_targs, &res));
         try pso_batch.addResolved(testing.allocator, &res, 256);
     }
     // One rate per distinct nax_wfrag_fc leaf arm (9 scalar + 5 PAIR1).
@@ -712,11 +712,11 @@ test "stock metallib: all 57 admitted scalar rates and 21 PAIR1 rates resolve to
                 .{ .name = "ODIM", .value = .{ .int = 512 } },
                 .{ .name = "WIN", .value = .{ .int = 32 } },
             };
-            try testing.expect(catalog.resolve("sushi_exl3_k4_gemm_nax_spec1_w15_t37f72431", &gemm_ins, &.{.float16}, &nax_targs, &res));
+            try testing.expect(catalog.resolve("sushi_trellis_k4_gemm_nax_spec1_w15_t37f72431", &gemm_ins, &.{.float16}, &nax_targs, &res));
             try pso_batch.addResolved(testing.allocator, &res, 256);
         }
     }
-    // `sushi_exl3_k4_gemm_simdmat` launches 128 threads; non-NAX GPUs (M1 Max) grant 576 on PAIR1.
+    // `sushi_trellis_k4_gemm_simdmat` launches 128 threads; non-NAX GPUs (M1 Max) grant 576 on PAIR1.
     const min_smat_p1: usize = if (has_nax) 640 else 256;
     for ([_]i32{ 24, 56, 64 }) |n_p1| {
         const smat_targs = [_]catalog.RuntimeTarg{
@@ -725,7 +725,7 @@ test "stock metallib: all 57 admitted scalar rates and 21 PAIR1 rates resolve to
             .{ .name = "ODIM", .value = .{ .int = 512 } },
             .{ .name = "WIN", .value = .{ .int = 32 } },
         };
-        try testing.expect(catalog.resolve("sushi_exl3_k4_gemm_simdmat_pair1", &gemm_ins, &.{.float16}, &smat_targs, &res));
+        try testing.expect(catalog.resolve("sushi_trellis_k4_gemm_simdmat_pair1", &gemm_ins, &.{.float16}, &smat_targs, &res));
         try pso_batch.addResolved(testing.allocator, &res, min_smat_p1);
     }
     if (has_nax) {
@@ -736,7 +736,7 @@ test "stock metallib: all 57 admitted scalar rates and 21 PAIR1 rates resolve to
                 .{ .name = "ODIM", .value = .{ .int = 512 } },
                 .{ .name = "WIN", .value = .{ .int = 32 } },
             };
-            try testing.expect(catalog.resolve("sushi_exl3_k4_gemm_nax_pair1", &gemm_ins, &.{.float16}, &nax_targs, &res));
+            try testing.expect(catalog.resolve("sushi_trellis_k4_gemm_nax_pair1", &gemm_ins, &.{.float16}, &nax_targs, &res));
             try pso_batch.addResolved(testing.allocator, &res, 640);
         }
     }
@@ -746,8 +746,8 @@ test "stock metallib: all 57 admitted scalar rates and 21 PAIR1 rates resolve to
 test "stock metallib: precompiled FC_NHW readers match host bit-for-bit across scalar and PAIR1 leaf arms" {
     try @import("../mlx.zig").requireGpu();
     const kernel_mod = @import("kernel.zig");
-    const exl3_mod = @import("sushi_trellis");
-    const format = exl3_mod.format;
+    const trellis_mod = @import("sushi_trellis");
+    const format = trellis_mod.format;
     const has_nax = device.current().has(.matrix_g17);
 
     // 16x16 identity in f16 for GEMM (y = I * W = W bit-for-bit) and lane-ordered [16, 128] identity prefix for down_prepared.
@@ -786,11 +786,11 @@ test "stock metallib: precompiled FC_NHW readers match host bit-for-bit across s
         max_n: u32,
     };
     const cases = [_]Case{
-        // Every structural leaf arm of exl3_lane_fc, exl3_lane_word_fc, smat_group_fc, and nax_wfrag_fc.
+        // Every structural leaf arm of trellis_lane_fc, trellis_lane_word_fc, smat_group_fc, and nax_wfrag_fc.
         .{ .suf = "_spec1_w15_t37f72431", .unfolded_suf = "_spec1_unfolded_w15_t37f72431", .dec = format.Decode.tabled(.spec1, .w15), .rates = &.{ 16, 32, 38, 42, 58, 60, 64, 80, 86, 96, 110, 126, 128 }, .min_n = 16, .max_n = 128 },
         // Representative w16 (unmasked 16-bit) rates across narrow, funnel, K4, and wide tiers.
         .{ .suf = "_mcg", .unfolded_suf = null, .dec = .{ .codebook = .mcg, .window = .w16 }, .rates = &.{ 16, 42, 64, 128 }, .min_n = 16, .max_n = 128 },
-        // Every PAIR1 leaf-arm boundary across exl3_lane_fc (incl. simd_shuffle at n=56), smat_group_fc, and nax_wfrag_fc.
+        // Every PAIR1 leaf-arm boundary across trellis_lane_fc (incl. simd_shuffle at n=56), smat_group_fc, and nax_wfrag_fc.
         .{ .suf = "_pair1", .unfolded_suf = "_pair1_unfolded", .dec = .{ .codebook = .pair1, .window = .w16 }, .rates = &.{ 24, 32, 36, 38, 42, 44, 56, 64 }, .min_n = 24, .max_n = 64 },
     };
 
@@ -801,11 +801,11 @@ test "stock metallib: precompiled FC_NHW readers match host bit-for-bit across s
     var name_buf: [128]u8 = undefined;
 
     for (cases) |cs| {
-        const smat_def = try kernel_mod.Def.create(try std.fmt.bufPrint(&name_buf, "sushi_exl3_k4_gemm_simdmat{s}", .{cs.suf}), gemm_in_names, &.{"y"}, exl3_mod.kernels_source_f16.GEMM_SIMDMAT_SOURCE, "", true, false);
-        const dp_def = try kernel_mod.Def.create(try std.fmt.bufPrint(&name_buf, "sushi_exl3_down_prepared{s}", .{cs.suf}), dp_in_names, &.{"y"}, exl3_mod.kernels_source_fused.DOWN_PREPARED_SOURCE, "", true, false);
-        const nax_def = if (has_nax) try kernel_mod.Def.create(try std.fmt.bufPrint(&name_buf, "sushi_exl3_k4_gemm_nax{s}", .{cs.suf}), gemm_in_names, &.{"y"}, exl3_mod.kernels_source_f16.GEMM_NAX_SOURCE, "", true, false) else null;
-        const dense_def = if (has_nax) try kernel_mod.Def.create(try std.fmt.bufPrint(&name_buf, "sushi_exl3_trunk_dense_nax{s}", .{cs.suf}), dense_in_names, &.{"y"}, exl3_mod.trunk_gemm.DENSE_SOURCE, "", true, false) else null;
-        const nax_u_def = if (has_nax and cs.unfolded_suf != null) try kernel_mod.Def.create(try std.fmt.bufPrint(&name_buf, "sushi_exl3_k4_gemm_nax{s}", .{cs.unfolded_suf.?}), gemm_in_names, &.{"y"}, exl3_mod.kernels_source_f16.GEMM_NAX_SOURCE, "", true, false) else null;
+        const smat_def = try kernel_mod.Def.create(try std.fmt.bufPrint(&name_buf, "sushi_trellis_k4_gemm_simdmat{s}", .{cs.suf}), gemm_in_names, &.{"y"}, trellis_mod.kernels_source_f16.GEMM_SIMDMAT_SOURCE, "", true, false);
+        const dp_def = try kernel_mod.Def.create(try std.fmt.bufPrint(&name_buf, "sushi_trellis_down_prepared{s}", .{cs.suf}), dp_in_names, &.{"y"}, trellis_mod.kernels_source_fused.DOWN_PREPARED_SOURCE, "", true, false);
+        const nax_def = if (has_nax) try kernel_mod.Def.create(try std.fmt.bufPrint(&name_buf, "sushi_trellis_k4_gemm_nax{s}", .{cs.suf}), gemm_in_names, &.{"y"}, trellis_mod.kernels_source_f16.GEMM_NAX_SOURCE, "", true, false) else null;
+        const dense_def = if (has_nax) try kernel_mod.Def.create(try std.fmt.bufPrint(&name_buf, "sushi_trellis_trunk_dense_nax{s}", .{cs.suf}), dense_in_names, &.{"y"}, trellis_mod.trunk_gemm.DENSE_SOURCE, "", true, false) else null;
+        const nax_u_def = if (has_nax and cs.unfolded_suf != null) try kernel_mod.Def.create(try std.fmt.bufPrint(&name_buf, "sushi_trellis_k4_gemm_nax{s}", .{cs.unfolded_suf.?}), gemm_in_names, &.{"y"}, trellis_mod.kernels_source_f16.GEMM_NAX_SOURCE, "", true, false) else null;
 
         for (cs.rates) |n| {
             const rate: format.Rate = .{ .n = n };
@@ -819,7 +819,7 @@ test "stock metallib: precompiled FC_NHW readers match host bit-for-bit across s
             const tr_dp = try core.fromHost(std.mem.sliceAsBytes(slice), .uint16, &.{ 1, 8, 1, n_c });
             defer core.release(tr_dp);
 
-            // 1. smat_group_fc (sushi_exl3_k4_gemm_simdmat): folded MMA + exl3_out matches decodeTile bit-for-bit.
+            // 1. smat_group_fc (sushi_trellis_k4_gemm_simdmat): folded MMA + trellis_out matches decodeTile bit-for-bit.
             {
                 var cfg: kernel_mod.Config = .{ .grid = .{ 128, 1, 1 }, .group = .{ 128, 1, 1 } };
                 try cfg.addOutput(&.{ 16, 128 }, .float16);
@@ -840,7 +840,7 @@ test "stock metallib: precompiled FC_NHW readers match host bit-for-bit across s
                 }
             }
 
-            // 2. exl3_lane_fc + exl3_lane_word_fc (sushi_exl3_down_prepared): matches decodeTile bit-for-bit
+            // 2. trellis_lane_fc + trellis_lane_word_fc (sushi_trellis_down_prepared): matches decodeTile bit-for-bit
             //    at every rate including n=64 and PAIR1 n=56 (simd_shuffle).
             {
                 var cfg: kernel_mod.Config = .{ .grid = .{ 128, 16, 1 }, .group = .{ 128, 1, 1 } };
@@ -858,7 +858,7 @@ test "stock metallib: precompiled FC_NHW readers match host bit-for-bit across s
             }
 
             if (has_nax) {
-                // 3. nax_wfrag_fc<true> (sushi_exl3_trunk_dense_nax): scaled dense decode matches decodeTile bit-for-bit.
+                // 3. nax_wfrag_fc<true> (sushi_trellis_trunk_dense_nax): scaled dense decode matches decodeTile bit-for-bit.
                 {
                     const tr_dense = try core.fromHost(std.mem.sliceAsBytes(slice[0 .. 2 * n]), .uint16, &.{ 1, 1, 2, n_c });
                     defer core.release(tr_dense);
@@ -880,7 +880,7 @@ test "stock metallib: precompiled FC_NHW readers match host bit-for-bit across s
                     }
                 }
 
-                // 4. nax_wfrag_fc<false> (sushi_exl3_k4_gemm_nax): folded MMA + exl3_out matches decodeTile bit-for-bit.
+                // 4. nax_wfrag_fc<false> (sushi_trellis_k4_gemm_nax): folded MMA + trellis_out matches decodeTile bit-for-bit.
                 {
                     var cfg: kernel_mod.Config = .{ .grid = .{ 128, 1, 1 }, .group = .{ 128, 1, 1 } };
                     try cfg.addOutput(&.{ 16, 128 }, .float16);
@@ -911,10 +911,10 @@ test "stock metallib: precompiled FC_NHW readers match host bit-for-bit across s
             }
         }
 
-        // 5. rows_wfrag_fc (sushi_exl3_rows_nax, FOLD=1): folded vs unfolded bit-exact on boundary rates.
+        // 5. rows_wfrag_fc (sushi_trellis_rows_nax, FOLD=1): folded vs unfolded bit-exact on boundary rates.
         if (has_nax and cs.unfolded_suf != null) {
-            const rn_f = try kernel_mod.Def.create(try std.fmt.bufPrint(&name_buf, "sushi_exl3_rows_nax{s}", .{cs.suf}), rows_in_names, &.{"y"}, exl3_mod.project_rows.ROWS_NAX_SOURCE, "", true, false);
-            const rn_u = try kernel_mod.Def.create(try std.fmt.bufPrint(&name_buf, "sushi_exl3_rows_nax{s}", .{cs.unfolded_suf.?}), rows_in_names, &.{"y"}, exl3_mod.project_rows.ROWS_NAX_SOURCE, "", true, false);
+            const rn_f = try kernel_mod.Def.create(try std.fmt.bufPrint(&name_buf, "sushi_trellis_rows_nax{s}", .{cs.suf}), rows_in_names, &.{"y"}, trellis_mod.project_rows.ROWS_NAX_SOURCE, "", true, false);
+            const rn_u = try kernel_mod.Def.create(try std.fmt.bufPrint(&name_buf, "sushi_trellis_rows_nax{s}", .{cs.unfolded_suf.?}), rows_in_names, &.{"y"}, trellis_mod.project_rows.ROWS_NAX_SOURCE, "", true, false);
             var rx_data: [128]u16 = undefined;
             const ones128: [128]u16 = @splat(0x3C00);
             for (&rx_data, 0..) |*v, i| v.* = if ((i & 1) == 0) 0x3F80 else 0xBF00; // bf16 +1.0 / -0.5
@@ -1524,7 +1524,7 @@ test "stock metallib: fused EXL3 FC resolution, slot disjointness, PSO headroom,
                 .{ .suf = "_shared_rows", .sr = 3 },
                 .{ .suf = "_shared_rows", .sr = 4 },
             }) |m| {
-                const nm = try std.fmt.bufPrint(&nbuf, "sushi_exl3_fz_down_{s}_s{s}_n{d}{s}_{s}_g0{s}_tm", .{ ab.a_tag, ab.b_tag, bn, b_dig, ab.a_cls, m.suf });
+                const nm = try std.fmt.bufPrint(&nbuf, "sushi_trellis_fz_down_{s}_s{s}_n{d}{s}_{s}_g0{s}_tm", .{ ab.a_tag, ab.b_tag, bn, b_dig, ab.a_cls, m.suf });
                 const targs = [_]catalog.RuntimeTarg{
                     .{ .name = "OTPT", .value = .{ .int = 2 } },
                     .{ .name = "NSPLIT", .value = .{ .int = 1 } },
@@ -1554,7 +1554,7 @@ test "stock metallib: fused EXL3 FC resolution, slot disjointness, PSO headroom,
 
             // Check fz_down_smat (UNR=1 & UNR=2)
             for ([_]i32{ 1, 2 }) |unr| {
-                const nm = try std.fmt.bufPrint(&nbuf, "sushi_exl3_fz_down_{s}_s{s}_n{d}{s}_{s}_g2_smat_tm", .{ ab.a_tag, ab.b_tag, bn, b_dig, ab.a_cls });
+                const nm = try std.fmt.bufPrint(&nbuf, "sushi_trellis_fz_down_{s}_s{s}_n{d}{s}_{s}_g2_smat_tm", .{ ab.a_tag, ab.b_tag, bn, b_dig, ab.a_cls });
                 const targs = [_]catalog.RuntimeTarg{
                     .{ .name = "GROUP", .value = .{ .int = 2 } },
                     .{ .name = "OTPT", .value = .{ .int = 2 } },
@@ -1592,7 +1592,7 @@ test "stock metallib: fused EXL3 FC resolution, slot disjointness, PSO headroom,
             // Check fz_down_snax (UNR=1 & UNR=2) and rg_fold_down_tr + gated_fold_down_tr
             if (has_nax) {
                 for ([_]i32{ 1, 2 }) |unr| {
-                    const nm = try std.fmt.bufPrint(&nbuf, "sushi_exl3_fz_down_{s}_s{s}_n{d}{s}_{s}_g2_snax_tm", .{ ab.a_tag, ab.b_tag, bn, b_dig, ab.a_cls });
+                    const nm = try std.fmt.bufPrint(&nbuf, "sushi_trellis_fz_down_{s}_s{s}_n{d}{s}_{s}_g2_snax_tm", .{ ab.a_tag, ab.b_tag, bn, b_dig, ab.a_cls });
                     const targs = [_]catalog.RuntimeTarg{
                         .{ .name = "GROUP", .value = .{ .int = 2 } },
                         .{ .name = "OTPT", .value = .{ .int = 2 } },
@@ -1957,45 +1957,45 @@ test "stock metallib: fused EXL3 FC resolution, slot disjointness, PSO headroom,
             .{ .name = "FZ_B_FIRST", .value = .{ .int = 0 } },
         };
         // S_NHW=32 mismatches name _n64
-        try testing.expect(!catalog.resolve("sushi_exl3_fz_down_pair1_w16_spair1_w16_n64_32x0_g0_shared_rows", &fz_down_ins, &.{ .float16, .float16 }, &bad_targs, &res));
+        try testing.expect(!catalog.resolve("sushi_trellis_fz_down_pair1_w16_spair1_w16_n64_32x0_g0_shared_rows", &fz_down_ins, &.{ .float16, .float16 }, &bad_targs, &res));
         // Bad S_SHARED_ROWS=5
         bad_targs[7].value = .{ .int = 64 };
         bad_targs[9].value = .{ .int = 5 };
-        try testing.expect(!catalog.resolve("sushi_exl3_fz_down_pair1_w16_spair1_w16_n64_32x0_g0_shared_rows", &fz_down_ins, &.{ .float16, .float16 }, &bad_targs, &res));
+        try testing.expect(!catalog.resolve("sushi_trellis_fz_down_pair1_w16_spair1_w16_n64_32x0_g0_shared_rows", &fz_down_ins, &.{ .float16, .float16 }, &bad_targs, &res));
         // Out-of-range PAIR1 rate n=66
         bad_targs[7].value = .{ .int = 66 };
         bad_targs[9].value = .{ .int = 2 };
-        try testing.expect(!catalog.resolve("sushi_exl3_fz_down_pair1_w16_spair1_w16_n66_32x0_g0_shared_rows", &fz_down_ins, &.{ .float16, .float16 }, &bad_targs, &res));
+        try testing.expect(!catalog.resolve("sushi_trellis_fz_down_pair1_w16_spair1_w16_n66_32x0_g0_shared_rows", &fz_down_ins, &.{ .float16, .float16 }, &bad_targs, &res));
         // Odd scalar rate n=33 and out-of-range scalar rates n=14, n=130
         bad_targs[7].value = .{ .int = 33 };
-        try testing.expect(!catalog.resolve("sushi_exl3_fz_down_pair1_w16_smcg_w16_n33_32x0_g0", &fz_down_ins, &.{ .float16, .float16 }, &bad_targs, &res));
+        try testing.expect(!catalog.resolve("sushi_trellis_fz_down_pair1_w16_smcg_w16_n33_32x0_g0", &fz_down_ins, &.{ .float16, .float16 }, &bad_targs, &res));
         bad_targs[7].value = .{ .int = 14 };
-        try testing.expect(!catalog.resolve("sushi_exl3_fz_down_pair1_w16_smcg_w16_n14_32x0_g0", &fz_down_ins, &.{ .float16, .float16 }, &bad_targs, &res));
+        try testing.expect(!catalog.resolve("sushi_trellis_fz_down_pair1_w16_smcg_w16_n14_32x0_g0", &fz_down_ins, &.{ .float16, .float16 }, &bad_targs, &res));
         bad_targs[7].value = .{ .int = 130 };
-        try testing.expect(!catalog.resolve("sushi_exl3_fz_down_pair1_w16_smcg_w16_n130_32x0_g0", &fz_down_ins, &.{ .float16, .float16 }, &bad_targs, &res));
+        try testing.expect(!catalog.resolve("sushi_trellis_fz_down_pair1_w16_smcg_w16_n130_32x0_g0", &fz_down_ins, &.{ .float16, .float16 }, &bad_targs, &res));
         // std1 (`c5dba171`) only covers 24..64; spec1-w16 (`a8acacfc`) covers 16..128 (old `753ffa03` rejected)
         bad_targs[7].value = .{ .int = 16 };
-        try testing.expect(!catalog.resolve("sushi_exl3_fz_down_pair1_w16_sstd1_w15_n16_tc5dba171_32x0_g0", &fz_down_ins, &.{ .float16, .float16 }, &bad_targs, &res));
-        try testing.expect(catalog.resolve("sushi_exl3_fz_down_pair1_w16_sspec1_w16_n16_ta8acacfc_32x0_g0", &fz_down_ins, &.{ .float16, .float16 }, &bad_targs, &res));
-        try testing.expect(!catalog.resolve("sushi_exl3_fz_down_pair1_w16_sspec1_w16_n16_t753ffa03_32x0_g0", &fz_down_ins, &.{ .float16, .float16 }, &bad_targs, &res));
+        try testing.expect(!catalog.resolve("sushi_trellis_fz_down_pair1_w16_sstd1_w15_n16_tc5dba171_32x0_g0", &fz_down_ins, &.{ .float16, .float16 }, &bad_targs, &res));
+        try testing.expect(catalog.resolve("sushi_trellis_fz_down_pair1_w16_sspec1_w16_n16_ta8acacfc_32x0_g0", &fz_down_ins, &.{ .float16, .float16 }, &bad_targs, &res));
+        try testing.expect(!catalog.resolve("sushi_trellis_fz_down_pair1_w16_sspec1_w16_n16_t753ffa03_32x0_g0", &fz_down_ins, &.{ .float16, .float16 }, &bad_targs, &res));
         bad_targs[7].value = .{ .int = 66 };
-        try testing.expect(!catalog.resolve("sushi_exl3_fz_down_pair1_w16_sstd1_w15_n66_tc5dba171_32x0_g0", &fz_down_ins, &.{ .float16, .float16 }, &bad_targs, &res));
-        try testing.expect(catalog.resolve("sushi_exl3_fz_down_pair1_w16_sspec1_w16_n66_ta8acacfc_32x0_g0", &fz_down_ins, &.{ .float16, .float16 }, &bad_targs, &res));
+        try testing.expect(!catalog.resolve("sushi_trellis_fz_down_pair1_w16_sstd1_w15_n66_tc5dba171_32x0_g0", &fz_down_ins, &.{ .float16, .float16 }, &bad_targs, &res));
+        try testing.expect(catalog.resolve("sushi_trellis_fz_down_pair1_w16_sspec1_w16_n66_ta8acacfc_32x0_g0", &fz_down_ins, &.{ .float16, .float16 }, &bad_targs, &res));
         bad_targs[7].value = .{ .int = 14 };
-        try testing.expect(!catalog.resolve("sushi_exl3_fz_down_pair1_w16_sspec1_w16_n14_ta8acacfc_32x0_g0", &fz_down_ins, &.{ .float16, .float16 }, &bad_targs, &res));
+        try testing.expect(!catalog.resolve("sushi_trellis_fz_down_pair1_w16_sspec1_w16_n14_ta8acacfc_32x0_g0", &fz_down_ins, &.{ .float16, .float16 }, &bad_targs, &res));
         bad_targs[7].value = .{ .int = 130 };
-        try testing.expect(!catalog.resolve("sushi_exl3_fz_down_pair1_w16_sspec1_w16_n130_ta8acacfc_32x0_g0", &fz_down_ins, &.{ .float16, .float16 }, &bad_targs, &res));
+        try testing.expect(!catalog.resolve("sushi_trellis_fz_down_pair1_w16_sspec1_w16_n130_ta8acacfc_32x0_g0", &fz_down_ins, &.{ .float16, .float16 }, &bad_targs, &res));
         bad_targs[7].value = .{ .int = 32 };
-        try testing.expect(!catalog.resolve("sushi_exl3_fz_down_std1_w15_tc5dba171_smcg_w16_n32_16x0_g0", &fz_down_ins, &.{ .float16, .float16 }, &bad_targs, &res));
-        try testing.expect(!catalog.resolve("sushi_exl3_fz_down_std1_w15_tc5dba171_smcg_w16_n32_80x0_g0", &fz_down_ins, &.{ .float16, .float16 }, &bad_targs, &res));
-        try testing.expect(catalog.resolve("sushi_exl3_fz_down_spec1_w16_ta8acacfc_smcg_w16_n32_16x0_g0", &fz_down_ins, &.{ .float16, .float16 }, &bad_targs, &res));
-        try testing.expect(catalog.resolve("sushi_exl3_fz_down_spec1_w16_ta8acacfc_smcg_w16_n32_80x0_g0", &fz_down_ins, &.{ .float16, .float16 }, &bad_targs, &res));
-        try testing.expect(!catalog.resolve("sushi_exl3_fz_down_spec1_w16_t753ffa03_smcg_w16_n32_32x0_g0", &fz_down_ins, &.{ .float16, .float16 }, &bad_targs, &res));
+        try testing.expect(!catalog.resolve("sushi_trellis_fz_down_std1_w15_tc5dba171_smcg_w16_n32_16x0_g0", &fz_down_ins, &.{ .float16, .float16 }, &bad_targs, &res));
+        try testing.expect(!catalog.resolve("sushi_trellis_fz_down_std1_w15_tc5dba171_smcg_w16_n32_80x0_g0", &fz_down_ins, &.{ .float16, .float16 }, &bad_targs, &res));
+        try testing.expect(catalog.resolve("sushi_trellis_fz_down_spec1_w16_ta8acacfc_smcg_w16_n32_16x0_g0", &fz_down_ins, &.{ .float16, .float16 }, &bad_targs, &res));
+        try testing.expect(catalog.resolve("sushi_trellis_fz_down_spec1_w16_ta8acacfc_smcg_w16_n32_80x0_g0", &fz_down_ins, &.{ .float16, .float16 }, &bad_targs, &res));
+        try testing.expect(!catalog.resolve("sushi_trellis_fz_down_spec1_w16_t753ffa03_smcg_w16_n32_32x0_g0", &fz_down_ins, &.{ .float16, .float16 }, &bad_targs, &res));
         // Codebook/digest mismatches (spec1 + std1 digest, std1 + spec1 digest, spec1 + pair1 digest)
-        try testing.expect(!catalog.resolve("sushi_exl3_fz_down_spec1_w15_tc5dba171_smcg_w16_n32_32x0_g0", &fz_down_ins, &.{ .float16, .float16 }, &bad_targs, &res));
-        try testing.expect(!catalog.resolve("sushi_exl3_fz_down_std1_w15_t37f72431_smcg_w16_n32_32x0_g0", &fz_down_ins, &.{ .float16, .float16 }, &bad_targs, &res));
-        try testing.expect(!catalog.resolve("sushi_exl3_fz_down_pair1_w16_sspec1_w16_n32_tc089b4eb_32x0_g0", &fz_down_ins, &.{ .float16, .float16 }, &bad_targs, &res));
-        try testing.expect(!catalog.resolve("sushi_exl3_fz_down_pair1_w16_sspec1_w15_n32_tc5dba171_32x0_g0", &fz_down_ins, &.{ .float16, .float16 }, &bad_targs, &res));
+        try testing.expect(!catalog.resolve("sushi_trellis_fz_down_spec1_w15_tc5dba171_smcg_w16_n32_32x0_g0", &fz_down_ins, &.{ .float16, .float16 }, &bad_targs, &res));
+        try testing.expect(!catalog.resolve("sushi_trellis_fz_down_std1_w15_t37f72431_smcg_w16_n32_32x0_g0", &fz_down_ins, &.{ .float16, .float16 }, &bad_targs, &res));
+        try testing.expect(!catalog.resolve("sushi_trellis_fz_down_pair1_w16_sspec1_w16_n32_tc089b4eb_32x0_g0", &fz_down_ins, &.{ .float16, .float16 }, &bad_targs, &res));
+        try testing.expect(!catalog.resolve("sushi_trellis_fz_down_pair1_w16_sspec1_w15_n32_tc5dba171_32x0_g0", &fz_down_ins, &.{ .float16, .float16 }, &bad_targs, &res));
 
         // SNAX geometry guards: S_ROWS=17, S_UNR=3, S_GROUPS=2 on fz_down_snax, and PREP_F TG overflow on fz_pair_snax / rg_fold_down_tr
         var bad_snax = [_]catalog.RuntimeTarg{
@@ -2029,15 +2029,15 @@ test "stock metallib: fused EXL3 FC resolution, slot disjointness, PSO headroom,
             .{ .name = "FZ_B_FIRST", .value = .{ .int = 0 } },
         };
         // S_ROWS=17 > ROW_CAP(16)
-        try testing.expect(!catalog.resolve("sushi_exl3_fz_down_pair1_w16_smcg_w16_n32_32x0_g0_snax", &fz_down_snax_ins, &.{ .float16, .float32 }, &bad_snax, &res));
+        try testing.expect(!catalog.resolve("sushi_trellis_fz_down_pair1_w16_smcg_w16_n32_32x0_g0_snax", &fz_down_snax_ins, &.{ .float16, .float32 }, &bad_snax, &res));
         // S_UNR=3 > 2
         bad_snax[7].value = .{ .int = 16 };
         bad_snax[18].value = .{ .int = 3 };
-        try testing.expect(!catalog.resolve("sushi_exl3_fz_down_pair1_w16_smcg_w16_n32_32x0_g0_snax", &fz_down_snax_ins, &.{ .float16, .float32 }, &bad_snax, &res));
+        try testing.expect(!catalog.resolve("sushi_trellis_fz_down_pair1_w16_smcg_w16_n32_32x0_g0_snax", &fz_down_snax_ins, &.{ .float16, .float32 }, &bad_snax, &res));
         // S_GROUPS=2 on fz_down_snax (ignored in ROWS_NAX_PREPPED_SOURCE)
         bad_snax[18].value = .{ .int = 2 };
         bad_snax[8].value = .{ .int = 2 };
-        try testing.expect(!catalog.resolve("sushi_exl3_fz_down_pair1_w16_smcg_w16_n32_32x0_g0_snax", &fz_down_snax_ins, &.{ .float16, .float32 }, &bad_snax, &res));
+        try testing.expect(!catalog.resolve("sushi_trellis_fz_down_pair1_w16_smcg_w16_n32_32x0_g0_snax", &fz_down_snax_ins, &.{ .float16, .float32 }, &bad_snax, &res));
         // S_ROWS=17 > ROW_CAP(16) on fz_pair_snax (now using ROWS_NAX_PREPPED_SOURCE inputs `s_xg, s_xu, s_tg, s_tu`)
         const fz_pair_snax_ins = [_]catalog.RuntimeInput{
             .{ .name = "prep", .dtype = .float16, .scalar = false },
@@ -2081,17 +2081,17 @@ test "stock metallib: fused EXL3 FC resolution, slot disjointness, PSO headroom,
             .{ .name = "FZ_NB", .value = .{ .int = 1 } },
             .{ .name = "FZ_B_FIRST", .value = .{ .int = 0 } },
         };
-        try testing.expect(!catalog.resolve("sushi_exl3_fz_pair_pair1_w16_smcg_w16_n32_32x32_g0_snax", &fz_pair_snax_ins, &.{ .float32, .float32, .float32, .float32 }, &bad_pair_snax, &res));
+        try testing.expect(!catalog.resolve("sushi_trellis_fz_pair_pair1_w16_smcg_w16_n32_32x32_g0_snax", &fz_pair_snax_ins, &.{ .float32, .float32, .float32, .float32 }, &bad_pair_snax, &res));
         // Odd KT (`S_IDIM / S_NSPLIT / 16 = 9`) with `S_UNR = 2` on fz_pair_snax must be rejected.
         bad_pair_snax[6].value = .{ .int = 144 };
         bad_pair_snax[8].value = .{ .int = 6 };
-        try testing.expect(!catalog.resolve("sushi_exl3_fz_pair_pair1_w16_smcg_w16_n32_32x32_g0_snax", &fz_pair_snax_ins, &.{ .float32, .float32, .float32, .float32 }, &bad_pair_snax, &res));
+        try testing.expect(!catalog.resolve("sushi_trellis_fz_pair_pair1_w16_smcg_w16_n32_32x32_g0_snax", &fz_pair_snax_ins, &.{ .float32, .float32, .float32, .float32 }, &bad_pair_snax, &res));
         // Valid fz_pair_snax with asymmetric Part A `gate != up` rates (`24x32_40x56`) resolves and meets >= 640 headroom.
         bad_pair_snax[6].value = .{ .int = 5120 };
         bad_pair_snax[7].value = .{ .int = 2304 };
         bad_pair_snax[12].value = .{ .int = 4 };
         bad_pair_snax[15].value = .{ .int = 80 };
-        try testing.expect(catalog.resolve("sushi_exl3_fz_pair_pair1_w16_sspec1_w15_n80_t37f72431_24x32_40x56_g0_snax_tm", &fz_pair_snax_ins, &.{ .float32, .float32, .float32, .float32 }, &bad_pair_snax, &res));
+        try testing.expect(catalog.resolve("sushi_trellis_fz_pair_pair1_w16_sspec1_w15_n80_t37f72431_24x32_40x56_g0_snax_tm", &fz_pair_snax_ins, &.{ .float32, .float32, .float32, .float32 }, &bad_pair_snax, &res));
         try testing.expect(have.contains(res.fnName()));
         try assertDisjointFcs(&res);
         if (has_nax) try pso_batch.addResolved(testing.allocator, &res, 640);
@@ -2159,7 +2159,7 @@ test "stock metallib: fused EXL3 FC resolution, slot disjointness, PSO headroom,
             .{ .name = "FZ_NB", .value = .{ .int = 12 } },
             .{ .name = "FZ_B_FIRST", .value = .{ .int = 1 } },
         };
-        try testing.expect(catalog.resolve("sushi_exl3_fz_mid_pair1_w16_sspec1_w15_n80_t37f72431_clamp10_tm", &fz_mid_ins, &.{ .float16, .float16 }, &fz_mid_targs, &res));
+        try testing.expect(catalog.resolve("sushi_trellis_fz_mid_pair1_w16_sspec1_w15_n80_t37f72431_clamp10_tm", &fz_mid_ins, &.{ .float16, .float16 }, &fz_mid_targs, &res));
         try testing.expectEqual(@as(usize, 0), res.n_flags);
         try assertDisjointFcs(&res);
         var fz_mid_snax_ins = fz_mid_ins;
@@ -2178,14 +2178,14 @@ test "stock metallib: fused EXL3 FC resolution, slot disjointness, PSO headroom,
             .{ .name = "FZ_NB", .value = .{ .int = 36 } },
             .{ .name = "FZ_B_FIRST", .value = .{ .int = 1 } },
         };
-        try testing.expect(catalog.resolve("sushi_exl3_fz_mid_pair1_w16_sspec1_w15_n80_t37f72431_clamp10_snax_tm", &fz_mid_snax_ins, &.{ .float16, .float16 }, &fz_mid_snax_targs, &res));
+        try testing.expect(catalog.resolve("sushi_trellis_fz_mid_pair1_w16_sspec1_w15_n80_t37f72431_clamp10_snax_tm", &fz_mid_snax_ins, &.{ .float16, .float16 }, &fz_mid_snax_targs, &res));
         try testing.expectEqual(@as(usize, 0), res.n_flags);
         try assertDisjointFcs(&res);
         const rg_mid_targs = [_]catalog.RuntimeTarg{
             .{ .name = "IDIM", .value = .{ .int = 1536 } },
             .{ .name = "NSPLIT", .value = .{ .int = 2 } },
         };
-        try testing.expect(catalog.resolve("sushi_exl3_rg_mid_clamp10", fz_mid_ins[0..6], &.{.float16}, &rg_mid_targs, &res));
+        try testing.expect(catalog.resolve("sushi_trellis_rg_mid_clamp10", fz_mid_ins[0..6], &.{.float16}, &rg_mid_targs, &res));
         try testing.expectEqual(@as(usize, 0), res.n_flags);
         try assertDisjointFcs(&res);
         try pso_batch.addResolved(testing.allocator, &res, 640);
@@ -2196,14 +2196,14 @@ test "stock metallib: fused EXL3 FC resolution, slot disjointness, PSO headroom,
             .{ .name = "suh", .dtype = .float16 },
             .{ .name = "slots", .dtype = .uint32 },
         };
-        try testing.expect(catalog.resolve("sushi_exl3_prepare_h128", &prep_h128_ins, &.{.float16}, &.{.{ .name = "IDIM", .value = .{ .int = 5120 } }}, &res));
+        try testing.expect(catalog.resolve("sushi_trellis_prepare_h128", &prep_h128_ins, &.{.float16}, &.{.{ .name = "IDIM", .value = .{ .int = 5120 } }}, &res));
         try pso_batch.addResolved(testing.allocator, &res, 640);
         const fin_h128_ins = [_]catalog.RuntimeInput{
             .{ .name = "inner", .dtype = .float16 },
             .{ .name = "svh", .dtype = .float16 },
             .{ .name = "slots", .dtype = .uint32 },
         };
-        try testing.expect(catalog.resolve("sushi_exl3_finish_h128", &fin_h128_ins, &.{.bfloat16}, &.{ .{ .name = "OutT", .value = .{ .dtype = .bfloat16 } }, .{ .name = "ODIM", .value = .{ .int = 5120 } } }, &res));
+        try testing.expect(catalog.resolve("sushi_trellis_finish_h128", &fin_h128_ins, &.{.bfloat16}, &.{ .{ .name = "OutT", .value = .{ .dtype = .bfloat16 } }, .{ .name = "ODIM", .value = .{ .int = 5120 } } }, &res));
         try pso_batch.addResolved(testing.allocator, &res, 640);
         const fz_prep_ins = [_]catalog.RuntimeInput{
             .{ .name = "x", .dtype = .bfloat16 },
@@ -2228,7 +2228,7 @@ test "stock metallib: fused EXL3 FC resolution, slot disjointness, PSO headroom,
             .{ .name = "FZ_NB", .value = .{ .int = 120 } },
             .{ .name = "FZ_B_FIRST", .value = .{ .int = 1 } },
         };
-        try testing.expect(catalog.resolve("sushi_exl3_fz_prep_snax", &fz_prep_ins, &.{ .float16, .float16, .float16 }, &fz_prep_targs, &res));
+        try testing.expect(catalog.resolve("sushi_trellis_fz_prep_snax", &fz_prep_ins, &.{ .float16, .float16, .float16 }, &fz_prep_targs, &res));
         try pso_batch.addResolved(testing.allocator, &res, 640);
         const rg_pp_g2_targs = [_]catalog.RuntimeTarg{
             .{ .name = "GROUP", .value = .{ .int = 2 } },
@@ -2240,7 +2240,7 @@ test "stock metallib: fused EXL3 FC resolution, slot disjointness, PSO headroom,
             .{ .name = "FUNNEL", .value = .{ .int = 1 } },
             .{ .name = "NSLOTS", .value = .{ .int = 36 } },
         };
-        try testing.expect(catalog.resolve("sushi_exl3_rg_pair_prepared_pair1_w16_g2_24x32_40x56_tm", fz_pair_snax_ins[0..5], &.{ .float32, .float32 }, &rg_pp_g2_targs, &res));
+        try testing.expect(catalog.resolve("sushi_trellis_rg_pair_prepared_pair1_w16_g2_24x32_40x56_tm", fz_pair_snax_ins[0..5], &.{ .float32, .float32 }, &rg_pp_g2_targs, &res));
         try assertDisjointFcs(&res);
         try pso_batch.addResolved(testing.allocator, &res, 640);
     }
@@ -2249,8 +2249,8 @@ test "stock metallib: fused EXL3 FC resolution, slot disjointness, PSO headroom,
     // 2. Live GPU bit-for-bit decode verification on converted fused Part B (SIMD lane/one/shared_rows + NAX snax)
     //    and single-rate Part A (`gated_fold_down`).
     const kernel_mod = @import("kernel.zig");
-    const exl3_mod = @import("sushi_trellis");
-    const format = exl3_mod.format;
+    const trellis_mod = @import("sushi_trellis");
+    const format = trellis_mod.format;
 
     // Lane-ordered [16, 128] identity prefix: row r places 1.0h at `lane_slot(r)` in k-tile 0.
     var lane_eye128: [16 * 128]u16 = @splat(0);
@@ -2327,7 +2327,7 @@ test "stock metallib: fused EXL3 FC resolution, slot disjointness, PSO headroom,
 
             // (a) Part B `_lane` (FC_I34 = 0)
             {
-                const kn = try std.fmt.bufPrint(&nbuf, "sushi_exl3_fz_down_{s}_s{s}_n{d}{s}_{s}_g0", .{ fc.a_tag, fc.b_tag, n, fc.b_dig, fc.a_cls });
+                const kn = try std.fmt.bufPrint(&nbuf, "sushi_trellis_fz_down_{s}_s{s}_n{d}{s}_{s}_g0", .{ fc.a_tag, fc.b_tag, n, fc.b_dig, fc.a_cls });
                 const def = try kernel_mod.Def.create(kn, fz_in_names, &.{ "y", "s_y" }, "", "", true, false);
                 var cfg: kernel_mod.Config = .{ .grid = .{ 16 * 128, 1, 1 }, .group = .{ 128, 1, 1 } };
                 try cfg.addOutput(&.{ 1, 16 }, .float16);
@@ -2359,7 +2359,7 @@ test "stock metallib: fused EXL3 FC resolution, slot disjointness, PSO headroom,
 
             // (b) Part B `_one` (FC_I34 = 1): 1 row × 2 output tiles (32 cols)
             if (run_all_modes) {
-                const kn = try std.fmt.bufPrint(&nbuf, "sushi_exl3_fz_down_{s}_s{s}_n{d}{s}_{s}_g0_one", .{ fc.a_tag, fc.b_tag, n, fc.b_dig, fc.a_cls });
+                const kn = try std.fmt.bufPrint(&nbuf, "sushi_trellis_fz_down_{s}_s{s}_n{d}{s}_{s}_g0_one", .{ fc.a_tag, fc.b_tag, n, fc.b_dig, fc.a_cls });
                 const def = try kernel_mod.Def.create(kn, fz_in_names, &.{ "y", "s_y" }, "", "", true, false);
                 var cfg: kernel_mod.Config = .{ .grid = .{ 128, 1, 1 }, .group = .{ 128, 1, 1 } };
                 try cfg.addOutput(&.{ 1, 16 }, .float16);
@@ -2392,7 +2392,7 @@ test "stock metallib: fused EXL3 FC resolution, slot disjointness, PSO headroom,
 
             // (c) Part B `_shared_rows` for S_SHARED_ROWS=2, 3, and 4
             if (run_all_modes) for ([_]struct { sr: i32, by: i32 }{ .{ .sr = 2, .by = 3 }, .{ .sr = 3, .by = 2 }, .{ .sr = 4, .by = 2 } }) |sr| {
-                const kn = try std.fmt.bufPrint(&nbuf, "sushi_exl3_fz_down_{s}_s{s}_n{d}{s}_{s}_g0_shared_rows", .{ fc.a_tag, fc.b_tag, n, fc.b_dig, fc.a_cls });
+                const kn = try std.fmt.bufPrint(&nbuf, "sushi_trellis_fz_down_{s}_s{s}_n{d}{s}_{s}_g0_shared_rows", .{ fc.a_tag, fc.b_tag, n, fc.b_dig, fc.a_cls });
                 const def = try kernel_mod.Def.create(kn, fz_in_names, &.{ "y", "s_y" }, "", "", true, false);
                 var cfg: kernel_mod.Config = .{ .grid = .{ sr.by * 128, 1, 1 }, .group = .{ 128, 1, 1 } };
                 try cfg.addOutput(&.{ 1, 16 }, .float16);
@@ -2422,7 +2422,7 @@ test "stock metallib: fused EXL3 FC resolution, slot disjointness, PSO headroom,
                 try expectMatmulU16(want_tiles[0][0 .. 6 * 16], got);
             };
 
-            // (c2) Part B `_smat` (`exl3_fz_simd`, S_UNR=1 and S_UNR=2): 11×128 and 16×128 SMAT decode match host bit-for-bit
+            // (c2) Part B `_smat` (`trellis_fz_simd`, S_UNR=1 and S_UNR=2): 11×128 and 16×128 SMAT decode match host bit-for-bit
             {
                 const slice_64 = tr_buf[0 .. 64 * n];
                 for (slice_64[8 * n ..]) |*w| w.* = 0;
@@ -2431,7 +2431,7 @@ test "stock metallib: fused EXL3 FC resolution, slot disjointness, PSO headroom,
                 const unrs: []const i32 = if (run_all_modes) &.{ 1, 2 } else &.{2};
                 const s_rows_list: []const i32 = if (run_all_modes) &.{ 11, 16 } else &.{11};
                 for (unrs) |unr| for (s_rows_list) |s_rows| {
-                    const kn = try std.fmt.bufPrint(&nbuf, "sushi_exl3_fz_down_{s}_s{s}_n{d}{s}_{s}_g0_smat", .{ fc.a_tag, fc.b_tag, n, fc.b_dig, fc.a_cls });
+                    const kn = try std.fmt.bufPrint(&nbuf, "sushi_trellis_fz_down_{s}_s{s}_n{d}{s}_{s}_g0_smat", .{ fc.a_tag, fc.b_tag, n, fc.b_dig, fc.a_cls });
                     const def = try kernel_mod.Def.create(kn, fz_snax_in_names[0..6], &.{ "y", "s_y" }, "", "", true, false);
                     var cfg: kernel_mod.Config = .{ .grid = .{ 128, 1, 1 }, .group = .{ 128, 1, 1 } };
                     try cfg.addOutput(&.{ 1, 16 }, .float16);
@@ -2474,7 +2474,7 @@ test "stock metallib: fused EXL3 FC resolution, slot disjointness, PSO headroom,
                 };
             }
 
-            // (d) Part B `_snax` (`exl3_fz_nax`, both S_UNR=1 and S_UNR=2): 16×128 NAX decode matches host bit-for-bit
+            // (d) Part B `_snax` (`trellis_fz_nax`, both S_UNR=1 and S_UNR=2): 16×128 NAX decode matches host bit-for-bit
             if (has_nax) {
                 const slice_64 = tr_buf[0 .. 64 * n];
                 for (slice_64[8 * n ..]) |*w| w.* = 0;
@@ -2482,7 +2482,7 @@ test "stock metallib: fused EXL3 FC resolution, slot disjointness, PSO headroom,
                 defer core.release(tr_nax);
                 const unrs: []const i32 = if (run_all_modes) &.{ 1, 2 } else &.{2};
                 for (unrs) |unr| {
-                    const kn = try std.fmt.bufPrint(&nbuf, "sushi_exl3_fz_down_{s}_s{s}_n{d}{s}_{s}_g0_snax", .{ fc.a_tag, fc.b_tag, n, fc.b_dig, fc.a_cls });
+                    const kn = try std.fmt.bufPrint(&nbuf, "sushi_trellis_fz_down_{s}_s{s}_n{d}{s}_{s}_g0_snax", .{ fc.a_tag, fc.b_tag, n, fc.b_dig, fc.a_cls });
                     const def = try kernel_mod.Def.create(kn, fz_snax_in_names, &.{ "y", "s_y" }, "", "", true, false);
                     var cfg: kernel_mod.Config = .{ .grid = .{ 128, 1, 1 }, .group = .{ 128, 1, 1 } };
                     try cfg.addOutput(&.{ 1, 16 }, .float16);
@@ -2533,7 +2533,7 @@ test "stock metallib: fused EXL3 FC resolution, slot disjointness, PSO headroom,
         }
     }
 
-    // (e) Part A single-rate `FC_NHW` (`sushi_gated_fold_down`) matches standalone `sushi_exl3_k4_down_fused` bit-for-bit
+    // (e) Part A single-rate `FC_NHW` (`sushi_gated_fold_down`) matches standalone `sushi_trellis_k4_down_fused` bit-for-bit
     //     across both scalar (`spec1`) and `pair1` (direct `fc_pair1_*` constants).
     {
         var ig_buf: [128]f32 = undefined;
@@ -2559,7 +2559,7 @@ test "stock metallib: fused EXL3 FC resolution, slot disjointness, PSO headroom,
             .{ .df_suf = "_spec1_w15_t37f72431", .gf_tag = "spec1_w15_t37f72431", .rates = &.{ 16, 64, 128 } },
             .{ .df_suf = "_pair1", .gf_tag = "pair1_w16", .rates = &.{ 24, 56, 64 } },
         }) |gc| {
-            const df_def = try kernel_mod.Def.create(try std.fmt.bufPrint(&nbuf, "sushi_exl3_k4_down_fused{s}", .{gc.df_suf}), df_in_names, &.{"y"}, "", "", true, false);
+            const df_def = try kernel_mod.Def.create(try std.fmt.bufPrint(&nbuf, "sushi_trellis_k4_down_fused{s}", .{gc.df_suf}), df_in_names, &.{"y"}, "", "", true, false);
             var nbuf2: [128]u8 = undefined;
             const gf_def = try kernel_mod.Def.create(try std.fmt.bufPrint(&nbuf2, "sushi_gated_fold_down_{s}", .{gc.gf_tag}), gf_in_names, &.{ "y", "s_y" }, "", "", true, false);
             for (gc.rates) |n| {
@@ -2615,7 +2615,7 @@ test "stock metallib: fused EXL3 FC resolution, slot disjointness, PSO headroom,
 
     // (f) Simultaneous Part A + Part B (`FZ_NA > 0 && FZ_NB > 0`) live GPU bit-exact decode on BOTH
     //     cross-pairings (`ap1_bsc` and `asc_bp1`) for `fz_down` (SIMD), `fz_down_snax` (NAX), and `fz_pair` (SIMD),
-    //     proving zero Part A / Part B FC or `EXL3_LANE_FIRST` / `FC_B15` cross-contamination in the same dispatch.
+    //     proving zero Part A / Part B FC or `TRELLIS_LANE_FIRST` / `FC_B15` cross-contamination in the same dispatch.
     {
         var prep_lane32: [32 * 128]u16 = @splat(0);
         for (0..16) |r| {
@@ -2636,9 +2636,9 @@ test "stock metallib: fused EXL3 FC resolution, slot disjointness, PSO headroom,
             b_n: u32,
         };
         const cross_cases = [_]CrossCase{
-            // Part A = PAIR1 (`EXL3_LANE_FIRST=1`), Part B = scalar (`FC_B15=false`)
+            // Part A = PAIR1 (`TRELLIS_LANE_FIRST=1`), Part B = scalar (`FC_B15=false`)
             .{ .a_tag = "pair1_w16", .a_dec = .{ .codebook = .pair1, .window = .w16 }, .a_n_g = 40, .a_n_u = 56, .b_tag = "spec1_w15", .b_dig = "_t37f72431", .b_dec = format.Decode.tabled(.spec1, .w15), .b_n = 34 },
-            // Part A = scalar (`EXL3_LANE_FIRST=0`), Part B = PAIR1 (`FC_B15=true`)
+            // Part A = scalar (`TRELLIS_LANE_FIRST=0`), Part B = PAIR1 (`FC_B15=true`)
             .{ .a_tag = "spec1_w15_t37f72431", .a_dec = format.Decode.tabled(.spec1, .w15), .a_n_g = 34, .a_n_u = 80, .b_tag = "pair1_w16", .b_dig = "", .b_dec = .{ .codebook = .pair1, .window = .w16 }, .b_n = 42 },
         };
         const fz_pair_in_names = &[_][]const u8{ "prep", "tg", "tu", "slots", "meta", "s_xg", "s_xu", "s_tg", "s_tu", "s_slots" };
@@ -2683,7 +2683,7 @@ test "stock metallib: fused EXL3 FC resolution, slot disjointness, PSO headroom,
             for ([_]i32{ 0, 1 }) |b_first| {
                 // (f.1) Simultaneous `fz_down` (SIMD): Part A [16,16] f16 + Part B [16,16] f16
                 {
-                    const kn = try std.fmt.bufPrint(&nbuf, "sushi_exl3_fz_down_{s}_s{s}_n{d}{s}_{d}x0_g0", .{ cc.a_tag, cc.b_tag, cc.b_n, cc.b_dig, cc.a_n_g });
+                    const kn = try std.fmt.bufPrint(&nbuf, "sushi_trellis_fz_down_{s}_s{s}_n{d}{s}_{d}x0_g0", .{ cc.a_tag, cc.b_tag, cc.b_n, cc.b_dig, cc.a_n_g });
                     const def = try kernel_mod.Def.create(kn, fz_in_names, &.{ "y", "s_y" }, "", "", true, false);
                     var cfg: kernel_mod.Config = .{ .grid = .{ (16 + 16) * 128, 1, 1 }, .group = .{ 128, 1, 1 } };
                     try cfg.addOutput(&.{ 16, 16 }, .float16);
@@ -2715,7 +2715,7 @@ test "stock metallib: fused EXL3 FC resolution, slot disjointness, PSO headroom,
 
                 // (f.2) Simultaneous `fz_pair` (SIMD): Part A gate+up (split along z, different rates via FC_I46/FC_I47) + Part B gate+up
                 {
-                    const kn = try std.fmt.bufPrint(&nbuf, "sushi_exl3_fz_pair_{s}_s{s}_n{d}{s}_{d}x{d}_g0", .{ cc.a_tag, cc.b_tag, cc.b_n, cc.b_dig, cc.a_n_g, cc.a_n_u });
+                    const kn = try std.fmt.bufPrint(&nbuf, "sushi_trellis_fz_pair_{s}_s{s}_n{d}{s}_{d}x{d}_g0", .{ cc.a_tag, cc.b_tag, cc.b_n, cc.b_dig, cc.a_n_g, cc.a_n_u });
                     const def = try kernel_mod.Def.create(kn, fz_pair_in_names, &.{ "yg", "yu", "s_yg", "s_yu" }, "", "", true, false);
                     var cfg: kernel_mod.Config = .{ .grid = .{ (32 + 32) * 128, 1, 1 }, .group = .{ 128, 1, 1 } };
                     try cfg.addOutput(&.{ 16, 16 }, .float32);
@@ -2762,7 +2762,7 @@ test "stock metallib: fused EXL3 FC resolution, slot disjointness, PSO headroom,
                     for (bg_nax_slice[8 * cc.b_n ..]) |*w| w.* = 0;
                     const tr_bg_nax = try core.fromHost(std.mem.sliceAsBytes(bg_nax_slice), .uint16, &.{ 8, 8, @as(c_int, @intCast(cc.b_n)) });
                     defer core.release(tr_bg_nax);
-                    const kn = try std.fmt.bufPrint(&nbuf, "sushi_exl3_fz_down_{s}_s{s}_n{d}{s}_{d}x0_g0_snax", .{ cc.a_tag, cc.b_tag, cc.b_n, cc.b_dig, cc.a_n_g });
+                    const kn = try std.fmt.bufPrint(&nbuf, "sushi_trellis_fz_down_{s}_s{s}_n{d}{s}_{d}x0_g0_snax", .{ cc.a_tag, cc.b_tag, cc.b_n, cc.b_dig, cc.a_n_g });
                     const def = try kernel_mod.Def.create(kn, fz_snax_in_names, &.{ "y", "s_y" }, "", "", true, false);
                     var cfg: kernel_mod.Config = .{ .grid = .{ (16 + 1) * 128, 1, 1 }, .group = .{ 128, 1, 1 } };
                     try cfg.addOutput(&.{ 16, 16 }, .float16);
@@ -2823,7 +2823,7 @@ test "stock metallib: fused EXL3 FC resolution, slot disjointness, PSO headroom,
                     const tr_bu_nax = try core.fromHost(std.mem.sliceAsBytes(bu_nax_slice), .uint16, &.{ 8, 8, @as(c_int, @intCast(cc.b_n)) });
                     defer core.release(tr_bu_nax);
                     const fz_pair_snax_names = &[_][]const u8{ "prep", "tg", "tu", "slots", "meta", "s_xg", "s_xu", "s_tg", "s_tu" };
-                    const kn = try std.fmt.bufPrint(&nbuf, "sushi_exl3_fz_pair_{s}_s{s}_n{d}{s}_{d}x{d}_g0_snax", .{ cc.a_tag, cc.b_tag, cc.b_n, cc.b_dig, cc.a_n_g, cc.a_n_u });
+                    const kn = try std.fmt.bufPrint(&nbuf, "sushi_trellis_fz_pair_{s}_s{s}_n{d}{s}_{d}x{d}_g0_snax", .{ cc.a_tag, cc.b_tag, cc.b_n, cc.b_dig, cc.a_n_g, cc.a_n_u });
                     const def = try kernel_mod.Def.create(kn, fz_pair_snax_names, &.{ "yg", "yu", "s_yg", "s_yu" }, "", "", true, false);
                     var cfg: kernel_mod.Config = .{ .grid = .{ (32 + 2) * 128, 1, 1 }, .group = .{ 128, 1, 1 } };
                     try cfg.addOutput(&.{ 16, 16 }, .float32);
@@ -2894,8 +2894,8 @@ test "stock metallib: fused EXL3 FC resolution, slot disjointness, PSO headroom,
         }.f;
 
         // (g.1) 128-thread prepare_h128 & finish_h128 across rows = 1, 31, 33 and 3 experts with eid transitions.
-        const prep_def = try kernel_mod.Def.create("sushi_exl3_prepare_h128", &.{ "x", "suh", "slots" }, &.{"y"}, exl3_mod.kernels_source_f16.PREPARE_SOURCE, "", true, false);
-        const fin_def = try kernel_mod.Def.create("sushi_exl3_finish_h128", &.{ "inner", "svh", "slots" }, &.{"y"}, exl3_mod.kernels_source_f16.FINISH_SOURCE, "", true, false);
+        const prep_def = try kernel_mod.Def.create("sushi_trellis_prepare_h128", &.{ "x", "suh", "slots" }, &.{"y"}, trellis_mod.kernels_source_f16.PREPARE_SOURCE, "", true, false);
+        const fin_def = try kernel_mod.Def.create("sushi_trellis_finish_h128", &.{ "inner", "svh", "slots" }, &.{"y"}, trellis_mod.kernels_source_f16.FINISH_SOURCE, "", true, false);
         var suh3: [3 * 128]u16 = undefined;
         var svh3: [3 * 128]u16 = undefined;
         for (&suh3, &svh3) |*a, *b| {
@@ -2964,8 +2964,8 @@ test "stock metallib: fused EXL3 FC resolution, slot disjointness, PSO headroom,
             for (&tu_pack) |*w| w.* = rnd.int(u16);
             var tg_tm: [16 * 2 * n_g]u16 = undefined;
             var tu_tm: [16 * 2 * n_u]u16 = undefined;
-            exl3_mod.group_layout.tileMajor(u16, &tg_tm, &tg_pack, 16, 2, n_g);
-            exl3_mod.group_layout.tileMajor(u16, &tu_tm, &tu_pack, 16, 2, n_u);
+            trellis_mod.group_layout.tileMajor(u16, &tg_tm, &tg_pack, 16, 2, n_g);
+            trellis_mod.group_layout.tileMajor(u16, &tu_tm, &tu_pack, 16, 2, n_u);
             var want_g0: [2][format.TILE_VALUES]u16 = undefined;
             var want_g8: [2][format.TILE_VALUES]u16 = undefined;
             var want_u0: [2][format.TILE_VALUES]u16 = undefined;
@@ -2996,7 +2996,7 @@ test "stock metallib: fused EXL3 FC resolution, slot disjointness, PSO headroom,
             const m_t = try core.fromHost(std.mem.sliceAsBytes(&[_]u32{ n_g, n_u, n_g, 0, 0, 0, 0, 0 }), .uint32, &.{8});
             defer core.release(m_t);
 
-            const rg_def = try kernel_mod.Def.create("sushi_exl3_rg_pair_prepared_pair1_w16_g2_40x56_tm", &.{ "prep", "tg", "tu", "slots", "meta" }, &.{ "yg", "yu" }, "", "", true, false);
+            const rg_def = try kernel_mod.Def.create("sushi_trellis_rg_pair_prepared_pair1_w16_g2_40x56_tm", &.{ "prep", "tg", "tu", "slots", "meta" }, &.{ "yg", "yu" }, "", "", true, false);
             var rg_cfg: kernel_mod.Config = .{ .grid = .{ 128, 2, 4 }, .group = .{ 128, 1, 1 } };
             try rg_cfg.addOutput(&.{ 4, 32 }, .float32);
             try rg_cfg.addOutput(&.{ 4, 32 }, .float32);
@@ -3042,7 +3042,7 @@ test "stock metallib: fused EXL3 FC resolution, slot disjointness, PSO headroom,
             const sl1_t = try core.fromHost(std.mem.sliceAsBytes(&[_]u32{0}), .uint32, &.{1});
             defer core.release(sl1_t);
             const mid_def = try kernel_mod.Def.create(
-                "sushi_exl3_fz_mid_pair1_w16_sspec1_w15_n80_t37f72431_clamp10_snax_tm",
+                "sushi_trellis_fz_mid_pair1_w16_sspec1_w15_n80_t37f72431_clamp10_snax_tm",
                 &.{ "ig", "iu", "svhg", "svhu", "suhd", "slots", "s_ig", "s_iu", "s_svhg", "s_svhu", "s_suhd", "s_slots" },
                 &.{ "prepared", "s_prepared" },
                 "",
@@ -3091,7 +3091,7 @@ test "stock metallib: fused EXL3 FC resolution, slot disjointness, PSO headroom,
             const suhu1_t = try core.fromHost(std.mem.sliceAsBytes(suh3[128..256]), .float16, &.{ 1, 128 });
             defer core.release(suhu1_t);
             const pdef = try kernel_mod.Def.create(
-                "sushi_exl3_fz_prep_snax",
+                "sushi_trellis_fz_prep_snax",
                 &.{ "x", "suhg", "suhu", "slots", "s_x", "s_suhg", "s_suhu", "s_slots" },
                 &.{ "prep", "s_yg", "s_yu" },
                 "",
@@ -3195,7 +3195,7 @@ test "stock metallib: EXL3 OTPT function-constant folding, bounds, and PSO headr
         .{ .name = "IDIM", .value = .{ .int = 512 } }, .{ .name = "ODIM", .value = .{ .int = 512 } },
         .{ .name = "NSPLIT", .value = .{ .int = 1 } }, .{ .name = "FUNNEL", .value = .{ .int = 1 } },
     };
-    try checkPair(&pso_batch, "sushi_exl3_k4_down_fused_pair1_w15", &down_ins, &.{.float16}, &down_targs, 1, &.{ 1, 2 }, &.{ 0, 3 }, 640);
+    try checkPair(&pso_batch, "sushi_trellis_k4_down_fused_pair1_w15", &down_ins, &.{.float16}, &down_targs, 1, &.{ 1, 2 }, &.{ 0, 3 }, 640);
 
     // 2. Clamped middle down (OTPT in {1, 4, 8})
     const cmd_ins = [_]catalog.RuntimeInput{
@@ -3209,7 +3209,7 @@ test "stock metallib: EXL3 OTPT function-constant folding, bounds, and PSO headr
         .{ .name = "IDIM", .value = .{ .int = 512 } },      .{ .name = "ODIM", .value = .{ .int = 512 } },
         .{ .name = "CLAMP_LIMIT", .value = .{ .int = 7 } },
     };
-    try checkPair(&pso_batch, "sushi_exl3_clamped_middle_down_pair1_w15", &cmd_ins, &.{.float16}, &cmd_targs, 1, &.{ 1, 4, 8 }, &.{ 0, 2, 3, 16 }, 640);
+    try checkPair(&pso_batch, "sushi_trellis_clamped_middle_down_pair1_w15", &cmd_ins, &.{.float16}, &cmd_targs, 1, &.{ 1, 4, 8 }, &.{ 0, 2, 3, 16 }, 640);
 
     // 3. Mixed-rate rg_pair_prepared g2 (OTPT in {1, 2}) and g4 (OTPT in {1}); wider g8/g16 buckets stay trimmed from sushi.metallib.
     const rg_pp_ins = [_]catalog.RuntimeInput{
@@ -3223,14 +3223,14 @@ test "stock metallib: EXL3 OTPT function-constant folding, bounds, and PSO headr
         .{ .name = "IDIM", .value = .{ .int = 2048 } }, .{ .name = "ODIM", .value = .{ .int = 1024 } },
         .{ .name = "FUNNEL", .value = .{ .int = 1 } },  .{ .name = "NSLOTS", .value = .{ .int = 36 } },
     };
-    try checkPair(&pso_batch, "sushi_exl3_rg_pair_prepared_pair1_w15_g2_32x32_48x48_tm", &rg_pp_ins, &.{ .float32, .float32 }, &rg_g2_targs, 1, &.{ 1, 2 }, &.{ 0, 3 }, 640);
+    try checkPair(&pso_batch, "sushi_trellis_rg_pair_prepared_pair1_w15_g2_32x32_48x48_tm", &rg_pp_ins, &.{ .float32, .float32 }, &rg_g2_targs, 1, &.{ 1, 2 }, &.{ 0, 3 }, 640);
     var rg_g4_targs = rg_g2_targs;
     rg_g4_targs[0].value = .{ .int = 4 };
-    try checkPair(&pso_batch, "sushi_exl3_rg_pair_prepared_pair1_w15_g4_32x32_48x48_tm", &rg_pp_ins, &.{ .float32, .float32 }, &rg_g4_targs, 1, &.{1}, &.{ 0, 2, 3 }, 640);
+    try checkPair(&pso_batch, "sushi_trellis_rg_pair_prepared_pair1_w15_g4_32x32_48x48_tm", &rg_pp_ins, &.{ .float32, .float32 }, &rg_g4_targs, 1, &.{1}, &.{ 0, 2, 3 }, 640);
 
     for ([_]struct { g: i32, name: []const u8 }{
-        .{ .g = 8, .name = "sushi_exl3_rg_pair_prepared_pair1_w15_g8_32x32_48x48_tm" },
-        .{ .g = 16, .name = "sushi_exl3_rg_pair_prepared_pair1_w15_g16_32x32_48x48_tm" },
+        .{ .g = 8, .name = "sushi_trellis_rg_pair_prepared_pair1_w15_g8_32x32_48x48_tm" },
+        .{ .g = 16, .name = "sushi_trellis_rg_pair_prepared_pair1_w15_g16_32x32_48x48_tm" },
     }) |trimmed| {
         var rg_wide = rg_g2_targs;
         rg_wide[0].value = .{ .int = trimmed.g };
@@ -3256,7 +3256,7 @@ test "stock metallib: EXL3 OTPT function-constant folding, bounds, and PSO headr
         .{ .name = "FZ_NA", .value = .{ .int = 960 } },    .{ .name = "FZ_NB", .value = .{ .int = 320 } },
         .{ .name = "FZ_B_FIRST", .value = .{ .int = 0 } },
     };
-    try checkPair(&pso_batch, "sushi_exl3_fz_down_pair1_w15_spair1_w15_n48_32x0_48x0_g0_tm", &fz_down_ins, &.{ .float16, .float16 }, &fz_down_targs, 0, &.{ 1, 2 }, &.{ 0, 3 }, 640);
+    try checkPair(&pso_batch, "sushi_trellis_fz_down_pair1_w15_spair1_w15_n48_32x0_48x0_g0_tm", &fz_down_ins, &.{ .float16, .float16 }, &fz_down_targs, 0, &.{ 1, 2 }, &.{ 0, 3 }, 640);
 
     if (has_nax) {
         const fz_snax_ins = [_]catalog.RuntimeInput{
@@ -3282,7 +3282,7 @@ test "stock metallib: EXL3 OTPT function-constant folding, bounds, and PSO headr
             .{ .name = "FZ_BY", .value = .{ .int = 2 } },     .{ .name = "FZ_NA", .value = .{ .int = 960 } },
             .{ .name = "FZ_NB", .value = .{ .int = 320 } },   .{ .name = "FZ_B_FIRST", .value = .{ .int = 0 } },
         };
-        try checkPair(&pso_batch, "sushi_exl3_fz_down_pair1_w15_spair1_w15_n48_32x0_48x0_g2_snax_tm", &fz_snax_ins, &.{ .float16, .float32 }, &fz_snax_targs, 1, &.{ 1, 2 }, &.{ 0, 3 }, 640);
+        try checkPair(&pso_batch, "sushi_trellis_fz_down_pair1_w15_spair1_w15_n48_32x0_48x0_g2_snax_tm", &fz_snax_ins, &.{ .float16, .float32 }, &fz_snax_targs, 1, &.{ 1, 2 }, &.{ 0, 3 }, 640);
     }
     try pso_batch.verify(dev, l);
 }
@@ -3883,7 +3883,7 @@ test "stock metallib: EXL3 tg_caps, rg_mid FC defaults, idxSlot int32, and share
     const dev = try metal.device();
     const l = try stock.lib(dev);
     const catalog = @import("../metallib_catalog.zig");
-    const exl3_mod = @import("metallib_exl3_common.zig");
+    const trellis_mod = @import("metallib_trellis_common.zig");
     const has_nax = device.current().has(.matrix_g17);
     var res: catalog.Resolved = undefined;
 
@@ -3920,7 +3920,7 @@ test "stock metallib: EXL3 tg_caps, rg_mid FC defaults, idxSlot int32, and share
     defer probes.deinit(testing.allocator);
     try probes.ensureTotalCapacity(testing.allocator, 180);
 
-    // 1. tg_caps.topk (32 vs 33) on sushi_exl3_down_reduce.
+    // 1. tg_caps.topk (32 vs 33) on sushi_trellis_down_reduce.
     const red_ins = [_]catalog.RuntimeInput{
         .{ .name = "inner", .dtype = .float16 },
         .{ .name = "svh", .dtype = .float16 },
@@ -3930,17 +3930,17 @@ test "stock metallib: EXL3 tg_caps, rg_mid FC defaults, idxSlot int32, and share
     const red_ok = [_]catalog.RuntimeTarg{
         .{ .name = "T", .value = .{ .dtype = .bfloat16 } },
         .{ .name = "ODIM", .value = .{ .int = 512 } },
-        .{ .name = "TOPK", .value = .{ .int = exl3_mod.tg_caps.topk } },
+        .{ .name = "TOPK", .value = .{ .int = trellis_mod.tg_caps.topk } },
     };
-    try testing.expect(catalog.resolve("sushi_exl3_down_reduce", &red_ins, &.{.bfloat16}, &red_ok, &res));
+    try testing.expect(catalog.resolve("sushi_trellis_down_reduce", &red_ins, &.{.bfloat16}, &red_ok, &res));
     try SpecProbe.queue(&probes, &res, 128);
     var red_bad = red_ok;
-    red_bad[2] = .{ .name = "TOPK", .value = .{ .int = exl3_mod.tg_caps.topk + 1 } };
-    try testing.expect(!catalog.resolve("sushi_exl3_down_reduce", &red_ins, &.{.bfloat16}, &red_bad, &res));
+    red_bad[2] = .{ .name = "TOPK", .value = .{ .int = trellis_mod.tg_caps.topk + 1 } };
+    try testing.expect(!catalog.resolve("sushi_trellis_down_reduce", &red_ins, &.{.bfloat16}, &red_bad, &res));
     red_bad[2] = .{ .name = "TOPK", .value = .{ .int = 0 } };
-    try testing.expect(!catalog.resolve("sushi_exl3_down_reduce", &red_ins, &.{.bfloat16}, &red_bad, &res));
+    try testing.expect(!catalog.resolve("sushi_trellis_down_reduce", &red_ins, &.{.bfloat16}, &red_bad, &res));
 
-    // 2. tg_caps.topk_fused (31 vs 32) on sushi_exl3_down_reduce_fused_shared.
+    // 2. tg_caps.topk_fused (31 vs 32) on sushi_trellis_down_reduce_fused_shared.
     const redf_ins = [_]catalog.RuntimeInput{
         .{ .name = "inner", .dtype = .float16 },
         .{ .name = "svh", .dtype = .float16 },
@@ -3955,16 +3955,16 @@ test "stock metallib: EXL3 tg_caps, rg_mid FC defaults, idxSlot int32, and share
         .{ .name = "ST", .value = .{ .dtype = .bfloat16 } },
         .{ .name = "OutT", .value = .{ .dtype = .bfloat16 } },
         .{ .name = "ODIM", .value = .{ .int = 512 } },
-        .{ .name = "TOPK", .value = .{ .int = exl3_mod.tg_caps.topk_fused } },
+        .{ .name = "TOPK", .value = .{ .int = trellis_mod.tg_caps.topk_fused } },
         .{ .name = "S_DOWN_NSPLIT", .value = .{ .int = 1 } },
     };
-    try testing.expect(catalog.resolve("sushi_exl3_down_reduce_fused_shared", &redf_ins, &.{.bfloat16}, &redf_ok, &res));
+    try testing.expect(catalog.resolve("sushi_trellis_down_reduce_fused_shared", &redf_ins, &.{.bfloat16}, &redf_ok, &res));
     try SpecProbe.queue(&probes, &res, 128);
     var redf_bad = redf_ok;
-    redf_bad[4] = .{ .name = "TOPK", .value = .{ .int = exl3_mod.tg_caps.topk_fused + 1 } };
-    try testing.expect(!catalog.resolve("sushi_exl3_down_reduce_fused_shared", &redf_ins, &.{.bfloat16}, &redf_bad, &res));
+    redf_bad[4] = .{ .name = "TOPK", .value = .{ .int = trellis_mod.tg_caps.topk_fused + 1 } };
+    try testing.expect(!catalog.resolve("sushi_trellis_down_reduce_fused_shared", &redf_ins, &.{.bfloat16}, &redf_bad, &res));
 
-    // 3. tg_caps.experts (512 vs 513) on sushi_exl3_gpu_windows.
+    // 3. tg_caps.experts (512 vs 513) on sushi_trellis_gpu_windows.
     const win_ins = [_]catalog.RuntimeInput{
         .{ .name = "eids", .dtype = .uint32 },
         .{ .name = "order", .dtype = .int32 },
@@ -3972,15 +3972,15 @@ test "stock metallib: EXL3 tg_caps, rg_mid FC defaults, idxSlot int32, and share
     };
     const win_ok = [_]catalog.RuntimeTarg{
         .{ .name = "WIN", .value = .{ .int = 32 } },
-        .{ .name = "EXPERTS", .value = .{ .int = exl3_mod.tg_caps.experts } },
+        .{ .name = "EXPERTS", .value = .{ .int = trellis_mod.tg_caps.experts } },
     };
-    try testing.expect(catalog.resolve("sushi_exl3_gpu_windows", &win_ins, &.{ .uint32, .uint32, .uint32 }, &win_ok, &res));
+    try testing.expect(catalog.resolve("sushi_trellis_gpu_windows", &win_ins, &.{ .uint32, .uint32, .uint32 }, &win_ok, &res));
     try SpecProbe.queue(&probes, &res, 128);
     var win_bad = win_ok;
-    win_bad[1] = .{ .name = "EXPERTS", .value = .{ .int = exl3_mod.tg_caps.experts + 1 } };
-    try testing.expect(!catalog.resolve("sushi_exl3_gpu_windows", &win_ins, &.{ .uint32, .uint32, .uint32 }, &win_bad, &res));
+    win_bad[1] = .{ .name = "EXPERTS", .value = .{ .int = trellis_mod.tg_caps.experts + 1 } };
+    try testing.expect(!catalog.resolve("sushi_trellis_gpu_windows", &win_ins, &.{ .uint32, .uint32, .uint32 }, &win_bad, &res));
 
-    // 4. tg_caps.pair_prepared (2 * (IDIM / NSPLIT) <= 7680 & KSPAN % 128 == 0) on sushi_exl3_pair_gemv.
+    // 4. tg_caps.pair_prepared (2 * (IDIM / NSPLIT) <= 7680 & KSPAN % 128 == 0) on sushi_trellis_pair_gemv.
     const pg_ins = [_]catalog.RuntimeInput{
         .{ .name = "x", .dtype = .bfloat16 },
         .{ .name = "suhg", .dtype = .float16 },
@@ -3998,19 +3998,19 @@ test "stock metallib: EXL3 tg_caps, rg_mid FC defaults, idxSlot int32, and share
         .{ .name = "TOPK", .value = .{ .int = 8 } },
         .{ .name = "FUNNEL", .value = .{ .int = 1 } },
     };
-    try testing.expect(catalog.resolve("sushi_exl3_pair_gemv", &pg_ins, &.{ .float32, .float32 }, &pg_ok, &res));
+    try testing.expect(catalog.resolve("sushi_trellis_pair_gemv", &pg_ins, &.{ .float32, .float32 }, &pg_ok, &res));
     try SpecProbe.queue(&probes, &res, 128);
     var pg_t = pg_ok;
     pg_t[2] = .{ .name = "IDIM", .value = .{ .int = 8192 } };
     pg_t[4] = .{ .name = "NSPLIT", .value = .{ .int = 2 } }; // 2 * 4096 = 8192 > 7680
-    try testing.expect(!catalog.resolve("sushi_exl3_pair_gemv", &pg_ins, &.{ .float32, .float32 }, &pg_t, &res));
+    try testing.expect(!catalog.resolve("sushi_trellis_pair_gemv", &pg_ins, &.{ .float32, .float32 }, &pg_t, &res));
     pg_t[4] = .{ .name = "NSPLIT", .value = .{ .int = 4 } }; // 2 * 2048 = 4096 <= 7680
-    try testing.expect(catalog.resolve("sushi_exl3_pair_gemv", &pg_ins, &.{ .float32, .float32 }, &pg_t, &res));
+    try testing.expect(catalog.resolve("sushi_trellis_pair_gemv", &pg_ins, &.{ .float32, .float32 }, &pg_t, &res));
     pg_t[2] = .{ .name = "IDIM", .value = .{ .int = 384 } };
     pg_t[4] = .{ .name = "NSPLIT", .value = .{ .int = 2 } }; // KSPAN = 192 % 128 != 0
-    try testing.expect(!catalog.resolve("sushi_exl3_pair_gemv", &pg_ins, &.{ .float32, .float32 }, &pg_t, &res));
+    try testing.expect(!catalog.resolve("sushi_trellis_pair_gemv", &pg_ins, &.{ .float32, .float32 }, &pg_t, &res));
 
-    // 5. tg_caps.down_prepared (4096 vs 4224) on sushi_exl3_down_prepared.
+    // 5. tg_caps.down_prepared (4096 vs 4224) on sushi_trellis_down_prepared.
     const dp_ins = [_]catalog.RuntimeInput{
         .{ .name = "middle", .dtype = .float16 },
         .{ .name = "trellis", .dtype = .uint16 },
@@ -4019,17 +4019,17 @@ test "stock metallib: EXL3 tg_caps, rg_mid FC defaults, idxSlot int32, and share
     const dp_ok = [_]catalog.RuntimeTarg{
         .{ .name = "NHW", .value = .{ .int = 64 } },
         .{ .name = "OTPT", .value = .{ .int = 2 } },
-        .{ .name = "IDIM", .value = .{ .int = exl3_mod.tg_caps.down_prepared } },
+        .{ .name = "IDIM", .value = .{ .int = trellis_mod.tg_caps.down_prepared } },
         .{ .name = "ODIM", .value = .{ .int = 256 } },
         .{ .name = "FUNNEL", .value = .{ .int = 1 } },
     };
-    try testing.expect(catalog.resolve("sushi_exl3_down_prepared", &dp_ins, &.{.float16}, &dp_ok, &res));
+    try testing.expect(catalog.resolve("sushi_trellis_down_prepared", &dp_ins, &.{.float16}, &dp_ok, &res));
     try SpecProbe.queue(&probes, &res, 128);
     var dp_bad = dp_ok;
-    dp_bad[2] = .{ .name = "IDIM", .value = .{ .int = exl3_mod.tg_caps.down_prepared + 128 } };
-    try testing.expect(!catalog.resolve("sushi_exl3_down_prepared", &dp_ins, &.{.float16}, &dp_bad, &res));
+    dp_bad[2] = .{ .name = "IDIM", .value = .{ .int = trellis_mod.tg_caps.down_prepared + 128 } };
+    try testing.expect(!catalog.resolve("sushi_trellis_down_prepared", &dp_ins, &.{.float16}, &dp_bad, &res));
 
-    // 6. tg_caps.clamped_mid_prepared (8192 vs 8320) + int32 slots on sushi_exl3_clamped_middle_down.
+    // 6. tg_caps.clamped_mid_prepared (8192 vs 8320) + int32 slots on sushi_trellis_clamped_middle_down.
     const cmd_ins = [_]catalog.RuntimeInput{
         .{ .name = "ig", .dtype = .float16 },
         .{ .name = "iu", .dtype = .float16 },
@@ -4042,19 +4042,19 @@ test "stock metallib: EXL3 tg_caps, rg_mid FC defaults, idxSlot int32, and share
     const cmd_ok = [_]catalog.RuntimeTarg{
         .{ .name = "NHW", .value = .{ .int = 64 } },
         .{ .name = "OTPT", .value = .{ .int = 4 } },
-        .{ .name = "IDIM", .value = .{ .int = exl3_mod.tg_caps.clamped_mid_prepared } },
+        .{ .name = "IDIM", .value = .{ .int = trellis_mod.tg_caps.clamped_mid_prepared } },
         .{ .name = "ODIM", .value = .{ .int = 256 } },
         .{ .name = "CLAMP_LIMIT", .value = .{ .int = 7 } },
     };
-    try testing.expect(catalog.resolve("sushi_exl3_clamped_middle_down", &cmd_ins, &.{.float16}, &cmd_ok, &res));
+    try testing.expect(catalog.resolve("sushi_trellis_clamped_middle_down", &cmd_ins, &.{.float16}, &cmd_ok, &res));
     try SpecProbe.queue(&probes, &res, 128);
     var cmd_post = cmd_ok;
     cmd_post[4] = .{ .name = "CLAMP_LIMIT", .value = .{ .int = 256 + 7 } };
-    try testing.expect(catalog.resolve("sushi_exl3_clamped_middle_down", &cmd_ins, &.{.float16}, &cmd_post, &res));
+    try testing.expect(catalog.resolve("sushi_trellis_clamped_middle_down", &cmd_ins, &.{.float16}, &cmd_post, &res));
     try SpecProbe.queue(&probes, &res, 128);
     var cmd_bad = cmd_ok;
-    cmd_bad[2] = .{ .name = "IDIM", .value = .{ .int = exl3_mod.tg_caps.clamped_mid_prepared + 128 } };
-    try testing.expect(!catalog.resolve("sushi_exl3_clamped_middle_down", &cmd_ins, &.{.float16}, &cmd_bad, &res));
+    cmd_bad[2] = .{ .name = "IDIM", .value = .{ .int = trellis_mod.tg_caps.clamped_mid_prepared + 128 } };
+    try testing.expect(!catalog.resolve("sushi_trellis_clamped_middle_down", &cmd_ins, &.{.float16}, &cmd_bad, &res));
 
     // 7. tg_caps.rms_fin (4096 vs 4224), rms_kfin (2048 vs 2176), expand_hc (8 vs 9).
     const rms_ins = [_]catalog.RuntimeInput{
@@ -4065,19 +4065,19 @@ test "stock metallib: EXL3 tg_caps, rg_mid FC defaults, idxSlot int32, and share
     };
     const rms_ok = [_]catalog.RuntimeTarg{
         .{ .name = "OutT", .value = .{ .dtype = .bfloat16 } },
-        .{ .name = "ODIM", .value = .{ .int = exl3_mod.tg_caps.rms_fin } },
+        .{ .name = "ODIM", .value = .{ .int = trellis_mod.tg_caps.rms_fin } },
         .{ .name = "ROWS", .value = .{ .int = 1 } },
         .{ .name = "NSPLIT", .value = .{ .int = 1 } },
-        .{ .name = "NORM", .value = .{ .int = exl3_mod.tg_caps.rms_fin } },
-        .{ .name = "SB1", .value = .{ .int = exl3_mod.tg_caps.rms_fin } },
-        .{ .name = "SB2", .value = .{ .int = exl3_mod.tg_caps.rms_fin } },
-        .{ .name = "SB3", .value = .{ .int = exl3_mod.tg_caps.rms_fin } },
+        .{ .name = "NORM", .value = .{ .int = trellis_mod.tg_caps.rms_fin } },
+        .{ .name = "SB1", .value = .{ .int = trellis_mod.tg_caps.rms_fin } },
+        .{ .name = "SB2", .value = .{ .int = trellis_mod.tg_caps.rms_fin } },
+        .{ .name = "SB3", .value = .{ .int = trellis_mod.tg_caps.rms_fin } },
     };
-    try testing.expect(catalog.resolve("sushi_exl3_rows_finish_rms", &rms_ins, &.{.bfloat16}, &rms_ok, &res));
+    try testing.expect(catalog.resolve("sushi_trellis_rows_finish_rms", &rms_ins, &.{.bfloat16}, &rms_ok, &res));
     try SpecProbe.queue(&probes, &res, 128);
     var rms_bad = rms_ok;
-    rms_bad[4] = .{ .name = "NORM", .value = .{ .int = exl3_mod.tg_caps.rms_fin + 128 } };
-    try testing.expect(!catalog.resolve("sushi_exl3_rows_finish_rms", &rms_ins, &.{.bfloat16}, &rms_bad, &res));
+    rms_bad[4] = .{ .name = "NORM", .value = .{ .int = trellis_mod.tg_caps.rms_fin + 128 } };
+    try testing.expect(!catalog.resolve("sushi_trellis_rows_finish_rms", &rms_ins, &.{.bfloat16}, &rms_bad, &res));
 
     const ring_ins = [_]catalog.RuntimeInput{
         .{ .name = "part", .dtype = .float32 },
@@ -4095,15 +4095,15 @@ test "stock metallib: EXL3 tg_caps, rg_mid FC defaults, idxSlot int32, and share
         .{ .name = "ROWS", .value = .{ .int = 1 } },
         .{ .name = "NSPLIT", .value = .{ .int = 1 } },
         .{ .name = "NORM", .value = .{ .int = 2048 } },
-        .{ .name = "KV_D", .value = .{ .int = exl3_mod.tg_caps.rms_kfin } },
+        .{ .name = "KV_D", .value = .{ .int = trellis_mod.tg_caps.rms_kfin } },
         .{ .name = "RD", .value = .{ .int = 64 } },
         .{ .name = "QAT", .value = .{ .int = 2048 } },
     };
-    try testing.expect(catalog.resolve("sushi_exl3_rows_finish_rms_ring", &ring_ins, &.{ .bfloat16, .bfloat16 }, &ring_ok, &res));
+    try testing.expect(catalog.resolve("sushi_trellis_rows_finish_rms_ring", &ring_ins, &.{ .bfloat16, .bfloat16 }, &ring_ok, &res));
     try SpecProbe.queue(&probes, &res, 128);
     var ring_bad = ring_ok;
-    ring_bad[5] = .{ .name = "KV_D", .value = .{ .int = exl3_mod.tg_caps.rms_kfin + 128 } };
-    try testing.expect(!catalog.resolve("sushi_exl3_rows_finish_rms_ring", &ring_ins, &.{ .bfloat16, .bfloat16 }, &ring_bad, &res));
+    ring_bad[5] = .{ .name = "KV_D", .value = .{ .int = trellis_mod.tg_caps.rms_kfin + 128 } };
+    try testing.expect(!catalog.resolve("sushi_trellis_rows_finish_rms_ring", &ring_ins, &.{ .bfloat16, .bfloat16 }, &ring_bad, &res));
 
     const exp_ins = [_]catalog.RuntimeInput{
         .{ .name = "part", .dtype = .float32 },
@@ -4116,15 +4116,15 @@ test "stock metallib: EXL3 tg_caps, rg_mid FC defaults, idxSlot int32, and share
         .{ .name = "OutT", .value = .{ .dtype = .bfloat16 } },
         .{ .name = "ODIM", .value = .{ .int = 512 } },
         .{ .name = "NSPLIT", .value = .{ .int = 1 } },
-        .{ .name = "HC", .value = .{ .int = exl3_mod.tg_caps.expand_hc } },
+        .{ .name = "HC", .value = .{ .int = trellis_mod.tg_caps.expand_hc } },
     };
-    try testing.expect(catalog.resolve("sushi_exl3_rows_finish_expand", &exp_ins, &.{.bfloat16}, &exp_ok, &res));
+    try testing.expect(catalog.resolve("sushi_trellis_rows_finish_expand", &exp_ins, &.{.bfloat16}, &exp_ok, &res));
     try SpecProbe.queue(&probes, &res, 128);
     var exp_bad = exp_ok;
-    exp_bad[3] = .{ .name = "HC", .value = .{ .int = exl3_mod.tg_caps.expand_hc + 1 } };
-    try testing.expect(!catalog.resolve("sushi_exl3_rows_finish_expand", &exp_ins, &.{.bfloat16}, &exp_bad, &res));
+    exp_bad[3] = .{ .name = "HC", .value = .{ .int = trellis_mod.tg_caps.expand_hc + 1 } };
+    try testing.expect(!catalog.resolve("sushi_trellis_rows_finish_expand", &exp_ins, &.{.bfloat16}, &exp_bad, &res));
 
-    // 8. Bare sushi_exl3_rg_mid binds FC_I41=0 + accepts int32 slots; negative clamp & _clamp on non-down are refused.
+    // 8. Bare sushi_trellis_rg_mid binds FC_I41=0 + accepts int32 slots; negative clamp & _clamp on non-down are refused.
     const rg_mid_ins = [_]catalog.RuntimeInput{
         .{ .name = "ig", .dtype = .float32 },
         .{ .name = "iu", .dtype = .float32 },
@@ -4137,26 +4137,26 @@ test "stock metallib: EXL3 tg_caps, rg_mid FC defaults, idxSlot int32, and share
         .{ .name = "IDIM", .value = .{ .int = 256 } },
         .{ .name = "NSPLIT", .value = .{ .int = 2 } },
     };
-    try testing.expect(catalog.resolve("sushi_exl3_rg_mid", &rg_mid_ins, &.{.float16}, &rg_mid_targs, &res));
+    try testing.expect(catalog.resolve("sushi_trellis_rg_mid", &rg_mid_ins, &.{.float16}, &rg_mid_targs, &res));
     var saw_clamp0 = false;
     for (res.ints[0..res.n_ints]) |fc| {
         if (fc.index == 41 and fc.value == 0) saw_clamp0 = true;
     }
     try testing.expect(saw_clamp0);
     try SpecProbe.queue(&probes, &res, 128);
-    try testing.expect(!catalog.resolve("sushi_exl3_rg_mid_clamp-1", &rg_mid_ins, &.{.float16}, &rg_mid_targs, &res));
-    try testing.expect(catalog.resolve("sushi_exl3_rg_mid_pclamp7", &rg_mid_ins, &.{.float16}, &rg_mid_targs, &res));
+    try testing.expect(!catalog.resolve("sushi_trellis_rg_mid_clamp-1", &rg_mid_ins, &.{.float16}, &rg_mid_targs, &res));
+    try testing.expect(catalog.resolve("sushi_trellis_rg_mid_pclamp7", &rg_mid_ins, &.{.float16}, &rg_mid_targs, &res));
     var saw_pclamp7 = false;
     for (res.ints[0..res.n_ints]) |fc| {
         if (fc.index == 41 and fc.value == 263) saw_pclamp7 = true;
     }
     try testing.expect(saw_pclamp7);
     try SpecProbe.queue(&probes, &res, 128);
-    try testing.expect(!catalog.resolve("sushi_exl3_rg_mid_pclamp0", &rg_mid_ins, &.{.float16}, &rg_mid_targs, &res));
-    try testing.expect(!catalog.resolve("sushi_exl3_rg_mid_pclamp129", &rg_mid_ins, &.{.float16}, &rg_mid_targs, &res));
-    try testing.expect(!catalog.resolve("sushi_exl3_rg_mid_pclamp-7", &rg_mid_ins, &.{.float16}, &rg_mid_targs, &res));
-    try testing.expect(!catalog.resolve("sushi_exl3_rg_pair_mul1_w15_32x0_64x0_clamp7_tm", &pg_ins, &.{ .float32, .float32 }, &pg_ok, &res));
-    try testing.expect(!catalog.resolve("sushi_exl3_rg_pair_mul1_w15_32x0_64x0_pclamp7_tm", &pg_ins, &.{ .float32, .float32 }, &pg_ok, &res));
+    try testing.expect(!catalog.resolve("sushi_trellis_rg_mid_pclamp0", &rg_mid_ins, &.{.float16}, &rg_mid_targs, &res));
+    try testing.expect(!catalog.resolve("sushi_trellis_rg_mid_pclamp129", &rg_mid_ins, &.{.float16}, &rg_mid_targs, &res));
+    try testing.expect(!catalog.resolve("sushi_trellis_rg_mid_pclamp-7", &rg_mid_ins, &.{.float16}, &rg_mid_targs, &res));
+    try testing.expect(!catalog.resolve("sushi_trellis_rg_pair_mul1_w15_32x0_64x0_clamp7_tm", &pg_ins, &.{ .float32, .float32 }, &pg_ok, &res));
+    try testing.expect(!catalog.resolve("sushi_trellis_rg_pair_mul1_w15_32x0_64x0_pclamp7_tm", &pg_ins, &.{ .float32, .float32 }, &pg_ok, &res));
     try testing.expect(!catalog.resolve("sushi_rg_fold_down_mul1_w15_32x0_64x0_logit", &dp_ins, &.{ .float16, .bfloat16 }, &dp_ok, &res));
     // Post-SiLU `_pclamp7` resolves on rg_down and fz_mid / fz_mid_snax with FC_I41 = 263 (256 + 7).
     const rg_down_ins = [_]catalog.RuntimeInput{
@@ -4176,7 +4176,7 @@ test "stock metallib: EXL3 tg_caps, rg_mid FC defaults, idxSlot int32, and share
         .{ .name = "FUNNEL", .value = .{ .int = 1 } },
         .{ .name = "OTPT", .value = .{ .int = 2 } },
     };
-    try testing.expect(catalog.resolve("sushi_exl3_rg_down_pair1_w16_32x0_pclamp7_tm", &rg_down_ins, &.{.float16}, &rg_down_targs, &res));
+    try testing.expect(catalog.resolve("sushi_trellis_rg_down_pair1_w16_32x0_pclamp7_tm", &rg_down_ins, &.{.float16}, &rg_down_targs, &res));
     var saw_down_pclamp7 = false;
     for (res.ints[0..res.n_ints]) |fc| {
         if (fc.index == 41 and fc.value == 263) saw_down_pclamp7 = true;
@@ -4210,7 +4210,7 @@ test "stock metallib: EXL3 tg_caps, rg_mid FC defaults, idxSlot int32, and share
         .{ .name = "FZ_NB", .value = .{ .int = 2 } },
         .{ .name = "FZ_B_FIRST", .value = .{ .int = 1 } },
     };
-    try testing.expect(catalog.resolve("sushi_exl3_fz_mid_pair1_w16_sspec1_w15_n80_t37f72431_pclamp7_tm", &fz_mid_p_ins, &.{ .float16, .float16 }, &fz_mid_p_targs, &res));
+    try testing.expect(catalog.resolve("sushi_trellis_fz_mid_pair1_w16_sspec1_w15_n80_t37f72431_pclamp7_tm", &fz_mid_p_ins, &.{ .float16, .float16 }, &fz_mid_p_targs, &res));
     var saw_fz_pclamp7 = false;
     for (res.ints[0..res.n_ints]) |fc| {
         if (fc.index == 41 and fc.value == 263) saw_fz_pclamp7 = true;
@@ -4233,7 +4233,7 @@ test "stock metallib: EXL3 tg_caps, rg_mid FC defaults, idxSlot int32, and share
         .{ .name = "FZ_NB", .value = .{ .int = 8 } },
         .{ .name = "FZ_B_FIRST", .value = .{ .int = 1 } },
     };
-    try testing.expect(catalog.resolve("sushi_exl3_fz_mid_pair1_w16_sspec1_w15_n80_t37f72431_pclamp7_snax_tm", &fz_mid_psnax_ins, &.{ .float16, .float16 }, &fz_mid_psnax_targs, &res));
+    try testing.expect(catalog.resolve("sushi_trellis_fz_mid_pair1_w16_sspec1_w15_n80_t37f72431_pclamp7_snax_tm", &fz_mid_psnax_ins, &.{ .float16, .float16 }, &fz_mid_psnax_targs, &res));
     var saw_fz_snax_pclamp7 = false;
     for (res.ints[0..res.n_ints]) |fc| {
         if (fc.index == 41 and fc.value == 263) saw_fz_snax_pclamp7 = true;
@@ -4241,7 +4241,7 @@ test "stock metallib: EXL3 tg_caps, rg_mid FC defaults, idxSlot int32, and share
     try testing.expect(saw_fz_snax_pclamp7);
     try SpecProbe.queue(&probes, &res, 32);
 
-    // 9. sushi_exl3_k4_gemm_sorted accepts int32 eids via idxSlot.
+    // 9. sushi_trellis_k4_gemm_sorted accepts int32 eids via idxSlot.
     const gs_ins = [_]catalog.RuntimeInput{
         .{ .name = "x", .dtype = .float16 },
         .{ .name = "trellis", .dtype = .uint16 },
@@ -4255,10 +4255,10 @@ test "stock metallib: EXL3 tg_caps, rg_mid FC defaults, idxSlot int32, and share
         .{ .name = "ODIM", .value = .{ .int = 256 } },
         .{ .name = "WIN", .value = .{ .int = 32 } },
     };
-    try testing.expect(catalog.resolve("sushi_exl3_k4_gemm_sorted", &gs_ins, &.{.float16}, &gs_targs, &res));
+    try testing.expect(catalog.resolve("sushi_trellis_k4_gemm_sorted", &gs_ins, &.{.float16}, &gs_targs, &res));
     try SpecProbe.queue(&probes, &res, 128);
 
-    // 10. sushi_exl3_rows_nax_thru_counted_rms enforces ROWS * CHUNK <= 4096 and ODIM <= 4096.
+    // 10. sushi_trellis_rows_nax_thru_counted_rms enforces ROWS * CHUNK <= 4096 and ODIM <= 4096.
     if (has_nax) {
         const cnt_rms_ins = [_]catalog.RuntimeInput{
             .{ .name = "x", .dtype = .float32 },
@@ -4287,14 +4287,14 @@ test "stock metallib: EXL3 tg_caps, rg_mid FC defaults, idxSlot int32, and share
             .{ .name = "SB2", .value = .{ .int = 4096 } },
             .{ .name = "SB3", .value = .{ .int = 4096 } },
         };
-        try testing.expect(catalog.resolve("sushi_exl3_rows_nax_thru_counted_rms", &cnt_rms_ins, &.{ .float32, .float32, .uint32 }, &cnt_rms_ok, &res));
+        try testing.expect(catalog.resolve("sushi_trellis_rows_nax_thru_counted_rms", &cnt_rms_ins, &.{ .float32, .float32, .uint32 }, &cnt_rms_ok, &res));
         try SpecProbe.queue(&probes, &res, 128);
         var cnt_rms_bad = cnt_rms_ok;
         cnt_rms_bad[10] = .{ .name = "CHUNK", .value = .{ .int = 640 } }; // 8 * 640 = 5120 > 4096
-        try testing.expect(!catalog.resolve("sushi_exl3_rows_nax_thru_counted_rms", &cnt_rms_ins, &.{ .float32, .float32, .uint32 }, &cnt_rms_bad, &res));
+        try testing.expect(!catalog.resolve("sushi_trellis_rows_nax_thru_counted_rms", &cnt_rms_ins, &.{ .float32, .float32, .uint32 }, &cnt_rms_bad, &res));
         cnt_rms_bad = cnt_rms_ok;
         cnt_rms_bad[5] = .{ .name = "ODIM", .value = .{ .int = 4224 } }; // > 4096
-        try testing.expect(!catalog.resolve("sushi_exl3_rows_nax_thru_counted_rms", &cnt_rms_ins, &.{ .float32, .float32, .uint32 }, &cnt_rms_bad, &res));
+        try testing.expect(!catalog.resolve("sushi_trellis_rows_nax_thru_counted_rms", &cnt_rms_ins, &.{ .float32, .float32, .uint32 }, &cnt_rms_bad, &res));
     }
 
     // 11. sushi_group_splitk_accum resolves and compiles PSO for all float output dtypes (f32/f16/bf16).
@@ -5226,7 +5226,7 @@ test "stock metallib: sushi_rg_fold pair_split, pair_prepared, and down_prepared
     defer have.deinit(testing.allocator);
     for (names) |s| try have.put(testing.allocator, s, {});
     const catalog = @import("../metallib_catalog.zig");
-    const exl3_mod = @import("metallib_exl3_common.zig");
+    const trellis_mod = @import("metallib_trellis_common.zig");
 
     const assertDisjointFcs = struct {
         fn check(r: *const catalog.Resolved) !void {
@@ -5510,7 +5510,7 @@ test "stock metallib: sushi_rg_fold pair_split, pair_prepared, and down_prepared
         try testing.expect(!catalog.resolve("sushi_rg_fold_down_prepared_spec1_w15_t37f72431_32x0_48x0_logit", &ins_dn, &.{ .float16, .bfloat16 }, &dn_targs, &res));
 
         const ins_ps = a_pair_ins ++ b_aff_gu;
-        const over_idim = exl3_mod.tg_caps.pair_prepared + 256;
+        const over_idim = trellis_mod.tg_caps.pair_prepared + 256;
         const over_targs = [_]catalog.RuntimeTarg{
             .{ .name = "OTPT", .value = .{ .int = 2 } },
             .{ .name = "NSPLIT", .value = .{ .int = 2 } },
@@ -10062,7 +10062,7 @@ test "stock metallib: group-2 SIMD pair GEMV g13 vs g17 _lr PSO headroom and GPU
     };
 
     // 1. Single-rate `pair_gemv_prepared_grouped_g2` across OTPT={1,2} and m={1,2}.
-    const sr_def = try kernel_mod.Def.create("sushi_exl3_pair_gemv_prepared_grouped_g2_pair1", &.{ "prep", "tg", "tu", "slots" }, &.{ "yg", "yu" }, "", "", true, false);
+    const sr_def = try kernel_mod.Def.create("sushi_trellis_pair_gemv_prepared_grouped_g2_pair1", &.{ "prep", "tg", "tu", "slots" }, &.{ "yg", "yu" }, "", "", true, false);
     for ([_]c_int{ 1, 2 }) |otpt| {
         const tiles_x = @divExact(@as(c_int, @intCast(ot)), otpt);
         for ([_]struct { nslots: c_int, prep: *Tensor, slots: *Tensor }{
@@ -10090,7 +10090,7 @@ test "stock metallib: group-2 SIMD pair GEMV g13 vs g17 _lr PSO headroom and GPU
                 const sc = device.withProfile(g13);
                 defer sc.end();
                 var res: catalog.Resolved = undefined;
-                try testing.expect(catalog.resolve("sushi_exl3_pair_gemv_prepared_grouped_g2_pair1", &sr_rt_in, &.{ .float32, .float32 }, &sr_targs, &res));
+                try testing.expect(catalog.resolve("sushi_trellis_pair_gemv_prepared_grouped_g2_pair1", &sr_rt_in, &.{ .float32, .float32 }, &sr_targs, &res));
                 try testing.expect(have.contains(res.fnName()));
                 try testing.expect(std.mem.indexOf(u8, res.fnName(), "_g2_lr") == null);
                 if (mc.nslots == 3) try pso_batch.addResolved(testing.allocator, &res, 640);
@@ -10102,7 +10102,7 @@ test "stock metallib: group-2 SIMD pair GEMV g13 vs g17 _lr PSO headroom and GPU
                 const sc = device.withProfile(g17);
                 defer sc.end();
                 var res: catalog.Resolved = undefined;
-                try testing.expect(catalog.resolve("sushi_exl3_pair_gemv_prepared_grouped_g2_pair1", &sr_rt_in, &.{ .float32, .float32 }, &sr_targs, &res));
+                try testing.expect(catalog.resolve("sushi_trellis_pair_gemv_prepared_grouped_g2_pair1", &sr_rt_in, &.{ .float32, .float32 }, &sr_targs, &res));
                 try testing.expect(have.contains(res.fnName()));
                 try testing.expect(std.mem.indexOf(u8, res.fnName(), "_g2_lr_") != null);
                 if (mc.nslots == 3) try pso_batch.addResolved(testing.allocator, &res, 640);
@@ -10124,11 +10124,11 @@ test "stock metallib: group-2 SIMD pair GEMV g13 vs g17 _lr PSO headroom and GPU
     for ([_]bool{ false, true }) |tile_major| {
         const tm_s = if (tile_major) "_tm" else "";
         var rg_nbuf: [128]u8 = undefined;
-        const rg_name = try std.fmt.bufPrint(&rg_nbuf, "sushi_exl3_rg_pair_prepared_pair1_w16_g2_40x56_64x40{s}", .{tm_s});
+        const rg_name = try std.fmt.bufPrint(&rg_nbuf, "sushi_trellis_rg_pair_prepared_pair1_w16_g2_40x56_64x40{s}", .{tm_s});
         const rg_def = try kernel_mod.Def.create(rg_name, &.{ "prep", "tg", "tu", "slots", "meta" }, &.{ "yg", "yu" }, "", "", true, false);
 
         var fz_nbuf: [160]u8 = undefined;
-        const fz_name = try std.fmt.bufPrint(&fz_nbuf, "sushi_exl3_fz_pair_pair1_w16_spair1_w16_n64_40x56_64x40_g2_shared_rows{s}", .{tm_s});
+        const fz_name = try std.fmt.bufPrint(&fz_nbuf, "sushi_trellis_fz_pair_pair1_w16_spair1_w16_n64_40x56_64x40_g2_shared_rows{s}", .{tm_s});
         const fz_def = try kernel_mod.Def.create(fz_name, &.{ "prep", "tg", "tu", "slots", "meta", "s_xg", "s_xu", "s_tg", "s_tu", "s_slots" }, &.{ "yg", "yu", "s_yg", "s_yu" }, "", "", true, false);
 
         for ([_]c_int{ 1, 2 }) |otpt| {

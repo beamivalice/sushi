@@ -57,8 +57,8 @@ pub const INDEXED_COOP_SOURCE: [:0]const u8 =
     \\  const uint sh[8] = {28u, 24u, 20u, 16u, 12u, 8u, 4u, 0u};
     \\  const float ins[8] = {in0, in1, in2, in3, in0, in1, in2, in3};
     \\  for (uint p = 0u; p < 4u; p++) {
-    \\    const uint2 cw = uint2(uint(merged >> sh[p * 2u]), uint(merged >> sh[p * 2u + 1u])) & uint2(EXL3_WIN_MASK_N(N));
-    \\    const float2 w = exl3_decode2(cw);
+    \\    const uint2 cw = uint2(uint(merged >> sh[p * 2u]), uint(merged >> sh[p * 2u + 1u])) & uint2(TRELLIS_WIN_MASK_N(N));
+    \\    const float2 w = trellis_decode2(cw);
     \\    acc[p * 2u] = fma(ins[p * 2u], w.x, acc[p * 2u]);
     \\    acc[p * 2u + 1u] = fma(ins[p * 2u + 1u], w.y, acc[p * 2u + 1u]);
     \\  }
@@ -66,15 +66,15 @@ pub const INDEXED_COOP_SOURCE: [:0]const u8 =
     \\} else {
     \\  for (uint tk = tk0 + sg; tk < tk1; tk += SGS) {
     \\    const device uint* words = trellis_e + ((size_t)tk * (size_t)OT + ot) * PACKED_W;
-    \\    const auto merged = exl3_lane<N>(words, lane);
+    \\    const auto merged = trellis_lane<N>(words, lane);
     \\    const float in0 = float(x[xb + tk * TILE + row0]);
     \\    const float in1 = float(x[xb + tk * TILE + row1]);
     \\    const float in2 = float(x[xb + tk * TILE + row2]);
     \\    const float in3 = float(x[xb + tk * TILE + row3]);
     \\    const float ins[8] = {in0, in1, in2, in3, in0, in1, in2, in3};
     \\    for (uint p = 0u; p < 4u; p++) {
-    \\      const uint2 cw = uint2(exl3_lane_word(merged, exl3_lane_sh(N, p * 2u)), exl3_lane_word(merged, exl3_lane_sh(N, p * 2u + 1u))) & uint2(EXL3_WIN_MASK_N(N));
-    \\      const float2 w = exl3_decode2(cw);
+    \\      const uint2 cw = uint2(trellis_lane_word(merged, trellis_lane_sh(N, p * 2u)), trellis_lane_word(merged, trellis_lane_sh(N, p * 2u + 1u))) & uint2(TRELLIS_WIN_MASK_N(N));
+    \\      const float2 w = trellis_decode2(cw);
     \\      acc[p * 2u] = fma(ins[p * 2u], w.x, acc[p * 2u]);
     \\      acc[p * 2u + 1u] = fma(ins[p * 2u + 1u], w.y, acc[p * 2u + 1u]);
     \\    }
@@ -92,7 +92,7 @@ pub const INDEXED_COOP_SOURCE: [:0]const u8 =
     \\      sum += partial[g * 256u + p];
     \\    }
     \\  }
-    \\  y[(size_t)slot * (size_t)(ODIM) + ot * TILE + lid] = half(exl3_out(sum));
+    \\  y[(size_t)slot * (size_t)(ODIM) + ot * TILE + lid] = half(trellis_out(sum));
     \\}
     \\threadgroup_barrier(mem_flags::mem_threadgroup);
 ;
@@ -244,16 +244,16 @@ pub const DOWN_FUSED_SOURCE: [:0]const u8 = blk: {
     \\  // blocks (8 tiles), so the second k-tile of an iteration is always in range.
     \\  const device uint *wp = trellis_e + ((size_t)(tk0 + sg) * (size_t)OT + ot) * PACKED_W;
     \\  const threadgroup half *pp = prepared + (tk0 + sg) * TILE;
-    \\  constexpr uint sh[8] = {exl3_lane_sh(N, 0u), exl3_lane_sh(N, 1u), exl3_lane_sh(N, 2u), exl3_lane_sh(N, 3u), exl3_lane_sh(N, 4u), exl3_lane_sh(N, 5u), exl3_lane_sh(N, 6u), exl3_lane_sh(N, 7u)};
+    \\  constexpr uint sh[8] = {trellis_lane_sh(N, 0u), trellis_lane_sh(N, 1u), trellis_lane_sh(N, 2u), trellis_lane_sh(N, 3u), trellis_lane_sh(N, 4u), trellis_lane_sh(N, 5u), trellis_lane_sh(N, 6u), trellis_lane_sh(N, 7u)};
     \\  for (uint tk = tk0 + sg; tk < tk1; tk += 2u * SGS) {
-    \\    exl3_lane_bits<N> merged[2][OTPT_CAP];
+    \\    trellis_lane_bits<N> merged[2][OTPT_CAP];
     \\    #pragma clang loop unroll(full)
     \\    for (uint u = 0u; u < 2u; u++) {
     \\      #pragma clang loop unroll(full)
     \\      for (uint o = 0u; o < OTPT_CAP; o++) {
     \\        if (o >= uint(OTPT)) break;
     \\        const device uint *words = wp + u * SGS * OT * PACKED_W + o * PACKED_W;
-    \\        merged[u][o] = exl3_lane<N>(words, lane);
+    \\        merged[u][o] = trellis_lane<N>(words, lane);
     \\      }
     \\    }
     \\    #pragma clang loop unroll(full)
@@ -268,8 +268,8 @@ pub const DOWN_FUSED_SOURCE: [:0]const u8 = blk: {
     \\        if (o >= uint(OTPT)) break;
     \\        #pragma clang loop unroll(full)
     \\        for (uint p = 0u; p < 4u; p++) {
-    \\          const uint2 cw = uint2(exl3_lane_word(merged[u][o], sh[p * 2u]), exl3_lane_word(merged[u][o], sh[p * 2u + 1u])) & uint2(EXL3_WIN_MASK_N(N));
-    \\          const float2 w = exl3_decode2(cw);
+    \\          const uint2 cw = uint2(trellis_lane_word(merged[u][o], sh[p * 2u]), trellis_lane_word(merged[u][o], sh[p * 2u + 1u])) & uint2(TRELLIS_WIN_MASK_N(N));
+    \\          const float2 w = trellis_decode2(cw);
     \\          const uint ai = p & 2u;
     \\          const float2 x = (p & 1u) == 0u ? ins.xy : ins.zw;
     \\          const float2 sum = fma(x, w, float2(acc[o][ai], acc[o][ai + 1u]));
@@ -287,7 +287,7 @@ pub const DOWN_FUSED_SOURCE: [:0]const u8 = blk: {
     \\  uint shv[4];
     \\  uint frv[4];
     \\  for (uint p = 0u; p < 4u; p++) {
-    \\    const exl3_win wv = exl3_pair_window(lane * 8u + p * 2u, N);
+    \\    const trellis_win wv = trellis_pair_window(lane * 8u + p * 2u, N);
     \\    w0[p] = wv.i0;
     \\    w1[p] = wv.i1;
     \\    shv[p] = wv.sh;
@@ -303,8 +303,8 @@ pub const DOWN_FUSED_SOURCE: [:0]const u8 = blk: {
     \\    for (uint p = 0u; p < 4u; p++) {
     \\      const ulong merged = ((ulong)words[w0[p]] << 32) | (ulong)words[w1[p]];
     \\      const uint funnel = uint(merged >> shv[p]);
-    \\      const uint2 cw = uint2((funnel >> frv[p]) & EXL3_WIN_MASK_N(N), funnel & EXL3_WIN_MASK_N(N));
-    \\      const float2 w = exl3_decode2(cw);
+    \\      const uint2 cw = uint2((funnel >> frv[p]) & TRELLIS_WIN_MASK_N(N), funnel & TRELLIS_WIN_MASK_N(N));
+    \\      const float2 w = trellis_decode2(cw);
     \\      const uint ai = p & 2u;
     \\      acc[0][ai] = fma(ins[p * 2u], w.x, acc[0][ai]);
     \\      acc[0][ai + 1u] = fma(ins[p * 2u + 1u], w.y, acc[0][ai + 1u]);
@@ -312,7 +312,7 @@ pub const DOWN_FUSED_SOURCE: [:0]const u8 = blk: {
     \\  }
     \\}
     \\
-    ++ fastEpilogueSingle(true, true, "*(device half4 *)(y + (size_t)slot * (size_t)(ODIM) + (ot + o) * TILE + q * 4u) = half4(exl3_out(sum.x), exl3_out(sum.y), exl3_out(sum.z), exl3_out(sum.w));") ++
+    ++ fastEpilogueSingle(true, true, "*(device half4 *)(y + (size_t)slot * (size_t)(ODIM) + (ot + o) * TILE + q * 4u) = half4(trellis_out(sum.x), trellis_out(sum.y), trellis_out(sum.z), trellis_out(sum.w));") ++
         \\threadgroup_barrier(mem_flags::mem_threadgroup);
     ;
 };
@@ -407,16 +407,16 @@ pub const PAIR_GEMV_SOURCE: [:0]const u8 = blk: {
     \\    // blocks (8 tiles), so the second k-tile of an iteration is always in range.
     \\    const device uint *wp = trellis_e + ((size_t)(tk0 + sg) * (size_t)OT + ot) * PACKED_W;
     \\    const threadgroup half *pp = prepared + xb + sg * TILE;
-    \\    constexpr uint sh[8] = {exl3_lane_sh(N, 0u), exl3_lane_sh(N, 1u), exl3_lane_sh(N, 2u), exl3_lane_sh(N, 3u), exl3_lane_sh(N, 4u), exl3_lane_sh(N, 5u), exl3_lane_sh(N, 6u), exl3_lane_sh(N, 7u)};
+    \\    constexpr uint sh[8] = {trellis_lane_sh(N, 0u), trellis_lane_sh(N, 1u), trellis_lane_sh(N, 2u), trellis_lane_sh(N, 3u), trellis_lane_sh(N, 4u), trellis_lane_sh(N, 5u), trellis_lane_sh(N, 6u), trellis_lane_sh(N, 7u)};
     \\    for (uint tk = tk0 + sg; tk < tk1; tk += 2u * SGS) {
-    \\      exl3_lane_bits<N> merged[2][OTPT_CAP];
+    \\      trellis_lane_bits<N> merged[2][OTPT_CAP];
     \\      #pragma clang loop unroll(full)
     \\      for (uint u = 0u; u < 2u; u++) {
     \\        #pragma clang loop unroll(full)
     \\        for (uint o = 0u; o < OTPT_CAP; o++) {
     \\          if (o >= uint(OTPT)) break;
     \\          const device uint *words = wp + u * SGS * OT * PACKED_W + o * PACKED_W;
-    \\          merged[u][o] = exl3_lane<N>(words, lane);
+    \\          merged[u][o] = trellis_lane<N>(words, lane);
     \\        }
     \\      }
     \\      #pragma clang loop unroll(full)
@@ -431,8 +431,8 @@ pub const PAIR_GEMV_SOURCE: [:0]const u8 = blk: {
     \\          if (o >= uint(OTPT)) break;
     \\          #pragma clang loop unroll(full)
     \\          for (uint p = 0u; p < 4u; p++) {
-    \\            const uint2 cw = uint2(exl3_lane_word(merged[u][o], sh[p * 2u]), exl3_lane_word(merged[u][o], sh[p * 2u + 1u])) & uint2(EXL3_WIN_MASK_N(N));
-    \\            const float2 w = exl3_decode2(cw);
+    \\            const uint2 cw = uint2(trellis_lane_word(merged[u][o], sh[p * 2u]), trellis_lane_word(merged[u][o], sh[p * 2u + 1u])) & uint2(TRELLIS_WIN_MASK_N(N));
+    \\            const float2 w = trellis_decode2(cw);
     \\            const uint ai = p & 2u;
     \\            const float2 x = (p & 1u) == 0u ? ins.xy : ins.zw;
     \\            const float2 sum = fma(x, w, float2(acc[o][ai], acc[o][ai + 1u]));
@@ -450,7 +450,7 @@ pub const PAIR_GEMV_SOURCE: [:0]const u8 = blk: {
     \\    uint shv[4];
     \\    uint frv[4];
     \\    for (uint p = 0u; p < 4u; p++) {
-    \\      const exl3_win wv = exl3_pair_window(lane * 8u + p * 2u, N);
+    \\      const trellis_win wv = trellis_pair_window(lane * 8u + p * 2u, N);
     \\      w0[p] = wv.i0;
     \\      w1[p] = wv.i1;
     \\      shv[p] = wv.sh;
@@ -466,8 +466,8 @@ pub const PAIR_GEMV_SOURCE: [:0]const u8 = blk: {
     \\      for (uint p = 0u; p < 4u; p++) {
     \\        const ulong merged = ((ulong)words[w0[p]] << 32) | (ulong)words[w1[p]];
     \\        const uint funnel = uint(merged >> shv[p]);
-    \\        const uint2 cw = uint2((funnel >> frv[p]) & EXL3_WIN_MASK_N(N), funnel & EXL3_WIN_MASK_N(N));
-    \\        const float2 w = exl3_decode2(cw);
+    \\        const uint2 cw = uint2((funnel >> frv[p]) & TRELLIS_WIN_MASK_N(N), funnel & TRELLIS_WIN_MASK_N(N));
+    \\        const float2 w = trellis_decode2(cw);
     \\        const uint ai = p & 2u;
     \\        acc[0][ai] = fma(ins[p * 2u], w.x, acc[0][ai]);
     \\        acc[0][ai + 1u] = fma(ins[p * 2u + 1u], w.y, acc[0][ai + 1u]);
@@ -475,7 +475,7 @@ pub const PAIR_GEMV_SOURCE: [:0]const u8 = blk: {
     \\    }
     \\  }
     \\
-    ++ fastEpilogueSingle(true, true, "*(device float4 *)(y + (size_t)(slot * uint(NSPLIT) + split) * (size_t)(ODIM) + (ot + o) * TILE + q * 4u) = float4(exl3_out(sum.x), exl3_out(sum.y), exl3_out(sum.z), exl3_out(sum.w));") ++
+    ++ fastEpilogueSingle(true, true, "*(device float4 *)(y + (size_t)(slot * uint(NSPLIT) + split) * (size_t)(ODIM) + (ot + o) * TILE + q * 4u) = float4(trellis_out(sum.x), trellis_out(sum.y), trellis_out(sum.z), trellis_out(sum.w));") ++
         \\  if (proj == 0u) threadgroup_barrier(mem_flags::mem_threadgroup);
         \\}
     ;
@@ -518,7 +518,7 @@ pub fn withNsg(comptime src: [:0]const u8) [:0]const u8 {
         src_f16.metalReplaceFound(s0, NSG_G0_OLD, NSG_G0_NEW);
 }
 
-/// Runtime allocator version of `withNsg` for `rate_groups_kernels.zig` and `metallib_exl3_rg.zig`.
+/// Runtime allocator version of `withNsg` for `rate_groups_kernels.zig` and `metallib_trellis_rg.zig`.
 pub fn withNsgAlloc(alloc: std.mem.Allocator, body: []const u8) ![:0]u8 {
     const at_s = std.mem.indexOf(u8, body, NSG_SGS_OLD) orelse return error.NsgSourceAnchor;
     if (std.mem.indexOfPos(u8, body, at_s + NSG_SGS_OLD.len, NSG_SGS_OLD) != null) return error.NsgSourceAnchor;
@@ -601,11 +601,11 @@ fn fastEpilogueMultiReduce(comptime M: u32, comptime store: []const u8) []const 
 fn p1MacStep(comptime M: u32, comptime block2: bool, comptime pi: bool, comptime raw_o: []const u8, comptime xf_src: []const u8) []const u8 {
     comptime {
         if (M == 1) {
-            const mac = if (pi) "exl3_p1_pi_mac8<N>" else "exl3_p1_stream_mac8<N>";
+            const mac = if (pi) "trellis_p1_pi_mac8<N>" else "trellis_p1_stream_mac8<N>";
             return "{\n  const float4 xf = float4(" ++ xf_src ++ ");" ++
-                unrollO("  " ++ mac ++ "(exl3_p1_decode4<N>(" ++ raw_o ++ ", lane), xf, lo[o], hi[o]);\n") ++ "}\n";
+                unrollO("  " ++ mac ++ "(trellis_p1_decode4<N>(" ++ raw_o ++ ", lane), xf, lo[o], hi[o]);\n") ++ "}\n";
         }
-        var body: []const u8 = "  const uint4 c16 = exl3_p1_decode4<N>(" ++ raw_o ++ ", lane);\n";
+        var body: []const u8 = "  const uint4 c16 = trellis_p1_decode4<N>(" ++ raw_o ++ ", lane);\n";
         for (.{
             .{ "x", "lo", "x", "y", "xy" },
             .{ "y", "lo", "z", "w", "zw" },
@@ -617,7 +617,7 @@ fn p1MacStep(comptime M: u32, comptime block2: bool, comptime pi: bool, comptime
                 acc ++ " = fma(float(hx[j]." ++ q[3] ++ "), w.y, fma(float(hx[j]." ++ q[2] ++ "), w.x, " ++ acc ++ "));"
             else
                 acc ++ " = fma(float2(hx[j]." ++ q[4] ++ "), w, " ++ acc ++ ");";
-            body = body ++ "  { const float2 w = exl3_decode2(uint2(0u, c16." ++ q[0] ++ ")); " ++ unrollJ(M, upd) ++ " }\n";
+            body = body ++ "  { const float2 w = trellis_decode2(uint2(0u, c16." ++ q[0] ++ ")); " ++ unrollJ(M, upd) ++ " }\n";
         }
         return unrollO(body);
     }
@@ -639,7 +639,7 @@ fn p1PreparedArm(comptime is_pair: bool, comptime M: u32, comptime block2: bool,
             return std.fmt.comptimePrint(
                 "#pragma clang loop unroll(disable)\nfor (uint tile = 0u; tile < uint(OTPT); tile++) {{\n  const device uint *wpt = wp + tile * PACKED_W;\n  {s}  {s} lo[{d}u] = {{}}, hi[{d}u] = {{}};\n" ++
                     "  #pragma clang loop unroll(disable)\n  for (uint tk = {s}; tk < {s}; tk += SGS) {{\n" ++
-                    "    float2 w[4];\n    exl3_p1_decode_w4<N>(exl3_p1_decode4<N>(exl3_p1_load<N>(wpt, lane), lane), w);\n" ++
+                    "    float2 w[4];\n    trellis_p1_decode_w4<N>(trellis_p1_decode4<N>(trellis_p1_load<N>(wpt, lane), lane), w);\n" ++
                     "    {s}    if (tk + SGS < {s}) {{ wpt += SGS * kstep_w; {s} }}\n  }}\n  {s}}}\n",
                 .{
                     pxInit(is_pair, M, if (is_pair) "(tk0 + sg)" else "sg"),
@@ -688,10 +688,10 @@ fn p1PreparedArm(comptime is_pair: bool, comptime M: u32, comptime block2: bool,
             unrollJ(M, "{\n" ++ unrollO(partialWritePair("j * uint(OTPT) + o", if (block2) "lo[j][o]" else "lo[j][o].x + lo[j][o].y", if (block2) "hi[j][o]" else "hi[j][o].x + hi[j][o].y")) ++ "}");
         return decls ++ "uint tk = " ++ tk_init ++ ";\n#pragma clang loop unroll(disable)\nfor (; " ++ tk_cond ++ "; tk += 2u * SGS) {\n" ++
             "  uint2 raw[2][OTPT_CAP];\n  #pragma clang loop unroll(full)\n  for (uint u = 0u; u < 2u; u++) {\n" ++
-            unrollO("    raw[u][o] = exl3_p1_load<N>(wp + " ++ w_step ++ " + o * PACKED_W, lane);\n") ++ "  }\n" ++
+            unrollO("    raw[u][o] = trellis_p1_load<N>(wp + " ++ w_step ++ " + o * PACKED_W, lane);\n") ++ "  }\n" ++
             main_decode ++ "  if (tk + 2u * SGS < " ++ tk_end ++ ") { " ++ adv ++ " }\n}\n" ++
             "if (tk < " ++ tk_end ++ ") {\n  uint2 raw0[OTPT_CAP];\n" ++
-            unrollO("  raw0[o] = exl3_p1_load<N>(wp + o * PACKED_W, lane);\n") ++ tail_decode ++ "}\n" ++ finish;
+            unrollO("  raw0[o] = trellis_p1_load<N>(wp + o * PACKED_W, lane);\n") ++ tail_decode ++ "}\n" ++ finish;
     }
 }
 
@@ -702,8 +702,8 @@ fn legacyMacTile(comptime M: u32, comptime m_expr: []const u8, comptime acc_ref:
         else
             unrollJ(M, "{ const float2 x = float2((p & 1u) == 0u ? ins[j].xy : ins[j].zw); const float2 sum = fma(x, w, float2(" ++ acc_ref ++ "[ai], " ++ acc_ref ++ "[ai + 1u])); " ++ acc_ref ++ "[ai] = sum.x; " ++ acc_ref ++ "[ai + 1u] = sum.y; }");
         return "#pragma clang loop unroll(full)\nfor (uint p = 0u; p < 4u; p++) {\n" ++
-            "  const uint2 cw = uint2(exl3_lane_word(" ++ m_expr ++ ", sh[p * 2u]), exl3_lane_word(" ++ m_expr ++ ", sh[p * 2u + 1u])) & uint2(EXL3_WIN_MASK_N(N));\n" ++
-            "  const float2 w = exl3_decode2(cw); const uint ai = p & 2u;\n" ++ inner ++ "}\n";
+            "  const uint2 cw = uint2(trellis_lane_word(" ++ m_expr ++ ", sh[p * 2u]), trellis_lane_word(" ++ m_expr ++ ", sh[p * 2u + 1u])) & uint2(TRELLIS_WIN_MASK_N(N));\n" ++
+            "  const float2 w = trellis_decode2(cw); const uint ai = p & 2u;\n" ++ inner ++ "}\n";
     }
 }
 
@@ -712,7 +712,7 @@ fn legacyPreparedArm(comptime is_pair: bool, comptime M: u32, comptime tk_base: 
         if (M >= 3) {
             return std.fmt.comptimePrint(
                 "#pragma clang loop unroll(disable)\nfor (uint tile = 0u; tile < uint(OTPT); tile++) {{\n  const device uint *wpt = wp + tile * PACKED_W;\n  {s}  float acc[{d}u][4] = {{}};\n" ++
-                    "  for (uint tk = {s} + sg; tk < {s}; tk += SGS) {{\n    const exl3_lane_bits<N> merged0 = exl3_lane<N>(wpt, lane);\n    half4 ins[{d}u];\n    {s}    {s}" ++
+                    "  for (uint tk = {s} + sg; tk < {s}; tk += SGS) {{\n    const trellis_lane_bits<N> merged0 = trellis_lane<N>(wpt, lane);\n    half4 ins[{d}u];\n    {s}    {s}" ++
                     "    if (tk + SGS < {s}) {{ wpt += SGS * kstep_w; {s} }}\n  }}\n  {s}}}\n",
                 .{
                     pxInit(is_pair, M, if (is_pair) "(tk0 + sg)" else "sg"),
@@ -731,7 +731,7 @@ fn legacyPreparedArm(comptime is_pair: bool, comptime M: u32, comptime tk_base: 
         const decls = if (M > 1)
             pxInit(is_pair, M, if (is_pair) "(tk0 + tk_off)" else "tk_off") ++ std.fmt.comptimePrint("float acc[{d}u][OTPT_CAP][4] = {{}};\n", .{M})
         else
-            "constexpr uint sh[8] = {exl3_lane_sh(N, 0u), exl3_lane_sh(N, 1u), exl3_lane_sh(N, 2u), exl3_lane_sh(N, 3u), exl3_lane_sh(N, 4u), exl3_lane_sh(N, 5u), exl3_lane_sh(N, 6u), exl3_lane_sh(N, 7u)};\n";
+            "constexpr uint sh[8] = {trellis_lane_sh(N, 0u), trellis_lane_sh(N, 1u), trellis_lane_sh(N, 2u), trellis_lane_sh(N, 3u), trellis_lane_sh(N, 4u), trellis_lane_sh(N, 5u), trellis_lane_sh(N, 6u), trellis_lane_sh(N, 7u)};\n";
         const load_x = if (M > 1) std.fmt.comptimePrint("half4 ins[{d}u];\n", .{M}) ++ unrollJ(M, "ins[j] = *((const device half4 *)(px[j] + u * u_step_x));") else "const float4 ins = float4(*((const device half4 *)(pp + u * u_step_x)));\n";
         const load_x0 = if (M > 1) std.fmt.comptimePrint("half4 ins[{d}u];\n", .{M}) ++ unrollJ(M, "ins[j] = *((const device half4 *)px[j]);") else "const float4 ins = float4(*((const device half4 *)pp));\n";
         const acc_ref = if (M > 1) "acc[j][o]" else "acc[o]";
@@ -739,18 +739,18 @@ fn legacyPreparedArm(comptime is_pair: bool, comptime M: u32, comptime tk_base: 
         const finish = if (M > 1) unrollJ(M, "{\n" ++ unrollO(partialWritePair("j * uint(OTPT) + o", "acc[j][o][0] + acc[j][o][1]", "acc[j][o][2] + acc[j][o][3]")) ++ "}") else "";
         return decls ++
             "const size_t u_step_w = (SGS > 4u) ? kstep_w : (SGS * kstep_w);\nconst uint u_step_x = (SGS > 4u) ? TILE : (SGS * TILE);\nconst uint tk_need = (SGS > 4u) ? 1u : SGS;\n" ++
-            "uint tk = " ++ tk_base ++ " + tk_off;\nfor (; tk + tk_need < " ++ tk_end ++ "; tk += 2u * SGS) {\n  exl3_lane_bits<N> merged[2][OTPT_CAP];\n" ++
-            "  #pragma clang loop unroll(full)\n  for (uint u = 0u; u < 2u; u++) {\n" ++ unrollO("    merged[u][o] = exl3_lane<N>(wp + u * u_step_w + o * PACKED_W, lane);\n") ++ "  }\n" ++
+            "uint tk = " ++ tk_base ++ " + tk_off;\nfor (; tk + tk_need < " ++ tk_end ++ "; tk += 2u * SGS) {\n  trellis_lane_bits<N> merged[2][OTPT_CAP];\n" ++
+            "  #pragma clang loop unroll(full)\n  for (uint u = 0u; u < 2u; u++) {\n" ++ unrollO("    merged[u][o] = trellis_lane<N>(wp + u * u_step_w + o * PACKED_W, lane);\n") ++ "  }\n" ++
             "  #pragma clang loop unroll(full)\n  for (uint u = 0u; u < 2u; u++) {\n" ++ load_x ++ unrollO(legacyMacTile(M, "merged[u][o]", acc_ref)) ++ "  }\n" ++
             "  if (tk + 2u * SGS < " ++ tk_end ++ ") { " ++ adv ++ " }\n}\n" ++
-            "if (tk < " ++ tk_end ++ ") {\n  exl3_lane_bits<N> merged0[OTPT_CAP];\n" ++ unrollO("  merged0[o] = exl3_lane<N>(wp + o * PACKED_W, lane);\n") ++
+            "if (tk < " ++ tk_end ++ ") {\n  trellis_lane_bits<N> merged0[OTPT_CAP];\n" ++ unrollO("  merged0[o] = trellis_lane<N>(wp + o * PACKED_W, lane);\n") ++
             load_x0 ++ unrollO(legacyMacTile(M, "merged0[o]", acc_ref)) ++ "}\n" ++ finish;
     }
 }
 
 /// Grand Champion 1-slot prepared funnel loop (`DOWN_PREPARED`, `PAIR_GEMV_PREPARED`, `g∈{2,4} m=1`).
 fn preparedFunnelSingle(comptime tk_base: []const u8, comptime tk_end: []const u8) []const u8 {
-    return comptime "if constexpr (exl3_use_p1_4grp(N)) {\n  if (SGS > 4u) {\n" ++
+    return comptime "if constexpr (trellis_use_p1_4grp(N)) {\n  if (SGS > 4u) {\n" ++
         "    if (N == 32u) {\n" ++ p1PreparedArm(false, 1, true, true, tk_base, tk_end) ++
         "    } else {\n" ++ p1PreparedArm(false, 1, true, false, tk_base, tk_end) ++ "    }\n" ++
         "  } else {\n" ++ p1PreparedArm(false, 1, false, true, tk_base, tk_end) ++ "  }\n" ++
@@ -759,7 +759,7 @@ fn preparedFunnelSingle(comptime tk_base: []const u8, comptime tk_end: []const u
 
 /// Grand Champion `M`-member (`M ∈ {2, 3, 4}`) prepared funnel loop: writes reduced planes directly to `partial`.
 fn preparedFunnelMulti(comptime is_pair: bool, comptime M: u32, comptime tk_base: []const u8, comptime tk_end: []const u8) []const u8 {
-    return comptime "if constexpr (exl3_use_p1_4grp(N)) {\n" ++
+    return comptime "if constexpr (trellis_use_p1_4grp(N)) {\n" ++
         "  if (SGS > 4u) {\n" ++ p1PreparedArm(is_pair, M, true, false, tk_base, tk_end) ++
         "  } else {\n" ++ p1PreparedArm(is_pair, M, false, true, tk_base, tk_end) ++ "  }\n" ++
         "} else {\n" ++ legacyPreparedArm(is_pair, M, tk_base, tk_end) ++ "}\n";
@@ -767,11 +767,11 @@ fn preparedFunnelMulti(comptime is_pair: bool, comptime M: u32, comptime tk_base
 
 fn nonFunnelPreparedTail(comptime x_ptr: []const u8) []const u8 {
     return comptime "} else {\n  uint w0[4], w1[4], shv[4], frv[4];\n" ++
-        "  for (uint p = 0u; p < 4u; p++) { const exl3_win wv = exl3_pair_window(lane * 8u + p * 2u, N); w0[p] = wv.i0; w1[p] = wv.i1; shv[p] = wv.sh; frv[p] = wv.fresh; }\n" ++
+        "  for (uint p = 0u; p < 4u; p++) { const trellis_win wv = trellis_pair_window(lane * 8u + p * 2u, N); w0[p] = wv.i0; w1[p] = wv.i1; shv[p] = wv.sh; frv[p] = wv.fresh; }\n" ++
         "  for (uint tk = tk0 + sg; tk < tk1; tk += SGS) {\n    const device uint *words = trellis_e + ((size_t)tk * (size_t)OT + ot) * PACKED_W;\n" ++
         "    const float4 in4 = float4(*((const device half4 *)(" ++ x_ptr ++ ")));\n    const float ins[8] = {in4.x, in4.y, in4.z, in4.w, in4.x, in4.y, in4.z, in4.w};\n" ++
         "    for (uint p = 0u; p < 4u; p++) {\n      const ulong merged = ((ulong)words[w0[p]] << 32) | (ulong)words[w1[p]];\n      const uint funnel = uint(merged >> shv[p]);\n" ++
-        "      const uint2 cw = uint2((funnel >> frv[p]) & EXL3_WIN_MASK_N(N), funnel & EXL3_WIN_MASK_N(N));\n      const float2 w = exl3_decode2(cw); const uint ai = p & 2u;\n" ++
+        "      const uint2 cw = uint2((funnel >> frv[p]) & TRELLIS_WIN_MASK_N(N), funnel & TRELLIS_WIN_MASK_N(N));\n      const float2 w = trellis_decode2(cw); const uint ai = p & 2u;\n" ++
         "      acc[0][ai] = fma(ins[p * 2u], w.x, acc[0][ai]); acc[0][ai + 1u] = fma(ins[p * 2u + 1u], w.y, acc[0][ai + 1u]);\n    }\n  }\n}\n";
 }
 
@@ -800,9 +800,9 @@ fn preparedSingleSource(comptime is_pair: bool) [:0]const u8 {
         const pp = if (is_pair) "prepared + xb + tk_off * TILE + (lane & 3u) * 4u" else "prepared + (tk0 + tk_off) * TILE + (lane & 3u) * 4u";
         const nf = if (is_pair) "prepared + xb + (tk - tk0) * TILE + (lane & 3u) * 4u" else "prepared + tk * TILE + (lane & 3u) * 4u";
         const store = if (is_pair)
-            "*(device float4 *)(y + (size_t)(slot * uint(NSPLIT) + split) * (size_t)(ODIM) + (ot + o) * TILE + q * 4u) = float4(exl3_out(sum.x), exl3_out(sum.y), exl3_out(sum.z), exl3_out(sum.w));"
+            "*(device float4 *)(y + (size_t)(slot * uint(NSPLIT) + split) * (size_t)(ODIM) + (ot + o) * TILE + q * 4u) = float4(trellis_out(sum.x), trellis_out(sum.y), trellis_out(sum.z), trellis_out(sum.w));"
         else
-            "*(device half4 *)(y + (size_t)slot * (size_t)(ODIM) + (ot + o) * TILE + q * 4u) = half4(exl3_out(sum.x), exl3_out(sum.y), exl3_out(sum.z), exl3_out(sum.w));";
+            "*(device half4 *)(y + (size_t)slot * (size_t)(ODIM) + (ot + o) * TILE + q * 4u) = half4(trellis_out(sum.x), trellis_out(sum.y), trellis_out(sum.z), trellis_out(sum.w));";
         const end = if (is_pair) "if (proj == 0u) threadgroup_barrier(mem_flags::mem_threadgroup);\n}" else "threadgroup_barrier(mem_flags::mem_threadgroup);";
         return head ++ setup ++
             "if (FUNNEL) {\n  const uint tk_off = (SGS > 4u) ? (2u * sg) : sg;\n  const size_t kstep_w = (size_t)OT * PACKED_W;\n" ++
@@ -853,7 +853,7 @@ pub const GROUP_SELECT_SOURCE =
 const GROUP_MEMBERS_SOURCE = GROUP_SELECT_SOURCE ++
     \\const uint prow = (lane & 3u) * 2u;
     \\const uint pcol = lane >> 2u;
-    \\constexpr uint sh[8] = {exl3_lane_sh(N, 0u), exl3_lane_sh(N, 1u), exl3_lane_sh(N, 2u), exl3_lane_sh(N, 3u), exl3_lane_sh(N, 4u), exl3_lane_sh(N, 5u), exl3_lane_sh(N, 6u), exl3_lane_sh(N, 7u)};
+    \\constexpr uint sh[8] = {trellis_lane_sh(N, 0u), trellis_lane_sh(N, 1u), trellis_lane_sh(N, 2u), trellis_lane_sh(N, 3u), trellis_lane_sh(N, 4u), trellis_lane_sh(N, 5u), trellis_lane_sh(N, 6u), trellis_lane_sh(N, 7u)};
     \\
 ;
 
@@ -878,8 +878,8 @@ fn groupLadder(comptime g: u32, comptime body: fn (comptime u32, comptime []cons
 /// One funnel iteration (two k-tiles, `OTPT` output tiles) over `mc` members; `member_ptr`
 /// points at member j's inputs for this iteration's first k-tile.
 fn groupFunnelStep(comptime size: u32, comptime mc: []const u8, comptime member_ptr: []const u8) []const u8 {
-    const loads = "exl3_lane_bits<N> merged[2][OTPT_CAP];\n" ++
-        \\if constexpr (exl3_use_p2(N)) {
+    const loads = "trellis_lane_bits<N> merged[2][OTPT_CAP];\n" ++
+        \\if constexpr (trellis_use_p2(N)) {
         \\  uint2 p2raw[2][OTPT_CAP];
         \\  #pragma clang loop unroll(full)
         \\  for (uint u = 0u; u < 2u; u++) {
@@ -887,7 +887,7 @@ fn groupFunnelStep(comptime size: u32, comptime mc: []const u8, comptime member_
         \\    for (uint o = 0u; o < OTPT_CAP; o++) {
         \\      if (o >= uint(OTPT)) break;
         \\      const device uint *words = wp + u * SGS * OT * PACKED_W + o * PACKED_W;
-        \\      p2raw[u][o] = exl3_p2_load<N>(words, lane);
+        \\      p2raw[u][o] = trellis_p2_load<N>(words, lane);
         \\    }
         \\  }
         \\  #pragma clang loop unroll(full)
@@ -895,7 +895,7 @@ fn groupFunnelStep(comptime size: u32, comptime mc: []const u8, comptime member_
         \\    #pragma clang loop unroll(full)
         \\    for (uint o = 0u; o < OTPT_CAP; o++) {
         \\      if (o >= uint(OTPT)) break;
-        \\      merged[u][o] = exl3_p2_finish<N>(p2raw[u][o], lane);
+        \\      merged[u][o] = trellis_p2_finish<N>(p2raw[u][o], lane);
         \\    }
         \\  }
         \\} else {
@@ -905,7 +905,7 @@ fn groupFunnelStep(comptime size: u32, comptime mc: []const u8, comptime member_
         \\    for (uint o = 0u; o < OTPT_CAP; o++) {
         \\      if (o >= uint(OTPT)) break;
         \\      const device uint *words = wp + u * SGS * OT * PACKED_W + o * PACKED_W;
-        \\      merged[u][o] = exl3_lane<N>(words, lane);
+        \\      merged[u][o] = trellis_lane<N>(words, lane);
         \\    }
         \\  }
         \\}
@@ -920,7 +920,7 @@ fn groupFunnelStep(comptime size: u32, comptime mc: []const u8, comptime member_
         \\    if (o >= uint(OTPT)) break;
         \\    #pragma clang loop unroll(full)
         \\    for (uint p = 0u; p < 4u; p++) {
-        \\      wq[u][o][p] = exl3_decode2(uint2(exl3_lane_word(merged[u][o], sh[p * 2u]), exl3_lane_word(merged[u][o], sh[p * 2u + 1u])) & uint2(EXL3_WIN_MASK_N(N)));
+        \\      wq[u][o][p] = trellis_decode2(uint2(trellis_lane_word(merged[u][o], sh[p * 2u]), trellis_lane_word(merged[u][o], sh[p * 2u + 1u])) & uint2(TRELLIS_WIN_MASK_N(N)));
         \\    }
         \\  }
         \\}
@@ -961,8 +961,8 @@ fn groupFunnelStep(comptime size: u32, comptime mc: []const u8, comptime member_
         \\    if (o >= uint(OTPT)) break;
         \\    #pragma clang loop unroll(full)
         \\    for (uint p = 0u; p < 4u; p++) {
-        \\      const uint2 cw = uint2(exl3_lane_word(merged[u][o], sh[p * 2u]), exl3_lane_word(merged[u][o], sh[p * 2u + 1u])) & uint2(EXL3_WIN_MASK_N(N));
-        \\      const float2 w = exl3_decode2(cw);
+        \\      const uint2 cw = uint2(trellis_lane_word(merged[u][o], sh[p * 2u]), trellis_lane_word(merged[u][o], sh[p * 2u + 1u])) & uint2(TRELLIS_WIN_MASK_N(N));
+        \\      const float2 w = trellis_decode2(cw);
         \\      const uint ai = p & 2u;
         \\
     ++ "      #pragma clang loop unroll(full)\n      for (uint j = 0u; j < " ++ mc ++ "; j++) {\n" ++
@@ -1017,7 +1017,7 @@ fn groupEpilogue(comptime size: u32, comptime mc: []const u8, comptime y_at: []c
         \\    sum += partial[((j * uint(OTPT) + o) * SGS + g) * 16u + e];
         \\  }
         \\
-    ++ "  " ++ y_at ++ " = " ++ cast ++ "(exl3_out(sum));\n" ++
+    ++ "  " ++ y_at ++ " = " ++ cast ++ "(trellis_out(sum));\n" ++
         \\}
         \\
     ++ (if (trailing_barrier) "threadgroup_barrier(mem_flags::mem_threadgroup);\n" else "");
@@ -1206,9 +1206,9 @@ fn g24Rung(comptime is_pair: bool) fn (comptime u32, comptime []const u8) []cons
                 const tail = if (is_pair) "if (proj == 0u) threadgroup_barrier(mem_flags::mem_threadgroup);\n}\n" else "";
                 const idx = if (size == 1) "members[0]" else "mj";
                 const store = if (is_pair)
-                    "*(device float4 *)(y + (size_t)(" ++ idx ++ " * uint(NSPLIT) + split) * (size_t)(ODIM) + (ot + o) * TILE + q * 4u) = float4(exl3_out(sum.x), exl3_out(sum.y), exl3_out(sum.z), exl3_out(sum.w));"
+                    "*(device float4 *)(y + (size_t)(" ++ idx ++ " * uint(NSPLIT) + split) * (size_t)(ODIM) + (ot + o) * TILE + q * 4u) = float4(trellis_out(sum.x), trellis_out(sum.y), trellis_out(sum.z), trellis_out(sum.w));"
                 else
-                    "*(device half4 *)(y + (size_t)" ++ idx ++ " * (size_t)(ODIM) + (ot + o) * TILE + q * 4u) = half4(exl3_out(sum.x), exl3_out(sum.y), exl3_out(sum.z), exl3_out(sum.w));";
+                    "*(device half4 *)(y + (size_t)" ++ idx ++ " * (size_t)(ODIM) + (ot + o) * TILE + q * 4u) = half4(trellis_out(sum.x), trellis_out(sum.y), trellis_out(sum.z), trellis_out(sum.w));";
                 if (size == 1) {
                     const pp = if (is_pair) "prep + ((size_t)members[0] * 2u + (size_t)proj) * uint(IDIM) + " ++ tk_expr ++ " * TILE + (lane & 3u) * 4u" else "middle + (size_t)members[0] * uint(IDIM) + tk_off * TILE + (lane & 3u) * 4u";
                     return head ++ "float acc[OTPT_CAP][4] = {};\nconst device half *pp = " ++ pp ++ ";\n" ++ preparedFunnelSingle(tk_base, tk_end) ++ fastEpilogueSingle(false, false, store) ++ tail;
@@ -1569,14 +1569,14 @@ const COOP_OUTPUTS_SOURCE: [:0]const u8 =
     \\const size_t expert_stride = (size_t)IT * (size_t)OT * (size_t)N;
     \\const device uint* wp = (const device uint*)(trellis + (size_t)uint(slots[slot]) * expert_stride) + ((size_t)sg * (size_t)OT + ot) * PACKED_W;
     \\const device half* xp = x + (size_t)slot * (size_t)(IDIM) + sg * TILE + (lane & 3u) * 4u;
-    \\constexpr uint sh[8] = {exl3_lane_sh(N, 0u), exl3_lane_sh(N, 1u), exl3_lane_sh(N, 2u), exl3_lane_sh(N, 3u), exl3_lane_sh(N, 4u), exl3_lane_sh(N, 5u), exl3_lane_sh(N, 6u), exl3_lane_sh(N, 7u)};
+    \\constexpr uint sh[8] = {trellis_lane_sh(N, 0u), trellis_lane_sh(N, 1u), trellis_lane_sh(N, 2u), trellis_lane_sh(N, 3u), trellis_lane_sh(N, 4u), trellis_lane_sh(N, 5u), trellis_lane_sh(N, 6u), trellis_lane_sh(N, 7u)};
     \\for (uint tk = sg; tk < IT; tk += 2u * SGS) {
-    \\  exl3_lane_bits<N> merged[2][grouped_rows ? 1 : 2];
+    \\  trellis_lane_bits<N> merged[2][grouped_rows ? 1 : 2];
     \\  #pragma clang loop unroll(full)
     \\  for (uint u = 0u; u < 2u; u++) {
     \\    #pragma clang loop unroll(full)
     \\    for (uint o = 0u; o < (grouped_rows ? 1u : 2u); o++) {
-    \\      merged[u][o] = exl3_lane<N>(wp + u * SGS * OT * PACKED_W + o * PACKED_W, lane);
+    \\      merged[u][o] = trellis_lane<N>(wp + u * SGS * OT * PACKED_W + o * PACKED_W, lane);
     \\    }
     \\  }
     \\  #pragma clang loop unroll(full)
@@ -1591,8 +1591,8 @@ const COOP_OUTPUTS_SOURCE: [:0]const u8 =
     \\        }
     \\        #pragma clang loop unroll(full)
     \\        for (uint p = 0u; p < 4u; p++) {
-    \\          const uint2 cw = uint2(exl3_lane_word(merged[u][0], sh[p * 2u]), exl3_lane_word(merged[u][0], sh[p * 2u + 1u])) & uint2(EXL3_WIN_MASK_N(N));
-    \\          const float2 w = exl3_decode2(cw);
+    \\          const uint2 cw = uint2(trellis_lane_word(merged[u][0], sh[p * 2u]), trellis_lane_word(merged[u][0], sh[p * 2u + 1u])) & uint2(TRELLIS_WIN_MASK_N(N));
+    \\          const float2 w = trellis_decode2(cw);
     \\          #pragma clang loop unroll(full)
     \\          for (uint r = 0u; r < outputs; r++) {
     \\            const half2 in2 = (p & 1u) == 0u ? input[r].xy : input[r].zw;
@@ -1609,8 +1609,8 @@ const COOP_OUTPUTS_SOURCE: [:0]const u8 =
     \\        }
     \\        #pragma clang loop unroll(full)
     \\        for (uint p = 0u; p < 4u; p++) {
-    \\          const uint2 cw = uint2(exl3_lane_word(merged[u][0], sh[p * 2u]), exl3_lane_word(merged[u][0], sh[p * 2u + 1u])) & uint2(EXL3_WIN_MASK_N(N));
-    \\          const float2 w = exl3_decode2(cw);
+    \\          const uint2 cw = uint2(trellis_lane_word(merged[u][0], sh[p * 2u]), trellis_lane_word(merged[u][0], sh[p * 2u + 1u])) & uint2(TRELLIS_WIN_MASK_N(N));
+    \\          const float2 w = trellis_decode2(cw);
     \\          #pragma clang loop unroll(full)
     \\          for (uint r = 0u; r < outputs; r++) {
     \\            acc[r][p * 2u] = fma(input[r][(p * 2u) & 3u], w.x, acc[r][p * 2u]);
@@ -1625,8 +1625,8 @@ const COOP_OUTPUTS_SOURCE: [:0]const u8 =
     \\      for (uint o = 0u; o < 2u; o++) {
     \\        #pragma clang loop unroll(full)
     \\        for (uint p = 0u; p < 4u; p++) {
-    \\          const uint2 cw = uint2(exl3_lane_word(merged[u][o], sh[p * 2u]), exl3_lane_word(merged[u][o], sh[p * 2u + 1u])) & uint2(EXL3_WIN_MASK_N(N));
-    \\          const float2 w = exl3_decode2(cw);
+    \\          const uint2 cw = uint2(trellis_lane_word(merged[u][o], sh[p * 2u]), trellis_lane_word(merged[u][o], sh[p * 2u + 1u])) & uint2(TRELLIS_WIN_MASK_N(N));
+    \\          const float2 w = trellis_decode2(cw);
     \\          acc[o][p * 2u] = fma(ins[p * 2u], w.x, acc[o][p * 2u]);
     \\          acc[o][p * 2u + 1u] = fma(ins[p * 2u + 1u], w.y, acc[o][p * 2u + 1u]);
     \\        }
@@ -1662,7 +1662,7 @@ const COOP_OUTPUTS_SOURCE: [:0]const u8 =
     \\        }
     \\      }
     \\      const uint row = slot + (grouped_rows ? o : 0u);
-    \\      if (!grouped_rows || row < row_count) y[(size_t)row * (size_t)(ODIM) + (ot + (grouped_rows ? 0u : o)) * TILE + lid] = half(exl3_out(sum));
+    \\      if (!grouped_rows || row < row_count) y[(size_t)row * (size_t)(ODIM) + (ot + (grouped_rows ? 0u : o)) * TILE + lid] = half(trellis_out(sum));
     \\    }
     \\  }
     \\} else {
@@ -1682,7 +1682,7 @@ const COOP_OUTPUTS_SOURCE: [:0]const u8 =
     \\      }
     \\    }
     \\    const uint row = slot + (grouped_rows ? o : 0u);
-    \\    if (!grouped_rows || row < row_count) y[(size_t)row * (size_t)(ODIM) + (ot + (grouped_rows ? 0u : o)) * TILE + c] = half(exl3_out(sum));
+    \\    if (!grouped_rows || row < row_count) y[(size_t)row * (size_t)(ODIM) + (ot + (grouped_rows ? 0u : o)) * TILE + c] = half(trellis_out(sum));
     \\  }
     \\}
 ;
@@ -1704,7 +1704,7 @@ test "pairPreparedGroupedSource keeps the unrolled two-output-tile body for g ==
     const src = comptime pairPreparedGroupedSource(2);
     try t.expect(std.mem.indexOf(u8, src, "OTPT_CAP") != null);
     try t.expect(std.mem.indexOf(u8, src, "for (uint tile") == null);
-    try t.expect(std.mem.indexOf(u8, src, "exl3_use_p1_4grp") != null);
+    try t.expect(std.mem.indexOf(u8, src, "trellis_use_p1_4grp") != null);
     const low = comptime pairPreparedGroupedLowRegSource(2);
     try t.expect(std.mem.indexOf(u8, low, "for (uint tile") != null);
 }

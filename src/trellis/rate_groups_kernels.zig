@@ -2226,7 +2226,7 @@ test "mixedSourceNsg, mixedGroupedSourceNsg, retile, and residentBody preserve a
                 const limit: c_int = if (kind == .down) 7 else 0;
                 const src = try mixedSourceNsg(alloc, kind, cls, limit, tm, nsg);
                 defer alloc.free(src);
-                if (kind == .pair_prepared or kind == .down_prepared) try t.expect(std.mem.indexOf(u8, src, "exl3_use_p1_4grp") != null);
+                if (kind == .pair_prepared or kind == .down_prepared) try t.expect(std.mem.indexOf(u8, src, "trellis_use_p1_4grp") != null);
                 if (nsg) try t.expect(std.mem.indexOf(u8, src, "uint(NSG)") != null);
                 const res = try residentBody(alloc, src, .mixed(kind, 0, !tm, tm));
                 defer alloc.free(res);
@@ -2241,7 +2241,7 @@ test "mixedSourceNsg, mixedGroupedSourceNsg, retile, and residentBody preserve a
                 for ([_]bool{ false, true }) |nsg| {
                     const gx = try mixedGroupedSourceNsg(alloc, kind, cls, grp, tm, true, false, nsg);
                     defer alloc.free(gx);
-                    try t.expect(std.mem.indexOf(u8, gx, "exl3_use_p1_4grp") != null);
+                    try t.expect(std.mem.indexOf(u8, gx, "trellis_use_p1_4grp") != null);
                     if (nsg) try t.expect(std.mem.indexOf(u8, gx, "uint(NSG)") != null);
                     const res = try residentBody(alloc, gx, .mixed(kind, grp, !tm, tm));
                     defer alloc.free(res);

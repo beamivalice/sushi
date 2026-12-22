@@ -611,29 +611,29 @@ pub const DENSE_ROW32_I8_SOURCE: [:0]const u8 =
     \\    const float4 sv = float4(float(sv_g[0]), float(sv_g[32]), float(sv_g[64]), float(sv_g[96]));
     \\    for (uint lr = sg; lr < uint(ROWS); lr += 8u) {
     \\      const threadgroup float *pr = ep + lr * 128u + lane;
-    \\      const float4 v = exl3_h128(float4(pr[0], pr[32], pr[64], pr[96]), lane);
+    \\      const float4 v = trellis_h128(float4(pr[0], pr[32], pr[64], pr[96]), lane);
     \\      const size_t yoff = (size_t)(row_base + lr) * (size_t)ODIM + ob_col;
-    \\      exl3_store(y + yoff, v.x * psc * sv.x);
-    \\      exl3_store(y + yoff + 32u, v.y * psc * sv.y);
-    \\      exl3_store(y + yoff + 64u, v.z * psc * sv.z);
-    \\      exl3_store(y + yoff + 96u, v.w * psc * sv.w);
+    \\      trellis_store(y + yoff, v.x * psc * sv.x);
+    \\      trellis_store(y + yoff + 32u, v.y * psc * sv.y);
+    \\      trellis_store(y + yoff + 64u, v.z * psc * sv.z);
+    \\      trellis_store(y + yoff + 96u, v.w * psc * sv.w);
     \\    }
     \\  } else {
     \\    if (uint(origin.y) < uint(ROWS)) {
     \\      const size_t y0 = (size_t)((row_base + uint(origin.y)) * uint(NSPLIT) + split) * (size_t)ODIM + ob * 128u + col_off;
     \\      const float4 s0v = acc0 * sw_f32;
-    \\      exl3_store(y + y0 + 0u, s0v.x);
-    \\      exl3_store(y + y0 + 1u, s0v.y);
-    \\      exl3_store(y + y0 + 2u, s0v.z);
-    \\      exl3_store(y + y0 + 3u, s0v.w);
+    \\      trellis_store(y + y0 + 0u, s0v.x);
+    \\      trellis_store(y + y0 + 1u, s0v.y);
+    \\      trellis_store(y + y0 + 2u, s0v.z);
+    \\      trellis_store(y + y0 + 3u, s0v.w);
     \\    }
     \\    if (uint(origin.y) + 8u < uint(ROWS)) {
     \\      const size_t y1 = (size_t)((row_base + uint(origin.y) + 8u) * uint(NSPLIT) + split) * (size_t)ODIM + ob * 128u + col_off;
     \\      const float4 s1v = acc1 * sw_f32;
-    \\      exl3_store(y + y1 + 0u, s1v.x);
-    \\      exl3_store(y + y1 + 1u, s1v.y);
-    \\      exl3_store(y + y1 + 2u, s1v.z);
-    \\      exl3_store(y + y1 + 3u, s1v.w);
+    \\      trellis_store(y + y1 + 0u, s1v.x);
+    \\      trellis_store(y + y1 + 1u, s1v.y);
+    \\      trellis_store(y + y1 + 2u, s1v.z);
+    \\      trellis_store(y + y1 + 3u, s1v.w);
     \\    }
     \\  }
     \\} else {
@@ -708,46 +708,46 @@ pub const DENSE_ROW32_I8_SOURCE: [:0]const u8 =
     \\      threadgroup_barrier(mem_flags::mem_threadgroup);
     \\      for (uint lr = sg; lr < pass_rows; lr += 8u) {
     \\        const threadgroup float *pr = ep + lr * 128u + lane;
-    \\        const float4 v = exl3_h128(float4(pr[0], pr[32], pr[64], pr[96]), lane);
+    \\        const float4 v = trellis_h128(float4(pr[0], pr[32], pr[64], pr[96]), lane);
     \\        const size_t yoff = (size_t)(row_base + r_base + lr) * (size_t)ODIM + ob_col;
-    \\        exl3_store(y + yoff, v.x * psc * sv.x);
-    \\        exl3_store(y + yoff + 32u, v.y * psc * sv.y);
-    \\        exl3_store(y + yoff + 64u, v.z * psc * sv.z);
-    \\        exl3_store(y + yoff + 96u, v.w * psc * sv.w);
+    \\        trellis_store(y + yoff, v.x * psc * sv.x);
+    \\        trellis_store(y + yoff + 32u, v.y * psc * sv.y);
+    \\        trellis_store(y + yoff + 64u, v.z * psc * sv.z);
+    \\        trellis_store(y + yoff + 96u, v.w * psc * sv.w);
     \\      }
     \\    }
     \\  } else {
     \\    if (uint(origin.y) < uint(ROWS)) {
     \\      const size_t y0 = (size_t)((row_base + uint(origin.y)) * uint(NSPLIT) + split) * (size_t)ODIM + ob * 128u + col_off;
     \\      const float4 s0v = acc0 * sw_f32;
-    \\      exl3_store(y + y0 + 0u, s0v.x);
-    \\      exl3_store(y + y0 + 1u, s0v.y);
-    \\      exl3_store(y + y0 + 2u, s0v.z);
-    \\      exl3_store(y + y0 + 3u, s0v.w);
+    \\      trellis_store(y + y0 + 0u, s0v.x);
+    \\      trellis_store(y + y0 + 1u, s0v.y);
+    \\      trellis_store(y + y0 + 2u, s0v.z);
+    \\      trellis_store(y + y0 + 3u, s0v.w);
     \\    }
     \\    if (uint(origin.y) + 8u < uint(ROWS)) {
     \\      const size_t y1 = (size_t)((row_base + uint(origin.y) + 8u) * uint(NSPLIT) + split) * (size_t)ODIM + ob * 128u + col_off;
     \\      const float4 s1v = acc1 * sw_f32;
-    \\      exl3_store(y + y1 + 0u, s1v.x);
-    \\      exl3_store(y + y1 + 1u, s1v.y);
-    \\      exl3_store(y + y1 + 2u, s1v.z);
-    \\      exl3_store(y + y1 + 3u, s1v.w);
+    \\      trellis_store(y + y1 + 0u, s1v.x);
+    \\      trellis_store(y + y1 + 1u, s1v.y);
+    \\      trellis_store(y + y1 + 2u, s1v.z);
+    \\      trellis_store(y + y1 + 3u, s1v.w);
     \\    }
     \\    if (uint(origin.y) + 16u < uint(ROWS)) {
     \\      const size_t y2 = (size_t)((row_base + uint(origin.y) + 16u) * uint(NSPLIT) + split) * (size_t)ODIM + ob * 128u + col_off;
     \\      const float4 s2v = acc2 * sw_f32;
-    \\      exl3_store(y + y2 + 0u, s2v.x);
-    \\      exl3_store(y + y2 + 1u, s2v.y);
-    \\      exl3_store(y + y2 + 2u, s2v.z);
-    \\      exl3_store(y + y2 + 3u, s2v.w);
+    \\      trellis_store(y + y2 + 0u, s2v.x);
+    \\      trellis_store(y + y2 + 1u, s2v.y);
+    \\      trellis_store(y + y2 + 2u, s2v.z);
+    \\      trellis_store(y + y2 + 3u, s2v.w);
     \\    }
     \\    if (uint(origin.y) + 24u < uint(ROWS)) {
     \\      const size_t y3 = (size_t)((row_base + uint(origin.y) + 24u) * uint(NSPLIT) + split) * (size_t)ODIM + ob * 128u + col_off;
     \\      const float4 s3v = acc3 * sw_f32;
-    \\      exl3_store(y + y3 + 0u, s3v.x);
-    \\      exl3_store(y + y3 + 1u, s3v.y);
-    \\      exl3_store(y + y3 + 2u, s3v.z);
-    \\      exl3_store(y + y3 + 3u, s3v.w);
+    \\      trellis_store(y + y3 + 0u, s3v.x);
+    \\      trellis_store(y + y3 + 1u, s3v.y);
+    \\      trellis_store(y + y3 + 2u, s3v.z);
+    \\      trellis_store(y + y3 + 3u, s3v.w);
     \\    }
     \\  }
     \\}
@@ -808,7 +808,7 @@ pub const ROWS_NAX_I8_SINGLE_SOURCE: [:0]const u8 =
     \\
 ++ i8Load4Block("x_pre") ++
     \\
-    \\    const float4 v = exl3_h128(float4(x0 * sh.x, x1 * sh.y, x2 * sh.z, x3 * sh.w), lane);
+    \\    const float4 v = trellis_h128(float4(x0 * sh.x, x1 * sh.y, x2 * sh.z, x3 * sh.w), lane);
     \\    const float va = max(max(metal::abs(v.x), metal::abs(v.y)), max(metal::abs(v.z), metal::abs(v.w)));
     \\    const bool fin = (simd_sum(uint(!metal::isfinite(va))) == 0u);
     \\    const float vm = simd_max(va);
@@ -886,30 +886,30 @@ pub const ROWS_NAX_I8_SINGLE_SOURCE: [:0]const u8 =
     \\    threadgroup_barrier(mem_flags::mem_threadgroup);
     \\    for (uint lr = sg; lr < pass_rows; lr += 8u) {
     \\      const threadgroup float *pr = tgm.ep + lr * 128u + lane;
-    \\      const float4 v = exl3_h128(float4(pr[0], pr[32], pr[64], pr[96]), lane);
+    \\      const float4 v = trellis_h128(float4(pr[0], pr[32], pr[64], pr[96]), lane);
     \\      const size_t yoff = (size_t)(row_base + r_base + lr) * (size_t)ODIM + ob_col;
-    \\      exl3_store(y + yoff, v.x * psc * sv.x);
-    \\      exl3_store(y + yoff + 32u, v.y * psc * sv.y);
-    \\      exl3_store(y + yoff + 64u, v.z * psc * sv.z);
-    \\      exl3_store(y + yoff + 96u, v.w * psc * sv.w);
+    \\      trellis_store(y + yoff, v.x * psc * sv.x);
+    \\      trellis_store(y + yoff + 32u, v.y * psc * sv.y);
+    \\      trellis_store(y + yoff + 64u, v.z * psc * sv.z);
+    \\      trellis_store(y + yoff + 96u, v.w * psc * sv.w);
     \\    }
     \\  }
     \\} else {
     \\  if (uint(origin.y) < uint(ROWS)) {
     \\    const size_t y0 = (size_t)((row_base + uint(origin.y)) * uint(NSPLIT) + split) * (size_t)ODIM + ob * 128u + col_off;
-    \\    for (uint c = 0u; c < 4u; c++) exl3_store(y + y0 + c, acc[c] * sw_f32);
+    \\    for (uint c = 0u; c < 4u; c++) trellis_store(y + y0 + c, acc[c] * sw_f32);
     \\  }
     \\  if (uint(origin.y) + 8u < uint(ROWS)) {
     \\    const size_t y1 = (size_t)((row_base + uint(origin.y) + 8u) * uint(NSPLIT) + split) * (size_t)ODIM + ob * 128u + col_off;
-    \\    for (uint c = 0u; c < 4u; c++) exl3_store(y + y1 + c, acc[4u + c] * sw_f32);
+    \\    for (uint c = 0u; c < 4u; c++) trellis_store(y + y1 + c, acc[4u + c] * sw_f32);
     \\  }
     \\  if (uint(origin.y) + 16u < uint(ROWS)) {
     \\    const size_t y2 = (size_t)((row_base + uint(origin.y) + 16u) * uint(NSPLIT) + split) * (size_t)ODIM + ob * 128u + col_off;
-    \\    for (uint c = 0u; c < 4u; c++) exl3_store(y + y2 + c, acc[8u + c] * sw_f32);
+    \\    for (uint c = 0u; c < 4u; c++) trellis_store(y + y2 + c, acc[8u + c] * sw_f32);
     \\  }
     \\  if (uint(origin.y) + 24u < uint(ROWS)) {
     \\    const size_t y3 = (size_t)((row_base + uint(origin.y) + 24u) * uint(NSPLIT) + split) * (size_t)ODIM + ob * 128u + col_off;
-    \\    for (uint c = 0u; c < 4u; c++) exl3_store(y + y3 + c, acc[12u + c] * sw_f32);
+    \\    for (uint c = 0u; c < 4u; c++) trellis_store(y + y3 + c, acc[12u + c] * sw_f32);
     \\  }
     \\}
 ;

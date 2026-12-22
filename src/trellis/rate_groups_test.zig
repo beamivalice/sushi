@@ -684,7 +684,7 @@ test "exl3 rate groups: post-SiLU clamped SwiGLU limit=7 distinguishes gate>7 fr
                 try t.expect(pv[dim] > rv[dim] + 0.005);
             }
 
-            // 2. midMixed (`sushi_exl3_rg_mid_pclamp7` vs `sushi_exl3_rg_mid_clamp7`).
+            // 2. midMixed (`sushi_trellis_rg_mid_pclamp7` vs `sushi_trellis_rg_mid_clamp7`).
             const nsplit = kernels.pairSplitCountFor(512);
             const ig_f = try alloc.alloc(f32, nslots * nsplit * dim);
             const iu_f = try alloc.alloc(f32, nslots * nsplit * dim);
@@ -2632,7 +2632,7 @@ test "exl3 rate groups: shared_trellis 4-SG reduce matches gated separate reduce
                 inline for (.{ "ODIM", "ROWS", "NSPLIT", "SB1", "SB2", "SB3" }, .{ dim, rows, nsplit, dim, dim, dim }) |nm, val|
                     try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(fin_cfg, nm, val));
                 var fin_k_slot: ?mlx.mlx_fast_metal_kernel = null;
-                const fin_k = try kernels.getNamedKernel(&fin_k_slot, "sushi_exl3_rows_finish", &.{ "part", "svh" }, &.{"y"}, project_rows.ROWS_FINISH_SOURCE, project_rows.ROWS_HELPERS);
+                const fin_k = try kernels.getNamedKernel(&fin_k_slot, "sushi_trellis_rows_finish", &.{ "part", "svh" }, &.{"y"}, project_rows.ROWS_FINISH_SOURCE, project_rows.ROWS_HELPERS);
                 defer _ = mlx.mlx_fast_metal_kernel_free(fin_k);
                 const fin_ov = try kernels.applyOuts(s, fin_k, &.{ spart, ssvh }, fin_cfg, 1);
                 defer _ = mlx.mlx_vector_array_free(fin_ov);
@@ -5919,7 +5919,7 @@ test "exl3 rate groups: non-NAX shared expert keeps 1..8 bit-exact and runs sing
             }
         }
 
-        // Odd tail row (`rows = 11`) with a lane-first (`pair1`) shared bank covers `EXL3_LANE_FIRST == 1u`
+        // Odd tail row (`rows = 11`) with a lane-first (`pair1`) shared bank covers `TRELLIS_LANE_FIRST == 1u`
         // across both `fz_pair_g2_smat` and `fz_down_g2_smat`.
         var se_pair1 = se;
         se_pair1.dec = dec;

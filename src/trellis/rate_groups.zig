@@ -569,7 +569,7 @@ fn mixedKernel(kind: rg_kernels.Kind, classes: []const rg_kernels.RateClass, lim
     defer alloc.free(src);
     var name: std.ArrayList(u8) = .empty;
     defer name.deinit(alloc);
-    try name.print(alloc, "sushi_exl3_rg_{s}_{s}_w{d}", .{ @tagName(kind), @tagName(dec.codebook), dec.window.key() });
+    try name.print(alloc, "sushi_trellis_rg_{s}_{s}_w{d}", .{ @tagName(kind), @tagName(dec.codebook), dec.window.key() });
     if (group > 0) try name.print(alloc, "_g{d}", .{group});
     if (dec.codebook.tabledHashMask()) try name.print(alloc, "_t{s}", .{codebook_tables.tables[dec.table.?].digest});
     for (classes) |c| try name.print(alloc, "_{d}x{d}", .{ c.gate, c.up });
@@ -736,9 +736,9 @@ fn midMixedSlots(s: mlx.mlx_stream, inner: [2]mlx.mlx_array, rb: *const Ragged, 
         const suffix = if (rb.inter_lo != null) "_resident" else "";
         var name_buf: [64]u8 = undefined;
         const name = if (limit < 0)
-            try std.fmt.bufPrint(&name_buf, "sushi_exl3_rg_mid_pclamp{d}{s}\x00", .{ @abs(limit), suffix })
+            try std.fmt.bufPrint(&name_buf, "sushi_trellis_rg_mid_pclamp{d}{s}\x00", .{ @abs(limit), suffix })
         else
-            try std.fmt.bufPrint(&name_buf, "sushi_exl3_rg_mid_clamp{d}{s}\x00", .{ limit, suffix });
+            try std.fmt.bufPrint(&name_buf, "sushi_trellis_rg_mid_clamp{d}{s}\x00", .{ limit, suffix });
         slot.limit = limit;
         slot.kernel = try kernels.getNamedKernel(&slot.kernel, @ptrCast(name.ptr), &.{ "ig", "iu", "svhg", "svhu", "suhd", "slots" }, &.{"prepared"}, src, "");
     }
@@ -1226,7 +1226,7 @@ pub fn buildStage(gpa: std.mem.Allocator, k: FuseKey) !FusedStage {
     const src = if (resident) try rg_kernels.residentBody(alloc, full, rules) else full;
     const head = try fuse.header(alloc, a, b);
     var name: std.ArrayList(u8) = .empty;
-    try name.print(alloc, "sushi_exl3_fz_{s}_{s}_w{d}", .{ @tagName(k.stage), @tagName(k.dec.codebook), k.dec.window.key() });
+    try name.print(alloc, "sushi_trellis_fz_{s}_{s}_w{d}", .{ @tagName(k.stage), @tagName(k.dec.codebook), k.dec.window.key() });
     if (k.dec.codebook.tabledHashMask()) try name.print(alloc, "_t{s}", .{codebook_tables.tables[k.dec.table.?].digest});
     try name.print(alloc, "_s{s}_w{d}_n{d}", .{ @tagName(k.sdec.codebook), k.sdec.window.key(), k.sn });
     if (k.sdec.codebook.tabledHashMask()) try name.print(alloc, "_t{s}", .{codebook_tables.tables[k.sdec.table.?].digest});
@@ -1340,7 +1340,7 @@ fn buildMidLoraStage(gpa: std.mem.Allocator, k: MidLoraKey) !FusedStage {
     };
     const src = try fuse.source(alloc, a, b);
     var name: std.ArrayList(u8) = .empty;
-    try name.appendSlice(alloc, if (k.shared_nax) "sushi_exl3_fz_mid_lora_snax" else "sushi_exl3_fz_mid_lora");
+    try name.appendSlice(alloc, if (k.shared_nax) "sushi_trellis_fz_mid_lora_snax" else "sushi_trellis_fz_mid_lora");
     if (k.limit < 0) try name.print(alloc, "_pclamp{d}", .{@abs(k.limit)}) else try name.print(alloc, "_clamp{d}", .{k.limit});
     try name.append(alloc, 0);
     var slot: ?mlx.mlx_fast_metal_kernel = null;
@@ -1415,18 +1415,18 @@ pub fn reduceFused(s: mlx.mlx_stream, down: mlx.mlx_array, rb: *const Ragged, sl
     const ins = [_]mlx.mlx_array{ down, rb.svh[2], slots, scores, sdown, se.bank.down.svh, try unitScore(s) };
     if (expand) |e| {
         const kernel = if (e.fp32)
-            try kernels.getNamedKernel(&fused_reduce_expand_fp32_kernel, "sushi_exl3_down_reduce_fused_expand_fp32", &.{ "inner", "svh", "slots", "sc", "s_inner", "s_svh", "unit", "x1", "post", "comb" }, &.{"y"}, reduce_expand_fp32_mlx, "")
+            try kernels.getNamedKernel(&fused_reduce_expand_fp32_kernel, "sushi_trellis_down_reduce_fused_expand_fp32", &.{ "inner", "svh", "slots", "sc", "s_inner", "s_svh", "unit", "x1", "post", "comb" }, &.{"y"}, reduce_expand_fp32_mlx, "")
         else
-            try kernels.getNamedKernel(&fused_reduce_expand_kernel, "sushi_exl3_down_reduce_fused_expand", &.{ "inner", "svh", "slots", "sc", "s_inner", "s_svh", "unit", "x1", "post", "comb" }, &.{"y"}, reduce_expand_mlx, "");
+            try kernels.getNamedKernel(&fused_reduce_expand_kernel, "sushi_trellis_down_reduce_fused_expand", &.{ "inner", "svh", "slots", "sc", "s_inner", "s_svh", "unit", "x1", "post", "comb" }, &.{"y"}, reduce_expand_mlx, "");
         const ov = try kernels.applyOuts(s, kernel, &(ins ++ [_]mlx.mlx_array{ e.x, e.post, e.comb }), cfg, 1);
         defer _ = mlx.mlx_vector_array_free(ov);
         return getOut(ov, 0);
     }
     const ov = if (redo) |r| blk: {
-        const kernel = try kernels.getNamedKernel(&fused_reduce_redo_kernel, "sushi_exl3_down_reduce_fused_shared_redo", &.{ "inner", "part", "redo", "svh", "slots", "sc", "s_inner", "s_svh", "unit" }, &.{"y"}, rg_kernels.REDUCE_FUSED_REDO_SOURCE, "");
+        const kernel = try kernels.getNamedKernel(&fused_reduce_redo_kernel, "sushi_trellis_down_reduce_fused_shared_redo", &.{ "inner", "part", "redo", "svh", "slots", "sc", "s_inner", "s_svh", "unit" }, &.{"y"}, rg_kernels.REDUCE_FUSED_REDO_SOURCE, "");
         break :blk try kernels.applyOuts(s, kernel, &.{ down, r.part, r.at, rb.svh[2], slots, scores, sdown, se.bank.down.svh, try unitScore(s) }, cfg, 1);
     } else blk: {
-        const kernel = try kernels.getNamedKernel(&fused_reduce_kernel, "sushi_exl3_down_reduce_fused_shared", &.{ "inner", "svh", "slots", "sc", "s_inner", "s_svh", "unit" }, &.{"y"}, rg_kernels.REDUCE_FUSED_SOURCE, "");
+        const kernel = try kernels.getNamedKernel(&fused_reduce_kernel, "sushi_trellis_down_reduce_fused_shared", &.{ "inner", "svh", "slots", "sc", "s_inner", "s_svh", "unit" }, &.{"y"}, rg_kernels.REDUCE_FUSED_SOURCE, "");
         break :blk try kernels.applyOuts(s, kernel, &ins, cfg, 1);
     };
     defer _ = mlx.mlx_vector_array_free(ov);
@@ -1487,7 +1487,7 @@ fn reduceFusedLora(
     if (expand) |e| {
         const kernel = try kernels.getNamedKernel(
             &fused_reduce_expand_lora_kernel,
-            "sushi_exl3_down_reduce_fused_expand_lora",
+            "sushi_trellis_down_reduce_fused_expand_lora",
             &.{ "inner", "svh", "slots", "sc", "s_inner", "s_svh", "unit", "x1", "post", "comb", "mid_d", "b_d", "scale_d", "lora_flags", "rd" },
             &.{"y"},
             rg_kernels.REDUCE_EXPAND_LORA_SOURCE,
@@ -1499,7 +1499,7 @@ fn reduceFusedLora(
     }
     const kernel = try kernels.getNamedKernel(
         &fused_reduce_lora_kernel,
-        "sushi_exl3_down_reduce_fused_shared_lora",
+        "sushi_trellis_down_reduce_fused_shared_lora",
         &.{ "inner", "svh", "slots", "sc", "s_inner", "s_svh", "unit", "mid_d", "b_d", "scale_d", "lora_flags", "rd" },
         &.{"y"},
         rg_kernels.REDUCE_FUSED_LORA_SOURCE,
@@ -2356,8 +2356,8 @@ fn logEngaged(arm: enum { decode, prefill }, rb: *const Ragged, pair: usize, dow
     engaged[@backingInt(arm)] = true;
     if (@import("builtin").is_test) return;
     switch (arm) {
-        .decode => log.info("[exl3-groups] decode engaged groups={d} pair classes={d} down classes={d}\n", .{ rb.count, pair, down }),
-        .prefill => log.info("[exl3-groups] prefill engaged groups={d}, one GEMM per group\n", .{rb.count}),
+        .decode => log.info("[trellis-groups] decode engaged groups={d} pair classes={d} down classes={d}\n", .{ rb.count, pair, down }),
+        .prefill => log.info("[trellis-groups] prefill engaged groups={d}, one GEMM per group\n", .{rb.count}),
     }
 }
 
@@ -2617,7 +2617,7 @@ pub fn sortAndWindows(s: mlx.mlx_stream, rb: *const Ragged, slots: mlx.mlx_array
         sort_hist_cfgs.put(c1_key, c);
         break :blk c;
     };
-    const k1 = try kernels.getNamedKernel(&sort_hist_kernel, "sushi_exl3_rg_sort_hist", &.{ "slots", "params" }, &.{"hist"}, rg_kernels.SORT_HIST_SOURCE, "");
+    const k1 = try kernels.getNamedKernel(&sort_hist_kernel, "sushi_trellis_rg_sort_hist", &.{ "slots", "params" }, &.{"hist"}, rg_kernels.SORT_HIST_SOURCE, "");
     const ov1 = try kernels.applyOuts(s, k1, &.{ slots, p1_arr }, c1, 1);
     defer _ = mlx.mlx_vector_array_free(ov1);
     const hist = try getOut(ov1, 0);
@@ -2636,7 +2636,7 @@ pub fn sortAndWindows(s: mlx.mlx_stream, rb: *const Ragged, slots: mlx.mlx_array
         sort_scan_cfgs.put(c2_key, c);
         break :blk c;
     };
-    const k2 = try kernels.getNamedKernel(&sort_scan_kernel, "sushi_exl3_rg_sort_scan", &.{ "hist", "meta", "params" }, &.{ "offsets", "starts", "nlives" }, rg_kernels.SORT_SCAN_SOURCE, "");
+    const k2 = try kernels.getNamedKernel(&sort_scan_kernel, "sushi_trellis_rg_sort_scan", &.{ "hist", "meta", "params" }, &.{ "offsets", "starts", "nlives" }, rg_kernels.SORT_SCAN_SOURCE, "");
     const ov2 = try kernels.applyOuts(s, k2, &.{ hist, rb.meta, p2_arr }, c2, 3);
     defer _ = mlx.mlx_vector_array_free(ov2);
     const offsets = try getOut(ov2, 0);
@@ -2665,7 +2665,7 @@ pub fn sortAndWindows(s: mlx.mlx_stream, rb: *const Ragged, slots: mlx.mlx_array
         sort_scatter_cfgs.put(c3_key, c);
         break :blk c;
     };
-    const k3 = try kernels.getNamedKernel(&sort_scatter_kernel, "sushi_exl3_rg_sort_scatter", &.{ "slots", "offsets", "meta", "params" }, &.{ "sorted", "order", "inverse", "local" }, rg_kernels.SORT_SCATTER_SOURCE, "");
+    const k3 = try kernels.getNamedKernel(&sort_scatter_kernel, "sushi_trellis_rg_sort_scatter", &.{ "slots", "offsets", "meta", "params" }, &.{ "sorted", "order", "inverse", "local" }, rg_kernels.SORT_SCATTER_SOURCE, "");
     const ov3 = try kernels.applyOuts(s, k3, &.{ slots, offsets, rb.meta, p1_arr }, c3, 4);
     defer _ = mlx.mlx_vector_array_free(ov3);
     out.sorted = try getOut(ov3, 0);
@@ -2722,7 +2722,7 @@ pub fn groupWindows(s: mlx.mlx_stream, rb: *const Ragged, sorted: mlx.mlx_array,
     };
     if (cast_sorted) try mlx.check(mlx.mlx_astype(&sorted_u32, sorted, .uint32, s));
     const eids_in = if (cast_sorted) sorted_u32 else sorted;
-    const kernel = try kernels.getNamedKernel(&group_window_kernel, "sushi_exl3_rg_windows", &.{ "eids", "order", "count", "meta" }, &.{ "starts", "nlives", "inverse", "local" }, rg_kernels.GROUP_WINDOW_SOURCE, "");
+    const kernel = try kernels.getNamedKernel(&group_window_kernel, "sushi_trellis_rg_windows", &.{ "eids", "order", "count", "meta" }, &.{ "starts", "nlives", "inverse", "local" }, rg_kernels.GROUP_WINDOW_SOURCE, "");
     const ov = try kernels.applyOuts(s, kernel, &.{ eids_in, order, count, rb.meta }, cfg, 4);
     defer _ = mlx.mlx_vector_array_free(ov);
     var out: GroupWindows = .{ .starts = .{ .ctx = null }, .nlives = .{ .ctx = null }, .inverse = .{ .ctx = null }, .local = .{ .ctx = null }, .per_all = per_all, .n = n };
@@ -2769,7 +2769,7 @@ fn combine(s: mlx.mlx_stream, planes: []const mlx.mlx_array, sorted: mlx.mlx_arr
             const alloc = std.heap.page_allocator;
             const src = try rg_kernels.combineSource(alloc, rg_kernels.COMBINE_PLANES, chained);
             defer alloc.free(src);
-            const name = try std.fmt.allocPrintSentinel(alloc, "sushi_exl3_rg_combine{s}", .{if (chained) "_chained" else ""}, 0);
+            const name = try std.fmt.allocPrintSentinel(alloc, "sushi_trellis_rg_combine{s}", .{if (chained) "_chained" else ""}, 0);
             defer alloc.free(name);
             var ins: [rg_kernels.COMBINE_PLANES + 3][*:0]const u8 = undefined;
             ins[0] = "eids";
@@ -3406,7 +3406,7 @@ fn prefillFused(stage: PrefillStage, g: PrefillGeo) !PrefillFused {
         const full = try fuse.sourceRuntime(alloc, p.a, p.b);
         const src = if (resident) try rg_kernels.residentPrefillMid(alloc, full) else full;
         const head = try fuse.header(alloc, p.a, p.b);
-        const name = try std.fmt.allocPrintSentinel(alloc, "sushi_exl3_fz_prefill_{s}{s}", .{ @tagName(stage), if (resident) "_resident" else "" }, 0);
+        const name = try std.fmt.allocPrintSentinel(alloc, "sushi_trellis_fz_prefill_{s}{s}", .{ @tagName(stage), if (resident) "_resident" else "" }, 0);
         break :blk try kernels.getNamedKernel(slot, name.ptr, try fuse.insOfRuntime(alloc, p.a, p.b), try fuse.outsOf(alloc, p.a, p.b), src, head);
     };
     const cfg = try fuse.configRuntime(alloc, p.a.launch, p.b.launch, false);
@@ -3683,7 +3683,7 @@ pub fn prefillReduceTo(s: mlx.mlx_stream, down: [DIRECT_PLANES]mlx.mlx_array, in
         prefill_reduce_cfgs.put(key, c);
         break :blk c;
     };
-    const kernel = try kernels.getNamedKernel(&prefill_reduce_kernel, "sushi_exl3_prefill_reduce_fused_shared_planes", &rg_kernels.REDUCE_PLANES_INS, &.{"y"}, rg_kernels.PREFILL_REDUCE_PLANES_SOURCE, "");
+    const kernel = try kernels.getNamedKernel(&prefill_reduce_kernel, "sushi_trellis_prefill_reduce_fused_shared_planes", &rg_kernels.REDUCE_PLANES_INS, &.{"y"}, rg_kernels.PREFILL_REDUCE_PLANES_SOURCE, "");
     const ov = try kernels.applyOuts(s, kernel, &(down ++ [_]mlx.mlx_array{ rb.svh[2], slots, scores, sdown, se.bank.down.svh, try unitScore(s), inverse, rb.meta }), cfg, 1);
     defer _ = mlx.mlx_vector_array_free(ov);
     return getOut(ov, 0);
