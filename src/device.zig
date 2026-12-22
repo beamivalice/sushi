@@ -376,18 +376,29 @@ fn send(comptime R: type, target: id, name: [*:0]const u8) R {
     return f(target, sel_registerName(name));
 }
 
-/// The name MLX dispatches on: its own `MLX_METAL_GPU_ARCH` when that is set, else the system GPU's. Empty without a GPU.
-/// For a log line or a store's identity; a decision asks `current`.
-pub fn archName(buf: []u8) []const u8 {
+/// Process GPU-architecture override: canonical `SUSHI_METAL_GPU_ARCH` wins when set (even if empty,
+/// clearing any inherited legacy var), else legacy `MLX_METAL_GPU_ARCH`. Returns `null` when unset or empty.
+pub fn gpuArchEnv() ?[]const u8 {
+    if (std.c.getenv("SUSHI_METAL_GPU_ARCH")) |forced| {
+        const text = std.mem.span(forced);
+        return if (text.len > 0) text else null;
+    }
     if (std.c.getenv("MLX_METAL_GPU_ARCH")) |forced| {
         const text = std.mem.span(forced);
-        if (text.len > 0) return copyInto(buf, text);
+        return if (text.len > 0) text else null;
     }
+    return null;
+}
+
+/// The GPU architecture name the engine dispatches on: `SUSHI_METAL_GPU_ARCH` (legacy `MLX_METAL_GPU_ARCH`)
+/// when set, else the system GPU's. Empty without a GPU. For a log line or a store's identity; a decision asks `current`.
+pub fn archName(buf: []u8) []const u8 {
+    if (gpuArchEnv()) |text| return copyInto(buf, text);
     return systemArchName(buf);
 }
 
-/// The units of the system GPU itself, whatever `MLX_METAL_GPU_ARCH` names: the GPU class a byte pin was proven on is
-/// the hardware's, which a rehearsal as another GPU does not change.
+/// The units of the system GPU itself, whatever `SUSHI_METAL_GPU_ARCH` / `MLX_METAL_GPU_ARCH` names:
+/// the GPU class a byte pin was proven on is the hardware's, which a rehearsal as another GPU does not change.
 pub fn systemChip() Units {
     var buf: [64]u8 = undefined;
     return Profile.from(systemArchName(&buf), .{ .major = 0, .minor = 0 }, false).chip;
@@ -461,21 +472,74 @@ fn matrix(arch: []const u8, os: Os, held: bool) bool {
     return Profile.from(arch, os, held).has(.matrix_g17);
 }
 
-test "device: the system chip is the hardware's whatever MLX_METAL_GPU_ARCH names" {
-    const saved = std.c.getenv("MLX_METAL_GPU_ARCH");
-    var keep: [64]u8 = undefined;
-    const kept: ?[:0]u8 = if (saved) |v| std.fmt.bufPrintSentinel(&keep, "{s}", .{std.mem.span(v)}, 0) catch unreachable else null;
-    defer if (kept) |v| {
+test "device: the system chip is the hardware's whatever SUSHI_METAL_GPU_ARCH or MLX_METAL_GPU_ARCH names" {
+    const saved_canon = std.c.getenv("SUSHI_METAL_GPU_ARCH");
+    var keep_canon: [64]u8 = undefined;
+    const kept_canon: ?[:0]u8 = if (saved_canon) |v| std.fmt.bufPrintSentinel(&keep_canon, "{s}", .{std.mem.span(v)}, 0) catch unreachable else null;
+    defer if (kept_canon) |v| {
+        _ = setenv("SUSHI_METAL_GPU_ARCH", v.ptr, 1);
+    } else {
+        _ = unsetenv("SUSHI_METAL_GPU_ARCH");
+    };
+    const saved_legacy = std.c.getenv("MLX_METAL_GPU_ARCH");
+    var keep_legacy: [64]u8 = undefined;
+    const kept_legacy: ?[:0]u8 = if (saved_legacy) |v| std.fmt.bufPrintSentinel(&keep_legacy, "{s}", .{std.mem.span(v)}, 0) catch unreachable else null;
+    defer if (kept_legacy) |v| {
         _ = setenv("MLX_METAL_GPU_ARCH", v.ptr, 1);
     } else {
         _ = unsetenv("MLX_METAL_GPU_ARCH");
     };
+    _ = unsetenv("SUSHI_METAL_GPU_ARCH");
     _ = unsetenv("MLX_METAL_GPU_ARCH");
     const real = systemChip();
     for ([_][*:0]const u8{ "applegpu_g13s", "applegpu_g17s" }) |name| {
         _ = setenv("MLX_METAL_GPU_ARCH", name, 1);
         try std.testing.expect(real.eql(systemChip()));
+        _ = unsetenv("MLX_METAL_GPU_ARCH");
+        _ = setenv("SUSHI_METAL_GPU_ARCH", name, 1);
+        try std.testing.expect(real.eql(systemChip()));
+        _ = unsetenv("SUSHI_METAL_GPU_ARCH");
     }
+}
+
+test "device: gpuArchEnv reads SUSHI_METAL_GPU_ARCH with MLX_METAL_GPU_ARCH fallback and canonical precedence" {
+    const saved_canon = std.c.getenv("SUSHI_METAL_GPU_ARCH");
+    var keep_canon: [64]u8 = undefined;
+    const kept_canon: ?[:0]u8 = if (saved_canon) |v| std.fmt.bufPrintSentinel(&keep_canon, "{s}", .{std.mem.span(v)}, 0) catch unreachable else null;
+    defer if (kept_canon) |v| {
+        _ = setenv("SUSHI_METAL_GPU_ARCH", v.ptr, 1);
+    } else {
+        _ = unsetenv("SUSHI_METAL_GPU_ARCH");
+    };
+    const saved_legacy = std.c.getenv("MLX_METAL_GPU_ARCH");
+    var keep_legacy: [64]u8 = undefined;
+    const kept_legacy: ?[:0]u8 = if (saved_legacy) |v| std.fmt.bufPrintSentinel(&keep_legacy, "{s}", .{std.mem.span(v)}, 0) catch unreachable else null;
+    defer if (kept_legacy) |v| {
+        _ = setenv("MLX_METAL_GPU_ARCH", v.ptr, 1);
+    } else {
+        _ = unsetenv("MLX_METAL_GPU_ARCH");
+    };
+
+    _ = unsetenv("SUSHI_METAL_GPU_ARCH");
+    _ = unsetenv("MLX_METAL_GPU_ARCH");
+    try testing.expectEqual(@as(?[]const u8, null), gpuArchEnv());
+
+    // Legacy-only fallback.
+    _ = setenv("MLX_METAL_GPU_ARCH", "applegpu_g13s", 1);
+    try testing.expectEqualStrings("applegpu_g13s", gpuArchEnv().?);
+
+    // Canonical beats legacy.
+    _ = setenv("SUSHI_METAL_GPU_ARCH", "applegpu_g17s", 1);
+    try testing.expectEqualStrings("applegpu_g17s", gpuArchEnv().?);
+
+    // Canonical empty suppresses legacy fallback.
+    _ = setenv("SUSHI_METAL_GPU_ARCH", "", 1);
+    try testing.expectEqual(@as(?[]const u8, null), gpuArchEnv());
+
+    // Canonical-only.
+    _ = unsetenv("MLX_METAL_GPU_ARCH");
+    _ = setenv("SUSHI_METAL_GPU_ARCH", "applegpu_g15s", 1);
+    try testing.expectEqualStrings("applegpu_g15s", gpuArchEnv().?);
 }
 
 test "device: a name that is no Apple GPU generation has the SIMD arm alone" {

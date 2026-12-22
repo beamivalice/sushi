@@ -496,10 +496,10 @@ pub fn PlanExec(comptime Spec: type) type {
             var d: manifest.Digest = .{};
             const n_layers = Spec.layerCount(m);
             if (m.experts) |eng| {
-                d.addInt("exl3 n", eng.geometry.exl3_n);
+                d.addInt("trellis n", eng.geometry.exl3_n);
                 const mask = eng.geometry.exl3_rates orelse 0;
-                d.addInt("exl3 rates lo", @truncate(mask));
-                d.addInt("exl3 rates hi", @truncate(mask >> 64));
+                d.addInt("trellis rates lo", @truncate(mask));
+                d.addInt("trellis rates hi", @truncate(mask >> 64));
                 for (0..n_layers) |l| {
                     if (!Spec.isMoeLayer(m, l)) continue;
                     const pools = eng.layerPools(@intCast(l));

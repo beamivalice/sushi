@@ -11,17 +11,17 @@ const expectError = @import("../test_expect.zig").expectError;
 
 pub const imatrix_naming = imatrix.Naming{ .layer_prefix = "model.language_model.layers." };
 
-extern "c" fn setenv(name: [*:0]const u8, value: [*:0]const u8, overwrite: c_int) c_int;
-
 /// Pre-load setup for `sushi kld` on Flash-Next:
-/// - Teacher captures enforce `MLX_ENABLE_TF32=0` so FP32 router, norm, and GDN/QSA gate products stay full FP32
-///   on NAX GPUs, refusing a non-zero `MLX_ENABLE_TF32` or a process whose MLX already read TF32 on.
+/// - Teacher captures enforce exact FP32 (`SUSHI_ENABLE_TF32=0`, legacy `MLX_ENABLE_TF32`) so FP32 router, norm,
+///   and GDN/QSA gate products stay full FP32 on NAX GPUs, refusing either var non-zero or a process that already read TF32 on.
 pub fn beforeLoad(_: *model.ModelConfig, opts: kld.Options) !void {
     if (opts.command != .capture) return;
-    if (std.c.getenv("MLX_ENABLE_TF32")) |v| {
-        if (!std.mem.eql(u8, std.mem.span(v), "0")) return error.Qwen4KldNeedsTf32Off;
-    } else if (setenv("MLX_ENABLE_TF32", "0", 0) != 0) return error.Qwen4KldEnvironmentFailed;
-    if (try @import("../tensor/matmul.zig").rereadTf32()) return error.Qwen4KldTf32AlreadyRead;
+    @import("../tensor/matmul.zig").enforceExactF32ForKld() catch |e| return switch (e) {
+        error.KldNeedsTf32Off => error.Qwen4KldNeedsTf32Off,
+        error.KldEnvironmentFailed => error.Qwen4KldEnvironmentFailed,
+        error.KldTf32AlreadyRead => error.Qwen4KldTf32AlreadyRead,
+        else => e,
+    };
 }
 
 /// Block boundaries precede the final mixer and keep every hyper-connection stream.
@@ -73,6 +73,7 @@ pub fn setLoopArm(allocator: std.mem.Allocator, xfm: *trunk_mod.Trunk, config: *
     config.loop = xfm.config.loop;
 }
 
+extern "c" fn setenv(name: [*:0]const u8, value: [*:0]const u8, overwrite: c_int) c_int;
 extern "c" fn unsetenv(name: [*:0]const u8) c_int;
 
 test "a hidden-capture row is the hidden size times every hyper-connection stream" {
@@ -86,8 +87,15 @@ test "kld: qwen4_exp capture refuses TF32=1, sets TF32=0 cleanly, refuses alread
     const a = std.testing.allocator;
     const offline = @import("../arch/offline.zig");
     const matmul = @import("../tensor/matmul.zig");
-    const saved = if (std.c.getenv("MLX_ENABLE_TF32")) |v| try a.dupeSentinel(u8, std.mem.span(v), 0) else null;
-    defer if (saved) |v| {
+    const saved_canon = if (std.c.getenv("SUSHI_ENABLE_TF32")) |v| try a.dupeSentinel(u8, std.mem.span(v), 0) else null;
+    defer if (saved_canon) |v| {
+        _ = setenv("SUSHI_ENABLE_TF32", v, 1);
+        a.free(v);
+    } else {
+        _ = unsetenv("SUSHI_ENABLE_TF32");
+    };
+    const saved_legacy = if (std.c.getenv("MLX_ENABLE_TF32")) |v| try a.dupeSentinel(u8, std.mem.span(v), 0) else null;
+    defer if (saved_legacy) |v| {
         _ = setenv("MLX_ENABLE_TF32", v, 1);
         a.free(v);
     } else {
@@ -99,15 +107,24 @@ test "kld: qwen4_exp capture refuses TF32=1, sets TF32=0 cleanly, refuses alread
     }
 
     var config = model.ModelConfig{ .model_type = "qwen4_exp" };
+    _ = unsetenv("SUSHI_ENABLE_TF32");
     _ = setenv("MLX_ENABLE_TF32", "1", 1);
     try expectError(error.Qwen4KldNeedsTf32Off, offline.beforeLoad(&config, .{}));
     try offline.beforeLoad(&config, .{ .command = .compare });
 
+    _ = setenv("SUSHI_ENABLE_TF32", "0", 1);
+    try expectError(error.Qwen4KldNeedsTf32Off, offline.beforeLoad(&config, .{}));
+
+    _ = unsetenv("MLX_ENABLE_TF32");
+    _ = setenv("SUSHI_ENABLE_TF32", "1", 1);
+    try expectError(error.Qwen4KldNeedsTf32Off, offline.beforeLoad(&config, .{}));
+
+    _ = unsetenv("SUSHI_ENABLE_TF32");
     _ = unsetenv("MLX_ENABLE_TF32");
     matmul.cacheTf32ForTest(true);
     matmul.mlx_tf32_for_test = false;
     try offline.beforeLoad(&config, .{ .command = .capture });
-    try std.testing.expectEqualStrings("0", std.mem.span(std.c.getenv("MLX_ENABLE_TF32").?));
+    try std.testing.expectEqualStrings("0", std.mem.span(std.c.getenv("SUSHI_ENABLE_TF32").?));
     try std.testing.expect(!(try matmul.gpu()).tf32);
     try std.testing.expect(!matmul.tf32Units());
 
@@ -140,6 +157,7 @@ test "kld: qwen4_exp capture refuses TF32=1, sets TF32=0 cleanly, refuses alread
     }
 
     if ((try matmul.gpu()).nax) {
+        _ = unsetenv("SUSHI_ENABLE_TF32");
         _ = unsetenv("MLX_ENABLE_TF32");
         matmul.cacheTf32ForTest(true);
         matmul.mlx_tf32_for_test = true;

@@ -53,8 +53,8 @@ Two arms trading speed, memory, exactness, or distributed transport on the servi
 
 | var | where | default → effect | read |
 |---|---|---|---|
-| `MLX_ENABLE_TF32` | `src/tensor/matmul.zig`, `src/qwen4/qwen4_qsa_select.zig`, `src/arch/cooler_pipelines.zig`, `src/{qwen4,dsv41,step5}/*kld*` | Default on: NAX FP32 matmuls and QSA score GEMMs may use TF32; `0` keeps IEEE FP32. Teacher KLD captures enforce `0` and stamp `tf32` in `baseline.json` | once |
-| `MLX_METAL_GPU_ARCH` | `src/device.zig`, `src/arch/cooler_pipelines.zig` | Overrides the detected GPU architecture name for both MLX and Cooler's device profile gates (keyed in pipeline digest) | once |
+| `SUSHI_ENABLE_TF32` | `src/tensor/matmul.zig`, `src/qwen4/qwen4_qsa_select.zig`, `src/arch/cooler_pipelines.zig`, `src/{qwen4,dsv41,step5}/*kld*` | Default on (legacy alias `MLX_ENABLE_TF32`; canonical wins): NAX FP32 matmuls and QSA score GEMMs may use TF32; `0` keeps IEEE FP32. Teacher KLD captures enforce `0` (refusing either var non-zero) and stamp `tf32` in `baseline.json` | once |
+| `SUSHI_METAL_GPU_ARCH` | `src/device.zig` (`gpuArchEnv`), `src/arch/cooler_pipelines.zig` | Overrides the detected GPU architecture name for device profile gates (legacy alias `MLX_METAL_GPU_ARCH`; keyed in pipeline digest) | once |
 | `SUSHI_METAL4` | `src/metal.zig` (`open`, `parseMetal4Env`) | Default `auto` (uses Metal 4 where supported); `0`/`off`/`false`/`no` forces Metal 3, `1`/`on`/`true`/`yes` forces Metal 4 probe | boot |
 | `SUSHI_METAL4_ERR_FEEDBACK` | `src/metal.zig` (`metal4ErrorFeedbackEnabled`) | Default on: attaches commit error-feedback handler to latch non-hanging GPU faults; `0`/`off`/`false`/`no` disables for A/B overhead checks | once |
 | `SUSHI_PREFIX_DISK_WRITE_THROUGH` | `src/prefix_policy.zig` (`DISK_WRITE_THROUGH_ENV`) | Default off (lazy on-eviction SSD persistence when RAM cache is active); `1`/`true`/`yes`/`on` forces eager write-through to the SSD prefix tier | load |
@@ -73,11 +73,11 @@ Two arms trading speed, memory, exactness, or distributed transport on the servi
 | `SUSHI_ENGRAM_WARM`, `QWEN4_NGRAM_WARM` | `src/engram_store.zig`, `src/qwen4/qwen4_exp.zig` | Page-cache warm override (`0`/`off` disables, `1` forces) for Engram tables and Qwen4 n-gram tables | load |
 | `QWEN4_PLE_PREFETCH_PREFILL` | `src/qwen4/qwen4_exp.zig` | Default on: pooled parallel `pread` via `BatchPool` + `RowCache` under `F_NOCACHE=1`; `0` forces serial `pread` walk | once |
 | `SUSHI_BIAS_PROFILE` | `src/expert_stream.zig` (`biasProfileFromEnv`) | `<path>` to a whitespace/comma-separated list of per-layer `f32` values in `(0, 10.0]` replacing `cache_bias` in `cachePenaltyHost` | load |
-| `SUSHI_EXL3_INT8_MOE` | `src/exl3/expert_exl3_kernels.zig` (`int8MoeEnabled`) | Default on (`0`/`false` opts out): zero-middleman INT8×INT8 NAX routed MoE prefill (keyed in Cooler pipeline manifest) | once |
-| `SUSHI_EXL3_INT8_PREFILL` | `src/exl3/expert_exl3_kernels.zig` (`int8PrefillEnabled`) | Default on (`0`/`false` opts out): INT8 prefill quantization for EXL3 kernels | once |
-| `SUSHI_EXL3_ROUTED_NAX_OFF` | `src/exl3/expert_exl3_kernels.zig` (`routedNaxOff`), `src/arch/cooler_pipelines.zig` | `1` opts out of sorted NAX for wide verify without changing ordinary prefill | once |
-| `SUSHI_EXL3_M16_F16` | `src/exl3/expert_exl3_kernels.zig` (`m16F16KparForce`), `src/arch/cooler_pipelines.zig` | Default on for `Class.d` PAIR1 `tile_major` `nslots <= 16 * E`: routes sparse prefill to lossless F16 `16×32×32` `KPAR=8/4` (`GEMM_NAX_KPAR_TM_SOURCE`); `0` forces INT8 (keyed in pipeline digest) | once |
-| `SUSHI_EXL3_PAIR_NSG`, `SUSHI_EXL3_DOWN_NSG`, `SUSHI_EXL3_PAIR_NSPLIT` | `src/exl3/rate_groups.zig` (`raggedOverrides`), `src/arch/cooler_pipelines.zig` | Override prepared EXL3 decode `NSG` (`4`/`6`/`8`/`16`) and pair K-split count (default `16`/`6`/`1` on DS4.1 `Class.d` `group <= 2`, `4`/`6`/`2` on `group == 4`, else `4`/`4`/`2`; keyed in pipeline digest) | once |
+| `SUSHI_TRELLIS_INT8_MOE` | `src/exl3/expert_exl3_kernels.zig` (`int8MoeEnabled`) | Default on (`0`/`false` opts out; legacy alias `SUSHI_EXL3_INT8_MOE`): zero-middleman INT8×INT8 NAX routed MoE prefill (keyed in Cooler pipeline manifest) | once |
+| `SUSHI_TRELLIS_INT8_PREFILL` | `src/exl3/expert_exl3_kernels.zig` (`int8PrefillEnabled`) | Default on (`0`/`false` opts out; legacy alias `SUSHI_EXL3_INT8_PREFILL`): INT8 prefill quantization for Trellis kernels | once |
+| `SUSHI_TRELLIS_ROUTED_NAX_OFF` | `src/exl3/expert_exl3_kernels.zig` (`routedNaxOff`), `src/arch/cooler_pipelines.zig` | `1` opts out of sorted NAX for wide verify without changing ordinary prefill (legacy alias `SUSHI_EXL3_ROUTED_NAX_OFF`) | once |
+| `SUSHI_TRELLIS_M16_F16` | `src/exl3/expert_exl3_kernels.zig` (`m16F16KparForce`), `src/arch/cooler_pipelines.zig` | Default on for `Class.d` PAIR1 `tile_major` `nslots <= 16 * E` (legacy alias `SUSHI_EXL3_M16_F16`): routes sparse prefill to lossless F16 `16×32×32` `KPAR=8/4` (`GEMM_NAX_KPAR_TM_SOURCE`); `0` forces INT8 (keyed in pipeline digest) | once |
+| `SUSHI_TRELLIS_PAIR_NSG`, `SUSHI_TRELLIS_DOWN_NSG`, `SUSHI_TRELLIS_PAIR_NSPLIT` | `src/exl3/rate_groups.zig` (`raggedOverrides`), `src/arch/cooler_pipelines.zig` | Override prepared Trellis decode `NSG` (`4`/`6`/`8`/`16`) and pair K-split count (legacy aliases `SUSHI_EXL3_*`; default `16`/`6`/`1` on DS4.1 `Class.d` `group <= 2`, `4`/`6`/`2` on `group == 4`, else `4`/`4`/`2`; keyed in pipeline digest) | once |
 | `SUSHI_MOE_NAX_GATHER_MIN_ROWS` | `src/affine_int8_nax.zig` (`parseGatherFloors`) | `<n>` in `1..63` lowers sorted-gather INT8 NAX row floors (`min_total = n`, `min_avg = min(16, max(n/8, 1))`); unset/`0`/`>=64` keeps defaults `(64, 16)` | once |
 | `SUSHI_LMHEAD_FULL` | `src/mistral5/mistral5_shortlist.zig` | `1` reads the full `lm_head` instead of the greedy top-k shortlist | once |
 | `SUSHI_DECODE_ASYNC_LADDER` | `src/trunk.zig`, `src/qwen4/qwen4_state.zig` | Unset: batched Qwen4 decode ladders every 4th layer, other paths serial; `0`/`off` off, `auto` every 8th, `<n>` every `n`-th | load |
@@ -160,7 +160,7 @@ Off by default (except capture head-row flags and correctness kill switches note
 |---|---|---|---|
 | `SUSHI_SPEC_STAGE_TIMES` | `src/round_meter.zig` | `1` logs per-stage `[spec-stage]` (or arch `meter_tag`) `wall_ns`, `wait_ns`, and dispatches on block-drafter rounds | per request |
 | `SUSHI_MTP_TRACE`, `SUSHI_MTP_TRACE_SYNC` | `src/mtp_policy.zig`, `src/round_cost.zig`, `src/mtp_round.zig` | `1` logs per-round MTP phase timings and disarms round-cost persistence; `_SYNC=1` drains the GPU before verify build while tracing | once |
-| `SUSHI_EXL3_STAGE_PROFILE`, `SUSHI_EXL3_SWIGLU_MAXABS`, `SUSHI_EXL3_UNION_HIST` | `src/exl3/expert_exl3_kernels.zig` | `[exl3-stage]` synced stage timings, SwiGLU activation maxima (`f16` overflow check; keyed in Cooler manifest), and `[exl3-counts]` prefill histograms | once |
+| `SUSHI_TRELLIS_STAGE_PROFILE`, `SUSHI_TRELLIS_SWIGLU_MAXABS`, `SUSHI_TRELLIS_UNION_HIST` | `src/exl3/expert_exl3_kernels.zig` | `[exl3-stage]` synced stage timings, SwiGLU activation maxima (`f16` overflow check; keyed in Cooler manifest), and `[exl3-counts]` prefill histograms (legacy aliases `SUSHI_EXL3_*`) | once |
 | `SUSHI_TP_OVERLAP_STATS` | `src/tp.zig` | `1` logs `[tp-overlap]` per wide chunk (RDMA jobs, GPU wait ms, wire ms, queue depth) | load |
 | `SUSHI_TP_SUM` | `src/tp.zig`, `src/model.zig` | `off` skips TP layer all-reduce sums (timing-only; output wrong; hashed in TP config digest) | boot |
 | `SUSHI_DSV41_COMPOSED` | `src/dsv41/dsv41_serving.zig`, `src/dsv41/dsv41_pipelines.zig`, `src/model.zig` | `1` runs DeepSeek-V4.1 on composed op chains instead of fused kernels (KLD teacher arm) | load |
@@ -176,8 +176,9 @@ Off by default (except capture head-row flags and correctness kill switches note
 
 | var | where | default → effect | read |
 |---|---|---|---|
-| `SUSHI_EXL3_GEMM_WIN`, `SUSHI_EXL3_WIN_ALIGN` | `src/exl3/expert_exl3_kernels.zig`, `src/arch/cooler_pipelines.zig` | Prefill GEMM window rows (default `32`) and `0` unaligned mode for window-geometry parity tests | once |
-| `SUSHI_EXL3_MOE_SHAPE_GRID` | `src/exl3/expert_exl3_kernels.zig`, `src/arch/cooler_pipelines.zig` | Default on: column tiles fastest for `>= 32768` padded window rows; `0` keeps windows fastest everywhere | once |
+| `SUSHI_TRELLIS_GEMM_WIN`, `SUSHI_TRELLIS_WIN_ALIGN` | `src/exl3/expert_exl3_kernels.zig`, `src/arch/cooler_pipelines.zig` | Prefill GEMM window rows (default `32`) and `0` unaligned mode for window-geometry parity tests (legacy aliases `SUSHI_EXL3_*`) | once |
+| `SUSHI_TRELLIS_MOE_SHAPE_GRID` | `src/exl3/expert_exl3_kernels.zig`, `src/arch/cooler_pipelines.zig` | Default on (legacy alias `SUSHI_EXL3_MOE_SHAPE_GRID`): column tiles fastest for `>= 32768` padded window rows; `0` keeps windows fastest everywhere | once |
+| `SUSHI_TRELLIS_SMAT_MIN_ROWS`, `SUSHI_TRELLIS_SHARED_SMAT_MIN_ROWS` | `src/exl3/policy.zig`, `src/arch/cooler_pipelines.zig` | Non-NAX `ROWS_SMAT` row threshold for dense `project_rows` and ungated shared experts (`1..ROWS_SMAT_MAX + 1`, default `9`; legacy aliases `SUSHI_EXL3_*`; keyed in pipeline digest) | once |
 | `SUSHI_MTP_COST_TABLE` | `src/mtp_policy.zig` | `0` uses priors only (no measured round costs); needed by `tests/test_mtp_equivalence.sh` | once |
 | `SUSHI_MTP_HEAD_PERSIST` | `src/qwen4/qwen4_drafter.zig` | Default on: Qwen4 MTP head history rides the prefix cache; `0` disables | once |
 | `SUSHI_PREFILL_INTERLEAVE` | `src/scheduler/prefill_driver.zig` | Default on: decode streams tick between prefill units; `0` runs each prefill to completion before ticking | once |
@@ -233,6 +234,7 @@ Load-time meters run inside `sushi`; test-gated meters skip when unset.
 
 | var | where | default → effect | read |
 |---|---|---|---|
+| `SUSHI_TENSOR_FAULT_CHUNK`, `SUSHI_TENSOR_FAULT_STEP` | `src/mlx.zig` | `<n>` latches a synthetic Metal OOM on the `n`-th prefill chunk or decode step checkpoint, then disarms (legacy aliases `SUSHI_MLX_FAULT_{CHUNK,STEP}`) | once |
 | `SUSHI_FORCE_BATCHED` | `src/scheduler.zig` | `1` routes single-slot ticks through the batched kernel (`tests/test_batched_equivalence.sh`) | boot |
 | `SUSHI_TEST_CRASH_AFTER_LANDINGS` | `src/kv_disk_writer.zig` | `<k>` sends `SIGKILL` after `k` SSD tier file landings (`tests/replay_ssd_writes.py`) | once |
 | `SUSHI_TEST_LOAD_DELAY_MS` | `src/model_load.zig` | `<ms>` pauses `--model` startup after refusals and before weight load (`tests/test_early_listener.sh`) | load |
@@ -260,7 +262,7 @@ All read only in `test` blocks (tests skip when unset).
 | `DSV41_STQ_SRC`, `DSV41_RT_PACK`, `DSV41_RT_SRC`, `DSV41_RT_PLAN`, `DSV41_RT_CAPTURE`, `DSV41_RT_LAYER`, `SUSHI_DSV41_CONVERT_OUT`, `SUSHI_DSV41_RT_REPORT` | `src/bento/arch/dsv41.zig`, `src/dsv41/dsv41_exl3_real_test.zig` | DeepSeek-V4.1 encoder convert/round-trip fixtures, kept output dir, and report toggle |
 | `STEP5_BF16_TINY`, `STEP5_BF16_TINY_STQ`, `STEP5_BF16_TINY_MTP`, `STEP5_STQ_TINY`, `STEP5_REAL_SHARDS` | `src/step5/step5_*.zig`, `src/bento/arch/step5.zig`, `src/bento/codecs/vision_affine.zig` | Tiny Step-5 fixtures (`BF16`, 128-grid STQ-geometry, `MTP`, `STQ`) and optional real checkpoint shard dir |
 | `MISTRAL5_TINY`, `SUSHI_MISTRAL5_NANO_REF_DIR`, `SUSHI_MISTRAL5_FLASH_REF_DIR` | `src/mistral5/mistral5_{contract,load}.zig`, `src/cooler_late_test.zig` | Tiny Mistral 5 consolidated checkpoint and optional reference index dirs |
-| `SUSHI_EXL3_PARITY_TRACE`, `SUSHI_PLAN_AUDIT` | `src/exl3/trunk_gemm.zig`, `src/tensor/plan/` | EXL3 parity trace prints and TSV plan-audit output (`SUSHI_PLAN_AUDIT=<abs file>`) |
+| `SUSHI_TRELLIS_PARITY_TRACE`, `SUSHI_PLAN_AUDIT` | `src/exl3/trunk_gemm.zig`, `src/tensor/plan/` | Trellis parity trace prints (legacy alias `SUSHI_EXL3_PARITY_TRACE`) and TSV plan-audit output (`SUSHI_PLAN_AUDIT=<abs file>`) |
 | `SUSHI_ENCODER_REAL_MODEL`, `ENCODER_SLICE_OUT`, `ENCODER_SLICE_LAYERS`, `ENCODER_SLICE_EXPERTS`, `SUSHI_ENCODER_STQ_KEEP_DIR`, `SUSHI_TEST_WIKITEXT_DIR`, `SUSHI_ENCODER_BF16_DIFF`, `SUSHI_ENCODER_TEST_LOG` | `src/bento/arch/qwen4_{capture,slice,trunk_stq}.zig`, `src/bento/core/calib.zig` | Encoder real-model test opt-in, slice generator inputs, offline wikitext cache, and test diagnostics |
 | `SUSHI_MEMORY_AUDIT_MODEL`, `SUSHI_TOKENIZER_PARITY_FIXTURE`, `SUSHI_KV_OFFLOAD_FUZZ_ITERS` | `src/billing/bills_test.zig`, `src/model_load/streaming.zig`, `src/text/tokenizer_test.zig`, `src/kv_offload_gpu_test.zig` | Memory-bill audit pack, tokenizer parity fixture, and KV offload GPU fuzz iteration count (default `256`) |
 | `SUSHI_TEMPLATE_DIFF`, `SUSHI_TEMPLATE_DIFF_START`, `SUSHI_TEMPLATE_ORACLE_DUMP` | `src/template/template.zig`, `src/template_oracle_test.zig` | Differential and oracle template corpus capture (`tests/template_differential.py`, `tests/dump_template_oracle.py`) |

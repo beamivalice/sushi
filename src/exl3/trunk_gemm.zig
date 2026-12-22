@@ -505,7 +505,7 @@ test "trunk gemm: real pack trunk banks, every shape the gate allows writes the 
     const dir = std.mem.span(std.c.getenv("QWEN4_TEST_MODEL") orelse return error.SkipZigTest);
     if (!kernels.gemmNaxOn()) return error.SkipZigTest;
     const linear = @import("linear.zig");
-    const trace = std.c.getenv("SUSHI_EXL3_PARITY_TRACE") != null;
+    const trace = @import("policy.zig").trellisEnv("PARITY_TRACE") != null;
     const s = mlx.gpuStream();
     kernels.setDecodeParams(kernels.SPEC1_W15);
     defer kernels.setDecodeParams(.mul1);

@@ -637,7 +637,19 @@ pub fn sharedNaxActive(geo: Geometry, rows: c_int, profile: device.Profile, has_
         has_shared_scales;
 }
 
-/// Optional test overrides for `SUSHI_EXL3_SMAT_MIN_ROWS` and `SUSHI_EXL3_SHARED_SMAT_MIN_ROWS`.
+/// Reads a canonical `SUSHI_TRELLIS_<suffix>` env var, falling back to legacy `SUSHI_EXL3_<suffix>`
+/// when the canonical var is unset. Canonical wins even if set to an empty value.
+pub fn trellisEnv(comptime suffix: []const u8) ?[*:0]const u8 {
+    return std.c.getenv("SUSHI_TRELLIS_" ++ suffix) orelse std.c.getenv("SUSHI_EXL3_" ++ suffix);
+}
+
+/// Reads `SUSHI_TRELLIS_<suffix>` (legacy fallback `SUSHI_EXL3_<suffix>`) as a slice, or `null` when both are unset.
+pub fn trellisEnvSlice(comptime suffix: []const u8) ?[]const u8 {
+    return if (trellisEnv(suffix)) |raw| std.mem.span(raw) else null;
+}
+
+/// Optional test overrides for `SUSHI_TRELLIS_SMAT_MIN_ROWS` and `SUSHI_TRELLIS_SHARED_SMAT_MIN_ROWS`
+/// (legacy `SUSHI_EXL3_*`).
 pub var smat_min_rows_override: ?c_int = null;
 pub var shared_smat_min_rows_override: ?c_int = null;
 var smat_min_rows_cached = std.atomic.Value(i32).init(-1);
@@ -647,31 +659,31 @@ fn clampMinRows(val: c_int, default_val: c_int) c_int {
     return if (val >= 1 and val <= ROWS_SMAT_MAX + 1) val else default_val;
 }
 
-fn envMinRows(cache: *std.atomic.Value(i32), name: [*:0]const u8, default_val: c_int) c_int {
+fn envMinRows(cache: *std.atomic.Value(i32), comptime suffix: []const u8, default_val: c_int) c_int {
     const v = cache.load(.acquire);
     if (v >= 0) return v;
-    const raw = std.c.getenv(name) orelse {
+    const raw = trellisEnvSlice(suffix) orelse {
         cache.store(default_val, .release);
         return default_val;
     };
-    const parsed = std.fmt.parseInt(c_int, std.mem.sliceTo(raw, 0), 10) catch default_val;
+    const parsed = std.fmt.parseInt(c_int, raw, 10) catch default_val;
     const clamped = clampMinRows(parsed, default_val);
     cache.store(clamped, .release);
     return clamped;
 }
 
 /// Minimum row count where non-NAX dense `project_rows` switches from scalar SIMD to `ROWS_SMAT`
-/// (`SUSHI_EXL3_SMAT_MIN_ROWS`, default `PROJECT_ROWS_MAX + 1 = 9`, clamped to `1..ROWS_SMAT_MAX + 1`).
+/// (`SUSHI_TRELLIS_SMAT_MIN_ROWS`, legacy `SUSHI_EXL3_SMAT_MIN_ROWS`, default `PROJECT_ROWS_MAX + 1 = 9`, clamped to `1..ROWS_SMAT_MAX + 1`).
 pub fn smatMinRows() c_int {
     if (smat_min_rows_override) |v| return clampMinRows(v, PROJECT_ROWS_MAX + 1);
-    return envMinRows(&smat_min_rows_cached, "SUSHI_EXL3_SMAT_MIN_ROWS", PROJECT_ROWS_MAX + 1);
+    return envMinRows(&smat_min_rows_cached, "SMAT_MIN_ROWS", PROJECT_ROWS_MAX + 1);
 }
 
 /// Minimum row count where non-NAX ungated shared experts switch from scalar SIMD to `ROWS_SMAT`
-/// (`SUSHI_EXL3_SHARED_SMAT_MIN_ROWS`, default `PROJECT_ROWS_MAX + 1 = 9`, clamped to `1..ROWS_SMAT_MAX + 1`).
+/// (`SUSHI_TRELLIS_SHARED_SMAT_MIN_ROWS`, legacy `SUSHI_EXL3_SHARED_SMAT_MIN_ROWS`, default `PROJECT_ROWS_MAX + 1 = 9`, clamped to `1..ROWS_SMAT_MAX + 1`).
 pub fn sharedSmatMinRows() c_int {
     if (shared_smat_min_rows_override) |v| return clampMinRows(v, PROJECT_ROWS_MAX + 1);
-    return envMinRows(&shared_smat_min_rows_cached, "SUSHI_EXL3_SHARED_SMAT_MIN_ROWS", PROJECT_ROWS_MAX + 1);
+    return envMinRows(&shared_smat_min_rows_cached, "SHARED_SMAT_MIN_ROWS", PROJECT_ROWS_MAX + 1);
 }
 
 /// Whether single-pass `ROWS_SMAT` runs for the non-NAX ungated shared expert (`rows` in `sharedSmatMinRows()..16`,
@@ -2250,4 +2262,54 @@ test "exl3 policy: smatMinRows and sharedSmatMinRows defaults, overrides, clampi
     shared_smat_min_rows_override = ROWS_SMAT_MAX + 2;
     try t.expectEqual(PROJECT_ROWS_MAX + 1, smatMinRows());
     try t.expectEqual(PROJECT_ROWS_MAX + 1, sharedSmatMinRows());
+}
+
+test "trellisEnv reads SUSHI_TRELLIS_* with SUSHI_EXL3_* fallback and canonical precedence" {
+    const t = std.testing;
+    const env = struct {
+        extern "c" fn setenv(name: [*:0]const u8, value: [*:0]const u8, overwrite: c_int) c_int;
+        extern "c" fn unsetenv(name: [*:0]const u8) c_int;
+    };
+    const canon = "SUSHI_TRELLIS_SMAT_MIN_ROWS";
+    const legacy = "SUSHI_EXL3_SMAT_MIN_ROWS";
+    const saved_c = if (std.c.getenv(canon)) |v| try t.allocator.dupeSentinel(u8, std.mem.span(v), 0) else null;
+    defer if (saved_c) |v| {
+        _ = env.setenv(canon, v, 1);
+        t.allocator.free(v);
+    } else {
+        _ = env.unsetenv(canon);
+    };
+    const saved_l = if (std.c.getenv(legacy)) |v| try t.allocator.dupeSentinel(u8, std.mem.span(v), 0) else null;
+    defer if (saved_l) |v| {
+        _ = env.setenv(legacy, v, 1);
+        t.allocator.free(v);
+    } else {
+        _ = env.unsetenv(legacy);
+    };
+
+    _ = env.unsetenv(canon);
+    _ = env.unsetenv(legacy);
+    try t.expectEqual(@as(?[]const u8, null), trellisEnvSlice("SMAT_MIN_ROWS"));
+
+    // Legacy-only fallback.
+    _ = env.setenv(legacy, "6", 1);
+    try t.expectEqualStrings("6", trellisEnvSlice("SMAT_MIN_ROWS").?);
+
+    // Canonical beats legacy.
+    _ = env.setenv(canon, "4", 1);
+    try t.expectEqualStrings("4", trellisEnvSlice("SMAT_MIN_ROWS").?);
+
+    // Canonical-only.
+    _ = env.unsetenv(legacy);
+    try t.expectEqualStrings("4", trellisEnvSlice("SMAT_MIN_ROWS").?);
+
+    // Verify envMinRows honors canonical-beats-legacy on a fresh cache cell.
+    var cell = std.atomic.Value(i32).init(-1);
+    _ = env.setenv(legacy, "7", 1);
+    _ = env.setenv(canon, "5", 1);
+    try t.expectEqual(@as(c_int, 5), envMinRows(&cell, "SMAT_MIN_ROWS", PROJECT_ROWS_MAX + 1));
+
+    var cell_legacy = std.atomic.Value(i32).init(-1);
+    _ = env.unsetenv(canon);
+    try t.expectEqual(@as(c_int, 7), envMinRows(&cell_legacy, "SMAT_MIN_ROWS", PROJECT_ROWS_MAX + 1));
 }

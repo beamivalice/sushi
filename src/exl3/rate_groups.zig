@@ -893,8 +893,13 @@ pub const EnvU32 = struct {
     }
 
     pub fn get(self: *@This(), comptime name: [*:0]const u8) ?u32 {
+        return self.getDual(name, null);
+    }
+
+    pub fn getDual(self: *@This(), comptime canonical: [*:0]const u8, comptime legacy: ?[*:0]const u8) ?u32 {
         if (!self.loaded.load(.acquire)) {
-            const parsed = parse(if (std.c.getenv(name)) |raw| std.mem.span(raw) else null);
+            const raw = std.c.getenv(canonical) orelse if (legacy) |leg| std.c.getenv(leg) else null;
+            const parsed = parse(if (raw) |r| std.mem.span(r) else null);
             self.val.store(parsed, .release);
             self.loaded.store(true, .release);
         }
@@ -1023,9 +1028,9 @@ fn raggedOverrides() policy.Overrides {
         .routed_nax_off = routed_nax_off,
         .gemm_nax_failed = kernels.gemm_nax_failed,
         .shared_first = fused_shared_first,
-        .pair_splits = kernels.pair_splits_force orelse env_pair_nsplit.get("SUSHI_EXL3_PAIR_NSPLIT"),
-        .pair_sgs = pair_sgs_force orelse env_pair_nsg.get("SUSHI_EXL3_PAIR_NSG"),
-        .down_sgs = down_sgs_force orelse env_down_nsg.get("SUSHI_EXL3_DOWN_NSG"),
+        .pair_splits = kernels.pair_splits_force orelse env_pair_nsplit.getDual("SUSHI_TRELLIS_PAIR_NSPLIT", "SUSHI_EXL3_PAIR_NSPLIT"),
+        .pair_sgs = pair_sgs_force orelse env_pair_nsg.getDual("SUSHI_TRELLIS_PAIR_NSG", "SUSHI_EXL3_PAIR_NSG"),
+        .down_sgs = down_sgs_force orelse env_down_nsg.getDual("SUSHI_TRELLIS_DOWN_NSG", "SUSHI_EXL3_DOWN_NSG"),
     };
 }
 

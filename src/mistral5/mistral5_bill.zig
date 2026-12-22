@@ -894,10 +894,10 @@ test "mistral5 coolerPipelineScope separates expert_cache_slots, float specializ
         "SUSHI_M5_P1_UP_NSG",
         "SUSHI_M5_P1_DOWN_NSG",
         "SUSHI_M5_P1_SPLITK",
-        "SUSHI_EXL3_M16_F16",
-        "SUSHI_EXL3_PAIR_NSG",
-        "SUSHI_EXL3_DOWN_NSG",
-        "SUSHI_EXL3_PAIR_NSPLIT",
+        "SUSHI_TRELLIS_M16_F16",
+        "SUSHI_TRELLIS_PAIR_NSG",
+        "SUSHI_TRELLIS_DOWN_NSG",
+        "SUSHI_TRELLIS_PAIR_NSPLIT",
     }) |key| {
         const saved = if (std.c.getenv(key)) |v| try t.allocator.dupeSentinel(u8, std.mem.span(v), 0) else null;
         defer if (saved) |v| t.allocator.free(v);

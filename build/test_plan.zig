@@ -36,7 +36,7 @@ pub const gib: u64 = 1 << 30;
 pub const arch_bill_suffix = "_bill";
 
 /// Step-5's tiny GPU cells hold their bytes with f32 products off TF32.
-const step5_tf32_off: [2][]const u8 = .{ "MLX_ENABLE_TF32", "0" };
+const step5_tf32_off: [2][]const u8 = .{ "SUSHI_ENABLE_TF32", "0" };
 
 /// A single named test prefix in `src/<file>.zig`, used by `RunStep.tests` / `exclude_tests` to split a heavy test file.
 pub const TestRef = struct { file: []const u8, name: []const u8 };

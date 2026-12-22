@@ -838,7 +838,6 @@ pub var qsa_score_probe_flip_override: bool = false;
 pub var qsa_score_layout_override: ?QsaScoreLayout = null;
 pub var qsa_score_simd_arm_override: ?QsaScoreSimdArm = null;
 pub var qsa_score_tf32_override: ?bool = null;
-var qsa_score_tf32_env: ?bool = null;
 var qsa_score_kernel_cached: ?mlx.mlx_fast_metal_kernel = null;
 var qsa_score_kernel_builds: usize = 0;
 var qsa_score_simd_kernel_cached: ?mlx.mlx_fast_metal_kernel = null;
@@ -920,38 +919,9 @@ pub fn qsaScoreFusedActiveFor(batch: c_int, n_idx: c_int, idx_hd: c_int) bool {
     return qsaScoreFusedActive() and batch == 1 and n_idx == 4 and (idx_hd == 128 or idx_hd == 256);
 }
 
-fn qsaScoreTf32ValueOn(raw: []const u8) bool {
-    var i: usize = 0;
-    while (i < raw.len and std.ascii.isWhitespace(raw[i])) : (i += 1) {}
-    if (i >= raw.len) return false;
-    var sign: i32 = 1;
-    if (raw[i] == '-') {
-        sign = -1;
-        i += 1;
-    } else if (raw[i] == '+') {
-        i += 1;
-    }
-    var val: i64 = 0;
-    var any = false;
-    while (i < raw.len) : (i += 1) {
-        const c = raw[i];
-        if (c < '0' or c > '9') break;
-        any = true;
-        val = val * 10 + @as(i64, c - '0');
-    }
-    if (!any) return false;
-    return (if (sign < 0) -val else val) != 0;
-}
-
 fn qsaScoreTf32Enabled() bool {
     if (qsa_score_tf32_override) |v| return v;
-    if (qsa_score_tf32_env) |v| return v;
-    const v = blk: {
-        const raw = std.c.getenv("MLX_ENABLE_TF32") orelse break :blk true;
-        break :blk qsaScoreTf32ValueOn(std.mem.sliceTo(raw, 0));
-    };
-    qsa_score_tf32_env = v;
-    return v;
+    return @import("../tensor/matmul.zig").tf32Enabled();
 }
 
 fn qsaScoreLayoutFor(rows: c_int) QsaScoreLayout {
@@ -3545,13 +3515,14 @@ test "qsa score fused: the bill follows the predicate" {
 }
 
 test "qsa score fused: sizing policy" {
-    try testing.expect(qsaScoreTf32ValueOn("1"));
-    try testing.expect(qsaScoreTf32ValueOn(" 1"));
-    try testing.expect(!qsaScoreTf32ValueOn("0"));
-    try testing.expect(!qsaScoreTf32ValueOn("00"));
-    try testing.expect(!qsaScoreTf32ValueOn("false"));
-    try testing.expect(!qsaScoreTf32ValueOn(" 0"));
-    try testing.expect(!qsaScoreTf32ValueOn("0x0"));
+    const matmul = @import("../tensor/matmul.zig");
+    try testing.expect(matmul.parseTf32EnvValue("1"));
+    try testing.expect(matmul.parseTf32EnvValue(" 1"));
+    try testing.expect(!matmul.parseTf32EnvValue("0"));
+    try testing.expect(!matmul.parseTf32EnvValue("00"));
+    try testing.expect(!matmul.parseTf32EnvValue("false"));
+    try testing.expect(!matmul.parseTf32EnvValue(" 0"));
+    try testing.expect(!matmul.parseTf32EnvValue("0x0"));
     try testing.expectEqual(QsaScoreLayout.base, qsaScoreLayoutFor(1));
     try testing.expectEqual(QsaScoreLayout.base, qsaScoreLayoutFor(127));
     try testing.expectEqual(QsaScoreLayout.h4, qsaScoreLayoutFor(128));

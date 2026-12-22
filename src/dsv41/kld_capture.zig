@@ -92,18 +92,18 @@ pub fn refuse(config: *const model.ModelConfig, opts: kld.Options) !void {
     if (opts.imatrix_out.len > 0) return error.Dsv41ImatrixCaptureUnsupported;
 }
 
-extern "c" fn setenv(name: [*:0]const u8, value: [*:0]const u8, overwrite: c_int) c_int;
-
 /// Pre-load setup for `sushi kld` on DeepSeek-V4.1:
-/// - Teacher captures (window-major and `--layer-major`) enforce `MLX_ENABLE_TF32=0` so FP32 router, residual
-///   and Gram arithmetic stays full FP32 on NAX GPUs, refusing a non-zero `MLX_ENABLE_TF32` or a process whose
-///   MLX already read TF32 on.
+/// - Teacher captures (window-major and `--layer-major`) enforce exact FP32 (`SUSHI_ENABLE_TF32=0`, legacy
+///   `MLX_ENABLE_TF32`) so FP32 router, residual and Gram arithmetic stays full FP32 on NAX GPUs, refusing either
+///   var non-zero or a process that already read TF32 on.
 pub fn beforeLoad(_: *model.ModelConfig, opts: kld.Options) !void {
     if (opts.command != .capture) return;
-    if (std.c.getenv("MLX_ENABLE_TF32")) |v| {
-        if (!std.mem.eql(u8, std.mem.span(v), "0")) return error.Dsv41KldNeedsTf32Off;
-    } else if (setenv("MLX_ENABLE_TF32", "0", 0) != 0) return error.Dsv41KldEnvironmentFailed;
-    if (try @import("../tensor/matmul.zig").rereadTf32()) return error.Dsv41KldTf32AlreadyRead;
+    @import("../tensor/matmul.zig").enforceExactF32ForKld() catch |e| return switch (e) {
+        error.KldNeedsTf32Off => error.Dsv41KldNeedsTf32Off,
+        error.KldEnvironmentFailed => error.Dsv41KldEnvironmentFailed,
+        error.KldTf32AlreadyRead => error.Dsv41KldTf32AlreadyRead,
+        else => e,
+    };
 }
 
 /// Switches loop parameters (`depth`, `cd_omega`, `cd_ref`, `exit_cos`) in place on an already-loaded
@@ -1862,14 +1862,22 @@ test "kld: deepseek_v41 refuses by name what its module-owned state cannot honor
     try refuse(&qwen, .{ .qwen_gdn_f32 = false, .kv_quant_config = trunk_mod.KVQuantConfig.affine(8) });
 }
 
+extern "c" fn setenv(name: [*:0]const u8, value: [*:0]const u8, overwrite: c_int) c_int;
 extern "c" fn unsetenv(name: [*:0]const u8) c_int;
 
 test "kld: deepseek_v41 capture refuses TF32=1, sets TF32=0 cleanly, refuses already-read TF32, and leaves compare unrestricted" {
     const a = testing.allocator;
     const offline = @import("../arch/offline.zig");
     const matmul = @import("../tensor/matmul.zig");
-    const saved = if (std.c.getenv("MLX_ENABLE_TF32")) |v| try a.dupeSentinel(u8, std.mem.span(v), 0) else null;
-    defer if (saved) |v| {
+    const saved_canon = if (std.c.getenv("SUSHI_ENABLE_TF32")) |v| try a.dupeSentinel(u8, std.mem.span(v), 0) else null;
+    defer if (saved_canon) |v| {
+        _ = setenv("SUSHI_ENABLE_TF32", v, 1);
+        a.free(v);
+    } else {
+        _ = unsetenv("SUSHI_ENABLE_TF32");
+    };
+    const saved_legacy = if (std.c.getenv("MLX_ENABLE_TF32")) |v| try a.dupeSentinel(u8, std.mem.span(v), 0) else null;
+    defer if (saved_legacy) |v| {
         _ = setenv("MLX_ENABLE_TF32", v, 1);
         a.free(v);
     } else {
@@ -1881,16 +1889,22 @@ test "kld: deepseek_v41 capture refuses TF32=1, sets TF32=0 cleanly, refuses alr
     }
 
     var config = model.ModelConfig{ .model_type = "deepseek_v41" };
+    _ = unsetenv("SUSHI_ENABLE_TF32");
     _ = setenv("MLX_ENABLE_TF32", "1", 1);
     try expectError(error.Dsv41KldNeedsTf32Off, offline.beforeLoad(&config, .{}));
     try expectError(error.Dsv41KldNeedsTf32Off, offline.beforeLoad(&config, .{ .command = .capture, .layer_major = true }));
     try offline.beforeLoad(&config, .{ .command = .compare });
 
     _ = unsetenv("MLX_ENABLE_TF32");
+    _ = setenv("SUSHI_ENABLE_TF32", "1", 1);
+    try expectError(error.Dsv41KldNeedsTf32Off, offline.beforeLoad(&config, .{}));
+
+    _ = unsetenv("SUSHI_ENABLE_TF32");
+    _ = unsetenv("MLX_ENABLE_TF32");
     matmul.cacheTf32ForTest(true);
     matmul.mlx_tf32_for_test = false;
     try offline.beforeLoad(&config, .{ .command = .capture });
-    try testing.expectEqualStrings("0", std.mem.span(std.c.getenv("MLX_ENABLE_TF32").?));
+    try testing.expectEqualStrings("0", std.mem.span(std.c.getenv("SUSHI_ENABLE_TF32").?));
     try testing.expect(!(try matmul.gpu()).tf32);
     try testing.expect(!matmul.tf32Units());
 
@@ -1924,6 +1938,7 @@ test "kld: deepseek_v41 capture refuses TF32=1, sets TF32=0 cleanly, refuses alr
     }
 
     if ((try matmul.gpu()).nax) {
+        _ = unsetenv("SUSHI_ENABLE_TF32");
         _ = unsetenv("MLX_ENABLE_TF32");
         matmul.cacheTf32ForTest(true);
         matmul.mlx_tf32_for_test = true;

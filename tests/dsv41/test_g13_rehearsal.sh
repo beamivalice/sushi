@@ -1,8 +1,8 @@
 #!/bin/bash
 # sushi-test: tier=pack pack=default
-# The DeepSeek engine tests as an M1 to M4 GPU runs them: MLX_METAL_GPU_ARCH names the GPU, so MLX, the device profile
-# and the engine all dispatch the SIMD arms, and every stock tile is held to MLX's bytes for that GPU. Not a real
-# chip: thread grants and clocks are the chip's own.
+# The DeepSeek engine tests as an M1 to M4 GPU runs them: SUSHI_METAL_GPU_ARCH (legacy MLX_METAL_GPU_ARCH) names the
+# GPU, so the device profile and the engine all dispatch the SIMD arms. Not a real chip: thread grants and clocks are
+# the chip's own.
 set -u
 cd "$(dirname "$0")/../.."
 ARCH=${1:-applegpu_g13s}
@@ -16,7 +16,7 @@ ZIG=${ZIG:-.zig-toolchain/zig}
 status=0
 for bin in test-cooler test-cooler-requests test-deepseek test-kernels test-generate test-load; do
     log=$(mktemp)
-    if MLX_METAL_GPU_ARCH=$ARCH "zig-out/tests/$bin" > "$log" 2>&1; then
+    if SUSHI_METAL_GPU_ARCH=$ARCH "zig-out/tests/$bin" > "$log" 2>&1; then
         echo "PASS $bin as $ARCH: $(tail -1 "$log")"
     else
         echo "FAIL $bin as $ARCH:"; grep -a -B1 -E '\.\.\.FAIL|^FAIL' "$log" | cut -c1-240 | head -40

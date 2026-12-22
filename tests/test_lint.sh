@@ -939,8 +939,12 @@ expect_red "the OS version read outside the device profile" "\[device-probe\] os
 expect_red "the GPU's name read outside the device profile" "\[device-probe\] arch: \"architecture\" is read here"
 
 tree
-printf '%s\n' 'const std = @import("std");' 'pub fn withheld() bool {' '    return std.c.getenv("SUSHI_FORCE_GPU_FAMILY_FALLBACK") != null;' '}' > "$TMP/t/src/device.zig"
-printf '%s\n' 'const names = [_][]const u8{ "SUSHI_FORCE_GPU_FAMILY_FALLBACK", "MLX_METAL_GPU_ARCH" };' \
+printf '%s\n' 'const std = @import("std");' 'pub fn arch() ?[*:0]const u8 {' '    return std.c.getenv("SUSHI_METAL_GPU_ARCH");' '}' > "$TMP/t/src/p.zig"
+expect_red "the GPU arch override read outside the device profile" "src/p.zig:3:25 \[device-probe\] arch: \"SUSHI_METAL_GPU_ARCH\" is read here"
+
+tree
+printf '%s\n' 'const std = @import("std");' 'pub fn withheld() bool {' '    return std.c.getenv("SUSHI_FORCE_GPU_FAMILY_FALLBACK") != null or std.c.getenv("SUSHI_METAL_GPU_ARCH") != null;' '}' > "$TMP/t/src/device.zig"
+printf '%s\n' 'const names = [_][]const u8{ "SUSHI_FORCE_GPU_FAMILY_FALLBACK", "SUSHI_METAL_GPU_ARCH", "MLX_METAL_GPU_ARCH" };' \
   'pub fn count() usize {' '    const text = "architecture";' '    return names.len + text.len;' '}' > "$TMP/t/src/p.zig"
 expect_green "the device profile's own reads, and the names in a list or a constant"
 
