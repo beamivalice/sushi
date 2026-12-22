@@ -904,11 +904,11 @@ pub fn qsaAdaptiveNsplit(self: *const Trunk, ctx: ?*const ForwardCtx) bool {
 }
 
 pub fn resetQsaPooledRope(self: *Trunk) void {
-    qwen4_state.of(self).qsa_pooled_rope.deinit();
+    if (self.arch_state.getMut(qwen4_state.State)) |st| st.qsa_pooled_rope.deinit();
 }
 
 pub fn markQsaPooledRopeStale(self: *Trunk) void {
-    qwen4_state.of(self).qsa_pooled_rope.stale.store(true, .release);
+    if (self.arch_state.getMut(qwen4_state.State)) |st| st.qsa_pooled_rope.stale.store(true, .release);
 }
 
 test "qsa pooled rope: one cos/sin build per forward, not one per full-attention layer" {

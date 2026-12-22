@@ -820,10 +820,10 @@ test "an unclaimed config has no facts, batches nothing and caps no rows" {
 
 test "batching per model type: what batches, and the rows one forward carries" {
     const Row = struct { model_type: []const u8, batches: bool, cap: ?usize };
-    const qwen4_cap: ?usize = @min(hwJoinedRowsMax(), 16);
+    const qwen4_cap: ?usize = hwJoinedRowsMax();
     const rows = [_]Row{
         .{ .model_type = "qwen4_exp", .batches = true, .cap = qwen4_cap },
-        .{ .model_type = "deepseek_v41", .batches = false, .cap = null },
+        .{ .model_type = "deepseek_v41", .batches = false, .cap = 1 },
         .{ .model_type = "mistral", .batches = false, .cap = null },
     };
     for (rows) |r| {

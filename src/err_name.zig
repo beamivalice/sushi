@@ -326,9 +326,16 @@ pub const Known = error{
     KldPathTooLong,
     NonFiniteKld,
     Qwen4KldNeedsTf32Off,
+    Qwen4KldTf32AlreadyRead,
+    Qwen4KldEnvironmentFailed,
     Dsv41KldNeedsTf32Off,
     Dsv41KldTf32AlreadyRead,
     Dsv41KldEnvironmentFailed,
+    Dsv41KvQuantUnsupported,
+    Dsv41StateNotLent,
+    Dsv41TwoStatesResident,
+    Dsv41TestDrainFault,
+    ReleasedLayerHasNoUnion,
     CorruptHeader,
     ReadCorrupt,
     Unreadable,
@@ -987,6 +994,8 @@ test "err_name: Known includes InvalidConfigField, MissingWeight, and KLD TF32 r
     try std.testing.expectEqual(error.InvalidConfigField, toError("InvalidConfigField"));
     try std.testing.expectEqual(error.MissingWeight, toError("MissingWeight"));
     try std.testing.expectEqual(error.Qwen4KldNeedsTf32Off, toError("Qwen4KldNeedsTf32Off"));
+    try std.testing.expectEqual(error.Qwen4KldTf32AlreadyRead, toError("Qwen4KldTf32AlreadyRead"));
+    try std.testing.expectEqual(error.Qwen4KldEnvironmentFailed, toError("Qwen4KldEnvironmentFailed"));
     try std.testing.expectEqual(error.Dsv41KldNeedsTf32Off, toError("Dsv41KldNeedsTf32Off"));
     try std.testing.expectEqualStrings("", last());
 }

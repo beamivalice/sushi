@@ -707,6 +707,12 @@ pub const ReadPool = opaque {
         const impl: *localStore().ReadPool = @ptrCast(@alignCast(self));
         return impl.runTasks(ctx, run_part, is_stopped, parts, caller_participates, condvar_waits);
     }
+
+    /// Test-only accessor for the concrete `engram_store.ReadPool` without statically importing `engram_store.zig`.
+    pub fn testImpl(self: *ReadPool) *localStore().ReadPool {
+        comptime std.debug.assert(builtin.is_test);
+        return @ptrCast(@alignCast(self));
+    }
 };
 
 pub const BatchPool = struct {
@@ -742,6 +748,12 @@ pub const BatchPool = struct {
 
     pub fn slotOf(self: *const BatchPool, idx: usize) usize {
         return self.row_slot[idx];
+    }
+
+    /// Test-only helper for direct `BatchPool.planSortedUnique` unit checks without statically importing `engram_store.zig`.
+    pub fn planSortedUnique(rows: []const i64, unique_out: []i64, slot_out: []u8) usize {
+        comptime std.debug.assert(builtin.is_test);
+        return localStore().BatchPool.planSortedUnique(rows, unique_out, slot_out);
     }
 
     pub fn create(gpa: std.mem.Allocator) anyerror!*BatchPool {
@@ -854,4 +866,16 @@ pub fn preadExact(fd: std.c.fd_t, dst: []u8, offset: u64) bool {
 pub fn testHooks() *localStore().TestHooks {
     comptime std.debug.assert(builtin.is_test);
     return &localStore().test_hooks;
+}
+
+/// Test-only accessor for `engram_store.par_threads_override`.
+pub fn parThreadsOverride() *?usize {
+    comptime std.debug.assert(builtin.is_test);
+    return &localStore().par_threads_override;
+}
+
+/// Test-only accessor for `engram_store.cache_rows_override`.
+pub fn cacheRowsOverride() *?u64 {
+    comptime std.debug.assert(builtin.is_test);
+    return &localStore().cache_rows_override;
 }

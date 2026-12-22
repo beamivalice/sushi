@@ -137,9 +137,9 @@ def sh(script, *args):
     return r.returncode, r.stdout.strip()
 
 zon = re.search(r'\.version\s*=\s*"([^"]*)"', open("build.zig.zon").read())
-# Between releases the version may carry `-dev` or `-devN`; release.sh and release.yml refuse it until the release step drops it.
-check(zon is not None and sh('is_semver "$1"', re.sub(r"-dev[0-9]*$", "", zon.group(1)))[0] == 0,
-      "build.zig.zon's version is MAJOR.MINOR.PATCH, or that plus -dev or -devN")
+# Between releases the version may carry `-dev[N]` or `-preview[N]`; release.sh and release.yml refuse it until the release step drops it.
+check(zon is not None and sh('is_semver "$1"', re.sub(r"-(dev|preview)[0-9]*$", "", zon.group(1)))[0] == 0,
+      "build.zig.zon's version is MAJOR.MINOR.PATCH, or that plus -dev[N] or -preview[N]")
 
 with tempfile.TemporaryDirectory() as d:
     def release_version(heading, zon_version):
@@ -159,16 +159,22 @@ with tempfile.TemporaryDirectory() as d:
           "a heading that disagrees with build.zig.zon is refused")
     check(release_version("## v1.9.0-dev1 — Dev", "1.9.0-dev1")[0] != 0,
           "a -dev1 version is refused for a final release")
+    check(release_version("## v2.0.0-preview1 — Preview", "2.0.0-preview1")[0] != 0,
+          "a -preview1 version is refused for a final release")
     def prerelease_ver(zon_version):
         zf = os.path.join(d, "build.zig.zon")
         open(zf, "w").write(f'.{{\n    .name = .sushi,\n    .version = "{zon_version}",\n}}\n')
         return sh('remote_prerelease_tags() { :; }; prerelease_version "$1"', zf)
     check(prerelease_ver("1.9.0-dev1") == (0, "1.9.0-dev1"),
           "prerelease_version keeps a -dev1 version verbatim")
+    check(prerelease_ver("2.0.0-preview1") == (0, "2.0.0-preview1"),
+          "prerelease_version keeps a -preview1 version verbatim")
     check(prerelease_ver("1.9.0") == (0, "1.9.0-pre-release.1"),
           "prerelease_version appends -pre-release.1 to bare SemVer")
     check(prerelease_ver("1.9.0-dev0")[0] != 0,
           "prerelease_version refuses -dev0")
+    check(prerelease_ver("2.0.0-preview0")[0] != 0,
+          "prerelease_version refuses -preview0")
 
 # ── Third-party attribution must travel WITH the binary. The shipped binary
 # links Apache-2.0 code (MTPLX/dflash/oMLX Metal kernels, a port of jinja.cpp), and

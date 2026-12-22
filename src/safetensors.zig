@@ -856,28 +856,12 @@ fn roundTripOnStream(s: mlx.mlx_stream) !void {
     }
 }
 
-test "safetensors: native save/load round-trips all dtypes on both MLX and Sushi Cooler with zero MLX calls on Cooler" {
+test "safetensors: native save/load round-trips all dtypes on Sushi Cooler with zero MLX calls" {
     try mlx.requireGpu();
-    try roundTripOnStream(mlx.gpuStream());
-
     const was_enabled = mlx.engine.enabled;
     mlx.engine.enable();
     defer mlx.engine.enabled = was_enabled;
     try roundTripOnStream(mlx.engine.stream());
-
-    // An MLX stream must still allocate MLX arrays even when called inside a Cooler scope.
-    const cpu = mlx.engine.stream();
-    defer _ = mlx.mlx_stream_free(cpu);
-    const hdr_w = "{\"w\":{\"dtype\":\"F32\",\"shape\":[2],\"data_offsets\":[0,8]}}";
-    var img: [8 + hdr_w.len + 8]u8 = undefined;
-    std.mem.writeInt(u64, img[0..8], hdr_w.len, .little);
-    @memcpy(img[8..][0..hdr_w.len], hdr_w);
-    @memcpy(img[8 + hdr_w.len ..][0..8], std.mem.asBytes(&[_]f32{ 1.5, -2.5 }));
-    const sc = mlx.engine.enter(mlx.engine.stream());
-    defer sc.end();
-    var on_cpu = try loadBytes(testing.allocator, &img, cpu);
-    defer on_cpu.deinit();
-    try testing.expect(!mlx.engine.isOurs(on_cpu.get("w").?));
 }
 
 test "safetensors: a tensor whose name needs JSON escaping is read back under that name" {

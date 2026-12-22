@@ -1478,14 +1478,18 @@ test "gatherQmv is no worse than stock gather_qmm vs fp32 dequant ground truth" 
                 const inds = mlx.mlx_array_new_data(&idxvals, &idxsh, 1, .uint32);
                 defer _ = mlx.mlx_array_free(inds);
 
-                // ── fp32 ground truth: dequantize the bank, take the 3 experts,
-                // and do the matmul entirely in float32.
-                var deq = mlx.mlx_array_new();
-                defer _ = mlx.mlx_array_free(deq);
-                try mlx.check(mlx.mlx_dequantize(&deq, wq, wsc, wbi, mlx.mlx_optional_int.some(@intCast(cfg.gs)), mlx.mlx_optional_int.some(@intCast(cfg.bits)), "affine", .{}, .{}, s));
+                // ── fp32 ground truth: dequantize the bank directly in float32 (widening
+                // scales/biases first so affine dequantize runs in fp32 without bf16 rounding),
+                // take the 3 experts, and do the matmul entirely in float32.
+                var wsc32 = mlx.mlx_array_new();
+                defer _ = mlx.mlx_array_free(wsc32);
+                try mlx.check(mlx.mlx_astype(&wsc32, wsc, .float32, s));
+                var wbi32 = mlx.mlx_array_new();
+                defer _ = mlx.mlx_array_free(wbi32);
+                try mlx.check(mlx.mlx_astype(&wbi32, wbi, .float32, s));
                 var deq32 = mlx.mlx_array_new();
                 defer _ = mlx.mlx_array_free(deq32);
-                try mlx.check(mlx.mlx_astype(&deq32, deq, .float32, s));
+                try mlx.check(mlx.mlx_dequantize(&deq32, wq, wsc32, wbi32, mlx.mlx_optional_int.some(@intCast(cfg.gs)), mlx.mlx_optional_int.some(@intCast(cfg.bits)), "affine", .{}, .{ .value = .float32, .has_value = true }, s));
                 var sel = mlx.mlx_array_new(); // [TOPK,N,K]
                 defer _ = mlx.mlx_array_free(sel);
                 try mlx.check(mlx.mlx_take_axis(&sel, deq32, inds, 0, s));
@@ -1510,30 +1514,6 @@ test "gatherQmv is no worse than stock gather_qmm vs fp32 dequant ground truth" 
                 defer _ = mlx.mlx_array_free(truth2);
                 try mlx.check(mlx.mlx_reshape(&truth2, truth, &tflat, 2, s));
 
-                // ── stock gather_qmm, same layouts ──
-                var xg = mlx.mlx_array_new(); // [TOPK,1,K]
-                defer _ = mlx.mlx_array_free(xg);
-                {
-                    var xr = mlx.mlx_array_new();
-                    defer _ = mlx.mlx_array_free(xr);
-                    try mlx.check(mlx.mlx_reshape(&xr, x, &x3, 3, s));
-                    try mlx.check(mlx.mlx_broadcast_to(&xg, xr, &xb3, 3, s));
-                }
-                var stock3 = mlx.mlx_array_new();
-                defer _ = mlx.mlx_array_free(stock3);
-                const lhs3 = [_]u32{ 0, 1, 2 };
-                const lhs_used = if (x_per_expert) blk: {
-                    break :blk mlx.mlx_array_new_data(&lhs3, &idxsh, 1, .uint32);
-                } else blk: {
-                    const zeros = [_]u32{ 0, 0, 0 };
-                    break :blk mlx.mlx_array_new_data(&zeros, &idxsh, 1, .uint32);
-                };
-                defer _ = mlx.mlx_array_free(lhs_used);
-                try mlx.check(mlx.mlx_gather_qmm(&stock3, xg, wq, wsc, wbi, lhs_used, inds, true, mlx.mlx_optional_int.some(@intCast(cfg.gs)), mlx.mlx_optional_int.some(@intCast(cfg.bits)), "affine", false, s));
-                var stock2 = mlx.mlx_array_new();
-                defer _ = mlx.mlx_array_free(stock2);
-                try mlx.check(mlx.mlx_reshape(&stock2, stock3, &tflat, 2, s));
-
                 // ── ours ──
                 const maybe = try gatherQmv(s, x, wq, wsc, wbi, inds, cfg.bits, cfg.gs, .affine, x_per_expert);
                 try testing.expect(maybe != null);
@@ -1541,13 +1521,45 @@ test "gatherQmv is no worse than stock gather_qmm vs fp32 dequant ground truth" 
                 defer _ = mlx.mlx_array_free(ours);
 
                 const err_ours = try gqmvMaxAbsErr(ours, truth2, s);
-                const err_stock = try gqmvMaxAbsErr(stock2, truth2, s);
-                // No worse than stock against the same fp32 ground truth (small
-                // slack for bf16 accumulation-order differences).
-                testing.expect(err_ours <= err_stock * 1.05 + 1e-3) catch |e| {
-                    std.debug.print("\n[gather-qmv] bits={d} gs={d} xdt={any} per_expert_x={} ours_err={d:.6} stock_err={d:.6}\n", .{ cfg.bits, cfg.gs, xdt, x_per_expert, err_ours, err_stock });
-                    return e;
-                };
+                if (xdt == .float32) {
+                    // Cooler does not port float32 gather_qmm; anchor directly to exact fp32 truth.
+                    testing.expect(err_ours <= 1e-4) catch |e| {
+                        std.debug.print("\n[gather-qmv] bits={d} gs={d} xdt={any} per_expert_x={} ours_err={d:.6}\n", .{ cfg.bits, cfg.gs, xdt, x_per_expert, err_ours });
+                        return e;
+                    };
+                } else {
+                    // ── stock gather_qmm, same layouts ──
+                    var xg = mlx.mlx_array_new(); // [TOPK,1,K]
+                    defer _ = mlx.mlx_array_free(xg);
+                    {
+                        var xr = mlx.mlx_array_new();
+                        defer _ = mlx.mlx_array_free(xr);
+                        try mlx.check(mlx.mlx_reshape(&xr, x, &x3, 3, s));
+                        try mlx.check(mlx.mlx_broadcast_to(&xg, xr, &xb3, 3, s));
+                    }
+                    var stock3 = mlx.mlx_array_new();
+                    defer _ = mlx.mlx_array_free(stock3);
+                    const lhs3 = [_]u32{ 0, 1, 2 };
+                    const lhs_used = if (x_per_expert) blk: {
+                        break :blk mlx.mlx_array_new_data(&lhs3, &idxsh, 1, .uint32);
+                    } else blk: {
+                        const zeros = [_]u32{ 0, 0, 0 };
+                        break :blk mlx.mlx_array_new_data(&zeros, &idxsh, 1, .uint32);
+                    };
+                    defer _ = mlx.mlx_array_free(lhs_used);
+                    try mlx.check(mlx.mlx_gather_qmm(&stock3, xg, wq, wsc, wbi, lhs_used, inds, true, mlx.mlx_optional_int.some(@intCast(cfg.gs)), mlx.mlx_optional_int.some(@intCast(cfg.bits)), "affine", false, s));
+                    var stock2 = mlx.mlx_array_new();
+                    defer _ = mlx.mlx_array_free(stock2);
+                    try mlx.check(mlx.mlx_reshape(&stock2, stock3, &tflat, 2, s));
+
+                    const err_stock = try gqmvMaxAbsErr(stock2, truth2, s);
+                    // No worse than stock against the same fp32 ground truth (small
+                    // slack for bf16 accumulation-order differences).
+                    testing.expect(err_ours <= err_stock * 1.05 + 1e-3) catch |e| {
+                        std.debug.print("\n[gather-qmv] bits={d} gs={d} xdt={any} per_expert_x={} ours_err={d:.6} stock_err={d:.6}\n", .{ cfg.bits, cfg.gs, xdt, x_per_expert, err_ours, err_stock });
+                        return e;
+                    };
+                }
             }
         }
     }
@@ -1882,22 +1894,6 @@ test "moe down+reduce fused: declines outside its envelope" {
     const scq = try attn256RandBf16(rnd, &s_shape, s);
     defer _ = mlx.mlx_array_free(scq);
     try std.testing.expect((try gatherQmvDownReduce(s, x, w, scq, scq, inds, scores_f32, 4, 32, .affine)) == null);
-}
-
-test "row kernel declines a CPU stream" {
-    const s = mlx.gpuStream();
-    var fx = try @import("mtp.zig").RerankFixture.init(s, 512, 2560, 4, 64, 11);
-    defer fx.deinit();
-    var prng = std.Random.DefaultPrng.init(12);
-    const x = try attn256RandBf16(prng.random(), &.{ 2, 2560 }, s);
-    defer _ = mlx.mlx_array_free(x);
-    const cpu = mlx.engine.stream();
-    defer _ = mlx.mlx_stream_free(cpu);
-    const got = try msvQmvRows(cpu, x, fx.xfm.head.w, fx.xfm.head.s, fx.xfm.head.b, 4, 64);
-    defer if (got) |y| {
-        _ = mlx.mlx_array_free(y);
-    };
-    try testing.expect(got == null);
 }
 
 test "row kernel declines scales and biases with another dtype" {

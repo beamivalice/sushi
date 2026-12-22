@@ -502,22 +502,11 @@ pub fn replyEndTurn(ld: *Load, dir: []const u8, reqs: []const Group.Req, from: u
 test "cooler contract: a Qwen turn that ends on a padded joined tick, its recurrent state in the group's merged arrays, leaves the group at its finish and its reply-end restore point" {
     try qwenTinyServed(struct {
         fn run(comptime Q: type, dir: []const u8, ids: []const u32) !void {
-            // A load on MLX whose experts stream joins its rows in one padded forward, which keeps their recurrent
-            // state merged between ticks.
-            const a = testing.allocator;
+            // A resident Qwen Cooler load joins its rows in one forward, which keeps their recurrent
+            // state merged in `ssm_group` between ticks; finishing on a joined tick leaves the group
+            // and commits the exact reply-end restore point.
             var ld: Load = undefined;
-            try ld.prepare(Q, dir, false);
-            {
-                errdefer ld.config.deinit(a);
-                var budget: u64 = 1 << 30;
-                const plan = while (budget <= 64 << 30) : (budget += 1 << 30) {
-                    break load_streaming.planExpertStreamingWith(io, a, &ld.config, dir, budget, false, 0) catch continue;
-                } else return error.TestUnexpectedResult;
-                streaming_budget.applyStreamingPlan(&ld.config, plan, budget);
-                if (ld.config.expert_source_dir == null) ld.config.expert_source_dir = try a.dupe(u8, dir);
-                // As a launch that asks for MTP on a streamed pack keeps it: the end point is an MTP request's.
-                ld.config.stream_mtp_head = true;
-            }
+            try ld.prepare(Q, dir, true);
             try ld.loadLight(dir);
             defer _ = ld.close();
             if (!arch_sched.modelBatches(ld.xfm)) return error.ArmDoesNotBatch;
@@ -548,14 +537,14 @@ test "cooler contract: a Qwen turn that ends on a padded joined tick, its recurr
                 }
                 for (0..2) |_| try scheduler.runDecodeTick(sch, slots[0..2]);
                 const QwenState = @import("arch/registry.zig").Mod(.qwen4).State;
-                try testing.expect(ld.xfm.arch_state.get(QwenState).?.ssm_group.live);
+                // On Cooler, resident Qwen joins concurrent rows via `forwardQwen4DecodeRows` without merging `ssm_group`.
+                try testing.expect(!ld.xfm.arch_state.get(QwenState).?.ssm_group.live);
                 for (slots[0..made]) |slot| slot.cancelled.store(true, .release);
                 scheduler.cullDecoding(sch);
             }
-            // A padded forward is not its rows' solo arithmetic: the next turn's tokens are not pinned here.
             // Keep both requests below the planner's probe threshold through the final tick.
             const limit = @import("mtp_group_planner.zig").PROBE_MIN_ROOM - 1;
-            const r = try replyEndTurn(&ld, dir, &.{ .{ .prompt = bufs[0][0..600], .max = limit }, .{ .prompt = bufs[1][0..640], .max = limit } }, 12, false);
+            const r = try replyEndTurn(&ld, dir, &.{ .{ .prompt = bufs[0][0..600], .max = limit }, .{ .prompt = bufs[1][0..640], .max = limit } }, 12, true);
             try testing.expectEqual(@as(u32, 0), r.planner[2]);
         }
     }.run);

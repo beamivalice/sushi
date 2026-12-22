@@ -143,7 +143,6 @@ test "GPU memory readings count a mapping the engine wraps as active, and a pass
     const core = @import("../tensor/core.zig");
     const metal = @import("../metal.zig");
     const gpu_mem = @import("../gpu_mem.zig");
-    const mlx = @import("../mlx.zig");
     _ = metal.device() catch return error.SkipZigTest;
     const Region = struct {
         // The engine may call `release` once the test has returned: the span it is handed outlives the test.
@@ -167,63 +166,9 @@ test "GPU memory readings count a mapping the engine wraps as active, and a pass
     try testing.expectEqual(before + len, gpu_mem.activeBytes());
     core.touch();
     try testing.expectEqual(idle + 1, metal.touches);
-    // The engine wires the mapping itself, so MLX's own wired limit gives those bytes up while it stands.
-    const limit = mlx.maxRecommendedWorkingSet();
-    if (limit > 0) try testing.expectEqual(@as(?usize, limit - len), mlx.applyWiredPolicy());
     core.release(t);
     try core.sync();
     try testing.expectEqual(before, gpu_mem.activeBytes());
-    if (limit > 0) try testing.expectEqual(@as(?usize, limit), mlx.applyWiredPolicy());
-}
-
-test "a wrapped mapping MLX takes for an op is MLX's only for that op: MLX's active memory gives its bytes back with the result" {
-    const core = @import("../tensor/core.zig");
-    const metal = @import("../metal.zig");
-    const mlx = @import("../mlx.zig");
-    _ = metal.device() catch return error.SkipZigTest;
-    try mlx.requireGpu();
-    const was = mlx.engine.enabled;
-    mlx.engine.enabled = true;
-    defer mlx.engine.enabled = was;
-    const Region = struct {
-        // The engine may call `release` once the test has returned: the span it is handed outlives the test.
-        var span: [2]usize = undefined;
-        fn release(payload: ?*anyopaque) callconv(.c) void {
-            const at: *const [2]usize = @ptrCast(@alignCast(payload.?));
-            _ = std.c.munmap(@ptrFromInt(at[0]), at[1]);
-        }
-    };
-    const len = 64 * std.heap.pageSize();
-    const mapped = std.c.mmap(null, len, .{ .READ = true, .WRITE = true }, .{ .TYPE = .PRIVATE, .ANONYMOUS = true }, -1, 0);
-    try testing.expect(mapped != std.c.MAP_FAILED);
-    Region.span = .{ @intFromPtr(mapped), len };
-    const t = try core.wrapMapped(@ptrCast(mapped), .float32, &.{@intCast(len / 4)}, &Region.span, Region.release);
-    // Runs once `x` is freed: takes back the lends MLX returned, so the mapping goes before the test returns.
-    defer core.trim();
-    const x = core.handle(t);
-    defer _ = mlx.mlx_array_free(x);
-    const gpu = mlx.gpuStream();
-    defer _ = mlx.mlx_stream_free(gpu);
-    var before: usize = 0;
-    _ = mlx.mlx_get_active_memory(&before);
-    const lends = core.stats().mapped_lends;
-    {
-        var sum = mlx.mlx_array_new();
-        defer _ = mlx.mlx_array_free(sum);
-        try mlx.check(mlx.mlx_add(&sum, x, x, gpu));
-        try mlx.check(mlx.mlx_array_eval(sum));
-    }
-    // One lend an operand: the same mapping twice is two.
-    try testing.expectEqual(lends + 2, core.stats().mapped_lends);
-    // MLX lets a buffer go when the command buffer that read it has finished.
-    _ = mlx.mlx_synchronize(gpu);
-    var after: usize = 0;
-    for (0..400) |_| {
-        _ = mlx.mlx_get_active_memory(&after);
-        if (after == before) break;
-        std.Io.sleep(std.testing.io, .fromMilliseconds(5), .awake) catch {};
-    }
-    try testing.expectEqual(before, after);
 }
 
 test "GPU memory readings are MLX's alone while the engine has made no pool buffer" {
@@ -510,14 +455,15 @@ test "a declared wired limit is the ceiling a request is admitted under across s
     defer _ = was.pin();
     const floor = bills_machine.wiredLimitFloor(120_000 * MiB, 128 << 30, 1 << 30).?;
     const active: u64 = live_gpu.activeBytes();
+    const engine_free: u64 = live_gpu.engineFree();
     var dsv = model_mod.ModelConfig{ .model_type = "deepseek_v41", .expert_streaming = true };
     var mistral = model_mod.ModelConfig{ .model_type = "mistral5", .fp8_block128_trunk = true };
     const other = model_mod.ModelConfig{ .model_type = "not_a_served_arch" };
     try testing.expect(!dsv.longCtxGated());
-    const cases = [_]*const model_mod.ModelConfig{ &dsv, &mistral, &other };
-    for (cases) |c| try testing.expectEqual(floor -| active, bills.admissionAvailableNow(c));
+    try testing.expectEqual(floor -| active -| (dsv.expertPoolBytes() -| engine_free), bills.admissionAvailableNow(&dsv));
+    for ([_]*const model_mod.ModelConfig{ &mistral, &other }) |c| try testing.expectEqual(floor -| active, bills.admissionAvailableNow(c));
     dsv.expert_streaming = false;
-    try testing.expectEqual(floor -| active, bills.admissionAvailableNow(&dsv));
+    try testing.expectEqual(floor -| active -| (dsv.expertPoolBytes() -| engine_free), bills.admissionAvailableNow(&dsv));
     // Any declared limit is the ceiling, whatever its size against the RAM.
     bills_machine.wiredLimitMbOverride().* = 98_304;
     mistral.expert_streaming = false;
@@ -684,7 +630,7 @@ test "a Qwen request commits the cache its admitted width reserves, not the defa
     const bill = bills.prefillAdmissionBill(&cfg, null, seq, 4096, kv8, false, null, .{});
     try testing.expect(bill.chunk < @import("../settings_resolve.zig").chunk_rung_top);
     const nums = bills.prefillBillNumbersNow(&cfg, seq, 4096, kv8, false, false);
-    try testing.expectEqual(bills_ledger.cacheCommitBytes(&cfg, seq, 4096, 8, bill.chunk, false), nums.commit);
+    try testing.expectEqual(bills_ledger.admissionCommitBytes(&cfg, seq, 4096, 8, bill.chunk, .{}), nums.commit);
 }
 
 test "owner ruling: #109 at a declared limit equal to the macOS default and under it: admission reads the same room whatever free RAM moves to" {
@@ -2059,12 +2005,21 @@ test "bills: Trunk.init scans per-tensor affine quant and model_load.initTrunk p
         }
     }.f;
 
+    const putHc = struct {
+        fn f(weights: *model_weights.Weights, st: mlx.mlx_stream) !void {
+            try putOnes(weights, "model.hyper_connection_mixer.input_mix_weight_down.weight", &.{ 1, 128 }, .bfloat16, st);
+            try putOnes(weights, "model.hyper_connection_mixer.input_mix_weight_up.weight", &.{ 1, 128 }, .bfloat16, st);
+            try putOnes(weights, "model.hyper_connection_mixer.hc_norm.weight", &.{ 1, 128 }, .bfloat16, st);
+        }
+    }.f;
+
     // Case 1: Wide 4-bit / gs=64 quantized lm_head (vocab=512 >= MIN_UNSHARED_N) -> INT8 NAX covered, DQ zero.
     {
         var weights = model_weights.Weights.init(testing.allocator);
         defer weights.deinit();
         try putOnes(&weights, "model.embed_tokens.weight", &.{ 512, 128 }, .bfloat16, s);
         try putOnes(&weights, "model.norm.weight", &.{128}, .bfloat16, s);
+        try putHc(&weights, s);
         try putOnes(&weights, "model.lm_head.weight", &.{ 512, 16 }, .uint32, s);
         try putOnes(&weights, "model.lm_head.scales", &.{ 512, 2 }, .bfloat16, s);
         try putOnes(&weights, "model.lm_head.biases", &.{ 512, 2 }, .bfloat16, s);
@@ -2075,6 +2030,8 @@ test "bills: Trunk.init scans per-tensor affine quant and model_load.initTrunk p
             .expert_layout = .mxfp4_individual,
             .num_hidden_layers = 0,
             .hidden_size = 128,
+            .hc_count = 1,
+            .ple_layer_idx = -1,
             .vocab_size = 512,
             .quant_bits = 4,
             .quant_group_size = 64,
@@ -2102,6 +2059,7 @@ test "bills: Trunk.init scans per-tensor affine quant and model_load.initTrunk p
         defer weights.deinit();
         try putOnes(&weights, "model.embed_tokens.weight", &.{ 512, 128 }, .bfloat16, s);
         try putOnes(&weights, "model.norm.weight", &.{128}, .bfloat16, s);
+        try putHc(&weights, s);
         try putOnes(&weights, "model.lm_head.weight", &.{ 512, 12 }, .uint32, s);
         try putOnes(&weights, "model.lm_head.scales", &.{ 512, 2 }, .bfloat16, s);
         try putOnes(&weights, "model.lm_head.biases", &.{ 512, 2 }, .bfloat16, s);
@@ -2112,6 +2070,8 @@ test "bills: Trunk.init scans per-tensor affine quant and model_load.initTrunk p
             .expert_layout = .mxfp4_individual,
             .num_hidden_layers = 0,
             .hidden_size = 128,
+            .hc_count = 1,
+            .ple_layer_idx = -1,
             .vocab_size = 512,
             .quant_bits = 4,
             .quant_group_size = 64,
@@ -2137,6 +2097,7 @@ test "bills: Trunk.init scans per-tensor affine quant and model_load.initTrunk p
         defer weights.deinit();
         try putOnes(&weights, "model.embed_tokens.weight", &.{ 512, 128 }, .bfloat16, s);
         try putOnes(&weights, "model.norm.weight", &.{128}, .bfloat16, s);
+        try putHc(&weights, s);
         try putOnes(&weights, "model.lm_head.weight", &.{ 512, 20 }, .uint32, s);
         try putOnes(&weights, "model.lm_head.scales", &.{ 512, 1 }, .bfloat16, s);
         try putOnes(&weights, "model.lm_head.biases", &.{ 512, 1 }, .bfloat16, s);
@@ -2147,6 +2108,8 @@ test "bills: Trunk.init scans per-tensor affine quant and model_load.initTrunk p
             .expert_layout = .mxfp4_individual,
             .num_hidden_layers = 0,
             .hidden_size = 128,
+            .hc_count = 1,
+            .ple_layer_idx = -1,
             .vocab_size = 512,
             .quant_bits = 5,
             .quant_group_size = 128,

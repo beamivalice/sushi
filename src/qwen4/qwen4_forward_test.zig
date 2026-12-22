@@ -3539,11 +3539,21 @@ test "qwen4 prefill producer -> int8 fusion: end-to-end parity across affine, fp
             try testing.expectEqual(ai0, qwen4_attn.attn_input_prequant_calls);
             try testing.expectEqual(ag0 + 1, qwen4_attn_kernels.attn_gate_int8_calls);
 
-            // 4. Non-NAX fallback (`forceMatrix(false)`): 0 fused calls across every site.
+            // 4. Non-NAX fallback (`forceMatrix(false)`): 0 fused calls across every site, and
+            // byte-equal to the unfused non-NAX forward (Cooler's stock matmul also switches to SIMD under forceMatrix(false)).
             {
                 const no_nax = sushi_exl3.device.forceMatrix(false);
                 defer no_nax.end();
                 layers[1].attn.full.idx_qk = saved_idx_lin;
+                const fb_ref_slot = try Qwen4TestSlot.init(testing.allocator, 2);
+                defer fb_ref_slot.deinit(testing.allocator);
+                fb_ref_slot.bindPass(SEQ);
+                affine_int8.shared().override = false;
+                const fb_ref_out = try forwardQwen4With(xfm, &fb_ref_slot.ctx, ids_arr);
+                defer _ = mlx.mlx_array_free(fb_ref_out);
+                try mlx.check(mlx.mlx_array_eval(fb_ref_out));
+                affine_int8.shared().override = true;
+
                 const fb_slot = try Qwen4TestSlot.init(testing.allocator, 2);
                 defer fb_slot.deinit(testing.allocator);
                 fb_slot.bindPass(SEQ);
@@ -3562,7 +3572,7 @@ test "qwen4 prefill producer -> int8 fusion: end-to-end parity across affine, fp
                 try testing.expectEqual(a0, qwen4_attn.attn_input_prequant_calls);
                 try testing.expectEqual(ag1, qwen4_attn_kernels.attn_gate_int8_calls);
                 try testing.expectEqual(sw0, affine_int8.shared().fused_swiglu_quant_calls);
-                try expectRowsByteEqual(testing.allocator, s, ref_logits, fb_out, "qwen4 non-NAX fallback");
+                try expectRowsByteEqual(testing.allocator, s, fb_ref_out, fb_out, "qwen4 non-NAX fallback");
             }
 
             // 5. `linear_tap` and `qwen4_trace` guards: fused producer paths decline cleanly so

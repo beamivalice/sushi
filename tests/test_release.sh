@@ -65,12 +65,16 @@ ok "empty when the top entry is Unreleased" "$(changelog_top_version "$TMP/unrel
 is_semver 1.0.0;   ok "1.0.0 is SemVer"            "$?" "0"
 is_semver 26.9;    ok "26.9 is not SemVer"         "$?" "1"
 is_semver 01.0.0;  ok "a leading zero is not SemVer" "$?" "1"
-is_dev_semver 1.9.0-dev1;  ok "1.9.0-dev1 is dev SemVer"     "$?" "0"
-is_dev_semver 1.9.0-dev;   ok "1.9.0-dev is dev SemVer"      "$?" "0"
-is_dev_semver 1.9.0;       ok "1.9.0 is not dev SemVer"      "$?" "1"
-is_dev_semver 1.9.0-dev0;  ok "1.9.0-dev0 is not dev SemVer" "$?" "1"
-is_dev_semver 1.9.0-dev01; ok "leading zero dev rejected"    "$?" "1"
-is_dev_semver 1.9.0-rc1;   ok "non-dev suffix rejected"      "$?" "1"
+is_dev_semver 1.9.0-dev1;      ok "1.9.0-dev1 is dev SemVer"          "$?" "0"
+is_dev_semver 1.9.0-dev;       ok "1.9.0-dev is dev SemVer"           "$?" "0"
+is_dev_semver 2.0.0-preview1;  ok "2.0.0-preview1 is preview SemVer"  "$?" "0"
+is_dev_semver 2.0.0-preview;   ok "2.0.0-preview is preview SemVer"   "$?" "0"
+is_dev_semver 1.9.0;           ok "1.9.0 is not dev SemVer"           "$?" "1"
+is_dev_semver 1.9.0-dev0;      ok "1.9.0-dev0 is not dev SemVer"      "$?" "1"
+is_dev_semver 1.9.0-dev01;     ok "leading zero dev rejected"         "$?" "1"
+is_dev_semver 2.0.0-preview0;  ok "2.0.0-preview0 rejected"           "$?" "1"
+is_dev_semver 2.0.0-preview01; ok "leading zero preview rejected"     "$?" "1"
+is_dev_semver 1.9.0-rc1;       ok "non-dev/preview suffix rejected"   "$?" "1"
 
 echo "── GH_REPO derivation (D8-01) ──"
 ok "https origin"                  "$(origin_to_gh_repo 'https://github.com/owner/repo.git')"                         "github.com/owner/repo"
@@ -183,6 +187,13 @@ reset_dispatch
 ( ZON="$TMP/dev.zon"; CHANGELOG="$TMP/unreleased.md"; EXISTING_TAGS="v1.9.0-dev1"; main --pre-release -y ) >/dev/null 2>&1; rc=$?
 ok "--pre-release refuses existing -dev1 tag"   "$(dispatched)" "no"
 ok "  exit 1"                                   "$rc"           "1"
+
+reset_dispatch
+printf '.{\n    .name = .sushi,\n    .version = "2.0.0-preview1",\n}\n' > "$TMP/preview.zon"
+out="$( ( ZON="$TMP/preview.zon"; CHANGELOG="$TMP/unreleased.md"; main --pre-release -y ) 2>&1 )"; rc=$?
+ok "--pre-release dispatches -preview1 with Unreleased CHANGELOG" "$(dispatched)" "yes"
+ok "  exit 0"                                   "$rc"           "0"
+has "  printing v2.0.0-preview1"                "$out"          "v2.0.0-preview1"
 
 reset_dispatch
 out="$( ( ZON="$TMP/build.zig.zon"; CHANGELOG="$TMP/unreleased.md"; REMOTE_PRERELEASE_TAGS="abc refs/tags/v1.0.0-pre-release.2"; main --pre-release --dry-run ) 2>&1 )"; rc=$?

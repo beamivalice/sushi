@@ -36,7 +36,7 @@ test "dsv41 bills: a prefill holds its restore points beside the state with a RA
         launch_state.shared().prefix_cache_disk_flag = .{ .mode = if (tiers[1]) .cap else .off, .bytes = if (tiers[1]) 20 << 30 else 0, .source = .flag };
         // One checkpoint per 8192-token stride and the prompt end, plus the copy taken before a thin.
         try t.expectEqual(@as(u64, 4) * one, bills.checkpointReserve(&cfg, seq, 512));
-        try t.expectEqual(off + 4 * one * 5 / 4, bills_ledger.prefillNeededAtChunk(&cfg, seq, 0, 8, 512, .{}));
+        try t.expectEqual(off + 4 * one, bills_ledger.prefillNeededAtChunk(&cfg, seq, 0, 8, 512, .{}));
         // The list is capped, whatever the prompt.
         try t.expectEqual(@as(u64, 5) * (c.stateFixedBytes(cfg.drafterOn()) + 1_000_000 * c.stateBytesPerToken()), bills.checkpointReserve(&cfg, 1_000_000, 512));
     }

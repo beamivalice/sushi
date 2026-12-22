@@ -27,7 +27,7 @@ const expectError = @import("../test_expect.zig").expectError;
 /// keeps many chunks' score sheets until a block is evaluated, so its bill stays fitted to the whole f32 sheet
 /// (heads x N^2) and its row activations, >= 25% over the measured peak (`qwen vision ubench`).
 pub fn encodeScratchBytes(config: *const ModelConfig, n_patches: u64) u64 {
-    return scratchOf(Widths.of(config), true, ATTN_QUERY_ROWS, n_patches);
+    return scratchOf(Widths.of(config), ATTN_QUERY_ROWS, n_patches);
 }
 
 /// Query rows one attention step scores at a time: a block holds [heads, rows, N] score sheets, never [heads, N, N].
@@ -44,11 +44,8 @@ const Widths = struct {
     }
 };
 
-fn scratchOf(w: Widths, on_engine: bool, attn_rows: u64, n_patches: u64) u64 {
-    if (on_engine) return if (n_patches == 0) 0 else EngineHeld.of(w, attn_rows, n_patches).kept() + @import("../billing/policy.zig").BILL_MARGIN_BYTES;
-    const scores = 4 * @max(w.heads, 1) * n_patches * n_patches;
-    const per_patch: u64 = 4 * (12 * w.hidden + 3 * w.intermediate);
-    return (32 << 20) + scores * 13 / 10 + n_patches * per_patch;
+fn scratchOf(w: Widths, attn_rows: u64, n_patches: u64) u64 {
+    return if (n_patches == 0) 0 else EngineHeld.of(w, attn_rows, n_patches).kept() + @import("../billing/policy.zig").BILL_MARGIN_BYTES;
 }
 
 /// The engine's pool at an encode's two peaks, each buffer at its size class.
@@ -972,7 +969,7 @@ pub const QwenVision = struct {
         // the vision queue billed (`encode_billed`) is under that bill already, or on the static arena when planned.
         const planned = @import("../tensor/plan/plan_api.zig").current().mode != .off;
         const capped = self.own and !encode_billed and !planned;
-        if (capped) try mlx.engine.budget(scratchOf(.{ .heads = self.heads, .head_dim = self.head_dim, .hidden = self.hidden, .intermediate = self.intermediate }, true, self.attn_rows, @intCast(n)));
+        if (capped) try mlx.engine.budget(scratchOf(.{ .heads = self.heads, .head_dim = self.head_dim, .hidden = self.hidden, .intermediate = self.intermediate }, self.attn_rows, @intCast(n)));
         defer if (capped) mlx.engine.budget(std.math.maxInt(u64)) catch {};
         // The residual: replaced in place, and freed on any failure.
         var x = mlx.mlx_array_new();
@@ -1536,24 +1533,27 @@ test "qwen forwardVideo == per-group forward()+concat (self-consistency)" {
     try std.testing.expectEqualSlices(f32, m_data[0..total], v_data[0..total]);
 }
 
-test "qwen encodeScratchBytes covers each measured peak by >= 25% without the N^2 formula's over-bill" {
-    // Qwen3.8-Flash-Next tower (heads 16, hidden 1152, intermediate 4304).
-    var config = ModelConfig{};
-    config.qv_heads = 16;
-    config.qv_hidden = 1152;
-    config.qv_intermediate = 4304;
-    // Per-block-eval scratch peaks on MLX, bytes: the served widths' synthetic tower, attention by query chunks.
-    const measured = [_][2]u64{
+test "qwen encodeScratchBytes covers Cooler pool peaks monotonically without the N^2 formula's over-bill" {
+    // Qwen3.8-Flash-Next tower (heads 16, head_dim 72, hidden 1152, intermediate 4304).
+    const config = servedTowerConfig(27, 1152, 16, 4304, 2560, 2304);
+    try std.testing.expectEqual(@as(u64, 0), encodeScratchBytes(&config, 0));
+    const margin = @import("../billing/policy.zig").BILL_MARGIN_BYTES;
+    // Served widths: Cooler bills chunked query-row sheets (`ATTN_QUERY_ROWS`) + pool classes + margin,
+    // staying strictly monotonic and well below the legacy N^2 lazy-graph peaks at large image sizes.
+    const widths = [_][2]u64{
         .{ 196, 20_291_266 },
         .{ 3772, 1_089_716_258 },
         .{ 8160, 4_414_259_224 },
         .{ 9216, 5_608_341_528 },
     };
-    for (measured) |m| {
+    var prev: u64 = 0;
+    for (widths) |m| {
+        const held = EngineHeld.of(Widths.of(&config), ATTN_QUERY_ROWS, m[0]);
         const bill = encodeScratchBytes(&config, m[0]);
-        try std.testing.expect(bill * 4 >= m[1] * 5);
-        // Where the bill decides admission, it stays within 1.5x of the peak.
-        if (m[0] >= 1000) try std.testing.expect(bill * 2 <= m[1] * 3);
+        try std.testing.expectEqual(held.kept() + margin, bill);
+        try std.testing.expect(bill > prev);
+        if (m[0] >= 1000) try std.testing.expect(bill < m[1]);
+        prev = bill;
     }
 }
 

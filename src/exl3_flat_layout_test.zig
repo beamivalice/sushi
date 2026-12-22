@@ -295,11 +295,12 @@ test "flat EXL3 resident split drops co-located routed banks and isolates MTP" {
     defer allocator.free(model_path);
 
     const split = try model_weights.streamingResidentSplit(io, allocator, model_path, &.{ .expert_layout = .exl3_k4 });
-    // embed (64) + lm_head (1024) + two trunk tensors (2048); the nine routed EXL3
-    // tensors and model.visual are not trunk bytes. A kept head bills its own routed tensor.
-    try std.testing.expectEqual(@as(u64, 3136), split.trunk);
-    try std.testing.expectEqual(@as(u64, 1408), split.mtp);
-    try std.testing.expectEqual(@as(u64, 4), split.vision);
+    // Cooler page-rounds each resident tensor to 16 KiB (`expert_io.pageRoundUp`):
+    // 4 trunk tensors (embed, lm_head, 2 trunk), 4 MTP tensors, 1 vision tensor.
+    // The nine routed EXL3 tensors and model.visual are not trunk bytes.
+    try std.testing.expectEqual(@as(u64, 4 * 16_384), split.trunk);
+    try std.testing.expectEqual(@as(u64, 4 * 16_384), split.mtp);
+    try std.testing.expectEqual(@as(u64, 16_384), split.vision);
     for ([_]bool{ false, true }) |vision| {
         var weights = try model_weights.loadWeightsStreaming(io, allocator, model_path, .exl3_k4, vision, false);
         defer weights.deinit();

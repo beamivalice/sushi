@@ -1928,10 +1928,12 @@ test "kld: a capture and a compare run on the cut Qwen pack, each pass bound at 
 
 test "kld load: an --ctx-size above the model's window is refused by name before anything loads" {
     const t = std.testing;
+    const fx = @import("arch/registry.zig").Fixtures("qwen4");
+    if (!@hasDecl(fx, "shipped")) return error.SkipZigTest;
     const io = std.Io.Threaded.global_single_threaded.io();
     var tmp = t.tmpDir(.{});
     defer tmp.cleanup();
-    try tmp.dir.writeFile(io, .{ .sub_path = "config.json", .data = @embedFile("fixtures/model-configs/qwen4_exp.json") });
+    try tmp.dir.writeFile(io, .{ .sub_path = "config.json", .data = fx.shipped });
     var path_buf: [std.fs.max_path_bytes]u8 = undefined;
     const root = path_buf[0..try tmp.dir.realPath(io, &path_buf)];
     const opts = Options{ .model_dir = root, .prompts = "standard4", .out_dir = "/nonexistent/out", .ctx_size = 100_000_000 };
@@ -1959,10 +1961,12 @@ extern "c" fn unsetenv(name: [*:0]const u8) c_int;
 
 test "kld load: an --ctx-size above a saved max_kv_tokens is refused by name before anything loads" {
     const t = std.testing;
+    const fx = @import("arch/registry.zig").Fixtures("qwen4");
+    if (!@hasDecl(fx, "shipped")) return error.SkipZigTest;
     const io = std.Io.Threaded.global_single_threaded.io();
     var tmp = t.tmpDir(.{});
     defer tmp.cleanup();
-    try tmp.dir.writeFile(io, .{ .sub_path = "config.json", .data = @embedFile("fixtures/model-configs/qwen4_exp.json") });
+    try tmp.dir.writeFile(io, .{ .sub_path = "config.json", .data = fx.shipped });
     var path_buf: [std.fs.max_path_bytes]u8 = undefined;
     const root = path_buf[0..try tmp.dir.realPath(io, &path_buf)];
     const home = try std.fmt.allocPrint(t.allocator, "{s}/home", .{root});
@@ -2158,10 +2162,12 @@ test "kld archFlagRefusal: --loop on a non-loop arch, and --loop-exit-cos where 
 
 test "kld loadModel: --loop on an arch without looped decoding is refused before any weight opens, and the global never leaks" {
     const t = std.testing;
+    const fx = @import("arch/registry.zig").Fixtures("step5");
+    if (!@hasDecl(fx, "config")) return error.SkipZigTest;
     const io = std.Io.Threaded.global_single_threaded.io();
     var tmp = t.tmpDir(.{});
     defer tmp.cleanup();
-    try tmp.dir.writeFile(io, .{ .sub_path = "config.json", .data = "{\"model_type\":\"step5_vl\",\"num_hidden_layers\":8,\"hidden_size\":256,\"num_attention_heads\":4,\"num_key_value_heads\":2,\"head_dim\":64,\"vocab_size\":1024}" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "config.json", .data = fx.config });
     var path_buf: [std.fs.max_path_bytes]u8 = undefined;
     const root = path_buf[0..try tmp.dir.realPath(io, &path_buf)];
     // A loop flag an arch cannot act on fails cleanly, before `parseConfig`'s folder is opened for weights.

@@ -1042,7 +1042,7 @@ test "resolveBudgetChecked and resolveStreamingBudgetPlan: shared conflict, KLD 
     try testing.expectEqual(parses0, catalog_mod.shared().shard_parse_count.load(.monotonic));
 }
 
-fn syntheticQwenPackForSolverTest(io: std.Io, allocator: std.mem.Allocator, _: bool, with_all_bytes: bool, vision_bytes: u64) !streaming_budget_mod.StreamingPack {
+fn syntheticQwenPackForSolverTest(io: std.Io, allocator: std.mem.Allocator, with_all_bytes: bool, vision_bytes: u64) !streaming_budget_mod.StreamingPack {
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
     try tmp.dir.writeFile(io, .{ .sub_path = "config.json", .data = @embedFile("../fixtures/model-configs/qwen4_exp.json") });
@@ -1067,208 +1067,186 @@ fn syntheticQwenPackForSolverTest(io: std.Io, allocator: std.mem.Allocator, _: b
     };
 }
 
-// Stays in the MLX/load tier because the legacy MLX arm (`on_cooler = false`) exercises
-// unpinned `bills_ledger.expertStreamingServingBytes` -> `computeMemoryContext` live GPU readings.
-test "solveMemoryBudgetForPack: zero gap between planner and all three checks across Cooler and legacy MLX, ctx-size, resident cap, and minimum floor" {
+test "solveMemoryBudgetForPack: zero gap between planner and all three checks on Cooler, ctx-size, resident cap, and minimum floor" {
     try test_note.needArchs(&.{"qwen4"});
     const GiB: u64 = 1 << 30;
     const io = std.Io.Threaded.global_single_threaded.io();
     const a = testing.allocator;
 
-    for ([_]bool{ true, false }) |on_cooler| {
-        var pack = try syntheticQwenPackForSolverTest(io, a, on_cooler, true, 600 * 1024 * 1024);
-        defer pack.streamed.deinit(a);
-        try testing.expectEqual(on_cooler, bills_ledger.ledgerArch(&pack.streamed));
+    var pack = try syntheticQwenPackForSolverTest(io, a, true, 600 * 1024 * 1024);
+    defer pack.streamed.deinit(a);
+    try testing.expect(bills_ledger.ledgerArch(&pack.streamed));
 
-        const tiny = try streaming_budget_mod.solveMemoryBudgetForPack(&pack, 10 * GiB, false, 0, false);
-        const min_tenths = switch (tiny) {
-            .too_small => |ts| ts.min_tenths,
-            .fits => return error.TestExpectedTooSmall,
-        };
-        try testing.expect(min_tenths > 100 and min_tenths < bills_refusal.memory_budget_max_tenths);
-        if (min_tenths > 1) {
-            const just_below = try streaming_budget_mod.solveMemoryBudgetForPack(&pack, streaming_budget_mod.memoryBudgetTenthsToBytes(min_tenths - 1), false, 0, false);
-            try testing.expect(just_below == .too_small);
-        }
-        const at_min = try streaming_budget_mod.solveMemoryBudgetForPack(&pack, streaming_budget_mod.memoryBudgetTenthsToBytes(min_tenths), false, 0, false);
-        try testing.expect(at_min == .fits);
-
-        const Ctx = struct {
-            pack: *const @TypeOf(pack),
-            tenths: u32,
-            at_min: @TypeOf(at_min),
-            at_min_tenths: u32,
-            on_cooler: bool,
-            solved_ev: ?@TypeOf(at_min.fits) = null,
-            err: ?anyerror = null,
-        };
-        var ctxs: [5]Ctx = undefined;
-        var threads: [4]std.Thread = undefined;
-        var spawned: usize = 0;
-        const tenths_list = [_]u32{ min_tenths, min_tenths + 25, min_tenths + 100, min_tenths + 300, 1200 };
-        for (tenths_list, 0..) |tenths, i| {
-            ctxs[i] = .{ .pack = &pack, .tenths = tenths, .at_min = at_min, .at_min_tenths = min_tenths, .on_cooler = on_cooler };
-        }
-        const runTenthsCheck = struct {
-            fn run(ctx: *Ctx) void {
-                const B = streaming_budget_mod.memoryBudgetTenthsToBytes(ctx.tenths);
-                const solved = if (ctx.tenths == ctx.at_min_tenths) ctx.at_min else streaming_budget_mod.solveMemoryBudgetForPack(ctx.pack, B, false, 0, false) catch |e| {
-                    ctx.err = e;
-                    return;
-                };
-                const ev = switch (solved) {
-                    .fits => |e| e,
-                    .too_small => {
-                        ctx.err = error.TestExpectedFits;
-                        return;
-                    },
-                };
-                ctx.solved_ev = ev;
-                testing.expect(ev.breakdown.total_need_bytes <= B) catch |e| {
-                    ctx.err = e;
-                    return;
-                };
-                const dearest = @max(ev.breakdown.budget_need_bytes, @max(ev.breakdown.fit_need_bytes, ev.breakdown.preflight_need_bytes));
-                const off_ledger_delta: u64 = if (!ctx.on_cooler and ev.config.expert_streaming and ev.breakdown.reserved_chunk > 0) blk: {
-                    var bbuf: [256]u8 = undefined;
-                    const billed_base: u32 = switch (bills_ledger.prefillChunkBounds(&bbuf, &ev.config)) {
-                        .bounds => |b| bills_ledger.perRequestFloorWidth(&ev.config) orelse (if (b.max_given) b.max else b.min),
-                        .refused => bills_policy.PREFILL_CHUNK_LADDER[bills_policy.PREFILL_CHUNK_LADDER.len - 1],
-                    };
-                    if (ev.breakdown.reserved_chunk <= billed_base) break :blk 0;
-                    const kv = bills_policy.defaultKvBits(&ev.config);
-                    break :blk bills_policy.warmChunkPeakBytes(&ev.config, kv, ev.breakdown.reserved_chunk) -| bills_policy.warmChunkPeakBytes(&ev.config, kv, billed_base);
-                } else 0;
-                testing.expectEqual(dearest +| ev.breakdown.cooler_bytes +| off_ledger_delta, ev.breakdown.total_need_bytes) catch |e| {
-                    ctx.err = e;
-                    return;
-                };
-                if (ctx.on_cooler) {
-                    testing.expect(ev.breakdown.cooler_bytes >= bills_machine.billMarginBytes()) catch |e| {
-                        ctx.err = e;
-                        return;
-                    };
-                } else {
-                    testing.expectEqual(@as(u64, 0), ev.breakdown.cooler_bytes) catch |e| {
-                        ctx.err = e;
-                        return;
-                    };
-                }
-                testing.expect(ev.breakdown.budget_need_bytes <= B) catch |e| {
-                    ctx.err = e;
-                    return;
-                };
-                testing.expect(ev.breakdown.fit_need_bytes <= B) catch |e| {
-                    ctx.err = e;
-                    return;
-                };
-                testing.expect(ev.breakdown.preflight_need_bytes <= B) catch |e| {
-                    ctx.err = e;
-                    return;
-                };
-
-                const readings: bills_machine.FitReadings = .{
-                    .ceiling = .{ .working_set = B, .total_ram = 256 * GiB },
-                    .free = B,
-                    .active = 0,
-                    .cache = 0,
-                };
-                testing.expect(streaming_budget_mod.expertCacheRefusal(&ev.config, ev.resident, readings) == null) catch |e| {
-                    ctx.err = e;
-                    return;
-                };
-                const req = bills_ledger.loadRequirementBytes(&ev.config, ev.resident, false, 0);
-                testing.expect(!bills_machine.memInsufficientForLoad(ev.resident, B, req)) catch |e| {
-                    ctx.err = e;
-                    return;
-                };
-
-                if (!ev.breakdown.resident) {
-                    const per_slot = @as(u64, @intCast(ctx.pack.streamed.expertLayerCount())) * ctx.pack.per_expert;
-                    if (streaming_budget_mod.evaluateWeightsBudget(ctx.pack, ev.breakdown.weights_budget_bytes + per_slot, false, 0, false)) |next_ev| {
-                        testing.expect(next_ev.breakdown.total_need_bytes > B) catch |e| {
-                            ctx.err = e;
-                            return;
-                        };
-                    }
-                }
-            }
-        }.run;
-        for (0..4) |i| {
-            threads[spawned] = std.Thread.spawn(.{}, runTenthsCheck, .{&ctxs[i]}) catch {
-                runTenthsCheck(&ctxs[i]);
-                continue;
-            };
-            spawned += 1;
-        }
-        runTenthsCheck(&ctxs[4]);
-        for (threads[0..spawned]) |t| t.join();
-        for (ctxs) |ctx| {
-            if (ctx.err) |e| return e;
-        }
-
-        const huge = try streaming_budget_mod.solveMemoryBudgetForPack(&pack, 120 * GiB, false, 0, false);
-        const res_ev = switch (huge) {
-            .fits => |e| e,
-            .too_small => return error.TestExpectedFits,
-        };
-        try testing.expect(res_ev.breakdown.resident);
-        try testing.expectEqual(@as(u64, 0), res_ev.plan.resolved.ledger.?.workspace_bytes);
-        try testing.expectEqual(@as(u64, 0), res_ev.plan.resolved.ledger.?.bounce_bytes);
-        try testing.expect(res_ev.breakdown.weights_budget_bytes < 120 * GiB);
-
-        const B_mid = streaming_budget_mod.memoryBudgetTenthsToBytes(min_tenths + 100);
-        const auto_ev = ctxs[2].solved_ev orelse return error.TestExpectedFits;
-        var ctx_pack = pack;
-        ctx_pack.streamed.overrides.ctx = 262_144;
-        const ctx_ev = (try streaming_budget_mod.solveMemoryBudgetForPack(&ctx_pack, B_mid, false, 0, false)).fits;
-        try testing.expect(ctx_ev.breakdown.serving_bytes > auto_ev.breakdown.serving_bytes);
-        try testing.expect(ctx_ev.breakdown.slots_per_layer < auto_ev.breakdown.slots_per_layer);
-        try testing.expect(ctx_ev.breakdown.total_need_bytes <= B_mid);
-        const readings_mid: bills_machine.FitReadings = .{
-            .ceiling = .{ .working_set = B_mid, .total_ram = 256 * GiB },
-            .free = B_mid,
-        };
-        try testing.expect(streaming_budget_mod.expertCacheRefusal(&ctx_ev.config, ctx_ev.resident, readings_mid) == null);
-        try testing.expect(!bills_machine.memInsufficientForLoad(ctx_ev.resident, B_mid, bills_ledger.loadRequirementBytes(&ctx_ev.config, ctx_ev.resident, false, 0)));
-
-        const at_text_min = streaming_budget_mod.memoryBudgetTenthsToBytes(min_tenths);
-        const with_vis = try streaming_budget_mod.solveMemoryBudgetForPack(&pack, at_text_min, true, 0, false);
-        switch (with_vis) {
-            .too_small => |ts| try testing.expect(ts.below_vision),
-            .fits => return error.TestExpectedTooSmall,
-        }
-
-        const tight_tenths = min_tenths + 30;
-        const tight_B = streaming_budget_mod.memoryBudgetTenthsToBytes(tight_tenths);
-        const tight_readings: bills_machine.FitReadings = .{
-            .ceiling = .{ .working_set = tight_B, .total_ram = 256 * GiB },
-            .free = tight_B,
-        };
-        const fits_t = streaming_budget_mod.memoryBudgetThatFits(tight_tenths + 50, &pack, false, 0, false, tight_readings);
-        // Discrete expert-slot quantization can make `tight_tenths + 1` solve to the exact same slot
-        // count whose `total_need_bytes <= tight_B`; verify `fits_t >= tight_tenths` and strict maximality.
-        try testing.expect(fits_t >= tight_tenths);
-        const fits_ev = (try streaming_budget_mod.solveMemoryBudgetForPack(&pack, streaming_budget_mod.memoryBudgetTenthsToBytes(fits_t), false, 0, false)).fits;
-        try testing.expect(fits_ev.breakdown.total_need_bytes <= tight_B);
-        try testing.expect(streaming_budget_mod.expertCacheRefusal(&fits_ev.config, fits_ev.resident, tight_readings) == null);
-        try testing.expect(!bills_machine.memInsufficientForLoad(fits_ev.resident, tight_B, bills_ledger.loadRequirementBytes(&fits_ev.config, fits_ev.resident, false, 0)));
-        if (streaming_budget_mod.solveMemoryBudgetForPack(&pack, streaming_budget_mod.memoryBudgetTenthsToBytes(fits_t + 1), false, 0, false) catch null) |next_solved| {
-            if (next_solved == .fits) {
-                const ne = next_solved.fits;
-                const next_ok = ne.breakdown.total_need_bytes <= tight_B and
-                    streaming_budget_mod.expertCacheRefusal(&ne.config, ne.resident, tight_readings) == null and
-                    !bills_machine.memInsufficientForLoad(ne.resident, tight_B, bills_ledger.loadRequirementBytes(&ne.config, ne.resident, false, 0));
-                try testing.expect(!next_ok);
-            }
-        }
-
-        var line_buf: [512]u8 = undefined;
-        const line = streaming_budget_mod.memoryBudgetBreakdownLine(&line_buf, min_tenths + 100, auto_ev.plan, auto_ev.breakdown);
-        try testing.expect(std.mem.indexOf(u8, line, "[expert-stream] memory budget") != null);
-        try testing.expect(std.mem.indexOf(u8, line, "serving/KV/arena") != null);
-        try testing.expect(std.mem.indexOf(u8, line, "slots/layer") != null);
+    const tiny = try streaming_budget_mod.solveMemoryBudgetForPack(&pack, 10 * GiB, false, 0, false);
+    const min_tenths = switch (tiny) {
+        .too_small => |ts| ts.min_tenths,
+        .fits => return error.TestExpectedTooSmall,
+    };
+    try testing.expect(min_tenths > 100 and min_tenths < bills_refusal.memory_budget_max_tenths);
+    if (min_tenths > 1) {
+        const just_below = try streaming_budget_mod.solveMemoryBudgetForPack(&pack, streaming_budget_mod.memoryBudgetTenthsToBytes(min_tenths - 1), false, 0, false);
+        try testing.expect(just_below == .too_small);
     }
+    const at_min = try streaming_budget_mod.solveMemoryBudgetForPack(&pack, streaming_budget_mod.memoryBudgetTenthsToBytes(min_tenths), false, 0, false);
+    try testing.expect(at_min == .fits);
+
+    const Ctx = struct {
+        pack: *const @TypeOf(pack),
+        tenths: u32,
+        at_min: @TypeOf(at_min),
+        at_min_tenths: u32,
+        solved_ev: ?@TypeOf(at_min.fits) = null,
+        err: ?anyerror = null,
+    };
+    var ctxs: [5]Ctx = undefined;
+    var threads: [4]std.Thread = undefined;
+    var spawned: usize = 0;
+    const tenths_list = [_]u32{ min_tenths, min_tenths + 25, min_tenths + 100, min_tenths + 300, 1200 };
+    for (tenths_list, 0..) |tenths, i| {
+        ctxs[i] = .{ .pack = &pack, .tenths = tenths, .at_min = at_min, .at_min_tenths = min_tenths };
+    }
+    const runTenthsCheck = struct {
+        fn run(ctx: *Ctx) void {
+            const B = streaming_budget_mod.memoryBudgetTenthsToBytes(ctx.tenths);
+            const solved = if (ctx.tenths == ctx.at_min_tenths) ctx.at_min else streaming_budget_mod.solveMemoryBudgetForPack(ctx.pack, B, false, 0, false) catch |e| {
+                ctx.err = e;
+                return;
+            };
+            const ev = switch (solved) {
+                .fits => |e| e,
+                .too_small => {
+                    ctx.err = error.TestExpectedFits;
+                    return;
+                },
+            };
+            ctx.solved_ev = ev;
+            testing.expect(ev.breakdown.total_need_bytes <= B) catch |e| {
+                ctx.err = e;
+                return;
+            };
+            const dearest = @max(ev.breakdown.budget_need_bytes, @max(ev.breakdown.fit_need_bytes, ev.breakdown.preflight_need_bytes));
+            testing.expectEqual(dearest +| ev.breakdown.cooler_bytes, ev.breakdown.total_need_bytes) catch |e| {
+                ctx.err = e;
+                return;
+            };
+            testing.expect(ev.breakdown.cooler_bytes >= bills_machine.billMarginBytes()) catch |e| {
+                ctx.err = e;
+                return;
+            };
+            testing.expect(ev.breakdown.budget_need_bytes <= B) catch |e| {
+                ctx.err = e;
+                return;
+            };
+            testing.expect(ev.breakdown.fit_need_bytes <= B) catch |e| {
+                ctx.err = e;
+                return;
+            };
+            testing.expect(ev.breakdown.preflight_need_bytes <= B) catch |e| {
+                ctx.err = e;
+                return;
+            };
+
+            const readings: bills_machine.FitReadings = .{
+                .ceiling = .{ .working_set = B, .total_ram = 256 * GiB },
+                .free = B,
+                .active = 0,
+                .cache = 0,
+            };
+            testing.expect(streaming_budget_mod.expertCacheRefusal(&ev.config, ev.resident, readings) == null) catch |e| {
+                ctx.err = e;
+                return;
+            };
+            const req = bills_ledger.loadRequirementBytes(&ev.config, ev.resident, false, 0);
+            testing.expect(!bills_machine.memInsufficientForLoad(ev.resident, B, req)) catch |e| {
+                ctx.err = e;
+                return;
+            };
+
+            if (!ev.breakdown.resident) {
+                const per_slot = @as(u64, @intCast(ctx.pack.streamed.expertLayerCount())) * ctx.pack.per_expert;
+                if (streaming_budget_mod.evaluateWeightsBudget(ctx.pack, ev.breakdown.weights_budget_bytes + per_slot, false, 0, false)) |next_ev| {
+                    testing.expect(next_ev.breakdown.total_need_bytes > B) catch |e| {
+                        ctx.err = e;
+                        return;
+                    };
+                }
+            }
+        }
+    }.run;
+    for (0..4) |i| {
+        threads[spawned] = std.Thread.spawn(.{}, runTenthsCheck, .{&ctxs[i]}) catch {
+            runTenthsCheck(&ctxs[i]);
+            continue;
+        };
+        spawned += 1;
+    }
+    runTenthsCheck(&ctxs[4]);
+    for (threads[0..spawned]) |t| t.join();
+    for (ctxs) |ctx| {
+        if (ctx.err) |e| return e;
+    }
+
+    const huge = try streaming_budget_mod.solveMemoryBudgetForPack(&pack, 120 * GiB, false, 0, false);
+    const res_ev = switch (huge) {
+        .fits => |e| e,
+        .too_small => return error.TestExpectedFits,
+    };
+    try testing.expect(res_ev.breakdown.resident);
+    try testing.expectEqual(@as(u64, 0), res_ev.plan.resolved.ledger.?.workspace_bytes);
+    try testing.expectEqual(@as(u64, 0), res_ev.plan.resolved.ledger.?.bounce_bytes);
+    try testing.expect(res_ev.breakdown.weights_budget_bytes < 120 * GiB);
+
+    const B_mid = streaming_budget_mod.memoryBudgetTenthsToBytes(min_tenths + 100);
+    const auto_ev = ctxs[2].solved_ev orelse return error.TestExpectedFits;
+    var ctx_pack = pack;
+    ctx_pack.streamed.overrides.ctx = 262_144;
+    const ctx_ev = (try streaming_budget_mod.solveMemoryBudgetForPack(&ctx_pack, B_mid, false, 0, false)).fits;
+    try testing.expect(ctx_ev.breakdown.serving_bytes > auto_ev.breakdown.serving_bytes);
+    try testing.expect(ctx_ev.breakdown.slots_per_layer < auto_ev.breakdown.slots_per_layer);
+    try testing.expect(ctx_ev.breakdown.total_need_bytes <= B_mid);
+    const readings_mid: bills_machine.FitReadings = .{
+        .ceiling = .{ .working_set = B_mid, .total_ram = 256 * GiB },
+        .free = B_mid,
+    };
+    try testing.expect(streaming_budget_mod.expertCacheRefusal(&ctx_ev.config, ctx_ev.resident, readings_mid) == null);
+    try testing.expect(!bills_machine.memInsufficientForLoad(ctx_ev.resident, B_mid, bills_ledger.loadRequirementBytes(&ctx_ev.config, ctx_ev.resident, false, 0)));
+
+    const at_text_min = streaming_budget_mod.memoryBudgetTenthsToBytes(min_tenths);
+    const with_vis = try streaming_budget_mod.solveMemoryBudgetForPack(&pack, at_text_min, true, 0, false);
+    switch (with_vis) {
+        .too_small => |ts| try testing.expect(ts.below_vision),
+        .fits => return error.TestExpectedTooSmall,
+    }
+
+    const tight_tenths = min_tenths + 30;
+    const tight_B = streaming_budget_mod.memoryBudgetTenthsToBytes(tight_tenths);
+    const tight_readings: bills_machine.FitReadings = .{
+        .ceiling = .{ .working_set = tight_B, .total_ram = 256 * GiB },
+        .free = tight_B,
+    };
+    const fits_t = streaming_budget_mod.memoryBudgetThatFits(tight_tenths + 50, &pack, false, 0, false, tight_readings);
+    // Discrete expert-slot quantization can make `tight_tenths + 1` solve to the exact same slot
+    // count whose `total_need_bytes <= tight_B`; verify `fits_t >= tight_tenths` and strict maximality.
+    try testing.expect(fits_t >= tight_tenths);
+    const fits_ev = (try streaming_budget_mod.solveMemoryBudgetForPack(&pack, streaming_budget_mod.memoryBudgetTenthsToBytes(fits_t), false, 0, false)).fits;
+    try testing.expect(fits_ev.breakdown.total_need_bytes <= tight_B);
+    try testing.expect(streaming_budget_mod.expertCacheRefusal(&fits_ev.config, fits_ev.resident, tight_readings) == null);
+    try testing.expect(!bills_machine.memInsufficientForLoad(fits_ev.resident, tight_B, bills_ledger.loadRequirementBytes(&fits_ev.config, fits_ev.resident, false, 0)));
+    if (streaming_budget_mod.solveMemoryBudgetForPack(&pack, streaming_budget_mod.memoryBudgetTenthsToBytes(fits_t + 1), false, 0, false) catch null) |next_solved| {
+        if (next_solved == .fits) {
+            const ne = next_solved.fits;
+            const next_ok = ne.breakdown.total_need_bytes <= tight_B and
+                streaming_budget_mod.expertCacheRefusal(&ne.config, ne.resident, tight_readings) == null and
+                !bills_machine.memInsufficientForLoad(ne.resident, tight_B, bills_ledger.loadRequirementBytes(&ne.config, ne.resident, false, 0));
+            try testing.expect(!next_ok);
+        }
+    }
+
+    var line_buf: [512]u8 = undefined;
+    const line = streaming_budget_mod.memoryBudgetBreakdownLine(&line_buf, min_tenths + 100, auto_ev.plan, auto_ev.breakdown);
+    try testing.expect(std.mem.indexOf(u8, line, "[expert-stream] memory budget") != null);
+    try testing.expect(std.mem.indexOf(u8, line, "serving/KV/arena") != null);
+    try testing.expect(std.mem.indexOf(u8, line, "slots/layer") != null);
 }
 
 test "solveMemoryBudgetForPack: unpinned resident pack stays resident inside tight total budget while pinned ctx_size keeps full-context pricing" {
@@ -1278,65 +1256,61 @@ test "solveMemoryBudgetForPack: unpinned resident pack stays resident inside tig
     const io = std.Io.Threaded.global_single_threaded.io();
     const a = testing.allocator;
 
-    for ([_]bool{ true, false }) |on_cooler| {
-        var pack = try syntheticQwenPackForSolverTest(io, a, on_cooler, true, 0);
-        defer pack.streamed.deinit(a);
-        const layers: u64 = pack.streamed.expertLayerCount();
-        const experts: u64 = pack.streamed.keptExperts();
-        pack.per_expert = 1_450_000;
-        pack.streamed.expert_shape.all_bytes = layers * experts * pack.per_expert;
+    var pack = try syntheticQwenPackForSolverTest(io, a, true, 0);
+    defer pack.streamed.deinit(a);
+    const layers: u64 = pack.streamed.expertLayerCount();
+    const experts: u64 = pack.streamed.keptExperts();
+    pack.per_expert = 1_450_000;
+    pack.streamed.expert_shape.all_bytes = layers * experts * pack.per_expert;
 
-        const unpinned_roomy = (try streaming_budget_mod.solveMemoryBudgetForPack(&pack, 120 * GiB, false, 0, false)).fits;
-        try testing.expect(unpinned_roomy.breakdown.resident);
+    const unpinned_roomy = (try streaming_budget_mod.solveMemoryBudgetForPack(&pack, 120 * GiB, false, 0, false)).fits;
+    try testing.expect(unpinned_roomy.breakdown.resident);
 
-        var setting_pack = pack;
-        setting_pack.streamed.overrides.ctx = 262_144;
-        const setting_res = (try streaming_budget_mod.solveMemoryBudgetForPack(&setting_pack, 120 * GiB, false, 0, false)).fits;
-        try testing.expect(setting_res.breakdown.resident);
-        try testing.expect(setting_res.breakdown.serving_bytes > unpinned_roomy.breakdown.serving_bytes);
-        try testing.expect(setting_res.breakdown.total_need_bytes > unpinned_roomy.breakdown.total_need_bytes + 512 * MiB);
+    var setting_pack = pack;
+    setting_pack.streamed.overrides.ctx = 262_144;
+    const setting_res = (try streaming_budget_mod.solveMemoryBudgetForPack(&setting_pack, 120 * GiB, false, 0, false)).fits;
+    try testing.expect(setting_res.breakdown.resident);
+    try testing.expect(setting_res.breakdown.serving_bytes > unpinned_roomy.breakdown.serving_bytes);
+    try testing.expect(setting_res.breakdown.total_need_bytes > unpinned_roomy.breakdown.total_need_bytes + 512 * MiB);
 
-        const tight_B: u64 = unpinned_roomy.breakdown.total_need_bytes + 512 * MiB;
-        const tight_tenths = streaming_budget_mod.bytesToMemoryBudgetTenthsCeil(tight_B);
+    const tight_B: u64 = unpinned_roomy.breakdown.total_need_bytes + 512 * MiB;
+    const tight_tenths = streaming_budget_mod.bytesToMemoryBudgetTenthsCeil(tight_B);
 
-        const unpinned = (try streaming_budget_mod.solveMemoryBudgetForPack(&pack, tight_B, false, 0, false)).fits;
-        try testing.expect(unpinned.breakdown.resident);
-        try testing.expectEqual(@as(u64, 0), unpinned.plan.resolved.ledger.?.workspace_bytes);
-        try testing.expectEqual(@as(u64, 0), unpinned.plan.resolved.ledger.?.bounce_bytes);
-        try testing.expect(unpinned.breakdown.total_need_bytes <= tight_B);
+    const unpinned = (try streaming_budget_mod.solveMemoryBudgetForPack(&pack, tight_B, false, 0, false)).fits;
+    try testing.expect(unpinned.breakdown.resident);
+    try testing.expectEqual(@as(u64, 0), unpinned.plan.resolved.ledger.?.workspace_bytes);
+    try testing.expectEqual(@as(u64, 0), unpinned.plan.resolved.ledger.?.bounce_bytes);
+    try testing.expect(unpinned.breakdown.total_need_bytes <= tight_B);
 
-        const tight_readings: bills_machine.FitReadings = .{
-            .ceiling = .{ .working_set = tight_B, .total_ram = 256 * GiB },
-            .free = tight_B,
-        };
-        try testing.expect(streaming_budget_mod.expertCacheRefusal(&unpinned.config, unpinned.resident, tight_readings) == null);
-        try testing.expect(!bills_machine.memInsufficientForLoad(unpinned.resident, tight_B, bills_ledger.loadRequirementBytes(&unpinned.config, unpinned.resident, false, 0)));
-        var td_buf: [256]u8 = undefined;
-        if (on_cooler) {
-            const td = streaming_budget_mod.residentContextTradeDownLine(&td_buf, tight_tenths, tight_B, unpinned);
-            try testing.expect(td != null);
-            try testing.expect(std.mem.indexOf(u8, td.?, "trades down context") != null);
-        }
-        try testing.expect(streaming_budget_mod.residentContextTradeDownLine(&td_buf, 1200, 120 * GiB, unpinned_roomy) == null);
+    const tight_readings: bills_machine.FitReadings = .{
+        .ceiling = .{ .working_set = tight_B, .total_ram = 256 * GiB },
+        .free = tight_B,
+    };
+    try testing.expect(streaming_budget_mod.expertCacheRefusal(&unpinned.config, unpinned.resident, tight_readings) == null);
+    try testing.expect(!bills_machine.memInsufficientForLoad(unpinned.resident, tight_B, bills_ledger.loadRequirementBytes(&unpinned.config, unpinned.resident, false, 0)));
+    var td_buf: [256]u8 = undefined;
+    const td = streaming_budget_mod.residentContextTradeDownLine(&td_buf, tight_tenths, tight_B, unpinned);
+    try testing.expect(td != null);
+    try testing.expect(std.mem.indexOf(u8, td.?, "trades down context") != null);
+    try testing.expect(streaming_budget_mod.residentContextTradeDownLine(&td_buf, 1200, 120 * GiB, unpinned_roomy) == null);
 
-        const setting_tight = (try streaming_budget_mod.solveMemoryBudgetForPack(&setting_pack, tight_B, false, 0, false)).fits;
-        try testing.expect(!setting_tight.breakdown.resident);
+    const setting_tight = (try streaming_budget_mod.solveMemoryBudgetForPack(&setting_pack, tight_B, false, 0, false)).fits;
+    try testing.expect(!setting_tight.breakdown.resident);
 
-        var pinned_pack = pack;
-        pinned_pack.streamed.pinned_context = 262_144;
-        const pinned_res = (try streaming_budget_mod.solveMemoryBudgetForPack(&pinned_pack, 120 * GiB, false, 0, false)).fits;
-        try testing.expect(pinned_res.breakdown.resident);
-        try testing.expectEqual(setting_res.breakdown.serving_bytes, pinned_res.breakdown.serving_bytes);
-        const pinned_tight = (try streaming_budget_mod.solveMemoryBudgetForPack(&pinned_pack, tight_B, false, 0, false)).fits;
-        try testing.expect(!pinned_tight.breakdown.resident);
+    var pinned_pack = pack;
+    pinned_pack.streamed.pinned_context = 262_144;
+    const pinned_res = (try streaming_budget_mod.solveMemoryBudgetForPack(&pinned_pack, 120 * GiB, false, 0, false)).fits;
+    try testing.expect(pinned_res.breakdown.resident);
+    try testing.expectEqual(setting_res.breakdown.serving_bytes, pinned_res.breakdown.serving_bytes);
+    const pinned_tight = (try streaming_budget_mod.solveMemoryBudgetForPack(&pinned_pack, tight_B, false, 0, false)).fits;
+    try testing.expect(!pinned_tight.breakdown.resident);
 
-        const saved_ctx = server_state.shared().server_config.max_context_size;
-        server_state.shared().server_config.max_context_size = 262_144;
-        defer server_state.shared().server_config.max_context_size = saved_ctx;
-        const flag_res = (try streaming_budget_mod.solveMemoryBudgetForPack(&pack, 120 * GiB, false, 0, false)).fits;
-        try testing.expect(flag_res.breakdown.resident);
-        try testing.expectEqual(setting_res.breakdown.serving_bytes, flag_res.breakdown.serving_bytes);
-        const flag_tight = (try streaming_budget_mod.solveMemoryBudgetForPack(&pack, tight_B, false, 0, false)).fits;
-        try testing.expect(!flag_tight.breakdown.resident);
-    }
+    const saved_ctx = server_state.shared().server_config.max_context_size;
+    server_state.shared().server_config.max_context_size = 262_144;
+    defer server_state.shared().server_config.max_context_size = saved_ctx;
+    const flag_res = (try streaming_budget_mod.solveMemoryBudgetForPack(&pack, 120 * GiB, false, 0, false)).fits;
+    try testing.expect(flag_res.breakdown.resident);
+    try testing.expectEqual(setting_res.breakdown.serving_bytes, flag_res.breakdown.serving_bytes);
+    const flag_tight = (try streaming_budget_mod.solveMemoryBudgetForPack(&pack, tight_B, false, 0, false)).fits;
+    try testing.expect(!flag_tight.breakdown.resident);
 }

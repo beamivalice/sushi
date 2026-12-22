@@ -10,7 +10,7 @@ on:
         type: boolean
         default: false
       pre_release:
-        description: "Cut this as a pre-release: tag v<MAJOR.MINOR.PATCH>-dev[N] when build.zig.zon names one, else v<MAJOR.MINOR.PATCH>-pre-release.<n>"
+        description: "Cut this as a pre-release: tag v<MAJOR.MINOR.PATCH>-(dev|preview)[N] when build.zig.zon names one, else v<MAJOR.MINOR.PATCH>-pre-release.<n>"
         type: boolean
         default: false
       gate_sha:
@@ -83,7 +83,7 @@ jobs:
 
       - name: Extract version
         id: version
-        # SemVer MAJOR.MINOR.PATCH (or MAJOR.MINOR.PATCH-dev[N] for a pre-release) from build.zig.zon,
+        # SemVer MAJOR.MINOR.PATCH (or MAJOR.MINOR.PATCH-(dev|preview)[N] for a pre-release) from build.zig.zon,
         # checked by the same release.sh functions a local dispatch runs.
         run: |
           source ./release.sh
@@ -92,7 +92,7 @@ jobs:
             if is_dev_semver "$BASE"; then
               VERSION="$BASE"
             else
-              is_semver "$BASE" || { echo "::error::build.zig.zon version '$BASE' is not MAJOR.MINOR.PATCH or MAJOR.MINOR.PATCH-dev[N]"; exit 1; }
+              is_semver "$BASE" || { echo "::error::build.zig.zon version '$BASE' is not MAJOR.MINOR.PATCH or MAJOR.MINOR.PATCH-(dev|preview)[N]"; exit 1; }
               # A pre-release does NOT consume the version: it tags
               # v<BASE>-pre-release.<P>, P counting this version's pre-releases
               # from 1 off the existing tags, so a sequence reads

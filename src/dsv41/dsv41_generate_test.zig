@@ -6368,6 +6368,7 @@ test "dsv41 engine: a slot's first forward whose pipeline wait fails, or whose r
     dsv41_state.ctxOf(&ctx).request = &r;
     ctx.cache.step = 12;
     m.drain_fault = error.Dsv41TestDrainFault;
+    defer m.drain_fault = null;
     try expectError(error.Dsv41TestDrainFault, forwardIds(&fx.xfm, &ctx, turns[12..13]));
     m.drain_fault = null;
     try testing.expect(m.bound == null and r.state == null);
@@ -6924,6 +6925,7 @@ test "adaptive real plan probes and full-width ablated TP2 draft (DSV41_STQ_TINY
     try mlx.requireGpu();
     if (!@import("sushi_exl3").kernels.gemmNaxOn()) return error.SkipZigTest;
     const dir = std.mem.span(std.c.getenv("DSV41_STQ_TINY_ADAPTIVE") orelse return error.SkipZigTest);
+    std.Io.Dir.cwd().access(std.Io.Threaded.global_single_threaded.io(), dir, .{}) catch return error.SkipZigTest;
     try checkPlannedAblation(dir, true);
 }
 

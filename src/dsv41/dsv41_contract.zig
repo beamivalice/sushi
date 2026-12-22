@@ -279,12 +279,12 @@ pub fn serverDir(dir: std.Io.Dir) !void {
 
 /// Grouped DSpark ticks a planned load ran in the wide region, off its narrow plans (`dsv41_sched.groupForward`).
 pub fn groupWideTicks() usize {
-    return @import("dsv41_plan.zig").group_wide_ticks_for_test;
+    return @import("dsv41_plan.zig").shared().group_wide_ticks_for_test;
 }
 
 /// Grouped DSpark ticks a planned load ran on its narrow plans to the finish of their verify blocks.
 pub fn groupPlanTicks() usize {
-    return @import("dsv41_plan.zig").group_plan_ticks_for_test;
+    return @import("dsv41_plan.zig").shared().group_plan_ticks_for_test;
 }
 
 /// The fixture's prompt ids (allocated with `a`), read before any load.

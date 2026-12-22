@@ -20,6 +20,7 @@ const dsv41_cells = .{
     @import("dsv41_moe.zig").state_cell,
     @import("dsv41_weights.zig").state_cell,
     @import("dsv41_kernels.zig").state_cell,
+    @import("dsv41_plan.zig").state_cell,
 };
 
 const arch_vtable: vtable.ArchVTable = vtable_builder.build(.dsv41, arch_mod, chat_mod, loop_catalog);

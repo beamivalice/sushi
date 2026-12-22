@@ -18,11 +18,11 @@ Index: [AGENTS.md](../AGENTS.md#docs-index). Related: [dsv41-arch](dsv41-arch.md
 
 - **Hardware:** Apple Silicon Mac with 64 GB+ unified memory (48 GB stretch below) and **>= 420 GB free on the internal NVMe SSD** (streaming is read-only, but external USB drives bottleneck decode misses).
 - **OS & SDK:** macOS 26.2+, Xcode 26 (macOS SDK >= 26.2) with the Metal Toolchain component.
-- **Build tools:** `cmake` and Zig `0.17.1`+ (pinned in `build.zig.zon`).
+- **Build tools:** Zig `0.17.1`+ (pinned in `build.zig.zon`, or `./scripts/fetch-zig.sh`).
 
 ```bash
 xcodebuild -downloadComponent MetalToolchain
-brew install cmake zig
+brew install zig
 zig version   # 0.17.1 or newer
 ```
 
@@ -31,12 +31,10 @@ zig version   # 0.17.1 or newer
 ```bash
 git clone https://github.com/beamivalice/sushi.git
 cd sushi
-git submodule update --init lib/mlx-src lib/mlxc-src
-./scripts/build-mlx.sh
 zig build -Doptimize=ReleaseFast
 ```
 
-Use `./scripts/build-mlx.sh` instead of Homebrew's `mlx` bottle: Homebrew builds with `MACOSX_DEPLOYMENT_TARGET=26.0`, which disables M5 NAX (`*_nax`) kernels and omits Sushi's MLX patches. `build-mlx.sh` targets `26.2` and fails loudly if NAX symbols are missing.
+Sushi compiles its own zero-MLX Metal library (`zig-out/lib/sushi.metallib`) targeting macOS 26.2+ with M5 NAX kernels included.
 
 Verify the build:
 
@@ -217,7 +215,7 @@ DFly2 runs 3 MoE/MLA/mHC layers plus 5 sequential hidden-correction MLPs, 5 sequ
 
 ## Troubleshooting
 
-- **`build-mlx.sh` fails on Metal compiler or SDK < 26.2:** run `xcodebuild -downloadComponent MetalToolchain` and verify `xcrun --sdk macosx --show-sdk-version` >= `26.2`.
+- **Metal compiler or SDK < 26.2:** run `xcodebuild -downloadComponent MetalToolchain` and verify `xcrun --sdk macosx --show-sdk-version` >= `26.2`.
 - **Refused load with `sudo sysctl` message:** run the exact three-sysctl command printed (including both `vm.*_user_wire_limit` keys), or lower `--memory-budget-gb` / `--weight-budget-gb` / `--prefix-cache-mem` / `--ctx-size`.
 - **Unknown flag `--prefill-chunk`:** replaced by `--prefill-chunk-max` and `--prefill-chunk-min` (`--prefix-cache-entries` was also removed).
 - **Low `probeReadRate` (`< 3 GB/s`):** confirm the pack lives on the internal NVMe SSD, not an external drive or network share.

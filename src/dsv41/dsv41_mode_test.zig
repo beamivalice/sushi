@@ -701,7 +701,7 @@ test "mixed joined ablation projects only the selected row and preserves comb tr
     for (want_e0, got_e0) |wv, gv| try std.testing.expectApproxEqAbs(wv, gv, 1e-4);
 }
 
-test "ablation projection kernel covers cached tail, uncached/non-vec4, 3D, 0-row, and legacy MLX GPU stream" {
+test "ablation projection kernel covers cached tail, uncached/non-vec4, 3D, and 0-row shapes on Cooler" {
     const mlx = @import("../mlx.zig");
     const proj = @import("dsv41_projection.zig");
     const abl = @import("../ablation.zig");
@@ -799,37 +799,9 @@ test "ablation projection kernel covers cached tail, uncached/non-vec4, 3D, 0-ro
             try t.expectEqual(@as(usize, 0), mlx.mlx_array_size(out0));
         }
     }
-
-    // (d) Legacy MLX GPU stream at D = 4, rows = 1 (exercises VEC_LOAD_HEADER / constant address space).
-    {
-        const was = mlx.engine.enabled;
-        mlx.engine.enabled = false;
-        defer @import("../test_support.zig").restoreEngine(was);
-        defer proj.clearDirCache();
-        const s_mlx = mlx.gpuStream();
-        try t.expect(!mlx.engine.isStream(s_mlx));
-        try t.expect(mlx.streamIsGpu(s_mlx));
-        var sc_mlx = scopes.Scope.plain(alloc, s_mlx);
-        defer sc_mlx.deinit();
-
-        const dir4 = [_]f32{ 0.5, -0.5, 0.5, -0.5 };
-        const x4 = [_]f32{ 3.0, -1.0, 2.0, -4.0 };
-        var want4 = x4;
-        const act4: abl.Active = .{ .direction = &dir4, .strength = 0.75, .hash = 0x3300, .profile_idx = 0 };
-        abl.projectRows(&want4, 4, &dir4, act4.strength);
-
-        for ([_]mlx.mlx_dtype{ .float32, .bfloat16, .float16 }) |dt| {
-            const x_dt = try sc_mlx.astype(try sc_mlx.floats(&x4, &.{ 1, 4 }), dt);
-            const out = try proj.project(&sc_mlx, x_dt, act4);
-            try t.expectEqualSlices(c_int, &.{ 1, 4 }, mlx.getShape(out));
-            const got = try scopes.hostF32(try sc_mlx.astype(out, .float32));
-            const tol: f32 = if (dt == .float32) 1e-4 else 5e-2;
-            for (want4, got) |wv, gv| try t.expectApproxEqAbs(wv, gv, tol);
-        }
-    }
 }
 
-test "ablation dir_cache isolates MLX vs Cooler sides and hits read-only under narrow/wide arenas" {
+test "ablation dir_cache warms, drops, and hits read-only under narrow/wide/dry Cooler arenas" {
     const mlx = @import("../mlx.zig");
     const proj = @import("dsv41_projection.zig");
     const abl = @import("../ablation.zig");
@@ -854,25 +826,13 @@ test "ablation dir_cache isolates MLX vs Cooler sides and hits read-only under n
     const act_a: abl.Active = .{ .direction = &dir_a, .strength = 0.5, .hash = 0x4001, .profile_idx = 0 };
     const act_b: abl.Active = .{ .direction = &dir_b, .strength = 0.5, .hash = 0x4002, .profile_idx = 1 };
 
-    // Populate side 0 (MLX) while engine.active is false.
-    {
-        try t.expect(!mlx.engine.active);
-        const s_mlx = mlx.gpuStream();
-        var sc0 = scopes.Scope.plain(alloc, s_mlx);
-        defer sc0.deinit();
-        const d0 = try proj.directionArray(&sc0, act_a);
-        try t.expect(!mlx.engine.isOurs(d0));
-        try t.expectEqual(@as(usize, 1), proj.dirCacheCountForTest(0));
-        try t.expectEqual(@as(usize, 0), proj.dirCacheCountForTest(1));
-    }
-
-    // Populate side 1 (Cooler engine) and verify dropSide(1) never touches side 0 or triggers mlx.rest_breaks.
+    // Populate side 1 (Cooler engine) and verify dropSide(1) clears it cleanly without triggering mlx.rest_breaks.
     const s_eng = mlx.engine.stream();
     {
         const host = mlx.engine.enter(s_eng);
         defer host.end();
         try proj.warmDirection(s_eng, act_a);
-        try t.expectEqual(@as(usize, 1), proj.dirCacheCountForTest(0));
+        try t.expectEqual(@as(usize, 0), proj.dirCacheCountForTest(0));
         try t.expectEqual(@as(usize, 1), proj.dirCacheCountForTest(1));
 
         const was_rest = mlx.engine.mlx_at_rest.on.swap(true, .acq_rel);
@@ -880,21 +840,13 @@ test "ablation dir_cache isolates MLX vs Cooler sides and hits read-only under n
         const breaks0 = mlx.rest_breaks.load(.monotonic);
         proj.dropSide(1);
         try t.expectEqual(breaks0, mlx.rest_breaks.load(.monotonic));
-        try t.expectEqual(@as(usize, 1), proj.dirCacheCountForTest(0));
+        try t.expectEqual(@as(usize, 0), proj.dirCacheCountForTest(0));
         try t.expectEqual(@as(usize, 0), proj.dirCacheCountForTest(1));
-    }
 
-    // Re-populate side 1, then dropSide(0) and verify side 1 stays intact.
-    {
-        const host = mlx.engine.enter(s_eng);
-        defer host.end();
+        // Re-populate side 1 for arena hit/miss/dry tests below.
         try proj.warmDirection(s_eng, act_a);
-        try t.expectEqual(@as(usize, 1), proj.dirCacheCountForTest(0));
         try t.expectEqual(@as(usize, 1), proj.dirCacheCountForTest(1));
     }
-    proj.dropSide(0);
-    try t.expectEqual(@as(usize, 0), proj.dirCacheCountForTest(0));
-    try t.expectEqual(@as(usize, 1), proj.dirCacheCountForTest(1));
 
     // Under live .narrow and .wide arenas: pre-warmed act_a hits read-only (zero arena stores),
     // uncached act_b falls back to arena allocation without inserting into dir_cache (zero PlanEscape).

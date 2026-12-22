@@ -1345,20 +1345,29 @@ test "linear: affinePrefillInfo classifies {4,5,6,8}-bit gs={64,128}, narrow/unc
     try testing.expectEqual(Linear.AffinePrefillKind.none, null_bias_lin.affinePrefillInfo(&config, 256).kind);
 
     const mxfp_cfg = ModelConfig{ .quant_bits = 8, .quant_group_size = 32, .quant_mode = .mxfp8 };
-    const mx_dense = try randBf16(rnd, &.{ 128, 128 }, 1.0, s);
-    defer _ = mlx.mlx_array_free(mx_dense);
-    var mx_vec = mlx.mlx_vector_array_new();
-    defer _ = mlx.mlx_vector_array_free(mx_vec);
-    try mlx.check(mlx.mlx_quantize(&mx_vec, mx_dense, .{ .value = 32, .has_value = true }, .{ .value = 8, .has_value = true }, "mxfp8", .{ .ctx = null }, s));
-    var mx_w = mlx.mlx_array_new();
-    defer _ = mlx.mlx_array_free(mx_w);
-    var mx_s = mlx.mlx_array_new();
-    defer _ = mlx.mlx_array_free(mx_s);
-    try mlx.check(mlx.mlx_vector_array_get(&mx_w, mx_vec, 0));
-    try mlx.check(mlx.mlx_vector_array_get(&mx_s, mx_vec, 1));
-    const mxfp_lin = try Linear.bind(&mxfp_cfg, mx_w, mx_s, none);
+    const mx_pair = try makeTestMxfp8(rnd, 128, 128);
+    defer _ = mlx.mlx_array_free(mx_pair.w);
+    defer _ = mlx.mlx_array_free(mx_pair.sc);
+    const mxfp_lin = try Linear.bind(&mxfp_cfg, mx_pair.w, mx_pair.sc, none);
     try testing.expectEqual(Linear.AffinePrefillKind.none, mxfp_lin.affinePrefillInfo(&mxfp_cfg, 128).kind);
     try testing.expectEqual(@as(u64, 0), mxfp_lin.scratchBytes(.{ .s = s, .config = &mxfp_cfg }, 2048, 128, 128));
+}
+
+fn makeTestMxfp8(rnd: std.Random, n: c_int, k: c_int) !struct { w: mlx.mlx_array, sc: mlx.mlx_array } {
+    const al = testing.allocator;
+    const words = try al.alloc(u32, @intCast(n * @divExact(k, 4)));
+    defer al.free(words);
+    for (std.mem.sliceAsBytes(words)) |*b| {
+        const v = rnd.int(u8);
+        b.* = if ((v & 0x7f) == 0x7f) (v ^ 1) else v;
+    }
+    const sc = try al.alloc(u8, @intCast(n * @divExact(k, 32)));
+    defer al.free(sc);
+    for (sc) |*v| v.* = 117 + rnd.uintLessThan(u8, 4);
+    const w_arr = try mlx.newData(words.ptr, &[_]c_int{ n, @divExact(k, 4) }, .uint32);
+    errdefer _ = mlx.mlx_array_free(w_arr);
+    const sc_arr = try mlx.newData(sc.ptr, &[_]c_int{ n, @divExact(k, 32) }, .uint8);
+    return .{ .w = w_arr, .sc = sc_arr };
 }
 
 test "linear: PreQuantPlan and applyPreQuant/applySharedPreQuant match apply across affine, fp8_block, and mxfp8" {
@@ -1542,15 +1551,9 @@ test "linear: applyShared shares one INT8 quant across 4-linear and mixed fp8_bl
         if (a.ctx != null) _ = mlx.mlx_array_free(a);
     };
     for (0..4) |i| {
-        const w_src = try randBf16(rnd, &.{ n, k }, 0.5, s);
-        defer _ = mlx.mlx_array_free(w_src);
-        var vec = mlx.mlx_vector_array_new();
-        defer _ = mlx.mlx_vector_array_free(vec);
-        try mlx.check(mlx.mlx_quantize(&vec, w_src, .{ .value = 32, .has_value = true }, .{ .value = 8, .has_value = true }, "mxfp8", .{ .ctx = null }, s));
-        mx_ws[i] = mlx.mlx_array_new();
-        mx_scs[i] = mlx.mlx_array_new();
-        try mlx.check(mlx.mlx_vector_array_get(&mx_ws[i], vec, 0));
-        try mlx.check(mlx.mlx_vector_array_get(&mx_scs[i], vec, 1));
+        const pair = try makeTestMxfp8(rnd, n, k);
+        mx_ws[i] = pair.w;
+        mx_scs[i] = pair.sc;
         mx_lins[i] = try Linear.bind(&cfg_mx, mx_ws[i], mx_scs[i], none);
         mx_refs[i] = try mx_lins[i].apply(ctx_mx, x);
     }

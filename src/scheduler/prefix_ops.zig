@@ -243,7 +243,7 @@ pub fn commitDeclinesPadOnly(n_gen: usize, all_pad: bool) bool {
 
 /// Whether the slot carries a loaded Cooler model, where a request reserved its last row.
 pub fn coolerSlot(slot: *const PrefixSlot) bool {
-    return slot.model.config != null;
+    return slot.model.handle != null and slot.model.config != null;
 }
 
 /// A Sushi Cooler request reserved its last row, and a hot-cache entry bills the capacity of its buffers: the cache is cut

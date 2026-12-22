@@ -414,7 +414,7 @@ test "sampleToken with temperature produces valid token" {
     const logits = mlx.mlx_array_new_data(&data, &logits_shape, 3, .float32);
     defer _ = mlx.mlx_array_free(logits);
 
-    const params = SamplingParams{ .temperature = 0.5 };
+    const params = SamplingParams{ .temperature = 0.5, .draw_root = 1 };
     const result = try sampleToken(logits, params, null, s);
     // Token should be in valid range
     try testing.expect(result.token_id < 3);
@@ -429,7 +429,7 @@ test "seeded lazy sampling replays the same draws and advances per draw" {
 
     var runs: [2][24]i32 = undefined;
     for (&runs) |*run| {
-        var params = SamplingParams{ .temperature = 1.0, .seed = 42 };
+        var params = SamplingParams{ .temperature = 1.0, .seed = 42, .draw_root = 42 };
         for (run) |*out| {
             const lazy = try sampleTokenLazy(logits, params, s);
             defer _ = mlx.mlx_array_free(lazy);
@@ -484,7 +484,7 @@ test "batched mixed greedy and sampled rows produce two ids" {
     defer _ = mlx.mlx_array_free(r1);
 
     const greedy = SamplingParams{ .temperature = 0.0 };
-    const sampled = SamplingParams{ .temperature = 0.7 };
+    const sampled = SamplingParams{ .temperature = 0.7, .draw_root = 1 };
     const solo_g = try evalLazyToken(try sampleTokenLazy(r0, greedy, s));
 
     sut.sample_rows_evals = 0;
@@ -509,7 +509,7 @@ test "batched stacked seedless top_k top_p rows equal solo draws" {
     const r1 = mlx.mlx_array_new_data(&data[4], &row_shape, 3, .float32);
     defer _ = mlx.mlx_array_free(r1);
 
-    const p = SamplingParams{ .temperature = 0.7, .top_k = 1, .top_p = 0.9 };
+    const p = SamplingParams{ .temperature = 0.7, .top_k = 1, .top_p = 0.9, .draw_root = 1 };
     const solo0 = try evalLazyToken(try sampleTokenLazy(r0, p, s));
     const solo1 = try evalLazyToken(try sampleTokenLazy(r1, p, s));
 
@@ -579,6 +579,7 @@ test "min_p: MLX's densities, the host sampler and the lazy sampler keep the rul
         for (p, kept) |v, k| try testing.expectEqual(k, v > 0);
         var params = base;
         params.seed = 9;
+        params.draw_root = 9;
         for (0..48) |_| {
             const sync = try sampleToken(logits, params, null, s);
             try testing.expect(kept[sync.token_id]);
@@ -602,7 +603,7 @@ test "batched stacked seedless rows honour a suppress mask" {
     const r1 = mlx.mlx_array_new_data(&data[4], &row_shape, 3, .float32);
     defer _ = mlx.mlx_array_free(r1);
 
-    const p = SamplingParams{ .temperature = 0.7, .top_k = 1, .top_p = 0.9, .suppress_mask = mask };
+    const p = SamplingParams{ .temperature = 0.7, .top_k = 1, .top_p = 0.9, .suppress_mask = mask, .draw_root = 1 };
     const solo0 = try evalLazyToken(try sampleTokenLazy(r0, p, s));
     const solo1 = try evalLazyToken(try sampleTokenLazy(r1, p, s));
 
@@ -630,8 +631,8 @@ test "batched seeded draws keep per-row keys" {
     const r1 = mlx.mlx_array_new_data(&data[4], &row_shape, 3, .float32);
     defer _ = mlx.mlx_array_free(r1);
 
-    const p0 = SamplingParams{ .temperature = 1.0, .seed = 7, .draw = 2 };
-    const p1 = SamplingParams{ .temperature = 1.0, .seed = 99, .draw = 5 };
+    const p0 = SamplingParams{ .temperature = 1.0, .seed = 7, .draw_root = 7, .draw = 2 };
+    const p1 = SamplingParams{ .temperature = 1.0, .seed = 99, .draw_root = 99, .draw = 5 };
     const solo0 = try evalLazyToken(try sampleTokenLazy(r0, p0, s));
     const solo1 = try evalLazyToken(try sampleTokenLazy(r1, p1, s));
 
@@ -688,7 +689,7 @@ test "shortlistProposal: q is zero off the shortlist, sums to 1, and peaks on th
     var sl = mtp_mod.Shortlist{ .cands = cands, .exact = exact, .rows = V };
     defer sl.deinit();
 
-    const sampling = SamplingParams{ .temperature = 0.6, .top_p = 0.95, .top_k = 20 };
+    const sampling = SamplingParams{ .temperature = 0.6, .top_p = 0.95, .top_k = 20, .draw_root = 1 };
     const prop = try shortlistProposal(sl, sampling, s);
     defer _ = mlx.mlx_array_free(prop.id);
     defer _ = mlx.mlx_array_free(prop.q);
@@ -754,7 +755,7 @@ test "shortlistProposalRows: every row's q belongs to that row's own shortlist" 
     }
     defer for (&sl) |*x| x.deinit();
 
-    const sampling = SamplingParams{ .temperature = 0.6, .top_p = 0.95, .top_k = 20 };
+    const sampling = SamplingParams{ .temperature = 0.6, .top_p = 0.95, .top_k = 20, .draw_root = 1 };
     const rows = [_]usize{ 0, 1, 2 };
     const draws = [_]SamplingParams{ sampling, sampling, sampling };
     const out = try shortlistProposalRows(&sl, &rows, sampling, &draws, s);
@@ -899,14 +900,12 @@ test "suppress_mask: the mask is an array of the stream it is built for, the eng
     const was_enabled = mlx.engine.enabled;
     mlx.engine.enabled = true;
     defer @import("test_support.zig").restoreEngine(was_enabled);
-    const on_mlx = try buildSuppressMask(&[_]u32{1}, 6, 8, mlx.gpuStream());
-    defer _ = mlx.mlx_array_free(on_mlx);
     const calls = mlx.engine.mlxCalls();
     const ours = try buildSuppressMask(&[_]u32{1}, 6, 8, mlx.engine.stream());
     defer _ = mlx.mlx_array_free(ours);
     try std.testing.expectEqual(calls, mlx.engine.mlxCalls());
-    try std.testing.expect(mlx.engine.isOurs(ours) and !mlx.engine.isOurs(on_mlx));
-    try std.testing.expectEqualSlices(bool, mlx.mlx_array_data_bool(on_mlx).?[0..8], mlx.mlx_array_data_bool(ours).?[0..8]);
+    try std.testing.expect(mlx.engine.isOurs(ours));
+    try std.testing.expectEqualSlices(bool, &.{ false, true, false, false, false, false, true, true }, mlx.mlx_array_data_bool(ours).?[0..8]);
 }
 
 test "suppress_mask: a mask the engine could not apply fails the draw by its error, and the suppressed id is not drawn in its place" {
@@ -1128,7 +1127,7 @@ test "suppress_mask: a suppressed id is unreachable from both samplers, everythi
     // Categorical path at temp 1.0 (exercises the seq_len==1 reshape arm and
     // the sampler proper; the masked lane's probability is exactly 0 and the
     // -1000 lanes underflow, so the draw is deterministic).
-    const masked_t1 = SamplingParams{ .temperature = 1.0, .suppress_mask = mask };
+    const masked_t1 = SamplingParams{ .temperature = 1.0, .suppress_mask = mask, .draw_root = 1 };
     try testing.expectEqual(@as(u32, 5), try evalLazyToken(try sampleTokenLazy(logits3, masked_t1, s)));
 
     // Sync sampler (the penalty path): the same policy.
@@ -1219,7 +1218,7 @@ test "suppress_mask: ban-script cjk blocks CJK and split-BPE tokens while keepin
 
     try testing.expectEqual(@as(u32, 1), try evalLazyToken(try sampleTokenLazy(logits3, .{ .temperature = 0.0 }, s)));
     try testing.expectEqual(@as(u32, 4), try evalLazyToken(try sampleTokenLazy(logits3, .{ .temperature = 0.0, .suppress_mask = built.mask }, s)));
-    try testing.expectEqual(@as(u32, 4), try evalLazyToken(try sampleTokenLazy(logits3, .{ .temperature = 1.0, .suppress_mask = built.mask }, s)));
+    try testing.expectEqual(@as(u32, 4), try evalLazyToken(try sampleTokenLazy(logits3, .{ .temperature = 1.0, .suppress_mask = built.mask, .draw_root = 1 }, s)));
     try testing.expectEqual(@as(u32, 4), (try sampleToken(logits3, .{ .temperature = 0.0, .suppress_mask = built.mask }, null, s)).token_id);
 
     // EOS id 5 stays unmasked and reachable.
@@ -1810,6 +1809,7 @@ test "sampler: MLX errors in probsAllPositions, probsAtLastPos, sampleTokenLazy,
         .top_p = 0.9,
         .min_p = 0.05,
         .suppress_mask = mask,
+        .draw_root = 42,
     };
     const row_params = [_]SamplingParams{ sp, sp };
     var seeded_sp = sp;
@@ -2159,7 +2159,7 @@ test "shortlistProposalRows: supports MAX_BATCH_ROWS rows on MLX and Cooler and 
         d.draw = j;
     }
 
-    for ([_]bool{ false, true }) |use_engine| {
+    for ([_]bool{true}) |use_engine| {
         const was_enabled = mlx.engine.enabled;
         mlx.engine.enabled = use_engine;
         defer @import("test_support.zig").restoreEngine(was_enabled);
@@ -2208,13 +2208,19 @@ test "sampler unbounded top_p shortlist and fallback match full ranking bitwise"
         var row = mlx.mlx_array_new();
         defer _ = mlx.mlx_array_free(row);
         try mlx.check(mlx.mlx_astype(&row, raw, case.dtype, s));
+        // On Cooler streams `applyTopPRoute` skips the host-sync shortlist and matches full ranking bitwise.
         var got = mlx.mlx_array_new();
         defer _ = mlx.mlx_array_free(got);
-        try testing.expectEqual(case.fast, try sut.applyTopPRoute(&got, row, case.p, 0, true, s));
+        try testing.expectEqual(false, try sut.applyTopPRoute(&got, row, case.p, 0, true, s));
         var full = mlx.mlx_array_new();
         defer _ = mlx.mlx_array_free(full);
         _ = try sut.applyTopPRoute(&full, row, case.p, 0, false, s);
         try samplerTestExpectSameBits(got, full, mlx.mlx_array_size(row), s);
+        // Exercise the shortlist kernel directly to verify shortlist acceptance and bitwise parity.
+        var sl_out = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(sl_out);
+        try testing.expectEqual(case.fast, try sut.tryNucleusForTest(&sl_out, row, case.p, s));
+        if (case.fast) try samplerTestExpectSameBits(sl_out, full, mlx.mlx_array_size(row), s);
     }
 }
 
@@ -2443,14 +2449,14 @@ test "splithunt3: MLX categorical sampleToken / sampleTokenLazy with NaN or +inf
     const row_nan = [_]f32{ ninf, nan, 100.0, -100.0 };
     const l_nan = mlx.mlx_array_new_data(&row_nan, &[_]c_int{ 1, 1, 4 }, 3, .float32);
     defer _ = mlx.mlx_array_free(l_nan);
-    const res_nan = try sut.sampleToken(l_nan, .{ .temperature = 1.0, .seed = 42 }, null, s);
+    const res_nan = try sut.sampleToken(l_nan, .{ .temperature = 1.0, .seed = 42, .draw_root = 42 }, null, s);
     try testing.expectEqual(@as(u32, 2), res_nan.token_id);
 
     // Suppressed id 0, +inf at id 2.
     const row_inf = [_]f32{ ninf, 1.0, pinf, 0.0 };
     const l_inf = mlx.mlx_array_new_data(&row_inf, &[_]c_int{ 1, 1, 4 }, 3, .float32);
     defer _ = mlx.mlx_array_free(l_inf);
-    const res_inf = try sut.sampleToken(l_inf, .{ .temperature = 1.0, .seed = 42 }, null, s);
+    const res_inf = try sut.sampleToken(l_inf, .{ .temperature = 1.0, .seed = 42, .draw_root = 42 }, null, s);
     try testing.expectEqual(@as(u32, 2), res_inf.token_id);
 }
 
@@ -2498,14 +2504,22 @@ test "splithunt3-siblings: dtype-preserving masks, tryNucleus NaN/+inf, batched 
     defer _ = mlx.mlx_array_free(l_big);
     var out_big = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(out_big);
-    try testing.expect(try sut.applyTopPRoute(&out_big, l_big, 0.9, 0, true, s));
+    try testing.expect(!try sut.applyTopPRoute(&out_big, l_big, 0.9, 0, true, s));
     const v_big = try sut.proposalTestRead(testing.allocator, out_big, 512, s);
     defer testing.allocator.free(v_big);
     try testing.expectEqual(@as(f32, 10.0), v_big[7]);
     try testing.expectEqual(@as(f32, 10.0), v_big[300]);
     try testing.expect(v_big[0] == ninf);
+    var out_sl = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(out_sl);
+    try testing.expect(try sut.tryNucleusForTest(&out_sl, l_big, 0.9, s));
+    const v_sl = try sut.proposalTestRead(testing.allocator, out_sl, 512, s);
+    defer testing.allocator.free(v_sl);
+    try testing.expectEqual(@as(f32, 10.0), v_sl[7]);
+    try testing.expectEqual(@as(f32, 10.0), v_sl[300]);
+    try testing.expect(v_sl[0] == ninf);
 
-    // 3. Multi-row unseeded MLX sampleRows (stacked [2, V] Gumbel path) with NaN / +inf.
+    // 3. Multi-row unseeded sampleRows (stacked [2, V] Gumbel path) with NaN / +inf.
     const row_nan = [_]f32{ ninf, nan, 100.0, -100.0 };
     const row_inf = [_]f32{ ninf, 1.0, pinf, 0.0 };
     const l_nan = mlx.mlx_array_new_data(&row_nan, &[_]c_int{ 1, 1, 4 }, 3, .float32);
@@ -2513,7 +2527,7 @@ test "splithunt3-siblings: dtype-preserving masks, tryNucleus NaN/+inf, batched 
     const l_inf = mlx.mlx_array_new_data(&row_inf, &[_]c_int{ 1, 1, 4 }, 3, .float32);
     defer _ = mlx.mlx_array_free(l_inf);
     var batch_out: [2]i32 = undefined;
-    var batch_params = [_]SamplingParams{ .{ .temperature = 1.0 }, .{ .temperature = 1.0 } };
+    var batch_params = [_]SamplingParams{ .{ .temperature = 1.0, .draw_root = 1 }, .{ .temperature = 1.0, .draw_root = 2 } };
     try sut.sampleRows(&batch_out, &.{ l_nan, l_inf }, &batch_params, s);
     try testing.expectEqual(@as(i32, 2), batch_out[0]);
     try testing.expectEqual(@as(i32, 2), batch_out[1]);

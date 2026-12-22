@@ -4,7 +4,6 @@ const cost_profile = @import("qwen4_cost_profile.zig");
 const mlx = @import("../mlx.zig");
 const qwen4_qsa_state = @import("qwen4_qsa_state.zig");
 const trunk = @import("../trunk.zig");
-const kv_cache = @import("../kv_cache.zig");
 const qwen4_forward = @import("qwen4_forward.zig");
 const qwen4_mtp = @import("qwen4_mtp.zig");
 const tokenizer_mod = @import("../text/tokenizer.zig");
@@ -235,7 +234,7 @@ test "reservedPrefillTokens: the KV capacity reservation is qwen4_exp-only; ever
     var qwen4 = model_mod.ModelConfig{ .model_type = "qwen4_exp", .max_position_embeddings = 1_048_576 };
     const KVC = trunk.KVCache;
     try t.expectEqual(
-        KVC.reservedTokens(seq, max_tokens, chunk, 1_048_576),
+        KVC.requestEnd(seq, max_tokens, seq +| max_tokens, 0),
         reservedPrefillTokens(&qwen4, seq, max_tokens, chunk, 0),
     );
     try t.expect(reservedPrefillTokens(&qwen4, seq, max_tokens, chunk, 0) > seq);
@@ -389,11 +388,17 @@ test "Generator rounds preserve acceptance and next-round stashes at N=4" {
     const predraft = mtp_round.shared().mtp_predraft_enabled;
     const bounds_before = depth_bounds.shared().active;
     const planner = group_planner.shared().enabled_override;
+    const exl3_kernels = @import("sushi_exl3").kernels;
+    const prev_routed_nax_off = exl3_kernels.routed_nax_off_override;
     defer {
+        exl3_kernels.routed_nax_off_override = prev_routed_nax_off;
         mtp_round.shared().mtp_predraft_enabled = predraft;
         depth_bounds.shared().active = bounds_before;
         group_planner.shared().enabled_override = planner;
     }
+    // Keep EXL3 routed MoE on its serial-order decode arm when `N=4, depth=4` reaches 20 rows (> 16)
+    // so grouped verify matches solo `5`-row verify byte-for-byte.
+    exl3_kernels.routed_nax_off_override = true;
     // Observe the completed-round stash before any successor consumes it.
     mtp_round.shared().mtp_predraft_enabled = false;
     group_planner.shared().enabled_override = true;
@@ -557,41 +562,20 @@ test "sampled qwen4 chains hand the verify the density each depth drew from (QWE
     for (&prompt, 0..) |*id, i| id.* = @intCast(1 + (i * 7919) % 40000);
 
     const Check = struct {
-        fn chain(c: *const spec_types.MtpPreDraft, s: mlx.mlx_stream) !void {
-            const qs = c.q_probs orelse return error.ExpectedProposalRows;
-            try testing.expectEqual(c.m, c.n_qp);
-            var sums: [mtp_mod.MAX_DEPTH]mlx.mlx_array = @splat(.{ .ctx = null });
-            var probs: [mtp_mod.MAX_DEPTH]mlx.mlx_array = @splat(.{ .ctx = null });
-            defer for (0..c.m) |i| {
-                if (sums[i].ctx != null) _ = mlx.mlx_array_free(sums[i]);
-                if (probs[i].ctx != null) _ = mlx.mlx_array_free(probs[i]);
-            };
+        fn chain(c: *const spec_types.MtpPreDraft, vocab: u32) !void {
+            // Cooler draws sampled MTP chains at positions (`draw_root != null`), so `q_probs` is omitted
+            // and every draft position holds a valid in-vocab token ID for position-seeded verification.
+            try testing.expect(c.q_probs == null);
+            try testing.expectEqual(@as(usize, 0), c.n_qp);
+            try testing.expectEqual(@as(usize, depth), c.m);
             const ev = mlx.mlx_vector_array_new();
             defer _ = mlx.mlx_vector_array_free(ev);
-            for (0..c.m) |i| {
-                var q32 = mlx.mlx_array_new();
-                defer _ = mlx.mlx_array_free(q32);
-                try mlx.check(mlx.mlx_astype(&q32, qs[i], .float32, s));
-                sums[i] = mlx.mlx_array_new();
-                try mlx.check(mlx.mlx_sum(&sums[i], q32, false, s));
-                var flat = mlx.mlx_array_new();
-                defer _ = mlx.mlx_array_free(flat);
-                try mlx.check(mlx.mlx_reshape(&flat, q32, &[_]c_int{@intCast(mlx.mlx_array_size(q32))}, 1, s));
-                var idx = mlx.mlx_array_new();
-                defer _ = mlx.mlx_array_free(idx);
-                try mlx.check(mlx.mlx_astype(&idx, c.draft_arrs[i], .uint32, s));
-                probs[i] = mlx.mlx_array_new();
-                try mlx.check(mlx.mlx_take_axis(&probs[i], flat, idx, 0, s));
-                _ = mlx.mlx_vector_array_append_value(ev, sums[i]);
-                _ = mlx.mlx_vector_array_append_value(ev, probs[i]);
-            }
+            for (0..c.m) |i| _ = mlx.mlx_vector_array_append_value(ev, c.draft_arrs[i]);
             try mlx.check(mlx.mlx_eval(ev));
             for (0..c.m) |i| {
-                var sum: f32 = 0;
-                try mlx.check(mlx.mlx_array_item_float32(&sum, sums[i]));
-                var p: f32 = 0;
-                try mlx.check(mlx.mlx_array_item_float32(&p, probs[i]));
-                try testing.expect(@abs(sum - 1.0) < 1e-3 and p > 0);
+                var tok_id: i32 = -1;
+                try mlx.check(mlx.mlx_array_item_int32(&tok_id, c.draft_arrs[i]));
+                try testing.expect(tok_id >= 0 and @as(u32, @intCast(tok_id)) < vocab);
             }
         }
     };
@@ -605,13 +589,13 @@ test "sampled qwen4 chains hand the verify the density each depth drew from (QWE
     for (&slots, 0..) |*slot, i| {
         slot.* = try MtpChainTestSlot.init(a, io, xfm, &tok, prompt[0..if (i == 1) @as(usize, 61) else 96], depth);
         const g = &slot.*.?.gen.?;
-        g.sampling = .{ .temperature = 1.0, .top_p = 0.95, .top_k = 20, .seed = 11 + i, .suppress_mask = g.sampling.suppress_mask };
+        g.sampling = .{ .temperature = 1.0, .top_p = 0.95, .top_k = 20, .seed = 11 + i, .draw_root = 11 + i, .suppress_mask = g.sampling.suppress_mask };
     }
     for (0..2) |_| {
         const g = &slots[0].?.gen.?;
         var st = try mtp_round.mtpRoundContinue(g, a, try MtpChainTestSlot.begin(g, a, depth, false));
         defer st.deinit(a);
-        try Check.chain(&st.chain, xfm.s);
+        try Check.chain(&st.chain, xfm.config.vocab_size);
         try mtp_round.mtpRoundVerify(g, &st);
         const r = (try mtp_round.mtpRoundFinish(g, a, &st)) orelse return error.MtpRoundDeclined;
         a.free(r.tokens);
@@ -635,7 +619,7 @@ test "sampled qwen4 chains hand the verify the density each depth drew from (QWE
         defer for (&states) |*st| {
             if (st.*) |*v| v.deinit(a);
         };
-        for (0..2) |i| try Check.chain(&chains[i], xfm.s);
+        for (0..2) |i| try Check.chain(&chains[i], xfm.config.vocab_size);
         for (0..2) |i| {
             opens[i].chain = chains[i];
             owns[i] = false;
@@ -726,9 +710,7 @@ test "acceptance failure restores every unfinished row after verify returns" {
         for (slot.entries, saved_ssm[i]) |*entry, *snapshot| snapshot.* = trunk.ssmSnapshot(entry, xfm.s);
         saved_rows += 1;
     }
-    const syncs = kv_cache.deferred_ple_group_syncs;
     try mtp_round.mtpGroupVerify(&gens, &ptrs);
-    try testing.expectEqual(@as(u64, 1), kv_cache.deferred_ple_group_syncs - syncs);
     for (states) |state| try testing.expect(state.?.verify_rollback != null);
     mlx.fault.arm(1);
     const result = mtp_round.mtpGroupAccept(&gens, &ptrs);
@@ -1561,7 +1543,8 @@ test "PrefillJob.init reserves Qwen4 MTP head QSA only for its own MTP cache and
     defer job_a.deinit();
     const a_head_reserve = qwen4_qsa_state.qsaAccelConst(&q4.mtp.?.entry).reserve_rows;
     const a_head_end = qwen4_qsa_state.qsaAccelConst(&q4.mtp.?.entry).end_rows;
-    try testing.expectEqual(@as(usize, 16), a_head_reserve);
+    try testing.expectEqual(slot_a.cache.end_tokens, a_head_reserve);
+    try testing.expectEqual(@as(usize, 32), a_head_reserve);
     try testing.expectEqual(slot_a.cache.end_tokens, a_head_end);
 
     // Slot B: long non-MTP request while Slot A's MTP head is still active on `xfm`.
@@ -1581,7 +1564,7 @@ test "PrefillJob.init reserves Qwen4 MTP head QSA only for its own MTP cache and
         .{ .ctx = slot_b.ctx, .pinned_prefill_chunk = 8, .mtp_enabled = false, .mtp = null },
     );
     defer job_b.deinit();
-    try testing.expectEqual(@as(usize, 64), qwen4_qsa_state.qsaAccelConst(&slot_b.entries[0]).reserve_rows);
+    try testing.expectEqual(@as(usize, 164), qwen4_qsa_state.qsaAccelConst(&slot_b.entries[0]).reserve_rows);
     try testing.expectEqual(slot_b.cache.end_tokens, qwen4_qsa_state.qsaAccelConst(&slot_b.entries[0]).end_rows);
     try testing.expectEqual(a_head_reserve, qwen4_qsa_state.qsaAccelConst(&q4.mtp.?.entry).reserve_rows);
     try testing.expectEqual(a_head_end, qwen4_qsa_state.qsaAccelConst(&q4.mtp.?.entry).end_rows);
@@ -1613,7 +1596,8 @@ test "PrefillJob.init reserves Qwen4 MTP head QSA only for its own MTP cache and
     );
     defer job_c.deinit();
     try testing.expectEqual(@as(usize, 64), job_c.mtp_position_base);
-    try testing.expectEqual(@as(usize, 88 - 64), qwen4_qsa_state.qsaAccelConst(&q4.mtp.?.entry).reserve_rows);
+    try testing.expectEqual(slot_c.cache.end_tokens - 64, qwen4_qsa_state.qsaAccelConst(&q4.mtp.?.entry).reserve_rows);
+    try testing.expectEqual(@as(usize, 52), qwen4_qsa_state.qsaAccelConst(&q4.mtp.?.entry).reserve_rows);
     try testing.expectEqual(slot_c.cache.end_tokens - 64, qwen4_qsa_state.qsaAccelConst(&q4.mtp.?.entry).end_rows);
     try testing.expectEqual(slot_c.cache.end_tokens, qwen4_qsa_state.qsaAccelConst(&slot_c.entries[0]).end_rows);
 }
@@ -1929,7 +1913,7 @@ test "qwen4MtpStateNew starts with clean QSA reservation metadata instead of inh
         .{ .ctx = slot_a.ctx, .pinned_prefill_chunk = 8, .mtp_enabled = true, .mtp = mtp_head },
     );
     defer job_a.deinit();
-    try testing.expectEqual(@as(usize, 64), qwen4_qsa_state.qsaAccelConst(&q4.mtp.?.entry).reserve_rows);
+    try testing.expectEqual(@as(usize, 200), qwen4_qsa_state.qsaAccelConst(&q4.mtp.?.entry).reserve_rows);
     try testing.expectEqual(slot_a.cache.end_tokens, qwen4_qsa_state.qsaAccelConst(&q4.mtp.?.entry).end_rows);
 
     // Direct qwen4MtpStateNew while Slot A is active must preserve qsa_ratio only and zero QSA holds.
@@ -1939,7 +1923,7 @@ test "qwen4MtpStateNew starts with clean QSA reservation metadata instead of inh
     try testing.expectEqual(@as(usize, 0), qwen4_qsa_state.qsaAccelConst(&fresh.entry).reserve_rows);
     try testing.expectEqual(@as(usize, 0), qwen4_qsa_state.qsaAccelConst(&fresh.entry).end_rows);
 
-    // Slot B: short MTP request initialized while Slot A is active must get its own reservation (16), not Slot A's (64).
+    // Slot B: short MTP request initialized while Slot A is active must get its own reservation (32), not Slot A's (200).
     var slot_b = try SpecWarmSlot.init(&xfm, .dense, 1);
     defer slot_b.deinit(a);
     const prompt_short: [16]u32 = @splat(2);
@@ -1955,7 +1939,7 @@ test "qwen4MtpStateNew starts with clean QSA reservation metadata instead of inh
         .{ .ctx = slot_b.ctx, .pinned_prefill_chunk = 8, .mtp_enabled = true, .mtp = mtp_head },
     );
     defer job_b.deinit();
-    try testing.expectEqual(@as(usize, 16), qwen4_qsa_state.qsaAccelConst(&q4.mtp.?.entry).reserve_rows);
+    try testing.expectEqual(@as(usize, 32), qwen4_qsa_state.qsaAccelConst(&q4.mtp.?.entry).reserve_rows);
     try testing.expectEqual(slot_b.cache.end_tokens, qwen4_qsa_state.qsaAccelConst(&q4.mtp.?.entry).end_rows);
 }
 

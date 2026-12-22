@@ -25,14 +25,14 @@ Read first:
 
 ## 2. Launch end-to-end area hunter-fixers
 
-1. Give each area its own git worktree and branch off `origin/main`, with `.zig-toolchain`, `lib/mlx`, and `lib/mlx-src/mlx` linked from the main checkout:
+1. Give each area its own git worktree and branch off `origin/main`, with `.zig-toolchain` linked from the main checkout:
    ```bash
    git worktree add -b hunt/<scope>-<area> ../<repo>-hunt-<area> origin/main
    ```
 2. Launch all N area hunter-fixers in parallel in the background. Never poll in a loop; wait reactively.
 3. Each area hunter-fixer:
    - Audits `<base>..HEAD` changes deeply in its owned area (memory safety, UAF/double-free, leaks, integer overflow, races, math/shader mismatches, error-unwind corruption, billing/state drift).
-   - Writes targeted regression tests (red-first where practical) and fixes every confirmed bug cleanly in logically grouped commits by explicit pathspec (owner's git identity, no `Co-Authored-By` or AI trailers; never touch `lib/mlx-src`, `lib/mlxc-src`, `.codegraph/`, `.tmp/`).
+   - Writes targeted regression tests (red-first where practical) and fixes every confirmed bug cleanly in logically grouped commits by explicit pathspec (owner's git identity, no `Co-Authored-By` or AI trailers; never touch `.codegraph/`, `.tmp/`).
    - Verifies after final edit:
      - `zig build -Doptimize=ReleaseFast` and `zig build lint -Doptimize=ReleaseFast`
      - `zig build test-host` in **both `ReleaseFast` and `ReleaseSafe`**

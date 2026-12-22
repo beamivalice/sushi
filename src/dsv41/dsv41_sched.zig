@@ -760,7 +760,7 @@ const GroupTraits = struct {
         scope.planned = planned;
         if (m.plans) |p| if (!planned) {
             scope.wide = @import("../tensor/core.zig").widePhase();
-            if (@import("builtin").is_test) dsv41_plan.group_wide_ticks_for_test += 1;
+            if (@import("builtin").is_test) dsv41_plan.shared().group_wide_ticks_for_test += 1;
             try p.releaseAliasLease();
         };
 
@@ -1035,7 +1035,7 @@ const GroupTraits = struct {
     ) !void {
         // Cut back all verifying requests and commit kept main rows in ONE joined `ds.main_proj` pass.
         try dsv41_serving.dsv41FinishGroupVerify(xfm, verify_reqs, accepteds, scope.planned);
-        if (@import("builtin").is_test and scope.planned) dsv41_plan.group_plan_ticks_for_test += 1;
+        if (@import("builtin").is_test and scope.planned) dsv41_plan.shared().group_plan_ticks_for_test += 1;
         @memset(opened_ctxs, null);
     }
 
@@ -1498,8 +1498,32 @@ test "an arch whose request state lives in the model restores into it under its 
     // A model the hooks only name, and read only as a one-row load.
     const m = try std.testing.allocator.create(@import("dsv41_model.zig").Model);
     defer std.testing.allocator.destroy(m);
-    m.serves_rows = false;
-    m.loop = null;
+    m.* = .{
+        .gpa = std.testing.allocator,
+        .s = mlx.engine.stream(),
+        .cfg = .{
+            .layers = 0,
+            .window = 8,
+            .n_mtp = 0,
+            .dim = 64,
+            .hc_mult = 4,
+            .vocab = 64,
+            .max_pos = 64,
+            .eps = 1e-6,
+        },
+        .serves_rows = false,
+        .act = .bfloat16,
+        .qat_on = false,
+        .fused = true,
+        .embed = .{ .w = .{} },
+        .head = .{ .w = .{} },
+        .norm = .{},
+        .layers = &.{},
+        .rope_plain = .{ .freqs = .{} },
+        .rope_yarn = .{ .freqs = .{} },
+        .loop = null,
+    };
+    defer if (m.dec_state) |*st| st.deinit();
     dsv41_state.of(&xfm).model = m;
     const target = restoreTarget(slot, &xfm).?;
     try std.testing.expectEqualStrings("[dsv41-prefix]", target.log_tag);

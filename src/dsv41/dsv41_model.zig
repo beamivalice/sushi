@@ -1032,6 +1032,7 @@ pub const Model = struct {
     /// `--expert-cache-bias` is intentionally allowed to keep adaptive verify widths and copy rounds because
     /// cache-biased routing is already cache-state-dependent across runs.
     pub fn widthExact(self: *const Model) bool {
+        if (!self.dspark_exact) return false;
         if (!self.widthExactLinears()) return false;
         if (self.loop) |lp| if (lp.earlyExitActive()) return false;
         switch (self.experts) {
@@ -4795,6 +4796,8 @@ pub fn extendVision(m: *Model, ids: []const u32, want: Want, span: usize, vision
 /// `extendVision` of a prefill chunk whose request goes on with the tokens `ahead`: their Engram rows are read while
 /// this chunk runs, and the next pass starts with them when it is that chunk. Any other pass reads its own.
 pub fn extendAhead(m: *Model, ids: []const u32, want: Want, span: usize, vision: ?VisionRows, ahead: []const u32) !A {
+    const exact_f32 = if (w_mod.shared().exact_matmul) mlx.engine.exactF32() else null;
+    defer if (exact_f32) |ex| ex.end();
     errdefer m.dropAhead();
     defer m.dropDraftEngramWarm();
     const st = try ensureState(m);

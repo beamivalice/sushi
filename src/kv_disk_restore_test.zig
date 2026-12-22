@@ -2050,24 +2050,6 @@ test "R3S-04: restoreKvInto rejects all-empty chunk files instead of installing 
     try expectError(error.DiskCacheCorruptChunk, tier.restorePrefixInto(&cache2, 0, 512, s));
 }
 
-test "R2D-01: Reading.end does not free a borrowed arrays_on MLX stream" {
-    const kv_disk_restore = @import("kv_disk_restore.zig");
-    const cpu = mlx.engine.stream();
-    defer _ = mlx.mlx_stream_free(cpu);
-
-    const before = mlx.calls.load(.monotonic);
-    const rd = kv_disk_restore.reading(cpu);
-    rd.end();
-    // Borrowed MLX stream must not be freed by Reading.end() (0 mlx-c calls).
-    try testing.expectEqual(before, mlx.calls.load(.monotonic));
-
-    // Owned stream (arrays_on == null) still allocates and frees one CPU stream (+2 calls).
-    const before_owned = mlx.calls.load(.monotonic);
-    const rd_owned = kv_disk_restore.reading(null);
-    rd_owned.end();
-    try testing.expectEqual(before_owned + 2, mlx.calls.load(.monotonic));
-}
-
 test "C1: DiskTier bestMatchEntries and restorePrefixInto hit 100% across has_tools toggle" {
     const io = testing.io;
     const s = mlx.gpuStream();

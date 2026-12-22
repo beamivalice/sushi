@@ -570,11 +570,9 @@ test "tensor files on the vfs: a refused input stages nothing" {
 
     const f32_arr = makeArray(&.{ 4, 8 }, .float32, 1);
     defer _ = mlx.mlx_array_free(f32_arr);
-    const cpu = mlx.engine.stream();
-    defer _ = mlx.mlx_stream_free(cpu);
-    var f64_arr = mlx.mlx_array_new();
+    const f64_vals: [4 * 8]f64 = @splat(0);
+    const f64_arr = try mlx.newData(&f64_vals, &.{ 4, 8 }, .float64);
     defer _ = mlx.mlx_array_free(f64_arr);
-    try mlx.check(mlx.mlx_astype(&f64_arr, f32_arr, .float64, cpu));
     const good = [_]vt.Tensor{.{ .key = "a", .arr = f32_arr }};
     const wide = [_]vt.Tensor{.{ .key = "a", .arr = f64_arr }};
 

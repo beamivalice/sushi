@@ -1222,13 +1222,9 @@ test "exl3 linear: one-bank and grouped trellis linears hold the f32-truth bar o
     const in: usize = 384;
     const out: usize = 256;
     var failed: usize = 0;
-    // Full 18-case (codebook x groups x rows x dtype) matrix on Cooler (sushi.metallib) batched per (case, groups),
-    // plus orthogonal MLX JIT cross-checks covering all 3 codebooks, both group counts, all 3 arms, and all 3 dtypes.
+    // Full 18-case (codebook x groups x rows x dtype) matrix on Cooler (sushi.metallib) batched per (case, groups).
     for (cases, 0..) |cs, ci| for ([_]usize{ 1, 2 }) |groups| {
         const dense = try alloc.alloc(f32, groups * in * out);
-        var host_words: []u16 = &.{};
-        var host_suh: []u16 = &.{};
-        var host_svh: []u16 = &.{};
         const RowData = struct { xs: []f32, xb: []u16, want: []f32, floor: f64, dt: mlx.mlx_dtype };
         var rdata: [row_list.len]RowData = undefined;
         {
@@ -1240,13 +1236,9 @@ test "exl3 linear: one-bank and grouped trellis linears hold the f32-truth bar o
 
             var h = try Host.init(alloc, rnd, groups, in, out, cs.n);
             defer h.deinit();
-            host_words = h.words;
-            host_suh = h.suh;
-            host_svh = h.svh;
             for (0..groups) |g| try h.decodeGroup(alloc, g, in, out, cs.n, cs.dec, dense[g * in * out ..][0 .. in * out]);
 
             var cys: [row_list.len]mlx.mlx_array = @splat(.{});
-            var ran_cooler: [row_list.len]bool = @splat(false);
             defer for (cys) |cy| {
                 if (cy.ctx != null) _ = mlx.mlx_array_free(cy);
             };
@@ -1267,8 +1259,6 @@ test "exl3 linear: one-bank and grouped trellis linears hold the f32-truth bar o
                 for (stored, want) |*o, v| o.* = roundTo(dt, v);
                 rdata[ri] = .{ .xs = xs, .xb = xb, .want = want, .floor = relRms(stored, want), .dt = dt };
 
-                // `sushi_exl3_rows_pair1` precompiles bf16/f16 outputs only; pair1 + f32 runs on the MLX JIT path below.
-                if (cs.dec.codebook == .pair1 and dt == .float32 and rows <= kernels.DECODE_ROWS_MAX) continue;
                 const x = if (groups == 1)
                     try host_side.made(mlx.mlx_array_new_data(if (dt == .float32) @ptrCast(xs.ptr) else @ptrCast(xb.ptr), &[_]c_int{ @intCast(rows), @intCast(in) }, 2, dt))
                 else
@@ -1278,13 +1268,11 @@ test "exl3 linear: one-bank and grouped trellis linears hold the f32-truth bar o
                 defer _ = mlx.mlx_array_free(y);
                 try t.expectEqual(groups * rows * out, mlx.mlx_array_size(y));
                 cys[ri] = mlx.mlx_array_new();
-                ran_cooler[ri] = true;
                 try mlx.check(mlx.mlx_astype(&cys[ri], y, .float32, s));
                 try mlx.check(mlx.mlx_vector_array_append_value(ev, cys[ri]));
             }
             try mlx.check(mlx.mlx_eval(ev));
             for (row_list, 0..) |rows, ri| {
-                if (!ran_cooler[ri]) continue;
                 const got = (mlx.mlx_array_data_float32(cys[ri]) orelse return error.Unreadable)[0..mlx.mlx_array_size(cys[ri])];
                 for (got) |v| try t.expect(std.math.isFinite(v));
                 const err = relRms(got, rdata[ri].want);
@@ -1294,38 +1282,6 @@ test "exl3 linear: one-bank and grouped trellis linears hold the f32-truth bar o
                     failed += 1;
                 }
             }
-        }
-        // MLX JIT covers any pair1+f32 rows case plus orthogonal cross-checks across all 3 codebooks, groups, arms, and dtypes.
-        const mlx_ri: ?usize = if (ci == 0 and groups == 1) 0 else if (ci == 1 and groups == 2) 1 else if (ci == 2 and groups == 1) 2 else null;
-        for (row_list, 0..) |rows, ri| {
-            const need_mlx = (mlx_ri != null and mlx_ri.? == ri) or (cs.dec.codebook == .pair1 and rdata[ri].dt == .float32 and rows <= kernels.DECODE_ROWS_MAX);
-            if (!need_mlx) continue;
-            mlx.engine.enabled = false;
-            const g_i: c_int = @intCast(groups);
-            const p: root.Proj = .{
-                .trellis = mlx.mlx_array_new_data(host_words.ptr, &[_]c_int{ g_i, @intCast(in / 16), @intCast(out / 16), @intCast(cs.n) }, 4, .uint16),
-                .suh = mlx.mlx_array_new_data(host_suh.ptr, &[_]c_int{ g_i, @intCast(in) }, 2, .float16),
-                .svh = mlx.mlx_array_new_data(host_svh.ptr, &[_]c_int{ g_i, @intCast(out) }, 2, .float16),
-            };
-            defer for ([_]mlx.mlx_array{ p.trellis, p.suh, p.svh }) |a| {
-                _ = mlx.mlx_array_free(a);
-            };
-            const rd = rdata[ri];
-            const x = if (groups == 1)
-                mlx.mlx_array_new_data(if (rd.dt == .float32) @ptrCast(rd.xs.ptr) else @ptrCast(rd.xb.ptr), &[_]c_int{ @intCast(rows), @intCast(in) }, 2, rd.dt)
-            else
-                mlx.mlx_array_new_data(if (rd.dt == .float32) @ptrCast(rd.xs.ptr) else @ptrCast(rd.xb.ptr), &[_]c_int{ g_i, @intCast(rows), @intCast(in) }, 3, rd.dt);
-            defer _ = mlx.mlx_array_free(x);
-            const y = if (groups == 1) try linear(ms, x, p, cs.dec) else try linearGrouped(ms, x, p, cs.dec);
-            defer _ = mlx.mlx_array_free(y);
-            try t.expectEqual(groups * rows * out, mlx.mlx_array_size(y));
-            var cy = mlx.mlx_array_new();
-            defer _ = mlx.mlx_array_free(cy);
-            const got = try hostF32(ms, y, &cy);
-            for (got) |v| try t.expect(std.math.isFinite(v));
-            const err = relRms(got, rd.want);
-            const bar = if (rows > kernels.DECODE_ROWS_MAX and kernels.int8NaxServes(cs.dec, .{ .n = cs.n }, @intCast(out))) LINEAR_I8_BAR else LINEAR_BAR;
-            if (err >= @sqrt(bar * bar + rd.floor * rd.floor)) failed += 1;
         }
     };
     try t.expectEqual(@as(usize, 0), failed);
@@ -1520,8 +1476,14 @@ test "exl3 linear: with exact rows a row has the same bytes at widths 1 to 8 at 
     const simd_only = device.withProfile(device.simdOnly());
     defer simd_only.end();
     for (1..9) |rows| try std.testing.expect(!project_rows.rowsGeometry(2560, 12288, @intCast(rows), 1, 64, exact.rows).nax);
-    mlx.engine.enabled = false;
-    try exactRowsCase(mlx.gpuStream(), false);
+    {
+        mlx.engine.enabled = true;
+        const es = mlx.engine.stream();
+        const scope = mlx.engine.enter(es);
+        defer scope.end();
+        defer @import("side_cache.zig").dropAll(1);
+        try exactRowsCase(es, false);
+    }
 }
 
 /// Rows 1 to 8 of an exact call equal the same row alone, on one bank, and on three linears stacked into one launch.
@@ -1708,59 +1670,50 @@ test "exl3 linear: with exact rows a row has the same bytes at widths 1 to 6 at 
     }
 }
 
-const BackendKind = enum { nax, engine, simd };
+const BackendKind = enum { engine, simd };
 
 test "exl3 linear: a pair whose second launch sums the first's partials gives the two launches' bytes at DeepSeek's wo shapes and small ones, 1 to 16 rows, on the machine's arm and SIMD, MLX's stream and the engine's" {
     try mlx.requireGpu();
     const was = mlx.engine.enabled;
     defer mlx.engine.enabled = was;
-    mlx.engine.enabled = false;
-    try pairCase(mlx.gpuStream(), .nax);
     mlx.engine.enabled = true;
     try pairCase(mlx.engine.stream(), .engine);
-    mlx.engine.enabled = false;
     const simd_only = device.withProfile(device.simdOnly());
     defer simd_only.end();
     try std.testing.expect(!kernels.gemmNaxOn());
-    try pairCase(mlx.gpuStream(), .simd);
+    try pairCase(mlx.engine.stream(), .simd);
 }
 
 test "exl3 linear: a stacked launch whose first linear leaves rms-normed gives the launch's, its finish's and MLX's rms norm's bytes, one and three rows, on the machine's arm and SIMD, MLX's stream and the engine's" {
     try mlx.requireGpu();
     const was = mlx.engine.enabled;
     defer mlx.engine.enabled = was;
-    mlx.engine.enabled = false;
-    try normedCase(mlx.gpuStream(), .nax);
     mlx.engine.enabled = true;
     try normedCase(mlx.engine.stream(), .engine);
-    mlx.engine.enabled = false;
     const simd_only = device.withProfile(device.simdOnly());
     defer simd_only.end();
     try std.testing.expect(!kernels.gemmNaxOn());
-    try normedCase(mlx.gpuStream(), .simd);
+    try normedCase(mlx.engine.stream(), .simd);
 }
 
 test "exl3 linear: a launch whose finish expands its rows into streams gives the host expand of the launch's bytes, alone and as a pair's second, one and three rows, on the machine's arm and SIMD, MLX's stream and the engine's" {
     try mlx.requireGpu();
     const was = mlx.engine.enabled;
     defer mlx.engine.enabled = was;
-    mlx.engine.enabled = false;
-    try expandedCase(mlx.gpuStream(), .nax);
     mlx.engine.enabled = true;
     try expandedCase(mlx.engine.stream(), .engine);
-    mlx.engine.enabled = false;
     const simd_only = device.withProfile(device.simdOnly());
     defer simd_only.end();
     try std.testing.expect(!kernels.gemmNaxOn());
-    try expandedCase(mlx.gpuStream(), .simd);
+    try expandedCase(mlx.engine.stream(), .simd);
 }
 
 /// The oracle is the host's f32 fma chain over the plain launch's rows, rounded to the dtype.
 fn expandedCase(s: mlx.mlx_stream, backend: BackendKind) !void {
     const t = std.testing;
-    const scope = if (backend == .engine) mlx.engine.enter(s) else null;
-    defer if (scope) |sc| sc.end();
-    defer if (backend == .engine) @import("side_cache.zig").dropAll(1);
+    const scope = mlx.engine.enter(s);
+    defer scope.end();
+    defer @import("side_cache.zig").dropAll(1);
     defer kernels.setDecodeParams(.mul1);
     var arena = std.heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();
@@ -1875,9 +1828,9 @@ fn expandedCase(s: mlx.mlx_stream, backend: BackendKind) !void {
 /// f32 activations show every ulp of the norm's sums, which bf16 outputs round away; bf16 is the served dtype.
 fn normedCase(s: mlx.mlx_stream, backend: BackendKind) !void {
     const t = std.testing;
-    const scope = if (backend == .engine) mlx.engine.enter(s) else null;
-    defer if (scope) |sc| sc.end();
-    defer if (backend == .engine) @import("side_cache.zig").dropAll(1);
+    const scope = mlx.engine.enter(s);
+    defer scope.end();
+    defer @import("side_cache.zig").dropAll(1);
     defer kernels.setDecodeParams(.mul1);
     var arena = std.heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();
@@ -1998,9 +1951,9 @@ fn normedCase(s: mlx.mlx_stream, backend: BackendKind) !void {
 /// launch it declines.
 fn pairCase(s: mlx.mlx_stream, backend: BackendKind) !void {
     const t = std.testing;
-    const scope = if (backend == .engine) mlx.engine.enter(s) else null;
-    defer if (scope) |sc| sc.end();
-    defer if (backend == .engine) @import("side_cache.zig").dropAll(1);
+    const scope = mlx.engine.enter(s);
+    defer scope.end();
+    defer @import("side_cache.zig").dropAll(1);
     defer kernels.setDecodeParams(.mul1);
     var arena = std.heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();
@@ -2096,23 +2049,20 @@ test "exl3 linear: a launch through bf16 takes f32 rows and gives f32 rows with 
     try mlx.requireGpu();
     const was = mlx.engine.enabled;
     defer mlx.engine.enabled = was;
-    mlx.engine.enabled = false;
-    try thruCase(mlx.gpuStream(), .nax);
     mlx.engine.enabled = true;
     try thruCase(mlx.engine.stream(), .engine);
-    mlx.engine.enabled = false;
     const simd_only = device.withProfile(device.simdOnly());
     defer simd_only.end();
     try std.testing.expect(!kernels.gemmNaxOn());
-    try thruCase(mlx.gpuStream(), .simd);
+    try thruCase(mlx.engine.stream(), .simd);
 }
 
 /// Rows that are not bf16 values, ties among them, so the in-register rounding must be the cast's to the bit.
 fn thruCase(s: mlx.mlx_stream, backend: BackendKind) !void {
     const t = std.testing;
-    const scope = if (backend == .engine) mlx.engine.enter(s) else null;
-    defer if (scope) |sc| sc.end();
-    defer if (backend == .engine) @import("side_cache.zig").dropAll(1);
+    const scope = mlx.engine.enter(s);
+    defer scope.end();
+    defer @import("side_cache.zig").dropAll(1);
     defer kernels.setDecodeParams(.mul1);
     var arena = std.heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();
@@ -2137,12 +2087,6 @@ fn thruCase(s: mlx.mlx_stream, backend: BackendKind) !void {
         .{ .base = .{}, .rows = 12 },
         .{ .base = wide_exact, .rows = 12 },
     };
-    const nax_compact = [_][]const Run{
-        &.{.{ .base = exact, .rows = 3 }},
-        &.{},
-        &.{.{ .base = .{}, .rows = 1 }},
-        &.{.{ .base = wide_exact, .rows = 12 }},
-    };
     const simd_runs = [_][]const Run{
         &.{.{ .base = .{}, .rows = 3 }},
         &.{},
@@ -2154,7 +2098,6 @@ fn thruCase(s: mlx.mlx_stream, backend: BackendKind) !void {
     for (shapes, 0..) |sh, si| {
         const runs: []const Run = switch (backend) {
             .engine => &full_runs,
-            .nax => nax_compact[si],
             .simd => simd_runs[si],
         };
         if (runs.len == 0) continue;
@@ -2197,23 +2140,20 @@ test "exl3 linear: a launch through bf16 whose rows leave rms-normed gives the t
     try mlx.requireGpu();
     const was = mlx.engine.enabled;
     defer mlx.engine.enabled = was;
-    mlx.engine.enabled = false;
-    try thruNormedCase(mlx.gpuStream(), .nax);
     mlx.engine.enabled = true;
     try thruNormedCase(mlx.engine.stream(), .engine);
-    mlx.engine.enabled = false;
     const simd_only = device.withProfile(device.simdOnly());
     defer simd_only.end();
     try std.testing.expect(!kernels.gemmNaxOn());
-    try thruNormedCase(mlx.gpuStream(), .simd);
+    try thruNormedCase(mlx.engine.stream(), .simd);
 }
 
 /// f32 outputs show every ulp of the norm's sums; the weight is bf16 or f32.
 fn thruNormedCase(s: mlx.mlx_stream, backend: BackendKind) !void {
     const t = std.testing;
-    const scope = if (backend == .engine) mlx.engine.enter(s) else null;
-    defer if (scope) |sc| sc.end();
-    defer if (backend == .engine) @import("side_cache.zig").dropAll(1);
+    const scope = mlx.engine.enter(s);
+    defer scope.end();
+    defer @import("side_cache.zig").dropAll(1);
     defer kernels.setDecodeParams(.mul1);
     var arena = std.heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();
@@ -2523,7 +2463,8 @@ test "exl3 linear GEMM arm on Cooler stream without outer enter keeps gemmInputs
     dropGemmInputs(1);
     const off_scope = mlx.engine.makers(false);
     defer off_scope.end();
-    try t.expectEqual(@as(u1, 0), host_side.making());
+    try t.expect(!mlx.engine.isActive());
+    try t.expectEqual(@as(u1, 1), host_side.making());
     mlx.engine.mlx_at_rest.on.store(true, .release);
     const breaks_before = mlx.rest_breaks.load(.acquire);
 

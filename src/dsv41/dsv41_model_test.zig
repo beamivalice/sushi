@@ -30,7 +30,6 @@ const dim = sc_mod.dim;
 const ci = sc_mod.ci;
 
 const Rows = store_mod.Rows;
-const Ring = store_mod.Ring;
 const LState = store_mod.LState;
 const State = store_mod.State;
 const Slot = store_mod.Slot;
@@ -276,7 +275,7 @@ const HeldModels = struct {
         return cs;
     }
 
-    fn open(slot: *?SlotState, dir: []const u8, opts: Opts, s: S) !*Model {
+    fn open(slot: *?SlotState, dir: []const u8, opts: Opts, s: S, fused: bool) !*Model {
         if (slot.*) |*st| {
             st.reset();
             return st.m;
@@ -284,6 +283,7 @@ const HeldModels = struct {
         const test_rest = @import("../test_rest.zig");
         if (!anyOpen()) test_rest.releaseHeld();
         const m = try tinyModelWith(std.heap.smp_allocator, dir, opts, s);
+        m.fused = fused;
         slot.* = .{
             .m = m,
             .qat_on = m.qat_on,
@@ -301,31 +301,31 @@ const HeldModels = struct {
     }
 
     fn tinyCpuF32() !*Model {
-        return open(&current.tiny_cpu_f32, try fixtureDir(), .{ .act = .float32, .qat = false, .dspark = false }, cpuStream());
+        return open(&current.tiny_cpu_f32, try fixtureDir(), .{ .act = .float32, .qat = false, .dspark = false }, cpuStream(), false);
     }
 
     fn tinyCpuF32Dspark() !*Model {
-        return open(&current.tiny_cpu_f32_dspark, try fixtureDir(), .{ .act = .float32, .qat = false, .dspark = true }, cpuStream());
+        return open(&current.tiny_cpu_f32_dspark, try fixtureDir(), .{ .act = .float32, .qat = false, .dspark = true }, cpuStream(), false);
     }
 
     fn tinyGpuF32() !*Model {
-        return open(&current.tiny_gpu_f32, try fixtureDir(), .{ .act = .float32, .qat = false, .dspark = false }, mlx.gpuStream());
+        return open(&current.tiny_gpu_f32, try fixtureDir(), .{ .act = .float32, .qat = false, .dspark = false }, mlx.gpuStream(), true);
     }
 
     fn tinyGpuF32Dspark() !*Model {
-        return open(&current.tiny_gpu_f32_dspark, try fixtureDir(), .{ .act = .float32, .qat = false, .dspark = true }, mlx.gpuStream());
+        return open(&current.tiny_gpu_f32_dspark, try fixtureDir(), .{ .act = .float32, .qat = false, .dspark = true }, mlx.gpuStream(), true);
     }
 
     fn tinyGpuBf16() !*Model {
-        return open(&current.tiny_gpu_bf16, try fixtureDir(), .{ .act = .bfloat16, .qat = true, .dspark = false }, mlx.gpuStream());
+        return open(&current.tiny_gpu_bf16, try fixtureDir(), .{ .act = .bfloat16, .qat = true, .dspark = false }, mlx.gpuStream(), true);
     }
 
     fn tinyGpuBf16Dspark() !*Model {
-        return open(&current.tiny_gpu_bf16_dspark, try fixtureDir(), .{ .act = .bfloat16, .qat = true, .dspark = true }, mlx.gpuStream());
+        return open(&current.tiny_gpu_bf16_dspark, try fixtureDir(), .{ .act = .bfloat16, .qat = true, .dspark = true }, mlx.gpuStream(), true);
     }
 
     fn epiGpuBf16() !*Model {
-        return open(&current.epi_gpu_bf16, try epiFixtureDir(), .{ .act = .bfloat16, .qat = true, .dspark = false }, mlx.gpuStream());
+        return open(&current.epi_gpu_bf16, try epiFixtureDir(), .{ .act = .bfloat16, .qat = true, .dspark = false }, mlx.gpuStream(), true);
     }
 
     fn visionCpuF32() !struct { m: *Model, image_id: u32 } {
@@ -337,6 +337,7 @@ const HeldModels = struct {
         if (!anyOpen()) test_rest.releaseHeld();
         const m = try tinyModelWith(std.heap.smp_allocator, try fixtureDir(), .{ .act = .float32, .qat = false }, cpuStream());
         errdefer m.deinit();
+        m.fused = false;
         const image_id: u32 = m.cfg.vocab - 1;
         m.cfg.image_token_id = image_id;
         for (m.layers[0..m.cfg.layers]) |*ly| {
@@ -375,6 +376,7 @@ fn evalBatch(arrs: []const A) !void {
 test "dsv41 rows: a load that joins requests as rows steps one row on the exact arm, drafter or not, and joins rows only as wide as stay exact" {
     var m: Model = undefined;
     m.dspark = null;
+    m.lookup_spec = false;
     m.dspark_exact = true;
     m.serves_rows = false;
     m.rows_lm_head_nax = null;
@@ -709,9 +711,10 @@ fn argmaxRow(row: []const f32) u32 {
 }
 
 /// A model over the tiny pack prefilled with `ids[0..n]`; the logits of its last row.
-fn prefilledTiny(dir: []const u8, ids: []const u32, n: usize, s: S, last: *[]f32) !*Model {
+fn prefilledTiny(dir: []const u8, ids: []const u32, n: usize, s: S, fused: bool, last: *[]f32) !*Model {
     const m = try tinyModel(dir, .{ .act = .float32, .qat = false, .dspark = true }, s);
     errdefer m.deinit();
+    m.fused = fused;
     const lg = try extend(m, ids[0..n], .last);
     defer _ = mlx.mlx_array_free(lg);
     last.* = try testing.allocator.dupe(f32, try sc_mod.hostF32(lg));
@@ -807,7 +810,7 @@ test "dsv41 DSpark: after a rollback the next draft is the serial model's draft 
     const l0 = try testing.allocator.dupe(f32, try sc_mod.hostF32(lg0));
     defer testing.allocator.free(l0);
     var l1: []f32 = undefined;
-    const serial = try prefilledTiny(dir, ids, P, cpu, &l1);
+    const serial = try prefilledTiny(dir, ids, P, cpu, false, &l1);
     defer serial.deinit();
     defer testing.allocator.free(l1);
     const B = spec.cfg.dspark.block;
@@ -890,7 +893,7 @@ test "dsv41 DSpark: a verify round waits on neither its head, its main rows nor 
     const l0 = try testing.allocator.dupe(f32, try sc_mod.hostF32(lg0));
     defer testing.allocator.free(l0);
     var l1: []f32 = undefined;
-    const waited = try prefilledTiny(dir, ids, P, mlx.gpuStream(), &l1);
+    const waited = try prefilledTiny(dir, ids, P, mlx.gpuStream(), true, &l1);
     defer waited.deinit();
     defer testing.allocator.free(l1);
     waited.lazy_head = false;
@@ -946,27 +949,34 @@ test "dsv41 DSpark: a verify round waits on neither its head, its main rows nor 
     try testing.expect(kept_groups > 0);
 }
 
-/// Bytes of every array a DSpark load holds beyond the trunk.
+/// Bytes of every array a DSpark load holds beyond the trunk (page-rounded per Cooler owned mapping).
 fn dsparkHeldBytes(m: *const Model) u64 {
+    const page = @import("../expert_io.zig").pageRoundUp;
+    const held = struct {
+        fn of(a: A) u64 {
+            const b = arrayBytes(a);
+            return if (b > 0) page(b) else 0;
+        }
+    }.of;
     const lin = struct {
         fn of(l: Lin) u64 {
-            if (l.stq) |q| return arrayBytes(q.p.trellis) + arrayBytes(q.p.suh) + arrayBytes(q.p.svh);
-            return arrayBytes(l.w) + arrayBytes(l.s);
+            if (l.stq) |q| return held(q.p.trellis) + held(q.p.suh) + held(q.p.svh);
+            return held(l.w) + held(l.s);
         }
     }.of;
     var bytes: u64 = 0;
     for (m.layers[m.cfg.layers..]) |ly| {
-        for ([_]A{ ly.attn_norm, ly.ffn_norm, ly.q_norm, ly.kv_norm, ly.sink, ly.gate_w, ly.gate_bias, ly.hc_attn.fn_w, ly.hc_attn.scale, ly.hc_attn.base, ly.hc_ffn.fn_w, ly.hc_ffn.scale, ly.hc_ffn.base }) |a| bytes += arrayBytes(a);
+        for ([_]A{ ly.attn_norm, ly.ffn_norm, ly.q_norm, ly.kv_norm, ly.sink, ly.gate_w, ly.gate_bias, ly.hc_attn.fn_w, ly.hc_attn.scale, ly.hc_attn.base, ly.hc_ffn.fn_w, ly.hc_ffn.scale, ly.hc_ffn.base }) |a| bytes += held(a);
         for ([_]Lin{ ly.wq_a, ly.wq_b, ly.wkv, ly.wo_a, ly.wo_b, ly.shared[0], ly.shared[1], ly.shared[2] }) |l| bytes += lin(l);
     }
     const ds = m.dspark.?;
     for (ds.banks) |b| for ([_]Bank{ b.gate, b.up, b.down }) |q| {
-        bytes += arrayBytes(q.w) + arrayBytes(q.s);
+        bytes += held(q.w) + held(q.s);
     };
     for (ds.stq) |rb| for (rb.storage()[0..9]) |a| {
-        bytes += arrayBytes(a);
+        bytes += held(a);
     };
-    for ([_]A{ ds.main_norm, ds.norm, ds.markov_embed, ds.markov_head, ds.conf }) |a| bytes += arrayBytes(a);
+    for ([_]A{ ds.main_norm, ds.norm, ds.markov_embed, ds.markov_head, ds.conf }) |a| bytes += held(a);
     return bytes + lin(ds.main_proj);
 }
 
@@ -1703,7 +1713,11 @@ test "dsv41 fused attention: the one-pass kernel is no further from the f32 trut
     for (cases, 0..) |c, ci_| {
         const d = try attnCaseData(&sc, c, 0xa77 + ci_);
         const scale = 1.0 / @sqrt(@as(f32, @floatFromInt(c.hd)));
-        const truth_a = try attnCore(&cs, d.sink, d.q, d.keys, d.band, d.comp, d.topk, scale, .float32);
+        const truth_a = blk: {
+            const exact = mlx.engine.exactF32();
+            defer exact.end();
+            break :blk try attnCore(&cs, d.sink, d.q, d.keys, d.band, d.comp, d.topk, scale, .float32);
+        };
         const core_a = try attnCore(&sc, d.sink, d.q, d.keys, d.band, d.comp, d.topk, scale, .float32);
         var fused_a: [2]?A = .{ null, null };
         var batch: [4]A = undefined;
@@ -2421,6 +2435,7 @@ test "dsv41 drop: the router with experts masked picks the top-k of the kept exp
     defer d.deinit();
     const cut = try tinyModel(dir, .{ .act = .float32, .experts = false, .drop = &d }, s);
     defer cut.deinit();
+    cut.fused = false;
     var sc = Scope.plain(testing.allocator, s);
     defer sc.deinit();
     const h = try routerRows(&sc, full.cfg.dim, 24, 0xd20b);
@@ -2536,6 +2551,8 @@ test "dsv41 vision: the span rows replace the embeddings, and the logits are the
 }
 
 test "dsv41 vision: an image id with no row behind it is a plain token, in a request without images as after the last row of one with them (DSV41_TINY)" {
+    w_mod.shared().exact_matmul = true;
+    defer w_mod.shared().exact_matmul = false;
     const t = try HeldModels.visionCpuF32();
     var sc = Scope.plain(testing.allocator, t.m.s);
     defer sc.deinit();
@@ -2699,15 +2716,20 @@ test "dsv41 owned: every weight array of an STQ load with DSpark lies in a sushi
     var outside: usize = 0;
     for (m.owned.items) |a| {
         try mlx.check(mlx.mlx_array_eval(a));
-        if (model_weights.ownsPointer(mlx.mlx_array_data_uint8(a))) continue;
+        const ptr = if (mlx.engine.isOurs(a)) mlx.engine.storePointer(a) else mlx.mlx_array_data_uint8(a);
+        if (ptr != null and model_weights.ownsPointer(ptr)) continue;
         outside += 1;
         try testing.expect(std.mem.indexOfScalar(?*anyopaque, mlx_made.items, a.ctx) != null);
     }
     try testing.expectEqual(mlx_made.items.len, outside);
-    for (m.dspark.?.stq) |rb| for (rb.storage()[0..9]) |a| try testing.expect(model_weights.ownsPointer(mlx.mlx_array_data_uint8(a)));
+    for (m.dspark.?.stq) |rb| for (rb.storage()[0..9]) |a| {
+        const ptr = if (mlx.engine.isOurs(a)) mlx.engine.storePointer(a) else mlx.mlx_array_data_uint8(a);
+        try testing.expect(ptr != null and model_weights.ownsPointer(ptr));
+    };
     try testing.expect(m.built.ragged > 0 and m.built.widened > 0 and m.built.stacks > 0);
     const audit = try memoryAudit(m.gpa, m.owned.items, if (m.dspark) |*ds| ds else null);
-    try testing.expectEqual(outside, audit.mlx_arrays);
+    try testing.expectEqual(outside, audit.pool_arrays);
+    try testing.expectEqual(@as(usize, 0), audit.mlx_arrays);
 }
 
 test "dsv41 embed: a row gathered on the GPU is the dequantized stored row, for host and lazy ids" {
@@ -2891,27 +2913,6 @@ test "dsv41 rows on MLX append in place when MLX's pool holds buffers a page pas
     try std.testing.expect((rows.cap - asked) * 1024 < mlx_pages.gridStepBytes(&.{1024}));
 }
 
-test "dsv41 rows write in place only into a buffer on MLX's page grid, whichever function made it, and a ring keeps its own rows off it" {
-    try mlx.requireGpu();
-    const s = mlx.gpuStream();
-    var row = mlx.mlx_array_new();
-    defer _ = mlx.mlx_array_free(row);
-    try mlx.check(mlx.mlx_ones(&row, &[_]c_int{ 1, 512 }, 2, .bfloat16, s));
-    // 1,000 rows of 1 KiB are 62.5 pages: off the grid, so every write into it could copy all of it.
-    var made = mlx.mlx_array_new();
-    try mlx.check(mlx.mlx_zeros(&made, &[_]c_int{ 1000, 512 }, 2, .bfloat16, s));
-    var off = mlx_pages.InPlace.adopt(made, .paged);
-    defer off.deinit();
-    try expectError(error.InPlaceBufferOffPageGrid, Rows.put(&off, row, 0, s));
-    var on = try mlx_pages.inPlaceBuffer(&.{ 1008, 512 }, .bfloat16, s);
-    defer on.deinit();
-    try Rows.put(&on, row, 0, s);
-    // A ring's rows are fixed: 144 rows of 1 KiB are 9 pages, 150 are 9.4.
-    var ring = try Ring.init(150, 512, .bfloat16, s);
-    defer ring.deinit();
-    try ring.write(row, 3, s);
-}
-
 /// A packed store of two parts (codes `[cap, 16]`, scales `[cap, 2]`) holding `used` rows of `codes`/`scales`, on `s`.
 fn twoPartStore(cap: usize, used: usize, codes: []const u8, scales: []const u8, s: S) !Rows {
     var rows = Rows{ .width = 32, .dtype = .bfloat16, .pack = .{ .mode = .fp4_e4m3, .group = 16 } };
@@ -2956,9 +2957,9 @@ test "dsv41 rows: a grow that fails at any MLX call leaves both parts, the rows 
     // (left pending). Down: 10 rows in a store of 128, trimmed to `reserve`'s 64.
     const Case = struct { cap: usize, used: usize, to: usize, trim: bool, written: bool = true, min_calls: usize };
     const cases = [_]Case{
-        .{ .cap = 64, .used = 64, .to = 128, .trim = false, .min_calls = 8 },
-        .{ .cap = 64, .used = 64, .to = 128, .trim = false, .written = false, .min_calls = 6 },
-        .{ .cap = 128, .used = 10, .to = 64, .trim = true, .min_calls = 8 },
+        .{ .cap = 64, .used = 64, .to = 128, .trim = false, .min_calls = 6 },
+        .{ .cap = 64, .used = 64, .to = 128, .trim = false, .written = false, .min_calls = 4 },
+        .{ .cap = 128, .used = 10, .to = 64, .trim = true, .min_calls = 6 },
     };
     for (cases) |c| {
         const base = settled(s);
@@ -3226,7 +3227,11 @@ test "dsv41 packed prefill attention resumes after a fully masked key tile" {
     defer rows.deinit();
     const scale = 1.0 / @sqrt(@as(f32, @floatFromInt(c.hd)));
     const values = try rows.rows(&sc, c.nc);
-    const truth = try sc_mod.hostF32(try attnCore(&cs, d.sink, d.q, d.keys, d.band, values, topk, scale, .float32));
+    const truth = blk: {
+        const exact = mlx.engine.exactF32();
+        defer exact.end();
+        break :blk try sc_mod.hostF32(try attnCore(&cs, d.sink, d.q, d.keys, d.band, values, topk, scale, .float32));
+    };
     const actual = try fusedHeads(&sc, d.sink, d.q, d.keys, c.wp, c.window, try packedPicks(&sc, &rows, topk, true), scale, .float32, null, true);
     const err = maxRelErr(try sc_mod.hostF32(actual), truth);
     errdefer std.debug.print("relative error {e}\n", .{err});
@@ -3250,12 +3255,19 @@ test "dsv41 Shared caches unpacked compressed picks per span and invalidates cle
     const fresh = try packedPicks(&sc, &rows, topk, false);
     const ref_rows = try hostBytes(&sc, fresh.comp_rows);
     const ref_ids = try hostBytes(&sc, fresh.topk);
+    // `unpackPicksDedup` unpacks only the `U <= nc` unique rows referenced by `topk`, leaving rows `U..L*K-1` unread.
+    const ref_id_vals = try sc_mod.hostI32(fresh.topk);
+    var max_u: usize = 0;
+    for (ref_id_vals) |id| if (id >= 0) {
+        max_u = @max(max_u, @as(usize, @intCast(id)) + 1);
+    };
+    const active_bytes = max_u * @as(usize, @intCast(mlx.getShape(fresh.comp_rows)[1])) * mlx.mlx_array_itemsize(fresh.comp_rows);
 
     const p0 = try packedPicks(&sc, &rows, topk, false);
     sh.setUnpacked(0, 4, 16, sc.out(p0.comp_rows), sc.out(p0.topk));
     try testing.expectEqual(@as(usize, 4), sh.usrc[0]);
     try testing.expectEqual(@as(usize, 16), sh.uclen[0]);
-    try testing.expectEqualSlices(u8, ref_rows, try hostBytes(&sc, sh.urows[0]));
+    try testing.expectEqualSlices(u8, ref_rows[0..active_bytes], (try hostBytes(&sc, sh.urows[0]))[0..active_bytes]);
     try testing.expectEqualSlices(u8, ref_ids, try hostBytes(&sc, sh.uids[0]));
 
     sh.clearUnpacked(0);

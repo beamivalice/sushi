@@ -11,7 +11,7 @@ const Io = std.Io;
 const Sha256 = std.crypto.hash.sha2.Sha256;
 
 pub const stamp_dir = ".zig-cache/test-results";
-pub const key_version = "sushi-test-memo-v3\n";
+pub const key_version = "sushi-test-memo-v4\n";
 pub const digest_len = Sha256.digest_length;
 
 pub const EnvPair = struct {
@@ -43,8 +43,6 @@ pub const KeyInputs = struct {
     fixture_digest: [digest_len]u8,
     exe_digest: [digest_len]u8,
     metallib: MetallibState = .unset,
-    mlx_version_digest: ?[digest_len]u8 = null,
-    mlx_lib_digest: ?[digest_len]u8 = null,
     models_dir_digest: ?[digest_len]u8 = null,
     extra_env: []const EnvPair = &.{},
 };
@@ -200,16 +198,6 @@ pub fn computeKey(gpa: Allocator, inputs: KeyInputs) Allocator.Error![digest_len
         .unset => h.update("M0"),
         .dev_null => h.update("MN"),
         .digest => |d| updateLenPrefixed(&h, 'D', &d),
-    }
-    if (inputs.mlx_version_digest) |d| {
-        updateLenPrefixed(&h, 'V', &d);
-    } else {
-        h.update("V0");
-    }
-    if (inputs.mlx_lib_digest) |d| {
-        updateLenPrefixed(&h, 'K', &d);
-    } else {
-        h.update("K0");
     }
     if (inputs.models_dir_digest) |d| {
         updateLenPrefixed(&h, 'P', &d);
@@ -495,80 +483,6 @@ fn hashModelsTree(io: Io, gpa: Allocator, h: *Sha256, dir: Io.Dir, rel_prefix: [
     }
 }
 
-const max_mlx_lib_content_hash_bytes: u64 = 32 * 1024 * 1024;
-
-/// Fingerprints `lib/mlx/lib/*` (sorted entry name, kind, size, mtime, and full SHA-256 content for
-/// regular files `<= 32 MiB`, covering `libmlx.dylib`/`libmlxc.dylib`/`libjaccl.dylib` without
-/// re-hashing the ~191 MiB `mlx.metallib` on every test step).
-/// Returns `null` when `lib/mlx/lib` is absent; errors (fail closed) on broken symlinks or I/O errors.
-pub fn hashMlxLibDir(io: Io, gpa: Allocator, base_dir: Io.Dir, rel_dir: []const u8) !?[digest_len]u8 {
-    var dir = base_dir.openDir(io, rel_dir, .{ .iterate = true, .follow_symlinks = true }) catch |err| switch (err) {
-        error.FileNotFound => return null,
-        else => return err,
-    };
-    defer dir.close(io);
-
-    const EntryMeta = struct {
-        name: []const u8,
-        kind: Io.File.Kind,
-
-        fn lessThan(_: void, a: @This(), b: @This()) bool {
-            return std.mem.order(u8, a.name, b.name) == .lt;
-        }
-    };
-    var entries: std.ArrayList(EntryMeta) = .empty;
-    defer {
-        for (entries.items) |e| gpa.free(e.name);
-        entries.deinit(gpa);
-    }
-    var it = dir.iterate();
-    while (try it.next(io)) |entry| {
-        try entries.append(gpa, .{
-            .name = try gpa.dupe(u8, entry.name),
-            .kind = entry.kind,
-        });
-    }
-    std.mem.sort(EntryMeta, entries.items, {}, EntryMeta.lessThan);
-
-    var h = Sha256.init(.{});
-    h.update("sushi-mlx-lib-v1\n");
-    for (entries.items) |entry| {
-        updateLenPrefixed(&h, 'E', entry.name);
-        h.update(&.{@backingInt(entry.kind)});
-        const st = try dir.statFile(io, entry.name, .{ .follow_symlinks = true });
-        h.update(&.{@backingInt(st.kind)});
-        if (st.kind != .file) continue;
-        var meta_buf: [24]u8 = undefined;
-        std.mem.writeInt(u64, meta_buf[0..8], st.size, .little);
-        std.mem.writeInt(i128, meta_buf[8..24], st.mtime.nanoseconds, .little);
-        h.update(&meta_buf);
-        if (st.size <= max_mlx_lib_content_hash_bytes) {
-            var file = try dir.openFile(io, entry.name, .{});
-            defer file.close(io);
-            var fh = Sha256.init(.{});
-            var rbuf: [64 * 1024]u8 = undefined;
-            var reader = file.reader(io, &rbuf);
-            while (true) {
-                reader.interface.fillMore() catch |err| switch (err) {
-                    error.EndOfStream => break,
-                    error.ReadFailed => return reader.err orelse err,
-                };
-                const chunk = reader.interface.buffered();
-                fh.update(chunk);
-                reader.interface.tossBuffered();
-            }
-            var fdig: [digest_len]u8 = undefined;
-            fh.final(&fdig);
-            updateLenPrefixed(&h, 'C', &fdig);
-        } else {
-            h.update("C0");
-        }
-    }
-    var out: [digest_len]u8 = undefined;
-    h.final(&out);
-    return out;
-}
-
 fn querySysctlString(name: [:0]const u8, buf: []u8) ?[]const u8 {
     if (comptime builtin.os.tag != .macos) return null;
     var len: usize = buf.len;
@@ -609,8 +523,6 @@ pub const InputDigests = struct {
     fixture_digest: [digest_len]u8,
     metallib_path: ?[]const u8,
     metallib: MetallibState,
-    mlx_lib_path: []const u8 = "lib/mlx/lib",
-    mlx_lib_digest: ?[digest_len]u8,
     home: ?[]const u8,
     models_dir_digest: ?[digest_len]u8,
 };
@@ -649,9 +561,6 @@ pub fn verifyInputsUnchanged(io: Io, gpa: Allocator, base_dir: Io.Dir, expected:
     } else .unset;
     if (!metallibStateEql(cur_metallib, expected.metallib)) return false;
 
-    const cur_mlx_lib = hashMlxLibDir(io, gpa, base_dir, expected.mlx_lib_path) catch return false;
-    if (!optDigestEql(cur_mlx_lib, expected.mlx_lib_digest)) return false;
-
     const cur_models = hashModelsDirState(io, gpa, expected.home) catch return false;
     if (!optDigestEql(cur_models, expected.models_dir_digest)) return false;
 
@@ -666,7 +575,6 @@ pub const Memo = struct {
     fixture_digest: [digest_len]u8,
     metallib_path: ?[]const u8,
     metallib: MetallibState,
-    mlx_lib_digest: ?[digest_len]u8,
     home: ?[]const u8,
     models_dir_digest: ?[digest_len]u8,
     key: [digest_len]u8,
@@ -734,13 +642,6 @@ pub const Memo = struct {
             break :blk .{ .digest = hashFile(io, p) catch return null };
         } else .unset;
 
-        const mlx_version_digest: ?[digest_len]u8 = hashFile(io, "lib/mlx/.version") catch |err| switch (err) {
-            error.FileNotFound => null,
-            else => return null,
-        };
-
-        const mlx_lib_digest = hashMlxLibDir(io, gpa, Io.Dir.cwd(), "lib/mlx/lib") catch return null;
-
         const models_dir_digest = hashModelsDirState(io, gpa, home) catch return null;
 
         const key = computeKey(gpa, .{
@@ -755,8 +656,6 @@ pub const Memo = struct {
             .fixture_digest = fixture_digest,
             .exe_digest = exe_digest,
             .metallib = metallib,
-            .mlx_version_digest = mlx_version_digest,
-            .mlx_lib_digest = mlx_lib_digest,
             .models_dir_digest = models_dir_digest,
             .extra_env = extra_env.items,
         }) catch return null;
@@ -774,7 +673,6 @@ pub const Memo = struct {
             .fixture_digest = fixture_digest,
             .metallib_path = metallib_path,
             .metallib = metallib,
-            .mlx_lib_digest = mlx_lib_digest,
             .home = home,
             .models_dir_digest = models_dir_digest,
             .key = key,
@@ -793,7 +691,6 @@ pub const Memo = struct {
             .fixture_digest = self.fixture_digest,
             .metallib_path = self.metallib_path,
             .metallib = self.metallib,
-            .mlx_lib_digest = self.mlx_lib_digest,
             .home = self.home,
             .models_dir_digest = self.models_dir_digest,
         };
@@ -808,8 +705,6 @@ test "computeKey changes on every key field and ignores extra_env ordering" {
     const other_exe: [digest_len]u8 = @splat(2);
     const base_mlib: [digest_len]u8 = @splat(3);
     const other_mlib: [digest_len]u8 = @splat(4);
-    const base_mlx: [digest_len]u8 = @splat(5);
-    const base_mlx_lib: [digest_len]u8 = @splat(9);
     const base_fix: [digest_len]u8 = @splat(6);
     const other_fix: [digest_len]u8 = @splat(7);
     const base_models: [digest_len]u8 = @splat(8);
@@ -826,8 +721,6 @@ test "computeKey changes on every key field and ignores extra_env ordering" {
         .fixture_digest = base_fix,
         .exe_digest = base_exe,
         .metallib = .{ .digest = base_mlib },
-        .mlx_version_digest = base_mlx,
-        .mlx_lib_digest = base_mlx_lib,
         .models_dir_digest = base_models,
         .extra_env = &.{
             .{ .name = "MLX_ENABLE_TF32", .value = "1" },
@@ -880,10 +773,6 @@ test "computeKey changes on every key field and ignores extra_env ordering" {
     try std.testing.expect(!std.mem.eql(u8, &base, &(try computeKey(gpa, mod))));
 
     mod = base_in;
-    mod.mlx_lib_digest = null;
-    try std.testing.expect(!std.mem.eql(u8, &base, &(try computeKey(gpa, mod))));
-
-    mod = base_in;
     mod.fixture_digest = other_fix;
     try std.testing.expect(!std.mem.eql(u8, &base, &(try computeKey(gpa, mod))));
 
@@ -901,10 +790,6 @@ test "computeKey changes on every key field and ignores extra_env ordering" {
 
     mod = base_in;
     mod.metallib = .unset;
-    try std.testing.expect(!std.mem.eql(u8, &base, &(try computeKey(gpa, mod))));
-
-    mod = base_in;
-    mod.mlx_version_digest = null;
     try std.testing.expect(!std.mem.eql(u8, &base, &(try computeKey(gpa, mod))));
 
     mod = base_in;
@@ -1149,29 +1034,7 @@ test "isRelevantEnvName filters volatile runner controls and keeps test-behavior
     try std.testing.expect(!isRelevantEnvName("HOME"));
 }
 
-test "hashMlxLibDir tracks file metadata/content and fails closed on broken symlinks" {
-    const io = std.testing.io;
-    const gpa = std.testing.allocator;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-
-    try std.testing.expectEqual(@as(?[digest_len]u8, null), try hashMlxLibDir(io, gpa, tmp.dir, "lib/mlx/lib"));
-
-    try tmp.dir.createDirPath(io, "lib/mlx/lib");
-    try tmp.dir.writeFile(io, .{ .sub_path = "lib/mlx/lib/libmlx.dylib", .data = "v1" });
-    const d1 = (try hashMlxLibDir(io, gpa, tmp.dir, "lib/mlx/lib")) orelse return error.MissingDigest;
-    const d1_repeat = (try hashMlxLibDir(io, gpa, tmp.dir, "lib/mlx/lib")) orelse return error.MissingDigest;
-    try std.testing.expectEqualSlices(u8, &d1, &d1_repeat);
-
-    try tmp.dir.writeFile(io, .{ .sub_path = "lib/mlx/lib/libmlx.dylib", .data = "v2" });
-    const d2 = (try hashMlxLibDir(io, gpa, tmp.dir, "lib/mlx/lib")) orelse return error.MissingDigest;
-    try std.testing.expect(!std.mem.eql(u8, &d1, &d2));
-
-    try tmp.dir.symLink(io, "missing.dylib", "lib/mlx/lib/broken.dylib", .{});
-    try std.testing.expectError(error.FileNotFound, hashMlxLibDir(io, gpa, tmp.dir, "lib/mlx/lib"));
-}
-
-test "verifyInputsUnchanged detects mutation of exe, fixtures, metallib, mlx_lib, and models_dir" {
+test "verifyInputsUnchanged detects mutation of exe, fixtures, metallib, and models_dir" {
     const io = std.testing.io;
     const gpa = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
@@ -1182,15 +1045,13 @@ test "verifyInputsUnchanged detects mutation of exe, fixtures, metallib, mlx_lib
 
     const exe_path = try std.fs.path.join(gpa, &.{ root_path, "test_exe" });
     defer gpa.free(exe_path);
-    const mlib_path = try std.fs.path.join(gpa, &.{ root_path, "mlx.metallib" });
+    const mlib_path = try std.fs.path.join(gpa, &.{ root_path, "sushi.metallib" });
     defer gpa.free(mlib_path);
     const home_path = try std.fs.path.join(gpa, &.{ root_path, "home" });
     defer gpa.free(home_path);
 
     try tmp.dir.writeFile(io, .{ .sub_path = "test_exe", .data = "exe-v1" });
-    try tmp.dir.writeFile(io, .{ .sub_path = "mlx.metallib", .data = "mlib-v1" });
-    try tmp.dir.createDirPath(io, "lib/mlx/lib");
-    try tmp.dir.writeFile(io, .{ .sub_path = "lib/mlx/lib/libmlx.dylib", .data = "dylib-v1" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "sushi.metallib", .data = "mlib-v1" });
     try tmp.dir.createDirPath(io, "home/.sushi/models/pack");
     try tmp.dir.writeFile(io, .{ .sub_path = "home/.sushi/models/pack/config.json", .data = "{}" });
     try tmp.dir.createDirPath(io, "tests/fixtures");
@@ -1202,7 +1063,6 @@ test "verifyInputsUnchanged detects mutation of exe, fixtures, metallib, mlx_lib
         .fixture_digest = hashFixtures(io, gpa, tmp.dir) orelse return error.MissingFixtureDigest,
         .metallib_path = mlib_path,
         .metallib = .{ .digest = try hashFile(io, mlib_path) },
-        .mlx_lib_digest = try hashMlxLibDir(io, gpa, tmp.dir, "lib/mlx/lib"),
         .home = home_path,
         .models_dir_digest = try hashModelsDirState(io, gpa, home_path),
     };
@@ -1222,15 +1082,9 @@ test "verifyInputsUnchanged detects mutation of exe, fixtures, metallib, mlx_lib
     try std.testing.expect(verifyInputsUnchanged(io, gpa, tmp.dir, snap));
 
     // Mutate metallib.
-    try tmp.dir.writeFile(io, .{ .sub_path = "mlx.metallib", .data = "mlib-v2" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "sushi.metallib", .data = "mlib-v2" });
     try std.testing.expect(!verifyInputsUnchanged(io, gpa, tmp.dir, snap));
-    try tmp.dir.writeFile(io, .{ .sub_path = "mlx.metallib", .data = "mlib-v1" });
-    try std.testing.expect(verifyInputsUnchanged(io, gpa, tmp.dir, snap));
-
-    // Mutate mlx_lib.
-    try tmp.dir.writeFile(io, .{ .sub_path = "lib/mlx/lib/libmlx.dylib", .data = "dylib-v2" });
-    try std.testing.expect(!verifyInputsUnchanged(io, gpa, tmp.dir, snap));
-    try tmp.dir.writeFile(io, .{ .sub_path = "lib/mlx/lib/libmlx.dylib", .data = "dylib-v1" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "sushi.metallib", .data = "mlib-v1" });
     try std.testing.expect(verifyInputsUnchanged(io, gpa, tmp.dir, snap));
 
     // Mutate models_dir.

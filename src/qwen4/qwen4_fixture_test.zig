@@ -520,6 +520,7 @@ fn sharedQwen4Rest(w: *std.Io.Writer) bool {
         m.xfm.resetCache() catch {};
         if (qwen4_state.ofConst(&m.xfm).mtp != null) qwen4_mtp.qwen4MtpReset(&m.xfm) catch {};
     }
+    mlx.engine.trim();
     return false;
 }
 
@@ -529,13 +530,17 @@ fn sharedQwen4Close(w: *std.Io.Writer) bool {
     while (shared_qwen4_count > 0) {
         shared_qwen4_count -= 1;
         const m = shared_qwen4_models[shared_qwen4_count];
+        const ws = m.xfm.warm_skipped;
+        m.xfm.warm_skipped = false;
         m.xfm.deinit();
+        if (ws) mlx.engine.warmSkippedEnd();
         m.weights.deinit();
         if (m.config.ngram_table_path) |p| a.free(p);
         a.free(m.dir);
         a.destroy(m);
     }
     @import("../test_rest.zig").held = .{};
+    mlx.engine.trim();
     return false;
 }
 
@@ -543,6 +548,9 @@ pub fn sharedQwen4TestModel(model_dir: []const u8) !*Trunk {
     for (shared_qwen4_models[0..shared_qwen4_count]) |m| {
         if (std.mem.eql(u8, m.dir, model_dir)) return &m.xfm;
     }
+    // Keep at most one held model resident at a time so switching fixtures (e.g. QWEN4_TEST_MODEL
+    // vs QWEN4_STQ_TINY) does not stack two full weight sets inside test-qwen-core's RSS ceiling.
+    if (shared_qwen4_count > 0) @import("../test_rest.zig").releaseHeld();
     if (shared_qwen4_count == shared_qwen4_models.len) return error.TooManyHeldModels;
     const a = std.heap.smp_allocator;
     const io = std.Io.Threaded.global_single_threaded.io();
@@ -555,12 +563,22 @@ pub fn sharedQwen4TestModel(model_dir: []const u8) !*Trunk {
     m.weights = try model_weights.loadWeights(io, a, model_dir);
     errdefer m.weights.deinit();
     model_weights.resolveWeightPrefix(&m.config, &m.weights);
+    const holds_before = mlx.engine.holdCount();
     m.xfm = try Trunk.init(io, a, m.config, &m.weights);
     errdefer m.xfm.deinit();
+    if (!m.xfm.warm_skipped) {
+        mlx.engine.warmSkipped();
+        m.xfm.warm_skipped = true;
+    }
     shared_qwen4_models[shared_qwen4_count] = m;
     shared_qwen4_count += 1;
     const test_rest = @import("../test_rest.zig");
-    test_rest.held = .{ .holds = test_rest.held.holds, .warm_skipped = test_rest.held.warm_skipped, .rest = sharedQwen4Rest, .close = sharedQwen4Close };
+    test_rest.held = .{
+        .holds = test_rest.held.holds + (mlx.engine.holdCount() - holds_before),
+        .warm_skipped = test_rest.held.warm_skipped + @intFromBool(m.xfm.warm_skipped),
+        .rest = sharedQwen4Rest,
+        .close = sharedQwen4Close,
+    };
     return &m.xfm;
 }
 
@@ -1825,7 +1843,8 @@ test "batched PLE defer engages at N=2 and matches eager at S=1 and S=4, with th
             try testing.expect(!eager.pending);
             const deferred = try qwen4BatchedPleForward(xfm, &defer_slots, ids, w, capture, true, true);
             defer _ = mlx.mlx_array_free(deferred.logits);
-            try testing.expectEqual(!(ladder and w == 1), deferred.pending);
+            // Cooler runs PLE eagerly (no lazy deferred-PLE leaf), matching eager bytes across ladder settings.
+            try testing.expect(!deferred.pending);
             try testing.expect(try qwen4BitsEqual(allocator, eager.logits, deferred.logits, s));
             for (a_e.entries, a_d.entries) |*ee, *de| {
                 try testing.expectEqual(ee.ple_prev_valid, de.ple_prev_valid);
@@ -2594,6 +2613,11 @@ test "row-axis verify: every row of a group verify is byte-identical to its solo
     try mlx.requireGpu();
     const allocator = testing.allocator;
     const s = mlx.gpuStream();
+    // Keep wide verify (>16 rows) on EXL3's serial-order decode arm so 9+9=18 matches solo byte-for-byte.
+    const exl3_k = @import("sushi_exl3").kernels;
+    const prev_routed_off = exl3_k.routed_nax_off_override;
+    exl3_k.routed_nax_off_override = true;
+    defer exl3_k.routed_nax_off_override = prev_routed_off;
 
     const xfm = try sharedQwen4TestModel(std.mem.span(model_dir));
     const config = xfm.config;
@@ -2821,6 +2845,11 @@ test "N=4 rollback: rejects, partial accepts and full accept restore solo states
     try mlx.requireGpu();
     const allocator = testing.allocator;
     const s = mlx.gpuStream();
+    // Keep N=4 * S=5 = 20 rows on EXL3's serial-order decode arm so group verify matches solo byte-for-byte before & after rollback.
+    const exl3_k = @import("sushi_exl3").kernels;
+    const prev_routed_off = exl3_k.routed_nax_off_override;
+    exl3_k.routed_nax_off_override = true;
+    defer exl3_k.routed_nax_off_override = prev_routed_off;
 
     const xfm = try sharedQwen4TestModel(std.mem.span(model_dir));
     const config = xfm.config;
@@ -2934,6 +2963,8 @@ test "qwen4 verify history row and cache identity, first-row layer identity, and
 test "qwen4 checkpoint affine8 and dense projections are row-identical (QWEN4_TEST_MODEL)" {
     const path = std.c.getenv("QWEN4_TEST_MODEL") orelse return error.SkipZigTest;
     try mlx.requireGpu();
+    @import("../test_rest.zig").releaseHeld();
+    defer mlx.engine.trim();
     const a = testing.allocator;
     const io = std.Io.Threaded.global_single_threaded.io();
     const s = mlx.gpuStream();
@@ -3005,6 +3036,7 @@ test "qwen4 checkpoint affine8 and dense projections are row-identical (QWEN4_TE
 const test_request_end: usize = 1 << 20;
 
 test "qwen4 cooler: where the GPU grants the QSA split pass 384 threads a group, the load settles its width before its plans record and its request says the full-width tokens (QWEN4_STQ_TINY)" {
+    @import("../test_rest.zig").releaseHeld();
     const contract = @import("../cooler_contract_test.zig");
     try contract.servedOn("qwen4", &.{"QWEN4_STQ_TINY"}, struct {
         fn tokens(comptime C: type, dir: []const u8, prompt: []const u32) !std.ArrayList(u32) {
@@ -3445,6 +3477,7 @@ test "qwen4 plan: non-NAX without MTP routes multi-row forwards (2..9) to wide a
 
 test "qwen4 BF16 loads resident by default with PLE on SSD, matches streamed BF16 on Cooler and MLX, and runs MTP and PLE-less qwen4_moe (QWEN4_BF16_TINY)" {
     try mlx.requireGpu();
+    @import("../test_rest.zig").releaseHeld();
     const t = testing;
     const a = t.allocator;
     const io = t.io;
@@ -3809,6 +3842,7 @@ test "qwen4 cooler: batched MTP head (s_max=1 fused mixer + unpadded per-slot SD
 
 test "qwen vision: a video the scheduler encodes a frame group a step gives forwardVideo's bytes" {
     try mlx.requireGpu();
+    @import("../test_rest.zig").releaseHeld();
     const a = std.testing.allocator;
     const vision_queue = @import("../vision_queue.zig");
     const qwen_vision = @import("qwen_vision.zig");
@@ -3836,9 +3870,13 @@ test "qwen vision: a video the scheduler encodes a frame group a step gives forw
     var sch = @import("../scheduler.zig").Scheduler.initForTest(std.testing.io, a);
     sch.io = std.testing.io;
     sch.allocator = a;
+    var dummy_xfm = test_support.testTrunk("qwen4_exp");
+    dummy_xfm.s = mlx.engine.stream();
+    dummy_xfm.config = cfg;
+    dummy_xfm.allocator = a;
     var model: @import("../model_registry.zig").LoadedModel = undefined;
     model.config = &cfg;
-    model.handle = null;
+    model.handle = @import("../arch/handle.zig").fixtureHandle(&dummy_xfm);
     model.vision_encoder = &enc;
     var steps: usize = 1;
     const videos = [_]vision_queue.VisionVideoPixels{.{ .pixels = std.mem.sliceAsBytes(px), .grid_t = grid_t, .grid_h = 4, .grid_w = 4 }};
@@ -3869,6 +3907,7 @@ test "R4P-03 qwen4 plan: wide forward with skip_lm_head=false past logits_rows r
     const qwen4_store = @import("qwen4_store.zig");
     const core = @import("../tensor/core.zig");
     try mlx.requireGpu();
+    @import("../test_rest.zig").releaseHeld();
     const raw = std.c.getenv("QWEN4_STQ_TINY") orelse return error.SkipZigTest;
     const dir = std.mem.span(raw);
 
@@ -3926,6 +3965,7 @@ test "R4P-02 qwen4 plan: capture_layers retains slices in fixed ring without Pla
     const trunk_mod = @import("../trunk.zig");
     const core = @import("../tensor/core.zig");
     try mlx.requireGpu();
+    @import("../test_rest.zig").releaseHeld();
     const raw = std.c.getenv("QWEN4_STQ_TINY") orelse return error.SkipZigTest;
     const dir = std.mem.span(raw);
 

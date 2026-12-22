@@ -3028,8 +3028,8 @@ test "ngram EngramStore integration: scan-resistant RowCache, SUSHI_ENGRAM_THREA
 
     const saved_mem = status_mod.shared().total_mem_override;
     defer status_mod.shared().total_mem_override = saved_mem;
-    const saved_threads = engram_store.par_threads_override;
-    defer engram_store.par_threads_override = saved_threads;
+    const saved_threads = engram_store.parThreadsOverride().*;
+    defer engram_store.parThreadsOverride().* = saved_threads;
     const saved_pf = ple_prefill_prefetch_override;
     defer ple_prefill_prefetch_override = saved_pf;
 
@@ -3041,14 +3041,14 @@ test "ngram EngramStore integration: scan-resistant RowCache, SUSHI_ENGRAM_THREA
         defer opened.close();
         opened.disablePageCache();
         try testing.expect(opened.row_cache != null);
-        const core = opened.pool.?.read_pool.core.?;
+        const core = opened.pool.?.read_pool.testImpl().core.?;
         try testing.expectEqual(@as(usize, 0), core.n_workers);
         try testing.expect(core.n_pf_workers == 0);
     }
 
     // 2. Table with 8-row (1-set) scan-resistant RowCache + SUSHI_ENGRAM_THREADS=16 cap.
     ple_prefill_prefetch_override = true;
-    engram_store.par_threads_override = 16;
+    engram_store.parThreadsOverride().* = 16;
     {
         var t = try NgramTable.open(path);
         defer t.close();
@@ -3056,7 +3056,7 @@ test "ngram EngramStore integration: scan-resistant RowCache, SUSHI_ENGRAM_THREA
         try testing.expect(t.enableRowCache(testing.allocator, NgramRowCache.WAYS));
         const cache = t.row_cache.?;
         const pool = t.pool.?;
-        const core = pool.read_pool.core.?;
+        const core = pool.read_pool.testImpl().core.?;
 
         // Fill all 8 cold EMPTY slots immediately on 1st sighting.
         const hot = [_]i64{ 0, 1, 2, 3, 4, 5, 6, 7 };
@@ -3221,8 +3221,8 @@ test "qwen4 quantized NgramTable.open unconditionally sets F_NOCACHE=1 and headr
 
     const saved_mem = status_mod.shared().total_mem_override;
     defer status_mod.shared().total_mem_override = saved_mem;
-    const saved_hook = engram_store.test_hooks.on_fcntl_nocache;
-    defer engram_store.test_hooks.on_fcntl_nocache = saved_hook;
+    const saved_hook = engram_store.testHooks().on_fcntl_nocache;
+    defer engram_store.testHooks().on_fcntl_nocache = saved_hook;
 
     const Hook = struct {
         var called: bool = false;
@@ -3231,7 +3231,7 @@ test "qwen4 quantized NgramTable.open unconditionally sets F_NOCACHE=1 and headr
             if (enable) called = true else saw_false = true;
         }
     };
-    engram_store.test_hooks.on_fcntl_nocache = Hook.on;
+    engram_store.testHooks().on_fcntl_nocache = Hook.on;
 
     const saved_override = NgramTable.page_cache_override;
     defer NgramTable.page_cache_override = saved_override;
@@ -3269,15 +3269,15 @@ test "qwen4 ngram RowCache bill vs runtime parity under --memory-budget-gb tiers
     const gib: u64 = 1 << 30;
     const saved_mem = status_mod.shared().total_mem_override;
     defer status_mod.shared().total_mem_override = saved_mem;
-    const saved_cr = engram_store.cache_rows_override;
-    defer engram_store.cache_rows_override = saved_cr;
+    const saved_cr = engram_store.cacheRowsOverride().*;
+    defer engram_store.cacheRowsOverride().* = saved_cr;
     const saved_pc = NgramTable.page_cache_override;
     defer NgramTable.page_cache_override = saved_pc;
     // Pin page-cache arm off: this test checks F_NOCACHE=1 RowCache bill vs runtime parity.
     NgramTable.page_cache_override = false;
 
     status_mod.shared().total_mem_override = 128 * gib;
-    engram_store.cache_rows_override = null;
+    engram_store.cacheRowsOverride().* = null;
 
     // Pure env helper parity: null falls back to RAM tiers; explicit cache_rows overrides every tier.
     try testing.expectEqual(@as(u64, 0), ngramRowCacheCapRowsWithEnv(24 * gib, .{}));
@@ -3399,7 +3399,7 @@ test "qwen4 ngram RowCache bill vs runtime parity under --memory-budget-gb tiers
     }
 
     // 2. SUSHI_ENGRAM_CACHE_ROWS override (`cache_rows_override = 16`) matches identically across bill & runtime.
-    engram_store.cache_rows_override = 16;
+    engram_store.cacheRowsOverride().* = 16;
     rel.engram_env = engram_store.envOverrides();
     {
         const want_bill_16 = NgramRowCache.bytesFor(16, 320, 0);
@@ -3429,10 +3429,10 @@ test "qwen4 ngram wide bf16 batched RowCache insert populates cache across worke
     const io = std.Io.Threaded.global_single_threaded.io();
     const saved_mem = status_mod.shared().total_mem_override;
     defer status_mod.shared().total_mem_override = saved_mem;
-    const saved_threads = engram_store.par_threads_override;
-    defer engram_store.par_threads_override = saved_threads;
-    const saved_cr = engram_store.cache_rows_override;
-    defer engram_store.cache_rows_override = saved_cr;
+    const saved_threads = engram_store.parThreadsOverride().*;
+    defer engram_store.parThreadsOverride().* = saved_threads;
+    const saved_cr = engram_store.cacheRowsOverride().*;
+    defer engram_store.cacheRowsOverride().* = saved_cr;
     const saved_pc = NgramTable.page_cache_override;
     defer NgramTable.page_cache_override = saved_pc;
     // Pin page-cache arm off: this test checks F_NOCACHE=1 RowCache bill vs runtime parity.
@@ -3499,8 +3499,8 @@ test "qwen4 ngram wide bf16 batched RowCache insert populates cache across worke
     const root_len = try td.dir.realPath(io, &root);
 
     status_mod.shared().total_mem_override = 128 * (@as(u64, 1) << 30);
-    engram_store.par_threads_override = 8;
-    engram_store.cache_rows_override = null;
+    engram_store.parThreadsOverride().* = 8;
+    engram_store.cacheRowsOverride().* = null;
 
     var tbl = try NgramTable.openBf16WithRamBytes(a, root[0..root_len], 128 * (@as(u64, 1) << 30));
     defer tbl.close();
@@ -3591,8 +3591,8 @@ test "qwen4 ngram wide bf16 batched RowCache insert populates cache across worke
         try expectError(error.NgramReadFailed, tbl.gatherBf16Checked(a, &bad_ids, bad_out));
 
         // Zero-cap cache override disables row_cache identically in bill & runtime.
-        engram_store.cache_rows_override = 0;
-        defer engram_store.cache_rows_override = null;
+        engram_store.cacheRowsOverride().* = 0;
+        defer engram_store.cacheRowsOverride().* = null;
         var tbl_zero = try NgramTable.openBf16WithRamBytes(a, root[0..root_len], 128 * (@as(u64, 1) << 30));
         defer tbl_zero.close();
         try testing.expect(tbl_zero.row_cache == null);
@@ -3888,8 +3888,8 @@ test "qwen4 ngram page-cache warm: sharded bf16 warms all shards, respects budge
     defer NgramTable.page_cache_override = saved_override;
     const saved_avail = status_mod.shared().available_mem_override;
     defer status_mod.shared().available_mem_override = saved_avail;
-    const saved_hook = engram_store.test_hooks.on_fcntl_nocache;
-    defer engram_store.test_hooks.on_fcntl_nocache = saved_hook;
+    const saved_hook = engram_store.testHooks().on_fcntl_nocache;
+    defer engram_store.testHooks().on_fcntl_nocache = saved_hook;
 
     const Hook = struct {
         var enabled_true: usize = 0;
@@ -3898,7 +3898,7 @@ test "qwen4 ngram page-cache warm: sharded bf16 warms all shards, respects budge
             if (enable) enabled_true += 1 else enabled_false += 1;
         }
     };
-    engram_store.test_hooks.on_fcntl_nocache = Hook.on;
+    engram_store.testHooks().on_fcntl_nocache = Hook.on;
 
     // 1. Tight --memory-budget-gb caps eligibility even when OS reports ample free RAM.
     NgramTable.page_cache_override = null;

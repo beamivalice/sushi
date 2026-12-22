@@ -505,14 +505,15 @@ test "Flash-Next state: M-RoPE context propagates mrope_base into PositionContex
 
 test "qwen4_state: dense Qwen4 load accepts a disabled indexer with zero compression ratio" {
     const a = std.testing.allocator;
-    const cpu = mlx.mlx_default_cpu_stream_new();
-    defer _ = mlx.mlx_stream_free(cpu);
+    try mlx.requireGpu();
+    const s = mlx.engine.stream();
+    defer _ = mlx.mlx_stream_free(s);
     var weights = @import("../model_weights.zig").Weights.init(a);
     defer weights.deinit();
     inline for (.{ "input_mix_weight_down", "input_mix_weight_up", "hc_norm" }) |part| {
         var w = mlx.mlx_array_new();
         errdefer _ = mlx.mlx_array_free(w);
-        try mlx.check(mlx.mlx_zeros(&w, &[_]c_int{ 1, 1 }, 2, .bfloat16, cpu));
+        try mlx.check(mlx.mlx_zeros(&w, &[_]c_int{ 1, 1 }, 2, .bfloat16, s));
         const name = try a.dupe(u8, "model.hyper_connection_mixer." ++ part ++ ".weight");
         errdefer a.free(name);
         try weights.map.put(name, w);
@@ -531,7 +532,7 @@ test "qwen4_state: dense Qwen4 load accepts a disabled indexer with zero compres
         .weights = &weights,
         .prefix = "model",
         .name_buf = &buf,
-        .s = cpu,
+        .s = s,
         .owned_bf16 = &owned,
     });
     try std.testing.expect(state.model != null);

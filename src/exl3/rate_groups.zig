@@ -2634,8 +2634,15 @@ pub fn groupWindows(s: mlx.mlx_stream, rb: *const Ragged, sorted: mlx.mlx_array,
     const nn = [2]u32{ @intCast(n), @intCast(rb.count) };
     const count = try host_side.made(mlx.mlx_array_new_data(&nn, &.{2}, 1, .uint32));
     defer _ = mlx.mlx_array_free(count);
+    var sorted_u32 = mlx.mlx_array_new();
+    const cast_sorted = mlx.mlx_array_dtype(sorted) != .uint32;
+    defer if (cast_sorted) {
+        _ = mlx.mlx_array_free(sorted_u32);
+    };
+    if (cast_sorted) try mlx.check(mlx.mlx_astype(&sorted_u32, sorted, .uint32, s));
+    const eids_in = if (cast_sorted) sorted_u32 else sorted;
     const kernel = try kernels.getNamedKernel(&group_window_kernel, "sushi_exl3_rg_windows", &.{ "eids", "order", "count", "meta" }, &.{ "starts", "nlives", "inverse", "local" }, rg_kernels.GROUP_WINDOW_SOURCE, "");
-    const ov = try kernels.applyOuts(s, kernel, &.{ sorted, order, count, rb.meta }, cfg, 4);
+    const ov = try kernels.applyOuts(s, kernel, &.{ eids_in, order, count, rb.meta }, cfg, 4);
     defer _ = mlx.mlx_vector_array_free(ov);
     var out: GroupWindows = .{ .starts = .{ .ctx = null }, .nlives = .{ .ctx = null }, .inverse = .{ .ctx = null }, .local = .{ .ctx = null }, .per_all = per_all, .n = n };
     errdefer for ([_]mlx.mlx_array{ out.starts, out.nlives, out.inverse, out.local }) |a| {

@@ -232,7 +232,7 @@ pub fn gatherQmm(sc: *Scope, x: A, b: Bank, idx: A) !A {
     var o = mlx.mlx_array_new();
     // A dense bank (tests: the decoded twin of a trellis pack).
     if (b.s.ctx == null) return sc.res(mlx.mlx_gather_mm(&o, x, try sc.transpose(b.w, &.{ 0, 2, 1 }), none, idx, false, sc.s), &o);
-    if (shared().exact_matmul) {
+    if (shared().exact_matmul or mlx.mlx_array_dtype(x) == .float32) {
         const w = try sc.transpose(try dequant(sc, b.w, b.s, 4, "mxfp4", mlx.mlx_array_dtype(x)), &.{ 0, 2, 1 });
         return sc.res(mlx.mlx_gather_mm(&o, x, w, none, idx, false, sc.s), &o);
     }

@@ -1290,6 +1290,8 @@ pub fn draftMeasuredSampled(
     draft_sample: DraftSample,
     meter: ?*@import("../round_meter.zig").RoundMeter,
 ) !Draft {
+    const exact_f32 = if (w_mod.shared().exact_matmul) mlx.engine.exactF32() else null;
+    defer if (exact_f32) |ex| ex.end();
     const width = @min(m.cfg.dspark.block, limit orelse m.cfg.dspark.block);
     transient_peak.begin();
     defer transient_peak.end(.draft, width, null);
@@ -1297,6 +1299,8 @@ pub fn draftMeasuredSampled(
 }
 
 fn draftMeasuredWith(m: *Model, t1: u32, heads_wanted: Heads, limit: ?u32, meter: ?*@import("../round_meter.zig").RoundMeter, warm_engram: bool) !Draft {
+    const exact_f32 = if (w_mod.shared().exact_matmul) mlx.engine.exactF32() else null;
+    defer if (exact_f32) |ex| ex.end();
     const width = @min(m.cfg.dspark.block, limit orelse m.cfg.dspark.block);
     transient_peak.begin();
     defer transient_peak.end(.draft, width, null);
@@ -2195,6 +2199,8 @@ fn prefetchStateEngram(m: *Model, st: *const State, ids: []const u32) !?*engram.
 /// DSpark rows, no head. A caller that takes a restore point at this boundary, or whose next chunk is no wider than the
 /// window, must not use it: the rings it leaves are not the ones the window reads.
 pub fn extendState(m: *Model, ids: []const u32, span: usize, vision: ?VisionRows, ahead: []const u32) !void {
+    const exact_f32 = if (w_mod.shared().exact_matmul) mlx.engine.exactF32() else null;
+    defer if (exact_f32) |ex| ex.end();
     const split = m.ced_split orelse return error.Dsv41NoCedSplit;
     errdefer m.dropAhead();
     defer m.dropDraftEngramWarm();

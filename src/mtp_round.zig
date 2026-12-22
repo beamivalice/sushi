@@ -2670,7 +2670,7 @@ test "batched corrections read only 1+m rows of a group-padded verify block" {
     defer _ = mlx.mlx_array_free(d1);
     const drafts = [_]mlx.mlx_array{ d0, d1 };
 
-    var g = try mtpBatchedAcceptGraph(probs_all, &drafts, null, 2, .{}, s);
+    var g = try mtpBatchedAcceptGraph(probs_all, &drafts, null, 2, .{ .draw_root = 1 }, s);
     defer g.deinit();
     try mlx.check(mlx.mlx_array_eval(g.corr_samples));
     const corr = mlx.mlx_array_data_int32(g.corr_samples) orelse return error.InvalidDtype;
@@ -3333,7 +3333,7 @@ test "batched corrections: point-mass residuals sample deterministically, accept
     const drafts = [_]mlx.mlx_array{ d0, d1 };
 
     // Greedy proposals (q == null): one-hot residuals.
-    var g = try mtpBatchedAcceptGraph(probs_all, &drafts, null, 2, .{}, s);
+    var g = try mtpBatchedAcceptGraph(probs_all, &drafts, null, 2, .{ .draw_root = 1 }, s);
     defer g.deinit();
     try mlx.check(mlx.mlx_array_eval(g.corr_samples));
     const corr = mlx.mlx_array_data_int32(g.corr_samples) orelse return error.InvalidDtype;
@@ -3356,7 +3356,7 @@ test "batched corrections: point-mass residuals sample deterministically, accept
     const q1 = mlx.mlx_array_new_data(&q_data1, &q_shape, 2, .float32);
     defer _ = mlx.mlx_array_free(q1);
     const qs = [_]mlx.mlx_array{ q0, q1 };
-    var gs = try mtpBatchedAcceptGraph(probs_all, &drafts, &qs, 2, .{}, s);
+    var gs = try mtpBatchedAcceptGraph(probs_all, &drafts, &qs, 2, .{ .draw_root = 1 }, s);
     defer gs.deinit();
     try mlx.check(mlx.mlx_array_eval(gs.corr_samples));
     const corr2 = mlx.mlx_array_data_int32(gs.corr_samples) orelse return error.InvalidDtype;
@@ -3388,13 +3388,13 @@ test "seeded MTP draft and correction draws replay despite unrelated MLX random 
     var runs: [2][16][3]i32 = undefined;
     for (&runs) |*run| {
         for (run, 0..) |*out, index| {
-            const draft_params = sampler.SamplingParams{ .seed = 0xC0FFEE, .draw = @as(u64, @intCast(index)) * 2 };
+            const draft_params = sampler.SamplingParams{ .seed = 0xC0FFEE, .draw_root = 0xC0FFEE, .draw = @as(u64, @intCast(index)) * 2 };
             const lazy_draft = try sampler.sampleFromProbsLazy(q, draft_params, s);
             defer _ = mlx.mlx_array_free(lazy_draft);
             try mlx.check(mlx.mlx_array_eval(lazy_draft));
             try mlx.check(mlx.mlx_array_item_int32(&out[0], lazy_draft));
 
-            const correction_params = sampler.SamplingParams{ .seed = 0xC0FFEE, .draw = draft_params.draw + 1 };
+            const correction_params = sampler.SamplingParams{ .seed = 0xC0FFEE, .draw_root = 0xC0FFEE, .draw = draft_params.draw + 1 };
             var graph = try mtpBatchedAcceptGraph(p, &drafts, null, 1, correction_params, s);
             defer graph.deinit();
             try mlx.check(mlx.mlx_array_eval(graph.corr_samples));
@@ -3405,7 +3405,7 @@ test "seeded MTP draft and correction draws replay despite unrelated MLX random 
 
         // A seeded replay must not depend on unrelated requests consuming the
         // process-global MLX RNG between runs.
-        const unrelated = try sampler.sampleFromProbsLazy(q, sampler.SamplingParams{}, s);
+        const unrelated = try sampler.sampleFromProbsLazy(q, sampler.SamplingParams{ .draw_root = 0xBEEF }, s);
         defer _ = mlx.mlx_array_free(unrelated);
         try mlx.check(mlx.mlx_array_eval(unrelated));
     }
@@ -3820,7 +3820,7 @@ test "MTP proof-anchored: third_pad_bypassed, missing_reset, and safe zero-resid
     defer _ = mlx.mlx_array_free(d1);
     const drafts = [_]mlx.mlx_array{ d0, d1 };
 
-    var g = try mtpBatchedAcceptGraph(probs_all, &drafts, null, 2, .{ .temperature = 1.0, .seed = 42 }, s);
+    var g = try mtpBatchedAcceptGraph(probs_all, &drafts, null, 2, .{ .temperature = 1.0, .seed = 42, .draw_root = 42 }, s);
     defer g.deinit();
     try mlx.check(mlx.mlx_array_eval(g.corr_samples));
     const corr = mlx.mlx_array_data_int32(g.corr_samples) orelse return error.InvalidDtype;
@@ -3835,6 +3835,6 @@ test "MTP proof-anchored: third_pad_bypassed, missing_reset, and safe zero-resid
     defer _ = mlx.mlx_array_free(p_arr);
     const q_arr = mlx.mlx_array_new_data(&pt, &row_shape, 2, .float32);
     defer _ = mlx.mlx_array_free(q_arr);
-    const tok = try sampler.sampleResidual(p_arr, q_arr, .{ .temperature = 1.0, .seed = 7 }, s);
+    const tok = try sampler.sampleResidual(p_arr, q_arr, .{ .temperature = 1.0, .seed = 7, .draw_root = 7 }, s);
     try testing.expectEqual(@as(u32, 3), tok);
 }

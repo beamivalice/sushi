@@ -10,7 +10,7 @@
 #                             (default auto: derived from the budget: >= 144 GiB -> 200g, >= 64 GiB -> 80g, < 64 -> 32g)
 #   --continue <prior-ref>    reuses a prior gate run's per-test results for every test run step whose key is the
 #                             same (tests/lib/test_keys.py: its binary's code and data, its env, sushi.metallib and
-#                             src/tensor/metallib/*.h when the step uses it, the box, lib/mlx, tracked runtime test
+#                             src/tensor/metallib/*.h when the step uses it, the box, tracked runtime test
 #                             fixtures under src/**/fixtures/**, src/bento/calib/**, tests/fixtures/**, and external
 #                             fixture folders) and that ended whole there; every other step runs, the front-end build
 #                             (install, lint, ubench, test-build, test-plan) and the guards always; the record names the reuse
@@ -28,8 +28,7 @@
 # this gate; one a stopped gate left is removed, and the gate says so.
 # Every zig build keeps its local cache in <gate dir>/zig-cache, so a fresh worktree is not a cold build; after a
 # toolchain or SDK change remove it (configure-time output is cached).
-# The worktree borrows this checkout's .zig-toolchain, lib/mlx (after verifying lib/mlx/.version matches the gated
-# commit's submodule pins), and lib/mlx-src/mlx (symlinks). Inherited SUSHI_TEST_* env vars are scrubbed before running
+# The worktree borrows this checkout's .zig-toolchain (symlink). Inherited SUSHI_TEST_* env vars are scrubbed before running
 # the suite (SUSHI_GATE_* vars are preserved); SUSHI_GATE_MIN_TESTS (default 1000) sets the minimum passed-test floor.
 # SUSHI_GATE_PYTHON names the python3 the hermetic guards run with (default: python3 on PATH); it must have PyYAML,
 # since the guards fail on its skip.

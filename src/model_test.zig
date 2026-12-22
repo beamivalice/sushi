@@ -992,11 +992,11 @@ test "qwen resident bill: the tower bills as affine 8-bit codes, and as stored u
     const dir = path_buf[0..path_len];
     const common = @import("vision_common.zig");
     const quantized = try streamingResidentSplit(io, t.allocator, dir, &.{ .expert_layout = .bf16_fused });
-    try t.expectEqual(common.quantizedBytes(384, 128, 128), quantized.vision);
+    try t.expectEqual(common.quantizedHeldBytes(384, 128, 128, true), quantized.vision);
     common.shared().vision_bf16 = true;
     defer common.shared().vision_bf16 = false;
     const kept = try streamingResidentSplit(io, t.allocator, dir, &.{ .expert_layout = .bf16_fused });
-    try t.expectEqual(@as(u64, 98304), kept.vision);
+    try t.expectEqual(expert_io.pageRoundUp(98304), kept.vision);
 }
 
 test "real qwen streaming resident estimate is trunk plus MTP only" {
@@ -1117,7 +1117,11 @@ test "ModelConfig.longCtxGated: the long-context blast radius is ONE predicate, 
     try t.expect(qwen4.longCtxGated());
     try t.expect(qwen4.ssdFirstCapable());
 
-    for ([_][]const u8{ "deepseek_v41", "step5_vl", "not_a_served_arch" }) |mt| {
+    var step5 = ModelConfig{ .model_type = "step5_vl" };
+    try t.expect(!step5.longCtxGated());
+    if (registry.ofModelType("step5_vl") != null) try t.expect(step5.ssdFirstCapable());
+
+    for ([_][]const u8{ "deepseek_v41", "not_a_served_arch" }) |mt| {
         var cfg = ModelConfig{ .model_type = mt };
         try t.expect(!cfg.longCtxGated());
         try t.expect(!cfg.ssdFirstCapable());
@@ -1773,10 +1777,9 @@ test "a shard loads only when one of its tensors survives the filter" {
     }
 }
 
-test "wrapOwned: an empty region is refused as OwnedImportCopied and the owned bytes return" {
+test "wrapOwned: a page-aligned region and a zero-element region wrap zero-copy and return owned bytes on free" {
     try mlx.requireGpu();
     const start = model.shared().owned_bytes.load(.monotonic);
-    const refused = model.shared().refused_imports.load(.monotonic);
     const spans_start = ownedRegionCount();
 
     // The control: a page-aligned region is imported as it is.
@@ -1789,12 +1792,15 @@ test "wrapOwned: an empty region is refused as OwnedImportCopied and the owned b
     try testing.expectEqual(start, model.shared().owned_bytes.load(.monotonic));
     try testing.expectEqual(spans_start, ownedRegionCount());
 
-    // Empty.
+    // Cooler wraps a zero-element shape over the page-aligned region zero-copy and releases it cleanly on free.
     var empty: ?*MappedRegion = try ownedRegion(1);
-    try expectError(error.OwnedImportCopied, wrapOwned(&empty, &.{0}, .uint8));
+    const kept_empty = try wrapOwned(&empty, &.{0}, .uint8);
     try testing.expect(empty == null);
+    try testing.expect(ownsPointer(mlx.mlx_array_data_uint8(kept_empty)));
+    try testing.expectEqual(start + expert_io.pageRoundUp(1), model.shared().owned_bytes.load(.monotonic));
+    _ = mlx.mlx_array_free(kept_empty);
     try testing.expectEqual(start, model.shared().owned_bytes.load(.monotonic));
-    try testing.expectEqual(refused + 1, model.shared().refused_imports.load(.monotonic));
+    try testing.expectEqual(spans_start, ownedRegionCount());
 }
 
 test "ownInPlace: a weight built in the engine's pool moves into an owned region, its views read the same bytes, and the pool takes its buffer back" {
@@ -2240,6 +2246,7 @@ test "effort table: the file's default word outranks the built-in one, --think o
 }
 
 fn pinValue(w: *std.Io.Writer, comptime T: type, v: T, d: ?T, name: []const u8) !void {
+    @setEvalBranchQuota(10_000);
     switch (@typeInfo(T)) {
         .int, .bool => if (d == null or d.? != v) try w.print("{s}={}\n", .{ name, v }),
         .float => {
@@ -2265,9 +2272,22 @@ fn pinValue(w: *std.Io.Writer, comptime T: type, v: T, d: ?T, name: []const u8) 
             var buf: [192]u8 = undefined;
             const sub = try std.fmt.bufPrint(&buf, "{s}{s}{s}", .{ name, if (name.len > 0) "." else "", f });
             // The parse's wide arms guess this GPU's class (`gemmNaxOn`): a box-dependent value, never the config text's;
-            // a load's ledger is the load's, set after the parse.
-            if (comptime !std.mem.eql(u8, f, "arch") and !std.mem.eql(u8, f, "wide_arms") and !std.mem.eql(u8, f, "static_ledger"))
+            // a load's ledger is the load's, set after the parse. `own_cfg` unboxes the active arch's `OwnConfig`
+            // under its arch tag name (matching the committed pins).
+            if (comptime T == ModelConfig and std.mem.eql(u8, f, "own_cfg")) {
+                const tags = comptime std.meta.tags(registry.Tag);
+                inline for (0..tags.len) |ti| {
+                    const t = comptime tags[ti];
+                    const Mod = registry.Mod(t);
+                    if (comptime @hasDecl(Mod, "OwnConfig")) {
+                        if (v.ownConfig(Mod.OwnConfig)) |own| {
+                            try pinValue(w, Mod.OwnConfig, own.*, null, @tagName(t));
+                        }
+                    }
+                }
+            } else if (comptime !std.mem.eql(u8, f, "arch") and !std.mem.eql(u8, f, "wide_arms") and !std.mem.eql(u8, f, "static_ledger")) {
                 try pinValue(w, @FieldType(T, f), @field(v, f), if (d) |dd| @field(dd, f) else null, sub);
+            }
         },
         .@"union" => try w.print("{s}={any}\n", .{ name, v }),
         else => @compileError("pinValue: " ++ @typeName(T)),

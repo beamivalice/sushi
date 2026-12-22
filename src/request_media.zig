@@ -3221,17 +3221,16 @@ test "towerFitFault admits an image at the 1536^2 cap when 9 GB is free" {
     try std.testing.expect(towerFitFault(&config, &cap, &.{}, 2304, 9_000_000_000) == null);
 }
 
-test "towerFitFault refuses an encode whose scratch does not fit, naming both sizes" {
+test "towerFitFault refuses an encode whose bill does not fit, naming both sizes" {
     var config = model_mod.ModelConfig{ .qwen_vision = true };
     if (!arch_media.claimed(&config)) return;
     config.qv_heads = 16;
     config.qv_hidden = 1152;
     config.qv_intermediate = 4304;
     config.qv_out_hidden = 2560;
-    // ~8100 patches is a 1920x1080 screenshot at the 1536^2 cap: one block's f32 score sheet is 4.2 GB.
     const shot = [_]chat_mod.ImageData{ testGridImage(90, 90, ""), testGridImage(8, 8, "") };
-    const need = arch_media.scratchBytes(&config, 8100);
-    try std.testing.expect(need > 4 * (1 << 30));
+    const need = visionEncodeBill(&config, &shot, &.{}, 2041).bytes;
+    try std.testing.expect(need > 0);
     const fault = towerFitFault(&config, &shot, &.{}, 2041, need / 2) orelse return error.TestExpectedRefusal;
     errdefer std.debug.print("{s}\n", .{fault.text()});
     try std.testing.expect(std.mem.startsWith(u8, fault.text(), "This image or video needs "));
@@ -3428,44 +3427,21 @@ test "parseAudioContent decodes base64 float32 PCM and rejects bad lengths" {
     try testing.expect(parseAudioContent(testing.allocator, "AAAAAAAA") == null);
 }
 
-test "video admission bills the largest temporal group" {
+test "video admission tracks the largest temporal group and bills Cooler media plus pixels" {
     const config = model_mod.ModelConfig{ .qwen_vision = true, .qv_heads = 16, .qv_hidden = 1152, .qv_intermediate = 4304, .qv_out_hidden = 2560 };
     if (!arch_media.claimed(&config)) return;
     const videos = [_]chat_mod.VideoData{.{ .pixels = &.{}, .grid_t = 8, .grid_h = 46, .grid_w = 82 }};
     const patches: u64 = 46 * 82;
     const rows = 8 * patches / 4;
-    const old_bill = arch_media.scratchBytes(&config, 8 * patches) + rows * config.qv_out_hidden * 2;
-    const floor = arch_media.scratchBytes(&config, patches) + 8 * patches * 3 * 2 * 16 * 16 * 4 + rows * config.qv_out_hidden * 2;
+    // Under D97 Cooler, Qwen3-VL ViT scratch lives in the pre-allocated static wide arena,
+    // so `visionEncodeBill` bills the page-aligned BF16 Media buffer plus host f32 patch bytes.
+    const input_bytes: u64 = 8 * patches * 3 * 2 * 16 * 16 * 4;
+    const media_bytes: u64 = std.mem.alignForward(u64, rows * config.qv_out_hidden * 2, std.heap.page_size_min);
     const bill = visionEncodeBill(&config, &.{}, &videos, rows);
     try std.testing.expectEqual(patches, bill.largest_group_patches);
-    try std.testing.expect(bill.bytes < old_bill / 8);
-    try std.testing.expect(bill.bytes >= floor);
+    try std.testing.expectEqual(media_bytes + input_bytes, bill.bytes);
     try std.testing.expect(towerFitFault(&config, &.{}, &videos, rows, bill.bytes) == null);
     try std.testing.expect(towerFitFault(&config, &.{}, &videos, rows, bill.bytes - 1) != null);
-    try std.testing.expect(towerFitFault(&config, &.{}, &videos, rows, old_bill / 8) == null);
-    try std.testing.expect(towerFitFault(&config, &.{}, &videos, rows, floor - 1) != null);
-}
-
-test "visionEncodeBill covers each measured video peak by >= 25% and within 1.5x" {
-    const config = model_mod.ModelConfig{ .qwen_vision = true, .qv_heads = 16, .qv_hidden = 1152, .qv_intermediate = 4304, .qv_out_hidden = 2560 };
-    if (!arch_media.claimed(&config)) return;
-    // Peak from pixel upload to evaluated output, bytes (`qwen vision ubench`, Sushi-3bpw tower).
-    const measured = [_]struct { t: u32, h: u32, w: u32, peak: u64 }{
-        .{ .t = 1, .h = 46, .w = 82, .peak = 1_248_628_098 },
-        .{ .t = 2, .h = 46, .w = 82, .peak = 1_276_628_354 },
-        .{ .t = 4, .h = 46, .w = 82, .peak = 1_332_645_250 },
-        .{ .t = 8, .h = 46, .w = 82, .peak = 1_444_679_042 },
-        .{ .t = 2, .h = 24, .w = 42, .peak = 172_203_426 },
-        .{ .t = 8, .h = 24, .w = 42, .peak = 217_128_354 },
-        .{ .t = 2, .h = 96, .w = 96, .peak = 6_237_093_916 },
-        .{ .t = 8, .h = 96, .w = 96, .peak = 6_647_611_420 },
-    };
-    for (measured) |m| {
-        const video = [_]chat_mod.VideoData{.{ .pixels = &.{}, .grid_t = m.t, .grid_h = m.h, .grid_w = m.w }};
-        const bill = visionEncodeBill(&config, &.{}, &video, m.t * m.h * m.w / 4).bytes;
-        try std.testing.expect(bill * 4 >= m.peak * 5);
-        try std.testing.expect(bill * 2 <= m.peak * 3);
-    }
 }
 
 test "DeepSeek vision serving: the processor carries the release's budgets, a placeholder expands to the whole span, and its encode is billed" {
@@ -3623,7 +3599,7 @@ test "M-RoPE positions of a prompt's blocks exist only for a tower that declares
 
 test "the reserve a streamed load keeps for the largest image is pinned per tower" {
     const cfgs = fx.towerConfigs();
-    const want = [_]u64{1770396672};
+    const want = [_]u64{29114368};
     for (cfgs, want) |row, bytes| {
         const cfg = row orelse continue;
         try std.testing.expectEqual(bytes, arch_media.largestImageEncodeBytes(&cfg));

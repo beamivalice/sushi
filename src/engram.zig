@@ -2284,7 +2284,7 @@ test "engram: warm TP staging dequantizes to the same bytes as a table read" {
             fn gather(ctx: ?*anyopaque, gpa: std.mem.Allocator, vote: []const u8, max_peer_bytes: usize, offsets: *[8]usize, lens: *[8]usize) ![]u8 {
                 try testing.expectEqual(@as(usize, 1), max_peer_bytes);
                 const peers: *const u32 = @ptrCast(@alignCast(ctx.?));
-                try testing.expectEqualSlices(u8, &.{@backingInt(ShardExchange.Status.deferred_warm)}, vote);
+                try testing.expectEqualSlices(u8, &.{@backingInt(ShardStatus.deferred_warm)}, vote);
                 const out = try gpa.alloc(u8, peers.*);
                 @memset(out, vote[0]);
                 for (0..peers.*) |i| {
@@ -4321,7 +4321,7 @@ test "engram: sharded exchange preserves EngramReadTimeout and OutOfMemory acros
             if (self.inject_err) |e| return e;
             const out = try gpa.alloc(u8, 2);
             out[0] = local[0];
-            out[1] = @backingInt(ShardExchange.Status.cold);
+            out[1] = @backingInt(ShardStatus.cold);
             offsets[0] = 0;
             offsets[1] = 1;
             lens[0] = 1;
@@ -4349,7 +4349,7 @@ test "engram: sharded exchange preserves EngramReadTimeout and OutOfMemory acros
         pf.abandoned.store(true, .release);
         try expectError(error.EngramReadTimeout, pf.exchangeSharded(0, 0, 0));
         try testing.expectEqual(@as(usize, 1), mock.votes_seen);
-        try testing.expectEqual(@backingInt(ShardExchange.Status.failed), mock.last_vote);
+        try testing.expectEqual(@backingInt(ShardStatus.failed), mock.last_vote);
     }
 
     const NthFailAlloc = struct {
@@ -4390,7 +4390,7 @@ test "engram: sharded exchange preserves EngramReadTimeout and OutOfMemory acros
         var ffa: NthFailAlloc = .{ .parent = testing.allocator, .fail_at = 0 };
         try expectError(error.OutOfMemory, shard.exchange(&table, ffa.allocator(), ex));
         try testing.expectEqual(@as(usize, 1), mock.votes_seen);
-        try testing.expectEqual(@backingInt(ShardExchange.Status.failed), mock.last_vote);
+        try testing.expectEqual(@backingInt(ShardStatus.failed), mock.last_vote);
     }
 
     // 3. OOM inside Shard.fill's `.prepare` fallback (`Stripe.init`) must preserve error.OutOfMemory after voting .failed.
@@ -4404,7 +4404,7 @@ test "engram: sharded exchange preserves EngramReadTimeout and OutOfMemory acros
         var ffa: NthFailAlloc = .{ .parent = testing.allocator, .fail_at = 3 };
         try expectError(error.OutOfMemory, shard.exchange(&table, ffa.allocator(), ex));
         try testing.expectEqual(@as(usize, 2), mock.votes_seen);
-        try testing.expectEqual(@backingInt(ShardExchange.Status.failed), mock.last_vote);
+        try testing.expectEqual(@backingInt(ShardStatus.failed), mock.last_vote);
     }
 
     // 4. A transport failure during the `.failed` vote still propagates (e.g. error.TpLost).

@@ -577,13 +577,13 @@ test "f32 gemv rows retain every serial MLX gemv output bit on a transposed weig
         var wb = mlx.mlx_array_new();
         defer _ = mlx.mlx_array_free(wb);
         try mlx.check(mlx.mlx_astype(&wb, raw, .bfloat16, s));
-        var wt = mlx.mlx_array_new();
-        defer _ = mlx.mlx_array_free(wt);
-        try mlx.check(mlx.mlx_transpose(&wt, wb, s));
-        // The served router: a bf16 [out, in] weight transposed at load, then widened to f32.
+        // The served router: a bf16 [out, in] weight widened to f32, then transposed to [K, N] strides [1, K].
+        var wf = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(wf);
+        try mlx.check(mlx.mlx_astype(&wf, wb, .float32, s));
         var w = mlx.mlx_array_new();
         defer _ = mlx.mlx_array_free(w);
-        try mlx.check(mlx.mlx_astype(&w, wt, .float32, s));
+        try mlx.check(mlx.mlx_transpose(&w, wf, s));
         try mlx.check(mlx.mlx_array_eval(w));
         for (2..9) |rows| {
             const xh = try a.alloc(f32, rows * @as(usize, @intCast(k)));
@@ -656,30 +656,9 @@ test "denseMatmul declines rows==1 to native gemv/dot_product and serves multi-r
     try std.testing.expectEqual(@as(c_int, 3), mlx.getShape(out)[1]);
     try std.testing.expectEqual(n, mlx.getShape(out)[2]);
 
-    // Legacy MLX stream preserves its 32-row ceiling (33, 48, 64 decline to null).
-    for ([_]usize{ 33, 48, 64 }) |rows| {
-        const xbh = try a.alloc(u16, rows * @as(usize, @intCast(k)));
-        defer a.free(xbh);
-        @memset(xbh, 0x3c00);
-        const xb = mlx.mlx_array_new_data(xbh.ptr, &.{ 1, @intCast(rows), k }, 3, .bfloat16);
-        defer _ = mlx.mlx_array_free(xb);
-        try std.testing.expect((try denseMatmul(s, xb, w)) == null);
-    }
-
     // Cooler stream accepts 33, 48, 64 (hitting mtp_dense_rows) and declines 65.
-    const test_support = @import("test_support.zig");
-    const was = mlx.engine.enabled;
-    mlx.engine.enabled = true;
-    defer test_support.restoreEngine(was);
-    const es = mlx.engine.stream();
-    const scope = mlx.engine.enter(es);
+    const scope = mlx.engine.enter(s);
     defer scope.end();
-    const raw_e = try mlx.newData(wh.ptr, &.{ n, k }, .bfloat16);
-    defer _ = mlx.mlx_array_free(raw_e);
-    var we = mlx.mlx_array_new();
-    defer _ = mlx.mlx_array_free(we);
-    try mlx.check(mlx.mlx_transpose_axes(&we, raw_e, &.{ 1, 0 }, 2, es));
-    try mlx.check(mlx.mlx_array_eval(we));
 
     for ([_]usize{ 33, 48, 64 }) |rows| {
         const xbh = try a.alloc(u16, rows * @as(usize, @intCast(k)));
@@ -688,7 +667,7 @@ test "denseMatmul declines rows==1 to native gemv/dot_product and serves multi-r
         const xb = try mlx.newData(xbh.ptr, &.{ 1, @intCast(rows), k }, .bfloat16);
         defer _ = mlx.mlx_array_free(xb);
         const before = dense_rows.calls[0];
-        const y = (try denseMatmul(es, xb, we)) orelse return error.DenseMatmulDeclined;
+        const y = (try denseMatmul(s, xb, w)) orelse return error.DenseMatmulDeclined;
         defer _ = mlx.mlx_array_free(y);
         try std.testing.expect(dense_rows.calls[0] > before);
         try std.testing.expectEqual(@as(c_int, @intCast(rows)), mlx.getShape(y)[1]);
@@ -698,7 +677,7 @@ test "denseMatmul declines rows==1 to native gemv/dot_product and serves multi-r
     @memset(x65h, 0x3c00);
     const x65 = try mlx.newData(x65h.ptr, &.{ 1, 65, k }, .bfloat16);
     defer _ = mlx.mlx_array_free(x65);
-    try std.testing.expect((try denseMatmul(es, x65, we)) == null);
+    try std.testing.expect((try denseMatmul(s, x65, w)) == null);
 }
 
 test "Cooler affine8 tile pre-warms sibling M=2..64 PSOs before seal (zero late pipelines)" {

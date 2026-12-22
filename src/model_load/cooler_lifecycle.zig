@@ -28,7 +28,6 @@ const log = @import("../log.zig");
 const arch_config = @import("../arch/config.zig");
 const arch_handle = @import("../arch/handle.zig");
 const arch_load = @import("../arch/handle.zig");
-const arch_serve = @import("../arch/handle.zig");
 const arch_media = @import("../arch/media.zig");
 const arch_cooler = @import("../arch/handle.zig");
 const cooler_pipelines = @import("../arch/cooler_pipelines.zig");
@@ -326,7 +325,7 @@ pub const LoadTransaction = struct {
             self.cooler_manifest_settled = false;
         } else if (self.pool_capped) {
             if (self.rollback_trace) |tr| tr.record(.pool_cap);
-            arch_serve.unloadModel(self.config);
+            arch_cooler.abortFailedLoad(self.config, false);
             self.pool_capped = false;
         }
         if (self.expert_source_assigned) {

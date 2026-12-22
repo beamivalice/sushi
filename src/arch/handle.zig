@@ -915,89 +915,78 @@ pub fn sharesReadonly(s: *const State) bool {
     return false;
 }
 
+fn stateTag(t: *const Trunk) ?Tag {
+    return t.arch_state.tag orelse arch_config.tagOf(&t.config);
+}
+
 pub fn compile(t: *Trunk, set: CompileSet) void {
-    for (vtable.all()) |vt| {
-        if (vt.state.compile) |f| f(t, set);
-    }
+    const tag = stateTag(t) orelse return;
+    if (vtable.get(tag).state.compile) |f| f(t, set);
 }
 
 pub fn applyHeadKvQuant(t: *Trunk, kv: trunk_mod.KVQuantConfig) !void {
-    for (vtable.all()) |vt| {
-        if (vt.state.apply_head_kv_quant) |f| try f(t, kv).unwrap();
-    }
+    const tag = stateTag(t) orelse return;
+    if (vtable.get(tag).state.apply_head_kv_quant) |f| try f(t, kv).unwrap();
 }
 
 pub fn buildDraftRerank(t: *Trunk) !bool {
-    for (vtable.all()) |vt| {
-        if (vt.state.build_draft_rerank) |f| {
-            if (try f(t).unwrap()) return true;
-        }
-    }
+    const tag = stateTag(t) orelse return false;
+    if (vtable.get(tag).state.build_draft_rerank) |f| return try f(t).unwrap();
     return false;
 }
 
 pub fn draftShortlists(t: *Trunk, x: mlx.mlx_array, suppress: ?mlx.mlx_array, out: []mtp.Shortlist) !bool {
-    for (vtable.all()) |vt| {
-        if (vt.state.draft_shortlists) |f| return f(t, x, suppress, out).unwrap();
-    }
+    const tag = stateTag(t) orelse return error.NoMtpHead;
+    if (vtable.get(tag).state.draft_shortlists) |f| return f(t, x, suppress, out).unwrap();
     return error.NoMtpHead;
 }
 
 pub fn markHeadCheckpoint(t: *Trunk, row: usize) !void {
-    for (vtable.all()) |vt| {
-        if (vt.state.mark_head_checkpoint) |f| try f(t, row).unwrap();
-    }
+    const tag = stateTag(t) orelse return;
+    if (vtable.get(tag).state.mark_head_checkpoint) |f| try f(t, row).unwrap();
 }
 
 pub fn markHeadCheckpointLogged(t: *Trunk, row: usize) void {
     markHeadCheckpoint(t, row) catch |e| {
         const msg = err_name.format(e);
-        for (vtable.all()) |vt| {
-            if (vt.state.log_head_checkpoint_failure) |f| f(msg);
-        }
+        const tag = stateTag(t) orelse return;
+        if (vtable.get(tag).state.log_head_checkpoint_failure) |f| f(msg);
     };
 }
 
 pub fn markTablesStale(t: *Trunk) void {
-    for (vtable.all()) |vt| {
-        if (vt.state.mark_tables_stale) |f| f(t);
-    }
+    const tag = stateTag(t) orelse return;
+    if (vtable.get(tag).state.mark_tables_stale) |f| f(t);
 }
 
 pub fn resetTables(t: *Trunk) void {
-    for (vtable.all()) |vt| {
-        if (vt.state.reset_tables) |f| f(t);
-    }
+    const tag = stateTag(t) orelse return;
+    if (vtable.get(tag).state.reset_tables) |f| f(t);
 }
 
 pub fn releaseGroup(t: *Trunk, ctx: *ForwardCtx) !void {
-    for (vtable.all()) |vt| {
-        if (vt.state.release_group) |f| try f(t, ctx).unwrap();
-    }
+    const tag = stateTag(t) orelse return;
+    if (vtable.get(tag).state.release_group) |f| try f(t, ctx).unwrap();
 }
 
 pub fn dropGroup(t: *Trunk, entries: []trunk_mod.SSMCacheEntry) !void {
-    for (vtable.all()) |vt| {
-        if (vt.state.drop_group) |f| try f(t, entries).unwrap();
-    }
+    const tag = stateTag(t) orelse return;
+    if (vtable.get(tag).state.drop_group) |f| try f(t, entries).unwrap();
 }
 
 pub fn flushDeferred(t: *Trunk, ctx: *ForwardCtx) !void {
-    for (vtable.all()) |vt| {
-        if (vt.state.flush_deferred) |f| try f(t, ctx).unwrap();
-    }
+    const tag = stateTag(t) orelse return;
+    if (vtable.get(tag).state.flush_deferred) |f| try f(t, ctx).unwrap();
 }
 
 pub fn flushDeferredGroup(t: *Trunk, ctxs: []const *ForwardCtx) !void {
-    for (vtable.all()) |vt| {
-        if (vt.state.flush_deferred_group) |f| try f(t, ctxs).unwrap();
-    }
+    const tag = stateTag(t) orelse return;
+    if (vtable.get(tag).state.flush_deferred_group) |f| try f(t, ctxs).unwrap();
 }
 
 pub fn discardDeferred(t: *Trunk, ctx: *ForwardCtx) void {
-    for (vtable.all()) |vt| {
-        if (vt.state.discard_deferred) |f| f(t, ctx);
-    }
+    const tag = stateTag(t) orelse return;
+    if (vtable.get(tag).state.discard_deferred) |f| f(t, ctx);
 }
 
 pub fn outStream(t: *const Trunk, s: mlx.mlx_stream) mlx.mlx_stream {
@@ -1086,27 +1075,22 @@ pub fn headEntry(s: *State) ?*trunk_mod.SSMCacheEntry {
 }
 
 pub fn verifyRowsGrouped(t: *Trunk, token_rows: []const mlx.mlx_array, ctxs: []const *ForwardCtx) bool {
-    for (vtable.all()) |vt| {
-        if (vt.state.verify_rows_grouped) |f| {
-            if (f(t, token_rows, ctxs)) return true;
-        }
-    }
+    const tag = stateTag(t) orelse return false;
+    if (vtable.get(tag).state.verify_rows_grouped) |f| return f(t, token_rows, ctxs);
     return false;
 }
 
 pub fn forwardVerifyRowsGrouped(t: *Trunk, token_rows: []const mlx.mlx_array, ctxs: []const *ForwardCtx, logits: []mlx.mlx_array, last: []mlx.mlx_array, all: []mlx.mlx_array) !void {
-    for (vtable.all()) |vt| {
-        if (vt.state.forward_verify_rows_grouped) |f| return f(t, token_rows, ctxs, logits, last, all).unwrap();
-    }
+    const tag = stateTag(t) orelse return error.NoGroupedVerify;
+    if (vtable.get(tag).state.forward_verify_rows_grouped) |f| return f(t, token_rows, ctxs, logits, last, all).unwrap();
     return error.NoGroupedVerify;
 }
 
 /// Optional arch hook: pre-warm sidecar token tables (e.g. PLE n-gram rows) asynchronously
 /// for already-known tokens (`t1` + prompt-lookup drafts) while GPU runs `mtp_draft`.
 pub fn warmDraftTokens(t: *Trunk, ctxs: []const *ForwardCtx, tokens: []const []const u32) void {
-    for (vtable.all()) |vt| {
-        if (vt.state.warm_draft_tokens) |f| f(t, ctxs, tokens);
-    }
+    const tag = stateTag(t) orelse return;
+    if (vtable.get(tag).state.warm_draft_tokens) |f| f(t, ctxs, tokens);
 }
 
 pub fn rawEmbedding(s: *const State, ids: mlx.mlx_array) !?mlx.mlx_array {
@@ -1303,4 +1287,19 @@ test "serve: followLoop is a no-op for null handle and non-follower arch handles
             try followLoop(handleOf(&xfm));
         }
     }
+}
+
+test "state: markTablesStale/resetTables never touch another arch's StateBox" {
+    const t = std.testing;
+    if (!@hasField(Tag, "dsv41")) return;
+    var xfm: Trunk = undefined;
+    xfm.config = .{};
+    xfm.arch_state = .{};
+    const Sentinel = struct { magic: [16]u64 = @splat(0x55AA_55AA_55AA_55AA) };
+    xfm.arch_state.set(.dsv41, Sentinel{});
+    const before = xfm.arch_state.box.bytes;
+    markTablesStale(&xfm);
+    resetTables(&xfm);
+    try t.expectEqual(@as(?Tag, .dsv41), xfm.arch_state.tag);
+    try t.expectEqualSlices(u8, &before, &xfm.arch_state.box.bytes);
 }

@@ -1419,6 +1419,7 @@ test "drafter_round: clamps copy and extendStage verify width to narrowVerifyMax
     gen.drafter_copy = true;
     gen.drafter_copy_rows = null;
     gen.drafter_copy_backoff = .{ .stage_ms_per_token = 10.0 };
+    gen.opts = .{};
     gen.spec_disabled_runtime = false;
     gen.completion_tokens = 0;
     gen.max_tokens = 128;
@@ -1526,6 +1527,7 @@ test "drafter_round: block=15 keeps prompt-copy drafts active above default_bloc
     gen.drafter_copy = true;
     gen.drafter_copy_rows = null;
     gen.drafter_copy_backoff = .{ .stage_ms_per_token = 10.0 };
+    gen.opts = .{};
     gen.spec_disabled_runtime = false;
     gen.completion_tokens = 0;
     gen.max_tokens = 128;
@@ -2368,8 +2370,12 @@ test "drafter_round: pre_picked verdictBegin/sampleVerdict/LazyVerdict.read vali
         const v_zero = try lv.read(&.{ 9, 7 });
         try testing.expectEqual(@as(u32, 0), v_zero.accepted);
         try testing.expectEqual(@as(u32, 6), v_zero.pending);
-        // LazyVerdict.read bounds checks: short drafts slice rejected without panic.
-        try expectError(error.SpecDecodeUnsupported, lv.read(&.{6}));
+        // LazyVerdict.read bounds checks: prefix-bounded shorter drafts slice is valid (`exact_rows < rows`),
+        // while an over-long drafts slice (`drafts.len + 1 > rows`) is rejected without panic.
+        const v_bounded = try lv.read(&.{6});
+        try testing.expectEqual(@as(u32, 1), v_bounded.accepted);
+        try testing.expectEqual(@as(u32, 7), v_bounded.pending);
+        try expectError(error.SpecDecodeUnsupported, lv.read(&.{ 6, 7, 8 }));
     }
     // 1b. LazyVerdict.read direct rows == 0 and short best checks.
     {
@@ -2639,6 +2645,7 @@ test "drafter_round: blind-zone assist extends agreeing d1 and replaces uncertai
     gen.drafter_copy = true;
     gen.drafter_copy_rows = null;
     gen.drafter_copy_backoff = .{ .stage_ms_per_token = 10.0 };
+    gen.opts = .{};
     gen.spec_disabled_runtime = false;
     gen.completion_tokens = 0;
     gen.max_tokens = 128;
@@ -2810,6 +2817,7 @@ test "drafter_round: blind-zone bridge extends rows=2 and rows=3 only past draft
     gen.drafter_copy = true;
     gen.drafter_copy_rows = null;
     gen.drafter_copy_backoff = .{ .stage_ms_per_token = 10.0 };
+    gen.opts = .{};
     gen.spec_disabled_runtime = false;
     gen.completion_tokens = 0;
     gen.max_tokens = 128;
@@ -3237,6 +3245,7 @@ test "drafter_round: blind-zone assist and bridge clamp to narrowVerifyMax while
     gen.drafter_copy = true;
     gen.drafter_copy_rows = null;
     gen.drafter_copy_backoff = .{ .stage_ms_per_token = 10.0 };
+    gen.opts = .{};
     gen.spec_disabled_runtime = false;
     gen.completion_tokens = 0;
     gen.max_tokens = 128;

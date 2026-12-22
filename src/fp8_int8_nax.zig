@@ -1294,6 +1294,35 @@ test "fp8_int8_nax: fp8_block dense & QKV RowSplit parity across bf16/f16 and un
     }
 }
 
+fn makeRandomMxfp8(al: std.mem.Allocator, rnd: std.Random, dims: []const c_int) !struct { w: mlx.mlx_array, sc: mlx.mlx_array } {
+    std.debug.assert(dims.len == 2 or dims.len == 3);
+    const k = dims[dims.len - 1];
+    const rows: usize = blk: {
+        var acc: usize = 1;
+        for (dims[0 .. dims.len - 1]) |d| acc *= @intCast(d);
+        break :blk acc;
+    };
+    const words = try al.alloc(u32, rows * @as(usize, @intCast(@divExact(k, 4))));
+    defer al.free(words);
+    for (std.mem.sliceAsBytes(words)) |*b| {
+        const v = rnd.int(u8);
+        b.* = if ((v & 0x7f) == 0x7f) (v ^ 1) else v;
+    }
+    const sc = try al.alloc(u8, rows * @as(usize, @intCast(@divExact(k, 32))));
+    defer al.free(sc);
+    for (sc) |*v| v.* = 117 + rnd.uintLessThan(u8, 4);
+    var w_dims: [3]c_int = undefined;
+    var s_dims: [3]c_int = undefined;
+    @memcpy(w_dims[0..dims.len], dims);
+    @memcpy(s_dims[0..dims.len], dims);
+    w_dims[dims.len - 1] = @divExact(k, 4);
+    s_dims[dims.len - 1] = @divExact(k, 32);
+    const w_arr = try mlx.newData(words.ptr, w_dims[0..dims.len], .uint32);
+    errdefer _ = mlx.mlx_array_free(w_arr);
+    const sc_arr = try mlx.newData(sc.ptr, s_dims[0..dims.len], .uint8);
+    return .{ .w = w_arr, .sc = sc_arr };
+}
+
 test "fp8_int8_nax: mxfp8 dense & batched wo_a parity across bf16/f16 and unaligned M,N" {
     try mlx.requireGpu();
     if (!nax_gate.verifyQmmNaxAvailable()) return error.SkipZigTest;
@@ -1328,21 +1357,11 @@ test "fp8_int8_nax: mxfp8 dense & batched wo_a parity across bf16/f16 and unalig
             const w_slice: []const c_int = if (c.b == 1) w_shape[1..3] else w_shape[0..3];
             const x_slice: []const c_int = if (c.b == 1) x_shape[1..3] else x_shape[0..3];
 
-            const w_bf = try test_support.attn256RandBf16Scaled(rnd, w_slice, 1.0, s);
-            defer _ = mlx.mlx_array_free(w_bf);
-            var w_dt = mlx.mlx_array_new();
-            defer _ = mlx.mlx_array_free(w_dt);
-            try mlx.check(mlx.mlx_astype(&w_dt, w_bf, dt, s));
-
-            var pair = mlx.mlx_vector_array_new();
-            defer _ = mlx.mlx_vector_array_free(pair);
-            try mlx.check(mlx.mlx_quantize(&pair, w_dt, mlx.mlx_optional_int.some(32), mlx.mlx_optional_int.some(8), "mxfp8", .{}, s));
-            var w = mlx.mlx_array_new();
+            const pair = try makeRandomMxfp8(al, rnd, w_slice);
+            const w = pair.w;
             defer _ = mlx.mlx_array_free(w);
-            var sc = mlx.mlx_array_new();
+            const sc = pair.sc;
             defer _ = mlx.mlx_array_free(sc);
-            try mlx.check(mlx.mlx_vector_array_get(&w, pair, 0));
-            try mlx.check(mlx.mlx_vector_array_get(&sc, pair, 1));
 
             const x_bf = try test_support.attn256RandBf16Scaled(rnd, x_slice, 1.0, s);
             defer _ = mlx.mlx_array_free(x_bf);
@@ -1396,17 +1415,11 @@ test "fp8_int8_nax: grouped sorted fp8_block and mxfp8 MoE parity" {
 
     // 1. mxfp8 grouped MoE
     {
-        const w_bf = try test_support.attn256RandBf16Scaled(rnd, &.{ experts, n, k }, 1.0, s);
-        defer _ = mlx.mlx_array_free(w_bf);
-        var pair = mlx.mlx_vector_array_new();
-        defer _ = mlx.mlx_vector_array_free(pair);
-        try mlx.check(mlx.mlx_quantize(&pair, w_bf, mlx.mlx_optional_int.some(32), mlx.mlx_optional_int.some(8), "mxfp8", .{}, s));
-        var w = mlx.mlx_array_new();
+        const pair = try makeRandomMxfp8(al, rnd, &.{ experts, n, k });
+        const w = pair.w;
         defer _ = mlx.mlx_array_free(w);
-        var sc = mlx.mlx_array_new();
+        const sc = pair.sc;
         defer _ = mlx.mlx_array_free(sc);
-        try mlx.check(mlx.mlx_vector_array_get(&w, pair, 0));
-        try mlx.check(mlx.mlx_vector_array_get(&sc, pair, 1));
 
         var ref = mlx.mlx_array_new();
         defer _ = mlx.mlx_array_free(ref);
@@ -1566,34 +1579,20 @@ test "fp8_int8_nax: shared-input reuse, synthetic KLD <= 0.002, and zero persist
 
     // 2. mxfp8 shared reuse + synthetic KLD
     {
-        const w0_bf = try test_support.attn256RandBf16Scaled(rnd, &.{ n, k }, 1.0, s);
-        defer _ = mlx.mlx_array_free(w0_bf);
-        const w1_bf = try test_support.attn256RandBf16Scaled(rnd, &.{ n, k }, 1.0, s);
-        defer _ = mlx.mlx_array_free(w1_bf);
-        var p0 = mlx.mlx_vector_array_new();
-        defer _ = mlx.mlx_vector_array_free(p0);
-        var p1 = mlx.mlx_vector_array_new();
-        defer _ = mlx.mlx_vector_array_free(p1);
-        try mlx.check(mlx.mlx_quantize(&p0, w0_bf, mlx.mlx_optional_int.some(32), mlx.mlx_optional_int.some(8), "mxfp8", .{}, s));
-        try mlx.check(mlx.mlx_quantize(&p1, w1_bf, mlx.mlx_optional_int.some(32), mlx.mlx_optional_int.some(8), "mxfp8", .{}, s));
-        var w0 = mlx.mlx_array_new();
-        var s0 = mlx.mlx_array_new();
-        var w1 = mlx.mlx_array_new();
-        var s1 = mlx.mlx_array_new();
+        const p0 = try makeRandomMxfp8(al, rnd, &.{ n, k });
+        const w0 = p0.w;
+        const s0 = p0.sc;
         defer {
             _ = mlx.mlx_array_free(w0);
             _ = mlx.mlx_array_free(s0);
+        }
+        const p1 = try makeRandomMxfp8(al, rnd, &.{ n, k });
+        const w1 = p1.w;
+        const s1 = p1.sc;
+        defer {
             _ = mlx.mlx_array_free(w1);
             _ = mlx.mlx_array_free(s1);
         }
-        try mlx.check(mlx.mlx_vector_array_get(&w0, p0, 0));
-        try mlx.check(mlx.mlx_vector_array_get(&s0, p0, 1));
-        try mlx.check(mlx.mlx_vector_array_get(&w1, p1, 0));
-        try mlx.check(mlx.mlx_vector_array_get(&s1, p1, 1));
-        try mlx.check(mlx.mlx_array_eval(w0));
-        try mlx.check(mlx.mlx_array_eval(s0));
-        try mlx.check(mlx.mlx_array_eval(w1));
-        try mlx.check(mlx.mlx_array_eval(s1));
 
         var r0 = mlx.mlx_array_new();
         defer _ = mlx.mlx_array_free(r0);
@@ -1724,17 +1723,11 @@ test "fp8_int8_nax: ultra-tiny E4M3 weight blocks (mcode < 0x30) FP32 fallback a
     defer _ = mlx.mlx_array_free(sorted_inds);
     const xg = try test_support.attn256RandBf16Scaled(rnd, &.{ rows, 1, k }, 1.0, s);
     defer _ = mlx.mlx_array_free(xg);
-    const wg_bf = try test_support.attn256RandBf16Scaled(rnd, &.{ experts, n, k }, 1.0, s);
-    defer _ = mlx.mlx_array_free(wg_bf);
-    var gpair = mlx.mlx_vector_array_new();
-    defer _ = mlx.mlx_vector_array_free(gpair);
-    try mlx.check(mlx.mlx_quantize(&gpair, wg_bf, mlx.mlx_optional_int.some(32), mlx.mlx_optional_int.some(8), "mxfp8", .{}, s));
-    var wg = mlx.mlx_array_new();
+    const gpair = try makeRandomMxfp8(al, rnd, &.{ experts, n, k });
+    const wg = gpair.w;
     defer _ = mlx.mlx_array_free(wg);
-    var scg = mlx.mlx_array_new();
+    const scg = gpair.sc;
     defer _ = mlx.mlx_array_free(scg);
-    try mlx.check(mlx.mlx_vector_array_get(&wg, gpair, 0));
-    try mlx.check(mlx.mlx_vector_array_get(&scg, gpair, 1));
     var ref_g = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(ref_g);
     try mlx.check(mlx.mlx_gather_qmm(&ref_g, xg, wg, scg, .{}, .{}, sorted_inds, true, mlx.mlx_optional_int.some(32), mlx.mlx_optional_int.some(8), "mxfp8", true, s));
@@ -1889,17 +1882,11 @@ test "fp8_int8_nax: gather E > 32 with leading, middle, and trailing empty exper
 
     // 1. mxfp8 gather
     {
-        const w_bf = try test_support.attn256RandBf16Scaled(rnd, &.{ experts, n, k }, 1.0, s);
-        defer _ = mlx.mlx_array_free(w_bf);
-        var pair = mlx.mlx_vector_array_new();
-        defer _ = mlx.mlx_vector_array_free(pair);
-        try mlx.check(mlx.mlx_quantize(&pair, w_bf, mlx.mlx_optional_int.some(32), mlx.mlx_optional_int.some(8), "mxfp8", .{}, s));
-        var w = mlx.mlx_array_new();
+        const pair = try makeRandomMxfp8(al, rnd, &.{ experts, n, k });
+        const w = pair.w;
         defer _ = mlx.mlx_array_free(w);
-        var sc = mlx.mlx_array_new();
+        const sc = pair.sc;
         defer _ = mlx.mlx_array_free(sc);
-        try mlx.check(mlx.mlx_vector_array_get(&w, pair, 0));
-        try mlx.check(mlx.mlx_vector_array_get(&sc, pair, 1));
         var ref = mlx.mlx_array_new();
         defer _ = mlx.mlx_array_free(ref);
         try mlx.check(mlx.mlx_gather_qmm(&ref, x, w, sc, .{}, .{}, sorted_inds, true, mlx.mlx_optional_int.some(32), mlx.mlx_optional_int.some(8), "mxfp8", true, s));
@@ -2197,17 +2184,11 @@ test "fp8_int8_nax: fused SwiGLU -> int8 (unclamped + clamped) parity across fp8
         defer _ = mlx.mlx_array_free(g);
         const u = try test_support.attn256RandBf16Scaled(rnd, &.{ 1, m, k }, 2.0, s);
         defer _ = mlx.mlx_array_free(u);
-        const w_bf = try test_support.attn256RandBf16Scaled(rnd, &.{ n, k }, 0.25, s);
-        defer _ = mlx.mlx_array_free(w_bf);
-        var pair = mlx.mlx_vector_array_new();
-        defer _ = mlx.mlx_vector_array_free(pair);
-        try mlx.check(mlx.mlx_quantize(&pair, w_bf, mlx.mlx_optional_int.some(32), mlx.mlx_optional_int.some(8), "mxfp8", .{}, s));
-        var w_mx = mlx.mlx_array_new();
+        const pair = try makeRandomMxfp8(al, rnd, &.{ n, k });
+        const w_mx = pair.w;
         defer _ = mlx.mlx_array_free(w_mx);
-        var sc_mx = mlx.mlx_array_new();
+        const sc_mx = pair.sc;
         defer _ = mlx.mlx_array_free(sc_mx);
-        try mlx.check(mlx.mlx_vector_array_get(&w_mx, pair, 0));
-        try mlx.check(mlx.mlx_vector_array_get(&sc_mx, pair, 1));
 
         const act_ref = try swigluRefFp8(s, g, u, null);
         defer _ = mlx.mlx_array_free(act_ref);

@@ -6317,6 +6317,7 @@ test "settings api: expert_cache_bias hot-swap rescales cached ratios across pre
     // 8. Static `SUSHI_BIAS_PROFILE` (`cache_bias_per_layer != null`, `bias_auto_ratios == null`, `bias_auto == null`)
     // refuses live edits instead of destroying the env profile or claiming a switch applied.
     {
+        if (eng.cache_bias_per_layer) |bl| a.free(bl);
         const env_prof = try a.dupe(f32, &.{ 0.3, 0.6, 0.9, 1.2 });
         eng.cache_bias_per_layer = env_prof;
         const saved_ratios = eng.bias_auto_ratios;

@@ -91,6 +91,48 @@ pub const AttnVerifyInputs = struct {
     }
 };
 
+/// Per-row `[B * rd]` f32 `[cos|sin] * mscale` table matching `trunk_kernels.ropeAngleRows`
+/// for single-token batched decode/MTP (`batch_rope_offsets` of length `batch`).
+fn ropeAngleBatch(
+    s: mlx.mlx_stream,
+    rd: c_int,
+    base: mlx.mlx_optional_float,
+    freqs: mlx.mlx_array,
+    offsets: mlx.mlx_array,
+    batch: c_int,
+    allocator: std.mem.Allocator,
+    mscale: f32,
+) !mlx.mlx_array {
+    const n: usize = @intCast(rd);
+    const b: usize = @intCast(batch);
+    const buf = try allocator.alloc(f32, n * b);
+    defer allocator.free(buf);
+    for (buf, 0..) |*v, i| v.* = if ((i % n) < n / 2) 1.0 else 0.0;
+    const shape = [_]c_int{ batch, 1, 1, rd };
+    const probe = try mlx.newData(buf.ptr, &shape, .float32);
+    defer _ = mlx.mlx_array_free(probe);
+    var rotated = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(rotated);
+    try mlx.check(mlx.mlx_fast_rope_dynamic(&rotated, probe, rd, false, base, 1.0, offsets, freqs, s));
+    if (mscale == 1.0) {
+        var flat = mlx.mlx_array_new();
+        errdefer _ = mlx.mlx_array_free(flat);
+        const flat_shape = [_]c_int{batch * rd};
+        try mlx.check(mlx.mlx_reshape(&flat, rotated, &flat_shape, 1, s));
+        return flat;
+    }
+    var scaled = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(scaled);
+    const ms = try mlx.newFloat(mscale);
+    defer _ = mlx.mlx_array_free(ms);
+    try mlx.check(mlx.mlx_multiply(&scaled, rotated, ms, s));
+    var flat = mlx.mlx_array_new();
+    errdefer _ = mlx.mlx_array_free(flat);
+    const flat_shape = [_]c_int{batch * rd};
+    try mlx.check(mlx.mlx_reshape(&flat, scaled, &flat_shape, 1, s));
+    return flat;
+}
+
 /// q, k and v of `x` from the stacked trellis bank, or null when the layer has none or `x` is wider than a stacked launch.
 pub fn stackedAttnProjections(self: *Trunk, x: mlx.mlx_array, fa: *const FullAttnWeights) !?AttnVerifyInputs {
     const stack = fa.qkv_stack orelse return null;
@@ -707,24 +749,62 @@ fn gatedFullAttnImpl(
         k_rope = pair[1];
         fused_qk = true;
     }
-    // hd-256 sibling (full-attention layers), at every width: decode, verify and prefill chunks.
-    if (!fused_qk and batch == 1 and hd == 256 and
+    // hd-256 sibling (full-attention layers), at every width for solo and single-token batched decode/MTP
+    // (`seq_len == 1, batch_rope_offsets != null`): viewing `[B, 1, H, D]` as `[1, B, H, D]` lets the
+    // batched path share solo's fused RMSNorm+RoPE (and YaRN's folded `mscale` single-round arithmetic).
+    if (!fused_qk and hd == 256 and
+        (batch == 1 or (batch > 1 and seq_len == 1 and ctx.batch_rope_offsets != null)) and
         qwen4_state.ctxOf(ctx).mrope_cos_cur == null and
         fa.q_norm.ctx != null and fa.k_norm.ctx != null and
         self.scalars.rms_eps_arr.ctx != null)
     blk: {
-        const eff_off: c_int = offset + qwen4_state.ctxOf(ctx).mropeScalarShift();
-        // The kernel has no mscale slot: YaRN's factor is uniform across the
-        // rotated slice, so folding it into the angle rows scales exactly the
-        // rotation and nothing else (the pass-through dims never appear).
-        const angles = try self.qkAngleRowsFor(rope_family, rope_dims, rope_base, rope_freqs, eff_off, seq_len, rope_mscale);
-        defer angles.deinit();
-        const pair = (try fusedQkNormRope256(self.s, q_gate_r orelse queries.?, k_r.?, fa.q_norm, fa.k_norm, angles.arr, self.scalars.rms_eps_arr, h_count, kv_h, seq_len, rope_dims)) orelse break :blk;
-        _ = mlx.mlx_array_free(q_rope);
-        _ = mlx.mlx_array_free(k_rope.?);
-        q_rope = pair[0];
-        k_rope = pair[1];
-        fused_qk = true;
+        if (batch == 1) {
+            const eff_off: c_int = offset + qwen4_state.ctxOf(ctx).mropeScalarShift();
+            // The kernel has no mscale slot: YaRN's factor is uniform across the
+            // rotated slice, so folding it into the angle rows scales exactly the
+            // rotation and nothing else (the pass-through dims never appear).
+            const angles = try self.qkAngleRowsFor(rope_family, rope_dims, rope_base, rope_freqs, eff_off, seq_len, rope_mscale);
+            defer angles.deinit();
+            const pair = (try fusedQkNormRope256(self.s, q_gate_r orelse queries.?, k_r.?, fa.q_norm, fa.k_norm, angles.arr, self.scalars.rms_eps_arr, h_count, kv_h, seq_len, rope_dims)) orelse break :blk;
+            _ = mlx.mlx_array_free(q_rope);
+            _ = mlx.mlx_array_free(k_rope.?);
+            q_rope = pair[0];
+            k_rope = pair[1];
+            fused_qk = true;
+        } else {
+            const off_arr = ctx.batch_rope_offsets.?;
+            const q_src = q_gate_r orelse queries.?;
+            const q_stride = mlx.getShape(q_src)[3];
+            var q_as_seq = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(q_as_seq);
+            try mlx.check(mlx.mlx_reshape(&q_as_seq, q_src, &[_]c_int{ 1, batch, h_count, q_stride }, 4, self.s));
+            var k_as_seq = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(k_as_seq);
+            try mlx.check(mlx.mlx_reshape(&k_as_seq, k_r.?, &[_]c_int{ 1, batch, kv_h, hd }, 4, self.s));
+            const angles = try ropeAngleBatch(self.s, rope_dims, rope_base, rope_freqs, off_arr, batch, self.allocator, rope_mscale);
+            defer _ = mlx.mlx_array_free(angles);
+            const pair = (try fusedQkNormRope256(self.s, q_as_seq, k_as_seq, fa.q_norm, fa.k_norm, angles, self.scalars.rms_eps_arr, h_count, kv_h, batch, rope_dims)) orelse break :blk;
+            defer _ = mlx.mlx_array_free(pair[0]);
+            defer _ = mlx.mlx_array_free(pair[1]);
+            const bperm = [_]c_int{ 2, 1, 0, 3 };
+            var q_bt = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(q_bt);
+            try mlx.check(mlx.mlx_transpose_axes(&q_bt, pair[0], &bperm, 4, self.s));
+            var k_bt = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(k_bt);
+            try mlx.check(mlx.mlx_transpose_axes(&k_bt, pair[1], &bperm, 4, self.s));
+            var q_out = mlx.mlx_array_new();
+            errdefer _ = mlx.mlx_array_free(q_out);
+            try mlx.check(mlx.mlx_contiguous(&q_out, q_bt, false, self.s));
+            var k_out = mlx.mlx_array_new();
+            errdefer _ = mlx.mlx_array_free(k_out);
+            try mlx.check(mlx.mlx_contiguous(&k_out, k_bt, false, self.s));
+            _ = mlx.mlx_array_free(q_rope);
+            _ = mlx.mlx_array_free(k_rope.?);
+            q_rope = q_out;
+            k_rope = k_out;
+            fused_qk = true;
+        }
     }
     if (!fused_qk) {
         // Q/K norms

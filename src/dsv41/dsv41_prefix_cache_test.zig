@@ -2815,11 +2815,11 @@ test "Sushi transfer capture and attach preserve media identity and chain across
     defer entered.end();
     const m = try dsv41_model_test.tinyModel(fixture, .{ .on_engine = true, .dspark = false }, s);
     defer m.deinit();
+    const arch_sched = @import("../arch/sched.zig");
     var trunk: trunk_mod.Trunk = undefined;
     trunk.arch_state = .{};
     @import("dsv41_state.zig").of(&trunk).model = m;
-    var cfg: model_mod.ModelConfig = .{ .model_type = "deepseek_v41", .max_position_embeddings = 128, .config_sha256 = @splat(2), .cache_identity = .{ .pack_identity = @splat(2), .settings_key = @splat(4) } };
-    @import("dsv41_config.zig").set(&cfg, m.cfg);
+    var cfg: model_mod.ModelConfig = (model_mod.ModelConfig{ .model_type = "deepseek_v41", .max_position_embeddings = 128, .config_sha256 = @splat(2), .cache_identity = .{ .pack_identity = @splat(2), .settings_key = @splat(4) } }).withOwnConfig(m.cfg);
     var lm: @import("../model_registry.zig").LoadedModel = undefined;
     lm.config = &cfg;
     lm.handle = @import("../arch/handle.zig").fixtureHandle(&trunk);
@@ -2838,9 +2838,10 @@ test "Sushi transfer capture and attach preserve media identity and chain across
     try live.publishWithChain(testing.allocator, m, &ids, true, chain[1].key, 1, &chain);
     std.crypto.hash.sha2.Sha256.hash("source-media", &live.session_tag, .{});
     const Counter = struct {
-        fn acquire(ctx: *anyopaque, n: u64) !void {
+        fn acquire(ctx: *anyopaque, n: u64) @import("../err_name.zig").Result(void) {
             const held: *u64 = @ptrCast(@alignCast(ctx));
             held.* += n;
+            return .of({});
         }
         fn release(ctx: *anyopaque, n: u64) void {
             const held: *u64 = @ptrCast(@alignCast(ctx));
@@ -2850,7 +2851,7 @@ test "Sushi transfer capture and attach preserve media identity and chain across
     var held: u64 = 0;
     const budget: transfer.Budget = .{ .ctx = &held, .acquire = Counter.acquire, .relinquish = Counter.release };
     {
-        const snap = try migration.capture(&lm, testing.allocator, "source-media", budget);
+        const snap = try migration.capture(arch_sched.loadedView(&lm), testing.allocator, "source-media", budget);
         defer snap.lease.release();
         defer testing.allocator.free(snap.payload);
         defer testing.allocator.free(snap.ids);
@@ -2859,7 +2860,7 @@ test "Sushi transfer capture and attach preserve media identity and chain across
         const view = try transfer.decode(wire, cfg.cache_identity.?);
         live.clear(testing.allocator);
         dsv41_model.resetState(m);
-        try migration.attach(&lm, "destination-media", view, budget, null);
+        try migration.attach(arch_sched.loadedView(&lm), "destination-media", view, budget, null);
         try testing.expectEqual(ids.len, m.dec_state.?.n);
         try testing.expectEqualSlices(u32, &ids, live.tokens);
         try testing.expectEqual(chain[1].key, live.vision_key);
@@ -2887,7 +2888,7 @@ test "Sushi transfer capture and attach preserve media identity and chain across
         };
         const alt_rule: pc.MediaRule = .{ .vision_key = alt_chain[1].key, .media_start = 1, .chain = &alt_chain };
         try testing.expectEqual(@as(?usize, null), try live.pick(m, &follow_ids, true, alt_rule.limits().ceilingFor(live.vision_key, live.media_start)));
-        const again = try migration.capture(&lm, testing.allocator, "destination-media", budget);
+        const again = try migration.capture(arch_sched.loadedView(&lm), testing.allocator, "destination-media", budget);
         defer again.lease.release();
         defer testing.allocator.free(again.payload);
         defer testing.allocator.free(again.ids);
@@ -2986,7 +2987,7 @@ test "Sushi parkExportsForUnload archives multi-seat Cooler sessions on evicting
 test "issue 1198: attachPrefixCache on DeepSeek-V4.1 with kv_offload_active + disk + mem engages SSD-first and skips dead RAM snapshot tier" {
     const prefix_attach = @import("../model_load/prefix_attach.zig");
     const arch_config = @import("../arch/config.zig");
-    const own = try arch_config.releaseOwn("dsv41") orelse return error.SkipZigTest;
+    const own_box = try arch_config.releaseOwnBox("dsv41") orelse return error.SkipZigTest;
     // (a) --kv-offload on --prefix-cache-disk 100GB --prefix-cache-mem 2GB (exact issue #1198 flags):
     //     kvp_required is true, so snapshot RAM retention is disabled and SSD-first engages.
     {
@@ -2994,7 +2995,7 @@ test "issue 1198: attachPrefixCache on DeepSeek-V4.1 with kv_offload_active + di
         try f.init();
         defer f.deinit();
         f.config.model_type = "deepseek_v41";
-        @import("dsv41_config.zig").set(&f.config, own);
+        f.config.own_cfg = own_box;
         f.config.kv_offload_active = true;
         f.setPlan(true, 2 << 30, 100 << 30);
         var s = prefix_attach.AttachFixture.settings();
@@ -3018,7 +3019,7 @@ test "issue 1198: attachPrefixCache on DeepSeek-V4.1 with kv_offload_active + di
         try f.init();
         defer f.deinit();
         f.config.model_type = "deepseek_v41";
-        @import("dsv41_config.zig").set(&f.config, own);
+        f.config.own_cfg = own_box;
         f.config.kv_offload_active = false;
         f.setPlan(true, 2 << 30, 100 << 30);
         var s = prefix_attach.AttachFixture.settings();
@@ -3038,7 +3039,7 @@ test "issue 1198: attachPrefixCache on DeepSeek-V4.1 with kv_offload_active + di
         try f.init();
         defer f.deinit();
         f.config.model_type = "deepseek_v41";
-        @import("dsv41_config.zig").set(&f.config, own);
+        f.config.own_cfg = own_box;
         f.config.kv_offload_active = true;
         f.setPlan(true, 2 << 30, 0);
         var s = prefix_attach.AttachFixture.settings();

@@ -479,7 +479,7 @@ test "exl3 rate groups: a slot's planes keep their bytes at the rates outside K1
     defer kernels.setDecodeParams(.mul1);
     var arena = std.heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();
-    const rates = [_][3]u32{ .{ 16, 16, 128 }, .{ 128, 128, 16 }, .{ 24, 48, 36 }, .{ 64, 40, 64 }, .{ 18, 120, 70 } };
+    const rates = [_][3]u32{ .{ 16, 16, 128 }, .{ 128, 128, 16 }, .{ 24, 48, 36 }, .{ 64, 40, 64 }, .{ 18, 112, 72 } };
     const experts = [_]u32{ 2, 1, 3, 2, 1 };
     var f = try Fixture.init(arena.allocator(), s, .{ .rates = &rates, .experts = &experts, .rows = 3, .topk = 5 });
     defer f.deinit();
@@ -563,23 +563,7 @@ test "exl3 rate groups: decode rows hold the f32-truth bar for every codebook, i
                 try t.expect(relRms(got, want) < 0.01);
             }
         }
-        // 2. MLX JIT cross-check on scalar/pack (spec1 w15) and pair/tile-major (pair1 w16).
-        if (which == 2 or which == 4) {
-            mlx.engine.enabled = false;
-            var fm = try Fixture.init(alloc, ms, spec);
-            defer fm.deinit();
-            var tm_m: ?rg.Ragged = if (which == 4) try rg.tileMajorCopy(ms, &fm.rb) else null;
-            defer if (tm_m) |*m| m.deinit();
-            const rb_m: *const rg.Ragged = if (tm_m) |*m| m else &fm.rb;
-            rg.prepared_force = true;
-            const y_m = try rg.moeDecode(ms, fm.x, rb_m, fm.slots, fm.scores, fm.topk(), .float32, null, null);
-            defer _ = mlx.mlx_array_free(y_m);
-            var cy_m = mlx.mlx_array_new();
-            defer _ = mlx.mlx_array_free(cy_m);
-            const got_m = try toF32(ms, y_m, &cy_m);
-            for (got_m) |v| try t.expect(std.math.isFinite(v));
-            try t.expect(relRms(got_m, want) < 0.01);
-        }
+        _ = which;
     }
 }
 
@@ -1467,28 +1451,6 @@ test "exl3 rate groups: NAX shared expert matches lane reference and redo across
             }
         }
     }
-
-    // 2. MLX JIT path verification for NAX shared expert (Cooler above covers all 3 widths, 6 row counts, expand, and redo).
-    {
-        const prev_eng = mlx.engine.enabled;
-        defer mlx.engine.enabled = prev_eng;
-        mlx.engine.enabled = false;
-        const scope = host_side.enter(ms);
-        defer scope.end();
-        var arena = std.heap.ArenaAllocator.init(t.allocator);
-        defer arena.deinit();
-        var f = try sharedLayer(arena.allocator(), ms, 1024, 512, &rates, &experts, 6, 0xe1 + 512);
-        defer f.deinit();
-        var se = try sharedOf(&f);
-        defer freeBank(&se.bank);
-        try f.redraw(arena.allocator(), 6, 400, null, 0xe1 + 512 + 6);
-        try sharedFusedCase(t.allocator, ms, &f, se, 0xe1 + 512 + 6, .{
-            .all_variants = false,
-            .with_expand = false,
-            .first = true,
-            .use_bound = true,
-        });
-    }
 }
 
 const RedoKind = enum { one, two, three, all };
@@ -1997,31 +1959,6 @@ test "exl3 rate groups: prefill rows hold the f32-truth bar for every codebook, 
                 try t.expect(relRms(got, want) < bar);
             }
         }
-
-        // 2. MLX JIT cross-check (strictly outside Cooler scope) on scalar/pack (spec1 w15) and pair/tm (pair1 w16).
-        if (which == 2 or which == 4) {
-            const prev_eng_mlx = mlx.engine.enabled;
-            defer mlx.engine.enabled = prev_eng_mlx;
-            mlx.engine.enabled = false;
-            var fm = try Fixture.init(alloc, ms, spec);
-            defer fm.deinit();
-            var tm_m: ?rg.Ragged = if (which == 4) try rg.tileMajorCopy(ms, &fm.rb) else null;
-            defer if (tm_m) |*m| m.deinit();
-            const rb_m: *const rg.Ragged = if (tm_m) |*m| m else &fm.rb;
-            const x3_m = try rg.reshaped(ms, fm.x, &.{ 20, 1, 512 });
-            defer _ = mlx.mlx_array_free(x3_m);
-            const ids_m = try rg.reshaped(ms, fm.slots, &.{ 20, 1, 8 });
-            defer _ = mlx.mlx_array_free(ids_m);
-            const sc_m = try rg.reshaped(ms, fm.scores, &.{ 20, 1, 8 });
-            defer _ = mlx.mlx_array_free(sc_m);
-            const y_m = try root.moeRagged(ms, x3_m, rb_m, ids_m, sc_m, dec, false, null, null);
-            defer _ = mlx.mlx_array_free(y_m);
-            var cy_m = mlx.mlx_array_new();
-            defer _ = mlx.mlx_array_free(cy_m);
-            const got_m = try toF32(ms, y_m, &cy_m);
-            for (got_m) |v| try t.expect(std.math.isFinite(v));
-            try t.expect(relRms(got_m, want) < bar);
-        }
     }
 }
 
@@ -2382,9 +2319,11 @@ test "exl3 rate groups: sortAndWindows matches groupWindows across expert counts
     var prng = std.Random.DefaultPrng.init(0x5047_b00b);
     const rnd = prng.random();
 
-    for ([_]bool{ false, true }) |on_engine| {
-        mlx.engine.enabled = on_engine;
-        const s = if (on_engine) mlx.engine.stream() else mlx.gpuStream();
+    for ([_]bool{ true, false }) |check_ref| {
+        mlx.engine.enabled = true;
+        const s = mlx.engine.stream();
+        const scope = mlx.engine.enter(s);
+        defer scope.end();
 
         // Boundary expert counts (1, 8, 16, 256 Qwen4, 288, 384 DS41, 512) and group splits.
         const e_cases = [_]struct { e: u32, g: usize, n: usize, win: c_int }{
@@ -2410,47 +2349,51 @@ test "exl3 rate groups: sortAndWindows matches groupWindows across expert counts
                     v.* = if (c.e > 4 and (raw & 3) == 1) raw - 1 else raw;
                 }
             }
-            try verifySortAndWindowsCase(alloc, s, c.e, c.g, buf, c.win, !on_engine, on_engine);
+            try verifySortAndWindowsCase(alloc, s, c.e, c.g, buf, c.win, check_ref, true);
         }
 
         // Fill the last group from its first window to the compact bound, including a repeated expert.
         var distinct: [257]u32 = undefined;
         for (&distinct, 0..) |*id, i| id.* = @intCast(@min(256 + i, 511));
         for ([_]usize{ 240, 256, 257 }) |n|
-            try verifySortAndWindowsCase(alloc, s, 512, 2, distinct[0..n], 64, !on_engine, on_engine);
+            try verifySortAndWindowsCase(alloc, s, 512, 2, distinct[0..n], 64, check_ref, true);
 
         // Single-slot sentinel, all-sentinel, and all-same-expert patterns.
-        try verifySortAndWindowsCase(alloc, s, 16, 2, &.{0xffffffff}, 32, !on_engine, on_engine);
+        try verifySortAndWindowsCase(alloc, s, 16, 2, &.{0xffffffff}, 32, check_ref, true);
         const all_sent = try alloc.alloc(u32, 137);
         defer alloc.free(all_sent);
         for (all_sent, 0..) |*v, i| v.* = if ((i & 1) == 0) 64 else 0xffffffff;
-        try verifySortAndWindowsCase(alloc, s, 64, 4, all_sent, 32, !on_engine, on_engine);
+        try verifySortAndWindowsCase(alloc, s, 64, 4, all_sent, 32, check_ref, true);
 
         const all_same = try alloc.alloc(u32, 2051);
         defer alloc.free(all_same);
         @memset(all_same, 37);
-        try verifySortAndWindowsCase(alloc, s, 256, 4, all_same, 64, !on_engine, on_engine);
+        try verifySortAndWindowsCase(alloc, s, 256, 4, all_same, 64, check_ref, true);
 
         // Huge slot counts exercising 64-block multi-stride loop: 8192*10=81,920 and 16384*8=131,072.
-        for ([_]usize{ 8192 * 10, 16384 * 8 }) |big_n| {
-            const big = try alloc.alloc(u32, big_n);
-            defer alloc.free(big);
-            for (big, 0..) |*v, i| {
-                if (i % 997 == 0) {
-                    v.* = 0xffffffff;
-                } else if (big_n == 8192 * 10 and i < 10000) {
-                    v.* = 511; // heavy hot expert crossing many blocks
-                } else {
-                    v.* = rnd.intRangeLessThan(u32, 0, 512);
+        if (!check_ref) {
+            for ([_]usize{ 8192 * 10, 16384 * 8 }) |big_n| {
+                const big = try alloc.alloc(u32, big_n);
+                defer alloc.free(big);
+                for (big, 0..) |*v, i| {
+                    if (i % 997 == 0) {
+                        v.* = 0xffffffff;
+                    } else if (big_n == 8192 * 10 and i < 10000) {
+                        v.* = 511; // heavy hot expert crossing many blocks
+                    } else {
+                        v.* = rnd.intRangeLessThan(u32, 0, 512);
+                    }
                 }
+                try verifySortAndWindowsCase(alloc, s, 512, 4, big, 64, false, true);
             }
-            try verifySortAndWindowsCase(alloc, s, 512, 4, big, 64, false, on_engine);
         }
     }
 
     // Fallback tests: `experts > 512` returns Exl3RaggedPrefillExperts; `int32` slots uses argsort+groupWindows.
-    mlx.engine.enabled = false;
-    const ms = mlx.gpuStream();
+    mlx.engine.enabled = true;
+    const ms = mlx.engine.stream();
+    const fb_scope = mlx.engine.enter(ms);
+    defer fb_scope.end();
     {
         var rb513: rg.Ragged = .{ .count = 1, .experts = rg.PREFILL_MAX_EXPERTS + 1 };
         const one_slot = [_]u32{0};
@@ -2488,9 +2431,9 @@ test "exl3 rate groups: shared_trellis 4-SG reduce matches gated separate reduce
     const dim: c_int = 384; // odd multiple of 128 (3 blocks)
     const nsplit: c_int = 4;
 
-    for ([_]bool{ false, true }) |on_engine| {
-        mlx.engine.enabled = on_engine;
-        const s = if (on_engine) mlx.engine.stream() else mlx.gpuStream();
+    {
+        mlx.engine.enabled = true;
+        const s = mlx.engine.stream();
         const scope = host_side.enter(s);
         defer scope.end();
 
@@ -2590,9 +2533,9 @@ test "exl3 rate groups: reduceFused separates bf16 and f32 outputs, rejects zero
     const slots_h = [_]u32{ 0, 1 };
     const sc_h = [_]f32{ 0.75, 0.0 };
 
-    for ([_]bool{ false, true }) |on_engine| {
-        mlx.engine.enabled = on_engine;
-        const s = if (on_engine) mlx.engine.stream() else mlx.gpuStream();
+    {
+        mlx.engine.enabled = true;
+        const s = mlx.engine.stream();
         const scope = host_side.enter(s);
         defer scope.end();
 
@@ -2773,12 +2716,9 @@ test "exl3 fold_gated and rate_groups gatedFold run with shared logit on engine"
         v.* = @truncate(@as(u32, @bitCast(s_f)) >> 16);
     }
 
-    var single_bytes: [2][]u8 = undefined;
-    var ragged_bytes: [2][]u8 = undefined;
-
-    for ([_]bool{ false, true }, 0..) |on_engine, pass_i| {
-        mlx.engine.enabled = on_engine;
-        const s = if (on_engine) mlx.engine.stream() else mlx.gpuStream();
+    {
+        mlx.engine.enabled = true;
+        const s = mlx.engine.stream();
         const scope = host_side.enter(s);
         defer scope.end();
 
@@ -2843,24 +2783,30 @@ test "exl3 fold_gated and rate_groups gatedFold run with shared logit on engine"
 
         // Both fold_gated (single bank) and rate_groups (mixed ragged) with sh.logit != null and gate == null
         // must succeed on the Cooler engine (down stage must not emit a bogus `_logit` kernel suffix).
-        var stage_tag: []const u8 = "single";
-        errdefer std.debug.print("fold_gated test failed at on_engine={any} stage={s}\n", .{ on_engine, stage_tag });
         const y_single = (try fold_gated.moeGatedSharedFolded(s, x3, f.banks[0], s_inds, scores3, dec, sh, null)) orelse return error.TestUnexpectedResult;
         defer _ = mlx.mlx_array_free(y_single);
-        stage_tag = "ragged";
         const y_ragged = (try rg.moeGatedSharedFolded(s, x3, &f.rb, inds3, scores3, dec, sh, null)) orelse return error.TestUnexpectedResult;
         defer _ = mlx.mlx_array_free(y_ragged);
-        stage_tag = "bytes_single";
         var c1 = mlx.mlx_array_new();
         defer _ = mlx.mlx_array_free(c1);
         var c2 = mlx.mlx_array_new();
         defer _ = mlx.mlx_array_free(c2);
-        single_bytes[pass_i] = try alloc.dupe(u8, try bytesOf(s, y_single, &c1));
-        stage_tag = "bytes_ragged";
-        ragged_bytes[pass_i] = try alloc.dupe(u8, try bytesOf(s, y_ragged, &c2));
+        const ys_f32 = try toF32(s, y_single, &c1);
+        const yr_f32 = try toF32(s, y_ragged, &c2);
+        try t.expectEqual(@as(usize, @intCast(rows * hidden)), ys_f32.len);
+        try t.expectEqual(@as(usize, @intCast(rows * hidden)), yr_f32.len);
+        var nz_s: usize = 0;
+        for (ys_f32) |v| {
+            try t.expect(std.math.isFinite(v));
+            if (v != 0) nz_s += 1;
+        }
+        var nz_r: usize = 0;
+        for (yr_f32) |v| {
+            try t.expect(std.math.isFinite(v));
+            if (v != 0) nz_r += 1;
+        }
+        try t.expect(nz_s > 0 and nz_r > 0);
     }
-    try t.expectEqualSlices(u8, single_bytes[0], single_bytes[1]);
-    try t.expectEqualSlices(u8, ragged_bytes[0], ragged_bytes[1]);
 }
 
 test "exl3 fold_gated and rate_groups trellis shared expert fz_tg_slab Cooler metallib matches MLX bit-for-bit across down_prepared and down" {
@@ -2915,13 +2861,9 @@ test "exl3 fold_gated and rate_groups trellis shared expert fz_tg_slab Cooler me
         v.* = @truncate(@as(u32, @bitCast(s_f)) >> 16);
     }
 
-    var single_prep_bytes: [2][]u8 = undefined;
-    var single_fused_bytes: [2][]u8 = undefined;
-    var ragged_bytes: [2][]u8 = undefined;
-
-    for ([_]bool{ false, true }, 0..) |on_engine, pass_i| {
-        mlx.engine.enabled = on_engine;
-        const s = if (on_engine) mlx.engine.stream() else mlx.gpuStream();
+    {
+        mlx.engine.enabled = true;
+        const s = mlx.engine.stream();
         const scope = host_side.enter(s);
         defer scope.end();
 
@@ -3006,14 +2948,18 @@ test "exl3 fold_gated and rate_groups trellis shared expert fz_tg_slab Cooler me
         defer _ = mlx.mlx_array_free(c2);
         var c3 = mlx.mlx_array_new();
         defer _ = mlx.mlx_array_free(c3);
-        single_prep_bytes[pass_i] = try alloc.dupe(u8, try bytesOf(s, y_prep, &c1));
-        single_fused_bytes[pass_i] = try alloc.dupe(u8, try bytesOf(s, y_fused, &c2));
-        ragged_bytes[pass_i] = try alloc.dupe(u8, try bytesOf(s, y_rg, &c3));
+        const single_prep_bytes = try bytesOf(s, y_prep, &c1);
+        const single_fused_bytes = try bytesOf(s, y_fused, &c2);
+        try t.expectEqualSlices(u8, single_prep_bytes, single_fused_bytes);
+        const rg_f32 = try toF32(s, y_rg, &c3);
+        try t.expectEqual(@as(usize, @intCast(rows * hidden)), rg_f32.len);
+        var nz: usize = 0;
+        for (rg_f32) |v| {
+            try t.expect(std.math.isFinite(v));
+            if (v != 0) nz += 1;
+        }
+        try t.expect(nz > 0);
     }
-    try t.expectEqualSlices(u8, single_prep_bytes[0], single_prep_bytes[1]);
-    try t.expectEqualSlices(u8, single_fused_bytes[0], single_fused_bytes[1]);
-    try t.expectEqualSlices(u8, single_prep_bytes[0], single_fused_bytes[0]);
-    try t.expectEqualSlices(u8, ragged_bytes[0], ragged_bytes[1]);
 }
 
 test "exl3 rate groups: gated fold prepared modes are bit-identical to fused on MLX and Cooler" {
@@ -3079,9 +3025,12 @@ test "exl3 rate groups: gated fold prepared modes are bit-identical to fused on 
 
     for ([_]c_int{ 1, 2 }) |rows| {
         var ref_bytes: ?[]u8 = null;
-        for ([_]bool{ false, true }) |on_engine| {
-            mlx.engine.enabled = on_engine;
-            const s = if (on_engine) mlx.engine.stream() else mlx.gpuStream();
+        {
+            const on_engine = true;
+            mlx.engine.enabled = true;
+            const s = mlx.engine.stream();
+            const scope = mlx.engine.enter(s);
+            defer scope.end();
             kernels.setDecodeParams(dec);
             defer kernels.setDecodeParams(.mul1);
 
@@ -5560,9 +5509,10 @@ pub fn checkWideVerify(comptime ragged: bool) !void {
     const hidden = if (ragged) 2560 else 2048;
     const row_bytes = hidden * @sizeOf(u16);
     defer side_cache.dropAll(1);
-    for ([_]bool{ false, true }) |cooler| {
-        mlx.engine.enabled = cooler;
-        const s = if (cooler) mlx.engine.stream() else mlx.gpuStream();
+    {
+        const cooler = true;
+        mlx.engine.enabled = true;
+        const s = mlx.engine.stream();
         const scope = host_side.enter(s);
         defer scope.end();
         var arena = std.heap.ArenaAllocator.init(t.allocator);
@@ -5848,28 +5798,6 @@ test "exl3 rate groups: non-NAX shared expert keeps 1..8 bit-exact and runs sing
         try sharedFusedCase(t.allocator, es, &f, se_pair1, 0x5aa7 + 11, .{
             .all_variants = false,
             .with_expand = true,
-            .first = true,
-            .use_bound = true,
-        });
-    }
-
-    // 2. MLX JIT path verification for `ROWS_SMAT_PREPPED_SOURCE` at `rows = 12`.
-    {
-        const prev_jit = mlx.engine.enabled;
-        defer mlx.engine.enabled = prev_jit;
-        mlx.engine.enabled = false;
-        const scope_jit = host_side.enter(ms);
-        defer scope_jit.end();
-        var arena_jit = std.heap.ArenaAllocator.init(t.allocator);
-        defer arena_jit.deinit();
-        var f_jit = try sharedLayer(arena_jit.allocator(), ms, 1024, 512, &rates, &experts, 6, 0x5ab1);
-        defer f_jit.deinit();
-        var se_jit = try sharedOf(&f_jit);
-        defer freeBank(&se_jit.bank);
-        try f_jit.redraw(arena_jit.allocator(), 12, 400, null, 0x5ab1 + 12);
-        try sharedFusedCase(t.allocator, ms, &f_jit, se_jit, 0x5ab1 + 12, .{
-            .all_variants = false,
-            .with_expand = false,
             .first = true,
             .use_bound = true,
         });

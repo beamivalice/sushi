@@ -2426,7 +2426,7 @@ test "ensureLoaded: a load refused because every other resident model is pinned 
     var tmp = std.testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
     if (@import("arch/registry.zig").ofModelType("qwen4_exp") == null) return error.SkipZigTest;
-    try tmp.dir.writeFile(io, .{ .sub_path = "config.json", .data = @embedFile("fixtures/model-configs/qwen4_exp.json") });
+    try tmp.dir.writeFile(io, .{ .sub_path = "config.json", .data = @import("arch/registry.zig").Fixtures("qwen4").shipped });
     try tmp.dir.writeFile(io, .{ .sub_path = "tokenizer.json", .data = "{\"model\":{\"type\":\"BPE\",\"vocab\":{\"a\":0},\"merges\":[]}}" });
     try tmp.dir.writeFile(io, .{ .sub_path = "tokenizer_config.json", .data = "{\"chat_template\":\"x\"}" });
     var buf: [std.fs.max_path_bytes]u8 = undefined;
@@ -2471,7 +2471,7 @@ test "ensureLoadedFresh: a model whose load failed is tried again, not answered 
     var tmp = std.testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
     if (@import("arch/registry.zig").ofModelType("qwen4_exp") == null) return error.SkipZigTest;
-    try tmp.dir.writeFile(io, .{ .sub_path = "config.json", .data = @embedFile("fixtures/model-configs/qwen4_exp.json") });
+    try tmp.dir.writeFile(io, .{ .sub_path = "config.json", .data = @import("arch/registry.zig").Fixtures("qwen4").shipped });
     try tmp.dir.writeFile(io, .{ .sub_path = "tokenizer.json", .data = "{\"model\":{\"type\":\"BPE\",\"vocab\":{\"a\":0},\"merges\":[]}}" });
     try tmp.dir.writeFile(io, .{ .sub_path = "tokenizer_config.json", .data = "{\"chat_template\":\"x\"}" });
     var buf: [std.fs.max_path_bytes]u8 = undefined;
@@ -2586,7 +2586,7 @@ test "a cold load ended before the inference thread takes it returns its model a
     var tmp = std.testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
     if (@import("arch/registry.zig").ofModelType("qwen4_exp") == null) return error.SkipZigTest;
-    try tmp.dir.writeFile(io, .{ .sub_path = "config.json", .data = @embedFile("fixtures/model-configs/qwen4_exp.json") });
+    try tmp.dir.writeFile(io, .{ .sub_path = "config.json", .data = @import("arch/registry.zig").Fixtures("qwen4").shipped });
     try tmp.dir.writeFile(io, .{ .sub_path = "tokenizer.json", .data = "{\"model\":{\"type\":\"BPE\",\"vocab\":{\"a\":0},\"merges\":[]}}" });
     try tmp.dir.writeFile(io, .{ .sub_path = "tokenizer_config.json", .data = "{\"chat_template\":\"x\"}" });
     var buf: [std.fs.max_path_bytes]u8 = undefined;
@@ -2884,7 +2884,7 @@ test "a setting saved after a cold load read its settings and before it claims t
     for ([_]Row{ .{ .server_wide = false, .tokenizer = tok }, .{ .server_wide = true, .tokenizer = tok }, .{ .server_wide = false, .tokenizer = "not json" } }) |row| {
         var tmp = std.testing.tmpDir(.{ .iterate = true });
         defer tmp.cleanup();
-        try tmp.dir.writeFile(io, .{ .sub_path = "config.json", .data = @embedFile("fixtures/model-configs/qwen4_exp.json") });
+        try tmp.dir.writeFile(io, .{ .sub_path = "config.json", .data = @import("arch/registry.zig").Fixtures("qwen4").shipped });
         try tmp.dir.writeFile(io, .{ .sub_path = "tokenizer_config.json", .data = "{\"chat_template\":\"x\"}" });
         var buf: [std.fs.max_path_bytes]u8 = undefined;
         const dir = buf[0..try tmp.dir.realPath(io, &buf)];
@@ -2918,7 +2918,7 @@ test "a queued cold load a shutdown ends with no memory left for its answer stil
     var tmp = std.testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
     if (@import("arch/registry.zig").ofModelType("qwen4_exp") == null) return error.SkipZigTest;
-    try tmp.dir.writeFile(io, .{ .sub_path = "config.json", .data = @embedFile("fixtures/model-configs/qwen4_exp.json") });
+    try tmp.dir.writeFile(io, .{ .sub_path = "config.json", .data = @import("arch/registry.zig").Fixtures("qwen4").shipped });
     try tmp.dir.writeFile(io, .{ .sub_path = "tokenizer.json", .data = "{\"model\":{\"type\":\"BPE\",\"vocab\":{\"a\":0},\"merges\":[]}}" });
     try tmp.dir.writeFile(io, .{ .sub_path = "tokenizer_config.json", .data = "{\"chat_template\":\"x\"}" });
     var buf: [std.fs.max_path_bytes]u8 = undefined;
@@ -2971,7 +2971,7 @@ test "an explicit load of a failed model refused at its claim keeps the stored f
     var tmp = std.testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
     if (@import("arch/registry.zig").ofModelType("qwen4_exp") == null) return error.SkipZigTest;
-    try tmp.dir.writeFile(io, .{ .sub_path = "config.json", .data = @embedFile("fixtures/model-configs/qwen4_exp.json") });
+    try tmp.dir.writeFile(io, .{ .sub_path = "config.json", .data = @import("arch/registry.zig").Fixtures("qwen4").shipped });
     try tmp.dir.writeFile(io, .{ .sub_path = "tokenizer.json", .data = "{\"model\":{\"type\":\"BPE\",\"vocab\":{\"a\":0},\"merges\":[]}}" });
     try tmp.dir.writeFile(io, .{ .sub_path = "tokenizer_config.json", .data = "{\"chat_template\":\"x\"}" });
     var buf: [std.fs.max_path_bytes]u8 = undefined;
@@ -3006,7 +3006,7 @@ test "a cold load whose files read runs out of memory is not stored, as a load's
     if (@import("arch/registry.zig").ofModelType("qwen4_exp") == null) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
-    try tmp.dir.writeFile(io, .{ .sub_path = "config.json", .data = @embedFile("fixtures/model-configs/qwen4_exp.json") });
+    try tmp.dir.writeFile(io, .{ .sub_path = "config.json", .data = @import("arch/registry.zig").Fixtures("qwen4").shipped });
     try tmp.dir.writeFile(io, .{ .sub_path = "tokenizer.json", .data = "{\"model\":{\"type\":\"BPE\",\"vocab\":{\"a\":0},\"merges\":[]}}" });
     try tmp.dir.writeFile(io, .{ .sub_path = "tokenizer_config.json", .data = "{\"chat_template\":\"x\"}" });
     var buf: [std.fs.max_path_bytes]u8 = undefined;
@@ -3053,7 +3053,7 @@ test "a files-read failure is not stored on a model another request loaded and u
     };
     var tmp = std.testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
-    try tmp.dir.writeFile(io, .{ .sub_path = "config.json", .data = @embedFile("fixtures/model-configs/qwen4_exp.json") });
+    try tmp.dir.writeFile(io, .{ .sub_path = "config.json", .data = @import("arch/registry.zig").Fixtures("qwen4").shipped });
     try tmp.dir.writeFile(io, .{ .sub_path = "tokenizer_config.json", .data = "{\"chat_template\":\"x\"}" });
     try tmp.dir.writeFile(io, .{ .sub_path = "tokenizer.json", .data = "not json" });
     var buf: [std.fs.max_path_bytes]u8 = undefined;
@@ -3074,7 +3074,7 @@ test "a files-read failure is not stored on a model another request loaded and u
 
 fn writeTinyDir(tmp: *std.testing.TmpDir) !void {
     const io = testing.io;
-    try tmp.dir.writeFile(io, .{ .sub_path = "config.json", .data = @embedFile("fixtures/model-configs/qwen4_exp.json") });
+    try tmp.dir.writeFile(io, .{ .sub_path = "config.json", .data = @import("arch/registry.zig").Fixtures("qwen4").shipped });
     try tmp.dir.writeFile(io, .{ .sub_path = "tokenizer.json", .data = "{\"model\":{\"type\":\"BPE\",\"vocab\":{\"a\":0},\"merges\":[]}}" });
     try tmp.dir.writeFile(io, .{ .sub_path = "tokenizer_config.json", .data = "{\"chat_template\":\"x\"}" });
 }

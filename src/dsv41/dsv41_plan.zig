@@ -3,6 +3,7 @@
 //! shared Metal arena `[host ring x 2 | scratch | optional tail alias]`, running both narrow and wide forwards
 //! through `core.beginNarrow` / `core.beginWide`.
 const std = @import("std");
+const shared_cell = @import("../shared_cell.zig");
 const mlx = @import("../mlx.zig");
 const mlx_pages = @import("../mlx_pages.zig");
 const core = @import("../tensor/core.zig");
@@ -2555,8 +2556,14 @@ pub fn runDraftSampled(
 
 /// Tests: grouped DSpark ticks a planned load ran in the wide region, off its narrow plans, and the ticks whose
 /// verify blocks it finished on them (`dsv41_sched.groupForward`).
-pub var group_wide_ticks_for_test: usize = 0;
-pub var group_plan_ticks_for_test: usize = 0;
+pub const SharedState = struct {
+    group_wide_ticks_for_test: usize = 0,
+    group_plan_ticks_for_test: usize = 0,
+};
+pub const state_cell = shared_cell.SharedOwned(.dsv41, SharedState, "dsv41_plan_state", .{});
+pub inline fn shared() *SharedState {
+    return state_cell.get();
+}
 
 /// The verify rows one solo DSpark round may take on the narrow plans: covers both stage blocks (`block + 1`)
 /// and serial-exact copy rounds (`exactVerifyRows`, capped at `ring_slack`) so copy rounds never enter the wide

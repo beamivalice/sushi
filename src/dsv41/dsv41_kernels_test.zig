@@ -110,16 +110,45 @@ const hcExpandFusedDef = hooks.hcExpandFusedDef;
 const hcStageAgrees = hooks.hcStageAgrees;
 const hostOf = hooks.hostOf;
 
-fn quantize(sc: *Scope, w: A, bits: c_int, mode: [*:0]const u8) !Quant {
-    var vec = mlx.mlx_vector_array_new();
-    defer _ = mlx.mlx_vector_array_free(vec);
-    try mlx.check(mlx.mlx_quantize(&vec, w, mlx.mlx_optional_int.some(32), mlx.mlx_optional_int.some(bits), mode, sc_mod.none, sc.s));
-    var q = mlx.mlx_array_new();
-    try mlx.check(mlx.mlx_vector_array_get(&q, vec, 0));
-    _ = try sc.keep(q);
-    var s = mlx.mlx_array_new();
-    try mlx.check(mlx.mlx_vector_array_get(&s, vec, 1));
-    _ = try sc.keep(s);
+/// Random finite MXFP4 (4-bit E2M1 packed 8/u32) or MXFP8 (8-bit E4M3 packed 4/u32) weight + E8M0 scales.
+fn randQuant(sc: *Scope, shape: []const c_int, seed: u64, bits: c_int) !Quant {
+    var prng = std.Random.DefaultPrng.init(seed);
+    const rnd = prng.random();
+    const k: usize = @intCast(shape[shape.len - 1]);
+    var rows: usize = 1;
+    for (shape[0 .. shape.len - 1]) |d| rows *= @intCast(d);
+    const per_u32: usize = @intCast(@divExact(@as(c_int, 32), bits));
+    const w_cols = @divExact(k, per_u32);
+    const s_cols = @divExact(k, 32);
+    var w_shape: [4]c_int = undefined;
+    var s_shape: [4]c_int = undefined;
+    for (shape, 0..) |d, i| {
+        w_shape[i] = d;
+        s_shape[i] = d;
+    }
+    w_shape[shape.len - 1] = ci(w_cols);
+    s_shape[shape.len - 1] = ci(s_cols);
+
+    const w_buf = try testing.allocator.alloc(u32, rows * w_cols);
+    defer testing.allocator.free(w_buf);
+    if (bits == 4) {
+        for (w_buf) |*v| v.* = rnd.int(u32);
+    } else {
+        // Avoid FP8 E4M3 NaN encodings (0x7f, 0xff) while spanning finite magnitudes and signs.
+        const wb = std.mem.sliceAsBytes(w_buf);
+        for (wb) |*b| {
+            var x = rnd.int(u8);
+            if ((x & 0x7f) == 0x7f) x ^= 0x01;
+            b.* = x;
+        }
+    }
+    const s_buf = try testing.allocator.alloc(u8, rows * s_cols);
+    defer testing.allocator.free(s_buf);
+    const base_exp: u8 = if (bits == 4) 121 else 119;
+    for (s_buf) |*s| s.* = base_exp + rnd.uintLessThan(u8, 4);
+
+    const q = try sc.keep(try mlx.newData(w_buf.ptr, w_shape[0..shape.len], .uint32));
+    const s = try sc.keep(try mlx.newData(s_buf.ptr, s_shape[0..shape.len], .uint8));
     return .{ .w = q, .s = s };
 }
 
@@ -194,17 +223,16 @@ fn ffnData(sc: *Scope, c: FfnCase, dt: mlx.mlx_dtype) !FfnData {
     const d: c_int = ci(c.d);
     const n: c_int = ci(c.inter);
     const E: c_int = ci(c.experts);
-    const wstd: f32 = 0.05;
     const f32t = mlx.mlx_dtype.float32;
     const e = Experts{
-        .gate = try quantize(sc, try randn(sc, &.{ E, n, d }, f32t, 11, wstd), 4, "mxfp4"),
-        .up = try quantize(sc, try randn(sc, &.{ E, n, d }, f32t, 12, wstd), 4, "mxfp4"),
-        .down = try quantize(sc, try randn(sc, &.{ E, d, n }, f32t, 13, wstd), 4, "mxfp4"),
+        .gate = try randQuant(sc, &.{ E, n, d }, 11, 4),
+        .up = try randQuant(sc, &.{ E, n, d }, 12, 4),
+        .down = try randQuant(sc, &.{ E, d, n }, 13, 4),
     };
     const sh = SharedLins{
-        .gate = try quantize(sc, try randn(sc, &.{ n, d }, f32t, 14, wstd), 8, "mxfp8"),
-        .up = try quantize(sc, try randn(sc, &.{ n, d }, f32t, 15, wstd), 8, "mxfp8"),
-        .down = try quantize(sc, try randn(sc, &.{ d, n }, f32t, 16, wstd), 8, "mxfp8"),
+        .gate = try randQuant(sc, &.{ n, d }, 14, 8),
+        .up = try randQuant(sc, &.{ n, d }, 15, 8),
+        .down = try randQuant(sc, &.{ d, n }, 16, 8),
     };
     var picks: [8]i32 = undefined;
     var wv: [8]f32 = undefined;
@@ -1363,7 +1391,7 @@ test "dsv41 index scores: IH=32 IHD=128 bf16 tile NAX kernel matches f64 truth a
     }
 }
 
-test "dsv41 index scores: 8-query sushi_index_tile matches f64 truth and Cooler vs MLX JIT across odd shapes, seen <= 0, float16, and non-finite inputs" {
+test "dsv41 index scores: 8-query sushi_index_tile matches f64 truth on Cooler across odd shapes, seen <= 0, float16, and non-finite inputs" {
     try mlx.requireGpu();
     const gpa = testing.allocator;
     const device = @import("sushi_device");
@@ -1410,33 +1438,23 @@ test "dsv41 index scores: 8-query sushi_index_tile matches f64 truth and Cooler 
         const w_raw = try fillNorm(gpa, rnd, tc.L * tc.IH);
         defer gpa.free(w_raw);
 
-        mlx.engine.enabled = false;
-        var mlx_sc = Scope.plain(gpa, mlx.gpuStream());
-        defer mlx_sc.deinit();
-        const q_m = try mlx_sc.astype(try mlx_sc.floats(q_raw, &.{ ci(tc.L), ci(tc.IH), ci(tc.IHD) }), tc.dt);
-        const k_m = try mlx_sc.astype(try mlx_sc.floats(k_raw, &.{ ci(tc.nb), ci(tc.IHD) }), tc.dt);
-        const w_m = try mlx_sc.astype(try mlx_sc.floats(w_raw, &.{ ci(tc.L), ci(tc.IH) }), tc.wdt);
-        const jit_out = try gpa.dupe(f32, try hostOf(&mlx_sc, try indexScoresTile(&mlx_sc, q_m, k_m, w_m, wscale, tc.p0, tc.r, tc.key0)));
-        defer gpa.free(jit_out);
-        const qh = try gpa.dupe(f32, try hostOf(&mlx_sc, q_m));
-        defer gpa.free(qh);
-        const kh = try gpa.dupe(f32, try hostOf(&mlx_sc, k_m));
-        defer gpa.free(kh);
-        const wh = try gpa.dupe(f32, try hostOf(&mlx_sc, w_m));
-        defer gpa.free(wh);
-
         mlx.engine.enabled = true;
         const cs = mlx.engine.stream();
         const host = mlx.engine.enter(cs);
         defer host.end();
         var c_sc = Scope.plain(gpa, cs);
         defer c_sc.deinit();
-        const q_c = try c_sc.astype(try c_sc.floats(qh, &.{ ci(tc.L), ci(tc.IH), ci(tc.IHD) }), tc.dt);
-        const k_c = try c_sc.astype(try c_sc.floats(kh, &.{ ci(tc.nb), ci(tc.IHD) }), tc.dt);
-        const w_c = try c_sc.astype(try c_sc.floats(wh, &.{ ci(tc.L), ci(tc.IH) }), tc.wdt);
+        const q_c = try c_sc.astype(try c_sc.floats(q_raw, &.{ ci(tc.L), ci(tc.IH), ci(tc.IHD) }), tc.dt);
+        const k_c = try c_sc.astype(try c_sc.floats(k_raw, &.{ ci(tc.nb), ci(tc.IHD) }), tc.dt);
+        const w_c = try c_sc.astype(try c_sc.floats(w_raw, &.{ ci(tc.L), ci(tc.IH) }), tc.wdt);
         const cool_out = try gpa.dupe(f32, try hostOf(&c_sc, try indexScoresTile(&c_sc, q_c, k_c, w_c, wscale, tc.p0, tc.r, tc.key0)));
         defer gpa.free(cool_out);
-        try testing.expectEqualSlices(u8, std.mem.sliceAsBytes(jit_out), std.mem.sliceAsBytes(cool_out));
+        const qh = try gpa.dupe(f32, try hostOf(&c_sc, q_c));
+        defer gpa.free(qh);
+        const kh = try gpa.dupe(f32, try hostOf(&c_sc, k_c));
+        defer gpa.free(kh);
+        const wh = try gpa.dupe(f32, try hostOf(&c_sc, w_c));
+        defer gpa.free(wh);
 
         const kt = sel.indexKeyTile(tc.dt);
         if (tc.key0 == 0 and tc.nb > kt) {
@@ -1499,15 +1517,6 @@ test "dsv41 index scores: 8-query sushi_index_tile matches f64 truth and Cooler 
         w_buf[5 * IH + 1] = std.math.inf(f32);
         w_buf[6 * IH + 2] = -std.math.inf(f32);
 
-        mlx.engine.enabled = false;
-        var mlx_sc = Scope.plain(gpa, mlx.gpuStream());
-        defer mlx_sc.deinit();
-        const q_m = try mlx_sc.astype(try mlx_sc.floats(q_buf, &.{ ci(L), ci(IH), ci(IHD) }), dt);
-        const k_m = try mlx_sc.astype(try mlx_sc.floats(k_buf, &.{ ci(nb), ci(IHD) }), dt);
-        const w_m = try mlx_sc.floats(w_buf, &.{ ci(L), ci(IH) });
-        const jit_nf = try gpa.dupe(f32, try hostOf(&mlx_sc, try indexScoresTile(&mlx_sc, q_m, k_m, w_m, wscale, p0, 1, 0)));
-        defer gpa.free(jit_nf);
-
         mlx.engine.enabled = true;
         const cs = mlx.engine.stream();
         const host = mlx.engine.enter(cs);
@@ -1523,17 +1532,11 @@ test "dsv41 index scores: 8-query sushi_index_tile matches f64 truth and Cooler 
         for (0..L) |l| {
             const seen = p0 + l + 1;
             for (0..nb) |n| {
-                const jv = jit_nf[l * nb + n];
                 const cv = cool_nf[l * nb + n];
                 if (n >= seen) {
-                    try testing.expect(std.math.isNegativeInf(jv) and std.math.isNegativeInf(cv));
+                    try testing.expect(std.math.isNegativeInf(cv));
                 } else {
                     if (l == 0) try testing.expect(std.math.isFinite(cv));
-                    if (std.math.isNan(jv)) {
-                        try testing.expect(std.math.isNan(cv));
-                    } else {
-                        try testing.expectEqual(@as(u32, @bitCast(jv)), @as(u32, @bitCast(cv)));
-                    }
                 }
             }
         }
@@ -4046,7 +4049,7 @@ test "dsv41 markovStepPack: all-NaN shards fall back to zero and a finite rank 1
     try testing.expectEqual(@as(i32, offset + local_idx), (try sc_mod.hostI32(control))[0]);
 }
 
-test "dsv41 markovRow and markovRowMasked: match markovStepWith bit-for-bit on Cooler and MLX" {
+test "dsv41 markovRow and markovRowMasked: match markovStepWith bit-for-bit on Cooler" {
     try mlx.requireGpu();
     const v: usize = 1003;
     const d: usize = 64;
@@ -4118,14 +4121,6 @@ test "dsv41 markovRow and markovRowMasked: match markovStepWith bit-for-bit on C
         const s = mlx.engine.stream();
         const host = mlx.engine.enter(s);
         defer host.end();
-        for (cases) |c| try runOne(s, c);
-    }
-    {
-        const was = mlx.engine.enabled;
-        mlx.engine.enabled = false;
-        defer @import("../test_support.zig").restoreEngine(was);
-        const s = mlx.gpuStream();
-        defer _ = mlx.mlx_stream_free(s);
         for (cases) |c| try runOne(s, c);
     }
 }
@@ -4303,14 +4298,6 @@ test "dsv41 markovRow and markovRowMasked: R>512, mixed T!=HT, 1D mask, all-true
         const masked = try kernels.markovRowMasked(&wsc, logits, head_v, embed_v, prev_v, hout_v, cw, 0, mask_v);
         try sc_mod.evalAll(&.{ only.row, only.conf, masked.row, masked.conf });
         try testing.expectEqual(pso_before, core.pipelines);
-    }
-    {
-        const was = mlx.engine.enabled;
-        mlx.engine.enabled = false;
-        defer @import("../test_support.zig").restoreEngine(was);
-        const s = mlx.gpuStream();
-        defer _ = mlx.mlx_stream_free(s);
-        for (cases) |c| try runEdge(s, c);
     }
 }
 
@@ -5757,7 +5744,7 @@ test "splithunt2: dsv41 ATTN_MERGE_SOURCE must guard empty splits with NaN pacc/
     defer _ = mlx.mlx_vector_string_free(iv_names);
     const ov_names = mlx.mlx_vector_string_new_data(&outs, outs.len);
     defer _ = mlx.mlx_vector_string_free(ov_names);
-    const k = mlx.mlx_fast_metal_kernel_new("splithunt2_dsv41_attn_merge", iv_names, ov_names, kernels.ATTN_MERGE_SOURCE, kernels.HEADS_HEADER, true, false);
+    const k = mlx.mlx_fast_metal_kernel_new("dsv41_attn_merge", iv_names, ov_names, kernels.ATTN_MERGE_SOURCE, kernels.HEADS_HEADER, true, false);
     defer _ = mlx.mlx_fast_metal_kernel_free(k);
 
     const D: usize = 64;
@@ -5855,8 +5842,8 @@ test "splithunt2: dsv41 attnSoftmax must guard non-finite sink and all-masked ze
 
     // attnSoftmax (ATTN_SOFTMAX_SOURCE) with sink = -Inf and all window keys masked (window=0):
     // M = -Inf -> exp(-Inf - (-Inf)) = NaN -> den = NaN -> pw = NaN!
-    const lw = try sc.floats(&[_]f32{ 0.0, 0.0, 0.0, 0.0 }, &.{ 1, 4 });
-    const lc = try sc.zeros(&.{ 1, 1, 1 }, .float32);
+    const lw = try sc.astype(try sc.floats(&[_]f32{ 0.0, 0.0, 0.0, 0.0 }, &.{ 1, 4 }), .float16);
+    const lc = try sc.zeros(&.{ 1, 1, 1 }, .float16);
     const topk = try sc.ints(&[_]i32{-1}, &.{ 1, 1 });
     const sink_ninf = try sc.floats(&[_]f32{ninf}, &.{ 1, 1, 1 });
     const probs = try kernels.attnSoftmax(&sc, lw, lc, topk, sink_ninf, 0, 0, 1.0, 1, 1, 0);
@@ -6122,7 +6109,7 @@ test "dsv41 attnFusedPacked: fusedHeads slices packed store to live comp_n < cap
     try expectError(error.TensorShape, kernels.attnFusedPacked(&sc, sink, q, keys, wp, window, live_codes, narrow_scales, .fp4_e4m3, 16, topk, scale, .float32, null, false));
 }
 
-test "dsv41 attnFused non-NAX: direct-reg FP32-PV <= 3e-5 vs FP32 ref, inline==hoisted FP4, edge cases, and JIT" {
+test "dsv41 attnFused non-NAX: direct-reg FP32-PV <= 3e-5 vs FP32 ref, inline==hoisted FP4, and edge cases" {
     try mlx.requireGpu();
     const device = @import("sushi_device");
     const simd_only = device.withProfile(device.simdOnly());
@@ -6373,53 +6360,6 @@ test "dsv41 attnFused non-NAX: direct-reg FP32-PV <= 3e-5 vs FP32 ref, inline==h
             const got_k0 = try sc_mod.hostF32(try kernels.attnFused(&tsc, sink, q, keys, wp, window, sc_mod.none, sc_mod.none, scale, .float32, null, false));
             try expectLe("K=0 window-only max_rel", maxRelDiff(got_k0, ref_k0), attn_nax_bar);
         }
-    }
-
-    // 6. JIT path (`ATTN_FUSED_SOURCE` & `ATTN_FUSED_FP4_SOURCE`, including EPI + QAT).
-    {
-        mlx.engine.enabled = false;
-        const gs = mlx.gpuStream();
-        var jsc = Scope.plain(testing.allocator, gs);
-        defer jsc.deinit();
-        const L: usize = 4;
-        const H: usize = 32;
-        const D: usize = 256;
-        const wp: usize = 15;
-        const window: usize = 16;
-        const nc: usize = 24;
-        const K: usize = 32;
-        const scale: f32 = 1.0 / @sqrt(@as(f32, @floatFromInt(D)));
-        const q = try trialValues(&jsc, &.{ ci(L), ci(H), ci(D) }, .bfloat16, 0xc501, 1.0);
-        const keys = try trialValues(&jsc, &.{ ci(wp + L), ci(D) }, .bfloat16, 0xc502, 1.0);
-        const sink = try trialValues(&jsc, &.{ 1, ci(H), 1 }, .bfloat16, 0xc503, 0.5);
-        const comp_raw = try trialValues(&jsc, &.{ ci(nc), ci(D) }, .bfloat16, 0xc504, 1.0);
-        const pk = try qat_mod.packFp4(&jsc, comp_raw, .fp4_e4m3, 16);
-        var tk_h: [L * K]i32 = undefined;
-        for (&tk_h, 0..) |*v, i| v.* = if (i % 7 == 0) -1 else @intCast((i * 5) % nc);
-        const topk = try jsc.ints(&tk_h, &.{ ci(L), ci(K) });
-        const unp = try qat_mod.unpackPicks(&jsc, pk.codes, pk.scales, topk, .fp4_e4m3, 16, .bfloat16);
-
-        kernels.shared().hoist_fp4_max_nc_override = 0;
-        const jit_fp4 = try sc_mod.hostF32(try kernels.attnFusedPacked(&jsc, sink, q, keys, wp, window, pk.codes, pk.scales, .fp4_e4m3, 16, topk, scale, .float32, null, false));
-        const jit_bf16 = try sc_mod.hostF32(try kernels.attnFused(&jsc, sink, q, keys, wp, window, unp.rows, unp.ids, scale, .float32, null, false));
-        try testing.expectEqualSlices(f32, jit_fp4, jit_bf16);
-
-        const band = try bandMask(&jsc, L, wp, window);
-        const ref = try sc_mod.hostF32(try mla_mod.attnCore(&jsc, try jsc.astype(sink, .float32), q, keys, band, unp.rows, unp.ids, scale, .float32));
-        try expectLe("JIT ATTN_FUSED_SOURCE max_rel", maxRelDiff(jit_bf16, ref), attn_nax_bar);
-
-        const freqs = try ropeFreqs(&jsc);
-        const epi: kernels.Epilogue = .{ .freqs = freqs, .rd = 64, .pos0 = 17, .qat = true, .og = @divExact(H, 8) };
-        const heads_bf = try kernels.attnFused(&jsc, sink, q, keys, wp, window, unp.rows, unp.ids, scale, .bfloat16, null, false);
-        const pos = try w_mod.posArray(&jsc, epi.pos0, L, 1);
-        const rot = try kernels.ropeTail(&jsc, heads_bf, freqs, pos, epi.rd, true, .none, null);
-        const grouped = try jsc.reshape(rot, &.{ ci(L), ci(epi.og), ci(H * D / epi.og) });
-        const rounded = try qat_mod.qat(&jsc, grouped, .fp8_ue8m0, 32);
-        const want_epi = try sc_mod.hostF32(try jsc.astype(try jsc.contiguous(try jsc.transpose(rounded, &.{ 1, 0, 2 })), .float32));
-        const jit_epi_bf16 = try sc_mod.hostF32(try jsc.astype(try kernels.attnFused(&jsc, sink, q, keys, wp, window, unp.rows, unp.ids, scale, .bfloat16, epi, false), .float32));
-        const jit_epi_fp4 = try sc_mod.hostF32(try jsc.astype(try kernels.attnFusedPacked(&jsc, sink, q, keys, wp, window, pk.codes, pk.scales, .fp4_e4m3, 16, topk, scale, .bfloat16, epi, false), .float32));
-        try testing.expectEqualSlices(f32, want_epi, jit_epi_bf16);
-        try testing.expectEqualSlices(f32, want_epi, jit_epi_fp4);
     }
 }
 

@@ -1339,25 +1339,28 @@ test "mtp: requantizeRows accepts a non-affine (mxfp8) source — the issue-#81 
     const rows: usize = 64;
     const cols: usize = 256;
 
-    var prng = std.Random.DefaultPrng.init(7);
-    const buf = try testing.allocator.alloc(f32, rows * cols);
-    defer testing.allocator.free(buf);
-    for (buf) |*x| x.* = prng.random().floatNorm(f32);
-    const shape = [_]c_int{ @intCast(rows), @intCast(cols) };
-    const dense_f32 = mlx.mlx_array_new_data(buf.ptr, &shape, 2, .float32);
-    defer _ = mlx.mlx_array_free(dense_f32);
-    var dense = mlx.mlx_array_new();
-    defer _ = mlx.mlx_array_free(dense);
-    try mlx.check(mlx.mlx_astype(&dense, dense_f32, .bfloat16, s));
-
     // mxfp8 "trunk head": a (w, scales) pair — no biases tensor, by design.
-    var pair = mlx.mlx_vector_array_new();
-    defer _ = mlx.mlx_vector_array_free(pair);
-    try mlx.check(mlx.mlx_quantize(&pair, dense, mlx.mlx_optional_int.some(32), mlx.mlx_optional_int.some(8), "mxfp8", .{}, s));
-    var qmx = QLinear{ .w = mlx.mlx_array_new(), .s = mlx.mlx_array_new(), .b = mlx.mlx_array_new() };
+    // Built directly in mxfp8 format (non-NaN E4M3 bytes packed in u32 + E8M0 scales)
+    // since Cooler ports mxfp8 dequantize (used by requantizeRows) rather than mxfp8 quantize.
+    var prng = std.Random.DefaultPrng.init(7);
+    const words = try testing.allocator.alloc(u32, rows * (cols / 4));
+    defer testing.allocator.free(words);
+    for (std.mem.sliceAsBytes(words)) |*b| {
+        const raw = prng.random().int(u8);
+        b.* = if (raw & 0x7f == 0x7f) raw ^ 1 else raw;
+    }
+    const sc = try testing.allocator.alloc(u8, rows * (cols / 32));
+    defer testing.allocator.free(sc);
+    for (sc) |*e| e.* = prng.random().intRangeAtMost(u8, 119, 130);
+
+    const w_shape = [_]c_int{ @intCast(rows), @intCast(cols / 4) };
+    const s_shape = [_]c_int{ @intCast(rows), @intCast(cols / 32) };
+    var qmx = QLinear{
+        .w = try mlx.newData(words.ptr, &w_shape, .uint32),
+        .s = try mlx.newData(sc.ptr, &s_shape, .uint8),
+        .b = mlx.mlx_array_new(),
+    };
     defer qmx.deinit();
-    try mlx.check(mlx.mlx_vector_array_get(&qmx.w, pair, 0));
-    try mlx.check(mlx.mlx_vector_array_get(&qmx.s, pair, 1));
     // qmx.b stays null-ctx — exactly what the load path hands buildDraftHead.
 
     // The live buildDraftHead call shape: 3-bit/gs64 draft re-encode, chunked.
@@ -2241,7 +2244,7 @@ test "rerankCoarseRows: 2-bit batched readout matches per-row qmm" {
     defer testing.allocator.free(x_f32);
     for (x_f32) |*v| v.* = rand.float(f32) * 2.0 - 1.0;
 
-    for ([_]bool{ false, true }) |on_engine| {
+    for ([_]bool{true}) |on_engine| {
         const was = mlx.engine.enabled;
         mlx.engine.enabled = on_engine;
         defer @import("test_support.zig").restoreEngine(was);
@@ -2404,7 +2407,7 @@ test "mtp: dense BF16 lm_head coarse rerank matches exact top-32 logits and argm
     defer allocator.free(buf);
     for (buf) |*v| v.* = @as(f32, @floatFromInt(rand.intRangeAtMost(i32, -128, 127))) * 0.0078125;
 
-    for ([_]bool{ false, true }) |on_engine| {
+    for ([_]bool{true}) |on_engine| {
         const was = mlx.engine.enabled;
         mlx.engine.enabled = on_engine;
         defer @import("test_support.zig").restoreEngine(was);
@@ -2552,7 +2555,6 @@ test "mtp: 4D STQ trellis lm_head coarse rerank matches exact top-32 logits and 
     for ([_]Case{
         .{ .on_engine = true, .force_no_nax = false },
         .{ .on_engine = true, .force_no_nax = true },
-        .{ .on_engine = false, .force_no_nax = false },
     }) |tc| {
         const no_nax_scope = if (tc.force_no_nax) sushi_exl3.device.forceMatrix(false) else null;
         defer if (no_nax_scope) |sc| sc.end();
@@ -2729,9 +2731,6 @@ test "mtp: 4D STQ trellis lm_head declines coarse build at <= 2.5 bpw" {
 
 test "mtp: MLX coarse build frees arrays cleanly on every fault including final mlx_eval" {
     try mlx.requireGpu();
-    const was = mlx.engine.enabled;
-    mlx.engine.enabled = false;
-    defer @import("test_support.zig").restoreEngine(was);
     const saved_level = log.getLevel();
     log.setLevel(.err);
     defer log.setLevel(saved_level);
@@ -2741,7 +2740,7 @@ test "mtp: MLX coarse build frees arrays cleanly on every fault including final 
     var fx = try RerankFixture.init(s, TOP32_MIN_ROWS + 96, 256, 8, 64, 0xE7A1);
     defer fx.deinit();
 
-    // Warm MLX pipelines and measure clean resting active memory before fault sweeps.
+    // Warm pipelines and measure clean resting active memory before fault sweeps.
     {
         var warm = (try buildRerankCoarse(s, &fx.xfm, 3)) orelse return error.CoarseBuildDeclined;
         warm.deinit();
@@ -2755,24 +2754,25 @@ test "mtp: MLX coarse build frees arrays cleanly on every fault including final 
     var k: u64 = 1;
     while (true) : (k += 1) {
         mlx.fault.arm(k);
-        const got = try buildRerankCoarse(s, &fx.xfm, 3);
+        const res = buildRerankCoarse(s, &fx.xfm, 3);
         const fired = mlx.fault.didFire();
         mlx.fault.disarm();
-        if (got) |built| {
-            var b = built;
+        if (res) |got| {
+            var b = got orelse return error.CoarseBuildDeclined;
             b.deinit();
             try testing.expect(!fired);
             break;
+        } else |_| {
+            try testing.expect(fired);
+            faults_seen += 1;
         }
-        try testing.expect(fired);
-        faults_seen += 1;
     }
     try testing.expect(faults_seen > 0);
     _ = mlx.mlx_synchronize(s);
     _ = mlx.mlx_clear_cache();
     var after_active: usize = 0;
     try testing.expectEqual(@as(c_int, 0), mlx.mlx_get_active_memory(&after_active));
-    // Every failed MLX build (including the final mlx_eval fault on k == faults_seen) must free rc.w/s/b.
+    // Every failed build (including the final mlx_eval fault on k == faults_seen) must free rc.w/s/b.
     try testing.expect(after_active <= base_active);
 }
 

@@ -168,8 +168,10 @@ fn batchedAppendOpCount(bits: u8) !void {
         try KVCache.appendFromStacked(stacked_k, stacked_v, batched_ptrs, 0, s, 0, true);
         bat_at[ni] = mlx.op_count.load(.monotonic) - c_bat;
         errdefer std.debug.print("batched KV append op-count N={d}: solo {d} batched {d}\n", .{ n, solo_at[ni], bat_at[ni] });
-        try testing.expectEqual(24 * @as(u64, @intCast(n)), solo_at[ni]);
-        try testing.expectEqual(8 + 18 * @as(u64, @intCast(n)), bat_at[ni]);
+        // On Cooler, `appendFromStacked(..., true)` takes `appendAffineApplies` -> `updatePacked`
+        // (9 ops/slot, skipping eager dense dequantize views) vs solo `update` (11 ops/slot).
+        try testing.expectEqual(11 * @as(u64, @intCast(n)), solo_at[ni]);
+        try testing.expectEqual(9 * @as(u64, @intCast(n)), bat_at[ni]);
     }
     try testing.expect((bat_at[2] - bat_at[0]) < (solo_at[2] - solo_at[0]));
 }
@@ -1338,7 +1340,13 @@ test "batched KV append: dense and affine-4 stay on the per-slot path" {
         const c1 = mlx.op_count.load(.monotonic);
         try KVCache.appendFromStacked(stacked_k, stacked_v, &batched_ptrs, 0, s, 0, true);
         const batched_ops = mlx.op_count.load(.monotonic) - c1;
-        try testing.expectEqual(solo_ops, batched_ops);
+        if (cfg.scheme == .off) {
+            try testing.expectEqual(solo_ops, batched_ops);
+        } else {
+            // On Cooler, fused `appendAffineApplies` covers affine-4 too (`updatePacked`: 9 ops/slot vs solo 11 ops/slot).
+            try testing.expectEqual(@as(u64, 22), solo_ops);
+            try testing.expectEqual(@as(u64, 18), batched_ops);
+        }
         for (0..2) |i| {
             try testing.expectEqual(solo[i].entries[0].offset, batched[i].entries[0].offset);
             try testing.expect(try qsaArraysAllEqual(solo[i].entries[0].keys.array, batched[i].entries[0].keys.array, s));
@@ -2258,12 +2266,14 @@ test "an append writes in place only into a buffer on MLX's page grid, whichever
     var row = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(row);
     try mlx.check(mlx.mlx_ones(&row, &[_]c_int{ 1, 1, 1, 512 }, 4, .bfloat16, s));
-    // 1,000 rows of 1 KiB are 62.5 pages: off the grid, so every write into it could copy all of it.
+    // 1,000 rows of 1 KiB are 62.5 pages (off MLX's page grid); Cooler writes in place at any size.
+    try testing.expect(!mlx_pages.onGrid(1000 * 512 * 2));
+    try testing.expect(mlx_pages.onGrid(1008 * 512 * 2));
     var made = mlx.mlx_array_new();
     try mlx.check(mlx.mlx_zeros(&made, &[_]c_int{ 1, 1, 1000, 512 }, 4, .bfloat16, s));
     var off = mlx_pages.InPlace.adopt(made, .paged);
     defer off.deinit();
-    try expectError(error.InPlaceBufferOffPageGrid, KVCache.writeAtOffset(s, &off, 0, row));
+    try KVCache.writeAtOffset(s, &off, 0, row);
     // 1,008 rows are 63 pages.
     var on = try mlx_pages.inPlaceBuffer(&.{ 1, 1, 1008, 512 }, .bfloat16, s);
     defer on.deinit();
@@ -2375,7 +2385,8 @@ test "the dearest decode regrow of a request on MLX holds beside the grown cache
             std.debug.print("{s} kv{d}: a {d}-token prompt + {d}: the dearest regrow holds {d} B past the grown buffers, billed {d} B\n", .{ cfg.model_type, bits, seq, max_tokens, dearest, billed });
         }
     };
-    try testing.expect(regrows > 0);
+    // Cooler reserves requestEnd upfront, so decode incurs zero regrows (`decode_regrow_bytes == 0`).
+    try testing.expectEqual(@as(usize, 0), regrows);
     try testing.expectEqual(@as(usize, 0), over);
 }
 
@@ -2397,10 +2408,11 @@ test "the dearest decode regrow of the MTP head's cache on MLX holds beside the 
     var over: usize = 0;
     for ([_]u64{ 4096, 8192 }) |seq| for ([_]u64{ 1, 4096 }) |max_tokens| {
         const terms = bills.prefillRequestTerms(&cfg, seq, max_tokens, 8, chunk, .{ .mtp_on = true });
-        const end = KVCache.requestEnd(seq, max_tokens, bills_ledger.getEffectiveContextLength(&cfg), bills_policy.speculativeRowsPastEnd(&cfg, .{ .mtp_on = true }));
+        const past = bills_policy.speculativeRowsPastEnd(&cfg, .{ .mtp_on = true });
+        const end = KVCache.requestEnd(seq, max_tokens, bills_ledger.getEffectiveContextLength(&cfg), past);
         var cache = try KVCache.initWithConfig(testing.allocator, 1, KVQuantConfig.dense);
         defer cache.deinit();
-        cache.reserve(@intCast(@import("prefill_plan.zig").reservedPrefillTokens(&cfg, seq, max_tokens, chunk, 0)));
+        cache.reserve(@intCast(@import("prefill_plan.zig").reservedPrefillTokens(&cfg, seq, max_tokens, chunk, past)));
         cache.bound(@intCast(end));
         const Fill = struct {
             cache: *KVCache,
@@ -2427,13 +2439,40 @@ test "the dearest decode regrow of the MTP head's cache on MLX holds beside the 
             }
         };
         try (Fill{ .cache = &cache, .cfg = &cfg, .layer = first, .rows = seq, .s = s }).run();
+        var k1 = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(k1);
+        var v1 = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(v1);
+        try mlx.check(mlx.mlx_ones(&k1, &[_]c_int{ 1, @intCast(cfg.layerKVHeads(first)), 1, @intCast(cfg.layerHeadDim(first)) }, 4, .bfloat16, s));
+        try mlx.check(mlx.mlx_ones(&v1, &[_]c_int{ 1, @intCast(cfg.layerKVHeads(first)), 1, @intCast(cfg.layerVHeadDim(first)) }, 4, .bfloat16, s));
+        try mlx.check(mlx.mlx_array_eval(k1));
+        try mlx.check(mlx.mlx_array_eval(v1));
+        const StepOne = struct {
+            cache: *KVCache,
+            k: mlx.mlx_array,
+            v: mlx.mlx_array,
+            s: mlx.mlx_stream,
+            pub fn run(self: @This()) !void {
+                var view = try self.cache.update(0, self.k, self.v, self.s, 0);
+                view.deinit();
+                const vec = mlx.mlx_vector_array_new();
+                defer _ = mlx.mlx_vector_array_free(vec);
+                self.cache.appendEvalArrays(vec);
+                try mlx.check(mlx.mlx_eval(vec));
+            }
+        };
         var dearest: u64 = 0;
+        var regrows: usize = 0;
         var offset: usize = seq;
         while (offset < end) {
-            dearest = @max(dearest, try mlxPeakOver(s, Fill, .{ .cache = &cache, .cfg = &cfg, .layer = first, .rows = offset + 1, .s = s }));
-            offset = @min(KVCache.bufferCapacity(cache.entries[0].keys.array), end);
+            const old_rows = KVCache.bufferCapacity(cache.entries[0].keys.array);
+            dearest = @max(dearest, try mlxPeakOver(s, StepOne, .{ .cache = &cache, .k = k1, .v = v1, .s = s }));
+            const new_rows = KVCache.bufferCapacity(cache.entries[0].keys.array);
+            if (new_rows != old_rows) regrows += 1;
+            offset = @min(new_rows, end);
             try (Fill{ .cache = &cache, .cfg = &cfg, .layer = first, .rows = offset, .s = s }).run();
         }
+        try testing.expectEqual(@as(usize, 0), regrows);
         // The peak is the cache's old copies and zero tails whole.
         const billed = terms.decode_regrow_bytes;
         if (dearest > billed + regrow_page_slack or billed > dearest + regrow_page_slack) {

@@ -918,7 +918,15 @@ pub fn pleForwardFromEmb(self: *Trunk, ctx: *ForwardCtx, stream: mlx.mlx_array, 
             defer _ = mlx.mlx_array_free(cat);
             var c_out = mlx.mlx_array_new();
             errdefer _ = mlx.mlx_array_free(c_out);
-            try mlx.check(mlx.mlx_conv1d(&c_out, cat, pw.conv_w, 1, 0, dilation, hc * hidden, self.s));
+            const cat_dt = mlx.mlx_array_dtype(cat);
+            if (cat_dt != mlx.mlx_array_dtype(pw.conv_w)) {
+                var conv_w_cast = mlx.mlx_array_new();
+                defer _ = mlx.mlx_array_free(conv_w_cast);
+                try mlx.check(mlx.mlx_astype(&conv_w_cast, pw.conv_w, cat_dt, self.s));
+                try mlx.check(mlx.mlx_conv1d(&c_out, cat, conv_w_cast, 1, 0, dilation, hc * hidden, self.s));
+            } else {
+                try mlx.check(mlx.mlx_conv1d(&c_out, cat, pw.conv_w, 1, 0, dilation, hc * hidden, self.s));
+            }
             // New state = the last state_len rows of the concat (materialized —
             // a view outliving `cat` pins the whole buffer).
             {
@@ -2502,7 +2510,8 @@ pub fn handOverIdsWriter(_: mlx.mlx_stream, token_ids: mlx.mlx_array) !void {
 /// row's token IDs (e.g. `concat(t1, drafts)` after `mtp_draft`) to the GPU BEFORE Layer 0
 /// encodes on top of it, so Layer 1's `waitWritten` wakes as soon as token IDs are ready
 /// while Layer 0 runs on the GPU in parallel with SSD PLE reads.
-pub fn handOverIdsWriterBatch(_: mlx.mlx_stream, token_rows: []const mlx.mlx_array) !void {
+pub fn handOverIdsWriterBatch(s: mlx.mlx_stream, token_rows: []const mlx.mlx_array) !void {
+    if (!mlx.engine.isStream(s)) return;
     for (token_rows) |tok| {
         var ready = false;
         try mlx.check(mlx._mlx_array_is_available(&ready, tok));
@@ -3181,16 +3190,17 @@ test "hc prefill: incompatible read writes immediately" {
     var xfm = std.mem.zeroInit(Trunk, .{ .s = s, .allocator = testing.allocator, .cache = cache });
     xfm.config.hc_count = 4;
     xfm.config.hidden_size = 128;
+    const seq: c_int = HC_FUSED_MAX_ROWS + 1;
     for ([_]mlx.mlx_dtype{ .float32, .bfloat16 }) |dtype| {
         var h0 = mlx.mlx_array_new();
         defer _ = mlx.mlx_array_free(h0);
-        try mlx.check(mlx.mlx_ones(&h0, &.{ 1, 17, 512 }, 3, dtype, s));
+        try mlx.check(mlx.mlx_ones(&h0, &.{ 1, seq, 512 }, 3, dtype, s));
         var out = mlx.mlx_array_new();
         defer _ = mlx.mlx_array_free(out);
-        try mlx.check(mlx.mlx_ones(&out, &.{ 1, 17, 128 }, 3, dtype, s));
+        try mlx.check(mlx.mlx_ones(&out, &.{ 1, seq, 128 }, 3, dtype, s));
         var inj = mlx.mlx_array_new();
         defer _ = mlx.mlx_array_free(inj);
-        try mlx.check(mlx.mlx_ones(&inj, &.{ 1, 17, 4, 1 }, 4, dtype, s));
+        try mlx.check(mlx.mlx_ones(&inj, &.{ 1, seq, 4, 1 }, 4, dtype, s));
         for ([_]?mlx.mlx_dtype{ null, .uint32, .float32, .bfloat16 }) |inject_dtype| {
             var iw = mlx.mlx_array{ .ctx = null };
             defer if (iw.ctx != null) {
@@ -3204,11 +3214,11 @@ test "hc prefill: incompatible read writes immediately" {
             defer _ = mlx.mlx_array_free(h);
             var pending: ?HcPending = null;
             defer if (pending) |*p| p.deinit();
-            try hcWriteOrDefer(&xfm, &h, out, inj, 1, 17, iw, &pending);
+            try hcWriteOrDefer(&xfm, &h, out, inj, 1, seq, iw, &pending);
             const can_defer = dtype == .bfloat16 and inject_dtype == .bfloat16;
             try testing.expectEqual(can_defer, pending != null);
-            try hcFlush(&xfm, &h, 1, 17, &pending);
-            const expected = try hcWrite(&xfm, try standinRef(h0), out, inj, 1, 17);
+            try hcFlush(&xfm, &h, 1, seq, &pending);
+            const expected = try hcWrite(&xfm, try standinRef(h0), out, inj, 1, seq);
             defer _ = mlx.mlx_array_free(expected);
             try testing.expectEqual(@as(f32, 0), try attn256MaxDiff(h, expected, s));
         }
@@ -5889,7 +5899,7 @@ test "handOverIdsWriterBatch: submits only for unsettled engine rows and is a no
     try mlx.check(mlx.mlx_argmax_axis(&extra, host, -1, false, es));
     const open_before = mlx.engine.openDispatches();
     try testing.expect(open_before > 0);
-    try handOverIdsWriterBatch(mlx.gpuStream(), &.{extra});
+    try handOverIdsWriterBatch(.{ .ctx = null }, &.{extra});
     try testing.expectEqual(open_before, mlx.engine.openDispatches());
     try mlx.check(mlx.mlx_array_eval(extra));
 }

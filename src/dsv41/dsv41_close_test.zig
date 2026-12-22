@@ -1341,10 +1341,11 @@ test "a DeepSeek slot's state bytes hold the model's rows and windows and the li
     slot.request = null;
     slot.legacy_gen = null;
 
-    const rows_and_windows = dsv41_store.stateBytes(&m.dec_state.?);
-    try testing.expect(rows_and_windows > 0);
+    const held_state = dsv41_store.heldBytes(&m.dec_state.?);
+    const live_ids = @as(u64, dsv41_prefix.liveOf(hc).tokens.len) * @sizeOf(u32);
+    try testing.expect(held_state > 0);
     try testing.expect(dsv41_prefix.liveOf(hc).bytes() > 0);
-    try testing.expectEqual(rows_and_windows + dsv41_prefix.liveOf(hc).bytes(), scheduler_mod.slotStateBytes(&slot));
+    try testing.expectEqual(held_state + live_ids, scheduler_mod.slotStateBytes(&slot));
 
     var sch = scheduler_mod.Scheduler.initForTest(std.testing.io, std.testing.allocator);
     sch.allocator = a;
@@ -1358,7 +1359,7 @@ test "a DeepSeek slot's state bytes hold the model's rows and windows and the li
     scheduler_mod.cullDecodingWith(&sch, struct {
         fn commit(_: *scheduler_mod.Scheduler, _: *scheduler_mod.Slot) void {}
     }.commit);
-    try testing.expectEqual(rows_and_windows + dsv41_prefix.liveOf(hc).bytes(), sch.resident_live_kv_bytes.load(.monotonic));
+    try testing.expectEqual(held_state + live_ids, sch.resident_live_kv_bytes.load(.monotonic));
 }
 
 test "a DeepSeek slot with no DSpark round ticks alone or joins as plain, and two drafting slots of the same model join for grouped DSpark" {

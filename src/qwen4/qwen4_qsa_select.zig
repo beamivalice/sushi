@@ -2387,10 +2387,9 @@ test "qsa pooled keys: f16 and f32 operands, other head and rope widths, and a C
     try mlx.check(mlx.mlx_slice(&cos60, cs.cos, &[_]c_int{ 0, 0 }, 2, &[_]c_int{ 1, 60 }, 2, &[_]c_int{ 1, 1 }, 2, s));
     try testing.expect((try qsaPoolNormRopeFused(s, kb4, w, 1e-6, cos60, cos60, 60)) == null);
 
-    const cpu = mlx.engine.stream();
-    defer _ = mlx.mlx_stream_free(cpu);
+    const non_gpu: mlx.mlx_stream = .{ .ctx = null };
     const switches = qsa_pool_rope_tpl_switches;
-    try testing.expect((try qsaPoolNormRopeFused(cpu, kb4, w, 1e-6, cs.cos, cs.sin, 64)) == null);
+    try testing.expect((try qsaPoolNormRopeFused(non_gpu, kb4, w, 1e-6, cs.cos, cs.sin, 64)) == null);
     try testing.expectEqual(switches, qsa_pool_rope_tpl_switches);
 }
 

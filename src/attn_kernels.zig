@@ -3258,17 +3258,12 @@ test "attn_kernels: scalar SideCache helpers allocate on Cooler under planActive
 
 test "dense quantized split-K slots match solo bits and dequantized causal SDPA" {
     try mlx.requireGpu();
-    const was = mlx.engine.enabled;
-    defer test_support.restoreEngine(was);
-    for ([_]bool{ false, true }) |cooler| {
-        mlx.engine.enabled = cooler;
-        const s = if (cooler) mlx.engine.stream() else mlx.gpuStream();
-        const host = mlx.engine.enter(s);
-        defer host.end();
-        for ([_]u8{ 4, 8 }) |bits| {
-            try checkDenseQuantSlots(s, bits, 64);
-            try checkDenseQuantSlots(s, bits, 128);
-        }
+    const s = mlx.engine.stream();
+    const host = mlx.engine.enter(s);
+    defer host.end();
+    for ([_]u8{ 4, 8 }) |bits| {
+        try checkDenseQuantSlots(s, bits, 64);
+        try checkDenseQuantSlots(s, bits, 128);
     }
 }
 
@@ -3312,12 +3307,6 @@ fn checkDenseQuantSlots(s: mlx.mlx_stream, bits: u8, gs: u32) !void {
                 .ratio = 1,
                 .dtype = .bfloat16,
             };
-            if (gs == 128 and !mlx.engine.isStream(s)) {
-                // The one-row slot has four scales per triple, despite a full packed row.
-                try std.testing.expect(mlx.mlx_array_size(arrays[0][1]) == 4);
-                try std.testing.expect((try splitKAttnBatchedDispatch(s, q, &.{}, &arrays, &lengths, scale, key)) == null);
-                continue;
-            }
             var solos: [4]mlx.mlx_array = @splat(.{});
             defer for (solos) |out| {
                 if (out.ctx != null) _ = mlx.mlx_array_free(out);

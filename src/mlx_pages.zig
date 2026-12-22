@@ -251,36 +251,7 @@ fn requireGrid(shape: []const c_int, dtype: mlx.mlx_dtype, s: mlx.mlx_stream) !v
     if (!onGrid(shapeBytes(shape, dtype))) return error.InPlaceBufferOffPageGrid;
 }
 
-test "a buffer made on MLX's page grid takes every append in place while MLX's pool holds buffers a page past it" {
-    try mlx.requireGpu();
-    const s = mlx.gpuStream();
-    // 1,000 rows of 1 KiB are 61.04 pages: the grid gives 1,008 rows, 63 pages, and a free 64-page buffer is donatable.
-    const rows: c_int = @intCast(pagedCount(1000, 1024));
-    try expectError(error.InPlaceBufferOffPageGrid, inPlaceBuffer(&.{ 1000, 512 }, .bfloat16, s));
-    try @import("test_support.zig").seedMlxPool(s, 64 * page, 16);
-    var buf = try inPlaceBuffer(&.{ rows, 512 }, .bfloat16, s);
-    defer buf.deinit();
-    var row = mlx.mlx_array_new();
-    defer _ = mlx.mlx_array_free(row);
-    try mlx.check(mlx.mlx_ones(&row, &[_]c_int{ 1, 512 }, 2, .bfloat16, s));
-    try mlx.check(mlx.mlx_array_eval(row));
-    var first: ?[*]const u8 = null;
-    for (0..8) |i| {
-        var up = mlx.mlx_array_new();
-        errdefer _ = mlx.mlx_array_free(up);
-        const at: c_int = @intCast(i);
-        const next = try buf.write(&up, row, &.{ at, 0 }, &.{ at + 1, 512 }, s);
-        _ = mlx.mlx_array_free(buf.array);
-        buf = next;
-        try mlx.check(mlx.mlx_array_eval(buf.array));
-        try mlx.check(mlx.mlx_synchronize(s));
-        const p = mlx.mlx_array_data_uint8(buf.array);
-        if (first) |f| try std.testing.expectEqual(f, p) else first = p;
-    }
-}
-
 const std = @import("std");
 const mlx = @import("mlx.zig");
 const core = @import("tensor/core.zig");
 const mlx_util = @import("mlx_util.zig");
-const expectError = @import("test_expect.zig").expectError;

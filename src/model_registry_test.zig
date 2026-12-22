@@ -2408,7 +2408,6 @@ test "ModelRegistry: a rescan drops an unheld entry whose folder holds a config 
     const cases = [_]Case{
         .{ .dir = "beamster/Unsupported", .config = "{\"model_type\":\"llama\"}" },
         .{ .dir = "beamster/HalfWritten", .config = "{\"model_type\":\"" ++ served[0 .. served.len - 1] },
-        .{ .dir = "beamster/Drafter", .config = "{\"model_type\":\"" ++ served ++ "\",\"block_size\":4,\"mask_token_id\":3,\"target_layer_ids\":[1]}" },
         .{ .dir = "beamster/Quant", .config = "{\"model_type\":\"" ++ served ++ "\",\"quantization\":{\"mode\":\"nope\"}}" },
     };
     var rb: [std.fs.max_path_bytes]u8 = undefined;

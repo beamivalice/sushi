@@ -1819,19 +1819,16 @@ test "affine_int8_nax: A/B/B/A microbench across (4/5/6/8, 64/128) vs stock qmm 
     }
 }
 
-test "affine_int8_nax: tiny and huge finite bf16 ranges and multi-group NaN/Inf across JIT and metallib" {
+test "affine_int8_nax: tiny and huge finite bf16 ranges and multi-group NaN/Inf on metallib" {
     try mlx.requireGpu();
     if (!nax_gate.verifyQmmNaxAvailable()) return error.SkipZigTest;
     const al = testing.allocator;
-    const was_engine = mlx.engine.enabled;
-    defer test_support.restoreEngine(was_engine);
+    mlx.engine.gatePool(.open);
+    const s = mlx.engine.stream();
+    const scope = mlx.engine.enter(s);
+    defer scope.end();
 
-    for ([_]bool{ false, true }) |use_engine| {
-        mlx.engine.enabled = use_engine;
-        if (use_engine) mlx.engine.gatePool(.open);
-        const s = if (use_engine) mlx.engine.stream() else mlx.gpuStream();
-        const scope = if (use_engine) mlx.engine.enter(s) else null;
-        defer if (scope) |sc_tok| sc_tok.end();
+    {
 
         // Part A: Tiny finite BF16 (subnormal raw bits & 1.5e-38 / 2e-38 normal) quantization & GEMM parity for GS=64 and GS=128.
         for ([_]u32{ 64, 128 }) |gs| {
@@ -2173,139 +2170,75 @@ test "affine_int8_nax: tiny and huge finite bf16 ranges and multi-group NaN/Inf 
     }
 }
 
-test "affine_int8_nax: production K=2560 and K=10240 multi-threadgroup quantizer across JIT and metallib" {
+test "affine_int8_nax: production K=2560 and K=10240 multi-threadgroup quantizer on metallib" {
     try mlx.requireGpu();
     if (!nax_gate.verifyQmmNaxAvailable()) return error.SkipZigTest;
     const al = testing.allocator;
-    const was_engine = mlx.engine.enabled;
-    defer test_support.restoreEngine(was_engine);
+    mlx.engine.gatePool(.open);
+    const s = mlx.engine.stream();
+    const scope = mlx.engine.enter(s);
+    defer scope.end();
 
     const m: c_int = 256;
     const n: c_int = 512;
     for ([_]c_int{ 2560, 10240 }) |k| {
-        // Hoist fixtures ONCE per k (outside gs/dt/bits loops). Both arms reuse
-        // the same evaluated w_bf/x_bf; per-combo seed only affects the JIT arm.
-        var w_bf_hoist: mlx.mlx_array = undefined;
-        var x_bf_hoist: mlx.mlx_array = undefined;
-        {
-            mlx.engine.enabled = false;
-            const s = mlx.gpuStream();
-            var prng = std.Random.DefaultPrng.init(0x2560 +% @as(u64, @intCast(k)) *% 17);
-            const rnd = prng.random();
-            w_bf_hoist = try test_support.attn256RandBf16Scaled(rnd, &.{ n, k }, 1.0, s);
-            errdefer _ = mlx.mlx_array_free(w_bf_hoist);
-            x_bf_hoist = try test_support.attn256RandBf16Scaled(rnd, &.{ 1, m, k }, 1.0, s);
-            errdefer _ = mlx.mlx_array_free(x_bf_hoist);
-            const ev = mlx.mlx_vector_array_new_data(&[_]mlx.mlx_array{ w_bf_hoist, x_bf_hoist }, 2);
-            defer _ = mlx.mlx_vector_array_free(ev);
-            try mlx.check(mlx.mlx_eval(ev));
-        }
+        var prng = std.Random.DefaultPrng.init(0x2560 +% @as(u64, @intCast(k)) *% 17);
+        const rnd = prng.random();
+        const w_bf_hoist = try test_support.attn256RandBf16Scaled(rnd, &.{ n, k }, 1.0, s);
         defer _ = mlx.mlx_array_free(w_bf_hoist);
+        const x_bf_hoist = try test_support.attn256RandBf16Scaled(rnd, &.{ 1, m, k }, 1.0, s);
         defer _ = mlx.mlx_array_free(x_bf_hoist);
+        const ev0 = mlx.mlx_vector_array_new_data(&[_]mlx.mlx_array{ w_bf_hoist, x_bf_hoist }, 2);
+        defer _ = mlx.mlx_vector_array_free(ev0);
+        try mlx.check(mlx.mlx_eval(ev0));
         for ([_]u32{ 64, 128 }) |gs| {
             for ([_]mlx.mlx_dtype{ .bfloat16, .float16 }) |dt| {
                 for ([_]u32{ 4, 8 }) |bits| {
-                    var jit_f: []f32 = undefined;
-                    var truth_f: []f32 = undefined;
-                    {
-                        mlx.engine.enabled = false;
-                        const s = mlx.gpuStream();
-                        const w_bf = w_bf_hoist;
-                        var w_dt = mlx.mlx_array_new();
-                        defer _ = mlx.mlx_array_free(w_dt);
-                        try mlx.check(mlx.mlx_astype(&w_dt, w_bf, dt, s));
-                        var triple = mlx.mlx_vector_array_new();
-                        defer _ = mlx.mlx_vector_array_free(triple);
-                        try mlx.check(mlx.mlx_quantize(&triple, w_dt, mlx.mlx_optional_int.some(@intCast(gs)), mlx.mlx_optional_int.some(@intCast(bits)), "affine", .{}, s));
-                        var w = mlx.mlx_array_new();
-                        defer _ = mlx.mlx_array_free(w);
-                        var sc = mlx.mlx_array_new();
-                        defer _ = mlx.mlx_array_free(sc);
-                        var bi = mlx.mlx_array_new();
-                        defer _ = mlx.mlx_array_free(bi);
-                        try mlx.check(mlx.mlx_vector_array_get(&w, triple, 0));
-                        try mlx.check(mlx.mlx_vector_array_get(&sc, triple, 1));
-                        try mlx.check(mlx.mlx_vector_array_get(&bi, triple, 2));
+                    var w_dt = mlx.mlx_array_new();
+                    defer _ = mlx.mlx_array_free(w_dt);
+                    try mlx.check(mlx.mlx_astype(&w_dt, w_bf_hoist, dt, s));
+                    var triple = mlx.mlx_vector_array_new();
+                    defer _ = mlx.mlx_vector_array_free(triple);
+                    try mlx.check(mlx.mlx_quantize(&triple, w_dt, mlx.mlx_optional_int.some(@intCast(gs)), mlx.mlx_optional_int.some(@intCast(bits)), "affine", .{}, s));
+                    var w = mlx.mlx_array_new();
+                    defer _ = mlx.mlx_array_free(w);
+                    var sc = mlx.mlx_array_new();
+                    defer _ = mlx.mlx_array_free(sc);
+                    var bi = mlx.mlx_array_new();
+                    defer _ = mlx.mlx_array_free(bi);
+                    try mlx.check(mlx.mlx_vector_array_get(&w, triple, 0));
+                    try mlx.check(mlx.mlx_vector_array_get(&sc, triple, 1));
+                    try mlx.check(mlx.mlx_vector_array_get(&bi, triple, 2));
 
-                        const x_bf = x_bf_hoist;
-                        var x = mlx.mlx_array_new();
-                        defer _ = mlx.mlx_array_free(x);
-                        try mlx.check(mlx.mlx_astype(&x, x_bf, dt, s));
+                    var x = mlx.mlx_array_new();
+                    defer _ = mlx.mlx_array_free(x);
+                    try mlx.check(mlx.mlx_astype(&x, x_bf_hoist, dt, s));
 
-                        var x2 = mlx.mlx_array_new();
-                        defer _ = mlx.mlx_array_free(x2);
-                        try mlx.check(mlx.mlx_reshape(&x2, x, &.{ m, k }, 2, s));
-                        const xq_ref = try quantizeActivationRefF32(s, x2, k, gs);
-                        defer _ = mlx.mlx_array_free(xq_ref);
-                        const truth = try fp32AffineRef(s, xq_ref, w, sc, bi, bits, gs);
-                        defer _ = mlx.mlx_array_free(truth);
+                    var x2 = mlx.mlx_array_new();
+                    defer _ = mlx.mlx_array_free(x2);
+                    try mlx.check(mlx.mlx_reshape(&x2, x, &.{ m, k }, 2, s));
+                    const xq_ref = try quantizeActivationRefF32(s, x2, k, gs);
+                    defer _ = mlx.mlx_array_free(xq_ref);
+                    const truth = try fp32AffineRef(s, xq_ref, w, sc, bi, bits, gs);
+                    defer _ = mlx.mlx_array_free(truth);
 
-                        const got = (try matmul(s, x, w, sc, bi, bits, gs)) orelse return error.ExpectedInt8Nax;
-                        defer _ = mlx.mlx_array_free(got);
-                        // Single GPU sync for both arrays.
-                        const ev = mlx.mlx_vector_array_new_data(&[_]mlx.mlx_array{ truth, got }, 2);
-                        defer _ = mlx.mlx_vector_array_free(ev);
-                        try mlx.check(mlx.mlx_eval(ev));
-                        truth_f = try test_support.evalToF32(al, truth, @intCast(m * n), s);
-                        jit_f = try test_support.evalToF32(al, got, @intCast(m * n), s);
-                    }
+                    const got = (try matmul(s, x, w, sc, bi, bits, gs)) orelse return error.ExpectedInt8Nax;
+                    defer _ = mlx.mlx_array_free(got);
+                    const ev = mlx.mlx_vector_array_new_data(&[_]mlx.mlx_array{ truth, got }, 2);
+                    defer _ = mlx.mlx_vector_array_free(ev);
+                    try mlx.check(mlx.mlx_eval(ev));
+                    const truth_f = try test_support.evalToF32(al, truth, @intCast(m * n), s);
                     defer al.free(truth_f);
-                    defer al.free(jit_f);
-
-                    // Verify JIT output against fp32 quantized-activation reference.
+                    const eng_f = try test_support.evalToF32(al, got, @intCast(m * n), s);
+                    defer al.free(eng_f);
                     var num: f64 = 0;
                     var den: f64 = 0;
-                    for (jit_f, truth_f) |g, r| {
+                    for (eng_f, truth_f) |g, r| {
                         const d = @as(f64, g) - @as(f64, r);
                         num += d * d;
                         den += @as(f64, r) * @as(f64, r);
                     }
                     try testing.expect(@sqrt(num / den) < 3.5e-3);
-
-                    // Verify precompiled sushi.metallib engine path matches JIT byte-for-byte.
-                    {
-                        mlx.engine.enabled = true;
-                        mlx.engine.gatePool(.open);
-                        const s = mlx.engine.stream();
-                        const scope = mlx.engine.enter(s);
-                        defer scope.end();
-
-                        const w_bf = w_bf_hoist;
-                        var w_dt = mlx.mlx_array_new();
-                        defer _ = mlx.mlx_array_free(w_dt);
-                        try mlx.check(mlx.mlx_astype(&w_dt, w_bf, dt, s));
-                        var triple = mlx.mlx_vector_array_new();
-                        defer _ = mlx.mlx_vector_array_free(triple);
-                        try mlx.check(mlx.mlx_quantize(&triple, w_dt, mlx.mlx_optional_int.some(@intCast(gs)), mlx.mlx_optional_int.some(@intCast(bits)), "affine", .{}, s));
-                        var w = mlx.mlx_array_new();
-                        defer _ = mlx.mlx_array_free(w);
-                        var sc = mlx.mlx_array_new();
-                        defer _ = mlx.mlx_array_free(sc);
-                        var bi = mlx.mlx_array_new();
-                        defer _ = mlx.mlx_array_free(bi);
-                        try mlx.check(mlx.mlx_vector_array_get(&w, triple, 0));
-                        try mlx.check(mlx.mlx_vector_array_get(&sc, triple, 1));
-                        try mlx.check(mlx.mlx_vector_array_get(&bi, triple, 2));
-
-                        const x_bf = x_bf_hoist;
-                        var x = mlx.mlx_array_new();
-                        defer _ = mlx.mlx_array_free(x);
-                        try mlx.check(mlx.mlx_astype(&x, x_bf, dt, s));
-
-                        const got_eng = (try matmul(s, x, w, sc, bi, bits, gs)) orelse return error.ExpectedInt8Nax;
-                        defer _ = mlx.mlx_array_free(got_eng);
-                        const eng_f = try test_support.evalToF32(al, got_eng, @intCast(m * n), s);
-                        defer al.free(eng_f);
-                        var eng_num: f64 = 0;
-                        var eng_den: f64 = 0;
-                        for (eng_f, truth_f) |g, r| {
-                            const d = @as(f64, g) - @as(f64, r);
-                            eng_num += d * d;
-                            eng_den += @as(f64, r) * @as(f64, r);
-                        }
-                        try testing.expect(@sqrt(eng_num / eng_den) < 3.5e-3);
-                        try testing.expectEqualSlices(f32, jit_f, eng_f);
-                    }
                 }
             }
         }

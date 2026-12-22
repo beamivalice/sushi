@@ -1142,9 +1142,6 @@ test "verify expert reuse preserves stock gather reductions" {
                 defer _ = mlx.mlx_array_free(ids);
             if (count == 20 and pattern == 0) {
                 try testing.expect((try verifyExpertReuse(s, x, w, sc, .{}, ids)) == null);
-                const cpu = mlx.engine.stream();
-                defer _ = mlx.mlx_stream_free(cpu);
-                try testing.expect((try verifyExpertReuse(cpu, x, w, sc, bi, ids)) == null);
                 var x32 = mlx.mlx_array_new();
                 defer _ = mlx.mlx_array_free(x32);
                 try mlx.check(mlx.mlx_astype(&x32, x, .float32, s));
@@ -1196,9 +1193,6 @@ test "verify expert reduction preserves unsort multiply and sum" {
         defer _ = mlx.mlx_array_free(inverse);
         if (tokens == 4) {
             try testing.expect((try verifyExpertReduce(s, down, inverse, .{})) == null);
-            const cpu = mlx.engine.stream();
-            defer _ = mlx.mlx_stream_free(cpu);
-            try testing.expect((try verifyExpertReduce(cpu, down, inverse, scores)) == null);
             var down32 = mlx.mlx_array_new();
             defer _ = mlx.mlx_array_free(down32);
             try mlx.check(mlx.mlx_astype(&down32, down, .float32, s));
@@ -1233,9 +1227,6 @@ test "verify route packing preserves stable order and row indices" {
             };
             const input = mlx.mlx_array_new_data(&ids, &.{count}, 1, .uint32);
             defer _ = mlx.mlx_array_free(input);
-            const cpu = mlx.engine.stream();
-            defer _ = mlx.mlx_stream_free(cpu);
-            try testing.expect((try verifyRoutePack(cpu, input, 10)) == null);
             try testing.expect((try verifyRoutePack(s, input, 8)) == null);
             try testing.expect((try verifyRoutePack(s, .{}, 10)) == null);
             var got = (try verifyRoutePack(s, input, 10)) orelse return error.RoutePackDeclined;
@@ -1321,9 +1312,6 @@ test "verify indexed expert inputs preserve projections without activation copie
         defer _ = mlx.mlx_array_free(sparse_view);
         try testing.expect((try verifyIndexedExpertInput(s, x, lhs, 0)) == null);
         if (tokens == 4) {
-            const cpu = mlx.engine.stream();
-            defer _ = mlx.mlx_stream_free(cpu);
-            try testing.expect((try verifyIndexedExpertInput(cpu, x, lhs, 64)) == null);
             var x32 = mlx.mlx_array_new();
             defer _ = mlx.mlx_array_free(x32);
             try mlx.check(mlx.mlx_astype(&x32, x, .float32, s));
@@ -1360,9 +1348,6 @@ test "MTP coarse pairs preserve row-kernel logits (MTP_LMHEAD_TEST_FILE)" {
         if (rows == 4) {
             try testing.expect((try mtpCoarsePairs(s, x, coarse.w, coarse.s, .{}, 3, 64)) == null);
             try testing.expect((try mtpCoarsePairs(s, x, coarse.w, coarse.s, coarse.b, 2, 64)) == null);
-            const cpu = mlx.engine.stream();
-            defer _ = mlx.mlx_stream_free(cpu);
-            try testing.expect((try mtpCoarsePairs(cpu, x, coarse.w, coarse.s, coarse.b, 3, 64)) == null);
             var wide = mlx.mlx_array_new();
             defer _ = mlx.mlx_array_free(wide);
             try mlx.check(mlx.mlx_reshape(&wide, x, &.{ 2, 2, 2560 }, 3, s));
@@ -1468,10 +1453,13 @@ test "mtpCoarsePairs 2/4-row tiles, partial tails, and unaligned views match sto
             const actual = (try mtpCoarsePairs(s, xv, w, sc, bi, 3, 64)) orelse return error.CoarsePairsDeclined;
             defer _ = mlx.mlx_array_free(actual);
             try mlx.check(mlx.mlx_array_eval(actual));
+            const flat_ptr = mlx.mlx_array_data_bfloat16(flat) orelse return error.Unreadable;
             for ([_]c_int{ 0, rows - 1 }) |ri| {
-                var xr = mlx.mlx_array_new();
+                // Materialize an aligned row for the stock M=1 qmv_fast reference so Cooler's
+                // offset % 16 == 0 fast-path guard compares against qmv_fast (which mtpCoarsePairs reproduces).
+                const row_off: usize = @intCast(off + ri * 2560);
+                const xr = try mlx.newData(flat_ptr + row_off, &[_]c_int{ 1, 1, 2560 }, .bfloat16);
                 defer _ = mlx.mlx_array_free(xr);
-                try mlx.check(mlx.mlx_slice(&xr, xv, &[_]c_int{ ri, 0, 0 }, 3, &[_]c_int{ ri + 1, 1, 2560 }, 3, &[_]c_int{ 1, 1, 1 }, 3, s));
                 var want = mlx.mlx_array_new();
                 defer _ = mlx.mlx_array_free(want);
                 try mlx.check(mlx.mlx_quantized_matmul(&want, xr, w, sc, bi, true, mlx.mlx_optional_int.some(64), mlx.mlx_optional_int.some(3), "affine", s));

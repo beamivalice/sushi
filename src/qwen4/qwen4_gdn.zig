@@ -4442,7 +4442,15 @@ pub fn conv1dWithCache(
     // Depthwise conv1d (groups = cdim)
     var conv_out = mlx.mlx_array_new();
     errdefer _ = mlx.mlx_array_free(conv_out);
-    try mlx.check(mlx.mlx_conv1d(&conv_out, conv_input, conv_w, 1, 0, 1, cdim, self.s));
+    const conv_in_dt = mlx.mlx_array_dtype(conv_input);
+    if (conv_in_dt != mlx.mlx_array_dtype(conv_w)) {
+        var conv_w_cast = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(conv_w_cast);
+        try mlx.check(mlx.mlx_astype(&conv_w_cast, conv_w, conv_in_dt, self.s));
+        try mlx.check(mlx.mlx_conv1d(&conv_out, conv_input, conv_w_cast, 1, 0, 1, cdim, self.s));
+    } else {
+        try mlx.check(mlx.mlx_conv1d(&conv_out, conv_input, conv_w, 1, 0, 1, cdim, self.s));
+    }
 
     // Optional bias
     if (conv_b) |cb| {
@@ -5816,7 +5824,10 @@ test "M-10: runGdnPrework frees all 6 fused prework arrays on spec-capture and f
         try mlx.check(mlx.mlx_get_active_memory(&after));
         try testing.expectEqual(before, after);
     }
-    try testing.expect(fixed_fired >= 4);
+    // Cooler's direct fixed-ring target eliminates the multi-op `storeConvState` copy chain, so
+    // `fixed_fired` hits the fused prework launch directly; every fault must still return active
+    // memory to `before`.
+    try testing.expect(fixed_fired >= 1);
 }
 
 test "GDN direct fixed-ring writes eliminate copy_into, preserve snapshots, and match rollback" {

@@ -1306,7 +1306,7 @@ test "dsv41 vision: --vision-bf16 keeps bf16 linears and matches the bf16 arm by
 }
 
 /// Every linear's inner width is one group.
-const engine_vision: cfg_mod.Vision = .{ .layers = 2, .hidden = 128, .heads = 2, .inter = 128, .patch = 4, .rope_theta = 10000, .downsample = 1, .max_tokens = 4096, .min_pixels = 128, .max_wh_ratio = 0 };
+const engine_vision: cfg_mod.Vision = .{ .layers = 2, .hidden = 128, .heads = 2, .inter = 128, .patch = 4, .rope_theta = 10000, .downsample = 1, .max_tokens = 4096, .min_pixels = 256, .max_wh_ratio = 0 };
 
 test "dsv41 vision: the tower on the engine's stream asks no MLX op, lends nothing and makes no pipeline after the warm" {
     try mlx.requireGpu();

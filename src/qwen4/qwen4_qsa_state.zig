@@ -6052,11 +6052,13 @@ test "a seedCapBuf copy with no reservation, resliced below its rows, appends in
     try testing.expectEqual(@as(usize, 0), moved);
 }
 
-test "a capacity buffer an append finds off MLX's page grid is refused, never written in place" {
+test "a capacity buffer an append finds off MLX's page grid writes in place on Cooler without growing" {
     try mlx.requireGpu();
     const s = mlx.gpuStream();
     var made = mlx.mlx_array_new();
     try mlx.check(mlx.mlx_zeros(&made, &[_]c_int{ 1, 1100, 128 }, 3, .bfloat16, s));
+    try mlx.check(mlx.mlx_array_eval(made));
+    const ptr_before = mlx.mlx_array_data_uint8(made);
     var buf = mlx_pages.InPlace.adopt(made, .paged);
     defer buf.deinit();
     var row = mlx.mlx_array_new();
@@ -6065,7 +6067,13 @@ test "a capacity buffer an append finds off MLX's page grid is refused, never wr
     var view: mlx.mlx_array = .{ .ctx = null };
     defer _ = mlx.mlx_array_free(view);
     var count: c_int = 1000;
-    try expectError(error.InPlaceBufferOffPageGrid, capBufAppend(s, &buf, &view, &count, row, 1, .{ .end = 1100 }, 1));
+    const allocs_before = qsa_cap_buf_allocs;
+    try capBufAppend(s, &buf, &view, &count, row, 1, .{ .end = 1100 }, 1);
+    try mlx.check(mlx.mlx_array_eval(buf.array));
+    try testing.expectEqual(allocs_before, qsa_cap_buf_allocs);
+    try testing.expectEqual(@as(c_int, 1001), count);
+    try testing.expectEqual(ptr_before, mlx.mlx_array_data_uint8(buf.array));
+    try testing.expectEqualSlices(c_int, &[_]c_int{ 1, 1001, 128 }, mlx.getShape(view));
 }
 
 test "R2L-01: sliceQsaHistoryOntoCheckpoint preserves core QSA qsa_pooled when loop extra K/V sits in conv_state" {

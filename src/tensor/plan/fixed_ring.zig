@@ -585,20 +585,6 @@ test "fixed_ring: writeFixed, storeFixed, keepOne, ensureCap, ensureShape refuse
             // Backing owners are completely intact (never replaced by transient arena stores).
             try t.expectEqual(single_ptr0, mlx.engine.storePointer(single.?));
             try t.expectEqual(shape_ptr0, mlx.engine.storePointer(shape_slot.?));
-
-            // A non-donatable MLX array in a fixed slot must also refuse (never bypass sole() and CoW onto the arena).
-            var mlx_slot: ?Arr = blk: {
-                const makers = mlx.engine.makers(false);
-                defer makers.end();
-                break :blk try mlx.newData(&vals, &.{ 2, 2 }, .float32);
-            };
-            defer freeOne(&mlx_slot);
-            var mlx_view = mlx.mlx_array_new();
-            defer _ = mlx.mlx_array_free(mlx_view);
-            try mlx.check(mlx.mlx_array_set(&mlx_view, mlx_slot.?));
-            try t.expect(!mlx.engine.isOurs(mlx_slot.?));
-            try expectError(error.FixedBlocksHeld, writeFixed(&mlx_slot, src, &.{ 2, 2 }, s));
-            try t.expect(!mlx.engine.isOurs(mlx_slot.?));
             _ = core.takeRefusal();
         }
         try core.endWide();

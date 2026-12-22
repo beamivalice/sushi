@@ -3895,6 +3895,7 @@ test "1165 qwen4 plan: wideInteriorProbeDepths covers QSA sawtooth peaks, cadenc
 
 test "1165 qwen4 plan: regionAt covers sushi_qsa_score_simd and NAX sawtooth peaks at 160K..786K without WideFull" {
     try mlx.requireGpu();
+    @import("../test_rest.zig").releaseHeld();
     const t = std.testing;
     const device = @import("sushi_device");
     const arch_meta = @import("../arch/meta.zig");
@@ -4158,31 +4159,33 @@ test "qwen4 plan: envelopeKeyForOffload tracks lookahead and MTP only with offlo
         }
     }.get;
     var rt: @import("qwen4_offload.zig").Runtime = undefined;
-    var xfm: Trunk = std.mem.zeroInit(Trunk, .{});
-    qwen4_state.of(&xfm).kv_offload = &rt;
+    var xfm_bytes: [@sizeOf(Trunk)]u8 align(@alignOf(Trunk)) = @splat(0);
+    const xfm: *Trunk = @ptrCast(&xfm_bytes);
+    qwen4_state.of(xfm).kv_offload = &rt;
     xfm.moe_layers = null;
     xfm.expert_stream = null;
     const on = cooler_pipelines.EnvelopeKvOffload.on(4096, 1, 32);
     rt.lookahead_k = 0;
     rt.lookahead_rows = 1;
     rt.mtp_layer_ord = null;
-    const off = key(&xfm, .off);
-    const base = key(&xfm, on);
+    const off = key(xfm, .off);
+    const base = key(xfm, on);
     rt.lookahead_k = 1;
-    const lookahead = key(&xfm, on);
+    const lookahead = key(xfm, on);
     try std.testing.expect(!std.mem.eql(u8, &base, &lookahead));
-    try std.testing.expectEqual(off, key(&xfm, .off));
+    try std.testing.expectEqual(off, key(xfm, .off));
     rt.lookahead_rows = 4;
-    const wide = key(&xfm, on);
+    const wide = key(xfm, on);
     try std.testing.expect(!std.mem.eql(u8, &lookahead, &wide));
-    try std.testing.expectEqual(off, key(&xfm, .off));
+    try std.testing.expectEqual(off, key(xfm, .off));
     rt.mtp_layer_ord = 12;
-    try std.testing.expect(!std.mem.eql(u8, &wide, &key(&xfm, on)));
-    try std.testing.expectEqual(off, key(&xfm, .off));
+    try std.testing.expect(!std.mem.eql(u8, &wide, &key(xfm, on)));
+    try std.testing.expectEqual(off, key(xfm, .off));
 }
 
 test "1349 qwen4 plan: deep-context wide dry probe under kv_offload with plans installed does not grow dense KV or PlanEscape" {
     try mlx.requireGpu();
+    @import("../test_rest.zig").releaseHeld();
     const t = std.testing;
     const arch_meta = @import("../arch/meta.zig");
     const lw_mod = @import("../layer_weights.zig");

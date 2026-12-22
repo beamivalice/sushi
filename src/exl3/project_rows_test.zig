@@ -4,12 +4,10 @@ const std = @import("std");
 const device = @import("sushi_device");
 const policy = @import("policy.zig");
 const exl3 = @import("expert_exl3.zig");
-const kernel_src = @import("kernel_source.zig");
 const mlx = @import("mlx_host").mlx;
 const host_side = @import("host_side.zig");
 const side_cache = @import("side_cache.zig");
 const kernels = @import("expert_exl3_kernels.zig");
-const src_f16 = @import("kernels_source_f16.zig");
 const src = @import("project_rows_source.zig");
 const dispatch = @import("project_rows_dispatch.zig");
 const pr = @import("project_rows.zig");
@@ -28,13 +26,7 @@ const COUNTED_ROWS_MAX = pr.COUNTED_ROWS_MAX;
 const rowsChunk = policy.rowsChunk;
 const tileViewFitsRow32 = pr.tileViewFitsRow32;
 
-const ROWS_INS = src.ROWS_INS;
-const ROWS_HELPERS = src.ROWS_HELPERS;
-const ROWS_SOURCE = src.ROWS_SOURCE;
-const ROWS_SMAT_SOURCE = src.ROWS_SMAT_SOURCE;
 const ROWS_NAX_SOURCE = src.ROWS_NAX_SOURCE;
-const ROWS_NAX_FRAGS = src.ROWS_NAX_FRAGS;
-const ROWS_SMAT_FRAGS = src.ROWS_SMAT_FRAGS;
 
 const rowsMax = pr.rowsMax;
 const rowsFolds = policy.rowsFolds;
@@ -93,23 +85,6 @@ fn dynTemplates(in_dim: c_int, out_dim: c_int, groups: c_int, n: u32, mode: Mode
         }
     }
     return count;
-}
-
-/// The multi-row kernels preparing each row from the next row's activations: the defect the
-/// multi-row parity bar must convict.
-const ROWS_ROW_MUTANT = .{ "x + (size_t)r * uint(IDIM) + k;", "x + (size_t)((r + 1u) % uint(ROWS)) * uint(IDIM) + k;" };
-
-var rows_mutant_kernel: kernel_src.KernelSlots = kernel_src.no_kernels;
-
-var rows_smat_mutant_kernel: kernel_src.KernelSlots = kernel_src.no_kernels;
-
-var rows_nax_mutant_kernel: kernel_src.KernelSlots = kernel_src.no_kernels;
-
-fn rowsMutantKernel(g: RowsGeom) !mlx.mlx_fast_metal_kernel {
-    const dec = kernels.activeDecode();
-    if (g.nax) return kernel_src.codebookKernelWith(&rows_nax_mutant_kernel, dec, "sushi_exl3_rows_nax_row_mutant", &ROWS_INS, &.{"y"}, src_f16.metalReplaceFound(ROWS_NAX_SOURCE, ROWS_ROW_MUTANT[0], ROWS_ROW_MUTANT[1]), ROWS_NAX_FRAGS);
-    if (g.smat) return kernel_src.codebookKernelWith(&rows_smat_mutant_kernel, dec, "sushi_exl3_rows_smat_row_mutant", &ROWS_INS, &.{"y"}, src_f16.metalReplaceFound(ROWS_SMAT_SOURCE, ROWS_ROW_MUTANT[0], ROWS_ROW_MUTANT[1]), ROWS_SMAT_FRAGS);
-    return kernel_src.codebookKernelWith(&rows_mutant_kernel, dec, "sushi_exl3_rows_row_mutant", &ROWS_INS, &.{"y"}, src_f16.metalReplaceFound(ROWS_SOURCE, ROWS_ROW_MUTANT[0], ROWS_ROW_MUTANT[1]), ROWS_HELPERS);
 }
 
 /// The unnormalized 128-point Walsh-Hadamard transform, in f64.
@@ -172,6 +147,17 @@ pub fn rowsParityStats(c: RowsCase) !kernels.Exl3GemmParityStats {
     @memset(zeros, 0);
     const x_a = try host_side.made(mlx.mlx_array_new_data(xh.ptr, &[_]c_int{ @intCast(c.rows), @intCast(c.in_dim) }, 2, .float16));
     defer _ = mlx.mlx_array_free(x_a);
+    const x_launch = if (c.mutant_rows) blk: {
+        const xh_rot = try alloc.alloc(u16, c.rows * c.in_dim);
+        for (0..c.rows) |r| {
+            const src_r = (r + 1) % c.rows;
+            @memcpy(xh_rot[r * c.in_dim ..][0..c.in_dim], xh[src_r * c.in_dim ..][0..c.in_dim]);
+        }
+        break :blk try host_side.made(mlx.mlx_array_new_data(xh_rot.ptr, &[_]c_int{ @intCast(c.rows), @intCast(c.in_dim) }, 2, .float16));
+    } else x_a;
+    defer if (c.mutant_rows) {
+        _ = mlx.mlx_array_free(x_launch);
+    };
     const tr3 = try host_side.made(mlx.mlx_array_new_data(tr.ptr, &[_]c_int{ @intCast(it), @intCast(ot), @intCast(nh) }, 3, .uint16));
     defer _ = mlx.mlx_array_free(tr3);
     var tr4 = mlx.mlx_array_new();
@@ -184,7 +170,7 @@ pub fn rowsParityStats(c: RowsCase) !kernels.Exl3GemmParityStats {
     const slots = try host_side.made(mlx.mlx_array_new_data(zeros.ptr, &[_]c_int{@intCast(c.rows)}, 1, .uint32));
     defer _ = mlx.mlx_array_free(slots);
     const geom = c.geom orelse rowsGeometry(@intCast(c.in_dim), @intCast(c.out_dim), @intCast(c.rows), 1, @intCast(nh), .{});
-    const got_a = try projectRowsWith(s, x_a, tr3, suh_a, svh_a, geom, if (c.mutant_rows) try rowsMutantKernel(geom) else try rowsKernel(geom), null);
+    const got_a = try projectRowsWith(s, x_launch, tr3, suh_a, svh_a, geom, try rowsKernel(geom), null);
     defer _ = mlx.mlx_array_free(got_a);
     const comp_a = try kernels.projectIndexed(s, x_a, tr4, suh_a, svh_a, slots);
     defer _ = mlx.mlx_array_free(comp_a);
@@ -630,7 +616,13 @@ pub fn testCase01() !void {
     var n_items: usize = 0;
     for (geoms) |g0| {
         if (g0.nax and !kernels.gemmNaxOn()) continue;
-        for ([_]usize{ 1, 8 }) |rows| {
+        const row_set: []const usize = if (g0.nax)
+            &.{ 1, 8 }
+        else if (g0.tgrp == 1)
+            &.{1}
+        else
+            &.{ 4, 8 };
+        for (row_set) |rows| {
             var g = g0;
             if (g.nax) g.chunk = rowsChunk(384, @intCast(rows), g.nsplit);
             items[n_items] = .{ .rows = rows, .geom = g };
@@ -644,7 +636,7 @@ pub fn testCase01() !void {
 pub fn testCase02() !void {
     if (!mlx.streamIsGpu(mlx.gpuStream())) return error.SkipZigTest;
     const nax = rowsGeometryFor(256, 256, 3, 1, 0, true);
-    const simd_g: RowsGeom = .{ .tgrp = 1, .kph = 4, .nsplit = 2, .chunk = 128 };
+    const simd_g: RowsGeom = .{ .tgrp = 2, .kph = 4, .nsplit = 2, .chunk = 128 };
     const both = [_]RowsBatchItem{ .{ .rows = 3, .geom = simd_g }, .{ .rows = 3, .geom = nax } };
     const items: []const RowsBatchItem = if (kernels.gemmNaxOn()) &both else both[0..1];
     for ([_]u32{ 16, 24, 32, 42, 48, 64, 80, 96, 128 }) |n| {
@@ -732,12 +724,12 @@ pub fn testCase05() !void {
     defer mlx.engine.enabled = was;
     const pool: usize = @intCast(NAX_ROWS_MAX);
     const row_counts = [_]usize{ 9, 13, 16, 17, 25, 32 };
-    for ([_]bool{ false, true }) |on_engine| {
-        mlx.engine.enabled = on_engine;
-        const s = if (on_engine) mlx.engine.stream() else mlx.gpuStream();
-        const scope = if (on_engine) mlx.engine.enter(s) else null;
-        defer if (scope) |sc| sc.end();
-        defer if (on_engine) side_cache.dropAll(1);
+    {
+        mlx.engine.enabled = true;
+        const s = mlx.engine.stream();
+        const scope = mlx.engine.enter(s);
+        defer scope.end();
+        defer side_cache.dropAll(1);
 
         const up = try RowsRig.Uploaded.init(rig);
         defer up.deinit();
@@ -1011,7 +1003,7 @@ pub fn testCase10() !void {
     const row_list = [_]usize{ 1, 8, 12 };
     const prev_eng = mlx.engine.enabled;
     defer mlx.engine.enabled = prev_eng;
-    // Full 2 n x 4 (kph,nsplit) x 3 rows matrix on Cooler (sushi.metallib) in one eval per n, plus MLX JIT cross-check.
+    // Full 2 n x 4 (kph,nsplit) x 3 rows matrix on Cooler (sushi.metallib) in one eval per n.
     {
         mlx.engine.enabled = true;
         const s = mlx.engine.stream();
@@ -1050,25 +1042,6 @@ pub fn testCase10() !void {
                 try t.expectEqualSlices(u16, try RowsRig.u16View(y1s[i], counts[i]), try RowsRig.u16View(y2s[i], counts[i]));
             }
         }
-    }
-    // MLX JIT cross-check on KPH=4, nsplit=3, rows=8, n=96.
-    {
-        mlx.engine.enabled = false;
-        const ms = mlx.gpuStream();
-        const rig = try RowsRig.init(alloc, 0x2002 + 96, 384, 512, 1, 96);
-        const up = try RowsRig.Uploaded.init(rig);
-        defer up.deinit();
-        const chunk = rowsChunk(384, 8, 3);
-        const g1: RowsGeom = .{ .tgrp = 4, .kph = 4, .nsplit = 3, .chunk = chunk, .nax = true, .unr = 1, .r32 = true, .sw = true };
-        const g2: RowsGeom = .{ .tgrp = 4, .kph = 4, .nsplit = 3, .chunk = chunk, .nax = true, .unr = 2, .r32 = true, .sw = true };
-        const y1 = try up.launchRun(rig, alloc, ms, 0, 8, g1, try rowsKernel(g1));
-        defer _ = mlx.mlx_array_free(y1);
-        const y2 = try up.launchRun(rig, alloc, ms, 0, 8, g2, try rowsKernel(g2));
-        defer _ = mlx.mlx_array_free(y2);
-        const ev = mlx.mlx_vector_array_new_data(&.{ y1, y2 }, 2);
-        defer _ = mlx.mlx_vector_array_free(ev);
-        try mlx.check(mlx.mlx_eval(ev));
-        try t.expectEqualSlices(u16, try RowsRig.u16View(y1, 8 * 512), try RowsRig.u16View(y2, 8 * 512));
     }
 }
 
@@ -1403,33 +1376,6 @@ pub fn testCase13() !void {
                     }
                 }
             }
-
-            if (in == 3072 and n == 64) {
-                mlx.engine.enabled = false;
-                const ms = mlx.gpuStream();
-                const up = try RowsRig.Uploaded.init(rig);
-                defer up.deinit();
-                const rows: usize = 9;
-                const x = try host_side.made(mlx.mlx_array_new_data(rig.xh.ptr, &[_]c_int{ @intCast(rows), @intCast(in) }, 2, .float16));
-                defer _ = mlx.mlx_array_free(x);
-                const y_nax = try projectRows(ms, x, up.tr, up.suh, up.svh, .{ .exact = false, .wide = true });
-                defer _ = mlx.mlx_array_free(y_nax);
-                kernels.resetFusedDispatchCount();
-                const y = try projectRows(ms, x, up.tr, up.suh, up.svh, mode);
-                defer _ = mlx.mlx_array_free(y);
-                try t.expectEqual(@as(u32, 2), kernels.fusedDispatchCount());
-                try t.expectEqual(mlx.mlx_dtype.float16, mlx.mlx_array_dtype(y));
-                var nc = mlx.mlx_array_new();
-                defer _ = mlx.mlx_array_free(nc);
-                var gc = mlx.mlx_array_new();
-                defer _ = mlx.mlx_array_free(gc);
-                try mlx.check(mlx.mlx_contiguous(&nc, y_nax, false, ms));
-                try mlx.check(mlx.mlx_contiguous(&gc, y, false, ms));
-                const ev = mlx.mlx_vector_array_new_data(&.{ nc, gc }, 2);
-                defer _ = mlx.mlx_vector_array_free(ev);
-                try mlx.check(mlx.mlx_eval(ev));
-                try t.expectEqualSlices(u16, try RowsRig.u16View(nc, rows * out), try RowsRig.u16View(gc, rows * out));
-            }
         }
     }
 }
@@ -1722,25 +1668,6 @@ pub fn testCase14() !void {
             defer pr.nax_geom_force = null;
             try checkFlashNextParity(t.allocator, es, 2560, 256, 96, .bfloat16, null, 1, 0x9404, &full_rows, &full_dyn);
             try checkFlashNextParity(t.allocator, es, 2560, 256, 64, .float16, null, 1, 0x9414, &full_rows, &.{});
-        }
-    }
-
-    // MLX JIT: orthogonal cover across all 3 geometry classes (unseg, segmented, folded), K6/bf16 & K4/f16,
-    // and both static & pr.dyn_rows (Cooler above covers all 8 shapes across 1..32 rows and full pr.dyn_rows).
-    {
-        const prev_eng = mlx.engine.enabled;
-        defer mlx.engine.enabled = prev_eng;
-        mlx.engine.enabled = false;
-        const ms = mlx.gpuStream();
-        const scope = mlx.engine.enter(ms);
-        defer scope.end();
-
-        try checkFlashNextParity(t.allocator, ms, 6144, 2560, 96, .bfloat16, null, 1, 0x9401, &.{ bf16_max, max_rows }, &.{ 2, bf16_max });
-        try checkFlashNextParity(t.allocator, ms, 2560, 13312, 64, .float16, .{ 12288, 12800, 13312 }, 3, 0x9413, &.{bf16_max}, &.{});
-        {
-            pr.nax_geom_force = .{ .kph = 2, .nsplit = 1 };
-            defer pr.nax_geom_force = null;
-            try checkFlashNextParity(t.allocator, ms, 2560, 256, 96, .bfloat16, null, 1, 0x9404, &.{bf16_max}, &.{9});
         }
     }
 }

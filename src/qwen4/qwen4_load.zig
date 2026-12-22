@@ -403,9 +403,9 @@ test "qwen4 load: residentLoadBytes propagates malformed loop adapter errors ins
         .expert_streaming = false,
         .loop = .{ .spec = .{ .enabled = true, .dir = "/nonexistent/loop/dir" } },
     };
-    // Missing loop adapter returns base cleanly (LoopMissing -> 0 extra).
+    // Missing loop adapter returns base cleanly (LoopMissing -> 0 extra; Cooler page-rounds the 32 B tensor to 16 KiB).
     const base_missing = (try residentLoadBytes(io, a, model_dir, &cfg, false, false)) orelse return error.TestUnexpectedResult;
-    try testing.expectEqual(@as(u64, 32), base_missing);
+    try testing.expectEqual(@as(u64, 16_384), base_missing);
 
     // Valid manifest + corrupt safetensors header must propagate error.LoopHeaderMalformed (never catch 0).
     try tmp.dir.createDir(io, "loop", .default_dir);

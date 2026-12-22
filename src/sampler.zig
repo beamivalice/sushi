@@ -1845,6 +1845,17 @@ pub fn applyTopPRoute(res: *mlx.mlx_array, logits: mlx.mlx_array, top_p: f32, nu
     return false;
 }
 
+/// Test-only entry point for `tryNucleus` (on Cooler streams `applyTopPRoute` skips the host-sync shortlist).
+pub fn tryNucleusForTest(res: *mlx.mlx_array, logits: mlx.mlx_array, top_p: f32, s: mlx.mlx_stream) !bool {
+    const shape = mlx.getShape(logits);
+    if (shape.len == 0 or shape.len > SAMPLER_MAX_NDIM) return error.UnsupportedSamplerRank;
+    const v: usize = @intCast(shape[shape.len - 1]);
+    var clean = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(clean);
+    try sanitizeLogits(&clean, logits, s);
+    return tryNucleus(res, clean, @max(top_p, std.math.floatMin(f32)), v, s);
+}
+
 fn tryNucleus(res: *mlx.mlx_array, logits: mlx.mlx_array, cutoff: f32, v: usize, s: mlx.mlx_stream) !bool {
     var vals = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(vals);

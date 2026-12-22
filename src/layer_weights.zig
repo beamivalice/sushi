@@ -2124,8 +2124,8 @@ test "sushi coder GPU a loaded grouped layer keeps its stored bytes resident onc
     try mlx.check(mlx.mlx_synchronize(s));
     var after: usize = 0;
     try mlx.check(mlx.mlx_get_active_memory(&after));
-    // The stored bytes once, plus the per-expert table; the loaded originals are gone.
-    try t.expectEqual(stored + 128 * sushi_exl3.rate_groups.META_WORDS * 4, after - before);
+    // The stored bytes once (9 page-aligned owned regions), plus the per-expert meta table rounded to Cooler's pool class; the loaded originals are gone.
+    try t.expectEqual(stored + @import("tensor/pool_class.zig").poolBytes(128 * sushi_exl3.rate_groups.META_WORDS * 4), after - before);
 }
 
 fn liveArrays(comptime n: usize, s: mlx.mlx_stream) ![n]mlx.mlx_array {

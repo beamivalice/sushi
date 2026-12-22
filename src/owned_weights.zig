@@ -552,7 +552,7 @@ test "owned weights: a bf16 tensor widens to MLX's astype f32 bits, NaN, Inf and
     try testing.expect((try widenF32(x)) == null);
 }
 
-test "owned weights: a stack whose wrap fails gives its region back once, on MLX's side and the engine's" {
+test "owned weights: a stack whose wrap fails gives its region back once on the engine" {
     try mlx.requireGpu();
     const min = model.shared().import_min_bytes;
     model.shared().import_min_bytes = 1;
@@ -566,22 +566,20 @@ test "owned weights: a stack whose wrap fails gives its region back once, on MLX
     };
     const was_enabled = mlx.engine.isEnabled();
     defer @import("test_support.zig").restoreEngine(was_enabled);
-    for ([_]bool{ false, true }) |engine_side| {
-        mlx.engine.enabled = engine_side;
-        mlx.engine.setOwnWeights(engine_side);
-        defer mlx.engine.setOwnWeights(false);
-        const owned0 = model.shared().owned_bytes.load(.monotonic);
-        const regions0 = model_weights.ownedRegionCount();
-        // Each part's host read is one checked call; the next is the wrap's evaluation.
-        mlx.fault.arm(parts.len + 1);
-        const got = stack(&parts, .experts);
-        mlx.fault.disarm();
-        try testing.expect(mlx.fault.didFire());
-        try expectError(error.MlxError, got);
-        mlx.engine.close();
-        try testing.expectEqual(owned0, model.shared().owned_bytes.load(.monotonic));
-        try testing.expectEqual(regions0, model_weights.ownedRegionCount());
-    }
+    mlx.engine.enabled = true;
+    mlx.engine.setOwnWeights(true);
+    defer mlx.engine.setOwnWeights(false);
+    const owned0 = model.shared().owned_bytes.load(.monotonic);
+    const regions0 = model_weights.ownedRegionCount();
+    // Each part's host read is one checked call; the next is the wrap's evaluation.
+    mlx.fault.arm(parts.len + 1);
+    const got = stack(&parts, .experts);
+    mlx.fault.disarm();
+    try testing.expect(mlx.fault.didFire());
+    try expectError(error.MlxError, got);
+    mlx.engine.close();
+    try testing.expectEqual(owned0, model.shared().owned_bytes.load(.monotonic));
+    try testing.expectEqual(regions0, model_weights.ownedRegionCount());
 }
 
 /// `stack` of parts that disagree off the joined axis is refused, as `mlx_concatenate_axis` refuses them.

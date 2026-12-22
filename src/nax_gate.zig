@@ -12,12 +12,11 @@ pub fn verifyQmmEnabled() bool {
 
 /// Human-readable NAX status for `--version` / the app's Settings ("nax"
 /// line, first token on/off, remainder the reason). Hardware + OS is the
-/// whole story for OUR binaries: the bundled MLX always ships the NAX
-/// kernels (build-mlx.sh + tests/test_mlx_staged_nax.sh assert them), so
-/// this mirrors MLX's stock-op is_nax_available() gate (GPU gen >= 17,
-/// macOS >= 26.2 — that symbol is not exported, hence the mirror).
+/// whole story: `sushi.metallib` ships NAX kernels compiled against macOS 26.2+
+/// (`tests/test_mlx_staged_nax.sh` asserts them), gating NAX on GPU gen >= 17
+/// and macOS >= 26.2.
 /// Deliberately ignores the verifyQmm-lane QA env switches: those scope
-/// our custom kernel lane, not MLX's stock dispatch.
+/// the custom verify-QMM lane, not hardware NAX capability.
 pub fn naxStatusOf(p: device.Profile) []const u8 {
     if (!p.chip.contains(.matrix_g17)) return "off (requires M5-class GPU)";
     if (p.osTooOldFor(.matrix_g17)) return "off (requires macOS 26.2+)";
