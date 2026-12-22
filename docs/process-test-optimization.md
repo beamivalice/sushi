@@ -12,7 +12,7 @@ Dated baseline on a quiet **Apple M5 Ultra (256 GB)** at commit `99af57e93` (`73
 | Warm full suite (80G) | `-Dtest-profile=80g` (`--maxrss 80G`) | Warm Zig cache | **148s (`2m 28s`)** | `rc=0` |
 | Warm full suite (200G) | `-Dtest-profile=200g` (`--maxrss 200G`) | Warm Zig cache | **122s (`2m 02s`)** | `rc=0` |
 
-Representative top poles in that snapshot (wall times include slot-pool wait; `MaxRSS` is host RSS only, excluding Metal device buffers): `test-qwen-core` (1m, 10 GiB), `test-deepseek-generate` (1m, 382 MiB), `test-kernels-core` (58s–1m, 852 MiB), `test-exl3-experts-groups-rows` (40–52s, 3 GiB), `cooler-late-qwen-tinies` (41–47s, 646 MiB), `test-encoder` (37–47s, 6 GiB), `test-exl3-experts-kernels` (37–46s, 730 MiB), `test-hy4-plan` (38–39s, 741 MiB), `test-deepseek-core-model` (17–37s, 7 GiB), and `cooler-held-restore` / `cooler-pool` (18–36s, 7 GiB).
+Representative top poles in that snapshot (wall times include slot-pool wait; `MaxRSS` is host RSS only, excluding Metal device buffers): `test-qwen-core` (1m, 10 GiB), `test-deepseek-generate` (1m, 382 MiB), `test-kernels-core` (58s–1m, 852 MiB), `test-trellis-experts-groups-rows` (40–52s, 3 GiB), `cooler-late-qwen-tinies` (41–47s, 646 MiB), `test-encoder` (37–47s, 6 GiB), `test-trellis-experts-kernels` (37–46s, 730 MiB), `test-hy4-plan` (38–39s, 741 MiB), `test-deepseek-core-model` (17–37s, 7 GiB), and `cooler-held-restore` / `cooler-pool` (18–36s, 7 GiB).
 
 ---
 
@@ -20,11 +20,11 @@ Representative top poles in that snapshot (wall times include slot-pool wait; `M
 
 ### 1. Test Profiles (`-Dtest-profile`) & Resource-Lane `flock` Throttle
 
-Unbounded parallel Metal tests thrash `MTLCompilerService` (PSO specialization) and GPU queues before host RAM hits `--maxrss`. `build/test_plan.zig` (wired by `build.zig`) classifies all **69** run steps in `test-plan.json` (plus the two `test-host`-only steps `test-host-encoder` and `test-exl3-policy-host`) into three lanes and passes limits on argv to `scripts/test_runner.zig`:
+Unbounded parallel Metal tests thrash `MTLCompilerService` (PSO specialization) and GPU queues before host RAM hits `--maxrss`. `build/test_plan.zig` (wired by `build.zig`) classifies all **69** run steps in `test-plan.json` (plus the two `test-host`-only steps `test-host-encoder` and `test-trellis-policy-host`) into three lanes and passes limits on argv to `scripts/test_runner.zig`:
 
-- **`.cpu`** — pure host/UI steps (`test-host-*`, `test-exl3-policy-host`, `test-sushibar`): unthrottled, zero Metal locks.
-- **`.gpu`** — steady GPU compute domains (`qwen`, `deepseek`, `step5`, `mistral5`, `generate`, `load`, `server`, `prefix-cache`, `encoder`, `exl3-trunk`, `cooler-prefill-bill`, `test-kv-offload-gpu`): acquire one GPU slot.
-- **`.pso`** — heavy Metal pipeline compilation steps (`alone_tests`, `cooler`, `cooler-requests`, `kernels` except `test-kv-offload-gpu`, `exl3-experts-*`, `exl3-format`): acquire a PSO slot **before** a GPU slot (`pso < gpu` strict total order, deadlock-free).
+- **`.cpu`** — pure host/UI steps (`test-host-*`, `test-trellis-policy-host`, `test-sushibar`): unthrottled, zero Metal locks.
+- **`.gpu`** — steady GPU compute domains (`qwen`, `deepseek`, `step5`, `mistral5`, `generate`, `load`, `server`, `prefix-cache`, `encoder`, `trellis-trunk`, `cooler-prefill-bill`, `test-kv-offload-gpu`): acquire one GPU slot.
+- **`.pso`** — heavy Metal pipeline compilation steps (`alone_tests`, `cooler`, `cooler-requests`, `kernels` except `test-kv-offload-gpu`, `trellis-experts-*`, `trellis-format`): acquire a PSO slot **before** a GPU slot (`pso < gpu` strict total order, deadlock-free).
 
 | Profile (`-Dtest-profile`) | GPU slots | PSO slots | Notes |
 |---|---:|---:|---|
@@ -52,8 +52,8 @@ Zig's build runner shuffles direct step dependencies and drains `memory_blocked_
 
 - **ReleaseFast DWARF stripping (`-Dstrip`):** Defaults to `true` on `ReleaseFast`/`ReleaseSmall` and `false` on `Debug`/`ReleaseSafe` across Zig and translated-C modules, keeping frame-pointer stack traces intact (`allow_stack_tracing = true`). Pass `-Dstrip=false` for DWARF symbols.
 - **Auto-scoped arch test domains:** All 4 arch-owned domains (`deepseek`, `qwen`, `step5`, `mistral5`) set `.scoped_arch` in `build/test_plan.zig` and compile only their own architecture when `-Darchs` is unset.
-- **Parallel MLX-free `test-host`:** Splits host tests across 3 `host_buckets` (`test-host-text`, `test-host-bills`, `test-host-core`) plus `test-host-device`, `test-host-webp`, `test-host-mxfp8` (`src/bento/codecs/mxfp8.zig`), `test-host-encoder`, and `test-exl3-policy-host`, all selectable via `-Dtest-step=test-host`.
-- **Parallel `-Dunits=true` compilation (19 `.o` units) & acyclic `src/bento/` DAG:** On macOS `-Dunits=true` defaults on, compiling 19 independent `.o` units concurrently (`host`, `server_api`, `engine`, `engram`, `media`, `cooler`, `exl3`, 4 per-arch, 7 `bento*` incl. `bento_tune.o`, and `metallib_resolve`) behind C-ABI seams and sharing them across `sushi`, `bento`, and `libsushi_engine.dylib`; `scripts/bento_dag.py --bento-dag` enforces `src/bento/`'s 5-layer DAG.
+- **Parallel host-only `test-host`:** Splits host tests across 3 `host_buckets` (`test-host-text`, `test-host-bills`, `test-host-core`) plus `test-host-device`, `test-host-webp`, `test-host-mxfp8` (`src/bento/codecs/mxfp8.zig`), `test-host-encoder`, and `test-trellis-policy-host`, all selectable via `-Dtest-step=test-host`.
+- **Parallel `-Dunits=true` compilation (19 `.o` units) & acyclic `src/bento/` DAG:** On macOS `-Dunits=true` defaults on, compiling 19 independent `.o` units concurrently (`host`, `server_api`, `engine`, `engram`, `media`, `cooler`, `trellis`, 4 per-arch, 7 `bento*` incl. `bento_tune.o`, and `metallib_resolve`) behind C-ABI seams and sharing them across `sushi`, `bento`, and `libsushi_engine.dylib`; `scripts/bento_dag.py --bento-dag` enforces `src/bento/`'s 5-layer DAG.
 - **Wave-1 metallib scheduling & Debug `webui-gen`:** `build/metallib.zig` defers the 17 short stock `.metal` compiles (`16` `sushi_units` + `fence.metal`) behind `gen_run` so they do not flood Wave 1 and starve heavy `.o`/executable compiles (`sushi`, `bento`, `bento_tune`); `build/webui_gen.zig` compiles the `webui-gen` host tool in `Debug` instead of `ReleaseFast`.
 - **Manifest-driven configure & shared cache:** Unfiltered configures read only `src/tests*.zig` and `src/<arch>/arch_tests.zig` without scraping implementation files (`build/test_plan.zig`); `build/deps_check.zig` checks `SDKROOT` before falling back to `xcrun`; worktrees share pure-Zig artifacts via `--cache-dir <dir>/zig-cache`.
 - **Shared C/ObjC shim libs & single `ibv_shim` `translate-c`:** `build.zig` compiles shared `.pic` static C/ObjC shim archives once and reuses one `ibv_shim` `translate-c` module across targets.
@@ -71,7 +71,7 @@ Zig's build runner shuffles direct step dependencies and drains `memory_blocked_
 
 - **Parallel PSO specialization:** Specialize independent Metal pipelines concurrently before dispatching instead of compiling serially in a loop.
 - **Fixture & warm sharing:** Reuse process-local held loads (`heldLoad` in `cooler_held_*_test.zig`), `ManifestCache` (keeping only `"served warm"` markers across repeated fault sweeps), or `loadLight`/`openLight` when testing load/bill/refusal paths rather than served decode.
-- **Step splits:** Split heavy binaries on `SUSHI_TEST_SELECT` boundaries (e.g. `test-exl3-experts-{groups,groups-rows,kernels,kernels-nax}`, `test-deepseek-{generate,generate-kld,core,core-model,stream}`, `test-qwen-{shared,core,qsa}`, `test-glm-{capture,attn,core}`, `test-hy4-{stq,plan,request,core}`, `test-kernels-{stock,nax,core,affine-f16,affine-bf16,route}`) while preserving umbrella `-Dtest-step=` aliases and `test-count-guard`.
+- **Step splits:** Split heavy binaries on `SUSHI_TEST_SELECT` boundaries (e.g. `test-trellis-experts-{groups,groups-rows,kernels,kernels-nax}`, `test-deepseek-{generate,generate-kld,core,core-model,stream}`, `test-qwen-{shared,core,qsa}`, `test-glm-{capture,attn,core}`, `test-hy4-{stq,plan,request,core}`, `test-kernels-{stock,nax,core,affine-f16,affine-bf16,route}`) while preserving umbrella `-Dtest-step=` aliases and `test-count-guard`.
 - **Bench gating & hot-loop hygiene:** Gate print-only microbenchmark tests behind explicit opt-in envs (`SUSHI_RUN_TUNE_BENCH=1` in `src/bento/tune/tune_{m5_nax,nax,ops}.zig` keeps the >438 s `tune_m5_nax` bench out of `test-encoder`, cutting `test-encoder` from 59.1 s to 27.9 s), hoist reusable buffers out of test loops (`tokenizer_test.zig`), cache immutable machine limits (`wired_limit_bytes_cached` in `src/billing/machine.zig`), and use exact fast host helpers (e.g. deterministic 64-bit Miller-Rabin in `src/engram.zig`) while keeping every dispatch boundary, dtype, sub-tile residue, page seal, tolerance, and `0B/0B` quiet output intact.
 
 ---
@@ -93,7 +93,7 @@ Run on added or modified tests before opening a PR:
 Re-calibrate `weight` and `run_gib` in `build/test_plan.zig` (and `test-encoder` in `build.zig`) after major test-speed changes or before release cuts:
 
 1. Run quiet full suites on `80g` (warm) and `200g` (warm) in `ReleaseFast -Dfixture-cut=true --summary all`, saving logs.
-2. Compare representative wall seconds (ignoring pure slot-wait spikes on 1-test skipped steps) and `MaxRSS` against `weight` and `run_gib` in `test_domains`, `alone_tests`, `exl3_test_bins`, and `test-encoder`.
+2. Compare representative wall seconds (ignoring pure slot-wait spikes on 1-test skipped steps) and `MaxRSS` against `weight` and `run_gib` in `test_domains`, `alone_tests`, `trellis_test_bins`, and `test-encoder`.
 3. Keep `run_gib` above `MaxRSS` with Metal headroom (`cut_run_gib = 12` for Qwen-cut holders).
 4. Adjust `long_pole_min_weight` if needed so Wave 1 captures the real top `.pso` and `.gpu` poles, then verify:
    ```bash

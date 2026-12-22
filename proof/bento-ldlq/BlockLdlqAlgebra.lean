@@ -203,7 +203,7 @@ theorem gptq_cancel (w q u : Rat) (hu : u ≠ 0) :
     w - ((w-q)/u)*u = q := by rw [Rat.div_mul_cancel hu]; grind
 
 -- quantize.zig:18-20,355-358,1012-1045,1053. Also HAD_DIM in
--- src/exl3/expert_exl3.zig:4-7 and gptq.zig:10.
+-- src/trellis/expert_trellis.zig:4-7 and gptq.zig:10.
 theorem aligned16 (n : Nat) (h : n%128 = 0) : n%16 = 0 := by omega
 
 theorem cover16 (n i : Nat) (h : n%16 = 0) (hi : i < n) :

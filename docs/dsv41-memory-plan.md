@@ -13,7 +13,7 @@ The proposal analyzed phase-aware memory allocation for `deepseek_v41` STQ packs
 
 | # | Piece | Outcome | Current state |
 |---|---|---|---|
-| 1 | Per-row transient refit after per-span scopes | Done | Superseded on Cooler by D97 `ArenaHost` static arenas; kept for legacy `--ds41-mlx-engine` |
+| 1 | Per-row transient refit after per-span scopes | Done | Superseded on Cooler by D97 `ArenaHost` static arenas |
 | 2 | Fused gather-attention for wide spans | Done | Shipped as `dsv41_attn_fused[_fp4]` and superseded on M5 by NAX `dsv41_attn_nax[_fp4]` |
 | 3 | Decode-optimal per-layer expert slot split (`O`) | Done | Shipped via pack `expert_cache_profile.json` ([pack-format](pack-format.md#expert-cache-profile)) |
 | 4 | Streamed index top-k (32K key tiles), packed decode scores, 1/16 row growth | Done | Shipped (`indexStream`, `indexScoresPacked[_Nax]`, `row_store.zig`); cut 1M transient peak so 1M context fits |
@@ -22,4 +22,4 @@ The proposal analyzed phase-aware memory allocation for `deepseek_v41` STQ packs
 | — | Policy B: pin encoder experts (layers 0–19) resident | Dropped | Decode runs all 40 layers; pinning encoder hurts decode whenever generated tokens exceed ~1/5 of new prompt tokens, and live 32K prefill is GPU-thermal bound |
 | — | Policy C: swap encoder/decoder halves per phase | Dropped | Moves ~29.5 GB/flip (~3.3 s at 9 GB/s) and increases steady-state misses on hard encoder layers (0, 1, 19); loses at every decode length |
 
-See [dsv41-memory](dsv41-memory.md) for current resident ledgers, Engram RAM sizing, vision requantization, `RamTier` auto-budgets, SSD KV offload, and legacy MLX caps.
+See [dsv41-memory](dsv41-memory.md) for current resident ledgers, Engram RAM sizing, vision requantization, `RamTier` auto-budgets, SSD KV offload, and off-ledger caps.

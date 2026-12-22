@@ -1,6 +1,6 @@
 /-
   Sushi 59d2d65db. src/encoder/pair_search.zig:43-50, pair_kernel.zig:123-136,
-  2887-2935 and src/exl3/kernels_source_f16.zig:590-604.
+  2887-2935 and src/trellis/kernels_source_f16.zig:590-604.
   Exact dyadics. Only the two positive normal output binades used here are encoded.
   Input exponent 31 is outside the finite decoder's contract.
 -/
@@ -138,7 +138,7 @@ theorem signed_zeros (inv : BitVec 16) :
     show units 0x8000 = 0 by decide, Int.zero_mul]
   decide
 
--- src/exl3/expert_exl3.zig:22-45,370-378,605-658. M in units of 2^-24.
+-- src/trellis/expert_trellis.zig:22-45,370-378,605-658. M in units of 2^-24.
 -- The observed inverses lie in [32,64), spacing 2^-5. Check strict midpoint
 -- margins (including > 2^-24 slack in M * inv for the f64 divide).
 def scaleOK (m : Int) (inv : BitVec 16) : Prop :=
@@ -218,7 +218,7 @@ theorem fp8_fallback_needed :
     units (BitVec.ofNat 16 (47*128)) * units 0x7bff < 127 * D ∧
     fpMax 0 * units (fpInv 0) = 127 * D := by decide
 
--- Actual PAIR1 n=56 row (expert_exl3.zig:41,370-378). Both masked halves
+-- Actual PAIR1 n=56 row (expert_trellis.zig:41,370-378). Both masked halves
 -- sum exactly. The second addend is subnormal and would disappear under FTZ.
 theorem codeword5689 :
     ((5689 : BitVec 32) * 0x82439f67 &&& 0x8e6e8f9a) = 0x8040078a ∧

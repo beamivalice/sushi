@@ -79,7 +79,7 @@ theorem fixed_shortcut (p stop w g o : Nat) (a : Bool) :
   repeat' split
   all_goals omega
 
--- src/prefill_job.zig:893-899,1104, exl3/policy.zig:10.
+-- src/prefill_job.zig:893-899,1104, trellis/policy.zig:10.
 def trim (p e w base : Nat) :=
   let r := (e-p) % base
   if w > base ∧ e-p > base ∧ r > 0 ∧ r ≤ 16 then p + (e-p) / base * base else e

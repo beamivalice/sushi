@@ -1,5 +1,5 @@
 /-
-  Sushi 59d2d65db. src/exl3/moe_i8_bn64.zig:35-49,64-113,146-162,
+  Sushi 59d2d65db. src/trellis/moe_i8_bn64.zig:35-49,64-113,146-162,
   kernels_source_i8.zig:913-933,964-1022,1074-1082,1142-1143.
   Nat coordinates assume address arithmetic fits. The 8×1 case instantiates
   the generic RPS=16 formulas, not the selected dense configuration.
@@ -38,7 +38,7 @@ theorem cover128 (i j : Nat) (hi : i < 128) (hj : j < 32) :
   simp [tile128]
   omega
 
--- src/exl3/kernels_source_f16.zig:606-609. Use the five variable lane bits.
+-- src/trellis/kernels_source_f16.zig:606-609. Use the five variable lane bits.
 def ox (l : BitVec 5) := (((l >>> 2) &&& 2) ||| (l &&& 1)) * 4
 def oy (l : BitVec 5) := ((l >>> 2) &&& 4) ||| ((l >>> 1) &&& 3)
 
@@ -59,7 +59,7 @@ theorem origin_cover (x y : BitVec 5) (hx : x < 4) (hy : y < 8) :
   unfold ox oy
   bv_decide
 
--- src/exl3/moe_i8_bn64.zig:47-49,75-93,110-113.
+-- src/trellis/moe_i8_bn64.zig:47-49,75-93,110-113.
 -- Word indices, row-major [2][4][2][4][2][32].
 def word (buf sub kh col part lane : Nat) :=
   (((((buf*4 + sub)*2 + kh)*4 + col)*2 + part)*32 + lane)
@@ -138,7 +138,7 @@ theorem dense_scale_offset (r kb : Nat) :
   rw [← Nat.mul_assoc]
   omega
 
--- moe_i8_bn64.zig:346-356 and expert_exl3_kernels.zig:1702-1704.
+-- moe_i8_bn64.zig:346-356 and expert_trellis_kernels.zig:1702-1704.
 theorem full_bn64 (n t c : Nat) (hn : n%64 = 0) (ht : t < n/64) (hc : c < 64) :
     t*64+c < n := by omega
 

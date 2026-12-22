@@ -106,7 +106,7 @@ A launch flag exists for a real user tradeoff (`--kv-quant`, `--expert-pick-tole
 
 ## Looped reasoning
 
-Supported on Sushi Cooler for loop-capable architectures (`supports_loop`: DeepSeek-V4.1 and Qwen4 STQ/BF16); refused on unsupported architectures, legacy MLX opt-outs, and incompatible combinations (`src/loop_spec.zig`, `src/loop_bundle.zig`; see [usage-loop](usage-loop.md)).
+Supported on Sushi Cooler for loop-capable architectures (`supports_loop`: DeepSeek-V4.1 and Qwen4 STQ/BF16); refused on unsupported architectures and incompatible combinations (`src/loop_spec.zig`, `src/loop_bundle.zig`; see [usage-loop](usage-loop.md)).
 
 | Flag | Default / range | Effect & settings twin | Status |
 |---|---|---|---|
@@ -216,9 +216,9 @@ Pair-major in-place rewrite and pack-revision stamping (zero downloads; [pack-fo
 
 ### `sushi memory-bill <pack>`
 
-Offline dry-load memory breakdown from `config.json`, safetensors headers, and optional cached `.plan.bin` without waking MLX or GPU (`src/memory_bill.zig`, `src/settings_schema.zig`; exits `0` on fit, `1` on refusal; tested by [test_memory_bill.sh](../tests/test_memory_bill.sh)).
+Offline dry-load memory breakdown from `config.json`, safetensors headers, and optional cached `.plan.bin` without waking the GPU (`src/memory_bill.zig`, `src/settings_schema.zig`; exits `0` on fit, `1` on refusal; tested by [test_memory_bill.sh](../tests/test_memory_bill.sh)).
 
-- **Mirrored sizing flags:** `--ctx-size`, `--memory-budget-gb`, `--weight-budget-gb`, `--ssd-budget-gb`, `--engram-cache-rows`, `--engram-resident-scales`, `--kv-quant`, `--kv-offload`, `--kv-offload-dir`, `--mtp-head-kv-quant`, `--vision` / `--no-vision`, `--vision-bf16`, `--mtp` / `--no-mtp`, `--prefill-chunk-max`, `--prefill-chunk-min`, `--max-concurrent` (`1..64`), `--prefix-cache-disk`, `--prefix-cache-mem`, `--wired-margin-gib`, `--drop-expert`, `--loop [<dir\|off>]`, `--no-loop`, `--loop-depth`, `--qwen-gdn`, `--ds41-mlx-engine`, `--qwen-mlx-engine`.
+- **Mirrored sizing flags:** `--ctx-size`, `--memory-budget-gb`, `--weight-budget-gb`, `--ssd-budget-gb`, `--engram-cache-rows`, `--engram-resident-scales`, `--kv-quant`, `--kv-offload`, `--kv-offload-dir`, `--mtp-head-kv-quant`, `--vision` / `--no-vision`, `--vision-bf16`, `--mtp` / `--no-mtp`, `--prefill-chunk-max`, `--prefill-chunk-min`, `--max-concurrent` (`1..64`), `--prefix-cache-disk`, `--prefix-cache-mem`, `--wired-margin-gib`, `--drop-expert`, `--loop [<dir\|off>]`, `--no-loop`, `--loop-depth`, `--qwen-gdn`.
 - **`--plan-envelope <path>`:** read a specific checksum-verified `.plan.bin` D97 arena envelope instead of auto-discovering from the pipeline cache.
 - **`--json`:** emit machine-readable JSON instead of the text breakdown.
 
@@ -280,7 +280,7 @@ Standalone Metal converter (`src/bento_main.zig` → `src/bento/cli.zig`; full r
 
 Candidates to delete (parse arm, `--help` line, and dead off-branch code; tests needing an off arm use a test seam or temporary env var):
 
-- **Scheduled for Sushi 2.0:** `--ds41-mlx-engine` and `--qwen-mlx-engine` (legacy MLX opt-outs, removed with `ds41_cooler`/`qwen_cooler` when MLX is removed in 2.0), `--metrics` (no-op alias). (`--ssd-budget-gb` is kept as a backwards-compatible alias for `--weight-budget-gb`.)
+- **Scheduled for Sushi 2.0:** `--metrics` (no-op alias). (`--ssd-budget-gb` is kept as a backwards-compatible alias for `--weight-budget-gb`.)
 - **Bloat cuts:** `--no-tool-autocorrect` (kill switch for schema coercion), `--no-mtp-lookup` (kill switch for adopted prompt-lookup default), `--ssm-checkpoint-max` (already bounded by prefix-cache byte budgets).
 
 ## Owner calls
@@ -312,6 +312,7 @@ Removed flags fail at parse time (most as `unrecognized argument`, verified in `
 | `--expert-cache-gb` (also `kld`) | `--memory-budget-gb` and `--weight-budget-gb` (or alias `--ssd-budget-gb`). |
 | `--embedding-max-length` | Model context window. |
 | `--parent-pid`, `--guest-manifest` | Engine dylib (`src/engine_dylib.zig`); `--guest-manifest` stays only as a hidden compat shim. |
+| `--ds41-mlx-engine`, `--qwen-mlx-engine`, `--glm-mlx-engine` | Removed in Sushi 2.0 (named refusals via `settings_schema.removedFlagRefusal`; Sushi Cooler is the sole Metal engine). |
 
 ## Validation & help coverage
 

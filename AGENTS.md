@@ -105,8 +105,8 @@ doc for the area before changing it, and update it in the same landing. A doc ab
 | [docs/engine-mtp.md](docs/engine-mtp.md) | speculative heads (MTP, DSpark, MTP-3), verify invariant |
 | [docs/engine-kv-cache.md](docs/engine-kv-cache.md) | kv8 default, kv-quant contract, growth, GDN step |
 | [docs/engine-prefix-cache.md](docs/engine-prefix-cache.md) | hot cache, hybrid restore, SSD tier, checkouts, spec state |
-| [docs/engine-exl3-experts.md](docs/engine-exl3-experts.md) | EXL3 rate/codebook/window, prefill GEMM, decode chain, parity bars |
-| [docs/engine-exl3-encoder.md](docs/engine-exl3-encoder.md) | EXL3 encoder core: trellis search, LDLQ, signs, shard writer |
+| [docs/engine-trellis-experts.md](docs/engine-trellis-experts.md) | Trellis/STQ rate/codebook/window, prefill GEMM, decode chain, parity bars |
+| [docs/engine-trellis-encoder.md](docs/engine-trellis-encoder.md) | Trellis/STQ encoder core: trellis search, LDLQ, signs, shard writer |
 | [docs/encoder.md](docs/encoder.md) | `bento pack`/`vision`/`fold`/`tune`: flags, pack contents, calibration, stamps |
 | [docs/pack-format.md](docs/pack-format.md) | what a pack owes the engine: tensors, `expert_quant`, stamp, window, loader rules |
 | [docs/quality-kld.md](docs/quality-kld.md) | `sushi kld`, teacher fixtures, the 16x512 reading, lossless teacher rule |
@@ -143,10 +143,10 @@ Zig 0.17.1 (`scripts/fetch-zig.sh` → `.zig-toolchain/`), Sushi Cooler (`src/te
   `zig-out/bin/sushi`: rebuild before live A/Bs.
 - `zig build` installs `sushi`, `sushibar`, `bento` (`src/bento/{core,codecs,pipeline,arch,tune}/`, 5-layer DAG checked
   by `scripts/bento_dag.py`) and `zig-out/lib/sushi.metallib`. On macOS `-Dunits=true` defaults on, compiling 19
-  parallel `.o` units (`host`, `server_api`, `engine`, `engram`, `media`, `cooler`, `exl3`, 4 per-arch, 7 `bento*`,
+  parallel `.o` units (`host`, `server_api`, `engine`, `engram`, `media`, `cooler`, `trellis`, 4 per-arch, 7 `bento*`,
   `metallib_resolve`). Narrower steps: `units`, `bento`, `sushi-metallib`, `engine-dylib`, `ubench`, `arch-slice
   -Dslice-arch=<arch>`; `-Darchs=<a,b>` builds a subset.
-- `sushi.metallib` precompiles every Cooler kernel (stock, ops/chains, EXL3/shared/arch); Cooler never compiles Metal
+- `sushi.metallib` precompiles every Cooler kernel (stock, ops/chains, Trellis/shared/arch); Cooler never compiles Metal
   source at runtime. Dry pipeline discovery (`src/pipeline_manifest.zig`, `src/arch/cooler_pipelines.zig`) loads
   pipelines beside weight I/O and reloads plan envelopes ([engine-own-forward](docs/engine-own-forward.md)).
 - Worktrees lack `.zig-toolchain/`: symlink it from the main checkout. After a toolchain/SDK change `rm -rf .zig-cache`.
@@ -165,13 +165,13 @@ Feature = unit test that fails without it (+ integration script if HTTP-observab
 red→fix→green. Refactor = characterization test first. A live failure revealing a CLASS ships the instance test, a
 corpus entry or invariant in `src/format_corpus_test.zig`, and a rule in the matching doc.
 
-- `zig build test-host`: the MLX-free tier, runs beside a live server (hermetic: `-Dtest-filter="format corpus"`,
-  `-Dtest-filter="tool traffic"`). `zig build test-litegpu`: zero-MLX Metal shader tests (`-Dlite-arch=`,
+- `zig build test-host`: the host-only tier (no GPU), runs beside a live server (hermetic: `-Dtest-filter="format corpus"`,
+  `-Dtest-filter="tool traffic"`). `zig build test-litegpu`: pure-Metal shader tests (`-Dlite-arch=`,
   `-Dlite-filter=`). Live scripts: [tests/AGENTS.md](tests/AGENTS.md).
 - `test`/`test-host` memoize passing steps in `.zig-cache/test-results/` (bypass: `-Dtest-cache=false` or
   `SUSHI_TEST_CACHE=0`). Use `test_expect.expectError` (lint-enforced), never `std.testing.expectError`.
 - **A test never writes to stdout**: under `zig build test` fd 1 is the build runner's protocol pipe.
-- **A PASSING test prints NOTHING on either stream**; diagnostics ride an env switch (e.g. `SUSHI_EXL3_PARITY_TRACE`).
+- **A PASSING test prints NOTHING on either stream**; diagnostics ride an env switch (e.g. `SUSHI_TRELLIS_PARITY_TRACE`).
 - **A test checks behaviour, never source text** (no `@embedFile` + "this string appears").
 - **A source pattern we never want is a lint rule**: one file in `scripts/lint/` on `std.zig.Ast` (never a regex), a
   red probe in `tests/test_lint.sh`, a reason per allowlist entry. `zig build lint` runs in every test step.

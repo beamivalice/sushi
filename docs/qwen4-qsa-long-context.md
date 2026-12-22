@@ -88,7 +88,7 @@ is enabled for that query width (MTP-head batching retains its separate M-RoPE g
   Missing history after restore is a cache miss. Raw keys live in a 32-row ring billed once per slot (`qsaRingBytes`,
   `qsaInstallRing`), never grown by the 256-row cache step.
 - **State invariants**: per-request state outside conv/SSM rides `SSMCacheEntry.aux_state` + `ple_prev`, freed only via
-  `ssmFreeQsaState`. Never pass a null `mlx_array` to the spec tensor map (`aux_state.ctx == null` on pooled-only
+  `ssmFreeQsaState`. Never pass a null `tensor.Array` to the spec tensor map (`aux_state.ctx == null` on pooled-only
   heads). `applyQsaHistoryAt`, `qsaResliceToKeep`, `qsaInstallRing`, and `qsaAppendPooled` keep `qsa_key_rows` /
   `qsa_pooled_blocks` synced with the published view. Pointer-keyed caches invalidate atomically
   (`markQsaPooledRopeStale`), never by off-thread free.

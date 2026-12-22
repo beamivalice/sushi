@@ -7,7 +7,7 @@ Index: [AGENTS.md](../AGENTS.md#docs-index). Related: [dsv41-memory](dsv41-memor
 ## Scope
 
 - **Engine:** Every pack (STQ or native FP8/MXFP4) runs exclusively on **Sushi Cooler** across all Apple Silicon GPUs, using SIMD arms where matrix units (NAX) are absent (`tests/dsv41/test_g13_rehearsal.sh` rehearses non-NAX dispatch).
-- **Concurrency:** Resident Cooler loads join up to `joinedSlotsCap()` concurrent slots (`64` on NAX, `16` on SIMD; `dsv41_store.max_joined_slots = 64`) and up to `JOINED_NARROW_ROWS` (`192` verify rows on NAX via sorted MoE + dense GEMM, `16` on SIMD). Multi-request streamed Cooler loads (`--max-concurrent > 1`) on width-exact STQ packs join up to `arch/sched.streamedRowsCap` slots when cache headroom permits. Single-request streamed loads (`--max-concurrent 1`), tighter streamed budgets, non-width-exact FP8/MXFP4 checkpoints, and legacy MLX loads serve one request at a time.
+- **Concurrency:** Resident Cooler loads join up to `joinedSlotsCap()` concurrent slots (`64` on NAX, `16` on SIMD; `dsv41_store.max_joined_slots = 64`) and up to `JOINED_NARROW_ROWS` (`192` verify rows on NAX via sorted MoE + dense GEMM, `16` on SIMD). Multi-request streamed Cooler loads (`--max-concurrent > 1`) on width-exact STQ packs join up to `arch/sched.streamedRowsCap` slots when cache headroom permits. Single-request streamed loads (`--max-concurrent 1`), tighter streamed budgets, and non-width-exact FP8/MXFP4 checkpoints serve one request at a time.
 - **Memory budget:** `--memory-budget-gb` (total unified RAM cap; `memory_budget_gb` in `model-settings.json`) composes with `--weight-budget-gb` (weight + expert cache cap, e.g. `--memory-budget-gb 53 --weight-budget-gb 42` reserves `11 GiB` for KV and prefill chunks; `--ssd-budget-gb` is kept as a backwards-compatible alias for `--weight-budget-gb`), with automatic defaults on `48`, `64`, `96`, `128`, `192`, `256`, and `512 GB` Macs (plus `32`/`36 GB` for `pair1_w12` packs) via `billing/budget.zig` (`RamTier`).
 - **Unsupported KV flags:** `--kv-quant`, `--qwen-gdn`, and `--mtp-head-kv-quant` are refused at launch (`dsv41_flags.refusal`, `LaunchFlagUnsupported`) because compressed KV state is stored as the QAT round trips leave it. A `kv_quant` key in `model-settings.json` is ignored with one log line.
 - **Speculation & prefix cache:** Built-in **DSpark** (`mtp.*`) is enabled by default (`--no-mtp` disables it). Prefix caching is SSD-first by default (`--prefix-cache-mem` enables RAM retention). Vision is loaded by default (`--no-vision` skips it).
@@ -36,7 +36,7 @@ Native checkpoint storage: trunk linears `F8_E4M3` with `F8_E8M0` scales on 32×
 
 - **Resident trunk** (`src/dsv41/dsv41_source.zig`): loads every non-expert, non-Engram tensor (omitting `mtp.*` under `--no-mtp` and vision/`bias_vl` under `--no-vision`). Native FP8 linears load as `mxfp8` (32-row scale rows expanded down 32 rows), `head` widens to f32, dense embeddings stay bf16.
 - <a id="embed-resident"></a>**Resident affine embedding:** On STQ packs, the 4-bit g64 affine triple (`embed.weight/scales/biases`, ~0.37 GB) loads and bills with the trunk. `Embed.rows` gathers and dequantizes on GPU, allowing lazy token IDs (`extendLazy`); DSpark embeds `[t1, noise_id...]` through the same table.
-- **Routed experts** (`src/dsv41/dsv41_stream.zig`): streamed through the shared expert cache into slabs (`mxfp4_w123` for native checkpoints, `exl3_k4` PAIR1 rate-grouped tile-major pools for STQ packs).
+- **Routed experts** (`src/dsv41/dsv41_stream.zig`): streamed through the shared expert cache into slabs (`mxfp4_w123` for native checkpoints, `trellis_k4` PAIR1 rate-grouped tile-major pools for STQ packs).
 - **Engram tables** (`src/engram_store.zig`, `src/engram.zig`, `src/dsv41/dsv41_engram.zig`): weights stay on SSD and uncached misses read via `openUncachedFd` (`F_NOCACHE=1`, `F_RDAHEAD=0`) and dequantize as `mxfp8`.
   - Per-table `RowCache` is an 8-way set-associative cache with a 2-hit Bloom/doorkeeper admission filter (`EMPTY = maxInt(u32)` never matched/inserted), pre-faulted per OS page at init, defaulting to **1M rows with SSD scales** (~0.57 GB across both tables; details in [dsv41-memory](dsv41-memory.md#engram-host-ram)).
   - Every pass prefetches rows on a persistent `ReadPool` worker (`Prefetch.startWithPool`) from `beginPass` so layer-1 hides behind layer 0 and layer-14 behind layers 0–13; prefill passes also read ahead the next chunk (`ForwardCtx.ahead_ids`). `Prefetch.take` emits 5 s slow-read heartbeats up to a 30 s timeout (`error.EngramReadTimeout`), quarantining a wedged `PoolCore` so late kernel returns never touch live buffers.
@@ -73,7 +73,7 @@ First load of a pack on a build compiles precompiled `sushi.metallib` functions 
 
 ## Memory and bills
 
-Full memory accounting, Engram RAM math, vision requantization, prefill band geometry, and legacy MLX caps live in [dsv41-memory](dsv41-memory.md). Summary of key terms:
+Full memory accounting, Engram RAM math, vision requantization, prefill band geometry, and off-ledger caps live in [dsv41-memory](dsv41-memory.md). Summary of key terms:
 
 | Term | Contract |
 |---|---|
@@ -84,7 +84,6 @@ Full memory accounting, Engram RAM math, vision requantization, prefill band geo
 | State per token | `Config.stateBytesPerToken`: **890 B/token** (~0.93 GB at 1M tokens) for packed FP4 compressed rows (288 B) and MXFP4 index keys (68 B) at their compression ratios |
 | State per request | `Config.stateFixedBytes`: 40 window rings (`128 × 512 × 2 B`), open pooling groups (f32), and DSpark stage windows + `ring_slack` (16 rows) |
 | Forward arena (Cooler) | **Static bill (`static_ledger != null`):** closed-form `dsv41_bill.ledgerTerms`, load-fixed `static_prefill_chunk`, D97 `ArenaHost` (per-model narrow + shared wide arena with optional `.within_wide` tail-aliasing of streamed decoder layers), `restCap = 0`, `billedParkedBytes = 0` |
-| Legacy MLX opt-out | Dynamic `Config.forwardCap` / `chunkCap`, per-request prefill chunk ladder, and `dsv41_borrow` decoder-pool borrowing ([dsv41-memory](dsv41-memory.md#borrow)) |
 
 <a id="ced"></a>
 ## CED prefill (causal encoder-decoder)
@@ -101,7 +100,7 @@ DeepSeek-V4.1 is a causal encoder-decoder by architecture definition:
 ### Prefill width & row independence
 
 - **Cooler static chunking:** `bills.fixStaticPrefillChunk` fixes one chunk size at load (`default_chunk = 2,048`, auto-eligible up to `ledgerWideChunkMax = 8,192` when budget permits, hard ceiling `widest_chunk = 16,384`; `--prefill-chunk-max` / `--prefill-chunk-min` override).
-- **Fixed router tile (`gate_tile_rows = 2,048`):** dense router projections launch with the 2,048-row tile/k-split (`matmulRowsAs` on Cooler, zero-padded on MLX) so routing logits do not shift with chunk width.
+- **Fixed router tile (`gate_tile_rows = 2,048`):** dense router projections launch with the 2,048-row tile/k-split (`matmulRowsAs`) so routing logits do not shift with chunk width.
 - **Attention span (`attn_span = 256`):** attention scores only each row's picked keys (`prefillScoreHeadDim = 0`), so dense score-sheet narrowing never applies.
 
 <a id="prefill-pipeline"></a>
@@ -134,7 +133,7 @@ A pack may specify `non_bos_expert_mask` in `config.json` (root overrides `text_
 <a id="fused"></a>
 ## Fused kernels
 
-`src/dsv41/dsv41_kernels.zig` and `src/kernels/dsv41/*.metal` implement precompiled Metal kernels (`SUSHI_DSV41_COMPOSED=1` falls back to MLX op chains for KLD A/B).
+`src/dsv41/dsv41_kernels.zig` and `src/kernels/dsv41/*.metal` implement precompiled Metal kernels (`SUSHI_DSV41_COMPOSED=1` falls back to composed Cooler op chains for KLD A/B).
 
 | Group | Kernels | Role |
 |---|---|---|
@@ -145,7 +144,7 @@ A pack may specify `non_bos_expert_mask` in `config.json` (root overrides `text_
 | RoPE, KV ring & Engram | `dsv41_rope_tail[_ip]`, `dsv41_kv_row[_ring_ip\|_batch]`, `dsv41_rope_kv[_ring\|_ring_ip]`, `dsv41_engram`, `dsv41_pack_fp4`, `dsv41_unpack_fp4`, `dsv41_qat`, `dsv41_append_comp_slab` | Fused query rotation + window norm/QAT + in-place ring write; fused Engram gating; FP4 pack/unpack |
 | Router, MoE, Ablation & DSpark | `dsv41_gate`, `dsv41_route[_split\|_split_slots]`, `dsv41_moe_gu`, `dsv41_moe_dn`, `dsv41_moe_act`, `dsv41_moe_combine`, `dsv41_dense_f32x`, `dsv41_abl_proj`, `dsv41_markov_row[_only\|_masked\|_batch]` | Router GEMV, 2-barrier top-k + FFN HC split + GPU slot map lookup; native FP4 decode/prefill MoE; width-exact f32 dense matmul; single-dispatch vec4 ablation projection (`bf16`/`f16`/`f32`, scalar fallback); single-slot, row-only/mask-fused (`dsv41_markov_row_{only,masked}.metal`), and batched-slot Markov step (`MARKOV_PACK_SOURCE` translates `0x7fffffff` sentinel to `0xffffffffu` before adding `v_off`) |
 
-Decode layer fold stack (bytes-equal): `wq_a` norm in finish, `wo_b` reading `wo_a` partials at 1 row, attention `_ride` carrying HC split (`RideSplit.allow_expand` decouples `hcExpand` folding from `pa.mix.z` split riding so ablated TP1/TP2/TP4 decode keeps `dsv41_attn_dec_nax_ride` + `segFfnIn` while projecting `o_sum` before expand), `wo_b` finish expanding the stream (`sushi_exl3_rows_finish_expand`), grouped head outputs (`OG`), routed reduce writing the expanded stream (`moeDecodeClampedSharedFusedExpand`), and router + FFN HC split + slot lookup (`dsv41_route_split_slots`). `dsv41_projection.zig` caches immutable GPU direction vectors (`hash != 0`) in a side-partitioned `[2][8]` threadlocal `dir_cache` (side 0 MLX, side 1 Cooler; freed via `dropSide` / `arch.runtime_traits.drop_host_arrays`), pre-warmed via `warmDirection` for read-only hits inside `.narrow`/`.wide` arenas (`0 PlanEscape`).
+Decode layer fold stack (bytes-equal): `wq_a` norm in finish, `wo_b` reading `wo_a` partials at 1 row, attention `_ride` carrying HC split (`RideSplit.allow_expand` decouples `hcExpand` folding from `pa.mix.z` split riding so ablated TP1/TP2/TP4 decode keeps `dsv41_attn_dec_nax_ride` + `segFfnIn` while projecting `o_sum` before expand), `wo_b` finish expanding the stream (`sushi_trellis_rows_finish_expand`), grouped head outputs (`OG`), routed reduce writing the expanded stream (`moeDecodeClampedSharedFusedExpand`), and router + FFN HC split + slot lookup (`dsv41_route_split_slots`). `dsv41_projection.zig` caches immutable GPU direction vectors (`hash != 0`) in a side-partitioned `[2][8]` threadlocal `dir_cache` (freed via `dropSide` / `arch.runtime_traits.drop_host_arrays`), pre-warmed via `warmDirection` for read-only hits inside `.narrow`/`.wide` arenas (`0 PlanEscape`).
 
 <a id="gaps-against-the-reference"></a>
 ## Gaps against the reference
@@ -208,7 +207,7 @@ SSD-first by default (`--prefix-cache-disk`); `--prefix-cache-mem` enables RAM r
 - <a id="concurrency"></a>**Joined decode (`dsv41_sched.coolerRows`, `dsv41_forward.extendRows`):**
   - **Resident NAX Cooler (`!exact_matmul`):** joins up to `64` concurrent request slots (`joinedSlotsCap() = NAX_ROWS_MAX = 64`; `16` on SIMD via `simd_joined_slots = 16`) and up to `192` total verify rows (`JOINED_NARROW_ROWS = NAX_WIDE_JOINED_MAX = 192`).
   - **Streamed Cooler (`--max-concurrent > 1`):** joins up to `arch/sched.streamedRowsCap` slots on width-exact STQ packs when expert cache headroom supports multi-row reuse; `--max-concurrent 1` stays 1-row (`single_request_streamed_one_row = true`).
-  - **Projection arms by total joined rows:** `1..16` rows take exact single-launch BF16 NAX / SIMD arms (bit-exact with solo); `17..32` rows route contiguous dense EXL3 projections (`wq_b`, `wo_a`, `wo_b`, `lm_head`, `ds.main_proj`, `engram.wkv`, indexer) through `projectRowsI8` (or 2×16 BF16 fallback) with stacked `attnIn`/`comp.shared` via `projectRowsSegmented` and `moePrefillSharedFusedEarly`; `33..64` chunk in 2–4 passes; wider grouped verify up to `192` rows uses sorted MoE + dense GEMM.
+  - **Projection arms by total joined rows:** `1..16` rows take exact single-launch BF16 NAX / SIMD arms (bit-exact with solo); `17..32` rows route contiguous dense Trellis projections (`wq_b`, `wo_a`, `wo_b`, `lm_head`, `ds.main_proj`, `engram.wkv`, indexer) through `projectRowsI8` (or 2×16 BF16 fallback) with stacked `attnIn`/`comp.shared` via `projectRowsSegmented` and `moePrefillSharedFusedEarly`; `33..64` chunk in 2–4 passes; wider grouped verify up to `192` rows uses sorted MoE + dense GEMM.
   - Attention runs per slot (or batched in joined NAX MS4 split/merge up to 4 slots / 32 rows per dispatch pair, 64 verify rows per output); Engram gathers and projects across joined requests in one launch (`joinedEngram`); `PassFixed` allocates per-slot buffers (`max_joined_slots = 64`, `slot_row_cap = 17`) decoupled from narrow stream buffers (`narrow_cap = 192`).
 
 <a id="image-input"></a>
@@ -225,7 +224,7 @@ Enabled by default on all loads (`--no-vision` or `vision: false` skips it, savi
 
 Cooler-native recurrent-depth execution (`--loop [<dir|off>]`, `--no-loop`, `--loop-depth T`, `--loopcd-omega`, `--loopcd-ref`, `--loop-exit-cos`; `src/dsv41/dsv41_loop.zig`, `src/loop_bundle.zig`) running a contiguous core of ratio-1 decoder layers `[core_start, core_end)` for `T` passes:
 
-- **Defaults & zero-overhead off:** Off by default (`config.loop.active = false`, zero bytes allocated, byte-identical to stock; non-control `T = 1` also matches stock bit-for-bit). When enabled without overrides: `default_depth = 3` (clamped to `meta.passes`), `default_cd_omega = 0.15`, `default_cd_ref = .prev`. Refuses `--ds41-mlx-engine` (`dsv41_flags.refusal`).
+- **Defaults & zero-overhead off:** Off by default (`config.loop.active = false`, zero bytes allocated, byte-identical to stock; non-control `T = 1` also matches stock bit-for-bit). When enabled without overrides: `default_depth = 3` (clamped to `meta.passes`), `default_cd_omega = 0.15`, `default_cd_ref = .prev`.
 - **Bundle loading & safety (`dsv41_loop.zig`, `dsv41_serving.zig`):** Resolves `--loop <dir>` or baked `<model-dir>/loop/loop.json`, verifies SHA-256 checksums and checkpoint compatibility (`isIncompatible1017AdapterForModel` blocks loading the official `1017` adapter on `1214` checkpoints via layer-0 `hc_attn_fn` SHA-256), pre-bakes `tanh(gs)` in f32, pre-transposes LoRA `A` matrices, stacks shared-input pairs (`wq_a`+`wkv`, `shexp_w1`+`shexp_w3`), and supports optional pre-folded `folded_trunk.safetensors` (`spec1-w15` LDLQ) and TP1 `folded_dspark.safetensors` (up to `folded_dspark_max_block = 15`), both bound to the checkpoint via unquantized `hc_{attn,ffn}_fn` anchor SHA-256 (`v2`, invariant across `pack_revision` and STQ bitwidths, with legacy `v1` compatibility), plus `delta_rms_match`.
 - **Forward, early exit, DSpark & billing:** Pass `q > 0` applies `loop_ops.entryApply`, swaps core window rings with `State.extra_rings` (`(T - 1) * core_len` rings with `ring_slack`), and enables `core` LoRAs; coda enables `coda` LoRAs and runs `loop_ops.loopCdHidden` (per-row `thinking_mask`, 0 dispatches when inactive). Optional token-level unanimous early exit (`--loop-exit-cos` / `SUSHI_LOOP_EXIT_COS`, requires `T >= 3`, up to `early_exit_max_rows = 32`) stops further core passes when cosine exceeds threshold. `arch.reconfigLoopParams` pre-allocates `visit_sched` and rolls back loop/config state atomically on OOM. DSpark snapshots/rolls back `extra_rings` and prefetches streamed experts by logical visit (`setVisitSchedule`). Billing adds `loopResidentBytes` + `loopExtraRingBytesWith`, and prefix namespaces salt with `-loop<digest>-T<T>[-cd...][-ee...][-rw...]`.
 

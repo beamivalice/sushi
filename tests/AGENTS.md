@@ -31,7 +31,7 @@
 | Command | What it does |
 |---|---|
 | `zig build test` | Every unit-test run step, plus `lint`. Real-pack tests need the fixture envs of `tests/lib/fixture_envs.sh`. |
-| `zig build test-host` | The MLX-free tier (`src/tests_host_text.zig`, `src/tests_host_bills.zig`, `src/tests_host_core.zig`, `test-host-encoder`, plus each arch's `host_tests`). No GPU lock; safe beside a live server. |
+| `zig build test-host` | The host-only tier (`src/tests_host_text.zig`, `src/tests_host_bills.zig`, `src/tests_host_core.zig`, `test-host-encoder`, plus each arch's `host_tests`). No GPU lock; safe beside a live server. |
 | `zig build test-build` / `test-plan` | Compile the test binaries without running them / write `zig-out/test-plan.json`. |
 | `zig build test-litegpu` | Zero-MLX pure-Metal shader tests. `-Dlite-arch=all\|shared\|dsv41\|qwen4`, `-Dlite-filter=<substr>`. |
 | `zig build test-host-encoder` | Zero-MLX CPU-only encoder tests (`test-host` subset). |
@@ -89,7 +89,7 @@ CPU/GPU, no server), `live:<profile>` (attaches to a shared boot), `own <pack> Ã
 | `tests/test_lint.sh` | herm | `scripts/lint/`: a red probe per rule, the allowlist, a stale entry, the real tree. Compile only. |
 | `tests/test_test_count_guard.sh` | herm | `scripts/test_count_guard.zig`: a test binary with no tests fails by name. |
 | `tests/test_test_runner_quiet.sh` | host | A passing test prints nothing on stdout or stderr (`TEST_STEP=` picks the step). |
-| `tests/test_test_bins.sh` | host | One MLX test binary per `test_domains` entry; a test file in no domain fails configure; trellis binaries per area. |
+| `tests/test_test_bins.sh` | host | One GPU test binary per `test_domains` entry; a test file in no domain fails configure; trellis binaries per area. |
 | `tests/test_release.sh` | herm | `release.sh`: SemVer parse, zon/CHANGELOG agreement gate, gate record required for the commit it cuts. |
 | `tests/test_release_workflow_gates.sh` | herm | `.github/workflows/release.yml` event gating: never on a pull request, runs no test tier. |
 | `tests/test_bench_lock_refusal.sh` | herm | A refused second `bench.sh` never clears QUIET, resets fans or releases a lock it did not take. |
@@ -259,7 +259,7 @@ CPU/GPU, no server), `live:<profile>` (attaches to a shared boot), `own <pack> Ã
 | `tests/qwen4/test_bf16_streaming.sh` | own qwen4-bf16 Ã—1 | BF16 source streamed from SSD: KLD vs teacher, repeatable greedy, 4k prompt. |
 | `tests/qwen4/test_qwen_preprocessing_parity.sh` | pack | CPU image preprocessing parity with the pinned mlx-vlm processor. |
 | `tests/qwen4/test_qwen_vision_parity.sh` | pack | Qwen3-VL vision encoder parity with the mlx-vlm reference. |
-| `tests/dsv41/test_g13_rehearsal.sh` | pack | DeepSeek engine tests as an M1â€“M4 GPU runs them (`MLX_METAL_GPU_ARCH`). |
+| `tests/dsv41/test_g13_rehearsal.sh` | pack | DeepSeek engine tests as an M1â€“M4 GPU runs them (`SUSHI_METAL_GPU_ARCH`). |
 | `tests/dsv41/test_pair_major_refusal.py` | host | An older build refuses a pair-major pack by name. |
 | `tests/test_step5_pack_recipe.sh` | pack | Step-5-Preview STQ pack recipe end to end on the tiny BF16 source (`STEP5_BF16_TINY_STQ`). |
 | `tests/test_mistral5_prompt_tokens.sh` | own mistral5 Ã—1 | `usage.prompt_tokens` over HTTP equals mistral_common's ids for the template cases (release pack or `MISTRAL5_TINY`). |
@@ -323,7 +323,7 @@ CPU/GPU, no server), `live:<profile>` (attaches to a shared boot), `own <pack> Ã
 | `tests/build_dsv41_stq_tiny.py`, `tests/build_dsv41_kld_prompts.py` | Tiny DeepSeek STQ pack (`DSV41_STQ_TINY`) / DeepSeek KLD prompt files. |
 | `tests/dump_step5_fixtures.py`, `tests/dump_step5_template.py` | Step-5-Preview model oracle / chat-template reference. |
 | `tests/dump_mistral5_tiny.py`, `tests/dump_mistral5_template.py` | Tiny Mistral 5 checkpoint (`MISTRAL5_TINY`) / mistral_common template reference. |
-| `tests/dump_pair1_fixtures.py`, `tests/dump_pair1_search_fixtures.py`, `tests/dump_encoder_pinpass_fixture.py`, `tests/check_pair1_window_air.py` | EXL3/PAIR1 tile and encoder search fixtures; PAIR1 window specialization check of emitted Metal. |
+| `tests/dump_pair1_fixtures.py`, `tests/dump_pair1_search_fixtures.py`, `tests/dump_encoder_pinpass_fixture.py`, `tests/check_pair1_window_air.py` | Trellis/PAIR1 tile and encoder search fixtures; PAIR1 window specialization check of emitted Metal. |
 
 ### Libraries (tier lib: sourced or imported)
 

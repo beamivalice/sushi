@@ -17,7 +17,7 @@ Formal Lean 4.37.0 verification of:
      (`project_rows_source.zig:31-41`, `kernels_source_f16.zig:1085-1093`, `kernels_source_i8.zig:1126-1133`,
      contiguous `4*l + q`, in-register `H4` + 5 shuffle stages) = exact `H128`.
    - Exact equivalence `exl3_h128 = exl3_finish4 = H128` (certifying strided → coalesced `float4` vectorization).
-3. Exact EXL3 bilinear reconstruction identity (`expert_exl3.zig:777-901`):
+3. Exact EXL3 bilinear reconstruction identity (`expert_trellis.zig:777-901`):
    `((x ⊙ suh) H128) W_inner H128 ⊙ svh = x · (diag(suh) H128 W_inner H128 diag(svh))`.
 4. Exact bijection / involution proofs for `LANE_ORDER_SLOT`, `tensorCorePerm`, and all 3 Metal
    threadgroup XOR bank-conflict swizzles (`kernels_source_f16.zig:21`, `kernels_source_i8.zig:1114,1125`,
@@ -71,7 +71,7 @@ def bitParity : Nat → Nat → Bool
   | 0, _ => false
   | k + 1, x => xor (bitParity k x) (x.testBit k)
 
-/-- Sylvester Hadamard matrix entry `H_{2^k}(r, c) = (-1)^(popcount_k(r & c))` (`expert_exl3.zig:694-698`). -/
+/-- Sylvester Hadamard matrix entry `H_{2^k}(r, c) = (-1)^(popcount_k(r & c))` (`expert_trellis.zig:694-698`). -/
 def hadEntry (k r c : Nat) : Int :=
   if bitParity k (r &&& c) then -1 else 1
 
@@ -870,7 +870,7 @@ theorem metal_h128_strided_eq_contiguous (x : Nat → Int) (i : Nat) (hi : i < 1
     metalExl3H128 x i = metalExl3Finish4 x i := by
   rw [metal_exl3_h128_eq_H128 x i hi, metal_exl3_finish4_eq_H128 x i hi]
 
-/-! ## 4. Exact EXL3 Hadamard Bilinear Reconstruction Identity (`expert_exl3.zig:777-901`) -/
+/-! ## 4. Exact EXL3 Hadamard Bilinear Reconstruction Identity (`expert_trellis.zig:777-901`) -/
 
 /-- Parametric bilinear identity connecting `project` (`((x ⊙ suh) H) W_inner H ⊙ svh`) and
     `reconstructPublic` (`W_pub = diag(suh) H W_inner H diag(svh)`) for any dimension `N` and
@@ -918,7 +918,7 @@ theorem exl3_project_eq_reconstructPublic_gen
     _ = x i * (suh i * sumInt N (fun m => H o m * sumInt N (fun k => H i k * W k m)) * svh o) := by
           ac_rfl
 
-/-- Instantiated to `N = 128`, `H = H128` (`expert_exl3.zig:777-901`). -/
+/-- Instantiated to `N = 128`, `H = H128` (`expert_trellis.zig:777-901`). -/
 theorem exl3_project_eq_reconstructPublic
     (x suh svh : Nat → Int) (W : Nat → Nat → Int) (o : Nat) :
     let prep := fun k => sumInt 128 (fun i => hadEntry 7 k i * (x i * suh i))
@@ -940,7 +940,7 @@ theorem laneOrderSlot_bijective (a b : BitVec 5) (h : laneOrderSlot a = laneOrde
   unfold laneOrderSlot at h
   bv_decide
 
-/-- `tensorCorePerm` (`expert_exl3.zig:673-692`) as an exact 8-bit bitvector permutation:
+/-- `tensorCorePerm` (`expert_trellis.zig:673-692`) as an exact 8-bit bitvector permutation:
     injective on `BitVec 8` (hence an exact bijection from `0..255` onto `0..255`). -/
 def tensorCorePermBV (idx : BitVec 8) : BitVec 8 :=
   let thread := idx >>> 3

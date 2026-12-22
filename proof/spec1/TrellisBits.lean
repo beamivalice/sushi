@@ -10,11 +10,11 @@ encoder `packStates` inverse, GPU `exl3_pair_window` / `exl3_lane` / `nax_wfrag_
 W15-specific optimization certificates.
 
 Source files modeled (read-only from `origin/main` `c64dbc6b7b`):
-- `src/exl3/expert_exl3.zig` (`Rate`, `unpackTile`, `decodeTile`)
+- `src/trellis/expert_trellis.zig` (`Rate`, `unpackTile`, `decodeTile`)
 - `src/encoder/encode.zig` (`Encoder.packStates`)
-- `src/exl3/kernel_source.zig` (`exl3_end`, `exl3_lane_sh`, `exl3_window`, `exl3_lane`, `exl3_pair_window`)
-- `src/exl3/kernels_source_f16.zig` (`smat_split`, `smat_group`, `nax_end`, `nax_sh`, `nax_wfrag`, `nax_k5_frag`, `nax_wfrag_k`)
-- `src/exl3/layout.zig` (`tileMajor`, `tileMajorInverse`, `tileDims`)
+- `src/trellis/kernel_source.zig` (`exl3_end`, `exl3_lane_sh`, `exl3_window`, `exl3_lane`, `exl3_pair_window`)
+- `src/trellis/kernels_source_f16.zig` (`smat_split`, `smat_group`, `nax_end`, `nax_sh`, `nax_wfrag`, `nax_k5_frag`, `nax_wfrag_k`)
+- `src/trellis/layout.zig` (`tileMajor`, `tileMajorInverse`, `tileDims`)
 -/
 
 namespace Sushi.Spec1.TrellisBits
@@ -43,23 +43,23 @@ theorem bvOfBits_getLsbD (w : Nat) (f : Nat → Bool) (i : Nat) :
       · have hnot : ¬ (i < w' + 1) := by omega
         simp [hlt, hnot]
 
-/-! ## 1. Rate Geometry (`expert_exl3.zig:253-318`) -/
+/-! ## 1. Rate Geometry (`expert_trellis.zig:253-318`) -/
 
 /-- Valid EXL3 / SPEC1 packed halfword count: even `n` in `[16, 128]` (`K = n / 16 ∈ [1, 8]`). -/
 def ValidRate (n : Nat) : Prop :=
   n % 2 = 0 ∧ 16 ≤ n ∧ n ≤ 128
 
-/-- `Rate.bitEnd(t)` (`expert_exl3.zig:273`): `floor((t + 1) * n / 16)`. -/
+/-- `Rate.bitEnd(t)` (`expert_trellis.zig:273`): `floor((t + 1) * n / 16)`. -/
 def bitEnd (n t : Nat) : Nat := ((t + 1) * n) / 16
 
-/-- `Rate.freshBits(t)` (`expert_exl3.zig:277`). -/
+/-- `Rate.freshBits(t)` (`expert_trellis.zig:277`). -/
 def freshBits (n t : Nat) : Nat :=
   if t = 0 then bitEnd n 0 else bitEnd n t - bitEnd n (t - 1)
 
-/-- `Rate.words()` (`expert_exl3.zig:264`): 32-bit word count `W = n / 2`. -/
+/-- `Rate.words()` (`expert_trellis.zig:264`): 32-bit word count `W = n / 2`. -/
 def wordsOf (n : Nat) : Nat := n / 2
 
-/-- `Rate.totalBits()` (`expert_exl3.zig:268`): `16 * n = 32 * W`. -/
+/-- `Rate.totalBits()` (`expert_trellis.zig:268`): `16 * n = 32 * W`. -/
 def totalBits (n : Nat) : Nat := 16 * n
 
 theorem totalBits_eq_32_words (n : Nat) (hn : ValidRate n) :
@@ -137,9 +137,9 @@ theorem bitEnd_add_8 (n t : Nat) (heven : n % 2 = 0) :
   rw [this]
   omega
 
-/-! ## 2. Exact Bit-Packing (`encode.zig:394-406`) vs Bit-Unpacking (`expert_exl3.zig:388-407`) -/
+/-! ## 2. Exact Bit-Packing (`encode.zig:394-406`) vs Bit-Unpacking (`expert_trellis.zig:388-407`) -/
 
-/-- Little-endian u32 word assembled from two u16 halfwords (`expert_exl3.zig:384-386`). -/
+/-- Little-endian u32 word assembled from two u16 halfwords (`expert_trellis.zig:384-386`). -/
 def wordU32 (lo hi : BitVec 16) : BitVec 32 :=
   lo.zeroExtend 32 ||| (hi.zeroExtend 32 <<< 16)
 
@@ -212,7 +212,7 @@ theorem funnel32_getLsbD (lo hi : BitVec 32) (s : Nat) (hs : s < 32) (d : Nat) (
     have h4 : s + d - 32 < 64 := by omega
     simp [h64, h1, h2, h3, h4, Nat.add_comm]
 
-/-- `unpackTile` (`expert_exl3.zig:388-407`) & `exl3_pair_window` (`kernel_source.zig:241-254`)
+/-- `unpackTile` (`expert_trellis.zig:388-407`) & `exl3_pair_window` (`kernel_source.zig:241-254`)
     parameter computation for pair `(2*thread, 2*thread + 1)`. -/
 structure PairWin where
   i0 : Nat

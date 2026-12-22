@@ -8,7 +8,7 @@ Index: [AGENTS.md](../AGENTS.md#docs-index). Related: [qwen4-arch](qwen4-arch.md
 
 | File | Role |
 |---|---|
-| `src/spec/types.zig` | Rank-0 MLX-free canonical spec types (`SpecParadigm`, `Kind`, `SpecDisableReason`, `SpecRoundOpts`, `ResumeOutcome`, `MtpEvCosts`, `MtpCostSurface`, `MtpRoundPlan`, depth bounds, `headPositionDrift`) |
+| `src/spec/types.zig` | Rank-0 host-tier canonical spec types (`SpecParadigm`, `Kind`, `SpecDisableReason`, `SpecRoundOpts`, `ResumeOutcome`, `MtpEvCosts`, `MtpCostSurface`, `MtpRoundPlan`, depth bounds, `headPositionDrift`) |
 | `src/spec/cost_model.zig` | Rank-0 unified cost models & gates (`CostPriors`, `SoloCostPriors`, `SoloCost`, `GroupCost`, `CostLadder`, `Profitability`, `EpisodeGate`, `StickyWarmupGate`, `BucketConfirmGate`, `PriceWindow`, `dualPriceVote`) |
 | `src/spec/planner.zig` | Rank-0 verify-width pickers (`chooseRows`, `chooseTreeRows`), 12-bin online confidence `Calibration`, `SoloPolicy`, grouped `GroupSchedState` & width allocator |
 | `src/spec/commit.zig`, `src/spec/decode_state.zig`, `src/spec/logprobs.zig` | Shared commit/stop-prefix/pad-cut/acceptance helpers, unified `SpecState` decode telemetry, exact f64 logprobs |
@@ -24,9 +24,9 @@ Index: [AGENTS.md](../AGENTS.md#docs-index). Related: [qwen4-arch](qwen4-arch.md
 
 | Arch | Drafter (`Kind`) | Runner | Max verify rows | Default / streamed MTP |
 |---|---|---|---|---|
-| `qwen4` | In-checkpoint QSA+MoE MTP (`.mtp`) | `mtp_round` / `mtp_tick` | `MAX_DEPTH + 1` (9; 8 on non-NAX STQ) | On; streamed resident on `.exl3_k4` |
-| `dsv41` | DSpark block drafter (`.dspark`) | `drafter_round.Rounds` + `group_sched.Runtime` | `dsv41_config.ring_slack` | On; streamed resident on `.exl3_k4`, `.mxfp4_w123`; supports grammar |
-| `step5` | Native MTP-3 (`.mtp`, `uses_drafter_rounds`) | `drafter_round.Rounds` + `group_sched.Runtime` | 4 (up to 3 drafts) | On; streamed resident on `.exl3_k4`, `.bf16_split` |
+| `qwen4` | In-checkpoint QSA+MoE MTP (`.mtp`) | `mtp_round` / `mtp_tick` | `MAX_DEPTH + 1` (9; 8 on non-NAX STQ) | On; streamed resident on `.trellis_k4` |
+| `dsv41` | DSpark block drafter (`.dspark`) | `drafter_round.Rounds` + `group_sched.Runtime` | `dsv41_config.ring_slack` | On; streamed resident on `.trellis_k4`, `.mxfp4_w123`; supports grammar |
+| `step5` | Native MTP-3 (`.mtp`, `uses_drafter_rounds`) | `drafter_round.Rounds` + `group_sched.Runtime` | 4 (up to 3 drafts) | On; streamed resident on `.trellis_k4`, `.bf16_split` |
 | `mistral5` | Native 1-MoE MTP (`.mtp`, `uses_drafter_rounds`) | `drafter_round.Rounds` + `group_sched.Runtime` | 8 (`exactVerifyRows`: 4 Flash PAIR1 G17; G17 ragged/hybrid capped by `exactLosslessRowsG17(naxMinRows(), top_k)`; 8 Nano/raw/SIMD; `checkpoint_depth = 3`, `depth = 7`; early-stop `cum_p < 0.20` / `step_p < 0.28` NAX, `0.30` / `0.38` off-NAX) | On; streamed resident on `.mxfp4_w12`, `.mxfp4_w12_ragged`, `.pair1_w12` |
 
 <a id="the-drafter-seam"></a>
@@ -45,8 +45,7 @@ Index: [AGENTS.md](../AGENTS.md#docs-index). Related: [qwen4-arch](qwen4-arch.md
 - **Pre-commit guards**: block decoders check the entry token via `generate.tokenStops` before drafting; `roundRows` caps to remaining `max_tokens`, stops at EOS, and cuts before a 3rd consecutive pad token `0` (`stopPrefixWithPad`). Every committed argmax passes through `verifyArgmax` (`CommittedArgmax`, masking reserved ids).
 - **One exact acceptance rule**:
   - Greedy (`temperature < 0.01`, `sampler.isGreedyTemperature`): exact argmax match (`mtpAcceptRowGreedy`).
-  - Sampled on Cooler: position-keyed draws (`mtpDrawsAtPositions`, `sampler.shortlistDraw` / `sampler.verifyDraws` — also used for unseeded sampled Mistral 5 shortlist drafts because `mistral5_mtp.stochasticDraftEnabled = false`) — a draft stands iff it equals the target's draw at that position (reproducing seeded serial text on row-exact layouts without host PRNG/residual). For GPU Leviathan rejection sampling (e.g. DSpark), `sampler_draw.rejectionVerdict` dispatches the 5-kernel parallel `REJ_P1..P5` pipeline (`G = 16` TGs, `4096 <= vocab <= 2_097_152`, deferred fallback to `sushi_sampler_reject`).
-  - Sampled on MLX: exact `p/q` acceptance with residual correction (`mtp_acceptance.exactPrefix`).
+  - Sampled: position-keyed draws (`mtpDrawsAtPositions`, `sampler.shortlistDraw` / `sampler.verifyDraws` — also used for unseeded sampled Mistral 5 shortlist drafts because `mistral5_mtp.stochasticDraftEnabled = false`) — a draft stands iff it equals the target's draw at that position (reproducing seeded serial text on row-exact layouts without host PRNG/residual). For GPU Leviathan rejection sampling (e.g. DSpark), `sampler_draw.rejectionVerdict` dispatches the 5-kernel parallel `REJ_P1..P5` pipeline (`G = 16` TGs, `4096 <= vocab <= 2_097_152`, deferred fallback to `sushi_sampler_reject`). Exact `p/q` acceptance with residual correction lives in `mtp_acceptance.exactPrefix`.
   - Lossy rules (`--mtp-typical`, `--mtp-tokenv3`, `--mtp-greedy-tail`) are removed.
 - **Penalties, grammars, forced calls**: repeat/presence/frequency penalties shift verify rows immediately after forward (`penaltyShiftRows` using `seen_penalty.apply`, matching serial; drafts stay raw). Grammars and forced tool calls disable spec (except DeepSeek DSpark, which drafts under grammar); DFlash2 refuses penalties. Disabled requests log `mtp=disabled (<reason>)`.
 - **Think-bound & forced closers**: `[think-bound]` logs generated tokens excluding forced closer tokens (completion total includes them). Rounds approaching the bound cap drafts to `ThinkBound.room` (`capMtpRoundToThinkBound`, `drafterRowsForRoom`; room 1 runs plain). After `commitForcedTokens` (which flushes pending `t1` alone so width never varies), MTP/block drafters resume (`mtpResumeAfterForced` / `drafterResumeAfterForced`); DFlash2 decodes the answer plain.

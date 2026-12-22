@@ -14,7 +14,7 @@ Sushi supports **Cooler-native looped reasoning** (experimental) and **LoopCD-Hi
 
 > **DeepSeek-V4.1 `1214` vs `1017`:** The current `sushi pull deepseek-v4.1-flash` (`1.75bpw` / `2.7bpw`) aliases download the newer **`1214`** packs (`beamster/DeepSeek-V4.1-Flash-1214-Sushi-STQ-*`), which do **not** ship a baked `loop/` adapter. Sushi fingerprints `layers.0.hc_attn_fn` and refuses the official `1017` adapter on `1214` checkpoints (`LoopCheckpointMismatch`). To run the official DeepSeek-V4.1 loop adapter, pull a `1017` pack by full repo ID (below); on `1214` packs, only a checkpoint-matched custom adapter (`--loop <dir>`) is accepted.
 
-> **Cooler-only:** Looped reasoning runs on **Sushi Cooler** only — Qwen4/Qwen3.8 STQ/EXL3 trellis packs and BF16 checkpoints, plus DeepSeek-V4.1 STQ packs and FP8+MXFP4 checkpoints. Pure affine and MXFP4 Qwen4 packs stay on legacy MLX and refuse `--loop`.
+> **Cooler-only:** Looped reasoning runs on **Sushi Cooler** for Qwen4/Qwen3.8 STQ/EXL3 trellis packs and BF16 checkpoints, plus DeepSeek-V4.1 STQ packs and FP8+MXFP4 checkpoints.
 
 Re-running `sushi pull` on an existing pack fetches only new or changed `loop/` files (existing weight shards match by SHA-256 and are skipped):
 
@@ -141,7 +141,7 @@ Input tokens
 - **Per-pass state, billing & rollback:** Extra passes (`1..T-1`) allocate separate core window KV rings (DeepSeek-V4.1) or GDN recurrent + QSA KV/history states (Qwen4 / Qwen3.8). All extra state is priced by `sushi memory-bill` and rolled back on partial DSpark/MTP speculative acceptance.
 - **Prefix-cache isolation:** SSD and RAM prompt caches salt their namespace keys with the adapter content digest, pass depth `T`, and LoopCD parameters (plus early-exit threshold and optional `SUSHI_LOOP_RING_WINDOW` on DeepSeek-V4.1), preventing collisions across stock, depths, and adapters.
 - **Thinking-aware `LoopCD-Hidden`:** Armed per request via `enable_thinking` (not `<think>` token spans), using a per-row `thinking_mask` in joined decode and short-circuiting with 0 dispatches when `ω == 0` or no row has thinking enabled.
-- **Explicit refusals:** Fails loudly at load when combined with legacy MLX (`--ds41-mlx-engine`, `--qwen-mlx-engine`, `ds41_cooler: false`, `qwen_cooler: false`, or non-Cooler affine/MXFP4 Qwen4 packs), tensor parallelism (`--tp`), an external `--drafter` (DFlash2), an unsupported architecture, `--loop-exit-cos` outside DeepSeek-V4.1 or with explicit `--loop-depth < 3`, contradictory flag combinations (`--no-loop` with `--loop-depth >= 2` or `--loopcd-*`), or an incompatible DeepSeek checkpoint (`LoopCheckpointMismatch`).
+- **Explicit refusals:** Fails loudly at load when combined with unsupported pack formats, tensor parallelism (`--tp`), an unsupported architecture, `--loop-exit-cos` outside DeepSeek-V4.1 or with explicit `--loop-depth < 3`, contradictory flag combinations (`--no-loop` with `--loop-depth >= 2` or `--loopcd-*`), or an incompatible DeepSeek checkpoint (`LoopCheckpointMismatch`).
 
 ### Further reading
 

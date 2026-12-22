@@ -1,16 +1,16 @@
-# EXL3 / STQ encoder core
+# Trellis / STQ encoder core
 
 The numerical core, Metal search kernels, and shard writers in `src/bento/` powering the standalone zero-MLX `bento`
 binary. CLI commands, calibration, tuning, and resume are in [encoder](encoder.md); the on-disk contract is
 [pack-format](pack-format.md).
 
-`sushi_encoder` (`src/bento/root.zig`) imports `sushi_exl3` for codebooks and decoders, leaf `sushi_mxfp8`
+`sushi_encoder` (`src/bento/root.zig`) imports `sushi_trellis` for codebooks and decoders, leaf `sushi_mxfp8`
 (`src/bento/codecs/mxfp8.zig`, tested by `test-host-mxfp8`), `sushi_device`, and the zero-MLX host root
 (`src/bento_host.zig` / `src/tests_encoder_host.zig`) for direct Metal (`src/bento/core/metal_ctx.zig` over
 `src/metal.zig`), pure-Zig SIMD affine quantization (`src/bento/codecs/affine.zig`), Cooler Metal ops, tokenizer, KLD
 loader, and MoE tap — linking zero `libmlxc`, zero `libmlx`, and zero `libc++`.
 
-Index: [AGENTS.md](../AGENTS.md#docs-index). Related: [engine-exl3-experts](engine-exl3-experts.md),
+Index: [AGENTS.md](../AGENTS.md#docs-index). Related: [engine-trellis-experts](engine-trellis-experts.md),
 [encoder](encoder.md), [pack-format](pack-format.md).
 
 ## 5-layer DAG (`scripts/bento_dag.py --bento-dag`)
@@ -120,9 +120,9 @@ device memory (`pair_kernel.planFor`, verified by `isValidPlan`, timed/overridde
 ## Fixtures (`src/bento/fixtures/`)
 
 Seven committed fixtures pin the encoder core:
-- `exl3_encode_pinpass.safetensors`: 12 tiles and SPEC1 shortened pin-pass codes (`tests/dump_encoder_pinpass_fixture.py`).
-- `exl3_encode_tensor.safetensors`: 256×128 weight, SPD Hessian, regularized scales, global scale, and packed codes.
-- `exl3_encode_sources.safetensors`: BF16, FP8-block, and MXFP4 tensors with reference dequants.
+- `trellis_encode_pinpass.safetensors`: 12 tiles and SPEC1 shortened pin-pass codes (`tests/dump_encoder_pinpass_fixture.py`).
+- `trellis_encode_tensor.safetensors`: 256×128 weight, SPD Hessian, regularized scales, global scale, and packed codes.
+- `trellis_encode_sources.safetensors`: BF16, FP8-block, and MXFP4 tensors with reference dequants.
 - `gptq_affine8.safetensors`: reference affine-8 GPTQ rounding fixture (`gptq.zig`).
 - `dsv41_expert.safetensors`: one DeepSeek-V4.1 expert with numpy dequant (`tests/dump_dsv41_expert_fixture.py`).
 - `pair1_search_pin32.bin`, `pair1_search_pin64.bin`: PAIR1 pair codewords and decoded weights across all 21 rates at

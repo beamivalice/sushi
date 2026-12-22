@@ -1,5 +1,5 @@
 /-
-  Sushi 59d2d65db, src/exl3/kernels_source_i8.zig:1031-1068 and
+  Sushi 59d2d65db, src/trellis/kernels_source_i8.zig:1031-1068 and
   moe_i8_bn64.zig:81-145. The four 32-wide slices start with multiply,
   then accumulate three times. Full-row accumulation is a design alternative.
 -/
@@ -128,7 +128,7 @@ theorem affine_gs128 {x w : Nat → Int} (hx : bounded 127 x) (hw : bounded 128 
   unfold fits
   omega
 
--- src/exl3/kernels_source_i8.zig:303-317,382-394. m counts 2^-149 units,
+-- src/trellis/kernels_source_i8.zig:303-317,382-394. m counts 2^-149 units,
 -- so 2^-110 is 2^39 units. This branch models finite maxima before pre-scaling.
 def boost (m : Int) := if 0 < m ∧ m < 549755813888 then m * 18446744073709551616 else m
 

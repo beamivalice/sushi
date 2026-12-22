@@ -5,10 +5,10 @@
   zero-overflow / zero-wraparound bounds across ALL 2^16 (W16), 2^18 (W18), and 2^32 states.
 
   Verified against origin/main (commit 0ad4d62e0, including #1084 PAIR1-W18):
-    - src/exl3/expert_exl3.zig          (`PAIR1_ROWS`, `decodePair`, `decodeMul1`, `int8WeightScale`)
-    - src/exl3/kernel_source.zig        (`decodePrefix` MUL1 0x6400 SWAR, `pair1Helpers`)
-    - src/exl3/kernels_source_f16.zig   (`nax_pack_i8_4`, `nax_wfrag_i8_k` 0.375h / 1536.0h)
-    - src/exl3/kernels_source_i8.zig    (`i8Load4Block`, `TOKEN_PAIR_PREPARE_MULTI_I8_SOURCE` BF16 SWAR)
+    - src/trellis/expert_trellis.zig    (`PAIR1_ROWS`, `decodePair`, `decodeMul1`, `int8WeightScale`)
+    - src/trellis/kernel_source.zig     (`decodePrefix` MUL1 0x6400 SWAR, `pair1Helpers`)
+    - src/trellis/kernels_source_f16.zig (`nax_pack_i8_4`, `nax_wfrag_i8_k` 0.375h / 1536.0h)
+    - src/trellis/kernels_source_i8.zig (`i8Load4Block`, `TOKEN_PAIR_PREPARE_MULTI_I8_SOURCE` BF16 SWAR)
     - src/encoder/pack.zig              (`bf16FromF32`, `bf16FromF32Slice`)
 
   Zero `sorry`, zero custom axioms, zero `native_decide` (all bitvector proofs via native `bv_decide`!).
@@ -21,7 +21,7 @@ namespace Pair1SWAR
 -- Section 1: MUL1 `0x6400` SWAR Byte-Sum Invariants (`kernel_source.zig:269-272`)
 -- ============================================================================
 
-/-- Reference byte sum of a 32-bit word (`expert_exl3.zig:345-353`). -/
+/-- Reference byte sum of a 32-bit word (`expert_trellis.zig:345-353`). -/
 @[inline] abbrev refByteSum (mixed : BitVec 32) : BitVec 32 :=
   (mixed &&& 0xFF#32) +
   ((mixed >>> 8) &&& 0xFF#32) +
@@ -437,7 +437,7 @@ theorem nax_pack_i8_4_exact (a0 a1 b0 b1 : BitVec 16) :
        - `n = 58`:     `0x438D` (`3.775390625`), witness `cw = 0x0073B`
        - `n = 60..64`: `0x4370` (`3.71875`),    witness `cw = 0x00CE6`
     2. `n = 24..32` also attain their exact bitmask ceilings (`0x4178` = `2.734375`, `0x4175` = `2.728515625`).
-    3. Therefore the 262,144-iteration runtime `maxAbsWeight` scan in `expert_exl3.zig:592-637`
+    3. Therefore the 262,144-iteration runtime `maxAbsWeight` scan in `expert_trellis.zig:592-637`
        is provably replaceable by an O(1) lookup for PAIR1-W16/W18 (`inv_sw_h` is 100% identical)! -/
 theorem pair1_ceiling_tightness_witnesses :
     -- n = 24, 26: 0x4178 = 2.734375

@@ -4,7 +4,7 @@ How the engine serves Qwen3.8-Flash-Next (`qwen4_exp`) and Qwen4-35B-A3B (`qwen4
 trunk, shared module state, Sushi Cooler execution, looped reasoning, vision, PLE, and the oracle contract. Read this
 before touching `forwardQwen4With`, `src/qwen4/qwen4_exp.zig`, or `src/hc_prefill.zig`.
 
-Index: [AGENTS.md](../AGENTS.md#docs-index). Related: [engine-exl3-experts](engine-exl3-experts.md),
+Index: [AGENTS.md](../AGENTS.md#docs-index). Related: [engine-trellis-experts](engine-trellis-experts.md),
 [engine-expert-streaming](engine-expert-streaming.md), [engine-mtp](engine-mtp.md),
 [qwen4-qsa-long-context](qwen4-qsa-long-context.md), [qwen4-perf](qwen4-perf.md),
 [qwen4-kld](qwen4-kld.md), [perf-baselines](perf-baselines.md), [quality-kld](quality-kld.md).
@@ -16,24 +16,23 @@ Index: [AGENTS.md](../AGENTS.md#docs-index). Related: [engine-exl3-experts](engi
 hidden 2048, GQA 8). Dispatch is on `config.json` `model_type`. Around the GDN+MoE trunk sit three additions:
 4-stream hyper-connections, layer-1 n-gram PLE, and QSA sparse attention past 2048 tokens.
 
-Served STQ/EXL3 packs and the BF16 checkpoint default to **Sushi Cooler** (`static_bill` + `bills.ledgerArch`,
-[On Sushi Cooler](#on-sushi-cooler)). Legacy `--qwen-mlx-engine` / `qwen_cooler: false` (removed in Sushi 2.0), pure
-affine/MXFP4 packs, and `--drafter` DFlash2 loads fall back to MLX via `qwen4_cooler.coolerGap`.
+Served STQ/EXL3 packs and the BF16 checkpoint run exclusively on **Sushi Cooler** (`static_bill` + `bills.ledgerArch`,
+[On Sushi Cooler](#on-sushi-cooler)). Unsupported pack formats are refused at load via `qwen4_cooler.coolerGap`.
 
 ## Code map
 
 | File | Role |
 |---|---|
 | `src/qwen4/qwen4_forward.zig` / `qwen4_common.zig` / `qwen4_attn_kernels.zig` / `qwen4_attn.zig` / `qwen4_moe.zig` / `qwen4_mtp.zig` / `qwen4_plan_exec.zig` / `qwen4_plan.zig` / `qwen4_hc.zig` / `qwen4_qsa*.zig` | Trunk coordinator (`forwardQwen4With`, decode/verify/batched rows, packed multi-prompt prefill `forwardQwen4PrefillRows`) over strict acyclic leaves (enforced by `qwen4-forward-leaf-import` lint): diagnostics/stand-ins/trace/closures/YaRN (`qwen4_common.zig`), QK-norm+RoPE Metal kernels & SDPA splits (`qwen4_attn_kernels.zig`), gated full attention & joined projections (`qwen4_attn.zig`), MTP/dense MoE & deferred streamed rollback (`qwen4_moe.zig`), plan execution handle (`qwen4_plan_exec.zig`), native MTP head & draft rerank (`qwen4_mtp.zig`), hyper-connections + PLE (`qwen4_hc.zig`), and the 4-tier acyclic QSA DAG (`qwen4_qsa_state` → `qwen4_qsa_select` / `qwen4_qsa_gather` → `qwen4_qsa_attn` → `qwen4_qsa`, cross-tier tests in `qwen4_qsa_test.zig`) |
-| `src/trunk.zig` / `src/trunk_ops.zig` / `src/trunk_moe.zig` / `src/trunk_kernels.zig` / `src/model_handle.zig` | Shared `Trunk`, `ForwardCtx`, arch dispatch; EXL3 MoE = `moeExl3`; `KVCache` (`src/kv_cache.zig`), `SSMCache` (`src/ssm_cache.zig`) |
+| `src/trunk.zig` / `src/trunk_ops.zig` / `src/trunk_moe.zig` / `src/trunk_kernels.zig` / `src/model_handle.zig` | Shared `Trunk`, `ForwardCtx`, arch dispatch; Trellis MoE = `moeTrellis`; `KVCache` (`src/kv_cache.zig`), `SSMCache` (`src/ssm_cache.zig`) |
 | `src/qwen4/qwen4_state.zig` | `State` in `Trunk.arch_state.qwen4` (n-gram model, mixer, MTP head, QSA consts/pooled rope, GDN constants, compiled closures, persistent SSM group; `State.init`) and `Ctx` in `ForwardCtx.arch_ctx.qwen4` (M-RoPE table, QSA mask/blocks/arms, head entry, pending PLE rows, stream capture) |
 | `src/qwen4/qwen4_exp.zig` | Host PLE: n-gram hash (splitmix multipliers, per-head primes, EOS-segment shifts) + direct `F_NOCACHE=1` `ngram_table.bin` / sharded BF16 row gather (2/3/4/5/6/8-bit or raw BF16) over shared `engram_store.BatchPool` and `RowCache` |
 | `src/hc_prefill.zig` | Fused hyper-connection norm/mix prefill kernels (chunk width as a scalar input, never a template; also serves `B=17..64, S=1` batched decode on NAX) |
 | `src/qwen4/qwen4_offload.zig` / `qwen4_slab_layout.zig` | Cooler SSD KV-offload runtime bridging `MTLSharedEvent` sync (`src/tensor/api.zig`) with `kv_offload.Manager`: one contiguous 16 KiB-paged `MTLStorageModeShared` slab pool shared across trunk QSA, MTP head, and Looped extra-pass QSA layers with a `W_INFLIGHT = 32` remapped-block indirection ring (`endRequest` always closes the offload session and clears slot/MTP state even on commit error; `qwen4_plan.envelopeKeyForOffload` keys on `lookahead_k`, `lookahead_rows`, and `mtp_layer_ord != null`) |
-| `src/trunk_stq.zig`, `src/exl3/trunk.zig` | Trellis trunk banks: loader (`load`), one-launch stacking (`fuse`, `sharedProject`), and matmul (`exl3/trunk.zig`, re-exported by `trunk_stq`) |
+| `src/trunk_stq.zig`, `src/trellis/trunk.zig` | Trellis trunk banks: loader (`load`), one-launch stacking (`fuse`, `sharedProject`), and matmul (`trellis/trunk.zig`, re-exported by `trunk_stq`) |
 | `src/mtp.zig`, `src/qwen4/qwen4_cost_profile.zig` | Shared MTP machinery (depth caps, coarse draft rerank, cost profiles); head in `qwen4_mtp.zig`, STQ/G17 cost surfaces and pack fingerprint in `qwen4_cost_profile.zig` ([engine-mtp](engine-mtp.md)) |
 | `src/qwen4/qwen4_load.zig`, `src/qwen4/qwen4_sched.zig`, `src/qwen4/arch.zig` | Load hooks (PLE-excluded resident BF16 billing, PLE placement, verify warm-up, fused BF16 key map/delta norms), scheduler hooks (joined row caps, packed prefill, prefix flush), and kernel arms (`kernels`) |
-| `src/qwen4/qwen4_loop.zig` / `qwen4_loop_rt.zig` / `qwen4_loop_test.zig` | Cooler-native looped reasoning: MLX-free `mlx_serve_looped_qwen4_exp_v1` loader & SHA-256 validator (plus optional `folded_trunk.safetensors`), fused GPU runtime (`+0 B` metallib over `src/tensor/loop_ops.zig`), and GPU parity tests |
+| `src/qwen4/qwen4_loop.zig` / `qwen4_loop_rt.zig` / `qwen4_loop_test.zig` | Cooler-native looped reasoning: host-tier `mlx_serve_looped_qwen4_exp_v1` loader & SHA-256 validator (plus optional `folded_trunk.safetensors`), fused GPU runtime (`+0 B` metallib over `src/tensor/loop_ops.zig`), and GPU parity tests |
 | `src/qwen4/qwen4_bill.zig` / `qwen4_bill_test.zig` / `qwen4_bill_live_test.zig` | Static-ledger terms, host-tier bill tests (QSA mask/sheet/history, MTP head, long-context admission), and live-memory checks |
 
 <a id="trunk-rules"></a>
@@ -70,17 +69,17 @@ affine/MXFP4 packs, and `--drafter` DFlash2 loads fall back to MLX via `qwen4_co
   by `w`'s dtype so mixed packs serve seamlessly. Narrow tensors (GDN `a`/`b`, router, HC mixes) and the embedding
   stay affine.
   - **Exact multi-row rounding**: trellis projections pass `project_rows.Mode.exact` (one arm per machine up to 8 rows:
-    NAX or SIMD, [engine-exl3-experts](engine-exl3-experts.md#dense-linears)) so batched ticks, MTP verify blocks, and
+    NAX or SIMD, [engine-trellis-experts](engine-trellis-experts.md#dense-linears)) so batched ticks, MTP verify blocks, and
     serial ticks agree bit-for-bit on that arm. Chunks past 8 rows take the sorted GEMM.
   - **Stacked launches**: `q/k/v`, GDN `qkv/z`, shared-expert `gate/up`, and dense `gate/up` load as one bank each
     (`stackProjs`). `Trunk.initTrunk` consumes stored banks from the weight map (held once), so a second `initTrunk`
     needs a fresh map.
   - **Joined rows (up to 64 on NAX Cooler)**: `qwen4_sched.coolerRows` / `rowCap` scale with `hwJoinedRowsMax()`
-    (**64** on M5 NAX, **16** on SIMD; legacy MLX stays capped at `MLX_JOINED_MAX_ROWS = 16`, while
-    `qwen4_common.joinedMaxRows` allows 64 on NAX Cooler / 32 on SIMD Cooler / 16 on legacy MLX; `HC_FUSED_MAX_ROWS = 64`
-    on NAX, `HC_FUSED_SIMD_MAX_ROWS = 32` on SIMD, and EXL3 trellis joined rows on SIMD cap at `ROWS_SMAT_MAX = 16`).
+    (**64** on M5 NAX, **16** on SIMD; `qwen4_common.joinedMaxRows` allows 64 on NAX / 32 on SIMD;
+    `HC_FUSED_MAX_ROWS = 64` on NAX, `HC_FUSED_SIMD_MAX_ROWS = 32` on SIMD, and Trellis joined rows on SIMD cap at
+    `ROWS_SMAT_MAX = 16`).
     Contiguous unstacked `.trellis` linears (`fa.o`, `la.out`, `la.ab`, `mw.shared_down`, `head.linear`) route
-    `17..32` rows through precompiled `projectRowsI8` (`sushi_exl3_dense_row32_i8` inside `GemmScope`) and chunk
+    `17..32` rows through precompiled `projectRowsI8` (`sushi_trellis_dense_row32_i8` inside `GemmScope`) and chunk
     `33..64` rows via BF16 NAX (`projectRowsChunked`); stacked banks chunk via `projectRowsSegmented`; affine packs use
     Cooler `mtp_qmv.matmul` (`2..64` rows). MTP-only fixed rings in `qwen4_plan_exec.zig` stay decoupled at
     `max_mtp_joined_slots = 16` unless `max_concurrent > 16`.
@@ -96,7 +95,7 @@ affine/MXFP4 packs, and `--drafter` DFlash2 loads fall back to MLX via `qwen4_co
 
 - **Requantized at load** (`QwenVision.init`, `quantGroupAtLoad` in `src/qwen4/qwen_vision.zig`): packs ship the
   Qwen3-VL tower in BF16 (333 tensors, 897,862,112 B). At load, the 81 block matrices (`attn.qkv`, `attn.proj`,
-  `mlp.linear_fc1`) and both merger matrices convert to MLX affine 8-bit (group 128 for widths 1152/4608, else 64) and
+  `mlp.linear_fc1`) and both merger matrices convert to affine 8-bit (group 128 for widths 1152/4608, else 64) and
   the BF16 copies are freed; 4304-wide `mlp.linear_fc2` (27 matrices, 268 MB), patch Conv3d, position table, norms, and
   biases stay BF16. Held weight total drops to **597,327,776 B** (billed by `indexedResidentSplit`). `--vision-bf16`
   keeps the tower BF16 as stored. Against BF16 on a 40×64 grid (640 tokens): merger cosine 0.99950, encode time tied
@@ -109,11 +108,9 @@ affine/MXFP4 packs, and `--drafter` DFlash2 loads fall back to MLX via `qwen4_co
   - On Sushi Cooler (`EngineHeld`), buffers are billed per pool size class (attention step + MLP buffers +
     `BILL_MARGIN_BYTES`), dropping a 1536² image (9,216 patches) from 22.8 GB billed / 11.6 GB held to **1.90 GB billed
     / 0.91 GB held** (and faster: 2,280 ms vs 2,498 ms). Static-bill loads run vision encodes in the pre-sized static
-    arena (`qwen4_encode_plan`); unplanned Cooler encodes install `mlx.engine.budget(scratchOf(...))` inside
-    `QwenVision.forward` (`qwen4_flags.serve` defines no `enterVision` hook).
-  - On legacy MLX, `QwenVision.eval_per_block = true` evaluates after every block so `encodeScratchBytes` (32 MB +
-    1.3× one f32 score sheet + 107 KB/patch) bounds the peak by ≥1.26× (1.62 GB at 1080p 1 Mpx / 46×82 patches; 8.09 GB
-    at 1536² / 96×96 patches). Served packs ship no processor config and default to the 1,003,520-pixel bound.
+    arena (`qwen4_encode_plan`); unplanned Cooler encodes install `engine.budget(scratchOf(...))` inside
+    `QwenVision.forward` (`qwen4_flags.serve` defines no `enterVision` hook). Served packs ship no processor config and
+    default to the 1,003,520-pixel bound.
   - Resident Cooler weights bill requantized matrices at pool size classes (`quantizedHeldBytes`) and all other tensors
     as page-rounded mappings; channels-last patch embedding replaces the raw copy.
   - `QwenVision.warmEngine` (via `qwen4_media.initTower`) warms one block at 4, 16, 60, 64, 256, 1020, and 1024 patches,
@@ -166,19 +163,16 @@ per layer (from `expert_usage.json`) are never read, billed, cached, or picked (
 
 - **Supported formats** (`qwen4_cooler.Format`): **STQ** (`.std1`/`.spec1`/`.pair1`), **EXL3** (`.mcg`/`.mul1`), and
   the **BF16** checkpoint (resident with PLE on SSD via sharded `pread`, or streamed via `--memory-budget-gb` using
-  engine `gather_mm`). Pure affine and MXFP4 packs keep MLX. All Cooler loads run on **`static_bill`**
-  (`bills.ledgerArch`, load-fixed `static_prefill_chunk`). Legacy `--qwen-mlx-engine` / `qwen_cooler: false` is removed
-  in Sushi 2.0.
-- **Refusals**: `--drafter` (DFlash2 runs on MLX only; `src/arch/flags.zig` `coolerRefusal`).
-- **Vision**: runs on the load's side (`QwenVision.own`, `ownStream`) with zero MLX calls during requests.
+  engine `gather_mm`). Unsupported formats are refused at load. All Cooler loads run on **`static_bill`**
+  (`bills.ledgerArch`, load-fixed `static_prefill_chunk`).
+- **Vision**: runs on Cooler (`QwenVision.own`, `ownStream`).
 - **Joined rows**: up to `hwJoinedRowsMax()` (**64** on M5 NAX, **16** on SIMD; `qwen4_sched.coolerRows`), each row
   matching solo greedy tokens (`qwen4_contract.greedyRows`).
 - **Prefix retention**: RAM retains one live session per concurrent slot (`session_floor`) only with
   `--prefix-cache-mem`; without it, every turn restores KV from the SSD tier
   ([engine-prefix-cache](engine-prefix-cache.md#ssd-first)).
-- **Closures & contract**: Cooler compiles no MLX closures (runs op-by-op). `src/cooler_contract_test.zig` (fixture
-  `QWEN4_STQ_TINY`, head dim 256) pins owned weights, zero MLX calls in requests/unload, MTP == greedy tokens, error
-  cleanup, and clean unload.
+- **Contract**: `src/cooler_contract_test.zig` (fixture `QWEN4_STQ_TINY`, head dim 256) pins owned weights, MTP ==
+  greedy tokens, error cleanup, and clean unload.
 
 <a id="looped-reasoning"></a>
 ## Looped reasoning (Cooler-native)
@@ -190,7 +184,7 @@ is set). An adapter at `<model-dir>/loop/` is auto-discovered when `--loop` or p
 selected via `--loop <dir>` / `--loop-depth <T>`. Inactive or `depth == 1` takes a zero-overhead bit-exact stock bypass
 (`0 B` extra state, unchanged static bills).
 
-- **Validated schemas** (`qwen4_loop.zig`, pure MLX-free): verifies SHA-256, `tensor_count`, shapes, dtypes, and
+- **Validated schemas** (`qwen4_loop.zig`, host-tier): verifies SHA-256, `tensor_count`, shapes, dtypes, and
   finiteness for both `default_t2`/`default_t3` (`mul_ref_rms` + `core_exit` + `global` LoopCD, ignoring optional
   `dflash_bridges.*`) and `sft_v21_t3` (`rms_match` + `layer_tap` + `per_stream` LoopCD, optional F16 adapter weights
   on BF16 models, `coda_gate_lora_rank == 0`). Depths past `num_passes` clamp pass-indexed weights to `num_passes - 1`.
@@ -216,8 +210,8 @@ selected via `--loop <dir>` / `--loop-depth <T>`. Inactive or `depth == 1` takes
   - `qwen4_prefix.zig` salts the SSD namespace with `LoopKey{ depth, digest }` (`diskLayoutKey`) and packs/unpacks
     extra-pass states on RAM and SSD checkpoints. Streamed packs publish the expanded visit schedule via
     `expert_stream.setVisitSchedule` (`src/loop_bundle.zig`).
-- **Refusals & reconfig**: `qwen4_flags.refusal` rejects `--loop` with legacy MLX (`--qwen-mlx-engine` / `qwen_cooler: false`),
-  non-Cooler formats, `--drafter`, `--tp`, or invalid `--loopcd-*` / `--loop-depth` combinations (`probeLoop` validates `qwen4_loop.refusal` before planning; `arch.reconfigLoopParams` refreshes live + folded digests and refuses non-finite `exit_cos`).
+- **Refusals & reconfig**: `qwen4_flags.refusal` rejects `--loop` on non-Cooler formats, `--tp`, or invalid
+  `--loopcd-*` / `--loop-depth` combinations (`probeLoop` validates `qwen4_loop.refusal` before planning; `arch.reconfigLoopParams` refreshes live + folded digests and refuses non-finite `exit_cos`).
 
 ## Oracle and fixtures
 

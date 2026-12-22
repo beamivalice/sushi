@@ -1,7 +1,7 @@
 # Performance baselines: Qwen3.8-Flash-Next (`qwen4_exp`) & Qwen4-MoE (`qwen4_moe`)
 
 Current release baselines, kernel attribution, speculative-decoding takeaways, and hardware-specific findings for
-Qwen3.8-Flash-Next and Qwen4-MoE. Methodology, roofline, shared EXL3 timings, and cross-arch ladders:
+Qwen3.8-Flash-Next and Qwen4-MoE. Methodology, roofline, shared Trellis timings, and cross-arch ladders:
 [perf-baselines](perf-baselines.md). Architecture: [qwen4-arch](qwen4-arch.md). Quality: [qwen4-kld](qwen4-kld.md).
 
 ## Current release baseline (Sushi 1.11.0, M5 Ultra 256 GB)
@@ -31,7 +31,7 @@ remains the reference for 256k–1M scaling behavior (never compare across therm
 ## Kernel & runtime attribution
 
 <a id="exl3"></a>
-### EXL3 decode and prefill attribution
+### Trellis decode and prefill attribution
 
 - **Decode roofline**: Flash-Next MCG K3 reads ~5.58 GB/token (trunk 4.01 GB affine-8, `lm_head` 0.66, routed 0.91 →
   107 tok/s ceiling at 600 GB/s). Serial decode is launch-overhead sensitive: fusing pair-prepare + SIMD tile reduce
@@ -62,7 +62,7 @@ Per 4096-row chunk (ms; profiled with per-block sync, ~10% overhead over unprofi
 <a id="exl3-gpu-routing-meta"></a>
 ### GPU routing metadata & inverse-indexed finish
 
-Building the EXL3 prefill window table and inverse on the GPU (one threadgroup, eliminating the per-layer host round
+Building the Trellis prefill window table and inverse on the GPU (one threadgroup, eliminating the per-layer host round
 trip and the `[rows × 10, 2560]` f16 un-sort buffer — 210 MB at 4096 rows, 420 MB at 8192) saves ~106–109 ms per chunk
 (-4.8% at 4096 rows, -2.8% at 8192 rows) bit-identically.
 
@@ -129,7 +129,7 @@ trip and the `[rows × 10, 2560]` f16 un-sort buffer — 210 MB at 4096 rows, 42
 ### Shared expert riding routed launches (affine & trellis)
 
 <a id="shared-fold-trellis"></a>
-- `moe_shared_fold.folded` (`exl3/riders_gated.zig`, `exl3/fold_gated.zig`, `exl3/shared_trellis.zig`,
+- `moe_shared_fold.folded` (`trellis/riders_gated.zig`, `trellis/fold_gated.zig`, `trellis/shared_trellis.zig`,
   `rate_groups.moeGatedSharedFolded`) runs both **affine-8** and **trellis (K6)** shared experts as extra threadgroups
   inside the routed pair, fused-mid down, and finish-reduce launches — cutting resident MoE launches from 7+ → **3 per
   layer** (192+ fewer launches/token, bit-identical to the separate chain at 1..8 rows; declined on streamed MoE,
