@@ -45,7 +45,7 @@ const LogState = struct {
     sink_scratch: [line_buf_len + 1024]u8 = @splat(0),
     stderr_enabled: bool = !builtin.is_test,
 };
-pub const state_cell = shared_cell.Shared(LogState, "log_state", .{});
+pub const state_cell = shared_cell.SharedOwned(.shared_cells, LogState, "log_state", .{});
 
 pub fn setLevel(level: Level) void {
     state_cell.get().current_level = level;

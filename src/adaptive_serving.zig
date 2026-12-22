@@ -16,7 +16,7 @@ const expectError = @import("test_expect.zig").expectError;
 const split = @import("unit_split.zig");
 const err_name = @import("err_name.zig");
 
-pub const current_cell = shared_cell.Shared(?*Runtime, "adaptive_serving_current", null);
+pub const current_cell = shared_cell.SharedOwned(.engine, ?*Runtime, "adaptive_serving_current", null);
 pub inline fn currentPtr() *?*Runtime {
     return current_cell.get();
 }

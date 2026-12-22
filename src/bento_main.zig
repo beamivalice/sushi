@@ -53,6 +53,12 @@ fn printVersion(io: std.Io) void {
 
 pub fn main(init: std.process.Init) void {
     host.shared_all.keep();
+    if (comptime unit_split.units_enabled) {
+        const keep_sc = @extern(*const fn () callconv(.c) void, .{ .name = "sushi_shared_cells_keep" });
+        const keep_cooler = @extern(*const fn () callconv(.c) void, .{ .name = "sushi_cooler_keep_shared" });
+        keep_sc();
+        keep_cooler();
+    }
     defer host.timeline.flush();
     runCli(init) catch |err| {
         host.timeline.flush();

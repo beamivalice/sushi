@@ -240,6 +240,7 @@ pub fn build(b: *std.Build) void {
         link_mod.addObject(su.trellis);
         link_mod.addObject(su.engram);
         link_mod.addObject(su.media);
+        link_mod.addObject(su.shared_cells);
         link_mod.addObject(metallib_resolve_obj.?);
         break :blk link_mod;
     } else blk: {
@@ -346,6 +347,7 @@ pub fn build(b: *std.Build) void {
             m.addObject(su.trellis);
             m.addObject(su.engram);
             m.addObject(su.media);
+            m.addObject(su.shared_cells);
             m.addObject(metallib_resolve_obj.?);
             break :blk m;
         } else blk: {
@@ -907,6 +909,7 @@ fn addBuildOptions(
 
 const SharedUnits = struct {
     unit_opts_mod: *std.Build.Module,
+    shared_cells: *std.Build.Step.Compile,
     host: *std.Build.Step.Compile,
     server_api: *std.Build.Step.Compile,
     engine: *std.Build.Step.Compile,
@@ -991,6 +994,19 @@ fn addArchUnit(
 /// `sushi-ubench`, and GPU test binaries. None attaches C/ObjC sources (linked once via `native_shims`).
 fn addSharedUnits(b: *std.Build, cfg: SharedUnitsCfg) SharedUnits {
     const unit_opts_mod = createUnitBuildOptions(b, cfg.strip);
+
+    const shared_cells_mod = b.createModule(.{
+        .root_source_file = b.path("src/shared_cells_unit.zig"),
+        .target = cfg.target,
+        .optimize = cfg.optimize,
+        .strip = cfg.strip,
+        .link_libc = true,
+        .imports = &.{
+            .{ .name = "build_options", .module = unit_opts_mod },
+            .{ .name = "sushi_device", .module = cfg.device_mod },
+        },
+    });
+    const shared_cells_obj = b.addObject(.{ .name = "shared_cells", .root_module = shared_cells_mod });
 
     const cooler_mod = b.createModule(.{
         .root_source_file = b.path("src/cooler_unit.zig"),
@@ -1231,6 +1247,7 @@ fn addSharedUnits(b: *std.Build, cfg: SharedUnitsCfg) SharedUnits {
 
     return .{
         .unit_opts_mod = unit_opts_mod,
+        .shared_cells = shared_cells_obj,
         .host = host_obj,
         .server_api = server_api_obj,
         .engine = engine_obj,
@@ -1283,6 +1300,7 @@ fn installSharedUnits(b: *std.Build, step: *std.Build.Step, su: SharedUnits) voi
     step.dependOn(&b.addInstallFile(su.trellis.getEmittedBin(), "units/trellis.o").step);
     step.dependOn(&b.addInstallFile(su.engram.getEmittedBin(), "units/engram.o").step);
     step.dependOn(&b.addInstallFile(su.media.getEmittedBin(), "units/media.o").step);
+    step.dependOn(&b.addInstallFile(su.shared_cells.getEmittedBin(), "units/shared_cells.o").step);
 }
 
 fn addSharedUnitsCheck(b: *std.Build, step: *std.Build.Step, su: SharedUnits) void {
@@ -1305,6 +1323,7 @@ fn addSharedUnitsCheck(b: *std.Build, step: *std.Build.Step, su: SharedUnits) vo
     step.dependOn(&b.addObject(.{ .name = "trellis", .root_module = su.trellis.root_module }).step);
     step.dependOn(&b.addObject(.{ .name = "engram", .root_module = su.engram.root_module }).step);
     step.dependOn(&b.addObject(.{ .name = "media", .root_module = su.media.root_module }).step);
+    step.dependOn(&b.addObject(.{ .name = "shared_cells", .root_module = su.shared_cells.root_module }).step);
 }
 
 fn addTrellisSourcesModule(
@@ -1441,6 +1460,7 @@ fn addBento(
         bento_mod.addObject(su.cooler);
         bento_mod.addObject(su.trellis);
         bento_mod.addObject(su.engram);
+        bento_mod.addObject(su.shared_cells);
         bento_mod.addObject(metallib_resolve_obj.?);
         const exe = b.addExecutable(.{ .name = "bento", .root_module = bento_mod });
         exe.stack_size = 32 * 1024 * 1024;
@@ -1506,7 +1526,7 @@ fn addUnitChecks(b: *std.Build, cfg: UnitCheckCfg) void {
     const closure_run = b.addSystemCommand(if (closure_strict)
         &.{ "python3", "scripts/unit_closure.py", "--strict" }
     else
-        &.{ "python3", "scripts/unit_closure.py", "--report", "--enforce", "sushibar,gen-metallib,cooler,trellis,qwen4,dsv41,step5,mistral5,bento,bento_tune,bento_codecs,bento_qwen4,bento_dsv41,bento_step5,bento_mistral5,engram,media,server_api,engine" });
+        &.{ "python3", "scripts/unit_closure.py", "--report", "--enforce", "shared_cells,sushibar,gen-metallib,cooler,trellis,qwen4,dsv41,step5,mistral5,bento,bento_tune,bento_codecs,bento_qwen4,bento_dsv41,bento_step5,bento_mistral5,engram,media,server_api,engine" });
     closure_run.setCwd(b.path("."));
     closure_run.has_side_effects = true;
     const closure_step = b.step("unit-closure", "Audit per-unit @import closures, SCCs, and cross-unit leaks (scripts/unit_closure.py)");
@@ -1591,6 +1611,7 @@ fn addUnitChecks(b: *std.Build, cfg: UnitCheckCfg) void {
     globals_run.addFileArg(su.trellis.getEmittedBin());
     globals_run.addFileArg(su.engram.getEmittedBin());
     globals_run.addFileArg(su.media.getEmittedBin());
+    globals_run.addFileArg(su.shared_cells.getEmittedBin());
     globals_run.addFileArg(dbg_mr.getEmittedBin());
     globals_run.setCwd(b.path("."));
     globals_run.has_side_effects = true;

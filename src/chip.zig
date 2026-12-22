@@ -9,7 +9,7 @@ const State = struct {
     /// 0 = unread, 1 = one thread is reading it, 2 = published.
     state: std.atomic.Value(u8) = .init(0),
 };
-pub const state_cell = shared_cell.Shared(State, "chip_brand_state", .{});
+pub const state_cell = shared_cell.SharedOwned(.shared_cells, State, "chip_brand_state", .{});
 
 /// Cached `machdep.cpu.brand_string` ("Apple M3 Ultra"); empty on failure, and
 /// callers then fall to their default row. THE accessor for full SKU identity

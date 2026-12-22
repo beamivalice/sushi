@@ -633,8 +633,8 @@ pub const LastBuf = struct {
 };
 
 /// The name of the last unmapped cross-unit error received on this thread, shared across all
-/// compile units via `SharedThreadLocal`.
-pub const last_tls = shared_cell.SharedThreadLocal(LastBuf, "err_name_last", .{});
+/// compile units via `SharedThreadLocalOwned(.shared_cells, ...)`.
+pub const last_tls = shared_cell.SharedThreadLocalOwned(.shared_cells, LastBuf, "err_name_last", .{});
 
 /// Stores an owned copy of `name` in the thread-local last-error buffer (truncated to 128 bytes).
 /// Guards against overlapping or self-copies (e.g. `format(error.EngineFailed)` re-entering `setLast`).
@@ -833,9 +833,12 @@ fn findNameSorted(names: []const []const u8, target: []const u8) ?usize {
     return null;
 }
 
-/// Single-owner centralized `Known` error-name table & binary search (`!shared_cell.in_unit`).
-/// Consumer `.o` units never instantiate `OwnerKnownLookup` and never emit the ~575-entry string
-/// table into `__const`/`__cstring`; they call `sushi_err_name_known_idx_<hash>` and index `known_values[idx]`.
+/// Single-owner centralized `Known` error-name table & binary search (`shared_cell.isUnitOwner(.shared_cells)`).
+/// Consumer `.o` units (`host.o`, `bento`, `libsushi_engine.dylib`, arch units, etc.) never instantiate
+/// `OwnerKnownLookup` and never emit the ~575-entry string table into `__const`/`__cstring`; they call
+/// `sushi_err_name_known_idx_<hash>` exported by `shared_cells.o` and index `known_values[idx]`.
+const is_known_lookup_owner: bool = shared_cell.isUnitOwner(.shared_cells);
+
 const OwnerKnownLookup = struct {
     const names: [known_count][]const u8 = sortedKnownNames();
 
@@ -845,17 +848,17 @@ const OwnerKnownLookup = struct {
     }
 
     comptime {
-        if (!shared_cell.in_unit) {
+        if (is_known_lookup_owner) {
             @export(&lookup, .{ .name = known_lookup_symbol, .visibility = .hidden });
         }
     }
 };
 
-/// Owner-unit comptime hook: ensures `OwnerKnownLookup`'s `@export` is analyzed whenever
-/// `shared_all` is referenced (`_ = shared_all;`), matching `Shared.keep`.
+/// Owner-unit comptime hook: ensures `OwnerKnownLookup`'s `@export` is analyzed inside
+/// `shared_cells_unit.zig`, matching `Shared.keep`.
 pub fn exportLookup() void {
     comptime {
-        if (!shared_cell.in_unit) {
+        if (is_known_lookup_owner) {
             _ = OwnerKnownLookup;
         }
     }
@@ -863,7 +866,7 @@ pub fn exportLookup() void {
 
 /// Force-retains the centralized `Known` lookup symbol in the owner unit against dead-stripping.
 pub inline fn keepLookup() void {
-    if (comptime !shared_cell.in_unit) {
+    if (comptime is_known_lookup_owner) {
         std.mem.doNotOptimizeAway(&OwnerKnownLookup.lookup);
     }
 }
@@ -871,7 +874,7 @@ pub inline fn keepLookup() void {
 /// Returns the canonical index (`0..known_names.len - 1`) of `name` inside `Known`, or
 /// `std.math.maxInt(u16)` when `name` is not a member of `Known`.
 pub fn lookupKnownIndex(name: []const u8) u16 {
-    if (comptime !shared_cell.in_unit) {
+    if (comptime is_known_lookup_owner) {
         return OwnerKnownLookup.lookup(name.ptr, name.len);
     }
     const f = @extern(*const fn ([*]const u8, usize) callconv(.c) u16, .{ .name = known_lookup_symbol });

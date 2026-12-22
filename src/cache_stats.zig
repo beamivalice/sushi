@@ -87,7 +87,7 @@ pub const Stats = struct {
 pub const SharedState = struct {
     process: Stats = .{},
 };
-pub const state_cell = shared_cell.Shared(SharedState, "cache_stats_state", .{});
+pub const state_cell = shared_cell.SharedOwned(.shared_cells, SharedState, "cache_stats_state", .{});
 pub inline fn shared() *SharedState {
     return state_cell.get();
 }

@@ -155,7 +155,7 @@ pub const SharedState = struct {
     key_window_gate: KeyWindowGate = .{},
 };
 
-pub const state_cell = shared_cell.Shared(SharedState, "request_media_state", .{});
+pub const state_cell = shared_cell.SharedOwned(.media, SharedState, "request_media_state", .{});
 
 pub inline fn shared() *SharedState {
     return state_cell.get();

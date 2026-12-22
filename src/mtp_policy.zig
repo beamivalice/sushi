@@ -242,7 +242,7 @@ pub const SharedState = struct {
     /// Rounds that took a warm plan, for a test.
     warm_plan_at: usize = 0,
 };
-pub const state_cell = shared_cell.Shared(SharedState, "mtp_policy_state", .{});
+pub const state_cell = shared_cell.SharedOwned(.engine, SharedState, "mtp_policy_state", .{});
 pub inline fn shared() *SharedState {
     return state_cell.get();
 }

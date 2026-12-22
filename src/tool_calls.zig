@@ -20,7 +20,7 @@ pub const TlsState = struct {
     /// `[tool-parse]` lines this thread has written: a test holds a reply to the lines its one final read writes.
     notes_written: usize = 0,
 };
-pub const tls_cell = shared_cell.SharedThreadLocal(TlsState, "tool_calls_tls", .{});
+pub const tls_cell = shared_cell.SharedThreadLocalOwned(.host, TlsState, "tool_calls_tls", .{});
 
 pub const PartialRead = struct {
     pub fn begin() PartialRead {

@@ -34,9 +34,38 @@ pub const tensor = @import("tensor.zig");
 pub const unit_split = @import("unit_split.zig");
 pub const unit_call = @import("unit_call.zig");
 const shared_all = @import("shared_all.zig");
+const shared_cell = @import("shared_cell.zig");
+const metrics_mod = @import("metrics.zig");
+const model_discovery = @import("model_discovery.zig");
+const effort_mod = @import("effort.zig");
+const tool_calls_mod = @import("tool_calls.zig");
 pub const log = @import("log.zig");
 pub const io_util = @import("io_util.zig");
 pub const std_options = main.std_options;
+
+pub const host_cells = .{
+    server_state.state_cell,
+    server_state.refusal_tls,
+    metrics_mod.state_cell,
+    model_discovery.stub_meta_cache_cell,
+    effort_mod.state_cell,
+    tool_calls_mod.tls_cell,
+};
+
+pub fn keepUnitSharedCells() void {
+    shared_all.keep();
+    shared_cell.keepAll(host_cells);
+    if (comptime unit_split.units_enabled) {
+        const keep_sc = @extern(*const fn () callconv(.c) void, .{ .name = "sushi_shared_cells_keep" });
+        const keep_cooler = @extern(*const fn () callconv(.c) void, .{ .name = "sushi_cooler_keep_shared" });
+        const keep_engine = @extern(*const fn () callconv(.c) void, .{ .name = "sushi_engine_keep_shared" });
+        const keep_media = @extern(*const fn () callconv(.c) void, .{ .name = "sushi_media_keep_shared" });
+        keep_sc();
+        keep_cooler();
+        keep_engine();
+        keep_media();
+    }
+}
 
 comptime {
     @export(&table, .{ .name = abi.entry_symbol });
@@ -220,7 +249,7 @@ const refusal_logged_no_file = "sushi refused the pack (no log file: HOME is uns
 
 /// Initializes the I/O runtime and silences stderr once per process, without touching the GPU (safe for `probe`).
 fn ensureIo() void {
-    shared_all.keep();
+    keepUnitSharedCells();
     _ = std.c.pthread_mutex_lock(&process_mu);
     defer _ = std.c.pthread_mutex_unlock(&process_mu);
     if (io_ready) return;

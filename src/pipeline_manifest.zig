@@ -20,7 +20,7 @@ const ManifestState = struct {
     configured_buf: [std.fs.max_path_bytes]u8 = @splat(0),
     configured_len: usize = 0,
 };
-pub const state_cell = shared_cell.Shared(ManifestState, "pipeline_manifest_state", .{});
+pub const state_cell = shared_cell.SharedOwned(.cooler, ManifestState, "pipeline_manifest_state", .{});
 
 pub const Kind = enum(u8) {
     /// A function of `sushi.metallib` made as it is: `function` is its name and `key` the engine's table key.
@@ -379,7 +379,7 @@ pub const PackCatalogView = struct {
     }
 };
 
-pub const active_pack_catalog_tls = shared_cell.SharedThreadLocal(?PackCatalogView, "pipeline_manifest_active_catalog", null);
+pub const active_pack_catalog_tls = shared_cell.SharedThreadLocalOwned(.cooler, ?PackCatalogView, "pipeline_manifest_active_catalog", null);
 
 pub const PackCatalogScope = struct {
     prev: ?PackCatalogView,

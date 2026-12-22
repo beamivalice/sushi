@@ -11,7 +11,7 @@ pub const Text = struct {
     }
 };
 
-pub const last_tls = shared_cell.SharedThreadLocal(?Text, "forward_refusal_last", null);
+pub const last_tls = shared_cell.SharedThreadLocalOwned(.shared_cells, ?Text, "forward_refusal_last", null);
 
 pub fn record(text: []const u8) void {
     var t: Text = .{};

@@ -177,7 +177,7 @@ pub const SharedState = struct {
     agx_key_util: std.atomic.Value(?*const anyopaque) = .init(null),
     agx_key_in_use: std.atomic.Value(?*const anyopaque) = .init(null),
 };
-pub const state_cell = shared_cell.Shared(SharedState, "status_overrides", .{});
+pub const state_cell = shared_cell.SharedOwned(.shared_cells, SharedState, "status_overrides", .{});
 pub inline fn shared() *SharedState {
     return state_cell.get();
 }

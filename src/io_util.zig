@@ -131,7 +131,7 @@ pub fn nextCompletionId(counter: *std.atomic.Value(i64), now_ms: i64) i64 {
     }
 }
 
-pub const call_id_seq_cell = shared_cell.Shared(std.atomic.Value(u64), "io_util_call_id_seq", .init(0));
+pub const call_id_seq_cell = shared_cell.SharedOwned(.shared_cells, std.atomic.Value(u64), "io_util_call_id_seq", .init(0));
 
 /// A tool call's id, `<prefix>_<16 random hex digits>_<per-process count>`: unique across the requests running
 /// together, and across restarts, where a clock tick (the id's old part) repeats. The one maker of every surface's call id.

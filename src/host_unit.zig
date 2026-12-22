@@ -1,20 +1,23 @@
 //! Host/application compilation unit under `-Dunits=true`: compiled as `host.o` in parallel
-//! with `cooler.o`, `exl3.o`, per-arch units (`qwen4.o`, `dsv41.o`, `step5.o`),
+//! with `shared_cells.o`, `cooler.o`, `trellis.o`, per-arch units (`qwen4.o`, `dsv41.o`, `step5.o`, `mistral5.o`),
 //! and `bento.o`.
 //!
-//! Owns all process-wide `Shared` / `SharedThreadLocal` cells (`!@hasDecl(root, "sushi_unit")`),
+//! Owns host-specific `Shared` / `SharedThreadLocal` cells (`!@hasDecl(root, "sushi_unit")`),
 //! exports `sushi_host_main` (for `src/exe.zig`) and `sushi_engine_v1` (for `src/engine_dylib_root.zig`),
 //! and imports ZERO `src/<arch>/`, ZERO `src/arch/registry.zig`, ZERO `engine_digest`, and ZERO `-Darchs`
 //! so `sushi` and `libsushi_engine.dylib` share the exact same `host.o`.
 const std = @import("std");
 const main_mod = @import("main.zig");
 const engine_dylib_mod = @import("engine_dylib.zig");
+const shared_cell = @import("shared_cell.zig");
 const shared_all = @import("shared_all.zig");
 const server_state = @import("server_state.zig");
 const request_arm = @import("request_arm.zig");
 const model_registry_mod = @import("model_registry.zig");
 const tokenizer_mod = @import("text/tokenizer.zig");
 const decode_constraints = @import("text/decode_constraints.zig");
+
+const host_cells = engine_dylib_mod.host_cells;
 
 // What `sushi_trellis` reads from its `tensor_host` root, matching `main.zig`.
 pub const tensor = main_mod.tensor;
@@ -36,8 +39,10 @@ comptime {
     @export(&hostNoteActivity, .{ .name = "sushi_host_note_activity", .visibility = .hidden });
     @export(&hostLoopCloseBound, .{ .name = "sushi_host_loop_close_bound", .visibility = .hidden });
     @import("host_exports.zig").exportAll();
-    _ = &server_state.state_cell.keep;
-    _ = &server_state.refusal_tls.keep;
+    shared_cell.validateRegistry(host_cells);
+    for (host_cells) |Cell| {
+        _ = &Cell.keep;
+    }
     _ = engine_dylib_mod.table;
     _ = shared_all;
 }
@@ -62,9 +67,7 @@ fn hostLoopCloseBound(
 
 fn hostMain(argc: c_int, argv: [*][*:0]u8, envp: [*:null]?[*:0]u8) callconv(.c) u8 {
     // Force-retain every exported `Shared` / `SharedThreadLocal` accessor in ReleaseFast.
-    shared_all.keep();
-    server_state.state_cell.keep();
-    server_state.refusal_tls.keep();
+    engine_dylib_mod.keepUnitSharedCells();
 
     var env_count: usize = 0;
     while (envp[env_count] != null) : (env_count += 1) {}

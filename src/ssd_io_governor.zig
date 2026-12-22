@@ -103,7 +103,7 @@ pub const Governor = struct {
     }
 };
 
-pub const global_governor_cell = shared_cell.Shared(Governor, "ssd_io_governor", .{});
+pub const global_governor_cell = shared_cell.SharedOwned(.shared_cells, Governor, "ssd_io_governor", .{});
 
 /// The process-wide governor.
 pub fn global() *Governor {

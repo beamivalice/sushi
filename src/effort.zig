@@ -18,7 +18,7 @@ pub const SharedState = struct {
     store_lock: std.atomic.Mutex = .unlocked,
     store: [all_families.len]Edits = @splat(.{}),
 };
-pub const state_cell = shared_cell.Shared(SharedState, "effort_state", .{});
+pub const state_cell = shared_cell.SharedOwned(.host, SharedState, "effort_state", .{});
 pub inline fn shared() *SharedState {
     return state_cell.get();
 }

@@ -22,6 +22,7 @@ import sys
 DATA_SECTION_RE = re.compile(r"\(__DATA,__(data|bss|common|thread_vars)\)")
 
 DEFAULT_OWNERS = (
+    "shared_cells",
     "host",
     "server_api",
     "engine",

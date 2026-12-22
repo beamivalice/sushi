@@ -1,9 +1,11 @@
 //! Compile-unit identity for `-Dunits` builds.
 //!
 //! Each `.o` compile unit sets `pub const sushi_unit = .<name>;` on its root file
-//! (`src/cooler_unit.zig` -> `.cooler`, `src/trellis/unit.zig` -> `.trellis`). The host/link
-//! unit omits `sushi_unit` so `shared_cell.in_unit == false` and it owns all process-wide
-//! `Shared(T)` / `SharedThreadLocal(T)` cells.
+//! (`src/shared_cells_unit.zig` -> `.shared_cells`, `src/cooler_unit.zig` -> `.cooler`,
+//! `src/trellis/unit.zig` -> `.trellis`). Process-wide `SharedOwned` / `SharedThreadLocalOwned`
+//! cells are owned by their designated compile unit (`shared_cells.o` for cross-cutting leaves;
+//! domain units for domain-owned cells), while legacy `Shared` cells remain owned by `.host`
+//! (omitting `sushi_unit` so `shared_cell.in_unit == false`).
 //!
 //! When `-Dunits=false` or `builtin.is_test`, all cross-unit flags are `false` and every wrapper
 //! compiles to a direct local call with zero overhead (so white-box tests never split unit-private
@@ -16,6 +18,7 @@ const build_options = @import("build_options");
 
 pub const Unit = enum {
     monolithic,
+    shared_cells,
     host,
     engine,
     engram,

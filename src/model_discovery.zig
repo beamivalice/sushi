@@ -1587,7 +1587,7 @@ pub const StubMetaCache = struct {
 };
 
 /// The process-wide memo. The empty default needs no allocator, so no `init` step.
-pub const stub_meta_cache_cell = shared_cell.Shared(StubMetaCache, "model_discovery_stub_meta", .{});
+pub const stub_meta_cache_cell = shared_cell.SharedOwned(.host, StubMetaCache, "model_discovery_stub_meta", .{});
 
 /// The memo's own allocator: it outlives every request arena, and `c_allocator`
 /// keeps cross-unit alloc/free between `host.o` and `server_api.o` on the single

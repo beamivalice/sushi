@@ -40,7 +40,7 @@ pub fn isStaticChunkRung(rows: u64) bool {
 
 /// Launch-time JSON deep-merged into every `config.json` before it is parsed,
 /// set once from `--config-overrides`.
-pub const config_overrides_cell = shared_cell.Shared(?[]const u8, "setting_source_config_overrides", null);
+pub const config_overrides_cell = shared_cell.SharedOwned(.shared_cells, ?[]const u8, "setting_source_config_overrides", null);
 
 pub fn setConfigOverrides(raw: ?[]const u8) void {
     config_overrides_cell.get().* = raw;

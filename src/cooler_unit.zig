@@ -8,10 +8,13 @@ pub const sushi_unit = .cooler;
 pub const unit_split = @import("unit_split.zig");
 
 const std = @import("std");
+const shared_cell = @import("shared_cell.zig");
 const unit_call = @import("unit_call.zig");
 const cooler_call = @import("cooler_call.zig");
 
 const tensor = @import("tensor.zig");
+const pipeline_manifest = @import("pipeline_manifest.zig");
+const plan_api = @import("tensor/plan/plan_api.zig");
 const timeline = @import("timeline_trace.zig");
 const metal = @import("metal.zig");
 const stock = @import("tensor/stock.zig");
@@ -541,10 +544,29 @@ pub fn verifyExports() void {
     }
 }
 
+const cooler_cells = .{
+    tensor.op_count_cell,
+    tensor.expected_refusal_tls,
+    tensor.side_cache_enrolled_cell,
+    plan_api.session_cell,
+    plan_api.shared_tail_cell,
+    pipeline_manifest.state_cell,
+    pipeline_manifest.active_pack_catalog_tls,
+};
+
+fn keepShared() callconv(.c) void {
+    shared_cell.keepAll(cooler_cells);
+}
+
 comptime {
     verifyExports();
+    shared_cell.validateRegistry(cooler_cells);
+    for (cooler_cells) |Cell| {
+        _ = &Cell.keep;
+    }
     if (unit_split.export_cooler) {
         tensor.exportAllRouted();
         unit_call.exportAllHashed("sushi_cooler_", fns);
+        @export(&keepShared, .{ .name = "sushi_cooler_keep_shared", .visibility = .hidden });
     }
 }
