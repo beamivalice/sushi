@@ -599,9 +599,14 @@ pub fn extraRingWindow(cfg_window: usize, ring_window: u32) usize {
     return @min(cfg_window, @as(usize, ring_window));
 }
 
-/// Fast (`< 1 ms`) deterministic SHA-256 over the pack's base trunk safetensors JSON headers and file sizes
-/// for `adapted_layers`. Covers both per-layer `model-trunk-LL.safetensors` packs and single-shard indexed
-/// packs (e.g. `model-00001-of-00001.safetensors` via `model.safetensors.index.json`).
+/// Fast (`< 2 ms`) deterministic SHA-256 over the pack's base trunk for `adapted_layers`.
+/// Prefers invariant unquantized, untuned checkpoint anchors (`layers.{li}.hc_attn_fn` and
+/// `layers.{li}.hc_ffn_fn`, hashing `(canon_name, dtype, shape, first 4 KB)`) so the digest is:
+/// - **identical** across safetensors `__metadata__` stamps (e.g. `pack_revision: "2.0"`),
+/// - **identical** across STQ bitwidths (`1.75bpw`, `2.7bpw`, `3.5bpw`, BF16) of the same checkpoint,
+/// - **distinct** across different checkpoints (`1017` vs `1214`) or mutated anchor weights.
+/// Falls back to `v1` shard-header hashing only for synthetic header-only fixtures lacking anchors;
+/// malformed, truncated, partial, or unsafe-path anchor shards fail closed with `error.BaseTrunkMissing`.
 pub fn computeBaseTrunkSha256(
     gpa: std.mem.Allocator,
     io: std.Io,
@@ -616,6 +621,59 @@ pub fn computeBaseTrunkSha256(
     defer gpa.free(sorted_layers);
     std.mem.sort(u32, sorted_layers, {}, std.sort.asc(u32));
 
+    // Try invariant anchor fingerprint (v2) first; fail closed on malformed/corrupt shards.
+    if (computeInvariantTrunkAnchorSha256(gpa, io, dir, sorted_layers) catch |e| return switch (e) {
+        error.OutOfMemory => error.OutOfMemory,
+        error.Malformed => error.BaseTrunkMissing,
+    }) |digest| {
+        return digest;
+    }
+
+    return computeBaseTrunkSha256V1(gpa, io, dir, sorted_layers);
+}
+
+/// Verifies `want` against `pack_dir`'s `v2` invariant trunk anchor digest first, falling back to
+/// legacy `v1` shard-header verification for already-folded bundles on their exact pack.
+/// Malformed/corrupt anchor shards fail closed without consulting `v1`.
+fn matchesBaseTrunkSha256(
+    gpa: std.mem.Allocator,
+    io: std.Io,
+    pack_dir: []const u8,
+    adapted_layers: []const u32,
+    want: *const [32]u8,
+) error{ BaseTrunkMissing, OutOfMemory }!bool {
+    if (pack_dir.len == 0 or adapted_layers.len == 0) return error.BaseTrunkMissing;
+    var dir = std.Io.Dir.cwd().openDir(io, pack_dir, .{ .iterate = true }) catch return error.BaseTrunkMissing;
+    defer dir.close(io);
+
+    const sorted_layers = try gpa.dupe(u32, adapted_layers);
+    defer gpa.free(sorted_layers);
+    std.mem.sort(u32, sorted_layers, {}, std.sort.asc(u32));
+
+    const v2_opt = computeInvariantTrunkAnchorSha256(gpa, io, dir, sorted_layers) catch |e| return switch (e) {
+        error.OutOfMemory => error.OutOfMemory,
+        error.Malformed => error.BaseTrunkMissing,
+    };
+    if (v2_opt) |v2| {
+        if (std.mem.eql(u8, &v2, want)) return true;
+        // Legacy v1 compatibility for already-shipped folded_trunk.safetensors on their exact pack.
+        const v1 = computeBaseTrunkSha256V1(gpa, io, dir, sorted_layers) catch |e| return switch (e) {
+            error.OutOfMemory => error.OutOfMemory,
+            else => false,
+        };
+        return std.mem.eql(u8, &v1, want);
+    }
+    const v1 = try computeBaseTrunkSha256V1(gpa, io, dir, sorted_layers);
+    return std.mem.eql(u8, &v1, want);
+}
+
+/// Legacy `v1` shard-header + file-size SHA-256 over the pack's base trunk shards for `sorted_layers`.
+fn computeBaseTrunkSha256V1(
+    gpa: std.mem.Allocator,
+    io: std.Io,
+    dir: std.Io.Dir,
+    sorted_layers: []const u32,
+) error{ BaseTrunkMissing, OutOfMemory }![32]u8 {
     var shards: std.ArrayList([]u8) = .empty;
     defer {
         for (shards.items) |s| gpa.free(s);
@@ -629,10 +687,10 @@ pub fn computeBaseTrunkSha256(
     for (sorted_layers) |li| {
         var nb: [48]u8 = undefined;
         const name = std.fmt.bufPrint(&nb, "model-trunk-{d:0>2}.safetensors", .{li}) catch return error.BaseTrunkMissing;
-        _ = dir.statFile(io, name, .{}) catch {
+        if (!bundle.isRegularFile(io, dir, name)) {
             all_per_layer = false;
             break;
-        };
+        }
     }
     if (all_per_layer) {
         for (sorted_layers) |li| {
@@ -642,7 +700,10 @@ pub fn computeBaseTrunkSha256(
         }
     } else if (dir.readFileAlloc(io, "model.safetensors.index.json", gpa, .limited(64 << 20))) |idx_raw| {
         defer gpa.free(idx_raw);
-        const parsed = std.json.parseFromSlice(std.json.Value, gpa, idx_raw, .{}) catch return error.BaseTrunkMissing;
+        const parsed = std.json.parseFromSlice(std.json.Value, gpa, idx_raw, .{ .duplicate_field_behavior = .@"error" }) catch |e| return switch (e) {
+            error.OutOfMemory => error.OutOfMemory,
+            else => error.BaseTrunkMissing,
+        };
         defer parsed.deinit();
         if (parsed.value != .object) return error.BaseTrunkMissing;
         const wm_v = parsed.value.object.get("weight_map") orelse return error.BaseTrunkMissing;
@@ -670,8 +731,14 @@ pub fn computeBaseTrunkSha256(
                 try bundle.addUniqueShard(gpa, &shards, &seen, fname);
             }
         }
-    } else |_| {
-        try bundle.collectModelShards(gpa, io, dir, &shards, &seen);
+    } else |e| switch (e) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => {
+            bundle.collectModelShards(gpa, io, dir, &shards, &seen) catch |ce| return switch (ce) {
+                error.OutOfMemory => error.OutOfMemory,
+                else => error.BaseTrunkMissing,
+            };
+        },
     }
     if (shards.items.len == 0) return error.BaseTrunkMissing;
 
@@ -692,6 +759,210 @@ pub fn computeBaseTrunkSha256(
     var out: [32]u8 = undefined;
     h.final(&out);
     return out;
+}
+
+const AnchorKind = enum { trunk, dspark };
+
+/// Computes the `v2` checkpoint-invariant SHA-256 over unquantized, untuned `hc_{attn,ffn}_fn`
+/// anchors for trunk layers (`layers.{li}.*`) or DSpark stages (`mtp.{si}.*`).
+/// Returns `null` ONLY when anchors are cleanly absent (synthetic header-only fixtures); returns
+/// `error.Malformed` on corrupted headers, truncated payloads, unsafe paths, or partial anchors.
+fn computeInvariantAnchorsDsv41(
+    gpa: std.mem.Allocator,
+    io: std.Io,
+    dir: std.Io.Dir,
+    indices: []const u32,
+    kind: AnchorKind,
+    base_h: std.crypto.hash.sha2.Sha256,
+) error{ OutOfMemory, Malformed }!?[32]u8 {
+    const anchor_tails = [_][]const u8{ "hc_attn_fn", "hc_ffn_fn" };
+    const canon_pfx = switch (kind) {
+        .trunk => "layers",
+        .dspark => "mtp",
+    };
+    const alt_pfx = switch (kind) {
+        .trunk => "model.layers",
+        .dspark => "model.mtp",
+    };
+
+    // 1. Fast path: per-layer `model-trunk-LL.safetensors` / per-stage `model-mtp-trunk-S.safetensors`.
+    var per_unit_partial = false;
+    var all_per_unit = true;
+    for (indices) |idx| {
+        var nb: [48]u8 = undefined;
+        const name = switch (kind) {
+            .trunk => std.fmt.bufPrint(&nb, "model-trunk-{d:0>2}.safetensors", .{idx}),
+            .dspark => std.fmt.bufPrint(&nb, "model-mtp-trunk-{d}.safetensors", .{idx}),
+        } catch {
+            all_per_unit = false;
+            break;
+        };
+        if (!bundle.isRegularFile(io, dir, name)) {
+            all_per_unit = false;
+            break;
+        }
+    }
+    if (all_per_unit) {
+        var h = base_h;
+        var any_found = false;
+        var any_missing = false;
+        for (indices) |idx| {
+            var nb: [48]u8 = undefined;
+            const fname = switch (kind) {
+                .trunk => std.fmt.bufPrint(&nb, "model-trunk-{d:0>2}.safetensors", .{idx}),
+                .dspark => std.fmt.bufPrint(&nb, "model-mtp-trunk-{d}.safetensors", .{idx}),
+            } catch return error.Malformed;
+            var opened = bundle.openSafetensorsHeaderFile(gpa, io, dir, fname, max_folded_hdr_bytes) catch |e| return switch (e) {
+                error.OutOfMemory => error.OutOfMemory,
+                error.Missing, error.Malformed => error.Malformed,
+            };
+            defer opened.deinit(io);
+            for (anchor_tails) |tail| {
+                var cb: [128]u8 = undefined;
+                const canon = std.fmt.bufPrint(&cb, "{s}.{d}.{s}", .{ canon_pfx, idx, tail }) catch return error.Malformed;
+                var kb: [144]u8 = undefined;
+                const alt = std.fmt.bufPrint(&kb, "{s}.{d}.{s}", .{ alt_pfx, idx, tail }) catch return error.Malformed;
+                const hit = bundle.hashFirstMatchingTensorHead(io, &opened, &.{ canon, alt }, canon, &h) catch return error.Malformed;
+                if (hit) any_found = true else any_missing = true;
+            }
+        }
+        if (!any_missing) {
+            var out: [32]u8 = undefined;
+            h.final(&out);
+            return out;
+        }
+        if (any_found) per_unit_partial = true;
+    }
+
+    // 2. Indexed pack path: `model.safetensors.index.json` via cached single-open shards.
+    if (dir.readFileAlloc(io, "model.safetensors.index.json", gpa, .limited(64 << 20))) |idx_raw| {
+        defer gpa.free(idx_raw);
+        const parsed = std.json.parseFromSlice(std.json.Value, gpa, idx_raw, .{ .duplicate_field_behavior = .@"error" }) catch |e| return switch (e) {
+            error.OutOfMemory => error.OutOfMemory,
+            else => error.Malformed,
+        };
+        defer parsed.deinit();
+        if (parsed.value != .object) return error.Malformed;
+        const wm_v = parsed.value.object.get("weight_map") orelse return error.Malformed;
+        if (wm_v != .object) return error.Malformed;
+        const wm = wm_v.object;
+
+        var h = base_h;
+        var cache = bundle.ShardHeaderCache.init(gpa, io, dir, max_folded_hdr_bytes);
+        defer cache.deinit();
+        var any_found = false;
+        var any_missing = false;
+        for (indices) |idx| {
+            for (anchor_tails) |tail| {
+                var cb: [128]u8 = undefined;
+                const canon = std.fmt.bufPrint(&cb, "{s}.{d}.{s}", .{ canon_pfx, idx, tail }) catch return error.Malformed;
+                var kb: [144]u8 = undefined;
+                const alt = std.fmt.bufPrint(&kb, "{s}.{d}.{s}", .{ alt_pfx, idx, tail }) catch return error.Malformed;
+                const match: ?struct { []const u8, []const u8 } = blk: {
+                    if (wm.get(canon)) |fv| {
+                        if (fv != .string) return error.Malformed;
+                        break :blk .{ canon, fv.string };
+                    }
+                    if (wm.get(alt)) |fv| {
+                        if (fv != .string) return error.Malformed;
+                        break :blk .{ alt, fv.string };
+                    }
+                    break :blk null;
+                };
+                if (match) |kv| {
+                    any_found = true;
+                    if (any_missing) return error.Malformed;
+                    const key, const fname = kv;
+                    if (!bundle.isSafeSubPath(fname)) return error.Malformed;
+                    const opened = cache.get(fname) catch |e| return switch (e) {
+                        error.OutOfMemory => error.OutOfMemory,
+                        error.Missing, error.Malformed => error.Malformed,
+                    };
+                    const hit = bundle.hashSafetensorsTensorHeadNamed(io, opened.file, &opened.hdr, key, canon, &h) catch return error.Malformed;
+                    if (!hit) return error.Malformed;
+                } else {
+                    any_missing = true;
+                    if (any_found) return error.Malformed;
+                }
+            }
+        }
+        if (!any_missing) {
+            var out: [32]u8 = undefined;
+            h.final(&out);
+            return out;
+        }
+    } else |e| switch (e) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.FileNotFound => {},
+        else => return error.Malformed,
+    }
+
+    // 3. Single un-indexed `model.safetensors` fallback (e.g. single-file BF16 checkpoint).
+    if (bundle.isRegularFile(io, dir, "model.safetensors")) {
+        var opened = bundle.openSafetensorsHeaderFile(gpa, io, dir, "model.safetensors", max_folded_hdr_bytes) catch |e| return switch (e) {
+            error.OutOfMemory => error.OutOfMemory,
+            error.Missing, error.Malformed => error.Malformed,
+        };
+        defer opened.deinit(io);
+        var h = base_h;
+        var any_found = false;
+        var any_missing = false;
+        for (indices) |idx| {
+            for (anchor_tails) |tail| {
+                var cb: [128]u8 = undefined;
+                const canon = std.fmt.bufPrint(&cb, "{s}.{d}.{s}", .{ canon_pfx, idx, tail }) catch return error.Malformed;
+                var kb: [144]u8 = undefined;
+                const alt = std.fmt.bufPrint(&kb, "{s}.{d}.{s}", .{ alt_pfx, idx, tail }) catch return error.Malformed;
+                const hit = bundle.hashFirstMatchingTensorHead(io, &opened, &.{ canon, alt }, canon, &h) catch return error.Malformed;
+                if (hit) any_found = true else any_missing = true;
+            }
+        }
+        if (!any_missing) {
+            var out: [32]u8 = undefined;
+            h.final(&out);
+            return out;
+        }
+        if (any_found) return error.Malformed;
+    }
+
+    if (per_unit_partial) return error.Malformed;
+    return null;
+}
+
+fn computeInvariantTrunkAnchorSha256(
+    gpa: std.mem.Allocator,
+    io: std.Io,
+    dir: std.Io.Dir,
+    sorted_layers: []const u32,
+) error{ OutOfMemory, Malformed }!?[32]u8 {
+    var base_h = std.crypto.hash.sha2.Sha256.init(.{});
+    base_h.update("sushi-dsv41-base-trunk-v2\n");
+    var len_buf: [8]u8 = undefined;
+    std.mem.writeInt(u64, &len_buf, sorted_layers.len, .little);
+    base_h.update(&len_buf);
+    for (sorted_layers) |li| {
+        var lb: [4]u8 = undefined;
+        std.mem.writeInt(u32, &lb, li, .little);
+        base_h.update(&lb);
+    }
+    return computeInvariantAnchorsDsv41(gpa, io, dir, sorted_layers, .trunk, base_h);
+}
+
+fn computeInvariantDsparkAnchorSha256(
+    gpa: std.mem.Allocator,
+    io: std.Io,
+    dir: std.Io.Dir,
+    n_mtp: u32,
+) error{ OutOfMemory, Malformed }!?[32]u8 {
+    const stages = try gpa.alloc(u32, n_mtp);
+    defer gpa.free(stages);
+    for (stages, 0..) |*slot, si| slot.* = @intCast(si);
+    var base_h = std.crypto.hash.sha2.Sha256.init(.{});
+    base_h.update("sushi-dsv41-base-dspark-v2\n");
+    var n_buf: [4]u8 = undefined;
+    std.mem.writeInt(u32, &n_buf, n_mtp, .little);
+    base_h.update(&n_buf);
+    return computeInvariantAnchorsDsv41(gpa, io, dir, stages, .dspark, base_h);
 }
 
 /// Verified header metadata of `<loop_dir>/folded_trunk.safetensors`.
@@ -911,9 +1182,9 @@ pub fn inspectFoldedTrunk(
     if (adapted.items.len == 0) return .{ .mismatch = "no adapted layers to bind from folded_trunk.safetensors" };
 
     if (pack_dir.len == 0) return .{ .mismatch = "missing base pack directory to verify folded_trunk.safetensors base_trunk_sha256" };
-    const got_base_sha = computeBaseTrunkSha256(gpa, io, pack_dir, adapted.items) catch
+    const base_ok = matchesBaseTrunkSha256(gpa, io, pack_dir, adapted.items, &want_base_sha) catch
         return .{ .mismatch = "could not hash base pack trunk shards for folded_trunk.safetensors" };
-    if (!std.mem.eql(u8, &want_base_sha, &got_base_sha))
+    if (!base_ok)
         return .{ .mismatch = "folded_trunk.safetensors base_trunk_sha256 does not match this pack" };
 
     // Verify every expected tensor key, dtype, shape, and offset for every adapted layer.
@@ -1057,8 +1328,8 @@ pub fn probeFoldedTrunk(
     if (coda_layers != expected_coda or adapted.items.len == 0) return null;
 
     const want_base_sha = parseMetaHex32(md, "base_trunk_sha256") orelse return null;
-    const got_base_sha = computeBaseTrunkSha256(gpa, io, pack_dir, adapted.items) catch return null;
-    if (!std.mem.eql(u8, &want_base_sha, &got_base_sha)) return null;
+    const base_ok = matchesBaseTrunkSha256(gpa, io, pack_dir, adapted.items, &want_base_sha) catch return null;
+    if (!base_ok) return null;
 
     const total_bytes = verifyFoldedTensors(root, adapted.items, geom, rate_n, data_len) orelse return null;
     return .{ .resident_bytes = total_bytes, .rate_n = rate_n };
@@ -1166,8 +1437,14 @@ pub const FoldedDsparkCheck = union(enum) {
     mismatch: []const u8,
 };
 
-/// Fast (`< 1 ms`) deterministic SHA-256 over the pack's base DSpark safetensors JSON headers and file sizes
-/// (`model-mtp-trunk-{si}.safetensors` for `si = 0..n_mtp-1`, or indexed shards via `model.safetensors.index.json`).
+/// Fast (`< 2 ms`) deterministic SHA-256 over the pack's base DSpark stages (`0..n_mtp-1`).
+/// Prefers invariant unquantized, untuned checkpoint anchors (`mtp.{si}.hc_attn_fn` and
+/// `mtp.{si}.hc_ffn_fn`, hashing `(canon_name, dtype, shape, first 4 KB)`) so the digest is:
+/// - **identical** across safetensors `__metadata__` stamps (e.g. `pack_revision: "2.0"`),
+/// - **identical** across MTP STQ bitwidths (`1.75bpw` `k=4`, `2.7bpw` `k=5`, BF16) of the same checkpoint,
+/// - **distinct** across different checkpoints (`1017` vs `1214`) or mutated anchor weights.
+/// Falls back to `v1` shard-header hashing only for synthetic header-only fixtures lacking anchors;
+/// malformed, truncated, partial, or unsafe-path anchor shards fail closed with `error.BaseDsparkMissing`.
 pub fn computeBaseDsparkSha256(
     gpa: std.mem.Allocator,
     io: std.Io,
@@ -1178,6 +1455,53 @@ pub fn computeBaseDsparkSha256(
     var dir = std.Io.Dir.cwd().openDir(io, pack_dir, .{ .iterate = true }) catch return error.BaseDsparkMissing;
     defer dir.close(io);
 
+    if (computeInvariantDsparkAnchorSha256(gpa, io, dir, n_mtp) catch |e| return switch (e) {
+        error.OutOfMemory => error.OutOfMemory,
+        error.Malformed => error.BaseDsparkMissing,
+    }) |digest| {
+        return digest;
+    }
+
+    return computeBaseDsparkSha256V1(gpa, io, dir, n_mtp);
+}
+
+/// Verifies `want` against `pack_dir`'s `v2` invariant DSpark anchor digest first, falling back to
+/// legacy `v1` shard-header verification for already-folded bundles on their exact pack.
+/// Malformed/corrupt anchor shards fail closed without consulting `v1`.
+fn matchesBaseDsparkSha256(
+    gpa: std.mem.Allocator,
+    io: std.Io,
+    pack_dir: []const u8,
+    n_mtp: u32,
+    want: *const [32]u8,
+) error{ BaseDsparkMissing, OutOfMemory }!bool {
+    if (pack_dir.len == 0 or n_mtp == 0) return error.BaseDsparkMissing;
+    var dir = std.Io.Dir.cwd().openDir(io, pack_dir, .{ .iterate = true }) catch return error.BaseDsparkMissing;
+    defer dir.close(io);
+
+    const v2_opt = computeInvariantDsparkAnchorSha256(gpa, io, dir, n_mtp) catch |e| return switch (e) {
+        error.OutOfMemory => error.OutOfMemory,
+        error.Malformed => error.BaseDsparkMissing,
+    };
+    if (v2_opt) |v2| {
+        if (std.mem.eql(u8, &v2, want)) return true;
+        const v1 = computeBaseDsparkSha256V1(gpa, io, dir, n_mtp) catch |e| return switch (e) {
+            error.OutOfMemory => error.OutOfMemory,
+            else => false,
+        };
+        return std.mem.eql(u8, &v1, want);
+    }
+    const v1 = try computeBaseDsparkSha256V1(gpa, io, dir, n_mtp);
+    return std.mem.eql(u8, &v1, want);
+}
+
+/// Legacy `v1` shard-header + file-size SHA-256 over the pack's base DSpark shards (`0..n_mtp-1`).
+fn computeBaseDsparkSha256V1(
+    gpa: std.mem.Allocator,
+    io: std.Io,
+    dir: std.Io.Dir,
+    n_mtp: u32,
+) error{ BaseDsparkMissing, OutOfMemory }![32]u8 {
     var shards: std.ArrayList([]u8) = .empty;
     defer {
         for (shards.items) |s| gpa.free(s);
@@ -1191,10 +1515,10 @@ pub fn computeBaseDsparkSha256(
     for (0..n_mtp) |si| {
         var nb: [48]u8 = undefined;
         const name = std.fmt.bufPrint(&nb, "model-mtp-trunk-{d}.safetensors", .{si}) catch return error.BaseDsparkMissing;
-        _ = dir.statFile(io, name, .{}) catch {
+        if (!bundle.isRegularFile(io, dir, name)) {
             all_per_stage = false;
             break;
-        };
+        }
     }
     if (all_per_stage) {
         for (0..n_mtp) |si| {
@@ -1204,7 +1528,10 @@ pub fn computeBaseDsparkSha256(
         }
     } else if (dir.readFileAlloc(io, "model.safetensors.index.json", gpa, .limited(64 << 20))) |idx_raw| {
         defer gpa.free(idx_raw);
-        const parsed = std.json.parseFromSlice(std.json.Value, gpa, idx_raw, .{}) catch return error.BaseDsparkMissing;
+        const parsed = std.json.parseFromSlice(std.json.Value, gpa, idx_raw, .{ .duplicate_field_behavior = .@"error" }) catch |e| return switch (e) {
+            error.OutOfMemory => error.OutOfMemory,
+            else => error.BaseDsparkMissing,
+        };
         defer parsed.deinit();
         if (parsed.value != .object) return error.BaseDsparkMissing;
         const wm_v = parsed.value.object.get("weight_map") orelse return error.BaseDsparkMissing;
@@ -1239,8 +1566,14 @@ pub fn computeBaseDsparkSha256(
                 try bundle.addUniqueShard(gpa, &shards, &seen, fname);
             }
         }
-    } else |_| {
-        try bundle.collectModelShards(gpa, io, dir, &shards, &seen);
+    } else |e| switch (e) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => {
+            bundle.collectModelShards(gpa, io, dir, &shards, &seen) catch |ce| return switch (ce) {
+                error.OutOfMemory => error.OutOfMemory,
+                else => error.BaseDsparkMissing,
+            };
+        },
     }
     if (shards.items.len == 0) return error.BaseDsparkMissing;
 
@@ -1451,9 +1784,9 @@ pub fn verifyFoldedDspark(
     const used_grams = parseMetaBool(md, "used_grams") orelse return .{ .mismatch = "folded_dspark.safetensors invalid used_grams" };
 
     if (pack_dir.len == 0) return .{ .mismatch = "missing base pack directory to verify folded_dspark.safetensors base_dspark_sha256" };
-    const got_base_sha = computeBaseDsparkSha256(gpa, io, pack_dir, dgeom.n_mtp) catch
+    const base_ok = matchesBaseDsparkSha256(gpa, io, pack_dir, dgeom.n_mtp, &want_base_sha) catch
         return .{ .mismatch = "could not hash base pack DSpark shards for folded_dspark.safetensors" };
-    if (!std.mem.eql(u8, &want_base_sha, &got_base_sha))
+    if (!base_ok)
         return .{ .mismatch = "folded_dspark.safetensors base_dspark_sha256 does not match this pack" };
 
     const total_bytes = verifyFoldedDsparkTensors(root, dgeom, rate_n, has_markov, has_extras, data_len) orelse
@@ -2332,6 +2665,218 @@ test "dsv41 loop: computeBaseTrunkSha256 and inspectFoldedTrunk verify hashes, r
     try tmp.dir.writeFile(io, .{ .sub_path = "pack_idx/model-00002-of-00002.safetensors", .data = s_ffn2 });
     const idx_sha2 = try computeBaseTrunkSha256(a, io, pack_idx_dir, &.{6});
     try testing.expect(!std.mem.eql(u8, &idx_sha1, &idx_sha2));
+}
+
+test "dsv41 loop: computeBaseTrunkSha256 v2 ignores pack_revision metadata and STQ bitwidth changes but detects mutated anchor weights" {
+    const a = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = root_buf[0..try tmp.dir.realPath(io, &root_buf)];
+    try tmp.dir.createDirPath(io, "pack_a");
+    try tmp.dir.createDirPath(io, "pack_b");
+    try tmp.dir.createDirPath(io, "pack_c");
+    try tmp.dir.createDirPath(io, "pack_idx");
+
+    const buildShard = struct {
+        fn make(alloc: std.mem.Allocator, meta_json: []const u8, layer: u32, key_prefix: []const u8, trellis_n: usize, anchor_byte: u8) ![]u8 {
+            const tr_bytes = trellis_n * 2;
+            const hdr = try std.fmt.allocPrint(
+                alloc,
+                "{{\"__metadata__\":{s},\"{s}layers.{d}.hc_attn_fn\":{{\"dtype\":\"F32\",\"shape\":[2,2],\"data_offsets\":[0,16]}},\"{s}layers.{d}.hc_ffn_fn\":{{\"dtype\":\"F32\",\"shape\":[2,2],\"data_offsets\":[16,32]}},\"{s}layers.{d}.attn.wq_a.trellis\":{{\"dtype\":\"U16\",\"shape\":[1,1,{d}],\"data_offsets\":[32,{d}]}}}}",
+                .{ meta_json, key_prefix, layer, key_prefix, layer, key_prefix, layer, trellis_n, 32 + tr_bytes },
+            );
+            defer alloc.free(hdr);
+            const out = try alloc.alloc(u8, 8 + hdr.len + 32 + tr_bytes);
+            std.mem.writeInt(u64, out[0..8], hdr.len, .little);
+            @memcpy(out[8 .. 8 + hdr.len], hdr);
+            @memset(out[8 + hdr.len ..], anchor_byte);
+            // Put distinct trellis payload bytes so ignoring them is genuinely tested.
+            @memset(out[8 + hdr.len + 32 ..], @as(u8, @truncate(trellis_n)));
+            return out;
+        }
+    }.make;
+
+    // pack_a: unstamped 2.7bpw (trellis_n=48)
+    const a_l6 = try buildShard(a, "{\"k\":\"6\"}", 6, "", 48, 0x11);
+    defer a.free(a_l6);
+    try tmp.dir.writeFile(io, .{ .sub_path = "pack_a/model-trunk-06.safetensors", .data = a_l6 });
+
+    // pack_b: stamped pack_revision="2.0" + different STQ bitwidth (1.75bpw, trellis_n=32) + model.layers prefix
+    const b_l6 = try buildShard(a, "{\"k\":\"4\",\"pack_revision\":\"2.0\"}", 6, "model.", 32, 0x11);
+    defer a.free(b_l6);
+    try tmp.dir.writeFile(io, .{ .sub_path = "pack_b/model-trunk-06.safetensors", .data = b_l6 });
+
+    // pack_c: same metadata & trellis_n as pack_a, but mutated anchor weights (0x12)
+    const c_l6 = try buildShard(a, "{\"k\":\"6\"}", 6, "", 48, 0x12);
+    defer a.free(c_l6);
+    try tmp.dir.writeFile(io, .{ .sub_path = "pack_c/model-trunk-06.safetensors", .data = c_l6 });
+
+    // pack_idx: indexed layout with same anchor bytes & different metadata/trellis
+    try tmp.dir.writeFile(io, .{ .sub_path = "pack_idx/shard.safetensors", .data = b_l6 });
+    try tmp.dir.writeFile(io, .{ .sub_path = "pack_idx/model.safetensors.index.json", .data = "{\"weight_map\":{\"model.layers.6.hc_attn_fn\":\"shard.safetensors\",\"model.layers.6.hc_ffn_fn\":\"shard.safetensors\"}}" });
+
+    const dir_a = try std.fs.path.join(a, &.{ root, "pack_a" });
+    defer a.free(dir_a);
+    const dir_b = try std.fs.path.join(a, &.{ root, "pack_b" });
+    defer a.free(dir_b);
+    const dir_c = try std.fs.path.join(a, &.{ root, "pack_c" });
+    defer a.free(dir_c);
+    const dir_idx = try std.fs.path.join(a, &.{ root, "pack_idx" });
+    defer a.free(dir_idx);
+
+    const sha_a = try computeBaseTrunkSha256(a, io, dir_a, &.{6});
+    const sha_b = try computeBaseTrunkSha256(a, io, dir_b, &.{6});
+    const sha_c = try computeBaseTrunkSha256(a, io, dir_c, &.{6});
+    const sha_idx = try computeBaseTrunkSha256(a, io, dir_idx, &.{6});
+
+    try testing.expectEqualSlices(u8, &sha_a, &sha_b);
+    try testing.expectEqualSlices(u8, &sha_a, &sha_idx);
+    try testing.expect(!std.mem.eql(u8, &sha_a, &sha_c));
+
+    // Single un-indexed model.safetensors produces the exact same v2 digest.
+    try tmp.dir.createDirPath(io, "pack_single");
+    try tmp.dir.writeFile(io, .{ .sub_path = "pack_single/model.safetensors", .data = a_l6 });
+    const dir_single = try std.fs.path.join(a, &.{ root, "pack_single" });
+    defer a.free(dir_single);
+    const sha_single = try computeBaseTrunkSha256(a, io, dir_single, &.{6});
+    try testing.expectEqualSlices(u8, &sha_a, &sha_single);
+
+    // matchesBaseTrunkSha256 accepts BOTH v2 and legacy v1 on pack_a, while rejecting mutated anchor bytes on v2.
+    var dir_a_h = try tmp.dir.openDir(io, "pack_a", .{ .iterate = true });
+    defer dir_a_h.close(io);
+    const sha_a_v1 = try computeBaseTrunkSha256V1(a, io, dir_a_h, &.{6});
+    try testing.expect(!std.mem.eql(u8, &sha_a, &sha_a_v1));
+    try testing.expect(try matchesBaseTrunkSha256(a, io, dir_a, &.{6}, &sha_a));
+    try testing.expect(try matchesBaseTrunkSha256(a, io, dir_a, &.{6}, &sha_a_v1));
+    try testing.expect(!(try matchesBaseTrunkSha256(a, io, dir_c, &.{6}, &sha_a)));
+
+    // Fail-closed: truncated anchor payload, partial anchors, and unsafe weight_map paths MUST NOT silently fall back to v1!
+    try tmp.dir.createDirPath(io, "pack_trunc");
+    const dir_trunc = try std.fs.path.join(a, &.{ root, "pack_trunc" });
+    defer a.free(dir_trunc);
+    // Truncating into hc_ffn_fn (payload bytes [16..32], followed by trellis_n*2 bytes) must fail closed.
+    const trunc_into_anchor = a_l6[0 .. a_l6.len - 48 * 2 - 4];
+    try tmp.dir.writeFile(io, .{ .sub_path = "pack_trunc/model-trunk-06.safetensors", .data = trunc_into_anchor });
+    try expectError(error.BaseTrunkMissing, computeBaseTrunkSha256(a, io, dir_trunc, &.{6}));
+    try expectError(error.BaseTrunkMissing, matchesBaseTrunkSha256(a, io, dir_trunc, &.{6}, &sha_a));
+
+    try tmp.dir.createDirPath(io, "pack_partial");
+    const hdr_partial = "{\"layers.6.hc_attn_fn\":{\"dtype\":\"F32\",\"shape\":[2,2],\"data_offsets\":[0,16]}}";
+    const part_buf = try a.alloc(u8, 8 + hdr_partial.len + 16);
+    defer a.free(part_buf);
+    std.mem.writeInt(u64, part_buf[0..8], hdr_partial.len, .little);
+    @memcpy(part_buf[8 .. 8 + hdr_partial.len], hdr_partial);
+    @memset(part_buf[8 + hdr_partial.len ..], 0x11);
+    try tmp.dir.writeFile(io, .{ .sub_path = "pack_partial/model-trunk-06.safetensors", .data = part_buf });
+    const dir_partial = try std.fs.path.join(a, &.{ root, "pack_partial" });
+    defer a.free(dir_partial);
+    try expectError(error.BaseTrunkMissing, computeBaseTrunkSha256(a, io, dir_partial, &.{6}));
+
+    try tmp.dir.createDirPath(io, "pack_unsafe");
+    try tmp.dir.writeFile(io, .{ .sub_path = "pack_unsafe/model.safetensors.index.json", .data = "{\"weight_map\":{\"layers.6.hc_attn_fn\":\"../pack_a/model-trunk-06.safetensors\",\"layers.6.hc_ffn_fn\":\"../pack_a/model-trunk-06.safetensors\"}}" });
+    const dir_unsafe = try std.fs.path.join(a, &.{ root, "pack_unsafe" });
+    defer a.free(dir_unsafe);
+    try expectError(error.BaseTrunkMissing, computeBaseTrunkSha256(a, io, dir_unsafe, &.{6}));
+
+    // OOM safety across both per-layer and indexed v2 paths (zero leaked fds or headers).
+    try testing.checkAllAllocationFailures(a, struct {
+        fn run(gpa: std.mem.Allocator, io_: std.Io, d_per: []const u8, d_idx: []const u8) !void {
+            _ = try computeBaseTrunkSha256(gpa, io_, d_per, &.{6});
+            _ = try computeBaseTrunkSha256(gpa, io_, d_idx, &.{6});
+        }
+    }.run, .{ io, dir_a, dir_idx });
+}
+
+test "dsv41 loop: computeBaseDsparkSha256 v2 ignores pack_revision and MTP bitwidth changes, detects mutations, and keeps legacy v1 compat" {
+    const a = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = root_buf[0..try tmp.dir.realPath(io, &root_buf)];
+    try tmp.dir.createDirPath(io, "dp_a");
+    try tmp.dir.createDirPath(io, "dp_b");
+    try tmp.dir.createDirPath(io, "dp_c");
+    try tmp.dir.createDirPath(io, "dp_idx");
+
+    const buildMtp = struct {
+        fn make(alloc: std.mem.Allocator, meta_json: []const u8, stage: u32, trellis_n: usize, anchor_byte: u8) ![]u8 {
+            const tr_bytes = trellis_n * 2;
+            const hdr = try std.fmt.allocPrint(
+                alloc,
+                "{{\"__metadata__\":{s},\"mtp.{d}.hc_attn_fn\":{{\"dtype\":\"F32\",\"shape\":[2,2],\"data_offsets\":[0,16]}},\"mtp.{d}.hc_ffn_fn\":{{\"dtype\":\"F32\",\"shape\":[2,2],\"data_offsets\":[16,32]}},\"mtp.{d}.attn.wq_a.trellis\":{{\"dtype\":\"U16\",\"shape\":[1,1,{d}],\"data_offsets\":[32,{d}]}}}}",
+                .{ meta_json, stage, stage, stage, trellis_n, 32 + tr_bytes },
+            );
+            defer alloc.free(hdr);
+            const out = try alloc.alloc(u8, 8 + hdr.len + 32 + tr_bytes);
+            std.mem.writeInt(u64, out[0..8], hdr.len, .little);
+            @memcpy(out[8 .. 8 + hdr.len], hdr);
+            @memset(out[8 + hdr.len ..], anchor_byte);
+            @memset(out[8 + hdr.len + 32 ..], @as(u8, @truncate(trellis_n)));
+            return out;
+        }
+    }.make;
+
+    // dp_a: 2.7bpw (k=5, trellis_n=80) unstamped; dp_b: 1.75bpw (k=4, trellis_n=64) stamped pack_revision=2.0
+    const a0 = try buildMtp(a, "{\"k\":\"5\"}", 0, 80, 0x41);
+    defer a.free(a0);
+    const a1 = try buildMtp(a, "{\"k\":\"5\"}", 1, 80, 0x42);
+    defer a.free(a1);
+    const b0 = try buildMtp(a, "{\"k\":\"4\",\"pack_revision\":\"2.0\"}", 0, 64, 0x41);
+    defer a.free(b0);
+    const b1 = try buildMtp(a, "{\"k\":\"4\",\"pack_revision\":\"2.0\"}", 1, 64, 0x42);
+    defer a.free(b1);
+    const c1 = try buildMtp(a, "{\"k\":\"5\"}", 1, 80, 0x43);
+    defer a.free(c1);
+
+    try tmp.dir.writeFile(io, .{ .sub_path = "dp_a/model-mtp-trunk-0.safetensors", .data = a0 });
+    try tmp.dir.writeFile(io, .{ .sub_path = "dp_a/model-mtp-trunk-1.safetensors", .data = a1 });
+    try tmp.dir.writeFile(io, .{ .sub_path = "dp_b/model-mtp-trunk-0.safetensors", .data = b0 });
+    try tmp.dir.writeFile(io, .{ .sub_path = "dp_b/model-mtp-trunk-1.safetensors", .data = b1 });
+    try tmp.dir.writeFile(io, .{ .sub_path = "dp_c/model-mtp-trunk-0.safetensors", .data = a0 });
+    try tmp.dir.writeFile(io, .{ .sub_path = "dp_c/model-mtp-trunk-1.safetensors", .data = c1 });
+
+    // dp_idx: BF16-style indexed layout
+    try tmp.dir.writeFile(io, .{ .sub_path = "dp_idx/s0.safetensors", .data = b0 });
+    try tmp.dir.writeFile(io, .{ .sub_path = "dp_idx/s1.safetensors", .data = b1 });
+    try tmp.dir.writeFile(io, .{ .sub_path = "dp_idx/model.safetensors.index.json", .data = "{\"weight_map\":{\"mtp.0.hc_attn_fn\":\"s0.safetensors\",\"mtp.0.hc_ffn_fn\":\"s0.safetensors\",\"mtp.1.hc_attn_fn\":\"s1.safetensors\",\"mtp.1.hc_ffn_fn\":\"s1.safetensors\"}}" });
+
+    const dir_a = try std.fs.path.join(a, &.{ root, "dp_a" });
+    defer a.free(dir_a);
+    const dir_b = try std.fs.path.join(a, &.{ root, "dp_b" });
+    defer a.free(dir_b);
+    const dir_c = try std.fs.path.join(a, &.{ root, "dp_c" });
+    defer a.free(dir_c);
+    const dir_idx = try std.fs.path.join(a, &.{ root, "dp_idx" });
+    defer a.free(dir_idx);
+
+    const sha_a = try computeBaseDsparkSha256(a, io, dir_a, 2);
+    const sha_b = try computeBaseDsparkSha256(a, io, dir_b, 2);
+    const sha_c = try computeBaseDsparkSha256(a, io, dir_c, 2);
+    const sha_idx = try computeBaseDsparkSha256(a, io, dir_idx, 2);
+
+    try testing.expectEqualSlices(u8, &sha_a, &sha_b);
+    try testing.expectEqualSlices(u8, &sha_a, &sha_idx);
+    try testing.expect(!std.mem.eql(u8, &sha_a, &sha_c));
+
+    // Legacy v1 digest still matches on exact pack dp_a, while v2 rejects mutated dp_c.
+    var dir_a_h = try tmp.dir.openDir(io, "dp_a", .{ .iterate = true });
+    defer dir_a_h.close(io);
+    const sha_a_v1 = try computeBaseDsparkSha256V1(a, io, dir_a_h, 2);
+    try testing.expect(!std.mem.eql(u8, &sha_a, &sha_a_v1));
+    try testing.expect(try matchesBaseDsparkSha256(a, io, dir_a, 2, &sha_a));
+    try testing.expect(try matchesBaseDsparkSha256(a, io, dir_a, 2, &sha_a_v1));
+    try testing.expect(!(try matchesBaseDsparkSha256(a, io, dir_c, 2, &sha_a)));
+
+    // Truncated MTP anchor fails closed (no silent v1 fallback).
+    try tmp.dir.createDirPath(io, "dp_trunc");
+    try tmp.dir.writeFile(io, .{ .sub_path = "dp_trunc/model-mtp-trunk-0.safetensors", .data = a0 });
+    try tmp.dir.writeFile(io, .{ .sub_path = "dp_trunc/model-mtp-trunk-1.safetensors", .data = a1[0 .. a1.len - 80 * 2 - 4] });
+    const dir_trunc = try std.fs.path.join(a, &.{ root, "dp_trunc" });
+    defer a.free(dir_trunc);
+    try expectError(error.BaseDsparkMissing, computeBaseDsparkSha256(a, io, dir_trunc, 2));
 }
 
 test "dsv41 loop: parseEarlyExitCos validates default-off, (0, 1) active range, and invalid inputs" {

@@ -307,18 +307,32 @@ pub fn parseSafetensorsHeaderMemory(
     };
 }
 
-/// Reads and parses a safetensors header JSON object from a file without reading the tensor body.
+pub const OpenedSafetensors = struct {
+    file: std.Io.File,
+    hdr: SafetensorsHeader,
+
+    pub fn deinit(self: *OpenedSafetensors, io: std.Io) void {
+        self.file.close(io);
+        self.hdr.deinit();
+        self.* = undefined;
+    }
+};
+
+/// Returns true iff `sub_path` is a safe relative sub-path inside `dir` pointing to a regular file.
+pub fn isRegularFile(io: std.Io, dir: std.Io.Dir, sub_path: []const u8) bool {
+    if (!isSafeSubPath(sub_path)) return false;
+    const st = dir.statFile(io, sub_path, .{}) catch return false;
+    return st.kind == .file;
+}
+
+/// Parses a safetensors header JSON object from an already-open regular file `f`.
 /// Keeps `raw_hdr` alive so callers can inspect or SHA-256 the exact header bytes.
-pub fn readSafetensorsHeaderFile(
+pub fn readSafetensorsHeaderFromOpenFile(
     gpa: std.mem.Allocator,
     io: std.Io,
-    dir: std.Io.Dir,
-    sub_path: []const u8,
+    f: std.Io.File,
     max_hdr_bytes: u64,
 ) error{ Missing, Malformed, OutOfMemory }!SafetensorsHeader {
-    if (!isSafeSubPath(sub_path)) return error.Missing;
-    const f = dir.openFile(io, sub_path, .{}) catch return error.Missing;
-    defer f.close(io);
     const st = f.stat(io) catch return error.Missing;
     if (st.kind != .file or st.size < 8) return error.Malformed;
     var hdr_len_buf: [8]u8 = undefined;
@@ -344,6 +358,77 @@ pub fn readSafetensorsHeaderFile(
         .file_size = st.size,
     };
 }
+
+/// Opens `sub_path` inside `dir` once (rejecting path traversal and non-regular files),
+/// parses its safetensors header JSON (rejecting duplicate keys), and keeps the open file
+/// handle paired with the parsed header so subsequent payload reads have no TOCTOU window.
+pub fn openSafetensorsHeaderFile(
+    gpa: std.mem.Allocator,
+    io: std.Io,
+    dir: std.Io.Dir,
+    sub_path: []const u8,
+    max_hdr_bytes: u64,
+) error{ Missing, Malformed, OutOfMemory }!OpenedSafetensors {
+    if (!isSafeSubPath(sub_path)) return error.Missing;
+    const f = dir.openFile(io, sub_path, .{}) catch return error.Missing;
+    errdefer f.close(io);
+    const hdr = try readSafetensorsHeaderFromOpenFile(gpa, io, f, max_hdr_bytes);
+    return .{ .file = f, .hdr = hdr };
+}
+
+/// Reads and parses a safetensors header JSON object from a file without reading the tensor body.
+/// Keeps `raw_hdr` alive so callers can inspect or SHA-256 the exact header bytes.
+pub fn readSafetensorsHeaderFile(
+    gpa: std.mem.Allocator,
+    io: std.Io,
+    dir: std.Io.Dir,
+    sub_path: []const u8,
+    max_hdr_bytes: u64,
+) error{ Missing, Malformed, OutOfMemory }!SafetensorsHeader {
+    if (!isSafeSubPath(sub_path)) return error.Missing;
+    const f = dir.openFile(io, sub_path, .{}) catch return error.Missing;
+    defer f.close(io);
+    return readSafetensorsHeaderFromOpenFile(gpa, io, f, max_hdr_bytes);
+}
+
+/// Caches opened safetensors files + parsed headers by relative filename inside one `dir`
+/// so multi-anchor fingerprints parse each shard header at most once without reopening.
+pub const ShardHeaderCache = struct {
+    gpa: std.mem.Allocator,
+    io: std.Io,
+    dir: std.Io.Dir,
+    max_hdr_bytes: u64,
+    map: std.StringHashMap(OpenedSafetensors),
+
+    pub fn init(gpa: std.mem.Allocator, io: std.Io, dir: std.Io.Dir, max_hdr_bytes: u64) ShardHeaderCache {
+        return .{
+            .gpa = gpa,
+            .io = io,
+            .dir = dir,
+            .max_hdr_bytes = max_hdr_bytes,
+            .map = std.StringHashMap(OpenedSafetensors).init(gpa),
+        };
+    }
+
+    pub fn deinit(self: *ShardHeaderCache) void {
+        var it = self.map.iterator();
+        while (it.next()) |kv| {
+            kv.value_ptr.deinit(self.io);
+            self.gpa.free(kv.key_ptr.*);
+        }
+        self.map.deinit();
+    }
+
+    pub fn get(self: *ShardHeaderCache, fname: []const u8) error{ Missing, Malformed, OutOfMemory }!*const OpenedSafetensors {
+        if (self.map.getPtr(fname)) |ptr| return ptr;
+        try self.map.ensureUnusedCapacity(1);
+        var opened = try openSafetensorsHeaderFile(self.gpa, self.io, self.dir, fname, self.max_hdr_bytes);
+        errdefer opened.deinit(self.io);
+        const k_owned = try self.gpa.dupe(u8, fname);
+        self.map.putAssumeCapacity(k_owned, opened);
+        return self.map.getPtr(k_owned).?;
+    }
+};
 
 pub const TensorHeader = struct {
     dtype: []const u8,
@@ -505,6 +590,70 @@ pub fn collectModelShards(
         if (!std.mem.startsWith(u8, e.name, "model") or !std.mem.endsWith(u8, e.name, ".safetensors")) continue;
         try addUniqueShard(gpa, shards, seen, e.name);
     }
+}
+
+/// Byte prefix length hashed per invariant anchor tensor in base-trunk fingerprinting.
+/// Matches `loop_spec` weight probes so startup stays fast (`< 1-2 ms`).
+pub const anchor_head_bytes: usize = 4096;
+
+/// If `key` exists in `hdr`, validates its tensor header bounds, reads up to `anchor_head_bytes`
+/// from its payload start in open file `f`, and feeds `(canon_name, dtype, shape, sample)` into `h`.
+/// Strictly ignores `__metadata__`, `data_offsets`, and file size so metadata stamps (e.g.
+/// `pack_revision`) and STQ bitwidth changes on other tensors never affect the digest.
+/// Returns `false` when `key` is absent from `hdr`.
+pub fn hashSafetensorsTensorHeadNamed(
+    io: std.Io,
+    f: std.Io.File,
+    hdr: *const SafetensorsHeader,
+    key: []const u8,
+    canon_name: []const u8,
+    h: *std.crypto.hash.sha2.Sha256,
+) error{ Missing, Malformed }!bool {
+    const val = hdr.object().get(key) orelse return false;
+    const th = parseTensorHeader(val, hdr.data_len) catch return error.Malformed;
+    const total_bytes = th.end - th.start;
+    const sample_len = @min(total_bytes, anchor_head_bytes);
+    var sample_buf: [anchor_head_bytes]u8 = undefined;
+    if (sample_len > 0) {
+        const pos = std.math.add(u64, @intCast(hdr.data_start), @intCast(th.start)) catch return error.Malformed;
+        const end_pos = std.math.add(u64, pos, sample_len) catch return error.Malformed;
+        if (end_pos > hdr.file_size) return error.Malformed;
+        const got = f.readPositionalAll(io, sample_buf[0..sample_len], pos) catch return error.Missing;
+        if (got != sample_len) return error.Malformed;
+    }
+    var len_buf: [8]u8 = undefined;
+    std.mem.writeInt(u64, &len_buf, canon_name.len, .little);
+    h.update(&len_buf);
+    h.update(canon_name);
+    std.mem.writeInt(u64, &len_buf, th.dtype.len, .little);
+    h.update(&len_buf);
+    h.update(th.dtype);
+    std.mem.writeInt(u64, &len_buf, th.ndim, .little);
+    h.update(&len_buf);
+    for (0..th.ndim) |i| {
+        std.mem.writeInt(u64, &len_buf, th.shape[i], .little);
+        h.update(&len_buf);
+    }
+    std.mem.writeInt(u64, &len_buf, sample_len, .little);
+    h.update(&len_buf);
+    h.update(sample_buf[0..sample_len]);
+    return true;
+}
+
+/// Probes `candidate_keys` in order inside `st`; hashes the first present key under `canon_name`.
+/// Returns `false` when no candidate key exists, and propagates `error.Missing`/`error.Malformed`
+/// if a present key fails header validation or payload reading.
+pub fn hashFirstMatchingTensorHead(
+    io: std.Io,
+    st: *const OpenedSafetensors,
+    candidate_keys: []const []const u8,
+    canon_name: []const u8,
+    h: *std.crypto.hash.sha2.Sha256,
+) error{ Missing, Malformed }!bool {
+    for (candidate_keys) |key| {
+        if (try hashSafetensorsTensorHeadNamed(io, st.file, &st.hdr, key, canon_name, h)) return true;
+    }
+    return false;
 }
 
 /// Sorts shard filenames lexicographically and feeds each shard's `(name_len, name, file_size, hdr_len, hdr)`
@@ -701,4 +850,129 @@ test "loop_bundle: metaF32 rejects f64 values that overflow f32 to infinity" {
     try testing.expectEqual(@as(?f32, null), metaF32(obj, "neg_ovf"));
     try testing.expectEqual(@as(?f32, null), metaF32(obj, "nan"));
     try testing.expectEqual(@as(?f32, null), metaF32(obj, "inf"));
+}
+
+test "loop_bundle: openSafetensorsHeaderFile, ShardHeaderCache, and hashSafetensorsTensorHeadNamed validate bounds, truncation, and OOM" {
+    const a = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const makeSt = struct {
+        fn build(alloc: std.mem.Allocator, hdr_json: []const u8, payload: []const u8) ![]u8 {
+            const out = try alloc.alloc(u8, 8 + hdr_json.len + payload.len);
+            std.mem.writeInt(u64, out[0..8], hdr_json.len, .little);
+            @memcpy(out[8 .. 8 + hdr_json.len], hdr_json);
+            @memcpy(out[8 + hdr_json.len ..], payload);
+            return out;
+        }
+    }.build;
+
+    // 1. Tensor larger than anchor_head_bytes (4096): mutation at byte 4095 changes digest, byte 4096 does not.
+    const big_len = anchor_head_bytes + 64;
+    const body_a = try a.alloc(u8, big_len);
+    defer a.free(body_a);
+    @memset(body_a, 0x33);
+    const hdr_big = try std.fmt.allocPrint(
+        a,
+        "{{\"__metadata__\":{{\"k\":\"4\"}},\"layers.0.anchor\":{{\"dtype\":\"U8\",\"shape\":[{d}],\"data_offsets\":[0,{d}]}}}}",
+        .{ big_len, big_len },
+    );
+    defer a.free(hdr_big);
+    const st_a = try makeSt(a, hdr_big, body_a);
+    defer a.free(st_a);
+    try tmp.dir.writeFile(io, .{ .sub_path = "a.safetensors", .data = st_a });
+
+    const body_tail_mut = try a.dupe(u8, body_a);
+    defer a.free(body_tail_mut);
+    body_tail_mut[anchor_head_bytes] = 0x99; // past 4096 head
+    const hdr_big_b = try std.fmt.allocPrint(
+        a,
+        "{{\"__metadata__\":{{\"k\":\"6\",\"pack_revision\":\"2.0\"}},\"model.layers.0.anchor\":{{\"dtype\":\"U8\",\"shape\":[{d}],\"data_offsets\":[0,{d}]}}}}",
+        .{ big_len, big_len },
+    );
+    defer a.free(hdr_big_b);
+    const st_b = try makeSt(a, hdr_big_b, body_tail_mut);
+    defer a.free(st_b);
+    try tmp.dir.writeFile(io, .{ .sub_path = "b.safetensors", .data = st_b });
+
+    const body_head_mut = try a.dupe(u8, body_a);
+    defer a.free(body_head_mut);
+    body_head_mut[anchor_head_bytes - 1] = 0x77; // last byte inside 4096 head
+    const st_c = try makeSt(a, hdr_big, body_head_mut);
+    defer a.free(st_c);
+    try tmp.dir.writeFile(io, .{ .sub_path = "c.safetensors", .data = st_c });
+
+    const hashOne = struct {
+        fn run(alloc: std.mem.Allocator, io_: std.Io, dir: std.Io.Dir, fname: []const u8, keys: []const []const u8) ![32]u8 {
+            var opened = try openSafetensorsHeaderFile(alloc, io_, dir, fname, 1 << 20);
+            defer opened.deinit(io_);
+            var h = std.crypto.hash.sha2.Sha256.init(.{});
+            const hit = try hashFirstMatchingTensorHead(io_, &opened, keys, "layers.0.anchor", &h);
+            try testing.expect(hit);
+            var out: [32]u8 = undefined;
+            h.final(&out);
+            return out;
+        }
+    }.run;
+
+    const keys = [_][]const u8{ "layers.0.anchor", "model.layers.0.anchor" };
+    const da = try hashOne(a, io, tmp.dir, "a.safetensors", &keys);
+    const db = try hashOne(a, io, tmp.dir, "b.safetensors", &keys);
+    const dc = try hashOne(a, io, tmp.dir, "c.safetensors", &keys);
+    try testing.expectEqualSlices(u8, &da, &db);
+    try testing.expect(!std.mem.eql(u8, &da, &dc));
+
+    // Absent key returns false without error.
+    {
+        var opened = try openSafetensorsHeaderFile(a, io, tmp.dir, "a.safetensors", 1 << 20);
+        defer opened.deinit(io);
+        var h = std.crypto.hash.sha2.Sha256.init(.{});
+        try testing.expect(!(try hashSafetensorsTensorHeadNamed(io, opened.file, &opened.hdr, "missing.key", "missing.key", &h)));
+    }
+
+    // 2. Rejects malformed headers, reversed/oob offsets, truncated payload, duplicate keys, non-regular files, and traversal.
+    const bad_cases = [_][]const u8{
+        "{\"w\":{\"dtype\":\"F32\",\"shape\":[2],\"data_offsets\":[8,0]}}", // lo > hi
+        "{\"w\":{\"dtype\":\"F32\",\"shape\":[2],\"data_offsets\":[0,16]}}", // span != shape*dtype
+        "{\"w\":{\"dtype\":\"F32\",\"shape\":[4],\"data_offsets\":[0,16]}}", // hi > data_len (payload is 8 B)
+        "{\"w\":{\"dtype\":\"F32\",\"shape\":[0],\"data_offsets\":[0,0]}}", // zero dim
+        "{\"w\":{\"dtype\":\"NOPE\",\"shape\":[2],\"data_offsets\":[0,8]}}", // unknown dtype
+    };
+    for (bad_cases, 0..) |bad_hdr, idx| {
+        var nb: [32]u8 = undefined;
+        const fname = try std.fmt.bufPrint(&nb, "bad_{d}.safetensors", .{idx});
+        const raw = try makeSt(a, bad_hdr, &.{ 1, 2, 3, 4, 5, 6, 7, 8 });
+        defer a.free(raw);
+        try tmp.dir.writeFile(io, .{ .sub_path = fname, .data = raw });
+        var opened = try openSafetensorsHeaderFile(a, io, tmp.dir, fname, 1 << 20);
+        defer opened.deinit(io);
+        var h = std.crypto.hash.sha2.Sha256.init(.{});
+        try expectError(error.Malformed, hashSafetensorsTensorHeadNamed(io, opened.file, &opened.hdr, "w", "w", &h));
+    }
+
+    // Duplicate JSON keys rejected at open.
+    const dup_st = try makeSt(a, "{\"w\":{\"dtype\":\"U8\",\"shape\":[4],\"data_offsets\":[0,4]},\"w\":{\"dtype\":\"U8\",\"shape\":[4],\"data_offsets\":[0,4]}}", &.{ 1, 2, 3, 4 });
+    defer a.free(dup_st);
+    try tmp.dir.writeFile(io, .{ .sub_path = "dup.safetensors", .data = dup_st });
+    try expectError(error.Malformed, openSafetensorsHeaderFile(a, io, tmp.dir, "dup.safetensors", 1 << 20));
+
+    // Directory / traversal rejected.
+    try tmp.dir.createDirPath(io, "dir_as_file");
+    try testing.expect(!isRegularFile(io, tmp.dir, "dir_as_file"));
+    try testing.expect(!isRegularFile(io, tmp.dir, "../escape"));
+    try expectError(error.Malformed, openSafetensorsHeaderFile(a, io, tmp.dir, "dir_as_file", 1 << 20));
+    try expectError(error.Missing, openSafetensorsHeaderFile(a, io, tmp.dir, "../escape", 1 << 20));
+
+    // 3. ShardHeaderCache reuses entries and releases every fd/header on every OOM path.
+    try testing.checkAllAllocationFailures(a, struct {
+        fn run(gpa: std.mem.Allocator, io_: std.Io, dir: std.Io.Dir) !void {
+            var cache = ShardHeaderCache.init(gpa, io_, dir, 1 << 20);
+            defer cache.deinit();
+            const p1 = try cache.get("a.safetensors");
+            const p2 = try cache.get("a.safetensors");
+            try testing.expectEqual(p1, p2);
+            _ = try cache.get("b.safetensors");
+        }
+    }.run, .{ io, tmp.dir });
 }
