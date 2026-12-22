@@ -1,6 +1,6 @@
 //! Per-model settings (`~/.sushi/model-settings.json`): context size, KV
 //! quant, MTP and `preserve_thinking` that follow the MODEL, applied at every load construction
-//! site. Keyed by the model's absolute path.
+//! site. Keyed by the model's absolute path, or `org/name` for a Hugging Face cache snapshot.
 //! The app edits the file; the server owns applying it. A malformed file is
 //! logged and treated as empty: a settings typo must never stop a load.
 const std = @import("std");
@@ -260,8 +260,24 @@ test "model_settings: a Hugging Face snapshot reads the section keyed by its rep
     try t.expectEqual(@as(?u32, 128), s.lookup("/hub/models--org--name/snapshots/rev3").ctx_size);
     // The repo id splits at the first `--`: a name may hold one.
     try t.expectEqual(@as(?u32, 256), s.lookup("/hub/models--org--na--me/snapshots/r").ctx_size);
-    // A folder that only looks like the id, or no snapshot of a repo, reads nothing.
-    for ([_][]const u8{ "/m/org/name", "/hub/models--org--name", "/hub/models--org--name/snapshots", "/hub/models--other--name/snapshots/rev1", "/hub/models--org/snapshots/rev1" }) |other| {
+    // A folder that only looks like the id, or no valid snapshot of an absolute repo path, reads nothing.
+    for ([_][]const u8{
+        "/m/org/name",
+        "/hub/models--org--name",
+        "/hub/models--org--name/snapshots",
+        "/hub/models--org--name/snapshots/.",
+        "/hub/models--org--name/snapshots/..",
+        "/hub/models--org--name/snapshots/rev1/sub",
+        "models--org--name/snapshots/rev1",
+        "/hub/models--other--name/snapshots/rev1",
+        "/hub/models--org/snapshots/rev1",
+        "/hub/models----name/snapshots/rev1",
+        "/hub/models--org--/snapshots/rev1",
+        "/hub/models--..--name/snapshots/rev1",
+        "/hub/models--org--../snapshots/rev1",
+        "/hub/models--.--name/snapshots/rev1",
+        "/hub/models--org--./snapshots/rev1",
+    }) |other| {
         try t.expect(s.lookup(other).isEmpty());
         try t.expect(modelObject(&s, other) == null);
     }
@@ -278,20 +294,34 @@ test "model_settings: writeEdits keys a Hugging Face snapshot's new section by i
     const path = try std.fmt.bufPrint(&path_buf, "{s}/model-settings.json", .{dir});
     try tmp.dir.writeFile(io, .{ .sub_path = "model-settings.json", .data = "{\"/hub/models--old--pack/snapshots/a\":{\"ctx_size\":64}}" });
 
-    try writeEdits(t.allocator, io, path, "/hub/models--org--name/snapshots/rev1", &.{.{ .key = "ctx_size", .value = .{ .integer = 128 } }});
+    // Clearing a key when no section exists creates no empty repo-id section.
+    try writeEdits(t.allocator, io, path, "/hub/models--org--name/snapshots/rev1/", &.{.{ .key = "ctx_size", .value = null }});
+    try writeEdits(t.allocator, io, path, "/hub/models--org--name/snapshots/rev1/", &.{.{ .key = "ctx_size", .value = .{ .integer = 128 } }});
     try writeEdits(t.allocator, io, path, "/hub/models--org--name/snapshots/rev2", &.{.{ .key = "mtp", .value = .{ .bool = false } }});
     try writeEdits(t.allocator, io, path, "/hub/models--old--pack/snapshots/a", &.{.{ .key = "ctx_size", .value = .{ .integer = 256 } }});
-    var s = load(t.allocator, io, path);
-    defer s.deinit();
-    const root = s.parsed.?.value.object;
-    try t.expectEqual(@as(usize, 2), root.count());
-    try t.expect(root.get("org/name") != null);
-    const o = s.lookup("/hub/models--org--name/snapshots/rev9");
-    try t.expectEqual(@as(?u32, 128), o.ctx_size);
-    try t.expectEqual(@as(?bool, false), o.mtp);
-    // A section the file already keys by the path is the one edited: one model never has two.
-    try t.expectEqual(@as(?u32, 256), s.lookup("/hub/models--old--pack/snapshots/a").ctx_size);
-    try t.expect(s.lookup("/hub/models--old--pack/snapshots/b").isEmpty());
+    {
+        var s = load(t.allocator, io, path);
+        defer s.deinit();
+        const root = s.parsed.?.value.object;
+        try t.expectEqual(@as(usize, 2), root.count());
+        try t.expect(root.get("org/name") != null);
+        const o = s.lookup("/hub/models--org--name/snapshots/rev9");
+        try t.expectEqual(@as(?u32, 128), o.ctx_size);
+        try t.expectEqual(@as(?bool, false), o.mtp);
+        // A section the file already keys by the path is the one edited: one model never has two.
+        try t.expectEqual(@as(?u32, 256), s.lookup("/hub/models--old--pack/snapshots/a").ctx_size);
+        try t.expect(s.lookup("/hub/models--old--pack/snapshots/b").isEmpty());
+    }
+    // Clearing all keys from any revision removes the repo-id section cleanly.
+    try writeEdits(t.allocator, io, path, "/hub/models--org--name/snapshots/rev9", &.{
+        .{ .key = "ctx_size", .value = null },
+        .{ .key = "mtp", .value = null },
+    });
+    var after = load(t.allocator, io, path);
+    defer after.deinit();
+    try t.expectEqual(@as(usize, 1), after.parsed.?.value.object.count());
+    try t.expect(after.parsed.?.value.object.get("org/name") == null);
+    try t.expect(after.lookup("/hub/models--org--name/snapshots/rev1").isEmpty());
 }
 
 test "model_settings: writeEdits edits a section whose key the hand-edited file spelled with a trailing slash" {
@@ -435,16 +465,26 @@ fn trimSlash(p: []const u8) []const u8 {
     return s;
 }
 
+fn isDotSegment(s: []const u8) bool {
+    return std.mem.eql(u8, s, ".") or std.mem.eql(u8, s, "..");
+}
+
 /// The repo id (`org/name`) of a Hugging Face cache snapshot `<hub>/models--org--name/snapshots/<rev>`: the key its
 /// section keeps across the pack's revisions. Null for any other path.
 fn hfRepoKey(buf: []u8, model_path: []const u8) ?[]const u8 {
-    const snapshots = std.fs.path.dirname(trimSlash(model_path)) orelse return null;
+    const trimmed = trimSlash(model_path);
+    if (!std.fs.path.isAbsolute(trimmed)) return null;
+    const rev = std.fs.path.basename(trimmed);
+    if (rev.len == 0 or isDotSegment(rev)) return null;
+    const snapshots = std.fs.path.dirname(trimmed) orelse return null;
     if (!std.mem.eql(u8, std.fs.path.basename(snapshots), "snapshots")) return null;
     const repo = std.fs.path.basename(std.fs.path.dirname(snapshots) orelse return null);
     const flat = if (std.mem.startsWith(u8, repo, "models--")) repo["models--".len..] else return null;
     const cut = std.mem.indexOf(u8, flat, "--") orelse return null;
-    if (cut == 0 or cut + 2 == flat.len) return null;
-    return std.fmt.bufPrint(buf, "{s}/{s}", .{ flat[0..cut], flat[cut + 2 ..] }) catch null;
+    const org = flat[0..cut];
+    const name = flat[cut + 2 ..];
+    if (org.len == 0 or name.len == 0 or isDotSegment(org) or isDotSegment(name)) return null;
+    return std.fmt.bufPrint(buf, "{s}/{s}", .{ org, name }) catch null;
 }
 
 /// The key of the section `root` holds for the model at `model_path`: the path as the file spells it, else the repo
