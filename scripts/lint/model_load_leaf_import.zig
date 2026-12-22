@@ -77,32 +77,6 @@ const tier3_allowed = [_][]const u8{
     "src/model_load/cooler_lifecycle.zig",
 };
 
-/// Non-architecture shared subdirectories under `src/`. Any other `src/<subdir>/...` path is a
-/// concrete architecture folder and cannot be imported by a model_load leaf module.
-const shared_subdirs = [_][]const u8{
-    "billing",
-    "kv_offload",
-    "prefix",
-    "model_load",
-    "expert_stream",
-    "scheduler",
-    "spec",
-    "arch",
-    "tensor",
-    "exl3",
-    "exl3_ubench",
-    "bento",
-    "kernels",
-    "template",
-    "text",
-    "tool_calls",
-    "tp",
-    "sushibar",
-    "assets",
-    "fixtures",
-    "webui",
-};
-
 pub fn check(arena: std.mem.Allocator, tree: *const Ast, report: rule.Report) !void {
     if (!std.mem.startsWith(u8, report.file, "src/model_load/")) return;
 
@@ -139,21 +113,19 @@ fn violationFor(
     if (inList(&forbidden_files, resolved)) {
         return "model_load/ leaf modules cannot import model_load.zig, server/HTTP, scheduler, or entrypoints";
     }
-    if (std.mem.startsWith(u8, resolved, "src/")) {
-        const rest = resolved["src/".len..];
-        if (std.mem.indexOfScalar(u8, rest, '/')) |slash| {
-            if (!inList(&shared_subdirs, rest[0..slash])) {
-                return "model_load/ leaf modules cannot import concrete architecture folders";
-            }
-        }
+    if (rule.isConcreteArchPath(resolved)) {
+        return "model_load/ leaf modules cannot import concrete architecture folders";
     }
 
     if (std.mem.eql(u8, file, "src/model_load/settings.zig")) {
         if (std.mem.startsWith(u8, resolved, "src/model_load/")) {
             return "host-tier model_load/settings.zig cannot import other model_load/ modules";
         }
-        if (inList(&settings_forbidden_gpu, resolved)) {
-            return "host-tier model_load/settings.zig must stay MLX/GPU-free";
+        if (inList(&settings_forbidden_gpu, resolved) or
+            std.mem.startsWith(u8, resolved, "src/litegpu/") or
+            std.mem.startsWith(u8, resolved, "src/mcp/"))
+        {
+            return "host-tier model_load/settings.zig must stay MLX/GPU/HTTP-free";
         }
         return null;
     }

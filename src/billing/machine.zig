@@ -1,4 +1,4 @@
-//! Machine limits, declared wired ceiling, GPU floor, command-buffer cadence, raw/fit memory readings,
+//! Machine limits, declared wired ceiling, GPU floor, raw/fit memory readings,
 //! promised active bytes, available bytes, and settle waits (MLX-free, host tier).
 const std = @import("std");
 const shared_cell = @import("../shared_cell.zig");
@@ -79,7 +79,6 @@ pub fn parseWiredMarginGib(raw: []const u8) error{InvalidWiredMargin}!u64 {
 pub const SharedState = struct {
     gpu_floor_bytes: std.atomic.Value(u64) = .init(0),
     transfer_bytes: std.atomic.Value(u64) = .init(0),
-    mlx_mb_per_buffer: u64 = BILL_FIT_MB_PER_BUFFER,
     wired_limit_mb_override: ?u64 = null,
     wired_limit_bytes_cached: std.atomic.Value(u64) = std.atomic.Value(u64).init(0),
     wired_limit_read: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
@@ -135,43 +134,6 @@ pub fn idleGpuFloor(stored: u64, in_use_system: u64, mlx_active: u64, mlx_cache:
     if (in_use_system == 0) return stored;
     return @min(stored, gpuFloorFrom(in_use_system, mlx_active, mlx_cache));
 }
-
-/// The MB-per-buffer the prefill terms were measured at (`prefillStreamBytesPerToken` on an
-/// M4 Max, MLX's Max/Ultra default). MLX commits a command buffer once its distinct inputs pass
-/// `MLX_MAX_MB_PER_BUFFER`, and every op's inputs live until its buffer completes, up to 10
-/// buffers in flight (`mlx/backend/metal/eval.cpp`, `MAX_ACTIVE_TASKS`).
-pub const BILL_FIT_MB_PER_BUFFER: u64 = 50;
-
-/// MLX's per-buffer defaults by architecture suffix (`mlx/backend/metal/device.cpp`).
-pub fn mlxDefaultMbPerBuffer(class: device.Class) u64 {
-    return switch (class) {
-        .s, .d => 50,
-        else => 40,
-    };
-}
-
-pub fn mlxDefaultOpsPerBuffer(class: device.Class) u64 {
-    return switch (class) {
-        .p => 20,
-        .s, .d => 50,
-        else => 40,
-    };
-}
-
-/// PURE: MLX's reading of its env override (a positive integer replaces the default).
-pub fn mlxPerBufferFromEnv(raw: ?[]const u8, default: u64) u64 {
-    const s = raw orelse return default;
-    const n = std.fmt.parseInt(u64, std.mem.trim(u8, s, " \t"), 10) catch return default;
-    return if (n > 0) n else default;
-}
-
-/// PURE: prefill bytes the command-buffer cadence keeps alive beyond what the bill's fitted
-/// terms already hold; ops per buffer does not move the peak. A narrower cap is not credited.
-pub fn cadenceInflightBytes(mb_per_buffer: u64) u64 {
-    return (mb_per_buffer -| BILL_FIT_MB_PER_BUFFER) *| (1 << 20) *| 9 / 8;
-}
-
-
 
 /// PURE: the ceiling with the wired-limit floor applied. No floor (null) returns
 /// `physicalMemoryCeiling` byte for byte. A declared limit IS the ceiling, its margin included:

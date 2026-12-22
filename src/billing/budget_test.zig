@@ -1011,11 +1011,6 @@ test "bill pin: the machine-limit arithmetic" {
     got.add(bills_machine.gpuFloorFrom(28_960 * mb, 28_280 * mb, 60 * mb));
     got.add(bills_machine.gpuCeilingWithWiredFloor(100 * fixtures.pin_gib, 10 * fixtures.pin_gib, 20 * fixtures.pin_gib, null));
     got.add(bills_machine.gpuCeilingWithWiredFloor(100 * fixtures.pin_gib, 10 * fixtures.pin_gib, 20 * fixtures.pin_gib, 90 * fixtures.pin_gib));
-    got.add(bills_machine.cadenceInflightBytes(50));
-    got.add(bills_machine.cadenceInflightBytes(1000));
-    got.add(bills_machine.mlxDefaultMbPerBuffer(.s));
-    got.add(bills_machine.mlxDefaultOpsPerBuffer(.p));
-    got.add(bills_machine.mlxPerBufferFromEnv("1000", 50));
     got.add(bills_machine.mlxCacheLimitBytes(128 * fixtures.pin_gib));
     got.add(bills_machine.mlxCacheLimitBytes(16 * fixtures.pin_gib));
     got.add(bills_machine.wireLimitMbFor(100 * fixtures.pin_gib));
@@ -1025,9 +1020,8 @@ test "bill pin: the machine-limit arithmetic" {
     got.add(bills_policy.effectiveSsmCheckpointStride(256, false, 0));
     try fixtures.pinEq("machineLimits", &.{
         32212254720, 107374182400, 124755378176, 95563022336, 0,          107374182400, 118111600640, 1,
-        0,           92160,        1073741824,   1480589312,  650117120,  32212254720,  96636764160,  0,
-        1120665600,  50,           20,           1000,        8589934592, 2147483648,   102400,       96,
-        80,          256,          0,
+        0,           92160,        1073741824,   1480589312,  650117120,  32212254720,  96636764160,  8589934592,
+        2147483648,  102400,       96,           80,          256,        0,
     }, got.slice());
 }
 

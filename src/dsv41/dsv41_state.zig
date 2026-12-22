@@ -62,7 +62,7 @@ pub const State = struct {
     }
 
     pub fn servedWarmEnd(self: *State) void {
-        if (self.model == null or self.model.?.plans == null) dsv41_borrow.endWarmMlx();
+        if (self.model == null or self.model.?.plans == null) dsv41_borrow.endWarm();
         if (self.own_run) |l| l.end();
         self.own_run = null;
     }

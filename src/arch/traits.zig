@@ -185,7 +185,6 @@ pub const RuntimeTraits = struct {
     // Optional serve / warm hooks.
     serve_install: ?*const fn (u64) void = null,
     serve_uninstall: ?*const fn () void = null,
-    serve_pool_capped: ?*const fn (u64) void = null,
     serve_unload_model: ?*const fn (*const ModelConfig) void = null,
     serve_enter_vision: ?*const fn (u64, *const ModelConfig) void = null,
     serve_leave_vision: ?*const fn (*const ModelConfig) void = null,

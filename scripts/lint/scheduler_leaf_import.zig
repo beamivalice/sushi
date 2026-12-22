@@ -59,32 +59,6 @@ const runtime_forbidden_files = [_][]const u8{
     "src/arch/cooler.zig",
 };
 
-/// Non-architecture shared subdirectories under `src/`. Any other `src/<subdir>/...` path is a
-/// concrete architecture folder and cannot be imported by a scheduler leaf module.
-const shared_subdirs = [_][]const u8{
-    "billing",
-    "kv_offload",
-    "prefix",
-    "scheduler",
-    "spec",
-    "expert_stream",
-    "model_load",
-    "arch",
-    "tensor",
-    "exl3",
-    "exl3_ubench",
-    "bento",
-    "kernels",
-    "template",
-    "text",
-    "tool_calls",
-    "tp",
-    "sushibar",
-    "assets",
-    "fixtures",
-    "webui",
-};
-
 pub fn check(arena: std.mem.Allocator, tree: *const Ast, report: rule.Report) !void {
     if (!std.mem.startsWith(u8, report.file, "src/scheduler/")) return;
     const owners = try rule.owners(arena, tree);
@@ -101,13 +75,6 @@ pub fn check(arena: std.mem.Allocator, tree: *const Ast, report: rule.Report) !v
     }
 }
 
-fn isSharedSubdir(subdir: []const u8) bool {
-    for (shared_subdirs) |allowed| {
-        if (std.mem.eql(u8, subdir, allowed)) return true;
-    }
-    return false;
-}
-
 fn isRuntimeModule(file: []const u8) bool {
     for (scheduler_runtime_modules) |m| {
         if (std.mem.eql(u8, file, m)) return true;
@@ -122,8 +89,5 @@ fn isForbiddenImport(arena: std.mem.Allocator, file: []const u8, dir: []const u8
     for (bad_list) |bad| {
         if (std.mem.eql(u8, resolved, bad)) return true;
     }
-    if (!std.mem.startsWith(u8, resolved, "src/")) return false;
-    const rest = resolved["src/".len..];
-    const slash = std.mem.indexOfScalar(u8, rest, '/') orelse return false;
-    return !isSharedSubdir(rest[0..slash]);
+    return rule.isConcreteArchPath(resolved);
 }

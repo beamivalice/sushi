@@ -581,9 +581,6 @@ pub fn doLoadOnInferenceThread(sch: *Scheduler, params: anytype) !void {
             return err;
         };
         txn.expert_source_assigned = rs.expert_source_assigned;
-        if (!own_load) if (rs.plan.resolved.ledger) |led| if (led.pool_bytes > 0) {
-            txn.pool_capped = gpu_mem.capMlxPool(led.pool_bytes);
-        };
         active_budget = rs.budget;
         streaming_geom = rs.geom;
         planned_pack = rs.pack;

@@ -5,7 +5,6 @@ const log = @import("log.zig");
 const metrics = @import("status.zig");
 const mlx = @import("mlx.zig");
 const bills_machine = @import("billing/machine.zig");
-const device = @import("sushi_device");
 
 // The host test root links no MLX: a read of the live GPU there is a bug in the test, not a number.
 const host_tier = @import("build_options").host_tier;
@@ -114,7 +113,7 @@ pub fn engineHeld() EngineHeld {
     };
 }
 
-/// Read once on the main thread in `resolveMlxCadence`: the limit is static per device, and a
+/// Read once on the main thread in `initGpuMemory`: the limit is static per device, and a
 /// connection thread asking for it must not call MLX.
 
 
@@ -173,45 +172,18 @@ pub fn refreshIdleGpuFloor() void {
     });
 }
 
-/// Main thread, before other threads: resolve MLX's command-buffer cadence the way MLX does
-/// and say what it is, since MLX reads the env once and reports nothing.
-pub fn resolveMlxCadence() void {
-    const class = device.current().class;
-    var arch_buf: [64]u8 = undefined;
-    const arch = device.archName(&arch_buf);
-    const env_mb: ?[]const u8 = if (std.c.getenv("MLX_MAX_MB_PER_BUFFER")) |v| std.mem.span(v) else null;
-    const env_ops: ?[]const u8 = if (std.c.getenv("MLX_MAX_OPS_PER_BUFFER")) |v| std.mem.span(v) else null;
-    bills_machine.shared().mlx_mb_per_buffer = bills_machine.mlxPerBufferFromEnv(env_mb, bills_machine.mlxDefaultMbPerBuffer(class));
-    const ops = bills_machine.mlxPerBufferFromEnv(env_ops, bills_machine.mlxDefaultOpsPerBuffer(class));
-    log.info("[mem] MLX command buffers: {d} ops / {d} MB ({s}, {s}); prefill bill +{d} MB in flight\n", .{
-        ops,
-        bills_machine.shared().mlx_mb_per_buffer,
-        if (env_mb != null or env_ops != null) "env" else "default",
-        if (arch.len > 0) arch else "unknown arch",
-        bills_machine.cadenceInflightBytes(bills_machine.shared().mlx_mb_per_buffer) >> 20,
-    });
+/// Main thread, before other threads: measure the idle GPU floor and cache the working-set limit.
+pub fn initGpuMemory() void {
     measureGpuFloor();
     shared().working_set_at_start.store(getGpuWorkingSetLimit(), .monotonic);
 }
 
-/// Impure wrapper: apply the cap to the live MLX allocator. Called ONCE from
+/// Impure wrapper: apply the free-buffer pool cap to the live Cooler allocator. Called ONCE from
 /// `main()`, above every subcommand branch — not per serve path, because a
 /// hand-rolled per-path config is exactly how `runHeadlessServe` (the mode the
 /// app always launches) came to silently eat launch flags.
-///
-/// Never RAISES a tighter existing cap.
-pub fn applyMlxCacheLimit() void {
+pub fn applyPoolFreeCap() void {
     const cap = bills_machine.mlxCacheLimitBytes(metrics.getTotalMemBytes());
     if (cap == 0) return;
     mlx.engine.setFreeCap(cap);
-}
-
-/// Legacy MLX pool cap hook (no-op on Sushi Cooler, which bills through the static ledger).
-pub fn capMlxPool(_: u64) bool {
-    return false;
-}
-
-/// Gives the engine's free buffers the process-wide cap `bytes` back.
-pub fn restoreMlxPool(bytes: u64) void {
-    mlx.engine.setFreeCap(bytes);
 }

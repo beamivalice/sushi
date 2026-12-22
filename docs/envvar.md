@@ -53,7 +53,6 @@ Two arms trading speed, memory, exactness, or distributed transport on the servi
 
 | var | where | default → effect | read |
 |---|---|---|---|
-| `MLX_MAX_OPS_PER_BUFFER`, `MLX_MAX_MB_PER_BUFFER` | MLX (`device.cpp`); mirrored by `src/gpu_mem.zig` (`resolveMlxCadence`) | MLX arch defaults (50 / 50 on Max/Ultra, 40 / 40 on base/Pro). Larger MB per buffer adds `(MB - 50) MiB × 9/8` to the admission bill | once |
 | `MLX_ENABLE_TF32` | `src/tensor/matmul.zig`, `src/qwen4/qwen4_qsa_select.zig`, `src/arch/cooler_pipelines.zig`, `src/{qwen4,dsv41,step5}/*kld*` | Default on: NAX FP32 matmuls and QSA score GEMMs may use TF32; `0` keeps IEEE FP32. Teacher KLD captures enforce `0` and stamp `tf32` in `baseline.json` | once |
 | `MLX_METAL_GPU_ARCH` | `src/device.zig`, `src/arch/cooler_pipelines.zig` | Overrides the detected GPU architecture name for both MLX and Cooler's device profile gates (keyed in pipeline digest) | once |
 | `SUSHI_METAL4` | `src/metal.zig` (`open`, `parseMetal4Env`) | Default `auto` (uses Metal 4 where supported); `0`/`off`/`false`/`no` forces Metal 3, `1`/`on`/`true`/`yes` forces Metal 4 probe | boot |

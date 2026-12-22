@@ -8,12 +8,12 @@ Index: [AGENTS.md](../AGENTS.md#docs-index). Related: [bill_redesign](bill_redes
 
 Static-bill Cooler loads (`dsv41`, `qwen4`, `step5`) serve on **Sushi Cooler's exact static ledger** (`src/billing/static_bill.zig`, `src/billing/ledger.zig`, `src/billing/ledger_plan.zig`) backed by unified D97 measured arenas (`src/tensor/plan/`, see [bill_redesign](bill_redesign.md)). Off-ledger loads (`mistral5` Cooler-only pending D97 wiring) route through `src/billing/ledger_plan.zig` and `src/billing/policy.zig`.
 
-`src/billing/` forms a strict acyclic DAG locked by `scripts/lint/bills_leaf_import.zig` (zero upward/peer/arch imports, live Cooler modules never import removed legacy bridge paths, and `root.zig` carries zero forwarder shims). All leaves run in `zig build test-host` without linking MLX:
+`src/billing/` forms a strict acyclic DAG locked by `scripts/lint/bills_leaf_import.zig` (zero upward/peer/arch imports, zero legacy bridge imports, and `root.zig` carries zero forwarder shims). All leaves run in `zig build test-host` without linking MLX:
 
 | Rank | Module (`src/billing/`) | Ownership |
 |---:|---|---|
 | 0 | `ledger.zig`, `residency.zig` | Pure `std`-only leaves: `Ledger` (11 lines, seqlock `Snapshot` & `CedeSnapshot`, `RequestTerms`, `contextFor`, `decide`, `unseenBeside`, `heldBudgetBeside`), and multi-model eviction/donor-cede/idle-sweep policy (`planLoad`, `planDonorCede`, `previewCedeShortfall`, `scanIdleEvictable`) |
-| 1 | `machine.zig` | `Ceiling`, `RawMemoryReadings`, `FitReadings`, `wiredLimitFloor`, `gpu_floor_bytes`, `transfer_bytes`, S6 `billMarginFor`/`billMarginBytes()`, `promisedActive`, `wireLimitsCommand`, `mlxCacheLimitBytes`, `cadenceInflightBytes`, `settleAvailableBytes` |
+| 1 | `machine.zig` | `Ceiling`, `RawMemoryReadings`, `FitReadings`, `wiredLimitFloor`, `gpu_floor_bytes`, `transfer_bytes`, S6 `billMarginFor`/`billMarginBytes()`, `promisedActive`, `wireLimitsCommand`, `mlxCacheLimitBytes`, `settleAvailableBytes` |
 | 2 | `refusal.zig` | `Mem` / `MemUnit`, `userWireWarning`, `LoadMemoryRefusal`, `loadMemoryRefusalText`, `sushiAvailableLine`, budget-below formatters (`weightBudgetBelowText`) |
 | 3 | `policy.zig` | Hot-cache / SSD-first / auto-context policy (`auto_ctx_safety_pct`, `MIN_USEFUL_AUTO_CONTEXT`, `MEASURED_NET_MAX_TOKENS`), launch settings (`kvCacheFor`, `mtpChoiceFor`, `diskAskFor`, `ramAskFor`, `heldPointsBill`), `loadWarmupBytes`, `BILL_MARGIN_BYTES`, `WarmPrefix`, `CacheStorage`, `Headroom`, `requestPhases`, `kvDequantScratchBytes`, per-model off-ledger ceiling (`effectiveCeilingForConfig`, `effectiveCeilingForConfigWithOthers`, `otherModelsPromised`, uncapped `transferHeadroomNow`) |
 | 4 | `ledger_plan.zig` | MLX-free static-bill & off-ledger chunk/reach planner (`ledgerArch`, `ledgerTermsAt`, `ledgerRequestBeforeLoad`, `planReach`, `recordReach`, `ledgerAutoWindow`, `ledgerWindow`, `chooseLedgerPrefillChunk`, `tailAliasesWideArena`, `tailAliasedMeasuredArenaBytes`, `refusedBeforePlans`, `chunkHoldingContext`, `streamedWiderChunkHint`, ascending `streamedLedgerArenaChunk` / `streamedOffLedgerArenaChunk`, `resolvePrefillChunk`, `requestPrefillPick`, `adaptivePrefillWidth`, `requestPhasesFor`) |
@@ -39,9 +39,9 @@ Supporting modules:
   - `runtimeWithFree(footprint, free)`: returns `floor()` when a wired limit is declared (macOS compresses/swaps other apps up to the user's declared limit); otherwise `min(working_set, footprint + free)` (physical free-RAM cap, falling back to `working_set` only if `free == null`).
 - **Non-MLX GPU floor** (`gpu_mem.measureGpuFloor`, `refreshIdleGpuFloor`): measures `AGXAccelerator` system-wide `"In use system memory"` minus MLX active+cache once at startup before any model loads, and lowers (never raises) it on idle reloads.
 - **User-wire sysctls** (`vm.global_user_wire_limit`, `vm.user_wire_limit`): independent of `iogpu.wired_limit_mb`; the lower cap binds silently and slows prefill. Once per process after weights/slabs map, `refusal.warnUserWireLimit` logs a `[mem] warning:` with `machine.wireLimitsCommand` (`sudo sysctl iogpu.wired_limit_mb=<M> vm.global_user_wire_limit=<B> vm.user_wire_limit=<B>`) whenever `ownedBytesTotal() + 1 GiB` exceeds the lower user-wire cap. Suggested limits cap at `total_ram - 12 GB` (`total_ram - 4 GiB` on `<= 36 GiB` Macs).
-- **MLX command-buffer cadence & buffer-pool cap** (`gpu_mem.resolveMlxCadence`, `applyMlxCacheLimit`):
-  - `MLX_MAX_MB_PER_BUFFER` defaults to `50 MB` on Max/Ultra (`.s`/`.d`) and `40 MB` elsewhere; values above `50 MB` add `(mb - 50) MiB * 9 / 8` to MLX prefill bills (`cadenceInflightBytes`).
-  - Process-wide MLX cache / engine free-pool cap is clamped to `clamp(total_ram / 16, 2 GiB, 8 GiB)` (`mlxCacheLimitBytes`, never raising a tighter cap).
+- **Startup GPU init & buffer-pool cap** (`gpu_mem.initGpuMemory`, `applyPoolFreeCap`):
+  - Measures the idle GPU floor and caches Metal's working-set limit once at startup.
+  - Process-wide engine free-pool cap is clamped to `clamp(total_ram / 16, 2 GiB, 8 GiB)` (`mlxCacheLimitBytes`).
 
 ## Load-time preflight and streaming budgets
 

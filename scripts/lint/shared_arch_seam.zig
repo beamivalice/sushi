@@ -24,34 +24,6 @@ const rule = @import("rule.zig");
 pub const name = "shared-arch-seam";
 pub const reason = "shared production code outside src/<arch>/ and src/arch/registry.zig must route architecture-specific logic through src/arch/ hooks";
 
-/// Non-architecture shared subdirectories under `src/`. Any other `src/<subdir>/...` path is a
-/// concrete architecture folder.
-const shared_subdirs = [_][]const u8{
-    "billing",
-    "kv_offload",
-    "prefix",
-    "arch",
-    "assets",
-    "bento",
-    "exl3",
-    "exl3_ubench",
-    "expert_stream",
-    "fixtures",
-    "kernels",
-    "litegpu",
-    "mcp",
-    "model_load",
-    "scheduler",
-    "spec",
-    "sushibar",
-    "template",
-    "tensor",
-    "text",
-    "tool_calls",
-    "tp",
-    "webui",
-};
-
 /// Unambiguous case-insensitive substrings naming a concrete architecture tag or `model_type`.
 const forbidden_string_substrings = [_][]const u8{
     "dsv41",
@@ -89,18 +61,6 @@ const ConstBinding = struct {
     scope_last: u32,
 };
 
-fn inList(list: []const []const u8, value: []const u8) bool {
-    for (list) |item| if (std.mem.eql(u8, item, value)) return true;
-    return false;
-}
-
-fn isConcreteArchPath(path: []const u8) bool {
-    if (!std.mem.startsWith(u8, path, "src/")) return false;
-    const rest = path["src/".len..];
-    const slash = std.mem.indexOfScalar(u8, rest, '/') orelse return false;
-    return !inList(&shared_subdirs, rest[0..slash]);
-}
-
 fn isArchUnitShim(path: []const u8) bool {
     if (!std.mem.startsWith(u8, path, "src/") or !std.mem.endsWith(u8, path, "_unit.zig")) return false;
     const rest = path["src/".len .. path.len - "_unit.zig".len];
@@ -110,7 +70,7 @@ fn isArchUnitShim(path: []const u8) bool {
 
 fn isExemptFile(path: []const u8) bool {
     if (!std.mem.startsWith(u8, path, "src/")) return true;
-    if (isConcreteArchPath(path) or isArchUnitShim(path)) return true;
+    if (rule.isConcreteArchPath(path) or isArchUnitShim(path)) return true;
     if (std.mem.eql(u8, path, "src/arch/registry.zig") or
         std.mem.eql(u8, path, "src/arch/chat_registry.zig") or
         std.mem.eql(u8, path, "src/arch/meta.zig") or
@@ -607,7 +567,7 @@ pub fn check(arena: std.mem.Allocator, tree: *const Ast, report: rule.Report) !v
             continue;
         }
         const resolved = try std.fs.path.resolvePosix(arena, &.{ dir, target });
-        if (isConcreteArchPath(resolved)) {
+        if (rule.isConcreteArchPath(resolved)) {
             try report.add(tree, imp.token, key, "forbidden concrete architecture @import(\"{s}\"): route architecture code through src/arch/ ({s})", .{ target, resolved });
         }
     }

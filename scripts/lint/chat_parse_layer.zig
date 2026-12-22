@@ -75,28 +75,6 @@ const forbidden_surfaces = [_][]const u8{
     "src/arch/registry.zig",
 };
 
-const shared_subdirs = [_][]const u8{
-    "billing",
-    "kv_offload",
-    "prefix",
-    "scheduler",
-    "spec",
-    "arch",
-    "tensor",
-    "exl3",
-    "exl3_ubench",
-    "bento",
-    "kernels",
-    "template",
-    "text",
-    "tool_calls",
-    "tp",
-    "sushibar",
-    "assets",
-    "fixtures",
-    "webui",
-};
-
 fn rankOf(path: []const u8) ?u8 {
     for (layers) |l| if (std.mem.eql(u8, l.path, path)) return l.rank;
     return null;
@@ -110,18 +88,6 @@ fn isPureLeaf(path: []const u8) bool {
 fn isForbiddenSurface(path: []const u8) bool {
     for (forbidden_surfaces) |bad| if (std.mem.eql(u8, bad, path)) return true;
     return false;
-}
-
-fn isSharedSubdir(subdir: []const u8) bool {
-    for (shared_subdirs) |allowed| if (std.mem.eql(u8, subdir, allowed)) return true;
-    return false;
-}
-
-fn isConcreteArchPath(path: []const u8) bool {
-    if (!std.mem.startsWith(u8, path, "src/")) return false;
-    const rest = path["src/".len..];
-    const slash = std.mem.indexOfScalar(u8, rest, '/') orelse return false;
-    return !isSharedSubdir(rest[0..slash]);
 }
 
 pub fn check(arena: std.mem.Allocator, tree: *const Ast, report: rule.Report) !void {
@@ -155,11 +121,16 @@ pub fn check(arena: std.mem.Allocator, tree: *const Ast, report: rule.Report) !v
                 continue;
             }
         }
-        if (isForbiddenSurface(resolved)) {
+        if (isForbiddenSurface(resolved) or
+            std.mem.startsWith(u8, resolved, "src/model_load/") or
+            std.mem.startsWith(u8, resolved, "src/expert_stream/") or
+            std.mem.startsWith(u8, resolved, "src/litegpu/") or
+            std.mem.startsWith(u8, resolved, "src/mcp/"))
+        {
             try report.add(tree, imp.token, key, "forbidden surface @import(\"{s}\"): chat/parse layer cannot import {s}", .{ target, resolved });
             continue;
         }
-        if (isConcreteArchPath(resolved) or (src_rank < 8 and std.mem.startsWith(u8, resolved, "src/arch/"))) {
+        if (rule.isConcreteArchPath(resolved) or (src_rank < 8 and std.mem.startsWith(u8, resolved, "src/arch/"))) {
             try report.add(tree, imp.token, key, "forbidden arch @import(\"{s}\"): chat/parse rank {d} cannot import {s}", .{ target, src_rank, resolved });
             continue;
         }

@@ -1269,6 +1269,15 @@ printf '%s\n' 'const a = @import("myarch/myarch_chat.zig");' 'pub fn f() void { 
 expect_red "chat cannot import concrete arch folder" 'src/chat.zig:1:11 \[chat-parse-layer\] -: forbidden arch @import("myarch/myarch_chat.zig")'
 
 tree
+printf '%s\n' 'const w = @import("model_load/weights.zig");' 'pub fn f() void { _ = w; }' > "$TMP/t/src/chat.zig"
+expect_red "chat cannot import model_load/weights.zig" 'src/chat.zig:1:11 \[chat-parse-layer\] -: forbidden surface @import("model_load/weights.zig")'
+
+tree
+mkdir -p "$TMP/t/src/tool_calls"
+printf '%s\n' 'const w = @import("../model_load/weights.zig");' 'pub fn f() void { _ = w; }' > "$TMP/t/src/tool_calls/json_repair.zig"
+expect_red "tool_calls/json_repair cannot import ../model_load/weights.zig" 'src/tool_calls/json_repair.zig:1:11 \[chat-parse-layer\] -: forbidden surface @import("../model_load/weights.zig")'
+
+tree
 mkdir -p "$TMP/t/src/tool_calls"
 printf '%s\n' 'const std = @import("std");' 'pub fn ok() void { _ = std; }' > "$TMP/t/src/request_model.zig"
 printf '%s\n' 'const rt = @import("reply_tags.zig");' 'pub fn ok() void { _ = rt; }' > "$TMP/t/src/tool_syntax.zig"
@@ -1389,18 +1398,18 @@ expect_red "tensor pass test import of ../mlx.zig" 'src/tensor/pass.zig:2:9 \[te
 
 tree
 mkdir -p "$TMP/t/src/tensor"
-printf '%s\n' 'const mm = @import("../metal_mlx.zig");' 'pub fn f() void { _ = mm; }' > "$TMP/t/src/tensor/pass.zig"
-expect_red "tensor pass transitive MLX import of ../metal_mlx.zig" 'src/tensor/pass.zig:1:12 \[tensor-leaf-import\] -: forbidden leaf @import("../metal_mlx.zig")'
+printf '%s\n' 'const gm = @import("../gpu_mem.zig");' 'pub fn f() void { _ = gm; }' > "$TMP/t/src/tensor/pass.zig"
+expect_red "tensor pass forbidden import of ../gpu_mem.zig" 'src/tensor/pass.zig:1:12 \[tensor-leaf-import\] -: forbidden leaf @import("../gpu_mem.zig")'
 
 tree
 mkdir -p "$TMP/t/src/tensor"
-printf '%s\n' 'const mm = @import("../metal_mlx.zig");' 'pub fn f() void { _ = mm; }' > "$TMP/t/src/tensor/arena.zig"
-expect_red "tensor arena transitive MLX import of ../metal_mlx.zig" 'src/tensor/arena.zig:1:12 \[tensor-leaf-import\] -: forbidden leaf @import("../metal_mlx.zig")'
+printf '%s\n' 'const mlx = @import("../mlx.zig");' 'pub fn f() void { _ = mlx; }' > "$TMP/t/src/tensor/arena.zig"
+expect_red "tensor arena forbidden import of ../mlx.zig" 'src/tensor/arena.zig:1:13 \[tensor-leaf-import\] -: forbidden leaf @import("../mlx.zig")'
 
 tree
 mkdir -p "$TMP/t/src/tensor"
 printf '%s\n' 'const std = @import("std");' 'pub fn ok() usize { return @sizeOf(std.mem.Allocator); }' > "$TMP/t/src/tensor/pool_class.zig"
-printf '%s\n' 'const pc = @import("pool_class.zig");' 'const pt = @import("plan/plan_trace.zig");' 'const mm = @import("../metal_mlx.zig");' 'const mlx = @import("../mlx.zig");' 'pub fn ok() void { _ = pc; _ = pt; _ = mm; _ = mlx; }' > "$TMP/t/src/tensor/storage.zig"
+printf '%s\n' 'const pc = @import("pool_class.zig");' 'const pt = @import("plan/plan_trace.zig");' 'const mlx = @import("../mlx.zig");' 'pub fn ok() void { _ = pc; _ = pt; _ = mlx; }' > "$TMP/t/src/tensor/storage.zig"
 printf '%s\n' 'const storage = @import("storage.zig");' 'const metal = @import("../metal.zig");' 'pub fn ok() void { _ = storage; _ = metal; }' > "$TMP/t/src/tensor/pass.zig"
 printf '%s\n' 'const pass_mod = @import("pass.zig");' 'const mlx = @import("../mlx.zig");' 'pub fn ok() void { _ = pass_mod; _ = mlx; }' > "$TMP/t/src/tensor/pool.zig"
 printf '%s\n' 'const pass_mod = @import("pass.zig");' 'const pr = @import("plan/plan_region.zig");' 'pub fn ok() void { _ = pass_mod; _ = pr; }' > "$TMP/t/src/tensor/arena.zig"
@@ -1422,6 +1431,11 @@ tree
 mkdir -p "$TMP/t/src/expert_stream"
 printf '%s\n' 'const m = @import("../myarch/myarch_stream.zig");' 'pub fn f() void { _ = m; }' > "$TMP/t/src/expert_stream/arch_folder.zig"
 expect_red "expert_stream leaf import of concrete arch folder" 'src/expert_stream/arch_folder.zig:1:11 \[expert-stream-leaf-import\] -: forbidden leaf @import("../myarch/myarch_stream.zig")'
+
+tree
+mkdir -p "$TMP/t/src/expert_stream"
+printf '%s\n' 'const w = @import("../model_load/weights.zig");' 'pub fn f() void { _ = w; }' > "$TMP/t/src/expert_stream/store.zig"
+expect_red "expert_stream leaf import of ../model_load/weights.zig" 'src/expert_stream/store.zig:1:11 \[expert-stream-leaf-import\] -: forbidden leaf @import("../model_load/weights.zig")'
 
 tree
 mkdir -p "$TMP/t/src/expert_stream"
@@ -1783,34 +1797,6 @@ printf '%s\n' 'const p = @import("policy.zig");' 'const l = @import("ledger_plan
 printf '%s\n' 'const m = @import("machine.zig");' 'const r = @import("refusal.zig");' 'const p = @import("policy.zig");' 'const l = @import("ledger_plan.zig");' 'const f = @import("fixtures_test.zig");' 'pub fn ok() void { _ = m; _ = r; _ = p; _ = l; _ = f; }' > "$TMP/t/src/billing/budget.zig"
 printf '%s\n' 'const m = @import("machine.zig");' 'const r = @import("refusal.zig");' 'const p = @import("policy.zig");' 'const l = @import("ledger_plan.zig");' 'pub fn ok() void { _ = m; _ = r; _ = p; _ = l; }' > "$TMP/t/src/billing/root.zig"
 expect_green "valid strict acyclic src/billing/ DAG across all leaf ranks and billing/root.zig"
-
-tree
-mkdir -p "$TMP/t/src/billing" "$TMP/t/src/qwen4" "$TMP/t/src/dsv41" "$TMP/t/src/step5"
-printf '%s\n' 'const bm = @import("bills_mlx.zig");' 'pub fn f() void { _ = bm; }' > "$TMP/t/src/cooler_warm.zig"
-printf '%s\n' 'const bm = @import("../bills_mlx.zig");' 'pub fn f() void { _ = bm; }' > "$TMP/t/src/qwen4/qwen4_bill.zig"
-printf '%s\n' 'const bm = @import("../bills_mlx.zig");' 'pub fn f() void { _ = bm; }' > "$TMP/t/src/dsv41/dsv41_config.zig"
-printf '%s\n' 'const bm = @import("../bills_mlx.zig");' 'pub fn f() void { _ = bm; }' > "$TMP/t/src/step5/step5_bill.zig"
-printf '%s\n' 'const bm = @import("../bills_mlx.zig");' 'pub fn f() void { _ = bm; }' > "$TMP/t/src/step5/step5_media.zig"
-printf '%s\n' 'test "bad" { _ = @import("../bills_mlx.zig"); }' > "$TMP/t/src/billing/static_bill.zig"
-printf '%s\n' 'const bm = @import("../bills_mlx.zig");' 'pub fn f() void { _ = bm; }' > "$TMP/t/src/dsv41/dsv41_stream.zig"
-expect_red "cooler_warm import of bills_mlx.zig" 'src/cooler_warm.zig:1:12 \[bills-leaf-import\] -: forbidden Cooler @import("bills_mlx.zig")'
-expect_red "qwen4_bill import of bills_mlx.zig" 'src/qwen4/qwen4_bill.zig:1:12 \[bills-leaf-import\] -: forbidden Cooler @import("../bills_mlx.zig")'
-expect_red "dsv41_config import of bills_mlx.zig" 'src/dsv41/dsv41_config.zig:1:12 \[bills-leaf-import\] -: forbidden Cooler @import("../bills_mlx.zig")'
-expect_red "step5_bill import of bills_mlx.zig" 'src/step5/step5_bill.zig:1:12 \[bills-leaf-import\] -: forbidden Cooler @import("../bills_mlx.zig")'
-expect_red "step5_media import of bills_mlx.zig" 'src/step5/step5_media.zig:1:12 \[bills-leaf-import\] -: forbidden Cooler @import("../bills_mlx.zig")'
-expect_red "billing/static_bill test import of bills_mlx.zig" 'src/billing/static_bill.zig:1:18 \[bills-leaf-import\] bad: forbidden Cooler @import("../bills_mlx.zig")'
-expect_red "dsv41_stream prod import of bills_mlx.zig" 'src/dsv41/dsv41_stream.zig:1:12 \[bills-leaf-import\] -: forbidden Cooler @import("../bills_mlx.zig")'
-
-tree
-mkdir -p "$TMP/t/src/qwen4" "$TMP/t/src/dsv41" "$TMP/t/src/step5"
-printf '%s\n' 'const bp = @import("billing/policy.zig");' 'const bl = @import("billing/ledger_plan.zig");' 'pub fn ok() void { _ = bp; _ = bl; }' > "$TMP/t/src/cooler_warm.zig"
-printf '%s\n' 'const bp = @import("../billing/policy.zig");' 'pub fn ok() void { _ = bp; }' > "$TMP/t/src/qwen4/qwen4_bill.zig"
-printf '%s\n' 'const bp = @import("../billing/policy.zig");' 'pub fn ok() void { _ = bp; }' > "$TMP/t/src/dsv41/dsv41_config.zig"
-printf '%s\n' 'const bp = @import("../billing/policy.zig");' 'pub fn ok() void { _ = bp; }' > "$TMP/t/src/step5/step5_bill.zig"
-printf '%s\n' 'const bl = @import("../billing/ledger_plan.zig");' 'pub fn ok() void { _ = bl; }' > "$TMP/t/src/step5/step5_plan_test.zig"
-printf '%s\n' 'test "root" { _ = @import("dsv41/dsv41_stream.zig"); _ = @import("step5/step5_plan_test.zig"); }' > "$TMP/t/src/tests.zig"
-printf '%s\n' 'test "ok" { const bl = @import("../billing/ledger_plan.zig"); _ = bl; }' > "$TMP/t/src/dsv41/dsv41_stream.zig"
-expect_green "live Cooler modules using billing/policy & billing/ledger_plan, *_test.zig and dsv41_stream inline test stay green"
 
 tree
 mkdir -p "$TMP/t/src/billing"
@@ -2410,6 +2396,16 @@ tree
 mkdir -p "$TMP/t/src/text"
 printf '%s\n' 'const d = @import("../dsv41/dsv41_model.zig");' 'pub fn f() void { _ = d; }' > "$TMP/t/src/text/tokenizer.zig"
 expect_red "text/tokenizer cannot import concrete arch folder" 'src/text/tokenizer.zig:1:11 \[text-layer-import\] -: forbidden runtime/upper @import("../dsv41/dsv41_model.zig")'
+
+tree
+mkdir -p "$TMP/t/src/text"
+printf '%s\n' 'const lg = @import("../litegpu/harness.zig");' 'pub fn f() void { _ = lg; }' > "$TMP/t/src/text/tokenizer.zig"
+expect_red "text/tokenizer cannot import litegpu/harness.zig" 'src/text/tokenizer.zig:1:12 \[text-layer-import\] -: forbidden runtime/upper @import("../litegpu/harness.zig")'
+
+tree
+mkdir -p "$TMP/t/src/text"
+printf '%s\n' 'const hs = @import("../mcp/http_server.zig");' 'pub fn f() void { _ = hs; }' > "$TMP/t/src/text/tokenizer.zig"
+expect_red "text/tokenizer cannot import mcp/http_server.zig" 'src/text/tokenizer.zig:1:12 \[text-layer-import\] -: forbidden runtime/upper @import("../mcp/http_server.zig")'
 
 tree
 mkdir -p "$TMP/t/src/text"

@@ -52,30 +52,6 @@ const forbidden_prefixes = [_][]const u8{
     "src/model_load/",
 };
 
-const shared_subdirs = [_][]const u8{
-    "billing",
-    "kv_offload",
-    "prefix",
-    "arch",
-    "assets",
-    "bento",
-    "exl3",
-    "exl3_ubench",
-    "expert_stream",
-    "fixtures",
-    "kernels",
-    "model_load",
-    "spec",
-    "scheduler",
-    "sushibar",
-    "template",
-    "tensor",
-    "text",
-    "tool_calls",
-    "tp",
-    "webui",
-};
-
 fn inList(list: []const []const u8, value: []const u8) bool {
     for (list) |item| if (std.mem.eql(u8, item, value)) return true;
     return false;
@@ -84,13 +60,6 @@ fn inList(list: []const []const u8, value: []const u8) bool {
 fn hasForbiddenPrefix(path: []const u8) bool {
     for (forbidden_prefixes) |pfx| if (std.mem.startsWith(u8, path, pfx)) return true;
     return false;
-}
-
-fn isConcreteArchPath(path: []const u8) bool {
-    if (!std.mem.startsWith(u8, path, "src/")) return false;
-    const rest = path["src/".len..];
-    const slash = std.mem.indexOfScalar(u8, rest, '/') orelse return false;
-    return !inList(&shared_subdirs, rest[0..slash]);
 }
 
 fn bareName(slice: []const u8) []const u8 {
@@ -198,7 +167,7 @@ fn violationFor(role: Role, resolved: []const u8) ?[]const u8 {
     if (inList(&forbidden_upward, resolved) or hasForbiddenPrefix(resolved)) {
         return "model family modules cannot import upward runtime modules (model_load, server, scheduler)";
     }
-    if (isConcreteArchPath(resolved)) {
+    if (rule.isConcreteArchPath(resolved)) {
         return "model family modules cannot import concrete architecture folders";
     }
     return switch (role) {
@@ -211,8 +180,11 @@ fn violationFor(role: Role, resolved: []const u8) ?[]const u8 {
         .model_parse => if (std.mem.eql(u8, resolved, "src/model_weights.zig") or
             std.mem.eql(u8, resolved, "src/weights_where.zig"))
             "src/model_parse.zig cannot import model_weights.zig or weights_where.zig"
-        else if (std.mem.eql(u8, resolved, "src/mlx.zig") or std.mem.eql(u8, resolved, "src/tensor/core.zig"))
-            "host-tier src/model_parse.zig must stay MLX/Cooler-free"
+        else if (std.mem.eql(u8, resolved, "src/mlx.zig") or
+            std.mem.eql(u8, resolved, "src/tensor/core.zig") or
+            std.mem.startsWith(u8, resolved, "src/litegpu/") or
+            std.mem.startsWith(u8, resolved, "src/mcp/"))
+            "host-tier src/model_parse.zig must stay MLX/Cooler/HTTP-free"
         else
             null,
         .model_weights => if (std.mem.eql(u8, resolved, "src/model_parse.zig") or

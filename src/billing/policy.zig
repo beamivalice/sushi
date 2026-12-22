@@ -1709,8 +1709,7 @@ pub fn prefillTransientReserveAtKv(
             .uplift_16ths = billUplift16ths(config, seq),
         },
     ) + (forwardWidthBytes(config, kv_bits, fwd, seq, false) -| credit) +
-        (if (config.expert_streaming) config.expert_fill_peak_bytes else 0) +
-        bills_machine.cadenceInflightBytes(bills_machine.shared().mlx_mb_per_buffer);
+        (if (config.expert_streaming) config.expert_fill_peak_bytes else 0);
 }
 
 /// The byte cap one prefill forward's transient may claim before stepping the chunk down.

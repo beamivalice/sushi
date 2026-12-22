@@ -361,7 +361,7 @@ fn warmOwnRowsPlain(m: *Model, t1: u32, dry: bool) !void {
             defer push.end();
             const armed = m.arm(.rows);
             defer armed.end();
-            dsv41_borrow.enterWarmGroupRowsMlx(ones[0..n], seqs[0..n], &m.cfg);
+            dsv41_borrow.enterWarmGroupRows(ones[0..n], seqs[0..n], &m.cfg);
             try warmRun(try dsv41_forward.extendRows(m, segs[0..n]));
         }
     }
@@ -416,7 +416,7 @@ fn warmOwnRowsOffPlan(m: *Model, t1: u32, dry: bool) !void {
         }
         const armed = m.arm(.rows);
         defer armed.end();
-        dsv41_borrow.enterWarmGroupRowsMlx(row_counts[0..k], seqs[0..k], &m.cfg);
+        dsv41_borrow.enterWarmGroupRows(row_counts[0..k], seqs[0..k], &m.cfg);
         try dsv41_forward.draftBatch(m, rptrs_buf[0..k], t1s_buf[0..k], widths_buf[0..k], .conf, drafts_buf[0..k]);
         for (drafts_buf[0..k]) |*d| d.deinit();
     }
@@ -430,7 +430,7 @@ fn warmOwnRowsOffPlan(m: *Model, t1: u32, dry: bool) !void {
         }
         const armed = m.arm(.rows);
         defer armed.end();
-        dsv41_borrow.enterWarmRowsMlx(seqs[0..k], &m.cfg);
+        dsv41_borrow.enterWarmRows(seqs[0..k], &m.cfg);
         try dsv41_forward.draftBatch(m, rptrs_buf[0..k], t1s_buf[0..k], widths_buf[0..k], .conf, drafts_buf[0..k]);
         for (drafts_buf[0..k]) |*d| d.deinit();
     }
@@ -446,7 +446,7 @@ fn warmOwnRowsOffPlan(m: *Model, t1: u32, dry: bool) !void {
         const v_seqs = [2]u64{ reqs[0].position() + 2, reqs[1].position() + 2 };
         const armed = m.arm(.rows);
         defer armed.end();
-        dsv41_borrow.enterWarmGroupRowsMlx(&v_rows, &v_seqs, &m.cfg);
+        dsv41_borrow.enterWarmGroupRows(&v_rows, &v_seqs, &m.cfg);
         try warmRun(try dsv41_forward.extendRows(m, &v_segs));
         try dsv41_forward.finishVerifyJoined(m, &rptrs, &.{ 0, 1 });
     }
@@ -481,7 +481,7 @@ fn warmOwnRowsOffPlan(m: *Model, t1: u32, dry: bool) !void {
                 defer push.end();
                 const armed = m.arm(.rows);
                 defer armed.end();
-                dsv41_borrow.enterWarmGroupRowsMlx(row_counts[0..k], seqs[0..k], &m.cfg);
+                dsv41_borrow.enterWarmGroupRows(row_counts[0..k], seqs[0..k], &m.cfg);
                 try warmRun(try dsv41_forward.extendRows(m, segs[0..k]));
                 try dsv41_forward.finishVerifyJoined(m, rptrs_buf[0..k], accepteds[0..k]);
                 opened = 0;
@@ -947,7 +947,7 @@ pub fn warmOwnImages(m: *Model) !void {
 /// While the load's warm runs, the engine budget a request's forward of `rows` at the state's position has.
 pub fn warmBudget(m: *const Model, rows: usize) !void {
     const at = if (try dsv41_model.currentState(m)) |st| st.n else 0;
-    dsv41_borrow.enterWarmMlx(rows, at + rows, &m.cfg, true);
+    dsv41_borrow.enterWarm(rows, at + rows, &m.cfg);
 }
 
 fn warmRun(logits: A) !void {

@@ -88,8 +88,8 @@ pub fn initProcess(io: std.Io, uses_gpu: bool) void {
     // launch flags. See server.mlxCacheLimitBytes for why MLX's own default
     // (~121 GB on a 128 GB Mac) is no defense.
     if (uses_gpu) {
-        gpu_mem.applyMlxCacheLimit();
-        gpu_mem.resolveMlxCadence();
+        gpu_mem.applyPoolFreeCap();
+        gpu_mem.initGpuMemory();
         // The engine's own reading of the GPU, on the main thread before any other asks.
         _ = mlx.engine.matrixUnits();
         settleDeviceReads();

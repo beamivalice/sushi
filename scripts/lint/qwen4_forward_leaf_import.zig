@@ -158,32 +158,6 @@ const forbidden_upward_qwen4_low = [_][]const u8{
     "src/qwen4/qwen4_mtp.zig",
 };
 
-/// Non-architecture shared subdirectories under `src/`. Any other `src/<subdir>/...` besides `qwen4`
-/// is a foreign concrete architecture folder and cannot be imported by a Qwen4 leaf.
-const shared_subdirs = [_][]const u8{
-    "billing",
-    "kv_offload",
-    "prefix",
-    "qwen4",
-    "expert_stream",
-    "scheduler",
-    "spec",
-    "arch",
-    "tensor",
-    "exl3",
-    "exl3_ubench",
-    "bento",
-    "kernels",
-    "template",
-    "text",
-    "tool_calls",
-    "tp",
-    "sushibar",
-    "assets",
-    "fixtures",
-    "webui",
-};
-
 pub fn check(arena: std.mem.Allocator, tree: *const Ast, report: rule.Report) !void {
     const role = roleOf(report.file) orelse return;
     const owners = try rule.owners(arena, tree);
@@ -208,10 +182,7 @@ fn contains(list: []const []const u8, value: []const u8) bool {
 }
 
 fn isOtherArchPath(path: []const u8) bool {
-    if (!std.mem.startsWith(u8, path, "src/")) return false;
-    const rest = path["src/".len..];
-    const slash = std.mem.indexOfScalar(u8, rest, '/') orelse return false;
-    return !contains(&shared_subdirs, rest[0..slash]);
+    return rule.isConcreteArchPath(path) and !std.mem.startsWith(u8, path, "src/qwen4/");
 }
 
 fn isForbiddenImport(arena: std.mem.Allocator, role: Role, self_file: []const u8, dir: []const u8, target: []const u8) !bool {
@@ -224,6 +195,9 @@ fn isForbiddenImport(arena: std.mem.Allocator, role: Role, self_file: []const u8
     }
 
     if (isOtherArchPath(resolved)) return true;
+    if (std.mem.startsWith(u8, resolved, "src/model_load/") or
+        std.mem.startsWith(u8, resolved, "src/litegpu/") or
+        std.mem.startsWith(u8, resolved, "src/mcp/")) return true;
     if (role != .vision_no_plan and contains(&forbidden_upper_shared, resolved)) return true;
 
     const in_qwen4 = std.mem.startsWith(u8, resolved, "src/qwen4/");

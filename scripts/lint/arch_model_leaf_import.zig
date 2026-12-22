@@ -166,32 +166,6 @@ const forbidden_dsv_warm = [_][]const u8{
     "src/dsv41/dsv41_stream.zig",
 };
 
-/// Non-architecture shared subdirectories under `src/`. Any other `src/<subdir>/...` besides the
-/// file's own architecture folder is a foreign concrete architecture folder and cannot be imported.
-const shared_subdirs = [_][]const u8{
-    "billing",
-    "kv_offload",
-    "prefix",
-    "expert_stream",
-    "model_load",
-    "scheduler",
-    "spec",
-    "arch",
-    "tensor",
-    "exl3",
-    "exl3_ubench",
-    "bento",
-    "kernels",
-    "template",
-    "text",
-    "tool_calls",
-    "tp",
-    "sushibar",
-    "assets",
-    "fixtures",
-    "webui",
-};
-
 pub fn check(arena: std.mem.Allocator, tree: *const Ast, report: rule.Report) !void {
     const role = roleOf(report.file) orelse return;
     const owners = try rule.owners(arena, tree);
@@ -216,16 +190,14 @@ fn contains(list: []const []const u8, value: []const u8) bool {
 }
 
 fn isForeignArchPath(own: Arch, path: []const u8) bool {
-    if (!std.mem.startsWith(u8, path, "src/")) return false;
+    if (!rule.isConcreteArchPath(path)) return false;
     const rest = path["src/".len..];
     const slash = std.mem.indexOfScalar(u8, rest, '/') orelse return false;
-    const sub = rest[0..slash];
     const own_dir = switch (own) {
         .dsv41 => "dsv41",
         .step5 => "step5",
     };
-    if (std.mem.eql(u8, sub, own_dir)) return false;
-    return !contains(&shared_subdirs, sub);
+    return !std.mem.eql(u8, rest[0..slash], own_dir);
 }
 
 fn violationFor(

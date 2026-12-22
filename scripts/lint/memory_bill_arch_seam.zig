@@ -4,7 +4,7 @@
 //!
 //! 1. `@import(...)` guard (fail-closed on non-literal imports):
 //!    - Forbids importing any concrete architecture folder (`src/<arch>/...`).
-//!    - Forbids importing `src/mlx.zig`, `src/metal.zig`, or `src/metal_mlx.zig` (host-tier invariant).
+//!    - Forbids importing `src/mlx.zig` or `src/metal.zig` (host-tier invariant).
 //!    - In `src/memory_bill.zig`, forbids importing `src/arch/registry.zig` directly (dispatch must go
 //!      through `src/arch/memory_bill.zig` or other `src/arch/` seams).
 //! 2. Architecture-name guard across identifiers, string literals, multiline string literals, and
@@ -28,33 +28,6 @@ const guarded_files = [_][]const u8{
 const forbidden_runtime = [_][]const u8{
     "src/mlx.zig",
     "src/metal.zig",
-    "src/metal_mlx.zig",
-};
-
-/// Non-architecture shared subdirectories under `src/`. Any other `src/<subdir>/...` path is a
-/// concrete architecture folder and cannot be imported by the memory-bill seam.
-const shared_subdirs = [_][]const u8{
-    "billing",
-    "kv_offload",
-    "prefix",
-    "arch",
-    "assets",
-    "bento",
-    "exl3",
-    "exl3_ubench",
-    "expert_stream",
-    "fixtures",
-    "kernels",
-    "model_load",
-    "spec",
-    "scheduler",
-    "sushibar",
-    "template",
-    "tensor",
-    "text",
-    "tool_calls",
-    "tp",
-    "webui",
 };
 
 /// Unambiguous case-insensitive substrings naming a concrete architecture or its drafter.
@@ -86,13 +59,6 @@ const forbidden_words = [_][]const u8{
 fn inList(list: []const []const u8, value: []const u8) bool {
     for (list) |item| if (std.mem.eql(u8, item, value)) return true;
     return false;
-}
-
-fn isConcreteArchPath(path: []const u8) bool {
-    if (!std.mem.startsWith(u8, path, "src/")) return false;
-    const rest = path["src/".len..];
-    const slash = std.mem.indexOfScalar(u8, rest, '/') orelse return false;
-    return !inList(&shared_subdirs, rest[0..slash]);
 }
 
 fn containsAsciiIgnoreCase(haystack: []const u8, needle: []const u8) bool {
@@ -208,12 +174,15 @@ pub fn check(arena: std.mem.Allocator, tree: *const Ast, report: rule.Report) !v
         };
         if (!std.mem.endsWith(u8, target, ".zig")) continue;
         const resolved = try std.fs.path.resolvePosix(arena, &.{ dir, target });
-        if (isConcreteArchPath(resolved)) {
+        if (rule.isConcreteArchPath(resolved)) {
             try report.add(tree, imp.token, key, "forbidden @import(\"{s}\"): concrete architecture import ({s}) must go through src/arch/memory_bill.zig", .{ target, resolved });
             continue;
         }
-        if (inList(&forbidden_runtime, resolved)) {
-            try report.add(tree, imp.token, key, "forbidden @import(\"{s}\"): memory_bill seam must stay MLX/Metal-free ({s})", .{ target, resolved });
+        if (inList(&forbidden_runtime, resolved) or
+            std.mem.startsWith(u8, resolved, "src/litegpu/") or
+            std.mem.startsWith(u8, resolved, "src/mcp/"))
+        {
+            try report.add(tree, imp.token, key, "forbidden @import(\"{s}\"): memory_bill seam must stay MLX/Metal/HTTP-free ({s})", .{ target, resolved });
             continue;
         }
         if (is_top and std.mem.eql(u8, resolved, "src/arch/registry.zig")) {

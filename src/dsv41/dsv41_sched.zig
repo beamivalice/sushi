@@ -1454,7 +1454,7 @@ pub fn afterSpecBlock(slot: *Slot, gen: *Generator, block: []const u32) void {
 }
 
 pub fn endRequest(config: *const ModelConfig) void {
-    if (!@import("../billing/ledger_plan.zig").ledgerArch(config)) dsv41_borrow.endRequestMlx(config);
+    if (!@import("../billing/ledger_plan.zig").ledgerArch(config)) dsv41_borrow.endRequest();
 }
 
 pub fn flushResident(entry: LoadedView, why: []const u8) void {

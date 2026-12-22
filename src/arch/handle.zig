@@ -632,12 +632,6 @@ pub fn warmTotal(comptime order: std.builtin.AtomicOrder) u64 {
     return sum;
 }
 
-pub fn poolCapped(prev: u64) void {
-    for (vtable.all()) |vt| {
-        if (vt.runtime.serve_pool_capped) |f| f(prev);
-    }
-}
-
 pub fn unloadModel(cfg: *const ModelConfig) void {
     if (arch_config.tagOf(cfg)) |tag| {
         if (vtable.get(tag).runtime.serve_unload_model) |f| f(cfg);

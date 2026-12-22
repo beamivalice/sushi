@@ -1395,28 +1395,6 @@ fn forwardOn(fx: *EngineFixture, r: *@import("dsv41_model.zig").Request, ids: []
     ctx.cache.step = r.position();
     return forwardIds(&fx.xfm, &ctx, ids);
 }
-/// The caps as `serve` installs them, with the engine's own budget live: what a forward and a request's end move.
-const ServedCaps = struct {
-    was_cap: u64,
-
-    fn install() ServedCaps {
-        const self: ServedCaps = .{ .was_cap = dsv41_borrow.pool_ram_cap };
-        dsv41_borrow.pool_ram_cap = 1 << 40;
-        return self;
-    }
-
-    fn restore(self: ServedCaps) void {
-        dsv41_borrow.pool_ram_cap = self.was_cap;
-        mlx.engine.budget(std.math.maxInt(u64)) catch {};
-    }
-
-    fn setOwn(bytes: u64) void {
-        mlx.engine.budget(bytes) catch {};
-    }
-    fn ignore(_: u64) void {}
-    fn clear() void {}
-    const ops: dsv41_borrow.PoolOps = .{ .set_limit = &ignore, .clear = &clear, .set_transient = &ignore, .set_own = &setOwn, .restore_ram = &ignore };
-};
 
 /// `shortPrefillBytes` with a greedy token fed back: a `lead`-row prefill, `k` rows, `steps` steps, each one's logits
 /// and token. `spoil` writes that byte over the pool's free buffers before every forward.
@@ -2335,7 +2313,7 @@ test "dsv41 engine: two Cooler loads in one process each find their own engine b
             const turn = arch_handle.turnFor(arch_handle.handleOf(&first.xfm), &first.config);
             defer turn.end();
             const out = try greedyRun(&first, first.prompt(&buf), 8);
-            dsv41_borrow.endRequestMlx(&first.config);
+            dsv41_borrow.endRequest();
             break :blk out;
         };
         const firsts = mlx.engine.poolLimit();
@@ -2344,7 +2322,7 @@ test "dsv41 engine: two Cooler loads in one process each find their own engine b
         try testing.expect(firsts != null);
         try testing.expect(mlx.engine.poolLimit() != firsts);
         const got = try greedyRun(&second, second.prompt(&buf), 8);
-        dsv41_borrow.endRequestMlx(&second.config);
+        dsv41_borrow.endRequest();
         try testing.expectEqualSlices(u32, &want, &got);
     }
     const loads = [_]*EngineFixture{ &first, &second };

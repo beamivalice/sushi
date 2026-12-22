@@ -3064,7 +3064,7 @@ fn borrowCase(dir: []const u8, ids: []const u32, sc: *Scope, steps: []const usiz
 
     // The first chunk finds the need less one and a half of the last two pools: those two go, the rest stay.
     const first = steps[0];
-    const need = borrow.prefillNeed(&dsv41_state.modelOf(&xfm).?.cfg, true, first, first);
+    const need = borrow.prefillNeed(&dsv41_state.modelOf(&xfm).?.cfg, first, first);
     BorrowProbe.engine = engine;
     try testing.expectEqual(cache_bytes == 64 << 20, engine.plan.resident);
     BorrowProbe.base = need + engine.unionPending() - engine.poolBytes(last) - engine.poolBytes(last - 1) / 2;
@@ -3079,7 +3079,7 @@ fn borrowCase(dir: []const u8, ids: []const u32, sc: *Scope, steps: []const usiz
         const take = @min(n, ids.len - at);
         // On Cooler the fixed decode cap (`cap_fixed_bytes`) exceeds the tiny fixture's 25-row wide bill; lift the
         // synthetic headroom on the first decode step so restore sees the room a real model's prefill leaves behind.
-        if (step == 1) BorrowProbe.base = @max(BorrowProbe.base, borrow.prefillNeed(&dsv41_state.modelOf(&xfm).?.cfg, true, take, at + take) + engine.unionBytes());
+        if (step == 1) BorrowProbe.base = @max(BorrowProbe.base, borrow.prefillNeed(&dsv41_state.modelOf(&xfm).?.cfg, take, at + take) + engine.unionBytes());
         const chunk = try sc.ints(@as([]const i32, @ptrCast(ids[at .. at + take])), &.{ 1, @intCast(take) });
         const logits = try xfm.forward(chunk);
         defer _ = mlx.mlx_array_free(logits);

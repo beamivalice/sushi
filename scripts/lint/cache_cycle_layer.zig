@@ -81,30 +81,6 @@ const prefix_layers = [_]Layer{
     .{ .path = "src/restore_tape_emit.zig", .rank = 5 },
 };
 
-const shared_subdirs = [_][]const u8{
-    "billing",
-    "kv_offload",
-    "prefix",
-    "scheduler",
-    "spec",
-    "arch",
-    "tensor",
-    "exl3",
-    "exl3_ubench",
-    "bento",
-    "kernels",
-    "template",
-    "text",
-    "tool_calls",
-    "tp",
-    "sushibar",
-    "assets",
-    "fixtures",
-    "webui",
-    "expert_stream",
-    "model_load",
-};
-
 const host_runtime_forbidden = [_][]const u8{
     "src/mlx.zig",
     "src/trunk.zig",
@@ -171,22 +147,13 @@ fn containsPath(list: []const []const u8, path: []const u8) bool {
     return false;
 }
 
-fn isConcreteArchPath(path: []const u8) bool {
-    if (!std.mem.startsWith(u8, path, "src/")) return false;
-    const rest = path["src/".len..];
-    const slash = std.mem.indexOfScalar(u8, rest, '/') orelse return false;
-    const subdir = rest[0..slash];
-    for (shared_subdirs) |allowed| {
-        if (std.mem.eql(u8, subdir, allowed)) return false;
-    }
-    return true;
-}
-
 fn isUpperEngine(resolved: []const u8) bool {
     return containsPath(&upper_engine_forbidden, resolved) or
         std.mem.startsWith(u8, resolved, "src/scheduler/") or
         std.mem.startsWith(u8, resolved, "src/model_load/") or
-        isConcreteArchPath(resolved);
+        std.mem.startsWith(u8, resolved, "src/litegpu/") or
+        std.mem.startsWith(u8, resolved, "src/mcp/") or
+        rule.isConcreteArchPath(resolved);
 }
 
 fn isTrunkFile(resolved: []const u8) bool {

@@ -72,30 +72,6 @@ const layers = [_]Layer{
     .{ .path = "src/text/row_grammar.zig", .rank = 4, .kind = .host_general },
 };
 
-const shared_subdirs = [_][]const u8{
-    "billing",
-    "kv_offload",
-    "prefix",
-    "arch",
-    "assets",
-    "bento",
-    "exl3",
-    "exl3_ubench",
-    "expert_stream",
-    "fixtures",
-    "kernels",
-    "model_load",
-    "spec",
-    "scheduler",
-    "sushibar",
-    "template",
-    "tensor",
-    "text",
-    "tool_calls",
-    "tp",
-    "webui",
-};
-
 const forbidden_exact = [_][]const u8{
     "src/mlx.zig",
     "src/metal.zig",
@@ -125,6 +101,8 @@ const forbidden_prefixes = [_][]const u8{
     "src/exl3/",
     "src/exl3_ubench/",
     "src/bento/",
+    "src/litegpu/",
+    "src/mcp/",
     "src/tp/",
     "src/trunk_",
     "src/model_",
@@ -159,16 +137,9 @@ fn hasAnyPrefix(prefixes: []const []const u8, value: []const u8) bool {
     return false;
 }
 
-fn isConcreteArchPath(path: []const u8) bool {
-    if (!std.mem.startsWith(u8, path, "src/")) return false;
-    const rest = path["src/".len..];
-    const slash = std.mem.indexOfScalar(u8, rest, '/') orelse return false;
-    return !inList(&shared_subdirs, rest[0..slash]);
-}
-
 fn isForbiddenRuntimeOrUpper(resolved: []const u8, allow_arch_chat: bool) bool {
     if (inList(&forbidden_exact, resolved) or hasAnyPrefix(&forbidden_prefixes, resolved)) return true;
-    if (isConcreteArchPath(resolved)) return true;
+    if (rule.isConcreteArchPath(resolved)) return true;
     if (std.mem.startsWith(u8, resolved, "src/arch/")) {
         return !(allow_arch_chat and std.mem.eql(u8, resolved, "src/arch/chat.zig"));
     }
