@@ -746,6 +746,14 @@ const static_simd_specs_base = [_]KernelSpec{
         .fc_filter = common.capTopk,
     },
     .{
+        .name = "sushi_exl3_down_reduce_shared_redo",
+        .source_fn = srcReduceFc(src_f16.REDUCE_SHARED_REDO_SOURCE, .shared),
+        .inputs = &.{ common.inSlot("inner", common.fix(.float16)), common.inSlot("part", common.fix(.float16)), common.inSlot("redo", common.fix(.int32)), common.inSlot("svh", common.fix(.float16)), common.idxSlot("slots"), common.inSlot("sc", common.par("SC")), common.inSlot("shared", common.par("SH")) },
+        .outputs = &.{common.outSlot("y", common.par("T"))},
+        .params = &.{ .{ .name = "T", .kind = .fc_dtype, .dtypes = &common.floats }, .{ .name = "SH", .kind = .fc_io_dtype, .dtypes = &common.floats }, .{ .name = "SC", .kind = .fc_io_dtype, .dtypes = &common.floats }, common.fcInt("ODIM"), common.fcInt("TOPK") },
+        .fc_filter = common.capTopk,
+    },
+    .{
         .name = "sushi_exl3_down_reduce_shared_lead",
         .source_fn = srcReduceFc(src_f16.REDUCE_SHARED_SOURCE, .shared),
         .inputs = &.{ common.inSlot("shared", common.par("SH")), common.inSlot("inner", common.fix(.float16)), common.inSlot("svh", common.fix(.float16)), common.idxSlot("slots"), common.inSlot("sc", common.par("SC")) },

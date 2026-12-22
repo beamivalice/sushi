@@ -2382,6 +2382,7 @@ var mid_i8_kernel: ?mlx.mlx_fast_metal_kernel = null;
 var reduce_kernel: ?mlx.mlx_fast_metal_kernel = null;
 
 var reduce_shared_kernel: ?mlx.mlx_fast_metal_kernel = null;
+var reduce_shared_redo_kernel: ?mlx.mlx_fast_metal_kernel = null;
 
 var reduce_shared_expand_kernel: ?mlx.mlx_fast_metal_kernel = null;
 var reduce_shared_expand_fp32_kernel: ?mlx.mlx_fast_metal_kernel = null;
@@ -2631,6 +2632,35 @@ pub fn downFinishReduceWithShared(s: mlx.mlx_stream, inner: mlx.mlx_array, svh: 
 
 pub fn downFinishReduceShared(s: mlx.mlx_stream, inner: mlx.mlx_array, svh: mlx.mlx_array, slots: mlx.mlx_array, scores: mlx.mlx_array, out_dim: c_int, rows: c_int, topk: c_int, out_dtype: mlx.mlx_dtype, shared: mlx.mlx_array) !mlx.mlx_array {
     return downFinishReduceWithShared(s, inner, svh, slots, scores, out_dim, rows, topk, out_dtype, shared, null, false);
+}
+
+pub fn downFinishReduceSharedRedo(s: mlx.mlx_stream, inner: mlx.mlx_array, part: mlx.mlx_array, redo: mlx.mlx_array, svh: mlx.mlx_array, slots: mlx.mlx_array, scores: mlx.mlx_array, out_dim: c_int, rows: c_int, topk: c_int, out_dtype: mlx.mlx_dtype, shared: mlx.mlx_array) !mlx.mlx_array {
+    if (topk < 1 or topk > REDUCE_MAX_TOPK) return error.Exl3TopkUnsupported;
+    const key = DecodeReduceKey{ .out_dim = out_dim, .rows = rows, .topk = topk, .dtype = out_dtype };
+    const cfg = reduce_cfgs.get(key) orelse blk: {
+        const c = mlx.mlx_fast_metal_kernel_config_new();
+        errdefer _ = mlx.mlx_fast_metal_kernel_config_free(c);
+        const sh = if (rows == 1) [_]c_int{out_dim} ++ [_]c_int{0} else [_]c_int{ rows, out_dim };
+        const ndim: usize = if (rows == 1) 1 else 2;
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(c, &sh, ndim, out_dtype));
+        const blocks = @divExact(out_dim, 128);
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(c, 32 * topk * blocks, rows, 1));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(c, 32 * topk, 1, 1));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(c, "T", out_dtype));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c, "ODIM", out_dim));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c, "TOPK", topk));
+        reduce_cfgs.put(key, c);
+        break :blk c;
+    };
+    const ins = [_][*:0]const u8{ "inner", "part", "redo", "svh", "slots", "sc", "shared" };
+    const outs = [_][*:0]const u8{"y"};
+    const kernel = try getNamedKernel(&reduce_shared_redo_kernel, "sushi_exl3_down_reduce_shared_redo", &ins, &outs, src_f16.REDUCE_SHARED_REDO_SOURCE, "");
+    const ov = try applyOuts(s, kernel, &.{ inner, part, redo, svh, slots, scores, shared }, cfg, 1);
+    defer _ = mlx.mlx_vector_array_free(ov);
+    var a = mlx.mlx_array_new();
+    errdefer _ = mlx.mlx_array_free(a);
+    try mlx.check(mlx.mlx_vector_array_get(&a, ov, 0));
+    return a;
 }
 
 /// `downFinishReduceShared` fused with 4-copy hyper-connection stream expand (`[rows, 4 * out_dim]`, dtype `dtype(x1)`).

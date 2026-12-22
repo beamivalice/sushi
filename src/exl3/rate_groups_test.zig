@@ -1576,6 +1576,150 @@ test "exl3 rate groups: a settle recomputing only the picks that missed writes t
     }
 }
 
+fn preSharedRedoCase(t: std.mem.Allocator, s: mlx.mlx_stream, f: *const Fixture, se: rg.SharedExpert) !void {
+    const limit: c_int = 10;
+    const dec: exl3.Decode = .{ .codebook = .pair1, .window = .w16 };
+    const hidden = f.spec.hidden;
+    const rows = f.spec.rows;
+    const topk = f.spec.topk;
+    const xb = try rg.cast(s, f.x, .bfloat16);
+    defer _ = mlx.mlx_array_free(xb);
+    const n: u32 = @intCast(rows * topk);
+    const one = [_]u32{n / 2};
+    const two = [_]u32{ 0, n - 1 };
+    const three = [_]u32{ 1, n / 2, n - 2 };
+    var all: [128]u32 = undefined;
+    for (all[0..n], 0..) |*v, i| v.* = @intCast(i);
+    var host16: [128]u16 = undefined;
+    for (host16[0..n], f.slot_ids) |*h, v| h.* = @intCast(v);
+
+    // Non-zero precomputed shared output (bf16 -> f32), mirroring adapted sharedExpert.
+    const sh_host = try t.alloc(f32, rows * hidden);
+    defer t.free(sh_host);
+    var prng = std.Random.DefaultPrng.init(0x5a12 + rows);
+    const rnd = prng.random();
+    for (sh_host) |*v| v.* = (rnd.float(f32) * 2.0 - 1.0) * 1.5;
+    const sh_raw = try host_side.made(mlx.mlx_array_new_data(sh_host.ptr, &[_]c_int{ @intCast(rows), @intCast(hidden) }, 2, .float32));
+    defer _ = mlx.mlx_array_free(sh_raw);
+    const sh_bf16 = try rg.cast(s, sh_raw, .bfloat16);
+    defer _ = mlx.mlx_array_free(sh_bf16);
+    const sh_f32 = try rg.cast(s, sh_bf16, .float32);
+    defer _ = mlx.mlx_array_free(sh_f32);
+
+    var cw = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(cw);
+    kernels.setDecodeParams(dec);
+    const want = try rg.moeDecodeClampedWith(s, xb, &f.rb, f.slots, f.scores, f.topk(), .float32, sh_bf16, null, limit, .{ .routed_nax_off = true });
+    defer _ = mlx.mlx_array_free(want);
+    const want_bytes = try bytesOf(s, want, &cw);
+    var live: usize = 0;
+    for (std.mem.bytesAsSlice(f32, want_bytes)) |v| {
+        try std.testing.expect(std.math.isFinite(v));
+        if (v != 0) live += 1;
+    }
+    try std.testing.expect(live > want_bytes.len / 8);
+
+    const zeros = try t.alloc(u16, rows * 4 * hidden);
+    defer t.free(zeros);
+    @memset(zeros, 0);
+    const r: c_int = @intCast(rows);
+    const xa = try host_side.made(mlx.mlx_array_new_data(zeros.ptr, &[_]c_int{ r, 4, @intCast(hidden) }, 3, .bfloat16));
+    defer _ = mlx.mlx_array_free(xa);
+    const pa = try host_side.made(mlx.mlx_array_new_data(zeros.ptr, &[_]c_int{ r, 4 }, 2, .float32));
+    defer _ = mlx.mlx_array_free(pa);
+    const ca = try host_side.made(mlx.mlx_array_new_data(zeros.ptr, &[_]c_int{ r, 4, 4 }, 3, .float32));
+    defer _ = mlx.mlx_array_free(ca);
+
+    const Case = struct { kind: RedoKind, expand: ?rg.StreamExpand };
+    const cases = [_]Case{
+        .{ .kind = .one, .expand = null },
+        .{ .kind = .one, .expand = .{ .x = xa, .post = pa, .comb = ca, .fp32 = false } },
+        .{ .kind = .two, .expand = .{ .x = xa, .post = pa, .comb = ca, .fp32 = true } },
+        .{ .kind = .three, .expand = null },
+        .{ .kind = .all, .expand = .{ .x = xa, .post = pa, .comb = ca, .fp32 = false } },
+    };
+    for (cases) |c| {
+        const bad: []const u32 = switch (c.kind) {
+            .one => &one,
+            .two => &two,
+            .three => &three,
+            .all => all[0..n],
+        };
+        var stale: [128]u32 = undefined;
+        @memcpy(stale[0..n], f.slot_ids);
+        for (bad) |p| stale[p] = (f.slot_ids[p] + 1) % f.experts;
+        const queued = try host_side.made(mlx.mlx_array_new_data(&stale, &[_]c_int{@intCast(n)}, 1, .uint32));
+        defer _ = mlx.mlx_array_free(queued);
+
+        var kept: rg.Kept = .{};
+        defer kept.deinit();
+        kernels.setDecodeParams(dec);
+        const first = try rg.moeDecodeClampedWith(s, xb, &f.rb, queued, f.scores, f.topk(), .float32, sh_bf16, null, limit, .{
+            .expand = c.expand,
+            .keep = &kept,
+            .keep_shared_f32 = sh_f32,
+        });
+        defer _ = mlx.mlx_array_free(first);
+        try mlx.check(mlx.mlx_array_eval(first));
+        try std.testing.expect(kept.pre_shared);
+        try std.testing.expect(kept.down.ctx != null and kept.shared.ctx != null);
+
+        // Guardrails: incompatible redo mode, empty/OOB bad, invalid limit, or mismatched shared size decline cleanly.
+        try std.testing.expectEqual(@as(?mlx.mlx_array, null), try rg.moeDecodeClampedSharedRedo(s, xb, &f.rb, f.slots, host16[0..n], f.scores, f.topk(), .float32, se, limit, kept, bad));
+        try std.testing.expectEqual(@as(?mlx.mlx_array, null), try rg.moeDecodeClampedPreSharedRedo(s, xb, &f.rb, f.slots, host16[0..n], f.scores, f.topk(), .float32, limit, kept, &.{}));
+        const oob = [_]u32{n};
+        try std.testing.expectEqual(@as(?mlx.mlx_array, null), try rg.moeDecodeClampedPreSharedRedo(s, xb, &f.rb, f.slots, host16[0..n], f.scores, f.topk(), .float32, limit, kept, &oob));
+        try std.testing.expectEqual(@as(?mlx.mlx_array, null), try rg.moeDecodeClampedPreSharedRedo(s, xb, &f.rb, f.slots, host16[0..n], f.scores, f.topk(), .float32, 200, kept, bad));
+        var bad_sh = kept;
+        bad_sh.shared = pa;
+        try std.testing.expectEqual(@as(?mlx.mlx_array, null), try rg.moeDecodeClampedPreSharedRedo(s, xb, &f.rb, f.slots, host16[0..n], f.scores, f.topk(), .float32, limit, bad_sh, bad));
+
+        kernels.setDecodeParams(dec);
+        kernels.resetFusedDispatchCount();
+        const got = (try rg.moeDecodeClampedPreSharedRedo(s, xb, &f.rb, f.slots, host16[0..n], f.scores, f.topk(), .float32, limit, kept, bad)) orelse return error.TestUnexpectedResult;
+        defer _ = mlx.mlx_array_free(got);
+        var cg = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(cg);
+        const got_bytes = try bytesOf(s, got, &cg);
+        try std.testing.expectEqual(@as(u32, 5), kernels.fusedDispatchCount());
+        try std.testing.expectEqualSlices(u8, want_bytes, got_bytes);
+
+        // Overwrite via holdPreShared and deinit must reset flags and free handles cleanly.
+        kept.holdPreShared(kept.down, sh_f32);
+        try std.testing.expect(kept.pre_shared);
+        kept.deinit();
+        try std.testing.expect(!kept.pre_shared);
+        try std.testing.expect(kept.down.ctx == null and kept.shared.ctx == null);
+    }
+}
+
+test "exl3 rate groups: pre-shared settle redo writes the whole chain's bytes across miss patterns, expand modes, and Kept lifecycle" {
+    const t = std.testing;
+    if (!mlx.streamIsGpu(mlx.gpuStream())) return error.SkipZigTest;
+    const prev_eng = mlx.engine.enabled;
+    defer mlx.engine.enabled = prev_eng;
+    mlx.engine.enabled = true;
+    const s = mlx.engine.stream();
+    const scope = mlx.engine.enter(s);
+    defer scope.end();
+    defer side_cache.dropAll(1);
+    defer kernels.setDecodeParams(.mul1);
+    defer rg.prepared_force = null;
+    rg.prepared_force = true;
+    const rates = [_][3]u32{ .{ 24, 24, 24 }, .{ 32, 32, 40 }, .{ 40, 40, 40 }, .{ 32, 26, 24 } };
+    const experts = [_]u32{ 5, 3, 4, 2 };
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    var f = try sharedLayer(arena.allocator(), s, 512, 256, &rates, &experts, 6, 0x71);
+    defer f.deinit();
+    var se = try sharedOf(&f);
+    defer freeBank(&se.bank);
+    for ([_]usize{ 1, 3, 16 }) |rows| {
+        try f.redraw(arena.allocator(), rows, 400, null, 0x71 + rows);
+        try preSharedRedoCase(t.allocator, s, &f, se);
+    }
+}
+
 test "exl3 rate groups: a settle recomputing only the picks that missed writes the whole chain's bytes at the real 5120x2304 geometry, 1 to 16 rows" {
     const t = std.testing;
     if (!mlx.streamIsGpu(mlx.gpuStream())) return error.SkipZigTest;

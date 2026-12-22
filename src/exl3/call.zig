@@ -140,6 +140,7 @@ pub const fns = struct {
     pub const rate_groups_Ragged_shardMeta = rate_groups.Ragged.shardMeta;
     pub const rate_groups_moeDecode = rate_groups.moeDecode;
     pub const rate_groups_moeDecodeClamped = rate_groups.moeDecodeClamped;
+    pub const rate_groups_moeDecodeClampedPreSharedRedo = rate_groups.moeDecodeClampedPreSharedRedo;
     pub const rate_groups_moeDecodeClampedSharedFused = rate_groups.moeDecodeClampedSharedFused;
     pub const rate_groups_moeDecodeClampedSharedFusedExpand = rate_groups.moeDecodeClampedSharedFusedExpand;
     pub const rate_groups_moeDecodeClampedSharedFusedKeep = rate_groups.moeDecodeClampedSharedFusedKeep;
