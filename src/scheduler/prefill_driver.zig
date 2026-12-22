@@ -265,7 +265,7 @@ pub const PrefillHost = struct {
 pub const SharedState = struct {
     prefill_interleave_cached: std.atomic.Value(u8) = .init(0),
 };
-pub const state_cell = shared_cell.Shared(SharedState, "prefill_driver_state", .{});
+pub const state_cell = shared_cell.SharedOwned(.engine, SharedState, "prefill_driver_state", .{});
 inline fn shared() *SharedState {
     return state_cell.get();
 }

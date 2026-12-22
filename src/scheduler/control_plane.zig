@@ -630,7 +630,7 @@ pub const SharedState = struct {
     gpu_warm_secs: u32 = 60,
     gpu_warm_tick_ns: u64 = sched_policy.GPU_WARM_TICK_NS,
 };
-pub const state_cell = shared_cell.Shared(SharedState, "control_plane_state", .{});
+pub const state_cell = shared_cell.SharedOwned(.engine, SharedState, "control_plane_state", .{});
 pub inline fn shared() *SharedState {
     return state_cell.get();
 }

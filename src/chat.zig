@@ -882,7 +882,7 @@ pub fn formatChat(
 pub const SharedState = struct {
     template_fallbacks: std.atomic.Value(u64) = .init(0),
 };
-pub const state_cell = shared_cell.Shared(SharedState, "chat_state", .{});
+pub const state_cell = shared_cell.SharedOwned(.engine, SharedState, "chat_state", .{});
 pub inline fn shared() *SharedState {
     return state_cell.get();
 }
@@ -2366,7 +2366,7 @@ pub const RefusalTls = struct {
     task_buf: [192]u8 = undefined,
     task_len: usize = 0,
 };
-pub const refusal_tls = shared_cell.SharedThreadLocal(RefusalTls, "chat_refusal_tls", .{});
+pub const refusal_tls = shared_cell.SharedThreadLocalOwned(.engine, RefusalTls, "chat_refusal_tls", .{});
 inline fn refusalTls() *RefusalTls {
     return refusal_tls.get();
 }

@@ -29,7 +29,7 @@ pub const SharedState = struct {
     assertion_id: u32 = 0,
     broken: bool = false,
 };
-pub const state_cell = shared_cell.Shared(SharedState, "sleep_inhibit_state", .{});
+pub const state_cell = shared_cell.SharedOwned(.engine, SharedState, "sleep_inhibit_state", .{});
 pub inline fn shared() *SharedState {
     return state_cell.get();
 }

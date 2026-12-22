@@ -568,10 +568,10 @@ pub const Ledger = struct {
 };
 
 /// What every load on the ledger holds of its budget past the engine's active count (`Ledger.publish`).
-pub const unseen_total_cell = shared_cell.Shared(std.atomic.Value(u64), "billing_ledger_unseen_total", .init(0));
+pub const unseen_total_cell = shared_cell.SharedOwned(.shared_cells, std.atomic.Value(u64), "billing_ledger_unseen_total", .init(0));
 
 /// Sum of full ledger budgets across every live `held_whole` static ledger.
-pub const held_budget_total_cell = shared_cell.Shared(std.atomic.Value(u64), "billing_ledger_held_budget_total", .init(0));
+pub const held_budget_total_cell = shared_cell.SharedOwned(.shared_cells, std.atomic.Value(u64), "billing_ledger_held_budget_total", .init(0));
 
 /// What a memory reading adds to the active bytes for the loads on the ledger, each at its whole budget (D90): all of
 /// them but `reader`'s own, whose bills read its lines.

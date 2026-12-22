@@ -47,8 +47,16 @@ pub const Session = struct {
     driver: ?*Driver = null,
 };
 
-/// The inference thread's session, shared across compile units (`host.o` owns storage).
-pub const session_cell = shared_cell.Shared(Session, "plan_api_session", .{});
+/// The inference thread's session, shared across compile units (`cooler.o` owns storage).
+pub const session_cell = shared_cell.SharedOwned(.cooler, Session, "plan_api_session", .{});
+
+/// Process-wide shared wide-arena tail-alias borrower state (owned by `cooler.o` so host and
+/// architecture units never pull `arena_host.zig` into `shared_all.zig`).
+pub const SharedTailState = struct {
+    owner: ?*anyopaque = null,
+    host: ?*anyopaque = null,
+};
+pub const shared_tail_cell = shared_cell.SharedOwned(.cooler, SharedTailState, "arena_shared_tail", .{});
 
 pub inline fn current() *Session {
     return session_cell.get();

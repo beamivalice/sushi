@@ -17,6 +17,22 @@ pub const engram_backend = struct {};
 pub const engine_backend = struct {};
 pub const arch_registry_test = struct {};
 
+const shared_cell = @import("shared_cell.zig");
+const media_state = @import("media_state.zig");
+
+const media_cells = .{
+    media_state.state_cell,
+};
+
+fn keepShared() callconv(.c) void {
+    shared_cell.keepAll(media_cells);
+}
+
 comptime {
+    shared_cell.validateRegistry(media_cells);
+    for (media_cells) |Cell| {
+        _ = &Cell.keep;
+    }
+    @export(&keepShared, .{ .name = "sushi_media_keep_shared", .visibility = .hidden });
     @import("media_exports.zig").exportAll();
 }

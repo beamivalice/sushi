@@ -116,7 +116,7 @@ pub const SharedState = struct {
     http_awaiting_readers: std.atomic.Value(u32) = .init(0),
 };
 
-pub const state_cell = shared_cell.Shared(SharedState, "server_state", .{});
+pub const state_cell = shared_cell.SharedOwned(.host, SharedState, "server_state", .{});
 pub inline fn shared() *SharedState {
     return state_cell.get();
 }
@@ -342,7 +342,7 @@ pub const SlotRefusals = struct {
     media: ?vision_queue.MediaRefusal = null,
     forward: ?@import("forward_refusal.zig").Text = null,
 };
-pub const refusal_tls = shared_cell.SharedThreadLocal(SlotRefusals, "server_state_refusal", .{});
+pub const refusal_tls = shared_cell.SharedThreadLocalOwned(.host, SlotRefusals, "server_state_refusal", .{});
 pub inline fn slotRefusals() *SlotRefusals {
     return refusal_tls.get();
 }

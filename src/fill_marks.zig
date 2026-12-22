@@ -11,7 +11,7 @@ const State = struct {
     count: usize = 0,
     live: std.atomic.Value(u32) = .init(0),
 };
-pub const state_cell = shared_cell.Shared(State, "fill_marks_state", .{});
+pub const state_cell = shared_cell.SharedOwned(.shared_cells, State, "fill_marks_state", .{});
 
 /// Nonzero while any fill is in flight: the commit of a pass costs this one compare when none is.
 pub inline fn liveCount() u32 {

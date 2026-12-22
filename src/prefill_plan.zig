@@ -508,7 +508,7 @@ pub fn shouldCheckpointSsmPrefill(stride: u32, has_ssm: bool, has_vision: bool) 
 pub const SharedState = struct {
     vision_chunked_cached: ?bool = null,
 };
-pub const state_cell = shared_cell.Shared(SharedState, "prefill_plan_state", .{});
+pub const state_cell = shared_cell.SharedOwned(.engine, SharedState, "prefill_plan_state", .{});
 inline fn shared() *SharedState {
     return state_cell.get();
 }

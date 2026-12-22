@@ -38,7 +38,7 @@ pub const Phases = struct {
 pub const SharedState = struct {
     load: Phases = .{},
 };
-pub const state_cell = shared_cell.Shared(SharedState, "load_clock_state", .{});
+pub const state_cell = shared_cell.SharedOwned(.shared_cells, SharedState, "load_clock_state", .{});
 pub inline fn shared() *SharedState {
     return state_cell.get();
 }

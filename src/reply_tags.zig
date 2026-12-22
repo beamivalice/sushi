@@ -13,7 +13,7 @@ const reply_lead = @import("text/tag_lead.zig");
 
 /// Bytes every reading search has covered on this thread (the tool-call reading and the think-tag passes beside it): a
 /// test holds the work of a whole reply to a multiple of its text, so a pass that rereads the text per call shows.
-pub const work_tls = shared_cell.SharedThreadLocal(usize, "reply_tags_work_tls", 0);
+pub const work_tls = shared_cell.SharedThreadLocalOwned(.engine, usize, "reply_tags_work_tls", 0);
 pub inline fn workPtr() *usize {
     return work_tls.get();
 }

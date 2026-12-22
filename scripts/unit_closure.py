@@ -111,6 +111,21 @@ def _matches_any(path, rules):
     return False
 
 
+def _allow_shared_cells(path):
+    return path in COMMON_LEAVES or path in (
+        "src/shared_cells_unit.zig",
+        "src/kv_offload/types.zig",
+        "src/billing/ledger.zig",
+        "src/cache_stats.zig",
+        "src/expert_stats.zig",
+        "src/load_clock.zig",
+        "src/setting_source.zig",
+        "src/ssd_io_governor.zig",
+        "src/status.zig",
+        "src/forward_refusal.zig",
+    )
+
+
 def _allow_sushibar(path):
     return (
         path in COMMON_LEAVES
@@ -470,6 +485,13 @@ def _allow_host(path):
 
 
 UNITS = {
+    "shared_cells": {
+        "root": "src/shared_cells_unit.zig",
+        "allow": _allow_shared_cells,
+        "max_files": 20,
+        "max_scc": 1,
+        "target_note": "<= 20 files (leaf Shared cells + err_name lookup)",
+    },
     "sushibar": {
         "root": "src/sushibar_main.zig",
         "allow": _allow_sushibar,
@@ -588,6 +610,7 @@ UNITS = {
 }
 
 UNIT_ORDER = (
+    "shared_cells",
     "sushibar",
     "gen-metallib",
     "cooler",

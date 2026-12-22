@@ -1177,7 +1177,7 @@ pub const DtypeTrace = struct {
 /// this counts ops ISSUED (not kernels dispatched — MLX fuses some). Only read
 /// by the decode forward probe; the increment is a single relaxed add on a
 /// path that already does an FFI call, so it does not move any benchmark.
-pub const op_count_cell = shared_cell.Shared(std.atomic.Value(u64), "tensor_op_count", .init(0));
+pub const op_count_cell = shared_cell.SharedOwned(.cooler, std.atomic.Value(u64), "tensor_op_count", .init(0));
 pub const op_count = struct {
     pub inline fn load(comptime order: std.builtin.AtomicOrder) u64 {
         return op_count_cell.get().load(order);
@@ -1692,8 +1692,8 @@ fn latchMlxError(msg: [*:0]const u8, data: ?*anyopaque) callconv(.c) void {
 
 /// Text of the refusal a probe on this thread is about to provoke and will settle itself (it names its step in a
 /// line of its own): MLX's raise of it is logged at debug, not as an error.
-pub const expected_refusal_tls = shared_cell.SharedThreadLocal(?[]const u8, "tensor_expected_refusal", null);
-pub const side_cache_enrolled_cell = shared_cell.Shared(?*anyopaque, "side_cache_enrolled", null);
+pub const expected_refusal_tls = shared_cell.SharedThreadLocalOwned(.cooler, ?[]const u8, "tensor_expected_refusal", null);
+pub const side_cache_enrolled_cell = shared_cell.SharedOwned(.cooler, ?*anyopaque, "side_cache_enrolled", null);
 
 pub inline fn setExpectedRefusal(v: ?[]const u8) void {
     expected_refusal_tls.get().* = v;

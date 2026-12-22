@@ -676,7 +676,7 @@ pub const Switch = struct {
 pub const SharedState = struct {
     process: Switch = .{},
 };
-pub const state_cell = shared_cell.Shared(SharedState, "metrics_state", .{});
+pub const state_cell = shared_cell.SharedOwned(.host, SharedState, "metrics_state", .{});
 pub inline fn shared() *SharedState {
     return state_cell.get();
 }

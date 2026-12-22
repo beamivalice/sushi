@@ -49,7 +49,7 @@ const PinGlobals = struct {
     unpinned_bytes_atomic: std.atomic.Value(u64) = .init(0),
     last_errno_atomic: std.atomic.Value(i32) = .init(0),
 };
-pub const state_cell = shared_cell.Shared(PinGlobals, "wired_pin_state", .{});
+pub const state_cell = shared_cell.SharedOwned(.shared_cells, PinGlobals, "wired_pin_state", .{});
 
 /// TEST-ONLY hooks to simulate `mlock`/`munlock` outcomes (e.g. `EAGAIN` / `ENOMEM`) deterministically.
 pub const LockFn = *const fn (ptr: [*]const u8, len: usize) i32;

@@ -13,7 +13,6 @@
 //!   alias lease first when not suspended, and returns an RAII `NarrowGuard` that aborts on early exit.
 const std = @import("std");
 const builtin = @import("builtin");
-const shared_cell = @import("../../shared_cell.zig");
 const log = @import("../../log.zig");
 const core = @import("../core.zig");
 const pool_class = @import("../pool_class.zig");
@@ -56,13 +55,9 @@ pub fn logArenaReady(log_tag: []const u8, layout: region.Layout, narrow_bytes: u
     });
 }
 
-/// Process-wide shared wide-arena tail-alias borrower state (type-erased so production `ArenaHost`
-/// shares one canonical slot across all architecture `.o` units).
-const SharedTailState = struct {
-    owner: ?*anyopaque = null,
-    host: ?*anyopaque = null,
-};
-pub const shared_tail_cell = shared_cell.Shared(SharedTailState, "arena_shared_tail", .{});
+/// Process-wide shared wide-arena tail-alias borrower state (owned by `cooler.o` via `plan_api`).
+const SharedTailState = plan_api.SharedTailState;
+pub const shared_tail_cell = plan_api.shared_tail_cell;
 
 /// Production `ArenaHost` wired to `tensor/core.zig`, `plan_api.zig`, and `expert_stream.Engine`.
 pub const ArenaHost = Host(core, plan_api, expert_stream.Engine);

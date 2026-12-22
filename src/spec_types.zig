@@ -135,7 +135,7 @@ pub const SharedState = struct {
     /// reverts to the fixed-depth windowed controller for same-boot A/Bs.
     mtp_adaptive_cache: ?bool = null,
 };
-pub const state_cell = shared_cell.Shared(SharedState, "spec_types_state", .{});
+pub const state_cell = shared_cell.SharedOwned(.engine, SharedState, "spec_types_state", .{});
 pub inline fn shared() *SharedState {
     return state_cell.get();
 }

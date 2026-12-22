@@ -7,7 +7,7 @@ const shared_cell = @import("../shared_cell.zig");
 /// Process-wide bytes of live KV slab-pool backing, the figure D97 bills as `kv_slab` (symmetric with
 /// `expert_io.slab_bytes`). A host-allocated `Pool` adds its backing on init and subtracts it on deinit; whoever
 /// allocates an external `MTLBuffer` for a pool adds and subtracts that buffer's length the same way.
-pub const slab_bytes_cell = shared_cell.Shared(std.atomic.Value(u64), "kv_offload_slab_bytes", .init(0));
+pub const slab_bytes_cell = shared_cell.SharedOwned(.shared_cells, std.atomic.Value(u64), "kv_offload_slab_bytes", .init(0));
 pub const slab_bytes = struct {
     pub inline fn load(order: std.builtin.AtomicOrder) u64 {
         return slab_bytes_cell.get().load(order);

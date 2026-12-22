@@ -214,7 +214,22 @@ const DeviceState = struct {
     known: ?Profile = null,
     replaced: ?Profile = null,
 };
-const in_unit: bool = @hasDecl(@import("root"), "sushi_unit");
+/// True when this compile unit owns `device.state_cell` directly (`-Dunits=false`, tests,
+/// standalone binaries, or `shared_cells.o` under `-Dunits=true`). All other `-Dunits=true`
+/// units resolve `&storage` via `@extern("sushi_shared_device_state")`.
+const is_state_owner: bool = blk: {
+    if (builtin.is_test) break :blk true;
+    const root = @import("root");
+    const units_enabled: bool = if (@hasDecl(root, "unit_split"))
+        root.unit_split.units_enabled
+    else
+        @hasDecl(root, "sushi_unit");
+    if (!units_enabled) break :blk true;
+    if (!@hasDecl(root, "sushi_unit")) break :blk false;
+    const u = root.sushi_unit;
+    if (@TypeOf(u) == bool) break :blk false;
+    break :blk u == .shared_cells;
+};
 pub const state_cell = struct {
     pub const is_shared_cell: bool = true;
     pub const cell_name: []const u8 = "device_state";
@@ -226,13 +241,13 @@ pub const state_cell = struct {
     }
 
     comptime {
-        if (!in_unit) {
+        if (is_state_owner) {
             @export(&addr, .{ .name = "sushi_shared_device_state", .visibility = .hidden });
         }
     }
 
     pub inline fn get() *DeviceState {
-        if (!in_unit) return &storage;
+        if (is_state_owner) return &storage;
         if (cached.load(.monotonic)) |p| return p;
         const getter = @extern(*const fn () callconv(.c) *anyopaque, .{ .name = "sushi_shared_device_state" });
         const p: *DeviceState = @ptrCast(@alignCast(getter()));
@@ -241,7 +256,7 @@ pub const state_cell = struct {
     }
 
     pub inline fn keep() void {
-        if (!in_unit) {
+        if (is_state_owner) {
             std.mem.doNotOptimizeAway(&addr);
             std.mem.doNotOptimizeAway(&storage);
         }

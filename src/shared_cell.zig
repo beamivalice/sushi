@@ -19,11 +19,22 @@
 //!   and Mach-O dead-stripping never discard cells that only consumer units call.
 
 const std = @import("std");
+const builtin = @import("builtin");
 
-/// True when compiled into a consumer compile unit whose root declares `pub const sushi_unit = true;`.
-/// Single-unit builds (`-Dunits=false`) and the owner unit (`!@hasDecl(root, "sushi_unit")`) hold
-/// the backing storage directly.
-pub const in_unit: bool = @hasDecl(@import("root"), "sushi_unit");
+/// True when the active root is compiled under `-Dunits=true` (non-test).
+/// Kept free of `unit_split` / `build_options` imports so standalone leaves (e.g. `sushibar`)
+/// can import `shared_cell.zig` without pulling `build_options`.
+pub fn unitsEnabled() bool {
+    if (builtin.is_test) return false;
+    const root = @import("root");
+    if (@hasDecl(root, "unit_split")) return root.unit_split.units_enabled;
+    return @hasDecl(root, "sushi_unit");
+}
+
+/// True when compiled into a non-host compile unit whose root declares `pub const sushi_unit = ...;`
+/// under `-Dunits=true`. Single-unit builds (`-Dunits=false`), tests, and the `.host` unit
+/// (`!@hasDecl(root, "sushi_unit")`) have `in_unit == false`.
+pub const in_unit: bool = unitsEnabled() and @hasDecl(@import("root"), "sushi_unit");
 
 /// Deterministic 64-bit FNV-1a layout hash of `T` (size, alignment, bit-size, type kind, and
 /// recursive field/element layout). Embedded into exported symbol names so mismatched layouts
@@ -293,12 +304,25 @@ pub fn SharedThreadLocal(comptime T: type, comptime name: []const u8, comptime i
     return SharedThreadLocalImpl(T, name, init_value, in_unit);
 }
 
+/// Pure unit-ownership decision factored for direct unit testing across all root configurations.
+/// When `!units_enabled` (monolithic `-Dunits=false` or tests), every cell is locally owned (`true`,
+/// zero `@extern` overhead). Under `-Dunits=true`, an omitted `sushi_unit` (`null`) denotes `.host`,
+/// a legacy `bool` `sushi_unit` owns cells iff `!u`, and an enum tag owns cells iff `u == owner_tag`.
+pub fn isUnitOwnerFor(comptime units_enabled: bool, comptime unit_opt: anytype, comptime owner_tag: anytype) bool {
+    if (!units_enabled) return true;
+    const T = @TypeOf(unit_opt);
+    if (T == @TypeOf(null)) return owner_tag == .host;
+    if (T == bool) return !unit_opt and owner_tag == .host;
+    return unit_opt == owner_tag;
+}
+
+/// True when the active compile unit owns cells assigned to `owner_tag`.
+/// Gated on `unitsEnabled()` so `-Dunits=false` and tests own every cell locally with zero `@extern`.
 pub fn isUnitOwner(comptime owner_tag: anytype) bool {
+    if (!unitsEnabled()) return true;
     const root = @import("root");
-    if (!@hasDecl(root, "sushi_unit")) return true;
-    const u = root.sushi_unit;
-    if (@TypeOf(u) == bool) return !u;
-    return u == owner_tag;
+    if (!@hasDecl(root, "sushi_unit")) return isUnitOwnerFor(true, null, owner_tag);
+    return isUnitOwnerFor(true, root.sushi_unit, owner_tag);
 }
 
 /// Process-wide shared mutable cell owned by a specific non-host compile unit (e.g. `.dsv41`).
@@ -530,4 +554,33 @@ test "shared_cell: typeIdentityHash distinguishes same-size structs with differe
     fnvMixTypeName(&n1, "my_tensor_host.Foo");
     fnvMixTypeName(&n2, "my_Foo");
     try std.testing.expect(n1 != n2);
+}
+
+test "shared_cell: isUnitOwner gates on unitsEnabled and isolates decentralized unit owners" {
+    // Under tests / monolithic builds (`!units_enabled`), every unit owner tag is owned locally.
+    try std.testing.expect(!unitsEnabled());
+    try std.testing.expect(isUnitOwner(.shared_cells));
+    try std.testing.expect(isUnitOwner(.host));
+    try std.testing.expect(isUnitOwner(.cooler));
+    try std.testing.expect(isUnitOwner(.engine));
+    try std.testing.expect(isUnitOwner(.media));
+
+    try std.testing.expect(isUnitOwnerFor(false, .cooler, .shared_cells));
+    try std.testing.expect(isUnitOwnerFor(false, .link, .host));
+    try std.testing.expect(isUnitOwnerFor(false, null, .cooler));
+
+    // Under `-Dunits=true`, each unit owns ONLY its own tag; omitted `sushi_unit` (`null`) is `.host`.
+    try std.testing.expect(isUnitOwnerFor(true, null, .host));
+    try std.testing.expect(!isUnitOwnerFor(true, null, .shared_cells));
+    try std.testing.expect(!isUnitOwnerFor(true, null, .cooler));
+    try std.testing.expect(!isUnitOwnerFor(true, null, .engine));
+
+    try std.testing.expect(isUnitOwnerFor(true, .shared_cells, .shared_cells));
+    try std.testing.expect(!isUnitOwnerFor(true, .shared_cells, .host));
+    try std.testing.expect(!isUnitOwnerFor(true, .shared_cells, .cooler));
+
+    try std.testing.expect(isUnitOwnerFor(true, .cooler, .cooler));
+    try std.testing.expect(!isUnitOwnerFor(true, .cooler, .shared_cells));
+    try std.testing.expect(!isUnitOwnerFor(true, .link, .host));
+    try std.testing.expect(!isUnitOwnerFor(true, .link, .shared_cells));
 }
