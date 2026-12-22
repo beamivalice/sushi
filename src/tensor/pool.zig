@@ -290,7 +290,7 @@ pub const Pool = struct {
                 at -= 1;
                 const store = list.items[at];
                 const rseq = store.rdma.get().last();
-                if (for_host and store.seq > sched.done) continue;
+                if ((for_host or sched.timeout_done_cap != null) and store.seq > sched.done) continue;
                 if (for_host and rseq > 0 and rseq > RdmaState.doneCached(env.rdma_cfg)) continue;
                 // A buffer the open pass already binds would make its next dispatch wait for the ones before it.
                 if (store.seq == sched.seq and sched.pass != null) continue;
