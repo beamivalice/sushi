@@ -730,7 +730,6 @@ pub fn stqRoutedKept(sc: *Scope, dec: exl3.format.Decode, limit: c_int, rb: *con
 pub fn stqRoutedRedo(sc: *Scope, dec: exl3.format.Decode, limit: c_int, rb: *const exl3.Ragged, x: A, slots: A, host_slots: []const u16, wts: A, shared: SharedOp, kept: exl3.rate_groups.Kept, bad: []const u32) !?A {
     if (shared != .layer or dim(x, 0) > exl3.kernels.DECODE_ROWS_MAX) return null;
     const sl = shared.layer;
-    const se = w_mod.sharedBank(sl.ly) orelse return null;
     const L = dim(x, 0);
     const k: c_int = @intCast(dim(slots, 1));
     const flat = try sc.reshape(try sc.astype(slots, .uint32), &.{ci(L) * k});
@@ -738,6 +737,12 @@ pub fn stqRoutedRedo(sc: *Scope, dec: exl3.format.Decode, limit: c_int, rb: *con
     try dec.requireTable();
     exl3.kernels.setDecodeParams(dec);
     const out_dt: mlx.mlx_dtype = if (tp.on()) sl.act else .float32;
+    if (kept.pre_shared) {
+        if (tp.on()) return null;
+        const y = try exl3.rate_groups.moeDecodeClampedPreSharedRedo(sc.s, x, rb, flat, host_slots, scores, k, .float32, limit, kept, bad) orelse return null;
+        return try sc.reshape(try sc.keep(y), &.{ ci(L), ci(dim(x, 1)) });
+    }
+    const se = w_mod.sharedBank(sl.ly) orelse return null;
     const y = try exl3.rate_groups.moeDecodeClampedSharedRedo(sc.s, x, rb, flat, host_slots, scores, k, out_dt, se, limit, kept, bad) orelse return null;
     return try sc.reshape(try sc.keep(y), &.{ ci(L), ci(dim(x, 1)) });
 }
@@ -824,14 +829,18 @@ fn stqRoutedEarlyWith(sc: *Scope, dec: exl3.format.Decode, limit: c_int, rb: *co
             if (try routedWithShared(sc, sl, out_dt, limit, rb, x, flat, scores, k, expand, keep, allow_shared_lora)) |y| return sc.reshape(y, if (expand) |e| mlx.getShape(e.x) else &.{ ci(L), ci(dim(x, 1)) });
         }
         const sy = try shared.value(sc, x);
+        const keep_sh_f32: ?A = if (keep != null and L <= exl3.kernels.DECODE_ROWS_MAX and mlx.mlx_array_dtype(x) == .bfloat16)
+            try sc.astype(sy, .float32)
+        else
+            null;
         // The shared chain left its own codec active.
         exl3.kernels.setDecodeParams(dec);
         if (expand) |e| {
             const epi: exl3.rate_groups.StreamExpand = .{ .x = e.x, .post = e.post, .comb = e.comb, .fp32 = kernels.hcExpandIsFp32() };
-            const y = try sc.keep(try exl3.rate_groups.moeDecodeClampedWith(sc.s, x, rb, flat, scores, k, .float32, sy, null, limit, .{ .expand = epi }));
+            const y = try sc.keep(try exl3.rate_groups.moeDecodeClampedWith(sc.s, x, rb, flat, scores, k, .float32, sy, null, limit, .{ .expand = epi, .keep = keep, .keep_shared_f32 = keep_sh_f32 }));
             return sc.reshape(y, mlx.getShape(e.x));
         }
-        return sc.reshape(try sc.keep(try exl3.rate_groups.moeDecodeClamped(sc.s, x, rb, flat, scores, k, .float32, sy, null, limit)), &.{ ci(L), ci(dim(x, 1)) });
+        return sc.reshape(try sc.keep(try exl3.rate_groups.moeDecodeClampedWith(sc.s, x, rb, flat, scores, k, .float32, sy, null, limit, .{ .keep = keep, .keep_shared_f32 = keep_sh_f32 })), &.{ ci(L), ci(dim(x, 1)) });
     }
     if (shared == .layer) {
         if (try prefillWithShared(sc, shared.layer, limit, rb, x, flat, scores, k, early)) |y| return y;
@@ -939,7 +948,7 @@ pub fn foldsExpand(ctx: MoeCtx, sh: *const Shared, li: usize, x1: A) bool {
     else
         ctx.dspark != null and ctx.layers[li].shared[0].stq != null;
     const decode_rows = rows <= exl3.kernels.DECODE_ROWS_MAX or (!sh.spec_on and joinedDecodeMoeRow(rows, ctx.layers[li].top_k, ctx.rows));
-    return !tp.on() and (!w_mod.sharedLora(&ctx.layers[li]) or (!sh.spec_on and !kernels.hcExpandIsFp32())) and ctx.fused and mlx.streamIsGpu(ctx.s) and resident_or_dspark and sh.img.ctx == null and ctx.cfg.expert_dec != null and
+    return !tp.on() and ctx.fused and mlx.streamIsGpu(ctx.s) and resident_or_dspark and sh.img.ctx == null and ctx.cfg.expert_dec != null and
         decode_rows and ctx.trace == null and ctx.tap == null and ctx.prof(rows) == null and
         kernels.hcExpandServes(x1) and mlx.mlx_array_dtype(x1) == ctx.act;
 }

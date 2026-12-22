@@ -664,6 +664,21 @@ pub const StqStream = struct {
                             const out_e = try moe_mod.stqRouted(&sc, self.cfg.expert_dec.?, @intFromFloat(self.cfg.swiglu_limit), rb, x, slots, wts, .{ .layer = sl });
                             try sc_mod.evalAll(&.{out_e});
                         }
+                        var warm_kept: exl3.rate_groups.Kept = .{};
+                        defer warm_kept.deinit();
+                        var sl_k = m.sharedLayer(li, null);
+                        sl_k.ly = &tmp_ly;
+                        const out_k = try moe_mod.stqRoutedKept(&sc, self.cfg.expert_dec.?, @intFromFloat(self.cfg.swiglu_limit), rb, x, slots, wts, .{ .layer = sl_k }, &warm_kept);
+                        try sc_mod.evalAll(&.{out_k});
+                        if (warm_kept.down.ctx != null) {
+                            const host_u16 = try engine.allocator.alloc(u16, rows * k);
+                            defer engine.allocator.free(host_u16);
+                            for (host_u16, 0..) |*hu, hi| hu.* = @intCast(hi % rb.experts);
+                            const bad_one = [_]u32{0};
+                            if (try moe_mod.stqRoutedRedo(&sc, self.cfg.expert_dec.?, @intFromFloat(self.cfg.swiglu_limit), rb, x, slots, host_u16, wts, .{ .layer = sl_k }, warm_kept, &bad_one)) |out_r| {
+                                try sc_mod.evalAll(&.{out_r});
+                            }
+                        }
                     }
                 }
             }
