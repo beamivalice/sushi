@@ -1734,18 +1734,18 @@ expect_red "trellis rate_groups import of arch folder" 'src/trellis/rate_groups.
 
 tree
 mkdir -p "$TMP/t/src/tensor"
-printf '%s\n' 'const rg = @import("metallib_exl3_rg.zig");' 'pub fn f() void { _ = rg; }' > "$TMP/t/src/tensor/metallib_exl3_dense.zig"
-expect_red "metallib_exl3_dense lateral import of metallib_exl3_rg.zig" 'src/tensor/metallib_exl3_dense.zig:1:12 \[trellis-layer-import\] -: forbidden @import("metallib_exl3_rg.zig")'
+printf '%s\n' 'const rg = @import("metallib_trellis_rg.zig");' 'pub fn f() void { _ = rg; }' > "$TMP/t/src/tensor/metallib_trellis_dense.zig"
+expect_red "metallib_trellis_dense lateral import of metallib_trellis_rg.zig" 'src/tensor/metallib_trellis_dense.zig:1:12 \[trellis-layer-import\] -: forbidden @import("metallib_trellis_rg.zig")'
 
 tree
 mkdir -p "$TMP/t/src/tensor"
-printf '%s\n' 'const top = @import("metallib_exl3.zig");' 'pub fn f() void { _ = top; }' > "$TMP/t/src/tensor/metallib_exl3_common.zig"
-expect_red "metallib_exl3_common upward import of metallib_exl3.zig" 'src/tensor/metallib_exl3_common.zig:1:13 \[trellis-layer-import\] -: forbidden @import("metallib_exl3.zig")'
+printf '%s\n' 'const top = @import("metallib_trellis.zig");' 'pub fn f() void { _ = top; }' > "$TMP/t/src/tensor/metallib_trellis_common.zig"
+expect_red "metallib_trellis_common upward import of metallib_trellis.zig" 'src/tensor/metallib_trellis_common.zig:1:13 \[trellis-layer-import\] -: forbidden @import("metallib_trellis.zig")'
 
 tree
 mkdir -p "$TMP/t/src/tensor"
-printf '%s\n' 'const arch = @import("../dsv41/metallib.zig");' 'pub fn f() void { _ = arch; }' > "$TMP/t/src/tensor/metallib_exl3.zig"
-expect_red "metallib_exl3 import of arch metallib" 'src/tensor/metallib_exl3.zig:1:14 \[trellis-layer-import\] -: forbidden @import("../dsv41/metallib.zig")'
+printf '%s\n' 'const arch = @import("../dsv41/metallib.zig");' 'pub fn f() void { _ = arch; }' > "$TMP/t/src/tensor/metallib_trellis.zig"
+expect_red "metallib_trellis import of arch metallib" 'src/tensor/metallib_trellis.zig:1:14 \[trellis-layer-import\] -: forbidden @import("../dsv41/metallib.zig")'
 
 tree
 mkdir -p "$TMP/t/src/trellis" "$TMP/t/src/tensor"
@@ -1756,10 +1756,10 @@ printf '%s\n' 'const f16 = @import("kernels_source_f16.zig");' 'const i8s = @imp
 printf '%s\n' 'const dev = @import("sushi_device");' 'pub fn ok() void { _ = dev; }' > "$TMP/t/src/trellis/policy.zig"
 printf '%s\n' 'const f16 = @import("kernels_source_f16.zig");' 'const pol = @import("policy.zig");' 'pub fn ok() void { _ = f16; _ = pol; }' > "$TMP/t/src/trellis/expert_trellis_kernels.zig"
 printf '%s\n' 'const rgk = @import("rate_groups_kernels.zig");' 'const k = @import("expert_trellis_kernels.zig");' 'pub fn ok() void { _ = rgk; _ = k; }' > "$TMP/t/src/trellis/rate_groups.zig"
-printf '%s\n' 'const c = @import("metallib_custom.zig");' 'const e = @import("sushi_trellis");' 'pub fn ok() void { _ = c; _ = e; }' > "$TMP/t/src/tensor/metallib_exl3_common.zig"
-printf '%s\n' 'const cm = @import("metallib_exl3_common.zig");' 'pub fn ok() void { _ = cm; }' > "$TMP/t/src/tensor/metallib_exl3_dense.zig"
-printf '%s\n' 'const cm = @import("metallib_exl3_common.zig");' 'const d = @import("metallib_exl3_dense.zig");' 'pub fn ok() void { _ = cm; _ = d; }' > "$TMP/t/src/tensor/metallib_exl3.zig"
-expect_green "valid acyclic Trellis source/policy/dispatch/rate_groups and metallib_exl3 DAG imports"
+printf '%s\n' 'const c = @import("metallib_custom.zig");' 'const e = @import("sushi_trellis");' 'pub fn ok() void { _ = c; _ = e; }' > "$TMP/t/src/tensor/metallib_trellis_common.zig"
+printf '%s\n' 'const cm = @import("metallib_trellis_common.zig");' 'pub fn ok() void { _ = cm; }' > "$TMP/t/src/tensor/metallib_trellis_dense.zig"
+printf '%s\n' 'const cm = @import("metallib_trellis_common.zig");' 'const d = @import("metallib_trellis_dense.zig");' 'pub fn ok() void { _ = cm; _ = d; }' > "$TMP/t/src/tensor/metallib_trellis.zig"
+expect_green "valid acyclic Trellis source/policy/dispatch/rate_groups and metallib_trellis DAG imports"
 
 # rule bills-leaf-import
 tree

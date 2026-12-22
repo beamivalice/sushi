@@ -1311,7 +1311,7 @@ fn addMetallibTrellisModule(
     strip: bool,
 ) *std.Build.Module {
     const trellis_stub = b.createModule(.{
-        .root_source_file = b.path("src/metallib_exl3_host.zig"),
+        .root_source_file = b.path("src/metallib_trellis_host.zig"),
         .target = target,
         .optimize = optimize,
         .strip = strip,
@@ -1965,7 +1965,7 @@ fn addLiteGpuTest(
     const lite_opts_mod = lite_opts.createModule();
     lite_opts_mod.strip = strip;
 
-    // `litegpu_main.zig` re-exports `metallib_exl3_host.zig`'s minimal stub so `litegpu-test`
+    // `litegpu_main.zig` re-exports `metallib_trellis_host.zig`'s minimal stub so `litegpu-test`
     // resolves real catalog symbol names & function constants without linking libmlx/libmlxc/libc++,
     // while keeping `src/tensor/types.zig` owned by one Zig module.
     const lite_device_mod = addDeviceModule(b, target, optimize, strip);

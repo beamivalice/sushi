@@ -69,7 +69,7 @@ pub fn addSushiMetallib(
         "-mmacosx-version-min=26.2",
     };
     // fence.metal uses `#pragma METAL internals : enable`, so it stays standalone.
-    const mlx_whole_files = [_][]const u8{
+    const vendored_whole_files = [_][]const u8{
         "fence",
     };
     // Heaviest static stock units first so `quantized` and `quantized_nax` start immediately at t=0
@@ -92,23 +92,23 @@ pub fn addSushiMetallib(
         "stock_small_b",
         "rdma_coherent",
     };
-    // LPT-balanced unit layout: shard counts break heavy EXL3/NAX stragglers (`exl3_rg_simd` 48s→17s,
-    // `exl3_fz_nax` 39s→17s, `exl3_fz_simd` 38s→14s [6 avoids stride-4 resonance at 4], `nax_small` 26s→11s).
+    // LPT-balanced unit layout: shard counts break heavy Trellis/NAX stragglers (`trellis_rg_simd` 48s→17s,
+    // `trellis_fz_nax` 39s→17s, `trellis_fz_simd` 38s→14s [6 avoids stride-4 resonance at 4], `nax_small` 26s→11s).
     // Generated units are split into small `gen_run` buckets (<= 6 heavy dependants each) so Zig's
     // `std.Io.Threaded.groupAsync` cannot stall a single 46-dependant loop on a synchronous heavy compile
     // when `busy_count >= ncpu`. Each `.metal` unit compiles directly to its own `.metallib` in parallel,
     // then `xcrun metallib --split-module-without-linking` stitches all parts.
     const GenBucket = enum { fz_nax, rg_simd, fz_simd, nax_small, med_rows, light };
     const gen_unit_specs = [_]struct { base: []const u8, shards: usize, bucket: GenBucket }{
-        .{ .base = "exl3_fz_nax", .shards = 6, .bucket = .fz_nax },
-        .{ .base = "exl3_rg_simd", .shards = 5, .bucket = .rg_simd },
-        .{ .base = "exl3_fz_simd", .shards = 6, .bucket = .fz_simd },
+        .{ .base = "trellis_fz_nax", .shards = 6, .bucket = .fz_nax },
+        .{ .base = "trellis_rg_simd", .shards = 5, .bucket = .rg_simd },
+        .{ .base = "trellis_fz_simd", .shards = 6, .bucket = .fz_simd },
         .{ .base = "nax_small", .shards = 2, .bucket = .nax_small },
-        .{ .base = "exl3_rows_nax", .shards = 2, .bucket = .med_rows },
+        .{ .base = "trellis_rows_nax", .shards = 2, .bucket = .med_rows },
         .{ .base = "shared_simd", .shards = 1, .bucket = .med_rows },
         .{ .base = "ops_all", .shards = 1, .bucket = .light },
-        .{ .base = "exl3_simd", .shards = 1, .bucket = .light },
-        .{ .base = "exl3_rows_simd", .shards = 1, .bucket = .light },
+        .{ .base = "trellis_simd", .shards = 1, .bucket = .light },
+        .{ .base = "trellis_rows_simd", .shards = 1, .bucket = .light },
     };
     const GenUnit = struct { name: []const u8, bucket: GenBucket };
     var gen_units: std.ArrayList(GenUnit) = .empty;
@@ -139,11 +139,11 @@ pub fn addSushiMetallib(
     }
 
     const host = b.graph.host;
-    // Keep `.Debug` until Wave A0a eliminates `gen-metallib` sema/LLVM bloat:
-    // empirically `.Debug` = 19s compile + 4s run (23s) vs `.ReleaseSafe` = 27s compile + 0.4s run (27.4s).
+    // Keep `.Debug`: post-Wave-A0a empirically `.Debug` = 9.7s compile + 3.2s run (12.9s)
+    // vs `.ReleaseSafe` = 18.2s compile + 0.4s run (18.6s).
     const gen_opt: std.builtin.OptimizeMode = .Debug;
-    const exl3_host_stub = b.createModule(.{
-        .root_source_file = b.path("src/metallib_exl3_host.zig"),
+    const trellis_host_stub = b.createModule(.{
+        .root_source_file = b.path("src/metallib_trellis_host.zig"),
         .target = host,
         .optimize = gen_opt,
     });
@@ -162,7 +162,7 @@ pub fn addSushiMetallib(
         .target = host,
         .optimize = gen_opt,
         .imports = &.{
-            .{ .name = "mlx_host", .module = exl3_host_stub },
+            .{ .name = "mlx_host", .module = trellis_host_stub },
             .{ .name = "sushi_device", .module = gen_device_mod },
             .{ .name = "sushi_trellis_spec", .module = gen_trellis_spec_mod },
         },
@@ -192,7 +192,7 @@ pub fn addSushiMetallib(
         run.setName(b.fmt("generate sushi.metallib sources ({s})", .{@tagName(tag)}));
         gen_runs[i] = run;
     }
-    // Let the 3 heaviest EXL3 buckets (6+5+6 = 17 shards) claim P-cores first, then release medium
+    // Let the 3 heaviest Trellis buckets (6+5+6 = 17 shards) claim P-cores first, then release medium
     // (`nax_small`, `med_rows`), then the 24 tiny `light`/stock units (0.05s–5s), preventing
     // `std.Io.Threaded.groupAsync` from stalling heavy shards behind short jobs or synchronous dispatch.
     inline for (.{ GenBucket.nax_small, GenBucket.med_rows }) |bkt| {
@@ -209,7 +209,7 @@ pub fn addSushiMetallib(
     const link_tests = b.addSystemCommand(&.{ "xcrun", "-sdk", "macosx", "metallib", "--split-module-without-linking" });
     link_tests.setName("metallib stitch sushi.metallib (tests)");
 
-    // Register generated shards before deferred static stock units so the heaviest EXL3/NAX
+    // Register generated shards before deferred static stock units so the heaviest Trellis/NAX
     // shards claim P-cores immediately after `gen_runs` instead of waiting behind 17 short stock jobs.
     for (gen_units.items) |u| {
         const gen_run = gen_runs[@backingInt(u.bucket)];
@@ -246,7 +246,7 @@ pub fn addSushiMetallib(
         link_tests.addFileArg2(part, .{});
     }
 
-    for (mlx_whole_files) |stem| {
+    for (vendored_whole_files) |stem| {
         const compile = b.addSystemCommand(&metal_flags);
         compile.setName(b.fmt("metal mlx/{s}.metal", .{stem}));
         compile.step.dependOn(stock_gate);
@@ -301,14 +301,14 @@ pub fn addLiteMetallib(
     const shared_units = [_][]const u8{
         "ops_all",
         "shared_simd",
-        "exl3_simd",
-        "exl3_fz_simd_p0of2",
-        "exl3_fz_simd_p1of2",
-        "exl3_fz_nax_p0of2",
-        "exl3_fz_nax_p1of2",
-        "exl3_rows_nax_p0of2",
-        "exl3_rows_nax_p1of2",
-        "exl3_gemm_nax",
+        "trellis_simd",
+        "trellis_fz_simd_p0of2",
+        "trellis_fz_simd_p1of2",
+        "trellis_fz_nax_p0of2",
+        "trellis_fz_nax_p1of2",
+        "trellis_rows_nax_p0of2",
+        "trellis_rows_nax_p1of2",
+        "trellis_gemm_nax",
     };
 
     var units: std.ArrayList([]const u8) = .empty;

@@ -104,7 +104,7 @@ var column_kernel_slots: [2]kernel_src.KernelSlots = @splat(kernel_src.no_kernel
 var column_rope_kernel: kernel_src.KernelSlots = kernel_src.no_kernels;
 
 pub fn columnVariant(comptime nax: bool) struct { slots: *kernel_src.KernelSlots, name: [:0]const u8 } {
-    const name = "sushi_exl3_rows" ++ (if (nax) "_nax" else "") ++ "_columns";
+    const name = "sushi_trellis_rows" ++ (if (nax) "_nax" else "") ++ "_columns";
     return .{ .slots = &column_kernel_slots[@intFromBool(nax)], .name = name };
 }
 
@@ -115,7 +115,7 @@ fn columnKernel(dec: exl3.Decode, comptime nax: bool) !mlx.mlx_fast_metal_kernel
 }
 
 fn columnRopeKernel(dec: exl3.Decode) !mlx.mlx_fast_metal_kernel {
-    return kernel_src.codebookKernelWith(&column_rope_kernel, dec, "sushi_exl3_rows_nax_rope_columns", &ROWS_ROPE_INS, &.{"y"}, src_f16.metalReplaceFound(ROWS_NAX_ROPE_SOURCE, "constexpr uint OT = uint(ODIM) / TILE;", COLUMN_ADDRESS), ROWS_NAX_FRAGS);
+    return kernel_src.codebookKernelWith(&column_rope_kernel, dec, "sushi_trellis_rows_nax_rope_columns", &ROWS_ROPE_INS, &.{"y"}, src_f16.metalReplaceFound(ROWS_NAX_ROPE_SOURCE, "constexpr uint OT = uint(ODIM) / TILE;", COLUMN_ADDRESS), ROWS_NAX_FRAGS);
 }
 
 pub fn columnRowsGeometry(in_dim: c_int, out_dim: c_int, rows: c_int, n: c_int, mode: Mode) RowsGeom {
@@ -202,7 +202,7 @@ pub fn dynGeom(l: RowsLaunch, g: RowsGeom) RowsGeom {
     return d;
 }
 
-/// Whether `launchRowsDyn` serves `l` under `g` on codebook `cb` (`sushi_exl3_rows_{nax,smat}_dyn_scalar`).
+/// Whether `launchRowsDyn` serves `l` under `g` on codebook `cb` (`sushi_trellis_rows_{nax,smat}_dyn_scalar`).
 pub fn dynRowsFits(l: RowsLaunch, g: RowsGeom, cb: exl3.Codebook) bool {
     if (l.thru or cb == .pair1 or l.rows < 1 or l.rows > ROWS_NAX_BF16_MAX) return false;
     const fold = rowsFolds(g);
@@ -222,9 +222,9 @@ fn launchRowsDyn(s: mlx.mlx_stream, x: mlx.mlx_array, trellis: mlx.mlx_array, su
     };
     const dec = kernels.activeDecode().effectiveForRate(.{ .n = l.n });
     const kernel = if (g.nax)
-        try kernel_src.codebookKernelWith(&rows_nax_dyn_kernel, dec, "sushi_exl3_rows_nax_dyn", &ROWS_INS, &.{"y"}, ROWS_NAX_DYN_SOURCE, ROWS_NAX_FRAGS)
+        try kernel_src.codebookKernelWith(&rows_nax_dyn_kernel, dec, "sushi_trellis_rows_nax_dyn", &ROWS_INS, &.{"y"}, ROWS_NAX_DYN_SOURCE, ROWS_NAX_FRAGS)
     else
-        try kernel_src.codebookKernelWith(&rows_smat_dyn_kernel, dec, "sushi_exl3_rows_smat_dyn", &ROWS_INS, &.{"y"}, ROWS_SMAT_DYN_SOURCE, ROWS_SMAT_FRAGS);
+        try kernel_src.codebookKernelWith(&rows_smat_dyn_kernel, dec, "sushi_trellis_rows_smat_dyn", &ROWS_INS, &.{"y"}, ROWS_SMAT_DYN_SOURCE, ROWS_SMAT_FRAGS);
     const ov = try kernels.applyOuts(s, kernel, &.{ x, trellis, suh, svh }, cfg, 1);
     defer _ = mlx.mlx_vector_array_free(ov);
     var y = mlx.mlx_array_new();
@@ -245,9 +245,9 @@ pub fn rowsPendKernel(g: RowsGeom) !mlx.mlx_fast_metal_kernel {
 }
 
 pub fn rowsPendKernelFor(g: RowsGeom, dec: exl3.Decode) !mlx.mlx_fast_metal_kernel {
-    if (g.nax) return kernel_src.codebookKernelWith(&rows_nax_pend_kernel, dec, "sushi_exl3_rows_nax_pend", &ROWS_PEND_INS, &.{"y"}, ROWS_NAX_PEND_SOURCE, ROWS_NAX_FRAGS);
-    if (g.smat) return kernel_src.codebookKernelWith(&rows_smat_pend_kernel, dec, "sushi_exl3_rows_smat_pend", &ROWS_PEND_INS, &.{"y"}, ROWS_SMAT_PEND_SOURCE, ROWS_SMAT_FRAGS);
-    return kernel_src.codebookKernelWith(&rows_pend_kernel, dec, "sushi_exl3_rows_pend", &ROWS_PEND_INS, &.{"y"}, ROWS_PEND_SOURCE, ROWS_HELPERS);
+    if (g.nax) return kernel_src.codebookKernelWith(&rows_nax_pend_kernel, dec, "sushi_trellis_rows_nax_pend", &ROWS_PEND_INS, &.{"y"}, ROWS_NAX_PEND_SOURCE, ROWS_NAX_FRAGS);
+    if (g.smat) return kernel_src.codebookKernelWith(&rows_smat_pend_kernel, dec, "sushi_trellis_rows_smat_pend", &ROWS_PEND_INS, &.{"y"}, ROWS_SMAT_PEND_SOURCE, ROWS_SMAT_FRAGS);
+    return kernel_src.codebookKernelWith(&rows_pend_kernel, dec, "sushi_trellis_rows_pend", &ROWS_PEND_INS, &.{"y"}, ROWS_PEND_SOURCE, ROWS_HELPERS);
 }
 
 /// `rowsKernel` for a launch through bf16 (`Mode.thru_bf16`): f32 rows rounded where they are read. A folding launch
@@ -257,9 +257,9 @@ pub fn rowsThruKernel(g: RowsGeom) !mlx.mlx_fast_metal_kernel {
 }
 
 pub fn rowsThruKernelFor(g: RowsGeom, dec: exl3.Decode) !mlx.mlx_fast_metal_kernel {
-    if (g.nax) return kernel_src.codebookKernelWith(&rows_nax_thru_kernel, dec, "sushi_exl3_rows_nax_thru", &ROWS_INS, &.{"y"}, ROWS_NAX_THRU_SOURCE, ROWS_NAX_FRAGS);
-    if (g.smat) return kernel_src.codebookKernelWith(&rows_smat_thru_kernel, dec, "sushi_exl3_rows_smat_thru", &ROWS_INS, &.{"y"}, ROWS_SMAT_THRU_SOURCE, ROWS_SMAT_FRAGS);
-    return kernel_src.codebookKernelWith(&rows_thru_kernel, dec, "sushi_exl3_rows_thru", &ROWS_INS, &.{"y"}, ROWS_THRU_SOURCE, ROWS_HELPERS);
+    if (g.nax) return kernel_src.codebookKernelWith(&rows_nax_thru_kernel, dec, "sushi_trellis_rows_nax_thru", &ROWS_INS, &.{"y"}, ROWS_NAX_THRU_SOURCE, ROWS_NAX_FRAGS);
+    if (g.smat) return kernel_src.codebookKernelWith(&rows_smat_thru_kernel, dec, "sushi_trellis_rows_smat_thru", &ROWS_INS, &.{"y"}, ROWS_SMAT_THRU_SOURCE, ROWS_SMAT_FRAGS);
+    return kernel_src.codebookKernelWith(&rows_thru_kernel, dec, "sushi_trellis_rows_thru", &ROWS_INS, &.{"y"}, ROWS_THRU_SOURCE, ROWS_HELPERS);
 }
 
 /// A counted launch's kernels: [SIMD, SMAT, NAX] of the one-bank, the normed and the pair's.
@@ -409,10 +409,10 @@ pub fn pinCountedCfg(l_bf16: RowsLaunch, g: RowsGeom, seg_bounds: ?[3]c_int) !Pi
 fn countedBaseKernel(g: RowsGeom, dec: exl3.Decode) !mlx.mlx_fast_metal_kernel {
     const arm = countedArm(g);
     if (g.nax)
-        return kernel_src.codebookKernelWith(&rows_counted_kernels[0][arm], dec, "sushi_exl3_rows_nax_thru_counted", &ROWS_INS, &ROWS_COUNTED_OUTS, ROWS_NAX_THRU_COUNTED_SOURCE, ROWS_NAX_FRAGS ++ COUNTED_STORE);
+        return kernel_src.codebookKernelWith(&rows_counted_kernels[0][arm], dec, "sushi_trellis_rows_nax_thru_counted", &ROWS_INS, &ROWS_COUNTED_OUTS, ROWS_NAX_THRU_COUNTED_SOURCE, ROWS_NAX_FRAGS ++ COUNTED_STORE);
     if (g.smat)
-        return kernel_src.codebookKernelWith(&rows_counted_kernels[0][arm], dec, "sushi_exl3_rows_smat_thru_counted", &ROWS_INS, &ROWS_COUNTED_OUTS, ROWS_SMAT_THRU_COUNTED_SOURCE, ROWS_SMAT_FRAGS ++ COUNTED_STORE);
-    return kernel_src.codebookKernelWith(&rows_counted_kernels[0][arm], dec, "sushi_exl3_rows_thru_counted", &ROWS_INS, &ROWS_COUNTED_OUTS, ROWS_THRU_COUNTED_SOURCE, ROWS_HELPERS ++ COUNTED_STORE);
+        return kernel_src.codebookKernelWith(&rows_counted_kernels[0][arm], dec, "sushi_trellis_rows_smat_thru_counted", &ROWS_INS, &ROWS_COUNTED_OUTS, ROWS_SMAT_THRU_COUNTED_SOURCE, ROWS_SMAT_FRAGS ++ COUNTED_STORE);
+    return kernel_src.codebookKernelWith(&rows_counted_kernels[0][arm], dec, "sushi_trellis_rows_thru_counted", &ROWS_INS, &ROWS_COUNTED_OUTS, ROWS_THRU_COUNTED_SOURCE, ROWS_HELPERS ++ COUNTED_STORE);
 }
 
 /// Fast-path counted BF16 launch using configs pre-pinned in `Geo.Row`, skipping `countedFits` and `rows_counted_cfgs`.
@@ -485,11 +485,11 @@ fn launchRowsCountedChecked(s: mlx.mlx_stream, x: mlx.mlx_array, trellis: mlx.ml
             const cfg = try countedCfg(.{ .rows = rk, .kind = .normed }, l, g, .float32);
             const ins = ROWS_INS ++ [_][*:0]const u8{ "w", "eps" };
             const kernel = if (g.nax)
-                try kernel_src.codebookKernelWith(&rows_counted_kernels[1][arm], dec, "sushi_exl3_rows_nax_thru_counted_rms", &ins, &ROWS_COUNTED_OUTS, ROWS_NAX_THRU_COUNTED_RMS_SOURCE, ROWS_NAX_FRAGS ++ COUNTED_STORE)
+                try kernel_src.codebookKernelWith(&rows_counted_kernels[1][arm], dec, "sushi_trellis_rows_nax_thru_counted_rms", &ins, &ROWS_COUNTED_OUTS, ROWS_NAX_THRU_COUNTED_RMS_SOURCE, ROWS_NAX_FRAGS ++ COUNTED_STORE)
             else if (g.smat)
-                try kernel_src.codebookKernelWith(&rows_counted_kernels[1][arm], dec, "sushi_exl3_rows_smat_thru_counted_rms", &ins, &ROWS_COUNTED_OUTS, ROWS_SMAT_THRU_COUNTED_RMS_SOURCE, ROWS_SMAT_FRAGS ++ COUNTED_STORE)
+                try kernel_src.codebookKernelWith(&rows_counted_kernels[1][arm], dec, "sushi_trellis_rows_smat_thru_counted_rms", &ins, &ROWS_COUNTED_OUTS, ROWS_SMAT_THRU_COUNTED_RMS_SOURCE, ROWS_SMAT_FRAGS ++ COUNTED_STORE)
             else
-                try kernel_src.codebookKernelWith(&rows_counted_kernels[1][arm], dec, "sushi_exl3_rows_thru_counted_rms", &ins, &ROWS_COUNTED_OUTS, ROWS_THRU_COUNTED_RMS_SOURCE, ROWS_HELPERS ++ COUNTED_STORE);
+                try kernel_src.codebookKernelWith(&rows_counted_kernels[1][arm], dec, "sushi_trellis_rows_thru_counted_rms", &ins, &ROWS_COUNTED_OUTS, ROWS_THRU_COUNTED_RMS_SOURCE, ROWS_HELPERS ++ COUNTED_STORE);
             return applyCountedRows(s, kernel, &.{ x, trellis, suh, svh, n.w, n.eps }, cfg);
         },
     }
@@ -517,11 +517,11 @@ pub fn launchRowsPair(s: mlx.mlx_stream, x: mlx.mlx_array, a: [3]mlx.mlx_array, 
     const dec = kernels.activeDecode().effectiveForRate(.{ .n = l.n });
     const arm = countedArm(g);
     const kernel = if (g.nax)
-        try kernel_src.codebookKernelWith(&rows_counted_kernels[2][arm], dec, "sushi_exl3_rows_nax_thru_counted_pair", &ins, &ROWS_COUNTED_OUTS, ROWS_NAX_THRU_COUNTED_PAIR_SOURCE, ROWS_NAX_FRAGS ++ COUNTED_STORE)
+        try kernel_src.codebookKernelWith(&rows_counted_kernels[2][arm], dec, "sushi_trellis_rows_nax_thru_counted_pair", &ins, &ROWS_COUNTED_OUTS, ROWS_NAX_THRU_COUNTED_PAIR_SOURCE, ROWS_NAX_FRAGS ++ COUNTED_STORE)
     else if (g.smat)
-        try kernel_src.codebookKernelWith(&rows_counted_kernels[2][arm], dec, "sushi_exl3_rows_smat_thru_counted_pair", &ins, &ROWS_COUNTED_OUTS, ROWS_SMAT_THRU_COUNTED_PAIR_SOURCE, ROWS_SMAT_FRAGS ++ COUNTED_STORE)
+        try kernel_src.codebookKernelWith(&rows_counted_kernels[2][arm], dec, "sushi_trellis_rows_smat_thru_counted_pair", &ins, &ROWS_COUNTED_OUTS, ROWS_SMAT_THRU_COUNTED_PAIR_SOURCE, ROWS_SMAT_FRAGS ++ COUNTED_STORE)
     else
-        try kernel_src.codebookKernelWith(&rows_counted_kernels[2][arm], dec, "sushi_exl3_rows_thru_counted_pair", &ins, &ROWS_COUNTED_OUTS, ROWS_THRU_COUNTED_PAIR_SOURCE, ROWS_HELPERS ++ COUNTED_STORE);
+        try kernel_src.codebookKernelWith(&rows_counted_kernels[2][arm], dec, "sushi_trellis_rows_thru_counted_pair", &ins, &ROWS_COUNTED_OUTS, ROWS_THRU_COUNTED_PAIR_SOURCE, ROWS_HELPERS ++ COUNTED_STORE);
     return applyCountedRows(s, kernel, &.{ x, a[0], a[1], a[2], b[0], b[1], b[2] }, cfg);
 }
 
@@ -531,9 +531,9 @@ pub fn rowsKernel(g: RowsGeom) anyerror!mlx.mlx_fast_metal_kernel {
 }
 
 pub fn rowsKernelFor(g: RowsGeom, dec: exl3.Decode) !mlx.mlx_fast_metal_kernel {
-    if (g.nax) return kernel_src.codebookKernelWith(&rows_nax_kernel, dec, "sushi_exl3_rows_nax", &ROWS_INS, &.{"y"}, ROWS_NAX_SOURCE, ROWS_NAX_FRAGS);
-    if (g.smat) return kernel_src.codebookKernelWith(&rows_smat_kernel, dec, "sushi_exl3_rows_smat", &ROWS_INS, &.{"y"}, ROWS_SMAT_SOURCE, ROWS_SMAT_FRAGS);
-    return kernel_src.codebookKernelWith(&rows_kernel, dec, "sushi_exl3_rows", &ROWS_INS, &.{"y"}, ROWS_SOURCE, ROWS_HELPERS);
+    if (g.nax) return kernel_src.codebookKernelWith(&rows_nax_kernel, dec, "sushi_trellis_rows_nax", &ROWS_INS, &.{"y"}, ROWS_NAX_SOURCE, ROWS_NAX_FRAGS);
+    if (g.smat) return kernel_src.codebookKernelWith(&rows_smat_kernel, dec, "sushi_trellis_rows_smat", &ROWS_INS, &.{"y"}, ROWS_SMAT_SOURCE, ROWS_SMAT_FRAGS);
+    return kernel_src.codebookKernelWith(&rows_kernel, dec, "sushi_trellis_rows", &ROWS_INS, &.{"y"}, ROWS_SOURCE, ROWS_HELPERS);
 }
 
 /// Parsed segment column ranges `[starts[i], ends[i])` for `projectRowsSegmented`.
@@ -981,7 +981,7 @@ pub fn launchRowsNormedRing(s: mlx.mlx_stream, x: mlx.mlx_array, trellis: mlx.ml
     return finish.rowsFinishRmsRing(s, part, svh, l, g.nsplit, norm, kr);
 }
 
-/// Pure geometry, dtype, and codebook contract for `launchRowsRope` (`sushi_exl3_rows_nax_rope_{scalar,pair1}` when folded).
+/// Pure geometry, dtype, and codebook contract for `launchRowsRope` (`sushi_trellis_rows_nax_rope_{scalar,pair1}` when folded).
 pub fn ropeKernelFits(l: RowsLaunch, g: RowsGeom, cb: exl3.Codebook) bool {
     if (l.groups != 1 or l.thru or l.rows < 1 or l.rows > geomRowsMax(g)) return false;
     if (l.ot_stride != 0 and g.smat) return false;
@@ -996,7 +996,7 @@ pub fn ropeFits(l: RowsLaunch, g: RowsGeom, rp: Rope) bool {
     return ropeDimsFit(l.out_dim, rp);
 }
 
-/// `rowsFinish` with tail RoPE folded into the output store (`sushi_exl3_rows_finish_rope`).
+/// `rowsFinish` with tail RoPE folded into the output store (`sushi_trellis_rows_finish_rope`).
 /// `launchRows` with tail RoPE folded into the output store (in `ROWS_NAX_ROPE_SOURCE` when folded, or in
 /// `ROWS_FINISH_ROPE_SOURCE` when k-split), eliminating the full-query DRAM roundtrip in `ropeKvRing`.
 pub fn launchRowsRope(s: mlx.mlx_stream, x: mlx.mlx_array, trellis: mlx.mlx_array, suh: mlx.mlx_array, svh: mlx.mlx_array, l: RowsLaunch, g: RowsGeom, rp: Rope) !mlx.mlx_array {
@@ -1016,7 +1016,7 @@ pub fn launchRowsRope(s: mlx.mlx_stream, x: mlx.mlx_array, trellis: mlx.mlx_arra
         const kernel = if (l.ot_stride != 0)
             try columnRopeKernel(eff)
         else
-            try kernel_src.codebookKernelWith(&rows_nax_rope_kernel, eff, "sushi_exl3_rows_nax_rope", &ROWS_ROPE_INS, &.{"y"}, ROWS_NAX_ROPE_SOURCE, ROWS_NAX_FRAGS);
+            try kernel_src.codebookKernelWith(&rows_nax_rope_kernel, eff, "sushi_trellis_rows_nax_rope", &ROWS_ROPE_INS, &.{"y"}, ROWS_NAX_ROPE_SOURCE, ROWS_NAX_FRAGS);
         const ov = try kernels.applyOuts(s, kernel, &.{ x, trellis, suh, svh, rp.freqs, rp.pos }, cfg, 1);
         defer _ = mlx.mlx_vector_array_free(ov);
         var y = mlx.mlx_array_new();

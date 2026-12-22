@@ -1,17 +1,17 @@
 //! EXL3 rate-grouped & fused/folded metallib compilation units:
-//!   - `exl3_rg_simd`: `rate_groups` mixed-rate decode kernels (unified rate switch + FC tile_major/clamp)
-//!   - `exl3_fz_simd`: fused SIMD kernels (`sushi_exl3_fz_*`, `sushi_rg_fold_*`, `sushi_gated_fold_*` affine)
-//!   - `exl3_fz_nax`:  NAX fused kernels (`sushi_exl3_fz_{pair,down}*_snax*`, `sushi_rg_fold_*_tr_*`, `sushi_gated_fold_*_tr_*`)
+//!   - `trellis_rg_simd`: `rate_groups` mixed-rate decode kernels (unified rate switch + FC tile_major/clamp)
+//!   - `trellis_fz_simd`: fused SIMD kernels (`sushi_trellis_fz_*`, `sushi_rg_fold_*`, `sushi_gated_fold_*` affine)
+//!   - `trellis_fz_nax`:  NAX fused kernels (`sushi_trellis_fz_{pair,down}*_snax*`, `sushi_rg_fold_*_tr_*`, `sushi_gated_fold_*_tr_*`)
 const std = @import("std");
 const custom = @import("metallib_custom.zig");
-const common = @import("metallib_exl3_common.zig");
-const exl3_mod = @import("sushi_trellis");
-const src_f16 = exl3_mod.kernels_source_f16;
-const src_fused = exl3_mod.kernels_source_fused;
-const rg_kernels = exl3_mod.rate_groups_kernels;
-const project_rows = exl3_mod.project_rows;
-const shared_trellis = exl3_mod.shared_trellis;
-const riders_gated = exl3_mod.riders_gated;
+const common = @import("metallib_trellis_common.zig");
+const trellis_mod = @import("sushi_trellis");
+const src_f16 = trellis_mod.kernels_source_f16;
+const src_fused = trellis_mod.kernels_source_fused;
+const rg_kernels = trellis_mod.rate_groups_kernels;
+const project_rows = trellis_mod.project_rows;
+const shared_trellis = trellis_mod.shared_trellis;
+const riders_gated = trellis_mod.riders_gated;
 const KernelSpec = custom.KernelSpec;
 const ParamSpec = custom.ParamSpec;
 const InputSlot = custom.InputSlot;
@@ -128,8 +128,8 @@ fn buildMixedRateBody(a: std.mem.Allocator, kind: common.RgKind, group: u32, com
     if (kind == .pair and group == 0) {
         base = try alignPairPrepared(a, base);
     }
-    // Unified scalar/PAIR1 mixed-rate header makes `EXL3_LANE_FIRST` a function constant (`FC_B11`),
-    // so route lane reads through `exl3_lane_fc`/`exl3_lane_word_fc` (constant-folded per `constexpr uint N`).
+    // Unified scalar/PAIR1 mixed-rate header makes `TRELLIS_LANE_FIRST` a function constant (`FC_B11`),
+    // so route lane reads through `trellis_lane_fc`/`trellis_lane_word_fc` (constant-folded per `constexpr uint N`).
     base = try common.fcLaneRewrites(a, base);
     if (kind == .down) {
         base = try common.addFcClamp(a, base);
@@ -141,9 +141,9 @@ fn buildMixedRateBody(a: std.mem.Allocator, kind: common.RgKind, group: u32, com
         "constexpr uint N = uint(NHW);\nconstexpr uint PACKED_HW = N;\nconstexpr uint PACKED_W = N / 2u;\n";
     const pair_loop = "for (uint proj = 0u; proj < 2u; proj++) {\n";
 
-    const d = std.mem.indexOf(u8, base, n_decl) orelse std.debug.panic("metallib_exl3: rg missing N_DECL", .{});
+    const d = std.mem.indexOf(u8, base, n_decl) orelse std.debug.panic("metallib_trellis: rg missing N_DECL", .{});
     const split_anchor = if (group > 0) "const uint prow = " else if (down) "float acc[OTPT_CAP][4] = {};" else pair_loop;
-    const anchor_pos = std.mem.indexOf(u8, base, split_anchor) orelse std.debug.panic("metallib_exl3: rg missing split anchor", .{});
+    const anchor_pos = std.mem.indexOf(u8, base, split_anchor) orelse std.debug.panic("metallib_trellis: rg missing split anchor", .{});
     const z = if (group > 0 or down) base.len else std.mem.lastIndexOfScalar(u8, base, '}') orelse unreachable;
 
     const body_slice = if (group > 0 or down) base[anchor_pos..z] else base[anchor_pos + pair_loop.len .. z];
@@ -162,7 +162,7 @@ fn buildMixedRateBody(a: std.mem.Allocator, kind: common.RgKind, group: u32, com
     if (group > 0 and !down) {
         body = try common.replaceAllAlloc(a, body, pair_loop, "{\n");
     }
-    // FC_B13 (EXL3_TILE_MAJOR) retiling in-place (constant-folded at PSO creation).
+    // FC_B13 (TRELLIS_TILE_MAJOR) retiling in-place (constant-folded at PSO creation).
     body = try common.replaceOptAlloc(a, body, "const size_t kstep_w = (size_t)OT * PACKED_W;", "const size_t kstep_w = (size_t)(FC_B13 ? 2u : OT) * PACKED_W;");
     body = try common.replaceOptAlloc(a, body, "SGS * OT * PACKED_W", "(FC_B13 ? (SGS * 2u * PACKED_W) : (SGS * OT * PACKED_W))");
     if (std.mem.indexOf(u8, body, "((size_t)(tk0 + tk_off) * (size_t)OT + ot) * PACKED_W") != null) {
@@ -447,22 +447,22 @@ fn srcFzSnaxStage(comptime is_down: bool, comptime group: u32) ?custom.SourceFn 
                     \\    for (uint c = 0u; c < 4u; c++) {
                     \\      const uint col = col0 * 32u + ct * 16u + uint(origin.x) + c;
                     \\      if constexpr (FOLD || KPARTS > 1u) tgm[(row * KPARTS + kslice) * 128u + col] = destination[ct * 8u + 4u * h + c];
-                    \\      else exl3_store(y + (size_t)(row * uint(NSPLIT) + split) * uint(ODIM) + ot0 * TILE + col, exl3_out(float(destination[ct * 8u + 4u * h + c])));
+                    \\      else trellis_store(y + (size_t)(row * uint(NSPLIT) + split) * uint(ODIM) + ot0 * TILE + col, trellis_out(float(destination[ct * 8u + 4u * h + c])));
                     \\    }
                 ,
                     \\    const uint col = col0 * 32u + ct * 16u + uint(origin.x);
                     \\    float4 out4;
                     \\    for (uint c = 0u; c < 4u; c++) {
-                    \\      out4[c] = exl3_out(float(destination[ct * 8u + 4u * h + c]));
+                    \\      out4[c] = trellis_out(float(destination[ct * 8u + 4u * h + c]));
                     \\    }
                     \\    *(device float4 *)(y + (size_t)(row * uint(NSPLIT) + split) * uint(ODIM) + ot0 * TILE + col) = out4;
                 );
             } else {
                 s = try common.replaceOnceAlloc(a, s,
                     \\      if constexpr (FOLD || KPARTS > 1u) tgm[(row * KPARTS + kslice) * 128u + col] = destination[ct * 8u + 4u * h + c];
-                    \\      else exl3_store(y + (size_t)(row * uint(NSPLIT) + split) * uint(ODIM) + ot0 * TILE + col, exl3_out(float(destination[ct * 8u + 4u * h + c])));
+                    \\      else trellis_store(y + (size_t)(row * uint(NSPLIT) + split) * uint(ODIM) + ot0 * TILE + col, trellis_out(float(destination[ct * 8u + 4u * h + c])));
                 ,
-                    \\      exl3_store(y + (size_t)(row * uint(NSPLIT) + split) * uint(ODIM) + ot0 * TILE + col, exl3_out(float(destination[ct * 8u + 4u * h + c])));
+                    \\      trellis_store(y + (size_t)(row * uint(NSPLIT) + split) * uint(ODIM) + ot0 * TILE + col, trellis_out(float(destination[ct * 8u + 4u * h + c])));
                 );
             }
             const fold_idx = std.mem.indexOf(u8, s, "if constexpr (FOLD) {") orelse return error.MissingFoldTail;
@@ -514,8 +514,8 @@ fn srcFzSmatStage(comptime is_down: bool, comptime group: u32) ?custom.SourceFn 
             s = try common.replaceOnceAlloc(a, s, "constexpr uint MB = (uint(ROWS) + 7u) / 8u;", "constexpr uint MB = 2u;");
             s = try common.replaceOnceAlloc(a, s, "constexpr uint OT = uint(ODIM) / TILE;", "const uint OT = uint(ODIM) / TILE;");
             s = try common.replaceOnceAlloc(a, s, "constexpr uint KT = uint(IDIM) / uint(NSPLIT) / TILE;", "const uint KT = uint(IDIM) / uint(NSPLIT) / TILE;");
-            s = try common.replaceOnceAlloc(a, s, "exl3_lane_bits<N> merged[UNR][2];", "exl3_lane_bits<N> merged[2][2];");
-            s = try common.replaceOnceAlloc(a, s, "if constexpr (EXL3_LANE_FIRST == 0u) {", "if (EXL3_LANE_FIRST == 0u) {");
+            s = try common.replaceOnceAlloc(a, s, "trellis_lane_bits<N> merged[UNR][2];", "trellis_lane_bits<N> merged[2][2];");
+            s = try common.replaceOnceAlloc(a, s, "if constexpr (TRELLIS_LANE_FIRST == 0u) {", "if (TRELLIS_LANE_FIRST == 0u) {");
             s = try common.replaceAllAlloc(a, s, "#pragma clang loop unroll(full)\n    for (uint u = 0u; u < uint(UNR); u++) {", "#pragma clang loop unroll(full)\n    for (uint u = 0u; u < 2u; u++) { if (u >= uint(UNR)) break;");
             const tr_fc = try common.fcSingleRateNhw(a, s);
             const b_full = try std.mem.concat(a, u8, &.{ "{\n", tr_fc, "\n}\n" });
@@ -931,8 +931,8 @@ fn srcFoldTrellisSimd(comptime mixed: bool, comptime kind: common.RgKind, compti
 
 fn rgPairSpec() KernelSpec {
     return .{
-        .name = "sushi_exl3_rg_pair",
-        .header_fn = custom.codegenFn(common.exl3HeaderFn),
+        .name = "sushi_trellis_rg_pair",
+        .header_fn = custom.codegenFn(common.trellisHeaderFn),
         .source_arg = common.hdr_rg_codec,
         .source_fn = srcRg(.pair, 0, false),
         .inputs = &.{ common.inSlot("x", common.par("X")), common.inSlot("suhg", common.fix(.float16)), common.inSlot("suhu", common.fix(.float16)), common.inSlot("tg", common.fix(.uint16)), common.inSlot("tu", common.fix(.uint16)), common.inSlot("slots", common.fix(.uint32)), common.inSlot("meta", common.fix(.uint32)) },
@@ -944,8 +944,8 @@ fn rgPairSpec() KernelSpec {
 
 fn rgDownSpec() KernelSpec {
     return .{
-        .name = "sushi_exl3_rg_down",
-        .header_fn = custom.codegenFn(common.exl3HeaderFn),
+        .name = "sushi_trellis_rg_down",
+        .header_fn = custom.codegenFn(common.trellisHeaderFn),
         .source_arg = common.hdr_rg_codec,
         .source_fn = srcRg(.down, 0, false),
         .inputs = &.{ common.inSlot("ig", common.fix(.float32)), common.inSlot("iu", common.fix(.float32)), common.inSlot("trellis", common.fix(.uint16)), common.inSlot("svhg", common.fix(.float16)), common.inSlot("svhu", common.fix(.float16)), common.inSlot("suhd", common.fix(.float16)), common.inSlot("slots", common.fix(.uint32)), common.inSlot("meta", common.fix(.uint32)) },
@@ -960,8 +960,8 @@ fn rgPrepPairSpec(comptime group: u32, comptime lowreg: bool) KernelSpec {
     const otpts: []const i32 = if (group > 2) &.{1} else &.{ 1, 2 };
     const use_nsg = !lowreg and group <= 2;
     return .{
-        .name = "sushi_exl3_rg_pair_prepared" ++ suffix,
-        .header_fn = custom.codegenFn(common.exl3HeaderFn),
+        .name = "sushi_trellis_rg_pair_prepared" ++ suffix,
+        .header_fn = custom.codegenFn(common.trellisHeaderFn),
         .source_arg = common.hdr_rg_codec,
         .source_fn = srcRg(.pair_prepared, group, lowreg),
         .inputs = &.{ common.inSlot("prep", common.fix(.float16)), common.inSlot("tg", common.fix(.uint16)), common.inSlot("tu", common.fix(.uint16)), common.inSlot("slots", common.fix(.uint32)), common.inSlot("meta", common.fix(.uint32)) },
@@ -981,8 +981,8 @@ fn rgPrepDownSpec(comptime group: u32) KernelSpec {
     const otpts: []const i32 = if (group > 2) &.{1} else &.{ 1, 2 };
     const use_nsg = group <= 2;
     return .{
-        .name = "sushi_exl3_rg_down_prepared" ++ suffix,
-        .header_fn = custom.codegenFn(common.exl3HeaderFn),
+        .name = "sushi_trellis_rg_down_prepared" ++ suffix,
+        .header_fn = custom.codegenFn(common.trellisHeaderFn),
         .source_arg = common.hdr_rg_codec,
         .source_fn = srcRg(.down_prepared, group, false),
         .inputs = &.{ common.inSlot("middle", common.fix(.float16)), common.inSlot("trellis", common.fix(.uint16)), common.inSlot("slots", common.fix(.uint32)), common.inSlot("meta", common.fix(.uint32)) },
@@ -1023,7 +1023,7 @@ fn fzPairSpec(comptime group: u32, comptime lowreg: bool) KernelSpec {
         &[_]ParamSpec{ .{ .name = "GROUP", .kind = .ct_int, .ints = &.{@as(i32, @intCast(group))} }, common.fcIntIn("OTPT", &.{ 1, 2 }), common.fcInt("NSPLIT"), common.fcInt("TOPK"), common.fcInt("IDIM"), common.fcInt("ODIM"), common.fcInt("FUNNEL"), common.ign("NSLOTS") };
     const b_p = &[_]ParamSpec{ common.fcInt("S_IDIM"), common.fcInt("S_ODIM"), common.fcInt("S_NHW"), common.fcInt("S_ROWS"), common.ign("S_SHARED_ROWS") };
     return .{
-        .name = "sushi_exl3_fz_pair" ++ g_s,
+        .name = "sushi_trellis_fz_pair" ++ g_s,
         .header_fn = hdrFzStage(),
         .source_fn = srcFzStage(false, group, lowreg),
         .inputs = &.{
@@ -1044,7 +1044,7 @@ fn fzDownSpec(comptime group: u32) KernelSpec {
         &[_]ParamSpec{ .{ .name = "GROUP", .kind = .ct_int, .ints = &.{@as(i32, @intCast(group))} }, common.fcIntIn("OTPT", &.{ 1, 2 }), common.fcInt("NSPLIT"), common.fcInt("IDIM"), common.fcInt("ODIM"), common.fcInt("FUNNEL"), common.ign("NSLOTS") };
     const b_p = &[_]ParamSpec{ common.fcInt("S_IDIM"), common.fcInt("S_ODIM"), common.fcInt("S_NHW"), common.fcInt("S_ROWS"), common.ign("S_SHARED_ROWS") };
     return .{
-        .name = "sushi_exl3_fz_down" ++ g_s,
+        .name = "sushi_trellis_fz_down" ++ g_s,
         .header_fn = hdrFzStage(),
         .source_fn = srcFzStage(true, group, false),
         .inputs = &.{
@@ -1121,7 +1121,7 @@ const fz_simd_specs_base = blk: {
     break :blk [_]KernelSpec{
         // 1. DSv41 fused prep & mid
         .{
-            .name = "sushi_exl3_fz_prep",
+            .name = "sushi_trellis_fz_prep",
             .source_fn = custom.codegenFn(srcFzPrep),
             .inputs = &.{
                 common.inSlot("x", common.fix(.bfloat16)),   common.inSlot("suhg", common.fix(.float16)),   common.inSlot("suhu", common.fix(.float16)),   common.inSlot("slots", common.fix(.uint32)),
@@ -1131,7 +1131,7 @@ const fz_simd_specs_base = blk: {
             .params = &[_]ParamSpec{ common.fcInt("IDIM"), common.fcInt("TOPK"), common.fcInt("S_IDIM"), common.fcInt("S_TOPK") } ++ &fz_grid_params,
         },
         .{
-            .name = "sushi_exl3_fz_prep_snax",
+            .name = "sushi_trellis_fz_prep_snax",
             .source_fn = custom.codegenFn(srcFzPrepSnax),
             .inputs = &.{
                 common.inSlot("x", common.fix(.bfloat16)),   common.inSlot("suhg", common.fix(.float16)),   common.inSlot("suhu", common.fix(.float16)),   common.inSlot("slots", common.fix(.uint32)),
@@ -1141,7 +1141,7 @@ const fz_simd_specs_base = blk: {
             .params = &[_]ParamSpec{ common.fcInt("IDIM"), common.fcInt("TOPK"), common.fcInt("S_IDIM"), common.fcInt("S_TOPK") } ++ &fz_grid_params,
         },
         .{
-            .name = "sushi_exl3_fz_mid",
+            .name = "sushi_trellis_fz_mid",
             .source_fn = custom.codegenFn(srcFzMid),
             .inputs = &.{
                 common.inSlot("ig", common.fix(.float32)),   common.inSlot("iu", common.fix(.float32)),   common.inSlot("svhg", common.fix(.float16)),   common.inSlot("svhu", common.fix(.float16)),   common.inSlot("suhd", common.fix(.float16)),   common.inSlot("slots", common.fix(.uint32)),
@@ -1151,7 +1151,7 @@ const fz_simd_specs_base = blk: {
             .params = &[_]ParamSpec{ common.fcInt("IDIM"), common.fcInt("NSPLIT"), common.fcInt("S_ODIM"), common.fcInt("S_CLAMP_LIMIT") } ++ &fz_grid_params,
         },
         .{
-            .name = "sushi_exl3_fz_mid_snax",
+            .name = "sushi_trellis_fz_mid_snax",
             .source_fn = custom.codegenFn(srcFzMidSnax),
             .inputs = &.{
                 common.inSlot("ig", common.fix(.float32)),   common.inSlot("iu", common.fix(.float32)),   common.inSlot("svhg", common.fix(.float16)),   common.inSlot("svhu", common.fix(.float16)),   common.inSlot("suhd", common.fix(.float16)),   common.inSlot("slots", common.fix(.uint32)),
@@ -1161,7 +1161,7 @@ const fz_simd_specs_base = blk: {
             .params = &[_]ParamSpec{ common.fcInt("IDIM"), common.fcInt("NSPLIT"), common.fcInt("S_IDIM"), common.fcInt("S_NSPLIT") } ++ &fz_grid_params,
         },
         .{
-            .name = "sushi_exl3_fz_mid_lora",
+            .name = "sushi_trellis_fz_mid_lora",
             .source_fn = custom.codegenFn(srcFzMidLora),
             .inputs = &.{
                 common.inSlot("ig", common.fix(.float32)),                          common.inSlot("iu", common.fix(.float32)),                          common.inSlot("svhg", common.fix(.float16)),                       common.inSlot("svhu", common.fix(.float16)),                          common.inSlot("suhd", common.fix(.float16)),                          common.inSlot("slots", common.fix(.uint32)),
@@ -1173,7 +1173,7 @@ const fz_simd_specs_base = blk: {
             .params = &[_]ParamSpec{ .{ .name = "WT", .kind = .fc_io_dtype, .dtypes = &common.bf_f32 }, common.fcInt("IDIM"), common.fcInt("NSPLIT"), common.fcInt("S_IDIM"), common.fcInt("S_CLAMP_LIMIT") } ++ &fz_grid_params,
         },
         .{
-            .name = "sushi_exl3_fz_mid_lora_snax",
+            .name = "sushi_trellis_fz_mid_lora_snax",
             .source_fn = custom.codegenFn(srcFzMidLoraSnax),
             .inputs = &.{
                 common.inSlot("ig", common.fix(.float32)),                          common.inSlot("iu", common.fix(.float32)),                          common.inSlot("svhg", common.fix(.float16)),                       common.inSlot("svhu", common.fix(.float16)),                          common.inSlot("suhd", common.fix(.float16)),                          common.inSlot("slots", common.fix(.uint32)),
@@ -1367,7 +1367,7 @@ fn fzPairSmatSpec(comptime group: u32) KernelSpec {
         common.fcInt("S_IDIM"), common.fcInt("S_ODIM"), common.fcInt("S_ROWS"), common.ign("S_GROUPS"), common.ign("S_TGRP"), common.ign("S_KPH"), common.fcInt("S_NSPLIT"), common.ign("S_FOLD"), common.fcInt("S_NHW"), common.fcInt("S_UNR"),
     };
     return .{
-        .name = "sushi_exl3_fz_pair" ++ g_s ++ "_smat",
+        .name = "sushi_trellis_fz_pair" ++ g_s ++ "_smat",
         .header_fn = hdrFzSmatStage(),
         .source_fn = srcFzSmatStage(false, group),
         .inputs = &.{
@@ -1390,7 +1390,7 @@ fn fzDownSmatSpec(comptime group: u32) KernelSpec {
         common.fcInt("S_IDIM"), common.fcInt("S_ODIM"), common.fcInt("S_ROWS"), common.ign("S_GROUPS"), common.ign("S_TGRP"), common.ign("S_KPH"), common.fcInt("S_NSPLIT"), common.ign("S_FOLD"), common.fcInt("S_NHW"), common.fcInt("S_UNR"),
     };
     return .{
-        .name = "sushi_exl3_fz_down" ++ g_s ++ "_smat",
+        .name = "sushi_trellis_fz_down" ++ g_s ++ "_smat",
         .header_fn = hdrFzSmatStage(),
         .source_fn = srcFzSmatStage(true, group),
         .inputs = &.{
@@ -1416,7 +1416,7 @@ fn fzPairSnaxSpec(comptime group: u32) KernelSpec {
         common.fcInt("S_IDIM"), common.fcInt("S_ODIM"), common.fcInt("S_ROWS"), common.ign("S_GROUPS"), common.ign("S_TGRP"), common.ign("S_KPH"), common.fcInt("S_NSPLIT"), common.ign("S_CHUNK"), common.fcInt("S_FOLD"), common.fcInt("S_NHW"), common.fcInt("S_SB1"), common.fcInt("S_SB2"), common.fcInt("S_SB3"), common.fcInt("S_UNR"), common.fcInt("S_R32"), common.fcInt("S_SW"),
     };
     return .{
-        .name = "sushi_exl3_fz_pair" ++ g_s ++ "_snax",
+        .name = "sushi_trellis_fz_pair" ++ g_s ++ "_snax",
         .nax = true,
         .header_fn = hdrFzSnaxStage(),
         .source_fn = srcFzSnaxStage(false, group),
@@ -1443,7 +1443,7 @@ fn fzDownSnaxSpec(comptime group: u32) KernelSpec {
         common.fcInt("S_IDIM"), common.fcInt("S_ODIM"), common.fcInt("S_ROWS"), common.ign("S_GROUPS"), common.ign("S_TGRP"), common.ign("S_KPH"), common.fcInt("S_NSPLIT"), common.ign("S_CHUNK"), common.ign("S_FOLD"), common.fcInt("S_NHW"), common.fcInt("S_SB1"), common.fcInt("S_SB2"), common.fcInt("S_SB3"), common.fcInt("S_UNR"), common.fcInt("S_R32"), common.fcInt("S_SW"),
     };
     return .{
-        .name = "sushi_exl3_fz_down" ++ g_s ++ "_snax",
+        .name = "sushi_trellis_fz_down" ++ g_s ++ "_snax",
         .nax = true,
         .header_fn = hdrFzSnaxStage(),
         .source_fn = srcFzSnaxStage(true, group),

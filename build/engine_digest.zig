@@ -580,10 +580,10 @@ fn planDigest(tree: *const TreeHashes, knobs: BuildKnobs, index: usize) [64]u8 {
 // Pin the Zig surrounding the audited Metal runs. A new multiline host
 // value (e.g. a parsed tile size) must be hashed until the module is re-audited.
 const embedded_metal = [_]struct { []const u8, []const u8 }{
-    .{ "trellis/project_rows_source.zig", "d19aed2c502b3416e46b2476629f6364b654f61ec1fc0175f32accd39a24a19e" },
+    .{ "trellis/project_rows_source.zig", "555b3426f322c779681c9f600933553d224d8d8075a991dca9d3528d0f01b558" },
     .{ "trellis/kernels_source_i8.zig", "e2b40ac9923ae9081d0638e8dff21780a9cdd6f9750b6029f35bf90338d58ce5" },
-    .{ "trellis/rate_groups_kernels.zig", "cf4b9c47b0fe8777703731ac4d950ef0a64026c398c5c57db2aca270c242812d" },
-    .{ "tensor/metallib_exl3_rg.zig", "0024a5a7c3e4ebddb81e3016f69c8a1a7d1606e3d73d7f0116eb36c06cca1ef9" },
+    .{ "trellis/rate_groups_kernels.zig", "26d8f7bab65ae0c113f99f27298c89c28771d0d5e66e1265f40ff5f0db90b612" },
+    .{ "tensor/metallib_trellis_rg.zig", "aa935169292befb01e8666374fb74ec68d951fb36554c9d052451bf7a9e321ee" },
 };
 
 fn hashHostFile(host: *Sha256, rel: []const u8, bytes: []u8) void {
@@ -906,7 +906,7 @@ test "host plan digest separates embedded Metal from host dispatch in the same Z
         "src/trellis/project_rows_source.zig",
         "src/trellis/kernels_source_i8.zig",
         "src/trellis/rate_groups_kernels.zig",
-        "src/tensor/metallib_exl3_rg.zig",
+        "src/tensor/metallib_trellis_rg.zig",
         "src/trellis/unknown_source.zig",
     }) |path| {
         var tmp = std.testing.tmpDir(.{ .iterate = true });

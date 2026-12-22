@@ -919,7 +919,7 @@ test "exl3 a NAX GEMM source the Metal toolchain rejects is declined at the prob
     const s = mlx.gpuStream();
     if (!mlx.streamIsGpu(s)) return error.SkipZigTest;
     try t.expect(!mlx.errorPending());
-    try t.expect(kernels.buildNaxGemmKernel("this is not metal;", "", "sushi_exl3_probe_bad", mlx.gpuStream()) == null);
+    try t.expect(kernels.buildNaxGemmKernel("this is not metal;", "", "sushi_trellis_probe_bad", mlx.gpuStream()) == null);
     // On Cooler (`host_side.of(s) == 1`), a failed probe preserves its latched error for the caller.
     try t.expect(mlx.errorPending());
     mlx.dropLatchedErrorUnless(false);
@@ -932,7 +932,7 @@ test "exl3 a NAX GEMM source the Metal toolchain rejects is declined at the prob
     kernels.gemm_nax_failed = true;
     try t.expect(kernels.gemmNaxAvailable());
     try t.expect(!kernels.gemmNaxOn());
-    const real = kernels.buildNaxGemmKernel(src_f16.GEMM_NAX_SOURCE, kernel_src.naxHeader(.mul1, .w16), "sushi_exl3_k4_gemm_nax", mlx.gpuStream()) orelse return error.TestUnexpectedResult;
+    const real = kernels.buildNaxGemmKernel(src_f16.GEMM_NAX_SOURCE, kernel_src.naxHeader(.mul1, .w16), "sushi_trellis_k4_gemm_nax", mlx.gpuStream()) orelse return error.TestUnexpectedResult;
     _ = mlx.mlx_fast_metal_kernel_free(real);
     try t.expect(!mlx.errorPending());
 }
@@ -1135,7 +1135,7 @@ test "exl3 sorted GEMM matches host MUL1 with the NAX arm forced off" {
         try mlx.check(mlx.mlx_contiguous(&contig, got, false, s));
         try mlx.check(mlx.mlx_array_eval(contig));
         const src = mlx.mlx_array_data_float16(contig) orelse return error.F16Unreadable;
-        errdefer std.debug.print("[exl3-simd-arm] aligned={}\n", .{aligned});
+        errdefer std.debug.print("[trellis-simd-arm] aligned={}\n", .{aligned});
         try expectInnerGemmParity(alloc, s, src[0 .. n * dim], xh, eids, stacked, dim, dim, exl3.Rate.fromK(4), .mul1);
     }
 }
@@ -3352,10 +3352,10 @@ fn weightReaderBatch(
                 ,
                 .lane =>
                 \\    const device uint *words = (const device uint *)trellis + tile * (N / 2u);
-                \\    const auto bits = exl3_lane<N>(words, lane);
+                \\    const auto bits = trellis_lane<N>(words, lane);
                 \\    for (uint j = 0u; j < 8u; j += 2u) {
-                \\      const uint2 cw = uint2(exl3_lane_word(bits, exl3_lane_sh(N, j)), exl3_lane_word(bits, exl3_lane_sh(N, j + 1u))) & uint2(EXL3_WIN_MASK_N(N));
-                \\      const half2 h = exl3_pairh(cw);
+                \\      const uint2 cw = uint2(trellis_lane_word(bits, trellis_lane_sh(N, j)), trellis_lane_word(bits, trellis_lane_sh(N, j + 1u))) & uint2(TRELLIS_WIN_MASK_N(N));
+                \\      const half2 h = trellis_pairh(cw);
                 \\      dst[j] = as_type<ushort>(h.x);
                 \\      dst[j + 1u] = as_type<ushort>(h.y);
                 \\    }
@@ -3371,11 +3371,11 @@ fn weightReaderBatch(
         break :blk buf ++ "}\n";
     };
     const identity =
-        \\static inline half2 exl3_raw_pair(uint2 cw) { return as_type<half2>(ushort2(cw)); }
-        \\#undef exl3_pairh
-        \\#undef exl3_mma_pairh
-        \\#define exl3_pairh exl3_raw_pair
-        \\#define exl3_mma_pairh exl3_raw_pair
+        \\static inline half2 trellis_raw_pair(uint2 cw) { return as_type<half2>(ushort2(cw)); }
+        \\#undef trellis_pairh
+        \\#undef trellis_mma_pairh
+        \\#define trellis_pairh trellis_raw_pair
+        \\#define trellis_mma_pairh trellis_raw_pair
         \\
     ;
     const header = comptime src_f16.GEMM_NAX_INCLUDES ++
@@ -3387,7 +3387,7 @@ fn weightReaderBatch(
     var arena = std.heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();
     const alloc = arena.allocator();
-    const fn_name = comptime "exl3_ktest_batch_" ++ tag ++ kernel_src.cbSuffix(cb) ++ kernel_src.winSuffix(win) ++ (if (raw) "_raw" else "_weights");
+    const fn_name = comptime "trellis_ktest_batch_" ++ tag ++ kernel_src.cbSuffix(cb) ++ kernel_src.winSuffix(win) ++ (if (raw) "_raw" else "_weights");
     const hdr = try kernel_src.withTableRows(alloc, dec, header);
     const full_src = try std.fmt.allocPrintSentinel(
         alloc,
@@ -3930,7 +3930,7 @@ test "exl3 expert grouping leads each run of GROUP same-expert slots, at any slo
     const rnd = prng.random();
     for (kernels.GROUP_BUCKETS) |group| {
         const width: usize = @intCast(group + 1);
-        const fn_name = try std.fmt.allocPrintSentinel(alloc, "sushi_exl3_group_select_test_g{d}", .{group}, 0);
+        const fn_name = try std.fmt.allocPrintSentinel(alloc, "sushi_trellis_group_select_test_g{d}", .{group}, 0);
         const full_src = try std.fmt.allocPrintSentinel(
             alloc,
             \\#include <metal_stdlib>
@@ -6653,7 +6653,7 @@ test "exl3 row32 i8 & bf16: parity across tail M=1..32, nsplit, codebooks, rates
         }
     }
 
-    // 3. Cooler engine stream (precompiled `sushi_exl3_dense_row32_i8` PSOs in `sushi.metallib` — 0 late pipelines)
+    // 3. Cooler engine stream (precompiled `sushi_trellis_dense_row32_i8` PSOs in `sushi.metallib` — 0 late pipelines)
     //    against exact FP32 host truth across SPEC1_W15 & PAIR1_W16, f16/bf16/f32, rows=16/24/32, and nsplit=1/2.
     for ([_]exl3.Decode{ kernels.SPEC1_W15, .{ .codebook = .pair1, .window = .w16 } }) |dec| {
         try dec.requireTable();

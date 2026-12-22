@@ -88,7 +88,7 @@ pub fn parseConfig(io: std.Io, allocator: std.mem.Allocator, model_dir: []const 
                 }
                 config.expert_rate_groups = try sushi_trellis.pack.widestRateGroupsOfDir(allocator, io, model_dir);
                 var k_buf: [8]u8 = undefined;
-                log.info("[expert-exl3] engaged K={s} codebook={s} window={s}\n", .{ spec.rate.kText(&k_buf), @tagName(spec.codebook), spec.window.text() });
+                log.info("[expert-trellis] engaged K={s} codebook={s} window={s}\n", .{ spec.rate.kText(&k_buf), @tagName(spec.codebook), spec.window.text() });
             }
             arch_config.adoptLayout(&config);
         } else if (expert_quant.hasGroupedTrellisIndex(allocator, io, model_dir)) {

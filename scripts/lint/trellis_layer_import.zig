@@ -1,5 +1,5 @@
 //! Rule `trellis-layer-import`: enforces strict acyclic layering across `src/trellis/` and
-//! `src/tensor/metallib_exl3*.zig` (no upward, lateral, host/MLX-in-leaf, `expert_trellis.zig`-in-leaf,
+//! `src/tensor/metallib_trellis*.zig` (no upward, lateral, host/MLX-in-leaf, `expert_trellis.zig`-in-leaf,
 //! or concrete-architecture `@import`s, directly or inside functions/tests):
 //!
 //!   Trellis pure Metal codegen/source leaves (zero `mlx_host`, zero `expert_trellis.zig`, zero policy/dispatch):
@@ -20,16 +20,16 @@
 //!                                                 `fold_gated.zig`, `coop_rows2.zig`, or `prefill_grid.zig`
 //!     Every `src/trellis/*.zig`                -> never imports a `.zig` file outside `src/trellis/` (including arch dirs)
 //!
-//!   Metallib EXL3 compilation units (strict 3-tier acyclic DAG):
-//!     Tier 0: `src/tensor/metallib_exl3_common.zig` -> `metallib_custom.zig`, `metallib_spec.zig`, `sushi_trellis`
-//!     Tier 1: `src/tensor/metallib_exl3_{dense,moe,rg}.zig` (mutually disjoint) -> Tier 0 + Tier 0's allowed
-//!     Tier 2: `src/tensor/metallib_exl3.zig`        -> Tiers 0..1 + Tier 0's allowed
+//!   Metallib Trellis compilation units (strict 3-tier acyclic DAG):
+//!     Tier 0: `src/tensor/metallib_trellis_common.zig` -> `metallib_custom.zig`, `metallib_spec.zig`, `sushi_trellis`
+//!     Tier 1: `src/tensor/metallib_trellis_{dense,moe,rg}.zig` (mutually disjoint) -> Tier 0 + Tier 0's allowed
+//!     Tier 2: `src/tensor/metallib_trellis.zig`        -> Tiers 0..1 + Tier 0's allowed
 const std = @import("std");
 const Ast = std.zig.Ast;
 const rule = @import("rule.zig");
 
 pub const name = "trellis-layer-import";
-pub const reason = "Trellis source/policy/dispatch/rate-groups and metallib_exl3 modules obey a strict acyclic layer DAG with zero arch or upward imports";
+pub const reason = "Trellis source/policy/dispatch/rate-groups and metallib_trellis modules obey a strict acyclic layer DAG with zero arch or upward imports";
 
 const Role = enum {
     source_f16,
@@ -58,11 +58,11 @@ fn roleOf(file: []const u8) ?Role {
     if (std.mem.eql(u8, file, "src/trellis/expert_trellis_kernels.zig")) return .kernels_dispatch;
     if (std.mem.eql(u8, file, "src/trellis/rate_groups.zig")) return .rate_groups_dispatch;
     if (std.mem.startsWith(u8, file, "src/trellis/")) return .other_trellis;
-    if (std.mem.eql(u8, file, "src/tensor/metallib_exl3_common.zig")) return .metallib_common;
-    if (std.mem.eql(u8, file, "src/tensor/metallib_exl3_dense.zig") or
-        std.mem.eql(u8, file, "src/tensor/metallib_exl3_moe.zig") or
-        std.mem.eql(u8, file, "src/tensor/metallib_exl3_rg.zig")) return .metallib_unit;
-    if (std.mem.eql(u8, file, "src/tensor/metallib_exl3.zig")) return .metallib_top;
+    if (std.mem.eql(u8, file, "src/tensor/metallib_trellis_common.zig")) return .metallib_common;
+    if (std.mem.eql(u8, file, "src/tensor/metallib_trellis_dense.zig") or
+        std.mem.eql(u8, file, "src/tensor/metallib_trellis_moe.zig") or
+        std.mem.eql(u8, file, "src/tensor/metallib_trellis_rg.zig")) return .metallib_unit;
+    if (std.mem.eql(u8, file, "src/tensor/metallib_trellis.zig")) return .metallib_top;
     return null;
 }
 
@@ -134,13 +134,13 @@ const allowed_metallib_common = [_][]const u8{
 };
 
 const allowed_metallib_unit = allowed_metallib_common ++ [_][]const u8{
-    "src/tensor/metallib_exl3_common.zig",
+    "src/tensor/metallib_trellis_common.zig",
 };
 
 const allowed_metallib_top = allowed_metallib_unit ++ [_][]const u8{
-    "src/tensor/metallib_exl3_dense.zig",
-    "src/tensor/metallib_exl3_moe.zig",
-    "src/tensor/metallib_exl3_rg.zig",
+    "src/tensor/metallib_trellis_dense.zig",
+    "src/tensor/metallib_trellis_moe.zig",
+    "src/tensor/metallib_trellis_rg.zig",
 };
 
 fn contains(list: []const []const u8, value: []const u8) bool {
@@ -159,7 +159,7 @@ pub fn check(arena: std.mem.Allocator, tree: *const Ast, report: rule.Report) !v
     for (imports.items) |imp| {
         const key = if (rule.ownerOf(owners.items, imp.token)) |o| o.key else "-";
         const target = imp.target orelse {
-            try report.add(tree, imp.token, key, "forbidden non-literal @import(...): EXL3/metallib_exl3 modules must use static literal imports", .{});
+            try report.add(tree, imp.token, key, "forbidden non-literal @import(...): Trellis/metallib_trellis modules must use static literal imports", .{});
             continue;
         };
         const why = (try violationFor(arena, role, dir, target)) orelse continue;
@@ -262,36 +262,36 @@ fn violationFor(arena: std.mem.Allocator, role: Role, dir: []const u8, target: [
         .metallib_common => {
             if (!is_zig) {
                 if (!contains(&allowed_metallib_modules, target)) {
-                    return "metallib_exl3_common.zig may only import std, builtin, or sushi_trellis";
+                    return "metallib_trellis_common.zig may only import std, builtin, or sushi_trellis";
                 }
                 return null;
             }
             if (!contains(&allowed_metallib_common, resolved)) {
-                return "metallib_exl3_common.zig (Tier 0) cannot import metallib_exl3 units, catalog, stock, tensor/core, expert_trellis, or arch folders";
+                return "metallib_trellis_common.zig (Tier 0) cannot import metallib_trellis units, catalog, stock, tensor/core, expert_trellis, or arch folders";
             }
             return null;
         },
         .metallib_unit => {
             if (!is_zig) {
                 if (!contains(&allowed_metallib_modules, target)) {
-                    return "metallib_exl3 compilation unit may only import std, builtin, or sushi_trellis";
+                    return "metallib_trellis compilation unit may only import std, builtin, or sushi_trellis";
                 }
                 return null;
             }
             if (!contains(&allowed_metallib_unit, resolved)) {
-                return "metallib_exl3 Tier-1 unit cannot import sibling units, metallib_exl3.zig, catalog, stock, tensor/core, or arch folders";
+                return "metallib_trellis Tier-1 unit cannot import sibling units, metallib_trellis.zig, catalog, stock, tensor/core, or arch folders";
             }
             return null;
         },
         .metallib_top => {
             if (!is_zig) {
                 if (!contains(&allowed_metallib_modules, target)) {
-                    return "metallib_exl3.zig may only import std, builtin, or sushi_trellis";
+                    return "metallib_trellis.zig may only import std, builtin, or sushi_trellis";
                 }
                 return null;
             }
             if (!contains(&allowed_metallib_top, resolved)) {
-                return "metallib_exl3.zig (Tier 2) cannot import metallib_catalog, stock, tensor/core, expert_trellis by path, or arch folders";
+                return "metallib_trellis.zig (Tier 2) cannot import metallib_catalog, stock, tensor/core, expert_trellis by path, or arch folders";
             }
             return null;
         },

@@ -100,8 +100,8 @@ pub const MID_HEADER: [:0]const u8 =
     \\    const device float *pu = pg + width;
     \\    u += float4(pu[0], pu[32], pu[64], pu[96]);
     \\  }
-    \\  g = exl3_h128(g, lane);
-    \\  u = exl3_h128(u, lane);
+    \\  g = trellis_h128(g, lane);
+    \\  u = trellis_h128(u, lane);
     \\  const float psc = 0.08838834764831845f;
     \\  mid_row_t m;
     \\  for (uint j = 0u; j < 4u; j++) {
@@ -202,7 +202,7 @@ pub const REDUCE_SOURCE: [:0]const u8 = blk: {
         \\    const device float *pp = spart + (size_t)(row * uint(SNSPLIT) + si) * uint(ODIM) + base + lane;
         \\    sv += float4(pp[0], pp[32], pp[64], pp[96]);
         \\  }
-        \\  sv = exl3_h128(sv, lane);
+        \\  sv = trellis_h128(sv, lane);
         \\  const float psc = 0.08838834764831845f;
         \\  shv[lane] = T(sv.x * psc * float(ssvh[base + lane]));
         \\  shv[lane + 32u] = T(sv.y * psc * float(ssvh[base + lane + 32u]));
@@ -243,7 +243,7 @@ pub fn reduce(s: mlx.mlx_stream, inner: mlx.mlx_array, svh: mlx.mlx_array, slots
         break :blk c;
     };
     const ins = [_][*:0]const u8{ "inner", "svh", "slots", "sc", "spart", "ssvh", "gate" };
-    const kernel = try kernels.getNamedKernel(&reduce_kernel, "sushi_exl3_down_reduce_shared_trellis", &ins, &.{"y"}, REDUCE_SOURCE, project_rows.ROWS_HELPERS);
+    const kernel = try kernels.getNamedKernel(&reduce_kernel, "sushi_trellis_down_reduce_shared_trellis", &ins, &.{"y"}, REDUCE_SOURCE, project_rows.ROWS_HELPERS);
     const ov = try kernels.applyOuts(s, kernel, &.{ inner, svh, slots, scores, spart, ssvh, gate }, cfg, 1);
     defer _ = mlx.mlx_vector_array_free(ov);
     var a = mlx.mlx_array_new();

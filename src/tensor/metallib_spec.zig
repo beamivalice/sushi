@@ -1,7 +1,7 @@
 //! Single source of truth for Sushi Cooler's precompiled Metal kernel catalog (`sushi.metallib`).
 //! Imported by:
 //! - `metallib_gen_main.zig` (build-time codegen emitting `.metal` units compiled into `sushi.metallib`),
-//! - `ops.zig` and `metallib_{custom,exl3}.zig` (runtime lookup of precompiled function names + function constants),
+//! - `ops.zig` and `metallib_{custom,trellis}.zig` (runtime lookup of precompiled function names + function constants),
 //! - `stock.zig` (completeness test verifying every catalogued function exists in `sushi.metallib`).
 //!
 //! Pure Zig — imports no MLX, Metal, or Apple framework symbols so host-only build tools compile it directly.

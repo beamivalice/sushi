@@ -4,7 +4,7 @@
 //! applies the 128-point Hadamard transform down every 128-row chunk and along each token's column, and scales by
 //! `suh` and `svh` into FP32 `[ids.len, dim]` — matching `stq_bank.EmbedGather.rows` bit-for-bit on `Gather.rows`,
 //! plus a fused single-token in-register Hadamard kernel (`Gather.rowFromId`, 64× less work and zero 64 KiB
-//! `had_table` upload). Uses ONE shared set of metallib PSOs (`sushi_exl3_stq_embed_*`) for all archs.
+//! `had_table` upload). Uses ONE shared set of metallib PSOs (`sushi_trellis_stq_embed_*`) for all archs.
 const std = @import("std");
 const trellis_call = @import("call.zig");
 const mlx = @import("mlx_host").mlx;
@@ -20,9 +20,9 @@ const block = format.HAD_DIM;
 pub const group_blocks: usize = 32;
 
 /// Canonical shared metallib kernel names (single set across all archs, eliminating per-arch duplicate PSOs).
-pub const COLS_KERNEL_NAME: [:0]const u8 = "sushi_exl3_stq_embed_cols";
-pub const ROWS_KERNEL_NAME: [:0]const u8 = "sushi_exl3_stq_embed_rows";
-pub const ROW_FROM_ID_KERNEL_NAME: [:0]const u8 = "sushi_exl3_stq_embed_row_from_id";
+pub const COLS_KERNEL_NAME: [:0]const u8 = "sushi_trellis_stq_embed_cols";
+pub const ROWS_KERNEL_NAME: [:0]const u8 = "sushi_trellis_stq_embed_rows";
+pub const ROW_FROM_ID_KERNEL_NAME: [:0]const u8 = "sushi_trellis_stq_embed_row_from_id";
 
 /// The blocks a group of `n` launches at: a power of two, so the decode's width (a kernel template) takes one of six
 /// values, each warmed at load (`warmKernels`). Rows past `n` repeat its last block and are read by no token.
@@ -460,7 +460,7 @@ pub const Gather = struct {
         return outer.result(out);
     }
 
-    /// Single-token fused in-register Hadamard-128 gather (`sushi_exl3_stq_embed_row_from_id`):
+    /// Single-token fused in-register Hadamard-128 gather (`sushi_trellis_stq_embed_row_from_id`):
     /// takes a device scalar/1-element token id array and returns FP32 `[1, dim]` (64× less work than `rows`,
     /// zero 64 KiB `had_table` upload). Caller owns the returned array.
     pub fn rowFromId(self: Gather, s: mlx.mlx_stream, id: Arr) anyerror!Arr {

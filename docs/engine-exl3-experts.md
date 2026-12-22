@@ -36,7 +36,7 @@ Index: [AGENTS.md](../AGENTS.md#docs-index). Related: [pack-format](pack-format.
 | `src/expert_bf16_kernels.zig` | BF16 selected-expert kernels (`gateUpSwiglu`, `downReduce`) for unquantized checkpoints |
 
 **Module boundary:** `src/exl3` is the standalone `sushi_exl3` module; every Sushi root (`src/main.zig`,
-`src/engine_dylib.zig`, `src/bento_host.zig`, `src/metallib_exl3_host.zig`, `src/tests.zig`) reaches it via an
+`src/engine_dylib.zig`, `src/bento_host.zig`, `src/metallib_trellis_host.zig`, `src/tests.zig`) reaches it via an
 `mlx_host` import exposing `pub const mlx`, `log`, and `io_util`. It never imports Sushi files by path.
 Tests build per area of `exl3_test_bins` in `build/test_plan.zig` (`test-exl3-experts` split into 4 steps,
 `test-exl3-trunk`, `test-exl3-format`) plus the pure-host `test-exl3-policy-host` step in `build.zig`. The NAX

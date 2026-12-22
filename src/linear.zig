@@ -216,7 +216,7 @@ pub const Linear = union(enum) {
     }
 
     /// Joined `17..64`-row trellis projection on Sushi Cooler: routes eligible contiguous EXL3 banks through
-    /// precompiled `projectRowsI8` (`sushi_exl3_dense_row32_i8`) inside the caller's `GemmScope`, leaving
+    /// precompiled `projectRowsI8` (`sushi_trellis_dense_row32_i8`) inside the caller's `GemmScope`, leaving
     /// `<= 16` rows, stacked banks, non-NAX hardware, and legacy MLX streams on `apply`.
     pub fn applyJoinedTrellis(self: *const Linear, ctx: Ctx, x: mlx.mlx_array) !mlx.mlx_array {
         if (!mlx.engine.isStream(ctx.s) or !ctx.wide) return self.apply(ctx, x);

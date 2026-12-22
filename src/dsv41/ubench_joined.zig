@@ -92,10 +92,10 @@ fn classifyKernel(k: core.KernelStat, prof_steps: usize, total_rows: usize) Stag
         "dsv41_kv",
         "dsv41_q",
         "dsv41_comp",
-        "sushi_exl3_rows_finish_rms_ring",
-        "sushi_exl3_rows_finish_rope",
+        "sushi_trellis_rows_finish_rms_ring",
+        "sushi_trellis_rows_finish_rope",
     })) return .attn_kv;
-    const is_linear = hasAny(k.name, &.{ "sushi_exl3_rows_", "exl3_nax_rows", "dsv41_dense_f32x", "sushi_exl3_dense_row32_i8" });
+    const is_linear = hasAny(k.name, &.{ "sushi_trellis_rows_", "trellis_nax_rows", "dsv41_dense_f32x", "sushi_trellis_dense_row32_i8" });
     if (is_linear and !hasAny(k.name, &.{ "_ring", "_rope" })) {
         const disp = @max(@as(u64, 1), k.dispatches);
         const read_per_disp = k.read_bytes / disp;
@@ -107,15 +107,15 @@ fn classifyKernel(k: core.KernelStat, prof_steps: usize, total_rows: usize) Stag
         "dsv41_gate",
         "dsv41_route",
         "sushi_rg_",
-        "sushi_exl3_rg_",
-        "sushi_exl3_fz_",
-        "sushi_exl3_pair_prep",
-        "sushi_exl3_mid",
-        "sushi_exl3_down_reduce",
-        "sushi_exl3_prefill_reduce",
+        "sushi_trellis_rg_",
+        "sushi_trellis_fz_",
+        "sushi_trellis_pair_prep",
+        "sushi_trellis_mid",
+        "sushi_trellis_down_reduce",
+        "sushi_trellis_prefill_reduce",
         "dsv41_moe_",
     })) return .moe_routed;
-    if (is_linear or hasAny(k.name, &.{ "dsv41_hc_", "sushi_hc_", "dsv41_engram", "sushi_exl3_moe_" })) return .trunk_shared;
+    if (is_linear or hasAny(k.name, &.{ "dsv41_hc_", "sushi_hc_", "dsv41_engram", "sushi_trellis_moe_" })) return .trunk_shared;
     return .other;
 }
 

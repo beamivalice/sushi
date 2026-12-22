@@ -437,7 +437,7 @@ pub const StqStream = struct {
         try sc_mod.evalAll(&.{out});
     }
 
-    /// Warms `settleOpaque`'s non-expanded fused shared reduce (`sushi_exl3_down_reduce_fused_shared`) at decode widths
+    /// Warms `settleOpaque`'s non-expanded fused shared reduce (`sushi_trellis_down_reduce_fused_shared`) at decode widths
     /// (`rows=1`, NAX shared `rows=3`, and `rows=DECODE_ROWS_MAX` so the `9..16`-row BF16 routed+shared NAX arm
     /// precompiles `.prep`, `.mid`, BF16 `sharedGemm`, and BF16 routed GEMMs before Cooler seals) across every
     /// distinct `(shared_dec, shared_rates, routed_rate_mask)` layer combination.

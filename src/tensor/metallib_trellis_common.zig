@@ -1,15 +1,15 @@
 //! Shared EXL3 / STQ metallib constants, threadgroup capacity guards (`tg_caps`), function-constant
 //! slot assignments, unified FC codebook header emission, and build-time MSL rewrite helpers.
-//! Tier 0 leaf under `src/tensor/metallib_exl3*.zig`.
+//! Tier 0 leaf under `src/tensor/metallib_trellis*.zig`.
 const std = @import("std");
 const custom = @import("metallib_custom.zig");
 const spec = @import("metallib_spec.zig");
-const exl3_mod = @import("sushi_trellis");
-const format = exl3_mod.format;
-const tables = exl3_mod.codebook_tables;
-const src_f16 = exl3_mod.kernels_source_f16;
-const kernel_src = exl3_mod.kernel_source;
-const project_rows = exl3_mod.project_rows;
+const trellis_mod = @import("sushi_trellis");
+const format = trellis_mod.format;
+const tables = trellis_mod.codebook_tables;
+const src_f16 = trellis_mod.kernels_source_f16;
+const kernel_src = trellis_mod.kernel_source;
+const project_rows = trellis_mod.project_rows;
 const Dtype = custom.Dtype;
 const KernelSpec = custom.KernelSpec;
 const ParamSpec = custom.ParamSpec;
@@ -208,13 +208,13 @@ pub const bf_f16 = [_]Dtype{ .bfloat16, .float16 };
 pub const bf_f32 = [_]Dtype{ .bfloat16, .float32 };
 
 pub fn replaceOnceAlloc(a: std.mem.Allocator, src: []const u8, old: []const u8, new: []const u8) ![]u8 {
-    const at = std.mem.indexOf(u8, src, old) orelse std.debug.panic("metallib_exl3: missing anchor '{s}'", .{old});
-    if (std.mem.indexOf(u8, src[at + old.len ..], old) != null) std.debug.panic("metallib_exl3: duplicate anchor '{s}'", .{old});
+    const at = std.mem.indexOf(u8, src, old) orelse std.debug.panic("metallib_trellis: missing anchor '{s}'", .{old});
+    if (std.mem.indexOf(u8, src[at + old.len ..], old) != null) std.debug.panic("metallib_trellis: duplicate anchor '{s}'", .{old});
     return std.mem.concat(a, u8, &.{ src[0..at], new, src[at + old.len ..] });
 }
 
 pub fn replaceAllAlloc(a: std.mem.Allocator, src: []const u8, old: []const u8, new: []const u8) ![]u8 {
-    if (std.mem.indexOf(u8, src, old) == null) std.debug.panic("metallib_exl3: missing anchor '{s}'", .{old});
+    if (std.mem.indexOf(u8, src, old) == null) std.debug.panic("metallib_trellis: missing anchor '{s}'", .{old});
     return std.mem.replaceOwned(u8, a, src, old, new);
 }
 
@@ -231,7 +231,7 @@ fn isIdent(c: u8) bool {
     return std.ascii.isAlphanumeric(c) or c == '_';
 }
 
-/// Same identifier renamer as `src/exl3/fuse.zig:renameB` for build-time fused sources/headers.
+/// Same identifier renamer as `src/trellis/fuse.zig:renameB` for build-time fused sources/headers.
 pub fn renamePartB(
     a: std.mem.Allocator,
     src: []const u8,
@@ -263,9 +263,6 @@ pub fn renamePartB(
             try out.appendSlice(a, word);
         } else if (rewrite_tgp and std.mem.eql(u8, word, "threadgroup_position_in_grid")) {
             try out.appendSlice(a, "fz_tgp");
-        } else if (std.mem.startsWith(u8, word, "exl3_") or std.mem.startsWith(u8, word, "EXL3_")) {
-            try out.appendSlice(a, "sx_");
-            try out.appendSlice(a, word);
         } else if (io_hit: for (io_names) |n| {
             if (std.mem.eql(u8, n, word)) break :io_hit true;
             inline for (.{ "_shape", "_strides", "_ndim" }) |suffix| {
@@ -278,6 +275,9 @@ pub fn renamePartB(
             if (std.mem.eql(u8, n, word)) break true;
         } else false) {
             try out.appendSlice(a, "S_");
+            try out.appendSlice(a, word);
+        } else if (std.mem.startsWith(u8, word, "trellis_") or std.mem.startsWith(u8, word, "TRELLIS_")) {
+            try out.appendSlice(a, "sx_");
             try out.appendSlice(a, word);
         } else {
             try out.appendSlice(a, word);
@@ -294,8 +294,8 @@ pub const CodecHeaderOpts = struct {
 
 fn emitPair1RowsTable(out: *std.ArrayList(u8), a: std.mem.Allocator) !void {
     try out.appendSlice(a,
-        \\struct exl3_pair_row { uint mult; uint rot; uint mask0; uint mask1; };
-        \\__attribute__((always_inline)) static inline constexpr exl3_pair_row exl3_pair_row_at(uint n) {
+        \\struct trellis_pair_row { uint mult; uint rot; uint mask0; uint mask1; };
+        \\__attribute__((always_inline)) static inline constexpr trellis_pair_row trellis_pair_row_at(uint n) {
         \\  switch (n) {
         \\
     );
@@ -315,8 +315,8 @@ fn emitPair1RowsTable(out: *std.ArrayList(u8), a: std.mem.Allocator) !void {
 fn emitMixedHashTables(out: *std.ArrayList(u8), a: std.mem.Allocator) !void {
     const alpha = format.Codebook.alpha.hashMask().?;
     try out.appendSlice(a,
-        \\struct exl3_hash_row { uint mult; uint mask; };
-        \\__attribute__((always_inline)) static inline exl3_hash_row exl3_hash_row_at(int tid, uint n) {
+        \\struct trellis_hash_row { uint mult; uint mask; };
+        \\__attribute__((always_inline)) static inline trellis_hash_row trellis_hash_row_at(int tid, uint n) {
         \\  if (tid == 0) {
         \\
     );
@@ -354,15 +354,15 @@ pub fn buildCodecHeader(a: std.mem.Allocator, opts: CodecHeaderOpts) ![]u8 {
     const fold_b = (if (opts.secondary) fc_b_fold_out else fc_fold_out) - spec.fc_bool_base;
     const p1_b = (if (opts.secondary) fc_b_is_pair1 else fc_a_is_pair1) - spec.fc_bool_base;
 
-    try raw.print(a, "#define EXL3_WIN_MASK as_type<uint>(FC_I{d})\n", .{win_fc});
+    try raw.print(a, "#define TRELLIS_WIN_MASK as_type<uint>(FC_I{d})\n", .{win_fc});
     try raw.appendSlice(a, kernel_src.WINDOW_MACROS);
     if (opts.fc_nhw) {
         // Unified single-rate FC header (Part A via FC_B11, Part B via FC_B15): serves BOTH scalar
         // (mul1/mcg/alpha/spec1/std1) and PAIR1, dead-code-eliminated at PSO specialization time.
         std.debug.assert(!opts.mixed_rate);
         try raw.print(a,
-            \\#define EXL3_LANE_FIRST (FC_B{d} ? 1u : 0u)
-            \\__attribute__((always_inline)) static inline half2 exl3_unscaled_fc(uint2 cw, uint) {{
+            \\#define TRELLIS_LANE_FIRST (FC_B{d} ? 1u : 0u)
+            \\__attribute__((always_inline)) static inline half2 trellis_unscaled_fc(uint2 cw, uint) {{
             \\  if (FC_B{d}) {{
             \\    const uint c = cw.y & as_type<uint>(FC_I{d});
             \\    const uint p = c * as_type<uint>(FC_I{d});
@@ -385,30 +385,30 @@ pub fn buildCodecHeader(a: std.mem.Allocator, opts: CodecHeaderOpts) ![]u8 {
             \\    return fma(h, as_type<half2>(ushort2(0x1EEEu)), as_type<half2>(ushort2(0xC931u)));
             \\  }}
             \\}}
-            \\__attribute__((always_inline)) static inline half2 exl3_pairh_fc(uint2 cw, uint N) {{
-            \\  return (FC_B{d} || FC_I{d} == 2) ? (exl3_unscaled_fc(cw, N) * half2(4096.0h)) : exl3_unscaled_fc(cw, N);
+            \\__attribute__((always_inline)) static inline half2 trellis_pairh_fc(uint2 cw, uint N) {{
+            \\  return (FC_B{d} || FC_I{d} == 2) ? (trellis_unscaled_fc(cw, N) * half2(4096.0h)) : trellis_unscaled_fc(cw, N);
             \\}}
-            \\__attribute__((always_inline)) static inline half2 exl3_mma_pairh_fc(uint2 cw, uint N) {{
-            \\  return ((FC_B{d} || FC_I{d} == 2) && FC_B{d}) ? exl3_unscaled_fc(cw, N) : exl3_pairh_fc(cw, N);
+            \\__attribute__((always_inline)) static inline half2 trellis_mma_pairh_fc(uint2 cw, uint N) {{
+            \\  return ((FC_B{d} || FC_I{d} == 2) && FC_B{d}) ? trellis_unscaled_fc(cw, N) : trellis_pairh_fc(cw, N);
             \\}}
-            \\__attribute__((always_inline)) static inline float2 exl3_decode2_fc(uint2 cw, uint N) {{
-            \\  return ((FC_B{d} || FC_I{d} == 2) && FC_B{d}) ? float2(exl3_unscaled_fc(cw, N)) : float2(exl3_pairh_fc(cw, N));
+            \\__attribute__((always_inline)) static inline float2 trellis_decode2_fc(uint2 cw, uint N) {{
+            \\  return ((FC_B{d} || FC_I{d} == 2) && FC_B{d}) ? float2(trellis_unscaled_fc(cw, N)) : float2(trellis_pairh_fc(cw, N));
             \\}}
-            \\__attribute__((always_inline)) static inline float exl3_out(float v) {{
+            \\__attribute__((always_inline)) static inline float trellis_out(float v) {{
             \\  return ((FC_B{d} || FC_I{d} == 2) && FC_B{d}) ? (v * 4096.0f) : v;
             \\}}
-            \\__attribute__((always_inline)) static inline float exl3_slot_fc(thread const ushort *cw, uint slot, uint N) {{
+            \\__attribute__((always_inline)) static inline float trellis_slot_fc(thread const ushort *cw, uint slot, uint N) {{
             \\  if (FC_B{d}) {{
-            \\    const float2 w = exl3_decode2_fc(uint2(0u, uint(cw[slot | 1u])), N);
+            \\    const float2 w = trellis_decode2_fc(uint2(0u, uint(cw[slot | 1u])), N);
             \\    return (slot & 1u) != 0u ? w.y : w.x;
             \\  }}
-            \\  return exl3_decode2_fc(uint2(uint(cw[slot]), 0u), N).x;
+            \\  return trellis_decode2_fc(uint2(uint(cw[slot]), 0u), N).x;
             \\}}
-            \\__attribute__((always_inline)) static inline bool exl3_fold4096_fc() {{ return (FC_B{d} || FC_I{d} == 2) && FC_B{d}; }}
-            \\#define exl3_pairh(cw) exl3_pairh_fc((cw), N)
-            \\#define exl3_mma_pairh(cw) exl3_mma_pairh_fc((cw), N)
-            \\#define exl3_decode2(cw) exl3_decode2_fc((cw), N)
-            \\#define exl3_slot(cw, slot) exl3_slot_fc((cw), (slot), N)
+            \\__attribute__((always_inline)) static inline bool trellis_fold4096_fc() {{ return (FC_B{d} || FC_I{d} == 2) && FC_B{d}; }}
+            \\#define trellis_pairh(cw) trellis_pairh_fc((cw), N)
+            \\#define trellis_mma_pairh(cw) trellis_mma_pairh_fc((cw), N)
+            \\#define trellis_decode2(cw) trellis_decode2_fc((cw), N)
+            \\#define trellis_slot(cw, slot) trellis_slot_fc((cw), (slot), N)
             \\
         , .{
             p1_b,
@@ -443,21 +443,21 @@ pub fn buildCodecHeader(a: std.mem.Allocator, opts: CodecHeaderOpts) ![]u8 {
         // Unified mixed-rate FC header (Part A via FC_B11): serves BOTH scalar (mul1/mcg/alpha/spec1/std1)
         // and PAIR1 across a single rate switch, dead-code-eliminated at PSO specialization time.
         std.debug.assert(opts.mixed_rate and !opts.secondary);
-        try raw.print(a, "#define EXL3_LANE_FIRST (FC_B{d} ? 1u : 0u)\n", .{p1_b});
+        try raw.print(a, "#define TRELLIS_LANE_FIRST (FC_B{d} ? 1u : 0u)\n", .{p1_b});
         try emitPair1RowsTable(&raw, a);
         try emitMixedHashTables(&raw, a);
         try raw.print(a,
-            \\template<uint N> __attribute__((always_inline)) static inline half2 exl3_unscaled_n(uint2 cw) {{
+            \\template<uint N> __attribute__((always_inline)) static inline half2 trellis_unscaled_n(uint2 cw) {{
             \\  if (FC_B{d}) {{
-            \\    constexpr exl3_pair_row r = exl3_pair_row_at(N);
-            \\    const uint c = cw.y & EXL3_WIN_MASK_N(N);
+            \\    constexpr trellis_pair_row r = trellis_pair_row_at(N);
+            \\    const uint c = cw.y & TRELLIS_WIN_MASK_N(N);
             \\    const uint p = c * r.mult;
             \\    const half4 h = as_type<half4>(uint2(p & r.mask0, uint(as_type<ulong>(uint2(p, p)) >> (32u - r.rot)) & r.mask1));
             \\    return h.xz + h.yw;
             \\  }}
             \\  cw &= uint2(as_type<uint>(FC_I{d}));
             \\  if (FC_I{d} == 2) {{
-            \\    const exl3_hash_row r = exl3_hash_row_at(FC_I{d}, N);
+            \\    const trellis_hash_row r = trellis_hash_row_at(FC_I{d}, N);
             \\    const half4 h = as_type<half4>((cw * uint2(r.mult)) & uint2(r.mask));
             \\    return half2(h.x + h.y, h.z + h.w);
             \\  }} else if (FC_I{d} == 1) {{
@@ -472,30 +472,30 @@ pub fn buildCodecHeader(a: std.mem.Allocator, opts: CodecHeaderOpts) ![]u8 {
             \\    return fma(h, as_type<half2>(ushort2(0x1EEEu)), as_type<half2>(ushort2(0xC931u)));
             \\  }}
             \\}}
-            \\template<uint N> __attribute__((always_inline)) static inline half2 exl3_pairh_n(uint2 cw) {{
-            \\  return (FC_B{d} || FC_I{d} == 2) ? (exl3_unscaled_n<N>(cw) * half2(4096.0h)) : exl3_unscaled_n<N>(cw);
+            \\template<uint N> __attribute__((always_inline)) static inline half2 trellis_pairh_n(uint2 cw) {{
+            \\  return (FC_B{d} || FC_I{d} == 2) ? (trellis_unscaled_n<N>(cw) * half2(4096.0h)) : trellis_unscaled_n<N>(cw);
             \\}}
-            \\template<uint N> __attribute__((always_inline)) static inline half2 exl3_mma_pairh_n(uint2 cw) {{
-            \\  return ((FC_B{d} || FC_I{d} == 2) && FC_B{d}) ? exl3_unscaled_n<N>(cw) : exl3_pairh_n<N>(cw);
+            \\template<uint N> __attribute__((always_inline)) static inline half2 trellis_mma_pairh_n(uint2 cw) {{
+            \\  return ((FC_B{d} || FC_I{d} == 2) && FC_B{d}) ? trellis_unscaled_n<N>(cw) : trellis_pairh_n<N>(cw);
             \\}}
-            \\template<uint N> __attribute__((always_inline)) static inline float2 exl3_decode2_n(uint2 cw) {{
-            \\  return ((FC_B{d} || FC_I{d} == 2) && FC_B{d}) ? float2(exl3_unscaled_n<N>(cw)) : float2(exl3_pairh_n<N>(cw));
+            \\template<uint N> __attribute__((always_inline)) static inline float2 trellis_decode2_n(uint2 cw) {{
+            \\  return ((FC_B{d} || FC_I{d} == 2) && FC_B{d}) ? float2(trellis_unscaled_n<N>(cw)) : float2(trellis_pairh_n<N>(cw));
             \\}}
-            \\__attribute__((always_inline)) static inline float exl3_out(float v) {{
+            \\__attribute__((always_inline)) static inline float trellis_out(float v) {{
             \\  return ((FC_B{d} || FC_I{d} == 2) && FC_B{d}) ? (v * 4096.0f) : v;
             \\}}
-            \\template<uint N> __attribute__((always_inline)) static inline float exl3_slot_n(thread const ushort *cw, uint slot) {{
+            \\template<uint N> __attribute__((always_inline)) static inline float trellis_slot_n(thread const ushort *cw, uint slot) {{
             \\  if (FC_B{d}) {{
-            \\    const float2 w = exl3_decode2_n<N>(uint2(0u, uint(cw[slot | 1u])));
+            \\    const float2 w = trellis_decode2_n<N>(uint2(0u, uint(cw[slot | 1u])));
             \\    return (slot & 1u) != 0u ? w.y : w.x;
             \\  }}
-            \\  return exl3_decode2_n<N>(uint2(uint(cw[slot]), 0u)).x;
+            \\  return trellis_decode2_n<N>(uint2(uint(cw[slot]), 0u)).x;
             \\}}
-            \\__attribute__((always_inline)) static inline bool exl3_fold4096_fc() {{ return (FC_B{d} || FC_I{d} == 2) && FC_B{d}; }}
-            \\#define exl3_pairh(cw) exl3_pairh_n<N>((cw))
-            \\#define exl3_mma_pairh(cw) exl3_mma_pairh_n<N>((cw))
-            \\#define exl3_decode2(cw) exl3_decode2_n<N>((cw))
-            \\#define exl3_slot(cw, slot) exl3_slot_n<N>((cw), (slot))
+            \\__attribute__((always_inline)) static inline bool trellis_fold4096_fc() {{ return (FC_B{d} || FC_I{d} == 2) && FC_B{d}; }}
+            \\#define trellis_pairh(cw) trellis_pairh_n<N>((cw))
+            \\#define trellis_mma_pairh(cw) trellis_mma_pairh_n<N>((cw))
+            \\#define trellis_decode2(cw) trellis_decode2_n<N>((cw))
+            \\#define trellis_slot(cw, slot) trellis_slot_n<N>((cw), (slot))
             \\
         , .{
             p1_b,
@@ -521,10 +521,10 @@ pub fn buildCodecHeader(a: std.mem.Allocator, opts: CodecHeaderOpts) ![]u8 {
         });
     }
 
-    // Include only the non-template parts of `HELPERS_TAIL` (`exl3_end`, `exl3_window`, `exl3_lane_sh`,
-    // and `exl3_win` / `exl3_pair_window`) since `EXL3_LANE_FIRST` is a function constant here.
-    const tpl_cut = std.mem.indexOf(u8, kernel_src.HELPERS_TAIL, "// The first codeword a codebook decodes") orelse std.debug.panic("metallib_exl3: missing HELPERS_TAIL cut", .{});
-    const win_at = std.mem.indexOf(u8, kernel_src.HELPERS_TAIL, "struct exl3_win") orelse std.debug.panic("metallib_exl3: missing exl3_win anchor", .{});
+    // Include only the non-template parts of `HELPERS_TAIL` (`trellis_end`, `trellis_window`, `trellis_lane_sh`,
+    // and `trellis_win` / `trellis_pair_window`) since `TRELLIS_LANE_FIRST` is a function constant here.
+    const tpl_cut = std.mem.indexOf(u8, kernel_src.HELPERS_TAIL, "// The first codeword a codebook decodes") orelse std.debug.panic("metallib_trellis: missing HELPERS_TAIL cut", .{});
+    const win_at = std.mem.indexOf(u8, kernel_src.HELPERS_TAIL, "struct trellis_win") orelse std.debug.panic("metallib_trellis: missing trellis_win anchor", .{});
     try raw.appendSlice(a, kernel_src.HELPERS_TAIL[0..tpl_cut]);
     try raw.appendSlice(a, kernel_src.HELPERS_TAIL[win_at..]);
     try raw.appendSlice(a, FC_LANE_HELPERS);
@@ -542,25 +542,25 @@ pub fn buildCodecHeader(a: std.mem.Allocator, opts: CodecHeaderOpts) ![]u8 {
     return raw.toOwnedSlice(a);
 }
 
-/// Function-constant lane reader (`exl3_lane_fc`) with small structural leaf arms:
+/// Function-constant lane reader (`trellis_lane_fc`) with small structural leaf arms:
 /// dead branches and unused `uint3` channels are eliminated at PSO specialization time.
 pub const FC_LANE_HELPERS: []const u8 =
-    \\__attribute__((always_inline)) static inline uint exl3_fc_funnel(uint late, uint early, uint s) {
+    \\__attribute__((always_inline)) static inline uint trellis_fc_funnel(uint late, uint early, uint s) {
     \\  return uint(((ulong(early) << 32u) | ulong(late)) >> s);
     \\}
-    \\__attribute__((always_inline)) static inline bool exl3_use_p2(uint N) {
-    \\  return EXL3_LANE_FIRST == 1u && N >= 24u && N <= 44u && N != 32u;
+    \\__attribute__((always_inline)) static inline bool trellis_use_p2(uint N) {
+    \\  return TRELLIS_LANE_FIRST == 1u && N >= 24u && N <= 44u && N != 32u;
     \\}
-    \\__attribute__((always_inline)) static inline bool exl3_use_p1_4grp(uint N) {
-    \\  return EXL3_LANE_FIRST == 1u && EXL3_WIDTH_N(N) == 16u && N >= 24u && N <= 64u && (N & 1u) == 0u;
+    \\__attribute__((always_inline)) static inline bool trellis_use_p1_4grp(uint N) {
+    \\  return TRELLIS_LANE_FIRST == 1u && TRELLIS_WIDTH_N(N) == 16u && N >= 24u && N <= 64u && (N & 1u) == 0u;
     \\}
-    \\__attribute__((always_inline)) static inline uint2 exl3_p2_load_fc(uint N, const device uint *words, uint lane) {
+    \\__attribute__((always_inline)) static inline uint2 trellis_p2_load_fc(uint N, const device uint *words, uint lane) {
     \\  const uint W = N / 2u;
     \\  const uint end = W * lane + W;
     \\  const uint last = (end - 1u) >> 5u;
     \\  return uint2(*(const device packed_uint2 *)(words + (last == 0u ? 0u : last - 1u)));
     \\}
-    \\__attribute__((always_inline)) static inline uint3 exl3_p2_finish_fc(uint N, uint2 ab, uint lane) {
+    \\__attribute__((always_inline)) static inline uint3 trellis_p2_finish_fc(uint N, uint2 ab, uint lane) {
     \\  const uint W = N / 2u;
     \\  const uint low = W & (0u - W);
     \\  const uint end = W * lane + W;
@@ -569,18 +569,18 @@ pub const FC_LANE_HELPERS: []const u8 =
     \\  const uint wrap = simd_broadcast(ab.y, 31u);
     \\  const uint a = (last == 0u) ? ab.x : ab.y;
     \\  const uint b = (last == 0u) ? wrap : ab.x;
-    \\  const uint w0 = exl3_fc_funnel(a, b, s);
-    \\  const uint shf = exl3_lane_sh(N, EXL3_LANE_FIRST);
-    \\  if (shf + EXL3_WIDTH_N(N) <= 32u) return uint3(w0, 0u, 0u);
-    \\  const bool full = (shf + EXL3_WIDTH_N(N) > 32u + low);
+    \\  const uint w0 = trellis_fc_funnel(a, b, s);
+    \\  const uint shf = trellis_lane_sh(N, TRELLIS_LANE_FIRST);
+    \\  if (shf + TRELLIS_WIDTH_N(N) <= 32u) return uint3(w0, 0u, 0u);
+    \\  const bool full = (shf + TRELLIS_WIDTH_N(N) > 32u + low);
     \\  if (full) {
     \\    const uint prior = simd_shuffle_rotate_up(w0, 1u);
     \\    return uint3(w0, prior >> ((32u - W) & 31u), 0u);
     \\  }
     \\  return uint3(w0, b >> s, 0u);
     \\}
-    \\__attribute__((always_inline)) static inline uint3 exl3_lane_fc(uint N, const device uint *words, uint lane) {
-    \\  if (EXL3_LANE_FIRST == 1u) {
+    \\__attribute__((always_inline)) static inline uint3 trellis_lane_fc(uint N, const device uint *words, uint lane) {
+    \\  if (TRELLIS_LANE_FIRST == 1u) {
     \\    if (N == 32u) {
     \\      const uint a = ((const device ushort *)words)[lane ^ 1u];
     \\      return uint3((simd_shuffle_rotate_up(a, 1u) << 16u) | a, 0u, 0u);
@@ -588,8 +588,8 @@ pub const FC_LANE_HELPERS: []const u8 =
     \\    if (N == 64u) {
     \\      return uint3(words[lane], words[(lane + 31u) & 31u], 0u);
     \\    }
-    \\    if (exl3_use_p2(N)) {
-    \\      return exl3_p2_finish_fc(N, exl3_p2_load_fc(N, words, lane), lane);
+    \\    if (trellis_use_p2(N)) {
+    \\      return trellis_p2_finish_fc(N, trellis_p2_load_fc(N, words, lane), lane);
     \\    }
     \\  }
     \\  const uint W = N / 2u;
@@ -598,49 +598,49 @@ pub const FC_LANE_HELPERS: []const u8 =
     \\  const uint last = (end - 1u) >> 5u;
     \\  const uint prev = last == 0u ? W - 1u : last - 1u;
     \\  const uint s = (0u - end) & 31u;
-    \\  const uint sh0 = exl3_lane_sh(N, 0u);
-    \\  const uint shf = exl3_lane_sh(N, EXL3_LANE_FIRST);
-    \\  if (shf + EXL3_WIDTH_N(N) <= 32u) {
-    \\    return uint3(exl3_fc_funnel(words[last], words[prev], s), 0u, 0u);
+    \\  const uint sh0 = trellis_lane_sh(N, 0u);
+    \\  const uint shf = trellis_lane_sh(N, TRELLIS_LANE_FIRST);
+    \\  if (shf + TRELLIS_WIDTH_N(N) <= 32u) {
+    \\    return uint3(trellis_fc_funnel(words[last], words[prev], s), 0u, 0u);
     \\  }
-    \\  if (EXL3_LANE_FIRST == 1u || sh0 + EXL3_WIDTH_N(N) <= 64u) {
-    \\    const bool full = (shf + EXL3_WIDTH_N(N) > 32u + (low < 32u ? low : 32u));
+    \\  if (TRELLIS_LANE_FIRST == 1u || sh0 + TRELLIS_WIDTH_N(N) <= 64u) {
+    \\    const bool full = (shf + TRELLIS_WIDTH_N(N) > 32u + (low < 32u ? low : 32u));
     \\    const uint a = words[last];
     \\    const uint b = words[prev];
-    \\    const uint w0 = exl3_fc_funnel(a, b, s);
+    \\    const uint w0 = trellis_fc_funnel(a, b, s);
     \\    if (full) {
-    \\      if (EXL3_LANE_FIRST == 1u) {
+    \\      if (TRELLIS_LANE_FIRST == 1u) {
     \\        const uint prior = simd_shuffle_rotate_up(w0, 1u);
     \\        return uint3(w0, prior >> ((32u - W) & 31u), 0u);
     \\      }
     \\      const uint third = prev == 0u ? W - 1u : prev - 1u;
-    \\      return uint3(w0, exl3_fc_funnel(b, words[third], s), 0u);
+    \\      return uint3(w0, trellis_fc_funnel(b, words[third], s), 0u);
     \\    }
     \\    return uint3(w0, b >> s, 0u);
     \\  }
-    \\  const bool full = (shf + EXL3_WIDTH_N(N) > 64u + (low < 32u ? low : 32u));
+    \\  const bool full = (shf + TRELLIS_WIDTH_N(N) > 64u + (low < 32u ? low : 32u));
     \\  const uint third = prev == 0u ? W - 1u : prev - 1u;
     \\  const uint a = words[last];
     \\  const uint b = words[prev];
     \\  const uint c = words[third];
-    \\  const uint w0 = exl3_fc_funnel(a, b, s);
-    \\  const uint w1 = exl3_fc_funnel(b, c, s);
+    \\  const uint w0 = trellis_fc_funnel(a, b, s);
+    \\  const uint w1 = trellis_fc_funnel(b, c, s);
     \\  if (full) {
     \\    const uint fourth = third == 0u ? W - 1u : third - 1u;
-    \\    return uint3(w0, w1, exl3_fc_funnel(c, words[fourth], s));
+    \\    return uint3(w0, w1, trellis_fc_funnel(c, words[fourth], s));
     \\  }
     \\  return uint3(w0, w1, c >> s);
     \\}
-    \\__attribute__((always_inline)) static inline uint exl3_lane_word_fc(uint N, uint3 bits, uint sh) {
-    \\  if (EXL3_LANE_FIRST == 1u) {
-    \\    if (EXL3_WIDTH_N(N) == 16u && __builtin_constant_p(sh) && sh <= 16u) {
+    \\__attribute__((always_inline)) static inline uint trellis_lane_word_fc(uint N, uint3 bits, uint sh) {
+    \\  if (TRELLIS_LANE_FIRST == 1u) {
+    \\    if (TRELLIS_WIDTH_N(N) == 16u && __builtin_constant_p(sh) && sh <= 16u) {
     \\      return sh == 0u ? (bits.x & 0xFFFFu) : (sh == 16u ? (bits.x >> 16u) : extract_bits(bits.x, sh, 16u));
     \\    }
-    \\    return (sh <= 32u - EXL3_WIDTH_N(N)) ? (bits.x >> sh) : uint(as_type<ulong>(uint2(bits.x, bits.y)) >> sh);
+    \\    return (sh <= 32u - TRELLIS_WIDTH_N(N)) ? (bits.x >> sh) : uint(as_type<ulong>(uint2(bits.x, bits.y)) >> sh);
     \\  }
-    \\  return (sh <= 32u - EXL3_WIDTH_N(N)) ? (bits.x >> sh)
+    \\  return (sh <= 32u - TRELLIS_WIDTH_N(N)) ? (bits.x >> sh)
     \\    : (sh < 32u) ? uint(as_type<ulong>(uint2(bits.x, bits.y)) >> sh)
-    \\    : (sh <= 64u - EXL3_WIDTH_N(N)) ? (bits.y >> (sh - 32u))
+    \\    : (sh <= 64u - TRELLIS_WIDTH_N(N)) ? (bits.y >> (sh - 32u))
     \\    : uint(as_type<ulong>(uint2(bits.y, bits.z)) >> (sh - 32u));
     \\}
     \\
@@ -657,25 +657,25 @@ pub const FC_SMAT_FRAGS: []const u8 =
     \\}
     \\template<bool Scaled = false>
     \\__attribute__((always_inline)) static inline half2 smat_pairh_fc(uint2 cw, uint N) {
-    \\  if constexpr (Scaled) return exl3_pairh_fc(cw, N);
-    \\  else return exl3_mma_pairh_fc(cw, N);
+    \\  if constexpr (Scaled) return trellis_pairh_fc(cw, N);
+    \\  else return trellis_mma_pairh_fc(cw, N);
     \\}
     \\template<bool Scaled = false>
     \\__attribute__((always_inline)) static inline half2 smat_pair_fc(uint f, uint s0, uint s1, uint N) {
     \\  return smat_pairh_fc<Scaled>(uint2(f >> s0, f >> s1), N);
     \\}
     \\static inline constexpr uint smat_split(uint N, uint max_span) {
-    \\  return exl3_end(N, 7u) - exl3_end(N, 0u) <= max_span ? 7u : exl3_end(N, 5u) - exl3_end(N, 0u) <= max_span ? 5u : 3u;
+    \\  return trellis_end(N, 7u) - trellis_end(N, 0u) <= max_span ? 7u : trellis_end(N, 5u) - trellis_end(N, 0u) <= max_span ? 5u : 3u;
     \\}
     \\template<bool Scaled = false>
     \\__attribute__((always_inline)) static inline void smat_group_fc(uint N, const device uint *words, uint g, thread half2 *p) {
-    \\  if (EXL3_LANE_FIRST == 1u) {
-    \\    if (EXL3_WIDTH_N(N) == 18u) {
+    \\  if (TRELLIS_LANE_FIRST == 1u) {
+    \\    if (TRELLIS_WIDTH_N(N) == 18u) {
     \\      const uint W = N / 2u;
     \\      const uint low = W & (0u - W);
-    \\      const bool full = exl3_lane_sh(N, 1u) + 18u > 32u + (low < 32u ? low : 32u);
-    \\      const ulong bits = exl3_window(words, (g + 1u)*W, W, full);
-    \\      for (uint j = 0u; j < 4u; ++j) p[j] = smat_pairh_fc<Scaled>(uint2(0u, uint(bits >> exl3_lane_sh(N, 2u*j+1u))), N);
+    \\      const bool full = trellis_lane_sh(N, 1u) + 18u > 32u + (low < 32u ? low : 32u);
+    \\      const ulong bits = trellis_window(words, (g + 1u)*W, W, full);
+    \\      for (uint j = 0u; j < 4u; ++j) p[j] = smat_pairh_fc<Scaled>(uint2(0u, uint(bits >> trellis_lane_sh(N, 2u*j+1u))), N);
     \\    } else if (N == 64u) {
     \\      const uint curr = words[g];
     \\      const uint prev = words[(g + 31u) & 31u];
@@ -685,18 +685,18 @@ pub const FC_SMAT_FRAGS: []const u8 =
     \\      p[3] = smat_pairh_fc<Scaled>(uint2(0u, curr), N);
     \\    } else if (N <= 42u) {
     \\      const uint W = N / 2u;
-    \\      const uint lo = uint(exl3_window(words, W * g + W, W, false));
-    \\      p[0] = smat_pair_fc<Scaled>(lo, 0u, W - exl3_end(N, 1u), N);
-    \\      p[1] = smat_pair_fc<Scaled>(lo, 0u, W - exl3_end(N, 3u), N);
-    \\      p[2] = smat_pair_fc<Scaled>(lo, 0u, W - exl3_end(N, 5u), N);
+    \\      const uint lo = uint(trellis_window(words, W * g + W, W, false));
+    \\      p[0] = smat_pair_fc<Scaled>(lo, 0u, W - trellis_end(N, 1u), N);
+    \\      p[1] = smat_pair_fc<Scaled>(lo, 0u, W - trellis_end(N, 3u), N);
+    \\      p[2] = smat_pair_fc<Scaled>(lo, 0u, W - trellis_end(N, 5u), N);
     \\      p[3] = smat_pair_fc<Scaled>(lo, 0u, 0u, N);
     \\    } else {
     \\      const uint W = N / 2u;
-    \\      const uint E = exl3_end(N, 5u);
-    \\      const uint lo = uint(exl3_window(words, W * g + E, W, false));
-    \\      const uint hi = uint(exl3_window(words, W * g + W, W, false));
-    \\      p[0] = smat_pair_fc<Scaled>(lo, 0u, E - exl3_end(N, 1u), N);
-    \\      p[1] = smat_pair_fc<Scaled>(lo, 0u, E - exl3_end(N, 3u), N);
+    \\      const uint E = trellis_end(N, 5u);
+    \\      const uint lo = uint(trellis_window(words, W * g + E, W, false));
+    \\      const uint hi = uint(trellis_window(words, W * g + W, W, false));
+    \\      p[0] = smat_pair_fc<Scaled>(lo, 0u, E - trellis_end(N, 1u), N);
+    \\      p[1] = smat_pair_fc<Scaled>(lo, 0u, E - trellis_end(N, 3u), N);
     \\      p[2] = smat_pair_fc<Scaled>(lo, 0u, 0u, N);
     \\      p[3] = smat_pair_fc<Scaled>(hi, 0u, 0u, N);
     \\    }
@@ -722,7 +722,7 @@ pub const FC_SMAT_FRAGS: []const u8 =
     \\    p[1] = smat_pairh_fc<Scaled>(uint2(uint(bits >> 25u), uint(bits >> 20u)), 80u);
     \\    p[2] = smat_pairh_fc<Scaled>(uint2(uint(bits >> 15u), uint(bits >> 10u)), 80u);
     \\    p[3] = smat_pairh_fc<Scaled>(uint2(uint(bits >> 5u), uint(bits)), 80u);
-    \\  } else if (exl3_end(N, 3u) - exl3_end(N, 0u) > 32u - EXL3_WIDTH_N(N) || N / 2u - exl3_end(N, 4u) > 32u - EXL3_WIDTH_N(N)) {
+    \\  } else if (trellis_end(N, 3u) - trellis_end(N, 0u) > 32u - TRELLIS_WIDTH_N(N) || N / 2u - trellis_end(N, 4u) > 32u - TRELLIS_WIDTH_N(N)) {
     \\    const uint W = N / 2u;
     \\    const uint end = W * g + W;
     \\    const uint last = (end - 1u) >> 5u;
@@ -732,37 +732,37 @@ pub const FC_SMAT_FRAGS: []const u8 =
     \\    const uint a = words[last], b = words[prev], c = words[third];
     \\    const uint w0 = smat_funnel(a, b, s);
     \\    const uint w1 = smat_funnel(b, c, s);
-    \\    if (exl3_lane_sh(N, 0u) + EXL3_WIDTH_N(N) <= 64u) {
+    \\    if (trellis_lane_sh(N, 0u) + TRELLIS_WIDTH_N(N) <= 64u) {
     \\      const ulong bits = as_type<ulong>(uint2(w0, w1));
     \\      SMAT_UNROLL for (uint j = 0u; j < 4u; j++) {
-    \\        p[j] = smat_pairh_fc<Scaled>(uint2(uint(bits >> exl3_lane_sh(N, 2u * j)), uint(bits >> exl3_lane_sh(N, 2u * j + 1u))), N);
+    \\        p[j] = smat_pairh_fc<Scaled>(uint2(uint(bits >> trellis_lane_sh(N, 2u * j)), uint(bits >> trellis_lane_sh(N, 2u * j + 1u))), N);
     \\      }
     \\    } else {
     \\      const uint low = W & (0u - W);
-    \\      const bool need4 = exl3_lane_sh(N, 0u) + EXL3_WIDTH_N(N) > 64u + (low < 32u ? low : 32u);
+    \\      const bool need4 = trellis_lane_sh(N, 0u) + TRELLIS_WIDTH_N(N) > 64u + (low < 32u ? low : 32u);
     \\      const uint w2 = need4 ? smat_funnel(c, words[third == 0u ? W - 1u : third - 1u], s) : (c >> s);
     \\      const ulong b0 = as_type<ulong>(uint2(w0, w1));
     \\      const ulong b1 = as_type<ulong>(uint2(w1, w2));
     \\      SMAT_UNROLL for (uint j = 0u; j < 4u; j++) {
-    \\        const uint sh0 = exl3_lane_sh(N, 2u * j);
-    \\        const uint sh1 = exl3_lane_sh(N, 2u * j + 1u);
-    \\        const uint c0 = sh0 <= 64u - EXL3_WIDTH_N(N) ? uint(b0 >> sh0) : uint(b1 >> (sh0 - 32u));
-    \\        const uint c1 = sh1 <= 64u - EXL3_WIDTH_N(N) ? uint(b0 >> sh1) : uint(b1 >> (sh1 - 32u));
+    \\        const uint sh0 = trellis_lane_sh(N, 2u * j);
+    \\        const uint sh1 = trellis_lane_sh(N, 2u * j + 1u);
+    \\        const uint c0 = sh0 <= 64u - TRELLIS_WIDTH_N(N) ? uint(b0 >> sh0) : uint(b1 >> (sh0 - 32u));
+    \\        const uint c1 = sh1 <= 64u - TRELLIS_WIDTH_N(N) ? uint(b0 >> sh1) : uint(b1 >> (sh1 - 32u));
     \\        p[j] = smat_pairh_fc<Scaled>(uint2(c0, c1), N);
     \\      }
     \\    }
     \\  } else {
     \\    const uint W = N / 2u;
-    \\    const uint L = smat_split(N, 32u - EXL3_WIDTH_N(N));
-    \\    const uint lo = uint(exl3_window(words, W * g + exl3_end(N, L), W, false));
-    \\    const uint hi = (L < 7u) ? uint(exl3_window(words, W * g + W, W, false)) : 0u;
-    \\    const uint E = exl3_end(N, L);
-    \\    p[0] = smat_pair_fc<Scaled>(lo, E - exl3_end(N, 0u), E - exl3_end(N, 1u), N);
-    \\    p[1] = smat_pair_fc<Scaled>(lo, E - exl3_end(N, 2u), E - exl3_end(N, 3u), N);
-    \\    if (L >= 5u) p[2] = smat_pair_fc<Scaled>(lo, E - exl3_end(N, 4u), E - exl3_end(N, 5u), N);
-    \\    else p[2] = smat_pair_fc<Scaled>(hi, W - exl3_end(N, 4u), W - exl3_end(N, 5u), N);
-    \\    if (L == 7u) p[3] = smat_pair_fc<Scaled>(lo, E - exl3_end(N, 6u), 0u, N);
-    \\    else p[3] = smat_pair_fc<Scaled>(hi, W - exl3_end(N, 6u), 0u, N);
+    \\    const uint L = smat_split(N, 32u - TRELLIS_WIDTH_N(N));
+    \\    const uint lo = uint(trellis_window(words, W * g + trellis_end(N, L), W, false));
+    \\    const uint hi = (L < 7u) ? uint(trellis_window(words, W * g + W, W, false)) : 0u;
+    \\    const uint E = trellis_end(N, L);
+    \\    p[0] = smat_pair_fc<Scaled>(lo, E - trellis_end(N, 0u), E - trellis_end(N, 1u), N);
+    \\    p[1] = smat_pair_fc<Scaled>(lo, E - trellis_end(N, 2u), E - trellis_end(N, 3u), N);
+    \\    if (L >= 5u) p[2] = smat_pair_fc<Scaled>(lo, E - trellis_end(N, 4u), E - trellis_end(N, 5u), N);
+    \\    else p[2] = smat_pair_fc<Scaled>(hi, W - trellis_end(N, 4u), W - trellis_end(N, 5u), N);
+    \\    if (L == 7u) p[3] = smat_pair_fc<Scaled>(lo, E - trellis_end(N, 6u), 0u, N);
+    \\    else p[3] = smat_pair_fc<Scaled>(hi, W - trellis_end(N, 6u), 0u, N);
     \\  }
     \\}
     \\
@@ -772,13 +772,13 @@ pub const FC_SMAT_FRAGS: []const u8 =
 /// sharing `nax_origin`..`nax_store` verbatim from `src_f16.GEMM_NAX_FRAGS`.
 pub fn buildNaxFragsFc(a: std.mem.Allocator) ![]u8 {
     const tail_anchor = "__attribute__((always_inline)) static inline short2 nax_origin(";
-    const tail_at = std.mem.indexOf(u8, src_f16.GEMM_NAX_FRAGS, tail_anchor) orelse std.debug.panic("metallib_exl3: missing nax_origin anchor", .{});
+    const tail_at = std.mem.indexOf(u8, src_f16.GEMM_NAX_FRAGS, tail_anchor) orelse std.debug.panic("metallib_trellis: missing nax_origin anchor", .{});
     const prefix =
         \\using nfrag = vec<half, 8>;
         \\template<bool Scaled = false>
         \\__attribute__((always_inline)) static inline half2 nax_pairh_fc(uint2 cw, uint N) {
-        \\  if constexpr (Scaled) return exl3_pairh_fc(cw, N);
-        \\  else return exl3_mma_pairh_fc(cw, N);
+        \\  if constexpr (Scaled) return trellis_pairh_fc(cw, N);
+        \\  else return trellis_mma_pairh_fc(cw, N);
         \\}
         \\__attribute__((always_inline)) static inline uint nax_funnel(uint late, uint early, uint s) { return uint(((ulong(early) << 32u) | ulong(late)) >> s); }
         \\template<bool Scaled = false>
@@ -831,8 +831,8 @@ pub fn buildNaxFragsFc(a: std.mem.Allocator) ![]u8 {
         \\}
         \\template<bool Scaled = false>
         \\__attribute__((always_inline)) static inline nfrag nax_wfrag_fc(uint N, const device uint *words, uint lane) {
-        \\  if (EXL3_LANE_FIRST == 1u) {
-        \\    if (EXL3_WIDTH_N(N) == 18u && N == 64u) {
+        \\  if (TRELLIS_LANE_FIRST == 1u) {
+        \\    if (TRELLIS_WIDTH_N(N) == 18u && N == 64u) {
         \\      const uint source0 = (lane & 16u) + ((lane & 7u) << 1u);
         \\      const uint2 cur = *(const device uint2 *)(words + source0);
         \\      const uint prev = words[(source0 + 31u) & 31u];
@@ -842,7 +842,7 @@ pub fn buildNaxFragsFc(a: std.mem.Allocator) ![]u8 {
         \\      const half2 p2 = nax_pairh_fc<Scaled>(uint2(0u, nax_funnel(cur.y, cur.x, s + 16u)), 64u);
         \\      const half2 p3 = nax_pairh_fc<Scaled>(uint2(0u, nax_funnel(cur.y, cur.x, s)), 64u);
         \\      return nfrag(p0.x, p0.y, p2.x, p2.y, p1.x, p1.y, p3.x, p3.y);
-        \\    } else if (EXL3_WIDTH_N(N) == 18u && (N == 58u || N == 60u)) {
+        \\    } else if (TRELLIS_WIDTH_N(N) == 18u && (N == 58u || N == 60u)) {
         \\      const uint W = N / 2u;
         \\      const uint b = (lane >> 3u) & 1u;
         \\      const uint group = ((lane & 16u) >> 1u) + (lane & 7u);
@@ -873,7 +873,7 @@ pub fn buildNaxFragsFc(a: std.mem.Allocator) ![]u8 {
         \\      const half2 p2h = nax_pairh_fc<Scaled>(uint2(0u, nax_funnel(w0, w1, d)), N);
         \\      const half2 p3 = nax_pairh_fc<Scaled>(uint2(0u, w0), N);
         \\      return nfrag(p0.x, p0.y, p2h.x, p2h.y, p1.x, p1.y, p3.x, p3.y);
-        \\    } else if (EXL3_WIDTH_N(N) == 18u && N >= 58u) {
+        \\    } else if (TRELLIS_WIDTH_N(N) == 18u && N >= 58u) {
         \\      // N == 62: even an aligned end needs bit 64. Merge after alignment.
         \\      const uint W = N / 2u;
         \\      const uint b = (lane >> 3u) & 1u;
@@ -1000,7 +1000,7 @@ pub fn buildNaxFragsFc(a: std.mem.Allocator) ![]u8 {
         \\  const uint s4 = nax_sh(N, b, 4u);
         \\  const uint max_s0 = (nax_end(N, 0u, 5u) - nax_end(N, 0u, 0u)) > (nax_end(N, 1u, 5u) - nax_end(N, 1u, 0u))
         \\    ? (nax_end(N, 0u, 5u) - nax_end(N, 0u, 0u)) : (nax_end(N, 1u, 5u) - nax_end(N, 1u, 0u));
-        \\  if (W + max_s0 + EXL3_WIDTH_N(N) <= 64u) {
+        \\  if (W + max_s0 + TRELLIS_WIDTH_N(N) <= 64u) {
         \\    const uint p1 = l == 0u ? W - 1u : l - 1u;
         \\    const uint p0 = p1 == 0u ? W - 1u : p1 - 1u;
         \\    const uint w2 = words[l], w1 = words[p1], w0 = words[p0];
@@ -1058,7 +1058,7 @@ pub fn buildNaxFragsFc(a: std.mem.Allocator) ![]u8 {
         \\}
         \\__attribute__((always_inline)) static inline uint2 nax_wfrag_i8_fc(uint N, const device uint *words, uint lane, half inv_sw_h) {
         \\  const half2 inv2 = half2(inv_sw_h);
-        \\  const bool fold = exl3_fold4096_fc();
+        \\  const bool fold = trellis_fold4096_fc();
         \\  const nfrag w = fold ? nax_wfrag_fc<false>(N, words, lane) : nax_wfrag_fc<true>(N, words, lane);
         \\  const half2 bias = fold ? half2(0.375h) : half2(1536.0h);
         \\  const half2 q0 = metal::fma(half2(w[0], w[1]), inv2, bias);
@@ -1092,15 +1092,15 @@ pub const hdr_codec_rows_smat: usize = 8;
 
 pub const hdr_codec_rows_smat_cnt: usize = 9;
 
-pub const EXL3_FC_DT_HELPERS: []const u8 =
-    \\static inline uint exl3_dt_bytes(int dt) { return (dt == SUSHI_DT_F32) ? 4u : 2u; }
-    \\static inline float exl3_fc_mul_round(float a, float b, int dt) {
+pub const TRELLIS_FC_DT_HELPERS: []const u8 =
+    \\static inline uint trellis_dt_bytes(int dt) { return (dt == SUSHI_DT_F32) ? 4u : 2u; }
+    \\static inline float trellis_fc_mul_round(float a, float b, int dt) {
     \\  #pragma clang fp contract(off)
     \\  if (dt == SUSHI_DT_BF16) return float(bfloat16_t(a) * bfloat16_t(b));
     \\  if (dt == SUSHI_DT_F16) return float(half(a) * half(b));
     \\  return a * b;
     \\}
-    \\static inline float exl3_rope_lane_fc(float a, uint ch, uint lane, float pf, const device float *freqs, int HD, int RD, int dt) {
+    \\static inline float trellis_rope_lane_fc(float a, uint ch, uint lane, float pf, const device float *freqs, int HD, int RD, int dt) {
     \\  #pragma clang fp contract(off)
     \\  const uint HEAD = uint(HD - RD);
     \\  if (ch < HEAD) return a;
@@ -1114,10 +1114,10 @@ pub const EXL3_FC_DT_HELPERS: []const u8 =
     \\
 ;
 
-pub const ROWS_HELPERS_FC: [:0]const u8 = project_rows.ROWS_HELPERS ++ EXL3_FC_DT_HELPERS;
-pub const ROWS_RING_HELPERS_FC: [:0]const u8 = project_rows.ROWS_RING_HELPERS ++ EXL3_FC_DT_HELPERS;
+pub const ROWS_HELPERS_FC: [:0]const u8 = project_rows.ROWS_HELPERS ++ TRELLIS_FC_DT_HELPERS;
+pub const ROWS_RING_HELPERS_FC: [:0]const u8 = project_rows.ROWS_RING_HELPERS ++ TRELLIS_FC_DT_HELPERS;
 
-pub fn exl3HeaderFn(a: std.mem.Allocator, arg: usize) ![]const u8 {
+pub fn trellisHeaderFn(a: std.mem.Allocator, arg: usize) ![]const u8 {
     switch (arg) {
         hdr_codec => return buildCodecHeader(a, .{ .fc_nhw = true }),
         hdr_codec_smat => {
@@ -1131,30 +1131,30 @@ pub fn exl3HeaderFn(a: std.mem.Allocator, arg: usize) ![]const u8 {
         },
         hdr_codec_rows_simd => {
             const c = try buildCodecHeader(a, .{ .fc_nhw = true });
-            return std.mem.concat(a, u8, &.{ c, project_rows.ROWS_HELPERS, EXL3_FC_DT_HELPERS });
+            return std.mem.concat(a, u8, &.{ c, project_rows.ROWS_HELPERS, TRELLIS_FC_DT_HELPERS });
         },
         hdr_codec_rows_simd_cnt => {
             const c = try buildCodecHeader(a, .{ .fc_nhw = true });
-            return std.mem.concat(a, u8, &.{ c, project_rows.ROWS_HELPERS, EXL3_FC_DT_HELPERS, project_rows.COUNTED_STORE });
+            return std.mem.concat(a, u8, &.{ c, project_rows.ROWS_HELPERS, TRELLIS_FC_DT_HELPERS, project_rows.COUNTED_STORE });
         },
         hdr_codec_rows_nax => {
             const c = try buildCodecHeader(a, .{ .fc_nhw = true });
             const f = try buildNaxFragsFc(a);
-            return std.mem.concat(a, u8, &.{ src_f16.GEMM_NAX_INCLUDES, c, f, project_rows.ROWS_HELPERS, EXL3_FC_DT_HELPERS });
+            return std.mem.concat(a, u8, &.{ src_f16.GEMM_NAX_INCLUDES, c, f, project_rows.ROWS_HELPERS, TRELLIS_FC_DT_HELPERS });
         },
         hdr_codec_rows_nax_cnt => {
             const c = try buildCodecHeader(a, .{ .fc_nhw = true });
             const f = try buildNaxFragsFc(a);
-            return std.mem.concat(a, u8, &.{ src_f16.GEMM_NAX_INCLUDES, c, f, project_rows.ROWS_HELPERS, EXL3_FC_DT_HELPERS, project_rows.COUNTED_STORE });
+            return std.mem.concat(a, u8, &.{ src_f16.GEMM_NAX_INCLUDES, c, f, project_rows.ROWS_HELPERS, TRELLIS_FC_DT_HELPERS, project_rows.COUNTED_STORE });
         },
         hdr_rg_codec => return buildCodecHeader(a, .{ .mixed_rate = true }),
         hdr_codec_rows_smat => {
             const c = try buildCodecHeader(a, .{ .fc_nhw = true });
-            return std.mem.concat(a, u8, &.{ c, FC_SMAT_FRAGS, project_rows.ROWS_HELPERS, EXL3_FC_DT_HELPERS });
+            return std.mem.concat(a, u8, &.{ c, FC_SMAT_FRAGS, project_rows.ROWS_HELPERS, TRELLIS_FC_DT_HELPERS });
         },
         hdr_codec_rows_smat_cnt => {
             const c = try buildCodecHeader(a, .{ .fc_nhw = true });
-            return std.mem.concat(a, u8, &.{ c, FC_SMAT_FRAGS, project_rows.ROWS_HELPERS, EXL3_FC_DT_HELPERS, project_rows.COUNTED_STORE });
+            return std.mem.concat(a, u8, &.{ c, FC_SMAT_FRAGS, project_rows.ROWS_HELPERS, TRELLIS_FC_DT_HELPERS, project_rows.COUNTED_STORE });
         },
         else => unreachable,
     }
@@ -1189,13 +1189,13 @@ fn ensureUnrollP4(a: std.mem.Allocator, src: []const u8) ![]u8 {
 /// Rewrites template-parameterized lane readers to their function-constant (`_fc`) equivalents.
 pub fn fcLaneRewrites(a: std.mem.Allocator, base: []u8) ![]u8 {
     var s = base;
-    s = try replaceOptAlloc(a, s, "exl3_lane_bits<N>", "uint3");
-    s = try replaceOptAlloc(a, s, "exl3_lane<N>(", "exl3_lane_fc(N, ");
-    s = try replaceOptAlloc(a, s, "exl3_p2_load<N>(", "exl3_p2_load_fc(N, ");
-    s = try replaceOptAlloc(a, s, "exl3_p2_finish<N>(", "exl3_p2_finish_fc(N, ");
-    s = try replaceOptAlloc(a, s, "if constexpr (exl3_use_p2(N))", "if (exl3_use_p2(N))");
-    s = try replaceOptAlloc(a, s, "if constexpr (exl3_use_p1_4grp(N))", "if (exl3_use_p1_4grp(N))");
-    s = try replaceOptAlloc(a, s, "exl3_lane_word(", "exl3_lane_word_fc(N, ");
+    s = try replaceOptAlloc(a, s, "trellis_lane_bits<N>", "uint3");
+    s = try replaceOptAlloc(a, s, "trellis_lane<N>(", "trellis_lane_fc(N, ");
+    s = try replaceOptAlloc(a, s, "trellis_p2_load<N>(", "trellis_p2_load_fc(N, ");
+    s = try replaceOptAlloc(a, s, "trellis_p2_finish<N>(", "trellis_p2_finish_fc(N, ");
+    s = try replaceOptAlloc(a, s, "if constexpr (trellis_use_p2(N))", "if (trellis_use_p2(N))");
+    s = try replaceOptAlloc(a, s, "if constexpr (trellis_use_p1_4grp(N))", "if (trellis_use_p1_4grp(N))");
+    s = try replaceOptAlloc(a, s, "trellis_lane_word(", "trellis_lane_word_fc(N, ");
     return s;
 }
 
@@ -1209,15 +1209,15 @@ pub fn fcSingleRateNhw(a: std.mem.Allocator, base: []const u8) ![]u8 {
     s = try replaceOptAlloc(a, s, "constexpr uint sh[8] = ", "const uint sh[8] = ");
     s = try fcLaneRewrites(a, s);
     inline for (.{
-        .{ "exl3_p1_load<N>(", "exl3_p1_load_fc(N, " },
-        .{ "exl3_p1_decode4<N>(", "exl3_p1_decode4_fc(N, " },
-        .{ "exl3_p1_stream_mac8<N, true>(", "exl3_p1_stream_mac8_fc<true>(N, " },
-        .{ "exl3_p1_stream_mac8<N, false>(", "exl3_p1_stream_mac8_fc<false>(N, " },
-        .{ "exl3_p1_stream_mac8<N>(", "exl3_p1_stream_mac8_fc<false>(N, " },
-        .{ "exl3_p1_pi_mac8<N, true>(", "exl3_p1_pi_mac8_fc<true>(N, " },
-        .{ "exl3_p1_pi_mac8<N, false>(", "exl3_p1_pi_mac8_fc<false>(N, " },
-        .{ "exl3_p1_pi_mac8<N>(", "exl3_p1_pi_mac8_fc<false>(N, " },
-        .{ "exl3_p1_decode_w4<N>(", "exl3_p1_decode_w4_fc(N, " },
+        .{ "trellis_p1_load<N>(", "trellis_p1_load_fc(N, " },
+        .{ "trellis_p1_decode4<N>(", "trellis_p1_decode4_fc(N, " },
+        .{ "trellis_p1_stream_mac8<N, true>(", "trellis_p1_stream_mac8_fc<true>(N, " },
+        .{ "trellis_p1_stream_mac8<N, false>(", "trellis_p1_stream_mac8_fc<false>(N, " },
+        .{ "trellis_p1_stream_mac8<N>(", "trellis_p1_stream_mac8_fc<false>(N, " },
+        .{ "trellis_p1_pi_mac8<N, true>(", "trellis_p1_pi_mac8_fc<true>(N, " },
+        .{ "trellis_p1_pi_mac8<N, false>(", "trellis_p1_pi_mac8_fc<false>(N, " },
+        .{ "trellis_p1_pi_mac8<N>(", "trellis_p1_pi_mac8_fc<false>(N, " },
+        .{ "trellis_p1_decode_w4<N>(", "trellis_p1_decode_w4_fc(N, " },
     }) |p| s = try replaceOptAlloc(a, s, p[0], p[1]);
     s = try replaceOptAlloc(a, s, "smat_group<N>(", "smat_group_fc<false>(N, ");
     s = try replaceOptAlloc(a, s, "nax_wfrag_k<N, true>(", "nax_wfrag_fc<true>(N, ");
@@ -1259,7 +1259,7 @@ pub fn fcCleanSource(a: std.mem.Allocator, base: []const u8) ![]u8 {
     return s;
 }
 
-/// Adds FC_I41 (`EXL3_CLAMP_LIMIT`) SwiGLU clamping to `DECODE_MID_SOURCE` / `DOWN_FUSED_SOURCE`:
+/// Adds FC_I41 (`TRELLIS_CLAMP_LIMIT`) SwiGLU clamping to `DECODE_MID_SOURCE` / `DOWN_FUSED_SOURCE`:
 /// `1..128` clamps gate pre-SiLU (`silu(min(g, L)) * clamp(u, -L, L)`),
 /// `256 + L` (`> 256`) clamps post-SiLU (`min(silu(g), L) * clamp(u, -L, L)`).
 pub fn addFcClamp(a: std.mem.Allocator, base: []const u8) ![]u8 {
@@ -1299,7 +1299,7 @@ pub fn addFcClamp(a: std.mem.Allocator, base: []const u8) ![]u8 {
 }
 
 /// Builds a mixed-rate `rate_groups` kernel body with unrolled `proj = 0u` / `proj = 1u` rate switches,
-/// `FC_B13` (`EXL3_TILE_MAJOR`) retile, and `FC_I41` (`EXL3_CLAMP_LIMIT`) SwiGLU clamp.
+/// `FC_B13` (`TRELLIS_TILE_MAJOR`) retile, and `FC_I41` (`TRELLIS_CLAMP_LIMIT`) SwiGLU clamp.
 pub const RgKind = enum { pair, down, pair_prepared, down_prepared, pair_split };
 
 pub fn emitFuseBranch(out: *std.ArrayList(u8), a: std.mem.Allocator, ax: []const u8, ay: []const u8, body: []const u8, is_a: bool) !void {
@@ -1341,11 +1341,11 @@ pub fn foldResidentFusedSpecs(comptime list: []const KernelSpec, comptime prefil
     var specs: [list.len]KernelSpec = undefined;
     inline for (list, 0..) |base, idx| {
         const is_mid = if (prefill)
-            std.mem.startsWith(u8, base.name, "sushi_exl3_fz_prefill_mid")
+            std.mem.startsWith(u8, base.name, "sushi_trellis_fz_prefill_mid")
         else
-            std.mem.eql(u8, base.name, "sushi_exl3_fz_mid") or std.mem.eql(u8, base.name, "sushi_exl3_fz_mid_snax");
-        const is_pair = !prefill and std.mem.startsWith(u8, base.name, "sushi_exl3_fz_pair");
-        const is_down = !prefill and std.mem.startsWith(u8, base.name, "sushi_exl3_fz_down");
+            std.mem.eql(u8, base.name, "sushi_trellis_fz_mid") or std.mem.eql(u8, base.name, "sushi_trellis_fz_mid_snax");
+        const is_pair = !prefill and std.mem.startsWith(u8, base.name, "sushi_trellis_fz_pair");
+        const is_down = !prefill and std.mem.startsWith(u8, base.name, "sushi_trellis_fz_down");
         if (is_mid or is_pair or is_down) {
             var result = base;
             result.params = base.params ++ &[_]ParamSpec{ fcIntDefault("OT_STRIDE", 0), fcIntDefault("OT_LO", 0) };
@@ -1419,7 +1419,7 @@ pub fn codecSpecFiltered(
     comptime fc_filter: ?custom.FcFilterFn,
 ) [1]KernelSpec {
     return .{
-        .{ .name = base, .nax = nax, .header_fn = custom.codegenFn(exl3HeaderFn), .source_arg = h_codec, .source_fn = sfn, .inputs = ins, .outputs = outs, .params = params, .fc_filter = fc_filter },
+        .{ .name = base, .nax = nax, .header_fn = custom.codegenFn(trellisHeaderFn), .source_arg = h_codec, .source_fn = sfn, .inputs = ins, .outputs = outs, .params = params, .fc_filter = fc_filter },
     };
 }
 
@@ -1482,7 +1482,7 @@ pub fn transformRowsSource(a: std.mem.Allocator, base: []const u8, kind: RowsSou
         .smat => {
             s = try replaceOnceAlloc(a, s, "constexpr uint PART_F = uint(ROWS) * KPARTS * 128u;", "constexpr uint PART_F = uint(ROW_CAP) * KPARTS * 128u;");
             s = try replaceOnceAlloc(a, s, "constexpr uint MB = (uint(ROWS) + 7u) / 8u;", "constexpr uint MB = (uint(ROW_CAP) + 7u) / 8u;");
-            s = try replaceOptAlloc(a, s, "if constexpr (EXL3_LANE_FIRST == 0u) {", "if (EXL3_LANE_FIRST == 0u) {");
+            s = try replaceOptAlloc(a, s, "if constexpr (TRELLIS_LANE_FIRST == 0u) {", "if (TRELLIS_LANE_FIRST == 0u) {");
             s = try replaceAllAlloc(a, s, "if constexpr (FOLD || KPARTS > 1u) tgm[", "if (FOLD != 0 || KPARTS > 1u) tgm[");
             s = try replaceOnceAlloc(a, s, "if constexpr (FOLD) {", "if (FOLD != 0) {");
             s = try replaceOnceAlloc(a, s, "} else if constexpr (KPARTS > 1u) {", "} else if (KPARTS > 1u) {");
@@ -1533,9 +1533,9 @@ pub fn transformRowsSource(a: std.mem.Allocator, base: []const u8, kind: RowsSou
             \\      }
             \\    }
         ;
-        const p_start = std.mem.indexOf(u8, s, old_sum_prefix) orelse std.debug.panic("metallib_exl3: missing COUNTED_SUM prefix", .{});
+        const p_start = std.mem.indexOf(u8, s, old_sum_prefix) orelse std.debug.panic("metallib_trellis: missing COUNTED_SUM prefix", .{});
         const pb_start = p_start + old_sum_prefix.len;
-        const pb_end = std.mem.indexOfPos(u8, s, pb_start, old_sum_suffix) orelse std.debug.panic("metallib_exl3: missing COUNTED_SUM suffix", .{});
+        const pb_end = std.mem.indexOfPos(u8, s, pb_start, old_sum_suffix) orelse std.debug.panic("metallib_trellis: missing COUNTED_SUM suffix", .{});
         const pb_expr = s[pb_start..pb_end];
         const new_sum = try std.fmt.allocPrint(a,
             \\    constexpr uint TT = SGS * 32u;
@@ -1641,16 +1641,16 @@ pub fn transformRowsSource(a: std.mem.Allocator, base: []const u8, kind: RowsSou
             \\      const uint r = sg + q * SGS;
             \\      if (r < uint(ROWS)) {
             \\        const threadgroup float *pr = tgm + r * 128u + lane;
-            \\        const float4 v = exl3_h128(float4(pr[0], pr[32], pr[64], pr[96]), lane);
+            \\        const float4 v = trellis_h128(float4(pr[0], pr[32], pr[64], pr[96]), lane);
             \\        const float4 o = float4(float(OutT(v.x * psc * float(sv[b]))), float(OutT(v.y * psc * float(sv[b + 32u]))), float(OutT(v.z * psc * float(sv[b + 64u]))), float(OutT(v.w * psc * float(sv[b + 96u]))));
             \\        if (h == 0u) {
             \\          gv[q] = o;
             \\        } else {
             \\          device float *yr = fin + (size_t)r * uint(ODIM) + b;
-            \\          yr[0] = exl3_swiglu(gv[q].x, o.x);
-            \\          yr[32] = exl3_swiglu(gv[q].y, o.y);
-            \\          yr[64] = exl3_swiglu(gv[q].z, o.z);
-            \\          yr[96] = exl3_swiglu(gv[q].w, o.w);
+            \\          yr[0] = trellis_swiglu(gv[q].x, o.x);
+            \\          yr[32] = trellis_swiglu(gv[q].y, o.y);
+            \\          yr[64] = trellis_swiglu(gv[q].z, o.z);
+            \\          yr[96] = trellis_swiglu(gv[q].w, o.w);
             \\        }
             \\      }
             \\    }
@@ -1659,17 +1659,17 @@ pub fn transformRowsSource(a: std.mem.Allocator, base: []const u8, kind: RowsSou
             \\      const uint r = sg + q * SGS;
             \\      if (r < uint(ROWS)) {
             \\        const threadgroup float *pr = tgm + r * 128u + lane;
-            \\        const float4 v = exl3_h128(float4(pr[0], pr[32], pr[64], pr[96]), lane);
+            \\        const float4 v = trellis_h128(float4(pr[0], pr[32], pr[64], pr[96]), lane);
             \\        const float4 o = float4(float(OutT(v.x * psc * float(sv[b]))), float(OutT(v.y * psc * float(sv[b + 32u]))), float(OutT(v.z * psc * float(sv[b + 64u]))), float(OutT(v.w * psc * float(sv[b + 96u]))));
             \\        if (h == 0u) {
             \\          if (q == 0u) gv0 = o; else gv1 = o;
             \\        } else {
             \\          const float4 g = (q == 0u) ? gv0 : gv1;
             \\          device float *yr = fin + (size_t)r * uint(ODIM) + b;
-            \\          yr[0] = exl3_swiglu(g.x, o.x);
-            \\          yr[32] = exl3_swiglu(g.y, o.y);
-            \\          yr[64] = exl3_swiglu(g.z, o.z);
-            \\          yr[96] = exl3_swiglu(g.w, o.w);
+            \\          yr[0] = trellis_swiglu(g.x, o.x);
+            \\          yr[32] = trellis_swiglu(g.y, o.y);
+            \\          yr[64] = trellis_swiglu(g.z, o.z);
+            \\          yr[96] = trellis_swiglu(g.w, o.w);
             \\        }
             \\      }
             \\    }
@@ -1678,9 +1678,9 @@ pub fn transformRowsSource(a: std.mem.Allocator, base: []const u8, kind: RowsSou
     return s;
 }
 
-/// Rewrites every `exl3_store(y + <idx>, <val>);` into `sushi_fc_st(y, <idx>, <val>, <dt_name>);`.
-pub fn replaceExl3StoreFc(a: std.mem.Allocator, src: []const u8, dt_name: []const u8) ![]u8 {
-    const needle = "exl3_store(y + ";
+/// Rewrites every `trellis_store(y + <idx>, <val>);` into `sushi_fc_st(y, <idx>, <val>, <dt_name>);`.
+pub fn replaceTrellisStoreFc(a: std.mem.Allocator, src: []const u8, dt_name: []const u8) ![]u8 {
+    const needle = "trellis_store(y + ";
     var out: std.ArrayList(u8) = .empty;
     errdefer out.deinit(a);
     var pos: usize = 0;
@@ -1700,7 +1700,7 @@ pub fn replaceExl3StoreFc(a: std.mem.Allocator, src: []const u8, dt_name: []cons
                 comma_at = i;
             }
         }
-        const ca = comma_at orelse std.debug.panic("metallib_exl3: malformed exl3_store call", .{});
+        const ca = comma_at orelse std.debug.panic("metallib_trellis: malformed trellis_store call", .{});
         const idx_expr = src[at + needle.len .. ca];
         const val_expr = std.mem.trim(u8, src[ca + 1 .. i], " \t");
         try out.print(a, "sushi_fc_st(y, {s}, {s}, {s})", .{ idx_expr, val_expr, dt_name });
@@ -1721,18 +1721,18 @@ pub const RowsFcOpts = struct {
 };
 
 /// Rewrites `project_rows` dtype-dependent buffer loads/stores/pointer offsets to `[[function_constant]]`
-/// `sushi_fc_ld`/`sushi_fc_st`/`sushi_fc_round`/`exl3_dt_bytes` calls while preserving exact arithmetic order.
+/// `sushi_fc_ld`/`sushi_fc_st`/`sushi_fc_round`/`trellis_dt_bytes` calls while preserving exact arithmetic order.
 pub fn transformRowsFcDtypes(a: std.mem.Allocator, base: []const u8, opts: RowsFcOpts) ![]u8 {
     var s = try a.dupe(u8, base);
     if (opts.x_dt) |xdt| {
-        s = try replaceOptAlloc(a, s, "x += grp * uint(ROWS) * uint(IDIM);", try std.fmt.allocPrint(a, "x += grp * uint(ROWS) * uint(IDIM) * exl3_dt_bytes({s});", .{xdt}));
-        s = try replaceOptAlloc(a, s, "x += grp * RN * uint(IDIM);", try std.fmt.allocPrint(a, "x += grp * RN * uint(IDIM) * exl3_dt_bytes({s});", .{xdt}));
+        s = try replaceOptAlloc(a, s, "x += grp * uint(ROWS) * uint(IDIM);", try std.fmt.allocPrint(a, "x += grp * uint(ROWS) * uint(IDIM) * trellis_dt_bytes({s});", .{xdt}));
+        s = try replaceOptAlloc(a, s, "x += grp * RN * uint(IDIM);", try std.fmt.allocPrint(a, "x += grp * RN * uint(IDIM) * trellis_dt_bytes({s});", .{xdt}));
         if (std.mem.indexOf(u8, s, "float(bfloat16_t(xr[lane]))") != null) {
             s = try replaceOnceAlloc(
                 a,
                 s,
                 \\    const auto xr = x + (size_t)r * uint(IDIM) + k;
-                \\    const float4 v = exl3_h128(float4(
+                \\    const float4 v = trellis_h128(float4(
                 \\      float(bfloat16_t(xr[lane])) * float(suh[k + lane]),
                 \\      float(bfloat16_t(xr[lane + 32u])) * float(suh[k + lane + 32u]),
                 \\      float(bfloat16_t(xr[lane + 64u])) * float(suh[k + lane + 64u]),
@@ -1740,7 +1740,7 @@ pub fn transformRowsFcDtypes(a: std.mem.Allocator, base: []const u8, opts: RowsF
             ,
                 try std.fmt.allocPrint(a,
                     \\    const size_t xoff = (size_t)r * uint(IDIM) + k;
-                    \\    const float4 v = exl3_h128(float4(
+                    \\    const float4 v = trellis_h128(float4(
                     \\      float(bfloat16_t(sushi_fc_ld(x, xoff + lane, {0s}))) * float(suh[k + lane]),
                     \\      float(bfloat16_t(sushi_fc_ld(x, xoff + lane + 32u, {0s}))) * float(suh[k + lane + 32u]),
                     \\      float(bfloat16_t(sushi_fc_ld(x, xoff + lane + 64u, {0s}))) * float(suh[k + lane + 64u]),
@@ -1752,7 +1752,7 @@ pub fn transformRowsFcDtypes(a: std.mem.Allocator, base: []const u8, opts: RowsF
                 a,
                 s,
                 \\    const auto xr = x + (size_t)r * uint(IDIM) + k;
-                \\    const float4 v = exl3_h128(float4(
+                \\    const float4 v = trellis_h128(float4(
                 \\      float(xr[lane]) * float(suh[k + lane]),
                 \\      float(xr[lane + 32u]) * float(suh[k + lane + 32u]),
                 \\      float(xr[lane + 64u]) * float(suh[k + lane + 64u]),
@@ -1760,7 +1760,7 @@ pub fn transformRowsFcDtypes(a: std.mem.Allocator, base: []const u8, opts: RowsF
             ,
                 try std.fmt.allocPrint(a,
                     \\    const size_t xoff = (size_t)r * uint(IDIM) + k;
-                    \\    const float4 v = exl3_h128(float4(
+                    \\    const float4 v = trellis_h128(float4(
                     \\      sushi_fc_ld(x, xoff + lane, {0s}) * float(suh[k + lane]),
                     \\      sushi_fc_ld(x, xoff + lane + 32u, {0s}) * float(suh[k + lane + 32u]),
                     \\      sushi_fc_ld(x, xoff + lane + 64u, {0s}) * float(suh[k + lane + 64u]),
@@ -1778,29 +1778,29 @@ pub fn transformRowsFcDtypes(a: std.mem.Allocator, base: []const u8, opts: RowsF
         );
     }
     if (opts.y_dt) |ydt| {
-        s = try replaceOptAlloc(a, s, "y += grp * (FOLD ? uint(ROWS) : uint(ROWS) * uint(NSPLIT)) * uint(ODIM);", try std.fmt.allocPrint(a, "y += grp * (FOLD ? uint(ROWS) : uint(ROWS) * uint(NSPLIT)) * uint(ODIM) * exl3_dt_bytes({s});", .{ydt}));
-        s = try replaceOptAlloc(a, s, "y += grp * (FOLD ? RN : RN * uint(NSPLIT)) * uint(ODIM);", try std.fmt.allocPrint(a, "y += grp * (FOLD ? RN : RN * uint(NSPLIT)) * uint(ODIM) * exl3_dt_bytes({s});", .{ydt}));
-        s = try replaceExl3StoreFc(a, s, ydt);
+        s = try replaceOptAlloc(a, s, "y += grp * (FOLD ? uint(ROWS) : uint(ROWS) * uint(NSPLIT)) * uint(ODIM);", try std.fmt.allocPrint(a, "y += grp * (FOLD ? uint(ROWS) : uint(ROWS) * uint(NSPLIT)) * uint(ODIM) * trellis_dt_bytes({s});", .{ydt}));
+        s = try replaceOptAlloc(a, s, "y += grp * (FOLD ? RN : RN * uint(NSPLIT)) * uint(ODIM);", try std.fmt.allocPrint(a, "y += grp * (FOLD ? RN : RN * uint(NSPLIT)) * uint(ODIM) * trellis_dt_bytes({s});", .{ydt}));
+        s = try replaceTrellisStoreFc(a, s, ydt);
         if (opts.is_rope) {
             const odt = opts.out_dt orelse unreachable;
-            s = try replaceOnceAlloc(a, s, "const auto yr = y + exl3_seg_at(", "const size_t yoff = exl3_seg_at(");
+            s = try replaceOnceAlloc(a, s, "const auto yr = y + trellis_seg_at(", "const size_t yoff = trellis_seg_at(");
             s = try replaceOnceAlloc(
                 a,
                 s,
-                \\    yr[0] = exl3_rope_lane<OutT>(OutT(v.x * psc * float(svh[ob])), ch, lane, pf, freqs, HD, RD);
-                \\    yr[32] = exl3_rope_lane<OutT>(OutT(v.y * psc * float(svh[ob + 32u])), ch + 32u, lane, pf, freqs, HD, RD);
-                \\    yr[64] = exl3_rope_lane<OutT>(OutT(v.z * psc * float(svh[ob + 64u])), ch + 64u, lane, pf, freqs, HD, RD);
-                \\    yr[96] = exl3_rope_lane<OutT>(OutT(v.w * psc * float(svh[ob + 96u])), ch + 96u, lane, pf, freqs, HD, RD);
+                \\    yr[0] = trellis_rope_lane<OutT>(OutT(v.x * psc * float(svh[ob])), ch, lane, pf, freqs, HD, RD);
+                \\    yr[32] = trellis_rope_lane<OutT>(OutT(v.y * psc * float(svh[ob + 32u])), ch + 32u, lane, pf, freqs, HD, RD);
+                \\    yr[64] = trellis_rope_lane<OutT>(OutT(v.z * psc * float(svh[ob + 64u])), ch + 64u, lane, pf, freqs, HD, RD);
+                \\    yr[96] = trellis_rope_lane<OutT>(OutT(v.w * psc * float(svh[ob + 96u])), ch + 96u, lane, pf, freqs, HD, RD);
             ,
                 try std.fmt.allocPrint(a,
-                    \\    sushi_fc_st(y, yoff, exl3_rope_lane_fc(sushi_fc_round(v.x * psc * float(svh[ob]), {0s}), ch, lane, pf, freqs, HD, RD, {0s}), {1s});
-                    \\    sushi_fc_st(y, yoff + 32u, exl3_rope_lane_fc(sushi_fc_round(v.y * psc * float(svh[ob + 32u]), {0s}), ch + 32u, lane, pf, freqs, HD, RD, {0s}), {1s});
-                    \\    sushi_fc_st(y, yoff + 64u, exl3_rope_lane_fc(sushi_fc_round(v.z * psc * float(svh[ob + 64u]), {0s}), ch + 64u, lane, pf, freqs, HD, RD, {0s}), {1s});
-                    \\    sushi_fc_st(y, yoff + 96u, exl3_rope_lane_fc(sushi_fc_round(v.w * psc * float(svh[ob + 96u]), {0s}), ch + 96u, lane, pf, freqs, HD, RD, {0s}), {1s});
+                    \\    sushi_fc_st(y, yoff, trellis_rope_lane_fc(sushi_fc_round(v.x * psc * float(svh[ob]), {0s}), ch, lane, pf, freqs, HD, RD, {0s}), {1s});
+                    \\    sushi_fc_st(y, yoff + 32u, trellis_rope_lane_fc(sushi_fc_round(v.y * psc * float(svh[ob + 32u]), {0s}), ch + 32u, lane, pf, freqs, HD, RD, {0s}), {1s});
+                    \\    sushi_fc_st(y, yoff + 64u, trellis_rope_lane_fc(sushi_fc_round(v.z * psc * float(svh[ob + 64u]), {0s}), ch + 64u, lane, pf, freqs, HD, RD, {0s}), {1s});
+                    \\    sushi_fc_st(y, yoff + 96u, trellis_rope_lane_fc(sushi_fc_round(v.w * psc * float(svh[ob + 96u]), {0s}), ch + 96u, lane, pf, freqs, HD, RD, {0s}), {1s});
                 , .{ odt, ydt }),
             );
         } else {
-            s = try replaceOnceAlloc(a, s, "const auto yr = y + exl3_seg_at(", "const size_t yoff = exl3_seg_at(");
+            s = try replaceOnceAlloc(a, s, "const auto yr = y + trellis_seg_at(", "const size_t yoff = trellis_seg_at(");
             const fold_rep = if (opts.out_dt) |odt|
                 try std.fmt.allocPrint(a,
                     \\    sushi_fc_st(y, yoff, sushi_fc_round(v.x * psc * float(svh[ob]), {0s}), {1s});
@@ -1846,15 +1846,15 @@ pub fn transformRowsFcDtypes(a: std.mem.Allocator, base: []const u8, opts: RowsF
     }
     if (opts.fin_dt) |fdt| {
         const odt = opts.out_dt orelse unreachable;
-        s = try replaceOptAlloc(a, s, "fin += grp * uint(ROWS) * uint(ODIM);", try std.fmt.allocPrint(a, "fin += grp * uint(ROWS) * uint(ODIM) * exl3_dt_bytes({s});", .{fdt}));
-        s = try replaceOnceAlloc(a, s, "const auto yr = fin + exl3_seg_at(", "const size_t yoff = exl3_seg_at(");
+        s = try replaceOptAlloc(a, s, "fin += grp * uint(ROWS) * uint(ODIM);", try std.fmt.allocPrint(a, "fin += grp * uint(ROWS) * uint(ODIM) * trellis_dt_bytes({s});", .{fdt}));
+        s = try replaceOnceAlloc(a, s, "const auto yr = fin + trellis_seg_at(", "const size_t yoff = trellis_seg_at(");
         s = try replaceOnceAlloc(
             a,
             s,
-            \\    exl3_fin(yr, OutT(v.x * psc * float(svh[b])));
-            \\    exl3_fin(yr + 32u, OutT(v.y * psc * float(svh[b + 32u])));
-            \\    exl3_fin(yr + 64u, OutT(v.z * psc * float(svh[b + 64u])));
-            \\    exl3_fin(yr + 96u, OutT(v.w * psc * float(svh[b + 96u])));
+            \\    trellis_fin(yr, OutT(v.x * psc * float(svh[b])));
+            \\    trellis_fin(yr + 32u, OutT(v.y * psc * float(svh[b + 32u])));
+            \\    trellis_fin(yr + 64u, OutT(v.z * psc * float(svh[b + 64u])));
+            \\    trellis_fin(yr + 96u, OutT(v.w * psc * float(svh[b + 96u])));
         ,
             try std.fmt.allocPrint(a,
                 \\    sushi_fc_st(fin, yoff, sushi_fc_round(v.x * psc * float(svh[b]), {0s}), {1s});

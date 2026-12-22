@@ -1,6 +1,6 @@
 const std = @import("std");
 const exl3 = @import("sushi_trellis");
-const metallib_common = @import("tensor/metallib_exl3_common.zig");
+const metallib_common = @import("tensor/metallib_trellis_common.zig");
 
 test "exl3 bm64 Class.d PAIR1 prefetch preserves NAX fragment order" {
     const t = std.testing;

@@ -9,8 +9,8 @@ RUN=$(mktemp -d /tmp/sushi-stq-load.XXXXXX)
 trap 'rm -rf "$RUN"' EXIT
 CODEBOOK=$(jq -er '.expert_quant.codebook' "$SUSHI_PACK/config.json")
 # The engaged line is printed at load, before the attach point: read the whole boot log, not the slice.
-grep -q "\[expert-exl3\] engaged .*codebook=$CODEBOOK " "$SUSHI_LOG" || {
-    echo "FAIL: no '[expert-exl3] engaged ... codebook=$CODEBOOK' line in the boot log" >&2
+grep -q "\[expert-trellis\] engaged .*codebook=$CODEBOOK " "$SUSHI_LOG" || {
+    echo "FAIL: no '[expert-trellis] engaged ... codebook=$CODEBOOK' line in the boot log" >&2
     exit 1
 }
 MODEL=$(curl --connect-timeout 2 --max-time 10 -fsS "$BASE/v1/models" | jq -er '[.data[] | select(.loaded == true) | .id][0]')

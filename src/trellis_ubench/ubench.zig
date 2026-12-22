@@ -919,7 +919,7 @@ const BENCH_EXPAND_SOURCE: [:0]const u8 =
 var bench_expand_kernel: ?mlx.mlx_fast_metal_kernel = null;
 
 fn benchExpand(s: mlx.mlx_stream, x: mlx.mlx_array, y: mlx.mlx_array, post: mlx.mlx_array, comb: mlx.mlx_array) !mlx.mlx_array {
-    const k = try kernels.getNamedKernel(&bench_expand_kernel, "sushi_exl3_bench_hc_expand", &.{ "x", "y", "post", "comb" }, &.{"out"}, BENCH_EXPAND_SOURCE, "");
+    const k = try kernels.getNamedKernel(&bench_expand_kernel, "sushi_trellis_bench_hc_expand", &.{ "x", "y", "post", "comb" }, &.{"out"}, BENCH_EXPAND_SOURCE, "");
     const sh = mlx.getShape(x);
     const cfg = mlx.mlx_fast_metal_kernel_config_new();
     defer _ = mlx.mlx_fast_metal_kernel_config_free(cfg);
@@ -1516,7 +1516,7 @@ pub const prefill_gemm: report.Bench = .{
     .ref = "served",
     .opts = &.{
         .{ .name = "nax", .help = "off times the simdgroup-matrix and scalar bodies on a NAX chip" },
-        .{ .name = "counts", .help = "a file of per-layer expert counts ([exl3-counts] lines): one rung per layer for the mimo shapes in place of slots" },
+        .{ .name = "counts", .help = "a file of per-layer expert counts ([trellis-counts] lines): one rung per layer for the mimo shapes in place of slots" },
     },
     .run = runPrefillGemm,
 };
@@ -1573,7 +1573,7 @@ fn randomTrellis(rnd: std.Random, experts: c_int, in: c_int, out: c_int, n: u32)
     return mlx.mlx_array_new_data(words.ptr, &[_]c_int{ experts, it, ot, @intCast(n) }, 4, .uint16);
 }
 
-/// Per-layer expert counts from `[exl3-counts]` log lines (`... ] c0,c1,..`, 256 counts a line).
+/// Per-layer expert counts from `[trellis-counts]` log lines (`... ] c0,c1,..`, 256 counts a line).
 fn readCounts(a: std.mem.Allocator, path: []const u8) ![]const [256]u32 {
     const io = std.Io.Threaded.global_single_threaded.io();
     const text = try std.Io.Dir.cwd().readFileAlloc(io, path, a, .limited(1 << 20));

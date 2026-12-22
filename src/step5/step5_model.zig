@@ -2774,7 +2774,7 @@ pub const Model = struct {
             const e = try g.rows(self.gpa, self.s, &many);
             defer api.free(e);
             try api.eval(e);
-            // Single-token fused Hadamard gather (`sushi_exl3_stq_embed_row_from_id` + index math).
+            // Single-token fused Hadamard gather (`sushi_trellis_stq_embed_row_from_id` + index math).
             const id0 = try api.newData(&[_]u32{0}, &.{1}, .uint32);
             defer api.free(id0);
             const r0 = try g.rowFromId(self.s, id0);

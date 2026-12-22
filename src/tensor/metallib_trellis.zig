@@ -1,18 +1,18 @@
 //! EXL3 / STQ precompiled custom kernels catalog (`sushi.metallib`).
 //!
 //! Top-level runtime name resolver & build-time unit emitter aggregating the 7 EXL3 metallib units
-//! across `metallib_exl3_common.zig`, `metallib_exl3_dense.zig`, `metallib_exl3_moe.zig`, and
-//! `metallib_exl3_rg.zig`.
+//! across `metallib_trellis_common.zig`, `metallib_trellis_dense.zig`, `metallib_trellis_moe.zig`, and
+//! `metallib_trellis_rg.zig`.
 const std = @import("std");
 const custom = @import("metallib_custom.zig");
-const common = @import("metallib_exl3_common.zig");
-const dense = @import("metallib_exl3_dense.zig");
-const moe = @import("metallib_exl3_moe.zig");
-const rg = @import("metallib_exl3_rg.zig");
-const exl3_mod = @import("sushi_trellis");
+const common = @import("metallib_trellis_common.zig");
+const dense = @import("metallib_trellis_dense.zig");
+const moe = @import("metallib_trellis_moe.zig");
+const rg = @import("metallib_trellis_rg.zig");
+const trellis_mod = @import("sushi_trellis");
 const device = @import("sushi_device");
-const format = exl3_mod.format;
-const tables = exl3_mod.codebook_tables;
+const format = trellis_mod.format;
+const tables = trellis_mod.codebook_tables;
 const Dtype = custom.Dtype;
 const KernelSpec = custom.KernelSpec;
 const RuntimeInput = custom.RuntimeInput;
@@ -435,8 +435,8 @@ fn resolveMixedRg(
     targs: []const RuntimeTarg,
     out: *Resolved,
 ) bool {
-    // Format: sushi_exl3_rg_<kind>_<cb>_w<win>[_g<g>][_t<d>]_<classes>[_clamp<L>][_tm]
-    var rest = name["sushi_exl3_rg_".len..];
+    // Format: sushi_trellis_rg_<kind>_<cb>_w<win>[_g<g>][_t<d>]_<classes>[_clamp<L>][_tm]
+    var rest = name["sushi_trellis_rg_".len..];
     const kind_prefixes = [_]struct { p: []const u8, k: []const u8 }{
         .{ .p = "pair_prepared_", .k = "pair_prepared" },
         .{ .p = "down_prepared_", .k = "down_prepared" },
@@ -504,10 +504,10 @@ fn resolveMixedRg(
 /// 64-GPR occupancy cliff (generation 17 / Apple10 and later): the group-2 SIMD pair GEMV
 /// uses its low-register body there; earlier generations keep the unrolled body.
 fn lowRegPairG2() bool {
-    return exl3_mod.policy.lowRegPairG2(device.current());
+    return trellis_mod.policy.lowRegPairG2(device.current());
 }
 
-/// Direct typed resolver for mixed-rate standalone EXL3 kernels (`sushi_exl3_rg_*`).
+/// Direct typed resolver for mixed-rate standalone EXL3 kernels (`sushi_trellis_rg_*`).
 pub fn resolveMixedRgTyped(
     q: MixedRgQuery,
     inputs: []const RuntimeInput,
@@ -523,9 +523,9 @@ pub fn resolveMixedRgTyped(
     const table_id = lookupMixedTableId(q.codec) orelse return false;
     var spec_name_buf: [128]u8 = undefined;
     const spec_name = if (q.group > 0)
-        std.fmt.bufPrint(&spec_name_buf, "sushi_exl3_rg_{s}_g{d}{s}", .{ q.kind, q.group, if (std.mem.eql(u8, q.kind, "pair_prepared") and q.group == 2 and lowRegPairG2()) "_lr" else "" }) catch return false
+        std.fmt.bufPrint(&spec_name_buf, "sushi_trellis_rg_{s}_g{d}{s}", .{ q.kind, q.group, if (std.mem.eql(u8, q.kind, "pair_prepared") and q.group == 2 and lowRegPairG2()) "_lr" else "" }) catch return false
     else
-        std.fmt.bufPrint(&spec_name_buf, "sushi_exl3_rg_{s}", .{q.kind}) catch return false;
+        std.fmt.bufPrint(&spec_name_buf, "sushi_trellis_rg_{s}", .{q.kind}) catch return false;
 
     if (!custom.resolveSpecs(&rg.rg_simd_specs, spec_name, inputs, out_dtypes, targs, out)) return false;
     const clamp_fc: ?i32 = if (is_down) q.clamp_limit else null;
@@ -540,8 +540,8 @@ fn resolveFusedFz(
     targs: []const RuntimeTarg,
     out: *Resolved,
 ) bool {
-    // Format: sushi_exl3_fz_<stage>_<cb>_w<win>[_t<d>]_s<scb>_w<sw>_n<sn>[_t<sd>][_<classes>_g<g>][_clamp<L>][_one|_shared_rows|_snax|_smat][_tm]
-    var rest = name["sushi_exl3_fz_".len..];
+    // Format: sushi_trellis_fz_<stage>_<cb>_w<win>[_t<d>]_s<scb>_w<sw>_n<sn>[_t<sd>][_<classes>_g<g>][_clamp<L>][_one|_shared_rows|_snax|_smat][_tm]
+    var rest = name["sushi_trellis_fz_".len..];
     const resident = std.mem.endsWith(u8, rest, "_resident");
     if (resident) {
         if (!hasResidentArgs(targs)) return false;
@@ -549,7 +549,7 @@ fn resolveFusedFz(
     }
     if (std.mem.startsWith(u8, rest, "prep_")) {
         if (resident) return false;
-        const spec_name = if (std.mem.indexOf(u8, rest, "_snax") != null or std.mem.indexOf(u8, rest, "_smat") != null) "sushi_exl3_fz_prep_snax" else "sushi_exl3_fz_prep";
+        const spec_name = if (std.mem.indexOf(u8, rest, "_snax") != null or std.mem.indexOf(u8, rest, "_smat") != null) "sushi_trellis_fz_prep_snax" else "sushi_trellis_fz_prep";
         return custom.resolveSpecs(&rg.fz_simd_specs, spec_name, inputs, out_dtypes, targs, out);
     }
     if (std.mem.startsWith(u8, rest, "mid_lora_") or std.mem.startsWith(u8, rest, "mid_")) {
@@ -571,9 +571,9 @@ fn resolveFusedFz(
         };
         const is_snax = std.mem.indexOf(u8, rest, "_snax") != null or std.mem.indexOf(u8, rest, "_smat") != null;
         const spec_name = if (is_lora)
-            (if (is_snax) "sushi_exl3_fz_mid_lora_snax" else "sushi_exl3_fz_mid_lora")
+            (if (is_snax) "sushi_trellis_fz_mid_lora_snax" else "sushi_trellis_fz_mid_lora")
         else
-            (if (is_snax) "sushi_exl3_fz_mid_snax" else "sushi_exl3_fz_mid");
+            (if (is_snax) "sushi_trellis_fz_mid_snax" else "sushi_trellis_fz_mid");
         if (!custom.resolveSpecs(&rg.fz_simd_specs, spec_name, inputs, out_dtypes, targs, out)) return false;
         if (!appendFcInt(out, common.fc_clamp_limit, limit)) return false;
         return sortAndFinalize(out);
@@ -653,7 +653,7 @@ fn resolveFusedFz(
     }, inputs, out_dtypes, targs, out);
 }
 
-/// Direct typed resolver for fused DSv41 EXL3 pair/down stages (`sushi_exl3_fz_{pair,down}_*`).
+/// Direct typed resolver for fused DSv41 EXL3 pair/down stages (`sushi_trellis_fz_{pair,down}_*`).
 pub fn resolveFusedFzTyped(
     q: FusedFzQuery,
     inputs: []const RuntimeInput,
@@ -696,9 +696,9 @@ pub fn resolveFusedFzTyped(
     const mode_s = if (is_snax) "_snax" else if (is_smat) "_smat" else "";
     const lr_s = if (!is_snax and !is_smat and !q.is_down and q.group == 2 and lowRegPairG2()) "_lr" else "";
     const spec_name = if (q.group > 0)
-        std.fmt.bufPrint(&spec_buf, "sushi_exl3_fz_{s}_g{d}{s}{s}", .{ stage_s, q.group, mode_s, lr_s }) catch return false
+        std.fmt.bufPrint(&spec_buf, "sushi_trellis_fz_{s}_g{d}{s}{s}", .{ stage_s, q.group, mode_s, lr_s }) catch return false
     else
-        std.fmt.bufPrint(&spec_buf, "sushi_exl3_fz_{s}{s}", .{ stage_s, mode_s }) catch return false;
+        std.fmt.bufPrint(&spec_buf, "sushi_trellis_fz_{s}{s}", .{ stage_s, mode_s }) catch return false;
 
     if (!custom.resolveSpecs(if (is_snax) &rg.fz_nax_specs else &rg.fz_simd_specs, spec_name, inputs, out_dtypes, targs, out)) return false;
     if (!appendMixedPartA(out, q.a_codec, a_tid, q.tile_major, q.rate_masks, q.is_down, null)) return false;
@@ -904,7 +904,7 @@ fn resolveSingleRate(
     return resolveSingleRateTyped(.{ .base = parsed.base, .codec = parsed.meta }, inputs, out_dtypes, targs, out);
 }
 
-/// Direct typed resolver for single-rate EXL3 kernels (`sushi_exl3_*`, `sushi_lane_*`, `sushi_down_*`, `sushi_prefill_grid_transpose`).
+/// Direct typed resolver for single-rate EXL3 kernels (`sushi_trellis_*`, `sushi_lane_*`, `sushi_down_*`, `sushi_prefill_grid_transpose`).
 pub fn resolveSingleRateTyped(
     q: SingleRateQuery,
     inputs: []const RuntimeInput,
@@ -918,64 +918,64 @@ pub fn resolveSingleRateTyped(
     const nhw: u32 = @intCast(nhw_i);
     const hm = lookupSingleHashMask(parsed.meta, nhw) orelse return false;
 
-    const mapped_base: []const u8 = if (std.mem.eql(u8, parsed.base, "sushi_exl3_rows_columns")) blk: {
+    const mapped_base: []const u8 = if (std.mem.eql(u8, parsed.base, "sushi_trellis_rows_columns")) blk: {
         if (!hasResidentArgs(targs)) return false;
-        break :blk "sushi_exl3_rows";
-    } else if (std.mem.eql(u8, parsed.base, "sushi_exl3_rows_nax_columns")) blk: {
+        break :blk "sushi_trellis_rows";
+    } else if (std.mem.eql(u8, parsed.base, "sushi_trellis_rows_nax_columns")) blk: {
         if (!hasResidentArgs(targs)) return false;
-        break :blk "sushi_exl3_rows_nax";
-    } else if (std.mem.eql(u8, parsed.base, "sushi_exl3_rows_nax_rope_columns")) blk: {
+        break :blk "sushi_trellis_rows_nax";
+    } else if (std.mem.eql(u8, parsed.base, "sushi_trellis_rows_nax_rope_columns")) blk: {
         if (!hasResidentArgs(targs)) return false;
-        break :blk "sushi_exl3_rows_nax_rope";
-    } else if (std.mem.eql(u8, parsed.base, "sushi_exl3_dense_nax_i8_columns")) blk: {
+        break :blk "sushi_trellis_rows_nax_rope";
+    } else if (std.mem.eql(u8, parsed.base, "sushi_trellis_dense_nax_i8_columns")) blk: {
         if (!hasResidentArgs(targs)) return false;
-        break :blk "sushi_exl3_dense_nax_i8";
-    } else if (std.mem.eql(u8, parsed.base, "sushi_exl3_dense_row32_i8_columns")) blk: {
+        break :blk "sushi_trellis_dense_nax_i8";
+    } else if (std.mem.eql(u8, parsed.base, "sushi_trellis_dense_row32_i8_columns")) blk: {
         if (!hasResidentArgs(targs)) return false;
-        break :blk "sushi_exl3_dense_row32_i8";
-    } else if (std.mem.eql(u8, parsed.base, "sushi_exl3_trunk_columns_nax")) blk: {
+        break :blk "sushi_trellis_dense_row32_i8";
+    } else if (std.mem.eql(u8, parsed.base, "sushi_trellis_trunk_columns_nax")) blk: {
         if (!hasResidentArgs(targs)) return false;
-        break :blk "sushi_exl3_trunk_dense_nax";
-    } else if (std.mem.eql(u8, parsed.base, "sushi_exl3_resident_gemm")) blk: {
+        break :blk "sushi_trellis_trunk_dense_nax";
+    } else if (std.mem.eql(u8, parsed.base, "sushi_trellis_resident_gemm")) blk: {
         if (!hasResidentGemmArgs(targs)) return false;
-        break :blk "sushi_exl3_k4_gemm_nax";
-    } else if (std.mem.eql(u8, parsed.base, "sushi_exl3_resident_gemm_pm")) blk: {
+        break :blk "sushi_trellis_k4_gemm_nax";
+    } else if (std.mem.eql(u8, parsed.base, "sushi_trellis_resident_gemm_pm")) blk: {
         if (!hasResidentGemmArgs(targs)) return false;
-        break :blk "sushi_exl3_k4_gemm_nax_tm";
-    } else if (std.mem.eql(u8, parsed.base, "sushi_exl3_resident_gemm_kpar")) blk: {
+        break :blk "sushi_trellis_k4_gemm_nax_tm";
+    } else if (std.mem.eql(u8, parsed.base, "sushi_trellis_resident_gemm_kpar")) blk: {
         if (!hasResidentGemmArgs(targs)) return false;
-        break :blk "sushi_exl3_k4_gemm_nax_kpar";
-    } else if (std.mem.eql(u8, parsed.base, "sushi_exl3_resident_gemm_kpar_pm")) blk: {
+        break :blk "sushi_trellis_k4_gemm_nax_kpar";
+    } else if (std.mem.eql(u8, parsed.base, "sushi_trellis_resident_gemm_kpar_pm")) blk: {
         if (!hasResidentGemmArgs(targs)) return false;
-        break :blk "sushi_exl3_k4_gemm_nax_kpar_tm";
-    } else if (std.mem.eql(u8, parsed.base, "sushi_exl3_resident_gemm_i8")) blk: {
+        break :blk "sushi_trellis_k4_gemm_nax_kpar_tm";
+    } else if (std.mem.eql(u8, parsed.base, "sushi_trellis_resident_gemm_i8")) blk: {
         if (!hasResidentGemmArgs(targs)) return false;
-        break :blk "sushi_exl3_k4_gemm_nax_i8";
-    } else if (std.mem.eql(u8, parsed.base, "sushi_exl3_resident_gemm_i8_pm")) blk: {
+        break :blk "sushi_trellis_k4_gemm_nax_i8";
+    } else if (std.mem.eql(u8, parsed.base, "sushi_trellis_resident_gemm_i8_pm")) blk: {
         if (!hasResidentGemmArgs(targs)) return false;
-        break :blk "sushi_exl3_k4_gemm_nax_i8_tm";
-    } else if (std.mem.eql(u8, parsed.base, "sushi_exl3_resident_gemm_i8_bn64")) blk: {
+        break :blk "sushi_trellis_k4_gemm_nax_i8_tm";
+    } else if (std.mem.eql(u8, parsed.base, "sushi_trellis_resident_gemm_i8_bn64")) blk: {
         if (!hasResidentGemmArgs(targs)) return false;
-        break :blk "sushi_exl3_k4_gemm_nax_i8_bn64";
-    } else if (std.mem.eql(u8, parsed.base, "sushi_exl3_resident_gemm_i8_pm_bn64")) blk: {
+        break :blk "sushi_trellis_k4_gemm_nax_i8_bn64";
+    } else if (std.mem.eql(u8, parsed.base, "sushi_trellis_resident_gemm_i8_pm_bn64")) blk: {
         if (!hasResidentGemmArgs(targs)) return false;
-        break :blk "sushi_exl3_k4_gemm_nax_i8_tm_bn64";
-    } else if (std.mem.eql(u8, parsed.base, "sushi_exl3_resident_gemm_i8_pm_bn64_4sg")) blk: {
+        break :blk "sushi_trellis_k4_gemm_nax_i8_tm_bn64";
+    } else if (std.mem.eql(u8, parsed.base, "sushi_trellis_resident_gemm_i8_pm_bn64_4sg")) blk: {
         if (!hasResidentGemmArgs(targs)) return false;
-        break :blk "sushi_exl3_k4_gemm_nax_i8_tm_bn64_4sg";
+        break :blk "sushi_trellis_k4_gemm_nax_i8_tm_bn64_4sg";
     } else parsed.base;
 
-    const spec_name = if (std.mem.eql(u8, mapped_base, "sushi_exl3_pair_gemv_prepared_grouped_g2") and lowRegPairG2())
-        "sushi_exl3_pair_gemv_prepared_grouped_g2_lr"
+    const spec_name = if (std.mem.eql(u8, mapped_base, "sushi_trellis_pair_gemv_prepared_grouped_g2") and lowRegPairG2())
+        "sushi_trellis_pair_gemv_prepared_grouped_g2_lr"
     else
         mapped_base;
 
     // For `project_rows` SIMD/SMAT/NAX, synthesize the `ROW_CAP` CT param from runtime `ROWS` / `TGRP` / `KPH`.
     var aug_targs: [64]RuntimeTarg = undefined;
     var active_targs: []const RuntimeTarg = targs;
-    const is_rows_nax = std.mem.startsWith(u8, mapped_base, "sushi_exl3_rows_nax");
-    const is_rows_smat = std.mem.startsWith(u8, mapped_base, "sushi_exl3_rows_smat");
-    const is_rows_simd = !is_rows_nax and !is_rows_smat and std.mem.startsWith(u8, mapped_base, "sushi_exl3_rows") and !std.mem.startsWith(u8, mapped_base, "sushi_exl3_rows_finish");
+    const is_rows_nax = std.mem.startsWith(u8, mapped_base, "sushi_trellis_rows_nax");
+    const is_rows_smat = std.mem.startsWith(u8, mapped_base, "sushi_trellis_rows_smat");
+    const is_rows_simd = !is_rows_nax and !is_rows_smat and std.mem.startsWith(u8, mapped_base, "sushi_trellis_rows") and !std.mem.startsWith(u8, mapped_base, "sushi_trellis_rows_finish");
     if (is_rows_simd or is_rows_smat or is_rows_nax) {
         if (targs.len + 1 > aug_targs.len) return false;
         @memcpy(aug_targs[0..targs.len], targs);
@@ -1005,7 +1005,7 @@ pub fn resolveSingleRateTyped(
                 const idim = common.findIntTarg(targs, "IDIM") orelse return false;
                 if (idim <= 0 or nsplit <= 1 or @rem(@as(i64, idim), @as(i64, nsplit) * 128) != 0 or
                     @rem(chunk, 128) != 0) return false;
-                if (rows != 1 or kph != 1 or chunk > exl3_mod.project_rows.NAX_WIDE_CHUNK or
+                if (rows != 1 or kph != 1 or chunk > trellis_mod.project_rows.NAX_WIDE_CHUNK or
                     odim <= 0 or @rem(odim, 256) != 0 or common.findIntTarg(targs, "FOLD") != 0 or
                     common.findIntTarg(targs, "GROUPS") != 1 or common.findIntTarg(targs, "SB1") != odim)
                     return false;
@@ -1040,19 +1040,19 @@ pub fn resolveSingleRateTyped(
         active_targs = aug_targs[0 .. targs.len + 1];
 
         // Enforce cross-param dtype/cap invariants that moved out of CT variant filters when OutT/XT/X/Y/FIN folded to FCs.
-        const is_plain_or_dyn_or_pend = std.mem.eql(u8, mapped_base, "sushi_exl3_rows") or
-            std.mem.eql(u8, mapped_base, "sushi_exl3_rows_pend") or
-            std.mem.eql(u8, mapped_base, "sushi_exl3_rows_smat") or
-            std.mem.eql(u8, mapped_base, "sushi_exl3_rows_smat_dyn") or
-            std.mem.eql(u8, mapped_base, "sushi_exl3_rows_nax") or
-            std.mem.eql(u8, mapped_base, "sushi_exl3_rows_nax_dyn") or
-            std.mem.eql(u8, mapped_base, "sushi_exl3_rows_nax_pend");
+        const is_plain_or_dyn_or_pend = std.mem.eql(u8, mapped_base, "sushi_trellis_rows") or
+            std.mem.eql(u8, mapped_base, "sushi_trellis_rows_pend") or
+            std.mem.eql(u8, mapped_base, "sushi_trellis_rows_smat") or
+            std.mem.eql(u8, mapped_base, "sushi_trellis_rows_smat_dyn") or
+            std.mem.eql(u8, mapped_base, "sushi_trellis_rows_nax") or
+            std.mem.eql(u8, mapped_base, "sushi_trellis_rows_nax_dyn") or
+            std.mem.eql(u8, mapped_base, "sushi_trellis_rows_nax_pend");
         if (is_plain_or_dyn_or_pend) {
             if (out_dtypes.len < 1) return false;
             const out_t = findDtypeTarg(targs, "OutT") orelse return false;
             const y_t = out_dtypes[0];
             if (y_t != .float32 and y_t != out_t) return false;
-            if (std.mem.eql(u8, mapped_base, "sushi_exl3_rows_nax_dyn")) {
+            if (std.mem.eql(u8, mapped_base, "sushi_trellis_rows_nax_dyn")) {
                 // The direct partial path writes float4 vectors across a full 128-column tile.
                 const odim = common.findIntTarg(targs, "ODIM") orelse return false;
                 if (odim <= 0 or @rem(odim, 128) != 0 or common.findIntTarg(targs, "TGRP") != 4) return false;
@@ -1072,8 +1072,8 @@ pub fn resolveSingleRateTyped(
                 }
             }
             if (is_rows_nax and cap == 1 and (out_t != .bfloat16 or y_t != .float32)) return false;
-        } else if (std.mem.eql(u8, mapped_base, "sushi_exl3_rows_thru_counted") or
-            std.mem.eql(u8, mapped_base, "sushi_exl3_rows_nax_thru_counted"))
+        } else if (std.mem.eql(u8, mapped_base, "sushi_trellis_rows_thru_counted") or
+            std.mem.eql(u8, mapped_base, "sushi_trellis_rows_nax_thru_counted"))
         {
             if (inputs.len < 1 or out_dtypes.len < 2) return false;
             const out_t = findDtypeTarg(targs, "OutT") orelse return false;
@@ -1112,16 +1112,16 @@ pub fn resolve(
     // Resident mid variants share the base AIR function with `OT_STRIDE`/`OT_LO` function constants.
     const resident_static = std.mem.endsWith(u8, name, "_resident");
     const static_name = if (resident_static) name[0 .. name.len - "_resident".len] else name;
-    if (std.mem.eql(u8, static_name, "sushi_exl3_rg_mid")) {
+    if (std.mem.eql(u8, static_name, "sushi_trellis_rg_mid")) {
         if (resident_static and !hasResidentArgs(targs)) return false;
         if (!custom.resolveSpecs(&moe.static_simd_specs, static_name, inputs, out_dtypes, targs, out)) return false;
         if (!appendFcInt(out, common.fc_clamp_limit, 0)) return false;
         return sortAndFinalize(out);
     }
     if (resident_static) {
-        if (std.mem.eql(u8, static_name, "sushi_exl3_mid_swiglu") or
-            std.mem.eql(u8, static_name, "sushi_exl3_mid_swiglu_i8") or
-            std.mem.startsWith(u8, static_name, "sushi_exl3_fz_prefill_mid"))
+        if (std.mem.eql(u8, static_name, "sushi_trellis_mid_swiglu") or
+            std.mem.eql(u8, static_name, "sushi_trellis_mid_swiglu_i8") or
+            std.mem.startsWith(u8, static_name, "sushi_trellis_fz_prefill_mid"))
         {
             if (!hasResidentArgs(targs)) return false;
             if (custom.resolveSpecs(&moe.static_simd_specs, static_name, inputs, out_dtypes, targs, out)) return true;
@@ -1133,31 +1133,31 @@ pub fn resolve(
         if (custom.resolveSpecs(&dense.dense_i8_nax_static_specs, name, inputs, out_dtypes, targs, out)) return true;
     }
 
-    // 2. Dynamic clamped mid (`sushi_exl3_rg_mid_clamp<L>`, `sushi_exl3_rg_mid_pclamp<L>`)
-    if (std.mem.startsWith(u8, static_name, "sushi_exl3_rg_mid_clamp")) {
+    // 2. Dynamic clamped mid (`sushi_trellis_rg_mid_clamp<L>`, `sushi_trellis_rg_mid_pclamp<L>`)
+    if (std.mem.startsWith(u8, static_name, "sushi_trellis_rg_mid_clamp")) {
         if (resident_static and !hasResidentArgs(targs)) return false;
-        const limit = std.fmt.parseInt(i32, static_name["sushi_exl3_rg_mid_clamp".len..], 10) catch return false;
+        const limit = std.fmt.parseInt(i32, static_name["sushi_trellis_rg_mid_clamp".len..], 10) catch return false;
         if (limit < 0) return false;
-        if (!custom.resolveSpecs(&moe.static_simd_specs, "sushi_exl3_rg_mid", inputs, out_dtypes, targs, out)) return false;
+        if (!custom.resolveSpecs(&moe.static_simd_specs, "sushi_trellis_rg_mid", inputs, out_dtypes, targs, out)) return false;
         if (!appendFcInt(out, common.fc_clamp_limit, limit)) return false;
         return sortAndFinalize(out);
     }
-    if (std.mem.startsWith(u8, static_name, "sushi_exl3_rg_mid_pclamp")) {
+    if (std.mem.startsWith(u8, static_name, "sushi_trellis_rg_mid_pclamp")) {
         if (resident_static and !hasResidentArgs(targs)) return false;
-        const mag = std.fmt.parseInt(i32, static_name["sushi_exl3_rg_mid_pclamp".len..], 10) catch return false;
+        const mag = std.fmt.parseInt(i32, static_name["sushi_trellis_rg_mid_pclamp".len..], 10) catch return false;
         if (mag <= 0 or mag > 128) return false;
-        if (!custom.resolveSpecs(&moe.static_simd_specs, "sushi_exl3_rg_mid", inputs, out_dtypes, targs, out)) return false;
+        if (!custom.resolveSpecs(&moe.static_simd_specs, "sushi_trellis_rg_mid", inputs, out_dtypes, targs, out)) return false;
         if (!appendFcInt(out, common.fc_clamp_limit, common.post_silu_clamp_bias + mag)) return false;
         return sortAndFinalize(out);
     }
 
-    // 3. Mixed-rate standalone (`sushi_exl3_rg_{pair|down|pair_prepared|down_prepared}_...`)
-    if (std.mem.startsWith(u8, name, "sushi_exl3_rg_")) {
+    // 3. Mixed-rate standalone (`sushi_trellis_rg_{pair|down|pair_prepared|down_prepared}_...`)
+    if (std.mem.startsWith(u8, name, "sushi_trellis_rg_")) {
         return resolveMixedRg(name, inputs, out_dtypes, targs, out);
     }
 
-    // 4. DSv41 fused (`sushi_exl3_fz_{prep|pair|mid|down}_...`)
-    if (std.mem.startsWith(u8, name, "sushi_exl3_fz_")) {
+    // 4. DSv41 fused (`sushi_trellis_fz_{prep|pair|mid|down}_...`)
+    if (std.mem.startsWith(u8, name, "sushi_trellis_fz_")) {
         return resolveFusedFz(name, inputs, out_dtypes, targs, out);
     }
 
@@ -1169,8 +1169,8 @@ pub fn resolve(
         return resolveFoldGatedOrRg(name, false, inputs, out_dtypes, targs, out);
     }
 
-    // 6. Single-rate codebook kernels (`sushi_exl3_*`, `sushi_lane_*`, `sushi_down_*`, `sushi_prefill_grid_transpose*`)
-    if (std.mem.startsWith(u8, name, "sushi_exl3_") or
+    // 6. Single-rate codebook kernels (`sushi_trellis_*`, `sushi_lane_*`, `sushi_down_*`, `sushi_prefill_grid_transpose*`)
+    if (std.mem.startsWith(u8, name, "sushi_trellis_") or
         std.mem.startsWith(u8, name, "sushi_lane_") or
         std.mem.startsWith(u8, name, "sushi_down_") or
         std.mem.startsWith(u8, name, "sushi_prefill_grid_transpose"))
@@ -1200,31 +1200,31 @@ pub fn gemmNaxSpecs() []const KernelSpec {
 
 pub fn emitUnit(out: *std.ArrayList(u8), a: std.mem.Allocator, unit_name: []const u8) !bool {
     const sh = custom.parseShardUnit(unit_name);
-    if (std.mem.eql(u8, sh.base, "exl3_simd")) {
+    if (std.mem.eql(u8, sh.base, "trellis_simd")) {
         try custom.emitSpecListsSharded(out, a, false, &.{ &moe.static_simd_specs, &moe.single_simd_specs }, .by_inst, sh.idx, sh.count);
         return true;
     }
-    if (std.mem.eql(u8, sh.base, "exl3_rows_simd")) {
+    if (std.mem.eql(u8, sh.base, "trellis_rows_simd")) {
         try custom.emitSpecListsSharded(out, a, false, &.{ &dense.rows_finish_specs, &dense.stq_embed_specs, &dense.rows_simd_specs }, .by_inst, sh.idx, sh.count);
         return true;
     }
-    if (std.mem.eql(u8, sh.base, "exl3_rg_simd")) {
+    if (std.mem.eql(u8, sh.base, "trellis_rg_simd")) {
         try custom.emitSpecListsSharded(out, a, false, &.{&rg.rg_simd_specs}, .by_inst, sh.idx, sh.count);
         return true;
     }
-    if (std.mem.eql(u8, sh.base, "exl3_fz_simd")) {
+    if (std.mem.eql(u8, sh.base, "trellis_fz_simd")) {
         try custom.emitSpecListsSharded(out, a, false, &.{&rg.fz_simd_specs}, .by_inst, sh.idx, sh.count);
         return true;
     }
-    if (std.mem.eql(u8, sh.base, "exl3_gemm_nax")) {
+    if (std.mem.eql(u8, sh.base, "trellis_gemm_nax")) {
         try custom.emitSpecListsSharded(out, a, true, &.{&dense.gemm_nax_specs}, .by_spec, sh.idx, sh.count);
         return true;
     }
-    if (std.mem.eql(u8, sh.base, "exl3_rows_nax")) {
+    if (std.mem.eql(u8, sh.base, "trellis_rows_nax")) {
         try custom.emitSpecListsSharded(out, a, true, &.{&dense.rows_nax_specs}, .by_inst, sh.idx, sh.count);
         return true;
     }
-    if (std.mem.eql(u8, sh.base, "exl3_fz_nax")) {
+    if (std.mem.eql(u8, sh.base, "trellis_fz_nax")) {
         try custom.emitSpecListsSharded(out, a, true, &.{&rg.fz_nax_specs}, .by_inst, sh.idx, sh.count);
         return true;
     }
@@ -1249,8 +1249,8 @@ pub fn emitSingleKernel(out: *std.ArrayList(u8), a: std.mem.Allocator, target_fn
 }
 
 test "adaptive trunk columns specialize each rank within the resident pitch" {
-    const name = "sushi_exl3_trunk_columns_nax_spec1_w15_t37f72431";
-    const base_name = "sushi_exl3_trunk_dense_nax_spec1_w15_t37f72431";
+    const name = "sushi_trellis_trunk_columns_nax_spec1_w15_t37f72431";
+    const base_name = "sushi_trellis_trunk_dense_nax_spec1_w15_t37f72431";
     const inputs = [_]RuntimeInput{.{ .name = "trellis", .dtype = .uint16 }};
     var args = [_]RuntimeTarg{
         .{ .name = "NHW", .value = .{ .int = 80 } },
@@ -1301,7 +1301,7 @@ test "exl3 one-row NAX: doubled output tiles resolve a different split kernel" {
         .{ .name = "SB2", .value = .{ .int = 8192 } },
         .{ .name = "SB3", .value = .{ .int = 8192 } },
     };
-    const name = "sushi_exl3_rows_nax_alpha";
+    const name = "sushi_trellis_rows_nax_alpha";
     const out = &.{.float32};
     var normal: Resolved = .{};
     var wide: Resolved = .{};
@@ -1312,7 +1312,7 @@ test "exl3 one-row NAX: doubled output tiles resolve a different split kernel" {
     args[1].value.int = 640;
     try testing.expect(!resolve(name, &inputs, out, &args, &wide));
 
-    const dyn = "sushi_exl3_rows_nax_dyn_alpha";
+    const dyn = "sushi_trellis_rows_nax_dyn_alpha";
     var dynamic: Resolved = .{};
     args[1].value.int = 256;
     args[8].value.int = 8;
@@ -1336,7 +1336,7 @@ test "exl3 PR 3A resolvers: rows_smat, BF16 counted (SB1..SB3), and pure-SIMD sh
         .{ .name = "suh", .dtype = .float16 },
         .{ .name = "svh", .dtype = .float16 },
     };
-    // 1. sushi_exl3_rows_smat: ROW_CAP=8 for rows 1..8, ROW_CAP=16 for rows 9..16, rejects TGRP != 4.
+    // 1. sushi_trellis_rows_smat: ROW_CAP=8 for rows 1..8, ROW_CAP=16 for rows 9..16, rejects TGRP != 4.
     var smat_args = [_]RuntimeTarg{
         .{ .name = "TGRP", .value = .{ .int = 4 } },
         .{ .name = "OutT", .value = .{ .dtype = .bfloat16 } },
@@ -1355,13 +1355,13 @@ test "exl3 PR 3A resolvers: rows_smat, BF16 counted (SB1..SB3), and pure-SIMD sh
     };
     var r8: Resolved = .{};
     var r16: Resolved = .{};
-    try testing.expect(resolve("sushi_exl3_rows_smat_spec1_w15_t37f72431", &rows_ins, &.{.float32}, &smat_args, &r8));
+    try testing.expect(resolve("sushi_trellis_rows_smat_spec1_w15_t37f72431", &rows_ins, &.{.float32}, &smat_args, &r8));
     smat_args[6].value.int = 16;
     smat_args[9].value.int = 256;
-    try testing.expect(resolve("sushi_exl3_rows_smat_spec1_w15_t37f72431", &rows_ins, &.{.float32}, &smat_args, &r16));
+    try testing.expect(resolve("sushi_trellis_rows_smat_spec1_w15_t37f72431", &rows_ins, &.{.float32}, &smat_args, &r16));
     try testing.expect(!std.mem.eql(u8, r8.fnName(), r16.fnName()));
     smat_args[0].value.int = 2;
-    try testing.expect(!resolve("sushi_exl3_rows_smat_spec1_w15_t37f72431", &rows_ins, &.{.float32}, &smat_args, &r16));
+    try testing.expect(!resolve("sushi_trellis_rows_smat_spec1_w15_t37f72431", &rows_ins, &.{.float32}, &smat_args, &r16));
 
     // 1b. NAX KPH=2 selects 4KB ROW_CAP=8 iff rows <= 8 and rows * chunk <= 2048; wider chunks stay on ROW_CAP=16.
     var k2_args = [_]RuntimeTarg{
@@ -1387,19 +1387,19 @@ test "exl3 PR 3A resolvers: rows_smat, BF16 counted (SB1..SB3), and pure-SIMD sh
     var k2_fit8: Resolved = .{};
     var k2_over384: Resolved = .{};
     var k2_over512: Resolved = .{};
-    try testing.expect(resolve("sushi_exl3_rows_nax_spec1_w15_t37f72431", &rows_ins, &.{.bfloat16}, &k2_args, &k2_cap16));
+    try testing.expect(resolve("sushi_trellis_rows_nax_spec1_w15_t37f72431", &rows_ins, &.{.bfloat16}, &k2_args, &k2_cap16));
     k2_args[9].value.int = 8; // rows=8, chunk=256 -> 2048 <= 2048 -> ROW_CAP=8
-    try testing.expect(resolve("sushi_exl3_rows_nax_spec1_w15_t37f72431", &rows_ins, &.{.bfloat16}, &k2_args, &k2_fit8));
+    try testing.expect(resolve("sushi_trellis_rows_nax_spec1_w15_t37f72431", &rows_ins, &.{.bfloat16}, &k2_args, &k2_fit8));
     try testing.expect(!std.mem.eql(u8, k2_fit8.fnName(), k2_cap16.fnName()));
     k2_args[12].value.int = 384; // rows=8, chunk=384 -> 3072 > 2048 -> ROW_CAP=16
-    try testing.expect(resolve("sushi_exl3_rows_nax_spec1_w15_t37f72431", &rows_ins, &.{.bfloat16}, &k2_args, &k2_over384));
+    try testing.expect(resolve("sushi_trellis_rows_nax_spec1_w15_t37f72431", &rows_ins, &.{.bfloat16}, &k2_args, &k2_over384));
     try testing.expectEqualStrings(k2_cap16.fnName(), k2_over384.fnName());
     k2_args[8].value.int = 248320; // 2560->248320, rows=8, chunk=512 -> 4096 > 2048 -> ROW_CAP=16
     k2_args[12].value.int = 512;
     k2_args[14].value.int = 248320;
     k2_args[15].value.int = 248320;
     k2_args[16].value.int = 248320;
-    try testing.expect(resolve("sushi_exl3_rows_nax_spec1_w15_t37f72431", &rows_ins, &.{.bfloat16}, &k2_args, &k2_over512));
+    try testing.expect(resolve("sushi_trellis_rows_nax_spec1_w15_t37f72431", &rows_ins, &.{.bfloat16}, &k2_args, &k2_over512));
     try testing.expectEqualStrings(k2_cap16.fnName(), k2_over512.fnName());
 
     // 2. BF16 counted (stored) resolves across all 3 arms (scalar SIMD, smat, NAX), rejects BF16 x -> F32 fin.
@@ -1409,8 +1409,8 @@ test "exl3 PR 3A resolvers: rows_smat, BF16 counted (SB1..SB3), and pure-SIMD sh
     smat_args[6].value.int = 3;
     smat_args[9].value.int = 512;
     var r_cnt: Resolved = .{};
-    try testing.expect(resolve("sushi_exl3_rows_smat_thru_counted_spec1_w15_t37f72431", &rows_ins, &cnt_outs_bf, &smat_args, &r_cnt));
-    try testing.expect(!resolve("sushi_exl3_rows_smat_thru_counted_spec1_w15_t37f72431", &rows_ins, &cnt_outs_f32, &smat_args, &r_cnt));
+    try testing.expect(resolve("sushi_trellis_rows_smat_thru_counted_spec1_w15_t37f72431", &rows_ins, &cnt_outs_bf, &smat_args, &r_cnt));
+    try testing.expect(!resolve("sushi_trellis_rows_smat_thru_counted_spec1_w15_t37f72431", &rows_ins, &cnt_outs_f32, &smat_args, &r_cnt));
 
     var nax_cnt_args = [_]RuntimeTarg{
         .{ .name = "TGRP", .value = .{ .int = 4 } },
@@ -1431,8 +1431,8 @@ test "exl3 PR 3A resolvers: rows_smat, BF16 counted (SB1..SB3), and pure-SIMD sh
         .{ .name = "SB2", .value = .{ .int = 16384 } },
         .{ .name = "SB3", .value = .{ .int = 16384 } },
     };
-    try testing.expect(resolve("sushi_exl3_rows_nax_thru_counted_spec1_w15_t37f72431", &rows_ins, &cnt_outs_bf, &nax_cnt_args, &r_cnt));
-    try testing.expect(!resolve("sushi_exl3_rows_nax_thru_counted_spec1_w15_t37f72431", &rows_ins, &cnt_outs_f32, &nax_cnt_args, &r_cnt));
+    try testing.expect(resolve("sushi_trellis_rows_nax_thru_counted_spec1_w15_t37f72431", &rows_ins, &cnt_outs_bf, &nax_cnt_args, &r_cnt));
+    try testing.expect(!resolve("sushi_trellis_rows_nax_thru_counted_spec1_w15_t37f72431", &rows_ins, &cnt_outs_f32, &nax_cnt_args, &r_cnt));
 
     var simd_cnt_args = [_]RuntimeTarg{
         .{ .name = "TGRP", .value = .{ .int = 1 } },
@@ -1450,8 +1450,8 @@ test "exl3 PR 3A resolvers: rows_smat, BF16 counted (SB1..SB3), and pure-SIMD sh
         .{ .name = "SB2", .value = .{ .int = 16384 } },
         .{ .name = "SB3", .value = .{ .int = 16384 } },
     };
-    try testing.expect(resolve("sushi_exl3_rows_thru_counted_spec1_w15_t37f72431", &rows_ins, &cnt_outs_bf, &simd_cnt_args, &r_cnt));
-    try testing.expect(!resolve("sushi_exl3_rows_thru_counted_spec1_w15_t37f72431", &rows_ins, &cnt_outs_f32, &simd_cnt_args, &r_cnt));
+    try testing.expect(resolve("sushi_trellis_rows_thru_counted_spec1_w15_t37f72431", &rows_ins, &cnt_outs_bf, &simd_cnt_args, &r_cnt));
+    try testing.expect(!resolve("sushi_trellis_rows_thru_counted_spec1_w15_t37f72431", &rows_ins, &cnt_outs_f32, &simd_cnt_args, &r_cnt));
 
     // 2b. Direct BF16-in -> unrounded F32-out counted (`OutT = .float32, X = .bfloat16, FIN = .float32, ROWS <= 4`)
     //     resolves across all 3 arms (SMAT, NAX, SIMD) and rejects F32 X, BF16 FIN, or ROWS > 4.
@@ -1462,19 +1462,19 @@ test "exl3 PR 3A resolvers: rows_smat, BF16 counted (SB1..SB3), and pure-SIMD sh
         .{ .name = "svh", .dtype = .float16 },
     };
     smat_args[1].value.dtype = .float32;
-    try testing.expect(resolve("sushi_exl3_rows_smat_thru_counted_spec1_w15_t37f72431", &rows_ins, &cnt_outs_f32, &smat_args, &r_cnt));
-    try testing.expect(!resolve("sushi_exl3_rows_smat_thru_counted_spec1_w15_t37f72431", &rows_ins, &cnt_outs_bf, &smat_args, &r_cnt));
-    try testing.expect(!resolve("sushi_exl3_rows_smat_thru_counted_spec1_w15_t37f72431", &rows_ins_f32, &cnt_outs_f32, &smat_args, &r_cnt));
+    try testing.expect(resolve("sushi_trellis_rows_smat_thru_counted_spec1_w15_t37f72431", &rows_ins, &cnt_outs_f32, &smat_args, &r_cnt));
+    try testing.expect(!resolve("sushi_trellis_rows_smat_thru_counted_spec1_w15_t37f72431", &rows_ins, &cnt_outs_bf, &smat_args, &r_cnt));
+    try testing.expect(!resolve("sushi_trellis_rows_smat_thru_counted_spec1_w15_t37f72431", &rows_ins_f32, &cnt_outs_f32, &smat_args, &r_cnt));
     nax_cnt_args[1].value.dtype = .float32;
-    try testing.expect(resolve("sushi_exl3_rows_nax_thru_counted_spec1_w15_t37f72431", &rows_ins, &cnt_outs_f32, &nax_cnt_args, &r_cnt));
-    try testing.expect(!resolve("sushi_exl3_rows_nax_thru_counted_spec1_w15_t37f72431", &rows_ins, &cnt_outs_bf, &nax_cnt_args, &r_cnt));
-    try testing.expect(!resolve("sushi_exl3_rows_nax_thru_counted_spec1_w15_t37f72431", &rows_ins_f32, &cnt_outs_f32, &nax_cnt_args, &r_cnt));
+    try testing.expect(resolve("sushi_trellis_rows_nax_thru_counted_spec1_w15_t37f72431", &rows_ins, &cnt_outs_f32, &nax_cnt_args, &r_cnt));
+    try testing.expect(!resolve("sushi_trellis_rows_nax_thru_counted_spec1_w15_t37f72431", &rows_ins, &cnt_outs_bf, &nax_cnt_args, &r_cnt));
+    try testing.expect(!resolve("sushi_trellis_rows_nax_thru_counted_spec1_w15_t37f72431", &rows_ins_f32, &cnt_outs_f32, &nax_cnt_args, &r_cnt));
     nax_cnt_args[7].value.int = 5;
-    try testing.expect(!resolve("sushi_exl3_rows_nax_thru_counted_spec1_w15_t37f72431", &rows_ins, &cnt_outs_f32, &nax_cnt_args, &r_cnt));
+    try testing.expect(!resolve("sushi_trellis_rows_nax_thru_counted_spec1_w15_t37f72431", &rows_ins, &cnt_outs_f32, &nax_cnt_args, &r_cnt));
     simd_cnt_args[1].value.dtype = .float32;
-    try testing.expect(resolve("sushi_exl3_rows_thru_counted_spec1_w15_t37f72431", &rows_ins, &cnt_outs_f32, &simd_cnt_args, &r_cnt));
-    try testing.expect(!resolve("sushi_exl3_rows_thru_counted_spec1_w15_t37f72431", &rows_ins, &cnt_outs_bf, &simd_cnt_args, &r_cnt));
-    try testing.expect(!resolve("sushi_exl3_rows_thru_counted_spec1_w15_t37f72431", &rows_ins_f32, &cnt_outs_f32, &simd_cnt_args, &r_cnt));
+    try testing.expect(resolve("sushi_trellis_rows_thru_counted_spec1_w15_t37f72431", &rows_ins, &cnt_outs_f32, &simd_cnt_args, &r_cnt));
+    try testing.expect(!resolve("sushi_trellis_rows_thru_counted_spec1_w15_t37f72431", &rows_ins, &cnt_outs_bf, &simd_cnt_args, &r_cnt));
+    try testing.expect(!resolve("sushi_trellis_rows_thru_counted_spec1_w15_t37f72431", &rows_ins_f32, &cnt_outs_f32, &simd_cnt_args, &r_cnt));
 
     // 3. Pure-SIMD shared_trellis Part-B (`_tr_simd_`) resolves distinct non-NAX specs from NAX `_tr_`.
     const tr_ins = [_]RuntimeInput{
@@ -1525,7 +1525,7 @@ test "exl3 PR 3A resolvers: rows_smat, BF16 counted (SB1..SB3), and pure-SIMD sh
     var r_tr_simd: Resolved = .{};
     var r_tr_nax: Resolved = .{};
     try testing.expect(resolve("sushi_gated_fold_pair_mcg_w15_tr_simd_spec1_w15_n80_80_t37f72431", &tr_ins, &tr_outs, &tr_args, &r_tr_simd));
-    tr_args[27].value.int = 2; // NAX `_tr_` requires S_UNR=2 (metallib_exl3.zig:638).
+    tr_args[27].value.int = 2; // NAX `_tr_` requires S_UNR=2 (metallib_trellis.zig:638).
     try testing.expect(resolve("sushi_gated_fold_pair_mcg_w15_tr_spec1_w15_n80_80_t37f72431", &tr_ins, &tr_outs, &tr_args, &r_tr_nax));
     try testing.expect(!std.mem.eql(u8, r_tr_simd.fnName(), r_tr_nax.fnName()));
     try testing.expect(std.mem.indexOf(u8, r_tr_simd.fnName(), "_tr_simd") != null);
@@ -1533,9 +1533,9 @@ test "exl3 PR 3A resolvers: rows_smat, BF16 counted (SB1..SB3), and pure-SIMD sh
 
 test "exl3 metallib contract: rowsGeometry, countedKernelFits, dynRowsFits, and ropeFits resolve across profiles and codebooks" {
     const testing = std.testing;
-    const pol = exl3_mod.policy;
-    const dev = exl3_mod.device;
-    const pr = exl3_mod.project_rows;
+    const pol = trellis_mod.policy;
+    const dev = trellis_mod.device;
+    const pr = trellis_mod.project_rows;
     const MlxDt = @TypeOf(@as(pr.RowsLaunch, undefined).out_dt);
 
     const toMlxDt = struct {
@@ -1675,7 +1675,7 @@ test "exl3 metallib contract: rowsGeometry, countedKernelFits, dynRowsFits, and 
                     const g = pol.rowsGeometry(sh.in_dim, sh.out_dim, rows, sh.groups, sh.n, mode, prof, null, null, .{ .smat_force = smat_force });
                     if (rows > pol.geomRowsMax(g)) continue;
                     const fold = pol.rowsFolds(g);
-                    const arm_prefix: []const u8 = if (g.nax) "sushi_exl3_rows_nax" else if (g.smat) "sushi_exl3_rows_smat" else "sushi_exl3_rows";
+                    const arm_prefix: []const u8 = if (g.nax) "sushi_trellis_rows_nax" else if (g.smat) "sushi_trellis_rows_smat" else "sushi_trellis_rows";
 
                     // 1. Plain dense rows (scalar + pair1) across all (in_dt, out_dt) pairs, including folded out_f32 cast.
                     //    PAIR1 rates span 24..64 (`format.pair1Pair`), so resolve PAIR1 at `n = 64` using its own geometry.
@@ -1684,7 +1684,7 @@ test "exl3 metallib contract: rowsGeometry, countedKernelFits, dynRowsFits, and 
                         const g_cd = if (n_cd == sh.n) g else pol.rowsGeometry(sh.in_dim, sh.out_dim, rows, sh.groups, n_cd, mode, prof, null, null, .{ .smat_force = smat_force });
                         if (rows > pol.geomRowsMax(g_cd)) continue;
                         const fold_cd = pol.rowsFolds(g_cd);
-                        const pfx_cd: []const u8 = if (g_cd.nax) "sushi_exl3_rows_nax" else if (g_cd.smat) "sushi_exl3_rows_smat" else "sushi_exl3_rows";
+                        const pfx_cd: []const u8 = if (g_cd.nax) "sushi_trellis_rows_nax" else if (g_cd.smat) "sushi_trellis_rows_smat" else "sushi_trellis_rows";
                         const kname = try std.fmt.bufPrint(&name_buf, "{s}_{s}", .{ pfx_cd, cd.suffix });
                         for (dt_pairs) |dp| {
                             const x_dt = if (fold_cd and dp.in_dt != dp.out_dt) dp.out_dt else dp.in_dt;
@@ -1866,7 +1866,7 @@ test "exl3 metallib contract: rowsGeometry, countedKernelFits, dynRowsFits, and 
                             const n_cd: c_int = if (cd.cb == .pair1 and format.pair1Pair(.{ .n = @intCast(sh.n) }) == null) 64 else sh.n;
                             const g_cd = if (n_cd == sh.n) g else pol.rowsGeometry(sh.in_dim, sh.out_dim, rows, 1, n_cd, mode, prof, null, null, .{ .smat_force = smat_force });
                             if (!pol.rowsFolds(g_cd) or !g_cd.nax) continue;
-                            const kname = try std.fmt.bufPrint(&name_buf, "sushi_exl3_rows_nax_rope_{s}", .{cd.suffix});
+                            const kname = try std.fmt.bufPrint(&name_buf, "sushi_trellis_rows_nax_rope_{s}", .{cd.suffix});
                             for ([_]Dtype{ .bfloat16, .float16, .float32 }) |dt| {
                                 const l_rp: pr.RowsLaunch = .{
                                     .in_dim = sh.in_dim,
@@ -1903,7 +1903,7 @@ test "exl3 metallib contract: rowsGeometry, countedKernelFits, dynRowsFits, and 
                                 var base_res: Resolved = .{};
                                 try testing.expect(resolve(kname, &ins, &.{dt}, args_buf[0..k], &base_res));
                                 var col_name_buf: [96]u8 = undefined;
-                                const col_kname = try std.fmt.bufPrint(&col_name_buf, "sushi_exl3_rows_nax_rope_columns_{s}", .{cd.suffix});
+                                const col_kname = try std.fmt.bufPrint(&col_name_buf, "sushi_trellis_rows_nax_rope_columns_{s}", .{cd.suffix});
                                 // Column variant requires both OT_STRIDE and OT_LO.
                                 try testing.expect(!resolve(col_kname, &ins, &.{dt}, args_buf[0..k], &res));
                                 const ot = @divExact(sh.out_dim, 16);
@@ -1983,10 +1983,10 @@ test "exl3 metallib contract: rowsGeometry, countedKernelFits, dynRowsFits, and 
 }
 
 test "adaptive dispatch keeps kernel handles distinct for every resident program" {
-    try std.testing.expect(@intFromPtr(exl3_mod.project_rows.columnVariant(false).slots) != @intFromPtr(exl3_mod.project_rows.columnVariant(true).slots));
+    try std.testing.expect(@intFromPtr(trellis_mod.project_rows.columnVariant(false).slots) != @intFromPtr(trellis_mod.project_rows.columnVariant(true).slots));
     var slots: [4]usize = undefined;
     inline for (.{ false, true }, 0..) |a, i| inline for (.{ false, true }, 0..) |b, j| {
-        const v = exl3_mod.kernels.residentGemmVariant(a, b);
+        const v = trellis_mod.kernels.residentGemmVariant(a, b);
         const pos = i * 2 + j;
         slots[pos] = @intFromPtr(v.slots);
         try std.testing.expect(std.mem.indexOfScalar(usize, slots[0..pos], slots[pos]) == null);
@@ -2055,7 +2055,7 @@ const AdaptiveDispatchCheck = struct {
                 const int: i32 = if (std.mem.eql(u8, key, "ROWS"))
                     rows
                 else if (std.mem.eql(u8, key, "TGRP")) blk: {
-                    const wide = rows == 1 and spec.nax and std.mem.startsWith(u8, spec.name, "sushi_exl3_rows");
+                    const wide = rows == 1 and spec.nax and std.mem.startsWith(u8, spec.name, "sushi_trellis_rows");
                     break :blk if (wide) 8 else 4;
                 } else fixture.get(key) orelse if (p.ints.len > 0) p.ints[0] else 1;
                 args[len] = .{ .name = p.name, .value = .{ .int = int } };
@@ -2085,29 +2085,29 @@ test "adaptive runtime names resolve to their emitted metallib signatures" {
     const check = AdaptiveDispatchCheck.check;
     inline for (.{ "", "_spec1_w15_t37f72431", "_pair1" }) |codec| {
         inline for (.{ false, true }) |nax| {
-            const spec_base = if (nax) "sushi_exl3_rows_nax" else "sushi_exl3_rows";
-            const rt_base = comptime exl3_mod.project_rows.columnVariant(nax).name;
+            const spec_base = if (nax) "sushi_trellis_rows_nax" else "sushi_trellis_rows";
+            const rt_base = comptime trellis_mod.project_rows.columnVariant(nax).name;
             try check(spec_base, rt_base ++ codec);
         }
         inline for (.{ false, true }) |i8_act| inline for (.{ false, true }) |pm| {
-            const spec_base = "sushi_exl3_k4_gemm_nax" ++ (if (i8_act) "_i8" else "") ++ (if (pm) "_tm" else "");
-            const rt_base = comptime exl3_mod.kernels.residentGemmVariant(i8_act, pm).name;
+            const spec_base = "sushi_trellis_k4_gemm_nax" ++ (if (i8_act) "_i8" else "") ++ (if (pm) "_tm" else "");
+            const rt_base = comptime trellis_mod.kernels.residentGemmVariant(i8_act, pm).name;
             try check(spec_base, rt_base ++ codec);
         };
         inline for (.{
-            .{ "sushi_exl3_rows_nax_rope", "sushi_exl3_rows_nax_rope_columns" },
-            .{ "sushi_exl3_dense_row32_i8", "sushi_exl3_dense_row32_i8_columns" },
-            .{ "sushi_exl3_dense_nax_i8", "sushi_exl3_dense_nax_i8_columns" },
-            .{ "sushi_exl3_trunk_dense_nax", "sushi_exl3_trunk_columns_nax" },
+            .{ "sushi_trellis_rows_nax_rope", "sushi_trellis_rows_nax_rope_columns" },
+            .{ "sushi_trellis_dense_row32_i8", "sushi_trellis_dense_row32_i8_columns" },
+            .{ "sushi_trellis_dense_nax_i8", "sushi_trellis_dense_nax_i8_columns" },
+            .{ "sushi_trellis_trunk_dense_nax", "sushi_trellis_trunk_columns_nax" },
         }) |pair|
             try check(pair[0], pair[1] ++ codec);
     }
     inline for (.{ "mid_swiglu", "mid_swiglu_i8", "fz_prefill_mid", "fz_prefill_mid_i8", "fz_prefill_mid_shared_i8" }) |arm| {
-        try check("sushi_exl3_" ++ arm, "sushi_exl3_" ++ arm ++ "_resident");
+        try check("sushi_trellis_" ++ arm, "sushi_trellis_" ++ arm ++ "_resident");
     }
-    try check("sushi_exl3_rg_mid", "sushi_exl3_rg_mid_clamp6_resident");
+    try check("sushi_trellis_rg_mid", "sushi_trellis_rg_mid_clamp6_resident");
     inline for (.{ "", "_snax" }) |snax| {
-        try check("sushi_exl3_fz_mid" ++ snax, "sushi_exl3_fz_mid_spec1_w15_t37f72431_sspec1_w15_n64_t37f72431_clamp6" ++ snax ++ "_resident");
+        try check("sushi_trellis_fz_mid" ++ snax, "sushi_trellis_fz_mid_spec1_w15_t37f72431_sspec1_w15_n64_t37f72431_clamp6" ++ snax ++ "_resident");
     }
     inline for (.{ false, true }) |pair1| {
         const cb = if (pair1) "pair1_w16" else "spec1_w15";
@@ -2117,7 +2117,7 @@ test "adaptive runtime names resolve to their emitted metallib signatures" {
             inline for (.{ "", "_tm" }) |order| {
                 inline for (.{ "", "_prepared" }) |prepared| inline for (.{ "", "_g2", "_g4" }) |group| {
                     if (prepared.len > 0 or group.len == 0) {
-                        const base = "sushi_exl3_rg_" ++ stage ++ prepared;
+                        const base = "sushi_trellis_rg_" ++ stage ++ prepared;
                         const lr = comptime std.mem.eql(u8, stage, "pair") and std.mem.eql(u8, prepared, "_prepared") and std.mem.eql(u8, group, "_g2");
                         const lr_s: []const u8 = if (lr and lowRegPairG2()) "_lr" else "";
                         const spec = if (lr and lowRegPairG2()) base ++ group ++ "_lr" else base ++ group;
@@ -2127,7 +2127,7 @@ test "adaptive runtime names resolve to their emitted metallib signatures" {
                 };
                 inline for (.{ "", "_snax" }) |snax| inline for (.{ "", "_g2", "_g4" }) |group| {
                     if (comptime snax.len == 0 and std.mem.eql(u8, group, "_g4")) continue;
-                    const base = "sushi_exl3_fz_" ++ stage;
+                    const base = "sushi_trellis_fz_" ++ stage;
                     const lr = comptime std.mem.eql(u8, stage, "pair") and snax.len == 0 and std.mem.eql(u8, group, "_g2");
                     const spec = if (lr and lowRegPairG2()) base ++ group ++ "_lr" else base ++ group ++ snax;
                     const g_s = if (group.len == 0) "_g0" else group;
@@ -2144,10 +2144,10 @@ test "adaptive Studio half-input column launches resolve for partial and folded 
         .{ .name = "x", .dtype = .float16 },   .{ .name = "trellis", .dtype = .uint16 },
         .{ .name = "suh", .dtype = .float16 }, .{ .name = "svh", .dtype = .float16 },
     };
-    const gpu = exl3_mod.device.Profile.from("applegpu_g17d", .{ .major = 26, .minor = 4 }, false);
+    const gpu = trellis_mod.device.Profile.from("applegpu_g17d", .{ .major = 26, .minor = 4 }, false);
     inline for (.{ 128, 256 }) |in| inline for (.{ 1, 6 }) |rows| inline for (.{ false, true }) |exact| {
-        const g = exl3_mod.policy.rowsGeometry(in, 256, rows, 1, 64, .{ .exact = exact }, gpu, null, null, .{});
-        const fold = exl3_mod.policy.rowsFolds(g);
+        const g = trellis_mod.policy.rowsGeometry(in, 256, rows, 1, 64, .{ .exact = exact }, gpu, null, null, .{});
+        const fold = trellis_mod.policy.rowsFolds(g);
         const ints = .{ in, 256, rows, 1, g.tgrp, g.kph, g.nsplit, g.chunk, @intFromBool(fold), 64, 256, 256, 256, 32, 16, g.unr, @intFromBool(g.r32), @intFromBool(g.sw) };
         var args: [ints.len + 1]RuntimeTarg = undefined;
         args[0] = .{ .name = "OutT", .value = .{ .dtype = .float16 } };
@@ -2155,7 +2155,7 @@ test "adaptive Studio half-input column launches resolve for partial and folded 
             args[idx] = .{ .name = name, .value = .{ .int = value } };
         const live_args = args[0 .. args.len - @as(usize, if (g.nax) 0 else 3)];
         inline for (.{ "", "_spec1_w15_t37f72431" }) |codec| {
-            const name = if (g.nax) "sushi_exl3_rows_nax_columns" ++ codec else "sushi_exl3_rows_columns" ++ codec;
+            const name = if (g.nax) "sushi_trellis_rows_nax_columns" ++ codec else "sushi_trellis_rows_columns" ++ codec;
             var emitted: Resolved = .{};
             try std.testing.expect(resolve(name, &inputs, &.{if (fold) .float16 else .float32}, live_args, &emitted));
         }
@@ -2164,7 +2164,7 @@ test "adaptive Studio half-input column launches resolve for partial and folded 
 
 test "sorted inverse shared and shared-expand reduce kernels resolve cleanly in sushi.metallib" {
     const t = std.testing;
-    // 1. sushi_exl3_sorted_inverse_reduce_shared (f32 out + bf16/f32 shared, bf16 out + bf16 shared)
+    // 1. sushi_trellis_sorted_inverse_reduce_shared (f32 out + bf16/f32 shared, bf16 out + bf16 shared)
     for ([_]struct { out_dt: Dtype, sh_dt: Dtype }{
         .{ .out_dt = .float32, .sh_dt = .bfloat16 },
         .{ .out_dt = .float32, .sh_dt = .float32 },
@@ -2181,10 +2181,10 @@ test "sorted inverse shared and shared-expand reduce kernels resolve cleanly in 
             .{ .name = "TOPK", .value = .{ .int = 6 } },
         };
         var res: Resolved = .{};
-        try t.expect(resolve("sushi_exl3_sorted_inverse_reduce_shared", &ins, &.{cs.out_dt}, &targs, &res));
+        try t.expect(resolve("sushi_trellis_sorted_inverse_reduce_shared", &ins, &.{cs.out_dt}, &targs, &res));
     }
 
-    // 2. sushi_exl3_sorted_inverse_reduce_shared_expand (T=f32, XT=bf16/f32, SH=bf16/f32)
+    // 2. sushi_trellis_sorted_inverse_reduce_shared_expand (T=f32, XT=bf16/f32, SH=bf16/f32)
     for ([_]struct { t_dt: Dtype, x_dt: Dtype, sh_dt: Dtype }{
         .{ .t_dt = .float32, .x_dt = .bfloat16, .sh_dt = .bfloat16 },
         .{ .t_dt = .float32, .x_dt = .float32, .sh_dt = .float32 },
@@ -2204,14 +2204,14 @@ test "sorted inverse shared and shared-expand reduce kernels resolve cleanly in 
             .{ .name = "TOPK", .value = .{ .int = 6 } },
         };
         var res: Resolved = .{};
-        try t.expect(resolve("sushi_exl3_sorted_inverse_reduce_shared_expand", &ins, &.{cs.x_dt}, &targs, &res));
-        try t.expect(resolve("sushi_exl3_sorted_inverse_reduce_shared_expand_fp32", &ins, &.{cs.x_dt}, &targs, &res));
+        try t.expect(resolve("sushi_trellis_sorted_inverse_reduce_shared_expand", &ins, &.{cs.x_dt}, &targs, &res));
+        try t.expect(resolve("sushi_trellis_sorted_inverse_reduce_shared_expand_fp32", &ins, &.{cs.x_dt}, &targs, &res));
     }
 }
 
 test "exl3 metallib contract: shared STQ embed PSOs resolve uniquely with no arch duplicates" {
     const t = std.testing;
-    const stq_embed = exl3_mod.stq_embed;
+    const stq_embed = trellis_mod.stq_embed;
     const dim_args = [_]RuntimeTarg{.{ .name = "DIM", .value = .{ .int = 3072 } }};
     var res_cols: Resolved = .{};
     var res_rows: Resolved = .{};
@@ -2280,9 +2280,9 @@ test "exl3 typed resolvers match legacy string-name resolution byte-for-byte wit
     };
     var str_res: Resolved = .{};
     var typ_res: Resolved = .{};
-    try t.expect(resolve("sushi_exl3_trunk_dense_nax_spec1_w15_t37f72431", &trunk_in, &.{.float16}, &trunk_args, &str_res));
+    try t.expect(resolve("sushi_trellis_trunk_dense_nax_spec1_w15_t37f72431", &trunk_in, &.{.float16}, &trunk_args, &str_res));
     try t.expect(resolveSingleRateTyped(.{
-        .base = "sushi_exl3_trunk_dense_nax",
+        .base = "sushi_trellis_trunk_dense_nax",
         .codec = CodecMeta.fromDecode(spec1_dec, true),
     }, &trunk_in, &.{.float16}, &trunk_args, &typ_res));
     try t.expectEqualStrings(str_res.fnName(), typ_res.fnName());
@@ -2310,7 +2310,7 @@ test "exl3 typed resolvers match legacy string-name resolution byte-for-byte wit
     var rg_typ: Resolved = .{};
     const pair1_dec: format.Decode = .{ .codebook = .pair1, .window = .w16 };
     const masks = parseClassRateMasks("40x56", CodecMeta.fromDecode(pair1_dec, true)).?;
-    try t.expect(resolve("sushi_exl3_rg_pair_prepared_pair1_w16_g2_40x56_tm", &rg_in, &.{ .float32, .float32 }, &rg_args, &rg_str));
+    try t.expect(resolve("sushi_trellis_rg_pair_prepared_pair1_w16_g2_40x56_tm", &rg_in, &.{ .float32, .float32 }, &rg_args, &rg_str));
     try t.expect(resolveMixedRgTyped(.{
         .kind = "pair_prepared",
         .codec = CodecMeta.fromDecode(pair1_dec, true),
@@ -2360,7 +2360,7 @@ test "exl3 typed resolvers match legacy string-name resolution byte-for-byte wit
     const fz_masks = parseClassRateMasks("64x64", CodecMeta.fromDecode(spec1_dec, true)).?;
     var fz_str: Resolved = .{};
     var fz_typ: Resolved = .{};
-    try t.expect(resolve("sushi_exl3_fz_pair_spec1_w15_t37f72431_sspec1_w15_n64_t37f72431_64x64_g2_shared_rows_tm", &fz_in, &fz_outs, &fz_args, &fz_str));
+    try t.expect(resolve("sushi_trellis_fz_pair_spec1_w15_t37f72431_sspec1_w15_n64_t37f72431_64x64_g2_shared_rows_tm", &fz_in, &fz_outs, &fz_args, &fz_str));
     try t.expect(resolveFusedFzTyped(.{
         .is_down = false,
         .a_codec = CodecMeta.fromDecode(spec1_dec, true),
@@ -2415,7 +2415,7 @@ test "exl3 typed resolvers match legacy string-name resolution byte-for-byte wit
     };
     var fz_smat_str: Resolved = .{};
     var fz_smat_typ: Resolved = .{};
-    try t.expect(resolve("sushi_exl3_fz_pair_spec1_w15_t37f72431_sspec1_w15_n80_t37f72431_64x64_g2_smat_tm", &fz_smat_in, &fz_smat_outs, &fz_smat_args, &fz_smat_str));
+    try t.expect(resolve("sushi_trellis_fz_pair_spec1_w15_t37f72431_sspec1_w15_n80_t37f72431_64x64_g2_smat_tm", &fz_smat_in, &fz_smat_outs, &fz_smat_args, &fz_smat_str));
     try t.expect(resolveFusedFzTyped(.{
         .is_down = false,
         .a_codec = CodecMeta.fromDecode(spec1_dec, true),
@@ -2494,7 +2494,7 @@ test "exl3 typed resolvers match legacy string-name resolution byte-for-byte wit
     // 5. Typed query edge guards: OOB decode table index, zero rate_masks.g, invalid clamp_limit/tile_major.
     const oob_meta = CodecMeta.fromDecode(.{ .codebook = .spec1, .window = .w15, .table = 255 }, true);
     try t.expect(oob_meta.digest == null);
-    try t.expect(!resolveSingleRateTyped(.{ .base = "sushi_exl3_trunk_dense_nax", .codec = oob_meta }, &trunk_in, &.{.float16}, &trunk_args, &typ_res));
+    try t.expect(!resolveSingleRateTyped(.{ .base = "sushi_trellis_trunk_dense_nax", .codec = oob_meta }, &trunk_in, &.{.float16}, &trunk_args, &typ_res));
     try t.expect(!resolveMixedRgTyped(.{ .kind = "pair_prepared", .codec = CodecMeta.fromDecode(pair1_dec, true), .group = 2, .clamp_limit = 6, .rate_masks = masks }, &rg_in, &.{ .float32, .float32 }, &rg_args, &rg_typ));
     try t.expect(!resolveMixedRgTyped(.{ .kind = "pair_prepared", .codec = CodecMeta.fromDecode(pair1_dec, true), .group = 2, .rate_masks = .{ .g = 0, .u = 0 } }, &rg_in, &.{ .float32, .float32 }, &rg_args, &rg_typ));
     try t.expect(!resolveFusedFzTyped(.{ .is_down = false, .a_codec = CodecMeta.fromDecode(spec1_dec, true), .b_codec = CodecMeta.fromDecode(spec1_dec, true), .b_rate_n = 64, .group = 2, .rate_masks = .{ .g = 0, .u = 0 } }, &fz_in, &fz_outs, &fz_args, &fz_typ));
@@ -2550,8 +2550,8 @@ test "pair1 window 16+18 specializes single codecs and keeps mixed selection in 
     } else return error.MissingWindowMask;
     const header = try common.buildCodecHeader(t.allocator, .{ .mixed_rate = true });
     defer t.allocator.free(header);
-    try t.expect(std.mem.indexOf(u8, header, "cw.y & EXL3_WIN_MASK_N(N)") != null);
-    try t.expect(std.mem.indexOf(u8, header, "shf + EXL3_WIDTH_N(N)") != null);
+    try t.expect(std.mem.indexOf(u8, header, "cw.y & TRELLIS_WIN_MASK_N(N)") != null);
+    try t.expect(std.mem.indexOf(u8, header, "shf + TRELLIS_WIDTH_N(N)") != null);
 
     // Reject W18 below K2.75 (n < 44) and reject W18/W16_18 on non-PAIR1 codebooks.
     const w18_meta = CodecMeta.fromDecode(.{ .codebook = .pair1, .window = .w18 }, true);
@@ -2578,11 +2578,11 @@ test "group-2 SIMD pair GEMV switches between unrolled and _lr specs by GPU gene
     const g16 = device.Profile.from("applegpu_g16s", os, false);
     const g17 = device.Profile.from("applegpu_g17s", os, false);
     const g18 = device.Profile.from("applegpu_g18s", os, false);
-    try t.expect(!exl3_mod.policy.lowRegPairG2(device.Profile.from("", os, false)));
-    try t.expect(!exl3_mod.policy.lowRegPairG2(g13));
-    try t.expect(!exl3_mod.policy.lowRegPairG2(g16));
-    try t.expect(exl3_mod.policy.lowRegPairG2(g17));
-    try t.expect(exl3_mod.policy.lowRegPairG2(g18));
+    try t.expect(!trellis_mod.policy.lowRegPairG2(device.Profile.from("", os, false)));
+    try t.expect(!trellis_mod.policy.lowRegPairG2(g13));
+    try t.expect(!trellis_mod.policy.lowRegPairG2(g16));
+    try t.expect(trellis_mod.policy.lowRegPairG2(g17));
+    try t.expect(trellis_mod.policy.lowRegPairG2(g18));
 
     const pair1_dec: format.Decode = .{ .codebook = .pair1, .window = .w16 };
     const pair1_meta = CodecMeta.fromDecode(pair1_dec, true);
@@ -2678,8 +2678,8 @@ test "group-2 SIMD pair GEMV switches between unrolled and _lr specs by GPU gene
 
         var sr_s: Resolved = .{};
         var sr_t: Resolved = .{};
-        try t.expect(resolve("sushi_exl3_pair_gemv_prepared_grouped_g2_pair1", &sr_in, &.{ .float32, .float32 }, &sr_args, &sr_s));
-        try t.expect(resolveSingleRateTyped(.{ .base = "sushi_exl3_pair_gemv_prepared_grouped_g2", .codec = pair1_meta }, &sr_in, &.{ .float32, .float32 }, &sr_args, &sr_t));
+        try t.expect(resolve("sushi_trellis_pair_gemv_prepared_grouped_g2_pair1", &sr_in, &.{ .float32, .float32 }, &sr_args, &sr_s));
+        try t.expect(resolveSingleRateTyped(.{ .base = "sushi_trellis_pair_gemv_prepared_grouped_g2", .codec = pair1_meta }, &sr_in, &.{ .float32, .float32 }, &sr_args, &sr_t));
         try t.expectEqualStrings(sr_s.fnName(), sr_t.fnName());
         try t.expectEqualStrings(sr_s.hashKey(), sr_t.hashKey());
         try t.expect(std.mem.indexOf(u8, sr_s.fnName(), "_g2_lr") == null);
@@ -2687,21 +2687,21 @@ test "group-2 SIMD pair GEMV switches between unrolled and _lr specs by GPU gene
 
         var rg_s: Resolved = .{};
         var rg_t: Resolved = .{};
-        try t.expect(resolve("sushi_exl3_rg_pair_prepared_pair1_w16_g2_40x56_tm", &rg_in, &.{ .float32, .float32 }, &rg_args, &rg_s));
+        try t.expect(resolve("sushi_trellis_rg_pair_prepared_pair1_w16_g2_40x56_tm", &rg_in, &.{ .float32, .float32 }, &rg_args, &rg_s));
         try t.expect(resolveMixedRgTyped(.{ .kind = "pair_prepared", .codec = pair1_meta, .group = 2, .tile_major = true, .rate_masks = rg_masks }, &rg_in, &.{ .float32, .float32 }, &rg_args, &rg_t));
         try t.expectEqualStrings(rg_s.fnName(), rg_t.fnName());
         try t.expectEqualStrings(rg_s.hashKey(), rg_t.hashKey());
         try t.expect(std.mem.indexOf(u8, rg_s.fnName(), "_g2_lr") == null);
-        try t.expect(!resolve("sushi_exl3_rg_pair_prepared_pair1_w16_g2_40x56_lr_tm", &rg_in, &.{ .float32, .float32 }, &rg_args, &rg_t));
+        try t.expect(!resolve("sushi_trellis_rg_pair_prepared_pair1_w16_g2_40x56_lr_tm", &rg_in, &.{ .float32, .float32 }, &rg_args, &rg_t));
 
         var fz_s: Resolved = .{};
         var fz_t: Resolved = .{};
-        try t.expect(resolve("sushi_exl3_fz_pair_spec1_w15_t37f72431_sspec1_w15_n64_t37f72431_64x64_g2_shared_rows_tm", &fz_in, &fz_outs, &fz_args, &fz_s));
+        try t.expect(resolve("sushi_trellis_fz_pair_spec1_w15_t37f72431_sspec1_w15_n64_t37f72431_64x64_g2_shared_rows_tm", &fz_in, &fz_outs, &fz_args, &fz_s));
         try t.expect(resolveFusedFzTyped(.{ .is_down = false, .a_codec = spec1_meta, .b_codec = spec1_meta, .b_rate_n = 64, .group = 2, .tile_major = true, .b_mode = .shared_rows, .rate_masks = fz_masks }, &fz_in, &fz_outs, &fz_args, &fz_t));
         try t.expectEqualStrings(fz_s.fnName(), fz_t.fnName());
         try t.expectEqualStrings(fz_s.hashKey(), fz_t.hashKey());
         try t.expect(std.mem.indexOf(u8, fz_s.fnName(), "_g2_lr") == null);
-        try t.expect(!resolve("sushi_exl3_fz_pair_spec1_w15_t37f72431_sspec1_w15_n64_t37f72431_64x64_g2_shared_rows_lr_tm", &fz_in, &fz_outs, &fz_args, &fz_t));
+        try t.expect(!resolve("sushi_trellis_fz_pair_spec1_w15_t37f72431_sspec1_w15_n64_t37f72431_64x64_g2_shared_rows_lr_tm", &fz_in, &fz_outs, &fz_args, &fz_t));
 
         if (prof.generation == 13) {
             sr_g13 = sr_s;
@@ -2718,9 +2718,9 @@ test "group-2 SIMD pair GEMV switches between unrolled and _lr specs by GPU gene
         var sr_s: Resolved = .{};
         var sr_lr: Resolved = .{};
         var sr_t: Resolved = .{};
-        try t.expect(resolve("sushi_exl3_pair_gemv_prepared_grouped_g2_pair1", &sr_in, &.{ .float32, .float32 }, &sr_args, &sr_s));
-        try t.expect(resolve("sushi_exl3_pair_gemv_prepared_grouped_g2_lr_pair1", &sr_in, &.{ .float32, .float32 }, &sr_args, &sr_lr));
-        try t.expect(resolveSingleRateTyped(.{ .base = "sushi_exl3_pair_gemv_prepared_grouped_g2", .codec = pair1_meta }, &sr_in, &.{ .float32, .float32 }, &sr_args, &sr_t));
+        try t.expect(resolve("sushi_trellis_pair_gemv_prepared_grouped_g2_pair1", &sr_in, &.{ .float32, .float32 }, &sr_args, &sr_s));
+        try t.expect(resolve("sushi_trellis_pair_gemv_prepared_grouped_g2_lr_pair1", &sr_in, &.{ .float32, .float32 }, &sr_args, &sr_lr));
+        try t.expect(resolveSingleRateTyped(.{ .base = "sushi_trellis_pair_gemv_prepared_grouped_g2", .codec = pair1_meta }, &sr_in, &.{ .float32, .float32 }, &sr_args, &sr_t));
         try t.expectEqualStrings(sr_s.fnName(), sr_lr.fnName());
         try t.expectEqualStrings(sr_s.fnName(), sr_t.fnName());
         try t.expectEqualStrings(sr_s.hashKey(), sr_t.hashKey());
@@ -2732,8 +2732,8 @@ test "group-2 SIMD pair GEMV switches between unrolled and _lr specs by GPU gene
         var rg_s: Resolved = .{};
         var rg_lr: Resolved = .{};
         var rg_t: Resolved = .{};
-        try t.expect(resolve("sushi_exl3_rg_pair_prepared_pair1_w16_g2_40x56_tm", &rg_in, &.{ .float32, .float32 }, &rg_args, &rg_s));
-        try t.expect(resolve("sushi_exl3_rg_pair_prepared_pair1_w16_g2_40x56_lr_tm", &rg_in, &.{ .float32, .float32 }, &rg_args, &rg_lr));
+        try t.expect(resolve("sushi_trellis_rg_pair_prepared_pair1_w16_g2_40x56_tm", &rg_in, &.{ .float32, .float32 }, &rg_args, &rg_s));
+        try t.expect(resolve("sushi_trellis_rg_pair_prepared_pair1_w16_g2_40x56_lr_tm", &rg_in, &.{ .float32, .float32 }, &rg_args, &rg_lr));
         try t.expect(resolveMixedRgTyped(.{ .kind = "pair_prepared", .codec = pair1_meta, .group = 2, .tile_major = true, .rate_masks = rg_masks }, &rg_in, &.{ .float32, .float32 }, &rg_args, &rg_t));
         try t.expectEqualStrings(rg_s.fnName(), rg_lr.fnName());
         try t.expectEqualStrings(rg_s.fnName(), rg_t.fnName());
@@ -2746,8 +2746,8 @@ test "group-2 SIMD pair GEMV switches between unrolled and _lr specs by GPU gene
         var fz_s: Resolved = .{};
         var fz_lr: Resolved = .{};
         var fz_t: Resolved = .{};
-        try t.expect(resolve("sushi_exl3_fz_pair_spec1_w15_t37f72431_sspec1_w15_n64_t37f72431_64x64_g2_shared_rows_tm", &fz_in, &fz_outs, &fz_args, &fz_s));
-        try t.expect(resolve("sushi_exl3_fz_pair_spec1_w15_t37f72431_sspec1_w15_n64_t37f72431_64x64_g2_shared_rows_lr_tm", &fz_in, &fz_outs, &fz_args, &fz_lr));
+        try t.expect(resolve("sushi_trellis_fz_pair_spec1_w15_t37f72431_sspec1_w15_n64_t37f72431_64x64_g2_shared_rows_tm", &fz_in, &fz_outs, &fz_args, &fz_s));
+        try t.expect(resolve("sushi_trellis_fz_pair_spec1_w15_t37f72431_sspec1_w15_n64_t37f72431_64x64_g2_shared_rows_lr_tm", &fz_in, &fz_outs, &fz_args, &fz_lr));
         try t.expect(resolveFusedFzTyped(.{ .is_down = false, .a_codec = spec1_meta, .b_codec = spec1_meta, .b_rate_n = 64, .group = 2, .tile_major = true, .b_mode = .shared_rows, .rate_masks = fz_masks }, &fz_in, &fz_outs, &fz_args, &fz_t));
         try t.expectEqualStrings(fz_s.fnName(), fz_lr.fnName());
         try t.expectEqualStrings(fz_s.fnName(), fz_t.fnName());
@@ -2767,7 +2767,7 @@ test "group-2 SIMD pair GEMV switches between unrolled and _lr specs by GPU gene
         rg_g4_args[6] = .{ .name = "GROUP", .value = .{ .int = 4 } };
         try t.expect(resolveMixedRgTyped(.{ .kind = "pair_prepared", .codec = pair1_meta, .group = 4, .tile_major = true, .rate_masks = rg_masks }, &rg_in, &.{ .float32, .float32 }, &rg_g4_args, &neg));
         try t.expect(std.mem.indexOf(u8, neg.fnName(), "_lr") == null);
-        try t.expect(!resolve("sushi_exl3_rg_pair_prepared_pair1_w16_g4_40x56_lr_tm", &rg_in, &.{ .float32, .float32 }, &rg_g4_args, &neg));
+        try t.expect(!resolve("sushi_trellis_rg_pair_prepared_pair1_w16_g4_40x56_lr_tm", &rg_in, &.{ .float32, .float32 }, &rg_g4_args, &neg));
 
         const rg_down_in = [_]RuntimeInput{
             .{ .name = "middle", .dtype = .float16 },
@@ -2786,7 +2786,7 @@ test "group-2 SIMD pair GEMV switches between unrolled and _lr specs by GPU gene
         const down_masks = ClassRateMasks{ .g = rateBit(&common.served_scalar_rates, 40).?, .u = 0 };
         try t.expect(resolveMixedRgTyped(.{ .kind = "down_prepared", .codec = pair1_meta, .group = 2, .tile_major = true, .rate_masks = down_masks }, &rg_down_in, &.{.float16}, &rg_down_args, &neg));
         try t.expect(std.mem.indexOf(u8, neg.fnName(), "_lr") == null);
-        try t.expect(!resolve("sushi_exl3_rg_down_prepared_pair1_w16_g2_40x0_lr_tm", &rg_down_in, &.{.float16}, &rg_down_args, &neg));
+        try t.expect(!resolve("sushi_trellis_rg_down_prepared_pair1_w16_g2_40x0_lr_tm", &rg_down_in, &.{.float16}, &rg_down_args, &neg));
 
         const fz_smat_in = [_]RuntimeInput{
             .{ .name = "prep", .dtype = .float16 },
@@ -2828,7 +2828,7 @@ test "group-2 SIMD pair GEMV switches between unrolled and _lr specs by GPU gene
         };
         try t.expect(resolveFusedFzTyped(.{ .is_down = false, .a_codec = spec1_meta, .b_codec = spec1_meta, .b_rate_n = 80, .group = 2, .tile_major = true, .b_mode = .smat, .rate_masks = fz_masks }, &fz_smat_in, &fz_smat_outs, &fz_smat_args, &neg));
         try t.expect(std.mem.indexOf(u8, neg.fnName(), "_lr") == null);
-        try t.expect(!resolve("sushi_exl3_fz_pair_spec1_w15_t37f72431_sspec1_w15_n80_t37f72431_64x64_g2_smat_lr_tm", &fz_smat_in, &fz_smat_outs, &fz_smat_args, &neg));
+        try t.expect(!resolve("sushi_trellis_fz_pair_spec1_w15_t37f72431_sspec1_w15_n80_t37f72431_64x64_g2_smat_lr_tm", &fz_smat_in, &fz_smat_outs, &fz_smat_args, &neg));
 
         const fz_snax_args = [_]RuntimeTarg{
             .{ .name = "OTPT", .value = .{ .int = 2 } },
@@ -2864,7 +2864,7 @@ test "group-2 SIMD pair GEMV switches between unrolled and _lr specs by GPU gene
         };
         try t.expect(resolveFusedFzTyped(.{ .is_down = false, .a_codec = spec1_meta, .b_codec = spec1_meta, .b_rate_n = 80, .group = 2, .tile_major = true, .b_mode = .snax, .rate_masks = fz_masks }, &fz_smat_in, &fz_smat_outs, &fz_snax_args, &neg));
         try t.expect(std.mem.indexOf(u8, neg.fnName(), "_lr") == null);
-        try t.expect(!resolve("sushi_exl3_fz_pair_spec1_w15_t37f72431_sspec1_w15_n80_t37f72431_64x64_g2_snax_lr_tm", &fz_smat_in, &fz_smat_outs, &fz_snax_args, &neg));
+        try t.expect(!resolve("sushi_trellis_fz_pair_spec1_w15_t37f72431_sspec1_w15_n80_t37f72431_64x64_g2_snax_lr_tm", &fz_smat_in, &fz_smat_outs, &fz_snax_args, &neg));
 
         const sr_down_in = [_]RuntimeInput{
             .{ .name = "middle", .dtype = .float16 },
@@ -2879,12 +2879,12 @@ test "group-2 SIMD pair GEMV switches between unrolled and _lr specs by GPU gene
             .{ .name = "OTPT", .value = .{ .int = 2 } },
             .{ .name = "GROUP", .value = .{ .int = 2 } },
         };
-        try t.expect(resolveSingleRateTyped(.{ .base = "sushi_exl3_down_prepared_grouped_g2", .codec = pair1_meta }, &sr_down_in, &.{.float16}, &sr_down_args, &neg));
+        try t.expect(resolveSingleRateTyped(.{ .base = "sushi_trellis_down_prepared_grouped_g2", .codec = pair1_meta }, &sr_down_in, &.{.float16}, &sr_down_args, &neg));
         try t.expect(std.mem.indexOf(u8, neg.fnName(), "_lr") == null);
     }
 }
 
-test "metallib_exl3: NSG and NSPLIT=1 resolution on DS4.1 fz_*_snax and rg_*_prepared (g0/g2)" {
+test "metallib_trellis: NSG and NSPLIT=1 resolution on DS4.1 fz_*_snax and rg_*_prepared (g0/g2)" {
     const t = std.testing;
     const pair_in = [_]RuntimeInput{
         .{ .name = "prep", .dtype = .float16 },
@@ -2943,18 +2943,18 @@ test "metallib_exl3: NSG and NSPLIT=1 resolution on DS4.1 fz_*_snax and rg_*_pre
         .{ .name = "FZ_B_FIRST", .value = .{ .int = 1 } },
     };
     var res: Resolved = .{};
-    try t.expect(resolve("sushi_exl3_fz_pair_pair1_w16_sspec1_w15_n96_t37f72431_40x40_g0_snax_tm", &pair_in, &pair_outs, &p_g0_args, &res));
+    try t.expect(resolve("sushi_trellis_fz_pair_pair1_w16_sspec1_w15_n96_t37f72431_40x40_g0_snax_tm", &pair_in, &pair_outs, &p_g0_args, &res));
 
     // Reject indivisible pair NSG=6 on 5120/1 (320 % 12 != 0)
     var p_g0_bad = p_g0_args;
     p_g0_bad[6] = .{ .name = "NSG", .value = .{ .int = 6 } };
-    try t.expect(!resolve("sushi_exl3_fz_pair_pair1_w16_sspec1_w15_n96_t37f72431_40x40_g0_snax_tm", &pair_in, &pair_outs, &p_g0_bad, &res));
+    try t.expect(!resolve("sushi_trellis_fz_pair_pair1_w16_sspec1_w15_n96_t37f72431_40x40_g0_snax_tm", &pair_in, &pair_outs, &p_g0_bad, &res));
 
     // g2 and g4 fz_pair_g*_snax with IDIM=5120, NSPLIT=1, NSG=16
     const p_g2_args = [_]RuntimeTarg{.{ .name = "GROUP", .value = .{ .int = 2 } }} ++ p_g0_args;
-    try t.expect(resolve("sushi_exl3_fz_pair_pair1_w16_sspec1_w15_n96_t37f72431_40x40_g2_snax_tm", &pair_in, &pair_outs, &p_g2_args, &res));
+    try t.expect(resolve("sushi_trellis_fz_pair_pair1_w16_sspec1_w15_n96_t37f72431_40x40_g2_snax_tm", &pair_in, &pair_outs, &p_g2_args, &res));
     const p_g4_args = [_]RuntimeTarg{.{ .name = "GROUP", .value = .{ .int = 4 } }} ++ p_g0_args;
-    try t.expect(resolve("sushi_exl3_fz_pair_pair1_w16_sspec1_w15_n96_t37f72431_40x40_g4_snax_tm", &pair_in, &pair_outs, &p_g4_args, &res));
+    try t.expect(resolve("sushi_trellis_fz_pair_pair1_w16_sspec1_w15_n96_t37f72431_40x40_g4_snax_tm", &pair_in, &pair_outs, &p_g4_args, &res));
 
     // g0/g2 fz_down_snax with IDIM=2304, NSG=6 passes; NSG=16 (144 % 32 != 0) rejected
     const d_g0_args = [_]RuntimeTarg{
@@ -2988,14 +2988,14 @@ test "metallib_exl3: NSG and NSPLIT=1 resolution on DS4.1 fz_*_snax and rg_*_pre
         .{ .name = "FZ_NB", .value = .{ .int = 160 } },
         .{ .name = "FZ_B_FIRST", .value = .{ .int = 1 } },
     };
-    try t.expect(resolve("sushi_exl3_fz_down_pair1_w16_sspec1_w15_n96_t37f72431_40x0_g0_snax_tm", &down_in, &down_outs, &d_g0_args, &res));
+    try t.expect(resolve("sushi_trellis_fz_down_pair1_w16_sspec1_w15_n96_t37f72431_40x0_g0_snax_tm", &down_in, &down_outs, &d_g0_args, &res));
     const d_g2_args = [_]RuntimeTarg{.{ .name = "GROUP", .value = .{ .int = 2 } }} ++ d_g0_args;
-    try t.expect(resolve("sushi_exl3_fz_down_pair1_w16_sspec1_w15_n96_t37f72431_40x0_g2_snax_tm", &down_in, &down_outs, &d_g2_args, &res));
+    try t.expect(resolve("sushi_trellis_fz_down_pair1_w16_sspec1_w15_n96_t37f72431_40x0_g2_snax_tm", &down_in, &down_outs, &d_g2_args, &res));
     const d_g4_args = [_]RuntimeTarg{.{ .name = "GROUP", .value = .{ .int = 4 } }} ++ d_g0_args;
-    try t.expect(resolve("sushi_exl3_fz_down_pair1_w16_sspec1_w15_n96_t37f72431_40x0_g4_snax_tm", &down_in, &down_outs, &d_g4_args, &res));
+    try t.expect(resolve("sushi_trellis_fz_down_pair1_w16_sspec1_w15_n96_t37f72431_40x0_g4_snax_tm", &down_in, &down_outs, &d_g4_args, &res));
     var d_g0_bad = d_g0_args;
     d_g0_bad[5] = .{ .name = "NSG", .value = .{ .int = 16 } };
-    try t.expect(!resolve("sushi_exl3_fz_down_pair1_w16_sspec1_w15_n96_t37f72431_40x0_g0_snax_tm", &down_in, &down_outs, &d_g0_bad, &res));
+    try t.expect(!resolve("sushi_trellis_fz_down_pair1_w16_sspec1_w15_n96_t37f72431_40x0_g0_snax_tm", &down_in, &down_outs, &d_g0_bad, &res));
 
     // Standalone g0 rg_pair_prepared (NSPLIT=1, NSG=16) and rg_down_prepared (NSG=6) for SharedRedo parity
     const rg_p_args = [_]RuntimeTarg{
@@ -3007,7 +3007,7 @@ test "metallib_exl3: NSG and NSPLIT=1 resolution on DS4.1 fz_*_snax and rg_*_pre
         .{ .name = "FUNNEL", .value = .{ .int = 1 } },
         .{ .name = "NSG", .value = .{ .int = 16 } },
     };
-    try t.expect(resolve("sushi_exl3_rg_pair_prepared_pair1_w16_40x40_tm", pair_in[0..5], &.{ .float32, .float32 }, &rg_p_args, &res));
+    try t.expect(resolve("sushi_trellis_rg_pair_prepared_pair1_w16_40x40_tm", pair_in[0..5], &.{ .float32, .float32 }, &rg_p_args, &res));
     const rg_d_args = [_]RuntimeTarg{
         .{ .name = "OTPT", .value = .{ .int = 2 } },
         .{ .name = "NSPLIT", .value = .{ .int = 1 } },
@@ -3016,7 +3016,7 @@ test "metallib_exl3: NSG and NSPLIT=1 resolution on DS4.1 fz_*_snax and rg_*_pre
         .{ .name = "FUNNEL", .value = .{ .int = 1 } },
         .{ .name = "NSG", .value = .{ .int = 6 } },
     };
-    try t.expect(resolve("sushi_exl3_rg_down_prepared_pair1_w16_40x0_tm", down_in[0..4], &.{.float16}, &rg_d_args, &res));
+    try t.expect(resolve("sushi_trellis_rg_down_prepared_pair1_w16_40x0_tm", down_in[0..4], &.{.float16}, &rg_d_args, &res));
 
     // Lossless F16 KPAR=8/4 resident GEMM resolution (pair-major + pack)
     const kpar_in = [_]RuntimeInput{
@@ -3036,6 +3036,6 @@ test "metallib_exl3: NSG and NSPLIT=1 resolution on DS4.1 fz_*_snax and rg_*_pre
         .{ .name = "IT_LO", .value = .{ .int = 0 } },
         .{ .name = "OT_LO", .value = .{ .int = 0 } },
     };
-    try t.expect(resolve("sushi_exl3_resident_gemm_kpar_pm_pair1", &kpar_in, &.{.float16}, &kpar_args, &res));
-    try t.expect(resolve("sushi_exl3_resident_gemm_kpar_pair1", &kpar_in, &.{.float16}, &kpar_args, &res));
+    try t.expect(resolve("sushi_trellis_resident_gemm_kpar_pm_pair1", &kpar_in, &.{.float16}, &kpar_args, &res));
+    try t.expect(resolve("sushi_trellis_resident_gemm_kpar_pair1", &kpar_in, &.{.float16}, &kpar_args, &res));
 }

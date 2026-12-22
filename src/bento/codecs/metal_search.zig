@@ -729,7 +729,7 @@ fn getKernel(allocator: std.mem.Allocator, ctx: *metal_ctx.Ctx, rate: format.Rat
     };
     var pin_buf: [16]u8 = undefined;
     const pin_tag = if (pin_pass == encode.full_pin_pass) "" else std.fmt.bufPrint(&pin_buf, "_pin{d}", .{pin_pass}) catch unreachable;
-    const key = std.fmt.bufPrint(&name_buf, "exl3_search_n{d}_{s}_w{d}_t{d}{s}{s}", .{
+    const key = std.fmt.bufPrint(&name_buf, "trellis_search_n{d}_{s}_w{d}_t{d}{s}{s}", .{
         rate.n,
         code_tag,
         dec.window.bits(),
@@ -744,7 +744,7 @@ fn getKernel(allocator: std.mem.Allocator, ctx: *metal_ctx.Ctx, rate: format.Rat
     const full_src = try std.fmt.allocPrintSentinel(allocator,
         \\#include <metal_stdlib>
         \\using namespace metal;
-        \\kernel void exl3_search(
+        \\kernel void trellis_search(
         \\    const device float* tiles [[buffer(0)]],
         \\    const device half* dq_tab [[buffer(1)]],
         \\    device float* q_tiles [[buffer(2)]],
@@ -765,7 +765,7 @@ fn getKernel(allocator: std.mem.Allocator, ctx: *metal_ctx.Ctx, rate: format.Rat
         \\
     , .{body}, 0);
     defer allocator.free(full_src);
-    return ctx.getOrCompile(key, full_src, "exl3_search", true);
+    return ctx.getOrCompile(key, full_src, "trellis_search", true);
 }
 
 const TableCacheEntry = struct {
@@ -789,7 +789,7 @@ fn decodeTable(allocator: std.mem.Allocator, ctx: *metal_ctx.Ctx, code: encode.C
     try src.appendSlice(allocator,
         \\#include <metal_stdlib>
         \\using namespace metal;
-        \\kernel void exl3_decode_table(
+        \\kernel void trellis_decode_table(
         \\    device half* table [[buffer(0)]],
         \\    uint3 thread_position_in_grid [[thread_position_in_grid]])
         \\{
@@ -807,9 +807,9 @@ fn decodeTable(allocator: std.mem.Allocator, ctx: *metal_ctx.Ctx, code: encode.C
 
     var name_buf: [128]u8 = undefined;
     const pipe_key = switch (code) {
-        .hash_mask => |hm| std.fmt.bufPrint(&name_buf, "exl3_decode_table_{s}_{x}_{x}_{d}", .{ @tagName(code), hm.mult, hm.mask, hm.scale }) catch unreachable,
+        .hash_mask => |hm| std.fmt.bufPrint(&name_buf, "trellis_decode_table_{s}_{x}_{x}_{d}", .{ @tagName(code), hm.mult, hm.mask, hm.scale }) catch unreachable,
     };
-    const pipe = try ctx.getOrCompile(pipe_key, full_src, "exl3_decode_table", true);
+    const pipe = try ctx.getOrCompile(pipe_key, full_src, "trellis_decode_table", true);
 
     const codewords: usize = @as(usize, 1) << @intCast(window.bits());
     const table_bytes = codewords * @sizeOf(u16);
@@ -1677,7 +1677,7 @@ pub const Search = struct {
         const edges_bytes: usize = launch_cap * 256 * @as(usize, plan.row_bytes);
         const costs_bytes: usize = if (plan.global_costs) launch_cap * 2 * @as(usize, plan.edges_max) * @sizeOf(u16) else 16;
 
-        return dispatchPrepared(ctx, pool, rate, dec, "exl3_search", pin_pass, tensors, pipe, dq_buf, tiles, n_tiles, n_tiles, max_batch, 1, plan.threads, tile_len, in_bytes, q_bytes, idx_bytes, edges_bytes, costs_bytes, pre_permuted, false, ring_slot);
+        return dispatchPrepared(ctx, pool, rate, dec, "trellis_search", pin_pass, tensors, pipe, dq_buf, tiles, n_tiles, n_tiles, max_batch, 1, plan.threads, tile_len, in_bytes, q_bytes, idx_bytes, edges_bytes, costs_bytes, pre_permuted, false, ring_slot);
     }
 
     fn submitPair(

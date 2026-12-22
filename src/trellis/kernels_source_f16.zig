@@ -78,16 +78,16 @@ pub const GEMM_SORTED_SOURCE: [:0]const u8 =
     \\}
     \\  for (uint tk = pg; tk < IT; tk += 2u) {
     \\    const device uint* words = (const device uint*)(trellis + ((((size_t)eid * (size_t)IT + tk) * (size_t)OT + ot) * PACKED_HW));
-    \\    const exl3_win wlo_v = exl3_pair_window(first, N);
-    \\    const exl3_win whi_v = exl3_pair_window(first + 2u, N);
+    \\    const trellis_win wlo_v = trellis_pair_window(first, N);
+    \\    const trellis_win whi_v = trellis_pair_window(first + 2u, N);
     \\    const ulong m0 = ((ulong)words[wlo_v.i0] << 32) | (ulong)words[wlo_v.i1];
     \\    const uint f0 = uint(m0 >> wlo_v.sh);
     \\    const ulong m1 = ((ulong)words[whi_v.i0] << 32) | (ulong)words[whi_v.i1];
     \\    const uint f1 = uint(m1 >> whi_v.sh);
     \\    const uint2 lo = uint2(f0 >> wlo_v.fresh, f0);
     \\    const uint2 hi = uint2(f1 >> whi_v.fresh, f1);
-    \\    const float2 wlo = exl3_decode2(lo);
-    \\    const float2 whi = exl3_decode2(hi);
+    \\    const float2 wlo = trellis_decode2(lo);
+    \\    const float2 whi = trellis_decode2(hi);
     \\    const float4 wt = float4(wlo.x, wlo.y, whi.x, whi.y);
     \\    const uint ib = tk * TILE;
     \\    for (uint g = 0u; g < 8u; g++) {
@@ -118,7 +118,7 @@ pub const GEMM_SORTED_SOURCE: [:0]const u8 =
     \\          const uint p = pr * 16u + lid;
     \\          sum += partial[p] + partial[256u + p];
     \\        }
-    \\        y[(size_t)(run0 + rr) * (size_t)(ODIM) + ot * TILE + lid] = half(exl3_out(sum));
+    \\        y[(size_t)(run0 + rr) * (size_t)(ODIM) + ot * TILE + lid] = half(trellis_out(sum));
     \\      }
     \\    }
     \\  }
@@ -136,8 +136,8 @@ pub const GEMM_SIMDMAT_FRAGS: [:0]const u8 =
     \\}
     \\template<uint N, bool Scaled = false>
     \\__attribute__((always_inline)) static inline half2 smat_pairh(uint2 cw) {
-    \\  if constexpr (Scaled) return exl3_pairh(cw);
-    \\  else return exl3_mma_pairh(cw);
+    \\  if constexpr (Scaled) return trellis_pairh(cw);
+    \\  else return trellis_mma_pairh(cw);
     \\}
     \\template<uint N, bool Scaled = false>
     \\__attribute__((always_inline)) static inline half2 smat_pair(uint f, uint s0, uint s1) {
@@ -146,17 +146,17 @@ pub const GEMM_SIMDMAT_FRAGS: [:0]const u8 =
     \\// The group's weights 0..L come from one 32-bit funnel ending at weight L, the rest from
     \\// one ending at weight 7: L is the widest split whose first codeword still fits.
     \\static inline constexpr uint smat_split(uint N, uint max_span) {
-    \\  return exl3_end(N, 7u) - exl3_end(N, 0u) <= max_span ? 7u : exl3_end(N, 5u) - exl3_end(N, 0u) <= max_span ? 5u : 3u;
+    \\  return trellis_end(N, 7u) - trellis_end(N, 0u) <= max_span ? 7u : trellis_end(N, 5u) - trellis_end(N, 0u) <= max_span ? 5u : 3u;
     \\}
     \\template<uint N, bool Scaled = false>
     \\__attribute__((always_inline)) static inline void smat_group(const device uint *words, uint g, thread half2 *p) {
-    \\  if constexpr (EXL3_LANE_FIRST == 1u) {
-    \\    if constexpr (EXL3_WIDTH_N(N) == 18u) {
+    \\  if constexpr (TRELLIS_LANE_FIRST == 1u) {
+    \\    if constexpr (TRELLIS_WIDTH_N(N) == 18u) {
     \\      constexpr uint W = N / 2u;
     \\      constexpr uint low = W & (0u - W);
-    \\      constexpr bool full = exl3_lane_sh(N, 1u) + 18u > 32u + (low < 32u ? low : 32u);
-    \\      const ulong bits = exl3_window(words, (g + 1u)*W, W, full);
-    \\      for (uint j = 0u; j < 4u; ++j) p[j] = smat_pairh<N, Scaled>(uint2(0u, uint(bits >> exl3_lane_sh(N, 2u*j+1u))));
+    \\      constexpr bool full = trellis_lane_sh(N, 1u) + 18u > 32u + (low < 32u ? low : 32u);
+    \\      const ulong bits = trellis_window(words, (g + 1u)*W, W, full);
+    \\      for (uint j = 0u; j < 4u; ++j) p[j] = smat_pairh<N, Scaled>(uint2(0u, uint(bits >> trellis_lane_sh(N, 2u*j+1u))));
     \\    } else if constexpr (N == 64u) {
     \\      const uint curr = words[g];
     \\      const uint prev = words[(g + 31u) & 31u];
@@ -166,18 +166,18 @@ pub const GEMM_SIMDMAT_FRAGS: [:0]const u8 =
     \\      p[3] = smat_pairh<N, Scaled>(uint2(0u, curr));
     \\    } else if constexpr (N <= 42u) {
     \\      constexpr uint W = N / 2u;
-    \\      const uint lo = uint(exl3_window(words, W * g + W, W, false));
-    \\      p[0] = smat_pair<N, Scaled>(lo, 0u, W - exl3_end(N, 1u));
-    \\      p[1] = smat_pair<N, Scaled>(lo, 0u, W - exl3_end(N, 3u));
-    \\      p[2] = smat_pair<N, Scaled>(lo, 0u, W - exl3_end(N, 5u));
+    \\      const uint lo = uint(trellis_window(words, W * g + W, W, false));
+    \\      p[0] = smat_pair<N, Scaled>(lo, 0u, W - trellis_end(N, 1u));
+    \\      p[1] = smat_pair<N, Scaled>(lo, 0u, W - trellis_end(N, 3u));
+    \\      p[2] = smat_pair<N, Scaled>(lo, 0u, W - trellis_end(N, 5u));
     \\      p[3] = smat_pair<N, Scaled>(lo, 0u, 0u);
     \\    } else {
     \\      constexpr uint W = N / 2u;
-    \\      constexpr uint E = exl3_end(N, 5u);
-    \\      const uint lo = uint(exl3_window(words, W * g + E, W, false));
-    \\      const uint hi = uint(exl3_window(words, W * g + W, W, false));
-    \\      p[0] = smat_pair<N, Scaled>(lo, 0u, E - exl3_end(N, 1u));
-    \\      p[1] = smat_pair<N, Scaled>(lo, 0u, E - exl3_end(N, 3u));
+    \\      constexpr uint E = trellis_end(N, 5u);
+    \\      const uint lo = uint(trellis_window(words, W * g + E, W, false));
+    \\      const uint hi = uint(trellis_window(words, W * g + W, W, false));
+    \\      p[0] = smat_pair<N, Scaled>(lo, 0u, E - trellis_end(N, 1u));
+    \\      p[1] = smat_pair<N, Scaled>(lo, 0u, E - trellis_end(N, 3u));
     \\      p[2] = smat_pair<N, Scaled>(lo, 0u, 0u);
     \\      p[3] = smat_pair<N, Scaled>(hi, 0u, 0u);
     \\    }
@@ -203,7 +203,7 @@ pub const GEMM_SIMDMAT_FRAGS: [:0]const u8 =
     \\    p[1] = smat_pairh<80u, Scaled>(uint2(uint(bits >> 25u), uint(bits >> 20u)));
     \\    p[2] = smat_pairh<80u, Scaled>(uint2(uint(bits >> 15u), uint(bits >> 10u)));
     \\    p[3] = smat_pairh<80u, Scaled>(uint2(uint(bits >> 5u), uint(bits)));
-    \\  } else if constexpr (exl3_end(N, 3u) - exl3_end(N, 0u) > 32u - EXL3_WIDTH_N(N) || N / 2u - exl3_end(N, 4u) > 32u - EXL3_WIDTH_N(N)) {
+    \\  } else if constexpr (trellis_end(N, 3u) - trellis_end(N, 0u) > 32u - TRELLIS_WIDTH_N(N) || N / 2u - trellis_end(N, 4u) > 32u - TRELLIS_WIDTH_N(N)) {
     \\    constexpr uint W = N / 2u;
     \\    const uint end = W * g + W;
     \\    const uint last = (end - 1u) >> 5u;
@@ -213,35 +213,35 @@ pub const GEMM_SIMDMAT_FRAGS: [:0]const u8 =
     \\    const uint a = words[last], b = words[prev], c = words[third];
     \\    const uint w0 = smat_funnel(a, b, s);
     \\    const uint w1 = smat_funnel(b, c, s);
-    \\    if constexpr (exl3_lane_sh(N, 0u) + EXL3_WIDTH_N(N) <= 64u) {
+    \\    if constexpr (trellis_lane_sh(N, 0u) + TRELLIS_WIDTH_N(N) <= 64u) {
     \\      const ulong bits = as_type<ulong>(uint2(w0, w1));
     \\      SMAT_UNROLL for (uint j = 0u; j < 4u; j++) {
-    \\        p[j] = smat_pairh<N, Scaled>(uint2(uint(bits >> exl3_lane_sh(N, 2u * j)), uint(bits >> exl3_lane_sh(N, 2u * j + 1u))));
+    \\        p[j] = smat_pairh<N, Scaled>(uint2(uint(bits >> trellis_lane_sh(N, 2u * j)), uint(bits >> trellis_lane_sh(N, 2u * j + 1u))));
     \\      }
     \\    } else {
     \\      constexpr uint low = W & (0u - W);
-    \\      constexpr bool need4 = exl3_lane_sh(N, 0u) + EXL3_WIDTH_N(N) > 64u + (low < 32u ? low : 32u);
+    \\      constexpr bool need4 = trellis_lane_sh(N, 0u) + TRELLIS_WIDTH_N(N) > 64u + (low < 32u ? low : 32u);
     \\      const uint w2 = need4 ? smat_funnel(c, words[third == 0u ? W - 1u : third - 1u], s) : (c >> s);
     \\      const ulong b0 = as_type<ulong>(uint2(w0, w1));
     \\      const ulong b1 = as_type<ulong>(uint2(w1, w2));
     \\      SMAT_UNROLL for (uint j = 0u; j < 4u; j++) {
-    \\        const uint sh0 = exl3_lane_sh(N, 2u * j);
-    \\        const uint sh1 = exl3_lane_sh(N, 2u * j + 1u);
-    \\        const uint c0 = sh0 <= 64u - EXL3_WIDTH_N(N) ? uint(b0 >> sh0) : uint(b1 >> (sh0 - 32u));
-    \\        const uint c1 = sh1 <= 64u - EXL3_WIDTH_N(N) ? uint(b0 >> sh1) : uint(b1 >> (sh1 - 32u));
+    \\        const uint sh0 = trellis_lane_sh(N, 2u * j);
+    \\        const uint sh1 = trellis_lane_sh(N, 2u * j + 1u);
+    \\        const uint c0 = sh0 <= 64u - TRELLIS_WIDTH_N(N) ? uint(b0 >> sh0) : uint(b1 >> (sh0 - 32u));
+    \\        const uint c1 = sh1 <= 64u - TRELLIS_WIDTH_N(N) ? uint(b0 >> sh1) : uint(b1 >> (sh1 - 32u));
     \\        p[j] = smat_pairh<N, Scaled>(uint2(c0, c1));
     \\      }
     \\    }
     \\  } else {
     \\    constexpr uint W = N / 2u;
-    \\    constexpr uint L = smat_split(N, 32u - EXL3_WIDTH_N(N));
-    \\    const uint lo = uint(exl3_window(words, W * g + exl3_end(N, L), W, false));
-    \\    const uint hi = (L < 7u) ? uint(exl3_window(words, W * g + W, W, false)) : 0u;
-    \\    constexpr uint E = exl3_end(N, L);
-    \\    p[0] = smat_pair<N, Scaled>(lo, E - exl3_end(N, 0u), E - exl3_end(N, 1u));
-    \\    p[1] = smat_pair<N, Scaled>(lo, E - exl3_end(N, 2u), E - exl3_end(N, 3u));
-    \\    p[2] = L >= 5u ? smat_pair<N, Scaled>(lo, E - exl3_end(N, 4u), E - exl3_end(N, 5u)) : smat_pair<N, Scaled>(hi, W - exl3_end(N, 4u), W - exl3_end(N, 5u));
-    \\    p[3] = L == 7u ? smat_pair<N, Scaled>(lo, E - exl3_end(N, 6u), 0u) : smat_pair<N, Scaled>(hi, W - exl3_end(N, 6u), 0u);
+    \\    constexpr uint L = smat_split(N, 32u - TRELLIS_WIDTH_N(N));
+    \\    const uint lo = uint(trellis_window(words, W * g + trellis_end(N, L), W, false));
+    \\    const uint hi = (L < 7u) ? uint(trellis_window(words, W * g + W, W, false)) : 0u;
+    \\    constexpr uint E = trellis_end(N, L);
+    \\    p[0] = smat_pair<N, Scaled>(lo, E - trellis_end(N, 0u), E - trellis_end(N, 1u));
+    \\    p[1] = smat_pair<N, Scaled>(lo, E - trellis_end(N, 2u), E - trellis_end(N, 3u));
+    \\    p[2] = L >= 5u ? smat_pair<N, Scaled>(lo, E - trellis_end(N, 4u), E - trellis_end(N, 5u)) : smat_pair<N, Scaled>(hi, W - trellis_end(N, 4u), W - trellis_end(N, 5u));
+    \\    p[3] = L == 7u ? smat_pair<N, Scaled>(lo, E - trellis_end(N, 6u), 0u) : smat_pair<N, Scaled>(hi, W - trellis_end(N, 6u), 0u);
     \\  }
     \\}
 ;
@@ -305,8 +305,8 @@ pub const GEMM_SIMDMAT_SOURCE: [:0]const u8 =
     \\    const size_t oc = (size_t)(col0 + nb * 8u + uint(fm)); \
     \\    SMAT_UNROLL for (uint mb = 0u; mb < (MB_R); mb++) { \
     \\      const uint m = mb * 8u + uint(fn); \
-    \\      if (m < nlive) y[(size_t)(run0 + m) * (size_t)(ODIM) + oc] = half(exl3_out(acc[nb][mb].thread_elements()[0])); \
-    \\      if (m + 1u < nlive) y[(size_t)(run0 + m + 1u) * (size_t)(ODIM) + oc] = half(exl3_out(acc[nb][mb].thread_elements()[1])); \
+    \\      if (m < nlive) y[(size_t)(run0 + m) * (size_t)(ODIM) + oc] = half(trellis_out(acc[nb][mb].thread_elements()[0])); \
+    \\      if (m + 1u < nlive) y[(size_t)(run0 + m + 1u) * (size_t)(ODIM) + oc] = half(trellis_out(acc[nb][mb].thread_elements()[1])); \
     \\    } \
     \\  } \
     \\} while (0)
@@ -346,8 +346,8 @@ pub const GEMM_NAX_FRAGS: [:0]const u8 =
     \\using nfrag = vec<half, 8>;
     \\template<uint N, bool Scaled = false>
     \\__attribute__((always_inline)) static inline half2 nax_pairh(uint2 cw) {
-    \\  if constexpr (Scaled) return exl3_pairh(cw);
-    \\  else return exl3_mma_pairh(cw);
+    \\  if constexpr (Scaled) return trellis_pairh(cw);
+    \\  else return trellis_mma_pairh(cw);
     \\}
     \\__attribute__((always_inline)) static inline uint nax_funnel(uint late, uint early, uint s) { return uint(((ulong(early) << 32u) | ulong(late)) >> s); }
     \\template<bool Scaled = false>
@@ -407,8 +407,8 @@ pub const GEMM_NAX_FRAGS: [:0]const u8 =
     \\__attribute__((always_inline)) static inline nfrag nax_wfrag_k(const device uint *words, uint lane) {
     \\  // Every PAIR1 rate (n = 24..64): direct L1 loads + 2 parallel funnels for n = 26..62 (N != 32),
     \\  // or aligned uint2 + previous word with pure 32-bit funnels at K4.
-    \\  if constexpr (EXL3_LANE_FIRST == 1u && N >= 24u && N <= 64u) {
-    \\    if constexpr (EXL3_WIDTH_N(N) == 18u && N == 64u) {
+    \\  if constexpr (TRELLIS_LANE_FIRST == 1u && N >= 24u && N <= 64u) {
+    \\    if constexpr (TRELLIS_WIDTH_N(N) == 18u && N == 64u) {
     \\      const uint source0 = (lane & 16u) + ((lane & 7u) << 1u);
     \\      const uint2 cur = *(const device uint2 *)(words + source0);
     \\      const uint prev = words[(source0 + 31u) & 31u];
@@ -418,7 +418,7 @@ pub const GEMM_NAX_FRAGS: [:0]const u8 =
     \\      const half2 p2 = nax_pairh<64u, Scaled>(uint2(0u, nax_funnel(cur.y, cur.x, s + 16u)));
     \\      const half2 p3 = nax_pairh<64u, Scaled>(uint2(0u, nax_funnel(cur.y, cur.x, s)));
     \\      return nfrag(p0.x, p0.y, p2.x, p2.y, p1.x, p1.y, p3.x, p3.y);
-    \\    } else if constexpr (EXL3_WIDTH_N(N) == 18u && (N == 58u || N == 60u)) {
+    \\    } else if constexpr (TRELLIS_WIDTH_N(N) == 18u && (N == 58u || N == 60u)) {
     \\      constexpr uint W = N / 2u;
     \\      const uint b = (lane >> 3u) & 1u;
     \\      const uint group = ((lane & 16u) >> 1u) + (lane & 7u);
@@ -449,7 +449,7 @@ pub const GEMM_NAX_FRAGS: [:0]const u8 =
     \\      const half2 p2h = nax_pairh<N, Scaled>(uint2(0u, nax_funnel(w0, w1, d)));
     \\      const half2 p3 = nax_pairh<N, Scaled>(uint2(0u, w0));
     \\      return nfrag(p0.x, p0.y, p2h.x, p2h.y, p1.x, p1.y, p3.x, p3.y);
-    \\    } else if constexpr (EXL3_WIDTH_N(N) == 18u && N >= 58u) {
+    \\    } else if constexpr (TRELLIS_WIDTH_N(N) == 18u && N >= 58u) {
     \\      // N == 62: even an aligned end needs bit 64. Merge after alignment.
     \\      const uint W = N / 2u;
     \\      const uint b = (lane >> 3u) & 1u;
@@ -576,7 +576,7 @@ pub const GEMM_NAX_FRAGS: [:0]const u8 =
     \\  const uint s4 = nax_sh(N, b, 4u);
     \\  constexpr uint max_s0 = (nax_end(N, 0u, 5u) - nax_end(N, 0u, 0u)) > (nax_end(N, 1u, 5u) - nax_end(N, 1u, 0u))
     \\    ? (nax_end(N, 0u, 5u) - nax_end(N, 0u, 0u)) : (nax_end(N, 1u, 5u) - nax_end(N, 1u, 0u));
-    \\  if constexpr (W + max_s0 + EXL3_WIDTH_N(N) <= 64u) {
+    \\  if constexpr (W + max_s0 + TRELLIS_WIDTH_N(N) <= 64u) {
     \\    // 3 adjacent words + 2 hardware funnels hold all 64 bits (W + max_s0 + width <= 64; N <= 58 for W16, N <= 60 for W15).
     \\    const uint p1 = l == 0u ? W - 1u : l - 1u;
     \\    const uint p0 = p1 == 0u ? W - 1u : p1 - 1u;
@@ -635,7 +635,7 @@ pub const GEMM_NAX_FRAGS: [:0]const u8 =
     \\template<uint N>
     \\__attribute__((always_inline)) static inline uint2 nax_wfrag_i8_k(const device uint *words, uint lane, half inv_sw_h) {
     \\  const half2 inv2 = half2(inv_sw_h);
-    \\#if EXL3_FOLD4096
+    \\#if TRELLIS_FOLD4096
     \\  const nfrag w = nax_wfrag_k<N, false>(words, lane);
     \\  const half2 bias = half2(0.375h);
     \\#else
@@ -697,18 +697,18 @@ pub const GEMM_NAX_FRAGS: [:0]const u8 =
     \\    if (col0 >= odim) continue;
     \\    const uint tail = odim - col0;
     \\    if (tail >= 4u) {
-    \\      if (l0) *(device y4 *)(y + o0 + col0) = y4(Y(exl3_out(float(dst[ct * 8u]))), Y(exl3_out(float(dst[ct * 8u + 1u]))), Y(exl3_out(float(dst[ct * 8u + 2u]))), Y(exl3_out(float(dst[ct * 8u + 3u]))));
-    \\      if (l1) *(device y4 *)(y + o1 + col0) = y4(Y(exl3_out(float(dst[ct * 8u + 4u]))), Y(exl3_out(float(dst[ct * 8u + 5u]))), Y(exl3_out(float(dst[ct * 8u + 6u]))), Y(exl3_out(float(dst[ct * 8u + 7u]))));
+    \\      if (l0) *(device y4 *)(y + o0 + col0) = y4(Y(trellis_out(float(dst[ct * 8u]))), Y(trellis_out(float(dst[ct * 8u + 1u]))), Y(trellis_out(float(dst[ct * 8u + 2u]))), Y(trellis_out(float(dst[ct * 8u + 3u]))));
+    \\      if (l1) *(device y4 *)(y + o1 + col0) = y4(Y(trellis_out(float(dst[ct * 8u + 4u]))), Y(trellis_out(float(dst[ct * 8u + 5u]))), Y(trellis_out(float(dst[ct * 8u + 6u]))), Y(trellis_out(float(dst[ct * 8u + 7u]))));
     \\    } else {
     \\      if (l0) {
-    \\        y[o0 + col0] = Y(exl3_out(float(dst[ct * 8u])));
-    \\        if (tail > 1u) y[o0 + col0 + 1u] = Y(exl3_out(float(dst[ct * 8u + 1u])));
-    \\        if (tail > 2u) y[o0 + col0 + 2u] = Y(exl3_out(float(dst[ct * 8u + 2u])));
+    \\        y[o0 + col0] = Y(trellis_out(float(dst[ct * 8u])));
+    \\        if (tail > 1u) y[o0 + col0 + 1u] = Y(trellis_out(float(dst[ct * 8u + 1u])));
+    \\        if (tail > 2u) y[o0 + col0 + 2u] = Y(trellis_out(float(dst[ct * 8u + 2u])));
     \\      }
     \\      if (l1) {
-    \\        y[o1 + col0] = Y(exl3_out(float(dst[ct * 8u + 4u])));
-    \\        if (tail > 1u) y[o1 + col0 + 1u] = Y(exl3_out(float(dst[ct * 8u + 5u])));
-    \\        if (tail > 2u) y[o1 + col0 + 2u] = Y(exl3_out(float(dst[ct * 8u + 6u])));
+    \\        y[o1 + col0] = Y(trellis_out(float(dst[ct * 8u + 4u])));
+    \\        if (tail > 1u) y[o1 + col0 + 1u] = Y(trellis_out(float(dst[ct * 8u + 5u])));
+    \\        if (tail > 2u) y[o1 + col0 + 2u] = Y(trellis_out(float(dst[ct * 8u + 6u])));
     \\      }
     \\    }
     \\  }

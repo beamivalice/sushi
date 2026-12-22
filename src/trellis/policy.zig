@@ -295,7 +295,7 @@ pub const RowsMode = struct {
     lm_head_nax: bool = false,
     /// When `exact` is set, routes vocab-head shapes onto the bit-identical BF16 NAX launch across all `1..16` rows.
     lm_head_nax_all: bool = false,
-    /// Routes `17..32`-row dense projections through precompiled INT8 NAX (`sushi_exl3_dense_row32_i8`) when eligible instead of `2x16` BF16 chunks.
+    /// Routes `17..32`-row dense projections through precompiled INT8 NAX (`sushi_trellis_dense_row32_i8`) when eligible instead of `2x16` BF16 chunks.
     i8_row32: bool = false,
 };
 

@@ -149,8 +149,8 @@ pub const MOE_GEMM_I8_BN128_TM_SOURCE = src_f16.metalReplaceFound(
 pub const RESIDENT_PACK_SOURCE = src_f16.residentGemm(MOE_GEMM_I8_BN128_PACK_SOURCE, false);
 pub const RESIDENT_TM_SOURCE = src_f16.residentGemm(MOE_GEMM_I8_BN128_TM_SOURCE, true);
 
-pub const pack_name = "sushi_exl3_moe_i8_bn128";
-pub const tm_name = "sushi_exl3_moe_i8_bn128_tm";
+pub const pack_name = "sushi_trellis_moe_i8_bn128";
+pub const tm_name = "sushi_trellis_moe_i8_bn128_tm";
 var slots: [2]kernel_src.KernelSlots = @splat(kernel_src.no_kernels);
 
 pub fn kernel(dec: exl3.Decode, order: kernels.TileOrder) !mlx.mlx_fast_metal_kernel {
