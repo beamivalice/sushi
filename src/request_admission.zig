@@ -6,7 +6,7 @@ const arch_handle = @import("arch/handle.zig");
 const bills = @import("billing/root.zig");
 const bills_policy = @import("billing/policy.zig");
 const bills_refusal = @import("billing/refusal.zig");
-const decode_constraints = @import("text/decode_constraints.zig");
+const decode_constraints = @import("text_chat.zig").decode_constraints;
 const generate_mod = @import("generate.zig");
 const http = @import("http.zig");
 const http_conn = @import("http_conn.zig");
@@ -620,7 +620,7 @@ test "off-ledger checkAttentionMemory refuses oversized deferred_media with HTTP
     const gpu_mem = @import("gpu_mem.zig");
     const bills_machine = @import("billing/machine.zig");
     const status = @import("status.zig");
-    const chat_mod = @import("chat.zig");
+    const chat_mod = @import("text_chat.zig").chat;
 
     const saved_active = gpu_mem.shared().active_bytes_override;
     const saved_cache = gpu_mem.shared().cache_bytes_override;

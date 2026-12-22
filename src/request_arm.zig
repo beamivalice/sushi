@@ -8,15 +8,15 @@
 //!
 //! Strictly MLX-free and host-tier (`src/tests_host.zig`).
 const std = @import("std");
-const tokenizer_mod = @import("text/tokenizer.zig");
+const tokenizer_mod = @import("text_chat.zig").tokenizer;
 const Tokenizer = tokenizer_mod.Tokenizer;
-const chat_mod = @import("chat.zig");
-const think_tags = @import("think_tags.zig");
-const tool_calls_mod = @import("tool_calls.zig");
-const decode_constraints = @import("text/decode_constraints.zig");
-const rp_mod = @import("reasoning_protocol.zig");
-const reply_tags = @import("reply_tags.zig");
-const reply_mod = @import("reply.zig");
+const chat_mod = @import("text_chat.zig").chat;
+const think_tags = @import("text_chat.zig").think_tags;
+const tool_calls_mod = @import("text_chat.zig").tool_calls;
+const decode_constraints = @import("text_chat.zig").decode_constraints;
+const rp_mod = @import("text_chat.zig").reasoning_protocol;
+const reply_tags = @import("text_chat.zig").reply_tags;
+const reply_mod = @import("text_chat.zig").reply;
 const log = @import("log.zig");
 
 pub fn parseOnOff(word: []const u8) ?bool {
@@ -426,7 +426,7 @@ fn thoughtFinishDetails(d: []const u8) ?[]const u8 {
 /// `special: true` turn markers it writes there stay out of its text, on both paths.
 pub fn completionShowsToken(tok: *const Tokenizer, id: u32, skip_special: bool) bool {
     if (!skip_special) return true;
-    for (tok.flagged_specials) |sp| if (sp.id == id) return false;
+    for (tok.flaggedSpecials()) |sp| if (sp.id == id) return false;
     return true;
 }
 
@@ -557,7 +557,7 @@ test "a reasoning budget closes a thought with the :opensource closer token the 
     defer tokenizer_mod.deinitTestTokenizer(&tok);
     try tokenizer_mod.aliasOpensourceTags(&tok);
     try tok.indexSpecials();
-    const closer_id = tok.special_tokens.get("</think:opensource>").?;
+    const closer_id = tok.specialTokenId("</think:opensource>").?;
     try std.testing.expectEqual(@as(?u32, closer_id), atomicTokenId(a, &tok, think_tags.BARE_THINK_CLOSER));
     const bridge = try tok.encode(a, think_tags.BARE_THINK_CLOSER);
     defer a.free(bridge);
@@ -699,7 +699,7 @@ test "tool_choice none resolves each family's one-token call opener, and nothing
         var config = chat_mod.ChatConfig{ .chat_template = tpl, .bos_token = null, .eos_token = "<|im_end|>", .add_bos_token = false, .allocator = a };
         try config.compile();
         defer config.dropCompiled();
-        try std.testing.expectEqual(tok.special_tokens.get("<tool_call>").?, noneCallOpener(a, &tok, &config) orelse return error.OpenerNotFound);
+        try std.testing.expectEqual(tok.specialTokenId("<tool_call>").?, noneCallOpener(a, &tok, &config) orelse return error.OpenerNotFound);
         try std.testing.expect(noneCallOpener(a, &split, &config) == null);
     }
 }
@@ -776,7 +776,7 @@ test "a reminder turn's rendered prompt resolves the bare think protocol, and a 
     };
     try cc.compile();
     defer cc.dropCompiled();
-    try pack.tok.bindTemplate(cc.printedFacts(), pack.stops, &.{});
+    try pack.tok.bindChatConfig(&cc, pack.stops, &.{});
     const variant = "<｜hy_middle:opensource｜>assistant\n<think:opensource>";
     try std.testing.expect(!think_tags.promptTailOpensThink(variant));
     const msgs = [_]chat_mod.Message{

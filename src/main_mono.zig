@@ -10,6 +10,7 @@ pub const log = main_mod.log;
 pub const unit_split = main_mod.unit_split;
 pub const unit_call = main_mod.unit_call;
 pub const engine_backend = @import("engine_backend.zig");
+pub const text_chat_backend = @import("text_chat_backend.zig");
 pub const engram_backend = @import("engram_backend.zig");
 pub const media_backend = @import("media_backend.zig");
 pub const server_api_backend = @import("server_api_backend.zig");

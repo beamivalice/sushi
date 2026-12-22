@@ -2,14 +2,14 @@ const std = @import("std");
 const builtin = @import("builtin");
 const test_note = @import("test_note.zig");
 const fx = @import("request_media_fixtures_test.zig");
-const tokenizer_mod = @import("text/tokenizer.zig");
-const chat_mod = @import("chat.zig");
+const tokenizer_mod = @import("text_chat.zig").tokenizer;
+const chat_mod = @import("text_chat.zig").chat;
 const model_mod = @import("model.zig");
 const vision_common = @import("vision_common.zig");
 const arch_media = @import("arch/media.zig");
 const log = @import("log.zig");
 const prefix_cache_mod = @import("prefix_cache.zig");
-const tokenize_cache_mod = @import("text/tokenize_cache.zig");
+const tokenize_cache_mod = @import("text_chat.zig").tokenize_cache;
 const vision_queue = @import("vision_queue.zig");
 const model_load_settings = @import("model_load/settings.zig");
 const model_settings = @import("model_settings.zig");
@@ -3984,8 +3984,7 @@ test "Step-5 vision serving: crops + delimiters expand into lazy tiles, detail l
     for (specials) |sp| {
         const key = try a.dupe(u8, sp[0]);
         errdefer a.free(key);
-        try tok.special_tokens.ensureUnusedCapacity(1);
-        tok.special_tokens.putAssumeCapacity(key, sp[1]);
+        try tok.addTestSpecial(key, sp[1]);
     }
 
     const body = "{\"messages\":[{\"role\":\"user\",\"content\":[" ++
@@ -4137,8 +4136,7 @@ test "Step-5 video_url: frames array and inline AVFoundation MP4 expand, bill, a
     }) |sp| {
         const key = try a.dupe(u8, sp[0]);
         errdefer a.free(key);
-        try tok.special_tokens.ensureUnusedCapacity(1);
-        tok.special_tokens.putAssumeCapacity(key, sp[1]);
+        try tok.addTestSpecial(key, sp[1]);
     }
     var entry = mt.MediaTarget{
         .config = &cfg,

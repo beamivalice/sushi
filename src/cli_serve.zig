@@ -14,12 +14,12 @@ const mlx = @import("tensor.zig");
 const model_mod = @import("model.zig");
 const model_parse = @import("model_parse.zig");
 const effort_mod = @import("effort.zig");
-const tokenizer_mod = @import("text/tokenizer.zig");
+const tokenizer_mod = @import("text_chat.zig").tokenizer;
 const trunk = @import("trunk.zig");
 const model_discovery = @import("model_discovery.zig");
 const model_registry_mod = @import("model_registry.zig");
 const depth_bounds = @import("mtp_depth_bounds.zig");
-const chat_mod = @import("chat.zig");
+const chat_mod = @import("text_chat.zig").chat;
 const server_mod = @import("server.zig");
 const server_state = @import("server_state.zig");
 const runtime_state = @import("runtime_state.zig");
@@ -620,7 +620,7 @@ pub fn loadPrimaryCpuState(
     // structured-JSON / tool-calling). Additive + dedup-guarded: this can only
     // ADD a model-declared stop token, never remove one.
     if (chat_config.eos_token) |eos_str| {
-        if (tok.special_tokens.get(eos_str)) |eos_id| {
+        if (tok.specialTokenId(eos_str)) |eos_id| {
             if (!config.isEosToken(eos_id)) {
                 config.addEosToken(eos_id);
                 log.info("EOS token from tokenizer: {s} (id={d})\n", .{ eos_str, eos_id });
@@ -628,7 +628,7 @@ pub fn loadPrimaryCpuState(
         }
     }
     // Also add <|endoftext|> if it exists and wasn't already added.
-    if (tok.special_tokens.get("<|endoftext|>")) |eot_id| {
+    if (tok.specialTokenId("<|endoftext|>")) |eot_id| {
         if (!config.isEosToken(eot_id)) {
             config.addEosToken(eot_id);
         }
@@ -636,7 +636,7 @@ pub fn loadPrimaryCpuState(
 
     // Treat <pad> as a stop token, but only if it's not token ID 0
     // (ID 0 can be produced spuriously by models under long/confusing prompts)
-    if (tok.special_tokens.get("<pad>")) |pad_id| {
+    if (tok.specialTokenId("<pad>")) |pad_id| {
         if (pad_id > 0 and !config.isEosToken(pad_id)) {
             config.addEosToken(pad_id);
             log.info("Added <pad> as stop token (id={d})\n", .{pad_id});

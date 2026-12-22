@@ -1,7 +1,7 @@
 //! The vision geometries of the served archs for the media tests: their processors, their hand-flagged towers and the
 //! processor a wire parse is given.
 const arch_media = @import("arch/media.zig");
-const chat_mod = @import("chat.zig");
+const chat_mod = @import("text_chat.zig").chat;
 const model_mod = @import("model.zig");
 
 pub const vision_modes = [_]chat_mod.VisionPreproc{

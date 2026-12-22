@@ -5,8 +5,8 @@
 //! `offline_runner.zig` via `engine_call` (`engine.o`) under `-Dunits=true`.
 const std = @import("std");
 const model_mod = @import("model.zig");
-const tokenizer_mod = @import("text/tokenizer.zig");
-const chat_mod = @import("chat.zig");
+const tokenizer_mod = @import("text_chat.zig").tokenizer;
+const chat_mod = @import("text_chat.zig").chat;
 const cli_flags = @import("cli_flags.zig");
 const offline_opts = @import("offline_opts.zig");
 const split = @import("unit_split.zig");

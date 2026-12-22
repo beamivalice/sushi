@@ -1149,7 +1149,7 @@ test "dsv41 vision: tower, aligner and span match the reference" {
 test "dsv41 vision: the tokenizer reads the image atom as the config's image token, once" {
     var buf: [std.fs.max_path_bytes]u8 = undefined;
     const dir = try @import("../test_models.zig").packPath(&buf, "deepseek-ai/DeepSeek-V4.1-Flash-1017");
-    var tok = @import("../text/tokenizer.zig").loadTokenizer(testing.io, testing.allocator, dir) catch return error.SkipZigTest;
+    var tok = @import("../text_chat.zig").tokenizer.loadTokenizer(testing.io, testing.allocator, dir) catch return error.SkipZigTest;
     defer tok.deinit();
     const rc = try releaseConfig();
     const c = cfg_mod.of(&rc).?;

@@ -2408,8 +2408,8 @@ test "dual budget CLI: --weight-budget-gb parses, composes with --memory-budget-
 
 test "format corpus: one-shot thinking reaches served templates and effort budgets" {
     const request_policy = @import("request_policy.zig");
-    const think_tags = @import("think_tags.zig");
-    const chat_mod = @import("chat.zig");
+    const think_tags = @import("text_chat.zig").think_tags;
+    const chat_mod = @import("text_chat.zig").chat;
     try test_note.needArchs(&.{"qwen4"});
     const a = std.testing.allocator;
     const families = .{

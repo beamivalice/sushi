@@ -436,7 +436,7 @@ fn runInternal(
     a: std.mem.Allocator,
     io: std.Io,
     m: *step5_model.Model,
-    tok: ?*const @import("../text/tokenizer.zig").Tokenizer,
+    tok: ?*const @import("../text_chat.zig").tokenizer.Tokenizer,
     rope: ?fixture_mod.Rope,
     ssd_budget_gb: u64,
     opts: kld.Options,

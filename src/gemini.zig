@@ -5,12 +5,12 @@
 //! OpenAI-shaped `tools_json`, legacy Gemini schema normalization, and streaming/non-streaming/
 //! countTokens JSON formatters. HTTP plumbing and generation live in `src/gemini_api.zig`.
 const std = @import("std");
-const chat_mod = @import("chat.zig");
-const json_schema = @import("text/json_schema.zig");
+const chat_mod = @import("text_chat.zig").chat;
+const json_schema = @import("text_chat.zig").json_schema;
 const json_text = @import("text/json_text.zig");
 const request_parse = @import("request_parse.zig");
-const stop_sequences = @import("stop_sequences.zig");
-const tool_calls_mod = @import("tool_calls.zig");
+const stop_sequences = @import("text_chat.zig").stop_sequences;
+const tool_calls_mod = @import("text_chat.zig").tool_calls;
 const expectError = @import("test_expect.zig").expectError;
 
 /// First non-null JSON value among aliased keys (`a`, then `b`): an explicit JSON

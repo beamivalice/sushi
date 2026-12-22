@@ -21,7 +21,7 @@ const step5_stq = @import("step5_stq.zig");
 const expectError = @import("../test_expect.zig").expectError;
 const Trunk = trunk.Trunk;
 
-pub const model_types = chat.model_types;
+pub const model_types = arch_meta.archs.step5.model_types;
 pub const Config = @import("../model.zig").ModelConfig;
 
 pub fn kvBytesPerToken(config: *const Config) ?u64 {
@@ -47,7 +47,6 @@ pub const flags = @import("step5_flags.zig");
 pub const drafter = @import("step5_drafter_head.zig");
 pub const spec_rounds = @import("step5_drafter.zig");
 pub const sched = @import("step5_sched.zig");
-pub const chat = @import("step5_chat.zig");
 pub const prefix = @import("step5_prefix.zig");
 pub const bill = @import("step5_bill.zig");
 pub const kv_offload = bill.kv_offload;
@@ -66,7 +65,7 @@ pub fn streamedResidentSplit(io: std.Io, allocator: std.mem.Allocator, model_dir
 /// Every Step-5 load runs on Sushi Cooler: no MLX opt-out arm exists.
 pub const cooler_contract = @import("step5_contract.zig");
 
-pub const config_types = chat.config_types;
+pub const config_types = arch_meta.archs.step5.config_types;
 pub const discovery_types = config_types;
 /// Step-5 checkpoints declare per-layer `rope_theta` as a JSON array (`step5_config.zig`).
 pub const per_layer_rope_theta: bool = true;

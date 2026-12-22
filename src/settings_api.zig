@@ -40,7 +40,7 @@ const split = @import("unit_split.zig");
 const engine_call = @import("engine_call.zig");
 const models_api = @import("models_api.zig");
 const request_policy = @import("request_policy.zig");
-const chat = @import("chat.zig");
+const chat = @import("text_chat.zig").chat;
 const kv_quant_mod = @import("kv_quant.zig");
 const effort_mod = @import("effort.zig");
 const bills_machine = @import("billing/machine.zig");
@@ -50,7 +50,7 @@ const loop_spec = @import("loop_spec.zig");
 const loop_catalog = @import("loop_catalog.zig");
 const host_call = @import("host_call.zig");
 const status_mod = @import("status.zig");
-const script_ban = @import("text/script_ban.zig");
+const script_ban = @import("text_chat.zig").script_ban;
 const kv_offload_types = @import("kv_offload/types.zig");
 const expectError = @import("test_expect.zig").expectError;
 

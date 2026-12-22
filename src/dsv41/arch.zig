@@ -16,7 +16,7 @@ const tp = @import("../tp.zig");
 const expectError = @import("../test_expect.zig").expectError;
 const Trunk = trunk.Trunk;
 
-pub const model_types = chat.model_types;
+pub const model_types = @import("../arch/meta.zig").archs.dsv41.model_types;
 pub const Config = @import("../model.zig").ModelConfig;
 pub const Model = *Trunk;
 pub const State = dsv41_state.State;
@@ -243,8 +243,6 @@ pub fn residentExtra(config: *const Config) u64 {
 }
 
 pub const media = @import("dsv41_media.zig"); // slot:media (S2f)
-
-pub const chat = @import("dsv41_chat.zig"); // slot:chat (S2g)
 
 pub const kld = @import("kld_capture.zig");
 

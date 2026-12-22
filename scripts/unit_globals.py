@@ -26,6 +26,7 @@ DEFAULT_OWNERS = (
     "host",
     "server_api",
     "engine",
+    "text_chat",
     "engram",
     "media",
     "cooler",

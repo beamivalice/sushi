@@ -6,6 +6,7 @@ pub const tensor = @import("tensor.zig");
 pub const log = @import("log.zig");
 pub const io_util = @import("io_util.zig");
 pub const engine_backend = @import("engine_backend.zig");
+pub const text_chat_backend = @import("text_chat_backend.zig");
 pub const engram_backend = @import("engram_backend.zig");
 pub const media_backend = @import("media_backend.zig");
 pub const server_api_backend = @import("server_api_backend.zig");

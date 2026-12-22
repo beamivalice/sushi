@@ -6,16 +6,16 @@ const mlx = @import("../tensor.zig");
 const trunk = @import("../trunk.zig");
 const model_mod = @import("../model.zig");
 const model_weights = @import("../model_weights.zig");
-const tokenizer_mod = @import("../text/tokenizer.zig");
-const chat_mod = @import("../chat.zig");
+const tokenizer_mod = @import("../text_chat.zig").tokenizer;
+const chat_mod = @import("../text_chat.zig").chat;
 const vision_mod = @import("../media_types.zig");
 const round_cost_mod = @import("../round_cost.zig");
 const chip_mod = @import("../chip.zig");
 const sampler = @import("../sampler.zig");
 const server_state = @import("../runtime_state.zig");
 const setting_source = @import("../setting_source.zig");
-const segment_cache_mod = @import("../text/segment_cache.zig");
-const prompt_tok_cache_mod = @import("../text/prompt_tok_cache.zig");
+const segment_cache_mod = @import("../text_chat.zig").segment_cache;
+const prompt_tok_cache_mod = @import("../text_chat.zig").prompt_tok_cache;
 const expert_plan = @import("../expert_plan.zig");
 const expert_io = @import("../expert_io.zig");
 const tensor_core = @import("../tensor/core.zig");
@@ -224,7 +224,7 @@ pub fn loadTrunkCore(io: std.Io, allocator: std.mem.Allocator, args: TrunkCoreAr
 /// onto `config`/`tok`/`xfm`. Shared by serve and offline single-prompt loads.
 pub fn bindTokenizerRuntime(config: *ModelConfig, tok: *Tokenizer, chat_config: *const ChatConfig, xfm: *Trunk) !void {
     config.mergeTokenizerStops(tok);
-    try tok.bindTemplate(chat_config.printedFacts(), config.eosTokenSlice(), &.{ config.image_token_id, config.video_token_id });
+    try tok.bindChatConfig(chat_config, config.eosTokenSlice(), &.{ config.image_token_id, config.video_token_id });
     try tok.enableSegmentCache(segment_cache_mod.default_budget);
     try tok.enablePromptTokCache(prompt_tok_cache_mod.DEFAULT_MAX_TOTAL_BYTES);
     const ban = server_state.activeBanScript();

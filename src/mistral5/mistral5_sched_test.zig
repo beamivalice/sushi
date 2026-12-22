@@ -304,7 +304,7 @@ test "mistral5 sched: armDecodeEndPoint, takeDecodeEndPoint, and commitGroupedVe
     const pc = @import("../prefix_cache.zig");
     const mtp_plan = @import("../mtp_plan.zig");
     const prefix = @import("mistral5_prefix.zig");
-    const tokenizer_mod = @import("../text/tokenizer.zig");
+    const tokenizer_mod = @import("../text_chat.zig").tokenizer;
     const model_registry = @import("../model_registry.zig");
     const was = api.engine.enabled;
     api.engine.enabled = true;

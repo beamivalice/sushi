@@ -369,20 +369,21 @@ fn opaqueMatches(comptime OpaqueT: type, comptime ConcreteT: type) bool {
     if (@typeInfo(OpaqueT) != .@"opaque") return false;
     const ti = @typeInfo(ConcreteT);
     if (ti != .@"struct" and ti != .@"union" and ti != .@"enum") return false;
-    if (@hasDecl(ConcreteT, "toOpaque")) {
-        const FnT = @TypeOf(ConcreteT.toOpaque);
+    // Require a pointer-returning `fromOpaque`/`fromOpaqueConst` proving layout identity
+    // (a boxed wrapper holding `*OpaqueT` has only a by-value handle constructor and must
+    // NOT be `@ptrCast` from `*OpaqueT`!).
+    if (@hasDecl(ConcreteT, "fromOpaque")) {
+        const FnT = @TypeOf(ConcreteT.fromOpaque);
         if (@typeInfo(FnT) == .@"fn") {
-            if (@typeInfo(FnT).@"fn".return_type) |R| {
-                if (R == *OpaqueT) return true;
-            }
+            const f = @typeInfo(FnT).@"fn";
+            if (f.param_types.len == 1 and f.param_types[0] == *OpaqueT and f.return_type == *ConcreteT) return true;
         }
     }
-    if (@hasDecl(ConcreteT, "toOpaqueConst")) {
-        const FnT = @TypeOf(ConcreteT.toOpaqueConst);
+    if (@hasDecl(ConcreteT, "fromOpaqueConst")) {
+        const FnT = @TypeOf(ConcreteT.fromOpaqueConst);
         if (@typeInfo(FnT) == .@"fn") {
-            if (@typeInfo(FnT).@"fn".return_type) |R| {
-                if (R == *const OpaqueT) return true;
-            }
+            const f = @typeInfo(FnT).@"fn";
+            if (f.param_types.len == 1 and f.param_types[0] == *const OpaqueT and f.return_type == *const ConcreteT) return true;
         }
     }
     return false;

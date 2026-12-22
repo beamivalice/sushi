@@ -11,6 +11,7 @@ const json_schema = @import("json_schema.zig");
 const token_mask = @import("token_mask.zig");
 const rp = @import("../reasoning_protocol.zig");
 const log = @import("../log.zig");
+const abi = @import("../text_chat_abi.zig");
 
 pub const View = struct {
     grammar: *json_grammar.Grammar,
@@ -20,13 +21,9 @@ pub const View = struct {
     eos_ids: []const u32,
 };
 
-pub const Advance = struct {
-    /// The reasoning close completed inside this token; `suffix` is the payload it carried.
-    crossed: bool = false,
-    suffix: []const u8 = &.{},
-};
+pub const Advance = abi.RowGrammarAdvance;
 
-pub const Error = error{ InvalidProtocolTransition, InvalidProtocolPayload, UnsupportedPhase } || std.mem.Allocator.Error;
+pub const Error = abi.RowGrammarError;
 
 /// Feeds one token through the protocol and grammar, as serial decode does after sampling it.
 pub fn advance(v: View, token: u32) Error!Advance {
@@ -55,7 +52,7 @@ pub fn advance(v: View, token: u32) Error!Advance {
 }
 
 /// `open`: every token is legal and `out` was not written.
-pub const Mask = enum { open, masked };
+pub const Mask = abi.RowGrammarMask;
 
 /// The tokens serial decode may sample next, written to `out[0..token_bytes.bytes.len]`
 /// (`out.len >= token_bytes.bytes.len`; any pre-zeroed padding tail past `token_bytes.bytes.len`
@@ -88,12 +85,7 @@ pub fn maskFor(v: View, out: []bool) Error!Mask {
     }
 }
 
-pub const Planned = struct {
-    /// Verify rows kept: `t1` and the drafts that may run.
-    rows: usize,
-    /// Some row's mask forbids tokens.
-    masked: bool,
-};
+pub const Planned = abi.RowGrammarPlanned;
 
 /// Row r of `masks` (`stride` bools, `stride >= token_bytes.bytes.len`) is the mask after `t1` and the first r
 /// drafts, padded with false. `t1` was sampled under the live state's mask. A reasoning draft that serial decode

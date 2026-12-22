@@ -4,6 +4,7 @@ const build_options = @import("build_options");
 const tokenizer_mod = @import("text/tokenizer.zig");
 const Tokenizer = tokenizer_mod.Tokenizer;
 const reply_tags = @import("reply_tags.zig");
+const abi = @import("text_chat_abi.zig");
 const tool_syntax = @import("tool_syntax.zig");
 const tool_reading = @import("tool_reading.zig");
 const Reading = reply_tags.Reading;
@@ -1269,7 +1270,7 @@ pub fn promptTailOpensThink(tail: []const u8) bool {
 }
 
 /// The reasoning opener at the end of a rendered generation prompt.
-pub const ThinkTailClass = enum { bare, bracket, none };
+pub const ThinkTailClass = abi.ThinkTailClass;
 
 pub fn promptThinkTailClass(tail: []const u8) ThinkTailClass {
     const trimmed_tail = std.mem.trimEnd(u8, tail, "\n\r\t ");
@@ -2926,12 +2927,7 @@ pub fn unstreamedReasoning(reasoning: []const u8, already: usize) ?[]const u8 {
     return reasoning[already..];
 }
 
-pub const BudgetedReasoning = struct {
-    text: []const u8,
-    owned: bool,
-    truncated: bool = false,
-    total_tokens: usize = 0,
-};
+pub const BudgetedReasoning = abi.BudgetedReasoning;
 
 pub fn reasoningWithinBudget(allocator: std.mem.Allocator, tok: *const Tokenizer, reasoning: []const u8, budget: i32) !BudgetedReasoning {
     if (budget < 0) return .{ .text = reasoning, .owned = false };

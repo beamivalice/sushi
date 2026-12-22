@@ -92,8 +92,6 @@ pub const SharedState = struct {
     /// `server.continue_after_thought`: a reply whose turn ends inside its thought is continued once after its closed think
     /// block. The settings API changes it while serving; each request reads it once, at its turn's end.
     continue_after_thought: std.atomic.Value(bool) = .init(true),
-    /// Tool-call ARGUMENT auto-correct (`--no-tool-autocorrect` turns it off).
-    g_tool_autocorrect: bool = true,
     /// Continuous-batching scheduler (always non-null in serve mode).
     global_scheduler: ?*scheduler_mod.Scheduler = null,
     /// Model registry (always non-null in serve mode).

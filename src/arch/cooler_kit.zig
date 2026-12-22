@@ -894,7 +894,7 @@ pub fn CoolerDrafter(comptime Spec: type) type {
 
         pub const Hooks = struct {
             pub const Draft = DraftT;
-            pub const row_grammar = @import("../text/row_grammar.zig");
+            pub const row_grammar = @import("../text_chat.zig").row_grammar;
             pub const max_verify_rows: u8 = max_rows;
             pub const diag_env = Spec.diag_env;
             pub const copy_narrow: usize = Spec.copy_narrow;

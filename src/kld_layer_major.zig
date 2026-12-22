@@ -16,7 +16,7 @@ const fixture_mod = @import("kld_fixture.zig");
 const util = @import("kld_capture_util.zig");
 const calib = @import("kld_calib.zig");
 const expert_metrics = @import("expert_stream/metrics.zig");
-const tokenizer_mod = @import("text/tokenizer.zig");
+const tokenizer_mod = @import("text_chat.zig").tokenizer;
 const Arr = mlx.mlx_array;
 
 pub const head_rows_file = "head-in.f32";

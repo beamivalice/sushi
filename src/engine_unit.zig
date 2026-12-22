@@ -13,6 +13,7 @@ pub const log = @import("log.zig");
 pub const unit_split = @import("unit_split.zig");
 pub const unit_call = @import("unit_call.zig");
 pub const engine_backend = @import("engine_backend.zig");
+pub const text_chat_backend = struct {};
 pub const arch_registry_test = struct {};
 
 const shared_cell = @import("shared_cell.zig");
@@ -28,8 +29,6 @@ const mtp_group_planner = @import("mtp_group_planner.zig");
 const mtp_policy = @import("mtp_policy.zig");
 const mtp_round = @import("mtp_round.zig");
 const disk_write_stats = @import("disk_write_stats.zig");
-const chat = @import("chat.zig");
-const reply_tags = @import("reply_tags.zig");
 
 const engine_cells = .{
     adaptive_config.active_profiles_cell,
@@ -44,9 +43,6 @@ const engine_cells = .{
     mtp_policy.state_cell,
     mtp_round.state_cell,
     disk_write_stats.state_cell,
-    chat.state_cell,
-    chat.refusal_tls,
-    reply_tags.work_tls,
 };
 
 fn keepShared() callconv(.c) void {

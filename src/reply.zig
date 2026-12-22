@@ -7,10 +7,22 @@ const think_tags = @import("think_tags.zig");
 const tool_reading = @import("tool_reading.zig");
 const tool_calls_mod = @import("tool_calls.zig");
 const tool_schema = @import("tool_schema.zig");
-const server_state = @import("server_state.zig");
+const shared_cell = @import("shared_cell.zig");
 const log = @import("log.zig");
 const stop_seq_mod = @import("stop_sequences.zig");
 const json_text = @import("text/json_text.zig");
+const abi = @import("text_chat_abi.zig");
+
+/// Tool-call argument auto-correct (`--no-tool-autocorrect` turns it off).
+pub const autocorrect_cell = shared_cell.SharedOwned(.text_chat, bool, "tool_autocorrect", true);
+
+pub fn setToolAutocorrect(enabled: bool) void {
+    autocorrect_cell.get().* = enabled;
+}
+
+pub fn getToolAutocorrect() bool {
+    return autocorrect_cell.get().*;
+}
 
 /// Finish reason for a response whose generated text yielded tool calls.
 /// A TRUNCATED generation ("length": max_tokens or the request timeout) must
@@ -39,27 +51,7 @@ pub const timeout_details = "timeout";
 pub const thought_timeout = "timeout_after_thought";
 
 /// Why a reply whose turn ended inside its thought was not continued.
-pub const ThoughtKept = enum {
-    /// max_tokens (or the context the request was billed) leaves no token for the continuation.
-    max_tokens,
-    /// The template writes no thought for the turn (DeepSeek's chat mode): its continuation would drop it.
-    template_drops_thought,
-    /// The template could not render the continuation.
-    render_failed,
-    /// The request carries images: the continuation does not encode them again.
-    images,
-    /// A JSON schema constrains the reply.
-    json_schema,
-    /// The request is itself a continuation of an assistant message.
-    continuation_request,
-
-    /// The `finish_details` value naming it.
-    pub fn details(self: ThoughtKept) []const u8 {
-        return switch (self) {
-            inline else => |k| "thought_not_continued:" ++ @tagName(k),
-        };
-    }
-};
+pub const ThoughtKept = abi.ThoughtKept;
 
 /// The `finish_details` object (with no key) a details value names, or null for none this module defines.
 pub fn thoughtDetailsJson(details: []const u8) ?[]const u8 {
@@ -133,29 +125,13 @@ pub fn appendRawToolDump(path: []const u8, tools_json: ?[]const u8, text: []cons
 }
 
 /// How the text came to be.
-pub const Origin = struct {
-    /// How the text spells its think tags (`reply_tags.readingOf`).
-    reading: reply_tags.Reading,
-    /// The served template's call dialect (`chat.callDialect`), read first; null reads the families in the legacy order.
-    dialect: ?tool_syntax.Dialect,
-    /// The prompt ended inside a think block (`promptOpensThink`): text with no closer is reasoning.
-    opens_think: bool = false,
-    /// The model itself ended the generation (its stop token): a wrapper whose call closed ships without its own close.
-    model_ended: bool = false,
-};
+pub const Origin = abi.ReplyOrigin;
 
 /// `finish_details.type` (Anthropic `stop_details`, the Responses `finish_details`) of a reply that declined a call.
-pub const tool_call_cut = "tool_call_cut";
+pub const tool_call_cut = abi.tool_call_cut;
 
 /// A tool call the generation left open. It is no call, and the reply names it.
-pub const Declined = struct {
-    /// The tool the parser read from the markup; null when the markup stopped before the name.
-    name: ?[]u8,
-
-    pub fn deinit(self: Declined, allocator: std.mem.Allocator) void {
-        if (self.name) |n| allocator.free(n);
-    }
-};
+pub const Declined = abi.ReplyDeclined;
 
 /// The details object that names a declined call, owned.
 pub fn declinedObject(allocator: std.mem.Allocator, d: Declined) ![]u8 {
@@ -175,19 +151,7 @@ pub fn detailsField(allocator: std.mem.Allocator, comptime key: []const u8, decl
 }
 
 /// A reply that holds calls: the text before them and the calls, as every surface lists them.
-pub const ToolReply = struct {
-    /// The text before the markup, byte for byte as a stream flushes it; empty when there is none.
-    preamble: []const u8,
-    calls: []tool_syntax.ParsedToolCall,
-
-    pub fn deinit(self: ToolReply, allocator: std.mem.Allocator) void {
-        for (self.calls) |tc| {
-            allocator.free(tc.name);
-            allocator.free(tc.arguments);
-        }
-        allocator.free(self.calls);
-    }
-};
+pub const ToolReply = abi.ToolReply;
 
 /// Where the leading closed thought of `text` ends when think tags are tokens (0 in `.text` or when no closed thought
 /// leads `text`): nothing inside a closed thought is a call, leaked markup, or a bare JSON call.
@@ -226,50 +190,11 @@ pub fn preambleOf(origin: Origin, text: []const u8, content: []const u8, calls: 
 }
 
 /// A generation as a surface got it.
-pub const Generated = struct {
-    text: []const u8,
-    /// Where the stop that ended it is read from (`stop_sequences.cut`).
-    source: stop_seq_mod.Source,
-    finish_reason: []const u8,
-    finish_details: ?[]const u8,
-};
+pub const Generated = abi.ReplyGenerated;
 
-/// What the request asks of the end handling.
-pub const Ask = struct {
-    /// How the generation's text spells its think tags (`reply_tags.readingOf`).
-    reading: reply_tags.Reading,
-    stops: []const []const u8,
-    /// Merge re-opened mid-text thought channels into the leading block so no parse below leaks raw tags (Gemma 12B
-    /// re-opens channels mid-turn). A span-routed constrained response sets false: its payload is authoritative and
-    /// marker text inside it is DATA.
-    normalize: bool,
-    has_tools: bool,
-    tools_json: ?[]const u8,
-    allow_parallel: bool,
-    dialect: ?tool_syntax.Dialect,
-    opens_think: bool,
-};
+pub const Ask = abi.ReplyAsk;
 
-/// How a generation ended, decided once for every surface, streamed or not.
-pub const Settled = struct {
-    /// What the model said, cut at the stop that ended it and normalized: the text every later split reads.
-    text: []const u8,
-    /// The stop that ended the generation.
-    stop: ?[]const u8,
-    /// "stop" when a stop ended it, else the generation's own; a surface maps it with `toolCallFinishReason` when `reply` holds calls.
-    finish_reason: []const u8,
-    reply: ?ToolReply,
-    /// The call the generation left open, whatever ended it.
-    declined: ?Declined,
-    /// What `text` is when normalization rewrote the stop-cut generation.
-    normalized: ?[]u8,
-
-    pub fn deinit(self: Settled, allocator: std.mem.Allocator) void {
-        if (self.reply) |r| r.deinit(allocator);
-        if (self.declined) |d| d.deinit(allocator);
-        if (self.normalized) |n| allocator.free(n);
-    }
-};
+pub const Settled = abi.ReplySettled;
 
 /// The one end handling of a reply: the stop that ended the generation, the text it leaves, the calls that text
 /// holds and the finish a stop leaves. A call left open, by whatever ended the generation, is not a call and is named
@@ -462,7 +387,7 @@ pub fn parseToolCallsForRequest(
     const calls = try tool_schema.parseForRequest(allocator, body, tools_json, .{
         .reading = origin.reading,
         .allow_parallel = allow_parallel,
-        .autocorrect = server_state.shared().g_tool_autocorrect,
+        .autocorrect = autocorrect_cell.get().*,
         .dialect = origin.dialect,
     });
     errdefer if (calls) |cs| {
@@ -528,8 +453,8 @@ test "parseToolCallsForRequest: --no-tool-autocorrect leaves args verbatim" {
     const text = "<tool_call>\n<function=Edit>\n<parameter=replace_all>\nFalse\n</parameter>\n" ++
         "<parameter=file_path>\n/tmp/x\n</parameter>\n</function>\n</tool_call>";
 
-    server_state.shared().g_tool_autocorrect = false;
-    defer server_state.shared().g_tool_autocorrect = true; // restore the default for other tests
+    autocorrect_cell.get().* = false;
+    defer autocorrect_cell.get().* = true; // restore the default for other tests
     const calls = (try parseToolCallsForRequest(allocator, text, tools, true, .{ .reading = .text, .dialect = null })).?;
     defer {
         for (calls) |tc| {

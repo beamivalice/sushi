@@ -2,7 +2,7 @@
 //! split out of `src/arch/handle.zig` so `arch/handle.zig` never imports `generate.zig` or `sampler.zig`.
 const std = @import("std");
 const arch_handle = @import("handle.zig");
-const decode_constraints = @import("../text/decode_constraints.zig");
+const decode_constraints = @import("../text_chat.zig").decode_constraints;
 const generate = @import("../generate.zig");
 const mlx = @import("../tensor.zig");
 const sample_arena = @import("../tensor/plan/sample_arena.zig");

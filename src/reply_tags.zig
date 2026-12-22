@@ -10,10 +10,11 @@ const testing = std.testing;
 const tokenizer_mod = @import("text/tokenizer.zig");
 const Tokenizer = tokenizer_mod.Tokenizer;
 const reply_lead = @import("text/tag_lead.zig");
+const abi = @import("text_chat_abi.zig");
 
 /// Bytes every reading search has covered on this thread (the tool-call reading and the think-tag passes beside it): a
 /// test holds the work of a whole reply to a multiple of its text, so a pass that rereads the text per call shows.
-pub const work_tls = shared_cell.SharedThreadLocalOwned(.engine, usize, "reply_tags_work_tls", 0);
+pub const work_tls = shared_cell.SharedThreadLocalOwned(.text_chat, usize, "reply_tags_work_tls", 0);
 pub inline fn workPtr() *usize {
     return work_tls.get();
 }
@@ -159,7 +160,7 @@ const Pair = struct { open: usize, close: usize, end: usize };
 
 // ── Think tag matching ──
 
-pub const TagAt = struct { pos: usize, len: usize };
+pub const TagAt = abi.TagAt;
 
 /// Length of the complete tag `base>` at the START of `text` (base "<think" matches "<think>").
 pub fn tagLenAt(text: []const u8, comptime base: []const u8) ?usize {
@@ -225,49 +226,7 @@ pub const tag_lead = reply_lead.tag_lead;
 
 /// How a reply's text tells the model's structure from text that spells it: resolved once for a model from its
 /// tokenizer (`readingOf`), and the one value every reading of a reply takes.
-pub const Reading = enum {
-    /// A tag is its text wherever it stands (`<think>`, Gemma's `<|channel>thought`, a call opener of any family): a
-    /// tokenizer whose think tags are not both added tokens.
-    text,
-    /// A think tag is the model's special token, which the reply carries as `tag_lead` then the tag; the same bytes
-    /// spelled by plain pieces are text, in a thought or in the answer. A call opener is still read as text.
-    token,
-    /// `.token`, and the call opener is the model's token too (`<tool_call>` on Qwen, or `:opensource`
-    /// pair): a `<tool_call` opens a call only behind `tag_lead`, and plain pieces that spell one are text.
-    call_token,
-    /// `.token` on a model whose calls are DeepSeek's DSML: its opener is a plain `<` before the `｜DSML｜` token, so it
-    /// is read as text, and inside a closed thought only a whole DSML call is markup.
-    dsml,
-
-    pub fn lead(self: Reading) []const u8 {
-        return switch (self) {
-            .text => "",
-            .token, .call_token, .dsml => tag_lead,
-        };
-    }
-
-    /// The opener as the reply's text spells it.
-    pub fn open(self: Reading) []const u8 {
-        return switch (self) {
-            .text => "<think>",
-            .token, .call_token, .dsml => tag_lead ++ "<think>",
-        };
-    }
-
-    /// The closer as the reply's text spells it.
-    pub fn close(self: Reading) []const u8 {
-        return switch (self) {
-            .text => "</think>",
-            .token, .call_token, .dsml => tag_lead ++ "</think>",
-        };
-    }
-
-    /// Whether Gemma's channel thought (`<|channel>thought` … `<channel|>`) is structure: only where think tags are
-    /// text. A model with think tokens opens no channel thought, so the channel's spellings are its prose.
-    pub fn readsChannel(self: Reading) bool {
-        return self == .text;
-    }
-};
+pub const Reading = abi.Reading;
 
 /// The added tokens that open a call where the opener is one token. DeepSeek's `｜DSML｜` follows a plain `<`, so its
 /// opener is not one token and is read as text (`Reading.dsml`).
@@ -289,10 +248,10 @@ fn addedToken(tok: *const Tokenizer, spelling: []const u8) ?u32 {
     return if (std.mem.eql(u8, tok.id_to_token.get(id) orelse return null, spelling)) id else null;
 }
 
-pub const ThinkTokens = struct { open: u32, close: u32, bracket: bool = false };
+pub const ThinkTokens = abi.ThinkTokens;
 
-pub const bracket_open = "[THINK]";
-pub const bracket_close = "[/THINK]";
+pub const bracket_open = abi.bracket_open;
+pub const bracket_close = abi.bracket_close;
 
 pub fn thinkTokens(tok: *const Tokenizer) ?ThinkTokens {
     if (addedToken(tok, "<think>")) |open| if (addedToken(tok, "</think>")) |close|

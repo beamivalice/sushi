@@ -2863,7 +2863,7 @@ test "dsv41 streamed plain_gain ticks with prior strike/window do not trip Episo
 test "dsv41 grouped copy: slotCopyEligible, slotCopyVerifyMax, DraftScope, calib isolation, and penalty/constraint guards" {
     const testing = std.testing;
     const dsv41_dspark = @import("dsv41_dspark.zig");
-    const decode_constraints = @import("../text/decode_constraints.zig");
+    const decode_constraints = @import("../text_chat.zig").decode_constraints;
 
     // 1. slotCopyEligible mirrors solo drafter_round exactness & adaptive rules across greedy/seeded/sampled modes.
     var gen: Generator = undefined;

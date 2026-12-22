@@ -5,7 +5,7 @@
 const std = @import("std");
 const build_options = @import("build_options");
 const degenerate = @import("../degenerate.zig");
-const decode_constraints = @import("../text/decode_constraints.zig");
+const decode_constraints = @import("../text_chat.zig").decode_constraints;
 const generate_mod = @import("../generate.zig");
 const spec_kind = @import("../spec_kind.zig");
 const spec_types = @import("../spec_types.zig");
@@ -14,7 +14,7 @@ const log = @import("../log.zig");
 const model_registry_mod = @import("../model_registry.zig");
 const Planner = @import("../mtp_group_planner.zig");
 const mtp_plan = @import("../mtp_plan.zig");
-const rp_mod = @import("../reasoning_protocol.zig");
+const rp_mod = @import("../text_chat.zig").reasoning_protocol;
 const services_mod = @import("services.zig");
 
 const Generator = generate_mod.Generator;
@@ -1032,7 +1032,7 @@ test "token_sink: loop guard recovery vs cut, constraint activation, and think-b
 }
 
 test "token_sink: closeThoughtOnLoopWith lazily initializes think_bound via ThinkingHooks when null" {
-    const tokenizer_mod = @import("../text/tokenizer.zig");
+    const tokenizer_mod = @import("../text_chat.zig").tokenizer;
     var reg = try model_registry_mod.ModelRegistry.init(testing.allocator, testing.io, null, 2, 0, null);
     defer reg.deinit();
     const entry = try reg.registerStub("lazy-tb", "/lazy-tb", 1);

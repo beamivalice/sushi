@@ -35,7 +35,7 @@ pub fn build(b: *std.Build) void {
     const optimize = b.standardOptimizeOption(.{});
     const strip_opt = b.option(bool, "strip", "Strip DWARF debug info (default: true for ReleaseFast/ReleaseSmall, false for Debug/ReleaseSafe)");
     const strip = resolveStrip(strip_opt, optimize);
-    const units_opt = b.option(bool, "units", "Compile host, server_api, engine, engram, media, cooler, trellis, per-arch, and bento as separate parallel compilation units") orelse (target.result.os.tag == .macos);
+    const units_opt = b.option(bool, "units", "Compile host, server_api, engine, text_chat, engram, media, cooler, trellis, per-arch, and bento as separate parallel compilation units") orelse (target.result.os.tag == .macos);
     const no_metallib = b.option(bool, "no-metallib", "Skip compiling/installing sushi.metallib on `sushi` and `engine-dylib` (reuses primary build's sushi.metallib)") orelse false;
 
     const macos_sdk = deps.resolveMacosSdk(b, target);
@@ -201,7 +201,7 @@ pub fn build(b: *std.Build) void {
         break :blk b.addObject(.{ .name = "metallib_resolve_test", .root_module = mr_test_mod });
     } else null;
 
-    const units_step = b.step("units", "Compile host, server_api, engine, engram, media, cooler, trellis, per-arch, bento, and metallib_resolve `.o` units (-Dunits=true) without linking");
+    const units_step = b.step("units", "Compile host, server_api, engine, text_chat, engram, media, cooler, trellis, per-arch, bento, and metallib_resolve `.o` units (-Dunits=true) without linking");
     if (shared_units) |su| {
         installSharedUnits(b, units_step, su);
         if (metallib_resolve_obj) |mr| {
@@ -247,6 +247,7 @@ pub fn build(b: *std.Build) void {
         addSelectedArchObject(link_mod, su.qwen4, archs, "qwen4");
         link_mod.addObject(su.server_api);
         addSelectedArchObject(link_mod, su.mistral5, archs, "mistral5");
+        link_mod.addObject(su.text_chat);
         link_mod.addObject(su.cooler);
         link_mod.addObject(su.trellis);
         link_mod.addObject(su.engram);
@@ -356,6 +357,7 @@ pub fn build(b: *std.Build) void {
             addSelectedArchObject(m, su.qwen4_forward, archs, "qwen4");
             addSelectedArchObject(m, su.qwen4, archs, "qwen4");
             addSelectedArchObject(m, su.mistral5, archs, "mistral5");
+            m.addObject(su.text_chat);
             m.addObject(su.cooler);
             m.addObject(su.trellis);
             m.addObject(su.engram);
@@ -931,6 +933,7 @@ const SharedUnits = struct {
     host: *std.Build.Step.Compile,
     server_api: *std.Build.Step.Compile,
     engine: *std.Build.Step.Compile,
+    text_chat: *std.Build.Step.Compile,
     engram: *std.Build.Step.Compile,
     media: *std.Build.Step.Compile,
     cooler: *std.Build.Step.Compile,
@@ -1008,10 +1011,10 @@ fn addArchUnit(
     return b.addObject(.{ .name = name, .root_module = mod });
 }
 
-/// Builds all 21 shared compilation units (`shared_cells`, `host`, `server_api`, `engine`, `engram`,
-/// `media`, `cooler`, `trellis`, `qwen4_forward`, `qwen4`, `dsv41_forward`, `dsv41`, `step5`,
+/// Builds all 22 shared compilation units (`shared_cells`, `host`, `server_api`, `engine`, `text_chat`,
+/// `engram`, `media`, `cooler`, `trellis`, `qwen4_forward`, `qwen4`, `dsv41_forward`, `dsv41`, `step5`,
 /// `mistral5`, and 7 `bento*` units) with zero inter-unit dependencies so Zig compiles them
-/// concurrently in parallel alongside `metallib_resolve` (22 units total) and shares the exact `.o`
+/// concurrently in parallel alongside `metallib_resolve` (23 units total) and shares the exact `.o`
 /// objects across `sushi`, `bento`, `libsushi_engine.dylib`, `sushi-ubench`, and GPU test binaries.
 /// None attaches C/ObjC sources (linked once via `native_shims`).
 fn addSharedUnits(b: *std.Build, cfg: SharedUnitsCfg) SharedUnits {
@@ -1029,6 +1032,19 @@ fn addSharedUnits(b: *std.Build, cfg: SharedUnitsCfg) SharedUnits {
         },
     });
     const shared_cells_obj = b.addObject(.{ .name = "shared_cells", .root_module = shared_cells_mod });
+
+    const text_chat_mod = b.createModule(.{
+        .root_source_file = b.path("src/text_chat_unit.zig"),
+        .target = cfg.target,
+        .optimize = cfg.optimize,
+        .strip = cfg.strip,
+        .link_libc = true,
+        .imports = &.{
+            .{ .name = "build_options", .module = unit_opts_mod },
+        },
+    });
+    text_chat_mod.addImport("module_root", text_chat_mod);
+    const text_chat_obj = b.addObject(.{ .name = "text_chat", .root_module = text_chat_mod });
 
     const cooler_mod = b.createModule(.{
         .root_source_file = b.path("src/cooler_unit.zig"),
@@ -1281,6 +1297,7 @@ fn addSharedUnits(b: *std.Build, cfg: SharedUnitsCfg) SharedUnits {
         .host = host_obj,
         .server_api = server_api_obj,
         .engine = engine_obj,
+        .text_chat = text_chat_obj,
         .engram = engram_obj,
         .media = media_obj,
         .cooler = cooler_obj,
@@ -1323,6 +1340,7 @@ fn installSharedUnits(b: *std.Build, step: *std.Build.Step, su: SharedUnits) voi
     if (su.qwen4) |o| step.dependOn(&b.addInstallFile(o.getEmittedBin(), "units/qwen4.o").step);
     step.dependOn(&b.addInstallFile(su.server_api.getEmittedBin(), "units/server_api.o").step);
     if (su.mistral5) |o| step.dependOn(&b.addInstallFile(o.getEmittedBin(), "units/mistral5.o").step);
+    step.dependOn(&b.addInstallFile(su.text_chat.getEmittedBin(), "units/text_chat.o").step);
     if (su.bento) |o| step.dependOn(&b.addInstallFile(o.getEmittedBin(), "units/bento.o").step);
     if (su.bento_tune) |o| step.dependOn(&b.addInstallFile(o.getEmittedBin(), "units/bento_tune.o").step);
     if (su.bento_codecs) |o| step.dependOn(&b.addInstallFile(o.getEmittedBin(), "units/bento_codecs.o").step);
@@ -1348,6 +1366,7 @@ fn addSharedUnitsCheck(b: *std.Build, step: *std.Build.Step, su: SharedUnits) vo
     if (su.qwen4) |o| step.dependOn(&b.addObject(.{ .name = "qwen4", .root_module = o.root_module }).step);
     step.dependOn(&b.addObject(.{ .name = "server_api", .root_module = su.server_api.root_module }).step);
     if (su.mistral5) |o| step.dependOn(&b.addObject(.{ .name = "mistral5", .root_module = o.root_module }).step);
+    step.dependOn(&b.addObject(.{ .name = "text_chat", .root_module = su.text_chat.root_module }).step);
     if (su.bento) |o| step.dependOn(&b.addObject(.{ .name = "bento", .root_module = o.root_module }).step);
     if (su.bento_tune) |o| step.dependOn(&b.addObject(.{ .name = "bento_tune", .root_module = o.root_module }).step);
     if (su.bento_codecs) |o| step.dependOn(&b.addObject(.{ .name = "bento_codecs", .root_module = o.root_module }).step);
@@ -1500,6 +1519,7 @@ fn addBento(
         if (link_bento_mistral5) bento_mod.addObject(su.bento_mistral5.?);
         bento_mod.addObject(su.cooler);
         bento_mod.addObject(su.trellis);
+        bento_mod.addObject(su.text_chat);
         bento_mod.addObject(su.engram);
         bento_mod.addObject(su.shared_cells);
         bento_mod.addObject(metallib_resolve_obj.?);
@@ -1567,7 +1587,7 @@ fn addUnitChecks(b: *std.Build, cfg: UnitCheckCfg) void {
     const closure_run = b.addSystemCommand(if (closure_strict)
         &.{ "python3", "scripts/unit_closure.py", "--strict" }
     else
-        &.{ "python3", "scripts/unit_closure.py", "--report", "--enforce", "shared_cells,sushibar,gen-metallib,cooler,trellis,qwen4,qwen4_forward,dsv41,dsv41_forward,step5,mistral5,bento,bento_tune,bento_codecs,bento_qwen4,bento_dsv41,bento_step5,bento_mistral5,engram,media,server_api,engine" });
+        &.{ "python3", "scripts/unit_closure.py", "--report", "--enforce", "shared_cells,sushibar,gen-metallib,cooler,trellis,text_chat,qwen4,qwen4_forward,dsv41,dsv41_forward,step5,mistral5,bento,bento_tune,bento_codecs,bento_qwen4,bento_dsv41,bento_step5,bento_mistral5,engram,media,server_api,engine" });
     closure_run.setCwd(b.path("."));
     closure_run.has_side_effects = true;
     const closure_step = b.step("unit-closure", "Audit per-unit @import closures, SCCs, and cross-unit leaks (scripts/unit_closure.py)");
@@ -1643,6 +1663,7 @@ fn addUnitChecks(b: *std.Build, cfg: UnitCheckCfg) void {
     if (su.qwen4) |o| globals_run.addFileArg(o.getEmittedBin());
     globals_run.addFileArg(su.server_api.getEmittedBin());
     if (su.mistral5) |o| globals_run.addFileArg(o.getEmittedBin());
+    globals_run.addFileArg(su.text_chat.getEmittedBin());
     if (su.bento) |o| globals_run.addFileArg(o.getEmittedBin());
     if (su.bento_tune) |o| globals_run.addFileArg(o.getEmittedBin());
     if (su.bento_codecs) |o| globals_run.addFileArg(o.getEmittedBin());

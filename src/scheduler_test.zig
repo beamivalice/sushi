@@ -9,13 +9,13 @@ const sched_policy = @import("sched_policy.zig");
 const mlx = @import("tensor.zig");
 const mlx_pages = @import("tensor_pages.zig");
 const trunk = @import("trunk.zig");
-const tokenizer_mod = @import("text/tokenizer.zig");
+const tokenizer_mod = @import("text_chat.zig").tokenizer;
 const generate_mod = @import("generate.zig");
-const decode_constraints = @import("text/decode_constraints.zig");
+const decode_constraints = @import("text_chat.zig").decode_constraints;
 const prefill_job = @import("prefill_job.zig");
 const model_mod = @import("model.zig");
 const model_parse = @import("model_parse.zig");
-const chat_mod = @import("chat.zig");
+const chat_mod = @import("text_chat.zig").chat;
 const prefix_cache_mod = @import("prefix_cache.zig");
 const metrics_mod = @import("metrics.zig");
 const model_registry_mod = @import("model_registry.zig");
@@ -842,9 +842,9 @@ test "the admission pass respells a waiting prompt as its conversation's record 
     var name: std.ArrayList(u8) = .empty;
     for (".\n\n") |b| {
         var buf: [4]u8 = undefined;
-        try name.appendSlice(arena_state.allocator(), buf[0..try std.unicode.utf8Encode(tok.byte_to_unicode[b], &buf)]);
+        try name.appendSlice(arena_state.allocator(), buf[0..try std.unicode.utf8Encode(tok.byteToUnicode(b), &buf)]);
     }
-    try tok.id_to_token.put(merged, name.items);
+    try tok.addTestIdToToken(merged, name.items);
     const record = [_]u32{ 256, 'h', 'i', 257, 256, 'o', 'k', '.', '\n', '\n', 'd', 'o', 'n', 'e' };
     const prompt = [_]u32{ 256, 'h', 'i', 257, 256, 'o', 'k', merged, 'd', 'o', 'n', 'e', 257, 256, 'n', 'e', 'x', 't' };
 
@@ -939,9 +939,9 @@ test "admission respells a #640 media slot against a text-only record, shifts me
     var name: std.ArrayList(u8) = .empty;
     for (".\n\n") |b| {
         var buf: [4]u8 = undefined;
-        try name.appendSlice(arena_state.allocator(), buf[0..try std.unicode.utf8Encode(tok.byte_to_unicode[b], &buf)]);
+        try name.appendSlice(arena_state.allocator(), buf[0..try std.unicode.utf8Encode(tok.byteToUnicode(b), &buf)]);
     }
-    try tok.id_to_token.put(merged, name.items);
+    try tok.addTestIdToToken(merged, name.items);
 
     const img_tok: u32 = 500;
     const vis_start: u32 = 501;
@@ -1087,9 +1087,9 @@ test "admission respells a Turn 3 multi-image slot across image 1 against a Turn
     var name: std.ArrayList(u8) = .empty;
     for (".\n\n") |b| {
         var buf: [4]u8 = undefined;
-        try name.appendSlice(arena_state.allocator(), buf[0..try std.unicode.utf8Encode(tok.byte_to_unicode[b], &buf)]);
+        try name.appendSlice(arena_state.allocator(), buf[0..try std.unicode.utf8Encode(tok.byteToUnicode(b), &buf)]);
     }
-    try tok.id_to_token.put(merged, name.items);
+    try tok.addTestIdToToken(merged, name.items);
 
     const img_tok: u32 = 500;
     const vis_start: u32 = 501;

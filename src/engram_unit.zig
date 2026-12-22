@@ -14,6 +14,7 @@ pub const log = @import("log.zig");
 pub const unit_split = @import("unit_split.zig");
 pub const unit_call = @import("unit_call.zig");
 pub const engram_backend = @import("engram_backend.zig");
+pub const text_chat_backend = struct {};
 pub const engine_backend = struct {};
 pub const arch_registry_test = struct {};
 

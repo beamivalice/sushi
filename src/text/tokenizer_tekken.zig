@@ -2,11 +2,10 @@
 const std = @import("std");
 const unicode = @import("tokenizer_unicode.zig");
 const utf8 = @import("utf8_seq.zig");
+const tokenizer_types = @import("tokenizer_types.zig");
 const Allocator = std.mem.Allocator;
 
-pub const pattern =
-    \\[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]*[\p{Ll}\p{Lm}\p{Lo}\p{M}]+|[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]+[\p{Ll}\p{Lm}\p{Lo}\p{M}]*|\p{N}{1,3}(?=(?:\p{N}{3})*(?!\p{N}))|\p{N}{1,2}| ?[^\s\p{L}\p{N}]+[\r\n/]*|\s*[\r\n]+|\s+(?!\S)|\s+
-;
+pub const pattern = tokenizer_types.tekken_pattern;
 
 const File = struct {
     config: struct {

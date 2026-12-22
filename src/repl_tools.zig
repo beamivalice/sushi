@@ -2,7 +2,7 @@
 //! confined file reads, image viewing, and — when the user turns editing on — file writes.
 
 const std = @import("std");
-const regex = @import("text/regex.zig");
+const regex = @import("text_chat.zig").regex;
 const workspace_fs = @import("workspace_fs.zig");
 const expectError = @import("test_expect.zig").expectError;
 

@@ -22,6 +22,9 @@ const server_api_call = @import("server_api_call.zig");
 const server_api_exports = @import("server_api_exports.zig");
 const host_call = @import("host_call.zig");
 const host_exports = @import("host_exports.zig");
+const text_chat = @import("text_chat.zig");
+const text_chat_call = @import("text_chat_call.zig");
+const text_chat_exports = @import("text_chat_exports.zig");
 const http_conn = @import("http_conn.zig");
 const expectError = @import("test_expect.zig").expectError;
 
@@ -526,4 +529,71 @@ test "err_name: centralized Known binary-search lookup round-trips every Known e
     const empty_set_res = err_name.toErrorSet(error{}, "AnyError");
     try std.testing.expectEqual(error.EngineFailed, empty_set_res);
     try std.testing.expectEqualStrings("AnyError", err_name.last());
+}
+
+test "text_chat cross-unit ABI: verifySigs, layout parity, and text/template/grammar error marshaling" {
+    comptime {
+        unit_call.verifySigs(text_chat_call.Sigs, text_chat_exports.fns);
+    }
+
+    // Representative text, template, tokenizer, schema, regex, and protocol errors crossing `text_chat.o`.
+    for ([_]struct { name: []const u8, err: anyerror }{
+        .{ .name = "ChatTemplateInvalid", .err = error.ChatTemplateInvalid },
+        .{ .name = "ChatTemplateUnusable", .err = error.ChatTemplateUnusable },
+        .{ .name = "ChatRoleUnknown", .err = error.ChatRoleUnknown },
+        .{ .name = "ChatTaskUnsupported", .err = error.ChatTaskUnsupported },
+        .{ .name = "ChatNeedsUserTurn", .err = error.ChatNeedsUserTurn },
+        .{ .name = "ContinuationDropsThought", .err = error.ContinuationDropsThought },
+        .{ .name = "InvalidTokenizerConfig", .err = error.InvalidTokenizerConfig },
+        .{ .name = "InvalidTokenizerJson", .err = error.InvalidTokenizerJson },
+        .{ .name = "UnsupportedTekkenConfig", .err = error.UnsupportedTekkenConfig },
+        .{ .name = "InvalidSchema", .err = error.InvalidSchema },
+        .{ .name = "GrammarRejected", .err = error.GrammarRejected },
+        .{ .name = "InvalidProtocolTransition", .err = error.InvalidProtocolTransition },
+        .{ .name = "InvalidProtocolPayload", .err = error.InvalidProtocolPayload },
+        .{ .name = "UnsupportedPhase", .err = error.UnsupportedPhase },
+        .{ .name = "InvalidPattern", .err = error.InvalidPattern },
+        .{ .name = "UnsupportedConstruct", .err = error.UnsupportedConstruct },
+        .{ .name = "RegexTooDeep", .err = error.RegexTooDeep },
+        .{ .name = "TemplateSyntax", .err = error.TemplateSyntax },
+        .{ .name = "TemplateRuntime", .err = error.TemplateRuntime },
+        .{ .name = "TemplateRaised", .err = error.TemplateRaised },
+    }) |tc| {
+        try std.testing.expectEqual(tc.err, err_name.toError(tc.name));
+    }
+
+    // Smoke-check value/handle round-trips through `text_chat` facade.
+    var tok = text_chat.tokenizer.Tokenizer.initEmpty(std.testing.allocator);
+    defer text_chat.tokenizer.deinitTestTokenizer(&tok);
+    try tok.addTestToken(1, "hello");
+    try std.testing.expectEqual(@as(usize, 2), tok.definedVocabSize());
+
+    // Speller round-trip via C-ABI `tokenizer_isAddedId` + `tokenizer_spellDecodeInto` (including TokenWithoutText).
+    const sp = tok.speller();
+    var spell_buf = std.ArrayList(u8).empty;
+    defer spell_buf.deinit(std.testing.allocator);
+    try sp.decode(sp.ctx, std.testing.allocator, &.{1}, &spell_buf);
+    try std.testing.expectEqualStrings("hello", spell_buf.items);
+    try expectError(error.TokenWithoutText, sp.decode(sp.ctx, std.testing.allocator, &.{999}, &spell_buf));
+
+    // `tokenBytes_init` OOM safety: every fail_index must clean up without double-free or leak.
+    for (0..12) |fail_idx| {
+        var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = fail_idx });
+        if (text_chat.token_mask.TokenBytes.init(failing.allocator(), &.{ "{", "}", null }, 2)) |tb_val| {
+            var tb = tb_val;
+            tb.deinit();
+            break;
+        } else |e| {
+            try std.testing.expectEqual(error.OutOfMemory, e);
+        }
+    }
+
+    var tc_cache = text_chat.tokenize_cache.TokenizeCache.init(std.testing.allocator, 4);
+    defer tc_cache.deinit();
+    try std.testing.expectEqual(@as(usize, 0), tc_cache.entryCount());
+
+    const prev_auto = text_chat.reply.getToolAutocorrect();
+    defer text_chat.reply.setToolAutocorrect(prev_auto);
+    text_chat.reply.setToolAutocorrect(false);
+    try std.testing.expect(!text_chat.reply.getToolAutocorrect());
 }
