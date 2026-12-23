@@ -1240,11 +1240,10 @@ pub fn prepareRequestMediaTarget(
     ids: *[]u32,
     ctx_limit: usize,
 ) !MediaOutcome {
+    defer media_decode_ns = 0;
     var flat = try flattenMedia(allocator, messages);
     defer flat.deinit(allocator);
     if (flat.images.len == 0 and flat.videos.len == 0 and !flat.has_audio) return .{ .ready = .{} };
-    media_decode_ns = 0;
-    defer media_decode_ns = 0;
     const config = target.config;
     var placed = switch (try placeRequestMediaTarget(allocator, target, messages, flat, ids.*)) {
         .placed => |p| p,
@@ -5536,7 +5535,22 @@ test "request_media: placeRequestMediaTarget accepts null tokenizer, addAudio re
         .refused => return error.ExpectedPlaced,
     }
 
-    // 2. prepareRequestMediaTarget refusal must not leak thread-local media_decode_ns into the next request.
+    // 2. prepareRequestMediaTarget preserves pre-accumulated parse-time media_decode_ns on .ready
+    //    and clears thread-local media_decode_ns on .refused so it never leaks to the next request.
+    media_decode_ns = 98_765;
+    var ok_ids = try a.dupe(u32, &ids);
+    defer a.free(ok_ids);
+    const ok_out = try prepareRequestMediaTarget(a, .{ .config = &cfg, .tokenizer = null, .has_vision_encoder = true }, &msgs, &ok_ids, 1024);
+    switch (ok_out) {
+        .ready => |*r| {
+            var prep = r.*;
+            defer prep.deinit(a);
+            try std.testing.expectEqual(@as(u64, 98_765), prep.deferred.?.decode_ns);
+        },
+        .refused => return error.ExpectedReady,
+    }
+    try std.testing.expectEqual(@as(u64, 0), media_decode_ns);
+
     media_decode_ns = 123_456;
     const bad_img = chat_mod.ImageData{ .pixels = "not-a-valid-image", .width = 32, .height = 32, .grid_h = 2, .grid_w = 2, .undecoded = true };
     const bad_msgs = [_]chat_mod.Message{.{ .role = "user", .content = "", .images = &.{bad_img} }};
