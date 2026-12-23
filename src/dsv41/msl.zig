@@ -783,7 +783,8 @@ pub const k = struct {
         \\
     ;
     /// `unpack_f16` `MODE == 2` (`NVFP4 E2M1 x E4M3 -> half` bit-exact) 1-pass `half x half` NAX `KT=32` body.
-    /// Zero `alloca` (macro softmax/epilogue), `QSAFE` prologue rescale (`|Q| > 16384 -> 16384`), `17,472 B` TG.
+    /// Zero `alloca` (macro softmax/epilogue), `QSAFE` prologue rescale (`|Q| > 16384 -> 16384`),
+    /// `KSAFE` window-tile power-of-2 rescale (`|u| > 32768 -> <=16384`), `17,472 B` TG.
     pub fn attnNaxFp4U16Source(comptime is_decode: bool, comptime split_k: bool, comptime use_fc: bool, comptime is_span: bool) [:0]const u8 {
         return "if (MODE == 2) {\n" ++ ATTN_NAX_FP4_U16_SOFTMAX_MACROS ++
             \\  const uint tid = thread_index_in_threadgroup, sg = simdgroup_index_in_threadgroup;
@@ -937,41 +938,102 @@ pub const k = struct {
             \\      const auto u11 = (QS > 1 && k1 < win_hi) ? dsv41_ld8(keys + ro1 + kd1) : z8;
             \\      const auto u12 = (QS > 1 && k2 < win_hi) ? dsv41_ld8(keys + ro2 + kd1) : z8;
             \\      const auto u13 = (QS > 1 && k3 < win_hi) ? dsv41_ld8(keys + ro3 + kd1) : z8;
+            \\      float lm0 = 0.0f, lm1 = 0.0f;
+            \\      #pragma clang loop unroll(full)
+            \\      for (int j = 0; j < 8; ++j) {
+            \\        const float v0 = float(u00[j]), v1 = float(u01[j]), v2 = float(u02[j]), v3 = float(u03[j]);
+            \\        if (metal::isfinite(v0)) lm0 = metal::max(lm0, metal::abs(v0));
+            \\        if (metal::isfinite(v1)) lm0 = metal::max(lm0, metal::abs(v1));
+            \\        if (metal::isfinite(v2)) lm0 = metal::max(lm0, metal::abs(v2));
+            \\        if (metal::isfinite(v3)) lm0 = metal::max(lm0, metal::abs(v3));
+            \\        if (QS > 1) {
+            \\          const float w0 = float(u10[j]), w1 = float(u11[j]), w2 = float(u12[j]), w3 = float(u13[j]);
+            \\          if (metal::isfinite(w0)) lm1 = metal::max(lm1, metal::abs(w0));
+            \\          if (metal::isfinite(w1)) lm1 = metal::max(lm1, metal::abs(w1));
+            \\          if (metal::isfinite(w2)) lm1 = metal::max(lm1, metal::abs(w2));
+            \\          if (metal::isfinite(w3)) lm1 = metal::max(lm1, metal::abs(w3));
+            \\        }
+            \\      }
+            \\      lm0 = metal::simd_max(lm0);
+            \\      const bool k_ov0 = (lm0 > 32768.0f) && metal::isfinite(lm0);
+            \\      const float ks0 = k_ov0 ? metal::exp2(metal::floor(metal::log2(16384.0f / lm0))) : 1.0f;
+            \\      const float inv_ks0 = k_ov0 ? (1.0f / ks0) : 1.0f;
+            \\      float ks1 = 1.0f, inv_ks1 = 1.0f;
+            \\      bool k_ov1 = false;
+            \\      if (QS > 1) {
+            \\        lm1 = metal::simd_max(lm1);
+            \\        k_ov1 = (lm1 > 32768.0f) && metal::isfinite(lm1);
+            \\        ks1 = k_ov1 ? metal::exp2(metal::floor(metal::log2(16384.0f / lm1))) : 1.0f;
+            \\        inv_ks1 = k_ov1 ? (1.0f / ks1) : 1.0f;
+            \\      }
+            \\      threadgroup float* sv_sp = sp + int(sg) * 512 + int(lane) * 16;
             \\      auto s_ct = qk_op.template get_destination_cooperative_tensor<qa_t, kb_t, float>();
             \\      #pragma clang loop unroll(full)
             \\      for (int i = 0; i < 16; ++i) s_ct[i] = 0.0f;
             \\      #pragma clang loop unroll(full)
             \\      for (int j = 0; j < 4; ++j) {
-            \\        kb[j] = half(u00[j]); kb[4 + j] = half(u01[j]); kb[8 + j] = half(u02[j]); kb[12 + j] = half(u03[j]);
-            \\        kb[16 + j] = half(u00[4 + j]); kb[20 + j] = half(u01[4 + j]); kb[24 + j] = half(u02[4 + j]); kb[28 + j] = half(u03[4 + j]);
+            \\        kb[j] = half(float(u00[j]) * ks0); kb[4 + j] = half(float(u01[j]) * ks0);
+            \\        kb[8 + j] = half(float(u02[j]) * ks0); kb[12 + j] = half(float(u03[j]) * ks0);
+            \\        kb[16 + j] = half(float(u00[4 + j]) * ks0); kb[20 + j] = half(float(u01[4 + j]) * ks0);
+            \\        kb[24 + j] = half(float(u02[4 + j]) * ks0); kb[28 + j] = half(float(u03[4 + j]) * ks0);
             \\      }
             \\      qk_op.run(qa0, kb, s_ct);
+            \\      if (k_ov0) {
+            \\        #pragma clang loop unroll(full)
+            \\        for (int i = 0; i < 16; ++i) s_ct[i] *= inv_ks0;
+            \\      }
             \\      if (QS > 1) {
             \\        #pragma clang loop unroll(full)
             \\        for (int j = 0; j < 4; ++j) {
-            \\          kb[j] = half(u10[j]); kb[4 + j] = half(u11[j]); kb[8 + j] = half(u12[j]); kb[12 + j] = half(u13[j]);
-            \\          kb[16 + j] = half(u10[4 + j]); kb[20 + j] = half(u11[4 + j]); kb[24 + j] = half(u12[4 + j]); kb[28 + j] = half(u13[4 + j]);
+            \\          kb[j] = half(float(u10[j]) * ks1); kb[4 + j] = half(float(u11[j]) * ks1);
+            \\          kb[8 + j] = half(float(u12[j]) * ks1); kb[12 + j] = half(float(u13[j]) * ks1);
+            \\          kb[16 + j] = half(float(u10[4 + j]) * ks1); kb[20 + j] = half(float(u11[4 + j]) * ks1);
+            \\          kb[24 + j] = half(float(u12[4 + j]) * ks1); kb[28 + j] = half(float(u13[4 + j]) * ks1);
             \\        }
-            \\        qk_op.run(qa1, kb, s_ct);
+            \\        if (k_ov1) {
+            \\          #pragma clang loop unroll(full)
+            \\          for (int i = 0; i < 16; ++i) { sv_sp[i] = s_ct[i]; s_ct[i] = 0.0f; }
+            \\          qk_op.run(qa1, kb, s_ct);
+            \\          #pragma clang loop unroll(full)
+            \\          for (int i = 0; i < 16; ++i) s_ct[i] = sv_sp[i] + s_ct[i] * inv_ks1;
+            \\        } else {
+            \\          qk_op.run(qa1, kb, s_ct);
+            \\        }
             \\      }
             \\      DSV41_U16_SOFTMAX_2B18K(s_ct, valid_mask, scale_hh);
             \\      #pragma clang loop unroll(full)
             \\      for (int j = 0; j < 4; ++j) {
-            \\        vb[0 + j]  = half(u00[j]); vb[8 + j]  = half(u00[4 + j]);
-            \\        vb[4 + j]  = half(u01[j]); vb[12 + j] = half(u01[4 + j]);
-            \\        vb[16 + j] = half(u02[j]); vb[24 + j] = half(u02[4 + j]);
-            \\        vb[20 + j] = half(u03[j]); vb[28 + j] = half(u03[4 + j]);
+            \\        vb[0 + j]  = half(float(u00[j]) * ks0); vb[8 + j]  = half(float(u00[4 + j]) * ks0);
+            \\        vb[4 + j]  = half(float(u01[j]) * ks0); vb[12 + j] = half(float(u01[4 + j]) * ks0);
+            \\        vb[16 + j] = half(float(u02[j]) * ks0); vb[24 + j] = half(float(u02[4 + j]) * ks0);
+            \\        vb[20 + j] = half(float(u03[j]) * ks0); vb[28 + j] = half(float(u03[4 + j]) * ks0);
             \\      }
-            \\      pv_op.run(pa, vb, of0);
+            \\      if (k_ov0) {
+            \\        #pragma clang loop unroll(full)
+            \\        for (int i = 0; i < 16; ++i) { sv_sp[i] = of0[i]; of0[i] = 0.0f; }
+            \\        pv_op.run(pa, vb, of0);
+            \\        #pragma clang loop unroll(full)
+            \\        for (int i = 0; i < 16; ++i) of0[i] = sv_sp[i] + of0[i] * inv_ks0;
+            \\      } else {
+            \\        pv_op.run(pa, vb, of0);
+            \\      }
             \\      if (QS > 1) {
             \\        #pragma clang loop unroll(full)
             \\        for (int j = 0; j < 4; ++j) {
-            \\          vb[0 + j]  = half(u10[j]); vb[8 + j]  = half(u10[4 + j]);
-            \\          vb[4 + j]  = half(u11[j]); vb[12 + j] = half(u11[4 + j]);
-            \\          vb[16 + j] = half(u12[j]); vb[24 + j] = half(u12[4 + j]);
-            \\          vb[20 + j] = half(u13[j]); vb[28 + j] = half(u13[4 + j]);
+            \\          vb[0 + j]  = half(float(u10[j]) * ks1); vb[8 + j]  = half(float(u10[4 + j]) * ks1);
+            \\          vb[4 + j]  = half(float(u11[j]) * ks1); vb[12 + j] = half(float(u11[4 + j]) * ks1);
+            \\          vb[16 + j] = half(float(u12[j]) * ks1); vb[24 + j] = half(float(u12[4 + j]) * ks1);
+            \\          vb[20 + j] = half(float(u13[j]) * ks1); vb[28 + j] = half(float(u13[4 + j]) * ks1);
             \\        }
-            \\        pv_op.run(pa, vb, of1);
+            \\        if (k_ov1) {
+            \\          #pragma clang loop unroll(full)
+            \\          for (int i = 0; i < 16; ++i) { sv_sp[i] = of1[i]; of1[i] = 0.0f; }
+            \\          pv_op.run(pa, vb, of1);
+            \\          #pragma clang loop unroll(full)
+            \\          for (int i = 0; i < 16; ++i) of1[i] = sv_sp[i] + of1[i] * inv_ks1;
+            \\        } else {
+            \\          pv_op.run(pa, vb, of1);
+            \\        }
             \\      }
             \\    }
             \\  }
