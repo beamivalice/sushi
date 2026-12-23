@@ -323,6 +323,18 @@ pub fn stubSettingsFit(config: *const model.ModelConfig) model_settings.Fit {
     return settingsFitWith(config, true);
 }
 
+pub fn kvFormat(config: *const model.ModelConfig) ?[]const u8 {
+    const tag = arch_config.tagOf(config) orelse return null;
+    const format = vtable.get(tag).flags.kv_format orelse return null;
+    return format(config);
+}
+
+/// Stamp the physical layout before sizing the load. An omitted flag may differ from engine_default.
+pub fn configureKv(config: *model.ModelConfig, flag: ?kv_quant.KVQuantConfig) void {
+    const tag = arch_config.tagOf(config) orelse return;
+    if (vtable.get(tag).flags.configure_kv) |f| f(config, flag orelse config.overrides.kv_quant);
+}
+
 /// The `kv_quant` spellings this arch's cache stores when it stores fewer than all of them; empty = every width.
 fn kvQuantChoices(config: *const model.ModelConfig) []const []const u8 {
     const tag = arch_config.tagOf(config) orelse return &.{};
@@ -485,18 +497,23 @@ test "deepseek_v41 refuses the launch flags it cannot act on, and ignores a mode
     var dsv41 = model.ModelConfig{ .model_type = "deepseek_v41" };
     const qwen4 = model.ModelConfig{ .model_type = "qwen4_exp" };
     try testing.expect(archFlagRefusal(&dsv41, .{}) == null);
+    try testing.expect(archFlagRefusal(&dsv41, .{ .kv_quant = true }) == null);
     const all = LaunchFlagUse{ .kv_quant = true, .qwen_gdn_16 = true, .mtp_head_kv_quant = true };
     try testing.expect(archFlagRefusal(&qwen4, all) == null);
     for ([_]struct { use: LaunchFlagUse, why: []const u8 }{
-        .{ .use = .{ .kv_quant = true }, .why = "--kv-quant has no effect on deepseek_v41: its compressed state is stored as the QAT round trips left it, so there is no KV cache to quantize; drop the flag" },
         .{ .use = .{ .qwen_gdn_16 = true }, .why = "--qwen-gdn has no effect on deepseek_v41: it has no GatedDeltaNet layers; drop the flag" },
         .{ .use = .{ .mtp_head_kv_quant = true }, .why = "--mtp-head-kv-quant has no effect on deepseek_v41: its DSpark stages keep their own windows; drop the flag" },
     }) |c| {
         try testing.expectEqualStrings(c.why, archFlagRefusal(&dsv41, c.use) orelse return error.TestExpectedRefusal);
     }
+    try testing.expect(kvQuantRequestRefusal(&dsv41, kv_quant.KVQuantConfig.symI8()) == null);
+    try testing.expect(kvQuantRequestRefusal(&dsv41, kv_quant.KVQuantConfig.affine(8)) != null);
+    try testing.expect(kvQuantRequestRefusal(&dsv41, kv_quant.KVQuantConfig.affine(4)) != null);
+    try testing.expect(kvQuantRequestRefusal(&dsv41, kv_quant.KVQuantConfig.affine(6)) != null);
+    try testing.expect(kvQuantRequestRefusal(&dsv41, .dense) != null);
     try testing.expect(settingsKvQuantIgnoredLine(&dsv41) == null);
-    dsv41.overrides.kv_quant = kv_quant.KVQuantConfig.affine(8);
-    try testing.expectEqualStrings("model-settings.json kv_quant is ignored on deepseek_v41 (no KV cache to quantize)", settingsKvQuantIgnoredLine(&dsv41).?);
+    dsv41.overrides.kv_quant = kv_quant.KVQuantConfig.symI8();
+    try testing.expect(settingsKvQuantIgnoredLine(&dsv41) == null);
     try testing.expect(settingsKvQuantIgnoredLine(&qwen4) == null);
 }
 

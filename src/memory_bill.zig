@@ -710,6 +710,7 @@ fn applyBillOptions(
     server_state.shared().server_config.max_context_size = opts.ctx_size;
     server_state.shared().max_concurrent_flag = opts.max_concurrent;
     server_state.shared().configured_kv_quant = opts.kv_quant_flag;
+    arch_flags.configureKv(config, opts.kv_quant_flag);
     server_state.shared().configured_mtp = opts.mtp_flag;
     settings_resolve.shared().launch.prefill_chunk_max = opts.prefill_chunk_max;
     settings_resolve.shared().launch.prefill_chunk_min = opts.prefill_chunk_min;
@@ -1507,7 +1508,7 @@ pub fn compute(
 
     const kv_cfg = bills_policy.configuredKvQuantFor(&config);
     const kv_bits = bills_policy.defaultKvBits(&config);
-    const kv_name: []const u8 = if (arch_config.fact(&config, "own_kv_state")) "own" else kv_cfg.wireName();
+    const kv_name = arch_flags.kvFormat(&config) orelse if (arch_config.fact(&config, "own_kv_state")) "own" else kv_cfg.wireName();
 
     var model_type_owned: ?[]u8 = try allocator.dupe(u8, config.model_type);
     errdefer if (model_type_owned) |s| allocator.free(s);

@@ -40,7 +40,7 @@ DeepSeek-V4.1 defaults to **Sushi Cooler** (`static_ledger != null`), billed thr
   - Engram host RAM (`arch.residentExtra`): 0.57 GB default below 256 GiB (1M rows, SSD scales); 3.76 GB default on `>= 256 GiB` (4M rows, resident packed scales).
   - Streamed expert scratch (omitted when fully resident): union workspace (one widest layer's 384 experts: ~3.70 GB at 1.75 bpw, ~5.37 GB at 2.7 bpw, ~7.2 GB native FP4), bounce + selected (~0.60 GB), kept scales (~0.68 GB host RAM on STQ Cooler).
   - Expert cache: remaining budget split across the 40 layers. Without `expert_cache_profile.json`, every layer gets equal bytes split across rate-group pools; with a profile ([pack-format](pack-format.md#expert-cache-profile)), decode-hot layers (0, 1, 19, 23) receive more slots and steadier layers (16, 25) fewer at identical total bytes.
-- **Per-request state:** `890 B/token` (~0.93 GB at 1M tokens) plus fixed window rings (`128 × 512 × 2 B` × 40 layers), open pooling groups, DSpark stage windows + `ring_slack`, and (when `--loop` is active) `loopExtraRingBytesWith`. Reported in `/props` (`memory.kv_cache_bytes` and `memory.ledger`) and `/metrics` (`state_bytes`).
+- **Per-request state:** `890 B/token` by default or `1610 B/token` with `--kv-quant 8` (2.5 compressed rows per token grow from 288 to 576 bytes each, with unchanged index keys), plus fixed window rings (`128 × 512 × 2 B` × 40 layers), open pooling groups, DSpark stage windows + `ring_slack`, and (when `--loop` is active) `loopExtraRingBytesWith`. Reported in `/props` (`memory.kv_cache_bytes` and `memory.ledger`) and `/metrics` (`state_bytes`).
 
 ### Automatic RAM-tier defaults (`src/billing/budget.zig`)
 

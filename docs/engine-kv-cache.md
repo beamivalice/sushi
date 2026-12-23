@@ -21,7 +21,7 @@ Index: [AGENTS.md](../AGENTS.md#docs-index). Related: [engine-prefix-cache](engi
 - **Flag & precedence**: `--kv-quant 8|6|4|16` (`16` / `off` / `0` = dense BF16; `KvCacheChoice.resolve`): per-request `kv_quant` (`parseKvQuantOverride`, supported on all generation endpoints including `/v1/completions`) > `--kv-quant` > `model-settings.json` `kv_quant` > `kv8` default. `kld capture|compare` teachers stay dense; the Qwen4 MTP head KV stays dense unless `--mtp-head-kv-quant` is passed.
 - **Per-arch KV width rules**:
   - **Mistral 5 (`mistral5`)**: requires `kv8` (`--kv-quant 8` only) for its `sym_i8_gs16` DSA cache; its MTP head KV defaults to `sym_i8_gs16` (`src/mistral5/mistral5_flags.zig`).
-  - **Step-5 (`step5_vl`)**: supports `kv8`/`kv6`/`kv4`/`off` on 64-aligned `head_dim`; **DeepSeek-V4.1 (`deepseek_v41`)** has no KV cache to quantize and refuses `--kv-quant`.
+  - **Step-5 (`step5_vl`)**: supports `kv8`/`kv6`/`kv4`/`off` on 64-aligned `head_dim`; **DeepSeek-V4.1 (`deepseek_v41`)**: defaults to stock NVFP4 compressed KV (`288 B/row`) when `--kv-quant` is omitted, accepts explicit `--kv-quant 8` (`sym_i8_gs16`, `576 B/row`, f16 scales; skips FP4 QAT on `comp` KV unless `SUSHI_DSV41_I8_KEEP_FP4_QAT=1`), and refuses `4`/`6`/`off`/`16`.
 
 ## The kv-quant contract
 

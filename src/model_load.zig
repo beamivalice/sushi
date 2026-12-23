@@ -509,6 +509,7 @@ pub fn doLoadOnInferenceThread(sch: *Scheduler, params: anytype) !void {
         log.err("{s}\n", .{r.line});
         return r.err;
     }
+    @import("arch/flags.zig").configureKv(params.config, params.kv_quant);
     settings.stampLoopAvailability(sch.io, params.config, params.model_dir);
     settings.logIgnoredSettings(params.config);
     var refusal_buf: [640]u8 = undefined;

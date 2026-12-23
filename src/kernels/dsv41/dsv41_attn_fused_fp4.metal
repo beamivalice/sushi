@@ -51,6 +51,16 @@ for (int t0 = 0; t0 < total; t0 += KT) {
     const int src = source_row(c * 8 + fm);
     if (src < -1) {
       const size_t row = size_t(-2 - src);
+#ifdef DSV41_SYM_I8
+      #pragma clang loop unroll(full)
+      for (int d = 0; d < DT_CAP; ++d) {
+        if (d >= DT) break;
+        const int ch = d0 + d * 8 + fn;
+        const float sc = float(cscales[row * (D / G) + ch / G]);
+        kv[c][d].thread_elements()[0] = T(float(as_type<char>(ccodes[row * D + ch])) * sc);
+        kv[c][d].thread_elements()[1] = T(float(as_type<char>(ccodes[row * D + ch + 1])) * sc);
+      }
+#else
       const device uint8_t* code_row = ccodes + row * (D / 2);
       const device uint8_t* scale_row = cscales + row * (D / G);
       #pragma clang loop unroll(full)
@@ -65,6 +75,7 @@ for (int t0 = 0; t0 < total; t0 += KT) {
         kv[c][d].thread_elements()[0] = static_cast<T>((c0n & 8u) ? -v0 : v0);
         kv[c][d].thread_elements()[1] = static_cast<T>((c1n & 8u) ? -v1 : v1);
       }
+#endif
     } else {
       const device T* rp = (src >= 0) ? (keys + size_t(src) * D + d0) : nullptr;
       #pragma clang loop unroll(full)

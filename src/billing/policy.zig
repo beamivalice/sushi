@@ -72,9 +72,9 @@ pub fn kvCacheFor(config: *const model_mod.ModelConfig) trunk.KvCacheChoice {
     return kvCacheForLaunch(config, launch_state.shared().configured_kv_quant);
 }
 
-/// `kvCacheFor` under a given launch choice. deepseek_v41 keeps its own compressed state; `--kv-quant` has nothing to quantize.
+/// `kvCacheFor` under a given launch choice. An arch with its own storage opts in only on an explicit choice.
 pub fn kvCacheForLaunch(config: *const model_mod.ModelConfig, flag: ?trunk.KVQuantConfig) trunk.KvCacheChoice {
-    if (arch_config.fact(config, "own_kv_state")) return .{ .config = .dense, .source = .default };
+    if (flag == null and config.overrides.kv_quant == null and arch_config.fact(config, "own_kv_state")) return .{ .config = .dense, .source = .default };
     return trunk.KvCacheChoice.resolve(flag, config.overrides.kv_quant);
 }
 

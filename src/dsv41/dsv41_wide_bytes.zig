@@ -203,7 +203,7 @@ fn passHeld(t: *Tally, c: anytype, li: usize, rows: u64, p0: u64) void {
     for (0..li + 1) |l| {
         if (c.ratios[l] == 0) continue;
         const groups = groupsOf(rows, c.ratios[l]);
-        if (c.isKvSource(l)) packedRows(t, groups, c.head_dim, 16);
+        if (c.isKvSource(l)) compRows(t, c, groups);
         if (c.isOwner(l)) packedRows(t, groups, c.index_head_dim, 32);
     }
     if (c.trunk_dec != null) {
@@ -228,6 +228,12 @@ fn passHeld(t: *Tally, c: anytype, li: usize, rows: u64, p0: u64) void {
 fn openGroup(t: *Tally, c: anytype, l: usize) void {
     const r: u64 = c.ratios[l];
     if (r > 1 and c.isKvSource(l)) t.t(2, (r - 1) * c.head_dim * f32b);
+}
+
+fn compRows(t: *Tally, c: anytype, n: u64) void {
+    if (!c.comp_i8) return packedRows(t, n, c.head_dim, 16);
+    t.t(1, n * c.head_dim);
+    t.t(1, n * c.head_dim / c.comp_i8_group * 2);
 }
 
 /// FP4 codes `[n, w/2]` and one scale byte per `group`.
@@ -461,7 +467,8 @@ pub fn attention(c: anytype, li: usize, L: u64, p0: u64) u64 {
         const nc = (p0 + L) / r;
         const K_max = @min(@as(u64, c.index_topk), nc);
         const nc_eff = @min(nc, @min(default_hoist_fp4_max_nc, (L * @as(u64, c.index_topk)) / 4));
-        const hb: u64 = if (L > 16 and c.index_topk > 0 and nc_eff > 0)
+        // `sym_i8` attends directly on stored int8 KV with zero hoisting allocation.
+        const hb: u64 = if (!c.comp_i8 and L > 16 and c.index_topk > 0 and nc_eff > 0)
             pool_class.poolBytes(@intCast(nc_eff * hd * act))
         else
             0;
@@ -578,7 +585,7 @@ fn compress(t: *Tally, c: anytype, li: usize, L: u64) void {
         packedRows(t, g, c.index_head_dim, 32);
     }
     t.t(1, g * hd * act);
-    packedRows(t, g, hd, 16);
+    compRows(t, c, g);
 }
 
 /// One span's scope at its heads' end: the window band, the indexer's scores against every key (or one tile of a

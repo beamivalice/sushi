@@ -254,6 +254,8 @@ fn buildFlags(comptime Mod: type, comptime host_only: bool) vtable.FlagsVTable {
         .engram_kind = if (@hasDecl(F, "engramKind")) &F.engramKind else null,
         .refusal = if (@hasDecl(F, "refusal")) &F.refusal else null,
         .mtp_depth_cap = if (@hasDecl(F, "mtpDepthCap")) &F.mtpDepthCap else null,
+        .kv_format = if (@hasDecl(F, "kvFormat")) &F.kvFormat else null,
+        .configure_kv = if (@hasDecl(F, "configureKv")) &F.configureKv else null,
         .kv_quant_choices = if (@hasDecl(F, "kv_quant_choices")) &F.kv_quant_choices else &.{},
         .settings_kv_quant_ignored = if (@hasDecl(F, "settings_kv_quant_ignored")) F.settings_kv_quant_ignored else null,
         .mtp_off_line = if (@hasDecl(F, "mtp_off_line")) F.mtp_off_line else null,

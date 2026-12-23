@@ -781,7 +781,7 @@ pub const Fit = struct {
     head_streams: bool = true,
     /// The pack's experts are STQ, the only stream with an expert prefetcher.
     stq_experts: bool = true,
-    /// The arch has an expert prefetcher (`arch/admission.zig` `ExpertStreamTraits.prefetch`). It keeps no KV cache either.
+    /// The arch has an expert prefetcher (`arch/admission.zig` `ExpertStreamTraits.prefetch`).
     prefetch: bool = false,
     engram_geometry: @import("engram_store_types.zig").CacheGeometry = .{},
     has_engram: bool = false,
@@ -881,7 +881,7 @@ pub fn unavailable(key: []const u8, fit: Fit) ?[]const u8 {
         return if (fit.stq_experts) null else "This pack has no STQ experts, so there is no expert prefetcher.";
     }
     if (eql(u8, key, "vision")) return if (fit.has_vision) null else "This checkpoint has no vision tower.";
-    if (eql(u8, key, "kv_quant")) return if (special) "This model keeps no KV cache to quantize." else null;
+    if (eql(u8, key, "kv_quant")) return if (special and fit.kv_choices.len == 0) "This model keeps no KV cache to quantize." else null;
     if (eql(u8, key, "mtp")) {
         if (!fit.serves_mtp) return "This model serves without a speculative head.";
         if (!fit.mtp_head) return "This pack ships no MTP head.";

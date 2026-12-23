@@ -439,7 +439,7 @@ fn applyKldModelSettings(io: std.Io, allocator: std.mem.Allocator, config: *mode
     const saved_loop_flag = server_state.shared().loop_flag;
     defer server_state.shared().loop_flag = saved_loop_flag;
     server_state.shared().loop_flag = opts.loop;
-    kldMlbBackend().load_settings.applyModelSettings(config, model_settings_mod.overrideFor(allocator, io, opts.model_dir));
+    kldMlbBackend().load_settings.applyKldSettings(config, model_settings_mod.overrideFor(allocator, io, opts.model_dir), opts);
 }
 
 /// Resolves streaming budget for a `kld` load. When `opts.ignore_model_settings_budget` is set (layer-major
@@ -881,7 +881,7 @@ pub fn runCaptureSummary(io: std.Io, allocator: std.mem.Allocator, l: *Loaded, o
         .label = opts.label,
         .model = opts.model_dir,
         .run = opts.label,
-        .kv_cache_format = kvCacheFormat(opts.kv_quant_config),
+        .kv_cache_format = arch_flags.kvFormat(&l.config) orelse kvCacheFormat(opts.kv_quant_config),
         .inference_profile = "greedy",
         .prompt_set = opts.prompts,
         .ssd_budget_gb = capturedSsdBudgetGb(&l.config, if (opts.ssd_budget_bytes > 0) opts.ssd_budget_bytes else if (opts.weight_budget_bytes > 0) opts.weight_budget_bytes else opts.memory_budget_bytes),
@@ -1216,7 +1216,7 @@ pub fn runCompareSummary(io: std.Io, allocator: std.mem.Allocator, l: *Loaded, o
         try w.writeAll(",\n  \"fixture\": ");
         try fixture_mod.writeJsonString(w, opts.fixture);
         try w.writeAll(",\n  \"kv_cache_format\": ");
-        try fixture_mod.writeJsonString(w, kvCacheFormat(opts.kv_quant_config));
+        try fixture_mod.writeJsonString(w, arch_flags.kvFormat(&l.config) orelse kvCacheFormat(opts.kv_quant_config));
         try w.print(",\n  \"expert_pick_tolerance\": {d}", .{opts.pick_tolerance});
         try w.print(",\n  \"expert_cache_bias\": {d}", .{l.config.effectiveExpertCacheBias()});
         try writeRopeField(w, "teacher_rope", base.rope);

@@ -402,7 +402,7 @@ pub const fns = struct {
             const saved_loop_flag = runtime_state.shared().loop_flag;
             defer runtime_state.shared().loop_flag = saved_loop_flag;
             runtime_state.shared().loop_flag = opts.loop;
-            load_settings.applyModelSettings(config, model_settings_mod.overrideFor(allocator, io, opts.model_dir));
+            load_settings.applyKldSettings(config, model_settings_mod.overrideFor(allocator, io, opts.model_dir), opts);
         }
         if (opts.test_skip_warm) config.test_skip_warm = true;
         load_settings.stampLoopAvailability(io, config, opts.model_dir);

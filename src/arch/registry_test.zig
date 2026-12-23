@@ -221,7 +221,12 @@ test "arch flags: uniform MTP depth cap validation across deepseek_v41, qwen4_ex
         try testing.expectEqualStrings("--mtp-max-depth 6 is above deepseek_v41's DSpark block of 5 drafts; use 5 or lower", arch_flags.archFlagRefusal(&ds, .{ .mtp_max_depth = 6 }).?);
         try testing.expectEqualStrings("--mtp-min-depth 7 is above deepseek_v41's DSpark block of 5 drafts; use 5 or lower", arch_flags.archFlagRefusal(&ds, .{ .mtp_min_depth = 7 }).?);
         try testing.expectEqualStrings("--mtp-max-depth 6 is above deepseek_v41's DSpark block of 5 drafts; use 5 or lower", arch_flags.archFlagRefusal(&ds, .{ .mtp_min_depth = 7, .mtp_max_depth = 6 }).?);
-        try testing.expect(std.mem.startsWith(u8, arch_flags.archFlagRefusal(&ds, .{ .kv_quant = true, .mtp_max_depth = 6 }).?, "--kv-quant has no effect on deepseek_v41"));
+        try testing.expect(arch_flags.archFlagRefusal(&ds, .{ .kv_quant = true, .mtp_max_depth = 5 }) == null);
+        try testing.expect(arch_flags.kvQuantRequestRefusal(&ds, @import("../kv_quant_config.zig").KVQuantConfig.symI8()) == null);
+        try testing.expect(arch_flags.kvQuantRequestRefusal(&ds, @import("../kv_quant_config.zig").KVQuantConfig.affine(8)) != null);
+        try testing.expect(arch_flags.kvQuantRequestRefusal(&ds, @import("../kv_quant_config.zig").KVQuantConfig.affine(4)) != null);
+        try testing.expect(arch_flags.kvQuantRequestRefusal(&ds, @import("../kv_quant_config.zig").KVQuantConfig.affine(6)) != null);
+        try testing.expect(arch_flags.kvQuantRequestRefusal(&ds, .dense) != null);
         try testing.expect(arch_flags.archFlagRefusal(&ds, .{ .mtp_min_depth = 5, .mtp_max_depth = 5 }) == null);
 
         ds.setOwnConfig(Mod(.dsv41).OwnConfig{ .dspark = .{ .block = 0 } });

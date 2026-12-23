@@ -210,12 +210,13 @@ mk_model "$LIM" qw qwen4_exp
 boot --model-dir "$LIM" || { echo "[fail] boot"; exit 1; }
 S="$(get /v1/settings)"
 lim() { echo "$S" | jq -r --arg id "$1" ".models[] | select(.id == \$id) | .limits$2"; }
-check "DeepSeek keeps no KV cache: kv_quant is disabled and absent from keys" \
-    "$(echo "$S" | jq '.models[] | select(.id == "ds") | .limits.kv_quant.disabled and (.keys | index("kv_quant") == null)')"
+check "DeepSeek offers only explicit kv_quant 8" \
+    "$(echo "$S" | jq '.models[] | select(.id == "ds") | (.limits.kv_quant.choices == ["8"]) and (.keys | index("kv_quant") != null)')"
 check "a pack without STQ experts has no expert prefetcher" "$(is "$(lim ds '.ssd_prefetch.disabled')" true)"
 check "a pack with no MTP head disables mtp" "$(is "$(lim qw '.mtp.disabled')" true)"
 check "Qwen with no MTP head refuses mtp true" "$(is "$(post /v1/settings '{"model":"qw","set":{"mtp":true}}' | jq -r .error.type)" invalid_setting)"
-check "DeepSeek refuses any kv_quant" "$(is "$(post /v1/settings '{"model":"ds","set":{"kv_quant":"8"}}' | jq -r .error.type)" invalid_setting)"
+check "DeepSeek accepts kv_quant 8" "$(post /v1/settings '{"model":"ds","set":{"kv_quant":"8"}}' | jq '.ok')"
+check "DeepSeek refuses kv_quant 4" "$(is "$(post /v1/settings '{"model":"ds","set":{"kv_quant":"4"}}' | jq -r .error.type)" invalid_setting)"
 check "a removal is always accepted" "$(post /v1/settings '{"model":"qw","set":{"mtp":null,"kv_quant":null}}' | jq '.ok')"
 printf '{"%s":{"kv_quant":"4","mtp":true}}' "$LIM/glm" > "$WORK/home/.sushi/model-settings.json"
 check "a value already in the file is still reported, not refused" \
@@ -281,7 +282,7 @@ PY
     check "the boot log names the file as the source of the size" "$(grep -q 'Allocating 2.0 GB SSD for the prefix cache (model-settings.json)' "$LOG" && echo 1 || echo 0)"
     check "effective_bytes is the running tier's cap and running_tiers names it" "$(get /v1/settings | jq '.server.prefix_cache_disk_gb | (.effective_bytes == 2147483648) and (.running_tiers[0].model == "tiny") and (.running_tiers[0].cap_bytes == 2147483648)')"
     check "the loaded model reports the keys that apply and what it loaded with" \
-        "$(get /v1/settings | jq '.models[] | select(.id == "tiny") | (.loaded_with != null) and (.keys | index("kv_quant") == null) and (.keys | index("ssd_prefetch") == null) and (.limits.ssd_prefetch.disabled) and (.limits.kv_quant.disabled)')"
+        "$(get /v1/settings | jq '.models[] | select(.id == "tiny") | (.loaded_with != null) and (.keys | index("kv_quant") != null) and (.keys | index("ssd_prefetch") == null) and (.limits.ssd_prefetch.disabled) and (.limits.kv_quant.choices == ["8"])')"
     S="$(get /v1/props 2>/dev/null)"
     # The entry lands after the response; wait for the listing to show it.
     wait_entries() { for _ in $(seq 1 20); do [ "$(get /v1/prefix-cache | jq '[.namespaces[].entries] | add // 0')" -ge 1 ] && return 0; sleep 0.5; done; return 1; }

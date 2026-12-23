@@ -111,7 +111,7 @@ pub fn run(a: Allocator, io: Io, opts: kld.Options, out: *kld.Out) !void {
     const prompts = try promptsFor(temp, io, opts);
     var load = opts;
     load.mtp = opts.mtp orelse false;
-    if (!opts.kv_quant_given) load.kv_quant_config = @import("../trunk.zig").KVQuantConfig.affine(8);
+    if (!opts.kv_quant_given) load.kv_quant_config = @import("../trunk.zig").KVQuantConfig.engine_default;
     load.resident_calibration = true;
     const loaded = try kld.loadModel(io, a, load);
     defer loaded.deinit();

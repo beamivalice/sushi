@@ -582,7 +582,7 @@ pub fn loadPrimaryCpuState(
     };
     runtime_state.shared().loop_flag = launch.loop;
     const model_override: model_settings_mod.Override = if (hosted) .{} else model_settings_mod.overrideFor(allocator, io, model_dir);
-    load_settings.applyModelSettings(config, model_override);
+    load_settings.applyWithKv(config, model_override, launch.kv_quant_flag);
     load_settings.stampLoopAvailability(io, config, model_dir);
     if (!launch.loop.isRequested() and config.loop.spec.isRequested()) log.warnYellow(loop_spec.experimental_warning);
     if (effort_mod.shared().think_effort_flag) |e| if (effort_mod.servedArms(config.model_type)) |served| {
