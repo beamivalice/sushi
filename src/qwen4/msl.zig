@@ -2342,6 +2342,11 @@ pub const qgat = struct {
         \\const device int* blk = blocks + (long)bb * blocks_strides[0] + (long)s * blocks_strides[1];
         \\#ifdef QSA_SLAB
         \\const int s_tail_phys = tail_phys[s];
+        \\#elif QSA_SYM_I8
+        \\const device uint32_t* Kp = k + bb * k_strides[0] + hk * k_strides[1];
+        \\const device uint32_t* Vp = v + bb * v_strides[0] + hk * v_strides[1];
+        \\const device half* Kscp = ksc + bb * ksc_strides[0] + hk * ksc_strides[1];
+        \\const device half* Vscp = vsc + bb * vsc_strides[0] + hk * vsc_strides[1];
         \\#elif QSA_PACKED
         \\const device uint32_t* Kp = k + bb * k_strides[0] + hk * k_strides[1];
         \\const device uint32_t* Vp = v + bb * v_strides[0] + hk * v_strides[1];
@@ -2410,11 +2415,16 @@ pub const qgat = struct {
         \\#endif
         \\      }
         \\#else
+        \\#if QSA_SYM_I8
+        \\      const int pos = sushi_sym_pos(blk, t0 + r, sel_len, tail_start, RATIO);
+        \\      if (pos >= 0) w = sushi_qsa_unpack8_sym_i8<T>(Kp + (long)pos * k_strides[2], Kscp + (long)pos * ksc_strides[2], c8, GS);
+        \\#else
         \\      const int pos = sushi_qsa_pos(blk, t0 + r, sel_len, tail_start, RATIO);
         \\#if QSA_PACKED
         \\      w = sushi_qsa_unpack8<T>(Kp + (long)pos * k_strides[2], Kscp + (long)pos * ksc_strides[2], Kbip + (long)pos * kbi_strides[2], c8, BITS, GS);
         \\#else
         \\      w = *((const device uint4*)(Kp + (long)pos * k_strides[2]) + c8);
+        \\#endif
         \\#endif
         \\#endif
         \\    }
@@ -2435,6 +2445,14 @@ pub const qgat = struct {
         \\    }
         \\  }
         \\  for (int kt = 0; kt < KT; ++kt) Sfrag[kt] *= scale_log2e;
+        \\#if QSA_SYM_I8
+        \\  for (int kt = 0; kt < KT; ++kt) {
+        \\    for (int j = 0; j < 2; ++j) {
+        \\      const int col = kt * 8 + sn + j;
+        \\      if (col >= rows_k || sushi_sym_pos(blk, t0 + col, sel_len, tail_start, RATIO) < 0) Sfrag[kt][j] = -INFINITY;
+        \\    }
+        \\  }
+        \\#else
         \\  if (rows_k < BK) {
         \\    for (int kt = 0; kt < KT; ++kt) {
         \\      if (kt * 8 + sn >= rows_k) Sfrag[kt].x = -INFINITY;
@@ -2442,6 +2460,7 @@ pub const qgat = struct {
         \\    }
         \\  }
         \\
+        \\#endif
         \\  threadgroup_barrier(metal::mem_flags::mem_threadgroup);
         \\  for (int i = tix; i < BK * (BD / 8); i += NT) {
         \\    const int r = i >> 5;
@@ -2467,11 +2486,16 @@ pub const qgat = struct {
         \\#endif
         \\      }
         \\#else
+        \\#if QSA_SYM_I8
+        \\      const int pos = sushi_sym_pos(blk, t0 + r, sel_len, tail_start, RATIO);
+        \\      if (pos >= 0) w = sushi_qsa_unpack8_sym_i8<T>(Vp + (long)pos * v_strides[2], Vscp + (long)pos * vsc_strides[2], c8, GS);
+        \\#else
         \\      const int pos = sushi_qsa_pos(blk, t0 + r, sel_len, tail_start, RATIO);
         \\#if QSA_PACKED
         \\      w = sushi_qsa_unpack8<T>(Vp + (long)pos * v_strides[2], Vscp + (long)pos * vsc_strides[2], Vbip + (long)pos * vbi_strides[2], c8, BITS, GS);
         \\#else
         \\      w = *((const device uint4*)(Vp + (long)pos * v_strides[2]) + c8);
+        \\#endif
         \\#endif
         \\#endif
         \\    }
@@ -4077,4 +4101,3 @@ pub const qstate = struct {
         ,
     };
 };
-

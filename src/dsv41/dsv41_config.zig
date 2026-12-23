@@ -353,6 +353,12 @@ pub const Config = struct {
     /// The wide forward's arms the shape sum bills (`dsv41_wide_bytes`): what the parse predicts for this GPU until
     /// the load records its own (`dsv41_model.setFused`). Null only for a config no parse made.
     wide_arms: ?WideArms = null,
+    /// Optional stored `sym_i8` compressed KV cache (`--kv-quant 8`). Default false = stock NVFP4 (`288 B/row`).
+    comp_i8: bool = false,
+    /// Scale group size for `comp_i8` (default 16 -> `576 B/row` at D=512: 512 B i8 + 64 B f16 scales).
+    comp_i8_group: u32 = default_sym_i8_group,
+    /// Eval toggle (`SUSHI_DSV41_I8_KEEP_FP4_QAT=1`): retain `.fp4_e4m3` rounding on `comp` KV before storing `sym_i8`.
+    comp_i8_keep_fp4_qat: bool = false,
 
     pub fn loopExtraLayers(self: *const Config) u32 {
         return if (self.wide_arms) |wa| wa.loop_extra_layers else 0;
@@ -436,15 +442,35 @@ pub const Config = struct {
         return default_ced_cp_stride;
     }
 
+    /// Wire format label for opt-in `sym_i8` compressed KV, or null for stock NVFP4.
+    pub fn kvFormat(self: *const Config) ?[]const u8 {
+        if (!self.comp_i8) return null;
+        return if (self.comp_i8_keep_fp4_qat) "sym_i8_gs16-qat" else "sym_i8_gs16";
+    }
+
+    /// True iff `kv` is the sole explicit `--kv-quant` layout DeepSeek-V4.1 accepts (`sym_i8` gs=16).
+    pub fn acceptsKvQuant(kv: @import("../kv_quant_config.zig").KVQuantConfig) bool {
+        return kv.scheme == .sym_i8 and kv.bits == 8 and kv.group_size == default_sym_i8_group;
+    }
+
+    /// Compressed KV row bytes for this config (`288 B` NVFP4 default; `576 B` `sym_i8_gs16` at D=512).
+    pub fn compRowBytesFor(self: *const Config) u64 {
+        return if (self.comp_i8) compI8RowBytes(self.head_dim, self.comp_i8_group) else compRowBytes(self.head_dim);
+    }
+
+    fn compStoreBytesFor(self: *const Config, rows: u64) u64 {
+        return if (self.comp_i8) packedI8StoreBytes(rows, self.head_dim, self.comp_i8_group) else packedStoreBytes(rows, self.head_dim, 16);
+    }
+
     /// Bytes ONE token adds to a request's state: the compressed KV rows of each KV source (FP4 with an E4M3 scale per
-    /// 16) and the index keys of each owner (MXFP4), at their `ratio`-to-1 compression, stored as the round trips
-    /// left them. A request's stores are made at its last row (`stateReservedBytes`), so they never grow.
+    /// 16 by default, or `sym_i8` with f16 scales per `comp_i8_group` under `--kv-quant 8`) and the index keys of each
+    /// owner (MXFP4), at their `ratio`-to-1 compression.
     pub fn stateBytesPerToken(self: *const Config) u64 {
         var raw: u64 = 0;
         for (0..self.layers) |l| {
             const r: u64 = @max(self.ratios[l], 1);
             var layer_row: u64 = 0;
-            if (self.isKvSource(l)) layer_row +|= compRowBytes(self.head_dim);
+            if (self.isKvSource(l)) layer_row +|= self.compRowBytesFor();
             if (self.isOwner(l)) layer_row +|= indexRowBytes(self.index_head_dim);
             raw +|= std.math.divCeil(u64, layer_row, r) catch unreachable;
         }
@@ -501,7 +527,7 @@ pub const Config = struct {
         for (0..self.layers) |l| {
             if (!self.isKvSource(l)) continue;
             const rows = self.storeRows(l, end);
-            bytes += packedStoreBytes(rows, self.head_dim, 16);
+            bytes += self.compStoreBytesFor(rows);
             if (self.isOwner(l)) bytes += packedStoreBytes(rows, self.index_head_dim, 32);
         }
         return bytes;
@@ -514,7 +540,7 @@ pub const Config = struct {
         for (0..self.layers) |l| {
             if (!self.isKvSource(l)) continue;
             const rows = n / @max(self.ratios[l], 1);
-            bytes += if (rows == 0) 0 else packedStoreBytes(reservedRows(rows), self.head_dim, 16);
+            bytes += if (rows == 0) 0 else self.compStoreBytesFor(reservedRows(rows));
             if (self.isOwner(l) and rows > 0) bytes += packedStoreBytes(reservedRows(rows), self.index_head_dim, 32);
         }
         return bytes;
@@ -533,7 +559,7 @@ pub const Config = struct {
             if (used + n <= caps[l]) continue;
             const grown = grownRows(caps[l], used, n, if (end) |e| self.storeRows(l, e) else 0);
             caps[l] = @intCast(grown);
-            bytes += packedStoreBytes(grown, self.head_dim, 16);
+            bytes += self.compStoreBytesFor(grown);
             if (self.isOwner(l)) bytes += packedStoreBytes(grown, self.index_head_dim, 32);
         }
         return bytes;
@@ -578,15 +604,26 @@ pub const Config = struct {
 };
 
 pub const act_bytes: u64 = 2;
+pub const default_sym_i8_group: u32 = 16;
 
 /// A compressed KV row: FP4 codes and one E4M3 scale per 16.
 fn compRowBytes(width: u64) u64 {
     return width / 2 + width / 16;
 }
 
+/// A symmetric int8 compressed KV row: int8 codes and one f16 scale per `group`.
+fn compI8RowBytes(width: u64, group: u64) u64 {
+    return width + (width / group) * 2;
+}
+
 /// A packed store of `rows` rows of `width` values: its codes and its scales, each a pool buffer.
 fn packedStoreBytes(rows: u64, width: u64, group: u64) u64 {
     return pool_class.poolBytes(@intCast(rows * (width / 2))) + pool_class.poolBytes(@intCast(rows * (width / group)));
+}
+
+/// A symmetric int8 store of `rows` rows of `width` values: u8 codes and f16 scales, each a pool buffer.
+fn packedI8StoreBytes(rows: u64, width: u64, group: u64) u64 {
+    return pool_class.poolBytes(@intCast(rows * width)) + pool_class.poolBytes(@intCast(rows * (width / group) * 2));
 }
 
 /// An index key: FP4 codes and one E8M0 scale per 32.
@@ -1090,6 +1127,15 @@ test "dsv41 bills: a token costs its compressed rows" {
     try testing.expectEqual(@as(u64, 890), c.stateBytesPerToken());
     // 40 bf16 window rings of 128 rows and the open pooling group of the three 2:1 sources.
     try testing.expectEqual(@as(u64, 40 * 128 * 512 * 2 + 3 * 512 * 4 * 2), c.stateFixedBytes(false));
+    // Optional `--kv-quant 8` (`sym_i8_gs16`): 576 B/row (+288 B/row * 2.5 rows/tok = +720 B/tok -> 1610 B/tok).
+    var c_i8 = c;
+    c_i8.comp_i8 = true;
+    c_i8.comp_i8_group = default_sym_i8_group;
+    try testing.expectEqual(@as(u64, 288), c.compRowBytesFor());
+    try testing.expectEqual(@as(u64, 576), c_i8.compRowBytesFor());
+    try testing.expectEqual(@as(u64, 1610), c_i8.stateBytesPerToken());
+    try testing.expect(c_i8.stateReservedBytes(true, 1024) > c.stateReservedBytes(true, 1024));
+    try testing.expect(c_i8.keptStoreBytes(1024) > c.keptStoreBytes(1024));
 }
 
 test "dsv41 forward cap: a wide forward's row term is the shape sum of its widest layer's tensors, for the tiny fixture's geometry and the release's" {

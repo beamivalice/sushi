@@ -138,6 +138,8 @@ pub const ModelEffort = chat_vtable.ModelEffort;
 /// The launch flags a load can be refused for, as the process was started.
 pub const LaunchFlagUse = struct {
     kv_quant: bool = false,
+    kv_quant_config: @import("../kv_quant_config.zig").KVQuantConfig = .engine_default,
+    kv_offload: bool = false,
     qwen_gdn_16: bool = false,
     mtp_head_kv_quant: bool = false,
     drop_expert: bool = false,

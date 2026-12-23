@@ -56,8 +56,9 @@ sushi kld compare --model <dir> --fixture <dir> [options]
 <a id="dsv41-kld"></a>
 ### DeepSeek-V4.1 (`src/dsv41/kld_capture.zig`)
 
-- Generic `capture`/`compare` uses serve's RAM default (`withRamDefault`). Refuses `--kv-quant`
-  (`Dsv41KvQuantUnsupported`), `--qwen-gdn 16`, `--hidden-out`, and non-layer-major `SUSHI_IMATRIX_OUT`. `compare`
+- Generic `capture`/`compare` uses serve's RAM default (`withRamDefault`). Omit `--kv-quant` for stock teacher captures. Saved serving KV settings do not affect KLD.
+  Explicit `--kv-quant 8` selects `sym_i8_gs16` (`sym_i8_gs16-qat` with `SUSHI_DSV41_I8_KEEP_FP4_QAT=1`) for evaluation. Other explicit widths are refused
+  (`Dsv41KvQuantUnsupported`). Also refuses `--qwen-gdn 16`, `--hidden-out`, and non-layer-major `SUSHI_IMATRIX_OUT`. `compare`
   supports `--drop-expert`, `--expert-pick-tolerance`, and `--expert-cache-bias` on decode steps.
   `SUSHI_DSV41_COMPOSED=1` runs op chains in place of fused kernels for A/B verification.
 - <a id="dsv41-capture"></a>**Layer-major calibration (`--layer-major --tokens 1 --no-template`):** pins each layer's

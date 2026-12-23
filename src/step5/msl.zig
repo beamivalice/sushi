@@ -49,6 +49,20 @@ pub const step5_attn = struct {
         \\}
         \\
     ;
+    pub const nax_sym_i8_header: [:0]const u8 = nax_header ++
+        \\inline metal::vec<bfloat16_t, 4> s5_deq4_sym_i8_bf16(
+        \\    const device uint32_t* q_row,
+        \\    int col0,
+        \\    float scale) {
+        \\  const uint w = q_row[col0 >> 2];
+        \\  return metal::vec<bfloat16_t, 4>(
+        \\      bfloat16_t(float(int8_t(w & 0xFFu)) * scale),
+        \\      bfloat16_t(float(int8_t((w >> 8) & 0xFFu)) * scale),
+        \\      bfloat16_t(float(int8_t((w >> 16) & 0xFFu)) * scale),
+        \\      bfloat16_t(float(int8_t((w >> 24) & 0xFFu)) * scale));
+        \\}
+        \\
+    ;
     pub const simd_header: [:0]const u8 =
         \\#include <metal_simdgroup_matrix>
         \\inline short2 s5_simd_coord(ushort lane) {
@@ -117,6 +131,22 @@ pub const step5_attn = struct {
         \\    q1 = (byte >> 4) & 0xFu;
         \\  }
         \\  return float2(float(scale * uint8_t(q0) + bias), float(scale * uint8_t(q1) + bias));
+        \\}
+        \\
+    ;
+    pub const simd_sym_i8_header: [:0]const u8 = simd_header ++
+        \\inline float s5_deq1_sym_i8_f32(
+        \\    const device uint32_t* q_row,
+        \\    int col,
+        \\    float scale) {
+        \\  return float(bfloat16_t(float(reinterpret_cast<const device int8_t*>(q_row)[col]) * scale));
+        \\}
+        \\inline float2 s5_deq2_sym_i8_f32(
+        \\    const device uint32_t* q_row,
+        \\    int col_even,
+        \\    float scale) {
+        \\  const device int8_t* bp = reinterpret_cast<const device int8_t*>(q_row) + size_t(col_even);
+        \\  return float2(float(bfloat16_t(float(bp[0]) * scale)), float(bfloat16_t(float(bp[1]) * scale)));
         \\}
         \\
     ;
@@ -639,6 +669,17 @@ pub const step5_attn = struct {
         \\for (int i = 0; i < 16; ++i) o[i] = 0.0f;
         \\const short r0 = s5_nax_r(lane, 0), c0f = s5_nax_c(lane, 0);
         \\const int col_base = g * D + d0;
+        \\#ifdef S5_SYM_I8
+        \\const int grp0 = g * (D / 16) + int(sg) * 2;
+        \\const size_t kv_grp_stride = size_t(G) * size_t(D / 16);
+        \\const size_t kv_word_stride = (size_t(G) * size_t(D)) >> 2;
+        \\#define S5_KS_AT(t, gi) float(k_s[size_t(t) * kv_grp_stride + size_t(gi)])
+        \\#define S5_VS_AT(t, gi) float(v_s[size_t(t) * kv_grp_stride + size_t(gi)])
+        \\#define S5_KQ_ROW(t) (k_q + size_t(t) * kv_word_stride)
+        \\#define S5_VQ_ROW(t) (v_q + size_t(t) * kv_word_stride)
+        \\#define S5_KQ_DFLT k_q
+        \\#define S5_VQ_DFLT v_q
+        \\#else
         \\const int grp_idx = g * (D / 64) + (int(sg) >> 1);
         \\const size_t kv_grp_stride = size_t(G) * size_t(D / 64);
         \\const size_t kv_word_stride = (size_t(G) * size_t(D) * size_t(BITS)) >> 5;
@@ -666,6 +707,7 @@ pub const step5_attn = struct {
         \\#define S5_VQ_ROW(t) (v_q + size_t(t) * kv_word_stride)
         \\#define S5_KQ_DFLT k_q
         \\#define S5_VQ_DFLT v_q
+        \\#endif
         \\#endif
         \\int iter_begin = 0, iter_end = 0, iter_step = KT;
         \\int range_c0 = 0;
@@ -713,6 +755,24 @@ pub const step5_attn = struct {
         \\  }
         \\  threadgroup_barrier(metal::mem_flags::mem_threadgroup);
         \\  const int ra = rsrc[r0], rb = rsrc[r0 + 8];
+        \\#ifdef S5_SYM_I8
+        \\  const float ksa0 = (ra >= 0) ? S5_KS_AT(ra, grp0) : 0.0f;
+        \\  const float ksa1 = (ra >= 0) ? S5_KS_AT(ra, grp0 + 1) : 0.0f;
+        \\  const float ksb0 = (rb >= 0) ? S5_KS_AT(rb, grp0) : 0.0f;
+        \\  const float ksb1 = (rb >= 0) ? S5_KS_AT(rb, grp0 + 1) : 0.0f;
+        \\  const device uint32_t* kqa = (ra >= 0) ? S5_KQ_ROW(ra) : S5_KQ_DFLT;
+        \\  const device uint32_t* kqb = (rb >= 0) ? S5_KQ_ROW(rb) : S5_KQ_DFLT;
+        \\  bfloat16_t kf[16];
+        \\  #pragma clang loop unroll(full)
+        \\  for (int fg = 0; fg < 4; ++fg) {
+        \\    const int src = (fg & 1) ? rb : ra;
+        \\    const int col0 = col_base + (fg >> 1) * 16 + int(c0f);
+        \\    const float sc = (fg & 1) ? ((fg >= 2) ? ksb1 : ksb0) : ((fg >= 2) ? ksa1 : ksa0);
+        \\    metal::vec<bfloat16_t, 4> bv = metal::vec<bfloat16_t, 4>(bfloat16_t(0.0f));
+        \\    if (src >= 0) bv = s5_deq4_sym_i8_bf16((fg & 1) ? kqb : kqa, col0, sc);
+        \\    kf[fg * 4 + 0] = bv[0]; kf[fg * 4 + 1] = bv[1]; kf[fg * 4 + 2] = bv[2]; kf[fg * 4 + 3] = bv[3];
+        \\  }
+        \\#else
         \\  const bfloat16_t ksa = (ra >= 0) ? S5_KS_AT(ra) : bfloat16_t(0.0f);
         \\  const bfloat16_t kba = (ra >= 0) ? S5_KB_AT(ra) : bfloat16_t(0.0f);
         \\  const bfloat16_t ksb = (rb >= 0) ? S5_KS_AT(rb) : bfloat16_t(0.0f);
@@ -728,6 +788,7 @@ pub const step5_attn = struct {
         \\    if (src >= 0) bv = s5_deq4_bf16((fg & 1) ? kqb : kqa, col0, (fg & 1) ? ksb : ksa, (fg & 1) ? kbb : kba, BITS);
         \\    kf[fg * 4 + 0] = bv[0]; kf[fg * 4 + 1] = bv[1]; kf[fg * 4 + 2] = bv[2]; kf[fg * 4 + 3] = bv[3];
         \\  }
+        \\#endif
         \\  float s[8] = { 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f };
         \\  s5_nax_mma<16, 32>(s, kf, qf);
         \\  threadgroup float* sp0 = sp + (int(sg) * KT + int(r0)) * SP_STRIDE + int(c0f);
@@ -784,6 +845,24 @@ pub const step5_attn = struct {
         \\      o[f * 8 + 4] *= cr1; o[f * 8 + 5] *= cr1; o[f * 8 + 6] *= cr1; o[f * 8 + 7] *= cr1;
         \\    }
         \\  }
+        \\#ifdef S5_SYM_I8
+        \\  const float vsa0 = (ra >= 0) ? S5_VS_AT(ra, grp0) : 0.0f;
+        \\  const float vsa1 = (ra >= 0) ? S5_VS_AT(ra, grp0 + 1) : 0.0f;
+        \\  const float vsb0 = (rb >= 0) ? S5_VS_AT(rb, grp0) : 0.0f;
+        \\  const float vsb1 = (rb >= 0) ? S5_VS_AT(rb, grp0 + 1) : 0.0f;
+        \\  const device uint32_t* vqa = (ra >= 0) ? S5_VQ_ROW(ra) : S5_VQ_DFLT;
+        \\  const device uint32_t* vqb = (rb >= 0) ? S5_VQ_ROW(rb) : S5_VQ_DFLT;
+        \\  bfloat16_t vf[16];
+        \\  #pragma clang loop unroll(full)
+        \\  for (int fg = 0; fg < 4; ++fg) {
+        \\    const int src = (fg & 1) ? rb : ra;
+        \\    const int col0 = col_base + (fg >> 1) * 16 + int(c0f);
+        \\    const float sc = (fg & 1) ? ((fg >= 2) ? vsb1 : vsb0) : ((fg >= 2) ? vsa1 : vsa0);
+        \\    metal::vec<bfloat16_t, 4> bv = metal::vec<bfloat16_t, 4>(bfloat16_t(0.0f));
+        \\    if (src >= 0) bv = s5_deq4_sym_i8_bf16((fg & 1) ? vqb : vqa, col0, sc);
+        \\    vf[fg * 4 + 0] = bv[0]; vf[fg * 4 + 1] = bv[1]; vf[fg * 4 + 2] = bv[2]; vf[fg * 4 + 3] = bv[3];
+        \\  }
+        \\#else
         \\  const bfloat16_t vsa = (ra >= 0) ? S5_VS_AT(ra) : bfloat16_t(0.0f);
         \\  const bfloat16_t vba = (ra >= 0) ? S5_VB_AT(ra) : bfloat16_t(0.0f);
         \\  const bfloat16_t vsb = (rb >= 0) ? S5_VS_AT(rb) : bfloat16_t(0.0f);
@@ -799,6 +878,7 @@ pub const step5_attn = struct {
         \\    if (src >= 0) bv = s5_deq4_bf16((fg & 1) ? vqb : vqa, col0, (fg & 1) ? vsb : vsa, (fg & 1) ? vbb : vba, BITS);
         \\    vf[fg * 4 + 0] = bv[0]; vf[fg * 4 + 1] = bv[1]; vf[fg * 4 + 2] = bv[2]; vf[fg * 4 + 3] = bv[3];
         \\  }
+        \\#endif
         \\  const metal::vec<bfloat16_t, 4> ah0 = *(const threadgroup metal::vec<bfloat16_t, 4>*)(ph + int(r0) * PF_STR + int(c0f));
         \\  const metal::vec<bfloat16_t, 4> ah1 = *(const threadgroup metal::vec<bfloat16_t, 4>*)(ph + (int(r0) + 8) * PF_STR + int(c0f));
         \\  const metal::vec<bfloat16_t, 4> al0 = *(const threadgroup metal::vec<bfloat16_t, 4>*)(pl + int(r0) * PF_STR + int(c0f));
@@ -843,6 +923,15 @@ pub const step5_attn = struct {
         \\#endif
         \\  }
         \\}
+        \\#ifdef S5_SYM_I8
+        \\#undef S5_KS_AT
+        \\#undef S5_VS_AT
+        \\#undef S5_KQ_ROW
+        \\#undef S5_VQ_ROW
+        \\#undef S5_KQ_DFLT
+        \\#undef S5_VQ_DFLT
+        \\#undef S5_SYM_I8
+        \\#else
         \\#undef S5_KS_AT
         \\#undef S5_KB_AT
         \\#undef S5_VS_AT
@@ -856,6 +945,7 @@ pub const step5_attn = struct {
         \\#undef S5_QP
         \\#undef S5_SP
         \\#undef S5_SLAB
+        \\#endif
         \\#endif
     ;
     pub const simd_quant_source: [:0]const u8 =
@@ -912,6 +1002,17 @@ pub const step5_attn = struct {
         \\  #pragma clang loop unroll(full)
         \\  for (int d = 0; d < DT; ++d) o[r][d] = float2(0.0f);
         \\const int col_base = g * D + d0;
+        \\#ifdef S5_SYM_I8
+        \\const int grp0 = g * (D / 16) + int(sg) * 2;
+        \\const size_t kv_grp_stride = size_t(G) * size_t(D / 16);
+        \\const size_t kv_word_stride = (size_t(G) * size_t(D)) >> 2;
+        \\#define S5_KS_AT(t, gi) float(k_s[size_t(t) * kv_grp_stride + size_t(gi)])
+        \\#define S5_VS_AT(t, gi) float(v_s[size_t(t) * kv_grp_stride + size_t(gi)])
+        \\#define S5_KQ_ROW(t) (k_q + size_t(t) * kv_word_stride)
+        \\#define S5_VQ_ROW(t) (v_q + size_t(t) * kv_word_stride)
+        \\#define S5_KQ_DFLT k_q
+        \\#define S5_VQ_DFLT v_q
+        \\#else
         \\const int grp_idx = g * (D / 64) + (int(sg) >> 1);
         \\const size_t kv_grp_stride = size_t(G) * size_t(D / 64);
         \\const size_t kv_word_stride = (size_t(G) * size_t(D) * size_t(BITS)) >> 5;
@@ -939,6 +1040,7 @@ pub const step5_attn = struct {
         \\#define S5_VQ_ROW(t) (v_q + size_t(t) * kv_word_stride)
         \\#define S5_KQ_DFLT k_q
         \\#define S5_VQ_DFLT v_q
+        \\#endif
         \\#endif
         \\int iter_begin = 0, iter_end = 0, iter_step = KT;
         \\int range_c0 = 0;
@@ -993,6 +1095,23 @@ pub const step5_attn = struct {
         \\  #pragma clang loop unroll(full)
         \\  for (int c = 0; c < KC; ++c) {
         \\    const int k0 = rsrc[c * 8 + fn], k1 = rsrc[c * 8 + fn + 1];
+        \\#ifdef S5_SYM_I8
+        \\    const float ks0_0 = (k0 >= 0) ? S5_KS_AT(k0, grp0) : 0.0f;
+        \\    const float ks0_1 = (k0 >= 0) ? S5_KS_AT(k0, grp0 + 1) : 0.0f;
+        \\    const float ks1_0 = (k1 >= 0) ? S5_KS_AT(k1, grp0) : 0.0f;
+        \\    const float ks1_1 = (k1 >= 0) ? S5_KS_AT(k1, grp0 + 1) : 0.0f;
+        \\    const device uint32_t* kq0 = (k0 >= 0) ? S5_KQ_ROW(k0) : S5_KQ_DFLT;
+        \\    const device uint32_t* kq1 = (k1 >= 0) ? S5_KQ_ROW(k1) : S5_KQ_DFLT;
+        \\    #pragma clang loop unroll(full)
+        \\    for (int d = 0; d < DT; ++d) {
+        \\      const int col = col_base + d * 8 + fm;
+        \\      const float kv0 = (k0 >= 0) ? s5_deq1_sym_i8_f32(kq0, col, (d < 2) ? ks0_0 : ks0_1) : 0.0f;
+        \\      const float kv1 = (k1 >= 0) ? s5_deq1_sym_i8_f32(kq1, col, (d < 2) ? ks1_0 : ks1_1) : 0.0f;
+        \\      const float2 kt = float2(kv0, kv1);
+        \\      #pragma clang loop unroll(full)
+        \\      for (int r = 0; r < RT; ++r) s5_simd_mma(sc[r][c], qf[r][d], kt);
+        \\    }
+        \\#else
         \\    const bfloat16_t ks0 = (k0 >= 0) ? S5_KS_AT(k0) : bfloat16_t(0.0f);
         \\    const bfloat16_t kb0 = (k0 >= 0) ? S5_KB_AT(k0) : bfloat16_t(0.0f);
         \\    const bfloat16_t ks1 = (k1 >= 0) ? S5_KS_AT(k1) : bfloat16_t(0.0f);
@@ -1008,6 +1127,7 @@ pub const step5_attn = struct {
         \\      #pragma clang loop unroll(full)
         \\      for (int r = 0; r < RT; ++r) s5_simd_mma(sc[r][c], qf[r][d], kt);
         \\    }
+        \\#endif
         \\  }
         \\  threadgroup float* sp_sg = sp + int(sg) * HB * KT_PAD;
         \\  #pragma clang loop unroll(full)
@@ -1066,6 +1186,24 @@ pub const step5_attn = struct {
         \\  #pragma clang loop unroll(full)
         \\  for (int c = 0; c < KC; ++c) {
         \\    const int kv_row = rsrc[c * 8 + fm];
+        \\#ifdef S5_SYM_I8
+        \\    const float vs0 = (kv_row >= 0) ? S5_VS_AT(kv_row, grp0) : 0.0f;
+        \\    const float vs1 = (kv_row >= 0) ? S5_VS_AT(kv_row, grp0 + 1) : 0.0f;
+        \\    const device uint32_t* vq = (kv_row >= 0) ? S5_VQ_ROW(kv_row) : S5_VQ_DFLT;
+        \\    float2 pa[RT];
+        \\    #pragma clang loop unroll(full)
+        \\    for (int r = 0; r < RT; ++r) {
+        \\      const int hr = r * 8 + fm;
+        \\      pa[r] = float2(pf[hr * PF_STR + c * 8 + fn], pf[hr * PF_STR + c * 8 + fn + 1]);
+        \\    }
+        \\    #pragma clang loop unroll(full)
+        \\    for (int d = 0; d < DT; ++d) {
+        \\      const int col = col_base + d * 8 + fn;
+        \\      const float2 vf = (kv_row >= 0) ? s5_deq2_sym_i8_f32(vq, col, (d < 2) ? vs0 : vs1) : float2(0.0f);
+        \\      #pragma clang loop unroll(full)
+        \\      for (int r = 0; r < RT; ++r) s5_simd_mma(o[r][d], pa[r], vf);
+        \\    }
+        \\#else
         \\    const bfloat16_t vs = (kv_row >= 0) ? S5_VS_AT(kv_row) : bfloat16_t(0.0f);
         \\    const bfloat16_t vb = (kv_row >= 0) ? S5_VB_AT(kv_row) : bfloat16_t(0.0f);
         \\    const device uint32_t* vq = (kv_row >= 0) ? S5_VQ_ROW(kv_row) : S5_VQ_DFLT;
@@ -1082,6 +1220,7 @@ pub const step5_attn = struct {
         \\      #pragma clang loop unroll(full)
         \\      for (int r = 0; r < RT; ++r) s5_simd_mma(o[r][d], pa[r], vf);
         \\    }
+        \\#endif
         \\  }
         \\  threadgroup_barrier(metal::mem_flags::mem_threadgroup);
         \\}
@@ -1117,6 +1256,15 @@ pub const step5_attn = struct {
         \\#endif
         \\  }
         \\}
+        \\#ifdef S5_SYM_I8
+        \\#undef S5_KS_AT
+        \\#undef S5_VS_AT
+        \\#undef S5_KQ_ROW
+        \\#undef S5_VQ_ROW
+        \\#undef S5_KQ_DFLT
+        \\#undef S5_VQ_DFLT
+        \\#undef S5_SYM_I8
+        \\#else
         \\#undef S5_KS_AT
         \\#undef S5_KB_AT
         \\#undef S5_VS_AT
@@ -1130,6 +1278,7 @@ pub const step5_attn = struct {
         \\#undef S5_QP
         \\#undef S5_SP
         \\#undef S5_SLAB
+        \\#endif
         \\#endif
     ;
     pub const merge_source: [:0]const u8 =
@@ -1176,6 +1325,8 @@ pub const step5_attn = struct {
     pub const simd_slab_source: [:0]const u8 = "#define S5_SLAB\n" ++ simd_source;
     pub const nax_quant_slab_source: [:0]const u8 = "#define S5_SLAB\n" ++ nax_quant_source;
     pub const simd_quant_slab_source: [:0]const u8 = "#define S5_SLAB\n" ++ simd_quant_source;
+    pub const nax_sym_i8_source: [:0]const u8 = "#define S5_SYM_I8\n" ++ nax_quant_source;
+    pub const simd_sym_i8_source: [:0]const u8 = "#define S5_SYM_I8\n" ++ simd_quant_source;
     pub const slab_append_bf16_source: [:0]const u8 =
         \\const uint col = thread_position_in_grid.x;
         \\const uint r = thread_position_in_grid.y;

@@ -1468,6 +1468,18 @@ pub fn roundTripQuantKv(o: *Ops, k: Arr, v: Arr, sl: *const step5_store.SlidingS
     defer qo.deinit();
     const kf = try qo.reshape(try qo.contiguous(k), &.{ t_rows, cols });
     const vf = try qo.reshape(try qo.contiguous(v), &.{ t_rows, cols });
+    if (sl.kv_cfg.scheme == .sym_i8) {
+        var kq = try step5_kv.quantizeSymI8Rows(o.s, kf, sl.kv_cfg);
+        defer kq.deinit();
+        var vq = try step5_kv.quantizeSymI8Rows(o.s, vf, sl.kv_cfg);
+        defer vq.deinit();
+        const kd = try qo.own(try step5_kv.dequantizeSymI8Rows(o.s, kq.q, kq.scales, sl.kv_cfg));
+        const vd = try qo.own(try step5_kv.dequantizeSymI8Rows(o.s, vq.q, vq.scales, sl.kv_cfg));
+        return .{
+            .k = try o.own(try qo.result(try qo.reshape(kd, &shape3))),
+            .v = try o.own(try qo.result(try qo.reshape(vd, &shape3))),
+        };
+    }
     var kq = try step5_kv.quantizeRows(o.s, kf, sl.kv_cfg);
     defer kq.deinit();
     var vq = try step5_kv.quantizeRows(o.s, vf, sl.kv_cfg);

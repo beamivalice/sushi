@@ -127,6 +127,7 @@ fn appendCompRow(sc: *Scope, ctx: AttnCtx, st: *State, li: usize, ls: *store_mod
     if (st.offload_rt) |rt| {
         if (ls.comp) |*rows| {
             if (rows.pack) |pk| {
+                if (pk.mode == .sym_i8) return error.Dsv41OffloadInvalidLayer;
                 const n = dim(rot, 0);
                 if (n == 0) return;
                 const p = try qat_mod.packFp4(sc, try sc.astype(rot, rows.dtype), pk.mode, pk.group);
@@ -233,7 +234,8 @@ pub fn compress(sc: *Scope, ctx: AttnCtx, st: *State, li: usize, x: A, p0: usize
         k = try ropeQ(sc, ctx, k, rope, pos, false, .fp4_ue8m0, null);
         try ls.idx_k.?.append(sc, k);
     };
-    const rot = try ropeQ(sc, ctx, latent, rope, pos, false, .fp4_e4m3, null);
+    const comp_qat: kernels.RopeQat = if (ctx.cfg.comp_i8 and !ctx.cfg.comp_i8_keep_fp4_qat) .none else .fp4_e4m3;
+    const rot = try ropeQ(sc, ctx, latent, rope, pos, false, comp_qat, null);
     try appendCompRow(sc, ctx, st, li, ls, rot);
     sh.clearUnpackedAll();
 }
@@ -982,6 +984,10 @@ fn packedPicksWithNc(sc: *Scope, comp: *const Rows, topk: A, nc: usize, raw: boo
     if (raw) return .{ .topk = topk, .store = comp, .comp_n = nc };
     const pk = comp.pack.?;
     const topk_i32 = try sc.astype(topk, .int32);
+    if (pk.mode == .sym_i8) {
+        const u = try qat_mod.unpackPicksSymI8(sc, comp.buf.array, comp.sbuf.array, topk_i32, pk.group, comp.dtype);
+        return .{ .topk = u.ids, .comp_rows = u.rows };
+    }
     {
         const L = dim(topk_i32, 0);
         const K = dim(topk_i32, 1);
@@ -1455,7 +1461,10 @@ fn attentionDecodeFused(sc: *Scope, ctx: AttnCtx, st: *State, li: usize, h: A, p
     };
     if (ly.comp != null and sh.floor == null) try compress(sc, ctx, st, li, h, p0, none, sh, null);
     if (!qr_ring.in_place) ls.win.replace(sc.out(next_ring));
-    const picks = try compressedPicks(sc, ctx, st, li, h, qr, p0, 0, L, sh, 0, false, null, false);
+    const comp_src = if (ly.ratio > 0) c.latest(li, Config.isKvSource) else li;
+    const comp_i8_raw = ly.ratio > 0 and ctx.attn_nax and st.offload_rt == null and
+        if (st.layers[comp_src].comp) |*cm| (if (cm.pack) |pk| pk.mode == .sym_i8 and cm.dtype == .bfloat16 else false) else false;
+    const picks = try compressedPicks(sc, ctx, st, li, h, qr, p0, 0, L, sh, 0, comp_i8_raw, null, false);
     if (w_mod.shared().width_probe) |t| {
         try t.put("a_q_{d}", .{li}, q);
         if (picks.topk.ctx != null) try t.put("a_topk_{d}", .{li}, picks.topk);
@@ -1465,7 +1474,11 @@ fn attentionDecodeFused(sc: *Scope, ctx: AttnCtx, st: *State, li: usize, h: A, p
     const o = try kernels.attnDecode(sc, .{
         .q = q,
         .ring = ls.win.buf.array,
-        .comp = picks.comp_rows,
+        .comp = if (picks.store) |st_c| st_c.buf.array else picks.comp_rows,
+        .comp_scales = if (picks.store) |st_c| st_c.sbuf.array else none,
+        .comp_n = if (picks.store != null) (p0 + L) / ly.ratio else 0,
+        .pack_mode = if (picks.store) |st_c| st_c.pack.?.mode else .fp4_e4m3,
+        .pack_group = if (picks.store) |st_c| st_c.pack.?.group else 0,
         .topk = picks.topk,
         .sink = ly.sink,
         .p0 = p0,
@@ -1577,9 +1590,11 @@ fn prepareHeads(sc: *Scope, ctx: AttnCtx, st: *State, li: usize, h: A, L: usize,
     } else {
         try ls.win.write(kv, p0, sc.s);
     }
-    // Unpack once at KV/index-owner layers and reuse via `Shared`'s per-span cache across all 64 MQA heads and
-    // non-owner layers: beats per-head in-register FP4 unpacking at 4k+ contexts where K=2048 picks repeat 256x.
-    const picks = try compressedPicks(sc, ctx, st, li, h, qr, p0, 0, L, sh, 0, false, pre.idx, false);
+    // Unpack FP4 picks once at KV/index-owner layers; `sym_i8` runs zero-spill `unpack_f16` directly off the store.
+    const comp_src = if (ly.ratio > 0) c.latest(li, Config.isKvSource) else li;
+    const comp_i8_raw = ly.ratio > 0 and ctx.attn_nax and st.offload_rt == null and
+        if (st.layers[comp_src].comp) |*cm| (if (cm.pack) |pk| pk.mode == .sym_i8 and cm.dtype == .bfloat16 else false) else false;
+    const picks = try compressedPicks(sc, ctx, st, li, h, qr, p0, 0, L, sh, 0, comp_i8_raw, pre.idx, false);
     if (pf) |p| try p.mark(.indexer, &.{ ls.win.buf.array, if (picks.store) |st_c| st_c.buf.array else picks.comp_rows, picks.topk });
     if (w_mod.shared().width_probe) |t| {
         try t.put("a_q_{d}", .{li}, q);
@@ -1691,7 +1706,8 @@ fn attentionRowsJoined(sc: *Scope, ctx: AttnCtx, li: usize, h: A, segs: []const 
                 if (ly.idx) |*iw| if (iw.wk) |*wk| {
                     k_all = try ropeQ(sc, ctx, try sc.rms(try wk.apply(sc, latent_all), iw.k_norm, c.eps), ctx.rope_yarn.freqs, pos_all, false, .fp4_ue8m0, null);
                 };
-                const rot_all = try ropeQ(sc, ctx, latent_all, ctx.rope_yarn.freqs, pos_all, false, .fp4_e4m3, null);
+                const comp_qat: kernels.RopeQat = if (ctx.cfg.comp_i8 and !ctx.cfg.comp_i8_keep_fp4_qat) .none else .fp4_e4m3;
+                const rot_all = try ropeQ(sc, ctx, latent_all, ctx.rope_yarn.freqs, pos_all, false, comp_qat, null);
                 for (segs) |sg| {
                     const r0 = sg.row;
                     const r1 = sg.row + sg.rows;
@@ -2966,8 +2982,8 @@ fn tryHoistFp4Comp(
     if (sh.loop_window > 0 and sh.loop_window <= c.window) return none;
     const comp_ref = &(st.layers[c.latest(li, Config.isKvSource)].comp orelse return none);
     const pk = comp_ref.pack orelse return none;
-    // On NAX GPUs, `fp4_e4m3` NVFP4 uses the zero-hoist inline `unpack_f16` kernel (1.23x faster than hoisted BF16 KT=32).
-    if (pk.mode == .fp4_e4m3) return none;
+    // On NAX GPUs, `fp4_e4m3` NVFP4 and `sym_i8` use zero-hoist inline `unpack_f16` kernels.
+    if (pk.mode == .fp4_e4m3 or pk.mode == .sym_i8) return none;
     if (comp_ref.dtype != .bfloat16 or !kernels.dequantCompFp4GroupFits(hd, pk.group)) return none;
     const nc_total = (p0 + L) / ly.ratio;
     if (nc_total == 0 or comp_ref.buf.array.ctx == null or comp_ref.sbuf.array.ctx == null) return none;

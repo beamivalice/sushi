@@ -156,6 +156,9 @@ pub fn adoptLoaded(config: *Config, loaded: *const Config) void {
         c.spill_pools = lc.spill_pools;
         c.dspark.block = lc.dspark.block;
         c.non_bos_mask = lc.non_bos_mask;
+        c.comp_i8 = lc.comp_i8;
+        c.comp_i8_group = lc.comp_i8_group;
+        c.comp_i8_keep_fp4_qat = lc.comp_i8_keep_fp4_qat;
     }
 }
 pub const parseConfig = config_file.parseFamily;

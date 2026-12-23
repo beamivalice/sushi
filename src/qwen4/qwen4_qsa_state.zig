@@ -375,9 +375,11 @@ pub fn freeLoopExtraSpecCaptures(entries: []SSMCacheEntry) void {
 }
 
 const LOOP_QKV_MAGIC: u32 = 0x51344B56; // "Q4KV"
+const LOOP_SYM_MAGIC: u32 = 0x51345338; // "Q4S8"
 const LOOP_QKV_HDR_BYTES: usize = 6 * 4;
 
 const LoopQkvLayout = struct {
+    sym: bool,
     e_cnt: usize,
     kv_h: usize,
     pos: usize,
@@ -390,21 +392,25 @@ const LoopQkvLayout = struct {
 
 fn parseLoopQkvLayout(buf: []const u8) !LoopQkvLayout {
     if (buf.len < LOOP_QKV_HDR_BYTES) return error.TensorError;
-    if (std.mem.readInt(u32, buf[0..4], .little) != LOOP_QKV_MAGIC) return error.TensorError;
+    const magic = std.mem.readInt(u32, buf[0..4], .little);
+    const sym = magic == LOOP_SYM_MAGIC;
+    if (!sym and magic != LOOP_QKV_MAGIC) return error.TensorError;
     const e_cnt: usize = std.mem.readInt(u32, buf[4..8], .little);
     const kv_h: usize = std.mem.readInt(u32, buf[8..12], .little);
     const pos: usize = std.mem.readInt(u32, buf[12..16], .little);
     const hd_q: usize = std.mem.readInt(u32, buf[16..20], .little);
     const ng: usize = std.mem.readInt(u32, buf[20..24], .little);
     if (e_cnt == 0 or kv_h == 0 or pos == 0 or hd_q == 0 or ng == 0) return error.TensorError;
+    if (sym and hd_q != ng * 4) return error.TensorError;
     const q_elems = std.math.mul(usize, std.math.mul(usize, kv_h, pos) catch return error.TensorError, hd_q) catch return error.TensorError;
     const sb_elems = std.math.mul(usize, std.math.mul(usize, kv_h, pos) catch return error.TensorError, ng) catch return error.TensorError;
     const q_bytes = std.math.mul(usize, q_elems, 4) catch return error.TensorError;
     const sb_bytes = std.math.mul(usize, sb_elems, 2) catch return error.TensorError;
-    const per_pass = std.math.add(usize, q_bytes, std.math.mul(usize, sb_bytes, 2) catch return error.TensorError) catch return error.TensorError;
+    const per_pass = std.math.add(usize, q_bytes, std.math.mul(usize, sb_bytes, if (sym) 1 else 2) catch return error.TensorError) catch return error.TensorError;
     const total = std.math.add(usize, LOOP_QKV_HDR_BYTES, std.math.mul(usize, e_cnt, per_pass) catch return error.TensorError) catch return error.TensorError;
     if (total != buf.len) return error.TensorError;
     return .{
+        .sym = sym,
         .e_cnt = e_cnt,
         .kv_h = kv_h,
         .pos = pos,
@@ -469,7 +475,7 @@ pub fn sliceExtraKvToPos(
         const v_ptr = mlx.mlx_array_data_uint8(v_arr) orelse return error.TensorError;
         const lay = try parseLoopQkvLayout(k_ptr[0..k_len]);
         const lay_v = try parseLoopQkvLayout(v_ptr[0..v_len]);
-        if (lay.e_cnt != lay_v.e_cnt or lay.kv_h != lay_v.kv_h or lay.pos != lay_v.pos or lay.hd_q != lay_v.hd_q or lay.ng != lay_v.ng) {
+        if (lay.sym != lay_v.sym or lay.e_cnt != lay_v.e_cnt or lay.kv_h != lay_v.kv_h or lay.pos != lay_v.pos or lay.hd_q != lay_v.hd_q or lay.ng != lay_v.ng) {
             return error.TensorError;
         }
         if (keep_pos > lay.pos) return error.QsaHistoryGap;
@@ -486,7 +492,7 @@ pub fn sliceExtraKvToPos(
         const dst_sb_elems = lay.kv_h * keep_pos * lay.ng;
         const dst_q_bytes = dst_q_elems * 4;
         const dst_sb_bytes = dst_sb_elems * 2;
-        const dst_per_pass = dst_q_bytes + 2 * dst_sb_bytes;
+        const dst_per_pass = dst_q_bytes + dst_sb_bytes + (if (lay.sym) 0 else dst_sb_bytes);
         const total = LOOP_QKV_HDR_BYTES + lay.e_cnt * dst_per_pass;
         const total_ci = std.math.cast(c_int, total) orelse return error.TensorError;
         const k_buf = try gpa.alloc(u8, total);
@@ -494,7 +500,7 @@ pub fn sliceExtraKvToPos(
         const v_buf = try gpa.alloc(u8, total);
         defer gpa.free(v_buf);
         const hdr = [_]u32{
-            LOOP_QKV_MAGIC,
+            if (lay.sym) LOOP_SYM_MAGIC else LOOP_QKV_MAGIC,
             @intCast(lay.e_cnt),
             @intCast(lay.kv_h),
             @intCast(keep_pos),
@@ -523,6 +529,7 @@ pub fn sliceExtraKvToPos(
                 @memcpy(k_buf[ds .. ds + dst_sb_head], k_ptr[ss .. ss + dst_sb_head]);
                 @memcpy(v_buf[ds .. ds + dst_sb_head], v_ptr[ss .. ss + dst_sb_head]);
 
+                if (lay.sym) continue;
                 const sb = sp + lay.q_bytes + lay.sb_bytes + h * src_sb_head;
                 const db = dp + dst_q_bytes + dst_sb_bytes + h * dst_sb_head;
                 @memcpy(k_buf[db .. db + dst_sb_head], k_ptr[sb .. sb + dst_sb_head]);
@@ -588,7 +595,7 @@ pub fn splitExtraKvForDisk(
         const v_ptr = mlx.mlx_array_data_uint8(v_arr) orelse return error.TensorError;
         const lay = try parseLoopQkvLayout(k_ptr[0..k_len]);
         const lay_v = try parseLoopQkvLayout(v_ptr[0..v_len]);
-        if (lay.e_cnt != lay_v.e_cnt or lay.kv_h != lay_v.kv_h or lay.pos != lay_v.pos or lay.hd_q != lay_v.hd_q or lay.ng != lay_v.ng) {
+        if (lay.sym != lay_v.sym or lay.e_cnt != lay_v.e_cnt or lay.kv_h != lay_v.kv_h or lay.pos != lay_v.pos or lay.hd_q != lay_v.hd_q or lay.ng != lay_v.ng) {
             return error.TensorError;
         }
         const q_total = lay.e_cnt * lay.q_bytes;
@@ -609,11 +616,12 @@ pub fn splitExtraKvForDisk(
             dst_q.* = try mlx.newData(scratch.ptr, &q_shape, .uint32);
 
             for ([_]usize{ lay.q_bytes, lay.q_bytes + lay.sb_bytes }, [_]*mlx.mlx_array{ dst_s, dst_b }) |pass_off, dst_sb| {
+                if (lay.sym and dst_sb == dst_b) continue;
                 for (0..lay.e_cnt) |e| {
                     const sp = LOOP_QKV_HDR_BYTES + e * lay.per_pass + pass_off;
                     reorderLoopQkvHeadPos(scratch[e * lay.sb_bytes ..][0..lay.sb_bytes], src_ptr[sp .. sp + lay.sb_bytes], 1, lay.kv_h, lay.pos, lay.ng * 2, true);
                 }
-                dst_sb.* = try mlx.newData(scratch.ptr, &sb_shape, .bfloat16);
+                dst_sb.* = try mlx.newData(scratch.ptr, &sb_shape, if (lay.sym) .float16 else .bfloat16);
             }
         }
         return out;
@@ -651,12 +659,14 @@ pub fn packExtraKvFromDisk(
 ) !struct { k: mlx.mlx_array, v: mlx.mlx_array } {
     if (xks_opt != null or xkb_opt != null or xvs_opt != null or xvb_opt != null) {
         const xks = xks_opt orelse return error.DiskCacheCorruptSsm;
-        const xkb = xkb_opt orelse return error.DiskCacheCorruptSsm;
+        const sym = xkb_opt == null and xvb_opt == null;
+        if ((xkb_opt == null) != (xvb_opt == null)) return error.DiskCacheCorruptSsm;
+        const xkb = xkb_opt orelse mlx.mlx_array{ .ctx = null };
         const xvs = xvs_opt orelse return error.DiskCacheCorruptSsm;
-        const xvb = xvb_opt orelse return error.DiskCacheCorruptSsm;
+        const xvb = xvb_opt orelse mlx.mlx_array{ .ctx = null };
         if (mlx.mlx_array_dtype(xk) != .uint32 or mlx.mlx_array_dtype(xv) != .uint32) return error.DiskCacheCorruptSsm;
         inline for (.{ xks, xkb, xvs, xvb }) |sb| {
-            if (mlx.mlx_array_dtype(sb) != .bfloat16) return error.DiskCacheCorruptSsm;
+            if (sb.ctx != null and mlx.mlx_array_dtype(sb) != (if (sym) mlx.mlx_dtype.float16 else mlx.mlx_dtype.bfloat16)) return error.DiskCacheCorruptSsm;
         }
         const qsh = mlx.getShape(xk);
         const vsh = mlx.getShape(xv);
@@ -664,7 +674,7 @@ pub fn packExtraKvFromDisk(
         if (qsh.len != 4 or vsh.len != 4 or ssh.len != 4) return error.DiskCacheCorruptSsm;
         if (!std.mem.eql(c_int, qsh, vsh)) return error.DiskCacheCorruptSsm;
         if (ssh[0] != qsh[0] or ssh[1] != qsh[1] or ssh[2] != qsh[2]) return error.DiskCacheCorruptSsm;
-        if (!std.mem.eql(c_int, ssh, mlx.getShape(xkb)) or !std.mem.eql(c_int, ssh, mlx.getShape(xvs)) or !std.mem.eql(c_int, ssh, mlx.getShape(xvb))) {
+        if (!std.mem.eql(c_int, ssh, mlx.getShape(xvs)) or (!sym and (!std.mem.eql(c_int, ssh, mlx.getShape(xkb)) or !std.mem.eql(c_int, ssh, mlx.getShape(xvb))))) {
             return error.DiskCacheCorruptSsm;
         }
         for (qsh) |d| if (d <= 0) return error.DiskCacheCorruptSsm;
@@ -674,11 +684,12 @@ pub fn packExtraKvFromDisk(
         const kv_h: usize = @intCast(qsh[2]);
         const hd_q: usize = @intCast(qsh[3]);
         const ng: usize = @intCast(ssh[3]);
+        if (sym and hd_q != ng * 4) return error.DiskCacheCorruptSsm;
         const q_elems = std.math.mul(usize, std.math.mul(usize, kv_h, pos) catch return error.DiskCacheCorruptSsm, hd_q) catch return error.DiskCacheCorruptSsm;
         const sb_elems = std.math.mul(usize, std.math.mul(usize, kv_h, pos) catch return error.DiskCacheCorruptSsm, ng) catch return error.DiskCacheCorruptSsm;
         const q_pass_bytes = std.math.mul(usize, q_elems, 4) catch return error.DiskCacheCorruptSsm;
         const sb_pass_bytes = std.math.mul(usize, sb_elems, 2) catch return error.DiskCacheCorruptSsm;
-        const per_pass = std.math.add(usize, q_pass_bytes, std.math.mul(usize, sb_pass_bytes, 2) catch return error.DiskCacheCorruptSsm) catch return error.DiskCacheCorruptSsm;
+        const per_pass = std.math.add(usize, q_pass_bytes, std.math.mul(usize, sb_pass_bytes, if (sym) 1 else 2) catch return error.DiskCacheCorruptSsm) catch return error.DiskCacheCorruptSsm;
         const total = std.math.add(usize, LOOP_QKV_HDR_BYTES, std.math.mul(usize, e_cnt, per_pass) catch return error.DiskCacheCorruptSsm) catch return error.DiskCacheCorruptSsm;
         const total_ci = std.math.cast(c_int, total) orelse return error.DiskCacheCorruptSsm;
 
@@ -695,6 +706,7 @@ pub fn packExtraKvFromDisk(
         const eval_vec = mlx.mlx_vector_array_new();
         defer _ = mlx.mlx_vector_array_free(eval_vec);
         for (src_arrs, &contig) |src, *dst| {
+            if (src.ctx == null) continue;
             try mlx.check(mlx.mlx_contiguous(dst, src, false, s));
             _ = mlx.mlx_vector_array_append_value(eval_vec, dst.*);
         }
@@ -702,16 +714,14 @@ pub fn packExtraKvFromDisk(
 
         const qk_ptr: [*]const u8 = @ptrCast(mlx.mlx_array_data_uint32(contig[0]) orelse return error.DiskCacheCorruptSsm);
         const qv_ptr: [*]const u8 = @ptrCast(mlx.mlx_array_data_uint32(contig[1]) orelse return error.DiskCacheCorruptSsm);
-        const ks_ptr: [*]const u8 = @ptrCast(mlx.mlx_array_data_bfloat16(contig[2]) orelse return error.DiskCacheCorruptSsm);
-        const kb_ptr: [*]const u8 = @ptrCast(mlx.mlx_array_data_bfloat16(contig[3]) orelse return error.DiskCacheCorruptSsm);
-        const vs_ptr: [*]const u8 = @ptrCast(mlx.mlx_array_data_bfloat16(contig[4]) orelse return error.DiskCacheCorruptSsm);
-        const vb_ptr: [*]const u8 = @ptrCast(mlx.mlx_array_data_bfloat16(contig[5]) orelse return error.DiskCacheCorruptSsm);
+        const ks_ptr: [*]const u8 = if (sym) @ptrCast(mlx.mlx_array_data_float16(contig[2]) orelse return error.DiskCacheCorruptSsm) else @ptrCast(mlx.mlx_array_data_bfloat16(contig[2]) orelse return error.DiskCacheCorruptSsm);
+        const vs_ptr: [*]const u8 = if (sym) @ptrCast(mlx.mlx_array_data_float16(contig[4]) orelse return error.DiskCacheCorruptSsm) else @ptrCast(mlx.mlx_array_data_bfloat16(contig[4]) orelse return error.DiskCacheCorruptSsm);
 
         const k_buf = try gpa.alloc(u8, total);
         defer gpa.free(k_buf);
         const v_buf = try gpa.alloc(u8, total);
         defer gpa.free(v_buf);
-        const hdr = [_]u32{ LOOP_QKV_MAGIC, @intCast(e_cnt), @intCast(kv_h), @intCast(pos), @intCast(hd_q), @intCast(ng) };
+        const hdr = [_]u32{ if (sym) LOOP_SYM_MAGIC else LOOP_QKV_MAGIC, @intCast(e_cnt), @intCast(kv_h), @intCast(pos), @intCast(hd_q), @intCast(ng) };
         for (hdr, 0..) |hv, i| {
             std.mem.writeInt(u32, k_buf[i * 4 ..][0..4], hv, .little);
             std.mem.writeInt(u32, v_buf[i * 4 ..][0..4], hv, .little);
@@ -722,7 +732,10 @@ pub fn packExtraKvFromDisk(
             reorderLoopQkvHeadPos(v_buf[dp .. dp + q_pass_bytes], qv_ptr[e * q_pass_bytes ..][0..q_pass_bytes], 1, kv_h, pos, hd_q * 4, false);
             reorderLoopQkvHeadPos(k_buf[dp + q_pass_bytes ..][0..sb_pass_bytes], ks_ptr[e * sb_pass_bytes ..][0..sb_pass_bytes], 1, kv_h, pos, ng * 2, false);
             reorderLoopQkvHeadPos(v_buf[dp + q_pass_bytes ..][0..sb_pass_bytes], vs_ptr[e * sb_pass_bytes ..][0..sb_pass_bytes], 1, kv_h, pos, ng * 2, false);
+            if (sym) continue;
+            const kb_ptr: [*]const u8 = @ptrCast(mlx.mlx_array_data_bfloat16(contig[3]) orelse return error.DiskCacheCorruptSsm);
             reorderLoopQkvHeadPos(k_buf[dp + q_pass_bytes + sb_pass_bytes ..][0..sb_pass_bytes], kb_ptr[e * sb_pass_bytes ..][0..sb_pass_bytes], 1, kv_h, pos, ng * 2, false);
+            const vb_ptr: [*]const u8 = @ptrCast(mlx.mlx_array_data_bfloat16(contig[5]) orelse return error.DiskCacheCorruptSsm);
             reorderLoopQkvHeadPos(v_buf[dp + q_pass_bytes + sb_pass_bytes ..][0..sb_pass_bytes], vb_ptr[e * sb_pass_bytes ..][0..sb_pass_bytes], 1, kv_h, pos, ng * 2, false);
         }
         const ko = try mlx.newData(k_buf.ptr, &.{total_ci}, .uint8);
@@ -756,6 +769,7 @@ fn packQuantKvSide(
     entries: []const trunk_mod.KVCacheEntry,
     is_keys: bool,
     keep_pos: usize,
+    has_biases: bool,
     s: mlx.mlx_stream,
 ) !mlx.mlx_array {
     const owned_wide = mlx.engine.widePhase();
@@ -772,48 +786,53 @@ fn packQuantKvSide(
 
     const q_elems = @as(usize, kv_h) * pos * hd_q;
     const sb_elems = @as(usize, kv_h) * pos * ng;
-    const per_pass_bytes = q_elems * 4 + sb_elems * 2 + sb_elems * 2;
+    const per_pass_bytes = q_elems * 4 + sb_elems * 2 + (if (has_biases) sb_elems * 2 else 0);
     const hdr_bytes: usize = 6 * 4;
     const total = hdr_bytes + @as(usize, e_cnt) * per_pass_bytes;
     const buf = try gpa.alloc(u8, total);
     defer gpa.free(buf);
-    const hdr = [_]u32{ LOOP_QKV_MAGIC, e_cnt, kv_h, pos, hd_q, ng };
+    const hdr = [_]u32{ if (has_biases) LOOP_QKV_MAGIC else LOOP_SYM_MAGIC, e_cnt, kv_h, pos, hd_q, ng };
     for (hdr, 0..) |v, i| std.mem.writeInt(u32, buf[i * 4 ..][0..4], v, .little);
 
     var cursor: usize = hdr_bytes;
     for (entries) |ent| {
         const qa_full = if (is_keys) ent.keys.array else ent.values.array;
         const sa_full = if (is_keys) ent.keys_scales.array else ent.values_scales.array;
-        const ba_full = if (is_keys) ent.keys_biases.array else ent.values_biases.array;
 
         var qa = mlx.mlx_array_new();
         defer _ = mlx.mlx_array_free(qa);
         var sa = mlx.mlx_array_new();
         defer _ = mlx.mlx_array_free(sa);
-        var ba = mlx.mlx_array_new();
-        defer _ = mlx.mlx_array_free(ba);
         try mlx.check(mlx.mlx_slice(&qa, qa_full, &.{ 0, 0, 0, 0 }, 4, &.{ 1, @intCast(kv_h), @intCast(pos), @intCast(hd_q) }, 4, &.{ 1, 1, 1, 1 }, 4, s));
         try mlx.check(mlx.mlx_slice(&sa, sa_full, &.{ 0, 0, 0, 0 }, 4, &.{ 1, @intCast(kv_h), @intCast(pos), @intCast(ng) }, 4, &.{ 1, 1, 1, 1 }, 4, s));
-        try mlx.check(mlx.mlx_slice(&ba, ba_full, &.{ 0, 0, 0, 0 }, 4, &.{ 1, @intCast(kv_h), @intCast(pos), @intCast(ng) }, 4, &.{ 1, 1, 1, 1 }, 4, s));
         const qc = try materializedOwnedCopy(s, qa);
         defer _ = mlx.mlx_array_free(qc);
         const sc = try materializedOwnedCopy(s, sa);
         defer _ = mlx.mlx_array_free(sc);
-        const bc = try materializedOwnedCopy(s, ba);
-        defer _ = mlx.mlx_array_free(bc);
         try mlx.check(mlx.mlx_array_eval(qc));
         try mlx.check(mlx.mlx_array_eval(sc));
-        try mlx.check(mlx.mlx_array_eval(bc));
 
         const q_ptr: [*]const u8 = @ptrCast(mlx.mlx_array_data_uint32(qc) orelse return error.TensorError);
-        const s_ptr: [*]const u8 = @ptrCast(mlx.mlx_array_data_bfloat16(sc) orelse return error.TensorError);
-        const b_ptr: [*]const u8 = @ptrCast(mlx.mlx_array_data_bfloat16(bc) orelse return error.TensorError);
+        const s_ptr: [*]const u8 = if (has_biases)
+            @ptrCast(mlx.mlx_array_data_bfloat16(sc) orelse return error.TensorError)
+        else
+            @ptrCast(mlx.mlx_array_data_float16(sc) orelse return error.TensorError);
         @memcpy(buf[cursor .. cursor + q_elems * 4], q_ptr[0 .. q_elems * 4]);
         cursor += q_elems * 4;
         @memcpy(buf[cursor .. cursor + sb_elems * 2], s_ptr[0 .. sb_elems * 2]);
         cursor += sb_elems * 2;
-        @memcpy(buf[cursor .. cursor + sb_elems * 2], b_ptr[0 .. sb_elems * 2]);
-        cursor += sb_elems * 2;
+        if (has_biases) {
+            const ba_full = if (is_keys) ent.keys_biases.array else ent.values_biases.array;
+            var ba = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(ba);
+            try mlx.check(mlx.mlx_slice(&ba, ba_full, &.{ 0, 0, 0, 0 }, 4, &.{ 1, @intCast(kv_h), @intCast(pos), @intCast(ng) }, 4, &.{ 1, 1, 1, 1 }, 4, s));
+            const bc = try materializedOwnedCopy(s, ba);
+            defer _ = mlx.mlx_array_free(bc);
+            try mlx.check(mlx.mlx_array_eval(bc));
+            const b_ptr: [*]const u8 = @ptrCast(mlx.mlx_array_data_bfloat16(bc) orelse return error.TensorError);
+            @memcpy(buf[cursor .. cursor + sb_elems * 2], b_ptr[0 .. sb_elems * 2]);
+            cursor += sb_elems * 2;
+        }
     }
     const host = mlx.engine.enter(s);
     defer host.end();
@@ -828,7 +847,8 @@ fn packExtraKvSide(
     s: mlx.mlx_stream,
 ) !mlx.mlx_array {
     if (kv.entries.len == 0 or !kv.entries[0].initialized or keep_pos == 0) return .{ .ctx = null };
-    if (kv.config.scheme != .off) return packQuantKvSide(gpa, kv.entries, is_keys, keep_pos, s);
+    const has_biases = kv.config.hasBiases();
+    if (kv.config.scheme != .off) return packQuantKvSide(gpa, kv.entries, is_keys, keep_pos, has_biases, s);
     const vec = mlx.mlx_vector_array_new();
     defer _ = mlx.mlx_vector_array_free(vec);
     var slices = try gpa.alloc(mlx.mlx_array, kv.entries.len);
@@ -1235,21 +1255,14 @@ pub fn unpackPendingLoopExtra(entry: *SSMCacheEntry, s: mlx.mlx_stream) !void {
                         try xacc.truncateOffload(pos);
                     }
                 } else {
-                    if (magic != LOOP_QKV_MAGIC) return error.TensorError;
-                    const e_cnt = std.mem.readInt(u32, ka[4..8], .little);
-                    const kv_h = std.mem.readInt(u32, ka[8..12], .little);
-                    const pos = std.mem.readInt(u32, ka[12..16], .little);
-                    const hd_q = std.mem.readInt(u32, ka[16..20], .little);
-                    const ng = std.mem.readInt(u32, ka[20..24], .little);
-                    if (e_cnt == 0 or kv_h == 0 or pos == 0 or hd_q == 0 or ng == 0) return error.TensorError;
-                    if (e_cnt != kv.entries.len) return error.TensorError;
-                    const q_elems = std.math.mul(usize, std.math.mul(usize, kv_h, pos) catch return error.TensorError, hd_q) catch return error.TensorError;
-                    const sb_elems = std.math.mul(usize, std.math.mul(usize, kv_h, pos) catch return error.TensorError, ng) catch return error.TensorError;
-                    const q_bytes = std.math.mul(usize, q_elems, 4) catch return error.TensorError;
-                    const sb_bytes = std.math.mul(usize, sb_elems, 2) catch return error.TensorError;
-                    const per_pass = std.math.add(usize, q_bytes, std.math.mul(usize, sb_bytes, 2) catch return error.TensorError) catch return error.TensorError;
-                    const total = std.math.add(usize, 24, std.math.mul(usize, e_cnt, per_pass) catch return error.TensorError) catch return error.TensorError;
-                    if (total != klen) return error.TensorError;
+                    const lay = try parseLoopQkvLayout(ka[0..klen]);
+                    if (lay.sym != (kv.config.scheme == .sym_i8) or lay.e_cnt != kv.entries.len) return error.TensorError;
+                    const kv_h = lay.kv_h;
+                    const pos = lay.pos;
+                    const hd_q = lay.hd_q;
+                    const ng = lay.ng;
+                    const q_bytes = lay.q_bytes;
+                    const sb_bytes = lay.sb_bytes;
                     var cur: usize = 24;
                     const host = mlx.engine.enter(s);
                     defer host.end();
@@ -1260,12 +1273,14 @@ pub fn unpackPendingLoopExtra(entry: *SSMCacheEntry, s: mlx.mlx_stream) !void {
                         ent.keys = .{ .array = try mlx.newData(ka + cur, &q_sh, .uint32) };
                         ent.values = .{ .array = try mlx.newData(va + cur, &q_sh, .uint32) };
                         cur += q_bytes;
-                        ent.keys_scales = .{ .array = try mlx.newData(ka + cur, &sb_sh, .bfloat16) };
-                        ent.values_scales = .{ .array = try mlx.newData(va + cur, &sb_sh, .bfloat16) };
+                        ent.keys_scales = .{ .array = try mlx.newData(ka + cur, &sb_sh, if (lay.sym) .float16 else .bfloat16) };
+                        ent.values_scales = .{ .array = try mlx.newData(va + cur, &sb_sh, if (lay.sym) .float16 else .bfloat16) };
                         cur += sb_bytes;
-                        ent.keys_biases = .{ .array = try mlx.newData(ka + cur, &sb_sh, .bfloat16) };
-                        ent.values_biases = .{ .array = try mlx.newData(va + cur, &sb_sh, .bfloat16) };
-                        cur += sb_bytes;
+                        if (!lay.sym) {
+                            ent.keys_biases = .{ .array = try mlx.newData(ka + cur, &sb_sh, .bfloat16) };
+                            ent.values_biases = .{ .array = try mlx.newData(va + cur, &sb_sh, .bfloat16) };
+                            cur += sb_bytes;
+                        }
                         ent.offset = pos;
                         ent.initialized = true;
                         ent.shared_view = false;

@@ -981,13 +981,16 @@ test "policy: kvBytesPerTokenAtBits computes exact quantized bytes without u64 o
     const t = std.testing;
     const policy = @import("billing/policy.zig");
     const big: u64 = 1 << 60;
-    try t.expectEqual(@as(u64, 17) << 55, policy.kvBytesPerTokenAtBits(big, 8));
+    try t.expectEqual(@as(u64, 9) << 56, policy.kvBytesPerTokenAtBits(big, 8));
     try t.expectEqual(@as(u64, 13) << 55, policy.kvBytesPerTokenAtBits(big, 6));
     try t.expectEqual(@as(u64, 9) << 55, policy.kvBytesPerTokenAtBits(big, 4));
 
     const max_u64 = std.math.maxInt(u64);
     for ([_]u64{ 4, 6, 8, 15 }) |bits| {
-        const expected: u64 = @intCast((@as(u128, max_u64) * (2 * bits + 1)) / 32);
+        const expected: u64 = if (bits == 8)
+            @intCast((@as(u128, max_u64) * 9) / 16)
+        else
+            @intCast((@as(u128, max_u64) * (2 * bits + 1)) / 32);
         try t.expectEqual(expected, policy.kvBytesPerTokenAtBits(max_u64, bits));
     }
     try t.expectEqual(max_u64, policy.kvBytesPerTokenAtBits(max_u64, 16));

@@ -1339,6 +1339,16 @@ pub fn attnDecodeSplit(sc: *Scope, a: DecodeArgs, splits: usize) !A {
     };
     // A riding split takes one more threadgroup a row, past the heads'.
     const ride = a.mixes;
+    if (packed_comp and a.pack_mode == .sym_i8 and !(a.nax and attnDecodeNaxFits(H, D, mlx.mlx_array_dtype(a.q), kt, packed_comp, a.pack_group))) {
+        const u = try qat_mod.unpackPicksSymI8(sc, a.comp, a.comp_scales, try sc.astype(a.topk, .int32), a.pack_group, kt);
+        var dense = a;
+        dense.comp = u.rows;
+        dense.comp_scales = sc_mod.none;
+        dense.comp_n = 0;
+        dense.pack_group = 0;
+        dense.topk = u.ids;
+        return attnDecodeSplit(sc, dense, splits);
+    }
     if (a.nax and attnDecodeNaxFits(H, D, mlx.mlx_array_dtype(a.q), kt, packed_comp, a.pack_group)) {
         return attnDecodeNaxSplit(sc, a, splits, L, H, D, kt, packed_comp, comp, ids, meta, scal, freqs, og, out_shape);
     }
@@ -1844,6 +1854,7 @@ pub const ATTN_NAX_FP4_PACK_HEADER = arch_msl.k.ATTN_NAX_FP4_PACK_HEADER;
 
 var attn_fused_def = Def{ .name = "dsv41_attn_fused", .ins = &.{ "q", "keys", "comp", "topk", "sink", "meta", "scal", "freqs" }, .outs = &.{"out"}, .source = ATTN_FUSED_SOURCE, .header = ATTN_EPI_HEADER };
 var attn_fused_fp4_def = Def{ .name = "dsv41_attn_fused_fp4", .ins = &.{ "q", "keys", "ccodes", "cscales", "topk", "sink", "meta", "scal", "freqs" }, .outs = &.{"out"}, .source = ATTN_FUSED_FP4_SOURCE, .header = ATTN_EPI_HEADER ++ qat_mod.PACK_HEADER };
+var attn_fused_i8_def = Def{ .name = "dsv41_attn_fused_i8", .ins = &.{ "q", "keys", "ccodes", "cscales", "topk", "sink", "meta", "scal", "freqs" }, .outs = &.{"out"}, .source = "#define DSV41_SYM_I8\n" ++ ATTN_FUSED_FP4_SOURCE ++ "\n#undef DSV41_SYM_I8\n", .header = ATTN_EPI_HEADER };
 
 var attn_nax_def = Def{ .name = "dsv41_attn_nax", .ins = &.{ "q", "keys", "comp", "topk", "sink", "meta", "scal", "freqs" }, .outs = &.{"out"}, .source = ATTN_NAX_SOURCE, .header = ATTN_NAX_HEADER ++ ATTN_EPI_HEADER };
 var attn_nax_fp4_def = Def{ .name = "dsv41_attn_nax_fp4", .ins = &.{ "q", "keys", "ccodes", "cscales", "topk", "sink", "meta", "scal", "freqs" }, .outs = &.{"out"}, .source = ATTN_NAX_FP4_SOURCE, .header = ATTN_NAX_HEADER ++ ATTN_EPI_HEADER ++ ATTN_NAX_FP4_PACK_HEADER };
@@ -1870,8 +1881,10 @@ var dequant_comp_fp4_def = Def{ .name = "dsv41_dequant_comp_fp4", .ins = &.{ "cc
 
 pub const ATTN_NAX_KT32_SOURCE = arch_msl.k.ATTN_NAX_KT32_SOURCE;
 pub const ATTN_NAX_FP4_KT32_SOURCE = arch_msl.k.ATTN_NAX_FP4_KT32_SOURCE;
+pub const ATTN_NAX_I8_KT32_SOURCE: [:0]const u8 = @embedFile("../kernels/dsv41/dsv41_attn_nax_i8_kt32.metal");
 var attn_nax_kt32_def = Def{ .name = "dsv41_attn_nax_kt32", .ins = &.{ "q", "keys", "comp", "topk", "sink", "meta", "scal", "freqs" }, .outs = &.{"out"}, .source = ATTN_NAX_KT32_SOURCE, .header = ATTN_NAX_HEADER ++ ATTN_EPI_HEADER };
 var attn_nax_fp4_kt32_def = Def{ .name = "dsv41_attn_nax_fp4_kt32", .ins = &.{ "q", "keys", "ccodes", "cscales", "topk", "sink", "meta", "scal", "freqs" }, .outs = &.{"out"}, .source = ATTN_NAX_FP4_KT32_SOURCE, .header = ATTN_NAX_HEADER ++ ATTN_EPI_HEADER ++ ATTN_NAX_FP4_PACK_HEADER };
+var attn_nax_i8_kt32_def = Def{ .name = "dsv41_attn_nax_i8_kt32", .ins = &.{ "q", "keys", "ccodes", "cscales", "topk", "sink", "meta", "scal", "freqs" }, .outs = &.{"out"}, .source = ATTN_NAX_I8_KT32_SOURCE, .header = ATTN_NAX_HEADER ++ ATTN_EPI_HEADER };
 
 /// Decode attention over `HB = 16` MQA heads per threadgroup on the NAX matrix units (`KT = 16`, `NSG = 8`),
 /// either single-pass (`!split_k`, with inverse RoPE + optional FP8 QAT + grouped output) or split-K (`split_k`,
@@ -2123,6 +2136,17 @@ var attn_split_nax_packed_def = Def{ .name = "dsv41_attn_split_nax_packed", .ins
 var attn_dec_nax_packed_ride_def = Def{ .name = "dsv41_attn_dec_nax_packed_ride", .ins = &.{ "q", "ring", "ccodes", "cscales", "topk", "sink", "meta", "scal", "freqs", "z", "eps" }, .outs = &.{ "out", "pre", "post", "comb" }, .source = ATTN_DEC_NAX_PACKED_RIDE_SOURCE, .header = ATTN_DEC_NAX_EPI_HEADER ++ "\n" ++ ATTN_NAX_FP4_PACK_HEADER };
 var attn_split_nax_packed_ride_def = Def{ .name = "dsv41_attn_split_nax_packed_ride", .ins = &.{ "q", "ring", "ccodes", "cscales", "topk", "meta", "scal", "z", "eps" }, .outs = &.{ "pacc", "pm", "pl", "pre", "post", "comb" }, .source = ATTN_SPLIT_NAX_PACKED_RIDE_SOURCE, .header = ATTN_NAX_HEADER ++ "\n" ++ ATTN_NAX_FP4_PACK_HEADER };
 
+pub const ATTN_DEC_NAX_I8_SOURCE = arch_msl.k.ATTN_DEC_NAX_I8_SOURCE;
+pub const ATTN_DEC_NAX_I8_RIDE_SOURCE = arch_msl.k.ATTN_DEC_NAX_I8_RIDE_SOURCE;
+pub const ATTN_SPLIT_NAX_I8_SOURCE = arch_msl.k.ATTN_SPLIT_NAX_I8_SOURCE;
+pub const ATTN_SPLIT_NAX_I8_RIDE_SOURCE = arch_msl.k.ATTN_SPLIT_NAX_I8_RIDE_SOURCE;
+pub const ATTN_DEC_NAX_I8_SPAN_SOURCE = arch_msl.k.ATTN_DEC_NAX_I8_SPAN_SOURCE;
+
+var attn_dec_nax_i8_def = Def{ .name = "dsv41_attn_dec_nax_i8", .ins = &.{ "q", "ring", "ccodes", "cscales", "topk", "sink", "meta", "scal", "freqs" }, .outs = &.{"out"}, .source = ATTN_DEC_NAX_I8_SOURCE, .header = ATTN_DEC_NAX_EPI_HEADER };
+pub var attn_split_nax_i8_def = Def{ .name = "dsv41_attn_split_nax_i8", .ins = &.{ "q", "ring", "ccodes", "cscales", "topk", "meta", "scal" }, .outs = &.{ "pacc", "pm", "pl" }, .source = ATTN_SPLIT_NAX_I8_SOURCE, .header = ATTN_NAX_HEADER };
+var attn_dec_nax_i8_ride_def = Def{ .name = "dsv41_attn_dec_nax_i8_ride", .ins = &.{ "q", "ring", "ccodes", "cscales", "topk", "sink", "meta", "scal", "freqs", "z", "eps" }, .outs = &.{ "out", "pre", "post", "comb" }, .source = ATTN_DEC_NAX_I8_RIDE_SOURCE, .header = ATTN_DEC_NAX_EPI_HEADER };
+var attn_split_nax_i8_ride_def = Def{ .name = "dsv41_attn_split_nax_i8_ride", .ins = &.{ "q", "ring", "ccodes", "cscales", "topk", "meta", "scal", "z", "eps" }, .outs = &.{ "pacc", "pm", "pl", "pre", "post", "comb" }, .source = ATTN_SPLIT_NAX_I8_RIDE_SOURCE, .header = ATTN_NAX_HEADER };
+
 fn attnDecodeNaxSplit(sc: *Scope, a: DecodeArgs, splits: usize, L: usize, H: usize, D: usize, kt: mlx.mlx_dtype, packed_comp: bool, comp: A, ids: A, meta: A, scal: A, freqs: A, og: usize, out_shape: []const c_int) !A {
     const ride = a.mixes;
     const hb: usize = 16;
@@ -2137,6 +2161,8 @@ fn attnDecodeNaxSplit(sc: *Scope, a: DecodeArgs, splits: usize, L: usize, H: usi
     const tg: Grid = .{ nsg * 32, 1, 1 };
     const common = [_]Tmpl{ .{ .name = "D", .v = ci(D) }, .{ .name = "HB", .v = ci(hb) }, .{ .name = "NSG", .v = ci(nsg) }, .{ .name = "KT", .v = ci(tile_k) } };
     const pack_tm = [_]Tmpl{ .{ .name = "G", .v = ci(a.pack_group) }, .{ .name = "MODE", .v = qat_mod.packMode(a.pack_mode) } };
+    const i8_tm = [_]Tmpl{.{ .name = "G", .v = ci(a.pack_group) }};
+    const is_i8 = packed_comp and a.pack_mode == .sym_i8;
     const hc = if (ride) |r| r.hc else 0;
     const rides = [_]Tmpl{ .{ .name = "HC", .v = ci(hc) }, .{ .name = "ITERS", .v = ci(if (ride) |r| r.iters else 0) } };
     const split_outs = [_]OutSpec{
@@ -2149,7 +2175,12 @@ fn attnDecodeNaxSplit(sc: *Scope, a: DecodeArgs, splits: usize, L: usize, H: usi
         const dts: []const TDtype = &.{ .{ .name = "T", .dt = kt }, .{ .name = "OT", .dt = a.out_dt } };
         const out = [_]OutSpec{.{ .shape = out_shape, .dt = a.out_dt }};
         var o: [4]A = undefined;
-        if (packed_comp) {
+        if (is_i8) {
+            if (ride) |r| {
+                try launch(sc, &attn_dec_nax_i8_ride_def, &.{ a.q, a.ring, a.comp, a.comp_scales, ids, a.sink, meta, scal, freqs, r.z, r.eps }, &(out ++ split_outs), grid, tg, &(tm ++ i8_tm ++ rides), dts, &o);
+                if (a.split) |sp| sp.* = .{ .pre = o[1], .post = o[2], .comb = o[3] };
+            } else try launch(sc, &attn_dec_nax_i8_def, &.{ a.q, a.ring, a.comp, a.comp_scales, ids, a.sink, meta, scal, freqs }, &out, grid, tg, &(tm ++ i8_tm), dts, o[0..1]);
+        } else if (packed_comp) {
             if (ride) |r| {
                 try launch(sc, &attn_dec_nax_packed_ride_def, &.{ a.q, a.ring, a.comp, a.comp_scales, ids, a.sink, meta, scal, freqs, r.z, r.eps }, &(out ++ split_outs), grid, tg, &(tm ++ pack_tm ++ rides), dts, &o);
                 if (a.split) |sp| sp.* = .{ .pre = o[1], .post = o[2], .comb = o[3] };
@@ -2166,7 +2197,12 @@ fn attnDecodeNaxSplit(sc: *Scope, a: DecodeArgs, splits: usize, L: usize, H: usi
         .{ .shape = &.{ ci(L), ci(H), ci(eff_splits) }, .dt = .float32 },
     };
     var parts: [6]A = undefined;
-    if (packed_comp) {
+    if (is_i8) {
+        if (ride) |r| {
+            try launch(sc, &attn_split_nax_i8_ride_def, &.{ a.q, a.ring, a.comp, a.comp_scales, ids, meta, scal, r.z, r.eps }, &(part_outs ++ split_outs), grid, tg, &(common ++ i8_tm ++ rides), &.{.{ .name = "T", .dt = kt }}, &parts);
+            if (a.split) |sp| sp.* = .{ .pre = parts[3], .post = parts[4], .comb = parts[5] };
+        } else try launch(sc, &attn_split_nax_i8_def, &.{ a.q, a.ring, a.comp, a.comp_scales, ids, meta, scal }, &part_outs, grid, tg, &(common ++ i8_tm), &.{.{ .name = "T", .dt = kt }}, parts[0..3]);
+    } else if (packed_comp) {
         if (ride) |r| {
             try launch(sc, &attn_split_nax_packed_ride_def, &.{ a.q, a.ring, a.comp, a.comp_scales, ids, meta, scal, r.z, r.eps }, &(part_outs ++ split_outs), grid, tg, &(common ++ pack_tm ++ rides), &.{.{ .name = "T", .dt = kt }}, &parts);
             if (a.split) |sp| sp.* = .{ .pre = parts[3], .post = parts[4], .comb = parts[5] };
@@ -2348,12 +2384,20 @@ pub fn attnFusedPacked(sc: *Scope, sink: A, q: A, keys_w: A, wp: usize, window: 
     const L = dim(q, 0);
     const H = dim(q, 1);
     const d = dim(q, 2);
-    if (group < 8 or group % 8 != 0 or dim(codes, 1) * 2 != d or d % group != 0 or dim(scales, 1) * group != d or dim(codes, 0) != dim(scales, 0)) return error.TensorShape;
+    const is_i8 = mode == .sym_i8;
+    const codes_ok = if (is_i8) dim(codes, 1) == d else dim(codes, 1) * 2 == d;
+    if (group < 8 or group % 8 != 0 or !codes_ok or d % group != 0 or dim(scales, 1) * group != d or dim(codes, 0) != dim(scales, 0)) return error.TensorShape;
     const dt = mlx.mlx_array_dtype(q);
     const keys = try sc.astype(keys_w, dt);
     const K = dim(topk, 1);
     const nc = dim(codes, 0);
     const picks = try sc.astype(topk, .int32);
+    if (is_i8) {
+        // Unpacking L * K rows here would materialize a multi-GiB buffer on SIMD GPUs.
+        const def_i8 = if (nax and attnQtileOn() and attnNaxFits(H, d)) &attn_nax_i8_kt32_def else &attn_fused_i8_def;
+        const extra_i8 = [_]Tmpl{.{ .name = "G", .v = ci(group) }};
+        return attnFusedLaunch(sc, def_i8, sink, q, keys, &.{ codes, scales }, wp, window, K, nc, picks, scale, out_dt, &extra_i8, epi);
+    }
     // When prefill queries reuse the compressed KV cache >= 4x (`L > 16` excludes decode), unpack `codes`/`scales`
     // once in a coalesced sweep (`dsv41_dequant_comp_fp4`, `D` in `{256, 512}`) and run the BF16 kernel.
     // On NAX GPUs, `MODE == 2` (`fp4_e4m3` NVFP4) runs the zero-hoist inline `unpack_f16` 1-pass `half x half`
@@ -2375,7 +2419,7 @@ fn attnFusedLaunch(sc: *Scope, def: *Def, sink: A, q: A, keys: A, comp: []const 
     const L = dim(q, 0);
     const H = dim(q, 1);
     const D = dim(q, 2);
-    const is_kt32 = def == &attn_nax_kt32_def or def == &attn_nax_fp4_kt32_def;
+    const is_kt32 = def == &attn_nax_kt32_def or def == &attn_nax_fp4_kt32_def or def == &attn_nax_i8_kt32_def;
     const is_nax = def == &attn_nax_def or def == &attn_nax_fp4_def or is_kt32;
     if (!attnFusedFits(H, D)) return error.TensorShape;
     if (is_nax and D % (fused_nsg * 32) != 0) return error.TensorShape;

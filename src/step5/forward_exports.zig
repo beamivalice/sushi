@@ -175,7 +175,36 @@ pub const core_fns = struct {
         var o: Ops = .{ .s = s };
         defer o.deinit();
         const rows = try step5_vision.towerEncodeImagesImpl(self, &o, pixel_values, stages);
-        return o.result(rows);
+        const out = try o.result(rows);
+        errdefer api.free(out);
+        if (stages) |st| {
+            var ln_pre: ?Arr = null;
+            errdefer if (ln_pre) |a| api.free(a);
+            var n_blk: usize = 0;
+            errdefer for (st.blocks[0..n_blk]) |a| api.free(a);
+            var vision_out: ?Arr = null;
+            errdefer if (vision_out) |a| api.free(a);
+            var down1_out: ?Arr = null;
+            errdefer if (down1_out) |a| api.free(a);
+            var down2_out: ?Arr = null;
+            errdefer if (down2_out) |a| api.free(a);
+
+            if (st.ln_pre) |a| ln_pre = try o.result(a);
+            const blk_count = @min(self.blocks.len, st.blocks.len);
+            for (0..blk_count) |i| {
+                st.blocks[i] = try o.result(st.blocks[i]);
+                n_blk = i + 1;
+            }
+            if (st.vision_out) |a| vision_out = try o.result(a);
+            if (st.down1_out) |a| down1_out = try o.result(a);
+            if (st.down2_out) |a| down2_out = try o.result(a);
+
+            st.ln_pre = ln_pre;
+            st.vision_out = vision_out;
+            st.down1_out = down1_out;
+            st.down2_out = down2_out;
+        }
+        return out;
     }
     pub fn visionTowerEncodeHost(self: *const types.Tower, s: api.Stream, pixels: []const u8, grid_h: u32, grid_w: u32) anyerror!Arr {
         var o: Ops = .{ .s = s };

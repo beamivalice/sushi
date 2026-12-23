@@ -22,8 +22,10 @@ const expectError = @import("../test_expect.zig").expectError;
 pub const SlabLayout = struct {
     hkv: u32,
     head_dim: u32,
-    /// `16` = BF16 (`k_q` / `v_q` hold K / V planes, scale/bias offsets 0); `8` / `6` / `4` = affine g64.
+    /// `16` = BF16 (`k_q` / `v_q` hold K / V planes, scale/bias offsets 0); `8` / `6` / `4` = affine g64 or sym_i8 g16.
     bits: u8,
+    /// True when storing symmetric INT8 (`gs=16`, fp16 scales, zero biases).
+    sym_i8: bool = false,
     /// Tokens per QSA block (`ratio = 4`).
     ratio: u32,
     /// Slab size in bytes (`16,384` for all release Qwen4 widths so BF16 MTP head and kv8/kv4 trunk share ONE pool).
@@ -55,6 +57,50 @@ pub const SlabLayout = struct {
     const plane_align: u32 = 16;
 
     pub const Error = error{Qwen4SlabLayoutUnsupported};
+
+    pub fn initSymI8(hkv: u32, head_dim: u32, ratio: u32) Error!SlabLayout {
+        if (hkv == 0 or head_dim == 0 or ratio == 0 or head_dim % 16 != 0) return error.Qwen4SlabLayoutUnsupported;
+        if (hkv > std.math.maxInt(i32)) return error.Qwen4SlabLayoutUnsupported;
+        const rows_per_blk: u128 = @as(u128, hkv) * @as(u128, ratio);
+        const qbytes_128: u128 = rows_per_blk * @as(u128, head_dim);
+        const sbytes_128: u128 = rows_per_blk * (@as(u128, head_dim) / 16) * 2;
+        if (qbytes_128 > max_page_bytes or sbytes_128 > max_page_bytes) return error.Qwen4SlabLayoutUnsupported;
+        const qbytes: u64 = @intCast(qbytes_128);
+        const sbytes: u64 = @intCast(sbytes_128);
+        var at: u64 = 0;
+        const k_q = at;
+        at = alignUpU64(at + qbytes, plane_align);
+        const k_s = at;
+        at = alignUpU64(at + sbytes, plane_align);
+        const v_q = at;
+        at = alignUpU64(at + qbytes, plane_align);
+        const v_s = at;
+        at = alignUpU64(at + sbytes, plane_align);
+        if (at > max_page_bytes) return error.Qwen4SlabLayoutUnsupported;
+        var pb: u32 = default_page_bytes;
+        const blk_bytes: u32 = @intCast(at);
+        while (pb < blk_bytes) pb <<= 1;
+        const bps: u32 = @min(pb / blk_bytes, max_sub_blocks);
+        if (bps == 0) return error.Qwen4SlabLayoutUnsupported;
+        return .{
+            .hkv = hkv,
+            .head_dim = head_dim,
+            .bits = 8,
+            .sym_i8 = true,
+            .ratio = ratio,
+            .page_bytes = pb,
+            .blk_bytes = blk_bytes,
+            .blocks_per_slab = bps,
+            .page_tokens = std.math.mul(u32, bps, ratio) catch return error.Qwen4SlabLayoutUnsupported,
+            .used_bytes = bps * blk_bytes,
+            .k_q = @intCast(k_q),
+            .k_s = @intCast(k_s),
+            .k_b = 0,
+            .v_q = @intCast(v_q),
+            .v_s = @intCast(v_s),
+            .v_b = 0,
+        };
+    }
 
     pub fn init(hkv: u32, head_dim: u32, bits: u8, ratio: u32) Error!SlabLayout {
         if (hkv == 0 or head_dim == 0 or ratio == 0) return error.Qwen4SlabLayoutUnsupported;
@@ -146,9 +192,9 @@ pub const SlabLayout = struct {
         return self.head_dim * self.bits / 32;
     }
 
-    /// Affine scale/bias groups per `(head, token)` row.
+    /// Scale/bias groups per `(head, token)` row.
     pub fn rowGroups(self: SlabLayout) u32 {
-        return self.head_dim / group_size;
+        return self.head_dim / (if (self.sym_i8) @as(u32, 16) else group_size);
     }
 
     /// Bit-packs `(slab_id << 4) | sub_blk` for Metal shift+mask addressing (zero division).
@@ -311,4 +357,21 @@ test "Qwen4 SlabLayout: rejects oversized BF16 and quantized geometries without 
     try expectError(error.Qwen4SlabLayoutUnsupported, SlabLayout.init(1 << 20, 256, 6, 4));
     // `page_tokens = blocks_per_slab * ratio` overflow is rejected cleanly.
     try expectError(error.Qwen4SlabLayoutUnsupported, SlabLayout.init(1, 1, 16, 0x7FFF_FFFF));
+}
+
+test "Qwen4 SlabLayout.initSymI8: release geometry (hkv=2, D=256, ratio=4) packs 3 x 4608 B blocks per 16 KiB slab with zero biases" {
+    const t = std.testing;
+    const s8 = try SlabLayout.initSymI8(2, 256, 4);
+    try t.expect(s8.sym_i8);
+    try t.expect(s8.isQuant());
+    try t.expectEqual(@as(u8, 8), s8.bits);
+    try t.expectEqual(@as(u32, 16), s8.rowGroups());
+    try t.expectEqual(@as(u32, 0), s8.k_b);
+    try t.expectEqual(@as(u32, 0), s8.v_b);
+    try t.expectEqual(@as(u32, 4608), s8.blk_bytes);
+    try t.expectEqual(@as(u32, 3), s8.blocks_per_slab);
+    try t.expectEqual(@as(u32, 12), s8.page_tokens);
+    try t.expectEqual(@as(u32, 13824), s8.used_bytes);
+    try t.expectEqual(@as(u32, 16384), s8.page_bytes);
+    try expectError(error.Qwen4SlabLayoutUnsupported, SlabLayout.initSymI8(2, 100, 4));
 }

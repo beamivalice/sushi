@@ -575,7 +575,7 @@ fn scoreHistory(self: *Trunk, ctx: *ForwardCtx, qk: mlx.mlx_array, fa: *const Fu
     const k32 = try qsaScoreOperand(self, entry, batch, nb, idx_hd, fused);
 
     // A packed cache gathers at every width (split-K, packed, or from its rebuild), never the mask arm.
-    const quantized = ctx.cache.config.scheme == .affine;
+    const quantized = ctx.cache.config.isQuant();
     const row_sparse = qsaAttnKernelEnabled() and
         (qsaSparseAttnServes(quantized, seq_len) or (quantized and seq_len >= FUSED256_MIN_Q_LEN));
     const gqa_ok = cfg.num_key_value_heads > 0 and
@@ -887,7 +887,8 @@ pub fn qsaBatchedAttn(
             }
         }
     }
-    const stacked = try qsaBatchedGatherAttnWith(self.allocator, self.s, q_rope, views, blks, slot_masks, ratio, attn_scale, arms, @intCast(self.config.indexer_budget), adaptive_nsplit, slots[0].cache.config.scheme == .off);
+    const allow_bf16_slots = slots[0].cache.config.scheme == .off and (layer != self.config.num_hidden_layers or self.cache.config.scheme == .off);
+    const stacked = try qsaBatchedGatherAttnWith(self.allocator, self.s, q_rope, views, blks, slot_masks, ratio, attn_scale, arms, @intCast(self.config.indexer_budget), adaptive_nsplit, allow_bf16_slots);
     for (slots, arms) |slot_ctx, arm| {
         qwen4_state.ctxOf(slot_ctx).qsa_arms.note(arm);
         if (self.spec.cost_trace.active) self.spec.cost_trace.attention |= switch (arm) {

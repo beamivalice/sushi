@@ -97,6 +97,7 @@ Two arms trading speed, memory, exactness, or distributed transport on the servi
 | var | where | default → effect | read |
 |---|---|---|---|
 | `SUSHI_DSV41_ATTN_FULL_SPAN` | `src/dsv41/dsv41_mla.zig` (`attnFullSpanOn`) | Default on: wide chunk attention heads run as one `attnFused` launch across all spans; `0`/`off`/`false` launches per span | per chunk |
+| `SUSHI_DSV41_I8_KEEP_FP4_QAT` | `src/dsv41/dsv41_flags.zig` (`configureKv`) | `1` keeps FP4 QAT before symmetric int8 compressed KV storage for comparisons. The indexer stays MXFP4 in both modes. | load |
 | `SUSHI_DSV41_CED_CP_STRIDE` | `src/dsv41/dsv41_config.zig` (`cedCheckpointStride`), `src/model.zig` | Interior SSM checkpoint capture stride for DeepSeek-V4.1 CED prefills (default `32768`; `0` defers to base chunk stride; hashed in TP digest) | per prefill |
 | `SUSHI_DSV41_DSPARK_EXACT` | `src/dsv41/dsv41_serving.zig`, `src/dsv41/dsv41_pipelines.zig` | Default on: DSpark trunk linears match across verify widths (NAX at 1 row, SIMD `lm_head`) so greedy bytes are width-invariant; `0` takes faster arms | load |
 | `SUSHI_DSV41_STOCHASTIC_DRAFT` | `src/dsv41/dsv41_serving.zig` (`stochasticDraftEnabled`) | Default on: enables stochastic DSpark drafting; `0`/`false`/`off` disables | once |

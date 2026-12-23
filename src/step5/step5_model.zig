@@ -1258,7 +1258,7 @@ pub fn getMultimodalEmbeddingsImpl(
 pub fn reserveForImpl(self: *Model, reach: usize) !void {
     const req_ = self.req();
     if (reach < req_.pos) return error.Step5ReachBelowState;
-    if (req_.kv.isQuant() and self.config.head_dim % 64 != 0) return error.Step5KvWidthUnsupported;
+    if (req_.kv.isQuant() and self.config.head_dim % req_.kv.group_size != 0) return error.Step5KvWidthUnsupported;
     req_.reach = reach;
     const owned = api.engine.widePhase();
     defer owned.end();
@@ -1523,9 +1523,9 @@ pub fn captureRowsImpl(self: *const Model, out: [][point_arrays]?Arr, pos: usize
                         row[0] = try step5_store.headRows(ks.buf(0), pos, self.s);
                         row[1] = try step5_store.headRows(vs.buf(0), pos, self.s);
                         row[2] = try step5_store.headRows(ks.buf(1), pos, self.s);
-                        row[3] = try step5_store.headRows(ks.buf(2), pos, self.s);
+                        if (d.kv_cfg.hasBiases()) row[3] = try step5_store.headRows(ks.buf(2), pos, self.s);
                         row[4] = try step5_store.headRows(vs.buf(1), pos, self.s);
-                        row[5] = try step5_store.headRows(vs.buf(2), pos, self.s);
+                        if (d.kv_cfg.hasBiases()) row[5] = try step5_store.headRows(vs.buf(2), pos, self.s);
                     }
                 }
                 if (d.proxy_dim > 0 and d.region_size > 0) {
@@ -1569,6 +1569,13 @@ pub fn restorePointImpl(self: *Model, from: []const [point_arrays]?Arr, pos: usi
                         const s1 = api.getShape(row[1].?);
                         if (s0.len != 2 or s1.len != 2 or s0[0] != ci(pos) or s1[0] != ci(pos)) return error.Step5PointMismatch;
                         try kvb.append(&.{ row[0].?, row[1].? }, self.s);
+                    } else if (d.kv_cfg.scheme == .sym_i8) {
+                        for ([_]usize{ 0, 1, 2, 4 }) |fi| {
+                            const sh = api.getShape(row[fi] orelse return error.Step5PointMismatch);
+                            if (sh.len != 2 or sh[0] != ci(pos)) return error.Step5PointMismatch;
+                        }
+                        try d.k_qstore.?.append(&.{ row[0].?, row[2].? }, self.s);
+                        try d.v_qstore.?.append(&.{ row[1].?, row[4].? }, self.s);
                     } else {
                         if (row[0] == null or row[1] == null or row[2] == null or row[3] == null or row[4] == null or row[5] == null) return error.Step5PointMismatch;
                         for (0..6) |fi| {
@@ -1645,9 +1652,9 @@ pub fn restoreDestImpl(self: *Model, l: usize, field: usize, row: usize, dtype: 
             0 => if (d.kv_bf16) |kv| kv.buf(0) else if (d.k_qstore) |ks| ks.buf(0) else null,
             1 => if (d.kv_bf16) |kv| kv.buf(1) else if (d.v_qstore) |vs| vs.buf(0) else null,
             2 => if (d.k_qstore) |ks| ks.buf(1) else null,
-            3 => if (d.k_qstore) |ks| ks.buf(2) else null,
+            3 => if (!d.kv_cfg.hasBiases()) null else if (d.k_qstore) |ks| ks.buf(2) else null,
             4 => if (d.v_qstore) |vs| vs.buf(1) else null,
-            5 => if (d.v_qstore) |vs| vs.buf(2) else null,
+            5 => if (!d.kv_cfg.hasBiases()) null else if (d.v_qstore) |vs| vs.buf(2) else null,
             6 => if (d.summary.cap > 0) d.summary.buf(0) else null,
             7 => d.pending_k_buf,
             8 => d.pending_z_buf,
@@ -1678,7 +1685,7 @@ pub fn restoreEndImpl(self: *Model, pos: usize, ids: []const u32, rows: []const 
         switch (st.*) {
             .sliding => |*sl| {
                 const w = sl.window;
-                const want = [point_arrays]usize{ w, w, if (scaled) w else 0, if (scaled) w else 0, if (scaled) w else 0, if (scaled) w else 0, 0, 0, 0 };
+                const want = [point_arrays]usize{ w, w, if (scaled) w else 0, if (req_.kv.hasBiases()) w else 0, if (scaled) w else 0, if (req_.kv.hasBiases()) w else 0, 0, 0, 0 };
                 if (!std.mem.eql(usize, &want, &got)) return error.Step5PointMismatch;
                 sl.pos = pos;
             },
@@ -1688,8 +1695,9 @@ pub fn restoreEndImpl(self: *Model, pos: usize, ids: []const u32, rows: []const 
                 const pend = if (has_sparse and d.region_size > 1) pos % d.region_size else 0;
                 const resident = if (d.offload == null) pos else 0;
                 const aux = if (scaled) resident else 0;
+                const bias = if (req_.kv.hasBiases()) resident else 0;
                 const want = [point_arrays]usize{
-                    resident, resident, aux,  aux, aux, aux,
+                    resident, resident, aux,  bias, aux, bias,
                     n_reg,    pend,     pend,
                 };
                 if (!std.mem.eql(usize, &want, &got)) return error.Step5PointMismatch;
@@ -2199,7 +2207,8 @@ fn inferPointKv(cfg: *const step5_config.Config, from: []const [point_arrays]?Ar
     if (full_elems == 0) return .engine_default;
     const bits: u8 = @intCast((cols * 32) / full_elems);
     return switch (bits) {
-        4, 6, 8 => kv_quant.KVQuantConfig.affine(bits),
+        8 => if (from[0][3] == null) .engine_default else kv_quant.KVQuantConfig.affine(8),
+        4, 6 => kv_quant.KVQuantConfig.affine(bits),
         else => .engine_default,
     };
 }

@@ -470,7 +470,7 @@ test "step5 mtp: multi-round partial accept, ring wrap, rollback, and re-draft z
 
     for ([_]struct { kv: kv_quant.KVQuantConfig, bits: u64 }{
         .{ .kv = .dense, .bits = 16 },
-        .{ .kv = kv_quant.KVQuantConfig.affine(8), .bits = 8 },
+        .{ .kv = kv_quant.KVQuantConfig.symI8(), .bits = 8 },
         .{ .kv = kv_quant.KVQuantConfig.affine(6), .bits = 6 },
         .{ .kv = kv_quant.KVQuantConfig.affine(4), .bits = 4 },
     }) |arm| {

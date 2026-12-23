@@ -178,8 +178,11 @@ pub fn probeLoop(io: std.Io, config: *model.ModelConfig, model_dir: []const u8, 
     };
 }
 
-/// Launch-flag refusals specific to Flash-Next (invalid `--loop*` combos, `--loop` off Sushi Cooler).
+/// Launch-flag refusals specific to Flash-Next (invalid `--loop*` combos, `--loop` off Sushi Cooler,
+/// and `--kv-offload on` with unsupported `sym_i8` KV8).
 pub fn refusal(config: *const model.ModelConfig, use: flags.LaunchFlagUse) ?[]const u8 {
+    if ((config.kv_offload_active or use.kv_offload) and use.kv_quant_config.scheme == .sym_i8)
+        return "--kv-offload does not yet support sym_i8 KV8 on qwen4; pass --kv-quant 4|6|off or drop --kv-offload";
     if (qwen4_loop.refusal(use.loop, null, config.num_hidden_layers)) |why| return why;
     if (use.loop.isRequested()) {
         if ((config.tp.size orelse 1) > 1) return "--loop is not supported with tensor parallelism (--tp) on qwen4_exp yet; drop --loop or --tp";
@@ -287,4 +290,16 @@ test "qwen4 probeLoop refuses a core beyond the model before planning" {
     cfg.num_hidden_layers = 49;
     probeLoop(t.io, &cfg, dir, true);
     try t.expect(cfg.loop.probed and cfg.loop.planned_active);
+}
+
+test "qwen4 flags: --kv-offload on refuses sym_i8 KV8 and accepts affine 4/6 and dense BF16" {
+    const kv_mod = @import("../kv_quant_config.zig");
+    var cfg: model.ModelConfig = .{ .model_type = "qwen4_exp", .num_hidden_layers = 48 };
+    const why = flags.archFlagRefusal(&cfg, .{ .kv_offload = true, .kv_quant_config = .engine_default }) orelse return error.TestExpectedRefusal;
+    try std.testing.expect(std.mem.indexOf(u8, why, "--kv-quant 4|6|off") != null);
+    cfg.kv_offload_active = true;
+    try std.testing.expect(flags.archFlagRefusal(&cfg, .{ .kv_quant_config = kv_mod.KVQuantConfig.symI8() }) != null);
+    for ([_]kv_mod.KVQuantConfig{ .dense, kv_mod.KVQuantConfig.affine(6), kv_mod.KVQuantConfig.affine(4) }) |ok| {
+        try std.testing.expect(flags.archFlagRefusal(&cfg, .{ .kv_offload = true, .kv_quant_config = ok }) == null);
+    }
 }

@@ -227,13 +227,13 @@ const shared =
     \\                      decode step when passes 1 and 2 already agree (e.g. 0.999
     \\                      strictest, 0.98 balanced, 0.95 faster).
     \\  --kv-quant <mode>   KV-cache quantization scheme:
-    \\                        8, 6 or 4 — affine group quant; default 8 on
-    \\                          every model but DeepSeek-V4.1, which has no
-    \\                          KV cache and refuses the flag. 16 (or `off` / 0)
-    \\                          keeps dense bf16 KV. It outranks a
-    \\                          model's model-settings.json `kv_quant`.
-    \\                          Per-request override via the `kv_quant`
-    \\                          body field.
+    \\                        8 — symmetric INT8 (group_size=16, FP16 scales);
+    \\                          default on every model but DeepSeek-V4.1, where
+    \\                          omitting keeps stock NVFP4 and `--kv-quant 8`
+    \\                          opts in. 6 or 4 — affine group quant (gs=64).
+    \\                        16 (or `off` / 0) keeps dense bf16 KV. Outranks
+    \\                          model-settings.json `kv_quant`. Per-request
+    \\                          override via the `kv_quant` body field.
     \\  --prefill-chunk-max <n>
     \\                      The widest prefill chunk any forward of this model runs:
     \\                        512, 1024, 2048, 4096, 8192 or 16384 rows (default: the

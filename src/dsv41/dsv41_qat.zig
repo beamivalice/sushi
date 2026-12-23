@@ -15,8 +15,8 @@ const evalAll = sc_mod.evalAll;
 // ── fake quantization ────────────────────────────────────────────────────
 
 /// fp8 e4m3 with a power-of-two scale per group, fp4 e2m1 with a power-of-two scale, fp4 e2m1 with an
-/// e4m3 scale (the compressed KV, groups of 16).
-pub const Qat = enum(c_int) { fp8_ue8m0 = 0, fp4_ue8m0 = 1, fp4_e4m3 = 2 };
+/// e4m3 scale (the compressed KV, groups of 16), or opt-in symmetric int8 with f16 scales (`--kv-quant 8`).
+pub const Qat = enum(c_int) { fp8_ue8m0 = 0, fp4_ue8m0 = 1, fp4_e4m3 = 2, sym_i8 = 3 };
 
 pub const QAT_HEADER = arch_msl.qat.QAT_HEADER;
 
@@ -197,13 +197,90 @@ var pack_kernel: ?mlx.mlx_fast_metal_kernel = null;
 var pack_cfgs: metal_def.CfgCache = .{};
 var unpack_kernel: ?mlx.mlx_fast_metal_kernel = null;
 var unpack_cfgs: metal_def.CfgCache = .{};
+var pack_sym_i8_kernel: ?mlx.mlx_fast_metal_kernel = null;
+var pack_sym_i8_cfgs: metal_def.CfgCache = .{};
+var unpack_sym_i8_kernel: ?mlx.mlx_fast_metal_kernel = null;
+var unpack_sym_i8_cfgs: metal_def.CfgCache = .{};
+var unpack_picks_sym_i8_kernel: ?mlx.mlx_fast_metal_kernel = null;
+var unpack_picks_sym_i8_cfgs: metal_def.CfgCache = .{};
+
+pub const PACK_SYM_I8_SOURCE: [:0]const u8 = @embedFile("../kernels/dsv41/dsv41_pack_sym_i8.metal");
+pub const UNPACK_SYM_I8_SOURCE: [:0]const u8 = @embedFile("../kernels/dsv41/dsv41_unpack_sym_i8.metal");
+pub const UNPACK_PICKS_SYM_I8_SOURCE: [:0]const u8 = @embedFile("../kernels/dsv41/dsv41_unpack_picks_sym_i8.metal");
+
+pub fn isSymI8(mode: Qat) bool {
+    return mode == .sym_i8;
+}
 
 pub fn packMode(mode: Qat) c_int {
     return switch (mode) {
         .fp4_ue8m0 => 1,
         .fp4_e4m3 => 2,
+        .sym_i8 => 3,
         .fp8_ue8m0 => unreachable,
     };
+}
+
+/// Rows `x` `[n, w]` stored as symmetric int8 codes `[n, w]` u8 (two's-complement `int8_t`) and f16 scales `[n, w/group]`.
+pub fn packSymI8(sc: *Scope, x: A, group: usize) !Packed {
+    const n = dim(x, 0);
+    const w = dim(x, 1);
+    std.debug.assert(group >= 8 and group % 8 == 0 and w % group == 0);
+    const k = try kernelNew(&pack_sym_i8_kernel, "dsv41_pack_sym_i8", &.{"x"}, &.{ "codes", "scales" }, PACK_SYM_I8_SOURCE, "");
+    const ng = n * w / group;
+    const s_codes = [_]c_int{ ci(n), ci(w) };
+    const s_scales = [_]c_int{ ci(n), ci(w / group) };
+    const acq = try pack_sym_i8_cfgs.acquire(
+        &.{ .{ .shape = &s_codes, .dt = .uint8 }, .{ .shape = &s_scales, .dt = .float16 } },
+        .{ @max(ng, 1), 1, 1 },
+        .{ @min(@max(ng, 1), 256), 1, 1 },
+        &.{.{ .name = "G", .v = ci(group) }},
+        &.{},
+    );
+    defer acq.release();
+    var o: [2]A = undefined;
+    try applyKernel(sc, k, &.{x}, acq.cfg, &o);
+    return .{ .codes = o[0], .scales = o[1] };
+}
+
+/// Values of `sym_i8` packed rows (`codes` `[n, w]` u8, `scales` `[n, w/group]` f16) as `[n, w]` in `dt`.
+pub fn unpackSymI8(sc: *Scope, p: Packed, group: usize, dt: mlx.mlx_dtype) !A {
+    const n = dim(p.codes, 0);
+    const w = dim(p.codes, 1);
+    const k = try kernelNew(&unpack_sym_i8_kernel, "dsv41_unpack_sym_i8", &.{ "codes", "scales" }, &.{"y"}, UNPACK_SYM_I8_SOURCE, "");
+    const s_out = [_]c_int{ ci(n), ci(w) };
+    const acq = try unpack_sym_i8_cfgs.acquire(
+        &.{.{ .shape = &s_out, .dt = dt }},
+        .{ @max(n * w, 1), 1, 1 },
+        .{ 256, 1, 1 },
+        &.{.{ .name = "G", .v = ci(group) }},
+        &.{.{ .name = "T", .dt = dt }},
+    );
+    defer acq.release();
+    var o: [1]A = undefined;
+    try applyKernel(sc, k, &.{ p.codes, p.scales }, acq.cfg, &o);
+    return o[0];
+}
+
+/// Gathers and unpacks `sym_i8` rows (`codes` `[nc, w]` u8, `scales` `[nc, w/group]` f16) picked by `topk` `[L, K]` int32.
+pub fn unpackPicksSymI8(sc: *Scope, codes: A, scales: A, topk: A, group: usize, dt: mlx.mlx_dtype) !UnpackedPicks {
+    const n = mlx.mlx_array_size(topk);
+    const w = dim(codes, 1);
+    std.debug.assert(w % 8 == 0 and group >= 8 and group % 8 == 0);
+    const k = try kernelNew(&unpack_picks_sym_i8_kernel, "dsv41_unpack_picks_sym_i8", &.{ "codes", "scales", "topk" }, &.{ "y", "ids" }, UNPACK_PICKS_SYM_I8_SOURCE, "");
+    const s_y = [_]c_int{ ci(n), ci(w) };
+    const sh = mlx.getShape(topk);
+    const acq = try unpack_picks_sym_i8_cfgs.acquire(
+        &.{ .{ .shape = &s_y, .dt = dt }, .{ .shape = sh, .dt = .int32 } },
+        .{ @max(n * w / 8, 1), 1, 1 },
+        .{ 256, 1, 1 },
+        &.{.{ .name = "G", .v = ci(group) }},
+        &.{.{ .name = "T", .dt = dt }},
+    );
+    defer acq.release();
+    var o: [2]A = undefined;
+    try applyKernel(sc, k, &.{ codes, scales, topk }, acq.cfg, &o);
+    return .{ .rows = o[0], .ids = o[1] };
 }
 
 /// Rows `x` `[n, w]` of an FP4 round trip (`mode`, `group`) in their stored form: codes `[n, w/2]`, scales `[n, w/group]`.
@@ -511,6 +588,32 @@ test "dsv41 packed fp4: rows of both FP4 round trips come back from their stored
         const gb = mlx.mlx_array_data_uint8(got).?[0..mlx.mlx_array_size(got)];
         try testing.expectEqualSlices(u8, wb, gb);
     };
+}
+
+test "dsv41 sym_i8 pack handles half limits, nonfinite values and exact ties" {
+    try mlx.requireGpu();
+    var sc = Scope.plain(testing.allocator, mlx.gpuStream());
+    defer sc.deinit();
+    var x: [64]f32 = @splat(0);
+    x[0] = std.math.nan(f32);
+    x[1] = std.math.inf(f32);
+    x[2] = -std.math.inf(f32);
+    x[3] = 127 * 141;
+    x[4] = 15.5 * 141;
+    x[5] = -16.5 * 141;
+    x[16] = 65504;
+    x[32] = 0x1p-24;
+    x[33] = 0x1p-149;
+    const p = try packSymI8(&sc, try sc.floats(&x, &.{ 4, 16 }), 16);
+    const got = try toHostF32(&sc, try unpackSymI8(&sc, p, 16, .float32));
+    defer testing.allocator.free(got);
+    var want: [64]f32 = @splat(0);
+    want[3] = x[3];
+    want[4] = 16 * 141;
+    want[5] = -16 * 141;
+    want[16] = 127 * 515.5;
+    want[32] = x[32];
+    try testing.expectEqualSlices(f32, &want, got);
 }
 
 test "dsv41 hc split: the sinkhorn coefficients match the reference formulas" {

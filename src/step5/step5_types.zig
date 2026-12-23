@@ -193,19 +193,20 @@ pub const OffloadEnvelopeInfo = struct {
 
 // ── KV / DSA State Layout (`step5_store`) ────────────────────────────────────────────────────────
 
-/// Zero-copy view of raw quantized K/V cache backing buffers (`[cap, words]` U32 + `[cap, groups]` BF16).
+/// Zero-copy view of raw quantized K/V cache backing buffers (`[cap, words]` U32 + `[cap, groups]` scales/biases).
 pub const QuantKv = struct {
     k_q: Arr,
     k_s: Arr,
-    k_b: Arr,
+    k_b: ?Arr = null,
     v_q: Arr,
     v_s: Arr,
-    v_b: Arr,
+    v_b: ?Arr = null,
     n_kv: usize,
     hkv: usize,
     head_dim: usize,
     bits: u8,
     group_size: u32,
+    scheme: kv_quant.Scheme = .affine,
 };
 
 pub const KvPair = struct { k: Arr, v: Arr };
@@ -262,7 +263,7 @@ pub const SlidingState = struct {
 
     /// Pre-allocates ring buffers via `mlx_pages.ringBuffer` so forwards allocate zero state.
     pub fn reserve(self: *SlidingState, s: api.Stream) !void {
-        if (self.kv_cfg.isQuant() and self.head_dim % 64 != 0) return error.Step5KvWidthUnsupported;
+        if (self.kv_cfg.isQuant() and self.head_dim % self.kv_cfg.group_size != 0) return error.Step5KvWidthUnsupported;
         if (api.isStream(s) and api.engine.arenaActive()) {
             api.engine.setRefusal("step5_store.SlidingState.reserve: ring allocation refused during an active arena execution");
             return error.FixedBlocksHeld;
@@ -273,6 +274,13 @@ pub const SlidingState = struct {
         if (!self.kv_cfg.isQuant()) {
             if (self.k_bf16 == null) self.k_bf16 = (try mlx_pages.ringBuffer(&.{ ci(self.window), ci(cols) }, .bfloat16, s)).array;
             if (self.v_bf16 == null) self.v_bf16 = (try mlx_pages.ringBuffer(&.{ ci(self.window), ci(cols) }, .bfloat16, s)).array;
+        } else if (self.kv_cfg.scheme == .sym_i8) {
+            const words = packedWordsPerRow(self.hkv, self.head_dim, 8);
+            const groups = (self.hkv * self.head_dim) / self.kv_cfg.group_size;
+            if (self.k_q == null) self.k_q = (try mlx_pages.ringBuffer(&.{ ci(self.window), ci(words) }, .uint32, s)).array;
+            if (self.k_s == null) self.k_s = (try mlx_pages.ringBuffer(&.{ ci(self.window), ci(groups) }, .float16, s)).array;
+            if (self.v_q == null) self.v_q = (try mlx_pages.ringBuffer(&.{ ci(self.window), ci(words) }, .uint32, s)).array;
+            if (self.v_s == null) self.v_s = (try mlx_pages.ringBuffer(&.{ ci(self.window), ci(groups) }, .float16, s)).array;
         } else {
             const words = packedWordsPerRow(self.hkv, self.head_dim, self.kv_cfg.bits);
             const groups = groupsPerRow(self.hkv, self.head_dim);
@@ -299,22 +307,23 @@ pub const SlidingState = struct {
         return if (self.pos > self.window) (self.pos % self.window) else 0;
     }
 
-    /// Zero-copy view of the raw quantized ring buffers for in-kernel quantized attention.
+    /// Zero-copy view of the raw quantized ring buffers for in-kernel quantized attention (affine and sym_i8).
     pub fn rawQuantKv(self: *const SlidingState) ?QuantKv {
         const live = self.liveLen();
         if (!self.kv_cfg.isQuant() or live == 0) return null;
         return .{
             .k_q = self.k_q orelse return null,
             .k_s = self.k_s orelse return null,
-            .k_b = self.k_b orelse return null,
+            .k_b = if (self.kv_cfg.hasBiases()) (self.k_b orelse return null) else null,
             .v_q = self.v_q orelse return null,
             .v_s = self.v_s orelse return null,
-            .v_b = self.v_b orelse return null,
+            .v_b = if (self.kv_cfg.hasBiases()) (self.v_b orelse return null) else null,
             .n_kv = live,
             .hkv = self.hkv,
             .head_dim = self.head_dim,
             .bits = self.kv_cfg.bits,
             .group_size = self.kv_cfg.group_size,
+            .scheme = self.kv_cfg.scheme,
         };
     }
 };
@@ -373,6 +382,15 @@ pub const DsaState = struct {
                 .{ .cols = cols, .dtype = .bfloat16 },
                 .{ .cols = cols, .dtype = .bfloat16 },
             }, rows_grow_div);
+        } else if (kv_cfg.scheme == .sym_i8) {
+            const words = packedWordsPerRow(hkv, head_dim, 8);
+            const groups = (hkv * head_dim) / kv_cfg.group_size;
+            const parts = [_]row_store.Part{
+                .{ .cols = words, .dtype = .uint32 },
+                .{ .cols = groups, .dtype = .float16 },
+            };
+            st.k_qstore = row_store.Store.init(&parts, rows_grow_div);
+            st.v_qstore = row_store.Store.init(&parts, rows_grow_div);
         } else {
             const words = packedWordsPerRow(hkv, head_dim, kv_cfg.bits);
             const groups = groupsPerRow(hkv, head_dim);
@@ -446,7 +464,7 @@ pub const DsaState = struct {
 
     /// Pre-allocates growable KV + summary stores and fixed pending tail buffers for `reach` tokens.
     pub fn reserveFor(self: *DsaState, reach: usize, s: api.Stream) !void {
-        if (self.kv_cfg.isQuant() and self.head_dim % 64 != 0) return error.Step5KvWidthUnsupported;
+        if (self.kv_cfg.isQuant() and self.head_dim % self.kv_cfg.group_size != 0) return error.Step5KvWidthUnsupported;
         const owned = if (api.isStream(s)) api.engine.widePhase() else null;
         defer if (owned) |w| w.end();
         if (reach > 0) {
@@ -513,7 +531,7 @@ pub const DsaState = struct {
         }
     }
 
-    /// Zero-copy view of the raw quantized K/V backing buffers (`used = pos <= cap`) for in-kernel attention.
+    /// Zero-copy view of the raw quantized K/V backing buffers (`used = pos <= cap`) for in-kernel attention (affine and sym_i8).
     pub fn rawQuantKv(self: *const DsaState) ?QuantKv {
         if (!self.kv_cfg.isQuant() or self.pos == 0) return null;
         const ks = &(self.k_qstore orelse return null);
@@ -522,15 +540,16 @@ pub const DsaState = struct {
         return .{
             .k_q = ks.buf(0),
             .k_s = ks.buf(1),
-            .k_b = ks.buf(2),
+            .k_b = if (self.kv_cfg.hasBiases()) ks.buf(2) else null,
             .v_q = vs.buf(0),
             .v_s = vs.buf(1),
-            .v_b = vs.buf(2),
+            .v_b = if (self.kv_cfg.hasBiases()) vs.buf(2) else null,
             .n_kv = self.pos,
             .hkv = self.hkv,
             .head_dim = self.head_dim,
             .bits = self.kv_cfg.bits,
             .group_size = self.kv_cfg.group_size,
+            .scheme = self.kv_cfg.scheme,
         };
     }
 };
@@ -821,7 +840,44 @@ pub const Tower = struct {
     }
 
     pub fn encodeImages(self: *const Tower, o: *Ops, pixel_values: Arr, stages: ?*VisionStages) !Arr {
-        return o.own(try callCore("visionTowerEncodeImages", .{ self, o.s, pixel_values, stages }));
+        const out = try callCore("visionTowerEncodeImages", .{ self, o.s, pixel_values, stages });
+        const owned = try o.own(out);
+        if (stages) |st| {
+            const blk_count = @min(self.blocks.len, st.blocks.len);
+            var owned_ln = false;
+            var owned_blks: usize = 0;
+            var owned_vis = false;
+            var owned_d1 = false;
+            var owned_d2 = false;
+            errdefer {
+                if (!owned_ln) if (st.ln_pre) |a| api.free(a);
+                for (st.blocks[owned_blks..blk_count]) |a| api.free(a);
+                if (!owned_vis) if (st.vision_out) |a| api.free(a);
+                if (!owned_d1) if (st.down1_out) |a| api.free(a);
+                if (!owned_d2) if (st.down2_out) |a| api.free(a);
+            }
+            if (st.ln_pre) |a| {
+                _ = try o.own(a);
+                owned_ln = true;
+            }
+            for (st.blocks[0..blk_count]) |a| {
+                _ = try o.own(a);
+                owned_blks += 1;
+            }
+            if (st.vision_out) |a| {
+                _ = try o.own(a);
+                owned_vis = true;
+            }
+            if (st.down1_out) |a| {
+                _ = try o.own(a);
+                owned_d1 = true;
+            }
+            if (st.down2_out) |a| {
+                _ = try o.own(a);
+                owned_d2 = true;
+            }
+        }
+        return owned;
     }
 
     pub fn encodeHost(self: *const Tower, o: *Ops, pixels: []const u8, grid_h: u32, grid_w: u32) !Arr {
@@ -1432,6 +1488,9 @@ pub const Request = struct {
                 .sliding => |*sl| {
                     if (!sl.kv_cfg.isQuant()) {
                         if (sl.k_bf16 == null or sl.v_bf16 == null) return true;
+                    } else if (sl.kv_cfg.scheme == .sym_i8) {
+                        if (sl.k_q == null or sl.k_s == null or
+                            sl.v_q == null or sl.v_s == null) return true;
                     } else {
                         if (sl.k_q == null or sl.k_s == null or sl.k_b == null or
                             sl.v_q == null or sl.v_s == null or sl.v_b == null) return true;

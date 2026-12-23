@@ -350,9 +350,16 @@ pub fn newState(m: *const Model) !State {
         for (layers, 0..) |*l, li| {
             l.* = .{ .win = try Ring.init(c.window + slack, c.head_dim, m.act, s) };
             made += 1;
-            // With the round trips on, the rows are FP4 values and are kept in that format.
+            // With the round trips on, the rows are FP4 values and are kept in that format;
+            // `--kv-quant 8` stores compressed KV as `sym_i8` (f16 scales per `comp_i8_group`).
             const packed_kv = m.qat_on and m.pack_kv;
-            if (m.isKvSource(li)) l.comp = .{ .width = c.head_dim, .dtype = m.act, .pack = if (packed_kv) .{ .mode = .fp4_e4m3, .group = 16 } else null };
+            const comp_pack: ?store_mod.Rows.Pack = if (m.cfg.comp_i8)
+                .{ .mode = .sym_i8, .group = m.cfg.comp_i8_group }
+            else if (packed_kv)
+                .{ .mode = .fp4_e4m3, .group = 16 }
+            else
+                null;
+            if (m.isKvSource(li)) l.comp = .{ .width = c.head_dim, .dtype = m.act, .pack = comp_pack };
             if (c.isOwner(li)) l.idx_k = .{ .width = c.index_head_dim, .dtype = m.act, .pack = if (packed_kv) .{ .mode = .fp4_ue8m0, .group = 32 } else null };
         }
         break :blk layers;

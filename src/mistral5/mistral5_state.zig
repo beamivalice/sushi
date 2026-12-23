@@ -186,7 +186,7 @@ pub const RestoreBinding = struct { cache_key: usize = 0, request: ?*Request = n
 
 pub const max_gdp: usize = 64;
 pub const max_dsa: usize = 32;
-pub const fp8_kv_width: c_int = 528;
+pub const fp8_kv_width: c_int = @import("mistral5_slab_layout.zig").SlabLayout.fp8_row_bytes;
 pub const bf16_kv_width: c_int = 1024;
 pub const index_width: c_int = 132;
 
@@ -494,7 +494,7 @@ pub const Cache = struct {
     }
 };
 
-test "Mistral slot bill covers Nano and Flash GDP histories and FP8 trunk / BF16 MTP KV" {
+test "Mistral slot bill covers Nano and Flash GDP histories and INT8 trunk / BF16 MTP KV" {
     const fixtures = @import("mistral5_fixtures.zig");
     var nano_cfg = try cfg.Config.parseParamsJson(std.testing.allocator, fixtures.config);
     defer nano_cfg.deinit(std.testing.allocator);
@@ -503,8 +503,8 @@ test "Mistral slot bill covers Nano and Flash GDP histories and FP8 trunk / BF16
     try std.testing.expectEqual(@as(u16, 8), nano.dsa_count);
     try std.testing.expectEqual(@as(u16, 24), nano.gdp_heads);
     try std.testing.expectEqual(@as(u64, 32 * (24 * 64 * 128 + 3 * 16896) * 4), nano.fixedBytes());
-    try std.testing.expectEqual(@as(u64, 8 * (528 + 132)), nano.perTokenBytes(false));
-    try std.testing.expectEqual(@as(u64, 8 * (528 + 132) + (1024 + 132)), nano.perTokenBytes(true));
+    try std.testing.expectEqual(@as(u64, 8 * (576 + 132)), nano.perTokenBytes(false));
+    try std.testing.expectEqual(@as(u64, 8 * (576 + 132) + (1024 + 132)), nano.perTokenBytes(true));
     try std.testing.expectEqual(fp8_kv_width, nano.kvWidth(7));
     try std.testing.expectEqual(bf16_kv_width, nano.kvWidth(8));
 
@@ -515,8 +515,8 @@ test "Mistral slot bill covers Nano and Flash GDP histories and FP8 trunk / BF16
     try std.testing.expectEqual(@as(u16, 12), flash.dsa_count);
     try std.testing.expectEqual(@as(u16, 40), flash.gdp_heads);
     try std.testing.expectEqual(@as(u64, 40 * (40 * 64 * 128 + 3 * 28160) * 4), flash.fixedBytes());
-    try std.testing.expectEqual(@as(u64, 12 * (528 + 132)), flash.perTokenBytes(false));
-    try std.testing.expectEqual(@as(u64, 12 * (528 + 132) + (1024 + 132)), flash.perTokenBytes(true));
+    try std.testing.expectEqual(@as(u64, 12 * (576 + 132)), flash.perTokenBytes(false));
+    try std.testing.expectEqual(@as(u64, 12 * (576 + 132) + (1024 + 132)), flash.perTokenBytes(true));
     try std.testing.expectEqual(fp8_kv_width, flash.kvWidth(11));
     try std.testing.expectEqual(bf16_kv_width, flash.kvWidth(12));
 }

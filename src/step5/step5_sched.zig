@@ -27,7 +27,7 @@ pub fn initRequest(allocator: std.mem.Allocator, config: *const model.ModelConfi
 
 pub fn checkKvQuant(_: *const model.ModelConfig, kv: kv_quant.KVQuantConfig) !void {
     if (step5_flags.storesKv(kv)) return;
-    @import("../log.zig").err("step5_vl: KV at {s} {d} bits is not served: BF16, kv8, kv6, or kv4 affine\n", .{ @tagName(kv.scheme), kv.bits });
+    @import("../log.zig").err("step5_vl: KV at {s} {d} bits is not served: BF16, kv8 (sym_i8 gs16 or affine gs64), kv6, or kv4\n", .{ @tagName(kv.scheme), kv.bits });
     return error.Step5KvWidthUnsupported;
 }
 

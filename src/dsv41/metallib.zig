@@ -289,6 +289,34 @@ fn attnSplitNaxPackedFcFilter(targs: []const custom.RuntimeTarg) bool {
     return (d == 256 or d == 512) and g >= 8 and @rem(g, 8) == 0 and @rem(d, g) == 0;
 }
 
+fn attnNaxI8FcFilter(targs: []const custom.RuntimeTarg) bool {
+    if (!attnNaxFcFilter(targs)) return false;
+    const d = findIntTarg(targs, "D") orelse return false;
+    const g = findIntTarg(targs, "G") orelse return false;
+    return g >= 8 and @rem(g, 8) == 0 and @rem(d, g) == 0;
+}
+
+fn attnDecNaxI8FcFilter(targs: []const custom.RuntimeTarg) bool {
+    if (!attnDecNaxFcFilter(targs)) return false;
+    const d = findIntTarg(targs, "D") orelse return false;
+    const g = findIntTarg(targs, "G") orelse return false;
+    return g >= 8 and @rem(g, 8) == 0 and @rem(d, g) == 0;
+}
+
+fn attnDecNaxI8RideFcFilter(targs: []const custom.RuntimeTarg) bool {
+    return attnDecNaxI8FcFilter(targs) and rideOk(targs);
+}
+
+fn attnSplitNaxI8FcFilter(targs: []const custom.RuntimeTarg) bool {
+    const d = findIntTarg(targs, "D") orelse return false;
+    const g = findIntTarg(targs, "G") orelse return false;
+    return (d == 256 or d == 512) and g >= 8 and @rem(g, 8) == 0 and @rem(d, g) == 0;
+}
+
+fn attnSplitNaxI8RideFcFilter(targs: []const custom.RuntimeTarg) bool {
+    return attnSplitNaxI8FcFilter(targs) and rideOk(targs);
+}
+
 fn attnSplitNaxPackedRideFcFilter(targs: []const custom.RuntimeTarg) bool {
     return attnSplitNaxPackedFcFilter(targs) and rideOk(targs);
 }
@@ -399,6 +427,17 @@ const attn_fused_fp4_ins = [_]InputSlot{
     .{ .name = "scal", .ty = fix(.float32) },
     .{ .name = "freqs", .ty = fix(.float32) },
 };
+const attn_fused_i8_ins = [_]InputSlot{
+    .{ .name = "q", .ty = par("T") },
+    .{ .name = "keys", .ty = par("T") },
+    .{ .name = "ccodes", .ty = fix(.uint8) },
+    .{ .name = "cscales", .ty = fix(.float16) },
+    .{ .name = "topk", .ty = fix(.int32) },
+    .{ .name = "sink", .ty = par("ST") },
+    .{ .name = "meta", .ty = fix(.int32) },
+    .{ .name = "scal", .ty = fix(.float32) },
+    .{ .name = "freqs", .ty = fix(.float32) },
+};
 
 const attn_dec_nax_ins = [_]InputSlot{
     .{ .name = "q", .ty = par("T") },
@@ -426,6 +465,17 @@ const attn_dec_nax_packed_ins = [_]InputSlot{
     .{ .name = "ring", .ty = par("T") },
     .{ .name = "ccodes", .ty = fix(.uint8) },
     .{ .name = "cscales", .ty = fix(.uint8) },
+    .{ .name = "topk", .ty = fix(.int32) },
+    .{ .name = "sink", .ty = par("ST") },
+    .{ .name = "meta", .ty = fix(.int32) },
+    .{ .name = "scal", .ty = fix(.float32) },
+    .{ .name = "freqs", .ty = fix(.float32) },
+};
+const attn_dec_nax_i8_ins = [_]InputSlot{
+    .{ .name = "q", .ty = par("T") },
+    .{ .name = "ring", .ty = par("T") },
+    .{ .name = "ccodes", .ty = fix(.uint8) },
+    .{ .name = "cscales", .ty = fix(.float16) },
     .{ .name = "topk", .ty = fix(.int32) },
     .{ .name = "sink", .ty = par("ST") },
     .{ .name = "meta", .ty = fix(.int32) },
@@ -518,6 +568,15 @@ const attn_split_nax_packed_ins = [_]InputSlot{
     .{ .name = "meta", .ty = fix(.int32) },
     .{ .name = "scal", .ty = fix(.float32) },
 };
+const attn_split_nax_i8_ins = [_]InputSlot{
+    .{ .name = "q", .ty = par("T") },
+    .{ .name = "ring", .ty = par("T") },
+    .{ .name = "ccodes", .ty = fix(.uint8) },
+    .{ .name = "cscales", .ty = fix(.float16) },
+    .{ .name = "topk", .ty = fix(.int32) },
+    .{ .name = "meta", .ty = fix(.int32) },
+    .{ .name = "scal", .ty = fix(.float32) },
+};
 
 const idx_nax_ins = [_]InputSlot{
     .{ .name = "qa", .ty = fix(.float16) },
@@ -543,6 +602,49 @@ pub const specs: []const KernelSpec = &.{
             .{ .name = "T", .kind = .fc_dtype, .dtypes = &bf_f32 },
             .{ .name = "G", .kind = .fc_int },
             .{ .name = "MODE", .kind = .fc_int },
+        },
+    },
+    .{
+        .name = "dsv41_pack_sym_i8",
+        .source = if (custom.is_codegen) @embedFile("../kernels/dsv41/dsv41_pack_sym_i8.metal") else "",
+        .inputs = &.{.{ .name = "x", .ty = par("X") }},
+        .outputs = &.{
+            .{ .name = "codes", .ty = fix(.uint8) },
+            .{ .name = "scales", .ty = fix(.float16) },
+        },
+        .params = &.{
+            .{ .name = "X", .kind = .fc_io_dtype, .dtypes = &bf_f32 },
+            .{ .name = "G", .kind = .fc_int },
+        },
+    },
+    .{
+        .name = "dsv41_unpack_sym_i8",
+        .source = if (custom.is_codegen) @embedFile("../kernels/dsv41/dsv41_unpack_sym_i8.metal") else "",
+        .inputs = &.{
+            .{ .name = "codes", .ty = fix(.uint8) },
+            .{ .name = "scales", .ty = fix(.float16) },
+        },
+        .outputs = &.{.{ .name = "y", .ty = par("T") }},
+        .params = &.{
+            .{ .name = "T", .kind = .fc_dtype, .dtypes = &bf_f32 },
+            .{ .name = "G", .kind = .fc_int },
+        },
+    },
+    .{
+        .name = "dsv41_unpack_picks_sym_i8",
+        .source = if (custom.is_codegen) @embedFile("../kernels/dsv41/dsv41_unpack_picks_sym_i8.metal") else "",
+        .inputs = &.{
+            .{ .name = "codes", .ty = fix(.uint8) },
+            .{ .name = "scales", .ty = fix(.float16) },
+            .{ .name = "topk", .ty = fix(.int32) },
+        },
+        .outputs = &.{
+            .{ .name = "y", .ty = par("T") },
+            .{ .name = "ids", .ty = fix(.int32) },
+        },
+        .params = &.{
+            .{ .name = "T", .kind = .fc_dtype, .dtypes = &bf_f32 },
+            .{ .name = "G", .kind = .fc_int },
         },
     },
     .{
@@ -1256,6 +1358,28 @@ pub const specs: []const KernelSpec = &.{
         .fc_filter = attnFusedFcFilter,
     },
     .{
+        .name = "dsv41_attn_fused_i8",
+        .header = if (custom.is_codegen) DSV41_ATTN_EPI_FC_HEADER else "",
+        .source = if (custom.is_codegen) "#define DSV41_SYM_I8\n" ++ @embedFile("../kernels/dsv41/dsv41_attn_fused_fp4.metal") ++ "\n#undef DSV41_SYM_I8\n" else "",
+        .inputs = &attn_fused_i8_ins,
+        .outputs = &.{.{ .name = "out", .ty = par("OT") }},
+        .params = &.{
+            .{ .name = "D", .kind = .fc_int },
+            .{ .name = "HB", .kind = .ct_int, .ints = &.{16} },
+            .{ .name = "NSG", .kind = .ct_int, .ints = &.{8} },
+            .{ .name = "KT", .kind = .ct_int, .ints = &.{16} },
+            .{ .name = "T", .kind = .ct_dtype, .dtypes = &.{.bfloat16} },
+            .{ .name = "OT", .kind = .fc_dtype, .dtypes = &bf_f32 },
+            .{ .name = "ST", .kind = .fc_io_dtype, .dtypes = &bf_f32 },
+            .{ .name = "EPI", .kind = .fc_int },
+            .{ .name = "RD", .kind = .fc_int },
+            .{ .name = "QAT", .kind = .fc_int },
+            .{ .name = "GIN", .kind = .fc_int },
+            .{ .name = "G", .kind = .fc_int },
+        },
+        .fc_filter = attnFusedFp4FcFilter,
+    },
+    .{
         .name = "dsv41_attn_fused_fp4",
         .header = if (custom.is_codegen) DSV41_ATTN_EPI_FC_HEADER ++ qat.PACK_HEADER else "",
         .source = if (custom.is_codegen) @embedFile("../kernels/dsv41/dsv41_attn_fused_fp4.metal") else "",
@@ -1323,6 +1447,29 @@ pub const specs: []const KernelSpec = &.{
             .{ .name = "MODE", .kind = .fc_int },
         },
         .fc_filter = attnNaxFp4FcFilter,
+    },
+    .{
+        .name = "dsv41_attn_nax_i8_kt32",
+        .nax = true,
+        .header = if (custom.is_codegen) k.ATTN_NAX_HEADER ++ k.ATTN_EPI_HEADER else "",
+        .source = if (custom.is_codegen) @embedFile("../kernels/dsv41/dsv41_attn_nax_i8_kt32.metal") else "",
+        .inputs = &attn_fused_i8_ins,
+        .outputs = &.{.{ .name = "out", .ty = par("OT") }},
+        .params = &.{
+            .{ .name = "D", .kind = .fc_int, .ints = &.{ 256, 512 } },
+            .{ .name = "HB", .kind = .ct_int, .ints = &.{16} },
+            .{ .name = "NSG", .kind = .ct_int, .ints = &.{8} },
+            .{ .name = "KT", .kind = .ct_int, .ints = &.{32} },
+            .{ .name = "T", .kind = .ct_dtype, .dtypes = &.{.bfloat16} },
+            .{ .name = "OT", .kind = .ct_dtype, .dtypes = &bf_f32 },
+            .{ .name = "ST", .kind = .io_dtype, .dtypes = &bf_f32 },
+            .{ .name = "EPI", .kind = .fc_int },
+            .{ .name = "RD", .kind = .fc_int },
+            .{ .name = "QAT", .kind = .fc_int },
+            .{ .name = "GIN", .kind = .fc_int },
+            .{ .name = "G", .kind = .fc_int },
+        },
+        .fc_filter = attnNaxI8FcFilter,
     },
     .{
         .name = "dsv41_dequant_comp_fp4",
@@ -1548,6 +1695,118 @@ pub const specs: []const KernelSpec = &.{
             .{ .name = "ITERS", .kind = .fc_int },
         },
         .fc_filter = attnSplitNaxPackedRideFcFilter,
+    },
+    .{
+        .name = "dsv41_attn_dec_nax_i8",
+        .nax = true,
+        .header = if (custom.is_codegen) DSV41_ATTN_DEC_NAX_EPI_FC_HEADER else "",
+        .source = if (custom.is_codegen) k.ATTN_DEC_NAX_I8_SOURCE else "",
+        .inputs = &attn_dec_nax_i8_ins,
+        .outputs = &.{.{ .name = "out", .ty = par("OT") }},
+        .params = &.{
+            .{ .name = "D", .kind = .fc_int, .ints = &.{ 256, 512 } },
+            .{ .name = "HB", .kind = .ct_int, .ints = &.{16} },
+            .{ .name = "NSG", .kind = .ct_int, .ints = &.{8} },
+            .{ .name = "KT", .kind = .ct_int, .ints = &.{16} },
+            .{ .name = "T", .kind = .ct_dtype, .dtypes = &.{.bfloat16} },
+            .{ .name = "OT", .kind = .fc_dtype, .dtypes = &bf_f32 },
+            .{ .name = "ST", .kind = .fc_io_dtype, .dtypes = &bf_f32 },
+            .{ .name = "RD", .kind = .fc_int },
+            .{ .name = "QAT", .kind = .fc_int },
+            .{ .name = "OG", .kind = .fc_int },
+            .{ .name = "G", .kind = .fc_int },
+        },
+        .fc_filter = attnDecNaxI8FcFilter,
+    },
+    .{
+        .name = "dsv41_attn_dec_nax_i8_ride",
+        .nax = true,
+        .header = if (custom.is_codegen) DSV41_ATTN_DEC_NAX_EPI_FC_HEADER else "",
+        .source = if (custom.is_codegen) k.ATTN_DEC_NAX_I8_RIDE_SOURCE else "",
+        .inputs = &(attn_dec_nax_i8_ins ++ ride_extra_ins),
+        .outputs = &([_]OutputSlot{.{ .name = "out", .ty = par("OT") }} ++ ride_extra_outs),
+        .params = &.{
+            .{ .name = "D", .kind = .fc_int, .ints = &.{ 256, 512 } },
+            .{ .name = "HB", .kind = .ct_int, .ints = &.{16} },
+            .{ .name = "NSG", .kind = .ct_int, .ints = &.{8} },
+            .{ .name = "KT", .kind = .ct_int, .ints = &.{16} },
+            .{ .name = "T", .kind = .ct_dtype, .dtypes = &.{.bfloat16} },
+            .{ .name = "OT", .kind = .fc_dtype, .dtypes = &bf_f32 },
+            .{ .name = "ST", .kind = .fc_io_dtype, .dtypes = &bf_f32 },
+            .{ .name = "RD", .kind = .fc_int },
+            .{ .name = "QAT", .kind = .fc_int },
+            .{ .name = "OG", .kind = .fc_int },
+            .{ .name = "G", .kind = .fc_int },
+            .{ .name = "HC", .kind = .fc_int },
+            .{ .name = "ITERS", .kind = .fc_int },
+        },
+        .fc_filter = attnDecNaxI8RideFcFilter,
+    },
+    .{
+        .name = "dsv41_attn_split_nax_i8",
+        .nax = true,
+        .header = if (custom.is_codegen) k.ATTN_NAX_HEADER else "",
+        .source = if (custom.is_codegen) k.ATTN_SPLIT_NAX_I8_SOURCE else "",
+        .inputs = &attn_split_nax_i8_ins,
+        .outputs = &.{
+            .{ .name = "pacc", .ty = fix(.float32) },
+            .{ .name = "pm", .ty = fix(.float32) },
+            .{ .name = "pl", .ty = fix(.float32) },
+        },
+        .params = &.{
+            .{ .name = "D", .kind = .fc_int, .ints = &.{ 256, 512 } },
+            .{ .name = "HB", .kind = .ct_int, .ints = &.{16} },
+            .{ .name = "NSG", .kind = .ct_int, .ints = &.{8} },
+            .{ .name = "KT", .kind = .ct_int, .ints = &.{16} },
+            .{ .name = "T", .kind = .ct_dtype, .dtypes = &.{.bfloat16} },
+            .{ .name = "G", .kind = .fc_int },
+        },
+        .fc_filter = attnSplitNaxI8FcFilter,
+    },
+    .{
+        .name = "dsv41_attn_split_nax_i8_ride",
+        .nax = true,
+        .header = if (custom.is_codegen) k.ATTN_NAX_HEADER else "",
+        .source = if (custom.is_codegen) k.ATTN_SPLIT_NAX_I8_RIDE_SOURCE else "",
+        .inputs = &(attn_split_nax_i8_ins ++ ride_extra_ins),
+        .outputs = &([_]OutputSlot{
+            .{ .name = "pacc", .ty = fix(.float32) },
+            .{ .name = "pm", .ty = fix(.float32) },
+            .{ .name = "pl", .ty = fix(.float32) },
+        } ++ ride_extra_outs),
+        .params = &.{
+            .{ .name = "D", .kind = .fc_int, .ints = &.{ 256, 512 } },
+            .{ .name = "HB", .kind = .ct_int, .ints = &.{16} },
+            .{ .name = "NSG", .kind = .ct_int, .ints = &.{8} },
+            .{ .name = "KT", .kind = .ct_int, .ints = &.{16} },
+            .{ .name = "T", .kind = .ct_dtype, .dtypes = &.{.bfloat16} },
+            .{ .name = "G", .kind = .fc_int },
+            .{ .name = "HC", .kind = .fc_int },
+            .{ .name = "ITERS", .kind = .fc_int },
+        },
+        .fc_filter = attnSplitNaxI8RideFcFilter,
+    },
+    .{
+        .name = "dsv41_attn_dec_nax_i8_span",
+        .nax = true,
+        .header = if (custom.is_codegen) DSV41_ATTN_DEC_NAX_EPI_FC_HEADER else "",
+        .source = if (custom.is_codegen) k.ATTN_DEC_NAX_I8_SPAN_SOURCE else "",
+        .inputs = &attn_dec_nax_i8_ins,
+        .outputs = &.{.{ .name = "out", .ty = par("OT") }},
+        .params = &.{
+            .{ .name = "D", .kind = .fc_int, .ints = &.{ 256, 512 } },
+            .{ .name = "HB", .kind = .ct_int, .ints = &.{16} },
+            .{ .name = "NSG", .kind = .ct_int, .ints = &.{8} },
+            .{ .name = "KT", .kind = .ct_int, .ints = &.{16} },
+            .{ .name = "T", .kind = .ct_dtype, .dtypes = &.{.bfloat16} },
+            .{ .name = "OT", .kind = .fc_dtype, .dtypes = &bf_f32 },
+            .{ .name = "ST", .kind = .fc_io_dtype, .dtypes = &bf_f32 },
+            .{ .name = "RD", .kind = .fc_int },
+            .{ .name = "QAT", .kind = .fc_int },
+            .{ .name = "OG", .kind = .fc_int },
+            .{ .name = "G", .kind = .fc_int },
+        },
+        .fc_filter = attnDecNaxI8FcFilter,
     },
     .{
         .name = "dsv41_attn_dec_smat",

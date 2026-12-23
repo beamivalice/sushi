@@ -247,7 +247,9 @@ pub fn specFileBytes(sc_opt: ?SpecCommit) u64 {
     var n: u64 = FILE_OVERHEAD_BYTES;
     for (sc.entries) |*e| {
         if (!e.initialized) continue;
-        for (layerArrays(e)) |a| n += rowBytes(a) * sc.step + TENSOR_OVERHEAD_BYTES;
+        for (layerArrays(e)) |a| if (a.ctx != null) {
+            n += rowBytes(a) * sc.step + TENSOR_OVERHEAD_BYTES;
+        };
     }
     if (sc.head_aux) |h| for ([_]mlx.mlx_array{ h.aux_state, h.qsa_pooled }) |a| {
         if (a.ctx != null) n += nbytesOf(a) + TENSOR_OVERHEAD_BYTES;
@@ -656,9 +658,11 @@ pub fn appendLayerSlicesAlloc(
     try appendSliceAlloc(allocator, list, li, "v", entry.values.array, r0, r1, s);
     if (config.scheme != .off) {
         try appendSliceAlloc(allocator, list, li, "ks", entry.keys_scales.array, r0, r1, s);
-        try appendSliceAlloc(allocator, list, li, "kb", entry.keys_biases.array, r0, r1, s);
         try appendSliceAlloc(allocator, list, li, "vs", entry.values_scales.array, r0, r1, s);
-        try appendSliceAlloc(allocator, list, li, "vb", entry.values_biases.array, r0, r1, s);
+        if (config.hasBiases()) {
+            try appendSliceAlloc(allocator, list, li, "kb", entry.keys_biases.array, r0, r1, s);
+            try appendSliceAlloc(allocator, list, li, "vb", entry.values_biases.array, r0, r1, s);
+        }
     }
 }
 
@@ -732,17 +736,20 @@ pub fn appendSpecTensorsAlloc(
 ) !SpecMeta {
     if (sc.step == 0) return error.DiskCacheEmptyEntry;
     const limit: u32 = @intCast(sc.step);
-    const affine = sc.config.scheme != .off;
+    const quant = sc.config.scheme != .off;
+    const has_biases = sc.config.hasBiases();
     const first = list.items.len;
     for (sc.entries, 0..) |*entry, li| {
         if (!entry.initialized) continue;
         try appendSpecSliceAlloc(allocator, list, prefix, li, "k", entry.keys.array, limit, s);
         try appendSpecSliceAlloc(allocator, list, prefix, li, "v", entry.values.array, limit, s);
-        if (affine) {
+        if (quant) {
             try appendSpecSliceAlloc(allocator, list, prefix, li, "ks", entry.keys_scales.array, limit, s);
-            try appendSpecSliceAlloc(allocator, list, prefix, li, "kb", entry.keys_biases.array, limit, s);
             try appendSpecSliceAlloc(allocator, list, prefix, li, "vs", entry.values_scales.array, limit, s);
-            try appendSpecSliceAlloc(allocator, list, prefix, li, "vb", entry.values_biases.array, limit, s);
+            if (has_biases) {
+                try appendSpecSliceAlloc(allocator, list, prefix, li, "kb", entry.keys_biases.array, limit, s);
+                try appendSpecSliceAlloc(allocator, list, prefix, li, "vb", entry.values_biases.array, limit, s);
+            }
         }
     }
     for (list.items[first..]) |*t| t.rows = .{ .axis = 2, .pos0 = sc.base_pos };

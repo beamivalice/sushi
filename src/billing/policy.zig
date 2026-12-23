@@ -72,9 +72,9 @@ pub fn kvCacheFor(config: *const model_mod.ModelConfig) trunk.KvCacheChoice {
     return kvCacheForLaunch(config, launch_state.shared().configured_kv_quant);
 }
 
-/// `kvCacheFor` under a given launch choice. deepseek_v41 keeps its own compressed state; `--kv-quant` has nothing to quantize.
+/// `kvCacheFor` under a given launch choice. An arch with its own storage opts in only on an explicit choice.
 pub fn kvCacheForLaunch(config: *const model_mod.ModelConfig, flag: ?trunk.KVQuantConfig) trunk.KvCacheChoice {
-    if (arch_config.fact(config, "own_kv_state")) return .{ .config = .dense, .source = .default };
+    if (flag == null and config.overrides.kv_quant == null and arch_config.fact(config, "own_kv_state")) return .{ .config = .dense, .source = .default };
     return trunk.KvCacheChoice.resolve(flag, config.overrides.kv_quant);
 }
 
@@ -568,15 +568,16 @@ pub fn ctxSizingCacheReserve(config: *const model_mod.ModelConfig) u64 {
 /// a composed path that really does materialize [heads, chunk, seq].
 /// KV bytes for ONE token at the width the cache actually STORES. `dense` is
 /// `ModelConfig.kvBytesPerToken()` — the arch's own caching-layer count and its
-/// own K and V widths, at fp16. A quantized cache stores `kv_bits` per element
-/// plus the group scale/bias pair, which is the `+1` in `(2·bits + 1)/32`
-/// (~0.5 bit/elem at group 64 with bf16 params).
+/// own K and V widths, at fp16. `kv_bits == 8` stores symmetric INT8 at `gs=16`
+/// with FP16 scales (`9/16 * dense`, 576 B/tok at `D=256`); affine `kv4`/`kv6`
+/// store `kv_bits` per element plus a group-64 scale/bias pair (`(2·bits + 1)/32`).
 ///
 /// Both the auto-context sizer and the prefill admission guard bill through
 /// here. The sizer used to bill fp16 unconditionally, so a `--kv-quant 4`
 /// server reported — and served — under a third of the context it can hold.
 pub fn kvBytesPerTokenAtBits(dense: u64, kv_bits: u64) u64 {
     if (kv_bits >= 16) return dense;
+    if (kv_bits == 8) return @intCast((@as(u128, dense) * 9) / 16);
     return @intCast((@as(u128, dense) * (2 * kv_bits + 1)) / 32);
 }
 
@@ -971,11 +972,12 @@ pub fn requestHold(config: *const model_mod.ModelConfig, seq: u64, max_tokens: u
     };
 }
 
-/// The bytes one row takes in each buffer of attention layer `li`'s cache, at `kv_bits`: K and V (codes), then the BF16
-/// scales and biases of each group of 64 (`kvBytesPerTokenAtBits`).
+/// The bytes one row takes in each buffer of attention layer `li`'s cache, at `kv_bits`: K and V (codes), then the
+/// metadata planes (FP16 scales for GS16, BF16 scales and biases for GS64) (`kvBytesPerTokenAtBits`).
 pub fn layerBufferRowBytes(config: *const model_mod.ModelConfig, li: u32, kv_bits: u64) [4]u64 {
     const k: u64 = @as(u64, config.layerKVHeads(li)) * config.layerHeadDim(li) * 2;
     const v: u64 = @as(u64, config.layerKVHeads(li)) * config.layerVHeadDim(li) * 2;
+    if (kv_bits == 8) return .{ k / 2, v / 2, k / 16, v / 16 };
     return if (kv_bits >= 16) .{ k, v, 0, 0 } else .{ k * kv_bits / 16, v * kv_bits / 16, k / 64, v / 64 };
 }
 

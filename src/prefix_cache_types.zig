@@ -513,9 +513,11 @@ pub fn snapshotBytes(snap: *const KVCacheSnapshot) u64 {
         total += @as(u64, mlx.mlx_array_size(e.values.array)) * @as(u64, mlx.mlx_array_itemsize(e.values.array));
         if (snap.config.scheme != .off) {
             total += @as(u64, mlx.mlx_array_size(e.keys_scales.array)) * @as(u64, mlx.mlx_array_itemsize(e.keys_scales.array));
-            total += @as(u64, mlx.mlx_array_size(e.keys_biases.array)) * @as(u64, mlx.mlx_array_itemsize(e.keys_biases.array));
             total += @as(u64, mlx.mlx_array_size(e.values_scales.array)) * @as(u64, mlx.mlx_array_itemsize(e.values_scales.array));
-            total += @as(u64, mlx.mlx_array_size(e.values_biases.array)) * @as(u64, mlx.mlx_array_itemsize(e.values_biases.array));
+            if (snap.config.hasBiases()) {
+                total += @as(u64, mlx.mlx_array_size(e.keys_biases.array)) * @as(u64, mlx.mlx_array_itemsize(e.keys_biases.array));
+                total += @as(u64, mlx.mlx_array_size(e.values_biases.array)) * @as(u64, mlx.mlx_array_itemsize(e.values_biases.array));
+            }
         }
     }
     return total;

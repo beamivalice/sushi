@@ -199,6 +199,7 @@ pub fn initDsv41(allocator: std.mem.Allocator, config: ModelConfig, weights: *We
     // The pools a route makes follow the plan this load runs under, whatever the config said before it.
     var own_cfg = dsv41_config.of(&config).?;
     own_cfg.spill_pools = !engine.plan.resident;
+    if (own_cfg.comp_i8 and config.kv_offload_active) return error.LaunchFlagUnsupported;
     const tp_plan = try config.tpSlicePlan();
     if (tp_plan) |pl| {
         const ar = try pl.attnRange();

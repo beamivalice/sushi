@@ -677,6 +677,7 @@ pub fn parseKvQuantOverride(root: std.json.ObjectMap) ?trunk.KVQuantConfig {
     const kq = trunk.KVQuantConfig.fromJsonValue(v) orelse return null;
     switch (kq.scheme) {
         .off => log.info("  kv-quant override: off (per-request)\n", .{}),
+        .sym_i8 => log.info("  kv-quant override: sym_i8 (group={d}, per-request)\n", .{kq.group_size}),
         .affine => log.info("  kv-quant override: affine {d}-bit (per-request)\n", .{kq.bits}),
     }
     return kq;

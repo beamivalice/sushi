@@ -2,7 +2,7 @@
 //! 1. D97 billing on M1 Max 32 GB (`STQ-2bpw` at 32K / 64K / 128K / 256K), `arch/kv_offload`
 //!    dispatch, `reconfigSeats`, `cacheLayoutNamespace`, `coolerPipelineScope`.
 //! 2. Resident-vs-offload numerical parity across `visible <= 2048`, `visible > 2048` sparse
-//!    top-2048 selection, boundary-crossing chunks (`p0 < 2048 < p0 + T`), FP8 & BF16 layers,
+//!    top-2048 selection, boundary-crossing chunks (`p0 < 2048 < p0 + T`), INT8 & BF16 layers,
 //!    Direct-LUT AND forced Split-CB SSD (with evictions + `pread` misses), decode (`T=1`),
 //!    MTP verify (`T=6`), and wide prefill (`T=32`).
 //! 3. Unsealed-tail MTP verify rollback (zero SSD writes), sealed boundary rollback (hydration),
@@ -168,7 +168,7 @@ test "mistral5 offload: D97 billing on M1 Max 32 GB (STQ-2bpw at 32K..256K), arc
     var nano = try m5_cfg.Config.parseParamsJson(a, fixtures.config);
     defer nano.deinit(a);
     nano.pack = .{ .expert_format = .pair1 };
-    nano.applyRuntimeFlags(true); // MTP FP8 default (matches arch.parseConfig)
+    nano.applyRuntimeFlags(true); // MTP INT8 default (matches arch.parseConfig)
 
     var cfg: model_mod.ModelConfig = .{
         .model_type = "mistral5",
@@ -186,7 +186,7 @@ test "mistral5 offload: D97 billing on M1 Max 32 GB (STQ-2bpw at 32K..256K), arc
     try testing.expect(arch_kv_offload.supported(&cfg));
     const geom = arch_kv_offload.pageGeometry(&cfg, 8);
     try testing.expectEqual(@as(u32, 16384), geom.page_bytes);
-    try testing.expectEqual(@as(u16, 31), geom.page_tokens);
+    try testing.expectEqual(@as(u16, 28), geom.page_tokens);
     try testing.expectEqual(@as(u16, 9), geom.offloaded_layers); // 8 trunk + 1 MTP
     try testing.expectEqual(@as(u32, 2048), geom.max_unique_pages_per_window);
     try testing.expectEqual(@as(u16, 2), geom.max_pinned_windows);
@@ -216,7 +216,7 @@ test "mistral5 offload: D97 billing on M1 Max 32 GB (STQ-2bpw at 32K..256K), arc
     const terms_off = m5_bill.ledgerTerms(&off_cfg, 8, 2048).?;
     const terms_res = m5_bill.ledgerTerms(&res_cfg, 8, 2048).?;
     try testing.expectEqual(@as(u64, 9 * 132 + 2), terms_off.per_token); // 1,190 B/tok!
-    try testing.expectEqual(@as(u64, 9 * (528 + 132)), terms_res.per_token); // 5,940 B/tok!
+    try testing.expectEqual(@as(u64, 9 * (576 + 132)), terms_res.per_token); // 6,372 B/tok!
     try testing.expect(terms_off.per_token * 4 < terms_res.per_token);
 
     for ([_]u32{ 32768, 65536, 131072, 262144 }) |ctx| {
@@ -237,20 +237,20 @@ test "mistral5 offload: D97 billing on M1 Max 32 GB (STQ-2bpw at 32K..256K), arc
     try testing.expect(spill_256k.active and spill_256k.fits);
     try testing.expect(spill_256k.live_spill_bytes > 1 * GiB and spill_256k.live_spill_bytes < 2 * GiB);
 
-    // 5. Namespace & coolerPipelineScope separate offload on vs off (v2 isolates post-bias-upgrade caches).
-    try testing.expectEqualStrings("mistral5-gdp-dsa-mtp-fp8-v2-kvoff1", m5_arch.cacheLayoutNamespace(&off_cfg).?);
-    try testing.expectEqualStrings("mistral5-gdp-dsa-mtp-fp8-v2", m5_arch.cacheLayoutNamespace(&res_cfg).?);
+    // 5. Namespace & coolerPipelineScope separate offload on vs off (v3 isolates sym_i8_gs16 caches).
+    try testing.expectEqualStrings("mistral5-gdp-dsa-mtp-i8gs16-v3-kvoff1", m5_arch.cacheLayoutNamespace(&off_cfg).?);
+    try testing.expectEqualStrings("mistral5-gdp-dsa-mtp-i8gs16-v3", m5_arch.cacheLayoutNamespace(&res_cfg).?);
     var bias_off = off_cfg;
     bias_off.overrides.expert_cache_bias = .{ .preset = .medium };
     try testing.expect((try m5_prefix.diskLayoutKey(testing.allocator, &off_cfg, "", undefined)) == null);
     const dk_biased = (try m5_prefix.diskLayoutKey(testing.allocator, &bias_off, "", undefined)).?;
     defer testing.allocator.free(dk_biased);
-    try testing.expect(std.mem.startsWith(u8, dk_biased, "mistral5-gdp-dsa-mtp-fp8-v2-kvoff1-cbias"));
+    try testing.expect(std.mem.startsWith(u8, dk_biased, "mistral5-gdp-dsa-mtp-i8gs16-v3-kvoff1-cbias"));
     const scope_on = m5_arch.coolerPipelineScope(&off_cfg);
     const scope_off = m5_arch.coolerPipelineScope(&res_cfg);
     try testing.expect(!std.mem.eql(u8, &scope_on, &scope_off));
 
-    // 6. Heterogeneous FP8 trunk + BF16 MTP spill calculation.
+    // 6. Heterogeneous INT8 trunk + BF16 MTP spill calculation.
     var het = off_cfg;
     m5_cfg.Config.ofMut(&het).?.mtp.?.dsa.fp8_kv_cache = false;
     const spill_fp8 = arch_kv_offload.spillBytesPerRequest(&off_cfg, 8, 65536);
@@ -258,7 +258,7 @@ test "mistral5 offload: D97 billing on M1 Max 32 GB (STQ-2bpw at 32K..256K), arc
     try testing.expect(spill_het > spill_fp8);
 }
 
-// ── Test 2: Resident-vs-Offload Numerical Parity (FP8 + BF16, Direct-LUT + Split-CB SSD) ─────
+// ── Test 2: Resident-vs-Offload Numerical Parity (INT8 + BF16, Direct-LUT + Split-CB SSD) ─────
 
 fn runAttentionParityCase(allow_direct_lut: bool, fp8_layer0: bool, fp8_layer1: bool) !void {
     var env = try GpuTestEnv.enter();
@@ -346,7 +346,7 @@ fn runAttentionParityCase(allow_direct_lut: bool, fp8_layer0: bool, fp8_layer1: 
 
             const want = try api.data(u16, y_res);
             const got = try api.data(u16, y_off);
-            // Exact same FP8/BF16 arithmetic & reduction order -> exact BF16 match!
+            // Exact same INT8/BF16 arithmetic & reduction order -> exact BF16 match!
             try expectBf16Close(want, got, 1e-4);
         }
     }
@@ -362,15 +362,15 @@ fn runAttentionParityCase(allow_direct_lut: bool, fp8_layer0: bool, fp8_layer1: 
     }
 }
 
-test "mistral5 offload: resident-vs-offload parity in Direct-LUT mode (FP8 trunk + BF16 MTP)" {
+test "mistral5 offload: resident-vs-offload parity in Direct-LUT mode (INT8 trunk + BF16 MTP)" {
     try runAttentionParityCase(true, true, false);
 }
 
-test "mistral5 offload: resident-vs-offload parity in Split-CB SSD mode (FP8 trunk + BF16 MTP)" {
+test "mistral5 offload: resident-vs-offload parity in Split-CB SSD mode (INT8 trunk + BF16 MTP)" {
     try runAttentionParityCase(false, true, false);
 }
 
-test "mistral5 offload: resident-vs-offload parity in Split-CB SSD mode (all FP8)" {
+test "mistral5 offload: resident-vs-offload parity in Split-CB SSD mode (all INT8)" {
     try runAttentionParityCase(false, true, true);
 }
 
@@ -388,7 +388,7 @@ test "mistral5 offload: MTP verify rollback (unsealed tail & sealed boundary) an
     const slot = try rt.allocSlot();
     defer rt.freeSlot(slot);
 
-    // Append 100 rows to layer 0 (FP8: pages 0..3, pages 0..1 sealed, 2..3 unsealed tails).
+    // Append 100 rows to layer 0 (INT8: pages 0..3, pages 0..1 sealed, 2..3 unsealed tails).
     const k100_buf = try a.alloc(u16, 100 * 256);
     defer a.free(k100_buf);
     const v100_buf = try a.alloc(u16, 100 * 256);
@@ -402,7 +402,7 @@ test "mistral5 offload: MTP verify rollback (unsealed tail & sealed boundary) an
 
     try rt.appendKv(slot, 0, k100, v100, 0);
     try rt.flushEpoch();
-    const before_ref = try a.alloc(u8, 100 * 528);
+    const before_ref = try a.alloc(u8, 100 * 576);
     defer a.free(before_ref);
     try rt.readRowsHost(slot, 0, 100, before_ref);
 
@@ -418,26 +418,26 @@ test "mistral5 offload: MTP verify rollback (unsealed tail & sealed boundary) an
     try testing.expectEqual(@as(usize, 100), rt.layerState(slot, 0).used_rows);
 
     // Verify rows 0..100 match byte-for-byte after rollback.
-    const after_fast = try a.alloc(u8, 100 * 528);
+    const after_fast = try a.alloc(u8, 100 * 576);
     defer a.free(after_fast);
     try rt.readRowsHost(slot, 0, 100, after_fast);
     try testing.expectEqualSlices(u8, before_ref, after_fast);
 
-    // 2. Roll back deep into a sealed partial boundary page (row 40 -> page 1, sub_row 9!).
+    // 2. Roll back deep into a sealed partial boundary page (row 40 -> page 1, sub_row 12!).
     try rt.truncateLayer(slot, 0, 40);
     try testing.expectEqual(@as(usize, 40), rt.layerState(slot, 0).used_rows);
-    const after_deep = try a.alloc(u8, 40 * 528);
+    const after_deep = try a.alloc(u8, 40 * 576);
     defer a.free(after_deep);
     try rt.readRowsHost(slot, 0, 40, after_deep);
-    try testing.expectEqualSlices(u8, before_ref[0 .. 40 * 528], after_deep);
+    try testing.expectEqualSlices(u8, before_ref[0 .. 40 * 576], after_deep);
 
     // Resume appending from row 40 and confirm rows 0..48 are intact.
     try rt.appendKv(slot, 0, k8, v8, 40);
-    const after_resume = try a.alloc(u8, 48 * 528);
+    const after_resume = try a.alloc(u8, 48 * 576);
     defer a.free(after_resume);
     try rt.readRowsHost(slot, 0, 48, after_resume);
-    try testing.expectEqualSlices(u8, before_ref[0 .. 40 * 528], after_resume[0 .. 40 * 528]);
-    try testing.expectEqualSlices(u8, before_ref[0 .. 8 * 528], after_resume[40 * 528 .. 48 * 528]);
+    try testing.expectEqualSlices(u8, before_ref[0 .. 40 * 576], after_resume[0 .. 40 * 576]);
+    try testing.expectEqualSlices(u8, before_ref[0 .. 8 * 576], after_resume[40 * 576 .. 48 * 576]);
 
     // 3. `clearRows` zeroes skipped priming rows cleanly on BF16 MTP layer 2 (`rps = 16`).
     try rt.clearRows(slot, 2, 0, 50);
@@ -472,18 +472,18 @@ test "mistral5 offload: concurrent multi-slot (c=2) isolation and reconfigSeats 
     try expectError(error.NoSlots, rt.allocSlot());
 
     // Write distinct data to slot 0 and slot 1, verify zero cross-slot aliasing!
-    const raw0 = try a.alloc(u8, 70 * 528);
+    const raw0 = try a.alloc(u8, 70 * 576);
     defer a.free(raw0);
-    const raw1 = try a.alloc(u8, 70 * 528);
+    const raw1 = try a.alloc(u8, 70 * 576);
     defer a.free(raw1);
     for (raw0, 0..) |*b, i| b.* = @truncate((i * 11 + 3) % 251);
     for (raw1, 0..) |*b, i| b.* = @truncate((i * 17 + 19) % 241);
     try rt.writeRowsHost(s0, 0, 70, raw0);
     try rt.writeRowsHost(s1, 0, 70, raw1);
 
-    const got0 = try a.alloc(u8, 70 * 528);
+    const got0 = try a.alloc(u8, 70 * 576);
     defer a.free(got0);
-    const got1 = try a.alloc(u8, 70 * 528);
+    const got1 = try a.alloc(u8, 70 * 576);
     defer a.free(got1);
     try rt.readRowsHost(s0, 0, 70, got0);
     try rt.readRowsHost(s1, 0, 70, got1);
@@ -519,7 +519,7 @@ test "mistral5 offload: prefix cache .kvp sidecar save/restore (Direct-LUT & Two
         .trunk_fp8_kv = true,
         .mtp_fp8_kv = false,
     };
-    const pos: usize = 540; // >= MIN_PERSIST_TOKENS (512), non-aligned for BOTH rps=31 (540 % 31 = 13) and rps=16 (539 % 16 = 11)!
+    const pos: usize = 540; // >= MIN_PERSIST_TOKENS (512), non-aligned for BOTH rps=28 (540 % 28 = 8) and rps=16 (539 % 16 = 11)!
     var tokens: [pos + 1]u32 = undefined;
     for (&tokens, 0..) |*tok, i| tok.* = @intCast(2000 + i);
 
@@ -730,8 +730,8 @@ test "mistral5 offload: warmKernels eliminates late pipeline compiles across dec
     const slot = try rt.allocSlot();
     defer rt.freeSlot(slot);
 
-    // Exercise FP8 (layer 0) and BF16 (layer 2) across wide prefill (T=32, MMA/smat16),
-    // decode (T=1, split at p0>=256), and MTP verify (T=6, split group_heads=4).
+    // Exercise INT8 (layer 0) and BF16 (layer 2) across wide prefill (T=32, MMA/smat16),
+    // decode (T=1, split at p0>=256), and MTP verify (T=6, split group_heads=2).
     const q32 = try api.zeros(&.{ 32, 16 * 256 }, .bfloat16);
     defer api.free(q32);
     const k32 = try api.zeros(&.{ 32, 256 }, .bfloat16);
@@ -763,7 +763,7 @@ test "mistral5 offload: warmKernels eliminates late pipeline compiles across dec
             defer api.free(y);
             try api.evalAll(&.{y});
         }
-        // MTP verify T=6 at p0=289 (hits split_slab group_heads=4 for FP8, single for BF16).
+        // MTP verify T=6 at p0=289 (hits split_slab group_heads=2 for INT8, single for BF16).
         {
             var prep = try rt.prepareAttention(slot, li, 289, 6, null, false, true);
             defer prep.deinit();
@@ -776,7 +776,7 @@ test "mistral5 offload: warmKernels eliminates late pipeline compiles across dec
     try testing.expectEqual(late_before, api.engine.latePipelines());
 }
 
-// ── Test 8: End-to-End MTP Drafter Parity (Resident vs Offload, FP8 & BF16, <=2048 & >2048, Rollbacks) ──
+// ── Test 8: End-to-End MTP Drafter Parity (Resident vs Offload, INT8 & BF16, <=2048 & >2048, Rollbacks) ──
 
 test "mistral5 offload: MTP drafter logits, draft IDs, and confidence match resident across <=2048, >2048, and rollbacks" {
     var env = try GpuTestEnv.enter();
@@ -907,7 +907,7 @@ test "mistral5 offload: MTP drafter logits, draft IDs, and confidence match resi
                     off += take;
                 }
 
-                // Run 12 draft + verify + rollback rounds (crossing multiple 16-row and 31-row page boundaries!).
+                // Run 12 draft + verify + rollback rounds (crossing multiple 16-row and 28-row page boundaries!).
                 var pending: u32 = 17;
                 const accept_pattern = [_]usize{ 0, 1, 2, 0, 3, 1, 0, 2, 1, 0, 2, 3 };
                 for (accept_pattern, 0..) |want_acc, round_i| {

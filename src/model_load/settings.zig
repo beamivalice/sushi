@@ -46,12 +46,24 @@ pub fn applyTableCacheSettings(config: *ModelConfig, flags: @import("../flag_val
 /// Both load construction sites (here and main.zig's startup load) stamp the
 /// per-model settings onto the config the bills and defaults read.
 pub fn applyModelSettings(config: *ModelConfig, o: model_settings.Override) void {
+    applyWithKv(config, o, server_state.shared().configured_kv_quant);
+}
+
+/// Offline evaluations must not silently inherit a lossy serving layout.
+pub fn applyKldSettings(config: *ModelConfig, saved: model_settings.Override, opts: anytype) void {
+    var o = saved;
+    if (arch_config.fact(config, "own_kv_state")) o.kv_quant = null;
+    applyWithKv(config, o, if (opts.kv_quant_given) opts.kv_quant_config else null);
+}
+
+pub fn applyWithKv(config: *ModelConfig, o: model_settings.Override, flag: ?KVQuantConfig) void {
     config.overrides.ctx = o.ctx_size orelse 0;
     config.overrides.kv_quant = o.kv_quant;
     if (o.kv_quant) |k| if (arch_flags.kvQuantRequestRefusal(config, k)) |why| {
         config.overrides.kv_quant = null;
         log.warn("[model-settings] kv_quant {s} ignored: {s}\n", .{ k.wireName(), why });
     };
+    arch_flags.configureKv(config, flag);
     config.overrides.mtp = o.mtp;
     config.overrides.memory_budget_tenths = o.memory_budget_gb orelse 0;
     config.overrides.weight_budget_tenths = o.weight_budget_gb orelse 0;
@@ -260,6 +272,8 @@ pub fn launchRefusalFor(buf: []u8, config: *const ModelConfig, kv_quant: ?KVQuan
     }
     if (arch_flags.archFlagRefusal(config, .{
         .kv_quant = kv_quant != null,
+        .kv_quant_config = launch_kv.config,
+        .kv_offload = config.kv_offload_active or server_state.activeKvOffloadMode().value == .on,
         .qwen_gdn_16 = !model_mod.shared().qwen_gdn_f32,
         .mtp_head_kv_quant = mtp_head_kv_quant,
         .drop_expert = config.drop_expert != 0,
@@ -787,10 +801,39 @@ test "a launch flag or saved kv_quant the arch cannot act on is refused with its
     if (@import("../arch/vtable.zig").ofModelType("deepseek_v41") == null) return error.SkipZigTest;
     var buf: [384]u8 = undefined;
     const dsv = ModelConfig{ .model_type = "deepseek_v41" };
-    const r = launchRefusal(&buf, &dsv, KVQuantConfig.affine(8), 0, false).?;
-    try testing.expect(r.err == error.LaunchFlagUnsupported);
-    try testing.expect(std.mem.startsWith(u8, r.line, "--kv-quant has no effect on "));
+    try testing.expect(launchRefusal(&buf, &dsv, KVQuantConfig.symI8(), 0, false) == null);
+    const r8 = launchRefusal(&buf, &dsv, KVQuantConfig.affine(8), 0, false).?;
+    try testing.expect(r8.err == error.GlmKvQuantUnsupported);
+    const r = launchRefusal(&buf, &dsv, KVQuantConfig.affine(4), 0, false).?;
+    try testing.expect(r.err == error.GlmKvQuantUnsupported);
+    try testing.expect(std.mem.indexOf(u8, r.line, "deepseek_v41 only supports --kv-quant 8") != null);
     try testing.expect(launchRefusal(&buf, &dsv, null, 0, false) == null);
+}
+
+test "launchRefusal refuses --kv-offload on with default sym_i8 on unsupported arches, and allows kv4/kv6/off" {
+    var buf: [384]u8 = undefined;
+    const saved_mode = server_state.shared().kv_offload_flag;
+    defer server_state.shared().kv_offload_flag = saved_mode;
+    server_state.shared().kv_offload_flag = .on;
+
+    for ([_][]const u8{ "qwen4_exp", "step5_vl" }) |mt| {
+        if (@import("../arch/vtable.zig").ofModelType(mt) == null) continue;
+        const cfg = ModelConfig{ .model_type = mt, .expert_layout = .trellis_k4, .expert_quant_codebook = .spec1 };
+        const r_def = launchRefusal(&buf, &cfg, null, 0, false) orelse return error.TestExpectedRefusal;
+        try testing.expectEqual(error.LaunchFlagUnsupported, r_def.err);
+        try testing.expect(std.mem.indexOf(u8, r_def.line, "--kv-quant 4|6|off") != null);
+        const r_8 = launchRefusal(&buf, &cfg, KVQuantConfig.symI8(), 0, false) orelse return error.TestExpectedRefusal;
+        try testing.expectEqual(error.LaunchFlagUnsupported, r_8.err);
+        try testing.expect(launchRefusal(&buf, &cfg, KVQuantConfig.affine(4), 0, false) == null);
+        try testing.expect(launchRefusal(&buf, &cfg, KVQuantConfig.affine(6), 0, false) == null);
+        try testing.expect(launchRefusal(&buf, &cfg, .dense, 0, false) == null);
+    }
+    if (@import("../arch/vtable.zig").ofModelType("deepseek_v41") != null) {
+        const dsv = ModelConfig{ .model_type = "deepseek_v41" };
+        try testing.expect(launchRefusal(&buf, &dsv, null, 0, false) == null);
+        const r_ds8 = launchRefusal(&buf, &dsv, KVQuantConfig.symI8(), 0, false) orelse return error.TestExpectedRefusal;
+        try testing.expectEqual(error.LaunchFlagUnsupported, r_ds8.err);
+    }
 }
 
 test "a model of no served arch is refused as such before any launch flag it cannot act on" {

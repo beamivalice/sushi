@@ -117,8 +117,8 @@ fn ensureAllocated(self: *SlidingState, s: api.Stream) !void {
     if (!self.kv_cfg.isQuant()) {
         if (self.k_bf16 != null and self.v_bf16 != null) return;
     } else {
-        if (self.k_q != null and self.k_s != null and self.k_b != null and
-            self.v_q != null and self.v_s != null and self.v_b != null) return;
+        if (self.k_q != null and self.k_s != null and self.v_q != null and self.v_s != null and
+            (!self.kv_cfg.hasBiases() or (self.k_b != null and self.v_b != null))) return;
     }
     try self.reserve(s);
 }
@@ -201,6 +201,17 @@ pub fn slidingAppend(self: *SlidingState, k_in: Arr, v_in: Arr, s: api.Stream) !
             try writeSpan2d(&self.k_bf16.?, kf, start_slot, count, cols, s);
             try writeSpan2d(&self.v_bf16.?, vf, start_slot, count, cols, s);
         }
+    } else if (self.kv_cfg.scheme == .sym_i8) {
+        var kq = try step5_kv.quantizeSymI8Rows(s, kf, self.kv_cfg);
+        defer kq.deinit();
+        var vq = try step5_kv.quantizeSymI8Rows(s, vf, self.kv_cfg);
+        defer vq.deinit();
+        const words = step5_kv.packedWordsPerRow(self.hkv, self.head_dim, 8);
+        const groups = step5_kv.groupsPerRowFor(self.hkv, self.head_dim, self.kv_cfg);
+        try writeSpan2d(&self.k_q.?, kq.q, start_slot, count, words, s);
+        try writeSpan2d(&self.k_s.?, kq.scales, start_slot, count, groups, s);
+        try writeSpan2d(&self.v_q.?, vq.q, start_slot, count, words, s);
+        try writeSpan2d(&self.v_s.?, vq.scales, start_slot, count, groups, s);
     } else {
         const fast_q8 = if (self.kv_cfg.bits == 8 and self.kv_cfg.group_size == 64)
             try step5_kv.appendQ8InPlace(
@@ -231,7 +242,6 @@ pub fn slidingAppend(self: *SlidingState, k_in: Arr, v_in: Arr, s: api.Stream) !
     self.pos += total_t;
 }
 
-
 /// Returns the live ring tokens `[live, hkv, head_dim]` BF16 owned by `o`.
 /// When `chronological == true`, reorders a wrapped ring so index 0 is oldest (`pos - window`) and index `live - 1`
 /// is newest (`pos - 1`), aligning 1-row decode key accumulation order with multi-row verify and chunked prefill.
@@ -254,6 +264,28 @@ pub fn slidingReadBf16(self: *const SlidingState, o: *Ops, chronological: bool) 
         } else {
             k2 = try o.slice(self.k_bf16.?, 0, 0, ci(live));
             v2 = try o.slice(self.v_bf16.?, 0, 0, ci(live));
+        }
+    } else if (self.kv_cfg.scheme == .sym_i8) {
+        const kd = try o.own(try step5_kv.dequantizeSymI8Rows(
+            o.s,
+            try o.slice(self.k_q.?, 0, 0, ci(live)),
+            try o.slice(self.k_s.?, 0, 0, ci(live)),
+            self.kv_cfg,
+        ));
+        const vd = try o.own(try step5_kv.dequantizeSymI8Rows(
+            o.s,
+            try o.slice(self.v_q.?, 0, 0, ci(live)),
+            try o.slice(self.v_s.?, 0, 0, ci(live)),
+            self.kv_cfg,
+        ));
+        const wrapped = if (can_wrap) plan.choose(@src(), bool, wrapped_real) else false;
+        if (wrapped) {
+            const split = if (oldest_real > 0) oldest_real else 1;
+            k2 = try o.concat(&.{ try o.slice(kd, 0, ci(split), ci(self.window)), try o.slice(kd, 0, 0, ci(split)) }, 0);
+            v2 = try o.concat(&.{ try o.slice(vd, 0, ci(split), ci(self.window)), try o.slice(vd, 0, 0, ci(split)) }, 0);
+        } else {
+            k2 = kd;
+            v2 = vd;
         }
     } else if (self.kv_cfg.bits == 8 and self.kv_cfg.group_size == 64 and api.streamIsGpu(o.s)) {
         const start_r: c_int = if (wrapped_real) ci(oldest_real) else 0;
@@ -325,7 +357,6 @@ pub fn dsaDetachOffload(self: *DsaState) void {
         self.offload = null;
     }
 }
-
 
 /// Sets `pending_k_buf`/`pending_z_buf` from fixed block copies (`[rows, proxy_dim]` or `[region_size, proxy_dim]` BF16)
 /// with `rows` live rows.
@@ -558,6 +589,16 @@ pub fn dsaAppendKv(self: *DsaState, k_in: Arr, v_in: Arr, s: api.Stream) !void {
             try ks.reserveAppend(t, s);
             try vs.reserveAppend(t, s);
         }
+        if (self.kv_cfg.scheme == .sym_i8) {
+            var kq = try step5_kv.quantizeSymI8Rows(s, kf, self.kv_cfg);
+            defer kq.deinit();
+            var vq = try step5_kv.quantizeSymI8Rows(s, vf, self.kv_cfg);
+            defer vq.deinit();
+            try ks.appendN(&.{ kq.q, kq.scales }, t, s);
+            try vs.appendN(&.{ vq.q, vq.scales }, t, s);
+            self.pos += t;
+            return;
+        }
         const try_fast = self.kv_cfg.bits == 8 and self.kv_cfg.group_size == 64 and api.isStream(s);
         if (try_fast) {
             const wrote = try step5_kv.appendQ8InPlace(
@@ -658,7 +699,6 @@ pub fn dsaAppendIndex(self: *DsaState, index_k: Arr, index_z: Arr, s: api.Stream
     self.pending_len = rem;
 }
 
-
 /// Returns all `pos` live tokens `[pos, hkv, head_dim]` BF16 owned by `o`.
 pub fn dsaReadAllKvBf16(self: *const DsaState, o: *Ops) !KvPair {
     if (self.pos == 0) return error.Step5EmptyDsaCache;
@@ -667,6 +707,21 @@ pub fn dsaReadAllKvBf16(self: *const DsaState, o: *Ops) !KvPair {
     if (!self.kv_cfg.isQuant()) {
         k2 = try o.own(try self.kv_bf16.?.held(0, o.s));
         v2 = try o.own(try self.kv_bf16.?.held(1, o.s));
+    } else if (self.kv_cfg.scheme == .sym_i8) {
+        const ks = &self.k_qstore.?;
+        const vs = &self.v_qstore.?;
+        k2 = try o.own(try step5_kv.dequantizeSymI8Rows(
+            o.s,
+            try o.own(try ks.held(0, o.s)),
+            try o.own(try ks.held(1, o.s)),
+            self.kv_cfg,
+        ));
+        v2 = try o.own(try step5_kv.dequantizeSymI8Rows(
+            o.s,
+            try o.own(try vs.held(0, o.s)),
+            try o.own(try vs.held(1, o.s)),
+            self.kv_cfg,
+        ));
     } else if (self.kv_cfg.bits == 8 and self.kv_cfg.group_size == 64 and api.streamIsGpu(o.s)) {
         const ks = &self.k_qstore.?;
         const vs = &self.v_qstore.?;
@@ -775,7 +830,6 @@ fn compressRegionsHost(o: *Ops, k: Arr, z: Arr, n_regions: usize, rsize: usize, 
     }
     return o.own(try api.newData(out.ptr, &.{ ci(n_regions), ci(d) }, .uint8));
 }
-
 
 // ── Tests ────────────────────────────────────────────────────────────────────────────────────────
 

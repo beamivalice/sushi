@@ -82,6 +82,7 @@ fn offloadActive(config: *const model_mod.ModelConfig, c: *const dsv41_config.Co
 /// DS4.1 slab page geometry for the SSD offload core: 16 KiB pages of 56 compressed rows
 /// (`head_dim=512, group=16`), one window = `index_topk` unique pages per offloaded layer.
 pub fn pageGeometryFor(c: *const dsv41_config.Config) kv_offload_types.PageGeometry {
+    if (c.comp_i8) return .{};
     const n_src = kvSourceCount(c);
     if (n_src == 0 or c.index_topk == 0) return .{};
     const layout = dsv41_slab_layout.SlabLayout.init(c.head_dim, 16) catch return .{};

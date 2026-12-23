@@ -132,7 +132,7 @@ sushi serve --model ~/.sushi/models/beamster/Qwen3.8-Flash-Next-Sushi-STQ-4bpw \
 
 ### Mistral 5 / NemoChonk (Nano-95B & Flash-422B)
 
-Apache-2.0 packs with a FAST6-G1 dense trunk, FAST8/FAST6-G1 embeddings/head, FAST8 30-layer Pixtral vision tower, and either STQ `PAIR1` (`:2bpw` / `:2.75bpw` / `:2.4bpw`) or dead-pruned `MXFP4` (`:lossless`, default tag) experts. All five run on Sushi Cooler with MTP on by default, FP8 DSA KV cache (`--kv-quant 8` only), SSD expert streaming (vision stays on while streaming), and `--kv-offload on`.
+Apache-2.0 packs with a FAST6-G1 dense trunk, FAST8/FAST6-G1 embeddings/head, FAST8 30-layer Pixtral vision tower, and either STQ `PAIR1` (`:2bpw` / `:2.75bpw` / `:2.4bpw`) or dead-pruned `MXFP4` (`:lossless`, default tag) experts. All five run on Sushi Cooler with MTP on by default, `sym_i8_gs16` DSA KV cache (`--kv-quant 8` only), SSD expert streaming (vision stays on while streaming), and `--kv-offload on`.
 
 ```bash
 # Nano-95B STQ-2bpw — 26.99 GiB on disk (32 GB streamed; resident on 48 GB or 36 GB --no-vision)
@@ -176,7 +176,7 @@ sushi pull deepseek-v4.1-flash:2.7bpw
 sushi serve --model ~/.sushi/models/beamster/DeepSeek-V4.1-Flash-1214-Sushi-STQ-2.7bpw
 ```
 
-DeepSeek defaults to 1,000,000-token context and 256,000 `max_tokens` (override with `--ctx-size` / `--max-tokens`), 332.1 GB on disk (`1.75bpw`, including 189 GiB SSD-only Engram tables), DSpark on (`--no-mtp` disables), thinking `high` (`off`/`low`/`high`/`max`), and vision on (`--no-vision` frees 0.50 GB; `--vision-bf16` keeps bf16). DeepSeek refuses `--kv-quant`, `--qwen-gdn`, and `--mtp-head-kv-quant` ([dsv41-parity](dsv41-parity.md)).
+DeepSeek defaults to 1,000,000-token context and 256,000 `max_tokens` (override with `--ctx-size` / `--max-tokens`), 332.1 GB on disk (`1.75bpw`, including 189 GiB SSD-only Engram tables), DSpark on (`--no-mtp` disables), thinking `high` (`off`/`low`/`high`/`max`), and vision on (`--no-vision` frees 0.50 GB; `--vision-bf16` keeps bf16). DeepSeek defaults to stock NVFP4 compressed KV (`288 B/row`), accepts opt-in `--kv-quant 8` (`sym_i8_gs16`, `576 B/row`), and refuses `--kv-quant 4/6/16/off`, `--qwen-gdn`, and `--mtp-head-kv-quant` ([dsv41-parity](dsv41-parity.md)).
 
 ### Streaming, DeepSeek, and Cooler tuning
 

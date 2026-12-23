@@ -350,9 +350,9 @@ pub fn qwen4G17CostSurfaceForKv(target: *const Trunk, kv: trunk_mod.KVQuantConfi
         .expert_width = cfg.moe_intermediate_size,
         .vocab = cfg.vocab_size,
         .ple_layer = cfg.ple_layer_idx,
-        .kv_bits = if (kv.scheme == .affine) kv.bits else 0,
+        .kv_bits = if (kv.isQuant()) kv.bits else 0,
         .kv_group = kv.group_size,
-        .head_kv_bits = if (head.cache.config.scheme == .affine) head.cache.config.bits else 0,
+        .head_kv_bits = if (head.cache.config.isQuant()) head.cache.config.bits else 0,
         .head_kv_group = head.cache.config.group_size,
     };
     const rerank_ready = if (head.rerank) |r| r.bits == 3 and r.group_size == 64 and r.rows == 248320 else false;

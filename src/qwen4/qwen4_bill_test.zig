@@ -119,18 +119,18 @@ test "diskBytesPerToken: the serialized geometry, whatever the QSA execution swi
     // Plus its share of the recurrent state kept on every grid point.
     const points = (q.ssmCheckpointBytes() + kv_disk_cache.POINT_GRID - 1) / kv_disk_cache.POINT_GRID;
     try t.expect(points > 0);
-    try t.expectEqual(@as(u64, 13_824) + points, diskBytesPerToken(&q, 8));
+    try t.expectEqual(@as(u64, 14_592) + points, diskBytesPerToken(&q, 8));
     const head = mtpHeadKvBytesPerToken(&q) + q.qsaHistoryBytesPerToken() / q.attnCacheLayerCount();
     try t.expect(head > 0);
     launch_state.shared().configured_mtp = true;
-    try t.expectEqual(@as(u64, 13_824) + points + head, diskBytesPerToken(&q, 8));
+    try t.expectEqual(@as(u64, 14_592) + points + head, diskBytesPerToken(&q, 8));
     try t.expect(diskBytesPerToken(&q, 16) > diskBytesPerToken(&q, 8));
     // The score bank is execution state, never in an entry.
     for ([_]?bool{ true, false }) |fused| {
         qwen4_qsa_select.qsa_score_fused_override = fused;
         for ([_]bool{ false, true }) |mtp| {
             launch_state.shared().configured_mtp = mtp;
-            try t.expectEqual(@as(u64, 13_824) + points + (if (mtp) head else 0), diskBytesPerToken(&q, 8));
+            try t.expectEqual(@as(u64, 14_592) + points + (if (mtp) head else 0), diskBytesPerToken(&q, 8));
         }
     }
     qwen4_qsa_select.qsa_score_fused_override = false;
@@ -462,8 +462,8 @@ test "the clamp bills the context that will be SERVED, not the placeholder" {
     const real = planHotCache(&cfg, kv_bits, static_ceiling, active, 1_048_576, 0, ask, 4096);
 
     try t.expect(placeholder.budget > 45_000 * MiB); // reproduces the live 48,673
-    // 13,056 KV + 5,376 state (one history copy + the f32 score bank).
-    try t.expectEqual(@as(u64, 1_048_576) * (13_056 + 2_304) + cfg.qsaRingBytes(), real.ctx_kv);
+    // 13,824 KV + 2,304 state (one history copy + the f32 score bank).
+    try t.expectEqual(@as(u64, 1_048_576) * (13_824 + 2_304) + cfg.qsaRingBytes(), real.ctx_kv);
 
     // Both budgets are their headroom, so the whole difference is the session each billed.
     try t.expectEqual(placeholder.budget - real.budget, real.ctx_kv - placeholder.ctx_kv);
@@ -570,13 +570,13 @@ test "the per-token widths the request chooser is built on" {
     const t = std.testing;
     const cfg = fixtures.qwen4RequestTestConfig();
     try t.expectEqual(@as(u32, 12), cfg.attnCacheLayerCount());
-    try t.expectEqual(@as(u64, 13_056), kvBytesPerTokenAtBits(cfg.kvBytesPerToken(), 8));
+    try t.expectEqual(@as(u64, 13_824), kvBytesPerTokenAtBits(cfg.kvBytesPerToken(), 8));
     qwen4_qsa_select.qsa_score_fused_override = false;
     defer qwen4_qsa_select.qsa_score_fused_override = null;
     try t.expectEqual(@as(u64, 768), cfg.qsaHistoryBytesPerToken());
     try t.expectEqual(@as(u64, 1_536), cfg.qsaScoreBankBytesPerToken());
     try t.expectEqual(@as(u64, 2_304), statePerTokenBilled(&cfg));
-    try t.expectEqual(@as(u64, 15_360 * (1 << 20)), (13_056 + 2_304) * @as(u64, 1_048_576));
+    try t.expectEqual(@as(u64, 16_128 * (1 << 20)), (13_824 + 2_304) * @as(u64, 1_048_576));
 }
 
 test "qsaMaskBytes: a qwen4_exp twin bills the QSA mask and steps a rung the same trunk without qwen4_exp keeps" {
@@ -1158,7 +1158,7 @@ test "the live 364k session's admission numbers reproduce, to the megabyte" {
     // priced on Sushi Cooler (exact pooled cache + fixed margin, 16/16 uplift).
     const turn_a_mb = prefillNeededAtChunk(&cfg, 364_509, 421_923, kv_bits, 2048, .{}) / mb;
     const turn_b_mb = prefillNeededAtChunk(&cfg, 368_208, 418_224, kv_bits, 512, .{}) / mb;
-    try t.expectEqual(@as(u64, 17_762), turn_a_mb);
+    try t.expectEqual(@as(u64, 18_374), turn_a_mb);
     try t.expect(turn_b_mb < turn_a_mb);
     try t.expect(turn_b_mb > 16_000);
 }
@@ -1355,7 +1355,7 @@ test "the load-time session bill is billed at the boot's --kv-quant, not bf16" {
     qwen4_qsa_select.qsa_score_fused_override = false;
     defer qwen4_qsa_select.qsa_score_fused_override = null;
     try t.expectEqual(@as(u64, 2_304), statePerTokenBilled(&cfg));
-    try t.expectEqual(@as(u64, 13_056), kvBytesPerTokenAtBits(cfg.kvBytesPerToken(), 8));
+    try t.expectEqual(@as(u64, 13_824), kvBytesPerTokenAtBits(cfg.kvBytesPerToken(), 8));
     try t.expectEqual(@as(u64, 24_576), kvBytesPerTokenAtBits(cfg.kvBytesPerToken(), 16));
 
     // An explicit `--ctx-size`, so the two numbers differ in the width and nothing else.
@@ -1373,7 +1373,7 @@ test "the load-time session bill is billed at the boot's --kv-quant, not bf16" {
     launch_state.shared().configured_kv_quant = trunk.KVQuantConfig.affine(8);
     try t.expectEqual(@as(u64, 8), defaultKvBits(&cfg));
     try t.expectEqual(
-        (13_056 + 2_304) * 786_432 + cfg.qsaRingBytes(),
+        (13_824 + 2_304) * 786_432 + cfg.qsaRingBytes(),
         ssdFirstSessionKvBytes(&cfg, defaultKvBits(&cfg), ceiling, active, chunk),
     );
 
@@ -1480,7 +1480,7 @@ test "a warm append is billed the rows it ALLOCATES, not the rows it already hol
     try t.expectEqual(bills_policy.pooledCacheBytes(&cfg, reserved *| kv_per_tok) -| matched *| kv_per_tok, g.reserved_kv_bytes +| (seq - matched) *| kv_per_tok);
     // ...plus one eval window of old buffers: qwen4_exp caches 12 of 48 layers, one per window.
     try t.expectEqual(@as(u32, 1), attnLayersPerEvalWindow(&cfg, trunk.Trunk.MOE_EVAL_EVERY_N_LAYERS));
-    try t.expectEqual(@as(u64, 465), g.grow_coexist_bytes / mb);
+    try t.expectEqual(@as(u64, 492), g.grow_coexist_bytes / mb);
     // The bill at the narrowest and a wider width: wider chunk bills strictly more than narrow chunk.
     const narrow_mb = prefillNeededAtChunk(&cfg, seq, max_tokens, kv_bits, chunk, grows) / mb;
     const wide_mb = prefillNeededAtChunk(&cfg, seq, max_tokens, kv_bits, 2048, grows) / mb;
@@ -1616,10 +1616,10 @@ test "a WARM turn is not billed for the prefix it is about to SHARE (786,707 @ 1
     const mb: u64 = 1024 * 1024;
     const available: u64 = 19_032 * mb;
 
-    // 13,056 B of 8-bit KV and 5,376 B of state per token (one history copy + the score bank).
+    // 13,824 B of 8-bit KV and 2,304 B of state per token (one history copy + the score bank).
     // The credit prices KV only: the history is privatised on restore.
     const kv_per_tok = kvBytesPerTokenAtBits(cfg.kvBytesPerToken(), kv_bits);
-    try t.expectEqual(@as(u64, 13_056), kv_per_tok);
+    try t.expectEqual(@as(u64, 13_824), kv_per_tok);
     try t.expectEqual(@as(u64, 768), cfg.qsaHistoryBytesPerToken());
     try t.expectEqual(@as(u64, 2_304), statePerTokenBilled(&cfg));
 
@@ -1804,7 +1804,7 @@ test "prefillRequestTerms: qwen4 MTP head KV is billed when MTP is on and zero w
     const kv_bits: u64 = 8;
     try t.expectEqual(@as(u64, 2048), mtpHeadKvBytesPerToken(&cfg));
     trunk.Trunk.mtpHeadKvQuantOverridePtr().* = true;
-    try t.expectEqual(@as(u64, 1088), mtpHeadKvBytesPerToken(&cfg));
+    try t.expectEqual(@as(u64, 1152), mtpHeadKvBytesPerToken(&cfg));
     trunk.Trunk.mtpHeadKvQuantOverridePtr().* = false;
     const off = prefillRequestTerms(&cfg, seq, max_tokens, kv_bits, chunk, .{});
     try t.expectEqual(@as(u64, 0), off.mtp_head_kv_bytes);
@@ -1846,11 +1846,11 @@ test "prefillRequestTerms: MTP head KV bills the boot scheme, not a request kv_q
     const n: u64 = cfg.attnCacheLayerCount();
     const request_head = kvBytesPerTokenAtBits(cfg.kvBytesPerToken() / n, request_bits);
     try t.expectEqual(@as(u64, 576), request_head);
-    try t.expectEqual(@as(u64, 1088), mtpHeadKvBytesPerToken(&cfg));
+    try t.expectEqual(@as(u64, 1152), mtpHeadKvBytesPerToken(&cfg));
     const on = prefillRequestTerms(&cfg, seq, max_tokens, request_bits, chunk, .{ .mtp_on = true });
     // The head's cache grows on Cooler's pool classes at the boot scheme's bits (8), not the request override (4).
     const reserved = bills_policy.cacheCapacityTokens(&cfg, seq, max_tokens, chunk, getEffectiveContextLength(&cfg), 0, 8);
-    try t.expect(on.mtp_head_kv_bytes >= reserved * 1088);
+    try t.expect(on.mtp_head_kv_bytes >= reserved * 1152);
     try t.expect(on.mtp_head_kv_bytes > reserved * request_head);
 }
 

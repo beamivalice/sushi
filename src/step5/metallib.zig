@@ -131,6 +131,38 @@ fn attnQuantSpec(comptime is_nax: bool) KernelSpec {
     };
 }
 
+fn attnSymI8Spec(comptime is_nax: bool) KernelSpec {
+    return .{
+        .name = if (is_nax) "sushi_step5_attn_nax_i8" else "sushi_step5_attn_simd_i8",
+        .nax = is_nax,
+        .header = if (is_nax) step5_attn.nax_sym_i8_header else step5_attn.simd_sym_i8_header,
+        .source = if (is_nax) step5_attn.nax_sym_i8_source else step5_attn.simd_sym_i8_source,
+        .inputs = &.{
+            .{ .name = "q", .ty = .{ .fixed = .bfloat16 } },
+            .{ .name = "k_q", .ty = .{ .fixed = .uint32 } },
+            .{ .name = "k_s", .ty = .{ .fixed = .float16 } },
+            .{ .name = "v_q", .ty = .{ .fixed = .uint32 } },
+            .{ .name = "v_s", .ty = .{ .fixed = .float16 } },
+            .{ .name = "packed", .ty = .{ .fixed = .int32 } },
+            .{ .name = "counts", .ty = .{ .fixed = .int32 } },
+            .{ .name = "meta", .ty = .{ .fixed = .int32 } },
+        },
+        .outputs = &.{
+            .{ .name = "out", .ty = .{ .param = "OT" } },
+            .{ .name = "lse", .ty = .{ .fixed = .float32 } },
+        },
+        .params = &.{
+            .{ .name = "NSG", .kind = .ct_int, .ints = &.{6} },
+            .{ .name = "G", .kind = .fc_int },
+            .{ .name = "HPG", .kind = .fc_int },
+            .{ .name = "SPARSE", .kind = .fc_bool },
+            .{ .name = "SPLIT", .kind = .fc_bool },
+            .{ .name = "OT", .kind = .fc_dtype, .dtypes = f32_bf16 },
+        },
+        .fc_filter = step5AttnFcFilter,
+    };
+}
+
 fn attnSlabSpec(comptime is_nax: bool) KernelSpec {
     return .{
         .name = if (is_nax) "sushi_step5_attn_nax_slab" else "sushi_step5_attn_simd_slab",
@@ -529,6 +561,8 @@ pub const specs: []const KernelSpec = &.{
     attnSpec(false),
     attnQuantSpec(true),
     attnQuantSpec(false),
+    attnSymI8Spec(true),
+    attnSymI8Spec(false),
     // SSD KV-offload: the RAM sparse kernels re-addressed through slab pages, and the tail pack kernels.
     attnSlabSpec(true),
     attnSlabSpec(false),

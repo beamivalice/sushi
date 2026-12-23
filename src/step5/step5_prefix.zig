@@ -62,7 +62,7 @@ const Spec = struct {
     pub const log_tag = "[step5-prefix]";
     pub const disk_log_name = "Step-5";
     pub const record_point_cap: u32 = step5_bill.record_point_cap;
-    /// Release geometry (69 SWA-512 layers + 23 sparse pending buffers): `764,968,960` B (BF16), `416,776,192` B (kv8),
+    /// Release geometry (69 SWA-512 layers + 23 sparse pending buffers): `764,968,960` B (BF16), `432,603,136` B (kv8),
     /// `321,814,528` B (kv6), `226,852,864` B (kv4).
     pub const ram_tier_max_bytes: u64 = 800_000_000;
 

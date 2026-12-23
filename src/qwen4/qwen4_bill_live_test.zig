@@ -378,7 +378,7 @@ test "an explicitly raised iogpu.wired_limit_mb is a FLOOR under the ceiling" {
     defer affine_int8.shared().override = saved_nax;
 
     const needed = bills_ledger.prefillNeededAtChunk(&cfg, seq, max_tokens, kv_bits, 512, shared);
-    try t.expectEqual(@as(u64, 14_926), needed / mb);
+    try t.expectEqual(@as(u64, 15_538), needed / mb);
     try t.expect(needed > bills_machine.gpuCeilingWithWiredFloor(working_set, footprint, 10_000 * mb, null) -| footprint);
     const lifted = bills_machine.gpuCeilingWithWiredFloor(working_set, footprint, 12_934 * mb, declared_floor);
     try t.expectEqual(@as(u64, 31_254), (lifted -| footprint) / mb);
@@ -388,7 +388,7 @@ test "an explicitly raised iogpu.wired_limit_mb is a FLOOR under the ceiling" {
         affine_int8.shared().override = true;
         const nax_needed = bills_ledger.prefillNeededAtChunk(&cfg, seq, max_tokens, kv_bits, 512, shared);
         try t.expectEqual(needed + bills_policy.affineInt8ScratchBytes(&cfg, 512), nax_needed);
-        try t.expectEqual(@as(u64, 14_930), nax_needed / mb);
+        try t.expectEqual(@as(u64, 15_542), nax_needed / mb);
         try t.expect(nax_needed <= lifted -| footprint);
     }
 
@@ -673,7 +673,7 @@ test "Flash-Next streamed: the 32 GB recipe's verdicts at --ssd-budget-gb 17 and
     const plan_at = model_load_streaming.BudgetPlanner{ .io = t.io, .allocator = a, .config = &config, .model_dir = dir, .vision = false, .assistant = 0, .beside = 0, .mtp_on = false };
     // Every arm includes one 7_281_856 B PLE cache for qwen4-stq-cut: 66_816 × (100 B row + 8 B key/age),
     // a 65_536 B doorkeeper and the 192 B RowCache owner. The M1 has no NAX and uses FP16.
-    const fp16_bill: u64 = 5_074_564_064;
+    const fp16_bill: u64 = 5_074_932_488;
     // On resident Cooler, `rateGroupedPrefillBytesPerRow` fits inside `fitted` (`qwen4_bill_test`), so INT8 MoE does not lower the bill.
     const int8_moe_bill: u64 = fp16_bill;
     {

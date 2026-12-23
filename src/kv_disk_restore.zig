@@ -164,6 +164,21 @@ pub const LoadedSpecSnap = struct {
 };
 
 /// False for a sidecar whose stamp is absent (written before stamps) or names other rows.
+fn kvKinds(quant: kv_quant.KVQuantConfig) []const []const u8 {
+    return switch (quant.scheme) {
+        .off => &.{ "k", "v" },
+        .sym_i8 => &.{ "k", "v", "ks", "vs" },
+        .affine => &.{ "k", "v", "ks", "kb", "vs", "vb" },
+    };
+}
+
+fn kvSlotPtrs(en: *trunk.KVCacheEntry, quant: kv_quant.KVQuantConfig) [6]*mlx_pages.InPlace {
+    return if (quant.scheme == .sym_i8)
+        .{ &en.keys, &en.values, &en.keys_scales, &en.values_scales, &en.keys_biases, &en.values_biases }
+    else
+        .{ &en.keys, &en.values, &en.keys_scales, &en.keys_biases, &en.values_scales, &en.values_biases };
+}
+
 pub fn specStampMatches(loaded: *const safetensors.Loaded, prefix: []const u8, sm: SpecMeta) bool {
     var key: [8]u8 = undefined;
     var want: [48]u8 = undefined;
@@ -342,10 +357,10 @@ pub fn loadRingFileFromFs(
     errdefer cp.deinit();
     const vec = mlx.mlx_vector_array_new();
     defer _ = mlx.mlx_vector_array_free(vec);
-    const kinds: []const []const u8 = if (quant.scheme == .off) &.{ "k", "v" } else &.{ "k", "v", "ks", "kb", "vs", "vb" };
+    const kinds = kvKinds(quant);
     var key_buf: [32]u8 = undefined;
     for (entries, 0..) |*en, li| {
-        const slots = [_]*mlx_pages.InPlace{ &en.keys, &en.values, &en.keys_scales, &en.keys_biases, &en.values_scales, &en.values_biases };
+        const slots = kvSlotPtrs(en, quant);
         for (kinds, 0..) |kind, ki| {
             const key = try std.fmt.bufPrint(&key_buf, "l{d}.{s}", .{ li, kind });
             const arr = loaded.take(key) orelse {
@@ -489,7 +504,7 @@ fn installRestoredKv(cache: *KVCache, dsts: []mlx_pages.InPlace, present: []cons
     for (cache.entries, 0..) |*dst, li| {
         trunk.resetKVEntry(dst);
         if (!present[li]) continue;
-        const slots = [_]*mlx_pages.InPlace{ &dst.keys, &dst.values, &dst.keys_scales, &dst.keys_biases, &dst.values_scales, &dst.values_biases };
+        const slots = kvSlotPtrs(dst, cache.config);
         for (slots[0..kinds_len], dsts[li * kinds_len ..][0..kinds_len]) |slot, *filled| {
             slot.deinit();
             slot.* = filled.*;
@@ -1502,10 +1517,7 @@ pub fn loadSpecSnapFromFs(
         log.info("  [disk-cache] spec sidecar declined (stamp mismatch)\n", .{});
         return null;
     }
-    const kinds: []const []const u8 = if (meta.quant.scheme == .off)
-        &.{ "k", "v" }
-    else
-        &.{ "k", "v", "ks", "kb", "vs", "vb" };
+    const kinds = kvKinds(meta.quant);
 
     const entries = allocator.alloc(trunk.KVCacheEntry, expected_layers) catch return null;
     for (entries) |*en| en.* = trunk.newEmptyKVEntry();
@@ -1535,33 +1547,9 @@ pub fn loadSpecSnapFromFs(
                 break :outer;
             }
             // transfer the +1 handed by _get, replacing the empty handle
-            switch (ki) {
-                0 => {
-                    _ = mlx.mlx_array_free(en.keys.array);
-                    en.keys = mlx_pages.InPlace.adopt(arr, .paged);
-                },
-                1 => {
-                    _ = mlx.mlx_array_free(en.values.array);
-                    en.values = mlx_pages.InPlace.adopt(arr, .paged);
-                },
-                2 => {
-                    _ = mlx.mlx_array_free(en.keys_scales.array);
-                    en.keys_scales = mlx_pages.InPlace.adopt(arr, .paged);
-                },
-                3 => {
-                    _ = mlx.mlx_array_free(en.keys_biases.array);
-                    en.keys_biases = mlx_pages.InPlace.adopt(arr, .paged);
-                },
-                4 => {
-                    _ = mlx.mlx_array_free(en.values_scales.array);
-                    en.values_scales = mlx_pages.InPlace.adopt(arr, .paged);
-                },
-                5 => {
-                    _ = mlx.mlx_array_free(en.values_biases.array);
-                    en.values_biases = mlx_pages.InPlace.adopt(arr, .paged);
-                },
-                else => unreachable,
-            }
+            const slots = kvSlotPtrs(en, meta.quant);
+            slots[ki].deinit();
+            slots[ki].* = mlx_pages.InPlace.adopt(arr, .paged);
         }
         en.offset = meta.step;
         en.initialized = true;
@@ -1582,9 +1570,11 @@ pub fn loadSpecSnapFromFs(
             _ = mlx.mlx_vector_array_append_value(vec, en.values.array);
             if (meta.quant.scheme != .off) {
                 _ = mlx.mlx_vector_array_append_value(vec, en.keys_scales.array);
-                _ = mlx.mlx_vector_array_append_value(vec, en.keys_biases.array);
                 _ = mlx.mlx_vector_array_append_value(vec, en.values_scales.array);
-                _ = mlx.mlx_vector_array_append_value(vec, en.values_biases.array);
+                if (meta.quant.hasBiases()) {
+                    _ = mlx.mlx_vector_array_append_value(vec, en.keys_biases.array);
+                    _ = mlx.mlx_vector_array_append_value(vec, en.values_biases.array);
+                }
             }
             count += 1;
         }
@@ -2110,10 +2100,7 @@ pub fn Ops(comptime DiskTier: type, comptime prefix_arch: type) type {
             defer rd.end();
             const cpu = rd.s;
 
-            const kinds: []const []const u8 = if (quant.scheme == .off)
-                &.{ "k", "v" }
-            else
-                &.{ "k", "v", "ks", "kb", "vs", "vb" };
+            const kinds = kvKinds(quant);
 
             const n_layers = cache.entries.len;
             const dsts = try self.allocator.alloc(mlx_pages.InPlace, n_layers * kinds.len);

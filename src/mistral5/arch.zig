@@ -119,15 +119,15 @@ pub fn drafterOn(config: *const Config) bool {
 }
 
 pub fn cacheLayoutNamespace(config: *const Config) ?[]const u8 {
-    // v2 isolates post-bias-upgrade caches from legacy v1 entries that mixed exact and biased runs.
+    // v3 isolates sym_i8_gs16 (576 B/tok) caches from legacy v2 FP8 E4M3 (528 B/tok) entries.
     if (config.kv_offload_active) {
-        if (!drafterOn(config)) return "mistral5-gdp-dsa-v2-kvoff1";
-        if (OwnConfig.ofPtr(config)) |c| if (c.mtp) |h| if (h.dsa.fp8_kv_cache) return "mistral5-gdp-dsa-mtp-fp8-v2-kvoff1";
-        return "mistral5-gdp-dsa-mtp-v2-kvoff1";
+        if (!drafterOn(config)) return "mistral5-gdp-dsa-v3-kvoff1";
+        if (OwnConfig.ofPtr(config)) |c| if (c.mtp) |h| if (h.dsa.fp8_kv_cache) return "mistral5-gdp-dsa-mtp-i8gs16-v3-kvoff1";
+        return "mistral5-gdp-dsa-mtp-v3-kvoff1";
     }
-    if (!drafterOn(config)) return "mistral5-gdp-dsa-v2";
-    if (OwnConfig.ofPtr(config)) |c| if (c.mtp) |h| if (h.dsa.fp8_kv_cache) return "mistral5-gdp-dsa-mtp-fp8-v2";
-    return "mistral5-gdp-dsa-mtp-v2";
+    if (!drafterOn(config)) return "mistral5-gdp-dsa-v3";
+    if (OwnConfig.ofPtr(config)) |c| if (c.mtp) |h| if (h.dsa.fp8_kv_cache) return "mistral5-gdp-dsa-mtp-i8gs16-v3";
+    return "mistral5-gdp-dsa-mtp-v3";
 }
 
 pub fn parseConfig(config: *Config, _: std.json.ObjectMap, obj: std.json.ObjectMap) !void {
@@ -480,7 +480,7 @@ test "mistral5 fixture retains the Nano layout and separates MTP cache keys" {
     try std.testing.expectEqual(40, config.num_hidden_layers);
     try std.testing.expectEqual(3, config.first_k_dense_replace);
     try std.testing.expectEqual(@as(?u16, 38), config.last_moe_layer_excl);
-    try std.testing.expectEqual(5280, kvBytesPerToken(&config).?);
+    try std.testing.expectEqual(5664, kvBytesPerToken(&config).?);
     try std.testing.expect(OwnConfig.ofPtr(&config).?.fp8_trunk);
     try std.testing.expect(OwnConfig.ofPtr(&config).?.mtp.?.shortcut_moe);
     try std.testing.expect(config.has_vision);
@@ -512,10 +512,10 @@ test "mistral5 fixture retains the Nano layout and separates MTP cache keys" {
     config.stream_mtp_head = false;
     const plain = cacheLayoutNamespace(&config).?;
     config.stream_mtp_head = true;
-    try std.testing.expectEqualStrings("mistral5-gdp-dsa-mtp-fp8-v2", cacheLayoutNamespace(&config).?);
+    try std.testing.expectEqualStrings("mistral5-gdp-dsa-mtp-i8gs16-v3", cacheLayoutNamespace(&config).?);
     try std.testing.expect(!std.mem.eql(u8, plain, cacheLayoutNamespace(&config).?));
 
-    // Billing hooks expose un-re-quantized FP8 DSA + MTP rates, offloaded index-only rates, GDP ring, and prefill scratch.
+    // Billing hooks expose INT8 DSA + MTP rates, offloaded index-only rates, GDP ring, and prefill scratch.
     const c = OwnConfig.ofPtr(&config).?.*;
     const m_plain = blk: {
         config.stream_mtp_head = false;
@@ -549,7 +549,7 @@ test "mistral5 parseConfig accepts Flash-422B and wires Pixtral 30L vision" {
     try std.testing.expect(!c.moe.bias_on_score);
     try std.testing.expectEqual(@as(?f32, -20.0), c.gdp.lower_bound);
     try std.testing.expect(!c.mtp.?.shortcut_moe);
-    try std.testing.expectEqual(@as(u64, 7920), kvBytesPerToken(&config).?);
+    try std.testing.expectEqual(@as(u64, 8496), kvBytesPerToken(&config).?);
     try std.testing.expect(config.has_vision);
     try std.testing.expect(media.claims(&config));
     try std.testing.expectEqual(@as(u32, 10), config.image_token_id);

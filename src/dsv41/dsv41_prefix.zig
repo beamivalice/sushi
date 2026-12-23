@@ -598,9 +598,12 @@ pub fn markRows(cache: *transformer.KVCache, s: mlx.mlx_stream) !void {
     if (n == 0 or cache.entries.len == 0) return;
     const e = &cache.entries[0];
     transformer.resetKVEntry(e);
-    // A slot's cache takes the engine's KV scheme whatever the pack says, and a quantized entry owns six buffers.
-    const slots = [_]*mlx_pages.InPlace{ &e.keys, &e.values, &e.keys_scales, &e.keys_biases, &e.values_scales, &e.values_biases };
-    for (slots[0..if (cache.config.scheme == .off) 2 else 6]) |slot| {
+    // A slot's cache takes the engine's KV scheme whatever the pack says.
+    const slots = if (cache.config.scheme == .sym_i8)
+        [_]*mlx_pages.InPlace{ &e.keys, &e.values, &e.keys_scales, &e.values_scales, &e.keys_biases, &e.values_biases }
+    else
+        [_]*mlx_pages.InPlace{ &e.keys, &e.values, &e.keys_scales, &e.keys_biases, &e.values_scales, &e.values_biases };
+    for (slots[0..cache.config.bufferCount()]) |slot| {
         slot.deinit();
         const zeros = blk: {
             var made = mlx.mlx_array_new();
@@ -797,7 +800,12 @@ pub fn diskLayoutKeyWithLoop(allocator: std.mem.Allocator, config: *const @impor
         pl.size
     else
         1;
-    const key = try layoutKeyWithLoopOffload(allocator, m.hasVerifySlack(), m.attn_nax, m.fused, m.dspark_exact, if (drop) |*d| d else null, @import("../expert_plan_types.zig").shared().pick_tolerance, m.hc_mix_nax, config.expertCacheBiasLayoutKey(), tp_world_size, loop_key, m.kv_offload != null or config.kv_offload_active);
+    const base_key = try layoutKeyWithLoopOffload(allocator, m.hasVerifySlack(), m.attn_nax, m.fused, m.dspark_exact, if (drop) |*d| d else null, @import("../expert_plan_types.zig").shared().pick_tolerance, m.hc_mix_nax, config.expertCacheBiasLayoutKey(), tp_world_size, loop_key, m.kv_offload != null or config.kv_offload_active);
+    const key = if (m.cfg.comp_i8) blk: {
+        defer allocator.free(base_key);
+        const qat_suffix: []const u8 = if (m.cfg.comp_i8_keep_fp4_qat) "-qat" else "";
+        break :blk try std.fmt.allocPrint(allocator, "{s}-i8gs{d}{s}", .{ base_key, m.cfg.comp_i8_group, qat_suffix });
+    } else base_key;
     if (m.token_map.len == 0) return key;
     defer allocator.free(key);
     return try std.fmt.allocPrint(allocator, "{s}-map{x:0>16}", .{ key, std.hash.XxHash64.hash(0, std.mem.sliceAsBytes(m.token_map)) });

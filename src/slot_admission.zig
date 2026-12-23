@@ -147,7 +147,7 @@ pub fn batchKvLenOfWith(cache: *const KVCache, cfg: ?*const model_mod.ModelConfi
     if (!c.longCtxGated()) return @intCast(cache.step);
     const raw: u32 = @intCast(cache.kvLenForBatching());
     const gather_on = arch_kernels.batchedGatherOn(c, seq_len);
-    const min_kv: u32 = @intCast(arch_kernels.batchedGatherFloor(c, seq_len, cache.config.scheme == .affine));
+    const min_kv: u32 = @intCast(arch_kernels.batchedGatherFloor(c, seq_len, cache.config.isQuant()));
     return c.batchedEffectiveKvLen(raw, gather_on, min_kv);
 }
 

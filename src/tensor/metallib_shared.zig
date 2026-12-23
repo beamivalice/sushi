@@ -944,6 +944,55 @@ const static_specs = [_]KernelSpec{
             .{ .name = "GS", .kind = .fc_int, .ints = &.{ 32, 64, 128 } },
         },
     },
+    .{
+        .name = "sushi_kv_sym_i8_append",
+        .source = if (custom.is_codegen) kv_quant.APPEND_SYM_I8_SOURCE else "",
+        .inputs = &.{
+            .{ .name = "src_k", .ty = par("T") },
+            .{ .name = "src_v", .ty = par("T") },
+            .{ .name = "meta", .ty = fix(.int32) },
+        },
+        .outputs = &.{
+            .{ .name = "k_q", .ty = fix(.uint32) },
+            .{ .name = "k_sc", .ty = fix(.float16) },
+            .{ .name = "v_q", .ty = fix(.uint32) },
+            .{ .name = "v_sc", .ty = fix(.float16) },
+        },
+        .params = &.{
+            .{ .name = "T", .kind = .ct_dtype, .dtypes = &floats },
+            .{ .name = "GS", .kind = .fc_int, .ints = &.{ 16, 32, 64, 128 } },
+        },
+    },
+    .{
+        .name = "sushi_kv_sym_i8_quantize",
+        .source = if (custom.is_codegen) kv_quant.QUANTIZE_SYM_I8_SOURCE else "",
+        .inputs = &.{
+            .{ .name = "x", .ty = par("T") },
+        },
+        .outputs = &.{
+            .{ .name = "q_out", .ty = fix(.uint32) },
+            .{ .name = "sc_out", .ty = fix(.float16) },
+        },
+        .params = &.{
+            .{ .name = "T", .kind = .ct_dtype, .dtypes = &floats },
+            .{ .name = "GS", .kind = .fc_int, .ints = &.{ 16, 32, 64, 128 } },
+        },
+    },
+    .{
+        .name = "sushi_kv_sym_i8_dequantize",
+        .source = if (custom.is_codegen) kv_quant.DEQUANTIZE_SYM_I8_SOURCE else "",
+        .inputs = &.{
+            .{ .name = "q", .ty = fix(.uint32) },
+            .{ .name = "sc", .ty = fix(.float16) },
+        },
+        .outputs = &.{
+            .{ .name = "out", .ty = par("T") },
+        },
+        .params = &.{
+            .{ .name = "T", .kind = .ct_dtype, .dtypes = &floats },
+            .{ .name = "GS", .kind = .fc_int, .ints = &.{ 16, 32, 64, 128 } },
+        },
+    },
 
     // ── src/attn_kernels.zig (4 kernels, 1 NAX) ──
     .{
@@ -1049,10 +1098,46 @@ const static_specs = [_]KernelSpec{
         .fc_filter = qsaQsplitFcFilter,
     },
     .{
+        .name = "sushi_attn_qsa256_qsplit",
+        .disambig = "s",
+        .header = if (custom.is_codegen) attn.KV_UNPACK_HEADER ++ attn.ATTN_QSA256_KERNEL_HEADER else "",
+        .source = if (custom.is_codegen) attn.QSA_ATTN_Q_SOURCE else "",
+        .inputs = &.{
+            .{ .name = "q", .ty = par("T") },
+            .{ .name = "scl", .ty = fix(.float32) },
+            .{ .name = "blocks", .ty = fix(.int32) },
+            .{ .name = "kq", .ty = fix(.uint32) },
+            .{ .name = "ksc", .ty = fix(.float16) },
+            .{ .name = "kbi", .ty = fix(.float16) },
+            .{ .name = "vq", .ty = fix(.uint32) },
+            .{ .name = "vsc", .ty = fix(.float16) },
+            .{ .name = "vbi", .ty = fix(.float16) },
+        },
+        .outputs = &.{
+            .{ .name = "pacc", .ty = fix(.float32) },
+            .{ .name = "pml", .ty = fix(.float32) },
+        },
+        .params = &.{
+            .{ .name = "T", .kind = .ct_dtype, .dtypes = &f16s },
+            .{ .name = "NSG", .kind = .fc_int },
+            .{ .name = "NSGT", .kind = .fc_int },
+            .{ .name = "BK", .kind = .fc_int, .ints = &.{ 16, 32 } },
+            .{ .name = "RATIO", .kind = .fc_int },
+            .{ .name = "BITS", .kind = .fc_int, .ints = &.{8} },
+            .{ .name = "GS", .kind = .fc_int },
+            .{ .name = "QUANT", .kind = .ct_int, .ints = &.{2} },
+            .{ .name = "DK", .kind = .fc_int },
+            .{ .name = "DV", .kind = .fc_int },
+            .{ .name = "SPARSE", .kind = .fc_int, .ints = &.{ 0, 1 } },
+        },
+        .fc_filter = qsaQsplitFcFilter,
+    },
+    .{
         // Slot-batched (2..4 slots, equal width qL >= 1) variant of the split pass: one launch serves
         // every slot (grid x = q_row, grid z = slot * NSPLIT + split, `meta` carries per-slot kv/capacity & qL).
         // Quantized triples only; dense batched decode keeps the solo dispatch above.
         .name = "sushi_attn_qsa256_qsplit_slots",
+        .disambig = "q",
         .header = if (custom.is_codegen) attn.KV_UNPACK_HEADER ++ attn.ATTN_QSA256_KERNEL_HEADER else "",
         .source = if (custom.is_codegen) attn.QSA_ATTN_SLOTS_SOURCE else "",
         .inputs = &.{
@@ -1098,6 +1183,61 @@ const static_specs = [_]KernelSpec{
             .{ .name = "BITS", .kind = .fc_int, .ints = &.{ 2, 3, 4, 6, 8 } },
             .{ .name = "GS", .kind = .fc_int },
             .{ .name = "QUANT", .kind = .ct_int, .ints = &.{1} },
+            .{ .name = "DK", .kind = .fc_int },
+            .{ .name = "DV", .kind = .fc_int },
+            .{ .name = "SPARSE", .kind = .fc_int, .ints = &.{1} },
+        },
+        .fc_filter = qsaQsplitFcFilter,
+    },
+    .{
+        // Slot-batched (2..4 slots, equal width qL >= 1) sym_i8 variant (fp16 scales, zero bias reads).
+        .name = "sushi_attn_qsa256_qsplit_slots",
+        .disambig = "s",
+        .header = if (custom.is_codegen) attn.KV_UNPACK_HEADER ++ attn.ATTN_QSA256_KERNEL_HEADER else "",
+        .source = if (custom.is_codegen) attn.QSA_ATTN_SLOTS_SOURCE else "",
+        .inputs = &.{
+            .{ .name = "q", .ty = par("T") },
+            .{ .name = "scl", .ty = fix(.float32) },
+            .{ .name = "blocks", .ty = fix(.int32) },
+            .{ .name = "kq0", .ty = fix(.uint32) },
+            .{ .name = "ksc0", .ty = fix(.float16) },
+            .{ .name = "kbi0", .ty = fix(.float16) },
+            .{ .name = "vq0", .ty = fix(.uint32) },
+            .{ .name = "vsc0", .ty = fix(.float16) },
+            .{ .name = "vbi0", .ty = fix(.float16) },
+            .{ .name = "kq1", .ty = fix(.uint32) },
+            .{ .name = "ksc1", .ty = fix(.float16) },
+            .{ .name = "kbi1", .ty = fix(.float16) },
+            .{ .name = "vq1", .ty = fix(.uint32) },
+            .{ .name = "vsc1", .ty = fix(.float16) },
+            .{ .name = "vbi1", .ty = fix(.float16) },
+            .{ .name = "kq2", .ty = fix(.uint32) },
+            .{ .name = "ksc2", .ty = fix(.float16) },
+            .{ .name = "kbi2", .ty = fix(.float16) },
+            .{ .name = "vq2", .ty = fix(.uint32) },
+            .{ .name = "vsc2", .ty = fix(.float16) },
+            .{ .name = "vbi2", .ty = fix(.float16) },
+            .{ .name = "kq3", .ty = fix(.uint32) },
+            .{ .name = "ksc3", .ty = fix(.float16) },
+            .{ .name = "kbi3", .ty = fix(.float16) },
+            .{ .name = "vq3", .ty = fix(.uint32) },
+            .{ .name = "vsc3", .ty = fix(.float16) },
+            .{ .name = "vbi3", .ty = fix(.float16) },
+            .{ .name = "meta", .ty = fix(.int32) },
+        },
+        .outputs = &.{
+            .{ .name = "pacc", .ty = fix(.float32) },
+            .{ .name = "pml", .ty = fix(.float32) },
+        },
+        .params = &.{
+            .{ .name = "T", .kind = .ct_dtype, .dtypes = &f16s },
+            .{ .name = "NSG", .kind = .fc_int },
+            .{ .name = "NSGT", .kind = .fc_int },
+            .{ .name = "BK", .kind = .fc_int, .ints = &.{ 16, 32 } },
+            .{ .name = "RATIO", .kind = .fc_int },
+            .{ .name = "BITS", .kind = .fc_int, .ints = &.{8} },
+            .{ .name = "GS", .kind = .fc_int },
+            .{ .name = "QUANT", .kind = .ct_int, .ints = &.{2} },
             .{ .name = "DK", .kind = .fc_int },
             .{ .name = "DV", .kind = .fc_int },
             .{ .name = "SPARSE", .kind = .fc_int, .ints = &.{1} },
@@ -2588,4 +2728,51 @@ test "shared sushi_router_pf_nax resolves bf16 and f16 to f32 logits" {
             &out,
         ));
     }
+}
+
+test "QSA split-K sym_i8 (QUANT=2) resolves solo and slots with fp16 scales" {
+    var out: custom.Resolved = undefined;
+    const q = custom.RuntimeInput{ .name = "q", .dtype = .bfloat16 };
+    const scl = custom.RuntimeInput{ .name = "scl", .dtype = .float32 };
+    const blks = custom.RuntimeInput{ .name = "blocks", .dtype = .int32 };
+    const u32_in = custom.RuntimeInput{ .name = "kq", .dtype = .uint32 };
+    const f16_in = custom.RuntimeInput{ .name = "ksc", .dtype = .float16 };
+    const solo_ins = [_]custom.RuntimeInput{
+        q,
+        scl,
+        blks,
+        u32_in,
+        f16_in,
+        .{ .name = "kbi", .dtype = .float16 },
+        .{ .name = "vq", .dtype = .uint32 },
+        .{ .name = "vsc", .dtype = .float16 },
+        .{ .name = "vbi", .dtype = .float16 },
+    };
+    const targs = [_]custom.RuntimeTarg{
+        .{ .name = "T", .value = cd(.bfloat16) },
+        .{ .name = "NSG", .value = ci(2) },
+        .{ .name = "NSGT", .value = ci(4) },
+        .{ .name = "BK", .value = ci(16) },
+        .{ .name = "RATIO", .value = ci(4) },
+        .{ .name = "BITS", .value = ci(8) },
+        .{ .name = "GS", .value = ci(16) },
+        .{ .name = "QUANT", .value = ci(2) },
+        .{ .name = "DK", .value = ci(256) },
+        .{ .name = "DV", .value = ci(256) },
+        .{ .name = "SPARSE", .value = ci(1) },
+    };
+    try std.testing.expect(custom.resolveSpecs(specs, "sushi_attn_qsa256_qsplit", &solo_ins, &.{ .float32, .float32 }, &targs, &out));
+    const slots_ins = [_]custom.RuntimeInput{
+        q,                                      scl,                                    blks,
+        .{ .name = "kq0", .dtype = .uint32 },   .{ .name = "ksc0", .dtype = .float16 }, .{ .name = "kbi0", .dtype = .float16 },
+        .{ .name = "vq0", .dtype = .uint32 },   .{ .name = "vsc0", .dtype = .float16 }, .{ .name = "vbi0", .dtype = .float16 },
+        .{ .name = "kq1", .dtype = .uint32 },   .{ .name = "ksc1", .dtype = .float16 }, .{ .name = "kbi1", .dtype = .float16 },
+        .{ .name = "vq1", .dtype = .uint32 },   .{ .name = "vsc1", .dtype = .float16 }, .{ .name = "vbi1", .dtype = .float16 },
+        .{ .name = "kq2", .dtype = .uint32 },   .{ .name = "ksc2", .dtype = .float16 }, .{ .name = "kbi2", .dtype = .float16 },
+        .{ .name = "vq2", .dtype = .uint32 },   .{ .name = "vsc2", .dtype = .float16 }, .{ .name = "vbi2", .dtype = .float16 },
+        .{ .name = "kq3", .dtype = .uint32 },   .{ .name = "ksc3", .dtype = .float16 }, .{ .name = "kbi3", .dtype = .float16 },
+        .{ .name = "vq3", .dtype = .uint32 },   .{ .name = "vsc3", .dtype = .float16 }, .{ .name = "vbi3", .dtype = .float16 },
+        .{ .name = "meta", .dtype = .int32 },
+    };
+    try std.testing.expect(custom.resolveSpecs(specs, "sushi_attn_qsa256_qsplit_slots", &slots_ins, &.{ .float32, .float32 }, &targs, &out));
 }

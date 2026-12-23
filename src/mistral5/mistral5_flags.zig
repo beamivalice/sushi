@@ -1,4 +1,4 @@
-//! Launch settings for the packed FP8 DSA cache and the shared MTP head.
+//! Launch settings for the packed sym_i8_gs16 DSA cache and the shared MTP head.
 const std = @import("std");
 const KVQuantConfig = @import("../kv_quant_config.zig").KVQuantConfig;
 const ModelConfig = @import("../model.zig").ModelConfig;
@@ -13,9 +13,9 @@ pub const options = if (shared_option) [_]flags.Option{} else [_]flags.Option{
 
 pub const help = [_]flags.HelpChunk{
     .{ .before = "  --mtp-min-depth", .text = if (shared_option)
-        "                        On Mistral 5, MTP head KV uses FP8 by default.\n"
+        "                        On Mistral 5, MTP head KV uses sym_i8_gs16 by default.\n"
     else
-        "  --mtp-head-kv-quant Store Mistral 5 MTP head KV in FP8 (default).\n" },
+        "  --mtp-head-kv-quant Store Mistral 5 MTP head KV in sym_i8_gs16 (default).\n" },
 };
 
 fn setMtpHeadKvQuant(_: []const u8) bool {
@@ -29,12 +29,12 @@ pub const max_verify_drafts: u32 = @import("mistral5_types.zig").mtp_depth;
 pub const kv_quant_choices = [_][]const u8{"8"};
 
 pub fn storesKv(kv: KVQuantConfig) bool {
-    return kv.scheme == .affine and kv.bits == 8 and kv.group_size == 64;
+    return kv.scheme == .sym_i8 and kv.bits == 8 and kv.group_size == 16;
 }
 
 pub fn kvQuantRequestRefusal(kv: KVQuantConfig) ?[]const u8 {
     if (storesKv(kv)) return null;
-    return "Mistral 5 requires kv_quant 8 for its FP8 DSA cache.";
+    return "Mistral 5 requires kv_quant 8 for its sym_i8_gs16 DSA cache.";
 }
 
 pub fn mtpDepthCap(config: *const ModelConfig) ?flags.MtpDepthCap {
@@ -46,7 +46,7 @@ pub fn mtpDepthCap(config: *const ModelConfig) ?flags.MtpDepthCap {
 
 test "mistral5 flags admit only the engine kv8 setting" {
     try std.testing.expect(kvQuantRequestRefusal(.engine_default) == null);
-    for ([_]KVQuantConfig{ .dense, .affine(4), .affine(6), .{ .scheme = .affine, .bits = 8, .group_size = 32 } }) |kv|
+    for ([_]KVQuantConfig{ .dense, .affine(4), .affine(6), .affine(8), .{ .scheme = .affine, .bits = 8, .group_size = 32 } }) |kv|
         try std.testing.expect(kvQuantRequestRefusal(kv) != null);
 }
 

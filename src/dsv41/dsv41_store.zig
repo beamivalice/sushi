@@ -133,9 +133,9 @@ pub const slot_row_cap: usize = @max(cfg_mod.verify_rows, cfg_mod.ring_slack);
 /// Rows appended one chunk at a time, in a buffer made at the rows its request ends at, or for a store no request has
 /// bound, grown by `rows_grow_div`'s fraction.
 pub const Rows = struct {
-    /// The rows `[cap, width]` in `dtype`, or packed: E2M1 codes `[cap, width/2]` u8.
+    /// The rows `[cap, width]` in `dtype`, or packed: E2M1 codes `[cap, width/2]` u8 or `sym_i8` codes `[cap, width]` u8.
     buf: mlx_pages.InPlace = .none,
-    /// Packed: the scale bytes `[cap, width/group]`.
+    /// Packed: scale bytes `[cap, width/group]` u8 (FP4) or f16 scales `[cap, width/group]` f16 (`sym_i8`).
     sbuf: mlx_pages.InPlace = .none,
     used: usize = 0,
     cap: usize = 0,
@@ -190,7 +190,10 @@ pub const Rows = struct {
         shapes[0] = .{ .cols = self.width, .dtype = self.dtype };
         if (self.pack) |pk| {
             n = 2;
-            shapes = .{ .{ .cols = self.width / 2, .dtype = .uint8 }, .{ .cols = self.width / pk.group, .dtype = .uint8 } };
+            shapes = if (pk.mode == .sym_i8)
+                .{ .{ .cols = self.width, .dtype = .uint8 }, .{ .cols = self.width / pk.group, .dtype = .float16 } }
+            else
+                .{ .{ .cols = self.width / 2, .dtype = .uint8 }, .{ .cols = self.width / pk.group, .dtype = .uint8 } };
         }
         var next: [2]mlx_pages.InPlace = @splat(.none);
         errdefer for (&next) |*b| b.deinit();
@@ -296,7 +299,10 @@ pub const Rows = struct {
             try self.growTo(cap, s, false);
         }
         if (self.pack) |pk| {
-            const p = try qat_mod.packFp4(sc, try sc.astype(x, self.dtype), pk.mode, pk.group);
+            const p = if (pk.mode == .sym_i8)
+                try qat_mod.packSymI8(sc, try sc.astype(x, self.dtype), pk.group)
+            else
+                try qat_mod.packFp4(sc, try sc.astype(x, self.dtype), pk.mode, pk.group);
             try put(&self.buf, p.codes, self.used, s);
             try put(&self.sbuf, p.scales, self.used, s);
         } else try put(&self.buf, try sc.astype(x, self.dtype), self.used, s);
@@ -312,13 +318,22 @@ pub const Rows = struct {
     pub fn rowsIn(self: *const Rows, sc: *Scope, lo: usize, hi: usize) !A {
         const head = try sc.slice(self.buf.array, 0, lo, hi);
         const pk = self.pack orelse return head;
-        return qat_mod.unpackFp4(sc, .{ .codes = head, .scales = try sc.slice(self.sbuf.array, 0, lo, hi) }, pk.mode, pk.group, self.dtype);
+        const sc_slice = try sc.slice(self.sbuf.array, 0, lo, hi);
+        return if (pk.mode == .sym_i8)
+            qat_mod.unpackSymI8(sc, .{ .codes = head, .scales = sc_slice }, pk.group, self.dtype)
+        else
+            qat_mod.unpackFp4(sc, .{ .codes = head, .scales = sc_slice }, pk.mode, pk.group, self.dtype);
     }
 
     /// Rows `idx` (flat ids below `used`) as values.
     pub fn gather(self: *const Rows, sc: *Scope, idx: A) !A {
         const pk = self.pack orelse return sc.take(self.buf.array, idx, 0);
-        return qat_mod.unpackFp4(sc, .{ .codes = try sc.take(self.buf.array, idx, 0), .scales = try sc.take(self.sbuf.array, idx, 0) }, pk.mode, pk.group, self.dtype);
+        const codes = try sc.take(self.buf.array, idx, 0);
+        const scales = try sc.take(self.sbuf.array, idx, 0);
+        return if (pk.mode == .sym_i8)
+            qat_mod.unpackSymI8(sc, .{ .codes = codes, .scales = scales }, pk.group, self.dtype)
+        else
+            qat_mod.unpackFp4(sc, .{ .codes = codes, .scales = scales }, pk.mode, pk.group, self.dtype);
     }
 };
 

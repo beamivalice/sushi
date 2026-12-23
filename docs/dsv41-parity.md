@@ -20,7 +20,7 @@ Index: [AGENTS.md](../AGENTS.md#docs-index). Status words: **works** (proven by 
 | Prefill chunk sizing | fixed at load | `bills.fixStaticPrefillChunk` fixes one chunk at load (`default = 2,048`, auto up to `8,192`, hard max `16,384`; `perRequestPrefillChunk = false`) |
 | Prompt-lookup / copy rounds | works | `dsv41_dspark.copyArm` + `mtp_lookup` verify verbatim context copies (`16` rows NAX, `8` without) |
 | `--mtp-min-depth` / `--mtp-max-depth` | works | Bounds DSpark verify width to `depth + 1` rows (`[spec] DSpark verifies a..b rows a round`) |
-| `--kv-quant`, `--qwen-gdn`, `--mtp-head-kv-quant` | N/A, refused | No quantizable KV cache or GDN; launch flags fail before weight load (`dsv41_flags.refusal`, `LaunchFlagUnsupported`); `kv_quant` in `model-settings.json` is ignored with one log line |
+| `--kv-quant 8` | opt-in | Default stays stock NVFP4 (`288 B/row`); `--kv-quant 8` stores compressed KV as `sym_i8_gs16` (`576 B/row`, f16 scales, skipping FP4 QAT on `comp` KV unless `SUSHI_DSV41_I8_KEEP_FP4_QAT=1`, zero hoist, incompatible with SSD KV offload); `--kv-quant 4/6/16/off`, `--qwen-gdn`, and `--mtp-head-kv-quant` are refused before weight load |
 | Image input | works | Release processor + affine-8 requantized tower on by default (`--no-vision` skips; [dsv41-arch](dsv41-arch.md#image-input)) |
 | Video / audio input | N/A | Refused by name (`mediaRejectReason`) |
 | Image token spelled in text-only input | works | Treated as plain text (`Hash.DEAD` in Engram) |
@@ -36,7 +36,7 @@ Index: [AGENTS.md](../AGENTS.md#docs-index). Status words: **works** (proven by 
 | `/props` | works; minor generic fields | Reports `settings.drafter: "dspark"`, `settings.engine: "sushi-cooler"`, `settings.loop`, and `memory.ledger`; generic `mtp.depth` / `mtp.adaptive` still reflect MTP bounds and `model_info.quantization_bits` is `0` for native FP8/FP4 and STQ packs |
 | `/metrics` | works | Exports per-mode `spec_stats` (`dspark`, `mtp`, `dflash`, `dfly2`: `requests`, `rounds`, `drafted`, `accepted`, `plain`, `rows`) |
 | `sushi launch <agent>` | works | Reads capabilities and efforts from `/v1/models` |
-| `model-settings.json` | works | `memory_budget_gb`, `weight_budget_gb` (alias `ssd_budget_gb`), `ds41_cooler`, `prefill_chunk_max`, `prefill_chunk_min`, `ssd_prefetch`, `expert_cache_bias`, `engram_cache_rows`, `engram_resident_scales`, `vision`, `max_concurrent`, `max_kv_tokens`, `max_tokens`, `temperature`, `top_p`, `top_k`, `preserve_thinking`, `mtp`, `ctx_size`, `prefix_cache_disk_gb`, `prefix_cache_mem_tenths`, `loop`, `loop_depth`, `loop_cd_omega`, `loop_cd_ref`, `loop_exit_cos`; `kv_quant` and `yarn_factor` ignored |
+| `model-settings.json` | works | `memory_budget_gb`, `weight_budget_gb` (alias `ssd_budget_gb`), `ds41_cooler`, `prefill_chunk_max`, `prefill_chunk_min`, `ssd_prefetch`, `expert_cache_bias`, `engram_cache_rows`, `engram_resident_scales`, `vision`, `max_concurrent`, `max_kv_tokens`, `max_tokens`, `temperature`, `top_p`, `top_k`, `preserve_thinking`, `mtp`, `ctx_size`, `prefix_cache_disk_gb`, `prefix_cache_mem_tenths`, `loop`, `loop_depth`, `loop_cd_omega`, `loop_cd_ref`, `loop_exit_cos`, `kv_quant` (`"8"` only); `yarn_factor` ignored |
 | `sushi kld` | works | Generic capture/compare; `--drop-expert` scores pruned students ([quality-kld](quality-kld.md)) |
 | Smoke & format matrices | works | `tests/test_smoke_matrix.sh` carries `deepseek_v41`; `tests/test_format_matrix.sh` runs on every model pass |
 | Engram read-ahead | works | Persistent `ReadPool` prefetches layer-1/14 rows from `beginPass` and next-chunk prefill rows |
@@ -57,5 +57,5 @@ Run with `--memory-budget-gb` sized to the host (or auto-budgeted on supported `
 4. Sampled speculation (`temperature=1, top_p=0.95`, 14k–28k context, thinking off): `[spec-stats] mode=dspark` with decode speed above serial.
 5. Thinking bound (Anthropic `thinking: {type: "enabled", budget_tokens: 256}`): `[think-bound]` close followed by `[drafter] resumed after the forced thought close`.
 6. Penalties (`repeat_penalty=1.2`) and forced `tool_choice`: `[spec-stats] mode=dspark` on penalties; `[tool-choice] forced call` + parsed call on forced tool choice.
-7. Flag guards: `--kv-quant 4`, `--qwen-gdn 16`, `--mtp-head-kv-quant` exit before weight load; settings `kv_quant` logs one ignored line; default request returns `reasoning_content`.
+7. Flag guards: `--kv-quant 4/6/16/off`, `--qwen-gdn 16`, `--mtp-head-kv-quant` exit before weight load; `--kv-quant 8` logs `compressed KV: sym_i8_gs16 (576 B/row, ...)`; default request returns `reasoning_content`.
 8. `tests/test_media.sh`: live image input.

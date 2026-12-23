@@ -83,9 +83,14 @@ fn checkedMode(head_rows: bool, lean: bool) !Mode {
 /// How a DeepSeek source checkpoint names its experts; its capture builds the collector itself.
 const ffn_naming = imatrix_capture.Naming{ .layer_prefix = "layers.", .experts_infix = ".ffn.experts." };
 
+fn kvQuantOk(opts: kld.Options) bool {
+    if (!opts.kv_quant_config.isQuant()) return !opts.kv_quant_given;
+    return dsv_cfg.Config.acceptsKvQuant(opts.kv_quant_config);
+}
+
 pub fn refuse(config: *const model.ModelConfig, opts: kld.Options) !void {
     if (!arch_config.isOf(config, "dsv41")) return;
-    if (opts.kv_quant_config.isQuant()) return error.Dsv41KvQuantUnsupported;
+    if (!kvQuantOk(opts)) return error.Dsv41KvQuantUnsupported;
     if (!opts.qwen_gdn_f32) return error.Dsv41HasNoQwenGdnState;
     if (opts.hidden_out.len > 0) return error.Dsv41HiddenCaptureUnsupported;
     if (opts.imatrix_out.len > 0) return error.Dsv41ImatrixCaptureUnsupported;
@@ -151,7 +156,7 @@ pub fn setLoopArm(allocator: std.mem.Allocator, xfm: *trunk_mod.Trunk, config: *
 
 pub fn accepts(cfg: *const model.ModelConfig, opts: kld.Options) !bool {
     if (!arch_config.isOf(cfg, "dsv41") or opts.command != .capture or !opts.layer_major) return false;
-    if (opts.kv_quant_config.isQuant()) return error.Dsv41KvQuantUnsupported;
+    if (!kvQuantOk(opts)) return error.Dsv41KvQuantUnsupported;
     if (!opts.qwen_gdn_f32) return error.Dsv41HasNoQwenGdnState;
     if (opts.hidden_out.len > 0) return error.Dsv41HiddenCaptureUnsupported;
     if (opts.imatrix_windows != 0) return error.Dsv41ImatrixWindowsUnsupported;
@@ -174,7 +179,7 @@ fn resolveEffectiveBudget(cfg: *const model.ModelConfig, opts: kld.Options) !str
 
 fn applyCaptureSettings(a: std.mem.Allocator, io: std.Io, cfg: *model.ModelConfig, opts: kld.Options) !void {
     cfg.engram_flags = opts.engram;
-    model_load_settings.applyModelSettings(cfg, model_settings.overrideFor(a, io, opts.model_dir));
+    model_load_settings.applyKldSettings(cfg, model_settings.overrideFor(a, io, opts.model_dir), opts);
     const asked = try resolveEffectiveBudget(cfg, opts);
     if (asked.mode == .total_memory) cfg.expert_memory_budget_tenths = asked.tenths;
     cfg.expert_weight_budget_tenths = asked.weight_cap_tenths;
@@ -873,7 +878,7 @@ pub fn runLoadedMode(a: std.mem.Allocator, io: std.Io, l: *kld.Loaded, opts: kld
     if (collector) |c| _ = try c.flush();
     ledger.dropStale(prompts.items.len);
     const elapsed = @as(f64, @floatFromInt(started.untilNow(io, .awake).nanoseconds)) / 1e9;
-    try fixture_mod.writeBaseline(a, io, staging, .{ .rope = kld.ropeOf(&l.config), .label = opts.label, .model = opts.model_dir, .run = opts.label, .kv_cache_format = "bf16", .inference_profile = "greedy", .prompt_set = opts.prompts, .ssd_budget_gb = kld.capturedSsdBudgetGb(&l.config, if (opts.ssd_budget_bytes > 0) opts.ssd_budget_bytes else if (opts.weight_budget_bytes > 0) opts.weight_budget_bytes else opts.memory_budget_bytes), .tokens_per_prompt = opts.tokens, .top_k = opts.top_k, .elapsed_secs = elapsed }, records.items);
+    try fixture_mod.writeBaseline(a, io, staging, .{ .rope = kld.ropeOf(&l.config), .label = opts.label, .model = opts.model_dir, .run = opts.label, .kv_cache_format = dc.kvFormat() orelse "bf16", .inference_profile = "greedy", .prompt_set = opts.prompts, .ssd_budget_gb = kld.capturedSsdBudgetGb(&l.config, if (opts.ssd_budget_bytes > 0) opts.ssd_budget_bytes else if (opts.weight_budget_bytes > 0) opts.weight_budget_bytes else opts.memory_budget_bytes), .tokens_per_prompt = opts.tokens, .top_k = opts.top_k, .elapsed_secs = elapsed }, records.items);
     try util.completeBaseline(a, io, staging, records.items.len, opts.tokens);
     try kld.stampBaselineTf32(a, io, staging, kld.captureTf32Enabled());
     if (!std.mem.eql(u8, &config_sha, &try util.metadataHash(a, io, opts.model_dir, "config.json")) or !std.mem.eql(u8, &stat_sha, &try sourceStatSha(a, io, opts.model_dir))) return error.Dsv41CaptureSourceChanged;
@@ -1853,7 +1858,11 @@ test "deepseek_v41 capture: the floor budget is the least the streamed load's pl
 test "kld: deepseek_v41 refuses by name what its module-owned state cannot honor" {
     const config = model.ModelConfig{ .model_type = "deepseek_v41" };
     try refuse(&config, .{});
-    try expectError(error.Dsv41KvQuantUnsupported, refuse(&config, .{ .kv_quant_config = trunk_mod.KVQuantConfig.affine(8) }));
+    try refuse(&config, .{ .kv_quant_config = trunk_mod.KVQuantConfig.symI8(), .kv_quant_given = true });
+    try expectError(error.Dsv41KvQuantUnsupported, refuse(&config, .{ .kv_quant_config = trunk_mod.KVQuantConfig.affine(8), .kv_quant_given = true }));
+    try expectError(error.Dsv41KvQuantUnsupported, refuse(&config, .{ .kv_quant_config = trunk_mod.KVQuantConfig.affine(4), .kv_quant_given = true }));
+    try expectError(error.Dsv41KvQuantUnsupported, refuse(&config, .{ .kv_quant_config = trunk_mod.KVQuantConfig.affine(6), .kv_quant_given = true }));
+    try expectError(error.Dsv41KvQuantUnsupported, refuse(&config, .{ .kv_quant_config = .dense, .kv_quant_given = true }));
     try expectError(error.Dsv41HasNoQwenGdnState, refuse(&config, .{ .qwen_gdn_f32 = false }));
     try expectError(error.Dsv41HiddenCaptureUnsupported, refuse(&config, .{ .hidden_out = "/x" }));
     try expectError(error.Dsv41ImatrixCaptureUnsupported, refuse(&config, .{ .imatrix_out = "/x.safetensors" }));
@@ -1953,7 +1962,7 @@ test "kld: a deepseek_v41 load with no budget takes the RAM default, and a box o
     if (streaming_budget.ramDefaultTierFor(&cfg) == null) {
         try expectError(error.ExpertStreamingRequired, kld.loadModel(io, testing.allocator, .{ .model_dir = dir }));
     } else if (kld.loadModel(io, testing.allocator, .{ .model_dir = dir })) |l| l.deinit() else |e| try testing.expect(e != error.ExpertStreamingRequired);
-    try expectError(error.Dsv41KvQuantUnsupported, kld.loadModel(io, testing.allocator, .{ .model_dir = dir, .kv_quant_config = trunk_mod.KVQuantConfig.affine(8), .ssd_budget_bytes = 1 << 30 }));
+    try expectError(error.Dsv41KvQuantUnsupported, kld.loadModel(io, testing.allocator, .{ .model_dir = dir, .kv_quant_config = trunk_mod.KVQuantConfig.affine(4), .kv_quant_given = true, .ssd_budget_bytes = 1 << 30 }));
 }
 
 test "kld: a deepseek_v41 teacher captures and compare reads it back (DSV41_TINY)" {
