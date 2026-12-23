@@ -339,14 +339,14 @@ pub const SIMD_TUNED = [_]SimdTuned{
     .{ .in_dim = 2048, .out_dim = 9216, .groups = 1, .kph = 1, .nsplit = 8 },
     .{ .in_dim = 4096, .out_dim = 2048, .groups = 1, .kph = 1, .nsplit = 16 },
     .{ .in_dim = 2048, .out_dim = 12288, .groups = 1, .kph = 1, .nsplit = 4 },
-    // DeepSeek-V4.1 head shapes.
+    // 5120-hidden head shapes.
     .{ .in_dim = 5120, .out_dim = 129280, .groups = 1, .kph = 1, .nsplit = 1 },
     .{ .in_dim = 3072, .out_dim = 120832, .groups = 1, .kph = 1, .nsplit = 1 },
 };
 
 /// Shape-keyed scalar SIMD (`!nax and !smat`) dense-rows tuning table (`tgrp == 4`, 128 cols/TG, `kph == 2`,
 /// 256 threads/TG). Replaces the generic `tgrp=1/2, kph=4` fallback (32/64 cols/TG, `BT=4/2`, heavy split-K
-/// counter contention and redundant input prep) on non-NAX Qwen4 and DeepSeek-V4.1 trunk/head projections
+/// counter contention and redundant input prep) on non-NAX Qwen4 and 5120-hidden trunk/head projections
 /// while keeping `rows=1..8` bit-identical across widths and leaving shared-expert and unmeasured shapes untouched.
 pub const SIMD_SCALAR_TUNED = [_]SimdTuned{
     // Qwen4-MoE (hidden=2048) trunk shapes.
@@ -359,7 +359,7 @@ pub const SIMD_SCALAR_TUNED = [_]SimdTuned{
     .{ .in_dim = 2560, .out_dim = 13312, .groups = 1, .kph = 2, .nsplit = 4 },
     .{ .in_dim = 6144, .out_dim = 2560, .groups = 1, .kph = 2, .nsplit = 8 },
     .{ .in_dim = 2560, .out_dim = 640, .groups = 1, .kph = 2, .nsplit = 10 },
-    // DeepSeek-V4.1 trunk & head shapes.
+    // 5120-hidden trunk & head shapes.
     .{ .in_dim = 5120, .out_dim = 129280, .groups = 1, .kph = 2, .nsplit = 1 },
     .{ .in_dim = 5120, .out_dim = 64640, .groups = 1, .kph = 2, .nsplit = 1 },
     .{ .in_dim = 1280, .out_dim = 32768, .groups = 1, .kph = 2, .nsplit = 1 },
@@ -409,15 +409,49 @@ pub const NAX_TUNED = [_]NaxTuned{
 
 /// K5 (`n == 80`) TP2/TP4 dense trunk overrides on `Class.d` GPUs (measured on 64-core M5 Ultra).
 pub const NAX_ULTRA_K5 = [_]NaxTuned{
-    // DeepSeek-V4.1 TP4 (wq_b, wo_a, wo_b)
+    // 5120-hidden TP4 (wq_b, wo_a, wo_b)
     .{ .in_dim = 1280, .out_dim = 8192, .groups = 1, .kph = 4, .nsplit = 1 },
     .{ .in_dim = 4096, .out_dim = 1024, .groups = 2, .kph = 4, .nsplit = 4 },
     .{ .in_dim = 2048, .out_dim = 5120, .groups = 1, .kph = 2, .nsplit = 4 },
-    // DeepSeek-V4.1 TP2 (wq_b, wo_a, wo_b)
+    // 5120-hidden TP2 (wq_b, wo_a, wo_b)
     .{ .in_dim = 1280, .out_dim = 16384, .groups = 1, .kph = 4, .nsplit = 1 },
     .{ .in_dim = 4096, .out_dim = 1024, .groups = 4, .kph = 4, .nsplit = 4 },
     .{ .in_dim = 4096, .out_dim = 5120, .groups = 1, .kph = 2, .nsplit = 4 },
 };
+
+/// Opt-in K6 (`n == 96`) 5120-hidden TP2/TP1 trunk & `lm_head` overrides on `Class.d` (80-core M5 Ultra),
+/// gated behind `SUSHI_TRELLIS_M5U_K6_TRUNK=1` or `SUSHI_M5U_KERNEL_OPT=1` (explicit `=0` overrides).
+/// Fixes fallback over-splitting (`lm_head` 5,050 TGs -> 505 folded, `wq_b` 640 TGs -> 128 folded with in-register
+/// tail RoPE, `wo_a` 512 TGs -> 128 TGs / 4x fewer partials, `wo_b` 8 -> 4 splits) and `in_shared` 70-TG (<80-core)
+/// under-occupancy (70 TGs -> 280 TGs).
+pub const NAX_ULTRA_K6_WIDE = [_]NaxTuned{
+    // 5120-hidden TP2 sharded lm_head (5120 -> 64640) — mirrors TP1 K6 (kph=2, nsplit=1, folded).
+    .{ .in_dim = 5120, .out_dim = 64640, .groups = 1, .kph = 2, .nsplit = 1 },
+    // 5120-hidden in_shared (wq_a + wkv: 5120 -> 1792) — mirrors K5 ultra_k5 (280 TGs across 80 cores).
+    .{ .in_dim = 5120, .out_dim = 1792, .groups = 1, .kph = 1, .nsplit = 20 },
+    // 5120-hidden TP2 (wq_b, wo_a, wo_b) — mirrors K5 NAX_ULTRA_K5.
+    .{ .in_dim = 1280, .out_dim = 16384, .groups = 1, .kph = 4, .nsplit = 1 },
+    .{ .in_dim = 4096, .out_dim = 1024, .groups = 4, .kph = 4, .nsplit = 4 },
+    .{ .in_dim = 4096, .out_dim = 5120, .groups = 1, .kph = 2, .nsplit = 4 },
+    // 5120-hidden TP1 (wq_b, wo_a) — mirrors K5 ultra_k5.
+    .{ .in_dim = 1280, .out_dim = 32768, .groups = 1, .kph = 2, .nsplit = 1 },
+    .{ .in_dim = 4096, .out_dim = 1024, .groups = 8, .kph = 4, .nsplit = 2 },
+};
+
+fn m5uOptEnvBool(raw: ?[*:0]const u8) ?bool {
+    const p = raw orelse return null;
+    const s = std.mem.span(p);
+    if (s.len == 0) return null;
+    if (std.mem.eql(u8, s, "1") or std.ascii.eqlIgnoreCase(s, "true") or std.ascii.eqlIgnoreCase(s, "on")) return true;
+    if (std.mem.eql(u8, s, "0") or std.ascii.eqlIgnoreCase(s, "false") or std.ascii.eqlIgnoreCase(s, "off")) return false;
+    return null;
+}
+
+/// True when `SUSHI_TRELLIS_M5U_K6_TRUNK=1` (or `SUSHI_M5U_KERNEL_OPT=1` without `SUSHI_TRELLIS_M5U_K6_TRUNK=0`).
+pub fn m5uK6TrunkOn() bool {
+    if (m5uOptEnvBool(std.c.getenv("SUSHI_TRELLIS_M5U_K6_TRUNK"))) |v| return v;
+    return m5uOptEnvBool(std.c.getenv("SUSHI_M5U_KERNEL_OPT")) orelse false;
+}
 
 /// K6 (`n == 96`) dense trunk overrides on `Class.d` GPUs.
 pub const NAX_ULTRA_K6 = [_]NaxTuned{
@@ -1118,6 +1152,11 @@ fn rowsLaunch(
     geom_force: ?NaxSplit,
 ) RowsGeom {
     if (nax) if (geom_force) |f| return .{ .tgrp = 4, .kph = f.kph, .nsplit = f.nsplit, .chunk = rowsChunk(in_dim, rows, f.nsplit), .nax = true };
+    if (nax and n == 96 and profile.class == .d and m5uK6TrunkOn()) for (NAX_ULTRA_K6_WIDE) |t| {
+        if (t.in_dim == in_dim and t.out_dim == out_dim and t.groups == groups) {
+            return .{ .tgrp = 4, .kph = t.kph, .nsplit = t.nsplit, .chunk = rowsChunk(in_dim, rows, t.nsplit), .nax = true };
+        }
+    };
     if (nax) for (NAX_TUNED) |t| {
         if (t.in_dim == in_dim and t.out_dim == out_dim and t.groups == groups) {
             if (t.skip_ultra and profile.class == .d) break;
@@ -2332,4 +2371,84 @@ test "trellisEnv reads SUSHI_TRELLIS_* with SUSHI_EXL3_* fallback and canonical 
     var cell_legacy = std.atomic.Value(i32).init(-1);
     _ = env.unsetenv(canon);
     try t.expectEqual(@as(c_int, 7), envMinRows(&cell_legacy, "SMAT_MIN_ROWS", PROJECT_ROWS_MAX + 1));
+}
+
+test "exl3 policy: opt-in M5 Ultra K6 5120-hidden TP2 trunk and lm_head overrides" {
+    const t = std.testing;
+    const env = struct {
+        extern "c" fn setenv(name: [*:0]const u8, value: [*:0]const u8, overwrite: c_int) c_int;
+        extern "c" fn unsetenv(name: [*:0]const u8) c_int;
+    };
+    const k6_env: [*:0]const u8 = "SUSHI_TRELLIS_M5U_K6_TRUNK";
+    const opt_env: [*:0]const u8 = "SUSHI_M5U_KERNEL_OPT";
+    const saved_k6 = if (std.c.getenv(k6_env)) |v| try t.allocator.dupeSentinel(u8, std.mem.span(v), 0) else null;
+    defer if (saved_k6) |v| {
+        _ = env.setenv(k6_env, v, 1);
+        t.allocator.free(v);
+    } else {
+        _ = env.unsetenv(k6_env);
+    };
+    const saved_opt = if (std.c.getenv(opt_env)) |v| try t.allocator.dupeSentinel(u8, std.mem.span(v), 0) else null;
+    defer if (saved_opt) |v| {
+        _ = env.setenv(opt_env, v, 1);
+        t.allocator.free(v);
+    } else {
+        _ = env.unsetenv(opt_env);
+    };
+
+    const mode: RowsMode = .{ .exact = true, .wide = true, .lm_head_nax_all = true };
+    _ = env.unsetenv(k6_env);
+    _ = env.unsetenv(opt_env);
+
+    // Control (default OFF): current fallback / NAX_TUNED behavior is unchanged.
+    const lm_ctrl = rowsGeometry(5120, 64640, 5, 1, 96, mode, prof_m5_ultra, null, null, .{});
+    try t.expectEqual(@as(c_int, 1), lm_ctrl.kph);
+    try t.expectEqual(@as(c_int, 10), lm_ctrl.nsplit);
+    const qb_ctrl = rowsGeometry(1280, 16384, 5, 1, 96, mode, prof_m5_ultra, null, null, .{});
+    try t.expectEqual(@as(c_int, 1), qb_ctrl.kph);
+    try t.expectEqual(@as(c_int, 5), qb_ctrl.nsplit);
+    const in_ctrl = rowsGeometry(5120, 1792, 5, 1, 96, mode, prof_m5_ultra, null, null, .{});
+    try t.expectEqual(@as(c_int, 4), in_ctrl.kph);
+    try t.expectEqual(@as(c_int, 5), in_ctrl.nsplit);
+    const woa_ctrl = rowsGeometry(4096, 1024, 5, 4, 96, mode, prof_m5_ultra, null, null, .{});
+    try t.expectEqual(@as(c_int, 1), woa_ctrl.kph);
+    try t.expectEqual(@as(c_int, 16), woa_ctrl.nsplit);
+    const wob_ctrl = rowsGeometry(4096, 5120, 5, 1, 96, mode, prof_m5_ultra, null, null, .{});
+    try t.expectEqual(@as(c_int, 1), wob_ctrl.kph);
+    try t.expectEqual(@as(c_int, 8), wob_ctrl.nsplit);
+
+    // Standalone opt-in: SUSHI_TRELLIS_M5U_K6_TRUNK=1 enables tuned M5U K=6 TP2 schedules.
+    _ = env.setenv(k6_env, "1", 1);
+    const lm_opt = rowsGeometry(5120, 64640, 5, 1, 96, mode, prof_m5_ultra, null, null, .{});
+    try t.expectEqual(@as(c_int, 2), lm_opt.kph);
+    try t.expectEqual(@as(c_int, 1), lm_opt.nsplit);
+    try t.expect(rowsFolds(lm_opt));
+    try t.expectEqual(@as(c_int, 2), lm_opt.unr);
+    const qb_opt = rowsGeometry(1280, 16384, 5, 1, 96, mode, prof_m5_ultra, null, null, .{});
+    try t.expectEqual(@as(c_int, 4), qb_opt.kph);
+    try t.expectEqual(@as(c_int, 1), qb_opt.nsplit);
+    try t.expect(rowsFolds(qb_opt));
+    try t.expectEqual(@as(c_int, 2), qb_opt.unr);
+    const in_opt = rowsGeometry(5120, 1792, 5, 1, 96, mode, prof_m5_ultra, null, null, .{});
+    try t.expectEqual(@as(c_int, 1), in_opt.kph);
+    try t.expectEqual(@as(c_int, 20), in_opt.nsplit);
+    const woa_opt = rowsGeometry(4096, 1024, 5, 4, 96, mode, prof_m5_ultra, null, null, .{});
+    try t.expectEqual(@as(c_int, 4), woa_opt.kph);
+    try t.expectEqual(@as(c_int, 4), woa_opt.nsplit);
+    const wob_opt = rowsGeometry(4096, 5120, 5, 1, 96, mode, prof_m5_ultra, null, null, .{});
+    try t.expectEqual(@as(c_int, 2), wob_opt.kph);
+    try t.expectEqual(@as(c_int, 4), wob_opt.nsplit);
+
+    // Non-Ultra (Class.s / M5 Max) stays untouched even when the flag is set.
+    const lm_max = rowsGeometry(5120, 64640, 5, 1, 96, mode, prof_m5_max, null, null, .{});
+    try t.expectEqual(@as(c_int, 10), lm_max.nsplit);
+
+    // Umbrella flag SUSHI_M5U_KERNEL_OPT=1 enables K6 trunk, and explicit K6_TRUNK=0 overrides it.
+    _ = env.unsetenv(k6_env);
+    _ = env.setenv(opt_env, "1", 1);
+    try t.expect(m5uK6TrunkOn());
+    try t.expectEqual(@as(c_int, 1), rowsGeometry(5120, 64640, 5, 1, 96, mode, prof_m5_ultra, null, null, .{}).nsplit);
+    _ = env.setenv(k6_env, "0", 1);
+    try t.expect(!m5uK6TrunkOn());
+    try t.expectEqual(@as(c_int, 10), rowsGeometry(5120, 64640, 5, 1, 96, mode, prof_m5_ultra, null, null, .{}).nsplit);
 }

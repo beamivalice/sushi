@@ -322,7 +322,6 @@ pub const ROUTE_SOURCE = arch_msl.k.ROUTE_SOURCE;
 /// `ROUTE_SOURCE` that also writes `local[i] = map[pick]` beside each pick: a resident layer's slot of the expert.
 pub const ROUTE_SLOTS_SOURCE = arch_msl.k.ROUTE_SLOTS_SOURCE;
 
-
 /// Address-space-agnostic vector loads (`device` on engine and large MLX buffers; `constant` on small MLX buffers).
 pub const VEC_LOAD_HEADER = arch_msl.k.VEC_LOAD_HEADER;
 
@@ -370,7 +369,6 @@ pub const DENSE_F32X_SOURCE =
 
 /// `ROUTE_SOURCE` beside the hc split of the row's mixes `z` (`HC_SPLIT_BODY`), which the router does not wait for or
 /// feed: the grid's second threadgroup of a row is the split, so the two run on different cores as two launches did.
-
 pub const ROUTE_SPLIT_SOURCE = arch_msl.k.ROUTE_SPLIT_SOURCE;
 pub const ROUTE_SPLIT_SLOTS_SOURCE = arch_msl.k.ROUTE_SPLIT_SLOTS_SOURCE;
 
@@ -976,7 +974,6 @@ pub fn compressPoolRms(sc: *Scope, kv: A, gate: A, w: A, groups: usize, ratio: u
 /// decoded in registers to `KT` bit-identically), f32 online softmax split over NSG simdgroups, the sink in the
 /// denominator only. meta = {p0, L, K, window, cap, n_comp, ratio}; `topk` entries < 0 or >= n_comp are skipped,
 /// and a row under a ratio splits only its own min(K, (pos + 1) / ratio) picks.
-
 const ATTN_DEC_BODY = arch_msl.k.ATTN_DEC_BODY;
 const ATTN_DEC_PACKED_BODY = arch_msl.k.ATTN_DEC_PACKED_BODY;
 const ATTN_DEC_TAIL =
@@ -1005,7 +1002,6 @@ pub const ATTN_DEC_PACKED_SOURCE = ATTN_DEC_PACKED_BODY ++ ATTN_DEC_TAIL;
 /// The inverse rotation of the tail channel `d` of a head row the attention just wrote (`v`, at position `pos`):
 /// pairs are adjacent lanes, so every lane of the simdgroup must call it. `P`: MLX passes a small input as a
 /// constant pointer, else a device one.
-
 pub const HEAD_AT_HEADER = arch_msl.k.HEAD_AT_HEADER;
 
 /// UNROPE_HEADER and the fp8 activation round trip of a simdgroup's 32 channels (one dsv41_qat group), for the
@@ -1688,7 +1684,6 @@ const ATTN_NAX_LOAD_FRAGMENT = arch_msl.k.ATTN_NAX_LOAD_FRAGMENT;
 
 /// Branchless register-only FP4 E2M1 x E4M3 decode into `half4`: every E2M1*E4M3 product has at most 5 mantissa bits
 /// and magnitude in [2^-10, 2880], so fp16 holds it with zero rounding and casts bit-exactly to `bfloat` / `float`.
-
 /// Direct-to-register key fragment load for NAX attention with FP4-packed compressed rows (`keys` + `ccodes`/`cscales`).
 pub const ATTN_NAX_LOAD_FP4 = arch_msl.k.ATTN_NAX_LOAD_FP4;
 
@@ -1878,7 +1873,6 @@ var dequant_comp_fp4_def = Def{ .name = "dsv41_dequant_comp_fp4", .ins = &.{ "cc
 /// - Both `packed_comp = false` (used directly for BF16 and after `dsv41_dequant_comp_fp4` pre-dequant) and
 ///   `packed_comp = true` (inline FP4 fallback for small `L <= 16` or low reuse) execute the exact same `KT = 32`
 ///   reduction order, guaranteeing byte-exact `attnFusedPacked == unpackPicks + attnFused` across all shapes.
-
 pub const ATTN_NAX_KT32_SOURCE = arch_msl.k.ATTN_NAX_KT32_SOURCE;
 pub const ATTN_NAX_FP4_KT32_SOURCE = arch_msl.k.ATTN_NAX_FP4_KT32_SOURCE;
 pub const ATTN_NAX_I8_KT32_SOURCE: [:0]const u8 = @embedFile("../kernels/dsv41/dsv41_attn_nax_i8_kt32.metal");
@@ -3145,6 +3139,39 @@ pub fn indexScoresTile(sc: *Scope, q: A, keys: A, w: A, wscale: f32, p0: usize, 
 /// bias row of `prev` in `embed` against the row of `head`), the threadgroup's first maximum via SIMD reduction, and
 /// from threadgroup 0 the confidence logit of the block row and the bias row against `cw`. Writes `row` only when
 /// `WRITE_ROW != 0`.
+pub const default_m5u_markov_tgs: usize = 160;
+
+fn m5uOptEnvBool(raw: ?[*:0]const u8) ?bool {
+    const p = raw orelse return null;
+    const s = std.mem.span(p);
+    if (s.len == 0) return null;
+    if (std.mem.eql(u8, s, "1") or std.ascii.eqlIgnoreCase(s, "true") or std.ascii.eqlIgnoreCase(s, "on")) return true;
+    if (std.mem.eql(u8, s, "0") or std.ascii.eqlIgnoreCase(s, "false") or std.ascii.eqlIgnoreCase(s, "off")) return false;
+    return null;
+}
+
+/// Pure grid-TG policy for `dsv41_markov_row*` (`TG = 256`, 8 SGs/TG).
+/// Default OFF keeps 1 tile/TG (`505` TGs = `50.5` SGs/core on 80-core M5 Ultra).
+/// When `SUSHI_DSV41_M5U_MARKOV_CAP=1` (or `SUSHI_DSV41_M5U_KERNEL_OPT=1` without `=0`) on `Class.d`, caps TGs to
+/// `SUSHI_DSV41_M5U_MARKOV_TGS` (default `160` = `16.0` SGs/core, safely under M5 Ultra's 18-SG/core bandwidth cliff).
+pub fn markovGridGroupsFor(v: usize, tg: usize, class: device.Class, cap_on: bool, tgs_override: ?usize) usize {
+    const full = (v + tg - 1) / tg;
+    if (!cap_on or class != .d or full <= 1) return full;
+    const cap = tgs_override orelse default_m5u_markov_tgs;
+    return @min(full, @max(@as(usize, 1), cap));
+}
+
+pub fn markovGridGroups(v: usize, tg: usize) usize {
+    const cap_on = m5uOptEnvBool(std.c.getenv("SUSHI_DSV41_M5U_MARKOV_CAP")) orelse
+        m5uOptEnvBool(std.c.getenv("SUSHI_M5U_KERNEL_OPT")) orelse
+        (m5uOptEnvBool(std.c.getenv("SUSHI_DSV41_M5U_KERNEL_OPT")) orelse false);
+    const tgs_override: ?usize = if (std.c.getenv("SUSHI_DSV41_M5U_MARKOV_TGS")) |raw| blk: {
+        const n = std.fmt.parseInt(usize, std.mem.span(raw), 10) catch break :blk null;
+        break :blk if (n >= 1) n else null;
+    } else null;
+    return markovGridGroupsFor(v, tg, device.current().class, cap_on, tgs_override);
+}
+
 pub const MARKOV_ROW_SOURCE =
     \\const uint tid = thread_index_in_threadgroup, tgx = threadgroup_position_in_grid.x;
     \\const uint lane = thread_index_in_simdgroup, sg = simdgroup_index_in_threadgroup;
@@ -3155,42 +3182,55 @@ pub const MARKOV_ROW_SOURCE =
     \\  for (int j = int(tid); j < R; j += TG) t_me[j] = float(me[j]);
     \\  threadgroup_barrier(metal::mem_flags::mem_threadgroup);
     \\}
-    \\const int v = int(tgx) * TG + int(tid);
-    \\float val = -INFINITY;
-    \\if (v < V) {
-    \\  const device T* w = head + size_t(v) * R;
-    \\  float4 s = 0.0f;
-    \\  int j = 0;
-    \\  if (R <= 512) {
-    \\    if ((R & 3) == 0) {
-    \\      for (; j + 4 <= R; j += 4) {
-    \\        const metal::vec<T, 4> wv = *(const device metal::vec<T, 4>*)(w + j);
-    \\        const float4 mv = *(const threadgroup float4*)(t_me + j);
-    \\        s = metal::fma(float4(float(wv.x), float(wv.y), float(wv.z), float(wv.w)), mv, s);
+    \\const int G = int(threadgroups_per_grid.x);
+    \\const int total_tiles = (V + TG - 1) / TG;
+    \\const int base_tiles = total_tiles / G;
+    \\const int rem_tiles = total_tiles % G;
+    \\const int tile_lo = int(tgx) * base_tiles + metal::min(int(tgx), rem_tiles);
+    \\const int tile_hi = tile_lo + base_tiles + (int(tgx) < rem_tiles ? 1 : 0);
+    \\float best_val = -INFINITY;
+    \\int best_idx = 0x7fffffff;
+    \\for (int t = tile_lo; t < tile_hi; ++t) {
+    \\  const int v = t * TG + int(tid);
+    \\  if (v < V) {
+    \\    const device T* w = head + size_t(v) * R;
+    \\    float4 s = 0.0f;
+    \\    int j = 0;
+    \\    if (R <= 512) {
+    \\      if ((R & 3) == 0) {
+    \\        for (; j + 4 <= R; j += 4) {
+    \\          const metal::vec<T, 4> wv = *(const device metal::vec<T, 4>*)(w + j);
+    \\          const float4 mv = *(const threadgroup float4*)(t_me + j);
+    \\          s = metal::fma(float4(float(wv.x), float(wv.y), float(wv.z), float(wv.w)), mv, s);
+    \\        }
+    \\      } else {
+    \\        for (; j + 4 <= R; j += 4) s = metal::fma(float4(float(w[j]), float(w[j + 1]), float(w[j + 2]), float(w[j + 3])), *(const threadgroup float4*)(t_me + j), s);
+    \\        for (; j < R; ++j) s.x = metal::fma(float(w[j]), t_me[j], s.x);
     \\      }
     \\    } else {
-    \\      for (; j + 4 <= R; j += 4) s = metal::fma(float4(float(w[j]), float(w[j + 1]), float(w[j + 2]), float(w[j + 3])), *(const threadgroup float4*)(t_me + j), s);
-    \\      for (; j < R; ++j) s.x = metal::fma(float(w[j]), t_me[j], s.x);
+    \\      if ((R & 3) == 0) {
+    \\        for (; j + 4 <= R; j += 4) {
+    \\          const metal::vec<T, 4> wv = *(const device metal::vec<T, 4>*)(w + j);
+    \\          const metal::vec<T, 4> mv = *(const device metal::vec<T, 4>*)(me + j);
+    \\          s = metal::fma(float4(float(wv.x), float(wv.y), float(wv.z), float(wv.w)), float4(float(mv.x), float(mv.y), float(mv.z), float(mv.w)), s);
+    \\        }
+    \\      } else {
+    \\        for (; j + 4 <= R; j += 4) s = metal::fma(float4(float(w[j]), float(w[j + 1]), float(w[j + 2]), float(w[j + 3])), float4(float(me[j]), float(me[j + 1]), float(me[j + 2]), float(me[j + 3])), s);
+    \\        for (; j < R; ++j) s.x = metal::fma(float(w[j]), float(me[j]), s.x);
+    \\      }
     \\    }
-    \\  } else {
-    \\    if ((R & 3) == 0) {
-    \\      for (; j + 4 <= R; j += 4) {
-    \\        const metal::vec<T, 4> wv = *(const device metal::vec<T, 4>*)(w + j);
-    \\        const metal::vec<T, 4> mv = *(const device metal::vec<T, 4>*)(me + j);
-    \\        s = metal::fma(float4(float(wv.x), float(wv.y), float(wv.z), float(wv.w)), float4(float(mv.x), float(mv.y), float(mv.z), float(mv.w)), s);
-    \\      }
-    \\    } else {
-    \\      for (; j + 4 <= R; j += 4) s = metal::fma(float4(float(w[j]), float(w[j + 1]), float(w[j + 2]), float(w[j + 3])), float4(float(me[j]), float(me[j + 1]), float(me[j + 2]), float(me[j + 3])), s);
-    \\      for (; j < R; ++j) s.x = metal::fma(float(w[j]), float(me[j]), s.x);
+    \\    const float val = logits[size_t(k) * V + v] + ((s.x + s.y) + (s.z + s.w));
+    \\    if (WRITE_ROW) row[v] = val;
+    \\    if (val > best_val || (best_idx == 0x7fffffff && val == best_val)) {
+    \\      best_val = val;
+    \\      best_idx = v;
     \\    }
     \\  }
-    \\  val = logits[size_t(k) * V + v] + ((s.x + s.y) + (s.z + s.w));
-    \\  if (WRITE_ROW) row[v] = val;
     \\}
     \\threadgroup float sg_val[TG / 32], sg_c[TG / 32];
     \\threadgroup int sg_idx[TG / 32];
-    \\const float smx = metal::simd_max(val);
-    \\const int sbi = metal::simd_min((val == smx && v < V) ? int(tid) : 0x7fffffff);
+    \\const float smx = metal::simd_max(best_val);
+    \\const int sbi = metal::simd_min(best_val == smx ? best_idx : 0x7fffffff);
     \\if (lane == 0u) { sg_val[sg] = smx; sg_idx[sg] = sbi; }
     \\if (tgx == 0u) {
     \\  float c = 0.0f;
@@ -3209,7 +3249,7 @@ pub const MARKOV_ROW_SOURCE =
     \\  const int bbi = metal::simd_min(lv == bmx ? li : 0x7fffffff);
     \\  if (lane == 0u) {
     \\    part_val[tgx] = bmx;
-    \\    part_idx[tgx] = (bbi < TG) ? (int(tgx) * TG + bbi) : 0x7fffffff;
+    \\    part_idx[tgx] = bbi;
     \\  }
     \\  if (tgx == 0u) {
     \\    const float cs = metal::simd_sum(lane < (TG / 32u) ? sg_c[lane] : 0.0f);
@@ -3235,47 +3275,55 @@ fn markovRowOnlySource(comptime has_mask: bool) [:0]const u8 {
         \\  for (int j = int(tid); j < R; j += TG) t_me[j] = float(me[j]);
         \\  threadgroup_barrier(metal::mem_flags::mem_threadgroup);
         \\}
-        \\const int v = int(tgx) * TG + int(tid);
-        \\if (v < V) {
+        \\const int G = int(threadgroups_per_grid.x);
+        \\const int total_tiles = (V + TG - 1) / TG;
+        \\const int base_tiles = total_tiles / G;
+        \\const int rem_tiles = total_tiles % G;
+        \\const int tile_lo = int(tgx) * base_tiles + metal::min(int(tgx), rem_tiles);
+        \\const int tile_hi = tile_lo + base_tiles + (int(tgx) < rem_tiles ? 1 : 0);
+        \\for (int t = tile_lo; t < tile_hi; ++t) {
+        \\  const int v = t * TG + int(tid);
+        \\  if (v < V) {
         \\
     ) ++ (if (has_mask) (
-        \\  if (mask[v]) {
-        \\    row[v] = -INFINITY;
-        \\  } else {
+        \\    if (mask[v]) {
+        \\      row[v] = -INFINITY;
+        \\    } else {
         \\
     ) else "") ++ (
-        \\  const device T* w = head + size_t(v) * R;
-        \\  float4 s = 0.0f;
-        \\  int j = 0;
-        \\  if (R <= 512) {
-        \\    if ((R & 3) == 0) {
-        \\      for (; j + 4 <= R; j += 4) {
-        \\        const metal::vec<T, 4> wv = *(const device metal::vec<T, 4>*)(w + j);
-        \\        const float4 mv = *(const threadgroup float4*)(t_me + j);
-        \\        s = metal::fma(float4(float(wv.x), float(wv.y), float(wv.z), float(wv.w)), mv, s);
+        \\    const device T* w = head + size_t(v) * R;
+        \\    float4 s = 0.0f;
+        \\    int j = 0;
+        \\    if (R <= 512) {
+        \\      if ((R & 3) == 0) {
+        \\        for (; j + 4 <= R; j += 4) {
+        \\          const metal::vec<T, 4> wv = *(const device metal::vec<T, 4>*)(w + j);
+        \\          const float4 mv = *(const threadgroup float4*)(t_me + j);
+        \\          s = metal::fma(float4(float(wv.x), float(wv.y), float(wv.z), float(wv.w)), mv, s);
+        \\        }
+        \\      } else {
+        \\        for (; j + 4 <= R; j += 4) s = metal::fma(float4(float(w[j]), float(w[j + 1]), float(w[j + 2]), float(w[j + 3])), *(const threadgroup float4*)(t_me + j), s);
+        \\        for (; j < R; ++j) s.x = metal::fma(float(w[j]), t_me[j], s.x);
         \\      }
         \\    } else {
-        \\      for (; j + 4 <= R; j += 4) s = metal::fma(float4(float(w[j]), float(w[j + 1]), float(w[j + 2]), float(w[j + 3])), *(const threadgroup float4*)(t_me + j), s);
-        \\      for (; j < R; ++j) s.x = metal::fma(float(w[j]), t_me[j], s.x);
-        \\    }
-        \\  } else {
-        \\    if ((R & 3) == 0) {
-        \\      for (; j + 4 <= R; j += 4) {
-        \\        const metal::vec<T, 4> wv = *(const device metal::vec<T, 4>*)(w + j);
-        \\        const metal::vec<T, 4> mv = *(const device metal::vec<T, 4>*)(me + j);
-        \\        s = metal::fma(float4(float(wv.x), float(wv.y), float(wv.z), float(wv.w)), float4(float(mv.x), float(mv.y), float(mv.z), float(mv.w)), s);
+        \\      if ((R & 3) == 0) {
+        \\        for (; j + 4 <= R; j += 4) {
+        \\          const metal::vec<T, 4> wv = *(const device metal::vec<T, 4>*)(w + j);
+        \\          const metal::vec<T, 4> mv = *(const device metal::vec<T, 4>*)(me + j);
+        \\          s = metal::fma(float4(float(wv.x), float(wv.y), float(wv.z), float(wv.w)), float4(float(mv.x), float(mv.y), float(mv.z), float(mv.w)), s);
+        \\        }
+        \\      } else {
+        \\        for (; j + 4 <= R; j += 4) s = metal::fma(float4(float(w[j]), float(w[j + 1]), float(w[j + 2]), float(w[j + 3])), float4(float(me[j]), float(me[j + 1]), float(me[j + 2]), float(me[j + 3])), s);
+        \\        for (; j < R; ++j) s.x = metal::fma(float(w[j]), float(me[j]), s.x);
         \\      }
-        \\    } else {
-        \\      for (; j + 4 <= R; j += 4) s = metal::fma(float4(float(w[j]), float(w[j + 1]), float(w[j + 2]), float(w[j + 3])), float4(float(me[j]), float(me[j + 1]), float(me[j + 2]), float(me[j + 3])), s);
-        \\      for (; j < R; ++j) s.x = metal::fma(float(w[j]), float(me[j]), s.x);
         \\    }
-        \\  }
-        \\  row[v] = logits[size_t(k) * V + v] + ((s.x + s.y) + (s.z + s.w));
+        \\    row[v] = logits[size_t(k) * V + v] + ((s.x + s.y) + (s.z + s.w));
         \\
     ) ++ (if (has_mask) (
-        \\  }
+        \\    }
         \\
     ) else "") ++ (
+        \\  }
         \\}
         \\if (tgx == 0u) {
         \\  threadgroup float sg_c[TG / 32];
@@ -3324,7 +3372,7 @@ pub const MarkovRowOut = types.MarkovRowOut;
 fn markovRowImpl(sc: *Scope, logits: A, head: A, embed: A, prev: A, hout: A, cw: A, k: usize, mask: ?A) !MarkovRowOut {
     const tg: usize = 256;
     const v = dim(logits, 1);
-    const groups = (v + tg - 1) / tg;
+    const groups = markovGridGroups(v, tg);
     const step_arr = try sc.ints(&.{ci(k)}, &.{1});
     var o: [2]A = undefined;
     const outs = [_]OutSpec{ .{ .shape = &.{ 1, ci(v) }, .dt = .float32 }, .{ .shape = &.{1}, .dt = .float32 } };
@@ -3354,7 +3402,7 @@ pub fn markovRowMasked(sc: *Scope, logits: A, head: A, embed: A, prev: A, hout: 
 fn markovRowWith(sc: *Scope, logits: A, head: A, embed: A, prev: A, hout: A, cw: A, k: usize, write_row: bool) !struct { row: A, part_val: A, part_idx: A, conf: A } {
     const tg: usize = 256;
     const v = dim(logits, 1);
-    const groups = (v + tg - 1) / tg;
+    const groups = markovGridGroups(v, tg);
     var o: [4]A = undefined;
     try launch(sc, &markov_row_def, &.{ logits, head, embed, prev, hout, cw, try sc.ints(&.{ci(k)}, &.{1}) }, &.{
         .{ .shape = &.{ 1, if (write_row) ci(v) else 1 }, .dt = .float32 }, .{ .shape = &.{ci(groups)}, .dt = .float32 }, .{ .shape = &.{ci(groups)}, .dt = .int32 }, .{ .shape = &.{1}, .dt = .float32 },
@@ -3368,57 +3416,69 @@ pub const MARKOV_ROW_BATCH_SOURCE =
     \\const uint tid = thread_index_in_threadgroup, tgx = threadgroup_position_in_grid.x;
     \\const uint lane = thread_index_in_simdgroup, sg = simdgroup_index_in_threadgroup;
     \\const int V = logits_shape[1], D = hout_shape[1];
-    \\const int G = (V + TG - 1) / TG;
+    \\const int G = int(threadgroups_per_grid.x);
+    \\const int total_tiles = (V + TG - 1) / TG;
+    \\const int base_tiles = total_tiles / G;
+    \\const int rem_tiles = total_tiles % G;
+    \\const int tile_lo = int(tgx) * base_tiles + metal::min(int(tgx), rem_tiles);
+    \\const int tile_hi = tile_lo + base_tiles + (int(tgx) < rem_tiles ? 1 : 0);
     \\alignas(16) threadgroup float t_me[M * 256];
     \\for (int r = 0; r < M; ++r) {
     \\  const device T* me = embed + size_t(prevs[r]) * R;
     \\  for (int j = int(tid); j < R; j += TG) t_me[r * 256 + j] = float(me[j]);
     \\}
     \\threadgroup_barrier(metal::mem_flags::mem_threadgroup);
-    \\const int v = int(tgx) * TG + int(tid);
-    \\float val[M];
+    \\float best_val[M];
+    \\int best_idx[M];
     \\#pragma clang loop unroll(full)
-    \\for (int r = 0; r < M; ++r) val[r] = -INFINITY;
-    \\if (v < V) {
-    \\  const device T* w = head + size_t(v) * R;
-    \\  float4 s[M];
-    \\  #pragma clang loop unroll(full)
-    \\  for (int r = 0; r < M; ++r) s[r] = float4(0.0f);
-    \\  int j = 0;
-    \\  if ((R & 3) == 0) {
-    \\    for (; j + 4 <= R; j += 4) {
-    \\      const metal::vec<T, 4> wv = *(const device metal::vec<T, 4>*)(w + j);
-    \\      const float4 wf = float4(float(wv.x), float(wv.y), float(wv.z), float(wv.w));
-    \\      #pragma clang loop unroll(full)
-    \\      for (int r = 0; r < M; ++r) {
-    \\        const float4 mv = *(const threadgroup float4*)(t_me + r * 256 + j);
-    \\        s[r] = metal::fma(wf, mv, s[r]);
+    \\for (int r = 0; r < M; ++r) { best_val[r] = -INFINITY; best_idx[r] = 0x7fffffff; }
+    \\for (int t = tile_lo; t < tile_hi; ++t) {
+    \\  const int v = t * TG + int(tid);
+    \\  if (v < V) {
+    \\    const device T* w = head + size_t(v) * R;
+    \\    float4 s[M];
+    \\    #pragma clang loop unroll(full)
+    \\    for (int r = 0; r < M; ++r) s[r] = float4(0.0f);
+    \\    int j = 0;
+    \\    if ((R & 3) == 0) {
+    \\      for (; j + 4 <= R; j += 4) {
+    \\        const metal::vec<T, 4> wv = *(const device metal::vec<T, 4>*)(w + j);
+    \\        const float4 wf = float4(float(wv.x), float(wv.y), float(wv.z), float(wv.w));
+    \\        #pragma clang loop unroll(full)
+    \\        for (int r = 0; r < M; ++r) {
+    \\          const float4 mv = *(const threadgroup float4*)(t_me + r * 256 + j);
+    \\          s[r] = metal::fma(wf, mv, s[r]);
+    \\        }
+    \\      }
+    \\    } else {
+    \\      for (; j + 4 <= R; j += 4) {
+    \\        const float4 wf = float4(float(w[j]), float(w[j + 1]), float(w[j + 2]), float(w[j + 3]));
+    \\        #pragma clang loop unroll(full)
+    \\        for (int r = 0; r < M; ++r) s[r] = metal::fma(wf, *(const threadgroup float4*)(t_me + r * 256 + j), s[r]);
+    \\      }
+    \\      for (; j < R; ++j) {
+    \\        const float wf = float(w[j]);
+    \\        #pragma clang loop unroll(full)
+    \\        for (int r = 0; r < M; ++r) s[r].x = metal::fma(wf, t_me[r * 256 + j], s[r].x);
     \\      }
     \\    }
-    \\  } else {
-    \\    for (; j + 4 <= R; j += 4) {
-    \\      const float4 wf = float4(float(w[j]), float(w[j + 1]), float(w[j + 2]), float(w[j + 3]));
-    \\      #pragma clang loop unroll(full)
-    \\      for (int r = 0; r < M; ++r) s[r] = metal::fma(wf, *(const threadgroup float4*)(t_me + r * 256 + j), s[r]);
+    \\    #pragma clang loop unroll(full)
+    \\    for (int r = 0; r < M; ++r) {
+    \\      const float val = logits[size_t(rows[r]) * V + v] + ((s[r].x + s[r].y) + (s[r].z + s[r].w));
+    \\      if (WRITE_ROW) row[size_t(r) * V + v] = val;
+    \\      if (val > best_val[r] || (best_idx[r] == 0x7fffffff && val == best_val[r])) {
+    \\        best_val[r] = val;
+    \\        best_idx[r] = v;
+    \\      }
     \\    }
-    \\    for (; j < R; ++j) {
-    \\      const float wf = float(w[j]);
-    \\      #pragma clang loop unroll(full)
-    \\      for (int r = 0; r < M; ++r) s[r].x = metal::fma(wf, t_me[r * 256 + j], s[r].x);
-    \\    }
-    \\  }
-    \\  #pragma clang loop unroll(full)
-    \\  for (int r = 0; r < M; ++r) {
-    \\    val[r] = logits[size_t(rows[r]) * V + v] + ((s[r].x + s[r].y) + (s[r].z + s[r].w));
-    \\    if (WRITE_ROW) row[size_t(r) * V + v] = val[r];
     \\  }
     \\}
     \\threadgroup float sg_val[M * (TG / 32)], sg_c[M * (TG / 32)];
     \\threadgroup int sg_idx[M * (TG / 32)];
     \\#pragma clang loop unroll(full)
     \\for (int r = 0; r < M; ++r) {
-    \\  const float smx = metal::simd_max(val[r]);
-    \\  const int sbi = metal::simd_min((val[r] == smx && v < V) ? int(tid) : 0x7fffffff);
+    \\  const float smx = metal::simd_max(best_val[r]);
+    \\  const int sbi = metal::simd_min(best_val[r] == smx ? best_idx[r] : 0x7fffffff);
     \\  if (lane == 0u) { sg_val[r * (TG / 32) + sg] = smx; sg_idx[r * (TG / 32) + sg] = sbi; }
     \\}
     \\if (tgx == 0u) {
@@ -3442,7 +3502,7 @@ pub const MARKOV_ROW_BATCH_SOURCE =
     \\    const int bbi = metal::simd_min(lv == bmx ? li : 0x7fffffff);
     \\    if (lane == 0u) {
     \\      part_val[size_t(r) * G + tgx] = bmx;
-    \\      part_idx[size_t(r) * G + tgx] = (bbi < TG) ? (int(tgx) * TG + bbi) : 0x7fffffff;
+    \\      part_idx[size_t(r) * G + tgx] = bbi;
     \\    }
     \\    if (tgx == 0u) {
     \\      const float cs = metal::simd_sum(lane < (TG / 32u) ? sg_c[r * (TG / 32) + lane] : 0.0f);
@@ -3468,7 +3528,7 @@ pub fn markovStepBatch(sc: *Scope, logits: A, head: A, embed: A, prevs: A, hout:
     }
     const tg: usize = 256;
     const v = dim(logits, 1);
-    const groups = (v + tg - 1) / tg;
+    const groups = markovGridGroups(v, tg);
     var o: [4]A = undefined;
     try launch(sc, &markov_row_batch_def, &.{ logits, head, embed, prevs, hout, cw, try sc.ints(row_idxs, &.{ci(m)}) }, &.{
         .{ .shape = &.{ ci(m), if (write_row) ci(v) else 1 }, .dt = .float32 },
@@ -3579,7 +3639,7 @@ pub const MarkovPacked = struct { packed_pair: A, conf: A };
 pub fn markovStepPack(sc: *Scope, logits: A, head: A, embed: A, prev: A, hout: A, cw: A, k: usize, vocab_lo: u32) !MarkovPacked {
     const tg: usize = 256;
     const v = dim(logits, 1);
-    const groups = (v + tg - 1) / tg;
+    const groups = markovGridGroups(v, tg);
     var o: [4]A = undefined;
     try launch(sc, &markov_row_def, &.{ logits, head, embed, prev, hout, cw, try sc.ints(&.{ci(k)}, &.{1}) }, &.{
         .{ .shape = &.{ 1, 1 }, .dt = .float32 }, .{ .shape = &.{ci(groups)}, .dt = .float32 }, .{ .shape = &.{ci(groups)}, .dt = .int32 }, .{ .shape = &.{1}, .dt = .float32 },
@@ -4079,7 +4139,6 @@ pub fn hcSplitZ(sc: *Scope, z: A, hc: usize, iters: usize, eps: A) !HcSplit {
 
 pub const SEG_FFN_IN_HEADER = arch_msl.k.SEG_FFN_IN_HEADER;
 
-
 pub const SEG_FFN_IN_EXP_SOURCE = arch_msl.k.SEG_FFN_IN_EXP_SOURCE;
 pub const SEG_FFN_IN_EXP_R1_SOURCE = arch_msl.k.SEG_FFN_IN_EXP_R1_SOURCE;
 pub const SEG_FFN_IN_PLAIN_SOURCE = arch_msl.k.SEG_FFN_IN_PLAIN_SOURCE;
@@ -4262,7 +4321,6 @@ pub fn segFfnIn(
 /// Fused router GEMV + Top-K + riding HC split in one counted launch (`gateLogits` + `routeSplitSlots`),
 /// reading pre-normed `h2` `[R, D]` directly (zero redundant `hcExpand`/`RMSNorm`) while `R` parallel TGs
 /// finish `hcSplitZ(z)` concurrently with the router TGs.
-
 pub const SEG_GATE_ROUTE_SPLIT_SOURCE = arch_msl.k.SEG_GATE_ROUTE_SPLIT_SOURCE;
 pub const SEG_GATE_ROUTE_SPLIT_R4_SOURCE = arch_msl.k.SEG_GATE_ROUTE_SPLIT_R4_SOURCE;
 
@@ -4418,7 +4476,6 @@ pub const HC_FN_SPLIT_SOURCE = arch_msl.k.HC_FN_SPLIT_SOURCE;
 /// The fused expand and pre-all launches use four SIMD groups (4 * 16 * 26 floats = 6656 B).
 /// The standalone mix retains eight groups. Each variant reads `x` (`[L, 4, D]`) once.
 /// Writes `z` (`[L, 24]`), unnormalized collapsed `h_tmp` (`[L, D]`), `inv_h` (`[L]`), and (`expand`) `x1_out`.
-
 /// Zero-barrier 128-bit RMS scale + `HC_SPLIT_BODY`: applies `h_tmp * inv_h * w -> h_out` while `sg == 0` splits `z`.
 pub const HC_RMS_SPLIT_SOURCE = arch_msl.k.HC_RMS_SPLIT_SOURCE;
 
@@ -4431,7 +4488,6 @@ pub const HC_EXPAND_MIX_COLLAPSE_NAX_SOURCE = arch_msl.k.HC_EXPAND_MIX_COLLAPSE_
 /// `h_tmp -> h_out` and the simdgroups split `z` into `pre/post/comb` (Sinkhorn `HC_SPLIT_BODY`), never
 /// bouncing `z`, `h_tmp`, `inv_h` through DRAM. Plain arm only (`ex == null`, the per-layer attention
 /// pre-stage every prefill block runs at `hc_mult = 4, D = 5120`).
-
 /// `hcMixCollapseNaxSource(false, true)` plus the rms/split epilogue: one launch for the whole plain pre-stage.
 pub const HC_PRE_ALL_NAX_SOURCE = arch_msl.k.HC_PRE_ALL_NAX_SOURCE;
 

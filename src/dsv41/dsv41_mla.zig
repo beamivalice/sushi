@@ -2319,9 +2319,10 @@ fn attnOutGrouped(sc: *Scope, ctx: AttnCtx, li: usize, ly: *const Layer, obg: A,
         };
         return w_mod.linLora(sc, &ly.wo_b, mid, ll.o);
     };
-    // Two trellis projections in a row: at one row (or 2..6 rows on TP4 where `o_groups <= 2`, 4x fewer K-blocks),
-    // the second sums the first's partials where it reads its input, eliminating the intermediate finish dispatch.
-    const pair_rows_ok = L == 1 or (L <= 6 and ctx.cfg.o_groups <= 2);
+    // Two trellis projections in a row: at one row (or 2..6 rows on TP4 where `o_groups <= 2`, or TP2 `o_groups <= 4`
+    // under opt-in `SUSHI_DSV41_M5U_WO_PAIR=1`), the second sums the first's partials where it reads its input,
+    // eliminating the intermediate finish dispatch.
+    const pair_rows_ok = woPairRowsOkFor(L, ctx.cfg.o_groups, woPairOptOn());
     if (pair_rows_ok and ctx.tap == null) if (ly.wo_a.stq) |qa| if (ly.wo_b.stq) |qb| {
         if (expand) |q| if (try exl3.linear.linearPair(sc.s, obg, qa.p, qb.p, qa.dec, qb.dec, .{ .rows = sc.rows }, q.e)) |x1| {
             q.done = true;
@@ -2339,6 +2340,16 @@ fn attnOutGrouped(sc: *Scope, ctx: AttnCtx, li: usize, ly: *const Layer, obg: A,
         return sc.keep(x1);
     };
     return ly.wo_b.apply(sc, mid);
+}
+
+fn woPairOptOn() bool {
+    const raw = std.c.getenv("SUSHI_DSV41_M5U_WO_PAIR") orelse return false;
+    const s = std.mem.span(raw);
+    return std.mem.eql(u8, s, "1") or std.ascii.eqlIgnoreCase(s, "true") or std.ascii.eqlIgnoreCase(s, "on");
+}
+
+pub fn woPairRowsOkFor(L: usize, o_groups: usize, opt_on: bool) bool {
+    return L == 1 or (L <= 6 and o_groups <= (if (opt_on) @as(usize, 4) else @as(usize, 2)));
 }
 
 // ── TP vocabulary shard stitching ───────────────────────────────────────
@@ -3448,4 +3459,14 @@ test "dsv41_mla: emit_ids boundary at nb = cand_span, cand_span+1, and (3*cand_s
             try testing.expect(cand.ctx == null or mlx.mlx_array_dtype(cand) != .int32);
         }
     }
+}
+
+test "dsv41 mla: woPairRowsOkFor keeps TP2 off by default and enables L<=6 under opt-in" {
+    try std.testing.expect(woPairRowsOkFor(1, 8, false));
+    try std.testing.expect(woPairRowsOkFor(5, 2, false));
+    try std.testing.expect(!woPairRowsOkFor(5, 4, false));
+    try std.testing.expect(woPairRowsOkFor(5, 4, true));
+    try std.testing.expect(woPairRowsOkFor(6, 4, true));
+    try std.testing.expect(!woPairRowsOkFor(7, 4, true));
+    try std.testing.expect(!woPairRowsOkFor(5, 8, true));
 }
