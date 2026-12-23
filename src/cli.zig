@@ -18,6 +18,7 @@
 
 const std = @import("std");
 const build_options = @import("build_options");
+const err_name = @import("err_name.zig");
 const io_util = @import("io_util.zig");
 const json_text = @import("text/json_text.zig");
 const effort_mod = @import("effort.zig");
@@ -2536,7 +2537,7 @@ pub fn runRepl(allocator: std.mem.Allocator, io: std.Io, port: u16, launch: Repl
         history.appendAssumeCapacity(.{ .role = "user", .content = try allocator.dupe(u8, trimmed), .images = images });
         driver.requests = 0;
         runToolTurn(allocator, &history, think, replToolsJson(opts, vision), driver.turnDriver()) catch |err| {
-            try w.print("\n[error: {s}]\n", .{@errorName(err)});
+            try w.print("\n[error: {s}]\n", .{err_name.format(err)});
             try w.flush();
             while (history.items.len > mark) history.pop().?.deinit(allocator);
             continue;

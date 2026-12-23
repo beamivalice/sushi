@@ -1,4 +1,4 @@
-//! Lightweight cross-unit ABI types shared between `host.o` (`src/server.zig`) and
+//! Lightweight cross-unit ABI types shared between `host_http.o` (`src/server.zig`) and
 //! `server_api.o` (`src/server_api_unit.zig`).
 //!
 //! Deliberately imports ONLY leaf/shared server modules — NEVER `settings_api.zig`,

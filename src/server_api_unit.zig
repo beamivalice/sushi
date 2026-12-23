@@ -1,10 +1,10 @@
 //! HTTP/WebUI API handlers compilation unit (`server_api.o`) under `-Dunits=true`.
 //!
-//! Compiles in parallel with `host.o`, `engine.o`, `engram.o`, `media.o`, `cooler.o`,
-//! `exl3.o`, per-arch `.o` units, and `bento*.o`. Owns `src/settings_api.zig`,
+//! Compiles in parallel with `host_http.o`, `host_cli_ops.o`, `mcp.o`, `engine.o`, `engram.o`,
+//! `media.o`, `cooler.o`, `trellis.o`, per-arch `.o` units, and `bento*.o`. Owns `src/settings_api.zig`,
 //! `src/responses_api.zig`, `src/models_api.zig`, `src/chat_completions.zig`,
 //! `src/anthropic.zig`, `src/gemini_api.zig`, and `src/webui.zig` (plus `webui_generated`),
-//! exporting hidden C-ABI `sushi_server_api_*` symbols consumed by `host.o` via `src/exe.zig`.
+//! exporting hidden C-ABI `sushi_server_api_*` symbols consumed by `host_http.o` via `src/exe.zig`.
 pub const sushi_unit = .server_api;
 
 // What `sushi_trellis` and `module_root` read from this unit root.
