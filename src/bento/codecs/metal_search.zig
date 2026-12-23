@@ -3049,8 +3049,9 @@ fn runChunks(pool: ?*Pool, count: usize, ctx: anytype, comptime body: fn (@TypeO
     if (pool) |p| p.run(chunks, &w, Wrap.one) else for (0..chunks) |c| w.one(c);
 }
 
-const sample_width = 3;
-const sample_tiles = 128;
+fn maxProbeTiles(raw_tiles: usize, tile_group: usize) usize {
+    return raw_tiles + tile_group - 1;
+}
 
 fn sampleTilesTc(allocator: std.mem.Allocator, inner: []const f32, rows: usize, cols: usize, perm: *const [tile_len]usize, include_extreme: bool) ![]f32 {
     const coords = try quantize.sampleScaleTileCoords(allocator, inner, rows, cols, include_extreme);
@@ -3138,18 +3139,19 @@ fn scaleBatch(
     const ctx = try metal_ctx.default();
     var ring: RingSlot = .{};
     defer ring.deinit(ctx);
-    // Fast scale can select a wider group than the traceback kernel. Reserve
-    // its padding before borrowing the input slice across all probe rounds.
+    // Fast scale can select a wider or non-power-of-two group (up to device_threads / 32)
+    // than the traceback kernel. Reserve `raw + tile_group - 1` so `roundUp(n_tiles, group)`
+    // never triggers a `ring.in_tiles.ensure` reallocation while `scaled` is borrowed.
     const tile_group = @max(pairTileGroup(rate, dec), device_threads / 32);
-    const max_probe_tiles = if (use_v2) blk: {
-        const s1 = ((quantize.g_scale_coarse_count * count * n_sub + tile_group - 1) / tile_group) * tile_group;
-        const s2 = ((quantize.g_scale_fine_count * count * n_sample + tile_group - 1) / tile_group) * tile_group;
-        break :blk @max(s1, s2);
-    } else ((2 * count * n_sample + tile_group - 1) / tile_group) * tile_group;
+    const raw_probe_tiles = if (use_v2)
+        @max(quantize.g_scale_coarse_count * count * n_sub, quantize.g_scale_fine_count * count * n_sample)
+    else
+        2 * count * n_sample;
+    const max_probe_tiles = maxProbeTiles(raw_probe_tiles, tile_group);
     const max_probes = if (use_v2) quantize.g_scale_coarse_count * count else 2 * count;
     _ = try ring.in_tiles.ensure(ctx, max_probe_tiles * tile_len * @sizeOf(f32));
     const scaled_all = ring.in_tiles.slice(f32, max_probe_tiles * tile_len);
-    const scaled = scaled_all[0..if (use_v2) @max(quantize.g_scale_coarse_count * count * per_sub, quantize.g_scale_fine_count * count * per) else 2 * count * per];
+    const scaled = scaled_all[0 .. raw_probe_tiles * tile_len];
     const scores = try allocator.alloc(f64, max_probes);
     defer allocator.free(scores);
 
@@ -3377,10 +3379,12 @@ fn scaleBatch(
                     for (0..self.n_samp) |ti| {
                         const qt = self.q_ptr + (base_tile + ti) * tile_len;
                         const st_tile = sample[ti * tile_len ..][0..tile_len];
+                        var t_sse: f64 = 0;
                         for (self.inv_p) |j| {
                             const dd = qt[j] / g - st_tile[j];
-                            sse += @as(f64, dd * dd);
+                            t_sse += @as(f64, dd * dd);
                         }
+                        sse += t_sse;
                     }
                     self.sc[p_idx] = sse / @as(f64, @floatFromInt(self.n_samp * tile_len));
                 }
@@ -5543,15 +5547,17 @@ fn cpuQuantizeTensorParallel(
             self.tile_stride = tile_stride;
             pl.run(n_eval, self, run);
             if (self.failed.load(.acquire)) return error.EncodeFailed;
-            // Exact sequential f64 reduction order matching `quantize.globalScale`.
+            // Exact per-tile f64 reduction order matching `quantize.globalScale`.
             var sse: f64 = 0;
             for (0..n_eval) |out_i| {
                 const tile = self.tiles[out_i * tile_stride];
                 const recon = self.recons[out_i];
+                var t_sse: f64 = 0;
                 for (recon, tile) |rv, v| {
                     const d = rv / g - v;
-                    sse += @as(f64, d * d);
+                    t_sse += @as(f64, d * d);
                 }
+                sse += t_sse;
             }
             return sse / @as(f64, @floatFromInt(n_eval * tile_len));
         }
@@ -8912,4 +8918,15 @@ test "metal_search_cpu: P1P2 verify fitted vertices per tensor against discrete 
     var out = [_]f32{ 0.9, 0.7, 1.1 };
     acceptScaleVertices(&out, &.{ 1, 2, 3 }, &.{ 0.91, 0.71, 1.11 }, &.{ 1.1, 1.9, std.math.nan(f64) });
     try std.testing.expectEqualSlices(f32, &.{ 0.9, 0.71, 1.1 }, &out);
+}
+
+test "metal_search_cpu: P1P2 maxProbeTiles covers non-power-of-two tile groups without reallocation" {
+    const cap_group = device_threads / 32;
+    for ([_]usize{ 1, 16, 32, 33, 160, 224, 1120 }) |raw| {
+        const reserved = maxProbeTiles(raw, cap_group);
+        for (1..cap_group + 1) |group| {
+            const total_rows = ((raw + group - 1) / group) * group;
+            try std.testing.expect(total_rows <= reserved);
+        }
+    }
 }
