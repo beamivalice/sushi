@@ -521,6 +521,7 @@ fn indirectEnabled() bool {
 
 /// Encodes all `cap` draft steps into a single Cooler command buffer using GPU indirect-dispatch
 /// early-exit gating (`sushi_mtp_indirect_gate_step`). Reduces up to 7 CPU-GPU syncs/round to 1.
+/// Caller must reserve uncommitted KV rows via `draftCapacity(m, req, limit)` first.
 /// Returns `null` when unavailable (dry recording or gate incompatibility fallback).
 fn runIndirect(m: *Model, req: *Request, pending: u32, cap: usize) !?Draft {
     if (api.core_mod.dryOn() or req.offload_rt != null or cap < 2 or cap > depth) return null;
@@ -919,11 +920,13 @@ test "mistral5 draft batch matches independent mixed positions and limits" {
     defer for (&got) |*g| g.deinit();
     for (reqs, ids, limits, got, lengths, &copies) |r, id, limit, g, n, *copy| {
         try std.testing.expectEqual(n, r.cache.pos);
+        const ref_cap = try draftCapacity(&m, copy, limit);
         var direct: Session = .{ .m = &m, .req = copy, .pos = n - 1, .hidden = try api.retain(copy.hidden), .sample = null };
         defer api.free(direct.hidden);
-        var ref = try chain(a, &direct, id, limit, 0, true);
+        var ref = try chain(a, &direct, id, ref_cap, 0, true);
         defer ref.deinit();
-        var gated = (try runIndirect(&m, r, id, limit)) orelse return error.TestUnexpectedNull;
+        const gated_cap = try draftCapacity(&m, r, limit);
+        var gated = (try runIndirect(&m, r, id, gated_cap)) orelse return error.TestUnexpectedNull;
         defer gated.deinit();
         try std.testing.expectEqualSlices(u32, ref.ids, gated.ids);
         try std.testing.expectEqualSlices(f32, ref.conf, gated.conf);
@@ -937,7 +940,8 @@ test "mistral5 draft batch matches independent mixed positions and limits" {
     if (earlyStopEnabled()) {
         m.weights.mtp.?.norm = try api.zeros(&.{128}, .bfloat16);
         defer api.free(m.weights.mtp.?.norm);
-        var gated = (try runIndirect(&m, reqs[2], ids[2], 4)) orelse return error.TestUnexpectedNull;
+        const stop_cap = try draftCapacity(&m, reqs[2], 4);
+        var gated = (try runIndirect(&m, reqs[2], ids[2], stop_cap)) orelse return error.TestUnexpectedNull;
         defer gated.deinit();
         try std.testing.expectEqual(@as(usize, 1), gated.conf.len);
         try std.testing.expectEqual(lengths[2], reqs[2].cache.pos);
