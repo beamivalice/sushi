@@ -16,6 +16,7 @@ pub fn exportGpuTestHost() void {
             @import("server_state.zig").state_cell,
             @import("server_state.zig").refusal_tls,
             @import("metrics.zig").state_cell,
+            @import("metrics_history.zig").process_cell,
             @import("model_discovery.zig").stub_meta_cache_cell,
             @import("mcp_types.zig").thinking_watchdog_cell,
         };

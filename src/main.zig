@@ -14,7 +14,7 @@ const cli_error = @import("cli_error.zig");
 pub const log = @import("log.zig");
 const metrics_history = @import("metrics_history.zig");
 const version_mod = @import("version.zig");
-const update_mod = @import("update.zig");
+const host_http_call = @import("host_http_call.zig");
 
 // Keep frame-pointer unwinding active under `-Dstrip=true` (aarch64-macos ABI preserves x29 with zero DWARF)
 // so kernel profiling and pool/fault caller diagnostics work in stripped ReleaseFast binaries.
@@ -62,7 +62,7 @@ fn runCli(init: std.process.Init) !void {
     var args: []const []const u8 = args_list.items;
     // Runs after every other defer: an update asked for by /v1/update or the REPL replaces this process only once
     // the server has shut down the way a SIGTERM exit does.
-    defer update_mod.relaunchIfRequested(allocator, io, args);
+    defer host_http_call.updateRelaunchIfRequested(allocator, io, args);
 
     if (args.len == 1) {
         cli_dispatch.printUsage(io);
@@ -81,7 +81,7 @@ fn runCli(init: std.process.Init) !void {
 
 /// What every command's process sets up first, on its main thread before any other thread exists.
 pub fn initProcess(io: std.Io, uses_gpu: bool) void {
-    metrics_history.process.markStarted(io, io_util.nowMs(io));
+    metrics_history.process().markStarted(io, io_util.nowMs(io));
     if (std.c.getenv("HOME")) |home| pipeline_manifest.setRootFromHome(std.mem.span(home)) catch |e| log.warn("no pipeline manifest root: {s}\n", .{@errorName(e)});
 
     // Bound MLX's reclaimable buffer pool before anything can allocate. ONCE,
