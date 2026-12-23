@@ -76,7 +76,7 @@ pub const TestDomain = struct {
     root: []const u8,
     scoped_arch: ?[]const u8 = null,
     alias_group: ?[]const u8 = null,
-    compile_gib: u64 = 6,
+    compile_gib: u64 = 3,
     run_gib: u64 = 4,
     cut: bool = false,
     metallib: bool = true,
@@ -127,8 +127,8 @@ pub const PlannedStep = struct {
 
 pub const host_buckets = [_]HostBucket{
     .{ .name = "test-host-text", .root = "src/tests_host_text.zig", .needs_engine_deps = false, .compile_gib = 3, .run_gib = 2 },
-    .{ .name = "test-host-bills", .root = "src/tests_host_bills.zig", .has_arch_bills = true, .compile_gib = 9 },
-    .{ .name = "test-host-core", .root = "src/tests_host_core.zig", .needs_version = true, .needs_webui = true, .compile_gib = 5 },
+    .{ .name = "test-host-bills", .root = "src/tests_host_bills.zig", .has_arch_bills = true, .compile_gib = 4 },
+    .{ .name = "test-host-core", .root = "src/tests_host_core.zig", .needs_version = true, .needs_webui = true, .compile_gib = 3 },
 };
 
 const cooler_load_fault_tensor_tests = [_]TestRef{
@@ -145,7 +145,7 @@ pub const test_domains = [_]TestDomain{
         .name = "cooler",
         .root = "src/tests_cooler.zig",
         .cut = true,
-        .compile_gib = 8,
+        .compile_gib = 3,
         .lane = .pso,
         .steps = &.{
             .{ .name = "cooler-pool", .files = &.{"cooler_pool_test"}, .weight = 34 },
@@ -161,7 +161,7 @@ pub const test_domains = [_]TestDomain{
         .root = "src/tests_cooler_requests.zig",
         .alias_group = "test-cooler",
         .cut = true,
-        .compile_gib = 8,
+        .compile_gib = 3,
         .lane = .pso,
         .steps = &.{
             .{ .name = "cooler-held-requests", .files = &.{"cooler_held_requests_test"}, .weight = 24 },
@@ -176,7 +176,7 @@ pub const test_domains = [_]TestDomain{
         .name = "deepseek",
         .root = "src/tests_deepseek.zig",
         .scoped_arch = "dsv41",
-        .compile_gib = 10,
+        .compile_gib = 5,
         .run_gib = 9,
         .needs_bento = true,
         .steps = &.{
@@ -193,7 +193,7 @@ pub const test_domains = [_]TestDomain{
         .root = "src/tests_qwen.zig",
         .scoped_arch = "qwen4",
         .cut = true,
-        .compile_gib = 7,
+        .compile_gib = 4,
         .run_gib = 6,
         .steps = &.{
             .{ .name = "test-qwen-shared", .group = "test-qwen-core", .files = &.{ "qwen4/qwen4_shared", "qwen4/qwen4_hc", "qwen4/qwen4_hc_prefill_test", "qwen4/qwen4_trunk_stq_test" }, .holds_cut = false, .run_gib = 4, .weight = 34 },
@@ -216,7 +216,7 @@ pub const test_domains = [_]TestDomain{
         .name = "step5",
         .root = "src/tests_step5.zig",
         .scoped_arch = "step5",
-        .compile_gib = 8,
+        .compile_gib = 3,
         .run_gib = 3,
         .env = step5_tf32_off,
         .weight = 10,
@@ -229,7 +229,7 @@ pub const test_domains = [_]TestDomain{
         .name = "mistral5",
         .root = "src/tests_mistral5.zig",
         .scoped_arch = "mistral5",
-        .compile_gib = 8,
+        .compile_gib = 3,
         .run_gib = 3,
         .weight = 10,
         .steps = &.{
@@ -239,6 +239,7 @@ pub const test_domains = [_]TestDomain{
     .{
         .name = "kernels",
         .root = "src/tests_kernels.zig",
+        .compile_gib = 4,
         .run_gib = 4,
         .lane = .pso,
         .steps = &.{
@@ -249,10 +250,10 @@ pub const test_domains = [_]TestDomain{
             .{ .name = "test-kernels-route", .files = &.{"tensor/route_test"}, .run_gib = 3, .weight = 22 },
         },
     },
-    .{ .name = "generate", .root = "src/tests_generate.zig", .compile_gib = 10, .run_gib = 2, .weight = 14 },
-    .{ .name = "load", .root = "src/tests.zig", .compile_gib = 10, .run_gib = 7, .weight = 24 },
-    .{ .name = "server", .root = "src/tests_server.zig", .compile_gib = 12, .run_gib = 3, .weight = 32, .needs_version = true, .needs_webui = true },
-    .{ .name = "prefix-cache", .root = "src/tests_prefix_cache.zig", .run_gib = 2, .weight = 24 },
+    .{ .name = "generate", .root = "src/tests_generate.zig", .compile_gib = 4, .run_gib = 2, .weight = 14 },
+    .{ .name = "load", .root = "src/tests.zig", .compile_gib = 4, .run_gib = 7, .weight = 24 },
+    .{ .name = "server", .root = "src/tests_server.zig", .compile_gib = 5, .run_gib = 3, .weight = 32, .needs_version = true, .needs_webui = true },
+    .{ .name = "prefix-cache", .root = "src/tests_prefix_cache.zig", .compile_gib = 3, .run_gib = 2, .weight = 24 },
 };
 
 pub const alone_tests = [_]AloneTest{
@@ -288,7 +289,7 @@ const trellis_experts_kernels_nax_tests = [_]TestRef{
 pub const trellis_test_bins = [_]TrellisBin{
     .{
         .area = "experts",
-        .compile_gib = 4,
+        .compile_gib = 2,
         .run_gib = 6,
         .lane = .pso,
         .files = &.{ "expert_trellis_kernels_test", "expert_trellis", "rate_groups_test", "project_rows", "coop_rows2", "prefill_grid", "sorted_windows", "geometry_5120x2304_test" },

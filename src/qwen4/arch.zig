@@ -82,7 +82,7 @@ pub fn exportStateHooks() void {
 
 comptime {
     unit_call.verifySigs(qwen4_state.HookSigs, StateHooks);
-    if (!@import("build_options").host_tier) exportStateHooks();
+    if (!@import("build_options").host_tier and @import("../shared_cell.zig").isUnitOwner(.qwen4)) exportStateHooks();
 }
 
 fn loadState(self: *State, args: arch_handle.InitArgs) anyerror!?Trunk.ExpertStreamParts {

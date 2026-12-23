@@ -363,7 +363,7 @@ test "cooler contract: a streamed Qwen Cooler load decodes one row per forward, 
             try sv.initTiers(&ld, dir, 1 << 30);
             defer sv.deinit();
             sv.sch.queue_cap = 3;
-            const refused0 = route.refusals;
+            const refused0 = route.refusalCount();
             var f: u32 = 0;
             var first = try heldPrompt(a, ids, 1500, 0);
             defer first.deinit(a);
@@ -412,7 +412,7 @@ test "cooler contract: a streamed Qwen Cooler load decodes one row per forward, 
                 std.debug.print("cooler contract: a served request failed ({s})\n", .{e});
                 return error.RequestFailed;
             };
-            try testing.expectEqual(@as(u64, 0), route.refusals - refused0);
+            try testing.expectEqual(@as(u64, 0), route.refusalCount() - refused0);
         }
     }.run);
 }

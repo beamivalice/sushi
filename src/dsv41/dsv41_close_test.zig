@@ -349,21 +349,21 @@ test "dsv41 plans: the pipelines made for grouped DSpark ticks from the plans co
     };
     var every: Every = .{ .ticks = .{ .m = m, .gpa = testing.allocator, .reach = p.reach, .joined = p.joined }, .make = dedup_make };
     defer every.deinit();
-    core.dry_makes = true;
-    defer core.dry_makes = false;
+    core.testPtrs().dry_makes.* = true;
+    defer core.testPtrs().dry_makes.* = false;
     // The fewest rows a streamed load joins, then the load's own: at each, what `covering` (which `makeGroupPipelines`
     // runs) made must cover both `widest` and every split in `every.all`.
     for ([_]usize{ 3, 4, 5, 6, 7, p.joined }) |joined| {
         if (joined > p.joined) continue;
         var pass: dsv41_plan.GroupTicks = .{ .m = m, .gpa = testing.allocator, .reach = p.reach, .joined = joined };
         try pass.covering(dedup_make);
-        const made = core.pipelines;
+        const made = core.testPtrs().pipelines.*;
         const seen = every.seen;
         try pass.widest(dedup_make);
         try every.all(joined);
         try testing.expect(every.seen > seen);
-        errdefer std.debug.print("dsv41 plans: at {d} joined rows {d} ticks made {d} pipelines the load's pass left\n", .{ joined, every.seen - seen, core.pipelines - made });
-        try testing.expectEqual(made, core.pipelines);
+        errdefer std.debug.print("dsv41 plans: at {d} joined rows {d} ticks made {d} pipelines the load's pass left\n", .{ joined, every.seen - seen, core.testPtrs().pipelines.* - made });
+        try testing.expectEqual(made, core.testPtrs().pipelines.*);
     }
 }
 

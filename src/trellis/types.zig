@@ -8,8 +8,10 @@
 //! `qwen4.o`, `host.o`, `engine.o`, `bento*.o`, etc.) from compiling or cache-watching any
 //! heavy Trellis runtime implementation under `-Dunits=true`.
 const std = @import("std");
+const build_options = @import("build_options");
 const host = @import("tensor_host");
 const mlx = host.tensor;
+const host_side = @import("host_side.zig");
 const sources = @import("sushi_trellis_sources");
 const format = sources.format;
 const policy = sources.policy;
@@ -566,7 +568,69 @@ pub const TestBank = struct {
         alloc.free(self.suh);
         alloc.free(self.svh);
     }
+
+    pub fn tensors(self: *const TestBank) error{HostArrayRefused}![3]Arr {
+        return .{
+            try host_side.made(mlx.mlx_array_new_data(self.words.ptr, &[_]c_int{ @intCast(self.in / 16), @intCast(self.out / 16), @intCast(self.n) }, 3, .uint16)),
+            try host_side.made(mlx.mlx_array_new_data(self.suh.ptr, &[_]c_int{@intCast(self.in)}, 1, .float16)),
+            try host_side.made(mlx.mlx_array_new_data(self.svh.ptr, &[_]c_int{@intCast(self.out)}, 1, .float16)),
+        };
+    }
+
+    pub fn triple(self: *const TestBank, s: Stream) !Triple {
+        const raw = try self.tensors();
+        defer for (raw) |a| {
+            _ = mlx.mlx_array_free(a);
+        };
+        var t: Triple = .{ .w = mlx.mlx_array_new(), .s = mlx.mlx_array_new(), .b = mlx.mlx_array_new() };
+        try mlx.check(mlx.mlx_reshape(&t.w, raw[0], &[_]c_int{ 1, @intCast(self.in / 16), @intCast(self.out / 16), @intCast(self.n) }, 4, s));
+        try mlx.check(mlx.mlx_reshape(&t.s, raw[1], &[_]c_int{ 1, @intCast(self.in) }, 2, s));
+        try mlx.check(mlx.mlx_reshape(&t.b, raw[2], &[_]c_int{ 1, @intCast(self.out) }, 2, s));
+        return t;
+    }
+
+    pub fn dense(self: *const TestBank, alloc: std.mem.Allocator, dec: format.Decode) ![]f32 {
+        const w = try alloc.alloc(f32, self.in * self.out);
+        try remoteCall("linear_decodeDense", .{ alloc, self.words, self.suh, self.svh, self.in, self.out, self.n, dec, w });
+        return w;
+    }
+
+    pub fn twin(self: *const TestBank, alloc: std.mem.Allocator, dec: format.Decode, s: Stream) !Triple {
+        const w = try self.dense(alloc, dec);
+        const f = try host_side.made(mlx.mlx_array_new_data(w.ptr, &[_]c_int{ @intCast(self.in), @intCast(self.out) }, 2, .float32));
+        defer _ = mlx.mlx_array_free(f);
+        var t: Triple = .{ .w = mlx.mlx_array_new(), .s = mlx.mlx_array_new(), .b = mlx.mlx_array_new() };
+        try mlx.check(mlx.mlx_astype(&t.w, f, .bfloat16, s));
+        return t;
+    }
 };
+
+pub const COUNTED_BF16_ROWS_MAX: c_int = 4;
+pub const CountedKind = enum { thru, stored, f32_out, normed, pair };
+
+/// Cross-unit test-only flags owned by `trellis_test.o` under `build_options.test_seams`
+/// (zero bytes in production `test_seams = false` builds).
+pub const TestFlags = struct {
+    gemm_nax_failed: bool = false,
+    int8_prefill_force: ?bool = null,
+    int8_moe_force: ?bool = null,
+    routed_nax_off_override: ?bool = null,
+    prefill_calls: u64 = 0,
+    dense_i8_fast_force: ?bool = null,
+    dense_i8_decode_calls: usize = 0,
+    prepared_force: ?bool = null,
+    prefill_chains: u64 = 0,
+    nax_force: ?bool = null,
+    nax_geom_force: ?policy.NaxSplit = null,
+    down_prep_override: ?bool = null,
+};
+
+pub const test_flags_cell = host.tensor.shared_cell.SharedOwned(.trellis, TestFlags, "trellis_test_flags", .{});
+
+pub inline fn testFlags() *TestFlags {
+    comptime std.debug.assert(build_options.test_seams);
+    return test_flags_cell.get();
+}
 
 // ── Shared-trellis, riders-gated, fold-gated descriptors ─────────────────────────────────────────
 

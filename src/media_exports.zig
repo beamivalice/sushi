@@ -4,6 +4,7 @@
 //! Every exported signature is comptime-checked against `media_call.Sigs`, and every shared
 //! value-type layout is comptime-checked field-for-field via `media_types.assertIdenticalLayout`.
 const std = @import("std");
+const io_util = @import("io_util.zig");
 const mlx = @import("tensor.zig");
 const chat_mod = @import("text_chat.zig").chat;
 const model_mod = @import("model.zig");
@@ -121,7 +122,7 @@ pub const fns = struct {
         consumed_rows: usize,
         steps: mt.EncodeSteps,
     ) anyerror!*mt.MediaEncodeHandle {
-        return vision_queue.createMediaEncode(.{ .allocator = allocator, .io = io, .vision = vision_hooks }, target, d, consumed_rows, steps);
+        return vision_queue.createMediaEncode(.{ .allocator = allocator, .io = io_util.local(io), .vision = vision_hooks }, target, d, consumed_rows, steps);
     }
 
     pub fn mediaEncode_stepsLeft(handle: *const mt.MediaEncodeHandle) u32 {

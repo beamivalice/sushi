@@ -1,6 +1,9 @@
 //! The STQ/EXL3 encoder behind `bento`. Imports `sushi_trellis` for the codebooks and decoders.
 const std = @import("std");
 const host = @import("tensor_host");
+pub const unit_split = if (@hasDecl(host, "unit_split")) host.unit_split else struct {
+    pub const units_enabled: bool = false;
+};
 const cli_mod = @import("cli.zig");
 const sink_mod = @import("core/sink.zig");
 const qwen4_exports = @import("arch/qwen4_exports.zig");

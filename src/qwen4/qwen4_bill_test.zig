@@ -2310,10 +2310,10 @@ test "a rate-grouped Flash-Next prefill chunk bills every plane its widest layer
     const h: u64 = cfg.hidden_size;
     const i: u64 = cfg.moe_intermediate_size;
     const exl3 = @import("sushi_trellis");
-    const was_i8 = exl3.kernels.int8_prefill_force;
-    defer exl3.kernels.int8_prefill_force = was_i8;
-    const was_moe = exl3.kernels.int8_moe_force;
-    defer exl3.kernels.int8_moe_force = was_moe;
+    const was_i8 = exl3.kernels.int8PrefillForcePtr().*;
+    defer exl3.kernels.int8PrefillForcePtr().* = was_i8;
+    const was_moe = exl3.kernels.int8MoeForcePtr().*;
+    defer exl3.kernels.int8MoeForcePtr().* = was_moe;
     // On Cooler a resident bank writes one combined down plane (fits inside `fitted`); a streamed bank writes `pools + 1` planes.
     cfg.expert_streaming = true;
     const pools: u64 = @min(2 * cfg.expert_rate_groups, exl3.group_layout.max_groups);
@@ -2322,21 +2322,21 @@ test "a rate-grouped Flash-Next prefill chunk bills every plane its widest layer
     {
         const nax = exl3.device.forceMatrix(true);
         defer nax.end();
-        exl3.kernels.int8_prefill_force = true;
-        exl3.kernels.int8_moe_force = false;
+        exl3.kernels.int8PrefillForcePtr().* = true;
+        exl3.kernels.int8MoeForcePtr().* = false;
         try t.expectEqual(held, (prefillStreamBytesPerToken(&cfg) - prefillStreamBytesPerToken(&dense)) * rows);
-        exl3.kernels.int8_moe_force = true;
+        exl3.kernels.int8MoeForcePtr().* = true;
         try t.expectEqual(held_i8, (prefillStreamBytesPerToken(&cfg) - prefillStreamBytesPerToken(&dense)) * rows);
     }
     {
         const no_nax = exl3.device.forceMatrix(false);
         defer no_nax.end();
-        exl3.kernels.int8_prefill_force = true;
-        exl3.kernels.int8_moe_force = true;
+        exl3.kernels.int8PrefillForcePtr().* = true;
+        exl3.kernels.int8MoeForcePtr().* = true;
         try t.expectEqual(held, (prefillStreamBytesPerToken(&cfg) - prefillStreamBytesPerToken(&dense)) * rows);
     }
-    exl3.kernels.int8_prefill_force = false;
-    exl3.kernels.int8_moe_force = false;
+    exl3.kernels.int8PrefillForcePtr().* = false;
+    exl3.kernels.int8MoeForcePtr().* = false;
     try t.expectEqual(held, (prefillStreamBytesPerToken(&cfg) - prefillStreamBytesPerToken(&dense)) * rows);
     // Resident Cooler bank writes one combined down plane, staying inside the fitted gather-sort expansion.
     cfg.expert_streaming = false;

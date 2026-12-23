@@ -790,7 +790,8 @@ pub fn decodeImage(allocator: std.mem.Allocator, rgb: []const u8, src_h: u32, sr
 
 /// Release `step5_vl` `ModelConfig` for host/media tests (`arch/media.zig` `testConfig`).
 pub fn testConfig() model.ModelConfig {
-    return model_parse.parseConfigFromJson(std.testing.allocator, step5_fixtures.config) catch unreachable;
+    const a = if (@import("builtin").is_test) std.testing.allocator else std.heap.c_allocator;
+    return model_parse.parseConfigFromJson(a, step5_fixtures.config) catch unreachable;
 }
 
 test "step5 media: planPatches matches upstream Step3p7 / Step3VL sliding-window tiling" {

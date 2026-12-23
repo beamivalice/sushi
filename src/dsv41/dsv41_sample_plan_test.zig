@@ -120,9 +120,9 @@ test "dsv41 sample plan: every planned mix runs as one execution with pool parit
     const pool_was = core.poolGate();
     try core.closePool(.census);
     defer core.closePool(pool_was) catch {};
-    core.arena_check.byte = 0xFF;
-    defer core.arena_check.byte = null;
-    const hits = core.arena_check.hits;
+    core.testPtrs().arena_check_byte.* = 0xFF;
+    defer core.testPtrs().arena_check_byte.* = null;
+    const hits = core.testPtrs().arena_check_hits.*;
 
     var verdicts: usize = 0;
     for (all) |mix| for ([_]bool{ false, true }) |other| {
@@ -151,7 +151,7 @@ test "dsv41 sample plan: every planned mix runs as one execution with pool parit
         try expectSame(want, got);
     };
     try testing.expect(verdicts > 0);
-    try testing.expectEqual(hits, core.arena_check.hits);
+    try testing.expectEqual(hits, core.testPtrs().arena_check_hits.*);
 }
 
 test "dsv41 sample plan: forced tokens write in place under closed pool asking nothing (DSV41_STQ_TINY)" {
@@ -309,9 +309,9 @@ test "dsv41 sample plan: multi-slot batched verdicts run as ONE narrow execution
         const pool_was = core.poolGate();
         try core.closePool(.census);
         defer core.closePool(pool_was) catch {};
-        core.arena_check.byte = 0xFF;
-        defer core.arena_check.byte = null;
-        const hits = core.arena_check.hits;
+        core.testPtrs().arena_check_byte.* = 0xFF;
+        defer core.testPtrs().arena_check_byte.* = null;
+        const hits = core.testPtrs().arena_check_hits.*;
         const before = core.stats();
 
         var got: [max_slots]dsv41_dspark.Verdict = undefined;
@@ -333,7 +333,7 @@ test "dsv41 sample plan: multi-slot batched verdicts run as ONE narrow execution
         try testing.expectEqual(before.wide_executions, after.wide_executions);
         try testing.expectEqual(before.closed_asks, after.closed_asks);
         try testing.expectEqual(before.asks, after.asks);
-        try testing.expectEqual(hits, core.arena_check.hits);
+        try testing.expectEqual(hits, core.testPtrs().arena_check_hits.*);
         for (0..cs.n) |si| {
             try testing.expectEqual(want[si], got[si]);
             try testing.expectEqual(@as(usize, want[si].accepted), accepteds[si]);
@@ -365,9 +365,9 @@ test "dsv41 sample plan: batched verdict error before run.end cleans LazyVerdict
     const pool_was = core.poolGate();
     try core.closePool(.census);
     defer core.closePool(pool_was) catch {};
-    core.arena_check.byte = 0xFF;
-    defer core.arena_check.byte = null;
-    const hits = core.arena_check.hits;
+    core.testPtrs().arena_check_byte.* = 0xFF;
+    defer core.testPtrs().arena_check_byte.* = null;
+    const hits = core.testPtrs().arena_check_hits.*;
 
     var views: [3]mlx.mlx_array = @splat(mlx.mlx_array_new());
     defer for (&views) |v| if (v.ctx != null) {
@@ -406,14 +406,14 @@ test "dsv41 sample plan: batched verdict error before run.end cleans LazyVerdict
         dsv41_sched.evalGroupVerdicts(pack.loaded.xfm, &batch, &views, &segs, &verify_idx, true, &verdicts, &accepteds),
     );
     try testing.expect(!plan.arenaActive());
-    try testing.expectEqual(hits, core.arena_check.hits);
+    try testing.expectEqual(hits, core.testPtrs().arena_check_hits.*);
 
     // Fix slot 2 and verify the narrow arena recovers with zero PlanEscape on the next planned batched execution.
     _ = mlx.mlx_array_free(views[2]);
     views[2] = try sliceLogitsView(m, 4, 2);
     try dsv41_sched.evalGroupVerdicts(pack.loaded.xfm, &batch, &views, &segs, &verify_idx, true, &verdicts, &accepteds);
     try testing.expect(!plan.arenaActive());
-    try testing.expectEqual(hits, core.arena_check.hits);
+    try testing.expectEqual(hits, core.testPtrs().arena_check_hits.*);
 
     // Also verify explicit sample_plan.begin -> LazyVerdict.deinit() -> sample_plan.fail() cleanup before end().
     try testing.expect(try sample_plan.begin(m, .{ .entry = .verdict, .rows = 4, .suppress = true, .greedy = false }));
@@ -421,10 +421,10 @@ test "dsv41 sample plan: batched verdict error before run.end cleans LazyVerdict
     lv.deinit();
     sample_plan.fail(m);
     try testing.expect(!plan.arenaActive());
-    try testing.expectEqual(hits, core.arena_check.hits);
+    try testing.expectEqual(hits, core.testPtrs().arena_check_hits.*);
 
     try testing.expect(try sample_plan.begin(m, .{ .entry = .verdict, .rows = 2, .suppress = true, .greedy = true }));
     try sample_plan.end(m);
     try testing.expect(!plan.arenaActive());
-    try testing.expectEqual(hits, core.arena_check.hits);
+    try testing.expectEqual(hits, core.testPtrs().arena_check_hits.*);
 }

@@ -260,7 +260,7 @@ test "cooler contract: a Cooler load failed at the first checked MLX call of any
             return struct {
                 fn run(comptime C: type, dir: []const u8, _: []const u32) !void {
                     defer mlx.fault.disarm();
-                    defer mlx.fault.sites = .{};
+                    defer mlx.fault.sitesPtr().* = .{};
                     const shared = @import("arch/cooler_pipelines.zig");
                     var tmp = testing.tmpDir(.{ .iterate = true });
                     defer tmp.cleanup();
@@ -313,8 +313,8 @@ test "cooler contract: a Cooler load failed at the first checked MLX call of any
                             shared.shared().root_hook = null;
                             shared.forget();
                         };
-                        mlx.fault.sites = .{ .from = .root, .frames = load_sweep_frames.get(phase), .lasts = phase == .load };
-                        break :blk try mlx.sweepPoints(testing.allocator, &mlx.fault.sites, R{ .dir = dir, .phase = phase }, R.go);
+                        mlx.fault.sitesPtr().* = .{ .from = .root, .frames = load_sweep_frames.get(phase), .lasts = phase == .load };
+                        break :blk try mlx.sweepPoints(testing.allocator, mlx.fault.sitesPtr(), R{ .dir = dir, .phase = phase }, R.go);
                     };
                     defer testing.allocator.free(points);
                     try testing.expect(points.len > 0);
@@ -328,8 +328,8 @@ test "cooler contract: a Cooler load failed at the first checked MLX call of any
                         }
                         if (r.left) {
                             left += 1;
-                            mlx.fault.trace = true;
-                            defer mlx.fault.trace = false;
+                            mlx.fault.tracePtr().* = true;
+                            defer mlx.fault.tracePtr().* = false;
                             _ = try faultedLoad(C, dir, phase, k);
                         }
                     }

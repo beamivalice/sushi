@@ -120,7 +120,7 @@ fn columnRopeKernel(dec: exl3.Decode) !mlx.mlx_fast_metal_kernel {
 }
 
 pub fn columnRowsGeometry(in_dim: c_int, out_dim: c_int, rows: c_int, n: c_int, mode: Mode) RowsGeom {
-    return policy.rowsGeometry(in_dim, out_dim, rows, 1, n, mode, device.current(), facade.nax_force, facade.nax_geom_force, .{ .gemm_nax_failed = kernels.gemm_nax_failed, .smat_force = false });
+    return policy.rowsGeometry(in_dim, out_dim, rows, 1, n, mode, device.current(), facade.naxForcePtr().*, facade.naxGeomForcePtr().*, .{ .gemm_nax_failed = kernels.gemmNaxFailedPtr().*, .smat_force = false });
 }
 
 pub fn projectColumns(s: mlx.mlx_stream, x: mlx.mlx_array, trellis: mlx.mlx_array, suh: mlx.mlx_array, svh: mlx.mlx_array, tiles: kernels.TileView, mode: Mode) !mlx.mlx_array {
@@ -280,9 +280,9 @@ pub fn countedRowsMax(c: Counted) c_int {
 pub const Counted = types.Counted;
 
 /// Maximum rows served by direct-BF16 counted kernels (`X = .bfloat16`, `ROW_CAP = 4` in `sushi.metallib`).
-pub const COUNTED_BF16_ROWS_MAX: c_int = 4;
+pub const COUNTED_BF16_ROWS_MAX: c_int = types.COUNTED_BF16_ROWS_MAX;
 
-pub const CountedKind = enum { thru, stored, f32_out, normed, pair };
+pub const CountedKind = types.CountedKind;
 const CountedKey = struct { rows: RowsKey, kind: CountedKind };
 
 var rows_counted_cfgs: kernel_src.CfgCache(CountedKey, 128) = .{};

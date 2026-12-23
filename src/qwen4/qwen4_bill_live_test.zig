@@ -696,15 +696,15 @@ test "Flash-Next streamed: the 32 GB recipe's verdicts at --ssd-budget-gb 17 and
     {
         const nax = sushi_trellis.device.forceMatrix(true);
         defer nax.end();
-        const was_i8 = sushi_trellis.kernels.int8_prefill_force;
-        defer sushi_trellis.kernels.int8_prefill_force = was_i8;
-        const was_moe = sushi_trellis.kernels.int8_moe_force;
-        defer sushi_trellis.kernels.int8_moe_force = was_moe;
-        sushi_trellis.kernels.int8_prefill_force = true;
-        sushi_trellis.kernels.int8_moe_force = false;
+        const was_i8 = sushi_trellis.kernels.int8PrefillForcePtr().*;
+        defer sushi_trellis.kernels.int8PrefillForcePtr().* = was_i8;
+        const was_moe = sushi_trellis.kernels.int8MoeForcePtr().*;
+        defer sushi_trellis.kernels.int8MoeForcePtr().* = was_moe;
+        sushi_trellis.kernels.int8PrefillForcePtr().* = true;
+        sushi_trellis.kernels.int8MoeForcePtr().* = false;
         try t.expectEqual(fp16_bill, plan_at.needAt(17 * gib).?);
         try t.expectEqual(fp16_bill, plan_at.needAt(18 * gib).?);
-        sushi_trellis.kernels.int8_moe_force = true;
+        sushi_trellis.kernels.int8MoeForcePtr().* = true;
         try t.expectEqual(int8_moe_bill, plan_at.needAt(17 * gib).?);
         try t.expectEqual(int8_moe_bill, plan_at.needAt(18 * gib).?);
         if (nax_gate.verifyQmmNaxAvailable()) {
@@ -715,7 +715,7 @@ test "Flash-Next streamed: the 32 GB recipe's verdicts at --ssd-budget-gb 17 and
             try t.expectEqual(int8_moe_bill, plan_at.needAt(18 * gib).?);
             affine_int8.shared().override = false;
         }
-        sushi_trellis.kernels.int8_prefill_force = false;
+        sushi_trellis.kernels.int8PrefillForcePtr().* = false;
         try t.expectEqual(fp16_bill, plan_at.needAt(17 * gib).?);
         try t.expectEqual(fp16_bill, plan_at.needAt(18 * gib).?);
     }

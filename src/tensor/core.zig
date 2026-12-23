@@ -742,32 +742,72 @@ pub const fault = struct {
     var inner: pool_mod.FaultInjector = .{};
     /// Recording for a sweep by site (`mlx.sweepPoints`).
     pub var sites: mlx.FaultSites = .{};
+    var sites_ptr: *mlx.FaultSites = &sites;
+    var caller_bound: bool = false;
+
+    inline fn activeSites() *mlx.FaultSites {
+        return if (comptime build_options.test_seams) sites_ptr else &sites;
+    }
+
+    pub inline fn sitesPtr() *mlx.FaultSites {
+        bindSites();
+        return &sites;
+    }
+
+    pub fn bindRemoteSites(p: *mlx.FaultSites) void {
+        sites_ptr = p;
+    }
+
+    pub inline fn bindSites() void {
+        if (comptime build_options.test_seams and split.call_cooler_extern) {
+            if (!caller_bound) {
+                caller_bound = true;
+                const bind_fn = @extern(*const fn (*mlx.FaultSites) callconv(.c) void, .{ .name = "sushi_cooler_test_bind_fault_sites" });
+                bind_fn(&sites);
+            }
+        }
+    }
 
     pub fn arm(k: u64) void {
-        if (comptime split.call_cooler_extern) return cooler_call.callTyped("core_fault_arm", @TypeOf(arm), .{k});
-        inner.arm(&sites, k);
+        if (comptime split.call_cooler_extern) {
+            bindSites();
+            return cooler_call.callTyped("core_fault_arm", @TypeOf(arm), .{k});
+        }
+        inner.arm(activeSites(), k);
     }
 
     /// Refuses every ask until `disarm`, as a pool with nothing left does.
     pub fn armEvery() void {
-        if (comptime split.call_cooler_extern) return cooler_call.callTyped("core_fault_armEvery", @TypeOf(armEvery), .{});
-        inner.armEvery(&sites);
+        if (comptime split.call_cooler_extern) {
+            bindSites();
+            return cooler_call.callTyped("core_fault_armEvery", @TypeOf(armEvery), .{});
+        }
+        inner.armEvery(activeSites());
     }
 
     pub fn disarm() void {
-        if (comptime split.call_cooler_extern) return cooler_call.callTyped("core_fault_disarm", @TypeOf(disarm), .{});
-        inner.disarm(&sites);
+        if (comptime split.call_cooler_extern) {
+            bindSites();
+            return cooler_call.callTyped("core_fault_disarm", @TypeOf(disarm), .{});
+        }
+        inner.disarm(activeSites());
     }
 
     /// Refuses the buffer of the n-th ask at `p.site`, whatever order the asks come in.
     pub fn armAt(p: mlx.FaultSites.SitePoint) void {
-        if (comptime split.call_cooler_extern) return cooler_call.callTyped("core_fault_armAt", @TypeOf(armAt), .{p});
-        inner.armAt(&sites, p);
+        if (comptime split.call_cooler_extern) {
+            bindSites();
+            return cooler_call.callTyped("core_fault_armAt", @TypeOf(armAt), .{p});
+        }
+        inner.armAt(activeSites(), p);
     }
 
     pub fn armed() bool {
-        if (comptime split.call_cooler_extern) return cooler_call.callTyped("core_fault_armed", @TypeOf(armed), .{});
-        return inner.armed(&sites);
+        if (comptime split.call_cooler_extern) {
+            bindSites();
+            return cooler_call.callTyped("core_fault_armed", @TypeOf(armed), .{});
+        }
+        return inner.armed(activeSites());
     }
 
     /// Buffers the pool was asked for since the process began: the difference over a request is its sweep's length.
@@ -777,7 +817,7 @@ pub const fault = struct {
     }
 
     fn hit() bool {
-        return inner.hit(&sites);
+        return inner.hit(activeSites());
     }
 };
 
@@ -786,6 +826,10 @@ pub const poison = struct {
     pub var byte: ?u8 = null;
     /// Reused buffers handed out as they were: the open pass's predecessors still bound them.
     pub var skipped: u64 = 0;
+
+    pub inline fn bytePtr() *?u8 {
+        return testPtrs().poison_byte;
+    }
 
     /// Writes `b` over every free buffer, every pass having run. The bytes written.
     pub fn free(b: u8) usize {
@@ -1041,7 +1085,7 @@ fn freshFor(dtype: Dtype, shape: []const c_int, for_host: bool) Error!*Tensor {
             &refused_budget,
             &pool_refusals,
             &fault.inner,
-            &fault.sites,
+            fault.activeSites(),
             poison.byte,
             &poison.skipped,
         );
@@ -2153,6 +2197,50 @@ pub fn hostBytes(t: *const Tensor) Error![]u8 {
     return s.sched.hostBytes(t, dryOn(), refusal(), execEnv(s));
 }
 
+/// Cross-unit test-seam pointers into `cooler_test.o`'s private engine state (`build_options.test_seams` only).
+/// Zero symbols or storage exist in production (`test_seams == false`).
+pub const TestPtrs = struct {
+    sealed: *bool,
+    pipelines: *u64,
+    pipelines_late: *u64,
+    pool_refusals: *u64,
+    refused_wide: *?WideRefusal,
+    dry_makes: *bool,
+    kernel_prof_hook: *?bool,
+    fault_sites: *mlx.FaultSites,
+    poison_byte: *?u8,
+    arena_check_byte: *?u8,
+    arena_check_hits: *u64,
+    arena_mgr: *arena_mod.Manager,
+    into_taken: *?*const Store,
+};
+
+/// Returns direct pointers to the live Cooler unit's test-seam globals (whether local or in `cooler_test.o`).
+pub fn testPtrs() TestPtrs {
+    comptime std.debug.assert(build_options.test_seams);
+    if (comptime split.call_cooler_extern) {
+        const getter = @extern(*const fn (*TestPtrs) callconv(.c) void, .{ .name = "sushi_cooler_test_core_ptrs" });
+        var out: TestPtrs = undefined;
+        getter(&out);
+        return out;
+    }
+    return .{
+        .sealed = &sealed,
+        .pipelines = &pipelines,
+        .pipelines_late = &pipelines_late,
+        .pool_refusals = &pool_refusals,
+        .refused_wide = &refused_wide,
+        .dry_makes = &dry_makes,
+        .kernel_prof_hook = &kernel_prof_hook,
+        .fault_sites = &fault.sites,
+        .poison_byte = &poison.byte,
+        .arena_check_byte = &arena_check.byte,
+        .arena_check_hits = &arena_check.hits,
+        .arena_mgr = &arena_mgr,
+        .into_taken = &into_taken,
+    };
+}
+
 /// Test-only hooks for `src/tensor/core_test.zig`; empty in non-test builds so private engine state stays hidden.
 pub const test_hooks = if (build_options.test_seams) struct {
     pub fn externalEventAbort() ?ExternalEventAbort {
@@ -2176,7 +2264,7 @@ pub const test_hooks = if (build_options.test_seams) struct {
     }
 
     pub fn arenaMgrPtr() *arena_mod.Manager {
-        return &arena_mgr;
+        return testPtrs().arena_mgr;
     }
 
     pub fn peaksPtr() *pool_mod.PeakTracker {
@@ -2200,6 +2288,6 @@ pub const test_hooks = if (build_options.test_seams) struct {
     }
 
     pub fn intoTakenPtr() *?*const Store {
-        return &into_taken;
+        return testPtrs().into_taken;
     }
 } else struct {};

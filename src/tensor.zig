@@ -518,25 +518,28 @@ pub fn mlx_array_set(arr: *mlx_array, src: mlx_array) c_int {
 
 // Array info
 /// TEST-ONLY count of the array shape, size and dtype queries; a release build carries no counter.
-pub var query_count: u64 = 0;
+pub inline fn queryCount() u64 {
+    if (comptime !build_options.test_seams) return 0;
+    return test_state_cell.get().query_count;
+}
 
 pub inline fn mlx_array_ndim(arr: mlx_array) usize {
-    if (comptime build_options.test_seams) query_count += 1;
+    if (comptime build_options.test_seams) test_state_cell.get().query_count += 1;
     if (engine.isOurs(arr)) return engine.ndim(arr);
     return mlxDisabled("mlx_array_ndim", usize);
 }
 pub inline fn mlx_array_shape(arr: mlx_array) [*]const c_int {
-    if (comptime build_options.test_seams) query_count += 1;
+    if (comptime build_options.test_seams) test_state_cell.get().query_count += 1;
     if (engine.isOurs(arr)) return engine.shape(arr);
     return mlxDisabled("mlx_array_shape", [*]const c_int);
 }
 pub inline fn mlx_array_size(arr: mlx_array) usize {
-    if (comptime build_options.test_seams) query_count += 1;
+    if (comptime build_options.test_seams) test_state_cell.get().query_count += 1;
     if (engine.isOurs(arr)) return engine.size(arr);
     return mlxDisabled("mlx_array_size", usize);
 }
 pub inline fn mlx_array_dtype(arr: mlx_array) mlx_dtype {
-    if (comptime build_options.test_seams) query_count += 1;
+    if (comptime build_options.test_seams) test_state_cell.get().query_count += 1;
     if (engine.isOurs(arr)) return engine.dtypeOf(arr);
     return mlxDisabled("mlx_array_dtype", mlx_dtype);
 }
@@ -1298,6 +1301,9 @@ pub fn sweepPointsOf(gpa: std.mem.Allocator, sites: []const u64, lasts: bool) ![
 /// has its last at the fewer, and that point, or the first of a site one run never reached, may not fire.
 pub fn sweepSites(gpa: std.mem.Allocator, rec: *FaultSites, ctx: anytype, comptime run: fn (@TypeOf(ctx)) anyerror!void) ![]FaultSites.SitePoint {
     std.debug.assert(rec.from == .leaf);
+    if (comptime build_options.test_seams and unit_split.call_cooler_extern) {
+        if (rec == &engine.fault.sites) engine.fault.bindSites();
+    }
     var counts: [2]std.AutoArrayHashMapUnmanaged(u64, u64) = .{ .empty, .empty };
     defer for (&counts) |*c| c.deinit(gpa);
     const Pass = struct {
@@ -1348,6 +1354,9 @@ pub fn sweepSites(gpa: std.mem.Allocator, rec: *FaultSites, ctx: anytype, compti
 /// `fault.sites`), none failed, and returns their `sweepPointsOf`. `run` must make the same calls in the same order each
 /// time; the sweep proves it, as every armed point must fire.
 pub fn sweepPoints(gpa: std.mem.Allocator, rec: *FaultSites, ctx: anytype, comptime run: fn (@TypeOf(ctx)) anyerror!void) ![]u64 {
+    if (comptime build_options.test_seams and unit_split.call_cooler_extern) {
+        if (rec == &engine.fault.sites) engine.fault.bindSites();
+    }
     var list: std.ArrayList(u64) = .empty;
     defer list.deinit(gpa);
     const Root = struct {
@@ -1499,48 +1508,79 @@ test "a fault's recording fails no call and tells a call's site by its callers" 
     try std.testing.expect(rec.list == null);
 }
 
+pub const TestState = struct {
+    fault_remaining: u64 = 0,
+    fault_fired: bool = false,
+    fault_trace: bool = false,
+    fault_sites: FaultSites = .{},
+    latch_remaining: u64 = 0,
+    latch_msg: [*:0]const u8 = LATCH_FAULT_MSG.ptr,
+    latch_fired: bool = false,
+    query_count: u64 = 0,
+};
+
+pub const test_state_cell = if (build_options.test_seams)
+    shared_cell.SharedOwned(.cooler, TestState, "tensor_test_state", .{})
+else
+    struct {
+        pub const is_shared_cell: bool = false;
+        pub inline fn keep() void {}
+    };
+
 pub const fault = struct {
-    var remaining: u64 = 0; // 0 = disarmed
-    var fired: bool = false;
     /// Print the stack of the call the fault fails, so a sweep that finds a leak names the op.
-    pub var trace: bool = false;
+    pub inline fn tracePtr() *bool {
+        comptime std.debug.assert(build_options.test_seams);
+        return &test_state_cell.get().fault_trace;
+    }
     /// Recording for a sweep by site (`sweepPoints`).
-    pub var sites: FaultSites = .{};
+    pub inline fn sitesPtr() *FaultSites {
+        comptime std.debug.assert(build_options.test_seams);
+        return &test_state_cell.get().fault_sites;
+    }
 
     /// Fail the k-th checked call from here (k >= 1). `arm(0)` is a no-op arm.
     pub fn arm(k: u64) void {
-        remaining = k;
-        fired = false;
-        sites.armed();
+        if (comptime !build_options.test_seams) return;
+        const st = test_state_cell.get();
+        st.fault_remaining = k;
+        st.fault_fired = false;
+        st.fault_sites.armed();
     }
     pub fn disarm() void {
-        remaining = 0;
-        sites.disarmed();
+        if (comptime !build_options.test_seams) return;
+        const st = test_state_cell.get();
+        st.fault_remaining = 0;
+        st.fault_sites.disarmed();
     }
     pub fn armed() bool {
-        return remaining != 0;
+        if (comptime !build_options.test_seams) return false;
+        return test_state_cell.get().fault_remaining != 0;
     }
     /// Did the armed fault actually fire? False means the call under test
     /// returned before reaching its k-th checked op — an assertion the test
     /// needs, or the sweep silently stops covering anything.
     pub fn didFire() bool {
-        return fired;
+        if (comptime !build_options.test_seams) return false;
+        return test_state_cell.get().fault_fired;
     }
     fn hit() bool {
-        switch (sites.take()) {
+        if (comptime !build_options.test_seams) return false;
+        const st = test_state_cell.get();
+        switch (st.fault_sites.take()) {
             .noted, .pass => return false,
             .fail => {
-                fired = true;
-                if (trace) std.debug.dumpCurrentStackTrace(.{});
+                st.fault_fired = true;
+                if (st.fault_trace) std.debug.dumpCurrentStackTrace(.{});
                 return true;
             },
             .count => {},
         }
-        if (remaining == 0) return false;
-        remaining -= 1;
-        if (remaining != 0) return false;
-        fired = true;
-        if (trace) std.debug.dumpCurrentStackTrace(.{});
+        if (st.fault_remaining == 0) return false;
+        st.fault_remaining -= 1;
+        if (st.fault_remaining != 0) return false;
+        st.fault_fired = true;
+        if (st.fault_trace) std.debug.dumpCurrentStackTrace(.{});
         return true;
     }
 };
@@ -1550,30 +1590,33 @@ pub const fault = struct {
 /// must drop before returning.
 const LATCH_FAULT_MSG = "injected latching mlx-c raise (test only)";
 const LATCH_MEMORY_FAULT_MSG = "[METAL] Command buffer execution failed: Insufficient Memory (injected latching raise, test only)";
-var latch_remaining: u64 = 0;
-var latch_msg: [*:0]const u8 = LATCH_FAULT_MSG.ptr;
-var latch_fired = false;
 
 fn latchFaultHit() bool {
-    if (latch_remaining == 0) return false;
-    latch_remaining -= 1;
-    if (latch_remaining != 0) return false;
-    latch_fired = true;
+    if (comptime !build_options.test_seams) return false;
+    const st = test_state_cell.get();
+    if (st.latch_remaining == 0) return false;
+    st.latch_remaining -= 1;
+    if (st.latch_remaining != 0) return false;
+    st.latch_fired = true;
     return true;
 }
 
 pub fn armLatchingFaultForTest(k: u64) void {
-    latch_remaining = k;
-    latch_fired = false;
-    latch_msg = LATCH_FAULT_MSG.ptr;
+    if (comptime !build_options.test_seams) return;
+    const st = test_state_cell.get();
+    st.latch_remaining = k;
+    st.latch_fired = false;
+    st.latch_msg = LATCH_FAULT_MSG.ptr;
 }
 /// `armLatchingFaultForTest` whose raise is a Metal out-of-memory.
 pub fn armLatchingMemoryFaultForTest(k: u64) void {
+    if (comptime !build_options.test_seams) return;
     armLatchingFaultForTest(k);
-    latch_msg = LATCH_MEMORY_FAULT_MSG.ptr;
+    test_state_cell.get().latch_msg = LATCH_MEMORY_FAULT_MSG.ptr;
 }
 pub fn latchingFaultFiredForTest() bool {
-    return latch_fired;
+    if (comptime !build_options.test_seams) return false;
+    return test_state_cell.get().latch_fired;
 }
 
 pub fn check(ret: c_int) !void {
@@ -1581,7 +1624,7 @@ pub fn check(ret: c_int) !void {
     if (ret != 0) return error.TensorError;
     if (comptime build_options.test_seams) {
         if (latchFaultHit()) {
-            latchMlxError(latch_msg, null);
+            latchMlxError(test_state_cell.get().latch_msg, null);
             return error.TensorError;
         }
     }

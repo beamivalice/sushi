@@ -623,9 +623,9 @@ const LentSweep = struct {
     fn sweepSites(self: *LentSweep, comptime F: type, name: []const u8) !void {
         const a = testing.allocator;
         try self.start();
-        F.sites = .{ .lasts = false };
-        defer F.sites = .{};
-        const ks = try mlx.sweepPoints(a, &F.sites, self, run);
+        F.sitesPtr().* = .{ .lasts = false };
+        defer F.sitesPtr().* = .{};
+        const ks = try mlx.sweepPoints(a, F.sitesPtr(), self, run);
         defer a.free(ks);
         try self.check("nothing", 0);
         for (ks) |k| {
@@ -2274,7 +2274,8 @@ test "cooler contract: a speculative request's growth commit, less its resident 
 /// one token long, and its cache must be bound at the request's end like any other.
 fn oneTokenRequestHeld(comptime Q: type, cooler: bool) !void {
     try mlx.requireGpu();
-    const was_enabled = mlx.engine.enabled;
+    const was_enabled = mlx.engine.isEnabled();
+    _ = mlx.engine.setEnabled(cooler);
     mlx.engine.enabled = cooler;
     defer test_support.restoreEngine(was_enabled);
     const a = testing.allocator;

@@ -967,8 +967,8 @@ pub fn testCase10() !void {
         try t.expect(rowsGeometryFor(1024, 16384, 1, 1, 64, true).nsplit > 1);
         try t.expect(rowsGeometryFor(3072, 120832, 1, 1, 64, true).nsplit > 1);
         // Non-divisible k_slice falls back to UNR=1 cleanly.
-        pr.nax_geom_force = .{ .kph = 4, .nsplit = 3 };
-        defer pr.nax_geom_force = null;
+        pr.naxGeomForcePtr().* = .{ .kph = 4, .nsplit = 3 };
+        defer pr.naxGeomForcePtr().* = null;
         try t.expectEqual(@as(c_int, 1), rowsGeometryFor(192, 256, 1, 1, 96, true).unr);
         try t.expectEqual(@as(c_int, 2), rowsGeometryFor(384, 256, 1, 1, 96, true).unr);
     }
@@ -1665,8 +1665,8 @@ pub fn testCase14() !void {
         try checkFlashNextParity(t.allocator, es, 2560, 13312, 96, .bfloat16, .{ 12288, 12800, 13312 }, 3, 0x9403, &full_rows, &full_dyn);
         try checkFlashNextParity(t.allocator, es, 2560, 13312, 64, .float16, .{ 12288, 12800, 13312 }, 3, 0x9413, &full_rows, &.{});
         {
-            pr.nax_geom_force = .{ .kph = 2, .nsplit = 1 };
-            defer pr.nax_geom_force = null;
+            pr.naxGeomForcePtr().* = .{ .kph = 2, .nsplit = 1 };
+            defer pr.naxGeomForcePtr().* = null;
             try checkFlashNextParity(t.allocator, es, 2560, 256, 96, .bfloat16, null, 1, 0x9404, &full_rows, &full_dyn);
             try checkFlashNextParity(t.allocator, es, 2560, 256, 64, .float16, null, 1, 0x9414, &full_rows, &.{});
         }
@@ -1786,9 +1786,9 @@ pub fn testCase16() !void {
             try t.expect(!rowsGeometry(vh[0], vh[1], 24, 1, 32, lm_mode).nax);
             try t.expect(!rowsGeometry(vh[0], vh[1], 8, 1, 32, lm_mode).nax);
         }
-        const prev_i8 = kernels.int8_prefill_force;
-        defer kernels.int8_prefill_force = prev_i8;
-        kernels.int8_prefill_force = false;
+        const prev_i8 = kernels.int8PrefillForcePtr().*;
+        defer kernels.int8PrefillForcePtr().* = prev_i8;
+        kernels.int8PrefillForcePtr().* = false;
         const in_d: c_int = 3072;
         const out_d: c_int = 120832;
         const rows_v: c_int = 24;
@@ -2066,8 +2066,8 @@ pub fn testCase19() !void {
         try checkFlashNextParity(t.allocator, es, 2048, 9216, 80, .bfloat16, .{ 4096, 8192, 9216 }, 3, 0xa304, &smat_rows, &smat_dyn);
         try checkFlashNextParity(t.allocator, es, 4096, 2048, 80, .bfloat16, null, 1, 0xa305, &smat_rows, &.{});
         try checkFlashNextParity(t.allocator, es, 2048, 12288, 96, .bfloat16, null, 1, 0xa306, &smat_rows, &.{});
-        pr.nax_geom_force = .{ .kph = 1, .nsplit = 1 };
-        defer pr.nax_geom_force = null;
+        pr.naxGeomForcePtr().* = .{ .kph = 1, .nsplit = 1 };
+        defer pr.naxGeomForcePtr().* = null;
         try checkFlashNextParity(t.allocator, es, 2560, 256, 80, .bfloat16, null, 1, 0xa307, &smat_rows, &smat_dyn);
     }
 
@@ -2548,8 +2548,8 @@ pub fn testCase20() !void {
             defer _ = mlx.mlx_array_free(freqs);
 
             for ([_]c_int{ 1, 4 }) |kph| {
-                pr.nax_geom_force = .{ .kph = kph, .nsplit = 1 };
-                defer pr.nax_geom_force = null;
+                pr.naxGeomForcePtr().* = .{ .kph = kph, .nsplit = 1 };
+                defer pr.naxGeomForcePtr().* = null;
                 for ([_]c_int{ 2, 9 }) |rows| {
                     var pos_h: [9]i32 = undefined;
                     for (pos_h[0..@intCast(rows)], 0..) |*p, i| p.* = @intCast(i + 3);
@@ -2869,8 +2869,8 @@ pub fn testCase22() !void {
     try t.expectEqual(Row32Route.fallback, row32I8Route(5120, 1280, 65, 1, 80, .bfloat16, mode_on, dec, true));
     try t.expect(!segmentedRow32I8Fits(5120, 1792, .{ 1280, 1792, 1792 }, 65, 80, .bfloat16, mode_on, dec, true));
     {
-        pr.nax_force = false;
-        defer pr.nax_force = null;
+        pr.naxForcePtr().* = false;
+        defer pr.naxForcePtr().* = null;
         try t.expectEqual(Row32Route.fallback, row32I8Route(5120, 1280, 24, 1, 80, .bfloat16, mode_on, dec, true));
     }
     // 5. Column-slice TileView validation for sushi_trellis_dense_row32_i8_columns (bounds, alignment, full input range).
@@ -2970,9 +2970,9 @@ pub fn testCase25() !void {
     off.thru_bf16 = true;
     try t.expectEqual(Row32Route.fallback, row32I8Route(2048, 2048, 40, 1, 64, .bfloat16, off, dec, true));
     try t.expectEqual(Row32Route.fallback, row32I8Route(2048, 2048, 40, 1, 64, .bfloat16, mode, dec, false));
-    const prev = pr.nax_geom_force;
-    pr.nax_geom_force = .{ .kph = 1, .nsplit = 1 };
-    defer pr.nax_geom_force = prev;
+    const prev = pr.naxGeomForcePtr().*;
+    pr.naxGeomForcePtr().* = .{ .kph = 1, .nsplit = 1 };
+    defer pr.naxGeomForcePtr().* = prev;
     try t.expectEqual(Row32Route.fallback, row32I8Route(2048, 2048, 40, 1, 64, .bfloat16, mode, dec, true));
 }
 

@@ -2222,15 +2222,15 @@ test "pipelines: takeWarmMarker, recordWarmMarker, vision markers, and addCommon
 test "addRecipeEnv invalidates manifest digest when routed_nax_off toggles" {
     const t = std.testing;
     const kernels = @import("sushi_trellis").kernels;
-    const prev = kernels.routed_nax_off_override;
-    defer kernels.routed_nax_off_override = prev;
+    const prev = kernels.routedNaxOffOverridePtr().*;
+    defer kernels.routedNaxOffOverridePtr().* = prev;
 
-    kernels.routed_nax_off_override = false;
+    kernels.routedNaxOffOverridePtr().* = false;
     var d_on: manifest.Digest = .{};
     addRecipeEnv(&d_on);
     const h_on = d_on.hex();
 
-    kernels.routed_nax_off_override = true;
+    kernels.routedNaxOffOverridePtr().* = true;
     var d_off: manifest.Digest = .{};
     addRecipeEnv(&d_off);
     try t.expect(!std.mem.eql(u8, &h_on, &d_off.hex()));

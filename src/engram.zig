@@ -1715,8 +1715,17 @@ pub const Prefetch = struct {
         return fromNodeConst(node).ended.load(.acquire);
     }
 
-    /// Tests: total `Prefetch.startWithPool` jobs started in this process.
-    pub var starts_for_test: std.atomic.Value(u64) = .init(0);
+    /// Tests: total `Prefetch.startWithPool` jobs started in this process (shared across `engram_test.o`).
+    pub const starts_for_test_cell = if (build_options.test_seams)
+        @import("shared_cell.zig").SharedOwned(.engram, std.atomic.Value(u64), "engram_prefetch_starts_for_test", .init(0))
+    else
+        struct {
+            pub inline fn keep() void {}
+        };
+    pub inline fn startsForTest() *std.atomic.Value(u64) {
+        comptime std.debug.assert(build_options.test_seams);
+        return starts_for_test_cell.get();
+    }
 
     /// `ids` is `[len][tables.len][nc]` row ids (`Hash.rows`).
     pub const Spec = engram_types.PrefetchSpec;
@@ -1838,7 +1847,7 @@ pub const Prefetch = struct {
             .heartbeat_ns = if (pool) |p| p.heartbeat_ns else default_heartbeat_ns,
             .timeout_ns = if (pool) |p| p.timeout_ns else default_timeout_ns,
         };
-        if (comptime build_options.test_seams) _ = starts_for_test.fetchAdd(1, .monotonic);
+        if (comptime build_options.test_seams) _ = startsForTest().fetchAdd(1, .monotonic);
         if (pool) |p| {
             if (priority) ReadPool.markPriority(&self.pf_node);
             if (p.submitPrefetch(&self.pf_node)) return self;

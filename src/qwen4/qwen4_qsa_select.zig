@@ -4136,10 +4136,10 @@ test "qsa score simd: Cooler sealed path compiles 0 late pipelines off-NAX" {
         built += 1;
     }
 
-    const was_sealed = core.sealed;
-    core.sealed = true;
+    const was_sealed = core.testPtrs().sealed.*;
+    core.testPtrs().sealed.* = true;
     defer {
-        core.sealed = was_sealed;
+        core.testPtrs().sealed.* = was_sealed;
         mlx.engine.late_names.clear();
     }
     const late0 = mlx.engine.latePipelines();

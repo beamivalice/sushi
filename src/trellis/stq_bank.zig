@@ -340,9 +340,9 @@ pub fn makeIdentityBf16(gpa: std.mem.Allocator, s: mlx.mlx_stream, in: usize) !A
 
 /// Decodes `b` to a dense BF16 `[out, in]` using a pre-built `[in, in]` BF16 identity matrix.
 pub fn decodeDenseWithEye(s: mlx.mlx_stream, b: Bank, eye_bf16: Arr) anyerror!Arr {
-    const was_i8 = kernels.int8_prefill_force;
-    kernels.int8_prefill_force = false;
-    defer kernels.int8_prefill_force = was_i8;
+    const was_i8 = kernels.int8PrefillForcePtr().*;
+    kernels.int8PrefillForcePtr().* = false;
+    defer kernels.int8PrefillForcePtr().* = was_i8;
     // Row i of the product is column i of W: [in, out] = Wᵀ, exact in BF16 (one term a sum).
     const wt = try trunk.matmul(s, eye_bf16, b.w, b.suh, b.svh, b.dec, false);
     defer _ = mlx.mlx_array_free(wt);

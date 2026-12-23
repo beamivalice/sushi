@@ -410,9 +410,22 @@ pub const fns = struct {
     pub const trunk_matmulThruBf16Stored = trunk.matmulThruBf16Stored;
     pub const trunk_matmulThruBf16Swiglu = trunk.matmulThruBf16Swiglu;
     pub const trunk_matmulThruBf16With = trunk.matmulThruBf16With;
-    pub fn trunk_sharedProject(s: Stream, x: Arr, sh: types.LinearShared, dec: format.Decode, outs: []Arr, wide: bool) anyerror!bool {
-        return trunk.sharedProject(s, x, types.bitReinterpret(linear.Shared, sh), dec, outs, wide);
-    }
+    pub const trunk_sharedProject = blk: {
+        break :blk struct {
+            fn call(s: Stream, x: Arr, sh: types.LinearShared, dec: format.Decode, outs: []Arr, wide: bool) anyerror!bool {
+                return trunk.sharedProject(s, x, types.bitReinterpret(linear.Shared, sh), dec, outs, wide);
+            }
+        }.call;
+    };
+
+    pub const kernels_gemmGridYx = kernels.gemmGridYx;
+    pub const project_rows_columnRowsGeometry = project_rows_dispatch.columnRowsGeometry;
+    pub const project_rows_countedKernelFits = project_rows_dispatch.countedKernelFits;
+    pub const project_rows_dynRowsFits = project_rows_dispatch.dynRowsFits;
+    pub const project_rows_ropeKernelFits = project_rows_dispatch.ropeKernelFits;
+    pub const rate_groups_foldLaunchCount = rate_groups.foldLaunchCount;
+    pub const rate_groups_foldedCount = rate_groups.foldedCount;
+    pub const rate_groups_routedNaxPrecheck = rate_groups.routedNaxPrecheck;
 };
 
 pub fn exportAll() void {

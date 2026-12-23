@@ -37,8 +37,8 @@ pub fn tileViewFitsRow32(tiles: kernels.TileView, it_stride: c_int, ot_stride: c
 }
 
 pub fn projectColumnsI8Serves(x: mlx.mlx_array, trellis: mlx.mlx_array, suh: mlx.mlx_array, svh: mlx.mlx_array, tiles: kernels.TileView, mode: Mode) bool {
-    if (!mode.i8_row32 or mode.thru_bf16 or facade.dyn_rows or facade.nax_geom_force != null) return false;
-    if (facade.nax_force) |f| if (!f) return false;
+    if (!mode.i8_row32 or mode.thru_bf16 or facade.dyn_rows or facade.naxGeomForcePtr().* != null) return false;
+    if (facade.naxForcePtr().*) |f| if (!f) return false;
     const xs = mlx.getShape(x);
     const ts = mlx.getShape(trellis);
     if (xs.len != 2 or ts.len != 4 or ts[0] != 1) return false;
@@ -89,8 +89,8 @@ pub fn row32I8Route(
     int8_nax_on: bool,
 ) Row32Route {
     if (rows <= ROWS_NAX_BF16_MAX) return .below_row32;
-    if (!mode.i8_row32 or mode.thru_bf16 or facade.nax_geom_force != null or !int8_nax_on) return .fallback;
-    if (facade.nax_force) |f| if (!f) return .fallback;
+    if (!mode.i8_row32 or mode.thru_bf16 or facade.naxGeomForcePtr().* != null or !int8_nax_on) return .fallback;
+    if (facade.naxForcePtr().*) |f| if (!f) return .fallback;
     if (groups < 1 or rows > policy.NAX_ROWS_MAX or ((facade.dyn_rows or rows > ROW32_I8_MAX) and groups != 1)) return .fallback;
     if (in_dim <= 0 or @rem(in_dim, 128) != 0 or out_dim <= 0 or @rem(out_dim, 128) != 0) return .fallback;
     switch (x_dt) {

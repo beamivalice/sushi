@@ -326,7 +326,7 @@ test "cooler contract: a served Qwen turn that leaves the last turn's text betwe
             var sv: Served = undefined;
             try sv.initTiers(ld, dir, 1 << 30);
             defer sv.deinit();
-            const refused0 = route.refusals;
+            const refused0 = route.refusalCount();
             var f: u32 = 0;
             var first = try heldPrompt(a, ids, 1500, 0);
             defer first.deinit(a);
@@ -352,7 +352,7 @@ test "cooler contract: a served Qwen turn that leaves the last turn's text betwe
             var got = try sv.request(next.items, 16, &f);
             defer got.deinit(a);
             try testing.expect(sv.reused > 0 and sv.reused < first.items.len + reply.items.len);
-            try testing.expectEqual(@as(u64, 0), route.refusals - refused0);
+            try testing.expectEqual(@as(u64, 0), route.refusalCount() - refused0);
         }
     }.run);
 }
@@ -431,8 +431,8 @@ test "cooler contract: a served Qwen conversation of takeovers, partial, regener
             try sv.initTiers(ld, dir, ram);
             defer sv.deinit();
             const poison: ?u8 = if (taken) 0xFF else null;
-            mlx.engine.poison.byte = poison;
-            defer mlx.engine.poison.byte = null;
+            mlx.engine.poison.bytePtr().* = poison;
+            defer mlx.engine.poison.bytePtr().* = null;
             var f: u32 = 0;
             const fits_was = sv.sch.services.admission.fits;
             defer sv.sch.services.admission.fits = fits_was;
@@ -617,8 +617,8 @@ test "cooler contract: a served speculative Qwen conversation of takeovers, part
             try sv.initTiers(ld, dir, 1 << 30);
             defer sv.deinit();
             const poison: ?u8 = if (taken) 0xFF else null;
-            mlx.engine.poison.byte = poison;
-            defer mlx.engine.poison.byte = null;
+            mlx.engine.poison.bytePtr().* = poison;
+            defer mlx.engine.poison.bytePtr().* = null;
             var f: u32 = 0;
             const fits_was = sv.sch.services.admission.fits;
             defer sv.sch.services.admission.fits = fits_was;
@@ -1014,8 +1014,8 @@ test "cooler contract: a served Qwen turn that shares part of the last turn's RA
         fn conversation(ld: *Load, dir: []const u8, ids: []const u32, taken: bool, reused: *u32, entries: *usize, refused: *u64) !std.ArrayList(u32) {
             const a = testing.allocator;
             const route = @import("tensor/route.zig");
-            const refused0 = route.refusals;
-            defer refused.* = route.refusals - refused0;
+            const refused0 = route.refusalCount();
+            defer refused.* = route.refusalCount() - refused0;
             var sv: Served = undefined;
             try sv.initTiers(ld, dir, 1 << 30);
             defer sv.deinit();

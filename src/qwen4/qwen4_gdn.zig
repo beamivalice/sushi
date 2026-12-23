@@ -5958,9 +5958,9 @@ test "GDN direct fixed-ring writes eliminate copy_into, preserve snapshots, and 
     }
 
     // Subtest A: 4 decode steps ping-pong conv_fixed/ssm_fixed with ZERO copy_into dispatches.
-    const old_prof = core.kernel_prof_hook;
-    core.kernel_prof_hook = true;
-    defer core.kernel_prof_hook = old_prof;
+    const old_prof = core.testPtrs().kernel_prof_hook.*;
+    core.testPtrs().kernel_prof_hook.* = true;
+    defer core.testPtrs().kernel_prof_hook.* = old_prof;
     try mlx.check(mlx.mlx_synchronize(s));
     core.resetKernelProfile();
 
@@ -6436,9 +6436,9 @@ test "GDN packed-ab direct_ab ring: hv=32 zero copy_into, 2-round rollback parit
         _ = mlx.mlx_array_free(yw);
     }
 
-    const old_prof = core.kernel_prof_hook;
-    core.kernel_prof_hook = true;
-    defer core.kernel_prof_hook = old_prof;
+    const old_prof = core.testPtrs().kernel_prof_hook.*;
+    core.testPtrs().kernel_prof_hook.* = true;
+    defer core.testPtrs().kernel_prof_hook.* = old_prof;
 
     // 3 consecutive verify rounds (accepted = 0, 2, 3 = verify_len-1) with sentinel-poisoned spec_ab_fixed.
     const sent_val = try mlx.newFloat(-7.5);

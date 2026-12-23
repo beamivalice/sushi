@@ -1020,10 +1020,10 @@ test "step5 attn: sushi_step5_attn_merge compiles one PSO across varying split c
     try api.eval(w0);
     try api.eval(w1);
 
-    const was_sealed = core.sealed;
-    core.sealed = true;
+    const was_sealed = core.testPtrs().sealed.*;
+    core.testPtrs().sealed.* = true;
     defer {
-        core.sealed = was_sealed;
+        core.testPtrs().sealed.* = was_sealed;
         api.engine.late_names.clear();
     }
     const late0 = api.engine.latePipelines();

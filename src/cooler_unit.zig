@@ -556,17 +556,42 @@ const cooler_cells = .{
 
 fn keepShared() callconv(.c) void {
     shared_cell.keepAll(cooler_cells);
+    if (comptime @import("build_options").test_seams) tensor.test_state_cell.keep();
+}
+
+fn exportCoreTestPtrs(out: *core.TestPtrs) callconv(.c) void {
+    out.* = core.testPtrs();
+}
+
+fn exportBindFaultSites(p: *tensor.FaultSites) callconv(.c) void {
+    core.fault.bindRemoteSites(p);
+}
+
+fn exportKernelTestPtrs(out: *@import("tensor/kernel.zig").TestPtrs) callconv(.c) void {
+    out.* = @import("tensor/kernel.zig").testPtrs();
+}
+
+pub fn exportAll() void {
+    comptime {
+        verifyExports();
+        shared_cell.validateRegistry(cooler_cells);
+        for (cooler_cells) |Cell| {
+            _ = &Cell.keep;
+        }
+        if (unit_split.export_cooler) {
+            tensor.exportAllRouted();
+            unit_call.exportAllHashed("sushi_cooler_", fns);
+            @export(&keepShared, .{ .name = "sushi_cooler_keep_shared", .visibility = .hidden });
+            if (@import("build_options").test_seams) {
+                _ = &tensor.test_state_cell.keep;
+                @export(&exportCoreTestPtrs, .{ .name = "sushi_cooler_test_core_ptrs", .visibility = .hidden });
+                @export(&exportBindFaultSites, .{ .name = "sushi_cooler_test_bind_fault_sites", .visibility = .hidden });
+                @export(&exportKernelTestPtrs, .{ .name = "sushi_cooler_test_kernel_ptrs", .visibility = .hidden });
+            }
+        }
+    }
 }
 
 comptime {
-    verifyExports();
-    shared_cell.validateRegistry(cooler_cells);
-    for (cooler_cells) |Cell| {
-        _ = &Cell.keep;
-    }
-    if (unit_split.export_cooler) {
-        tensor.exportAllRouted();
-        unit_call.exportAllHashed("sushi_cooler_", fns);
-        @export(&keepShared, .{ .name = "sushi_cooler_keep_shared", .visibility = .hidden });
-    }
+    exportAll();
 }

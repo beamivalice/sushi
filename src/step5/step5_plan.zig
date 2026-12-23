@@ -1665,26 +1665,26 @@ test "step5 plan: dry arch warm discovers kernels and joined/grouped pipelines w
     }
     m.recorded = p;
 
-    const was_sealed = core.sealed;
-    core.sealed = false;
-    defer core.sealed = was_sealed;
+    const was_sealed = core.testPtrs().sealed.*;
+    core.testPtrs().sealed.* = false;
+    defer core.testPtrs().sealed.* = was_sealed;
     try t.expect(m.canDryWarm());
 
-    const dry_before = core.dry_makes;
+    const dry_before = core.testPtrs().dry_makes.*;
     try m.warmAll(4, .dense, null);
     try m.warmJoinedGroups(4, .dense, null);
-    try t.expectEqual(dry_before, core.dry_makes);
+    try t.expectEqual(dry_before, core.testPtrs().dry_makes.*);
     try t.expectEqual(plan.Mode.off, plan.current().mode);
     try t.expect(m.last_moe_acc == null);
     try t.expect(try makeWarmPipelines(&m, a, 16, 8));
-    try t.expectEqual(dry_before, core.dry_makes);
+    try t.expectEqual(dry_before, core.testPtrs().dry_makes.*);
 
     // Seal engine and verify real GPU arch-warm/joined/grouped ticks compile zero late Metal PSOs.
-    core.sealed = true;
+    core.testPtrs().sealed.* = true;
     try t.expect(!m.canDryWarm());
-    const late0 = core.pipelines_late;
+    const late0 = core.testPtrs().pipelines_late.*;
     try m.warmKernels();
     try m.warmJoined(4, .dense);
     try m.warmJoinedGroups(4, .dense, null);
-    try t.expectEqual(late0, core.pipelines_late);
+    try t.expectEqual(late0, core.testPtrs().pipelines_late.*);
 }

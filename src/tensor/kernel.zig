@@ -381,6 +381,22 @@ pub const LaunchError = core.Error || error{ThreadGroupTooLarge};
 pub var grant_cap: usize = std.math.maxInt(usize);
 pub var grant_cap_name: []const u8 = "";
 
+pub const TestPtrs = struct {
+    grant_cap: *usize,
+    grant_cap_name: *[]const u8,
+};
+
+pub fn testPtrs() TestPtrs {
+    comptime std.debug.assert(build_options.test_seams);
+    if (comptime @import("../unit_split.zig").call_cooler_extern) {
+        const getter = @extern(*const fn (*TestPtrs) callconv(.c) void, .{ .name = "sushi_cooler_test_kernel_ptrs" });
+        var out: TestPtrs = undefined;
+        getter(&out);
+        return out;
+    }
+    return .{ .grant_cap = &grant_cap, .grant_cap_name = &grant_cap_name };
+}
+
 /// The threadgroup limit of the pipeline a launch refused for.
 pub var refused_limit: usize = 0;
 pub var refused_threads: usize = 0;

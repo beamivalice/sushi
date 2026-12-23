@@ -169,9 +169,9 @@ fn routedOutput(rb: *const codec.Ragged, x: Arr, slots: Arr, scores: Arr, rows: 
 }
 
 fn fusedOutput(rb: *const codec.Ragged, se: codec.rate_groups.SharedExpert, x: Arr, slots: Arr, scores: Arr, rows: c_int) !Arr {
-    const old = codec.rate_groups.prepared_force;
-    defer codec.rate_groups.prepared_force = old;
-    codec.rate_groups.prepared_force = true;
+    const old = codec.rate_groups.preparedForcePtr().*;
+    defer codec.rate_groups.preparedForcePtr().* = old;
+    codec.rate_groups.preparedForcePtr().* = true;
     codec.kernels.setDecodeParams(se.dec);
     const s = mlx_api.engine.stream();
     return (if (rows <= 6)
@@ -624,9 +624,9 @@ test "mixed joined ablation projects only the selected row and preserves comb tr
     defer std.testing.allocator.free(want);
     const act5120: abl.Active = .{ .direction = dir_buf, .strength = 0.75, .hash = 0x12345678, .profile_idx = 0 };
     abl.projectRows(want, D, dir_buf, act5120.strength);
-    const old_prof = core.kernel_prof_hook;
-    core.kernel_prof_hook = true;
-    defer core.kernel_prof_hook = old_prof;
+    const old_prof = core.testPtrs().kernel_prof_hook.*;
+    core.testPtrs().kernel_prof_hook.* = true;
+    defer core.testPtrs().kernel_prof_hook.* = old_prof;
     for ([_]mlx_api.mlx_dtype{ .float32, .bfloat16, .float16 }) |dt| {
         const x_dt = try sc.astype(try sc.floats(x_buf, &.{ @intCast(n_rows), @intCast(D) }), dt);
         try core.sync();

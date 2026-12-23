@@ -2039,15 +2039,15 @@ test "ssmEvalHandles returns an error on faulted mlx_eval and ssmSnapshot falls 
     // Measure the MLX call count of a clean grouped ssmSnapshot; its final call is ssmEvalHandles's mlx_eval.
     var rec: std.ArrayList(u64) = .empty;
     defer rec.deinit(testing.allocator);
-    mlx.fault.sites.list = &rec;
-    mlx.fault.sites.gpa = testing.allocator;
-    mlx.fault.sites.paused = false;
+    mlx.fault.sitesPtr().list = &rec;
+    mlx.fault.sitesPtr().gpa = testing.allocator;
+    mlx.fault.sitesPtr().paused = false;
     defer {
-        mlx.fault.sites.list = null;
-        mlx.fault.sites.paused = false;
+        mlx.fault.sitesPtr().list = null;
+        mlx.fault.sitesPtr().paused = false;
     }
     var clean_snap = ssmSnapshot(&src, cpu);
-    mlx.fault.sites.list = null;
+    mlx.fault.sitesPtr().list = null;
     defer ssmSnapshotDeinit(&clean_snap);
     try testing.expect(!clean_snap.grouped_stale_fallback);
     try mlx.check(mlx.mlx_array_eval(clean_snap.conv_state));
