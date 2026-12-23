@@ -1264,3 +1264,81 @@ test "tpConfigDigest distinguishes resolved max_concurrent across TP ranks" {
     const h1 = rpc.Handshake.init(1, 2, b.tpConfigDigest());
     try expectError(error.SushiTpConfigMismatch, h0.verifyCluster(&(h0.encode() ++ h1.encode())));
 }
+
+test "model_settings.publishEffortTables skips unregistered arch families without panicking" {
+    const effort = @import("../effort.zig");
+    const chat_vtable = @import("../arch/chat_vtable.zig");
+    const arch_meta = @import("../arch/meta.zig");
+    if (comptime !@hasField(arch_meta.Tag, "qwen4") or !@hasField(arch_meta.Tag, "step5")) return;
+    chat_vtable.ensureRegistered();
+    const tbl = chat_vtable.table_cell.get();
+    const saved_entries = tbl.entries;
+    const saved_ordered = tbl.ordered;
+    const saved_count = tbl.count;
+    defer {
+        tbl.entries = saved_entries;
+        tbl.ordered = saved_ordered;
+        tbl.count = saved_count;
+    }
+
+    // Drop qwen4 from runtime chat_vtable while leaving step5 registered.
+    tbl.entries[@intFromEnum(@field(arch_meta.Tag, "qwen4"))] = null;
+    var n: usize = 0;
+    for (tbl.entries) |opt| {
+        if (opt) |vt| {
+            tbl.ordered[n] = vt;
+            n += 1;
+        }
+    }
+    tbl.count = n;
+
+    const empty_settings: model_settings.Settings = .{};
+    model_settings.publishEffortTables(&empty_settings);
+    try testing.expectEqualDeep(effort.Edits{}, model_settings.effortEdits(&empty_settings, .qwen4_exp, false));
+}
+
+test "model_parse does not infer omitted model_type when owning arch is not runtime-registered" {
+    const model_parse = @import("../model_parse.zig");
+    const vtable = @import("../arch/vtable.zig");
+    const arch_meta = @import("../arch/meta.zig");
+    vtable.ensureRegistered();
+    const tbl = vtable.table_cell.get();
+    inline for (arch_meta.infer_rules) |rule| {
+        if (comptime arch_meta.has(rule.arch)) {
+            var json_buf = std.ArrayList(u8).empty;
+            defer json_buf.deinit(testing.allocator);
+            try json_buf.append(testing.allocator, '{');
+            for (rule.keys, 0..) |k, i| {
+                if (i > 0) try json_buf.append(testing.allocator, ',');
+                try json_buf.print(testing.allocator, "\"{s}\":{{}}", .{k});
+            }
+            try json_buf.append(testing.allocator, '}');
+
+            const saved_entries = tbl.entries;
+            const saved_ordered = tbl.ordered;
+            const saved_count = tbl.count;
+            defer {
+                tbl.entries = saved_entries;
+                tbl.ordered = saved_ordered;
+                tbl.count = saved_count;
+            }
+            tbl.entries[@intFromEnum(@field(arch_meta.Tag, rule.arch))] = null;
+            var n: usize = 0;
+            for (tbl.entries) |opt| {
+                if (opt) |vt| {
+                    tbl.ordered[n] = vt;
+                    n += 1;
+                }
+            }
+            tbl.count = n;
+
+            const cfg = try model_parse.parseConfigFromJson(testing.allocator, json_buf.items);
+            defer {
+                var mut_cfg = cfg;
+                mut_cfg.deinit(testing.allocator);
+            }
+            try testing.expectEqualStrings("unsupported", cfg.model_type);
+            try testing.expect(!std.mem.eql(u8, rule.model_type, cfg.model_type));
+        }
+    }
+}

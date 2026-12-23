@@ -34,7 +34,6 @@ const expert_quant = @import("expert_quant.zig");
 const model_mod = @import("model.zig");
 const model_parse = @import("model_parse.zig");
 const arch_config = @import("arch/config.zig");
-const arch_chat = @import("arch/chat.zig");
 const arch_kv_offload = @import("arch/kv_offload.zig");
 const model_load = @import("model_load/settings.zig");
 const split = @import("unit_split.zig");
@@ -428,9 +427,7 @@ fn writeGpuLimit(jw: *JsonWriter, view: ServerView) !void {
 /// True iff `f`'s architecture chat vtable is registered at runtime (guards `-Dunits=true -Darchs=<subset>`
 /// where `server_api.o` compiles with all archs in `effort_mod.families` while the link root registers a subset).
 fn familyRegistered(f: effort_mod.Family) bool {
-    return switch (f) {
-        inline else => |tag| arch_chat.tableSpec(@tagName(tag)) != null,
-    };
+    return effort_mod.isRegistered(f);
 }
 
 /// The effort tables as the page edits them: per family the built-in row, the stored fields and the served row, the

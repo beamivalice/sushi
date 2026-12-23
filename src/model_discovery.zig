@@ -97,9 +97,7 @@ fn peekConfig(io: std.Io, allocator: std.mem.Allocator, dir: std.Io.Dir, entry_n
     const mt_str: []const u8 = if (root.get("model_type")) |mt_val| blk: {
         if (mt_val != .string) return .missing_or_unparseable;
         break :blk mt_val.string;
-    } else if (root.get("hybrid_layer_pattern") != null and root.get("gdp") != null)
-        "mistral5"
-    else
+    } else arch_config.inferModelType(root) orelse
         return .missing_or_unparseable;
     const supported = arch_config.discoveredType(mt_str) orelse {
         const dup = allocator.dupe(u8, mt_str) catch return .missing_or_unparseable;
@@ -1356,10 +1354,8 @@ pub fn parseStubMeta(allocator: std.mem.Allocator, config_json: []const u8, has_
         "";
     const mt: []const u8 = if (mt_raw.len > 0)
         mt_raw
-    else if (root.get("hybrid_layer_pattern") != null and root.get("gdp") != null)
-        "mistral5"
     else
-        "";
+        arch_config.inferModelType(root) orelse "";
     if (mt.len <= meta.model_type_buf.len) {
         @memcpy(meta.model_type_buf[0..mt.len], mt);
         meta.model_type_len = @intCast(mt.len);
@@ -3051,4 +3047,49 @@ test "streamingIndexComplete accepts Step-5 pair_major STQ pack without ngram_ta
     try std.testing.expectEqual(@as(usize, 1), res.models.len);
     try std.testing.expectEqualStrings("step5_vl", res.models[0].model_type);
     try std.testing.expect(res.models[0].streaming_index_complete);
+}
+
+test "parseStubMeta does not infer omitted model_type when owning arch is not runtime-registered" {
+    const vtable = @import("arch/vtable.zig");
+    const arch_meta = @import("arch/meta.zig");
+    vtable.ensureRegistered();
+    const tbl = vtable.table_cell.get();
+    inline for (arch_meta.infer_rules) |rule| {
+        if (comptime arch_meta.has(rule.arch)) {
+            var json_buf = std.ArrayList(u8).empty;
+            defer json_buf.deinit(std.testing.allocator);
+            try json_buf.append(std.testing.allocator, '{');
+            for (rule.keys, 0..) |k, i| {
+                if (i > 0) try json_buf.append(std.testing.allocator, ',');
+                try json_buf.print(std.testing.allocator, "\"{s}\":{{}}", .{k});
+            }
+            try json_buf.append(std.testing.allocator, '}');
+
+            // Registered: infers rule.model_type.
+            const reg = parseStubMeta(std.testing.allocator, json_buf.items, false);
+            try std.testing.expectEqualStrings(rule.model_type, reg.modelType());
+
+            // Unregistered at runtime: returns empty model_type (no arch-drop leak).
+            const saved_entries = tbl.entries;
+            const saved_ordered = tbl.ordered;
+            const saved_count = tbl.count;
+            defer {
+                tbl.entries = saved_entries;
+                tbl.ordered = saved_ordered;
+                tbl.count = saved_count;
+            }
+            tbl.entries[@intFromEnum(@field(arch_meta.Tag, rule.arch))] = null;
+            var n: usize = 0;
+            for (tbl.entries) |opt| {
+                if (opt) |vt| {
+                    tbl.ordered[n] = vt;
+                    n += 1;
+                }
+            }
+            tbl.count = n;
+
+            const unreg = parseStubMeta(std.testing.allocator, json_buf.items, false);
+            try std.testing.expectEqualStrings("", unreg.modelType());
+        }
+    }
 }

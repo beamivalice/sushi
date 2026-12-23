@@ -436,13 +436,11 @@ pub fn parseConfigFromJsonFor(allocator: std.mem.Allocator, content: []const u8,
     const root = try cfgObject(parsed.value);
     var config = ModelConfig{};
 
-    // Detect model_type from top-level (or infer Mistral 5 consolidated params.json when absent)
+    // Detect model_type from top-level (or infer via registered arch rules when params.json omits it)
     const model_type: []const u8 = if (cfgField(root, "model_type")) |v|
         try cfgString(v)
-    else if (root.get("hybrid_layer_pattern") != null and root.get("gdp") != null)
-        "mistral5"
     else
-        "";
+        arch_config.inferModelType(root) orelse "";
 
     // Determine which object to read config from: text_config (nested) or root (flat)
     config.pack_revision = try pack_revision_mod.fromConfig(allocator, root);
