@@ -43,6 +43,7 @@ NAMED_MODULES = {
 COMMON_LEAVES = (
     "src/io_util.zig",
     "src/shared_cell.zig",
+    "src/test_seam_cells.zig",
     "src/err_name.zig",
     "src/device.zig",
     "src/chip.zig",

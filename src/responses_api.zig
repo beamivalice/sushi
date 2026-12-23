@@ -5514,9 +5514,9 @@ test "Responses WebSocket admits each turn independently and keeps answering aft
 test "WS /v1/responses exits immediately with code=null and zero follow-up writes on start, mid-stream, finish, and error-turn WriteFailed" {
     const t = std.testing;
     const a = t.allocator;
-    const prev_limit = http_conn.send_limit_ms;
-    http_conn.send_limit_ms = 25;
-    defer http_conn.send_limit_ms = prev_limit;
+    const prev_limit = http_conn.sendLimitMsPtr().*;
+    http_conn.sendLimitMsPtr().* = 25;
+    defer http_conn.sendLimitMsPtr().* = prev_limit;
 
     // 0. wsEndOf maps error.WriteFailed directly to code=null (no close frame attempt).
     var reason_buf: [123]u8 = undefined;

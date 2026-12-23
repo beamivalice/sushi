@@ -64,6 +64,12 @@ pub const AdminCmd = AdminQueue.Command;
 /// How long an unload waits for the requests that hold its model before refusing with `error.ModelBusy`.
 pub const UNLOAD_DRAIN_MS: i64 = 30_000;
 
+pub const TeardownTake = struct {
+    cleanup_n: usize,
+    abandoned: ?*Slot,
+    admin: ?AdminCmd,
+};
+
 pub const UnloadedIdle = struct { id: []const u8, bytes: u64 };
 
 pub const GaugeState = struct {
@@ -72,12 +78,40 @@ pub const GaugeState = struct {
 };
 
 /// Recruit chain context stored on `Scheduler` while a packed multi-prompt prefill group forms.
-/// `sch` and `loop` are type-erased pointers (`*Scheduler`, `*inference_loop.LoopState`) so
+/// `sch` and `loop` are type-erased pointers (`*Scheduler`, `*LoopState`) so
 /// `Scheduler` layout stays independent of `inference_loop.zig`.
 pub const PackedRecruitCtx = struct {
     sch: *anyopaque,
     loop: *anyopaque,
     lead: *const LoadedModel,
+};
+
+/// The inference loop's state across passes (`packed_group` is type-erased `?*prefill_job.PackedGroup`
+/// so `state.zig` stays independent of `prefill_job.zig`).
+pub const LoopState = struct {
+    active: std.ArrayList(*Slot) = .empty,
+    /// What the streams decoding are owed since the last prefill unit.
+    share: sched_policy.DecodeShare = .{},
+    /// Wall-time deficit tracker across active decoding models (single-model bypasses).
+    model_share: sched_policy.ModelDecodeShare = .{},
+    /// Last model identity ticked by `decodeTick`; switching models advances `work_epoch` so cross-model
+    /// ticks never pollute `EpochClock` / MTP timing samples.
+    last_decode_model: ?usize = null,
+    /// The slot that unit was, while its prefill still runs.
+    paid_for: ?*Slot = null,
+    /// Since the streams decoding last ticked: the burst-prefill gate serves them once they waited too long.
+    /// Null while no decoders are active; started when decoders first wait behind a burst and reset only when
+    /// a decode tick actually runs.
+    decode_idle: ?io_util.Stopwatch = null,
+    /// Type-erased `?*prefill_job.PackedGroup` storage, held here so it outlives a member's yield-before-finish.
+    packed_group: ?*anyopaque = null,
+    /// Recursion depth while a recruit chain is running members' units reentrantly (guards against nested formation).
+    packed_recruit_depth: usize = 0,
+    /// Slots already visited during the active recruit chain (prevents re-recruiting a slot that yielded/declined).
+    packed_visited: [trunk.MAX_BATCH_ROWS]*Slot = undefined,
+    packed_visited_n: usize = 0,
+    /// The recruit chain's context (scheduler + this loop + lead model), alive while a group is forming.
+    packed_recruit_ctx: PackedRecruitCtx = undefined,
 };
 
 /// Per-loaded-model runtime mount owned by `Scheduler`.
@@ -191,7 +225,10 @@ pub fn prefillDecodeShareFor(n_dec: usize, n_pref: usize) f32 {
 
 pub fn submitTestScheduler(allocator: std.mem.Allocator, max_concurrent: u32) Scheduler {
     if (comptime !build_options.test_seams) @compileError("submitTestScheduler is test-only");
-    return @import("module_root").scheduler_backend.scheduler.submitTestScheduler(allocator, max_concurrent);
+    var sch = Scheduler.initForTest(std.testing.io, allocator);
+    sch.kv_quant = .dense;
+    sch.queue_cap = max_concurrent;
+    return sch;
 }
 
 const state_self = @This();
@@ -317,8 +354,15 @@ pub const Scheduler = struct {
     pub const ModelRuntime = state_self.ModelRuntime;
     pub const UnloadedIdle = state_self.UnloadedIdle;
 
-    /// `UNLOAD_DRAIN_MS`, which a test shortens. Only read in `engine.o` / tests.
-    pub var unload_drain_ms: i64 = UNLOAD_DRAIN_MS;
+    /// `UNLOAD_DRAIN_MS`, which a test shortens via `test_seam_cells` (`test_seams = true` only).
+    pub inline fn unloadDrainMs() i64 {
+        return if (comptime build_options.test_seams) unloadDrainMsPtr().* else UNLOAD_DRAIN_MS;
+    }
+
+    pub inline fn unloadDrainMsPtr() *i64 {
+        comptime std.debug.assert(build_options.test_seams);
+        return &@import("../test_seam_cells.zig").state().scheduler_unload_drain_ms;
+    }
 
     pub fn init(allocator: std.mem.Allocator, io: std.Io, params: LoadParams, max_concurrent: u32) anyerror!*Scheduler {
         if (comptime split.call_scheduler_extern) return scheduler_call.schedulerInit(allocator, io, params, max_concurrent);
@@ -467,6 +511,7 @@ pub const Scheduler = struct {
     }
 
     pub fn orphanVision(self: *Scheduler, ve: mlx.mlx_array) void {
+        if (comptime build_options.test_seams and split.call_scheduler_extern) return scheduler_call.testOrphanVision(self, ve);
         @import("module_root").scheduler_backend.scheduler.orphanVisionImpl(self, ve);
     }
 
@@ -480,6 +525,7 @@ pub const Scheduler = struct {
     }
 
     pub fn popCleanupLocked(self: *Scheduler) ?*Slot {
+        if (comptime build_options.test_seams and split.call_scheduler_extern) return scheduler_call.testPopCleanupLocked(self);
         return @import("module_root").scheduler_backend.scheduler.popCleanupLockedImpl(self);
     }
 
@@ -488,10 +534,12 @@ pub const Scheduler = struct {
     }
 
     pub fn drainCleanupQueue(self: *Scheduler) void {
+        if (comptime build_options.test_seams and split.call_scheduler_extern) return scheduler_call.testDrainCleanupQueue(self);
         @import("module_root").scheduler_backend.scheduler.drainCleanupQueueImpl(self);
     }
 
     pub fn deinitCleanupQueueForTest(self: *Scheduler) void {
+        if (comptime build_options.test_seams and split.call_scheduler_extern) return scheduler_call.testDeinitCleanupQueueForTest(self);
         @import("module_root").scheduler_backend.scheduler.deinitCleanupQueueForTestImpl(self);
     }
 
@@ -607,6 +655,7 @@ pub const Scheduler = struct {
 
     pub fn initForTest(io: std.Io, allocator: std.mem.Allocator) Scheduler {
         if (comptime !build_options.test_seams) @compileError("Scheduler.initForTest is test-only");
+        if (comptime split.call_scheduler_extern) return scheduler_call.testInitForTest(io, allocator);
         return @import("module_root").scheduler_backend.scheduler.initForTest(io, allocator);
     }
 };

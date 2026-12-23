@@ -1598,9 +1598,9 @@ test "formatLogprobsObject deduplicates top_logprobs keys decoded to U+FFFD and 
 
 test "handleStreamingCompletion catches WriteFailed mid-stream, cancels slot, and skips terminal chunks" {
     const a = testing.allocator;
-    const prev_limit = http_conn.send_limit_ms;
-    http_conn.send_limit_ms = 25;
-    defer http_conn.send_limit_ms = prev_limit;
+    const prev_limit = http_conn.sendLimitMsPtr().*;
+    http_conn.sendLimitMsPtr().* = 25;
+    defer http_conn.sendLimitMsPtr().* = prev_limit;
 
     var arena_state = std.heap.ArenaAllocator.init(a);
     defer arena_state.deinit();

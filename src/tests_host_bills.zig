@@ -22,9 +22,10 @@ pub const kld = @import("kld.zig");
 pub const imatrix = @import("imatrix.zig");
 pub const model_handle = @import("model_handle.zig");
 
-const registry = @import("arch/registry.zig");
+const unit_split_host_marker = {};
 
 comptime {
+    _ = unit_split_host_marker;
     @import("engine_digest_root.zig").exportAlways("");
     if (unit_split.call_metallib_extern)
         _ = &@import("sushi_device").state_cell.keep
@@ -35,18 +36,8 @@ comptime {
     _ = @import("test_note.zig");
 }
 
-fn refHostTests(comptime files: anytype) void {
-    inline for (files) |file| _ = file;
-}
-
 test {
     _ = @import("trellis_bn64_test.zig");
-    // Each arch's `host_tests` read nothing of MLX; kept here instead of `src/arch/registry.zig`
-    // so non-test binaries and other test domains do not AstGen-scan every arch's `arch_tests.zig`.
-    if (comptime @hasField(registry.Tag, "dsv41")) refHostTests(@import("dsv41/arch_tests.zig").host_tests); // arch:dsv41
-    if (comptime @hasField(registry.Tag, "qwen4")) refHostTests(@import("qwen4/arch_tests.zig").host_tests); // arch:qwen4
-    if (comptime @hasField(registry.Tag, "step5")) refHostTests(@import("step5/arch_tests.zig").host_tests); // arch:step5
-    if (comptime @hasField(registry.Tag, "mistral5")) refHostTests(@import("mistral5/arch_tests.zig").host_tests); // arch:mistral5
     _ = @import("bento/arch/mistral5_lossless_pack.zig");
     _ = @import("bento/arch/mistral5_stq_plan.zig");
     _ = @import("bento/codecs/fast_dense.zig");

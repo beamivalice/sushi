@@ -1553,7 +1553,7 @@ pub const Pool = struct {
 
     /// Checks every structural invariant (tests and debug builds): hash/LRU/free/dirty agree with slab state.
     pub fn verify(self: *Pool) !void {
-        if (!build_options.test_seams and builtin.mode == .ReleaseFast) return;
+        if (!build_options.test_seams and builtin.mode == .fast) return;
         self.lock();
         defer self.unlock();
         var hashed: u32 = 0;

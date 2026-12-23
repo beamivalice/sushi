@@ -823,6 +823,10 @@ pub const Writer = struct {
         return self.write_errors;
     }
 
+    pub fn permitBytesPtr(self: *Writer) *u64 {
+        return &self.permit_bytes;
+    }
+
     pub fn filesWritten(self: *Writer) u64 {
         self.mutex.lockUncancelable(self.io);
         defer self.mutex.unlock(self.io);

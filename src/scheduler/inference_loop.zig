@@ -57,33 +57,13 @@ pub const ThreadCtx = struct {
     params: LoadParams,
 };
 
-/// The loop's state across its passes.
-pub const LoopState = struct {
-    active: std.ArrayList(*Slot) = .empty,
-    /// What the streams decoding are owed since the last prefill unit.
-    share: sched_policy.DecodeShare = .{},
-    /// Wall-time deficit tracker across active decoding models (single-model bypasses).
-    model_share: sched_policy.ModelDecodeShare = .{},
-    /// Last model identity ticked by `decodeTick`; switching models advances `work_epoch` so cross-model
-    /// ticks never pollute `EpochClock` / MTP timing samples.
-    last_decode_model: ?usize = null,
-    /// The slot that unit was, while its prefill still runs.
-    paid_for: ?*Slot = null,
-    /// Since the streams decoding last ticked: the burst-prefill gate serves them once they waited too long.
-    /// Null while no decoders are active; started when decoders first wait behind a burst and reset only when
-    /// a decode tick actually runs.
-    decode_idle: ?io_util.Stopwatch = null,
-    /// The packed prefill group's storage, held here so it outlives a member's yield-before-finish (its spans are
-    /// read on later units). Allocated on first formation, freed at loop end. Inference thread only.
-    packed_group: ?*prefill_job.PackedGroup = null,
-    /// Recursion depth while a recruit chain is running members' units reentrantly (guards against nested formation).
-    packed_recruit_depth: usize = 0,
-    /// Slots already visited during the active recruit chain (prevents re-recruiting a slot that yielded/declined).
-    packed_visited: [trunk_max_batch_rows]*Slot = undefined,
-    packed_visited_n: usize = 0,
-    /// The recruit chain's context (scheduler + this loop + lead model), alive while a group is forming.
-    packed_recruit_ctx: PackedRecruitCtx = undefined,
-};
+/// The loop's state across its passes (layout owned by `scheduler/state.zig`).
+pub const LoopState = @import("state.zig").LoopState;
+
+inline fn loopPackedGroup(loop: *const LoopState) ?*prefill_job.PackedGroup {
+    const raw = loop.packed_group orelse return null;
+    return @ptrCast(@alignCast(raw));
+}
 
 pub const FillWaitCtx = struct {
     sch: *Scheduler,
@@ -219,7 +199,7 @@ pub fn inferenceLoop(ctx: ThreadCtx) void {
     defer loop.active.deinit(sch.allocator);
     // Pre-reserve scratch capacity up front so steady-state decode ticks avoid per-tick growth.
     loop.active.ensureTotalCapacity(sch.allocator, sched_policy.MAX_BATCH_GROUP) catch {};
-    defer if (loop.packed_group) |g| {
+    defer if (loopPackedGroup(&loop)) |g| {
         g.deinit();
         sch.allocator.destroy(g);
     };
@@ -1012,7 +992,7 @@ fn packedRecruit(ctx_raw: *anyopaque) void {
     const ctx: *PackedRecruitCtx = @ptrCast(@alignCast(ctx_raw));
     const sch: *Scheduler = @ptrCast(@alignCast(ctx.sch));
     const loop: *LoopState = @ptrCast(@alignCast(ctx.loop));
-    const group = loop.packed_group orelse return;
+    const group = loopPackedGroup(loop) orelse return;
     while (!group.done and group.n < prefill_job.PACKED_GROUP_MAX_ROWS and loop.packed_visited_n < trunk_max_batch_rows) {
         if (packedRestoreBusy(ctx.lead)) break;
         const next: ?*Slot = blk: {
@@ -1054,7 +1034,7 @@ const trunk_max_batch_rows: usize = @import("../trunk.zig").MAX_BATCH_ROWS;
 /// planned carry it. The group stays open across members' yield-before-finish until every span is read; the
 /// caller clears `sch.packed_group` when the last member's prefill ends (`closePackedGroupIfDone`).
 fn openPackedGroup(sch: *Scheduler, loop: *LoopState, max_tokens: usize) !*prefill_job.PackedGroup {
-    const group = loop.packed_group orelse blk: {
+    const group = loopPackedGroup(loop) orelse blk: {
         const g = try sch.allocator.create(prefill_job.PackedGroup);
         g.* = .{};
         break :blk g;
@@ -1069,7 +1049,7 @@ fn openPackedGroup(sch: *Scheduler, loop: *LoopState, max_tokens: usize) !*prefi
 /// (checked inline on `row.prefilled`, never dereferencing `row.job` which dies when a member enters decode),
 /// or when an opened group never recruited any member (e.g. lead cancelled or 1-token prompt).
 pub fn closePackedGroupIfDone(sch: *Scheduler, loop: *LoopState) void {
-    const group = loop.packed_group orelse return;
+    const group = loopPackedGroup(loop) orelse return;
     // A failed flush releases every span. Outer arrivals still need to read group.failed.
     if (loop.packed_recruit_depth != 0 or sch.packed_group != @as(?*anyopaque, group)) return;
     if (!group.done and group.n != 0) return;

@@ -1296,7 +1296,7 @@ pub fn draftStart(sc: *Scope, m: *const Model, emb: A, rows: usize, active: ?@im
     return sc.keep(start.out(x));
 }
 
-pub const markov_head_gathers_for_test = &types.markov_head_gathers_for_test;
+pub const markovHeadGathersForTestPtr = types.markovHeadGathersForTestPtr;
 
 /// Whether a DSpark draft with `with_heads` needs the full `[vocab, rank]` `markov_head` on static TP
 /// (vocab-sharded, sharded `markov_head`, no `adaptive_modes.full_markov_head`, and `!use_packed`).
@@ -1330,7 +1330,7 @@ pub fn ensureFullMarkovHead(m: *Model) !void {
 
     var sc = m.scope();
     defer sc.deinit();
-    if (comptime @import("build_options").test_seams) types.markov_head_gathers_for_test += 1;
+    if (comptime @import("build_options").test_seams) types.markovHeadGathersForTestPtr().* += 1;
     const mh_t = try sc.transpose(ds.markov_head, &.{ 1, 0 });
     const mh_all = try mla.allGatherVocabNative(&sc, mh_t, m.head_plan.?);
     var full = try sc.transpose(mh_all, &.{ 1, 0 });
@@ -1354,7 +1354,7 @@ fn gatherMarkovHead(sc: *Scope, m: *Model, ds: *const w_mod.DsparkW) !A {
         if (tp.isFollower()) return m.full_markov_head orelse ds.markov_head;
         if (m.full_markov_head) |cached| return cached;
     }
-    if (comptime @import("build_options").test_seams) types.markov_head_gathers_for_test += 1;
+    if (comptime @import("build_options").test_seams) types.markovHeadGathersForTestPtr().* += 1;
     const mh_t = try sc.transpose(ds.markov_head, &.{ 1, 0 });
     const mh_all = try mla.allGatherVocabNative(sc, mh_t, m.head_plan.?);
     const full = try sc.transpose(mh_all, &.{ 1, 0 });

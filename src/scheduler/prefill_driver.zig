@@ -47,7 +47,9 @@ pub const Phase = enum { restore, encode, plan, chunks };
 
 /// TEST-ONLY: when true, `phases` records `mlx.engine.fault.sites` only inside `.restore`,
 /// excluding post-restore `sp.plan` (`KVCache.growToReservation`) and `sp.chunk` allocations.
-pub var record_restore_only_for_test: if (build_options.test_seams) bool else void = if (build_options.test_seams) false else {};
+pub inline fn recordRestoreOnlyForTestPtr() *bool {
+    return &@import("../test_seam_cells.zig").state().prefill_record_restore_only;
+}
 
 /// Where a hot-cache lookup restores an arch whose state is not the slot's SSM entries.
 pub const RestoreTarget = @import("../arch/sched_types.zig").RestoreTarget;
@@ -827,11 +829,11 @@ pub fn SlotPrefillFor(comptime MediaEncode: type) type {
             // In every earlier phase no chunks have run yet: abort before evicting cache, donating checkouts, or encoding media.
             if (shouldAbortEarlyOnCancel(sp.phase, slot.cancelled.load(.acquire))) return error.Cancelled;
             if (sp.phase == .restore) {
-                if (comptime build_options.test_seams) if (record_restore_only_for_test) {
-                    mlx.engine.fault.sites.paused = false;
+                if (comptime build_options.test_seams) if (recordRestoreOnlyForTestPtr().*) {
+                    mlx.engine.fault.setPaused(false);
                 };
-                defer if (comptime build_options.test_seams) if (record_restore_only_for_test) {
-                    mlx.engine.fault.sites.paused = true;
+                defer if (comptime build_options.test_seams) if (recordRestoreOnlyForTestPtr().*) {
+                    mlx.engine.fault.setPaused(true);
                 };
                 if (try sp.restore(host, slot) == .more) return .more;
                 const has_media = if (slot.deferred_media) |d| blk: {

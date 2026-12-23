@@ -17,6 +17,19 @@ fn expectError(expected: anyerror, actual: anytype) !void {
 }
 const err_name = @import("err_name.zig");
 
+fn inlineSlotTypeTag(comptime T: type) u64 {
+    const raw = @typeName(T);
+    const tail = if (std.mem.lastIndexOfScalar(u8, raw, '.')) |dot| raw[dot + 1 ..] else raw;
+    var h: u64 = 0xcbf29ce484222325;
+    for (tail) |b| {
+        h ^= b;
+        h *%= 0x100000001b3;
+    }
+    h ^= @as(u64, @sizeOf(T)) << 16 | @as(u64, @alignOf(T));
+    h *%= 0x100000001b3;
+    return if (h == 0) 1 else h;
+}
+
 /// Inline type-erased storage carried on `SSMCacheEntry` so architecture-owned
 /// state (GDN replay records, QSA history accelerators) lives without heap
 /// allocation and without `ssm_cache.zig` importing architecture modules.
@@ -25,19 +38,22 @@ pub fn InlineSlot(comptime capacity: usize, comptime alignment: usize, comptime 
         const Self = @This();
         storage: [capacity]u8 align(alignment) = @splat(0),
         vtable: ?*const VTable = null,
+        type_tag: u64 = 0,
 
         pub fn init(self: *Self, comptime T: type, vt: *const VTable) *T {
             comptime {
                 std.debug.assert(@sizeOf(T) <= capacity);
                 std.debug.assert(@alignOf(T) <= alignment);
             }
+            const tag = comptime inlineSlotTypeTag(T);
             if (self.vtable == null) {
                 const ptr: *T = @ptrCast(@alignCast(&self.storage));
                 ptr.* = .{};
                 self.vtable = vt;
+                self.type_tag = tag;
                 return ptr;
             }
-            std.debug.assert(self.vtable == vt);
+            std.debug.assert(self.vtable == vt or self.type_tag == tag);
             return @ptrCast(@alignCast(&self.storage));
         }
 
@@ -47,7 +63,7 @@ pub fn InlineSlot(comptime capacity: usize, comptime alignment: usize, comptime 
                 std.debug.assert(@alignOf(T) <= alignment);
             }
             if (self.vtable == null) return null;
-            std.debug.assert(self.vtable == vt);
+            std.debug.assert(self.vtable == vt or self.type_tag == comptime inlineSlotTypeTag(T));
             return @ptrCast(@alignCast(&self.storage));
         }
 
@@ -57,12 +73,13 @@ pub fn InlineSlot(comptime capacity: usize, comptime alignment: usize, comptime 
                 std.debug.assert(@alignOf(T) <= alignment);
             }
             if (self.vtable == null) return null;
-            std.debug.assert(self.vtable == vt);
+            std.debug.assert(self.vtable == vt or self.type_tag == comptime inlineSlotTypeTag(T));
             return @ptrCast(@alignCast(&self.storage));
         }
 
         pub fn clear(self: *Self) void {
             self.vtable = null;
+            self.type_tag = 0;
             @memset(&self.storage, 0);
         }
     };

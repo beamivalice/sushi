@@ -11,7 +11,7 @@ const trunk_mod = @import("../trunk.zig");
 const layer_weights = @import("../layer_weights.zig");
 const moe_gqmv = @import("../moe_gqmv.zig");
 const expert_plan = @import("../expert_plan.zig");
-const expert_stream_mod = @import("../expert_stream.zig");
+const expert_stream_mod = @import("../expert_stream_types.zig");
 const expert_stream_fixtures = @import("../expert_stream_fixtures_test.zig");
 const expert_quant_mod = @import("../expert_quant.zig");
 const imatrix_capture = @import("../imatrix.zig");
@@ -2144,9 +2144,9 @@ test "sdpa force_fused: hd-256 causal blocks the gate admits match the unforced 
 
 test "qwen4 MTP head KV stays dense under the engine-default trunk scheme unless opted in" {
     const t = std.testing;
-    const saved = Trunk.mtp_head_kv_quant_override;
-    defer Trunk.mtp_head_kv_quant_override = saved;
-    Trunk.mtp_head_kv_quant_override = false;
+    const saved = Trunk.mtpHeadKvQuantOverridePtr().*;
+    defer Trunk.mtpHeadKvQuantOverridePtr().* = saved;
+    Trunk.mtpHeadKvQuantOverridePtr().* = false;
     var xfm = testTrunk("qwen4_exp");
     xfm.config.num_hidden_layers = 4;
     xfm.config.head_dim = 64;
@@ -2161,7 +2161,7 @@ test "qwen4 MTP head KV stays dense under the engine-default trunk scheme unless
     try t.expect(trunk.isQuant());
     try qwen4MtpApplyKvQuant(&xfm, trunk);
     try t.expectEqual(kv_quant.Scheme.off, qwen4_state.ofConst(&xfm).mtp.?.cache.config.scheme);
-    Trunk.mtp_head_kv_quant_override = true;
+    Trunk.mtpHeadKvQuantOverridePtr().* = true;
     try qwen4MtpApplyKvQuant(&xfm, trunk);
     try t.expectEqual(trunk.scheme, qwen4_state.ofConst(&xfm).mtp.?.cache.config.scheme);
     try t.expectEqual(trunk.bits, qwen4_state.ofConst(&xfm).mtp.?.cache.config.bits);
@@ -3921,9 +3921,9 @@ test "qwen4AttnSlotBatchEligible and qwen4AttnSlotsCompatible: budget, seq_len, 
 
     {
         const gather = @import("qwen4_qsa_gather.zig");
-        const saved = gather.qsa_gather_override;
-        defer gather.qsa_gather_override = saved;
-        gather.qsa_gather_override = false;
+        const saved = gather.qsaGatherOverridePtr().*;
+        defer gather.qsaGatherOverridePtr().* = saved;
+        gather.qsaGatherOverridePtr().* = false;
         try testing.expect(qwen4_attn.qwen4AttnSlotBatchEligible(xfm, &ctx_low, &fa, 1));
         try testing.expect(qwen4_attn.qwen4AttnSlotBatchEligible(xfm, &ctx_ok, &no_idx, 1));
         try testing.expect(!qwen4_attn.qwen4AttnSlotBatchEligible(xfm, &ctx_ok, &fa, 1));

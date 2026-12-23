@@ -813,6 +813,11 @@ pub const Engine = struct {
         return n;
     }
 
+    pub fn setIoPoolJobHookForTest(self: *Engine, hook: ?*const anyopaque) void {
+        comptime std.debug.assert(@import("build_options").test_seams);
+        self.io_pool.?.job_hook = if (hook) |p| @ptrCast(@alignCast(p)) else null;
+    }
+
     pub fn noteExpertCompute(self: *Engine, layer: u16, nanoseconds: u64) void {
         if (layer < self.layers.len) self.layers[layer].stats.compute_ns += nanoseconds;
     }

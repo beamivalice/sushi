@@ -62,24 +62,24 @@ test "tp: M-89 peekRankSize, validateConfig, and ModelConfig.tpSlicePlan fail lo
     }
     if (comptime @hasField(arch_registry.Tag, "dsv41")) {
         const Dsv41Cfg = arch_registry.Mod(.dsv41).OwnConfig;
-        defer model_mod.ModelConfig.tp_digest_env_for_test = null;
+        defer model_mod.ModelConfig.tpDigestEnvForTestPtr().* = null;
         cfg2.setOwnConfig(Dsv41Cfg{});
-        model_mod.ModelConfig.tp_digest_env_for_test = .{};
+        model_mod.ModelConfig.tpDigestEnvForTestPtr().* = .{};
         const d_default = cfg2.tpConfigDigest();
-        model_mod.ModelConfig.tp_digest_env_for_test = .{ .mb = "0" };
+        model_mod.ModelConfig.tpDigestEnvForTestPtr().* = .{ .mb = "0" };
         const d_mb_off = cfg2.tpConfigDigest();
-        model_mod.ModelConfig.tp_digest_env_for_test = .{ .sp = "1" };
+        model_mod.ModelConfig.tpDigestEnvForTestPtr().* = .{ .sp = "1" };
         const d_sp_on = cfg2.tpConfigDigest();
-        model_mod.ModelConfig.tp_digest_env_for_test = .{ .sp = "0" };
+        model_mod.ModelConfig.tpDigestEnvForTestPtr().* = .{ .sp = "0" };
         const d_sp_off = cfg2.tpConfigDigest();
-        model_mod.ModelConfig.tp_digest_env_for_test = .{ .prof = "1" };
+        model_mod.ModelConfig.tpDigestEnvForTestPtr().* = .{ .prof = "1" };
         const d_prof_on = cfg2.tpConfigDigest();
         try t.expect(!std.mem.eql(u8, &d_default, &d_mb_off));
         try t.expect(!std.mem.eql(u8, &d_default, &d_sp_on));
         try t.expect(!std.mem.eql(u8, &d_default, &d_sp_off));
         try t.expect(!std.mem.eql(u8, &d_sp_on, &d_sp_off));
         try t.expect(!std.mem.eql(u8, &d_default, &d_prof_on));
-        model_mod.ModelConfig.tp_digest_env_for_test = .{ .mb = "1", .sp = "", .prof = "0" };
+        model_mod.ModelConfig.tpDigestEnvForTestPtr().* = .{ .mb = "1", .sp = "", .prof = "0" };
         try t.expectEqualSlices(u8, &d_default, &cfg2.tpConfigDigest());
         // Asymmetric SUSHI_DSV41_PREFILL_PROFILE=1 on just one rank fails cluster handshake.
         const h0 = tp.rpc.Handshake.init(0, 2, d_default);
@@ -87,7 +87,7 @@ test "tp: M-89 peekRankSize, validateConfig, and ModelConfig.tpSlicePlan fail lo
         try expectError(error.SushiTpConfigMismatch, h0.verifyCluster(&(h0.encode() ++ h1_prof.encode())));
         // Mixed-residency TP (one rank resident, one rank streaming) fails cluster handshake so
         // microbatch collective layout and static arena sizing stay uniform across every rank.
-        model_mod.ModelConfig.tp_digest_env_for_test = .{};
+        model_mod.ModelConfig.tpDigestEnvForTestPtr().* = .{};
         cfg2.expert_resident = true;
         const d_res = cfg2.tpConfigDigest();
         try t.expect(!std.mem.eql(u8, &d_default, &d_res));
@@ -114,13 +114,13 @@ test "tp: M-89 peekRankSize, validateConfig, and ModelConfig.tpSlicePlan fail lo
         d_ced.ratios[2] = 1;
         d_ced.ratios[3] = 1;
         ced_cfg.setOwnConfig(d_ced);
-        model_mod.ModelConfig.tp_digest_env_for_test = .{};
+        model_mod.ModelConfig.tpDigestEnvForTestPtr().* = .{};
         const d_ced_default = ced_cfg.tpConfigDigest();
-        model_mod.ModelConfig.tp_digest_env_for_test = .{ .ced = "32768" };
+        model_mod.ModelConfig.tpDigestEnvForTestPtr().* = .{ .ced = "32768" };
         try t.expectEqualSlices(u8, &d_ced_default, &ced_cfg.tpConfigDigest());
-        model_mod.ModelConfig.tp_digest_env_for_test = .{ .ced = "0" };
+        model_mod.ModelConfig.tpDigestEnvForTestPtr().* = .{ .ced = "0" };
         const d_ced_zero = ced_cfg.tpConfigDigest();
-        model_mod.ModelConfig.tp_digest_env_for_test = .{ .ced = "8192" };
+        model_mod.ModelConfig.tpDigestEnvForTestPtr().* = .{ .ced = "8192" };
         const d_ced_8k = ced_cfg.tpConfigDigest();
         try t.expect(!std.mem.eql(u8, &d_ced_default, &d_ced_zero));
         try t.expect(!std.mem.eql(u8, &d_ced_default, &d_ced_8k));
@@ -133,41 +133,41 @@ test "tp: M-89 peekRankSize, validateConfig, and ModelConfig.tpSlicePlan fail lo
         // every collective-shaping knob and model geometry field changes the startup handshake digest.
         var base = model_mod.ModelConfig{ .model_type = "deepseek_v41", .num_hidden_layers = 40, .hidden_size = 5120 };
         base.setOwnConfig(Dsv41Cfg{ .layers = 40, .n_mtp = 2 });
-        model_mod.ModelConfig.tp_digest_env_for_test = .{};
+        model_mod.ModelConfig.tpDigestEnvForTestPtr().* = .{};
         const d_base = base.tpConfigDigest();
 
         // 1. SUSHI_DS41_TP_LOGITS_DTYPE (f32 vs bf16 vs f16; aliases match canonical names).
-        model_mod.ModelConfig.tp_digest_env_for_test = .{ .logits_dtype = "bf16" };
+        model_mod.ModelConfig.tpDigestEnvForTestPtr().* = .{ .logits_dtype = "bf16" };
         const d_bf16 = base.tpConfigDigest();
-        model_mod.ModelConfig.tp_digest_env_for_test = .{ .logits_dtype = "bfloat16" };
+        model_mod.ModelConfig.tpDigestEnvForTestPtr().* = .{ .logits_dtype = "bfloat16" };
         try t.expectEqualSlices(u8, &d_bf16, &base.tpConfigDigest());
-        model_mod.ModelConfig.tp_digest_env_for_test = .{ .logits_dtype = "f16" };
+        model_mod.ModelConfig.tpDigestEnvForTestPtr().* = .{ .logits_dtype = "f16" };
         const d_f16 = base.tpConfigDigest();
-        model_mod.ModelConfig.tp_digest_env_for_test = .{ .logits_dtype = "float16" };
+        model_mod.ModelConfig.tpDigestEnvForTestPtr().* = .{ .logits_dtype = "float16" };
         try t.expectEqualSlices(u8, &d_f16, &base.tpConfigDigest());
         try t.expect(!std.mem.eql(u8, &d_base, &d_bf16));
         try t.expect(!std.mem.eql(u8, &d_base, &d_f16));
         try t.expect(!std.mem.eql(u8, &d_bf16, &d_f16));
 
         // 2. SUSHI_DSV41_COMPOSED (fused vs composed unfused).
-        model_mod.ModelConfig.tp_digest_env_for_test = .{ .composed = "1" };
+        model_mod.ModelConfig.tpDigestEnvForTestPtr().* = .{ .composed = "1" };
         const d_comp = base.tpConfigDigest();
         try t.expect(!std.mem.eql(u8, &d_base, &d_comp));
-        model_mod.ModelConfig.tp_digest_env_for_test = .{ .composed = "0" };
+        model_mod.ModelConfig.tpDigestEnvForTestPtr().* = .{ .composed = "0" };
         try t.expectEqualSlices(u8, &d_base, &base.tpConfigDigest());
 
         // 3. self.adaptive_tp.
-        model_mod.ModelConfig.tp_digest_env_for_test = .{};
+        model_mod.ModelConfig.tpDigestEnvForTestPtr().* = .{};
         var cfg_adapt = base;
         cfg_adapt.adaptive_tp = true;
         const d_adapt = cfg_adapt.tpConfigDigest();
         try t.expect(!std.mem.eql(u8, &d_base, &d_adapt));
 
         // 4. SUSHI_TP_SUM=off (case-insensitive).
-        model_mod.ModelConfig.tp_digest_env_for_test = .{ .tp_sum = "off" };
+        model_mod.ModelConfig.tpDigestEnvForTestPtr().* = .{ .tp_sum = "off" };
         const d_sum_off = base.tpConfigDigest();
         try t.expect(!std.mem.eql(u8, &d_base, &d_sum_off));
-        model_mod.ModelConfig.tp_digest_env_for_test = .{ .tp_sum = "OFF" };
+        model_mod.ModelConfig.tpDigestEnvForTestPtr().* = .{ .tp_sum = "OFF" };
         try t.expectEqualSlices(u8, &d_sum_off, &base.tpConfigDigest());
 
         // 5. d.cedSplit() must NOT be masked when SUSHI_DSV41_CED_CP_STRIDE=0.
@@ -175,11 +175,11 @@ test "tp: M-89 peekRankSize, validateConfig, and ModelConfig.tpSlicePlan fail lo
         noced_cfg.ownConfigMut(Dsv41Cfg).?.kv_sources = 0;
         try t.expect(ced_cfg.ownConfig(Dsv41Cfg).?.cedSplit() != null);
         try t.expect(noced_cfg.ownConfig(Dsv41Cfg).?.cedSplit() == null);
-        model_mod.ModelConfig.tp_digest_env_for_test = .{ .ced = "0" };
+        model_mod.ModelConfig.tpDigestEnvForTestPtr().* = .{ .ced = "0" };
         try t.expect(!std.mem.eql(u8, &ced_cfg.tpConfigDigest(), &noced_cfg.tpConfigDigest()));
 
         // 6. d.n_mtp.
-        model_mod.ModelConfig.tp_digest_env_for_test = .{};
+        model_mod.ModelConfig.tpDigestEnvForTestPtr().* = .{};
         var cfg_mtp = base;
         cfg_mtp.ownConfigMut(Dsv41Cfg).?.n_mtp = 3;
         try t.expect(!std.mem.eql(u8, &d_base, &cfg_mtp.tpConfigDigest()));
@@ -190,11 +190,11 @@ test "tp: M-89 peekRankSize, validateConfig, and ModelConfig.tpSlicePlan fail lo
         try t.expect(!std.mem.eql(u8, &d_base, &cfg_eng.tpConfigDigest()));
 
         // 8. Full 2-bit PREFILL/VERIFY_PROFILE separation (no 1-bit collapse).
-        model_mod.ModelConfig.tp_digest_env_for_test = .{ .prof = "1", .vprof = "0" };
+        model_mod.ModelConfig.tpDigestEnvForTestPtr().* = .{ .prof = "1", .vprof = "0" };
         const d_p10 = base.tpConfigDigest();
-        model_mod.ModelConfig.tp_digest_env_for_test = .{ .prof = "0", .vprof = "1" };
+        model_mod.ModelConfig.tpDigestEnvForTestPtr().* = .{ .prof = "0", .vprof = "1" };
         const d_p01 = base.tpConfigDigest();
-        model_mod.ModelConfig.tp_digest_env_for_test = .{ .prof = "1", .vprof = "1" };
+        model_mod.ModelConfig.tpDigestEnvForTestPtr().* = .{ .prof = "1", .vprof = "1" };
         const d_p11 = base.tpConfigDigest();
         try t.expect(!std.mem.eql(u8, &d_base, &d_p10));
         try t.expect(!std.mem.eql(u8, &d_base, &d_p01));
@@ -203,16 +203,16 @@ test "tp: M-89 peekRankSize, validateConfig, and ModelConfig.tpSlicePlan fail lo
         try t.expect(!std.mem.eql(u8, &d_p01, &d_p11));
 
         // 9. JACCL_ORDERED_RS and JACCL_RING.
-        model_mod.ModelConfig.tp_digest_env_for_test = .{ .ordered_rs = "0" };
+        model_mod.ModelConfig.tpDigestEnvForTestPtr().* = .{ .ordered_rs = "0" };
         try t.expect(!std.mem.eql(u8, &d_base, &base.tpConfigDigest()));
-        model_mod.ModelConfig.tp_digest_env_for_test = .{ .force_ring = "1" };
+        model_mod.ModelConfig.tpDigestEnvForTestPtr().* = .{ .force_ring = "1" };
         try t.expect(!std.mem.eql(u8, &d_base, &base.tpConfigDigest()));
 
         // 10. Per-rank memory ceiling inputs (#1104): iogpu.wired_limit_mb (0 vs 122880 MiB),
         // --wired-margin-gib, and kv_offload_active must match at handshake instead of diverging in warmup.
-        model_mod.ModelConfig.tp_digest_env_for_test = .{ .wired_limit_mb = 0 };
+        model_mod.ModelConfig.tpDigestEnvForTestPtr().* = .{ .wired_limit_mb = 0 };
         const d_wired_0 = base.tpConfigDigest();
-        model_mod.ModelConfig.tp_digest_env_for_test = .{ .wired_limit_mb = 122_880 };
+        model_mod.ModelConfig.tpDigestEnvForTestPtr().* = .{ .wired_limit_mb = 122_880 };
         const d_wired_120g = base.tpConfigDigest();
         try t.expect(!std.mem.eql(u8, &d_wired_0, &d_wired_120g));
         {
@@ -227,7 +227,7 @@ test "tp: M-89 peekRankSize, validateConfig, and ModelConfig.tpSlicePlan fail lo
             const bills_machine = @import("billing/machine.zig");
             const saved_wired = bills_machine.wiredLimitMbOverride().*;
             defer bills_machine.wiredLimitMbOverride().* = saved_wired;
-            model_mod.ModelConfig.tp_digest_env_for_test = .{};
+            model_mod.ModelConfig.tpDigestEnvForTestPtr().* = .{};
             bills_machine.wiredLimitMbOverride().* = 0;
             const d_live_0 = base.tpConfigDigest();
             bills_machine.wiredLimitMbOverride().* = 122_880;
@@ -236,10 +236,10 @@ test "tp: M-89 peekRankSize, validateConfig, and ModelConfig.tpSlicePlan fail lo
             try t.expectEqualSlices(u8, &d_wired_120g, &d_live_120g);
             try t.expect(!std.mem.eql(u8, &d_live_0, &d_live_120g));
         }
-        model_mod.ModelConfig.tp_digest_env_for_test = .{ .wired_limit_mb = 122_880, .wired_margin_gib = 4 };
+        model_mod.ModelConfig.tpDigestEnvForTestPtr().* = .{ .wired_limit_mb = 122_880, .wired_margin_gib = 4 };
         const d_margin_4 = base.tpConfigDigest();
         try t.expect(!std.mem.eql(u8, &d_wired_120g, &d_margin_4));
-        model_mod.ModelConfig.tp_digest_env_for_test = .{};
+        model_mod.ModelConfig.tpDigestEnvForTestPtr().* = .{};
         var cfg_kv_offload = base;
         cfg_kv_offload.kv_offload_active = true;
         try t.expect(!std.mem.eql(u8, &d_base, &cfg_kv_offload.tpConfigDigest()));
@@ -257,9 +257,9 @@ test "splithunt2: tpConfigDigest hashes --loop config so asymmetric looped ranks
     if (comptime !@hasField(arch_registry.Tag, "dsv41")) return error.SkipZigTest;
     const t = std.testing;
     const Dsv41Cfg = arch_registry.Mod(.dsv41).OwnConfig;
-    const saved_ov = model_mod.ModelConfig.tp_digest_env_for_test;
-    defer model_mod.ModelConfig.tp_digest_env_for_test = saved_ov;
-    model_mod.ModelConfig.tp_digest_env_for_test = .{};
+    const saved_ov = model_mod.ModelConfig.tpDigestEnvForTestPtr().*;
+    defer model_mod.ModelConfig.tpDigestEnvForTestPtr().* = saved_ov;
+    model_mod.ModelConfig.tpDigestEnvForTestPtr().* = .{};
 
     var base = model_mod.ModelConfig{ .model_type = "deepseek_v41", .num_hidden_layers = 40, .hidden_size = 5120 };
     base.setOwnConfig(Dsv41Cfg{ .layers = 40, .n_mtp = 2 });
@@ -297,9 +297,9 @@ test "splithunt3: tpConfigDigest distinguishes EXL3 quant rate/codebook/trunk ra
     if (comptime !@hasField(arch_registry.Tag, "dsv41")) return error.SkipZigTest;
     const t = std.testing;
     const Dsv41Cfg = arch_registry.Mod(.dsv41).OwnConfig;
-    const saved_ov = model_mod.ModelConfig.tp_digest_env_for_test;
-    defer model_mod.ModelConfig.tp_digest_env_for_test = saved_ov;
-    model_mod.ModelConfig.tp_digest_env_for_test = .{};
+    const saved_ov = model_mod.ModelConfig.tpDigestEnvForTestPtr().*;
+    defer model_mod.ModelConfig.tpDigestEnvForTestPtr().* = saved_ov;
+    model_mod.ModelConfig.tpDigestEnvForTestPtr().* = .{};
 
     var base = model_mod.ModelConfig{
         .model_type = "deepseek_v41",
@@ -360,9 +360,9 @@ test "splithunt3: tpConfigDigest distinguishes EXL3 quant rate/codebook/trunk ra
 
 test "splithunt3-siblings: tpConfigDigest distinguishes expert_quant_window and quant_overrides_hash and ignores SUSHI_LOOP_RING_WINDOW when loop inactive" {
     const t = std.testing;
-    const saved_ov = model_mod.ModelConfig.tp_digest_env_for_test;
-    defer model_mod.ModelConfig.tp_digest_env_for_test = saved_ov;
-    model_mod.ModelConfig.tp_digest_env_for_test = .{};
+    const saved_ov = model_mod.ModelConfig.tpDigestEnvForTestPtr().*;
+    defer model_mod.ModelConfig.tpDigestEnvForTestPtr().* = saved_ov;
+    model_mod.ModelConfig.tpDigestEnvForTestPtr().* = .{};
 
     var base = model_mod.ModelConfig{
         .model_type = "deepseek_v41",

@@ -254,6 +254,14 @@ pub const Fs = struct {
         try self.vfs.writeAt(r, truncate, off, bytes, len);
     }
 
+    pub fn testClearVerified(self: *const Fs) void {
+        self.vfs.testClearVerified();
+    }
+
+    pub fn testFlipLastTensorByte(self: *const Fs, path: []const u8) !void {
+        return @import("kv_disk_fs.zig").testFlipLastTensorByte(self, path);
+    }
+
     /// Atomically publishes `bytes` to `final` (no POSIX tmp+rename needed on the flat CAS store).
     pub fn writeRenamed(self: *const Fs, _: []const u8, final: []const u8, bytes: []const u8) !void {
         return self.writeInPlace(final, bytes, .meta);

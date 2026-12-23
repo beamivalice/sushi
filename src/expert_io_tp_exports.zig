@@ -955,6 +955,10 @@ pub const Impl = struct {
         return asEng(eng).unaliasToOwnedPools();
     }
 
+    pub fn es_unionBytes(eng: *const anyopaque) u64 {
+        return asEngConst(eng).unionBytes();
+    }
+
     pub fn es_unionPending(eng: *const anyopaque) u64 {
         return asEngConst(eng).unionPending();
     }
@@ -984,9 +988,18 @@ pub const Impl = struct {
     }
 };
 
+const test_impl = struct {
+    pub fn es_setIoPoolJobHook(eng: *anyopaque, hook: ?*const anyopaque) callconv(.c) void {
+        asEng(eng).io_pool.?.job_hook = if (hook) |p| @ptrCast(@alignCast(p)) else null;
+    }
+};
+
 pub fn exportAll() void {
     comptime {
         unit_call.verifySigs(call_mod.Sigs, Impl);
         unit_call.exportAll("sushi_expert_io_tp_", Impl);
+        if (@import("build_options").test_seams) {
+            @export(&test_impl.es_setIoPoolJobHook, .{ .name = "sushi_expert_io_tp_test_set_io_pool_job_hook", .visibility = .hidden });
+        }
     }
 }

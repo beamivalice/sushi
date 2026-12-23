@@ -1961,7 +1961,7 @@ pub fn seedCapBuf(s: mlx.mlx_stream, src: mlx.mlx_array, axis: usize, reserve: u
     errdefer _ = mlx.mlx_array_free(seeded);
     const kept = try grown.write(&seeded, src, start[0..nd], stop[0..nd], s);
     // Not counted in `qsa_cap_buf_allocs`: that counter means "capBufAppend had to grow".
-    if (comptime @import("build_options").test_seams) qsa_history_seeds += 1;
+    if (comptime @import("build_options").test_seams) @import("../test_seam_cells.zig").state().qsa_history_seeds += 1;
     return kept;
 }
 
@@ -2031,7 +2031,7 @@ pub fn capBufAppend(s: mlx.mlx_stream, buf: *mlx_pages.InPlace, view: *mlx.mlx_a
     for (csh, 0..) |d, i| stop[i] = d;
 
     if (plan.new_cap != cap) {
-        if (comptime @import("build_options").test_seams) qsa_cap_buf_allocs += 1;
+        if (comptime @import("build_options").test_seams) @import("../test_seam_cells.zig").state().qsa_cap_buf_allocs += 1;
         try growCapBuf(s, buf, count.*, axis, chunk, plan.new_cap);
     }
     start[axis] = count.*;
@@ -2808,10 +2808,14 @@ pub fn qsaKeyAppendPlan(rows: usize, cap: usize, add: usize, hold: Hold, ratio: 
 }
 
 /// How many times a capacity buffer actually allocated.
-pub var qsa_cap_buf_allocs: if (@import("build_options").test_seams) usize else void = if (@import("build_options").test_seams) 0 else {};
+pub inline fn qsaCapBufAllocsPtr() *usize {
+    return &@import("../test_seam_cells.zig").state().qsa_cap_buf_allocs;
+}
 
 /// How many times a QSA history accelerator was re-seeded from its authority (`seedCapBuf`).
-pub var qsa_history_seeds: if (@import("build_options").test_seams) usize else void = if (@import("build_options").test_seams) 0 else {};
+pub inline fn qsaHistorySeedsPtr() *usize {
+    return &@import("../test_seam_cells.zig").state().qsa_history_seeds;
+}
 
 /// Pooled blocks every entry's history buffer has room for: the fewest, and 0 where none holds one (a cold or restored
 /// history grows its first buffer at its first append). What the chunk bill prices the history's next growth from.
@@ -2854,7 +2858,7 @@ fn growCapBufAhead(s: mlx.mlx_stream, buf: *mlx_pages.InPlace, view: *mlx.mlx_ar
     // The view is a slice of the old buffer, which stays alive while it does.
     if (view.ctx != null) _ = mlx.mlx_array_free(view.*);
     view.* = .{ .ctx = null };
-    if (comptime @import("build_options").test_seams) qsa_cap_buf_allocs += 1;
+    if (comptime @import("build_options").test_seams) @import("../test_seam_cells.zig").state().qsa_cap_buf_allocs += 1;
     try growCapBuf(s, buf, count, axis, buf.array, plan.new_cap);
     try mlx.check(mlx.mlx_array_eval(buf.array));
     mlx.engine.trim();
@@ -6034,10 +6038,10 @@ test "a capacity buffer an append finds off MLX's page grid writes in place on C
     var view: mlx.mlx_array = .{ .ctx = null };
     defer _ = mlx.mlx_array_free(view);
     var count: c_int = 1000;
-    const allocs_before = qsa_cap_buf_allocs;
+    const allocs_before = qsaCapBufAllocsPtr().*;
     try capBufAppend(s, &buf, &view, &count, row, 1, .{ .end = 1100 }, 1);
     try mlx.check(mlx.mlx_array_eval(buf.array));
-    try testing.expectEqual(allocs_before, qsa_cap_buf_allocs);
+    try testing.expectEqual(allocs_before, qsaCapBufAllocsPtr().*);
     try testing.expectEqual(@as(c_int, 1001), count);
     try testing.expectEqual(ptr_before, mlx.mlx_array_data_uint8(buf.array));
     try testing.expectEqualSlices(c_int, &[_]c_int{ 1, 1001, 128 }, mlx.getShape(view));

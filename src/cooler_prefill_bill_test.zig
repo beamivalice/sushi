@@ -23,10 +23,10 @@ test "cooler contract: a Cooler prefill's chunks before the tail project no logi
             defer ld.close();
             var long: [700]u32 = undefined;
             for (&long, 0..) |*t, i| t.* = ids[i % ids.len];
-            const before = @import("trunk.zig").head_rows_for_test;
+            const before = @import("trunk.zig").headRowsForTestPtr().*;
             var got = try greedy(&ld, &long, 2);
             got.deinit(testing.allocator);
-            const rows = @import("trunk.zig").head_rows_for_test - before;
+            const rows = @import("trunk.zig").headRowsForTestPtr().* - before;
             // An arch with a head of its own projects none through the trunk's.
             if (rows == 0) return error.SkipZigTest;
             errdefer std.debug.print("cooler contract: a 700-token prompt and 2 tokens projected {d} head rows\n", .{rows});

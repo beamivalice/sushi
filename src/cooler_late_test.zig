@@ -83,13 +83,13 @@ fn checkLateFixture(comptime C: type, dir: []const u8, ids: []const u32) !void {
     cooler.config.max_concurrent = @max(cooler.config.max_concurrent, 4);
     if (cooler.config.image_token_id != 0) cooler.config.keeps_tower = true;
     const verify_cap: ?usize = if (@hasDecl(C, "specTokens")) mtp_policy.mtpVerifyDraftsMax(&cooler.config) else null;
-    const warms = @import("cooler_warm.zig").runs_for_test;
+    const warms = @import("cooler_warm.zig").runsForTestPtr().*;
     try cooler.loadServedWith(dir, verify_cap);
     defer cooler.close();
     // A served warm that ran its requests ran one chunk at the width a prefill takes beside a decoding request.
     const beside = cooler.config.interleave_prefill_chunk;
-    if (@import("cooler_warm.zig").runs_for_test != warms and beside != 0 and beside < cooler.config.static_prefill_chunk)
-        try testing.expectEqual(beside, @import("cooler_warm.zig").beside_rows_for_test);
+    if (@import("cooler_warm.zig").runsForTestPtr().* != warms and beside != 0 and beside < cooler.config.static_prefill_chunk)
+        try testing.expectEqual(beside, @import("cooler_warm.zig").besideRowsForTestPtr().*);
     if (!std.meta.eql(cooler.xfm.cache.config, @import("billing/policy.zig").kvCacheForLaunch(&cooler.config, null).config)) {
         const turn = arch_handle.turnFor(cooler.h, &cooler.config);
         defer turn.end();
@@ -504,7 +504,7 @@ test "cooler contract: after a Cooler load's served warm, lengths, restore and b
 /// A box whose free memory is `base` plus what the decoder pools gave back: a prefill chunk that does not fit it
 /// releases pools until it does (the lend `dsv41_borrow.beforeForward` makes).
 const LendProbe = struct {
-    var engine: ?*@import("expert_stream.zig").Engine = null;
+    var engine: ?*@import("expert_stream_types.zig").Engine = null;
     var base: u64 = 0;
     /// The most pools out on loan at one read.
     var most: usize = 0;
@@ -591,11 +591,11 @@ test "cooler contract: after a Cooler load's warm, and after one whose served wa
             // nothing.
             for (0..2) |load| {
                 if (load == 1) mlx.engine.pipeline_registry.resetForTest();
-                const runs = cooler_warm.runs_for_test;
+                const runs = cooler_warm.runsForTestPtr().*;
                 var ld: Load = undefined;
                 try ld.open(C, dir, true);
                 defer ld.close();
-                try testing.expectEqual(@as(u32, if (load == 0) 1 else 0), cooler_warm.runs_for_test - runs);
+                try testing.expectEqual(@as(u32, if (load == 0) 1 else 0), cooler_warm.runsForTestPtr().* - runs);
                 const r = (try lendingPrefill(&ld, dir, ids)) orelse return error.SkipZigTest;
                 errdefer std.debug.print("cooler contract: load {d}: a prefill that lent {d} pools compiled:\n{f}", .{ load, r.released, mlx.engine.late_names.snapshot() });
                 try testing.expect(r.released > 0);

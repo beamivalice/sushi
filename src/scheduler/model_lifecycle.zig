@@ -506,7 +506,7 @@ pub fn unloadModelIfIdle(self: *Scheduler, id_or_empty: []const u8, idle_window_
             }
         }
         self.registry.markEvictingLocked(entry);
-        const drained = self.registry.waitForRefcountZeroWithinLocked(entry, Scheduler.unload_drain_ms) catch |err| {
+        const drained = self.registry.waitForRefcountZeroWithinLocked(entry, Scheduler.unloadDrainMs()) catch |err| {
             self.registry.unmarkEvictingLocked(entry);
             self.registry.mutex.unlock(self.io);
             return err;
@@ -550,7 +550,7 @@ pub fn unloadModelIfIdle(self: *Scheduler, id_or_empty: []const u8, idle_window_
                     }
                 }
             }
-            log.warn("[registry] unload of {s} refused: {d} request(s) still hold it after {d} ms (pending={d}, prefilling={d}, decoding={d}, reqs={any})\n", .{ entry.id, held, Scheduler.unload_drain_ms, pending, prefilling, decoding, ids[0..ids_n] });
+            log.warn("[registry] unload of {s} refused: {d} request(s) still hold it after {d} ms (pending={d}, prefilling={d}, decoding={d}, reqs={any})\n", .{ entry.id, held, Scheduler.unloadDrainMs(), pending, prefilling, decoding, ids[0..ids_n] });
             return error.ModelBusy;
         }
         self.registry.mutex.unlock(self.io);

@@ -9,7 +9,10 @@
 //! Every signature in `Sigs` is comptime-checked against `scheduler_exports.fns` inside
 //! `scheduler.o` (and `cross_unit_abi_test.zig`) via `unit_call.verifySigs`.
 const std = @import("std");
+const build_options = @import("build_options");
 const unit_call = @import("unit_call.zig");
+const mlx = @import("tensor.zig");
+const vision_queue = @import("media_types.zig");
 const state = @import("scheduler/state.zig");
 const metrics_mod = @import("metrics.zig");
 const model_mod = @import("model.zig");
@@ -171,3 +174,144 @@ pub const roundCostRestoreTable = scheduler_load_call.roundCostRestoreTable;
 pub const mtpPolicyResolveDepthCap = scheduler_load_call.mtpPolicyResolveDepthCap;
 pub const mtpPolicyDepthCapFree = scheduler_load_call.mtpPolicyDepthCapFree;
 pub const mtpPolicyWarmVerifyCap = scheduler_load_call.mtpPolicyWarmVerifyCap;
+
+// ---------------------------------------------------------------------------
+// Test-only scheduler harness C-ABI (`build_options.test_seams == true` ONLY).
+// Zero symbols in production `scheduler.o`; lets GPU test domains share
+// `scheduler_test.o` instead of compiling `scheduler.zig` + `decode_tick.zig`
+// + `inference_loop.zig` + `prefill_driver.zig` + `queue_ops.zig` locally.
+// ---------------------------------------------------------------------------
+pub const TestCommitFn = *const fn (*Scheduler, *Slot) void;
+
+pub const TestSigs = if (build_options.test_seams) struct {
+    pub const initForTest = fn (std.Io, std.mem.Allocator) Scheduler;
+    pub const respellPrompt = fn (*Slot) void;
+    pub const admitPending = fn (*Scheduler) usize;
+    pub const endPrefilling = fn (*Scheduler) void;
+    pub const loopUnit = fn (*Scheduler, *state.LoopState) bool;
+    pub const failPrefill = fn (*Slot, []const u8) void;
+    pub const failTick = fn ([]const *Slot, []const u8, []const u8) void;
+    pub const postPrefillTerminal = fn (*Scheduler, *Slot) bool;
+    pub const postPrefillTerminalWith = fn (*Scheduler, *Slot, TestCommitFn) bool;
+    pub const cullDecoding = fn (*Scheduler) void;
+    pub const cullDecodingWith = fn (*Scheduler, TestCommitFn) void;
+    pub const drainSlots = fn (*Scheduler, []const *Slot) void;
+    pub const cleanupSlot = fn (*Scheduler, *Slot) void;
+    pub const commitCancelledAtCleanup = fn (*Scheduler, *Slot, TestCommitFn) void;
+    pub const releaseRequestState = fn (*Slot, []const u8) void;
+    pub const releaseNativeStateWith = fn (*Slot, []const u8) void;
+    pub const releaseNativeState = fn (*Slot) void;
+    pub const slotStateBytes = fn (*const Slot) u64;
+    pub const flushLiveState = fn (*LoadedModel, []const u8) void;
+    pub const commitSlotIfApplicable = fn (*Scheduler, *Slot) void;
+    pub const prefillUnit = fn (*Scheduler, *Slot) anyerror!state.PrefillStep;
+    pub const runPrefill = fn (*Scheduler, *Slot) anyerror!void;
+    pub const runDecodeTick = fn (*Scheduler, []*Slot) anyerror!void;
+    pub const orphanVision = fn (*Scheduler, mlx.mlx_array) void;
+    pub const popCleanupLocked = fn (*Scheduler) ?*Slot;
+    pub const drainCleanupQueue = fn (*Scheduler) void;
+    pub const deinitCleanupQueueForTest = fn (*Scheduler) void;
+    pub const takeTeardownLocked = fn (*Scheduler, []*Slot) state.TeardownTake;
+    pub const destroyAbandoned = fn (?*Slot) void;
+    pub const takeOrphanedVisionLocked = fn (*Scheduler, *[vision_queue.orphan_vision_cap]mlx.mlx_array) usize;
+    pub const finalizeSlotOnce = fn (*Scheduler, *Slot, state.FinalizeMode) void;
+} else struct {};
+
+inline fn testCall(comptime name: []const u8, args: std.meta.ArgsTuple(@field(TestSigs, name))) @typeInfo(@field(TestSigs, name)).@"fn".return_type.? {
+    comptime std.debug.assert(build_options.test_seams);
+    return unit_call.callTyped("sushi_scheduler_test_" ++ name, @field(TestSigs, name), args);
+}
+
+pub fn testInitForTest(io: std.Io, allocator: std.mem.Allocator) Scheduler {
+    return testCall("initForTest", .{ io, allocator });
+}
+pub fn testRespellPrompt(slot: *Slot) void {
+    return testCall("respellPrompt", .{slot});
+}
+pub fn testAdmitPending(sch: *Scheduler) usize {
+    return testCall("admitPending", .{sch});
+}
+pub fn testEndPrefilling(sch: *Scheduler) void {
+    return testCall("endPrefilling", .{sch});
+}
+pub fn testLoopUnit(sch: *Scheduler, loop: *state.LoopState) bool {
+    return testCall("loopUnit", .{ sch, loop });
+}
+pub fn testFailPrefill(slot: *Slot, err: anyerror) void {
+    return testCall("failPrefill", .{ slot, unit_call.err_name.format(err) });
+}
+pub fn testFailTick(active: []const *Slot, err: anyerror, tag: []const u8) void {
+    return testCall("failTick", .{ active, unit_call.err_name.format(err), tag });
+}
+pub fn testPostPrefillTerminal(sch: *Scheduler, slot: *Slot) bool {
+    return testCall("postPrefillTerminal", .{ sch, slot });
+}
+pub fn testPostPrefillTerminalWith(sch: *Scheduler, slot: *Slot, commit: TestCommitFn) bool {
+    return testCall("postPrefillTerminalWith", .{ sch, slot, commit });
+}
+pub fn testCullDecoding(sch: *Scheduler) void {
+    return testCall("cullDecoding", .{sch});
+}
+pub fn testCullDecodingWith(sch: *Scheduler, commit: TestCommitFn) void {
+    return testCall("cullDecodingWith", .{ sch, commit });
+}
+pub fn testDrainSlots(sch: *Scheduler, slots: []const *Slot) void {
+    return testCall("drainSlots", .{ sch, slots });
+}
+pub fn testCleanupSlot(sch: *Scheduler, s: *Slot) void {
+    return testCall("cleanupSlot", .{ sch, s });
+}
+pub fn testCommitCancelledAtCleanup(sch: *Scheduler, s: *Slot, commit: TestCommitFn) void {
+    return testCall("commitCancelledAtCleanup", .{ sch, s, commit });
+}
+pub fn testReleaseRequestState(slot: *Slot, why: []const u8) void {
+    return testCall("releaseRequestState", .{ slot, why });
+}
+pub fn testReleaseNativeStateWith(slot: *Slot, reason: []const u8) void {
+    return testCall("releaseNativeStateWith", .{ slot, reason });
+}
+pub fn testReleaseNativeState(slot: *Slot) void {
+    return testCall("releaseNativeState", .{slot});
+}
+pub fn testSlotStateBytes(s: *const Slot) u64 {
+    return testCall("slotStateBytes", .{s});
+}
+pub fn testFlushLiveState(entry: *LoadedModel, why: []const u8) void {
+    return testCall("flushLiveState", .{ entry, why });
+}
+pub fn testCommitSlotIfApplicable(sch: *Scheduler, slot: *Slot) void {
+    return testCall("commitSlotIfApplicable", .{ sch, slot });
+}
+pub fn testPrefillUnit(sch: *Scheduler, slot: *Slot) anyerror!state.PrefillStep {
+    return testCall("prefillUnit", .{ sch, slot });
+}
+pub fn testRunPrefill(sch: *Scheduler, slot: *Slot) anyerror!void {
+    return testCall("runPrefill", .{ sch, slot });
+}
+pub fn testRunDecodeTick(sch: *Scheduler, active: []*Slot) anyerror!void {
+    return testCall("runDecodeTick", .{ sch, active });
+}
+pub fn testOrphanVision(sch: *Scheduler, ve: mlx.mlx_array) void {
+    return testCall("orphanVision", .{ sch, ve });
+}
+pub fn testPopCleanupLocked(sch: *Scheduler) ?*Slot {
+    return testCall("popCleanupLocked", .{sch});
+}
+pub fn testDrainCleanupQueue(sch: *Scheduler) void {
+    return testCall("drainCleanupQueue", .{sch});
+}
+pub fn testDeinitCleanupQueueForTest(sch: *Scheduler) void {
+    return testCall("deinitCleanupQueueForTest", .{sch});
+}
+pub fn testTakeTeardownLocked(sch: *Scheduler, batch: []*Slot) state.TeardownTake {
+    return testCall("takeTeardownLocked", .{ sch, batch });
+}
+pub fn testDestroyAbandoned(head: ?*Slot) void {
+    return testCall("destroyAbandoned", .{head});
+}
+pub fn testTakeOrphanedVisionLocked(sch: *Scheduler, out: *[vision_queue.orphan_vision_cap]mlx.mlx_array) usize {
+    return testCall("takeOrphanedVisionLocked", .{ sch, out });
+}
+pub fn testFinalizeSlotOnce(sch: *Scheduler, slot: *Slot, mode: state.FinalizeMode) void {
+    return testCall("finalizeSlotOnce", .{ sch, slot, mode });
+}

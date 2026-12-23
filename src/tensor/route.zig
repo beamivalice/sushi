@@ -87,16 +87,14 @@ pub const recoverTickState = core.recoverTickState;
 pub const sessionModeName = core.sessionModeName;
 
 /// On while a forward of ours runs: the makers that take no stream and no array (a host array, a vector, a kernel
-/// config) make engine objects.
-pub var active: bool = false;
+/// config) make engine objects. Private so callers outside `src/tensor/route.zig` use `isActive()` across unit splits.
+var active: bool = false;
 
 /// The makers that take no stream make the engine's objects (`own`) or MLX's from here to `Makers.end`, whatever the
 /// scope around: a forward of ours inside a turn of MLX's, or a read of MLX's own arrays inside a forward of ours.
 pub fn makers(own: bool) Makers {
     if (comptime split.call_cooler_extern) {
-        const m = cooler_call.callTyped("route_makers", @TypeOf(makers), .{own});
-        if (comptime @import("build_options").test_seams) active = isActive();
-        return m;
+        return cooler_call.callTyped("route_makers", @TypeOf(makers), .{own});
     }
     const was = active;
     active = own;
@@ -109,7 +107,6 @@ pub const Makers = struct {
     pub fn end(self: Makers) void {
         if (comptime split.call_cooler_extern) {
             cooler_call.callTyped("route_Makers_end", @TypeOf(end), .{self});
-            if (comptime @import("build_options").test_seams) active = isActive();
             return;
         }
         active = self.was;
@@ -121,7 +118,6 @@ pub const Makers = struct {
 pub fn enter(s: S) Scope {
     if (comptime split.call_cooler_extern) {
         const sc = cooler_call.callTyped("route_enter", @TypeOf(enter), .{s});
-        if (comptime @import("build_options").test_seams) active = isActive();
         return sc;
     }
     const own = core.isStream(s);
@@ -138,7 +134,6 @@ pub const Scope = struct {
     pub fn end(self: Scope) void {
         if (comptime split.call_cooler_extern) {
             cooler_call.callTyped("route_Scope_end", @TypeOf(end), .{self});
-            if (comptime @import("build_options").test_seams) active = isActive();
             return;
         }
         if (!self.own) return;
@@ -154,7 +149,6 @@ var holds: u32 = 0;
 pub fn hold() void {
     if (comptime split.call_cooler_extern) {
         cooler_call.callTyped("route_hold", @TypeOf(hold), .{});
-        if (comptime @import("build_options").test_seams) active = isActive();
         return;
     }
     // A hold is the engine's own load: the engine exists from the first one on.
@@ -166,7 +160,6 @@ pub fn hold() void {
 pub fn unhold() void {
     if (comptime split.call_cooler_extern) {
         cooler_call.callTyped("route_unhold", @TypeOf(unhold), .{});
-        if (comptime @import("build_options").test_seams) active = isActive();
         return;
     }
     holds -= 1;
@@ -198,7 +191,6 @@ pub fn turnIdle() bool {
 pub fn leftByTest(w: *std.Io.Writer, kept: u32, kept_lights: usize) bool {
     if (comptime split.call_cooler_extern) {
         const res = cooler_call.callTyped("route_leftByTest", @TypeOf(leftByTest), .{w, kept, kept_lights});
-        if (comptime @import("build_options").test_seams) active = isActive();
         return res;
     }
     var left = false;
@@ -281,7 +273,6 @@ pub fn leftByTest(w: *std.Io.Writer, kept: u32, kept_lights: usize) bool {
 pub fn turnTo(own: bool) Turn {
     if (comptime split.call_cooler_extern) {
         const t = cooler_call.callTyped("route_turnTo", @TypeOf(turnTo), .{own});
-        if (comptime @import("build_options").test_seams) active = isActive();
         return t;
     }
     return turnToModel(own, null);
@@ -315,7 +306,6 @@ var depth: usize = 0;
 pub fn turnToModel(own: bool, slot: ?*BudgetSlot) Turn {
     if (comptime split.call_cooler_extern) {
         const t = cooler_call.callTyped("route_turnToModel", @TypeOf(turnToModel), .{own, slot});
-        if (comptime @import("build_options").test_seams) active = isActive();
         return t;
     }
     if (holds == 0) return .{};
@@ -372,7 +362,6 @@ pub const Turn = struct {
     pub fn end(self: Turn) void {
         if (comptime split.call_cooler_extern) {
             cooler_call.callTyped("route_Turn_end", @TypeOf(end), .{self});
-            if (comptime @import("build_options").test_seams) active = isActive();
             return;
         }
         if (!self.took) return;
@@ -2688,6 +2677,10 @@ pub fn kernelApplyInPlace(k: mlx.mlx_fast_metal_kernel, inputs: V, c: mlx.mlx_fa
 
 /// Test-only hooks for `src/tensor/route_test.zig`; empty in non-test builds so private routing state stays hidden.
 pub const test_hooks = if (@import("build_options").test_seams) struct {
+    pub fn activePtr() *bool {
+        return &active;
+    }
+
     pub fn holdsPtr() *u32 {
         return &holds;
     }

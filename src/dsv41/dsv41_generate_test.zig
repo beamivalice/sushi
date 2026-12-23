@@ -501,14 +501,14 @@ fn expectCoolerAsksNothing(dir: []const u8) !void {
 }
 
 /// The SSD tier as the scheduler arms it for a Cooler load, on a 256-token grid.
-fn coolerTier(f: *EngineFixture, at: []const u8) !@import("../prefix_cache.zig").HotPrefixCache {
+fn coolerTier(f: *EngineFixture, at: []const u8) !@import("../prefix_cache_client.zig").HotPrefixCache {
     return coolerTierOf(&f.config, at);
 }
 
 /// The SSD-first hybrid tier a Cooler load builds for `config`, at `at`.
-fn coolerTierOf(config: *const model_mod.ModelConfig, at: []const u8) !@import("../prefix_cache.zig").HotPrefixCache {
-    const kv_disk_cache = @import("../kv_disk_cache.zig");
-    var hc = @import("../prefix_cache.zig").HotPrefixCache.initWithMem(testing.allocator, 0, 0);
+fn coolerTierOf(config: *const model_mod.ModelConfig, at: []const u8) !@import("../prefix_cache_client.zig").HotPrefixCache {
+    const kv_disk_cache = @import("../kv_disk_client.zig");
+    var hc = @import("../prefix_cache_client.zig").HotPrefixCache.initWithMem(testing.allocator, 0, 0);
     errdefer hc.deinit();
     hc.ssd_first = true;
     hc.hybrid = true;
@@ -669,7 +669,7 @@ fn wideChunkProof(dir: []const u8, plans: []const []const usize, cache_bytes: u6
                 hook.stage_on_engine = false;
             }
             if (refused) |name| {
-                const scope_was = mlx.engine.active;
+                const scope_was = mlx.engine.isActive();
                 if (wideRun(a, &xfm, &prompt, chunks, 6)) |ran| {
                     var r = ran;
                     r.deinit(a);
@@ -678,7 +678,7 @@ fn wideChunkProof(dir: []const u8, plans: []const []const usize, cache_bytes: u6
                 var buf: [512]u8 = undefined;
                 const said = mlx.takeError(&buf) orelse return error.NoRefusalMessage;
                 // A refused forward gives the scope back as it found it.
-                try testing.expectEqual(scope_was, mlx.engine.active);
+                try testing.expectEqual(scope_was, mlx.engine.isActive());
                 try testing.expect(std.mem.indexOf(u8, said, name) != null);
                 // A refused launch is its own failure: the kernel arm it used stays on for the process.
                 try testing.expect(!@import("sushi_trellis").kernels.gemmNaxFailedPtr().*);
@@ -1642,8 +1642,8 @@ test "dsv41 generator: when not width-exact a seeded sampled request verifies at
 test "dsv41 generator: the restore point behind a thought's closer, written mid-decode, restores from an SSD file to the live state's continuation bit for bit (DSV41_TINY)" {
     try mlx.requireGpu();
     const dsv41_model = @import("dsv41_model.zig");
-    const prefix_cache = @import("../prefix_cache.zig");
-    const kv_disk_cache = @import("../kv_disk_cache.zig");
+    const prefix_cache = @import("../prefix_cache_client.zig");
+    const kv_disk_cache = @import("../kv_disk_client.zig");
     const a = testing.allocator;
     const io = std.Io.Threaded.global_single_threaded.io();
     const hfx = try heldTiny();
@@ -1966,7 +1966,7 @@ test "dsv41 serving: a model another model's load evicts writes its live restore
     try testing.expect(victim.handle == null);
     try testing.expect(!mlx.errorPending());
 
-    var tier = try @import("../kv_disk_cache.zig").DiskTier.init(a, io, base, "dsv41-census", 0, 128);
+    var tier = try @import("../kv_disk_client.zig").DiskTier.init(a, io, base, "dsv41-census", 0, 128);
     defer tier.deinit();
     var found = false;
     for (tier.entries.items) |*e| found = found or std.mem.indexOfScalar(u32, e.ssm_positions, point) != null;
@@ -1977,13 +1977,13 @@ test "dsv41 engine: a Cooler load holds the engine's scope from its load to its 
     try mlx.requireGpu();
     const dir = std.mem.span(std.c.getenv("DSV41_STQ_TINY") orelse return error.SkipZigTest);
     const dsv41_model = @import("dsv41_model.zig");
-    try testing.expect(!mlx.engine.active and !mlx.engine.holding());
+    try testing.expect(!mlx.engine.isActive() and !mlx.engine.holding());
     {
         var fx: EngineFixture = undefined;
         try fx.open(dir);
         defer fx.deinit();
         const m = fx.model();
-        try testing.expect(mlx.engine.active and mlx.engine.holding());
+        try testing.expect(mlx.engine.isActive() and mlx.engine.holding());
         try testing.expect(mlx.engine.isStream(fx.xfm.s) and mlx.engine.isStream(m.s));
         var logits = mlx.mlx_array_new();
         defer _ = mlx.mlx_array_free(logits);
@@ -1994,11 +1994,11 @@ test "dsv41 engine: a Cooler load holds the engine's scope from its load to its 
         const was = dsv41_model.ownBegin(m);
         const again = dsv41_model.ownBegin(m);
         dsv41_model.ownEnd(m, again);
-        try testing.expect(mlx.engine.active);
+        try testing.expect(mlx.engine.isActive());
         dsv41_model.ownEnd(m, was);
-        try testing.expect(mlx.engine.active);
+        try testing.expect(mlx.engine.isActive());
         _ = mlx.mlx_array_free(try dsv41_serving.sampledDraws(sampling, logits, 2, fx.xfm.s));
-        try testing.expect(mlx.engine.active);
+        try testing.expect(mlx.engine.isActive());
 
         // The idle tick keeps the engine's queue resident.
         mlx.gpuTouch();
@@ -2009,9 +2009,9 @@ test "dsv41 engine: a Cooler load holds the engine's scope from its load to its 
             try other.open(dir);
             other.deinit();
         }
-        try testing.expect(mlx.engine.active and mlx.engine.holding());
+        try testing.expect(mlx.engine.isActive() and mlx.engine.holding());
     }
-    try testing.expect(!mlx.engine.active and !mlx.engine.holding());
+    try testing.expect(!mlx.engine.isActive() and !mlx.engine.holding());
 }
 
 test "dsv41 engine: a Cooler load that fails beside a resident Cooler model leaves that model's scope and seal as they were (DSV41_STQ_TINY)" {
@@ -4671,7 +4671,7 @@ test "dsv41 serving: a live point the SSD tier dropped after it was flushed is w
         try dsv41_prefix.liveOf(&hc).keep(a, m, &cp, null);
     }
     const Tier = struct {
-        fn holds(t: *@import("../prefix_cache.zig").HotPrefixCache, pos: usize) bool {
+        fn holds(t: *@import("../prefix_cache_client.zig").HotPrefixCache, pos: usize) bool {
             for (t.disk.?.entries.items) |*e| if (std.mem.indexOfScalar(u32, e.ssm_positions, @intCast(pos)) != null) return true;
             return false;
         }
@@ -4741,7 +4741,7 @@ test "dsv41 engine: a write-through or a restore that fails and is handled leave
     }
     const Restore = struct {
         fx: *EngineFixture,
-        hc: *@import("../prefix_cache.zig").HotPrefixCache,
+        hc: *@import("../prefix_cache_client.zig").HotPrefixCache,
         prompt: []const u32,
         fn go(q: @This()) anyerror!usize {
             try q.fx.xfm.resetCache();
@@ -5237,7 +5237,7 @@ test "dsv41 generator: a chat prompt's snapshot sits before its last assistant o
 
 test "dsv41 generator: under a write-through every restore point the tier takes is gone before the next forward, and the tokens do not move (DSV41_TINY)" {
     try mlx.requireGpu();
-    const floor = @import("../kv_disk_cache.zig").MIN_PERSIST_TOKENS;
+    const floor = @import("../kv_disk_client.zig").MIN_PERSIST_TOKENS;
     const hfx = try heldTiny();
     const a = testing.allocator;
     const io = std.Io.Threaded.global_single_threaded.io();
@@ -5927,7 +5927,7 @@ test "dsv41 engine: a DSpark round refused at any of its pool buffers leaks noth
 test "dsv41 engine: on a Cooler load a prefill that releases the decoder's pools and reads them back gives the same logits, with nothing asked of MLX and no slab left waiting (DSV41_STQ_TINY)" {
     try mlx.requireGpu();
     const a = testing.allocator;
-    const es = @import("../expert_stream.zig");
+    const es = @import("../expert_stream_types.zig");
     const es_slabs = @import("../expert_stream/slabs.zig");
     const fx = try heldStq();
     const m = fx.model();
@@ -5977,7 +5977,7 @@ test "dsv41 engine: on a Cooler load a prefill that releases the decoder's pools
 test "dsv41 engine: a RAM entry restored twice on a Cooler load continues like cold both times (DSV41_STQ_TINY)" {
     try mlx.requireGpu();
     const a = testing.allocator;
-    const pc = @import("../prefix_cache.zig");
+    const pc = @import("../prefix_cache_client.zig");
     const dense = trunk_mod.KVQuantConfig.dense;
     const fx = try heldStq();
     const m = fx.model();
@@ -6023,7 +6023,7 @@ test "dsv41 engine: a RAM entry restored twice on a Cooler load continues like c
 test "dsv41 engine: a Cooler state rolled back in place to a point it kept continues like cold, turn after turn (DSV41_STQ_TINY)" {
     try mlx.requireGpu();
     const a = testing.allocator;
-    const pc = @import("../prefix_cache.zig");
+    const pc = @import("../prefix_cache_client.zig");
     const dense = trunk_mod.KVQuantConfig.dense;
     const fx = try heldStq();
     const m = fx.model();
@@ -6087,7 +6087,7 @@ test "dsv41 engine: the SSD namespace names the Engram token map the load runs, 
 test "dsv41 engine: a finished request's state is the next turn's deepest point, and the turn continues from it as the state itself would (DSV41_STQ_TINY)" {
     try mlx.requireGpu();
     const a = testing.allocator;
-    const pc = @import("../prefix_cache.zig");
+    const pc = @import("../prefix_cache_client.zig");
     const dense = trunk_mod.KVQuantConfig.dense;
     const fx = try heldStq();
     const m = fx.model();
@@ -6138,7 +6138,7 @@ test "dsv41 engine: a finished request's state is the next turn's deepest point,
             defer tmp.cleanup();
             var tmp_buf: [std.fs.max_path_bytes]u8 = undefined;
             const tmp_root = tmp_buf[0..try tmp.dir.realPath(testing.io, &tmp_buf)];
-            hc.disk = try @import("../kv_disk_cache.zig").DiskTier.init(a, testing.io, tmp_root, "dsv41-reply-end", 0, 128);
+            hc.disk = try @import("../kv_disk_client.zig").DiskTier.init(a, testing.io, tmp_root, "dsv41-reply-end", 0, 128);
             defer if (hc.disk) |*d| {
                 d.deinit();
                 hc.disk = null;
@@ -6160,7 +6160,7 @@ test "dsv41 engine: a finished request's state is the next turn's deepest point,
 test "dsv41 engine: a slot request holds the one decode state while it runs and parks it at its end; the next turn rolls back onto it from RAM, a miss serves from it reset, and the bill follows the state (DSV41_STQ_TINY)" {
     try mlx.requireGpu();
     const a = testing.allocator;
-    const pc = @import("../prefix_cache.zig");
+    const pc = @import("../prefix_cache_client.zig");
     const dsv41_model = @import("dsv41_model.zig");
     const thought_point = @import("dsv41_thought_point.zig");
     const dense = trunk_mod.KVQuantConfig.dense;
@@ -6311,7 +6311,7 @@ test "dsv41 engine: a slot's first forward whose pipeline wait fails, or whose r
 test "dsv41 engine: a record of the live state picks only while the model runs that state: a miss resets it, and the old record never matches what follows (DSV41_STQ_TINY)" {
     try mlx.requireGpu();
     const a = testing.allocator;
-    const pc = @import("../prefix_cache.zig");
+    const pc = @import("../prefix_cache_client.zig");
     const fx = try heldStq();
     const m = fx.model();
     var buf: [40]u32 = undefined;

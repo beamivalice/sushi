@@ -480,12 +480,16 @@ pub const EncodeSteps = struct {
 pub const EncodeStep = enum { more, done };
 
 /// Tests-only override for `freeVisionArray` (dead-code eliminated in non-test builds).
-pub var slot_vision_free_test_hook: ?*const fn (mlx.mlx_array) void = null;
+pub fn setSlotVisionFreeTestHook(hook: ?*const fn (mlx.mlx_array) void) void {
+    comptime std.debug.assert(build_options.test_seams);
+    @import("test_seam_cells.zig").state().slot_vision_free_hook = if (hook) |f| @ptrCast(f) else null;
+}
 
 /// Inference thread only (the sole mlx caller), like every other free of a slot's arrays.
 pub fn freeVisionArray(ve: mlx.mlx_array) void {
     if (comptime build_options.test_seams) {
-        if (slot_vision_free_test_hook) |hook| {
+        if (@import("test_seam_cells.zig").state().slot_vision_free_hook) |raw| {
+            const hook: *const fn (mlx.mlx_array) void = @ptrCast(@alignCast(raw));
             hook(ve);
             return;
         }
@@ -707,6 +711,15 @@ pub const test_png_blue = "iVBORw0KGgoAAAANSUhEUgAAAAgAAAAICAIAAABLbSncAAAAEElEQ
 
 pub fn testOpenAiWire(body: []const u8) !struct { parsed: std.json.Parsed(std.json.Value), wire: WireMessages } {
     if (comptime !build_options.test_seams) @compileError("testOpenAiWire is test-only");
-    const res = try localMedia().request_media.testOpenAiWire(body);
-    return .{ .parsed = res.parsed, .wire = bitReinterpret(WireMessages, res.wire) };
+    const fx = @import("request_media_fixtures_test.zig");
+    if (!@import("arch/media.zig").servesMode(fx.wire_vp.mode)) return error.SkipZigTest;
+    const parsed = try @import("request_parse.zig").parseSpelled(std.testing.allocator, body);
+    errdefer parsed.deinit();
+    var wire = WireMessages.init(std.testing.allocator);
+    errdefer wire.deinit();
+    const root = if (parsed.value == .object) parsed.value.object else return error.InvalidMessages;
+    const msgs = root.get("messages") orelse return error.InvalidMessages;
+    if (msgs != .array) return error.InvalidMessages;
+    try readOpenAiMessages(&wire, msgs.array.items, fx.wire_vp);
+    return .{ .parsed = parsed, .wire = wire };
 }

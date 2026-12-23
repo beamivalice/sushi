@@ -2307,7 +2307,10 @@ test "memoryAdmitCount holds static-ledger pending slot while a live sibling pro
         .checkout = null,
     });
     try l.reserve(.state, 4 * gb, null);
-    @import("module_root").model_load_billing_backend.static_bill.syncParked(&lm);
+    if (comptime split.call_model_load_billing_extern)
+        @import("billing/engine_call.zig").staticBillSyncParked(&lm)
+    else
+        @import("module_root").model_load_billing_backend.static_bill.syncParked(&lm);
 
     const StubBill = struct {
         fn numbers(_: *const ModelConfig, _: usize, _: u32, _: trunk.KVQuantConfig, _: bool, _: bool) MemoryBill {
@@ -2624,7 +2627,10 @@ test "admitPending: syncs static_bill parked ledger after flushDeferredEvicts" {
         _ = try hc.commit(&kv, &entry_toks, false);
     }
     try testing.expect(hc.entries.items[0].disk_dirty);
-    @import("module_root").model_load_billing_backend.static_bill.syncParked(&model);
+    if (comptime split.call_model_load_billing_extern)
+        @import("billing/engine_call.zig").staticBillSyncParked(&model)
+    else
+        @import("module_root").model_load_billing_backend.static_bill.syncParked(&model);
     try testing.expect(l.of(.parked) > 0);
 
     const StubBill = struct {

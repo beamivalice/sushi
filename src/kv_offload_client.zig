@@ -154,6 +154,16 @@ pub const pool = struct {
             const impl: *localPool().Pool = @ptrCast(@alignCast(self));
             return impl.stateOf(id);
         }
+        pub fn isResident(self: *PoolClient, key: PageKey) bool {
+            if (comptime split.call_kv_cache_io_extern) return kv_call.call("kvo_poolIsResident", .{ @as(*anyopaque, @ptrCast(self)), key });
+            const impl: *localPool().Pool = @ptrCast(@alignCast(self));
+            return impl.isResident(key);
+        }
+        pub fn verify(self: *PoolClient) anyerror!void {
+            if (comptime split.call_kv_cache_io_extern) return kv_call.call("kvo_poolVerify", .{@as(*anyopaque, @ptrCast(self))});
+            const impl: *localPool().Pool = @ptrCast(@alignCast(self));
+            return impl.verify();
+        }
     };
 };
 

@@ -19,14 +19,14 @@ const LoadedModel = model_registry_mod.LoadedModel;
 const degenerate = @import("degenerate.zig");
 const testing = std.testing;
 const scheduler_state = @import("scheduler/state.zig");
-const scheduler_mod = @import("module_root").scheduler_backend.scheduler;
 const split = @import("unit_split.zig");
+const scheduler_mod = if (split.call_scheduler_extern) struct {} else @import("module_root").scheduler_backend.scheduler;
 const billing_call = @import("billing/engine_call.zig");
 const token_sink = @import("scheduler/token_sink.zig");
 const Scheduler = scheduler_state.Scheduler;
 const Slot = scheduler_state.Slot;
-const expectOutcomes = scheduler_mod.expectOutcomes;
-const publishHotCacheResidency = scheduler_mod.publishHotCacheResidency;
+const expectOutcomes = if (split.call_scheduler_extern) void else scheduler_mod.expectOutcomes;
+const publishHotCacheResidency = if (split.call_scheduler_extern) void else scheduler_mod.publishHotCacheResidency;
 const specParadigm = sched_policy.specParadigm;
 
 /// Phase A6: finalize a slot. Commits to hot prefix cache (if applicable)
@@ -587,7 +587,15 @@ pub fn finishSlot(sch: *Scheduler, slot: *Slot, cap_reason: []const u8) void {
     }
     if (slot.completion_tokens <= 2) logShortGen(slot, reason);
     if (latched == null) logStop(slot, reason);
-    scheduler_mod.finalizeSlotOnce(sch, slot, .{ .commit = true, .release = true, .release_reason = reason });
+    if (comptime split.call_scheduler_extern) {
+        if (comptime @import("build_options").test_seams) {
+            @import("scheduler_call.zig").testFinalizeSlotOnce(sch, slot, .{ .commit = true, .release = true, .release_reason = reason });
+        } else {
+            unreachable;
+        }
+    } else {
+        scheduler_mod.finalizeSlotOnce(sch, slot, .{ .commit = true, .release = true, .release_reason = reason });
+    }
     // SSD flush runs AFTER markFinished so the client never waits on the
     // chunk-append — but everything it needs must be captured BEFORE the
     // broadcast: the conn thread may complete()+free the slot immediately.
@@ -615,7 +623,7 @@ pub fn finishSlot(sch: *Scheduler, slot: *Slot, cap_reason: []const u8) void {
             } else {
                 @import("module_root").model_load_billing_backend.static_bill.syncParked(slot.model);
             }
-            publishHotCacheResidency(sch);
+            if (comptime !split.call_scheduler_extern) publishHotCacheResidency(sch);
             logDiskUsage(slot.model);
         }
     }

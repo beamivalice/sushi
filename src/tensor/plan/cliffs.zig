@@ -246,15 +246,15 @@ test "plan cliffs: wideCliffWidths, lmSpanCliffWidths, and draftBatchClampedWidt
 
 test "plan cliffs: lowered SMAT threshold overrides inject min_r - 1 and min_r bounded by valid rows" {
     const t = std.testing;
-    const prev_smat = trellis_policy.smat_min_rows_override;
-    const prev_shared = trellis_policy.shared_smat_min_rows_override;
+    const prev_smat = trellis_policy.smatMinRowsOverridePtr().*;
+    const prev_shared = trellis_policy.sharedSmatMinRowsOverridePtr().*;
     defer {
-        trellis_policy.smat_min_rows_override = prev_smat;
-        trellis_policy.shared_smat_min_rows_override = prev_shared;
+        trellis_policy.smatMinRowsOverridePtr().* = prev_smat;
+        trellis_policy.sharedSmatMinRowsOverridePtr().* = prev_shared;
     }
 
-    trellis_policy.smat_min_rows_override = 5;
-    trellis_policy.shared_smat_min_rows_override = 3;
+    trellis_policy.smatMinRowsOverridePtr().* = 5;
+    trellis_policy.sharedSmatMinRowsOverridePtr().* = 3;
 
     var nbuf: [narrow_buf_len]usize = undefined;
     try t.expectEqualSlices(usize, &.{ 1, 2, 8, 9, 16, 4, 5, 3 }, narrowCliffWidths(16, &nbuf));
@@ -277,14 +277,14 @@ test "plan cliffs: lowered SMAT threshold overrides inject min_r - 1 and min_r b
     try t.expectEqualSlices(usize, &.{ 17, 31 }, lmSpanCliffWidths(512, 17, 31, true, &lbuf));
 
     // Boundary check: min_r == 1 must never emit 0, and min_r == 2 in verify/joined must never emit 1.
-    trellis_policy.smat_min_rows_override = 1;
-    trellis_policy.shared_smat_min_rows_override = 2;
+    trellis_policy.smatMinRowsOverridePtr().* = 1;
+    trellis_policy.sharedSmatMinRowsOverridePtr().* = 2;
     try t.expectEqualSlices(usize, &.{ 1, 2, 8, 9, 16 }, narrowCliffWidths(16, &nbuf));
     try t.expectEqualSlices(usize, &.{ 2, 6, 8, 9, 12 }, verifyCliffWidths(12, &vbuf));
 
     // Raised thresholds (10..16) must also probe min_r - 1 and min_r so chunked scalar peak widths are covered.
-    trellis_policy.smat_min_rows_override = 14;
-    trellis_policy.shared_smat_min_rows_override = 9;
+    trellis_policy.smatMinRowsOverridePtr().* = 14;
+    trellis_policy.sharedSmatMinRowsOverridePtr().* = 9;
     try t.expectEqualSlices(usize, &.{ 1, 2, 8, 9, 16, 13, 14 }, narrowCliffWidths(16, &nbuf));
     try t.expectEqualSlices(usize, &.{ 16, 8, 2, 13, 14 }, plainJoinedWidths(16, 16, &jbuf));
 }

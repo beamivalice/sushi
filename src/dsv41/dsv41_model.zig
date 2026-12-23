@@ -2319,10 +2319,10 @@ pub const Selection = struct {
 pub const tp_microbatch_min_rows: usize = 2048;
 
 /// Test seams for synthetic small-config GPU parity testing without real RDMA or L=2048.
-pub const force_tp_microbatch_for_test = &types.force_tp_microbatch_for_test;
-pub const tp_microbatch_min_rows_for_test = &types.tp_microbatch_min_rows_for_test;
+pub const forceTpMicrobatchForTestPtr = types.forceTpMicrobatchForTestPtr;
+pub const tpMicrobatchMinRowsForTestPtr = types.tpMicrobatchMinRowsForTestPtr;
 /// Simulates row-sharded index picks and Engram across this many ranks in one process (`mla.SpRows.sim`).
-pub const tp_sp_sim_for_test = &types.tp_sp_sim_for_test;
+pub const tpSpSimForTestPtr = types.tpSpSimForTestPtr;
 
 /// Pure parser for `SUSHI_DSV41_TP_MICROBATCH` (default ON; `0`/`off`/`false` disables).
 pub const tpMicrobatchEnabledWith = types.tpMicrobatchEnabledWith;
@@ -2374,9 +2374,9 @@ fn lcmUsize(a: usize, b: usize) usize {
 /// and that both halves stay strictly above `NARROW_ROWS` (`16`).
 pub fn microbatchSplit(m: *const Model, L: usize, span: usize, end_layer: usize) ?usize {
     if (!tpMicrobatchEnabled()) return null;
-    const forced = if (comptime build_options.test_seams) types.force_tp_microbatch_for_test else false;
+    const forced = if (comptime build_options.test_seams) types.forceTpMicrobatchForTestPtr().* else false;
     if (!tp.on() and !forced) return null;
-    const min_rows: usize = if (comptime build_options.test_seams) (types.tp_microbatch_min_rows_for_test orelse tp_microbatch_min_rows) else tp_microbatch_min_rows;
+    const min_rows: usize = if (comptime build_options.test_seams) (types.tpMicrobatchMinRowsForTestPtr().* orelse tp_microbatch_min_rows) else tp_microbatch_min_rows;
     if (L < min_rows) return null;
     if (m.loop != null or m.tap != null or m.trace != null or w_mod.shared().width_probe != null or prof(m, L) != null) return null;
     if (m.borrowable_pools or moe_mod.streamsExperts(&m.experts)) return null;

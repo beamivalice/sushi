@@ -79,7 +79,7 @@ pub inline fn qmatmulShared(self: *const Trunk, x: mlx.mlx_array, linears: []con
 /// `argmax_only` (the Generator's request-level gate, via ForwardCtx) permits
 /// the arch's shortlist readout (`arch_state.headShortlist`); false = the full head.
 pub inline fn lmHeadProject(self: *const Trunk, x: mlx.mlx_array, argmax_only: bool) !mlx.mlx_array {
-    if (comptime @import("build_options").test_seams) trunk.head_rows_for_test +%= trunk_kernels.rowsOf(x);
+    if (comptime @import("build_options").test_seams) trunk.headRowsForTestPtr().* +%= trunk_kernels.rowsOf(x);
     if (self.head.s.ctx == null) {
         // Load built the view; a hand-built trunk has none and transposes per call.
         var own: mlx.mlx_array = .{ .ctx = null };
@@ -1281,7 +1281,7 @@ pub fn mtpProjectionRows(self: *Trunk, x: mlx.mlx_array, lin: *const Linear, lm_
         .trellis => {
             if (n >= 2 and !@import("sushi_trellis").trunk.gemmRows(n, self.wideRows())) {
                 if (comptime @import("build_options").test_seams) {
-                    if (lm_head) trunk.head_rows_for_test +%= trunk_kernels.rowsOf(x);
+                    if (lm_head) trunk.headRowsForTestPtr().* +%= trunk_kernels.rowsOf(x);
                 }
                 const joined_was = @import("sushi_trellis").trunk.joinedRows(true);
                 defer _ = @import("sushi_trellis").trunk.joinedRows(joined_was);

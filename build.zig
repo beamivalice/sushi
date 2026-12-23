@@ -492,16 +492,27 @@ pub fn build(b: *std.Build) void {
         null,
         .{
             .trellis = true,
+            .kv_cache_io = true,
+            .expert_io_tp = true,
+            .scheduler = true,
+            .model_load_billing = true,
+            .trunk_kld = true,
             .link_archs = false,
             .link_engram = false,
             .link_media = false,
+            .link_kv_cache_io = false,
+            .link_expert_io_tp = false,
+            .link_scheduler = false,
+            .link_model_load_billing = false,
+            .link_trunk_kld = false,
             .link_text_chat = false,
             .link_trellis = false,
         },
+        false,
     ).trellis;
     const bento_ok = bento_has_folders and bento_archs_ok;
     const encoder_mod: ?*std.Build.Module = if (bento_ok)
-        makeTestModule(test_env, "src/tests_bento_host.zig", false, false, true, null, .{ .bento_codecs = true }).bento.?
+        makeTestModule(test_env, "src/tests_bento_host.zig", false, false, true, null, .{ .bento_codecs = true }, false).bento.?
     else
         null;
 
@@ -531,7 +542,9 @@ pub fn build(b: *std.Build) void {
     if (test_log) |path| if (!std.fs.path.isAbsolute(path)) std.debug.panic("-Dtest-log={s} is not an absolute path", .{path});
 
     const test_build = b.step("test-build", "Compile unit tests without running them");
-    test_build.dependOn(&install_metallib.step);
+    const TestBuildItem = struct { step: *std.Build.Step, compile: ?*std.Build.Step = null, is_gpu: bool = false, priority: u16 };
+    var test_build_items: std.ArrayList(TestBuildItem) = .empty;
+    test_build_items.append(b.allocator, .{ .step = &install_metallib.step, .priority = 90 }) catch @panic("OOM");
     const test_step = b.step("test", "Run unit tests");
     const test_host_step = b.step("test-host", "Run the unit tests that link no MLX");
     const lint_step = addLint(b, target, strip_opt);
@@ -582,14 +595,14 @@ pub fn build(b: *std.Build) void {
     const all_host_paths = tp.allHostPaths(b, folders);
     for (tp.host_buckets) |bucket| {
         const bucket_paths = tp.hostBucketPaths(b, bucket, folders, archs);
-        const sel = tp.buildHostSelection(b, bucket, bucket_paths);
+        const sel = tp.buildHostSelection(b, bucket, bucket_paths, folders, archs);
         if (sel.filters.len == 0) continue;
         runs.registerKnown(bucket.name, .{ "test-host", null, null });
         if (test_filter) |u| {
             if (!tp.hostBucketMatchesUserFilter(b, bucket, bucket_paths, sel.select, u, folders, archs)) continue;
         }
         const use_host_shared = bucket.needs_engine_deps and test_shared_units != null;
-        const host_local_shared_cells = bucket.has_arch_bills;
+        const host_local_shared_cells = bucket.has_arch_bills or std.mem.eql(u8, bucket.name, "test-host-bills");
         const bucket_opts_mod = if (use_host_shared) blk: {
             const o = addBuildOptions(b, .{ .tool = tool orelse "", .units = true }, archs, true, false, true);
             o.addOption(bool, "unit_extern_metallib", true);
@@ -675,7 +688,10 @@ pub fn build(b: *std.Build) void {
             .filters = sel.filters,
             .test_runner = host_runner,
         }).step);
-        test_build.dependOn(&b.addInstallArtifact(host_tests, .{ .dest_dir = .{ .override = .{ .custom = "tests" } } }).step);
+        test_build_items.append(b.allocator, .{
+            .step = &b.addInstallArtifact(host_tests, .{ .dest_dir = .{ .override = .{ .custom = "tests" } } }).step,
+            .priority = if (std.mem.eql(u8, bucket.name, "test-host-core") or std.mem.eql(u8, bucket.name, "test-host-bills-arch")) 100 else if (std.mem.eql(u8, bucket.name, "test-host-bills")) 85 else if (std.mem.eql(u8, bucket.name, "test-host-text")) 70 else 40,
+        }) catch @panic("OOM");
         const host_env: []const [2][]const u8 = &.{.{ "SUSHI_TEST_SELECT", sel.select }};
         if (runs.add(host_tests, host_tests.name, host_env, false, bucket.run_gib, false, .cpu, .{ "test-host", null, null })) |run_host_tests| {
             test_host_step.dependOn(&run_host_tests.step);
@@ -753,7 +769,7 @@ pub fn build(b: *std.Build) void {
             .filters = &.{"device.test."},
             .test_runner = testRunner(b),
         }).step);
-        test_build.dependOn(&b.addInstallArtifact(device_tests, .{ .dest_dir = .{ .override = .{ .custom = "tests" } } }).step);
+        test_build_items.append(b.allocator, .{ .step = &b.addInstallArtifact(device_tests, .{ .dest_dir = .{ .override = .{ .custom = "tests" } } }).step, .priority = 5 }) catch @panic("OOM");
         if (runs.add(device_tests, device_tests.name, &.{}, false, tp.host_run_gib, false, .cpu, .{ "test-host", null, null })) |run_device_tests| {
             test_host_step.dependOn(&run_device_tests.step);
             scheduled_runs.append(b.allocator, .{ .run = run_device_tests, .weight = 1 }) catch @panic("OOM");
@@ -781,7 +797,7 @@ pub fn build(b: *std.Build) void {
             .test_runner = testRunner(b),
             .max_rss = 1 * tp.gib,
         });
-        test_build.dependOn(&b.addInstallArtifact(webp_tests, .{ .dest_dir = .{ .override = .{ .custom = "tests" } } }).step);
+        test_build_items.append(b.allocator, .{ .step = &b.addInstallArtifact(webp_tests, .{ .dest_dir = .{ .override = .{ .custom = "tests" } } }).step, .priority = 5 }) catch @panic("OOM");
         if (runs.add(webp_tests, webp_tests.name, &.{}, false, tp.host_run_gib, false, .cpu, .{ "test-host", null, null })) |run_webp_tests| {
             test_host_step.dependOn(&run_webp_tests.step);
             scheduled_runs.append(b.allocator, .{ .run = run_webp_tests, .weight = 1 }) catch @panic("OOM");
@@ -811,7 +827,7 @@ pub fn build(b: *std.Build) void {
             .filters = &.{"mxfp8.test."},
             .test_runner = testRunner(b),
         }).step);
-        test_build.dependOn(&b.addInstallArtifact(mxfp8_tests, .{ .dest_dir = .{ .override = .{ .custom = "tests" } } }).step);
+        test_build_items.append(b.allocator, .{ .step = &b.addInstallArtifact(mxfp8_tests, .{ .dest_dir = .{ .override = .{ .custom = "tests" } } }).step, .priority = 5 }) catch @panic("OOM");
         if (runs.add(mxfp8_tests, mxfp8_tests.name, &.{}, false, tp.host_run_gib, false, .cpu, .{ "test-host", null, null })) |run_mxfp8_tests| {
             test_host_step.dependOn(&run_mxfp8_tests.step);
             scheduled_runs.append(b.allocator, .{ .run = run_mxfp8_tests, .weight = 1 }) catch @panic("OOM");
@@ -840,6 +856,7 @@ pub fn build(b: *std.Build) void {
                 d.needs_bento,
                 tp.domainScopedArch(archs, d.scoped_arch),
                 domainLocalUnits(d.name),
+                d.needs_bento_dsv41,
             ).root;
             const compile = b.addTest(.{
                 .name = b.fmt("test-{s}", .{d.name}),
@@ -849,7 +866,12 @@ pub fn build(b: *std.Build) void {
                 .max_rss = (if (test_shared_units != null) d.compile_gib else d.compile_gib * 2) * tp.gib,
             });
             if (d.scoped_arch == null) compile.stack_size = 32 * 1024 * 1024;
-            test_build.dependOn(&b.addInstallArtifact(compile, .{ .dest_dir = .{ .override = .{ .custom = "tests" } } }).step);
+            test_build_items.append(b.allocator, .{
+                .step = &b.addInstallArtifact(compile, .{ .dest_dir = .{ .override = .{ .custom = "tests" } } }).step,
+                .compile = &compile.step,
+                .is_gpu = true,
+                .priority = domainBuildPriority(d.name),
+            }) catch @panic("OOM");
 
             var runs_any = false;
             for (steps) |step| {
@@ -888,7 +910,12 @@ pub fn build(b: *std.Build) void {
                 .test_runner = testRunnerFor(b, test_shared_units != null),
                 .max_rss = (if (test_shared_units != null) area.compile_gib else area.compile_gib * 2) * tp.gib,
             });
-            test_build.dependOn(&b.addInstallArtifact(compile, .{ .dest_dir = .{ .override = .{ .custom = "tests" } } }).step);
+            test_build_items.append(b.allocator, .{
+                .step = &b.addInstallArtifact(compile, .{ .dest_dir = .{ .override = .{ .custom = "tests" } } }).step,
+                .compile = &compile.step,
+                .is_gpu = true,
+                .priority = if (std.mem.eql(u8, area.area, "experts")) 45 else 25,
+            }) catch @panic("OOM");
             var runs_any = false;
             for (steps) |step| {
                 var env: std.ArrayList([2][]const u8) = .empty;
@@ -914,12 +941,17 @@ pub fn build(b: *std.Build) void {
         if (run_encoder) {
             const encoder_tests = b.addTest(.{
                 .test_runner = testRunnerFor(b, test_shared_units != null),
-                .max_rss = (if (test_shared_units != null) @as(u64, 4) else @as(u64, 12)) * tp.gib,
+                .max_rss = (if (test_shared_units != null) @as(u64, 3) else @as(u64, 12)) * tp.gib,
                 .name = "test-encoder",
                 .root_module = enc_mod,
             });
             encoder_tests.stack_size = 32 * 1024 * 1024;
-            test_build.dependOn(&b.addInstallArtifact(encoder_tests, .{ .dest_dir = .{ .override = .{ .custom = "tests" } } }).step);
+            test_build_items.append(b.allocator, .{
+                .step = &b.addInstallArtifact(encoder_tests, .{ .dest_dir = .{ .override = .{ .custom = "tests" } } }).step,
+                .compile = &encoder_tests.step,
+                .is_gpu = true,
+                .priority = 98,
+            }) catch @panic("OOM");
             if (runs.add(encoder_tests, encoder_tests.name, &.{}, false, 7, true, .gpu, .{ null, null, null })) |run_enc| {
                 run_enc.addFileArg2(sushi_metallibs.with_tests, .{ .prefix = "--env=SUSHI_METALLIB=", .make_absolute = true });
                 scheduled_runs.append(b.allocator, .{ .run = run_enc, .weight = 45 }) catch @panic("OOM");
@@ -946,12 +978,39 @@ pub fn build(b: *std.Build) void {
             .root_module = sushibar_mod,
             .filters = &.{"sushibar_main.test."},
         }).step);
-        test_build.dependOn(&b.addInstallArtifact(bar_tests, .{ .dest_dir = .{ .override = .{ .custom = "tests" } } }).step);
+        test_build_items.append(b.allocator, .{ .step = &b.addInstallArtifact(bar_tests, .{ .dest_dir = .{ .override = .{ .custom = "tests" } } }).step, .priority = 5 }) catch @panic("OOM");
         if (runs.add(bar_tests, bar_tests.name, &.{}, false, 1, false, .cpu, .{ null, null, null })) |run_bar| {
             scheduled_runs.append(b.allocator, .{ .run = run_bar, .weight = 1 }) catch @panic("OOM");
             count_guards.append(b.allocator, countGuard(b, count_guard, bar_tests)) catch @panic("OOM");
         }
     }
+
+    // Register `test-build` artifacts longest-pole-first. In unfiltered `-Dunits=true` builds,
+    // pair short GPU Wave-2 test compiles 1-to-1 behind Wave-1 GPU poles so the shared `*_test.o`
+    // fan-out stays below `std.Io.Threaded`'s `async_limit` (avoiding synchronous `groupAsyncEager`
+    // head-of-line blocking of late heavy poles like `test-encoder`) while keeping `test-host`
+    // 100% MLX-free and unchained.
+    std.mem.sort(TestBuildItem, test_build_items.items, {}, struct {
+        fn gt(_: void, a: TestBuildItem, c: TestBuildItem) bool {
+            return a.priority > c.priority;
+        }
+    }.gt);
+    const gate_short_steps = test_filter == null and runs.only.len == 0;
+    if (gate_short_steps and test_shared_units != null) {
+        var gpu_compiles: std.ArrayList(*std.Build.Step) = .empty;
+        for (test_build_items.items) |item| {
+            if (item.is_gpu) if (item.compile) |c| gpu_compiles.append(b.allocator, c) catch @panic("OOM");
+        }
+        const wave1_cap: usize = 11;
+        if (gpu_compiles.items.len > wave1_cap) {
+            for (gpu_compiles.items[wave1_cap..], 0..) |short_step, idx| {
+                // Pair longest Wave-2 onto shortest Wave-1 (Graham LPT balance, <= 1 dependant per Wave-1).
+                const parent_idx = wave1_cap - 1 - (idx % wave1_cap);
+                short_step.dependOn(gpu_compiles.items[parent_idx]);
+            }
+        }
+    }
+    for (test_build_items.items) |item| test_build.dependOn(item.step);
 
     // Register run steps longest-pole-first. Gate short steps behind `lint_step` in unfiltered runs so
     // Wave-1 long poles claim their RSS budget before fast steps fill Zig's LIFO `memory_blocked_steps` stack.
@@ -960,7 +1019,6 @@ pub fn build(b: *std.Build) void {
             return a.weight > c.weight;
         }
     }.gt);
-    const gate_short_steps = test_filter == null and runs.only.len == 0;
     for (scheduled_runs.items) |entry| {
         if (gate_short_steps and entry.weight < tp.long_pole_min_weight) {
             entry.run.step.dependOn(lint_step);
@@ -1577,6 +1635,16 @@ const TestSharedUnits = struct {
     trellis: *std.Build.Step.Compile,
     engram: *std.Build.Step.Compile,
     media: *std.Build.Step.Compile,
+    kv_cache_io: *std.Build.Step.Compile,
+    expert_io_tp: *std.Build.Step.Compile,
+    scheduler: *std.Build.Step.Compile,
+    model_load_billing: *std.Build.Step.Compile,
+    trunk_kld: *std.Build.Step.Compile,
+    host_net_tls: *std.Build.Step.Compile,
+    host_cli_ops: *std.Build.Step.Compile,
+    mcp: *std.Build.Step.Compile,
+    server_api_infer: *std.Build.Step.Compile,
+    server_api_admin: *std.Build.Step.Compile,
     bento_codecs: ?*std.Build.Step.Compile,
     qwen4_forward: ?*std.Build.Step.Compile,
     qwen4_attn: ?*std.Build.Step.Compile,
@@ -1598,7 +1666,6 @@ fn createTestUnitBuildOptions(b: *std.Build, strip: bool) *std.Build.Module {
     opts.addOption(bool, "include_test_kernels", true);
     opts.addOption(bool, "test_seams", true);
     opts.addOption(bool, "units", true);
-    opts.addOption(bool, "unit_local_trunk_kld", true);
     const m = opts.createModule();
     m.strip = strip;
     return m;
@@ -1606,8 +1673,7 @@ fn createTestUnitBuildOptions(b: *std.Build, strip: bool) *std.Build.Module {
 
 /// Builds the shared `*_test.o` unit set (`test_seams = true`, `units = true`) once across all
 /// CPU cores and shares those exact `.o` objects across all test binaries (keeping inline-tested
-/// domains local per binary). Future shared runtime units (`kv_cache_io`, `expert_io_tp`,
-/// `scheduler`, `model_load_billing`, `trunk_kld`, `host_http`) wire in here identically.
+/// domains local per binary).
 fn addTestSharedUnits(b: *std.Build, cfg: SharedUnitsCfg, archs: []const []const u8) TestSharedUnits {
     const unit_opts_mod = createTestUnitBuildOptions(b, cfg.strip);
 
@@ -1713,6 +1779,167 @@ fn addTestSharedUnits(b: *std.Build, cfg: SharedUnitsCfg, archs: []const []const
     media_unit_mod.addIncludePath(b.path("lib"));
     _ = addTrellisClientModule(b, media_unit_mod, cfg.device_mod, cfg.trellis_spec_mod, cfg.target, cfg.optimize, cfg.strip);
     const media_obj = b.addObject(.{ .name = "media_test", .root_module = media_unit_mod });
+
+    const kv_cache_io_unit_mod = b.createModule(.{
+        .root_source_file = b.path("src/kv_cache_io_unit.zig"),
+        .target = cfg.target,
+        .optimize = cfg.optimize,
+        .strip = cfg.strip,
+        .link_libc = true,
+        .imports = &.{
+            .{ .name = "build_options", .module = unit_opts_mod },
+            .{ .name = "sushi_device", .module = cfg.device_mod },
+            .{ .name = "sushi_trellis_spec", .module = cfg.trellis_spec_mod },
+        },
+    });
+    kv_cache_io_unit_mod.addImport("module_root", kv_cache_io_unit_mod);
+    const kv_cache_io_obj = b.addObject(.{ .name = "kv_cache_io_test", .root_module = kv_cache_io_unit_mod });
+
+    const expert_io_tp_unit_mod = b.createModule(.{
+        .root_source_file = b.path("src/expert_io_tp_unit.zig"),
+        .target = cfg.target,
+        .optimize = cfg.optimize,
+        .strip = cfg.strip,
+        .link_libc = true,
+        .imports = &.{
+            .{ .name = "build_options", .module = unit_opts_mod },
+            .{ .name = "sushi_device", .module = cfg.device_mod },
+            .{ .name = "sushi_trellis_spec", .module = cfg.trellis_spec_mod },
+            .{ .name = "ibv_shim", .module = cfg.tp_shim_mod },
+        },
+    });
+    expert_io_tp_unit_mod.addImport("module_root", expert_io_tp_unit_mod);
+    expert_io_tp_unit_mod.addIncludePath(b.path("src/tp"));
+    if (cfg.macos_sdk) |sdk| expert_io_tp_unit_mod.addSystemIncludePath(.{ .cwd_relative = b.fmt("{s}/usr/include", .{sdk}) });
+    _ = addTrellisClientModule(b, expert_io_tp_unit_mod, cfg.device_mod, cfg.trellis_spec_mod, cfg.target, cfg.optimize, cfg.strip);
+    const expert_io_tp_obj = b.addObject(.{ .name = "expert_io_tp_test", .root_module = expert_io_tp_unit_mod });
+
+    const scheduler_unit_mod = b.createModule(.{
+        .root_source_file = b.path("src/scheduler_unit.zig"),
+        .target = cfg.target,
+        .optimize = cfg.optimize,
+        .strip = cfg.strip,
+        .link_libc = true,
+        .imports = &.{
+            .{ .name = "build_options", .module = unit_opts_mod },
+            .{ .name = "sushi_device", .module = cfg.device_mod },
+            .{ .name = "sushi_trellis_spec", .module = cfg.trellis_spec_mod },
+        },
+    });
+    scheduler_unit_mod.addImport("module_root", scheduler_unit_mod);
+    _ = addTrellisClientModule(b, scheduler_unit_mod, cfg.device_mod, cfg.trellis_spec_mod, cfg.target, cfg.optimize, cfg.strip);
+    const scheduler_obj = b.addObject(.{ .name = "scheduler_test", .root_module = scheduler_unit_mod });
+
+    const model_load_billing_unit_mod = b.createModule(.{
+        .root_source_file = b.path("src/model_load_billing_unit.zig"),
+        .target = cfg.target,
+        .optimize = cfg.optimize,
+        .strip = cfg.strip,
+        .link_libc = true,
+        .imports = &.{
+            .{ .name = "build_options", .module = unit_opts_mod },
+            .{ .name = "sushi_device", .module = cfg.device_mod },
+            .{ .name = "sushi_trellis_spec", .module = cfg.trellis_spec_mod },
+        },
+    });
+    model_load_billing_unit_mod.addImport("module_root", model_load_billing_unit_mod);
+    _ = addTrellisClientModule(b, model_load_billing_unit_mod, cfg.device_mod, cfg.trellis_spec_mod, cfg.target, cfg.optimize, cfg.strip);
+    const model_load_billing_obj = b.addObject(.{ .name = "model_load_billing_test", .root_module = model_load_billing_unit_mod });
+
+    const trunk_kld_unit_mod = b.createModule(.{
+        .root_source_file = b.path("src/trunk_kld_unit.zig"),
+        .target = cfg.target,
+        .optimize = cfg.optimize,
+        .strip = cfg.strip,
+        .link_libc = true,
+        .imports = &.{
+            .{ .name = "build_options", .module = unit_opts_mod },
+            .{ .name = "sushi_device", .module = cfg.device_mod },
+            .{ .name = "sushi_trellis_spec", .module = cfg.trellis_spec_mod },
+        },
+    });
+    trunk_kld_unit_mod.addImport("module_root", trunk_kld_unit_mod);
+    _ = addTrellisClientModule(b, trunk_kld_unit_mod, cfg.device_mod, cfg.trellis_spec_mod, cfg.target, cfg.optimize, cfg.strip);
+    const trunk_kld_obj = b.addObject(.{ .name = "trunk_kld_test", .root_module = trunk_kld_unit_mod });
+
+    const host_net_tls_unit_mod = b.createModule(.{
+        .root_source_file = b.path("src/host_net_tls_unit.zig"),
+        .target = cfg.target,
+        .optimize = cfg.optimize,
+        .strip = cfg.strip,
+        .link_libc = true,
+        .imports = &.{
+            .{ .name = "build_options", .module = unit_opts_mod },
+            .{ .name = "sushi_device", .module = cfg.device_mod },
+            .{ .name = "sushi_trellis_spec", .module = cfg.trellis_spec_mod },
+        },
+    });
+    host_net_tls_unit_mod.addImport("module_root", host_net_tls_unit_mod);
+    _ = addTrellisClientModule(b, host_net_tls_unit_mod, cfg.device_mod, cfg.trellis_spec_mod, cfg.target, cfg.optimize, cfg.strip);
+    const host_net_tls_obj = b.addObject(.{ .name = "host_net_tls_test", .root_module = host_net_tls_unit_mod });
+
+    const host_cli_ops_unit_mod = b.createModule(.{
+        .root_source_file = b.path("src/host_cli_ops_unit.zig"),
+        .target = cfg.target,
+        .optimize = cfg.optimize,
+        .strip = cfg.strip,
+        .link_libc = true,
+        .imports = &.{
+            .{ .name = "build_options", .module = unit_opts_mod },
+            .{ .name = "sushi_device", .module = cfg.device_mod },
+            .{ .name = "sushi_trellis_spec", .module = cfg.trellis_spec_mod },
+        },
+    });
+    host_cli_ops_unit_mod.addImport("module_root", host_cli_ops_unit_mod);
+    _ = addTrellisClientModule(b, host_cli_ops_unit_mod, cfg.device_mod, cfg.trellis_spec_mod, cfg.target, cfg.optimize, cfg.strip);
+    const host_cli_ops_obj = b.addObject(.{ .name = "host_cli_ops_test", .root_module = host_cli_ops_unit_mod });
+
+    const mcp_unit_mod = b.createModule(.{
+        .root_source_file = b.path("src/mcp_unit.zig"),
+        .target = cfg.target,
+        .optimize = cfg.optimize,
+        .strip = cfg.strip,
+        .link_libc = true,
+        .imports = &.{
+            .{ .name = "build_options", .module = unit_opts_mod },
+            .{ .name = "sushi_device", .module = cfg.device_mod },
+        },
+    });
+    mcp_unit_mod.addImport("module_root", mcp_unit_mod);
+    const mcp_obj = b.addObject(.{ .name = "mcp_test", .root_module = mcp_unit_mod });
+
+    const server_api_infer_unit_mod = b.createModule(.{
+        .root_source_file = b.path("src/server_api_infer_unit.zig"),
+        .target = cfg.target,
+        .optimize = cfg.optimize,
+        .strip = cfg.strip,
+        .link_libc = true,
+        .imports = &.{
+            .{ .name = "build_options", .module = unit_opts_mod },
+            .{ .name = "sushi_device", .module = cfg.device_mod },
+            .{ .name = "sushi_trellis_spec", .module = cfg.trellis_spec_mod },
+        },
+    });
+    server_api_infer_unit_mod.addImport("module_root", server_api_infer_unit_mod);
+    _ = addTrellisClientModule(b, server_api_infer_unit_mod, cfg.device_mod, cfg.trellis_spec_mod, cfg.target, cfg.optimize, cfg.strip);
+    const server_api_infer_obj = b.addObject(.{ .name = "server_api_infer_test", .root_module = server_api_infer_unit_mod });
+
+    const server_api_admin_unit_mod = b.createModule(.{
+        .root_source_file = b.path("src/server_api_admin_unit.zig"),
+        .target = cfg.target,
+        .optimize = cfg.optimize,
+        .strip = cfg.strip,
+        .link_libc = true,
+        .imports = &.{
+            .{ .name = "build_options", .module = unit_opts_mod },
+            .{ .name = "webui_generated", .module = cfg.webui_mod },
+            .{ .name = "sushi_device", .module = cfg.device_mod },
+            .{ .name = "sushi_trellis_spec", .module = cfg.trellis_spec_mod },
+        },
+    });
+    server_api_admin_unit_mod.addImport("module_root", server_api_admin_unit_mod);
+    _ = addTrellisClientModule(b, server_api_admin_unit_mod, cfg.device_mod, cfg.trellis_spec_mod, cfg.target, cfg.optimize, cfg.strip);
+    const server_api_admin_obj = b.addObject(.{ .name = "server_api_admin_test", .root_module = server_api_admin_unit_mod });
 
     const bento_codecs_obj: ?*std.Build.Step.Compile = if (cfg.build_bento) blk: {
         const h_mod = b.createModule(.{
@@ -1820,6 +2047,16 @@ fn addTestSharedUnits(b: *std.Build, cfg: SharedUnitsCfg, archs: []const []const
         .trellis = trellis_obj,
         .engram = engram_obj,
         .media = media_obj,
+        .kv_cache_io = kv_cache_io_obj,
+        .expert_io_tp = expert_io_tp_obj,
+        .scheduler = scheduler_obj,
+        .model_load_billing = model_load_billing_obj,
+        .trunk_kld = trunk_kld_obj,
+        .host_net_tls = host_net_tls_obj,
+        .host_cli_ops = host_cli_ops_obj,
+        .mcp = mcp_obj,
+        .server_api_infer = server_api_infer_obj,
+        .server_api_admin = server_api_admin_obj,
         .bento_codecs = bento_codecs_obj,
         .qwen4_forward = qwen4_forward_obj,
         .qwen4_attn = qwen4_attn_obj,
@@ -2236,6 +2473,74 @@ fn addUnitChecks(b: *std.Build, cfg: UnitCheckCfg) void {
     globals_run.setCwd(b.path("."));
     globals_run.has_side_effects = true;
     units_check_step.dependOn(&globals_run.step);
+
+    // Also audit Debug unstripped `*_test.o` (`test_seams = true`) objects for duplicated mutable
+    // test-seam globals (`zig build test-units-check`).
+    const test_units_check_step = b.step("test-units-check", "Audit Debug -Dunits `*_test.o` files for duplicated mutable globals (scripts/unit_globals.py)");
+    {
+        const dbg_opt: std.builtin.OptimizeMode = .debug;
+        const dbg_strip = false;
+        const dbg_stb = addCHeaderModule(b, b.path("lib/stb_image.h"), b.path("lib"), cfg.target, dbg_opt, dbg_strip);
+        const dbg_webp = addWebpAbiModule(b, cfg.target, dbg_opt, dbg_strip);
+        const dbg_device = addDeviceModule(b, cfg.target, dbg_opt, dbg_strip);
+        const dbg_trellis_spec = addTrellisSpecModule(b, cfg.target, dbg_opt, dbg_strip);
+        const dbg_mxfp8 = addMxfp8Module(b, cfg.target, dbg_opt, dbg_strip);
+        const dbg_webui = webui_gen.addWebuiModule(b, cfg.target, dbg_opt, dbg_strip);
+        const dbg_tp = addTpShim(b, cfg.target, dbg_opt, dbg_strip, cfg.macos_sdk).mod;
+        const tsu = addTestSharedUnits(b, .{
+            .target = cfg.target,
+            .optimize = dbg_opt,
+            .strip = dbg_strip,
+            .folders = cfg.folders,
+            .build_bento = cfg.build_bento,
+            .webui_mod = dbg_webui,
+            .stb_mod = dbg_stb,
+            .webp_mod = dbg_webp,
+            .device_mod = dbg_device,
+            .trellis_spec_mod = dbg_trellis_spec,
+            .mxfp8_mod = dbg_mxfp8,
+            .tp_shim_mod = dbg_tp,
+            .macos_sdk = cfg.macos_sdk,
+        }, &.{});
+        const t_globals = b.addSystemCommand(&.{
+            "python3",
+            "scripts/unit_globals.py",
+            "--verbose",
+            "--owners",
+            "shared_cells_test,text_chat_test,cooler_test,trellis_test,engram_test,media_test,kv_cache_io_test,expert_io_tp_test,scheduler_test,model_load_billing_test,trunk_kld_test,host_net_tls_test,host_cli_ops_test,mcp_test,server_api_infer_test,server_api_admin_test,bento_codecs_test,qwen4_forward_test,qwen4_attn_test,qwen4_test,dsv41_forward_test,dsv41_kld_aux_test,dsv41_test,step5_forward_test,step5_test,mistral5_forward_test,mistral5_test,metallib_resolve_test",
+        });
+        if (tsu.dsv41_forward) |o| t_globals.addFileArg(o.getEmittedBin());
+        if (tsu.dsv41_kld_aux) |o| t_globals.addFileArg(o.getEmittedBin());
+        if (tsu.dsv41) |o| t_globals.addFileArg(o.getEmittedBin());
+        if (tsu.step5_forward) |o| t_globals.addFileArg(o.getEmittedBin());
+        if (tsu.step5) |o| t_globals.addFileArg(o.getEmittedBin());
+        if (tsu.qwen4_forward) |o| t_globals.addFileArg(o.getEmittedBin());
+        if (tsu.qwen4_attn) |o| t_globals.addFileArg(o.getEmittedBin());
+        if (tsu.qwen4) |o| t_globals.addFileArg(o.getEmittedBin());
+        if (tsu.mistral5_forward) |o| t_globals.addFileArg(o.getEmittedBin());
+        if (tsu.mistral5) |o| t_globals.addFileArg(o.getEmittedBin());
+        t_globals.addFileArg(tsu.model_load_billing.getEmittedBin());
+        t_globals.addFileArg(tsu.scheduler.getEmittedBin());
+        t_globals.addFileArg(tsu.trunk_kld.getEmittedBin());
+        t_globals.addFileArg(tsu.host_net_tls.getEmittedBin());
+        t_globals.addFileArg(tsu.host_cli_ops.getEmittedBin());
+        t_globals.addFileArg(tsu.mcp.getEmittedBin());
+        t_globals.addFileArg(tsu.server_api_infer.getEmittedBin());
+        t_globals.addFileArg(tsu.server_api_admin.getEmittedBin());
+        t_globals.addFileArg(tsu.text_chat.getEmittedBin());
+        if (tsu.bento_codecs) |o| t_globals.addFileArg(o.getEmittedBin());
+        t_globals.addFileArg(tsu.cooler.getEmittedBin());
+        t_globals.addFileArg(tsu.trellis.getEmittedBin());
+        t_globals.addFileArg(tsu.kv_cache_io.getEmittedBin());
+        t_globals.addFileArg(tsu.expert_io_tp.getEmittedBin());
+        t_globals.addFileArg(tsu.engram.getEmittedBin());
+        t_globals.addFileArg(tsu.media.getEmittedBin());
+        t_globals.addFileArg(tsu.shared_cells.getEmittedBin());
+        t_globals.addFileArg(tsu.metallib_resolve.getEmittedBin());
+        t_globals.setCwd(b.path("."));
+        t_globals.has_side_effects = true;
+        test_units_check_step.dependOn(&t_globals.step);
+    }
 }
 
 fn sushibarModule(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builtin.OptimizeMode, strip: bool, macos_sdk_frameworks: ?[]const u8) *std.Build.Module {
@@ -2447,9 +2752,16 @@ const TestLocalUnits = struct {
     text_chat: bool = false,
     engram: bool = false,
     media: bool = false,
+    kv_cache_io: bool = false,
+    expert_io_tp: bool = false,
+    scheduler: bool = false,
+    model_load_billing: bool = false,
+    trunk_kld: bool = false,
     bento_codecs: bool = false,
-    engine: bool = true,
     server_api: bool = true,
+    host_net_tls: bool = true,
+    host_cli_ops: bool = true,
+    mcp: bool = true,
     dsv41: bool = false,
     dsv41_forward: bool = false,
     dsv41_kld_aux: bool = false,
@@ -2463,21 +2775,54 @@ const TestLocalUnits = struct {
     link_archs: bool = true,
     link_engram: bool = true,
     link_media: bool = true,
+    link_kv_cache_io: bool = true,
+    link_expert_io_tp: bool = true,
+    link_scheduler: bool = true,
+    link_model_load_billing: bool = true,
+    link_trunk_kld: bool = true,
     link_text_chat: bool = true,
     link_trellis: bool = true,
     link_bento_codecs: bool = false,
+    link_server_units: bool = false,
 };
+
+fn domainBuildPriority(name: []const u8) u16 {
+    if (std.mem.eql(u8, name, "deepseek")) return 97;
+    if (std.mem.eql(u8, name, "qwen")) return 95;
+    if (std.mem.eql(u8, name, "deepseek-generate")) return 93;
+    if (std.mem.eql(u8, name, "server")) return 91;
+    if (std.mem.eql(u8, name, "qwen-ext")) return 89;
+    if (std.mem.eql(u8, name, "kernels")) return 87;
+    if (std.mem.eql(u8, name, "load")) return 85;
+    if (std.mem.eql(u8, name, "load-expert")) return 83;
+    if (std.mem.eql(u8, name, "server-cli")) return 81;
+    if (std.mem.eql(u8, name, "generate")) return 79;
+    if (std.mem.eql(u8, name, "prefix-cache")) return 75;
+    if (std.mem.eql(u8, name, "step5")) return 65;
+    if (std.mem.eql(u8, name, "mistral5")) return 55;
+    if (std.mem.eql(u8, name, "cooler")) return 52;
+    if (std.mem.eql(u8, name, "cooler-requests")) return 50;
+    return 40;
+}
 
 fn domainLocalUnits(name: []const u8) TestLocalUnits {
     if (std.mem.eql(u8, name, "kernels")) return .{ .cooler = true };
-    if (std.mem.eql(u8, name, "deepseek")) return .{ .dsv41 = true, .dsv41_forward = true, .dsv41_kld_aux = true, .link_bento_codecs = true };
+    if (std.mem.eql(u8, name, "deepseek")) return .{ .dsv41 = true, .dsv41_forward = true, .dsv41_kld_aux = true, .expert_io_tp = true };
+    if (std.mem.eql(u8, name, "deepseek-generate")) return .{ .link_bento_codecs = true };
     if (std.mem.eql(u8, name, "qwen")) return .{ .qwen4 = true, .qwen4_forward = true, .qwen4_attn = true, .engram = true };
+    if (std.mem.eql(u8, name, "qwen-ext")) return .{ .qwen4 = true, .qwen4_forward = true, .qwen4_attn = true };
     if (std.mem.eql(u8, name, "step5")) return .{ .step5 = true, .step5_forward = true };
     if (std.mem.eql(u8, name, "mistral5")) return .{ .mistral5 = true, .mistral5_forward = true };
-    if (std.mem.eql(u8, name, "load")) return .{ .engram = true };
-    if (std.mem.eql(u8, name, "server")) return .{ .media = true };
-    // Black-box / cross-domain GPU binaries (`cooler`, `cooler-requests`, `generate`, `prefix-cache`):
-    // link the full shared `*_test.o` unit set.
+    if (std.mem.eql(u8, name, "prefix-cache")) return .{ .kv_cache_io = true };
+    if (std.mem.eql(u8, name, "generate")) return .{ .scheduler = true };
+    if (std.mem.eql(u8, name, "load")) return .{ .engram = true, .model_load_billing = true };
+    if (std.mem.eql(u8, name, "load-expert")) return .{ .expert_io_tp = true, .trunk_kld = true };
+    if (std.mem.eql(u8, name, "server")) return .{ .server_api = true, .host_net_tls = false, .host_cli_ops = false, .mcp = false, .link_server_units = true };
+    if (std.mem.eql(u8, name, "server-cli")) return .{ .server_api = false, .host_net_tls = true, .host_cli_ops = true, .mcp = false, .media = true, .link_server_units = true };
+    // Black-box Cooler contract binaries (`cooler`, `cooler-requests`) drive `scheduler.*` through
+    // the `test_seams`-only `sushi_scheduler_test_*` bridge in `scheduler_test.o`, sharing every
+    // single unit (`scheduler`, `kv_cache_io`, `expert_io_tp`, `model_load_billing`, `trunk_kld`,
+    // all 10 arch units, `cooler`, `trellis`, `text_chat`, `engram`, `media`, and `shared_cells`).
     return .{};
 }
 
@@ -2495,6 +2840,7 @@ fn makeTestModule(
     needs_bento: bool,
     scoped_arch: ?[]const u8,
     local: TestLocalUnits,
+    needs_bento_dsv41: bool,
 ) TestBundle {
     const b = env.b;
     const mod_archs = if (env.test_shared_units == null and scoped_arch != null)
@@ -2509,17 +2855,17 @@ fn makeTestModule(
         o.addOption(bool, "unit_local_text_chat", local.text_chat);
         o.addOption(bool, "unit_local_engram", local.engram);
         o.addOption(bool, "unit_local_media", local.media);
-        o.addOption(bool, "unit_local_kv_cache_io", true);
-        o.addOption(bool, "unit_local_expert_io_tp", true);
+        o.addOption(bool, "unit_local_kv_cache_io", local.kv_cache_io);
+        o.addOption(bool, "unit_local_expert_io_tp", local.expert_io_tp);
         o.addOption(bool, "unit_local_bento_codecs", local.bento_codecs);
-        o.addOption(bool, "unit_local_scheduler", local.engine);
-        o.addOption(bool, "unit_local_model_load_billing", local.engine);
-        o.addOption(bool, "unit_local_trunk_kld", local.engine);
-        o.addOption(bool, "unit_local_host_net_tls", true);
+        o.addOption(bool, "unit_local_scheduler", local.scheduler);
+        o.addOption(bool, "unit_local_model_load_billing", local.model_load_billing);
+        o.addOption(bool, "unit_local_trunk_kld", local.trunk_kld);
+        o.addOption(bool, "unit_local_host_net_tls", local.host_net_tls);
         o.addOption(bool, "unit_local_server_api_infer", local.server_api);
         o.addOption(bool, "unit_local_server_api_admin", local.server_api);
-        o.addOption(bool, "unit_local_host_cli_ops", true);
-        o.addOption(bool, "unit_local_mcp", true);
+        o.addOption(bool, "unit_local_host_cli_ops", local.host_cli_ops);
+        o.addOption(bool, "unit_local_mcp", local.mcp);
         o.addOption(bool, "unit_local_dsv41", local.dsv41);
         o.addOption(bool, "unit_local_dsv41_forward", local.dsv41_forward);
         o.addOption(bool, "unit_local_dsv41_kld_aux", local.dsv41_kld_aux);
@@ -2578,6 +2924,11 @@ fn makeTestModule(
             if (!local.mistral5) addSelectedArchObject(m, tsu.mistral5, mod_archs, "mistral5");
         }
         if (local.link_text_chat and !local.text_chat) m.addObject(tsu.text_chat);
+        if (local.link_kv_cache_io and !local.kv_cache_io) m.addObject(tsu.kv_cache_io);
+        if (local.link_scheduler and !local.scheduler) m.addObject(tsu.scheduler);
+        if (local.link_model_load_billing and !local.model_load_billing) m.addObject(tsu.model_load_billing);
+        if (local.link_expert_io_tp and !local.expert_io_tp) m.addObject(tsu.expert_io_tp);
+        if (local.link_trunk_kld and !local.trunk_kld) m.addObject(tsu.trunk_kld);
         if (!local.cooler) m.addObject(tsu.cooler);
         if (local.link_trellis and !local.trellis) m.addObject(tsu.trellis);
         if (local.link_bento_codecs and !local.bento_codecs) {
@@ -2585,11 +2936,24 @@ fn makeTestModule(
         }
         if (local.link_engram and !local.engram) m.addObject(tsu.engram);
         if (local.link_media and !local.media) m.addObject(tsu.media);
+        if (local.link_server_units) {
+            if (!local.server_api) {
+                m.addObject(tsu.server_api_infer);
+                m.addObject(tsu.server_api_admin);
+            }
+            if (!local.host_net_tls) m.addObject(tsu.host_net_tls);
+            if (!local.host_cli_ops) m.addObject(tsu.host_cli_ops);
+            if (!local.mcp) m.addObject(tsu.mcp);
+        }
         m.addObject(tsu.shared_cells);
         m.addObject(tsu.metallib_resolve);
     }
     const bento: ?*std.Build.Module = if (needs_bento) blk: {
         const bm = addBentoModule(b, m, trellis, env.device_mod, env.mxfp8_mod, env.target, env.optimize, env.strip);
+        m.addImport("sushi_bento", bm);
+        break :blk bm;
+    } else if (needs_bento_dsv41) blk: {
+        const bm = addBentoModuleWithRoot(b, "src/bento/dsv41_test_root.zig", m, trellis, env.device_mod, env.mxfp8_mod, env.target, env.optimize, env.strip);
         m.addImport("sushi_bento", bm);
         break :blk bm;
     } else null;
@@ -2859,9 +3223,13 @@ fn addArchSlice(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.b
 }
 
 fn addBentoModule(b: *std.Build, host: *std.Build.Module, trellis: *std.Build.Module, device: *std.Build.Module, mxfp8: *std.Build.Module, target: std.Build.ResolvedTarget, optimize: std.builtin.OptimizeMode, strip: bool) *std.Build.Module {
+    return addBentoModuleWithRoot(b, "src/bento/root.zig", host, trellis, device, mxfp8, target, optimize, strip);
+}
+
+fn addBentoModuleWithRoot(b: *std.Build, root_path: []const u8, host: *std.Build.Module, trellis: *std.Build.Module, device: *std.Build.Module, mxfp8: *std.Build.Module, target: std.Build.ResolvedTarget, optimize: std.builtin.OptimizeMode, strip: bool) *std.Build.Module {
     const opts_mod = host.import_table.get("build_options").?;
     const mod = b.createModule(.{
-        .root_source_file = b.path("src/bento/root.zig"),
+        .root_source_file = b.path(root_path),
         .target = target,
         .optimize = optimize,
         .strip = strip,

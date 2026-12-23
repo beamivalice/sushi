@@ -135,9 +135,11 @@ fn getVerifyQmmMsgKernel(m: c_int) !mlx.mlx_fast_metal_kernel {
 pub const VQMM_BN_CHOICES = [_]c_int{ 2, 4, 8 };
 
 /// Test seam: forces a column tile (0 = per-M default) so the parity test drives every tile.
-pub var vqmm_bn_test_override: if (@import("build_options").test_seams) ?c_int else void = if (@import("build_options").test_seams) null else {};
+pub inline fn vqmmBnTestOverridePtr() *?c_int {
+    return &@import("test_seam_cells.zig").state().vqmm_bn_override;
+}
 fn vqmmBnOverride() c_int {
-    return if (@import("build_options").test_seams) vqmm_bn_test_override orelse 0 else 0;
+    return if (comptime @import("build_options").test_seams) vqmmBnTestOverridePtr().* orelse 0 else 0;
 }
 
 /// Column tile per M: 4 columns through M=6 (24 accumulators, the measured
@@ -292,10 +294,12 @@ var mtp_coarse_nax_engaged: bool = false;
 
 /// Test seam: the parity test drives the plain-SIMD mixed-width arms without
 /// touching the process environment (correctness is not a perf question).
-pub var vqmm_mixed_plain_test_force: if (@import("build_options").test_seams) ?bool else void = if (@import("build_options").test_seams) null else {};
+pub inline fn vqmmMixedPlainTestForcePtr() *?bool {
+    return &@import("test_seam_cells.zig").state().vqmm_mixed_plain_force;
+}
 
 pub fn mixedPlainEnabled(bits: u32, group_size: u32, n: c_int) bool {
-    if (@import("build_options").test_seams) if (vqmm_mixed_plain_test_force) |v| return v;
+    if (comptime @import("build_options").test_seams) if (vqmmMixedPlainTestForcePtr().*) |v| return v;
     return mixedPlainShapeEnabled(bits, group_size, n);
 }
 
@@ -822,8 +826,8 @@ test "verifyQmm: the plain-SIMD tiles match stock qmm at 5/6/8-bit affine too" {
     var prng = std.Random.DefaultPrng.init(0xB175);
     const rnd = prng.random();
 
-    vqmm_mixed_plain_test_force = true;
-    defer vqmm_mixed_plain_test_force = null;
+    vqmmMixedPlainTestForcePtr().* = true;
+    defer vqmmMixedPlainTestForcePtr().* = null;
     // The NAX probe must not steal these rows on an M5 box: this test is about
     // the plain-SIMD lanes, and M 2..7 is below the NAX takeover anyway.
     const no_nax = @import("sushi_device").forceMatrix(false);
@@ -890,8 +894,8 @@ test "verifyQmm: the plain-SIMD tiles match stock qmm at 5/6/8-bit affine too" {
             // profitability predicate is what decides adoption, and a lane that
             // cannot be declined is a lane that cannot be A/B'd.
             {
-                vqmm_mixed_plain_test_force = false;
-                defer vqmm_mixed_plain_test_force = true;
+                vqmmMixedPlainTestForcePtr().* = false;
+                defer vqmmMixedPlainTestForcePtr().* = true;
                 const xbuf = try allocator.alloc(f32, @intCast(4 * cs.k));
                 defer allocator.free(xbuf);
                 for (xbuf) |*v| v.* = 0.1;
@@ -1106,8 +1110,8 @@ test "verifyQmm: split-K + msg + NAX verify-width kernels match stock qmm (4-bit
                 if (bn_force) |bn| {
                     if (@mod(cs.n, bn) != 0 or bn * m > VQMM_MAX_ACC) continue;
                 }
-                vqmm_bn_test_override = bn_force;
-                defer vqmm_bn_test_override = null;
+                vqmmBnTestOverridePtr().* = bn_force;
+                defer vqmmBnTestOverridePtr().* = null;
                 const got_opt = try verifyQmm(s, x, wq, wsc, wbi, 4, cs.gs);
                 try testing.expect(got_opt != null);
                 const got = got_opt.?;

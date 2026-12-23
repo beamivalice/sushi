@@ -241,7 +241,7 @@ test "dsv41 encode plan: ask past measured wide region is refused with WideFull"
 test "dsv41 encode plan: mid-encode failure releases wide-arena tail lease cleanly" {
     try mlx.requireGpu();
     const a = testing.allocator;
-    const expert_stream = @import("../expert_stream.zig");
+    const expert_stream = @import("../expert_stream_types.zig");
 
     const vis: cfg_mod.Vision = .{
         .layers = 2,

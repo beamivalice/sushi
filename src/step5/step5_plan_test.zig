@@ -219,7 +219,7 @@ test "step5 plan: coolerPipelineScope, archWarmMarker, and envelopeKey distingui
 
     // N392-03: envelopeKeyFor invalidates when engine.cache_bias toggles from 0 to > 0.
     {
-        const expert_stream = @import("../expert_stream.zig");
+        const expert_stream = @import("../expert_stream_types.zig");
         var m: step5_model.Model = undefined;
         m.config = .{};
         m.keep_hidden = false;
@@ -1027,7 +1027,7 @@ test "R4P-06 step5_plan: runSyncCommitted on KV mismatch and ids.len > verify_ro
 }
 
 test "R4P-09 step5_plan: envelopeKeyFor invalidates on expert_plan.pick_tolerance toggle" {
-    const expert_stream = @import("../expert_stream.zig");
+    const expert_stream = @import("../expert_stream_types.zig");
     const expert_plan = @import("../expert_plan.zig");
     const saved_tol = expert_plan.shared().pick_tolerance;
     defer expert_plan.shared().pick_tolerance = saved_tol;

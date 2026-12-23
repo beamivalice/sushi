@@ -245,11 +245,18 @@ fn registerMixedTestAllC() callconv(.c) void {
 pub fn exportForTestUnits() void {
     comptime {
         for (std.meta.tags(Tag)) |t| {
-            if (unit_split.isLocal(archUnitOf(t))) {
-                const A = @field(archs, @tagName(t));
-                if (@hasDecl(A, "forward_exports")) A.forward_exports.exportAll();
-                if (@hasDecl(A, "attn_exports")) A.attn_exports.exportAll();
-                if (@hasDecl(A, "kld_aux_exports")) A.kld_aux_exports.exportAll();
+            const A = @field(archs, @tagName(t));
+            const fwd_name = @tagName(t) ++ "_forward";
+            if (@hasDecl(A, "forward_exports") and @hasField(unit_split.Unit, fwd_name) and unit_split.isLocal(@field(unit_split.Unit, fwd_name))) {
+                A.forward_exports.exportAll();
+            }
+            const attn_name = @tagName(t) ++ "_attn";
+            if (@hasDecl(A, "attn_exports") and @hasField(unit_split.Unit, attn_name) and unit_split.isLocal(@field(unit_split.Unit, attn_name))) {
+                A.attn_exports.exportAll();
+            }
+            const kld_aux_name = @tagName(t) ++ "_kld_aux";
+            if (@hasDecl(A, "kld_aux_exports") and @hasField(unit_split.Unit, kld_aux_name) and unit_split.isLocal(@field(unit_split.Unit, kld_aux_name))) {
+                A.kld_aux_exports.exportAll();
             }
         }
         if (unit_split.call_text_chat_extern) {

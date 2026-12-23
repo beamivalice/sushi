@@ -206,10 +206,12 @@ pub const StreamHeartbeat = struct {
 /// reading with its socket open fails the write, so its request is cancelled and the model it holds is released.
 const SEND_LIMIT_MS: i64 = 30_000;
 /// `SEND_LIMIT_MS`, which a test shortens.
-pub var send_limit_ms: if (build_options.test_seams) i64 else void = if (build_options.test_seams) SEND_LIMIT_MS else {};
+pub inline fn sendLimitMsPtr() *i64 {
+    return &@import("test_seam_cells.zig").state().http_conn_send_limit_ms;
+}
 
 inline fn activeSendLimitMs() i64 {
-    return if (build_options.test_seams) send_limit_ms else SEND_LIMIT_MS;
+    return if (comptime build_options.test_seams) sendLimitMsPtr().* else SEND_LIMIT_MS;
 }
 
 /// `std.Io.net.Stream.Writer`'s socket writer, each send bounded by `send_limit_ms` of no progress (`err` is then

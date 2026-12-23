@@ -195,7 +195,14 @@ pub const AsyncCpuPreload = struct {
     merged: bool = false,
 
     // A settings save can race the synchronous caller before it claims the model.
-    pub threadlocal var on_started_for_test: ?*const fn (*AsyncCpuPreload) void = null;
+    pub const OnStartedForTestFn = *const fn (*AsyncCpuPreload) void;
+    pub inline fn setOnStartedForTest(cb: ?OnStartedForTestFn) void {
+        @import("test_seam_cells.zig").onStartedSlot().* = if (cb) |f| @ptrCast(f) else null;
+    }
+    inline fn getOnStartedForTest() ?OnStartedForTestFn {
+        const raw = @import("test_seam_cells.zig").onStartedSlot().* orelse return null;
+        return @ptrCast(@alignCast(raw));
+    }
 
     pub fn start(allocator: std.mem.Allocator, io: std.Io, model_dir: []const u8) !*AsyncCpuPreload {
         if (model_discovery.isGgufModelPath(io, model_dir)) return error.ModelFormatUnsupported;
@@ -233,7 +240,7 @@ pub const AsyncCpuPreload = struct {
             break :blk null;
         };
         if (comptime @import("build_options").test_seams) {
-            if (on_started_for_test) |on_started| on_started(p);
+            if (getOnStartedForTest()) |on_started| on_started(p);
         }
         return p;
     }
@@ -1202,22 +1209,25 @@ fn waitForUnwire(io: std.Io, wired_before: u64, freed: u64) void {
 }
 
 fn unwireDeadline(freed: u64) u32 {
-    if (freed > 10 << 30 and unwire_wait_max_ms == UNWIRE_WAIT_MAX_MS) return 8000;
-    return unwire_wait_max_ms;
+    const max_ms = if (comptime @import("build_options").test_seams) unwireWaitMaxMsPtr().* else UNWIRE_WAIT_MAX_MS;
+    if (freed > 10 << 30 and max_ms == UNWIRE_WAIT_MAX_MS) return 8000;
+    return max_ms;
 }
 
 const UNWIRE_WAIT_MAX_MS: u32 = 3000;
 /// How long an unload waits for its pages to leave the wired set; a test's tiny model never frees 90% of its bill.
-pub var unwire_wait_max_ms: u32 = UNWIRE_WAIT_MAX_MS;
+pub inline fn unwireWaitMaxMsPtr() *u32 {
+    return &@import("test_seam_cells.zig").state().model_load_unwire_wait_max_ms;
+}
 var unwire_polls_for_test = std.atomic.Value(u32).init(0);
 
 // ── Coordinator tests ──
 
 test "waitForUnwire honors unwire_wait_max_ms" {
-    try testing.expectEqual(@as(u32, UNWIRE_WAIT_MAX_MS), unwire_wait_max_ms);
-    const was = unwire_wait_max_ms;
-    unwire_wait_max_ms = 0;
-    defer unwire_wait_max_ms = was;
+    try testing.expectEqual(@as(u32, UNWIRE_WAIT_MAX_MS), unwireWaitMaxMsPtr().*);
+    const was = unwireWaitMaxMsPtr().*;
+    unwireWaitMaxMsPtr().* = 0;
+    defer unwireWaitMaxMsPtr().* = was;
     unwire_polls_for_test.store(0, .release);
     const tio = std.Io.Threaded.global_single_threaded.io();
     waitForUnwire(tio, 1 << 30, 100 << 30);
@@ -1225,9 +1235,9 @@ test "waitForUnwire honors unwire_wait_max_ms" {
 }
 
 test "waitForUnwire returns at once when shutdown_requested is set" {
-    const prev_max = unwire_wait_max_ms;
-    unwire_wait_max_ms = 500;
-    defer unwire_wait_max_ms = prev_max;
+    const prev_max = unwireWaitMaxMsPtr().*;
+    unwireWaitMaxMsPtr().* = 500;
+    defer unwireWaitMaxMsPtr().* = prev_max;
     const prev_shutdown = server_state.shared().shutdown_requested.swap(true, .acq_rel);
     defer server_state.shared().shutdown_requested.store(prev_shutdown, .release);
     unwire_polls_for_test.store(0, .release);
@@ -1388,9 +1398,9 @@ test "L6 differential parity: AsyncCpuPreload produces identical CpuState and EO
 test "large evictions extend the unwire deadline and honor test overrides" {
     try testing.expectEqual(@as(u32, 3000), unwireDeadline(10 << 30));
     try testing.expectEqual(@as(u32, 8000), unwireDeadline(11 << 30));
-    const saved = unwire_wait_max_ms;
-    defer unwire_wait_max_ms = saved;
-    unwire_wait_max_ms = 0;
+    const saved = unwireWaitMaxMsPtr().*;
+    defer unwireWaitMaxMsPtr().* = saved;
+    unwireWaitMaxMsPtr().* = 0;
     try testing.expectEqual(@as(u32, 0), unwireDeadline(11 << 30));
 }
 

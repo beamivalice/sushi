@@ -4,8 +4,7 @@ const trunk = @import("../trunk.zig");
 const verify_qmm = @import("../verify_qmm.zig");
 const std = @import("std");
 const qwen4_mod = @import("qwen4_exp.zig");
-const expert_plan = @import("../expert_plan.zig");
-const expert_stream_mod = @import("../expert_stream.zig");
+const expert_stream_mod = @import("../expert_stream_types.zig");
 const mlx = @import("../tensor.zig");
 const mrope = @import("../mrope.zig");
 const kv_quant = @import("../kv_quant.zig");
@@ -1005,9 +1004,9 @@ test "verify vocabulary projections preserve solo logits across request widths (
         const wide = try attn256RandBf16(prng.random(), &.{ 1, 25, k }, s);
         defer _ = mlx.mlx_array_free(wide);
         try testing.expect((try verifyLmHeadProjection(s, wide, w, sc, bi, &.{ 5, 5, 5, 5, 5 })) == null);
-        const old = verify_qmm.vqmm_mixed_plain_test_force;
-        verify_qmm.vqmm_mixed_plain_test_force = true;
-        defer verify_qmm.vqmm_mixed_plain_test_force = old;
+        const old = verify_qmm.vqmmMixedPlainTestForcePtr().*;
+        verify_qmm.vqmmMixedPlainTestForcePtr().* = true;
+        defer verify_qmm.vqmmMixedPlainTestForcePtr().* = old;
         try testing.expect((try verifyLmHeadProjection(s, x, w, sc, bi, &.{ 4, 4 })) == null);
     }
 }
@@ -2421,9 +2420,9 @@ test "qwen4 MTP head: quantized KV rollback + re-append matches dense draft ids 
     xfm.bindOwnRows(test_request_end);
     if (qwen4_state.ofConst(xfm).mtp == null) return error.SkipZigTest;
 
-    const saved = Trunk.mtp_head_kv_quant_override;
-    defer Trunk.mtp_head_kv_quant_override = saved;
-    Trunk.mtp_head_kv_quant_override = true;
+    const saved = Trunk.mtpHeadKvQuantOverridePtr().*;
+    defer Trunk.mtpHeadKvQuantOverridePtr().* = saved;
+    Trunk.mtpHeadKvQuantOverridePtr().* = true;
 
     const hcH: usize = @as(usize, config.hc_count) * @as(usize, config.hidden_size);
     const dt = mlx.mlx_array_dtype(qwen4_state.ofConst(xfm).mtp.?.pre_norm_hidden);
@@ -3140,7 +3139,7 @@ test "qwen4 plan: aliasEngineForServing gates tail aliasing to streamed loads un
     try testing.expect(qwen4_plan.aliasEngineForServing(null) == null);
 
     var eng: expert_stream_mod.Engine = undefined;
-    eng.plan = std.mem.zeroes(expert_plan.CachePlan);
+    eng.plan = std.mem.zeroes(@import("../expert_plan_types.zig").CachePlan);
     eng.plan.resident = false;
     try testing.expectEqual(@as(?*expert_stream_mod.Engine, &eng), qwen4_plan.aliasEngineForServing(&eng));
 

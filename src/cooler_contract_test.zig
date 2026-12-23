@@ -707,13 +707,13 @@ test "cooler contract: test_skip_warm skips the warm on a light load and never r
             const is_ledger = @import("billing/ledger_plan.zig").ledgerArch(&cfg);
             cfg.deinit(testing.allocator);
             if (is_ledger) {
-                const light_before = cooler_warm.runs_for_test;
-                const light_arch_before = cooler_warm.arch_warm_runs_for_test;
+                const light_before = cooler_warm.runsForTestPtr().*;
+                const light_arch_before = cooler_warm.archWarmRunsForTestPtr().*;
                 var light: Load = undefined;
                 try light.openLight(C, dir, true);
                 defer light.close();
-                try testing.expectEqual(light_before, cooler_warm.runs_for_test);
-                try testing.expectEqual(light_arch_before, cooler_warm.arch_warm_runs_for_test);
+                try testing.expectEqual(light_before, cooler_warm.runsForTestPtr().*);
+                try testing.expectEqual(light_arch_before, cooler_warm.archWarmRunsForTestPtr().*);
                 const l = light.config.static_ledger orelse return error.TestUnexpectedResult;
                 try testing.expect(l.context.load(.acquire) > 0);
                 try testing.expect(light.config.static_prefill_chunk > 0);
@@ -723,8 +723,8 @@ test "cooler contract: test_skip_warm skips the warm on a light load and never r
                 try testing.expectEqual(@as(usize, 4), got.items.len);
                 return;
             }
-            const served_before = cooler_warm.runs_for_test;
-            const arch_before = cooler_warm.arch_warm_runs_for_test;
+            const served_before = cooler_warm.runsForTestPtr().*;
+            const arch_before = cooler_warm.archWarmRunsForTestPtr().*;
             var want: std.ArrayList(u32) = .empty;
             defer want.deinit(testing.allocator);
             var served_ledger = false;
@@ -734,20 +734,20 @@ test "cooler contract: test_skip_warm skips the warm on a light load and never r
                 try served.open(C, dir, true);
                 defer served.close();
                 try testing.expectEqual(false, served.config.test_skip_warm);
-                try testing.expectEqual(served_before + 1, cooler_warm.runs_for_test);
+                try testing.expectEqual(served_before + 1, cooler_warm.runsForTestPtr().*);
                 if (@import("arch/config.zig").isOf(&served.config, "dsv41"))
-                    try testing.expectEqual(arch_before + 1, cooler_warm.arch_warm_runs_for_test);
+                    try testing.expectEqual(arch_before + 1, cooler_warm.archWarmRunsForTestPtr().*);
                 served_ledger = served.config.static_ledger != null;
                 served_gate = served.xfm.cooler_budget.gate;
                 want = try greedy(&served, prompt, 4);
             }
-            const light_before = cooler_warm.runs_for_test;
-            const light_arch_before = cooler_warm.arch_warm_runs_for_test;
+            const light_before = cooler_warm.runsForTestPtr().*;
+            const light_arch_before = cooler_warm.archWarmRunsForTestPtr().*;
             var light: Load = undefined;
             try light.openLight(C, dir, true);
             defer light.close();
-            try testing.expectEqual(light_before, cooler_warm.runs_for_test);
-            try testing.expectEqual(light_arch_before, cooler_warm.arch_warm_runs_for_test);
+            try testing.expectEqual(light_before, cooler_warm.runsForTestPtr().*);
+            try testing.expectEqual(light_arch_before, cooler_warm.archWarmRunsForTestPtr().*);
             try testing.expectEqual(served_ledger, light.config.static_ledger != null);
             if (light.config.static_ledger) |l| {
                 try testing.expect(l.context.load(.acquire) > 0);

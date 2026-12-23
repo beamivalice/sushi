@@ -1026,7 +1026,8 @@ test "cli_serve: startMcpHttpListener auto-creates ~/.sushi/workspace, honors sa
         server_state.shared().mcp_root_locked = prev_locked;
     }
 
-    const hs = @import("module_root").mcp_backend.http_server;
+    const root_mod = @import("module_root");
+    const hs = if (@hasDecl(root_mod, "mcp_http_server_test")) root_mod.mcp_http_server_test else root_mod.mcp_backend.http_server;
     // 1. Default auto-creates ~/.sushi/workspace and boots HttpMcpServer confined to it.
     {
         var env: ServeEnv = .{};

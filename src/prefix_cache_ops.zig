@@ -134,7 +134,14 @@ pub fn deleteUnusedImpl(allocator: std.mem.Allocator, io: std.Io, base_abs: []co
     return deleteNamespacesImpl(allocator, io, base_abs, keep, null);
 }
 
-pub var delete_gate_hook_for_test: ?*const fn (std.Io) void = null;
+pub const DeleteGateHookForTestFn = *const fn (std.Io) void;
+pub inline fn setDeleteGateHookForTest(cb: ?DeleteGateHookForTestFn) void {
+    @import("test_seam_cells.zig").state().prefix_cache_delete_gate_hook = if (cb) |f| @ptrCast(f) else null;
+}
+inline fn getDeleteGateHookForTest() ?DeleteGateHookForTestFn {
+    const raw = @import("test_seam_cells.zig").state().prefix_cache_delete_gate_hook orelse return null;
+    return @ptrCast(@alignCast(raw));
+}
 
 /// `deleteUnused`, narrowed to the one namespace `only` when given.
 pub fn deleteNamespaces(allocator: std.mem.Allocator, io: std.Io, base_abs: []const u8, keep: []const u64, only: ?u64) Deleted {
@@ -174,7 +181,7 @@ pub fn deleteNamespacesImpl(allocator: std.mem.Allocator, io: std.Io, base_abs: 
             continue;
         }
         const bytes = scanNamespace(allocator, io, base_abs, id).bytes;
-        if (comptime @import("build_options").test_seams) if (delete_gate_hook_for_test) |hook| hook(io);
+        if (comptime @import("build_options").test_seams) if (getDeleteGateHookForTest()) |hook| hook(io);
         base.deleteTree(io, dent.name) catch |err| {
             log.warn("[prefix-cache-admin] could not delete {s}: {s}\n", .{ path, @errorName(err) });
             continue;

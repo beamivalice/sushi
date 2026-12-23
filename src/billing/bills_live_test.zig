@@ -968,7 +968,7 @@ test "static bill: HotPrefixCache RAM entries are billed as parked and evicted o
     const static_bill = @import("static_bill.zig");
     const model_registry = @import("../model_registry.zig");
     const scheduler_mod = @import("../scheduler.zig");
-    const pc = @import("../prefix_cache.zig");
+    const pc = @import("../prefix_cache_client.zig");
     const ModelConfig = @import("../model.zig").ModelConfig;
 
     var cfg: ModelConfig = .{};
@@ -1057,8 +1057,8 @@ test "static bill: the SSD tier's held points are the load's host line, never `.
     const model_registry = @import("../model_registry.zig");
     const scheduler_mod = @import("../scheduler.zig");
     const forward_refusal = @import("../forward_refusal.zig");
-    const kv_disk_cache = @import("../kv_disk_cache.zig");
-    const pc = @import("../prefix_cache.zig");
+    const kv_disk_cache = @import("../kv_disk_client.zig");
+    const pc = @import("../prefix_cache_client.zig");
     const ModelConfig = @import("../model.zig").ModelConfig;
 
     var cfg: ModelConfig = .{};
@@ -1138,7 +1138,7 @@ test "static bill: admitProtecting spares live-protected HotPrefixCache entry an
     const model_registry = @import("../model_registry.zig");
     const scheduler_mod = @import("../scheduler.zig");
     const forward_refusal = @import("../forward_refusal.zig");
-    const pc = @import("../prefix_cache.zig");
+    const pc = @import("../prefix_cache_client.zig");
     const ModelConfig = @import("../model.zig").ModelConfig;
 
     var cfg: ModelConfig = .{};
@@ -1224,7 +1224,7 @@ test "static bill: #109 admits in-budget requests when free RAM is below the res
     const model_registry = @import("../model_registry.zig");
     const scheduler_mod = @import("../scheduler.zig");
     const forward_refusal = @import("../forward_refusal.zig");
-    const pc = @import("../prefix_cache.zig");
+    const pc = @import("../prefix_cache_client.zig");
     const status = @import("../status.zig");
     const ModelConfig = @import("../model.zig").ModelConfig;
 
@@ -1346,7 +1346,7 @@ test "static bill: DSV4.1 admit + requestEnded keeps committed <= budget across 
     const model_registry = @import("../model_registry.zig");
     const scheduler_mod = @import("../scheduler.zig");
     const forward_refusal = @import("../forward_refusal.zig");
-    const pc = @import("../prefix_cache.zig");
+    const pc = @import("../prefix_cache_client.zig");
     const dsv41_bill = @import("../dsv41/dsv41_bill.zig");
     const dsv41_config = @import("../dsv41/dsv41_config.zig");
     const control_plane = @import("../scheduler/control_plane.zig");

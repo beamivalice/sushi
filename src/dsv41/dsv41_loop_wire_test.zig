@@ -16,7 +16,7 @@ const model_weights = @import("../model_weights.zig");
 const kv_cache = @import("../kv_cache.zig");
 const test_support = @import("../test_support.zig");
 const model_registry = @import("../model_registry.zig");
-const prefix_cache = @import("../prefix_cache.zig");
+const prefix_cache = @import("../prefix_cache_client.zig");
 const sched = @import("../arch/sched.zig");
 const exl3 = @import("sushi_trellis");
 

@@ -110,12 +110,22 @@ pub inline fn weightsShared() *WeightsSharedState {
 pub const state_ids_cell = shared_cell.SharedOwned(.dsv41_forward, u64, "dsv41_model_state_ids", 0);
 pub const dry_skip_greedy_choose_tls = shared_cell.SharedThreadLocalOwned(.dsv41_forward, bool, "dsv41_dry_skip_greedy_choose", false);
 
-// ── Test-only flags (zero-sized in production `-Dunits=true` builds) ──
+// ── Test-only flags (zero-sized in production `-Dunits=true` builds, backed by `shared_cells_test.o`) ──
 
-pub var force_tp_microbatch_for_test: if (build_options.test_seams) bool else void = if (build_options.test_seams) false else {};
-pub var tp_microbatch_min_rows_for_test: if (build_options.test_seams) ?usize else void = if (build_options.test_seams) null else {};
-pub var tp_sp_sim_for_test: if (build_options.test_seams) ?usize else void = if (build_options.test_seams) null else {};
-pub var markov_head_gathers_for_test: if (build_options.test_seams) usize else void = if (build_options.test_seams) 0 else {};
+const test_seam_cells = @import("../test_seam_cells.zig");
+
+pub inline fn forceTpMicrobatchForTestPtr() *bool {
+    return &test_seam_cells.state().force_tp_microbatch;
+}
+pub inline fn tpMicrobatchMinRowsForTestPtr() *?usize {
+    return &test_seam_cells.state().tp_microbatch_min_rows;
+}
+pub inline fn tpSpSimForTestPtr() *?usize {
+    return &test_seam_cells.state().tp_sp_sim;
+}
+pub inline fn markovHeadGathersForTestPtr() *usize {
+    return &test_seam_cells.state().markov_head_gathers;
+}
 
 // ── Kernel / weight leaf structs ──
 
@@ -1965,14 +1975,14 @@ pub fn tpSpIndexerEnabled() bool {
 }
 
 pub fn spIndexRows() ?SpRows {
-    if (comptime build_options.test_seams) if (tp_sp_sim_for_test) |n| return .{ .rank = 0, .size = n, .sim = true };
+    if (comptime build_options.test_seams) if (tpSpSimForTestPtr().*) |n| return .{ .rank = 0, .size = n, .sim = true };
     if (!tp.on() or !tpSpIndexerEnabled()) return null;
     const size = tp.effSize();
     return if (size > 1) .{ .rank = tp.shared().rank, .size = size } else null;
 }
 
 pub fn engramShard() ?EngramShard {
-    if (comptime build_options.test_seams) if (tp_sp_sim_for_test) |n| return .{ .rank = 0, .size = n, .sim = true };
+    if (comptime build_options.test_seams) if (tpSpSimForTestPtr().*) |n| return .{ .rank = 0, .size = n, .sim = true };
     if (!tp.on()) return null;
     const size = tp.effSize();
     return if (size > 1) .{ .rank = tp.shared().rank, .size = size } else null;

@@ -4,6 +4,8 @@
 const trunk_mod = @import("../trunk.zig");
 const arch_msl = @import("msl.zig");
 const std = @import("std");
+const build_options = @import("build_options");
+const test_seam_cells = @import("../test_seam_cells.zig");
 const mlx = @import("../tensor.zig");
 const api = @import("../tensor/api.zig");
 const arm_trial = @import("../arm_trial.zig");
@@ -65,12 +67,14 @@ pub fn fusedSdpa256Masked(
     return out;
 }
 
-pub var qsa_gather_override: ?bool = null;
+pub inline fn qsaGatherOverridePtr() *?bool {
+    return &test_seam_cells.state().qsa_gather_override;
+}
 
 /// The block-gather kernel serves the qwen4_exp QSA prefill; the override restores the dense
 /// [S, kv] mask arm.
 pub fn qsaGatherEnabled() bool {
-    return qsa_gather_override orelse true;
+    return if (comptime build_options.test_seams) test_seam_cells.state().qsa_gather_override orelse true else true;
 }
 
 /// Below this many keys the mask arm wins: it reads at most kv rows per
@@ -93,20 +97,24 @@ pub fn qsaPrefillGatherMinKvFrom(seq_len: c_int, nax_serves: bool, override: ?c_
 /// Key tile of the gather kernel.
 const QSA_GATHER_BK: c_int = 32;
 
-pub var qsa_decode_gather_override: ?bool = null;
+pub inline fn qsaDecodeGatherOverridePtr() *?bool {
+    return &test_seam_cells.state().qsa_decode_gather_override;
+}
 
 /// Decode-width QSA gather (S==1): reuse the sorted block selection and read
 /// only the selected blocks + incomplete tail instead of the full KV — O(topk)
 /// per step, never O(kv). The override restores the dense bool-mask arm (same selection,
 /// full-KV SDPA).
 pub fn qsaDecodeGatherEnabled() bool {
-    return qsa_decode_gather_override orelse true;
+    return if (comptime build_options.test_seams) test_seam_cells.state().qsa_decode_gather_override orelse true else true;
 }
 
-pub var qsa_batched_gather_override: ?bool = null;
+pub inline fn qsaBatchedGatherOverridePtr() *?bool {
+    return &test_seam_cells.state().qsa_batched_gather_override;
+}
 
 pub fn qsaBatchedGatherEnabled() bool {
-    return qsa_batched_gather_override orelse true;
+    return if (comptime build_options.test_seams) test_seam_cells.state().qsa_batched_gather_override orelse true else true;
 }
 
 /// sushi_attn_qsa256: one threadgroup per (query token, kv head, batch). The
@@ -168,11 +176,13 @@ pub const ATTN_QSA256_TILED_KERNEL_SOURCE = arch_msl.qgat.ATTN_QSA256_TILED_KERN
 var qsa_tile_union_kernel_cached: ?mlx.mlx_fast_metal_kernel = null;
 var attn_qsa256_tiled_kernels: [2]?mlx.mlx_fast_metal_kernel = .{ null, null };
 
-pub var qsa_tiled_gather_override: ?bool = null;
+pub inline fn qsaTiledGatherOverridePtr() *?bool {
+    return &test_seam_cells.state().qsa_tiled_gather_override;
+}
 pub var qsa_gather_used_tiled: bool = false;
 
 pub fn qsaTiledGatherEnabled() bool {
-    return qsa_tiled_gather_override orelse true;
+    return if (comptime build_options.test_seams) test_seam_cells.state().qsa_tiled_gather_override orelse true else true;
 }
 
 fn getQsaTileUnionKernel() !mlx.mlx_fast_metal_kernel {
@@ -1732,8 +1742,8 @@ pub fn attn256ReferenceRows(q: mlx.mlx_array, k: mlx.mlx_array, v: mlx.mlx_array
 test "gatherQsa256: an unaligned last-axis slice declines and the fallback reads exactly; aligned is bit-identical to a contiguous copy" {
     try mlx.requireGpu();
     const s = mlx.gpuStream();
-    qsa_gather_override = true;
-    defer qsa_gather_override = null;
+    qsaGatherOverridePtr().* = true;
+    defer qsaGatherOverridePtr().* = null;
     qsa_nax_override = false;
     defer qsa_nax_override = null;
     var prng = std.Random.DefaultPrng.init(0x0FF_5E7);
@@ -1828,8 +1838,8 @@ test "gatherQsa256 NAX: precise sparse attention and stock fallback" {
     defer qsa_nax_override = null;
     if (!qsaNaxEnabled()) return error.SkipZigTest;
     const s = mlx.gpuStream();
-    qsa_gather_override = true;
-    defer qsa_gather_override = null;
+    qsaGatherOverridePtr().* = true;
+    defer qsaGatherOverridePtr().* = null;
     var prng = std.Random.DefaultPrng.init(0x9a7e);
     const rnd = prng.random();
 
@@ -1870,8 +1880,8 @@ test "gatherQsa256 NAX: max error vs f32 gather-softmax is no worse than stock" 
     if (!qsaNaxEnabled()) return error.SkipZigTest;
     try std.testing.expect(qsaNaxEligibleFrom(true, "26.3", .bfloat16, .bfloat16, .bfloat16, 256, 12, 40));
     const s = mlx.gpuStream();
-    qsa_gather_override = true;
-    defer qsa_gather_override = null;
+    qsaGatherOverridePtr().* = true;
+    defer qsaGatherOverridePtr().* = null;
     var prng = std.Random.DefaultPrng.init(0x51a2);
     const rnd = prng.random();
     const qL: c_int = 40;
@@ -1913,8 +1923,8 @@ test "gatherQsa256 NAX: Qwen4's 16 heads pair two tokens a tile, odd counts and 
     defer qsa_nax_override = saved_nax;
     if (!qsaNaxEnabled()) return error.SkipZigTest;
     const s = mlx.gpuStream();
-    qsa_gather_override = true;
-    defer qsa_gather_override = null;
+    qsaGatherOverridePtr().* = true;
+    defer qsaGatherOverridePtr().* = null;
     var prng = std.Random.DefaultPrng.init(0x9a1e);
     const rnd = prng.random();
     // An odd query count (its last tile holds one query), a 16-row chunk, and 8k keys.
@@ -1942,8 +1952,8 @@ test "gatherQsa256 NAX: top-512 selection and partial causal tail vs f32 gather-
     defer qsa_nax_override = saved_nax;
     if (!qsaNaxEnabled()) return error.SkipZigTest;
     const s = mlx.gpuStream();
-    qsa_gather_override = true;
-    defer qsa_gather_override = null;
+    qsaGatherOverridePtr().* = true;
+    defer qsaGatherOverridePtr().* = null;
     var prng = std.Random.DefaultPrng.init(0x4020);
     const rnd = prng.random();
     const qL: c_int = 16;
@@ -1970,8 +1980,8 @@ test "gatherQsa256 NAX: dynamic block_topk parity at kb=13, 256, 512, 1024 (MLX 
     qsa_nax_override = true;
     defer qsa_nax_override = saved_nax;
     if (!qsaNaxEnabled()) return error.SkipZigTest;
-    qsa_gather_override = true;
-    defer qsa_gather_override = null;
+    qsaGatherOverridePtr().* = true;
+    defer qsaGatherOverridePtr().* = null;
 
     const cases = [_]struct { kb: c_int, kL: c_int }{
         // Non-8-aligned edge kb with partial causal tail (complete=14..17 > 13).
@@ -2039,8 +2049,8 @@ test "gatherQsa256 NAX: probe failure latches stock gather bit-identical to the 
     try mlx.requireGpu();
     const s = mlx.gpuStream();
     if (!mlx.streamIsGpu(s)) return error.SkipZigTest;
-    qsa_gather_override = true;
-    defer qsa_gather_override = null;
+    qsaGatherOverridePtr().* = true;
+    defer qsaGatherOverridePtr().* = null;
     const saved_nax = qsa_nax_override;
     const saved_fail = qsa_nax_probe_fail_override;
     defer {
@@ -2082,8 +2092,8 @@ test "gatherQsa256 NAX: a probe mismatch latches the stock gather" {
     if (!qsaNaxOsOk()) return error.SkipZigTest;
     const s = mlx.gpuStream();
     if (!mlx.streamIsGpu(s)) return error.SkipZigTest;
-    qsa_gather_override = true;
-    defer qsa_gather_override = null;
+    qsaGatherOverridePtr().* = true;
+    defer qsaGatherOverridePtr().* = null;
     const saved_nax = qsa_nax_override;
     const saved_fail = qsa_nax_probe_fail_override;
     const saved_flip = qsa_nax_probe_flip_override;
@@ -2184,8 +2194,8 @@ test "gatherQsa256 NAX: latch is consulted before NAX kernel construction" {
     const builds = qsaNaxKernelBuilds();
     try mlx.requireGpu();
     const s = mlx.gpuStream();
-    qsa_gather_override = true;
-    defer qsa_gather_override = null;
+    qsaGatherOverridePtr().* = true;
+    defer qsaGatherOverridePtr().* = null;
     qsa_nax_override = true;
     var prng = std.Random.DefaultPrng.init(0xb0);
     const rnd = prng.random();
@@ -2211,8 +2221,8 @@ test "gatherQsa256: stock then NAX each fire one engaged line" {
     if (!verifyQmmNaxAvailable()) return error.SkipZigTest;
     if (!qsaNaxOsOk()) return error.SkipZigTest;
     const s = mlx.gpuStream();
-    qsa_gather_override = true;
-    defer qsa_gather_override = null;
+    qsaGatherOverridePtr().* = true;
+    defer qsaGatherOverridePtr().* = null;
     const saved_nax = qsa_nax_override;
     defer qsa_nax_override = saved_nax;
     qwen4_qsa_state.shared().qsa_engaged_bits.reset();
@@ -2245,11 +2255,11 @@ test "gatherQsa256: stock then NAX each fire one engaged line" {
 }
 
 test "qsaBatchedGatherEnabled: default on, override restores the dense padded mask" {
-    const prev = qsa_batched_gather_override;
-    defer qsa_batched_gather_override = prev;
-    qsa_batched_gather_override = true;
+    const prev = qsaBatchedGatherOverridePtr().*;
+    defer qsaBatchedGatherOverridePtr().* = prev;
+    qsaBatchedGatherOverridePtr().* = true;
     try std.testing.expect(qsaBatchedGatherEnabled());
-    qsa_batched_gather_override = false;
+    qsaBatchedGatherOverridePtr().* = false;
     try std.testing.expect(!qsaBatchedGatherEnabled());
 }
 
@@ -2394,9 +2404,9 @@ test "gatherQsa256 NAX: qwen4_moe gqa=8 (16/2) engages dense and packed NAX with
     qsa_nax_override = true;
     defer qsa_nax_override = saved_nax;
     if (!qsaNaxEnabled()) return error.SkipZigTest;
-    const saved_gather = qsa_gather_override;
-    qsa_gather_override = true;
-    defer qsa_gather_override = saved_gather;
+    const saved_gather = qsaGatherOverridePtr().*;
+    qsaGatherOverridePtr().* = true;
+    defer qsaGatherOverridePtr().* = saved_gather;
 
     const s = mlx.gpuStream();
     var prng = std.Random.DefaultPrng.init(0x35b8);
@@ -2594,14 +2604,14 @@ test "qsaTileUnion: exact 4-way deduplicated merge, masks, and partial tails acr
 test "gatherQsa256 tiled 4q: dense and packed KV parity across gqa 4/8/12/16, budgets 2048/4096, disjoint blocks, and Cooler 0 late pipelines" {
     try mlx.requireGpu();
     const saved_nax = qsa_nax_override;
-    const saved_tiled = qsa_tiled_gather_override;
-    const saved_gather = qsa_gather_override;
+    const saved_tiled = qsaTiledGatherOverridePtr().*;
+    const saved_gather = qsaGatherOverridePtr().*;
     defer {
         qsa_nax_override = saved_nax;
-        qsa_tiled_gather_override = saved_tiled;
-        qsa_gather_override = saved_gather;
+        qsaTiledGatherOverridePtr().* = saved_tiled;
+        qsaGatherOverridePtr().* = saved_gather;
     }
-    qsa_gather_override = true;
+    qsaGatherOverridePtr().* = true;
     qsa_nax_override = false;
 
     const s = mlx.engine.stream();
@@ -2649,12 +2659,12 @@ test "gatherQsa256 tiled 4q: dense and packed KV parity across gqa 4/8/12/16, bu
         };
         inline for (.{ q, k, v, blk_arr }) |arr| try mlx.check(mlx.mlx_array_eval(arr));
 
-        qsa_tiled_gather_override = false;
+        qsaTiledGatherOverridePtr().* = false;
         const untiled = (try gatherQsa256(s, q, k, v, scale, blk_arr, ratio)) orelse return error.GatherDeclined;
         defer _ = mlx.mlx_array_free(untiled);
         try std.testing.expect(!qsa_gather_used_tiled);
 
-        qsa_tiled_gather_override = true;
+        qsaTiledGatherOverridePtr().* = true;
         const tiled = (try gatherQsa256(s, q, k, v, scale, blk_arr, ratio)) orelse return error.GatherDeclined;
         defer _ = mlx.mlx_array_free(tiled);
         try std.testing.expect(qsa_gather_used_tiled);
@@ -2694,7 +2704,7 @@ test "gatherQsa256 tiled 4q: dense and packed KV parity across gqa 4/8/12/16, bu
         .{ .gqa = 8, .bits = 6, .gs = 32 },
         .{ .gqa = 16, .bits = 4, .gs = 128 },
     };
-    qsa_tiled_gather_override = true;
+    qsaTiledGatherOverridePtr().* = true;
     for (packed_cases) |pc| {
         const q = try attn256RandBf16(rnd, &[_]c_int{ 1, 2 * pc.gqa, pk_qL, 256 }, s);
         defer _ = mlx.mlx_array_free(q);
@@ -2822,12 +2832,12 @@ test "gatherQsa256 tiled 4q: dense and packed KV parity across gqa 4/8/12/16, bu
 
 test "gatherQsa256Packed declines strided blocks and non-unit q strides and gates packed NAX geometry" {
     try mlx.requireGpu();
-    const saved_g = qsa_gather_override;
+    const saved_g = qsaGatherOverridePtr().*;
     const saved_nax = qsa_nax_override;
-    qsa_gather_override = true;
+    qsaGatherOverridePtr().* = true;
     qsa_nax_override = true;
     defer {
-        qsa_gather_override = saved_g;
+        qsaGatherOverridePtr().* = saved_g;
         qsa_nax_override = saved_nax;
     }
 

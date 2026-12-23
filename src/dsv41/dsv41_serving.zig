@@ -409,7 +409,7 @@ pub fn warmAll(self: *Trunk, mdl: *dsv41_model.Model, stq: ?*dsv41_stream.StqStr
 
 /// `warmAll` with the widest wide chunk it runs.
 pub fn warmAllAt(self: *Trunk, mdl: *dsv41_model.Model, stq: ?*dsv41_stream.StqStreamOpaque, scope: dsv41_warm.WarmScope, width: usize) !void {
-    if (@import("build_options").test_seams) @import("../cooler_warm.zig").arch_warm_runs_for_test += 1;
+    if (comptime @import("build_options").test_seams) @import("../test_seam_cells.zig").state().cooler_warm_arch_runs += 1;
     const on_ledger = mdl.plans != null or self.config.static_ledger != null;
     if (!on_ledger) dsv41_borrow.warm_budget = true;
     defer if (!on_ledger) dsv41_borrow.endWarm();
@@ -2383,13 +2383,13 @@ test "dsv41 microbatch: tpMicrobatchEnabledWith and microbatchSplit alignment" {
     try t.expect(!dsv41_model.tpMicrobatchEnabledWith("off"));
     try t.expect(!dsv41_model.tpMicrobatchEnabledWith("FALSE"));
 
-    const saved_force = dsv41_model.force_tp_microbatch_for_test.*;
-    const saved_min = dsv41_model.tp_microbatch_min_rows_for_test.*;
-    const saved_sp = dsv41_model.tp_sp_sim_for_test.*;
+    const saved_force = dsv41_model.forceTpMicrobatchForTestPtr().*;
+    const saved_min = dsv41_model.tpMicrobatchMinRowsForTestPtr().*;
+    const saved_sp = dsv41_model.tpSpSimForTestPtr().*;
     defer {
-        dsv41_model.force_tp_microbatch_for_test.* = saved_force;
-        dsv41_model.tp_microbatch_min_rows_for_test.* = saved_min;
-        dsv41_model.tp_sp_sim_for_test.* = saved_sp;
+        dsv41_model.forceTpMicrobatchForTestPtr().* = saved_force;
+        dsv41_model.tpMicrobatchMinRowsForTestPtr().* = saved_min;
+        dsv41_model.tpSpSimForTestPtr().* = saved_sp;
     }
 
     var m: dsv41_model.Model = undefined;
@@ -2403,12 +2403,12 @@ test "dsv41 microbatch: tpMicrobatchEnabledWith and microbatchSplit alignment" {
     m.borrowable_pools = false;
 
     // TP1 without test force returns null.
-    dsv41_model.force_tp_microbatch_for_test.* = false;
-    dsv41_model.tp_microbatch_min_rows_for_test.* = null;
+    dsv41_model.forceTpMicrobatchForTestPtr().* = false;
+    dsv41_model.tpMicrobatchMinRowsForTestPtr().* = null;
     try t.expectEqual(@as(?usize, null), dsv41_model.microbatchSplit(&m, 8192, dsv41_weights.SPAN, 20));
 
     // TP active (via test seam): aligns to 16, ratio=2, and SPAN=256 when L >= 512.
-    dsv41_model.force_tp_microbatch_for_test.* = true;
+    dsv41_model.forceTpMicrobatchForTestPtr().* = true;
     try t.expectEqual(@as(?usize, null), dsv41_model.microbatchSplit(&m, 1, dsv41_weights.SPAN, 20));
     try t.expectEqual(@as(?usize, null), dsv41_model.microbatchSplit(&m, 16, dsv41_weights.SPAN, 20));
     try t.expectEqual(@as(?usize, null), dsv41_model.microbatchSplit(&m, 1024, dsv41_weights.SPAN, 20));
@@ -2420,9 +2420,9 @@ test "dsv41 microbatch: tpMicrobatchEnabledWith and microbatchSplit alignment" {
 
     // Non-power-of-2 TP shard sizes also align `half` so sharded Engram/indexer splits stay exact.
     {
-        const prev_sim = dsv41_model.tp_sp_sim_for_test.*;
-        defer dsv41_model.tp_sp_sim_for_test.* = prev_sim;
-        dsv41_model.tp_sp_sim_for_test.* = 3;
+        const prev_sim = dsv41_model.tpSpSimForTestPtr().*;
+        defer dsv41_model.tpSpSimForTestPtr().* = prev_sim;
+        dsv41_model.tpSpSimForTestPtr().* = 3;
         const h3 = dsv41_model.microbatchSplit(&m, 2064, dsv41_weights.SPAN, 20) orelse return error.TestUnexpectedResult;
         try t.expectEqual(@as(usize, 0), h3 % 3);
         try t.expectEqual(@as(usize, 0), h3 % 16);
@@ -2625,13 +2625,13 @@ test "dsv41 microbatch: 2-microbatch encoder pass matches unsplit output and KV 
         }
     };
 
-    const saved_force = dsv41_model.force_tp_microbatch_for_test.*;
-    const saved_min = dsv41_model.tp_microbatch_min_rows_for_test.*;
-    const saved_sp = dsv41_model.tp_sp_sim_for_test.*;
+    const saved_force = dsv41_model.forceTpMicrobatchForTestPtr().*;
+    const saved_min = dsv41_model.tpMicrobatchMinRowsForTestPtr().*;
+    const saved_sp = dsv41_model.tpSpSimForTestPtr().*;
     defer {
-        dsv41_model.force_tp_microbatch_for_test.* = saved_force;
-        dsv41_model.tp_microbatch_min_rows_for_test.* = saved_min;
-        dsv41_model.tp_sp_sim_for_test.* = saved_sp;
+        dsv41_model.forceTpMicrobatchForTestPtr().* = saved_force;
+        dsv41_model.tpMicrobatchMinRowsForTestPtr().* = saved_min;
+        dsv41_model.tpSpSimForTestPtr().* = saved_sp;
     }
 
     // Chunk 1 runs encoder-only `extendState` (48 tokens), chunk 2 runs full `extendSpan` (64 tokens)
@@ -2666,9 +2666,9 @@ test "dsv41 microbatch: 2-microbatch encoder pass matches unsplit output and KV 
     const Arm = struct { mb: bool, span: usize = 16, sp: ?usize = null, ablation: ?@import("../ablation.zig").Active = null };
     const runTwoChunks = struct {
         fn run(mod: *dsv41_model.Model, a: std.mem.Allocator, c1: []const u32, c2: []const u32, arm: Arm) !Snapshot {
-            dsv41_model.force_tp_microbatch_for_test.* = arm.mb;
-            dsv41_model.tp_microbatch_min_rows_for_test.* = if (arm.mb) 48 else null;
-            dsv41_model.tp_sp_sim_for_test.* = arm.sp;
+            dsv41_model.forceTpMicrobatchForTestPtr().* = arm.mb;
+            dsv41_model.tpMicrobatchMinRowsForTestPtr().* = if (arm.mb) 48 else null;
+            dsv41_model.tpSpSimForTestPtr().* = arm.sp;
             dsv41_model.resetState(mod);
             (try dsv41_model.ensureState(mod)).ablation = arm.ablation;
             try dsv41_forward.extendState(mod, c1, arm.span, null, &.{});
@@ -2784,9 +2784,9 @@ test "dsv41 microbatch: 2-microbatch encoder pass matches unsplit output and KV 
         var ids_odd2: [65]u32 = undefined;
         for (&ids_odd2, 0..) |*v, i| v.* = @intCast((i * 11 + 3) % cfg.vocab);
         try t.expectEqual(@as(?usize, 32), blk: {
-            dsv41_model.force_tp_microbatch_for_test.* = true;
-            dsv41_model.tp_microbatch_min_rows_for_test.* = 48;
-            dsv41_model.tp_sp_sim_for_test.* = null;
+            dsv41_model.forceTpMicrobatchForTestPtr().* = true;
+            dsv41_model.tpMicrobatchMinRowsForTestPtr().* = 48;
+            dsv41_model.tpSpSimForTestPtr().* = null;
             break :blk dsv41_model.microbatchSplit(m, ids_odd2.len, 16, 2);
         });
 
@@ -2797,9 +2797,9 @@ test "dsv41 microbatch: 2-microbatch encoder pass matches unsplit output and KV 
         try expectSame(ref_eng, got_eng, 5e-3);
 
         // Fault injection mid-encoder during `runEncoderMicrobatch` with `defer_expand = true` (unwinding live pend_a/pend_b/fa/fb).
-        dsv41_model.force_tp_microbatch_for_test.* = true;
-        dsv41_model.tp_microbatch_min_rows_for_test.* = 48;
-        dsv41_model.tp_sp_sim_for_test.* = null;
+        dsv41_model.forceTpMicrobatchForTestPtr().* = true;
+        dsv41_model.tpMicrobatchMinRowsForTestPtr().* = 48;
+        dsv41_model.tpSpSimForTestPtr().* = null;
         var faults_hit: usize = 0;
         for ([_]u64{ 1, 5, 15, 30, 60, 100, 150 }) |k| {
             dsv41_model.resetState(m);
@@ -3660,7 +3660,7 @@ test "dsv41 static TP caches full_markov_head once in bf16 with bit-identical dr
     tp.shared().rank = 0;
     tp.setPlannedSize(2);
     tp.shared().loopback_all_gather_for_test = true;
-    dsv41_forward.markov_head_gathers_for_test.* = 0;
+    dsv41_forward.markovHeadGathersForTestPtr().* = 0;
 
     // 1. Leader first draft gathers and caches full_markov_head once in bf16; 2nd draft + draftBatch reuse cache.
     var d1: dsv41_forward.Draft = undefined;
@@ -3669,7 +3669,7 @@ test "dsv41 static TP caches full_markov_head once in bf16 with bit-identical dr
         const scope = try dsv41_model.enterForward(m, &req0);
         defer scope.endForward();
         d1 = try dsv41_forward.draftMeasured(m, 0, .full, 2, null);
-        try t.expectEqual(@as(usize, 1), dsv41_forward.markov_head_gathers_for_test.*);
+        try t.expectEqual(@as(usize, 1), dsv41_forward.markovHeadGathersForTestPtr().*);
         try t.expect(m.full_markov_head_cached);
         const cached = m.full_markov_head orelse return error.TestUnexpectedResult;
         try t.expectEqual(mlx.mlx_dtype.bfloat16, mlx.mlx_array_dtype(cached));
@@ -3690,7 +3690,7 @@ test "dsv41 static TP caches full_markov_head once in bf16 with bit-identical dr
         try t.expectEqualSlices(f32, want_half, got_mh[local_vocab * rank_sz .. vocab * rank_sz]);
 
         d2 = try dsv41_forward.draftMeasured(m, 0, .full, 2, null);
-        try t.expectEqual(@as(usize, 1), dsv41_forward.markov_head_gathers_for_test.*);
+        try t.expectEqual(@as(usize, 1), dsv41_forward.markovHeadGathersForTestPtr().*);
     }
     defer d1.deinit();
     defer d2.deinit();
@@ -3701,7 +3701,7 @@ test "dsv41 static TP caches full_markov_head once in bf16 with bit-identical dr
     var drafts: [2]dsv41_forward.Draft = undefined;
     try dsv41_forward.draftBatch(m, &.{ &req0, &req1 }, &.{ 0, 2 }, &.{ 2, 2 }, .full, &drafts);
     for (&drafts) |*d| d.deinit();
-    try t.expectEqual(@as(usize, 1), dsv41_forward.markov_head_gathers_for_test.*);
+    try t.expectEqual(@as(usize, 1), dsv41_forward.markovHeadGathersForTestPtr().*);
 
     // 2. Follower gathers once, latches full_markov_head_cached without retaining tensor, and skips subsequent gathers.
     m.freeFullMarkovHead();
@@ -3712,13 +3712,13 @@ test "dsv41 static TP caches full_markov_head once in bf16 with bit-identical dr
         defer scope.endForward();
         var f1 = try dsv41_forward.draftMeasured(m, 0, .full, 2, null);
         defer f1.deinit();
-        try t.expectEqual(@as(usize, 2), dsv41_forward.markov_head_gathers_for_test.*);
+        try t.expectEqual(@as(usize, 2), dsv41_forward.markovHeadGathersForTestPtr().*);
         try t.expect(m.full_markov_head_cached);
         try t.expect(m.full_markov_head == null);
 
         var f2 = try dsv41_forward.draftMeasured(m, 0, .full, 2, null);
         defer f2.deinit();
-        try t.expectEqual(@as(usize, 2), dsv41_forward.markov_head_gathers_for_test.*);
+        try t.expectEqual(@as(usize, 2), dsv41_forward.markovHeadGathersForTestPtr().*);
     }
 
     // 3. Dry-plan recording never captures a transient dry buffer into full_markov_head.

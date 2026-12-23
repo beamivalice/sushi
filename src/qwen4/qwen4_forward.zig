@@ -961,7 +961,7 @@ pub fn forwardQwen4VerifyRows(
             try mlx.check(mlx.mlx_concatenate_axis(&joined, vec, 1, self.s));
             const joined_logits_opt: ?mlx.mlx_array = if (self.head.linear == .trellis and self.head.s.ctx != null) blk: {
                 if (sushi_trellis.trunk.gemmRows(@intCast(lmhead_total), self.wideRows())) break :blk null;
-                if (comptime build_options.test_seams) trunk_mod.head_rows_for_test +%= @intCast(lmhead_total);
+                if (comptime build_options.test_seams) trunk_mod.headRowsForTestPtr().* +%= @intCast(lmhead_total);
                 const joined_was = sushi_trellis.trunk.joinedRows(true);
                 defer _ = sushi_trellis.trunk.joinedRows(joined_was);
                 break :blk try self.qmatmulJoinedTrellis(joined, &self.head.linear);
@@ -1261,7 +1261,7 @@ pub fn forwardQwen4DecodeRows(
             try mlx.check(mlx.mlx_concatenate_axis(&joined, vec, 1, self.s));
             if (self.head.linear == .trellis and self.head.s.ctx != null) {
                 if (!sushi_trellis.trunk.gemmRows(@intCast(n), self.wideRows())) {
-                    if (comptime build_options.test_seams) trunk_mod.head_rows_for_test +%= n;
+                    if (comptime build_options.test_seams) trunk_mod.headRowsForTestPtr().* +%= n;
                     const joined_was = sushi_trellis.trunk.joinedRows(true);
                     defer _ = sushi_trellis.trunk.joinedRows(joined_was);
                     joined_logits = try self.qmatmulJoinedTrellis(joined, &self.head.linear);
@@ -1714,7 +1714,7 @@ pub fn forwardQwen4With(self: *Trunk, ctx: *ForwardCtx, token_ids: mlx.mlx_array
                         defer mix_pq.deinit();
                         _ = mlx.mlx_array_free(h);
                         h = .{ .ctx = null };
-                        if (comptime build_options.test_seams) trunk_mod.head_rows_for_test +%= rows;
+                        if (comptime build_options.test_seams) trunk_mod.headRowsForTestPtr().* +%= rows;
                         const mixed_shape = [_]c_int{ batch, head_seq_len, hidden };
                         break :blk_head (try self.head.linear.applyPreQuant(lctx, mix_pq.qa.?, &mixed_shape)) orelse return error.PreQuantApplyFailed;
                     }

@@ -785,6 +785,20 @@ pub const fault = struct {
         sites_ptr = p;
     }
 
+    pub fn setPausedImpl(paused: bool) void {
+        activeSites().paused = paused;
+    }
+
+    pub fn setPaused(paused: bool) void {
+        if (comptime build_options.test_seams and split.call_cooler_extern) {
+            const uc = @import("../unit_call.zig");
+            const Fn = @TypeOf(setPausedImpl);
+            uc.callTyped("sushi_cooler_test_set_fault_paused_" ++ uc.abiSigHex(Fn), Fn, .{paused});
+            return;
+        }
+        activeSites().paused = paused;
+    }
+
     pub inline fn bindSites() void {
         if (comptime build_options.test_seams and split.call_cooler_extern) {
             if (!caller_bound) {

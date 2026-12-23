@@ -1,7 +1,12 @@
 //! Scheduler-side C-ABI exports (`sushi_scheduler_*`) compiled exclusively inside `scheduler.o`
 //! (`src/scheduler_unit.zig`). Every entry is comptime-checked against `scheduler_call.Sigs`.
 const std = @import("std");
+const build_options = @import("build_options");
 const unit_call = @import("unit_call.zig");
+const err_name = @import("err_name.zig");
+const io_util = @import("io_util.zig");
+const mlx = @import("tensor.zig");
+const vision_queue = @import("media_types.zig");
 const split = @import("unit_split.zig");
 const scheduler_call = @import("scheduler_call.zig");
 const mlb_call = @import("model_load_billing_call.zig");
@@ -180,7 +185,107 @@ pub const fns = struct {
     }
 };
 
+pub const test_fns = if (build_options.test_seams) struct {
+    pub fn initForTest(io: std.Io, allocator: std.mem.Allocator) Scheduler {
+        return scheduler.initForTest(io_util.local(io), allocator);
+    }
+    pub fn respellPrompt(slot: *Slot) void {
+        return scheduler.respellPrompt(slot);
+    }
+    pub fn admitPending(sch: *Scheduler) usize {
+        return scheduler.admitPending(sch);
+    }
+    pub fn endPrefilling(sch: *Scheduler) void {
+        return scheduler.endPrefilling(sch);
+    }
+    pub fn loopUnit(sch: *Scheduler, loop: *state.LoopState) bool {
+        return scheduler.loopUnit(sch, loop);
+    }
+    pub fn failPrefill(slot: *Slot, ename: []const u8) void {
+        return scheduler.failPrefill(slot, err_name.toError(ename));
+    }
+    pub fn failTick(active: []const *Slot, ename: []const u8, tag: []const u8) void {
+        return scheduler.failTick(active, err_name.toError(ename), tag);
+    }
+    pub fn postPrefillTerminal(sch: *Scheduler, slot: *Slot) bool {
+        return scheduler.postPrefillTerminal(sch, slot);
+    }
+    pub fn postPrefillTerminalWith(sch: *Scheduler, slot: *Slot, commit: scheduler_call.TestCommitFn) bool {
+        return scheduler.postPrefillTerminalWith(sch, slot, commit);
+    }
+    pub fn cullDecoding(sch: *Scheduler) void {
+        return scheduler.cullDecoding(sch);
+    }
+    pub fn cullDecodingWith(sch: *Scheduler, commit: scheduler_call.TestCommitFn) void {
+        return scheduler.cullDecodingWith(sch, commit);
+    }
+    pub fn drainSlots(sch: *Scheduler, slots: []const *Slot) void {
+        return scheduler.drainSlots(sch, slots);
+    }
+    pub fn cleanupSlot(sch: *Scheduler, s: *Slot) void {
+        return scheduler.cleanupSlot(sch, s);
+    }
+    pub fn commitCancelledAtCleanup(sch: *Scheduler, s: *Slot, commit: scheduler_call.TestCommitFn) void {
+        return scheduler.commitCancelledAtCleanup(sch, s, commit);
+    }
+    pub fn releaseRequestState(slot: *Slot, why: []const u8) void {
+        return scheduler.releaseRequestState(slot, why);
+    }
+    pub fn releaseNativeStateWith(slot: *Slot, reason: []const u8) void {
+        return scheduler.releaseNativeStateWith(slot, reason);
+    }
+    pub fn releaseNativeState(slot: *Slot) void {
+        return scheduler.releaseNativeState(slot);
+    }
+    pub fn slotStateBytes(s: *const Slot) u64 {
+        return scheduler.slotStateBytes(s);
+    }
+    pub fn flushLiveState(entry: *LoadedModel, why: []const u8) void {
+        return scheduler.flushLiveState(entry, why);
+    }
+    pub fn commitSlotIfApplicable(sch: *Scheduler, slot: *Slot) void {
+        return scheduler.commitSlotIfApplicable(sch, slot);
+    }
+    pub fn prefillUnit(sch: *Scheduler, slot: *Slot) anyerror!state.PrefillStep {
+        return scheduler.prefillUnit(sch, slot);
+    }
+    pub fn runPrefill(sch: *Scheduler, slot: *Slot) anyerror!void {
+        return scheduler.runPrefill(sch, slot);
+    }
+    pub fn runDecodeTick(sch: *Scheduler, active: []*Slot) anyerror!void {
+        return scheduler.runDecodeTick(sch, active);
+    }
+    pub fn orphanVision(sch: *Scheduler, ve: mlx.mlx_array) void {
+        return scheduler.orphanVisionImpl(sch, ve);
+    }
+    pub fn popCleanupLocked(sch: *Scheduler) ?*Slot {
+        return scheduler.popCleanupLockedImpl(sch);
+    }
+    pub fn drainCleanupQueue(sch: *Scheduler) void {
+        return scheduler.drainCleanupQueueImpl(sch);
+    }
+    pub fn deinitCleanupQueueForTest(sch: *Scheduler) void {
+        return scheduler.deinitCleanupQueueForTestImpl(sch);
+    }
+    pub fn takeTeardownLocked(sch: *Scheduler, batch: []*Slot) state.TeardownTake {
+        return scheduler.takeTeardownLocked(sch, batch);
+    }
+    pub fn destroyAbandoned(head: ?*Slot) void {
+        return scheduler.destroyAbandoned(head);
+    }
+    pub fn takeOrphanedVisionLocked(sch: *Scheduler, out: *[vision_queue.orphan_vision_cap]mlx.mlx_array) usize {
+        return scheduler.takeOrphanedVisionLocked(sch, out);
+    }
+    pub fn finalizeSlotOnce(sch: *Scheduler, slot: *Slot, mode: state.FinalizeMode) void {
+        return scheduler.finalizeSlotOnce(sch, slot, mode);
+    }
+} else struct {};
+
 pub fn exportAll() void {
     unit_call.verifySigs(scheduler_call.Sigs, fns);
     unit_call.exportAll("sushi_scheduler_", fns);
+    if (comptime build_options.test_seams) {
+        unit_call.verifySigs(scheduler_call.TestSigs, test_fns);
+        unit_call.exportAll("sushi_scheduler_test_", test_fns);
+    }
 }

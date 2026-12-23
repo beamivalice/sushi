@@ -75,6 +75,7 @@ pub const TestDomain = struct {
     name: []const u8,
     root: []const u8,
     scoped_arch: ?[]const u8 = null,
+    explicit_files: bool = false,
     alias_group: ?[]const u8 = null,
     compile_gib: u64 = 3,
     run_gib: u64 = 4,
@@ -83,6 +84,7 @@ pub const TestDomain = struct {
     needs_version: bool = false,
     needs_webui: bool = false,
     needs_bento: bool = false,
+    needs_bento_dsv41: bool = false,
     env: ?[2][]const u8 = null,
     lane: Lane = .gpu,
     weight: u16 = 10,
@@ -93,11 +95,19 @@ pub const HostBucket = struct {
     name: []const u8,
     root: []const u8,
     has_arch_bills: bool = false,
+    arch_bills_only: ?[]const []const u8 = null,
+    arch_bills_exclude: []const []const u8 = &.{},
     needs_version: bool = false,
     needs_webui: bool = false,
     needs_engine_deps: bool = true,
     compile_gib: u64 = 3,
     run_gib: u64 = host_run_gib,
+
+    pub fn ownsArchBills(self: HostBucket, folder: []const u8) bool {
+        if (!self.has_arch_bills) return false;
+        if (self.arch_bills_only) |only| return containsStr(only, folder);
+        return !containsStr(self.arch_bills_exclude, folder);
+    }
 };
 
 pub const TrellisBin = struct {
@@ -126,9 +136,13 @@ pub const PlannedStep = struct {
 };
 
 pub const host_buckets = [_]HostBucket{
-    .{ .name = "test-host-text", .root = "src/tests_host_text.zig", .needs_engine_deps = false, .compile_gib = 3, .run_gib = 2 },
-    .{ .name = "test-host-bills", .root = "src/tests_host_bills.zig", .has_arch_bills = true, .compile_gib = 6 },
-    .{ .name = "test-host-core", .root = "src/tests_host_core.zig", .needs_version = true, .needs_webui = true, .compile_gib = 6 },
+    .{ .name = "test-host-text", .root = "src/tests_host_text.zig", .needs_engine_deps = false, .compile_gib = 2, .run_gib = 2 },
+    .{ .name = "test-host-mcp", .root = "src/tests_host_mcp.zig", .needs_engine_deps = false, .compile_gib = 2 },
+    .{ .name = "test-host-bills", .root = "src/tests_host_bills.zig", .has_arch_bills = false, .compile_gib = 3 },
+    .{ .name = "test-host-bills-dsv41", .root = "src/tests_host_bills_dsv41.zig", .has_arch_bills = true, .arch_bills_only = &.{"dsv41"}, .compile_gib = 3 },
+    .{ .name = "test-host-bills-arch", .root = "src/tests_host_bills_arch.zig", .has_arch_bills = true, .arch_bills_exclude = &.{"dsv41"}, .compile_gib = 3 },
+    .{ .name = "test-host-core", .root = "src/tests_host_core.zig", .needs_version = true, .needs_webui = true, .compile_gib = 3 },
+    .{ .name = "test-host-net", .root = "src/tests_host_net.zig", .needs_version = true, .compile_gib = 2 },
 };
 
 const cooler_load_fault_tensor_tests = [_]TestRef{
@@ -176,12 +190,9 @@ pub const test_domains = [_]TestDomain{
         .name = "deepseek",
         .root = "src/tests_deepseek.zig",
         .scoped_arch = "dsv41",
-        .compile_gib = 5,
+        .compile_gib = 3,
         .run_gib = 9,
-        .needs_bento = true,
         .steps = &.{
-            .{ .name = "test-dsv41-kv-offload", .files = &.{"dsv41/dsv41_offload_test"}, .holds_cut = false, .run_gib = 2, .lane = .gpu, .weight = 10 },
-            .{ .name = "test-deepseek-generate", .group = "test-deepseek-generate", .files = &.{"dsv41/dsv41_generate_test"}, .run_gib = 3, .weight = 62 },
             .{ .name = "test-deepseek-generate-kld", .group = "test-deepseek-generate", .files = &.{"dsv41/kld_capture"}, .run_gib = 3, .weight = 33 },
             .{ .name = "test-deepseek-core-model", .group = "test-deepseek-core", .files = &.{ "dsv41/dsv41_model_test", "dsv41/dsv41_kernels_test", "dsv41/dsv41_vision" }, .run_gib = 9, .weight = 34 },
             .{ .name = "test-deepseek-core", .group = "test-deepseek-core", .rest = true, .run_gib = 3, .weight = 36 },
@@ -189,15 +200,29 @@ pub const test_domains = [_]TestDomain{
         },
     },
     .{
+        .name = "deepseek-generate",
+        .root = "src/tests_deepseek_generate.zig",
+        .scoped_arch = "dsv41",
+        .explicit_files = true,
+        .alias_group = "test-deepseek",
+        .compile_gib = 3,
+        .run_gib = 3,
+        .needs_bento_dsv41 = true,
+        .steps = &.{
+            .{ .name = "test-dsv41-kv-offload", .files = &.{"dsv41/dsv41_offload_test"}, .holds_cut = false, .run_gib = 2, .lane = .gpu, .weight = 10 },
+            .{ .name = "test-deepseek-generate", .group = "test-deepseek-generate", .files = &.{"dsv41/dsv41_generate_test"}, .run_gib = 3, .weight = 62 },
+            .{ .name = "test-deepseek-core-ext", .group = "test-deepseek-core", .rest = true, .run_gib = 10, .weight = 18 },
+        },
+    },
+    .{
         .name = "qwen",
         .root = "src/tests_qwen.zig",
         .scoped_arch = "qwen4",
         .cut = true,
-        .compile_gib = 4,
+        .compile_gib = 3,
         .run_gib = 6,
         .steps = &.{
-            .{ .name = "test-qwen-shared", .group = "test-qwen-core", .files = &.{ "qwen4/qwen4_shared", "qwen4/qwen4_hc", "qwen4/qwen4_hc_prefill_test", "qwen4/qwen4_trunk_stq_test" }, .holds_cut = false, .run_gib = 4, .weight = 34 },
-            .{ .name = "test-qwen4-kv-offload", .files = &.{"qwen4/qwen4_offload_test"}, .holds_cut = false, .run_gib = 2, .lane = .gpu, .weight = 10 },
+            .{ .name = "test-qwen-shared", .group = "test-qwen-core", .files = &.{ "qwen4/qwen4_shared", "qwen4/qwen4_hc" }, .holds_cut = false, .run_gib = 4, .weight = 34 },
             .{ .name = "test-qwen-core", .group = "test-qwen-core", .rest = true, .weight = 38 },
             .{
                 .name = "test-qwen-qsa",
@@ -210,6 +235,21 @@ pub const test_domains = [_]TestDomain{
                 .run_gib = 4,
                 .weight = 32,
             },
+        },
+    },
+    .{
+        .name = "qwen-ext",
+        .root = "src/tests_qwen_ext.zig",
+        .scoped_arch = "qwen4",
+        .explicit_files = true,
+        .alias_group = "test-qwen",
+        .cut = true,
+        .compile_gib = 3,
+        .run_gib = 8,
+        .steps = &.{
+            .{ .name = "test-qwen4-kv-offload", .files = &.{"qwen4/qwen4_offload_test"}, .holds_cut = false, .run_gib = 2, .lane = .gpu, .weight = 10 },
+            .{ .name = "test-qwen-shared-ext", .group = "test-qwen-core", .files = &.{ "qwen4/qwen4_hc_prefill_test", "qwen4/qwen4_trunk_stq_test" }, .holds_cut = false, .run_gib = 4, .weight = 22 },
+            .{ .name = "test-qwen-core-ext", .group = "test-qwen-core", .rest = true, .weight = 26 },
         },
     },
     .{
@@ -239,20 +279,22 @@ pub const test_domains = [_]TestDomain{
     .{
         .name = "kernels",
         .root = "src/tests_kernels.zig",
-        .compile_gib = 4,
+        .compile_gib = 3,
         .run_gib = 4,
         .lane = .pso,
         .steps = &.{
             .{ .name = "test-kernels-stock", .files = &.{ "tensor/stock_test", "tensor/core_test" }, .run_gib = 4, .weight = 40 },
             .{ .name = "test-kernels-nax", .files = &.{ "affine_int8_nax", "fp8_int8_nax", "verify_moe", "verify_qmm", "nax_gate" }, .run_gib = 4, .weight = 35 },
             .{ .name = "test-kv-offload-gpu", .files = &.{"kv_offload_gpu_test"}, .run_gib = 2, .lane = .gpu, .weight = 10 },
-            .{ .name = "test-kernels-core", .rest = true, .run_gib = 4, .weight = 30 },
             .{ .name = "test-kernels-route", .files = &.{"tensor/route_test"}, .run_gib = 3, .weight = 22 },
+            .{ .name = "test-kernels-core", .rest = true, .run_gib = 4, .weight = 30 },
         },
     },
-    .{ .name = "generate", .root = "src/tests_generate.zig", .compile_gib = 4, .run_gib = 2, .weight = 14 },
-    .{ .name = "load", .root = "src/tests.zig", .compile_gib = 4, .run_gib = 7, .weight = 24 },
-    .{ .name = "server", .root = "src/tests_server.zig", .compile_gib = 5, .run_gib = 3, .weight = 32, .needs_version = true, .needs_webui = true },
+    .{ .name = "generate", .root = "src/tests_generate.zig", .compile_gib = 3, .run_gib = 2, .weight = 14 },
+    .{ .name = "load", .root = "src/tests.zig", .compile_gib = 3, .run_gib = 7, .weight = 24 },
+    .{ .name = "load-expert", .root = "src/tests_load_expert.zig", .alias_group = "test-load", .compile_gib = 3, .run_gib = 8, .weight = 18 },
+    .{ .name = "server", .root = "src/tests_server.zig", .compile_gib = 3, .run_gib = 3, .weight = 32, .needs_version = true, .needs_webui = true },
+    .{ .name = "server-cli", .root = "src/tests_server_cli.zig", .alias_group = "test-server", .compile_gib = 3, .run_gib = 3, .weight = 16, .needs_version = true, .needs_webui = true },
     .{ .name = "prefix-cache", .root = "src/tests_prefix_cache.zig", .compile_gib = 3, .run_gib = 2, .weight = 24 },
 };
 
@@ -265,9 +307,9 @@ pub const alone_tests = [_]AloneTest{
     .{ .step = "cooler-late-mistral5", .domain = "cooler", .holds_cut = false, .file = "cooler_late_test", .name = "cooler contract: after a Cooler load's served warm, lengths, restore and bench compile no kernel, on Mistral 5" },
     .{ .step = "cooler-late-lend", .domain = "cooler", .holds_cut = false, .weight = 14, .file = "cooler_late_test", .name = "cooler contract: after a Cooler load's warm, and after one" },
     .{ .step = "deepseek-late-new-row-count", .domain = "deepseek", .file = "dsv41/dsv41_kernels_test", .name = "dsv41 kernels: a new row count" },
-    .{ .step = "deepseek-late-group-dspark-plans", .domain = "deepseek", .weight = 8, .file = "dsv41/dsv41_close_test", .name = "dsv41 plans: the pipelines made for grouped DSpark ticks" },
-    .{ .step = "deepseek-late-stq", .domain = "deepseek", .weight = 12, .file = "dsv41/dsv41_generate_test", .name = "dsv41 engine: STQ load without drafter" },
-    .{ .step = "deepseek-late-release-layout", .domain = "deepseek", .weight = 12, .file = "dsv41/dsv41_generate_test", .name = "dsv41 engine: the release's layout (FP8 trunk, MXFP4 experts) on Sushi Cooler with no drafter" },
+    .{ .step = "deepseek-late-group-dspark-plans", .domain = "deepseek-generate", .weight = 8, .file = "dsv41/dsv41_close_test", .name = "dsv41 plans: the pipelines made for grouped DSpark ticks" },
+    .{ .step = "deepseek-late-stq", .domain = "deepseek-generate", .weight = 12, .file = "dsv41/dsv41_generate_test", .name = "dsv41 engine: STQ load without drafter" },
+    .{ .step = "deepseek-late-release-layout", .domain = "deepseek-generate", .weight = 12, .file = "dsv41/dsv41_generate_test", .name = "dsv41 engine: the release's layout (FP8 trunk, MXFP4 experts) on Sushi Cooler with no drafter" },
     .{ .step = "deepseek-late-manifest", .domain = "deepseek", .weight = 2, .file = "dsv41/dsv41_pipelines", .name = "dsv41 pipelines: a load with no manifest writes one" },
     .{ .step = "step5-late-bf16-served", .domain = "cooler", .holds_cut = false, .run_gib = 5, .weight = 5, .env = step5_tf32_off, .file = "step5/step5_late_test", .name = "step5 late: after a Cooler load's served warm" },
     .{ .step = "qwen-late-gdn-captured-verify", .domain = "qwen", .holds_cut = false, .file = "qwen4/gdn_decode", .name = "gdn recur: on the engine before the seal a captured verify" },
@@ -478,6 +520,7 @@ pub fn hostBucketPaths(b: *std.Build, bucket: HostBucket, folders: []const []con
     }
     if (bucket.has_arch_bills) {
         for (folders) |folder| {
+            if (!bucket.ownsArchBills(folder)) continue;
             if (archLeftOut(b, built_archs, folder)) continue;
             const arch_zig = b.fmt("src/{s}/arch_tests.zig", .{folder});
             const arch_source = deps.buildRootHandle(b).readFileAlloc(b.graph.io, arch_zig, b.allocator, .limited(1 << 20)) catch |e| switch (e) {
@@ -510,7 +553,7 @@ pub const HostSelection = struct {
     select: []const u8,
 };
 
-pub fn buildHostSelection(b: *std.Build, bucket: HostBucket, paths: []const []const u8) HostSelection {
+pub fn buildHostSelection(b: *std.Build, bucket: HostBucket, paths: []const []const u8, folders: []const []const u8, built_archs: []const []const u8) HostSelection {
     var filters: std.ArrayList([]const u8) = .empty;
     var select_buf: std.ArrayList(u8) = .empty;
     for (paths) |p| {
@@ -519,8 +562,14 @@ pub fn buildHostSelection(b: *std.Build, bucket: HostBucket, paths: []const []co
         select_buf.print(b.allocator, "{s}\n", .{tpfx}) catch @panic("OOM");
     }
     if (bucket.has_arch_bills) {
-        filters.append(b.allocator, arch_bill_suffix ++ ".test.") catch @panic("OOM");
-        select_buf.print(b.allocator, "*{s}.test.\n", .{arch_bill_suffix}) catch @panic("OOM");
+        for (folders) |folder| {
+            if (!isArchFolder(b, folder)) continue;
+            if (!bucket.ownsArchBills(folder)) continue;
+            if (archLeftOut(b, built_archs, folder)) continue;
+            const bill_pfx = b.fmt("{s}.{s}{s}.test.", .{ folder, folder, arch_bill_suffix });
+            filters.append(b.allocator, bill_pfx) catch @panic("OOM");
+            select_buf.print(b.allocator, "{s}\n", .{bill_pfx}) catch @panic("OOM");
+        }
     }
     return .{ .filters = filters.items, .select = select_buf.items };
 }
@@ -533,11 +582,12 @@ fn fileInModelScope(b: *std.Build, built_archs: []const []const u8, model: ?Test
 }
 
 /// Collects every file explicitly listed in non-arch domain roots (`cooler`, `prefix-cache`, etc.)
-/// so arch domains yield files claimed by cross-arch domains without scanning source trees.
+/// or `explicit_files` arch split roots (`deepseek-generate`, `qwen-qsa`, etc.) so parent arch
+/// domains yield claimed files without scanning source trees.
 pub fn nonArchDomainClaims(b: *std.Build) []const []const u8 {
     var claims: std.ArrayList([]const u8) = .empty;
     for (test_domains) |d| {
-        if (d.scoped_arch != null) continue;
+        if (d.scoped_arch != null and !d.explicit_files) continue;
         for (parseTestRootImports(b, d.root)) |p| {
             claims.append(b.allocator, p) catch @panic("OOM");
         }
@@ -558,20 +608,29 @@ pub fn domainFiles(
     if (d.scoped_arch) |arch| {
         if (archLeftOut(b, built_archs, arch)) return &.{};
         if (model) |m| if (!std.mem.eql(u8, arch, @tagName(m))) return &.{};
-        const arch_zig = b.fmt("src/{s}/arch_tests.zig", .{arch});
-        const arch_source = deps.buildRootHandle(b).readFileAlloc(b.graph.io, arch_zig, b.allocator, .limited(1 << 20)) catch |e| switch (e) {
-            error.FileNotFound, error.NotDir => return &.{},
-            else => std.debug.panic("{s}: {t}", .{ arch_zig, e }),
-        };
-        b.dependOnFileContents(b.path(arch_zig));
-        var raw: std.ArrayList([]const u8) = .empty;
-        appendArchList(b.allocator, &raw, arch, arch_source, "tests") catch |e|
-            std.debug.panic("{s}: `pub const tests = .{{` takes one `@import(\"<file>.zig\"),` a line: {t}", .{ arch_zig, e });
-        for (raw.items) |p| {
-            if (std.mem.endsWith(u8, p, arch_bill_suffix)) continue;
-            if (containsStr(host_paths, p)) continue;
-            if (containsStr(non_arch_claims, p)) continue;
-            out.append(b.allocator, p) catch @panic("OOM");
+        if (d.explicit_files) {
+            for (parseTestRootImports(b, d.root)) |p| {
+                if (std.mem.endsWith(u8, p, arch_bill_suffix)) continue;
+                if (containsStr(host_paths, p)) continue;
+                deps.buildRootHandle(b).access(b.graph.io, b.fmt("src/{s}.zig", .{p}), .{}) catch continue;
+                out.append(b.allocator, p) catch @panic("OOM");
+            }
+        } else {
+            const arch_zig = b.fmt("src/{s}/arch_tests.zig", .{arch});
+            const arch_source = deps.buildRootHandle(b).readFileAlloc(b.graph.io, arch_zig, b.allocator, .limited(1 << 20)) catch |e| switch (e) {
+                error.FileNotFound, error.NotDir => return &.{},
+                else => std.debug.panic("{s}: {t}", .{ arch_zig, e }),
+            };
+            b.dependOnFileContents(b.path(arch_zig));
+            var raw: std.ArrayList([]const u8) = .empty;
+            appendArchList(b.allocator, &raw, arch, arch_source, "tests") catch |e|
+                std.debug.panic("{s}: `pub const tests = .{{` takes one `@import(\"<file>.zig\"),` a line: {t}", .{ arch_zig, e });
+            for (raw.items) |p| {
+                if (std.mem.endsWith(u8, p, arch_bill_suffix)) continue;
+                if (containsStr(host_paths, p)) continue;
+                if (containsStr(non_arch_claims, p)) continue;
+                out.append(b.allocator, p) catch @panic("OOM");
+            }
         }
     } else {
         for (parseTestRootImports(b, d.root)) |p| {
@@ -651,6 +710,7 @@ pub fn hostBucketMatchesUserFilter(
     if (filesMatchUserFilter(b, "src", paths, select, user)) return true;
     if (!bucket.has_arch_bills) return false;
     for (folders) |folder| {
+        if (!bucket.ownsArchBills(folder)) continue;
         if (archLeftOut(b, built_archs, folder)) continue;
         var dir = deps.buildRootHandle(b).openDir(b.graph.io, b.fmt("src/{s}", .{folder}), .{ .iterate = true }) catch continue;
         defer dir.close(b.graph.io);
@@ -1031,9 +1091,9 @@ test "domainScopedArch scopes arch-owned domains only when global -Darchs is uns
     try std.testing.expect(domainScopedArch(&.{"qwen4"}, "dsv41") == null);
     try std.testing.expect(domainScopedArch(&.{ "qwen4", "dsv41" }, "dsv41") == null);
     for (test_domains) |d| {
-        const expected: ?[]const u8 = if (std.mem.eql(u8, d.name, "deepseek"))
+        const expected: ?[]const u8 = if (std.mem.startsWith(u8, d.name, "deepseek"))
             "dsv41"
-        else if (std.mem.eql(u8, d.name, "qwen"))
+        else if (std.mem.startsWith(u8, d.name, "qwen"))
             "qwen4"
         else if (std.mem.eql(u8, d.name, "step5"))
             "step5"

@@ -113,26 +113,25 @@ pub const export_trellis: bool = units_enabled and current == .trellis;
 /// `trunk_kld.o` — NEVER express these flags as `current != .<unit>`.
 pub const call_scheduler_extern: bool = units_enabled and (current == .host or current == .host_net_tls or current == .host_cli_ops or current == .server_api_infer or current == .server_api_admin or current == .model_load_billing or current == .trunk_kld) and !isLocal(.scheduler);
 
-/// True when this compile unit (`scheduler.o`) exports `sushi_scheduler_*` C-ABI symbols.
-pub const export_scheduler: bool = units_enabled and current == .scheduler;
+/// True when this compile unit (`scheduler.o` or a test binary keeping `scheduler` local) exports `sushi_scheduler_*` C-ABI symbols.
+pub const export_scheduler: bool = units_enabled and isLocal(.scheduler);
 
 /// Non-arch, non-bento callers of `model_load_billing.o` (`sushi_mlb_*`).
 pub const call_model_load_billing_extern: bool = units_enabled and (current == .host or current == .host_net_tls or current == .host_cli_ops or current == .server_api_infer or current == .server_api_admin or current == .scheduler or current == .trunk_kld) and !isLocal(.model_load_billing);
 
-/// True when this compile unit (`model_load_billing.o`) exports `sushi_mlb_*` C-ABI symbols.
-pub const export_model_load_billing: bool = units_enabled and current == .model_load_billing;
+/// True when this compile unit (`model_load_billing.o` or a test binary keeping `model_load_billing` local) exports `sushi_mlb_*` C-ABI symbols.
+pub const export_model_load_billing: bool = units_enabled and isLocal(.model_load_billing);
 
 /// Callers of `trunk_kld.o` (`sushi_trunk_kld_*`).
-/// Both `sushi` / `libsushi_engine.dylib` and `bento` link `trunk_kld.o`, so arch and bento
-/// units share one compiled `Trunk` / `model_weights` / `checkpoint_catalog` / `imatrix` / `kld`
-/// implementation instead of duplicating ~160–240 KB of `__text` per unit.
-/// Test binaries (`TestSharedUnits`, which do not yet include `trunk_kld_test.o`) set
-/// `unit_local_trunk_kld = true` in both test roots and `createTestUnitBuildOptions` so every
-/// `*_test.o` unit compiles `trunk_kld` calls locally until `trunk_kld_test.o` joins `TestSharedUnits`.
+/// Both `sushi` / `libsushi_engine.dylib`, `bento`, and `TestSharedUnits` link `trunk_kld*.o`, so
+/// arch, bento, and test units share one compiled `Trunk` / `model_weights` / `checkpoint_catalog`
+/// / `imatrix` / `kld` implementation instead of duplicating ~160–240 KB of `__text` per unit.
+/// Test binaries that directly inline-test `trunk_kld` internals (`test-load`, `test-host-*`) set
+/// `unit_local_trunk_kld = true`.
 pub const call_trunk_kld_extern: bool = units_enabled and current != .trunk_kld and !optBool("unit_local_trunk_kld", false);
 
-/// True when this compile unit (`trunk_kld.o`) exports `sushi_trunk_kld_*` C-ABI symbols.
-pub const export_trunk_kld: bool = units_enabled and current == .trunk_kld;
+/// True when this compile unit (`trunk_kld.o` or a test binary keeping `trunk_kld` local) exports `sushi_trunk_kld_*` C-ABI symbols.
+pub const export_trunk_kld: bool = units_enabled and isLocal(.trunk_kld);
 
 /// Compatibility alias for `src/server.zig` (`host_http.o` / `host_net_tls.o` / `host_cli_ops.o` /
 /// `server_api_{infer,admin}.o` calling scheduler/engine C-ABI).
@@ -174,23 +173,23 @@ pub const export_media: bool = units_enabled and isLocal(.media);
 /// C-ABI `extern` symbols (`sushi_link_server_api_infer_entry`) instead of compiling them locally.
 pub const call_server_api_infer_extern: bool = units_enabled and !isLocal(.server_api_infer);
 
-/// True when this compile unit (`server_api_infer.o`) exports HTTP inference API C-ABI symbols.
-pub const export_server_api_infer: bool = units_enabled and current == .server_api_infer;
+/// True when this compile unit (`server_api_infer.o` or a test binary keeping it local) exports HTTP inference API C-ABI symbols.
+pub const export_server_api_infer: bool = units_enabled and isLocal(.server_api_infer);
 
 /// True when this compile unit calls HTTP admin/WebUI/diagnostic handlers in `server_api_admin.o`
 /// via C-ABI `extern` symbols (`sushi_link_server_api_admin_entry`) instead of compiling them locally.
 pub const call_server_api_admin_extern: bool = units_enabled and !isLocal(.server_api_admin);
 
-/// True when this compile unit (`server_api_admin.o`) exports HTTP admin/WebUI API C-ABI symbols.
-pub const export_server_api_admin: bool = units_enabled and current == .server_api_admin;
+/// True when this compile unit (`server_api_admin.o` or a test binary keeping it local) exports HTTP admin/WebUI API C-ABI symbols.
+pub const export_server_api_admin: bool = units_enabled and isLocal(.server_api_admin);
 
 /// True when this compile unit calls outbound HTTP/TLS, self-update, pack-update, or
 /// loop-download hooks (`sushi_link_host_net_tls_entry`) in `host_net_tls.o` instead of
 /// compiling `std.http.Client` / `std.crypto.tls` locally.
 pub const call_host_net_tls_extern: bool = units_enabled and !isLocal(.host_net_tls);
 
-/// True when this compile unit (`host_net_tls.o`) exports `sushi_host_net_tls_entry`.
-pub const export_host_net_tls: bool = units_enabled and current == .host_net_tls;
+/// True when this compile unit (`host_net_tls.o` or a test binary keeping it local) exports `sushi_host_net_tls_entry`.
+pub const export_host_net_tls: bool = units_enabled and isLocal(.host_net_tls);
 
 /// Alias for `call_host_net_tls_extern` kept for existing call sites.
 pub const call_host_extern: bool = call_host_net_tls_extern;
@@ -200,15 +199,15 @@ pub const call_host_extern: bool = call_host_net_tls_extern;
 /// compiling them locally.
 pub const call_cli_ops_extern: bool = units_enabled and !isLocal(.host_cli_ops);
 
-/// True when this compile unit (`host_cli_ops.o`) exports `sushi_cli_ops_entry`.
-pub const export_cli_ops: bool = units_enabled and current == .host_cli_ops;
+/// True when this compile unit (`host_cli_ops.o` or a test binary keeping it local) exports `sushi_cli_ops_entry`.
+pub const export_cli_ops: bool = units_enabled and isLocal(.host_cli_ops);
 
 /// True when this compile unit calls MCP stdio/HTTP/board/worker operations in `mcp.o` via
 /// C-ABI `extern` symbols (`sushi_link_mcp_entry`) instead of compiling `src/mcp/*` locally.
 pub const call_mcp_extern: bool = units_enabled and !isLocal(.mcp);
 
-/// True when this compile unit (`mcp.o`) exports `sushi_mcp_entry`.
-pub const export_mcp: bool = units_enabled and current == .mcp;
+/// True when this compile unit (`mcp.o` or a test binary keeping it local) exports `sushi_mcp_entry`.
+pub const export_mcp: bool = units_enabled and isLocal(.mcp);
 
 /// True when this compile unit calls pure-CPU `text_chat.o` via C-ABI `extern` symbols
 /// (`sushi_text_chat_*`) instead of compiling `text/tokenizer*`, `template/*`, `chat.zig`,

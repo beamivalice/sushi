@@ -30,6 +30,7 @@ const forward_refusal = @import("forward_refusal.zig");
 const arch_vtable_cell = @import("arch/vtable_cell.zig");
 const runtime_cells = @import("runtime_cells.zig");
 const kernel_cells = @import("kernel_cells.zig");
+const test_seam_cells = @import("test_seam_cells.zig");
 
 pub const cells = .{
     err_name.last_tls,
@@ -54,7 +55,8 @@ pub const cells = .{
     arch_vtable_cell.prefix_raw_cell,
     arch_vtable_cell.arch_table_ptr_cell,
     arch_vtable_cell.prefix_table_cell,
-} ++ runtime_cells.cells ++ kernel_cells.cells;
+} ++ runtime_cells.cells ++ kernel_cells.cells ++
+    (if (@import("build_options").test_seams) .{ test_seam_cells.state_cell, test_seam_cells.on_started_tls } else .{});
 
 fn keepShared() callconv(.c) void {
     shared_cell.keepAll(cells);
@@ -67,6 +69,7 @@ comptime {
     for (cells) |Cell| {
         _ = &Cell.keep;
     }
+    if (@import("build_options").test_seams) test_seam_cells.exportTrellisPolicySeams();
     _ = &arch_vtable_cell.keepRegisterRaw;
     err_name.exportLookup();
     _ = &err_name.keepLookup;

@@ -105,7 +105,7 @@ pub fn qwen4DecodeLadderStride(raw: ?[]const u8) u32 {
 }
 
 pub fn mtpHeadKvQuantEnabled() bool {
-    if (comptime @import("build_options").test_seams) if (Trunk.mtp_head_kv_quant_override) |v| return v;
+    if (comptime @import("build_options").test_seams) if (Trunk.mtpHeadKvQuantOverridePtr().*) |v| return v;
     return Trunk.mtpHeadKvQuantFlag().*;
 }
 

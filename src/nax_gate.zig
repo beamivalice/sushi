@@ -6,10 +6,12 @@ const testing = std.testing;
 
 pub const AttnPdArm = enum { simd, nax };
 
-pub var verify_qmm_override: if (@import("build_options").test_seams) ?bool else void = if (@import("build_options").test_seams) null else {};
+pub inline fn verifyQmmOverridePtr() *?bool {
+    return &@import("test_seam_cells.zig").state().nax_verify_qmm_override;
+}
 
 pub fn verifyQmmEnabled() bool {
-    return if (comptime @import("build_options").test_seams) verify_qmm_override orelse true else true;
+    return if (comptime @import("build_options").test_seams) verifyQmmOverridePtr().* orelse true else true;
 }
 
 /// Human-readable NAX status for `--version` / the app's Settings ("nax"

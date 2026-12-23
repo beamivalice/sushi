@@ -238,7 +238,7 @@ pub const PartialShare = struct {
 };
 
 /// A hot cache at rest: no entry is checked out, and the cache bills the sum of its entries' bills.
-pub fn takeoverAtRest(hc: *const @import("prefix_cache.zig").HotPrefixCache) bool {
+pub fn takeoverAtRest(hc: *const @import("prefix_cache_client.zig").HotPrefixCache) bool {
     var sum: u64 = 0;
     for (hc.entries.items) |*e| {
         if (e.checkout != null) return false;

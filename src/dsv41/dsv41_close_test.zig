@@ -1303,7 +1303,7 @@ test "a DeepSeek slot's state bytes hold the model's rows and windows and the li
     const scheduler_mod = @import("../scheduler.zig");
     const model_registry_mod = @import("../model_registry.zig");
     const prefix_arch = @import("../arch/prefix.zig");
-    const prefix_cache_mod = @import("../prefix_cache.zig");
+    const prefix_cache_mod = @import("../prefix_cache_client.zig");
     const dsv41_model_test = @import("dsv41_model_test.zig");
     const dsv41_store = @import("dsv41_store.zig");
     const testTrunk = @import("../test_support.zig").testTrunk;
