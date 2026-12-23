@@ -7,6 +7,8 @@
 const std = @import("std");
 const shared_cell = @import("../shared_cell.zig");
 
+pub const typeIdentityHash = shared_cell.typeIdentityHash;
+
 /// Fixed-capacity aligned value slot storing an optional type-erased `T` in place.
 /// `type_hash` records `shared_cell.typeIdentityHash(T)` when populated so debug/safe builds
 /// assert exact type identity on every typed read without recursive layout hashing.
@@ -69,13 +71,14 @@ pub fn OpaqueBox(comptime max_bytes: usize, comptime alignment: usize) type {
         }
 
         /// Returns a mutable pointer to `T`, default-initializing `T{}` in place when empty.
+        /// Fails closed in all build modes (including `ReleaseFast`) if the box holds another type.
         pub fn ensure(self: *Self, comptime T: type) *T {
             comptime assertFits(T);
             const expected = comptime shared_cell.typeIdentityHash(T);
             if (!self.present) {
                 self.set(T{});
-            } else {
-                std.debug.assert(self.type_hash == expected);
+            } else if (self.type_hash != expected) {
+                @panic("OpaqueBox.ensure: type mismatch");
             }
             return @ptrCast(@alignCast(&self.bytes));
         }

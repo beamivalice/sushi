@@ -189,8 +189,16 @@ pub fn build(comptime tag: Tag, comptime Chat: type) ChatVTable {
         .release_template = if (@hasDecl(Chat, "release_template")) Chat.release_template else null,
         .fixture_config = if (@hasDecl(Chat, "fixtures") and @hasDecl(Chat.fixtures, "config")) Chat.fixtures.config else null,
         .reply_edges_survive = if (@hasDecl(Chat, "replyEdgesSurvive")) &struct {
+            const TokT = blk: {
+                const fn_info = @typeInfo(@TypeOf(Chat.replyEdgesSurvive)).@"fn";
+                const ptr_info = @typeInfo(fn_info.param_types[1].?).pointer;
+                if (ptr_info.size != .one or !ptr_info.attrs.@"const") {
+                    @compileError("Chat.replyEdgesSurvive param 1 must be *const Tokenizer");
+                }
+                break :blk ptr_info.child;
+            };
             fn call(a: std.mem.Allocator, tok: *const tokenizer_types.TokenizerOpaque, full_prompt: []const u32, generated: []const u32, stop: u32, has_tools: bool) bool {
-                return Chat.replyEdgesSurvive(a, @ptrCast(@alignCast(tok)), full_prompt, generated, stop, has_tools);
+                return Chat.replyEdgesSurvive(a, TokT.fromOpaqueConst(tok), full_prompt, generated, stop, has_tools);
             }
         }.call else null,
     };

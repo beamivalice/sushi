@@ -270,7 +270,7 @@ fn hasDecl(comptime T: type, comptime name: []const u8) bool {
     return T != void and @hasDecl(T, name);
 }
 
-fn buildState(comptime tag: meta.Tag, comptime Mod: type) vtable.StateVTable {
+pub fn buildState(comptime tag: meta.Tag, comptime Mod: type) vtable.StateVTable {
     const S = if (@hasDecl(Mod, "State")) Mod.State else void;
     const C = if (@hasDecl(Mod, "Ctx")) Mod.Ctx else void;
     const keeps_req = C != void and @hasField(C, "request");
@@ -445,9 +445,12 @@ fn buildState(comptime tag: meta.Tag, comptime Mod: type) vtable.StateVTable {
         .ctx_for_slot = if (keeps_req) &struct {
             const ReqT = @typeInfo(@typeInfo(@FieldType(C, "request")).optional.child).pointer.child;
             fn call(req: *handles.SlotRequest) handles.CtxBox {
-                var out: handles.CtxBox = .{ .tag = tag, .request_ptr = req.ptr };
+                var out: handles.CtxBox = .{ .tag = tag };
                 var c: C = .{};
-                c.request = req.as(tag, ReqT);
+                if (req.as(tag, ReqT)) |typed| {
+                    c.request = typed;
+                    out.request_ptr = req.ptr;
+                }
                 out.set(tag, c);
                 return out;
             }

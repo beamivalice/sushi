@@ -604,3 +604,112 @@ test "text_chat cross-unit ABI: verifySigs, layout parity, and text/template/gra
     text_chat.reply.setToolAutocorrect(false);
     try std.testing.expect(!text_chat.reply.getToolAutocorrect());
 }
+
+test "err_name.Known preserves trellis, cooler, prefix/disk, and offline cross-unit errors" {
+    err_name.clearLast();
+    for ([_]struct { name: []const u8, err: anyerror }{
+        .{ .name = "NonStqCodebook", .err = error.NonStqCodebook },
+        .{ .name = "NonStqConfigObject", .err = error.NonStqConfigObject },
+        .{ .name = "BadTrellisShape", .err = error.BadTrellisShape },
+        .{ .name = "BadTrellisDtype", .err = error.BadTrellisDtype },
+        .{ .name = "BadTrellisGroup", .err = error.BadTrellisGroup },
+        .{ .name = "InvalidExpertTensor", .err = error.InvalidExpertTensor },
+        .{ .name = "GemmScopeOpen", .err = error.GemmScopeOpen },
+        .{ .name = "KldNeedsTf32Off", .err = error.KldNeedsTf32Off },
+        .{ .name = "KldTf32AlreadyRead", .err = error.KldTf32AlreadyRead },
+        .{ .name = "KldEnvironmentFailed", .err = error.KldEnvironmentFailed },
+        .{ .name = "DiskCacheCorruptChunk", .err = error.DiskCacheCorruptChunk },
+        .{ .name = "DiskCacheCorruptRing", .err = error.DiskCacheCorruptRing },
+        .{ .name = "SymlinkRejected", .err = error.SymlinkRejected },
+        .{ .name = "UnknownTicket", .err = error.UnknownTicket },
+        .{ .name = "BlockTooLarge", .err = error.BlockTooLarge },
+        .{ .name = "VfsCorrupt", .err = error.VfsCorrupt },
+        .{ .name = "VfsBroken", .err = error.VfsBroken },
+        .{ .name = "InputOutput", .err = error.InputOutput },
+        .{ .name = "CalibCaptureOpenFailed", .err = error.CalibCaptureOpenFailed },
+        .{ .name = "CalibCaptureRowsMissing", .err = error.CalibCaptureRowsMissing },
+        .{ .name = "CalibCaptureWriteFailed", .err = error.CalibCaptureWriteFailed },
+        .{ .name = "CaptureNeedsResidentExperts", .err = error.CaptureNeedsResidentExperts },
+        .{ .name = "HeaderMalformed", .err = error.HeaderMalformed },
+        .{ .name = "Canceled", .err = error.Canceled },
+    }) |tc| {
+        try std.testing.expectEqual(tc.err, err_name.toError(tc.name));
+    }
+    try std.testing.expectEqualStrings("", err_name.last());
+}
+
+test "sched_types.SlotView.asConst preserves allocator, eos_token_ids, and cache_key" {
+    const sched_types = @import("arch/sched_types.zig");
+    const trunk = @import("trunk.zig");
+    const model_handle = @import("model_handle.zig");
+    const generate = @import("generate.zig");
+
+    var dummy_raw: u8 = 0;
+    var kv: trunk.KVCache = undefined;
+    var moe_off: usize = 7;
+    var req: ?sched_types.NativeRequest = null;
+    var ctx: model_handle.ForwardCtx = undefined;
+    var gen: ?generate.Generator = null;
+    var err_code: ?[]const u8 = null;
+    const cancelled = std.atomic.Value(bool).init(false);
+    const eos = [_]u32{ 1, 2, 151645 };
+
+    const view: sched_types.SlotView = .{
+        .raw = @ptrCast(&dummy_raw),
+        .allocator = std.testing.allocator,
+        .eos_token_ids = &eos,
+        .request_id = 42,
+        .cache = &kv,
+        .moe_seq_offset = &moe_off,
+        .request = &req,
+        .ctx = &ctx,
+        .legacy_gen = &gen,
+        .cache_key = 0xfeedfacecafebeef,
+        .error_code = &err_code,
+        .cancelled = &cancelled,
+    };
+
+    const cv = view.asConst();
+    try std.testing.expectEqual(view.allocator.ptr, cv.allocator.ptr);
+    try std.testing.expectEqual(view.allocator.vtable, cv.allocator.vtable);
+    try std.testing.expectEqualSlices(u32, &eos, cv.eos_token_ids);
+    try std.testing.expectEqual(@as(u64, 0xfeedfacecafebeef), cv.cache_key);
+}
+
+test "vtable_builder.buildState.ctx_for_slot does not leak foreign request_ptr on mismatched SlotRequest tag" {
+    const tags = comptime std.meta.tags(arch_meta.Tag);
+    if (comptime tags.len < 2) return;
+    const handles = @import("arch/handles.zig");
+    const vtable_builder = @import("arch/vtable_builder.zig");
+
+    const DummyReq = struct {
+        offset: usize = 0,
+        pub fn deinit(_: *@This()) void {}
+        pub fn reset(_: *@This()) void {}
+        pub fn residentBytes(_: *const @This()) u64 {
+            return 0;
+        }
+    };
+    const FakeMod = struct {
+        pub const Ctx = struct {
+            request: ?*DummyReq = null,
+        };
+        pub const sched = struct {};
+    };
+
+    const dst_tag = tags[0];
+    const foreign_tag = tags[1];
+    const st = comptime vtable_builder.buildState(dst_tag, FakeMod);
+    const ctx_for_slot = st.ctx_for_slot.?;
+
+    var own_req = try handles.SlotRequest.create(dst_tag, std.testing.allocator, DummyReq{ .offset = 5 });
+    defer own_req.deinit();
+    const own_ctx = ctx_for_slot(&own_req);
+    try std.testing.expectEqual(@as(?*anyopaque, own_req.ptr), own_ctx.request_ptr);
+
+    var foreign_req = try handles.SlotRequest.create(foreign_tag, std.testing.allocator, DummyReq{ .offset = 9 });
+    defer foreign_req.deinit();
+    const foreign_ctx = ctx_for_slot(&foreign_req);
+    try std.testing.expectEqual(@as(?*anyopaque, null), foreign_ctx.request_ptr);
+    try std.testing.expectEqual(@as(?*DummyReq, null), foreign_ctx.get(FakeMod.Ctx).?.request);
+}

@@ -209,6 +209,8 @@ pub const SlotView = struct {
         return .{
             .orig_idx = self.orig_idx,
             .model = self.model,
+            .allocator = self.allocator,
+            .eos_token_ids = self.eos_token_ids,
             .request_id = self.request_id,
             .cache = self.cache,
             .moe_seq_offset = self.moe_seq_offset,
@@ -224,6 +226,7 @@ pub const SlotView = struct {
             .enable_mtp = self.enable_mtp,
             .has_mtp = self.has_mtp,
             .vision_key = self.vision_key,
+            .cache_key = self.cache_key,
             .media_start = self.media_start,
             .media_chain = self.media_chain,
             .mrope_pos = self.mrope_pos,
