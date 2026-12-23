@@ -67,7 +67,8 @@ Served STQ/EXL3 packs and the BF16 checkpoint run exclusively on **Sushi Cooler*
 - **Per-tensor trunk storage** ([pack-format](pack-format.md#qwen4-stq)): each projection is either an affine/dense
   `(w, s, b)` triple or a trellis bank (`w` U16 `[1, in/16, out/16, n]`, F16 scales `s`/`b`); `Trunk.qmatmul` dispatches
   by `w`'s dtype so mixed packs serve seamlessly. Narrow tensors (GDN `a`/`b`, router, HC mixes) and the embedding
-  stay affine.
+  stay affine. On `matrix_g17`, dense prefill routers (`T >= 65`) run shared `sushi_router_pf_nax` (`src/router_pf_nax.zig`,
+  `SUSHI_ROUTER_PF_NAX=0` disables) emitting FP32 logits consumed directly by `sushi_moe_router_softmax` (`TOUT = expert_x` dtype).
   - **Exact multi-row rounding**: trellis projections pass `project_rows.Mode.exact` (one arm per machine up to 8 rows:
     NAX or SIMD, [engine-trellis-experts](engine-trellis-experts.md#dense-linears)) so batched ticks, MTP verify blocks, and
     serial ticks agree bit-for-bit on that arm. Chunks past 8 rows take the sorted GEMM.

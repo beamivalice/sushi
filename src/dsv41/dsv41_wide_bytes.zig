@@ -5,6 +5,7 @@
 const sushi_trellis = @import("sushi_trellis");
 const fp8_block = @import("../fp8_block.zig");
 const fp8_int8_nax = @import("../fp8_int8_nax.zig");
+const router_pf_nax = @import("../router_pf_nax.zig");
 const pool_class = @import("../tensor/pool_class.zig");
 pub const gate_tile_rows: u64 = 2048;
 pub const attn_span: u64 = 256;
@@ -313,7 +314,8 @@ fn hcPreNaxActive(c: anytype) bool {
 
 /// Whether `gateLogitsNax` serves wide router logits directly from BF16 without casting `[L, D]` / `[E, D]` to f32.
 fn gateNaxActive(c: anytype) bool {
-    return armsOf(c).grouped_heads and c.experts <= 1024 and c.dim > 0 and c.dim % 8 == 0 and sushi_trellis.device.current().has(.matrix_g17);
+    return armsOf(c).grouped_heads and c.experts <= 1024 and c.dim > 0 and c.dim % 8 == 0 and
+        sushi_trellis.device.current().has(.matrix_g17) and router_pf_nax.enabled();
 }
 
 /// A stage's hyper-connection mixes on a wide block: `[L, (2 + hc) hc]` mixes (freed inside `hcPreNax`/`hcPreExNax`

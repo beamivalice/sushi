@@ -40,6 +40,7 @@ const recipe_env = [_]RecipeEnv{
     .{ .canonical = "SUSHI_TRELLIS_SMAT_MIN_ROWS", .legacy = "SUSHI_EXL3_SMAT_MIN_ROWS" },
     .{ .canonical = "SUSHI_TRELLIS_SHARED_SMAT_MIN_ROWS", .legacy = "SUSHI_EXL3_SHARED_SMAT_MIN_ROWS" },
     .{ .canonical = "SUSHI_FORCE_GPU_FAMILY_FALLBACK" },
+    .{ .canonical = "SUSHI_ROUTER_PF_NAX" },
     .{ .canonical = "SUSHI_ENABLE_TF32", .legacy = "MLX_ENABLE_TF32" },
     .{ .canonical = "METAL_XRAY_PICK_CACHE" },
 };

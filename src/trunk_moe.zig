@@ -16,6 +16,7 @@ const mlx_util = @import("tensor_util.zig");
 const ssm_cache = @import("ssm_cache.zig");
 const verify_moe = @import("verify_moe.zig");
 const moe_router = @import("moe_router.zig");
+const router_pf_nax = @import("router_pf_nax.zig");
 const moe_gqmv = @import("moe_gqmv.zig");
 const expert_bf16 = @import("expert_bf16_kernels.zig");
 const moe_stream_compute = @import("moe_stream_compute.zig");
@@ -194,9 +195,8 @@ fn cachePenalizedRouting(self: *const Trunk, router_logits: mlx.mlx_array, penal
 
 /// Apply the compiled MoE routing closure if available, else fall back.
 /// Returns owned `inds` + `norm_scores` — caller must free both.
-fn computeMoeRouting(self: *const Trunk, router_logits: mlx.mlx_array, gate: ?RouterGate) !MoeRouting {
+fn computeMoeRouting(self: *const Trunk, router_logits: mlx.mlx_array, gate: ?RouterGate, out_dtype: mlx.mlx_dtype) !MoeRouting {
     const k: c_int = @intCast(self.config.num_experts_per_tok);
-    const ldt = mlx.mlx_array_dtype(router_logits);
     if (try moeRouterTopKGate(
         self.s,
         router_logits,
@@ -205,7 +205,7 @@ fn computeMoeRouting(self: *const Trunk, router_logits: mlx.mlx_array, gate: ?Ro
         .softmax,
         true,
         1.0,
-        ldt,
+        out_dtype,
         0,
         0,
         gate,
@@ -219,7 +219,7 @@ fn computeMoeRouting(self: *const Trunk, router_logits: mlx.mlx_array, gate: ?Ro
             .softmax,
             true,
             1.0,
-            ldt,
+            out_dtype,
             0,
             0,
             null,
@@ -254,6 +254,10 @@ pub fn moeJoinedRouter(self: *Trunk, joined_input: mlx.mlx_array, total_tokens: 
 }
 
 pub fn moeRouterLogits(self: *Trunk, router_x: mlx.mlx_array, mw: *const MoeMlpWeights) !mlx.mlx_array {
+    switch (mw.router) {
+        .dense => |w| if (try router_pf_nax.matmul(self.s, router_x, w)) |out| return out,
+        else => {},
+    }
     return mw.router.apply(self.linearCtx(), router_x);
 }
 
@@ -1249,7 +1253,12 @@ pub fn moeMLP2WithRouterMode(self: *Trunk, router_x: mlx.mlx_array, expert_x_in:
     } else if (try cachePenaltyOf(self, stream_ctx, router_logits)) |penalty|
         try cachePenalizedRouting(self, router_logits, penalty)
     else
-        try computeMoeRouting(self, router_logits, gate_fold);
+        try computeMoeRouting(
+            self,
+            router_logits,
+            gate_fold,
+            if (arch_config.fact(cfg, "moe_scores_f32")) .float32 else mlx.mlx_array_dtype(expert_x),
+        );
     defer if (routed.gate_logit.ctx != null) {
         _ = mlx.mlx_array_free(routed.gate_logit);
     };

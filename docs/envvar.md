@@ -183,6 +183,8 @@ Off by default (except capture head-row flags and correctness kill switches note
 | `SUSHI_MTP_HEAD_PERSIST` | `src/qwen4/qwen4_drafter.zig` | Default on: Qwen4 MTP head history rides the prefix cache; `0` disables | once |
 | `SUSHI_PREFILL_INTERLEAVE` | `src/scheduler/prefill_driver.zig` | Default on: decode streams tick between prefill units; `0` runs each prefill to completion before ticking | once |
 | `SUSHI_QSA_NAX` | `src/qwen4/qwen4_qsa_gather.zig` | `0` forces stock QSA gather instead of NAX (`tests/qwen4/test_qsa_nax_prefill.py` exercises default NAX) | once |
+| `SUSHI_ROUTER_PF_NAX` | `src/router_pf_nax.zig`, `src/arch/cooler_pipelines.zig` | Default on (`matrix_g17`): shared Metal 4 NAX prefill router (`sushi_router_pf_nax`, FP32 logits across Qwen4, Mistral 5, DSv4.1); `0`/`false`/`off` falls back | once |
+| `SUSHI_M5_GATE_NAX` | `src/mistral5/mistral5_moe.zig`, `src/mistral5/arch.zig` | Default on (`matrix_g17`, `T >= 64`): Mistral 5 wide router uses `sushi_router_pf_nax`; `0`/`false`/`off` falls back to `sushi_m5_gate_logits_mma` | per call |
 | `SUSHI_VISION_CHUNKED` | `src/prefill_plan.zig` | `0` restores whole-prompt vision prefill and bill (`tests/test_vision_chunked_prefill.sh` tests both arms) | once |
 
 ### Encoder (`bento`) diagnostics & tuning
