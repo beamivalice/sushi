@@ -2798,9 +2798,9 @@ test "dsv41 microbatch: 2-microbatch encoder pass matches unsplit output and KV 
     // Exercise Cooler engine (`defer_expand = true`, cross-layer `microAttnWithPend`) with poison,
     // odd/unaligned `L - half` (`L = 50`, `L = 65` where `half = 32` and `L - half = 18 / 33`!), and fault-injection unwinds.
     {
-        const was_poison = mlx.engine.poison.byte;
-        mlx.engine.poison.byte = 0xFF;
-        defer mlx.engine.poison.byte = was_poison;
+        const was_poison = mlx.engine.poison.bytePtr().*;
+        mlx.engine.poison.bytePtr().* = 0xFF;
+        defer mlx.engine.poison.bytePtr().* = was_poison;
         const es = mlx.engine.stream();
         const host = mlx.engine.enter(es);
         defer host.end();
@@ -3107,7 +3107,7 @@ test "dsv41VerifyImpl: multi-row sharded greedy verify respects suppress_mask, w
 
     // Seal after trunk/embed/head warmed: masked greedy verify (which has NOT run yet) must compile 0
     // new PSOs because warmOwnGreedyHead already warmed dsv41_local_argmax_masked!
-    const pso_before_masked = core.pipelines;
+    const pso_before_masked = core.testPtrs().pipelines.*;
     mlx.engine.seal(true);
     defer mlx.engine.seal(false);
 
@@ -3126,7 +3126,7 @@ test "dsv41VerifyImpl: multi-row sharded greedy verify respects suppress_mask, w
         try mlx.check(mlx.mlx_array_eval(picks));
         try t.expectEqual(mlx.mlx_dtype.uint32, mlx.mlx_array_dtype(picks));
         try t.expectEqual(@as(usize, 3), mlx.mlx_array_size(picks));
-        try t.expectEqual(pso_before_masked, core.pipelines);
+        try t.expectEqual(pso_before_masked, core.testPtrs().pipelines.*);
         const got = mlx.mlx_array_data_uint32(picks) orelse return error.TestUnexpectedResult;
         try t.expectEqualSlices(u32, &.{ 23, 41, 100 }, got[0..3]);
         try dsv41FinishImpl(&xfm, &ctx, 0);
@@ -3757,9 +3757,9 @@ test "dsv41 static TP caches full_markov_head once in bf16 with bit-identical dr
     // 3. Dry-plan recording never captures a transient dry buffer into full_markov_head.
     m.freeFullMarkovHead();
     tp.shared().rank = 0;
-    const prev_dry_makes = core.dry_makes;
-    core.dry_makes = true;
-    defer core.dry_makes = prev_dry_makes;
+    const prev_dry_makes = core.testPtrs().dry_makes.*;
+    core.testPtrs().dry_makes.* = true;
+    defer core.testPtrs().dry_makes.* = prev_dry_makes;
     var driver: plan.Driver = .{ .gpa = t.allocator };
     defer driver.deinit();
     var rec = plan.Recorder.begin(t.allocator);

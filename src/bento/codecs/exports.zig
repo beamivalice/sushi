@@ -268,13 +268,13 @@ pub const fns = struct {
     }
 
     pub fn stq_tensor_run(allocator: std.mem.Allocator, io: std.Io, opts: stq.Options, report: ?stq.ReportFn, report_ctx: ?*anyopaque) anyerror!stq.Summary {
-        return stq_tensor.run(allocator, io, opts, report, report_ctx);
+        return stq_tensor.run(allocator, host.io_util.local(io), opts, report, report_ctx);
     }
 
     // ── Vision Affine ────────────────────────────────────────────────────────────────────────────────
 
     pub fn vision_affine_run(a: std.mem.Allocator, io: std.Io, opts: vis.Options) anyerror!vis.Summary {
-        return vision_affine.run(a, io, opts);
+        return vision_affine.run(a, host.io_util.local(io), opts);
     }
 
     // ── Affine ───────────────────────────────────────────────────────────────────────────────────────

@@ -5,6 +5,7 @@
 //! Every exported signature is comptime-checked against `text_chat_call.Sigs`, and every shared
 //! value-type layout is comptime-checked field-for-field via `text_chat_abi.assertIdenticalLayout`.
 const std = @import("std");
+const io_util = @import("io_util.zig");
 const unit_call = @import("unit_call.zig");
 const tokenizer_types = @import("text/tokenizer_types.zig");
 const abi = @import("text_chat_abi.zig");
@@ -105,21 +106,21 @@ pub const fns = struct {
     pub fn tokenizer_load(io: std.Io, allocator: std.mem.Allocator, model_dir: []const u8) anyerror!*abi.TokenizerOpaque {
         const box = try allocator.create(real_tok.Tokenizer);
         errdefer allocator.destroy(box);
-        box.* = try real_tok.loadTokenizer(io, allocator, model_dir);
+        box.* = try real_tok.loadTokenizer(io_util.local(io), allocator, model_dir);
         return box.toOpaque();
     }
 
     pub fn tokenizer_loadAny(io: std.Io, allocator: std.mem.Allocator, model_dir: []const u8) anyerror!*abi.TokenizerOpaque {
         const box = try allocator.create(real_tok.Tokenizer);
         errdefer allocator.destroy(box);
-        box.* = try real_tok.loadTokenizerAny(io, allocator, model_dir);
+        box.* = try real_tok.loadTokenizerAny(io_util.local(io), allocator, model_dir);
         return box.toOpaque();
     }
 
     pub fn tokenizer_parseContent(io: std.Io, allocator: std.mem.Allocator, content: []const u8) anyerror!*abi.TokenizerOpaque {
         const box = try allocator.create(real_tok.Tokenizer);
         errdefer allocator.destroy(box);
-        box.* = try real_tok.parseTokenizerContent(io, allocator, content);
+        box.* = try real_tok.parseTokenizerContent(io_util.local(io), allocator, content);
         return box.toOpaque();
     }
 
@@ -319,11 +320,11 @@ pub const fns = struct {
     }
 
     pub fn tokenizeCache_get(p: *abi.TokenizeCacheOpaque, io: std.Io, key: abi.TokenizeCacheKey, allocator: std.mem.Allocator) anyerror!?[]u32 {
-        return tcacheFromOpaque(p).get(io, abi.bitReinterpret(real_tcache.TokenizeCache.Key, key), allocator);
+        return tcacheFromOpaque(p).get(io_util.local(io), abi.bitReinterpret(real_tcache.TokenizeCache.Key, key), allocator);
     }
 
     pub fn tokenizeCache_put(p: *abi.TokenizeCacheOpaque, io: std.Io, key: abi.TokenizeCacheKey, tokens: []const u32) anyerror!void {
-        return tcacheFromOpaque(p).put(io, abi.bitReinterpret(real_tcache.TokenizeCache.Key, key), tokens);
+        return tcacheFromOpaque(p).put(io_util.local(io), abi.bitReinterpret(real_tcache.TokenizeCache.Key, key), tokens);
     }
 
     pub fn tokenizeCache_entryCount(p: *const abi.TokenizeCacheOpaque) usize {
@@ -557,11 +558,11 @@ pub const fns = struct {
     // ── Chat ───────────────────────────────────────────────────────────────────
 
     pub fn chat_loadChatConfig(io: std.Io, allocator: std.mem.Allocator, model_dir: []const u8, model_type: ?[]const u8) anyerror!abi.ChatConfigData {
-        return abi.bitReinterpret(abi.ChatConfigData, try real_chat.loadChatConfig(io, allocator, model_dir, model_type));
+        return abi.bitReinterpret(abi.ChatConfigData, try real_chat.loadChatConfig(io_util.local(io), allocator, model_dir, model_type));
     }
 
     pub fn chat_peekChatConfig(io: std.Io, allocator: std.mem.Allocator, model_dir: []const u8, model_type: ?[]const u8) anyerror!abi.ChatConfigData {
-        return abi.bitReinterpret(abi.ChatConfigData, try real_chat.peekChatConfig(io, allocator, model_dir, model_type));
+        return abi.bitReinterpret(abi.ChatConfigData, try real_chat.peekChatConfig(io_util.local(io), allocator, model_dir, model_type));
     }
 
     pub fn chat_configCompile(cfg: *abi.ChatConfigData) anyerror!void {
@@ -819,7 +820,7 @@ pub const fns = struct {
         policy: abi.ProgressPolicy,
     ) anyerror!?abi.ProgressBeatAt {
         const impl: *real_tprog.Progress = @ptrCast(@alignCast(p));
-        return impl.beatAt(allocator, io, text, origin, tools_json, policy);
+        return impl.beatAt(allocator, io_util.local(io), text, origin, tools_json, policy);
     }
 
     pub fn toolProgress_beat(
@@ -832,7 +833,7 @@ pub const fns = struct {
         policy: abi.ProgressPolicy,
     ) anyerror!?abi.ProgressBeat {
         const impl: *real_tprog.Progress = @ptrCast(@alignCast(p));
-        return impl.beat(allocator, io, text, origin, tools_json, policy);
+        return impl.beat(allocator, io_util.local(io), text, origin, tools_json, policy);
     }
 
     pub fn toolProgress_chatBeat(allocator: std.mem.Allocator, p: *const abi.Progress, b: abi.ProgressBeat) anyerror![]u8 {
@@ -840,7 +841,7 @@ pub const fns = struct {
     }
 
     pub fn toolProgress_chatEnd(allocator: std.mem.Allocator, io: std.Io, p: *const abi.Progress, index: usize, call_item: abi.ParsedToolCall) anyerror![]u8 {
-        return real_tprog.chatEnd(allocator, io, @ptrCast(@alignCast(p)), index, call_item);
+        return real_tprog.chatEnd(allocator, io_util.local(io), @ptrCast(@alignCast(p)), index, call_item);
     }
 
     // ── Reply & ReplyStream ────────────────────────────────────────────────────
@@ -902,7 +903,7 @@ pub const fns = struct {
     }
 
     pub fn replyStream_onKeepalive(p: *abi.ReplyStreamOpaque, allocator: std.mem.Allocator, io: std.Io, tok: ?*const abi.TokenizerOpaque) anyerror![]const abi.StreamEvent {
-        return rsFromOpaque(p).onKeepalive(allocator, io, real_tok.Tokenizer.fromOpaqueConstOpt(tok));
+        return rsFromOpaque(p).onKeepalive(allocator, io_util.local(io), real_tok.Tokenizer.fromOpaqueConstOpt(tok));
     }
 
     pub fn replyStream_drainTail(p: *abi.ReplyStreamOpaque, allocator: std.mem.Allocator, tok: ?*const abi.TokenizerOpaque) anyerror![]const abi.StreamEvent {

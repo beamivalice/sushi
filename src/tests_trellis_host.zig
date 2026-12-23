@@ -2,6 +2,8 @@
 //! reads (`tensor`, `log`, `io_util`) and checks engine at-rest state after each test without
 //! importing `model.zig`, `arch/registry.zig`, or any other domain's test files.
 const std = @import("std");
+pub const unit_split = @import("unit_split.zig");
+pub const unit_call = @import("unit_call.zig");
 pub const tensor = @import("tensor.zig");
 pub const log = @import("log.zig");
 pub const io_util = @import("io_util.zig");

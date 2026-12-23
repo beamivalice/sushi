@@ -429,9 +429,9 @@ test "trunk gemm: a billed one-bank linear past the decoded width takes the deco
     };
     const x = mlx.mlx_array_new_data(xs.ptr, &[_]c_int{ rows, @intCast(in) }, 2, .bfloat16);
     defer _ = mlx.mlx_array_free(x);
-    const was_i8 = kernels.int8_prefill_force;
-    kernels.int8_prefill_force = false;
-    defer kernels.int8_prefill_force = was_i8;
+    const was_i8 = kernels.int8PrefillForcePtr().*;
+    kernels.int8PrefillForcePtr().* = false;
+    defer kernels.int8PrefillForcePtr().* = was_i8;
     var got: [2]mlx.mlx_array = undefined;
     for (&got, [_]bool{ false, true }) |*g, billed| {
         const before = decoded_calls;
@@ -624,9 +624,9 @@ test "trunk gemm: default int8 prefill bypasses decodeDense on linearWith at M >
     try mlx.requireGpu();
     const t = std.testing;
     if (!kernels.gemmNaxOn()) return error.SkipZigTest;
-    const was_i8 = kernels.int8_prefill_force;
-    defer kernels.int8_prefill_force = was_i8;
-    kernels.int8_prefill_force = true;
+    const was_i8 = kernels.int8PrefillForcePtr().*;
+    defer kernels.int8PrefillForcePtr().* = was_i8;
+    kernels.int8PrefillForcePtr().* = true;
     if (!kernels.int8PrefillActive()) return error.SkipZigTest;
     const linear = @import("linear.zig");
     const s = mlx.gpuStream();
@@ -665,7 +665,7 @@ test "trunk gemm: default int8 prefill bypasses decodeDense on linearWith at M >
     defer _ = mlx.mlx_array_free(y_i8);
     try mlx.check(mlx.mlx_array_eval(y_i8));
     try t.expectEqual(before, decoded_calls);
-    kernels.int8_prefill_force = false;
+    kernels.int8PrefillForcePtr().* = false;
     const y_f16 = try linear.linearWith(s, x, p, kernels.SPEC1_W15, .{ .decoded_billed = true });
     defer _ = mlx.mlx_array_free(y_f16);
     try mlx.check(mlx.mlx_array_eval(y_f16));

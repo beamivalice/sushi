@@ -5755,15 +5755,15 @@ test "commitQsaHistoryToLatest drops partial pooled banks on mid-layer failure a
         defer probe_cps[0].deinit(testing.allocator);
         var rec: std.ArrayList(u64) = .empty;
         defer rec.deinit(testing.allocator);
-        mlx.fault.sites.list = &rec;
-        mlx.fault.sites.gpa = testing.allocator;
-        mlx.fault.sites.paused = false;
+        mlx.fault.sitesPtr().list = &rec;
+        mlx.fault.sitesPtr().gpa = testing.allocator;
+        mlx.fault.sitesPtr().paused = false;
         defer {
-            mlx.fault.sites.list = null;
-            mlx.fault.sites.paused = false;
+            mlx.fault.sitesPtr().list = null;
+            mlx.fault.sitesPtr().paused = false;
         }
         try attachQsaHistoryToLatest(&probe_cps, &live, s);
-        mlx.fault.sites.list = null;
+        mlx.fault.sitesPtr().list = null;
         const eval_call: u64 = rec.items.len;
         try testing.expect(eval_call > 0);
 

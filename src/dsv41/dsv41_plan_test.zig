@@ -124,9 +124,9 @@ fn checkReplayParity(m: *dsv41_model.Model, reach: usize, chunk_max: usize) !voi
     const pool_was = core.poolGate();
     try core.closePool(.refuse);
     defer core.closePool(pool_was) catch {};
-    core.arena_check.byte = 0xFF;
-    defer core.arena_check.byte = null;
-    const hits = core.arena_check.hits;
+    core.testPtrs().arena_check_byte.* = 0xFF;
+    defer core.testPtrs().arena_check_byte.* = null;
+    const hits = core.testPtrs().arena_check_hits.*;
 
     try dsv41_model.reserveNew(m, reach);
     {
@@ -151,7 +151,7 @@ fn checkReplayParity(m: *dsv41_model.Model, reach: usize, chunk_max: usize) !voi
         _ = mlx.mlx_array_free(v_lg);
         try dsv41_plan.runFinishVerify(m, 0);
     }
-    try testing.expectEqual(hits, core.arena_check.hits);
+    try testing.expectEqual(hits, core.testPtrs().arena_check_hits.*);
     dsv41_model.resetState(m);
 }
 
@@ -413,9 +413,9 @@ test "dsv41 plan: held logits view with rotated logits_turn stays in-place witho
 test "dsv41 plan: aliasEngineForServing gates tail aliasing to streamed loads unless force_alias_for_test is set" {
     const expert_plan = @import("../expert_plan.zig");
     const expert_stream = @import("../expert_stream.zig");
-    const was_force = dsv41_plan.force_alias_for_test;
-    defer dsv41_plan.force_alias_for_test = was_force;
-    dsv41_plan.force_alias_for_test = false;
+    const was_force = dsv41_plan.forceAliasForTestPtr().*;
+    defer dsv41_plan.forceAliasForTestPtr().* = was_force;
+    dsv41_plan.forceAliasForTestPtr().* = false;
 
     try testing.expect(dsv41_plan.aliasEngineForServing(null) == null);
 
@@ -427,7 +427,7 @@ test "dsv41 plan: aliasEngineForServing gates tail aliasing to streamed loads un
     eng.plan.resident = true;
     try testing.expect(dsv41_plan.aliasEngineForServing(&eng) == null);
 
-    dsv41_plan.force_alias_for_test = true;
+    dsv41_plan.forceAliasForTestPtr().* = true;
     try testing.expectEqual(@as(?*expert_stream.Engine, &eng), dsv41_plan.aliasEngineForServing(&eng));
 }
 
@@ -924,7 +924,7 @@ test "dsv41 plan: dry probes start zero Engram prefetches on uncached tables, ca
             e.table.rows_read = null;
         };
 
-        const starts0 = engram.Prefetch.starts_for_test.load(.monotonic);
+        const starts0 = engram.Prefetch.startsForTest().load(.monotonic);
         var p_fwd1 = try dsv41_plan.recordPasses(m, testing.allocator, .{ .phase = .forward, .rows = 1, .n = 8, .want = .last, .route_spec = m.route_spec }, reach, .zeros, .zeros);
         defer p_fwd1.deinit();
         var p_fwd4 = try dsv41_plan.recordPasses(m, testing.allocator, .{ .phase = .forward, .rows = 4, .n = 8, .want = .last, .route_spec = m.route_spec }, reach, .zeros, .zeros);
@@ -936,7 +936,7 @@ test "dsv41 plan: dry probes start zero Engram prefetches on uncached tables, ca
         var p_wide = try dsv41_plan.recordPasses(m, testing.allocator, .{ .phase = .wide, .rows = 24, .n = 0, .want = .last, .route_spec = false }, reach, .zeros, .zeros);
         defer p_wide.deinit();
 
-        try testing.expectEqual(@as(u64, 0), engram.Prefetch.starts_for_test.load(.monotonic) - starts0);
+        try testing.expectEqual(@as(u64, 0), engram.Prefetch.startsForTest().load(.monotonic) - starts0);
         try testing.expectEqual(@as(u64, 0), reads.load(.monotonic));
     }
 
@@ -1332,9 +1332,9 @@ test "dsv41 plan: streamed STQ wide split-bank dry recording covers two-chunk wi
     const pool_was = core.poolGate();
     try core.closePool(.refuse);
     defer core.closePool(pool_was) catch {};
-    core.arena_check.byte = 0xFF;
-    defer core.arena_check.byte = null;
-    const hits0 = core.arena_check.hits;
+    core.testPtrs().arena_check_byte.* = 0xFF;
+    defer core.testPtrs().arena_check_byte.* = null;
+    const hits0 = core.testPtrs().arena_check_hits.*;
 
     try dsv41_model.reserveNew(m, reach);
     defer dsv41_model.resetState(m);
@@ -1346,7 +1346,7 @@ test "dsv41 plan: streamed STQ wide split-bank dry recording covers two-chunk wi
     const got_lg = try dsv41_plan.wideAhead(m, &c1, .last, null, &.{});
     defer _ = mlx.mlx_array_free(got_lg);
     try testing.expectEqualSlices(f32, ref_logits, try evalSlice(got_lg));
-    try testing.expectEqual(hits0, core.arena_check.hits);
+    try testing.expectEqual(hits0, core.testPtrs().arena_check_hits.*);
 }
 
 test "R4P-01 dsv41 plan: non-STQ extendRows and record succeed for joined >= 3 under sealed pool (DSV41_TINY)" {
@@ -1385,7 +1385,7 @@ test "R4P-01 dsv41 plan: non-STQ extendRows and record succeed for joined >= 3 u
     const pool_was = core.poolGate();
     try core.closePool(.refuse);
     defer core.closePool(pool_was) catch {};
-    const ref0 = core.pool_refusals;
+    const ref0 = core.testPtrs().pool_refusals.*;
 
     const segs = [_]dsv41_forward.Seg{
         .{ .request = &reqs[0], .ids = &.{4} },
@@ -1401,7 +1401,7 @@ test "R4P-01 dsv41 plan: non-STQ extendRows and record succeed for joined >= 3 u
         try testing.expect(v.ctx != null);
         try mlx.check(mlx.mlx_array_eval(v));
     }
-    try testing.expectEqual(ref0, core.pool_refusals);
+    try testing.expectEqual(ref0, core.testPtrs().pool_refusals.*);
 }
 
 test "R5A-02a dsv41 plan: runJoined refuses or handles unprobed p.joined==0 cleanly instead of narrow host WideFull (DSV41_STQ_TINY)" {
@@ -1485,21 +1485,21 @@ test "dsv41 plan: verifyMax covers solo copy-round verify widths inside the narr
     const pool_was = core.poolGate();
     try core.closePool(.refuse);
     defer core.closePool(pool_was) catch {};
-    const ref0 = core.pool_refusals;
-    core.refused_wide = null;
+    const ref0 = core.testPtrs().pool_refusals.*;
+    core.testPtrs().refused_wide.* = null;
 
     var verify_ids: [cfg_mod.ring_slack]u32 = undefined;
     for (0..v_max) |i| verify_ids[i] = @intCast(5 + i);
     const out = try dsv41_plan.runVerify(m, verify_ids[0..v_max]);
     defer _ = mlx.mlx_array_free(out);
     try mlx.check(mlx.mlx_array_eval(out));
-    try testing.expectEqual(ref0, core.pool_refusals);
-    try testing.expect(core.refused_wide == null);
+    try testing.expectEqual(ref0, core.testPtrs().pool_refusals.*);
+    try testing.expect(core.testPtrs().refused_wide.* == null);
 
     // Finish verify at `v_max` rows (accepting 2 tokens) must also stay inside the narrow arena.
     try dsv41_plan.runFinishVerify(m, 2);
-    try testing.expectEqual(ref0, core.pool_refusals);
-    try testing.expect(core.refused_wide == null);
+    try testing.expectEqual(ref0, core.testPtrs().pool_refusals.*);
+    try testing.expect(core.testPtrs().refused_wide.* == null);
 }
 
 test "dsv41 plan: GroupTicks.covering collapses 3D Cartesian product to 1D orthogonal axes covering every specialization" {
@@ -1608,9 +1608,9 @@ test "dsv41 macro: GPU run() matches chunked wideState+wideAhead for both final 
     try mlx.requireGpu();
     // Pin MoE precision tier so sub_rows=24 (nslots<=16*E) and macro n_total=48/66 (nslots>16*E)
     // do not straddle the F16 KPAR <-> INT8 boundary on the 256-dim tiny fixture.
-    const prev_i8 = exl3.kernels.int8_moe_force;
-    exl3.kernels.int8_moe_force = true;
-    defer exl3.kernels.int8_moe_force = prev_i8;
+    const prev_i8 = exl3.kernels.int8MoeForcePtr().*;
+    exl3.kernels.int8MoeForcePtr().* = true;
+    defer exl3.kernels.int8MoeForcePtr().* = prev_i8;
     const per_expert: u64 = 256 * 128 * 3 * 64 / 128;
     var pack = try Packed.openWithBudget("DSV41_STQ_TINY", false, 3 * 8 * per_expert);
     defer pack.deinit();
@@ -1805,9 +1805,9 @@ test "dsv41 macro: GPU run() matches chunked wideState+wideAhead for both final 
 
 test "dsv41 macro: GPU cross-sub-batch tail concat (last_sb.len < window) with warm odd p0 matches wideState+wideAhead (DSV41_STQ_TINY)" {
     try mlx.requireGpu();
-    const prev_i8 = exl3.kernels.int8_moe_force;
-    exl3.kernels.int8_moe_force = true;
-    defer exl3.kernels.int8_moe_force = prev_i8;
+    const prev_i8 = exl3.kernels.int8MoeForcePtr().*;
+    exl3.kernels.int8MoeForcePtr().* = true;
+    defer exl3.kernels.int8MoeForcePtr().* = prev_i8;
     const per_expert: u64 = 256 * 128 * 3 * 64 / 128;
     var pack = try Packed.openWithBudget("DSV41_STQ_TINY", false, 3 * 8 * per_expert);
     defer pack.deinit();
@@ -1891,9 +1891,9 @@ test "dsv41 macro: GPU cross-sub-batch tail concat (last_sb.len < window) with w
 
 test "dsv41 macro: GPU vision parity matches chunked wideState+wideAhead across boundary span, warm offset, mixed tail concat, exhausted literal, and state-only (DSV41_STQ_TINY)" {
     try mlx.requireGpu();
-    const prev_i8 = exl3.kernels.int8_moe_force;
-    exl3.kernels.int8_moe_force = true;
-    defer exl3.kernels.int8_moe_force = prev_i8;
+    const prev_i8 = exl3.kernels.int8MoeForcePtr().*;
+    exl3.kernels.int8MoeForcePtr().* = true;
+    defer exl3.kernels.int8MoeForcePtr().* = prev_i8;
     const per_expert: u64 = 256 * 128 * 3 * 64 / 128;
     var pack = try Packed.openWithBudget("DSV41_STQ_TINY", false, 3 * 8 * per_expert);
     defer pack.deinit();
@@ -2628,9 +2628,9 @@ test "dsv41 plan: ablation narrow run, draft, verify, finish, joined (uniform + 
     const pool_was = core.poolGate();
     try core.closePool(.refuse);
     defer core.closePool(pool_was) catch {};
-    core.arena_check.byte = 0xFF;
-    defer core.arena_check.byte = null;
-    const hits0 = core.arena_check.hits;
+    core.testPtrs().arena_check_byte.* = 0xFF;
+    defer core.testPtrs().arena_check_byte.* = null;
+    const hits0 = core.testPtrs().arena_check_hits.*;
 
     // ── Phase C1: Solo ablated narrow forwards (1-row cold dir_cache, 8-row cliff, draft, verify, finish_verify) ──
     {
@@ -2645,16 +2645,16 @@ test "dsv41 plan: ablation narrow run, draft, verify, finish, joined (uniform + 
         dsv41_projection.clearDirCache();
         try testing.expectEqual(@as(usize, 0), dsv41_projection.dirCacheCountForTest(1));
 
-        const sealed_was = core.sealed;
-        const late0 = core.pipelines_late;
-        core.sealed = true;
-        defer core.sealed = sealed_was;
+        const sealed_was = core.testPtrs().sealed.*;
+        const late0 = core.testPtrs().pipelines_late.*;
+        core.testPtrs().sealed.* = true;
+        defer core.testPtrs().sealed.* = sealed_was;
 
         {
             const lg = try dsv41_plan.run(m, &.{7}, .last, null);
             defer _ = mlx.mlx_array_free(lg);
             try testing.expectEqual(@as(usize, 1), dsv41_projection.dirCacheCountForTest(1));
-            try testing.expectEqual(late0, core.pipelines_late);
+            try testing.expectEqual(late0, core.testPtrs().pipelines_late.*);
             try testing.expectEqualSlices(f32, ref_step1, try evalSlice(lg));
         }
 
@@ -2751,7 +2751,7 @@ test "dsv41 plan: ablation narrow run, draft, verify, finish, joined (uniform + 
         }
     }
 
-    try testing.expectEqual(hits0, core.arena_check.hits);
+    try testing.expectEqual(hits0, core.testPtrs().arena_check_hits.*);
 }
 
 test "dsv41 plan: packed prefill CED split preserves non-adjacent pre rows from both prompts" {

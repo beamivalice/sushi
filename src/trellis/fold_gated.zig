@@ -2,6 +2,7 @@
 //! routed chain's pair and fused-mid down launches as extra threadgroups (`fuse.zig`), and the gated shared add rides
 //! the finish reduce, so a layer's shared gate/up, SwiGLU, down, gate logit, pair, down, reduce and sigmoid tail
 //! become three launches. Every part keeps its own statements, so the output is the bytes of the separate chain.
+const build_options = @import("build_options");
 const std = @import("std");
 const mlx = @import("tensor_host").tensor;
 const sources = @import("sushi_trellis_sources");
@@ -41,7 +42,10 @@ var stages: std.AutoHashMapUnmanaged(Key, Built) = .empty;
 /// Test and bench arm: which part's threadgroups the fused grid lists first.
 pub var shared_first: bool = false;
 /// Test and bench arm: overrides prepared-mid down selection (`null` = engage on 128-multiple `inter`).
-pub var down_prep_override: ?bool = null;
+var down_prep_override_local: ?bool = null;
+pub inline fn downPrepOverridePtr() *?bool {
+    return if (comptime build_options.test_seams) &types.testFlags().down_prep_override else &down_prep_override_local;
+}
 var folded_layers: usize = 0;
 var folded_launches: usize = 0;
 /// Layers run folded, and the GPU launches they issued; test seams.
@@ -175,7 +179,7 @@ fn fold(s: mlx.mlx_stream, x: mlx.mlx_array, bank: types.Bank, shape: BankShape,
     const hidden = mlx.getShape(x)[2];
     const inter = shape.inter;
     if (geo.hidden != hidden or shape.hidden != hidden or inter <= 0 or @rem(inter, 128) != 0) return null;
-    const use_down_prep = (@rem(inter, 128) == 0) and (down_prep_override orelse true);
+    const use_down_prep = (@rem(inter, 128) == 0) and (downPrepOverridePtr().* orelse true);
     if (!use_down_prep and inter > 4096) return null;
     const nsplit_u = kernels.pairSplitCountFor(hidden);
     const nsplit_i: c_int = @intCast(nsplit_u);

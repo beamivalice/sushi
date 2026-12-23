@@ -2897,8 +2897,8 @@ test "split-K attention on Sushi Cooler: where the GPU grants the split pass few
     forgetQsaGrants();
     defer forgetQsaGrants();
     defer {
-        mlx.engine.kernel.grant_cap = std.math.maxInt(usize);
-        mlx.engine.kernel.grant_cap_name = "";
+        mlx.engine.kernel.testPtrs().grant_cap.* = std.math.maxInt(usize);
+        mlx.engine.kernel.testPtrs().grant_cap_name.* = "";
     }
     var prng = std.Random.DefaultPrng.init(0x5917_C0DE);
     const rnd = prng.random();
@@ -2919,8 +2919,8 @@ test "split-K attention on Sushi Cooler: where the GPU grants the split pass few
     defer _ = mlx.mlx_array_free(want);
     try mlx.check(mlx.mlx_array_eval(want));
 
-    mlx.engine.kernel.grant_cap = 384;
-    mlx.engine.kernel.grant_cap_name = "sushi_attn_qsa256_qsplit";
+    mlx.engine.kernel.testPtrs().grant_cap.* = 384;
+    mlx.engine.kernel.testPtrs().grant_cap_name.* = "sushi_attn_qsa256_qsplit";
     const got = (try splitKAttnDispatch(s, q, blocks, .{ k, k, k, v, v, v }, 1.0 / 16.0, key)) orelse return error.SplitKDeclined;
     defer _ = mlx.mlx_array_free(got);
     try mlx.check(mlx.mlx_array_eval(got));

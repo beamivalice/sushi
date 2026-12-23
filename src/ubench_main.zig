@@ -6,6 +6,8 @@ const std = @import("std");
 const builtin = @import("builtin");
 const stamp = @import("ubench_stamp");
 // pub: src/trellis and src/trellis_ubench reach mlx, log, io_util and the bench types through this host root.
+pub const unit_split = @import("unit_split.zig");
+pub const unit_call = @import("unit_call.zig");
 pub const tensor = @import("tensor.zig");
 pub const metal = @import("metal.zig");
 pub const timeline = @import("timeline_trace.zig");
@@ -15,8 +17,9 @@ pub const engine_backend = @import("engine_backend.zig");
 pub const scheduler_backend = @import("scheduler_backend.zig");
 pub const model_load_billing_backend = @import("model_load_billing_backend.zig");
 pub const trunk_kld_backend = @import("trunk_kld_backend.zig");
-pub const text_chat_backend = @import("text_chat_backend.zig");
-pub const engram_backend = @import("engram_backend.zig");
+pub const text_chat_backend = if (unit_split.call_text_chat_extern) struct {} else @import("text_chat_backend.zig");
+pub const engram_backend = if (unit_split.call_engram_extern) struct {} else @import("engram_backend.zig");
+pub const media_backend = if (unit_split.call_media_extern) struct {} else @import("media_backend.zig");
 pub const arch_registry_test = @import("arch/registry.zig");
 pub const report = @import("ubench_report.zig");
 const box = @import("bench_box.zig");
@@ -28,11 +31,16 @@ const metallib_path = @import("metallib_path.zig");
 
 comptime {
     @import("engine_digest_root.zig").exportRoot(@This(), "");
-    if (@import("unit_split.zig").call_metallib_extern)
+    if (unit_split.call_metallib_extern)
         _ = &@import("sushi_device").state_cell.keep
     else
         @import("metallib_resolve_root.zig").exportRoot(@This());
-    @import("arch/registry.zig").exportRoot(@This());
+    if (unit_split.units_enabled) {
+        _ = &@import("shared_all.zig").keep;
+        @import("arch/registry.zig").exportForTestUnits();
+    } else {
+        @import("arch/registry.zig").exportRoot(@This());
+    }
 }
 
 extern "c" fn setenv(name: [*:0]const u8, value: [*:0]const u8, overwrite: c_int) c_int;

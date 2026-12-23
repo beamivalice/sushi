@@ -256,19 +256,19 @@ test "kld: step5 beforeLoad refuses TF32=1, sets TF32=0 cleanly, and disables ex
     const matmul = @import("../tensor/matmul.zig");
     defer {
         matmul.cacheTf32ForTest(null);
-        matmul.mlx_tf32_for_test = null;
+        matmul.testPtrs().mlx_tf32_for_test.* = null;
     }
     if ((try matmul.gpu()).nax) {
         _ = unsetenv("SUSHI_ENABLE_TF32");
         _ = unsetenv("MLX_ENABLE_TF32");
         matmul.cacheTf32ForTest(true);
-        matmul.mlx_tf32_for_test = true;
+        matmul.testPtrs().mlx_tf32_for_test.* = true;
         try expectError(error.Step5KldTf32AlreadyRead, beforeLoad(&config, .{}));
 
         _ = unsetenv("SUSHI_ENABLE_TF32");
         _ = unsetenv("MLX_ENABLE_TF32");
         matmul.cacheTf32ForTest(true);
-        matmul.mlx_tf32_for_test = false;
+        matmul.testPtrs().mlx_tf32_for_test.* = false;
         try beforeLoad(&config, .{ .command = .capture, .layer_major = true });
         try testing.expectEqualStrings("0", std.mem.span(std.c.getenv("SUSHI_ENABLE_TF32").?));
         try testing.expect(!(try matmul.gpu()).tf32);

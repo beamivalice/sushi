@@ -3256,9 +3256,9 @@ test "fused hyper-connection gate: banks solved at load decide as the per-call s
         var w: HcWeights = .{ .norm_w = none, .down_w = down[0], .down_s = down[1], .down_b = down[2], .up_w = up[0], .up_s = up[1], .up_b = up[2] };
         const probed = fusedQuant(&xfm, &w);
         try @import("../layer_weights.zig").bindHcLinears(&w, &xfm.config);
-        const before = mlx.query_count;
+        const before = mlx.queryCount();
         const bound = fusedQuant(&xfm, &w);
-        try testing.expectEqual(@as(u64, 0), mlx.query_count - before);
+        try testing.expectEqual(@as(u64, 0), mlx.queryCount() - before);
         try testing.expectEqual(probed, bound);
         try testing.expectEqual(b[0] == b[1], bound != null);
     }
@@ -5606,8 +5606,8 @@ test "addVerifyPleBatch: gather failure and verify_fault_after_ple_row never hal
 test "qwen4 hc: sushi_hc_read_u8_nax Cooler multi-tile (rows=1,16,17) 0-ULP width-invariant, SIMD parity, and sealed zero-late" {
     try mlx.requireGpu();
     if (!nax_gate.verifyQmmNaxAvailable() or !nax_gate.qsaNaxOsOk()) return error.SkipZigTest;
-    const was_sealed = hc_d8_core.sealed;
-    defer hc_d8_core.sealed = was_sealed;
+    const was_sealed = hc_d8_core.testPtrs().sealed.*;
+    defer hc_d8_core.testPtrs().sealed.* = was_sealed;
     const s = mlx.engine.stream();
     const scope = mlx.engine.enter(s);
     defer scope.end();
@@ -5644,7 +5644,7 @@ test "qwen4 hc: sushi_hc_read_u8_nax Cooler multi-tile (rows=1,16,17) 0-ULP widt
 
     // Pre-warm n8 (via nr=1 only; n8 is NROWS-independent) plus d8_nax & u8_nax PSOs before sealing Cooler.
     // Deliberately do NOT warm SIMD d8 for rows=16/17 so any silent fallback to SIMD d8 trips latePipelines() under seal.
-    hc_d8_core.sealed = false;
+    hc_d8_core.testPtrs().sealed.* = false;
     for ([_]c_int{ 0, 1 }) |inj| {
         try warmHcU8NaxCoolerPso(H, R, inj, .bfloat16);
         const simd_warm = sushi_trellis.device.forceMatrix(false);
@@ -5663,7 +5663,7 @@ test "qwen4 hc: sushi_hc_read_u8_nax Cooler multi-tile (rows=1,16,17) 0-ULP widt
         const iw_arg: mlx.mlx_array = if (use_inj) iw else .{ .ctx = null };
 
         // Seal Cooler strictly around NAX hcReadFused calls (rows=17, 16, 1) so helper casts stay outside the sealed window.
-        hc_d8_core.sealed = true;
+        hc_d8_core.testPtrs().sealed.* = true;
         const late0 = mlx.engine.latePipelines();
 
         const d17 = mlx.engine.stats().dispatches;
@@ -5739,7 +5739,7 @@ test "qwen4 hc: sushi_hc_read_u8_nax Cooler multi-tile (rows=1,16,17) 0-ULP widt
         try testing.expectEqual(late0, mlx.engine.latePipelines());
 
         // Unseal before GPU astype comparison helpers so cast_bf16_v cannot register as a late pipeline.
-        hc_d8_core.sealed = false;
+        hc_d8_core.testPtrs().sealed.* = false;
         {
             forceHcD8VariantForTest(.unroll_full);
             defer forceHcD8VariantForTest(null);
@@ -5770,8 +5770,8 @@ test "qwen4 hc: sushi_hc_read_u8_nax Cooler multi-tile (rows=1,16,17) 0-ULP widt
 test "qwen4 hc: sealed Cooler NAX reads at 33, 48 and 64 rows match single rows exactly" {
     try mlx.requireGpu();
     if (!nax_gate.verifyQmmNaxAvailable() or !nax_gate.qsaNaxOsOk()) return error.SkipZigTest;
-    const was_sealed = hc_d8_core.sealed;
-    defer hc_d8_core.sealed = was_sealed;
+    const was_sealed = hc_d8_core.testPtrs().sealed.*;
+    defer hc_d8_core.testPtrs().sealed.* = was_sealed;
     const s = mlx.engine.stream();
     const scope = mlx.engine.enter(s);
     defer scope.end();
@@ -5781,7 +5781,7 @@ test "qwen4 hc: sealed Cooler NAX reads at 33, 48 and 64 rows match single rows 
     const rnd = prng.random();
     const spots = [_]c_int{ 0, 15, 16, 32, 47, 63 };
     for ([_]c_int{ 2560, 2048 }) |h| {
-        hc_d8_core.sealed = false;
+        hc_d8_core.testPtrs().sealed.* = false;
         const k = 4 * h;
         const r = @divExact(h, 8);
         const x = try test_support.attn256RandBf16Scaled(rnd, &.{ 1, 64, k }, 2.0, s);
@@ -5803,7 +5803,7 @@ test "qwen4 hc: sealed Cooler NAX reads at 33, 48 and 64 rows match single rows 
         for (up) |a| try mlx.check(mlx.mlx_array_eval(a));
 
         for ([_]mlx.mlx_array{ .{ .ctx = null }, iw }, 0..) |inject, inj| {
-            hc_d8_core.sealed = false;
+            hc_d8_core.testPtrs().sealed.* = false;
             try warmHcU8NaxCoolerPso(h, r, @intCast(inj), .bfloat16);
             const late = mlx.engine.latePipelines();
             var mixed_ref: [spots.len][2560]u16 = undefined;
@@ -5821,7 +5821,7 @@ test "qwen4 hc: sealed Cooler NAX reads at 33, 48 and 64 rows match single rows 
                     try testing.expectEqual(@as(c_int, 32), hcFusedMaxRows(s));
                     try testing.expect((try hcReadFused(s, sub, 1, rows, nw, down[0], down[1], down[2], up[0], up[1], up[2], inject, 1e-6, 4, h, 8, 64, null)) == null);
                 }
-                hc_d8_core.sealed = i != 0;
+                hc_d8_core.testPtrs().sealed.* = i != 0;
                 const before = mlx.engine.stats().dispatches;
                 const out = (try hcReadFused(s, sub, 1, rows, nw, down[0], down[1], down[2], up[0], up[1], up[2], inject, 1e-6, 4, h, 8, 64, null)) orelse return error.HcFusedDeclined;
                 defer {

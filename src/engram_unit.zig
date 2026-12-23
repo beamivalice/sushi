@@ -23,4 +23,8 @@ pub const arch_registry_test = struct {};
 
 comptime {
     @import("engram_exports.zig").exportAll();
+    if (@import("build_options").test_seams) {
+        _ = &@import("engram.zig").Prefetch.starts_for_test_cell.keep;
+        _ = &@import("engram_store_types.zig").test_state_cell.keep;
+    }
 }

@@ -119,22 +119,27 @@ pub fn build(b: *std.Build) void {
     const tp_shim_mod = native_shims.tp.mod;
 
     const bento_has_folders = hasFolder(folders, "qwen4") and hasFolder(folders, "dsv41");
+    const shared_units_cfg: SharedUnitsCfg = .{
+        .target = target,
+        .optimize = optimize,
+        .strip = strip,
+        .folders = folders,
+        .build_bento = bento_has_folders,
+        .webui_mod = webui_mod,
+        .stb_mod = stb_mod,
+        .webp_mod = webp_abi_mod,
+        .device_mod = device_mod,
+        .trellis_spec_mod = trellis_spec_mod,
+        .mxfp8_mod = mxfp8_mod,
+        .tp_shim_mod = tp_shim_mod,
+        .macos_sdk = macos_sdk,
+    };
     const shared_units: ?SharedUnits = if (units)
-        addSharedUnits(b, .{
-            .target = target,
-            .optimize = optimize,
-            .strip = strip,
-            .folders = folders,
-            .build_bento = bento_has_folders,
-            .webui_mod = webui_mod,
-            .stb_mod = stb_mod,
-            .webp_mod = webp_abi_mod,
-            .device_mod = device_mod,
-            .trellis_spec_mod = trellis_spec_mod,
-            .mxfp8_mod = mxfp8_mod,
-            .tp_shim_mod = tp_shim_mod,
-            .macos_sdk = macos_sdk,
-        })
+        addSharedUnits(b, shared_units_cfg)
+    else
+        null;
+    const test_shared_units: ?TestSharedUnits = if (units)
+        addTestSharedUnits(b, shared_units_cfg, archs)
     else
         null;
     const trellis_sources_mod = addTrellisSourcesModule(
@@ -176,29 +181,30 @@ pub fn build(b: *std.Build) void {
         break :blk b.addObject(.{ .name = "metallib_resolve", .root_module = mr_mod });
     } else null;
 
-    const metallib_resolve_test_obj: ?*std.Build.Step.Compile = if (units) blk: {
-        const mr_test_opts = b.addOptions();
-        mr_test_opts.addOption([]const []const u8, "archs", archs);
-        mr_test_opts.addOption(bool, "host_tier", false);
-        mr_test_opts.addOption(bool, "metallib_codegen", false);
-        mr_test_opts.addOption(bool, "include_test_kernels", true);
-        mr_test_opts.addOption(bool, "test_seams", false);
-        mr_test_opts.addOption(bool, "units", true);
-        const mr_test_opts_mod = mr_test_opts.createModule();
-        mr_test_opts_mod.strip = strip;
-        const mr_test_mod = b.createModule(.{
+    // Production (`test_seams = false`) metallib resolver with test/ubench kernels for `sushi-ubench`.
+    const metallib_resolve_ubench_obj: ?*std.Build.Step.Compile = if (units) blk: {
+        const mr_ub_opts = b.addOptions();
+        mr_ub_opts.addOption([]const []const u8, "archs", archs);
+        mr_ub_opts.addOption(bool, "host_tier", false);
+        mr_ub_opts.addOption(bool, "metallib_codegen", false);
+        mr_ub_opts.addOption(bool, "include_test_kernels", true);
+        mr_ub_opts.addOption(bool, "test_seams", false);
+        mr_ub_opts.addOption(bool, "units", true);
+        const mr_ub_opts_mod = mr_ub_opts.createModule();
+        mr_ub_opts_mod.strip = strip;
+        const mr_ub_mod = b.createModule(.{
             .root_source_file = b.path("src/metallib_resolve_unit.zig"),
             .target = target,
             .optimize = optimize,
             .strip = strip,
             .link_libc = true,
             .imports = &.{
-                .{ .name = "build_options", .module = mr_test_opts_mod },
+                .{ .name = "build_options", .module = mr_ub_opts_mod },
                 .{ .name = "sushi_device", .module = device_mod },
                 .{ .name = "sushi_trellis_sources", .module = trellis_sources_mod },
             },
         });
-        break :blk b.addObject(.{ .name = "metallib_resolve_test", .root_module = mr_test_mod });
+        break :blk b.addObject(.{ .name = "metallib_resolve_ubench", .root_module = mr_ub_mod });
     } else null;
 
     const units_step = b.step("units", "Compile host_http, host_cli_ops, mcp, server_api, scheduler, model_load_billing, trunk_kld, text_chat, engram, media, cooler, trellis, per-arch, bento, and metallib_resolve `.o` units (-Dunits=true) without linking");
@@ -440,6 +446,8 @@ pub fn build(b: *std.Build) void {
 
     // Unit tests — each Cooler domain compiles its own `src/tests*.zig` root so Zig's AstGen import scan
     // stays scoped to that domain, keeping all other domain binaries cache-warm across single-domain edits.
+    // Under `-Dunits=true`, all test binaries link a single shared `*_test.o` unit set (`test_seams = true`)
+    // while keeping any domain whose inline `test "..."` blocks they exercise compiled locally.
     const test_env: TestEnv = .{
         .b = b,
         .target = target,
@@ -459,12 +467,27 @@ pub fn build(b: *std.Build) void {
         .device_mod = device_mod,
         .trellis_spec_mod = trellis_spec_mod,
         .mxfp8_mod = mxfp8_mod,
-        .metallib_resolve_test_obj = metallib_resolve_test_obj,
+        .test_shared_units = test_shared_units,
     };
-    const trellis_test_mod = makeTestModule(test_env, "src/tests_trellis_host.zig", false, false, false, null).trellis;
+    const trellis_test_mod = makeTestModule(
+        test_env,
+        "src/tests_trellis_host.zig",
+        false,
+        false,
+        false,
+        null,
+        .{
+            .trellis = true,
+            .link_archs = false,
+            .link_engram = false,
+            .link_media = false,
+            .link_text_chat = false,
+            .link_trellis = false,
+        },
+    ).trellis;
     const bento_ok = bento_has_folders and bento_archs_ok;
     const encoder_mod: ?*std.Build.Module = if (bento_ok)
-        makeTestModule(test_env, "src/tests_bento_host.zig", false, false, true, null).bento.?
+        makeTestModule(test_env, "src/tests_bento_host.zig", false, false, true, null, .{ .bento_codecs = true }).bento.?
     else
         null;
 
@@ -519,14 +542,14 @@ pub fn build(b: *std.Build) void {
                 .name = encoder_host_name,
                 .root_module = enc_mod,
                 .filters = &cpu_filters,
-                .test_runner = testRunner(b),
-                .max_rss = 12 * tp.gib,
+                .test_runner = testRunnerFor(b, test_shared_units != null),
+                .max_rss = (if (test_shared_units != null) @as(u64, 4) else @as(u64, 12)) * tp.gib,
             });
             check_step.dependOn(&b.addTest(.{
                 .name = encoder_host_name,
                 .root_module = enc_mod,
                 .filters = &cpu_filters,
-                .test_runner = testRunner(b),
+                .test_runner = testRunnerFor(b, test_shared_units != null),
             }).step);
             const run = b.addRunArtifact(encoder_host);
             run.has_side_effects = true;
@@ -551,13 +574,41 @@ pub fn build(b: *std.Build) void {
         if (test_filter) |u| {
             if (!tp.hostBucketMatchesUserFilter(b, bucket, bucket_paths, sel.select, u, folders, archs)) continue;
         }
+        const use_host_shared = bucket.needs_engine_deps and test_shared_units != null;
+        const host_local_shared_cells = bucket.has_arch_bills;
+        const bucket_opts_mod = if (use_host_shared) blk: {
+            const o = addBuildOptions(b, .{ .tool = tool orelse "", .units = true }, archs, true, false, true);
+            o.addOption(bool, "unit_extern_metallib", true);
+            o.addOption(bool, "unit_local_shared_cells", host_local_shared_cells);
+            o.addOption(bool, "unit_local_cooler", true);
+            o.addOption(bool, "unit_local_trellis", true);
+            o.addOption(bool, "unit_local_text_chat", false);
+            o.addOption(bool, "unit_local_engram", true);
+            o.addOption(bool, "unit_local_media", true);
+            o.addOption(bool, "unit_local_bento_codecs", true);
+            o.addOption(bool, "unit_local_scheduler", true);
+            o.addOption(bool, "unit_local_model_load_billing", true);
+            o.addOption(bool, "unit_local_trunk_kld", true);
+            o.addOption(bool, "unit_local_server_api", true);
+            o.addOption(bool, "unit_local_host_cli_ops", true);
+            o.addOption(bool, "unit_local_mcp", true);
+            o.addOption(bool, "unit_local_dsv41", true);
+            o.addOption(bool, "unit_local_dsv41_forward", true);
+            o.addOption(bool, "unit_local_qwen4", true);
+            o.addOption(bool, "unit_local_qwen4_forward", true);
+            o.addOption(bool, "unit_local_step5", true);
+            o.addOption(bool, "unit_local_mistral5", true);
+            const om = o.createModule();
+            om.strip = strip;
+            break :blk om;
+        } else host_options_mod;
         const host_mod = b.createModule(.{
             .root_source_file = b.path(bucket.root),
             .target = target,
             .optimize = optimize,
             .strip = strip,
             .imports = &.{
-                .{ .name = "build_options", .module = host_options_mod },
+                .{ .name = "build_options", .module = bucket_opts_mod },
                 .{ .name = "engine_digest", .module = host_engine_digest_mod },
                 .{ .name = "sushi_device", .module = device_mod },
                 .{ .name = "sushi_trellis_spec", .module = trellis_spec_mod },
@@ -578,20 +629,29 @@ pub fn build(b: *std.Build) void {
             host_mod.addImport("webp", webp_abi_mod);
             host_mod.addObject(webp_obj);
             attachTpShim(host_mod, native_shims.tp);
+            if (test_shared_units) |tsu| {
+                host_mod.addObject(tsu.text_chat);
+                if (!host_local_shared_cells) host_mod.addObject(tsu.shared_cells);
+                host_mod.addObject(tsu.metallib_resolve);
+            }
         }
         linkApple(host_mod, macos_sdk_frameworks);
+        const host_runner: std.Build.Step.Compile.TestRunner = if (use_host_shared and host_local_shared_cells)
+            .{ .path = b.path("scripts/test_runner_units_local_cells.zig"), .mode = .server }
+        else
+            testRunnerFor(b, use_host_shared);
         const host_tests = b.addTest(.{
             .name = bucket.name,
             .root_module = host_mod,
             .filters = sel.filters,
-            .test_runner = testRunner(b),
-            .max_rss = bucket.compile_gib * tp.gib,
+            .test_runner = host_runner,
+            .max_rss = (if (use_host_shared) bucket.compile_gib else bucket.compile_gib * 2) * tp.gib,
         });
         check_step.dependOn(&b.addTest(.{
             .name = bucket.name,
             .root_module = host_mod,
             .filters = sel.filters,
-            .test_runner = testRunner(b),
+            .test_runner = host_runner,
         }).step);
         test_build.dependOn(&b.addInstallArtifact(host_tests, .{ .dest_dir = .{ .override = .{ .custom = "tests" } } }).step);
         const host_env: []const [2][]const u8 = &.{.{ "SUSHI_TEST_SELECT", sel.select }};
@@ -757,13 +817,14 @@ pub fn build(b: *std.Build) void {
                 d.needs_webui,
                 d.needs_bento,
                 tp.domainScopedArch(archs, d.scoped_arch),
+                domainLocalUnits(d.name),
             ).root;
             const compile = b.addTest(.{
                 .name = b.fmt("test-{s}", .{d.name}),
                 .root_module = domain_root,
                 .filters = filters.items,
-                .test_runner = testRunner(b),
-                .max_rss = d.compile_gib * tp.gib,
+                .test_runner = testRunnerFor(b, test_shared_units != null),
+                .max_rss = (if (test_shared_units != null) d.compile_gib else d.compile_gib * 2) * tp.gib,
             });
             if (d.scoped_arch == null) compile.stack_size = 32 * 1024 * 1024;
             test_build.dependOn(&b.addInstallArtifact(compile, .{ .dest_dir = .{ .override = .{ .custom = "tests" } } }).step);
@@ -802,8 +863,8 @@ pub fn build(b: *std.Build) void {
                 .name = b.fmt("test-trellis-{s}", .{area.area}),
                 .root_module = trellis_test_mod,
                 .filters = filters.items,
-                .test_runner = testRunner(b),
-                .max_rss = area.compile_gib * tp.gib,
+                .test_runner = testRunnerFor(b, test_shared_units != null),
+                .max_rss = (if (test_shared_units != null) area.compile_gib else area.compile_gib * 2) * tp.gib,
             });
             test_build.dependOn(&b.addInstallArtifact(compile, .{ .dest_dir = .{ .override = .{ .custom = "tests" } } }).step);
             var runs_any = false;
@@ -830,8 +891,8 @@ pub fn build(b: *std.Build) void {
             (if (test_filter) |u| tp.bentoMatchesUserFilter(b, u) else true);
         if (run_encoder) {
             const encoder_tests = b.addTest(.{
-                .test_runner = testRunner(b),
-                .max_rss = 12 * tp.gib,
+                .test_runner = testRunnerFor(b, test_shared_units != null),
+                .max_rss = (if (test_shared_units != null) @as(u64, 4) else @as(u64, 12)) * tp.gib,
                 .name = "test-encoder",
                 .root_module = enc_mod,
             });
@@ -895,8 +956,9 @@ pub fn build(b: *std.Build) void {
     const ubench_step = b.step("ubench", "Build zig-out/bin/sushi-ubench (always ReleaseFast): the microbenches, which no test step builds");
     ubench_step.dependOn(&install_metallib.step);
     ubench_step.dependOn(&install_ubench_metallib.step);
-    const ubench_mr_test = if (optimize == .fast) metallib_resolve_test_obj else null;
-    ubench_step.dependOn(&b.addInstallArtifact(addUbench(b, ubench_options, archs, &engine_tree, ubench_tp_shim, ubench_mr_test, target, strip_opt, macos_sdk_frameworks), .{}).step);
+    const ubench_mr = if (optimize == .fast) metallib_resolve_ubench_obj else null;
+    const ubench_su = if (optimize == .fast) shared_units else null;
+    ubench_step.dependOn(&b.addInstallArtifact(addUbench(b, ubench_options, archs, &engine_tree, ubench_tp_shim, ubench_su, ubench_mr, target, strip_opt, macos_sdk_frameworks), .{}).step);
 
     addLiteGpuTest(b, check_step, target, optimize, strip, macos_sdk_frameworks, archs, sushi_metallibs.gen_exe, test_cache);
 
@@ -1414,6 +1476,259 @@ fn addSharedUnits(b: *std.Build, cfg: SharedUnitsCfg) SharedUnits {
     };
 }
 
+/// Shared `*_test.o` compilation unit set built ONCE with `test_seams = true`,
+/// `include_test_kernels = true`, and `units = true` for all 22 test binaries (never mixed with
+/// production `SharedUnits` where `test_seams = false`).
+const TestSharedUnits = struct {
+    unit_opts_mod: *std.Build.Module,
+    shared_cells: *std.Build.Step.Compile,
+    text_chat: *std.Build.Step.Compile,
+    cooler: *std.Build.Step.Compile,
+    trellis: *std.Build.Step.Compile,
+    engram: *std.Build.Step.Compile,
+    media: *std.Build.Step.Compile,
+    bento_codecs: ?*std.Build.Step.Compile,
+    qwen4_forward: ?*std.Build.Step.Compile,
+    qwen4: ?*std.Build.Step.Compile,
+    dsv41_forward: ?*std.Build.Step.Compile,
+    dsv41: ?*std.Build.Step.Compile,
+    step5: ?*std.Build.Step.Compile,
+    mistral5: ?*std.Build.Step.Compile,
+    metallib_resolve: *std.Build.Step.Compile,
+};
+
+fn createTestUnitBuildOptions(b: *std.Build, strip: bool) *std.Build.Module {
+    const opts = b.addOptions();
+    opts.addOption(bool, "host_tier", false);
+    opts.addOption(bool, "metallib_codegen", false);
+    opts.addOption(bool, "include_test_kernels", true);
+    opts.addOption(bool, "test_seams", true);
+    opts.addOption(bool, "units", true);
+    const m = opts.createModule();
+    m.strip = strip;
+    return m;
+}
+
+/// Builds the shared `*_test.o` unit set (`test_seams = true`, `units = true`) once across all
+/// CPU cores and shares those exact `.o` objects across all test binaries (keeping inline-tested
+/// domains local per binary). Future shared runtime units (`kv_cache_io`, `expert_io_tp`,
+/// `scheduler`, `model_load_billing`, `trunk_kld`, `host_http`) wire in here identically.
+fn addTestSharedUnits(b: *std.Build, cfg: SharedUnitsCfg, archs: []const []const u8) TestSharedUnits {
+    const unit_opts_mod = createTestUnitBuildOptions(b, cfg.strip);
+
+    const shared_cells_mod = b.createModule(.{
+        .root_source_file = b.path("src/shared_cells_unit.zig"),
+        .target = cfg.target,
+        .optimize = cfg.optimize,
+        .strip = cfg.strip,
+        .link_libc = true,
+        .imports = &.{
+            .{ .name = "build_options", .module = unit_opts_mod },
+            .{ .name = "sushi_device", .module = cfg.device_mod },
+        },
+    });
+    const shared_cells_obj = b.addObject(.{ .name = "shared_cells_test", .root_module = shared_cells_mod });
+
+    const text_chat_mod = b.createModule(.{
+        .root_source_file = b.path("src/text_chat_unit.zig"),
+        .target = cfg.target,
+        .optimize = cfg.optimize,
+        .strip = cfg.strip,
+        .link_libc = true,
+        .imports = &.{
+            .{ .name = "build_options", .module = unit_opts_mod },
+        },
+    });
+    text_chat_mod.addImport("module_root", text_chat_mod);
+    const text_chat_obj = b.addObject(.{ .name = "text_chat_test", .root_module = text_chat_mod });
+
+    const cooler_mod = b.createModule(.{
+        .root_source_file = b.path("src/cooler_unit.zig"),
+        .target = cfg.target,
+        .optimize = cfg.optimize,
+        .strip = cfg.strip,
+        .link_libc = true,
+        .imports = &.{
+            .{ .name = "build_options", .module = unit_opts_mod },
+            .{ .name = "sushi_device", .module = cfg.device_mod },
+        },
+    });
+    const cooler_obj = b.addObject(.{ .name = "cooler_test", .root_module = cooler_mod });
+
+    const trellis_host_mod = b.createModule(.{
+        .root_source_file = b.path("src/trellis_unit_host.zig"),
+        .target = cfg.target,
+        .optimize = cfg.optimize,
+        .strip = cfg.strip,
+        .link_libc = true,
+        .imports = &.{
+            .{ .name = "build_options", .module = unit_opts_mod },
+            .{ .name = "sushi_device", .module = cfg.device_mod },
+            .{ .name = "sushi_trellis_spec", .module = cfg.trellis_spec_mod },
+        },
+    });
+    const trellis_unit_sources = addTrellisSourcesModule(b, unit_opts_mod, cfg.device_mod, cfg.trellis_spec_mod, cfg.target, cfg.optimize, cfg.strip);
+    const trellis_unit_mod = b.createModule(.{
+        .root_source_file = b.path("src/trellis/unit.zig"),
+        .target = cfg.target,
+        .optimize = cfg.optimize,
+        .strip = cfg.strip,
+        .link_libc = true,
+        .imports = &.{
+            .{ .name = "tensor_host", .module = trellis_host_mod },
+            .{ .name = "sushi_device", .module = cfg.device_mod },
+            .{ .name = "sushi_trellis_spec", .module = cfg.trellis_spec_mod },
+            .{ .name = "sushi_trellis_sources", .module = trellis_unit_sources },
+            .{ .name = "build_options", .module = unit_opts_mod },
+        },
+    });
+    const trellis_obj = b.addObject(.{ .name = "trellis_test", .root_module = trellis_unit_mod });
+
+    const engram_unit_mod = b.createModule(.{
+        .root_source_file = b.path("src/engram_unit.zig"),
+        .target = cfg.target,
+        .optimize = cfg.optimize,
+        .strip = cfg.strip,
+        .link_libc = true,
+        .imports = &.{
+            .{ .name = "build_options", .module = unit_opts_mod },
+            .{ .name = "sushi_device", .module = cfg.device_mod },
+            .{ .name = "sushi_trellis_spec", .module = cfg.trellis_spec_mod },
+            .{ .name = "ibv_shim", .module = cfg.tp_shim_mod },
+        },
+    });
+    engram_unit_mod.addImport("module_root", engram_unit_mod);
+    engram_unit_mod.addIncludePath(b.path("src/tp"));
+    if (cfg.macos_sdk) |sdk| engram_unit_mod.addSystemIncludePath(.{ .cwd_relative = b.fmt("{s}/usr/include", .{sdk}) });
+    _ = addTrellisClientModule(b, engram_unit_mod, cfg.device_mod, cfg.trellis_spec_mod, cfg.target, cfg.optimize, cfg.strip);
+    const engram_obj = b.addObject(.{ .name = "engram_test", .root_module = engram_unit_mod });
+
+    const media_unit_mod = b.createModule(.{
+        .root_source_file = b.path("src/media_unit.zig"),
+        .target = cfg.target,
+        .optimize = cfg.optimize,
+        .strip = cfg.strip,
+        .link_libc = true,
+        .imports = &.{
+            .{ .name = "build_options", .module = unit_opts_mod },
+            .{ .name = "stb", .module = cfg.stb_mod },
+            .{ .name = "webp", .module = cfg.webp_mod },
+            .{ .name = "sushi_device", .module = cfg.device_mod },
+            .{ .name = "sushi_trellis_spec", .module = cfg.trellis_spec_mod },
+            .{ .name = "ibv_shim", .module = cfg.tp_shim_mod },
+        },
+    });
+    media_unit_mod.addImport("module_root", media_unit_mod);
+    media_unit_mod.addIncludePath(b.path("lib"));
+    media_unit_mod.addIncludePath(b.path("src/tp"));
+    if (cfg.macos_sdk) |sdk| media_unit_mod.addSystemIncludePath(.{ .cwd_relative = b.fmt("{s}/usr/include", .{sdk}) });
+    _ = addTrellisClientModule(b, media_unit_mod, cfg.device_mod, cfg.trellis_spec_mod, cfg.target, cfg.optimize, cfg.strip);
+    const media_obj = b.addObject(.{ .name = "media_test", .root_module = media_unit_mod });
+
+    const bento_codecs_obj: ?*std.Build.Step.Compile = if (cfg.build_bento) blk: {
+        const h_mod = b.createModule(.{
+            .root_source_file = b.path("src/bento_unit_host_core.zig"),
+            .target = cfg.target,
+            .optimize = cfg.optimize,
+            .strip = cfg.strip,
+            .link_libc = true,
+            .imports = &.{
+                .{ .name = "build_options", .module = unit_opts_mod },
+                .{ .name = "sushi_device", .module = cfg.device_mod },
+                .{ .name = "sushi_trellis_spec", .module = cfg.trellis_spec_mod },
+                .{ .name = "sushi_mxfp8", .module = cfg.mxfp8_mod },
+                .{ .name = "ibv_shim", .module = cfg.tp_shim_mod },
+            },
+        });
+        h_mod.addImport("module_root", h_mod);
+        h_mod.addIncludePath(b.path("src/tp"));
+        if (cfg.macos_sdk) |sdk| h_mod.addSystemIncludePath(.{ .cwd_relative = b.fmt("{s}/usr/include", .{sdk}) });
+        const h_trellis = addTrellisClientModule(b, h_mod, cfg.device_mod, cfg.trellis_spec_mod, cfg.target, cfg.optimize, cfg.strip);
+        const m = b.createModule(.{
+            .root_source_file = b.path("src/bento/codecs_unit.zig"),
+            .target = cfg.target,
+            .optimize = cfg.optimize,
+            .strip = cfg.strip,
+            .link_libc = true,
+            .imports = &.{
+                .{ .name = "tensor_host", .module = h_mod },
+                .{ .name = "sushi_trellis", .module = h_trellis },
+                .{ .name = "sushi_device", .module = cfg.device_mod },
+                .{ .name = "sushi_trellis_spec", .module = cfg.trellis_spec_mod },
+                .{ .name = "sushi_mxfp8", .module = cfg.mxfp8_mod },
+                .{ .name = "build_options", .module = unit_opts_mod },
+            },
+        });
+        break :blk b.addObject(.{ .name = "bento_codecs_test", .root_module = m });
+    } else null;
+
+    const qwen4_obj = if (hasFolder(cfg.folders, "qwen4"))
+        addArchUnit(b, "qwen4_test", "src/qwen4_unit.zig", unit_opts_mod, cfg)
+    else
+        null;
+    const qwen4_forward_obj = if (hasFolder(cfg.folders, "qwen4"))
+        addArchUnit(b, "qwen4_forward_test", "src/qwen4_forward_unit.zig", unit_opts_mod, cfg)
+    else
+        null;
+    const dsv41_obj = if (hasFolder(cfg.folders, "dsv41"))
+        addArchUnit(b, "dsv41_test", "src/dsv41_unit.zig", unit_opts_mod, cfg)
+    else
+        null;
+    const dsv41_forward_obj = if (hasFolder(cfg.folders, "dsv41"))
+        addArchUnit(b, "dsv41_forward_test", "src/dsv41_forward_unit.zig", unit_opts_mod, cfg)
+    else
+        null;
+    const step5_obj = if (hasFolder(cfg.folders, "step5"))
+        addArchUnit(b, "step5_test", "src/step5_unit.zig", unit_opts_mod, cfg)
+    else
+        null;
+    const mistral5_obj = if (hasFolder(cfg.folders, "mistral5"))
+        addArchUnit(b, "mistral5_test", "src/mistral5_unit.zig", unit_opts_mod, cfg)
+    else
+        null;
+
+    const mr_test_opts = b.addOptions();
+    mr_test_opts.addOption([]const []const u8, "archs", archs);
+    mr_test_opts.addOption(bool, "host_tier", false);
+    mr_test_opts.addOption(bool, "metallib_codegen", false);
+    mr_test_opts.addOption(bool, "include_test_kernels", true);
+    mr_test_opts.addOption(bool, "test_seams", true);
+    mr_test_opts.addOption(bool, "units", true);
+    const mr_test_opts_mod = mr_test_opts.createModule();
+    mr_test_opts_mod.strip = cfg.strip;
+    const mr_test_mod = b.createModule(.{
+        .root_source_file = b.path("src/metallib_resolve_unit.zig"),
+        .target = cfg.target,
+        .optimize = cfg.optimize,
+        .strip = cfg.strip,
+        .link_libc = true,
+        .imports = &.{
+            .{ .name = "build_options", .module = mr_test_opts_mod },
+            .{ .name = "sushi_device", .module = cfg.device_mod },
+            .{ .name = "sushi_trellis_sources", .module = trellis_unit_sources },
+        },
+    });
+    const metallib_resolve_obj = b.addObject(.{ .name = "metallib_resolve_test", .root_module = mr_test_mod });
+
+    return .{
+        .unit_opts_mod = unit_opts_mod,
+        .shared_cells = shared_cells_obj,
+        .text_chat = text_chat_obj,
+        .cooler = cooler_obj,
+        .trellis = trellis_obj,
+        .engram = engram_obj,
+        .media = media_obj,
+        .bento_codecs = bento_codecs_obj,
+        .qwen4_forward = qwen4_forward_obj,
+        .qwen4 = qwen4_obj,
+        .dsv41_forward = dsv41_forward_obj,
+        .dsv41 = dsv41_obj,
+        .step5 = step5_obj,
+        .mistral5 = mistral5_obj,
+        .metallib_resolve = metallib_resolve_obj,
+    };
+}
+
 fn addSelectedArchObject(
     mod: *std.Build.Module,
     obj: ?*std.Build.Step.Compile,
@@ -1812,7 +2127,8 @@ fn addUbench(
     archs: []const []const u8,
     engine_tree: *const engine_digest.TreeHashes,
     tp_shim: TpShim,
-    metallib_resolve_test_obj: ?*std.Build.Step.Compile,
+    shared_units: ?SharedUnits,
+    metallib_resolve_ubench_obj: ?*std.Build.Step.Compile,
     target: std.Build.ResolvedTarget,
     strip_opt: ?bool,
     macos_sdk_frameworks: ?[]const u8,
@@ -1825,8 +2141,32 @@ fn addUbench(
         .root_source_file = stamp_run.captureStdOut(.{ .basename = "ubench_stamp.zig" }),
         .strip = ubench_strip,
     });
-    const use_mr = metallib_resolve_test_obj != null;
-    const opts_mod = if (use_mr) blk: {
+    const use_units = shared_units != null and metallib_resolve_ubench_obj != null;
+    const opts_mod = if (use_units) blk: {
+        const o = addBuildOptions(b, .{ .tool = "", .units = true }, archs, false, true, false);
+        o.addOption(bool, "unit_extern_metallib", true);
+        o.addOption(bool, "unit_local_cooler", false);
+        o.addOption(bool, "unit_local_trellis", true);
+        o.addOption(bool, "unit_local_text_chat", false);
+        o.addOption(bool, "unit_local_engram", false);
+        o.addOption(bool, "unit_local_media", false);
+        o.addOption(bool, "unit_local_bento_codecs", true);
+        o.addOption(bool, "unit_local_scheduler", true);
+        o.addOption(bool, "unit_local_model_load_billing", true);
+        o.addOption(bool, "unit_local_trunk_kld", true);
+        o.addOption(bool, "unit_local_server_api", true);
+        o.addOption(bool, "unit_local_host_cli_ops", true);
+        o.addOption(bool, "unit_local_mcp", true);
+        o.addOption(bool, "unit_local_dsv41", true);
+        o.addOption(bool, "unit_local_dsv41_forward", true);
+        o.addOption(bool, "unit_local_qwen4", true);
+        o.addOption(bool, "unit_local_qwen4_forward", true);
+        o.addOption(bool, "unit_local_step5", true);
+        o.addOption(bool, "unit_local_mistral5", true);
+        const om = o.createModule();
+        om.strip = ubench_strip;
+        break :blk om;
+    } else if (metallib_resolve_ubench_obj != null) blk: {
         const o = addBuildOptions(b, .{ .tool = "", .units = false }, archs, false, true, false);
         o.addOption(bool, "unit_extern_metallib", true);
         const om = o.createModule();
@@ -1875,7 +2215,17 @@ fn addUbench(
     }));
     linkApple(mod, macos_sdk_frameworks);
     attachTpShim(mod, tp_shim);
-    if (metallib_resolve_test_obj) |mr| mod.addObject(mr);
+    if (use_units) {
+        const su = shared_units.?;
+        mod.addObject(su.text_chat);
+        mod.addObject(su.cooler);
+        mod.addObject(su.engram);
+        mod.addObject(su.media);
+        mod.addObject(su.shared_cells);
+        mod.addObject(metallib_resolve_ubench_obj.?);
+    } else if (metallib_resolve_ubench_obj) |mr| {
+        mod.addObject(mr);
+    }
     return b.addExecutable(.{ .name = "sushi-ubench", .root_module = mod });
 }
 
@@ -1942,8 +2292,47 @@ const TestEnv = struct {
     device_mod: *std.Build.Module,
     trellis_spec_mod: *std.Build.Module,
     mxfp8_mod: *std.Build.Module,
-    metallib_resolve_test_obj: ?*std.Build.Step.Compile,
+    test_shared_units: ?TestSharedUnits,
 };
+
+/// Per-test-binary unit locality policy under `-Dunits=true`: any domain whose own inline
+/// `test "..."` blocks are exercised by this binary stays compiled locally (`true`), while every
+/// other domain links the precompiled `*_test.o` object (`test_seams = true`).
+const TestLocalUnits = struct {
+    cooler: bool = false,
+    trellis: bool = false,
+    text_chat: bool = false,
+    engram: bool = false,
+    media: bool = false,
+    bento_codecs: bool = false,
+    engine: bool = true,
+    server_api: bool = true,
+    dsv41: bool = false,
+    dsv41_forward: bool = false,
+    qwen4: bool = false,
+    qwen4_forward: bool = false,
+    step5: bool = false,
+    mistral5: bool = false,
+    link_archs: bool = true,
+    link_engram: bool = true,
+    link_media: bool = true,
+    link_text_chat: bool = true,
+    link_trellis: bool = true,
+    link_bento_codecs: bool = false,
+};
+
+fn domainLocalUnits(name: []const u8) TestLocalUnits {
+    if (std.mem.eql(u8, name, "kernels")) return .{ .cooler = true };
+    if (std.mem.eql(u8, name, "deepseek")) return .{ .dsv41 = true, .dsv41_forward = true, .link_bento_codecs = true };
+    if (std.mem.eql(u8, name, "qwen")) return .{ .qwen4 = true, .qwen4_forward = true, .engram = true };
+    if (std.mem.eql(u8, name, "step5")) return .{ .step5 = true };
+    if (std.mem.eql(u8, name, "mistral5")) return .{ .mistral5 = true };
+    if (std.mem.eql(u8, name, "load")) return .{ .engram = true };
+    if (std.mem.eql(u8, name, "server")) return .{ .media = true };
+    // Black-box / cross-domain GPU binaries (`cooler`, `cooler-requests`, `generate`, `prefix-cache`):
+    // link the full shared `*_test.o` unit set.
+    return .{};
+}
 
 const TestBundle = struct {
     root: *std.Build.Module,
@@ -1958,13 +2347,34 @@ fn makeTestModule(
     needs_webui: bool,
     needs_bento: bool,
     scoped_arch: ?[]const u8,
+    local: TestLocalUnits,
 ) TestBundle {
     const b = env.b;
-    const use_mr = env.metallib_resolve_test_obj != null;
-    const mod_archs = if (scoped_arch) |arch| b.allocator.dupe([]const u8, &.{arch}) catch @panic("OOM") else env.archs;
-    const domain_opts_mod = if (use_mr) blk: {
-        const o = addBuildOptions(b, env.opts_cfg, mod_archs, false, true, true);
+    const mod_archs = if (env.test_shared_units == null and scoped_arch != null)
+        b.allocator.dupe([]const u8, &.{scoped_arch.?}) catch @panic("OOM")
+    else
+        env.archs;
+    const domain_opts_mod = if (env.test_shared_units != null) blk: {
+        const o = addBuildOptions(b, .{ .tool = env.opts_cfg.tool, .units = true }, mod_archs, false, true, true);
         o.addOption(bool, "unit_extern_metallib", true);
+        o.addOption(bool, "unit_local_cooler", local.cooler);
+        o.addOption(bool, "unit_local_trellis", local.trellis);
+        o.addOption(bool, "unit_local_text_chat", local.text_chat);
+        o.addOption(bool, "unit_local_engram", local.engram);
+        o.addOption(bool, "unit_local_media", local.media);
+        o.addOption(bool, "unit_local_bento_codecs", local.bento_codecs);
+        o.addOption(bool, "unit_local_scheduler", local.engine);
+        o.addOption(bool, "unit_local_model_load_billing", local.engine);
+        o.addOption(bool, "unit_local_trunk_kld", local.engine);
+        o.addOption(bool, "unit_local_server_api", local.server_api);
+        o.addOption(bool, "unit_local_host_cli_ops", true);
+        o.addOption(bool, "unit_local_mcp", true);
+        o.addOption(bool, "unit_local_dsv41", local.dsv41);
+        o.addOption(bool, "unit_local_dsv41_forward", local.dsv41_forward);
+        o.addOption(bool, "unit_local_qwen4", local.qwen4);
+        o.addOption(bool, "unit_local_qwen4_forward", local.qwen4_forward);
+        o.addOption(bool, "unit_local_step5", local.step5);
+        o.addOption(bool, "unit_local_mistral5", local.mistral5);
         const m_opts = o.createModule();
         m_opts.strip = env.strip;
         break :blk m_opts;
@@ -1994,8 +2404,31 @@ fn makeTestModule(
     if (needs_version) m.addImport("version_options", env.version_options_mod);
     if (needs_webui) m.addImport("webui_generated", env.webui_mod);
     attachEngineDeps(b, m, env.webp_obj, env.native_shims, env.target, env.macos_sdk_frameworks);
-    const trellis = addTrellisModule(b, m, env.device_mod, env.trellis_spec_mod, env.target, env.optimize, env.strip);
-    if (env.metallib_resolve_test_obj) |mr| m.addObject(mr);
+    const trellis = if (env.test_shared_units != null and !local.trellis)
+        addTrellisClientModule(b, m, env.device_mod, env.trellis_spec_mod, env.target, env.optimize, env.strip)
+    else
+        addTrellisModule(b, m, env.device_mod, env.trellis_spec_mod, env.target, env.optimize, env.strip);
+    if (env.test_shared_units) |tsu| {
+        // Longest-pole-first (LPT) object registration so shared `*_test.o` heavy poles launch first.
+        if (local.link_archs) {
+            if (!local.dsv41_forward) addSelectedArchObject(m, tsu.dsv41_forward, mod_archs, "dsv41");
+            if (!local.dsv41) addSelectedArchObject(m, tsu.dsv41, mod_archs, "dsv41");
+            if (!local.qwen4_forward) addSelectedArchObject(m, tsu.qwen4_forward, mod_archs, "qwen4");
+            if (!local.qwen4) addSelectedArchObject(m, tsu.qwen4, mod_archs, "qwen4");
+            if (!local.step5) addSelectedArchObject(m, tsu.step5, mod_archs, "step5");
+            if (!local.mistral5) addSelectedArchObject(m, tsu.mistral5, mod_archs, "mistral5");
+        }
+        if (local.link_text_chat and !local.text_chat) m.addObject(tsu.text_chat);
+        if (!local.cooler) m.addObject(tsu.cooler);
+        if (local.link_trellis and !local.trellis) m.addObject(tsu.trellis);
+        if (local.link_bento_codecs and !local.bento_codecs) {
+            if (tsu.bento_codecs) |bc| m.addObject(bc);
+        }
+        if (local.link_engram and !local.engram) m.addObject(tsu.engram);
+        if (local.link_media and !local.media) m.addObject(tsu.media);
+        m.addObject(tsu.shared_cells);
+        m.addObject(tsu.metallib_resolve);
+    }
     const bento: ?*std.Build.Module = if (needs_bento) blk: {
         const bm = addBentoModule(b, m, trellis, env.device_mod, env.mxfp8_mod, env.target, env.optimize, env.strip);
         m.addImport("sushi_bento", bm);
@@ -2363,6 +2796,10 @@ fn attachTpShim(module: *std.Build.Module, tp_shim: TpShim) void {
 
 fn testRunner(b: *std.Build) std.Build.Step.Compile.TestRunner {
     return .{ .path = b.path("scripts/test_runner.zig"), .mode = .server };
+}
+
+fn testRunnerFor(b: *std.Build, use_units: bool) std.Build.Step.Compile.TestRunner {
+    return .{ .path = b.path(if (use_units) "scripts/test_runner_units.zig" else "scripts/test_runner.zig"), .mode = .server };
 }
 
 test "resolveStrip defaults to true for ReleaseFast/ReleaseSmall and honors explicit override" {

@@ -1983,15 +1983,15 @@ test "kld: a capture and a compare run on the cut Qwen pack, each pass bound at 
     } else {
         _ = unsetenv("MLX_ENABLE_TF32");
     };
-    const saved_tf32 = matmul.tf32_known;
-    const saved_test_tf32 = matmul.mlx_tf32_for_test;
+    const saved_tf32 = matmul.testPtrs().tf32_known.*;
+    const saved_test_tf32 = matmul.testPtrs().mlx_tf32_for_test.*;
     defer {
-        matmul.mlx_tf32_for_test = saved_test_tf32;
+        matmul.testPtrs().mlx_tf32_for_test.* = saved_test_tf32;
         matmul.cacheTf32ForTest(saved_tf32);
     }
     _ = unsetenv("SUSHI_ENABLE_TF32");
     _ = unsetenv("MLX_ENABLE_TF32");
-    matmul.mlx_tf32_for_test = false;
+    matmul.testPtrs().mlx_tf32_for_test.* = false;
     var tmp = t.tmpDir(.{});
     defer tmp.cleanup();
     var buf: [std.fs.max_path_bytes]u8 = undefined;

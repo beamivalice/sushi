@@ -477,8 +477,8 @@ test "row store: a reserve and a grow on the engine fill no byte, and the rows h
     const scope = mlx.engine.enter(s);
     defer scope.end();
     // Every buffer handed out holds 0xFF: a row the store hands back unwritten would read as that, never as zeros.
-    mlx.engine.poison.byte = 0xFF;
-    defer mlx.engine.poison.byte = null;
+    mlx.engine.poison.bytePtr().* = 0xFF;
+    defer mlx.engine.poison.bytePtr().* = null;
     var vals: [96 * 4]f32 = undefined;
     for (&vals, 0..) |*v, i| v.* = @floatFromInt(i + 1);
     var st = Store.init(&.{.{ .cols = 4, .dtype = .float32 }}, 16);

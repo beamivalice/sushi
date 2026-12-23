@@ -2579,9 +2579,9 @@ test "qwen4MtpForward: every error path of the MTP head forward releases its str
     try qwen4_mtp.qwen4MtpReset(xfm);
     try run.go();
     try qwen4_mtp.qwen4MtpReset(xfm);
-    mlx.fault.sites = .{ .lasts = false };
-    defer mlx.fault.sites = .{};
-    const points = try mlx.sweepPoints(allocator, &mlx.fault.sites, run, Run.go);
+    mlx.fault.sitesPtr().* = .{ .lasts = false };
+    defer mlx.fault.sitesPtr().* = .{};
+    const points = try mlx.sweepPoints(allocator, mlx.fault.sitesPtr(), run, Run.go);
     defer allocator.free(points);
 
     var errs: usize = 0;
@@ -2615,9 +2615,9 @@ test "row-axis verify: every row of a group verify is byte-identical to its solo
     const s = mlx.gpuStream();
     // Keep wide verify (>16 rows) on EXL3's serial-order decode arm so 9+9=18 matches solo byte-for-byte.
     const exl3_k = @import("sushi_trellis").kernels;
-    const prev_routed_off = exl3_k.routed_nax_off_override;
-    exl3_k.routed_nax_off_override = true;
-    defer exl3_k.routed_nax_off_override = prev_routed_off;
+    const prev_routed_off = exl3_k.routedNaxOffOverridePtr().*;
+    exl3_k.routedNaxOffOverridePtr().* = true;
+    defer exl3_k.routedNaxOffOverridePtr().* = prev_routed_off;
 
     const xfm = try sharedQwen4TestModel(std.mem.span(model_dir));
     const config = xfm.config;
@@ -2847,9 +2847,9 @@ test "N=4 rollback: rejects, partial accepts and full accept restore solo states
     const s = mlx.gpuStream();
     // Keep N=4 * S=5 = 20 rows on EXL3's serial-order decode arm so group verify matches solo byte-for-byte before & after rollback.
     const exl3_k = @import("sushi_trellis").kernels;
-    const prev_routed_off = exl3_k.routed_nax_off_override;
-    exl3_k.routed_nax_off_override = true;
-    defer exl3_k.routed_nax_off_override = prev_routed_off;
+    const prev_routed_off = exl3_k.routedNaxOffOverridePtr().*;
+    exl3_k.routedNaxOffOverridePtr().* = true;
+    defer exl3_k.routedNaxOffOverridePtr().* = prev_routed_off;
 
     const xfm = try sharedQwen4TestModel(std.mem.span(model_dir));
     const config = xfm.config;
@@ -3054,11 +3054,11 @@ test "qwen4 cooler: where the GPU grants the QSA split pass 384 threads a group,
             var want = try tokens(C, dir, prompt);
             defer want.deinit(testing.allocator);
             attn_kernels.forgetQsaGrants();
-            mlx.engine.kernel.grant_cap = 384;
-            mlx.engine.kernel.grant_cap_name = "sushi_attn_qsa256_qsplit";
+            mlx.engine.kernel.testPtrs().grant_cap.* = 384;
+            mlx.engine.kernel.testPtrs().grant_cap_name.* = "sushi_attn_qsa256_qsplit";
             defer {
-                mlx.engine.kernel.grant_cap = std.math.maxInt(usize);
-                mlx.engine.kernel.grant_cap_name = "";
+                mlx.engine.kernel.testPtrs().grant_cap.* = std.math.maxInt(usize);
+                mlx.engine.kernel.testPtrs().grant_cap_name.* = "";
             }
             var got = try tokens(C, dir, prompt);
             defer got.deinit(testing.allocator);
@@ -3465,8 +3465,8 @@ test "qwen4 plan: non-NAX without MTP routes multi-row forwards (2..9) to wide a
                 return error.TestExpectedError;
             } else |err| {
                 try testing.expect(err == error.WideFull or err == error.TensorError);
-                try testing.expect(core.refused_wide != null and core.refused_wide.?.narrow);
-                try testing.expect(core.refused_wide.?.asked > core.refused_wide.?.room);
+                try testing.expect(core.testPtrs().refused_wide.* != null and core.testPtrs().refused_wide.*.?.narrow);
+                try testing.expect(core.testPtrs().refused_wide.*.?.asked > core.testPtrs().refused_wide.*.?.room);
                 var said: [512]u8 = undefined;
                 const msg = mlx.takeError(&said) orelse "";
                 try testing.expect(std.mem.indexOf(u8, msg, "WideFull: a narrow execution's") != null);
@@ -3943,7 +3943,7 @@ test "R4P-03 qwen4 plan: wide forward with skip_lm_head=false past logits_rows r
     const pool_was = core.poolGate();
     try core.closePool(.refuse);
     defer core.closePool(pool_was) catch {};
-    const ref0 = core.pool_refusals;
+    const ref0 = core.testPtrs().pool_refusals.*;
 
     const out = try qwen4_forward.forwardQwen4With(xfm, &sl.ctx, tok_arr);
     defer _ = mlx.mlx_array_free(out);
@@ -3953,7 +3953,7 @@ test "R4P-03 qwen4 plan: wide forward with skip_lm_head=false past logits_rows r
     try t.expectEqual(@as(c_int, 1), sh[0]);
     try t.expectEqual(@as(c_int, 1), sh[1]);
     try t.expectEqual(@as(c_int, @intCast(xfm.config.vocab_size)), sh[2]);
-    try t.expectEqual(ref0, core.pool_refusals);
+    try t.expectEqual(ref0, core.testPtrs().pool_refusals.*);
 }
 
 test "R4P-02 qwen4 plan: capture_layers retains slices in fixed ring without PlanEscape (QWEN4_STQ_TINY)" {
@@ -3999,7 +3999,7 @@ test "R4P-02 qwen4 plan: capture_layers retains slices in fixed ring without Pla
     const pool_was = core.poolGate();
     try core.closePool(.refuse);
     defer core.closePool(pool_was) catch {};
-    const ref0 = core.pool_refusals;
+    const ref0 = core.testPtrs().pool_refusals.*;
 
     {
         var cap_in = mlx.mlx_array_new();
@@ -4026,7 +4026,7 @@ test "R4P-02 qwen4 plan: capture_layers retains slices in fixed ring without Pla
         try mlx.check(mlx.mlx_array_eval(cap_out[0]));
         try t.expectEqualSlices(c_int, &.{ 1, 1, hc_hidden }, mlx.getShape(cap_in));
         try t.expectEqualSlices(c_int, &.{ 1, 1, hidden }, mlx.getShape(cap_out[0]));
-        try t.expectEqual(ref0, core.pool_refusals);
+        try t.expectEqual(ref0, core.testPtrs().pool_refusals.*);
     }
 
     {
@@ -4054,7 +4054,7 @@ test "R4P-02 qwen4 plan: capture_layers retains slices in fixed ring without Pla
         try mlx.check(mlx.mlx_array_eval(cap_out[0]));
         try t.expectEqualSlices(c_int, &.{ 1, 5, hc_hidden }, mlx.getShape(cap_in));
         try t.expectEqualSlices(c_int, &.{ 1, 5, hc_hidden }, mlx.getShape(cap_out[0]));
-        try t.expectEqual(ref0, core.pool_refusals);
+        try t.expectEqual(ref0, core.testPtrs().pool_refusals.*);
     }
 
     {
@@ -4077,7 +4077,7 @@ test "R4P-02 qwen4 plan: capture_layers retains slices in fixed ring without Pla
         defer _ = mlx.mlx_array_free(tok20);
         try expectError(error.Qwen4FixedBlocksHeld, qwen4_forward.forwardQwen4With(xfm, &sl.ctx, tok20));
         try t.expect(cap_in.ctx == null);
-        try t.expectEqual(ref0, core.pool_refusals);
+        try t.expectEqual(ref0, core.testPtrs().pool_refusals.*);
     }
 }
 
@@ -4184,7 +4184,7 @@ test "851 qwen4 plan: wide region sized with M-RoPE covers live multimodal prefi
     const pool_was = core.poolGate();
     try core.closePool(.refuse);
     defer core.closePool(pool_was) catch {};
-    const ref0 = core.pool_refusals;
+    const ref0 = core.testPtrs().pool_refusals.*;
 
     var ids_buf: [64]i32 = undefined;
     for (&ids_buf, 0..) |*v, i| v.* = @intCast((i * 7 + 3) % 128);
@@ -4199,7 +4199,7 @@ test "851 qwen4 plan: wide region sized with M-RoPE covers live multimodal prefi
     };
     defer _ = mlx.mlx_array_free(out);
     try mlx.check(mlx.mlx_array_eval(out));
-    try t.expectEqual(ref0, core.pool_refusals);
+    try t.expectEqual(ref0, core.testPtrs().pool_refusals.*);
 
     sl.ctx.vision_embeddings = null;
     sl.ctx.skip_lm_head = false;
@@ -4209,5 +4209,5 @@ test "851 qwen4 plan: wide region sized with M-RoPE covers live multimodal prefi
     const suffix_out = try qwen4_forward.forwardQwen4With(xfm, &sl.ctx, suffix_arr);
     defer _ = mlx.mlx_array_free(suffix_out);
     try mlx.check(mlx.mlx_array_eval(suffix_out));
-    try t.expectEqual(ref0, core.pool_refusals);
+    try t.expectEqual(ref0, core.testPtrs().pool_refusals.*);
 }

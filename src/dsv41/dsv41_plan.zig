@@ -2072,11 +2072,14 @@ pub const BorrowMode = arena_host.BorrowMode;
 
 /// Test hook: allow `planBuild` to alias decoder slabs even on a resident load so tiny-fixture tests can
 /// exercise lent-route late-compile contracts without artificially forcing SSD streaming.
-pub var force_alias_for_test: bool = false;
+/// Stored in `state_cell` (`SharedOwned(.dsv41, ...)`) so cross-domain tests (`test-cooler`) share it with `dsv41_test.o`.
+pub inline fn forceAliasForTestPtr() *bool {
+    return &shared().force_alias_for_test;
+}
 
 /// Returns `engine` for tail-aliasing only when experts stream from SSD (`!resident`), or under a test hook.
 pub fn aliasEngineForServing(engine: ?*expert_stream.Engine) ?*expert_stream.Engine {
-    return arena_host.aliasEngineForServingWith(expert_stream.Engine, engine, force_alias_for_test);
+    return arena_host.aliasEngineForServingWith(expert_stream.Engine, engine, shared().force_alias_for_test);
 }
 
 pub fn makeArenaWithBorrow(m: *Model, p: *Plans, engine: ?*expert_stream.Engine) !void {
@@ -2504,6 +2507,7 @@ pub fn runDraftSampled(
 pub const SharedState = struct {
     group_wide_ticks_for_test: usize = 0,
     group_plan_ticks_for_test: usize = 0,
+    force_alias_for_test: bool = false,
 };
 pub const state_cell = shared_cell.SharedOwned(.dsv41, SharedState, "dsv41_plan_state", .{});
 pub inline fn shared() *SharedState {

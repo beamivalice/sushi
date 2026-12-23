@@ -230,6 +230,11 @@ pub fn recordMarker(function: []const u8, key: []const u8) void {
 /// TEST-ONLY: the process's recipes forgotten, as a new process has none; pipelines already made stay made.
 pub fn resetForTest() void {
     comptime std.debug.assert(@import("build_options").test_seams);
+    if (comptime split.call_cooler_extern) {
+        const uc = @import("../unit_call.zig");
+        const Fn = @TypeOf(resetForTest);
+        return uc.callTyped("sushi_cooler_test_reg_reset_" ++ uc.abiSigHex(Fn), Fn, .{});
+    }
     for (recorded.items) |r| freeRecipe(r);
     recorded.clearRetainingCapacity();
     recorded_index.clearRetainingCapacity();
@@ -242,6 +247,16 @@ pub fn resetForTest() void {
     for (early_markers.items) |m| freeRecipe(m);
     early_markers.clearRetainingCapacity();
     settled = false;
+}
+
+pub fn setLostForTest(n: u32) void {
+    comptime std.debug.assert(@import("build_options").test_seams);
+    if (comptime split.call_cooler_extern) {
+        const uc = @import("../unit_call.zig");
+        const Fn = @TypeOf(setLostForTest);
+        return uc.callTyped("sushi_cooler_test_reg_set_lost_" ++ uc.abiSigHex(Fn), Fn, .{n});
+    }
+    lost = n;
 }
 
 // ── Tests ──

@@ -46,6 +46,9 @@ pub const fold_gated = struct {
     pub fn foldedCount() usize {
         return call("fold_gated_foldedCount", .{});
     }
+    pub inline fn downPrepOverridePtr() *?bool {
+        return &types.testFlags().down_prep_override;
+    }
     pub fn launchCount() usize {
         return call("fold_gated_launchCount", .{});
     }
@@ -111,6 +114,37 @@ pub const kernels = struct {
     pub const laneServesRate = types.laneServesRate;
     pub fn usesPrefillArm(rows: usize) bool {
         return policy.usesPrefillArm(rows);
+    }
+    pub fn gemmGridYx(in_dim: c_int, out_dim: c_int, nwin: c_int, win: c_int) bool {
+        return call("kernels_gemmGridYx", .{ in_dim, out_dim, nwin, win });
+    }
+    pub inline fn gemmNaxFailedPtr() *bool {
+        return &types.testFlags().gemm_nax_failed;
+    }
+    pub inline fn int8PrefillForcePtr() *?bool {
+        return &types.testFlags().int8_prefill_force;
+    }
+    pub inline fn int8MoeForcePtr() *?bool {
+        return &types.testFlags().int8_moe_force;
+    }
+    pub inline fn routedNaxOffOverridePtr() *?bool {
+        return &types.testFlags().routed_nax_off_override;
+    }
+    pub inline fn prefillCallsPtr() *u64 {
+        return &types.testFlags().prefill_calls;
+    }
+    pub inline fn denseI8FastForcePtr() *?bool {
+        return &types.testFlags().dense_i8_fast_force;
+    }
+    pub inline fn denseI8DecodeCallsPtr() *usize {
+        return &types.testFlags().dense_i8_decode_calls;
+    }
+    pub fn residentGemmVariant(comptime i8_act: bool, comptime pm: bool) struct { slots: *const anyopaque, name: [:0]const u8 } {
+        comptime std.debug.assert(@import("build_options").test_seams);
+        const name = "sushi_trellis_resident_gemm" ++ (if (i8_act) "_i8" else "") ++ (if (pm) "_pm" else "");
+        if (@inComptime()) return .{ .slots = @ptrCast(name.ptr), .name = name };
+        const Fn = fn (bool, bool) *const anyopaque;
+        return .{ .slots = host.unit_call.callTyped("sushi_trellis_test_residentGemmSlots_" ++ host.unit_call.abiSigHex(Fn), Fn, .{ i8_act, pm }), .name = name };
     }
 
     pub fn activeDecode() format.Decode {
@@ -376,8 +410,36 @@ pub const project_rows = struct {
     pub const NormedRingOut = types.NormedRingOut;
     pub const Expand = types.Expand;
     pub const Counted = types.Counted;
+    pub const CountedKind = types.CountedKind;
+    pub const COUNTED_BF16_ROWS_MAX = types.COUNTED_BF16_ROWS_MAX;
     pub const Pending = types.Pending;
     pub const RowsLaunch = types.RowsLaunch;
+
+    pub inline fn naxForcePtr() *?bool {
+        return &types.testFlags().nax_force;
+    }
+    pub inline fn naxGeomForcePtr() *?NaxSplit {
+        return &types.testFlags().nax_geom_force;
+    }
+    pub fn columnRowsGeometry(in_dim: c_int, out_dim: c_int, rows: c_int, n: c_int, mode: Mode) RowsGeom {
+        return call("project_rows_columnRowsGeometry", .{ in_dim, out_dim, rows, n, mode });
+    }
+    pub fn countedKernelFits(l: RowsLaunch, g: RowsGeom, kind: CountedKind, cb: format.Codebook) bool {
+        return call("project_rows_countedKernelFits", .{ l, g, kind, cb });
+    }
+    pub fn dynRowsFits(l: RowsLaunch, g: RowsGeom, cb: format.Codebook) bool {
+        return call("project_rows_dynRowsFits", .{ l, g, cb });
+    }
+    pub fn ropeKernelFits(l: RowsLaunch, g: RowsGeom, cb: format.Codebook) bool {
+        return call("project_rows_ropeKernelFits", .{ l, g, cb });
+    }
+    pub fn columnVariant(comptime nax: bool) struct { slots: *const anyopaque, name: [:0]const u8 } {
+        comptime std.debug.assert(@import("build_options").test_seams);
+        const name = "sushi_trellis_rows" ++ (if (nax) "_nax" else "") ++ "_columns";
+        if (@inComptime()) return .{ .slots = @ptrCast(name.ptr), .name = name };
+        const Fn = fn (bool) *const anyopaque;
+        return .{ .slots = host.unit_call.callTyped("sushi_trellis_test_columnSlots_" ++ host.unit_call.abiSigHex(Fn), Fn, .{nax}), .name = name };
+    }
 
     pub fn projectRows(s: Stream, x: Arr, trellis: Arr, suh: Arr, svh: Arr, mode: Mode) anyerror!Arr {
         return call("project_rows_dispatch_projectRows", .{ s, x, trellis, suh, svh, mode });
@@ -449,6 +511,22 @@ pub const rate_groups = struct {
     pub const DecodeOpts = types.DecodeOpts;
     pub const SharedFusedOpts = types.SharedFusedOpts;
     pub const CallbackResult = types.CallbackResult;
+
+    pub inline fn preparedForcePtr() *?bool {
+        return &types.testFlags().prepared_force;
+    }
+    pub inline fn prefillChainsPtr() *u64 {
+        return &types.testFlags().prefill_chains;
+    }
+    pub fn foldLaunchCount() usize {
+        return call("rate_groups_foldLaunchCount", .{});
+    }
+    pub fn foldedCount() usize {
+        return call("rate_groups_foldedCount", .{});
+    }
+    pub fn routedNaxPrecheck(dp: policy.DecodePolicy, rows: c_int, nslots: c_int, topk: c_int, limit: c_int, has_shared: bool, has_gate: bool, has_expand: bool) bool {
+        return call("rate_groups_routedNaxPrecheck", .{ dp, rows, nslots, topk, limit, has_shared, has_gate, has_expand });
+    }
 
     pub fn moeDecode(s: Stream, x: Arr, rb: *const Ragged, slots: Arr, scores: Arr, topk: c_int, out_dtype: Dt, shared: ?Arr, gate: ?Arr) anyerror!Arr {
         return call("rate_groups_moeDecode", .{ s, x, rb, slots, scores, topk, out_dtype, shared, gate });

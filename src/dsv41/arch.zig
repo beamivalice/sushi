@@ -497,7 +497,7 @@ pub fn planBuild(xfm: Model) !void {
     const p = m.recorded.?;
     const chunk = @min(@import("../prefill_plan.zig").widestPrefillWidth(&xfm.config), p.reach);
     _ = try dsv41_plan.regionAt(m, p, chunk);
-    const alias_eng = if (xfm.config.tail_alias_wide_arena or (@import("build_options").test_seams and dsv41_plan.force_alias_for_test))
+    const alias_eng = if (xfm.config.tail_alias_wide_arena or (@import("build_options").test_seams and dsv41_plan.forceAliasForTestPtr().*))
         dsv41_plan.aliasEngineForServing(xfm.expert_stream)
     else
         null;
@@ -1361,5 +1361,5 @@ pub fn exportUpperHooks() void {
 }
 
 comptime {
-    if (!@import("build_options").host_tier) exportUpperHooks();
+    if (!@import("build_options").host_tier and @import("../shared_cell.zig").isUnitOwner(.dsv41)) exportUpperHooks();
 }

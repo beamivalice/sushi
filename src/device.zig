@@ -214,14 +214,17 @@ const DeviceState = struct {
     known: ?Profile = null,
     replaced: ?Profile = null,
 };
-/// True when this compile unit owns `device.state_cell` directly (`-Dunits=false`, tests,
-/// standalone binaries, or `shared_cells.o` under `-Dunits=true`). All other `-Dunits=true`
-/// units resolve `&storage` via `@extern("sushi_shared_device_state")`.
+/// True when this compile unit owns `device.state_cell` directly (`-Dunits=false`, monolithic
+/// tests, standalone binaries, or `shared_cells*.o` under `-Dunits=true`). All other
+/// `-Dunits=true` units (including test binaries linking `shared_cells_test.o`) resolve
+/// `&storage` via `@extern("sushi_shared_device_state")`.
 const is_state_owner: bool = blk: {
-    if (builtin.is_test) break :blk true;
     const root = @import("root");
+    if (@hasDecl(root, "sushi_test_units")) break :blk @hasDecl(root, "sushi_test_local_shared_cells");
     const units_enabled: bool = if (@hasDecl(root, "unit_split"))
         root.unit_split.units_enabled
+    else if (builtin.is_test)
+        false
     else
         @hasDecl(root, "sushi_unit");
     if (!units_enabled) break :blk true;

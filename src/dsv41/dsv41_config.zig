@@ -1094,10 +1094,10 @@ test "dsv41 forward cap: a wide forward's row term is the shape sum of its wides
     const rel_stq = try releaseStqForTest();
     const rel = try parseText(release_config);
     const trellis_kernels = @import("sushi_trellis").kernels;
-    const was_i8 = trellis_kernels.int8_prefill_force;
-    defer trellis_kernels.int8_prefill_force = was_i8;
-    const was_moe = trellis_kernels.int8_moe_force;
-    defer trellis_kernels.int8_moe_force = was_moe;
+    const was_i8 = trellis_kernels.int8PrefillForcePtr().*;
+    defer trellis_kernels.int8PrefillForcePtr().* = was_i8;
+    const was_moe = trellis_kernels.int8MoeForcePtr().*;
+    defer trellis_kernels.int8MoeForcePtr().* = was_moe;
     const Case = struct { c: *const Config, rows: u64, shapes: u64, i8_shapes: u64 };
     // At `parseText`'s arms, the served kernels'. The tiny: layer 2 (Engram, KV source and index owner) at its routed chain over six pools; its trace at three
     // pools reads these less the three spill pools. The release: layer 14 (the same roles) over ten pools (the STQ
@@ -1117,8 +1117,8 @@ test "dsv41 forward cap: a wide forward's row term is the shape sum of its wides
         {
             const nax = exl3_dev.forceMatrix(true);
             defer nax.end();
-            trellis_kernels.int8_prefill_force = true;
-            trellis_kernels.int8_moe_force = true;
+            trellis_kernels.int8PrefillForcePtr().* = true;
+            trellis_kernels.int8MoeForcePtr().* = true;
             const got_i8 = k.c.forwardCap(k.rows, k.rows) - bills_policy.BILL_MARGIN_BYTES;
             errdefer std.debug.print("{d} rows i8: shape sum {d}\n", .{ k.rows, got_i8 });
             try testing.expectEqual(k.i8_shapes, got_i8);
@@ -1126,8 +1126,8 @@ test "dsv41 forward cap: a wide forward's row term is the shape sum of its wides
         {
             const no_nax = exl3_dev.forceMatrix(false);
             defer no_nax.end();
-            trellis_kernels.int8_prefill_force = true;
-            trellis_kernels.int8_moe_force = true;
+            trellis_kernels.int8PrefillForcePtr().* = true;
+            trellis_kernels.int8MoeForcePtr().* = true;
             const got_nonax = k.c.forwardCap(k.rows, k.rows) - bills_policy.BILL_MARGIN_BYTES;
             errdefer std.debug.print("{d} rows non-nax: shape sum {d}\n", .{ k.rows, got_nonax });
             try testing.expectEqual(k.shapes, got_nonax);
@@ -1135,8 +1135,8 @@ test "dsv41 forward cap: a wide forward's row term is the shape sum of its wides
         {
             const no_nax = exl3_dev.forceMatrix(false);
             defer no_nax.end();
-            trellis_kernels.int8_prefill_force = false;
-            trellis_kernels.int8_moe_force = false;
+            trellis_kernels.int8PrefillForcePtr().* = false;
+            trellis_kernels.int8MoeForcePtr().* = false;
             const got_f16 = k.c.forwardCap(k.rows, k.rows) - bills_policy.BILL_MARGIN_BYTES;
             errdefer std.debug.print("{d} rows f16: shape sum {d}\n", .{ k.rows, got_f16 });
             try testing.expectEqual(k.shapes, got_f16);
@@ -1149,10 +1149,10 @@ test "dsv41 forward cap: a resident plan's route makes no spill pool, so its wid
     tiny.rate_groups = 3;
     var rel_stq = try releaseStqForTest();
     const trellis_kernels = @import("sushi_trellis").kernels;
-    const was_i8 = trellis_kernels.int8_prefill_force;
-    defer trellis_kernels.int8_prefill_force = was_i8;
-    const was_moe = trellis_kernels.int8_moe_force;
-    defer trellis_kernels.int8_moe_force = was_moe;
+    const was_i8 = trellis_kernels.int8PrefillForcePtr().*;
+    defer trellis_kernels.int8PrefillForcePtr().* = was_i8;
+    const was_moe = trellis_kernels.int8MoeForcePtr().*;
+    defer trellis_kernels.int8MoeForcePtr().* = was_moe;
     const Case = struct { c: *Config, rows: u64, shapes: u64, i8_shapes: u64, attn_wins_streamed: bool = false };
     const cases = [_]Case{
         .{ .c = &tiny, .rows = 512, .shapes = 18_890_752, .i8_shapes = 18_841_600, .attn_wins_streamed = true },
@@ -1167,8 +1167,8 @@ test "dsv41 forward cap: a resident plan's route makes no spill pool, so its wid
     for ([_]bool{ true, false }) |i8_on| {
         const nax = exl3_dev.forceMatrix(i8_on);
         defer nax.end();
-        trellis_kernels.int8_prefill_force = i8_on;
-        trellis_kernels.int8_moe_force = i8_on;
+        trellis_kernels.int8PrefillForcePtr().* = i8_on;
+        trellis_kernels.int8MoeForcePtr().* = i8_on;
         for (cases) |k| {
             k.c.spill_pools = true;
             const streamed = k.c.forwardCap(k.rows, k.rows) - bills_policy.BILL_MARGIN_BYTES;
@@ -1252,7 +1252,8 @@ pub fn releaseStqForTest() !Config {
         \\{"expert_quant": {"format": "stq", "k": 2.5, "codebook": "pair1", "window": 16, "codebook_table": "pair1-w16-v1", "codebook_digest": "c089b4eb"},
         \\ "trunk_quant": {"format": "stq", "k": 6, "codebook": "spec1", "window": 15, "codebook_table": "spec1-w15", "codebook_digest": "37f72431"}}
     ;
-    const parsed = try std.json.parseFromSlice(std.json.Value, testing.allocator, quant, .{});
+    const a = if (@import("builtin").is_test) testing.allocator else std.heap.c_allocator;
+    const parsed = try std.json.parseFromSlice(std.json.Value, a, quant, .{});
     defer parsed.deinit();
     if (parsed.value != .object) return error.TestUnexpectedResult;
     const blocks = parsed.value.object;
@@ -1286,7 +1287,8 @@ const stq_tiny_config =
 
 /// Test fixtures elsewhere (the server's bills) parse the release config through it.
 pub fn parseText(json: []const u8) !Config {
-    const parsed = try std.json.parseFromSlice(std.json.Value, testing.allocator, json, .{});
+    const a = if (@import("builtin").is_test) testing.allocator else std.heap.c_allocator;
+    const parsed = try std.json.parseFromSlice(std.json.Value, a, json, .{});
     defer parsed.deinit();
     const root = parsed.value.object;
     var c = try parse(root.get("text_config").?.object, root);

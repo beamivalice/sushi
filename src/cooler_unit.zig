@@ -556,17 +556,48 @@ const cooler_cells = .{
 
 fn keepShared() callconv(.c) void {
     shared_cell.keepAll(cooler_cells);
+    if (comptime @import("build_options").test_seams) tensor.test_state_cell.keep();
+}
+
+const test_fns = if (@import("build_options").test_seams) struct {
+    pub const core_ptrs = core.testPtrs;
+    pub const bind_fault_sites = core.fault.bindRemoteSites;
+    pub const kernel_ptrs = @import("tensor/kernel.zig").testPtrs;
+    pub const matmul_ptrs = matmul.testPtrs;
+    pub const reg_reset = pipeline_registry.resetForTest;
+    pub const reg_set_lost = pipeline_registry.setLostForTest;
+    pub const tl_open_path = timeline.openPathRawForTest;
+    pub const tl_close = timeline.closeForTest;
+    pub const tl_set_dispatch = timeline.setDispatchForTest;
+    pub const tensor_reset_fault_chunk = tensor.resetFaultChunkForTest;
+    pub const tensor_forget_device = tensor.forgetDeviceForTest;
+    pub const metal_queues_install = metal.TestQueues.installRaw;
+    pub const metal_queues_restore = metal.TestQueues.restoreRaw;
+    pub const metal_queues_unhealthy = metal.TestQueues.unhealthy;
+    pub const metal_queues_stall = metal.TestQueues.stall;
+    pub const core_reset_kv_offload = core.resetKvOffloadForTest;
+    pub const core_reset_suspended = core.resetSuspendedForTest;
+} else struct {};
+
+pub fn exportAll() void {
+    comptime {
+        verifyExports();
+        shared_cell.validateRegistry(cooler_cells);
+        for (cooler_cells) |Cell| {
+            _ = &Cell.keep;
+        }
+        if (unit_split.export_cooler) {
+            tensor.exportAllRouted();
+            unit_call.exportAllHashed("sushi_cooler_", fns);
+            @export(&keepShared, .{ .name = "sushi_cooler_keep_shared", .visibility = .hidden });
+            if (@import("build_options").test_seams) {
+                _ = &tensor.test_state_cell.keep;
+                unit_call.exportAllHashed("sushi_cooler_test_", test_fns);
+            }
+        }
+    }
 }
 
 comptime {
-    verifyExports();
-    shared_cell.validateRegistry(cooler_cells);
-    for (cooler_cells) |Cell| {
-        _ = &Cell.keep;
-    }
-    if (unit_split.export_cooler) {
-        tensor.exportAllRouted();
-        unit_call.exportAllHashed("sushi_cooler_", fns);
-        @export(&keepShared, .{ .name = "sushi_cooler_keep_shared", .visibility = .hidden });
-    }
+    exportAll();
 }

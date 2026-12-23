@@ -53,8 +53,12 @@ fn indexedParityStatsOn(use_cooler: bool, rate: exl3.Rate, in_dim: usize, out_di
     const slots_h = try alloc.alloc(u32, topk);
     for (slots_h, 0..) |*v, i| v.* = @intCast(i % e);
     const got_copy = blk: {
-        const prev_eng = mlx.engine.enabled;
-        defer mlx.engine.enabled = prev_eng;
+        const prev_eng = mlx.engine.isEnabled();
+        defer {
+            _ = mlx.engine.setEnabled(prev_eng);
+            mlx.engine.enabled = prev_eng;
+        }
+        _ = mlx.engine.setEnabled(use_cooler);
         mlx.engine.enabled = use_cooler;
         const s = if (use_cooler) mlx.engine.stream() else ms;
         const scope = if (use_cooler) mlx.engine.enter(s) else null;
@@ -928,9 +932,9 @@ test "exl3 a NAX GEMM source the Metal toolchain rejects is declined at the prob
     // Exercise the regression: an earlier failed dispatch may already have
     // latched NAX off, but that must not turn this capability check into a pass.
     if (!kernels.gemmNaxAvailable()) return; // the real NAX kernel needs M5-class hardware
-    const previous_failure = kernels.gemm_nax_failed;
-    defer kernels.gemm_nax_failed = previous_failure;
-    kernels.gemm_nax_failed = true;
+    const previous_failure = kernels.gemmNaxFailedPtr().*;
+    defer kernels.gemmNaxFailedPtr().* = previous_failure;
+    kernels.gemmNaxFailedPtr().* = true;
     try t.expect(kernels.gemmNaxAvailable());
     try t.expect(!kernels.gemmNaxOn());
     const real = kernels.buildNaxGemmKernel(src_f16.GEMM_NAX_SOURCE, kernel_src.naxHeader(.mul1, .w16), "sushi_trellis_k4_gemm_nax", mlx.gpuStream()) orelse return error.TestUnexpectedResult;
@@ -2951,9 +2955,9 @@ test "exl3 uniform decode short-circuits x dtype query when prepared-mid is off"
     }) |case| {
         var queries: u64 = 0;
         for (0..2) |_| {
-            const before = mlx.query_count;
+            const before = mlx.queryCount();
             const out = try kernels.moeSwigluFused(s, case.x, a[0], a[3], a[4], a[1], a[3], a[4], a[2], a[5], a[6], a[7], a[9], case.dt);
-            queries = mlx.query_count - before;
+            queries = mlx.queryCount() - before;
             defer _ = mlx.mlx_array_free(out);
             try mlx.check(mlx.mlx_array_eval(out));
         }
@@ -7274,10 +7278,10 @@ test "exl3 dense i8 fast: decode-once BM=32 BN=128 bit-exact inner and fused epi
     const alloc = t.allocator;
     const s = mlx.gpuStream();
     const prev_dec = kernels.activeDecode();
-    const prev_fast = kernels.dense_i8_fast_force;
+    const prev_fast = kernels.denseI8FastForcePtr().*;
     defer {
         kernels.setDecodeParams(prev_dec);
-        kernels.dense_i8_fast_force = prev_fast;
+        kernels.denseI8FastForcePtr().* = prev_fast;
     }
     const dec: exl3.Decode = .{ .codebook = .pair1, .window = .w16 };
     kernels.setDecodeParams(dec);
@@ -7359,11 +7363,11 @@ test "exl3 dense i8 fast: decode-once BM=32 BN=128 bit-exact inner and fused epi
 
         // 1. Enqueue unfused inner_ref, inner_fast, ref_fin, fused_contig (and fused_rm if grouped),
         //    then evaluate in ONE GPU sync instead of 4-5 serial syncs per case.
-        kernels.dense_i8_fast_force = false;
+        kernels.denseI8FastForcePtr().* = false;
         const inner_ref = try kernels.innerDenseNaxI8(s, prep, trellis);
         defer _ = mlx.mlx_array_free(inner_ref);
 
-        kernels.dense_i8_fast_force = true;
+        kernels.denseI8FastForcePtr().* = true;
         const inner_fast = try kernels.innerDenseNaxI8Fast(s, prep, trellis, null);
         defer _ = mlx.mlx_array_free(inner_fast);
 
@@ -7447,13 +7451,13 @@ test "exl3 dense i8 fast: column slices OT_STRIDE/OT_LO, bf16/f16/f32 outputs, R
     const t = std.testing;
     const alloc = t.allocator;
     const prev_eng = mlx.engine.enabled;
-    const prev_poison = mlx.engine.poison.byte;
+    const prev_poison = mlx.engine.poison.bytePtr().*;
     const prev_dec = kernels.activeDecode();
-    const prev_fast = kernels.dense_i8_fast_force;
+    const prev_fast = kernels.denseI8FastForcePtr().*;
     defer {
         kernels.setDecodeParams(prev_dec);
-        kernels.dense_i8_fast_force = prev_fast;
-        mlx.engine.poison.byte = prev_poison;
+        kernels.denseI8FastForcePtr().* = prev_fast;
+        mlx.engine.poison.bytePtr().* = prev_poison;
         mlx.engine.enabled = prev_eng;
     }
     const dec = exl3.Decode.tabled(.spec1, .w15);
@@ -7472,7 +7476,7 @@ test "exl3 dense i8 fast: column slices OT_STRIDE/OT_LO, bf16/f16/f32 outputs, R
     var prng = std.Random.DefaultPrng.init(0x7e57_d180);
     const rnd = prng.random();
     mlx.engine.enabled = true;
-    mlx.engine.poison.byte = 0xFF;
+    mlx.engine.poison.bytePtr().* = 0xFF;
     const es = mlx.engine.stream();
     const scope = mlx.engine.enter(es);
     defer scope.end();
@@ -7643,11 +7647,11 @@ test "exl3 moe_i8_bn64: multi-expert window runs with inactive SGs, KB=1..3, til
     const alloc = t.allocator;
     const moe_i8_bn64 = @import("moe_i8_bn64.zig");
     const prev_eng = mlx.engine.enabled;
-    const prev_poison = mlx.engine.poison.byte;
+    const prev_poison = mlx.engine.poison.bytePtr().*;
     const prev_dec = kernels.activeDecode();
     defer {
         kernels.setDecodeParams(prev_dec);
-        mlx.engine.poison.byte = prev_poison;
+        mlx.engine.poison.bytePtr().* = prev_poison;
         mlx.engine.enabled = prev_eng;
     }
     const dec = exl3.Decode.tabled(.spec1, .w15);
@@ -7656,7 +7660,7 @@ test "exl3 moe_i8_bn64: multi-expert window runs with inactive SGs, KB=1..3, til
     if (!kernels.int8NaxServes(dec, .{ .n = 48 }, 128)) return error.SkipZigTest;
 
     mlx.engine.enabled = true;
-    mlx.engine.poison.byte = 0xFF;
+    mlx.engine.poison.bytePtr().* = 0xFF;
     const es = mlx.engine.stream();
     const scope = mlx.engine.enter(es);
     defer scope.end();
@@ -7748,9 +7752,9 @@ test "exl3 moe_i8_bn128 sparse routing, resident bounds and grid" {
     try t.expect(!view.fits(40, 47));
     const matrix = device.forceMatrix(true);
     defer matrix.end();
-    const failed = kernels.gemm_nax_failed;
-    defer kernels.gemm_nax_failed = failed;
-    kernels.gemm_nax_failed = false;
+    const failed = kernels.gemmNaxFailedPtr().*;
+    defer kernels.gemmNaxFailedPtr().* = failed;
+    kernels.gemmNaxFailedPtr().* = false;
     try t.expect(bn.serves(view, .pack));
     try t.expect(bn.serves(view, .tile_major));
     try t.expect(!bn.serves(.{ .it = 8, .ot = 8, .ot_lo = 1 }, .tile_major));
@@ -7831,9 +7835,9 @@ test "exl3 moe_i8_bm32 and moe_i8_bn64: serves bounds, pair-major ot_lo guard, a
     const t = std.testing;
     const matrix = device.forceMatrix(true);
     defer matrix.end();
-    const failed = kernels.gemm_nax_failed;
-    defer kernels.gemm_nax_failed = failed;
-    kernels.gemm_nax_failed = false;
+    const failed = kernels.gemmNaxFailedPtr().*;
+    defer kernels.gemmNaxFailedPtr().* = failed;
+    kernels.gemmNaxFailedPtr().* = false;
 
     const ok_view: kernels.TileView = .{ .it = 16, .ot = 12, .it_lo = 8, .ot_lo = 4 };
     try t.expect(bm32.serves(ok_view, .pack));
@@ -7867,13 +7871,13 @@ test "exl3 PAIR1 NAX 3-tier parity: BM=16 BN=128, BM=32 BN=64, 8-SG 64x64, and B
     const bn64 = @import("moe_i8_bn64.zig");
     const bn128 = @import("moe_i8_bn128.zig");
     const prev_eng = mlx.engine.enabled;
-    const prev_poison = mlx.engine.poison.byte;
+    const prev_poison = mlx.engine.poison.bytePtr().*;
     const prev_dec = kernels.activeDecode();
     const prev_fast = kernels.prefill_fast_override;
     defer {
         kernels.prefill_fast_override = prev_fast;
         kernels.setDecodeParams(prev_dec);
-        mlx.engine.poison.byte = prev_poison;
+        mlx.engine.poison.bytePtr().* = prev_poison;
         mlx.engine.enabled = prev_eng;
     }
     const dec: exl3.Decode = .{ .codebook = .pair1, .window = .w16 };
@@ -7887,7 +7891,7 @@ test "exl3 PAIR1 NAX 3-tier parity: BM=16 BN=128, BM=32 BN=64, 8-SG 64x64, and B
     }
 
     mlx.engine.enabled = true;
-    mlx.engine.poison.byte = 0xFF;
+    mlx.engine.poison.bytePtr().* = 0xFF;
     const s = mlx.engine.stream();
     const scope = mlx.engine.enter(s);
     defer scope.end();

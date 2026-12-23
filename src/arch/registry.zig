@@ -14,6 +14,7 @@ const chat_vtable = @import("chat_vtable.zig");
 const vtable = @import("vtable.zig");
 const vtable_builder = @import("vtable_builder.zig");
 const loop_spec = @import("../loop_spec.zig");
+const unit_split = @import("../unit_split.zig");
 
 const archs = struct {
     pub const dsv41 = struct { const name = "dsv41"; pub const mod = @import("../dsv41/arch.zig"); pub const forward_exports = @import("../dsv41/forward_exports.zig"); pub const host_policy_exports = @import("../dsv41/forward_host_policy_exports.zig"); const chat = @import("../dsv41/dsv41_chat.zig"); const ubench = @import("../dsv41/ubench.zig"); pub const loop_catalog = @import("../dsv41/dsv41_loop.zig").catalog_entries; }; // arch:dsv41
@@ -159,13 +160,96 @@ fn registerHostAllC() callconv(.c) void {
     registerHostAll();
 }
 
+extern fn sushi_arch_chat_vtable_register_raw(ptrs: [*]const *const anyopaque, len: usize) callconv(.c) void;
+
+fn registerChatAllExternC() callconv(.c) void {
+    var ptrs: [meta.enabled.len]*const anyopaque = undefined;
+    var n: usize = 0;
+    inline for (comptime std.meta.tags(Tag)) |t| {
+        const getter = @extern(*const fn () callconv(.c) *const anyopaque, .{
+            .name = "sushi_arch_chat_vtable_" ++ @tagName(t),
+        });
+        ptrs[n] = getter();
+        n += 1;
+    }
+    sushi_arch_chat_vtable_register_raw(&ptrs, n);
+}
+
+fn registerHostOnlyAllC() callconv(.c) void {
+    const all_vtables = comptime blk: {
+        const tags = std.meta.tags(Tag);
+        var out: [tags.len]*const vtable.ArchVTable = undefined;
+        for (tags, &out) |t, *dst| {
+            dst.* = hostVtableFor(t);
+        }
+        break :blk out;
+    };
+    registerChatAllExternC();
+    vtable.registerAll(&all_vtables);
+}
+
 /// Exports CPU-only host `ArchVTable`s (no GPU forward/plan/drafter/offline codegen)
 /// for MLX-free host test roots (`test-host-bills`, `test-host-core`).
+/// When `text_chat_test.o` is linked (`unit_split.call_text_chat_extern`), chat vtables resolve
+/// from `text_chat_test.o` instead of compiling `<arch>_chat.zig` locally.
 pub fn exportHostAlways() void {
     comptime {
         exportArchHostPolicyAll();
-        @export(&registerChatAllC, .{ .name = "sushi_arch_register_chat_all", .visibility = .hidden });
-        @export(&registerHostAllC, .{ .name = "sushi_arch_register_all", .visibility = .hidden });
+        if (unit_split.call_text_chat_extern) {
+            @export(&registerChatAllExternC, .{ .name = "sushi_arch_register_chat_all", .visibility = .hidden });
+            @export(&registerHostOnlyAllC, .{ .name = "sushi_arch_register_all", .visibility = .hidden });
+        } else {
+            @export(&registerChatAllC, .{ .name = "sushi_arch_register_chat_all", .visibility = .hidden });
+            @export(&registerHostAllC, .{ .name = "sushi_arch_register_all", .visibility = .hidden });
+        }
+    }
+}
+
+fn archUnitOf(comptime tag: Tag) unit_split.Unit {
+    return @field(unit_split.Unit, @tagName(tag));
+}
+
+fn registerMixedTestAllC() callconv(.c) void {
+    var vtables: [meta.enabled.len]*const vtable.ArchVTable = undefined;
+    var n: usize = 0;
+    inline for (comptime std.meta.tags(Tag)) |t| {
+        if (comptime unit_split.isLocal(archUnitOf(t))) {
+            vtables[n] = vtableFor(t);
+        } else {
+            const getter = @extern(*const fn () callconv(.c) *const anyopaque, .{
+                .name = "sushi_arch_vtable_" ++ @tagName(t),
+            });
+            vtables[n] = @ptrCast(@alignCast(getter()));
+        }
+        n += 1;
+    }
+    if (comptime unit_split.call_text_chat_extern) {
+        registerChatAllExternC();
+    } else {
+        registerChatAll();
+    }
+    vtable.registerAll(vtables[0..n]);
+}
+
+/// Exports `sushi_arch_register_all` and `sushi_arch_register_chat_all` for `-Dunits=true` test
+/// binaries with selective local architectures (`test-deepseek`, `test-qwen`, `test-step5`,
+/// `test-mistral5`): local architectures build their `ArchVTable` and forward exports directly,
+/// while non-local architectures resolve `sushi_arch_vtable_<arch>` from their precompiled
+/// `*_test.o` units, and chat vtables resolve from `text_chat_test.o` when linked.
+pub fn exportForTestUnits() void {
+    comptime {
+        for (std.meta.tags(Tag)) |t| {
+            if (unit_split.isLocal(archUnitOf(t))) {
+                const A = @field(archs, @tagName(t));
+                if (@hasDecl(A, "forward_exports")) A.forward_exports.exportAll();
+            }
+        }
+        if (unit_split.call_text_chat_extern) {
+            @export(&registerChatAllExternC, .{ .name = "sushi_arch_register_chat_all", .visibility = .hidden });
+        } else {
+            @export(&registerChatAllC, .{ .name = "sushi_arch_register_chat_all", .visibility = .hidden });
+        }
+        @export(&registerMixedTestAllC, .{ .name = "sushi_arch_register_all", .visibility = .hidden });
     }
 }
 

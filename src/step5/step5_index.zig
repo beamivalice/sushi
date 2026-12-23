@@ -672,15 +672,15 @@ test "step5 index: probeTopk steps down threadgroup width on grant_cap=512 (M1/M
     try api.requireGpu();
     const kernel = @import("../tensor/kernel.zig");
     const was_en = api.engine.enabled;
-    const was_cap = kernel.grant_cap;
-    const was_name = kernel.grant_cap_name;
+    const was_cap = kernel.testPtrs().grant_cap.*;
+    const was_name = kernel.testPtrs().grant_cap_name.*;
     const was_sparse_tg = sparse.shared().topk_tg;
     const was_select_tg = select_tg;
     api.engine.enabled = true;
     defer {
         @import("../test_support.zig").restoreEngine(was_en);
-        kernel.grant_cap = was_cap;
-        kernel.grant_cap_name = was_name;
+        kernel.testPtrs().grant_cap.* = was_cap;
+        kernel.testPtrs().grant_cap_name.* = was_name;
         sparse.shared().topk_tg = was_sparse_tg;
         select_tg = was_select_tg;
     }
@@ -691,8 +691,8 @@ test "step5 index: probeTopk steps down threadgroup width on grant_cap=512 (M1/M
 
     sparse.shared().topk_tg = 1024;
     select_tg = null;
-    kernel.grant_cap = 512;
-    kernel.grant_cap_name = "sushi_step5_idx_select";
+    kernel.testPtrs().grant_cap.* = 512;
+    kernel.testPtrs().grant_cap_name.* = "sushi_step5_idx_select";
 
     try probeTopkChecked(s);
     try testing.expect(selectTg() <= 512);

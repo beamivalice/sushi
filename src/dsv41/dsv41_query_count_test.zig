@@ -45,9 +45,9 @@ test "dsv41 queries: a trellis trunk linear and a grouped one (DSV41_STQ_TINY)" 
         sc.rows = .{ .exact = rows > 1 };
         const x = try activations(&sc, &.{ rows, in });
         for (0..2) |_| {
-            const before = mlx.query_count;
+            const before = mlx.queryCount();
             _ = try q.apply(&sc, x);
-            got[i] = mlx.query_count - before;
+            got[i] = mlx.queryCount() - before;
         }
     }
     const g = ly.wo_a.stq.?;
@@ -56,9 +56,9 @@ test "dsv41 queries: a trellis trunk linear and a grouped one (DSV41_STQ_TINY)" 
         sc.rows = .{ .exact = rows > 1 };
         const x = try activations(&sc, &.{ og, rows, mlx.getShape(g.p.trellis)[1] * 16 });
         for (0..2) |_| {
-            const before = mlx.query_count;
+            const before = mlx.queryCount();
             _ = try g.applyGrouped(&sc, x);
-            got[i] = mlx.query_count - before;
+            got[i] = mlx.queryCount() - before;
         }
     }
     // A plain decode's one-bank launch is bound at load (`Stq.geo`, non-exact); Cooler skips redundant 2D reshapes
@@ -75,17 +75,17 @@ test "dsv41 queries: an mxfp8 trunk linear reads nothing off its weight (DSV41_T
     const x = try activations(&sc, &.{ 1, @intCast(m.cfg.dim) });
     var got: u64 = undefined;
     for (0..2) |_| {
-        const before = mlx.query_count;
+        const before = mlx.queryCount();
         _ = try m.layers[0].wq_a.apply(&sc, x);
-        got = mlx.query_count - before;
+        got = mlx.queryCount() - before;
     }
     try testing.expectEqual(@as(u64, 0), got);
 }
 
 test "dsv41 queries: the shared expert riding the routed chain (DSV41_STQ_TINY)" {
     try mlx.requireGpu();
-    exl3.rate_groups.prepared_force = true;
-    defer exl3.rate_groups.prepared_force = null;
+    exl3.rate_groups.preparedForcePtr().* = true;
+    defer exl3.rate_groups.preparedForcePtr().* = null;
     const m = try dsv41_model_test.tinyModel(try stqDir(), .{ .act = .bfloat16, .experts = false, .dspark = true }, mlx.gpuStream());
     defer m.deinit();
     const c = &m.cfg;
@@ -106,10 +106,10 @@ test "dsv41 queries: the shared expert riding the routed chain (DSV41_STQ_TINY)"
         const slots = try sc.ints(ids[0..n], &.{ rows, k });
         const w = try sc.floats(wts[0..n], &.{ rows, k });
         for (0..2) |_| {
-            const before = mlx.query_count;
+            const before = mlx.queryCount();
             const y = try dsv41_moe.stqRouted(&sc, c.expert_dec.?, @intFromFloat(c.swiglu_limit), &m.dspark.?.stq[0], x, slots, w, .{ .layer = m.sharedLayer(li, null) });
             _ = mlx.mlx_array_eval(y);
-            got[i] = mlx.query_count - before;
+            got[i] = mlx.queryCount() - before;
         }
     }
     // The whole chain of a layer: the routed picks with the shared expert riding its launches, whose lane shapes the
@@ -145,8 +145,8 @@ test "dsv41 stq: a one-bank trunk linear's launches bound at load give the shape
 
 test "dsv41 stq: the shared bank's lane read at load gives the bytes of the lane read per call (DSV41_STQ_TINY)" {
     try mlx.requireGpu();
-    exl3.rate_groups.prepared_force = true;
-    defer exl3.rate_groups.prepared_force = null;
+    exl3.rate_groups.preparedForcePtr().* = true;
+    defer exl3.rate_groups.preparedForcePtr().* = null;
     const m = try dsv41_model_test.tinyModel(try stqDir(), .{ .act = .bfloat16, .experts = false, .dspark = true }, mlx.gpuStream());
     defer m.deinit();
     const c = &m.cfg;
@@ -213,9 +213,9 @@ fn decodeTokens(env: [:0]const u8) !?[6]u64 {
     _ = mlx.mlx_array_free(try forwardIds(&xfm, &ctx, ids[0..30]));
     var out: [6]u64 = undefined;
     for (ids[30..36], &out) |t, *n| {
-        const before = mlx.query_count;
+        const before = mlx.queryCount();
         _ = mlx.mlx_array_free(try forwardIds(&xfm, &ctx, &.{t}));
-        n.* = mlx.query_count - before;
+        n.* = mlx.queryCount() - before;
     }
     return out;
 }

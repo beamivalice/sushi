@@ -4730,7 +4730,30 @@ test "Metal 4 partial progress keeps a later slot quarantined through replacemen
 pub const TestQueues = if (build_options.test_seams) struct {
     saved: Device,
 
+    pub fn installRaw(out: *TestQueues) u8 {
+        const res = install() catch |err| return switch (err) {
+            error.SkipZigTest => 1,
+            else => 2,
+        };
+        out.* = res;
+        return 0;
+    }
+
+    pub fn restoreRaw(self: *const TestQueues) void {
+        self.*.restore();
+    }
+
     pub fn install() !TestQueues {
+        if (comptime split.call_cooler_extern) {
+            const uc = @import("unit_call.zig");
+            const Fn = @TypeOf(installRaw);
+            var out: TestQueues = undefined;
+            return switch (uc.callTyped("sushi_cooler_test_metal_queues_install_" ++ uc.abiSigHex(Fn), Fn, .{&out})) {
+                0 => out,
+                1 => error.SkipZigTest,
+                else => error.MetalUnavailable,
+            };
+        }
         const live = try device();
         if (!live.metal4Active()) return error.SkipZigTest;
         const state = probeMetal4(live.raw) orelse return error.SkipZigTest;
@@ -4741,6 +4764,11 @@ pub const TestQueues = if (build_options.test_seams) struct {
     }
 
     pub fn restore(self: TestQueues) void {
+        if (comptime split.call_cooler_extern) {
+            const uc = @import("unit_call.zig");
+            const Fn = @TypeOf(restoreRaw);
+            return uc.callTyped("sushi_cooler_test_metal_queues_restore_" ++ uc.abiSigHex(Fn), Fn, .{&self});
+        }
         const used = shared;
         shared = self.saved;
         unhealthy(false);
@@ -4749,10 +4777,20 @@ pub const TestQueues = if (build_options.test_seams) struct {
     }
 
     pub fn unhealthy(value: bool) void {
+        if (comptime split.call_cooler_extern) {
+            const uc = @import("unit_call.zig");
+            const Fn = @TypeOf(unhealthy);
+            return uc.callTyped("sushi_cooler_test_metal_queues_unhealthy_" ++ uc.abiSigHex(Fn), Fn, .{value});
+        }
         gpu_unhealthy.store(value, .release);
     }
 
     pub fn stall() void {
+        if (comptime split.call_cooler_extern) {
+            const uc = @import("unit_call.zig");
+            const Fn = @TypeOf(stall);
+            return uc.callTyped("sushi_cooler_test_metal_queues_stall_" ++ uc.abiSigHex(Fn), Fn, .{});
+        }
         const state = shared.m4.?;
         state.noteStalled(@max(state.lastSubmitted(), 1));
     }

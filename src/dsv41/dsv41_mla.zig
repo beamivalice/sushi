@@ -2671,9 +2671,9 @@ test "dsv41 attnInWideShared: respects DENSE_I8_FAST_MIN_ROWS (rows=24)" {
             .tap = null,
             .profile = null,
         };
-        const c0 = exl3.kernels.dense_i8_decode_calls;
+        const c0 = exl3.kernels.denseI8DecodeCallsPtr().*;
         _ = try attnQuery(&sc, ctx, &ly, h, NARROW_ROWS);
-        try testing.expectEqual(c0, exl3.kernels.dense_i8_decode_calls);
+        try testing.expectEqual(c0, exl3.kernels.denseI8DecodeCallsPtr().*);
     }
 }
 

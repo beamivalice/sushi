@@ -1849,11 +1849,11 @@ test "WeightArena packs 200 Cooler tensors into 1 tightly-sized slab, tracks sor
     try mlx.requireGpu();
     const a = testing.allocator;
     const was_enabled = mlx.engine.enabled;
-    const was_own = mlx.engine.own_weights;
+    const was_own = mlx.engine.ownWeights();
     mlx.engine.enabled = true;
-    mlx.engine.own_weights = true;
+    mlx.engine.setOwnWeights(true);
     defer {
-        mlx.engine.own_weights = was_own;
+        mlx.engine.setOwnWeights(was_own);
         @import("test_support.zig").restoreEngine(was_enabled);
     }
     const s = mlx.engine.stream();
@@ -2783,11 +2783,11 @@ test "Weights.drop safely retires WeightArena and dedicated ownedRegion Cooler t
     try mlx.requireGpu();
     const alloc = t.allocator;
     const was_en = mlx.engine.enabled;
-    const was_own = mlx.engine.own_weights;
+    const was_own = mlx.engine.ownWeights();
     mlx.engine.enabled = true;
-    mlx.engine.own_weights = true;
+    mlx.engine.setOwnWeights(true);
     defer {
-        mlx.engine.own_weights = was_own;
+        mlx.engine.setOwnWeights(was_own);
         @import("test_support.zig").restoreEngine(was_en);
     }
     const s = mlx.engine.stream();
@@ -3049,11 +3049,11 @@ test "issue #469: isStackedStqProjection keeps fused STQ trunk weights out of sh
     //    region even while a permanent tensor loaded from the same shard stays resident in WeightArena.
     try mlx.requireGpu();
     const was_en = mlx.engine.enabled;
-    const was_own = mlx.engine.own_weights;
+    const was_own = mlx.engine.ownWeights();
     mlx.engine.enabled = true;
-    mlx.engine.own_weights = true;
+    mlx.engine.setOwnWeights(true);
     defer {
-        mlx.engine.own_weights = was_own;
+        mlx.engine.setOwnWeights(was_own);
         @import("test_support.zig").restoreEngine(was_en);
     }
     const s = mlx.engine.stream();

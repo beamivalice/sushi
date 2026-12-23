@@ -221,7 +221,7 @@ pub fn envOverrides() EnvOverrides {
         out.cache_rows = parseEnvRows(std.mem.sliceTo(p, 0));
     }
     if (comptime build_options.test_seams) {
-        if (cache_rows_override) |v| out.cache_rows = v;
+        if (cache_rows_override orelse store_types.cacheRowsOverride().*) |v| out.cache_rows = v;
     }
     return out;
 }
@@ -2583,7 +2583,7 @@ pub fn parseParThreads(raw: []const u8) ?usize {
 /// Active thread cap for multi-part Engram / PLE reads (`SUSHI_ENGRAM_THREADS` clamped `1..64`, default `64`).
 pub fn maxParThreads() usize {
     if (comptime build_options.test_seams) {
-        if (par_threads_override) |v| return std.math.clamp(v, 1, PAR_THREADS_MAX);
+        if (par_threads_override orelse store_types.parThreadsOverride().*) |v| return std.math.clamp(v, 1, PAR_THREADS_MAX);
     }
     const cached = cached_par_threads.load(.monotonic);
     if (cached != 0) return cached;
@@ -2756,6 +2756,7 @@ pub fn runMapGather(pool: ?*ReadPool, gather: *MapGather) bool {
 pub fn setFdNoCache(fd: c_int, enable: bool) void {
     if (comptime build_options.test_seams) {
         if (test_hooks.on_fcntl_nocache) |cb| cb(fd, enable);
+        if (store_types.testHooks().on_fcntl_nocache) |cb| cb(fd, enable);
     }
     if (comptime builtin.os.tag.isDarwin()) {
         _ = std.c.fcntl(fd, std.c.F.NOCACHE, @as(c_int, if (enable) 1 else 0));

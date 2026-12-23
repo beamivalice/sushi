@@ -1613,7 +1613,7 @@ test "HotPrefixCache: a partial takeover whose QSA slice fails, at any of its ca
         /// the bank onto the second, refused at the `at`-th checked call. A sweep records the donation's calls alone.
         fn donate(self: @This(), at: ?u64) !void {
             const s = mlx.gpuStream();
-            const rec = &mlx.fault.sites;
+            const rec = mlx.fault.sitesPtr();
             const recording = rec.list != null;
             if (recording) rec.paused = true;
             pc.restore_move_override = true;
@@ -1665,9 +1665,9 @@ test "HotPrefixCache: a partial takeover whose QSA slice fails, at any of its ca
         }
     };
     try (Take{ .fail_copy = true }).donate(null);
-    mlx.fault.sites = .{ .lasts = false };
-    defer mlx.fault.sites = .{};
-    const points = try mlx.sweepPoints(testing.allocator, &mlx.fault.sites, Take{}, Take.go);
+    mlx.fault.sitesPtr().* = .{ .lasts = false };
+    defer mlx.fault.sitesPtr().* = .{};
+    const points = try mlx.sweepPoints(testing.allocator, mlx.fault.sitesPtr(), Take{}, Take.go);
     defer testing.allocator.free(points);
     try testing.expect(points.len > 0);
     for (points) |k| {
@@ -2122,15 +2122,15 @@ test "sliceQsaHistoryOntoCheckpoint fails when any of its MLX calls fails" {
     defer rec.deinit(testing.allocator);
     var probe_dst = try trunk_mod.captureSsmCheckpoint(testing.allocator, &live, 17, s);
     defer probe_dst.deinit(testing.allocator);
-    mlx.fault.sites.list = &rec;
-    mlx.fault.sites.gpa = testing.allocator;
-    mlx.fault.sites.paused = false;
+    mlx.fault.sitesPtr().list = &rec;
+    mlx.fault.sitesPtr().gpa = testing.allocator;
+    mlx.fault.sitesPtr().paused = false;
     defer {
-        mlx.fault.sites.list = null;
-        mlx.fault.sites.paused = false;
+        mlx.fault.sitesPtr().list = null;
+        mlx.fault.sitesPtr().paused = false;
     }
     try sliceQsaHistoryOntoCheckpoint(&probe_dst, &src[0], 17, s);
-    mlx.fault.sites.list = null;
+    mlx.fault.sitesPtr().list = null;
     const eval_call: u64 = rec.items.len;
     try testing.expect(eval_call > 0);
 

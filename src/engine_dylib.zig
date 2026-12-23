@@ -53,16 +53,26 @@ pub fn keepUnitSharedCells() void {
     shared_all.keep();
     shared_cell.keepAll(host_cells);
     if (comptime unit_split.units_enabled) {
-        const keep_sc = @extern(*const fn () callconv(.c) void, .{ .name = "sushi_shared_cells_keep" });
-        const keep_tc = @extern(*const fn () callconv(.c) void, .{ .name = "sushi_text_chat_keep_shared" });
-        const keep_cooler = @extern(*const fn () callconv(.c) void, .{ .name = "sushi_cooler_keep_shared" });
-        const keep_scheduler = @extern(*const fn () callconv(.c) void, .{ .name = "sushi_scheduler_keep_shared" });
-        const keep_media = @extern(*const fn () callconv(.c) void, .{ .name = "sushi_media_keep_shared" });
-        keep_sc();
-        keep_tc();
-        keep_cooler();
-        keep_scheduler();
-        keep_media();
+        if (comptime !unit_split.isLocal(.shared_cells)) {
+            const keep_sc = @extern(*const fn () callconv(.c) void, .{ .name = "sushi_shared_cells_keep" });
+            keep_sc();
+        }
+        if (comptime !unit_split.isLocal(.text_chat)) {
+            const keep_tc = @extern(*const fn () callconv(.c) void, .{ .name = "sushi_text_chat_keep_shared" });
+            keep_tc();
+        }
+        if (comptime !unit_split.isLocal(.cooler)) {
+            const keep_cooler = @extern(*const fn () callconv(.c) void, .{ .name = "sushi_cooler_keep_shared" });
+            keep_cooler();
+        }
+        if (comptime !unit_split.isLocal(.scheduler)) {
+            const keep_scheduler = @extern(*const fn () callconv(.c) void, .{ .name = "sushi_scheduler_keep_shared" });
+            keep_scheduler();
+        }
+        if (comptime !unit_split.isLocal(.media)) {
+            const keep_media = @extern(*const fn () callconv(.c) void, .{ .name = "sushi_media_keep_shared" });
+            keep_media();
+        }
     }
 }
 

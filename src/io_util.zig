@@ -27,10 +27,11 @@ pub inline fn localIf(comptime enabled: bool, io: std.Io) std.Io {
     return rebindThreaded(io);
 }
 
-/// True when the active root is compiled under `-Dunits=true` (non-test).
+/// True when the active root is compiled under `-Dunits=true` (including `-Dunits=true` test binaries).
 pub fn unitsEnabled() bool {
-    if (builtin.is_test) return false;
     const root = @import("root");
+    if (@hasDecl(root, "sushi_test_units")) return true;
+    if (builtin.is_test) return false;
     if (@hasDecl(root, "unit_split")) return root.unit_split.units_enabled;
     return @hasDecl(root, "sushi_unit");
 }

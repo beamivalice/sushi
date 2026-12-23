@@ -21,13 +21,15 @@
 const std = @import("std");
 const builtin = @import("builtin");
 
-/// True when the active root is compiled under `-Dunits=true` (non-test).
+/// True when the active root is compiled under `-Dunits=true` (including test binaries that
+/// link precompiled `*_test.o` units via `root.unit_split`).
 /// Kept free of `unit_split` / `build_options` imports so standalone leaves (e.g. `sushibar`)
 /// can import `shared_cell.zig` without pulling `build_options`.
 pub fn unitsEnabled() bool {
-    if (builtin.is_test) return false;
     const root = @import("root");
+    if (@hasDecl(root, "sushi_test_units")) return true;
     if (@hasDecl(root, "unit_split")) return root.unit_split.units_enabled;
+    if (builtin.is_test) return false;
     return @hasDecl(root, "sushi_unit");
 }
 
@@ -247,8 +249,19 @@ fn hashType(h: *u64, comptime T: type, comptime depth: usize) void {
         },
         .error_set => |es| {
             if (es.error_names) |list| {
+                // Hash error names order-independently so `@typeInfo` CU-specific
+                // ordering never causes cross-unit layout-hash skew.
                 fnvMixInt(h, list.len);
-                inline for (list) |ename| fnvMixBytes(h, ename);
+                var acc_xor: u64 = 0;
+                var acc_sum: u64 = 0;
+                inline for (list) |ename| {
+                    var eh: u64 = 0xcbf29ce484222325;
+                    fnvMixBytes(&eh, ename);
+                    acc_xor ^= eh;
+                    acc_sum +%= eh;
+                }
+                fnvMixInt(h, acc_xor);
+                fnvMixInt(h, acc_sum);
             } else {
                 fnvMixBytes(h, "anyerror");
             }
@@ -317,10 +330,17 @@ pub fn isUnitOwnerFor(comptime units_enabled: bool, comptime unit_opt: anytype, 
 }
 
 /// True when the active compile unit owns cells assigned to `owner_tag`.
-/// Gated on `unitsEnabled()` so `-Dunits=false` and tests own every cell locally with zero `@extern`.
+/// Gated on `unitsEnabled()` so `-Dunits=false` and monolithic tests own every cell locally with
+/// zero `@extern`, while `-Dunits=true` test roots delegate ownership to `root.unit_split.isLocal`.
 pub fn isUnitOwner(comptime owner_tag: anytype) bool {
     if (!unitsEnabled()) return true;
     const root = @import("root");
+    if (@hasDecl(root, "sushi_test_units")) {
+        return @import("module_root").unit_split.isLocal(owner_tag);
+    }
+    if (@hasDecl(root, "unit_split") and @hasDecl(root.unit_split, "isLocal")) {
+        return root.unit_split.isLocal(owner_tag);
+    }
     if (!@hasDecl(root, "sushi_unit")) return isUnitOwnerFor(true, null, owner_tag);
     return isUnitOwnerFor(true, root.sushi_unit, owner_tag);
 }
@@ -557,13 +577,17 @@ test "shared_cell: typeIdentityHash distinguishes same-size structs with differe
 }
 
 test "shared_cell: isUnitOwner gates on unitsEnabled and isolates decentralized unit owners" {
-    // Under tests / monolithic builds (`!units_enabled`), every unit owner tag is owned locally.
-    try std.testing.expect(!unitsEnabled());
-    try std.testing.expect(isUnitOwner(.shared_cells));
-    try std.testing.expect(isUnitOwner(.host));
-    try std.testing.expect(isUnitOwner(.cooler));
-    try std.testing.expect(isUnitOwner(.scheduler));
-    try std.testing.expect(isUnitOwner(.media));
+    // Live unit ownership matches `unitsEnabled()` / `root.unit_split.isLocal`.
+    if (comptime !unitsEnabled()) {
+        try std.testing.expect(isUnitOwner(.shared_cells));
+        try std.testing.expect(isUnitOwner(.host));
+        try std.testing.expect(isUnitOwner(.cooler));
+        try std.testing.expect(isUnitOwner(.scheduler));
+        try std.testing.expect(isUnitOwner(.media));
+    } else {
+        try std.testing.expect(!isUnitOwner(.shared_cells));
+        try std.testing.expect(isUnitOwner(.host));
+    }
 
     try std.testing.expect(isUnitOwnerFor(false, .cooler, .shared_cells));
     try std.testing.expect(isUnitOwnerFor(false, .link, .host));
@@ -582,5 +606,13 @@ test "shared_cell: isUnitOwner gates on unitsEnabled and isolates decentralized 
     try std.testing.expect(isUnitOwnerFor(true, .cooler, .cooler));
     try std.testing.expect(!isUnitOwnerFor(true, .cooler, .shared_cells));
     try std.testing.expect(!isUnitOwnerFor(true, .link, .host));
-    try std.testing.expect(!isUnitOwnerFor(true, .link, .shared_cells));
+    try std.testing.expectEqual(isUnitOwnerFor(true, .link, .shared_cells), false);
+}
+
+test "shared_cell: layoutHash hashes error sets order-independently" {
+    const E1 = error{ Alpha, Beta, Gamma };
+    const E2 = error{ Gamma, Alpha, Beta };
+    const E3 = error{ Alpha, Beta, Delta };
+    try std.testing.expectEqual(layoutHash(E1), layoutHash(E2));
+    try std.testing.expect(layoutHash(E1) != layoutHash(E3));
 }

@@ -1544,7 +1544,7 @@ test "pipelines: failed store write does not publish writtenKey, and empty same 
 
     // 1. Cold load whose `write` fails (`registry.lost > 0`) must NOT remember `last` / publish `writtenKey()`.
     registry.resetForTest();
-    registry.lost = 1;
+    registry.setLostForTest(1);
     {
         var p = begin(t.allocator, t.io, tmp.dir, "", key, 0);
         defer p.deinit();
@@ -1962,7 +1962,7 @@ test "pipelines: failed, off-root, or write-error second load never contaminates
     }
     try t.expectEqual(key_a, lp.writtenKey().?);
     try manifest.setWrittenForTest(t.io, tmp.dir, key_a, @intCast(sentinel_sec));
-    registry.lost = 1;
+    registry.setLostForTest(1);
     {
         var plan_fail = lp.begin(t.allocator, t.io, tmp.dir, "", key_b, 0);
         defer plan_fail.deinit();
@@ -2222,15 +2222,15 @@ test "pipelines: takeWarmMarker, recordWarmMarker, vision markers, and addCommon
 test "addRecipeEnv invalidates manifest digest when routed_nax_off toggles" {
     const t = std.testing;
     const kernels = @import("sushi_trellis").kernels;
-    const prev = kernels.routed_nax_off_override;
-    defer kernels.routed_nax_off_override = prev;
+    const prev = kernels.routedNaxOffOverridePtr().*;
+    defer kernels.routedNaxOffOverridePtr().* = prev;
 
-    kernels.routed_nax_off_override = false;
+    kernels.routedNaxOffOverridePtr().* = false;
     var d_on: manifest.Digest = .{};
     addRecipeEnv(&d_on);
     const h_on = d_on.hex();
 
-    kernels.routed_nax_off_override = true;
+    kernels.routedNaxOffOverridePtr().* = true;
     var d_off: manifest.Digest = .{};
     addRecipeEnv(&d_off);
     try t.expect(!std.mem.eql(u8, &h_on, &d_off.hex()));

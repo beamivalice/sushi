@@ -656,9 +656,9 @@ test "dsv41 source: a repack's zero pad tensors are never kept, loaded or billed
 
 test "dsv41 source: Cooler load keeps transient vision/engram/rebuilt tensors out of resident WeightArena slabs so drop unmaps 100%" {
     try mlx.requireGpu();
-    const was_own = mlx.engine.own_weights;
-    mlx.engine.own_weights = true;
-    defer mlx.engine.own_weights = was_own;
+    const was_own = mlx.engine.ownWeights();
+    mlx.engine.setOwnWeights(true);
+    defer mlx.engine.setOwnWeights(was_own);
     mlx.engine.close();
 
     var tmp = testing.tmpDir(.{});

@@ -2,6 +2,8 @@
 // Run with: zig build test -Dmodel=step5 -Dtest-step=test-step5
 
 // src/exl3 and src/bento reach these through `tensor_host`.
+pub const unit_split = @import("unit_split.zig");
+pub const unit_call = @import("unit_call.zig");
 pub const tensor = @import("tensor.zig");
 pub const timeline = @import("timeline_trace.zig");
 pub const log = @import("log.zig");
@@ -10,9 +12,9 @@ pub const engine_backend = @import("engine_backend.zig");
 pub const scheduler_backend = @import("scheduler_backend.zig");
 pub const model_load_billing_backend = @import("model_load_billing_backend.zig");
 pub const trunk_kld_backend = @import("trunk_kld_backend.zig");
-pub const text_chat_backend = @import("text_chat_backend.zig");
-pub const engram_backend = @import("engram_backend.zig");
-pub const media_backend = @import("media_backend.zig");
+pub const text_chat_backend = if (unit_split.call_text_chat_extern) struct {} else @import("text_chat_backend.zig");
+pub const engram_backend = if (unit_split.call_engram_extern) struct {} else @import("engram_backend.zig");
+pub const media_backend = if (unit_split.call_media_extern) struct {} else @import("media_backend.zig");
 pub const arch_registry_test = @import("arch/registry.zig");
 pub const has_step5 = true;
 pub const step5_config = @import("step5/step5_config.zig");
@@ -20,11 +22,16 @@ pub const step5_census = @import("step5/step5_census.zig");
 
 comptime {
     @import("engine_digest_root.zig").exportAlways("");
-    if (@import("unit_split.zig").call_metallib_extern)
+    if (unit_split.call_metallib_extern)
         _ = &@import("sushi_device").state_cell.keep
     else
         @import("metallib_resolve_root.zig").exportAlways();
-    @import("arch/registry.zig").exportAlways();
+    if (unit_split.units_enabled) {
+        @import("test_units_host.zig").exportGpuTestHost();
+        @import("arch/registry.zig").exportForTestUnits();
+    } else {
+        @import("arch/registry.zig").exportAlways();
+    }
     _ = @import("test_rest.zig");
     _ = @import("test_note.zig");
 }

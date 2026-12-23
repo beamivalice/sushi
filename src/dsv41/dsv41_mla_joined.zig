@@ -1958,11 +1958,11 @@ test "dsv41_mla_joined: warmSpanPipelines precompiles single-split, split-K merg
         .attn_nax = nax_gate.verifyQmmNaxAvailable(),
     };
     try warmSpanPipelines(testing.allocator, s, spec);
-    const after_warm = core.pipelines;
+    const after_warm = core.testPtrs().pipelines.*;
 
     // A second warm and direct launches across splits=1, splits=2, and n=3 batched ring write must compile 0 new PSOs.
     try warmSpanPipelines(testing.allocator, s, spec);
-    try testing.expectEqual(after_warm, core.pipelines);
+    try testing.expectEqual(after_warm, core.testPtrs().pipelines.*);
 
     var sc = Scope.plain(testing.allocator, s);
     defer sc.deinit();
@@ -1994,7 +1994,7 @@ test "dsv41_mla_joined: warmSpanPipelines precompiles single-split, split-K merg
         }
         const batch = try decodeBatch(&sc, q, &slots);
         try sc_mod.evalAll(&.{batch});
-        try testing.expectEqual(after_warm, core.pipelines);
+        try testing.expectEqual(after_warm, core.testPtrs().pipelines.*);
     }
     const o1 = try attnDecodeSpanSplit(&sc, args, 1, .{ .into = sc_mod.none, .first = 0, .rows = 3 });
     const o2 = try attnDecodeSpanSplit(&sc, args, 2, .{ .into = sc_mod.none, .first = 0, .rows = 3 });
@@ -2026,7 +2026,7 @@ test "dsv41_mla_joined: warmSpanPipelines precompiles single-split, split-K merg
     };
     try testing.expect(try kvRowRingBatchInPlace(&sc, kv, w, freqs, pos, 64, 1e-6, true, &targets));
     try sc_mod.evalAll(&.{ o1, o2, o_mq, p1, p2, p_mq, upk.rows, upk.ids, r0, r1, r2 });
-    try testing.expectEqual(after_warm, core.pipelines);
+    try testing.expectEqual(after_warm, core.testPtrs().pipelines.*);
 }
 
 test "dsv41_mla_joined: unpackPicksDedup matches qat.unpackPicks bit-identically across L=2..6, overlaps, holes, and OOB" {

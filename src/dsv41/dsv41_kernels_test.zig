@@ -2153,13 +2153,13 @@ test "dsv41 topk: the load's probe launches every top-k kernel, so one the GPU g
     const saved = sel.shared().topk_tg;
     defer {
         sel.shared().topk_tg = saved;
-        mlx.engine.kernel.grant_cap = std.math.maxInt(usize);
-        mlx.engine.kernel.grant_cap_name = "";
+        mlx.engine.kernel.testPtrs().grant_cap.* = std.math.maxInt(usize);
+        mlx.engine.kernel.testPtrs().grant_cap_name.* = "";
     }
     for ([_][]const u8{ "sushi_topk_below", "sushi_topk_chunk", "sushi_topk_merge", "sushi_topk" }) |name| {
         sel.shared().topk_tg = 1024;
-        mlx.engine.kernel.grant_cap = 512;
-        mlx.engine.kernel.grant_cap_name = name;
+        mlx.engine.kernel.testPtrs().grant_cap.* = 512;
+        mlx.engine.kernel.testPtrs().grant_cap_name.* = name;
         const scope = mlx.engine.enter(mlx.engine.stream());
         defer scope.end();
         try probeTopk(mlx.engine.stream());
@@ -4289,13 +4289,13 @@ test "dsv41 markovRow and markovRowMasked: R>512, mixed T!=HT, 1D mask, all-true
         const mask_v = try wsc.zeros(&.{ci(v)}, .bool_);
         try sc_mod.evalAll(&.{ logits, head_v, embed_v, hout_v, prev_v, mask_v, cw });
 
-        const pso_before = core.pipelines;
+        const pso_before = core.testPtrs().pipelines.*;
         mlx.engine.seal(true);
         defer mlx.engine.seal(false);
         const only = try kernels.markovRow(&wsc, logits, head_v, embed_v, prev_v, hout_v, cw, 0);
         const masked = try kernels.markovRowMasked(&wsc, logits, head_v, embed_v, prev_v, hout_v, cw, 0, mask_v);
         try sc_mod.evalAll(&.{ only.row, only.conf, masked.row, masked.conf });
-        try testing.expectEqual(pso_before, core.pipelines);
+        try testing.expectEqual(pso_before, core.testPtrs().pipelines.*);
     }
 }
 
@@ -5254,15 +5254,15 @@ test "dsv41 glue fusion: hcPreNax, hcPreExNax, kvRow fast, ropeTail v4, compress
 
 test "dsv41 engram: fused engramGate and engramGateAbl match op-chain on non-4-aligned D with poison" {
     try mlx.requireGpu();
-    const was_poison = mlx.engine.poison.byte;
-    defer mlx.engine.poison.byte = was_poison;
+    const was_poison = mlx.engine.poison.bytePtr().*;
+    defer mlx.engine.poison.bytePtr().* = was_poison;
     const hc: usize = 4;
     const L: usize = 4;
     const eps: f32 = 1e-6;
     const strength: f32 = 0.75;
 
     {
-        mlx.engine.poison.byte = 0xFF;
+        mlx.engine.poison.bytePtr().* = 0xFF;
         const s = mlx.engine.stream();
         const host = mlx.engine.enter(s);
         defer host.end();
@@ -5306,12 +5306,12 @@ test "dsv41 engram: fused engramGate and engramGateAbl match op-chain on non-4-a
 test "dsv41 deephunt: KT=32 inline vs hoisted FP4 edge shapes, gateLogitsNax, hcPreNax d_steps<8, and wide NAX indexer with poison" {
     try mlx.requireGpu();
     if (!mlx.engine.matrixUnits() or !nax_gate.verifyQmmNaxAvailable()) return error.SkipZigTest;
-    const was_poison = mlx.engine.poison.byte;
+    const was_poison = mlx.engine.poison.bytePtr().*;
     const was_hoist = kernels.shared().hoist_fp4_max_nc_override;
-    mlx.engine.poison.byte = 0xFF;
+    mlx.engine.poison.bytePtr().* = 0xFF;
     defer {
         kernels.shared().hoist_fp4_max_nc_override = was_hoist;
-        mlx.engine.poison.byte = was_poison;
+        mlx.engine.poison.bytePtr().* = was_poison;
     }
 
     const s = mlx.engine.stream();

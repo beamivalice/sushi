@@ -73,12 +73,12 @@ test "dsv41 wide routed prices trunk_dec sharedGemm decoded f16 weight in fusedC
     fused_cfg.rate_groups = 1;
     const D: u64 = fused_cfg.dim;
     const I: u64 = fused_cfg.moe_inter;
-    const was_i8 = sushi_trellis.kernels.int8_prefill_force;
-    defer sushi_trellis.kernels.int8_prefill_force = was_i8;
-    const was_moe = sushi_trellis.kernels.int8_moe_force;
-    defer sushi_trellis.kernels.int8_moe_force = was_moe;
-    const was_fast = sushi_trellis.kernels.dense_i8_fast_force;
-    defer sushi_trellis.kernels.dense_i8_fast_force = was_fast;
+    const was_i8 = sushi_trellis.kernels.int8PrefillForcePtr().*;
+    defer sushi_trellis.kernels.int8PrefillForcePtr().* = was_i8;
+    const was_moe = sushi_trellis.kernels.int8MoeForcePtr().*;
+    defer sushi_trellis.kernels.int8MoeForcePtr().* = was_moe;
+    const was_fast = sushi_trellis.kernels.denseI8FastForcePtr().*;
+    defer sushi_trellis.kernels.denseI8FastForcePtr().* = was_fast;
     const expected_dec = pool_class.poolBytes(@intCast(D * I * 2));
     const expected_i8_dec = pool_class.poolBytes(@intCast(D * I));
     const min_i8: u64 = @intCast(sushi_trellis.kernels.DENSE_I8_FAST_MIN_ROWS);
@@ -88,28 +88,28 @@ test "dsv41 wide routed prices trunk_dec sharedGemm decoded f16 weight in fusedC
     {
         const nax = sushi_trellis.device.forceMatrix(true);
         defer nax.end();
-        sushi_trellis.kernels.int8_prefill_force = true;
-        sushi_trellis.kernels.dense_i8_fast_force = true;
-        sushi_trellis.kernels.int8_moe_force = false;
+        sushi_trellis.kernels.int8PrefillForcePtr().* = true;
+        sushi_trellis.kernels.denseI8FastForcePtr().* = true;
+        sushi_trellis.kernels.int8MoeForcePtr().* = false;
         try std.testing.expectEqual(expected_i8_dec, decodedSharedWeight(&fused_cfg, L, D * I));
         try std.testing.expectEqual(expected_i8_dec, decodedTrunkWeight(&fused_cfg, L, I, D, 1));
         try std.testing.expectEqual(expected_i8_dec, decodedSharedWeight(&fused_cfg, min_i8, D * I));
         try std.testing.expectEqual(@as(u64, 0), decodedSharedWeight(&fused_cfg, min_i8 - 1, D * I));
         try std.testing.expectEqual(@as(u64, 0), decodedSharedWeight(&fused_cfg, L, 2 * sushi_trellis.trunk_gemm.DECODED_MAX_WEIGHTS + 1));
-        sushi_trellis.kernels.int8_moe_force = true;
+        sushi_trellis.kernels.int8MoeForcePtr().* = true;
         try std.testing.expectEqual(expected_i8_dec, decodedSharedWeight(&fused_cfg, L, D * I));
         try std.testing.expectEqual(expected_i8_dec, decodedTrunkWeight(&fused_cfg, L, I, D, 1));
-        sushi_trellis.kernels.dense_i8_fast_force = false;
+        sushi_trellis.kernels.denseI8FastForcePtr().* = false;
         try std.testing.expectEqual(@as(u64, 0), decodedSharedWeight(&fused_cfg, L, D * I));
         try std.testing.expectEqual(@as(u64, 0), decodedTrunkWeight(&fused_cfg, L, I, D, 1));
-        sushi_trellis.kernels.dense_i8_fast_force = true;
+        sushi_trellis.kernels.denseI8FastForcePtr().* = true;
         const no_nax = sushi_trellis.device.forceMatrix(false);
         defer no_nax.end();
         try std.testing.expectEqual(expected_dec, decodedSharedWeight(&fused_cfg, L, D * I));
         try std.testing.expectEqual(expected_dec, decodedTrunkWeight(&fused_cfg, L, I, D, 1));
     }
-    sushi_trellis.kernels.int8_prefill_force = false;
-    sushi_trellis.kernels.int8_moe_force = false;
+    sushi_trellis.kernels.int8PrefillForcePtr().* = false;
+    sushi_trellis.kernels.int8MoeForcePtr().* = false;
     try std.testing.expectEqual(expected_dec, decodedSharedWeight(&fused_cfg, L, D * I));
     try std.testing.expectEqual(@as(u64, 0), decodedSharedWeight(&fused_cfg, L - 1, D * I));
     try std.testing.expectEqual(@as(u64, 0), decodedSharedWeight(&fused_cfg, L, sushi_trellis.trunk_gemm.DECODED_MAX_WEIGHTS + 1));
@@ -199,8 +199,8 @@ test "dsv41 wide bytes prices mxfp8 INT8 scratch for wq_a/wkv, wq_b, and sharedE
 
 test "dsv41 wide bytes bills decodedTrunkWeight when a trunk projection is not 128-aligned" {
     const L: u64 = @intCast(sushi_trellis.trunk_gemm.DECODED_MIN_ROWS);
-    const was_i8 = sushi_trellis.kernels.int8_prefill_force;
-    defer sushi_trellis.kernels.int8_prefill_force = was_i8;
+    const was_i8 = sushi_trellis.kernels.int8PrefillForcePtr().*;
+    defer sushi_trellis.kernels.int8PrefillForcePtr().* = was_i8;
     const nax = sushi_trellis.device.forceMatrix(true);
     defer nax.end();
 
@@ -212,7 +212,7 @@ test "dsv41 wide bytes bills decodedTrunkWeight when a trunk projection is not 1
     unaligned_o.o_groups = 1;
     unaligned_o.o_lora = 960;
     const wo_a_in: u64 = @as(u64, unaligned_o.heads) * unaligned_o.head_dim / unaligned_o.o_groups;
-    sushi_trellis.kernels.int8_prefill_force = true;
+    sushi_trellis.kernels.int8PrefillForcePtr().* = true;
     try std.testing.expectEqual(
         pool_class.poolBytes(@intCast(wo_a_in * unaligned_o.o_lora * 2)),
         decodedTrunkWeight(&unaligned_o, L, wo_a_in, unaligned_o.o_lora, unaligned_o.o_groups),
@@ -222,17 +222,17 @@ test "dsv41 wide bytes bills decodedTrunkWeight when a trunk projection is not 1
         decodedTrunkWeight(&unaligned_o, L, unaligned_o.o_lora, unaligned_o.dim, 1),
     );
     const attn_i8 = attention(&unaligned_o, 0, L, 0);
-    sushi_trellis.kernels.int8_prefill_force = false;
+    sushi_trellis.kernels.int8PrefillForcePtr().* = false;
     try std.testing.expectEqual(attention(&unaligned_o, 0, L, 0), attn_i8);
 
     // 2. Non-128-aligned `o_lora` (960) with `o_groups = 8`: `wo_a` (`out = 960`) bills 2-byte FP16 decoded weight while
     // `wo_b` (`in = 7680`, `out = 5120`, both 128-aligned) stays on INT8 and bills 1-byte decoded int8 weight (0 when dense_i8_fast is off).
     var split_o = base;
     split_o.o_lora = 960;
-    const was_fast = sushi_trellis.kernels.dense_i8_fast_force;
-    defer sushi_trellis.kernels.dense_i8_fast_force = was_fast;
-    sushi_trellis.kernels.int8_prefill_force = true;
-    sushi_trellis.kernels.dense_i8_fast_force = true;
+    const was_fast = sushi_trellis.kernels.denseI8FastForcePtr().*;
+    defer sushi_trellis.kernels.denseI8FastForcePtr().* = was_fast;
+    sushi_trellis.kernels.int8PrefillForcePtr().* = true;
+    sushi_trellis.kernels.denseI8FastForcePtr().* = true;
     const split_wo_a_in: u64 = @as(u64, split_o.heads) * split_o.head_dim / split_o.o_groups;
     try std.testing.expectEqual(
         pool_class.poolBytes(@intCast(@as(u64, split_o.heads) * split_o.head_dim * split_o.o_lora * 2)),
@@ -242,9 +242,9 @@ test "dsv41 wide bytes bills decodedTrunkWeight when a trunk projection is not 1
         pool_class.poolBytes(@intCast(@as(u64, split_o.o_groups) * split_o.o_lora * split_o.dim)),
         decodedTrunkWeight(&split_o, L, @as(u64, split_o.o_groups) * split_o.o_lora, split_o.dim, 1),
     );
-    sushi_trellis.kernels.dense_i8_fast_force = false;
+    sushi_trellis.kernels.denseI8FastForcePtr().* = false;
     try std.testing.expectEqual(@as(u64, 0), decodedTrunkWeight(&split_o, L, @as(u64, split_o.o_groups) * split_o.o_lora, split_o.dim, 1));
-    sushi_trellis.kernels.dense_i8_fast_force = was_fast;
+    sushi_trellis.kernels.denseI8FastForcePtr().* = was_fast;
 
     // 3. Non-128-aligned `moe_inter` (2240) or `dim` (5056): `sharedOpsPeak` bills FP16 `prepared` + `down_dec`.
     for ([_][2]u32{ .{ 5120, 2240 }, .{ 5056, 2304 } }) |pair| {
@@ -255,13 +255,13 @@ test "dsv41 wide bytes bills decodedTrunkWeight when a trunk projection is not 1
         const I: u64 = unaligned_s.moe_inter;
         var st: Tally = .{};
         sharedOps(&st, &unaligned_s, L);
-        sushi_trellis.kernels.int8_prefill_force = true;
+        sushi_trellis.kernels.int8PrefillForcePtr().* = true;
         const want = st.bytes + pool_class.poolBytes(@intCast(L * I * act)) + @max(
             pool_class.poolBytes(@intCast(D * I * 2)),
             pool_class.poolBytes(@intCast(L * D * act)),
         );
         try std.testing.expectEqual(want, sharedOpsPeak(&unaligned_s, L, 0, st.bytes));
-        sushi_trellis.kernels.int8_prefill_force = false;
+        sushi_trellis.kernels.int8PrefillForcePtr().* = false;
         try std.testing.expectEqual(sharedOpsPeak(&unaligned_s, L, 0, st.bytes), want);
     }
 }

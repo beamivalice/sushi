@@ -13,6 +13,7 @@ const builtin = @import("builtin");
 const build_options = @import("build_options");
 const flag_value = @import("flag_value.zig");
 const split = @import("unit_split.zig");
+const shared_cell = @import("shared_cell.zig");
 const store_call = @import("engram_store_call.zig");
 
 pub const EngramStore = @This();
@@ -863,20 +864,33 @@ pub fn preadExact(fd: std.c.fd_t, dst: []u8, offset: u64) bool {
     return localStore().preadExact(fd, dst, offset);
 }
 
-/// Test-only accessor for `engram_store.test_hooks` without statically importing `engram_store.zig`.
-pub fn testHooks() *localStore().TestHooks {
+/// Cross-unit test-only hooks/overrides owned by `engram_test.o` under `build_options.test_seams`.
+pub const TestState = struct {
+    on_fcntl_nocache: ?*const fn (fd: c_int, enable: bool) callconv(.c) void = null,
+    par_threads_override: ?usize = null,
+    cache_rows_override: ?u64 = null,
+};
+
+comptime {
+    @import("err_name.zig").assertNoRawErrors(TestState);
+}
+
+pub const test_state_cell = shared_cell.SharedOwned(.engram, TestState, "engram_store_test_state", .{});
+
+/// Test-only accessor for cross-unit `engram_store` hooks without statically importing `engram_store.zig`.
+pub fn testHooks() *TestState {
     comptime std.debug.assert(build_options.test_seams);
-    return &localStore().test_hooks;
+    return test_state_cell.get();
 }
 
 /// Test-only accessor for `engram_store.par_threads_override`.
 pub fn parThreadsOverride() *?usize {
     comptime std.debug.assert(build_options.test_seams);
-    return &localStore().par_threads_override;
+    return &test_state_cell.get().par_threads_override;
 }
 
 /// Test-only accessor for `engram_store.cache_rows_override`.
 pub fn cacheRowsOverride() *?u64 {
     comptime std.debug.assert(build_options.test_seams);
-    return &localStore().cache_rows_override;
+    return &test_state_cell.get().cache_rows_override;
 }

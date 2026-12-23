@@ -96,9 +96,9 @@ fn loadSafetensors(dir: []const u8, name: []const u8, s: mlx.mlx_stream) !model_
     defer testing.allocator.free(path);
     var w = model_weights.Weights.init(testing.allocator);
     errdefer w.deinit();
-    const was_own = mlx.engine.own_weights;
-    if (mlx.engine.active) mlx.engine.own_weights = true;
-    defer mlx.engine.own_weights = was_own;
+    const was_own = mlx.engine.ownWeights();
+    if (mlx.engine.active) mlx.engine.setOwnWeights(true);
+    defer mlx.engine.setOwnWeights(was_own);
     try model_weights.loadSafetensorsFile(testing.allocator, &w, path.ptr, s, true);
     return w;
 }

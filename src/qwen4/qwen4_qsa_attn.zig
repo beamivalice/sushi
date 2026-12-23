@@ -2540,8 +2540,8 @@ test "qsa batched slots Cooler parity, KVCache.updatePacked kv_cap, and sealed z
     try settleQsaAttnWidth(es, &cfg, kv_cfg);
 
     const core = @import("../tensor/core.zig");
-    const was_sealed = core.sealed;
-    defer core.sealed = was_sealed;
+    const was_sealed = core.testPtrs().sealed.*;
+    defer core.testPtrs().sealed.* = was_sealed;
 
     var prng = std.Random.DefaultPrng.init(0x51a77);
     const rnd = prng.random();
@@ -2562,7 +2562,7 @@ test "qsa batched slots Cooler parity, KVCache.updatePacked kv_cap, and sealed z
         .{ .n = 8, .ql = 8, .adaptive = false, .dense_heads = 24 },
         .{ .n = 5, .ql = 1, .adaptive = true, .dense_heads = 16 },
     }) |tc| {
-        core.sealed = false;
+        core.testPtrs().sealed.* = false;
         const dense = tc.dense_heads != 0;
         const hq: c_int = if (dense) tc.dense_heads else 16;
         const cache_cfg = if (dense) KVQuantConfig.dense else kv_cfg;
@@ -2653,7 +2653,7 @@ test "qsa batched slots Cooler parity, KVCache.updatePacked kv_cap, and sealed z
         try mlx.check(mlx.mlx_concatenate_axis(&b_warm, bvec, 0, es));
         try mlx.check(mlx.mlx_array_eval(b_warm));
 
-        core.sealed = true;
+        core.testPtrs().sealed.* = true;
         const late_before = mlx.engine.latePipelines();
         const bat = (try qsaBatchedSlotsAttn(es, q_bat, views[0..tc.n], blks_e[0..tc.n], ratio, scale, tc.adaptive)) orelse return error.SlotsDeclined;
         defer _ = mlx.mlx_array_free(bat);
@@ -4344,11 +4344,11 @@ test "qsa sparse attn: loader simdgroup ladder scales inversely with grid size a
     attn_kernels.forgetQsaGrants();
     defer attn_kernels.forgetQsaGrants();
     defer {
-        mlx.engine.kernel.grant_cap = std.math.maxInt(usize);
-        mlx.engine.kernel.grant_cap_name = "";
+        mlx.engine.kernel.testPtrs().grant_cap.* = std.math.maxInt(usize);
+        mlx.engine.kernel.testPtrs().grant_cap_name.* = "";
     }
-    mlx.engine.kernel.grant_cap = 384;
-    mlx.engine.kernel.grant_cap_name = "sushi_attn_qsa256_qsplit";
+    mlx.engine.kernel.testPtrs().grant_cap.* = 384;
+    mlx.engine.kernel.testPtrs().grant_cap_name.* = "sushi_attn_qsa256_qsplit";
     var cfg: model_mod.ModelConfig = .{};
     cfg.head_dim = 256;
     cfg.num_attention_heads = 16;
@@ -4386,10 +4386,10 @@ test "qsa sparse attn: loader simdgroup ladder scales inversely with grid size a
         if (w < FUSED256_MIN_Q_LEN) stacked[i] = try trunk_mod.Trunk.concatAxis0(s, &.{ qws[i], qws[i] });
     }
     var views4 = [_]DenseKVView{ view4, view4 };
-    const was_sealed = core.sealed;
-    core.sealed = true;
+    const was_sealed = core.testPtrs().sealed.*;
+    core.testPtrs().sealed.* = true;
     defer {
-        core.sealed = was_sealed;
+        core.testPtrs().sealed.* = was_sealed;
         mlx.engine.late_names.clear();
     }
     const late0 = mlx.engine.latePipelines();
