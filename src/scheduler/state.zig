@@ -379,6 +379,12 @@ pub const Scheduler = struct {
         return if (model.prefix_cache) |*hc| hc else null;
     }
 
+    /// Rebinds `self.io` onto the caller compile unit's `std.Io.Threaded` vtable under `-Dunits=true`
+    /// without mutating the concurrently shared `Scheduler.io` field.
+    pub inline fn localIo(self: *const Scheduler) std.Io {
+        return io_util.local(self.io);
+    }
+
     pub fn beginModelLoad(self: *Scheduler) void {
         self.drafter_block_size = 0;
     }

@@ -6424,3 +6424,48 @@ test "settings api: a toggle reaches the loops at once, and a pinning flag keeps
     _ = settings_api.applyUpdateCheck(&locks, "pack_update_check", .{ .bool = true });
     try testing.expect(!host_http_call.packUpdateAutoOn());
 }
+
+test "model_load_billing.o ensureLoaded rebinds sch.io so missing dir reports FileNotFound" {
+    if (comptime !split.units_enabled) return;
+
+    var reg = try @import("model_registry.zig").ModelRegistry.init(testing.allocator, io, null, 1, 0, null);
+    defer reg.deinit();
+    var sch = scheduler_mod.Scheduler.initForTest(io, testing.allocator);
+    sch.registry = reg;
+
+    _ = try reg.registerStub("sh20-missing-dir", "/tmp/sushi_definitely_missing_dir_sh20_999999", 0);
+    var rep_missing: scheduler_mod.LoadReport = .{};
+    const res_missing = sch.ensureLoaded("sh20-missing-dir", &rep_missing);
+    const missing_failed = rep_missing.failed.get() orelse "(none)";
+    if (res_missing) |lm| {
+        sch.release(lm);
+        return error.TestExpectedError;
+    } else |_| {
+        try testing.expectEqualStrings("FileNotFound", missing_failed);
+    }
+}
+
+test "model_load_billing.o ensureLoaded rebinds sch.io so params.json-only fallback runs" {
+    if (comptime !split.units_enabled) return;
+
+    var reg = try @import("model_registry.zig").ModelRegistry.init(testing.allocator, io, null, 1, 0, null);
+    defer reg.deinit();
+    var sch = scheduler_mod.Scheduler.initForTest(io, testing.allocator);
+    sch.registry = reg;
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "params.json", .data = "{invalid_json_sentinel" });
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const tmp_abs = path_buf[0..try tmp.dir.realPath(io, &path_buf)];
+    _ = try reg.registerStub("sh20-params-only", tmp_abs, 0);
+    var rep_params: scheduler_mod.LoadReport = .{};
+    const res_params = sch.ensureLoaded("sh20-params-only", &rep_params);
+    const params_failed = rep_params.failed.get() orelse "(none)";
+    if (res_params) |lm| {
+        sch.release(lm);
+        return error.TestExpectedError;
+    } else |_| {
+        try testing.expectEqualStrings("SyntaxError", params_failed);
+    }
+}

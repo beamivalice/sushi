@@ -1,6 +1,7 @@
 //! Streaming expert geometry inspection, RAM-default & total-memory budget solving, preflight
 //! memory settling, and resident/assistant cold-load billing.
 const std = @import("std");
+const io_util = @import("../io_util.zig");
 const settings = @import("settings.zig");
 const test_note = @import("../test_note.zig");
 const server_state = @import("../runtime_state.zig");
@@ -73,7 +74,7 @@ pub const PreflightReader = struct {
         return got.bytes;
     }
     pub fn sleep(r: *PreflightReader, ms: u64) void {
-        std.Io.sleep(r.io, .fromMilliseconds(@intCast(ms)), .real) catch {};
+        std.Io.sleep(io_util.local(r.io), .fromMilliseconds(@intCast(ms)), .real) catch {};
     }
     pub fn freeRamBinds(r: *PreflightReader) bool {
         return r.last.?.bound() == .free_ram;

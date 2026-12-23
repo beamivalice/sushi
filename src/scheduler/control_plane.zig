@@ -366,8 +366,9 @@ pub fn reviseHotCacheBudgets(target: BudgetReviseTarget) void {
     var picked: ReadyModelList = .{};
     defer picked.deinit();
     {
-        target.residency.registry.mutex.lockUncancelable(target.residency.io);
-        defer target.residency.registry.mutex.unlock(target.residency.io);
+        const io = io_util.local(target.residency.io);
+        target.residency.registry.mutex.lockUncancelable(io);
+        defer target.residency.registry.mutex.unlock(io);
         picked.captureLocked(target.residency.registry, isReadyModel);
     }
     for ([_]bool{ false, true }) |current_pass| {
@@ -399,9 +400,10 @@ pub fn reviseHotCacheBudgets(target: BudgetReviseTarget) void {
 
 /// Republishes RAM hot-cache gauges, SSD tier stats, and (when `--metrics` is active) cached session rows.
 pub fn publishHotCacheResidency(target: ResidencyTarget) void {
-    cache_stats.shared().process.setHotBytes(publishModelGaugesWith(target.io, target.registry, target.parked_beside_live));
-    publishDiskStats(target.io, target.registry, target.storage, target.tiers_declined);
-    if (target.metrics != null) publishCachedSessionsWith(target.io, target.registry, target.digest_mu, target.cached_sessions, target.cached_session_count, target.append_seated_sessions);
+    const io = io_util.local(target.io);
+    cache_stats.shared().process.setHotBytes(publishModelGaugesWith(io, target.registry, target.parked_beside_live));
+    publishDiskStats(io, target.registry, target.storage, target.tiers_declined);
+    if (target.metrics != null) publishCachedSessionsWith(io, target.registry, target.digest_mu, target.cached_sessions, target.cached_session_count, target.append_seated_sessions);
 }
 
 /// Every model's `hot_gauge` from its own cache, none for a model that is not ready; returns ready models' sum.
@@ -598,7 +600,7 @@ pub fn rearmDeclinedTiers(
     if (!rearmCheckDue(rearm, tiers_declined)) return;
     const forced = rearm.forced.swap(false, .acq_rel);
     const registry = revise_target.residency.registry;
-    const io = revise_target.residency.io;
+    const io = io_util.local(revise_target.residency.io);
     var found: ReadyModelList = .{};
     defer found.deinit();
     {

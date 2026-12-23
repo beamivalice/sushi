@@ -1,6 +1,7 @@
 // Config parsing, JSON overrides, YaRN overlay, and processor/generation defaults extracted from model.zig.
 
 const std = @import("std");
+const io_util = @import("io_util.zig");
 const log = @import("log.zig");
 const rope_facts = @import("rope_facts.zig");
 const expert_quant = @import("expert_quant.zig");
@@ -16,8 +17,9 @@ const QuantMode = model.QuantMode;
 /// The config.json bytes of `model_dir` parsed under the per-model settings: the YaRN factor saved for it shapes the
 /// parse here, so a load and the discovery stub (the advertised context) cannot read different RoPEs.
 pub fn parseConfigText(io: std.Io, allocator: std.mem.Allocator, model_dir: []const u8, content: []const u8) !ModelConfig {
+    const local_io = io_util.local(io);
     var buf: [std.fs.max_path_bytes]u8 = undefined;
-    var settings = model_settings_mod.load(allocator, io, model_settings_mod.defaultPath(&buf));
+    var settings = model_settings_mod.load(allocator, local_io, model_settings_mod.defaultPath(&buf));
     defer settings.deinit();
     const saved = settings.lookup(model_dir);
     var config = try parseConfigFromJsonFor(allocator, content, saved.yarn_factor);
@@ -30,23 +32,24 @@ pub fn parseConfigText(io: std.Io, allocator: std.mem.Allocator, model_dir: []co
 }
 
 pub fn parseConfig(io: std.Io, allocator: std.mem.Allocator, model_dir: []const u8) !ModelConfig {
+    const local_io = io_util.local(io);
     const path = try std.fmt.allocPrint(allocator, "{s}/config.json", .{model_dir});
     defer allocator.free(path);
 
-    const file = std.Io.Dir.openFileAbsolute(io, path, .{}) catch |err| blk: {
+    const file = std.Io.Dir.openFileAbsolute(local_io, path, .{}) catch |err| blk: {
         if (err != error.FileNotFound) return err;
         const params_path = try std.fmt.allocPrint(allocator, "{s}/params.json", .{model_dir});
         defer allocator.free(params_path);
-        break :blk try std.Io.Dir.openFileAbsolute(io, params_path, .{});
+        break :blk try std.Io.Dir.openFileAbsolute(local_io, params_path, .{});
     };
-    defer file.close(io);
+    defer file.close(local_io);
 
     var read_buf: [4096]u8 = undefined;
-    var reader_state = file.reader(io, &read_buf);
+    var reader_state = file.reader(local_io, &read_buf);
     const content = try reader_state.interface.allocRemaining(allocator, .limited(10 * 1024 * 1024));
     defer allocator.free(content);
 
-    var config = try parseConfigText(io, allocator, model_dir, content);
+    var config = try parseConfigText(local_io, allocator, model_dir, content);
     errdefer config.deinit(allocator);
     config.overrides.memory_budget_tenths = 0;
     config.overrides.weight_budget_tenths = 0;
@@ -59,7 +62,7 @@ pub fn parseConfig(io: std.Io, allocator: std.mem.Allocator, model_dir: []const 
     if (config.supportsExpertStreaming()) {
         const layers: u16 = std.math.cast(u16, config.num_hidden_layers) orelse return error.InvalidQwen4ConfigField;
         const geo = try config.checkedExpertGeometry();
-        if (expert_quant.layoutOfDirRange(allocator, io, config.model_type, model_dir, layers, geo.first_moe_layer, geo.last_moe_layer_excl)) |layout| {
+        if (expert_quant.layoutOfDirRange(allocator, local_io, config.model_type, model_dir, layers, geo.first_moe_layer, geo.last_moe_layer_excl)) |layout| {
             config.expert_layout = layout;
             if (layout == .mxfp4_individual) {
                 config.quant_mode = .mxfp4;
