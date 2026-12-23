@@ -16,12 +16,22 @@ pub const std_options: std.Options = .{
     .allow_stack_tracing = true,
 };
 
-extern fn sushi_server_api_entry(idx: u32) callconv(.c) ?unit_call.Entry;
+extern fn sushi_host_net_tls_entry(idx: u32) callconv(.c) ?unit_call.Entry;
+extern fn sushi_server_api_infer_entry(idx: u32) callconv(.c) ?unit_call.Entry;
+extern fn sushi_server_api_admin_entry(idx: u32) callconv(.c) ?unit_call.Entry;
 extern fn sushi_cli_ops_entry(idx: u32) callconv(.c) ?unit_call.Entry;
 extern fn sushi_mcp_entry(idx: u32) callconv(.c) ?unit_call.Entry;
 
-fn linkServerApiEntry(idx: u32) callconv(.c) ?unit_call.Entry {
-    return sushi_server_api_entry(idx);
+fn linkHostNetTlsEntry(idx: u32) callconv(.c) ?unit_call.Entry {
+    return sushi_host_net_tls_entry(idx);
+}
+
+fn linkServerApiInferEntry(idx: u32) callconv(.c) ?unit_call.Entry {
+    return sushi_server_api_infer_entry(idx);
+}
+
+fn linkServerApiAdminEntry(idx: u32) callconv(.c) ?unit_call.Entry {
+    return sushi_server_api_admin_entry(idx);
 }
 
 fn linkCliOpsEntry(idx: u32) callconv(.c) ?unit_call.Entry {
@@ -36,7 +46,9 @@ comptime {
     @import("engine_digest_root.zig").exportRoot(@This(), version_options.git_sha);
     @import("version_abi.zig").exportProvider(version_options);
     @import("arch/units_link.zig").exportFor(build_options.archs);
-    @export(&linkServerApiEntry, .{ .name = "sushi_link_server_api_entry", .visibility = .hidden });
+    @export(&linkHostNetTlsEntry, .{ .name = "sushi_link_host_net_tls_entry", .visibility = .hidden });
+    @export(&linkServerApiInferEntry, .{ .name = "sushi_link_server_api_infer_entry", .visibility = .hidden });
+    @export(&linkServerApiAdminEntry, .{ .name = "sushi_link_server_api_admin_entry", .visibility = .hidden });
     @export(&linkCliOpsEntry, .{ .name = "sushi_link_cli_ops_entry", .visibility = .hidden });
     @export(&linkMcpEntry, .{ .name = "sushi_link_mcp_entry", .visibility = .hidden });
 }

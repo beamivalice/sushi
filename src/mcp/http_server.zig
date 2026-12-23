@@ -156,6 +156,7 @@ pub const HttpMcpServer = struct {
                 null,
             ),
         };
+        errdefer self.ext_workers.deinit();
         errdefer self.ctx.deinit();
 
         // Attach in-process board hooks and fast-model compaction resolver for native Sushi workers.

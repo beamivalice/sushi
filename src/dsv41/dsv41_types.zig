@@ -23,7 +23,7 @@ const loop_ops = @import("../tensor/loop_ops.zig");
 const plan_api = @import("../tensor/plan/plan_api.zig");
 const plan_host = @import("../tensor/plan/plan_host.zig");
 const fixed_ring = plan_host.fixed_ring;
-const tp = @import("../tp.zig");
+const tp = @import("../tp_types.zig");
 const sampler = @import("../sampler.zig");
 const engram_store = @import("../engram_store_types.zig");
 
@@ -2543,7 +2543,7 @@ pub const Model = struct {
             .resident => {},
             .hook => |hk| {
                 const streamed = if (hk.all_resident) |ar| !ar(hk.ctx) else true;
-                if (streamed and @import("../expert_plan.zig").shared().pick_tolerance > 0) return false;
+                if (streamed and @import("../expert_plan_types.zig").shared().pick_tolerance > 0) return false;
             },
         }
         return true;

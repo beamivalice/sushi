@@ -43,7 +43,7 @@ const trunk = @import("trunk.zig");
 const generate_mod = @import("generate.zig");
 const spec_dispatch = @import("arch/spec_dispatch.zig");
 const model_mod = @import("model.zig");
-const prefix_cache_mod = @import("prefix_cache.zig");
+const prefix_cache_mod = @import("prefix_cache_client.zig");
 const metrics_mod = @import("metrics.zig");
 const model_registry_mod = @import("model_registry.zig");
 const log = @import("log.zig");
@@ -630,7 +630,7 @@ const decode_tick_ops = decode_tick_mod;
 const test_harness_ops = if (build_options.test_seams) test_harness_mod else struct {};
 
 pub fn finishTpFollower(follow_res: anyerror!void) void {
-    const tp = @import("tp.zig");
+    const tp = @import("tp_types.zig");
     follow_res catch |err| {
         log.err("[tp] follower loop exited with error: {s}\n", .{mlx.settledErrorName(err)});
         // Unconditionally invoke `markLostWith` when not leaving (even if `workerLoop` already
@@ -641,7 +641,7 @@ pub fn finishTpFollower(follow_res: anyerror!void) void {
 }
 
 pub fn runTpFollowerIfNeeded(handle: ?arch_handle.Handle) bool {
-    const tp = @import("tp.zig");
+    const tp = @import("tp_types.zig");
     if (!tp.isFollower()) return false;
     finishTpFollower(@import("arch/handle.zig").followLoop(handle));
     return true;

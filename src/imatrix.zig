@@ -28,7 +28,9 @@
 //! and nothing is allocated.
 
 const std = @import("std");
-const shared_cell = @import("shared_cell.zig");
+const kernel_cells = @import("kernel_cells.zig");
+const unit_split = @import("unit_split.zig");
+const trunk_kld_abi = @import("trunk_kld_abi.zig");
 const mlx = @import("tensor.zig");
 const safetensors = @import("safetensors.zig");
 const log = @import("log.zig");
@@ -94,10 +96,8 @@ fn imatrixNamingFor(model_type: []const u8) ?Naming {
     return vt.offline.imatrix_naming;
 }
 
-pub const SharedState = struct {
-    rows_request: ?usize = null,
-};
-pub const state_cell = shared_cell.Shared(SharedState, "imatrix_state", .{});
+pub const SharedState = kernel_cells.ImatrixState;
+pub const state_cell = kernel_cells.imatrix_state_cell;
 pub inline fn shared() *SharedState {
     return state_cell.get();
 }
@@ -655,6 +655,11 @@ pub const Collector = struct {
 
     /// Write the safetensors file. Returns its byte count.
     pub fn flush(self: *Collector) !u64 {
+        if (comptime unit_split.call_trunk_kld_extern) return trunk_kld_abi.callHashed("imatrix_Collector_flush", @TypeOf(flushImpl), .{self});
+        return self.flushImpl();
+    }
+
+    pub fn flushImpl(self: *Collector) anyerror!u64 {
         if (self.path.len == 0) return 0;
         var entries: std.ArrayList(TensorEntry) = .empty;
         defer {

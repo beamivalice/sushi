@@ -7,6 +7,7 @@ const std = @import("std");
 const format = @import("sushi_trellis").format;
 const metal_ctx = @import("../core/metal_ctx.zig");
 const pool_mod = @import("../core/pool.zig");
+const sink_mod = @import("../core/sink.zig");
 const stages_mod = @import("../core/stages.zig");
 const types = @import("types.zig");
 
@@ -71,7 +72,7 @@ pub const Sigs = struct {
     // STQ Tensor
     pub const stq_tensor_parseRuleSpec = fn ([]const u8) stq.Error!stq.Rule;
     pub const stq_tensor_resolveRuleSpec = fn (stq.Rule, format.Rate, format.Decode) stq.Error!stq.ResolvedSpec;
-    pub const stq_tensor_run = fn (std.mem.Allocator, std.Io, stq.Options, ?stq.ReportFn, ?*anyopaque) anyerror!stq.Summary;
+    pub const stq_tensor_run = fn (std.mem.Allocator, std.Io, stq.Options, ?sink_mod.CabiSink) anyerror!stq.Summary;
 
     // Vision Affine
     pub const vision_affine_run = fn (std.mem.Allocator, std.Io, vis.Options) anyerror!vis.Summary;

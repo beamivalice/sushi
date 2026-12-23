@@ -42,23 +42,7 @@ const kvi_magic = "SKVIDX01".*;
 pub const max_chain_depth: u32 = 8;
 pub const sub_dir_name = "kvp";
 
-pub const Error = error{
-    DirInvalid,
-    SymlinkRejected,
-    FileExists,
-    NotFound,
-    NameTooLong,
-    InvalidArgument,
-    BadMagic,
-    BadVersion,
-    BadPageBytes,
-    BadChecksum,
-    Truncated,
-    ChainTooDeep,
-    PageNotOnDisk,
-    IoFailed,
-    OutOfMemory,
-};
+pub const Error = types.StoreError;
 
 pub const Options = struct {
     page_bytes: u32 = 16384,
@@ -98,11 +82,7 @@ fn isPidAlive(pid: u32) bool {
 }
 
 /// Where a page lives: descriptor, byte offset, and the CRC32C recorded when it was written.
-pub const Loc = struct {
-    fd: c_int,
-    offset: u64,
-    crc: u32,
-};
+pub const Loc = types.StoreLoc;
 
 /// Test counters: descriptors configured `F_NOCACHE=1` / `F_RDAHEAD=0` through this module.
 pub const TestCounters = struct {
@@ -1044,16 +1024,17 @@ pub const Base = struct {
         if (v == 0) return null;
         return .{ .fd = self.fd, .offset = header_bytes + @as(u64, v - 1) * self.page_bytes, .crc = self.page_crc[v - 1] };
     }
+
+    pub inline fn pageBytes(self: *const Base) u32 {
+        return self.page_bytes;
+    }
+
+    pub inline fn layersCount(self: *const Base) u32 {
+        return self.layers;
+    }
 };
 
-pub const WriteResult = struct {
-    /// Pages written (a prefix of the input).
-    written: usize = 0,
-    /// File page of `pages[0]`; page `i` is `first_file_idx + i`.
-    first_file_idx: u32 = 0,
-    /// Stopped early because the governor reported a P0/expert read in flight.
-    yielded: bool = false,
-};
+pub const WriteResult = types.StoreWriteResult;
 
 /// The live append-only page file of one request. Not thread-safe: the owner serializes calls (writer = the flush
 /// worker, index mutation = the owner's lock).

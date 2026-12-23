@@ -83,7 +83,7 @@ pub fn offLedgerResidentBytes() callconv(.c) u64 {
 const board_unset_u8: u8 = std.math.maxInt(u8);
 const board_unset_u16: u16 = std.math.maxInt(u16);
 
-/// Process-wide server state shared across `host.o` and `server_api.o` via `shared_cell.Shared`.
+/// Process-wide server state shared across `host_http.o`, `host_cli_ops.o`, `mcp.o`, and `server_api.o` via `shared_cell.Shared`.
 pub const SharedState = struct {
     /// Contended cross-connection completion ID counter isolated from read-mostly server globals.
     completion_id_counter: std.atomic.Value(i64) align(std.atomic.cache_line) = .init(0),
@@ -97,7 +97,7 @@ pub const SharedState = struct {
     /// Model registry (always non-null in serve mode).
     global_registry: ?*ModelRegistry = null,
     /// Type-erased `*mcp_http_server.HttpMcpServer` published by `cli_serve.prepareServeEnv` when `--mcp-port` is active.
-    global_mcp_server_ptr: ?*anyopaque = null,
+    global_mcp_server_ptr: std.atomic.Value(?*anyopaque) = .init(null),
     /// Effective active workspace root of the running MCP listener (read-only after startup).
     mcp_root: ?[]const u8 = null,
     /// True when `--mcp-root` was explicitly passed on the CLI, locking `server.board.workspace_root`.
@@ -138,16 +138,16 @@ pub inline fn shared() *SharedState {
 }
 
 pub fn globalMcpServer(comptime T: type) ?*T {
-    const p = shared().global_mcp_server_ptr orelse return null;
+    const p = shared().global_mcp_server_ptr.load(.acquire) orelse return null;
     return @ptrCast(@alignCast(p));
 }
 
 pub fn setGlobalMcpServer(ptr: ?*anyopaque) void {
-    shared().global_mcp_server_ptr = ptr;
+    shared().global_mcp_server_ptr.store(ptr, .release);
 }
 
 pub fn boardActive() bool {
-    return shared().global_mcp_server_ptr != null;
+    return shared().global_mcp_server_ptr.load(.acquire) != null;
 }
 
 pub fn setMaxRequestMb(value: ?u32) void {
@@ -880,4 +880,46 @@ test "requestShutdown sets shutdown_requested and leaves the wake pipe readable 
     pfd[0].revents = 0;
     try t.expectEqual(@as(usize, 1), try std.posix.poll(&pfd, 0));
     try t.expect((pfd[0].revents & std.posix.POLL.IN) != 0);
+}
+
+test "globalMcpServer publication and teardown are atomic across threads" {
+    const t = std.testing;
+    const prev = shared().global_mcp_server_ptr.load(.acquire);
+    defer setGlobalMcpServer(prev);
+    setGlobalMcpServer(null);
+    try t.expect(!boardActive());
+
+    const Dummy = struct { magic: u64 = 0x5053_4849_4d43_5001 };
+    var dummy: Dummy = .{};
+    var stop: std.atomic.Value(bool) = .init(false);
+
+    const Reader = struct {
+        stop: *std.atomic.Value(bool),
+        saw_non_null: std.atomic.Value(usize) = .init(0),
+        bad_magic: std.atomic.Value(usize) = .init(0),
+        fn run(self: *@This()) void {
+            while (!self.stop.load(.acquire)) {
+                if (globalMcpServer(Dummy)) |p| {
+                    _ = self.saw_non_null.fetchAdd(1, .monotonic);
+                    if (p.magic != 0x5053_4849_4d43_5001) {
+                        _ = self.bad_magic.fetchAdd(1, .monotonic);
+                    }
+                }
+                _ = boardActive();
+            }
+        }
+    };
+
+    var reader = Reader{ .stop = &stop };
+    const th = try std.Thread.spawn(.{}, Reader.run, .{&reader});
+    defer th.join();
+
+    for (0..2000) |_| {
+        setGlobalMcpServer(&dummy);
+        try t.expect(boardActive());
+        try t.expectEqual(&dummy, globalMcpServer(Dummy).?);
+        setGlobalMcpServer(null);
+    }
+    stop.store(true, .release);
+    try t.expectEqual(@as(usize, 0), reader.bad_magic.load(.acquire));
 }

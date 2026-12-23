@@ -8,8 +8,8 @@ const handles = @import("handles.zig");
 const prefix_aux_mod = @import("prefix_aux.zig");
 const traits_mod = @import("traits.zig");
 const vtable = @import("vtable.zig");
-const pc = @import("../prefix_cache.zig");
-const kv_disk_cache = @import("../kv_disk_cache.zig");
+const pc = @import("../prefix_cache_client.zig");
+const kv_disk_cache = @import("../kv_disk_client.zig");
 const trunk = @import("../trunk.zig");
 const arch_state = @import("handle.zig");
 
@@ -122,7 +122,17 @@ pub fn ownsState(config: *const model.ModelConfig) bool {
     return vt.prefix.owns_state;
 }
 
-pub const checkpointsRequired = prefix_aux_mod.checkpointsRequired;
+pub fn ssdFirstActive(config: *const model.ModelConfig, has_disk: bool, ram_enabled: bool) bool {
+    return pc.ssdFirstActive(config.ssdFirstCapable(), config.kv_offload_active, has_disk, ram_enabled);
+}
+
+pub fn shouldUse(config: *const model.ModelConfig, enable_ssm_checkpoints: bool) bool {
+    return pc.HotPrefixCache.shouldUse(checkpointsRequired(config), config.full_attention_interval > 0, enable_ssm_checkpoints);
+}
+
+pub fn checkpointsRequired(config: *const model.ModelConfig) bool {
+    return prefix_aux_mod.checkpointsRequired(config);
+}
 
 pub fn restorePointModel(xfm: *trunk.Trunk) bool {
     if (vtable.get(xfm.arch).prefix.restore_point_model) |f| return f(xfm.toOpaque());

@@ -13,8 +13,14 @@ const unit_call = @import("unit_call.zig");
 const cooler_call = @import("cooler_call.zig");
 
 const tensor = @import("tensor.zig");
+const cooler_cells = @import("cooler_cells.zig");
 const pipeline_manifest = @import("pipeline_manifest.zig");
 const plan_api = @import("tensor/plan/plan_api.zig");
+const plan_region = @import("tensor/plan/plan_region.zig");
+const fixed_ring = @import("tensor/plan/fixed_ring.zig");
+const media_buf = @import("tensor/plan/media_buf.zig");
+const loop_ops = @import("tensor/loop_ops.zig");
+const metal_def = @import("metal_def.zig");
 const timeline = @import("timeline_trace.zig");
 const metal = @import("metal.zig");
 const stock = @import("tensor/stock.zig");
@@ -523,13 +529,63 @@ pub const fns = struct {
     pub const tl_noteDropped = timeline.noteDropped;
     pub const tl_registerMainThread = timeline.registerMainThread;
     pub const tl_stopCpuSampler = timeline.stopCpuSampler;
+    pub const loop_prepareLoraAT = loop_ops.prepareLoraAT;
+    pub const loop_loraDown = loop_ops.loraDown;
+    pub const loop_loraDownStream = loop_ops.loraDownStream;
+    pub const loop_loraUpAddImpl = loop_ops.loraUpAddImpl;
+    pub const loop_loraAddImpl = loop_ops.loraAddImpl;
+    pub const loop_loraUpAddRowMajor = loop_ops.loraUpAddRowMajor;
+    pub const loop_loraAddRowMajor = loop_ops.loraAddRowMajor;
+    pub const loop_loraUpPairSwiglu = loop_ops.loraUpPairSwiglu;
+    pub const loop_loraUpPairSwigluStacked = loop_ops.loraUpPairSwigluStacked;
+    pub const loop_loraUpAddRmsNorm = loop_ops.loraUpAddRmsNorm;
+    pub const loop_loraAddExpand = loop_ops.loraAddExpand;
+    pub const loop_loraUpAddRopeImpl = loop_ops.loraUpAddRopeImpl;
+    pub const loop_entryNormConcat = loop_ops.entryNormConcat;
+    pub const loop_entryUpMix = loop_ops.entryUpMix;
+    pub const loop_entryUpMixInto = loop_ops.entryUpMixInto;
+    pub const loop_entryApply = loop_ops.entryApply;
+    pub const loop_entryApplyInto = loop_ops.entryApplyInto;
+    pub const loop_rmsNormOnePlus = loop_ops.rmsNormOnePlus;
+    pub const loop_crossUpMixImpl = loop_ops.crossUpMixImpl;
+    pub const loop_crossMixImpl = loop_ops.crossMixImpl;
+    pub const loop_loopCdHiddenMode = loop_ops.loopCdHiddenMode;
+    pub const loop_loopCdHiddenModeInto = loop_ops.loopCdHiddenModeInto;
+    pub const loop_warmLoopPipelines = loop_ops.warmLoopPipelines;
+    pub const metal_def_CfgCache_acquire = metal_def.CfgCache.acquire;
+    pub const metal_def_CfgCache_deinit = metal_def.CfgCache.deinit;
+    pub const metal_def_Def_deinit = metal_def.Def.deinit;
+    pub const metal_def_kernelNew = metal_def.kernelNew;
+    pub const metal_def_applyKernel = metal_def.applyKernel;
+    pub const metal_def_launch = metal_def.launch;
+    pub const metal_def_launchInPlace = metal_def.launchInPlace;
+    pub const metal_def_launchCounted = metal_def.launchCounted;
+    pub const plan_region_needSplit = plan_region.needSplit;
+    pub const plan_Driver_deinit = plan_api.Driver.deinit;
+    pub const plan_Driver_pick = plan_api.Driver.pick;
+    pub const plan_Driver_next = plan_api.Driver.next;
+    pub const fixed_ring_ensureCap = fixed_ring.ensureCap;
+    pub const fixed_ring_ensureShape = fixed_ring.ensureShape;
+    pub const fixed_ring_writeFixed = fixed_ring.writeFixed;
+    pub const fixed_ring_storeFixed = fixed_ring.storeFixed;
+    pub const fixed_ring_pickSoleSlice = fixed_ring.pickSoleSlice;
+    pub const fixed_ring_pickSolePair = fixed_ring.pickSolePair;
+    pub const fixed_ring_keepSlice = fixed_ring.keepSlice;
+    pub const fixed_ring_keepPair = fixed_ring.keepPair;
+    pub const fixed_ring_keepOne = fixed_ring.keepOne;
+    pub const fixed_ring_writeGroupBlock = fixed_ring.writeGroupBlock;
+    pub const fixed_ring_idsInputU32 = fixed_ring.idsInputU32;
+    pub const media_buf_readRowsBytes = media_buf.readRowsBytes;
+    pub const media_buf_writeRowsBytes = media_buf.writeRowsBytes;
+    pub const media_buf_makeMedia = media_buf.makeMedia;
+    pub const media_buf_writeRows = media_buf.writeRows;
 };
 
 /// Comptime-checks 1-to-1 parity between `cooler_call.symbol_names` and `fns`, and forces
 /// signature type resolution for every exported Cooler entry.
 pub fn verifyExports() void {
     comptime {
-        @setEvalBranchQuota(50_000);
+        @setEvalBranchQuota(100_000);
         for (std.meta.declarations(cooler_call.symbol_names)) |decl_name| {
             if (!@hasDecl(fns, decl_name)) {
                 @compileError("cooler_unit.verifyExports: missing impl for cooler_call.symbol_names." ++ decl_name);
@@ -544,7 +600,7 @@ pub fn verifyExports() void {
     }
 }
 
-const cooler_cells = .{
+const cooler_cells_list = .{
     tensor.op_count_cell,
     tensor.expected_refusal_tls,
     tensor.side_cache_enrolled_cell,
@@ -552,10 +608,10 @@ const cooler_cells = .{
     plan_api.shared_tail_cell,
     pipeline_manifest.state_cell,
     pipeline_manifest.active_pack_catalog_tls,
-};
+} ++ cooler_cells.cells;
 
 fn keepShared() callconv(.c) void {
-    shared_cell.keepAll(cooler_cells);
+    shared_cell.keepAll(cooler_cells_list);
     if (comptime @import("build_options").test_seams) tensor.test_state_cell.keep();
 }
 
@@ -582,8 +638,8 @@ const test_fns = if (@import("build_options").test_seams) struct {
 pub fn exportAll() void {
     comptime {
         verifyExports();
-        shared_cell.validateRegistry(cooler_cells);
-        for (cooler_cells) |Cell| {
+        shared_cell.validateRegistry(cooler_cells_list);
+        for (cooler_cells_list) |Cell| {
             _ = &Cell.keep;
         }
         if (unit_split.export_cooler) {

@@ -169,7 +169,7 @@ pub fn benchCheckErr(run: *BenchInProcessOpaque) anyerror!void {
     if (comptime split.call_cli_ops_extern) return callRequired("bench_checkErr", .{run});
     const bench_mod = @import("module_root").cli_ops_backend.bench;
     const r: *bench_mod.InProcess = @ptrCast(@alignCast(run));
-    if (r.err) |err| return err;
+    return r.checkErr();
 }
 
 pub fn benchSetCurrent(run: *BenchInProcessOpaque) void {

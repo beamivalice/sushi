@@ -1,7 +1,13 @@
 const std = @import("std");
 const mlx = @import("tensor.zig");
 const st = @import("safetensors.zig");
-const trunk = @import("trunk.zig");
+const kv_cache = @import("kv_cache.zig");
+const ssm_cache = @import("ssm_cache.zig");
+const trunk = struct {
+    pub const KVCache = kv_cache.KVCache;
+    pub const KVCacheEntry = kv_cache.KVCacheEntry;
+    pub const SSMCacheEntry = ssm_cache.SSMCacheEntry;
+};
 const log = @import("log.zig");
 const tape = @import("restore_tape.zig");
 

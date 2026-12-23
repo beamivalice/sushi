@@ -76,14 +76,7 @@ pub const RefusalKind = enum {
 pub const RamBacking = enum { snapshots, seats };
 
 /// A record an arch keeps beside the hot prefix cache's entries (a live state's).
-pub const LiveRecord = struct {
-    tokens: []const u32,
-    has_tools: bool,
-    quant: KVQuantConfig = .dense,
-    vision_key: u64 = 0,
-    media_start: ?usize = null,
-    ready: bool = true,
-};
+pub const LiveRecord = @import("prefix_vtable.zig").LiveRecord;
 
 /// Compile-time checked billing hook table for an architecture (`Mod(t).billing_traits`).
 /// Every optional hook defaults to `null`; any typo or signature mismatch fails compilation.

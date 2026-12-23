@@ -4,8 +4,8 @@
 const std = @import("std");
 const repack = @import("repack.zig");
 const arch_config = @import("arch/config.zig");
-const expert_io = @import("expert_io.zig");
-const disk_placement = @import("disk_placement.zig");
+const expert_io = @import("expert_io_types.zig");
+const disk_placement = @import("disk_placement_client.zig");
 const log = @import("log.zig");
 
 const tmp_suffix = ".stamp-tmp";

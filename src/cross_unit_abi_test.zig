@@ -18,10 +18,12 @@ const media_types = @import("media_types.zig");
 const media_call = @import("media_call.zig");
 const media_exports = @import("media_exports.zig");
 const server_api_types = @import("server_api_types.zig");
-const server_api_call = @import("server_api_call.zig");
-const server_api_exports = @import("server_api_exports.zig");
+const server_api_infer_call = @import("server_api_infer_call.zig");
+const server_api_infer_exports = @import("server_api_infer_exports.zig");
+const server_api_admin_call = @import("server_api_admin_call.zig");
+const server_api_admin_exports = @import("server_api_admin_exports.zig");
 const host_http_call = @import("host_http_call.zig");
-const host_http_exports = @import("host_http_exports.zig");
+const host_net_tls_exports = @import("host_net_tls_exports.zig");
 const cli_ops_call = @import("cli_ops_call.zig");
 const cli_ops_exports = @import("cli_ops_exports.zig");
 const mcp_call = @import("mcp_call.zig");
@@ -304,13 +306,26 @@ test "media cross-unit ABI: verifySigs, layout parity, and media/vision/WebP err
     try std.testing.expectEqual(@as(usize, 4), skip.rows);
 }
 
-test "server_api / host_http / host_cli_ops / mcp cross-unit ABI: verifySigs, TurnModels C-ABI error marshaling, and HTTP/WS/CLI/MCP error names" {
+test "server_api_{infer,admin} / host_net_tls / host_cli_ops / mcp cross-unit ABI: verifySigs, TurnModels C-ABI error marshaling, and HTTP/WS/CLI/MCP error names" {
     comptime {
-        unit_call.verifySigs(server_api_call.Sigs, server_api_exports.fns);
-        unit_call.verifySigs(host_http_call.ApiSigs, host_http_exports.api_fns);
-        unit_call.verifySigs(host_http_call.HttpSigs, host_http_exports.http_fns);
+        unit_call.verifySigs(server_api_infer_call.Sigs, server_api_infer_exports.fns);
+        unit_call.verifySigs(server_api_admin_call.Sigs, server_api_admin_exports.fns);
+        unit_call.verifySigs(host_http_call.ApiSigs, host_net_tls_exports.api_fns);
+        unit_call.verifySigs(host_http_call.HttpSigs, host_net_tls_exports.http_fns);
         unit_call.verifySigs(cli_ops_call.Sigs, cli_ops_exports.fns);
         unit_call.verifySigs(mcp_call.Sigs, mcp_exports.fns);
+        err_name.assertNoRawErrors(host_http_call.UpdateRelease);
+        const hold_cc = @typeInfo(@typeInfo(server_api_types.HoldCAbiFn).pointer.child).@"fn".attrs.@"callconv";
+        const rel_cc = @typeInfo(@typeInfo(server_api_types.ReleaseCAbiFn).pointer.child).@"fn".attrs.@"callconv";
+        if (!hold_cc.eql(.c) or !rel_cc.eql(.c)) @compileError("TurnModels C-ABI callbacks must use callconv(.c)");
+        if (std.meta.declarations(server_api_infer_call.Sigs).len != std.meta.declarations(server_api_infer_exports.fns).len)
+            @compileError("server_api_infer Sigs/fns count mismatch");
+        if (std.meta.declarations(server_api_admin_call.Sigs).len != std.meta.declarations(server_api_admin_exports.fns).len)
+            @compileError("server_api_admin Sigs/fns count mismatch");
+        if (std.meta.declarations(host_http_call.ApiSigs).len != std.meta.declarations(host_net_tls_exports.api_fns).len)
+            @compileError("host_net_tls ApiSigs/api_fns count mismatch");
+        if (std.meta.declarations(host_http_call.HttpSigs).len != std.meta.declarations(host_net_tls_exports.http_fns).len)
+            @compileError("host_net_tls HttpSigs/http_fns count mismatch");
     }
 
     // Verify TurnModels C-ABI adapter preserves both Known errors and unmapped foreign errors via err_name.
@@ -360,8 +375,8 @@ test "server_api / host_http / host_cli_ops / mcp cross-unit ABI: verifySigs, Tu
         try std.testing.expectEqual(tc.err, err_name.toError(tc.name));
     }
 
-    // Smoke-check `webui_indexHtml` through `server_api_exports.fns` directly.
-    try std.testing.expect(server_api_exports.fns.webui_indexHtml().len > 0);
+    // Smoke-check `webui_indexHtml` through `server_api_admin_exports.fns` directly.
+    try std.testing.expect(server_api_admin_exports.fns.webui_indexHtml().len > 0);
 }
 
 test "WsBridge.sendTextC marshals Known and unmapped errors across units and captures terminal status" {
@@ -489,14 +504,14 @@ test "mlx.routed_ops and shared tensor/types ABI match across mlx, storage, and 
     }
 }
 
-test "cooler_call: 1-to-1 symbol_names parity with cooler_unit.fns (496 entries) and abiSigHex discrimination" {
+test "cooler_call: 1-to-1 symbol_names parity with cooler_unit.fns (546 entries) and abiSigHex discrimination" {
     const cooler_call = @import("cooler_call.zig");
     const cooler_unit = @import("cooler_unit.zig");
 
     comptime cooler_unit.verifyExports();
     const sym_decls = comptime std.meta.declarations(cooler_call.symbol_names);
     const fn_decls = comptime std.meta.declarations(cooler_unit.fns);
-    try std.testing.expectEqual(@as(usize, 496), sym_decls.len);
+    try std.testing.expectEqual(@as(usize, 546), sym_decls.len);
     try std.testing.expectEqual(sym_decls.len, fn_decls.len);
 
     // `unit_call.abiSigHex` is deterministic and discriminates param count, param layout, return
@@ -726,6 +741,7 @@ test "scheduler, model_load_billing, and trunk_kld cross-unit ABI: verifySigs an
         unit_call.verifySigs(scheduler_call.Sigs, scheduler_exports.fns);
         unit_call.verifySigs(mlb_call.Sigs, mlb_exports.fns);
         unit_call.verifySigs(trunk_kld_call.Sigs, trunk_kld_exports.fns);
+        trunk_kld_exports.verifyHashedExports();
     }
 
     for ([_]struct { name: []const u8, err: anyerror }{
@@ -745,6 +761,30 @@ test "scheduler, model_load_billing, and trunk_kld cross-unit ABI: verifySigs an
         .{ .name = "UnknownModelId", .err = error.UnknownModelId },
         .{ .name = "PackDownloading", .err = error.PackDownloading },
         .{ .name = "Shutdown", .err = error.Shutdown },
+    }) |tc| {
+        try std.testing.expectEqual(tc.err, err_name.toError(tc.name));
+    }
+}
+
+test "kv_cache_io and expert_io_tp: verifySigs parity and comptime layout verification" {
+    const kv_call = @import("kv_cache_io_call.zig");
+    const kv_exports = @import("kv_cache_io_exports.zig");
+    const exp_call = @import("expert_io_tp_call.zig");
+    const exp_exports = @import("expert_io_tp_exports.zig");
+    comptime {
+        unit_call.verifySigs(kv_call.Sigs, kv_exports.fns);
+        unit_call.verifySigs(exp_call.Sigs, exp_exports.Impl);
+        err_name.assertNoRawErrors(kv_call.PointSink);
+        err_name.assertNoRawErrors(kv_call.AbiSpeller);
+    }
+    // Verify `expert_usage.Error` variants marshal faithfully across `expert_io_tp.o`.
+    for ([_]struct { name: []const u8, err: anyerror }{
+        .{ .name = "DropExpertTooMany", .err = error.DropExpertTooMany },
+        .{ .name = "DropRouterTooWide", .err = error.DropRouterTooWide },
+        .{ .name = "ExpertUsageMalformed", .err = error.ExpertUsageMalformed },
+        .{ .name = "ExpertUsageMissing", .err = error.ExpertUsageMissing },
+        .{ .name = "ExpertUsageShape", .err = error.ExpertUsageShape },
+        .{ .name = "ExpertUsageVersion", .err = error.ExpertUsageVersion },
     }) |tc| {
         try std.testing.expectEqual(tc.err, err_name.toError(tc.name));
     }

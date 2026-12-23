@@ -21,7 +21,7 @@ const streaming_budget = @import("billing/budget.zig");
 const bills_machine = @import("billing/machine.zig");
 const bills_refusal = @import("billing/refusal.zig");
 const scheduler_mod = @import("scheduler/state.zig");
-const expert_plan = @import("expert_plan.zig");
+const expert_plan = @import("expert_plan_types.zig");
 const model_settings_mod = @import("model_settings.zig");
 const cli_mod = @import("cli_parse.zig");
 const help = @import("help.zig");
@@ -814,7 +814,7 @@ pub fn tryValidateAndFinalize(
     server_state.shared().mcp_root_flag = parsed.mcp_root;
     server_state.shared().mcp_root_locked = parsed.mcp_root != null;
     server_state.shared().fast_model_flag = parsed.fast_model_flag;
-    runtime_state.shared().ban_script_flag = parsed.ban_script_flag;
+    runtime_state.setBanScriptFlag(parsed.ban_script_flag);
     runtime_state.shared().kv_offload_flag = parsed.kv_offload_flag;
     runtime_state.shared().kv_offload_dir_flag = parsed.kv_offload_dir_flag;
     pinLaunchFlags(.{
@@ -1791,10 +1791,10 @@ test "launch flags: --mcp-root sets server_state.shared().mcp_root_locked/flag a
 test "launch flags: --ban-script parses off|cjk, rejects invalid values, and pins server.ban_script" {
     const a = std.testing.allocator;
     const saved_locks = model_settings_mod.shared().launch_locks;
-    const saved_flag = runtime_state.shared().ban_script_flag;
+    const saved_flag = runtime_state.banScriptFlag();
     defer {
         model_settings_mod.shared().launch_locks = saved_locks;
-        runtime_state.shared().ban_script_flag = saved_flag;
+        runtime_state.setBanScriptFlag(saved_flag);
     }
 
     const r_cjk = tryParseLaunchArgs(a, std.testing.io, &.{ "sushi", "--ban-script", "cjk" }, 1);

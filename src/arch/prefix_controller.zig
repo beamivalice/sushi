@@ -1254,7 +1254,8 @@ pub fn Controller(comptime B: type, comptime A: type) type {
                 const failed_err: ?anyerror = if (failed.ok) null else if (failed.unwrap()) |_| null else |e| e;
                 const err = failed_err orelse blk: {
                     A.installDisk(job.d, job.m, job.target_cache, job.point, &job.into, job.ids) catch |e| break :blk e;
-                    return A.onDiskRestored(job.hc, job.m, job.entry_id, job.point.pos, job.ids.len, job.ns + B.readTimer(sw), latch);
+                    const point_pos = if (comptime @hasDecl(@typeInfo(@TypeOf(job.point)).pointer.child, "pointPos")) job.point.pointPos() else job.point.pos;
+                    return A.onDiskRestored(job.hc, job.m, job.entry_id, point_pos, job.ids.len, job.ns + B.readTimer(sw), latch);
                 };
                 diskRestoreFailed(job.d, job.m, job.target_cache, job.entry_id, err, refusals, latch);
                 return null;
@@ -1897,14 +1898,15 @@ pub fn PointPrefix(comptime Spec: type) type {
             rows: [max_layers][point_arrays]usize = @splat(@splat(0)),
             failed: ?anyerror = null,
 
-            fn dest(ctx: *anyopaque, li: usize, field: u1, row: usize, t: prefix_vfs_tensors.Named) anyerror!?[]u8 {
+            fn dest(ctx: *anyopaque, li: usize, field: u1, row: usize, t: prefix_vfs_tensors.Named) @import("../err_name.zig").Result(?[]u8) {
+                const Res = @import("../err_name.zig").Result(?[]u8);
                 const self: *Into = @ptrCast(@alignCast(ctx));
-                if (t.dtype == .uint8 and t.shape.len == 1 and t.shape[0] == 1) return null;
-                const i = snap_slots[li % per_layer][field] orelse return self.fail(Spec.PointMismatch);
+                if (t.dtype == .uint8 and t.shape.len == 1 and t.shape[0] == 1) return Res.of(null);
+                const i = snap_slots[li % per_layer][field] orelse return Res.fail(self.fail(Spec.PointMismatch));
                 const l = li / per_layer;
-                const out = self.m.restoreDest(l, i, row, t.dtype, t.shape) catch |e| return self.fail(e);
+                const out = self.m.restoreDest(l, i, row, t.dtype, t.shape) catch |e| return Res.fail(self.fail(e));
                 self.rows[l][i] += @intCast(t.shape[0]);
-                return out;
+                return Res.of(out);
             }
 
             fn fail(self: *Into, e: anyerror) anyerror {
@@ -1922,8 +1924,8 @@ pub fn PointPrefix(comptime Spec: type) type {
 
         fn installDisk(d: *kv_disk_cache.DiskTier, m: State, target_cache: *trunk.KVCache, job: *kv_disk_cache.DiskTier.PointJob, into: *const Into, ids: []const u32) !void {
             try d.endPoint(job, target_cache, m.s);
-            try m.restoreEnd(job.pos, ids, into.rows[0..Spec.modelLayers(m)]);
-            if (m.keepsRecord()) m.keepLivePoint() catch |err| log.warn(prefix_log_tag ++ " live point at {d} not kept: {s}\n", .{ job.pos, @errorName(err) });
+            try m.restoreEnd(job.pointPos(), ids, into.rows[0..Spec.modelLayers(m)]);
+            if (m.keepsRecord()) m.keepLivePoint() catch |err| log.warn(prefix_log_tag ++ " live point at {d} not kept: {s}\n", .{ job.pointPos(), @errorName(err) });
         }
 
         pub fn restoreDiskInto(d: *kv_disk_cache.DiskTier, m: State, target_cache: *trunk.KVCache, idx: usize, pos: u32, ids: []const u32) !void {

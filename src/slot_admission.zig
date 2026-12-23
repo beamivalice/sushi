@@ -25,8 +25,8 @@ const split = @import("unit_split.zig");
 const mlb_call = @import("model_load_billing_call.zig");
 const billing_ledger = @import("billing/ledger.zig");
 const forward_refusal_mod = @import("forward_refusal.zig");
-const prefix_cache_mod = @import("prefix_cache.zig");
-const prefix_cache_index = @import("prefix_cache_index.zig");
+const prefix_cache_mod = @import("prefix_cache_client.zig");
+const prefix_cache_index = @import("prefix_cache_types.zig");
 const RestoreKey = prefix_cache_index.RestoreKey;
 const RestoreMatch = prefix_cache_index.RestoreMatch;
 
@@ -1533,7 +1533,7 @@ test "the streamed queue notice is one SSE comment line with the same numbers" {
     );
 }
 
-fn admissionTestEntry(allocator: std.mem.Allocator, tokens: []const u32, used: u64) !@import("prefix_cache.zig").Entry {
+fn admissionTestEntry(allocator: std.mem.Allocator, tokens: []const u32, used: u64) !@import("prefix_cache_client.zig").Entry {
     return .{
         .tokens = try allocator.dupe(u32, tokens),
         .has_tools = false,
@@ -1551,7 +1551,7 @@ fn admissionTestModel(cfg: *ModelConfig, ram: bool, model: *model_registry_mod.L
     model.config = cfg;
     model.handle = null;
     model.mtp = null;
-    model.prefix_cache = if (ram) @import("prefix_cache.zig").HotPrefixCache.initWithMem(testing.allocator, @import("prefix_cache.zig").unlimited_entries, 0) else null;
+    model.prefix_cache = if (ram) @import("prefix_cache_client.zig").HotPrefixCache.initWithMem(testing.allocator, @import("prefix_cache_client.zig").unlimited_entries, 0) else null;
 }
 
 test "a request a cap holds says which cap in its queue line, and one only behind its model's earlier request says nothing" {
@@ -1717,12 +1717,12 @@ fn kvCapSlot(model: *model_registry_mod.LoadedModel, prompt: []u32, max_tokens: 
     return s;
 }
 
-fn kvCapModel(cfg: *ModelConfig, model: *model_registry_mod.LoadedModel) *@import("prefix_cache.zig").HotPrefixCache {
+fn kvCapModel(cfg: *ModelConfig, model: *model_registry_mod.LoadedModel) *@import("prefix_cache_client.zig").HotPrefixCache {
     cfg.max_concurrent = 0;
     model.config = cfg;
     model.handle = null;
     model.mtp = null;
-    model.prefix_cache = @import("prefix_cache.zig").HotPrefixCache.initWithMem(testing.allocator, @import("prefix_cache.zig").unlimited_entries, 0);
+    model.prefix_cache = @import("prefix_cache_client.zig").HotPrefixCache.initWithMem(testing.allocator, @import("prefix_cache_client.zig").unlimited_entries, 0);
     return &model.prefix_cache.?;
 }
 
@@ -2483,15 +2483,15 @@ test "admitPending: frees deferred_evicts before memoryAdmitFilter so evicted GP
     const io = testing.io;
     const mlx = @import("tensor.zig");
     const gpu_mem = @import("gpu_mem.zig");
-    const kv_disk_cache = @import("kv_disk_cache.zig");
-    const prefix_cache = @import("prefix_cache.zig");
+    const kv_disk_cache = @import("kv_disk_client.zig");
+    const prefix_cache = @import("prefix_cache_client.zig");
     const mb: u64 = 1 << 20;
 
     try mlx.requireGpu();
     const cpu = mlx.gpuStream();
-    const saved_wt = prefix_cache.disk_write_through_override;
-    defer prefix_cache.disk_write_through_override = saved_wt;
-    prefix_cache.disk_write_through_override = false;
+    const saved_wt = prefix_cache.shared().disk_write_through_override;
+    defer prefix_cache.shared().disk_write_through_override = saved_wt;
+    prefix_cache.shared().disk_write_through_override = false;
     const saved_override = gpu_mem.shared().active_bytes_override;
     defer gpu_mem.shared().active_bytes_override = saved_override;
     gpu_mem.shared().active_bytes_override = null;
@@ -2579,16 +2579,16 @@ test "admitPending: syncs static_bill parked ledger after flushDeferredEvicts" {
     const a = testing.allocator;
     const io = testing.io;
     const mlx = @import("tensor.zig");
-    const kv_disk_cache = @import("kv_disk_cache.zig");
-    const prefix_cache = @import("prefix_cache.zig");
+    const kv_disk_cache = @import("kv_disk_client.zig");
+    const prefix_cache = @import("prefix_cache_client.zig");
     const ledger_mod = @import("billing/ledger.zig");
     const gb: u64 = 1 << 30;
     const mb: u64 = 1 << 20;
 
     const cpu = mlx.gpuStream();
-    const saved_wt = prefix_cache.disk_write_through_override;
-    defer prefix_cache.disk_write_through_override = saved_wt;
-    prefix_cache.disk_write_through_override = false;
+    const saved_wt = prefix_cache.shared().disk_write_through_override;
+    defer prefix_cache.shared().disk_write_through_override = saved_wt;
+    prefix_cache.shared().disk_write_through_override = false;
 
     var tmp = std.testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();

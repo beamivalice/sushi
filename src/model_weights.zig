@@ -1,14 +1,14 @@
 // Weight loading, safetensors reading, tensor memory mapping, and shard index filtering extracted from model.zig.
 
 const std = @import("std");
-const shared_cell = @import("shared_cell.zig");
+const runtime_cells = @import("runtime_cells.zig");
 const mlx = @import("tensor.zig");
 const core = @import("tensor/core.zig");
 const log = @import("log.zig");
 const wired_pin = @import("wired_pin.zig");
 const load_clock = @import("load_clock.zig");
 const expert_quant = @import("expert_quant.zig");
-const expert_io = @import("expert_io.zig");
+const expert_io = @import("expert_io_types.zig");
 const pack_revision_mod = @import("pack_stamp.zig");
 const safetensors = @import("safetensors.zig");
 const catalog_mod = @import("checkpoint_catalog.zig");
@@ -18,6 +18,7 @@ const arch_vtable = @import("arch/vtable.zig");
 const model = @import("model.zig");
 const unit_split = @import("unit_split.zig");
 const trunk_kld_call = @import("trunk_kld_call.zig");
+const trunk_kld_abi = @import("trunk_kld_abi.zig");
 const ModelConfig = model.ModelConfig;
 
 /// Holds all loaded weights as mlx arrays, keyed by name.
@@ -646,6 +647,11 @@ pub fn loadWeightsStreaming(io: std.Io, allocator: std.mem.Allocator, model_dir:
 /// sidecar files that live beside the trunk shards (e.g. a root-level
 /// `mtp.safetensors`), where a directory scan would sweep in the trunk.
 pub fn loadWeightsSingleFile(allocator: std.mem.Allocator, abs_path: []const u8) !Weights {
+    if (comptime unit_split.call_trunk_kld_extern) return trunk_kld_abi.callHashed("weights_loadSingleFile", @TypeOf(loadWeightsSingleFileImpl), .{ allocator, abs_path });
+    return loadWeightsSingleFileImpl(allocator, abs_path);
+}
+
+pub fn loadWeightsSingleFileImpl(allocator: std.mem.Allocator, abs_path: []const u8) anyerror!Weights {
     var weights = Weights.init(allocator);
     errdefer weights.deinit();
 
@@ -894,17 +900,7 @@ pub fn narrowsLoadedF16(key: []const u8, ndim: usize, dtype: mlx.mlx_dtype) bool
 /// declined normalization is nameable from the log instead of silently
 /// reading as "this checkpoint just isn't f16". Atomic so concurrent/parallel
 /// shard loads never race on increments or flush.
-const WeightGlobals = struct {
-    narrowed_1d: std.atomic.Value(usize) = .init(0),
-    span_mu: std.c.pthread_mutex_t = .{},
-    spans: std.ArrayList(Span) = .empty,
-    bg_pin_mu: std.c.pthread_mutex_t = .{},
-    bg_pin_thread: ?std.Thread = null,
-    bg_pin_running: bool = false,
-    bg_pin_rescan: bool = false,
-    bg_pin_stop: std.atomic.Value(bool) = .init(false),
-};
-pub const state_cell = shared_cell.Shared(WeightGlobals, "model_weights_state", .{});
+pub const state_cell = runtime_cells.model_weights_state_cell;
 
 pub fn narrowed1dCount() usize {
     return state_cell.get().narrowed_1d.load(.acquire);
@@ -923,6 +919,17 @@ pub fn loadSafetensorsFile(
     s: mlx.mlx_stream,
     load_vision: bool,
 ) !void {
+    if (comptime unit_split.call_trunk_kld_extern) return trunk_kld_abi.callHashed("weights_loadSafetensorsFile", @TypeOf(loadSafetensorsFileImpl), .{ allocator, weights, path, s, load_vision });
+    return loadSafetensorsFileImpl(allocator, weights, path, s, load_vision);
+}
+
+pub fn loadSafetensorsFileImpl(
+    allocator: std.mem.Allocator,
+    weights: *Weights,
+    path: [*:0]const u8,
+    s: mlx.mlx_stream,
+    load_vision: bool,
+) anyerror!void {
     var io_pool = expert_io.IoPool.init(allocator, expert_io.IoPool.default_workers);
     defer io_pool.deinit();
     return loadSafetensorsFileMode(allocator, &io_pool, weights, path, s, load_vision, null, false, null);
@@ -1041,7 +1048,10 @@ pub const MappedRegion = struct {
 
 /// Sorted non-overlapping address spans of live owned mappings (`mmap` slabs and dedicated regions).
 /// Kept sorted by `lo` so `ownsPointer` and `unmapRegion` are O(log S) over ~4–64 slabs.
-const Span = struct { lo: usize, hi: usize, region: *MappedRegion };
+const Span = runtime_cells.WeightSpanRaw;
+inline fn spanRegion(sp: Span) *MappedRegion {
+    return @ptrCast(@alignCast(sp.region));
+}
 /// `pthread_mutex_t` (not a busy-wait spinlock) so concurrent `unmapRegion` / `/props` callers sleep
 /// cleanly if `retryUnpinned` is mid-`mlock(2)`, and `retryUnpinned` releases the mutex between regions.
 fn lockSpans() void {
@@ -1074,7 +1084,7 @@ fn trackRegion(region: *MappedRegion) !void {
         lockSpans();
         defer unlockSpans();
         const idx = spanLowerBound(st.spans.items, lo);
-        try st.spans.insert(std.heap.c_allocator, idx, .{ .lo = lo, .hi = hi, .region = region });
+        try st.spans.insert(std.heap.c_allocator, idx, .{ .lo = lo, .hi = hi, .region = @ptrCast(region) });
     }
     _ = model.shared().owned_bytes.fetchAdd(region.len, .monotonic);
 }
@@ -1087,9 +1097,10 @@ fn pinPendingSpans(check_stop: bool) void {
         const start = spanLowerBound(st.spans.items, next_lo);
         var found: ?Span = null;
         for (st.spans.items[start..]) |sp| {
-            if (sp.region.wants_pin and sp.region.pin_state == .none and !sp.region.pin_busy and !sp.region.unmap_pending) {
-                sp.region.wants_pin = false;
-                sp.region.pin_busy = true;
+            const reg = spanRegion(sp);
+            if (reg.wants_pin and reg.pin_state == .none and !reg.pin_busy and !reg.unmap_pending) {
+                reg.wants_pin = false;
+                reg.pin_busy = true;
                 found = sp;
                 break;
             }
@@ -1098,8 +1109,9 @@ fn pinPendingSpans(check_stop: bool) void {
             unlockSpans();
             return;
         };
-        const ptr = sp.region.ptr;
-        const len = sp.region.len;
+        const reg = spanRegion(sp);
+        const ptr = reg.ptr;
+        const len = reg.len;
         const advance_hi = sp.hi;
         unlockSpans();
 
@@ -1108,12 +1120,12 @@ fn pinPendingSpans(check_stop: bool) void {
         const pin_res = wired_pin.pin(ptr, len);
 
         lockSpans();
-        sp.region.pin_state = pin_res;
-        sp.region.pin_busy = false;
-        const destroy_now = sp.region.unmap_pending;
+        reg.pin_state = pin_res;
+        reg.pin_busy = false;
+        const destroy_now = reg.unmap_pending;
         unlockSpans();
 
-        if (destroy_now) destroyRegion(sp.region);
+        if (destroy_now) destroyRegion(reg);
         if (advance_hi <= next_lo) return;
         next_lo = advance_hi;
     }
@@ -1220,7 +1232,8 @@ pub fn retryUnpinnedImpl() void {
         const start = spanLowerBound(st.spans.items, next_lo);
         var found: ?Span = null;
         for (st.spans.items[start..]) |sp| {
-            if (sp.region.pin_state == .failed and !sp.region.pin_busy) {
+            const reg = spanRegion(sp);
+            if (reg.pin_state == .failed and !reg.pin_busy) {
                 found = sp;
                 break;
             }
@@ -1229,8 +1242,9 @@ pub fn retryUnpinnedImpl() void {
             unlockSpans();
             return;
         };
+        const reg = spanRegion(sp);
         const advance_hi = sp.hi;
-        _ = wired_pin.retryPin(sp.region.ptr, sp.region.len, &sp.region.pin_state);
+        _ = wired_pin.retryPin(reg.ptr, reg.len, &reg.pin_state);
         unlockSpans();
         if (advance_hi <= next_lo or wired_pin.unpinnedBytes() == 0) return;
         next_lo = advance_hi;

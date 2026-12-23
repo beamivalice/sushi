@@ -4,6 +4,7 @@
 //! Rank 1 leaf in the CLI DAG (imports `cli_flags.zig` only among CLI modules; never imports
 //! `main.zig`, `cli_dispatch.zig`, or `cli_offline.zig`).
 const std = @import("std");
+const err_name = @import("err_name.zig");
 const io_util = @import("io_util.zig");
 const http = @import("http.zig");
 const http_conn = @import("http_conn.zig");
@@ -38,7 +39,8 @@ const arch_packs = @import("arch/config.zig");
 const log = @import("log.zig");
 const metrics_mod = @import("metrics.zig");
 const sleep_inhibit_mod = @import("sleep_inhibit.zig");
-const update_mod = @import("update.zig");
+const host_http_call = @import("host_http_call.zig");
+const server_api_admin_call = @import("server_api_admin_call.zig");
 const mcp_types = @import("mcp_types.zig");
 const mcp_call = @import("mcp_call.zig");
 const expectError = @import("test_expect.zig").expectError;
@@ -50,7 +52,7 @@ const isGgufPath = model_discovery.isGgufModelPath;
 /// (SIGTERM → the serve loop's shutdown path) when the user exits.
 fn replThreadMain(allocator: std.mem.Allocator, io: std.Io, port: u16, opts: cli_parse.ReplOptions) void {
     cli_ops_call.cliRunRepl(allocator, io, port, opts) catch |err| {
-        log.warn("chat REPL exited: {s}\n", .{@errorName(err)});
+        log.warn("chat REPL exited: {s}\n", .{err_name.format(err)});
     };
     std.posix.raise(std.posix.SIG.TERM) catch {};
 }
@@ -61,6 +63,24 @@ pub const PromptClient = struct {
     body: []const u8,
     stream: bool,
     err: ?anyerror = null,
+    err_name_buf: [128]u8 = @splat(0),
+    err_name_len: usize = 0,
+
+    fn recordErr(self: *PromptClient, err: anyerror) void {
+        self.err = err;
+        const name = err_name.format(err);
+        const n = @min(name.len, self.err_name_buf.len);
+        @memcpy(self.err_name_buf[0..n], name[0..n]);
+        self.err_name_len = n;
+    }
+
+    pub fn rethrow(self: *const PromptClient) anyerror!void {
+        const err = self.err orelse return;
+        if (err == error.EngineFailed and self.err_name_len > 0) {
+            err_name.setLast(self.err_name_buf[0..self.err_name_len]);
+        }
+        return err;
+    }
 
     fn ready(port: u16) !std.Thread {
         return std.Thread.spawn(.{}, run, .{ prompt_client.?, port });
@@ -69,7 +89,7 @@ pub const PromptClient = struct {
     fn run(self: *PromptClient, port: u16) void {
         defer server_mod.requestShutdown();
         cli_ops_call.cliRunPrompt(self.allocator, self.io, port, self.body, self.stream, server_state.shared().g_api_key) catch |err| {
-            self.err = err;
+            self.recordErr(err);
         };
     }
 };
@@ -215,7 +235,7 @@ fn applyServerSettings(
     server_state.applyBoardSettings(io, srv.board);
     const hf_cache_on = model_settings_mod.hfCache(launch.hf_cache, srv.hf_cache).value;
     const serving = launch.serve_mode and launch.prompt == null and !in_process;
-    if (serving) update_mod.startDailyCheck(io, launch.no_update_check, srv.update_check);
+    if (serving) host_http_call.updateStartDailyCheck(io, launch.no_update_check, srv.update_check);
     cli_ops_call.cliConfigurePackUpdates(io, serving and !launch.no_update_check, model_settings_mod.autoCheck(launch.no_update_check, srv.pack_update_check).value);
     return hf_cache_on;
 }
@@ -246,7 +266,7 @@ fn discoverServeModels(
     }
     const roots = roots_buf[0..roots_n];
     if (hf_cache_on) {
-        env.hf_root_storage = model_discovery.hfHubCacheRoot(allocator) catch null;
+        env.hf_root_storage = server_api_admin_call.discoveryHfHubCacheRoot(allocator) catch null;
     }
     const hf_extra_root: ?[]const u8 = if (env.hf_root_storage) |hf| blk: {
         const hf_trim = std.mem.trimEnd(u8, hf, "/");
@@ -255,7 +275,7 @@ fn discoverServeModels(
         }
         break :blk hf;
     } else null;
-    env.discovery_storage = model_discovery.discoverModelsWithHf(io, allocator, roots, hf_extra_root) catch |err| blk: {
+    env.discovery_storage = server_api_admin_call.discoveryDiscoverModelsWithHf(io, allocator, roots, hf_extra_root) catch |err| blk: {
         log.warn("--model-dir scan failed: {s}\n", .{@errorName(err)});
         break :blk null;
     };
@@ -443,9 +463,9 @@ pub fn prepareServeEnv(
         if (launch.mcp_port > 0) {
             startMcpHttpListener(allocator, io, env, launch, launch.mcp_port) catch |err| {
                 if (launch.mcp_root) |r| {
-                    log.err("--mcp-port {d} / --mcp-root {s}: failed to start HTTP MCP listener ({s})\n", .{ launch.mcp_port, r, @errorName(err) });
+                    log.err("--mcp-port {d} / --mcp-root {s}: failed to start HTTP MCP listener ({s})\n", .{ launch.mcp_port, r, err_name.format(err) });
                 } else {
-                    log.err("--mcp-port {d}: failed to bind loopback HTTP MCP listener: {s}\n", .{ launch.mcp_port, @errorName(err) });
+                    log.err("--mcp-port {d}: failed to bind loopback HTTP MCP listener: {s}\n", .{ launch.mcp_port, err_name.format(err) });
                 }
                 std.process.exit(1);
             };
@@ -508,7 +528,7 @@ pub fn initMetalAndLogBoot(io: std.Io, launch: *const cli_flags.LaunchArgs, app_
     }
 
     log.info("Metal GPU: {}\n", .{!mlx.noGpuBackend()});
-    runtime_state.shared().disk_writer_permit_bytes = @import("kv_disk_writer.zig").permitForRam(@import("status.zig").getTotalMemBytes());
+    runtime_state.shared().disk_writer_permit_bytes = @import("prefix_policy.zig").permitForRam(@import("status.zig").getTotalMemBytes());
 }
 
 /// Heap-allocated primary model CPU state (`ModelConfig`, `Tokenizer`, `ChatConfig`).
@@ -762,7 +782,7 @@ pub fn runModelServe(
         if (err == error.ConnectionsOutliveShutdown and !in_process.hosted) std.process.exit(1);
         return err;
     };
-    if (env.prompt_state) |ps| if (ps.err) |err| return err;
+    if (env.prompt_state) |ps| try ps.rethrow();
     if (bench_run) |r| try cli_ops_call.benchCheckErr(r);
 }
 
@@ -933,9 +953,8 @@ test "R3A-05: discoverServeModels honors saved server.hf_cache when models_root 
     const prev_max_concurrent = server_state.maxConcurrentFile();
     const prev_ban_script = server_state.banScriptFile();
     const prev_kv_offload = server_state.kvOffloadFile();
-    const prev_update_auto = update_mod.autoCheckOn();
-    const pack_update = @import("pack_update.zig");
-    const prev_pack_auto = pack_update.autoOn();
+    const prev_update_auto = host_http_call.updateAutoCheckOn();
+    const prev_pack_auto = host_http_call.packUpdateAutoOn();
     defer {
         scheduler_mod.setSkipMemPreflight(prev_skip_preflight);
         server_state.setMaxRequestMb(null);
@@ -945,8 +964,8 @@ test "R3A-05: discoverServeModels honors saved server.hf_cache when models_root 
         server_state.setKvOffloadFile(prev_kv_offload);
         server_state.setKvOffloadDirFile(std.testing.io, null);
         server_state.setContinueAfterThought(prev_continue_thought);
-        update_mod.setAutoCheck(prev_update_auto);
-        pack_update.setAuto(prev_pack_auto);
+        host_http_call.updateSetAutoCheck(prev_update_auto);
+        host_http_call.packUpdateSetAuto(prev_pack_auto);
     }
 
     var launch_args: cli_flags.LaunchArgs = .{};
@@ -1119,4 +1138,30 @@ test "cli_serve: hosted prepareServeEnv ignores ~/.sushi/model-settings.json pre
     try std.testing.expectEqual(@as(?u32, null), server_state.serverRamCacheTenths());
     try std.testing.expectEqual(@as(?u32, null), server_state.maxConcurrentFile());
     try std.testing.expect(env.discovery_storage == null);
+}
+
+test "PromptClient preserves unmapped EngineFailed error name across threads" {
+    const t = std.testing;
+    defer err_name.clearLast();
+    err_name.clearLast();
+
+    var pc: PromptClient = .{
+        .allocator = t.allocator,
+        .io = t.io,
+        .body = "",
+        .stream = false,
+    };
+    const worker = try std.Thread.spawn(.{}, struct {
+        fn run(self: *PromptClient) void {
+            err_name.setLast("CustomCrossUnitPromptErr");
+            self.recordErr(error.EngineFailed);
+        }
+    }.run, .{&pc});
+    worker.join();
+
+    // Main thread's TLS is still empty before rethrow() restores it.
+    try t.expectEqualStrings("", err_name.last());
+    const res = pc.rethrow();
+    try expectError(error.EngineFailed, res);
+    try t.expectEqualStrings("CustomCrossUnitPromptErr", err_name.format(error.EngineFailed));
 }

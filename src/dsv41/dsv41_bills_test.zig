@@ -2762,7 +2762,6 @@ test "issue #1147: 42 GiB streamed DeepSeek-V4.1 2.7bpw keeps 2048 chunk instead
 
 test "issue 1198: DeepSeek-V4.1 with kv_offload_active engages SSD-first, exposes commitKvOffloadSidecar, and drops phantom RAM checkpoints" {
     const t = std.testing;
-    const pc = @import("../prefix_cache.zig");
     const dsv41_prefix = @import("dsv41_prefix.zig");
     const kv_disk_index = @import("../kv_disk_index.zig");
     const kv_disk_types = @import("../kv_disk_types.zig");
@@ -2785,16 +2784,16 @@ test "issue 1198: DeepSeek-V4.1 with kv_offload_active engages SSD-first, expose
     cfg.prefix_cache.stamped = true;
 
     try t.expect(!cfg.ssdFirstCapable());
-    try t.expect(!pc.ssdFirstActive(&cfg, true, true));
-    try t.expect(pc.ssdFirstActive(&cfg, true, false));
+    try t.expect(!bills_policy.ssdFirstActive(&cfg, true, true));
+    try t.expect(bills_policy.ssdFirstActive(&cfg, true, false));
     try t.expect(dsv41_bill.ramCheckpointCount(&cfg, 4096) > 0);
     const terms_ram = dsv41_bill.ledgerTerms(&cfg, 16, 4096).?;
     try t.expectEqual(@as(u64, 0), terms_ram.copy_cap);
 
     cfg.kv_offload_active = true;
-    try t.expect(pc.ssdFirstActive(&cfg, true, true));
-    try t.expect(pc.ssdFirstActive(&cfg, true, false));
-    try t.expect(!pc.ssdFirstActive(&cfg, false, true));
+    try t.expect(bills_policy.ssdFirstActive(&cfg, true, true));
+    try t.expect(bills_policy.ssdFirstActive(&cfg, true, false));
+    try t.expect(!bills_policy.ssdFirstActive(&cfg, false, true));
     try t.expectEqual(@as(u64, 0), dsv41_bill.ramCheckpointCount(&cfg, 4096));
     const terms_off = dsv41_bill.ledgerTerms(&cfg, 16, 4096).?;
     try t.expectEqual(bills_server_state.shared().disk_writer_permit_bytes, terms_off.copy_cap);
@@ -3308,14 +3307,14 @@ test "static bill: DSV4.1 RAM checkpoint counts clamp 0 and 16 to 4 across lazy-
 
     const saved_cp_max = server_state.shared().ssm_checkpoint_max;
     const saved_cp_stride = server_state.shared().ssm_checkpoint_stride;
-    const saved_wt = pc.disk_write_through_override;
+    const saved_wt = pc.shared().disk_write_through_override;
     defer {
         server_state.shared().ssm_checkpoint_max = saved_cp_max;
         server_state.shared().ssm_checkpoint_stride = saved_cp_stride;
-        pc.disk_write_through_override = saved_wt;
+        pc.shared().disk_write_through_override = saved_wt;
     }
     server_state.shared().ssm_checkpoint_stride = 4096;
-    pc.disk_write_through_override = false;
+    pc.shared().disk_write_through_override = false;
 
     var config = model_mod.ModelConfig{ .model_type = "deepseek_v41", .expert_streaming = true, .stream_mtp_head = true };
     config.setOwnConfig(try dsv41_config.parseText(dsv41_config.release_config));
@@ -3360,7 +3359,7 @@ test "static bill: DSV4.1 RAM checkpoint counts clamp 0 and 16 to 4 across lazy-
     // 3. Explicit eager write-through (`lazy_disk_persist == false`) on RAM+SSD: prefill still holds `checkpointMax`
     //    (4) copies while `hot_keeps_newest` trims the committed hot entry to `CHECKPOINT_HOT_KEPT` (2).
     config.prefix_cache.plan.disk = .{ .mode = .cap, .bytes = 20 << 30, .source = .flag };
-    pc.disk_write_through_override = true;
+    pc.shared().disk_write_through_override = true;
     server_state.shared().ssm_checkpoint_max = 16;
     try testing.expectEqual(@as(u64, 4), dsv41_bill.ramCheckpointCount(&config, 2048));
     try testing.expectEqual(@as(u64, pc.CHECKPOINT_HOT_KEPT), dsv41_bill.hotEntryCheckpointsKept(&config, 2048));

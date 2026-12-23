@@ -11,8 +11,8 @@ const trunk = @import("../trunk.zig");
 const model_mod = @import("../model.zig");
 const model_weights = @import("../model_weights.zig");
 const log = @import("../log.zig");
-const prefix_cache_mod = @import("../prefix_cache.zig");
-const disk_placement = @import("../disk_placement.zig");
+const prefix_cache_mod = @import("../prefix_cache_client.zig");
+const disk_placement = @import("../disk_placement_client.zig");
 const services_mod = @import("../scheduler/services.zig");
 const control_plane = @import("../scheduler/control_plane.zig");
 const model_registry_mod = @import("../model_registry.zig");
@@ -230,7 +230,7 @@ pub fn ssdFirstBudgetForLoad(
     quiet: bool,
 ) ?u64 {
     // The predicate, shared with the spill site: without a disk tier the mode's floor would be RAM the server cannot use.
-    if (!prefix_cache_mod.ssdFirstActive(config, bills_policy.diskTierOn(config), bills_policy.ramTierOn(config))) return null;
+    if (!bills_policy.ssdFirstActive(config, bills_policy.diskTierOn(config), bills_policy.ramTierOn(config))) return null;
     const budget = bills_policy.ssdFirstPrefixCacheMem(
         requested,
         ceiling,

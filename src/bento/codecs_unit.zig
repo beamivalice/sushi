@@ -25,9 +25,10 @@ fn keepShared() callconv(.c) void {
 }
 
 comptime {
-    exports.exportAll();
-    @export(&keepShared, .{ .name = "sushi_bento_codecs_keep_shared", .visibility = .hidden });
+    host.shared_cell.validateRegistry(shared_cells);
     for (shared_cells) |Cell| {
-        _ = Cell;
+        _ = &Cell.keep;
     }
+    @export(&keepShared, .{ .name = "sushi_bento_codecs_keep_shared", .visibility = .hidden });
+    exports.exportAll();
 }

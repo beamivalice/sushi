@@ -9,4 +9,4 @@ pub const sampler = @import("sampler.zig");
 pub const round_cost = @import("round_cost.zig");
 pub const mtp_policy = @import("mtp_policy.zig");
 pub const slot_admission = @import("slot_admission.zig");
-pub const tp = @import("tp.zig");
+pub const tp = @import("tp_types.zig");

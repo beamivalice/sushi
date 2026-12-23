@@ -783,7 +783,7 @@ pub const DsaState = struct {
             try self.appendKvOffloadPrepared(kc, vc, s, prep, 0);
             if (!api.core_mod.dryOn() and
                 (off.tails.len >= step5_offload.max_tail_frames - 2 or
-                    (off.rt.hasDeferredSeals(off.req_slot) and off.rt.manager.pool.occupiedCount() + 4 >= off.rt.n_slabs)))
+                    (off.rt.hasDeferredSeals(off.req_slot) and off.rt.manager.poolPtr().occupiedCount() + 4 >= off.rt.n_slabs)))
             {
                 try off.rt.flushEpoch(s);
                 off.rt.flushDeferredSealsForSlot(off.req_slot, null, false);

@@ -958,7 +958,7 @@ pub fn armDecodeEndPoint(slot: *Slot, gen: *Generator, checkpoints_on: bool) voi
     gen.end_point_armed = true;
 }
 
-pub fn takeDecodeEndPoint(slot: *Slot, hc: *@import("../prefix_cache.zig").HotPrefixCache, gen: *Generator) ?@import("../mtp_plan.zig").EndPoint {
+pub fn takeDecodeEndPoint(slot: *Slot, hc: *@import("../prefix_cache_client.zig").HotPrefixCache, gen: *Generator) ?@import("../mtp_plan.zig").EndPoint {
     if (!gen.end_point_armed) return null;
     const stop = gen.stop_token orelse return .not_eos;
     if (slot.cancelled.load(.acquire) or !@import("../spec_types.zig").isEosId(stop, slot.eos_token_ids)) return .not_eos;

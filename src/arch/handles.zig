@@ -13,6 +13,9 @@ pub const OpaqueBox = opaque_box.OpaqueBox;
 /// Type-erased handle to `arch/media.Tower` across trait and vtable boundaries.
 pub const MediaTowerOpaque = opaque {};
 
+/// Type-erased handle to `trunk.Trunk` across vtable and unit boundaries.
+pub const TrunkOpaque = opaque {};
+
 /// Fixed-capacity inline value storage for an architecture's `OwnConfig` inside `ModelConfig`.
 /// Value-copyable with zero heap allocation and compile-time size/alignment verification.
 pub const OwnConfigBox = OpaqueBox(8192, 16);

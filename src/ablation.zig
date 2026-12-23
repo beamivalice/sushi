@@ -6,7 +6,7 @@
 
 const std = @import("std");
 const builtin = @import("builtin");
-const rpc = @import("tp/rpc.zig");
+const rpc = @import("tp/rpc_types.zig");
 
 pub const manifest_format = "mlx-serve-ablation";
 pub const manifest_version = 1;

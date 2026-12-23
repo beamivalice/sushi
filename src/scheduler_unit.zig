@@ -18,9 +18,12 @@ pub const model_load_billing_backend = struct {};
 pub const trunk_kld_backend = struct {};
 pub const engine_backend = @import("engine_backend.zig");
 pub const text_chat_backend = struct {};
-pub const server_api_backend = struct {};
+pub const server_api_infer_backend = struct {};
+pub const server_api_admin_backend = struct {};
 pub const media_backend = struct {};
 pub const engram_backend = struct {};
+pub const kv_cache_io_backend = struct {};
+pub const expert_io_tp_backend = struct {};
 pub const host_backend = struct {};
 pub const cli_ops_backend = struct {};
 pub const mcp_backend = struct {};
@@ -38,7 +41,6 @@ const spec_types = @import("spec_types.zig");
 const mtp_group_planner = @import("mtp_group_planner.zig");
 const mtp_policy = @import("mtp_policy.zig");
 const mtp_round = @import("mtp_round.zig");
-const disk_write_stats = @import("disk_write_stats.zig");
 
 const scheduler_cells = .{
     adaptive_config.active_profiles_cell,
@@ -52,7 +54,6 @@ const scheduler_cells = .{
     mtp_group_planner.state_cell,
     mtp_policy.state_cell,
     mtp_round.state_cell,
-    disk_write_stats.state_cell,
 };
 
 fn keepShared() callconv(.c) void {

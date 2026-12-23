@@ -4785,3 +4785,71 @@ test "engram_store cache bills cover heap owners as well as their slices" {
     defer rc.destroy();
     try t.expectEqual(@sizeOf(RowCache) + rc.keys.len * 8 + rc.w.len + rc.filter.len * 8, RowCache.bytesFor(8, 256, 0));
 }
+
+test "engram_store_types: ABI layout predicates and C-ABI Task/BatchPool bridges preserve callconv(.c) and semantics" {
+    const t = std.testing;
+    comptime store_types.verifyCompatibilityPredicates();
+    comptime {
+        try t.expectEqual(std.builtin.CallingConvention.c, @typeInfo(@typeInfo(store_types.CabiTaskFn).pointer.child).@"fn".attrs.@"callconv");
+        try t.expectEqual(std.builtin.CallingConvention.c, @typeInfo(@typeInfo(store_types.CabiStopFn).pointer.child).@"fn".attrs.@"callconv");
+        try t.expectEqual(std.builtin.CallingConvention.c, @typeInfo(@typeInfo(store_types.BatchPool.CabiReadSiteFn).pointer.child).@"fn".attrs.@"callconv");
+        try t.expectEqual(std.builtin.CallingConvention.c, @typeInfo(@typeInfo(store_types.BatchPool.CabiEmitRowFn).pointer.child).@"fn".attrs.@"callconv");
+        try t.expectEqual(std.builtin.Type.ContainerLayout.@"extern", @typeInfo(store_types.BatchPool.RowRead).@"struct".layout);
+    }
+
+    // Round-trip TaskAdapter -> CabiTaskFn/CabiStopFn -> TaskBridge -> PoolCore.runTasks.
+    const TaskCtx = struct {
+        sum: std.atomic.Value(usize) = .init(0),
+        stopped: bool = false,
+        fn run(raw: *anyopaque, part_idx: usize, _: usize, _: usize) bool {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            _ = self.sum.fetchAdd(part_idx + 1, .monotonic);
+            return true;
+        }
+        fn stop(raw: *anyopaque) bool {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            return self.stopped;
+        }
+    };
+    var task_ctx = TaskCtx{};
+    var task_adapter = store_types.TaskAdapter{ .ctx = &task_ctx, .run_part = TaskCtx.run, .is_stopped = TaskCtx.stop };
+    var task_bridge = store_types.TaskBridge{
+        .ctx = @ptrCast(&task_adapter),
+        .run_part = store_types.TaskAdapter.runPartCabi,
+        .is_stopped = store_types.TaskAdapter.isStoppedCabi,
+    };
+    const pool = try ReadPool.create(t.allocator);
+    defer pool.destroy();
+    try t.expect(pool.runTasks(@ptrCast(&task_bridge), store_types.TaskBridge.runPartLocal, store_types.TaskBridge.isStoppedLocal, 6, true, null));
+    try t.expectEqual(@as(usize, 21), task_ctx.sum.load(.acquire));
+
+    task_ctx.stopped = true;
+    try t.expect(!pool.runTasks(@ptrCast(&task_bridge), store_types.TaskBridge.runPartLocal, store_types.TaskBridge.isStoppedLocal, 4, true, null));
+
+    // Round-trip ReadSiteAdapter/EmitRowAdapter -> Cabi -> Bridge -> BatchPool.runWide.
+    const WideCtx = struct {
+        out: [4][4]u8 = @splat(@splat(0)),
+        fn readSite(_: *const anyopaque, row_id: i64, _: usize, buf: []u8) bool {
+            if (row_id < 0) return false;
+            @memset(buf, @intCast(@as(u64, @intCast(row_id)) + 10));
+            return true;
+        }
+        fn emit(raw: *anyopaque, payload: []const u8, refs: []const BatchPool.RowRead) void {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            for (refs) |r| @memcpy(&self.out[r.dst], payload[0..4]);
+        }
+    };
+    var wide_ctx = WideCtx{};
+    const dummy: u8 = 0;
+    const read_adapter = store_types.BatchPool.ReadSiteAdapter{ .ctx = &dummy, .read_site = WideCtx.readSite };
+    const read_bridge = store_types.BatchPool.ReadSiteBridge{ .ctx = @ptrCast(&read_adapter), .read_site = store_types.BatchPool.ReadSiteAdapter.callCabi };
+    var emit_adapter = store_types.BatchPool.EmitRowAdapter{ .ctx = &wide_ctx, .emit_row = WideCtx.emit };
+    var emit_bridge = store_types.BatchPool.EmitRowBridge{ .ctx = @ptrCast(&emit_adapter), .emit_row = store_types.BatchPool.EmitRowAdapter.callCabi };
+    const bp = try BatchPool.create(t.allocator);
+    defer bp.destroy();
+    try t.expect(try bp.runWide(t.allocator, @ptrCast(&read_bridge), store_types.BatchPool.ReadSiteBridge.callLocal, null, 4, &.{ 3, 1, 3, 0 }, @ptrCast(&emit_bridge), store_types.BatchPool.EmitRowBridge.callLocal));
+    try t.expectEqualSlices(u8, &.{ 13, 13, 13, 13 }, &wide_ctx.out[0]);
+    try t.expectEqualSlices(u8, &.{ 11, 11, 11, 11 }, &wide_ctx.out[1]);
+    try t.expectEqualSlices(u8, &.{ 13, 13, 13, 13 }, &wide_ctx.out[2]);
+    try t.expectEqualSlices(u8, &.{ 10, 10, 10, 10 }, &wide_ctx.out[3]);
+}

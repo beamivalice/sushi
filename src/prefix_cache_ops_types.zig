@@ -3,7 +3,7 @@
 //! and `billing/static_bill.zig` so `scheduler/state.zig` and `engine_call.zig`
 //! do not form a cross-domain cycle with `prefix_cache_ops.zig`.
 const std = @import("std");
-const disk_placement = @import("disk_placement.zig");
+const disk_placement = @import("disk_placement_client.zig");
 const model_registry_mod = @import("model_registry.zig");
 const prefix_policy = @import("prefix_policy.zig");
 

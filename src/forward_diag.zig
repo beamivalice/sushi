@@ -1,5 +1,5 @@
 const std = @import("std");
-const shared_cell = @import("shared_cell.zig");
+const kernel_cells = @import("kernel_cells.zig");
 const mlx = @import("tensor.zig");
 const model_mod = @import("model.zig");
 const io_util_mod = @import("io_util.zig");
@@ -28,17 +28,6 @@ pub fn decodeProfReport() void {
     shared().decode_prof = .{};
 }
 
-const DecodeProf = struct {
-    calls: u64 = 0,
-    embed_ns: u64 = 0,
-    attn_ns: u64 = 0,
-    mlp_ns: u64 = 0,
-    lmhead_ns: u64 = 0,
-    // MoE internals (summed across all MoE layers per token)
-    moe_router_ns: u64 = 0,
-    moe_experts_ns: u64 = 0,
-    moe_shared_ns: u64 = 0,
-};
 /// One narrowed copy of a load-time constant table, keyed by dtype.
 pub const DtypeCastCache = struct {
     arr: mlx.mlx_array = .{ .ctx = null },
@@ -89,13 +78,8 @@ pub fn layerCap(n: usize) usize {
     return if (cap == 0) n else @min(cap, n);
 }
 
-pub const SharedState = struct {
-    decode_prof: DecodeProf = .{},
-    decode_prof_enabled: ?bool = null,
-    decode_prof_forced_rows: c_int = 0,
-    moe_dump_warmup_depth: u32 = 0,
-};
-pub const state_cell = shared_cell.Shared(SharedState, "forward_diag_state", .{});
+pub const SharedState = kernel_cells.ForwardDiagState;
+pub const state_cell = kernel_cells.forward_diag_state_cell;
 pub inline fn shared() *SharedState {
     return state_cell.get();
 }

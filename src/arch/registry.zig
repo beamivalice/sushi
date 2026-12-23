@@ -198,9 +198,11 @@ pub fn exportHostAlways() void {
         if (unit_split.call_text_chat_extern) {
             @export(&registerChatAllExternC, .{ .name = "sushi_arch_register_chat_all", .visibility = .hidden });
             @export(&registerHostOnlyAllC, .{ .name = "sushi_arch_register_all", .visibility = .hidden });
+            @export(&registerHostOnlyAllC, .{ .name = "sushi_arch_register_prefix_all", .visibility = .hidden });
         } else {
             @export(&registerChatAllC, .{ .name = "sushi_arch_register_chat_all", .visibility = .hidden });
             @export(&registerHostAllC, .{ .name = "sushi_arch_register_all", .visibility = .hidden });
+            @export(&registerHostAllC, .{ .name = "sushi_arch_register_prefix_all", .visibility = .hidden });
         }
     }
 }
@@ -231,11 +233,12 @@ fn registerMixedTestAllC() callconv(.c) void {
     vtable.registerAll(vtables[0..n]);
 }
 
-/// Exports `sushi_arch_register_all` and `sushi_arch_register_chat_all` for `-Dunits=true` test
-/// binaries with selective local architectures (`test-deepseek`, `test-qwen`, `test-step5`,
-/// `test-mistral5`): local architectures build their `ArchVTable` and forward exports directly,
-/// while non-local architectures resolve `sushi_arch_vtable_<arch>` from their precompiled
-/// `*_test.o` units, and chat vtables resolve from `text_chat_test.o` when linked.
+/// Exports `sushi_arch_register_all`, `sushi_arch_register_chat_all`, and
+/// `sushi_arch_register_prefix_all` for `-Dunits=true` test binaries with selective local
+/// architectures (`test-deepseek`, `test-qwen`, `test-step5`, `test-mistral5`): local
+/// architectures build their `ArchVTable` and forward exports directly, while non-local
+/// architectures resolve `sushi_arch_vtable_<arch>` from their precompiled `*_test.o` units,
+/// and chat vtables resolve from `text_chat_test.o` when linked.
 pub fn exportForTestUnits() void {
     comptime {
         for (std.meta.tags(Tag)) |t| {
@@ -250,6 +253,7 @@ pub fn exportForTestUnits() void {
             @export(&registerChatAllC, .{ .name = "sushi_arch_register_chat_all", .visibility = .hidden });
         }
         @export(&registerMixedTestAllC, .{ .name = "sushi_arch_register_all", .visibility = .hidden });
+        @export(&registerMixedTestAllC, .{ .name = "sushi_arch_register_prefix_all", .visibility = .hidden });
     }
 }
 
@@ -278,15 +282,17 @@ pub fn exportRoot(comptime Owner: type) void {
             exportArchForwardAll();
             @export(&registerChatAllC, .{ .name = "sushi_arch_register_chat_all", .visibility = .hidden });
             @export(&registerAllC, .{ .name = "sushi_arch_register_all", .visibility = .hidden });
+            @export(&registerAllC, .{ .name = "sushi_arch_register_prefix_all", .visibility = .hidden });
         }
     }
 }
 
-/// Unconditionally exports `sushi_arch_register_all` and `sushi_arch_register_chat_all`.
+/// Unconditionally exports `sushi_arch_register_all`, `sushi_arch_register_chat_all`, and `sushi_arch_register_prefix_all`.
 pub fn exportAlways() void {
     comptime {
         exportArchForwardAll();
         @export(&registerChatAllC, .{ .name = "sushi_arch_register_chat_all", .visibility = .hidden });
         @export(&registerAllC, .{ .name = "sushi_arch_register_all", .visibility = .hidden });
+        @export(&registerAllC, .{ .name = "sushi_arch_register_prefix_all", .visibility = .hidden });
     }
 }

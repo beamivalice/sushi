@@ -3,7 +3,7 @@
 //! calls. Header encoding reuses `disk_format.encodeHeader`.
 
 const std = @import("std");
-const shared_cell = @import("shared_cell.zig");
+const runtime_cells = @import("runtime_cells.zig");
 const mlx = @import("tensor.zig");
 const disk_format = @import("disk_format.zig");
 const io_util = @import("io_util.zig");
@@ -536,10 +536,8 @@ pub fn makeArrayFilled(
 }
 
 /// Batched `mlx_eval` calls performed by `materialize`, for regression tests.
-pub const SharedState = struct {
-    eval_count: std.atomic.Value(u64) = .init(0),
-};
-pub const state_cell = shared_cell.Shared(SharedState, "safetensors_state", .{});
+pub const SharedState = runtime_cells.SafetensorsState;
+pub const state_cell = runtime_cells.safetensors_state_cell;
 pub inline fn shared() *SharedState {
     return state_cell.get();
 }

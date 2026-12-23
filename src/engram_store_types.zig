@@ -65,45 +65,134 @@ pub inline fn bitReinterpret(comptime Dst: type, src: anytype) Dst {
     return out;
 }
 
-/// Verifies at comptime that two struct types have identical size, alignment, field names,
-/// field offsets, and layout-compatible field types (exact match or same-width/alignment pointer).
-pub fn assertIdenticalLayout(comptime A: type, comptime B: type) void {
-    if (@sizeOf(A) != @sizeOf(B) or @alignOf(A) != @alignOf(B)) {
-        @compileError("engram ABI layout mismatch: " ++ @typeName(A) ++ " vs " ++ @typeName(B));
-    }
-    const ai = @typeInfo(A).@"struct";
-    const bi = @typeInfo(B).@"struct";
-    if (ai.field_names.len != bi.field_names.len) {
-        @compileError("engram ABI field count mismatch: " ++ @typeName(A) ++ " vs " ++ @typeName(B));
-    }
-    inline for (ai.field_names, ai.field_types, bi.field_names, bi.field_types) |a_name, a_type, b_name, b_type| {
-        if (!std.mem.eql(u8, a_name, b_name)) {
-            @compileError("engram ABI field name mismatch: " ++ a_name ++ " vs " ++ b_name);
-        }
-        if (@offsetOf(A, a_name) != @offsetOf(B, b_name)) {
-            @compileError("engram ABI field offset mismatch for " ++ a_name);
-        }
-        if (a_type != b_type) {
-            if (!isCompatiblePtrType(a_type, b_type)) {
-                @compileError("engram ABI field type mismatch for " ++ a_name ++ ": " ++ @typeName(a_type) ++ " vs " ++ @typeName(b_type));
-            }
-        }
-    }
+fn sentinelsMatch(comptime Child: type, comptime a_ptr: ?*const anyopaque, comptime b_ptr: ?*const anyopaque) bool {
+    if (a_ptr == null and b_ptr == null) return true;
+    if (a_ptr == null or b_ptr == null) return false;
+    const a_val: Child = @as(*const Child, @ptrCast(@alignCast(a_ptr.?))).*;
+    const b_val: Child = @as(*const Child, @ptrCast(@alignCast(b_ptr.?))).*;
+    return std.meta.eql(a_val, b_val);
 }
 
-fn isCompatiblePtrType(comptime A: type, comptime B: type) bool {
+/// Comptime structural ABI compatibility predicate for mirrored Engram cross-unit types.
+/// Enforces identical type kind, size, alignment, pointer attributes/sentinels (allowing `.one`
+/// opaque handle mirrors of concrete structs), array lengths/sentinels, struct layout/tuple flags,
+/// field names/offsets/alignments/comptime flags, packed bit offsets & backing integers, and fn sigs.
+pub fn isCompatibleType(comptime A: type, comptime B: type) bool {
+    if (A == B) return true;
+    const ta = @typeInfo(A);
+    const tb = @typeInfo(B);
+    if (@intFromEnum(ta) != @intFromEnum(tb)) return false;
+    if (ta == .@"fn") {
+        const af = ta.@"fn";
+        const bf = tb.@"fn";
+        if (!std.meta.eql(af.attrs, bf.attrs) or af.param_types.len != bf.param_types.len) return false;
+        inline for (af.param_types, bf.param_types) |pa, pb| {
+            if ((pa == null) != (pb == null)) return false;
+            if (pa != null and !isCompatibleType(pa.?, pb.?)) return false;
+        }
+        if ((af.return_type == null) != (bf.return_type == null)) return false;
+        return af.return_type == null or isCompatibleType(af.return_type.?, bf.return_type.?);
+    }
     if (@sizeOf(A) != @sizeOf(B) or @alignOf(A) != @alignOf(B)) return false;
-    return switch (@typeInfo(A)) {
-        .pointer => |pa| switch (@typeInfo(B)) {
-            .pointer => |pb| pa.size == pb.size and pa.size == .one,
-            else => false,
+    return switch (ta) {
+        .@"struct" => hasIdenticalLayout(A, B),
+        .array => |aa| blk: {
+            const ba = tb.array;
+            if (aa.len != ba.len) break :blk false;
+            if (!isCompatibleType(aa.child, ba.child)) break :blk false;
+            if ((aa.sentinel_ptr == null) != (ba.sentinel_ptr == null)) break :blk false;
+            if (aa.sentinel_ptr != null and aa.child != ba.child) break :blk false;
+            break :blk sentinelsMatch(aa.child, aa.sentinel_ptr, ba.sentinel_ptr);
         },
-        .optional => |oa| switch (@typeInfo(B)) {
-            .optional => |ob| isCompatiblePtrType(oa.child, ob.child),
-            else => false,
+        .optional => |ao| isCompatibleType(ao.child, tb.optional.child),
+        .pointer => |ap| blk: {
+            const bp = tb.pointer;
+            if (ap.size != bp.size or !std.meta.eql(ap.attrs, bp.attrs)) break :blk false;
+            if ((ap.sentinel_ptr == null) != (bp.sentinel_ptr == null)) break :blk false;
+            if (ap.sentinel_ptr != null) {
+                if (ap.child != bp.child) break :blk false;
+                break :blk sentinelsMatch(ap.child, ap.sentinel_ptr, bp.sentinel_ptr);
+            }
+            if (isCompatibleType(ap.child, bp.child)) break :blk true;
+            // Allow single-item opaque handle mirrors (`*ReadPool` / `*MappedBuf`) paired with concrete structs.
+            if (ap.size == .one) {
+                const ca = @typeInfo(ap.child);
+                const cb = @typeInfo(bp.child);
+                const opaque_struct_pair = (ca == .@"opaque" and (cb == .@"struct" or cb == .@"opaque")) or
+                    (cb == .@"opaque" and ca == .@"struct");
+                if (opaque_struct_pair) break :blk true;
+            }
+            break :blk false;
         },
         else => false,
     };
+}
+
+pub fn hasIdenticalLayout(comptime A: type, comptime B: type) bool {
+    if (@typeInfo(A) != .@"struct" or @typeInfo(B) != .@"struct") return false;
+    if (@sizeOf(A) != @sizeOf(B) or @alignOf(A) != @alignOf(B)) return false;
+    const ai = @typeInfo(A).@"struct";
+    const bi = @typeInfo(B).@"struct";
+    if (ai.layout != bi.layout or ai.is_tuple != bi.is_tuple) return false;
+    if (ai.layout == .@"packed" and (@bitSizeOf(A) != @bitSizeOf(B) or ai.backing_integer != bi.backing_integer)) return false;
+    if (ai.field_names.len != bi.field_names.len) return false;
+    inline for (ai.field_names, ai.field_types, ai.field_attrs, bi.field_names, bi.field_types, bi.field_attrs) |a_name, a_type, a_attr, b_name, b_type, b_attr| {
+        if (!std.mem.eql(u8, a_name, b_name)) return false;
+        if (a_attr.@"comptime" != b_attr.@"comptime") return false;
+        if (!a_attr.@"comptime") {
+            const a_align = a_attr.@"align" orelse @alignOf(a_type);
+            const b_align = b_attr.@"align" orelse @alignOf(b_type);
+            if (a_align != b_align) return false;
+            if (ai.layout == .@"packed") {
+                if (@bitSizeOf(a_type) != @bitSizeOf(b_type)) return false;
+                if (@bitOffsetOf(A, a_name) != @bitOffsetOf(B, b_name)) return false;
+            } else {
+                if (@sizeOf(a_type) != @sizeOf(b_type) or @alignOf(a_type) != @alignOf(b_type)) return false;
+                if (@offsetOf(A, a_name) != @offsetOf(B, b_name)) return false;
+            }
+        }
+        if (!isCompatibleType(a_type, b_type)) return false;
+    }
+    return true;
+}
+
+/// Verifies at comptime that two struct types have identical ABI layout.
+pub fn assertIdenticalLayout(comptime A: type, comptime B: type) void {
+    if (!hasIdenticalLayout(A, B)) {
+        @compileError("engram ABI layout mismatch: " ++ @typeName(A) ++ " vs " ++ @typeName(B));
+    }
+}
+
+/// Comptime self-check verifying `isCompatibleType` and `hasIdenticalLayout` catch pointer
+/// constness/alignment/sentinel skew, struct layout, tuple, packed backing integer, and field align mismatches.
+pub fn verifyCompatibilityPredicates() void {
+    const AutoA = struct { a: u32, b: u32 };
+    const AutoB = struct { a: u32, b: u32 };
+    const ExternA = extern struct { a: u32, b: u32 };
+    const TupleA = struct { u32, u32 };
+    const NamedTuple = struct { @"0": u32, @"1": u32 };
+    const PackedU16 = packed struct(u16) { a: u8, b: u8 };
+    const PackedI16 = packed struct(i16) { a: u8, b: u8 };
+    const Align4 = struct { a: u32 align(4), b: u32 };
+    const Align8 = struct { a: u32 align(8), b: u32 };
+    const OpaqueHandle = opaque {};
+
+    std.debug.assert(isCompatibleType(AutoA, AutoB));
+    std.debug.assert(hasIdenticalLayout(AutoA, AutoB));
+    std.debug.assert(isCompatibleType(*OpaqueHandle, *AutoA));
+    std.debug.assert(isCompatibleType(?*const OpaqueHandle, ?*const AutoA));
+
+    std.debug.assert(!isCompatibleType(*u8, *const u8));
+    std.debug.assert(!isCompatibleType(*OpaqueHandle, *const AutoA));
+    std.debug.assert(!isCompatibleType(*u32, *f32));
+    std.debug.assert(!isCompatibleType([*:0]const u8, [*]const u8));
+    std.debug.assert(!isCompatibleType([4:0]u8, [4:1]u8));
+    std.debug.assert(!isCompatibleType(AutoA, ExternA));
+    std.debug.assert(!hasIdenticalLayout(AutoA, ExternA));
+    std.debug.assert(!isCompatibleType(TupleA, NamedTuple));
+    std.debug.assert(!isCompatibleType(PackedU16, PackedI16));
+    std.debug.assert(!hasIdenticalLayout(PackedU16, PackedI16));
+    std.debug.assert(!isCompatibleType(Align4, Align8));
 }
 
 /// A model's Engram modules: the layer each sits at, the id its hash multipliers are drawn with, its table's rows, and
@@ -615,6 +704,45 @@ pub const RowCache = struct {
 pub const TaskFn = *const fn (ctx: *anyopaque, part_idx: usize, parts: usize, slot_idx: usize) bool;
 pub const StopFn = *const fn (ctx: *anyopaque) bool;
 
+/// C-ABI equivalents of `TaskFn` and `StopFn` used across `sushi_engram_store_*` boundaries so
+/// `callconv(.auto)` function pointers never cross `.o` units.
+pub const CabiTaskFn = *const fn (ctx: *anyopaque, part_idx: usize, parts: usize, slot_idx: usize) callconv(.c) bool;
+pub const CabiStopFn = *const fn (ctx: *anyopaque) callconv(.c) bool;
+
+/// Synchronous caller-side adapter wrapping `(ctx, TaskFn, ?StopFn)` into `callconv(.c)` callbacks.
+pub const TaskAdapter = struct {
+    ctx: *anyopaque,
+    run_part: TaskFn,
+    is_stopped: ?StopFn,
+
+    pub fn runPartCabi(raw: *anyopaque, part_idx: usize, parts: usize, slot_idx: usize) callconv(.c) bool {
+        const self: *const TaskAdapter = @ptrCast(@alignCast(raw));
+        return self.run_part(self.ctx, part_idx, parts, slot_idx);
+    }
+
+    pub fn isStoppedCabi(raw: *anyopaque) callconv(.c) bool {
+        const self: *const TaskAdapter = @ptrCast(@alignCast(raw));
+        return self.is_stopped.?(self.ctx);
+    }
+};
+
+/// Synchronous callee-side bridge adapting `(ctx, CabiTaskFn, ?CabiStopFn)` back into local Zig callbacks.
+pub const TaskBridge = struct {
+    ctx: *anyopaque,
+    run_part: CabiTaskFn,
+    is_stopped: ?CabiStopFn,
+
+    pub fn runPartLocal(raw: *anyopaque, part_idx: usize, parts: usize, slot_idx: usize) bool {
+        const self: *const TaskBridge = @ptrCast(@alignCast(raw));
+        return self.run_part(self.ctx, part_idx, parts, slot_idx);
+    }
+
+    pub fn isStoppedLocal(raw: *anyopaque) bool {
+        const self: *const TaskBridge = @ptrCast(@alignCast(raw));
+        return self.is_stopped.?(self.ctx);
+    }
+};
+
 pub const PrefetchVTable = struct {
     run_body: *const fn (node: *PrefetchNode, core: *PoolCore) void,
     retain: *const fn (node: *PrefetchNode) void,
@@ -752,7 +880,7 @@ pub const BatchPool = struct {
     pub const ROW_BUF = 512;
     pub const WIDE_INSERT_BATCH: usize = 32;
 
-    pub const RowRead = struct {
+    pub const RowRead = extern struct {
         row: i64,
         dst: usize,
 
@@ -763,6 +891,51 @@ pub const BatchPool = struct {
 
     pub const ReadSiteFn = *const fn (ctx: *const anyopaque, row_id: i64, region: usize, buf: []u8) bool;
     pub const EmitRowFn = *const fn (ctx: *anyopaque, raw: []const u8, refs: []const RowRead) void;
+
+    /// C-ABI equivalents of `ReadSiteFn` and `EmitRowFn` using explicit `(ptr, len)` buffers so
+    /// Zig-ABI function pointers and slices never cross `.o` unit boundaries.
+    pub const CabiReadSiteFn = *const fn (ctx: *const anyopaque, row_id: i64, region: usize, buf_ptr: [*]u8, buf_len: usize) callconv(.c) bool;
+    pub const CabiEmitRowFn = *const fn (ctx: *anyopaque, raw_ptr: [*]const u8, raw_len: usize, refs_ptr: [*]const RowRead, refs_len: usize) callconv(.c) void;
+
+    pub const ReadSiteAdapter = struct {
+        ctx: *const anyopaque,
+        read_site: ReadSiteFn,
+
+        pub fn callCabi(raw: *const anyopaque, row_id: i64, region: usize, buf_ptr: [*]u8, buf_len: usize) callconv(.c) bool {
+            const self: *const ReadSiteAdapter = @ptrCast(@alignCast(raw));
+            return self.read_site(self.ctx, row_id, region, buf_ptr[0..buf_len]);
+        }
+    };
+
+    pub const ReadSiteBridge = struct {
+        ctx: *const anyopaque,
+        read_site: CabiReadSiteFn,
+
+        pub fn callLocal(raw: *const anyopaque, row_id: i64, region: usize, buf: []u8) bool {
+            const self: *const ReadSiteBridge = @ptrCast(@alignCast(raw));
+            return self.read_site(self.ctx, row_id, region, buf.ptr, buf.len);
+        }
+    };
+
+    pub const EmitRowAdapter = struct {
+        ctx: *anyopaque,
+        emit_row: EmitRowFn,
+
+        pub fn callCabi(raw: *anyopaque, raw_ptr: [*]const u8, raw_len: usize, refs_ptr: [*]const RowRead, refs_len: usize) callconv(.c) void {
+            const self: *const EmitRowAdapter = @ptrCast(@alignCast(raw));
+            self.emit_row(self.ctx, raw_ptr[0..raw_len], refs_ptr[0..refs_len]);
+        }
+    };
+
+    pub const EmitRowBridge = struct {
+        ctx: *anyopaque,
+        emit_row: CabiEmitRowFn,
+
+        pub fn callLocal(raw: *anyopaque, raw_bytes: []const u8, refs: []const RowRead) void {
+            const self: *const EmitRowBridge = @ptrCast(@alignCast(raw));
+            self.emit_row(self.ctx, raw_bytes.ptr, raw_bytes.len, refs.ptr, refs.len);
+        }
+    };
 
     wide_preads: std.atomic.Value(u64) align(2 * std.atomic.cache_line) = .init(0),
     narrow_preads: std.atomic.Value(u64) align(2 * std.atomic.cache_line) = .init(0),

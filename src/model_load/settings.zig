@@ -12,7 +12,7 @@ const model_mod = @import("../model.zig");
 const model_settings = @import("../model_settings.zig");
 const kv_quant_mod = @import("../kv_quant.zig");
 const depth_bounds = @import("../mtp_depth_bounds.zig");
-const expert_plan = @import("../expert_plan.zig");
+const expert_plan = @import("../expert_plan_types.zig");
 const spec_types = @import("../spec_types.zig");
 const catalog_mod = @import("../checkpoint_catalog.zig");
 const prefill_plan = @import("../prefill_plan.zig");
@@ -1255,7 +1255,7 @@ test "replanKvOffloadForHeadroom accounts for streamed expert_cache + workspace 
 }
 
 test "tpConfigDigest distinguishes resolved max_concurrent across TP ranks" {
-    const rpc = @import("../tp/rpc.zig");
+    const rpc = @import("../tp/rpc_types.zig");
     var a = ModelConfig{ .model_type = "deepseek_v41", .num_hidden_layers = 40, .hidden_size = 5120, .max_concurrent = 1 };
     var b = a;
     b.max_concurrent = 3;

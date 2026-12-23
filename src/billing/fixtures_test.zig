@@ -8,7 +8,7 @@ pub const PinCfg = model_mod.ModelConfig;
 const bills_policy = @import("policy.zig");
 const bills_ledger = @import("ledger_plan.zig");
 const launch_state = @import("../runtime_state.zig");
-const prefix_cache_mod = @import("../prefix_cache.zig");
+const prefix_cache_mod = @import("../prefix_cache_client.zig");
 const testing = std.testing;
 
 /// A stand-in for the deployed long-context pack: a GDN+MoE trunk with a QSA

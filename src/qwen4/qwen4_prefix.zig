@@ -2,16 +2,16 @@
 //! entry, and the adoption of a committed MTP head. Reached through `arch/prefix.zig`.
 const std = @import("std");
 const mlx = @import("../tensor.zig");
-const restore_dump = @import("../restore_dump.zig");
+const restore_dump = @import("../restore_dump_client.zig");
 const trunk_mod = @import("../trunk.zig");
 const qwen4_mtp = @import("qwen4_forward_call.zig");
-const pc = @import("../prefix_cache.zig");
+const pc = @import("../prefix_cache_client.zig");
 const log = @import("../log.zig");
 const qwen4_exp = @import("qwen4_exp.zig");
 const qsa_state = @import("qwen4_qsa_state.zig");
 const qwen4_offload = @import("qwen4_offload.zig");
 const qwen4_state = @import("qwen4_state.zig");
-const kv_disk_cache = @import("../kv_disk_cache.zig");
+const kv_disk_cache = @import("../kv_disk_client.zig");
 const model_mod = @import("../model.zig");
 
 /// Each turn's prompt-end GDN state is the restore point the next turn takes and nothing else does: held in RAM, not
@@ -282,7 +282,7 @@ pub fn diskLayoutKey(allocator: std.mem.Allocator, config: *const @import("../mo
         (if (lp.isActive()) LoopKey{ .depth = lp.depth, .digest = lp.digest } else null)
     else
         null;
-    const pick_tolerance: f32 = if (xfm.expert_stream != null) @import("../expert_plan.zig").shared().pick_tolerance else 0;
+    const pick_tolerance: f32 = if (xfm.expert_stream != null) @import("../expert_plan_types.zig").shared().pick_tolerance else 0;
     const cache_bias: f32 = if (xfm.expert_stream) |e|
         if (config.expertCacheBiasAuto() and e.cache_bias > 0) config.expertCacheBiasLayoutKey() else e.cache_bias
     else

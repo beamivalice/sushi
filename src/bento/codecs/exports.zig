@@ -7,6 +7,7 @@ const host = @import("tensor_host");
 const format = @import("sushi_trellis").format;
 const metal_ctx = @import("../core/metal_ctx.zig");
 const pool_mod = @import("../core/pool.zig");
+const sink_mod = @import("../core/sink.zig");
 const stages_mod = @import("../core/stages.zig");
 const types = @import("types.zig");
 const sigs = @import("sigs.zig");
@@ -267,7 +268,11 @@ pub const fns = struct {
         return stq_tensor.resolveRuleSpec(rule, base_rate, base_dec);
     }
 
-    pub fn stq_tensor_run(allocator: std.mem.Allocator, io: std.Io, opts: stq.Options, report: ?stq.ReportFn, report_ctx: ?*anyopaque) anyerror!stq.Summary {
+    pub fn stq_tensor_run(allocator: std.mem.Allocator, io: std.Io, opts: stq.Options, cabi_sink: ?sink_mod.CabiSink) anyerror!stq.Summary {
+        var bridge = sink_mod.Bridge{};
+        const local_sink = bridge.bind(cabi_sink);
+        const report: ?stq.ReportFn = if (local_sink) |s| s.write else null;
+        const report_ctx: ?*anyopaque = if (local_sink) |s| s.ctx else null;
         return stq_tensor.run(allocator, host.io_util.local(io), opts, report, report_ctx);
     }
 
@@ -327,6 +332,15 @@ pub const fns = struct {
 };
 
 pub fn exportAll() void {
+    comptime {
+        host.unit_call.err_name.assertNoRawErrors(ms.CabiSide);
+        host.unit_call.err_name.assertNoRawErrors(sink_mod.CabiSink);
+        for (std.meta.declarations(fns)) |decl_name| {
+            if (!@hasDecl(sigs.Sigs, decl_name)) {
+                @compileError("bento/codecs/exports: fns." ++ decl_name ++ " missing from codecs/sigs.Sigs");
+            }
+        }
+    }
     host.unit_call.verifySigs(sigs.Sigs, fns);
     host.unit_call.exportAll("sushi_bento_codecs_", fns);
 }

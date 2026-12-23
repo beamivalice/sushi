@@ -19,8 +19,8 @@ const dsv41_loop = @import("dsv41_loop.zig");
 const dsv41_lora = @import("dsv41_lora.zig");
 const dsv41_flags = @import("dsv41_flags.zig");
 const loop_ops = @import("../tensor/loop_ops.zig");
-const expert_stream_mod = @import("../expert_stream.zig");
-const expert_metrics = @import("../expert_stream/metrics.zig");
+const expert_stream_mod = @import("../expert_stream_types.zig");
+const expert_metrics = @import("../expert_stream_types.zig");
 const sushi_trellis = @import("sushi_trellis");
 const expert_trellis_kernels = sushi_trellis.kernels;
 const expert_quant_mod = @import("../expert_quant.zig");
@@ -34,7 +34,7 @@ const sampler_draw = @import("../sampler_draw.zig");
 const seen_penalty = @import("../seen_penalty.zig");
 const spec_types = @import("../spec_types.zig");
 const io_util_mod = @import("../io_util.zig");
-const tp = @import("../tp.zig");
+const tp = @import("../tp_types.zig");
 const expectError = @import("../test_expect.zig").expectError;
 const ModelConfig = model_mod.ModelConfig;
 const Weights = model_weights.Weights;
@@ -103,7 +103,7 @@ fn newDsv41ExpertEngine(allocator: std.mem.Allocator, config: *const ModelConfig
         const d = try allocator.create(expert_usage.Drop);
         errdefer allocator.destroy(d);
         d.* = if (cat) |c|
-            try @import("../expert_store.zig").loadDropFromCatalog(allocator, c, config.expertGeometry(), config.expert_layout, config.expertDropRequest())
+            try @import("../expert_store_types.zig").loadDropFromCatalog(allocator, c, config.expertGeometry(), config.expert_layout, config.expertDropRequest())
         else
             try expert_stream_mod.quant.loadDrop(allocator, dir, config.expertGeometry(), config.expert_layout, config.expertDropRequest());
         break :blk d;
@@ -361,7 +361,7 @@ pub fn initDsv41(allocator: std.mem.Allocator, config: ModelConfig, weights: *We
                 const io_ = std.Io.Threaded.global_single_threaded.io();
                 var override_buf: [std.fs.max_path_bytes]u8 = undefined;
                 var dir_buf: [std.fs.max_path_bytes]u8 = undefined;
-                const dir: []const u8 = @import("../disk_placement.zig").kvOffloadDir(@import("../runtime_state.zig").activeKvOffloadDir(io_, &override_buf), &dir_buf);
+                const dir: []const u8 = @import("../disk_placement_client.zig").kvOffloadDir(@import("../runtime_state.zig").activeKvOffloadDir(io_, &override_buf), &dir_buf);
                 @import("../io_util.zig").makeDirPath(io_, dir) catch {};
                 const rt = dsv41_offload.Runtime.create(allocator, .{
                     .cfg = mdl.cfg,
@@ -372,7 +372,7 @@ pub fn initDsv41(allocator: std.mem.Allocator, config: ModelConfig, weights: *We
                     .dir = dir,
                     .max_window_rows = @intCast(@max(mdl.servedJoinedRows(), @as(usize, dsv41_config.ring_slack))),
                     .gov = governor_mod.global(),
-                }) catch |err| return @import("../disk_placement.zig").kvOffloadInitError(dir, err);
+                }) catch |err| return @import("../disk_placement_client.zig").kvOffloadInitError(dir, err);
                 mdl.kv_offload = rt;
                 shell.config.kv_offload_active = true;
                 shell.config.kv_offload_slab_bytes = @as(u64, n_slabs) * @as(u64, geom.page_bytes);
@@ -1650,7 +1650,7 @@ fn leadRestoreState(m: *dsv41_model.Model, req: ?*dsv41_model.Request, st: *cons
 const ablation = @import("../ablation.zig");
 
 fn activeFromStep(m: *const dsv41_model.Model, flags: u32, bits: u32, idx: u32) !?ablation.Active {
-    if (flags & @import("../tp/rpc.zig").Header.flag_ablate == 0) return null;
+    if (flags & @import("../tp/rpc_types.zig").Header.flag_ablate == 0) return null;
     return ablation.tpStepActive(m.profile_registry orelse return error.AblationProfileUnknown, flags, bits, idx);
 }
 

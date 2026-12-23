@@ -8,7 +8,7 @@
 //! and folding `x_scale * (w_scale * C + qsum * (offset * w_scale + w_bias))` in fp32.
 
 const std = @import("std");
-const shared_cell = @import("shared_cell.zig");
+const kernel_cells = @import("kernel_cells.zig");
 const msl = @import("kernels/msl/affine_int8.zig");
 const mlx = @import("tensor.zig");
 const log = @import("log.zig");
@@ -29,15 +29,8 @@ pub const MIN_SHARED_N: usize = 64;
 /// Minimum average rows per expert where grouped INT8 NAX beats stock gather_qmm_rhs_nax.
 pub const GATHER_MIN_AVG_ROWS: usize = 16;
 
-pub const SharedState = struct {
-    override: ?bool = null,
-    engaged: u64 = 0,
-    gather_engaged: u64 = 0,
-    quant_calls: u64 = 0,
-    fused_swiglu_quant_calls: u64 = 0,
-    fused_rmsnorm_quant_calls: u64 = 0,
-};
-pub const state_cell = shared_cell.Shared(SharedState, "affine_int8_nax_state", .{});
+pub const SharedState = kernel_cells.AffineInt8NaxState;
+pub const state_cell = kernel_cells.affine_int8_nax_state_cell;
 pub inline fn shared() *SharedState {
     return state_cell.get();
 }
@@ -278,7 +271,7 @@ pub const AddRmsNormQuant = struct {
     }
 };
 
-pub const swiglu_sig_tables_cell = shared_cell.Shared(@import("sushi_trellis").side_cache.SideCache(mlx.mlx_dtype, 2), "affine_int8_nax_swiglu_sig_tables", .{});
+pub const swiglu_sig_tables_cell = @import("sushi_trellis").side_cache.swiglu_sig_tables_cell;
 inline fn swigluSigTables() *@import("sushi_trellis").side_cache.SideCache(mlx.mlx_dtype, 2) {
     return swiglu_sig_tables_cell.get();
 }

@@ -20,9 +20,8 @@ const std = @import("std");
 const mlx = @import("tensor.zig");
 const metal_keys = @import("metal_keys.zig");
 const log = @import("log.zig");
-const device = @import("sushi_device");
 const expectError = @import("test_expect.zig").expectError;
-const shared_cell = @import("shared_cell.zig");
+const kernel_cells = @import("kernel_cells.zig");
 const sampler_msl = @import("kernels/msl/sampler.zig");
 const sampler_par_msl = @import("kernels/msl/sampler_par.zig");
 
@@ -33,12 +32,7 @@ pub const max_rows = @import("transient_peak.zig").max_verify_rows;
 /// A row's threadgroup sizes, the widest first. A GPU may grant a register-heavy kernel fewer threads than it asks (an
 /// M1 grants this one 768): a launch it refuses for size takes the next rung for the process, and the draw is the
 /// rule's at every rung.
-const LadderState = struct {
-    ladder: device.ThreadLadder = .{ .rungs = &.{ 1024, 512, 256 } },
-    reject_ladder: device.ThreadLadder = .{ .rungs = &.{ 1024, 512, 256 } },
-    grant_for_test: usize = std.math.maxInt(usize),
-};
-pub const ladder_cell = shared_cell.Shared(LadderState, "sampler_draw_ladder", .{});
+pub const ladder_cell = kernel_cells.sampler_draw_ladder_cell;
 
 /// A test seam: the ladder back on its widest rung, as a fresh process holds it, under `grant` (maxInt: the GPU's own).
 pub fn ladderForTest(grant: usize) void {

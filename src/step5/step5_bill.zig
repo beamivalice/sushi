@@ -11,7 +11,6 @@ const pool_class = @import("../tensor/pool_class.zig");
 const plan_region = @import("../tensor/plan/plan_region.zig");
 const row_store = @import("../row_store.zig");
 const step5_config = @import("step5_config.zig");
-const prefix_cache_mod = @import("../prefix_cache.zig");
 const prefix_controller = @import("../arch/prefix_controller.zig");
 const kv_offload_types = @import("../kv_offload/types.zig");
 const slab_layout = @import("step5_slab_layout.zig");
@@ -235,7 +234,7 @@ pub fn requestLogitsRows(mtp_active: bool) u64 {
 pub fn checkpointCap(config: *const model_mod.ModelConfig, chunk: u64) u64 {
     const base = bills_policy.launchCheckpointStride(config);
     const stride: u64 = bills_ledger.walkStride(config, base, chunk);
-    if (stride == 0 or !prefix_cache_mod.ssdFirstActive(config, bills_policy.diskTierOn(config), bills_policy.ramTierOn(config))) return 0;
+    if (stride == 0 or !bills_policy.ssdFirstActive(config, bills_policy.diskTierOn(config), bills_policy.ramTierOn(config))) return 0;
     return server_state.shared().disk_writer_permit_bytes;
 }
 
@@ -823,7 +822,7 @@ test "R5B-04b: step5 checkpointCap keeps copy_cap when RAM and SSD prefix tiers 
     };
     try testing.expect(bills_policy.diskTierOn(&cfg));
     try testing.expect(bills_policy.ramTierOn(&cfg));
-    try testing.expect(prefix_cache_mod.ssdFirstActive(&cfg, true, true));
+    try testing.expect(bills_policy.ssdFirstActive(&cfg, true, true));
 
     const terms = ledgerTerms(&cfg, 8, 4096).?;
     try testing.expectEqual(server_state.shared().disk_writer_permit_bytes, terms.copy_cap);

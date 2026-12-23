@@ -22,21 +22,22 @@ const SpecSnap = pc.SpecSnap;
 const HotPrefixCache = pc.HotPrefixCache;
 const LookupResult = pc.LookupResult;
 const SpecAdopt = pc.SpecAdopt;
-const conv_shape_pc = pc.conv_shape_pc;
-const mediaTurnTokens = pc.mediaTurnTokens;
-const pcArange = pc.pcArange;
-const pcArrEqual = pc.pcArrEqual;
-const pcBuildHybrid = pc.pcBuildHybrid;
-const pcEmptySsm = pc.pcEmptySsm;
-const pcFreeHybrid = pc.pcFreeHybrid;
-const pcFreeQsaHybrid = pc.pcFreeQsaHybrid;
-const pcQsaExpectViewEqual = pc.pcQsaExpectViewEqual;
-const pcQsaSliceAxis1 = pc.pcQsaSliceAxis1;
-const pcRowBytes = pc.pcRowBytes;
-const pcSsmVal = pc.pcSsmVal;
+const util = @import("../prefix_cache_helpers_test.zig");
+const conv_shape_pc = util.conv_shape_pc;
+const mediaTurnTokens = util.mediaTurnTokens;
+const pcArange = util.pcArange;
+const pcArrEqual = util.pcArrEqual;
+const pcBuildHybrid = util.pcBuildHybrid;
+const pcEmptySsm = util.pcEmptySsm;
+const pcFreeHybrid = util.pcFreeHybrid;
+const pcFreeQsaHybrid = util.pcFreeQsaHybrid;
+const pcQsaExpectViewEqual = util.pcQsaExpectViewEqual;
+const pcQsaSliceAxis1 = util.pcQsaSliceAxis1;
+const pcRowBytes = util.pcRowBytes;
+const pcSsmVal = util.pcSsmVal;
 const specAdoptPlan = pc.specAdoptPlan;
-const testFillCache = pc.testFillCache;
-const testWriteCacheLayer = pc.testWriteCacheLayer;
+const testFillCache = util.testFillCache;
+const testWriteCacheLayer = util.testWriteCacheLayer;
 
 /// Fill a head-shaped cache: one layer at `layer` (the qwen4_exp MTP head's layer is never 0),
 /// driven through `Trunk.qwen4MtpAdvance` as `qwen4MtpForward` drives it.
@@ -1567,8 +1568,8 @@ test "HotPrefixCache: a verbatim re-send restores at prompt_len-1" {
 test "HotPrefixCache: a hybrid full-prefix extend checks out under SSD-first" {
     try mlx.requireGpu();
     const s = mlx.gpuStream();
-    pc.restore_move_override = true;
-    defer pc.restore_move_override = null;
+    pc.shared().restore_move_override = true;
+    defer pc.shared().restore_move_override = null;
     var toks: [10]u32 = undefined;
     for (&toks, 0..) |*t, i| t.* = @intCast(i + 1);
     var prompt: [12]u32 = undefined;
@@ -1616,8 +1617,8 @@ test "HotPrefixCache: a partial takeover whose QSA slice fails, at any of its ca
             const rec = mlx.fault.sitesPtr();
             const recording = rec.list != null;
             if (recording) rec.paused = true;
-            pc.restore_move_override = true;
-            defer pc.restore_move_override = null;
+            pc.shared().restore_move_override = true;
+            defer pc.shared().restore_move_override = null;
             var failing = std.testing.FailingAllocator.init(testing.allocator, .{});
             const a = failing.allocator();
             var toks: [1024]u32 = undefined;

@@ -1,18 +1,18 @@
 //! Host HTTP / server / dispatch compilation unit (`host_http.o`) under `-Dunits=true`:
-//! compiled in parallel with `host_cli_ops.o`, `mcp.o`, `server_api.o`, `engine.o`,
-//! `text_chat.o`, `shared_cells.o`, `cooler.o`, `trellis.o`, per-arch units, and `bento*.o`.
+//! compiled in parallel with `host_net_tls.o`, `host_cli_ops.o`, `mcp.o`, `server_api_infer.o`,
+//! `server_api_admin.o`, `engine.o`, `text_chat.o`, `shared_cells.o`, `cooler.o`, `trellis.o`,
+//! per-arch units, and `bento*.o`.
 //!
 //! Owns host-specific `Shared` / `SharedThreadLocal` cells (`!@hasDecl(root, "sushi_unit")`),
-//! is the SOLE owner of `std.http.Client` / `std.crypto.tls` (`update.zig`, `pack_update.zig`,
-//! `http_client_bridge.zig`), exports `sushi_host_main` (for `src/exe.zig`) and `sushi_engine_v1`
-//! (for `src/engine_dylib_root.zig`), and imports ZERO `src/<arch>/`, ZERO `src/arch/registry.zig`,
-//! ZERO `engine_digest`, and ZERO `-Darchs` so `sushi` and `libsushi_engine.dylib` share the
-//! exact same `host_http.o`.
+//! exports `sushi_host_main` (for `src/exe.zig`) and `sushi_engine_v1` (for
+//! `src/engine_dylib_root.zig`), contains ZERO `std.http.Client` / `std.crypto.tls` (outbound
+//! TLS lives solely in `host_net_tls.o`), and imports ZERO `src/<arch>/`, ZERO
+//! `src/arch/registry.zig`, ZERO `engine_digest`, and ZERO `-Darchs` so `sushi` and
+//! `libsushi_engine.dylib` share the exact same `host_http.o`.
 const std = @import("std");
 const main_mod = @import("main.zig");
 const engine_dylib_mod = @import("engine_dylib.zig");
 const shared_cell = @import("shared_cell.zig");
-const shared_all = @import("shared_all.zig");
 const server_state = @import("server_state.zig");
 const request_arm = @import("request_arm.zig");
 const model_registry_mod = @import("model_registry.zig");
@@ -27,13 +27,16 @@ pub const io_util = main_mod.io_util;
 pub const log = main_mod.log;
 pub const unit_split = @import("unit_split.zig");
 pub const unit_call = @import("unit_call.zig");
-pub const host_backend = @import("host_http_backend.zig");
+pub const host_backend = struct {};
 pub const cli_ops_backend = struct {};
 pub const mcp_backend = struct {};
 pub const text_chat_backend = struct {};
-pub const server_api_backend = struct {};
+pub const server_api_infer_backend = struct {};
+pub const server_api_admin_backend = struct {};
 pub const media_backend = struct {};
 pub const engram_backend = struct {};
+pub const kv_cache_io_backend = struct {};
+pub const expert_io_tp_backend = struct {};
 pub const engine_backend = struct {};
 pub const scheduler_backend = struct {};
 pub const model_load_billing_backend = struct {};
@@ -46,13 +49,11 @@ comptime {
     @export(&hostMain, .{ .name = "sushi_host_main", .visibility = .hidden });
     @export(&hostNoteActivity, .{ .name = "sushi_host_note_activity", .visibility = .hidden });
     @export(&hostLoopCloseBound, .{ .name = "sushi_host_loop_close_bound", .visibility = .hidden });
-    @import("host_http_exports.zig").exportAll();
     shared_cell.validateRegistry(host_cells);
     for (host_cells) |Cell| {
         _ = &Cell.keep;
     }
     _ = engine_dylib_mod.table;
-    _ = shared_all;
 }
 
 fn hostNoteActivity() callconv(.c) void {

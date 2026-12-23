@@ -1,7 +1,7 @@
 const std = @import("std");
 const generate_types = @import("generate_types.zig");
 pub const GeneratorOpaque = generate_types.GeneratorOpaque;
-const shared_cell = @import("shared_cell.zig");
+const runtime_cells = @import("runtime_cells.zig");
 const test_note = @import("test_note.zig");
 const mlx = @import("tensor.zig");
 const model_handle = @import("model_handle.zig");
@@ -49,17 +49,8 @@ const forcedBoundaryCanContinue = decode_constraints.forcedBoundaryCanContinue;
 const Pending = spec_types.Pending;
 const isEosId = spec_types.isEosId;
 
-pub const SharedState = struct {
-    /// `--no-mtp-lookup`: no prompt-lookup drafts in MTP rounds.
-    mtp_lookup_disabled: bool = false,
-    /// `--max-mtp-ctx N`: MTP stays off past N context tokens (0 = unlimited). Read by the HTTP
-    /// admission gate and by `nextMtp` per round (`mtp.mtpCtxWithinLimit`).
-    max_mtp_ctx: u32 = 0,
-    /// In tests, the most MLX held as a prefill's chunk starts: the cache and the state the forward carries in, none of a
-    /// forward's transient.
-    held_between_chunks_for_test: usize = 0,
-};
-pub const state_cell = shared_cell.Shared(SharedState, "generate_state", .{});
+pub const SharedState = runtime_cells.GenerateState;
+pub const state_cell = runtime_cells.generate_state_cell;
 pub inline fn shared() *SharedState {
     return state_cell.get();
 }

@@ -5,7 +5,6 @@
 //! `kv_disk_persist.zig`, `mlx.zig`, `trunk.zig`, or `arch/prefix.zig`.
 
 const std = @import("std");
-const shared_cell = @import("shared_cell.zig");
 const builtin = @import("builtin");
 const cache_stats = @import("cache_stats.zig");
 const io_util = @import("io_util.zig");
@@ -33,7 +32,7 @@ pub const BUDGET_PROBE_TTL_MS: i64 = 30 * 1000;
 pub const BUDGET_PROBE_NEAR_CAP_BYTES: u64 = 2 * 1024 * 1024 * 1024;
 pub const metaVersionFor = disk_format.metaVersionFor;
 
-pub const cut_write_failures_cell = shared_cell.Shared(std.atomic.Value(u64), "kv_disk_index_cut_write_failures", .init(0));
+pub const cut_write_failures_cell = @import("kv_cache_io_cells.zig").kv_disk_index_cut_write_failures_cell;
 
 /// Number of `cutEntryTo` persistence failures (`tokens.bin` or `meta.json`) that triggered entry removal.
 pub fn cutWriteFailures() u64 {
@@ -51,76 +50,7 @@ fn shouldWarnFailure(count: u64) bool {
 /// its request lives, so the byte budget, `/v1/cache/clear` and a cut leave those files alone. A table, not a single
 /// `restoring` key: `c > 1` requests restore from the same or different entries at once. Thread-safe: a reader may
 /// unpin from a different thread than the one that evicts.
-pub const KvpPins = struct {
-    pub const capacity = 64;
-    mu: std.Io.Mutex = .init,
-    owner: std.atomic.Value(std.Thread.Id) = .init(0),
-    /// Set atomically when a non-owner worker thread drops the last reader of an entry,
-    /// so the owner's next entry retries any deferred budget enforcement (`DiskRestoreLedger.last_owner_retry`).
-    worker_unpinned: std.atomic.Value(bool) = .init(false),
-    ids: [capacity]u64 = @splat(0),
-    counts: [capacity]u32 = @splat(0),
-    used: usize = 0,
-
-    fn io() std.Io {
-        return std.Io.Threaded.global_single_threaded.io();
-    }
-
-    pub fn pin(self: *KvpPins, id: u64) error{TooManyKvpReaders}!void {
-        self.mu.lockUncancelable(io());
-        defer self.mu.unlock(io());
-        for (self.ids[0..self.used], self.counts[0..self.used]) |slot, *n| {
-            if (slot == id) {
-                // Guard against u32 reader-count wrap (`DiskRestoreLedger.reader_limit`).
-                if (n.* == std.math.maxInt(u32)) return error.TooManyKvpReaders;
-                n.* += 1;
-                return;
-            }
-        }
-        if (self.used == capacity) return error.TooManyKvpReaders;
-        self.ids[self.used] = id;
-        self.counts[self.used] = 1;
-        self.used += 1;
-    }
-
-    /// Releases one reader of `id`; true when that was the last.
-    pub fn unpin(self: *KvpPins, id: u64) bool {
-        self.mu.lockUncancelable(io());
-        defer self.mu.unlock(io());
-        for (self.ids[0..self.used], 0..) |slot, i| {
-            if (slot != id) continue;
-            std.debug.assert(self.counts[i] > 0);
-            self.counts[i] -= 1;
-            if (self.counts[i] != 0) return false;
-            self.used -= 1;
-            self.ids[i] = self.ids[self.used];
-            self.counts[i] = self.counts[self.used];
-            return true;
-        }
-        return false;
-    }
-
-    pub fn count(self: *KvpPins, id: u64) u32 {
-        self.mu.lockUncancelable(io());
-        defer self.mu.unlock(io());
-        for (self.ids[0..self.used], self.counts[0..self.used]) |slot, n| if (slot == id) return n;
-        return 0;
-    }
-
-    pub fn any(self: *KvpPins) bool {
-        self.mu.lockUncancelable(io());
-        defer self.mu.unlock(io());
-        return self.used != 0;
-    }
-
-    /// The pinned ids, copied out (the table moves under other threads).
-    pub fn snapshot(self: *KvpPins, out: *[capacity]u64) []const u64 {
-        self.mu.lockUncancelable(io());
-        defer self.mu.unlock(io());
-        @memcpy(out[0..self.used], self.ids[0..self.used]);
-        return out[0..self.used];
-    }
-};
+pub const KvpPins = types.KvpPins;
 
 /// Whether `items[idx]` may not be evicted for room: a reader holds its sidecar, or another entry's sidecar chains on it.
 pub fn kvpBlockedIn(items: []const IndexEntry, pinned: []const u64, idx: usize) bool {
@@ -135,76 +65,11 @@ pub fn kvpBlockedIn(items: []const IndexEntry, pinned: []const u64, idx: usize) 
 
 /// A restore's read-only hold on an entry's sidecar: the pin plus both files open (`O_NOFOLLOW`, `F_NOCACHE=1`,
 /// `F_RDAHEAD=0`). Close it with `closeKvpBase` when the request ends.
-pub const KvpBase = struct {
-    entry_id: u64,
-    kvp_fd: c_int,
-    kvi_fd: c_int,
-    kvp_bytes: u64,
-    kvi_bytes: u64,
-    /// The sealed entry these pages chain on (0 = none): its pages are read through it.
-    base_entry_id: u64,
-    base_pages: u32,
-};
+pub const KvpBase = types.KvpBase;
 
 pub const KvpError = error{ KvpEntryNotFound, KvpSizeMismatch, KvpBaseMissing, TooManyKvpReaders } || kv_store.Error;
 
-/// Stack-buffered path builder for one entry directory (`<root>/e<id>/...`).
-/// Formats `<root>/e<id>/` once into `buf` and writes only the filename tail in place,
-/// eliminating heap allocation and OOM fallback guesses on entry path construction.
-pub const EntryPath = struct {
-    buf: [std.fs.max_path_bytes]u8 = undefined,
-    prefix_len: usize,
-
-    pub fn init(root: []const u8, id: u64) error{NameTooLong}!EntryPath {
-        var self: EntryPath = .{ .prefix_len = 0 };
-        const pre = std.fmt.bufPrint(&self.buf, "{s}/e{d}/", .{ root, id }) catch return error.NameTooLong;
-        self.prefix_len = pre.len;
-        return self;
-    }
-
-    /// `<root>/e<id>/` (with trailing slash; for writer prefix fencing/draining).
-    pub fn dirSlash(self: *const EntryPath) []const u8 {
-        return self.buf[0..self.prefix_len];
-    }
-
-    /// `<root>/e<id>` (without trailing slash; for mkdir/deleteTree).
-    pub fn dir(self: *const EntryPath) []const u8 {
-        return self.buf[0 .. self.prefix_len - 1];
-    }
-
-    /// Formats `<root>/e<id>/<fmt>` in place; valid until the next formatting call on `self`.
-    pub fn format(self: *EntryPath, comptime fmt: []const u8, args: anytype) error{NameTooLong}![]const u8 {
-        const tail = std.fmt.bufPrint(self.buf[self.prefix_len..], fmt, args) catch return error.NameTooLong;
-        return self.buf[0 .. self.prefix_len + tail.len];
-    }
-
-    /// `<root>/e<id>/<name>` in place; valid until the next formatting call on `self`.
-    pub fn file(self: *EntryPath, name: []const u8) error{NameTooLong}![]const u8 {
-        if (name.len > self.buf.len - self.prefix_len) return error.NameTooLong;
-        @memcpy(self.buf[self.prefix_len..][0..name.len], name);
-        return self.buf[0 .. self.prefix_len + name.len];
-    }
-
-    pub fn chunk(self: *EntryPath, idx: usize) error{NameTooLong}![]const u8 {
-        return self.format("c{d:0>6}.safetensors", .{idx});
-    }
-
-    pub fn ssm(self: *EntryPath, pos: usize) error{NameTooLong}![]const u8 {
-        return self.format("s{d:0>7}.safetensors", .{pos});
-    }
-
-    pub fn ring(self: *EntryPath, pos: usize) error{NameTooLong}![]const u8 {
-        return self.format("r{d:0>7}.safetensors", .{pos});
-    }
-
-    pub fn grown(self: *EntryPath, idx1: usize) error{NameTooLong}![]const u8 {
-        return self.format("g{d:0>5}.safetensors", .{idx1});
-    }
-
-    pub fn seg(self: *EntryPath, letter: u8, idx: usize) error{NameTooLong}![]const u8 {
-        return self.format("{c}{d:0>5}.safetensors", .{ letter, idx });
-    }
-};
+pub const EntryPath = types.EntryPath;
 
 // ── Top-level T-independent index, manifest, QSA-trim, and budget helpers ──
 

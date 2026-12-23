@@ -7,9 +7,11 @@ const trunk_mod = @import("trunk.zig");
 const model_mod = @import("model.zig");
 const kv_quant = @import("kv_quant.zig");
 const kv_disk_cache = @import("kv_disk_cache.zig");
+const kv_disk_fixtures = @import("kv_disk_cache_fixtures_test.zig");
 const kv_disk_fs = @import("kv_disk_fs.zig");
 const cache_stats = @import("cache_stats.zig");
 const pc = @import("prefix_cache.zig");
+const prefix_cache_commit = @import("prefix_cache_commit.zig");
 const util = @import("prefix_cache_helpers_test.zig");
 const expectError = @import("test_expect.zig").expectError;
 
@@ -2845,10 +2847,10 @@ test "a write-through under other pixels never extends the record that holds the
     defer hc.deinit();
     var rows_a = try KVCache.init(testing.allocator, 3);
     defer rows_a.deinit();
-    try kv_disk_cache.fillCache(&rows_a, s, 3, tokens.len, 8, 0.0, .float32);
+    try kv_disk_fixtures.fillCache(&rows_a, s, 3, tokens.len, 8, 0.0, .float32);
     var rows_b = try KVCache.init(testing.allocator, 3);
     defer rows_b.deinit();
-    try kv_disk_cache.fillCache(&rows_b, s, 3, tokens.len, 8, 5_000_000.0, .float32);
+    try kv_disk_fixtures.fillCache(&rows_b, s, 3, tokens.len, 8, 5_000_000.0, .float32);
 
     // Image A's prefill stops after its first chunk (a disconnect); image B's request has the same ids.
     hc.writeThroughHybrid(rows_a.entries, rows_a.config, tokens[0..1024], false, truncatedMediaKey(&.{}, ka, at, 1024), null, &.{}, &.{}, std.math.maxInt(u64), s);
@@ -2882,7 +2884,7 @@ test "HotPrefixCache: commit_media_chain inherits RAM checkpoints past image 1 w
     // Turn 1: image 1 at 8, checkpoint at 32 (past image 1, before image 2).
     var c1 = try KVCache.init(testing.allocator, 3);
     defer c1.deinit();
-    try kv_disk_cache.fillCache(&c1, s, 3, 36, 4, 0.0, .float32);
+    try kv_disk_fixtures.fillCache(&c1, s, 3, 36, 4, 0.0, .float32);
     var src1 = pcBuildHybrid(s, 10.0, 20.0);
     defer pcFreeHybrid(&src1);
     const cps1 = try testing.allocator.alloc(SSMCheckpoint, 1);
@@ -2893,7 +2895,7 @@ test "HotPrefixCache: commit_media_chain inherits RAM checkpoints past image 1 w
     // Turn 2: appends image 2 at 40, checkpoint at 60 -> must inherit checkpoint at 32 from turn 1.
     var c2 = try KVCache.init(testing.allocator, 3);
     defer c2.deinit();
-    try kv_disk_cache.fillCache(&c2, s, 3, 64, 4, 0.0, .float32);
+    try kv_disk_fixtures.fillCache(&c2, s, 3, 64, 4, 0.0, .float32);
     var src2 = pcBuildHybrid(s, 30.0, 40.0);
     defer pcFreeHybrid(&src2);
     const cps2 = try testing.allocator.alloc(SSMCheckpoint, 1);
@@ -2970,7 +2972,7 @@ test "live_points: flush returns empty when disk is null and guards covered > to
             return trunk_mod.captureSsmCheckpoint(allocator, &src, p.pos, self.stream);
         }
         pub fn prepare(self: @This(), cache: *KVCache) !void {
-            try kv_disk_cache.fillCache(cache, self.stream, 3, @intCast(cache.step), 4, 0.0, .float32);
+            try kv_disk_fixtures.fillCache(cache, self.stream, 3, @intCast(cache.step), 4, 0.0, .float32);
         }
     };
     const toks: [550]u32 = @splat(1);
@@ -3143,9 +3145,9 @@ test "prefix_cache_commit: commit declines step > 0 cache whose shared views wer
 test "HotPrefixCache: lazy SSD persistence skips writes while hot, spills bit-exact on RAM eviction, writes through when ram_cap==0, and flushes on shutdown" {
     const io = std.testing.io;
     const cpu = mlx.gpuStream();
-    const saved_wt = pc.disk_write_through_override;
-    defer pc.disk_write_through_override = saved_wt;
-    pc.disk_write_through_override = false;
+    const saved_wt = pc.shared().disk_write_through_override;
+    defer pc.shared().disk_write_through_override = saved_wt;
+    pc.shared().disk_write_through_override = false;
 
     var tmp = std.testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
@@ -3281,7 +3283,7 @@ test "HotPrefixCache: lazy SSD persistence skips writes while hot, spills bit-ex
 
     // 3. Explicit write-through override forces immediate write-through even with `lazy_disk_persist = true` and RAM enabled.
     {
-        pc.disk_write_through_override = true;
+        pc.shared().disk_write_through_override = true;
         var hc = HotPrefixCache.initWithMem(testing.allocator, 4, 0);
         hc.disk = try kv_disk_cache.DiskTier.init(testing.allocator, io, base, "fp-lazy-wt", 0, 128);
         hc.disk.?.enableBackgroundWriter();
@@ -3301,7 +3303,7 @@ test "HotPrefixCache: lazy SSD persistence skips writes while hot, spills bit-ex
 
     // 4. clearDisk clears dirty flags so cleared RAM entries do NOT resurrect on later eviction/shutdown.
     {
-        pc.disk_write_through_override = false;
+        pc.shared().disk_write_through_override = false;
         var hc = HotPrefixCache.initWithMem(testing.allocator, 2, 0);
         hc.disk = try kv_disk_cache.DiskTier.init(testing.allocator, io, base, "fp-lazy-clear", 0, 128);
         hc.lazy_disk_persist = true;
@@ -3323,9 +3325,9 @@ test "HotPrefixCache: lazy SSD persistence skips writes while hot, spills bit-ex
 test "HotPrefixCache: lazy hybrid trimVictim spills full checkpoints before truncation without UAF, deferred evicts spill cleanly, and unmodified SSD restores stay clean" {
     const io = std.testing.io;
     const cpu = mlx.gpuStream();
-    const saved_wt = pc.disk_write_through_override;
-    defer pc.disk_write_through_override = saved_wt;
-    pc.disk_write_through_override = false;
+    const saved_wt = pc.shared().disk_write_through_override;
+    defer pc.shared().disk_write_through_override = saved_wt;
+    pc.shared().disk_write_through_override = false;
 
     var tmp = std.testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
@@ -3463,9 +3465,9 @@ test "HotPrefixCache: lazy hybrid trimVictim spills full checkpoints before trun
 test "HotPrefixCache: flushDirtyEntries(idle) keeps disk_dirty on .skipped when store_declined is set" {
     const io = std.testing.io;
     const cpu = mlx.gpuStream();
-    const saved_wt = pc.disk_write_through_override;
-    defer pc.disk_write_through_override = saved_wt;
-    pc.disk_write_through_override = false;
+    const saved_wt = pc.shared().disk_write_through_override;
+    defer pc.shared().disk_write_through_override = saved_wt;
+    pc.shared().disk_write_through_override = false;
 
     var tmp = std.testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
@@ -3499,9 +3501,9 @@ test "HotPrefixCache: flushDirtyEntries(idle) keeps disk_dirty on .skipped when 
 test "HotPrefixCache: flushDirtyEntries(idle) keeps disk_dirty until async background writer finishes" {
     const io = std.testing.io;
     const cpu = mlx.gpuStream();
-    const saved_wt = pc.disk_write_through_override;
-    defer pc.disk_write_through_override = saved_wt;
-    pc.disk_write_through_override = false;
+    const saved_wt = pc.shared().disk_write_through_override;
+    defer pc.shared().disk_write_through_override = saved_wt;
+    pc.shared().disk_write_through_override = false;
 
     var tmp = std.testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
@@ -3540,9 +3542,9 @@ test "HotPrefixCache: flushDirtyEntries(idle) keeps disk_dirty until async backg
 test "HotPrefixCache: trimVictim keeps disk_dirty on .skipped when store_declined is set" {
     const io = std.testing.io;
     const cpu = mlx.gpuStream();
-    const saved_wt = pc.disk_write_through_override;
-    defer pc.disk_write_through_override = saved_wt;
-    pc.disk_write_through_override = false;
+    const saved_wt = pc.shared().disk_write_through_override;
+    defer pc.shared().disk_write_through_override = saved_wt;
+    pc.shared().disk_write_through_override = false;
 
     var tmp = std.testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
@@ -3578,9 +3580,9 @@ test "HotPrefixCache: trimVictim keeps disk_dirty on .skipped when store_decline
 test "HotPrefixCache: oversized commit retains SSD persistence when flushPendingDisk skips or fails" {
     const io = std.testing.io;
     const cpu = mlx.gpuStream();
-    const saved_wt = pc.disk_write_through_override;
-    defer pc.disk_write_through_override = saved_wt;
-    pc.disk_write_through_override = false;
+    const saved_wt = pc.shared().disk_write_through_override;
+    defer pc.shared().disk_write_through_override = saved_wt;
+    pc.shared().disk_write_through_override = false;
 
     var tmp = std.testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
@@ -3614,9 +3616,9 @@ test "HotPrefixCache: oversized commit retains SSD persistence when flushPending
 test "HotPrefixCache: consecutive oversized commits under store_declined do not leak pending_disk and keep trimmed entry retryable" {
     const io = std.testing.io;
     const cpu = mlx.gpuStream();
-    const saved_wt = pc.disk_write_through_override;
-    defer pc.disk_write_through_override = saved_wt;
-    pc.disk_write_through_override = false;
+    const saved_wt = pc.shared().disk_write_through_override;
+    defer pc.shared().disk_write_through_override = saved_wt;
+    pc.shared().disk_write_through_override = false;
 
     var tmp = std.testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
@@ -3673,9 +3675,9 @@ test "HotPrefixCache: consecutive oversized commits under store_declined do not 
 test "HotPrefixCache: evictOldestForTokensDeferringSpill skips vision-only entries with diskTextLen below persist floor" {
     const io = std.testing.io;
     const cpu = mlx.gpuStream();
-    const saved_wt = pc.disk_write_through_override;
-    defer pc.disk_write_through_override = saved_wt;
-    pc.disk_write_through_override = false;
+    const saved_wt = pc.shared().disk_write_through_override;
+    defer pc.shared().disk_write_through_override = saved_wt;
+    pc.shared().disk_write_through_override = false;
 
     var tmp = std.testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
@@ -3708,9 +3710,9 @@ test "HotPrefixCache: evictOldestForTokensDeferringSpill skips vision-only entri
 test "HotPrefixCache: flushPendingRecord clears stale last_store_id before failing persist" {
     const io = std.testing.io;
     const cpu = mlx.gpuStream();
-    const saved_wt = pc.disk_write_through_override;
-    defer pc.disk_write_through_override = saved_wt;
-    pc.disk_write_through_override = false;
+    const saved_wt = pc.shared().disk_write_through_override;
+    defer pc.shared().disk_write_through_override = saved_wt;
+    pc.shared().disk_write_through_override = false;
 
     var tmp = std.testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
@@ -3756,9 +3758,9 @@ test "HotPrefixCache: flushPendingRecord clears stale last_store_id before faili
 test "HotPrefixCache: retainNewEntry decline keeps pending_disk disk-only and tracks declineIncoming spill" {
     const io = std.testing.io;
     const cpu = mlx.gpuStream();
-    const saved_wt = pc.disk_write_through_override;
-    defer pc.disk_write_through_override = saved_wt;
-    pc.disk_write_through_override = false;
+    const saved_wt = pc.shared().disk_write_through_override;
+    defer pc.shared().disk_write_through_override = saved_wt;
+    pc.shared().disk_write_through_override = false;
 
     var tmp = std.testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
@@ -3844,9 +3846,9 @@ test "R2P-02: flushDirtyEntries clears disk_dirty on superseded points_hold_stat
     try mlx.requireGpu();
     const io = std.testing.io;
     const s = mlx.gpuStream();
-    const saved_wt = pc.disk_write_through_override;
-    defer pc.disk_write_through_override = saved_wt;
-    pc.disk_write_through_override = false;
+    const saved_wt = pc.shared().disk_write_through_override;
+    defer pc.shared().disk_write_through_override = saved_wt;
+    pc.shared().disk_write_through_override = false;
 
     var tmp = std.testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
@@ -3887,9 +3889,9 @@ test "R2P-03: commitImpl OOM on normal commit does not wipe an unrelated prior o
     try mlx.requireGpu();
     const io = std.testing.io;
     const s = mlx.gpuStream();
-    const saved_wt = pc.disk_write_through_override;
-    defer pc.disk_write_through_override = saved_wt;
-    pc.disk_write_through_override = false;
+    const saved_wt = pc.shared().disk_write_through_override;
+    defer pc.shared().disk_write_through_override = saved_wt;
+    pc.shared().disk_write_through_override = false;
 
     var tmp = std.testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
@@ -3939,9 +3941,9 @@ test "HotPrefixCache: in-place replacement self-eviction over byte budget declin
     try mlx.requireGpu();
     const io = std.testing.io;
     const s = mlx.gpuStream();
-    const saved_wt = pc.disk_write_through_override;
-    defer pc.disk_write_through_override = saved_wt;
-    pc.disk_write_through_override = false;
+    const saved_wt = pc.shared().disk_write_through_override;
+    defer pc.shared().disk_write_through_override = saved_wt;
+    pc.shared().disk_write_through_override = false;
 
     var tmp = std.testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
@@ -4106,4 +4108,199 @@ test "DiskTier.holdsFullPrefixMedia: enforces vision identity while preserving t
     }, s, .{ .whole = true }));
     try testing.expect(text_tier.holdsFullPrefix(cache.entries, cache.step, &tokens, false, cache.config));
     try testing.expect(!text_tier.holdsFullPrefixMedia(cache.entries, cache.step, &tokens, false, cache.config, .{ .key = vis_a, .start = 100 }));
+}
+
+test "HotPrefixCache: spillIdleEntries skips active session_floor entries and spills only past the floor" {
+    const io = std.testing.io;
+    const cpu = mlx.engine.stream();
+    defer _ = mlx.mlx_stream_free(cpu);
+
+    var tokens: [5][600]u32 = undefined;
+    for (&tokens, 0..) |*row, k| for (row, 0..) |*t, i| {
+        t.* = @intCast(i + 17 + k * 50_000);
+    };
+
+    var cache = try trunk_mod.KVCache.init(testing.allocator, 1);
+    defer cache.deinit();
+    try testFillCache(&cache, cpu, 1, 600);
+
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    var buf: [512]u8 = undefined;
+    const root_len = try tmp.dir.realPath(io, &buf);
+
+    var hc = HotPrefixCache.initWithMem(testing.allocator, 8, 0);
+    hc.arrays_on = cpu;
+    hc.ssd_first = true;
+    hc.session_floor = 4;
+    hc.ssd_idle_mem = 0;
+    hc.disk = try kv_disk_cache.DiskTier.init(testing.allocator, io, buf[0..root_len], "fp-floor-nospill", 0, 128);
+    defer hc.deinit();
+    hc.disk.?.arrays_on = cpu;
+    hc.disk.?.ssd_first = true;
+
+    // Four active concurrent sessions inside session_floor = 4, unflushed: spillIdleEntries must
+    // NOT eagerly persist any of them to SSD.
+    for (tokens[0..4]) |*row| {
+        _ = try commitUnflushed(&hc, &cache, row);
+    }
+    try testing.expectEqual(@as(usize, 4), hc.entryCount());
+    hc.spillIdleEntries(cpu);
+    try testing.expectEqual(@as(usize, 0), hc.disk.?.entryCount());
+    try testing.expectEqual(@as(usize, 4), hc.entryCount());
+
+    // A 5th session pushes tokens[0] outside session_floor: ONLY tokens[0] is spilled & evicted
+    // (when ssd_idle_mem == 0), while the 4 active sessions stay in RAM untouched on disk.
+    _ = try commitUnflushed(&hc, &cache, &tokens[4]);
+    try testing.expectEqual(@as(usize, 5), hc.entryCount());
+    hc.spillIdleEntries(cpu);
+    try testing.expectEqual(@as(usize, 1), hc.disk.?.entryCount());
+    try testing.expectEqual(@as(usize, 4), hc.entryCount());
+    for (hc.entries.items) |*e| try testing.expect(!std.mem.eql(u32, &tokens[0], e.tokens));
+}
+
+test "HotPrefixCache: DiskTier prunes superseded diverged reply-tip held points on forked turns without touching siblings" {
+    const io = std.testing.io;
+    const cpu = mlx.engine.stream();
+    defer _ = mlx.mlx_stream_free(cpu);
+
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    var buf: [512]u8 = undefined;
+    const base = buf[0..try tmp.dir.realPath(io, &buf)];
+
+    var cache = try trunk_mod.KVCache.init(testing.allocator, 2);
+    defer cache.deinit();
+    try testFillCache(&cache, cpu, 2, 1000);
+
+    // Worker A turn 1: shared prompt [0..600) + thinking/reply [600..720).
+    // Worker A turn 2 (stripped thinking): matches [0..600), diverges at 600, extends to 950.
+    var tok_a1: [720]u32 = undefined;
+    for (&tok_a1, 0..) |*t, i| t.* = @intCast(10_000 + i);
+    var tok_a2: [950]u32 = undefined;
+    @memcpy(tok_a2[0..600], tok_a1[0..600]);
+    for (tok_a2[600..], 0..) |*t, i| t.* = @intCast(20_000 + i);
+    // Worker B (unrelated conversation).
+    var tok_b1: [720]u32 = undefined;
+    for (&tok_b1, 0..) |*t, i| t.* = @intCast(50_000 + i);
+
+    var srcs: [6][3]trunk_mod.SSMCacheEntry = undefined;
+    for (&srcs, 0..) |*sr, i| {
+        const f: f64 = @floatFromInt(i + 1);
+        sr.* = pcBuildHybrid(cpu, 10.0 * f, 20.0 * f);
+    }
+    defer for (&srcs) |*sr| pcFreeHybrid(sr);
+
+    var tier = try kv_disk_cache.DiskTier.init(testing.allocator, io, base, "fp-fork-held-prune", 0, 128);
+    defer tier.deinit();
+    tier.arrays_on = cpu;
+    tier.ssd_first = true;
+    tier.hold_stride = 256;
+    tier.enableBackgroundWriter();
+    tier.armTestSpace(1 << 40, 2 << 40);
+    tier.held_cap_for_test = 1 << 30;
+
+    // Commit Worker A turn 1 with off-grid prompt_end (570) and decode_end (720).
+    var cps_a1 = [_]trunk_mod.SSMCheckpoint{
+        try trunk_mod.captureSsmCheckpoint(testing.allocator, &srcs[0], 570, cpu),
+        try trunk_mod.captureSsmCheckpoint(testing.allocator, &srcs[1], 720, cpu),
+    };
+    defer for (&cps_a1) |*cp| cp.deinit(testing.allocator);
+    _ = try tier.appendCommit(cache.entries, tok_a1.len, cache.config, &tok_a1, false, &cps_a1, cpu);
+    const id_a1 = tier.last_store_id.?;
+    tier.drainWriter();
+    const one = tier.held.items[0].bytes.len;
+    // Cap at 4 points (2 per worker for 2 workers) + 1 point slack: exact c=2 budget.
+    tier.held_cap_for_test = 4 * one;
+    tier.held_slack = one;
+
+    // Commit Worker B turn 1 with off-grid prompt_end (580) and decode_end (710).
+    var cps_b1 = [_]trunk_mod.SSMCheckpoint{
+        try trunk_mod.captureSsmCheckpoint(testing.allocator, &srcs[2], 580, cpu),
+        try trunk_mod.captureSsmCheckpoint(testing.allocator, &srcs[3], 710, cpu),
+    };
+    defer for (&cps_b1) |*cp| cp.deinit(testing.allocator);
+    _ = try tier.appendCommit(cache.entries, tok_b1.len, cache.config, &tok_b1, false, &cps_b1, cpu);
+    const id_b1 = tier.last_store_id.?;
+    tier.drainWriter();
+    try testing.expectEqual(@as(usize, 4), tier.held.items.len);
+    try testing.expectEqual(@as(u64, 0), tier.point_bytes_written);
+
+    // Commit Worker A turn 2 (forked at 600, off-grid prompt_end 820 & decode_end 950):
+    // A1's diverged decode_end (720) and superseded prompt_end (570) must both be pruned unwritten,
+    // leaving 4 held points (B1's 2 + A2's 2) and ZERO bytes flushed to SSD!
+    var cps_a2 = [_]trunk_mod.SSMCheckpoint{
+        try trunk_mod.captureSsmCheckpoint(testing.allocator, &srcs[4], 820, cpu),
+        try trunk_mod.captureSsmCheckpoint(testing.allocator, &srcs[5], 950, cpu),
+    };
+    defer for (&cps_a2) |*cp| cp.deinit(testing.allocator);
+    _ = try tier.appendCommit(cache.entries, tok_a2.len, cache.config, &tok_a2, false, &cps_a2, cpu);
+    const id_a2 = tier.last_store_id.?;
+    tier.drainWriter();
+
+    try testing.expectEqual(@as(u64, 0), tier.point_bytes_written);
+    try testing.expectEqual(@as(usize, 4), tier.held.items.len);
+    try testing.expect(tier.heldIndex(id_a1, 720) == null);
+    try testing.expect(!tier.holdsPoint(id_a1, 720));
+    try testing.expect(tier.heldIndex(id_a2, 820) != null);
+    try testing.expect(tier.heldIndex(id_a2, 950) != null);
+    // Unrelated Worker B's held points remain completely intact.
+    try testing.expect(tier.heldIndex(id_b1, 580) != null);
+    try testing.expect(tier.heldIndex(id_b1, 710) != null);
+}
+
+test "HotPrefixCache: insert path enforces ssm_checkpoint_max and keepNewestCheckpoints skips released placeholders" {
+    const cpu = mlx.engine.stream();
+    defer _ = mlx.mlx_stream_free(cpu);
+
+    var tokens: [600]u32 = undefined;
+    for (&tokens, 0..) |*t, i| t.* = @intCast(300 + i);
+
+    var src = pcBuildHybrid(cpu, 7.0, 11.0);
+    defer pcFreeHybrid(&src);
+
+    // 1. Fresh insert without a donor must still honor ssm_checkpoint_max.
+    {
+        var hc = HotPrefixCache.initWithMem(testing.allocator, 4, 0);
+        hc.arrays_on = cpu;
+        hc.ssm_checkpoint_max = 2;
+        defer hc.deinit();
+
+        var cache = try trunk_mod.KVCache.init(testing.allocator, 3);
+        defer cache.deinit();
+        try testFillCache(&cache, cpu, 3, 600);
+
+        const cps = try testing.allocator.alloc(trunk_mod.SSMCheckpoint, 5);
+        for (cps, 0..) |*cp, i| {
+            cp.* = try trunk_mod.captureSsmCheckpoint(testing.allocator, &src, 100 + i * 100, cpu);
+        }
+        _ = try hc.commitWithSsm(&cache, &tokens, false, cps, null);
+        const kept = hc.entries.items[0].ssm_checkpoints.?;
+        try testing.expectEqual(@as(usize, 2), kept.len);
+        try testing.expectEqual(@as(usize, 100), kept[0].pos);
+        try testing.expectEqual(@as(usize, 500), kept[1].pos);
+        var sum: u64 = 0;
+        for (kept) |*cp| sum += trunk_mod.ssmCheckpointBytes(cp);
+        try testing.expectEqual(sum, hc.entries.items[0].ssm_bytes);
+    }
+
+    // 2. keepNewestCheckpoints drops released placeholders and retains CHECKPOINT_HOT_KEPT live checkpoints.
+    {
+        var list: ?[]trunk_mod.SSMCheckpoint = try testing.allocator.alloc(trunk_mod.SSMCheckpoint, 4);
+        list.?[0] = try trunk_mod.captureSsmCheckpoint(testing.allocator, &src, 100, cpu);
+        list.?[1] = try trunk_mod.captureSsmCheckpoint(testing.allocator, &src, 200, cpu);
+        list.?[2] = try trunk_mod.captureSsmCheckpoint(testing.allocator, &src, 300, cpu);
+        list.?[3] = .{ .pos = 400, .layers = try testing.allocator.alloc(trunk_mod.SSMCacheEntrySnapshot, 0) };
+        list.?[3].release();
+        var cap: usize = 0;
+        defer if (list) |l| {
+            for (l) |*cp| cp.deinit(testing.allocator);
+            testing.allocator.free(l);
+        };
+        prefix_cache_commit.keepNewestCheckpointsCapAlloc(testing.allocator, &list, &cap, 600);
+        const kept = list.?;
+        try testing.expectEqual(@as(usize, pc.CHECKPOINT_HOT_KEPT), kept.len);
+        try testing.expectEqual(@as(usize, 200), kept[0].pos);
+        try testing.expectEqual(@as(usize, 300), kept[1].pos);
+    }
 }

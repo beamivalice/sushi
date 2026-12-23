@@ -100,6 +100,145 @@ pub const PageGeometry = struct {
     }
 };
 
+/// Maximum single-page gap bridged with a thread-local discard iovec inside one `preadv` syscall.
+pub const W_INFLIGHT: usize = 32;
+pub const default_workers: usize = 16;
+
+pub const WindowHealth = enum { running, poisoned, aborted };
+pub const WindowSlotState = enum { free, encoding, committed };
+
+pub const WindowError = error{
+    Poisoned,
+    Timeout,
+    WindowStillEncoding,
+    UnpinNotCommitted,
+    CommitSeqNotMonotonic,
+    TooManyPins,
+    TooManyPhys,
+    OutOfMemory,
+};
+
+pub const WindowSlot = struct {
+    index: u32 = 0,
+    state: WindowSlotState = .free,
+    commit_seq: u64 = 0,
+    unpin_seq: u64 = 0,
+    /// Slabs pinned for this window (released together).
+    pins: []SlabId = &.{},
+    n_pins: u32 = 0,
+    /// The remapped physical slab ids the layer's kernel reads.
+    phys: []u32 = &.{},
+    n_phys: u32 = 0,
+};
+
+pub const PoolState = enum(u8) { free, pinned_tail, filling, resident, soft_pinned };
+pub const PoolError = error{ PoolExhausted, InvalidGeometry, OutOfMemory };
+
+pub const PoolCensus = struct {
+    free: u32 = 0,
+    pinned_tail: u32 = 0,
+    filling: u32 = 0,
+    resident: u32 = 0,
+    soft_pinned: u32 = 0,
+    dirty: u32 = 0,
+    pinned: u32 = 0,
+    stale: u32 = 0,
+    prot_n: u32 = 0,
+    prob_n: u32 = 0,
+    spec_n: u32 = 0,
+    prot_cap: u32 = 0,
+    scan_mode: bool = false,
+};
+
+pub const ReadReq = struct {
+    fd: c_int,
+    offset: u64,
+    dst: []u8,
+    tag: u32 = 0,
+};
+
+pub const Prio = enum { p0, bg };
+pub const BatchResult = enum { ok, io_error, busy };
+pub const FlushStatus = enum { idle, more, blocked };
+
+pub const StoreError = error{
+    DirInvalid,
+    SymlinkRejected,
+    FileExists,
+    NotFound,
+    NameTooLong,
+    InvalidArgument,
+    BadMagic,
+    BadVersion,
+    BadPageBytes,
+    BadChecksum,
+    Truncated,
+    ChainTooDeep,
+    PageNotOnDisk,
+    IoFailed,
+    OutOfMemory,
+};
+
+pub const StoreLoc = struct {
+    fd: c_int,
+    offset: u64,
+    crc: u32,
+};
+
+pub const StoreWriteResult = struct {
+    written: usize = 0,
+    first_file_idx: u32 = 0,
+    yielded: bool = false,
+};
+
+pub const ManagerBase = struct { entry_id: u64, prefix_pages: u32 };
+
+pub const FetchResult = struct {
+    hits: u32 = 0,
+    misses: u32 = 0,
+    /// Background batch refused by the governor: nothing was read, nothing is pinned.
+    busy: bool = false,
+};
+
+pub const Hydrated = enum { pool, disk, absent };
+
+pub const ManagerError = error{
+    NoStore,
+    PoolTooSmall,
+    SlotInactive,
+    SlotBusy,
+    InvalidSlot,
+    PageNotOnDisk,
+    ReadFailed,
+    FillTimeout,
+    TooManyMisses,
+    OutOfMemory,
+} || StoreError || PoolError || WindowError;
+
+pub const TailPlan = struct {
+    first_page: u32,
+    pages_per_layer: u32,
+
+    pub fn total(p: TailPlan, layers: u32) u64 {
+        return @as(u64, p.pages_per_layer) * layers;
+    }
+};
+
+pub const warmup_budget_percent: u64 = 15;
+
+pub fn warmupBudgetSlabs(n_slabs: u32, active_reqs: u32) u32 {
+    const cap = @as(u64, n_slabs) * warmup_budget_percent / 100;
+    return @intCast(cap / @max(active_reqs, 1));
+}
+
+pub fn warmupTailPlan(total_pages: u32, layers: u32, n_slabs: u32, active_reqs: u32) TailPlan {
+    const budget = warmupBudgetSlabs(n_slabs, active_reqs);
+    const per_layer: u32 = if (layers == 0) 0 else @min(total_pages, budget / layers);
+    return .{ .first_page = total_pages - per_layer, .pages_per_layer = per_layer };
+}
+
+pub const WarmupTouch = enum { touched, absent, capped };
+
 /// Leading 4 KiB header of every `.kvp` file (`store.header_bytes`).
 pub const kvp_header_bytes: u64 = 4096;
 /// Free space left untouched on the SSD volume beside live `.kvp` spills (matches `disk_placement.DISK_FREE_RESERVE`).

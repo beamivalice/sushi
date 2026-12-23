@@ -124,8 +124,8 @@ test "HotPrefixCache: shouldUse admits deepseek_v41 only with checkpoints (its s
     if (comptime !prefix_arch.has("dsv41")) return error.SkipZigTest;
     var cfg = model_mod.ModelConfig{};
     cfg.model_type = "deepseek_v41";
-    try testing.expect(!pc.HotPrefixCache.shouldUse(&cfg, false));
-    try testing.expect(pc.HotPrefixCache.shouldUse(&cfg, true));
+    try testing.expect(!prefix_arch.shouldUse(&cfg, false));
+    try testing.expect(prefix_arch.shouldUse(&cfg, true));
 }
 
 test "DeepSeek hot cache: an image prompt restores whole for its own images and only up to the image for others (DSV41_TINY)" {

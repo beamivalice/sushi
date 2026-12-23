@@ -1,5 +1,5 @@
 const std = @import("std");
-const shared_cell = @import("shared_cell.zig");
+const runtime_cells = @import("runtime_cells.zig");
 const mlx = @import("tensor.zig");
 const log = @import("log.zig");
 const expert_quant = @import("expert_geometry.zig");
@@ -19,18 +19,8 @@ const arch_config = @import("arch/config.zig");
 const arch_handles = @import("arch/handles.zig");
 const arch_meta = @import("arch/meta.zig");
 
-pub const SharedState = struct {
-    qwen_gdn_f32: bool = true,
-    drop_expert: u16 = 0,
-    ssd_prefetch: ?SsdPrefetchMode = null,
-    engram_flags: flag_value.TableCacheFlags = .{},
-    import_min_bytes: usize = 1 << 20,
-    owned_bytes: std.atomic.Value(u64) = .init(0),
-    refused_imports: std.atomic.Value(u64) = .init(0),
-};
-pub const state_cell = shared_cell.Shared(SharedState, "model_globals", .{});
-pub inline fn shared() *SharedState {
-    return state_cell.get();
+pub inline fn shared() *runtime_cells.ModelState {
+    return runtime_cells.model_state_cell.get();
 }
 
 /// The `--qwen-gdn` value: `32` stores the state f32, `16` bf16; anything else is a usage error the

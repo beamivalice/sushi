@@ -90,7 +90,7 @@ pub const fns = struct {
 
     pub fn bench_checkErr(run: *BenchInProcessOpaque) anyerror!void {
         const r: *bench.InProcess = @ptrCast(@alignCast(run));
-        if (r.err) |err| return err;
+        return r.checkErr();
     }
 
     pub fn bench_setCurrent(run: *BenchInProcessOpaque) void {

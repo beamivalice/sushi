@@ -3,6 +3,7 @@
 //! a 4k cold request, then 16 windows of 8192 tokens, each restoring the previous request's prompt-end point. Docs: process-measurement.md#release-bench.
 
 const std = @import("std");
+const err_name = @import("err_name.zig");
 const io_util = @import("io_util.zig");
 const log = @import("log.zig");
 const cli_error = @import("cli_error.zig");
@@ -11,6 +12,7 @@ const gpu_live = @import("gpu_clock_live.zig");
 const energy = @import("energy.zig");
 const box = @import("bench_box.zig");
 const host_http_call = @import("host_http_call.zig");
+const server_api_infer_call = @import("server_api_infer_call.zig");
 const mlx = @import("tensor.zig");
 const server_state = @import("server_state.zig");
 const LoadedModel = @import("model_registry.zig").LoadedModel;
@@ -1431,7 +1433,7 @@ const LocalBackend = struct {
         const self: *LocalBackend = @ptrCast(@alignCast(ptr));
         var span = Span.open(self.io, meter);
         const late = mlx.engine.latePipelines();
-        const r = host_http_call.completionsCompleteIds(a, self.lm, ids[0..req.prompt_len], req.max_tokens) catch |err| {
+        const r = server_api_infer_call.completeIds(a, self.lm, ids[0..req.prompt_len], req.max_tokens) catch |err| {
             log.err("sushi bench: the {s} {d}-token request failed: {s}\n", .{ @tagName(arm), req.prompt_len, @errorName(err) });
             if (err == error.PromptExceedsContext) log.err("sushi bench: the context is shorter than the ladder: pass --ctx-size, or fewer rungs\n", .{});
             return err;
@@ -1584,6 +1586,24 @@ pub const InProcess = struct {
     out_dir: []const u8 = "",
     cache_dir: []const u8 = "",
     err: ?anyerror = null,
+    err_name_buf: [128]u8 = @splat(0),
+    err_name_len: usize = 0,
+
+    fn recordErr(self: *InProcess, err: anyerror) void {
+        self.err = err;
+        const name = err_name.format(err);
+        const n = @min(name.len, self.err_name_buf.len);
+        @memcpy(self.err_name_buf[0..n], name[0..n]);
+        self.err_name_len = n;
+    }
+
+    pub fn checkErr(self: *const InProcess) anyerror!void {
+        const err = self.err orelse return;
+        if (err == error.EngineFailed and self.err_name_len > 0) {
+            err_name.setLast(self.err_name_buf[0..self.err_name_len]);
+        }
+        return err;
+    }
 
     /// The directory the run's files go to: `--out`, else a fresh `~/.sushi/runs/bench-<UTC timestamp>/`.
     /// The prefix cache lives beside them as a private directory, removed at the end unless `--out` named the run.
@@ -1635,7 +1655,7 @@ pub fn embeddedClient() anyerror!std.Thread {
 fn inProcessMain(run: *InProcess) void {
     defer server_state.requestShutdown();
     runLocal(run) catch |err| {
-        run.err = err;
+        run.recordErr(err);
     };
 }
 
@@ -2035,7 +2055,7 @@ test "bench wire: a loop stop is read from the choice's finish_details" {
 }
 
 test "bench log: the restore line the scheduler writes and the last spec mode parse back" {
-    const prefix_cache = @import("prefix_cache.zig");
+    const prefix_cache = @import("prefix_cache_client.zig");
     var buf: [192]u8 = undefined;
     const line = try prefix_cache.restoreLogLine(&buf, "[prefix]", 8161, 16384, "SSD", 42);
     const seg = try std.fmt.allocPrint(testing.allocator, "noise\n{s}\n  [spec-stats] mode=mtp attempts=1\n  [spec-stats] mode=dspark attempts=2 x\n", .{line});
@@ -2409,4 +2429,29 @@ test "bench energy: a prefill clamped to no time while it had tokens is n/a, not
     try testing.expectEqual(@as(?f64, null), e.prefill.cpu_mj_per_token);
     try testing.expect(e.decode.cpu_mj_per_token != null);
     try testing.expectEqual(@as(u32, 0), m.note.cpu_failed);
+}
+
+test "bench InProcess preserves unmapped EngineFailed error name across threads" {
+    defer err_name.clearLast();
+    err_name.clearLast();
+
+    var run: InProcess = .{
+        .gpa = testing.allocator,
+        .io = testing.io,
+        .arena = std.heap.ArenaAllocator.init(testing.allocator),
+        .opts = .{},
+    };
+    defer run.arena.deinit();
+
+    const worker = try std.Thread.spawn(.{}, struct {
+        fn f(r: *InProcess) void {
+            err_name.setLast("CustomCrossUnitBenchErr");
+            r.recordErr(error.EngineFailed);
+        }
+    }.f, .{&run});
+    worker.join();
+
+    try testing.expectEqualStrings("", err_name.last());
+    try expectError(error.EngineFailed, run.checkErr());
+    try testing.expectEqualStrings("CustomCrossUnitBenchErr", err_name.format(error.EngineFailed));
 }

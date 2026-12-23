@@ -2646,3 +2646,28 @@ test "pair1 window rules preserve mixed policy with explicit table" {
     try t.expectEqual(format.Window.w16, gate.dec.window.effectiveForRate(gate.rate));
     try t.expectEqual(format.Window.w18, down.dec.window.effectiveForRate(down.rate));
 }
+
+test "stq_tensor: CabiSink adapter/bridge uses callconv(.c) and round-trips report lines" {
+    const t = std.testing;
+    const sink_mod = @import("../core/sink.zig");
+    comptime {
+        const write_fn = @typeInfo(@typeInfo(@FieldType(sink_mod.CabiSink, "write")).pointer.child).@"fn";
+        try t.expectEqual(std.builtin.CallingConvention.c, write_fn.attrs.@"callconv");
+    }
+    const Rec = struct {
+        buf: [64]u8 = undefined,
+        len: usize = 0,
+        fn write(ctx: ?*anyopaque, line: []const u8) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx.?));
+            @memcpy(self.buf[0..line.len], line);
+            self.len = line.len;
+        }
+    };
+    var rec = Rec{};
+    var adapter = sink_mod.Adapter{};
+    const cabi = adapter.bind(.{ .ctx = &rec, .write = Rec.write });
+    var bridge = sink_mod.Bridge{};
+    const local = bridge.bind(cabi).?;
+    local.write(local.ctx, "quantized 16 tensors");
+    try t.expectEqualStrings("quantized 16 tensors", rec.buf[0..rec.len]);
+}

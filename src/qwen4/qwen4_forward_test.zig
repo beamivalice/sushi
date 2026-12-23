@@ -3577,7 +3577,7 @@ test "qwen4 prefill producer -> int8 fusion: end-to-end parity across affine, fp
             {
                 var tap_hits: u64 = 0;
                 const TapFn = struct {
-                    fn record(ctx_ptr: *anyopaque, _: mlx.mlx_array, _: mlx.mlx_array) void {
+                    fn record(ctx_ptr: *anyopaque, _: mlx.mlx_array, _: mlx.mlx_array) callconv(.c) void {
                         const hits: *u64 = @ptrCast(@alignCast(ctx_ptr));
                         hits.* += 1;
                     }

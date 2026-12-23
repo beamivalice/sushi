@@ -19,6 +19,8 @@ pub const model_load_billing_backend = @import("model_load_billing_backend.zig")
 pub const trunk_kld_backend = @import("trunk_kld_backend.zig");
 pub const text_chat_backend = if (unit_split.call_text_chat_extern) struct {} else @import("text_chat_backend.zig");
 pub const engram_backend = if (unit_split.call_engram_extern) struct {} else @import("engram_backend.zig");
+pub const kv_cache_io_backend = if (unit_split.call_kv_cache_io_extern) struct {} else @import("kv_cache_io_backend.zig");
+pub const expert_io_tp_backend = if (unit_split.call_expert_io_tp_extern) struct {} else @import("expert_io_tp_backend.zig");
 pub const media_backend = if (unit_split.call_media_extern) struct {} else @import("media_backend.zig");
 pub const arch_registry_test = @import("arch/registry.zig");
 pub const report = @import("ubench_report.zig");
@@ -36,7 +38,7 @@ comptime {
     else
         @import("metallib_resolve_root.zig").exportRoot(@This());
     if (unit_split.units_enabled) {
-        _ = &@import("shared_all.zig").keep;
+        @import("test_units_host.zig").exportGpuTestHost();
         @import("arch/registry.zig").exportForTestUnits();
     } else {
         @import("arch/registry.zig").exportRoot(@This());

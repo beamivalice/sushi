@@ -200,7 +200,7 @@ pub fn init(_: std.Io, a: std.mem.Allocator, config: Config, weights: *trunk.Wei
     errdefer m.deinit();
     if (m.stream) |engine| {
         const st = expertStream(&config);
-        const tp_on = @import("../tp.zig").on();
+        const tp_on = @import("../tp_types.zig").on();
         const want_adaptive = st.cache_bias_auto and config.expertCacheBiasAdaptive();
         if (want_adaptive and tp_on) {
             @import("../log.zig").warn("[mistral5-stream] cache bias adaptive disabled under tensor parallelism; keeping fixed target {d:.2}\n", .{config.effectiveExpertCacheBias()});
@@ -224,7 +224,7 @@ pub fn applyCacheBias(xfm: Model, bias: f32, label: ?[]const u8, auto: bool, ada
         const old_key = xfm.config.expertCacheBiasLayoutKey();
         if (@as(u32, @bitCast(old_key)) != @as(u32, @bitCast(layout_key))) return false;
     }
-    return engine.configureCacheBias(bias, label, auto, adaptive and !@import("../tp.zig").on());
+    return engine.configureCacheBias(bias, label, auto, adaptive and !@import("../tp_types.zig").on());
 }
 
 pub fn deinit(xfm: Model) void {
