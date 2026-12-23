@@ -6901,3 +6901,94 @@ test "dsv41 sym_i8 pack/unpack kernels use 64-bit element count and offset arith
     try testing.expectEqualSlices(f32, full[1 * 32 .. 2 * 32], picked_h[64..96]);
     try testing.expectEqualSlices(f32, full[0..32], picked_h[96..128]);
 }
+
+test "dsv41 sym_i8 NAX decode and split-K: |Q| > 65504 and |ring K| > 65504 stay finite and match reference" {
+    try mlx.requireGpu();
+    if (!nax_gate.verifyQmmNaxAvailable()) return error.SkipZigTest;
+    var sc = Scope.plain(testing.allocator, mlx.gpuStream());
+    defer sc.deinit();
+    const L: usize = 1;
+    const H: usize = 16;
+    const D: usize = 256;
+    const K: usize = 2;
+    const nc: usize = 2;
+    const cap: usize = 4;
+    const p0: usize = 2;
+    const window: usize = 3;
+    const q_big: f32 = 70144.0;
+    const q_ref: f32 = 64000.0;
+
+    var q_h: [L * H * D]f32 = @splat(0);
+    for (0..H) |h| {
+        q_h[h * D + 0] = if (h % 2 == 0) q_big else -q_big;
+        q_h[h * D + 1] = q_ref;
+    }
+    var comp_h: [nc * D]f32 = @splat(0);
+    comp_h[0 * D + 0] = 1.0;
+    comp_h[0 * D + 2] = 1.0;
+    comp_h[1 * D + 1] = 1.0;
+    comp_h[1 * D + 3] = 1.0;
+    const sink_h: [H]f32 = @splat(-100.0);
+    const tk_h = [_]i32{ 0, 1 };
+
+    const q = try sc.astype(try sc.floats(&q_h, &.{ ci(L), ci(H), ci(D) }), .bfloat16);
+    const comp_bf = try sc.astype(try sc.floats(&comp_h, &.{ ci(nc), ci(D) }), .bfloat16);
+    const sink = try sc.floats(&sink_h, &.{ 1, ci(H), 1 });
+    const pk = try qat_mod.packSymI8(&sc, comp_bf, 16);
+    const topk = try sc.ints(&tk_h, &.{ ci(L), ci(K) });
+    const unp = try qat_mod.unpackPicksSymI8(&sc, pk.codes, pk.scales, topk, 16, .bfloat16);
+
+    // Sub-case 1: large |Q| (> 65504), small ring keys (tests QSAFE rescale).
+    // Sub-case 2: large |Q| (> 65504) AND large BF16 ring keys (> 65504, tests KSAFE + QSAFE).
+    for ([_]struct { ring_big: bool, scale: f32, tol: f32 }{
+        .{ .ring_big = false, .scale = 1.0 / 6144.0, .tol = 5e-3 },
+        .{ .ring_big = true, .scale = 1.0 / (6144.0 * 6144.0), .tol = 2.0 },
+    }) |tc| {
+        var ring_h: [cap * D]f32 = @splat(0);
+        if (tc.ring_big) {
+            ring_h[0 * D + 0] = q_big;
+            ring_h[0 * D + 4] = 1.0;
+            ring_h[1 * D + 1] = q_ref;
+            ring_h[1 * D + 5] = 1.0;
+        } else {
+            ring_h[0 * D + 0] = 1.0;
+            ring_h[0 * D + 4] = 1.0;
+            ring_h[1 * D + 1] = 1.0;
+            ring_h[1 * D + 5] = 1.0;
+        }
+        const ring = try sc.astype(try sc.floats(&ring_h, &.{ ci(cap), ci(D) }), .bfloat16);
+        const keys_ref = try sc.slice(ring, 0, 0, p0 + L);
+        const mask_buf = [_]i32{ 1, 1, 1 };
+        const band = try sc.astype(try sc.ints(&mask_buf, &.{ 1, 3 }), .bool_);
+        const ref = try sc_mod.hostF32(try mla_mod.attnCore(&sc, sink, q, keys_ref, band, unp.rows, unp.ids, tc.scale, .float32));
+
+        const args: kernels.DecodeArgs = .{
+            .q = q,
+            .ring = ring,
+            .comp = pk.codes,
+            .comp_scales = pk.scales,
+            .comp_n = nc,
+            .pack_mode = .sym_i8,
+            .pack_group = 16,
+            .topk = topk,
+            .sink = sink,
+            .p0 = p0,
+            .window = window,
+            .scale = tc.scale,
+            .out_dt = .float32,
+            .nax = true,
+        };
+        const dec = try sc_mod.hostF32(try kernels.attnDecode(&sc, args));
+        const spk = try sc_mod.hostF32(try kernels.attnDecodeSplit(&sc, args, 2));
+        var max_dec: f32 = 0;
+        var max_spk: f32 = 0;
+        for (dec, spk, ref) |d, sp, r| {
+            try testing.expect(std.math.isFinite(d));
+            try testing.expect(std.math.isFinite(sp));
+            max_dec = @max(max_dec, @abs(d - r));
+            max_spk = @max(max_spk, @abs(sp - r));
+        }
+        try expectLe("sym_i8 NAX decode large-|Q|/|K| max_abs", max_dec, tc.tol);
+        try expectLe("sym_i8 NAX split-K large-|Q|/|K| max_abs", max_spk, tc.tol);
+    }
+}
