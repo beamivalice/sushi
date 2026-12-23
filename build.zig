@@ -207,7 +207,7 @@ pub fn build(b: *std.Build) void {
         break :blk b.addObject(.{ .name = "metallib_resolve_ubench", .root_module = mr_ub_mod });
     } else null;
 
-    const units_step = b.step("units", "Compile host_http, host_cli_ops, mcp, server_api, scheduler, model_load_billing, trunk_kld, text_chat, engram, media, cooler, trellis, per-arch, bento, and metallib_resolve `.o` units (-Dunits=true) without linking");
+    const units_step = b.step("units", "Compile host_http, host_net_tls, host_cli_ops, mcp, server_api_infer, server_api_admin, scheduler, model_load_billing, trunk_kld, text_chat, engram, media, kv_cache_io, expert_io_tp, cooler, trellis, per-arch, bento, and metallib_resolve `.o` units (-Dunits=true) without linking");
     if (shared_units) |su| {
         installSharedUnits(b, units_step, su);
         if (metallib_resolve_obj) |mr| {
@@ -261,11 +261,13 @@ pub fn build(b: *std.Build) void {
         link_mod.addObject(su.host_http);
         addSelectedArchObject(link_mod, su.qwen4_forward, archs, "qwen4");
         addSelectedArchObject(link_mod, su.qwen4, archs, "qwen4");
-        link_mod.addObject(su.server_api);
+        link_mod.addObject(su.server_api_infer);
+        link_mod.addObject(su.server_api_admin);
         addSelectedArchObject(link_mod, su.mistral5, archs, "mistral5");
         link_mod.addObject(su.model_load_billing);
         link_mod.addObject(su.scheduler);
         link_mod.addObject(su.host_cli_ops);
+        link_mod.addObject(su.host_net_tls);
         link_mod.addObject(su.trunk_kld);
         link_mod.addObject(su.text_chat);
         link_mod.addObject(su.mcp);
@@ -595,7 +597,9 @@ pub fn build(b: *std.Build) void {
             o.addOption(bool, "unit_local_scheduler", true);
             o.addOption(bool, "unit_local_model_load_billing", true);
             o.addOption(bool, "unit_local_trunk_kld", true);
-            o.addOption(bool, "unit_local_server_api", true);
+            o.addOption(bool, "unit_local_host_net_tls", true);
+            o.addOption(bool, "unit_local_server_api_infer", true);
+            o.addOption(bool, "unit_local_server_api_admin", true);
             o.addOption(bool, "unit_local_host_cli_ops", true);
             o.addOption(bool, "unit_local_mcp", true);
             o.addOption(bool, "unit_local_dsv41", true);
@@ -1016,9 +1020,11 @@ const SharedUnits = struct {
     unit_opts_mod: *std.Build.Module,
     shared_cells: *std.Build.Step.Compile,
     host_http: *std.Build.Step.Compile,
+    host_net_tls: *std.Build.Step.Compile,
     host_cli_ops: *std.Build.Step.Compile,
     mcp: *std.Build.Step.Compile,
-    server_api: *std.Build.Step.Compile,
+    server_api_infer: *std.Build.Step.Compile,
+    server_api_admin: *std.Build.Step.Compile,
     scheduler: *std.Build.Step.Compile,
     model_load_billing: *std.Build.Step.Compile,
     trunk_kld: *std.Build.Step.Compile,
@@ -1192,6 +1198,22 @@ fn addSharedUnits(b: *std.Build, cfg: SharedUnitsCfg) SharedUnits {
     _ = addTrellisClientModule(b, host_http_unit_mod, cfg.device_mod, cfg.trellis_spec_mod, cfg.target, cfg.optimize, cfg.strip);
     const host_http_obj = b.addObject(.{ .name = "host_http", .root_module = host_http_unit_mod });
 
+    const host_net_tls_unit_mod = b.createModule(.{
+        .root_source_file = b.path("src/host_net_tls_unit.zig"),
+        .target = cfg.target,
+        .optimize = cfg.optimize,
+        .strip = cfg.strip,
+        .link_libc = true,
+        .imports = &.{
+            .{ .name = "build_options", .module = unit_opts_mod },
+            .{ .name = "sushi_device", .module = cfg.device_mod },
+            .{ .name = "sushi_trellis_spec", .module = cfg.trellis_spec_mod },
+        },
+    });
+    host_net_tls_unit_mod.addImport("module_root", host_net_tls_unit_mod);
+    _ = addTrellisClientModule(b, host_net_tls_unit_mod, cfg.device_mod, cfg.trellis_spec_mod, cfg.target, cfg.optimize, cfg.strip);
+    const host_net_tls_obj = b.addObject(.{ .name = "host_net_tls", .root_module = host_net_tls_unit_mod });
+
     const host_cli_ops_unit_mod = b.createModule(.{
         .root_source_file = b.path("src/host_cli_ops_unit.zig"),
         .target = cfg.target,
@@ -1222,8 +1244,24 @@ fn addSharedUnits(b: *std.Build, cfg: SharedUnitsCfg) SharedUnits {
     mcp_unit_mod.addImport("module_root", mcp_unit_mod);
     const mcp_obj = b.addObject(.{ .name = "mcp", .root_module = mcp_unit_mod });
 
-    const server_api_unit_mod = b.createModule(.{
-        .root_source_file = b.path("src/server_api_unit.zig"),
+    const server_api_infer_unit_mod = b.createModule(.{
+        .root_source_file = b.path("src/server_api_infer_unit.zig"),
+        .target = cfg.target,
+        .optimize = cfg.optimize,
+        .strip = cfg.strip,
+        .link_libc = true,
+        .imports = &.{
+            .{ .name = "build_options", .module = unit_opts_mod },
+            .{ .name = "sushi_device", .module = cfg.device_mod },
+            .{ .name = "sushi_trellis_spec", .module = cfg.trellis_spec_mod },
+        },
+    });
+    server_api_infer_unit_mod.addImport("module_root", server_api_infer_unit_mod);
+    _ = addTrellisClientModule(b, server_api_infer_unit_mod, cfg.device_mod, cfg.trellis_spec_mod, cfg.target, cfg.optimize, cfg.strip);
+    const server_api_infer_obj = b.addObject(.{ .name = "server_api_infer", .root_module = server_api_infer_unit_mod });
+
+    const server_api_admin_unit_mod = b.createModule(.{
+        .root_source_file = b.path("src/server_api_admin_unit.zig"),
         .target = cfg.target,
         .optimize = cfg.optimize,
         .strip = cfg.strip,
@@ -1235,9 +1273,9 @@ fn addSharedUnits(b: *std.Build, cfg: SharedUnitsCfg) SharedUnits {
             .{ .name = "sushi_trellis_spec", .module = cfg.trellis_spec_mod },
         },
     });
-    server_api_unit_mod.addImport("module_root", server_api_unit_mod);
-    _ = addTrellisClientModule(b, server_api_unit_mod, cfg.device_mod, cfg.trellis_spec_mod, cfg.target, cfg.optimize, cfg.strip);
-    const server_api_obj = b.addObject(.{ .name = "server_api", .root_module = server_api_unit_mod });
+    server_api_admin_unit_mod.addImport("module_root", server_api_admin_unit_mod);
+    _ = addTrellisClientModule(b, server_api_admin_unit_mod, cfg.device_mod, cfg.trellis_spec_mod, cfg.target, cfg.optimize, cfg.strip);
+    const server_api_admin_obj = b.addObject(.{ .name = "server_api_admin", .root_module = server_api_admin_unit_mod });
 
     const scheduler_unit_mod = b.createModule(.{
         .root_source_file = b.path("src/scheduler_unit.zig"),
@@ -1461,9 +1499,11 @@ fn addSharedUnits(b: *std.Build, cfg: SharedUnitsCfg) SharedUnits {
         .unit_opts_mod = unit_opts_mod,
         .shared_cells = shared_cells_obj,
         .host_http = host_http_obj,
+        .host_net_tls = host_net_tls_obj,
         .host_cli_ops = host_cli_ops_obj,
         .mcp = mcp_obj,
-        .server_api = server_api_obj,
+        .server_api_infer = server_api_infer_obj,
+        .server_api_admin = server_api_admin_obj,
         .scheduler = scheduler_obj,
         .model_load_billing = model_load_billing_obj,
         .trunk_kld = trunk_kld_obj,
@@ -1754,11 +1794,13 @@ fn installSharedUnits(b: *std.Build, step: *std.Build.Step, su: SharedUnits) voi
     step.dependOn(&b.addInstallFile(su.host_http.getEmittedBin(), "units/host_http.o").step);
     if (su.qwen4_forward) |o| step.dependOn(&b.addInstallFile(o.getEmittedBin(), "units/qwen4_forward.o").step);
     if (su.qwen4) |o| step.dependOn(&b.addInstallFile(o.getEmittedBin(), "units/qwen4.o").step);
-    step.dependOn(&b.addInstallFile(su.server_api.getEmittedBin(), "units/server_api.o").step);
+    step.dependOn(&b.addInstallFile(su.server_api_infer.getEmittedBin(), "units/server_api_infer.o").step);
+    step.dependOn(&b.addInstallFile(su.server_api_admin.getEmittedBin(), "units/server_api_admin.o").step);
     if (su.mistral5) |o| step.dependOn(&b.addInstallFile(o.getEmittedBin(), "units/mistral5.o").step);
     step.dependOn(&b.addInstallFile(su.model_load_billing.getEmittedBin(), "units/model_load_billing.o").step);
     step.dependOn(&b.addInstallFile(su.scheduler.getEmittedBin(), "units/scheduler.o").step);
     step.dependOn(&b.addInstallFile(su.host_cli_ops.getEmittedBin(), "units/host_cli_ops.o").step);
+    step.dependOn(&b.addInstallFile(su.host_net_tls.getEmittedBin(), "units/host_net_tls.o").step);
     step.dependOn(&b.addInstallFile(su.trunk_kld.getEmittedBin(), "units/trunk_kld.o").step);
     step.dependOn(&b.addInstallFile(su.text_chat.getEmittedBin(), "units/text_chat.o").step);
     step.dependOn(&b.addInstallFile(su.mcp.getEmittedBin(), "units/mcp.o").step);
@@ -1786,11 +1828,13 @@ fn addSharedUnitsCheck(b: *std.Build, step: *std.Build.Step, su: SharedUnits) vo
     step.dependOn(&b.addObject(.{ .name = "host_http", .root_module = su.host_http.root_module }).step);
     if (su.qwen4_forward) |o| step.dependOn(&b.addObject(.{ .name = "qwen4_forward", .root_module = o.root_module }).step);
     if (su.qwen4) |o| step.dependOn(&b.addObject(.{ .name = "qwen4", .root_module = o.root_module }).step);
-    step.dependOn(&b.addObject(.{ .name = "server_api", .root_module = su.server_api.root_module }).step);
+    step.dependOn(&b.addObject(.{ .name = "server_api_infer", .root_module = su.server_api_infer.root_module }).step);
+    step.dependOn(&b.addObject(.{ .name = "server_api_admin", .root_module = su.server_api_admin.root_module }).step);
     if (su.mistral5) |o| step.dependOn(&b.addObject(.{ .name = "mistral5", .root_module = o.root_module }).step);
     step.dependOn(&b.addObject(.{ .name = "model_load_billing", .root_module = su.model_load_billing.root_module }).step);
     step.dependOn(&b.addObject(.{ .name = "scheduler", .root_module = su.scheduler.root_module }).step);
     step.dependOn(&b.addObject(.{ .name = "host_cli_ops", .root_module = su.host_cli_ops.root_module }).step);
+    step.dependOn(&b.addObject(.{ .name = "host_net_tls", .root_module = su.host_net_tls.root_module }).step);
     step.dependOn(&b.addObject(.{ .name = "trunk_kld", .root_module = su.trunk_kld.root_module }).step);
     step.dependOn(&b.addObject(.{ .name = "text_chat", .root_module = su.text_chat.root_module }).step);
     step.dependOn(&b.addObject(.{ .name = "mcp", .root_module = su.mcp.root_module }).step);
@@ -2017,7 +2061,7 @@ fn addUnitChecks(b: *std.Build, cfg: UnitCheckCfg) void {
     const closure_run = b.addSystemCommand(if (closure_strict)
         &.{ "python3", "scripts/unit_closure.py", "--strict" }
     else
-        &.{ "python3", "scripts/unit_closure.py", "--report", "--enforce", "shared_cells,sushibar,gen-metallib,cooler,trellis,text_chat,kv_cache_io,expert_io_tp,qwen4,qwen4_forward,dsv41,dsv41_forward,step5,mistral5,bento,bento_tune,bento_codecs,bento_qwen4,bento_dsv41,bento_step5,bento_mistral5,engram,media,server_api,scheduler,model_load_billing,trunk_kld,host_cli_ops,mcp" });
+        &.{ "python3", "scripts/unit_closure.py", "--report", "--enforce", "shared_cells,sushibar,gen-metallib,cooler,trellis,text_chat,kv_cache_io,expert_io_tp,qwen4,qwen4_forward,dsv41,dsv41_forward,step5,mistral5,bento,bento_tune,bento_codecs,bento_qwen4,bento_dsv41,bento_step5,bento_mistral5,engram,media,server_api_infer,server_api_admin,scheduler,model_load_billing,trunk_kld,host_http,host_net_tls,host_cli_ops,mcp" });
     closure_run.setCwd(b.path("."));
     closure_run.has_side_effects = true;
     const closure_step = b.step("unit-closure", "Audit per-unit @import closures, SCCs, and cross-unit leaks (scripts/unit_closure.py)");
@@ -2090,11 +2134,13 @@ fn addUnitChecks(b: *std.Build, cfg: UnitCheckCfg) void {
     globals_run.addFileArg(su.host_http.getEmittedBin());
     if (su.qwen4_forward) |o| globals_run.addFileArg(o.getEmittedBin());
     if (su.qwen4) |o| globals_run.addFileArg(o.getEmittedBin());
-    globals_run.addFileArg(su.server_api.getEmittedBin());
+    globals_run.addFileArg(su.server_api_infer.getEmittedBin());
+    globals_run.addFileArg(su.server_api_admin.getEmittedBin());
     if (su.mistral5) |o| globals_run.addFileArg(o.getEmittedBin());
     globals_run.addFileArg(su.model_load_billing.getEmittedBin());
     globals_run.addFileArg(su.scheduler.getEmittedBin());
     globals_run.addFileArg(su.host_cli_ops.getEmittedBin());
+    globals_run.addFileArg(su.host_net_tls.getEmittedBin());
     globals_run.addFileArg(su.trunk_kld.getEmittedBin());
     globals_run.addFileArg(su.text_chat.getEmittedBin());
     globals_run.addFileArg(su.mcp.getEmittedBin());
@@ -2169,7 +2215,9 @@ fn addUbench(
         o.addOption(bool, "unit_local_scheduler", true);
         o.addOption(bool, "unit_local_model_load_billing", true);
         o.addOption(bool, "unit_local_trunk_kld", true);
-        o.addOption(bool, "unit_local_server_api", true);
+        o.addOption(bool, "unit_local_host_net_tls", true);
+        o.addOption(bool, "unit_local_server_api_infer", true);
+        o.addOption(bool, "unit_local_server_api_admin", true);
         o.addOption(bool, "unit_local_host_cli_ops", true);
         o.addOption(bool, "unit_local_mcp", true);
         o.addOption(bool, "unit_local_dsv41", true);
@@ -2385,7 +2433,9 @@ fn makeTestModule(
         o.addOption(bool, "unit_local_scheduler", local.engine);
         o.addOption(bool, "unit_local_model_load_billing", local.engine);
         o.addOption(bool, "unit_local_trunk_kld", local.engine);
-        o.addOption(bool, "unit_local_server_api", local.server_api);
+        o.addOption(bool, "unit_local_host_net_tls", true);
+        o.addOption(bool, "unit_local_server_api_infer", local.server_api);
+        o.addOption(bool, "unit_local_server_api_admin", local.server_api);
         o.addOption(bool, "unit_local_host_cli_ops", true);
         o.addOption(bool, "unit_local_mcp", true);
         o.addOption(bool, "unit_local_dsv41", local.dsv41);

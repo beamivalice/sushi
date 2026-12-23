@@ -12,6 +12,7 @@ const gpu_live = @import("gpu_clock_live.zig");
 const energy = @import("energy.zig");
 const box = @import("bench_box.zig");
 const host_http_call = @import("host_http_call.zig");
+const server_api_infer_call = @import("server_api_infer_call.zig");
 const mlx = @import("tensor.zig");
 const server_state = @import("server_state.zig");
 const LoadedModel = @import("model_registry.zig").LoadedModel;
@@ -1432,7 +1433,7 @@ const LocalBackend = struct {
         const self: *LocalBackend = @ptrCast(@alignCast(ptr));
         var span = Span.open(self.io, meter);
         const late = mlx.engine.latePipelines();
-        const r = host_http_call.completionsCompleteIds(a, self.lm, ids[0..req.prompt_len], req.max_tokens) catch |err| {
+        const r = server_api_infer_call.completeIds(a, self.lm, ids[0..req.prompt_len], req.max_tokens) catch |err| {
             log.err("sushi bench: the {s} {d}-token request failed: {s}\n", .{ @tagName(arm), req.prompt_len, @errorName(err) });
             if (err == error.PromptExceedsContext) log.err("sushi bench: the context is shorter than the ladder: pass --ctx-size, or fewer rungs\n", .{});
             return err;

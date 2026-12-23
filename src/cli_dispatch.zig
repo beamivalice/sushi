@@ -4,11 +4,12 @@
 //! Rank 1 leaf in the CLI DAG (never imports `main.zig`, `cli_serve.zig`, or `cli_offline.zig`).
 const std = @import("std");
 const trunk = @import("trunk.zig");
-const model_discovery = @import("model_discovery.zig");
 const streaming_budget = @import("billing/budget.zig");
 const bills_refusal = @import("billing/refusal.zig");
 const cli_parse = @import("cli_parse.zig");
 const cli_ops_call = @import("cli_ops_call.zig");
+const host_http_call = @import("host_http_call.zig");
+const server_api_admin_call = @import("server_api_admin_call.zig");
 const mcp_call = @import("mcp_call.zig");
 const split = @import("unit_split.zig");
 const mlb_call = @import("model_load_billing_call.zig");
@@ -18,7 +19,6 @@ const flag_value = @import("flag_value.zig");
 const arch_flags = @import("arch/flags.zig");
 const log = @import("log.zig");
 const version_mod = @import("version.zig");
-const update_mod = @import("update.zig");
 
 pub fn printText(io: std.Io, text: []const u8) void {
     var stdout_buf: [4096]u8 = undefined;
@@ -302,7 +302,7 @@ pub fn dispatchSubcommand(
         });
         // `run` is the chat UX — refuse non-chat models up front instead
         // of booting a server whose chat surface can only 400.
-        if (model_discovery.classifyModelPath(io, allocator, state.run_model_dir.?)) |kind| {
+        if (server_api_admin_call.discoveryClassifyModelPath(io, allocator, state.run_model_dir.?)) |kind| {
             if (kind != .chat) {
                 log.err("'{s}' is {s} — `sushi run` starts a chat REPL, which it can't serve.\n", .{ initial_args[2], kind.describe() });
                 std.process.exit(1);
@@ -355,7 +355,7 @@ pub fn dispatchSubcommand(
         }
         return .done;
     } else if (std.mem.eql(u8, cmd, "update")) {
-        try update_mod.cmdUpdate(allocator, io, initial_args[2..]);
+        try host_http_call.updateCmdUpdate(allocator, io, initial_args[2..]);
         return .done;
     } else if (std.mem.eql(u8, cmd, "mcp")) {
         try mcp_call.stdioRun(allocator, io, initial_args[2..]);
