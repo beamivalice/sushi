@@ -57,7 +57,7 @@ pub fn buildGpuWindowTable(s: mlx.mlx_stream, eids: mlx.mlx_array, order: mlx.ml
     try mlx.check(mlx.mlx_vector_array_get(&inverse, outputs, 2));
     if (!gpu_window_engaged) {
         gpu_window_engaged = true;
-        if (!@import("builtin").is_test) log.info("[trellis-prefill] GPU window metadata engaged experts={d} win={d}\n", .{ experts, win });
+        if (!@import("build_options").test_seams) log.info("[trellis-prefill] GPU window metadata engaged experts={d} win={d}\n", .{ experts, win });
     }
     return .{ .table = .{ .starts = starts, .nlives = nlives, .nwin = capacity }, .inverse = inverse };
 }
@@ -152,7 +152,7 @@ pub fn finishSortedInverse(s: mlx.mlx_stream, inner: mlx.mlx_array, inverse: mlx
     try mlx.check(mlx.mlx_vector_array_get(&y, outputs, 0));
     if (!sorted_inverse_engaged) {
         sorted_inverse_engaged = true;
-        if (!@import("builtin").is_test) log.info("[trellis-prefill] sorted finish/reduce engaged dtype={s}\n", .{@tagName(dtype)});
+        if (!@import("build_options").test_seams) log.info("[trellis-prefill] sorted finish/reduce engaged dtype={s}\n", .{@tagName(dtype)});
     }
     return y;
 }
@@ -181,7 +181,7 @@ pub fn finishSortedInverseShared(s: mlx.mlx_stream, inner: mlx.mlx_array, invers
     try mlx.check(mlx.mlx_vector_array_get(&y, outputs, 0));
     if (!sorted_inverse_engaged) {
         sorted_inverse_engaged = true;
-        if (!@import("builtin").is_test) log.info("[trellis-prefill] sorted finish/reduce engaged dtype={s}\n", .{@tagName(dtype)});
+        if (!@import("build_options").test_seams) log.info("[trellis-prefill] sorted finish/reduce engaged dtype={s}\n", .{@tagName(dtype)});
     }
     return y;
 }
@@ -220,7 +220,7 @@ pub fn finishSortedInverseSharedExpandWith(s: mlx.mlx_stream, inner: mlx.mlx_arr
     try mlx.check(mlx.mlx_vector_array_get(&y, outputs, 0));
     if (!sorted_inverse_engaged) {
         sorted_inverse_engaged = true;
-        if (!@import("builtin").is_test) log.info("[trellis-prefill] sorted finish/reduce engaged dtype={s}\n", .{@tagName(dtype)});
+        if (!@import("build_options").test_seams) log.info("[trellis-prefill] sorted finish/reduce engaged dtype={s}\n", .{@tagName(dtype)});
     }
     return y;
 }

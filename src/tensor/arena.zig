@@ -7,7 +7,7 @@
 //! `ops.zig`, `kernel.zig`, `matmul.zig`, `stock.zig`, `plan/plan_api.zig`, or architecture folders.
 
 const std = @import("std");
-const builtin = @import("builtin");
+const build_options = @import("build_options");
 const metal = @import("../metal.zig");
 const wired_pin = @import("../wired_pin.zig");
 const fill_marks = @import("../fill_marks.zig");
@@ -388,7 +388,7 @@ pub const Manager = struct {
         if (self.active_arena == na) return refusal.refusing("a narrow arena dropped inside its execution", error.TensorUnsupported);
         if (na.live.items.len > 0 or na.escaped > 0) return refusal.refusing("a narrow arena dropped while a store of it is alive", error.TensorUnsupported);
         sched.syncState(env) catch {};
-        if (comptime builtin.is_test) guards.purge(na);
+        if (comptime build_options.test_seams) guards.purge(na);
         const bytes = na.buffer.allocatedSize();
         for (self.failed_narrow.items, 0..) |item, idx| {
             if (item == na) {
@@ -507,7 +507,7 @@ pub const Manager = struct {
         std.debug.assert(ar.tail_borrows == 0);
         // The passes that bind it run before it goes; a pass that failed still ran.
         sched.syncState(env) catch {};
-        if (comptime builtin.is_test) guards.purge(ar);
+        if (comptime build_options.test_seams) guards.purge(ar);
         wired_pin.unpin(ar.base, ar.pin_len, &ar.pin_state);
         ar.buffer.release();
         metal.commitResident();
@@ -753,7 +753,7 @@ pub const Manager = struct {
         guard_byte: ?u8,
         guard_hits: *u64,
     ) void {
-        if (comptime builtin.is_test) guards.ended(guard_byte, guard_hits, sched, env, ar);
+        if (comptime build_options.test_seams) guards.ended(guard_byte, guard_hits, sched, env, ar);
         if (was_wide) {
             const high = self.region.split.high();
             env.stats.wide_high = @max(env.stats.wide_high, high);
@@ -797,7 +797,7 @@ pub const Manager = struct {
     ) Error!*Store {
         const ar = self.active_arena.?;
         const aligned = std.mem.alignForward(u64, @max(len, 1), ar.layout.alignment);
-        const place_len = if (for_host) aligned else aligned + (if (comptime builtin.is_test) ar.layout.guard else 0);
+        const place_len = if (for_host) aligned else aligned + (if (comptime build_options.test_seams) ar.layout.guard else 0);
         var at: u64 = undefined;
         var after: u64 = self.region.begin;
         var gap_mark: u64 = 0;
@@ -899,7 +899,7 @@ pub const Manager = struct {
                 if (reader > sched.rdma.gpu_waited_rdma) sched.rdma.pass_wait_rdma = @max(sched.rdma.pass_wait_rdma, reader);
             }
         }
-        if (comptime builtin.is_test) if (!for_host) try guards.handOut(guard_byte, guard_hits, guard_skipped, sched, env, ar, store, place_len, after);
+        if (comptime build_options.test_seams) if (!for_host) try guards.handOut(guard_byte, guard_hits, guard_skipped, sched, env, ar, store, place_len, after);
         if (for_host) {
             ar.host_top += place_len;
             self.region.host_asked += place_len;
@@ -931,7 +931,7 @@ pub const Manager = struct {
         guards: *GuardCheck,
     ) void {
         const ar = Arena.fromHandle(owner_handle);
-        if (comptime builtin.is_test) if (!host) guards.died(store);
+        if (comptime build_options.test_seams) if (!host) guards.died(store);
         if (store.escaped) {
             ar.escaped -= 1;
         } else {

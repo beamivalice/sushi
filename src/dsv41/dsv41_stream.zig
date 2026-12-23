@@ -63,6 +63,11 @@ pub const Stream = struct {
         self.pinned = null;
     }
 
+    pub fn deinit(self: *Stream) void {
+        self.release();
+        self.unpin();
+    }
+
     pub fn hook(self: *Stream) w_mod.Experts.Hook {
         return .{ .ctx = self, .apply = applyOpaque, .lease = leaseOpaque, .release = releaseOpaque };
     }
@@ -753,12 +758,12 @@ pub const StqStream = struct {
         return moe_mod.isTightResidency(self.engine.plan.slots_per_layer, self.engine.geometry.experts);
     }
 
-    fn allResident(ctx: *anyopaque) bool {
+    fn allResident(ctx: *anyopaque) callconv(.c) bool {
         const self: *StqStream = @ptrCast(@alignCast(ctx));
         return self.engine.allResident();
     }
 
-    fn layerResident(ctx: *anyopaque, layer: usize) bool {
+    fn layerResident(ctx: *anyopaque, layer: usize) callconv(.c) bool {
         const self: *StqStream = @ptrCast(@alignCast(ctx));
         return self.engine.layerResident(@intCast(layer));
     }

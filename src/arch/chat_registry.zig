@@ -60,3 +60,18 @@ pub fn exportChatAlways() void {
         @export(&registerChatAllC, .{ .name = "sushi_arch_register_chat_all", .visibility = .hidden });
     }
 }
+
+/// Exports per-architecture `sushi_arch_chat_vtable_<arch>` C-ABI accessors from `text_chat.o`
+/// so per-arch `.o` units (`dsv41`, `qwen4`, `step5`, `mistral5`) never import `<arch>_chat.zig`.
+pub fn exportChatVtables() void {
+    comptime {
+        for (std.meta.tags(Tag)) |t| {
+            const Holder = struct {
+                fn get() callconv(.c) *const anyopaque {
+                    return @ptrCast(chatVtableFor(t));
+                }
+            };
+            @export(&Holder.get, .{ .name = "sushi_arch_chat_vtable_" ++ @tagName(t), .visibility = .hidden });
+        }
+    }
+}

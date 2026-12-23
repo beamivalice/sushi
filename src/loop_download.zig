@@ -8,7 +8,7 @@
 //! `pack_update_check` / `--no-update-check` for automatic upstream checks, and cleans up `.loop-download-tmp`
 //! on any failure while leaving any existing `<model_dir>/loop` untouched.
 const std = @import("std");
-const builtin = @import("builtin");
+const build_options = @import("build_options");
 const arch_flags = @import("arch/flags.zig");
 const download_progress = @import("download_progress.zig");
 const FolderId = @import("folder_identity.zig").FolderId;
@@ -646,7 +646,7 @@ fn matchesWeightProbeCached(
     catalog_idx: usize,
     probe: loop_spec.WeightProbe,
 ) bool {
-    if (comptime builtin.is_test) {
+    if (comptime build_options.test_seams) {
         if (test_weight_probe_override) |v| return v;
     }
     const fid = FolderId.of(io, model_path) catch null;
@@ -1352,7 +1352,7 @@ pub fn handleDownload(allocator: Allocator, stream: *http_conn.Conn, body: []con
     const registry = server_state.shared().global_registry orelse {
         return http_conn.sendErrorResponse(allocator, stream, "503 Service Unavailable", "internal_error", http.not_ready_message, 503);
     };
-    if (download_progress.startRefused(http_conn.peerIsLoopback(stream), server_state.g_api_key != null or server_state.g_admin_key != null)) {
+    if (download_progress.startRefused(http_conn.peerIsLoopback(stream), server_state.shared().g_api_key != null or server_state.shared().g_admin_key != null)) {
         return http_conn.sendErrorResponse(allocator, stream, "403 Forbidden", "invalid_request_error", "A download from another machine needs the server started with --api-key or --admin-key", 403);
     }
 
@@ -1449,7 +1449,7 @@ pub fn handleCheck(allocator: Allocator, stream: *http_conn.Conn, body: []const 
     const registry = server_state.shared().global_registry orelse {
         return http_conn.sendErrorResponse(allocator, stream, "503 Service Unavailable", "internal_error", http.not_ready_message, 503);
     };
-    if (download_progress.startRefused(http_conn.peerIsLoopback(stream), server_state.g_api_key != null or server_state.g_admin_key != null)) {
+    if (download_progress.startRefused(http_conn.peerIsLoopback(stream), server_state.shared().g_api_key != null or server_state.shared().g_admin_key != null)) {
         return http_conn.sendErrorResponse(allocator, stream, "403 Forbidden", "invalid_request_error", "Checking for loop adapter updates from another machine needs the server started with --api-key or --admin-key", 403);
     }
     var arena_state: std.heap.ArenaAllocator = .init(allocator);
@@ -1507,7 +1507,7 @@ pub fn handleCheck(allocator: Allocator, stream: *http_conn.Conn, body: []const 
 
 /// Test-only helper: waits for all background loop download workers and upstream checks to settle and resets state.
 pub fn resetForTest() void {
-    if (comptime !builtin.is_test) @compileError("test only");
+    if (comptime !build_options.test_seams) @compileError("test only");
     while (true) {
         lock();
         var any_running = false;

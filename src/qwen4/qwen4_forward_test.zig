@@ -3980,8 +3980,8 @@ fn checkProjectedSlots(indexed: bool) !void {
     try rig.init();
     defer rig.deinit();
 
-    const was_sealed = core.sealed;
-    defer core.sealed = was_sealed;
+    const was_sealed = core.testPtrs().sealed.*;
+    defer core.testPtrs().sealed.* = was_sealed;
     const prev_override = qwen4_qsa_attn.qsa_batched_slots_override;
     qwen4_qsa_attn.qsa_batched_slots_override = true;
     defer qwen4_qsa_attn.qsa_batched_slots_override = prev_override;
@@ -4023,7 +4023,7 @@ fn checkProjectedSlots(indexed: bool) !void {
     const kv_cfg: KVQuantConfig = .{ .scheme = .affine, .bits = 8, .group_size = 64 };
     attn_kernels.forgetQsaGrants();
     defer attn_kernels.forgetQsaGrants();
-    core.sealed = false;
+    core.testPtrs().sealed.* = false;
     const builds = attn_kernels.qsa_attn_cfgs.builds;
     try qwen4_qsa_attn.settleQsaAttnWidth(es, &xfm.config, kv_cfg);
     try testing.expectEqual(builds, attn_kernels.qsa_attn_cfgs.builds);
@@ -4048,7 +4048,7 @@ fn checkProjectedSlots(indexed: bool) !void {
         defer _ = mlx.mlx_array_free(stacked);
         var views = [_]trunk_mod.DenseKVView{ view, view };
         const late = mlx.engine.latePipelines();
-        core.sealed = true;
+        core.testPtrs().sealed.* = true;
         const verify = (try qwen4_qsa_attn.qsaDenseAttnWith(es, q, &view, 0.0625, false)) orelse return error.SplitKDeclined;
         defer _ = mlx.mlx_array_free(verify);
         var arms: [2]qwen4_qsa_state.QsaArm = @splat(.verify_gather);
@@ -4059,7 +4059,7 @@ fn checkProjectedSlots(indexed: bool) !void {
         for (arms) |arm| try testing.expectEqual(qwen4_qsa_state.QsaArm.mask, arm);
         try mlx.check(mlx.mlx_array_eval(batch));
         try testing.expectEqual(late, mlx.engine.latePipelines());
-        core.sealed = false;
+        core.testPtrs().sealed.* = false;
         const want = try Trunk.concatAxis0(es, &.{ verify, verify });
         defer _ = mlx.mlx_array_free(want);
         try qkvExpectBitsEqual(es, want, batch);
@@ -4208,7 +4208,7 @@ fn checkProjectedSlots(indexed: bool) !void {
 
     const cases: []const Case = if (indexed) &(dense_cases ++ sparse_cases) else &dense_cases;
     for (cases) |tc| {
-        core.sealed = false;
+        core.testPtrs().sealed.* = false;
         var pairs: [8]SlotPair = undefined;
         var inited: usize = 0;
         defer for (pairs[0..inited]) |*p| p.deinit();
@@ -4267,7 +4267,7 @@ fn checkProjectedSlots(indexed: bool) !void {
             };
             const disp_before = qwen4_qsa_attn.qsa_batched_slots_dispatches;
             const late_before = mlx.engine.latePipelines();
-            if (tc.check_sealed) core.sealed = true;
+            if (tc.check_sealed) core.testPtrs().sealed.* = true;
             try qwen4_attn.qwen4AttnProjectedSubBatched(
                 xfm,
                 ctxs_b[0..tc.n],
@@ -4283,7 +4283,7 @@ fn checkProjectedSlots(indexed: bool) !void {
             );
             if (tc.check_sealed) {
                 try testing.expectEqual(late_before, mlx.engine.latePipelines());
-                core.sealed = false;
+                core.testPtrs().sealed.* = false;
             }
             try testing.expectEqual(disp_before + tc.want_slots_dispatches, qwen4_qsa_attn.qsa_batched_slots_dispatches);
             try testing.expectEqual(sentinel_cap, xfm.spec_capture_ssm);
@@ -4320,7 +4320,7 @@ fn checkProjectedSlots(indexed: bool) !void {
     // Partial-failure errdefer cleanup: sub-batch {0,1} (widths 2,2) succeeds and fills out_flat[0..2],
     // then singleton slot 2 (offset 4, width 1) fails because projections only has 4 rows.
     {
-        core.sealed = false;
+        core.testPtrs().sealed.* = false;
         var pairs: [3]SlotPair = undefined;
         var inited: usize = 0;
         defer for (pairs[0..inited]) |*p| p.deinit();

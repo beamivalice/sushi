@@ -106,9 +106,9 @@ fn loadSafetensors(dir: []const u8, name: []const u8, s: mlx.mlx_stream) !model_
     defer testing.allocator.free(path);
     var w = model_weights.Weights.init(testing.allocator);
     errdefer w.deinit();
-    const was_own = mlx.engine.own_weights;
-    mlx.engine.own_weights = true;
-    defer mlx.engine.own_weights = was_own;
+    const was_own = mlx.engine.ownWeights();
+    mlx.engine.setOwnWeights(true);
+    defer mlx.engine.setOwnWeights(was_own);
     try model_weights.loadSafetensorsFile(testing.allocator, &w, path.ptr, s, true);
     return w;
 }
@@ -1065,10 +1065,10 @@ test "step5 vision: warmMarkerKey differentiates quant bits/group and vision ker
         try mlx.check(mlx.mlx_array_eval(im1));
     }
 
-    const was_sealed = core.sealed;
-    core.sealed = true;
+    const was_sealed = core.testPtrs().sealed.*;
+    core.testPtrs().sealed.* = true;
     defer {
-        core.sealed = was_sealed;
+        core.testPtrs().sealed.* = was_sealed;
         mlx.engine.late_names.clear();
     }
     const late0 = mlx.engine.latePipelines();

@@ -93,7 +93,11 @@ pub var active: bool = false;
 /// The makers that take no stream make the engine's objects (`own`) or MLX's from here to `Makers.end`, whatever the
 /// scope around: a forward of ours inside a turn of MLX's, or a read of MLX's own arrays inside a forward of ours.
 pub fn makers(own: bool) Makers {
-    if (comptime split.call_cooler_extern) return cooler_call.callTyped("route_makers", @TypeOf(makers), .{own});
+    if (comptime split.call_cooler_extern) {
+        const m = cooler_call.callTyped("route_makers", @TypeOf(makers), .{own});
+        if (comptime @import("build_options").test_seams) active = isActive();
+        return m;
+    }
     const was = active;
     active = own;
     return .{ .was = was };
@@ -103,7 +107,11 @@ pub const Makers = struct {
     was: bool,
 
     pub fn end(self: Makers) void {
-        if (comptime split.call_cooler_extern) return cooler_call.callTyped("route_Makers_end", @TypeOf(end), .{self});
+        if (comptime split.call_cooler_extern) {
+            cooler_call.callTyped("route_Makers_end", @TypeOf(end), .{self});
+            if (comptime @import("build_options").test_seams) active = isActive();
+            return;
+        }
         active = self.was;
     }
 };
@@ -111,7 +119,11 @@ pub const Makers = struct {
 /// Host arrays and vectors made between `enter` and `Scope.end` are the engine's when `s` is its stream, and make no
 /// call into MLX. On any other stream it changes nothing.
 pub fn enter(s: S) Scope {
-    if (comptime split.call_cooler_extern) return cooler_call.callTyped("route_enter", @TypeOf(enter), .{s});
+    if (comptime split.call_cooler_extern) {
+        const sc = cooler_call.callTyped("route_enter", @TypeOf(enter), .{s});
+        if (comptime @import("build_options").test_seams) active = isActive();
+        return sc;
+    }
     const own = core.isStream(s);
     const was = active;
     if (own) active = true;
@@ -124,7 +136,11 @@ pub const Scope = struct {
     held: bool,
 
     pub fn end(self: Scope) void {
-        if (comptime split.call_cooler_extern) return cooler_call.callTyped("route_Scope_end", @TypeOf(end), .{self});
+        if (comptime split.call_cooler_extern) {
+            cooler_call.callTyped("route_Scope_end", @TypeOf(end), .{self});
+            if (comptime @import("build_options").test_seams) active = isActive();
+            return;
+        }
         if (!self.own) return;
         // The last hold may have gone inside the scope (the model's unload): the engine's scope went with it.
         active = self.was and !(self.held and holds == 0);
@@ -136,7 +152,11 @@ var holds: u32 = 0;
 /// A load that is the engine's alone holds the engine's scope open from its first tensor to its unload: every host
 /// array and vector made for it is the engine's, and an op on an MLX stream is refused by name.
 pub fn hold() void {
-    if (comptime split.call_cooler_extern) return cooler_call.callTyped("route_hold", @TypeOf(hold), .{});
+    if (comptime split.call_cooler_extern) {
+        cooler_call.callTyped("route_hold", @TypeOf(hold), .{});
+        if (comptime @import("build_options").test_seams) active = isActive();
+        return;
+    }
     // A hold is the engine's own load: the engine exists from the first one on.
     enabled = true;
     holds += 1;
@@ -144,7 +164,11 @@ pub fn hold() void {
 }
 
 pub fn unhold() void {
-    if (comptime split.call_cooler_extern) return cooler_call.callTyped("route_unhold", @TypeOf(unhold), .{});
+    if (comptime split.call_cooler_extern) {
+        cooler_call.callTyped("route_unhold", @TypeOf(unhold), .{});
+        if (comptime @import("build_options").test_seams) active = isActive();
+        return;
+    }
     holds -= 1;
     if (holds != 0) return;
     active = false;
@@ -172,7 +196,11 @@ pub fn turnIdle() bool {
 /// `kept`: the holds of the loads a run step keeps across tests (`test_rest.held`), which are not left.
 /// `kept_lights`: how many of those kept loads sealed without a warm (`test_skip_warm`).
 pub fn leftByTest(w: *std.Io.Writer, kept: u32, kept_lights: usize) bool {
-    if (comptime split.call_cooler_extern) return cooler_call.callTyped("route_leftByTest", @TypeOf(leftByTest), .{w, kept, kept_lights});
+    if (comptime split.call_cooler_extern) {
+        const res = cooler_call.callTyped("route_leftByTest", @TypeOf(leftByTest), .{w, kept, kept_lights});
+        if (comptime @import("build_options").test_seams) active = isActive();
+        return res;
+    }
     var left = false;
     if (holds > kept) {
         w.print(" {d} Sushi Cooler hold(s) open;", .{holds - kept}) catch {};
@@ -251,7 +279,11 @@ pub fn leftByTest(w: *std.Io.Writer, kept: u32, kept_lights: usize) bool {
 /// holds, the engine's scope is for the engine's own models alone: a turn to any other model steps out for its span,
 /// and `end` gives back what the turn found. In a process no load holds, a turn is nothing.
 pub fn turnTo(own: bool) Turn {
-    if (comptime split.call_cooler_extern) return cooler_call.callTyped("route_turnTo", @TypeOf(turnTo), .{own});
+    if (comptime split.call_cooler_extern) {
+        const t = cooler_call.callTyped("route_turnTo", @TypeOf(turnTo), .{own});
+        if (comptime @import("build_options").test_seams) active = isActive();
+        return t;
+    }
     return turnToModel(own, null);
 }
 
@@ -281,7 +313,11 @@ var depth: usize = 0;
 /// back at its end; at the top level the cap stays, for the next turn to install its own. The pool's gate is the
 /// model's (`BudgetSlot.gate`), open for a turn of no model, and every turn's end gives back the gate it found.
 pub fn turnToModel(own: bool, slot: ?*BudgetSlot) Turn {
-    if (comptime split.call_cooler_extern) return cooler_call.callTyped("route_turnToModel", @TypeOf(turnToModel), .{own, slot});
+    if (comptime split.call_cooler_extern) {
+        const t = cooler_call.callTyped("route_turnToModel", @TypeOf(turnToModel), .{own, slot});
+        if (comptime @import("build_options").test_seams) active = isActive();
+        return t;
+    }
     if (holds == 0) return .{};
     if (depth == frames.len) @panic("engine: turns nested past 32");
     frames[depth] = .{ .turn = turn_slot, .found = budget_slot, .gate = core.poolGate() };
@@ -334,7 +370,11 @@ pub const Turn = struct {
     active: bool = false,
 
     pub fn end(self: Turn) void {
-        if (comptime split.call_cooler_extern) return cooler_call.callTyped("route_Turn_end", @TypeOf(end), .{self});
+        if (comptime split.call_cooler_extern) {
+            cooler_call.callTyped("route_Turn_end", @TypeOf(end), .{self});
+            if (comptime @import("build_options").test_seams) active = isActive();
+            return;
+        }
         if (!self.took) return;
         depth -= 1;
         const found = frames[depth];
@@ -2637,7 +2677,7 @@ pub fn kernelApplyInPlace(k: mlx.mlx_fast_metal_kernel, inputs: V, c: mlx.mlx_fa
 }
 
 /// Test-only hooks for `src/tensor/route_test.zig`; empty in non-test builds so private routing state stays hidden.
-pub const test_hooks = if (@import("builtin").is_test) struct {
+pub const test_hooks = if (@import("build_options").test_seams) struct {
     pub fn holdsPtr() *u32 {
         return &holds;
     }

@@ -143,7 +143,7 @@ const write_chunk: usize = 1 << 30;
 /// F_FULLFSYNC flushes through the drive's volatile write cache on macOS; fsync is the fallback
 /// for volumes that refuse F_FULLFSYNC.
 pub fn fullSync(fd: std.c.fd_t) !void {
-    if (!@import("builtin").is_test and std.c.fcntl(fd, std.c.F.FULLFSYNC) == 0) return;
+    if (!@import("build_options").test_seams and std.c.fcntl(fd, std.c.F.FULLFSYNC) == 0) return;
     if (std.c.fsync(fd) != 0) return error.SyncFailed;
 }
 

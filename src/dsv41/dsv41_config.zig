@@ -688,7 +688,7 @@ pub var stochastic_draft_for_test: ?bool = null;
 
 /// True unless `SUSHI_DSV41_STOCHASTIC_DRAFT=0` explicitly disables stochastic DSpark drafting.
 pub fn stochasticDraftEnabled() bool {
-    if (comptime @import("builtin").is_test) {
+    if (comptime @import("build_options").test_seams) {
         if (stochastic_draft_for_test) |v| return v;
     }
     if (stochastic_draft_env) |v| return v;
@@ -1096,10 +1096,10 @@ test "dsv41 forward cap: a wide forward's row term is the shape sum of its wides
     const rel_stq = try releaseStqForTest();
     const rel = try parseText(release_config);
     const trellis_kernels = @import("sushi_trellis").kernels;
-    const was_i8 = trellis_kernels.int8_prefill_force;
-    defer trellis_kernels.int8_prefill_force = was_i8;
-    const was_moe = trellis_kernels.int8_moe_force;
-    defer trellis_kernels.int8_moe_force = was_moe;
+    const was_i8 = trellis_kernels.int8PrefillForcePtr().*;
+    defer trellis_kernels.int8PrefillForcePtr().* = was_i8;
+    const was_moe = trellis_kernels.int8MoeForcePtr().*;
+    defer trellis_kernels.int8MoeForcePtr().* = was_moe;
     const Case = struct { c: *const Config, rows: u64, shapes: u64, i8_shapes: u64 };
     // At `parseText`'s arms, the served kernels'. The tiny: layer 2 (Engram, KV source and index owner) at its routed chain over six pools; its trace at three
     // pools reads these less the three spill pools. The release: layer 14 (the same roles) over ten pools (the STQ
@@ -1119,8 +1119,8 @@ test "dsv41 forward cap: a wide forward's row term is the shape sum of its wides
         {
             const nax = exl3_dev.forceMatrix(true);
             defer nax.end();
-            trellis_kernels.int8_prefill_force = true;
-            trellis_kernels.int8_moe_force = true;
+            trellis_kernels.int8PrefillForcePtr().* = true;
+            trellis_kernels.int8MoeForcePtr().* = true;
             const got_i8 = k.c.forwardCap(k.rows, k.rows) - bills_policy.BILL_MARGIN_BYTES;
             errdefer std.debug.print("{d} rows i8: shape sum {d}\n", .{ k.rows, got_i8 });
             try testing.expectEqual(k.i8_shapes, got_i8);
@@ -1128,8 +1128,8 @@ test "dsv41 forward cap: a wide forward's row term is the shape sum of its wides
         {
             const no_nax = exl3_dev.forceMatrix(false);
             defer no_nax.end();
-            trellis_kernels.int8_prefill_force = true;
-            trellis_kernels.int8_moe_force = true;
+            trellis_kernels.int8PrefillForcePtr().* = true;
+            trellis_kernels.int8MoeForcePtr().* = true;
             const got_nonax = k.c.forwardCap(k.rows, k.rows) - bills_policy.BILL_MARGIN_BYTES;
             errdefer std.debug.print("{d} rows non-nax: shape sum {d}\n", .{ k.rows, got_nonax });
             try testing.expectEqual(k.shapes, got_nonax);
@@ -1137,8 +1137,8 @@ test "dsv41 forward cap: a wide forward's row term is the shape sum of its wides
         {
             const no_nax = exl3_dev.forceMatrix(false);
             defer no_nax.end();
-            trellis_kernels.int8_prefill_force = false;
-            trellis_kernels.int8_moe_force = false;
+            trellis_kernels.int8PrefillForcePtr().* = false;
+            trellis_kernels.int8MoeForcePtr().* = false;
             const got_f16 = k.c.forwardCap(k.rows, k.rows) - bills_policy.BILL_MARGIN_BYTES;
             errdefer std.debug.print("{d} rows f16: shape sum {d}\n", .{ k.rows, got_f16 });
             try testing.expectEqual(k.shapes, got_f16);
@@ -1151,10 +1151,10 @@ test "dsv41 forward cap: a resident plan's route makes no spill pool, so its wid
     tiny.rate_groups = 3;
     var rel_stq = try releaseStqForTest();
     const trellis_kernels = @import("sushi_trellis").kernels;
-    const was_i8 = trellis_kernels.int8_prefill_force;
-    defer trellis_kernels.int8_prefill_force = was_i8;
-    const was_moe = trellis_kernels.int8_moe_force;
-    defer trellis_kernels.int8_moe_force = was_moe;
+    const was_i8 = trellis_kernels.int8PrefillForcePtr().*;
+    defer trellis_kernels.int8PrefillForcePtr().* = was_i8;
+    const was_moe = trellis_kernels.int8MoeForcePtr().*;
+    defer trellis_kernels.int8MoeForcePtr().* = was_moe;
     const Case = struct { c: *Config, rows: u64, shapes: u64, i8_shapes: u64, attn_wins_streamed: bool = false };
     const cases = [_]Case{
         .{ .c = &tiny, .rows = 512, .shapes = 18_890_752, .i8_shapes = 18_841_600, .attn_wins_streamed = true },
@@ -1169,8 +1169,8 @@ test "dsv41 forward cap: a resident plan's route makes no spill pool, so its wid
     for ([_]bool{ true, false }) |i8_on| {
         const nax = exl3_dev.forceMatrix(i8_on);
         defer nax.end();
-        trellis_kernels.int8_prefill_force = i8_on;
-        trellis_kernels.int8_moe_force = i8_on;
+        trellis_kernels.int8PrefillForcePtr().* = i8_on;
+        trellis_kernels.int8MoeForcePtr().* = i8_on;
         for (cases) |k| {
             k.c.spill_pools = true;
             const streamed = k.c.forwardCap(k.rows, k.rows) - bills_policy.BILL_MARGIN_BYTES;
@@ -1243,35 +1243,8 @@ test "dsv41 forward cap: grows with the rows, a decode block's with the context,
     try testing.expect(c.chunkCap(2048, m) < 7_200_000_000);
 }
 
-/// The V4.1-Flash release's `config.json`.
-pub const release_config =
-    \\{"architectures": ["DeepseekV41ForCausalLM"], "model_type": "deepseek_v41", "dtype": "bfloat16",
-    \\ "bos_token_id": 0, "eos_token_id": 1, "pad_token_id": 2, "image_token_id": 129264,
-    \\ "quantization_config": {"quant_method": "fp8", "activation_scheme": "dynamic", "weight_block_size": [32, 32], "scale_fmt": "ue8m0", "expert_dtype": "fp4"},
-    \\ "text_config": {"model_type": "deepseek_v41_text", "vocab_size": 129280, "hidden_size": 5120,
-    \\  "moe_intermediate_size": 2304, "num_hidden_layers": 40, "num_attention_heads": 64,
-    \\  "num_key_value_heads": 1, "head_dim": 512, "qk_rope_head_dim": 64, "q_lora_rank": 1280,
-    \\  "o_lora_rank": 1024, "o_groups": 8, "hidden_act": "silu", "swiglu_limit": 10.0,
-    \\  "rms_norm_eps": 1e-20, "attention_bias": false, "tie_word_embeddings": false,
-    \\  "max_position_embeddings": 1048576, "rope_theta": 10000,
-    \\  "rope_scaling": {"rope_type": "yarn", "factor": 16, "beta_fast": 32, "beta_slow": 1, "original_max_position_embeddings": 65536},
-    \\  "n_routed_experts": 384, "n_shared_experts": 1, "num_experts_per_tok": 6,
-    \\  "scoring_func": "sqrtsoftplus", "topk_method": "noaux_tc", "norm_topk_prob": true,
-    \\  "routed_scaling_factor": 1.5, "sliding_window": 128,
-    \\  "compress_ratios": [0, 0, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 0, 0, 0],
-    \\  "compress_rope_theta": 160000, "kv_source_layer_ids": [2, 8, 14, 20],
-    \\  "index_source_layer_ids": [2, 8, 14, 20, 24, 28, 32, 36], "index_n_heads": 32, "index_head_dim": 128,
-    \\  "index_topk": 512, "candidate_source_layer_id": 20, "candidate_topk_blocks": 2048, "candidate_block_size": 8,
-    \\  "hc_mult": 4, "hc_sinkhorn_iters": 20, "hc_eps": 1e-06, "engram_layer_ids": [1, 14],
-    \\  "engram_num_embeddings": [384006168, 384016682], "engram_max_ngram_size": 4, "engram_vocab_size": 16000000,
-    \\  "engram_n_heads": 8, "engram_head_dim": 256, "engram_pad_token_id": 2, "engram_compressed_vocab_size": 99092,
-    \\  "num_nextn_predict_layers": 3, "dspark_block_size": 5, "dspark_noise_token_id": 128799,
-    \\  "dspark_target_layer_ids": [37, 38, 39], "dspark_markov_rank": 256, "dspark_n_routed_experts": 128,
-    \\  "dspark_num_experts_per_tok": 3},
-    \\ "vision_config": {"model_type": "deepseek_v41_vision", "num_hidden_layers": 32, "hidden_size": 1024,
-    \\  "num_attention_heads": 16, "intermediate_size": 2816, "patch_size": 14, "rope_theta": 10000, "downsample_ratio": 3,
-    \\  "max_image_tokens": 1024, "min_pixels": 295936, "max_wh_ratio": null}}
-;
+/// The V4.1-Flash release's `config.json` (owned in leaf `dsv41_fixtures.zig` so `chat_registry` stays pure-CPU).
+pub const release_config = @import("dsv41_fixtures.zig").config;
 
 /// The release as its STQ pack serves it (`DeepSeek-V4.1-Flash-1017-Sushi-STQ-1.75bpw`): trellis experts and trunk, and
 /// five rate groups at its widest layer.
@@ -1281,7 +1254,8 @@ pub fn releaseStqForTest() !Config {
         \\{"expert_quant": {"format": "stq", "k": 2.5, "codebook": "pair1", "window": 16, "codebook_table": "pair1-w16-v1", "codebook_digest": "c089b4eb"},
         \\ "trunk_quant": {"format": "stq", "k": 6, "codebook": "spec1", "window": 15, "codebook_table": "spec1-w15", "codebook_digest": "37f72431"}}
     ;
-    const parsed = try std.json.parseFromSlice(std.json.Value, testing.allocator, quant, .{});
+    const a = if (@import("builtin").is_test) testing.allocator else std.heap.c_allocator;
+    const parsed = try std.json.parseFromSlice(std.json.Value, a, quant, .{});
     defer parsed.deinit();
     if (parsed.value != .object) return error.TestUnexpectedResult;
     const blocks = parsed.value.object;
@@ -1315,7 +1289,8 @@ const stq_tiny_config =
 
 /// Test fixtures elsewhere (the server's bills) parse the release config through it.
 pub fn parseText(json: []const u8) !Config {
-    const parsed = try std.json.parseFromSlice(std.json.Value, testing.allocator, json, .{});
+    const a = if (@import("builtin").is_test) testing.allocator else std.heap.c_allocator;
+    const parsed = try std.json.parseFromSlice(std.json.Value, a, json, .{});
     defer parsed.deinit();
     const root = parsed.value.object;
     var c = try parse(root.get("text_config").?.object, root);

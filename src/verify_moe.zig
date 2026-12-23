@@ -67,7 +67,7 @@ pub fn prefillDqGemmEnabled() bool {
 }
 
 /// Test seam: engagement is counted, never inferred from output equality.
-pub var prefill_dq_gemm_engaged: if (@import("builtin").is_test) u64 else void = if (@import("builtin").is_test) 0 else {};
+pub var prefill_dq_gemm_engaged: if (@import("build_options").test_seams) u64 else void = if (@import("build_options").test_seams) 0 else {};
 
 // Preserve MLX's affine qmv K reduction while sharing each packed word across a pair.
 pub const VERIFY_EXPERT_REUSE_SOURCE = msl.VERIFY_EXPERT_REUSE_SOURCE;
@@ -532,7 +532,7 @@ fn prefillDqGemmWithRows(x: mlx.mlx_array, rows: usize, w: mlx.mlx_array, sc: ml
     var out = mlx.mlx_array_new();
     errdefer _ = mlx.mlx_array_free(out);
     try mlx.check(mlx.mlx_matmul(&out, x, dq_t, s));
-    if (comptime @import("builtin").is_test) prefill_dq_gemm_engaged += 1;
+    if (comptime @import("build_options").test_seams) prefill_dq_gemm_engaged += 1;
     return out;
 }
 

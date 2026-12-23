@@ -3539,3 +3539,90 @@ test "dsv41 #1345: 128 GB streamed 1.75bpw (271 slots/layer) keeps unaliased chu
     try t.expectEqual(@as(u32, 8192), fixed_min8k);
     try t.expect(cfg.tail_alias_wide_arena);
 }
+
+test "dsv41 cross-unit seam: Tap, TapSink, fixSpec, Experts.Hook, and Stream.deinit enforce unit-ABI invariants" {
+    const err_name = @import("../err_name.zig");
+    const fwd_call = @import("dsv41_forward_call.zig");
+    const types = @import("dsv41_types.zig");
+    const dsv41_stream = @import("dsv41_stream.zig");
+    const mlx = @import("../tensor.zig");
+    const none: mlx.mlx_array = .{ .ctx = null };
+
+    // 1. Tap and TapSink callbacks must return err_name.Result(void), never raw Zig error unions across .o units.
+    inline for (.{ types.Tap, types.TapSink }) |T| {
+        inline for (.{ "input", "routes", "expert_act" }) |fname| {
+            const FnPtr = @FieldType(T, fname);
+            const Ret = @typeInfo(@typeInfo(FnPtr).pointer.child).@"fn".return_type.?;
+            try std.testing.expect(err_name.isResultType(Ret));
+        }
+    }
+
+    // Behavioral round-trip: Tap.init -> Model.tapSink() -> callInput/callRoutes/callExpertAct marshals
+    // both Known errors (OutOfMemory) and unknown errors (StageTapOutOfOrder -> EngineFailed + err_name.last()).
+    const ProbeTap = struct {
+        mode: enum { ok, oom, unmapped } = .ok,
+        calls: usize = 0,
+        fn input(raw: *anyopaque, _: usize, _: types.TapKind, _: mlx.mlx_array) anyerror!void {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            self.calls += 1;
+            return switch (self.mode) {
+                .ok => {},
+                .oom => error.OutOfMemory,
+                .unmapped => error.StageTapOutOfOrder,
+            };
+        }
+        fn routes(raw: *anyopaque, _: usize, _: mlx.mlx_array, _: mlx.mlx_array) anyerror!void {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            self.calls += 1;
+            if (self.mode == .oom) return error.OutOfMemory;
+        }
+        fn expertAct(raw: *anyopaque, _: usize, _: mlx.mlx_array, _: mlx.mlx_array) anyerror!void {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            self.calls += 1;
+            if (self.mode == .unmapped) return error.StageTapOutOfOrder;
+        }
+    };
+    var probe: ProbeTap = .{};
+    var model: types.Model = undefined;
+    model.tap = types.Tap.init(&probe, ProbeTap.input, ProbeTap.routes, ProbeTap.expertAct);
+    const sink = model.tapSink().?;
+    try sink.callInput(0, .attn_in, none);
+    try sink.callRoutes(0, none, none);
+    try sink.callExpertAct(0, none, none);
+    try std.testing.expectEqual(@as(usize, 3), probe.calls);
+
+    probe.mode = .oom;
+    const expectError = @import("../test_expect.zig").expectError;
+    try expectError(error.OutOfMemory, sink.callInput(0, .ffn_in, none));
+    try expectError(error.OutOfMemory, sink.callRoutes(0, none, none));
+
+    probe.mode = .unmapped;
+    try expectError(error.EngineFailed, sink.callInput(0, .dspark_in, none));
+    try std.testing.expectEqualStrings("StageTapOutOfOrder", err_name.last());
+    try expectError(error.EngineFailed, sink.callExpertAct(0, none, none));
+    try std.testing.expectEqualStrings("StageTapOutOfOrder", err_name.last());
+
+    // 2. dsv41.o must route `fixSpec` through `dsv41_forward_call.Sigs` instead of invoking `hk.fix_spec` raw anyerror!void across units.
+    try std.testing.expect(@hasDecl(fwd_call.Sigs, "fixSpec"));
+    try std.testing.expect(@hasDecl(fwd_call, "fixSpec"));
+
+    // 3. `Experts.Hook.all_resident` and `layer_resident` (invoked across dsv41.o <-> dsv41_forward.o) must use C calling convention.
+    inline for (.{ "all_resident", "layer_resident" }) |fname| {
+        const OptPtr = @FieldType(types.Experts.Hook, fname);
+        const FnInfo = @typeInfo(@typeInfo(@typeInfo(OptPtr).optional.child).pointer.child).@"fn";
+        try std.testing.expectEqual(std.builtin.CallingConvention.c, FnInfo.attrs.@"callconv");
+    }
+
+    // 4. Stream.deinit releases both `held` and `pinned` Prepared allocations without leaking.
+    try std.testing.expect(@hasDecl(dsv41_stream.Stream, "deinit"));
+    var st: dsv41_stream.Stream = .{
+        .engine = undefined,
+        .cfg = undefined,
+        .act = .bfloat16,
+        .held = .{ .allocator = std.testing.allocator, .remapped = try std.testing.allocator.alloc(u16, 4) },
+        .pinned = .{ .layer = 0, .prepared = .{ .allocator = std.testing.allocator, .remapped = try std.testing.allocator.alloc(u16, 8) } },
+    };
+    st.deinit();
+    try std.testing.expect(st.held == null);
+    try std.testing.expect(st.pinned == null);
+}

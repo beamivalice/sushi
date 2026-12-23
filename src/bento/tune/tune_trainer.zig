@@ -32,7 +32,7 @@ const Ref = types.PlanRef;
 const Buf = types.ParamBuf;
 const Sha = std.crypto.hash.sha2.Sha256;
 const cwd = std.Io.Dir.cwd;
-const testing = @import("builtin").is_test;
+const testing = @import("build_options").test_seams;
 
 fn log(comptime fmt: []const u8, args: anytype) void {
     host.log.info("[tune] " ++ fmt ++ "\n", args);

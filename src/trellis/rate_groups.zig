@@ -2,6 +2,7 @@
 //! projection. Decode rows run the served pair GEMV and fused-mid down in one dispatch each, the rate read
 //! per threadgroup from a per-expert table; prefill runs each GEMM once per group. Every slot's planes are
 //! the served kernels' bytes at its own rate.
+const build_options = @import("build_options");
 const std = @import("std");
 const host = @import("tensor_host");
 const mlx = host.tensor;
@@ -1012,13 +1013,13 @@ fn raggedGeometry(rb: *const Ragged, topk: c_int) policy.Geometry {
 
 fn raggedOverrides() policy.Overrides {
     return .{
-        .prepared = prepared_force,
+        .prepared = preparedForcePtr().*,
         .group = group_force,
         .gated_fold = gated_fold_mode_override,
         .funnel_off = kernels.funnelOff(),
         .shared_nax_off = shared_nax_off,
         .routed_nax_off = routed_nax_off,
-        .gemm_nax_failed = kernels.gemm_nax_failed,
+        .gemm_nax_failed = kernels.gemmNaxFailedPtr().*,
         .shared_first = fused_shared_first,
         .pair_splits = kernels.pair_splits_force orelse env_pair_nsplit.getDual("SUSHI_TRELLIS_PAIR_NSPLIT", "SUSHI_EXL3_PAIR_NSPLIT"),
         .pair_sgs = pair_sgs_force orelse env_pair_nsg.getDual("SUSHI_TRELLIS_PAIR_NSG", "SUSHI_EXL3_PAIR_NSG"),
@@ -1639,7 +1640,7 @@ pub fn moeDecodeClampedSharedFusedWith(s: mlx.mlx_stream, x: mlx.mlx_array, rb: 
     // TP-sharded resident banks (`inter_lo != null` / `inter_stride != 0`) keep unsharded
     // `[experts, inter_stride]` scale arrays; `midLoraStageFor` lacks resident scale indexing.
     if (valid_lora != null and (rb.inter_lo != null or rb.inter_stride != 0)) return null;
-    const want_i8 = dp.wantsRoutedI8(rows, kernels.int8_moe_force);
+    const want_i8 = dp.wantsRoutedI8(rows, kernels.int8MoeForcePtr().*);
     const single_plane_ok = kernels.prefillFastOn() and mlx.engine.isEnabled() and mlx.engine.isStream(s);
     if ((want_i8 or dp.routed_nax_prefill) and valid_lora == null and opts.keep == null and opts.expand == null and limit >= 0 and nslots == rows * topk and mlx.mlx_array_dtype(slots) == .uint32 and (single_plane_ok or rb.count <= DIRECT_PLANES) and sharedServed(se, rb)) {
         const use_i8 = want_i8 and rateGroupsInt8Serves(rb, kernels.activeDecode()) and sharedInt8Serves(se, rb);
@@ -2236,13 +2237,16 @@ pub fn groupedOn(rb: *const Ragged) bool {
 var engaged: [2]bool = @splat(false);
 
 /// Grouped prefill chains built: what a warm-up ran, for a test.
-pub var prefill_chains: u64 = 0;
+var prefill_chains_local: u64 = 0;
+pub inline fn prefillChainsPtr() *u64 {
+    return if (comptime build_options.test_seams) &types.testFlags().prefill_chains else &prefill_chains_local;
+}
 
 fn logEngaged(arm: enum { decode, prefill }, rb: *const Ragged, pair: usize, down: usize) void {
-    if (arm == .prefill) prefill_chains += 1;
+    if (arm == .prefill) prefillChainsPtr().* += 1;
     if (engaged[@backingInt(arm)]) return;
     engaged[@backingInt(arm)] = true;
-    if (@import("builtin").is_test) return;
+    if (build_options.test_seams) return;
     switch (arm) {
         .decode => log.info("[trellis-groups] decode engaged groups={d} pair classes={d} down classes={d}\n", .{ rb.count, pair, down }),
         .prefill => log.info("[trellis-groups] prefill engaged groups={d}, one GEMM per group\n", .{rb.count}),
@@ -2250,12 +2254,15 @@ fn logEngaged(arm: enum { decode, prefill }, rb: *const Ragged, pair: usize, dow
 }
 
 /// Test arms of the prepared verify chain: null follows the geometry, a value forces it.
-pub var prepared_force: ?bool = null;
+var prepared_force_local: ?bool = null;
+pub inline fn preparedForcePtr() *?bool {
+    return if (comptime build_options.test_seams) &types.testFlags().prepared_force else &prepared_force_local;
+}
 
 /// Test arm of the expert grouping: null follows the policy, 0 forces one threadgroup per slot, a bucket forces it.
 pub var group_force: ?c_int = null;
 pub fn setPreparedForce(v: ?bool) void {
-    prepared_force = v;
+    preparedForcePtr().* = v;
 }
 pub fn setGroupForce(v: ?c_int) void {
     group_force = v;
@@ -2345,7 +2352,7 @@ pub fn moeDecodeClampedWith(s: mlx.mlx_stream, x: mlx.mlx_array, rb: *const Ragg
     const nslots: c_int = if (need_slots) @intCast(mlx.mlx_array_size(slots)) else 0;
     const dp = policy.decodePolicy(.none, geo, rows, nslots, device.current(), false, ov);
     const finish_dt = opts.nax_out_dtype orelse out_dtype;
-    const use_i8 = !opts.force_bf16 and dp.wantsRoutedI8(rows, kernels.int8_moe_force) and rateGroupsInt8Serves(rb, kernels.activeDecode());
+    const use_i8 = !opts.force_bf16 and dp.wantsRoutedI8(rows, kernels.int8MoeForcePtr().*) and rateGroupsInt8Serves(rb, kernels.activeDecode());
     const arm = sortedNaxArmFor(dp, x, slots, scores, shared, gate, opts.expand, rows, nslots, topk, limit, finish_dt, use_i8);
     if (arm != .simd_decode) {
         const force_bf16 = opts.force_bf16 or !use_i8;
@@ -2818,11 +2825,11 @@ fn gemmPlaneOn(s: mlx.mlx_stream, x: PrepAct, rb: *const Ragged, pi: usize, g: u
             break :blk .{ .it = ts[1], .ot = ts[2] };
         };
         if (x == .i8) {
-            const allow_bn128 = !@import("builtin").is_test or bn128.moe_i8_bn128_force != false;
-            const allow_bm32 = !@import("builtin").is_test or moe_i8_bm32.force != false;
+            const allow_bn128 = !@import("build_options").test_seams or bn128.moe_i8_bn128_force != false;
+            const allow_bm32 = !@import("build_options").test_seams or moe_i8_bm32.force != false;
             if (w.sparse_verify and allow_bn128 and bn128.serves(tiles, order))
                 return kernels.residentGemmSorted(s, x.i8.q, x.i8.scales, trellis, w.local, win, tab, order, tiles, into);
-            if (@import("builtin").is_test and moe_i8_bm32.force == true and moe_i8_bm32.serves(tiles, order))
+            if (@import("build_options").test_seams and moe_i8_bm32.force == true and moe_i8_bm32.serves(tiles, order))
                 return moe_i8_bm32.gemmSorted(s, x.i8.q, x.i8.scales, trellis, w.local, win, tab, order, tiles, into);
             if (int8_bn64_force) |f_bn64| {
                 if (f_bn64 and moe_i8_bn64.serves(tiles, order))
@@ -3063,7 +3070,7 @@ fn moePrefillFromWith(s: mlx.mlx_stream, x: mlx.mlx_array, src: PlaneSource, slo
     logEngaged(.prefill, rb, 0, 0);
     const active_dec = kernels.activeDecode();
     const policy_experts = rb.policyExperts();
-    const test_i8_pin = @import("builtin").is_test and (bn128.moe_i8_bn128_force != null or kernels.int8_prefill_force != null or kernels.int8_moe_force != null or int8_bn64_force != null);
+    const test_i8_pin = build_options.test_seams and (bn128.moe_i8_bn128_force != null or kernels.int8PrefillForcePtr().* != null or kernels.int8MoeForcePtr().* != null or int8_bn64_force != null);
     const use_m16_f16 = !test_i8_pin and kernels.gemmNaxOn() and policy.preferM16F16Kpar(device.current().class, active_dec.codebook == .pair1, rb.tile_major, rows, policy_experts, topk, kernels.m16F16KparForce());
     const use_i8 = !force_bf16 and !use_m16_f16 and rateGroupsInt8Serves(rb, active_dec);
     const win = if (use_i8) kernels.GEMM_I8_WINDOW_MAX_ROWS else kernels.gemmWindowRows();
@@ -3399,7 +3406,7 @@ fn moePrefillSharedFusedFromWith(s: mlx.mlx_stream, x: mlx.mlx_array, src: Plane
     const rows = mlx.getShape(x)[0];
     const n = rows * topk;
     const policy_experts = rb.policyExperts();
-    const test_i8_pin = @import("builtin").is_test and (bn128.moe_i8_bn128_force != null or kernels.int8_prefill_force != null or kernels.int8_moe_force != null or int8_bn64_force != null);
+    const test_i8_pin = build_options.test_seams and (bn128.moe_i8_bn128_force != null or kernels.int8PrefillForcePtr().* != null or kernels.int8MoeForcePtr().* != null or int8_bn64_force != null);
     const use_m16_f16 = !test_i8_pin and kernels.gemmNaxOn() and policy.preferM16F16Kpar(device.current().class, routed_dec.codebook == .pair1, rb.tile_major, rows, policy_experts, topk, kernels.m16F16KparForce());
     const shared_i8 = !force_bf16 and sharedInt8Serves(se, rb);
     const routed_i8 = !force_bf16 and !use_m16_f16 and rateGroupsInt8Serves(rb, routed_dec) and shared_i8;

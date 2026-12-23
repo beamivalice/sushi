@@ -13,7 +13,7 @@ pub var calls: u64 = 0;
 
 pub fn preferFor(rows: c_int, experts: u32, topk: c_int, order: kernels.TileOrder) bool {
     if (rows <= 16 or rows > 64 or experts == 0 or topk <= 0) return false;
-    if (@import("builtin").is_test) if (moe_i8_bn128_force) |force| return force;
+    if (@import("build_options").test_seams) if (moe_i8_bn128_force) |force| return force;
     const limit: i64 = if (order == .pack) 4 else 2;
     return @as(i64, rows) * topk <= limit * experts;
 }

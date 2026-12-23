@@ -6,6 +6,7 @@ const arch_msl = @import("msl.zig");
 const kv_cache = @import("../kv_cache.zig");
 const ssm_cache = @import("../ssm_cache.zig");
 const std = @import("std");
+const err_name = @import("../err_name.zig");
 const mlx = @import("../tensor.zig");
 const mlx_pages = @import("../tensor_pages.zig");
 const prefix_aux_types = @import("../arch/prefix_aux_types.zig");
@@ -45,8 +46,12 @@ pub const markPosOf = prefix_aux_types.markPosOf;
 /// Callback table binding a live `QsaEntryAccel` to a `qwen4_offload.Runtime` layer slot
 /// without introducing a circular import between `qwen4_qsa_state` (Tier 0) and `qwen4_offload`.
 pub const OffloadVTable = struct {
-    truncate: *const fn (ctx: *anyopaque, req_slot: u8, layer_ord: u8, keep_pos: usize) anyerror!void,
-    release: *const fn (ctx: *anyopaque, req_slot: u8, layer_ord: u8) void,
+    truncate: *const fn (ctx: *anyopaque, req_slot: u8, layer_ord: u8, keep_pos: usize) err_name.Result(void),
+    release: *const fn (ctx: *anyopaque, req_slot: u8, layer_ord: u8) callconv(.c) void,
+
+    comptime {
+        err_name.assertNoRawErrors(@This());
+    }
 };
 
 /// QSA-owned live accelerator state stored inline inside `SSMCacheEntry.aux_ext`.
@@ -95,7 +100,7 @@ pub const QsaEntryAccel = struct {
         if (!self.offload_bound) return;
         const ctx = self.offload_ctx orelse return;
         const vt = self.offload_vt orelse return;
-        try vt.truncate(ctx, self.offload_slot, self.offload_ord, keep_pos);
+        try vt.truncate(ctx, self.offload_slot, self.offload_ord, keep_pos).unwrap();
     }
 
     pub fn freeBuffers(self: *QsaEntryAccel) void {
@@ -1955,7 +1960,7 @@ pub fn seedCapBuf(s: mlx.mlx_stream, src: mlx.mlx_array, axis: usize, reserve: u
     errdefer _ = mlx.mlx_array_free(seeded);
     const kept = try grown.write(&seeded, src, start[0..nd], stop[0..nd], s);
     // Not counted in `qsa_cap_buf_allocs`: that counter means "capBufAppend had to grow".
-    if (comptime @import("builtin").is_test) qsa_history_seeds += 1;
+    if (comptime @import("build_options").test_seams) qsa_history_seeds += 1;
     return kept;
 }
 
@@ -2025,7 +2030,7 @@ pub fn capBufAppend(s: mlx.mlx_stream, buf: *mlx_pages.InPlace, view: *mlx.mlx_a
     for (csh, 0..) |d, i| stop[i] = d;
 
     if (plan.new_cap != cap) {
-        if (comptime @import("builtin").is_test) qsa_cap_buf_allocs += 1;
+        if (comptime @import("build_options").test_seams) qsa_cap_buf_allocs += 1;
         try growCapBuf(s, buf, count.*, axis, chunk, plan.new_cap);
     }
     start[axis] = count.*;
@@ -2786,10 +2791,10 @@ pub fn qsaKeyAppendPlan(rows: usize, cap: usize, add: usize, hold: Hold, ratio: 
 }
 
 /// How many times a capacity buffer actually allocated.
-pub var qsa_cap_buf_allocs: if (@import("builtin").is_test) usize else void = if (@import("builtin").is_test) 0 else {};
+pub var qsa_cap_buf_allocs: if (@import("build_options").test_seams) usize else void = if (@import("build_options").test_seams) 0 else {};
 
 /// How many times a QSA history accelerator was re-seeded from its authority (`seedCapBuf`).
-pub var qsa_history_seeds: if (@import("builtin").is_test) usize else void = if (@import("builtin").is_test) 0 else {};
+pub var qsa_history_seeds: if (@import("build_options").test_seams) usize else void = if (@import("build_options").test_seams) 0 else {};
 
 /// Pooled blocks every entry's history buffer has room for: the fewest, and 0 where none holds one (a cold or restored
 /// history grows its first buffer at its first append). What the chunk bill prices the history's next growth from.
@@ -2832,7 +2837,7 @@ fn growCapBufAhead(s: mlx.mlx_stream, buf: *mlx_pages.InPlace, view: *mlx.mlx_ar
     // The view is a slice of the old buffer, which stays alive while it does.
     if (view.ctx != null) _ = mlx.mlx_array_free(view.*);
     view.* = .{ .ctx = null };
-    if (comptime @import("builtin").is_test) qsa_cap_buf_allocs += 1;
+    if (comptime @import("build_options").test_seams) qsa_cap_buf_allocs += 1;
     try growCapBuf(s, buf, count, axis, buf.array, plan.new_cap);
     try mlx.check(mlx.mlx_array_eval(buf.array));
     mlx.engine.trim();
@@ -5750,15 +5755,15 @@ test "commitQsaHistoryToLatest drops partial pooled banks on mid-layer failure a
         defer probe_cps[0].deinit(testing.allocator);
         var rec: std.ArrayList(u64) = .empty;
         defer rec.deinit(testing.allocator);
-        mlx.fault.sites.list = &rec;
-        mlx.fault.sites.gpa = testing.allocator;
-        mlx.fault.sites.paused = false;
+        mlx.fault.sitesPtr().list = &rec;
+        mlx.fault.sitesPtr().gpa = testing.allocator;
+        mlx.fault.sitesPtr().paused = false;
         defer {
-            mlx.fault.sites.list = null;
-            mlx.fault.sites.paused = false;
+            mlx.fault.sitesPtr().list = null;
+            mlx.fault.sitesPtr().paused = false;
         }
         try attachQsaHistoryToLatest(&probe_cps, &live, s);
-        mlx.fault.sites.list = null;
+        mlx.fault.sitesPtr().list = null;
         const eval_call: u64 = rec.items.len;
         try testing.expect(eval_call > 0);
 

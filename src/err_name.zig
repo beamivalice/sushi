@@ -96,6 +96,16 @@ pub const Known = error{
     TrellisCodebookTableUndecodable,
     ModelBillPastBudget,
     WarmChunkDoesNotFit,
+    BadPackedGateUpShape,
+    EngineWeightWrap,
+    OwnedImportCopied,
+    EnvelopeArch,
+    MissingPack,
+    InvalidExpertGeometry,
+    WarmJoinedRowsTooMany,
+    WarmOverBill,
+    WarmRowsNotReady,
+    SimulatedLoadFailure,
     // Chat template & media errors
     ImageUndecodable,
     MediaLayoutUnsupported,
@@ -325,6 +335,10 @@ pub const Known = error{
     KldLogitsUnreadable,
     KldPathTooLong,
     NonFiniteKld,
+    InvalidWiredMargin,
+    InvalidSsdBudgetGb,
+    InvalidMemoryBudgetGb,
+    InvalidWeightBudgetGb,
     Qwen4KldNeedsTf32Off,
     Qwen4KldTf32AlreadyRead,
     Qwen4KldEnvironmentFailed,
@@ -785,6 +799,232 @@ pub const Known = error{
     UnsupportedGdnBlockT,
     WarmCacheTooShort,
     WarmPackedGatherDeclined,
+    // Text, tokenizer, template, JSON schema/grammar, reasoning protocol, and tool-call errors (Wave B2b-2a)
+    BufferUnderrun,
+    ChatTemplateInvalid,
+    DuplicateField,
+    DuplicateSpecial,
+    DuplicateToken,
+    FileTooBig,
+    GrammarRejected,
+    IncrementalGateDiverged,
+    Invalid,
+    InvalidBase,
+    InvalidCharacter,
+    InvalidJson,
+    InvalidNumber,
+    InvalidPattern,
+    InvalidProtocolPayload,
+    InvalidProtocolTransition,
+    InvalidRank,
+    InvalidSchema,
+    InvalidSpecial,
+    InvalidTokenId,
+    InvalidTokenizerConfig,
+    InvalidTokenizerJson,
+    KeyTooLarge,
+    LengthMismatch,
+    MissingByte,
+    RegexTooDeep,
+    StreamTooLong,
+    SymbolOverflow,
+    SyntaxError,
+    TemplateNotCompiled,
+    TemplateRaised,
+    TemplateRuntime,
+    TemplateSyntax,
+    ThinkTokensMissing,
+    TokenWithoutText,
+    TooDeep,
+    UnexpectedEndOfInput,
+    UnexpectedToken,
+    UnknownPack,
+    UnsupportedConstruct,
+    UnsupportedPhase,
+    UnsupportedTekkenConfig,
+    // Host split (host_http / host_cli_ops / mcp) cross-unit errors (Wave C2a)
+    AmbiguousChannel,
+    AmbiguousConfigFiles,
+    BadCompletion,
+    BadHttpResponse,
+    BadModelsJson,
+    BenchGpuThrottled,
+    BenchHttpStatus,
+    BenchInvalidSamples,
+    BenchNoScheduler,
+    BenchProseTooShort,
+    BindFailed,
+    Canceled,
+    CdRefused,
+    CommandQueueFull,
+    ConfigChanged,
+    ConnectionClosed,
+    ConnectionRefused,
+    ConnectionTimedOut,
+    CpuCountersUnavailable,
+    CwdNotDirectory,
+    CwdOutsideWorkspace,
+    DownloadBlocked,
+    DownloadCorrupt,
+    DownloadFailed,
+    DuplicateWorkerId,
+    DuplicateWorkerName,
+    EmptyMessage,
+    FetchFailed,
+    GitNoCommits,
+    GpuClockUnavailable,
+    Help,
+    HelpRequested,
+    HfCacheReadOnly,
+    InvalidAccessMode,
+    InvalidAgentName,
+    InvalidArgument,
+    InvalidCategory,
+    InvalidCompactThreshold,
+    InvalidConfigDirectory,
+    InvalidConnections,
+    InvalidDeliveryMode,
+    InvalidFiles,
+    InvalidManifest,
+    InvalidMaxTurns,
+    InvalidModelInfo,
+    InvalidName,
+    InvalidNotifyFlag,
+    InvalidPiSettings,
+    InvalidQueryParam,
+    InvalidRequest,
+    InvalidRequestHeader,
+    InvalidSampling,
+    InvalidSamplingParam,
+    InvalidTarget,
+    InvalidTree,
+    InvalidTtl,
+    InvalidTurnBudget,
+    InvalidType,
+    InvalidUrl,
+    InvalidWorkerId,
+    InvalidWorkerName,
+    InvalidWorkerState,
+    LineTooLong,
+    ListenFailed,
+    LockNotAcquired,
+    MessageTooLarge,
+    MissingConnectionsValue,
+    ModelPathChanged,
+    NameExhausted,
+    NameTaken,
+    NoChannel,
+    NoGroup,
+    NoHome,
+    NoSubscription,
+    NoTimings,
+    NotAGitRepository,
+    NotBeamster,
+    NotRegularFile,
+    PipeFailed,
+    PromptGenerationFailed,
+    PromptStreamIncomplete,
+    PullCancelled,
+    PullFailed,
+    RenameFailed,
+    RepackArchitectureUnsupported,
+    RepackBadArgs,
+    RepackInterrupted,
+    RepackIoFailed,
+    RepackNoShardMatch,
+    RepackNoSpace,
+    RepackNotAPack,
+    RepackNotDownloaded,
+    RepackPackInUse,
+    RepackPackLocked,
+    RepackShardInvalid,
+    RepackShardIsLink,
+    RepackShardMissing,
+    RepackStampBadId,
+    RepackStampConflict,
+    RepackStampMissing,
+    RepackUnknownShard,
+    RepackVerifyFailed,
+    ReplHttpStatus,
+    ReplNoModel,
+    ReplServerNotReady,
+    ReplThinkUnsupported,
+    RequestFailed,
+    RequestRefused,
+    ReservedName,
+    ResponseTooLarge,
+    SessionFull,
+    SetEnvFailed,
+    SetenvFailed,
+    ShuttingDown,
+    SocketFailed,
+    SocknameFailed,
+    SpawnFailed,
+    SseLineTooLong,
+    SwapFailed,
+    SymLinkLoop,
+    ThinkingRefused,
+    TooManyWorkers,
+    TruncatedResponse,
+    UnexpectedArgument,
+    UnknownAgent,
+    UnknownHostName,
+    UnknownModel,
+    UnknownUnit,
+    Unreachable,
+    UnsupportedHost,
+    UnsupportedReasoningEffort,
+    UnsupportedUrlScheme,
+    UpdateFailed,
+    Usage,
+    WaitFailed,
+    WorkerNotFound,
+    WorkerNotPaused,
+    WorkerNotRunning,
+    WorkerStillActive,
+    WorktreeCreateFailed,
+    WorktreeExists,
+    WorktreeRequiresFullAccess,
+    // Trellis, Cooler, prefix/VFS/disk-restore, and offline KLD capture cross-unit errors
+    ArangeLengthUndefined,
+    ArangeOutOfRange,
+    ArangeStepZero,
+    ArangeTooLong,
+    BadTrellisDtype,
+    BadTrellisGroup,
+    BadTrellisShape,
+    BlockTooLarge,
+    CalibCaptureOpenFailed,
+    CalibCaptureRowsMissing,
+    CalibCaptureWriteFailed,
+    CaptureNeedsResidentExperts,
+    DiskCacheCorruptChunk,
+    DiskCacheCorruptRing,
+    F16Unreadable,
+    GemmScopeOpen,
+    HeaderMalformed,
+    InputOutput,
+    InvalidExpertTensor,
+    InvalidPath,
+    InvalidTrellisClamp,
+    KldEnvironmentFailed,
+    KldNeedsTf32Off,
+    KldTf32AlreadyRead,
+    NonStqCodebook,
+    NonStqConfigObject,
+    NotAppended,
+    NotFilled,
+    NotHashed,
+    SampleTokenBlocksHeld,
+    SymlinkRejected,
+    TokenOutOfRange,
+    TrellisGemmLaunchFailed,
+    TrellisKernelProofDry,
+    TrellisSharedNeedsDecodeRows,
+    TrellisTopkUnsupported,
+    UnknownTicket,
+    VfsBroken,
+    VfsCorrupt,
     // Catch-all for unmapped cross-unit errors (original name preserved in `last()`).
     EngineFailed,
 };
@@ -1098,16 +1338,25 @@ pub fn tryToErrorSet(comptime E: type, name: []const u8) ?E {
 
 /// Reverse-maps `name` into the caller's error set `E` (plus `error.EngineFailed`).
 /// If `name` does not match any error in `E`, stores `name` in `last_tls` and returns `error.EngineFailed`.
+/// If `name` is literally `"EngineFailed"`, clears any stale `last_tls` so `format()` reports `"EngineFailed"`.
 pub fn toErrorSet(comptime E: type, name: []const u8) (E || error{EngineFailed}) {
-    if (tryToErrorSet(E, name)) |e| return e;
+    if (tryToErrorSet(E, name)) |e| {
+        if (e == error.EngineFailed) clearLast();
+        return e;
+    }
     setLast(name);
     return error.EngineFailed;
 }
 
 /// Reverse-maps `name` into `Known`. Unknown names record into `last()` and return `error.EngineFailed`.
+/// Literal `"EngineFailed"` clears any stale `last_tls` so `format()` reports `"EngineFailed"`.
 pub fn toError(name: []const u8) Known {
     const idx = lookupKnownIndex(name);
-    if (idx < known_values.len) return known_values[idx];
+    if (idx < known_values.len) {
+        const e = known_values[idx];
+        if (e == error.EngineFailed) clearLast();
+        return e;
+    }
     setLast(name);
     return error.EngineFailed;
 }
@@ -1166,7 +1415,12 @@ pub fn Result(comptime T: type) type {
         pub inline fn unwrapExact(self: @This(), comptime E: type) E!T {
             if (self.ok) return self.value;
             const name = self.err_ptr[0..self.err_len];
-            if (tryToErrorSet(E, name)) |e| return e;
+            if (tryToErrorSet(E, name)) |e| {
+                if (comptime setHasEngineFailed(E)) {
+                    if (e == @field(E, "EngineFailed")) clearLast();
+                }
+                return e;
+            }
             if (comptime setHasEngineFailed(E)) {
                 setLast(name);
                 return @field(E, "EngineFailed");
@@ -1235,53 +1489,65 @@ const VisitedTypes = struct {
     }
 };
 
-/// Comptime verifier that a cross-unit vtable or callback struct type (and its nested sub-tables,
-/// function pointers, parameters, return types, pointers, optionals, arrays, structs, and unions)
-/// contains ZERO raw `anyerror` or error-union values.
-pub fn assertNoRawErrors(comptime T: type) void {
-    comptime {
+/// Returns the first raw Zig error path reachable inside `T`, or `null` when `T` is clean.
+pub fn firstRawErrorPath(comptime T: type) ?[]const u8 {
+    return comptime blk: {
         @setEvalBranchQuota(10_000_000);
         var visited: VisitedTypes = .{};
-        checkNoRawErrors(T, @typeName(T), &visited);
+        break :blk findRawErrorPath(T, @typeName(T), &visited);
+    };
+}
+
+/// Comptime verifier that a cross-unit vtable or callback struct type (and its nested sub-tables,
+/// function pointers, parameters, return types, pointers, optionals, arrays, vectors, `Result`
+/// payloads, structs, and unions) contains ZERO raw `anyerror` or error-union values.
+pub fn assertNoRawErrors(comptime T: type) void {
+    comptime {
+        if (firstRawErrorPath(T)) |msg| {
+            @compileError(msg);
+        }
     }
 }
 
-fn checkNoRawErrors(comptime T: type, comptime path: []const u8, comptime visited: *VisitedTypes) void {
+fn findRawErrorPath(comptime T: type, comptime path: []const u8, comptime visited: *VisitedTypes) ?[]const u8 {
     // `std.Io` carries a vtable whose methods return Zig error unions; it is rebound per-unit via `io_util.local`.
-    if (T == std.Io or T == std.Io.VTable or T == std.mem.Allocator) return;
+    if (T == std.Io or T == std.Io.VTable or T == std.mem.Allocator) return null;
     switch (@typeInfo(T)) {
-        .error_set, .error_union => @compileError("cross-unit vtable leaks raw Zig error at " ++ path ++ ": " ++ @typeName(T)),
-        .optional => |o| checkNoRawErrors(o.child, path ++ ".?", visited),
-        .array => |a| checkNoRawErrors(a.child, path ++ "[]", visited),
+        .error_set, .error_union => return "cross-unit vtable leaks raw Zig error at " ++ path ++ ": " ++ @typeName(T),
+        .optional => |o| return findRawErrorPath(o.child, path ++ ".?", visited),
+        .array => |a| return findRawErrorPath(a.child, path ++ "[]", visited),
+        .vector => |v| return findRawErrorPath(v.child, path ++ "[vec]", visited),
         .pointer => |p| {
-            if (@typeInfo(p.child) == .@"opaque") return;
-            checkNoRawErrors(p.child, path ++ ".*", visited);
+            if (@typeInfo(p.child) == .@"opaque") return null;
+            return findRawErrorPath(p.child, path ++ ".*", visited);
         },
         .@"fn" => |f| {
-            if (!visited.insert(T)) return;
+            if (!visited.insert(T)) return null;
             if (f.return_type) |rt| {
-                checkNoRawErrors(rt, path ++ ".<ret>", visited);
+                if (findRawErrorPath(rt, path ++ ".<ret>", visited)) |m| return m;
             }
             for (f.param_types, 0..) |pt_opt, idx| {
                 if (pt_opt) |pt| {
-                    checkNoRawErrors(pt, std.fmt.comptimePrint("{s}.<arg{d}>", .{ path, idx }), visited);
+                    if (findRawErrorPath(pt, std.fmt.comptimePrint("{s}.<arg{d}>", .{ path, idx }), visited)) |m| return m;
                 }
             }
+            return null;
         },
         .@"struct" => |s| {
-            if (isResultType(T)) return;
-            if (!visited.insert(T)) return;
+            if (!visited.insert(T)) return null;
             for (s.field_names, s.field_types) |fname, ftype| {
-                checkNoRawErrors(ftype, path ++ "." ++ fname, visited);
+                if (findRawErrorPath(ftype, path ++ "." ++ fname, visited)) |m| return m;
             }
+            return null;
         },
         .@"union" => |u| {
-            if (!visited.insert(T)) return;
+            if (!visited.insert(T)) return null;
             for (u.field_names, u.field_types) |fname, ftype| {
-                checkNoRawErrors(ftype, path ++ "." ++ fname, visited);
+                if (findRawErrorPath(ftype, path ++ "." ++ fname, visited)) |m| return m;
             }
+            return null;
         },
-        else => {},
+        else => return null,
     }
 }
 
@@ -1414,4 +1680,55 @@ test "err_name: last_tls owns its bytes across heap free, source overwrite, over
     try std.testing.expectEqual(@as(usize, 128), last().len);
     setLast("");
     try std.testing.expectEqualStrings("", last());
+}
+
+test "err_name: literal EngineFailed clears stale last_tls across toError, toErrorSet, and Result.unwrapExact" {
+    const LocalWithEf = error{ AlphaFailure, EngineFailed };
+
+    // toError("EngineFailed") must clear stale last_tls so format() does not report an old unmapped name.
+    clearLast();
+    try std.testing.expectEqual(error.EngineFailed, toError("StaleOldUnmappedFault"));
+    try std.testing.expectEqualStrings("StaleOldUnmappedFault", last());
+    try std.testing.expectEqual(error.EngineFailed, toError("EngineFailed"));
+    try std.testing.expectEqualStrings("", last());
+    try std.testing.expectEqualStrings("EngineFailed", format(error.EngineFailed));
+
+    // toErrorSet(LocalWithEf, "EngineFailed") must also clear stale last_tls.
+    try std.testing.expectEqual(error.EngineFailed, toError("StaleOldUnmappedFault2"));
+    try std.testing.expectEqual(error.EngineFailed, toErrorSet(LocalWithEf, "EngineFailed"));
+    try std.testing.expectEqualStrings("", last());
+    try std.testing.expectEqualStrings("EngineFailed", format(error.EngineFailed));
+
+    // Result.unwrapExact(LocalWithEf) with literal "EngineFailed" must also clear stale last_tls.
+    try std.testing.expectEqual(error.EngineFailed, toError("StaleOldUnmappedFault3"));
+    const r: Result(void) = .{ .ok = false, .err_ptr = "EngineFailed", .err_len = "EngineFailed".len };
+    try expectError(error.EngineFailed, r.unwrapExact(LocalWithEf));
+    try std.testing.expectEqualStrings("", last());
+}
+
+test "err_name: firstRawErrorPath catches raw errors inside Result payloads, vectors, nested structs, unions, optionals, and fn-ptr slices" {
+    const BadPayload = struct { err: ?anyerror = null };
+    const BadUnion = union(enum) { ok: u32, fail: error{Boom} };
+    const BadFnSlice = struct { cbs: []const *const fn () anyerror!void };
+    const BadResultErrUnion = struct { f: *const fn () Result(anyerror!u32) };
+    const BadResultErrSet = struct { f: *const fn () Result(error{Boom}) };
+    const BadResultNested = struct { f: *const fn () Result(BadPayload) };
+    const BadResultFnPtr = struct { f: *const fn () Result(*const fn () anyerror!void) };
+    const BadVector = struct { v: @Vector(2, *const fn () anyerror!void) };
+    const CleanVTable = struct {
+        io: std.Io,
+        alloc: std.mem.Allocator,
+        ok_fn: *const fn (u32) Result(?[]const u8),
+        ok_union: union(enum) { a: u32, b: Result(u64) },
+    };
+
+    try std.testing.expect(comptime firstRawErrorPath(CleanVTable) == null);
+    try std.testing.expect(comptime firstRawErrorPath(BadPayload) != null);
+    try std.testing.expect(comptime firstRawErrorPath(BadUnion) != null);
+    try std.testing.expect(comptime firstRawErrorPath(BadFnSlice) != null);
+    try std.testing.expect(comptime firstRawErrorPath(BadResultErrUnion) != null);
+    try std.testing.expect(comptime firstRawErrorPath(BadResultErrSet) != null);
+    try std.testing.expect(comptime firstRawErrorPath(BadResultNested) != null);
+    try std.testing.expect(comptime firstRawErrorPath(BadResultFnPtr) != null);
+    try std.testing.expect(comptime firstRawErrorPath(BadVector) != null);
 }

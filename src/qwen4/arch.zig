@@ -25,7 +25,7 @@ const traits = @import("../arch/traits.zig");
 const expectError = @import("../test_expect.zig").expectError;
 const Trunk = trunk.Trunk;
 
-pub const model_types = chat.model_types;
+pub const model_types = arch_meta.archs.qwen4.model_types;
 pub const Config = @import("../model.zig").ModelConfig;
 pub const Model = *Trunk;
 pub const State = qwen4_state.State;
@@ -82,7 +82,7 @@ pub fn exportStateHooks() void {
 
 comptime {
     unit_call.verifySigs(qwen4_state.HookSigs, StateHooks);
-    if (!@import("build_options").host_tier) exportStateHooks();
+    if (!@import("build_options").host_tier and @import("../shared_cell.zig").isUnitOwner(.qwen4)) exportStateHooks();
 }
 
 fn loadState(self: *State, args: arch_handle.InitArgs) anyerror!?Trunk.ExpertStreamParts {
@@ -171,7 +171,7 @@ fn loadState(self: *State, args: arch_handle.InitArgs) anyerror!?Trunk.ExpertStr
             return error.NgramTableMismatch;
         }
     }
-    const skip_warm = if (comptime @import("builtin").is_test) config.test_skip_warm else false;
+    const skip_warm = if (comptime @import("build_options").test_seams) config.test_skip_warm else false;
     var stream: ?Trunk.ExpertStreamParts = null;
     errdefer if (stream) |parts| {
         parts.engine.deinit();
@@ -290,7 +290,7 @@ pub const kernels = struct {
 
 const config_file = @import("qwen4_config.zig");
 const arch_config = @import("../arch/config.zig");
-pub const config_types = chat.config_types;
+pub const config_types = arch_meta.archs.qwen4.config_types;
 pub const discovery_types = config_types;
 pub const config_facts: arch_config.Facts = .{ .interleave_chunk = 2048, .thinks_by_default = true, .hyper_connected = true, .long_ctx_gated = true, .sushi_quant_memory_bill = true, .thinking_off_checkpoint = true, .skips_mtp_weights_when_off = true, .expert_source = .language_model_banks, .ssd_tables = &.{".ple.ple_embedding.ngram_embedding.shard_"}, .resident_bf16 = true, .mtp_adaptive_calibrated = true, .mtp_head_markers = &.{ "\"language_model.mtp.fc_hidden.weight\"", "\"mtp.fc_hidden.weight\"" }, .streams_rate_groups = true, .mtp_draft_temp = 1.0, .cost_layout = .long, .reads_yarn = true, .static_chunk_max = 16384, .static_chunk_default = 4096 };
 pub const pack_layout: arch_config.PackLayout = .{ .prefix = "language_model.model", .head = .{ .layer = "language_model.mtp.layers.0" }, .streams_groups = true };
@@ -319,8 +319,6 @@ pub fn residentExtra(config: *const Config) u64 {
 }
 
 pub const media = @import("qwen4_media.zig"); // slot:media (S2f)
-
-pub const chat = @import("qwen4_chat.zig"); // slot:chat (S2g)
 
 pub const kld = @import("qwen4_kld.zig");
 test {
@@ -495,7 +493,6 @@ pub fn deinit(xfm: Model) void {
         qs.kv_offload = null;
         break :blk r;
     } else null;
-    _ = offload.unregisterForTrunk(xfm);
     if (xfm.arch_state.getMut(qwen4_state.State)) |qs| qs.deinit(xfm.allocator);
     xfm.arch_state.clear();
     xfm.deinitTrunk();

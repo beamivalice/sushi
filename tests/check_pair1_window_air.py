@@ -28,17 +28,21 @@ def compile_pair(source, rates, mask, reference=False):
         value = ints.get(int(slot), 0) if kind == "I" else int(slot in ("11", "12"))
         return f"{match[0].split(' [[')[0]} = {value};"
 
-    code = re.sub(
+    code, fc_hits = re.subn(
         r"constant (?:int|bool) FC_([IB])(\d+) \[\[function_constant\(\d+\)\]\];",
         bind, source,
     )
+    if fc_hits == 0:
+        raise ValueError("no function_constant declarations found to specialize")
     if reference:
         # Independent fixed masks for the two surviving switch cases.
-        code = re.sub(
+        code, win_hits = re.subn(
             r"#define TRELLIS_WIN_MASK_N\(N\).*",
             "#define TRELLIS_WIN_MASK_N(N) ((N) == 24u ? 0xffffu : 0x3ffffu)",
             code,
         )
+        if win_hits == 0:
+            raise ValueError("missing TRELLIS_WIN_MASK_N(N) macro for reference comparison")
     with tempfile.TemporaryDirectory() as tmp:
         path = Path(tmp) / "pair.metal"
         path.write_text(code)
@@ -58,6 +62,8 @@ def compile_pair(source, rates, mask, reference=False):
 
 
 def extract_k0(text):
+    if not re.search(r"^namespace k_0 \{", text, re.M):
+        raise ValueError("missing `namespace k_0 {` in Metal unit (pass shard p0of* or unsharded sushi_trellis_rg_simd.metal)")
     end = "} // namespace k_0"
     if end in text:
         return text.split(end, 1)[0] + end + "\n"

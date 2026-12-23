@@ -368,7 +368,7 @@ fn readPrompts(a: Allocator, io: Io, opts: kld.Options) ![]const fixture.Prompt 
     return list.items;
 }
 
-const tokenizer = @import("../text/tokenizer.zig");
+const tokenizer = @import("../text_chat.zig").tokenizer;
 
 fn encodeInputs(a: Allocator, prompts: []const fixture.Prompt, tok: *const tokenizer.Tokenizer, vocab: usize, max_pos: usize) ![][]u32 {
     return lm.encodePrompts(a, prompts, tok, vocab, max_pos, error.InvalidMistral5Input, error.Mistral5ContextExceeded, error.MissingTokenIds);
@@ -645,7 +645,7 @@ fn testTokenBackfill() !void {
     defer tmp.cleanup();
     const tekken = comptime
         \\{"config":{"version":"v15","default_vocab_size":3,"default_num_special_tokens":1,"pattern":
-    ++ std.fmt.comptimePrint("{f}", .{std.json.fmt(@import("../text/tokenizer_tekken.zig").pattern, .{})}) ++
+    ++ std.fmt.comptimePrint("{f}", .{std.json.fmt(@import("../text/tokenizer_types.zig").tekken_pattern, .{})}) ++
         \\},"special_tokens":[{"rank":0,"token_str":"<s>","is_control":true}],
         \\"vocab":[{"rank":0,"token_bytes":"YQ=="},{"rank":1,"token_bytes":"Yg=="}]}
     ;

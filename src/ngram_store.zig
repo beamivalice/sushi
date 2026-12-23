@@ -273,7 +273,7 @@ test "bf16 ngram store gathers rows across safetensors shards" {
     const Hook = struct {
         var enabled_count: usize = 0;
         var saw_false: bool = false;
-        fn on(_: c_int, enable: bool) void {
+        fn on(_: c_int, enable: bool) callconv(.c) void {
             if (enable) enabled_count += 1 else saw_false = true;
         }
     };

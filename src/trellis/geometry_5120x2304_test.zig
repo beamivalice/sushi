@@ -134,9 +134,9 @@ test "exl3 prefill fast path: bit-exact parity at L=4096 on 5120x512, 5120x640, 
     const s = mlx.engine.stream();
     const scope = mlx.engine.enter(s);
     defer scope.end();
-    const prev_i8 = kernels.int8_moe_force;
-    defer kernels.int8_moe_force = prev_i8;
-    kernels.int8_moe_force = false;
+    const prev_i8 = kernels.int8MoeForcePtr().*;
+    defer kernels.int8MoeForcePtr().* = prev_i8;
+    kernels.int8MoeForcePtr().* = false;
     const prev_fast = kernels.prefill_fast_override;
     defer kernels.prefill_fast_override = prev_fast;
     kernels.setDecodeParams(PAIR1);

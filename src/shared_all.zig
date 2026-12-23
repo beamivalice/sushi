@@ -7,7 +7,6 @@
 //! (`src/shared_cells_unit.zig`); Cooler cells by `cooler.o`; Engine/scheduler/chat cells by
 //! `engine.o`; Media cells by `media.o`; Host-only cells by `host.o`.
 const shared_cell = @import("shared_cell.zig");
-const arch_chat_vtable = @import("arch/chat_vtable.zig");
 const arch_vtable = @import("arch/vtable.zig");
 const arch_flags = @import("arch/flags.zig");
 const arch_handle = @import("arch/handle.zig");
@@ -58,7 +57,6 @@ const generate = @import("generate.zig");
 const lookup_spec = @import("lookup_spec.zig");
 
 pub const cells = .{
-    arch_chat_vtable.table_cell,
     arch_vtable.table_cell,
     arch_flags.refusal_bufs_tls,
     arch_handle.state_cell,
@@ -123,5 +121,4 @@ comptime {
 pub fn keep() void {
     shared_cell.keepAll(cells);
     arch_vtable.keepRegisterRaw();
-    arch_chat_vtable.keepRegisterRaw();
 }

@@ -7,9 +7,10 @@ const mlx = @import("../tensor.zig");
 const trunk = @import("../trunk.zig");
 const model_mod = @import("../model.zig");
 const model_handle = @import("../model_handle.zig");
-const tokenizer_mod = @import("../text/tokenizer.zig");
-const generate_mod = @import("../generate.zig");
-const cooler_warm = @import("../cooler_warm.zig");
+const tokenizer_mod = @import("../text_chat.zig").tokenizer;
+const arch_drafter = @import("../arch/drafter.zig");
+const split = @import("../unit_split.zig");
+const scheduler_call = @import("../scheduler_load_call.zig");
 const gpu_mem = @import("../gpu_mem.zig");
 const io_util = @import("../io_util.zig");
 const load_clock = @import("../load_clock.zig");
@@ -48,7 +49,7 @@ fn logWarmFailure(prefix: []const u8, err: anyerror, suffix: []const u8) void {
 /// (`cooler_warm.warmServed`). On MLX a failed step warns and the load serves. On Sushi Cooler a forward that fails in
 /// the warm fails in a request, so the load does not serve; a warm that ends seals the engine.
 pub fn warmLoad(io: std.Io, a: std.mem.Allocator, config: *const ModelConfig, xfm: *Trunk, verify_cap: ?u32, aux_head: ?*anyopaque, kv: trunk.KVQuantConfig) !void {
-    if (comptime @import("builtin").is_test) {
+    if (comptime @import("build_options").test_seams) {
         if (config.test_skip_warm) {
             // A light load still ends with the plans and the seal a served load's warm leaves.
             try arch_cooler.planLoad(xfm);
@@ -65,7 +66,7 @@ pub fn warmLoad(io: std.Io, a: std.mem.Allocator, config: *const ModelConfig, xf
 
 /// `warmLoad` over the manifest `pipelines` the load opened (`cooler_lifecycle.beginPipelines`).
 pub fn warmLoadWith(io: std.Io, a: std.mem.Allocator, config: *const ModelConfig, xfm: *Trunk, verify_cap: ?u32, aux_head: ?*anyopaque, kv: trunk.KVQuantConfig, pipelines: ?*cooler_pipelines.Plan) !void {
-    if (comptime @import("builtin").is_test) {
+    if (comptime @import("build_options").test_seams) {
         if (config.test_skip_warm) {
             try arch_cooler.planLoad(xfm);
             arch_cooler.warmEnded(xfm);
@@ -111,7 +112,10 @@ pub fn warmLoadWith(io: std.Io, a: std.mem.Allocator, config: *const ModelConfig
         // The served warm runs to make pipelines: a manifest that holds the marker of a warm that ran whole under this load's
         // shape has made every one, and the warm skips its requests (`cooler_warm.warmServed`); a request that compiles one
         // late writes it in for the next load.
-        cooler_warm.warmServed(io, a, xfm, generate_mod.MtpHeadRef.fromModel(xfm, verify_cap != null, aux_head)) catch |err| {
+        (if (comptime split.call_scheduler_extern)
+            scheduler_call.coolerWarmServed(io, a, xfm, verify_cap != null, aux_head)
+        else
+            @import("module_root").scheduler_backend.cooler_warm.warmServed(io, a, xfm, arch_drafter.Drafter.fromModel(xfm, verify_cap != null, aux_head))) catch |err| {
             logWarmFailure("[warm] a served request failed", err, "a load on Sushi Cooler does not serve without it");
             return err;
         };

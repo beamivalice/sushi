@@ -7,7 +7,7 @@
 //! trunk fields left empty; `deinitHost`, `resetHost`, and `warmupHost` drive
 //! host-only lifecycle without touching legacy `Trunk` tables or MLX JIT warmup.
 const std = @import("std");
-const builtin = @import("builtin");
+const build_options = @import("build_options");
 const mlx = @import("../tensor.zig");
 const kv_cache = @import("../kv_cache.zig");
 const model_mod = @import("../model.zig");
@@ -283,7 +283,7 @@ pub fn startStreamedExperts(
 ) !?*expert_stream_mod.Engine {
     if (!config.expert_streaming) return null;
     _ = prefetch_lead_rows;
-    const skip_warm = if (comptime builtin.is_test) config.test_skip_warm else false;
+    const skip_warm = if (comptime build_options.test_seams) config.test_skip_warm else false;
     var eng: ?*expert_stream_mod.Engine = try newExpertEngineWithOptions(allocator, config, s, .{ .defer_resident_load = true });
     errdefer destroyExpertEngine(allocator, &eng);
     const e = eng.?;

@@ -445,9 +445,10 @@ pub fn parseSlice(allocator: std.mem.Allocator, json: []const u8) (Error || std.
     return parse(root, root);
 }
 
-/// Parses a complete `config.json` using the testing allocator.
+/// Parses a complete `config.json` using the testing allocator (or `c_allocator` in `*_test.o` units).
 pub fn parseText(json: []const u8) !Config {
-    return parseSlice(std.testing.allocator, json);
+    const a = if (@import("builtin").is_test) std.testing.allocator else std.heap.c_allocator;
+    return parseSlice(a, json);
 }
 
 /// Populates the shared `ModelConfig` fields from a Step-5 config JSON; the Cooler forward reads `step5_config.of(config)`.
@@ -840,7 +841,7 @@ fn parseVisionQuant(root: std.json.ObjectMap, v: VisionConfig) Error!?VisionQuan
 }
 
 fn refuse(comptime fmt: []const u8, args: anytype) Error {
-    if (!@import("builtin").is_test) log.err("step5: " ++ fmt ++ "\n", args);
+    if (!@import("build_options").test_seams) log.err("step5: " ++ fmt ++ "\n", args);
     return error.UnsupportedStep5Config;
 }
 

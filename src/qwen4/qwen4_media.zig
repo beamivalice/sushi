@@ -1,6 +1,6 @@
 //! Flash-Next media: the Qwen3-VL tower, its smart-resize processor and the M-RoPE positions of a prompt's blocks.
 const std = @import("std");
-const chat = @import("../chat.zig");
+const chat = @import("../text_chat.zig").chat;
 const log = @import("../log.zig");
 const model = @import("../model.zig");
 const model_weights = @import("../model_weights.zig");

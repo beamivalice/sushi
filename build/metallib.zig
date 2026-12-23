@@ -152,20 +152,23 @@ pub fn addSushiMetallib(
         .target = host,
         .optimize = gen_opt,
     });
-    const trellis_sources_gen_mod = b.createModule(.{
-        .root_source_file = b.path("src/trellis/sources/root.zig"),
-        .target = host,
-        .optimize = gen_opt,
-        .imports = &.{
-            .{ .name = "sushi_device", .module = gen_device_mod },
-            .{ .name = "sushi_trellis_spec", .module = gen_trellis_spec_mod },
-        },
-    });
     const gen_options = b.addOptions();
     gen_options.addOption([]const []const u8, "archs", built_archs);
     gen_options.addOption(bool, "host_tier", true);
     gen_options.addOption(bool, "metallib_codegen", true);
     gen_options.addOption(bool, "include_test_kernels", true);
+    gen_options.addOption(bool, "test_seams", false);
+    const gen_options_mod = gen_options.createModule();
+    const trellis_sources_gen_mod = b.createModule(.{
+        .root_source_file = b.path("src/trellis/sources/root.zig"),
+        .target = host,
+        .optimize = gen_opt,
+        .imports = &.{
+            .{ .name = "build_options", .module = gen_options_mod },
+            .{ .name = "sushi_device", .module = gen_device_mod },
+            .{ .name = "sushi_trellis_spec", .module = gen_trellis_spec_mod },
+        },
+    });
     const gen_exe = b.addExecutable(.{
         .name = "gen-metallib",
         .root_module = b.createModule(.{
@@ -173,7 +176,7 @@ pub fn addSushiMetallib(
             .target = host,
             .optimize = gen_opt,
             .imports = &.{
-                .{ .name = "build_options", .module = gen_options.createModule() },
+                .{ .name = "build_options", .module = gen_options_mod },
                 .{ .name = "sushi_trellis_sources", .module = trellis_sources_gen_mod },
                 .{ .name = "sushi_device", .module = gen_device_mod },
             },

@@ -23,6 +23,7 @@
 
 const std = @import("std");
 const builtin = @import("builtin");
+const build_options = @import("build_options");
 const io_util = @import("../io_util.zig");
 const governor_mod = @import("../ssd_io_governor.zig");
 const timeline = @import("../timeline_trace.zig");
@@ -124,7 +125,7 @@ fn configureFd(fd: c_int) void {
         _ = c.fcntl(fd, c.F.NOCACHE, @as(c_int, 1));
         _ = c.fcntl(fd, c.F.RDAHEAD, @as(c_int, 0));
     }
-    if (comptime builtin.is_test) {
+    if (comptime build_options.test_seams) {
         _ = test_counters.nocache_set.fetchAdd(1, .monotonic);
         _ = test_counters.readahead_off.fetchAdd(1, .monotonic);
     }

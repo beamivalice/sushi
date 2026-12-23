@@ -10,9 +10,8 @@ const gpu_clock = @import("gpu_clock.zig");
 const gpu_live = @import("gpu_clock_live.zig");
 const energy = @import("energy.zig");
 const box = @import("bench_box.zig");
-const completions = @import("completions.zig");
+const host_http_call = @import("host_http_call.zig");
 const mlx = @import("tensor.zig");
-const server_mod = @import("server.zig");
 const server_state = @import("server_state.zig");
 const LoadedModel = @import("model_registry.zig").LoadedModel;
 const version_mod = @import("version.zig");
@@ -1165,40 +1164,41 @@ pub fn render(allocator: std.mem.Allocator, rep: Report) ![]u8 {
 
 // ── The run ─────────────────────────────────────────────────────────────
 
-fn post(allocator: std.mem.Allocator, client: *std.http.Client, url: []const u8, body: []const u8) ![]u8 {
-    var out: std.Io.Writer.Allocating = .init(allocator);
-    errdefer out.deinit();
-    const res = try client.fetch(.{
-        .location = .{ .url = url },
+fn post(allocator: std.mem.Allocator, io: std.Io, url: []const u8, body: []const u8) ![]u8 {
+    const res = try host_http_call.http_fetch(allocator, io, .{
         .method = .POST,
+        .url = url,
         .payload = body,
-        .headers = .{ .content_type = .{ .override = "application/json" } },
-        .keep_alive = false,
-        .response_writer = &out.writer,
+        .content_type = "application/json",
     });
-    if (res.status != .ok) {
-        log.err("sushi bench: {s} answered HTTP {d}: {s}\n", .{ url, @backingInt(res.status), out.written() });
+    if (res.status != 200) {
+        defer res.deinit(allocator);
+        log.err("sushi bench: {s} answered HTTP {d}: {s}\n", .{ url, res.status, res.body });
         return error.BenchHttpStatus;
     }
-    return out.toOwnedSlice();
+    return res.body;
 }
 
-fn get(allocator: std.mem.Allocator, client: *std.http.Client, url: []const u8) ![]u8 {
-    var out: std.Io.Writer.Allocating = .init(allocator);
-    errdefer out.deinit();
-    const res = try client.fetch(.{ .location = .{ .url = url }, .keep_alive = false, .response_writer = &out.writer });
-    if (res.status != .ok) return error.BenchHttpStatus;
-    return out.toOwnedSlice();
+fn get(allocator: std.mem.Allocator, io: std.Io, url: []const u8) ![]u8 {
+    const res = try host_http_call.http_fetch(allocator, io, .{
+        .method = .GET,
+        .url = url,
+    });
+    if (res.status != 200) {
+        res.deinit(allocator);
+        return error.BenchHttpStatus;
+    }
+    return res.body;
 }
 
 fn readLog(allocator: std.mem.Allocator, io: std.Io, path: []const u8) ![]u8 {
     return std.Io.Dir.cwd().readFileAlloc(io, path, allocator, .limited(1 << 30));
 }
 
-fn tokenizeChunk(allocator: std.mem.Allocator, client: *std.http.Client, base: []const u8, text: []const u8, ids: *std.ArrayList(u32)) !void {
+fn tokenizeChunk(allocator: std.mem.Allocator, io: std.Io, base: []const u8, text: []const u8, ids: *std.ArrayList(u32)) !void {
     const url = try std.fmt.allocPrint(allocator, "{s}/tokenize", .{base});
     const body = try std.json.Stringify.valueAlloc(allocator, .{ .content = text }, .{});
-    const resp = try post(allocator, client, url, body);
+    const resp = try post(allocator, io, url, body);
     const parsed = try std.json.parseFromSlice(struct { tokens: []const u32 }, allocator, resp, .{ .ignore_unknown_fields = true });
     try ids.appendSlice(allocator, parsed.value.tokens);
 }
@@ -1246,10 +1246,10 @@ const Span = struct {
 
 /// One request of the plan: send the prompt, then read what the server logged for it (the restore line always
 /// lands, the speculative mode only on a decode) a moment after the response.
-fn runRequest(a: std.mem.Allocator, io: std.Io, client: *std.http.Client, url: []const u8, model: []const u8, log_path: []const u8, ids: []const u32, req: Request, arm: Arm, log_len: *usize, sampler: ?*gpu_clock.Sampler, meter: *Meter) !Sample {
+fn runRequest(a: std.mem.Allocator, io: std.Io, url: []const u8, model: []const u8, log_path: []const u8, ids: []const u32, req: Request, arm: Arm, log_len: *usize, sampler: ?*gpu_clock.Sampler, meter: *Meter) !Sample {
     const body = try promptBody(a, model, ids[0..req.prompt_len], req.max_tokens);
     var span = Span.open(io, meter);
-    const resp = try post(a, client, url, body);
+    const resp = try post(a, io, url, body);
     const timed = span.close();
     const started_ms = timed.started_ms;
     const ended_ms = timed.ended_ms;
@@ -1393,7 +1393,6 @@ fn runArms(gpa: std.mem.Allocator, a: std.mem.Allocator, io: std.Io, opts: Optio
 
 const HttpBackend = struct {
     io: std.Io,
-    client: *std.http.Client,
     base: []const u8,
     url: []const u8,
     model: []const u8,
@@ -1402,12 +1401,12 @@ const HttpBackend = struct {
 
     fn tokenize(ptr: *anyopaque, a: std.mem.Allocator, text: []const u8, ids: *std.ArrayList(u32)) anyerror!void {
         const self: *HttpBackend = @ptrCast(@alignCast(ptr));
-        try tokenizeChunk(a, self.client, self.base, text, ids);
+        try tokenizeChunk(a, self.io, self.base, text, ids);
     }
 
     fn request(ptr: *anyopaque, a: std.mem.Allocator, ids: []const u32, req: Request, arm: Arm, sampler: ?*gpu_clock.Sampler, meter: *Meter) anyerror!Sample {
         const self: *HttpBackend = @ptrCast(@alignCast(ptr));
-        return runRequest(a, self.io, self.client, self.url, self.model, self.log_path, ids, req, arm, &self.log_len, sampler, meter);
+        return runRequest(a, self.io, self.url, self.model, self.log_path, ids, req, arm, &self.log_len, sampler, meter);
     }
 
     fn backend(self: *HttpBackend) Backend {
@@ -1432,7 +1431,7 @@ const LocalBackend = struct {
         const self: *LocalBackend = @ptrCast(@alignCast(ptr));
         var span = Span.open(self.io, meter);
         const late = mlx.engine.latePipelines();
-        const r = completions.completeIds(a, self.lm, ids[0..req.prompt_len], req.max_tokens) catch |err| {
+        const r = host_http_call.completionsCompleteIds(a, self.lm, ids[0..req.prompt_len], req.max_tokens) catch |err| {
             log.err("sushi bench: the {s} {d}-token request failed: {s}\n", .{ @tagName(arm), req.prompt_len, @errorName(err) });
             if (err == error.PromptExceedsContext) log.err("sushi bench: the context is shorter than the ladder: pass --ctx-size, or fewer rungs\n", .{});
             return err;
@@ -1526,16 +1525,14 @@ pub fn start(gpa: std.mem.Allocator, io: std.Io, args: []const []const u8) !Laun
 
 fn runClient(gpa: std.mem.Allocator, a: std.mem.Allocator, io: std.Io, opts: Options) !void {
     const base = try std.fmt.allocPrint(a, "http://{s}", .{opts.url});
-    var client: std.http.Client = .{ .allocator = a, .io = io };
-    defer client.deinit();
 
-    _ = get(a, &client, try std.fmt.allocPrint(a, "{s}/health", .{base})) catch {
+    _ = get(a, io, try std.fmt.allocPrint(a, "{s}/health", .{base})) catch {
         log.err("sushi bench: no server answers at {s}\n", .{base});
         return error.BenchServerDown;
     };
     var model = opts.model;
     if (model.len == 0) {
-        const body = try get(a, &client, try std.fmt.allocPrint(a, "{s}/v1/models", .{base}));
+        const body = try get(a, io, try std.fmt.allocPrint(a, "{s}/v1/models", .{base}));
         const parsed = try std.json.parseFromSlice(struct { data: []const struct { id: []const u8 } }, a, body, .{ .ignore_unknown_fields = true });
         if (parsed.value.data.len == 0) return error.BenchNoModel;
         model = parsed.value.data[0].id;
@@ -1543,7 +1540,6 @@ fn runClient(gpa: std.mem.Allocator, a: std.mem.Allocator, io: std.Io, opts: Opt
 
     var http: HttpBackend = .{
         .io = io,
-        .client = &client,
         .base = base,
         .url = try std.fmt.allocPrint(a, "{s}/v1/completions", .{base}),
         .model = model,
@@ -1637,7 +1633,7 @@ pub fn embeddedClient() anyerror!std.Thread {
 }
 
 fn inProcessMain(run: *InProcess) void {
-    defer server_mod.requestShutdown();
+    defer server_state.requestShutdown();
     runLocal(run) catch |err| {
         run.err = err;
     };

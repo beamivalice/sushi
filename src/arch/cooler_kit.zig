@@ -8,7 +8,7 @@
 //! Model-specific forward math, attention/MoE kernels, vision towers, chat templates, and memory bill math
 //! remain 100% per-architecture.
 const std = @import("std");
-const builtin = @import("builtin");
+const build_options = @import("build_options");
 const mlx = @import("../tensor.zig");
 const log = @import("../log.zig");
 const model_mod = @import("../model.zig");
@@ -894,7 +894,7 @@ pub fn CoolerDrafter(comptime Spec: type) type {
 
         pub const Hooks = struct {
             pub const Draft = DraftT;
-            pub const row_grammar = @import("../text/row_grammar.zig");
+            pub const row_grammar = @import("../text_chat.zig").row_grammar;
             pub const max_verify_rows: u8 = max_rows;
             pub const diag_env = Spec.diag_env;
             pub const copy_narrow: usize = Spec.copy_narrow;
@@ -1296,7 +1296,7 @@ pub fn CoolerSched(comptime Spec: type) type {
             }
 
             pub fn groupsAllowed(xfm: *const Trunk) bool {
-                return hasDrafter(xfm) and (!builtin.is_test or Spec.groupsOnForTest());
+                return hasDrafter(xfm) and (!build_options.test_seams or Spec.groupsOnForTest());
             }
 
             pub fn joinedCap(xfm: *const Trunk, m: Model) usize {
@@ -1361,7 +1361,7 @@ pub fn CoolerSched(comptime Spec: type) type {
             }
 
             pub fn onPlainForwardEnter(_: *group_policy.GroupSchedState, _: usize) void {
-                if (builtin.is_test) state_mod.joined_ticks_for_test += 1;
+                if (build_options.test_seams) state_mod.joined_ticks_for_test += 1;
             }
 
             pub const forwardPlain = joined_fwd.forwardPlain;
@@ -1405,14 +1405,14 @@ pub fn CoolerSched(comptime Spec: type) type {
                 if (draft_w == 0) return .cap;
 
                 var draft_timer = io_util.Stopwatch.init(sch.io);
-                if (comptime builtin.is_test and @hasDecl(Spec, "onTestDraftBatch")) {
+                if (comptime build_options.test_seams and @hasDecl(Spec, "onTestDraftBatch")) {
                     Spec.onTestDraftBatch(draft_w);
                 }
                 try drafter_mod.draftBatch(xfm, draft_ctxs[0..nd], draft_t1s[0..nd], draft_w, scope.blocks[0..nd]);
                 scope.n_drafting = nd;
                 scope.draft_ns = draft_timer.read();
 
-                if (comptime builtin.is_test and @hasDecl(Spec, "afterTestDraftBatch")) {
+                if (comptime build_options.test_seams and @hasDecl(Spec, "afterTestDraftBatch")) {
                     Spec.afterTestDraftBatch(batch, reqs, draft_slot_idx[0..nd], scope.blocks[0..nd]);
                 }
                 return null;
@@ -1507,11 +1507,11 @@ pub fn CoolerSched(comptime Spec: type) type {
                 perm: []const usize,
                 final_rows: []const usize,
             ) void {
-                if (builtin.is_test) {
+                if (build_options.test_seams) {
                     state_mod.joined_ticks_for_test += 1;
                     Spec.incGroupTicksForTest();
                 }
-                if (!builtin.is_test and !gs.group_logged) {
+                if (!build_options.test_seams and !gs.group_logged) {
                     gs.group_logged = true;
                     var widths: [max_rows]u16 = undefined;
                     for (0..n) |k| widths[k] = @intCast(final_rows[perm[k]]);
@@ -1545,7 +1545,7 @@ pub fn CoolerSched(comptime Spec: type) type {
                 _: []const u32,
                 verdict: Rounds.Verdict,
             ) void {
-                if (comptime !builtin.is_test) if (conf_slice.len > 0) {
+                if (comptime !build_options.test_seams) if (conf_slice.len > 0) {
                     gs.calib.observeRound(conf_slice, @intCast(conf_slice.len), @intCast(verdict.accepted));
                 };
             }

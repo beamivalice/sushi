@@ -25,6 +25,7 @@
 //!    instead of evicting sibling concurrent sessions.
 const std = @import("std");
 const template_value = @import("../template/value.zig");
+const tokenizer_types = @import("tokenizer_types.zig");
 
 pub const Origin = template_value.Origin;
 pub const Run = template_value.Run;
@@ -37,7 +38,7 @@ pub const DEFAULT_CAPACITY: u32 = 32;
 pub const DEFAULT_MAX_ENTRY_BYTES: usize = 16 * 1024 * 1024;
 /// Default aggregate host RAM budget across all resident entries (matches `SegmentCache.default_budget`).
 /// Allocated lazily on demand; sized at 64 MiB so 8+ concurrent 200k–500k sessions never thrash.
-pub const DEFAULT_MAX_TOTAL_BYTES: usize = 64 * 1024 * 1024;
+pub const DEFAULT_MAX_TOTAL_BYTES: usize = tokenizer_types.DEFAULT_PROMPT_TOK_CACHE_BYTES;
 /// Minimum rendered prompt length before consulting or populating the cache.
 /// Ensures zero overhead on short single-turn prompts.
 pub const DEFAULT_MIN_PROMPT_BYTES: usize = 512;
@@ -64,79 +65,7 @@ pub const Config = struct {
     min_reuse_bytes: usize = DEFAULT_MIN_REUSE_BYTES,
 };
 
-pub const StatsSnapshot = struct {
-    exact_hits: u64 = 0,
-    prefix_hits: u64 = 0,
-    misses: u64 = 0,
-    evictions: u64 = 0,
-    in_place_updates: u64 = 0,
-    reused_tokens: u64 = 0,
-    encoded_suffix_tokens: u64 = 0,
-    entries: usize = 0,
-    total_bytes: usize = 0,
-
-    pub fn add(self: *StatsSnapshot, other: StatsSnapshot) void {
-        self.exact_hits +|= other.exact_hits;
-        self.prefix_hits +|= other.prefix_hits;
-        self.misses +|= other.misses;
-        self.evictions +|= other.evictions;
-        self.in_place_updates +|= other.in_place_updates;
-        self.reused_tokens +|= other.reused_tokens;
-        self.encoded_suffix_tokens +|= other.encoded_suffix_tokens;
-        self.entries +|= other.entries;
-        self.total_bytes +|= other.total_bytes;
-    }
-
-    pub fn writeJsonField(self: StatsSnapshot, w: *std.Io.Writer) !void {
-        try w.print(
-            "\"prompt_tok_cache\":{{\"bytes\":{d},\"entries\":{d},\"exact_hits\":{d},\"prefix_hits\":{d},\"misses\":{d},\"evictions\":{d},\"in_place_updates\":{d},\"reused_tokens\":{d},\"encoded_suffix_tokens\":{d}}}",
-            .{
-                self.total_bytes,
-                self.entries,
-                self.exact_hits,
-                self.prefix_hits,
-                self.misses,
-                self.evictions,
-                self.in_place_updates,
-                self.reused_tokens,
-                self.encoded_suffix_tokens,
-            },
-        );
-    }
-
-    pub fn writePrometheus(self: StatsSnapshot, w: *std.Io.Writer) !void {
-        try w.print(
-            "# HELP sushi:prompt_tok_cache_bytes Bytes held by incremental prompt tokenization caches across loaded models\n" ++
-                "# TYPE sushi:prompt_tok_cache_bytes gauge\n" ++
-                "sushi:prompt_tok_cache_bytes {d}\n\n" ++
-                "# HELP sushi:prompt_tok_cache_entries Active entries in incremental prompt tokenization caches\n" ++
-                "# TYPE sushi:prompt_tok_cache_entries gauge\n" ++
-                "sushi:prompt_tok_cache_entries {d}\n\n" ++
-                "# HELP sushi:prompt_tok_cache_hits_total Incremental prompt tokenization hits (exact + prefix)\n" ++
-                "# TYPE sushi:prompt_tok_cache_hits_total counter\n" ++
-                "sushi:prompt_tok_cache_hits_total{{kind=\"exact\"}} {d}\n" ++
-                "sushi:prompt_tok_cache_hits_total{{kind=\"prefix\"}} {d}\n\n" ++
-                "# HELP sushi:prompt_tok_cache_misses_total Incremental prompt tokenization cache misses\n" ++
-                "# TYPE sushi:prompt_tok_cache_misses_total counter\n" ++
-                "sushi:prompt_tok_cache_misses_total {d}\n\n" ++
-                "# HELP sushi:prompt_tok_cache_reused_tokens_total Prompt tokens reused directly from PromptTokCache\n" ++
-                "# TYPE sushi:prompt_tok_cache_reused_tokens_total counter\n" ++
-                "sushi:prompt_tok_cache_reused_tokens_total {d}\n\n" ++
-                "# HELP sushi:prompt_tok_cache_encoded_suffix_tokens_total New suffix tokens encoded after PromptTokCache prefix hits\n" ++
-                "# TYPE sushi:prompt_tok_cache_encoded_suffix_tokens_total counter\n" ++
-                "sushi:prompt_tok_cache_encoded_suffix_tokens_total {d}\n\n",
-            .{
-                self.total_bytes,
-                self.entries,
-                self.exact_hits,
-                self.prefix_hits,
-                self.misses,
-                self.reused_tokens,
-                self.encoded_suffix_tokens,
-            },
-        );
-    }
-};
+pub const StatsSnapshot = tokenizer_types.PromptTokStats;
 
 pub const PrefixHit = struct {
     /// Monotonic ID of the matched cache entry (for safe strict-extension replacement).

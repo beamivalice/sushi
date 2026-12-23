@@ -135,9 +135,9 @@ fn getVerifyQmmMsgKernel(m: c_int) !mlx.mlx_fast_metal_kernel {
 pub const VQMM_BN_CHOICES = [_]c_int{ 2, 4, 8 };
 
 /// Test seam: forces a column tile (0 = per-M default) so the parity test drives every tile.
-pub var vqmm_bn_test_override: if (@import("builtin").is_test) ?c_int else void = if (@import("builtin").is_test) null else {};
+pub var vqmm_bn_test_override: if (@import("build_options").test_seams) ?c_int else void = if (@import("build_options").test_seams) null else {};
 fn vqmmBnOverride() c_int {
-    return if (@import("builtin").is_test) vqmm_bn_test_override orelse 0 else 0;
+    return if (@import("build_options").test_seams) vqmm_bn_test_override orelse 0 else 0;
 }
 
 /// Column tile per M: 4 columns through M=6 (24 accumulators, the measured
@@ -287,15 +287,15 @@ pub fn mixedPlainShapeEnabled(bits: u32, group_size: u32, n: c_int) bool {
 pub const MIXED_PLAIN_MIN_N: c_int = 5120;
 
 var vqmm_mixed_plain_engaged: bool = false;
-pub var mtp_coarse_nax_dispatches: if (@import("builtin").is_test) usize else void = if (@import("builtin").is_test) 0 else {};
+pub var mtp_coarse_nax_dispatches: if (@import("build_options").test_seams) usize else void = if (@import("build_options").test_seams) 0 else {};
 var mtp_coarse_nax_engaged: bool = false;
 
 /// Test seam: the parity test drives the plain-SIMD mixed-width arms without
 /// touching the process environment (correctness is not a perf question).
-pub var vqmm_mixed_plain_test_force: if (@import("builtin").is_test) ?bool else void = if (@import("builtin").is_test) null else {};
+pub var vqmm_mixed_plain_test_force: if (@import("build_options").test_seams) ?bool else void = if (@import("build_options").test_seams) null else {};
 
 pub fn mixedPlainEnabled(bits: u32, group_size: u32, n: c_int) bool {
-    if (@import("builtin").is_test) if (vqmm_mixed_plain_test_force) |v| return v;
+    if (@import("build_options").test_seams) if (vqmm_mixed_plain_test_force) |v| return v;
     return mixedPlainShapeEnabled(bits, group_size, n);
 }
 
@@ -689,7 +689,7 @@ pub fn mtpCoarseNax(
         log.info("[vqmm] NAX MTP coarse lane engaged at {d}-bit: M={d} K={d} N={d} gs={d} min_m=3\n", .{ bits, m, K, N, group_size });
     }
     const out = (try runVerifyQmmNax(s, x, w, sc, bi, bits, group_size, m, K, N, xd, xsh, false)) orelse return null;
-    if (@import("builtin").is_test) mtp_coarse_nax_dispatches += 1;
+    if (@import("build_options").test_seams) mtp_coarse_nax_dispatches += 1;
     return out;
 }
 

@@ -4,18 +4,18 @@ const request_parse = @import("request_parse.zig");
 const request_fields = @import("request_fields.zig");
 const http = @import("http.zig");
 const json_text = @import("text/json_text.zig");
-const tokenizer_mod = @import("text/tokenizer.zig");
+const tokenizer_mod = @import("text_chat.zig").tokenizer;
 const generate_mod = @import("generate.zig");
-const decode_constraints = @import("text/decode_constraints.zig");
-const chat_mod = @import("chat.zig");
-const tool_calls_mod = @import("tool_calls.zig");
-const think_tags = @import("think_tags.zig");
-const rp_mod = @import("reasoning_protocol.zig");
+const decode_constraints = @import("text_chat.zig").decode_constraints;
+const chat_mod = @import("text_chat.zig").chat;
+const tool_calls_mod = @import("text_chat.zig").tool_calls;
+const think_tags = @import("text_chat.zig").think_tags;
+const rp_mod = @import("text_chat.zig").reasoning_protocol;
 const model_mod = @import("model.zig");
 const effort_mod = @import("effort.zig");
 const log = @import("log.zig");
 const responses_mod = @import("responses.zig");
-const tokenize_cache_mod = @import("text/tokenize_cache.zig");
+const tokenize_cache_mod = @import("text_chat.zig").tokenize_cache;
 const scheduler_mod = @import("scheduler/state.zig");
 const slot_admission = @import("slot_admission.zig");
 const model_registry_mod = @import("model_registry.zig");
@@ -30,11 +30,12 @@ const http_conn = @import("http_conn.zig");
 const request_media = @import("media_types.zig");
 const request_policy = @import("request_policy.zig");
 const io_util = @import("io_util.zig");
-const reply_mod = @import("reply.zig");
-const reply_stream = @import("reply_stream.zig");
+const reply_mod = @import("text_chat.zig").reply;
+const reply_stream = @import("text_chat.zig").reply_stream;
 const stream_pump = @import("stream_pump.zig");
-const tool_progress = @import("tool_progress.zig");
-const tool_syntax = @import("tool_syntax.zig");
+const reply_pump = @import("reply_pump.zig");
+const tool_progress = @import("text_chat.zig").tool_progress;
+const tool_syntax = @import("text_chat.zig").tool_syntax;
 const server_state = @import("server_state.zig");
 const expectError = @import("test_expect.zig").expectError;
 
@@ -1058,7 +1059,7 @@ fn handleAnthropicStreaming(
         .prompt_token_count = prompt_token_count,
     };
 
-    var pr = try stream_pump.runSurfaceStream(allocator, stream, job, .{
+    var pr = try reply_pump.runSurfaceStream(allocator, stream, job, .{
         .keepalive_style = .anthropic_ping,
         .tool_progress_policy = .{ .id_prefix = "toolu" },
     }, &rs_opt, &sink);
@@ -1204,7 +1205,7 @@ const AnthropicSink = struct {
                 if (self.thinking_block_open) {
                     try closeAnthropicBlock(self.allocator, self.stream, &self.block_index, &self.text_block_open, &self.thinking_block_open);
                 }
-                log.info("  reasoning budget exhausted ({d})\n", .{rs.cfg.surface_budget});
+                log.info("  reasoning budget exhausted ({d})\n", .{rs.cfg().surface_budget});
             },
             .content_delta => |d| if (d.len > 0) {
                 try emitAnthropicTextClosingThink(self.allocator, self.stream, &self.block_index, &self.text_block_open, &self.thinking_block_open, d);
@@ -1224,8 +1225,8 @@ const AnthropicSink = struct {
     /// flush `gs.events` without block-index collisions, and emit any remaining whole tool_use blocks.
     pub fn emitGatedSettlement(self: *AnthropicSink, gs: *const reply_stream.GatedSettlement) !void {
         const rs = self.replyStream();
-        try endCutToolUse(self.stream, &rs.tool_stream, self.tool_block, &self.block_index);
-        if (rs.tool_stream.opened != null and !rs.tool_stream.detached and gs.events.len > 0) {
+        try endCutToolUse(self.stream, rs.toolStreamConst(), self.tool_block, &self.block_index);
+        if (rs.toolStreamConst().opened != null and !rs.toolStreamConst().detached and gs.events.len > 0) {
             const calls = gs.settled.?.reply.?.calls;
             try sendToolUseBlock(self.allocator, self.stream, &self.block_index, calls[0], .arguments);
             try self.emitEvents(gs.events);
@@ -1235,7 +1236,7 @@ const AnthropicSink = struct {
             try self.emitEvents(gs.events);
             if (gs.settled) |s| if (s.reply) |tool_reply| {
                 try closeAnthropicBlock(self.allocator, self.stream, &self.block_index, &self.text_block_open, &self.thinking_block_open);
-                try sendToolUseBlocks(self.allocator, self.stream, &rs.tool_stream, &self.block_index, tool_reply.calls);
+                try sendToolUseBlocks(self.allocator, self.stream, rs.toolStreamConst(), &self.block_index, tool_reply.calls);
             };
         }
     }
@@ -1939,17 +1940,22 @@ test "count_tokens: the tokenize LRU is the same before and after, on a hit and 
     const cache = &f.lm.tokenize_cache.?;
     const Snap = struct { key: u64, last_used: u64 };
     var before: [4]Snap = undefined;
-    const n = cache.entries.items.len;
+    const n = cache.entryCount();
     try std.testing.expectEqual(@as(usize, 1), n);
-    for (cache.entries.items, before[0..n]) |e, *s| s.* = .{ .key = e.key, .last_used = e.last_used };
-    const counter = cache.counter;
+    for (0..n) |i| {
+        const e = cache.entryMeta(i);
+        before[i] = .{ .key = e.key, .last_used = e.last_used };
+    }
+    const counter = cache.counter();
 
     _ = try f.count(count_tokens_sample);
     _ = try f.count(count_tokens_tools_body);
 
-    try std.testing.expectEqual(n, cache.entries.items.len);
-    try std.testing.expectEqual(counter, cache.counter);
-    for (cache.entries.items, before[0..n]) |e, s| {
+    try std.testing.expectEqual(n, cache.entryCount());
+    try std.testing.expectEqual(counter, cache.counter());
+    for (0..n) |i| {
+        const e = cache.entryMeta(i);
+        const s = before[i];
         try std.testing.expectEqual(s.key, e.key);
         try std.testing.expectEqual(s.last_used, e.last_used);
     }
@@ -2236,8 +2242,8 @@ const write_file_tools =
     \\[{"type":"function","function":{"name":"write_file","description":"Write a file","parameters":{"type":"object","properties":{"path":{"type":"string"},"content":{"type":"string"}},"required":["path","content"]}}}]
 ;
 
-fn writeFileReplyStream() reply_stream.ReplyStream {
-    return reply_stream.ReplyStream.init(.{
+fn writeFileReplyStream(a: std.mem.Allocator) !reply_stream.ReplyStream {
+    return reply_stream.ReplyStream.init(a, .{
         .reading = .text,
         .prompt_opened_think = false,
         .has_tools = true,
@@ -2259,7 +2265,7 @@ fn anthropicCallBuffers(call_head: []const u8, tail_and_second: []const u8) !voi
     var wire: http_conn.TestWire = undefined;
     try wire.init();
     defer wire.deinit();
-    var rs = writeFileReplyStream();
+    var rs = try writeFileReplyStream(a);
     defer rs.deinit(a);
     var sink = AnthropicSink{
         .allocator = a,
@@ -2310,7 +2316,7 @@ fn anthropicCallBuffers(call_head: []const u8, tail_and_second: []const u8) !voi
 
     const rest = wire.read(&buf);
     try std.testing.expectEqualStrings("tool_calls", gs.finish_reason);
-    try std.testing.expect(rs.tool_stream.cut() == null);
+    try std.testing.expect(rs.toolStreamConst().cut() == null);
     const calls = gs.settled.?.reply.?.calls;
     try std.testing.expectEqual(@as(usize, 2), calls.len);
     const esc_args0 = try json_text.jsonEscape(a, calls[0].arguments);
@@ -2333,7 +2339,7 @@ test "tool stream: AnthropicSink closes a cut tool_use block via endCutToolUse a
         var wire: http_conn.TestWire = undefined;
         try wire.init();
         defer wire.deinit();
-        var rs = writeFileReplyStream();
+        var rs = try writeFileReplyStream(a);
         defer rs.deinit(a);
         var sink = AnthropicSink{ .allocator = a, .stream = &wire.conn, .rs = &rs };
 
@@ -2354,8 +2360,8 @@ test "tool stream: AnthropicSink closes a cut tool_use block via endCutToolUse a
         const raw = wire.read(&buf);
         try std.testing.expect(gs.settled.?.reply == null);
         try std.testing.expectEqualStrings("write_file", gs.settled.?.declined.?.name.?);
-        try std.testing.expect(rs.tool_stream.detached);
-        try std.testing.expectEqualStrings("write_file", rs.tool_stream.cut().?.name);
+        try std.testing.expect(rs.toolStreamConst().detached);
+        try std.testing.expectEqualStrings("write_file", rs.toolStreamConst().cut().?.name);
         try std.testing.expectEqualStrings("max_tokens", anthropicStopReason(gs.finish_reason, null));
         try std.testing.expect(std.mem.indexOf(u8, raw, "\"index\":1,\"content_block\":{\"type\":\"tool_use\",\"id\":\"toolu_") != null);
         try std.testing.expect(std.mem.indexOf(u8, raw, "event: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":1}") != null);
@@ -2370,7 +2376,7 @@ test "tool stream: AnthropicSink emits post-settlement gs.events without block-i
         var wire: http_conn.TestWire = undefined;
         try wire.init();
         defer wire.deinit();
-        var rs = writeFileReplyStream();
+        var rs = try writeFileReplyStream(a);
         defer rs.deinit(a);
         var sink = AnthropicSink{ .allocator = a, .stream = &wire.conn, .rs = &rs };
 
@@ -2382,7 +2388,7 @@ test "tool stream: AnthropicSink emits post-settlement gs.events without block-i
 
         var gs = try rs.settleGated(a, null, null, "stop", null);
         defer gs.deinit(a);
-        try std.testing.expect(rs.tool_stream.opened != null and !rs.tool_stream.detached);
+        try std.testing.expect(rs.toolStreamConst().opened != null and !rs.toolStreamConst().detached);
         try std.testing.expect(gs.events.len > 0);
         try sink.emitGatedSettlement(&gs);
         try closeAnthropicBlock(a, &wire.conn, &sink.block_index, &sink.text_block_open, &sink.thinking_block_open);
@@ -2406,7 +2412,7 @@ test "tool stream: AnthropicSink emits post-settlement gs.events without block-i
         var wire: http_conn.TestWire = undefined;
         try wire.init();
         defer wire.deinit();
-        var rs = writeFileReplyStream();
+        var rs = try writeFileReplyStream(a);
         defer rs.deinit(a);
         var sink = AnthropicSink{ .allocator = a, .stream = &wire.conn, .rs = &rs };
 
@@ -2418,7 +2424,7 @@ test "tool stream: AnthropicSink emits post-settlement gs.events without block-i
 
         var gs = try rs.settleGated(a, null, null, "length", "repetition_loop");
         defer gs.deinit(a);
-        try std.testing.expect(rs.tool_stream.opened != null and rs.tool_stream.detached);
+        try std.testing.expect(rs.toolStreamConst().opened != null and rs.toolStreamConst().detached);
         try std.testing.expect(gs.events.len > 0);
         try sink.emitGatedSettlement(&gs);
         try closeAnthropicBlock(a, &wire.conn, &sink.block_index, &sink.text_block_open, &sink.thinking_block_open);
@@ -2438,7 +2444,7 @@ test "tool stream: AnthropicSink emits post-settlement gs.events without block-i
         var wire: http_conn.TestWire = undefined;
         try wire.init();
         defer wire.deinit();
-        var rs = writeFileReplyStream();
+        var rs = try writeFileReplyStream(a);
         defer rs.deinit(a);
         var sink = AnthropicSink{ .allocator = a, .stream = &wire.conn, .rs = &rs };
 
@@ -2447,7 +2453,7 @@ test "tool stream: AnthropicSink emits post-settlement gs.events without block-i
 
         var gs = try rs.settleGated(a, null, null, "stop", null);
         defer gs.deinit(a);
-        try std.testing.expect(rs.tool_stream.opened == null);
+        try std.testing.expect(rs.toolStreamConst().opened == null);
         try std.testing.expect(gs.events.len > 0);
         try sink.emitGatedSettlement(&gs);
         try closeAnthropicBlock(a, &wire.conn, &sink.block_index, &sink.text_block_open, &sink.thinking_block_open);

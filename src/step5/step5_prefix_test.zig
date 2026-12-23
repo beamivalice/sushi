@@ -44,11 +44,11 @@ const Tiny = struct {
         defer a.free(path);
         const es = mlx.engine.stream();
         const was = mlx.engine.enabled;
-        const was_own = mlx.engine.own_weights;
+        const was_own = mlx.engine.ownWeights();
         mlx.engine.enabled = true;
-        mlx.engine.own_weights = true;
+        mlx.engine.setOwnWeights(true);
         defer {
-            mlx.engine.own_weights = was_own;
+            mlx.engine.setOwnWeights(was_own);
             mlx.engine.enabled = was;
         }
         const sc = mlx.engine.enter(es);

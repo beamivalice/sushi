@@ -668,10 +668,10 @@ test "qwen4 loop ops: warmCrossDtypeLoopPsos warms split-K loraDown for (bf16,f1
     const s = mlx.engine.stream();
     try qwen4_loop_rt.warmCrossDtypeLoopPsos(s, .bfloat16, .float16);
 
-    const late_before = tensor_core.pipelines_late;
-    const was_sealed = tensor_core.sealed;
-    tensor_core.sealed = true;
-    defer tensor_core.sealed = was_sealed;
+    const late_before = tensor_core.testPtrs().pipelines_late.*;
+    const was_sealed = tensor_core.testPtrs().sealed.*;
+    tensor_core.testPtrs().sealed.* = true;
+    defer tensor_core.testPtrs().sealed.* = was_sealed;
 
     var x_bf16 = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(x_bf16);
@@ -689,7 +689,7 @@ test "qwen4 loop ops: warmCrossDtypeLoopPsos warms split-K loraDown for (bf16,f1
     defer _ = mlx.mlx_array_free(y_f16);
     try mlx.check(mlx.mlx_array_eval(y_f16));
 
-    try testing.expectEqual(late_before, tensor_core.pipelines_late);
+    try testing.expectEqual(late_before, tensor_core.testPtrs().pipelines_late.*);
 }
 
 test "qwen4 loop ops: crossUpMix and crossUpMixInto match crossMix across bf16/f16 decode and wide prefill" {
@@ -911,7 +911,7 @@ test "qwen4 loop: T=1 stock parity, T=2 default_t2 math/router/joined/MTP-rollba
             defer a.free(t2_key);
             try testing.expect(!std.mem.eql(u8, t2_key, norouter_key));
 
-            const late_before = tensor_core.pipelines_late;
+            const late_before = tensor_core.testPtrs().pipelines_late.*;
 
             // 4a. Independent CPU F32 reference parity for workspace entry, cross-mix, and LoopCD!
             {
@@ -1326,7 +1326,7 @@ test "qwen4 loop: T=1 stock parity, T=2 default_t2 math/router/joined/MTP-rollba
             }
 
             // 4f. Assert 0 late pipelines after sealLedger!
-            try testing.expectEqual(late_before, tensor_core.pipelines_late);
+            try testing.expectEqual(late_before, tensor_core.testPtrs().pipelines_late.*);
             closed = true;
             ld.close();
         }
@@ -1396,7 +1396,7 @@ test "qwen4 loop: T=3 sft_v21_t3 (rms_match + layer_tap + per_stream + F16 adapt
                 try testing.expectEqual(loop_spec.CdRef.first, ld.config.loop.cd_ref);
 
                 t3_key = (try prefix_arch.diskLayoutKey(a, &ld.config, dir, ld.xfm)).?;
-                const late_before = tensor_core.pipelines_late;
+                const late_before = tensor_core.testPtrs().pipelines_late.*;
 
                 const turn = arch_handle.turnFor(ld.h, &ld.config);
                 defer turn.end();
@@ -1491,7 +1491,7 @@ test "qwen4 loop: T=3 sft_v21_t3 (rms_match + layer_tap + per_stream + F16 adapt
                 try expectArraysClose(a, solo0, joined[0], ld.xfm.s, 1e-3);
                 try expectArraysClose(a, solo1, joined[1], ld.xfm.s, 1e-3);
 
-                try testing.expectEqual(late_before, tensor_core.pipelines_late);
+                try testing.expectEqual(late_before, tensor_core.testPtrs().pipelines_late.*);
                 closed = true;
                 ld.close();
             }
@@ -1616,7 +1616,7 @@ test "qwen4 loop: v4 delta_rms_match entry/mixer parity (L=1, L=4, L=36), acc==0
                 try testing.expect(ld.isCoolerStream());
                 try testing.expect(ld.config.loop.active);
                 try testing.expectEqual(@as(u32, 3), ld.config.loop.depth);
-                const late_before = tensor_core.pipelines_late;
+                const late_before = tensor_core.testPtrs().pipelines_late.*;
 
                 const turn = arch_handle.turnFor(ld.h, &ld.config);
                 defer turn.end();
@@ -1716,7 +1716,7 @@ test "qwen4 loop: v4 delta_rms_match entry/mixer parity (L=1, L=4, L=36), acc==0
                 try expectArraysClose(a, solo0, joined[0], ld.xfm.s, 1e-3);
                 try expectArraysClose(a, solo0, joined[1], ld.xfm.s, 1e-3);
 
-                try testing.expectEqual(late_before, tensor_core.pipelines_late);
+                try testing.expectEqual(late_before, tensor_core.testPtrs().pipelines_late.*);
                 closed = true;
                 ld.close();
             }
@@ -1733,7 +1733,7 @@ test "qwen4 loop: v4 delta_rms_match entry/mixer parity (L=1, L=4, L=36), acc==0
                     ld.close();
                 };
 
-                const late_before = tensor_core.pipelines_late;
+                const late_before = tensor_core.testPtrs().pipelines_late.*;
                 const turn = arch_handle.turnFor(ld.h, &ld.config);
                 defer turn.end();
                 defer arch_sched.endRequest(&ld.config);
@@ -1750,7 +1750,7 @@ test "qwen4 loop: v4 delta_rms_match entry/mixer parity (L=1, L=4, L=36), acc==0
                 defer _ = mlx.mlx_array_free(logits);
                 try testing.expectEqual(sushi_decode_hash, try readBf16BitsHash(logits, ld.xfm.s));
 
-                try testing.expectEqual(late_before, tensor_core.pipelines_late);
+                try testing.expectEqual(late_before, tensor_core.testPtrs().pipelines_late.*);
                 closed = true;
                 ld.close();
             }
@@ -2413,7 +2413,7 @@ test "qwen4 loop: direct-dest applyEntryIntoPrev & applyLoopCdInto (global + per
                     ld.close();
                 };
 
-                const late_before = tensor_core.pipelines_late;
+                const late_before = tensor_core.testPtrs().pipelines_late.*;
                 const turn = arch_handle.turnFor(ld.h, &ld.config);
                 defer turn.end();
                 defer arch_sched.endRequest(&ld.config);
@@ -2475,7 +2475,7 @@ test "qwen4 loop: direct-dest applyEntryIntoPrev & applyLoopCdInto (global + per
                 const d_out = try sl.forward(ld.xfm, &.{prompt[0]});
                 _ = mlx.mlx_array_free(d_out);
 
-                try testing.expectEqual(late_before, tensor_core.pipelines_late);
+                try testing.expectEqual(late_before, tensor_core.testPtrs().pipelines_late.*);
                 closed = true;
                 ld.close();
             }
@@ -2495,7 +2495,7 @@ test "qwen4 loop: direct-dest applyEntryIntoPrev & applyLoopCdInto (global + per
                     ld.close();
                 };
 
-                const late_before = tensor_core.pipelines_late;
+                const late_before = tensor_core.testPtrs().pipelines_late.*;
                 const turn = arch_handle.turnFor(ld.h, &ld.config);
                 defer turn.end();
                 defer arch_sched.endRequest(&ld.config);
@@ -2635,7 +2635,7 @@ test "qwen4 loop: direct-dest applyEntryIntoPrev & applyLoopCdInto (global + per
                     }
                 }
 
-                try testing.expectEqual(late_before, tensor_core.pipelines_late);
+                try testing.expectEqual(late_before, tensor_core.testPtrs().pipelines_late.*);
                 closed = true;
                 ld.close();
             }

@@ -11,6 +11,7 @@ const sushi_trellis = @import("sushi_trellis");
 /// engine's side as a served process drops them at its last Cooler unload, MLX's so the next test finds MLX holding
 /// nothing of this one's.
 pub fn restoreEngine(was: bool) void {
+    _ = mlx.engine.setEnabled(was);
     mlx.engine.enabled = was;
     if (!was) {
         sushi_trellis.dropHostArrays(0);

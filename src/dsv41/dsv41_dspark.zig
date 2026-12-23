@@ -10,7 +10,7 @@ const Trunk = @import("../trunk.zig").Trunk;
 
 pub const Hooks = struct {
     pub const Draft = dsv41_forward.Draft;
-    pub const row_grammar = @import("../text/row_grammar.zig");
+    pub const row_grammar = @import("../text_chat.zig").row_grammar;
     /// A ring slack's rows.
     pub const max_verify_rows: u8 = @intCast(dsv41_config.ring_slack);
     pub const diag_env = "SUSHI_DSV41_DSPARK_ROWS";
@@ -224,7 +224,7 @@ test "dsv41 widthExact and copyArm gate early_exit_cos and pick_tolerance while 
             unreachable;
         }
         fn release(_: *anyopaque) void {}
-        fn allResident(ctx: *anyopaque) bool {
+        fn allResident(ctx: *anyopaque) callconv(.c) bool {
             return @as(*const @This(), @ptrCast(@alignCast(ctx))).resident;
         }
         fn hasPenalty(ctx: *anyopaque, _: usize) bool {

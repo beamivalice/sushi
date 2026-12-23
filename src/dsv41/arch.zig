@@ -16,7 +16,7 @@ const tp = @import("../tp.zig");
 const expectError = @import("../test_expect.zig").expectError;
 const Trunk = trunk.Trunk;
 
-pub const model_types = chat.model_types;
+pub const model_types = @import("../arch/meta.zig").archs.dsv41.model_types;
 pub const Config = @import("../model.zig").ModelConfig;
 pub const Model = *Trunk;
 pub const State = dsv41_state.State;
@@ -243,8 +243,6 @@ pub fn residentExtra(config: *const Config) u64 {
 }
 
 pub const media = @import("dsv41_media.zig"); // slot:media (S2f)
-
-pub const chat = @import("dsv41_chat.zig"); // slot:chat (S2g)
 
 pub const kld = @import("kld_capture.zig");
 
@@ -499,7 +497,7 @@ pub fn planBuild(xfm: Model) !void {
     const p = m.recorded.?;
     const chunk = @min(@import("../prefill_plan.zig").widestPrefillWidth(&xfm.config), p.reach);
     _ = try dsv41_plan.regionAt(m, p, chunk);
-    const alias_eng = if (xfm.config.tail_alias_wide_arena or (@import("builtin").is_test and dsv41_plan.force_alias_for_test))
+    const alias_eng = if (xfm.config.tail_alias_wide_arena or (@import("build_options").test_seams and dsv41_plan.forceAliasForTestPtr().*))
         dsv41_plan.aliasEngineForServing(xfm.expert_stream)
     else
         null;
@@ -1369,5 +1367,5 @@ pub fn exportUpperHooks() void {
 }
 
 comptime {
-    if (!@import("build_options").host_tier) exportUpperHooks();
+    if (!@import("build_options").host_tier and @import("../shared_cell.zig").isUnitOwner(.dsv41)) exportUpperHooks();
 }

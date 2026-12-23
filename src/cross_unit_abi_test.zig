@@ -20,8 +20,21 @@ const media_exports = @import("media_exports.zig");
 const server_api_types = @import("server_api_types.zig");
 const server_api_call = @import("server_api_call.zig");
 const server_api_exports = @import("server_api_exports.zig");
-const host_call = @import("host_call.zig");
-const host_exports = @import("host_exports.zig");
+const host_http_call = @import("host_http_call.zig");
+const host_http_exports = @import("host_http_exports.zig");
+const cli_ops_call = @import("cli_ops_call.zig");
+const cli_ops_exports = @import("cli_ops_exports.zig");
+const mcp_call = @import("mcp_call.zig");
+const mcp_exports = @import("mcp_exports.zig");
+const text_chat = @import("text_chat.zig");
+const text_chat_call = @import("text_chat_call.zig");
+const text_chat_exports = @import("text_chat_exports.zig");
+const scheduler_call = @import("scheduler_call.zig");
+const scheduler_exports = @import("scheduler_exports.zig");
+const mlb_call = @import("model_load_billing_call.zig");
+const mlb_exports = @import("model_load_billing_exports.zig");
+const trunk_kld_call = @import("trunk_kld_call.zig");
+const trunk_kld_exports = @import("trunk_kld_exports.zig");
 const http_conn = @import("http_conn.zig");
 const expectError = @import("test_expect.zig").expectError;
 
@@ -291,10 +304,13 @@ test "media cross-unit ABI: verifySigs, layout parity, and media/vision/WebP err
     try std.testing.expectEqual(@as(usize, 4), skip.rows);
 }
 
-test "server_api cross-unit ABI: verifySigs, TurnModels C-ABI error marshaling, and HTTP/WS error names" {
+test "server_api / host_http / host_cli_ops / mcp cross-unit ABI: verifySigs, TurnModels C-ABI error marshaling, and HTTP/WS/CLI/MCP error names" {
     comptime {
         unit_call.verifySigs(server_api_call.Sigs, server_api_exports.fns);
-        unit_call.verifySigs(host_call.Sigs, host_exports.fns);
+        unit_call.verifySigs(host_http_call.ApiSigs, host_http_exports.api_fns);
+        unit_call.verifySigs(host_http_call.HttpSigs, host_http_exports.http_fns);
+        unit_call.verifySigs(cli_ops_call.Sigs, cli_ops_exports.fns);
+        unit_call.verifySigs(mcp_call.Sigs, mcp_exports.fns);
     }
 
     // Verify TurnModels C-ABI adapter preserves both Known errors and unmapped foreign errors via err_name.
@@ -308,6 +324,7 @@ test "server_api cross-unit ABI: verifySigs, TurnModels C-ABI error marshaling, 
         fn releaseNoop(_: *server_api_types.LoadedModel) void {}
     };
     var dummy_conn: server_api_types.Conn = undefined;
+    dummy_conn.io = std.testing.io;
     const known_tm = server_api_types.cAbiTurnModels(Stub.holdKnown, Stub.releaseNoop, null);
     try expectError(error.UnknownModelId, known_tm.acquire(std.testing.allocator, &dummy_conn, "m"));
 
@@ -526,4 +543,209 @@ test "err_name: centralized Known binary-search lookup round-trips every Known e
     const empty_set_res = err_name.toErrorSet(error{}, "AnyError");
     try std.testing.expectEqual(error.EngineFailed, empty_set_res);
     try std.testing.expectEqualStrings("AnyError", err_name.last());
+}
+
+test "text_chat cross-unit ABI: verifySigs, layout parity, and text/template/grammar error marshaling" {
+    comptime {
+        unit_call.verifySigs(text_chat_call.Sigs, text_chat_exports.fns);
+    }
+
+    // Representative text, template, tokenizer, schema, regex, and protocol errors crossing `text_chat.o`.
+    for ([_]struct { name: []const u8, err: anyerror }{
+        .{ .name = "ChatTemplateInvalid", .err = error.ChatTemplateInvalid },
+        .{ .name = "ChatTemplateUnusable", .err = error.ChatTemplateUnusable },
+        .{ .name = "ChatRoleUnknown", .err = error.ChatRoleUnknown },
+        .{ .name = "ChatTaskUnsupported", .err = error.ChatTaskUnsupported },
+        .{ .name = "ChatNeedsUserTurn", .err = error.ChatNeedsUserTurn },
+        .{ .name = "ContinuationDropsThought", .err = error.ContinuationDropsThought },
+        .{ .name = "InvalidTokenizerConfig", .err = error.InvalidTokenizerConfig },
+        .{ .name = "InvalidTokenizerJson", .err = error.InvalidTokenizerJson },
+        .{ .name = "UnsupportedTekkenConfig", .err = error.UnsupportedTekkenConfig },
+        .{ .name = "InvalidSchema", .err = error.InvalidSchema },
+        .{ .name = "GrammarRejected", .err = error.GrammarRejected },
+        .{ .name = "InvalidProtocolTransition", .err = error.InvalidProtocolTransition },
+        .{ .name = "InvalidProtocolPayload", .err = error.InvalidProtocolPayload },
+        .{ .name = "UnsupportedPhase", .err = error.UnsupportedPhase },
+        .{ .name = "InvalidPattern", .err = error.InvalidPattern },
+        .{ .name = "UnsupportedConstruct", .err = error.UnsupportedConstruct },
+        .{ .name = "RegexTooDeep", .err = error.RegexTooDeep },
+        .{ .name = "TemplateSyntax", .err = error.TemplateSyntax },
+        .{ .name = "TemplateRuntime", .err = error.TemplateRuntime },
+        .{ .name = "TemplateRaised", .err = error.TemplateRaised },
+    }) |tc| {
+        try std.testing.expectEqual(tc.err, err_name.toError(tc.name));
+    }
+
+    // Smoke-check value/handle round-trips through `text_chat` facade.
+    var tok = text_chat.tokenizer.Tokenizer.initEmpty(std.testing.allocator);
+    defer text_chat.tokenizer.deinitTestTokenizer(&tok);
+    try tok.addTestToken(1, "hello");
+    try std.testing.expectEqual(@as(usize, 2), tok.definedVocabSize());
+
+    // Speller round-trip via C-ABI `tokenizer_isAddedId` + `tokenizer_spellDecodeInto` (including TokenWithoutText).
+    const sp = tok.speller();
+    var spell_buf = std.ArrayList(u8).empty;
+    defer spell_buf.deinit(std.testing.allocator);
+    try sp.decode(sp.ctx, std.testing.allocator, &.{1}, &spell_buf);
+    try std.testing.expectEqualStrings("hello", spell_buf.items);
+    try expectError(error.TokenWithoutText, sp.decode(sp.ctx, std.testing.allocator, &.{999}, &spell_buf));
+
+    // `tokenBytes_init` OOM safety: every fail_index must clean up without double-free or leak.
+    for (0..12) |fail_idx| {
+        var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = fail_idx });
+        if (text_chat.token_mask.TokenBytes.init(failing.allocator(), &.{ "{", "}", null }, 2)) |tb_val| {
+            var tb = tb_val;
+            tb.deinit();
+            break;
+        } else |e| {
+            try std.testing.expectEqual(error.OutOfMemory, e);
+        }
+    }
+
+    var tc_cache = text_chat.tokenize_cache.TokenizeCache.init(std.testing.allocator, 4);
+    defer tc_cache.deinit();
+    try std.testing.expectEqual(@as(usize, 0), tc_cache.entryCount());
+
+    const prev_auto = text_chat.reply.getToolAutocorrect();
+    defer text_chat.reply.setToolAutocorrect(prev_auto);
+    text_chat.reply.setToolAutocorrect(false);
+    try std.testing.expect(!text_chat.reply.getToolAutocorrect());
+}
+
+test "err_name.Known preserves trellis, cooler, prefix/disk, and offline cross-unit errors" {
+    err_name.clearLast();
+    for ([_]struct { name: []const u8, err: anyerror }{
+        .{ .name = "NonStqCodebook", .err = error.NonStqCodebook },
+        .{ .name = "NonStqConfigObject", .err = error.NonStqConfigObject },
+        .{ .name = "BadTrellisShape", .err = error.BadTrellisShape },
+        .{ .name = "BadTrellisDtype", .err = error.BadTrellisDtype },
+        .{ .name = "BadTrellisGroup", .err = error.BadTrellisGroup },
+        .{ .name = "InvalidExpertTensor", .err = error.InvalidExpertTensor },
+        .{ .name = "GemmScopeOpen", .err = error.GemmScopeOpen },
+        .{ .name = "KldNeedsTf32Off", .err = error.KldNeedsTf32Off },
+        .{ .name = "KldTf32AlreadyRead", .err = error.KldTf32AlreadyRead },
+        .{ .name = "KldEnvironmentFailed", .err = error.KldEnvironmentFailed },
+        .{ .name = "DiskCacheCorruptChunk", .err = error.DiskCacheCorruptChunk },
+        .{ .name = "DiskCacheCorruptRing", .err = error.DiskCacheCorruptRing },
+        .{ .name = "SymlinkRejected", .err = error.SymlinkRejected },
+        .{ .name = "UnknownTicket", .err = error.UnknownTicket },
+        .{ .name = "BlockTooLarge", .err = error.BlockTooLarge },
+        .{ .name = "VfsCorrupt", .err = error.VfsCorrupt },
+        .{ .name = "VfsBroken", .err = error.VfsBroken },
+        .{ .name = "InputOutput", .err = error.InputOutput },
+        .{ .name = "CalibCaptureOpenFailed", .err = error.CalibCaptureOpenFailed },
+        .{ .name = "CalibCaptureRowsMissing", .err = error.CalibCaptureRowsMissing },
+        .{ .name = "CalibCaptureWriteFailed", .err = error.CalibCaptureWriteFailed },
+        .{ .name = "CaptureNeedsResidentExperts", .err = error.CaptureNeedsResidentExperts },
+        .{ .name = "HeaderMalformed", .err = error.HeaderMalformed },
+        .{ .name = "Canceled", .err = error.Canceled },
+    }) |tc| {
+        try std.testing.expectEqual(tc.err, err_name.toError(tc.name));
+    }
+    try std.testing.expectEqualStrings("", err_name.last());
+}
+
+test "sched_types.SlotView.asConst preserves allocator, eos_token_ids, and cache_key" {
+    const sched_types = @import("arch/sched_types.zig");
+    const trunk = @import("trunk.zig");
+    const model_handle = @import("model_handle.zig");
+    const generate = @import("generate.zig");
+
+    var dummy_raw: u8 = 0;
+    var kv: trunk.KVCache = undefined;
+    var moe_off: usize = 7;
+    var req: ?sched_types.NativeRequest = null;
+    var ctx: model_handle.ForwardCtx = undefined;
+    var gen: ?generate.Generator = null;
+    var err_code: ?[]const u8 = null;
+    const cancelled = std.atomic.Value(bool).init(false);
+    const eos = [_]u32{ 1, 2, 151645 };
+
+    const view: sched_types.SlotView = .{
+        .raw = @ptrCast(&dummy_raw),
+        .allocator = std.testing.allocator,
+        .eos_token_ids = &eos,
+        .request_id = 42,
+        .cache = &kv,
+        .moe_seq_offset = &moe_off,
+        .request = &req,
+        .ctx = &ctx,
+        .legacy_gen = &gen,
+        .cache_key = 0xfeedfacecafebeef,
+        .error_code = &err_code,
+        .cancelled = &cancelled,
+    };
+
+    const cv = view.asConst();
+    try std.testing.expectEqual(view.allocator.ptr, cv.allocator.ptr);
+    try std.testing.expectEqual(view.allocator.vtable, cv.allocator.vtable);
+    try std.testing.expectEqualSlices(u32, &eos, cv.eos_token_ids);
+    try std.testing.expectEqual(@as(u64, 0xfeedfacecafebeef), cv.cache_key);
+}
+
+test "vtable_builder.buildState.ctx_for_slot does not leak foreign request_ptr on mismatched SlotRequest tag" {
+    const tags = comptime std.meta.tags(arch_meta.Tag);
+    if (comptime tags.len < 2) return;
+    const handles = @import("arch/handles.zig");
+    const vtable_builder = @import("arch/vtable_builder.zig");
+
+    const DummyReq = struct {
+        offset: usize = 0,
+        pub fn deinit(_: *@This()) void {}
+        pub fn reset(_: *@This()) void {}
+        pub fn residentBytes(_: *const @This()) u64 {
+            return 0;
+        }
+    };
+    const FakeMod = struct {
+        pub const Ctx = struct {
+            request: ?*DummyReq = null,
+        };
+        pub const sched = struct {};
+    };
+
+    const dst_tag = tags[0];
+    const foreign_tag = tags[1];
+    const st = comptime vtable_builder.buildState(dst_tag, FakeMod);
+    const ctx_for_slot = st.ctx_for_slot.?;
+
+    var own_req = try handles.SlotRequest.create(dst_tag, std.testing.allocator, DummyReq{ .offset = 5 });
+    defer own_req.deinit();
+    const own_ctx = ctx_for_slot(&own_req);
+    try std.testing.expectEqual(@as(?*anyopaque, own_req.ptr), own_ctx.request_ptr);
+
+    var foreign_req = try handles.SlotRequest.create(foreign_tag, std.testing.allocator, DummyReq{ .offset = 9 });
+    defer foreign_req.deinit();
+    const foreign_ctx = ctx_for_slot(&foreign_req);
+    try std.testing.expectEqual(@as(?*anyopaque, null), foreign_ctx.request_ptr);
+    try std.testing.expectEqual(@as(?*DummyReq, null), foreign_ctx.get(FakeMod.Ctx).?.request);
+}
+
+test "scheduler, model_load_billing, and trunk_kld cross-unit ABI: verifySigs and error marshaling" {
+    comptime {
+        unit_call.verifySigs(scheduler_call.Sigs, scheduler_exports.fns);
+        unit_call.verifySigs(mlb_call.Sigs, mlb_exports.fns);
+        unit_call.verifySigs(trunk_kld_call.Sigs, trunk_kld_exports.fns);
+    }
+
+    for ([_]struct { name: []const u8, err: anyerror }{
+        .{ .name = "PrefillDoesNotFit", .err = error.PrefillDoesNotFit },
+        .{ .name = "WarmChunkDoesNotFit", .err = error.WarmChunkDoesNotFit },
+        .{ .name = "CaptureNeedsResidentExperts", .err = error.CaptureNeedsResidentExperts },
+        .{ .name = "InvalidWiredMargin", .err = error.InvalidWiredMargin },
+        .{ .name = "InvalidSsdBudgetGb", .err = error.InvalidSsdBudgetGb },
+        .{ .name = "InvalidMemoryBudgetGb", .err = error.InvalidMemoryBudgetGb },
+        .{ .name = "InvalidWeightBudgetGb", .err = error.InvalidWeightBudgetGb },
+        .{ .name = "ConflictingBudgetFlags", .err = error.ConflictingBudgetFlags },
+        .{ .name = "WeightBudgetExceedsMemoryBudget", .err = error.WeightBudgetExceedsMemoryBudget },
+        .{ .name = "BadFlagValue", .err = error.BadFlagValue },
+        .{ .name = "ExpertStreamingRequired", .err = error.ExpertStreamingRequired },
+        .{ .name = "ExpertStreamingMtpUnsupported", .err = error.ExpertStreamingMtpUnsupported },
+        .{ .name = "WiredPinFailed", .err = error.WiredPinFailed },
+        .{ .name = "UnknownModelId", .err = error.UnknownModelId },
+        .{ .name = "PackDownloading", .err = error.PackDownloading },
+        .{ .name = "Shutdown", .err = error.Shutdown },
+    }) |tc| {
+        try std.testing.expectEqual(tc.err, err_name.toError(tc.name));
+    }
 }

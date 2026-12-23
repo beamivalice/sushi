@@ -223,10 +223,7 @@ pub fn ensureSpecFixed(m: *Model) !void {
         try exl3.kernels.prepareGemmNax(dec, .tile_major, s);
         try exl3.rate_groups.prepareSharedCaches(s);
     }
-    switch (m.experts) {
-        .hook => |hk| if (hk.fix_spec) |fix| try fix(hk.ctx),
-        .resident => {},
-    }
+    try dsv41_model.fixSpec(m);
 }
 
 fn freeJoinedViewsAndFree(joined: mlx.mlx_array, reqs: []dsv41_model.Request, segs: []const dsv41_forward.Seg, m: *Model) !void {
@@ -686,14 +683,14 @@ fn recordOnePassWith(m: *Model, gpa: std.mem.Allocator, probe: Probe, reach: usi
         };
         if (opts.cache) |cache| {
             try cache.prep_stage.recordOne(&prep_driver, .zeros, &ps, prepProbePass);
-            if (comptime @import("builtin").is_test) last_prep_deaths_for_test = cache.prep_stage.rec.deaths;
+            if (comptime @import("build_options").test_seams) last_prep_deaths_for_test = cache.prep_stage.rec.deaths;
         } else {
             var prep_rec = plan.Recorder.begin(gpa);
             defer prep_rec.deinit();
             try core.beginRecording(.{ .dry = .{ .driver = &prep_driver } }, &prep_rec);
             defer core.endRecording() catch {};
             try prepProbePass(&ps);
-            if (comptime @import("builtin").is_test) last_prep_deaths_for_test = prep_rec.deaths;
+            if (comptime @import("build_options").test_seams) last_prep_deaths_for_test = prep_rec.deaths;
         }
     }
 
@@ -865,7 +862,7 @@ fn measureProbe(m: *Model, p: *Plans, probe: Probe) !void {
 fn measureCached(m: *Model, p: *Plans, probe: Probe, cache: ?*DryStateCache) !void {
     // Unsharded adaptive drafts execute locally at full width; sharded STQ drafts probe across TP modes too.
     if (m.adaptive_tp and tp.shared().planned_size > 1 and !@import("dsv41_forward_call.zig").dsparkSharded(m) and (probe.phase == .draft or probe.phase == .draft_batch)) return;
-    if (@import("builtin").is_test and m.adaptive_tp and tp.shared().planned_size > 1) sharded_probes_for_test.getPtr(probe.phase).* += 1;
+    if (@import("build_options").test_seams and m.adaptive_tp and tp.shared().planned_size > 1) sharded_probes_for_test.getPtr(probe.phase).* += 1;
     var passes = try recordCheckedCached(m, p.gpa, probe, p.reach, cache);
     defer passes.deinit();
     try plan.probe.foldNeed(p.gpa, &p.narrow, &passes, p.alignment, p.guard);
@@ -2075,11 +2072,14 @@ pub const BorrowMode = arena_host.BorrowMode;
 
 /// Test hook: allow `planBuild` to alias decoder slabs even on a resident load so tiny-fixture tests can
 /// exercise lent-route late-compile contracts without artificially forcing SSD streaming.
-pub var force_alias_for_test: bool = false;
+/// Stored in `state_cell` (`SharedOwned(.dsv41, ...)`) so cross-domain tests (`test-cooler`) share it with `dsv41_test.o`.
+pub inline fn forceAliasForTestPtr() *bool {
+    return &shared().force_alias_for_test;
+}
 
 /// Returns `engine` for tail-aliasing only when experts stream from SSD (`!resident`), or under a test hook.
 pub fn aliasEngineForServing(engine: ?*expert_stream.Engine) ?*expert_stream.Engine {
-    return arena_host.aliasEngineForServingWith(expert_stream.Engine, engine, force_alias_for_test);
+    return arena_host.aliasEngineForServingWith(expert_stream.Engine, engine, shared().force_alias_for_test);
 }
 
 pub fn makeArenaWithBorrow(m: *Model, p: *Plans, engine: ?*expert_stream.Engine) !void {
@@ -2507,6 +2507,7 @@ pub fn runDraftSampled(
 pub const SharedState = struct {
     group_wide_ticks_for_test: usize = 0,
     group_plan_ticks_for_test: usize = 0,
+    force_alias_for_test: bool = false,
 };
 pub const state_cell = shared_cell.SharedOwned(.dsv41, SharedState, "dsv41_plan_state", .{});
 pub inline fn shared() *SharedState {

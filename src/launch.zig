@@ -21,6 +21,7 @@ const flag_value = @import("flag_value.zig");
 const json_text = @import("text/json_text.zig");
 const cli = @import("cli.zig");
 const server_state = @import("server_state.zig");
+const host_http_call = @import("host_http_call.zig");
 const expectError = @import("test_expect.zig").expectError;
 
 pub const Budget = struct { context: u64, output: u64 };
@@ -136,7 +137,7 @@ pub fn resolveLaunchKey(explicit: ?[]const u8, server_key: ?[]const u8, env_key:
 
 fn launchKeyFromProcess() []const u8 {
     const env_key: ?[]const u8 = if (std.c.getenv("SUSHI_API_KEY")) |v| std.mem.span(v) else null;
-    return resolveLaunchKey(null, server_state.g_api_key, env_key);
+    return resolveLaunchKey(null, server_state.shared().g_api_key, env_key);
 }
 
 /// Antigravity CLI (`agy`) session settings (`~/.sushi/agy/settings.json`), exposing every
@@ -892,20 +893,16 @@ fn fetchChatEntries(allocator: std.mem.Allocator, io: std.Io, base_url: []const 
     const auth = try std.fmt.allocPrint(allocator, "Bearer {s}", .{api_key});
     defer allocator.free(auth);
     // In process, not curl: a key in argv shows in `ps`.
-    var client: std.http.Client = .{ .allocator = allocator, .io = io };
-    defer client.deinit();
-    var body: std.Io.Writer.Allocating = .init(allocator);
-    defer body.deinit();
-    const res = client.fetch(.{
-        .location = .{ .url = url },
-        .keep_alive = false,
-        .redirect_behavior = .unhandled,
-        .headers = .{ .authorization = .{ .override = auth } },
-        .response_writer = &body.writer,
+    const res = host_http_call.http_fetch(allocator, io, .{
+        .method = .GET,
+        .url = url,
+        .authorization = auth,
+        .unhandled_redirects = true,
     }) catch return error.FetchFailed;
-    if (res.status == .unauthorized) return error.Unauthorized;
-    if (res.status != .ok) return error.FetchFailed;
-    return parseChatEntries(allocator, body.written());
+    defer res.deinit(allocator);
+    if (res.status == 401) return error.Unauthorized;
+    if (res.status != 200) return error.FetchFailed;
+    return parseChatEntries(allocator, res.body);
 }
 
 fn parseChatEntries(allocator: std.mem.Allocator, body: []const u8) !Models {

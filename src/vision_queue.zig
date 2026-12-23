@@ -4,7 +4,7 @@ const model_mod = @import("model.zig");
 const vision_mod = @import("vision.zig");
 const vision_emb_cache = @import("vision_emb_cache.zig");
 const encode_media = @import("tensor/plan/encode_media.zig");
-const chat_mod = @import("chat.zig");
+const chat_mod = @import("text_chat.zig").chat;
 const log = @import("log.zig");
 const io_util = @import("io_util.zig");
 const arch_serve = @import("arch/handle.zig");
@@ -428,7 +428,7 @@ pub const ImageDecodeWindow = struct {
 /// One image through the tower: a patch-grid ViT takes pixel_values [N, feat]
 /// and yields [1, N/merge², hidden].
 fn encodeImageBlock(vision_enc: *VisionEncoder, img: VisionImagePixels) !mlx.mlx_array {
-    if (@import("builtin").is_test) if (vision_block_test_hook) |hook| return hook(img);
+    if (@import("build_options").test_seams) if (vision_block_test_hook) |hook| return hook(img);
     if (img.grid_h > 0) {
         const n: usize = @as(usize, img.grid_h) * img.grid_w;
         const feat: usize = (img.pixels.len / 4) / n;
@@ -449,7 +449,7 @@ fn encodeImageBlock(vision_enc: *VisionEncoder, img: VisionImagePixels) !mlx.mlx
 fn encodeVideoGroup(vision_enc: *VisionEncoder, vid: VisionVideoPixels, t: u32) !mlx.mlx_array {
     const bytes = vid.pixels.len / vid.grid_t;
     const group = VisionVideoPixels{ .pixels = vid.pixels[t * bytes ..][0..bytes], .grid_t = 1, .grid_h = vid.grid_h, .grid_w = vid.grid_w };
-    if (@import("builtin").is_test) if (video_group_test_hook) |hook| return hook(group);
+    if (@import("build_options").test_seams) if (video_group_test_hook) |hook| return hook(group);
     const n: usize = @as(usize, group.grid_h) * group.grid_w;
     const shape = [_]c_int{ @intCast(n), @intCast((bytes / 4) / n) };
     const pixel_arr = blk: {
@@ -487,8 +487,8 @@ pub const EncodeRun = struct {
 
     pub fn begin(sch: anytype, req: *VisionEncodeRequest) EncodeRun {
         const ctx = EncodeContext.from(sch);
-        const hooked = @import("builtin").is_test and (vision_block_test_hook != null or video_group_test_hook != null);
-        const allow_cache = !hooked or (@import("builtin").is_test and vision_cache_test_allow);
+        const hooked = @import("build_options").test_seams and (vision_block_test_hook != null or video_group_test_hook != null);
+        const allow_cache = !hooked or (@import("build_options").test_seams and vision_cache_test_allow);
         const emb_cache: ?*const vision_emb_cache.VisionEmbCache = if (allow_cache)
             if (req.model.vision_encoder) |ve| &@as(*const VisionEncoder, @ptrCast(@alignCast(ve))).emb_cache else null
         else
@@ -528,7 +528,7 @@ pub const EncodeRun = struct {
         const vision_enc_raw = req.model.vision_encoder orelse return self.fail("VisionEncoderNotLoaded");
         const vision_enc: *VisionEncoder = @ptrCast(@alignCast(vision_enc_raw));
         // A test's hook stands in for the encoder, whose handle it never reads.
-        const hooked = @import("builtin").is_test and (vision_block_test_hook != null or video_group_test_hook != null);
+        const hooked = @import("build_options").test_seams and (vision_block_test_hook != null or video_group_test_hook != null);
         if (self.state == .opening) {
             if (req.images.len == 0 and req.videos.len == 0 and req.audio.len == 0) return self.fail("EmptyImages");
             if (req.bill_bytes > 0) if (self.ctx.vision.encode_available) |available_fn| if (req.model.config) |cfg| if (cfg.static_ledger == null) {
@@ -674,8 +674,8 @@ pub const EncodeRun = struct {
     /// Encodes the image or frame group at the cursor; the failure's name, or null.
     fn encodeStep(self: *EncodeRun, vision_enc: *VisionEncoder, is_image: bool) ?[]const u8 {
         const req = self.req;
-        const hooked = @import("builtin").is_test and (vision_block_test_hook != null or video_group_test_hook != null);
-        const allow_cache = !hooked or (@import("builtin").is_test and vision_cache_test_allow);
+        const hooked = @import("build_options").test_seams and (vision_block_test_hook != null or video_group_test_hook != null);
+        const allow_cache = !hooked or (@import("build_options").test_seams and vision_cache_test_allow);
         var image_cache_key: ?vision_emb_cache.Key = null;
         const emb = (if (is_image) blk: {
             const im = req.images[self.next_image];

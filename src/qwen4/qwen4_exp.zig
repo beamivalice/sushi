@@ -3227,7 +3227,7 @@ test "qwen4 quantized NgramTable.open unconditionally sets F_NOCACHE=1 and headr
     const Hook = struct {
         var called: bool = false;
         var saw_false: bool = false;
-        fn on(_: c_int, enable: bool) void {
+        fn on(_: c_int, enable: bool) callconv(.c) void {
             if (enable) called = true else saw_false = true;
         }
     };
@@ -3894,7 +3894,7 @@ test "qwen4 ngram page-cache warm: sharded bf16 warms all shards, respects budge
     const Hook = struct {
         var enabled_true: usize = 0;
         var enabled_false: usize = 0;
-        fn on(_: c_int, enable: bool) void {
+        fn on(_: c_int, enable: bool) callconv(.c) void {
             if (enable) enabled_true += 1 else enabled_false += 1;
         }
     };

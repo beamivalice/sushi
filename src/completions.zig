@@ -3,8 +3,8 @@ const request_parse = @import("request_parse.zig");
 const request_fields = @import("request_fields.zig");
 const http = @import("http.zig");
 const json_text = @import("text/json_text.zig");
-const tokenizer_mod = @import("text/tokenizer.zig");
-const stop_seq_mod = @import("stop_sequences.zig");
+const tokenizer_mod = @import("text_chat.zig").tokenizer;
+const stop_seq_mod = @import("text_chat.zig").stop_sequences;
 const model_mod = @import("model.zig");
 const log = @import("log.zig");
 const scheduler_mod = @import("scheduler/state.zig");
@@ -957,7 +957,7 @@ test "ignore_eos: a completion's text past EOS drops the special turn markers, t
     var tok = try tokenizer_mod.byteTokenizerForTests(a, arena_state.allocator(), &.{ "<think>", "<|im_end|>", "<|endoftext|>" });
     defer tokenizer_mod.deinitTestTokenizer(&tok);
     // `<think>` is an added token but not `special: true`, as in the Qwen vocabulary.
-    tok.flagged_specials = &.{ .{ .id = 257, .content = "<|im_end|>" }, .{ .id = 258, .content = "<|endoftext|>" } };
+    tok.setTestFlaggedSpecials(&.{ .{ .id = 257, .content = "<|im_end|>" }, .{ .id = 258, .content = "<|endoftext|>" } });
     const ids = [_]u32{ 'P', 'a', 'r', 'i', 's', 257, '\n', 258, 256, 'x' };
 
     const kept = try request_arm.completionText(a, &tok, &ids, false);
@@ -1234,7 +1234,7 @@ test "filterLogprobsForCompletion drops hidden special tokens and tokens past st
     var tok = try tokenizer_mod.byteTokenizerForTests(a, arena_state.allocator(), &.{"<|im_end|>"});
     defer tokenizer_mod.deinitTestTokenizer(&tok);
     const eos_id = tok.specialTokenId("<|im_end|>").?;
-    tok.flagged_specials = try arena_state.allocator().dupe(tokenizer_mod.FlaggedSpecial, &.{.{ .id = eos_id, .content = "<|im_end|>" }});
+    tok.setTestFlaggedSpecials(try arena_state.allocator().dupe(tokenizer_mod.FlaggedSpecial, &.{.{ .id = eos_id, .content = "<|im_end|>" }}));
 
     const ids = [_]u32{ 'a', 'b', 'S', 'T', eos_id };
     var tlps = [_]generate_mod.TokenLogprob{

@@ -9,7 +9,7 @@ const model_weights = @import("../model_weights.zig");
 const common = @import("../vision_common.zig");
 const arch_media = @import("../arch/media.zig");
 const request_media = @import("../media_types.zig");
-const chat = @import("../chat.zig");
+const chat = @import("../text_chat.zig").chat;
 const core = @import("../tensor/core.zig");
 const plan = @import("../tensor/plan/plan_api.zig");
 const cfg_mod = @import("dsv41_config.zig");
@@ -151,9 +151,9 @@ test "dsv41 encode plan: wide-region encode matches pool bit-for-bit, asks close
     const pool_was = core.poolGate();
     try core.closePool(.refuse);
     defer core.closePool(pool_was) catch {};
-    core.arena_check.byte = 0xFF;
-    defer core.arena_check.byte = null;
-    const hits = core.arena_check.hits;
+    core.testPtrs().arena_check_byte.* = 0xFF;
+    defer core.testPtrs().arena_check_byte.* = null;
+    const hits = core.testPtrs().arena_check_hits.*;
 
     // Stacked multi-image Media buffer written at advancing offsets.
     var total_rows: usize = 0;
@@ -176,7 +176,7 @@ test "dsv41 encode plan: wide-region encode matches pool bit-for-bit, asks close
     try testing.expectEqual(@as(u64, grids.len), after.wide_executions - before.wide_executions);
     try testing.expectEqual(before.asks, after.asks);
     try testing.expectEqual(before.closed_asks, after.closed_asks);
-    try testing.expectEqual(hits, core.arena_check.hits);
+    try testing.expectEqual(hits, core.testPtrs().arena_check_hits.*);
 
     const media_bytes = mlx.mlx_array_data_uint8(media).?[0 .. total_rows * test_dim * 2];
     var off: usize = 0;
@@ -235,7 +235,7 @@ test "dsv41 encode plan: ask past measured wide region is refused with WideFull"
     try expectError(error.WideFull, dsv41_encode_plan.run(&dummy_plans, &tower, &media, 0, std.mem.sliceAsBytes(vals), g[0], g[1]));
     var said: [512]u8 = undefined;
     try testing.expect(std.mem.indexOf(u8, mlx.takeError(&said) orelse "", "WideFull:") != null);
-    try testing.expectEqual(@as(u64, 64), core.refused_wide.?.room >> 10);
+    try testing.expectEqual(@as(u64, 64), core.testPtrs().refused_wide.*.?.room >> 10);
 }
 
 test "dsv41 encode plan: mid-encode failure releases wide-arena tail lease cleanly" {

@@ -7,6 +7,7 @@
 
 const std = @import("std");
 const builtin = @import("builtin");
+const build_options = @import("build_options");
 const metal = @import("../metal.zig");
 const io_util = @import("../io_util.zig");
 const fill_marks = @import("../fill_marks.zig");
@@ -507,21 +508,21 @@ pub const LateTracker = struct {
     names_len: usize = 0,
 
     pub fn allowLate(self: *LateTracker, why: []const u8) void {
-        if (comptime !builtin.is_test) return;
+        if (comptime !build_options.test_seams) return;
         _ = std.c.pthread_mutex_lock(&self.mu);
         defer _ = std.c.pthread_mutex_unlock(&self.mu);
         self.allowed = why;
     }
 
     pub fn warmSkipped(self: *LateTracker) void {
-        if (comptime !builtin.is_test) return;
+        if (comptime !build_options.test_seams) return;
         _ = std.c.pthread_mutex_lock(&self.mu);
         defer _ = std.c.pthread_mutex_unlock(&self.mu);
         self.warm_skipped += 1;
     }
 
     pub fn warmSkippedEnd(self: *LateTracker) void {
-        if (comptime !builtin.is_test) return;
+        if (comptime !build_options.test_seams) return;
         _ = std.c.pthread_mutex_lock(&self.mu);
         defer _ = std.c.pthread_mutex_unlock(&self.mu);
         std.debug.assert(self.warm_skipped > 0);
@@ -529,14 +530,14 @@ pub const LateTracker = struct {
     }
 
     pub fn warmSkippedLoads(self: *LateTracker) usize {
-        if (comptime !builtin.is_test) return 0;
+        if (comptime !build_options.test_seams) return 0;
         _ = std.c.pthread_mutex_lock(&self.mu);
         defer _ = std.c.pthread_mutex_unlock(&self.mu);
         return self.warm_skipped;
     }
 
     pub fn takeLeakedWarmSkipped(self: *LateTracker, kept: usize) usize {
-        if (comptime !builtin.is_test) return 0;
+        if (comptime !build_options.test_seams) return 0;
         _ = std.c.pthread_mutex_lock(&self.mu);
         defer _ = std.c.pthread_mutex_unlock(&self.mu);
         if (self.warm_skipped <= kept) return 0;
@@ -546,14 +547,14 @@ pub const LateTracker = struct {
     }
 
     pub fn setWarmSkippedForTest(self: *LateTracker, n: usize) void {
-        if (comptime !builtin.is_test) return;
+        if (comptime !build_options.test_seams) return;
         _ = std.c.pthread_mutex_lock(&self.mu);
         defer _ = std.c.pthread_mutex_unlock(&self.mu);
         self.warm_skipped = n;
     }
 
     pub fn noteLate(self: *LateTracker, name: []const u8) void {
-        if (comptime !builtin.is_test) return;
+        if (comptime !build_options.test_seams) return;
         _ = std.c.pthread_mutex_lock(&self.mu);
         defer _ = std.c.pthread_mutex_unlock(&self.mu);
         self.addNameLocked(name);
@@ -566,7 +567,7 @@ pub const LateTracker = struct {
     }
 
     pub fn takeLateUnallowed(self: *LateTracker) ?LateUnallowed {
-        if (comptime !builtin.is_test) return null;
+        if (comptime !build_options.test_seams) return null;
         _ = std.c.pthread_mutex_lock(&self.mu);
         defer _ = std.c.pthread_mutex_unlock(&self.mu);
         defer self.unallowed = 0;
@@ -586,7 +587,7 @@ pub const LateTracker = struct {
     }
 
     pub fn copyNames(self: *LateTracker, out: []u8) []const u8 {
-        if (comptime !builtin.is_test) return "";
+        if (comptime !build_options.test_seams) return "";
         _ = std.c.pthread_mutex_lock(&self.mu);
         defer _ = std.c.pthread_mutex_unlock(&self.mu);
         const n = @min(self.names_len, out.len);
@@ -601,7 +602,7 @@ pub const LateTracker = struct {
     }
 
     pub fn clearNames(self: *LateTracker) void {
-        if (comptime !builtin.is_test) return;
+        if (comptime !build_options.test_seams) return;
         _ = std.c.pthread_mutex_lock(&self.mu);
         defer _ = std.c.pthread_mutex_unlock(&self.mu);
         self.names_len = 0;
@@ -632,10 +633,10 @@ pub const ExecEnv = struct {
 };
 
 pub const TestPassEvent = enum { wait_fence, replay, encode_signal, update_fence };
-pub var test_pass_events: if (builtin.is_test) ?*std.ArrayList(TestPassEvent) else void = if (builtin.is_test) null else {};
+pub var test_pass_events: if (build_options.test_seams) ?*std.ArrayList(TestPassEvent) else void = if (build_options.test_seams) null else {};
 
 fn noteTestEvent(ev: TestPassEvent) void {
-    if (comptime builtin.is_test) if (test_pass_events) |events| events.append(std.heap.c_allocator, ev) catch {};
+    if (comptime build_options.test_seams) if (test_pass_events) |events| events.append(std.heap.c_allocator, ev) catch {};
 }
 
 /// Small per-dispatch set of distinct `*Store` pointers backed by a fixed inline buffer

@@ -2,7 +2,7 @@
 //! transports the existing stream with its original comb matrix.
 const std = @import("std");
 const shared_cell = @import("../shared_cell.zig");
-const builtin = @import("builtin");
+const build_options = @import("build_options");
 const mlx = @import("../tensor.zig");
 const plan_api = @import("../tensor/plan/plan_api.zig");
 const sc_mod = @import("dsv41_scope.zig");
@@ -48,7 +48,7 @@ pub fn clearDirCache() void {
 }
 
 pub fn dirCacheCountForTest(side: u1) usize {
-    comptime if (!builtin.is_test) @compileError("dirCacheCountForTest is test-only");
+    comptime if (!build_options.test_seams) @compileError("dirCacheCountForTest is test-only");
     var n: usize = 0;
     for (shared().dir_cache[side]) |e| if (e.arr.ctx != null) {
         n += 1;

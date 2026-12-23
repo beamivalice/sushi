@@ -37,10 +37,10 @@ const arch_config = @import("arch/config.zig");
 const arch_kv_offload = @import("arch/kv_offload.zig");
 const model_load = @import("model_load/settings.zig");
 const split = @import("unit_split.zig");
-const engine_call = @import("engine_call.zig");
+const mlb_call = @import("model_load_billing_call.zig");
 const models_api = @import("models_api.zig");
 const request_policy = @import("request_policy.zig");
-const chat = @import("chat.zig");
+const chat = @import("text_chat.zig").chat;
 const kv_quant_mod = @import("kv_quant.zig");
 const effort_mod = @import("effort.zig");
 const bills_machine = @import("billing/machine.zig");
@@ -48,9 +48,9 @@ const prefix_policy = @import("prefix_policy.zig");
 const settings_resolve = @import("settings_resolve.zig");
 const loop_spec = @import("loop_spec.zig");
 const loop_catalog = @import("loop_catalog.zig");
-const host_call = @import("host_call.zig");
+const host_call = @import("host_http_call.zig");
 const status_mod = @import("status.zig");
-const script_ban = @import("text/script_ban.zig");
+const script_ban = @import("text_chat.zig").script_ban;
 const kv_offload_types = @import("kv_offload/types.zig");
 const expectError = @import("test_expect.zig").expectError;
 
@@ -1127,10 +1127,10 @@ fn readPackFacts(io: std.Io, allocator: std.mem.Allocator, row: *ModelRow, overr
         row.hidden_size = sm_buf.hidden_size;
         break :blk if (row.fit.arch.len > 0) row.fit.arch else sm_buf.modelType();
     } else row.fit.arch;
-    row.fit.mtp_head = if (comptime split.call_engine_extern)
-        engine_call.modelLoadPackShipsMtpHead(io, allocator, arch, row.path)
+    row.fit.mtp_head = if (comptime split.call_model_load_billing_extern)
+        mlb_call.modelLoadPackShipsMtpHead(io, allocator, arch, row.path)
     else
-        @import("module_root").engine_backend.model_load.packShipsMtpHead(io, allocator, arch, row.path);
+        @import("module_root").model_load_billing_backend.model_load.packShipsMtpHead(io, allocator, arch, row.path);
     if (row.fit.supports_loop) {
         const baked = loop_catalog.hasBakedAdapter(io, row.path);
         if (row.loaded == null) {

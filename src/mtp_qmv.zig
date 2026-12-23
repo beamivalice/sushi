@@ -41,7 +41,7 @@ fn armGeometry(arm: Arm) struct { o: c_int, sg: c_int, split: bool } {
     };
 }
 
-pub var rows_arm_calls: if (@import("builtin").is_test) [4]u64 else void = if (@import("builtin").is_test) @splat(0) else {};
+pub var rows_arm_calls: if (@import("build_options").test_seams) [4]u64 else void = if (@import("build_options").test_seams) @splat(0) else {};
 var stream_kernel: ?mlx.mlx_fast_metal_kernel = null;
 
 var kernel: ?mlx.mlx_fast_metal_kernel = null;
@@ -260,7 +260,7 @@ pub fn matmul(s: mlx.mlx_stream, x: mlx.mlx_array, w: mlx.mlx_array, sc: mlx.mlx
         const fast = @mod(k, 256) == 0;
         warmTileSiblingCoolerPsos(gs, fast, if (fast) 2 else 4);
     }
-    if (comptime @import("builtin").is_test) rows_arm_calls[@intFromEnum(cfg.arm)] +%= 1;
+    if (comptime @import("build_options").test_seams) rows_arm_calls[@intFromEnum(cfg.arm)] +%= 1;
     const k_size = try side_cache.int(cfg.key.side, cfg.k);
     const n_size = try side_cache.int(cfg.key.side, cfg.key.n);
     const tile_inputs = [_]mlx.mlx_array{ x, w, sc, bi, k_size, n_size };

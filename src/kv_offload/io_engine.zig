@@ -18,6 +18,7 @@
 
 const std = @import("std");
 const builtin = @import("builtin");
+const build_options = @import("build_options");
 const governor_mod = @import("../ssd_io_governor.zig");
 const store = @import("store.zig");
 const io_util = @import("../io_util.zig");
@@ -366,7 +367,7 @@ pub const IoEngine = struct {
         const lo = part * n / ctx.parts;
         const hi = (part + 1) * n / ctx.parts;
         const slice = ctx.reqs[lo..hi];
-        const allow_bridge = !(if (comptime builtin.is_test) ctx.engine.test_hook != null else false);
+        const allow_bridge = !(if (comptime build_options.test_seams) ctx.engine.test_hook != null else false);
         const tl_on = ctx.trace_enabled;
         var part_iovecs: u64 = 0;
         var part_gap_bytes: u64 = 0;
@@ -511,7 +512,7 @@ pub const IoEngine = struct {
         for (run) |r| total_bytes += r.dst.len;
         _ = self.reads.fetchAdd(run.len, .monotonic);
         _ = self.read_bytes.fetchAdd(total_bytes, .monotonic);
-        if (comptime builtin.is_test) {
+        if (comptime build_options.test_seams) {
             if (self.test_hook) |h| {
                 var ok = true;
                 for (run) |r| {

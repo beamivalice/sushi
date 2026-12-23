@@ -5,6 +5,7 @@
 //! `linear.zig`, `project_rows*.zig`, `trunk*.zig`, `stq_*.zig`, `fold_*.zig`, `riders_gated.zig`,
 //! `shared_trellis.zig`, or `root.zig`. Editing any trellis implementation file therefore
 //! invalidates ONLY `trellis.o` (and zero caller units or Metal shaders).
+const build_options = @import("build_options");
 const mlx = @import("tensor_host").tensor;
 const sources = @import("sushi_trellis_sources");
 const types = @import("types.zig");
@@ -36,6 +37,8 @@ pub const trunk_gemm = trellis_call.trunk_gemm;
 pub const trunk = trellis_call.trunk;
 pub const stq_bank = trellis_call.stq_bank;
 pub const stq_embed = trellis_call.stq_embed;
+pub const synth = if (build_options.test_seams) @import("synth.zig") else struct {};
+pub const f32_truth = if (build_options.test_seams) @import("f32_truth.zig") else struct {};
 
 pub const Proj = types.Proj;
 pub const Bank = types.Bank;

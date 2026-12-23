@@ -7,7 +7,7 @@
 //! - `EmbedGather` host LRU decoded 128-id block gather with full shape validation AND exact
 //!   `+ @sizeOf(Blocks)` cache byte accounting
 const std = @import("std");
-const builtin = @import("builtin");
+const build_options = @import("build_options");
 const mlx = @import("tensor_host").tensor;
 const host_side = @import("host_side.zig");
 const format = @import("sushi_trellis_sources").format;
@@ -340,9 +340,9 @@ pub fn makeIdentityBf16(gpa: std.mem.Allocator, s: mlx.mlx_stream, in: usize) !A
 
 /// Decodes `b` to a dense BF16 `[out, in]` using a pre-built `[in, in]` BF16 identity matrix.
 pub fn decodeDenseWithEye(s: mlx.mlx_stream, b: Bank, eye_bf16: Arr) anyerror!Arr {
-    const was_i8 = kernels.int8_prefill_force;
-    kernels.int8_prefill_force = false;
-    defer kernels.int8_prefill_force = was_i8;
+    const was_i8 = kernels.int8PrefillForcePtr().*;
+    kernels.int8PrefillForcePtr().* = false;
+    defer kernels.int8PrefillForcePtr().* = was_i8;
     // Row i of the product is column i of W: [in, out] = Wᵀ, exact in BF16 (one term a sum).
     const wt = try trunk.matmul(s, eye_bf16, b.w, b.suh, b.svh, b.dec, false);
     defer _ = mlx.mlx_array_free(wt);
@@ -595,7 +595,7 @@ pub const EmbedGather = struct {
                 // The block's 8 output tiles over every input tile, in the bank's own order.
                 for (0..d / 16) |tk| @memcpy(sub[tk * 8 * self.n ..][0 .. 8 * self.n], self.words[(tk * ot + b_usize * 8) * self.n ..][0 .. 8 * self.n]);
                 try linear.decodeDense(gpa, sub, self.suh, self.svh[b_usize * 128 ..][0..128], d, 128, self.n, self.dec, into);
-                if (builtin.is_test) blocks_decoded += 1;
+                if (build_options.test_seams) blocks_decoded += 1;
                 if (s) |k| {
                     self.cache.?.block[k] = b;
                     self.cache.?.touch(k);

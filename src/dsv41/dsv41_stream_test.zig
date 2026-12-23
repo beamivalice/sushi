@@ -718,9 +718,9 @@ fn traceOf(sc: *Scope, tr: *const w_mod.Trace, name: []const u8) ![]f32 {
 test "dsv41 stq: the served STQ pack (trunk banks, affine embedding, streamed rate-grouped experts) follows its dense twin (DSV41_STQ_TINY)" {
     try mlx.requireGpu();
     // Pin the f16 prepared-input prefill arm for the 0.9999 cosine / 1e-2 route-tie contract; INT8 NAX prefill has its own parity test.
-    const was_i8 = exl3.kernels.int8_prefill_force;
-    exl3.kernels.int8_prefill_force = false;
-    defer exl3.kernels.int8_prefill_force = was_i8;
+    const was_i8 = exl3.kernels.int8PrefillForcePtr().*;
+    exl3.kernels.int8PrefillForcePtr().* = false;
+    defer exl3.kernels.int8PrefillForcePtr().* = was_i8;
     const dir = try stqDir();
     var fx = try model_test.loadFixture(dir, "fixture_noqat.safetensors");
     defer fx.deinit();
@@ -908,11 +908,11 @@ test "dsv41 stq: queueing the routed chains from the cache map gives the waiting
     const ids = try model_test.tokens(&sc, &fx);
     defer testing.allocator.free(ids);
     // The prepared chain is the pack's geometry (5120/2304) in serving: it keeps the planes a settle reuses.
-    defer exl3.rate_groups.prepared_force = null;
+    defer exl3.rate_groups.preparedForcePtr().* = null;
     for ([_]struct { prepared: ?bool, slots: u64 }{ .{ .prepared = null, .slots = 8 }, .{ .prepared = null, .slots = 3 }, .{ .prepared = true, .slots = 3 } }) |case| {
         const prepared = case.prepared;
         const slots = case.slots;
-        exl3.rate_groups.prepared_force = prepared;
+        exl3.rate_groups.preparedForcePtr().* = prepared;
         var waiting: StqServed = undefined;
         try waiting.init(dir, .bfloat16, true, false, slots, s);
         defer waiting.deinit();
@@ -959,8 +959,8 @@ test "dsv41 stq: queueing the routed chains from the cache map gives the waiting
 test "dsv41 stq: a settle that recomputes only the picks off the map gives the whole chain's bytes, 1 to 16 rows, one, two and every pick off (DSV41_STQ_TINY)" {
     try mlx.requireGpu();
     const dir = try stqDir();
-    exl3.rate_groups.prepared_force = true;
-    defer exl3.rate_groups.prepared_force = null;
+    exl3.rate_groups.preparedForcePtr().* = true;
+    defer exl3.rate_groups.preparedForcePtr().* = null;
     const s = mlx.gpuStream();
     var pack: StqServed = undefined;
     try pack.init(dir, .bfloat16, true, false, 4, s);
@@ -2031,8 +2031,8 @@ test "dsv41 resident: a decode-width layer runs the shared expert on the routed 
     const ids = try model_test.tokens(&sc, &fx);
     defer testing.allocator.free(ids);
     // The serving geometry's prepared chain is the one the shared expert rides.
-    exl3.rate_groups.prepared_force = true;
-    defer exl3.rate_groups.prepared_force = null;
+    exl3.rate_groups.preparedForcePtr().* = true;
+    defer exl3.rate_groups.preparedForcePtr().* = null;
     // The waiting schedule runs the shared expert as a chain of its own.
     var separate: StqServed = undefined;
     try separate.init(dir, .bfloat16, true, false, 3, s);
@@ -2118,9 +2118,9 @@ test "dsv41 borrow: a release that fails at any checked call leaves the layer ho
     const last = pair.last();
     const pool = engine.poolBytes(last);
 
-    mlx.fault.sites = .{ .lasts = false };
-    defer mlx.fault.sites = .{};
-    const points = try mlx.sweepPoints(testing.allocator, &mlx.fault.sites, engine, LayerOps.borrowLast);
+    mlx.fault.sitesPtr().* = .{ .lasts = false };
+    defer mlx.fault.sitesPtr().* = .{};
+    const points = try mlx.sweepPoints(testing.allocator, mlx.fault.sitesPtr(), engine, LayerOps.borrowLast);
     defer testing.allocator.free(points);
     try engine.restoreLayer(last);
     var first_failure: ?u64 = null;
@@ -2442,9 +2442,9 @@ const NO_WORSE_F16_ULPS = 0.25;
 test "dsv41 stq: the served path is no farther from the f32 CPU truth than the GPU twin, layers 0 to 4 (DSV41_STQ_TINY)" {
     try mlx.requireGpu();
     // Pin the f16 prepared-input arm for the NO_WORSE_F16_ULPS / 2e-2 contract; INT8 NAX prefill is checked below.
-    const was_i8 = exl3.kernels.int8_prefill_force;
-    exl3.kernels.int8_prefill_force = false;
-    defer exl3.kernels.int8_prefill_force = was_i8;
+    const was_i8 = exl3.kernels.int8PrefillForcePtr().*;
+    exl3.kernels.int8PrefillForcePtr().* = false;
+    defer exl3.kernels.int8PrefillForcePtr().* = was_i8;
     const dir = try stqDir();
     var fx = try model_test.loadFixture(dir, "fixture_noqat.safetensors");
     defer fx.deinit();
@@ -3242,10 +3242,10 @@ test "dsv41 moe.residentLayer respects per-layer layer_resident hook and default
             unreachable;
         }
         fn release(_: *anyopaque) void {}
-        fn allRes(ctx: *anyopaque) bool {
+        fn allRes(ctx: *anyopaque) callconv(.c) bool {
             return @as(*const @This(), @ptrCast(@alignCast(ctx))).all;
         }
-        fn layerRes(ctx: *anyopaque, li: usize) bool {
+        fn layerRes(ctx: *anyopaque, li: usize) callconv(.c) bool {
             const self: *const @This() = @ptrCast(@alignCast(ctx));
             return li < self.per_layer.len and self.per_layer[li];
         }
@@ -3405,4 +3405,51 @@ test "dsv41 stream: EV-ZMSC clampVerifyTailOnMiss pads dead tail with cached unu
     try testing.expectEqual(@as(usize, 4), stq.verify_exact_rows);
     try testing.expectEqual(layers_before, stq.ev_zmsc_clamped_layers);
     try testing.expectEqualSlices(u16, &orig2, &host2);
+}
+
+test "dsv41 forward_exports: streamDestroy releases held/pinned Prepared leases and fixSpec forwards hook errors" {
+    const fwd_exports = @import("forward_exports.zig");
+    const types = @import("dsv41_types.zig");
+
+    // 1. streamDestroy must invoke Stream.deinit() so held and pinned Prepared allocations do not leak.
+    const st = try testing.allocator.create(Stream);
+    st.* = .{
+        .engine = undefined,
+        .cfg = undefined,
+        .act = .bfloat16,
+        .held = .{ .allocator = testing.allocator, .remapped = try testing.allocator.alloc(u16, 4) },
+        .pinned = .{ .layer = 0, .prepared = .{ .allocator = testing.allocator, .remapped = try testing.allocator.alloc(u16, 8) } },
+    };
+    fwd_exports.fns.streamDestroy(testing.allocator, @ptrCast(st));
+
+    // 2. fixSpec routes through dsv41_forward.o exports rather than calling hk.fix_spec raw across units.
+    const FixMock = struct {
+        called: bool = false,
+        fail: bool = false,
+        fn apply(_: *anyopaque, _: *Scope, _: usize, _: A, _: A, _: A, _: A, _: A, _: ?w_mod.SharedOp) anyerror!A {
+            unreachable;
+        }
+        fn lease(_: *anyopaque, _: *Scope, _: usize, _: A) anyerror!w_mod.Experts.Lease {
+            unreachable;
+        }
+        fn release(_: *anyopaque) void {}
+        fn fixSpec(raw: *anyopaque) anyerror!void {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            self.called = true;
+            if (self.fail) return error.Dsv41StqSpecMapNotFixed;
+        }
+    };
+    var mock: FixMock = .{};
+    var m: types.Model = undefined;
+    m.experts = .{ .hook = .{
+        .ctx = &mock,
+        .apply = FixMock.apply,
+        .lease = FixMock.lease,
+        .release = FixMock.release,
+        .fix_spec = FixMock.fixSpec,
+    } };
+    try fwd_exports.fns.fixSpec(&m);
+    try testing.expect(mock.called);
+    mock.fail = true;
+    try expectError(error.Dsv41StqSpecMapNotFixed, fwd_exports.fns.fixSpec(&m));
 }

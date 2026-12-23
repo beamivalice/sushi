@@ -6,7 +6,7 @@
 const std = @import("std");
 const shared_cell = @import("../shared_cell.zig");
 const arch_msl = @import("msl.zig");
-const builtin = @import("builtin");
+const build_options = @import("build_options");
 const mlx = @import("../tensor.zig");
 const log = @import("../log.zig");
 const cfg_mod = @import("dsv41_config.zig");
@@ -389,7 +389,7 @@ fn traceRoutes(ctx: MoeCtx, li: usize, logits: A, r: kernels.Routes) !void {
 }
 
 fn tapRoutes(sc: *Scope, ctx: MoeCtx, li: usize, r: kernels.Routes) !void {
-    if (ctx.tap) |t| try t.routes(t.ctx, li, try sc.astype(r.idx, .int32), try sc.astype(r.wts, .float32));
+    if (ctx.tap) |t| try t.callRoutes(li, try sc.astype(r.idx, .int32), try sc.astype(r.wts, .float32));
 }
 
 /// The layer's banks for the picks `idx`: its stacked experts, or the slabs the expert stream leased (the caller
@@ -531,7 +531,7 @@ fn moeWide(sc: *Scope, ctx: MoeCtx, li: usize, h: A, r: kernels.Routes, sy: A) !
     const act = try kernels.moeAct(sc, g, u, w_sorted, c.swiglu_limit);
     if (ctx.tap) |t| {
         const global = try sc.take(try sc.reshape(try sc.astype(r.idx, .uint32), &.{ci(n)}), order, 0);
-        try t.expert_act(t.ctx, li, try sc.reshape(act, &.{ ci(n), ci(c.moe_inter) }), try sc.reshape(try sc.astype(global, .int32), &.{ ci(n), 1 }));
+        try t.callExpertAct(li, try sc.reshape(act, &.{ ci(n), ci(c.moe_inter) }), try sc.reshape(try sc.astype(global, .int32), &.{ ci(n), 1 }));
     }
     const dn = try gatherSorted(sc, act, lease.banks.down, sidx);
     const out = try kernels.moeCombine(sc, try sc.reshape(dn, &.{ ci(n), ci(dim(h, 1)) }), inv, sy, k);
@@ -838,7 +838,7 @@ pub fn pipeSubmit(pc: PipeCtx, ev: []const A, x: A) !void {
 /// Waits for every pipelined layer and for the rest queued on the stream. A failed wait still empties the ring.
 /// Returns at once with nothing in flight, so decode and verify passes pay no stream sync for it.
 pub fn pipeDrain(pc: PipeCtx) !void {
-    if (comptime builtin.is_test) if (pc.drain_fault.*) |e| return e;
+    if (comptime build_options.test_seams) if (pc.drain_fault.*) |e| return e;
     if (pc.pipe.n == 0) return;
     var first: ?anyerror = null;
     while (pc.pipe.pop()) |x| w_mod.waitFree(x) catch |e| {
@@ -1395,7 +1395,7 @@ pub fn engramApply(sc: *Scope, ctx: MoeCtx, e: *const EngramLayer, x: A, rows: A
     if (ctx.engram_shard) |sp| if (sp.rows_local) return error.EngramShard;
     const reshaped = try sc.reshape(rows, &.{ ci(L), -1 });
     const wkv_in = if (mlx.mlx_array_dtype(reshaped) == ctx.act) reshaped else try sc.astype(reshaped, ctx.act);
-    if (ctx.tap) |t| try t.input(t.ctx, e.layer, .engram_in, wkv_in);
+    if (ctx.tap) |t| try t.callInput(e.layer, .engram_in, wkv_in);
     EngramDiag.begin();
     EngramDiag.fence("inputs x", L, x);
     EngramDiag.fence("inputs rows", L, wkv_in);

@@ -2919,9 +2919,9 @@ test "exl3 linear: decodeDenseI8 respects decoded_billed, weight cap, and row fl
     defer mlx.engine.enabled = prev_eng;
     mlx.engine.enabled = true;
     const es = mlx.engine.stream();
-    const prev_df = kernels.dense_i8_fast_force;
-    defer kernels.dense_i8_fast_force = prev_df;
-    kernels.dense_i8_fast_force = true;
+    const prev_df = kernels.denseI8FastForcePtr().*;
+    defer kernels.denseI8FastForcePtr().* = prev_df;
+    kernels.denseI8FastForcePtr().* = true;
     const prev_arm = force_arm;
     defer force_arm = prev_arm;
     defer kernels.setDecodeParams(.mul1);
@@ -2970,58 +2970,58 @@ test "exl3 linear: decodeDenseI8 respects decoded_billed, weight cap, and row fl
     }
 
     // 1. Billed in-cap wide call takes decodeDenseI8 (`dense_i8_decode_calls` increments by 1).
-    const c0 = kernels.dense_i8_decode_calls;
+    const c0 = kernels.denseI8DecodeCallsPtr().*;
     const y_fast = try linearWith(es, x, h1.p, dec, .{ .decoded_billed = true, .decoded_max_weights = weights });
     defer {
         const sc = mlx.engine.enter(es);
         defer sc.end();
         _ = mlx.mlx_array_free(y_fast);
     }
-    try t.expectEqual(c0 + 1, kernels.dense_i8_decode_calls);
+    try t.expectEqual(c0 + 1, kernels.denseI8DecodeCallsPtr().*);
 
     // 2. Unbilled (`decoded_billed = false`) MUST bypass decodeDenseI8 and match on-the-fly INT8.
-    const c1 = kernels.dense_i8_decode_calls;
+    const c1 = kernels.denseI8DecodeCallsPtr().*;
     const y_unbilled = try linearWith(es, x, h1.p, dec, .{ .decoded_billed = false, .decoded_max_weights = weights });
     defer {
         const sc = mlx.engine.enter(es);
         defer sc.end();
         _ = mlx.mlx_array_free(y_unbilled);
     }
-    try t.expectEqual(c1, kernels.dense_i8_decode_calls);
+    try t.expectEqual(c1, kernels.denseI8DecodeCallsPtr().*);
 
     // 3. Oversized / lm_head-like (`weights > 2 * opts.decoded_max_weights`) MUST bypass decodeDenseI8 even when billed.
-    const c2 = kernels.dense_i8_decode_calls;
+    const c2 = kernels.denseI8DecodeCallsPtr().*;
     const y_overcap = try linearWith(es, x, h1.p, dec, .{ .decoded_billed = true, .decoded_max_weights = (weights / 2) - 1 });
     defer {
         const sc = mlx.engine.enter(es);
         defer sc.end();
         _ = mlx.mlx_array_free(y_overcap);
     }
-    try t.expectEqual(c2, kernels.dense_i8_decode_calls);
+    try t.expectEqual(c2, kernels.denseI8DecodeCallsPtr().*);
 
     // 4. Small rows (`< DENSE_I8_FAST_MIN_ROWS`) forced to GEMM MUST bypass decodeDenseI8 even when billed.
     force_arm = .gemm;
-    const c3 = kernels.dense_i8_decode_calls;
+    const c3 = kernels.denseI8DecodeCallsPtr().*;
     const y_small = try linearWith(es, x_small, h1.p, dec, .{ .decoded_billed = true, .decoded_max_weights = weights });
     defer {
         const sc = mlx.engine.enter(es);
         defer sc.end();
         _ = mlx.mlx_array_free(y_small);
     }
-    try t.expectEqual(c3, kernels.dense_i8_decode_calls);
+    try t.expectEqual(c3, kernels.denseI8DecodeCallsPtr().*);
     force_arm = null;
 
     // 5. `linearGroupedRows` bypasses when unbilled or over-cap, and succeeds WITHOUT an outer `mlx.engine.enter(es)` when billed & in-cap.
     try t.expect((try linearGroupedRows(es, xg, hg.p, dec, .{ .decoded_billed = false })) == null);
     try t.expect((try linearGroupedRows(es, xg, hg.p, dec, .{ .decoded_billed = true, .decoded_max_weights = (groups * weights / 2) - 1 })) == null);
-    const c4 = kernels.dense_i8_decode_calls;
+    const c4 = kernels.denseI8DecodeCallsPtr().*;
     const rm_got = (try linearGroupedRows(es, xg, hg.p, dec, .{ .decoded_billed = true, .decoded_max_weights = groups * weights })).?;
     defer {
         const sc = mlx.engine.enter(es);
         defer sc.end();
         _ = mlx.mlx_array_free(rm_got);
     }
-    try t.expectEqual(c4 + 1, kernels.dense_i8_decode_calls);
+    try t.expectEqual(c4 + 1, kernels.denseI8DecodeCallsPtr().*);
 
     // 6. Verify bit-identical outputs between decode-once fused and zero-scratch on-the-fly INT8, and grouped row-major parity.
     {

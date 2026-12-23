@@ -19,7 +19,9 @@ const LoadedModel = model_registry_mod.LoadedModel;
 const degenerate = @import("degenerate.zig");
 const testing = std.testing;
 const scheduler_state = @import("scheduler/state.zig");
-const scheduler_mod = @import("module_root").engine_backend.scheduler;
+const scheduler_mod = @import("module_root").scheduler_backend.scheduler;
+const split = @import("unit_split.zig");
+const billing_call = @import("billing/engine_call.zig");
 const token_sink = @import("scheduler/token_sink.zig");
 const Scheduler = scheduler_state.Scheduler;
 const Slot = scheduler_state.Slot;
@@ -554,7 +556,7 @@ pub fn finishSpecAtCleanup(slot: *Slot) void {
 }
 
 pub fn finishSlot(sch: *Scheduler, slot: *Slot, cap_reason: []const u8) void {
-    const reason = if (comptime @import("builtin").is_test) endTurnAtCapForTest(slot, cap_reason) else cap_reason;
+    const reason = if (comptime @import("build_options").test_seams) endTurnAtCapForTest(slot, cap_reason) else cap_reason;
     // Hosted narrow ticks inside another model's fill wait must never run prefix commit, native-state release,
     // parked eviction, SSD disk flush, or mlx_clear_cache. Mark the slot deferred so it stops joining further
     // hosted ticks and is finalized cleanly by `cullDecodingWith` in the top-level inference loop.
@@ -608,7 +610,11 @@ pub fn finishSlot(sch: *Scheduler, slot: *Slot, cap_reason: []const u8) void {
             // already has a complete copy to spill into.
             hc.spillIdleEntries(s);
             if (hc.hasDirtyEntries()) sch.live_unflushed.store(true, .release);
-            @import("billing/static_bill.zig").syncParked(slot.model);
+            if (comptime split.call_model_load_billing_extern) {
+                billing_call.staticBillSyncParked(slot.model);
+            } else {
+                @import("module_root").model_load_billing_backend.static_bill.syncParked(slot.model);
+            }
             publishHotCacheResidency(sch);
             logDiskUsage(slot.model);
         }

@@ -37,7 +37,7 @@ const dsv_source = @import("dsv41_source.zig");
 const sc_mod = @import("dsv41_scope.zig");
 const imatrix_capture = @import("../imatrix.zig");
 const trunk_mod = @import("../trunk.zig");
-const tokenizer_mod = @import("../text/tokenizer.zig");
+const tokenizer_mod = @import("../text_chat.zig").tokenizer;
 const expert_plan = @import("../expert_plan.zig");
 const expert_metrics = @import("../expert_stream/metrics.zig");
 const util = @import("../kld_capture_util.zig");
@@ -408,7 +408,7 @@ const Capture = struct {
     }
 
     fn tap(self: *Capture) dsv.Tap {
-        return .{ .ctx = self, .input = input, .routes = routes, .expert_act = expertAct };
+        return dsv.Tap.init(self, input, routes, expertAct);
     }
 
     fn resetSums(self: *Capture) void {
@@ -651,7 +651,7 @@ const Run = struct {
             defer dsv_stream.streamUnpin(self.stream);
             self.capture.begin(li);
             for (windows) |*w| for (w.passes, w.tails) |*p, *tail| {
-                if (@import("builtin").is_test) if (interrupt_layers_for_test) |*left| {
+                if (@import("build_options").test_seams) if (interrupt_layers_for_test) |*left| {
                     if (left.* == 0) return error.TestInterrupted;
                     left.* -= 1;
                 };
@@ -982,7 +982,7 @@ const TinyLoaded = struct {
         config.expert_cache_bytes = 3 * config.num_hidden_layers * try dsv_stream.expertBytes(dsv_cfg.ofPtr(&config).?);
         config.expert_source_dir = try a.dupe(u8, root);
         config.test_skip_warm = true;
-        self.loaded = .{ .allocator = a, .io = io, .config = config, .tok = try @import("../text/tokenizer.zig").loadTokenizer(io, a, root), .chat_config = undefined, .weights = undefined, .xfm = undefined };
+        self.loaded = .{ .allocator = a, .io = io, .config = config, .tok = try @import("../text_chat.zig").tokenizer.loadTokenizer(io, a, root), .chat_config = undefined, .weights = undefined, .xfm = undefined };
         errdefer self.loaded.tok.deinit();
         self.loaded.weights = try model_weights.loadWeightsForConfig(io, a, root, &self.loaded.config, false);
         errdefer self.loaded.weights.deinit();
@@ -1053,7 +1053,7 @@ const Recorder = struct {
     }
 
     fn tap(self: *Recorder) dsv.Tap {
-        return .{ .ctx = self, .input = input, .routes = routes, .expert_act = expertAct };
+        return dsv.Tap.init(self, input, routes, expertAct);
     }
 
     fn input(ctx: *anyopaque, layer: usize, kind: dsv.TapKind, x: A) anyerror!void {
@@ -1885,7 +1885,7 @@ test "kld: deepseek_v41 capture refuses TF32=1, sets TF32=0 cleanly, refuses alr
     };
     defer {
         matmul.cacheTf32ForTest(null);
-        matmul.mlx_tf32_for_test = null;
+        matmul.testPtrs().mlx_tf32_for_test.* = null;
     }
 
     var config = model.ModelConfig{ .model_type = "deepseek_v41" };
@@ -1902,7 +1902,7 @@ test "kld: deepseek_v41 capture refuses TF32=1, sets TF32=0 cleanly, refuses alr
     _ = unsetenv("SUSHI_ENABLE_TF32");
     _ = unsetenv("MLX_ENABLE_TF32");
     matmul.cacheTf32ForTest(true);
-    matmul.mlx_tf32_for_test = false;
+    matmul.testPtrs().mlx_tf32_for_test.* = false;
     try offline.beforeLoad(&config, .{ .command = .capture });
     try testing.expectEqualStrings("0", std.mem.span(std.c.getenv("SUSHI_ENABLE_TF32").?));
     try testing.expect(!(try matmul.gpu()).tf32);
@@ -1941,7 +1941,7 @@ test "kld: deepseek_v41 capture refuses TF32=1, sets TF32=0 cleanly, refuses alr
         _ = unsetenv("SUSHI_ENABLE_TF32");
         _ = unsetenv("MLX_ENABLE_TF32");
         matmul.cacheTf32ForTest(true);
-        matmul.mlx_tf32_for_test = true;
+        matmul.testPtrs().mlx_tf32_for_test.* = true;
         try expectError(error.Dsv41KldTf32AlreadyRead, offline.beforeLoad(&config, .{ .command = .capture }));
     }
 }

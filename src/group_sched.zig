@@ -5,7 +5,7 @@
 //! its concrete model/request/draft/verify hooks via `Runtime(Traits)` (mirroring `drafter_round.Rounds`)
 //! and `restoreEnd(Hooks)`.
 const std = @import("std");
-const builtin = @import("builtin");
+const build_options = @import("build_options");
 const arch_cooler = @import("arch/handle.zig");
 const bills_policy = @import("billing/policy.zig");
 const generate = @import("generate.zig");
@@ -460,7 +460,7 @@ pub fn fillTemplateSlotBounds(
         const gen = slot.decodeState().?;
         const ids = draft_ids[di];
         const conf = draft_confs[di];
-        if (comptime builtin.is_test) {
+        if (comptime build_options.test_seams) {
             const w = @min(ids.len, @min(budget, slot_max_d[i] + 1));
             min_rows_slot[i] = w;
             max_rows_slot[i] = w;
@@ -610,20 +610,20 @@ pub fn finalizeTemplateWidths(
             switch (tryProbeTemplateWidths(gs, n, cap, use_narrow, narrow_templates, max_rows_slot, prob_slices, desired_rows, perm, final_rows)) {
                 .probed => return .proceed,
                 .no_template_fit => return .{ .plain_fallback = .{
-                    .allow_plain = !builtin.is_test and !any_forced,
+                    .allow_plain = !build_options.test_seams and !any_forced,
                     .template_cap_blocked = true,
                 } },
                 .skipped => {},
             }
         }
         return .{ .plain_fallback = .{
-            .allow_plain = !builtin.is_test and !any_forced,
+            .allow_plain = !build_options.test_seams and !any_forced,
             .template_cap_blocked = false,
         } };
     }
     if (use_narrow) {
         const base_ms = gs.cost.plainAt(n);
-        const allow_plain = !builtin.is_test and !any_forced;
+        const allow_plain = !build_options.test_seams and !any_forced;
         if (group_policy.pickPlannedTemplate(
             n,
             narrow_templates,
@@ -639,7 +639,7 @@ pub fn finalizeTemplateWidths(
             for (0..n) |k| final_rows[perm[k]] = narrow_templates[best_ti][k];
             gs.resetPlainGain();
         } else {
-            if (on_refused) |f| if (any_forced or builtin.is_test) {
+            if (on_refused) |f| if (any_forced or build_options.test_seams) {
                 var sorted_w: [max_rows]u16 = undefined;
                 for (0..n) |k| sorted_w[k] = @intCast(desired_rows[perm[k]]);
                 f(sorted_w[0..n]);
@@ -1354,7 +1354,7 @@ pub fn Runtime(comptime Traits: type) type {
             var forwarded = false;
             errdefer if (forwarded) resetAllSlotsOnError(m, ctxs, reqs[0..n]);
             const nax_ok = batchAllowsLmHeadNax(Traits.lmHeadNaxEligible(m), batch, n);
-            const prev_stream_fwd: u64 = if (!builtin.is_test and !xfm.config.expert_resident)
+            const prev_stream_fwd: u64 = if (!build_options.test_seams and !xfm.config.expert_resident)
                 if (xfm.expert_stream) |engine| engine.breakdown().forward else 0
             else
                 0;
@@ -1381,7 +1381,7 @@ pub fn Runtime(comptime Traits: type) type {
                     if (!Traits.deferred_tick_obs and observe) &timer else null,
                     &forwarded,
                 );
-            const plain_fill_ms: ?f64 = if (!builtin.is_test and !xfm.config.expert_resident)
+            const plain_fill_ms: ?f64 = if (!build_options.test_seams and !xfm.config.expert_resident)
                 if (xfm.expert_stream) |engine| blk: {
                     const bd = engine.breakdown();
                     break :blk if (bd.forward != prev_stream_fwd and bd.rows == n) @as(f64, @floatFromInt(bd.fill_ns)) / 1e6 else null;
@@ -1392,7 +1392,7 @@ pub fn Runtime(comptime Traits: type) type {
             if (comptime Traits.deferred_tick_obs) {
                 plain_ns = gs.estimatedPlainNs(n);
                 if (observe) {
-                    if (comptime !builtin.is_test) {
+                    if (comptime !build_options.test_seams) {
                         gs.pending_tick_obs = .{ .plain = .{
                             .n = n,
                             .round_draft_ms = round_draft_ms,
@@ -1406,7 +1406,7 @@ pub fn Runtime(comptime Traits: type) type {
             } else {
                 if (observe) {
                     plain_ns = raw.eval_ns;
-                    if (comptime !builtin.is_test) {
+                    if (comptime !build_options.test_seams) {
                         const ms: f64 = @as(f64, @floatFromInt(plain_ns)) / 1e6;
                         if (lookup_plain) {
                             gs.observePlainLookupWithFill(n, ms, plain_fill_ms, epoch_moved or anyEpochMoved(batch));
@@ -1535,7 +1535,7 @@ pub fn Runtime(comptime Traits: type) type {
             // Clear any stale `.plain` cooldown inherited from an earlier low-acceptance batch when batch
             // membership changes, while keeping the calibrated `serial_ms` baseline.
             gs.resetGateOnBatchChange(n, batchSignature(ctxs));
-            const gate_plain = !builtin.is_test and !any_forced and gs.gates[n].next() == .plain;
+            const gate_plain = !build_options.test_seams and !any_forced and gs.gates[n].next() == .plain;
             // During `.plain` cooldown past its 3-tick `episode_reprice` window (never during `.probe` or ticks 1..3),
             // architectures with grouped copy-drafting still probe free context-copy matches without running the stage drafter.
             const copy_only_gate = gate_plain and gs.copyOnlyAllowedDuringPlain(n) and @hasDecl(Traits, "draftGroupWithCopy");
@@ -1615,7 +1615,7 @@ pub fn Runtime(comptime Traits: type) type {
             // Price marginal verify rows against true plain tick latency (`plainAt(n)`, excluding sunk `draft_ms`)
             // so we only spend extra verify rows whose marginal tokens/ms beat plain joined decode.
             var alloc_census: group_policy.AllocCensus = .{};
-            if (comptime !(Traits.uniform_widths_in_test and builtin.is_test)) {
+            if (comptime !(Traits.uniform_widths_in_test and build_options.test_seams)) {
                 group_policy.allocateGroupWidthsWithCensus(
                     n,
                     cap,
@@ -1734,7 +1734,7 @@ pub fn Runtime(comptime Traits: type) type {
                 _ = mlx.mlx_array_free(v);
             };
             const nax_ok = batchAllowsLmHeadNax(Traits.lmHeadNaxEligible(m), batch.*, total_rows);
-            const prev_stream_fwd: u64 = if (!builtin.is_test and !xfm.config.expert_resident)
+            const prev_stream_fwd: u64 = if (!build_options.test_seams and !xfm.config.expert_resident)
                 if (xfm.expert_stream) |engine| engine.breakdown().forward else 0
             else
                 0;
@@ -1753,7 +1753,7 @@ pub fn Runtime(comptime Traits: type) type {
             defer _ = mlx.mlx_array_free(fwd_anchor);
             // Capture streamed SSD fill telemetry for this exact verify forward before any post-verify
             // work runs (strictly null on full-resident loads).
-            const verify_fill_ms: ?f64 = if (!builtin.is_test and !xfm.config.expert_resident)
+            const verify_fill_ms: ?f64 = if (!build_options.test_seams and !xfm.config.expert_resident)
                 if (xfm.expert_stream) |engine| blk: {
                     const bd = engine.breakdown();
                     break :blk if (bd.forward != prev_stream_fwd and bd.rows == total_rows) @as(f64, @floatFromInt(bd.fill_ns)) / 1e6 else null;
@@ -1799,7 +1799,7 @@ pub fn Runtime(comptime Traits: type) type {
                 }
                 const verify_ns = verify_timer.read();
                 const out = try allocator.alloc(mlx.mlx_array, n);
-                if (comptime !builtin.is_test) {
+                if (comptime !build_options.test_seams) {
                     const verify_ms: f64 = @as(f64, @floatFromInt(verify_ns)) / 1e6;
                     const moved = epoch_moved or anyEpochMoved(batch.*);
                     observeZeroVerifyPlain(gs, n, verify_ms, draft_ms, verify_fill_ms, any_forced, all_copy, copy_only_gate, moved);
@@ -2010,7 +2010,7 @@ pub fn Runtime(comptime Traits: type) type {
                     total_tokens += 1;
                 }
             }
-            if (comptime !builtin.is_test) {
+            if (comptime !build_options.test_seams) {
                 const verify_only_ms: f64 = @as(f64, @floatFromInt(verify_eval_ns)) / 1e6;
                 const finish_overhead_ms: f64 = @max(0.0, @as(f64, @floatFromInt(finish_ns -| verify_eval_ns)) / 1e6);
                 // All-copy (`draft_ms == 0`) and `.plain`-cooldown copy ticks update `GroupCost.row_ms` and
@@ -2085,7 +2085,7 @@ pub fn Runtime(comptime Traits: type) type {
         /// Completes deferred post-sample tick observation on architectures with `deferred_tick_obs`.
         pub fn observeBatchedTick(xfm: *Trunk, tick_ns: u64) void {
             const gs = Traits.groupSched(xfm);
-            if (comptime builtin.is_test) {
+            if (comptime build_options.test_seams) {
                 gs.pending_tick_obs = null;
                 return;
             }
@@ -2479,7 +2479,7 @@ test "group_sched: allowsHostedNarrow, slotMaxDrafts, and finalizeTemplateWidths
 }
 
 test "group_sched: canFusePlainSlot and plainFusionAllowed enforce D97 slot-count and constraint/penalty gates" {
-    const decode_constraints = @import("text/decode_constraints.zig");
+    const decode_constraints = @import("text_chat.zig").decode_constraints;
     var box: TestSlotBox = .{};
     var slot = box.view();
     try testing.expect(!canFusePlainSlot(&slot, false));

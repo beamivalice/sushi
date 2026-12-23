@@ -1,11 +1,13 @@
-//! Host/application compilation unit under `-Dunits=true`: compiled as `host.o` in parallel
-//! with `shared_cells.o`, `cooler.o`, `trellis.o`, per-arch units (`qwen4.o`, `dsv41.o`, `step5.o`, `mistral5.o`),
-//! and `bento.o`.
+//! Host HTTP / server / dispatch compilation unit (`host_http.o`) under `-Dunits=true`:
+//! compiled in parallel with `host_cli_ops.o`, `mcp.o`, `server_api.o`, `engine.o`,
+//! `text_chat.o`, `shared_cells.o`, `cooler.o`, `trellis.o`, per-arch units, and `bento*.o`.
 //!
 //! Owns host-specific `Shared` / `SharedThreadLocal` cells (`!@hasDecl(root, "sushi_unit")`),
-//! exports `sushi_host_main` (for `src/exe.zig`) and `sushi_engine_v1` (for `src/engine_dylib_root.zig`),
-//! and imports ZERO `src/<arch>/`, ZERO `src/arch/registry.zig`, ZERO `engine_digest`, and ZERO `-Darchs`
-//! so `sushi` and `libsushi_engine.dylib` share the exact same `host.o`.
+//! is the SOLE owner of `std.http.Client` / `std.crypto.tls` (`update.zig`, `pack_update.zig`,
+//! `http_client_bridge.zig`), exports `sushi_host_main` (for `src/exe.zig`) and `sushi_engine_v1`
+//! (for `src/engine_dylib_root.zig`), and imports ZERO `src/<arch>/`, ZERO `src/arch/registry.zig`,
+//! ZERO `engine_digest`, and ZERO `-Darchs` so `sushi` and `libsushi_engine.dylib` share the
+//! exact same `host_http.o`.
 const std = @import("std");
 const main_mod = @import("main.zig");
 const engine_dylib_mod = @import("engine_dylib.zig");
@@ -14,8 +16,8 @@ const shared_all = @import("shared_all.zig");
 const server_state = @import("server_state.zig");
 const request_arm = @import("request_arm.zig");
 const model_registry_mod = @import("model_registry.zig");
-const tokenizer_mod = @import("text/tokenizer.zig");
-const decode_constraints = @import("text/decode_constraints.zig");
+const tokenizer_mod = @import("text_chat.zig").tokenizer;
+const decode_constraints = @import("text_chat.zig").decode_constraints;
 
 const host_cells = engine_dylib_mod.host_cells;
 
@@ -25,11 +27,17 @@ pub const io_util = main_mod.io_util;
 pub const log = main_mod.log;
 pub const unit_split = @import("unit_split.zig");
 pub const unit_call = @import("unit_call.zig");
-pub const host_backend = @import("host_backend.zig");
+pub const host_backend = @import("host_http_backend.zig");
+pub const cli_ops_backend = struct {};
+pub const mcp_backend = struct {};
+pub const text_chat_backend = struct {};
 pub const server_api_backend = struct {};
 pub const media_backend = struct {};
 pub const engram_backend = struct {};
 pub const engine_backend = struct {};
+pub const scheduler_backend = struct {};
+pub const model_load_billing_backend = struct {};
+pub const trunk_kld_backend = struct {};
 pub const arch_registry_test = struct {};
 
 pub const std_options = main_mod.std_options;
@@ -38,7 +46,7 @@ comptime {
     @export(&hostMain, .{ .name = "sushi_host_main", .visibility = .hidden });
     @export(&hostNoteActivity, .{ .name = "sushi_host_note_activity", .visibility = .hidden });
     @export(&hostLoopCloseBound, .{ .name = "sushi_host_loop_close_bound", .visibility = .hidden });
-    @import("host_exports.zig").exportAll();
+    @import("host_http_exports.zig").exportAll();
     shared_cell.validateRegistry(host_cells);
     for (host_cells) |Cell| {
         _ = &Cell.keep;
@@ -48,7 +56,7 @@ comptime {
 }
 
 fn hostNoteActivity() callconv(.c) void {
-    server_state.gauge_sampler.noteActivity();
+    server_state.shared().gauge_sampler.noteActivity();
 }
 
 fn hostLoopCloseBound(

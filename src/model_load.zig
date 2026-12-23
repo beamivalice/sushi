@@ -23,15 +23,16 @@ const arch_cooler = @import("arch/handle.zig");
 const mlx = @import("tensor.zig");
 const metal = @import("metal.zig");
 const trunk = @import("trunk.zig");
-const tokenizer_mod = @import("text/tokenizer.zig");
-const generate_mod = @import("generate.zig");
-const mtp_policy = @import("mtp_policy.zig");
+const tokenizer_mod = @import("text_chat.zig").tokenizer;
+const arch_drafter = @import("arch/drafter.zig");
 const spec_kind = @import("spec_kind.zig");
+const split = @import("unit_split.zig");
+const scheduler_call = @import("scheduler_call.zig");
 const model_mod = @import("model.zig");
 const model_parse = @import("model_parse.zig");
 const model_weights = @import("model_weights.zig");
-const chat_mod = @import("chat.zig");
-const tokenize_cache_mod = @import("text/tokenize_cache.zig");
+const chat_mod = @import("text_chat.zig").chat;
+const tokenize_cache_mod = @import("text_chat.zig").tokenize_cache;
 const model_registry_mod = @import("model_registry.zig");
 const model_settings = @import("model_settings.zig");
 const model_discovery = @import("model_discovery.zig");
@@ -51,7 +52,6 @@ const bills_machine = @import("billing/machine.zig");
 const bills_refusal = @import("billing/refusal.zig");
 const streaming_budget_mod = @import("billing/budget.zig");
 const static_bill = @import("billing/static_bill.zig");
-const slot_admission = @import("slot_admission.zig");
 const scheduler_state = @import("scheduler/state.zig");
 const control_plane = @import("scheduler/control_plane.zig");
 const expectError = @import("test_expect.zig").expectError;
@@ -158,14 +158,14 @@ pub const CpuState = @import("model_load/params.zig").CpuState;
 /// Merges chat-template EOS, `<|endoftext|>`, and non-zero `<pad>` stop IDs from `tok`/`cc` into `config`.
 pub fn mergeTokenizerEos(config: *ModelConfig, tok: *const Tokenizer, cc: *const ChatConfig) void {
     if (cc.eos_token) |eos_str| {
-        if (tok.special_tokens.get(eos_str)) |eos_id| {
+        if (tok.specialTokenId(eos_str)) |eos_id| {
             if (!config.isEosToken(eos_id)) config.addEosToken(eos_id);
         }
     }
-    if (tok.special_tokens.get("<|endoftext|>")) |eot_id| {
+    if (tok.specialTokenId("<|endoftext|>")) |eot_id| {
         if (!config.isEosToken(eot_id)) config.addEosToken(eot_id);
     }
-    if (tok.special_tokens.get("<pad>")) |pad_id| {
+    if (tok.specialTokenId("<pad>")) |pad_id| {
         if (pad_id > 0 and !config.isEosToken(pad_id)) {
             config.addEosToken(pad_id);
         }
@@ -232,7 +232,7 @@ pub const AsyncCpuPreload = struct {
             workerMain(p);
             break :blk null;
         };
-        if (comptime @import("builtin").is_test) {
+        if (comptime @import("build_options").test_seams) {
             if (on_started_for_test) |on_started| on_started(p);
         }
         return p;
@@ -378,7 +378,11 @@ const SchedulerDonorProtect = struct {
 
     fn collect(ctx: *anyopaque, allocator: std.mem.Allocator, donor: *LoadedModel, out: *std.ArrayList(u64)) void {
         const self: *SchedulerDonorProtect = @ptrCast(@alignCast(ctx));
-        var set: slot_admission.EntryIdSet = .{};
+        if (comptime split.call_scheduler_extern) {
+            scheduler_call.schedulerCollectLiveDonorIds(self.sch, allocator, @intFromPtr(donor), out);
+            return;
+        }
+        var set: @import("module_root").scheduler_backend.slot_admission.EntryIdSet = .{};
         defer set.deinit(allocator);
         {
             self.sch.queue_mu.lockUncancelable(self.sch.io);
@@ -805,7 +809,7 @@ pub fn doLoadOnInferenceThread(sch: *Scheduler, params: anytype) !void {
     }
 
     txn.armCoolerAbort();
-    const skip_warm = comptime @import("builtin").is_test;
+    const skip_warm = comptime @import("build_options").test_seams;
     txn.pipelines = if (params.warmup_eager and !(skip_warm and params.config.test_skip_warm)) cooler_lifecycle.beginPipelinesAsync(sch.io, sch.allocator, params.config) else null;
 
     if (txn.pipelines) |*pipelines| {
@@ -841,7 +845,7 @@ pub fn doLoadOnInferenceThread(sch: *Scheduler, params: anytype) !void {
             if (mtp_off) "off" else mtp.label(),
             if (head_missing) "the pack ships no drafting head; " else if (mtp_streaming_off) "streaming; " else "",
             mtp.sourceName(),
-            if (!mtp_enabled) null else generate_mod.MtpHeadRef.blockKindOf(xfm_ptr),
+            if (!mtp_enabled) null else arch_drafter.Drafter.blockKindOf(xfm_ptr),
         )});
     }
     arch_serve.loadLines(params.config, .{ .io = sch.io, .allocator = sch.allocator, .model_dir = params.model_dir, .mtp_source = mtp.sourceName() });
@@ -908,10 +912,18 @@ pub fn doLoadOnInferenceThread(sch: *Scheduler, params: anytype) !void {
     }
 
     if (params.warmup_eager) {
-        const verify_cap: ?u32 = if (mtp_enabled) mtp_policy.mtpWarmVerifyCap(
-            params.config,
-            mtp_policy.resolveMtpDepthCapForSurface(params.mtp_depth, mtp_cost_surface),
-        ) else null;
+        const verify_cap: ?u32 = if (mtp_enabled) (if (comptime split.call_scheduler_extern)
+            scheduler_call.mtpPolicyWarmVerifyCap(
+                params.config,
+                scheduler_call.mtpPolicyResolveDepthCap(params.mtp_depth, mtp_cost_surface),
+            )
+        else blk: {
+            const mp = @import("module_root").scheduler_backend.mtp_policy;
+            break :blk mp.mtpWarmVerifyCap(
+                params.config,
+                mp.resolveMtpDepthCapForSurface(params.mtp_depth, mtp_cost_surface),
+            );
+        }) else null;
         try warmup_mod.warmLoadWith(sch.io, sch.allocator, params.config, xfm_ptr, verify_cap, txn.aux_head, kv_quant_config, if (txn.pipelines) |*p| p else null);
     }
     weights_mod.settleLoadLatch(had_error_at_start);
@@ -977,7 +989,11 @@ pub fn doLoadOnInferenceThread(sch: *Scheduler, params: anytype) !void {
     sch.registry.mutex.unlock(sch.io);
 
     sch.current_model = entry;
-    control_plane.publishHotCacheResidency(sch.residencyTarget());
+    if (comptime split.call_scheduler_extern) {
+        scheduler_call.schedulerPublishHotCacheResidency(sch);
+    } else {
+        control_plane.publishHotCacheResidency(sch.residencyTarget());
+    }
     load_clock.end();
     {
         var line_buf: [512]u8 = undefined;
@@ -1033,7 +1049,11 @@ fn applySyncedPrefillChunk(load_cfg: *ModelConfig, xfm_cfg: *ModelConfig, synced
 fn retire(entry: *LoadedModel, why: []const u8) void {
     control_plane.flushLiveState(entry, why, arch_sched.flushResident, static_bill.syncParked);
     if (std.mem.eql(u8, why, "unload") or std.mem.eql(u8, why, "evict")) {
-        if (@import("adaptive_serving.zig").currentPtr().*) |rt| rt.parkExportsForUnload(entry);
+        if (comptime split.call_scheduler_extern) {
+            scheduler_call.adaptiveParkExportsForUnload(entry);
+        } else if (@import("module_root").scheduler_backend.adaptive_serving.currentPtr().*) |rt| {
+            rt.parkExportsForUnload(entry);
+        }
     }
     entry.unloadResident();
     if (entry.config) |c| arch_serve.unloadModel(c);
@@ -1043,7 +1063,11 @@ fn retire(entry: *LoadedModel, why: []const u8) void {
 fn dropViewsOf(sch: *Scheduler, entry: *LoadedModel) void {
     if (sch.current_model != entry) return;
     sch.current_model = null;
-    control_plane.publishHotCacheResidency(sch.residencyTarget());
+    if (comptime split.call_scheduler_extern) {
+        scheduler_call.schedulerPublishHotCacheResidency(sch);
+    } else {
+        control_plane.publishHotCacheResidency(sch.residencyTarget());
+    }
 }
 
 fn flushEviction(evicted_cooler: bool) void {
@@ -1100,7 +1124,11 @@ pub fn runLoadRequest(sch: *Scheduler, req: *LoadRequest) bool {
         req.entry.id,
         @as(f64, @floatFromInt(req.entry.bytes_resident)) / 1_073_741_824.0,
     });
-    if (@import("adaptive_serving.zig").currentPtr().*) |rt| rt.onModelReady(req.entry);
+    if (comptime split.call_scheduler_extern) {
+        scheduler_call.adaptiveOnModelReady(req.entry);
+    } else if (@import("module_root").scheduler_backend.adaptive_serving.currentPtr().*) |rt| {
+        rt.onModelReady(req.entry);
+    }
     finishLoadRequest(sch, req, .ok);
     return true;
 }
@@ -1167,7 +1195,7 @@ fn waitForUnwire(io: std.Io, wired_before: u64, freed: u64) void {
                 log.warn("[registry] unwire deadline after {d} ms, wired memory fell {d} MiB short of the expected drop\n", .{ waited_ms, short >> 20 });
             break;
         }
-        if (comptime @import("builtin").is_test) _ = unwire_polls_for_test.fetchAdd(1, .acq_rel);
+        if (comptime @import("build_options").test_seams) _ = unwire_polls_for_test.fetchAdd(1, .acq_rel);
         std.Io.sleep(io, .fromMilliseconds(50), .real) catch return;
     }
     if (waited_ms > 0) log.info("[registry] waited {d} ms for the unloaded model's memory to unwire\n", .{waited_ms});
@@ -1343,8 +1371,8 @@ test "L6 differential parity: AsyncCpuPreload produces identical CpuState and EO
     try testing.expect(async_state.config.isEosToken(2));
     try testing.expect(async_state.config.isEosToken(3));
     try testing.expect(async_state.config.isEosToken(4));
-    try testing.expectEqual(sync_state.tok.vocab.count(), async_state.tok.vocab.count());
-    try testing.expectEqual(sync_state.tok.special_tokens.count(), async_state.tok.special_tokens.count());
+    try testing.expectEqual(sync_state.tok.vocabCount(), async_state.tok.vocabCount());
+    try testing.expectEqual(sync_state.tok.specialCount(), async_state.tok.specialCount());
 
     // Error path: invalid tokenizer.json must fail cleanly on awaitAndMerge / finish without leaking config or wrapper.
     try tmp.dir.writeFile(io, .{ .sub_path = "tokenizer.json", .data = "not json" });

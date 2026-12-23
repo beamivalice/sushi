@@ -16,7 +16,7 @@ const static_bill = @import("../billing/static_bill.zig");
 const sampler = @import("../sampler.zig");
 const Generator = @import("../generate.zig").Generator;
 const prefill_job = @import("../prefill_job.zig");
-const Tokenizer = @import("../text/tokenizer.zig").Tokenizer;
+const Tokenizer = @import("../text_chat.zig").tokenizer.Tokenizer;
 const arch_handle = @import("../arch/handle.zig");
 const arch_sched = @import("../arch/sched.zig");
 const spec_dispatch = @import("../arch/spec_dispatch.zig");
@@ -349,21 +349,21 @@ test "dsv41 plans: the pipelines made for grouped DSpark ticks from the plans co
     };
     var every: Every = .{ .ticks = .{ .m = m, .gpa = testing.allocator, .reach = p.reach, .joined = p.joined }, .make = dedup_make };
     defer every.deinit();
-    core.dry_makes = true;
-    defer core.dry_makes = false;
+    core.testPtrs().dry_makes.* = true;
+    defer core.testPtrs().dry_makes.* = false;
     // The fewest rows a streamed load joins, then the load's own: at each, what `covering` (which `makeGroupPipelines`
     // runs) made must cover both `widest` and every split in `every.all`.
     for ([_]usize{ 3, 4, 5, 6, 7, p.joined }) |joined| {
         if (joined > p.joined) continue;
         var pass: dsv41_plan.GroupTicks = .{ .m = m, .gpa = testing.allocator, .reach = p.reach, .joined = joined };
         try pass.covering(dedup_make);
-        const made = core.pipelines;
+        const made = core.testPtrs().pipelines.*;
         const seen = every.seen;
         try pass.widest(dedup_make);
         try every.all(joined);
         try testing.expect(every.seen > seen);
-        errdefer std.debug.print("dsv41 plans: at {d} joined rows {d} ticks made {d} pipelines the load's pass left\n", .{ joined, every.seen - seen, core.pipelines - made });
-        try testing.expectEqual(made, core.pipelines);
+        errdefer std.debug.print("dsv41 plans: at {d} joined rows {d} ticks made {d} pipelines the load's pass left\n", .{ joined, every.seen - seen, core.testPtrs().pipelines.* - made });
+        try testing.expectEqual(made, core.testPtrs().pipelines.*);
     }
 }
 
@@ -1217,7 +1217,7 @@ fn dsv41CullScaffold(sch: *@import("../scheduler.zig").Scheduler, model: *@impor
 }
 
 test "a fired thinking bound keeps a DSpark slot in DSpark ticks, unless the close left it disabled" {
-    const decode_constraints = @import("../text/decode_constraints.zig");
+    const decode_constraints = @import("../text_chat.zig").decode_constraints;
     const sched_policy = @import("../sched_policy.zig");
     const scheduler_mod = @import("../scheduler.zig");
     var forced = [_]u32{7};
@@ -1584,7 +1584,7 @@ test "a tower config without a vision block reserves the pixel-cap image, not a 
     const common = @import("../vision_common.zig");
     const request_media = @import("../media_types.zig");
     const arch_media = @import("../arch/media.zig");
-    const chat_mod = @import("../chat.zig");
+    const chat_mod = @import("../text_chat.zig").chat;
     var cfg = arch_media.testConfig("deepseek_v41") orelse return error.SkipZigTest;
     cfg_mod.ofMut(&cfg).?.vision = null;
     const vp = request_media.visionPreprocFromConfig(&cfg);

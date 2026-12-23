@@ -222,6 +222,7 @@ pub fn mixedSourceNsg(alloc: std.mem.Allocator, kind: Kind, classes: []const Rat
         for (classes) |c| {
             for ([_]u32{ c.gate, c.up }) |n| {
                 if (std.mem.indexOfScalar(u32, seen[0..n_seen], n) != null) continue;
+                if (n_seen >= seen.len) return error.RateGroupSourceAnchor;
                 seen[n_seen] = n;
                 n_seen += 1;
                 try out.print(alloc, "case {d}u: {{\n", .{n});
@@ -259,6 +260,7 @@ pub fn mixedSourceNsg(alloc: std.mem.Allocator, kind: Kind, classes: []const Rat
 /// `limit < 0` caps post-SiLU (`min(silu(g), -L) * clamp(u, L, -L)`).
 pub fn clampSwiglu(alloc: std.mem.Allocator, src: []const u8, limit: c_int) ![]u8 {
     var out = try alloc.dupe(u8, src);
+    errdefer alloc.free(out);
     if (limit > 0) {
         for ([_]u8{ 'g', 'u' }) |which| for (0..4) |k| {
             var head_buf: [32]u8 = undefined;
@@ -356,6 +358,7 @@ pub fn mixedGroupedSourceNsg(alloc: std.mem.Allocator, kind: Kind, classes: []co
         for (classes) |c| {
             for ([_]u32{ c.gate, c.up }) |n| {
                 if (std.mem.indexOfScalar(u32, seen[0..n_seen], n) != null) continue;
+                if (n_seen >= seen.len) return error.RateGroupSourceAnchor;
                 seen[n_seen] = n;
                 n_seen += 1;
                 try out.print(alloc, "case {d}u: {{\n", .{n});
@@ -2279,6 +2282,40 @@ test "mixedSourceNsg, mixedGroupedSourceNsg, retile, and residentBody preserve a
     } else |err| try t.expectEqual(error.RateGroupSourceAnchor, err);
     if (foldResidentBody(alloc, missing_snax, .{ .shared_nax_pair = true })) |b| {
         alloc.free(b);
+        return error.TestUnexpectedResult;
+    } else |err| try t.expectEqual(error.RateGroupSourceAnchor, err);
+}
+
+test "clampSwiglu frees its working buffer on anchor error and OOM without leaking" {
+    const t = std.testing;
+    if (clampSwiglu(t.allocator, "no anchors here", 7)) |b| {
+        t.allocator.free(b);
+        return error.TestUnexpectedResult;
+    } else |err| try t.expectEqual(error.RateGroupSourceAnchor, err);
+    if (clampSwiglu(t.allocator, "no anchors here", -7)) |b| {
+        t.allocator.free(b);
+        return error.TestUnexpectedResult;
+    } else |err| try t.expectEqual(error.RateGroupSourceAnchor, err);
+
+    var failing = std.testing.FailingAllocator.init(t.allocator, .{ .fail_index = 1 });
+    if (clampSwiglu(failing.allocator(), src_fused.DOWN_FUSED_SOURCE, 7)) |b| {
+        failing.allocator().free(b);
+        return error.TestUnexpectedResult;
+    } else |err| try t.expectEqual(error.OutOfMemory, err);
+}
+
+test "mixedSourceNsg and mixedGroupedSourceNsg reject more than max_groups * 2 distinct rates without OOB" {
+    const t = std.testing;
+    var too_many: [max_groups + 1]RateClass = undefined;
+    for (&too_many, 0..) |*c, i| {
+        c.* = .{ .gate = @intCast(16 + i * 4), .up = @intCast(18 + i * 4) };
+    }
+    if (mixedSourceNsg(t.allocator, .pair_prepared, &too_many, 0, false, false)) |b| {
+        t.allocator.free(b);
+        return error.TestUnexpectedResult;
+    } else |err| try t.expectEqual(error.RateGroupSourceAnchor, err);
+    if (mixedGroupedSourceNsg(t.allocator, .pair_prepared, &too_many, 2, false, false, false, false)) |b| {
+        t.allocator.free(b);
         return error.TestUnexpectedResult;
     } else |err| try t.expectEqual(error.RateGroupSourceAnchor, err);
 }

@@ -3022,7 +3022,7 @@ test "dsv41 rows: nine through sixteen joined queries and KV inputs keep their s
             if (kind != .q_lora) return error.UnexpectedTap;
             const dst: *A = @ptrCast(@alignCast(ctx));
             dst.* = w_mod.handle(value);
-            return error.QueryCaptured;
+            return error.Captured;
         }
         fn unexpected(_: *anyopaque, _: usize, _: A, _: A) !void {
             return error.UnexpectedTap;
@@ -3042,8 +3042,8 @@ test "dsv41 rows: nine through sixteen joined queries and KV inputs keep their s
     var verified: [8]A = undefined;
     for (&verified, 9..) |*result, width| {
         var capture = none;
-        m.tap = .{ .ctx = &capture, .input = Capture.query, .routes = Capture.unexpected, .expert_act = Capture.unexpected };
-        try expectError(error.QueryCaptured, attention(&sc, m.attnCtx(), &state, 0, try sc.slice(x, 0, 0, width), 0, &shared, width, null));
+        m.tap = dsv41_model.Tap.init(&capture, Capture.query, Capture.unexpected, Capture.unexpected);
+        try expectError(error.Captured, attention(&sc, m.attnCtx(), &state, 0, try sc.slice(x, 0, 0, width), 0, &shared, width, null));
         result.* = try sc.keep(capture);
     }
     m.tap = null;
@@ -3125,9 +3125,9 @@ test "dsv41 fused prefill attention spans issue no standalone causal band" {
     mla.shared().attn_full_span_override = false;
     defer mla.shared().attn_full_span_override = saved_full_span;
     try core.sync();
-    const old_prof = core.kernel_prof_hook;
-    core.kernel_prof_hook = true;
-    defer core.kernel_prof_hook = old_prof;
+    const old_prof = core.testPtrs().kernel_prof_hook.*;
+    core.testPtrs().kernel_prof_hook.* = true;
+    defer core.testPtrs().kernel_prof_hook.* = old_prof;
     core.resetKernelProfile();
     defer core.resetKernelProfile();
     _ = try attention(&sc, m.attnCtx(), &st, 0, h, 0, &sh, 16, null);
@@ -3166,9 +3166,9 @@ test "dsv41 grouped prefill heads reach the projection without a span join" {
         var sh = try Shared.init(testing.allocator, 3);
         defer sh.deinit(testing.allocator);
         try core.sync();
-        const old_prof = core.kernel_prof_hook;
-        core.kernel_prof_hook = true;
-        defer core.kernel_prof_hook = old_prof;
+        const old_prof = core.testPtrs().kernel_prof_hook.*;
+        core.testPtrs().kernel_prof_hook.* = true;
+        defer core.testPtrs().kernel_prof_hook.* = old_prof;
         core.resetKernelProfile();
         defer core.resetKernelProfile();
         out.* = try attention(&sc, m.attnCtx(), &st, 0, h, 0, &sh, span, null);
@@ -3459,8 +3459,8 @@ test "dsv41 column-sliced linearRope matches linearWith+ropeTail bit-for-bit on 
     try dec.requireTable();
     defer exl3.kernels.setDecodeParams(.mul1);
     defer {
-        exl3.project_rows.nax_force = null;
-        exl3.project_rows.nax_geom_force = null;
+        exl3.project_rows.naxForcePtr().* = null;
+        exl3.project_rows.naxGeomForcePtr().* = null;
     }
 
     var sc = Scope.plain(alloc, s);
@@ -3531,8 +3531,8 @@ test "dsv41 column-sliced linearRope matches linearWith+ropeTail bit-for-bit on 
 
     for (arms, 0..) |arm, arm_idx| {
         if (arm.nax_only and !mlx.engine.matrixUnits()) continue;
-        exl3.project_rows.nax_force = arm.nax_force;
-        exl3.project_rows.nax_geom_force = arm.geom_force;
+        exl3.project_rows.naxForcePtr().* = arm.nax_force;
+        exl3.project_rows.naxGeomForcePtr().* = arm.geom_force;
         for (arm.rows_list) |L| {
             const g = exl3.project_rows.columnRowsGeometry(tp4_in, tp4_out, L, 80, rows_mode);
             try testing.expectEqual(arm.expect_nax, g.nax);
@@ -3570,8 +3570,8 @@ test "dsv41 column-sliced linearRope matches linearWith+ropeTail bit-for-bit on 
     }
 
     // L=17 exceeds ROWS_NAX_BF16_MAX (16); column-sliced linearRope must return null (falls back cleanly to linearWith + ropeTail).
-    exl3.project_rows.nax_force = null;
-    exl3.project_rows.nax_geom_force = null;
+    exl3.project_rows.naxForcePtr().* = null;
+    exl3.project_rows.naxGeomForcePtr().* = null;
     var pos17_vals: [17]i32 = undefined;
     for (0..17) |i| pos17_vals[i] = @intCast(300 + i);
     const pos17 = try sc.ints(&pos17_vals, &.{17});
@@ -4411,9 +4411,9 @@ test "dsv41 draftMeasured and draftBatch full-head TP leader preserves bf16 mark
     try testing.expect(!tp.isFollower());
     try testing.expect(m.vocabSharded());
 
-    const prev_dry_makes = core.dry_makes;
-    core.dry_makes = true;
-    defer core.dry_makes = prev_dry_makes;
+    const prev_dry_makes = core.testPtrs().dry_makes.*;
+    core.testPtrs().dry_makes.* = true;
+    defer core.testPtrs().dry_makes.* = prev_dry_makes;
 
     var driver: plan.Driver = .{ .gpa = testing.allocator };
     defer driver.deinit();
@@ -4898,7 +4898,7 @@ test "dsv41 loop: inactive loop (depth=1, control=false) does not block canNextS
             unreachable;
         }
         fn release(_: *anyopaque) void {}
-        fn layerResident(_: *anyopaque, _: usize) bool {
+        fn layerResident(_: *anyopaque, _: usize) callconv(.c) bool {
             return false;
         }
     };

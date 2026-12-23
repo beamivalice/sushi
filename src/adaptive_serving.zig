@@ -3,7 +3,8 @@ const shared_cell = @import("shared_cell.zig");
 const cfg = @import("adaptive_config.zig");
 const mode = @import("internal_mode.zig");
 const transfer = @import("cache_transfer.zig");
-const policy = @import("billing/policy.zig");
+const billing_call = @import("billing/engine_call.zig");
+const scheduler_call = @import("scheduler_call.zig");
 const clock = @import("io_util.zig").nowMsMonotonic;
 const rdma = @import("cache_rdma.zig");
 const tp = @import("tp.zig");
@@ -16,7 +17,7 @@ const expectError = @import("test_expect.zig").expectError;
 const split = @import("unit_split.zig");
 const err_name = @import("err_name.zig");
 
-pub const current_cell = shared_cell.SharedOwned(.engine, ?*Runtime, "adaptive_serving_current", null);
+pub const current_cell = shared_cell.SharedOwned(.scheduler, ?*Runtime, "adaptive_serving_current", null);
 pub inline fn currentPtr() *?*Runtime {
     return current_cell.get();
 }
@@ -50,7 +51,7 @@ pub const Runtime = struct {
     /// Initializes the runtime around an already-populated `self.config` in place, so pointers to
     /// `self.config.profiles` published ahead of `Scheduler.init` remain stable.
     pub fn initServices(self: *Runtime, sch: *Scheduler) void {
-        if (comptime split.call_engine_extern) return @import("engine_call.zig").adaptiveInitServices(self.toOpaque(), sch);
+        if (comptime split.call_scheduler_extern) return scheduler_call.adaptiveInitServices(self.toOpaque(), sch);
         return initServicesImpl(self, sch);
     }
 
@@ -164,7 +165,10 @@ fn detachedWork(ctx: *anyopaque) u32 {
 }
 
 fn roomMib(_: *anyopaque) ?u64 {
-    const bytes = @import("billing/machine.zig").preflightAvailableNow() orelse return null;
+    const bytes = (if (comptime split.call_model_load_billing_extern)
+        billing_call.billingPreflightAvailableNow()
+    else
+        @import("module_root").model_load_billing_backend.billing_machine.preflightAvailableNow()) orelse return null;
     return bytes >> 20;
 }
 
@@ -365,7 +369,7 @@ fn onAbortCb(ctx: *anyopaque, n: u64) err_name.Result(void) {
 }
 
 pub fn service(rt: *Runtime) transfer.Service {
-    if (comptime split.call_engine_extern) return @import("engine_call.zig").adaptiveService(rt.toOpaque());
+    if (comptime split.call_scheduler_extern) return scheduler_call.adaptiveService(rt.toOpaque());
     return serviceImpl(rt);
 }
 
@@ -414,11 +418,18 @@ fn headroom(ctx: *anyopaque, bytes: u64) !void {
     const rt = cast(ctx);
     const lm = try rt.holdDefault();
     defer rt.scheduler.registry.releaseStatus(lm);
-    if (bytes > policy.transferHeadroomNow(lm.config.?, 0).live) return error.NoHeadroom;
+    const live = if (comptime split.call_model_load_billing_extern)
+        billing_call.billingTransferHeadroomLiveNow(lm.config.?)
+    else
+        @import("module_root").model_load_billing_backend.billing_policy.transferHeadroomNow(lm.config.?, 0).live;
+    if (bytes > live) return error.NoHeadroom;
 }
 
 fn unloadedHeadroom(_: *anyopaque, bytes: u64) !void {
-    const avail = @import("billing/machine.zig").preflightAvailableNow() orelse return error.NoHeadroom;
+    const avail = (if (comptime split.call_model_load_billing_extern)
+        billing_call.billingPreflightAvailableNow()
+    else
+        @import("module_root").model_load_billing_backend.billing_machine.preflightAvailableNow()) orelse return error.NoHeadroom;
     if (avail <= (2 << 30) or bytes > avail -| (2 << 30)) return error.NoHeadroom;
 }
 
@@ -440,15 +451,24 @@ fn reserveChecked(rt: *Runtime, bytes: u64, check: *const fn (*anyopaque, u64) a
     rt.budget_lock.lockUncancelable(rt.scheduler.io);
     defer rt.budget_lock.unlock(rt.scheduler.io);
     try check(rt, bytes);
-    _ = policy.transferBytes().fetchAdd(bytes, .acq_rel);
+    if (comptime split.call_model_load_billing_extern) {
+        billing_call.billingTransferBytesAdd(bytes);
+    } else {
+        _ = @import("module_root").model_load_billing_backend.billing_policy.transferBytes().fetchAdd(bytes, .acq_rel);
+    }
 }
 
 fn relinquish(_: *anyopaque, bytes: u64) void {
     if (bytes == 0) return;
-    var cur = policy.transferBytes().load(.acquire);
+    if (comptime split.call_model_load_billing_extern) {
+        billing_call.billingTransferBytesSub(bytes);
+        return;
+    }
+    const tb = @import("module_root").model_load_billing_backend.billing_policy.transferBytes();
+    var cur = tb.load(.acquire);
     while (cur > 0) {
         const next = cur -| bytes;
-        cur = policy.transferBytes().cmpxchgWeak(cur, next, .acq_rel, .acquire) orelse return;
+        cur = tb.cmpxchgWeak(cur, next, .acq_rel, .acquire) orelse return;
     }
 }
 
@@ -469,7 +489,7 @@ const SnapshotWork = struct {
         defer w.rt.scheduler.registry.releaseStatus(lm);
         if (w.input) |view| {
             try arch_sched.attach(arch_sched.loadedView(lm), w.session, view, budget(w.rt), if (w.rt.config.profiles) |*reg| reg else null);
-            @import("module_root").engine_backend.scheduler.publishHotCacheResidency(w.rt.scheduler);
+            @import("module_root").scheduler_backend.scheduler.publishHotCacheResidency(w.rt.scheduler);
         } else w.output = try arch_sched.capture(arch_sched.loadedView(lm), w.allocator, w.session, budget(w.rt));
     }
 
@@ -563,6 +583,7 @@ test "serving group admits its bound model by id or default alias and rejects a 
 
 test "transfer staging lease reduces admission room until release and a refusal leaves the bill intact" {
     const t = std.testing;
+    const policy = @import("module_root").model_load_billing_backend.billing_policy;
     const Check = struct {
         fn fit(_: *anyopaque, bytes: u64) !void {
             if (bytes > 4096) return error.NoHeadroom;
@@ -588,6 +609,7 @@ test "transfer staging lease reduces admission room until release and a refusal 
 
 test "evicted default model parks and keeps serving SSD exports across sidecar load until original reloads" {
     const t = std.testing;
+    const policy = @import("module_root").model_load_billing_backend.billing_policy;
     var tmp = t.tmpDir(.{});
     defer tmp.cleanup();
     var path_buf: [std.fs.max_path_bytes]u8 = undefined;
@@ -694,8 +716,9 @@ test "evicted default model parks and keeps serving SSD exports across sidecar l
 test "CE-1: transfer headroom respects default static ledger unseen bytes and prevents double-lending" {
     const t = std.testing;
     const GiB: u64 = 1 << 30;
+    const policy = @import("module_root").model_load_billing_backend.billing_policy;
     const ledger = @import("billing/ledger.zig");
-    const machine = @import("billing/machine.zig");
+    const machine = @import("module_root").model_load_billing_backend.billing_machine;
     const gpu_mem = @import("gpu_mem.zig");
     const status = @import("status.zig");
 
@@ -777,8 +800,9 @@ test "CE-1: transfer headroom respects default static ledger unseen bytes and pr
 test "CE-1: static_bill.budgetFor and budgetShortfall deduct active transfer_bytes" {
     const t = std.testing;
     const GiB: u64 = 1 << 30;
-    const static_bill = @import("billing/static_bill.zig");
-    const machine = @import("billing/machine.zig");
+    const policy = @import("module_root").model_load_billing_backend.billing_policy;
+    const static_bill = @import("module_root").model_load_billing_backend.static_bill;
+    const machine = @import("module_root").model_load_billing_backend.billing_machine;
     const gpu_mem = @import("gpu_mem.zig");
     const status = @import("status.zig");
 
@@ -820,6 +844,7 @@ test "CE-1: static_bill.budgetFor and budgetShortfall deduct active transfer_byt
 // Proof anchor: `proof/bill-dsv41/LedgerSoundness.lean` (`transfer_relinquish_underflow_counterexample`, `repaired_transfer_ledger_safety`).
 test "CE-1: relinquish clamps at zero instead of wrapping transfer_bytes on double-relinquish" {
     const t = std.testing;
+    const policy = @import("module_root").model_load_billing_backend.billing_policy;
     const prev_transfer = policy.transferBytes().swap(0, .acq_rel);
     defer policy.transferBytes().store(prev_transfer, .release);
 
@@ -889,7 +914,7 @@ test "CE-4: ledger.decide matches reserveMany at budget = maxInt(u64) without sa
 test "residency: pickLruVictimPos handles maxInt sentinel entry and planLoad loads_alone requires unseen == 0 and projected_count == 1" {
     const t = std.testing;
     const GiB: u64 = 1 << 30;
-    const residency = @import("billing/residency.zig");
+    const residency = @import("module_root").model_load_billing_backend.billing_residency;
 
     // Bug 1: single eligible unpinned .ready entry at (maxInt(i64), maxInt(usize)) must be picked, not skipped.
     const sentinel_only = [_]residency.Entry{.{
@@ -951,6 +976,7 @@ test "residency: pickLruVictimPos handles maxInt sentinel entry and planLoad loa
 // Proof anchor: `proof/bill-qwen4/Qwen4Bill.lean` (`kvBytesPerTokenAtBits_u64_overflow_counterexample`, `kvBytesPerTokenAtBits_exact_g64`).
 test "policy: kvBytesPerTokenAtBits computes exact quantized bytes without u64 overflow" {
     const t = std.testing;
+    const policy = @import("module_root").model_load_billing_backend.billing_policy;
     const big: u64 = 1 << 60;
     try t.expectEqual(@as(u64, 17) << 55, policy.kvBytesPerTokenAtBits(big, 8));
     try t.expectEqual(@as(u64, 13) << 55, policy.kvBytesPerTokenAtBits(big, 6));
@@ -973,9 +999,10 @@ test "policy: kvBytesPerTokenAtBits computes exact quantized bytes without u64 o
 test "splithunt2: #1094 RawMemoryReadings and FitReadings must deduct active transfer_bytes to match static_bill" {
     const t = std.testing;
     const GiB: u64 = 1 << 30;
+    const policy = @import("module_root").model_load_billing_backend.billing_policy;
     const ledger = @import("billing/ledger.zig");
-    const machine = @import("billing/machine.zig");
-    const static_bill = @import("billing/static_bill.zig");
+    const machine = @import("module_root").model_load_billing_backend.billing_machine;
+    const static_bill = @import("module_root").model_load_billing_backend.static_bill;
     const gpu_mem = @import("gpu_mem.zig");
     const status = @import("status.zig");
 

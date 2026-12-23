@@ -6,7 +6,7 @@
 //! `ops.zig`, `kernel.zig`, `matmul.zig`, `stock.zig`, or architecture folders.
 
 const std = @import("std");
-const builtin = @import("builtin");
+const build_options = @import("build_options");
 const metal = @import("../metal.zig");
 const io_util = @import("../io_util.zig");
 const log = @import("../log.zig");
@@ -274,7 +274,7 @@ pub const Pool = struct {
         poison_byte: ?u8,
         poison_skipped: *u64,
     ) Error!*Store {
-        if (comptime builtin.is_test) if (fault_inj.hit(fault_sites)) {
+        if (comptime build_options.test_seams) if (fault_inj.hit(fault_sites)) {
             pool_refusals.* += 1;
             return error.PoolOverBudget;
         };
@@ -312,7 +312,7 @@ pub const Pool = struct {
             // `MappedRelease` callback can re-enter `dropPoolStore` -> `evict` and destroy idle stores in `self.free`.
             _ = list.swapRemove(at);
             env.stats.pool_free -= bytes;
-            if (comptime builtin.is_test) poisonHandOut(poison_byte, poison_skipped, sched, env, store, bytes) catch |e| {
+            if (comptime build_options.test_seams) poisonHandOut(poison_byte, poison_skipped, sched, env, store, bytes) catch |e| {
                 if (list.append(gpa, store)) |_| {
                     env.stats.pool_free += bytes;
                 } else |_| {
@@ -340,7 +340,7 @@ pub const Pool = struct {
         errdefer buffer.release();
         const store = gpa.create(Store) catch return error.OutOfMemory;
         store.* = .{ .buffer = buffer, .at = 0, .ptr = buffer.bytes().ptr, .len = len, .origin = .{ .pool = @intCast(class) }, .known_zero = true };
-        if (comptime builtin.is_test) if (poison_byte) |b| {
+        if (comptime build_options.test_seams) if (poison_byte) |b| {
             @memset(store.ptr[0..bytes], b);
             store.known_zero = false;
         };

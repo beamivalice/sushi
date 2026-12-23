@@ -5,12 +5,12 @@
 //! `offline_runner.zig` via `engine_call` (`engine.o`) under `-Dunits=true`.
 const std = @import("std");
 const model_mod = @import("model.zig");
-const tokenizer_mod = @import("text/tokenizer.zig");
-const chat_mod = @import("chat.zig");
+const tokenizer_mod = @import("text_chat.zig").tokenizer;
+const chat_mod = @import("text_chat.zig").chat;
 const cli_flags = @import("cli_flags.zig");
 const offline_opts = @import("offline_opts.zig");
 const split = @import("unit_split.zig");
-const engine_call = @import("engine_call.zig");
+const scheduler_call = @import("scheduler_call.zig");
 
 /// Offline single-prompt mode: Cooler ops run on this thread with no scheduler.
 pub fn runOfflinePrompt(
@@ -32,8 +32,8 @@ pub fn runOfflinePrompt(
         .stream_mode = launch.stream_mode,
         .max_tokens = launch.max_tokens,
     };
-    if (comptime split.call_engine_extern) {
-        return engine_call.runOfflinePrompt(allocator, io, opts, config, tok, chat_config);
+    if (comptime split.call_scheduler_extern) {
+        return scheduler_call.runOfflinePrompt(allocator, io, opts, config, tok, chat_config);
     }
-    return @import("module_root").engine_backend.offline_runner.runOfflinePrompt(allocator, io, opts, config, tok, chat_config);
+    return @import("module_root").scheduler_backend.offline_runner.runOfflinePrompt(allocator, io, opts, config, tok, chat_config);
 }

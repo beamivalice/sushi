@@ -501,7 +501,7 @@ test "exl3 rate groups: decode rows hold the f32-truth bar for every codebook, i
     if (!mlx.streamIsGpu(ms)) return error.SkipZigTest;
     const prev_eng = mlx.engine.enabled;
     defer mlx.engine.enabled = prev_eng;
-    defer rg.prepared_force = null;
+    defer rg.preparedForcePtr().* = null;
     const Arm = struct { tm: bool, prepared: bool };
     const per_cb = [_][]const Arm{
         &.{.{ .tm = false, .prepared = false }},
@@ -546,7 +546,7 @@ test "exl3 rate groups: decode rows hold the f32-truth bar for every codebook, i
                     if (tm == null) tm = try rg.tileMajorCopy(es, &f.rb);
                     break :blk &tm.?;
                 } else &f.rb;
-                rg.prepared_force = arm.prepared;
+                rg.preparedForcePtr().* = arm.prepared;
                 const y = try rg.moeDecode(es, f.x, rb, f.slots, f.scores, f.topk(), .float32, null, null);
                 defer _ = mlx.mlx_array_free(y);
                 cys[made] = mlx.mlx_array_new();
@@ -615,7 +615,7 @@ test "exl3 rate groups: post-SiLU clamped SwiGLU limit=7 distinguishes gate>7 fr
     const dec: exl3.Decode = .{ .codebook = .pair1, .window = .w16 };
     kernels.setDecodeParams(dec);
     defer kernels.setDecodeParams(.mul1);
-    defer rg.prepared_force = null;
+    defer rg.preparedForcePtr().* = null;
 
     var arena = std.heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();
@@ -740,13 +740,13 @@ test "exl3 rate groups: post-SiLU clamped SwiGLU limit=7 distinguishes gate>7 fr
                     if (cy.ctx != null) _ = mlx.mlx_array_free(cy);
                 };
                 for ([_]bool{ false, true }, 0..) |prep_arm, pi| {
-                    rg.prepared_force = prep_arm;
+                    rg.preparedForcePtr().* = prep_arm;
                     const y = try rg.moeDecodePostSiluClamped(s, f.x, &tm, f.slots, f.scores, f.topk(), .float32, null, null, 7);
                     defer _ = mlx.mlx_array_free(y);
                     cys[pi] = mlx.mlx_array_new();
                     try mlx.check(mlx.mlx_astype(&cys[pi], y, .float32, s));
                 }
-                rg.prepared_force = null;
+                rg.preparedForcePtr().* = null;
                 const ev = mlx.mlx_vector_array_new_data(&cys, 2);
                 defer _ = mlx.mlx_vector_array_free(ev);
                 try mlx.check(mlx.mlx_eval(ev));
@@ -769,8 +769,8 @@ test "exl3 rate groups: post-SiLU clamped SwiGLU limit=7 distinguishes gate>7 fr
 
         // Part C: Shared-fused decode (`fz_mid` at rows=1 & `fz_mid_snax` at rows=4) and prefill (`fz_prefill_mid`) with post-SiLU -7.
         {
-            rg.prepared_force = true;
-            defer rg.prepared_force = null;
+            rg.preparedForcePtr().* = true;
+            defer rg.preparedForcePtr().* = null;
             var f = try sharedLayer(alloc, s, 512, 512, &rates, &experts, 6, 0x51a);
             defer f.deinit();
             var se = try sharedOf(&f);
@@ -827,9 +827,9 @@ test "exl3 rate groups: post-SiLU clamped SwiGLU limit=7 distinguishes gate>7 fr
             try f.redraw(alloc, 32, 400, null, 0x51a + 32);
             const xb = try rg.cast(s, f.x, .bfloat16);
             defer _ = mlx.mlx_array_free(xb);
-            const prev_df = kernels.dense_i8_fast_force;
-            defer kernels.dense_i8_fast_force = prev_df;
-            kernels.dense_i8_fast_force = false;
+            const prev_df = kernels.denseI8FastForcePtr().*;
+            defer kernels.denseI8FastForcePtr().* = prev_df;
+            kernels.denseI8FastForcePtr().* = false;
             kernels.setDecodeParams(dec);
             const want_pf = try rg.moePrefillClampedSharedSeparate(s, xb, &f.rb, f.slots, f.scores, f.topk(), -7, se);
             defer _ = mlx.mlx_array_free(want_pf);
@@ -895,7 +895,7 @@ test "exl3 rate groups: post-SiLU clamped SwiGLU limit=7 distinguishes gate>7 fr
                 var tm = try rg.tileMajorCopy(ms, &f.rb);
                 defer tm.deinit();
                 for ([_]bool{ false, true }) |prep_arm| {
-                    rg.prepared_force = prep_arm;
+                    rg.preparedForcePtr().* = prep_arm;
                     const y_mlx = try rg.moeDecodePostSiluClamped(ms, f.x, &tm, f.slots, f.scores, f.topk(), .float32, null, null, 7);
                     defer _ = mlx.mlx_array_free(y_mlx);
                     const y_eng = try rg.moeDecodePostSiluClamped(e, f.x, &tm, f.slots, f.scores, f.topk(), .float32, null, null, 7);
@@ -906,7 +906,7 @@ test "exl3 rate groups: post-SiLU clamped SwiGLU limit=7 distinguishes gate>7 fr
                     defer _ = mlx.mlx_array_free(ce);
                     try t.expectEqualSlices(u8, try bytesOf(ms, y_mlx, &cm), try bytesOf(e, y_eng, &ce));
                 }
-                rg.prepared_force = null;
+                rg.preparedForcePtr().* = null;
             } else {
                 const y_mlx = try rg.moePrefillPostSiluClamped(ms, f.x, &f.rb, f.slots, f.scores, f.topk(), 7);
                 defer _ = mlx.mlx_array_free(y_mlx);
@@ -959,9 +959,9 @@ test "exl3 rate groups: verify rows grouped by expert write the per-slot chain's
     defer f.deinit();
     kernels.setDecodeParams(.{ .codebook = .pair1, .window = .w16 });
     defer kernels.setDecodeParams(.mul1);
-    defer rg.prepared_force = null;
+    defer rg.preparedForcePtr().* = null;
     defer rg.group_force = null;
-    rg.prepared_force = true;
+    rg.preparedForcePtr().* = true;
     for ([_]usize{ 2, 9, 16 }) |rows| {
         for (0..4) |kind| {
             try f.redraw(alloc, rows, 400, try plantedPicks(alloc, kind, rows, 6), 0x5eed);
@@ -1264,10 +1264,10 @@ test "exl3 rate groups: the shared expert riding the decode launches writes the 
     defer side_cache.dropAll(1);
     defer kernels.setDecodeParams(.mul1);
     defer {
-        rg.prepared_force = null;
+        rg.preparedForcePtr().* = null;
         rg.fused_shared_first = null;
     }
-    rg.prepared_force = true;
+    rg.preparedForcePtr().* = true;
     const rates = [_][3]u32{ .{ 24, 24, 24 }, .{ 32, 32, 40 }, .{ 40, 40, 40 }, .{ 32, 26, 24 } };
     const experts = [_]u32{ 5, 3, 4, 2 };
     var arena = std.heap.ArenaAllocator.init(t.allocator);
@@ -1300,10 +1300,10 @@ test "exl3 rate groups: the shared expert riding a DSpark stage's one-group bank
     defer side_cache.dropAll(1);
     defer kernels.setDecodeParams(.mul1);
     defer {
-        rg.prepared_force = null;
+        rg.preparedForcePtr().* = null;
         rg.fused_shared_first = null;
     }
-    rg.prepared_force = true;
+    rg.preparedForcePtr().* = true;
     const rates = [_][3]u32{.{ 32, 32, 32 }};
     const experts = [_]u32{16};
     var arena = std.heap.ArenaAllocator.init(t.allocator);
@@ -1335,7 +1335,7 @@ test "exl3 rate groups: the shared expert riding the decode launches at DeepSeek
     defer side_cache.dropAll(1);
     defer kernels.setDecodeParams(.mul1);
     defer {
-        rg.prepared_force = null;
+        rg.preparedForcePtr().* = null;
         rg.fused_shared_first = null;
         rg.shared_nax_off = false;
     }
@@ -1372,11 +1372,11 @@ test "exl3 rate groups: NAX shared expert matches lane reference and redo across
     defer mlx.engine.enabled = was_eng;
     defer kernels.setDecodeParams(.mul1);
     defer {
-        rg.prepared_force = null;
+        rg.preparedForcePtr().* = null;
         rg.fused_shared_first = null;
         rg.shared_nax_off = false;
     }
-    rg.prepared_force = true;
+    rg.preparedForcePtr().* = true;
     const rates = [_][3]u32{ .{ 24, 24, 24 }, .{ 40, 40, 40 } };
     const experts = [_]u32{ 4, 4 };
     const Case = struct { inter: usize, rows: []const usize };
@@ -1559,8 +1559,8 @@ test "exl3 rate groups: a settle recomputing only the picks that missed writes t
     defer scope.end();
     defer side_cache.dropAll(1);
     defer kernels.setDecodeParams(.mul1);
-    defer rg.prepared_force = null;
-    rg.prepared_force = true;
+    defer rg.preparedForcePtr().* = null;
+    rg.preparedForcePtr().* = true;
     const rates = [_][3]u32{ .{ 24, 24, 24 }, .{ 32, 32, 40 }, .{ 40, 40, 40 }, .{ 32, 26, 24 } };
     const experts = [_]u32{ 5, 3, 4, 2 };
     var arena = std.heap.ArenaAllocator.init(t.allocator);
@@ -1703,8 +1703,8 @@ test "exl3 rate groups: pre-shared settle redo writes the whole chain's bytes ac
     defer scope.end();
     defer side_cache.dropAll(1);
     defer kernels.setDecodeParams(.mul1);
-    defer rg.prepared_force = null;
-    rg.prepared_force = true;
+    defer rg.preparedForcePtr().* = null;
+    rg.preparedForcePtr().* = true;
     const rates = [_][3]u32{ .{ 24, 24, 24 }, .{ 32, 32, 40 }, .{ 40, 40, 40 }, .{ 32, 26, 24 } };
     const experts = [_]u32{ 5, 3, 4, 2 };
     var arena = std.heap.ArenaAllocator.init(t.allocator);
@@ -1758,10 +1758,10 @@ fn sharedPrefillCase(s: mlx.mlx_stream, f: *const Fixture, se: rg.SharedExpert) 
     const dec: exl3.Decode = .{ .codebook = .pair1, .window = .w16 };
     const xb = try rg.cast(s, f.x, .bfloat16);
     defer _ = mlx.mlx_array_free(xb);
-    const prev_df = kernels.dense_i8_fast_force;
-    defer kernels.dense_i8_fast_force = prev_df;
+    const prev_df = kernels.denseI8FastForcePtr().*;
+    defer kernels.denseI8FastForcePtr().* = prev_df;
     // Verify bit-exact parity with dense_i8_fast disabled (on-the-fly INT8), then with the default decode-once path.
-    kernels.dense_i8_fast_force = false;
+    kernels.denseI8FastForcePtr().* = false;
     kernels.setDecodeParams(dec);
     const want = try rg.moePrefillClampedSharedSeparate(s, xb, &f.rb, f.slots, f.scores, f.topk(), limit, se);
     defer _ = mlx.mlx_array_free(want);
@@ -1786,7 +1786,7 @@ fn sharedPrefillCase(s: mlx.mlx_stream, f: *const Fixture, se: rg.SharedExpert) 
     try std.testing.expect(live > pair[0].len / 8);
     try std.testing.expectEqualSlices(u8, pair[0], pair[1]);
 
-    kernels.dense_i8_fast_force = prev_df;
+    kernels.denseI8FastForcePtr().* = prev_df;
     if (kernels.denseI8FastServes(s)) {
         kernels.setDecodeParams(dec);
         const got_fast = (try rg.moePrefillClampedSharedFused(s, xb, &f.rb, f.slots, f.scores, f.topk(), limit, se)) orelse return error.TestUnexpectedResult;
@@ -1953,9 +1953,9 @@ test "exl3 rate groups: prefill shared-fused reduce ignores sentinel slots witho
     // 2. Full moePrefillClampedSharedFused with sentinel slots matches moePrefillClampedSharedSeparate byte-for-byte.
     const xb = try rg.cast(s, f.x, .bfloat16);
     defer _ = mlx.mlx_array_free(xb);
-    const prev_df = kernels.dense_i8_fast_force;
-    defer kernels.dense_i8_fast_force = prev_df;
-    kernels.dense_i8_fast_force = false;
+    const prev_df = kernels.denseI8FastForcePtr().*;
+    defer kernels.denseI8FastForcePtr().* = prev_df;
+    kernels.denseI8FastForcePtr().* = false;
     const dec: exl3.Decode = .{ .codebook = .pair1, .window = .w16 };
     kernels.setDecodeParams(dec);
     const want = try rg.moePrefillClampedSharedSeparate(s, xb, &f.rb, slots_sent, scores, @intCast(topk), 10, se);
@@ -2155,10 +2155,10 @@ test "exl3 rate groups: adjacent shared rows use one weight walk and match indep
     defer side_cache.dropAll(1);
     defer kernels.setDecodeParams(.mul1);
     defer {
-        rg.prepared_force = null;
+        rg.preparedForcePtr().* = null;
         rg.fused_shared_first = null;
     }
-    rg.prepared_force = true;
+    rg.preparedForcePtr().* = true;
     var arena = std.heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();
     const a = arena.allocator();
@@ -2290,7 +2290,7 @@ test "exl3 rate groups: 1536x1536 multi-row MoE engages prepared + group=2 and m
     const t = std.testing;
     const s = mlx.gpuStream();
     if (!mlx.streamIsGpu(s)) return error.SkipZigTest;
-    defer rg.prepared_force = null;
+    defer rg.preparedForcePtr().* = null;
     const dec: exl3.Decode = .{ .codebook = .pair1, .window = .w16 };
     kernels.setDecodeParams(dec);
     defer kernels.setDecodeParams(.mul1);
@@ -2307,14 +2307,14 @@ test "exl3 rate groups: 1536x1536 multi-row MoE engages prepared + group=2 and m
         try f.redraw(alloc, rows, 20, null, 0x5eed + rows);
         try t.expectEqual(rows >= 2, rg.preparedOnRows(&tm, @intCast(rows)));
 
-        rg.prepared_force = false;
+        rg.preparedForcePtr().* = false;
         const want = try rg.moeDecodeClamped(s, f.x, &tm, f.slots, f.scores, f.topk(), .float32, null, null, 10);
         defer _ = mlx.mlx_array_free(want);
         var cw = mlx.mlx_array_new();
         defer _ = mlx.mlx_array_free(cw);
         const want_bytes = try bytesOf(s, want, &cw);
 
-        rg.prepared_force = null;
+        rg.preparedForcePtr().* = null;
         const got = try rg.moeDecodeClamped(s, f.x, &tm, f.slots, f.scores, f.topk(), .float32, null, null, 10);
         defer _ = mlx.mlx_array_free(got);
         var cg = mlx.mlx_array_new();
@@ -3071,15 +3071,15 @@ test "exl3 fold_gated and rate_groups trellis shared expert fz_tg_slab Cooler me
             },
         };
 
-        fold_gated.down_prep_override = null;
-        defer fold_gated.down_prep_override = null;
+        fold_gated.downPrepOverridePtr().* = null;
+        defer fold_gated.downPrepOverridePtr().* = null;
         const y_prep = (try fold_gated.moeGatedSharedFolded(s, x3, f.banks[0], s_inds, scores3, dec, sh, null)) orelse return error.TestUnexpectedResult;
         defer _ = mlx.mlx_array_free(y_prep);
 
-        fold_gated.down_prep_override = false;
+        fold_gated.downPrepOverridePtr().* = false;
         const y_fused = (try fold_gated.moeGatedSharedFolded(s, x3, f.banks[0], s_inds, scores3, dec, sh, null)) orelse return error.TestUnexpectedResult;
         defer _ = mlx.mlx_array_free(y_fused);
-        fold_gated.down_prep_override = null;
+        fold_gated.downPrepOverridePtr().* = null;
 
         const y_rg = (try rg.moeGatedSharedFolded(s, x3, &f.rb, inds3, scores3, dec, sh, null)) orelse return error.TestUnexpectedResult;
         defer _ = mlx.mlx_array_free(y_rg);
@@ -3320,13 +3320,13 @@ test "exl3 rate groups: 2560x640 ungated fused decode skips group=2 just like st
     if (!mlx.streamIsGpu(s)) return error.SkipZigTest;
     defer kernels.setDecodeParams(.mul1);
     defer {
-        rg.prepared_force = null;
+        rg.preparedForcePtr().* = null;
         rg.group_force = null;
         rg.fused_shared_first = null;
         rg.shared_nax_off = false;
         kernels.grouped_widest = 0;
     }
-    rg.prepared_force = true;
+    rg.preparedForcePtr().* = true;
     rg.shared_nax_off = true;
     const rates = [_][3]u32{.{ 32, 32, 32 }};
     const experts = [_]u32{4};
@@ -3362,11 +3362,11 @@ test "exl3 rate groups: per-call shared_nax_off preserves one-row sum order with
     if (!mlx.streamIsGpu(s)) return error.SkipZigTest;
     defer kernels.setDecodeParams(.mul1);
     defer {
-        rg.prepared_force = null;
+        rg.preparedForcePtr().* = null;
         rg.fused_shared_first = null;
         rg.shared_nax_off = false;
     }
-    rg.prepared_force = true;
+    rg.preparedForcePtr().* = true;
     rg.shared_nax_off = false;
     const rates = [_][3]u32{ .{ 24, 24, 24 }, .{ 40, 40, 40 } };
     const experts = [_]u32{ 3, 3 };
@@ -3433,7 +3433,7 @@ test "exl3 rate groups: Cooler 9..16-row standalone routed NAX holds strict pari
 
     defer kernels.setDecodeParams(.mul1);
     defer {
-        rg.prepared_force = null;
+        rg.preparedForcePtr().* = null;
         rg.group_force = null;
         rg.routed_nax_off = false;
     }
@@ -3481,9 +3481,9 @@ test "exl3 rate groups: Cooler 9..16-row standalone routed NAX holds strict pari
 
         // Default INT8 regime: rows = 8 (`M_expert = 128/24 = 5.33 >= 5`) engages BM=16 INT8 NAX and matches SIMD within INT8 tolerance.
         {
-            const prev_i8 = kernels.int8_moe_force;
-            defer kernels.int8_moe_force = prev_i8;
-            kernels.int8_moe_force = true;
+            const prev_i8 = kernels.int8MoeForcePtr().*;
+            defer kernels.int8MoeForcePtr().* = prev_i8;
+            kernels.int8MoeForcePtr().* = true;
             const rows_i8: usize = 8;
             try f.redraw(alloc, rows_i8, 20, null, c.seed + 100 + rows_i8);
             const xb = try rg.cast(e, f.x, .bfloat16);
@@ -3507,9 +3507,9 @@ test "exl3 rate groups: Cooler 9..16-row standalone routed NAX holds strict pari
 
         // BF16 regime (`int8_moe_force = false`): rows = 8 stays on SIMD (`rows < 9`), while rows = 9, 12, 16
         // engage sorted BF16 NAX, hold < 0.005 relRms, and compile zero new pipelines across row counts.
-        const prev_i8_bf = kernels.int8_moe_force;
-        defer kernels.int8_moe_force = prev_i8_bf;
-        kernels.int8_moe_force = false;
+        const prev_i8_bf = kernels.int8MoeForcePtr().*;
+        defer kernels.int8MoeForcePtr().* = prev_i8_bf;
+        kernels.int8MoeForcePtr().* = false;
         {
             try f.redraw(alloc, 8, 20, null, c.seed + 8);
             const xb = try rg.cast(e, f.x, .bfloat16);
@@ -3585,7 +3585,7 @@ test "exl3 rate groups: Cooler 9..16-row fused shared routed NAX holds strict pa
 
     defer kernels.setDecodeParams(.mul1);
     defer {
-        rg.prepared_force = null;
+        rg.preparedForcePtr().* = null;
         rg.group_force = null;
         rg.fused_shared_first = null;
         rg.shared_nax_off = false;
@@ -3621,9 +3621,9 @@ test "exl3 rate groups: Cooler 9..16-row fused shared routed NAX holds strict pa
 
     // Default INT8 regime: rows = 8 (`M_expert = 64/12 = 5.33 >= 5`) engages BM=16 INT8 NAX routed+shared and matches INT8 prefill bit-exact.
     {
-        const prev_i8 = kernels.int8_moe_force;
-        defer kernels.int8_moe_force = prev_i8;
-        kernels.int8_moe_force = true;
+        const prev_i8 = kernels.int8MoeForcePtr().*;
+        defer kernels.int8MoeForcePtr().* = prev_i8;
+        kernels.int8MoeForcePtr().* = true;
         const rows_i8: usize = 8;
         try f.redraw(alloc, rows_i8, 400, null, 0x9250 + rows_i8);
         const xb = try rg.cast(e, f.x, .bfloat16);
@@ -3661,9 +3661,9 @@ test "exl3 rate groups: Cooler 9..16-row fused shared routed NAX holds strict pa
 
     // BF16 regime (`int8_moe_force = false`): rows = 8 stays on SIMD (`rows < 9`), while rows = 12, 16
     // engage BF16 routed+shared NAX, hold < 0.005 relRms, 0 late pipelines.
-    const prev_i8_bf = kernels.int8_moe_force;
-    defer kernels.int8_moe_force = prev_i8_bf;
-    kernels.int8_moe_force = false;
+    const prev_i8_bf = kernels.int8MoeForcePtr().*;
+    defer kernels.int8MoeForcePtr().* = prev_i8_bf;
+    kernels.int8MoeForcePtr().* = false;
     {
         try f.redraw(alloc, 8, 400, null, 0x9208);
         const xb = try rg.cast(e, f.x, .bfloat16);
@@ -3766,7 +3766,7 @@ test "exl3 rate groups: root.moeRagged keeps verify_rows and shared-tail decode 
     const s = mlx.gpuStream();
     defer kernels.setDecodeParams(.mul1);
     defer {
-        rg.prepared_force = null;
+        rg.preparedForcePtr().* = null;
         rg.group_force = null;
         rg.routed_nax_off = false;
     }
@@ -3842,7 +3842,7 @@ test "exl3 rate groups: sealed Cooler SPEC1_W15 fused routed NAX at rows=16 comp
 
     defer kernels.setDecodeParams(.mul1);
     defer {
-        rg.prepared_force = null;
+        rg.preparedForcePtr().* = null;
         rg.group_force = null;
         rg.fused_shared_first = null;
         rg.shared_nax_off = false;
@@ -3920,7 +3920,7 @@ test "exl3 rate groups: moeDecodePostSiluClamped stays on SIMD decode at rows=12
     const s = mlx.gpuStream();
     defer kernels.setDecodeParams(.mul1);
     defer {
-        rg.prepared_force = null;
+        rg.preparedForcePtr().* = null;
         rg.group_force = null;
         rg.routed_nax_off = false;
     }
@@ -4267,9 +4267,9 @@ test "exl3 rate groups: moeDecodeClampedSharedFusedWith shared_lora matches unfu
     defer scope.end();
     defer side_cache.dropAll(1);
     defer kernels.setDecodeParams(.mul1);
-    const prev_prep = rg.prepared_force;
-    defer rg.prepared_force = prev_prep;
-    rg.prepared_force = true;
+    const prev_prep = rg.preparedForcePtr().*;
+    defer rg.preparedForcePtr().* = prev_prep;
+    rg.preparedForcePtr().* = true;
 
     var arena = std.heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();
@@ -4633,9 +4633,9 @@ test "exl3 rate groups: moeDecodeClampedSharedFusedWith shared_lora covers R > 1
     defer scope.end();
     defer side_cache.dropAll(1);
     defer kernels.setDecodeParams(.mul1);
-    const prev_prep = rg.prepared_force;
-    defer rg.prepared_force = prev_prep;
-    rg.prepared_force = true;
+    const prev_prep = rg.preparedForcePtr().*;
+    defer rg.preparedForcePtr().* = prev_prep;
+    rg.preparedForcePtr().* = true;
 
     const device = @import("sushi_device");
     var arena = std.heap.ArenaAllocator.init(t.allocator);
@@ -5065,10 +5065,10 @@ test "exl3 rate groups: 17..32 rows with shared and expand unlock sorted NAX (BF
 
     defer kernels.setDecodeParams(.mul1);
     defer {
-        rg.prepared_force = null;
+        rg.preparedForcePtr().* = null;
         rg.group_force = null;
         rg.routed_nax_off = false;
-        kernels.int8_moe_force = null;
+        kernels.int8MoeForcePtr().* = null;
     }
 
     const limit: c_int = 7;
@@ -5145,7 +5145,7 @@ test "exl3 rate groups: 17..32 rows with shared and expand unlock sorted NAX (BF
 
         // 2. Default Sorted BF16 NAX path (shared-only and shared+expand); rows 24 and 32 reuse
         //    the exact pipelines compiled at rows=17 with 0 late PSOs under seal.
-        kernels.int8_moe_force = false;
+        kernels.int8MoeForcePtr().* = false;
         kernels.setDecodeParams(dec);
         const seal_nax = rows > 17;
         if (seal_nax) mlx.engine.seal(true);
@@ -5174,7 +5174,7 @@ test "exl3 rate groups: 17..32 rows with shared and expand unlock sorted NAX (BF
         try t.expect(relRms(try toF32(e, got_exp_fp32, &cg_exp_fp32), ref_exp_fp32_f) < 0.005);
 
         // 3. Sorted INT8 NAX path when int8MoE serves this codec/rates (shared-only & shared+expand, 0 late PSOs).
-        kernels.int8_moe_force = true;
+        kernels.int8MoeForcePtr().* = true;
         if (rg.rateGroupsInt8Serves(&tm, dec)) {
             const pipes_before_i8 = mlx.engine.pipelinesMade().count;
             const calls_i8 = rg.routed_nax_calls;
@@ -5270,7 +5270,7 @@ fn int8PrefillArmsCase(s: mlx.mlx_stream, f: *const Fixture, rb: *const rg.Ragge
         kernels.shape_grid_override = null;
     }
     for (arms) |arm| {
-        kernels.int8_moe_force = arm.int8;
+        kernels.int8MoeForcePtr().* = arm.int8;
         kernels.prefill_fast_override = arm.fast;
         rg.int8_bn64_force = arm.bn64;
         kernels.shape_grid_override = arm.xy;
@@ -5289,7 +5289,7 @@ fn int8PrefillArmsCase(s: mlx.mlx_stream, f: *const Fixture, rb: *const rg.Ragge
         const prev = bn128.moe_i8_bn128_force;
         defer bn128.moe_i8_bn128_force = prev;
         bn128.moe_i8_bn128_force = true;
-        kernels.int8_moe_force = true;
+        kernels.int8MoeForcePtr().* = true;
         const before = bn128.calls;
         sliced = try int8PrefillChain(s, f, rb, shared, xb);
         try t.expectEqual(before + 3 * @as(u64, rb.count), bn128.calls);
@@ -5311,7 +5311,7 @@ fn int8PrefillArmsCase(s: mlx.mlx_stream, f: *const Fixture, rb: *const rg.Ragge
         bm32.force = true;
         rg.int8_bn64_force = null;
         bn128.moe_i8_bn128_force = false;
-        kernels.int8_moe_force = true;
+        kernels.int8MoeForcePtr().* = true;
         const before_bm32 = bm32.calls;
         out_bm32 = try int8PrefillChain(s, f, rb, shared, xb);
         try t.expectEqual(before_bm32 + 3 * @as(u64, rb.count), bm32.calls);
@@ -5358,7 +5358,7 @@ test "exl3 rate groups: INT8 routed prefill's vectorized prep/mid and BN=64 GEMM
     defer side_cache.dropAll(1);
     defer kernels.setDecodeParams(.mul1);
     defer {
-        kernels.int8_moe_force = null;
+        kernels.int8MoeForcePtr().* = null;
         kernels.prefill_fast_override = null;
         rg.int8_bn64_force = null;
     }
@@ -5381,7 +5381,7 @@ test "exl3 rate groups: INT8 routed prefill's vectorized prep/mid and BN=64 GEMM
     slice.meta = try tm.shardMeta(s, 128);
     defer _ = mlx.mlx_array_free(slice.meta);
     kernels.setDecodeParams(dec);
-    kernels.int8_moe_force = true;
+    kernels.int8MoeForcePtr().* = true;
     try t.expect(rg.rateGroupsInt8Serves(&tm, dec));
     try t.expect(rg.rateGroupsInt8Serves(&slice, dec));
     for ([_]usize{ 33, 600 }) |rows| {
@@ -5396,18 +5396,18 @@ test "exl3 rate groups: prefill fast path parity across odd topk, odd rows, sent
     const t = std.testing;
     if (!mlx.streamIsGpu(mlx.gpuStream()) or !kernels.gemmNaxOn()) return error.SkipZigTest;
     const prev_eng = mlx.engine.enabled;
-    const prev_poison = mlx.engine.poison.byte;
+    const prev_poison = mlx.engine.poison.bytePtr().*;
     defer {
-        mlx.engine.poison.byte = prev_poison;
+        mlx.engine.poison.bytePtr().* = prev_poison;
         mlx.engine.enabled = prev_eng;
         side_cache.dropAll(1);
         kernels.setDecodeParams(.mul1);
-        kernels.int8_moe_force = null;
+        kernels.int8MoeForcePtr().* = null;
         kernels.prefill_fast_override = null;
         rg.int8_bn64_force = null;
     }
     mlx.engine.enabled = true;
-    mlx.engine.poison.byte = 0xFF;
+    mlx.engine.poison.bytePtr().* = 0xFF;
     const s = mlx.engine.stream();
     const scope = mlx.engine.enter(s);
     defer scope.end();
@@ -5442,7 +5442,7 @@ test "exl3 rate groups: prefill fast path parity across odd topk, odd rows, sent
             const xb = try mixedMagnitudeRows(s, alloc, rows, 256, 0xc500 + rows);
 
             for ([_]bool{ false, true }) |i8_moe| {
-                kernels.int8_moe_force = i8_moe;
+                kernels.int8MoeForcePtr().* = i8_moe;
                 kernels.prefill_fast_override = false;
                 const ref = (try rg.moePrefillSharedFusedEarlyTo(s, xb, &tm, f.slots, f.scores, @intCast(topk), 7, se, null, .bfloat16)).?;
                 defer _ = mlx.mlx_array_free(ref);
@@ -5551,7 +5551,7 @@ test "exl3 rate groups: 2560x640 c=4 ragged prepared+g2 holds 0-ULP parity and 0
         mlx.engine.enabled = prev_eng;
         side_cache.dropAll(1);
         kernels.setDecodeParams(.mul1);
-        rg.prepared_force = null;
+        rg.preparedForcePtr().* = null;
         rg.group_force = null;
         kernels.grouped_widest = 0;
     }
@@ -5635,7 +5635,7 @@ pub fn checkWideVerify(comptime ragged: bool) !void {
     defer mlx.engine.enabled = was;
     const saved = kernels.activeDecode();
     defer kernels.setDecodeParams(saved);
-    const calls = if (ragged) &rg.routed_nax_calls else &kernels.prefill_calls;
+    const calls = if (ragged) &rg.routed_nax_calls else kernels.prefillCallsPtr();
     const k = if (ragged) 10 else 8;
     const hidden = if (ragged) 2560 else 2048;
     const row_bytes = hidden * @sizeOf(u16);
@@ -5663,8 +5663,8 @@ pub fn checkWideVerify(comptime ragged: bool) !void {
             f.rb = tm;
         }
         // The plan probes joined decode at 32 (uniform argsort <=256 slots), then verify at 40 and 64.
-        const prev_moe = kernels.int8_moe_force;
-        defer kernels.int8_moe_force = prev_moe;
+        const prev_moe = kernels.int8MoeForcePtr().*;
+        defer kernels.int8MoeForcePtr().* = prev_moe;
         const cases = [_]struct { rows: c_int, fallback: bool = false }{
             .{ .rows = 16 }, .{ .rows = 32 }, .{ .rows = 40 },                   .{ .rows = 64 },
             .{ .rows = 17 }, .{ .rows = 24 }, .{ .rows = 24, .fallback = true },
@@ -5672,7 +5672,7 @@ pub fn checkWideVerify(comptime ragged: bool) !void {
         for (cases) |case| {
             const rows = case.rows;
             const fallback = case.fallback;
-            kernels.int8_moe_force = !fallback;
+            kernels.int8MoeForcePtr().* = !fallback;
             if (!cooler and (rows != 24 or fallback)) continue;
             if (ragged and rows == 32) continue;
             try f.redraw(alloc, @intCast(rows), 20, null, @intCast(9000 + rows));
@@ -5788,11 +5788,11 @@ pub fn checkWideVerify(comptime ragged: bool) !void {
                     const c_ref = try bytesOf(s, ref, &cr);
                     inline for (.{ "rg", "env" }) |opt| {
                         const prev_rg = rg.routed_nax_off;
-                        const prev_env = kernels.routed_nax_off_override;
-                        if (comptime std.mem.eql(u8, opt, "rg")) rg.routed_nax_off = true else kernels.routed_nax_off_override = true;
+                        const prev_env = kernels.routedNaxOffOverridePtr().*;
+                        if (comptime std.mem.eql(u8, opt, "rg")) rg.routed_nax_off = true else kernels.routedNaxOffOverridePtr().* = true;
                         defer {
                             rg.routed_nax_off = prev_rg;
-                            kernels.routed_nax_off_override = prev_env;
+                            kernels.routedNaxOffOverridePtr().* = prev_env;
                         }
                         const opt_before = calls.*;
                         const opt_launches = kernels.sorted_f16_nax_calls;
@@ -5847,11 +5847,11 @@ test "exl3 rate groups: non-NAX shared expert keeps 1..8 bit-exact and runs sing
     defer mlx.engine.enabled = was_eng;
     defer kernels.setDecodeParams(.mul1);
     defer {
-        rg.prepared_force = null;
+        rg.preparedForcePtr().* = null;
         rg.fused_shared_first = null;
         rg.shared_nax_off = false;
     }
-    rg.prepared_force = true;
+    rg.preparedForcePtr().* = true;
     const rates = [_][3]u32{ .{ 24, 24, 24 }, .{ 40, 40, 40 } };
     const experts = [_]u32{ 4, 4 };
     const limit: c_int = 10;
@@ -5982,15 +5982,15 @@ test "exl3 rate groups: rb.count=8 single-plane fused prefill and slow decode ar
     if (!mlx.streamIsGpu(mlx.gpuStream())) return error.SkipZigTest;
     const prev_eng = mlx.engine.enabled;
     const prev_fast = kernels.prefill_fast_override;
-    const prev_i8_pf = kernels.int8_prefill_force;
-    const prev_i8_moe = kernels.int8_moe_force;
-    const prev_df = kernels.dense_i8_fast_force;
+    const prev_i8_pf = kernels.int8PrefillForcePtr().*;
+    const prev_i8_moe = kernels.int8MoeForcePtr().*;
+    const prev_df = kernels.denseI8FastForcePtr().*;
     defer {
         mlx.engine.enabled = prev_eng;
         kernels.prefill_fast_override = prev_fast;
-        kernels.int8_prefill_force = prev_i8_pf;
-        kernels.int8_moe_force = prev_i8_moe;
-        kernels.dense_i8_fast_force = prev_df;
+        kernels.int8PrefillForcePtr().* = prev_i8_pf;
+        kernels.int8MoeForcePtr().* = prev_i8_moe;
+        kernels.denseI8FastForcePtr().* = prev_df;
         side_cache.dropAll(1);
         kernels.setDecodeParams(.mul1);
     }
@@ -6020,11 +6020,11 @@ test "exl3 rate groups: rb.count=8 single-plane fused prefill and slow decode ar
     try f.redraw(alloc, 36, 400, null, 0x81417);
     const xb36 = try rg.cast(s, f.x, .bfloat16);
     defer _ = mlx.mlx_array_free(xb36);
-    kernels.dense_i8_fast_force = false;
+    kernels.denseI8FastForcePtr().* = false;
     for ([_]bool{ true, false }) |use_i8| {
         kernels.prefill_fast_override = true;
-        kernels.int8_prefill_force = use_i8;
-        kernels.int8_moe_force = use_i8;
+        kernels.int8PrefillForcePtr().* = use_i8;
+        kernels.int8MoeForcePtr().* = use_i8;
         kernels.setDecodeParams(dec);
         const want = try rg.moePrefillClampedSharedSeparate(s, xb36, &f.rb, f.slots, f.scores, f.topk(), limit, se);
         defer _ = mlx.mlx_array_free(want);
@@ -6069,9 +6069,9 @@ test "exl3 rate groups: rb.count=8 single-plane fused prefill and slow decode ar
     try t.expectEqual(@as(usize, 8), tm_dec.count);
     var se_dec = try sharedOf(&f_dec);
     defer freeBank(&se_dec.bank);
-    const prev_prep = rg.prepared_force;
-    defer rg.prepared_force = prev_prep;
-    rg.prepared_force = null;
+    const prev_prep = rg.preparedForcePtr().*;
+    defer rg.preparedForcePtr().* = prev_prep;
+    rg.preparedForcePtr().* = null;
 
     const dec_cases = [_]struct { rows: usize, use_i8: bool }{
         .{ .rows = 8, .use_i8 = true },
@@ -6083,8 +6083,8 @@ test "exl3 rate groups: rb.count=8 single-plane fused prefill and slow decode ar
         const xb = try rg.cast(s, f_dec.x, .bfloat16);
         defer _ = mlx.mlx_array_free(xb);
         kernels.prefill_fast_override = true;
-        kernels.int8_prefill_force = dc.use_i8;
-        kernels.int8_moe_force = dc.use_i8;
+        kernels.int8PrefillForcePtr().* = dc.use_i8;
+        kernels.int8MoeForcePtr().* = dc.use_i8;
         kernels.setDecodeParams(dec);
         const want = try rg.moePrefillClampedSharedSeparate(s, xb, &tm_dec, f_dec.slots, f_dec.scores, f_dec.topk(), limit, se_dec);
         defer _ = mlx.mlx_array_free(want);

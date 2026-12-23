@@ -739,7 +739,7 @@ const GroupTraits = struct {
         scope.planned = planned;
         if (m.plans) |p| if (!planned) {
             scope.wide = @import("../tensor/core.zig").widePhase();
-            if (@import("builtin").is_test) dsv41_plan.shared().group_wide_ticks_for_test += 1;
+            if (@import("build_options").test_seams) dsv41_plan.shared().group_wide_ticks_for_test += 1;
             try p.releaseAliasLease();
         };
 
@@ -920,14 +920,14 @@ const GroupTraits = struct {
             gs.resetPlainGain();
             return .proceed;
         }
-        if (comptime !@import("builtin").is_test) {
+        if (comptime !@import("build_options").test_seams) {
             if (!any_forced and n > 0 and n <= max_rows and gs.gates[n].mode != .plain and gs.maybeProbePlainGain(n, cap, max_rows_slot, prob_slices, final_rows)) {
                 return .proceed;
             }
         }
         if (m.plans == null or dsv41_plan.groupPlanned(m)) {
             return .{ .plain_fallback = .{
-                .allow_plain = !@import("builtin").is_test and !any_forced,
+                .allow_plain = !@import("build_options").test_seams and !any_forced,
                 .template_cap_blocked = false,
             } };
         }
@@ -1014,7 +1014,7 @@ const GroupTraits = struct {
     ) !void {
         // Cut back all verifying requests and commit kept main rows in ONE joined `ds.main_proj` pass.
         try dsv41_serving.dsv41FinishGroupVerify(xfm, verify_reqs, accepteds, scope.planned);
-        if (@import("builtin").is_test and scope.planned) dsv41_plan.shared().group_plan_ticks_for_test += 1;
+        if (@import("build_options").test_seams and scope.planned) dsv41_plan.shared().group_plan_ticks_for_test += 1;
         @memset(opened_ctxs, null);
     }
 
@@ -1049,7 +1049,7 @@ const GroupTraits = struct {
         const dspark_accepted: u32 = @min(verdict.accepted, @as(u32, @intCast(dspark_verified)));
         const trials = @min(dspark_accepted + 1, dspark_verified);
         gen.drafter_policy.observeGroupPrior(@floatFromInt(dspark_accepted), @floatFromInt(trials));
-        if (comptime !@import("builtin").is_test) {
+        if (comptime !@import("build_options").test_seams) {
             if (gen.drafter_diag == .off or gen.drafter_diag == .log) {
                 observeGroupCalib(gs, conf_slice, dspark_verified, dspark_accepted);
             }
@@ -2863,7 +2863,7 @@ test "dsv41 streamed plain_gain ticks with prior strike/window do not trip Episo
 test "dsv41 grouped copy: slotCopyEligible, slotCopyVerifyMax, DraftScope, calib isolation, and penalty/constraint guards" {
     const testing = std.testing;
     const dsv41_dspark = @import("dsv41_dspark.zig");
-    const decode_constraints = @import("../text/decode_constraints.zig");
+    const decode_constraints = @import("../text_chat.zig").decode_constraints;
 
     // 1. slotCopyEligible mirrors solo drafter_round exactness & adaptive rules across greedy/seeded/sampled modes.
     var gen: Generator = undefined;
@@ -3345,7 +3345,7 @@ test "dsv41 packed prefill admits cold text with or without LoopCD and respects 
     defer testing.allocator.destroy(m);
     m.serves_rows = true;
     const Hook = struct {
-        fn allResident(ctx: *anyopaque) bool {
+        fn allResident(ctx: *anyopaque) callconv(.c) bool {
             const e: *@import("../expert_stream.zig").Engine = @ptrCast(@alignCast(ctx));
             return e.allResident();
         }

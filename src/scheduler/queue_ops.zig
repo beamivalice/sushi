@@ -12,9 +12,10 @@ const scheduler_mod = @import("../scheduler.zig");
 const slot_admission = @import("../slot_admission.zig");
 const slot_outcome = @import("../slot_outcome.zig");
 const vision_queue = @import("../media_types.zig");
-const builtin = @import("builtin");
+const build_options = @import("build_options");
 const arch_handle = @import("../arch/handle.zig");
-const bills_ledger = @import("../billing/ledger_plan.zig");
+const split = @import("../unit_split.zig");
+const billing_call = @import("../billing/engine_call.zig");
 const ledger_mod = @import("../billing/ledger.zig");
 const log = @import("../log.zig");
 const metrics_mod = @import("../metrics.zig");
@@ -125,10 +126,10 @@ pub fn submit(self: *Scheduler, params: SubmitParams) !*Slot {
     // The stable id the log lines and the `/metrics.json` session rows carry, stamped before the slot becomes
     // visible to the inference thread; immutable from here.
     slot.request_id = params.request_id orelse self.takeRequestId();
-    if (comptime builtin.is_test) self.submitted_for_test += 1;
+    if (comptime build_options.test_seams) self.submitted_for_test += 1;
 
     try self.pending.append(self.allocator, slot);
-    if (comptime builtin.is_test) if (self.end_turn_for_test) |e| if (e.cache_key == params.cache_key) {
+    if (comptime build_options.test_seams) if (self.end_turn_for_test) |e| if (e.cache_key == params.cache_key) {
         self.end_turn_for_test = null;
         slot.max_tokens = @min(slot.max_tokens, e.after);
         slot.end_turn_at_cap_for_test = true;
@@ -161,7 +162,7 @@ pub fn replaceForContinuation(self: *Scheduler, old_slot: *Slot, params: SubmitP
     try self.prefilling.ensureUnusedCapacity(self.allocator, self.in_flight + 1);
     cont.request_id = params.request_id orelse self.takeRequestId();
     try self.pending.append(self.allocator, cont);
-    if (comptime builtin.is_test) {
+    if (comptime build_options.test_seams) {
         self.submitted_for_test += 1;
         if (self.end_turn_for_test) |e| if (e.cache_key == params.cache_key) {
             self.end_turn_for_test = null;
@@ -572,7 +573,10 @@ fn respellAgainst(slot: *Slot, hc: *prefix_cache_mod.HotPrefixCache, stamp: u64)
     // request never asks for more than it was admitted with.
     var next_max_tokens = slot.max_tokens;
     if (res.tokens.len > slot.full_prompt.len) {
-        var limit: u64 = if (cfg) |c| bills_ledger.getEffectiveContextLength(c) else std.math.maxInt(u64);
+        var limit: u64 = if (cfg) |c| (if (comptime split.call_model_load_billing_extern)
+            billing_call.billingGetEffectiveContextLength(c)
+        else
+            @import("module_root").model_load_billing_backend.billing_ledger_plan.getEffectiveContextLength(c)) else std.math.maxInt(u64);
         if (cfg) |c| if (c.max_kv_tokens > 0) {
             limit = @min(limit, c.max_kv_tokens);
         };

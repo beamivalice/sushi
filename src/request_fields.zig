@@ -5,9 +5,9 @@
 //! on another. Pure functions of the bytes, so the host tier tests them.
 const std = @import("std");
 const request_parse = @import("request_parse.zig");
-const stop_sequences = @import("stop_sequences.zig");
+const stop_sequences = @import("text_chat.zig").stop_sequences;
 const trunk = @import("trunk.zig");
-const chat_mod = @import("chat.zig");
+const chat_mod = @import("text_chat.zig").chat;
 const expectError = @import("test_expect.zig").expectError;
 
 const wholeNumber = request_parse.wholeNumber;
@@ -1540,7 +1540,7 @@ test "L-89: missing or empty tool_use_id, id, call_id, or name in Anthropic and 
 }
 
 test "parseToolChoice: type auto object with stale name stays .auto without forced instruction" {
-    const calls = @import("tool_calls.zig");
+    const calls = @import("text_chat.zig").tool_calls;
     var buf: [320]u8 = undefined;
     inline for (.{ "auto", "none", "any", "required" }, .{ .auto, .none, .required, .required }) |mode, expected| {
         inline for (.{ "\"name\":\"old\"", "\"function\":{\"name\":\"old\"}" }) |stale| {

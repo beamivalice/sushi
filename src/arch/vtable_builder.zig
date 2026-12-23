@@ -4,7 +4,7 @@
 //! Zero concrete architecture imports: invoked by `src/arch/registry.zig` in Wave 2C-1
 //! and by each per-arch `src/<arch>/unit.zig` in Wave 2C-2.
 const std = @import("std");
-const builtin = @import("builtin");
+const build_options = @import("build_options");
 const err_name = @import("../err_name.zig");
 const io_util = @import("../io_util.zig");
 const meta = @import("meta.zig");
@@ -37,7 +37,7 @@ const sampler_types = @import("../sampler_types.zig");
 const spec_kind = @import("../spec_kind.zig");
 const spec_types = @import("../spec_types.zig");
 const ssm_cache = @import("../ssm_cache.zig");
-const tokenizer_mod = @import("../text/tokenizer.zig");
+const tokenizer_mod = @import("../text_chat.zig").tokenizer;
 const tokenizer_types = @import("../text/tokenizer_types.zig");
 const tp_slice = @import("../tp/slice_plan.zig");
 const trunk = @import("../trunk.zig");
@@ -220,14 +220,14 @@ fn buildConfig(comptime Mod: type, comptime host_only: bool) vtable.ConfigVTable
         .expert_stream = &Mod.expertStream,
         .tp_slice_plan = if (@hasDecl(Mod, "tpSlicePlan")) adapt(*const fn (*const ModelConfig, u32, u32) err_name.Result(?tp_slice.SlicePlan), Mod.tpSlicePlan) else null,
         .tp_config_digest = if (@hasDecl(Mod, "tpConfigDigest")) &Mod.tpConfigDigest else null,
-        .release_own = if (builtin.is_test and @hasDecl(Mod, "releaseOwn")) &struct {
+        .release_own = if (build_options.test_seams and @hasDecl(Mod, "releaseOwn")) &struct {
             fn call(dst: *handles.OwnConfigBox) err_name.Result(void) {
                 const val = Mod.releaseOwn() catch |e| return .fail(e);
                 dst.set(val);
                 return .of({});
             }
         }.call else null,
-        .release_stq_for_test = if (builtin.is_test and @hasDecl(Mod, "releaseStqForTest")) &struct {
+        .release_stq_for_test = if (build_options.test_seams and @hasDecl(Mod, "releaseStqForTest")) &struct {
             fn call(dst: *handles.OwnConfigBox) err_name.Result(void) {
                 const val = Mod.releaseStqForTest() catch |e| return .fail(e);
                 dst.set(val);
@@ -270,7 +270,7 @@ fn hasDecl(comptime T: type, comptime name: []const u8) bool {
     return T != void and @hasDecl(T, name);
 }
 
-fn buildState(comptime tag: meta.Tag, comptime Mod: type) vtable.StateVTable {
+pub fn buildState(comptime tag: meta.Tag, comptime Mod: type) vtable.StateVTable {
     const S = if (@hasDecl(Mod, "State")) Mod.State else void;
     const C = if (@hasDecl(Mod, "Ctx")) Mod.Ctx else void;
     const keeps_req = C != void and @hasField(C, "request");
@@ -445,9 +445,12 @@ fn buildState(comptime tag: meta.Tag, comptime Mod: type) vtable.StateVTable {
         .ctx_for_slot = if (keeps_req) &struct {
             const ReqT = @typeInfo(@typeInfo(@FieldType(C, "request")).optional.child).pointer.child;
             fn call(req: *handles.SlotRequest) handles.CtxBox {
-                var out: handles.CtxBox = .{ .tag = tag, .request_ptr = req.ptr };
+                var out: handles.CtxBox = .{ .tag = tag };
                 var c: C = .{};
-                c.request = req.as(tag, ReqT);
+                if (req.as(tag, ReqT)) |typed| {
+                    c.request = typed;
+                    out.request_ptr = req.ptr;
+                }
                 out.set(tag, c);
                 return out;
             }
@@ -793,7 +796,7 @@ fn buildDrafter(comptime tag: meta.Tag, comptime Mod: type) vtable.DrafterVTable
         .drafter_diag = st.drafter_diag,
         .stage_block = st.stage_block,
         .solo_cost_priors = st.solo_cost_priors,
-        .test_loop_cost_priors = if (builtin.is_test and @hasDecl(Mod, "drafter") and @hasDecl(Mod.drafter, "testLoopCostPriors")) adapt(*const fn () err_name.Result(void), Mod.drafter.testLoopCostPriors) else null,
+        .test_loop_cost_priors = if (build_options.test_seams and @hasDecl(Mod, "drafter") and @hasDecl(Mod.drafter, "testLoopCostPriors")) adapt(*const fn () err_name.Result(void), Mod.drafter.testLoopCostPriors) else null,
     };
 }
 
@@ -887,7 +890,13 @@ fn buildMedia(comptime tag: meta.Tag, comptime Mod: type, comptime host_only: bo
         .max_image_patches = if (@hasDecl(M, "maxImagePatches")) &M.maxImagePatches else null,
         .max_image_rows = if (@hasDecl(M, "maxImageRows")) &M.maxImageRows else null,
         .image_rows = if (@hasDecl(M, "imageRows")) &M.imageRows else null,
-        .expand_video = if (@hasDecl(M, "expandVideo")) adapt(*const fn (std.mem.Allocator, *std.ArrayList(u32), *const ModelConfig, ?*const tokenizer_types.TokenizerOpaque, chat.VideoData, usize) err_name.Result(void), M.expandVideo) else null,
+        .expand_video = if (@hasDecl(M, "expandVideo")) &struct {
+            fn call(a: std.mem.Allocator, out: *std.ArrayList(u32), cfg: *const ModelConfig, tok: ?*const tokenizer_types.TokenizerOpaque, v: chat.VideoData, count: usize) err_name.Result(void) {
+                const tok_handle: ?tokenizer_mod.Tokenizer = if (tok) |t| .{ .ptr = @constCast(t) } else null;
+                const concrete_tok: ?*const tokenizer_mod.Tokenizer = if (tok_handle) |*h| h else null;
+                return .from(M.expandVideo(a, out, cfg, concrete_tok, v, count));
+            }
+        }.call else null,
         .mrope_positions = if (@hasDecl(M, "mropePositions")) adapt(*const fn (std.mem.Allocator, []const u32, []const chat.ImageData, []const chat.VideoData, *const ModelConfig) err_name.Result(config_types.Mrope), M.mropePositions) else null,
         .plan_image = if (@hasDecl(M, "planImage")) &M.planImage else null,
         .resize = if (@hasDecl(M, "resize")) &M.resize else null,
@@ -896,11 +905,12 @@ fn buildMedia(comptime tag: meta.Tag, comptime Mod: type, comptime host_only: bo
         .normalize_chw = if (@hasDecl(M, "normalizeChw")) adapt(*const fn (std.mem.Allocator, chat.VisionPreproc, []f32, []const u8, u32, u32, u32, u32, u32) err_name.Result(void), M.normalizeChw) else null,
         .has_video_resize = @hasDecl(M, "videoResize"),
         .video_resize = if (@hasDecl(M, "videoResize")) &M.videoResize else null,
-        .test_config = if (builtin.is_test and @hasDecl(M, "testConfig")) &M.testConfig else null,
+        .test_config = if (build_options.test_seams and @hasDecl(M, "testConfig")) &M.testConfig else null,
         .quant_group_at_load = if (@hasDecl(M, "quantGroupAtLoad")) &M.quantGroupAtLoad else null,
         .expand_image = if (@hasDecl(M, "expandImage")) &struct {
             fn call(a: std.mem.Allocator, out: *std.ArrayList(u32), items: *std.ArrayList(chat.PlacedMedia), cfg: *const ModelConfig, tok: ?*const tokenizer_types.TokenizerOpaque, im: chat.ImageData, token: u32) err_name.Result(usize) {
-                const concrete_tok = if (tok) |t| tokenizer_mod.Tokenizer.fromOpaqueConst(t) else null;
+                const tok_handle: ?tokenizer_mod.Tokenizer = if (tok) |t| .{ .ptr = @constCast(t) } else null;
+                const concrete_tok: ?*const tokenizer_mod.Tokenizer = if (tok_handle) |*h| h else null;
                 return .from(M.expandImage(a, out, items, cfg, concrete_tok, im, token));
             }
         }.call else null,

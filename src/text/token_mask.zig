@@ -18,6 +18,7 @@
 const std = @import("std");
 const grammar_mod = @import("json_grammar.zig");
 const Tokenizer = @import("tokenizer.zig").Tokenizer;
+const tokenizer_types = @import("tokenizer_types.zig");
 
 pub const Grammar = grammar_mod.Grammar;
 
@@ -620,7 +621,7 @@ fn decodeSingle(arena: std.mem.Allocator, tokenizer: *const Tokenizer, id: u32) 
     return try tokenizer.decode(arena, &ids);
 }
 
-pub const MaskResult = struct { allowed: u32, probed: u32 };
+pub const MaskResult = tokenizer_types.MaskResult;
 
 /// Build the mask of allowed token ids given the grammar's current state.
 ///

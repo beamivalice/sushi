@@ -1,7 +1,7 @@
 //! Public facade for multi-dialect tool-call parsing, JSON/XML repair, and `tool_choice` validation.
 //! Rank 6 in the `chat-parse-layer` DAG (peer of `think_tags.zig`).
 const std = @import("std");
-const builtin = @import("builtin");
+const build_options = @import("build_options");
 const log = @import("log.zig");
 const reply_tags = @import("reply_tags.zig");
 const tool_syntax = @import("tool_syntax.zig");
@@ -10,6 +10,7 @@ const tag_dispatch = @import("tool_calls/tag_dispatch.zig");
 const Dialect = tool_syntax.Dialect;
 const ParsedToolCall = tool_syntax.ParsedToolCall;
 const shared_cell = @import("shared_cell.zig");
+const abi = @import("text_chat_abi.zig");
 const toolNameIsDeclared = tool_syntax.toolNameIsDeclared;
 
 pub const TlsState = struct {
@@ -20,7 +21,7 @@ pub const TlsState = struct {
     /// `[tool-parse]` lines this thread has written: a test holds a reply to the lines its one final read writes.
     notes_written: usize = 0,
 };
-pub const tls_cell = shared_cell.SharedThreadLocalOwned(.host, TlsState, "tool_calls_tls", .{});
+pub const tls_cell = shared_cell.SharedThreadLocalOwned(.text_chat, TlsState, "tool_calls_tls", .{});
 
 pub const PartialRead = struct {
     pub fn begin() PartialRead {
@@ -87,21 +88,7 @@ pub const looseRepairContainer = json_repair.looseRepairContainer;
 /// A request's `tool_choice`, read from any surface's wire shape: chat nests the
 /// name under `function`, Responses and Anthropic carry it flat, Anthropic
 /// spells required `any`. Anything unrecognised is `auto`.
-pub const ToolChoice = union(enum) {
-    auto,
-    none,
-    required,
-    named: []const u8,
-
-    /// The prompt-side instruction of a forced choice; null for auto and none.
-    pub fn instruction(self: ToolChoice, allocator: std.mem.Allocator) !?[]u8 {
-        return switch (self) {
-            .auto, .none => null,
-            .required => try allocator.dupe(u8, "\nYou MUST call one of the available functions. Do not respond with text."),
-            .named => |name| try std.fmt.allocPrint(allocator, "\nYou MUST call the function \"{s}\". Do not respond with text.", .{name}),
-        };
-    }
-};
+pub const ToolChoice = abi.ToolChoice;
 
 pub fn parseToolChoice(value: ?std.json.Value) ToolChoice {
     const v = value orelse return .auto;
@@ -149,11 +136,7 @@ pub fn toolChoiceNamesUndeclared(allocator: std.mem.Allocator, choice: ToolChoic
     return !toolNameIsDeclared(allocator, tools_json orelse "[]", name);
 }
 
-pub const ToolChoiceFault = enum {
-    none,
-    no_tools_declared,
-    undeclared_name,
-};
+pub const ToolChoiceFault = abi.ToolChoiceFault;
 
 /// Validates `choice` against whether the request declared any tools (`has_tools`) and their JSON (`tools_json`).
 /// Allows `auto`/`none` even when `tools` is absent/empty; rejects `required` or `named` without tools, and
@@ -170,7 +153,7 @@ pub fn validateToolChoice(allocator: std.mem.Allocator, choice: ToolChoice, has_
     return .none;
 }
 
-pub const test_hooks = if (builtin.is_test) struct {
+pub const test_hooks = if (build_options.test_seams) struct {
     const xml_hermes = @import("tool_calls/xml_hermes.zig");
     pub const parseHermesToolCall = xml_hermes.parseHermesToolCall;
     pub const parseSelfClosingToolTag = xml_hermes.parseSelfClosingToolTag;

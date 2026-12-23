@@ -1,7 +1,7 @@
 //! Pure host-side per-device pick table, JSON cache persistence, and decision policy for `sushi_hc_read_d8`.
 
 const std = @import("std");
-const builtin = @import("builtin");
+const build_options = @import("build_options");
 const io_util_mod = @import("../io_util.zig");
 
 pub const HcD8Variant = enum(u1) {
@@ -176,7 +176,7 @@ pub fn formatPickId(buf: []u8, hidden: c_int, r: c_int, gs: c_int, inj: c_int, i
 
 pub fn resolveUserCachePath(buf: *[std.fs.max_path_bytes]u8, test_override: ?[]const u8) ?[]const u8 {
     if (test_override) |p| return p;
-    if (comptime builtin.is_test) return null;
+    if (comptime build_options.test_seams) return null;
     if (std.c.getenv("METAL_XRAY_PICK_CACHE")) |raw| {
         const s = std.mem.span(raw);
         if (s.len > 0 and s.len <= buf.len) {

@@ -92,8 +92,6 @@ pub const SharedState = struct {
     /// `server.continue_after_thought`: a reply whose turn ends inside its thought is continued once after its closed think
     /// block. The settings API changes it while serving; each request reads it once, at its turn's end.
     continue_after_thought: std.atomic.Value(bool) = .init(true),
-    /// Tool-call ARGUMENT auto-correct (`--no-tool-autocorrect` turns it off).
-    g_tool_autocorrect: bool = true,
     /// Continuous-batching scheduler (always non-null in serve mode).
     global_scheduler: ?*scheduler_mod.Scheduler = null,
     /// Model registry (always non-null in serve mode).
@@ -114,6 +112,24 @@ pub const SharedState = struct {
     board_fast_model_buf: [@import("flag_value.zig").MAX_FAST_MODEL_BYTES]u8 = undefined,
     board_fast_model_len: usize = 0,
     http_awaiting_readers: std.atomic.Value(u32) = .init(0),
+    /// Optional global API key (`--api-key`). Loopback is exempt unless `g_api_key_strict`.
+    g_api_key: ?[]const u8 = null,
+    /// `--api-key-strict`: drop the loopback exemption for `--api-key` / `--admin-key`.
+    g_api_key_strict: bool = false,
+    /// Optional admin-only key (`--admin-key` / `--admin-key-env`).
+    g_admin_key: ?[]const u8 = null,
+    /// The bind `serve` listens on; `/v1/update` and `/v1/tools` check the page's Origin against it.
+    listen_host: []const u8 = default_host,
+    listen_port: u16 = default_port,
+    own_local_host_state: std.atomic.Value(u8) = .init(0),
+    own_local_host_buf: [128]u8 = undefined,
+    own_local_host_len: usize = 0,
+    /// Explicit `--mcp-root <dir>` CLI flag value (null when not passed on the command line).
+    mcp_root_flag: ?[]const u8 = null,
+    /// `--edit on|off`: whether a new chat on the page starts with its write tools on.
+    g_web_edit: bool = false,
+    /// Process-wide gauge sampler gate: started by `server.zig`, poked by `scheduler.zig` on work wake.
+    gauge_sampler: GaugeSampler = .{},
 };
 
 pub const state_cell = shared_cell.SharedOwned(.host, SharedState, "server_state", .{});
@@ -145,41 +161,6 @@ pub fn setContinueAfterThought(on: bool) void {
 pub fn continueAfterThought() bool {
     return shared().continue_after_thought.load(.monotonic);
 }
-
-/// Optional global API key (`--api-key`). When set, every NON-LOOPBACK request
-/// (i.e. from another machine over the network) except the `/health` probe and
-/// CORS preflight requires the key — the OpenAI/Anthropic APIs AND the
-/// metrics feed. Loopback (127.0.0.0/8, ::1) is TRUSTED and
-/// exempt, so the local app + a local browser keep working with no credentials;
-/// the key protects the surface that actually matters — network exposure
-/// (`--host 0.0.0.0`). Accepted as `Authorization: Bearer <key>`, `x-api-key:
-/// <key>` (Anthropic), HTTP Basic (browser pages — the key is the password), or
-/// an `?api_key=` / `?key=` query param. null ⇒ fully open (default, unchanged).
-pub var g_api_key: ?[]const u8 = null;
-
-/// `--api-key-strict`: drop the loopback exemption, so the key is required
-/// from 127.0.0.1 too (`/health` and CORS preflight stay open). For hosts
-/// where localhost is NOT one trust domain — an embedding application that
-/// generates a fresh key per start wants "only the process holding the key
-/// can drive inference", and loopback exemption made any local process (and
-/// any browser page via a simple no-preflight POST) a key holder. No effect
-/// unless `--api-key` or `--admin-key` is set.
-pub var g_api_key_strict: bool = false;
-
-/// Optional admin-only key (`--admin-key` / `--admin-key-env`). When set without
-/// `--api-key`, inference and read-only routes stay open on the LAN while admin,
-/// state-mutating, and network-reaching routes (`/v1/settings`, `/v1/downloads`,
-/// `/v1/models/loop/*`, `/v1/load-model`, `/v1/unload-model`, `/v1/models/rescan`,
-/// `/v1/prefix-cache*`, `/v1/slots/cancel`, `/metrics/enable`, `/v1/update`,
-/// `/v1/tools`) require this key from non-loopback peers (or all peers with
-/// `--api-key-strict`), unlocking remote downloads and admin from another Mac.
-/// When both `--api-key` and `--admin-key` are set, inference routes accept either
-/// key while admin routes require `--admin-key`.
-pub var g_admin_key: ?[]const u8 = null;
-
-/// The bind `serve` listens on; `/v1/update` checks the page's Origin against it.
-pub var listen_host: []const u8 = default_host;
-pub var listen_port: u16 = default_port;
 
 pub const default_port: u16 = @import("default_port.zig").port;
 
@@ -213,38 +194,32 @@ pub fn normalizeOwnLocalHost(raw: []const u8, buf: []u8) ?[]const u8 {
     return buf[0 .. base.len + suffix.len];
 }
 
-var own_local_host_state = std.atomic.Value(u8).init(0);
-var own_local_host_buf: [128]u8 = undefined;
-var own_local_host_len: usize = 0;
-
 /// This Mac's own mDNS `.local` hostname (e.g. `"msmax.local"`), resolved once via
 /// `posix.gethostname` without blocking or shelling out. Null if unavailable.
 pub fn ownLocalHost() ?[]const u8 {
+    const st = shared();
     while (true) {
-        switch (own_local_host_state.load(.acquire)) {
-            2 => return if (own_local_host_len > 0) own_local_host_buf[0..own_local_host_len] else null,
+        switch (st.own_local_host_state.load(.acquire)) {
+            2 => return if (st.own_local_host_len > 0) st.own_local_host_buf[0..st.own_local_host_len] else null,
             1 => std.atomic.spinLoopHint(),
             else => {
-                if (own_local_host_state.cmpxchgStrong(0, 1, .acq_rel, .acquire) != null) continue;
+                if (st.own_local_host_state.cmpxchgStrong(0, 1, .acq_rel, .acquire) != null) continue;
                 var raw_buf: [std.posix.HOST_NAME_MAX]u8 = @splat(0);
                 if (std.posix.gethostname(&raw_buf)) |raw| {
-                    if (normalizeOwnLocalHost(raw, &own_local_host_buf)) |norm| {
-                        own_local_host_len = norm.len;
+                    if (normalizeOwnLocalHost(raw, &st.own_local_host_buf)) |norm| {
+                        st.own_local_host_len = norm.len;
                     } else {
-                        own_local_host_len = 0;
+                        st.own_local_host_len = 0;
                     }
                 } else |_| {
-                    own_local_host_len = 0;
+                    st.own_local_host_len = 0;
                 }
-                own_local_host_state.store(2, .release);
-                return if (own_local_host_len > 0) own_local_host_buf[0..own_local_host_len] else null;
+                st.own_local_host_state.store(2, .release);
+                return if (st.own_local_host_len > 0) st.own_local_host_buf[0..st.own_local_host_len] else null;
             },
         }
     }
 }
-
-/// Explicit `--mcp-root <dir>` CLI flag value (null when not passed on the command line).
-pub var mcp_root_flag: ?[]const u8 = null;
 
 pub fn setBoardEnabled(on: ?bool) void {
     shared().board_enabled_file.store(if (on) |v| @intFromBool(v) else board_unset_u8, .monotonic);
@@ -276,14 +251,16 @@ pub fn boardDefaultMaxTurns() u16 {
     return if (v == board_unset_u16) model_settings.default_board_max_turns else v;
 }
 
-pub const default_thinking_watchdog_chars = runtime_state.default_thinking_watchdog_chars;
+pub const default_thinking_watchdog_chars = @import("mcp_types.zig").default_thinking_watchdog_chars;
 
 pub fn setBoardThinkingWatchdogChars(chars: ?usize) void {
-    runtime_state.shared().thinking_watchdog_chars.store(chars orelse default_thinking_watchdog_chars, .monotonic);
+    const val = chars orelse default_thinking_watchdog_chars;
+    @import("mcp_types.zig").thinking_watchdog_cell.get().store(val, .monotonic);
+    runtime_state.shared().thinking_watchdog_chars.store(val, .monotonic);
 }
 
 pub fn boardThinkingWatchdogChars() usize {
-    return runtime_state.shared().thinking_watchdog_chars.load(.monotonic);
+    return @import("mcp_types.zig").thinking_watchdog_cell.get().load(.monotonic);
 }
 
 pub fn setBoardDefaultAccess(access: ?model_settings.BoardAccess) void {
@@ -331,10 +308,6 @@ pub fn applyBoardSettings(io: std.Io, board: model_settings.Board) void {
     setBoardThinkingWatchdogChars(board.thinking_watchdog_chars);
     setBoardDefaultAccess(board.default_access);
 }
-
-/// `--edit on|off`: whether a new chat on the page starts with its write tools on. Each chat's
-/// Edit chip then switches them for itself.
-pub var g_web_edit: bool = false;
 
 /// Numeric slot diagnostics cross to error mapping only on this connection's thread.
 pub const SlotRefusals = struct {
@@ -557,9 +530,6 @@ pub const GaugeSampler = struct {
         return !self.stop_flag.load(.acquire);
     }
 };
-
-/// Process-wide gauge sampler gate: started by `server.zig`, poked by `scheduler.zig` on work wake.
-pub var gauge_sampler: GaugeSampler = .{};
 
 test "gauge sampler policy: samples at 2 s while active, cooled down, or scraped, and parks once idle" {
     const t = std.testing;

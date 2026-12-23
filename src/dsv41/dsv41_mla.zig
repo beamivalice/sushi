@@ -77,7 +77,7 @@ pub fn indexStreamTileMin(cfg: *const Config, act: mlx.mlx_dtype) usize {
 pub const AttnCtx = types.AttnCtx;
 
 fn tapInput(ctx: AttnCtx, layer: usize, kind: TapId, x: A) !void {
-    if (ctx.tap) |t| try t.input(t.ctx, layer, kind, x);
+    if (ctx.tap) |t| try t.callInput(layer, kind, x);
 }
 
 fn qatIf(sc: *Scope, ctx: AttnCtx, x: A, mode: qat_mod.Qat, group: usize) !A {
@@ -2671,9 +2671,9 @@ test "dsv41 attnInWideShared: respects DENSE_I8_FAST_MIN_ROWS (rows=24)" {
             .tap = null,
             .profile = null,
         };
-        const c0 = exl3.kernels.dense_i8_decode_calls;
+        const c0 = exl3.kernels.denseI8DecodeCallsPtr().*;
         _ = try attnQuery(&sc, ctx, &ly, h, NARROW_ROWS);
-        try testing.expectEqual(c0, exl3.kernels.dense_i8_decode_calls);
+        try testing.expectEqual(c0, exl3.kernels.denseI8DecodeCallsPtr().*);
     }
 }
 

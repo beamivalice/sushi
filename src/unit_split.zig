@@ -7,20 +7,24 @@
 //! domain units for domain-owned cells), while legacy `Shared` cells remain owned by `.host`
 //! (omitting `sushi_unit` so `shared_cell.in_unit == false`).
 //!
-//! When `-Dunits=false` or `builtin.is_test`, all cross-unit flags are `false` and every wrapper
-//! compiles to a direct local call with zero overhead (so white-box tests never split unit-private
-//! fault injectors or counters), while `call_metallib_extern` lets GPU test binaries and
-//! `sushi-ubench` link the single precompiled stateless `metallib_resolve_test.o`.
+//! When `-Dunits=false`, all cross-unit flags are `false` and every wrapper compiles to a direct
+//! local call with zero overhead. Under `-Dunits=true`, test roots (`current == .host`) link the
+//! shared `*_test.o` unit set (`test_seams = true`) while keeping inline-tested domains local via
+//! `build_options.unit_local_<domain>`.
 const root = @import("root");
-const builtin = @import("builtin");
 const std = @import("std");
 const build_options = @import("build_options");
 
 pub const Unit = enum {
     monolithic,
     shared_cells,
+    text_chat,
     host,
-    engine,
+    host_cli_ops,
+    mcp,
+    scheduler,
+    model_load_billing,
+    trunk_kld,
     engram,
     media,
     server_api,
@@ -47,7 +51,7 @@ fn optBool(comptime name: []const u8, comptime default: bool) bool {
     return if (@hasDecl(build_options, name)) @field(build_options, name) else default;
 }
 
-pub const units_enabled: bool = optBool("units", false) and !builtin.is_test;
+pub const units_enabled: bool = optBool("units", false);
 
 pub const current: Unit = if (!units_enabled)
     .monolithic
@@ -56,6 +60,19 @@ else if (@hasDecl(root, "sushi_unit"))
 else
     .host;
 
+/// True when `u`'s implementation lives inside this compile unit (owning `SharedOwned(u, ...)`
+/// cells and dispatching locally instead of via `@extern`).
+///
+/// Under `-Dunits=false`, every unit is local. Under `-Dunits=true`, standalone `.o` units own
+/// only themselves, while test roots (`current == .host`) can keep specific inline-tested domains
+/// local via `build_options.unit_local_<domain>` while linking shared `*_test.o` units for the rest.
+pub fn isLocal(comptime u: Unit) bool {
+    if (!units_enabled) return true;
+    if (current == u) return true;
+    if (current == .host) return optBool("unit_local_" ++ @tagName(u), false);
+    return false;
+}
+
 pub const is_bento: bool = units_enabled and (current == .bento or std.mem.startsWith(u8, @tagName(current), "bento_"));
 
 /// True when this compile unit (`bento_tune.o`) exports `sushi_bento_tune_run`.
@@ -63,59 +80,99 @@ pub const export_bento_tune: bool = units_enabled and current == .bento_tune;
 
 /// True when this compile unit calls `bento_codecs.o` via C-ABI `extern` symbols
 /// (`sushi_bento_codecs_*`) instead of compiling heavy GPU/quantization codec bodies locally.
-pub const call_bento_codecs_extern: bool = units_enabled and current != .bento_codecs;
+pub const call_bento_codecs_extern: bool = units_enabled and !isLocal(.bento_codecs);
 
 /// True when this compile unit (`bento_codecs.o`) exports `sushi_bento_codecs_*` C-ABI symbols.
 pub const export_bento_codecs: bool = units_enabled and current == .bento_codecs;
 
 /// True when this compile unit calls Cooler via C-ABI `extern` symbols (`sushi_cooler_*`)
 /// instead of compiling Cooler implementation bodies locally.
-pub const call_cooler_extern: bool = units_enabled and current != .cooler;
+pub const call_cooler_extern: bool = units_enabled and !isLocal(.cooler);
 
 /// True when this compile unit exports Cooler C-ABI symbols (`sushi_cooler_*`).
-pub const export_cooler: bool = units_enabled and current == .cooler;
+pub const export_cooler: bool = units_enabled and isLocal(.cooler);
 
 /// True when this compile unit calls Trellis via C-ABI `extern` symbols (`sushi_trellis_*`)
 /// instead of compiling Trellis implementation bodies locally.
-pub const call_trellis_extern: bool = units_enabled and current != .trellis;
+pub const call_trellis_extern: bool = units_enabled and !isLocal(.trellis);
 
 /// True when this compile unit exports Trellis C-ABI symbols (`sushi_trellis_*`).
 pub const export_trellis: bool = units_enabled and current == .trellis;
 
-/// True when this compile unit (`host.o` or `server_api.o`) calls the arch-agnostic engine via
-/// C-ABI `extern` symbols (`sushi_engine_*`) instead of compiling engine bodies locally.
-pub const call_engine_extern: bool = units_enabled and (current == .host or current == .server_api);
+/// Non-arch, non-bento callers of `scheduler.o` (`sushi_scheduler_*`).
+/// CRITICAL: `bento` links `qwen4*.o`, `dsv41*.o`, `engram.o`, `cooler.o`, `trellis.o`,
+/// `text_chat.o`, and `shared_cells.o` WITHOUT `scheduler.o`, `model_load_billing.o`, or
+/// `trunk_kld.o` — NEVER express these flags as `current != .<unit>`.
+pub const call_scheduler_extern: bool = units_enabled and (current == .host or current == .host_cli_ops or current == .server_api or current == .model_load_billing or current == .trunk_kld) and !isLocal(.scheduler);
 
-/// True when this compile unit (`engine.o`) exports engine C-ABI symbols (`sushi_engine_*`).
-pub const export_engine: bool = units_enabled and current == .engine;
+/// True when this compile unit (`scheduler.o`) exports `sushi_scheduler_*` C-ABI symbols.
+pub const export_scheduler: bool = units_enabled and current == .scheduler;
+
+/// Non-arch, non-bento callers of `model_load_billing.o` (`sushi_mlb_*`).
+pub const call_model_load_billing_extern: bool = units_enabled and (current == .host or current == .host_cli_ops or current == .server_api or current == .scheduler or current == .trunk_kld) and !isLocal(.model_load_billing);
+
+/// True when this compile unit (`model_load_billing.o`) exports `sushi_mlb_*` C-ABI symbols.
+pub const export_model_load_billing: bool = units_enabled and current == .model_load_billing;
+
+/// Non-arch, non-bento callers of `trunk_kld.o` (`sushi_trunk_kld_*`).
+pub const call_trunk_kld_extern: bool = units_enabled and (current == .host or current == .host_cli_ops or current == .server_api or current == .scheduler or current == .model_load_billing) and !isLocal(.trunk_kld);
+
+/// True when this compile unit (`trunk_kld.o`) exports `sushi_trunk_kld_*` C-ABI symbols.
+pub const export_trunk_kld: bool = units_enabled and current == .trunk_kld;
+
+/// Compatibility alias for `src/server.zig` (`host_http.o` / `host_cli_ops.o` / `server_api.o` calling scheduler/engine C-ABI).
+pub const call_engine_extern: bool = units_enabled and (current == .host or current == .host_cli_ops or current == .server_api) and !isLocal(.scheduler);
 
 /// True when this compile unit calls Engram / EngramStore via C-ABI `extern` symbols
 /// (`sushi_engram_*`, `sushi_engram_store_*`) instead of compiling `src/engram.zig` /
 /// `src/engram_store.zig` locally.
-pub const call_engram_extern: bool = units_enabled and current != .engram;
+pub const call_engram_extern: bool = units_enabled and !isLocal(.engram);
 
-/// True when this compile unit (`engram.o`) exports Engram C-ABI symbols.
-pub const export_engram: bool = units_enabled and current == .engram;
+/// True when this compile unit (`engram.o` or a test binary keeping `engram` local) exports Engram C-ABI symbols.
+pub const export_engram: bool = units_enabled and isLocal(.engram);
 
 /// True when this compile unit calls Media / Vision / VisionQueue via C-ABI `extern` symbols
 /// (`sushi_media_*`) instead of compiling `src/request_media.zig`, `src/vision.zig`, and
 /// `src/vision_queue.zig` locally.
-pub const call_media_extern: bool = units_enabled and current != .media;
+pub const call_media_extern: bool = units_enabled and !isLocal(.media);
 
-/// True when this compile unit (`media.o`) exports Media / Vision / VisionQueue C-ABI symbols.
-pub const export_media: bool = units_enabled and current == .media;
+/// True when this compile unit (`media.o` or a test binary keeping `media` local) exports Media C-ABI symbols.
+pub const export_media: bool = units_enabled and isLocal(.media);
 
 /// True when this compile unit (`host.o`) calls HTTP/WebUI API handlers in `server_api.o` via
 /// C-ABI `extern` symbols (`sushi_server_api_*`) instead of compiling those 7 files locally.
-pub const call_server_api_extern: bool = units_enabled and current != .server_api;
+pub const call_server_api_extern: bool = units_enabled and !isLocal(.server_api);
 
 /// True when this compile unit (`server_api.o`) exports HTTP/WebUI API C-ABI symbols.
 pub const export_server_api: bool = units_enabled and current == .server_api;
 
-/// True when this compile unit (`server_api.o`) calls host-owned updater/downloader hooks
-/// (`sushi_host_api_*`) in `host.o` instead of compiling `update.zig`, `pack_update.zig`, or
-/// `loop_download.zig` locally.
-pub const call_host_extern: bool = units_enabled and current == .server_api;
+/// True when this compile unit (`server_api.o` or `host_cli_ops.o`) calls host-owned updater,
+/// downloader, completion, or `std.http.Client` / TLS bridge hooks (`sushi_host_api_*`,
+/// `sushi_host_http_*`) in `host_http.o` instead of compiling those bodies locally.
+pub const call_host_extern: bool = units_enabled and (current == .server_api or current == .host_cli_ops);
+
+/// True when this compile unit calls CLI/REPL/bench/downloads/launch/repack operations in
+/// `host_cli_ops.o` via C-ABI `extern` symbols (`sushi_link_cli_ops_entry`) instead of
+/// compiling them locally.
+pub const call_cli_ops_extern: bool = units_enabled and !isLocal(.host_cli_ops);
+
+/// True when this compile unit (`host_cli_ops.o`) exports `sushi_cli_ops_entry`.
+pub const export_cli_ops: bool = units_enabled and current == .host_cli_ops;
+
+/// True when this compile unit calls MCP stdio/HTTP/board/worker operations in `mcp.o` via
+/// C-ABI `extern` symbols (`sushi_link_mcp_entry`) instead of compiling `src/mcp/*` locally.
+pub const call_mcp_extern: bool = units_enabled and !isLocal(.mcp);
+
+/// True when this compile unit (`mcp.o`) exports `sushi_mcp_entry`.
+pub const export_mcp: bool = units_enabled and current == .mcp;
+
+/// True when this compile unit calls pure-CPU `text_chat.o` via C-ABI `extern` symbols
+/// (`sushi_text_chat_*`) instead of compiling `text/tokenizer*`, `template/*`, `chat.zig`,
+/// `text/json_grammar*`, `tool_calls/*`, `reply*`, or `<arch>_chat.zig` bodies locally.
+pub const call_text_chat_extern: bool = units_enabled and !isLocal(.text_chat);
+
+/// True when this compile unit (`text_chat.o`) exports `sushi_text_chat_*` C-ABI symbols.
+pub const export_text_chat: bool = units_enabled and current == .text_chat;
 
 /// True when a test binary or `sushi-ubench` links precompiled `metallib_resolve_test.o`.
 pub const call_metallib_extern: bool = optBool("unit_extern_metallib", false);

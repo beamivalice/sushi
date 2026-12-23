@@ -11,7 +11,7 @@ const Ctx = trunk.ForwardCtx;
 
 pub const Hooks = struct {
     pub const Draft = mtp.Draft;
-    pub const row_grammar = @import("../text/row_grammar.zig");
+    pub const row_grammar = @import("../text_chat.zig").row_grammar;
     pub const max_verify_rows: u8 = mtp.max_rows;
     pub const copy_narrow: usize = mtp.depth;
     pub const meter_env: [:0]const u8 = "SUSHI_MISTRAL5_MTP_STAGE_TIMES";

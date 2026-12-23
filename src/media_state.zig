@@ -7,7 +7,7 @@ const std = @import("std");
 const shared_cell = @import("shared_cell.zig");
 const log = @import("log.zig");
 const model_mod = @import("model.zig");
-const chat_mod = @import("chat.zig");
+const chat_mod = @import("text_chat.zig").chat;
 
 /// Most image decodes that run at once, and so most decoded images the host holds for one request.
 pub const decode_workers: usize = 8;

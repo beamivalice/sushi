@@ -100,7 +100,7 @@ test "a model type resolves to the arch that claims it" {
 
 test "every enabled arch declares the operations the dispatch files call" {
     inline for (tags) |t| {
-        inline for (.{ "model_types", "Config", "Model", "packs", "flags", "sched", "chat", "init", "deinit", "resetCache", "warmup", "forward", "lmHeadForDraft", "ownsModuleDecodeState", "expertStream" }) |decl| {
+        inline for (.{ "model_types", "Config", "Model", "packs", "flags", "sched", "init", "deinit", "resetCache", "warmup", "forward", "lmHeadForDraft", "ownsModuleDecodeState", "expertStream" }) |decl| {
             if (!@hasDecl(Mod(t), decl)) @compileError(@tagName(t) ++ "/arch.zig lacks " ++ decl);
         }
     }
@@ -114,13 +114,17 @@ test "every enabled arch declares the operations the dispatch files call" {
 test "an arch's registry line names its chat face's model types" {
     inline for (tags) |t| {
         const line = registry.lineModelTypes(t);
-        try std.testing.expectEqual(Mod(t).chat.model_types.len, line.len);
-        for (Mod(t).chat.model_types, line) |a, b| try std.testing.expectEqualStrings(a, b);
+        const chat_types = registry.Chat(t).model_types;
+        try std.testing.expectEqual(chat_types.len, line.len);
+        for (chat_types, line) |a, b| try std.testing.expectEqualStrings(a, b);
     }
 }
 
-test "an arch's chat face is the one its arch.zig re-exports" {
-    inline for (tags) |t| try std.testing.expect(Mod(t).chat == registry.Chat(t));
+test "an arch's chat face matches its arch.zig model types" {
+    inline for (tags) |t| {
+        try std.testing.expectEqual(Mod(t).model_types.len, registry.Chat(t).model_types.len);
+        for (Mod(t).model_types, registry.Chat(t).model_types) |a, b| try std.testing.expectEqualStrings(a, b);
+    }
 }
 
 test "served model types list each enabled arch's types once" {

@@ -145,7 +145,7 @@ pub fn gemmSortedOrdered(
     var out = mlx.mlx_array_new();
     errdefer _ = mlx.mlx_array_free(out);
     try mlx.check(mlx.mlx_vector_array_get(&out, ov, 0));
-    if (@import("builtin").is_test) {
+    if (@import("build_options").test_seams) {
         calls += 1;
         if (order == .pack and into != null) kernels.pack_i8_into_windows += @intCast(tab.nwin);
     }

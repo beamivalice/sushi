@@ -840,9 +840,9 @@ test "step5 stq: 17..32-row applyStored and applyWith route through projectRowsI
 
     // Verify clean chunked BF16/SIMD fallback when INT8 prefill is disabled (0 BadTrellisShape).
     if (on_nax) {
-        const prev_i8 = exl3.kernels.int8_prefill_force;
-        exl3.kernels.int8_prefill_force = false;
-        defer exl3.kernels.int8_prefill_force = prev_i8;
+        const prev_i8 = exl3.kernels.int8PrefillForcePtr().*;
+        exl3.kernels.int8PrefillForcePtr().* = false;
+        defer exl3.kernels.int8PrefillForcePtr().* = prev_i8;
         for ([_]usize{ 17, 24, 32 }) |m| {
             var mo: Ops = .{ .s = s };
             defer mo.deinit();

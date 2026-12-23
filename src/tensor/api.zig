@@ -7,7 +7,7 @@
 //! `engine.active` intercept flags) while keeping nominal handle compatibility (`Arr`, `Stream`,
 //! `Dtype`) with shared runtime boundaries (`trunk.zig`, `model_weights.zig`, `exl3/`, `kv_cache.zig`).
 const std = @import("std");
-const builtin = @import("builtin");
+const build_options = @import("build_options");
 const metal = @import("../metal.zig");
 const core = @import("core.zig");
 const dtype_rule = @import("dtype_rule.zig");
@@ -61,7 +61,7 @@ fn testNoGpuEnv() bool {
 
 /// True when Metal GPU is unavailable (or disabled in tests via `SUSHI_TEST_NO_GPU`).
 pub fn noGpuBackend() bool {
-    if (builtin.is_test and testNoGpuEnv()) return true;
+    if (build_options.test_seams and testNoGpuEnv()) return true;
     _ = metal.device() catch return true;
     return false;
 }

@@ -1460,7 +1460,7 @@ pub fn OffloadEngine(comptime Rt: type) type {
                     rt.slot_req_gen[i] = gen;
                     rt.manager.beginRequest(slot, gen, null) catch |e| {
                         rt.slot_free[i] = true;
-                        if (!@import("builtin").is_test) {
+                        if (!@import("build_options").test_seams) {
                             @import("../log.zig").err("[kv-offload] beginRequest(slot={d}, gen={d}, dir={s}) failed: {s}\n", .{
                                 slot, gen, rt.manager.opts.dir orelse "<none>", @errorName(e),
                             });

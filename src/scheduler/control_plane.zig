@@ -7,7 +7,7 @@ const std = @import("std");
 const shared_cell = @import("../shared_cell.zig");
 const arch_handle = @import("../arch/handle.zig");
 const cache_stats = @import("../cache_stats.zig");
-const chat_mod = @import("../chat.zig");
+const chat_mod = @import("../text_chat.zig").chat;
 const catalog_mod = @import("../checkpoint_catalog.zig");
 const disk_placement = @import("../disk_placement.zig");
 const err_name = @import("../err_name.zig");
@@ -20,7 +20,7 @@ const model_registry_mod = @import("../model_registry.zig");
 const prefix_cache_mod = @import("../prefix_cache.zig");
 const sched_policy = @import("../sched_policy.zig");
 const services_mod = @import("services.zig");
-const tokenizer_mod = @import("../text/tokenizer.zig");
+const tokenizer_mod = @import("../text_chat.zig").tokenizer;
 const trunk = @import("../trunk.zig");
 const expectError = @import("../test_expect.zig").expectError;
 
@@ -630,7 +630,7 @@ pub const SharedState = struct {
     gpu_warm_secs: u32 = 60,
     gpu_warm_tick_ns: u64 = sched_policy.GPU_WARM_TICK_NS,
 };
-pub const state_cell = shared_cell.SharedOwned(.engine, SharedState, "control_plane_state", .{});
+pub const state_cell = shared_cell.SharedOwned(.scheduler, SharedState, "control_plane_state", .{});
 pub inline fn shared() *SharedState {
     return state_cell.get();
 }

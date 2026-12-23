@@ -46,7 +46,7 @@ pub inline fn shared() *SharedState {
 var now_for_test: ?u64 = null;
 
 pub fn now() u64 {
-    if (@import("builtin").is_test) if (now_for_test) |t| return t;
+    if (@import("build_options").test_seams) if (now_for_test) |t| return t;
     var t: std.c.timespec = undefined;
     _ = std.c.clock_gettime(.MONOTONIC, &t);
     return @as(u64, @intCast(t.sec)) * std.time.ns_per_s + @as(u64, @intCast(t.nsec));

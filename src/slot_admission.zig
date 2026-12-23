@@ -13,7 +13,7 @@ const LoadedModel = model_registry_mod.LoadedModel;
 const prefill_plan = @import("prefill_plan.zig");
 const testing = std.testing;
 const scheduler_state = @import("scheduler/state.zig");
-const scheduler_mod = @import("module_root").engine_backend.scheduler;
+const scheduler_mod = @import("module_root").scheduler_backend.scheduler;
 const mtp_policy = @import("mtp_policy.zig");
 const services_mod = @import("scheduler/services.zig");
 const Scheduler = scheduler_state.Scheduler;
@@ -21,7 +21,9 @@ const Slot = scheduler_state.Slot;
 const submitTestScheduler = scheduler_state.submitTestScheduler;
 const sched = @import("arch/sched.zig");
 const sched_policy = @import("sched_policy.zig");
-const static_bill = @import("billing/static_bill.zig");
+const split = @import("unit_split.zig");
+const mlb_call = @import("model_load_billing_call.zig");
+const billing_ledger = @import("billing/ledger.zig");
 const forward_refusal_mod = @import("forward_refusal.zig");
 const prefix_cache_mod = @import("prefix_cache.zig");
 const prefix_cache_index = @import("prefix_cache_index.zig");
@@ -44,9 +46,12 @@ pub fn postEvictionPrefillChunk(admitted: u32, reasked: u32) PostEvictionWidth {
 /// The growth a request commits once the eviction pass re-asked its width: the cache it reserves at the width it runs
 /// (`bills.admissionCommitBytes`), re-priced where the re-ask moved the width or the request restores a cache (the admitted
 /// commit priced a cold one: a restore's decode regrow starts from the capacity it holds).
-pub fn growthCommitAt(cfg: *const model_mod.ModelConfig, prompt_len: usize, max_tokens: u32, kv_bits: u64, admitted_commit: u64, decision: PostEvictionWidth, warm: @import("billing/policy.zig").WarmPrefix) u64 {
+pub fn growthCommitAt(cfg: *const model_mod.ModelConfig, prompt_len: usize, max_tokens: u32, kv_bits: u64, admitted_commit: u64, decision: PostEvictionWidth, warm: billing_ledger.WarmPrefix) u64 {
     if (!decision.widened and !decision.moved and warm.matched_tokens == 0) return admitted_commit;
-    return @import("billing/ledger_plan.zig").admissionCommitBytes(cfg, prompt_len, max_tokens, kv_bits, decision.width, warm);
+    if (comptime split.call_model_load_billing_extern) {
+        return mlb_call.billingAdmissionCommitBytes(cfg, prompt_len, max_tokens, kv_bits, decision.width, warm);
+    }
+    return @import("module_root").model_load_billing_backend.billing_ledger_plan.admissionCommitBytes(cfg, prompt_len, max_tokens, kv_bits, decision.width, warm);
 }
 
 /// A GLM request whose prefix-cache checkpoints do not fit even with the hot cache evicted keeps
@@ -1051,15 +1056,23 @@ pub fn memoryAdmitFilter(sch: *Scheduler, admit_idx: []const usize, admitted_out
         const cfg = s.model.config orelse continue;
         // A model with no handle is not loaded, except where a test's own bill hook stands in for the load.
         if (s.model.handle == null and numbers_fn == null) continue;
-        const policy = @import("billing/policy.zig");
-        const pricing = policy.priceAblation(@import("arch/handle.zig").requestAblated(&s.request));
-        defer policy.setPricingAblation(pricing);
+        const pricing = if (comptime split.call_model_load_billing_extern)
+            mlb_call.billingPriceAblation(@import("arch/handle.zig").requestAblated(&s.request))
+        else
+            @import("module_root").model_load_billing_backend.billing_policy.priceAblation(@import("arch/handle.zig").requestAblated(&s.request));
+        defer if (comptime split.call_model_load_billing_extern)
+            mlb_call.billingSetPricingAblation(pricing)
+        else
+            @import("module_root").model_load_billing_backend.billing_policy.setPricingAblation(pricing);
         domains[i] = cfg.static_ledger;
         if (cfg.static_ledger != null) {
             var protect: EntryIdSet = .{};
             defer protect.deinit(sch.allocator);
             protect.addLive(sch.allocator, sch, @intFromPtr(s.model)) catch {};
-            bills[i] = static_bill.holdBillProtecting(cfg, s.model, s.full_prompt.len, s.max_tokens, s.deferred_media, protect.items());
+            bills[i] = if (comptime split.call_model_load_billing_extern)
+                mlb_call.staticBillHoldBillProtecting(cfg, s.model, s.full_prompt.len, s.max_tokens, s.deferred_media, protect.items())
+            else
+                @import("module_root").model_load_billing_backend.static_bill.holdBillProtecting(cfg, s.model, s.full_prompt.len, s.max_tokens, s.deferred_media, protect.items());
         } else if (numbers_fn) |f| {
             bills[i] = f(cfg, s.full_prompt.len, s.max_tokens, s.cache.config, prefill_plan.visionPrefillUnchunked(s.vision_embeddings != null or s.deferred_media != null), s.enable_mtp);
         }
@@ -2294,7 +2307,7 @@ test "memoryAdmitCount holds static-ledger pending slot while a live sibling pro
         .checkout = null,
     });
     try l.reserve(.state, 4 * gb, null);
-    static_bill.syncParked(&lm);
+    @import("module_root").model_load_billing_backend.static_bill.syncParked(&lm);
 
     const StubBill = struct {
         fn numbers(_: *const ModelConfig, _: usize, _: u32, _: trunk.KVQuantConfig, _: bool, _: bool) MemoryBill {
@@ -2611,7 +2624,7 @@ test "admitPending: syncs static_bill parked ledger after flushDeferredEvicts" {
         _ = try hc.commit(&kv, &entry_toks, false);
     }
     try testing.expect(hc.entries.items[0].disk_dirty);
-    static_bill.syncParked(&model);
+    @import("module_root").model_load_billing_backend.static_bill.syncParked(&model);
     try testing.expect(l.of(.parked) > 0);
 
     const StubBill = struct {

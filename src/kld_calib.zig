@@ -4,6 +4,7 @@
 //! (`layer-major.json` binds the run, `windows.jsonl` commits a window once every file of its batch is synced).
 const std = @import("std");
 const builtin = @import("builtin");
+const build_options = @import("build_options");
 const io_util = @import("io_util.zig");
 const mlx = @import("tensor.zig");
 const fixture = @import("kld_fixture.zig");
@@ -43,7 +44,7 @@ fn isFullFsyncUnsupported(err: c_int) bool {
 }
 
 fn syncFd(fd: std.c.fd_t) bool {
-    if (comptime !builtin.is_test and @hasDecl(std.c.F, "FULLFSYNC")) {
+    if (comptime !build_options.test_seams and @hasDecl(std.c.F, "FULLFSYNC")) {
         while (true) {
             if (std.c.fcntl(fd, std.c.F.FULLFSYNC) == 0) return true;
             const err = std.c._errno().*;

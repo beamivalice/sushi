@@ -9,12 +9,12 @@ const model = @import("../model.zig");
 const model_parse = @import("../model_parse.zig");
 const model_weights = @import("../model_weights.zig");
 const api = @import("../tensor/api.zig");
-const chat = @import("../chat.zig");
+const chat = @import("../text_chat.zig").chat;
 const log = @import("../log.zig");
 const Ops = @import("../tensor_ops.zig").Ops;
 const vision_common = @import("../vision_common.zig");
 const arch_media = @import("../arch/media.zig");
-const tokenizer_mod = @import("../text/tokenizer.zig");
+const tokenizer_mod = @import("../text_chat.zig").tokenizer;
 const step5_config = @import("step5_config.zig");
 const step5_state = @import("step5_state.zig");
 const step5_vision = @import("step5_vision.zig");
@@ -783,14 +783,15 @@ pub fn decodeImageChecked(
 /// `arch/media.zig` image-decode seam; logs the underlying error cause instead of swallowing it silently.
 pub fn decodeImage(allocator: std.mem.Allocator, rgb: []const u8, src_h: u32, src_w: u32, vp: chat.VisionPreproc) ?chat.ImageData {
     return decodeImageChecked(allocator, rgb, src_h, src_w, vp) catch |err| {
-        if (!@import("builtin").is_test) log.err("step5: image decode failed ({d}x{d}): {t}\n", .{ src_w, src_h, err });
+        if (!@import("build_options").test_seams) log.err("step5: image decode failed ({d}x{d}): {t}\n", .{ src_w, src_h, err });
         return null;
     };
 }
 
 /// Release `step5_vl` `ModelConfig` for host/media tests (`arch/media.zig` `testConfig`).
 pub fn testConfig() model.ModelConfig {
-    return model_parse.parseConfigFromJson(std.testing.allocator, step5_fixtures.config) catch unreachable;
+    const a = if (@import("builtin").is_test) std.testing.allocator else std.heap.c_allocator;
+    return model_parse.parseConfigFromJson(a, step5_fixtures.config) catch unreachable;
 }
 
 test "step5 media: planPatches matches upstream Step3p7 / Step3VL sliding-window tiling" {
@@ -997,8 +998,7 @@ test "step5 media: expandImage wraps overview with <im_start>/<im_end> and place
     for (specials) |sp| {
         const key = try a.dupe(u8, sp[0]);
         errdefer a.free(key);
-        try tok.special_tokens.ensureUnusedCapacity(1);
-        tok.special_tokens.putAssumeCapacity(key, sp[1]);
+        try tok.addTestSpecial(key, sp[1]);
     }
 
     const Span = struct { kind: chat.MediaPart.Kind, start: usize, rows: usize, token_len: usize = 0 };
@@ -1101,8 +1101,7 @@ test "step5 media: detail low emits overview-only (169 rows) vs high/auto local 
     }) |sp| {
         const key = try a.dupe(u8, sp[0]);
         errdefer a.free(key);
-        try tok.special_tokens.ensureUnusedCapacity(1);
-        tok.special_tokens.putAssumeCapacity(key, sp[1]);
+        try tok.addTestSpecial(key, sp[1]);
     }
 
     const Span = struct { kind: chat.MediaPart.Kind, start: usize, rows: usize, token_len: usize = 0 };
@@ -1185,8 +1184,7 @@ test "step5 media: videoResize, normalizeChw, and expandVideo emit overview-only
     }) |sp| {
         const key = try a.dupe(u8, sp[0]);
         errdefer a.free(key);
-        try tok.special_tokens.ensureUnusedCapacity(1);
-        tok.special_tokens.putAssumeCapacity(key, sp[1]);
+        try tok.addTestSpecial(key, sp[1]);
     }
     var out: std.ArrayList(u32) = .empty;
     defer out.deinit(a);

@@ -8,6 +8,7 @@ const std = @import("std");
 const mlx = @import("tensor_host").tensor;
 const sources = @import("sushi_trellis_sources");
 const format = sources.format;
+const policy = sources.policy;
 const types = @import("types.zig");
 
 const Arr = mlx.mlx_array;
@@ -43,6 +44,7 @@ pub const Sigs = struct {
     pub const kernels_downLaneCoopWith = fn (Stream, Arr, Arr, Arr, bool) anyerror!Arr;
     pub const kernels_downLanePrepare = fn (Stream, Arr, Arr, Arr, Arr, Arr, Arr, c_int, c_int, c_int) anyerror!Arr;
     pub const kernels_finishIndexedAs = fn (Stream, Arr, Arr, Arr, Dt) anyerror!Arr;
+    pub const kernels_gemmGridYx = fn (c_int, c_int, c_int, c_int) bool;
     pub const kernels_fusedDispatchCount = fn () u32;
     pub const kernels_gemmNaxAvailable = fn () bool;
     pub const kernels_gemmNaxOn = fn () bool;
@@ -235,4 +237,13 @@ pub const Sigs = struct {
     pub const trunk_matmulThruBf16Swiglu = fn (Stream, Arr, types.Triple, types.Triple, format.Decode) anyerror!?Arr;
     pub const trunk_matmulThruBf16With = fn (Stream, Arr, Arr, Arr, Arr, format.Decode, bool, bool) anyerror!Arr;
     pub const trunk_sharedProject = fn (Stream, Arr, types.LinearShared, format.Decode, []Arr, bool) anyerror!bool;
+
+    // project_rows / rate_groups geometry predicates
+    pub const project_rows_columnRowsGeometry = fn (c_int, c_int, c_int, c_int, types.Mode) types.RowsGeom;
+    pub const project_rows_countedKernelFits = fn (types.RowsLaunch, types.RowsGeom, types.CountedKind, format.Codebook) bool;
+    pub const project_rows_dynRowsFits = fn (types.RowsLaunch, types.RowsGeom, format.Codebook) bool;
+    pub const project_rows_ropeKernelFits = fn (types.RowsLaunch, types.RowsGeom, format.Codebook) bool;
+    pub const rate_groups_foldLaunchCount = fn () usize;
+    pub const rate_groups_foldedCount = fn () usize;
+    pub const rate_groups_routedNaxPrecheck = fn (policy.DecodePolicy, c_int, c_int, c_int, c_int, bool, bool, bool) bool;
 };

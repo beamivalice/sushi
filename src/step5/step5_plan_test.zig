@@ -43,11 +43,11 @@ const Tiny = struct {
         defer a.free(path);
         const es = s orelse mlx.engine.stream();
         const was = mlx.engine.enabled;
-        const was_own = mlx.engine.own_weights;
+        const was_own = mlx.engine.ownWeights();
         mlx.engine.enabled = true;
-        mlx.engine.own_weights = true;
+        mlx.engine.setOwnWeights(true);
         defer {
-            mlx.engine.own_weights = was_own;
+            mlx.engine.setOwnWeights(was_own);
             mlx.engine.enabled = was;
         }
         const sc = mlx.engine.enter(es);
@@ -277,13 +277,13 @@ test "step5 plan: dry recording is fill-invariant and arena execution matches po
     try mlx.requireGpu();
     step5_held.releaseHeld();
     const was = mlx.engine.enabled;
-    const was_own = mlx.engine.own_weights;
+    const was_own = mlx.engine.ownWeights();
     defer {
-        mlx.engine.own_weights = was_own;
+        mlx.engine.setOwnWeights(was_own);
         test_support.restoreEngine(was);
     }
     mlx.engine.enabled = true;
-    mlx.engine.own_weights = true;
+    mlx.engine.setOwnWeights(true);
     defer {
         mlx.engine.close();
         mlx.engine.trim();
@@ -420,10 +420,10 @@ test "step5 plan: qkv_packed drops originals on GPU with kernels_on=false fallba
     // 1. GPU stream: qkv_packed is built in an owned region, originals q/k/v_proj.weight are dropped from `pack`,
     //    and `kernels_on=false` fallback still works via zero-copy slices.
     {
-        const was_own = mlx.engine.own_weights;
-        defer mlx.engine.own_weights = was_own;
+        const was_own = mlx.engine.ownWeights();
+        defer mlx.engine.setOwnWeights(was_own);
         mlx.engine.enabled = true;
-        mlx.engine.own_weights = true;
+        mlx.engine.setOwnWeights(true);
         defer {
             mlx.engine.close();
             mlx.engine.trim();
@@ -485,10 +485,10 @@ test "step5 plan: qkv_packed drops originals on GPU with kernels_on=false fallba
 
     // 2. Non-GPU stream: qkv_packed is NOT allocated and original q/k/v_proj.weight remain untouched in `pack`.
     {
-        const was_own = mlx.engine.own_weights;
-        defer mlx.engine.own_weights = was_own;
+        const was_own = mlx.engine.ownWeights();
+        defer mlx.engine.setOwnWeights(was_own);
         mlx.engine.enabled = true;
-        mlx.engine.own_weights = true;
+        mlx.engine.setOwnWeights(true);
         defer {
             mlx.engine.close();
             mlx.engine.trim();
@@ -856,13 +856,13 @@ test "R4P-05 step5_plan: runDraftLimit and runDraftBatch on KV mismatch run insi
     const step5_mtp = @import("step5_mtp.zig");
     step5_held.releaseHeld();
     const was = mlx.engine.enabled;
-    const was_own = mlx.engine.own_weights;
+    const was_own = mlx.engine.ownWeights();
     defer {
-        mlx.engine.own_weights = was_own;
+        mlx.engine.setOwnWeights(was_own);
         test_support.restoreEngine(was);
     }
     mlx.engine.enabled = true;
-    mlx.engine.own_weights = true;
+    mlx.engine.setOwnWeights(true);
     defer {
         mlx.engine.close();
         mlx.engine.trim();
@@ -924,7 +924,7 @@ test "R4P-05 step5_plan: runDraftLimit and runDraftBatch on KV mismatch run insi
     const prev_gate = core.poolGate();
     try core.closePool(.refuse);
     defer core.closePool(prev_gate) catch {};
-    const ref0 = core.pool_refusals;
+    const ref0 = core.testPtrs().pool_refusals.*;
 
     {
         const lent = m.lend(&req0);
@@ -936,7 +936,7 @@ test "R4P-05 step5_plan: runDraftLimit and runDraftBatch on KV mismatch run insi
     var batch_out: [2]step5_mtp.Draft = undefined;
     try step5_plan.runDraftBatch(m, &drafter, &.{ &req0, &req1 }, &.{ 5, 6 }, 1, &batch_out);
     defer for (&batch_out) |*b| b.deinit();
-    try testing.expectEqual(ref0, core.pool_refusals);
+    try testing.expectEqual(ref0, core.testPtrs().pool_refusals.*);
 }
 
 test "R4P-06 step5_plan: runSyncCommitted on KV mismatch and ids.len > verify_rows_max runs inside wide arena under sealed pool" {
@@ -944,13 +944,13 @@ test "R4P-06 step5_plan: runSyncCommitted on KV mismatch and ids.len > verify_ro
     const step5_mtp = @import("step5_mtp.zig");
     step5_held.releaseHeld();
     const was = mlx.engine.enabled;
-    const was_own = mlx.engine.own_weights;
+    const was_own = mlx.engine.ownWeights();
     defer {
-        mlx.engine.own_weights = was_own;
+        mlx.engine.setOwnWeights(was_own);
         test_support.restoreEngine(was);
     }
     mlx.engine.enabled = true;
-    mlx.engine.own_weights = true;
+    mlx.engine.setOwnWeights(true);
     defer {
         mlx.engine.close();
         mlx.engine.trim();
@@ -1019,11 +1019,11 @@ test "R4P-06 step5_plan: runSyncCommitted on KV mismatch and ids.len > verify_ro
     const prev_gate = core.poolGate();
     try core.closePool(.refuse);
     defer core.closePool(prev_gate) catch {};
-    const ref0 = core.pool_refusals;
+    const ref0 = core.testPtrs().pool_refusals.*;
 
     try step5_plan.runSyncCommitted(m, &drafter, mtp_kv, &.{ 1, 2 }, h2);
     try step5_plan.runSyncCommitted(m, &drafter, mtp_wide, wide_ids, h_wide);
-    try testing.expectEqual(ref0, core.pool_refusals);
+    try testing.expectEqual(ref0, core.testPtrs().pool_refusals.*);
 }
 
 test "R4P-09 step5_plan: envelopeKeyFor invalidates on expert_plan.pick_tolerance toggle" {
@@ -1066,13 +1066,13 @@ test "R5A-02c step5_plan: runDraftBatch falls back to serial when p.joined < 4 i
     const step5_mtp = @import("step5_mtp.zig");
     step5_held.releaseHeld();
     const was = mlx.engine.enabled;
-    const was_own = mlx.engine.own_weights;
+    const was_own = mlx.engine.ownWeights();
     defer {
-        mlx.engine.own_weights = was_own;
+        mlx.engine.setOwnWeights(was_own);
         test_support.restoreEngine(was);
     }
     mlx.engine.enabled = true;
-    mlx.engine.own_weights = true;
+    mlx.engine.setOwnWeights(true);
     defer {
         mlx.engine.close();
         mlx.engine.trim();
@@ -1131,13 +1131,13 @@ test "R5A-02c step5_plan: runDraftBatch falls back to serial when p.joined < 4 i
     const prev_gate = core.poolGate();
     try core.closePool(.refuse);
     defer core.closePool(prev_gate) catch {};
-    const ref0 = core.pool_refusals;
+    const ref0 = core.testPtrs().pool_refusals.*;
 
     var batch_out: [6]step5_mtp.Draft = undefined;
     const t1s = [_]u32{ 5, 6, 7, 8, 9, 10 };
     try step5_plan.runDraftBatch(m, &drafter, &ptrs, &t1s, drafter.num_layers, &batch_out);
     defer for (&batch_out) |*b| b.deinit();
-    try testing.expectEqual(ref0, core.pool_refusals);
+    try testing.expectEqual(ref0, core.testPtrs().pool_refusals.*);
 }
 
 test "tensor api: null/non-Cooler guards, unary/binary promotion, floor_divide, sumAxis, fastRope, and prefix_compat latch" {

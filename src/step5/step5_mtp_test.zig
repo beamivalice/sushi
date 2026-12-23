@@ -96,9 +96,9 @@ fn loadSafetensors(dir: []const u8, name: []const u8, s: mlx.mlx_stream) !model_
     defer testing.allocator.free(path);
     var w = model_weights.Weights.init(testing.allocator);
     errdefer w.deinit();
-    const was_own = mlx.engine.own_weights;
-    if (mlx.engine.active) mlx.engine.own_weights = true;
-    defer mlx.engine.own_weights = was_own;
+    const was_own = mlx.engine.ownWeights();
+    if (mlx.engine.active) mlx.engine.setOwnWeights(true);
+    defer mlx.engine.setOwnWeights(was_own);
     try model_weights.loadSafetensorsFile(testing.allocator, &w, path.ptr, s, true);
     return w;
 }
@@ -1314,7 +1314,7 @@ test "step5 mtp: end-to-end Cooler speculative rounds and grouped MTP-3 match se
 
         stage = "spec_full";
         {
-            var tok = @import("../text/tokenizer.zig").Tokenizer.initEmpty(a);
+            var tok = @import("../text_chat.zig").tokenizer.Tokenizer.initEmpty(a);
             defer tok.deinit();
             try cooler.xfm.resetCache();
             var gen = try @import("../prefill_job.zig").initWithOptions(
@@ -1356,7 +1356,7 @@ test "step5 mtp: end-to-end Cooler speculative rounds and grouped MTP-3 match se
         stage = "spec_accept_matrix";
         {
             const vocab = m.config.vocab_size;
-            var tok = @import("../text/tokenizer.zig").Tokenizer.initEmpty(a);
+            var tok = @import("../text_chat.zig").tokenizer.Tokenizer.initEmpty(a);
             defer tok.deinit();
             for ([_]usize{ 0, 1, 2, 3 }) |want_acc| {
                 try cooler.xfm.resetCache();
@@ -1407,7 +1407,7 @@ test "step5 mtp: end-to-end Cooler speculative rounds and grouped MTP-3 match se
         {
             const eos_tok = serial_greedy.items[3];
             const eos_idx = std.mem.indexOfScalar(u32, serial_greedy.items, eos_tok).?;
-            var tok = @import("../text/tokenizer.zig").Tokenizer.initEmpty(a);
+            var tok = @import("../text_chat.zig").tokenizer.Tokenizer.initEmpty(a);
             defer tok.deinit();
             try cooler.xfm.resetCache();
             var gen = try @import("../prefill_job.zig").initWithOptions(
@@ -1454,7 +1454,7 @@ test "step5 mtp: end-to-end Cooler speculative rounds and grouped MTP-3 match se
         defer turn.end();
         defer arch_handle.endRequest(&cooler.config);
         {
-            var tok = @import("../text/tokenizer.zig").Tokenizer.initEmpty(a);
+            var tok = @import("../text_chat.zig").tokenizer.Tokenizer.initEmpty(a);
             defer tok.deinit();
             try cooler.xfm.resetCache();
             var gen = try @import("../prefill_job.zig").initWithOptions(
@@ -1706,7 +1706,7 @@ test "step5 mtp: plain rounds pipeline without hidden save or 3-layer MTP sync, 
     const a = testing.allocator;
     const held = try step5_held.acquire(.bf16_mtp_resident);
     const dir = held.dir;
-    const Tokenizer = @import("../text/tokenizer.zig").Tokenizer;
+    const Tokenizer = @import("../text_chat.zig").tokenizer.Tokenizer;
     const io = std.Io.Threaded.global_single_threaded.io();
     const prompt_ids = try step5_contract.prompt(a, dir);
     defer a.free(prompt_ids);
@@ -1972,7 +1972,7 @@ test "step5 stq widthExact: every verify width 2..4 matches single-row serial de
         // Seeded: rows=1, rows=4, sweep, adaptive (.off) MUST all match serial seeded decode token-for-token!
         stage = "seeded_r1";
         {
-            var tok = @import("../text/tokenizer.zig").Tokenizer.initEmpty(a);
+            var tok = @import("../text_chat.zig").tokenizer.Tokenizer.initEmpty(a);
             defer tok.deinit();
             try cooler.xfm.resetCache();
             var gen = try @import("../prefill_job.zig").initWithOptions(

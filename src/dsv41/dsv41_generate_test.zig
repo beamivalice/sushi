@@ -2,12 +2,12 @@ const std = @import("std");
 const dsv41_state = @import("dsv41_state.zig");
 const mlx = @import("../tensor.zig");
 const trunk_mod = @import("../trunk.zig");
-const tokenizer_mod = @import("../text/tokenizer.zig");
+const tokenizer_mod = @import("../text_chat.zig").tokenizer;
 const model_mod = @import("../model.zig");
 const model_parse = @import("../model_parse.zig");
 const model_weights = @import("../model_weights.zig");
-const token_mask = @import("../text/token_mask.zig");
-const rp_mod = @import("../reasoning_protocol.zig");
+const token_mask = @import("../text_chat.zig").token_mask;
+const rp_mod = @import("../text_chat.zig").reasoning_protocol;
 const depth_bounds = @import("../mtp_depth_bounds.zig");
 const Trunk = trunk_mod.Trunk;
 const Tokenizer = tokenizer_mod.Tokenizer;
@@ -30,7 +30,7 @@ const prefill_plan = @import("../prefill_plan.zig");
 const CACHE_CLEAR_INTERVAL = prefill_plan.CACHE_CLEAR_INTERVAL;
 const sampler = @import("../sampler.zig");
 const SamplingParams = sampler.SamplingParams;
-const decode_constraints = @import("../text/decode_constraints.zig");
+const decode_constraints = @import("../text_chat.zig").decode_constraints;
 const mtp_plan = @import("../mtp_plan.zig");
 const spec_dispatch = @import("../arch/spec_dispatch.zig");
 const SpecDisableReason = mtp_plan.SpecDisableReason;
@@ -681,7 +681,7 @@ fn wideChunkProof(dir: []const u8, plans: []const []const usize, cache_bytes: u6
                 try testing.expectEqual(scope_was, mlx.engine.active);
                 try testing.expect(std.mem.indexOf(u8, said, name) != null);
                 // A refused launch is its own failure: the kernel arm it used stays on for the process.
-                try testing.expect(!@import("sushi_trellis").kernels.gemm_nax_failed);
+                try testing.expect(!@import("sushi_trellis").kernels.gemmNaxFailedPtr().*);
                 return;
             }
             const want = &wants.items[pi];
@@ -858,14 +858,13 @@ const grammar_test_schema =
 
 /// JSON bytes cycled over the tiny vocabulary (id 0 pad), `closer` spelling the reasoning close.
 fn grammarTestBytes(a: std.mem.Allocator, vocab: usize, closer: u32, eos: u32) !token_mask.TokenBytes {
-    var arena = std.heap.ArenaAllocator.init(a);
-    errdefer arena.deinit();
-    const bytes = try arena.allocator().alloc(?[]const u8, vocab);
+    const bytes = try a.alloc(?[]const u8, vocab);
+    defer a.free(bytes);
     const chars = "{}\":,abtruefals0123456789 -";
     for (bytes, 0..) |*b, i| b.* = if (i < 2) null else chars[(i - 2) % chars.len ..][0..1];
     bytes[closer] = rp_mod.BARE_THINK_CLOSER;
     bytes[eos] = null;
-    return token_mask.TokenBytes.init(arena, bytes, eos);
+    return token_mask.TokenBytes.init(a, bytes, eos);
 }
 
 const GrammarMode = union(enum) { serial, spark: ?DrafterDiag };
@@ -951,7 +950,8 @@ fn grammarRun(
         out.payload_from = span.token_index;
         lead = span.byte_offset;
     }
-    if (out.payload_from) |from| for (out.tokens.items[@min(from, out.tokens.items.len)..]) |t| try payload.appendSlice(a, tb.bytes[t] orelse "");
+    const tb_bytes = tb.bytesSlice();
+    if (out.payload_from) |from| for (out.tokens.items[@min(from, out.tokens.items.len)..]) |t| try payload.appendSlice(a, tb_bytes[t] orelse "");
     out.payload = try a.dupe(u8, payload.items[@min(lead, payload.items.len)..]);
     payload.deinit(a);
     return out;
@@ -2561,7 +2561,7 @@ test "dsv41 engine: STQ load without drafter, joined rows, NAX GEMM, sampled DSp
         fx.xfm.config.static_prefill_chunk = 0;
         const xfm = &fx.xfm;
         const m = fx.model();
-        try testing.expect(!@import("sushi_trellis").kernels.gemm_nax_failed);
+        try testing.expect(!@import("sushi_trellis").kernels.gemmNaxFailedPtr().*);
         try testing.expect(m.dspark != null);
         var phase: []const u8 = "the load";
         errdefer std.debug.print("failed at: {s}\n", .{phase});
@@ -3577,9 +3577,9 @@ test "dsv41 engine: a joined decode forward copies a request's rows out only at 
     const route_spec = m.route_spec;
     m.route_spec = false;
     defer m.route_spec = route_spec;
-    const hook = core.kernel_prof_hook;
-    core.kernel_prof_hook = true;
-    defer core.kernel_prof_hook = hook;
+    const hook = core.testPtrs().kernel_prof_hook.*;
+    core.testPtrs().kernel_prof_hook.* = true;
+    defer core.testPtrs().kernel_prof_hook.* = hook;
     const every = blk: {
         dsv41_forward.split_every_layer = true;
         defer dsv41_forward.split_every_layer = false;
@@ -4919,10 +4919,10 @@ test "dsv41 engine: a prompt's tokens and the logits after them do not depend on
         .{ .prompt = long, .widths = &.{ 16384, 8192, 4096, 2048, 1024, 512 }, .force_f16 = false },
         .{ .prompt = long[0..600], .widths = &.{ 1024, 129, 128, 127, 33 }, .force_f16 = true },
     };
-    const was_i8 = exl3.kernels.int8_prefill_force;
-    defer exl3.kernels.int8_prefill_force = was_i8;
+    const was_i8 = exl3.kernels.int8PrefillForcePtr().*;
+    defer exl3.kernels.int8PrefillForcePtr().* = was_i8;
     for (cases) |case| {
-        exl3.kernels.int8_prefill_force = if (case.force_f16) false else was_i8;
+        exl3.kernels.int8PrefillForcePtr().* = if (case.force_f16) false else was_i8;
         var want_tokens: std.ArrayList(u32) = .empty;
         defer want_tokens.deinit(a);
         var want_logits: std.ArrayList(f32) = .empty;
@@ -5191,7 +5191,7 @@ test "dsv41 generator: a chat prompt's snapshot sits before its last assistant o
     defer tok.deinit();
     // The last id of the vocabulary, which no prompt token below takes.
     const opener: u32 = @intCast(config.vocab_size - 1);
-    try tok.special_tokens.put(try a.dupe(u8, "<\u{ff5c}Assistant\u{ff5c}>"), opener);
+    try tok.addTestSpecial(try a.dupe(u8, "<\u{ff5c}Assistant\u{ff5c}>"), opener);
     const greedy = SamplingParams{ .temperature = 0.0 };
     const opts: Generator.InitOptions = .{ .skip_lazy_preforward = true, .ssm_checkpoint_stride = 16, .ssm_checkpoint_max = 4 };
 
@@ -6342,7 +6342,7 @@ test "dsv41 engine: a record of the live state picks only while the model runs t
 test "dsv41 engine: forwards and requests give the same bytes whatever the pool's buffers held: each one handed out, and the free ones, written over (DSV41_STQ_TINY)" {
     try mlx.requireGpu();
     const fx = try heldStq();
-    defer mlx.engine.poison.byte = null;
+    defer mlx.engine.poison.bytePtr().* = null;
     const a = testing.allocator;
     var buf: [48]u32 = undefined;
     const ids = fx.prompt(&buf);
@@ -6351,8 +6351,8 @@ test "dsv41 engine: forwards and requests give the same bytes whatever the pool'
         var clean = try greedyBytes(a, &fx.xfm, ids, cut[0], cut[1], 1, null);
         defer clean.deinit(a);
         for ([_]u8{ 0xFF, 0x7F }) |b| {
-            mlx.engine.poison.byte = b;
-            defer mlx.engine.poison.byte = null;
+            mlx.engine.poison.bytePtr().* = b;
+            defer mlx.engine.poison.bytePtr().* = null;
             var got = try greedyBytes(a, &fx.xfm, ids, cut[0], cut[1], 1, b);
             defer got.deinit(a);
             try testing.expectEqualSlices(u8, clean.items, got.items);
@@ -6367,8 +6367,8 @@ test "dsv41 engine: forwards and requests give the same bytes whatever the pool'
         var clean: std.ArrayList(u32) = .empty;
         defer clean.deinit(a);
         try engineIds(fx, &tok, prompt, 6, sampling, mode, &clean);
-        mlx.engine.poison.byte = 0xFF;
-        defer mlx.engine.poison.byte = null;
+        mlx.engine.poison.bytePtr().* = 0xFF;
+        defer mlx.engine.poison.bytePtr().* = null;
         try fx.xfm.resetCache();
         _ = mlx.engine.poison.free(0xFF);
         var got: std.ArrayList(u32) = .empty;
@@ -6423,15 +6423,15 @@ test "dsv41 engine: image spans cut at their edges and inside, a chunk of image 
         .{ .spans = &.{.{ 30, 40 }}, .cuts = &.{ 39, 40 } },
     };
     const fx = try heldStq();
-    defer mlx.engine.poison.byte = null;
+    defer mlx.engine.poison.bytePtr().* = null;
     var image = try ImageStandIn.give(a, fx);
     defer image.drop();
     try dsv41_warm.warmOwnImages(fx.model());
     for (cases) |c| {
         var clean = try imageSpanBytes(a, fx, image.rows, c.spans, c.cuts, 3);
         defer clean.deinit(a);
-        mlx.engine.poison.byte = 0xFF;
-        defer mlx.engine.poison.byte = null;
+        mlx.engine.poison.bytePtr().* = 0xFF;
+        defer mlx.engine.poison.bytePtr().* = null;
         var got = try imageSpanBytes(a, fx, image.rows, c.spans, c.cuts, 3);
         defer got.deinit(a);
         try testing.expectEqualSlices(u8, clean.items, got.items);
@@ -6955,7 +6955,7 @@ fn checkPlannedAblation(dir: []const u8, adaptive: bool) !void {
             }
             // Warm all three greedy-head PSOs before pool refusal / seal, then verify 0 late compiles.
             try dsv41_warm.warmOwnGreedyHead(m);
-            const pso_after_warm = core.pipelines;
+            const pso_after_warm = core.testPtrs().pipelines.*;
             const gate = core.poolGate();
             try core.closePool(.refuse);
             defer core.closePool(gate) catch {};
@@ -7028,7 +7028,7 @@ fn checkPlannedAblation(dir: []const u8, adaptive: bool) !void {
                 try mlx.check(mlx.mlx_array_eval(mpick));
                 try testing.expectEqual(mlx.mlx_dtype.uint32, mlx.mlx_array_dtype(mpick));
                 try testing.expectEqual(verify_ids.len, mlx.mlx_array_size(mpick));
-                try testing.expectEqual(pso_after_warm, core.pipelines);
+                try testing.expectEqual(pso_after_warm, core.testPtrs().pipelines.*);
                 const masked_data = mlx.mlx_array_data_uint32(mpick) orelse return error.TestUnexpectedResult;
                 for (0..verify_ids.len) |r| try testing.expect(masked_data[r] != unmasked_top0);
                 try dsv41_serving.dsv41FinishImpl(&fx.xfm, &vctx, 0);

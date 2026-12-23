@@ -2,66 +2,25 @@
 //! confined file reads, image viewing, and — when the user turns editing on — file writes.
 
 const std = @import("std");
-const regex = @import("text/regex.zig");
+const regex = @import("text_chat.zig").regex;
 const workspace_fs = @import("workspace_fs.zig");
+const http_head = @import("http_head.zig");
+const wft = @import("web_fetch_types.zig");
+const host_http_call = @import("host_http_call.zig");
 const expectError = @import("test_expect.zig").expectError;
 
 // ── Safety ──────────────────────────────────────────────────────────────
 
-pub const HostClass = enum { public, loopback, private, link_local, cgnat, multicast, unspecified, reserved };
-
-pub fn classifyIp4(b: [4]u8) HostClass {
-    return switch (b[0]) {
-        0 => .unspecified,
-        10 => .private,
-        127 => .loopback,
-        100 => if (b[1] & 0xC0 == 64) .cgnat else .public,
-        169 => if (b[1] == 254) .link_local else .public,
-        172 => if (b[1] & 0xF0 == 16) .private else .public,
-        192 => if (b[1] == 168) .private else if (b[1] == 0 and (b[2] == 0 or b[2] == 2)) .reserved else .public,
-        198 => if (b[1] & 0xFE == 18 or (b[1] == 51 and b[2] == 100)) .reserved else .public,
-        203 => if (b[1] == 0 and b[2] == 113) .reserved else .public,
-        224...239 => .multicast,
-        240...255 => .reserved,
-        else => .public,
-    };
-}
-
-pub fn classifyIp6(b: [16]u8) HostClass {
-    const zero: [16]u8 = @splat(0);
-    // IPv4-mapped, NAT64 and 6to4 carry an IPv4 destination: judge that one.
-    if (std.mem.eql(u8, b[0..10], zero[0..10]) and b[10] == 0xff and b[11] == 0xff) return classifyIp4(b[12..16].*);
-    if (std.mem.eql(u8, b[0..4], &.{ 0, 0x64, 0xff, 0x9b }) and std.mem.eql(u8, b[4..12], zero[4..12])) return classifyIp4(b[12..16].*);
-    if (b[0] == 0x20 and b[1] == 0x02) return classifyIp4(b[2..6].*);
-    if (std.mem.eql(u8, b[0..15], zero[0..15])) return if (b[15] == 1) .loopback else if (b[15] == 0) .unspecified else .reserved;
-    if (b[0] == 0xff) return .multicast;
-    if (b[0] == 0xfe and b[1] & 0xc0 == 0x80) return .link_local;
-    if (b[0] == 0xfe and b[1] & 0xc0 == 0xc0) return .private;
-    if (b[0] & 0xfe == 0xfc) return .private;
-    // Documentation and Teredo prefixes, then anything outside global unicast 2000::/3.
-    if (b[0] == 0x20 and b[1] == 0x01 and ((b[2] == 0x0d and b[3] == 0xb8) or (b[2] == 0 and b[3] == 0))) return .reserved;
-    if (b[0] & 0xe0 != 0x20) return .reserved;
-    return .public;
-}
-
-pub fn classifyAddress(a: std.Io.net.IpAddress) HostClass {
-    return switch (a) {
-        .ip4 => |v| classifyIp4(v.bytes),
-        .ip6 => |v| classifyIp6(v.bytes),
-    };
-}
+pub const HostClass = wft.HostClass;
+pub const classifyIp4 = wft.classifyIp4;
+pub const classifyIp6 = wft.classifyIp6;
+pub const classifyAddress = wft.classifyAddress;
 
 const endsWithIgnoreCase = std.ascii.endsWithIgnoreCase;
 const startsWithIgnoreCase = std.ascii.startsWithIgnoreCase;
 
 /// Names that resolve on the local network by convention, whatever DNS says.
-pub fn hostNameRefused(host: []const u8) bool {
-    const h = std.mem.trimEnd(u8, host, ".");
-    if (h.len == 0 or std.ascii.eqlIgnoreCase(h, "localhost")) return true;
-    for ([_][]const u8{ ".localhost", ".local", ".internal", ".home.arpa" }) |suffix|
-        if (endsWithIgnoreCase(h, suffix)) return true;
-    return false;
-}
+pub const hostNameRefused = wft.hostNameRefused;
 
 /// One path component that may hold credentials.
 pub const isSecretName = workspace_fs.isSecretName;
@@ -510,31 +469,8 @@ pub fn htmlToText(allocator: std.mem.Allocator, html: []const u8, base_url: ?[]c
     return std.mem.concat(allocator, u8, &.{ trimmed[0..cut], "\n[truncated]" });
 }
 
-fn hasHttpScheme(url: []const u8) bool {
-    return startsWithIgnoreCase(url, "http://") or startsWithIgnoreCase(url, "https://");
-}
-
-/// `ref` resolved against `base` when the result is an http(s) URL; null for
-/// fragments, other schemes (javascript:, mailto:, data:) and unresolvable refs.
-pub fn resolveUrl(allocator: std.mem.Allocator, base: ?[]const u8, ref_raw: []const u8) !?[]u8 {
-    const ref = std.mem.trim(u8, ref_raw, " \t\r\n");
-    if (ref.len == 0 or ref[0] == '#') return null;
-    if (hasHttpScheme(ref)) return try allocator.dupe(u8, ref);
-    const colon = std.mem.indexOfScalar(u8, ref, ':');
-    const delim = std.mem.indexOfAny(u8, ref, "/?#");
-    if (colon != null and (delim == null or colon.? < delim.?)) return null;
-    const b = base orelse return null;
-    if (!hasHttpScheme(b)) return null;
-    const scheme_end = std.mem.indexOf(u8, b, "://").?;
-    if (std.mem.startsWith(u8, ref, "//")) return try std.mem.concat(allocator, u8, &.{ b[0 .. scheme_end + 1], ref });
-    const authority_end = std.mem.indexOfAnyPos(u8, b, scheme_end + 3, "/?#") orelse b.len;
-    if (ref[0] == '/') return try std.mem.concat(allocator, u8, &.{ b[0..authority_end], ref });
-    const path_end = std.mem.indexOfAnyPos(u8, b, authority_end, "?#") orelse b.len;
-    if (ref[0] == '?') return try std.mem.concat(allocator, u8, &.{ b[0..path_end], ref });
-    const slash = std.mem.lastIndexOfScalar(u8, b[authority_end..path_end], '/') orelse
-        return try std.mem.concat(allocator, u8, &.{ b[0..authority_end], "/", ref });
-    return try std.mem.concat(allocator, u8, &.{ b[0 .. authority_end + slash + 1], ref });
-}
+const hasHttpScheme = http_head.hasHttpScheme;
+pub const resolveUrl = http_head.resolveUrl;
 
 // ── Web search ──────────────────────────────────────────────────────────
 
@@ -628,208 +564,20 @@ pub fn ddgBlocked(html: []const u8) bool {
 
 // ── Web access ──────────────────────────────────────────────────────────
 
-const user_agent = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Safari/605.1.15";
-pub const max_redirects = 5;
+pub const max_redirects = wft.max_redirects;
 pub const fetch_timeout_s = 10;
 pub const max_fetch_bytes = 2 * 1024 * 1024;
 pub const max_image_bytes = 8 * 1024 * 1024;
 pub const max_page_chars = 20_000;
 
-const WebPage = struct {
-    status: u16,
-    content_type: []u8,
-    body: []u8,
-    /// Where the last redirect landed.
-    url: []u8,
-    truncated: bool,
+const WebResult = wft.WebResult;
+const failText = wft.failText;
+const urlRefusalWith = wft.urlRefusalWith;
+const readHopBody = wft.readHopBody;
 
-    fn deinit(p: WebPage, allocator: std.mem.Allocator) void {
-        allocator.free(p.content_type);
-        allocator.free(p.body);
-        allocator.free(p.url);
-    }
-};
-
-/// `fail` is the owned tool-result text for the model.
-const WebResult = union(enum) {
-    page: WebPage,
-    fail: []u8,
-
-    fn deinit(r: WebResult, allocator: std.mem.Allocator) void {
-        switch (r) {
-            .page => |p| p.deinit(allocator),
-            .fail => |f| allocator.free(f),
-        }
-    }
-};
-
-fn failText(allocator: std.mem.Allocator, comptime fmt: []const u8, args: anytype) !WebResult {
-    return .{ .fail = try std.fmt.allocPrint(allocator, fmt, args) };
-}
-
-/// Addresses a host name maps to, at most `out.len`; tests substitute fixed ones so none touches the network.
-const Resolver = *const fn (io: std.Io, name: std.Io.net.HostName, out: []std.Io.net.IpAddress) anyerror!usize;
-
-fn resolveHost(io: std.Io, name: std.Io.net.HostName, out: []std.Io.net.IpAddress) anyerror!usize {
-    var lookup_buf: [32]std.Io.net.HostName.LookupResult = undefined;
-    var queue: std.Io.Queue(std.Io.net.HostName.LookupResult) = .init(&lookup_buf);
-    try name.lookup(io, &queue, .{ .port = 0 });
-    var n: usize = 0;
-    while (queue.getOne(io)) |r| switch (r) {
-        .address => |addr| if (n < out.len) {
-            out[n] = addr;
-            n += 1;
-        },
-        .canonical_name => {},
-    } else |_| {}
-    return n;
-}
-
-/// Why `url` may not be fetched, or null. Resolves the host: every address
-/// it maps to must be public.
-fn urlRefusal(allocator: std.mem.Allocator, io: std.Io, url: []const u8) !?[]u8 {
-    return urlRefusalWith(allocator, io, url, resolveHost);
-}
-
-fn urlRefusalWith(allocator: std.mem.Allocator, io: std.Io, url: []const u8, resolve: Resolver) !?[]u8 {
-    const uri = std.Uri.parse(url) catch return try allocator.dupe(u8, "refused: not a valid URL");
-    if (!std.ascii.eqlIgnoreCase(uri.scheme, "http") and !std.ascii.eqlIgnoreCase(uri.scheme, "https"))
-        return try allocator.dupe(u8, "refused: only http and https URLs can be fetched");
-    if (uri.user != null or uri.password != null) return try allocator.dupe(u8, "refused: URLs carrying credentials are not fetched");
-    var host_buf: [std.Io.net.HostName.max_len]u8 = undefined;
-    const host_raw = (uri.host orelse return try allocator.dupe(u8, "refused: the URL has no host")).toRaw(&host_buf) catch
-        return try allocator.dupe(u8, "refused: the host name is too long");
-    const host = std.mem.trim(u8, host_raw, "[]");
-    if (hostNameRefused(host)) return try std.fmt.allocPrint(allocator, "refused: {s} is a local network name", .{host});
-    if (std.Io.net.IpAddress.parse(host, 0)) |addr| {
-        const class = classifyAddress(addr);
-        if (class != .public) return try std.fmt.allocPrint(allocator, "refused: {s} is a {t} address", .{ host, class });
-        return null;
-    } else |_| {}
-    const name = std.Io.net.HostName.init(host) catch return try std.fmt.allocPrint(allocator, "refused: {s} is not a valid host name", .{host});
-    var addrs: [32]std.Io.net.IpAddress = undefined;
-    const n = resolve(io, name, &addrs) catch |err| return try std.fmt.allocPrint(allocator, "error: could not resolve {s} ({t})", .{ host, err });
-    if (n == 0) return try std.fmt.allocPrint(allocator, "error: could not resolve {s}", .{host});
-    for (addrs[0..n]) |addr| {
-        const class = classifyAddress(addr);
-        if (class != .public) return try std.fmt.allocPrint(allocator, "refused: {s} resolves to a {t} address", .{ host, class });
-    }
-    return null;
-}
-
-/// The address the socket actually reached, so a DNS answer that changed
-/// between the check and the connect is still caught.
-fn peerClass(handle: std.posix.socket_t) ?HostClass {
-    var storage: std.posix.sockaddr.storage = undefined;
-    var len: std.posix.socklen_t = @sizeOf(std.posix.sockaddr.storage);
-    std.posix.getpeername(handle, @ptrCast(&storage), &len) catch return null;
-    const family = @as(*const std.posix.sockaddr, @ptrCast(&storage)).family;
-    if (family == std.posix.AF.INET) {
-        const in: *const std.posix.sockaddr.in = @ptrCast(@alignCast(&storage));
-        return classifyIp4(@bitCast(in.addr));
-    }
-    if (family == std.posix.AF.INET6) {
-        const in6: *const std.posix.sockaddr.in6 = @ptrCast(@alignCast(&storage));
-        return classifyIp6(in6.addr);
-    }
-    return null;
-}
-
-const Hop = union(enum) { done: WebResult, redirect: []u8 };
-
-fn readHopBody(
-    allocator: std.mem.Allocator,
-    url: []const u8,
-    status: u16,
-    raw_content_type: ?[]const u8,
-    reader: *std.Io.Reader,
-    err_source: anytype,
-    max_bytes: usize,
-) !Hop {
-    var committed = false;
-    const content_type = try allocator.dupe(u8, raw_content_type orelse "");
-    defer if (!committed) allocator.free(content_type);
-    var body = std.ArrayList(u8).empty;
-    defer if (!committed) body.deinit(allocator);
-    var truncated = false;
-    reader.appendRemaining(allocator, &body, .limited(max_bytes)) catch |err| switch (err) {
-        error.StreamTooLong => truncated = true,
-        error.OutOfMemory => return error.OutOfMemory,
-        error.ReadFailed => {
-            const why = if (err_source.bodyErr()) |e| @errorName(e) else "read failed";
-            return .{ .done = try failText(allocator, "error: reading {s} failed ({s})", .{ url, why }) };
-        },
-    };
-    const final_url = try allocator.dupe(u8, url);
-    errdefer allocator.free(final_url);
-    const owned_body = try body.toOwnedSlice(allocator);
-    committed = true;
-    return .{ .done = .{ .page = .{
-        .status = status,
-        .content_type = content_type,
-        .body = owned_body,
-        .url = final_url,
-        .truncated = truncated,
-    } } };
-}
-
-fn webHop(client: *std.http.Client, allocator: std.mem.Allocator, url: []const u8, max_bytes: usize, hops_left: usize) !Hop {
-    if (try urlRefusal(allocator, client.io, url)) |msg| return .{ .done = .{ .fail = msg } };
-    const uri = std.Uri.parse(url) catch unreachable;
-    var req = client.request(.GET, uri, .{
-        .keep_alive = false,
-        .redirect_behavior = .unhandled,
-        .headers = .{
-            .user_agent = .{ .override = user_agent },
-            .accept_encoding = .{ .override = "gzip, deflate" },
-        },
-        .extra_headers = &.{
-            .{ .name = "accept", .value = "text/html,application/xhtml+xml,text/plain;q=0.9,image/*;q=0.8,*/*;q=0.5" },
-            .{ .name = "accept-language", .value = "en" },
-        },
-    }) catch |err| return .{ .done = try failText(allocator, "error: could not connect to {s} ({t})", .{ url, err }) };
-    defer req.deinit();
-    const peer = peerClass(req.connection.?.stream_reader.stream.socket.handle) orelse .reserved;
-    if (peer != .public) return .{ .done = try failText(allocator, "refused: {s} connected to a {t} address", .{ url, peer }) };
-    req.sendBodiless() catch |err| return .{ .done = try failText(allocator, "error: request to {s} failed ({t})", .{ url, err }) };
-    var response = req.receiveHead(&.{}) catch |err| return .{ .done = try failText(allocator, "error: no response from {s} ({t})", .{ url, err }) };
-    const status = response.head.status;
-    if (status.class() == .redirect) {
-        const location = response.head.location orelse return .{ .done = try failText(allocator, "error: {s} redirected without a Location", .{url}) };
-        if (hops_left == 0) return .{ .done = try failText(allocator, "error: more than {d} redirects from {s}", .{ max_redirects, url }) };
-        const next = try resolveUrl(allocator, url, location) orelse
-            return .{ .done = try failText(allocator, "refused: {s} redirected to a non-http location", .{url}) };
-        return .{ .redirect = next };
-    }
-    const decompress_buffer: []u8 = switch (response.head.content_encoding) {
-        .identity => &.{},
-        .zstd => try allocator.alloc(u8, std.compress.zstd.default_window_len),
-        .deflate, .gzip => try allocator.alloc(u8, std.compress.flate.max_window_len),
-        .compress => return .{ .done = try failText(allocator, "error: {s} uses an unsupported compression", .{url}) },
-    };
-    defer allocator.free(decompress_buffer);
-    var transfer_buffer: [64]u8 = undefined;
-    var decompress: std.http.Decompress = undefined;
-    const reader = response.readerDecompressing(&transfer_buffer, &decompress, decompress_buffer);
-    return readHopBody(allocator, url, @backingInt(status), response.head.content_type, reader, &response, max_bytes);
-}
-
-/// GET with every redirect hop re-checked. Errors are OOM or cancelation only.
+/// GET with every redirect hop re-checked via `host_http.o` (sole owner of `std.http.Client` / TLS).
 fn webGetFollow(allocator: std.mem.Allocator, io: std.Io, start_url: []const u8, max_bytes: usize) anyerror!WebResult {
-    var client: std.http.Client = .{ .allocator = allocator, .io = io };
-    defer client.deinit();
-    var url = try allocator.dupe(u8, start_url);
-    defer allocator.free(url);
-    var hops_left: usize = max_redirects;
-    while (true) : (hops_left -= 1) {
-        switch (try webHop(&client, allocator, url, max_bytes, hops_left)) {
-            .done => |r| return r,
-            .redirect => |next| {
-                allocator.free(url);
-                url = next;
-            },
-        }
-    }
+    return host_http_call.http_webGetFollow(allocator, io, start_url, max_bytes);
 }
 
 /// `webGetFollow` bounded by `fetch_timeout_s` on the wall clock.
@@ -3125,7 +2873,7 @@ test "readHopBody: OOM after partial read + ReadFailed unwinds cleanly without d
     };
 
     const ErrSrc = struct {
-        fn bodyErr(_: @This()) ?anyerror {
+        pub fn bodyErr(_: @This()) ?anyerror {
             return error.ConnectionResetByPeer;
         }
     };

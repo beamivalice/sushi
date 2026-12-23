@@ -12,49 +12,15 @@ const reply_mod = @import("reply.zig");
 const tool_progress = @import("tool_progress.zig");
 const rp_mod = @import("reasoning_protocol.zig");
 const log = @import("log.zig");
+const abi = @import("text_chat_abi.zig");
 
-pub const ToolBeat = struct {
-    beat: tool_progress.Beat,
-    opened: tool_progress.Opened,
-};
+pub const ToolBeat = abi.StreamToolBeat;
 
-pub const Event = union(enum) {
-    reasoning_delta: []const u8,
-    reasoning_close,
-    budget_exhausted,
-    content_delta: []const u8,
-    tool_beat: ToolBeat,
-};
+pub const Event = abi.StreamEvent;
 
-pub const Config = struct {
-    reading: reply_tags.Reading,
-    prompt_opened_think: bool,
-    enable_thinking: bool = false,
-    surface_budget: i32 = -1,
-    constrained_proto: ?*const rp_mod.Protocol = null,
-    has_tools: bool = false,
-    live_tool_gate: bool = true,
-    tools_json: ?[]const u8 = null,
-    allow_parallel_tools: bool = true,
-    dialect: ?tool_syntax.Dialect = null,
-    tool_progress_policy: tool_progress.Policy = .{},
-    stop_sequences: []const []const u8 = &.{},
-    capture_raw_text: bool = false,
-    capture_delivered_reasoning: bool = false,
-};
+pub const Config = abi.StreamConfig;
 
-pub const GatedSettlement = struct {
-    settled: ?reply_mod.Settled = null,
-    finish_reason: []const u8,
-    /// Borrowed view into the owning `ReplyStream`'s internal event buffers (`events.items` / `event_bytes.items`);
-    /// valid until the next mutating `ReplyStream` call (`pushChunk`, `onKeepalive`, `drainTail`, `settleGated`) or
-    /// `ReplyStream.deinit`. `GatedSettlement.deinit` only frees `settled`.
-    events: []const Event,
-
-    pub fn deinit(self: *GatedSettlement, allocator: std.mem.Allocator) void {
-        if (self.settled) |s| s.deinit(allocator);
-    }
-};
+pub const GatedSettlement = abi.GatedSettlement;
 
 const Span = struct { off: usize, len: usize };
 

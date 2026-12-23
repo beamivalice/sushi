@@ -6,13 +6,14 @@ const test_note = @import("test_note.zig");
 const mlx = @import("tensor.zig");
 const model_handle = @import("model_handle.zig");
 const trunk = @import("trunk.zig");
-const tokenizer_mod = @import("text/tokenizer.zig");
+const tokenizer_mod = @import("text_chat.zig").tokenizer;
 const model_mod = @import("model.zig");
 const log = @import("log.zig");
-const decode_constraints = @import("text/decode_constraints.zig");
-const token_mask = @import("text/token_mask.zig");
-const rp_mod = @import("reasoning_protocol.zig");
-const stop_seq_mod = @import("stop_sequences.zig");
+const decode_constraints = @import("text_chat.zig").decode_constraints;
+const token_mask = @import("text_chat.zig").token_mask;
+const json_grammar = @import("text_chat.zig").json_grammar;
+const rp_mod = @import("text_chat.zig").reasoning_protocol;
+const stop_seq_mod = @import("text_chat.zig").stop_sequences;
 const io_util = @import("io_util.zig");
 const sched_policy = @import("sched_policy.zig");
 const mtp_lookup = @import("mtp_lookup.zig");
@@ -1208,7 +1209,7 @@ pub const Generator = struct {
     /// Returns a `vocab_size`-width mask buffer whose padding tail `[defined_vocab..vocab_size)`
     /// stays permanently `false` so `sampler.applyGrammarMask` never allocates per token.
     fn logitMaskBuf(self: *Generator, allocator: std.mem.Allocator, constraint: *const Constraint) ![]bool {
-        const vocab_size: usize = @max(constraint.token_bytes.bytes.len, self.xfm.config.vocab_size);
+        const vocab_size: usize = @max(constraint.token_bytes_len, self.xfm.config.vocab_size);
         if (constraint.mask_buf.len >= vocab_size) return constraint.mask_buf[0..vocab_size];
         return self.scratchMask(allocator, vocab_size, .grammar);
     }
@@ -2051,7 +2052,7 @@ pub const Generator = struct {
         // suffix the schema rejects is masked out here, never sampled and
         // degraded afterwards.
         const full_mask = try self.logitMaskBuf(allocator, constraint);
-        const active_mask = full_mask[0..constraint.token_bytes.bytes.len];
+        const active_mask = full_mask[0..constraint.token_bytes_len];
         const invalid_crossers = try rp_mod.applyReasoningMask(proto, &constraint.pstate, constraint.grammar, constraint.token_bytes, active_mask);
         const lazy = try self.sampleMasked(step_logits, if (invalid_crossers == 0) null else full_mask);
         defer _ = mlx.mlx_array_free(lazy);
@@ -2099,7 +2100,8 @@ pub const Generator = struct {
             self.consecutive_pad = 0;
         }
 
-        const token_bytes = if (token < constraint.token_bytes.bytes.len) constraint.token_bytes.bytes[token] else null;
+        const tb_bytes = token_mask.bytesSliceOf(constraint.token_bytes);
+        const token_bytes = if (token < tb_bytes.len) tb_bytes[token] else null;
         const payload_suffix = rp_mod.observeProtocolToken(proto, &constraint.pstate, token, token_bytes);
         if (constraint.pstate.invalid) return error.InvalidProtocolTransition;
         if (payload_suffix) |suffix| {
@@ -2108,7 +2110,7 @@ pub const Generator = struct {
             // every crossing candidate's suffix. A mismatch is an internal
             // error and must never disable the constraint.
             for (suffix) |b| {
-                const ok = constraint.grammar.acceptByte(b);
+                const ok = json_grammar.acceptByte(constraint.grammar, b);
                 if (!ok) {
                     return error.InvalidProtocolPayload;
                 }
@@ -2154,7 +2156,7 @@ pub const Generator = struct {
     /// consumes protocol bytes.
     fn nextChoiceStep(self: *Generator, allocator: std.mem.Allocator, constraint: *Constraint, proto: *const rp_mod.Protocol) !?u32 {
         const full_mask = try self.logitMaskBuf(allocator, constraint);
-        const active_mask = full_mask[0..constraint.token_bytes.bytes.len];
+        const active_mask = full_mask[0..constraint.token_bytes_len];
         const allowed = if (constraint.pstate.phase == .header)
             try rp_mod.applyHeaderMask(proto, &constraint.pstate, constraint.grammar, constraint.token_bytes, active_mask)
         else
@@ -2174,7 +2176,8 @@ pub const Generator = struct {
         const token: u32 = @intCast(val);
         self.next_token_id = token;
 
-        const token_bytes = if (token < constraint.token_bytes.bytes.len) constraint.token_bytes.bytes[token] else null;
+        const tb_bytes = token_mask.bytesSliceOf(constraint.token_bytes);
+        const token_bytes = if (token < tb_bytes.len) tb_bytes[token] else null;
 
         // The choice mask never admits EOS (the grammar is incomplete) and
         // pad tokens carry no admissible bytes; stop the way the constrained
@@ -2211,7 +2214,7 @@ pub const Generator = struct {
                 const payload = if (outcome == .payload) outcome.payload else token_bytes;
                 if (payload) |bytes| {
                     for (bytes) |b| {
-                        const ok = constraint.grammar.acceptByte(b);
+                        const ok = json_grammar.acceptByte(constraint.grammar, b);
                         if (!ok) {
                             return error.InvalidProtocolPayload;
                         }
@@ -2274,10 +2277,10 @@ pub const Generator = struct {
         }
 
         const full_mask = try self.logitMaskBuf(allocator, constraint);
-        const active_mask = full_mask[0..constraint.token_bytes.bytes.len];
+        const active_mask = full_mask[0..constraint.token_bytes_len];
         var allowed = token_mask.buildMask(constraint.grammar, constraint.token_bytes, active_mask).allowed;
         // The tokenizer's EOS is not necessarily the model's only stop id.
-        if (constraint.grammar.isComplete()) {
+        if (json_grammar.isComplete(constraint.grammar)) {
             for (self.eos_token_ids) |eos_id| {
                 if (eos_id < active_mask.len and !active_mask[eos_id]) {
                     active_mask[eos_id] = true;
@@ -2287,14 +2290,9 @@ pub const Generator = struct {
         }
         if (allowed == 0) {
             // 0 legal bytes is a grammar dead end; otherwise the vocabulary lacks a token for them.
-            const legal_bytes = blk: {
-                const m = constraint.grammar.allowedBytes();
-                var n: u32 = 0;
-                for (m.bits) |w| n += @popCount(w);
-                break :blk n;
-            };
+            const legal_bytes = json_grammar.allowedByteCount(constraint.grammar);
             log.warn("[grammar] no token satisfies the schema at this position ({d} legal bytes) — disabling further mask enforcement\n", .{legal_bytes});
-            constraint.grammar.dead = true;
+            json_grammar.setDead(constraint.grammar);
             @memset(active_mask, true);
         }
 
@@ -2351,13 +2349,14 @@ pub const Generator = struct {
         // Advance the grammar by the sampled token's byte sequence. The mask
         // guarantees every byte is accepted (or the token has no byte form, e.g. a
         // special tag) — so a rejection here means a bug we want to surface.
-        if (token < constraint.token_bytes.bytes.len) {
-            if (constraint.token_bytes.bytes[token]) |bytes| {
+        const tb_bytes = token_mask.bytesSliceOf(constraint.token_bytes);
+        if (token < tb_bytes.len) {
+            if (tb_bytes[token]) |bytes| {
                 for (bytes) |b| {
-                    const ok = constraint.grammar.acceptByte(b);
+                    const ok = json_grammar.acceptByte(constraint.grammar, b);
                     if (!ok) {
                         log.warn("[grammar] sampled token {d} produced byte 0x{x} that was rejected — disabling further mask enforcement\n", .{ token, b });
-                        constraint.grammar.dead = true;
+                        json_grammar.setDead(constraint.grammar);
                         break;
                     }
                 }
@@ -2643,9 +2642,9 @@ test "Tokenizer.definedVocabSize: highest defined id + 1, 0 when nothing is defi
     try testing.expectEqual(@as(usize, 0), tok.definedVocabSize());
     // Added specials sit ABOVE the base vocab and are not contiguous with it,
     // so the answer is the maximum key, never the entry count.
-    try tok.id_to_token.put(0, "a");
-    try tok.id_to_token.put(1, "b");
-    try tok.id_to_token.put(11, "<|special|>");
+    try tok.addTestIdToToken(0, "a");
+    try tok.addTestIdToToken(1, "b");
+    try tok.addTestIdToToken(11, "<|special|>");
     try testing.expectEqual(@as(usize, 12), tok.definedVocabSize());
 }
 
