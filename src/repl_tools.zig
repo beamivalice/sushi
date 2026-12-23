@@ -2895,3 +2895,252 @@ test "readHopBody: OOM after partial read + ReadFailed unwinds cleanly without d
     }
     try testing.expect(saw_done and fail_idx >= 2);
 }
+
+test "http_client_bridge.fetch enforces max_body_bytes during streaming and refuses redirects with authorization" {
+    const io = testing.io;
+
+    const PeakAlloc = struct {
+        child: std.mem.Allocator,
+        live: usize = 0,
+        peak: usize = 0,
+
+        fn allocator(self: *@This()) std.mem.Allocator {
+            return .{
+                .ptr = self,
+                .vtable = &.{
+                    .alloc = allocFn,
+                    .resize = resizeFn,
+                    .remap = remapFn,
+                    .free = freeFn,
+                },
+            };
+        }
+
+        fn allocFn(ctx: *anyopaque, len: usize, alignment: std.mem.Alignment, ret_addr: usize) ?[*]u8 {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            const p = self.child.rawAlloc(len, alignment, ret_addr) orelse return null;
+            self.live += len;
+            if (self.live > self.peak) self.peak = self.live;
+            return p;
+        }
+
+        fn resizeFn(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, new_len: usize, ret_addr: usize) bool {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            if (!self.child.rawResize(memory, alignment, new_len, ret_addr)) return false;
+            self.live = self.live - memory.len + new_len;
+            if (self.live > self.peak) self.peak = self.live;
+            return true;
+        }
+
+        fn remapFn(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, new_len: usize, ret_addr: usize) ?[*]u8 {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            const p = self.child.rawRemap(memory, alignment, new_len, ret_addr) orelse return null;
+            self.live = self.live - memory.len + new_len;
+            if (self.live > self.peak) self.peak = self.live;
+            return p;
+        }
+
+        fn freeFn(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, ret_addr: usize) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.live -= memory.len;
+            self.child.rawFree(memory, alignment, ret_addr);
+        }
+    };
+
+    // 1. Streaming max_body_bytes cap: server sends headers and 256 KiB body in separate writes
+    // (forcing net.Stream.Reader.streamImpl -> writableSliceGreedy -> rebase); client caps at
+    // 2048 B and must abort mid-stream without allocating anywhere near 256 KiB.
+    {
+        const addr = std.Io.net.IpAddress.parse("127.0.0.1", 0) catch unreachable;
+        var server = try addr.listen(io, .{ .reuse_address = true });
+        defer server.deinit(io);
+        const port = server.socket.address.ip4.port;
+
+        const Srv = struct {
+            srv: *std.Io.net.Server,
+            io: std.Io,
+            fn run(self: *@This()) void {
+                var conn = self.srv.accept(self.io) catch return;
+                defer conn.close(self.io);
+                const one: c_int = 1;
+                _ = std.c.setsockopt(conn.socket.handle, std.posix.SOL.SOCKET, std.posix.SO.NOSIGPIPE, @ptrCast(&one), @sizeOf(c_int));
+                var req_buf: [1024]u8 = undefined;
+                _ = std.c.read(conn.socket.handle, &req_buf, req_buf.len);
+                const hdr = "HTTP/1.1 200 OK\r\nContent-Length: 262144\r\nConnection: close\r\n\r\n";
+                _ = std.c.write(conn.socket.handle, hdr.ptr, hdr.len);
+                // Force headers and body into separate TCP segments to exercise streamImpl -> rebase.
+                self.io.sleep(.fromMilliseconds(10), .awake) catch {};
+                var chunk: [4096]u8 = @splat('A');
+                var sent: usize = 0;
+                while (sent < 262144) : (sent += chunk.len) {
+                    const n = std.c.write(conn.socket.handle, &chunk, chunk.len);
+                    if (n <= 0) break;
+                }
+            }
+        };
+        var srv_ctx = Srv{ .srv = &server, .io = io };
+        const th = try std.Thread.spawn(.{}, Srv.run, .{&srv_ctx});
+        defer th.join();
+
+        var url_buf: [64]u8 = undefined;
+        const url = try std.fmt.bufPrint(&url_buf, "http://127.0.0.1:{d}/big", .{port});
+        var peak = PeakAlloc{ .child = testing.allocator };
+        try expectError(error.StreamTooLong, host_http_call.http_fetch(peak.allocator(), io, .{
+            .method = .GET,
+            .url = url,
+            .max_body_bytes = 2048,
+        }));
+        try testing.expect(peak.peak < 64 * 1024);
+    }
+
+    // 1b. EOF-delimited (no Content-Length) body of exact max_body_bytes succeeds across TCP segments,
+    // while max_body_bytes + 1 returns StreamTooLong.
+    inline for (.{ .{ 2048, true }, .{ 2049, false } }) |case| {
+        const send_len: usize = case[0];
+        const expect_ok: bool = case[1];
+        const addr = std.Io.net.IpAddress.parse("127.0.0.1", 0) catch unreachable;
+        var server = try addr.listen(io, .{ .reuse_address = true });
+        defer server.deinit(io);
+        const port = server.socket.address.ip4.port;
+
+        const Srv = struct {
+            srv: *std.Io.net.Server,
+            io: std.Io,
+            len: usize,
+            fn run(self: *@This()) void {
+                var conn = self.srv.accept(self.io) catch return;
+                defer conn.close(self.io);
+                const one: c_int = 1;
+                _ = std.c.setsockopt(conn.socket.handle, std.posix.SOL.SOCKET, std.posix.SO.NOSIGPIPE, @ptrCast(&one), @sizeOf(c_int));
+                var req_buf: [1024]u8 = undefined;
+                _ = std.c.read(conn.socket.handle, &req_buf, req_buf.len);
+                const hdr = "HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n";
+                _ = std.c.write(conn.socket.handle, hdr.ptr, hdr.len);
+                self.io.sleep(.fromMilliseconds(10), .awake) catch {};
+                var body: [2049]u8 = @splat('B');
+                _ = std.c.write(conn.socket.handle, &body, self.len);
+            }
+        };
+        var srv_ctx = Srv{ .srv = &server, .io = io, .len = send_len };
+        const th = try std.Thread.spawn(.{}, Srv.run, .{&srv_ctx});
+        defer th.join();
+
+        var url_buf: [64]u8 = undefined;
+        const url = try std.fmt.bufPrint(&url_buf, "http://127.0.0.1:{d}/eof", .{port});
+        if (expect_ok) {
+            const res = try host_http_call.http_fetch(testing.allocator, io, .{
+                .method = .GET,
+                .url = url,
+                .max_body_bytes = 2048,
+            });
+            defer res.deinit(testing.allocator);
+            try testing.expectEqual(@as(u16, 200), res.status);
+            try testing.expectEqual(@as(usize, 2048), res.body.len);
+        } else {
+            try expectError(error.StreamTooLong, host_http_call.http_fetch(testing.allocator, io, .{
+                .method = .GET,
+                .url = url,
+                .max_body_bytes = 2048,
+            }));
+        }
+    }
+
+    // 2. Authorization header must never be forwarded across redirects even if unhandled_redirects is false.
+    {
+        const addr = std.Io.net.IpAddress.parse("127.0.0.1", 0) catch unreachable;
+        var server = try addr.listen(io, .{ .reuse_address = true });
+        defer server.deinit(io);
+        const port = server.socket.address.ip4.port;
+
+        const Srv = struct {
+            srv: *std.Io.net.Server,
+            io: std.Io,
+            hits: std.atomic.Value(u32) = .init(0),
+            fn run(self: *@This()) void {
+                var conn = self.srv.accept(self.io) catch return;
+                defer conn.close(self.io);
+                const one: c_int = 1;
+                _ = std.c.setsockopt(conn.socket.handle, std.posix.SOL.SOCKET, std.posix.SO.NOSIGPIPE, @ptrCast(&one), @sizeOf(c_int));
+                _ = self.hits.fetchAdd(1, .acq_rel);
+                var req_buf: [1024]u8 = undefined;
+                _ = std.c.read(conn.socket.handle, &req_buf, req_buf.len);
+                const resp = "HTTP/1.1 302 Found\r\nLocation: /leak\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                _ = std.c.write(conn.socket.handle, resp.ptr, resp.len);
+            }
+        };
+        var srv_ctx = Srv{ .srv = &server, .io = io };
+        const th = try std.Thread.spawn(.{}, Srv.run, .{&srv_ctx});
+        defer th.join();
+
+        var url_buf: [64]u8 = undefined;
+        const url = try std.fmt.bufPrint(&url_buf, "http://127.0.0.1:{d}/auth", .{port});
+        const res = try host_http_call.http_fetch(testing.allocator, io, .{
+            .method = .GET,
+            .url = url,
+            .authorization = "Bearer top-secret",
+            .unhandled_redirects = false,
+        });
+        defer res.deinit(testing.allocator);
+        try testing.expectEqual(@as(u16, 302), res.status);
+        try testing.expectEqual(@as(u32, 1), srv_ctx.hits.load(.acquire));
+    }
+}
+
+test "web_fetch_types.BoundedAllocatingWriter enforces exact cap, rebase, splat overflow, and OOM distinction" {
+    // Exact cap succeeds; 1 byte past cap sets exceeded without OOM.
+    {
+        var bw: wft.BoundedAllocatingWriter = .init(testing.allocator, 8);
+        defer bw.deinit();
+        try bw.writer.writeAll("abcd");
+        try bw.writer.writeAll("efgh");
+        try expectError(error.WriteFailed, bw.writer.writeAll("i"));
+        try testing.expect(bw.exceeded);
+        try testing.expect(!bw.oom);
+        try testing.expectEqualStrings("abcdefgh", bw.written());
+    }
+
+    // writableSliceGreedy (rebase path used by net.Stream.Reader.streamImpl) works up to probe cap
+    // and rejects past max_bytes + 1.
+    {
+        var bw: wft.BoundedAllocatingWriter = .init(testing.allocator, 8);
+        defer bw.deinit();
+        var filled: usize = 0;
+        while (filled < 8) {
+            const slice = try bw.writer.writableSliceGreedy(1);
+            try testing.expect(slice.len >= 1 and filled + slice.len <= 9);
+            const take = @min(slice.len, 8 - filled);
+            @memset(slice[0..take], 'x');
+            bw.writer.advance(take);
+            filled += take;
+        }
+        // Probe byte (9th) allowed so EOF-delimited readers can detect EOF; once written, next rebase rejects.
+        const probe = try bw.writer.writableSliceGreedy(1);
+        try testing.expectEqual(@as(usize, 1), probe.len);
+        probe[0] = 'y';
+        bw.writer.advance(1);
+        try expectError(error.WriteFailed, bw.writer.writableSliceGreedy(1));
+        try testing.expect(bw.exceeded);
+        try testing.expect(!bw.oom);
+    }
+
+    // Splat multiplication overflow in drain() is caught as exceeded (no integer overflow).
+    {
+        var bw: wft.BoundedAllocatingWriter = .init(testing.allocator, 16);
+        defer bw.deinit();
+        try bw.writer.splatBytesAll("ab", 4);
+        try testing.expectEqualStrings("abababab", bw.written());
+        try expectError(error.WriteFailed, bw.writer.vtable.drain(&bw.writer, &.{"ab"}, std.math.maxInt(usize)));
+        try testing.expect(bw.exceeded);
+        try testing.expect(!bw.oom);
+    }
+
+    // Allocator failure within cap sets oom, not exceeded.
+    {
+        var failing = testing.FailingAllocator.init(testing.allocator, .{ .fail_index = 0 });
+        var bw: wft.BoundedAllocatingWriter = .init(failing.allocator(), 64);
+        defer bw.deinit();
+        try expectError(error.WriteFailed, bw.writer.writeAll("hello"));
+        try testing.expect(!bw.exceeded);
+        try testing.expect(bw.oom);
+    }
+}

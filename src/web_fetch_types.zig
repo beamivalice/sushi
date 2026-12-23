@@ -4,6 +4,7 @@
 //! Deliberately imports ZERO `std.http.Client` / `std.crypto.tls` so `host_cli_ops.o` stays
 //! completely free of TLS codegen.
 const std = @import("std");
+const err_name = @import("err_name.zig");
 
 pub const HostClass = enum { public, loopback, private, link_local, cgnat, multicast, unspecified, reserved };
 
@@ -226,4 +227,171 @@ pub const StreamPostCallbacks = extern struct {
     ctx: *anyopaque,
     on_head: *const fn (ctx: *anyopaque, status: u16, notice_ptr: [*]const u8, notice_len: usize) callconv(.c) bool,
     on_chunk: *const fn (ctx: *anyopaque, chunk_ptr: [*]const u8, chunk_len: usize) callconv(.c) bool,
+};
+
+comptime {
+    err_name.assertNoRawErrors(StreamPostCallbacks);
+}
+
+/// Streaming bounded `std.Io.Writer` that enforces `max_bytes` during writes and
+/// `writableSliceGreedy` / `rebase` calls (used by `std.Io.net.Stream.Reader.streamImpl`)
+/// before allocating past `max_bytes + 1` (the single probe byte lets EOF-delimited
+/// responses of exact length `max_bytes` detect EOF cleanly without false `StreamTooLong`).
+pub const BoundedAllocatingWriter = struct {
+    allocator: std.mem.Allocator,
+    max_bytes: usize,
+    exceeded: bool = false,
+    oom: bool = false,
+    writer: std.Io.Writer,
+
+    const vtable: std.Io.Writer.VTable = .{
+        .drain = drain,
+        .flush = std.Io.Writer.noopFlush,
+        .rebase = rebase,
+    };
+
+    pub fn init(allocator: std.mem.Allocator, max_bytes: usize) BoundedAllocatingWriter {
+        return .{
+            .allocator = allocator,
+            .max_bytes = max_bytes,
+            .writer = .{
+                .vtable = &vtable,
+                .buffer = &.{},
+            },
+        };
+    }
+
+    pub fn deinit(self: *BoundedAllocatingWriter) void {
+        if (self.writer.buffer.len > 0) {
+            self.allocator.free(self.writer.buffer);
+            self.writer.buffer = &.{};
+        }
+        self.writer.end = 0;
+    }
+
+    pub fn written(self: *const BoundedAllocatingWriter) []const u8 {
+        return self.writer.buffer[0..self.writer.end];
+    }
+
+    pub fn toOwnedSlice(self: *BoundedAllocatingWriter) std.mem.Allocator.Error![]u8 {
+        const old = self.writer.buffer;
+        const len = self.writer.end;
+        if (len == 0) {
+            if (old.len > 0) self.allocator.free(old);
+            self.writer.buffer = &.{};
+            self.writer.end = 0;
+            return &.{};
+        }
+        if (old.len == len) {
+            self.writer.buffer = &.{};
+            self.writer.end = 0;
+            return old;
+        }
+        if (self.allocator.remap(old, len)) |shrunk| {
+            self.writer.buffer = &.{};
+            self.writer.end = 0;
+            return shrunk;
+        }
+        const copy = try self.allocator.alloc(u8, len);
+        @memcpy(copy, old[0..len]);
+        self.allocator.free(old);
+        self.writer.buffer = &.{};
+        self.writer.end = 0;
+        return copy;
+    }
+
+    fn probeCap(self: *const BoundedAllocatingWriter) usize {
+        return std.math.add(usize, self.max_bytes, 1) catch self.max_bytes;
+    }
+
+    fn ensureCapacityCapped(self: *BoundedAllocatingWriter, required: usize, cap: usize) std.Io.Writer.Error!void {
+        if (self.writer.buffer.len >= required) return;
+        const target = @min(std.ArrayList(u8).growCapacity(required), cap);
+        const new_buf = if (self.writer.buffer.len == 0)
+            self.allocator.alloc(u8, target) catch {
+                self.oom = true;
+                return error.WriteFailed;
+            }
+        else
+            self.allocator.realloc(self.writer.buffer, target) catch {
+                self.oom = true;
+                return error.WriteFailed;
+            };
+        self.writer.buffer = new_buf;
+    }
+
+    fn rebase(w: *std.Io.Writer, preserve: usize, minimum_len: usize) std.Io.Writer.Error!void {
+        const self: *BoundedAllocatingWriter = @fieldParentPtr("writer", w);
+        if (w.end > self.max_bytes) {
+            self.exceeded = true;
+            return error.WriteFailed;
+        }
+        const cap = self.probeCap();
+        const need_preserve = std.math.add(usize, preserve, minimum_len) catch {
+            self.exceeded = true;
+            return error.WriteFailed;
+        };
+        const need_unused = std.math.add(usize, w.end, minimum_len) catch {
+            self.exceeded = true;
+            return error.WriteFailed;
+        };
+        const required = @max(need_preserve, need_unused);
+        if (required > cap) {
+            self.exceeded = true;
+            return error.WriteFailed;
+        }
+        try self.ensureCapacityCapped(required, cap);
+    }
+
+    fn drain(w: *std.Io.Writer, data: []const []const u8, splat: usize) std.Io.Writer.Error!usize {
+        const self: *BoundedAllocatingWriter = @fieldParentPtr("writer", w);
+        if (w.end > self.max_bytes) {
+            self.exceeded = true;
+            return error.WriteFailed;
+        }
+        if (data.len == 0) return 0;
+
+        var total: usize = 0;
+        for (data[0 .. data.len - 1]) |chunk| {
+            total = std.math.add(usize, total, chunk.len) catch {
+                self.exceeded = true;
+                return error.WriteFailed;
+            };
+        }
+        const pattern = data[data.len - 1];
+        if (splat > 0 and pattern.len > 0) {
+            const splat_bytes = std.math.mul(usize, pattern.len, splat) catch {
+                self.exceeded = true;
+                return error.WriteFailed;
+            };
+            total = std.math.add(usize, total, splat_bytes) catch {
+                self.exceeded = true;
+                return error.WriteFailed;
+            };
+        }
+        const room = self.max_bytes - w.end;
+        if (total > room) {
+            self.exceeded = true;
+            return error.WriteFailed;
+        }
+        if (total == 0) return 0;
+
+        try self.ensureCapacityCapped(w.end + total, self.max_bytes);
+        for (data[0 .. data.len - 1]) |chunk| {
+            @memcpy(w.buffer[w.end..][0..chunk.len], chunk);
+            w.end += chunk.len;
+        }
+        if (splat > 0 and pattern.len > 0) {
+            if (pattern.len == 1) {
+                @memset(w.buffer[w.end..][0..splat], pattern[0]);
+                w.end += splat;
+            } else {
+                for (0..splat) |_| {
+                    @memcpy(w.buffer[w.end..][0..pattern.len], pattern);
+                    w.end += pattern.len;
+                }
+            }
+        }
+        return total;
+    }
 };

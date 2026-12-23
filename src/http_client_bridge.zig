@@ -8,12 +8,13 @@ const std = @import("std");
 const http_head = @import("http_head.zig");
 const wft = @import("web_fetch_types.zig");
 
-/// Execute a single buffered HTTP GET or POST request (non-keep-alive).
+/// Execute a single buffered HTTP GET or POST request (non-keep-alive), enforcing
+/// `opts.max_body_bytes` during streaming and never following redirects when `authorization` is set.
 pub fn fetch(allocator: std.mem.Allocator, io: std.Io, opts: wft.FetchOptions) anyerror!wft.FetchResponse {
     var client: std.http.Client = .{ .allocator = allocator, .io = io };
     defer client.deinit();
 
-    var body_out: std.Io.Writer.Allocating = .init(allocator);
+    var body_out: wft.BoundedAllocatingWriter = .init(allocator, opts.max_body_bytes);
     errdefer body_out.deinit();
 
     const method: std.http.Method = switch (opts.method) {
@@ -21,23 +22,24 @@ pub fn fetch(allocator: std.mem.Allocator, io: std.Io, opts: wft.FetchOptions) a
         .POST => .POST,
     };
 
-    const res = try client.fetch(.{
+    const res = client.fetch(.{
         .location = .{ .url = opts.url },
         .method = method,
         .payload = opts.payload,
         .keep_alive = false,
-        .redirect_behavior = if (opts.unhandled_redirects) .unhandled else @enumFromInt(3),
+        .redirect_behavior = if (opts.unhandled_redirects or opts.authorization != null) .unhandled else @enumFromInt(3),
         .headers = .{
             .content_type = if (opts.content_type) |ct| .{ .override = ct } else .default,
             .authorization = if (opts.authorization) |auth| .{ .override = auth } else .omit,
         },
         .response_writer = &body_out.writer,
-    });
+    }) catch |err| {
+        if (body_out.exceeded) return error.StreamTooLong;
+        if (body_out.oom) return error.OutOfMemory;
+        return err;
+    };
+    if (body_out.exceeded or body_out.written().len > opts.max_body_bytes) return error.StreamTooLong;
     const owned = try body_out.toOwnedSlice();
-    if (owned.len > opts.max_body_bytes) {
-        allocator.free(owned);
-        return error.StreamTooLong;
-    }
     return .{
         .status = @backingInt(res.status),
         .body = owned,
@@ -96,7 +98,7 @@ pub fn streamPost(
         if (r.bufferedLen() == 0) {
             r.fillMore() catch |err| switch (err) {
                 error.EndOfStream => break,
-                else => return err,
+                error.ReadFailed => return response.bodyErr() orelse error.ReadFailed,
             };
         }
         const chunk = r.buffered();
