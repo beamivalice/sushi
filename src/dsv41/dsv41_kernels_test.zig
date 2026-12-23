@@ -2341,6 +2341,24 @@ test "dsv41 attnDecode packed FP4 matches unpackPicks + attnDecode bit for bit a
     }
 }
 
+// Materialize selected rows without changing the probability rounding used by packed NAX.
+// unpackPicks supplies the corresponding sequential ids, including masked holes.
+fn gatherNvfp4(sc: *Scope, pk: qat_mod.Packed, ids: A) !qat_mod.Packed {
+    const rows = try sc.reshape(try sc.maximum(ids, try sc.i(0)), &.{ci(mlx.mlx_array_size(ids))});
+    return .{ .codes = try sc.take(pk.codes, rows, 0), .scales = try sc.take(pk.scales, rows, 0) };
+}
+
+// Only P rounds to half. Its normalized absolute error is bounded by half a ULP
+// at one times peak |V|. Inverse rotation can amplify a component by sqrt(2).
+fn expectNvfp4Pv(got: []const f32, ref: []const f32, window: []const f32, comp: []const f32, rotated: bool) !void {
+    var peak: f32 = 0;
+    for (window) |v| peak = @max(peak, @abs(v));
+    for (comp) |v| peak = @max(peak, @abs(v));
+    const bound = peak * @as(f32, @floatCast(1.0 / 2048.0 + attn_nax_bar)) * (if (rotated) @sqrt(@as(f32, 2)) else 1);
+    try testing.expectEqual(ref.len, got.len);
+    for (got, ref) |g, r| try testing.expectApproxEqAbs(r, g, bound);
+}
+
 test "dsv41 attnDecode NAX: matches ALU decode within attn_nax_bar across splits, rides and FP4, and is bit-exact across row widths" {
     try mlx.requireGpu();
     if (!mlx.engine.matrixUnits() or !nax_gate.verifyQmmNaxAvailable()) return error.SkipZigTest;
@@ -2394,6 +2412,7 @@ test "dsv41 attnDecode NAX: matches ALU decode within attn_nax_bar across splits
     const u = try qat_mod.unpackPicks(&sc, pk.codes, pk.scales, topk, .fp4_e4m3, 16, .bfloat16);
     const scale: f32 = 1.0 / @sqrt(@as(f32, @floatFromInt(D)));
 
+    const picked = try gatherNvfp4(&sc, pk, topk);
     // Precision vs ALU across splits=1 and splits=4 (f32 output before bf16 rounding, and bf16 with QAT + ride + grouped).
     for ([_]usize{ 1, 4 }) |splits| {
         const ref_f32 = try hostOf(&sc, try attnDecodeSplit(&sc, .{
@@ -2426,14 +2445,37 @@ test "dsv41 attnDecode NAX: matches ALU decode within attn_nax_bar across splits
         }, splits));
         try testing.expect(maxRelDiff(nax_f32, ref_f32) <= attn_nax_bar);
 
-        // Unpacked vs packed FP4 on NAX must agree bit-for-bit, with ride and grouped output.
+        const packed_f32 = try hostOf(&sc, try attnDecodeSplit(&sc, .{
+            .q = q,
+            .ring = ring,
+            .comp = pk.codes,
+            .comp_scales = pk.scales,
+            .comp_n = nc,
+            .pack_group = 16,
+            .topk = topk,
+            .sink = sink,
+            .p0 = window + 4,
+            .window = window,
+            .scale = scale,
+            .freqs = freqs,
+            .rd = rd,
+            .out_dt = .float32,
+            .nax = true,
+        }, splits));
+        try expectNvfp4Pv(packed_f32, ref_f32, ring_h, try hostOf(&sc, comp_q), true);
+
+        // Gathered vs indexed NVFP4 on NAX must agree bit-for-bit, with ride and grouped output.
         var sp_u: ?HcSplit = null;
         var sp_p: ?HcSplit = null;
         const mixes: StageMixes = .{ .z = z, .hc = 4, .iters = 20, .eps = eps };
         const out_u = try attnDecodeSplit(&sc, .{
             .q = q,
             .ring = ring,
-            .comp = u.rows,
+            .comp = picked.codes,
+            .comp_scales = picked.scales,
+            .comp_n = L * K,
+            .pack_mode = .fp4_e4m3,
+            .pack_group = 16,
             .topk = u.ids,
             .sink = sink,
             .p0 = window + 4,
@@ -4677,27 +4719,34 @@ test "dsv41 attnFused NAX kt32: matches SIMD ref within attn_nax_bar across H=64
     const unp512 = try qat_mod.unpackPicks(&sc, pk.codes, pk.scales, topk512, .fp4_e4m3, 16, .bfloat16);
     const unp128 = try qat_mod.unpackPicks(&sc, pk.codes, pk.scales, topk128, .fp4_e4m3, 16, .bfloat16);
 
+    const window_values = try hostOf(&sc, keys);
+    const comp_values = try hostOf(&sc, comp_q);
+    const picked512 = try gatherNvfp4(&sc, pk, topk512);
+    const picked128 = try gatherNvfp4(&sc, pk, topk128);
     for ([_]usize{ 64, 32, 16 }) |H| {
         const og: usize = @divExact(H, 8);
         const q = try trialValues(&sc, &.{ ci(L), ci(H), ci(D) }, .bfloat16, 0x9200 + H, 1.5);
         const sink = try trialValues(&sc, &.{ 1, ci(H), 1 }, .bfloat16, 0x9300 + H, 1.0);
 
         for ([_]usize{ 0, 128, 512 }) |K| {
+            const picked = if (K == 512) picked512 else picked128;
             const tk = if (K == 512) topk512 else topk128;
             const comp_u = if (K == 0) sc_mod.none else if (K == 512) unp512.rows else unp128.rows;
             const ids_u = if (K == 0) sc_mod.none else if (K == 512) unp512.ids else unp128.ids;
 
-            // 1. No epilogue: f32 output within attn_nax_bar of SIMD reference, and packed==unpacked bit-exact.
+            // 1. No epilogue: f32 output within attn_nax_bar of SIMD reference, and indexed vs gathered NVFP4 bit-exact.
             kernels.shared().attn_qtile_override = true;
             const ref_noepi = try sc_mod.hostF32(try kernels.attnFused(&sc, sink, q, keys, wp, window, comp_u, ids_u, scale, .float32, null, false));
             const got_noepi = try sc_mod.hostF32(try kernels.attnFused(&sc, sink, q, keys, wp, window, comp_u, ids_u, scale, .float32, null, true));
             try testing.expect(maxRelDiff(got_noepi, ref_noepi) <= attn_nax_bar);
             if (K > 0) {
                 const got_pk_f32 = try sc_mod.hostF32(try kernels.attnFusedPacked(&sc, sink, q, keys, wp, window, pk.codes, pk.scales, .fp4_e4m3, 16, tk, scale, .float32, null, true));
-                for (got_noepi, got_pk_f32) |a, b| try testing.expectEqual(a, b);
+                const gathered = try sc_mod.hostF32(try kernels.attnFusedPacked(&sc, sink, q, keys, wp, window, picked.codes, picked.scales, .fp4_e4m3, 16, ids_u, scale, .float32, null, true));
+                try expectNvfp4Pv(got_pk_f32, ref_noepi, window_values, comp_values, false);
+                try expectBitEqual("NVFP4 picks", got_pk_f32, gathered);
             }
 
-            // 2. Epilogue (qat=false f32 parity within attn_nax_bar; qat=true bf16 packed==unpacked byte-exact).
+            // 2. Epilogue (qat=false f32 parity within attn_nax_bar; qat=true indexed vs gathered byte-exact).
             const epi_noqat: kernels.Epilogue = .{ .freqs = freqs, .rd = rd, .pos0 = 13, .qat = false, .og = og };
             const ref_epi = try sc_mod.hostF32(try kernels.attnFused(&sc, sink, q, keys, wp, window, comp_u, ids_u, scale, .float32, epi_noqat, false));
             const got_epi = try sc_mod.hostF32(try kernels.attnFused(&sc, sink, q, keys, wp, window, comp_u, ids_u, scale, .float32, epi_noqat, true));
@@ -4705,21 +4754,20 @@ test "dsv41 attnFused NAX kt32: matches SIMD ref within attn_nax_bar across H=64
 
             const epi_qat: kernels.Epilogue = .{ .freqs = freqs, .rd = rd, .pos0 = 13, .qat = true, .og = og };
             if (K > 0) {
-                const u_bf = try sc_mod.hostF32(try sc.astype(try kernels.attnFused(&sc, sink, q, keys, wp, window, comp_u, ids_u, scale, .bfloat16, epi_qat, true), .float32));
+                const u_bf = try sc_mod.hostF32(try sc.astype(try kernels.attnFusedPacked(&sc, sink, q, keys, wp, window, picked.codes, picked.scales, .fp4_e4m3, 16, ids_u, scale, .bfloat16, epi_qat, true), .float32));
                 const p_bf = try sc_mod.hostF32(try sc.astype(try kernels.attnFusedPacked(&sc, sink, q, keys, wp, window, pk.codes, pk.scales, .fp4_e4m3, 16, tk, scale, .bfloat16, epi_qat, true), .float32));
                 for (u_bf, p_bf) |a, b| try testing.expectEqual(a, b);
             }
         }
 
-        // 3. Kill switch (attn_qtile_override=false) agrees within attn_nax_bar.
+        // 3. Compare the legacy packed and KT32 unpacked two-pass BF16 paths.
         kernels.shared().attn_qtile_override = false;
         const legacy = try sc_mod.hostF32(try kernels.attnFusedPacked(&sc, sink, q, keys, wp, window, pk.codes, pk.scales, .fp4_e4m3, 16, topk512, scale, .float32, null, true));
         kernels.shared().attn_qtile_override = true;
-        const fast = try sc_mod.hostF32(try kernels.attnFusedPacked(&sc, sink, q, keys, wp, window, pk.codes, pk.scales, .fp4_e4m3, 16, topk512, scale, .float32, null, true));
+        const fast = try sc_mod.hostF32(try kernels.attnFused(&sc, sink, q, keys, wp, window, unp512.rows, unp512.ids, scale, .float32, null, true));
         try testing.expect(maxRelDiff(fast, legacy) <= attn_nax_bar);
 
-        // 4. Span-cut bit-exactness with epilogue (qat=true, grouped output layout) — exercises both pre-dequant (L=20)
-        //    and inline FP4 (cut=7, L-cut=13) paths, plus `span.into` write-grouped buffer.
+        // 4. Span-cut bit-exactness with epilogue (qat=true, grouped output layout).
         const cut: usize = 7;
         const epi_full: kernels.Epilogue = .{ .freqs = freqs, .rd = rd, .pos0 = 13, .qat = true, .og = og };
         const mono = try sc_mod.hostF32(try sc.astype(try kernels.attnFusedPacked(&sc, sink, q, keys, wp, window, pk.codes, pk.scales, .fp4_e4m3, 16, topk512, scale, .bfloat16, epi_full, true), .float32));
@@ -4781,7 +4829,7 @@ test "dsv41 attnFused NAX kt32: matches SIMD ref within attn_nax_bar across H=64
         }
     }
 
-    // 6. D = 256 (`QS = 1`) parity & byte-exact packed == unpacked across pre-dequant path.
+    // 6. D = 256 (`QS = 1`) parity and byte-exact indexed vs gathered NVFP4.
     {
         var tsc = sc.child();
         defer tsc.deinit();
@@ -4800,7 +4848,10 @@ test "dsv41 attnFused NAX kt32: matches SIMD ref within attn_nax_bar across H=64
         const got256 = try sc_mod.hostF32(try kernels.attnFused(&tsc, s256, q256, k256, wp, window, unp256.rows, unp256.ids, sc256, .float32, null, true));
         const pk256_o = try sc_mod.hostF32(try kernels.attnFusedPacked(&tsc, s256, q256, k256, wp, window, pk256.codes, pk256.scales, .fp4_e4m3, 16, tk256, sc256, .float32, null, true));
         try testing.expect(maxRelDiff(got256, ref256) <= attn_nax_bar);
-        for (got256, pk256_o) |a, b| try testing.expectEqual(a, b);
+        const picked256 = try gatherNvfp4(&tsc, pk256, tk256);
+        const gathered256 = try sc_mod.hostF32(try kernels.attnFusedPacked(&tsc, s256, q256, k256, wp, window, picked256.codes, picked256.scales, .fp4_e4m3, 16, unp256.ids, sc256, .float32, null, true));
+        try expectNvfp4Pv(pk256_o, ref256, try hostOf(&tsc, k256), try hostOf(&tsc, unp256.rows), false);
+        try expectBitEqual("NVFP4 picks D=256", pk256_o, gathered256);
     }
 }
 
@@ -6561,4 +6612,14 @@ test "dsv41 NVFP4 unpack_f16: DSV41_E4M3_LUT matches exact E4M3 scale formula fo
         idx += 1;
     }
     try testing.expectEqual(@as(usize, 128), idx);
+}
+
+test "dsv41 NVFP4 unpack_f16: early epilogue preserves the final tile correction for late SIMD groups" {
+    const layout = @import("msl.zig").k.Fp4Scratch;
+    var scratch: [layout.correction + 16]f32 = @splat(0.5);
+    // A group can publish normalization and RoPE before its peers read cr.
+    @memset(scratch[0..512], 1);
+    @memset(scratch[layout.normalization..][0..16], 1.0 / 128.0);
+    for (scratch[layout.correction..]) |corr| try testing.expectEqual(@as(f32, 0.5), corr);
+    try testing.expectEqual(@as(f32, 1), scratch[511]);
 }

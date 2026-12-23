@@ -802,10 +802,15 @@ pub const k = struct {
         \\dst[2] = dec8(pk.z, sb2);
         \\dst[3] = dec8(pk.w, sb3);
     ;
+    pub const Fp4Scratch = struct {
+        pub const correction = 8 * 16 * 32;
+        // RoPE uses two 256-float banks. Late SIMD groups can still be reading correction.
+        pub const normalization = 512;
+    };
+
     /// Zero-alloca inline softmax + pa load macro shared by `unpack_f16` `MODE == 2` NVFP4 NAX prefill and decode.
     pub const ATTN_NAX_FP4_U16_SOFTMAX_MACROS =
         \\#define DSV41_U16_UNROLL _Pragma("clang loop unroll(full)")
-        \\#define DSV41_U16_CONTRACT_OFF _Pragma("clang fp contract(off)")
         \\#define DSV41_U16_SOFTMAX_2B18K(S_CT, VALID_MASK, SCALE_EXPR) do { \
         \\  *(threadgroup float4*)(sp + (int(sg) * HB + int(nr0)) * 32 + (int(nc0) ^ sw(int(nr0)))) = \
         \\    float4((S_CT)[0], (S_CT)[1], (S_CT)[2], (S_CT)[3]); \
@@ -883,9 +888,13 @@ pub const k = struct {
             \\  const short nr0 = sushi_nax_r(lane, 0), nc0 = sushi_nax_c(lane, 0);
             \\  const short fcol = short(nc0 * 2);
             \\  auto sw = [](int r) { return (r & 1) << 4; };
-            \\  threadgroup float sp[NSG * HB * 32];
+            \\  constexpr int correction_offset =
+        ++ std.fmt.comptimePrint("{d}", .{Fp4Scratch.correction}) ++
+            \\;
+            \\  static_assert(correction_offset == NSG * HB * 32, "unexpected FP4 tile");
+            \\  threadgroup float sp[correction_offset + HB];
+            \\  threadgroup float* cr = sp + correction_offset;
             \\  threadgroup half pf_h[HB * 32];
-            \\  threadgroup float cr[HB];
             \\  constexpr float LOG2E = 1.4426950408889634f;
             \\  constexpr float INV_LOG2E = 0.6931471805599453f;
             \\  constexpr float DSV41_V_SHIFT = 128.0f;
@@ -1137,7 +1146,6 @@ pub const k = struct {
             \\  }
             \\#undef DSV41_U16_SOFTMAX_2B18K
             \\#undef DSV41_U16_UNROLL
-            \\#undef DSV41_U16_CONTRACT_OFF
             \\
         ++ (if (split_k)
             \\  if (sub == 0) {
@@ -1202,7 +1210,10 @@ pub const k = struct {
             const do_epi = if (is_decode) "true" else "EPI";
             const round_call = if (use_fc) round_expr ++ "(x, OT_DT)" else "float(OT(x))";
             break :blk
-                \\  if (sub == 0) cr[hh] = (lsum > 0.0f) ? (1.0f / (lsum * DSV41_V_SHIFT)) : 0.0f;
+                \\  threadgroup float* norm = sp +
+            ++ std.fmt.comptimePrint("{d}", .{Fp4Scratch.normalization}) ++
+                \\;
+                \\  if (sub == 0) norm[hh] = (lsum > 0.0f) ? (1.0f / (lsum * DSV41_V_SHIFT)) : 0.0f;
                 \\  if (
             ++ do_epi ++
                 \\ && RD > 0 && int(tid) < RD / 2) {
@@ -1226,7 +1237,7 @@ pub const k = struct {
                 \\  DSV41_U16_EMIT_UNROLL \
                 \\  for (int hs = 0; hs < 2; ++hs) { \
                 \\    const int row = int(nr0) + hs * 8; \
-                \\    const float inv = cr[row]; \
+                \\    const float inv = norm[row]; \
                 \\    const int head = h0 + row; \
                 \\    if (
             ++ do_epi ++
