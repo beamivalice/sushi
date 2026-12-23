@@ -329,7 +329,7 @@ pub fn kvRefusalImpl(buf: []u8, config: *const ModelConfig, kv: kv_quant.KVQuant
     const arch_says = arch_flags.kvQuantRequestRefusal(config, kv);
     if (config.static_ledger == null) return arch_says;
     const own = bills_policy.configuredKvQuantFor(config);
-    if (kv.scheme == own.scheme and (kv.scheme == .off or kv.bits == own.bits)) return arch_says;
+    if (kv.scheme == own.scheme and (kv.scheme == .off or (kv.bits == own.bits and kv.group_size == own.group_size))) return arch_says;
     return try std.fmt.bufPrint(buf, "This model serves only kv_quant {s}, the width it was loaded with (--kv-quant): a request may not name another.{s}{s}", .{ own.wireName(), if (arch_says != null) " " else "", arch_says orelse "" });
 }
 

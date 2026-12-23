@@ -834,7 +834,7 @@ pub fn forwardAttn(
                     const kv = try step5_store.slidingReadBf16(sl, o, true);
                     attn_out_3d = try runSlidingAttn(o, gpa, q, kv.k, kv.v, 0, -1, scale, use_gpu);
                 }
-            } else if (sl.pos > 0 and sl.pos + t <= window and use_gpu and sl.kv_cfg.scheme == .affine and
+            } else if (sl.pos > 0 and sl.pos + t <= window and use_gpu and sl.kv_cfg.isQuant() and
                 step5_attn.quantParamsSupported(o.s, q, sl.hkv, sl.head_dim, sl.kv_cfg.bits, sl.kv_cfg.group_size))
             {
                 const prev_pos = sl.pos;
@@ -1324,7 +1324,7 @@ pub fn forwardAttnJoinedGroups(
                         }
                         const kv = try step5_store.slidingReadBf16(sl, &ro, true);
                         break :blk try runSlidingAttn(&ro, gpa, qi, kv.k, kv.v, 0, -1, scale, use_gpu);
-                    } else if (sl.pos > 0 and sl.pos + t_i <= window and use_gpu and sl.kv_cfg.scheme == .affine and
+                    } else if (sl.pos > 0 and sl.pos + t_i <= window and use_gpu and sl.kv_cfg.isQuant() and
                         step5_attn.quantParamsSupported(ro.s, qi, sl.hkv, sl.head_dim, sl.kv_cfg.bits, sl.kv_cfg.group_size))
                     {
                         const prev_pos = sl.pos;

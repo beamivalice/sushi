@@ -887,7 +887,8 @@ pub fn qsaBatchedAttn(
             }
         }
     }
-    const stacked = try qsaBatchedGatherAttnWith(self.allocator, self.s, q_rope, views, blks, slot_masks, ratio, attn_scale, arms, @intCast(self.config.indexer_budget), adaptive_nsplit, slots[0].cache.config.scheme == .off);
+    const allow_bf16_slots = slots[0].cache.config.scheme == .off and (layer != self.config.num_hidden_layers or self.cache.config.scheme == .off);
+    const stacked = try qsaBatchedGatherAttnWith(self.allocator, self.s, q_rope, views, blks, slot_masks, ratio, attn_scale, arms, @intCast(self.config.indexer_budget), adaptive_nsplit, allow_bf16_slots);
     for (slots, arms) |slot_ctx, arm| {
         qwen4_state.ctxOf(slot_ctx).qsa_arms.note(arm);
         if (self.spec.cost_trace.active) self.spec.cost_trace.attention |= switch (arm) {

@@ -74,7 +74,9 @@ auto pv_hb_ty = pv_op.template get_right_input_cooperative_tensor<half, half, fl
 auto of0 = pv_op.template get_destination_cooperative_tensor<
     metal::remove_addrspace_t<decltype(pv_ha_ty)>,
     metal::remove_addrspace_t<decltype(pv_hb_ty)>, float>();
-auto of1 = of0;
+auto of1 = pv_op.template get_destination_cooperative_tensor<
+    metal::remove_addrspace_t<decltype(pv_ha_ty)>,
+    metal::remove_addrspace_t<decltype(pv_hb_ty)>, float>();
 #pragma clang loop unroll(full)
 for (int i = 0; i < 16; ++i) { of0[i] = 0.0f; of1[i] = 0.0f; }
 
@@ -88,7 +90,9 @@ if (nw > 0) {
   auto of_w0 = pv_op.template get_destination_cooperative_tensor<
       metal::remove_addrspace_t<decltype(pa)>,
       metal::remove_addrspace_t<decltype(vb)>, float>();
-  auto of_w1 = of_w0;
+  auto of_w1 = pv_op.template get_destination_cooperative_tensor<
+      metal::remove_addrspace_t<decltype(pa)>,
+      metal::remove_addrspace_t<decltype(vb)>, float>();
   #pragma clang loop unroll(full)
   for (int i = 0; i < 16; ++i) { of_w0[i] = 0.0f; of_w1[i] = 0.0f; qa0[i] = qb0[i]; qa1[i] = qb1[i]; }
   const auto z8 = metal::vec<T, 8>(T(0));

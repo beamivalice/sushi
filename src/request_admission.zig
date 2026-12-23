@@ -172,6 +172,12 @@ const IdleUnloadFit = struct {
 
 /// `model` is the requested model (null in a test with none), whose hot cache alone is credited and which stays loaded.
 /// `media` is the request's deferred images, which a load on the ledger bills with the request.
+/// Refusal for a request's explicit `kv_quant` override, or null when the request inherits the load's own admitted mode.
+pub fn kvOverrideRefusal(buf: []u8, config: *const model_mod.ModelConfig, kv_override: ?trunk.KVQuantConfig) !?[]const u8 {
+    const kv = kv_override orelse return null;
+    return static_bill.kvRefusal(buf, config, kv);
+}
+
 pub fn checkAttentionMemory(
     allocator: std.mem.Allocator,
     stream: *http_conn.Conn,
@@ -189,7 +195,7 @@ pub fn checkAttentionMemory(
     defer bills_policy.setPricingAblation(pricing);
     const kv = kv_override orelse bills_policy.configuredKvQuantFor(config);
     var kv_buf: [384]u8 = undefined;
-    if (try static_bill.kvRefusal(&kv_buf, config, kv)) |msg| {
+    if (try kvOverrideRefusal(&kv_buf, config, kv_override)) |msg| {
         if (is_anthropic) {
             try http_conn.sendAnthropicError(allocator, stream, "invalid_request_error", msg, 400);
         } else {
@@ -741,4 +747,22 @@ test "currentGpuMemoryCeiling and off-ledger checkAttentionMemory treat unread a
     defer wire.deinit();
     const prompt = [_]u32{ 1, 2, 3, 4 };
     try t.expect(try checkAttentionMemory(a, &wire.conn, &prompt, 16, &cfg, null, false, null, false, false, null));
+}
+
+test "request admission: kvOverrideRefusal accepts null override and checks explicit overrides against ledger" {
+    const t = std.testing;
+    const ledger = @import("billing/ledger.zig");
+    const launch_state = @import("runtime_state.zig");
+    const saved_kv = launch_state.shared().configured_kv_quant;
+    defer launch_state.shared().configured_kv_quant = saved_kv;
+    launch_state.shared().configured_kv_quant = null;
+
+    var l: ledger.Ledger = .{};
+    var cfg = model_mod.ModelConfig{ .model_type = "not_a_served_arch", .static_ledger = &l };
+    var buf: [384]u8 = undefined;
+
+    try t.expect(try kvOverrideRefusal(&buf, &cfg, null) == null);
+    try t.expect(try kvOverrideRefusal(&buf, &cfg, bills_policy.configuredKvQuantFor(&cfg)) == null);
+    try t.expect(try kvOverrideRefusal(&buf, &cfg, .dense) != null);
+    try t.expect(try kvOverrideRefusal(&buf, &cfg, trunk.KVQuantConfig.affine(4)) != null);
 }

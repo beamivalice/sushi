@@ -1883,7 +1883,9 @@ pub const k = struct {
             \\auto of0 = pv_op.template get_destination_cooperative_tensor<
             \\    metal::remove_addrspace_t<decltype(pa)>,
             \\    metal::remove_addrspace_t<decltype(vb)>, float>();
-            \\auto of1 = of0;
+            \\auto of1 = pv_op.template get_destination_cooperative_tensor<
+            \\    metal::remove_addrspace_t<decltype(pa)>,
+            \\    metal::remove_addrspace_t<decltype(vb)>, float>();
             \\#pragma clang loop unroll(full)
             \\for (uint i = 0u; i < 16u; ++i) { of0[i] = 0.0f; of1[i] = 0.0f; }
             \\{

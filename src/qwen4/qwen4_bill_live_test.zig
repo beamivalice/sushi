@@ -673,7 +673,7 @@ test "Flash-Next streamed: the 32 GB recipe's verdicts at --ssd-budget-gb 17 and
     const plan_at = model_load_streaming.BudgetPlanner{ .io = t.io, .allocator = a, .config = &config, .model_dir = dir, .vision = false, .assistant = 0, .beside = 0, .mtp_on = false };
     // Every arm includes one 7_281_856 B PLE cache for qwen4-stq-cut: 66_816 × (100 B row + 8 B key/age),
     // a 65_536 B doorkeeper and the 192 B RowCache owner. The M1 has no NAX and uses FP16.
-    const fp16_bill: u64 = 5_074_564_064;
+    const fp16_bill: u64 = 5_074_932_488;
     // On resident Cooler, `rateGroupedPrefillBytesPerRow` fits inside `fitted` (`qwen4_bill_test`), so INT8 MoE does not lower the bill.
     const int8_moe_bill: u64 = fp16_bill;
     {

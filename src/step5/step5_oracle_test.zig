@@ -350,6 +350,20 @@ test "step5 metallib: all 27 custom kernels emit SIMD/NAX Metal units and resolv
             });
         }
     }
+    for ([_][]const u8{ "sushi_step5_attn_nax_i8", "sushi_step5_attn_simd_i8" }) |iname| {
+        try expectResolve(iname, &.{
+            ri("q", .bfloat16),
+            ri("k_q", .uint32),
+            ri("k_s", .float16),
+            ri("v_q", .uint32),
+            ri("v_s", .float16),
+            ri("packed", .int32),
+            ri("counts", .int32),
+            ri("meta", .int32),
+        }, &.{ .bfloat16, .float32 }, &.{
+            ti("NSG", 6), ti("G", 4), ti("HPG", 16), tb("SPARSE", true), tb("SPLIT", false), td("OT", .bfloat16),
+        });
+    }
     try expectResolve("sushi_step5_attn_merge", &.{ ri("partial_out", .float32), ri("partial_lse", .float32) }, &.{.bfloat16}, &.{
         ti("D", 192),
     });
@@ -689,6 +703,7 @@ test "step5 oracle: KV quantization (kv8, kv6, kv4) stays close to BF16 prefill 
     const demb0 = try o.cast(try o.take(model.embed, t0_arr, 0), .float32);
 
     const configs = [_]struct { name: []const u8, cfg: kv_quant.KVQuantConfig, layer_bar: f64 }{
+        .{ .name = "kv8_sym_i8", .cfg = kv_quant.KVQuantConfig.symI8(), .layer_bar = 1.5e-2 },
         .{ .name = "kv8", .cfg = .{ .scheme = .affine, .bits = 8, .group_size = 64 }, .layer_bar = 1.5e-2 },
         .{ .name = "kv6", .cfg = .{ .scheme = .affine, .bits = 6, .group_size = 64 }, .layer_bar = 4e-2 },
         .{ .name = "kv4", .cfg = .{ .scheme = .affine, .bits = 4, .group_size = 64 }, .layer_bar = 1.5e-1 },

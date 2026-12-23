@@ -193,19 +193,20 @@ pub const OffloadEnvelopeInfo = struct {
 
 // ── KV / DSA State Layout (`step5_store`) ────────────────────────────────────────────────────────
 
-/// Zero-copy view of raw quantized K/V cache backing buffers (`[cap, words]` U32 + `[cap, groups]` BF16).
+/// Zero-copy view of raw quantized K/V cache backing buffers (`[cap, words]` U32 + `[cap, groups]` scales/biases).
 pub const QuantKv = struct {
     k_q: Arr,
     k_s: Arr,
-    k_b: Arr,
+    k_b: ?Arr = null,
     v_q: Arr,
     v_s: Arr,
-    v_b: Arr,
+    v_b: ?Arr = null,
     n_kv: usize,
     hkv: usize,
     head_dim: usize,
     bits: u8,
     group_size: u32,
+    scheme: kv_quant.Scheme = .affine,
 };
 
 pub const KvPair = struct { k: Arr, v: Arr };
@@ -306,22 +307,23 @@ pub const SlidingState = struct {
         return if (self.pos > self.window) (self.pos % self.window) else 0;
     }
 
-    /// Zero-copy view of the raw quantized ring buffers for in-kernel quantized attention (affine only).
+    /// Zero-copy view of the raw quantized ring buffers for in-kernel quantized attention (affine and sym_i8).
     pub fn rawQuantKv(self: *const SlidingState) ?QuantKv {
         const live = self.liveLen();
-        if (self.kv_cfg.scheme != .affine or live == 0) return null;
+        if (!self.kv_cfg.isQuant() or live == 0) return null;
         return .{
             .k_q = self.k_q orelse return null,
             .k_s = self.k_s orelse return null,
-            .k_b = self.k_b orelse return null,
+            .k_b = if (self.kv_cfg.hasBiases()) (self.k_b orelse return null) else null,
             .v_q = self.v_q orelse return null,
             .v_s = self.v_s orelse return null,
-            .v_b = self.v_b orelse return null,
+            .v_b = if (self.kv_cfg.hasBiases()) (self.v_b orelse return null) else null,
             .n_kv = live,
             .hkv = self.hkv,
             .head_dim = self.head_dim,
             .bits = self.kv_cfg.bits,
             .group_size = self.kv_cfg.group_size,
+            .scheme = self.kv_cfg.scheme,
         };
     }
 };
@@ -529,24 +531,25 @@ pub const DsaState = struct {
         }
     }
 
-    /// Zero-copy view of the raw quantized K/V backing buffers (`used = pos <= cap`) for in-kernel attention (affine only).
+    /// Zero-copy view of the raw quantized K/V backing buffers (`used = pos <= cap`) for in-kernel attention (affine and sym_i8).
     pub fn rawQuantKv(self: *const DsaState) ?QuantKv {
-        if (self.kv_cfg.scheme != .affine or self.pos == 0) return null;
+        if (!self.kv_cfg.isQuant() or self.pos == 0) return null;
         const ks = &(self.k_qstore orelse return null);
         const vs = &(self.v_qstore orelse return null);
         if (ks.cap < self.pos or vs.cap < self.pos) return null;
         return .{
             .k_q = ks.buf(0),
             .k_s = ks.buf(1),
-            .k_b = ks.buf(2),
+            .k_b = if (self.kv_cfg.hasBiases()) ks.buf(2) else null,
             .v_q = vs.buf(0),
             .v_s = vs.buf(1),
-            .v_b = vs.buf(2),
+            .v_b = if (self.kv_cfg.hasBiases()) vs.buf(2) else null,
             .n_kv = self.pos,
             .hkv = self.hkv,
             .head_dim = self.head_dim,
             .bits = self.kv_cfg.bits,
             .group_size = self.kv_cfg.group_size,
+            .scheme = self.kv_cfg.scheme,
         };
     }
 };
@@ -837,7 +840,44 @@ pub const Tower = struct {
     }
 
     pub fn encodeImages(self: *const Tower, o: *Ops, pixel_values: Arr, stages: ?*VisionStages) !Arr {
-        return o.own(try callCore("visionTowerEncodeImages", .{ self, o.s, pixel_values, stages }));
+        const out = try callCore("visionTowerEncodeImages", .{ self, o.s, pixel_values, stages });
+        const owned = try o.own(out);
+        if (stages) |st| {
+            const blk_count = @min(self.blocks.len, st.blocks.len);
+            var owned_ln = false;
+            var owned_blks: usize = 0;
+            var owned_vis = false;
+            var owned_d1 = false;
+            var owned_d2 = false;
+            errdefer {
+                if (!owned_ln) if (st.ln_pre) |a| api.free(a);
+                for (st.blocks[owned_blks..blk_count]) |a| api.free(a);
+                if (!owned_vis) if (st.vision_out) |a| api.free(a);
+                if (!owned_d1) if (st.down1_out) |a| api.free(a);
+                if (!owned_d2) if (st.down2_out) |a| api.free(a);
+            }
+            if (st.ln_pre) |a| {
+                _ = try o.own(a);
+                owned_ln = true;
+            }
+            for (st.blocks[0..blk_count]) |a| {
+                _ = try o.own(a);
+                owned_blks += 1;
+            }
+            if (st.vision_out) |a| {
+                _ = try o.own(a);
+                owned_vis = true;
+            }
+            if (st.down1_out) |a| {
+                _ = try o.own(a);
+                owned_d1 = true;
+            }
+            if (st.down2_out) |a| {
+                _ = try o.own(a);
+                owned_d2 = true;
+            }
+        }
+        return owned;
     }
 
     pub fn encodeHost(self: *const Tower, o: *Ops, pixels: []const u8, grid_h: u32, grid_w: u32) !Arr {

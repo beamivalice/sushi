@@ -37,12 +37,14 @@ pub fn useNax() bool {
 pub const nax_header = arch_msl.step5_attn.nax_header;
 
 pub const nax_quant_header = arch_msl.step5_attn.nax_quant_header;
+pub const nax_sym_i8_header = arch_msl.step5_attn.nax_sym_i8_header;
 
 // ── Shared SIMD Header ───────────────────────────────────────────────────────────────────────────
 
 pub const simd_header = arch_msl.step5_attn.simd_header;
 
 pub const simd_quant_header = arch_msl.step5_attn.simd_quant_header;
+pub const simd_sym_i8_header = arch_msl.step5_attn.simd_sym_i8_header;
 
 // ── 1. NAX Unified Sliding + Sparse GQA Attention (`sushi_step5_attn_nax`) ───────────────────────
 
@@ -57,6 +59,10 @@ pub const simd_source = arch_msl.step5_attn.simd_source;
 pub const nax_quant_source = arch_msl.step5_attn.nax_quant_source;
 
 pub const simd_quant_source = arch_msl.step5_attn.simd_quant_source;
+
+pub const nax_sym_i8_source = arch_msl.step5_attn.nax_sym_i8_source;
+
+pub const simd_sym_i8_source = arch_msl.step5_attn.simd_sym_i8_source;
 
 // ── 4. Split-K LSE Merge (`sushi_step5_attn_merge`) ──────────────────────────────────────────────
 
@@ -111,6 +117,8 @@ var nax_kernel: ?api.Kernel = null;
 var simd_kernel: ?api.Kernel = null;
 var nax_quant_kernel: ?api.Kernel = null;
 var simd_quant_kernel: ?api.Kernel = null;
+var nax_sym_i8_kernel: ?api.Kernel = null;
+var simd_sym_i8_kernel: ?api.Kernel = null;
 var merge_kernel: ?api.Kernel = null;
 
 fn getAttnKernel(is_nax: bool) !api.Kernel {
@@ -131,6 +139,17 @@ fn getQuantAttnKernel(is_nax: bool) !api.Kernel {
     const src = if (is_nax) nax_quant_source else simd_quant_source;
     const hdr = if (is_nax) nax_quant_header else simd_quant_header;
     const k = try api.createKernel(name, &.{ "q", "k_q", "k_s", "k_b", "v_q", "v_s", "v_b", "packed", "counts", "meta" }, &.{ "out", "lse" }, src, hdr, true, false);
+    slot.* = k;
+    return k;
+}
+
+fn getSymI8AttnKernel(is_nax: bool) !api.Kernel {
+    const slot = if (is_nax) &nax_sym_i8_kernel else &simd_sym_i8_kernel;
+    if (slot.*) |k| return k;
+    const name = if (is_nax) "sushi_step5_attn_nax_i8" else "sushi_step5_attn_simd_i8";
+    const src = if (is_nax) nax_sym_i8_source else simd_sym_i8_source;
+    const hdr = if (is_nax) nax_sym_i8_header else simd_sym_i8_header;
+    const k = try api.createKernel(name, &.{ "q", "k_q", "k_s", "v_q", "v_s", "packed", "counts", "meta" }, &.{ "out", "lse" }, src, hdr, true, false);
     slot.* = k;
     return k;
 }
@@ -252,20 +271,31 @@ pub fn quantParamsSupported(s: api.Stream, q: Arr, hkv: usize, head_dim: usize, 
     if (hq % hkv != 0) return false;
     const hpg = hq / hkv;
     if (hpg == 0 or hpg > 16) return false;
-    if (group_size != 64) return false;
-    if (bits != 4 and bits != 6 and bits != 8) return false;
+    const ok_affine = group_size == 64 and (bits == 4 or bits == 6 or bits == 8);
+    const ok_sym_i8 = group_size == 16 and bits == 8;
+    if (!ok_affine and !ok_sym_i8) return false;
     return api.dtype(q) == .bfloat16;
 }
 
 pub fn appliesQuant(s: api.Stream, q: Arr, kv: QuantKv) bool {
     if (kv.n_kv == 0) return false;
     if (!quantParamsSupported(s, q, kv.hkv, kv.head_dim, kv.bits, kv.group_size)) return false;
+    if (kv.scheme == .sym_i8) {
+        return kv.bits == 8 and kv.group_size == 16 and
+            api.dtype(kv.k_q) == .uint32 and
+            api.dtype(kv.k_s) == .float16 and
+            api.dtype(kv.v_q) == .uint32 and
+            api.dtype(kv.v_s) == .float16;
+    }
+    if (kv.scheme != .affine or kv.group_size != 64) return false;
+    const k_b = kv.k_b orelse return false;
+    const v_b = kv.v_b orelse return false;
     return api.dtype(kv.k_q) == .uint32 and
         api.dtype(kv.k_s) == .bfloat16 and
-        api.dtype(kv.k_b) == .bfloat16 and
+        api.dtype(k_b) == .bfloat16 and
         api.dtype(kv.v_q) == .uint32 and
         api.dtype(kv.v_s) == .bfloat16 and
-        api.dtype(kv.v_b) == .bfloat16;
+        api.dtype(v_b) == .bfloat16;
 }
 
 /// Sliding-window or non-causal GQA attention: `q [T, H_q, D]`, `k, v [N_kv, G, D]` BF16 -> `[T, H_q, D]` BF16.
@@ -467,24 +497,38 @@ fn runAttnQuant(
     if (splits < 1 or splits > 64) return error.Step5AttnSplits;
     const is_nax = useNax();
     const out_dt: api.Dtype = if (splits > 1) .float32 else .bfloat16;
-    const kern = try getQuantAttnKernel(is_nax);
-    const cfg = try quant_attn_cfgs.get(.{
-        .is_nax = is_nax,
-        .t = t,
-        .g = g,
-        .hpg = hpg,
-        .nsg = nsg,
-        .bits = @intCast(kv.bits),
-        .splits = splits,
-        .sparse = is_sparse,
-        .out_dt = out_dt,
-    }, buildQuantAttn);
-
     const mv = [_]i32{ p0, window, n_kv, rsize, Kcfg.bits(scale), slots_per_split, topk_stride, splits, start_slot, ring_len };
     const meta = try api.newData(&mv, &.{10}, .int32);
     defer api.free(meta);
 
-    const out = try api.launch2(kern, &.{ q, kv.k_q, kv.k_s, kv.k_b, kv.v_q, kv.v_s, kv.v_b, packed_regions, counts, meta }, cfg);
+    const out = if (kv.scheme == .sym_i8) blk: {
+        const kern = try getSymI8AttnKernel(is_nax);
+        const cfg = try attn_cfgs.get(.{
+            .is_nax = is_nax,
+            .t = t,
+            .g = g,
+            .hpg = hpg,
+            .nsg = nsg,
+            .splits = splits,
+            .sparse = is_sparse,
+            .out_dt = out_dt,
+        }, buildAttn);
+        break :blk try api.launch2(kern, &.{ q, kv.k_q, kv.k_s, kv.v_q, kv.v_s, packed_regions, counts, meta }, cfg);
+    } else blk: {
+        const kern = try getQuantAttnKernel(is_nax);
+        const cfg = try quant_attn_cfgs.get(.{
+            .is_nax = is_nax,
+            .t = t,
+            .g = g,
+            .hpg = hpg,
+            .nsg = nsg,
+            .bits = @intCast(kv.bits),
+            .splits = splits,
+            .sparse = is_sparse,
+            .out_dt = out_dt,
+        }, buildQuantAttn);
+        break :blk try api.launch2(kern, &.{ q, kv.k_q, kv.k_s, kv.k_b.?, kv.v_q, kv.v_s, kv.v_b.?, packed_regions, counts, meta }, cfg);
+    };
     if (splits == 1) {
         api.free(out[1]);
         return out[0];
@@ -897,8 +941,12 @@ test "step5 attn: in-kernel kv8/kv6/kv4 sliding (split-K + wrapped ring) and spa
         ct[si] = try inputs_o.own(try api.newData(ct_h.ptr, &.{@intCast(g * t_sp)}, .int32));
     }
 
-    for ([_]u8{ 8, 6, 4 }) |bits| {
-        const kv_cfg = kv_quant.KVQuantConfig.affine(bits);
+    for ([_]kv_quant.KVQuantConfig{
+        kv_quant.KVQuantConfig.symI8(),
+        kv_quant.KVQuantConfig.affine(8),
+        kv_quant.KVQuantConfig.affine(6),
+        kv_quant.KVQuantConfig.affine(4),
+    }) |kv_cfg| {
 
         // (a) Sliding decode (T=1) with split-K (n_kv=320 -> splits=5) and wrapped ring causal (window=16, pos=23, start_slot=7).
         {
@@ -1211,10 +1259,10 @@ test "step5 attn slab: layout-driven pack + sparse attention over remapped slab 
             const planes = [_]struct { arr: Arr, off: u32, per_row: u32, is_u32: bool }{
                 .{ .arr = qkv.?.k_q, .off = layout.k_q, .per_row = words, .is_u32 = true },
                 .{ .arr = qkv.?.k_s, .off = layout.k_s, .per_row = groups, .is_u32 = false },
-                .{ .arr = qkv.?.k_b, .off = layout.k_b, .per_row = groups, .is_u32 = false },
+                .{ .arr = qkv.?.k_b.?, .off = layout.k_b, .per_row = groups, .is_u32 = false },
                 .{ .arr = qkv.?.v_q, .off = layout.v_q, .per_row = words, .is_u32 = true },
                 .{ .arr = qkv.?.v_s, .off = layout.v_s, .per_row = groups, .is_u32 = false },
-                .{ .arr = qkv.?.v_b, .off = layout.v_b, .per_row = groups, .is_u32 = false },
+                .{ .arr = qkv.?.v_b.?, .off = layout.v_b, .per_row = groups, .is_u32 = false },
             };
             for (planes) |pl| {
                 const esz: usize = if (pl.is_u32) 4 else 2;

@@ -1258,7 +1258,7 @@ pub fn getMultimodalEmbeddingsImpl(
 pub fn reserveForImpl(self: *Model, reach: usize) !void {
     const req_ = self.req();
     if (reach < req_.pos) return error.Step5ReachBelowState;
-    if (req_.kv.isQuant() and self.config.head_dim % 64 != 0) return error.Step5KvWidthUnsupported;
+    if (req_.kv.isQuant() and self.config.head_dim % req_.kv.group_size != 0) return error.Step5KvWidthUnsupported;
     req_.reach = reach;
     const owned = api.engine.widePhase();
     defer owned.end();

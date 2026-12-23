@@ -249,7 +249,7 @@ pub const test_domains = [_]TestDomain{
         .steps = &.{
             .{ .name = "test-qwen4-kv-offload", .files = &.{"qwen4/qwen4_offload_test"}, .holds_cut = false, .run_gib = 2, .lane = .gpu, .weight = 10 },
             .{ .name = "test-qwen-shared-ext", .group = "test-qwen-core", .files = &.{ "qwen4/qwen4_hc_prefill_test", "qwen4/qwen4_trunk_stq_test" }, .holds_cut = false, .run_gib = 4, .weight = 22 },
-            .{ .name = "test-qwen-core-ext", .group = "test-qwen-core", .rest = true, .weight = 26 },
+            .{ .name = "test-qwen-core-ext", .group = "test-qwen-core", .rest = true, .run_gib = 14, .weight = 26 },
         },
     },
     .{
@@ -988,7 +988,7 @@ pub const TestRuns = struct {
         if (self.log) |path| run.addArg(b.fmt("--env=SUSHI_TEST_LOG={s}", .{path}));
         addMemoArgs(run, self.test_cache);
         addLaneArgs(b, run, lane, self.slot_caps);
-        run.step.max_rss = (if (self.fixture_cut and holds_cut) cut_run_gib else run_gib) * gib;
+        run.step.max_rss = (if (self.fixture_cut and holds_cut) @max(cut_run_gib, run_gib) else run_gib) * gib;
         return run;
     }
 
@@ -1150,7 +1150,8 @@ test "wave-1 long-pole steps balance pso/gpu lanes and fit within the 72 GiB M5 
         } else for (d.steps) |s| {
             if (s.weight >= long_pole_min_weight) {
                 const holds_cut = s.holds_cut orelse d.cut;
-                wave1_gib += if (holds_cut) cut_run_gib else (s.run_gib orelse d.run_gib);
+                const step_gib = s.run_gib orelse d.run_gib;
+                wave1_gib += if (holds_cut) @max(cut_run_gib, step_gib) else step_gib;
                 wave1_count += 1;
                 const lane = s.lane orelse d.lane;
                 if (lane == .pso) wave1_pso += 1 else if (lane == .gpu) wave1_gpu += 1;
