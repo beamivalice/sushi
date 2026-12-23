@@ -132,6 +132,10 @@ pub const Known = error{
     // Chat template & media errors
     ImageUndecodable,
     MediaLayoutUnsupported,
+    MediaShort,
+    MediaWrap,
+    PlanDataSteers,
+    InPlaceBufferOffPageGrid,
     NoPatchGridEncoder,
     UnexpectedQuantizeOutput,
     InvalidResampleCoefficients,

@@ -3,6 +3,10 @@
 const std = @import("std");
 const msl = @import("kernels/msl/metal_def.zig");
 const mlx = @import("tensor.zig");
+const split = @import("unit_split.zig");
+const cooler_call = @import("cooler_call.zig");
+
+pub const Error = error{ OutOfMemory, TensorError, TensorUnsupported, MetalKernelCompileFailed };
 
 pub const A = mlx.mlx_array;
 pub const Tmpl = struct { name: [*:0]const u8, v: c_int };
@@ -189,7 +193,8 @@ pub const CfgCache = struct {
         return h.final();
     }
 
-    pub fn acquire(self: *CfgCache, outs: []const OutSpec, grid: Grid, tg: Grid, ints: []const Tmpl, dts: []const TDtype) !Acquired {
+    pub fn acquire(self: *CfgCache, outs: []const OutSpec, grid: Grid, tg: Grid, ints: []const Tmpl, dts: []const TDtype) Error!Acquired {
+        if (comptime split.call_cooler_extern) return cooler_call.callTyped("metal_def_CfgCache_acquire", @TypeOf(acquire), .{ self, outs, grid, tg, ints, dts });
         const grid_i = [3]c_int{ ci(grid[0]), ci(grid[1]), ci(grid[2]) };
         const tg_i = [3]c_int{ ci(tg[0]), ci(tg[1]), ci(tg[2]) };
         if (!canCache(outs, ints, dts)) {
@@ -234,6 +239,7 @@ pub const CfgCache = struct {
     }
 
     pub fn deinit(self: *CfgCache) void {
+        if (comptime split.call_cooler_extern) return cooler_call.callTyped("metal_def_CfgCache_deinit", @TypeOf(deinit), .{self});
         for (self.slots[0..self.len]) |s| _ = mlx.mlx_fast_metal_kernel_config_free(s.cfg);
         self.len = 0;
         self.last = 0;
@@ -255,6 +261,7 @@ pub const Def = struct {
 
     /// Frees every cached config and the compiled kernel handle, if built.
     pub fn deinit(self: *Def) void {
+        if (comptime split.call_cooler_extern) return cooler_call.callTyped("metal_def_Def_deinit", @TypeOf(deinit), .{self});
         self.cfgs.deinit();
         if (self.built) |k| {
             _ = mlx.mlx_fast_metal_kernel_free(k);
@@ -278,7 +285,8 @@ fn buildConfig(outs: []const OutSpec, grid: [3]c_int, tg: [3]c_int, ints: []cons
     return cfg;
 }
 
-pub fn kernelNew(slot: *?mlx.mlx_fast_metal_kernel, name: [*:0]const u8, inputs: []const [*:0]const u8, outputs: []const [*:0]const u8, source: [:0]const u8, header: [:0]const u8) !mlx.mlx_fast_metal_kernel {
+pub fn kernelNew(slot: *?mlx.mlx_fast_metal_kernel, name: [*:0]const u8, inputs: []const [*:0]const u8, outputs: []const [*:0]const u8, source: [:0]const u8, header: [:0]const u8) Error!mlx.mlx_fast_metal_kernel {
+    if (comptime split.call_cooler_extern) return cooler_call.callTyped("metal_def_kernelNew", @TypeOf(kernelNew), .{ slot, name, inputs, outputs, source, header });
     if (slot.*) |k| return k;
     const iv = mlx.mlx_vector_string_new_data(inputs.ptr, inputs.len);
     defer _ = mlx.mlx_vector_string_free(iv);
@@ -292,7 +300,8 @@ pub fn kernelNew(slot: *?mlx.mlx_fast_metal_kernel, name: [*:0]const u8, inputs:
 
 /// Applies `k` on `s`, or on the GPU stream when `s` is the CPU's (a Metal kernel runs on the GPU even inside an exact
 /// CPU-stream test), and fills `outs` with arrays the caller frees; with `into`, the first output is written over it.
-pub fn applyKernel(s: mlx.mlx_stream, k: mlx.mlx_fast_metal_kernel, inputs: []const A, cfg: mlx.mlx_fast_metal_kernel_config, outs: []A, into: ?A) !void {
+pub fn applyKernel(s: mlx.mlx_stream, k: mlx.mlx_fast_metal_kernel, inputs: []const A, cfg: mlx.mlx_fast_metal_kernel_config, outs: []A, into: ?A) Error!void {
+    if (comptime split.call_cooler_extern) return cooler_call.callTyped("metal_def_applyKernel", @TypeOf(applyKernel), .{ s, k, inputs, cfg, outs, into });
     const iv = mlx.mlx_vector_array_new_data(inputs.ptr, inputs.len);
     defer _ = mlx.mlx_vector_array_free(iv);
     var ov = mlx.mlx_vector_array_new();
@@ -319,7 +328,8 @@ pub fn applyKernel(s: mlx.mlx_stream, k: mlx.mlx_fast_metal_kernel, inputs: []co
 
 /// Launches `def` on `s` with `outs`' shapes, the grid and threadgroup, and the template args; `result` gets arrays the
 /// caller frees.
-pub fn launch(s: mlx.mlx_stream, def: *Def, inputs: []const A, outs: []const OutSpec, grid: Grid, tg: Grid, ints: []const Tmpl, dts: []const TDtype, result: []A) !void {
+pub fn launch(s: mlx.mlx_stream, def: *Def, inputs: []const A, outs: []const OutSpec, grid: Grid, tg: Grid, ints: []const Tmpl, dts: []const TDtype, result: []A) Error!void {
+    if (comptime split.call_cooler_extern) return cooler_call.callTyped("metal_def_launch", @TypeOf(launch), .{ s, def, inputs, outs, grid, tg, ints, dts, result });
     const k = try kernelNew(&def.built, def.name, def.ins, def.outs, def.source, def.header);
     const acq = try def.cfgs.acquire(outs, grid, tg, ints, dts);
     defer acq.release();
@@ -329,7 +339,8 @@ pub fn launch(s: mlx.mlx_stream, def: *Def, inputs: []const A, outs: []const Out
 /// Launches `def` on `s` writing its outputs directly into `dsts` (`mlx.kernelApplyInPlace`, the engine's stream only).
 /// Returns false when `s` is not the engine's stream or any destination is not an engine tensor, so the caller can fall
 /// back to fresh outputs.
-pub fn launchInPlace(s: mlx.mlx_stream, def: *Def, inputs: []const A, outs: []const OutSpec, grid: Grid, tg: Grid, ints: []const Tmpl, dts: []const TDtype, dsts: []const A) !bool {
+pub fn launchInPlace(s: mlx.mlx_stream, def: *Def, inputs: []const A, outs: []const OutSpec, grid: Grid, tg: Grid, ints: []const Tmpl, dts: []const TDtype, dsts: []const A) Error!bool {
+    if (comptime split.call_cooler_extern) return cooler_call.callTyped("metal_def_launchInPlace", @TypeOf(launchInPlace), .{ s, def, inputs, outs, grid, tg, ints, dts, dsts });
     if (!mlx.engine.isStream(s)) return false;
     for (dsts) |d| if (!mlx.engine.isOurs(d)) return false;
     const k = try kernelNew(&def.built, def.name, def.ins, def.outs, def.source, def.header);
@@ -342,7 +353,8 @@ pub fn launchInPlace(s: mlx.mlx_stream, def: *Def, inputs: []const A, outs: []co
 }
 
 /// Launches `def` on `s` whose last output is the engine's counter page (`mlx.kernelApplyCounted`, engine stream only).
-pub fn launchCounted(s: mlx.mlx_stream, def: *Def, inputs: []const A, outs: []const OutSpec, grid: Grid, tg: Grid, ints: []const Tmpl, dts: []const TDtype, result: []A) !void {
+pub fn launchCounted(s: mlx.mlx_stream, def: *Def, inputs: []const A, outs: []const OutSpec, grid: Grid, tg: Grid, ints: []const Tmpl, dts: []const TDtype, result: []A) Error!void {
+    if (comptime split.call_cooler_extern) return cooler_call.callTyped("metal_def_launchCounted", @TypeOf(launchCounted), .{ s, def, inputs, outs, grid, tg, ints, dts, result });
     if (!mlx.engine.isStream(s)) {
         mlx.engine.setRefusal("metal_def.launchCounted: a counted launch on a stream that is not the engine's");
         return error.TensorUnsupported;

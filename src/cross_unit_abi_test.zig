@@ -489,14 +489,14 @@ test "mlx.routed_ops and shared tensor/types ABI match across mlx, storage, and 
     }
 }
 
-test "cooler_call: 1-to-1 symbol_names parity with cooler_unit.fns (496 entries) and abiSigHex discrimination" {
+test "cooler_call: 1-to-1 symbol_names parity with cooler_unit.fns (546 entries) and abiSigHex discrimination" {
     const cooler_call = @import("cooler_call.zig");
     const cooler_unit = @import("cooler_unit.zig");
 
     comptime cooler_unit.verifyExports();
     const sym_decls = comptime std.meta.declarations(cooler_call.symbol_names);
     const fn_decls = comptime std.meta.declarations(cooler_unit.fns);
-    try std.testing.expectEqual(@as(usize, 496), sym_decls.len);
+    try std.testing.expectEqual(@as(usize, 546), sym_decls.len);
     try std.testing.expectEqual(sym_decls.len, fn_decls.len);
 
     // `unit_call.abiSigHex` is deterministic and discriminates param count, param layout, return

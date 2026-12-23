@@ -183,8 +183,13 @@ def _allow_cooler(path):
         return True
     if path in (
         "src/metal.zig",
+        "src/metal_def.zig",
+        "src/kernels/msl/metal_def.zig",
+        "src/kernels/msl/loop_ops.zig",
         "src/timeline_trace.zig",
         "src/tensor.zig",
+        "src/tensor_pages.zig",
+        "src/tensor_util.zig",
         "src/cooler_unit.zig",
         "src/cooler_call.zig",
         "src/cooler_cells.zig",
