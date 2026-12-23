@@ -4,6 +4,7 @@
 //! Deliberately imports ZERO `src/mcp/*` files so `host_http.o` never pulls `src/mcp/*`
 //! into its Zig `@import` closure.
 const std = @import("std");
+const err_name = @import("err_name.zig");
 const fast_model = @import("fast_model.zig");
 const shared_cell = @import("shared_cell.zig");
 
@@ -75,6 +76,10 @@ pub const ServerHooks = struct {
     resolve_loaded_model: ?*const fn (ctx: ?*anyopaque, requested: ?[]const u8, out_id_buf: []u8) LoadedModelQuery = null,
     board_defaults: ?*const fn (ctx: ?*anyopaque) BoardSpawnDefaults = null,
 };
+
+comptime {
+    err_name.assertNoRawErrors(ServerHooks);
+}
 
 pub const ResolvedKeys = struct {
     auth_key: ?[]const u8,
